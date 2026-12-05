@@ -9,7 +9,7 @@ import statistics
 import sys
 import time
 
-import fluxjit
+import fulmen
 
 
 class SlottedOrder:
@@ -162,7 +162,7 @@ def main():
     ptr_a = (ctypes.c_double * N_DOT).from_buffer(arr_a)
     ptr_b = (ctypes.c_double * N_DOT).from_buffer(arr_b)
 
-    payload_2mb = (b"fluxjit_highway_velori_swar_scan_line_\n" * 53_800)[: 2 * 1024 * 1024]
+    payload_2mb = (b"fulmen_highway_velori_swar_scan_line_\n" * 53_800)[: 2 * 1024 * 1024]
 
     rng = random.Random(20261205)
     raw_pairs = [(rng.uniform(-1000.0, 1000.0), rng.uniform(-50.0, 50.0), idx) for idx in range(N_SORT)]
@@ -173,8 +173,8 @@ def main():
     PtrArrayType = ctypes.POINTER(CppOrderStruct) * N_SORT
     work_ptrs = PtrArrayType()
 
-    # 1. Stock CPython 3.14.7
-    fluxjit.disable()
+    # 1. Stock CPython 3.15.7
+    fulmen.disable()
     ref_bitmix = bitmix_loop(N_BITMIX)
     ref_grid = nested_grid(N_GRID, N_GRID)
     ref_trig = trig_energy(N_TRIG, 0.0001)
@@ -216,9 +216,9 @@ def main():
             cpp_sort_samples.append((t1 - t0) / 1e6)
     cpp_sort_ms = statistics.median(cpp_sort_samples)
 
-    # 3. fluxjit (Python 3.14.7 + Unified64 + Google Highway 1.4 NEON)
-    fluxjit.reset_stats()
-    fluxjit.enable(warmup=4)
+    # 3. fulmen (Python 3.14.7 + Unified64 + Google Highway 1.4 NEON)
+    fulmen.reset_stats()
+    fulmen.enable(warmup=4)
     for _ in range(6):
         bitmix_loop(64)
         nested_grid(8, 8)
@@ -248,7 +248,7 @@ def main():
     jit_sort_slot_ms = measure_in_place_sort_ms(slotted_master, sort_slotted, repeats=9, warmup=2)
     jit_sort_reg_ms = measure_in_place_sort_ms(regular_master, sort_regular, repeats=9, warmup=2)
 
-    fluxjit.disable()
+    fulmen.disable()
 
     rows = [
         ("bitmix_loop (2M int64)", py_bitmix_ms, jit_bitmix_ms, cpp_bitmix_ms),
@@ -261,7 +261,7 @@ def main():
     ]
 
     print("\n=== Apple M4 Pure Execution Median Latency & Speedup ===")
-    header = f"{'Workload':<32} | {'CPython 3.14':>12} | {'fluxjit':>10} | {'C++20 -O3':>10} | {'vs CPython':>10} | {'vs C++ -O3':>10}"
+    header = f"{'Workload':<32} | {'CPython 3.15':>12} | {'fulmen':>10} | {'C++20 -O3':>10} | {'vs CPython':>10} | {'vs C++ -O3':>10}"
     print(header)
     print("-" * len(header))
     for name, py_t, jit_t, cpp_t in rows:
@@ -269,8 +269,8 @@ def main():
         vs_cpp = cpp_t / jit_t
         print(f"{name:<32} | {py_t:>9.3f} ms | {jit_t:>7.3f} ms | {cpp_t:>7.3f} ms | {sp:>9.2f}x | {vs_cpp:>9.2f}x")
 
-    print("\nfluxjit Runtime Telemetry:", json.dumps(fluxjit.stats(), indent=2))
-    print("Top Bailouts:", fluxjit.top_bailouts())
+    print("\nfulmen Runtime Telemetry:", json.dumps(fulmen.stats(), indent=2))
+    print("Top Bailouts:", fulmen.top_bailouts())
 
 
 if __name__ == "__main__":
