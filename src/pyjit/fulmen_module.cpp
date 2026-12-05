@@ -6,13 +6,15 @@
 #include <internal/pycore_code.h>
 #include <internal/pycore_opcode_metadata.h>
 
-#include "pyjit/fast_sort.hpp"
 #include "pyjit/flat_ssa.hpp"
 #include "substrate/bedrock_hooks.hpp"
 #include "substrate/diag_ledger.hpp"
-#include "substrate/hwy_kernels.hpp"
+#include "substrate/executable_pool.hpp"
+#include "substrate/tile_kernels.hpp"
 
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -28,11 +30,13 @@ using fulmen::substrate::TargetArch;
 
 struct JitCodeExtra {
     uint64_t calls = 0;
-    bool compile_attempted = false, has_loop = false;
+    uint8_t hint_strikes = 0;
+    bool compile_attempted = false, has_loop = false, distrust_hints = false;
     uint32_t orig_func_version = 0;
     vectorcallfunc orig_vectorcall = nullptr;
     std::shared_ptr<std::atomic<uint64_t>> globals_ver, builtins_ver;
     uint64_t globals_epoch = 0, builtins_epoch = 0;
+    std::vector<std::pair<std::shared_ptr<std::atomic<uint64_t>>, uint64_t>> extra_epochs;
     std::shared_ptr<CompiledPyUnit> unit;
 };
 
@@ -42,9 +46,34 @@ static uint64_t g_warmup = 8;
 static thread_local bool g_in_compile = false;
 
 static std::atomic<uint64_t> g_type_epoch{1}, g_compiled_cnt{0}, g_native_calls{0}, g_bailouts{0};
+static std::atomic<int64_t> g_compile_fuel{-1};
+static bool g_ic_verified = false;
+static std::string g_ic_detail = "uninitialized";
 static int g_dict_wid = -1, g_type_wid = -1, g_func_wid = -1;
 static std::mutex g_dict_mu;
 static std::unordered_map<PyObject*, std::shared_ptr<std::atomic<uint64_t>>> g_dicts;
+
+struct CompiledLogEntry {
+    uint64_t seq = 0;
+    std::string qualname;
+    std::string filename;
+    uint32_t lineno = 0;
+    size_t code_bytes = 0;
+    bool used_hints = false;
+};
+static std::mutex g_log_mu;
+static std::vector<CompiledLogEntry> g_compiled_log;
+
+inline std::string json_esc(const std::string& s) {
+    std::string o;
+    o.reserve(s.size() + 4);
+    for (char c : s) {
+        if (c == '"' || c == '\\') { o.push_back('\\'); o.push_back(c); }
+        else if (c == '\n') o += "\\n";
+        else o.push_back(c);
+    }
+    return o;
+}
 
 extern "C" void free_code_extra(void* p) { delete static_cast<JitCodeExtra*>(p); }
 
@@ -69,24 +98,34 @@ JitCodeExtra* get_extra(PyCodeObject* co) {
 
 bool can_jit(PyCodeObject* co, bool& has_loop) noexcept {
     has_loop = false;
-    if (!co || co->co_argcount > 8 || co->co_kwonlyargcount != 0 || co->co_nfreevars > 0 || co->co_ncellvars > 0) return false;
+    if (!co || co->co_argcount > 8 || co->co_kwonlyargcount != 0 || co->co_ncellvars > 0) return false;
     if (co->co_flags & (CO_VARARGS | CO_VARKEYWORDS | CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR)) return false;
     if (co->co_filename && PyUnicode_Check(co->co_filename)) {
         const char* fnm = PyUnicode_AsUTF8(co->co_filename);
         if (fnm && std::strncmp(fnm, "<frozen", 7) == 0) return false;
+    }
+    if (co->co_name && PyUnicode_Check(co->co_name)) {
+        const char* cnm = PyUnicode_AsUTF8(co->co_name);
+        if (cnm && std::strcmp(cnm, "__annotate__") == 0) return false;
     }
     _Py_CODEUNIT* bc = _PyCode_CODE(co);
     bool work = false;
     for (Py_ssize_t pc = 0; pc < Py_SIZE(co);) {
         const uint8_t b = _PyOpcode_Deopt[bc[pc].op.code];
         if (b == FOR_ITER || b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT) { has_loop = true; work = true; }
-        else if (b == BINARY_OP || b == COMPARE_OP || b == UNARY_NEGATIVE || b == UNARY_NOT || b == UNARY_INVERT ||
-                 b == CALL || b == CALL_KW || b == LOAD_ATTR || b == STORE_ATTR || b == STORE_SUBSCR || b == STORE_SLICE) work = true;
+        else if (b == BINARY_OP || b == BINARY_SLICE || b == STORE_SLICE || b == COMPARE_OP || b == CONTAINS_OP ||
+                 b == UNARY_NEGATIVE || b == UNARY_NOT || b == UNARY_INVERT || b == CALL || b == CALL_KW ||
+                 b == LOAD_ATTR || b == STORE_ATTR || b == LOAD_SUPER_ATTR || b == STORE_SUBSCR) work = true;
         else if (b == PUSH_EXC_INFO || b == WITH_EXCEPT_START || b == YIELD_VALUE || b == SEND ||
-                 b == IMPORT_NAME || b == STORE_GLOBAL || b == DELETE_SUBSCR || b == DELETE_ATTR || b == DELETE_FAST) return false;
+                 b == IMPORT_NAME || b == DELETE_SUBSCR || b == DELETE_ATTR || b == DELETE_FAST) return false;
         pc += 1 + _PyOpcode_Caches[b];
     }
     return work;
+}
+
+inline bool fn_has_annotations(PyFunctionObject* fn) noexcept {
+    if (fn->func_annotate != nullptr) return true;
+    return fn->func_annotations && PyDict_Check(fn->func_annotations) && PyDict_Size(fn->func_annotations) > 0;
 }
 
 inline const PyObject* const* resolve_args(
@@ -118,7 +157,10 @@ extern "C" PyObject* warmup_trampoline(PyObject*, PyObject* const*, size_t, PyOb
 
 void instrument_fn(PyFunctionObject* fn) {
     if (!fn || !fn->func_code || !PyCode_Check(fn->func_code)) return;
-    if (fn->func_closure && PyTuple_Check(fn->func_closure) && PyTuple_GET_SIZE(fn->func_closure) > 0) return;
+    if (fn->func_module && PyUnicode_Check(fn->func_module)) {
+        const char* mn = PyUnicode_AsUTF8(fn->func_module);
+        if (mn && (std::strcmp(mn, "fulmen") == 0 || std::strncmp(mn, "fulmen.", 7) == 0)) return;
+    }
     auto* co = reinterpret_cast<PyCodeObject*>(fn->func_code);
     bool has_loop = false;
     if (!can_jit(co, has_loop)) return;
@@ -165,6 +207,11 @@ extern "C" int on_func_event(PyFunction_WatchEvent ev, PyFunctionObject* fn, PyO
 }
 
 bool try_compile_now(PyFunctionObject* fn, PyCodeObject* co, JitCodeExtra* ex, const PyObject* const* eff_args, Py_ssize_t eff_nargs) {
+    const int64_t fuel = g_compile_fuel.load(std::memory_order_relaxed);
+    if (fuel >= 0 && int64_t(g_compiled_cnt.load(std::memory_order_relaxed)) >= fuel) {
+        ex->compile_attempted = true;
+        return false;
+    }
     ex->compile_attempted = true;
     ex->globals_ver = watch_dict(fn->func_globals);
     ex->builtins_ver = watch_dict(fn->func_builtins);
@@ -172,10 +219,29 @@ bool try_compile_now(PyFunctionObject* fn, PyCodeObject* co, JitCodeExtra* ex, c
     ex->builtins_epoch = ex->builtins_ver ? ex->builtins_ver->load(std::memory_order_acquire) : 0;
     const uint64_t ep = g_type_epoch.load(std::memory_order_acquire);
     g_in_compile = true;
-    ex->unit = fulmen::pyjit::compile_python_function(fn, co, const_cast<PyObject* const*>(eff_args), eff_nargs, ep, fulmen::substrate::host_arch(), true);
+    ex->unit = fulmen::pyjit::compile_python_function(
+        fn, co, const_cast<PyObject* const*>(eff_args), eff_nargs, ep,
+        fulmen::substrate::host_arch(), true, !ex->distrust_hints);
     g_in_compile = false;
     if (ex->unit && ex->unit->exec_handle.valid()) {
-        ++g_compiled_cnt;
+        ex->extra_epochs.clear();
+        for (PyObject* wd : ex->unit->watched_dicts) if (auto v = watch_dict(wd)) ex->extra_epochs.push_back({v, v->load(std::memory_order_acquire)});
+        const uint64_t seq = ++g_compiled_cnt;
+        const char* fnm = (co->co_filename && PyUnicode_Check(co->co_filename)) ? PyUnicode_AsUTF8(co->co_filename) : "<unknown>";
+        CompiledLogEntry ent{seq, ex->unit->qualname, fnm ? fnm : "<unknown>", uint32_t(co->co_firstlineno), ex->unit->artifact.code_size(), ex->unit->used_type_hints};
+        {
+            std::lock_guard<std::mutex> lk(g_log_mu);
+            g_compiled_log.push_back(ent);
+            if (const char* tr = std::getenv("FULMEN_TRACE_COMPILES"); tr && tr[0]) {
+                if (std::FILE* fp = std::fopen(tr, "a")) {
+                    std::fprintf(fp, "{\"seq\":%llu,\"qualname\":\"%s\",\"filename\":\"%s\",\"lineno\":%u,\"code_bytes\":%zu,\"used_type_hints\":%s}\n",
+                                 (unsigned long long)ent.seq, json_esc(ent.qualname).c_str(), json_esc(ent.filename).c_str(),
+                                 ent.lineno, ent.code_bytes, ent.used_hints ? "true" : "false");
+                    std::fflush(fp);
+                    std::fclose(fp);
+                }
+            }
+        }
         PyFunction_SetVectorcall(fn, &jit_trampoline);
         fn->func_version = 0;
         return true;
@@ -188,10 +254,7 @@ extern "C" PyObject* warmup_trampoline(PyObject* callable, PyObject* const* args
     auto* co = reinterpret_cast<PyCodeObject*>(fn->func_code);
     JitCodeExtra* ex = get_extra(co);
     if (!ex || !ex->orig_vectorcall) return PyVectorcall_Function(callable)(callable, args, nargsf, kwnames);
-    if (!g_enabled || (fn->func_closure && PyTuple_Check(fn->func_closure) && PyTuple_GET_SIZE(fn->func_closure) > 0)) {
-        restore_vectorcall(fn, ex);
-        return ex->orig_vectorcall(callable, args, nargsf, kwnames);
-    }
+    if (!g_enabled) { restore_vectorcall(fn, ex); return ex->orig_vectorcall(callable, args, nargsf, kwnames); }
     if (g_in_compile) return ex->orig_vectorcall(callable, args, nargsf, kwnames);
 
     PyObject* buf[8]; Py_ssize_t eff_n = 0;
@@ -199,7 +262,9 @@ extern "C" PyObject* warmup_trampoline(PyObject* callable, PyObject* const* args
     if (!eff_a) return ex->orig_vectorcall(callable, args, nargsf, kwnames);
 
     const uint64_t cno = ++ex->calls;
-    const uint64_t thr = ex->has_loop ? 1ULL : (g_warmup > 0 ? g_warmup : 1ULL);
+    // PEP 649 Type-Hint Cold-Start: compile BEFORE Call #1 when loop function carries annotations!
+    const bool cold_start_hint = ex->has_loop && !ex->distrust_hints && fn_has_annotations(fn);
+    const uint64_t thr = cold_start_hint ? 0ULL : (ex->has_loop ? 1ULL : (g_warmup > 0 ? g_warmup : 1ULL));
     if (cno <= thr) return ex->orig_vectorcall(callable, args, nargsf, kwnames);
 
     if (!ex->compile_attempted && try_compile_now(fn, co, ex, eff_a, eff_n))
@@ -218,7 +283,9 @@ extern "C" PyObject* jit_trampoline(PyObject* callable, PyObject* const* args, s
         return ex->orig_vectorcall(callable, args, nargsf, kwnames);
     }
     auto& u = ex->unit;
-    if ((g_type_epoch.load(std::memory_order_acquire) != u->compile_watcher_epoch) ||
+    bool extra_dirty = false;
+    for (const auto& kv : ex->extra_epochs) if (kv.first->load(std::memory_order_acquire) != kv.second) { extra_dirty = true; break; }
+    if (extra_dirty || (g_type_epoch.load(std::memory_order_acquire) != u->compile_watcher_epoch) ||
         (ex->globals_ver && ex->globals_ver->load(std::memory_order_acquire) != ex->globals_epoch) ||
         (ex->builtins_ver && ex->builtins_ver->load(std::memory_order_acquire) != ex->builtins_epoch)) {
         fulmen::substrate::record_bailout_event(u->code_id, u->qualname, uint32_t(co->co_firstlineno), BailoutReason::WatcherInvalidated, "globals_or_type_mutated");
@@ -240,12 +307,20 @@ extern "C" PyObject* jit_trampoline(PyObject* callable, PyObject* const* args, s
     PyObject* res = u->exec_handle.entry_as<JitNativeEntryFn>()(const_cast<PyObject* const*>(eff_a), int64_t(eff_n), u.get(), &bcode);
     if (res) { u->native_calls.fetch_add(1, std::memory_order_relaxed); g_native_calls.fetch_add(1, std::memory_order_relaxed); return res; }
     if (bcode != 0) {
+        const auto reason = static_cast<BailoutReason>(bcode & 0xFF);
         fulmen::substrate::record_bailout_event(u->code_id, u->qualname, uint32_t((bcode >> 8) ? (bcode >> 8) : co->co_firstlineno),
-                                                static_cast<BailoutReason>(bcode & 0xFF), (eff_n > 0 && eff_a[0]) ? Py_TYPE(eff_a[0])->tp_name : "scalar_ovf");
+                                                reason, (eff_n > 0 && eff_a[0]) ? Py_TYPE(eff_a[0])->tp_name : "scalar_ovf");
         ++g_bailouts;
         uint64_t nb = u->bailout_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (nb >= 16 && nb > u->native_calls.load(std::memory_order_relaxed) * 2) restore_vectorcall(fn, ex);
         PyErr_Clear();
+        // 3-Strike Type-Hint Distrust: if optimistic hint guard fails >3 times, recompile from empirical IC!
+        if (reason == BailoutReason::TypeGuardMismatch && u->used_type_hints && !ex->distrust_hints && ++ex->hint_strikes > 3) {
+            ex->distrust_hints = true;
+            ex->unit.reset(); ex->compile_attempted = false; ex->calls = g_warmup;
+            PyFunction_SetVectorcall(fn, &warmup_trampoline); fn->func_version = 0;
+            return ex->orig_vectorcall(callable, args, nargsf, kwnames);
+        }
+        if (nb >= 16 && nb > u->native_calls.load(std::memory_order_relaxed) * 2) restore_vectorcall(fn, ex);
         return ex->orig_vectorcall(callable, args, nargsf, kwnames);
     }
     return nullptr;
@@ -258,13 +333,15 @@ PyObject* unit_to_dict(const CompiledPyUnit& u) {
     dset(d, "qualname", PyUnicode_FromString(u.qualname.c_str()));
     dset(d, "target", PyUnicode_FromString(std::string(fulmen::substrate::arch_name(u.artifact.arch)).c_str()));
     dset(d, "ok", PyBool_FromLong(u.artifact.ok()));
+    dset(d, "used_type_hints", PyBool_FromLong(u.used_type_hints));
     dset(d, "code_bytes", PyLong_FromSize_t(u.artifact.code_size()));
     dset(d, "native_calls", PyLong_FromUnsignedLongLong(u.native_calls.load()));
     dset(d, "bailout_calls", PyLong_FromUnsignedLongLong(u.bailout_calls.load()));
     if (!u.artifact.ok()) dset(d, "error", PyUnicode_FromString(u.artifact.error.c_str()));
 
     PyObject* cp = PyList_New(Py_ssize_t(u.const_pool.size()));
-    for (size_t i = 0; i < u.const_pool.size(); ++i) PyList_SET_ITEM(cp, Py_ssize_t(i), PyUnicode_FromString(("@const[" + std::to_string(i) + "]:" + u.const_pool[i].sym_label).c_str()));
+    for (size_t i = 0; i < u.const_pool.size(); ++i)
+        PyList_SET_ITEM(cp, Py_ssize_t(i), PyUnicode_FromString(("@const[" + std::to_string(i) + "]:" + u.const_pool[i].sym_label).c_str()));
     dset(d, "const_pool", cp);
 
     PyObject* ssa = PyList_New(Py_ssize_t(u.ssa_dump.size()));
@@ -318,21 +395,34 @@ PyObject* unit_to_dict(const CompiledPyUnit& u) {
     return d;
 }
 
+void scan_dict_functions(PyObject* d, int depth) {
+    if (!d || !PyDict_Check(d) || depth > 1) return;
+    Py_ssize_t pos = 0; PyObject *k = nullptr, *v = nullptr;
+    while (PyDict_Next(d, &pos, &k, &v)) {
+        if (PyFunction_Check(v)) instrument_fn(reinterpret_cast<PyFunctionObject*>(v));
+        else if (depth == 0 && PyType_Check(v) && (reinterpret_cast<PyTypeObject*>(v)->tp_flags & Py_TPFLAGS_HEAPTYPE))
+            scan_dict_functions(reinterpret_cast<PyTypeObject*>(v)->tp_dict, 1);
+    }
+}
+
 PyObject* py_enable(PyObject*, PyObject* args, PyObject* kwargs) {
     static const char* kw[] = {"warmup", nullptr};
     unsigned long long w = 8;
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|K", const_cast<char**>(kw), &w)) return nullptr;
     g_warmup = w; g_enabled = true;
     _PyInterpreterState_SetEvalFrameFunc(PyInterpreterState_Get(), nullptr);
-    if (PyObject* gc_mod = PyImport_ImportModule("gc")) {
-        if (PyObject* objs = PyObject_CallMethod(gc_mod, "get_objects", nullptr)) {
-            if (PyList_Check(objs))
-                for (Py_ssize_t i = 0; i < PyList_GET_SIZE(objs); ++i)
-                    if (PyFunction_Check(PyList_GET_ITEM(objs, i))) instrument_fn(reinterpret_cast<PyFunctionObject*>(PyList_GET_ITEM(objs, i)));
-            Py_DECREF(objs);
+    // Zero-GC-scan fast module walk: inspect only already-loaded non-builtin module dicts (< 30 us)
+    if (PyObject* mods = PyImport_GetModuleDict()) {
+        Py_ssize_t pos = 0; PyObject *mk = nullptr, *mv = nullptr;
+        while (PyDict_Next(mods, &pos, &mk, &mv)) {
+            if (!mk || !PyUnicode_Check(mk) || !mv || !PyModule_Check(mv)) continue;
+            const char* mn = PyUnicode_AsUTF8(mk);
+            if (!mn || (mn[0] == '_' && std::strcmp(mn, "__main__") != 0) || !std::strncmp(mn, "sys", 3) || !std::strncmp(mn, "importlib", 9) ||
+                !std::strncmp(mn, "os", 2) || !std::strncmp(mn, "typing", 6) || !std::strncmp(mn, "annotationlib", 13))
+                continue;
+            scan_dict_functions(PyModule_GetDict(mv), 0);
         }
-        Py_DECREF(gc_mod);
-    } else PyErr_Clear();
+    }
     Py_RETURN_NONE;
 }
 
@@ -343,13 +433,6 @@ PyObject* py_instrument_one(PyObject*, PyObject* fn_obj) {
     g_enabled = true;
     instrument_fn(reinterpret_cast<PyFunctionObject*>(fn_obj));
     return Py_NewRef(fn_obj);
-}
-
-PyObject* py_sort(PyObject*, PyObject* args, PyObject* kwargs) {
-    static const char* kw[] = {"lst", "key", "reverse", nullptr};
-    PyObject* lst = nullptr, *key = Py_None; int rev = 0;
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O|Op", const_cast<char**>(kw), &lst, &key, &rev)) return nullptr;
-    return fulmen::pyjit::jit_accelerated_list_sort(lst, key, rev) == 0 ? Py_NewRef(Py_None) : nullptr;
 }
 
 PyObject* py_inspect(PyObject*, PyObject* fn_obj) {
@@ -367,12 +450,11 @@ PyObject* py_dry_run(PyObject*, PyObject* args, PyObject* kwargs) {
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "OO|s", const_cast<char**>(kw), &fn_obj, &seq, &as)) return nullptr;
     if (!PyFunction_Check(fn_obj)) { PyErr_SetString(PyExc_TypeError, "fn must be a function"); return nullptr; }
     TargetArch arch = TargetArch::ARM64;
-    std::string_view sv(as);
+    std::string sv(as);
+    for (char& ch : sv) if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
     if (sv == "arm64" || sv == "aarch64") arch = TargetArch::ARM64;
     else if (sv == "x86_64" || sv == "x64" || sv == "amd64") arch = TargetArch::X86_64;
-    else if (sv == "riscv64" || sv == "rv64") arch = TargetArch::RISCV64;
-    else if (sv == "loongarch64" || sv == "la64") arch = TargetArch::LoongArch64;
-    else { PyErr_SetString(PyExc_ValueError, "arch must be arm64, x86_64, riscv64, or loongarch64"); return nullptr; }
+    else { PyErr_SetString(PyExc_ValueError, "arch must be arm64 or x86_64"); return nullptr; }
     PyObject* tup = PySequence_Fast(seq, "sample_args must be a sequence");
     if (!tup) return nullptr;
     auto* fn = reinterpret_cast<PyFunctionObject*>(fn_obj);
@@ -380,7 +462,7 @@ PyObject* py_dry_run(PyObject*, PyObject* args, PyObject* kwargs) {
     PyObject* buf[8]; Py_ssize_t eff_n = 0;
     const PyObject* const* eff_a = resolve_args(fn, co, PySequence_Fast_ITEMS(tup), PySequence_Fast_GET_SIZE(tup), nullptr, buf, eff_n);
     g_in_compile = true;
-    auto u = fulmen::pyjit::compile_python_function(fn, co, eff_a ? const_cast<PyObject* const*>(eff_a) : PySequence_Fast_ITEMS(tup), eff_a ? eff_n : PySequence_Fast_GET_SIZE(tup), g_type_epoch.load(), arch, false);
+    auto u = fulmen::pyjit::compile_python_function(fn, co, eff_a ? const_cast<PyObject* const*>(eff_a) : PySequence_Fast_ITEMS(tup), eff_a ? eff_n : PySequence_Fast_GET_SIZE(tup), g_type_epoch.load(), arch, false, true);
     g_in_compile = false; Py_DECREF(tup);
     return unit_to_dict(*u);
 }
@@ -402,35 +484,81 @@ PyObject* py_stats(PyObject*, PyObject*) {
     PyObject* d = PyDict_New();
     dset(d, "enabled", PyBool_FromLong(g_enabled)); dset(d, "warmup_threshold", PyLong_FromUnsignedLongLong(g_warmup));
     dset(d, "compiled_functions", PyLong_FromUnsignedLongLong(g_compiled_cnt.load()));
+    dset(d, "compile_fuel", PyLong_FromLongLong(g_compile_fuel.load()));
     dset(d, "native_calls", PyLong_FromUnsignedLongLong(g_native_calls.load()));
     dset(d, "bailouts", PyLong_FromUnsignedLongLong(g_bailouts.load()));
+    dset(d, "ic_contract_verified", PyBool_FromLong(g_ic_verified));
+    dset(d, "ic_contract_detail", PyUnicode_FromString(g_ic_detail.c_str()));
     dset(d, "host_arch", PyUnicode_FromString(std::string(fulmen::substrate::arch_name(fulmen::substrate::host_arch())).c_str()));
-    dset(d, "simd_target", PyUnicode_FromString(fulmen::substrate::hwy_kernels::active_simd_target_name()));
+    dset(d, "simd_target", PyUnicode_FromString(fulmen::substrate::tile_kernels().target_name));
     dset(d, "local_gc", PyUnicode_FromString(fulmen::substrate::active_local_gc_name()));
+    dset(d, "parallel_backend", PyUnicode_FromString(fulmen::substrate::active_parallel_name()));
     return d;
 }
 
-PyObject* py_reset_stats(PyObject*, PyObject*) { g_native_calls.store(0); g_bailouts.store(0); fulmen::substrate::reset_bailouts(); Py_RETURN_NONE; }
+PyObject* py_enable_crash_diag(PyObject*, PyObject*) { fulmen::substrate::install_jit_crash_handler(); Py_RETURN_NONE; }
+PyObject* py_reset_stats(PyObject*, PyObject*) {
+    g_native_calls.store(0);
+    g_bailouts.store(0);
+    fulmen::substrate::reset_bailouts();
+    Py_RETURN_NONE;
+}
+
+PyObject* py_set_compile_fuel(PyObject*, PyObject* arg) {
+    if (arg == Py_None) { g_compile_fuel.store(-1, std::memory_order_relaxed); Py_RETURN_NONE; }
+    long long v = PyLong_AsLongLong(arg);
+    if (v == -1 && PyErr_Occurred()) return nullptr;
+    g_compile_fuel.store(int64_t(v), std::memory_order_relaxed);
+    Py_RETURN_NONE;
+}
+
+PyObject* py_compiled_units(PyObject*, PyObject*) {
+    std::lock_guard<std::mutex> lk(g_log_mu);
+    PyObject* lst = PyList_New(Py_ssize_t(g_compiled_log.size()));
+    for (size_t i = 0; i < g_compiled_log.size(); ++i) {
+        const auto& e = g_compiled_log[i];
+        PyObject* r = PyDict_New();
+        dset(r, "seq", PyLong_FromUnsignedLongLong(e.seq));
+        dset(r, "qualname", PyUnicode_FromString(e.qualname.c_str()));
+        dset(r, "filename", PyUnicode_FromString(e.filename.c_str()));
+        dset(r, "lineno", PyLong_FromUnsignedLong(e.lineno));
+        dset(r, "code_bytes", PyLong_FromSize_t(e.code_bytes));
+        dset(r, "used_type_hints", PyBool_FromLong(e.used_hints));
+        PyList_SET_ITEM(lst, Py_ssize_t(i), r);
+    }
+    return lst;
+}
 
 static PyMethodDef kMethods[] = {
     {"enable", _PyCFunction_CAST(py_enable), METH_VARARGS | METH_KEYWORDS, "Enable zero-eval-frame vectorcall JIT"},
     {"disable", &py_disable, METH_NOARGS, "Disable JIT hook"},
     {"is_enabled", &py_is_enabled, METH_NOARGS, "Check JIT status"},
     {"instrument", &py_instrument_one, METH_O, "Instrument single function for @fulmen.jit"},
-    {"sort", _PyCFunction_CAST(py_sort), METH_VARARGS | METH_KEYWORDS, "Control-inversion key + Highway VQSort"},
     {"inspect", &py_inspect, METH_O, "Inspect FlatSSA, reg_alloc, and assembly ledger"},
-    {"compile_dry_run", _PyCFunction_CAST(py_dry_run), METH_VARARGS | METH_KEYWORDS, "Cross-compile to Unified64 arch"},
+    {"compile_dry_run", _PyCFunction_CAST(py_dry_run), METH_VARARGS | METH_KEYWORDS, "Cross-compile to symmetric arm64/x86_64"},
     {"top_bailouts", &py_top_bailouts, METH_NOARGS, "Get aggregated bailout events"},
     {"stats", &py_stats, METH_NOARGS, "Get runtime JIT counters"},
     {"reset_stats", &py_reset_stats, METH_NOARGS, "Reset JIT counters"},
+    {"enable_crash_diagnostics", &py_enable_crash_diag, METH_NOARGS, "Install signal-safe JIT PC/ASM crash symbolizer"},
+    {"set_compile_fuel", &py_set_compile_fuel, METH_O, "Cap total native compilations for O(log N) fault bisection"},
+    {"compiled_units", &py_compiled_units, METH_NOARGS, "Return ordered ledger of compiled Python functions"},
     {nullptr, nullptr, 0, nullptr},
 };
 
-static struct PyModuleDef kMod = { PyModuleDef_HEAD_INIT, "_fulmen", "Fulmen native C++20 + Highway + PulseGC JIT core", -1, kMethods, nullptr, nullptr, nullptr, nullptr };
+static struct PyModuleDef kMod = { PyModuleDef_HEAD_INIT, "_fulmen", "Fulmen Python 3.15+ native JIT core", -1, kMethods, nullptr, nullptr, nullptr, nullptr };
 
 } // namespace
 
 PyMODINIT_FUNC PyInit__fulmen(void) {
+    g_ic_verified = fulmen::pyjit::verify_cpython_ic_contract(g_ic_detail);
+    if (!g_ic_verified) {
+        if (const char* strict = std::getenv("FULMEN_STRICT_ABI"); strict && strict[0] && strict[0] != '0') {
+            PyErr_Format(PyExc_RuntimeError, "Fulmen CPython 3.15 IC contract drift detected: %s", g_ic_detail.c_str());
+            return nullptr;
+        }
+    }
+    if (const char* mf = std::getenv("FULMEN_MAX_COMPILES"); mf && mf[0])
+        g_compile_fuel.store(std::strtoll(mf, nullptr, 10), std::memory_order_relaxed);
     PyObject* m = PyModule_Create(&kMod);
     if (!m) return nullptr;
     if (g_extra_idx < 0) g_extra_idx = PyUnstable_Eval_RequestCodeExtraIndex(&free_code_extra);

@@ -56,7 +56,7 @@ MachProgram build_loop_sum_program() {
 MachProgram build_full_fp_cold_and_6arg_program() {
     MachProgram p;
     p.num_params = 3;
-    p.scratch_bytes = 32;
+    FrameSlot slot_pair = p.alloc_slot(16);
     uint16_t v_ptr = p.new_vreg(false), v_n = p.new_vreg(false), v_fn = p.new_vreg(false);
     uint16_t v_acc = p.imm_f64(0.25), v_i = p.imm_i64(0);
     uint16_t l_lp = p.new_label(), l_cold = p.new_label(), l_cont = p.new_label(), l_dn = p.new_label();
@@ -91,8 +91,8 @@ MachProgram build_full_fp_cold_and_6arg_program() {
     p.jmp(l_cont);
 
     p.mark(l_dn);
-    // Test StackSlotAddr + 6-argument CallRegI64
-    uint16_t sl = p.stack_addr(0);
+    // Test FrameSlot + 6-argument CallRegI64
+    uint16_t sl = p.slot_addr(slot_pair, 0);
     p.st_i64(sl, 0, p.imm_i64(7));
     p.st_i64(sl, 8, p.imm_i64(9));
     uint16_t six = p.new_vreg(false);
@@ -137,6 +137,16 @@ int main() {
             for (const auto& d : art.disasm) FULMEN_CHECK(d.mnemonic != "nop");
         }
         std::printf("  [OK] Symmetric %s backend verified across all IR suites (0 nop instructions)\n", arch_name(arch).data());
+    }
+
+    // Verify MachProgram FrameSlot out-of-bounds rejection before emission
+    {
+        MachProgram bad;
+        bad.num_params = 0;
+        uint16_t r = bad.slot_addr(FrameSlot{}); // unallocated slot -> offset -1
+        bad.emit(MachInst{.op = MachOp::RetI64, .lhs = r});
+        CompiledArtifact bad_art = compile_mach_program(bad, host_arch(), false);
+        FULMEN_CHECK(!bad_art.ok() && bad_art.error.find("VERIFY_STACK_SLOT_OOB") != std::string::npos);
     }
 
     // Execute all 3 programs natively on host_arch() (tested on BOTH arm64 AND arch -x86_64!)

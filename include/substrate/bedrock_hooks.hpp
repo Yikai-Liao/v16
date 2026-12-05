@@ -20,5 +20,6 @@ void submit_background_task(void (*fn)(void*) noexcept, void* ctx) noexcept;
 extern "C" uint64_t fulmen_local_enter() noexcept;
 extern "C" void*    fulmen_local_alloc(size_t bytes) noexcept;
 extern "C" void     fulmen_local_leave(uint64_t mark) noexcept;
+extern "C" bool     fulmen_in_local_arena(const void* ptr) noexcept;
 
 } // namespace fulmen::substrate

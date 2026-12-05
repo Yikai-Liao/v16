@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -54,14 +55,56 @@ struct MachInst {
 
 struct ConstPoolEntry { uint64_t raw_bits = 0; std::string sym_label; };
 
-struct MachProgram {
+// Typed handle to frame-local scratch memory owned exclusively by `MachProgram`.
+// Hides byte-offset layout, 8-byte alignment, and CPython's `PY_VECTORCALL_ARGUMENTS_OFFSET`
+// `args[-1]` prefix word so callers never compute raw byte offsets or frame totals.
+// Failure semantics: invalid or out-of-range `FrameSlot` access emits offset `-1`,
+// rejected deterministically by `verify_mach_program` before code generation.
+struct FrameSlot {
+    int32_t offset = -1;
+    uint32_t bytes = 0;
+    constexpr bool valid() const noexcept { return offset >= 0; }
+    constexpr uint32_t count_qwords() const noexcept { return bytes / 8u; }
+};
+
+class MachProgram {
+    uint32_t scratch_bytes_ = 0;
+
+public:
     uint8_t num_params = 0;
-    uint32_t scratch_bytes = 0;
     uint16_t num_vregs = 0;
     uint16_t num_labels = 0;
     std::vector<bool> vreg_is_float;
     std::vector<ConstPoolEntry> const_pool;
     std::vector<MachInst> insts;
+
+    uint32_t scratch_bytes() const noexcept { return scratch_bytes_; }
+
+    FrameSlot alloc_slot(uint32_t bytes = 8, uint32_t align = 8) {
+        const uint32_t a = (align < 8u) ? 8u : align;
+        scratch_bytes_ = (scratch_bytes_ + a - 1u) & ~(a - 1u);
+        FrameSlot s{int32_t(scratch_bytes_), (bytes + 7u) & ~7u};
+        scratch_bytes_ += s.bytes;
+        return s;
+    }
+
+    FrameSlot alloc_vectorcall_staging(uint32_t max_args = 8) {
+        FrameSlot raw = alloc_slot((1u + max_args) * 8u, 8u);
+        return FrameSlot{raw.offset + 8, max_args * 8u};
+    }
+
+    FrameSlot begin_slot_array() {
+        scratch_bytes_ = (scratch_bytes_ + 7u) & ~7u;
+        return FrameSlot{int32_t(scratch_bytes_), 0u};
+    }
+
+    uint32_t push_slot_array(FrameSlot& arr) {
+        if (!arr.valid() || uint32_t(arr.offset) + arr.bytes != scratch_bytes_) std::abort();
+        const uint32_t idx = arr.bytes / 8u;
+        arr.bytes += 8u;
+        scratch_bytes_ += 8u;
+        return idx;
+    }
 
     uint16_t new_vreg(bool is_float = false) {
         uint16_t id = num_vregs++;
@@ -102,10 +145,24 @@ struct MachProgram {
         insts.push_back(MachInst{.op = MachOp::LoadConstPool, .dst = r, .const_idx = ci, .ssa_id = sid, .py_line = line});
         return r;
     }
-    uint16_t stack_addr(int32_t off, uint32_t line = 0, uint32_t sid = 0) {
+    MachInst make_slot_addr_inst(uint16_t dst, FrameSlot s, uint32_t elem_idx = 0, uint32_t line = 0, uint32_t sid = 0) const {
+        const int32_t off = (s.valid() && (elem_idx + 1u) * 8u <= s.bytes) ? (s.offset + int32_t(elem_idx * 8u)) : -1;
+        return MachInst{.op = MachOp::StackSlotAddr, .dst = dst, .imm32 = off, .ssa_id = sid, .py_line = line};
+    }
+    uint16_t slot_addr(FrameSlot s, uint32_t elem_idx = 0, uint32_t line = 0, uint32_t sid = 0) {
         uint16_t r = new_vreg(false);
-        insts.push_back(MachInst{.op = MachOp::StackSlotAddr, .dst = r, .imm32 = off, .ssa_id = sid, .py_line = line});
+        insts.push_back(make_slot_addr_inst(r, s, elem_idx, line, sid));
         return r;
+    }
+    void insert_before_label(uint16_t lbl, const std::vector<MachInst>& seq) {
+        if (seq.empty()) return;
+        for (auto it = insts.begin(); it != insts.end(); ++it) {
+            if (it->op == MachOp::Label && it->target_label == lbl) {
+                insts.insert(it, seq.begin(), seq.end());
+                return;
+            }
+        }
+        std::abort();
     }
     uint16_t ld_i64(uint16_t b, int32_t off, uint32_t line = 0, uint32_t sid = 0) {
         uint16_t r = new_vreg(false);

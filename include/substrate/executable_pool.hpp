@@ -35,5 +35,7 @@ private:
 };
 
 ExecutableCodeHandle materialize_executable(const CompiledArtifact& artifact, std::string_view symbol_name);
+void install_jit_crash_handler() noexcept;
+std::string symbolize_jit_pc(uintptr_t pc);
 
 } // namespace fulmen::substrate

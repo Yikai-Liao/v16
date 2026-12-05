@@ -24,7 +24,7 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
 
     const uint32_t hdr = ((uint32_t(2 + sg.size() + sf.size()) * 8u) + 15u) & ~15u;
     const uint32_t scratch_off = hdr + plan.num_spill_slots * 8u;
-    const uint32_t stage_off = scratch_off + ((prog.scratch_bytes + 7u) & ~7u);
+    const uint32_t stage_off = scratch_off + ((prog.scratch_bytes() + 7u) & ~7u);
     const uint32_t save_off = stage_off + 56u;
     const uint32_t fb = (save_off + plan.max_call_save_slots * 8u + 15u) & ~15u;
 
@@ -326,6 +326,7 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
 CompiledArtifact compile_mach_program(const MachProgram& prog, TargetArch arch, bool record_disasm) {
     CompiledArtifact out;
     out.arch = arch;
+    if (!detail::verify_mach_program(prog, out.error)) return out;
     const RuntimeArchSpec spec = get_arch_spec(arch);
     const detail::AllocPlan plan = detail::allocate_registers(prog, spec);
     out.reg_alloc = plan.vregs;

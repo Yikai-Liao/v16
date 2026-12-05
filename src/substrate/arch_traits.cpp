@@ -5,7 +5,7 @@
 #include <new>
 
 #if defined(FULMEN_HAS_PULSEGC)
-#include <pulse/pulse_gc.hpp>
+#include <pulse/lexical_arena.hpp>
 #endif
 
 #if defined(FULMEN_HAS_UNIPAR)
@@ -16,7 +16,7 @@ namespace fulmen::substrate {
 
 const char* active_local_gc_name() noexcept {
 #if defined(FULMEN_HAS_PULSEGC)
-    return "pulsegc::lexical_region[topology-adaptive]";
+    return "pulse::lexical_arena[4GiB-cage,zero-scan]";
 #else
     return "fallback::malloc";
 #endif
@@ -82,9 +82,18 @@ extern "C" void* fulmen_local_alloc(size_t bytes) noexcept {
 
 extern "C" void fulmen_local_leave(uint64_t mark) noexcept {
 #if defined(FULMEN_HAS_PULSEGC)
-    pulse::lexical_region::leave(mark);
+    pulse::lexical_arena::leave(mark);
 #else
     (void)mark;
+#endif
+}
+
+extern "C" bool fulmen_in_local_arena(const void* ptr) noexcept {
+#if defined(FULMEN_HAS_PULSEGC)
+    return pulse::lexical_arena::in_cage(ptr);
+#else
+    (void)ptr;
+    return false;
 #endif
 }
 

@@ -15,7 +15,7 @@ find_package(Threads REQUIRED)
 
 find_path(HWY_INCLUDE_DIR NAMES hwy/highway.h HINTS /opt/homebrew/include /usr/local/include REQUIRED)
 
-find_path(PULSEGC_INCLUDE_DIR NAMES pulse/pulse_gc.hpp
+find_path(PULSEGC_INCLUDE_DIR NAMES pulse/lexical_arena.hpp
     HINTS ${CMAKE_CURRENT_SOURCE_DIR}/../pulsegc/include
           ${CMAKE_CURRENT_SOURCE_DIR}/third_party/pulsegc/include
           /opt/homebrew/include /usr/local/include)
@@ -41,9 +41,9 @@ target_include_directories(fulmen_substrate PUBLIC $<BUILD_INTERFACE:${CMAKE_CUR
 target_include_directories(fulmen_substrate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(fulmen_substrate SYSTEM PRIVATE ${HWY_INCLUDE_DIR})
 if(PULSEGC_INCLUDE_DIR)
-    message(STATUS "fulmen: Integrating PulseGC from ${PULSEGC_INCLUDE_DIR}")
+    message(STATUS "fulmen: Integrating PulseGC lexical_arena from ${PULSEGC_INCLUDE_DIR}")
     target_include_directories(fulmen_substrate SYSTEM PUBLIC ${PULSEGC_INCLUDE_DIR})
-    target_compile_definitions(fulmen_substrate PUBLIC FULMEN_HAS_PULSEGC=1 PULSE_DISABLE_GLOBAL_NEW_OVERRIDE=1)
+    target_compile_definitions(fulmen_substrate PUBLIC FULMEN_HAS_PULSEGC=1)
 endif()
 if(TARGET unipar::unipar)
     message(STATUS "fulmen: Integrating unipar from ${UNIPAR_DIR}")

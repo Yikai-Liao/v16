@@ -41,7 +41,7 @@ void compile_x86_64(const MachProgram& prog, const RuntimeArchSpec& spec, const 
     for (uint8_t r : {3, 12, 13, 14, 15}) if ((plan.used_callee_gpr >> r) & 1u) sg.push_back(r);
 
     const int32_t spill_base = int32_t(sg.size() * 8 + 8);
-    const int32_t scratch_aligned = int32_t((prog.scratch_bytes + 7u) & ~7u);
+    const int32_t scratch_aligned = int32_t((prog.scratch_bytes() + 7u) & ~7u);
     const int32_t scratch_low = spill_base + int32_t(plan.num_spill_slots * 8) + scratch_aligned;
     const int32_t stage_base = scratch_low + 8;
     const int32_t save_base = stage_base + 56;

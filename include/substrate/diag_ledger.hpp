@@ -11,7 +11,7 @@ namespace fulmen::substrate {
 
 enum class BailoutReason : uint8_t {
     None = 0, TypeGuardMismatch = 1, Int64Overflow = 2, ZeroDivision = 3,
-    FloatNaNSortFallback = 4, WatcherInvalidated = 5, CalleeException = 6,
+    BoundsOrRangeFallback = 4, WatcherInvalidated = 5, CalleeException = 6,
     NonContiguousBuffer = 7, KeywordOrVarargsFallback = 8,
 };
 
@@ -21,7 +21,7 @@ constexpr std::string_view bailout_reason_name(BailoutReason r) noexcept {
         case BailoutReason::TypeGuardMismatch:        return "TYPE_GUARD_MISMATCH";
         case BailoutReason::Int64Overflow:            return "INT64_OVERFLOW";
         case BailoutReason::ZeroDivision:             return "ZERO_DIVISION";
-        case BailoutReason::FloatNaNSortFallback:     return "FLOAT_NAN_SORT_FALLBACK";
+        case BailoutReason::BoundsOrRangeFallback:    return "BOUNDS_OR_RANGE_FALLBACK";
         case BailoutReason::WatcherInvalidated:       return "WATCHER_INVALIDATED";
         case BailoutReason::CalleeException:          return "CALLEE_EXCEPTION";
         case BailoutReason::NonContiguousBuffer:      return "NON_CONTIGUOUS_BUFFER";

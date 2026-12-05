@@ -1,0 +1,187 @@
+"""Dedicated structured debugging & fault-bisection surface for Fulmen JIT.
+
+Provides deterministic state observation and O(log N) compile-fuel bisection:
+  - `snapshot(fn, sample_args=())`: aligns CPython 3.15 adaptive bytecode,
+    FlatSSA IR, register allocation, and symmetric ARM64 + x86_64 machine code.
+  - `bisect_command(cmd)`: isolates the exact first compiled function causing a
+    crash or output divergence across multi-module workloads via `FULMEN_MAX_COMPILES`.
+
+CLI usage:
+  python -m fulmen.debug inspect pkg.mod:Class.method --args "[1.0, 2.0]" [--json]
+  python -m fulmen.debug bisect -- python path/to/workload.py
+"""
+
+from __future__ import annotations
+import argparse
+import ast
+import dis
+import importlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+import fulmen
+
+
+def snapshot(fn: Any, sample_args: tuple[Any, ...] | list[Any] = ()) -> dict[str, Any]:
+    """Return a typed tri-layer snapshot (CPython 3.15 IC bytecode + SSA + dual-ISA ASM)."""
+    args_tup = tuple(sample_args)
+    arm = fulmen.compile_dry_run(fn, args_tup, arch="arm64")
+    x64 = fulmen.compile_dry_run(fn, args_tup, arch="x86_64")
+    bc_rows = [
+        {
+            "offset": ins.offset,
+            "line": ins.positions.lineno if ins.positions else None,
+            "opname": ins.opname,
+            "baseopname": ins.baseopname,
+            "arg": ins.arg,
+            "argrepr": ins.argrepr,
+        }
+        for ins in dis.get_instructions(fn, adaptive=True)
+    ]
+    st = fulmen.stats()
+    return {
+        "schema": "fulmen.debug.snapshot.v1",
+        "qualname": fn.__qualname__,
+        "filename": fn.__code__.co_filename,
+        "firstlineno": fn.__code__.co_firstlineno,
+        "ic_contract_verified": st.get("ic_contract_verified", False),
+        "ok": bool(arm["ok"] and x64["ok"]),
+        "error": arm.get("error") or x64.get("error", ""),
+        "used_type_hints": arm.get("used_type_hints", False),
+        "bytecode": bc_rows,
+        "flat_ssa": arm.get("flat_ssa", []),
+        "reg_alloc": arm.get("reg_alloc", []),
+        "intrinsics": arm.get("lowered_intrinsics", []),
+        "missed_optimizations": arm.get("missed_optimizations", []),
+        "arm64": {"code_bytes": arm.get("code_bytes", 0), "asm": arm.get("ir_asm_map", [])},
+        "x86_64": {"code_bytes": x64.get("code_bytes", 0), "asm": x64.get("ir_asm_map", [])},
+    }
+
+
+def _run_probe(cmd: list[str], env_patch: dict[str, str], timeout_sec: float) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    py_dir = os.path.dirname(os.path.dirname(os.path.abspath(fulmen.__file__)))
+    cur_pp = env.get("PYTHONPATH", "")
+    if py_dir not in cur_pp.split(os.pathsep):
+        env["PYTHONPATH"] = f"{py_dir}{os.pathsep}{cur_pp}" if cur_pp else py_dir
+    env.update(env_patch)
+    return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout_sec)
+
+
+def bisect_command(cmd: list[str], *, warmup: int = 2, timeout_sec: float = 60.0) -> dict[str, Any]:
+    """Isolate the first compiled function causing crash or stdout mismatch in O(log N) runs."""
+    base = _run_probe(cmd, {"FULMEN": "0", "FULMEN_MAX_COMPILES": "0"}, timeout_sec)
+    with tempfile.NamedTemporaryFile(mode="w+", suffix=".jsonl", delete=False) as tf:
+        trace_path = tf.name
+    try:
+        full = _run_probe(
+            cmd,
+            {"FULMEN": str(warmup), "FULMEN_DEBUG": "1", "FULMEN_TRACE_COMPILES": trace_path},
+            timeout_sec,
+        )
+        units: list[dict[str, Any]] = []
+        if os.path.exists(trace_path):
+            with open(trace_path, encoding="utf-8") as fp:
+                units = [json.loads(ln) for ln in fp if ln.strip()]
+
+        def matches_base(cp: subprocess.CompletedProcess[str]) -> bool:
+            return cp.returncode == base.returncode and cp.stdout == base.stdout
+
+        if matches_base(full):
+            return {
+                "schema": "fulmen.debug.bisect.v1",
+                "status": "clean",
+                "compiled_count": len(units),
+                "baseline_rc": base.returncode,
+            }
+
+        lo, hi = 1, max(len(units), 1)
+        steps = 0
+        fail_run = full
+        while lo < hi:
+            mid = (lo + hi) // 2
+            steps += 1
+            probe = _run_probe(
+                cmd,
+                {"FULMEN": str(warmup), "FULMEN_DEBUG": "1", "FULMEN_MAX_COMPILES": str(mid)},
+                timeout_sec,
+            )
+            if matches_base(probe):
+                lo = mid + 1
+            else:
+                hi = mid
+                fail_run = probe
+
+        culprit = units[lo - 1] if 1 <= lo <= len(units) else {"seq": lo, "qualname": "<unknown>"}
+        return {
+            "schema": "fulmen.debug.bisect.v1",
+            "status": "isolated",
+            "compiled_count": len(units),
+            "bisect_steps": steps,
+            "culprit": culprit,
+            "baseline_rc": base.returncode,
+            "failure_rc": fail_run.returncode,
+            "stderr_tail": fail_run.stderr[-2000:],
+        }
+    finally:
+        if os.path.exists(trace_path):
+            os.remove(trace_path)
+
+
+def _resolve_target(spec: str) -> Any:
+    mod_name, _, attr_path = spec.partition(":")
+    if not attr_path:
+        raise ValueError(f"Expected 'module:qualname', got {spec!r}")
+    obj: Any = importlib.import_module(mod_name)
+    for part in attr_path.split("."):
+        obj = getattr(obj, part)
+    return obj
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="python -m fulmen.debug")
+    sub = ap.add_subparsers(dest="subcmd", required=True)
+
+    p_ins = sub.add_parser("inspect", help="Snapshot bytecode, FlatSSA, and dual-ISA ASM")
+    p_ins.add_argument("target", help="Import path 'module:func' or 'module:Class.method'")
+    p_ins.add_argument("--args", default="()", help="Python literal sample args tuple/list")
+    p_ins.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_bis = sub.add_parser("bisect", help="Bisect compile fuel across a target command")
+    p_bis.add_argument("--warmup", type=int, default=2)
+    p_bis.add_argument("--timeout", type=float, default=60.0)
+    p_bis.add_argument("--json", action="store_true")
+    p_bis.add_argument("cmd", nargs=argparse.REMAINDER)
+
+    ns = ap.parse_args(argv)
+    if ns.subcmd == "inspect":
+        fn = _resolve_target(ns.target)
+        sargs = ast.literal_eval(ns.args)
+        snap = snapshot(fn, sargs if isinstance(sargs, (tuple, list)) else (sargs,))
+        if ns.json:
+            print(json.dumps(snap, indent=2))
+        else:
+            print(f"=== Fulmen Snapshot: {snap['qualname']} ({snap['filename']}:{snap['firstlineno']}) ===")
+            print(f"ok={snap['ok']} hints={snap['used_type_hints']} arm64={snap['arm64']['code_bytes']}B x86_64={snap['x86_64']['code_bytes']}B")
+            for s in snap["flat_ssa"]:
+                print("  SSA:", s)
+            for a in snap["arm64"]["asm"][:24]:
+                print(f"  ARM64 +{a['offset']:04x} [L{a['py_line']}] {a['asm']}")
+        return 0 if snap["ok"] else 1
+
+    cmd = list(ns.cmd)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        ap.error("bisect requires a command after '--'")
+    res = bisect_command(cmd, warmup=ns.warmup, timeout_sec=ns.timeout)
+    print(json.dumps(res, indent=2))
+    return 0 if res["status"] == "clean" else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
