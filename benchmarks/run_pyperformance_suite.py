@@ -33,6 +33,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--warmup", type=int, default=8)
     ap.add_argument("--timeout", type=float, default=90.0)
+    ap.add_argument("--start", type=int, default=0)
+    ap.add_argument("--end", type=int, default=0)
     ap.add_argument("--json-out", default="")
     ns = ap.parse_args()
 
@@ -43,6 +45,9 @@ def main() -> int:
     pkg_dir = os.path.dirname(os.path.abspath(pyperformance.__file__))
     bm_root = os.path.join(pkg_dir, "data-files", "benchmarks")
     all_bms = discover_all_benchmarks(bm_root)
+    if ns.end > 0 or ns.start > 0:
+        end_idx = ns.end if ns.end > 0 else len(all_bms)
+        all_bms = all_bms[ns.start : end_idx]
 
     print(
         f"Discovered {len(all_bms)} unfiltered pyperformance {pyperformance.__version__} "
