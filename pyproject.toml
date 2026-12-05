@@ -1,0 +1,24 @@
+[build-system]
+requires = ["scikit-build-core>=0.10"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "fulmen"
+version = "0.3.0"
+description = "Minimalist C++20 + Google Highway + PulseGC JIT compiler for stock CPython 3.14+"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.14"
+keywords = ["jit", "compiler", "simd", "cpython", "arm64", "x86_64", "pulsegc"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
+]
+
+[project.scripts]
+fulmen = "fulmen.cli:main"
+
+[tool.scikit-build]
+wheel.packages = ["python/fulmen"]

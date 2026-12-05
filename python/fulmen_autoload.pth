@@ -1,0 +1,1 @@
+import os; os.environ.get("FULMEN", "").strip() not in ("", "0", "false", "False") and __import__("fulmen")
