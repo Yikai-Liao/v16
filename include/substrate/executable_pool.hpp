@@ -1,39 +1,36 @@
 #pragma once
 
+// ============================================================================
+// Co-Located W^X Executable Slab Pool
+// ----------------------------------------------------------------------------
+// Packs compiled functions at 64-byte alignment into shared 2 MiB W^X slabs to
+// minimize I-TLB misses across JIT call graphs and eliminate per-fn mmap calls.
+// ============================================================================
+
 #include "substrate/mach_ir.hpp"
 
 #include <cstddef>
+#include <memory>
 #include <string_view>
 
 namespace fulmen::substrate {
 
+struct ExecutableSlab;
+
 class ExecutableCodeHandle {
 public:
     ExecutableCodeHandle() = default;
-    ExecutableCodeHandle(void* base, size_t total_bytes, void* entry_fn) noexcept
-        : base_(base), total_bytes_(total_bytes), entry_fn_(entry_fn) {}
-    ~ExecutableCodeHandle() { release(); }
-
-    ExecutableCodeHandle(const ExecutableCodeHandle&) = delete;
-    ExecutableCodeHandle& operator=(const ExecutableCodeHandle&) = delete;
-
-    ExecutableCodeHandle(ExecutableCodeHandle&& o) noexcept
-        : base_(o.base_), total_bytes_(o.total_bytes_), entry_fn_(o.entry_fn_) {
-        o.base_ = nullptr; o.total_bytes_ = 0; o.entry_fn_ = nullptr;
-    }
-    ExecutableCodeHandle& operator=(ExecutableCodeHandle&& o) noexcept {
-        if (this != &o) { release(); base_ = o.base_; total_bytes_ = o.total_bytes_; entry_fn_ = o.entry_fn_; o.base_ = nullptr; o.total_bytes_ = 0; o.entry_fn_ = nullptr; }
-        return *this;
-    }
+    ExecutableCodeHandle(std::shared_ptr<ExecutableSlab> slab, size_t code_bytes, void* entry_fn) noexcept
+        : slab_(std::move(slab)), code_bytes_(code_bytes), entry_fn_(entry_fn) {}
 
     bool valid() const noexcept { return entry_fn_ != nullptr; }
-    size_t code_bytes() const noexcept { return total_bytes_; }
+    size_t code_bytes() const noexcept { return code_bytes_; }
     template <typename FnPtr> FnPtr entry_as() const noexcept { return reinterpret_cast<FnPtr>(entry_fn_); }
-    void release() noexcept;
+    void release() noexcept { slab_.reset(); code_bytes_ = 0; entry_fn_ = nullptr; }
 
 private:
-    void* base_ = nullptr;
-    size_t total_bytes_ = 0;
+    std::shared_ptr<ExecutableSlab> slab_;
+    size_t code_bytes_ = 0;
     void* entry_fn_ = nullptr;
 };
 

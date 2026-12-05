@@ -1,39 +1,49 @@
 #pragma once
 
+// ============================================================================
+// Unified64 Machine IR (`ARM64` & `X86_64` 100% Symmetric Contract, Zero Nop)
+// ----------------------------------------------------------------------------
+// Every `MachOp` lowers identically on ARM64 and x86_64 with exact per-call
+// caller-saved register preservation and frame-pointer preservation.
+// ============================================================================
+
 #include "substrate/arch_traits.hpp"
 #include "substrate/bedrock_hooks.hpp"
 
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
 namespace fulmen::substrate {
 
 enum class MachOp : uint8_t {
-    Nop = 0, MovImm64, LoadConstPool, LoadConstF64, MovReg, MovF64,
-    LoadI64, LoadU32, LoadS32, LoadU8, StoreI64, StoreI32, LoadF64, StoreF64,
+    MovImm64 = 0, LoadConstPool, LoadConstF64, MovReg, MovF64, StackSlotAddr,
+    LoadI64, LoadU32, LoadS32, LoadU8, StoreI64, StoreI32, StoreU8, LoadF64, StoreF64,
     AddI64, SubI64, MulI64, AndI64, OrI64, XorI64, ShlI64, SarI64, NegI64, SelectI64,
-    AddI64Ovf, SubI64Ovf, MulI64Ovf,
-    CvtI64ToF64, CvtF64ToI64,
+    AddImmI64, SubImmI64, AddI64Ovf, SubI64Ovf, MulI64Ovf,
+    CvtI64ToF64, CvtF64ToI64, BitcastF64ToI64, BitcastI64ToF64,
     AddF64, SubF64, MulF64, DivF64, NegF64, SqrtF64, AbsF64, SelectF64,
     CmpI64, CmpF64,
-    Label, Jump, BranchZero, BranchNonZero, BranchCmpI64,
-    CallConstPtrI64, CallConstPtrF64, RetI64,
+    Label, Jump, BranchZero, BranchNonZero, BranchCmpI64, BranchCmpImmI64, BranchCmpF64,
+    CallConstPtrI64, CallRegI64, CallConstPtrF64, CallConstPtrBoxF64,
+    CallSelfI64, CallSelfF64, RetI64, RetF64,
 };
 
 enum class CondCode : uint8_t { Eq = 0, Ne = 1, Lt = 2, Le = 3, Gt = 4, Ge = 5 };
 constexpr uint16_t kInvalidVReg = 0xFFFF;
 
 struct MachInst {
-    MachOp op = MachOp::Nop;
+    MachOp op = MachOp::MovImm64;
     CondCode cond = CondCode::Eq;
     bool is_cold_call = false;
     uint8_t num_call_args = 0;
     uint16_t dst = kInvalidVReg;
     uint16_t lhs = kInvalidVReg;
     uint16_t rhs = kInvalidVReg;
-    uint16_t extra_arg2 = kInvalidVReg;
-    uint16_t extra_arg3 = kInvalidVReg;
+    uint16_t fn_vreg = kInvalidVReg;
+    std::array<uint16_t, 6> call_args{kInvalidVReg, kInvalidVReg, kInvalidVReg, kInvalidVReg, kInvalidVReg, kInvalidVReg};
     uint16_t target_label = 0;
     uint16_t const_idx = 0;
     int32_t imm32 = 0;
@@ -45,14 +55,19 @@ struct MachInst {
 struct ConstPoolEntry { uint64_t raw_bits = 0; std::string sym_label; };
 
 struct MachProgram {
-    uint8_t num_int_params = 0;
+    uint8_t num_params = 0;
+    uint32_t scratch_bytes = 0;
     uint16_t num_vregs = 0;
     uint16_t num_labels = 0;
     std::vector<bool> vreg_is_float;
     std::vector<ConstPoolEntry> const_pool;
     std::vector<MachInst> insts;
 
-    uint16_t new_vreg(bool is_float = false) { uint16_t id = num_vregs++; vreg_is_float.push_back(is_float); return id; }
+    uint16_t new_vreg(bool is_float = false) {
+        uint16_t id = num_vregs++;
+        vreg_is_float.push_back(is_float);
+        return id;
+    }
     uint16_t new_label() { return num_labels++; }
 
     uint16_t add_const_u64(uint64_t bits, std::string label) {
@@ -63,15 +78,18 @@ struct MachProgram {
         return id;
     }
     uint16_t add_const_f64(double val, std::string label) {
-        uint64_t bits = 0; __builtin_memcpy(&bits, &val, sizeof(double));
+        uint64_t bits = 0;
+        std::memcpy(&bits, &val, sizeof(double));
         return add_const_u64(bits, std::move(label));
     }
 
     void emit(MachInst mi) { insts.push_back(mi); }
     uint16_t imm_i64(int64_t v, uint32_t line = 0, uint32_t sid = 0) {
         uint16_t r = new_vreg(false);
-        if (v >= -32768 && v <= 65535) insts.push_back(MachInst{.op = MachOp::MovImm64, .dst = r, .imm64 = v, .ssa_id = sid, .py_line = line});
-        else insts.push_back(MachInst{.op = MachOp::LoadConstPool, .dst = r, .const_idx = add_const_u64(uint64_t(v), "imm64"), .ssa_id = sid, .py_line = line});
+        if (v >= -65536 && v <= 65535)
+            insts.push_back(MachInst{.op = MachOp::MovImm64, .dst = r, .imm64 = v, .ssa_id = sid, .py_line = line});
+        else
+            insts.push_back(MachInst{.op = MachOp::LoadConstPool, .dst = r, .const_idx = add_const_u64(uint64_t(v), "imm64"), .ssa_id = sid, .py_line = line});
         return r;
     }
     uint16_t imm_f64(double v, uint32_t line = 0, uint32_t sid = 0) {
@@ -80,13 +98,24 @@ struct MachProgram {
         return r;
     }
     uint16_t ld_cp(uint16_t ci, uint32_t line = 0, uint32_t sid = 0) {
-        uint16_t r = new_vreg(false); insts.push_back(MachInst{.op = MachOp::LoadConstPool, .dst = r, .const_idx = ci, .ssa_id = sid, .py_line = line}); return r;
+        uint16_t r = new_vreg(false);
+        insts.push_back(MachInst{.op = MachOp::LoadConstPool, .dst = r, .const_idx = ci, .ssa_id = sid, .py_line = line});
+        return r;
+    }
+    uint16_t stack_addr(int32_t off, uint32_t line = 0, uint32_t sid = 0) {
+        uint16_t r = new_vreg(false);
+        insts.push_back(MachInst{.op = MachOp::StackSlotAddr, .dst = r, .imm32 = off, .ssa_id = sid, .py_line = line});
+        return r;
     }
     uint16_t ld_i64(uint16_t b, int32_t off, uint32_t line = 0, uint32_t sid = 0) {
-        uint16_t r = new_vreg(false); insts.push_back(MachInst{.op = MachOp::LoadI64, .dst = r, .lhs = b, .imm32 = off, .ssa_id = sid, .py_line = line}); return r;
+        uint16_t r = new_vreg(false);
+        insts.push_back(MachInst{.op = MachOp::LoadI64, .dst = r, .lhs = b, .imm32 = off, .ssa_id = sid, .py_line = line});
+        return r;
     }
     uint16_t ld_f64(uint16_t b, int32_t off, uint32_t line = 0, uint32_t sid = 0) {
-        uint16_t r = new_vreg(true); insts.push_back(MachInst{.op = MachOp::LoadF64, .dst = r, .lhs = b, .imm32 = off, .ssa_id = sid, .py_line = line}); return r;
+        uint16_t r = new_vreg(true);
+        insts.push_back(MachInst{.op = MachOp::LoadF64, .dst = r, .lhs = b, .imm32 = off, .ssa_id = sid, .py_line = line});
+        return r;
     }
     void st_i64(uint16_t b, int32_t off, uint16_t v, uint32_t line = 0, uint32_t sid = 0) {
         insts.push_back(MachInst{.op = MachOp::StoreI64, .lhs = b, .rhs = v, .imm32 = off, .ssa_id = sid, .py_line = line});
@@ -95,13 +124,28 @@ struct MachProgram {
         insts.push_back(MachInst{.op = MachOp::StoreF64, .lhs = b, .rhs = v, .imm32 = off, .ssa_id = sid, .py_line = line});
     }
     uint16_t bin_i64(MachOp op, uint16_t a, uint16_t b, uint32_t line = 0, uint32_t sid = 0) {
-        uint16_t r = new_vreg(false); insts.push_back(MachInst{.op = op, .dst = r, .lhs = a, .rhs = b, .ssa_id = sid, .py_line = line}); return r;
+        uint16_t r = new_vreg(false);
+        insts.push_back(MachInst{.op = op, .dst = r, .lhs = a, .rhs = b, .ssa_id = sid, .py_line = line});
+        return r;
+    }
+    uint16_t add_imm(uint16_t a, int32_t imm, uint32_t line = 0, uint32_t sid = 0) {
+        uint16_t r = new_vreg(false);
+        insts.push_back(MachInst{.op = MachOp::AddImmI64, .dst = r, .lhs = a, .imm32 = imm, .ssa_id = sid, .py_line = line});
+        return r;
     }
     uint16_t bin_f64(MachOp op, uint16_t a, uint16_t b, uint32_t line = 0, uint32_t sid = 0) {
-        uint16_t r = new_vreg(true); insts.push_back(MachInst{.op = op, .dst = r, .lhs = a, .rhs = b, .ssa_id = sid, .py_line = line}); return r;
+        uint16_t r = new_vreg(true);
+        insts.push_back(MachInst{.op = op, .dst = r, .lhs = a, .rhs = b, .ssa_id = sid, .py_line = line});
+        return r;
     }
     void br_cmp(CondCode cc, uint16_t a, uint16_t b, uint16_t lbl, uint32_t line = 0, uint32_t sid = 0) {
         insts.push_back(MachInst{.op = MachOp::BranchCmpI64, .cond = cc, .lhs = a, .rhs = b, .target_label = lbl, .ssa_id = sid, .py_line = line});
+    }
+    void br_cmp_imm(CondCode cc, uint16_t a, int32_t imm, uint16_t lbl, uint32_t line = 0, uint32_t sid = 0) {
+        insts.push_back(MachInst{.op = MachOp::BranchCmpImmI64, .cond = cc, .lhs = a, .target_label = lbl, .imm32 = imm, .ssa_id = sid, .py_line = line});
+    }
+    void br_fcmp(CondCode cc, uint16_t a, uint16_t b, uint16_t lbl, uint32_t line = 0, uint32_t sid = 0) {
+        insts.push_back(MachInst{.op = MachOp::BranchCmpF64, .cond = cc, .lhs = a, .rhs = b, .target_label = lbl, .ssa_id = sid, .py_line = line});
     }
     void mark(uint16_t lbl, uint32_t line = 0) { insts.push_back(MachInst{.op = MachOp::Label, .target_label = lbl, .py_line = line}); }
     void jmp(uint16_t lbl, uint32_t line = 0, uint32_t sid = 0) { insts.push_back(MachInst{.op = MachOp::Jump, .target_label = lbl, .ssa_id = sid, .py_line = line}); }
