@@ -3,6 +3,7 @@
 
 #include <cstdlib>
 #include <new>
+#include <vector>
 
 #if defined(FULMEN_HAS_PULSEGC)
 #include <pulse/lexical_arena.hpp>
@@ -64,11 +65,20 @@ void submit_background_task(void (*fn)(void*) noexcept, void* ctx) noexcept {
     fn(ctx);
 }
 
+#if !defined(FULMEN_HAS_PULSEGC)
+namespace {
+inline std::vector<void*>& tls_fallback_arena() noexcept {
+    thread_local std::vector<void*> vec;
+    return vec;
+}
+} // namespace
+#endif
+
 extern "C" uint64_t fulmen_local_enter() noexcept {
 #if defined(FULMEN_HAS_PULSEGC)
     return pulse::lexical_region::enter();
 #else
-    return 0ULL;
+    return uint64_t(tls_fallback_arena().size());
 #endif
 }
 
@@ -76,7 +86,9 @@ extern "C" void* fulmen_local_alloc(size_t bytes) noexcept {
 #if defined(FULMEN_HAS_PULSEGC)
     return pulse::lexical_region::alloc(bytes);
 #else
-    return std::malloc(bytes ? bytes : 16u);
+    void* p = std::malloc(bytes ? bytes : 16u);
+    if (p) tls_fallback_arena().push_back(p);
+    return p;
 #endif
 }
 
@@ -84,7 +96,11 @@ extern "C" void fulmen_local_leave(uint64_t mark) noexcept {
 #if defined(FULMEN_HAS_PULSEGC)
     pulse::lexical_arena::leave(mark);
 #else
-    (void)mark;
+    auto& vec = tls_fallback_arena();
+    while (vec.size() > size_t(mark)) {
+        std::free(vec.back());
+        vec.pop_back();
+    }
 #endif
 }
 

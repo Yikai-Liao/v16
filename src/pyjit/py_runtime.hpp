@@ -43,6 +43,50 @@ static_assert(offsetof(PyTypeObject, tp_basicsize) == 32);
 
 inline constexpr int32_t kTpVersionOff = int32_t(offsetof(PyTypeObject, tp_version_tag));
 
+// Single-authority CPython 3.15+ wordcode decoder (`EXTENDED_ARG` + PEP 659 caches).
+// `pc` is the logical start offset (including any `EXTENDED_ARG` prefix, matching all
+// CPython jump targets); `cache_ptr` points immediately after the real opcode word;
+// `npc` is the offset after inline cache words (base for relative jump offsets).
+struct DecodedBc {
+    Py_ssize_t pc = 0;
+    Py_ssize_t npc = 0;
+    uint8_t raw_op = 0;
+    uint8_t base_op = 0;
+    int arg = 0;
+    const _Py_CODEUNIT* cache_ptr = nullptr;
+    uint32_t py_line = 0;
+};
+
+template <typename Fn>
+inline bool for_each_bytecode(PyCodeObject* co, Fn&& cb) {
+    if (!co) return false;
+    const _Py_CODEUNIT* bc = _PyCode_CODE(co);
+    const Py_ssize_t len = Py_SIZE(co);
+    Py_ssize_t prefix_pc = -1;
+    uint32_t ext = 0;
+    for (Py_ssize_t cur = 0; cur < len;) {
+        const uint8_t rop = bc[cur].op.code;
+        const uint8_t bop = _PyOpcode_Deopt[rop];
+        if (bop == EXTENDED_ARG) {
+            if (prefix_pc < 0) prefix_pc = cur;
+            ext = (ext | uint32_t(bc[cur].op.arg)) << 8;
+            ++cur;
+            continue;
+        }
+        const Py_ssize_t logical_pc = (prefix_pc >= 0) ? prefix_pc : cur;
+        const int full_arg = int(ext | uint32_t(bc[cur].op.arg));
+        const Py_ssize_t next_pc = cur + 1 + _PyOpcode_Caches[bop];
+        const int rln = PyCode_Addr2Line(co, int(cur * 2));
+        DecodedBc ins{logical_pc, next_pc, rop, bop, full_arg, bc + cur + 1,
+                      uint32_t(rln > 0 ? rln : co->co_firstlineno)};
+        prefix_pc = -1;
+        ext = 0;
+        if (!cb(ins)) return false;
+        cur = next_pc;
+    }
+    return true;
+}
+
 inline PyObject* get_common_const(int idx) noexcept {
     static PyObject* tbl[32] = {};
     static int count = -1;
@@ -363,8 +407,33 @@ inline PyObject* fulmen_rt_binop(int64_t op, PyObject* a, PyObject* b) noexcept 
 }
 
 inline int64_t fulmen_rt_richcmp(PyObject* a, PyObject* b, int64_t op) noexcept {
-    int r = PyObject_RichCompareBool(a, b, int(op));
-    return (r < 0) ? -1 : int64_t(r);
+    PyObject* res = PyObject_RichCompare(a, b, int(op));
+    if (!res) return -1;
+    int t = PyObject_IsTrue(res);
+    Py_DECREF(res);
+    return (t < 0) ? -1 : int64_t(t);
+}
+inline PyObject* fulmen_rt_richcmp_obj(PyObject* a, PyObject* b, int64_t op) noexcept {
+    return PyObject_RichCompare(a, b, int(op));
+}
+inline PyObject* fulmen_rt_f64_to_int(double x) noexcept {
+    return PyLong_FromDouble(x);
+}
+inline int64_t fulmen_rt_raise_div0() noexcept {
+    PyErr_SetString(PyExc_ZeroDivisionError, "division by zero");
+    return 0;
+}
+inline int64_t fulmen_rt_raise_neg_shift() noexcept {
+    PyErr_SetString(PyExc_ValueError, "negative shift count");
+    return 0;
+}
+inline int64_t fulmen_rt_raise_math_domain() noexcept {
+    PyErr_SetString(PyExc_ValueError, "math domain error");
+    return 0;
+}
+inline int64_t fulmen_rt_raise_unbound(PyObject* name) noexcept {
+    PyErr_Format(PyExc_UnboundLocalError, "cannot access local variable '%U' where it is not associated with a value", name);
+    return 0;
 }
 inline int64_t fulmen_rt_contains(PyObject* seq, PyObject* item, int64_t invert) noexcept {
     int r = PySequence_Contains(seq, item);

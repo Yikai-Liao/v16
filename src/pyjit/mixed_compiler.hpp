@@ -29,7 +29,6 @@ struct BytecodeCfg {
 
 inline BytecodeCfg analyze_bytecode_cfg(PyCodeObject* co) {
     BytecodeCfg cfg;
-    _Py_CODEUNIT* bc = _PyCode_CODE(co);
     const Py_ssize_t len = Py_SIZE(co);
     struct Node {
         Py_ssize_t pc = 0;
@@ -40,10 +39,10 @@ inline BytecodeCfg analyze_bytecode_cfg(PyCodeObject* co) {
     std::unordered_map<Py_ssize_t, size_t> pc2idx;
     std::unordered_map<Py_ssize_t, int> pred_cnt;
 
-    for (Py_ssize_t pc = 0; pc < len;) {
-        uint8_t b = _PyOpcode_Deopt[bc[pc].op.code];
-        int a = bc[pc].op.arg;
-        Py_ssize_t npc = pc + 1 + _PyOpcode_Caches[b];
+    rt::for_each_bytecode(co, [&](const rt::DecodedBc& ins) {
+        const uint8_t b = ins.base_op;
+        const int a = ins.arg;
+        const Py_ssize_t pc = ins.pc, npc = ins.npc;
         Node nd; nd.pc = pc;
         auto bit = [](int s) -> uint64_t { return (s >= 0 && s < 64) ? (1ULL << s) : 0ULL; };
 
@@ -88,8 +87,8 @@ inline BytecodeCfg analyze_bytecode_cfg(PyCodeObject* co) {
         cfg.all_defs |= nd.def_m;
         pc2idx[pc] = nodes.size();
         nodes.push_back(nd);
-        pc = npc;
-    }
+        return true;
+    });
     for (const auto& kv : pred_cnt) if (kv.second > 1) cfg.join_pcs.insert(kv.first);
 
     std::vector<uint64_t> lin(nodes.size(), 0);
@@ -109,19 +108,16 @@ inline BytecodeCfg analyze_bytecode_cfg(PyCodeObject* co) {
 
 inline HomeKind infer_home_kind_for_local(PyCodeObject* co, int slot, const std::vector<bool>& flt_acc,
                                           const std::vector<LocalHome>& param_homes) {
-    if (slot < int(flt_acc.size()) && flt_acc[size_t(slot)]) return HomeKind::Float64;
-    _Py_CODEUNIT* bc = _PyCode_CODE(co);
-    const Py_ssize_t len = Py_SIZE(co);
     bool si = false, sf = false, sb = false, so = false;
     uint8_t p1 = 0, p2 = 0, p3 = 0;
     int a1 = 0, a2 = 0, a3 = 0;
 
-    for (Py_ssize_t pc = 0; pc < len;) {
-        uint8_t b = _PyOpcode_Deopt[bc[pc].op.code];
-        int a = bc[pc].op.arg;
+    rt::for_each_bytecode(co, [&](const rt::DecodedBc& ins) {
+        const uint8_t b = ins.base_op;
+        const int a = ins.arg;
+        if ((b == LOAD_FAST_CHECK || b == LOAD_FAST_AND_CLEAR) && a == slot) so = true;
         auto classify_prev = [&]() {
             if (p1 == FOR_ITER) {
-                // Check if preceded by `range(...)` + `GET_ITER` or typed list `GET_ITER`
                 if (p2 == GET_ITER && p3 == CALL) { si = true; return; }
                 if (p2 == GET_ITER && (p3 == LOAD_FAST || p3 == LOAD_FAST_BORROW) && a3 < int(param_homes.size())) {
                     if (param_homes[size_t(a3)].elem_vt == ValType::Float64) { sf = true; return; }
@@ -130,7 +126,7 @@ inline HomeKind infer_home_kind_for_local(PyCodeObject* co, int slot, const std:
                 so = true; return;
             }
             if (p1 == LOAD_SMALL_INT) { si = true; return; }
-            if (p1 == LOAD_CONST) {
+            if (p1 == LOAD_CONST && a1 < PyTuple_GET_SIZE(co->co_consts)) {
                 PyObject* c = PyTuple_GET_ITEM(co->co_consts, a1);
                 if (PyBool_Check(c)) sb = true;
                 else if (PyFloat_CheckExact(c)) sf = true;
@@ -138,7 +134,7 @@ inline HomeKind infer_home_kind_for_local(PyCodeObject* co, int slot, const std:
                 else so = true;
                 return;
             }
-            if (p1 == COMPARE_OP || p1 == IS_OP || p1 == CONTAINS_OP || p1 == UNARY_NOT || p1 == TO_BOOL) {
+            if ((p1 == COMPARE_OP && (a1 & 16)) || p1 == IS_OP || p1 == CONTAINS_OP || p1 == UNARY_NOT || p1 == TO_BOOL) {
                 sb = true; return;
             }
             if (p1 == LOAD_FAST || p1 == LOAD_FAST_BORROW) {
@@ -156,7 +152,6 @@ inline HomeKind infer_home_kind_for_local(PyCodeObject* co, int slot, const std:
                 if (bop == 11) { sf = true; return; }
                 if (bop == 1 || bop == 2 || bop == 3 || bop == 6 || bop == 7 || bop == 9 || bop == 12) { si = true; return; }
                 if (bop == 0 || bop == 5 || bop == 10) {
-                    // Preserve float if function has float constants or float params
                     bool any_f = sf;
                     for (const auto& ph : param_homes) if (ph.kind == HomeKind::Float64) any_f = true;
                     if (!any_f) {
@@ -178,10 +173,11 @@ inline HomeKind infer_home_kind_for_local(PyCodeObject* co, int slot, const std:
         else if (b == LOAD_FAST_AND_CLEAR && a == slot) so = true;
 
         p3 = p2; a3 = a2; p2 = p1; a2 = a1; p1 = b; a1 = a;
-        pc += 1 + _PyOpcode_Caches[b];
-    }
+        return true;
+    });
 
     if (so) return HomeKind::PySlot;
+    if (slot < int(flt_acc.size()) && flt_acc[size_t(slot)]) return HomeKind::Float64;
     if (sf && !sb) return HomeKind::Float64;
     if (si && !sf && !sb) return HomeKind::Int64;
     if (sb && !si && !sf) return HomeKind::Bool;

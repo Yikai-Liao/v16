@@ -57,7 +57,7 @@ struct alignas(16) FlatSsaInst {
 };
 static_assert(sizeof(FlatSsaInst) == 16, "FlatSsaInst must be 16 bytes");
 
-using JitNativeEntryFn = PyObject* (*)(PyObject* const* args, int64_t nargs, void* unit_ctx, int64_t* out_bailout);
+using JitNativeEntryFn = PyObject* (*)(PyObject* const* args, int64_t nargs, void* callable_ctx, int64_t* out_bailout);
 
 struct CompiledPyUnit {
     uint32_t code_id = 0;
@@ -87,6 +87,7 @@ struct CompiledPyUnit {
 };
 
 std::vector<ParamHint> extract_param_hints(PyFunctionObject* fn, PyCodeObject* co) noexcept;
+bool can_jit_bytecode(PyCodeObject* co, bool& out_has_loop) noexcept;
 bool verify_cpython_ic_contract(std::string& out_detail) noexcept;
 
 std::shared_ptr<CompiledPyUnit> compile_python_function(

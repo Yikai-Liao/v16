@@ -161,7 +161,7 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
             case MachOp::AddImmI64: case MachOp::SubImmI64: {
                 uint8_t a = ld_g(ins.lhs, 16), d = plan.vregs[ins.dst].spilled ? 16 : plan.vregs[ins.dst].phys_reg;
                 bool sub = (ins.op == MachOp::SubImmI64);
-                int32_t v = ins.imm32;
+                int64_t v = ins.imm32;
                 if (v < 0) { sub = !sub; v = -v; }
                 if (v >= 0 && v < 4096) emit32((sub ? 0xD1000000u : 0x91000000u) | (uint32_t(v) << 10) | (uint32_t(a) << 5) | d, sub ? "sub imm" : "add imm");
                 else { mov_imm(17, ins.imm32); emit32((ins.op == MachOp::SubImmI64 ? 0xCB110000u : 0x8B110000u) | (uint32_t(a) << 5) | d, "alu imm"); }

@@ -1,10 +1,7 @@
 #define PY_SSIZE_T_CLEAN
 #define Py_BUILD_CORE
 #include <Python.h>
-#include <opcode_ids.h>
 #include <internal/pycore_ceval.h>
-#include <internal/pycore_code.h>
-#include <internal/pycore_opcode_metadata.h>
 
 #include "pyjit/flat_ssa.hpp"
 #include "substrate/bedrock_hooks.hpp"
@@ -108,19 +105,7 @@ bool can_jit(PyCodeObject* co, bool& has_loop) noexcept {
         const char* cnm = PyUnicode_AsUTF8(co->co_name);
         if (cnm && std::strcmp(cnm, "__annotate__") == 0) return false;
     }
-    _Py_CODEUNIT* bc = _PyCode_CODE(co);
-    bool work = false;
-    for (Py_ssize_t pc = 0; pc < Py_SIZE(co);) {
-        const uint8_t b = _PyOpcode_Deopt[bc[pc].op.code];
-        if (b == FOR_ITER || b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT) { has_loop = true; work = true; }
-        else if (b == BINARY_OP || b == BINARY_SLICE || b == STORE_SLICE || b == COMPARE_OP || b == CONTAINS_OP ||
-                 b == UNARY_NEGATIVE || b == UNARY_NOT || b == UNARY_INVERT || b == CALL || b == CALL_KW ||
-                 b == LOAD_ATTR || b == STORE_ATTR || b == LOAD_SUPER_ATTR || b == STORE_SUBSCR) work = true;
-        else if (b == PUSH_EXC_INFO || b == WITH_EXCEPT_START || b == YIELD_VALUE || b == SEND ||
-                 b == IMPORT_NAME || b == DELETE_SUBSCR || b == DELETE_ATTR || b == DELETE_FAST) return false;
-        pc += 1 + _PyOpcode_Caches[b];
-    }
-    return work;
+    return fulmen::pyjit::can_jit_bytecode(co, has_loop);
 }
 
 inline bool fn_has_annotations(PyFunctionObject* fn) noexcept {
@@ -307,7 +292,7 @@ extern "C" PyObject* jit_trampoline(PyObject* callable, PyObject* const* args, s
     }
 
     int64_t bcode = 0;
-    PyObject* res = u->exec_handle.entry_as<JitNativeEntryFn>()(const_cast<PyObject* const*>(eff_a), int64_t(eff_n), u.get(), &bcode);
+    PyObject* res = u->exec_handle.entry_as<JitNativeEntryFn>()(const_cast<PyObject* const*>(eff_a), int64_t(eff_n), callable, &bcode);
     if (__builtin_expect(res != nullptr, 1)) {
 #if defined(Py_GIL_DISABLED)
         u->native_calls.fetch_add(1, std::memory_order_relaxed);

@@ -310,6 +310,100 @@ class TestFulmenConformance(unittest.TestCase):
         self.assertEqual(bis["culprit"]["qualname"], "f3")
         self.assertLessEqual(bis["bisect_steps"], 3)
 
+    def test_semantic_edge_contracts(self):
+        # 1. Shared PyCodeObject closures read their own func_closure via callable_ctx
+        def make_scaler(k):
+            @fulmen.jit
+            def apply(n: int) -> int:
+                s = 0
+                for i in range(n):
+                    s += i + k
+                return s
+            return apply
+
+        c10, c25 = make_scaler(10), make_scaler(25)
+        for _ in range(4):
+            self.assertEqual(c10(5), sum(i + 10 for i in range(5)))
+            self.assertEqual(c25(5), sum(i + 25 for i in range(5)))
+        self.assertTrue(fulmen.inspect(c10).get("compiled"))
+
+        # 2. LOAD_FAST_CHECK raises UnboundLocalError without crashing
+        @fulmen.jit
+        def maybe_unbound(flag: bool) -> object:
+            for _ in range(2):
+                if flag:
+                    val = "ok_val"
+            return val
+
+        self.assertEqual(maybe_unbound(True), "ok_val")
+        with self.assertRaises(UnboundLocalError):
+            maybe_unbound(False)
+
+        # 3. Non-bool COMPARE_OP rich comparison & bool bitwise preservation
+        class SymExpr:
+            def __init__(self, name): self.name = name
+            def __eq__(self, other): return ("eq_node", self.name, other)
+
+        @fulmen.jit
+        def cmp_rich_and_bool(e, rhs, b1: bool, b2: bool):
+            for _ in range(2):
+                r = (e == rhs)
+                bx = (b1 ^ b2) & True
+            return r, bx
+
+        ro, bo = cmp_rich_and_bool(SymExpr("x"), 7, True, False)
+        self.assertEqual(ro, ("eq_node", "x", 7))
+        self.assertIs(bo, True)
+
+        # 4. int(float) arbitrary magnitude / NaN error & Sum1D Highway tiling
+        @fulmen.jit
+        def conv_f2i(x: float):
+            for _ in range(2):
+                out = int(x)
+            return out
+
+        self.assertEqual(conv_f2i(1e25), int(1e25))
+        with self.assertRaises(ValueError):
+            conv_f2i(float("nan"))
+
+        @fulmen.jit
+        def tiled_sum1d(xs: list[float]) -> float:
+            s = 0.0
+            for x in xs:
+                s += x
+            return s
+
+        vals = [float(i) * 0.5 for i in range(2050)]
+        self.assertAlmostEqual(tiled_sum1d(vals), sum(vals), places=9)
+        self.assertTrue(any(r["kernel"] == "hwy_tile::sum_f64[8KiB]" for r in fulmen.inspect(tiled_sum1d)["lowered_intrinsics"]))
+
+        # 5. Borrowed list[0] survival across mutation + zero side-effect replay on ZeroDivisionError
+        @fulmen.jit
+        def overwrite_head(xs: list):
+            for _ in range(1):
+                keep = xs[0]
+                xs[0] = "replaced"
+            return keep
+
+        unique_str = "".join(["u", "n", "i", "q", "_12345"])
+        box = [unique_str]
+        del unique_str
+        self.assertEqual(overwrite_head(box), "uniq_12345")
+
+        @fulmen.jit
+        def side_effect_then_div0(log: list, denom: int) -> int:
+            log.append(1)
+            for _ in range(1):
+                q = 10 // denom
+            return q
+
+        ev = []
+        self.assertEqual(side_effect_then_div0(ev, 2), 5)
+        self.assertEqual(ev, [1])
+        with self.assertRaises(ZeroDivisionError):
+            side_effect_then_div0(ev, 0)
+        self.assertEqual(ev, [1, 1])  # Exactly ONE append before ZeroDivisionError, zero replay!
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

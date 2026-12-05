@@ -91,7 +91,7 @@ inline uint16_t emit_unbox_f64(MachProgram& mp, uint16_t py_v, FrameSlot ok_slot
 }
 
 // Pass 1: L1-Tiled Google Highway Strip-Mined 1D Reductions & Map Comprehensions
-enum class TiledKind : uint8_t { None = 0, Sum1D, Dot1D, MapScaleBias, MapAbs };
+enum class TiledKind : uint8_t { None = 0, Sum1D, Dot1D, MapScaleBias };
 
 struct TiledPattern {
     TiledKind kind = TiledKind::None;
@@ -109,96 +109,110 @@ inline TiledPattern detect_tiled_pattern(PyFunctionObject* fn, PyCodeObject* co,
         return sample_args && fulmen_rt_seq_len_f64(sample_args[p]) >= 8;
     };
 
-    _Py_CODEUNIT* bc = _PyCode_CODE(co);
-    const Py_ssize_t len = Py_SIZE(co);
     struct Dec { uint8_t op; int arg; uint32_t line; };
     std::vector<Dec> ops;
-    for (Py_ssize_t pc = 0; pc < len;) {
-        uint8_t b = _PyOpcode_Deopt[bc[pc].op.code];
-        int a = bc[pc].op.arg;
-        int ln = PyCode_Addr2Line(co, int(pc * 2));
-        if (b != RESUME && b != NOP && b != NOT_TAKEN) ops.push_back({b, a, uint32_t(ln > 0 ? ln : co->co_firstlineno)});
-        pc += 1 + _PyOpcode_Caches[b];
-    }
+    rt::for_each_bytecode(co, [&](const rt::DecodedBc& ins) {
+        if (ins.base_op != RESUME && ins.base_op != NOP && ins.base_op != NOT_TAKEN)
+            ops.push_back({ins.base_op, ins.arg, ins.py_line});
+        return true;
+    });
+    auto is_ld_fast = [](const Dec& d, int slot) -> bool {
+        return (d.op == LOAD_FAST || d.op == LOAD_FAST_BORROW) && d.arg == slot;
+    };
     auto is_zero_const = [&](const Dec& d) -> bool {
         if (d.op == LOAD_SMALL_INT && d.arg == 0) return true;
-        if (d.op == LOAD_CONST) {
+        if (d.op == LOAD_CONST && d.arg < PyTuple_GET_SIZE(co->co_consts)) {
             PyObject* c = PyTuple_GET_ITEM(co->co_consts, d.arg);
-            return (PyFloat_CheckExact(c) && PyFloat_AS_DOUBLE(c) == 0.0) || (PyLong_CheckExact(c) && PyLong_AsLong(c) == 0);
+            return (PyFloat_CheckExact(c) && PyFloat_AS_DOUBLE(c) == 0.0) || (PyLong_CheckExact(c) && !PyBool_Check(c) && PyLong_AsLong(c) == 0);
         }
         return false;
     };
     auto const_f64 = [&](const Dec& d, double& out) -> bool {
         if (d.op == LOAD_SMALL_INT) { out = double(d.arg); return true; }
-        if (d.op == LOAD_CONST) {
+        if (d.op == LOAD_CONST && d.arg < PyTuple_GET_SIZE(co->co_consts)) {
             PyObject* c = PyTuple_GET_ITEM(co->co_consts, d.arg);
             if (PyFloat_CheckExact(c)) { out = PyFloat_AS_DOUBLE(c); return true; }
             if (PyLong_CheckExact(c) && !PyBool_Check(c)) { out = PyLong_AsDouble(c); return !PyErr_Occurred(); }
         }
         return false;
     };
+    auto is_global_named = [&](const Dec& d, const char* nm) -> bool {
+        if (d.op != LOAD_GLOBAL || (d.arg >> 1) >= PyTuple_GET_SIZE(co->co_names)) return false;
+        return PyUnicode_CompareWithASCIIString(PyTuple_GET_ITEM(co->co_names, d.arg >> 1), nm) == 0;
+    };
 
-    // 1. `s = 0.0; for x in xs: s += x; return s`
-    if (nargs == 1 && seq_ok(0) && ops.size() == 11 &&
+    // 1. Exact `s = 0.0; for x in xs: s += x; return s` (Python 3.15: 14 ops with END_FOR + POP_ITER)
+    if (nargs == 1 && seq_ok(0) && ops.size() == 14 &&
         is_zero_const(ops[0]) && ops[1].op == STORE_FAST &&
-        (ops[2].op == LOAD_FAST || ops[2].op == LOAD_FAST_BORROW) && ops[2].arg == 0 &&
-        ops[3].op == GET_ITER && ops[4].op == FOR_ITER && ops[5].op == STORE_FAST &&
+        is_ld_fast(ops[2], 0) && ops[3].op == GET_ITER && ops[4].op == FOR_ITER && ops[5].op == STORE_FAST &&
         (ops[6].op == LOAD_FAST_BORROW_LOAD_FAST_BORROW || ops[6].op == LOAD_FAST_LOAD_FAST) &&
         ((ops[6].arg >> 4) & 0xF) == ops[1].arg && (ops[6].arg & 0xF) == ops[5].arg &&
         ops[7].op == BINARY_OP && (ops[7].arg == 0 || ops[7].arg == 13) &&
-        ops[8].op == STORE_FAST && ops[8].arg == ops[1].arg) {
+        ops[8].op == STORE_FAST && ops[8].arg == ops[1].arg &&
+        (ops[9].op == JUMP_BACKWARD || ops[9].op == JUMP_BACKWARD_NO_INTERRUPT) &&
+        ops[10].op == END_FOR && ops[11].op == POP_ITER &&
+        is_ld_fast(ops[12], ops[1].arg) && ops[13].op == RETURN_VALUE) {
         return {TiledKind::Sum1D, 0, -1, -1, 1.0, 0.0, ops[4].line};
     }
 
-    // 2. `s = 0.0; for i in range(n): s += a[i] * b[i]; return s` (2 or 3 args)
-    for (size_t i = 0; i + 10 < ops.size(); ++i) {
-        if (ops[i].op == FOR_ITER && ops[i + 1].op == STORE_FAST) {
-            const int iv = ops[i + 1].arg;
-            // Match `LOAD_FAST_BORROW_LOAD_FAST_BORROW(s, a); LOAD_FAST i; BINARY_OP 26; LOAD_FAST_BORROW_LOAD_FAST_BORROW(b, i); BINARY_OP 26; BINARY_OP 5(*); BINARY_OP 13(+=); STORE_FAST s; JUMP_BACKWARD`
-            if (i + 10 < ops.size() &&
-                (ops[i + 2].op == LOAD_FAST_BORROW_LOAD_FAST_BORROW || ops[i + 2].op == LOAD_FAST_LOAD_FAST) &&
-                (ops[i + 3].op == LOAD_FAST || ops[i + 3].op == LOAD_FAST_BORROW) && ops[i + 3].arg == iv &&
-                ops[i + 4].op == BINARY_OP && ops[i + 4].arg == 26 &&
-                (ops[i + 5].op == LOAD_FAST_BORROW_LOAD_FAST_BORROW || ops[i + 5].op == LOAD_FAST_LOAD_FAST) &&
-                (ops[i + 5].arg & 0xF) == iv &&
-                ops[i + 6].op == BINARY_OP && ops[i + 6].arg == 26 &&
-                ops[i + 7].op == BINARY_OP && ops[i + 7].arg == 5 &&
-                ops[i + 8].op == BINARY_OP && (ops[i + 8].arg == 0 || ops[i + 8].arg == 13) &&
-                ops[i + 9].op == STORE_FAST && (ops[i + 10].op == JUMP_BACKWARD || ops[i + 10].op == JUMP_BACKWARD_NO_INTERRUPT)) {
-                int sa = ops[i + 2].arg & 0xF, sb = (ops[i + 5].arg >> 4) & 0xF;
-                int lp = -1;
-                if (nargs == 3 && sa != sb) {
-                    for (int p = 0; p < 3; ++p) if (p != sa && p != sb) lp = p;
-                    if (lp >= 0 && sample_args && (!PyLong_CheckExact(sample_args[lp]) || PyBool_Check(sample_args[lp]))) lp = -1;
-                    if (lp < 0) continue;
-                } else if (nargs != 2) continue;
-                // Verify range(...) header is simple `range(n)` or `range(len(a))`
-                bool ok_hdr = false;
-                for (size_t h = 0; h < i; ++h) {
-                    if (ops[h].op == LOAD_GLOBAL) {
-                        PyObject* g = PyTuple_GET_ITEM(co->co_names, ops[h].arg >> 1);
-                        if (PyUnicode_CompareWithASCIIString(g, "range") == 0) ok_hdr = true;
-                    }
-                }
-                if (ok_hdr && seq_ok(sa) && seq_ok(sb) && ops.size() <= 28)
-                    return {TiledKind::Dot1D, sa, sb, lp, 1.0, 0.0, ops[i].line};
+    // 2. Exact `s = 0.0; for i in range(n | len(a)): s += a[i] * b[i]; return s`
+    if (ops.size() >= 18 && ops.size() <= 24 && is_zero_const(ops[0]) && ops[1].op == STORE_FAST) {
+        const int acc_slot = ops[1].arg;
+        // Find FOR_ITER
+        size_t fi = 0;
+        for (size_t k = 2; k < ops.size(); ++k) if (ops[k].op == FOR_ITER) { fi = k; break; }
+        // Exact header check: either `range(lp); GET_ITER` (4 ops: 2..5, fi=6) or `range(len(sa)); GET_ITER` (6 ops: 2..7, fi=8)
+        int hdr_lp = -1, hdr_len_seq = -1;
+        bool hdr_ok = false;
+        if (fi == 6 && is_global_named(ops[2], "range") && (ops[3].op == LOAD_FAST || ops[3].op == LOAD_FAST_BORROW) &&
+            ops[4].op == CALL && ops[4].arg == 1 && ops[5].op == GET_ITER) {
+            hdr_lp = ops[3].arg; hdr_ok = true;
+        } else if (fi == 8 && is_global_named(ops[2], "range") && is_global_named(ops[3], "len") &&
+                   (ops[4].op == LOAD_FAST || ops[4].op == LOAD_FAST_BORROW) &&
+                   ops[5].op == CALL && ops[5].arg == 1 && ops[6].op == CALL && ops[6].arg == 1 && ops[7].op == GET_ITER) {
+            hdr_len_seq = ops[4].arg; hdr_ok = true;
+        }
+        if (hdr_ok && fi + 15 == ops.size() && ops[fi + 1].op == STORE_FAST) {
+            const int iv = ops[fi + 1].arg;
+            if ((ops[fi + 2].op == LOAD_FAST_BORROW_LOAD_FAST_BORROW || ops[fi + 2].op == LOAD_FAST_LOAD_FAST) &&
+                ((ops[fi + 2].arg >> 4) & 0xF) == acc_slot &&
+                is_ld_fast(ops[fi + 3], iv) && ops[fi + 4].op == BINARY_OP && ops[fi + 4].arg == 26 &&
+                (ops[fi + 5].op == LOAD_FAST_BORROW_LOAD_FAST_BORROW || ops[fi + 5].op == LOAD_FAST_LOAD_FAST) &&
+                (ops[fi + 5].arg & 0xF) == iv && ops[fi + 6].op == BINARY_OP && ops[fi + 6].arg == 26 &&
+                ops[fi + 7].op == BINARY_OP && ops[fi + 7].arg == 5 &&
+                ops[fi + 8].op == BINARY_OP && (ops[fi + 8].arg == 0 || ops[fi + 8].arg == 13) &&
+                ops[fi + 9].op == STORE_FAST && ops[fi + 9].arg == acc_slot &&
+                (ops[fi + 10].op == JUMP_BACKWARD || ops[fi + 10].op == JUMP_BACKWARD_NO_INTERRUPT) &&
+                ops[fi + 11].op == END_FOR && ops[fi + 12].op == POP_ITER &&
+                is_ld_fast(ops[fi + 13], acc_slot) && ops[fi + 14].op == RETURN_VALUE) {
+                int sa = ops[fi + 2].arg & 0xF, sb = (ops[fi + 5].arg >> 4) & 0xF;
+                if (nargs == 2 && hdr_len_seq == sa && seq_ok(sa) && seq_ok(sb))
+                    return {TiledKind::Dot1D, sa, sb, -1, 1.0, 0.0, ops[fi].line};
+                if (nargs == 3 && hdr_lp >= 0 && hdr_lp != sa && hdr_lp != sb && seq_ok(sa) && seq_ok(sb) &&
+                    (!sample_args || (PyLong_CheckExact(sample_args[hdr_lp]) && !PyBool_Check(sample_args[hdr_lp]))))
+                    return {TiledKind::Dot1D, sa, sb, hdr_lp, 1.0, 0.0, ops[fi].line};
             }
         }
     }
 
-    // 3. PEP 709 Inline Comprehension `[x * scale + bias for x in xs]` / `[abs(x) for x in xs]`
-    if (nargs == 1 && seq_ok(0) && ops.size() >= 14 && ops.size() <= 28 &&
-        (ops[0].op == LOAD_FAST || ops[0].op == LOAD_FAST_BORROW) && ops[0].arg == 0 &&
-        ops[1].op == LOAD_FAST_AND_CLEAR && ops[3].op == BUILD_LIST && ops[5].op == GET_ITER &&
-        ops[6].op == FOR_ITER && ops[7].op == STORE_FAST_LOAD_FAST) {
+    // 3. Exact PEP 709 Inline Comprehension `return [x * scale + bias for x in xs]`
+    if (nargs == 1 && seq_ok(0) && ops.size() >= 15 && ops.size() <= 22 &&
+        is_ld_fast(ops[0], 0) && ops[1].op == LOAD_FAST_AND_CLEAR &&
+        ops[3].op == BUILD_LIST && ops[3].arg == 0 && ops[5].op == GET_ITER &&
+        ops[6].op == FOR_ITER && ops[7].op == STORE_FAST_LOAD_FAST &&
+        ops.back().op == RETURN_VALUE) {
+        // Tail after LIST_APPEND must be `[JUMP_BACKWARD, END_FOR, POP_ITER, SWAP, STORE_FAST, RETURN_VALUE]` (6 ops)
+        const size_t n = ops.size();
+        const bool tail_ok = (n >= 15 && (ops[n - 6].op == JUMP_BACKWARD || ops[n - 6].op == JUMP_BACKWARD_NO_INTERRUPT) &&
+                              ops[n - 5].op == END_FOR && ops[n - 4].op == POP_ITER && ops[n - 1].op == RETURN_VALUE);
         size_t j = 8;
         double sc = 1.0, bi = 0.0, c1 = 0.0, c2 = 0.0;
-        if (j + 2 < ops.size() && const_f64(ops[j], c1) && ops[j + 1].op == BINARY_OP && ops[j + 2].op == LIST_APPEND) {
+        if (tail_ok && j + 3 == n - 6 && const_f64(ops[j], c1) && ops[j + 1].op == BINARY_OP && ops[j + 2].op == LIST_APPEND) {
             if (ops[j + 1].arg == 5) { sc = c1; return {TiledKind::MapScaleBias, 0, -1, -1, sc, 0.0, ops[6].line}; }
             if (ops[j + 1].arg == 0) { bi = c1; return {TiledKind::MapScaleBias, 0, -1, -1, 1.0, bi, ops[6].line}; }
             if (ops[j + 1].arg == 10) { bi = -c1; return {TiledKind::MapScaleBias, 0, -1, -1, 1.0, bi, ops[6].line}; }
         }
-        if (j + 4 < ops.size() && const_f64(ops[j], c1) && ops[j + 1].op == BINARY_OP && ops[j + 1].arg == 5 &&
+        if (tail_ok && j + 5 == n - 6 && const_f64(ops[j], c1) && ops[j + 1].op == BINARY_OP && ops[j + 1].arg == 5 &&
             const_f64(ops[j + 2], c2) && ops[j + 3].op == BINARY_OP && (ops[j + 3].arg == 0 || ops[j + 3].arg == 10) &&
             ops[j + 4].op == LIST_APPEND) {
             sc = c1; bi = (ops[j + 3].arg == 10) ? -c2 : c2;
@@ -250,13 +264,13 @@ inline bool try_compile_tiled_loop(PyFunctionObject* fn, PyCodeObject* co, const
     uint16_t v_mark = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_local_enter), "fulmen_local_enter", {}, ln);
     uint16_t v_tile_bytes = mp.imm_i64(int64_t(kL1TileElems * sizeof(double)), ln);
     uint16_t v_ta = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_local_alloc), "fulmen_local_alloc", {v_tile_bytes}, ln);
-    uint16_t v_tb = (pat.kind == TiledKind::Dot1D || pat.kind == TiledKind::MapScaleBias || pat.kind == TiledKind::MapAbs)
+    uint16_t v_tb = (pat.kind == TiledKind::Dot1D || pat.kind == TiledKind::MapScaleBias)
                         ? emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_local_alloc), "fulmen_local_alloc", {v_tile_bytes}, ln)
                         : kInvalidVReg;
 
     uint16_t bail_clean = mp.new_label(), loop_hdr = mp.new_label(), loop_end = mp.new_label();
     uint16_t v_out_list = kInvalidVReg;
-    if (pat.kind == TiledKind::MapScaleBias || pat.kind == TiledKind::MapAbs) {
+    if (pat.kind == TiledKind::MapScaleBias) {
         v_out_list = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_alloc_list_uninit), "fulmen_rt_alloc_list_uninit", {v_n}, ln);
         mp.emit({.op = MachOp::BranchZero, .lhs = v_out_list, .target_label = bail_exc, .py_line = ln});
     }

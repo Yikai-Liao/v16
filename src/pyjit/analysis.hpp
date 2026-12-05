@@ -79,8 +79,7 @@ inline bool check_fixed_slot_class(PyTypeObject* tp, int& out_k) noexcept {
     out_k = k; return true;
 }
 
-enum class ArrKind : uint8_t { None = 0, F64 = 1, I32 = 2, U8 = 3 };
-struct AttrHint { ValType vt = ValType::PyObj; ArrKind ak = ArrKind::None; PyTypeObject* cls = nullptr; };
+struct AttrHint { ValType vt = ValType::PyObj; PyTypeObject* cls = nullptr; };
 
 inline AttrHint infer_class_attr_hint(PyTypeObject* tp, PyObject* attr_name) noexcept {
     if (!tp) return {};
@@ -89,27 +88,26 @@ inline AttrHint infer_class_attr_hint(PyTypeObject* tp, PyObject* attr_name) noe
         if (PyObject* h = PyDict_GetItemWithError(ann, attr_name)) {
             ParamHint ph = rt::classify_hint_obj(h);
             Py_DECREF(ann);
-            if (ph.kind == HintKind::Float64) return {ValType::Float64, ArrKind::None, nullptr};
-            if (ph.kind == HintKind::Int64)   return {ValType::Int64, ArrKind::None, nullptr};
-            if (ph.kind == HintKind::Bool)    return {ValType::Bool, ArrKind::None, nullptr};
-            if (ph.kind == HintKind::ExactClass) return {ValType::PyObj, ArrKind::None, ph.cls};
+            if (ph.kind == HintKind::Float64) return {ValType::Float64, nullptr};
+            if (ph.kind == HintKind::Int64)   return {ValType::Int64, nullptr};
+            if (ph.kind == HintKind::Bool)    return {ValType::Bool, nullptr};
+            if (ph.kind == HintKind::ExactClass) return {ValType::PyObj, ph.cls};
         } else { PyErr_Clear(); Py_DECREF(ann); }
     }
-    // 2. Scan class method STORE_ATTR sites
+    // 2. Scan class method STORE_ATTR sites via single-authority EXTENDED_ARG decoder
     if (!tp->tp_dict || !PyDict_Check(tp->tp_dict)) return {};
     Py_ssize_t pos = 0; PyObject *mk = nullptr, *mv = nullptr;
-    bool si = false, sf = false, sb = false, sad = false;
+    bool si = false, sf = false, sb = false;
     while (PyDict_Next(tp->tp_dict, &pos, &mk, &mv)) {
         if (!PyFunction_Check(mv)) continue;
         auto* mfn = reinterpret_cast<PyFunctionObject*>(mv);
         auto* co = reinterpret_cast<PyCodeObject*>(mfn->func_code);
         const std::vector<ParamHint> mhints = extract_param_hints(mfn, co);
-        _Py_CODEUNIT* bc = _PyCode_CODE(co);
-        uint8_t p1 = 0, p2 = 0; int a1 = 0, a2 = 0; bool saw_d = false;
-        for (Py_ssize_t pc = 0; pc < Py_SIZE(co);) {
-            uint8_t b = _PyOpcode_Deopt[bc[pc].op.code]; int a = bc[pc].op.arg;
-            if (b == LOAD_CONST) { PyObject* c = PyTuple_GET_ITEM(co->co_consts, a); if (PyUnicode_Check(c) && !PyUnicode_CompareWithASCIIString(c, "d")) saw_d = true; }
-            if (b == STORE_ATTR && PyUnicode_Compare(PyTuple_GET_ITEM(co->co_names, a), attr_name) == 0) {
+        uint8_t p1 = 0, p2 = 0; int a1 = 0, a2 = 0;
+        rt::for_each_bytecode(co, [&](const rt::DecodedBc& ins) {
+            const uint8_t b = ins.base_op; const int a = ins.arg;
+            if (b == STORE_ATTR && a < PyTuple_GET_SIZE(co->co_names) &&
+                PyUnicode_Compare(PyTuple_GET_ITEM(co->co_names, a), attr_name) == 0) {
                 if (p1 == LOAD_FAST_LOAD_FAST || p1 == LOAD_FAST_BORROW_LOAD_FAST_BORROW) {
                     int vslot = (a1 >> 4) & 0xF;
                     if (vslot >= 0 && vslot < int(mhints.size())) {
@@ -125,22 +123,21 @@ inline AttrHint infer_class_attr_hint(PyTypeObject* tp, PyObject* attr_name) noe
                         if (mhints[size_t(sa)].kind == HintKind::Float64) sf = true;
                         else if (mhints[size_t(sa)].kind == HintKind::Int64) si = true;
                         else if (mhints[size_t(sa)].kind == HintKind::Bool) sb = true;
-                    } else if (sop == LOAD_CONST) {
+                    } else if (sop == LOAD_CONST && sa < PyTuple_GET_SIZE(co->co_consts)) {
                         PyObject* c = PyTuple_GET_ITEM(co->co_consts, sa);
                         if (PyBool_Check(c)) sb = true;
                         else if (PyFloat_CheckExact(c)) sf = true;
                         else if (PyLong_CheckExact(c)) si = true;
-                    } else if (saw_d && sop == BINARY_OP && sa == 5) sad = true;
+                    }
                 }
             }
             p2 = p1; a2 = a1; p1 = b; a1 = a;
-            pc += 1 + _PyOpcode_Caches[b];
-        }
+            return true;
+        });
     }
-    if (sad) return {ValType::PyObj, ArrKind::F64, nullptr};
-    if (sf)  return {ValType::Float64, ArrKind::None, nullptr};
-    if (sb && !si) return {ValType::Bool, ArrKind::None, nullptr};
-    if (si)  return {ValType::Int64, ArrKind::None, nullptr};
+    if (sf && !si && !sb) return {ValType::Float64, nullptr};
+    if (sb && !si && !sf) return {ValType::Bool, nullptr};
+    if (si && !sf && !sb) return {ValType::Int64, nullptr};
     return {};
 }
 
@@ -168,39 +165,42 @@ inline LibmId identify_libm(PyObject* obj, int& arity) noexcept {
 inline void scan_mutations(PyFunctionObject* fn, int depth, std::unordered_set<std::string>& mut_attrs, std::vector<bool>& mut_params, bool& has_self_rec) noexcept {
     if (!fn || depth > 3) return;
     auto* co = reinterpret_cast<PyCodeObject*>(fn->func_code);
-    _Py_CODEUNIT* bc = _PyCode_CODE(co); uint8_t pb = 0; int pa = 0;
-    for (Py_ssize_t pc = 0; pc < Py_SIZE(co);) {
-        uint8_t b = _PyOpcode_Deopt[bc[pc].op.code]; int a = bc[pc].op.arg;
-        if (b == STORE_ATTR) if (const char* s = PyUnicode_AsUTF8(PyTuple_GET_ITEM(co->co_names, a))) mut_attrs.insert(s);
+    uint8_t pb = 0; int pa = 0;
+    rt::for_each_bytecode(co, [&](const rt::DecodedBc& ins) {
+        const uint8_t b = ins.base_op; const int a = ins.arg;
+        if (b == STORE_ATTR && a < PyTuple_GET_SIZE(co->co_names))
+            if (const char* s = PyUnicode_AsUTF8(PyTuple_GET_ITEM(co->co_names, a))) mut_attrs.insert(s);
         if (depth == 0) {
             if (b == STORE_SUBSCR && (pb == LOAD_FAST_LOAD_FAST || pb == LOAD_FAST_BORROW_LOAD_FAST_BORROW)) {
                 int cs = (pa >> 4) & 0xF; if (cs < int(mut_params.size())) mut_params[size_t(cs)] = true;
             }
-            if (b == LOAD_ATTR && (pb == LOAD_FAST || pb == LOAD_FAST_BORROW) && pa < int(mut_params.size())) {
+            if (b == LOAD_ATTR && (pb == LOAD_FAST || pb == LOAD_FAST_BORROW) && pa < int(mut_params.size()) && (a >> 1) < PyTuple_GET_SIZE(co->co_names)) {
                 const char* m = PyUnicode_AsUTF8(PyTuple_GET_ITEM(co->co_names, a >> 1));
                 if (m && (!std::strcmp(m, "sort") || !std::strcmp(m, "append") || !std::strcmp(m, "pop") || !std::strcmp(m, "insert") || !std::strcmp(m, "extend")))
                     mut_params[size_t(pa)] = true;
             }
         }
-        if (b == LOAD_GLOBAL) {
+        if (b == LOAD_GLOBAL && (a >> 1) < PyTuple_GET_SIZE(co->co_names)) {
             PyObject* g = PyDict_GetItemWithError(fn->func_globals, PyTuple_GET_ITEM(co->co_names, a >> 1));
+            PyErr_Clear();
             if (g == reinterpret_cast<PyObject*>(fn) && depth == 0) has_self_rec = true;
             else if (g && PyFunction_Check(g) && g != reinterpret_cast<PyObject*>(fn))
                 scan_mutations(reinterpret_cast<PyFunctionObject*>(g), depth + 1, mut_attrs, mut_params, has_self_rec);
         }
-        pb = b; pa = a; pc += 1 + _PyOpcode_Caches[b];
-    }
+        pb = b; pa = a;
+        return true;
+    });
 }
 
 inline std::vector<bool> prescan_float_accumulators(PyCodeObject* co) {
     const int nloc = co->co_nlocalsplus;
     std::vector<bool> int_st(size_t(nloc), false), flt_op(size_t(nloc), false), int_only(size_t(nloc), false), out(size_t(nloc), false);
-    _Py_CODEUNIT* bc = _PyCode_CODE(co);
     uint8_t p2 = 0, p1 = 0; int pa = 0, ld1 = -1, ld2 = -1; bool uses_flt = false;
     for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(co->co_consts); ++i) if (PyFloat_CheckExact(PyTuple_GET_ITEM(co->co_consts, i))) uses_flt = true;
-    for (Py_ssize_t pc = 0; pc < Py_SIZE(co);) {
-        uint8_t b = _PyOpcode_Deopt[bc[pc].op.code]; int a = bc[pc].op.arg;
+    rt::for_each_bytecode(co, [&](const rt::DecodedBc& ins) {
+        const uint8_t b = ins.base_op; const int a = ins.arg;
         if ((b == BINARY_OP && (a == 11 || a == 24)) || b == CALL) uses_flt = true;
+        if (b == LOAD_FAST_CHECK && a < nloc) int_only[size_t(a)] = true;
         if (b == BINARY_OP && (a == 1 || a == 2 || a == 3 || a == 6 || a == 7 || a == 9 || a == 12 ||
                                a == 14 || a == 15 || a == 16 || a == 19 || a == 20 || a == 22 || a == 25 || a == 26)) {
             if (ld1 >= 0 && ld1 < nloc) int_only[size_t(ld1)] = true;
@@ -214,8 +214,9 @@ inline std::vector<bool> prescan_float_accumulators(PyCodeObject* co) {
         if (b == LOAD_FAST || b == LOAD_FAST_BORROW || b == LOAD_FAST_CHECK) ld1 = a;
         else if (b == LOAD_FAST_LOAD_FAST || b == LOAD_FAST_BORROW_LOAD_FAST_BORROW) { ld2 = (a >> 4) & 0xF; ld1 = a & 0xF; }
         else ld1 = -1;
-        p2 = p1; p1 = b; pa = a; pc += 1 + _PyOpcode_Caches[b];
-    }
+        p2 = p1; p1 = b; pa = a;
+        return true;
+    });
     if (uses_flt) for (int k = co->co_argcount; k < nloc; ++k) if (int_st[size_t(k)] && flt_op[size_t(k)] && !int_only[size_t(k)]) out[size_t(k)] = true;
     return out;
 }

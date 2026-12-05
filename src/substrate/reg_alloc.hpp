@@ -52,7 +52,44 @@ inline bool verify_mach_program(const MachProgram& prog, std::string& err) {
         err = "VERIFY_VREG_TABLE_MISMATCH";
         return false;
     }
+    if (prog.num_params > prog.num_vregs) { err = "VERIFY_PARAMS_OOB"; return false; }
+    uint8_t pg = 0, pf = 0;
+    for (uint8_t p = 0; p < prog.num_params; ++p) {
+        if (prog.vreg_is_float[p]) ++pf; else ++pg;
+    }
+    if (pg > 6 || pf > 4) { err = "VERIFY_PARAM_ABI_CAP"; return false; }
     std::vector<bool> label_defined(prog.num_labels, false);
+
+    auto dst_flt = [](MachOp op) -> int {
+        switch (op) {
+            case MachOp::LoadConstF64: case MachOp::MovF64: case MachOp::LoadF64:
+            case MachOp::CvtI64ToF64: case MachOp::BitcastI64ToF64:
+            case MachOp::AddF64: case MachOp::SubF64: case MachOp::MulF64: case MachOp::DivF64:
+            case MachOp::NegF64: case MachOp::SqrtF64: case MachOp::AbsF64: case MachOp::SelectF64:
+            case MachOp::CallConstPtrF64: case MachOp::CallSelfF64:
+                return 1;
+            default: return 0;
+        }
+    };
+    auto lhs_flt = [](MachOp op) -> int {
+        switch (op) {
+            case MachOp::MovF64: case MachOp::CvtF64ToI64: case MachOp::BitcastF64ToI64:
+            case MachOp::AddF64: case MachOp::SubF64: case MachOp::MulF64: case MachOp::DivF64:
+            case MachOp::NegF64: case MachOp::SqrtF64: case MachOp::AbsF64: case MachOp::SelectF64:
+            case MachOp::CmpF64: case MachOp::BranchCmpF64: case MachOp::RetF64:
+                return 1;
+            default: return 0;
+        }
+    };
+    auto rhs_flt = [](MachOp op) -> int {
+        switch (op) {
+            case MachOp::StoreF64: case MachOp::AddF64: case MachOp::SubF64:
+            case MachOp::MulF64: case MachOp::DivF64: case MachOp::SelectF64:
+            case MachOp::CmpF64: case MachOp::BranchCmpF64:
+                return 1;
+            default: return 0;
+        }
+    };
     auto chk_v = [&](uint16_t v, bool want_flt, bool allow_any, uint32_t idx) -> bool {
         if (v == kInvalidVReg) return true;
         if (v >= prog.num_vregs) {
@@ -90,11 +127,22 @@ inline bool verify_mach_program(const MachProgram& prog, std::string& err) {
                 return false;
             }
         }
-        if (!chk_v(ins.dst, false, true, i) || !chk_v(ins.lhs, false, true, i) ||
-            !chk_v(ins.rhs, false, true, i) || !chk_v(ins.fn_vreg, false, false, i))
+        if (!chk_v(ins.dst, dst_flt(ins.op) != 0, false, i) ||
+            !chk_v(ins.lhs, lhs_flt(ins.op) != 0, false, i) ||
+            !chk_v(ins.rhs, rhs_flt(ins.op) != 0, false, i) ||
+            !chk_v(ins.fn_vreg, false, false, i))
             return false;
-        for (uint8_t k = 0; k < ins.num_call_args && k < 6; ++k)
-            if (!chk_v(ins.call_args[k], false, true, i)) return false;
+        if (is_call_op(ins.op)) {
+            if (ins.num_call_args > 6) { err = "VERIFY_CALL_ARITY_OOB"; return false; }
+            uint8_t cg = 0, cf = 0;
+            for (uint8_t k = 0; k < ins.num_call_args; ++k) {
+                if (!chk_v(ins.call_args[k], false, true, i)) return false;
+                if (ins.call_args[k] != kInvalidVReg) {
+                    if (prog.vreg_is_float[ins.call_args[k]]) ++cf; else ++cg;
+                }
+            }
+            if (cg > 6 || cf > 4) { err = "VERIFY_CALL_ABI_BANK_OOB"; return false; }
+        }
     }
 
     for (uint32_t i = 0; i < prog.insts.size(); ++i) {
