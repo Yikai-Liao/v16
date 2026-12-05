@@ -71,6 +71,7 @@ struct BVal {
 
     PyObject* known_const = nullptr;
     PyTypeObject* exact_tp = nullptr;
+    PyObject* sample_inst = nullptr;
     ValType elem_vt = ValType::Unknown;
 
     // RangeIter / ListIter / GenIter
@@ -93,9 +94,9 @@ struct BVal {
     static BVal make_bool(uint16_t v, bool hc = false, int64_t c = 0) {
         BVal b; b.kind = BKind::Scalar; b.vt = ValType::Bool; b.vreg = v; b.has_ci = hc; b.ci = c; return b;
     }
-    static BVal make_obj(uint16_t v, PyObject* kc = nullptr, PyTypeObject* tp = nullptr, ValType el = ValType::Unknown) {
+    static BVal make_obj(uint16_t v, PyObject* kc = nullptr, PyTypeObject* tp = nullptr, ValType el = ValType::Unknown, PyObject* si = nullptr) {
         BVal b; b.kind = BKind::PyObj; b.vt = ValType::PyObj; b.vreg = v;
-        b.known_const = kc; b.exact_tp = tp ? tp : (kc ? Py_TYPE(kc) : nullptr); b.elem_vt = el;
+        b.known_const = kc; b.exact_tp = tp ? tp : (kc ? Py_TYPE(kc) : nullptr); b.elem_vt = el; b.sample_inst = si;
         return b;
     }
     static BVal make_null() { BVal b; b.kind = BKind::NullMarker; return b; }

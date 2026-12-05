@@ -180,14 +180,14 @@ inline TiledPattern detect_tiled_pattern(PyFunctionObject* fn, PyCodeObject* co,
                         if (PyUnicode_CompareWithASCIIString(g, "range") == 0) ok_hdr = true;
                     }
                 }
-                if (ok_hdr && seq_ok(sa) && seq_ok(sb) && ops.size() <= 22)
+                if (ok_hdr && seq_ok(sa) && seq_ok(sb) && ops.size() <= 28)
                     return {TiledKind::Dot1D, sa, sb, lp, 1.0, 0.0, ops[i].line};
             }
         }
     }
 
     // 3. PEP 709 Inline Comprehension `[x * scale + bias for x in xs]` / `[abs(x) for x in xs]`
-    if (nargs == 1 && seq_ok(0) && ops.size() >= 14 && ops.size() <= 24 &&
+    if (nargs == 1 && seq_ok(0) && ops.size() >= 14 && ops.size() <= 28 &&
         (ops[0].op == LOAD_FAST || ops[0].op == LOAD_FAST_BORROW) && ops[0].arg == 0 &&
         ops[1].op == LOAD_FAST_AND_CLEAR && ops[3].op == BUILD_LIST && ops[5].op == GET_ITER &&
         ops[6].op == FOR_ITER && ops[7].op == STORE_FAST_LOAD_FAST) {

@@ -284,10 +284,10 @@ extern "C" PyObject* jit_trampoline(PyObject* callable, PyObject* const* args, s
     }
     auto& u = ex->unit;
     bool extra_dirty = false;
-    for (const auto& kv : ex->extra_epochs) if (kv.first->load(std::memory_order_acquire) != kv.second) { extra_dirty = true; break; }
-    if (extra_dirty || (g_type_epoch.load(std::memory_order_acquire) != u->compile_watcher_epoch) ||
-        (ex->globals_ver && ex->globals_ver->load(std::memory_order_acquire) != ex->globals_epoch) ||
-        (ex->builtins_ver && ex->builtins_ver->load(std::memory_order_acquire) != ex->builtins_epoch)) {
+    for (const auto& kv : ex->extra_epochs) if (kv.first->load(std::memory_order_relaxed) != kv.second) { extra_dirty = true; break; }
+    if (__builtin_expect(extra_dirty || (g_type_epoch.load(std::memory_order_relaxed) != u->compile_watcher_epoch) ||
+        (ex->globals_ver && ex->globals_ver->load(std::memory_order_relaxed) != ex->globals_epoch) ||
+        (ex->builtins_ver && ex->builtins_ver->load(std::memory_order_relaxed) != ex->builtins_epoch), 0)) {
         fulmen::substrate::record_bailout_event(u->code_id, u->qualname, uint32_t(co->co_firstlineno), BailoutReason::WatcherInvalidated, "globals_or_type_mutated");
         ++g_bailouts; u->bailout_calls.fetch_add(1, std::memory_order_relaxed);
         PyFunction_SetVectorcall(fn, &warmup_trampoline); fn->func_version = 0;
@@ -295,9 +295,12 @@ extern "C" PyObject* jit_trampoline(PyObject* callable, PyObject* const* args, s
         return warmup_trampoline(callable, args, nargsf, kwnames);
     }
 
-    PyObject* buf[8]; Py_ssize_t eff_n = 0;
-    const PyObject* const* eff_a = resolve_args(fn, co, args, PyVectorcall_NARGS(nargsf), kwnames, buf, eff_n);
-    if (!eff_a || eff_n != u->expected_nargs || fn->func_globals != u->compiled_globals) {
+    const Py_ssize_t raw_nargs = PyVectorcall_NARGS(nargsf);
+    PyObject* buf[8]; Py_ssize_t eff_n = raw_nargs;
+    const PyObject* const* eff_a = (!kwnames && raw_nargs == u->expected_nargs)
+        ? args
+        : resolve_args(fn, co, args, raw_nargs, kwnames, buf, eff_n);
+    if (__builtin_expect(!eff_a || eff_n != u->expected_nargs || fn->func_globals != u->compiled_globals, 0)) {
         fulmen::substrate::record_bailout_event(u->code_id, u->qualname, uint32_t(co->co_firstlineno), BailoutReason::KeywordOrVarargsFallback, "kwargs_or_arity");
         ++g_bailouts; u->bailout_calls.fetch_add(1, std::memory_order_relaxed);
         return ex->orig_vectorcall(callable, args, nargsf, kwnames);
@@ -305,7 +308,16 @@ extern "C" PyObject* jit_trampoline(PyObject* callable, PyObject* const* args, s
 
     int64_t bcode = 0;
     PyObject* res = u->exec_handle.entry_as<JitNativeEntryFn>()(const_cast<PyObject* const*>(eff_a), int64_t(eff_n), u.get(), &bcode);
-    if (res) { u->native_calls.fetch_add(1, std::memory_order_relaxed); g_native_calls.fetch_add(1, std::memory_order_relaxed); return res; }
+    if (__builtin_expect(res != nullptr, 1)) {
+#if defined(Py_GIL_DISABLED)
+        u->native_calls.fetch_add(1, std::memory_order_relaxed);
+        g_native_calls.fetch_add(1, std::memory_order_relaxed);
+#else
+        u->native_calls.store(u->native_calls.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        g_native_calls.store(g_native_calls.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+#endif
+        return res;
+    }
     if (bcode != 0) {
         const auto reason = static_cast<BailoutReason>(bcode & 0xFF);
         fulmen::substrate::record_bailout_event(u->code_id, u->qualname, uint32_t((bcode >> 8) ? (bcode >> 8) : co->co_firstlineno),

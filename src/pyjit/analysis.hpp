@@ -51,6 +51,16 @@ inline AttrLayout resolve_attr_offset(PyTypeObject* tp, PyObject* name) noexcept
     return {};
 }
 
+inline PyObject* peek_live_attr_value(PyObject* inst, const AttrLayout& lay) noexcept {
+    if (!inst || !lay.found) return nullptr;
+    const char* base = reinterpret_cast<const char*>(inst);
+    if (!lay.is_slot) {
+        const uint8_t valid = *reinterpret_cast<const uint8_t*>(base + Py_TYPE(inst)->tp_basicsize + offsetof(PyDictValues, valid));
+        if (!valid) return nullptr;
+    }
+    return *reinterpret_cast<PyObject* const*>(base + lay.offset);
+}
+
 inline bool check_fixed_slot_class(PyTypeObject* tp, int& out_k) noexcept {
     if (!tp || !(tp->tp_flags & Py_TPFLAGS_HEAPTYPE) || (tp->tp_flags & Py_TPFLAGS_INLINE_VALUES)) return false;
     if (tp->tp_itemsize != 0 || tp->tp_basicsize < 24 || tp->tp_basicsize > 80 || ((tp->tp_basicsize - 16) % 8 != 0)) return false;
@@ -91,22 +101,37 @@ inline AttrHint infer_class_attr_hint(PyTypeObject* tp, PyObject* attr_name) noe
     bool si = false, sf = false, sb = false, sad = false;
     while (PyDict_Next(tp->tp_dict, &pos, &mk, &mv)) {
         if (!PyFunction_Check(mv)) continue;
-        auto* co = reinterpret_cast<PyCodeObject*>(reinterpret_cast<PyFunctionObject*>(mv)->func_code);
+        auto* mfn = reinterpret_cast<PyFunctionObject*>(mv);
+        auto* co = reinterpret_cast<PyCodeObject*>(mfn->func_code);
+        const std::vector<ParamHint> mhints = extract_param_hints(mfn, co);
         _Py_CODEUNIT* bc = _PyCode_CODE(co);
         uint8_t p1 = 0, p2 = 0; int a1 = 0, a2 = 0; bool saw_d = false;
         for (Py_ssize_t pc = 0; pc < Py_SIZE(co);) {
             uint8_t b = _PyOpcode_Deopt[bc[pc].op.code]; int a = bc[pc].op.arg;
             if (b == LOAD_CONST) { PyObject* c = PyTuple_GET_ITEM(co->co_consts, a); if (PyUnicode_Check(c) && !PyUnicode_CompareWithASCIIString(c, "d")) saw_d = true; }
             if (b == STORE_ATTR && PyUnicode_Compare(PyTuple_GET_ITEM(co->co_names, a), attr_name) == 0) {
-                uint8_t sop = (p1 == LOAD_FAST || p1 == LOAD_FAST_BORROW) ? p2 : p1;
-                int sa = (p1 == LOAD_FAST || p1 == LOAD_FAST_BORROW) ? a2 : a1;
-                if (sop == LOAD_SMALL_INT) si = true;
-                else if (sop == LOAD_CONST) {
-                    PyObject* c = PyTuple_GET_ITEM(co->co_consts, sa);
-                    if (PyBool_Check(c)) sb = true;
-                    else if (PyFloat_CheckExact(c)) sf = true;
-                    else if (PyLong_CheckExact(c)) si = true;
-                } else if (saw_d && sop == BINARY_OP && sa == 5) sad = true;
+                if (p1 == LOAD_FAST_LOAD_FAST || p1 == LOAD_FAST_BORROW_LOAD_FAST_BORROW) {
+                    int vslot = (a1 >> 4) & 0xF;
+                    if (vslot >= 0 && vslot < int(mhints.size())) {
+                        if (mhints[size_t(vslot)].kind == HintKind::Float64) sf = true;
+                        else if (mhints[size_t(vslot)].kind == HintKind::Int64) si = true;
+                        else if (mhints[size_t(vslot)].kind == HintKind::Bool) sb = true;
+                    }
+                } else {
+                    uint8_t sop = (p1 == LOAD_FAST || p1 == LOAD_FAST_BORROW) ? p2 : p1;
+                    int sa = (p1 == LOAD_FAST || p1 == LOAD_FAST_BORROW) ? a2 : a1;
+                    if (sop == LOAD_SMALL_INT) si = true;
+                    else if ((sop == LOAD_FAST || sop == LOAD_FAST_BORROW) && sa >= 0 && sa < int(mhints.size())) {
+                        if (mhints[size_t(sa)].kind == HintKind::Float64) sf = true;
+                        else if (mhints[size_t(sa)].kind == HintKind::Int64) si = true;
+                        else if (mhints[size_t(sa)].kind == HintKind::Bool) sb = true;
+                    } else if (sop == LOAD_CONST) {
+                        PyObject* c = PyTuple_GET_ITEM(co->co_consts, sa);
+                        if (PyBool_Check(c)) sb = true;
+                        else if (PyFloat_CheckExact(c)) sf = true;
+                        else if (PyLong_CheckExact(c)) si = true;
+                    } else if (saw_d && sop == BINARY_OP && sa == 5) sad = true;
+                }
             }
             p2 = p1; a2 = a1; p1 = b; a1 = a;
             pc += 1 + _PyOpcode_Caches[b];

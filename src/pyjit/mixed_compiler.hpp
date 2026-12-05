@@ -16,6 +16,7 @@ struct LocalHome {
     int pyslot = -1;              // For PySlot
     PyObject* known_const = nullptr;
     PyTypeObject* exact_tp = nullptr;
+    PyObject* sample_inst = nullptr;
     ValType elem_vt = ValType::Unknown;
 };
 
