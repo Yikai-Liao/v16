@@ -61,6 +61,35 @@ struct MixedSsaCompiler {
                            "fulmen_rt_ref_keep", {py_v}, cur_line);
     }
 
+    // Inline CPython 3.15+ Py_DECREF for statement-discarded (`POP_TOP`) owned returns:
+    // checks 32-bit sign bit for immortal objects (`>= 2**31`), decrements `ob_refcnt`
+    // in 4 scalar instructions, and calls `_Py_Dealloc` only on the cold `0` edge.
+    void emit_inline_decref(uint16_t py_v) {
+#if !defined(Py_GIL_DISABLED) && !defined(Py_REF_DEBUG) && !PY_BIG_ENDIAN && SIZEOF_VOID_P == 8
+        uint16_t done_lbl = mp.new_label();
+        uint16_t rc32 = mp.new_vreg(false);
+        mp.emit({.op = MachOp::LoadS32, .dst = rc32, .lhs = py_v, .imm32 = 0, .py_line = cur_line});
+        mp.br_cmp_imm(CondCode::Lt, rc32, 0, done_lbl, cur_line);
+        uint16_t dec = mp.add_imm(rc32, -1, cur_line);
+        mp.emit({.op = MachOp::StoreI32, .lhs = py_v, .rhs = dec, .imm32 = 0, .py_line = cur_line});
+        mp.br_cmp_imm(CondCode::Ne, dec, 0, done_lbl, cur_line);
+        emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&_Py_Dealloc),
+                    "_Py_Dealloc", {py_v}, cur_line, true);
+        mp.mark(done_lbl, cur_line);
+#else
+        emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_decref),
+                    "fulmen_rt_decref", {py_v}, cur_line);
+#endif
+    }
+
+    BVal finalize_call_obj(uint16_t r, bool discard_result, PyTypeObject* rtp = nullptr) {
+        if (discard_result) {
+            emit_inline_decref(r);
+            return BVal::make_pad();
+        }
+        return BVal::make_obj(keep_in_nursery(r), nullptr, rtp);
+    }
+
     void store_pyslot(int slot_idx, uint16_t py_v) {
         uint16_t addr = mp.slot_addr(pyslot_arr, uint32_t(slot_idx), cur_line);
         emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_store_pyslot),
@@ -535,7 +564,7 @@ struct MixedSsaCompiler {
                        int depth, BVal& out_inline_ret);
 
     BVal eval_call(const BVal& fn_val, const BVal& self_val, std::vector<BVal>& pos_args, PyObject* kwnames,
-                   const std::unordered_set<std::string>& mut_attrs, int depth) {
+                   const std::unordered_set<std::string>& mut_attrs, int depth, bool discard_result = false) {
         const bool has_self = (self_val.kind != BKind::NullMarker);
         std::vector<BVal> full_args;
         full_args.reserve(pos_args.size() + 1);
@@ -567,7 +596,7 @@ struct MixedSsaCompiler {
                                      "fulmen_rt_vcmethod", {nm_o, stg, mp.imm_i64(tot, cur_line), kw_o}, cur_line);
             mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
             emit_ssa_rec(SsaOp::CallVectorcall, ValType::PyObj);
-            return BVal::make_obj(keep_in_nursery(r));
+            return finalize_call_obj(r, discard_result);
         }
 
         PyObject* kc = fn_val.known_const;
@@ -709,7 +738,7 @@ struct MixedSsaCompiler {
                 }
             }
 
-            // 5. Zero-Overhead C-Extension / Precompiled Wheel Fast Dispatch (`METH_NOARGS`, `METH_O`, `PyVectorcall_Function`)
+            // 5. Zero-Overhead C-Extension / Precompiled Wheel Fast Dispatch (`METH_NOARGS`, `METH_O`, `METH_FASTCALL`, `PyVectorcall_Function`)
             if (PyCFunction_CheckExact(kc) && !has_self) {
                 auto* cf = reinterpret_cast<PyCFunctionObject*>(kc);
                 const int flags = cf->m_ml->ml_flags & ~(METH_CLASS | METH_STATIC | METH_COEXIST);
@@ -721,7 +750,7 @@ struct MixedSsaCompiler {
                     mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
                     emit_ssa_rec(SsaOp::CallCFunctionNoArgs, ValType::PyObj);
                     unit.intrinsics.push_back({cur_line, "c_wheel_meth_noargs", cf->m_ml->ml_name});
-                    return BVal::make_obj(keep_in_nursery(r));
+                    return finalize_call_obj(r, discard_result);
                 }
                 if (flags == METH_O && full_args.size() == 1) {
                     keep_py_ref(kc);
@@ -732,7 +761,25 @@ struct MixedSsaCompiler {
                     mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
                     emit_ssa_rec(SsaOp::CallCFunctionO, ValType::PyObj);
                     unit.intrinsics.push_back({cur_line, "c_wheel_meth_o", cf->m_ml->ml_name});
-                    return BVal::make_obj(keep_in_nursery(r));
+                    return finalize_call_obj(r, discard_result);
+                }
+                if ((flags == METH_FASTCALL || flags == (METH_FASTCALL | METH_KEYWORDS)) && full_args.size() <= 8) {
+                    keep_py_ref(kc);
+                    uint16_t ms = const_pyobj(cf->m_self ? cf->m_self : Py_None, "m_self");
+                    std::array<uint16_t, 8> ba{};
+                    for (size_t i = 0; i < full_args.size(); ++i) ba[i] = box_val(full_args[i]);
+                    uint16_t stg = mp.slot_addr(vc_slot, 0, cur_line);
+                    for (size_t i = 0; i < full_args.size(); ++i) mp.st_i64(stg, int32_t(i * 8), ba[i], cur_line);
+                    uint16_t n_v = mp.imm_i64(int64_t(full_args.size()), cur_line);
+                    uint16_t r = (flags == METH_FASTCALL)
+                        ? emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(cf->m_ml->ml_meth),
+                                      cf->m_ml->ml_name, {ms, stg, n_v}, cur_line)
+                        : emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(cf->m_ml->ml_meth),
+                                      cf->m_ml->ml_name, {ms, stg, n_v, mp.imm_i64(0, cur_line)}, cur_line);
+                    mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
+                    emit_ssa_rec(SsaOp::CallVectorcall, ValType::PyObj);
+                    unit.intrinsics.push_back({cur_line, "c_wheel_meth_fastcall", cf->m_ml->ml_name});
+                    return finalize_call_obj(r, discard_result);
                 }
             }
 
@@ -748,7 +795,7 @@ struct MixedSsaCompiler {
                 mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
                 emit_ssa_rec(SsaOp::CallVectorcall, ValType::PyObj);
                 unit.intrinsics.push_back({cur_line, "c_wheel_vectorcall", Py_TYPE(kc)->tp_name});
-                return BVal::make_obj(keep_in_nursery(r));
+                return finalize_call_obj(r, discard_result);
             }
         }
 
@@ -766,7 +813,7 @@ struct MixedSsaCompiler {
             mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
             emit_ssa_rec(SsaOp::CallVectorcall, ValType::PyObj);
             PyTypeObject* rtp = (kc && PyType_Check(kc)) ? reinterpret_cast<PyTypeObject*>(kc) : nullptr;
-            return BVal::make_obj(keep_in_nursery(r), nullptr, rtp);
+            return finalize_call_obj(r, discard_result, rtp);
         }
         return BVal::make_null();
     }
@@ -802,6 +849,7 @@ struct MixedSsaCompiler {
     }
 
     void store_to_home(const LocalHome& h, const BVal& v) {
+        if (h.kind == HomeKind::BorrowedObj) return; // Immutable borrowed parameter pinned by caller
         if (h.kind == HomeKind::Int64) mp.emit({.op = MachOp::MovReg, .dst = h.vreg, .lhs = to_i64(v), .py_line = cur_line});
         else if (h.kind == HomeKind::Float64) mp.emit({.op = MachOp::MovF64, .dst = h.vreg, .lhs = to_f64(v), .py_line = cur_line});
         else if (h.kind == HomeKind::Bool) mp.emit({.op = MachOp::MovReg, .dst = h.vreg, .lhs = to_truthy_i64(v), .py_line = cur_line});
@@ -812,6 +860,7 @@ struct MixedSsaCompiler {
         if (h.kind == HomeKind::Int64) return BVal::make_i64(h.vreg);
         if (h.kind == HomeKind::Float64) return BVal::make_f64(h.vreg);
         if (h.kind == HomeKind::Bool) return BVal::make_bool(h.vreg);
+        if (h.kind == HomeKind::BorrowedObj) return BVal::make_obj(h.vreg, h.known_const, h.exact_tp, h.elem_vt);
         return BVal::make_obj(load_pyslot(h.pyslot), nullptr, h.exact_tp, h.elem_vt);
     }
 
@@ -857,6 +906,22 @@ bool MixedSsaCompiler::compile_frame(
         for (int k = 0; k < nlocals; ++k) {
             if (!((any_join_live >> k) & 1ULL)) continue;
             if (k < int(init_args.size()) && init_args[size_t(k)].kind == BKind::VirtStruct) continue;
+            if (k < int(init_args.size()) && !((cfg.all_defs >> k) & 1ULL)) {
+                const BVal& ia = init_args[size_t(k)];
+                if (ia.kind == BKind::Scalar) {
+                    homes[size_t(k)].kind = (ia.vt == ValType::Float64) ? HomeKind::Float64 : (ia.vt == ValType::Bool ? HomeKind::Bool : HomeKind::Int64);
+                    homes[size_t(k)].vreg = mp.new_vreg(ia.vt == ValType::Float64);
+                    continue;
+                }
+                if (ia.kind == BKind::PyObj) {
+                    homes[size_t(k)].kind = HomeKind::BorrowedObj;
+                    homes[size_t(k)].vreg = ia.vreg;
+                    homes[size_t(k)].known_const = ia.known_const;
+                    homes[size_t(k)].exact_tp = ia.exact_tp;
+                    homes[size_t(k)].elem_vt = ia.elem_vt;
+                    continue;
+                }
+            }
             homes[size_t(k)].kind = HomeKind::PySlot;
             homes[size_t(k)].pyslot = alloc_pyslot();
         }
@@ -1474,7 +1539,8 @@ bool MixedSsaCompiler::compile_frame(
                     stk.push_back(ri);
                     break;
                 }
-                BVal cv = eval_call(fn_v, self_v, pargs, kwn, mut_attrs, depth);
+                const bool discard_res = (npc < code_len && _PyOpcode_Deopt[bc[npc].op.code] == POP_TOP && !cfg.join_pcs.count(npc));
+                BVal cv = eval_call(fn_v, self_v, pargs, kwn, mut_attrs, depth, discard_res);
                 if (cv.kind == BKind::NullMarker) return false;
                 stk.push_back(cv);
                 break;
@@ -1784,6 +1850,12 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                 root_homes[size_t(i)].kind = (ia.vt == ValType::Float64) ? HomeKind::Float64 : (ia.vt == ValType::Bool ? HomeKind::Bool : HomeKind::Int64);
                 root_homes[size_t(i)].vreg = comp.mp.new_vreg(ia.vt == ValType::Float64);
                 comp.store_to_home(root_homes[size_t(i)], ia);
+            } else if (!((root_cfg.all_defs >> i) & 1ULL)) {
+                root_homes[size_t(i)].kind = HomeKind::BorrowedObj;
+                root_homes[size_t(i)].vreg = ia.vreg;
+                root_homes[size_t(i)].known_const = ia.known_const;
+                root_homes[size_t(i)].exact_tp = ia.exact_tp;
+                root_homes[size_t(i)].elem_vt = ia.elem_vt;
             } else {
                 root_homes[size_t(i)].kind = HomeKind::PySlot;
                 root_homes[size_t(i)].pyslot = comp.alloc_pyslot();

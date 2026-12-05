@@ -423,6 +423,26 @@ PyObject* py_enable(PyObject*, PyObject* args, PyObject* kwargs) {
             scan_dict_functions(PyModule_GetDict(mv), 0);
         }
     }
+    // Also scan active caller frames (up to 8 deep) so local functions defined before `enable()` get instrumented!
+    PyFrameObject* cur_f = PyEval_GetFrame();
+    Py_XINCREF(cur_f);
+    for (int depth = 0; cur_f && depth < 8; ++depth) {
+        if (PyObject* loc = PyFrame_GetLocals(cur_f)) {
+            if (PyObject* vals = PyMapping_Values(loc)) {
+                Py_ssize_t nv = PySequence_Fast_GET_SIZE(vals);
+                for (Py_ssize_t i = 0; i < nv; ++i) {
+                    PyObject* it = PySequence_Fast_GET_ITEM(vals, i);
+                    if (it && PyFunction_Check(it)) instrument_fn(reinterpret_cast<PyFunctionObject*>(it));
+                }
+                Py_DECREF(vals);
+            } else PyErr_Clear();
+            Py_DECREF(loc);
+        } else PyErr_Clear();
+        PyFrameObject* prev = PyFrame_GetBack(cur_f);
+        Py_DECREF(cur_f);
+        cur_f = prev;
+    }
+    Py_XDECREF(cur_f);
     Py_RETURN_NONE;
 }
 

@@ -32,6 +32,9 @@ namespace fulmen::pyjit::rt {
 // Compile-time verified CPython 3.15+ layout invariants (zero silent drift!)
 static_assert(PY_VERSION_HEX >= 0x030F0000, "Fulmen locks minimum Python version to 3.15+");
 static_assert(offsetof(PyObject, ob_refcnt) == 0 && offsetof(PyObject, ob_type) == 8);
+#if !defined(Py_GIL_DISABLED) && !PY_BIG_ENDIAN && SIZEOF_VOID_P == 8
+static_assert(sizeof(reinterpret_cast<PyObject*>(0)->ob_refcnt) == 4 && _Py_IMMORTAL_MINIMUM_REFCNT == (1ULL << 31));
+#endif
 static_assert(offsetof(PyVarObject, ob_size) == 16 && offsetof(PyFloatObject, ob_fval) == 16);
 static_assert(offsetof(PyLongObject, long_value.lv_tag) == 16 && offsetof(PyLongObject, long_value.ob_digit) == 24);
 static_assert(offsetof(PyListObject, ob_item) == 24 && offsetof(PyTupleObject, ob_item) == 32);

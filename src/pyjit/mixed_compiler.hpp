@@ -8,17 +8,19 @@
 
 namespace fulmen::pyjit::detail {
 
-enum class HomeKind : uint8_t { None = 0, Int64, Float64, Bool, PySlot };
+enum class HomeKind : uint8_t { None = 0, Int64, Float64, Bool, BorrowedObj, PySlot };
 
 struct LocalHome {
     HomeKind kind = HomeKind::None;
-    uint16_t vreg = kInvalidVReg; // For Int64 / Float64 / Bool
+    uint16_t vreg = kInvalidVReg; // For Int64 / Float64 / Bool / BorrowedObj
     int pyslot = -1;              // For PySlot
+    PyObject* known_const = nullptr;
     PyTypeObject* exact_tp = nullptr;
     ValType elem_vt = ValType::Unknown;
 };
 
 struct BytecodeCfg {
+    uint64_t all_defs = 0;
     std::unordered_map<Py_ssize_t, uint64_t> live_in;
     std::unordered_set<Py_ssize_t> join_pcs;
     std::unordered_set<Py_ssize_t> loop_headers;
@@ -82,6 +84,7 @@ inline BytecodeCfg analyze_bytecode_cfg(PyCodeObject* co) {
             nd.succ[0] = npc;
         }
         for (Py_ssize_t s : nd.succ) if (s >= 0) ++pred_cnt[s];
+        cfg.all_defs |= nd.def_m;
         pc2idx[pc] = nodes.size();
         nodes.push_back(nd);
         pc = npc;
