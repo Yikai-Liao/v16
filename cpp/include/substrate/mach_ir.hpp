@@ -15,6 +15,7 @@
 // `InspectArtifact*` populated only when requested (e.g. `dry_run` / `inspect`).
 // ============================================================================
 
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -24,6 +25,7 @@
 #include <limits>
 #include <span>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -32,20 +34,62 @@
 
 namespace v16::substrate {
 
+enum class VRegBank : uint8_t { Gpr64 = 0, Fpr64 = 1, Vec = 2 };
+
+enum class OpBank : uint8_t { None = 0, Gpr64 = 1, Fpr64 = 2, Vec = 3, Dynamic = 4 };
+
 enum class MachOp : uint8_t {
-    MovImm64 = 0, LoadConstPool, LoadConstF64, MovReg, MovF64, StackSlotAddr,
-    LoadI64, LoadU32, LoadS32, LoadU16, LoadU8, StoreI64, StoreI32, StoreU8, StoreU8Idx,
-    LoadF64, StoreF64, LoadAcquireI64, StoreReleaseI64,
-    AddI64, SubI64, MulI64, AndI64, OrI64, XorI64, ShlI64, ShrU64, SarI64, NegI64, SelectI64,
-    AddImmI64, SubImmI64, AndImmI64, ShiftImmI64, AddI64Ovf, SubI64Ovf, MulI64Ovf,
-    CvtI64ToF64, CvtF64ToI64, BitcastF64ToI64, BitcastI64ToF64,
-    AddF64, SubF64, MulF64, DivF64, NegF64, SqrtF64, AbsF64, SelectF64,
-    CmpI64, CmpF64,
-    Label, Jump, BranchZero, BranchNonZero, BranchCmpI64, BranchCmpImmI64, BranchCmpF64,
-    CallConstPtrI64, CallRegI64, CallConstPtrF64, CallConstPtrBoxF64,
-    CallSelfI64, CallSelfF64, CallBundleEntry, TailJumpBundleEntry,
-    RetI64, RetF64, RetPair,
+#define MACH_OP(Name, DstBank, LhsBank, RhsBank, AuxBank, Flags) Name,
+#include "substrate/mach_ops.def"
+#undef MACH_OP
 };
+
+struct MachOpDesc {
+    std::string_view name;
+    OpBank dst_bank;
+    OpBank lhs_bank;
+    OpBank rhs_bank;
+    OpBank aux_bank;
+    uint32_t flags;
+};
+
+namespace mach_op_flags {
+inline constexpr uint32_t NONE           = 0u;
+inline constexpr uint32_t BRANCH         = 1u << 0;
+inline constexpr uint32_t UNCOND_TERM    = 1u << 1;
+inline constexpr uint32_t CALL           = 1u << 2;
+inline constexpr uint32_t CALL_WITH_ARGS = 1u << 3;
+inline constexpr uint32_t CONST_POOL     = 1u << 4;
+inline constexpr uint32_t TWO_ADDR_X64   = 1u << 5;
+inline constexpr uint32_t COALESCE_AUX   = 1u << 6;
+inline constexpr uint32_t MEM_READ       = 1u << 7;
+inline constexpr uint32_t MEM_WRITE      = 1u << 8;
+inline constexpr uint32_t RETURNS_PAIR   = 1u << 9;
+inline constexpr uint32_t SIMD_OP        = 1u << 10;
+
+constexpr auto build_mach_op_table() noexcept {
+    return std::to_array<MachOpDesc>({
+#define MACH_OP(Name, DstBank, LhsBank, RhsBank, AuxBank, Flags)                          \
+    MachOpDesc{#Name, OpBank::DstBank, OpBank::LhsBank, OpBank::RhsBank, OpBank::AuxBank, \
+               static_cast<uint32_t>(Flags)},
+#include "substrate/mach_ops.def"
+#undef MACH_OP
+    });
+}
+} // namespace mach_op_flags
+
+inline constexpr auto K_MACH_OP_TABLE = mach_op_flags::build_mach_op_table();
+inline constexpr size_t K_MACH_OP_COUNT = K_MACH_OP_TABLE.size();
+static_assert(K_MACH_OP_COUNT <= 255u, "MachOp must fit in uint8_t");
+
+[[nodiscard]] constexpr const MachOpDesc& mach_op_desc(MachOp op) noexcept {
+    return K_MACH_OP_TABLE[static_cast<uint8_t>(op)];
+}
+
+[[nodiscard]] constexpr std::string_view mach_op_name(MachOp op) noexcept {
+    const size_t idx = static_cast<size_t>(op);
+    return (idx < K_MACH_OP_COUNT) ? K_MACH_OP_TABLE[idx].name : std::string_view{"<invalid>"};
+}
 
 enum class CondCode : uint8_t {
     Eq = 0, Ne = 1, Lt = 2, Le = 3, Gt = 4, Ge = 5,
@@ -84,6 +128,32 @@ struct MachInst {
 static_assert(sizeof(MachInst) == 32, "MachInst must stay compact at 32 bytes");
 static_assert(std::is_trivially_copyable_v<MachInst> && std::is_trivially_destructible_v<MachInst>);
 
+[[nodiscard]] constexpr OpBank mach_op_dst_bank(const MachInst& ins) noexcept {
+    const OpBank b = K_MACH_OP_TABLE[static_cast<uint8_t>(ins.op)].dst_bank;
+    if (b != OpBank::Dynamic) return b;
+    const auto rk = static_cast<RetKind>(ins.aux);
+    if (rk == RetKind::Void) return OpBank::None;
+    return (rk == RetKind::F64 || rk == RetKind::F64Status || rk == RetKind::PairF64) ? OpBank::Fpr64 : OpBank::Gpr64;
+}
+
+[[nodiscard]] constexpr OpBank mach_op_dst2_bank(const MachInst& ins) noexcept {
+    if ((K_MACH_OP_TABLE[static_cast<uint8_t>(ins.op)].flags & mach_op_flags::RETURNS_PAIR) == 0u) return OpBank::None;
+    const auto rk = static_cast<RetKind>(ins.aux);
+    return (rk == RetKind::PairF64) ? OpBank::Fpr64 : ((rk == RetKind::PairI64 || rk == RetKind::F64Status) ? OpBank::Gpr64 : OpBank::None);
+}
+
+[[nodiscard]] constexpr OpBank mach_op_lhs_bank(const MachInst& ins) noexcept {
+    const OpBank b = K_MACH_OP_TABLE[static_cast<uint8_t>(ins.op)].lhs_bank;
+    if (b != OpBank::Dynamic) return b;
+    const auto rk = static_cast<RetKind>(ins.aux);
+    return (rk == RetKind::F64Status || rk == RetKind::PairF64) ? OpBank::Fpr64 : OpBank::Gpr64;
+}
+
+[[nodiscard]] constexpr OpBank mach_op_rhs_bank(const MachInst& ins) noexcept {
+    const OpBank b = K_MACH_OP_TABLE[static_cast<uint8_t>(ins.op)].rhs_bank;
+    return (b != OpBank::Dynamic) ? b : ((static_cast<RetKind>(ins.aux) == RetKind::PairF64) ? OpBank::Fpr64 : OpBank::Gpr64);
+}
+
 struct ConstPoolEntry {
     uint64_t raw_bits = 0;
     const char* sym_label = "";
@@ -114,12 +184,7 @@ struct FrameSlot {
     constexpr uint32_t count_qwords() const noexcept { return bytes / 8u; }
 };
 
-class MachProgram {
-    CompileArena* arena_ = nullptr;
-    uint32_t fixed_bytes_ = 0;
-    uint32_t array_qwords_ = 0;
-
-public:
+struct MachProgramData {
     CallConv call_conv = CallConv::NativeC;
     RetKind ret_kind = RetKind::I64;
     bool needs_tls = false;
@@ -127,22 +192,48 @@ public:
     uint16_t num_vregs = 0;
     uint16_t num_labels = 0;
     uint16_t tls_vreg = kInvalidVReg;
-    ArenaVec<uint8_t> vreg_is_float;
+    ArenaVec<VRegBank> vreg_banks;
     ArenaVec<ConstPoolEntry> const_pool;
     ArenaVec<uint16_t> call_arg_pool;
     ArenaVec<MachInst> insts;
 
+    explicit MachProgramData(CompileArena& arena) noexcept
+        : vreg_banks(arena), const_pool(arena), call_arg_pool(arena), insts(arena) {}
+    MachProgramData(const MachProgramData&) = delete;
+    MachProgramData& operator=(const MachProgramData&) = delete;
+    MachProgramData(MachProgramData&&) noexcept = default;
+    MachProgramData& operator=(MachProgramData&&) noexcept = default;
+    ~MachProgramData() = default;
+};
+
+class MachProgram : public MachProgramData {
+    CompileArena* arena_ = nullptr;
+    uint32_t fixed_bytes_ = 0;
+    uint32_t array_qwords_ = 0;
+
+public:
+    // Compatibility shim solely for `cpp/src/v16/flat_ssa.cpp` checkpoint rollback until retired.
+    struct LegacyVRegFloatResizeShim {
+        ArenaVec<VRegBank>* banks_ = nullptr;
+        [[nodiscard]] bool resize(size_t n) noexcept { return banks_->resize(n); }
+    } vreg_is_float;
+
     explicit MachProgram(CompileArena& arena) noexcept
-        : arena_(&arena),
-          vreg_is_float(arena),
-          const_pool(arena),
-          call_arg_pool(arena),
-          insts(arena) {}
+        : MachProgramData(arena), arena_(&arena), vreg_is_float{&vreg_banks} {}
 
     MachProgram(const MachProgram&) = delete;
     MachProgram& operator=(const MachProgram&) = delete;
-    MachProgram(MachProgram&&) noexcept = default;
-    MachProgram& operator=(MachProgram&&) noexcept = default;
+    MachProgram(MachProgram&& other) noexcept
+        : MachProgramData(std::move(other)), arena_(other.arena_), fixed_bytes_(other.fixed_bytes_),
+          array_qwords_(other.array_qwords_), vreg_is_float{&vreg_banks} {}
+    MachProgram& operator=(MachProgram&& other) noexcept {
+        if (this != &other) {
+            MachProgramData::operator=(std::move(other));
+            arena_ = other.arena_; fixed_bytes_ = other.fixed_bytes_; array_qwords_ = other.array_qwords_;
+            vreg_is_float.banks_ = &vreg_banks;
+        }
+        return *this;
+    }
     ~MachProgram() = default;
 
     [[nodiscard]] CompileArena& arena() const noexcept { return *arena_; }
@@ -187,16 +278,22 @@ public:
         arr.bytes = array_qwords_ * 8u;
     }
 
-    uint16_t new_vreg(bool is_float = false) noexcept {
+    uint16_t new_vreg(VRegBank bank) noexcept {
         if (num_vregs == kInvalidVReg) {
             arena_->mark_oom();
             return kInvalidVReg;
         }
-        if (!vreg_is_float.push_back(is_float ? 1u : 0u)) {
+        if (!vreg_banks.push_back(bank)) {
             return kInvalidVReg;
         }
         return num_vregs++;
     }
+
+    uint16_t new_vreg(bool is_float = false) noexcept {
+        return new_vreg(is_float ? VRegBank::Fpr64 : VRegBank::Gpr64);
+    }
+
+    [[nodiscard]] VRegBank vreg_bank(uint16_t v) const noexcept { return vreg_banks[v]; }
 
     uint16_t pin_tls_vreg() noexcept {
         needs_tls = true;
@@ -421,7 +518,9 @@ struct AsmLineRecord {
 
 struct VRegAllocationInfo {
     uint16_t vreg = 0;
-    bool is_float = false, spilled = false;
+    VRegBank bank = VRegBank::Gpr64;
+    bool is_float = false; // Mirrors `bank == VRegBank::Fpr64` for `_v16` inspect callers.
+    bool spilled = false;
     uint8_t phys_reg = 0xFF;
     int32_t spill_offset = 0;
     uint32_t live_start = 0, live_end = 0;

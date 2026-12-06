@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT
+//
+// Single-source-of-truth MachOp table for Unified64 (`ARM64` & `X86_64`).
+// Format: MACH_OP(Name, DstBank, LhsBank, RhsBank, AuxBank, Flags)
+//   Banks: None, Gpr64, Fpr64, Vec, Dynamic
+//   Flags: NONE | BRANCH | UNCOND_TERM | CALL | CALL_WITH_ARGS | CONST_POOL |
+//          TWO_ADDR_X64 | COALESCE_AUX | MEM_READ | MEM_WRITE | RETURNS_PAIR | SIMD_OP
+#ifndef MACH_OP
+#error "Define MACH_OP(Name, DstBank, LhsBank, RhsBank, AuxBank, Flags) before including mach_ops.def"
+#endif
+
+// Moves, constants, and frame-slot addresses
+MACH_OP(MovImm64,            Gpr64,   None,    None,    None,  NONE)
+MACH_OP(LoadConstPool,       Gpr64,   None,    None,    None,  CONST_POOL)
+MACH_OP(LoadConstF64,        Fpr64,   None,    None,    None,  CONST_POOL)
+MACH_OP(MovReg,              Gpr64,   Gpr64,   None,    None,  TWO_ADDR_X64)
+MACH_OP(MovF64,              Fpr64,   Fpr64,   None,    None,  TWO_ADDR_X64)
+MACH_OP(StackSlotAddr,       Gpr64,   None,    None,    None,  NONE)
+
+// Scalar memory loads and stores
+MACH_OP(LoadI64,             Gpr64,   Gpr64,   None,    None,  MEM_READ)
+MACH_OP(LoadU32,             Gpr64,   Gpr64,   None,    None,  MEM_READ)
+MACH_OP(LoadS32,             Gpr64,   Gpr64,   None,    None,  MEM_READ)
+MACH_OP(LoadU16,             Gpr64,   Gpr64,   None,    None,  MEM_READ)
+MACH_OP(LoadU8,              Gpr64,   Gpr64,   None,    None,  MEM_READ)
+MACH_OP(StoreI64,            None,    Gpr64,   Gpr64,   None,  MEM_WRITE)
+MACH_OP(StoreI32,            None,    Gpr64,   Gpr64,   None,  MEM_WRITE)
+MACH_OP(StoreU8,             None,    Gpr64,   Gpr64,   None,  MEM_WRITE)
+MACH_OP(StoreU8Idx,          None,    Gpr64,   Gpr64,   Gpr64, MEM_WRITE)
+MACH_OP(LoadF64,             Fpr64,   Gpr64,   None,    None,  MEM_READ)
+MACH_OP(StoreF64,            None,    Gpr64,   Fpr64,   None,  MEM_WRITE)
+MACH_OP(LoadAcquireI64,      Gpr64,   Gpr64,   None,    None,  MEM_READ)
+MACH_OP(StoreReleaseI64,     None,    Gpr64,   Gpr64,   None,  MEM_WRITE)
+
+// Integer 64-bit ALU, immediates, and overflow-checked arithmetic
+MACH_OP(AddI64,              Gpr64,   Gpr64,   Gpr64,   None,  TWO_ADDR_X64)
+MACH_OP(SubI64,              Gpr64,   Gpr64,   Gpr64,   None,  TWO_ADDR_X64)
+MACH_OP(MulI64,              Gpr64,   Gpr64,   Gpr64,   None,  TWO_ADDR_X64)
+MACH_OP(AndI64,              Gpr64,   Gpr64,   Gpr64,   None,  TWO_ADDR_X64)
+MACH_OP(OrI64,               Gpr64,   Gpr64,   Gpr64,   None,  TWO_ADDR_X64)
+MACH_OP(XorI64,              Gpr64,   Gpr64,   Gpr64,   None,  TWO_ADDR_X64)
+MACH_OP(ShlI64,              Gpr64,   Gpr64,   Gpr64,   None,  NONE)
+MACH_OP(ShrU64,              Gpr64,   Gpr64,   Gpr64,   None,  NONE)
+MACH_OP(SarI64,              Gpr64,   Gpr64,   Gpr64,   None,  NONE)
+MACH_OP(NegI64,              Gpr64,   Gpr64,   None,    None,  TWO_ADDR_X64)
+MACH_OP(SelectI64,           Gpr64,   Gpr64,   Gpr64,   Gpr64, NONE)
+MACH_OP(AddImmI64,           Gpr64,   Gpr64,   None,    None,  TWO_ADDR_X64)
+MACH_OP(SubImmI64,           Gpr64,   Gpr64,   None,    None,  TWO_ADDR_X64)
+MACH_OP(AndImmI64,           Gpr64,   Gpr64,   None,    None,  TWO_ADDR_X64)
+MACH_OP(ShiftImmI64,         Gpr64,   Gpr64,   None,    None,  TWO_ADDR_X64)
+MACH_OP(AddI64Ovf,           Gpr64,   Gpr64,   Gpr64,   None,  BRANCH | TWO_ADDR_X64)
+MACH_OP(SubI64Ovf,           Gpr64,   Gpr64,   Gpr64,   None,  BRANCH | TWO_ADDR_X64)
+MACH_OP(MulI64Ovf,           Gpr64,   Gpr64,   Gpr64,   None,  BRANCH | TWO_ADDR_X64)
+
+// Conversions and IEEE-754 f64 ALU
+MACH_OP(CvtI64ToF64,         Fpr64,   Gpr64,   None,    None,  NONE)
+MACH_OP(CvtF64ToI64,         Gpr64,   Fpr64,   None,    None,  NONE)
+MACH_OP(BitcastF64ToI64,     Gpr64,   Fpr64,   None,    None,  NONE)
+MACH_OP(BitcastI64ToF64,     Fpr64,   Gpr64,   None,    None,  NONE)
+MACH_OP(AddF64,              Fpr64,   Fpr64,   Fpr64,   None,  TWO_ADDR_X64)
+MACH_OP(SubF64,              Fpr64,   Fpr64,   Fpr64,   None,  TWO_ADDR_X64)
+MACH_OP(MulF64,              Fpr64,   Fpr64,   Fpr64,   None,  TWO_ADDR_X64)
+MACH_OP(DivF64,              Fpr64,   Fpr64,   Fpr64,   None,  TWO_ADDR_X64)
+MACH_OP(NegF64,              Fpr64,   Fpr64,   None,    None,  NONE)
+MACH_OP(SqrtF64,             Fpr64,   Fpr64,   None,    None,  NONE)
+MACH_OP(AbsF64,              Fpr64,   Fpr64,   None,    None,  NONE)
+MACH_OP(SelectF64,           Fpr64,   Fpr64,   Fpr64,   Gpr64, NONE)
+
+// Comparisons and control flow
+MACH_OP(CmpI64,              Gpr64,   Gpr64,   Gpr64,   None,  NONE)
+MACH_OP(CmpF64,              Gpr64,   Fpr64,   Fpr64,   None,  NONE)
+MACH_OP(Label,               None,    None,    None,    None,  NONE)
+MACH_OP(Jump,                None,    None,    None,    None,  BRANCH | UNCOND_TERM)
+MACH_OP(BranchZero,          None,    Gpr64,   None,    None,  BRANCH)
+MACH_OP(BranchNonZero,       None,    Gpr64,   None,    None,  BRANCH)
+MACH_OP(BranchCmpI64,        None,    Gpr64,   Gpr64,   None,  BRANCH)
+MACH_OP(BranchCmpImmI64,     None,    Gpr64,   None,    None,  BRANCH)
+MACH_OP(BranchCmpF64,        None,    Fpr64,   Fpr64,   None,  BRANCH)
+
+// Calls and returns
+MACH_OP(CallConstPtrI64,     Gpr64,   None,    None,    None,  CALL | CALL_WITH_ARGS | CONST_POOL)
+MACH_OP(CallRegI64,          Gpr64,   None,    None,    Gpr64, CALL | CALL_WITH_ARGS)
+MACH_OP(CallConstPtrF64,     Fpr64,   None,    None,    None,  CALL | CALL_WITH_ARGS | CONST_POOL)
+MACH_OP(CallConstPtrBoxF64,  Gpr64,   None,    None,    None,  CALL | CALL_WITH_ARGS | CONST_POOL)
+MACH_OP(CallSelfI64,         Gpr64,   None,    None,    None,  CALL | CALL_WITH_ARGS)
+MACH_OP(CallSelfF64,         Fpr64,   None,    None,    None,  CALL | CALL_WITH_ARGS)
+MACH_OP(CallBundleEntry,     Dynamic, None,    None,    None,  CALL | CALL_WITH_ARGS | RETURNS_PAIR)
+MACH_OP(TailJumpBundleEntry, None,    None,    None,    None,  UNCOND_TERM | CALL_WITH_ARGS)
+MACH_OP(RetI64,              None,    Gpr64,   None,    None,  UNCOND_TERM)
+MACH_OP(RetF64,              None,    Fpr64,   None,    None,  UNCOND_TERM)
+MACH_OP(RetPair,             None,    Dynamic, Dynamic, None,  UNCOND_TERM)

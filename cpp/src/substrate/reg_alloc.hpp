@@ -25,7 +25,9 @@
 namespace v16::substrate::detail {
 
 struct CallSaveMasks {
-    uint32_t gpr = 0, fpr = 0;
+    uint32_t gpr = 0;
+    uint32_t fpr64 = 0;
+    uint32_t vec = 0;
 };
 static_assert(std::is_trivially_copyable_v<CallSaveMasks> &&
               std::is_trivially_destructible_v<CallSaveMasks>);
@@ -62,12 +64,10 @@ struct AllocPlan {
 };
 
 std::string hex_enc(const uint8_t* p, size_t n);
-bool is_call_with_args(MachOp op) noexcept;
-bool is_returning_call(MachOp op) noexcept;
-bool is_branch_op(MachOp op) noexcept;
-bool is_uncond_term(MachOp op) noexcept;
-uint16_t call_dst2(const MachInst& ins) noexcept;
-uint16_t read_aux_vreg(const MachInst& ins) noexcept;
+
+[[nodiscard]] constexpr uint16_t call_dst2(const MachInst& ins) noexcept {
+    return (mach_op_dst2_bank(ins) != OpBank::None) ? ins.fn_vreg : kInvalidVReg;
+}
 
 bool verify_mach_program(const MachProgram& prog, const char*& err) noexcept;
 void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, AllocPlan& plan) noexcept;
