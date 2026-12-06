@@ -98,27 +98,6 @@ if(NOT TARGET hwy::hwy)
     target_link_libraries(hwy::hwy INTERFACE ${V16_HWY_TARGET})
 endif()
 
-# Portable ankerl::unordered_dense discovery (CMake package -> system prefix -> FetchContent)
-find_package(unordered_dense CONFIG QUIET)
-if(NOT TARGET unordered_dense::unordered_dense)
-    find_path(UNORDERED_DENSE_INCLUDE_DIR NAMES ankerl/unordered_dense.h)
-    if(UNORDERED_DENSE_INCLUDE_DIR)
-        add_library(unordered_dense::unordered_dense INTERFACE IMPORTED)
-        set_target_properties(unordered_dense::unordered_dense PROPERTIES
-            INTERFACE_INCLUDE_DIRECTORIES "${UNORDERED_DENSE_INCLUDE_DIR}"
-        )
-    else()
-        include(FetchContent)
-        FetchContent_Declare(
-            unordered_dense
-            GIT_REPOSITORY https://github.com/martinus/unordered_dense.git
-            GIT_TAG        v4.5.0
-            GIT_SHALLOW    TRUE
-        )
-        FetchContent_MakeAvailable(unordered_dense)
-    endif()
-endif()
-
 set(V16_SIBLING_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
 if(DEFINED ENV{FOUNDRY_REPO_ROOT} AND EXISTS "$ENV{FOUNDRY_REPO_ROOT}")
     set(V16_SIBLING_ROOT "$ENV{FOUNDRY_REPO_ROOT}/..")
@@ -314,6 +293,8 @@ if(V16_BUILD_PYEXT)
         ${_V16_SRC_DIR}/runtime_stats.cpp
         ${_V16_SRC_DIR}/entry_stub_table.cpp
         ${_V16_SRC_DIR}/external_span.cpp
+        ${_V16_SRC_DIR}/swar_object.cpp
+        ${_V16_SRC_DIR}/ic_recipe.cpp
         ${_V16_SRC_DIR}/direct_dispatch.cpp
         ${_V16_SRC_DIR}/watcher_graph.cpp
         ${_V16_SRC_DIR}/jit_dispatch.cpp
@@ -326,7 +307,7 @@ if(V16_BUILD_PYEXT)
     v16_apply_warnings(_v16)
     target_include_directories(_v16 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cpp/include)
     target_include_directories(_v16 SYSTEM PRIVATE ${HWY_INCLUDE_DIR})
-    target_link_libraries(_v16 PRIVATE v16_substrate unordered_dense::unordered_dense)
+    target_link_libraries(_v16 PRIVATE v16_substrate)
     if(TARGET stria::stria)
         message(STATUS "v16: Integrating stria target stria::stria from ${STRIA_DIR}")
         target_link_libraries(_v16 PRIVATE stria::stria)
@@ -385,6 +366,13 @@ if(V16_BUILD_PYEXT)
             NAME formal_soundness_tests
             COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
                     "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_formal_soundness.py"
+        )
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_swar_oracle.py")
+        add_test(
+            NAME swar_oracle_tests
+            COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
+                    "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_swar_oracle.py"
         )
     endif()
 endif()

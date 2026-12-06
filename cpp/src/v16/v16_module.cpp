@@ -12,6 +12,8 @@
 #include "substrate/simd_witness.hpp"
 #include "entry_stub_table.hpp"
 #include "external_span.hpp"
+#include "ic_recipe.hpp"
+#include "swar_object.hpp"
 #include "v16/abi_layout.hpp"
 #include "v16/flat_ssa.hpp"
 #include "v16/runtime_stats.hpp"
@@ -282,6 +284,10 @@ PyObject* py_inspect(PyObject*, PyObject* fn_obj) {
         dset(d, "vectorcall_bound", PyBool_FromLong(snap.vectorcall_bound ? 1 : 0));
         dset(d, "invalidated", PyBool_FromLong(snap.invalidated ? 1 : 0));
         dset(d, "calls", PyLong_FromUnsignedLongLong(snap.warmup_calls));
+        dset(d, "trusted_hint_mask", PyLong_FromUnsignedLongLong(snap.trusted_hint_mask));
+        dset(d, "param_poly_mask", PyLong_FromUnsignedLongLong(snap.param_poly_mask));
+        dset(d, "warmup_profile_samples", PyLong_FromUnsignedLong(snap.warmup_profile_samples));
+        dset(d, "poly_site_count", PyLong_FromUnsignedLong(snap.poly_site_count));
         if (!snap.unit) {
             dset(d, "native_calls", PyLong_FromUnsignedLongLong(0));
             dset(d, "bailout_calls", PyLong_FromUnsignedLongLong(0));
@@ -546,6 +552,7 @@ PyObject* py_abi_layout(PyObject*, PyObject*) {
     dset(d, "swar_header_offset", PyLong_FromLong(abi::SWAR_HEADER_OFFSET));
     dset(d, "swar_slot_tags_offset", PyLong_FromLong(abi::SWAR_SLOT_TAGS_OFFSET));
     dset(d, "swar_raw_slots_offset", PyLong_FromLong(abi::SWAR_RAW_SLOTS_OFFSET));
+    dset(d, "swar_max_slots", PyLong_FromUnsignedLong(abi::SWAR_MAX_SLOTS));
     return d;
 }
 
@@ -789,6 +796,135 @@ PyObject* py_probe_entry_stub_page(PyObject*, PyObject* arg) {
         reinterpret_cast<const char*>(page.data()), static_cast<Py_ssize_t>(v16::STUB_HEADER_BYTES + v16::STUB_SLOT_BYTES));
 }
 
+PyObject* py_swar_register_type(PyObject*, PyObject* args, PyObject* kwargs) {
+    static const char* KW[] = {"cls", "slots", "pure_scalar", nullptr};
+    PyObject* cls_obj = nullptr;
+    PyObject* slots_obj = Py_None;
+    int pure_scalar = 0;
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwargs, "O|Op", const_cast<char**>(KW), &cls_obj, &slots_obj, &pure_scalar)) {
+        return nullptr;
+    }
+    if (!PyType_Check(cls_obj)) {
+        PyErr_SetString(PyExc_TypeError, "cls must be a type object");
+        return nullptr;
+    }
+    auto* tp = reinterpret_cast<PyTypeObject*>(cls_obj);
+    if (slots_obj == Py_None) {
+        return PyBool_FromLong(v16::swar::register_type(tp, pure_scalar != 0) ? 1 : 0);
+    }
+    PyObject* seq = PySequence_Fast(slots_obj, "slots must be a sequence of attribute names");
+    if (!seq) return nullptr;
+    const Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+    bool ok = false;
+    if (n >= 1 && n <= static_cast<Py_ssize_t>(v16::abi::SWAR_MAX_SLOTS)) {
+        ok = v16::swar::register_type_with_slots(
+            tp, PySequence_Fast_ITEMS(seq), static_cast<uint8_t>(n), pure_scalar != 0);
+    }
+    Py_DECREF(seq);
+    return PyBool_FromLong(ok ? 1 : 0);
+}
+
+PyObject* py_swar_inspect_obj(PyObject*, PyObject* obj) {
+    const v16::swar::SwarInspectInfo info = v16::swar::inspect_object(obj);
+    PyObject* d = PyDict_New();
+    if (!d) return nullptr;
+    dset(d, "is_swar_type", PyBool_FromLong(info.is_swar_type ? 1 : 0));
+    dset(d, "is_swar_instance", PyBool_FromLong(info.is_swar_instance ? 1 : 0));
+    dset(d, "inline_active", PyBool_FromLong(info.inline_active ? 1 : 0));
+    dset(d, "dct8_manual", PyBool_FromLong(info.dct8_manual ? 1 : 0));
+    dset(d, "has_managed_dict", PyBool_FromLong(info.has_managed_dict ? 1 : 0));
+    dset(d, "gc_tracked", PyBool_FromLong(info.gc_tracked ? 1 : 0));
+    dset(d, "shape_id", PyLong_FromUnsignedLong(info.shape_id));
+    dset(d, "fast_gate", PyLong_FromUnsignedLong(info.fast_gate));
+    dset(d, "num_slots", PyLong_FromUnsignedLong(info.num_slots));
+    dset(d, "dv_embedded", PyLong_FromUnsignedLong(info.dv_embedded));
+    dset(d, "dv_valid", PyLong_FromUnsignedLong(info.dv_valid));
+    dset(d, "slot_tags", PyLong_FromUnsignedLongLong(info.slot_tags));
+    return d;
+}
+
+PyObject* py_probe_ic_recipe(PyObject*, PyObject* args, PyObject* kwargs) {
+    static const char* KW[] = {"cls", "name", "kind", "obj", "val", nullptr};
+    PyObject* cls_obj = nullptr;
+    PyObject* name_obj = nullptr;
+    const char* kind_s = "getattr";
+    PyObject* inst_obj = Py_None;
+    PyObject* val_obj = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwargs, "OO|sOO", const_cast<char**>(KW), &cls_obj, &name_obj, &kind_s,
+            &inst_obj, &val_obj)) {
+        return nullptr;
+    }
+    if (!PyType_Check(cls_obj)) {
+        PyErr_SetString(PyExc_TypeError, "cls must be a type object");
+        return nullptr;
+    }
+    if (!PyUnicode_Check(name_obj)) {
+        PyErr_SetString(PyExc_TypeError, "name must be a str");
+        return nullptr;
+    }
+    auto* tp = reinterpret_cast<PyTypeObject*>(cls_obj);
+    v16::ic::IcRecipe r{};
+    if (std::strcmp(kind_s, "getattr") == 0) {
+        r = v16::ic::build_getattr_recipe(tp, name_obj);
+    } else if (std::strcmp(kind_s, "setattr") == 0) {
+        r = v16::ic::build_setattr_recipe(tp, name_obj);
+    } else if (std::strcmp(kind_s, "method") == 0) {
+        r = v16::ic::build_method_recipe(tp, name_obj);
+    } else {
+        PyErr_SetString(PyExc_ValueError, "kind must be 'getattr', 'setattr', or 'method'");
+        return nullptr;
+    }
+
+    PyObject* d = PyDict_New();
+    if (!d) return nullptr;
+    dset(d, "valid", PyBool_FromLong(r.valid() ? 1 : 0));
+    dset(d, "storage", PyLong_FromUnsignedLong(static_cast<unsigned long>(r.storage)));
+    dset(d, "shadow_mode", PyLong_FromUnsignedLong(static_cast<unsigned long>(r.shadow_mode)));
+    dset(d, "can_store", PyBool_FromLong(r.can_store ? 1 : 0));
+    dset(d, "slot_idx", PyLong_FromUnsignedLong(r.slot_idx));
+    const auto ops = r.ic_recipe_ops();
+    PyObject* ops_list = PyList_New(static_cast<Py_ssize_t>(ops.size()));
+    if (!ops_list) {
+        Py_DECREF(d);
+        return nullptr;
+    }
+    for (size_t i = 0; i < ops.size(); ++i) {
+        PyList_SET_ITEM(ops_list, static_cast<Py_ssize_t>(i),
+                        PyUnicode_FromString(v16::ic::ic_op_name(ops[i].op)));
+    }
+    dset(d, "ops", ops_list);
+
+    if (inst_obj != Py_None && r.valid()) {
+        if (r.kind == v16::ic::IcKind::GetAttr) {
+            PyObject* fb_slot = nullptr;
+            bool hit = false;
+            PyObject* res = v16::ic::exec_getattr_recipe(r, inst_obj, &fb_slot, hit);
+            dset(d, "exec_hit", PyBool_FromLong(hit ? 1 : 0));
+            if (hit && res) {
+                dset(d, "exec_value", Py_NewRef(res));
+            }
+            Py_XDECREF(fb_slot);
+            if (!res && PyErr_Occurred()) {
+                Py_DECREF(d);
+                return nullptr;
+            }
+        } else if (r.kind == v16::ic::IcKind::SetAttr) {
+            const int rc = v16::ic::exec_setattr_recipe(r, inst_obj, val_obj);
+            dset(d, "exec_rc", PyLong_FromLong(rc));
+            if (rc == 0 && PyErr_Occurred()) {
+                Py_DECREF(d);
+                return nullptr;
+            }
+        } else if (r.kind == v16::ic::IcKind::CallMethod) {
+            const bool unshadowed = v16::ic::eval_method_guards(r, inst_obj, name_obj);
+            dset(d, "exec_unshadowed", PyBool_FromLong(unshadowed ? 1 : 0));
+        }
+    }
+    return d;
+}
+
 static PyMethodDef kMethods[] = {
     {"enable", _PyCFunction_CAST(py_enable), METH_VARARGS | METH_KEYWORDS, "Enable direct-vectorcall JIT"},
     {"disable", &py_disable, METH_NOARGS, "Disable global JIT"},
@@ -813,6 +949,9 @@ static PyMethodDef kMethods[] = {
     {"_probe_arrow_stream", _PyCFunction_CAST(py_probe_arrow_stream), METH_VARARGS | METH_KEYWORDS, "Probe ExternalSpan Arrow C Stream adapter"},
     {"_span_nursery_depth", &py_span_nursery_depth, METH_NOARGS, "Return active TlsSpanNursery depth on current thread"},
     {"_probe_entry_stub_page", &py_probe_entry_stub_page, METH_O, "Dry-emit EntryStubPage header and slot 0 bytes for arm64 or x86_64"},
+    {"_swar_register_type", _PyCFunction_CAST(py_swar_register_type), METH_VARARGS | METH_KEYWORDS, "Register an eligible heap class for 48 B SWAR_UNIFIED_RC layout"},
+    {"_swar_inspect_obj", &py_swar_inspect_obj, METH_O, "Inspect internal 48 B SWAR_UNIFIED_RC header, tags, and GC state"},
+    {"_probe_ic_recipe", _PyCFunction_CAST(py_probe_ic_recipe), METH_VARARGS | METH_KEYWORDS, "Build and optionally execute a unified CacheIR-Lite IcRecipe"},
     {nullptr, nullptr, 0, nullptr},
 };
 

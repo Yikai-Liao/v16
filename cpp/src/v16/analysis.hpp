@@ -12,12 +12,13 @@
 
 namespace v16 {
 
-inline ParamHints extract_param_hints(PyFunctionObject* fn, PyCodeObject* co) noexcept {
+inline ParamHints extract_param_hints(
+    PyFunctionObject* fn, PyCodeObject* co, uint64_t trusted_hint_mask) noexcept {
     ParamHints out{};
     if (!fn || !co) return out;
     const int n = std::min<int>(co->co_argcount, int(ParamHints::kMax));
     out.count = size_t(std::max<int>(n, 0));
-    if (n <= 0) return out;
+    if (n <= 0 || trusted_hint_mask == 0ULL) return out;
 
     PyObject* ann = nullptr;
     bool has_ann_fn = false;
@@ -46,6 +47,7 @@ inline ParamHints extract_param_hints(PyFunctionObject* fn, PyCodeObject* co) no
     }
 
     for (int i = 0; i < n; ++i) {
+        if (((trusted_hint_mask >> static_cast<unsigned>(i)) & 1ULL) == 0ULL) continue;
         PyObject* nm = PyTuple_GET_ITEM(co->co_localsplusnames, i);
         PyObject* h = nullptr;
         const int rc = PyDict_GetItemRef(ann, nm, &h);

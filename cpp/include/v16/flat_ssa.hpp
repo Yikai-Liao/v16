@@ -73,20 +73,28 @@ static_assert(sizeof(FlatSsaInst) == 16, "FlatSsaInst must be 16 bytes");
 
 using JitNativeEntryFn = PyObject* (*)(PyObject* const* args, int64_t nargs, void* callable_ctx, int64_t* out_bailout);
 
-// 4-Way Polymorphic Attribute Inline Cache (owned by `CompiledPyUnit`).
+namespace ic {
+struct IcRecipe;
+} // namespace ic
+
+inline constexpr size_t METH_PIC_WAY = 8u;
+
+// 4-Way Polymorphic Attribute Inline Cache backed by unified `IcRecipe` (owned by `CompiledPyUnit`).
 // Slot 0 supports inline Unified64 fast-path checks for standard 16-byte-header
 // `Py_TPFLAGS_INLINE_VALUES` heap instances; slots 0..3 serve polymorphic lookups
-// and mutations without `PyObject_GetAttr` / `PyObject_SetAttr` dictionary probes.
+// and mutations across InlineValues, FixedSlot (`__slots__`), and 48 B SWAR objects.
 struct AttrPicEntry {
-    PyTypeObject* tp = nullptr; // +0
-    uint32_t tp_ver = 0;        // +8
-    int32_t byte_off = 0;       // +12
-    int32_t valid_off = 0;      // +16 (0 for fixed __slots__, tp_basicsize + 3 for inline_values)
-    uint16_t slot_idx = 0;      // +20 (index in PyDictValues::values)
-    uint8_t kind = 0;           // +22 (0 = empty, 1 = inline_values, 2 = fixed_slot)
-    uint8_t can_store = 0;      // +23 (1 iff tp_setattro == PyObject_GenericSetAttr && no descriptor)
+    PyTypeObject* tp = nullptr;      // +0
+    uint32_t tp_ver = 0;             // +8
+    int32_t byte_off = 0;            // +12
+    int32_t valid_off = 0;           // +16 (0 for fixed __slots__, tp_basicsize + 3 for inline_values)
+    uint16_t slot_idx = 0;           // +20 (index in PyDictValues::values or SWAR slot)
+    uint8_t kind = 0;                // +22 (0 = empty, 1 = inline_values, 2 = fixed_slot, 3 = swar)
+    uint8_t can_store = 0;           // +23 (1 iff writable without descriptor)
+    const void* swar_shape = nullptr;// +24 (non-owning const swar::SwarShapeDescriptor*)
+    ic::IcRecipe* recipe = nullptr;  // +32 (owned canonical IcRecipe, freed in ~AttrPicSite)
 };
-static_assert(sizeof(AttrPicEntry) == 24, "AttrPicEntry must be 24 bytes");
+static_assert(sizeof(AttrPicEntry) == 40u, "AttrPicEntry must be 40 bytes");
 
 struct alignas(64) AttrPicSite {
     PyObject* attr_name = nullptr;      // +0
@@ -94,11 +102,15 @@ struct alignas(64) AttrPicSite {
     uint32_t fast_i16_ver = 0;          // +16
     int32_t fast_i16_off = 0;           // +20
     AttrPicEntry entries[4]{};          // +24
+
+    AttrPicSite() noexcept = default;
+    ~AttrPicSite() noexcept;
+    AttrPicSite(const AttrPicSite&) = delete;
+    AttrPicSite& operator=(const AttrPicSite&) = delete;
 };
 
-// 4-Way Polymorphic Method Dispatch Cache (owned by `CompiledPyUnit`).
-// Maps `(Py_TYPE(self), tp_version_tag)` directly to the resolved `PyFunctionObject*`
-// and (when compiled) its native `JitNativeEntryFn`, push-invalidated via `unit->hot.valid_flag`.
+// 8-Way Polymorphic Method Dispatch Cache backed by unified `IcRecipe` (owned by `CompiledPyUnit`).
+// Cache line 0 holds `tps[8]` (64 B) for single-line polymorphic scanning across 6-8 subclasses.
 struct MethPicEntry {
     PyTypeObject* tp = nullptr;
     uint32_t tp_ver = 0;
@@ -110,14 +122,34 @@ struct MethPicEntry {
     std::shared_ptr<struct CompiledPyUnit> unit_hold;
     const void* shadow_dk_ptr = nullptr;
     int64_t shadow_nentries = -1;
+    uint32_t shadow_dk_ver = 0;
     int32_t shadow_match_idx = -1;
+    int32_t shadow_val_off = 0;
     int32_t shadow_nentries_off = 0;
-    uint8_t shadow_mode = 0; // 0 = slow check, 1 = slotted (no instance dict), 2 = inline-values fast guard
+    int32_t shadow_dk_ver_off = 0;
+    int32_t valid_off = 0;
+    uint8_t shadow_mode = 0; // 0 = slow check, 1 = slotted, 2 = inline negative cache, 3 = SWAR
+    const void* swar_shape = nullptr;
+    ic::IcRecipe* recipe = nullptr;
 };
 
 struct alignas(64) MethPicSite {
+    PyTypeObject* tps[METH_PIC_WAY]{}; // Cache line 0: 8 type pointers (64 B)
     PyObject* meth_name = nullptr;
-    MethPicEntry entries[4]{};
+    MethPicEntry entries[METH_PIC_WAY]{};
+
+    MethPicSite() noexcept = default;
+    ~MethPicSite() noexcept;
+    MethPicSite(const MethPicSite&) = delete;
+    MethPicSite& operator=(const MethPicSite&) = delete;
+};
+
+// Read-only ZJIT warmup micro-profile & Luau per-parameter `trusted_hint_mask` view passed into compiler.
+struct CompileProfileView {
+    uint64_t trusted_hint_mask = ~0ULL; // Bit i == 1 => param i's PEP 649 type hint is trusted
+    uint64_t param_poly_mask = 0ULL;    // Bit i == 1 => param i observed >=2 types in N=4 warmup/bailout
+    uint8_t warmup_samples = 0u;
+    uint8_t poly_site_count = 0u;
 };
 
 // Cache-line-isolated hot execution header read by compiled direct `VectorcallEntry`
@@ -194,6 +226,8 @@ struct CompiledPyUnit {
     std::string error;
 
     std::array<ValType, 16> param_types{};
+    uint64_t hinted_param_mask = 0ULL;
+    ParamHints compiled_param_hints{};
     std::vector<v16::substrate::LoweredIntrinsicRecord> intrinsics;
 
     // Single co-located W^X bundle: [FastEntry/OuterGuard (0)(, InnerUnboxed (1))]
@@ -237,6 +271,8 @@ struct CompiledPyUnit {
         vectorcall_entry = nullptr;
         error.clear();
         param_types.fill(ValType::PyObj);
+        hinted_param_mask = 0ULL;
+        compiled_param_hints = ParamHints{};
         intrinsics.clear();
         exec_handle.release();
         vec_kernels.clear();
@@ -265,7 +301,8 @@ struct CompiledPyUnit {
     }
 };
 
-ParamHints extract_param_hints(PyFunctionObject* fn, PyCodeObject* co) noexcept;
+ParamHints extract_param_hints(
+    PyFunctionObject* fn, PyCodeObject* co, uint64_t trusted_hint_mask = ~0ULL) noexcept;
 bool can_jit_bytecode(PyCodeObject* co, bool& out_has_loop, bool explicit_jit = false) noexcept;
 bool verify_cpython_ic_contract(std::string& out_detail) noexcept;
 bool is_profitable_native_unit(const CompiledPyUnit& u) noexcept;
@@ -282,6 +319,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
     PyObject* const* sample_args, Py_ssize_t nargs, uint64_t current_watcher_epoch,
     v16::substrate::TargetArch target_arch = v16::substrate::host_arch(),
     bool materialize_exec = true, bool allow_type_hints = true,
-    bool require_profitable = false);
+    bool require_profitable = false,
+    const CompileProfileView* profile_view = nullptr);
 
 } // namespace v16

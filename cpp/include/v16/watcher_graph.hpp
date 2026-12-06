@@ -88,6 +88,10 @@ struct InspectSnapshot {
     size_t watched_dicts_count = 0;
     size_t watched_types_count = 0;
     size_t vectorcall_thunk_bytes = 0;
+    uint64_t trusted_hint_mask = ~0ULL;
+    uint64_t param_poly_mask = 0ULL;
+    uint8_t warmup_profile_samples = 0;
+    uint8_t poly_site_count = 0;
     std::shared_ptr<CompiledPyUnit> unit;
 };
 

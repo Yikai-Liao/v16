@@ -2,10 +2,11 @@
 // SOLE `Py_BUILD_CORE` translation unit in V16.
 // All `<internal/pycore_*.h>` dependencies and ABI `static_assert`s are quarantined here.
 #define PY_SSIZE_T_CLEAN
-#define Py_BUILD_CORE
+#define Py_BUILD_CORE // SOLE_CORE_ISLAND
 
 #include "cpython_core_island.hpp"
 
+#include <atomic>
 #include <cstring>
 
 #include <Python.h>
@@ -30,6 +31,24 @@ static_assert(sizeof(PyCodeAddressRange) <= sizeof(CoreLineCursor::opaque),
               "CoreLineCursor opaque storage too small for PyCodeAddressRange");
 static_assert(alignof(PyCodeAddressRange) <= alignof(CoreLineCursor),
               "CoreLineCursor alignment insufficient for PyCodeAddressRange");
+static_assert(abi::SWAR_MAX_SLOTS == SHARED_KEYS_MAX_SIZE,
+              "SWAR_MAX_SLOTS must strictly match CPython SHARED_KEYS_MAX_SIZE (30)");
+static_assert(offsetof(abi::SwarHeader, num_slots) == offsetof(PyDictValues, capacity),
+              "SwarHeader::num_slots must reuse PyDictValues::capacity (+0) when dv_valid == 0");
+static_assert(offsetof(abi::SwarHeader, swar_flags) == offsetof(PyDictValues, size),
+              "SwarHeader::swar_flags must reuse PyDictValues::size (+1) when dv_valid == 0");
+static_assert(offsetof(abi::SwarHeader, dv_embedded) == offsetof(PyDictValues, embedded),
+              "SwarHeader::dv_embedded must reuse PyDictValues::embedded (+2) when dv_valid == 0");
+static_assert(offsetof(abi::SwarHeader, dv_valid) == offsetof(PyDictValues, valid),
+              "SwarHeader::dv_valid must alias PyDictValues::valid (+3)");
+static_assert(offsetof(PyDictValues, values) == sizeof(abi::SwarHeader),
+              "PyDictValues::values must begin immediately after 8B SwarHeader");
+#if defined(Py_GIL_DISABLED)
+static_assert(sizeof(PyMutex) == 1u, "CPython 3.15t PyMutex must be 1 byte");
+static_assert(offsetof(PyMutex, _bits) == 0u, "CPython 3.15t PyMutex::_bits must be at +0");
+static_assert(offsetof(PyObject, ob_mutex) == abi::PYOBJECT_MUTEX_OFF,
+              "CPython 3.15t PyObject::ob_mutex offset drift");
+#endif
 
 const CoreCodeUnit* code_units(PyCodeObject* co, Py_ssize_t& out_len) noexcept {
     if (!co) {
@@ -232,6 +251,8 @@ CoreInlineShadowGuard inspect_inline_shadow_guard(PyTypeObject* tp, PyObject* na
         static_cast<const void*>(dk),
         match_idx,
         static_cast<int32_t>(offsetof(PyDictKeysObject, dk_nentries)),
+        static_cast<int32_t>(offsetof(PyDictKeysObject, dk_version)),
+        dk->dk_version,
         static_cast<int64_t>(dk->dk_nentries),
     };
 #else
@@ -347,6 +368,86 @@ int64_t store_inline_value_f64(
         _PyDictValues_AddToInsertionOrder(dv, static_cast<Py_ssize_t>(slot_idx));
     }
     return 1;
+}
+
+PyObject* lookup_type_attr_ref(PyTypeObject* tp, PyObject* name) noexcept {
+    if (!tp || !name) return nullptr;
+    return _PyType_LookupRef(tp, name);
+}
+
+PyDictObject* get_managed_dict(PyObject* self) noexcept {
+    if (!self || !(Py_TYPE(self)->tp_flags & Py_TPFLAGS_MANAGED_DICT)) return nullptr;
+    return _PyObject_GetManagedDict(self);
+}
+
+void publish_managed_dict(PyObject* self, PyDictObject* dict) noexcept {
+    if (!self || !(Py_TYPE(self)->tp_flags & Py_TPFLAGS_MANAGED_DICT)) return;
+    PyManagedDictPointer* mp = _PyObject_ManagedDictPointer(self);
+    std::atomic_ref<PyDictObject*>(mp->dict).store(dict, std::memory_order_release);
+}
+
+PyDictObject* take_managed_dict(PyObject* self) noexcept {
+    if (!self || !(Py_TYPE(self)->tp_flags & Py_TPFLAGS_MANAGED_DICT)) return nullptr;
+    PyManagedDictPointer* mp = _PyObject_ManagedDictPointer(self);
+    return std::atomic_ref<PyDictObject*>(mp->dict).exchange(nullptr, std::memory_order_acq_rel);
+}
+
+bool has_managed_weakrefs(PyObject* self) noexcept {
+    if (!self || !(Py_TYPE(self)->tp_flags & Py_TPFLAGS_MANAGED_WEAKREF)) return false;
+    auto* wr_ptr = reinterpret_cast<PyObject* const*>(
+        reinterpret_cast<const char*>(self) + MANAGED_WEAKREF_OFFSET);
+    return *wr_ptr != nullptr;
+}
+
+bool can_init_swar_inline_315t(PyTypeObject* tp, uint8_t num_slots) noexcept {
+    if (!tp || num_slots < 1u || num_slots > abi::SWAR_MAX_SLOTS) return false;
+    if ((PyType_GetFlags(tp) & Py_TPFLAGS_INLINE_VALUES) == 0u) return false;
+    if ((tp->tp_flags & Py_TPFLAGS_HEAPTYPE) == 0u) return false;
+    PyDictKeysObject* keys = reinterpret_cast<PyHeapTypeObject*>(tp)->ht_cached_keys;
+    if (!keys) return false;
+    const size_t avail = _PyInlineValuesSize(tp);
+    const size_t needed = 16u + static_cast<size_t>(num_slots) * sizeof(uint64_t);
+    return avail >= needed;
+}
+
+bool has_default_swar_descriptors(PyTypeObject* tp) noexcept {
+    if (!tp || !tp->tp_dict || !PyDict_Check(tp->tp_dict)) return false;
+
+    // 1. Verify `tp->tp_dict["__dict__"]` is CPython's own getset descriptor for `tp`.
+    PyObject* dict_descr = nullptr;
+    const int drc = PyDict_GetItemStringRef(tp->tp_dict, "__dict__", &dict_descr);
+    if (drc <= 0 || !dict_descr) {
+        if (drc < 0) PyErr_Clear();
+        return false;
+    }
+    auto* gsd = reinterpret_cast<PyGetSetDescrObject*>(dict_descr);
+    const bool dict_descr_ok =
+        (Py_TYPE(dict_descr) == &PyGetSetDescr_Type) &&
+        (gsd->d_getset != nullptr) &&
+        (gsd->d_getset->name != nullptr) &&
+        (std::strcmp(gsd->d_getset->name, "__dict__") == 0) &&
+        (gsd->d_common.d_type == nullptr || gsd->d_common.d_type == &PyBaseObject_Type ||
+         gsd->d_common.d_type == tp);
+    Py_DECREF(dict_descr);
+    if (!dict_descr_ok) return false;
+
+    // 2. Verify MRO did not override `__getstate__`, `__reduce__`, or `__reduce_ex__`.
+    static constexpr const char* SPECIALS[3] = {"__getstate__", "__reduce__", "__reduce_ex__"};
+    for (const char* sname : SPECIALS) {
+        PyObject* key = PyUnicode_InternFromString(sname);
+        if (!key) {
+            PyErr_Clear();
+            return false;
+        }
+        PyObject* base_d = _PyType_LookupRef(&PyBaseObject_Type, key);
+        PyObject* tp_d = _PyType_LookupRef(tp, key);
+        Py_DECREF(key);
+        const bool same = (base_d == tp_d);
+        Py_XDECREF(base_d);
+        Py_XDECREF(tp_d);
+        if (!same) return false;
+    }
+    return true;
 }
 
 } // namespace v16::core

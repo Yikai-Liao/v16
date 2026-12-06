@@ -8,6 +8,8 @@
 #include "v16/abi_layout.hpp"
 #include "cpython_core_island.hpp"
 #include "external_span.hpp"
+#include "ic_recipe.hpp"
+#include "swar_object.hpp"
 #include "v16/flat_ssa.hpp"
 
 #include <opcode_ids.h>
@@ -516,6 +518,30 @@ struct TlsRefPool {
 inline TlsRefPool& tls_refs() noexcept { thread_local TlsRefPool p; return p; }
 inline int64_t& tls_rec_depth() noexcept { thread_local int64_t d = 0; return d; }
 
+#if !defined(Py_GIL_DISABLED)
+struct PicUnitRetireState {
+    uint32_t depth = 0;
+    std::vector<std::shared_ptr<v16::CompiledPyUnit>> deferred;
+
+    __attribute__((noinline)) void flush() noexcept {
+        std::vector<std::shared_ptr<v16::CompiledPyUnit>> tmp;
+        tmp.swap(deferred);
+        PyObject* exc = PyErr_GetRaisedException();
+        tmp.clear();
+        if (exc) PyErr_SetRaisedException(exc);
+    }
+    void retire(std::shared_ptr<v16::CompiledPyUnit>& hold) noexcept {
+        if (!hold) return;
+        if (depth > 0u) deferred.push_back(std::move(hold));
+        else hold.reset();
+    }
+};
+inline PicUnitRetireState& pic_retire_state() noexcept {
+    static thread_local PicUnitRetireState st;
+    return st;
+}
+#endif
+
 } // namespace v16::rt
 
 // ============================================================================
@@ -978,44 +1004,38 @@ inline PyObject* v16_rt_pic_getattr(PyObject* obj, v16::AttrPicSite* site, PyObj
 #if !defined(Py_GIL_DISABLED)
     PyTypeObject* tp = Py_TYPE(obj);
     const uint32_t ver = tp->tp_version_tag;
-    if (__builtin_expect(ver != 0, 1)) {
+    if (__builtin_expect(ver != 0u, 1)) {
         for (int i = 0; i < 4; ++i) {
             auto& e = site->entries[i];
             if (e.tp == tp) {
-                if (__builtin_expect(e.tp_ver == ver, 1)) {
-                    const char* base = reinterpret_cast<const char*>(obj);
-                    if (e.kind == 1) {
-                        if (__builtin_expect(*reinterpret_cast<const uint8_t*>(base + e.valid_off) != 0, 1)) {
-                            PyObject* v = *reinterpret_cast<PyObject* const*>(base + e.byte_off);
-                            if (__builtin_expect(v != nullptr, 1)) return v;
-                        }
-                    } else if (e.kind == 2) {
+                if (__builtin_expect(e.tp_ver != ver, 0)) {
+                    if (!v16::ic::populate_attr_pic_entry(*site, i, tp, false)) break;
+                }
+                const char* base = reinterpret_cast<const char*>(obj);
+                if (e.kind == 1u) {
+                    if (__builtin_expect(
+                            *reinterpret_cast<const void* const*>(base + v16::abi::MANAGED_DICT_OFF) == nullptr &&
+                            *reinterpret_cast<const uint8_t*>(base + e.valid_off) != 0u, 1)) {
                         PyObject* v = *reinterpret_cast<PyObject* const*>(base + e.byte_off);
                         if (__builtin_expect(v != nullptr, 1)) return v;
                     }
+                } else if (e.kind == 2u) {
+                    PyObject* v = *reinterpret_cast<PyObject* const*>(base + e.byte_off);
+                    if (__builtin_expect(v != nullptr, 1)) return v;
+                } else if (e.kind == 3u && e.swar_shape) {
+                    bool miss = false;
+                    PyObject* v = v16::swar::read_slot_for_pic(
+                        obj, static_cast<const v16::swar::SwarShapeDescriptor*>(e.swar_shape),
+                        e.slot_idx, fallback_slot, miss);
+                    if (!miss) return v;
                 }
                 break;
             }
             if (e.tp == nullptr) {
-                auto lay = v16::rt::resolve_pic_attr_layout(tp, site->attr_name);
-                if (lay.found) {
-                    e.tp = tp;
-                    e.tp_ver = ver;
-                    e.byte_off = lay.offset;
-                    e.valid_off = lay.is_slot ? 0 : int32_t(tp->tp_basicsize + v16::abi::PYDICTV_VALID_OFF);
-                    e.slot_idx = lay.slot_idx;
-                    e.kind = lay.is_slot ? 2 : 1;
-                    e.can_store = lay.can_store ? 1 : 0;
-                    if (i == 0 && !lay.is_slot && tp->tp_basicsize == v16::abi::PYOBJECT_SIZE) {
-                        site->fast_i16_tp = tp;
-                        site->fast_i16_ver = ver;
-                        site->fast_i16_off = lay.offset;
-                    }
-                    const char* base = reinterpret_cast<const char*>(obj);
-                    if (lay.is_slot || *reinterpret_cast<const uint8_t*>(base + e.valid_off) != 0) {
-                        PyObject* v = *reinterpret_cast<PyObject* const*>(base + e.byte_off);
-                        if (v != nullptr) return v;
-                    }
+                if (v16::ic::populate_attr_pic_entry(*site, i, tp, false) && e.recipe) {
+                    bool hit = false;
+                    PyObject* v = v16::ic::exec_getattr_recipe(*e.recipe, obj, fallback_slot, hit);
+                    if (hit) return v;
                 }
                 break;
             }
@@ -1037,42 +1057,34 @@ inline int64_t v16_rt_pic_setattr(PyObject* obj, v16::AttrPicSite* site, PyObjec
 #if !defined(Py_GIL_DISABLED)
     PyTypeObject* tp = Py_TYPE(obj);
     const uint32_t ver = tp->tp_version_tag;
-    if (__builtin_expect(ver != 0, 1)) {
+    if (__builtin_expect(ver != 0u, 1)) {
         for (int i = 0; i < 4; ++i) {
             auto& e = site->entries[i];
             if (e.tp == nullptr) {
-                auto lay = v16::rt::resolve_pic_attr_layout(tp, site->attr_name);
-                if (lay.found) {
-                    e.tp = tp;
-                    e.tp_ver = ver;
-                    e.byte_off = lay.offset;
-                    e.valid_off = lay.is_slot ? 0 : int32_t(tp->tp_basicsize + v16::abi::PYDICTV_VALID_OFF);
-                    e.slot_idx = lay.slot_idx;
-                    e.kind = lay.is_slot ? 2 : 1;
-                    e.can_store = lay.can_store ? 1 : 0;
-                    if (i == 0 && !lay.is_slot && tp->tp_basicsize == v16::abi::PYOBJECT_SIZE) {
-                        site->fast_i16_tp = tp;
-                        site->fast_i16_ver = ver;
-                        site->fast_i16_off = lay.offset;
-                    }
-                } else {
-                    break;
-                }
+                if (!v16::ic::populate_attr_pic_entry(*site, i, tp, true)) break;
             }
             if (e.tp == tp) {
-                if (__builtin_expect(e.tp_ver == ver && e.can_store != 0, 1)) {
+                if (__builtin_expect(e.tp_ver != ver, 0)) {
+                    if (!v16::ic::populate_attr_pic_entry(*site, i, tp, true)) break;
+                }
+                if (__builtin_expect(e.can_store != 0u, 1)) {
                     char* base = reinterpret_cast<char*>(obj);
-                    if (e.kind == 1) {
+                    if (e.kind == 1u) {
                         if (v16::core::store_inline_value_obj(obj, tp, e.byte_off, e.slot_idx, val)) {
                             return 1;
                         }
-                    } else if (e.kind == 2) {
+                    } else if (e.kind == 2u) {
                         auto* sp = reinterpret_cast<PyObject**>(base + e.byte_off);
                         PyObject* old = *sp;
                         Py_INCREF(val);
                         *sp = val;
                         Py_XDECREF(old);
                         return 1;
+                    } else if (e.kind == 3u && e.swar_shape) {
+                        const int rc = v16::swar::write_slot_obj(
+                            obj, static_cast<const v16::swar::SwarShapeDescriptor*>(e.swar_shape),
+                            e.slot_idx, val);
+                        if (rc >= 0) return rc;
                     }
                 }
                 break;
@@ -1086,26 +1098,25 @@ inline int64_t v16_rt_pic_setattr(PyObject* obj, v16::AttrPicSite* site, PyObjec
 inline int64_t v16_rt_pic_setattr_f64(PyObject* obj, v16::AttrPicSite* site, uint64_t fbits) noexcept {
     double d = 0.0;
     std::memcpy(&d, &fbits, 8);
-#if !defined(Py_GIL_DISABLED)
     PyTypeObject* tp = Py_TYPE(obj);
+#if !defined(Py_GIL_DISABLED)
     const uint32_t ver = tp->tp_version_tag;
-    if (__builtin_expect(ver != 0, 1)) {
+    if (__builtin_expect(ver != 0u, 1)) {
         for (int i = 0; i < 4; ++i) {
             auto& e = site->entries[i];
             if (e.tp == nullptr) {
-                auto lay = v16::rt::resolve_pic_attr_layout(tp, site->attr_name);
-                if (!lay.found) break;
-                e.tp = tp; e.tp_ver = ver; e.byte_off = lay.offset;
-                e.valid_off = lay.is_slot ? 0 : int32_t(tp->tp_basicsize + v16::abi::PYDICTV_VALID_OFF);
-                e.slot_idx = lay.slot_idx; e.kind = lay.is_slot ? 2 : 1; e.can_store = lay.can_store ? 1 : 0;
+                if (!v16::ic::populate_attr_pic_entry(*site, i, tp, true)) break;
             }
             if (e.tp == tp) {
-                if (__builtin_expect(e.tp_ver == ver && e.can_store != 0, 1)) {
+                if (__builtin_expect(e.tp_ver != ver, 0)) {
+                    if (!v16::ic::populate_attr_pic_entry(*site, i, tp, true)) break;
+                }
+                if (__builtin_expect(e.can_store != 0u, 1)) {
                     char* base = reinterpret_cast<char*>(obj);
-                    if (e.kind == 1) {
+                    if (e.kind == 1u) {
                         const int64_t r = v16::core::store_inline_value_f64(obj, tp, e.byte_off, e.slot_idx, d);
                         if (r >= 0) return r;
-                    } else if (e.kind == 2) {
+                    } else if (e.kind == 2u) {
                         auto* sp = reinterpret_cast<PyObject**>(base + e.byte_off);
                         PyObject* old = *sp;
                         if (old && PyFloat_CheckExact(old) && Py_REFCNT(old) == 1) {
@@ -1117,9 +1128,24 @@ inline int64_t v16_rt_pic_setattr_f64(PyObject* obj, v16::AttrPicSite* site, uin
                         *sp = nf;
                         Py_XDECREF(old);
                         return 1;
+                    } else if (e.kind == 3u && e.swar_shape) {
+                        const int rc = v16::swar::write_slot_f64(
+                            obj, static_cast<const v16::swar::SwarShapeDescriptor*>(e.swar_shape),
+                            e.slot_idx, d);
+                        if (rc >= 0) return rc;
                     }
                 }
                 break;
+            }
+        }
+    }
+#else
+    if (v16::swar::has_swar_setattro(tp)) {
+        if (const auto* shape = v16::swar::lookup_shape(tp)) {
+            const int32_t slot = shape->find_slot(site->attr_name);
+            if (slot >= 0 && v16::swar::is_shape_unshadowed(tp, shape)) {
+                const int rc = v16::swar::write_slot_f64(obj, shape, static_cast<uint16_t>(slot), d);
+                if (rc >= 0) return rc;
             }
         }
     }
@@ -1132,6 +1158,41 @@ inline int64_t v16_rt_pic_setattr_f64(PyObject* obj, v16::AttrPicSite* site, uin
 }
 
 inline int64_t v16_rt_pic_setattr_i64(PyObject* obj, v16::AttrPicSite* site, int64_t ival) noexcept {
+    PyTypeObject* tp = Py_TYPE(obj);
+#if !defined(Py_GIL_DISABLED)
+    const uint32_t ver = tp->tp_version_tag;
+    if (__builtin_expect(ver != 0u, 1)) {
+        for (int i = 0; i < 4; ++i) {
+            auto& e = site->entries[i];
+            if (e.tp == nullptr) {
+                if (!v16::ic::populate_attr_pic_entry(*site, i, tp, true)) break;
+            }
+            if (e.tp == tp) {
+                if (__builtin_expect(e.tp_ver != ver, 0)) {
+                    if (!v16::ic::populate_attr_pic_entry(*site, i, tp, true)) break;
+                }
+                if (e.can_store != 0u && e.kind == 3u && e.swar_shape) {
+                    // Zero-boxing direct SWAR Int64 slot store!
+                    const int rc = v16::swar::write_slot_i64(
+                        obj, static_cast<const v16::swar::SwarShapeDescriptor*>(e.swar_shape),
+                        e.slot_idx, ival);
+                    if (rc >= 0) return rc;
+                }
+                break;
+            }
+        }
+    }
+#else
+    if (v16::swar::has_swar_setattro(tp)) {
+        if (const auto* shape = v16::swar::lookup_shape(tp)) {
+            const int32_t slot = shape->find_slot(site->attr_name);
+            if (slot >= 0 && v16::swar::is_shape_unshadowed(tp, shape)) {
+                const int rc = v16::swar::write_slot_i64(obj, shape, static_cast<uint16_t>(slot), ival);
+                if (rc >= 0) return rc;
+            }
+        }
+    }
+#endif
     PyObject* ni = v16::rt::fast_box_small_i64(ival);
     if (!ni) return 0;
     int64_t ok = v16_rt_pic_setattr(obj, site, ni);
@@ -1139,79 +1200,50 @@ inline int64_t v16_rt_pic_setattr_i64(PyObject* obj, v16::AttrPicSite* site, int
     return ok;
 }
 
-inline void v16_rt_init_meth_pic_shadow(
-    v16::MethPicEntry& e, PyTypeObject* tp, PyObject* meth_name) noexcept {
-    e.shadow_mode = 0;
-    e.shadow_dk_ptr = nullptr;
-    e.shadow_nentries = -1;
-    e.shadow_match_idx = -1;
-    e.shadow_nentries_off = 0;
-    if (!tp || tp->tp_getattro != PyObject_GenericGetAttr) return;
-    if (!(tp->tp_flags & Py_TPFLAGS_MANAGED_DICT) && tp->tp_dictoffset == 0) {
-        e.shadow_mode = 1;
-        return;
-    }
-#if !defined(Py_GIL_DISABLED)
-    const auto sg = v16::core::inspect_inline_shadow_guard(tp, meth_name);
-    if (sg.ok) {
-        e.shadow_mode = 2;
-        e.shadow_dk_ptr = sg.dk_ptr;
-        e.shadow_match_idx = sg.match_idx;
-        e.shadow_nentries_off = sg.dk_nentries_off;
-        e.shadow_nentries = sg.nentries;
-    }
-#else
-    (void)meth_name;
-#endif
-}
-
 inline bool v16_rt_meth_pic_unshadowed(
     const v16::MethPicEntry& e, PyObject* self, PyTypeObject* tp, PyObject* meth_name) noexcept {
-    if (__builtin_expect(e.shadow_mode == 1, 0)) return true;
+    if (__builtin_expect(e.shadow_mode == 1u, 0)) return true;
 #if !defined(Py_GIL_DISABLED)
-    if (__builtin_expect(e.shadow_mode == 2, 1)) {
+    if (__builtin_expect(e.shadow_mode == 2u, 1)) {
         const auto* sb = reinterpret_cast<const char*>(self);
-        const auto* tb = reinterpret_cast<const char*>(tp);
         if (__builtin_expect(
-                *reinterpret_cast<const void* const*>(sb + v16::abi::MANAGED_DICT_OFF) == nullptr &&
-                *reinterpret_cast<const uint8_t*>(sb + tp->tp_basicsize + v16::abi::PYDICTV_VALID_OFF) != 0 &&
-                *reinterpret_cast<const void* const*>(tb + v16::abi::PYHEAPTYPE_CACHED_KEYS_OFF) == e.shadow_dk_ptr,
-                1)) {
-            if (e.shadow_match_idx >= 0) {
-                return *reinterpret_cast<const void* const*>(
-                           sb + tp->tp_basicsize + v16::abi::PYDICTV_VALUES_OFF +
-                           static_cast<Py_ssize_t>(e.shadow_match_idx) * 8) == nullptr;
+                *reinterpret_cast<const void* const*>(sb + v16::abi::MANAGED_DICT_OFF) == nullptr, 1)) {
+            const uint8_t dv_valid = *reinterpret_cast<const uint8_t*>(sb + e.valid_off);
+            if (__builtin_expect(dv_valid != 0u, 1)) {
+                // 0-attribute fast shortcut: empty PyDictValues cannot shadow any method!
+                const uint8_t dv_size = *reinterpret_cast<const uint8_t*>(
+                    sb + (e.valid_off - v16::abi::PYDICTV_VALID_OFF + v16::abi::PYDICTV_SIZE_OFF));
+                if (__builtin_expect(dv_size == 0u, 0)) return true;
+                const auto* tb = reinterpret_cast<const char*>(tp);
+                if (__builtin_expect(
+                        *reinterpret_cast<const void* const*>(tb + v16::abi::PYHEAPTYPE_CACHED_KEYS_OFF) ==
+                            e.shadow_dk_ptr,
+                        1)) {
+                    if (e.shadow_match_idx >= 0) {
+                        return *reinterpret_cast<const void* const*>(sb + e.shadow_val_off) == nullptr;
+                    }
+                    const auto* dkb = static_cast<const char*>(e.shadow_dk_ptr);
+                    if (e.shadow_dk_ver != 0u &&
+                        *reinterpret_cast<const uint32_t*>(dkb + e.shadow_dk_ver_off) == e.shadow_dk_ver) {
+                        return true;
+                    }
+                    if (__builtin_expect(
+                            *reinterpret_cast<const int64_t*>(dkb + e.shadow_nentries_off) == e.shadow_nentries,
+                            1)) {
+                        return true;
+                    }
+                }
             }
-            const int64_t cur_ne = *reinterpret_cast<const int64_t*>(
-                reinterpret_cast<const char*>(e.shadow_dk_ptr) + e.shadow_nentries_off);
-            if (__builtin_expect(cur_ne == e.shadow_nentries, 1)) return true;
         }
     }
 #endif
+    if (e.shadow_mode == 3u && e.swar_shape) {
+        return v16::swar::instance_slot_unshadowed(
+            self, static_cast<const v16::swar::SwarShapeDescriptor*>(e.swar_shape),
+            e.shadow_match_idx);
+    }
     return v16::rt::instance_has_no_shadowing_attr(self, tp, meth_name);
 }
-
-#if !defined(Py_GIL_DISABLED)
-struct PicUnitRetireGuard {
-    static inline thread_local uint32_t depth = 0;
-    static inline thread_local std::vector<std::shared_ptr<v16::CompiledPyUnit>> deferred;
-    PicUnitRetireGuard() noexcept { ++depth; }
-    ~PicUnitRetireGuard() noexcept {
-        if (--depth == 0 && __builtin_expect(!deferred.empty(), 0)) {
-            std::vector<std::shared_ptr<v16::CompiledPyUnit>> tmp;
-            tmp.swap(deferred);
-            PyObject* exc = PyErr_GetRaisedException();
-            tmp.clear();
-            if (exc) PyErr_SetRaisedException(exc);
-        }
-    }
-    static void retire(std::shared_ptr<v16::CompiledPyUnit>& hold) noexcept {
-        if (!hold) return;
-        if (depth > 0) deferred.push_back(std::move(hold));
-        else hold.reset();
-    }
-};
-#endif
 
 inline PyObject* v16_rt_pic_vcmethod(
     v16::MethPicSite* site, PyObject* const* args, int64_t total_args, PyObject* kwnames) noexcept {
@@ -1219,26 +1251,21 @@ inline PyObject* v16_rt_pic_vcmethod(
     PyObject* self = args[0];
     PyTypeObject* tp = Py_TYPE(self);
     const uint32_t ver = tp->tp_version_tag;
-    if (__builtin_expect(ver != 0 && tp->tp_getattro == PyObject_GenericGetAttr, 1)) {
-        for (int i = 0; i < 4; ++i) {
-            auto& e = site->entries[i];
-            if (e.tp == nullptr) {
-                PyObject* descr = _PyType_Lookup(tp, site->meth_name);
-                if (descr && PyFunction_Check(descr)) {
-                    e.tp = tp;
-                    e.tp_ver = ver;
-                    e.fn = reinterpret_cast<PyFunctionObject*>(descr);
-                    e.expected_nargs = -1;
-                    e.orig_vectorcall = nullptr;
-                    v16_rt_init_meth_pic_shadow(e, tp, site->meth_name);
-                } else {
-                    break;
+    if (__builtin_expect(ver != 0u, 1)) {
+        PyTypeObject* const* tps = site->tps;
+        for (int i = 0; i < static_cast<int>(v16::METH_PIC_WAY); ++i) {
+            PyTypeObject* slot_tp = tps[i];
+            if (slot_tp == tp) {
+                auto& e = site->entries[i];
+                if (__builtin_expect(e.tp_ver != ver, 0)) {
+                    e.native_entry = nullptr;
+                    e.unit_ptr = nullptr;
+                    auto& rtls = v16::rt::pic_retire_state();
+                    rtls.retire(e.unit_hold);
+                    if (!v16::ic::populate_meth_pic_entry(*site, i, tp)) break;
                 }
-            }
-            if (e.tp == tp) {
                 if (__builtin_expect(
-                        e.tp_ver == ver && e.fn != nullptr &&
-                        v16_rt_meth_pic_unshadowed(e, self, tp, site->meth_name), 1)) {
+                        e.fn != nullptr && v16_rt_meth_pic_unshadowed(e, self, tp, site->meth_name), 1)) {
                     if (__builtin_expect(kwnames == nullptr, 1)) {
                         if (__builtin_expect(e.native_entry != nullptr, 1)) {
                             if (__builtin_expect(
@@ -1248,26 +1275,29 @@ inline PyObject* v16_rt_pic_vcmethod(
                                     e.fn->func_globals == e.unit_ptr->compiled_globals &&
                                     e.fn->func_builtins == e.unit_ptr->compiled_builtins, 1)) {
                                 PyFunctionObject* fn_cur = e.fn;
-                                vectorcallfunc orig_vc = e.orig_vectorcall ? e.orig_vectorcall : e.unit_ptr->orig_vectorcall;
+                                vectorcallfunc orig_vc =
+                                    e.orig_vectorcall ? e.orig_vectorcall : e.unit_ptr->orig_vectorcall;
                                 int64_t bcode = 0;
-                                PyObject* res = nullptr;
-                                {
-                                    PicUnitRetireGuard guard;
-                                    res = e.native_entry(args, total_args, reinterpret_cast<void*>(fn_cur), &bcode);
+                                auto& rtls = v16::rt::pic_retire_state();
+                                ++rtls.depth;
+                                PyObject* res = e.native_entry(
+                                    args, total_args, reinterpret_cast<void*>(fn_cur), &bcode);
+                                if (--rtls.depth == 0u && __builtin_expect(!rtls.deferred.empty(), 0)) {
+                                    rtls.flush();
                                 }
                                 if (__builtin_expect(res != nullptr, 1)) return res;
                                 if (bcode == 0) return nullptr;
                                 PyErr_Clear();
                                 e.native_entry = nullptr;
                                 e.unit_ptr = nullptr;
-                                PicUnitRetireGuard::retire(e.unit_hold);
+                                rtls.retire(e.unit_hold);
                                 e.expected_nargs = -2;
                                 return orig_vc ? orig_vc(reinterpret_cast<PyObject*>(fn_cur), args, size_t(total_args), kwnames)
                                                : v16::call_orig_vectorcall(fn_cur, args, size_t(total_args), kwnames);
                             } else {
                                 e.native_entry = nullptr;
                                 e.unit_ptr = nullptr;
-                                PicUnitRetireGuard::retire(e.unit_hold);
+                                v16::rt::pic_retire_state().retire(e.unit_hold);
                             }
                         } else if (e.expected_nargs != -2) {
                             int32_t st = 0;
@@ -1277,24 +1307,25 @@ inline PyObject* v16_rt_pic_vcmethod(
                             if (v16::query_direct_jit_callee(e.fn, int32_t(total_args), ne, uhold, st, &orig_vc)) {
                                 PyFunctionObject* fn_cur = e.fn;
                                 vectorcallfunc bail_vc = orig_vc ? orig_vc : uhold->orig_vectorcall;
-                                PicUnitRetireGuard::retire(e.unit_hold);
+                                auto& rtls = v16::rt::pic_retire_state();
+                                rtls.retire(e.unit_hold);
                                 e.native_entry = ne;
                                 e.orig_vectorcall = bail_vc;
                                 e.unit_ptr = uhold.get();
                                 e.unit_hold = std::move(uhold);
                                 e.expected_nargs = int32_t(total_args);
                                 int64_t bcode = 0;
-                                PyObject* res = nullptr;
-                                {
-                                    PicUnitRetireGuard guard;
-                                    res = ne(args, total_args, reinterpret_cast<void*>(fn_cur), &bcode);
+                                ++rtls.depth;
+                                PyObject* res = ne(args, total_args, reinterpret_cast<void*>(fn_cur), &bcode);
+                                if (--rtls.depth == 0u && __builtin_expect(!rtls.deferred.empty(), 0)) {
+                                    rtls.flush();
                                 }
                                 if (__builtin_expect(res != nullptr, 1)) return res;
                                 if (bcode == 0) return nullptr;
                                 PyErr_Clear();
                                 e.native_entry = nullptr;
                                 e.unit_ptr = nullptr;
-                                PicUnitRetireGuard::retire(e.unit_hold);
+                                rtls.retire(e.unit_hold);
                                 e.expected_nargs = -2;
                                 return bail_vc ? bail_vc(reinterpret_cast<PyObject*>(fn_cur), args, size_t(total_args), kwnames)
                                                : v16::call_orig_vectorcall(fn_cur, args, size_t(total_args), kwnames);
@@ -1305,8 +1336,18 @@ inline PyObject* v16_rt_pic_vcmethod(
                     }
                     // `args[0]` is already `self`; strip `PY_VECTORCALL_ARGUMENTS_OFFSET` when calling
                     // a directly resolved `PyFunctionObject::vectorcall` so it cannot overwrite `args[-1]`.
-                    return e.fn->vectorcall(reinterpret_cast<PyObject*>(e.fn), args,
-                                            size_t(total_args), kwnames);
+                    return e.fn->vectorcall(
+                        reinterpret_cast<PyObject*>(e.fn), args, size_t(total_args), kwnames);
+                }
+                break;
+            }
+            if (slot_tp == nullptr) {
+                if (v16::ic::populate_meth_pic_entry(*site, i, tp)) {
+                    auto& e = site->entries[i];
+                    if (e.fn != nullptr && v16_rt_meth_pic_unshadowed(e, self, tp, site->meth_name)) {
+                        return e.fn->vectorcall(
+                            reinterpret_cast<PyObject*>(e.fn), args, size_t(total_args), kwnames);
+                    }
                 }
                 break;
             }

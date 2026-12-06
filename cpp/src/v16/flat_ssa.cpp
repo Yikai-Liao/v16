@@ -214,24 +214,9 @@ struct MixedSsaCompiler {
     AttrPicSite* alloc_attr_pic(PyObject* attr_name, PyTypeObject* seed_tp = nullptr) {
         auto pic = std::make_unique<AttrPicSite>();
         pic->attr_name = keep_py_ref(attr_name);
-        if (seed_tp && seed_tp->tp_version_tag != 0) {
+        if (seed_tp && seed_tp->tp_version_tag != 0u) {
             keep_py_ref(reinterpret_cast<PyObject*>(seed_tp));
-            AttrLayout lay = resolve_attr_offset(seed_tp, attr_name);
-            if (lay.found) {
-                auto& e = pic->entries[0];
-                e.tp = seed_tp;
-                e.tp_ver = seed_tp->tp_version_tag;
-                e.byte_off = lay.offset;
-                e.valid_off = lay.is_slot ? 0 : int32_t(seed_tp->tp_basicsize + abi::PYDICTV_VALID_OFF);
-                e.slot_idx = lay.slot_idx;
-                e.kind = lay.is_slot ? 2 : 1;
-                e.can_store = lay.can_store ? 1 : 0;
-                if (!lay.is_slot && seed_tp->tp_basicsize == abi::PYOBJECT_SIZE) {
-                    pic->fast_i16_tp = seed_tp;
-                    pic->fast_i16_ver = seed_tp->tp_version_tag;
-                    pic->fast_i16_off = lay.offset;
-                }
-            }
+            (void)ic::populate_attr_pic_entry(*pic, 0, seed_tp, false);
         }
         AttrPicSite* raw = pic.get();
         unit.attr_pics.push_back(std::move(pic));
@@ -241,13 +226,11 @@ struct MixedSsaCompiler {
     MethPicSite* alloc_meth_pic(PyObject* meth_name, PyTypeObject* seed_tp = nullptr, PyFunctionObject* seed_fn = nullptr, uint32_t seed_ver = 0) {
         auto pic = std::make_unique<MethPicSite>();
         pic->meth_name = keep_py_ref(meth_name);
-        if (seed_tp && seed_fn && seed_ver != 0 && seed_tp->tp_getattro == PyObject_GenericGetAttr) {
+        if (seed_tp && seed_fn && seed_ver != 0u &&
+            (seed_tp->tp_getattro == PyObject_GenericGetAttr || swar::has_swar_getattro(seed_tp))) {
             keep_py_ref(reinterpret_cast<PyObject*>(seed_tp));
             keep_py_ref(reinterpret_cast<PyObject*>(seed_fn));
-            pic->entries[0].tp = seed_tp;
-            pic->entries[0].tp_ver = seed_ver;
-            pic->entries[0].fn = seed_fn;
-            v16_rt_init_meth_pic_shadow(pic->entries[0], seed_tp, pic->meth_name);
+            (void)ic::populate_meth_pic_entry(*pic, 0, seed_tp, seed_fn);
         }
         MethPicSite* raw = pic.get();
         unit.meth_pics.push_back(std::move(pic));
@@ -5084,7 +5067,8 @@ inline bool is_pure_self_rec_bytecode(
 std::shared_ptr<CompiledPyUnit> compile_python_function(
     PyFunctionObject* func_obj, PyCodeObject* code_obj,
     PyObject* const* sample_args, Py_ssize_t nargs, uint64_t current_watcher_epoch,
-    v16::substrate::TargetArch target_arch, bool materialize_exec, bool allow_type_hints, bool require_profitable) {
+    v16::substrate::TargetArch target_arch, bool materialize_exec, bool allow_type_hints,
+    bool require_profitable, const CompileProfileView* profile_view) {
     using namespace detail;
     using namespace v16::substrate;
 
@@ -5111,9 +5095,14 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         return unit;
     }
 
+    // Luau per-param `trusted_hint_mask` & ZJIT `N=4` warmup micro-profile mask.
+    const uint64_t trusted_hint_mask =
+        allow_type_hints ? (profile_view ? profile_view->trusted_hint_mask : ~0ULL) : 0ULL;
+    const uint64_t param_poly_mask = profile_view ? profile_view->param_poly_mask : 0ULL;
+
     // Run Python-invoking pre-passes BEFORE opening `dct8::lexical_scope`!
-    const ParamHints hints = allow_type_hints
-        ? extract_param_hints(func_obj, code_obj)
+    const ParamHints hints = (trusted_hint_mask != 0ULL)
+        ? extract_param_hints(func_obj, code_obj, trusted_hint_mask)
         : ParamHints{};
 
     PyTypeObject* sample_self_tp = (nargs > 0 && sample_args && sample_args[0] && (Py_TYPE(sample_args[0])->tp_flags & Py_TPFLAGS_HEAPTYPE))
@@ -5147,12 +5136,24 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
 
     // Pass 1: L1-Tiled Google Highway Strip-Mined Loop (`8 KiB` / 1024-double tiles)
     if (try_compile_tiled_loop(outer_arena, func_obj, code_obj, hints, sample_args, nargs, target_arch, materialize_exec, inspect_mode, *unit, false, false)) {
-        for (const auto& h : hints) if (h.kind != HintKind::None) unit->used_type_hints = true;
+        unit->compiled_param_hints = hints;
+        for (size_t hi = 0; hi < hints.size(); ++hi) {
+            if (hints[hi].kind != HintKind::None) {
+                unit->used_type_hints = true;
+                unit->hinted_param_mask |= (1ULL << hi);
+            }
+        }
         return unit;
     }
 
     // Pass 2: Dual-Entry Unboxed Self-Recursion (`CallSelfI64` / `CallSelfF64`)
     if (has_self_rec && try_compile_unboxed_recursion(outer_arena, func_obj, code_obj, hints, sample_args, nargs, target_arch, materialize_exec, inspect_mode, *unit)) {
+        unit->compiled_param_hints = hints;
+        for (size_t hi = 0; hi < hints.size(); ++hi) {
+            if (hints[hi].kind != HintKind::None) {
+                unit->hinted_param_mask |= (1ULL << hi);
+            }
+        }
         return unit;
     }
 
@@ -5379,11 +5380,21 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
             };
 
             bool handled = false;
+            auto record_hint_used = [&](size_t pidx, const ParamHint& h) noexcept {
+                unit->used_type_hints = true;
+                unit->hinted_param_mask |= (1ULL << pidx);
+                if (pidx < ParamHints::kMax) {
+                    unit->compiled_param_hints[pidx] = h;
+                    if (pidx + 1u > unit->compiled_param_hints.count) {
+                        unit->compiled_param_hints.count = pidx + 1u;
+                    }
+                }
+            };
             if (ph.kind == HintKind::Float64 && (!sa || PyFloat_CheckExact(sa) || (PyLong_CheckExact(sa) && !PyBool_Check(sa)))) {
                 uint16_t fv = emit_unbox_f64(comp.mp, raw_a, comp.ok_slot, lbl_entry_bail, comp.cur_line, true);
                 init_args[size_t(i)] = BVal::make_f64(fv);
                 unit->param_types[size_t(i)] = ValType::Float64;
-                unit->used_type_hints = true;
+                record_hint_used(size_t(i), ph);
                 comp.emit_ssa_rec(SsaOp::ParamFloat64, ValType::Float64);
                 handled = true;
             } else if (ph.kind == HintKind::Int64 && (!sa || (PyLong_CheckExact(sa) && !PyBool_Check(sa)))) {
@@ -5391,7 +5402,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                 const I64Bound ibd = maybe_guard_i64_f29(iv, sa, i);
                 init_args[size_t(i)] = BVal::make_i64(iv, false, 0, ibd);
                 unit->param_types[size_t(i)] = ValType::Int64;
-                unit->used_type_hints = true;
+                record_hint_used(size_t(i), ph);
                 comp.emit_ssa_rec(SsaOp::ParamInt64, ValType::Int64);
                 handled = true;
             } else if (ph.kind == HintKind::Bool && (!sa || PyBool_Check(sa))) {
@@ -5400,7 +5411,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                 comp.mp.emit({.op = MachOp::CmpI64, .cond = CondCode::Eq, .dst = bv, .lhs = raw_a, .rhs = comp.const_pyobj(Py_True, "Py_True"), .py_line = comp.cur_line});
                 init_args[size_t(i)] = BVal::make_bool(bv);
                 unit->param_types[size_t(i)] = ValType::Bool;
-                unit->used_type_hints = true;
+                record_hint_used(size_t(i), ph);
                 comp.emit_ssa_rec(SsaOp::ParamBool, ValType::Bool);
                 handled = true;
             } else if ((ph.kind == HintKind::ListF64 || ph.kind == HintKind::ListI64) && sa && PyList_CheckExact(sa) &&
@@ -5408,50 +5419,57 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                        !((root_cfg.all_defs >> i) & 1ULL) && !((returned_param_mask >> i) & 1ULL) &&
                        num_tensor_descs < 15 && rt::inspect_sample_list_tensor(sa).rank >= 1) {
                 init_args[size_t(i)] = emit_tensor_unbox(raw_a, rt::inspect_sample_list_tensor(sa));
-                unit->used_type_hints = true;
+                record_hint_used(size_t(i), ph);
                 comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
                 handled = true;
             } else if ((ph.kind == HintKind::ListF64 || ph.kind == HintKind::ListI64) && (!sa || PyList_CheckExact(sa))) {
                 guard_tp(&PyList_Type, "PyList_Type");
                 ValType evt = (ph.kind == HintKind::ListF64) ? ValType::Float64 : ValType::Int64;
                 init_args[size_t(i)] = BVal::make_obj(raw_a, nullptr, &PyList_Type, evt);
-                unit->used_type_hints = true;
+                record_hint_used(size_t(i), ph);
                 comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
                 handled = true;
             } else if (ph.kind == HintKind::ExactClass && ph.cls && (!sa || Py_TYPE(sa) == ph.cls)) {
                 guard_tp(ph.cls, ph.cls->tp_name);
                 init_args[size_t(i)] = BVal::make_obj(raw_a, nullptr, ph.cls, ValType::Unknown, sa);
-                unit->used_type_hints = true;
+                record_hint_used(size_t(i), ph);
                 comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
                 handled = true;
             }
 
+            // Per-parameter guard isolation: skip speculative sample-type specialization when
+            // param `i` was marked untrusted in `trusted_hint_mask` OR observed polymorphic in warmup!
+            const bool param_allow_spec =
+                allow_type_hints &&
+                (((trusted_hint_mask >> static_cast<unsigned>(i)) & 1ULL) != 0ULL) &&
+                (((param_poly_mask >> static_cast<unsigned>(i)) & 1ULL) == 0ULL);
+
             if (!handled) {
-                if (allow_type_hints && sa && PyBool_Check(sa)) {
+                if (param_allow_spec && sa && PyBool_Check(sa)) {
                     guard_tp(&PyBool_Type, "PyBool_Type");
                     uint16_t bv = comp.mp.new_vreg(false);
                     comp.mp.emit({.op = MachOp::CmpI64, .cond = CondCode::Eq, .dst = bv, .lhs = raw_a, .rhs = comp.const_pyobj(Py_True, "Py_True"), .py_line = comp.cur_line});
                     init_args[size_t(i)] = BVal::make_bool(bv);
                     unit->param_types[size_t(i)] = ValType::Bool;
                     comp.emit_ssa_rec(SsaOp::ParamBool, ValType::Bool);
-                } else if (allow_type_hints && sa && PyLong_CheckExact(sa)) {
+                } else if (param_allow_spec && sa && PyLong_CheckExact(sa)) {
                     uint16_t iv = emit_unbox_i64(comp.mp, raw_a, comp.ok_slot, lbl_entry_bail, comp.cur_line);
                     const I64Bound ibd = maybe_guard_i64_f29(iv, sa, i);
                     init_args[size_t(i)] = BVal::make_i64(iv, false, 0, ibd);
                     unit->param_types[size_t(i)] = ValType::Int64;
                     comp.emit_ssa_rec(SsaOp::ParamInt64, ValType::Int64);
-                } else if (allow_type_hints && sa && PyFloat_CheckExact(sa)) {
+                } else if (param_allow_spec && sa && PyFloat_CheckExact(sa)) {
                     uint16_t fv = emit_unbox_f64(comp.mp, raw_a, comp.ok_slot, lbl_entry_bail, comp.cur_line, true);
                     init_args[size_t(i)] = BVal::make_f64(fv);
                     unit->param_types[size_t(i)] = ValType::Float64;
                     comp.emit_ssa_rec(SsaOp::ParamFloat64, ValType::Float64);
-                } else if (allow_type_hints && sa && PyList_CheckExact(sa) &&
+                } else if (param_allow_spec && sa && PyList_CheckExact(sa) &&
                            en_arena && pure_compute && unit->has_loop && !box_joins &&
                            !((root_cfg.all_defs >> i) & 1ULL) && !((returned_param_mask >> i) & 1ULL) &&
                            num_tensor_descs < 15 && rt::inspect_sample_list_tensor(sa).rank >= 1) {
                     init_args[size_t(i)] = emit_tensor_unbox(raw_a, rt::inspect_sample_list_tensor(sa));
                     comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
-                } else if (allow_type_hints && sa && PyList_CheckExact(sa)) {
+                } else if (param_allow_spec && sa && PyList_CheckExact(sa)) {
                     guard_tp(&PyList_Type, "PyList_Type");
                     ValType evt = ValType::Unknown;
                     if (!mut_params[size_t(i)] && Py_SIZE(sa) > 0) {
@@ -5467,13 +5485,13 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                     }
                     init_args[size_t(i)] = BVal::make_obj(raw_a, nullptr, &PyList_Type, evt);
                     comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
-                } else if (allow_type_hints && sa && rt::get_array_type() && Py_TYPE(sa) == rt::get_array_type()) {
+                } else if (param_allow_spec && sa && rt::get_array_type() && Py_TYPE(sa) == rt::get_array_type()) {
                     guard_tp(rt::get_array_type(), "array.array");
                     ValType evt = (rt::get_array_double_descr() && *reinterpret_cast<const void* const*>(reinterpret_cast<const char*>(sa) + abi::PYARRAY_DESCR_OFF) == rt::get_array_double_descr())
                         ? ValType::Float64 : ValType::Unknown;
                     init_args[size_t(i)] = BVal::make_obj(raw_a, nullptr, rt::get_array_type(), evt, sa);
                     comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
-                } else if (allow_type_hints && sa && PyTuple_CheckExact(sa) && Py_SIZE(sa) >= 1 && Py_SIZE(sa) <= 4 && !((root_join_live >> i) & 1ULL)) {
+                } else if (param_allow_spec && sa && PyTuple_CheckExact(sa) && Py_SIZE(sa) >= 1 && Py_SIZE(sa) <= 4 && !((root_join_live >> i) & 1ULL)) {
                     const Py_ssize_t tk = Py_SIZE(sa);
                     guard_tp(&PyTuple_Type, "PyTuple_Type");
                     comp.mp.br_cmp_imm(CondCode::Ne, comp.mp.ld_i64(raw_a, abi::PYVAR_SIZE_OFF, comp.cur_line), int32_t(tk), lbl_entry_bail, comp.cur_line);
@@ -5511,11 +5529,11 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                     }
                     init_args[size_t(i)] = vt;
                     comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
-                } else if (allow_type_hints && i == 0 && sa && (Py_TYPE(sa)->tp_flags & Py_TPFLAGS_HEAPTYPE) &&
+                } else if (param_allow_spec && i == 0 && sa && (Py_TYPE(sa)->tp_flags & Py_TPFLAGS_HEAPTYPE) &&
                            code_obj->co_nfreevars == 0 && code_obj->co_localsplusnames && PyTuple_GET_SIZE(code_obj->co_localsplusnames) > 0 &&
                            PyUnicode_CompareWithASCIIString(PyTuple_GET_ITEM(code_obj->co_localsplusnames, 0), "self") == 0 &&
                            (unit->has_loop || !self_has_subclasses)) {
-                    // Guard true `self` on leaf classes or loopy methods (3-strike falls back to 4-Way PIC if polymorphic);
+                    // Guard true `self` on leaf classes or loopy methods (falls back to 8-Way PIC if polymorphic);
                     // never speculatively guard arg0 of closures/lambdas!
                     guard_tp(Py_TYPE(sa), Py_TYPE(sa)->tp_name);
                     init_args[size_t(i)] = BVal::make_obj(raw_a, nullptr, Py_TYPE(sa), ValType::Unknown, sa, true);

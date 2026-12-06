@@ -57,8 +57,8 @@ files = [
   "cpp/src/substrate/**/*.cpp",
   "cpp/src/substrate/**/*.hpp",
 ]
-forbid_imports = ["^Python\\.h$", "^cpython/", "^v16/"]
-reason = "v16_substrate is a language-neutral 64-bit native IR, Highway SIMD, DCT8 arena, and unipar runtime layer; it must never include CPython headers or v16 internals."
+forbid_includes = ["^Python\\.h$", "^cpython/", "^v16/", "^stria/"]
+reason = "v16_substrate is a language-neutral 64-bit native IR, Highway SIMD, DCT8 arena, and unipar runtime layer; it must never include CPython headers, stria, or v16 internals."
 
 [[boundaries]]
 name = "portable-uv-and-nanobind"
@@ -80,5 +80,37 @@ files = [
   "cpp/src/**/*.cpp",
   "cpp/src/**/*.hpp",
 ]
-forbid_imports = ["^unordered_map$", "^unordered_set$"]
-reason = "Use stria::flat_map / stria::ordered_map (or ankerl::unordered_dense where still used during migration) instead of slow node-based std::unordered_map/std::unordered_set."
+forbid_includes = ["^unordered_map$", "^unordered_set$"]
+reason = "Use stria::flat_map / stria::flat_set / stria::ordered_map instead of slow node-based std::unordered_map/std::unordered_set."
+
+[[boundaries]]
+name = "no-ankerl-unordered-dense"
+files = [
+  "cpp/include/**/*.hpp",
+  "cpp/src/**/*.cpp",
+  "cpp/src/**/*.hpp",
+  "cpp/tests/**/*.cpp",
+]
+forbid_includes = ["^ankerl/"]
+reason = "V16 migrated all hash containers to stria; ankerl::unordered_dense is removed."
+
+[[boundaries]]
+name = "py-build-core-island-only-headers"
+files = [
+  "cpp/include/**/*.hpp",
+  "cpp/src/substrate/**/*.cpp",
+  "cpp/src/substrate/**/*.hpp",
+  "cpp/src/v16/**/*.hpp",
+  "cpp/tests/**/*.cpp",
+  "cpp/tests/**/*.c",
+]
+forbid_patterns = ["^\\s*#\\s*define\\s+Py_BUILD_CORE\\b"]
+reason = "Py_BUILD_CORE must NEVER be defined in headers, substrate, or tests; isolate all internal CPython headers in cpp/src/v16/cpython_core_island.cpp."
+
+[[boundaries]]
+name = "py-build-core-island-only-cpp"
+files = [
+  "cpp/src/v16/**/*.cpp",
+]
+forbid_patterns = ["^\\s*#\\s*define\\s+Py_BUILD_CORE\\b(?!\\s*//\\s*SOLE_CORE_ISLAND\\s*$)"]
+reason = "Py_BUILD_CORE is exclusively permitted in cpp/src/v16/cpython_core_island.cpp."

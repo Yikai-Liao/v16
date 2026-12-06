@@ -71,6 +71,8 @@ struct CoreInlineShadowGuard {
     const void* dk_ptr = nullptr;
     int32_t match_idx = -1;
     int32_t dk_nentries_off = 0;
+    int32_t dk_version_off = 0;
+    uint32_t dk_version = 0;
     int64_t nentries = 0;
 };
 
@@ -122,5 +124,26 @@ void line_cursor_init(PyCodeObject* co, CoreLineCursor& cur) noexcept;
 /** Store a float64 into an inline-values slot (reusing refcnt==1 PyFloat when possible). */
 [[nodiscard]] int64_t store_inline_value_f64(
     PyObject* obj, PyTypeObject* tp, int32_t byte_off, uint16_t slot_idx, double val) noexcept;
+
+/** Thread-safe MRO attribute lookup returning a new strong reference (or `nullptr`). */
+[[nodiscard]] PyObject* lookup_type_attr_ref(PyTypeObject* tp, PyObject* name) noexcept;
+
+/** Acquire-load `self`'s managed dict pointer (`nullptr` if unmaterialized). */
+[[nodiscard]] PyDictObject* get_managed_dict(PyObject* self) noexcept;
+
+/** Release-store a newly owned `PyDictObject*` into `self`'s managed dict slot (no unexported APIs). */
+void publish_managed_dict(PyObject* self, PyDictObject* dict) noexcept;
+
+/** Atomically take and null out `self`'s managed dict pointer during dealloc/clear. */
+[[nodiscard]] PyDictObject* take_managed_dict(PyObject* self) noexcept;
+
+/** Return true iff `self` has a non-null managed weakref list head. */
+[[nodiscard]] bool has_managed_weakrefs(PyObject* self) noexcept;
+
+/** Dynamic 3.15t SWAR alloc guard: verify `INLINE_VALUES` flag and `_PyInlineValuesSize >= 16 + 8*N`. */
+[[nodiscard]] bool can_init_swar_inline_315t(PyTypeObject* tp, uint8_t num_slots) noexcept;
+
+/** Verify `tp` retains CPython's default `__dict__`/`__getstate__`/`__reduce*` descriptors. */
+[[nodiscard]] bool has_default_swar_descriptors(PyTypeObject* tp) noexcept;
 
 } // namespace v16::core
