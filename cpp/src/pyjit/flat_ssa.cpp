@@ -61,7 +61,8 @@ struct MixedSsaCompiler {
     MixedSsaCompiler(PyFunctionObject* fn, PyCodeObject* co, CompiledPyUnit& u, bool box_joins, bool en_sroa = true)
         : root_fn(fn), root_co(co), unit(u), force_box_joins(box_joins), allow_sroa(en_sroa) {
         ok_slot = mp.alloc_slot(8);
-        vc_slot = mp.alloc_vectorcall_staging(16);
+        FrameSlot raw_vc = mp.alloc_slot(17u * 8u, 8u);
+        vc_slot = FrameSlot{raw_vc.offset + 8, 16u * 8u};
         tape_slot = mp.alloc_slot(128);
         pyslot_arr = mp.begin_slot_array();
     }
@@ -1372,8 +1373,9 @@ struct MixedSsaCompiler {
                 ca[full_args.size()] = next_d;
                 ca[full_args.size() + 1] = v_bail;
                 uint16_t r = mp.new_vreg(false);
+                const uint16_t self_arg_off = mp.push_call_args(std::span<const uint16_t>{ca.data(), full_args.size() + 2});
                 mp.emit({.op = MachOp::CallSelfI64, .num_call_args = uint8_t(full_args.size() + 2), .dst = r,
-                         .call_args = ca, .py_line = cur_line});
+                         .call_arg_off = self_arg_off, .py_line = cur_line});
                 uint16_t ok_self = mp.new_label();
                 mp.emit({.op = MachOp::BranchNonZero, .lhs = r, .target_label = ok_self, .py_line = cur_line});
                 uint16_t bc_v = mp.ld_i64(v_bail, 0, cur_line);
@@ -1391,9 +1393,9 @@ struct MixedSsaCompiler {
             uint16_t ok_rec = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_rec_enter), "v16_rt_rec_enter", {}, cur_line);
             mp.emit({.op = MachOp::BranchZero, .lhs = ok_rec, .target_label = lbl_bail_ovf, .py_line = cur_line});
             uint16_t r = mp.new_vreg(false);
+            const uint16_t rec_arg_off = mp.push_call_args({stg, mp.imm_i64(int64_t(full_args.size()), cur_line), v_ctx, v_bail});
             mp.emit({.op = MachOp::CallSelfI64, .num_call_args = 4, .dst = r,
-                     .call_args = {stg, mp.imm_i64(int64_t(full_args.size()), cur_line), v_ctx, v_bail, kInvalidVReg, kInvalidVReg},
-                     .py_line = cur_line});
+                     .call_arg_off = rec_arg_off, .py_line = cur_line});
             emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_rec_leave), "v16_rt_rec_leave", {}, cur_line);
             uint16_t ok_self = mp.new_label();
             mp.emit({.op = MachOp::BranchNonZero, .lhs = r, .target_label = ok_self, .py_line = cur_line});
@@ -2451,7 +2453,7 @@ struct MixedSsaCompiler {
 
         void* fn_entry = nullptr;
         if (target_arch == substrate::host_arch()) {
-            auto vh = substrate::materialize_executable(vart, unit.qualname + "::vec_splice");
+            auto vh = materialize_single(vart, unit.qualname + "::vec_splice");
             if (!vh.valid()) return false;
             fn_entry = vh.entry_as<void*>();
             unit.vec_kernels.push_back(std::move(vh));
@@ -4425,7 +4427,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
 
         if (comp.used_local_arena) {
             MachInst a_ent{.op = MachOp::CallConstPtrI64, .num_call_args = 0, .dst = comp.v_arena_mark,
-                           .const_idx = comp.mp.add_const_u64(reinterpret_cast<uint64_t>(&v16::substrate::v16_local_enter), "v16_local_enter"),
+                           .const_idx = comp.mp.add_const_u64(reinterpret_cast<uint64_t>(&v16_rt_arena_enter), "v16_rt_arena_enter"),
                            .py_line = uint32_t(code_obj->co_firstlineno)};
             comp.mp.insert_before_label(lbl_arena_hook, {a_ent});
         }
@@ -4463,8 +4465,8 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                             "v16_rt_ref_leave", {comp.v_ref_mark}, comp.cur_line, cold);
             }
             if (comp.used_local_arena) {
-                emit_c_call(comp.mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16::substrate::v16_local_leave),
-                            "v16_local_leave", {comp.v_arena_mark}, comp.cur_line, cold);
+                emit_c_call(comp.mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_arena_leave),
+                            "v16_rt_arena_leave", {comp.v_arena_mark}, comp.cur_line, cold);
             }
         };
 
@@ -4519,8 +4521,8 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
 
         comp.mp.mark(lbl_entry_bail, comp.cur_line);
         if (comp.used_local_arena) {
-            emit_c_call(comp.mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16::substrate::v16_local_leave),
-                        "v16_local_leave", {comp.v_arena_mark}, comp.cur_line, true);
+            emit_c_call(comp.mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_arena_leave),
+                        "v16_rt_arena_leave", {comp.v_arena_mark}, comp.cur_line, true);
         }
         int64_t eb_code = (int64_t(code_obj->co_firstlineno) << 8) | int64_t(BailoutReason::TypeGuardMismatch);
         comp.mp.st_i64(comp.v_bail, 0, comp.mp.imm_i64(eb_code, comp.cur_line), comp.cur_line);
@@ -4555,7 +4557,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         fresh->const_pool = comp.mp.const_pool;
         if (fresh->artifact.ok() && materialize_exec && target_arch == host_arch()) {
             if (use_unboxed_rec) {
-                fresh->inner_exec = materialize_executable(fresh->artifact, fresh->qualname + ".inner");
+                fresh->inner_exec = materialize_single(fresh->artifact, fresh->qualname + ".inner");
                 if (!fresh->inner_exec.valid()) return fresh;
                 // Emit thin entry-guard wrapper calling `inner_exec(p0..p_{n-1}, 900, v_bail)`
                 MachProgram wmp;
@@ -4596,9 +4598,10 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                 wca[size_t(nargs)] = wmp.imm_i64(900, wl);
                 wca[size_t(nargs + 1)] = w_bail;
                 uint16_t w_ret = wmp.new_vreg(false);
+                const uint16_t warg_off = wmp.push_call_args(std::span<const uint16_t>{wca.data(), size_t(nargs + 2)});
                 wmp.emit({.op = MachOp::CallConstPtrI64, .num_call_args = uint8_t(nargs + 2), .dst = w_ret,
-                          .call_args = wca,
                           .const_idx = wmp.add_const_u64(reinterpret_cast<uint64_t>(fresh->inner_exec.entry_as<void*>()), "inner_exec"),
+                          .call_arg_off = warg_off,
                           .py_line = wl});
                 wmp.emit({.op = MachOp::RetI64, .lhs = w_ret, .py_line = wl});
                 wmp.mark(w_ebail, wl);
@@ -4606,11 +4609,11 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                 wmp.emit({.op = MachOp::RetI64, .lhs = wmp.imm_i64(0, wl), .py_line = wl});
                 CompiledArtifact wart = compile_mach_program(wmp, target_arch, false);
                 if (wart.ok()) {
-                    fresh->exec_handle = materialize_executable(wart, fresh->qualname);
+                    fresh->exec_handle = materialize_single(wart, fresh->qualname);
                     if (fresh->exec_handle.valid()) fresh->self_native_fn = fresh->exec_handle.entry_as<void*>();
                 }
             } else {
-                fresh->exec_handle = materialize_executable(fresh->artifact, fresh->qualname);
+                fresh->exec_handle = materialize_single(fresh->artifact, fresh->qualname);
                 if (fresh->exec_handle.valid()) fresh->self_native_fn = fresh->exec_handle.entry_as<void*>();
             }
         }

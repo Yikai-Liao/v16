@@ -3,10 +3,10 @@
 // ============================================================================
 // L1-Tiled Google Highway Primitive Table (`kL1TileElems = 1024` = 8 KiB)
 // ----------------------------------------------------------------------------
-// Isolates multi-generation SIMD (SSE4 / AVX2 / AVX-512 / NEON, tail masking,
-// and x86 `vzeroupper`) behind a flat C function-pointer table resolved once
-// at startup. Scalar Unified64 emits outer 1024-element strip-mining loops on
-// DCT8 L1 scratch tiles and calls these primitives directly by address.
+// Isolates mandatory multi-target Google Highway SIMD (`HWY_DYNAMIC_DISPATCH`:
+// SSE4 / AVX2 / AVX-512 / NEON / SVE2, tail masking, and x86 `vzeroupper`)
+// behind a flat C function-pointer table resolved once at startup. Public
+// headers stay thin and strictly free of `<hwy/...>` and `<Python.h>`.
 // ============================================================================
 
 #include <cstddef>
@@ -19,7 +19,11 @@ inline constexpr size_t kL1TileElems = 1024; // 1024 * 8B = 8 KiB per L1D tile
 struct TileKernelTable {
     const char* target_name = "scalar";
 
-    bool (*gather_pyfloat_f64)(void* const* items, uintptr_t pyfloat_tp, double* dst, size_t n) noexcept = nullptr;
+    // Language-neutral typed f64 gather: checks `*(uintptr_t*)(p + type_off) == expected_type`
+    // and copies `*(double*)(p + val_off)` into `dst[i]`. Returns false on first mismatch.
+    bool (*gather_typed_f64)(void* const* items, size_t type_off, uintptr_t expected_type,
+                             size_t val_off, double* dst, size_t n) noexcept = nullptr;
+
     void (*add_f64)(double* dst, const double* a, const double* b, size_t n) noexcept = nullptr;
     void (*sub_f64)(double* dst, const double* a, const double* b, size_t n) noexcept = nullptr;
     void (*mul_f64)(double* dst, const double* a, const double* b, size_t n) noexcept = nullptr;
@@ -29,11 +33,17 @@ struct TileKernelTable {
     void (*sqrt_f64)(double* dst, const double* a, size_t n) noexcept = nullptr;
     void (*abs_f64)(double* dst, const double* a, size_t n) noexcept = nullptr;
 
-    double  (*sum_f64)(const double* a, size_t n) noexcept = nullptr;
-    double  (*dot_f64)(const double* a, const double* b, size_t n) noexcept = nullptr;
-    int64_t (*sum_i64)(const int64_t* a, size_t n) noexcept = nullptr;
+    double (*sum_f64)(const double* a, size_t n) noexcept = nullptr;
+    double (*dot_f64)(const double* a, const double* b, size_t n) noexcept = nullptr;
+
+    // Overflow-checked integer L1-tile kernels with `acc |= (v ^ (v >> 63))` sign-magnitude
+    // OR-reduction and exact `i16`/`i32` narrowing (returns false on int64 overflow).
+    uint64_t (*sign_mag_or_i64)(const int64_t* a, size_t n) noexcept = nullptr;
+    bool (*sum_i64_checked)(const int64_t* a, size_t n, int64_t* out_sum) noexcept = nullptr;
+    bool (*add_i64_checked)(int64_t* dst, const int64_t* a, const int64_t* b, size_t n) noexcept = nullptr;
+    bool (*dot_i64_checked)(const int64_t* a, const int64_t* b, size_t n, int64_t* out_sum) noexcept = nullptr;
 };
 
-const TileKernelTable& tile_kernels() noexcept;
+[[nodiscard]] const TileKernelTable& tile_kernels() noexcept;
 
 } // namespace v16::substrate

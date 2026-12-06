@@ -1,5 +1,6 @@
 #include "substrate/executable_pool.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <csignal>
 #include <cstdio>
@@ -16,16 +17,28 @@
 #include <pthread.h>
 #include <sys/ucontext.h>
 #elif defined(__linux__)
+#include <pthread.h>
+#include <sys/syscall.h>
 #include <ucontext.h>
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
 #endif
 
 namespace v16::substrate {
 
 struct ExecutableSlab {
-    uint8_t* base = nullptr;
+    uint8_t* rx_base = nullptr;
+    uint8_t* rw_base = nullptr;
     size_t cap = 0;
     size_t used = 0;
-    ~ExecutableSlab() { if (base && cap) ::munmap(base, cap); }
+    pid_t owner_pid = 0;
+    bool dual_mapped = false;
+
+    ~ExecutableSlab() {
+        if (rx_base && cap) ::munmap(rx_base, cap);
+        if (dual_mapped && rw_base && rw_base != rx_base && cap) ::munmap(rw_base, cap);
+    }
 };
 
 namespace {
@@ -38,13 +51,39 @@ struct JitSymEntry {
 };
 
 constexpr size_t kMaxCrashSyms = 2048;
+constexpr size_t kSlabBytes = 2ULL << 20;
 JitSymEntry g_sym_ring[kMaxCrashSyms];
 std::atomic<size_t> g_sym_count{0};
+std::mutex g_sym_mu;
 std::atomic<bool> g_crash_installed{false};
 
-#if defined(__APPLE__)
 std::mutex g_slab_mu;
 std::shared_ptr<ExecutableSlab> g_cur_slab;
+
+#if defined(__APPLE__) || defined(__linux__)
+void ensure_fork_guards() noexcept {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        ::pthread_atfork(
+            +[]() { g_slab_mu.lock(); },
+            +[]() { g_slab_mu.unlock(); },
+            +[]() { g_slab_mu.unlock(); });
+    });
+}
+#endif
+
+size_t host_page_size() noexcept {
+    const long pg = ::sysconf(_SC_PAGESIZE);
+    return pg > 0 ? static_cast<size_t>(pg) : 4096u;
+}
+
+#if defined(__APPLE__) && defined(__aarch64__)
+struct JitWriteGuard {
+    JitWriteGuard() noexcept { ::pthread_jit_write_protect_np(0); }
+    ~JitWriteGuard() noexcept { ::pthread_jit_write_protect_np(1); }
+    JitWriteGuard(const JitWriteGuard&) = delete;
+    JitWriteGuard& operator=(const JitWriteGuard&) = delete;
+};
 #endif
 
 void dump_pc_context(int fd, const char* tag, uintptr_t pc) noexcept {
@@ -115,21 +154,135 @@ void jit_crash_sigaction(int sig, siginfo_t* info, void* uctx_raw) noexcept {
     if (n > 0) (void)::write(STDERR_FILENO, hdr, size_t(n));
     dump_pc_context(STDERR_FILENO, "PC", pc);
     dump_pc_context(STDERR_FILENO, "LR", lr);
-#if defined(__APPLE__) && defined(__aarch64__)
-    if (uctx_raw) {
-        auto* uc = static_cast<ucontext_t*>(uctx_raw);
-        for (int r = 0; r < 29; r += 4) {
-            int rl = std::snprintf(hdr, sizeof(hdr), "  x%02d=%016llx x%02d=%016llx x%02d=%016llx x%02d=%016llx\n",
-                r, (unsigned long long)uc->uc_mcontext->__ss.__x[r],
-                r + 1, (unsigned long long)(r + 1 < 29 ? uc->uc_mcontext->__ss.__x[r + 1] : 0),
-                r + 2, (unsigned long long)(r + 2 < 29 ? uc->uc_mcontext->__ss.__x[r + 2] : 0),
-                r + 3, (unsigned long long)(r + 3 < 29 ? uc->uc_mcontext->__ss.__x[r + 3] : 0));
-            if (rl > 0) (void)::write(STDERR_FILENO, hdr, size_t(rl));
-        }
-    }
-#endif
     std::signal(sig, SIG_DFL);
     std::raise(sig);
+}
+
+#if defined(__linux__)
+std::shared_ptr<ExecutableSlab> allocate_linux_dual_slab(size_t min_bytes, pid_t pid) noexcept {
+    const size_t pg = host_page_size();
+    const size_t cap = std::max<size_t>(kSlabBytes, (min_bytes + pg - 1u) & ~(pg - 1u));
+#if defined(SYS_memfd_create)
+    const int fd = static_cast<int>(::syscall(SYS_memfd_create, "v16_jit_slab", MFD_CLOEXEC));
+    if (fd >= 0) {
+        if (::ftruncate(fd, static_cast<off_t>(cap)) == 0) {
+            void* rw = ::mmap(nullptr, cap, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            void* rx = (rw != MAP_FAILED)
+                ? ::mmap(nullptr, cap, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0)
+                : MAP_FAILED;
+            ::close(fd);
+            if (rw != MAP_FAILED && rx != MAP_FAILED) {
+                auto slab = std::make_shared<ExecutableSlab>();
+                slab->rw_base = static_cast<uint8_t*>(rw);
+                slab->rx_base = static_cast<uint8_t*>(rx);
+                slab->cap = cap;
+                slab->owner_pid = pid;
+                slab->dual_mapped = true;
+                return slab;
+            }
+            if (rw != MAP_FAILED) ::munmap(rw, cap);
+            if (rx != MAP_FAILED) ::munmap(rx, cap);
+            return nullptr;
+        }
+        ::close(fd);
+    }
+#endif
+    (void)pid;
+    return nullptr;
+}
+#endif
+
+struct BundleLayout {
+    size_t total_bytes = 0;
+    size_t total_code_bytes = 0;
+    std::vector<size_t> buf_off;
+    std::vector<size_t> entry_off;
+};
+
+bool validate_and_plan_bundle(std::span<const CodeEntrySpec> entries, BundleLayout& out) {
+    if (entries.empty() || entries.size() > 255u) return false;
+    const TargetArch host = host_arch();
+    out.buf_off.resize(entries.size());
+    out.entry_off.resize(entries.size());
+
+    size_t cur = 0;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const CompiledArtifact* art = entries[i].artifact;
+        if (!art || !art->ok() || art->arch != host || art->raw_buffer.empty()) return false;
+        if (art->entry_offset > art->raw_buffer.size()) return false;
+        // Align each entry point (buf_off + entry_offset) to 64 bytes for I-cache fetch alignment.
+        const size_t pad = (64u - ((cur + art->entry_offset) & 63u)) & 63u;
+        out.buf_off[i] = cur + pad;
+        out.entry_off[i] = out.buf_off[i] + art->entry_offset;
+        cur = out.buf_off[i] + art->raw_buffer.size();
+        out.total_code_bytes += art->code_size();
+    }
+    out.total_bytes = (cur + 63u) & ~size_t(63u);
+
+    // Validate all intra-bundle relocations and displacement bounds BEFORE writing any bytes.
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const CompiledArtifact& art = *entries[i].artifact;
+        for (const auto& rel : art.bundle_relocs) {
+            if (rel.target_idx >= entries.size()) return false;
+            if (size_t(art.entry_offset) + size_t(rel.code_offset) + 4u > art.raw_buffer.size()) return false;
+            const intptr_t patch_off = static_cast<intptr_t>(out.entry_off[i] + rel.code_offset);
+            const intptr_t tgt_off = static_cast<intptr_t>(out.entry_off[rel.target_idx]);
+            if (rel.kind == BundleRelocKind::Arm64Branch26) {
+                const intptr_t delta = tgt_off - patch_off;
+                if ((delta & 3) != 0) return false;
+                const intptr_t dw = delta / 4;
+                if (dw < -(1 << 25) || dw >= (1 << 25)) return false;
+            } else {
+                const intptr_t delta = tgt_off - (patch_off + 4);
+                if (delta < INT32_MIN || delta > INT32_MAX) return false;
+            }
+        }
+    }
+    return true;
+}
+
+void write_and_relocate_bundle(uint8_t* rw_dst, std::span<const CodeEntrySpec> entries,
+                               const BundleLayout& layout) noexcept {
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const CompiledArtifact& art = *entries[i].artifact;
+        std::memcpy(rw_dst + layout.buf_off[i], art.raw_buffer.data(), art.raw_buffer.size());
+    }
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const CompiledArtifact& art = *entries[i].artifact;
+        for (const auto& rel : art.bundle_relocs) {
+            const size_t patch_off = layout.entry_off[i] + rel.code_offset;
+            const size_t tgt_off = layout.entry_off[rel.target_idx];
+            if (rel.kind == BundleRelocKind::Arm64Branch26) {
+                const int32_t dw = static_cast<int32_t>(
+                    (static_cast<intptr_t>(tgt_off) - static_cast<intptr_t>(patch_off)) / 4);
+                uint32_t w = 0;
+                std::memcpy(&w, rw_dst + patch_off, 4);
+                w = (w & 0xFC000000u) | (static_cast<uint32_t>(dw) & 0x03FFFFFFu);
+                std::memcpy(rw_dst + patch_off, &w, 4);
+            } else {
+                const int32_t disp = static_cast<int32_t>(
+                    static_cast<intptr_t>(tgt_off) - static_cast<intptr_t>(patch_off + 4u));
+                std::memcpy(rw_dst + patch_off, &disp, 4);
+            }
+        }
+    }
+}
+
+void register_symbols(uint8_t* rx_dst, std::span<const CodeEntrySpec> entries,
+                      const BundleLayout& layout) {
+    std::lock_guard<std::mutex> lk(g_sym_mu);
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const CompiledArtifact& art = *entries[i].artifact;
+        const size_t idx = g_sym_count.load(std::memory_order_relaxed) % kMaxCrashSyms;
+        auto& se = g_sym_ring[idx];
+        se.start_pc = reinterpret_cast<uintptr_t>(rx_dst + layout.entry_off[i]);
+        se.end_pc = se.start_pc + art.code_size();
+        const size_t nlen = std::min<size_t>(entries[i].symbol_name.size(), sizeof(se.name) - 1);
+        std::memcpy(se.name, entries[i].symbol_name.data(), nlen);
+        se.name[nlen] = '\0';
+        se.disasm = art.disasm;
+        g_sym_count.fetch_add(1, std::memory_order_release);
+    }
 }
 
 } // namespace
@@ -146,6 +299,7 @@ void install_jit_crash_handler() noexcept {
 }
 
 std::string symbolize_jit_pc(uintptr_t pc) {
+    std::lock_guard<std::mutex> lk(g_sym_mu);
     const size_t n = std::min<size_t>(g_sym_count.load(std::memory_order_acquire), kMaxCrashSyms);
     for (size_t i = n; i-- > 0;) {
         const auto& e = g_sym_ring[i];
@@ -161,67 +315,131 @@ std::string symbolize_jit_pc(uintptr_t pc) {
     return "external_or_unknown";
 }
 
-ExecutableCodeHandle materialize_executable(const CompiledArtifact& art, std::string_view sym) {
-    if (!art.ok() || art.arch != host_arch() || art.raw_buffer.empty()) return {};
-    if (const char* dbg = std::getenv("V16_DEBUG"); dbg && dbg[0] && dbg[0] != '0')
-        install_jit_crash_handler();
+ExecutableCode materialize(std::span<const CodeEntrySpec> entries) noexcept {
+    try {
+        BundleLayout layout;
+        if (!validate_and_plan_bundle(entries, layout)) return {};
+        if (const char* dbg = std::getenv("V16_DEBUG"); dbg && dbg[0] && dbg[0] != '0')
+            install_jit_crash_handler();
 
-    const size_t raw_sz = art.raw_buffer.size();
+        std::shared_ptr<ExecutableSlab> slab;
+        uint8_t* rw_dst = nullptr;
+        uint8_t* rx_dst = nullptr;
+
 #if defined(__APPLE__)
-    const size_t aligned_sz = (raw_sz + 63u) & ~size_t(63u);
-    std::shared_ptr<ExecutableSlab> slab;
-    uint8_t* dst = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(g_slab_mu);
-        if (!g_cur_slab || g_cur_slab->used + aligned_sz > g_cur_slab->cap) {
-            const size_t cap = std::max<size_t>(2ULL << 20, (aligned_sz + 16383u) & ~size_t(16383u));
-            void* mem = ::mmap(nullptr, cap, PROT_READ | PROT_WRITE | PROT_EXEC,
-                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
-            if (mem == MAP_FAILED) return {};
-            g_cur_slab = std::make_shared<ExecutableSlab>();
-            g_cur_slab->base = static_cast<uint8_t*>(mem);
-            g_cur_slab->cap = cap;
+        ensure_fork_guards();
+        {
+            const pid_t cur_pid = ::getpid();
+            std::lock_guard<std::mutex> lk(g_slab_mu);
+            if (g_cur_slab && g_cur_slab->owner_pid != cur_pid) g_cur_slab.reset();
+            if (!g_cur_slab || g_cur_slab->used + layout.total_bytes > g_cur_slab->cap) {
+                const size_t pg = host_page_size();
+                const size_t cap = std::max<size_t>(kSlabBytes, (layout.total_bytes + pg - 1u) & ~(pg - 1u));
+                void* mem = ::mmap(nullptr, cap, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+                if (mem == MAP_FAILED) return {};
+                g_cur_slab = std::make_shared<ExecutableSlab>();
+                g_cur_slab->rx_base = static_cast<uint8_t*>(mem);
+                g_cur_slab->rw_base = g_cur_slab->rx_base;
+                g_cur_slab->cap = cap;
+                g_cur_slab->owner_pid = cur_pid;
+            }
+            slab = g_cur_slab;
+            rw_dst = slab->rw_base + slab->used;
+            rx_dst = slab->rx_base + slab->used;
+            slab->used += layout.total_bytes;
         }
-        slab = g_cur_slab;
-        dst = slab->base + slab->used;
-        slab->used += aligned_sz;
-    }
 #if defined(__aarch64__)
-    ::pthread_jit_write_protect_np(0);
-    std::memcpy(dst, art.raw_buffer.data(), raw_sz);
-    ::pthread_jit_write_protect_np(1);
-    void* entry = dst + art.entry_offset;
-    ::sys_icache_invalidate(dst, raw_sz);
+        {
+            JitWriteGuard write_guard;
+            write_and_relocate_bundle(rw_dst, entries, layout);
+        }
+        ::sys_icache_invalidate(rx_dst, layout.total_bytes);
 #else
-    std::memcpy(dst, art.raw_buffer.data(), raw_sz);
-    void* entry = dst + art.entry_offset;
-    __builtin___clear_cache(reinterpret_cast<char*>(dst), reinterpret_cast<char*>(dst) + raw_sz);
+        write_and_relocate_bundle(rw_dst, entries, layout);
+        __builtin___clear_cache(reinterpret_cast<char*>(rx_dst),
+                                reinterpret_cast<char*>(rx_dst) + layout.total_bytes);
 #endif
+#elif defined(__linux__)
+        ensure_fork_guards();
+        bool used_dual = false;
+        {
+            const pid_t cur_pid = ::getpid();
+            std::lock_guard<std::mutex> lk(g_slab_mu);
+            if (g_cur_slab && g_cur_slab->owner_pid != cur_pid) g_cur_slab.reset();
+            if (g_cur_slab && g_cur_slab->dual_mapped &&
+                g_cur_slab->used + layout.total_bytes <= g_cur_slab->cap) {
+                slab = g_cur_slab;
+                rw_dst = slab->rw_base + slab->used;
+                rx_dst = slab->rx_base + slab->used;
+                slab->used += layout.total_bytes;
+                used_dual = true;
+            } else {
+                auto fresh = allocate_linux_dual_slab(layout.total_bytes, cur_pid);
+                if (fresh) {
+                    g_cur_slab = std::move(fresh);
+                    slab = g_cur_slab;
+                    rw_dst = slab->rw_base;
+                    rx_dst = slab->rx_base;
+                    slab->used = layout.total_bytes;
+                    used_dual = true;
+                }
+            }
+        }
+        if (used_dual) {
+            // Permanent RW alias write + dual-address icache sync: zero mprotect on live code!
+            write_and_relocate_bundle(rw_dst, entries, layout);
+            __builtin___clear_cache(reinterpret_cast<char*>(rw_dst),
+                                    reinterpret_cast<char*>(rw_dst) + layout.total_bytes);
+            __builtin___clear_cache(reinterpret_cast<char*>(rx_dst),
+                                    reinterpret_cast<char*>(rx_dst) + layout.total_bytes);
+        } else {
+            // Isolated single-use page-seal fallback when memfd_create is unavailable.
+            const size_t pg = host_page_size();
+            const size_t cap = (layout.total_bytes + pg - 1u) & ~(pg - 1u);
+            void* mem = ::mmap(nullptr, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mem == MAP_FAILED) return {};
+            auto isolated = std::make_shared<ExecutableSlab>();
+            isolated->rx_base = static_cast<uint8_t*>(mem);
+            isolated->rw_base = isolated->rx_base;
+            isolated->cap = cap;
+            isolated->used = cap;
+            write_and_relocate_bundle(isolated->rw_base, entries, layout);
+            if (::mprotect(mem, cap, PROT_READ | PROT_EXEC) != 0) return {};
+            __builtin___clear_cache(reinterpret_cast<char*>(mem),
+                                    reinterpret_cast<char*>(mem) + layout.total_bytes);
+            slab = std::move(isolated);
+            rx_dst = slab->rx_base;
+        }
 #else
-    const size_t pg = size_t(::sysconf(_SC_PAGESIZE));
-    const size_t cap = (raw_sz + pg - 1u) & ~(pg - 1u);
-    void* mem = ::mmap(nullptr, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mem == MAP_FAILED) return {};
-    std::memcpy(mem, art.raw_buffer.data(), raw_sz);
-    if (::mprotect(mem, cap, PROT_READ | PROT_EXEC) != 0) { ::munmap(mem, cap); return {}; }
-    auto slab = std::make_shared<ExecutableSlab>();
-    slab->base = static_cast<uint8_t*>(mem);
-    slab->cap = cap;
-    slab->used = cap;
-    void* entry = slab->base + art.entry_offset;
-    __builtin___clear_cache(reinterpret_cast<char*>(mem), reinterpret_cast<char*>(mem) + raw_sz);
+        const size_t pg = host_page_size();
+        const size_t cap = (layout.total_bytes + pg - 1u) & ~(pg - 1u);
+        void* mem = ::mmap(nullptr, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mem == MAP_FAILED) return {};
+        auto isolated = std::make_shared<ExecutableSlab>();
+        isolated->rx_base = static_cast<uint8_t*>(mem);
+        isolated->rw_base = isolated->rx_base;
+        isolated->cap = cap;
+        isolated->used = cap;
+        write_and_relocate_bundle(isolated->rw_base, entries, layout);
+        if (::mprotect(mem, cap, PROT_READ | PROT_EXEC) != 0) return {};
+        __builtin___clear_cache(reinterpret_cast<char*>(mem),
+                                reinterpret_cast<char*>(mem) + layout.total_bytes);
+        slab = std::move(isolated);
+        rx_dst = slab->rx_base;
 #endif
 
-    const size_t idx = g_sym_count.fetch_add(1, std::memory_order_relaxed) % kMaxCrashSyms;
-    auto& se = g_sym_ring[idx];
-    se.start_pc = reinterpret_cast<uintptr_t>(entry);
-    se.end_pc = se.start_pc + art.code_size();
-    const size_t nlen = std::min<size_t>(sym.size(), sizeof(se.name) - 1);
-    std::memcpy(se.name, sym.data(), nlen);
-    se.name[nlen] = '\0';
-    se.disasm = art.disasm;
-
-    return ExecutableCodeHandle(std::move(slab), art.code_size(), entry);
+        register_symbols(rx_dst, entries, layout);
+        void* primary = rx_dst + layout.entry_off[0];
+        std::vector<void*> extras;
+        if (entries.size() > 1u) {
+            extras.reserve(entries.size() - 1u);
+            for (size_t i = 1; i < entries.size(); ++i) extras.push_back(rx_dst + layout.entry_off[i]);
+        }
+        return ExecutableCode(std::move(slab), layout.total_code_bytes, primary, std::move(extras));
+    } catch (...) {
+        return {};
+    }
 }
 
 } // namespace v16::substrate

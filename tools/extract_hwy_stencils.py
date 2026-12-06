@@ -298,6 +298,88 @@ def parse_macho_stencils(buf: bytes, arch: str) -> dict[str, bytes]:
     return out
 
 
+def parse_elf_stencils(buf: bytes, arch: str) -> dict[str, bytes]:
+    assert len(buf) >= 64 and buf[:4] == b"\x7fELF", "expected 64-bit ELF object"
+    assert buf[4] == 2 and buf[5] == 1, "expected ELF64 little-endian object"
+    e_shoff = struct.unpack_from("<Q", buf, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", buf, 58)
+
+    shdrs: list[tuple[int, int, int, int, int, int, int, int]] = []
+    for i in range(e_shnum):
+        so = e_shoff + i * e_shentsize
+        sh_name, sh_type, _, _, sh_offset, sh_size, sh_link, sh_info, _, sh_entsize = struct.unpack_from(
+            "<IIQQQQIIQQ", buf, so
+        )
+        shdrs.append((sh_name, sh_type, sh_offset, sh_size, sh_link, sh_info, sh_entsize, i))
+
+    shstr_off = shdrs[e_shstrndx][2]
+
+    def read_cstr(base: int, off: int) -> str:
+        end = buf.find(b"\x00", base + off)
+        return buf[base + off : end].decode("ascii")
+
+    text_sects: dict[int, tuple[int, int]] = {}
+    reloc_map: dict[int, list[int]] = {}
+    symtab_hdr = None
+
+    for sh_name, sh_type, sh_offset, sh_size, sh_link, sh_info, sh_entsize, idx in shdrs:
+        sname = read_cstr(shstr_off, sh_name)
+        if sh_type == 1 and (sname == ".text" or sname.startswith(".text.")):  # SHT_PROGBITS
+            text_sects[idx] = (sh_offset, sh_size)
+        elif sh_type == 2:  # SHT_SYMTAB
+            symtab_hdr = (sh_offset, sh_size, sh_link, sh_entsize or 24)
+        elif sh_type == 4:  # SHT_RELA
+            es = sh_entsize or 24
+            offs = [struct.unpack_from("<Q", buf, sh_offset + k)[0] for k in range(0, sh_size, es)]
+            reloc_map.setdefault(sh_info, []).extend(offs)
+        elif sh_type == 9:  # SHT_REL
+            es = sh_entsize or 16
+            offs = [struct.unpack_from("<Q", buf, sh_offset + k)[0] for k in range(0, sh_size, es)]
+            reloc_map.setdefault(sh_info, []).extend(offs)
+
+    assert symtab_hdr is not None and text_sects, "ELF object missing .symtab or .text"
+    sym_off, sym_size, str_idx, sym_entsize = symtab_hdr
+    str_off = shdrs[str_idx][2]
+
+    syms_by_sect: dict[int, list[tuple[int, int, str]]] = {}
+    for k in range(0, sym_size, sym_entsize):
+        st_name, st_info, _, st_shndx, st_value, st_size = struct.unpack_from("<IBBHQQ", buf, sym_off + k)
+        if st_shndx not in text_sects:
+            continue
+        sym_type = st_info & 0x0F
+        if sym_type not in (0, 2):  # STT_NOTYPE / STT_FUNC
+            continue
+        nm = read_cstr(str_off, st_name)
+        if nm:
+            syms_by_sect.setdefault(st_shndx, []).append((st_value, st_size, nm))
+
+    out: dict[str, bytes] = {}
+    for sidx, slist in syms_by_sect.items():
+        text_off, text_size = text_sects[sidx]
+        slist.sort(key=lambda t: t[0])
+        relocs = reloc_map.get(sidx, [])
+        for i, (saddr, ssize, nm) in enumerate(slist):
+            if not nm.startswith("st_"):
+                continue
+            if ssize > 0:
+                eaddr = saddr + ssize
+            else:
+                eaddr = slist[i + 1][0] if i + 1 < len(slist) else text_size
+            raw = buf[text_off + saddr : text_off + eaddr]
+            body = strip_musttail_jump(nm, raw, arch)
+            for r_off in relocs:
+                if saddr <= r_off < eaddr:
+                    assert r_off >= saddr + len(body), f"{nm} has internal relocation at {r_off - saddr}!"
+            out[nm] = body
+    return out
+
+
+def parse_object_stencils(buf: bytes, arch: str) -> dict[str, bytes]:
+    if buf[:4] == b"\x7fELF":
+        return parse_elf_stencils(buf, arch)
+    return parse_macho_stencils(buf, arch)
+
+
 def compile_and_extract(hwy_inc: str) -> tuple[dict[str, bytes], dict[str, bytes]]:
     with tempfile.TemporaryDirectory() as td:
         cpp_p = os.path.join(td, "stencils.cpp")
@@ -309,7 +391,7 @@ def compile_and_extract(hwy_inc: str) -> tuple[dict[str, bytes], dict[str, bytes
         is_mac = os.uname().sysname == "Darwin"
         t_arm = "arm64-apple-macos14.0" if is_mac else "aarch64-linux-gnu"
         t_x86 = "x86_64-apple-macos14.0" if is_mac else "x86_64-linux-gnu"
-        common = ["clang++", "-std=c++20", "-O3", "-fno-exceptions", "-fno-rtti",
+        common = ["clang++", "-std=c++20", "-O3", "-fomit-frame-pointer", "-fno-exceptions", "-fno-rtti",
                   "-fno-stack-protector", "-I", hwy_inc]
 
         r_arm = subprocess.run(common + [f"--target={t_arm}", "-c", cpp_p, "-o", arm_o],
@@ -321,10 +403,9 @@ def compile_and_extract(hwy_inc: str) -> tuple[dict[str, bytes], dict[str, bytes
         if r_x86.returncode != 0:
             raise RuntimeError("X86_64 compile failed:\n" + r_x86.stderr)
 
-        assert is_mac, "Use ELF parser on Linux CI"
         return (
-            parse_macho_stencils(open(arm_o, "rb").read(), "arm64"),
-            parse_macho_stencils(open(x86_o, "rb").read(), "x86_64"),
+            parse_object_stencils(open(arm_o, "rb").read(), "arm64"),
+            parse_object_stencils(open(x86_o, "rb").read(), "x86_64"),
         )
 
 

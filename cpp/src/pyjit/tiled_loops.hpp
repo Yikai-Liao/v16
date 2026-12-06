@@ -21,12 +21,15 @@ inline uint16_t emit_c_call(MachProgram& mp, MachOp op, void* fn_ptr, const char
                             std::initializer_list<uint16_t> args, uint32_t line = 0, bool cold = false) {
     const bool rf = (op == MachOp::CallConstPtrF64 || op == MachOp::CallSelfF64);
     uint16_t dst = mp.new_vreg(rf);
-    MachInst mi{.op = op, .is_cold_call = cold, .num_call_args = uint8_t(args.size()), .dst = dst, .py_line = line};
+    MachInst mi{.op = op, .is_cold_call = cold, .num_call_args = uint8_t(args.size()), .dst = dst, .call_arg_off = mp.push_call_args(args), .py_line = line};
     if (fn_ptr) mi.const_idx = mp.add_const_u64(reinterpret_cast<uint64_t>(fn_ptr), sym);
-    size_t i = 0;
-    for (uint16_t a : args) if (i < 6) mi.call_args[i++] = a;
     mp.emit(mi);
     return dst;
+}
+
+inline ExecutableCode materialize_single(const CompiledArtifact& art, std::string_view sym) noexcept {
+    const CodeEntrySpec spec{&art, sym};
+    return materialize(std::span<const CodeEntrySpec>{&spec, 1});
 }
 
 // Unbox `PyObject*` -> `int64_t` (fast path for <=1-digit CPython 3.15 compact PyLong)
@@ -261,11 +264,11 @@ inline bool try_compile_tiled_loop(PyFunctionObject* fn, PyCodeObject* co, const
     }
 
     // Enter zero-scan `dct8::lexical_arena` and allocate fixed 8 KiB (1024-double) L1 tiles!
-    uint16_t v_mark = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_local_enter), "v16_local_enter", {}, ln);
+    uint16_t v_mark = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_arena_enter), "v16_rt_arena_enter", {}, ln);
     uint16_t v_tile_bytes = mp.imm_i64(int64_t(kL1TileElems * sizeof(double)), ln);
-    uint16_t v_ta = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_local_alloc), "v16_local_alloc", {v_tile_bytes}, ln);
+    uint16_t v_ta = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_arena_alloc), "v16_rt_arena_alloc", {v_tile_bytes}, ln);
     uint16_t v_tb = (pat.kind == TiledKind::Dot1D || pat.kind == TiledKind::MapScaleBias)
-                        ? emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_local_alloc), "v16_local_alloc", {v_tile_bytes}, ln)
+                        ? emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_arena_alloc), "v16_rt_arena_alloc", {v_tile_bytes}, ln)
                         : kInvalidVReg;
 
     uint16_t bail_clean = mp.new_label(), loop_hdr = mp.new_label(), loop_end = mp.new_label();
@@ -319,7 +322,7 @@ inline bool try_compile_tiled_loop(PyFunctionObject* fn, PyCodeObject* co, const
     mp.jmp(loop_hdr, ln);
 
     mp.mark(loop_end, ln);
-    emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_local_leave), "v16_local_leave", {v_mark}, ln);
+    emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_arena_leave), "v16_rt_arena_leave", {v_mark}, ln);
     uint16_t ret_obj = (v_out_list != kInvalidVReg)
                            ? v_out_list
                            : emit_c_call(mp, MachOp::CallConstPtrBoxF64, reinterpret_cast<void*>(&PyFloat_FromDouble), "PyFloat_FromDouble", {v_acc}, ln);
@@ -328,13 +331,13 @@ inline bool try_compile_tiled_loop(PyFunctionObject* fn, PyCodeObject* co, const
     mp.mark(bail_clean, ln);
     if (v_out_list != kInvalidVReg)
         emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_decref), "v16_rt_decref", {v_out_list}, ln, true);
-    emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_local_leave), "v16_local_leave", {v_mark}, ln, true);
+    emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_arena_leave), "v16_rt_arena_leave", {v_mark}, ln, true);
     mp.jmp(bail_type, ln);
 
     mp.mark(bail_exc, ln);
     if (v_out_list != kInvalidVReg)
         emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_decref), "v16_rt_decref", {v_out_list}, ln, true);
-    emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_local_leave), "v16_local_leave", {v_mark}, ln, true);
+    emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_arena_leave), "v16_rt_arena_leave", {v_mark}, ln, true);
     mp.st_i64(v_bail, 0, mp.imm_i64(0, ln), ln);
     mp.emit({.op = MachOp::RetI64, .lhs = mp.imm_i64(0, ln), .py_line = ln});
 
@@ -353,7 +356,7 @@ inline bool try_compile_tiled_loop(PyFunctionObject* fn, PyCodeObject* co, const
     unit.ssa_insts.push_back({.op = SsaOp::CallTileLoopF64, .type = ValType::Float64, .dst = 0, .py_line = ln});
     unit.ssa_dump.push_back(std::string("#0 [L") + std::to_string(ln) + "] %0 = ssa.call_tile_loop_f64 " + kname);
     if (materialize_exec && arch == host_arch())
-        unit.exec_handle = materialize_executable(unit.artifact, unit.qualname);
+        unit.exec_handle = materialize_single(unit.artifact, unit.qualname);
     return true;
 }
 

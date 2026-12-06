@@ -5,9 +5,9 @@
 #include <internal/pycore_function.h>
 
 #include "pyjit/flat_ssa.hpp"
-#include "substrate/bedrock_hooks.hpp"
 #include "substrate/diag_ledger.hpp"
 #include "substrate/executable_pool.hpp"
+#include "substrate/parallel_exec.hpp"
 #include "substrate/simd_witness.hpp"
 
 #include <atomic>
@@ -560,7 +560,11 @@ PyObject* py_stats(PyObject*, PyObject*) {
     dset(d, "simd_unroll", PyLong_FromUnsignedLong(sw.unroll_factor));
     dset(d, "simd_step_f64", PyLong_FromSize_t(sw.step_f64()));
     dset(d, "simd_wide_threshold", PyLong_FromUnsignedLong(sw.wide_threshold));
-    dset(d, "local_gc", PyUnicode_FromString(v16::substrate::active_local_gc_name()));
+#if defined(V16_HAS_DCT8)
+    dset(d, "local_gc", PyUnicode_FromString("dct8::lexical_arena"));
+#else
+    dset(d, "local_gc", PyUnicode_FromString("fallback::malloc"));
+#endif
     dset(d, "parallel_backend", PyUnicode_FromString(v16::substrate::active_parallel_name()));
     return d;
 }

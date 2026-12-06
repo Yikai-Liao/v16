@@ -125,9 +125,9 @@ struct CompiledPyUnit {
     std::vector<v16::substrate::MissedOptRecord> missed_opts;
 
     v16::substrate::CompiledArtifact artifact;
-    v16::substrate::ExecutableCodeHandle inner_exec;
-    v16::substrate::ExecutableCodeHandle exec_handle;
-    std::vector<v16::substrate::ExecutableCodeHandle> vec_kernels;
+    v16::substrate::ExecutableCode inner_exec;
+    v16::substrate::ExecutableCode exec_handle;
+    std::vector<v16::substrate::ExecutableCode> vec_kernels;
     std::vector<std::unique_ptr<AttrPicSite>> attr_pics;
     std::vector<std::unique_ptr<MethPicSite>> meth_pics;
     std::vector<PyObject*> owned_py_refs;
