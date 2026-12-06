@@ -379,8 +379,14 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
                                  PyUnicode_CompareWithASCIIString(nm, "max") == 0) gt.k = TagKind::MinMaxFn;
                         else if (PyUnicode_CompareWithASCIIString(nm, "len") == 0 ||
                                  PyUnicode_CompareWithASCIIString(nm, "ord") == 0) gt.k = TagKind::LenFn;
-                        else if (fn && fn->func_globals) {
-                            PyObject* g = PyDict_GetItemWithError(fn->func_globals, nm); PyErr_Clear();
+                        else if (fn && fn->func_globals && PyDict_CheckExact(fn->func_globals)) {
+                            PyObject* g = nullptr;
+                            Py_BEGIN_CRITICAL_SECTION(fn->func_globals);
+                            if (PyDict_GetItemRef(fn->func_globals, nm, &g) < 0) {
+                                PyErr_Clear();
+                                g = nullptr;
+                            }
+                            Py_END_CRITICAL_SECTION();
                             int ar = 0;
                             if (g && identify_libm(g, ar) != LibmId::None) gt.k = TagKind::LibmFn;
                             else if (g && (PyFloat_CheckExact(g) || (PyLong_CheckExact(g) && !PyBool_Check(g)))) {
@@ -389,6 +395,7 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
                                 gt.k = TagKind::CtorFn;
                                 gt.exact_tp = reinterpret_cast<PyTypeObject*>(g);
                             }
+                            Py_XDECREF(g);
                         }
                     }
                     push_t(gt);

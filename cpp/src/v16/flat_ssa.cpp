@@ -119,7 +119,7 @@ struct MixedSsaCompiler {
                 e.tp = seed_tp;
                 e.tp_ver = seed_tp->tp_version_tag;
                 e.byte_off = lay.offset;
-                e.valid_off = lay.is_slot ? 0 : int32_t(seed_tp->tp_basicsize + offsetof(PyDictValues, valid));
+                e.valid_off = lay.is_slot ? 0 : int32_t(seed_tp->tp_basicsize + abi::PYDICTV_VALID_OFF);
                 e.slot_idx = lay.slot_idx;
                 e.kind = lay.is_slot ? 2 : 1;
                 e.can_store = lay.can_store ? 1 : 0;
@@ -853,7 +853,6 @@ struct MixedSsaCompiler {
                 if (iargs.push_back(a0) && iargs.push_back(a1) &&
                     resolve_inline_args(dfn, dco, iargs) &&
                     compile_frame(dfn, dco, iargs.span(), {}, *active_mut_attrs, depth + 1, out_d) && !retry_without_sroa) {
-                    if (dfn->func_globals != root_fn->func_globals) unit.watched_dicts.push_back(dfn->func_globals);
                     unit.intrinsics.push_back({cur_line, "inline_py_func", dnm});
                     ++unit.fast_ops;
                     return true;
@@ -920,7 +919,7 @@ struct MixedSsaCompiler {
         return v_root_self != kInvalidVReg && obj.kind == BKind::PyObj && obj.vreg == v_root_self;
     }
 
-    BVal eval_load_attr(const BVal& obj, PyObject* attr_name, uint8_t raw_op, const _Py_CODEUNIT* cache_ptr) {
+    BVal eval_load_attr(const BVal& obj, PyObject* attr_name, uint8_t raw_op, const v16::core::CoreCodeUnit* cache_ptr) {
         if (is_root_self(obj) && PyUnicode_Check(attr_name)) {
             const std::string_view anm = rt::py_unicode_sv(attr_name);
             if (!anm.empty()) {
@@ -1091,7 +1090,7 @@ struct MixedSsaCompiler {
         return BVal::make_obj(loaded_p, nullptr, nullptr, ValType::Unknown, nullptr, true);
     }
 
-    void eval_store_attr(const BVal& obj, PyObject* attr_name, const BVal& val, uint8_t raw_op, const _Py_CODEUNIT* cache_ptr) {
+    void eval_store_attr(const BVal& obj, PyObject* attr_name, const BVal& val, uint8_t raw_op, const v16::core::CoreCodeUnit* cache_ptr) {
         if (is_root_self(obj) && val.kind == BKind::Scalar && PyUnicode_Check(attr_name)) {
             const std::string_view anm = rt::py_unicode_sv(attr_name);
             if (!anm.empty()) {
@@ -1309,8 +1308,17 @@ struct MixedSsaCompiler {
         return uses_zero_arg;
     }
 
+    void record_watched_func(PyFunctionObject* fn) {
+        if (!fn || fn == root_fn) return;
+        for (PyFunctionObject* prev : unit.watched_funcs) {
+            if (prev == fn) return;
+        }
+        unit.watched_funcs.push_back(fn);
+    }
+
     bool can_inline_callee(PyFunctionObject* fn, PyCodeObject* co, int depth) const noexcept {
         if (!fn || !co || depth >= 4 || fn == root_fn || !fn->func_globals || !PyDict_CheckExact(fn->func_globals)) return false;
+        if (!WatcherGraph::instance().watch_before_read_func(fn)) return false;
         if (co->co_kwonlyargcount != 0 || co->co_nfreevars > 0 || co->co_ncellvars > 0) return false;
         if (co->co_flags & (CO_VARARGS | CO_VARKEYWORDS | CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR)) return false;
         if (Py_SIZE(co) > 450 || code_uses_frame_reflection(co)) return false;
@@ -1325,6 +1333,8 @@ struct MixedSsaCompiler {
 
     bool resolve_inline_args(PyFunctionObject* fn, PyCodeObject* co, ArenaVec<BVal>& args) {
         if (arena.oom()) return false;
+        if (!WatcherGraph::instance().watch_before_read_func(fn)) return false;
+        record_watched_func(fn);
         const int exp = co->co_argcount;
         if (int(args.size()) == exp) return true;
         if (int(args.size()) > exp || !fn->func_defaults || !PyTuple_Check(fn->func_defaults)) return false;
@@ -1585,7 +1595,6 @@ struct MixedSsaCompiler {
                 if (inl_ok) {
                     forbid_new_bails = prev_forbid;
                     emitted_forbidden_bail = prev_emit;
-                    if (mfn->func_globals != root_fn->func_globals) unit.watched_dicts.push_back(mfn->func_globals);
                     unit.intrinsics.push_back({cur_line, "inline_py_func", PyUnicode_AsUTF8(mco->co_qualname) ? PyUnicode_AsUTF8(mco->co_qualname) : "meth"});
                     ++unit.fast_ops;
 
@@ -1858,7 +1867,6 @@ struct MixedSsaCompiler {
                                 compile_frame(ifn, ico, iargs.span(), {}, mut_attrs, depth + 1, dummy_ret) &&
                                 !retry_without_sroa && !arena.oom()) {
                                 seen_side_effect = true;
-                                if (ifn->func_globals != root_fn->func_globals) unit.watched_dicts.push_back(ifn->func_globals);
                                 unit.intrinsics.push_back({cur_line, "fast_alloc_init", tp->tp_name});
                                 ++unit.fast_ops;
                                 if (discard_result) return BVal::make_pad();
@@ -1885,7 +1893,6 @@ struct MixedSsaCompiler {
                     if (iargs_ok && resolve_inline_args(cfn, cco, iargs) &&
                         compile_frame(cfn, cco, iargs.span(), {}, mut_attrs, depth + 1, inl_ret) &&
                         !retry_without_sroa && !arena.oom()) {
-                        if (cfn->func_globals != root_fn->func_globals) unit.watched_dicts.push_back(cfn->func_globals);
                         unit.intrinsics.push_back({cur_line, "inline_py_func", PyUnicode_AsUTF8(cco->co_qualname) ? PyUnicode_AsUTF8(cco->co_qualname) : "fn"});
                         ++unit.fast_ops;
                         if (discard_result) return BVal::make_pad();
@@ -2001,7 +2008,7 @@ struct MixedSsaCompiler {
     uint16_t v_ret_obj = kInvalidVReg;
 
     struct Checkpoint {
-        size_t insts_n, cp_n, ssa_n, dump_n, intr_n, miss_n, refs_n, sroa_n, apic_n, mpic_n, wd_n;
+        size_t insts_n, cp_n, ssa_n, dump_n, intr_n, miss_n, refs_n, sroa_n, apic_n, mpic_n, wd_n, wdk_n;
         uint16_t nv, nl;
         int nps;
         bool un, se;
@@ -2010,7 +2017,7 @@ struct MixedSsaCompiler {
         const auto* ins = unit.inspect_data.get();
         return {mp.insts.size(), mp.const_pool.size(), ins ? ins->ssa_insts.size() : 0u, ins ? ins->ssa_dump.size() : 0u,
                 unit.intrinsics.size(), ins ? ins->missed_opts.size() : 0u, unit.owned_py_refs.size(), sroa_objs.size(),
-                unit.attr_pics.size(), unit.meth_pics.size(), unit.watched_dicts.size(),
+                unit.attr_pics.size(), unit.meth_pics.size(), unit.watched_dicts.size(), unit.watched_dict_keys.size(),
                 mp.num_vregs, mp.num_labels, num_pyslots, used_py_nursery, seen_side_effect};
     }
     void restore_ckpt(const Checkpoint& c) {
@@ -2027,6 +2034,7 @@ struct MixedSsaCompiler {
         unit.attr_pics.resize(c.apic_n);
         unit.meth_pics.resize(c.mpic_n);
         unit.watched_dicts.resize(c.wd_n);
+        unit.watched_dict_keys.resize(c.wdk_n);
         if (unit.inspect_data) {
             unit.inspect_data->ssa_insts.resize(c.ssa_n);
             unit.inspect_data->ssa_dump.resize(c.dump_n);
@@ -2238,15 +2246,37 @@ struct MixedSsaCompiler {
                     else if (PyUnicode_CompareWithASCIIString(nm, "max") == 0) ft = FnTag::Max;
                     else if (PyUnicode_CompareWithASCIIString(nm, "float") == 0) ft = FnTag::Flt;
                     else if (fn && fn->func_globals) {
-                        PyObject* g = PyDict_GetItemWithError(fn->func_globals, nm); PyErr_Clear();
-                        if (g && PyFloat_CheckExact(g)) {
-                            VecDagBuilder::Node n{}; n.kind = VecDagBuilder::Kind::InvF64; n.has_const = true; n.const_f = PyFloat_AS_DOUBLE(g);
+                        PyObject* g = nullptr;
+                        if (WatcherGraph::instance().watched_dict_lookup(fn->func_globals, nm, g) &&
+                            g && PyFloat_CheckExact(g)) {
+                            const double dv = PyFloat_AS_DOUBLE(g);
+                            unit.watched_dict_keys.push_back({fn->func_globals, nm, g});
+                            Py_DECREF(g);
+                            VecDagBuilder::Node n{}; n.kind = VecDagBuilder::Kind::InvF64; n.has_const = true; n.const_f = dv;
                             if (!push_node(n)) return false;
                             if ((a & 1) && !push_s({-1, FnTag::None, true, false})) return false;
                             break;
                         }
+                        Py_XDECREF(g);
                     }
                     if (ft == FnTag::None) return false;
+                    if (fn && fn->func_globals) {
+                        PyObject* g = nullptr;
+                        if (!WatcherGraph::instance().watched_dict_lookup(fn->func_globals, nm, g) || g != nullptr) {
+                            Py_XDECREF(g);
+                            return false;
+                        }
+                        unit.watched_dict_keys.push_back({fn->func_globals, nm, nullptr});
+                        if (fn->func_builtins && PyDict_CheckExact(fn->func_builtins)) {
+                            PyObject* bv = nullptr;
+                            if (!WatcherGraph::instance().watched_dict_lookup(fn->func_builtins, nm, bv) || !bv) {
+                                Py_XDECREF(bv);
+                                return false;
+                            }
+                            unit.watched_dict_keys.push_back({fn->func_builtins, nm, bv});
+                            Py_DECREF(bv);
+                        }
+                    }
                     if (!push_s({-1, ft})) return false;
                     if ((a & 1) && !push_s({-1, FnTag::None, true, false})) return false;
                     break;
@@ -2616,6 +2646,10 @@ bool MixedSsaCompiler::compile_frame(
     PyFunctionObject* fn, PyCodeObject* co, std::span<const BVal> init_args,
     std::span<const LocalHome> root_homes, const ArenaHashSet<std::string_view>& mut_attrs,
     int depth, BVal& out_inline_ret, const BytecodeCfg* precomputed_cfg) {
+    if (depth > 0) {
+        if (!WatcherGraph::instance().watch_before_read_func(fn)) return false;
+        record_watched_func(fn);
+    }
     const int nlocals = co->co_nlocalsplus;
     const Py_ssize_t code_len = Py_SIZE(co);
     if (nlocals > 64 || code_len < 0) return false;
@@ -3048,19 +3082,36 @@ bool MixedSsaCompiler::compile_frame(
             case LOAD_GLOBAL: {
                 PyObject* nm = PyTuple_GET_ITEM(co->co_names, a >> 1);
                 PyObject* hit = nullptr;
-                bool in_globals = false;
-                if (!mutated_globals.contains(nm)) {
-                    hit = PyDict_GetItemWithError(fn->func_globals, nm);
-                    PyErr_Clear();
-                    if (hit) in_globals = true;
-                    else if (fn->func_builtins && PyDict_Check(fn->func_builtins)) {
-                        hit = PyDict_GetItemWithError(fn->func_builtins, nm);
-                        PyErr_Clear();
+                bool folded = false;
+                if (!mutated_globals.contains(nm) && fn->func_globals && PyDict_CheckExact(fn->func_globals)) {
+                    PyObject* g_hit = nullptr;
+                    if (WatcherGraph::instance().watched_dict_lookup(fn->func_globals, nm, g_hit)) {
+                        if (g_hit) {
+                            // Never constant-fold a module global currently initialized to `None` (lazy singleton caches).
+                            if (g_hit != Py_None) {
+                                unit.watched_dict_keys.push_back({fn->func_globals, nm, g_hit});
+                                hit = g_hit;
+                                folded = true;
+                            } else {
+                                Py_DECREF(g_hit);
+                            }
+                        } else if (fn->func_builtins && PyDict_CheckExact(fn->func_builtins)) {
+                            PyObject* b_hit = nullptr;
+                            if (WatcherGraph::instance().watched_dict_lookup(fn->func_builtins, nm, b_hit) && b_hit) {
+                                unit.watched_dict_keys.push_back({fn->func_globals, nm, nullptr});
+                                unit.watched_dict_keys.push_back({fn->func_builtins, nm, b_hit});
+                                hit = b_hit;
+                                folded = true;
+                            } else {
+                                Py_XDECREF(b_hit);
+                            }
+                        }
                     }
                 }
-                // Never constant-fold a module global currently initialized to `None` (lazy singleton caches).
-                if (hit && !(in_globals && hit == Py_None)) {
-                    if (!stk.push_back(load_const_val(hit))) return false;
+                if (folded && hit) {
+                    const BVal cv = load_const_val(hit);
+                    Py_DECREF(hit);
+                    if (!stk.push_back(cv)) return false;
                 } else {
                     uint16_t gv = const_pyobj(fn->func_globals, "globals");
                     uint16_t bv = fn->func_builtins ? const_pyobj(fn->func_builtins, "builtins") : mp.imm_i64(0, cur_line);
@@ -3091,14 +3142,16 @@ bool MixedSsaCompiler::compile_frame(
                 if (obj.known_const && PyModule_Check(obj.known_const)) {
                     PyObject* md = PyModule_GetDict(obj.known_const);
                     if (md && PyDict_CheckExact(md)) {
-                        PyObject* mv = PyDict_GetItemWithError(md, anm);
-                        PyErr_Clear();
-                        if (mv) {
-                            unit.watched_dicts.push_back(md);
-                            if (!stk.push_back(load_const_val(mv))) return false;
+                        PyObject* mv = nullptr;
+                        if (WatcherGraph::instance().watched_dict_lookup(md, anm, mv) && mv) {
+                            unit.watched_dict_keys.push_back({md, anm, mv});
+                            const BVal cv = load_const_val(mv);
+                            Py_DECREF(mv);
+                            if (!stk.push_back(cv)) return false;
                             if ((a & 1) && !stk.push_back(BVal::make_null())) return false;
                             break;
                         }
+                        Py_XDECREF(mv);
                     }
                 }
                 if (a & 1) {
@@ -3945,8 +3998,14 @@ inline bool is_pure_compute_bytecode(PyFunctionObject* fn, PyCodeObject* co, int
                                  !std::strcmp(gn, "enumerate") || !std::strcmp(gn, "sin") || !std::strcmp(gn, "cos") ||
                                  !std::strcmp(gn, "sqrt") || !std::strcmp(gn, "exp") || !std::strcmp(gn, "log") ||
                                  !std::strcmp(gn, "fabs") || !std::strcmp(gn, "pow") || !std::strcmp(gn, "hypot") || !std::strcmp(gn, "atan2"));
-            if (!pure_b && fn && fn->func_globals) {
-                PyObject* g = PyDict_GetItemWithError(fn->func_globals, last_global); PyErr_Clear();
+            if (!pure_b && fn && fn->func_globals && PyDict_CheckExact(fn->func_globals)) {
+                PyObject* g = nullptr;
+                Py_BEGIN_CRITICAL_SECTION(fn->func_globals);
+                if (PyDict_GetItemRef(fn->func_globals, last_global, &g) < 0) {
+                    PyErr_Clear();
+                    g = nullptr;
+                }
+                Py_END_CRITICAL_SECTION();
                 int ar = 0;
                 if (g && identify_libm(g, ar) != LibmId::None) pure_b = true;
                 else if (g && PyFunction_Check(g) && g != reinterpret_cast<PyObject*>(fn)) {
@@ -3954,6 +4013,7 @@ inline bool is_pure_compute_bytecode(PyFunctionObject* fn, PyCodeObject* co, int
                     auto* gco = reinterpret_cast<PyCodeObject*>(gfn->func_code);
                     if (Py_SIZE(gco) <= 180 && is_pure_compute_bytecode(gfn, gco, depth + 1)) pure_b = true;
                 }
+                Py_XDECREF(g);
             }
             last_global = nullptr;
             if (!pure_b) { ok = false; return false; }
@@ -3973,14 +4033,18 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
     using namespace v16::substrate;
 
     auto unit = std::make_shared<CompiledPyUnit>();
-    static std::atomic<uint32_t> g_next_id{1};
-    unit->code_id = g_next_id.fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<uint64_t> g_next_id{1};
+    unit->unit_uid = g_next_id.fetch_add(1u, std::memory_order_relaxed);
+    unit->code_id = static_cast<uint32_t>(unit->unit_uid);
+    register_unit_pending_calls(unit->unit_uid);
     if (code_obj->co_qualname && PyUnicode_Check(code_obj->co_qualname))
         if (const char* q = PyUnicode_AsUTF8(code_obj->co_qualname)) unit->qualname = q;
     unit->expected_nargs = int(nargs);
     unit->target_arch = target_arch;
     unit->compile_watcher_epoch = current_watcher_epoch;
+    unit->code_obj = reinterpret_cast<PyObject*>(code_obj);
     unit->compiled_globals = func_obj ? func_obj->func_globals : nullptr;
+    unit->compiled_builtins = func_obj ? func_obj->func_builtins : nullptr;
     unit->param_types.fill(ValType::PyObj);
 
     const bool inspect_mode = !materialize_exec;
@@ -4771,7 +4835,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                 wca[size_t(nargs)] = wmp.imm_i64(900, wl);
                 wca[size_t(nargs + 1)] = w_bail;
                 uint16_t w_ret = wmp.new_vreg(false);
-                wmp.emit_call_bundle(2, CallConv::NativeC, RetKind::I64, w_ret, kInvalidVReg,
+                wmp.emit_call_bundle(1, CallConv::NativeC, RetKind::I64, w_ret, kInvalidVReg,
                                      std::span<const uint16_t>{wca.data(), size_t(nargs + 2)}, wl);
                 wmp.emit({.op = MachOp::RetI64, .lhs = w_ret, .py_line = wl});
                 wmp.mark(w_ebail, wl);

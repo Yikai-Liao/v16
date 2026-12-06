@@ -244,8 +244,15 @@ inline bool try_compile_unboxed_recursion(
                 break;
             }
             case LOAD_GLOBAL: {
-                PyObject* g = PyDict_GetItemWithError(fn->func_globals, PyTuple_GET_ITEM(co->co_names, a >> 1));
-                if (g != reinterpret_cast<PyObject*>(fn)) return false;
+                PyObject* nm = PyTuple_GET_ITEM(co->co_names, a >> 1);
+                PyObject* g = nullptr;
+                const bool w_ok =
+                    WatcherGraph::instance().watched_dict_lookup(fn->func_globals, nm, g);
+                const bool match = w_ok && (g == reinterpret_cast<PyObject*>(fn));
+                Py_XDECREF(g);
+                if (!match) return false;
+                unit.watched_dict_keys.push_back(
+                    {fn->func_globals, nm, reinterpret_cast<PyObject*>(fn)});
                 if (!push_val(imp.imm_i64(0, ln), ln, true)) return false;
                 if ((a & 1) && !push_val(imp.imm_i64(0, ln), ln, true)) return false;
                 break;
@@ -320,7 +327,7 @@ inline bool try_compile_unboxed_recursion(
     call_a[size_t(nargs)] = err_ptr;
 
     uint16_t res_v = omp.new_vreg(is_f64);
-    omp.emit_call_bundle(2, CallConv::NativeC, is_f64 ? RetKind::F64 : RetKind::I64,
+    omp.emit_call_bundle(1, CallConv::NativeC, is_f64 ? RetKind::F64 : RetKind::I64,
                          res_v, kInvalidVReg, std::span<const uint16_t>{call_a.data(), size_t(nargs + 1)}, fln);
     uint16_t err_v = omp.ld_i64(err_ptr, 0, fln);
     omp.emit({.op = MachOp::BranchNonZero, .lhs = err_v, .target_label = bail_inner, .py_line = fln});

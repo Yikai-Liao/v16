@@ -81,6 +81,8 @@ jobs:
           ./build/test_substrate
           uv run --no-sync python tests/test_v16.py
           uv run --no-sync python tests/test_wheel_compat.py
+          uv run --no-sync python tests/test_external_span_oracle.py
+          uv run --no-sync python tests/test_315t_reclaim_stress.py
           uv run --no-sync python bench/python/worker.py
 
   ci-ok:

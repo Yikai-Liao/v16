@@ -29,6 +29,10 @@ from typing import Any
 
 import v16
 from ._v16 import (
+    _probe_arrow_stream,
+    _probe_entry_stub_page,
+    _probe_external_span,
+    _span_nursery_depth,
     compile_dry_run as _compile_dry_run,
     compiled_units,
     enable_crash_diagnostics,
@@ -50,7 +54,44 @@ __all__ = [
     "top_bailouts",
     "enable_crash_diagnostics",
     "memory_report",
+    "probe_external_span",
+    "probe_arrow_stream",
+    "span_nursery_depth",
+    "probe_entry_stub_page",
 ]
+
+
+def probe_external_span(
+    obj: Any, *, req_flags: int = 0, struct_field_idx: int = -1
+) -> dict[str, Any]:
+    """Acquire and decode one ExternalSpan (PEP 3118 / Arrow PyCapsule) inside a nursery scope."""
+    return _probe_external_span(obj, req_flags=req_flags, struct_field_idx=struct_field_idx)
+
+
+def probe_arrow_stream(
+    obj: Any,
+    *,
+    req_flags: int = 0,
+    struct_field_idx: int = -1,
+    raise_on_batch: int = -1,
+) -> dict[str, Any]:
+    """Iterate an Arrow C Stream inside a SpanScopeGuard (optionally raising mid-loop)."""
+    return _probe_arrow_stream(
+        obj,
+        req_flags=req_flags,
+        struct_field_idx=struct_field_idx,
+        raise_on_batch=raise_on_batch,
+    )
+
+
+def span_nursery_depth() -> int:
+    """Return active TlsSpanNursery ticket depth on the calling thread."""
+    return int(_span_nursery_depth())
+
+
+def probe_entry_stub_page(arch: str) -> bytes:
+    """Dry-emit EntryStubPage header and slot 0 machine code for 'arm64' or 'x86_64'."""
+    return bytes(_probe_entry_stub_page(arch))
 
 
 def dry_run(

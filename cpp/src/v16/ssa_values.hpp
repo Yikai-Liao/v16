@@ -27,17 +27,13 @@ inline SroaClassSchema inspect_sroa_class(PyTypeObject* tp) noexcept {
     if (!tp || !(tp->tp_flags & Py_TPFLAGS_HEAPTYPE) || tp->tp_itemsize != 0) return s;
     if (tp->tp_new != PyBaseObject_Type.tp_new || tp->tp_finalize != nullptr) return s;
     if (PyUnstable_Type_AssignVersionTag(tp) == 0) return s;
+    if (!WatcherGraph::instance().watch_before_read_type(tp)) return s;
 
     if (tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) {
         if (tp->tp_basicsize != 16) return s;
-        PyDictKeysObject* dk = reinterpret_cast<PyHeapTypeObject*>(tp)->ht_cached_keys;
-        if (!dk || !DK_IS_UNICODE(dk) || dk->dk_nentries < 1 || dk->dk_nentries > kMaxSroaFields) return s;
-        PyDictUnicodeEntry* e = DK_UNICODE_ENTRIES(dk);
-        for (Py_ssize_t i = 0; i < dk->dk_nentries; ++i) {
-            if (!e[i].me_key) return s;
-            s.names[size_t(i)] = e[i].me_key;
-        }
-        s.num_fields = int(dk->dk_nentries);
+        const int nk = v16::core::extract_inline_keys(tp, s.names.data(), kMaxSroaFields);
+        if (nk < 1) return s;
+        s.num_fields = nk;
         s.ok = true;
         return s;
     }

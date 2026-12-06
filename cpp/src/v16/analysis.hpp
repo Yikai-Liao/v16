@@ -6,6 +6,7 @@
 
 #include "py_runtime.hpp"
 #include "substrate/compile_arena.hpp"
+#include "v16/watcher_graph.hpp"
 
 #include <cstdio>
 
@@ -70,6 +71,10 @@ struct AttrLayout {
 };
 
 inline AttrLayout resolve_attr_offset(PyTypeObject* tp, PyObject* name) noexcept {
+    if (tp && (tp->tp_flags & Py_TPFLAGS_HEAPTYPE) &&
+        !WatcherGraph::instance().watch_before_read_type(tp)) {
+        return {};
+    }
     const auto p = rt::resolve_pic_attr_layout(tp, name);
     return {p.found, p.is_slot, p.can_store, p.slot_idx, p.offset};
 }
@@ -78,7 +83,7 @@ inline PyObject* peek_live_attr_value(PyObject* inst, const AttrLayout& lay) noe
     if (!inst || !lay.found) return nullptr;
     const char* base = reinterpret_cast<const char*>(inst);
     if (!lay.is_slot) {
-        const uint8_t valid = *reinterpret_cast<const uint8_t*>(base + Py_TYPE(inst)->tp_basicsize + offsetof(PyDictValues, valid));
+        const uint8_t valid = *reinterpret_cast<const uint8_t*>(base + Py_TYPE(inst)->tp_basicsize + abi::PYDICTV_VALID_OFF);
         if (!valid) return nullptr;
     }
     return *reinterpret_cast<PyObject* const*>(base + lay.offset);
@@ -108,6 +113,10 @@ struct AttrHint { ValType vt = ValType::PyObj; PyTypeObject* cls = nullptr; };
 inline AttrHint infer_class_attr_hint(PyTypeObject* tp, PyObject* attr_name) noexcept {
     if (!tp || !tp->tp_dict || !PyDict_Check(tp->tp_dict)) return {};
     if (PyUnstable_Type_AssignVersionTag(tp) == 0) return {};
+    if ((tp->tp_flags & Py_TPFLAGS_HEAPTYPE) &&
+        !WatcherGraph::instance().watch_before_read_type(tp)) {
+        return {};
+    }
     // 1. Check PEP 649 class annotations (e.g. `@dataclass` or typed class fields)
     // Only invoke `get_annotations_forwardref` if the type's dict actually declares annotations;
     // calling `annotationlib.get_annotations(tp)` unconditionally mutates `tp_version_tag`!
@@ -335,8 +344,15 @@ inline void scan_mutations(
                     !std::strcmp(gn, "enumerate") || !std::strcmp(gn, "isinstance"))
                     safe = true;
             }
-            PyObject* g = PyDict_GetItemWithError(fn->func_globals, nm);
-            PyErr_Clear();
+            PyObject* g = nullptr;
+            if (fn->func_globals && PyDict_CheckExact(fn->func_globals)) {
+                Py_BEGIN_CRITICAL_SECTION(fn->func_globals);
+                if (PyDict_GetItemRef(fn->func_globals, nm, &g) < 0) {
+                    PyErr_Clear();
+                    g = nullptr;
+                }
+                Py_END_CRITICAL_SECTION();
+            }
             int ar = 0;
             if (g && identify_libm(g, ar) != LibmId::None) safe = true;
             if (g == reinterpret_cast<PyObject*>(fn) && depth == 0) {
@@ -352,6 +368,7 @@ inline void scan_mutations(
                     if (out_has_external_call) *out_has_external_call = true;
                 }
             }
+            Py_XDECREF(g);
             if ((a & 1) && call_safe_sp < 64) call_safe_stk[call_safe_sp++] = safe ? 1u : 0u;
         } else if (b == PUSH_NULL) {
             if (call_safe_sp < 64) call_safe_stk[call_safe_sp++] = 0u;

@@ -118,19 +118,31 @@ struct alignas(64) MethPicSite {
 // and `MethPicSite` fast paths (zero `g_enabled` or epoch-array polling).
 struct alignas(64) HotUnitState {
     std::atomic<uint8_t> valid_flag{0};      // +0: 1 iff valid & active; 0 iff disabled or invalidated
-    uint8_t pad_[7]{};                       // +1..+7
-    uint64_t fast_calls_gil{0};              // +8: GIL-mode non-atomic counter (same cache line!)
+    uint8_t pad_[3]{};                       // +1..+3
+    int32_t expected_nargs{0};               // +4: read by EntryStub page header
+    uint64_t fast_calls_gil{0};              // +8: legacy GIL-mode counter (kept at +8 for ABI stability)
 #if defined(Py_GIL_DISABLED)
     // Isolate mutable 3.15t counters onto their own cache line so valid_flag stays read-mostly.
     alignas(64) std::atomic<uint64_t> fast_calls_ft{0};
     std::atomic<uint64_t> bailout_calls{0};
 #else
-    std::atomic<uint64_t> fast_calls_ft{0};  // +16: unused in GIL mode
+    std::atomic<uint64_t> fast_calls_ft{0};  // +16: flushed call count from per-thread call_cache[16]
     std::atomic<uint64_t> bailout_calls{0};  // +24: bailout call counter
 #endif
 };
 static_assert(offsetof(HotUnitState, valid_flag) == 0, "HotUnitState::valid_flag must be at +0");
+static_assert(offsetof(HotUnitState, expected_nargs) == 4, "HotUnitState::expected_nargs must be at +4");
 static_assert(offsetof(HotUnitState, fast_calls_gil) == 8, "HotUnitState::fast_calls_gil must be at +8");
+
+struct WatchedDictKey {
+    PyObject* dict = nullptr;         // Non-owning dict watched via PyDict_Watch
+    PyObject* interned_key = nullptr; // Interned PyUnicode* key (nullptr => whole-dict wildcard)
+    PyObject* expected_val = nullptr; // Raw identity pointer for no-op filter (never dereferenced)
+};
+
+[[nodiscard]] uint64_t read_unit_pending_calls(uint64_t unit_uid) noexcept;
+void register_unit_pending_calls(uint64_t unit_uid) noexcept;
+void erase_unit_pending_calls(uint64_t unit_uid) noexcept;
 
 struct InspectPayload {
     std::vector<FlatSsaInst> ssa_insts;
@@ -152,6 +164,7 @@ struct InspectPayload {
 
 struct CompiledPyUnit {
     HotUnitState hot{};
+    uint64_t unit_uid = 0;
     uint32_t code_id = 0;
     std::string qualname;
     int expected_nargs = 0;
@@ -166,7 +179,9 @@ struct CompiledPyUnit {
     uint32_t fast_ops = 0;
     uint32_t generic_fallback_ops = 0;
     uint64_t compile_watcher_epoch = 0;
+    PyObject* code_obj = nullptr;
     PyObject* compiled_globals = nullptr;
+    PyObject* compiled_builtins = nullptr;
     void* self_native_fn = nullptr;
     vectorcallfunc vectorcall_entry = nullptr;
     std::string error;
@@ -174,20 +189,23 @@ struct CompiledPyUnit {
     std::array<ValType, 16> param_types{};
     std::vector<v16::substrate::LoweredIntrinsicRecord> intrinsics;
 
-    // Single co-located W^X bundle: [VectorcallEntry (0), FastEntry/OuterGuard (1)(, InnerUnboxed (2))]
+    // Single co-located W^X bundle: [FastEntry/OuterGuard (0)(, InnerUnboxed (1))]
     v16::substrate::ExecutableCode exec_handle;
     std::vector<v16::substrate::ExecutableCode> vec_kernels;
     std::vector<std::unique_ptr<AttrPicSite>> attr_pics;
     std::vector<std::unique_ptr<MethPicSite>> meth_pics;
     std::vector<PyObject*> owned_py_refs;
     std::vector<PyObject*> watched_dicts;
+    std::vector<WatchedDictKey> watched_dict_keys;
+    std::vector<PyFunctionObject*> watched_funcs;
 
     // Null in Production; populated ONLY when inspect/dry_run diagnostics are requested.
     std::unique_ptr<InspectPayload> inspect_data;
 
     bool is_valid() const noexcept { return hot.valid_flag.load(std::memory_order_acquire) != 0; }
     uint64_t total_native_calls() const noexcept {
-        return hot.fast_calls_gil + hot.fast_calls_ft.load(std::memory_order_relaxed);
+        return hot.fast_calls_gil + hot.fast_calls_ft.load(std::memory_order_relaxed) +
+               read_unit_pending_calls(unit_uid);
     }
     uint64_t total_bailout_calls() const noexcept {
         return hot.bailout_calls.load(std::memory_order_relaxed);
@@ -219,6 +237,8 @@ struct CompiledPyUnit {
         meth_pics.clear();
         clear_py_refs();
         watched_dicts.clear();
+        watched_dict_keys.clear();
+        watched_funcs.clear();
         if (inspect_data) inspect_data->clear();
     }
 
@@ -232,7 +252,10 @@ struct CompiledPyUnit {
         }
     }
 
-    ~CompiledPyUnit() { clear_py_refs(); }
+    ~CompiledPyUnit() {
+        erase_unit_pending_calls(unit_uid);
+        clear_py_refs();
+    }
 };
 
 ParamHints extract_param_hints(PyFunctionObject* fn, PyCodeObject* co) noexcept;

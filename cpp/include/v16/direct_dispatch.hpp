@@ -34,10 +34,9 @@
 namespace v16 {
 
 /**
- * Emit `VectorcallEntry` into `arena` and materialize the entire co-located bundle
- * `[VectorcallEntry (0), FastEntry/OuterGuard (1)(, InnerUnboxed (2))]` in ONE
- * `ExecutableCode::materialize()` call (1 lock, 1 W^X toggle, 1 icache flush,
- * direct PC-relative `bl`/`call rel32` across entries).
+ * Materialize the co-located native bundle `[FastEntry/OuterGuard (0)(, InnerUnboxed (1))]`
+ * in ONE `ExecutableCode::materialize()` call (1 lock, 1 W^X toggle, 1 icache flush).
+ * Function entry dispatch is served by the immortal 64 KiB `EntryStubTable` (`64 B` slot).
  */
 [[nodiscard]] bool materialize_unit_bundle(
     v16::substrate::CompileArena& arena,

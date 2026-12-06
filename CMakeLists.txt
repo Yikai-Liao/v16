@@ -47,7 +47,7 @@ if(NOT _v16_skip_sys_hwy)
     if(NOT V16_HWY_TARGET)
         find_package(PkgConfig QUIET)
         if(PkgConfig_FOUND)
-            pkg_check_modules(PC_HWY QUIET IMPORTED_TARGET libhwy)
+            pkg_check_modules(PC_HWY QUIET IMPORTED_TARGET GLOBAL libhwy)
             if(TARGET PkgConfig::PC_HWY)
                 set(V16_HWY_TARGET PkgConfig::PC_HWY)
                 if(PC_HWY_INCLUDE_DIRS)
@@ -60,7 +60,7 @@ if(NOT _v16_skip_sys_hwy)
         find_path(HWY_INCLUDE_DIR NAMES hwy/highway.h)
         find_library(HWY_LIBRARY NAMES hwy)
         if(HWY_INCLUDE_DIR AND HWY_LIBRARY)
-            add_library(v16_hwy_sys UNKNOWN IMPORTED)
+            add_library(v16_hwy_sys UNKNOWN IMPORTED GLOBAL)
             set_target_properties(v16_hwy_sys PROPERTIES
                 IMPORTED_LOCATION "${HWY_LIBRARY}"
                 INTERFACE_INCLUDE_DIRECTORIES "${HWY_INCLUDE_DIR}"
@@ -92,6 +92,10 @@ if(NOT HWY_INCLUDE_DIR)
 endif()
 if(NOT V16_HWY_TARGET OR NOT HWY_INCLUDE_DIR OR NOT EXISTS "${HWY_INCLUDE_DIR}/hwy/highway.h")
     message(FATAL_ERROR "v16 unconditionally requires Google Highway (hwy/highway.h and libhwy not found)")
+endif()
+if(NOT TARGET hwy::hwy)
+    add_library(hwy::hwy INTERFACE IMPORTED GLOBAL)
+    target_link_libraries(hwy::hwy INTERFACE ${V16_HWY_TARGET})
 endif()
 
 # Portable ankerl::unordered_dense discovery (CMake package -> system prefix -> FetchContent)
@@ -184,6 +188,50 @@ if(EXISTS "${UNIPAR_DIR}/CMakeLists.txt" AND NOT TARGET unipar::unipar)
     unset(CMAKE_DISABLE_FIND_PACKAGE_hwy)
 endif()
 
+set(STRIA_DIR "")
+foreach(_stria_cand
+    "${CMAKE_CURRENT_SOURCE_DIR}/../stria"
+    "${V16_SIBLING_ROOT}/stria"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../stria"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/stria")
+    if(EXISTS "${_stria_cand}/cpp/CMakeLists.txt")
+        set(STRIA_DIR "${_stria_cand}")
+        break()
+    endif()
+endforeach()
+if(NOT STRIA_DIR AND NOT TARGET stria::stria)
+    include(FetchContent)
+    FetchContent_Declare(
+        stria_ext
+        GIT_REPOSITORY https://github.com/Yikai-Liao/stria.git
+        GIT_TAG        main
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_Populate(stria_ext)
+    set(STRIA_DIR "${stria_ext_SOURCE_DIR}")
+endif()
+if(EXISTS "${STRIA_DIR}/cpp/CMakeLists.txt" AND NOT TARGET stria::stria)
+    set(_v16_had_build_testing FALSE)
+    if(DEFINED BUILD_TESTING)
+        set(_v16_had_build_testing TRUE)
+        set(_v16_saved_build_testing "${BUILD_TESTING}")
+    endif()
+    set(BUILD_TESTING OFF)
+    set(CMAKE_DISABLE_FIND_PACKAGE_hwy TRUE)
+    set(STRIA_ENABLE_IPO OFF)
+    set(STRIA_WARNINGS_AS_ERRORS OFF)
+    set(STRIA_SANITIZE OFF)
+    add_subdirectory("${STRIA_DIR}/cpp" "${CMAKE_BINARY_DIR}/stria_build" EXCLUDE_FROM_ALL)
+    unset(CMAKE_DISABLE_FIND_PACKAGE_hwy)
+    if(_v16_had_build_testing)
+        set(BUILD_TESTING "${_v16_saved_build_testing}")
+    else()
+        unset(BUILD_TESTING)
+    endif()
+    unset(_v16_had_build_testing)
+    unset(_v16_saved_build_testing)
+endif()
+
 set(V16_SUBSTRATE_SOURCES
     cpp/src/substrate/arch_traits.cpp
     cpp/src/substrate/diag_ledger.cpp
@@ -256,7 +304,10 @@ if(V16_BUILD_PYEXT)
         ${_V16_SRC_DIR}/v16_module.cpp
     )
     foreach(_v16_tu
+        ${_V16_SRC_DIR}/cpython_core_island.cpp
         ${_V16_SRC_DIR}/runtime_stats.cpp
+        ${_V16_SRC_DIR}/entry_stub_table.cpp
+        ${_V16_SRC_DIR}/external_span.cpp
         ${_V16_SRC_DIR}/direct_dispatch.cpp
         ${_V16_SRC_DIR}/watcher_graph.cpp
         ${_V16_SRC_DIR}/jit_dispatch.cpp
@@ -270,6 +321,10 @@ if(V16_BUILD_PYEXT)
     target_include_directories(_v16 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cpp/include)
     target_include_directories(_v16 SYSTEM PRIVATE ${HWY_INCLUDE_DIR})
     target_link_libraries(_v16 PRIVATE v16_substrate unordered_dense::unordered_dense)
+    if(TARGET stria::stria)
+        message(STATUS "v16: Integrating stria target stria::stria from ${STRIA_DIR}")
+        target_link_libraries(_v16 PRIVATE stria::stria)
+    endif()
 
     Python_add_library(cwheel_probe MODULE WITH_SOABI cpp/tests/cwheel_probe.c)
     v16_apply_warnings(cwheel_probe)
@@ -305,4 +360,18 @@ if(V16_BUILD_PYEXT)
         COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
                 "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wheel_compat.py"
     )
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_external_span_oracle.py")
+        add_test(
+            NAME external_span_oracle_tests
+            COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
+                    "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_external_span_oracle.py"
+        )
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_315t_reclaim_stress.py")
+        add_test(
+            NAME reclaim_stress_tests
+            COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
+                    "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_315t_reclaim_stress.py"
+        )
+    endif()
 endif()
