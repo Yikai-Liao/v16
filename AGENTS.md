@@ -7,7 +7,7 @@ Build a compact, sound C++20 + Google Highway native JIT compiler for stock CPyt
 | Task | Read |
 |---|---|
 | Semantics, ABI, refcounts, watchers, or deoptimization | [Semantics](conformance/semantics.md) |
-| C++20 substrate (`v16_substrate`) or `pyjit` compiler changes | [Engine reference](docs/design/engine.md) and [`cpp/AGENTS.md`](cpp/AGENTS.md) |
+| C++20 substrate (`v16_substrate`) or `_v16` compiler changes | [Engine reference](docs/design/engine.md) and [`cpp/AGENTS.md`](cpp/AGENTS.md) |
 | Public Python API, CLI, or `v16.debug` | [Getting started](docs/guide/getting-started.md) |
 | Performance work or peer benchmarks | [Benchmarking protocol](docs/development/benchmarking.md) |
 | Mechanical boundaries, SPDX headers, or Core SLOC | [`policy.toml`](policy.toml) |
@@ -30,12 +30,12 @@ Keep raw benchmark outputs and build directories (`build/`, `target/`) outside G
 
 ## Engine design and discipline
 
-- **Respect the two-layer boundary.** `v16_substrate` (`cpp/include/substrate/`, `cpp/src/substrate/`) is language-neutral and must never include `<Python.h>`, `cpython/*`, or `pyjit/*` (`substrate-zero-python`). All CPython bytecode, object, and watcher logic stays in `cpp/src/pyjit/`.
+- **Respect the two-layer boundary.** `v16_substrate` (`cpp/include/substrate/`, `cpp/src/substrate/`) is language-neutral and must never include `<Python.h>`, `cpython/*`, or `v16/*` (`substrate-zero-python`). All CPython bytecode, object, and watcher logic stays in `cpp/src/v16/`.
 - **Single bytecode authority.** Decode CPython 3.15 bytecode exclusively through `rt::for_each_bytecode` (`EXTENDED_ARG`-exact) and honor `verify_cpython_ic_contract`.
 - **Dual-ISA parity and zero `nop`s.** Every `MachProgram` must pass `verify_mach_program` and `v16.compile_dry_run` identically on `arm64` and `x86_64` with strictly zero `nop` instructions.
 - **Unconditional Google Highway.** Never add an optional-Highway CMake toggle or scalar-only build mode; Highway is a mandatory core dependency.
 - **Generalize, do not special-case.** Judge changes by net handwritten Core Engine SLOC (`bun run --silent tools code origin/main --text`) against paired speedup. Never special-case benchmark function names, constants, or seeds.
-- **Zero silent deopt or refcount drift.** Every `pyjit` optimization touching `LOAD_FAST_BORROW`, `tp_version_tag`, PEP 649 annotations, SROA escape rollback, or `dct8::lexical_arena` frame lifetimes must preserve exact `sys.getrefcount` invariance and deopt safety under dynamic mutation.
+- **Zero silent deopt or refcount drift.** Every `_v16` optimization touching `LOAD_FAST_BORROW`, `tp_version_tag`, PEP 649 annotations, SROA escape rollback, or `dct8::lexical_arena` frame lifetimes must preserve exact `sys.getrefcount` invariance and deopt safety under dynamic mutation.
 
 ## Quality boundaries
 

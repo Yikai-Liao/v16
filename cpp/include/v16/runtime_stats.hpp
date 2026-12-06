@@ -21,7 +21,7 @@
 #include <atomic>
 #include <cstdint>
 
-namespace v16::pyjit {
+namespace v16 {
 
 struct ThreadStatsTotals {
     uint64_t native_calls = 0;
@@ -73,7 +73,7 @@ struct ActiveJitCallGuard {
     ActiveJitCallGuard& operator=(const ActiveJitCallGuard&) = delete;
 };
 
-} // namespace v16::pyjit
+} // namespace v16
 
 extern "C" {
 #if defined(Py_GIL_DISABLED)

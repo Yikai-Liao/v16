@@ -7,7 +7,7 @@ This document owns the finalized V16 v2 architecture, `v16_substrate` v2 boundar
 V16 is a **two-tier zero-framework speculative JIT** targeting stock CPython 3.15 and free-threaded CPython 3.15t (`--disable-gil`). Stock CPython's adaptive interpreter serves as Tier 0, and a single compiled tier (a single-arena 5-pass `MidSsa` pipeline with Bounded BBV, Loop Versioning, and L1-tile Google Highway dynamically narrowed `int64` SIMD) lowers directly to `Unified64` machine code patched onto `fn->vectorcall`, eliminating the steady-state `jit_trampoline`. V16 intentionally avoids a separate Baseline JIT, split Open/Closed/Runtime codegen modes, and mid-loop `_PyInterpreterFrame` OSR.
 
 1. **Mandatory, unconditional Google Highway with multi-target dynamic dispatch:** `v16_substrate` (`tile_kernels.cpp`, and Wave-1 `hwy_splice.cpp` prior to its Phase-2a retirement) and DCT8 depend unconditionally on Google Highway; no `no-Highway` build toggle or scalar-only fallback mode is permitted. Both `dct8/cpp/src/mark_sweep_simd.cpp` and `v16/cpp/src/substrate/tile_kernels.cpp` (and `stria/cpp/src/simd_kernels.cpp`) use Highway runtime multi-target dispatch (`HWY_EXPORT` / `HWY_DYNAMIC_DISPATCH`) and are NEVER compiled with `-march=native` / `-mcpu=native` (so AVX-512 build hosts never prune AVX2 targets, and portable manylinux/x86_64 binaries automatically execute **AVX2 (256-bit) / AVX-512 (512-bit)** instead of degrading to SSE2/SSE4). Even after Phase-2a retires `hwy_splice`, Highway remains mandatory as the single authority for `HostSimdWitness` (`HWY_DYNAMIC_DISPATCH`), single-pass in-register witness `tile_kernels.cpp`, and the `test_substrate` differential fuzz oracle. Public headers stay thin and free of `<hwy/...>` and `<Python.h>`.
-2. **Avoid header-only whenever possible — compile implementations in separate `.cpp` translation units:** Break up header-heavy `cpp/src/pyjit/*.hpp` (`py_runtime.hpp`, etc.) and `cpp/src/substrate/reg_alloc.hpp` into thin `.hpp` declarations paired with separately compiled `.cpp` translation units registered in `CMakeLists.txt` (`reg_alloc.cpp`, `watcher_graph.cpp`, `shape_registry.cpp`, `module_summary.cpp`, `mid_ssa.cpp`, `compile_driver.cpp`, `swar_runtime.cpp`, `py_runtime.cpp`, etc.) to maximize parallel and incremental build speed.
+2. **Avoid header-only whenever possible — compile implementations in separate `.cpp` translation units:** Break up header-heavy `cpp/src/v16/*.hpp` (`py_runtime.hpp`, etc.) and `cpp/src/substrate/reg_alloc.hpp` into thin `.hpp` declarations paired with separately compiled `.cpp` translation units registered in `CMakeLists.txt` (`reg_alloc.cpp`, `watcher_graph.cpp`, `shape_registry.cpp`, `module_summary.cpp`, `mid_ssa.cpp`, `compile_driver.cpp`, `swar_runtime.cpp`, `py_runtime.cpp`, etc.) to maximize parallel and incremental build speed.
 3. **100% stock CPython 3.15 / 3.15t wheel ABI compatibility and `0.0 ns` C-extension call overhead:** Zero global PEP 445 `PYMEM_DOMAIN_OBJ` hooks; never hijack static builtin types (`PyFloat`, `PyLong`, `PyTuple`, `PyList` keep native freelists and layouts); preserve exact `sys.getrefcount`, `pickle`/`copy`/`deepcopy`/`vars()`, `weakref`, cyclic GC, and `Py_MOD_GIL_NOT_USED`; run per-thread `dct8_heap_t` heaps so JIT code emits zero `dct8_foreign_call`, zero `safepoint_flag` polling, and zero cross-thread STW pauses.
 4. **Deep-module architecture and Single Authority:** Every module hides substantial complexity behind minimal, orthogonal, hard-to-misuse interfaces. Every layout, tag, ownership, and invalidation rule has one authoritative source, with mechanical drift checks (`static_assert`, `-Werror=switch`, or differential oracles) guarding any retained copy.
 5. **First-class x86_64 + ARM64 parity and single-threaded performance first:** x86_64 is a first-class architecture on equal footing with Apple Silicon ARM64 — including dedicated x86_64 register discipline (`R_TLS = rbx`), native x86_64 codegen idioms, Highway `HWY_DYNAMIC_DISPATCH` (AVX2/AVX-512), 2 MiB THP alignment, LA57 fallback, and TSO-aware atomics. Phases 1 and 2 focus strictly on deterministic single-threaded performance and zero-overhead CPython 3.15/3.15t execution (`parallel_loops=False` by default); Phase 3 adds an adaptive `parallel_loops` `unipar` offload policy for verified large pure loops. Across all phases, `v16_substrate` maintains zero `<Python.h>` coupling, symmetric `arm64`/`x86_64` emission with strictly zero `nop`s, and strict compliance with [`policy.toml`](../../policy.toml) architectural boundaries alongside net Core Engine SLOC tracking (`tools code`) rather than premature per-file `[[max_loc]]` caps.
@@ -21,14 +21,14 @@ flowchart LR
 
     subgraph V16["V16 v2 (Two-Tier Zero-Framework Speculative JIT)"]
         SUB["v16_substrate (Zero Python.h, Mandatory Highway, Table-Driven Vec*)"]
-        PYJIT["_v16 (Arena 5-Pass MidSsa, WatcherGraph, ShapeRegistry, SWAR Bridge)"]
+        V16EXT["_v16 (Arena 5-Pass MidSsa, WatcherGraph, ShapeRegistry, SWAR Bridge)"]
         PYAPI["python/v16 (8 Public Primitives + v16.debug)"]
-        SUB --> PYJIT --> PYAPI
+        SUB --> V16EXT --> PYAPI
     end
 
     L0 --> SUB
-    L1 --> PYJIT
-    CPY["Stock CPython 3.15 / 3.15t (Zero PEP 445 Hook)"] <--> PYJIT
+    L1 --> V16EXT
+    CPY["Stock CPython 3.15 / 3.15t (Zero PEP 445 Hook)"] <--> V16EXT
 ```
 
 ## 2. Layer 1: `v16_substrate` v2 Boundaries
@@ -60,9 +60,9 @@ flowchart LR
 
 ## 3. Layer 2: `_v16` Modular Compiler Seams
 
-To eliminate the 4,662-line monolithic `flat_ssa.cpp` and header-heavy `py_runtime.hpp`, `_v16` is decomposed into thin declaration headers under `cpp/include/pyjit/` paired with separately compiled `.cpp` translation units under `cpp/src/pyjit/` in `CMakeLists.txt`.
+To eliminate the 4,662-line monolithic `flat_ssa.cpp` and header-heavy `py_runtime.hpp`, `_v16` is decomposed into thin declaration headers under `cpp/include/v16/` paired with separately compiled `.cpp` translation units under `cpp/src/v16/` in `CMakeLists.txt`.
 
-| Header (`cpp/include/pyjit/`) | Compiled TU(s) (`cpp/src/pyjit/`) | Responsibility and core interface | Single authority and invariant |
+| Header (`cpp/include/v16/`) | Compiled TU(s) (`cpp/src/v16/`) | Responsibility and core interface | Single authority and invariant |
 |---|---|---|---|
 | `abi_layout.hpp` | Header-only constants + `static_assert`s | Centralizes all CPython 3.15 / 3.15t struct offsets and SWAR 2-bit tag constants (`SwarTag::{Empty=0, Int64=1, Float64=2, PyObj=3}`) | Sole CPython layout authority in `_v16`; compile-time `static_assert(offsetof(...))` checked in both GIL and 3.15t builds |
 | `shape_registry.hpp` | `shape_registry.cpp` | Maintains `PyTypeObject* <-> ShapeDescriptor`, eager `< 1 us` `__init__` bytecode scan at class creation (`PyType_Watch` / before escape, absorbing `ClassInitSummary`), and Prefix-Capability slot alignment | Lock-free reads of immutable `ShapeDescriptor*`; returns `nullptr` when eligibility fails |
@@ -175,10 +175,10 @@ Each Python thread lazily creates a private `dct8_heap_t` backed by DCT8 1.0's u
 
 | Retained copy | Single authority | Reason retained | Mechanical drift check |
 |---|---|---|---|
-| CPython 3.15/3.15t and SWAR offsets in `cpp/include/pyjit/abi_layout.hpp` | Installed CPython 3.15+ headers (`object.h`, `pycore_*.h`, `pystate.h`) | Emit immediate offsets in JIT codegen without pulling `Py_BUILD_CORE` into every TU | Compile-time `static_assert(offsetof(...))` in `abi_layout.hpp` (GIL and 3.15t) + runtime probes in `tests/test_wheel_compat.py` |
+| CPython 3.15/3.15t and SWAR offsets in `cpp/include/v16/abi_layout.hpp` | Installed CPython 3.15+ headers (`object.h`, `pycore_*.h`, `pystate.h`) | Emit immediate offsets in JIT codegen without pulling `Py_BUILD_CORE` into every TU | Compile-time `static_assert(offsetof(...))` in `abi_layout.hpp` (GIL and 3.15t) + runtime probes in `tests/test_wheel_compat.py` |
 | ISA instruction encoders in `emit_arm64.cpp` / `emit_x86_64.cpp` (and Phase-2a `emit_vec_arm64.cpp` / `emit_vec_x86_64.cpp`) | `cpp/include/substrate/mach_ir.hpp` + `arch_traits.hpp` | Distinct physical encodings for ARM64 and x86_64 | `-Werror=switch`, cross-ISA `v16.verify()` dry-run validation, zero-`nop` gate, and `test_substrate` differential fuzz oracle against live Highway `tile_kernels` |
 | `cpp/include/substrate/hwy_stencils_gen.hpp` (Wave-1 interim; retired in Phase 2a) | [`tools/extract_hwy_stencils.py`](../../tools/extract_hwy_stencils.py) + Google Highway | Wave-1 copy-and-patch vector splicing prior to Phase-2a table-driven in-`MachProgram` `Vec*` | Differential oracle in `test_substrate` against live Highway `tile_kernels` until retired in Phase 2a |
-| `dct8_thread_hot` field offsets | `<dct8/jit_abi.h>` (zero copy: `_v16` uses `offsetof(...)` directly) | — | Bidirectional `static_assert` in `dct8/cpp/src/jit_abi.cpp` and `v16/cpp/include/pyjit/abi_layout.hpp` |
+| `dct8_thread_hot` field offsets | `<dct8/jit_abi.h>` (zero copy: `_v16` uses `offsetof(...)` directly) | — | Bidirectional `static_assert` in `dct8/cpp/src/jit_abi.cpp` and `v16/cpp/include/v16/abi_layout.hpp` |
 
 ## 9. PR-Scoped Three-Phase Delivery Plan
 

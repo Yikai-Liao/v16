@@ -11,13 +11,13 @@
 #include <utility>
 #include <vector>
 
-#include "pyjit/abi_layout.hpp"
-#include "pyjit/direct_dispatch.hpp"
-#include "pyjit/flat_ssa.hpp"
-#include "pyjit/runtime_stats.hpp"
 #include "substrate/diag_ledger.hpp"
+#include "v16/abi_layout.hpp"
+#include "v16/direct_dispatch.hpp"
+#include "v16/flat_ssa.hpp"
+#include "v16/runtime_stats.hpp"
 
-namespace v16::pyjit {
+namespace v16 {
 
 namespace {
 
@@ -602,4 +602,4 @@ bool query_direct_jit_callee(
     return WatcherGraph::instance().query_direct_callee(fn, total_args, out_entry, out_unit, out_state);
 }
 
-} // namespace v16::pyjit
+} // namespace v16

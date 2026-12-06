@@ -5,24 +5,24 @@
 #include <exception>
 #include <string>
 
-#include "pyjit/abi_layout.hpp"
-#include "pyjit/flat_ssa.hpp"
-#include "pyjit/watcher_graph.hpp"
 #include "substrate/diag_ledger.hpp"
 #include "substrate/executable_pool.hpp"
 #include "substrate/parallel_exec.hpp"
 #include "substrate/simd_witness.hpp"
+#include "v16/abi_layout.hpp"
+#include "v16/flat_ssa.hpp"
+#include "v16/watcher_graph.hpp"
 
 namespace {
 
-using v16::pyjit::AllocatorMode;
-using v16::pyjit::CompiledPyUnit;
-using v16::pyjit::EnableConfig;
-using v16::pyjit::InspectSnapshot;
-using v16::pyjit::InstrumentOptions;
-using v16::pyjit::RuntimeStatsSnapshot;
-using v16::pyjit::VerifyToken;
-using v16::pyjit::WatcherGraph;
+using v16::AllocatorMode;
+using v16::CompiledPyUnit;
+using v16::EnableConfig;
+using v16::InspectSnapshot;
+using v16::InstrumentOptions;
+using v16::RuntimeStatsSnapshot;
+using v16::VerifyToken;
+using v16::WatcherGraph;
 using v16::substrate::TargetArch;
 
 bool g_ic_verified = false;
@@ -392,7 +392,7 @@ PyObject* py_stats(PyObject*, PyObject* args, PyObject* kwargs) {
         dset(d, "compile_fuel", PyLong_FromLongLong(st.compile_fuel));
         dset(d, "max_code_bytes", PyLong_FromLongLong(st.max_code_bytes));
         dset(d, "total_code_bytes", PyLong_FromSize_t(st.total_code_bytes));
-        dset(d, "allocator_mode", PyUnicode_FromString(v16::pyjit::allocator_mode_name(st.allocator_mode)));
+        dset(d, "allocator_mode", PyUnicode_FromString(v16::allocator_mode_name(st.allocator_mode)));
         dset(d, "native_calls", PyLong_FromUnsignedLongLong(st.native_calls));
         dset(d, "bailouts", PyLong_FromUnsignedLongLong(st.bailouts));
         dset(d, "watcher_invalidations", PyLong_FromUnsignedLongLong(st.watcher_invalidations));
@@ -458,7 +458,7 @@ PyObject* py_set_allocator_mode(PyObject*, PyObject* arg) {
     }
     const char* s = PyUnicode_AsUTF8(arg);
     AllocatorMode mode = AllocatorMode::Auto;
-    if (!v16::pyjit::parse_allocator_mode(s, mode)) {
+    if (!v16::parse_allocator_mode(s, mode)) {
         PyErr_SetString(PyExc_ValueError, "allocator mode must be 'auto', 'stock', or 'manual'");
         return nullptr;
     }
@@ -496,7 +496,7 @@ PyObject* py_memory_report(PyObject*, PyObject*) {
         const RuntimeStatsSnapshot st = WatcherGraph::instance().stats(false);
         PyObject* d = PyDict_New();
         if (!d) return nullptr;
-        dset(d, "allocator_mode", PyUnicode_FromString(v16::pyjit::allocator_mode_name(st.allocator_mode)));
+        dset(d, "allocator_mode", PyUnicode_FromString(v16::allocator_mode_name(st.allocator_mode)));
         dset(d, "local_gc", PyUnicode_FromString(active_local_gc_label()));
         dset(d, "total_code_bytes", PyLong_FromSize_t(st.total_code_bytes));
         dset(d, "max_code_bytes", PyLong_FromLongLong(st.max_code_bytes));
@@ -519,7 +519,7 @@ PyObject* py_memory_report(PyObject*, PyObject*) {
 }
 
 PyObject* py_abi_layout(PyObject*, PyObject*) {
-    namespace abi = v16::pyjit::abi;
+    namespace abi = v16::abi;
     PyObject* d = PyDict_New();
     if (!d) return nullptr;
     dset(d, "free_threaded", PyBool_FromLong(abi::IS_FREE_THREADED ? 1 : 0));
@@ -583,7 +583,7 @@ static struct PyModuleDef kMod = {
 } // namespace
 
 PyMODINIT_FUNC PyInit__v16(void) {
-    g_ic_verified = v16::pyjit::verify_cpython_ic_contract(g_ic_detail);
+    g_ic_verified = v16::verify_cpython_ic_contract(g_ic_detail);
     if (!g_ic_verified) {
         if (const char* strict = std::getenv("V16_STRICT_ABI"); strict && strict[0] && strict[0] != '0') {
             PyErr_Format(PyExc_RuntimeError, "V16 CPython 3.15 IC contract drift detected: %s", g_ic_detail.c_str());

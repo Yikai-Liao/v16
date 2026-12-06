@@ -24,12 +24,9 @@ uv_lock = true
 
 [code]
 core = [
-  "cpp/include/substrate/**/*.hpp",
-  "cpp/src/substrate/**/*.cpp",
-  "cpp/src/substrate/**/*.hpp",
-  "cpp/include/pyjit/**/*.hpp",
-  "cpp/src/pyjit/**/*.cpp",
-  "cpp/src/pyjit/**/*.hpp",
+  "cpp/include/**/*.hpp",
+  "cpp/src/**/*.cpp",
+  "cpp/src/**/*.hpp",
 ]
 exclude = [
   "cpp/include/substrate/hwy_stencils_gen.hpp",
@@ -37,16 +34,13 @@ exclude = [
 
 [code.subsystems]
 substrate = ["cpp/include/substrate/**/*.hpp", "cpp/src/substrate/**/*"]
-pyjit = ["cpp/include/pyjit/**/*.hpp", "cpp/src/pyjit/**/*"]
+v16 = ["cpp/include/v16/**/*.hpp", "cpp/src/v16/**/*"]
 
 [code.languages.cpp]
 core = [
-  "cpp/include/substrate/**/*.hpp",
-  "cpp/src/substrate/**/*.cpp",
-  "cpp/src/substrate/**/*.hpp",
-  "cpp/include/pyjit/**/*.hpp",
-  "cpp/src/pyjit/**/*.cpp",
-  "cpp/src/pyjit/**/*.hpp",
+  "cpp/include/**/*.hpp",
+  "cpp/src/**/*.cpp",
+  "cpp/src/**/*.hpp",
 ]
 exclude = [
   "cpp/include/substrate/hwy_stencils_gen.hpp",
@@ -54,7 +48,7 @@ exclude = [
 
 [code.languages.cpp.subsystems]
 substrate = ["cpp/include/substrate/**/*.hpp", "cpp/src/substrate/**/*"]
-pyjit = ["cpp/include/pyjit/**/*.hpp", "cpp/src/pyjit/**/*"]
+v16 = ["cpp/include/v16/**/*.hpp", "cpp/src/v16/**/*"]
 
 [[boundaries]]
 name = "substrate-zero-python"
@@ -63,8 +57,8 @@ files = [
   "cpp/src/substrate/**/*.cpp",
   "cpp/src/substrate/**/*.hpp",
 ]
-forbid_imports = ["^Python\\.h$", "^cpython/", "^pyjit/"]
-reason = "v16_substrate is a language-neutral 64-bit native IR, Highway SIMD, DCT8 arena, and unipar runtime layer; it must never include CPython headers or pyjit internals."
+forbid_imports = ["^Python\\.h$", "^cpython/", "^v16/"]
+reason = "v16_substrate is a language-neutral 64-bit native IR, Highway SIMD, DCT8 arena, and unipar runtime layer; it must never include CPython headers or v16 internals."
 
 [[boundaries]]
 name = "portable-uv-and-nanobind"

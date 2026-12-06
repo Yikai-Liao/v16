@@ -20,9 +20,9 @@
 
 #include <ankerl/unordered_dense.h>
 
-#include "pyjit/watcher_graph.hpp"
+#include "v16/watcher_graph.hpp"
 
-namespace v16::pyjit::detail {
+namespace v16::detail {
 
 [[nodiscard]] uint32_t& tls_compile_depth() noexcept;
 
@@ -156,4 +156,4 @@ struct WatcherGraphImpl {
 
 [[nodiscard]] WatcherGraphImpl* watcher_graph_impl_ptr() noexcept;
 
-} // namespace v16::pyjit::detail
+} // namespace v16::detail

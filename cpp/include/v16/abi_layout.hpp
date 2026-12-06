@@ -31,7 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace v16::pyjit::abi {
+namespace v16::abi {
 
 static_assert(PY_VERSION_HEX >= 0x030F0000, "V16 requires CPython 3.15+");
 static_assert(sizeof(void*) == 8, "V16 targets 64-bit platforms only");
@@ -170,4 +170,4 @@ static_assert(offsetof(SwarHeader, dv_valid) == PYDICTV_VALID_OFF, "SwarHeader::
 static_assert(SWAR_HEADER_OFFSET + static_cast<int32_t>(sizeof(SwarHeader)) == SWAR_SLOT_TAGS_OFFSET);
 static_assert(SWAR_SLOT_TAGS_OFFSET + static_cast<int32_t>(sizeof(uint64_t)) == SWAR_RAW_SLOTS_OFFSET);
 
-} // namespace v16::pyjit::abi
+} // namespace v16::abi

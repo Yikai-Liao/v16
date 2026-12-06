@@ -8,7 +8,7 @@ Every fact has one owner. Other pages link to the owner instead of restating num
 |---|---|
 | Install and run V16 | [Getting started](guide/getting-started.md) |
 | Check ABI, refcount, watcher, or deopt guarantees | [Runtime and compiler semantics](../conformance/semantics.md) |
-| Change the current 0.x C++20 substrate or `pyjit` compiler | [Engine reference](design/engine.md) and [`cpp/AGENTS.md`](../cpp/AGENTS.md) |
+| Change the current 0.x C++20 substrate or `_v16` compiler | [Engine reference](design/engine.md) and [`cpp/AGENTS.md`](../cpp/AGENTS.md) |
 | Review the finalized V16 v2 architecture, CPython 3.15/3.15t SWAR ABI bridge, and Phase 1–3 plan | [Architecture v2](design/architecture-v2.md) |
 | Run paired commits or peer benchmarks | [Benchmarking protocol](development/benchmarking.md) |
 | Contribute or open a PR | [Contributing](../CONTRIBUTING.md) and [review rubric](../.agentic-review.md) |

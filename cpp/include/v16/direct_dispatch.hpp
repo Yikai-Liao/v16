@@ -28,10 +28,10 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "pyjit/flat_ssa.hpp"
 #include "substrate/compile_arena.hpp"
+#include "v16/flat_ssa.hpp"
 
-namespace v16::pyjit {
+namespace v16 {
 
 /**
  * Emit `VectorcallEntry` into `arena` and materialize the entire co-located bundle
@@ -64,7 +64,7 @@ void store_fn_vectorcall(PyFunctionObject* fn, vectorcallfunc vc, uint32_t func_
     PyFunctionObject* fn, PyCodeObject* co, PyObject* const* args,
     Py_ssize_t nargs, PyObject* kwnames, PyObject* buf[16], Py_ssize_t& out_n) noexcept;
 
-} // namespace v16::pyjit
+} // namespace v16
 
 extern "C" {
 PyObject* v16_warmup_trampoline(PyObject* callable, PyObject* const* args, size_t nargsf, PyObject* kwnames);

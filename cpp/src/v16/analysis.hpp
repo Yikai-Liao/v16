@@ -9,7 +9,7 @@
 
 #include <cstdio>
 
-namespace v16::pyjit {
+namespace v16 {
 
 inline ParamHints extract_param_hints(PyFunctionObject* fn, PyCodeObject* co) noexcept {
     ParamHints out{};
@@ -432,4 +432,4 @@ inline std::string fmt_ssa(size_t idx, const FlatSsaInst& s) {
 }
 
 } // namespace detail
-} // namespace v16::pyjit
+} // namespace v16

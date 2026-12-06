@@ -1,6 +1,6 @@
 #define PY_SSIZE_T_CLEAN
 
-#include "pyjit/runtime_stats.hpp"
+#include "v16/runtime_stats.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -8,9 +8,9 @@
 
 #include <ankerl/unordered_dense.h>
 
-#include "pyjit/flat_ssa.hpp"
+#include "v16/flat_ssa.hpp"
 
-namespace v16::pyjit {
+namespace v16 {
 
 namespace {
 
@@ -128,24 +128,24 @@ ActiveJitCallGuard::~ActiveJitCallGuard() noexcept {
 #endif
 }
 
-} // namespace v16::pyjit
+} // namespace v16
 
 extern "C" {
 #if defined(Py_GIL_DISABLED)
 int64_t v16_rt_ft_enter() noexcept {
-    auto& s = v16::pyjit::tls_stats_shard();
+    auto& s = v16::tls_stats_shard();
     if (s.ft_jit_depth++ == 0) {
         s.active_epoch.store(
-            v16::pyjit::g_qsbr_epoch.load(std::memory_order_seq_cst),
+            v16::g_qsbr_epoch.load(std::memory_order_seq_cst),
             std::memory_order_seq_cst);
     }
     return 0;
 }
 
 int64_t v16_rt_ft_leave_ok(void* unit_raw) noexcept {
-    auto& s = v16::pyjit::tls_stats_shard();
-    v16::pyjit::record_tls_native_call();
-    if (auto* u = static_cast<v16::pyjit::CompiledPyUnit*>(unit_raw)) {
+    auto& s = v16::tls_stats_shard();
+    v16::record_tls_native_call();
+    if (auto* u = static_cast<v16::CompiledPyUnit*>(unit_raw)) {
         u->hot.fast_calls_ft.fetch_add(1, std::memory_order_relaxed);
     }
     if (s.ft_jit_depth > 0 && --s.ft_jit_depth == 0) {
@@ -155,7 +155,7 @@ int64_t v16_rt_ft_leave_ok(void* unit_raw) noexcept {
 }
 
 int64_t v16_rt_ft_leave_only() noexcept {
-    auto& s = v16::pyjit::tls_stats_shard();
+    auto& s = v16::tls_stats_shard();
     if (s.ft_jit_depth > 0 && --s.ft_jit_depth == 0) {
         s.active_epoch.store(0, std::memory_order_release);
     }

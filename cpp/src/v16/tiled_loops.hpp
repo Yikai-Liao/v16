@@ -12,9 +12,9 @@
 // ============================================================================
 
 #include "analysis.hpp"
-#include "pyjit/direct_dispatch.hpp"
+#include "v16/direct_dispatch.hpp"
 
-namespace v16::pyjit::detail {
+namespace v16::detail {
 
 using namespace v16::substrate;
 
@@ -382,4 +382,4 @@ inline bool try_compile_tiled_loop(CompileArena& arena, PyFunctionObject* fn, Py
     return true;
 }
 
-} // namespace v16::pyjit::detail
+} // namespace v16::detail

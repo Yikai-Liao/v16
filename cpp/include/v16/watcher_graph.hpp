@@ -35,10 +35,10 @@
 #include <string>
 #include <vector>
 
-#include "pyjit/flat_ssa.hpp"
 #include "substrate/arch_traits.hpp"
+#include "v16/flat_ssa.hpp"
 
-namespace v16::pyjit {
+namespace v16 {
 
 enum class AllocatorMode : uint8_t {
     Auto = 0,
@@ -167,4 +167,4 @@ private:
     detail::WatcherGraphImpl* impl_;
 };
 
-} // namespace v16::pyjit
+} // namespace v16

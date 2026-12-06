@@ -6,7 +6,7 @@
 
 #include "unboxed_recursion.hpp"
 
-namespace v16::pyjit::detail {
+namespace v16::detail {
 
 inline constexpr int kMaxSroaFields = 16;
 
@@ -176,4 +176,4 @@ inline void* libm_fn_ptr(LibmId id) noexcept {
     }
 }
 
-} // namespace v16::pyjit::detail
+} // namespace v16::detail

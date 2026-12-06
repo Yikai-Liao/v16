@@ -1,6 +1,6 @@
 #define PY_SSIZE_T_CLEAN
 
-#include "pyjit/direct_dispatch.hpp"
+#include "v16/direct_dispatch.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -11,13 +11,13 @@
 #include <span>
 #include <string_view>
 
-#include "pyjit/flat_ssa.hpp"
-#include "pyjit/runtime_stats.hpp"
 #include "substrate/compile_arena.hpp"
 #include "substrate/executable_pool.hpp"
 #include "substrate/mach_ir.hpp"
+#include "v16/flat_ssa.hpp"
+#include "v16/runtime_stats.hpp"
 
-namespace v16::pyjit {
+namespace v16 {
 
 void store_fn_vectorcall(PyFunctionObject* fn, vectorcallfunc vc, uint32_t func_ver) noexcept {
     if (!fn || !vc) return;
@@ -270,4 +270,4 @@ bool materialize_unit_bundle(
     return unit.vectorcall_entry != nullptr && unit.self_native_fn != nullptr;
 }
 
-} // namespace v16::pyjit
+} // namespace v16

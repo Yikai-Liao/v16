@@ -6,7 +6,7 @@
 
 #include "ssa_values.hpp"
 
-namespace v16::pyjit::detail {
+namespace v16::detail {
 
 struct ClsAttrKey {
     PyTypeObject* tp = nullptr;
@@ -647,4 +647,4 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
     return out_h;
 }
 
-} // namespace v16::pyjit::detail
+} // namespace v16::detail
