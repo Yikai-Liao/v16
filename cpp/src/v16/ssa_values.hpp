@@ -30,7 +30,7 @@ inline SroaClassSchema inspect_sroa_class(PyTypeObject* tp) noexcept {
     if (!WatcherGraph::instance().watch_before_read_type(tp)) return s;
 
     if (tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) {
-        if (tp->tp_basicsize != 16) return s;
+        if (tp->tp_basicsize != abi::PYOBJECT_SIZE) return s;
         const int nk = v16::core::extract_inline_keys(tp, s.names.data(), kMaxSroaFields);
         if (nk < 1) return s;
         s.num_fields = nk;
@@ -45,7 +45,7 @@ inline SroaClassSchema inspect_sroa_class(PyTypeObject* tp) noexcept {
     while (PyDict_Next(tp->tp_dict, &pos, &key, &val)) {
         if (Py_TYPE(val) == &PyMemberDescr_Type) {
             auto* md = reinterpret_cast<PyMemberDescrObject*>(val);
-            int idx = int((md->d_member->offset - 16) / 8);
+            int idx = int((md->d_member->offset - abi::PYOBJECT_SIZE) / 8);
             if (idx >= 0 && idx < k) s.names[size_t(idx)] = key;
         }
     }
@@ -56,9 +56,29 @@ inline SroaClassSchema inspect_sroa_class(PyTypeObject* tp) noexcept {
 }
 
 enum class BKind : uint8_t {
-    Scalar = 0, PyObj, TensorView, VirtTuple, VirtList1, VirtStruct, VirtSlice, ListSliceView,
+    Scalar = 0, PyObj, TensorView, VirtTuple, VirtStruct, VirtSlice, ListSliceView,
     MethodTarget, RangeIter, TensorIter, ListIter, GenIter, IterPad, NullMarker
 };
+
+enum class I64Bound : uint8_t { Unknown = 0, Fits29 = 1, Fits30 = 2, Fits31 = 3, Fits61 = 4 };
+
+inline constexpr int64_t I64_BOUND_F29 = (1LL << 29);
+inline constexpr int64_t I64_BOUND_F30 = (1LL << 30);
+inline constexpr int64_t I64_BOUND_F31 = (1LL << 31) - 1;
+inline constexpr int64_t I64_BOUND_F61 = (1LL << 61);
+
+inline I64Bound classify_i64_const(int64_t c) noexcept {
+    if (c >= -I64_BOUND_F29 && c <= I64_BOUND_F29) return I64Bound::Fits29;
+    if (c >= -I64_BOUND_F30 && c <= I64_BOUND_F30) return I64Bound::Fits30;
+    if (c >= -I64_BOUND_F31 && c <= I64_BOUND_F31) return I64Bound::Fits31;
+    if (c >= -I64_BOUND_F61 && c <= I64_BOUND_F61) return I64Bound::Fits61;
+    return I64Bound::Unknown;
+}
+
+inline I64Bound widen_i64_bound(I64Bound a, I64Bound b) noexcept {
+    if (a == I64Bound::Unknown || b == I64Bound::Unknown) return I64Bound::Unknown;
+    return (static_cast<uint8_t>(a) >= static_cast<uint8_t>(b)) ? a : b;
+}
 
 struct BVal {
     BKind kind = BKind::PyObj;
@@ -68,6 +88,7 @@ struct BVal {
     bool has_ci = false, has_cf = false;
     bool proven_schema = false;   // For PyObj from validated homogeneous object-list
     bool borrowed = false;        // True iff PyObj is backed by live root/slot/container without nursery ref
+    I64Bound i64_bound = I64Bound::Unknown;
     int64_t ci = 0;
     double cf = 0.0;
 
@@ -97,14 +118,18 @@ struct BVal {
     std::array<PyTypeObject*, 8> agg_tp{};
     std::array<ValType, 8> agg_evt{};
 
-    static BVal make_i64(uint16_t v, bool hc = false, int64_t c = 0) {
-        BVal b; b.kind = BKind::Scalar; b.vt = ValType::Int64; b.vreg = v; b.has_ci = hc; b.ci = c; return b;
+    static BVal make_i64(uint16_t v, bool hc = false, int64_t c = 0, I64Bound bd = I64Bound::Unknown) {
+        BVal b; b.kind = BKind::Scalar; b.vt = ValType::Int64; b.vreg = v; b.has_ci = hc; b.ci = c;
+        b.i64_bound = hc ? classify_i64_const(c) : bd;
+        return b;
     }
     static BVal make_f64(uint16_t v, bool hc = false, double c = 0.0) {
         BVal b; b.kind = BKind::Scalar; b.vt = ValType::Float64; b.vreg = v; b.has_cf = hc; b.cf = c; return b;
     }
     static BVal make_bool(uint16_t v, bool hc = false, int64_t c = 0) {
-        BVal b; b.kind = BKind::Scalar; b.vt = ValType::Bool; b.vreg = v; b.has_ci = hc; b.ci = c; return b;
+        BVal b; b.kind = BKind::Scalar; b.vt = ValType::Bool; b.vreg = v; b.has_ci = hc; b.ci = c;
+        b.i64_bound = I64Bound::Fits29;
+        return b;
     }
     static BVal make_tensor_view(uint16_t ptr_v, int tid, uint8_t r_rem, uint8_t ax, ValType ev) {
         BVal b; b.kind = BKind::TensorView; b.vt = ValType::PyObj; b.vreg = ptr_v;

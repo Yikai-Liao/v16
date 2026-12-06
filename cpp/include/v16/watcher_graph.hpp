@@ -154,7 +154,8 @@ public:
     bool query_direct_callee(
         PyFunctionObject* fn, int32_t total_args,
         JitNativeEntryFn& out_entry, std::shared_ptr<CompiledPyUnit>& out_unit,
-        int32_t& out_state) noexcept;
+        int32_t& out_state, vectorcallfunc* out_orig_vc = nullptr) noexcept;
+    [[nodiscard]] vectorcallfunc lookup_orig_vectorcall(PyFunctionObject* fn) const noexcept;
 
     void try_reclaim_retired() noexcept;
 

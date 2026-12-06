@@ -384,8 +384,8 @@ class TestV16Conformance(unittest.TestCase):
             return s
 
         vals = [float(i) * 0.5 for i in range(2050)]
-        self.assertAlmostEqual(tiled_sum1d(vals), sum(vals), places=9)
-        self.assertTrue(any(r["kernel"] == "hwy_tile::sum_f64[8KiB]" for r in v16.inspect(tiled_sum1d)["lowered_intrinsics"]))
+        self.assertEqual(tiled_sum1d(vals), sum(vals))
+        self.assertTrue(any(r["kernel"] == "ieee_tile::sum_f64[8KiB]" for r in v16.inspect(tiled_sum1d)["lowered_intrinsics"]))
 
         # 5. Borrowed list[0] survival across mutation + zero side-effect replay on ZeroDivisionError
         @v16.jit

@@ -188,6 +188,12 @@ inline bool try_compile_unboxed_recursion(
                     else if (bop == 5) imp.emit({.op = MachOp::MulI64Ovf, .dst = d, .lhs = l, .rhs = r, .target_label = ovf_lbl, .py_line = ln});
                     else if (bop == 2 || bop == 6) {
                         imp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = div0_lbl, .py_line = ln});
+                        if (bop == 2) {
+                            uint16_t nm1 = imp.new_label(), nc = imp.new_vreg(false);
+                            imp.br_cmp_imm(CondCode::Ne, r, -1, nm1, ln);
+                            imp.emit({.op = MachOp::SubI64Ovf, .dst = nc, .lhs = imp.imm_i64(0, ln), .rhs = l, .target_label = ovf_lbl, .py_line = ln});
+                            imp.mark(nm1, ln);
+                        }
                         void* fp = (bop == 2) ? reinterpret_cast<void*>(&v16_rt_floordiv_i64) : reinterpret_cast<void*>(&v16_rt_mod_i64);
                         d = emit_c_call(imp, MachOp::CallConstPtrI64, fp, (bop == 2) ? "v16_rt_floordiv_i64" : "v16_rt_mod_i64", {l, r}, ln);
                     } else if (bop == 1) d = imp.bin_i64(MachOp::AndI64, l, r, ln);

@@ -66,6 +66,14 @@ struct CorePicAttrLayout {
     int32_t offset = 0;
 };
 
+struct CoreInlineShadowGuard {
+    bool ok = false;
+    const void* dk_ptr = nullptr;
+    int32_t match_idx = -1;
+    int32_t dk_nentries_off = 0;
+    int64_t nentries = 0;
+};
+
 /** Return raw wordcode array and element count for `co`. */
 [[nodiscard]] const CoreCodeUnit* code_units(PyCodeObject* co, Py_ssize_t& out_len) noexcept;
 
@@ -95,9 +103,17 @@ void line_cursor_init(PyCodeObject* co, CoreLineCursor& cur) noexcept;
 [[nodiscard]] int extract_inline_keys(
     PyTypeObject* tp, PyObject** out_names, int max_names) noexcept;
 
-/** Initialize `k` inline-values fields on a freshly allocated heap instance. */
+/** Initialize `k` inline-values fields on a freshly allocated heap instance after validating key order. */
 [[nodiscard]] bool init_inline_values(
-    PyObject* obj, PyTypeObject* tp, PyObject* const* fields, int64_t k) noexcept;
+    PyObject* obj, PyTypeObject* tp, PyObject* const* names, PyObject* const* fields, int64_t k) noexcept;
+
+/** Inspect GIL inline-values layout to build an inline method-shadowing guard. */
+[[nodiscard]] CoreInlineShadowGuard inspect_inline_shadow_guard(
+    PyTypeObject* tp, PyObject* name) noexcept;
+
+/** Return true iff `self` has generic attribute lookup and no instance attribute shadowing `name`. */
+[[nodiscard]] bool instance_has_no_shadowing_attr(
+    PyObject* self, PyTypeObject* tp, PyObject* name) noexcept;
 
 /** Store a Python object into an inline-values slot, maintaining insertion order. */
 [[nodiscard]] bool store_inline_value_obj(

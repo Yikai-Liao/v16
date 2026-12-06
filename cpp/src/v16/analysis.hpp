@@ -91,15 +91,18 @@ inline PyObject* peek_live_attr_value(PyObject* inst, const AttrLayout& lay) noe
 
 inline bool check_fixed_slot_class(PyTypeObject* tp, int& out_k) noexcept {
     if (!tp || !(tp->tp_flags & Py_TPFLAGS_HEAPTYPE) || (tp->tp_flags & Py_TPFLAGS_INLINE_VALUES)) return false;
-    if (tp->tp_itemsize != 0 || tp->tp_basicsize < 24 || tp->tp_basicsize > 144 || ((tp->tp_basicsize - 16) % 8 != 0)) return false;
-    const int k = int((tp->tp_basicsize - 16) / 8);
+    if (tp->tp_itemsize != 0 || tp->tp_basicsize < abi::PYOBJECT_SIZE + 8 ||
+        tp->tp_basicsize > abi::PYOBJECT_SIZE + 128 || ((tp->tp_basicsize - abi::PYOBJECT_SIZE) % 8 != 0)) {
+        return false;
+    }
+    const int k = int((tp->tp_basicsize - abi::PYOBJECT_SIZE) / 8);
     if (!tp->tp_dict || !PyDict_Check(tp->tp_dict)) return false;
     if (PyUnstable_Type_AssignVersionTag(tp) == 0) return false;
     int cnt = 0; Py_ssize_t pos = 0; PyObject *key = nullptr, *val = nullptr;
     while (PyDict_Next(tp->tp_dict, &pos, &key, &val)) {
         if (Py_TYPE(val) == &PyMemberDescr_Type) {
             auto* md = reinterpret_cast<PyMemberDescrObject*>(val);
-            int idx = int((md->d_member->offset - 16) / 8);
+            int idx = int((md->d_member->offset - abi::PYOBJECT_SIZE) / 8);
             if (md->d_member->type != Py_T_OBJECT_EX || idx < 0 || idx >= k) return false;
             ++cnt;
         }
@@ -204,14 +207,15 @@ inline AttrHint infer_class_attr_hint(PyTypeObject* tp, PyObject* attr_name) noe
                     int prev_a = skip_self ? a3 : a2;
                     if (sop == LOAD_SMALL_INT) si = true;
                     else if (sop == BINARY_OP) {
+                        const bool is_mul_op = (sa == 5 || sa == 18);
                         if (srop == BINARY_OP_ADD_FLOAT || srop == BINARY_OP_SUBTRACT_FLOAT || srop == BINARY_OP_MULTIPLY_FLOAT || sa == 11 || sa == 24) sf = true;
                         else if (srop == BINARY_OP_ADD_INT || srop == BINARY_OP_SUBTRACT_INT || srop == BINARY_OP_MULTIPLY_INT ||
                                  sa == 1 || sa == 2 || sa == 3 || sa == 6 || sa == 7 || sa == 9 || sa == 12 || sa == 19 ||
-                                 prev_op == LOAD_SMALL_INT) si = true;
+                                 (prev_op == LOAD_SMALL_INT && !is_mul_op)) si = true;
                         else if (prev_op == LOAD_CONST && prev_a < PyTuple_GET_SIZE(co->co_consts)) {
                             PyObject* pc = PyTuple_GET_ITEM(co->co_consts, prev_a);
                             if (PyFloat_CheckExact(pc)) sf = true;
-                            else if (PyLong_CheckExact(pc) && !PyBool_Check(pc)) si = true;
+                            else if (!is_mul_op && PyLong_CheckExact(pc) && !PyBool_Check(pc)) si = true;
                         }
                     } else if ((sop == LOAD_FAST || sop == LOAD_FAST_BORROW) && sa >= 0 && sa < int(mhints.size())) {
                         if (mhints[size_t(sa)].kind == HintKind::Float64) sf = true;

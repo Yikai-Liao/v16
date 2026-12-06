@@ -34,6 +34,7 @@ struct LocalHome {
     uint8_t rank_rem = 0;         // For TensorView
     uint8_t axis_idx = 0;         // For TensorView
     bool proven_schema = false;
+    I64Bound i64_bound = I64Bound::Unknown;
     PyObject* known_const = nullptr;
     PyTypeObject* exact_tp = nullptr;
     PyObject* sample_inst = nullptr;
@@ -193,8 +194,9 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
     });
     if (arena.oom()) return out_h;
 
-    for (int k = int(param_homes.size()); k < nloc; ++k)
-        if (!force_ps[size_t(k)] && k < int(flt_acc.size()) && flt_acc[size_t(k)]) out_h[size_t(k)].kind = HomeKind::Float64;
+    // Do not pre-promote `int`-initialized locals (`flt_acc`) to `Float64`: a 0-trip loop or untaken
+    // branch must preserve exact Python `int` type (e.g. `s = 0; for x in []: s += x` -> `int 0`).
+    (void)flt_acc;
 
     enum class TagKind : uint8_t {
         Int = 0, Flt, Bool, Obj, Tensor,
@@ -281,10 +283,7 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
             }
             return cur;
         }
-        if ((ck == HomeKind::Float64 && nh.kind == HomeKind::Int64) ||
-            (ck == HomeKind::Int64 && nh.kind == HomeKind::Float64)) {
-            LocalHome fh{}; fh.kind = HomeKind::Float64; return fh;
-        }
+        // Never silently coerce `Int64` <-> `Float64` across joins: preserve exact Python `int` vs `float` type!
         LocalHome ps{}; ps.kind = HomeKind::PySlot; return ps;
     };
 
@@ -614,7 +613,7 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
                         else push_t({TagKind::Obj});
                     } else if ((lt.k == TagKind::Flt || lt.k == TagKind::Int || lt.k == TagKind::Bool) &&
                                (rt.k == TagKind::Flt || rt.k == TagKind::Int || rt.k == TagKind::Bool) &&
-                               (bop == 0 || bop == 2 || bop == 5 || bop == 8 || bop == 10 || bop == 11)) {
+                               (bop == 0 || bop == 2 || bop == 5 || bop == 10 || bop == 11)) {
                         push_t({TagKind::Flt});
                     } else {
                         push_t({TagKind::Obj});

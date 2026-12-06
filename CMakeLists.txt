@@ -380,4 +380,11 @@ if(V16_BUILD_PYEXT)
                     "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_315t_reclaim_stress.py"
         )
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_formal_soundness.py")
+        add_test(
+            NAME formal_soundness_tests
+            COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
+                    "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_formal_soundness.py"
+        )
+    endif()
 endif()

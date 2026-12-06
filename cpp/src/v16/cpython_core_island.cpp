@@ -161,15 +161,30 @@ int extract_inline_keys(PyTypeObject* tp, PyObject** out_names, int max_names) n
 }
 
 bool init_inline_values(
-    PyObject* obj, PyTypeObject* tp, PyObject* const* fields, int64_t k) noexcept {
-    if (!obj || !tp) return false;
+    PyObject* obj, PyTypeObject* tp, PyObject* const* names, PyObject* const* fields, int64_t k) noexcept {
+#if !defined(Py_GIL_DISABLED)
+    if (!obj || !tp || !names || !fields || k < 0) return false;
     if (!((tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) &&
+          (tp->tp_flags & Py_TPFLAGS_HEAPTYPE) &&
           tp->tp_setattro == PyObject_GenericSetAttr &&
           _PyObject_GetManagedDict(obj) == nullptr)) {
         return false;
     }
     PyDictValues* dv = _PyObject_InlineValues(obj);
-    if (!dv || !dv->valid) return false;
+    PyDictKeysObject* dk = reinterpret_cast<PyHeapTypeObject*>(tp)->ht_cached_keys;
+    if (!dv || !dv->valid || !dk || !DK_IS_UNICODE(dk) ||
+        k > static_cast<int64_t>(dv->capacity) || k > static_cast<int64_t>(dk->dk_nentries)) {
+        return false;
+    }
+    PyDictUnicodeEntry* entries = DK_UNICODE_ENTRIES(dk);
+    for (int64_t i = 0; i < k; ++i) {
+        PyObject* ek = entries[i].me_key;
+        PyObject* nk = names[i];
+        if (!ek || !nk ||
+            (ek != nk && (!PyUnicode_CheckExact(ek) || !PyUnicode_CheckExact(nk) || PyUnicode_Compare(ek, nk) != 0))) {
+            return false;
+        }
+    }
     for (int64_t i = 0; i < k; ++i) {
         PyObject* v = Py_NewRef(fields[i]);
         PyObject* old = dv->values[i];
@@ -178,6 +193,116 @@ bool init_inline_values(
             Py_DECREF(old);
         } else {
             _PyDictValues_AddToInsertionOrder(dv, static_cast<Py_ssize_t>(i));
+        }
+    }
+    return true;
+#else
+    (void)obj;
+    (void)tp;
+    (void)names;
+    (void)fields;
+    (void)k;
+    return false;
+#endif
+}
+
+CoreInlineShadowGuard inspect_inline_shadow_guard(PyTypeObject* tp, PyObject* name) noexcept {
+#if !defined(Py_GIL_DISABLED)
+    if (!tp || !name || !PyUnicode_Check(name)) return {};
+    if (!((tp->tp_flags & Py_TPFLAGS_MANAGED_DICT) &&
+          (tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) &&
+          (tp->tp_flags & Py_TPFLAGS_HEAPTYPE))) {
+        return {};
+    }
+    PyDictKeysObject* dk = reinterpret_cast<PyHeapTypeObject*>(tp)->ht_cached_keys;
+    if (!dk || !DK_IS_UNICODE(dk) || dk->dk_nentries < 0 || dk->dk_nentries > 255) {
+        return {};
+    }
+    int32_t match_idx = -1;
+    PyDictUnicodeEntry* entries = DK_UNICODE_ENTRIES(dk);
+    for (Py_ssize_t i = 0; i < dk->dk_nentries; ++i) {
+        PyObject* k = entries[i].me_key;
+        if (k && (k == name || (PyUnicode_CheckExact(k) && PyUnicode_Compare(k, name) == 0))) {
+            match_idx = static_cast<int32_t>(i);
+            break;
+        }
+    }
+    return CoreInlineShadowGuard{
+        true,
+        static_cast<const void*>(dk),
+        match_idx,
+        static_cast<int32_t>(offsetof(PyDictKeysObject, dk_nentries)),
+        static_cast<int64_t>(dk->dk_nentries),
+    };
+#else
+    (void)tp;
+    (void)name;
+    return {};
+#endif
+}
+
+bool instance_has_no_shadowing_attr(PyObject* self, PyTypeObject* tp, PyObject* name) noexcept {
+    if (!self || !tp || !name) return false;
+    if (tp->tp_getattro != PyObject_GenericGetAttr) return false;
+    if (tp->tp_flags & Py_TPFLAGS_MANAGED_DICT) {
+        PyDictObject* dict = nullptr;
+        bool inline_ok = true;
+        Py_BEGIN_CRITICAL_SECTION(self);
+        dict = _PyObject_GetManagedDict(self);
+        if (dict) {
+            Py_INCREF(dict);
+        } else if (tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) {
+            PyDictValues* dv = _PyObject_InlineValues(self);
+            if (!dv || !dv->valid) {
+                inline_ok = false;
+            } else if (dv->size != 0) {
+                if (!(tp->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
+                    inline_ok = false;
+                } else {
+                    PyDictKeysObject* dk = reinterpret_cast<PyHeapTypeObject*>(tp)->ht_cached_keys;
+                    if (!dk || !DK_IS_UNICODE(dk) || dk->dk_nentries > dv->capacity) {
+                        inline_ok = false;
+                    } else {
+                        PyDictUnicodeEntry* entries = DK_UNICODE_ENTRIES(dk);
+                        for (Py_ssize_t i = 0; i < dk->dk_nentries; ++i) {
+                            PyObject* k = entries[i].me_key;
+                            if (!k) continue;
+                            if (k == name || (PyUnicode_CheckExact(k) && PyUnicode_Compare(k, name) == 0)) {
+                                if (dv->values[i] != nullptr) inline_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Py_END_CRITICAL_SECTION();
+        if (!dict) return inline_ok;
+        PyObject* val = nullptr;
+        const int rc = PyDict_GetItemRef(reinterpret_cast<PyObject*>(dict), name, &val);
+        Py_DECREF(dict);
+        if (rc != 0) {
+            Py_XDECREF(val);
+            PyErr_Clear();
+            return false;
+        }
+        return true;
+    }
+    if (tp->tp_dictoffset != 0) {
+        PyObject* dict = nullptr;
+        Py_BEGIN_CRITICAL_SECTION(self);
+        PyObject** dictptr = _PyObject_GetDictPtr(self);
+        if (dictptr && *dictptr) dict = Py_NewRef(*dictptr);
+        Py_END_CRITICAL_SECTION();
+        if (dict) {
+            PyObject* val = nullptr;
+            const int rc = PyDict_GetItemRef(dict, name, &val);
+            Py_DECREF(dict);
+            if (rc != 0) {
+                Py_XDECREF(val);
+                PyErr_Clear();
+                return false;
+            }
         }
     }
     return true;
