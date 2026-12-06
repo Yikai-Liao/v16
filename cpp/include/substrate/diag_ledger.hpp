@@ -1,11 +1,13 @@
+// SPDX-License-Identifier: MIT
 #pragma once
 
-#include "substrate/mach_ir.hpp"
-
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "substrate/mach_ir.hpp"
 
 namespace v16::substrate {
 
@@ -39,8 +41,11 @@ std::vector<BailoutEventSummary> get_top_bailouts(size_t max_entries = 16);
 void reset_bailouts() noexcept;
 
 std::string format_inspect_jsonl(
-    std::string_view qualname, const CompiledArtifact& artifact,
-    const std::vector<ConstPoolEntry>& const_pool, const std::vector<std::string>& flat_ssa_dump,
-    const std::vector<LoweredIntrinsicRecord>& intrinsics, const std::vector<MissedOptRecord>& missed_opts);
+    std::string_view qualname, TargetArch arch, size_t code_bytes,
+    std::span<const InspectConstEntry> const_pool,
+    std::span<const std::string> flat_ssa_dump,
+    std::span<const AsmLineRecord> disasm,
+    std::span<const LoweredIntrinsicRecord> intrinsics,
+    std::span<const MissedOptRecord> missed_opts);
 
 } // namespace v16::substrate

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #include "substrate/executable_pool.hpp"
 
 #include <algorithm>
@@ -52,6 +53,8 @@ struct JitSymEntry {
 
 constexpr size_t kMaxCrashSyms = 2048;
 constexpr size_t kSlabBytes = 2ULL << 20;
+constexpr size_t kMaxBundleEntries = 255;
+
 JitSymEntry g_sym_ring[kMaxCrashSyms];
 std::atomic<size_t> g_sym_count{0};
 std::mutex g_sym_mu;
@@ -59,6 +62,14 @@ std::atomic<bool> g_crash_installed{false};
 
 std::mutex g_slab_mu;
 std::shared_ptr<ExecutableSlab> g_cur_slab;
+
+bool v16_debug_enabled() noexcept {
+    static const bool enabled = []() noexcept {
+        const char* dbg = std::getenv("V16_DEBUG");
+        return dbg && dbg[0] && dbg[0] != '0';
+    }();
+    return enabled;
+}
 
 #if defined(__APPLE__) || defined(__linux__)
 void ensure_fork_guards() noexcept {
@@ -73,8 +84,11 @@ void ensure_fork_guards() noexcept {
 #endif
 
 size_t host_page_size() noexcept {
-    const long pg = ::sysconf(_SC_PAGESIZE);
-    return pg > 0 ? static_cast<size_t>(pg) : 4096u;
+    static const size_t pg = []() noexcept {
+        const long p = ::sysconf(_SC_PAGESIZE);
+        return p > 0 ? static_cast<size_t>(p) : 4096u;
+    }();
+    return pg;
 }
 
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -195,15 +209,13 @@ std::shared_ptr<ExecutableSlab> allocate_linux_dual_slab(size_t min_bytes, pid_t
 struct BundleLayout {
     size_t total_bytes = 0;
     size_t total_code_bytes = 0;
-    std::vector<size_t> buf_off;
-    std::vector<size_t> entry_off;
+    size_t buf_off[kMaxBundleEntries]{};
+    size_t entry_off[kMaxBundleEntries]{};
 };
 
-bool validate_and_plan_bundle(std::span<const CodeEntrySpec> entries, BundleLayout& out) {
-    if (entries.empty() || entries.size() > 255u) return false;
+bool validate_and_plan_bundle(std::span<const CodeEntrySpec> entries, BundleLayout& out) noexcept {
+    if (entries.empty() || entries.size() > kMaxBundleEntries) return false;
     const TargetArch host = host_arch();
-    out.buf_off.resize(entries.size());
-    out.entry_off.resize(entries.size());
 
     size_t cur = 0;
     for (size_t i = 0; i < entries.size(); ++i) {
@@ -280,7 +292,11 @@ void register_symbols(uint8_t* rx_dst, std::span<const CodeEntrySpec> entries,
         const size_t nlen = std::min<size_t>(entries[i].symbol_name.size(), sizeof(se.name) - 1);
         std::memcpy(se.name, entries[i].symbol_name.data(), nlen);
         se.name[nlen] = '\0';
-        se.disasm = art.disasm;
+        if (entries[i].inspect) [[unlikely]] {
+            se.disasm = entries[i].inspect->disasm;
+        } else {
+            se.disasm.clear();
+        }
         g_sym_count.fetch_add(1, std::memory_order_release);
     }
 }
@@ -319,8 +335,9 @@ ExecutableCode materialize(std::span<const CodeEntrySpec> entries) noexcept {
     try {
         BundleLayout layout;
         if (!validate_and_plan_bundle(entries, layout)) return {};
-        if (const char* dbg = std::getenv("V16_DEBUG"); dbg && dbg[0] && dbg[0] != '0')
+        if (v16_debug_enabled()) [[unlikely]] {
             install_jit_crash_handler();
+        }
 
         std::shared_ptr<ExecutableSlab> slab;
         uint8_t* rw_dst = nullptr;
@@ -430,13 +447,10 @@ ExecutableCode materialize(std::span<const CodeEntrySpec> entries) noexcept {
 #endif
 
         register_symbols(rx_dst, entries, layout);
-        void* primary = rx_dst + layout.entry_off[0];
-        std::vector<void*> extras;
-        if (entries.size() > 1u) {
-            extras.reserve(entries.size() - 1u);
-            for (size_t i = 1; i < entries.size(); ++i) extras.push_back(rx_dst + layout.entry_off[i]);
-        }
-        return ExecutableCode(std::move(slab), layout.total_code_bytes, primary, std::move(extras));
+        void* entry_ptrs[kMaxBundleEntries]{};
+        for (size_t i = 0; i < entries.size(); ++i) entry_ptrs[i] = rx_dst + layout.entry_off[i];
+        return ExecutableCode(std::move(slab), layout.total_code_bytes,
+                              std::span<void* const>(entry_ptrs, entries.size()));
     } catch (...) {
         return {};
     }

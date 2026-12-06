@@ -2,15 +2,18 @@
 
 #include "pyjit/direct_dispatch.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <span>
-#include <string>
+#include <string_view>
 
 #include "pyjit/flat_ssa.hpp"
 #include "pyjit/runtime_stats.hpp"
+#include "substrate/compile_arena.hpp"
 #include "substrate/executable_pool.hpp"
 #include "substrate/mach_ir.hpp"
 
@@ -42,9 +45,19 @@ vectorcallfunc load_fn_vectorcall(PyFunctionObject* fn) noexcept {
 
 bool function_has_annotations(PyFunctionObject* fn) noexcept {
     if (!fn) return false;
-    if (fn->func_annotate != nullptr) return true;
-    return fn->func_annotations && PyDict_Check(fn->func_annotations) &&
-           PyDict_Size(fn->func_annotations) > 0;
+    bool has_annotate = false;
+    PyObject* ann = nullptr;
+    Py_BEGIN_CRITICAL_SECTION(fn);
+    has_annotate = (fn->func_annotate != nullptr);
+    if (!has_annotate && fn->func_annotations && PyDict_Check(fn->func_annotations)) {
+        ann = Py_NewRef(fn->func_annotations);
+    }
+    Py_END_CRITICAL_SECTION();
+    if (has_annotate) return true;
+    if (!ann) return false;
+    const bool non_empty = PyDict_Size(ann) > 0;
+    Py_DECREF(ann);
+    return non_empty;
 }
 
 bool is_code_jit_eligible(PyCodeObject* co, bool& out_has_loop, bool explicit_jit) noexcept {
@@ -87,11 +100,17 @@ const PyObject* const* resolve_vectorcall_args(
     return buf;
 }
 
-bool build_vectorcall_entry(CompiledPyUnit& unit) {
+bool materialize_unit_bundle(
+    v16::substrate::CompileArena& arena,
+    CompiledPyUnit& unit,
+    const v16::substrate::CompiledArtifact& fast_art,
+    const v16::substrate::CompiledArtifact* inner_art,
+    const v16::substrate::InspectArtifact* fast_inspect,
+    const v16::substrate::InspectArtifact* inner_inspect) noexcept {
     using namespace v16::substrate;
-    if (!unit.exec_handle.valid() || !unit.self_native_fn) return false;
+    if (!fast_art.ok() || (inner_art && !inner_art->ok()) || arena.oom()) return false;
 
-    MachProgram mp;
+    MachProgram mp(arena);
     mp.num_params = 4;
     const uint16_t v_callable = mp.new_vreg(false); // p0: PyObject* callable
     const uint16_t v_args = mp.new_vreg(false);     // p1: PyObject* const* args
@@ -134,18 +153,12 @@ bool build_vectorcall_entry(CompiledPyUnit& unit) {
     mp.st_i64(v_dp0, 0, mp.add_imm(mp.ld_i64(v_dp0, 0), 1));
 #endif
 
-    // 5. Zero bailout slot and directly invoke compiled `self_native_fn`
+    // 5. Zero bailout slot and directly invoke co-located `FastEntry` (bundle entry 1)
     const uint16_t v_bcode_ptr = mp.slot_addr(bcode_slot);
     mp.st_i64(v_bcode_ptr, 0, mp.imm_i64(0));
     const uint16_t v_res = mp.new_vreg(false);
-    const uint16_t self_args_off = mp.push_call_args({v_args, v_nargs, v_callable, v_bcode_ptr});
-    mp.emit(MachInst{
-        .op = MachOp::CallConstPtrI64,
-        .num_call_args = 4,
-        .dst = v_res,
-        .const_idx = mp.add_const_u64(reinterpret_cast<uint64_t>(unit.self_native_fn), "self_native_fn"),
-        .call_arg_off = self_args_off,
-    });
+    const uint16_t self_args[4] = {v_args, v_nargs, v_callable, v_bcode_ptr};
+    mp.emit_call_bundle(1, CallConv::NativeC, RetKind::I64, v_res, kInvalidVReg, self_args);
     mp.emit(MachInst{.op = MachOp::BranchZero, .lhs = v_res, .target_label = lbl_slow_return});
 
     // 6. Fast return: update hot call counter + leave active-call guard + return result
@@ -170,7 +183,7 @@ bool build_vectorcall_entry(CompiledPyUnit& unit) {
 #endif
     mp.emit(MachInst{.op = MachOp::RetI64, .lhs = v_res});
 
-    // 7. Cold path: bailout or exception returned nullptr from `self_native_fn`
+    // 7. Cold path: bailout or exception returned nullptr from `FastEntry`
     mp.mark_cold(lbl_slow_return);
     const uint16_t v_bcode = mp.ld_i64(mp.slot_addr(bcode_slot), 0);
     const uint16_t v_u_ret = mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(&unit), "unit_ptr"));
@@ -222,14 +235,39 @@ bool build_vectorcall_entry(CompiledPyUnit& unit) {
 #endif
     mp.emit(MachInst{.op = MachOp::RetI64, .lhs = v_sdsp});
 
-    CompiledArtifact art = compile_mach_program(mp, host_arch(), false);
-    if (!art.ok()) return false;
-    const std::string sym = unit.qualname + ".vc";
-    const CodeEntrySpec spec{&art, sym};
-    unit.vectorcall_exec = materialize(std::span<const CodeEntrySpec>(&spec, 1));
-    if (!unit.vectorcall_exec.valid()) return false;
-    unit.vectorcall_entry = unit.vectorcall_exec.entry_as<vectorcallfunc>();
-    return unit.vectorcall_entry != nullptr;
+    if (arena.oom()) return false;
+    CompiledArtifact vc_art = compile_mach_program(mp, host_arch(), nullptr);
+    if (!vc_art.ok() || arena.oom()) return false;
+
+    char vc_sym_buf[256];
+    const int vc_len = std::snprintf(vc_sym_buf, sizeof(vc_sym_buf), "%.*s.vc",
+                                     int(std::min<size_t>(unit.qualname.size(), 240u)), unit.qualname.data());
+    const std::string_view vc_sym(vc_sym_buf, vc_len > 0 ? std::min<size_t>(size_t(vc_len), sizeof(vc_sym_buf) - 1u) : 0u);
+
+    CodeEntrySpec specs[3]{};
+    specs[0] = CodeEntrySpec{&vc_art, vc_sym, nullptr};
+    specs[1] = CodeEntrySpec{&fast_art, unit.qualname, fast_inspect};
+    size_t nspecs = 2;
+    char inner_sym_buf[256];
+    if (inner_art) {
+        const int in_len = std::snprintf(inner_sym_buf, sizeof(inner_sym_buf), "%.*s.inner",
+                                         int(std::min<size_t>(unit.qualname.size(), 240u)), unit.qualname.data());
+        const std::string_view inner_sym(
+            inner_sym_buf, in_len > 0 ? std::min<size_t>(size_t(in_len), sizeof(inner_sym_buf) - 1u) : 0u);
+        specs[2] = CodeEntrySpec{inner_art, inner_sym, inner_inspect};
+        nspecs = 3;
+    }
+
+    unit.exec_handle = materialize(std::span<const CodeEntrySpec>(specs, nspecs));
+    if (!unit.exec_handle.valid() || unit.exec_handle.entry_count() != nspecs) {
+        unit.exec_handle.release();
+        return false;
+    }
+    unit.vectorcall_entry = unit.exec_handle.entry_as<vectorcallfunc>(0);
+    unit.self_native_fn = unit.exec_handle.entry_as<void*>(1);
+    unit.vectorcall_code_bytes = vc_art.code_size();
+    unit.has_inner_exec = (inner_art != nullptr);
+    return unit.vectorcall_entry != nullptr && unit.self_native_fn != nullptr;
 }
 
 } // namespace v16::pyjit

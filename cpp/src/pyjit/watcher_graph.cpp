@@ -107,8 +107,7 @@ bool WatcherGraphImpl::is_our_vectorcall_locked(vectorcallfunc vc, const CodePro
 }
 
 size_t WatcherGraphImpl::unit_total_code_bytes(const CompiledPyUnit& u) const noexcept {
-    size_t total = u.artifact.code_size() + u.vectorcall_exec.code_bytes();
-    if (u.inner_exec.valid()) total += u.inner_exec.code_bytes();
+    size_t total = u.exec_handle.valid() ? u.exec_handle.code_bytes() : u.native_code_bytes;
     for (const auto& vk : u.vec_kernels) total += vk.code_bytes();
     return total;
 }

@@ -1,6 +1,5 @@
+#include <bit>
 #include <functional>
-
-#include <ankerl/unordered_dense.h>
 
 #include "vec_loop_pass.hpp"
 
@@ -8,19 +7,22 @@ namespace v16::pyjit {
 namespace detail {
 
 struct MixedSsaCompiler {
+    CompileArena& arena;
     PyFunctionObject* root_fn = nullptr;
     PyCodeObject* root_co = nullptr;
     CompiledPyUnit& unit;
     MachProgram mp;
     bool force_box_joins = false;
     bool allow_sroa = true;
+    bool inspect_mode = false;
     bool retry_with_boxed_joins = false;
     bool retry_without_sroa = false;
     bool retry_without_arena = false;
     bool unboxed_self_rec = false;
     uint16_t v_depth_rem = kInvalidVReg;
-    std::vector<HomeKind> inner_param_kinds;
-    std::vector<PyTypeObject*> inner_param_tps;
+    std::array<HomeKind, 16> inner_param_kinds{};
+    std::array<PyTypeObject*, 16> inner_param_tps{};
+    size_t inner_param_count = 0;
 
     uint16_t v_args = kInvalidVReg, v_nargs = kInvalidVReg, v_ctx = kInvalidVReg, v_bail = kInvalidVReg, v_root_self = kInvalidVReg;
     TargetArch target_arch = host_arch();
@@ -44,22 +46,25 @@ struct MixedSsaCompiler {
         uint16_t vreg = kInvalidVReg;
         bool mutated = false;
     };
-    std::vector<ArenaTensorInfo> tensors;
-    ankerl::unordered_dense::map<std::string, BVal> hoisted_self_attrs;
-    ankerl::unordered_dense::map<std::string, size_t> promoted_self_map;
-    std::vector<PromotedSelfField> promoted_self_fields;
-    ankerl::unordered_dense::map<std::string, PyTypeObject*> validated_obj_lists;
-    ankerl::unordered_dense::map<PyTypeObject*, ankerl::unordered_dense::map<std::string, ValType>> cls_attr_scalars;
+    ArenaVec<ArenaTensorInfo> tensors;
+    ArenaHashMap<std::string_view, BVal> hoisted_self_attrs;
+    ArenaHashMap<std::string_view, size_t> promoted_self_map;
+    ArenaVec<PromotedSelfField> promoted_self_fields;
+    ClsAttrScalarMap cls_attr_scalars;
 
     uint16_t lbl_bail_type = 0, lbl_bail_ovf = 0, lbl_raise_div0 = 0, lbl_callee_exc = 0, lbl_prop_bail = 0;
     uint32_t cur_line = 1;
     bool forbid_new_bails = false;
     bool emitted_forbidden_bail = false;
-    const ankerl::unordered_dense::set<std::string>* active_mut_attrs = nullptr;
-    std::vector<VirtualObjState> sroa_objs;
+    const ArenaHashSet<std::string_view>* active_mut_attrs = nullptr;
+    ArenaVec<VirtualObjState> sroa_objs;
 
-    MixedSsaCompiler(PyFunctionObject* fn, PyCodeObject* co, CompiledPyUnit& u, bool box_joins, bool en_sroa = true)
-        : root_fn(fn), root_co(co), unit(u), force_box_joins(box_joins), allow_sroa(en_sroa) {
+    MixedSsaCompiler(CompileArena& ar, PyFunctionObject* fn, PyCodeObject* co, CompiledPyUnit& u,
+                     bool box_joins, bool en_sroa = true, bool inspect = false)
+        : arena(ar), root_fn(fn), root_co(co), unit(u), mp(ar),
+          force_box_joins(box_joins), allow_sroa(en_sroa), inspect_mode(inspect),
+          tensors(ar), hoisted_self_attrs(ar), promoted_self_map(ar),
+          promoted_self_fields(ar), cls_attr_scalars(ar), sroa_objs(ar) {
         ok_slot = mp.alloc_slot(8);
         FrameSlot raw_vc = mp.alloc_slot(17u * 8u, 8u);
         vc_slot = FrameSlot{raw_vc.offset + 8, 16u * 8u};
@@ -74,10 +79,12 @@ struct MixedSsaCompiler {
     }
 
     uint16_t emit_ssa_rec(SsaOp op, ValType vt, uint16_t lhs = 0xFFFF, uint16_t rhs = 0xFFFF) {
-        uint16_t id = uint16_t(unit.ssa_insts.size());
+        if (!inspect_mode || !unit.inspect_data) [[likely]] return 0;
+        auto& ins = *unit.inspect_data;
+        uint16_t id = uint16_t(ins.ssa_insts.size());
         FlatSsaInst s{.op = op, .type = vt, .dst = id, .lhs = lhs, .rhs = rhs, .py_line = cur_line};
-        unit.ssa_insts.push_back(s);
-        if (unit.ssa_dump.size() < 256) unit.ssa_dump.push_back(fmt_ssa(id, s));
+        ins.ssa_insts.push_back(s);
+        if (ins.ssa_dump.size() < 256) ins.ssa_dump.push_back(fmt_ssa(id, s));
         return id;
     }
 
@@ -675,10 +682,11 @@ struct MixedSsaCompiler {
                     auto* gco = reinterpret_cast<PyCodeObject*>(gfn->func_code);
                     if (can_inline_callee(gfn, gco, depth + 1)) {
                         Checkpoint ck = save_ckpt();
-                        std::vector<BVal> iargs = {lhs, rhs};
+                        ArenaVec<BVal> iargs(arena);
                         BVal inl_ret;
-                        if (resolve_inline_args(gfn, gco, iargs) &&
-                            compile_frame(gfn, gco, iargs, {}, *active_mut_attrs, depth + 1, inl_ret) && !retry_without_sroa) {
+                        if (iargs.push_back(lhs) && iargs.push_back(rhs) &&
+                            resolve_inline_args(gfn, gco, iargs) &&
+                            compile_frame(gfn, gco, iargs.span(), {}, *active_mut_attrs, depth + 1, inl_ret) && !retry_without_sroa) {
                             unit.intrinsics.push_back({cur_line, "inline_py_func", "__getitem__"});
                             return inl_ret;
                         }
@@ -826,8 +834,8 @@ struct MixedSsaCompiler {
         // Speculative operator dunder inlining (`__add__`, `__sub__`, `__mul__`, `__rmul__`, `__truediv__`) on `VirtStruct` / `HEAPTYPE`!
         if (active_mut_attrs && (bop == 0 || bop == 10 || bop == 5 || bop == 11)) {
             const char* dunder = (bop == 0) ? "__add__" : (bop == 10 ? "__sub__" : (bop == 5 ? "__mul__" : "__truediv__"));
-            PyTypeObject* ltp = (lhs.kind == BKind::VirtStruct && lhs.sroa_id >= 0) ? sroa_objs[size_t(lhs.sroa_id)].cls : lhs.exact_tp;
-            PyTypeObject* rtp = (rhs.kind == BKind::VirtStruct && rhs.sroa_id >= 0) ? sroa_objs[size_t(rhs.sroa_id)].cls : rhs.exact_tp;
+            PyTypeObject* ltp = (lhs.kind == BKind::VirtStruct && lhs.sroa_id >= 0 && lhs.sroa_id < int(sroa_objs.size())) ? sroa_objs[size_t(lhs.sroa_id)].cls : lhs.exact_tp;
+            PyTypeObject* rtp = (rhs.kind == BKind::VirtStruct && rhs.sroa_id >= 0 && rhs.sroa_id < int(sroa_objs.size())) ? sroa_objs[size_t(rhs.sroa_id)].cls : rhs.exact_tp;
             auto try_dunder = [&](PyTypeObject* dtp, const char* dnm, const BVal& a0, const BVal& a1, BVal& out_d) -> bool {
                 if (!dtp || !(dtp->tp_flags & Py_TPFLAGS_HEAPTYPE)) return false;
                 PyObject* dm = _PyType_Lookup(dtp, PyUnicode_InternFromString(dnm));
@@ -837,9 +845,10 @@ struct MixedSsaCompiler {
                 if (!can_inline_callee(dfn, dco, depth + 1)) return false;
                 Checkpoint ck = save_ckpt();
                 bool prev_rs = retry_without_sroa;
-                std::vector<BVal> iargs = {a0, a1};
-                if (resolve_inline_args(dfn, dco, iargs) &&
-                    compile_frame(dfn, dco, iargs, {}, *active_mut_attrs, depth + 1, out_d) && !retry_without_sroa) {
+                ArenaVec<BVal> iargs(arena);
+                if (iargs.push_back(a0) && iargs.push_back(a1) &&
+                    resolve_inline_args(dfn, dco, iargs) &&
+                    compile_frame(dfn, dco, iargs.span(), {}, *active_mut_attrs, depth + 1, out_d) && !retry_without_sroa) {
                     if (dfn->func_globals != root_fn->func_globals) unit.watched_dicts.push_back(dfn->func_globals);
                     unit.intrinsics.push_back({cur_line, "inline_py_func", dnm});
                     ++unit.fast_ops;
@@ -909,19 +918,18 @@ struct MixedSsaCompiler {
 
     BVal eval_load_attr(const BVal& obj, PyObject* attr_name, uint8_t raw_op, const _Py_CODEUNIT* cache_ptr) {
         if (is_root_self(obj) && PyUnicode_Check(attr_name)) {
-            if (const char* anm = PyUnicode_AsUTF8(attr_name)) {
-                auto pit = promoted_self_map.find(anm);
-                if (pit != promoted_self_map.end()) {
-                    const auto& pf = promoted_self_fields[pit->second];
+            const std::string_view anm = rt::py_unicode_sv(attr_name);
+            if (!anm.empty()) {
+                if (const size_t* pit = promoted_self_map.find(anm)) {
+                    const auto& pf = promoted_self_fields[*pit];
                     ++unit.fast_ops;
                     if (pf.vt == ValType::Float64) return BVal::make_f64(pf.vreg);
                     if (pf.vt == ValType::Bool) return BVal::make_bool(pf.vreg);
                     return BVal::make_i64(pf.vreg);
                 }
-                auto hit = hoisted_self_attrs.find(anm);
-                if (hit != hoisted_self_attrs.end()) {
+                if (const BVal* hit = hoisted_self_attrs.find(anm)) {
                     ++unit.fast_ops;
-                    return hit->second;
+                    return *hit;
                 }
             }
         }
@@ -929,11 +937,10 @@ struct MixedSsaCompiler {
             AttrLayout lay = resolve_attr_offset(obj.exact_tp, attr_name);
             ValType svt = infer_class_attr_hint(obj.exact_tp, attr_name).vt;
             if (svt != ValType::Float64 && svt != ValType::Int64 && PyUnicode_Check(attr_name)) {
-                if (const char* anm = PyUnicode_AsUTF8(attr_name)) {
-                    auto cit = cls_attr_scalars.find(obj.exact_tp);
-                    if (cit != cls_attr_scalars.end()) {
-                        auto fit = cit->second.find(anm);
-                        if (fit != cit->second.end()) svt = fit->second;
+                const std::string_view anm = rt::py_unicode_sv(attr_name);
+                if (!anm.empty()) {
+                    if (const ValType* fit = cls_attr_scalars.find(ClsAttrKey{obj.exact_tp, anm})) {
+                        svt = *fit;
                     }
                 }
             }
@@ -954,7 +961,8 @@ struct MixedSsaCompiler {
         PyTypeObject* tp = obj.exact_tp;
         AttrLayout lay = tp ? resolve_attr_offset(tp, attr_name) : AttrLayout{};
         if (tp && !lay.found && active_mut_attrs && PyUnicode_Check(attr_name)) {
-            if (const char* anm_c = PyUnicode_AsUTF8(attr_name); anm_c && !active_mut_attrs->count(anm_c)) {
+            const std::string_view anm_sv = rt::py_unicode_sv(attr_name);
+            if (!anm_sv.empty() && !active_mut_attrs->contains(anm_sv)) {
                 PyObject* cv = _PyType_Lookup(tp, attr_name);
                 if (cv && (PyFloat_CheckExact(cv) || (PyLong_CheckExact(cv) && !PyBool_Check(cv))) && !seen_side_effect) {
                     uint16_t py_o = box_val(obj);
@@ -1081,10 +1089,10 @@ struct MixedSsaCompiler {
 
     void eval_store_attr(const BVal& obj, PyObject* attr_name, const BVal& val, uint8_t raw_op, const _Py_CODEUNIT* cache_ptr) {
         if (is_root_self(obj) && val.kind == BKind::Scalar && PyUnicode_Check(attr_name)) {
-            if (const char* anm = PyUnicode_AsUTF8(attr_name)) {
-                auto pit = promoted_self_map.find(anm);
-                if (pit != promoted_self_map.end()) {
-                    auto& pf = promoted_self_fields[pit->second];
+            const std::string_view anm = rt::py_unicode_sv(attr_name);
+            if (!anm.empty()) {
+                if (const size_t* pit = promoted_self_map.find(anm)) {
+                    auto& pf = promoted_self_fields[*pit];
                     if (pf.vt == ValType::Float64) {
                         mp.emit({.op = MachOp::MovF64, .dst = pf.vreg, .lhs = to_f64(val), .py_line = cur_line});
                         pf.mutated = true; ++unit.fast_ops; return;
@@ -1277,7 +1285,7 @@ struct MixedSsaCompiler {
         if (!has_dir_or_super) return false;
         bool prev_frame_zero_arg = false;
         bool uses_zero_arg = false;
-        rt::for_each_bytecode(co, [&](const rt::DecodedBc& ins) {
+        rt::for_each_bytecode<false>(co, [&](const rt::DecodedBc& ins) {
             if (prev_frame_zero_arg && ins.base_op == CALL && ins.arg == 0) {
                 uses_zero_arg = true;
                 return false;
@@ -1298,7 +1306,7 @@ struct MixedSsaCompiler {
         if (co->co_kwonlyargcount != 0 || co->co_nfreevars > 0 || co->co_ncellvars > 0) return false;
         if (co->co_flags & (CO_VARARGS | CO_VARKEYWORDS | CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR)) return false;
         if (Py_SIZE(co) > 450 || code_uses_frame_reflection(co)) return false;
-        return rt::for_each_bytecode(co, [](const rt::DecodedBc& ins) {
+        return rt::for_each_bytecode<false>(co, [](const rt::DecodedBc& ins) {
             const uint8_t b = ins.base_op;
             return !(b == FOR_ITER || b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT ||
                      b == PUSH_EXC_INFO || b == WITH_EXCEPT_START || b == YIELD_VALUE || b == SEND ||
@@ -1307,28 +1315,32 @@ struct MixedSsaCompiler {
         });
     }
 
-    bool resolve_inline_args(PyFunctionObject* fn, PyCodeObject* co, std::vector<BVal>& args) {
+    bool resolve_inline_args(PyFunctionObject* fn, PyCodeObject* co, ArenaVec<BVal>& args) {
+        if (arena.oom()) return false;
         const int exp = co->co_argcount;
         if (int(args.size()) == exp) return true;
         if (int(args.size()) > exp || !fn->func_defaults || !PyTuple_Check(fn->func_defaults)) return false;
         int ndef = int(PyTuple_GET_SIZE(fn->func_defaults)), min_a = exp - ndef;
         if (int(args.size()) < min_a) return false;
-        for (int i = int(args.size()); i < exp; ++i)
-            args.push_back(load_const_val(PyTuple_GET_ITEM(fn->func_defaults, i - min_a)));
-        return true;
+        for (int i = int(args.size()); i < exp; ++i) {
+            if (!args.push_back(load_const_val(PyTuple_GET_ITEM(fn->func_defaults, i - min_a)))) return false;
+        }
+        return !arena.oom();
     }
 
-    bool compile_frame(PyFunctionObject* fn, PyCodeObject* co, const std::vector<BVal>& init_args,
-                       const std::vector<LocalHome>& root_homes, const ankerl::unordered_dense::set<std::string>& mut_attrs,
-                       int depth, BVal& out_inline_ret);
+    bool compile_frame(PyFunctionObject* fn, PyCodeObject* co, std::span<const BVal> init_args,
+                       std::span<const LocalHome> root_homes, const ArenaHashSet<std::string_view>& mut_attrs,
+                       int depth, BVal& out_inline_ret, const BytecodeCfg* precomputed_cfg = nullptr);
 
-    BVal eval_call(const BVal& fn_val, const BVal& self_val, std::vector<BVal>& pos_args, PyObject* kwnames,
-                   const ankerl::unordered_dense::set<std::string>& mut_attrs, int depth, bool discard_result = false, int dest_pyslot = -1) {
+    BVal eval_call(const BVal& fn_val, const BVal& self_val, std::span<const BVal> pos_args, PyObject* kwnames,
+                   const ArenaHashSet<std::string_view>& mut_attrs, int depth, bool discard_result = false, int dest_pyslot = -1) {
         const bool has_self = (self_val.kind != BKind::NullMarker);
-        std::vector<BVal> full_args;
-        full_args.reserve(pos_args.size() + 1);
-        if (has_self) full_args.push_back(self_val);
-        for (const auto& a : pos_args) full_args.push_back(a);
+        ArenaVec<BVal> full_args(arena);
+        if (!full_args.reserve(pos_args.size() + 1)) return BVal::make_pad();
+        if (has_self && !full_args.push_back(self_val)) return BVal::make_pad();
+        for (const auto& a : pos_args) {
+            if (!full_args.push_back(a)) return BVal::make_pad();
+        }
 
         // 0. Direct Self-Recursion (`CallSelfI64` PC-relative native branch, zero trampoline/MRO!)
         bool is_direct_self = false;
@@ -1342,7 +1354,7 @@ struct MixedSsaCompiler {
         }
         if (is_direct_self) {
             seen_side_effect = true;
-            if (unboxed_self_rec && int(inner_param_kinds.size()) == int(full_args.size()) && full_args.size() <= 4) {
+            if (unboxed_self_rec && inner_param_count == full_args.size() && full_args.size() <= 4) {
                 std::array<uint16_t, 6> ca{kInvalidVReg, kInvalidVReg, kInvalidVReg, kInvalidVReg, kInvalidVReg, kInvalidVReg};
                 bool ok_args = true;
                 for (size_t i = 0; i < full_args.size(); ++i) {
@@ -1455,65 +1467,68 @@ struct MixedSsaCompiler {
                 uint16_t saved_root_self = v_root_self;
                 auto saved_pmap = std::move(promoted_self_map);
                 auto saved_pfields = std::move(promoted_self_fields);
-                promoted_self_map.clear();
-                promoted_self_fields.clear();
+                promoted_self_map = ArenaHashMap<std::string_view, size_t>(arena);
+                promoted_self_fields = ArenaVec<PromotedSelfField>(arena);
                 bool did_inline_promote = false;
                 if (guard_cls && (guard_cls->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
                     // Check if mco has no external calls that could alias/mutate self fields
-                    ankerl::unordered_dense::set<std::string> m_mut;
-                    std::vector<bool> m_mp(size_t(mco->co_argcount), false);
-                    bool m_rec = false, m_ext = false;
-                    scan_mutations(mfn, 0, m_mut, m_mp, m_rec, guard_cls, &m_ext);
-                    if (!m_ext && !m_rec) {
-                        if (guard_cls->tp_flags & Py_TPFLAGS_INLINE_VALUES) {
+                    ArenaHashSet<std::string_view> m_mut(arena);
+                    ArenaVec<uint8_t> m_mp(arena);
+                    if (m_mp.resize_zeroed(size_t(mco->co_argcount))) {
+                        bool m_rec = false, m_ext = false;
+                        scan_mutations(arena, mfn, 0, m_mut, m_mp, m_rec, guard_cls, &m_ext);
+                        if (!m_ext && !m_rec && !arena.oom()) {
+                            if (guard_cls->tp_flags & Py_TPFLAGS_INLINE_VALUES) {
 #if !defined(Py_GIL_DISABLED)
-                            uint16_t md = mp.ld_i64(self_o, -24, cur_line);
-                            mp.emit({.op = MachOp::BranchNonZero, .lhs = md, .target_label = slow_m, .py_line = cur_line});
+                                uint16_t md = mp.ld_i64(self_o, -24, cur_line);
+                                mp.emit({.op = MachOp::BranchNonZero, .lhs = md, .target_label = slow_m, .py_line = cur_line});
 #endif
-                            uint16_t vb = mp.new_vreg(false);
-                            mp.emit({.op = MachOp::LoadU8, .dst = vb, .lhs = mp.add_imm(self_o, int32_t(guard_cls->tp_basicsize), cur_line), .imm32 = 3, .py_line = cur_line});
-                            mp.emit({.op = MachOp::BranchZero, .lhs = vb, .target_label = slow_m, .py_line = cur_line});
-                        }
-                        ankerl::unordered_dense::set<std::string> seen_m;
-                        rt::for_each_bytecode(mco, [&](const rt::DecodedBc& ins) {
-                            if ((ins.base_op == LOAD_ATTR && !(ins.arg & 1)) || ins.base_op == STORE_ATTR) {
-                                int nidx = (ins.base_op == LOAD_ATTR) ? (ins.arg >> 1) : ins.arg;
-                                if (nidx < PyTuple_GET_SIZE(mco->co_names)) {
-                                    PyObject* nm_o = PyTuple_GET_ITEM(mco->co_names, nidx);
-                                    const char* nm_c = PyUnicode_AsUTF8(nm_o);
-                                    if (!nm_c || seen_m.count(nm_c)) return true;
-                                    seen_m.insert(nm_c);
-                                    AttrLayout lay = resolve_attr_offset(guard_cls, nm_o);
-                                    if (!lay.found || !lay.can_store) return true;
-                                    ValType fvt = infer_class_attr_hint(guard_cls, nm_o).vt;
-                                    if (fvt != ValType::Int64 && fvt != ValType::Float64) return true;
-                                    uint16_t sv = mp.ld_i64(self_o, lay.offset, cur_line);
-                                    mp.emit({.op = MachOp::BranchZero, .lhs = sv, .target_label = slow_m, .py_line = cur_line});
-                                    uint16_t uv = (fvt == ValType::Float64)
-                                        ? emit_unbox_f64(mp, sv, ok_slot, slow_m, cur_line, false)
-                                        : emit_unbox_i64(mp, sv, ok_slot, slow_m, cur_line);
-                                    uint16_t reg_v = mp.new_vreg(fvt == ValType::Float64);
-                                    mp.emit({.op = (fvt == ValType::Float64) ? MachOp::MovF64 : MachOp::MovReg, .dst = reg_v, .lhs = uv, .py_line = cur_line});
-                                    promoted_self_map[nm_c] = promoted_self_fields.size();
-                                    promoted_self_fields.push_back({nm_o, lay.offset, fvt, reg_v, false});
-                                    did_inline_promote = true;
-                                }
+                                uint16_t vb = mp.new_vreg(false);
+                                mp.emit({.op = MachOp::LoadU8, .dst = vb, .lhs = mp.add_imm(self_o, int32_t(guard_cls->tp_basicsize), cur_line), .imm32 = 3, .py_line = cur_line});
+                                mp.emit({.op = MachOp::BranchZero, .lhs = vb, .target_label = slow_m, .py_line = cur_line});
                             }
-                            return true;
-                        });
-                        if (did_inline_promote) v_root_self = self_o;
+                            ArenaHashSet<std::string_view> seen_m(arena);
+                            rt::for_each_bytecode<false>(mco, [&](const rt::DecodedBc& ins) {
+                                if (arena.oom()) return false;
+                                if ((ins.base_op == LOAD_ATTR && !(ins.arg & 1)) || ins.base_op == STORE_ATTR) {
+                                    int nidx = (ins.base_op == LOAD_ATTR) ? (ins.arg >> 1) : ins.arg;
+                                    if (nidx < PyTuple_GET_SIZE(mco->co_names)) {
+                                        PyObject* nm_o = PyTuple_GET_ITEM(mco->co_names, nidx);
+                                        const std::string_view nm_sv = rt::py_unicode_sv(nm_o);
+                                        if (nm_sv.empty() || seen_m.contains(nm_sv)) return true;
+                                        if (!seen_m.insert(nm_sv)) return false;
+                                        AttrLayout lay = resolve_attr_offset(guard_cls, nm_o);
+                                        if (!lay.found || !lay.can_store) return true;
+                                        ValType fvt = infer_class_attr_hint(guard_cls, nm_o).vt;
+                                        if (fvt != ValType::Int64 && fvt != ValType::Float64) return true;
+                                        uint16_t sv = mp.ld_i64(self_o, lay.offset, cur_line);
+                                        mp.emit({.op = MachOp::BranchZero, .lhs = sv, .target_label = slow_m, .py_line = cur_line});
+                                        uint16_t uv = (fvt == ValType::Float64)
+                                            ? emit_unbox_f64(mp, sv, ok_slot, slow_m, cur_line, false)
+                                            : emit_unbox_i64(mp, sv, ok_slot, slow_m, cur_line);
+                                        uint16_t reg_v = mp.new_vreg(fvt == ValType::Float64);
+                                        mp.emit({.op = (fvt == ValType::Float64) ? MachOp::MovF64 : MachOp::MovReg, .dst = reg_v, .lhs = uv, .py_line = cur_line});
+                                        const size_t pf_idx = promoted_self_fields.size();
+                                        if (!promoted_self_fields.push_back({nm_o, lay.offset, fvt, reg_v, false})) return false;
+                                        if (!promoted_self_map.insert(nm_sv, pf_idx)) return false;
+                                        did_inline_promote = true;
+                                    }
+                                }
+                                return true;
+                            });
+                            if (did_inline_promote) v_root_self = self_o;
+                        }
                     }
                 }
 
                 BVal guarded_self = BVal::make_obj(self_o, nullptr, guard_cls, self_val.elem_vt, nullptr, true);
-                std::vector<BVal> iargs;
-                iargs.reserve(pos_args.size() + 1);
-                iargs.push_back(guarded_self);
-                for (const auto& pa : pos_args) iargs.push_back(pa);
+                ArenaVec<BVal> iargs(arena);
+                bool iargs_ok = !arena.oom() && iargs.reserve(pos_args.size() + 1) && iargs.push_back(guarded_self);
+                for (size_t pi = 0; iargs_ok && pi < pos_args.size(); ++pi) iargs_ok = iargs.push_back(pos_args[pi]);
                 BVal inl_ret;
-                const bool inl_ok = resolve_inline_args(mfn, mco, iargs) &&
-                    compile_frame(mfn, mco, iargs, {}, mut_attrs, depth + 1, inl_ret) &&
-                    !emitted_forbidden_bail && !retry_without_sroa &&
+                const bool inl_ok = iargs_ok && resolve_inline_args(mfn, mco, iargs) &&
+                    compile_frame(mfn, mco, iargs.span(), {}, mut_attrs, depth + 1, inl_ret) &&
+                    !emitted_forbidden_bail && !retry_without_sroa && !arena.oom() &&
                     (discard_result || inl_ret.kind == BKind::Scalar || inl_ret.kind == BKind::PyObj);
                 if (inl_ok && did_inline_promote) {
                     for (const auto& pf : promoted_self_fields) {
@@ -1797,21 +1812,22 @@ struct MixedSsaCompiler {
                         if (can_inline_callee(ifn, ico, depth + 1)) {
                             Checkpoint ck = save_ckpt();
                             bool prev_retry_sroa = retry_without_sroa;
-                            int sid = int(sroa_objs.size());
-                            sroa_objs.push_back(VirtualObjState{tp, sch, {}, {}, false, kInvalidVReg});
-                            BVal vself; vself.kind = BKind::VirtStruct; vself.sroa_id = sid; vself.exact_tp = tp;
-                            std::vector<BVal> iargs; iargs.reserve(full_args.size() + 1);
-                            iargs.push_back(vself);
-                            for (const auto& a : full_args) iargs.push_back(a);
-                            BVal dummy_ret;
-                            if (resolve_inline_args(ifn, ico, iargs) &&
-                                compile_frame(ifn, ico, iargs, {}, mut_attrs, depth + 1, dummy_ret)) {
-                                bool all_init = !sroa_objs[size_t(sid)].escaped;
-                                for (int i = 0; i < sroa_objs[size_t(sid)].schema.num_fields; ++i)
-                                    all_init &= sroa_objs[size_t(sid)].init[size_t(i)];
-                                if (all_init) {
-                                    unit.intrinsics.push_back({cur_line, "sroa_virt_struct", tp->tp_name});
-                                    return vself;
+                            const int sid = int(sroa_objs.size());
+                            if (sroa_objs.push_back(VirtualObjState{tp, sch, {}, {}, false, kInvalidVReg})) {
+                                BVal vself; vself.kind = BKind::VirtStruct; vself.sroa_id = sid; vself.exact_tp = tp;
+                                ArenaVec<BVal> iargs(arena);
+                                bool iargs_ok = iargs.reserve(full_args.size() + 1) && iargs.push_back(vself);
+                                for (size_t fi = 0; iargs_ok && fi < full_args.size(); ++fi) iargs_ok = iargs.push_back(full_args[fi]);
+                                BVal dummy_ret;
+                                if (iargs_ok && resolve_inline_args(ifn, ico, iargs) &&
+                                    compile_frame(ifn, ico, iargs.span(), {}, mut_attrs, depth + 1, dummy_ret) && !arena.oom()) {
+                                    bool all_init = !sroa_objs[size_t(sid)].escaped;
+                                    for (int i = 0; i < sroa_objs[size_t(sid)].schema.num_fields; ++i)
+                                        all_init &= sroa_objs[size_t(sid)].init[size_t(i)];
+                                    if (all_init) {
+                                        unit.intrinsics.push_back({cur_line, "sroa_virt_struct", tp->tp_name});
+                                        return vself;
+                                    }
                                 }
                             }
                             retry_without_sroa = prev_retry_sroa;
@@ -1839,14 +1855,13 @@ struct MixedSsaCompiler {
                             mp.emit({.op = MachOp::BranchZero, .lhs = raw_inst, .target_label = lbl_callee_exc, .py_line = cur_line});
                             uint16_t held_inst = keep_in_nursery(raw_inst);
                             BVal inst_bv = BVal::make_obj(held_inst, nullptr, tp, ValType::Unknown, nullptr, false);
-                            std::vector<BVal> iargs;
-                            iargs.reserve(full_args.size() + 1);
-                            iargs.push_back(inst_bv);
-                            for (const auto& a : full_args) iargs.push_back(a);
+                            ArenaVec<BVal> iargs(arena);
+                            bool iargs_ok = iargs.reserve(full_args.size() + 1) && iargs.push_back(inst_bv);
+                            for (size_t fi = 0; iargs_ok && fi < full_args.size(); ++fi) iargs_ok = iargs.push_back(full_args[fi]);
                             BVal dummy_ret;
-                            if (resolve_inline_args(ifn, ico, iargs) &&
-                                compile_frame(ifn, ico, iargs, {}, mut_attrs, depth + 1, dummy_ret) &&
-                                !retry_without_sroa) {
+                            if (iargs_ok && resolve_inline_args(ifn, ico, iargs) &&
+                                compile_frame(ifn, ico, iargs.span(), {}, mut_attrs, depth + 1, dummy_ret) &&
+                                !retry_without_sroa && !arena.oom()) {
                                 seen_side_effect = true;
                                 if (ifn->func_globals != root_fn->func_globals) unit.watched_dicts.push_back(ifn->func_globals);
                                 unit.intrinsics.push_back({cur_line, "fast_alloc_init", tp->tp_name});
@@ -1868,11 +1883,13 @@ struct MixedSsaCompiler {
                 auto* cco = reinterpret_cast<PyCodeObject*>(cfn->func_code);
                 if (can_inline_callee(cfn, cco, depth + 1)) {
                     Checkpoint ck = save_ckpt();
-                    std::vector<BVal> iargs = full_args;
+                    ArenaVec<BVal> iargs(arena);
+                    bool iargs_ok = iargs.reserve(full_args.size());
+                    for (size_t fi = 0; iargs_ok && fi < full_args.size(); ++fi) iargs_ok = iargs.push_back(full_args[fi]);
                     BVal inl_ret;
-                    if (resolve_inline_args(cfn, cco, iargs) &&
-                        compile_frame(cfn, cco, iargs, {}, mut_attrs, depth + 1, inl_ret) &&
-                        !retry_without_sroa) {
+                    if (iargs_ok && resolve_inline_args(cfn, cco, iargs) &&
+                        compile_frame(cfn, cco, iargs.span(), {}, mut_attrs, depth + 1, inl_ret) &&
+                        !retry_without_sroa && !arena.oom()) {
                         if (cfn->func_globals != root_fn->func_globals) unit.watched_dicts.push_back(cfn->func_globals);
                         unit.intrinsics.push_back({cur_line, "inline_py_func", PyUnicode_AsUTF8(cco->co_qualname) ? PyUnicode_AsUTF8(cco->co_qualname) : "fn"});
                         ++unit.fast_ops;
@@ -1995,29 +2012,32 @@ struct MixedSsaCompiler {
         bool un, se;
     };
     Checkpoint save_ckpt() const {
-        return {mp.insts.size(), mp.const_pool.size(), unit.ssa_insts.size(), unit.ssa_dump.size(),
-                unit.intrinsics.size(), unit.missed_opts.size(), unit.owned_py_refs.size(), sroa_objs.size(),
+        const auto* ins = unit.inspect_data.get();
+        return {mp.insts.size(), mp.const_pool.size(), ins ? ins->ssa_insts.size() : 0u, ins ? ins->ssa_dump.size() : 0u,
+                unit.intrinsics.size(), ins ? ins->missed_opts.size() : 0u, unit.owned_py_refs.size(), sroa_objs.size(),
                 unit.attr_pics.size(), unit.meth_pics.size(), unit.watched_dicts.size(),
                 mp.num_vregs, mp.num_labels, num_pyslots, used_py_nursery, seen_side_effect};
     }
     void restore_ckpt(const Checkpoint& c) {
-        mp.insts.resize(c.insts_n);
-        mp.const_pool.resize(c.cp_n);
+        (void)mp.insts.resize(c.insts_n);
+        (void)mp.const_pool.resize(c.cp_n);
         mp.num_vregs = c.nv;
-        mp.vreg_is_float.resize(c.nv);
+        (void)mp.vreg_is_float.resize(c.nv);
         mp.num_labels = c.nl;
         num_pyslots = c.nps;
         mp.truncate_slot_array(pyslot_arr, uint32_t(c.nps));
         used_py_nursery = c.un;
         seen_side_effect = c.se;
-        sroa_objs.resize(c.sroa_n);
+        (void)sroa_objs.resize(c.sroa_n); // shrink-only: never allocates
         unit.attr_pics.resize(c.apic_n);
         unit.meth_pics.resize(c.mpic_n);
         unit.watched_dicts.resize(c.wd_n);
-        unit.ssa_insts.resize(c.ssa_n);
-        unit.ssa_dump.resize(c.dump_n);
+        if (unit.inspect_data) {
+            unit.inspect_data->ssa_insts.resize(c.ssa_n);
+            unit.inspect_data->ssa_dump.resize(c.dump_n);
+            unit.inspect_data->missed_opts.resize(c.miss_n);
+        }
         unit.intrinsics.resize(c.intr_n);
-        unit.missed_opts.resize(c.miss_n);
         while (unit.owned_py_refs.size() > c.refs_n) { Py_XDECREF(unit.owned_py_refs.back()); unit.owned_py_refs.pop_back(); }
     }
 
@@ -2052,9 +2072,9 @@ struct MixedSsaCompiler {
 
 
     bool try_emit_spliced_vec_loop(
-        size_t for_idx, const BVal& it, const std::vector<rt::DecodedBc>& dec_code,
-        const BytecodeCfg& cfg, std::vector<BVal>& cur_locals,
-        const std::vector<LocalHome>& homes, PyCodeObject* co, PyFunctionObject* fn) {
+        size_t for_idx, const BVal& it, const ArenaVec<rt::DecodedBc>& dec_code,
+        const BytecodeCfg& cfg, ArenaVec<BVal>& cur_locals,
+        const ArenaVec<LocalHome>& homes, PyCodeObject* co, PyFunctionObject* fn) {
         if (it.kind != BKind::RangeIter || !it.pos_step || !it.has_ci || it.ci != 1) return false;
         const Py_ssize_t hdr_pc = dec_code[for_idx].pc;
         // Find matching single straight-line JUMP_BACKWARD to hdr_pc
@@ -2069,28 +2089,33 @@ struct MixedSsaCompiler {
                 b == POP_JUMP_IF_FALSE || b == POP_JUMP_IF_TRUE || b == POP_JUMP_IF_NONE || b == POP_JUMP_IF_NOT_NONE ||
                 b == RETURN_VALUE || b == RAISE_VARARGS)
                 return false;
-            if (k > for_idx + 1 && cfg.join_pcs.count(dec_code[k].pc)) return false;
+            if (k > for_idx + 1 && cfg.is_join(dec_code[k].pc)) return false;
         }
         if (back_idx <= for_idx + 2) return false;
         if (dec_code[for_idx + 1].base_op != STORE_FAST) return false;
         const int iv_slot = dec_code[for_idx + 1].arg;
 
-        // Collect locals written inside the loop body
-        ankerl::unordered_dense::set<int> written_locals;
+        // Collect locals written inside the loop body (direct 64-bit bitmask, zero heap alloc)
+        uint64_t written_mask = 0;
         for (size_t k = for_idx + 2; k < back_idx; ++k) {
             uint8_t b = dec_code[k].base_op; int a = dec_code[k].arg;
-            if (b == STORE_FAST) written_locals.insert(a);
-            else if (b == STORE_FAST_LOAD_FAST) written_locals.insert((a >> 4) & 0xF);
-            else if (b == STORE_FAST_STORE_FAST) return false;
+            if (b == STORE_FAST) {
+                if (a < 0 || a >= 64) return false;
+                written_mask |= (1ULL << a);
+            } else if (b == STORE_FAST_LOAD_FAST) {
+                int s = (a >> 4) & 0xF;
+                written_mask |= (1ULL << s);
+            } else if (b == STORE_FAST_STORE_FAST) return false;
         }
-        if (written_locals.count(iv_slot) || written_locals.size() > 1) return false;
-        const int red_slot = written_locals.empty() ? -1 : *written_locals.begin();
+        if ((iv_slot >= 0 && iv_slot < 64 && ((written_mask >> iv_slot) & 1ULL)) ||
+            (written_mask & (written_mask - 1ULL)) != 0) return false;
+        const int red_slot = (written_mask == 0) ? -1 : int(std::countr_zero(written_mask));
         if (red_slot >= 0 && (homes[size_t(red_slot)].kind != HomeKind::Float64 || cur_locals[size_t(red_slot)].kind != BKind::Scalar))
             return false;
 
-        VecDagBuilder dag;
+        VecDagBuilder dag(arena);
         struct StoreOp { int row_node; int base_inv_node; int32_t shift; int val_node; };
-        std::vector<StoreOp> stores;
+        ArenaVec<StoreOp> stores(arena);
         int red_val_node = -1;
         bool red_is_sub = false;
         int red_acc_leaf = -1;
@@ -2129,20 +2154,27 @@ struct MixedSsaCompiler {
 
         enum class FnTag : uint8_t { None = 0, Abs, Sqrt, Min, Max, Flt };
         struct SymItem { int node = -1; FnTag fn = FnTag::None; bool is_null = false, is_self = false; };
-        std::vector<SymItem> stk;
+        ArenaVec<SymItem> stk(arena);
         auto pop_s = [&]() -> SymItem { SymItem x = stk.back(); stk.pop_back(); return x; };
+        auto push_s = [&](const SymItem& x) noexcept -> bool { return stk.push_back(x); };
+        auto push_node = [&](const VecDagBuilder::Node& n) noexcept -> bool {
+            const int id = dag.add_node(n);
+            return id >= 0 && stk.push_back({id});
+        };
 
         for (size_t k = for_idx + 2; k < back_idx; ++k) {
+            if (arena.oom()) return false;
             const uint8_t b = dec_code[k].base_op;
             const int a = dec_code[k].arg;
             switch (b) {
                 case NOP: case NOT_TAKEN: break;
-                case PUSH_NULL: stk.push_back({-1, FnTag::None, true, false}); break;
-                case COPY: if (a <= 0 || int(stk.size()) < a) return false; stk.push_back(stk[stk.size() - size_t(a)]); break;
+                case PUSH_NULL: if (!push_s({-1, FnTag::None, true, false})) return false; break;
+                case COPY: if (a <= 0 || int(stk.size()) < a || !push_s(stk[stk.size() - size_t(a)])) return false; break;
                 case SWAP: if (a < 2 || int(stk.size()) < a) return false; std::swap(stk.back(), stk[stk.size() - size_t(a)]); break;
                 case LOAD_SMALL_INT: {
                     VecDagBuilder::Node n{}; n.kind = VecDagBuilder::Kind::InvInt; n.has_const = true; n.const_i = a;
-                    stk.push_back({dag.add_node(n)}); break;
+                    if (!push_node(n)) return false;
+                    break;
                 }
                 case LOAD_CONST: {
                     PyObject* c = PyTuple_GET_ITEM(co->co_consts, a);
@@ -2152,19 +2184,20 @@ struct MixedSsaCompiler {
                         int ov = 0; long long iv = PyLong_AsLongLongAndOverflow(c, &ov); if (ov) return false;
                         n.kind = VecDagBuilder::Kind::InvInt; n.has_const = true; n.const_i = iv;
                     } else return false;
-                    stk.push_back({dag.add_node(n)}); break;
+                    if (!push_node(n)) return false;
+                    break;
                 }
                 case LOAD_FAST: case LOAD_FAST_BORROW: {
-                    if (a == 0 && !hoisted_self_attrs.empty()) { stk.push_back({-1, FnTag::None, false, true}); break; }
-                    int nd = read_slot_node(a); if (nd < 0) return false;
-                    stk.push_back({nd}); break;
+                    if (a == 0 && !hoisted_self_attrs.empty()) { if (!push_s({-1, FnTag::None, false, true})) return false; break; }
+                    int nd = read_slot_node(a); if (nd < 0 || !push_s({nd})) return false;
+                    break;
                 }
                 case LOAD_FAST_LOAD_FAST: case LOAD_FAST_BORROW_LOAD_FAST_BORROW: {
                     int s0 = (a >> 4) & 0xF, s1 = a & 0xF;
-                    if (s0 == 0 && !hoisted_self_attrs.empty()) stk.push_back({-1, FnTag::None, false, true});
-                    else { int n0 = read_slot_node(s0); if (n0 < 0) return false; stk.push_back({n0}); }
-                    if (s1 == 0 && !hoisted_self_attrs.empty()) stk.push_back({-1, FnTag::None, false, true});
-                    else { int n1 = read_slot_node(s1); if (n1 < 0) return false; stk.push_back({n1}); }
+                    if (s0 == 0 && !hoisted_self_attrs.empty()) { if (!push_s({-1, FnTag::None, false, true})) return false; }
+                    else { int n0 = read_slot_node(s0); if (n0 < 0 || !push_s({n0})) return false; }
+                    if (s1 == 0 && !hoisted_self_attrs.empty()) { if (!push_s({-1, FnTag::None, false, true})) return false; }
+                    else { int n1 = read_slot_node(s1); if (n1 < 0 || !push_s({n1})) return false; }
                     break;
                 }
                 case STORE_FAST: {
@@ -2176,10 +2209,12 @@ struct MixedSsaCompiler {
                     else if (rn.kind == VecDagBuilder::Kind::VecSub && rn.lhs == red_acc_leaf) { red_val_node = rn.rhs; red_is_sub = true; }
                     else if (rn.kind == VecDagBuilder::Kind::VecFma && rn.acc == red_acc_leaf) {
                         VecDagBuilder::Node mn{}; mn.kind = VecDagBuilder::Kind::VecMul; mn.lhs = rn.lhs; mn.rhs = rn.rhs;
-                        red_val_node = dag.add_node(mn); red_is_sub = false;
+                        red_val_node = dag.add_node(mn); if (red_val_node < 0) return false;
+                        red_is_sub = false;
                     } else if (rn.kind == VecDagBuilder::Kind::VecFnma && rn.acc == red_acc_leaf) {
                         VecDagBuilder::Node mn{}; mn.kind = VecDagBuilder::Kind::VecMul; mn.lhs = rn.lhs; mn.rhs = rn.rhs;
-                        red_val_node = dag.add_node(mn); red_is_sub = true;
+                        red_val_node = dag.add_node(mn); if (red_val_node < 0) return false;
+                        red_is_sub = true;
                     } else return false;
                     break;
                 }
@@ -2187,16 +2222,16 @@ struct MixedSsaCompiler {
                     if (stk.empty() || (a & 1)) return false;
                     SymItem base = pop_s();
                     if (!base.is_self) return false;
-                    const char* anm = PyUnicode_AsUTF8(PyTuple_GET_ITEM(co->co_names, a >> 1));
-                    if (!anm) return false;
-                    auto hit = hoisted_self_attrs.find(anm);
-                    if (hit == hoisted_self_attrs.end()) return false;
-                    const BVal& hv = hit->second;
+                    const std::string_view anm = rt::py_unicode_sv(PyTuple_GET_ITEM(co->co_names, a >> 1));
+                    if (anm.empty()) return false;
+                    const BVal* hit = hoisted_self_attrs.find(anm);
+                    if (!hit) return false;
+                    const BVal& hv = *hit;
                     VecDagBuilder::Node n{};
                     if (hv.kind == BKind::Scalar && hv.vt == ValType::Float64) { n.kind = VecDagBuilder::Kind::InvF64; n.inv_vreg = hv.vreg; }
                     else if (hv.kind == BKind::Scalar && hv.vt == ValType::Int64) { n.kind = VecDagBuilder::Kind::InvInt; n.inv_vreg = hv.vreg; }
                     else return false;
-                    stk.push_back({dag.add_node(n)});
+                    if (!push_node(n)) return false;
                     break;
                 }
                 case LOAD_GLOBAL: {
@@ -2211,33 +2246,34 @@ struct MixedSsaCompiler {
                         PyObject* g = PyDict_GetItemWithError(fn->func_globals, nm); PyErr_Clear();
                         if (g && PyFloat_CheckExact(g)) {
                             VecDagBuilder::Node n{}; n.kind = VecDagBuilder::Kind::InvF64; n.has_const = true; n.const_f = PyFloat_AS_DOUBLE(g);
-                            stk.push_back({dag.add_node(n)});
-                            if (a & 1) stk.push_back({-1, FnTag::None, true, false});
+                            if (!push_node(n)) return false;
+                            if ((a & 1) && !push_s({-1, FnTag::None, true, false})) return false;
                             break;
                         }
                     }
                     if (ft == FnTag::None) return false;
-                    stk.push_back({-1, ft});
-                    if (a & 1) stk.push_back({-1, FnTag::None, true, false});
+                    if (!push_s({-1, ft})) return false;
+                    if ((a & 1) && !push_s({-1, FnTag::None, true, false})) return false;
                     break;
                 }
                 case CALL: {
                     if (int(stk.size()) < a + 2) return false;
-                    std::vector<SymItem> cargs(static_cast<size_t>(a));
+                    ArenaVec<SymItem> cargs(arena);
+                    if (!cargs.resize(static_cast<size_t>(a))) return false;
                     for (int i = a - 1; i >= 0; --i) cargs[size_t(i)] = pop_s();
                     SymItem slf = pop_s(), fn_it = pop_s();
                     if (!slf.is_null || fn_it.fn == FnTag::None) return false;
-                    if (fn_it.fn == FnTag::Flt && a == 1 && cargs[0].node >= 0) { stk.push_back(cargs[0]); break; }
+                    if (fn_it.fn == FnTag::Flt && a == 1 && cargs[0].node >= 0) { if (!push_s(cargs[0])) return false; break; }
                     if ((fn_it.fn == FnTag::Abs || fn_it.fn == FnTag::Sqrt) && a == 1 && cargs[0].node >= 0) {
                         int v0 = dag.ensure_vec(cargs[0].node); if (v0 < 0) return false;
                         VecDagBuilder::Node u{}; u.kind = (fn_it.fn == FnTag::Abs) ? VecDagBuilder::Kind::VecAbs : VecDagBuilder::Kind::VecSqrt;
-                        u.lhs = v0; stk.push_back({dag.add_node(u)}); break;
+                        u.lhs = v0; if (!push_node(u)) return false; break;
                     }
                     if ((fn_it.fn == FnTag::Min || fn_it.fn == FnTag::Max) && a == 2 && cargs[0].node >= 0 && cargs[1].node >= 0) {
                         int v0 = dag.ensure_vec(cargs[0].node), v1 = dag.ensure_vec(cargs[1].node);
                         if (v0 < 0 || v1 < 0) return false;
                         VecDagBuilder::Node m{}; m.kind = (fn_it.fn == FnTag::Min) ? VecDagBuilder::Kind::VecMin : VecDagBuilder::Kind::VecMax;
-                        m.lhs = v0; m.rhs = v1; stk.push_back({dag.add_node(m)}); break;
+                        m.lhs = v0; m.rhs = v1; if (!push_node(m)) return false; break;
                     }
                     return false;
                 }
@@ -2247,15 +2283,15 @@ struct MixedSsaCompiler {
                     const auto& xn = dag.nodes[size_t(x)];
                     if (xn.kind == VecDagBuilder::Kind::InvInt && xn.has_const) {
                         VecDagBuilder::Node n{}; n.kind = VecDagBuilder::Kind::InvInt; n.has_const = true; n.const_i = -xn.const_i;
-                        stk.push_back({dag.add_node(n)}); break;
+                        if (!push_node(n)) return false; break;
                     }
                     if (xn.kind == VecDagBuilder::Kind::InvF64 && xn.has_const) {
                         VecDagBuilder::Node n{}; n.kind = VecDagBuilder::Kind::InvF64; n.has_const = true; n.const_f = -xn.const_f;
-                        stk.push_back({dag.add_node(n)}); break;
+                        if (!push_node(n)) return false; break;
                     }
                     int vx = dag.ensure_vec(x); if (vx < 0) return false;
                     VecDagBuilder::Node u{}; u.kind = VecDagBuilder::Kind::VecNeg; u.lhs = vx;
-                    stk.push_back({dag.add_node(u)}); break;
+                    if (!push_node(u)) return false; break;
                 }
                 case BINARY_OP: {
                     if (stk.size() < 2) return false;
@@ -2273,7 +2309,7 @@ struct MixedSsaCompiler {
                             sub.tensor_id = ln.tensor_id; sub.rank_rem = uint8_t(ln.rank_rem - 1); sub.axis_idx = uint8_t(ln.axis_idx + 1);
                             sub.lhs = ls.node; sub.rhs = rs.node;
                             sub.row_key = ls.node * 131 + rs.node + 1;
-                            stk.push_back({dag.add_node(sub)});
+                            if (!push_node(sub)) return false;
                             break;
                         }
                         // Rank-1 leaf load: either loop-invariant index `A[i][k]` OR affine `iv + shift`!
@@ -2282,14 +2318,14 @@ struct MixedSsaCompiler {
                             VecDagBuilder::Node inv_ld{};
                             inv_ld.kind = VecDagBuilder::Kind::InvF64;
                             inv_ld.lhs = ls.node; inv_ld.rhs = rs.node; inv_ld.tensor_id = ln.tensor_id;
-                            stk.push_back({dag.add_node(inv_ld)});
+                            if (!push_node(inv_ld)) return false;
                             break;
                         }
                         if (rn.kind == VecDagBuilder::Kind::IvOffset && rn.shift >= -16 && rn.shift <= 16) {
                             VecDagBuilder::Node vld{};
                             vld.kind = VecDagBuilder::Kind::VecLoad;
                             vld.lhs = ls.node; vld.rhs = rn.rhs; vld.tensor_id = ln.tensor_id; vld.row_key = ln.row_key; vld.shift = rn.shift;
-                            stk.push_back({dag.add_node(vld)});
+                            if (!push_node(vld)) return false;
                             break;
                         }
                         return false;
@@ -2306,12 +2342,12 @@ struct MixedSsaCompiler {
                             VecDagBuilder::Node comb{}; comb.kind = VecDagBuilder::Kind::InvInt;
                             if (ivn.rhs < 0) {
                                 VecDagBuilder::Node z{}; z.kind = VecDagBuilder::Kind::InvInt; z.has_const = true; z.const_i = 0;
-                                comb.lhs = dag.add_node(z);
+                                comb.lhs = dag.add_node(z); if (comb.lhs < 0) return false;
                             } else comb.lhs = ivn.rhs;
                             comb.rhs = rs.node; comb.shift = bop;
-                            ivn.rhs = dag.add_node(comb);
+                            ivn.rhs = dag.add_node(comb); if (ivn.rhs < 0) return false;
                         }
-                        stk.push_back({dag.add_node(ivn)}); break;
+                        if (!push_node(ivn)) return false; break;
                     }
                     if (bop == 0 && rn.kind == VecDagBuilder::Kind::IvOffset && ln.kind == VecDagBuilder::Kind::InvInt) {
                         VecDagBuilder::Node ivn = rn;
@@ -2322,9 +2358,9 @@ struct MixedSsaCompiler {
                         } else {
                             VecDagBuilder::Node comb{}; comb.kind = VecDagBuilder::Kind::InvInt;
                             comb.lhs = ls.node; comb.rhs = ivn.rhs; comb.shift = 0;
-                            ivn.rhs = dag.add_node(comb);
+                            ivn.rhs = dag.add_node(comb); if (ivn.rhs < 0) return false;
                         }
-                        stk.push_back({dag.add_node(ivn)}); break;
+                        if (!push_node(ivn)) return false; break;
                     }
                     if (bop != 0 && bop != 10 && bop != 5 && bop != 11) return false;
                     // Loop-invariant scalar arithmetic stays loop-invariant (automatic LICM!)
@@ -2338,7 +2374,7 @@ struct MixedSsaCompiler {
                             inv.has_const = true;
                             inv.const_i = (bop == 0) ? (ln.const_i + rn.const_i) : (bop == 10 ? (ln.const_i - rn.const_i) : (ln.const_i * rn.const_i));
                         }
-                        stk.push_back({dag.add_node(inv)}); break;
+                        if (!push_node(inv)) return false; break;
                     }
                     if (ls.node == red_acc_leaf || rs.node == red_acc_leaf) {
                         int other = (ls.node == red_acc_leaf) ? rs.node : ls.node;
@@ -2347,19 +2383,19 @@ struct MixedSsaCompiler {
                             if (dag.nodes[size_t(vo)].kind == VecDagBuilder::Kind::VecMul) {
                                 VecDagBuilder::Node fma{}; fma.kind = VecDagBuilder::Kind::VecFma;
                                 fma.acc = red_acc_leaf; fma.lhs = dag.nodes[size_t(vo)].lhs; fma.rhs = dag.nodes[size_t(vo)].rhs;
-                                stk.push_back({dag.add_node(fma)}); break;
+                                if (!push_node(fma)) return false; break;
                             }
                             VecDagBuilder::Node ad{}; ad.kind = VecDagBuilder::Kind::VecAdd; ad.lhs = red_acc_leaf; ad.rhs = vo;
-                            stk.push_back({dag.add_node(ad)}); break;
+                            if (!push_node(ad)) return false; break;
                         }
                         if (bop == 10 && ls.node == red_acc_leaf) {
                             if (dag.nodes[size_t(vo)].kind == VecDagBuilder::Kind::VecMul) {
                                 VecDagBuilder::Node fnm{}; fnm.kind = VecDagBuilder::Kind::VecFnma;
                                 fnm.acc = red_acc_leaf; fnm.lhs = dag.nodes[size_t(vo)].lhs; fnm.rhs = dag.nodes[size_t(vo)].rhs;
-                                stk.push_back({dag.add_node(fnm)}); break;
+                                if (!push_node(fnm)) return false; break;
                             }
                             VecDagBuilder::Node sb{}; sb.kind = VecDagBuilder::Kind::VecSub; sb.lhs = red_acc_leaf; sb.rhs = vo;
-                            stk.push_back({dag.add_node(sb)}); break;
+                            if (!push_node(sb)) return false; break;
                         }
                         return false;
                     }
@@ -2369,22 +2405,22 @@ struct MixedSsaCompiler {
                     if (bop == 0 && dag.nodes[size_t(vr)].kind == VecDagBuilder::Kind::VecMul) {
                         VecDagBuilder::Node fma{}; fma.kind = VecDagBuilder::Kind::VecFma;
                         fma.acc = vl; fma.lhs = dag.nodes[size_t(vr)].lhs; fma.rhs = dag.nodes[size_t(vr)].rhs;
-                        stk.push_back({dag.add_node(fma)}); break;
+                        if (!push_node(fma)) return false; break;
                     }
                     if (bop == 0 && dag.nodes[size_t(vl)].kind == VecDagBuilder::Kind::VecMul) {
                         VecDagBuilder::Node fma{}; fma.kind = VecDagBuilder::Kind::VecFma;
                         fma.acc = vr; fma.lhs = dag.nodes[size_t(vl)].lhs; fma.rhs = dag.nodes[size_t(vl)].rhs;
-                        stk.push_back({dag.add_node(fma)}); break;
+                        if (!push_node(fma)) return false; break;
                     }
                     if (bop == 10 && dag.nodes[size_t(vr)].kind == VecDagBuilder::Kind::VecMul) {
                         VecDagBuilder::Node fnm{}; fnm.kind = VecDagBuilder::Kind::VecFnma;
                         fnm.acc = vl; fnm.lhs = dag.nodes[size_t(vr)].lhs; fnm.rhs = dag.nodes[size_t(vr)].rhs;
-                        stk.push_back({dag.add_node(fnm)}); break;
+                        if (!push_node(fnm)) return false; break;
                     }
                     VecDagBuilder::Node bn{};
                     bn.kind = (bop == 0) ? VecDagBuilder::Kind::VecAdd : (bop == 10 ? VecDagBuilder::Kind::VecSub : (bop == 5 ? VecDagBuilder::Kind::VecMul : VecDagBuilder::Kind::VecDiv));
                     bn.lhs = vl; bn.rhs = vr;
-                    stk.push_back({dag.add_node(bn)}); break;
+                    if (!push_node(bn)) return false; break;
                 }
                 case STORE_SUBSCR: {
                     if (stk.size() < 3 || red_slot >= 0) return false;
@@ -2395,13 +2431,13 @@ struct MixedSsaCompiler {
                     if (cn.kind != VecDagBuilder::Kind::RowView || cn.rank_rem != 1 || tensors[size_t(cn.tensor_id)].elem_vt != ValType::Float64) return false;
                     if (sn.kind != VecDagBuilder::Kind::IvOffset || sn.shift < -4 || sn.shift > 4) return false;
                     int vv = dag.ensure_vec(val.node); if (vv < 0) return false;
-                    stores.push_back({cont.node, sn.rhs, sn.shift, vv});
+                    if (!stores.push_back({cont.node, sn.rhs, sn.shift, vv})) return false;
                     break;
                 }
                 default: return false;
             }
         }
-        if (!stk.empty()) return false;
+        if (arena.oom() || !stk.empty()) return false;
         const bool is_reduce = (red_slot >= 0);
         if (is_reduce ? (red_val_node < 0 || !stores.empty()) : (stores.empty() || stores.size() > 2)) return false;
 
@@ -2418,42 +2454,46 @@ struct MixedSsaCompiler {
             }
         }
 
-        std::vector<substrate::VecStep> vec_steps;
-        std::vector<VecDagBuilder::TapeEntry> tape_entries;
+        ArenaVec<substrate::VecStep> vec_steps(arena);
+        ArenaVec<VecDagBuilder::TapeEntry> tape_entries(arena);
         if (is_reduce) {
             const auto& rvn = dag.nodes[size_t(red_val_node)];
             if (rvn.kind == VecDagBuilder::Kind::VecMul &&
                 dag.compute_need(rvn.lhs, 1) <= 3 && dag.compute_need(rvn.rhs, 2) <= 2) {
                 if (!dag.emit_schedule(rvn.lhs, 1, vec_steps, tape_entries)) return false;
                 if (!dag.emit_schedule(rvn.rhs, 2, vec_steps, tape_entries)) return false;
-                vec_steps.push_back({red_is_sub ? substrate::VecOp::FnmaF64 : substrate::VecOp::FmaF64, 0, 1, 2});
+                if (!vec_steps.push_back({red_is_sub ? substrate::VecOp::FnmaF64 : substrate::VecOp::FmaF64, 0, 1, 2})) return false;
             } else {
                 if (dag.compute_need(red_val_node, 1) > 3) return false;
                 if (!dag.emit_schedule(red_val_node, 1, vec_steps, tape_entries)) return false;
-                vec_steps.push_back({red_is_sub ? substrate::VecOp::SubF64 : substrate::VecOp::AddF64, 0, 0, 1});
+                if (!vec_steps.push_back({red_is_sub ? substrate::VecOp::SubF64 : substrate::VecOp::AddF64, 0, 0, 1})) return false;
             }
         } else {
             for (const auto& st_op : stores) {
                 if (dag.compute_need(st_op.val_node, 0) > 4) return false;
                 if (!dag.emit_schedule(st_op.val_node, 0, vec_steps, tape_entries)) return false;
-                vec_steps.push_back({substrate::VecOp::StoreF64, 0, 0, 0});
-                tape_entries.push_back({false, -1, st_op.row_node, st_op.base_inv_node, st_op.shift});
+                if (!vec_steps.push_back({substrate::VecOp::StoreF64, 0, 0, 0})) return false;
+                if (!tape_entries.push_back({false, -1, st_op.row_node, st_op.base_inv_node, st_op.shift})) return false;
             }
         }
-        if (tape_entries.size() > 16) return false;
+        if (tape_entries.size() > 16 || arena.oom()) return false;
 
         const auto& witness = substrate::witness_for_arch(target_arch);
         if (!witness.can_splice_f64()) return false;
         const int64_t vec_step = static_cast<int64_t>(witness.step_f64());
 
         substrate::CompiledArtifact vart = is_reduce
-            ? substrate::splice_vec_reduce_f64(vec_steps, witness)
-            : substrate::splice_vec_loop(vec_steps, witness);
-        if (!vart.ok()) return false;
+            ? substrate::splice_vec_reduce_f64(arena, vec_steps.span(), witness)
+            : substrate::splice_vec_loop(arena, vec_steps.span(), witness);
+        if (!vart.ok() || arena.oom()) return false;
 
         void* fn_entry = nullptr;
         if (target_arch == substrate::host_arch()) {
-            auto vh = materialize_single(vart, unit.qualname + "::vec_splice");
+            char vsym_buf[256];
+            const int vlen = std::snprintf(vsym_buf, sizeof(vsym_buf), "%.*s::vec_splice",
+                                           int(std::min<size_t>(unit.qualname.size(), 230u)), unit.qualname.data());
+            const std::string_view vsym(vsym_buf, vlen > 0 ? std::min<size_t>(size_t(vlen), sizeof(vsym_buf) - 1u) : 0u);
+            auto vh = materialize_single(vart, vsym);
             if (!vh.valid()) return false;
             fn_entry = vh.entry_as<void*>();
             unit.vec_kernels.push_back(std::move(vh));
@@ -2466,9 +2506,11 @@ struct MixedSsaCompiler {
         mp.br_cmp_imm(CondCode::Lt, cnt, static_cast<int32_t>(vec_step), skip_vec, cur_line);
         uint16_t vec_cnt = mp.bin_i64(MachOp::AndI64, cnt, mp.imm_i64(~(vec_step - 1LL), cur_line), cur_line);
 
-        ankerl::unordered_dense::map<int, uint16_t> mat_cache;
+        ArenaVec<uint16_t> mat_cache(arena);
+        if (!mat_cache.resize(dag.nodes.size() * 2u, kInvalidVReg)) return false;
         std::function<uint16_t(int, bool)> mat_inv = [&](int nid, bool as_f64) -> uint16_t {
-            if (auto it_c = mat_cache.find(nid * 2 + (as_f64 ? 1 : 0)); it_c != mat_cache.end()) return it_c->second;
+            const size_t cidx = size_t(nid) * 2u + (as_f64 ? 1u : 0u);
+            if (mat_cache[cidx] != kInvalidVReg) return mat_cache[cidx];
             const auto& nd = dag.nodes[size_t(nid)];
             uint16_t out_v = kInvalidVReg;
             if (nd.kind == VecDagBuilder::Kind::RowView) {
@@ -2515,7 +2557,7 @@ struct MixedSsaCompiler {
                     out_v = mp.bin_f64(mo, a, b, cur_line);
                 }
             }
-            mat_cache[nid * 2 + (as_f64 ? 1 : 0)] = out_v;
+            mat_cache[cidx] = out_v;
             return out_v;
         };
 
@@ -2576,27 +2618,39 @@ struct MixedSsaCompiler {
 };
 
 bool MixedSsaCompiler::compile_frame(
-    PyFunctionObject* fn, PyCodeObject* co, const std::vector<BVal>& init_args,
-    const std::vector<LocalHome>& root_homes, const ankerl::unordered_dense::set<std::string>& mut_attrs,
-    int depth, BVal& out_inline_ret) {
+    PyFunctionObject* fn, PyCodeObject* co, std::span<const BVal> init_args,
+    std::span<const LocalHome> root_homes, const ArenaHashSet<std::string_view>& mut_attrs,
+    int depth, BVal& out_inline_ret, const BytecodeCfg* precomputed_cfg) {
     const int nlocals = co->co_nlocalsplus;
-    if (nlocals > 64) return false;
+    const Py_ssize_t code_len = Py_SIZE(co);
+    if (nlocals > 64 || code_len < 0) return false;
     active_mut_attrs = &mut_attrs;
 
-    const BytecodeCfg cfg = analyze_bytecode_cfg(co);
-    const std::vector<bool> flt_acc = prescan_float_accumulators(co);
+    BytecodeCfg local_cfg(arena);
+    if (!precomputed_cfg) local_cfg = analyze_bytecode_cfg(arena, co);
+    const BytecodeCfg& cfg = precomputed_cfg ? *precomputed_cfg : local_cfg;
+    const ArenaVec<uint8_t> flt_acc = prescan_float_accumulators(arena, co);
+    if (arena.oom()) return false;
 
     uint64_t any_join_live = 0;
-    for (Py_ssize_t jpc : cfg.join_pcs)
-        if (auto it = cfg.live_in.find(jpc); it != cfg.live_in.end()) any_join_live |= it->second;
+    for (Py_ssize_t pc = 0; pc < code_len; ++pc) {
+        if (cfg.is_join(pc)) any_join_live |= cfg.live_at(pc);
+    }
 
-    std::vector<LocalHome> homes(static_cast<size_t>(nlocals));
+    ArenaVec<LocalHome> homes(arena);
+    if (!homes.resize(static_cast<size_t>(nlocals))) return false;
     if (depth == 0) {
         for (size_t i = 0; i < root_homes.size() && i < size_t(nlocals); ++i) homes[i] = root_homes[i];
-        ankerl::unordered_dense::map<std::string, ValType> attr_sc_map;
-        for (const auto& kv : promoted_self_map) attr_sc_map[kv.first] = promoted_self_fields[kv.second].vt;
-        for (const auto& kv : hoisted_self_attrs) if (kv.second.kind == BKind::Scalar) attr_sc_map[kv.first] = kv.second.vt;
-        const std::vector<LocalHome> inferred_h = infer_all_local_homes(fn, co, flt_acc, root_homes, attr_sc_map, &hoisted_self_attrs, &cls_attr_scalars);
+        ArenaHashMap<std::string_view, ValType> attr_sc_map(arena);
+        promoted_self_map.for_each([&](const std::string_view& k, const size_t& idx) {
+            (void)attr_sc_map.insert(k, promoted_self_fields[idx].vt);
+        });
+        hoisted_self_attrs.for_each([&](const std::string_view& k, const BVal& v) {
+            if (v.kind == BKind::Scalar) (void)attr_sc_map.insert(k, v.vt);
+        });
+        const ArenaVec<LocalHome> inferred_h = infer_all_local_homes(
+            arena, fn, co, flt_acc, root_homes, &attr_sc_map, &hoisted_self_attrs, &cls_attr_scalars);
+        if (arena.oom() || inferred_h.size() < size_t(nlocals)) return false;
         for (int k = int(root_homes.size()); k < nlocals; ++k) {
             if (!((any_join_live >> k) & 1ULL)) continue;
             LocalHome lh = inferred_h[size_t(k)];
@@ -2613,6 +2667,8 @@ bool MixedSsaCompiler::compile_frame(
             }
         }
     } else {
+        ArenaVec<LocalHome> inf_cached(arena);
+        bool inf_computed = false;
         for (int k = 0; k < nlocals; ++k) {
             if (!((any_join_live >> k) & 1ULL)) continue;
             if (k < int(init_args.size()) && init_args[size_t(k)].kind == BKind::VirtStruct) continue;
@@ -2636,16 +2692,23 @@ bool MixedSsaCompiler::compile_frame(
             // Infer register home for inlined callee locals (e.g. `bounced = False; if ...: bounced = True`)
             LocalHome lh{};
             if (!force_box_joins) {
-                std::vector<LocalHome> arg_h(init_args.size());
-                for (size_t j = 0; j < init_args.size(); ++j) {
-                    const auto& ia = init_args[j];
-                    if (ia.kind == BKind::Scalar) arg_h[j].kind = (ia.vt == ValType::Float64) ? HomeKind::Float64 : (ia.vt == ValType::Bool ? HomeKind::Bool : HomeKind::Int64);
-                    else if (ia.kind == BKind::PyObj) { arg_h[j].kind = HomeKind::BorrowedObj; arg_h[j].exact_tp = ia.exact_tp; arg_h[j].elem_vt = ia.elem_vt; arg_h[j].proven_schema = ia.proven_schema; }
+                if (!inf_computed) {
+                    ArenaVec<LocalHome> arg_h(arena);
+                    if (!arg_h.resize(init_args.size())) return false;
+                    for (size_t j = 0; j < init_args.size(); ++j) {
+                        const auto& ia = init_args[j];
+                        if (ia.kind == BKind::Scalar) arg_h[j].kind = (ia.vt == ValType::Float64) ? HomeKind::Float64 : (ia.vt == ValType::Bool ? HomeKind::Bool : HomeKind::Int64);
+                        else if (ia.kind == BKind::PyObj) { arg_h[j].kind = HomeKind::BorrowedObj; arg_h[j].exact_tp = ia.exact_tp; arg_h[j].elem_vt = ia.elem_vt; arg_h[j].proven_schema = ia.proven_schema; }
+                    }
+                    ArenaHashMap<std::string_view, ValType> attr_sc_map(arena);
+                    promoted_self_map.for_each([&](const std::string_view& key, const size_t& idx) {
+                        (void)attr_sc_map.insert(key, promoted_self_fields[idx].vt);
+                    });
+                    inf_cached = infer_all_local_homes(arena, fn, co, flt_acc, arg_h.span(), &attr_sc_map, nullptr, &cls_attr_scalars);
+                    inf_computed = true;
+                    if (arena.oom()) return false;
                 }
-                ankerl::unordered_dense::map<std::string, ValType> attr_sc_map;
-                for (const auto& kv : promoted_self_map) attr_sc_map[kv.first] = promoted_self_fields[kv.second].vt;
-                auto inf = infer_all_local_homes(fn, co, flt_acc, arg_h, attr_sc_map, nullptr, &cls_attr_scalars);
-                lh = inf[size_t(k)];
+                if (size_t(k) < inf_cached.size()) lh = inf_cached[size_t(k)];
             }
             if (lh.kind == HomeKind::Int64 || lh.kind == HomeKind::Bool || lh.kind == HomeKind::BorrowedObj) {
                 homes[size_t(k)] = lh;
@@ -2662,89 +2725,116 @@ bool MixedSsaCompiler::compile_frame(
         }
     }
 
-    std::vector<BVal> cur_locals(static_cast<size_t>(nlocals));
-    std::vector<bool> local_valid(size_t(nlocals), false);
-    std::vector<bool> pyslot_synced(size_t(nlocals), false);
+    ArenaVec<BVal> cur_locals(arena);
+    ArenaVec<uint8_t> local_valid(arena);
+    ArenaVec<uint8_t> pyslot_synced(arena);
+    if (!cur_locals.resize(static_cast<size_t>(nlocals)) ||
+        !local_valid.resize_zeroed(size_t(nlocals)) ||
+        !pyslot_synced.resize_zeroed(size_t(nlocals)) ||
+        arena.oom()) {
+        return false;
+    }
     for (size_t i = 0; i < init_args.size() && i < size_t(nlocals); ++i) {
         cur_locals[i] = init_args[i];
-        local_valid[i] = true;
+        local_valid[i] = 1;
         if (depth > 0 && homes[i].kind != HomeKind::None) store_to_home(homes[i], init_args[i]);
-        if (homes[i].kind == HomeKind::PySlot) pyslot_synced[i] = true;
+        if (homes[i].kind == HomeKind::PySlot) pyslot_synced[i] = 1;
     }
 
-    ankerl::unordered_dense::map<Py_ssize_t, uint16_t> pc_lbl;
-    ankerl::unordered_dense::map<Py_ssize_t, std::vector<JoinStackSlot>> join_stacks;
-    ankerl::unordered_dense::map<Py_ssize_t, uint16_t> loop_mark_vreg;
-    ankerl::unordered_dense::map<Py_ssize_t, uint16_t> loop_body_lbl;
-    for (Py_ssize_t jpc : cfg.join_pcs) pc_lbl[jpc] = mp.new_label();
+    struct JoinStackSlice {
+        uint32_t offset = 0;
+        uint16_t count = 0;
+        uint8_t valid = 0;
+    };
+    const size_t pc_slots = size_t(code_len) + 1u;
+    ArenaVec<uint16_t> pc_lbl(arena);
+    ArenaVec<uint16_t> loop_mark_vreg(arena);
+    ArenaVec<uint16_t> loop_body_lbl(arena);
+    ArenaVec<JoinStackSlice> join_stack_idx(arena);
+    ArenaVec<JoinStackSlot> join_stack_pool(arena);
+    if (!pc_lbl.resize(pc_slots, kInvalidVReg) ||
+        !loop_mark_vreg.resize(pc_slots, kInvalidVReg) ||
+        !loop_body_lbl.resize(pc_slots, kInvalidVReg) ||
+        !join_stack_idx.resize_zeroed(pc_slots)) {
+        return false;
+    }
+    for (Py_ssize_t pc = 0; pc < code_len; ++pc) {
+        if (cfg.is_join(pc)) pc_lbl[size_t(pc)] = mp.new_label();
+    }
 
-    std::vector<rt::DecodedBc> dec_code;
-    ankerl::unordered_dense::set<PyObject*> mutated_globals;
+    ArenaVec<rt::DecodedBc> dec_code(arena);
+    if (!dec_code.reserve(size_t(code_len))) return false;
+    ArenaHashSet<PyObject*> mutated_globals(arena);
     bool frame_has_side_effects = false;
-    rt::for_each_bytecode(co, [&](const rt::DecodedBc& ins) {
+    const bool dec_ok = rt::for_each_bytecode<true>(co, [&](const rt::DecodedBc& ins) {
         const uint8_t b = ins.base_op;
         if (b == STORE_ATTR || b == STORE_SUBSCR || b == STORE_SLICE || b == STORE_GLOBAL ||
             b == LIST_APPEND || b == SET_ADD || b == MAP_ADD || b == CALL || b == CALL_KW)
             frame_has_side_effects = true;
-        if (b == STORE_GLOBAL && ins.arg >= 0 && ins.arg < PyTuple_GET_SIZE(co->co_names))
-            mutated_globals.insert(PyTuple_GET_ITEM(co->co_names, ins.arg));
-        dec_code.push_back(ins);
-        return true;
+        if (b == STORE_GLOBAL && ins.arg >= 0 && ins.arg < PyTuple_GET_SIZE(co->co_names)) {
+            if (!mutated_globals.insert(PyTuple_GET_ITEM(co->co_names, ins.arg))) return false;
+        }
+        return dec_code.push_back(ins);
     });
+    if (!dec_ok || arena.oom()) return false;
 
     uint16_t inline_done_lbl = (depth > 0) ? mp.new_label() : kInvalidVReg;
     BVal single_inline_ret{};
     int inline_ret_count = 0;
 
-    std::vector<BVal> stk;
-    stk.reserve(size_t(co->co_stacksize + 6));
+    ArenaVec<BVal> stk(arena);
+    if (!stk.reserve(size_t(co->co_stacksize + 16)) || arena.oom()) return false;
     bool dead = false;
 
     auto sync_to_join = [&](Py_ssize_t tpc) -> bool {
-        uint64_t lmask = 0;
-        if (auto it = cfg.live_in.find(tpc); it != cfg.live_in.end()) lmask = it->second;
+        if (tpc < 0 || tpc > code_len) return false;
+        const uint64_t lmask = cfg.live_at(tpc);
         for (int k = 0; k < nlocals; ++k) {
             if (((lmask >> k) & 1ULL) && local_valid[size_t(k)] && homes[size_t(k)].kind != HomeKind::None) {
                 if (homes[size_t(k)].kind == HomeKind::PySlot && pyslot_synced[size_t(k)]) continue;
                 store_to_home(homes[size_t(k)], cur_locals[size_t(k)]);
-                if (homes[size_t(k)].kind == HomeKind::PySlot) pyslot_synced[size_t(k)] = true;
+                if (homes[size_t(k)].kind == HomeKind::PySlot) pyslot_synced[size_t(k)] = 1;
             }
         }
-        auto jit = join_stacks.find(tpc);
-        if (jit == join_stacks.end()) {
-            std::vector<JoinStackSlot> js(stk.size());
-            for (size_t d = 0; d < stk.size(); ++d) {
+        JoinStackSlice& sl = join_stack_idx[size_t(tpc)];
+        if (!sl.valid) {
+            const uint32_t base_off = uint32_t(join_stack_pool.size());
+            const size_t n = stk.size();
+            if (n > 0xFFFFu) return false;
+            for (size_t d = 0; d < n; ++d) {
+                JoinStackSlot slot{};
                 const BVal& sv = stk[d];
                 if (sv.kind == BKind::RangeIter || sv.kind == BKind::TensorIter || sv.kind == BKind::ListIter || sv.kind == BKind::GenIter ||
                     sv.kind == BKind::IterPad || sv.kind == BKind::NullMarker || sv.kind == BKind::MethodTarget) {
-                    js[d].passthrough = true;
-                    js[d].tmpl = sv;
+                    slot.passthrough = true;
+                    slot.tmpl = sv;
                 } else if (!force_box_joins && sv.kind == BKind::Scalar) {
-                    js[d].home.kind = (sv.vt == ValType::Float64) ? HomeKind::Float64 : (sv.vt == ValType::Bool ? HomeKind::Bool : HomeKind::Int64);
-                    js[d].home.vreg = mp.new_vreg(sv.vt == ValType::Float64);
-                    store_to_home(js[d].home, sv);
+                    slot.home.kind = (sv.vt == ValType::Float64) ? HomeKind::Float64 : (sv.vt == ValType::Bool ? HomeKind::Bool : HomeKind::Int64);
+                    slot.home.vreg = mp.new_vreg(sv.vt == ValType::Float64);
+                    store_to_home(slot.home, sv);
                 } else {
-                    js[d].home.kind = HomeKind::PySlot;
-                    js[d].home.pyslot = alloc_pyslot();
-                    store_to_home(js[d].home, sv);
+                    slot.home.kind = HomeKind::PySlot;
+                    slot.home.pyslot = alloc_pyslot();
+                    store_to_home(slot.home, sv);
                 }
+                if (!join_stack_pool.push_back(slot)) return false;
             }
-            join_stacks.emplace(tpc, std::move(js));
+            sl = {base_off, uint16_t(n), 1u};
             return true;
         }
-        auto& js = jit->second;
-        if (js.size() != stk.size()) return false;
+        if (sl.count != stk.size()) return false;
         for (size_t d = 0; d < stk.size(); ++d) {
-            if (js[d].passthrough) continue;
-            if (js[d].home.kind != HomeKind::PySlot && stk[d].kind != BKind::Scalar) {
+            const JoinStackSlot& js = join_stack_pool[sl.offset + d];
+            if (js.passthrough) continue;
+            if (js.home.kind != HomeKind::PySlot && stk[d].kind != BKind::Scalar) {
                 retry_with_boxed_joins = true;
                 return false;
             }
-            if (js[d].home.kind == HomeKind::Int64 && stk[d].kind == BKind::Scalar && stk[d].vt == ValType::Float64) {
+            if (js.home.kind == HomeKind::Int64 && stk[d].kind == BKind::Scalar && stk[d].vt == ValType::Float64) {
                 retry_with_boxed_joins = true;
                 return false;
             }
-            store_to_home(js[d].home, stk[d]);
+            store_to_home(js.home, stk[d]);
         }
         return true;
     };
@@ -2779,7 +2869,12 @@ bool MixedSsaCompiler::compile_frame(
             }
         }
     };
-    auto pop1 = [&]() -> BVal { BVal v = stk.back(); stk.pop_back(); return v; };
+    auto pop1 = [&]() -> BVal {
+        if (stk.empty()) return BVal::make_null();
+        BVal v = stk.back();
+        stk.pop_back();
+        return v;
+    };
     auto write_local = [&](int slot, const BVal& v) {
         if (local_valid[size_t(slot)] && cur_locals[size_t(slot)].kind == BKind::PyObj && homes[size_t(slot)].kind == HomeKind::PySlot) {
             uint16_t prev_v = cur_locals[size_t(slot)].vreg;
@@ -2817,8 +2912,7 @@ bool MixedSsaCompiler::compile_frame(
             } else if (check_bound) {
                 emit_raise_unbound_slot(slot);
                 dead = true;
-                stk.push_back(BVal::make_obj(const_pyobj(Py_None, "None"), Py_None));
-                return true;
+                return stk.push_back(BVal::make_obj(const_pyobj(Py_None, "None"), Py_None));
             } else {
                 return false;
             }
@@ -2835,43 +2929,45 @@ bool MixedSsaCompiler::compile_frame(
         if (v.kind == BKind::PyObj && homes[size_t(slot)].kind == HomeKind::PySlot) {
             v.borrowed = true;
         }
-        stk.push_back(v);
-        return true;
+        return stk.push_back(v);
     };
 
     for (size_t ins_idx = 0; ins_idx < dec_code.size(); ++ins_idx) {
+        if (arena.oom()) return false;
         const auto& ins = dec_code[ins_idx];
         const Py_ssize_t pc = ins.pc, npc = ins.npc;
         const uint8_t raw_op = ins.raw_op, b = ins.base_op;
         const int a = ins.arg;
         cur_line = ins.py_line;
 
-        if (cfg.join_pcs.count(pc)) {
+        if (cfg.is_join(pc)) {
             if (!dead && !sync_to_join(pc)) return false;
-            mp.mark(pc_lbl[pc], cur_line);
-            auto jit = join_stacks.find(pc);
-            if (jit == join_stacks.end()) return false;
+            mp.mark(pc_lbl[size_t(pc)], cur_line);
+            const JoinStackSlice& sl = join_stack_idx[size_t(pc)];
+            if (!sl.valid) return false;
             stk.clear();
-            for (const auto& js : jit->second)
-                stk.push_back(js.passthrough ? js.tmpl : load_from_home(js.home));
-            uint64_t lmask = cfg.live_in.count(pc) ? cfg.live_in.at(pc) : 0ULL;
+            for (size_t d = 0; d < sl.count; ++d) {
+                const JoinStackSlot& js = join_stack_pool[sl.offset + d];
+                if (!stk.push_back(js.passthrough ? js.tmpl : load_from_home(js.home))) return false;
+            }
+            const uint64_t lmask = cfg.live_at(pc);
             for (int k = 0; k < nlocals; ++k) {
                 if ((lmask >> k) & 1ULL) {
                     if (homes[size_t(k)].kind == HomeKind::None) return false;
                     cur_locals[size_t(k)] = load_from_home(homes[size_t(k)]);
-                    local_valid[size_t(k)] = true;
-                    pyslot_synced[size_t(k)] = (homes[size_t(k)].kind == HomeKind::PySlot);
+                    local_valid[size_t(k)] = 1;
+                    pyslot_synced[size_t(k)] = (homes[size_t(k)].kind == HomeKind::PySlot) ? 1u : 0u;
                 } else {
-                    local_valid[size_t(k)] = false;
-                    pyslot_synced[size_t(k)] = false;
+                    local_valid[size_t(k)] = 0;
+                    pyslot_synced[size_t(k)] = 0;
                 }
             }
-            if (cfg.loop_headers.count(pc)) {
+            if (cfg.is_loop_header(pc)) {
                 uint16_t mv = mp.new_vreg(false);
                 uint16_t lb = mp.new_label();
                 mp.mark(lb, cur_line);
-                loop_mark_vreg[pc] = mv;
-                loop_body_lbl[pc] = lb;
+                loop_mark_vreg[size_t(pc)] = mv;
+                loop_body_lbl[size_t(pc)] = lb;
                 if (frame_has_side_effects) seen_side_effect = true;
             }
             dead = false;
@@ -2892,25 +2988,25 @@ bool MixedSsaCompiler::compile_frame(
             }
             case COPY:
                 if (a <= 0 || int(stk.size()) < a) return false;
-                stk.push_back(stk[stk.size() - size_t(a)]);
+                if (!stk.push_back(stk[stk.size() - size_t(a)])) return false;
                 break;
             case SWAP:
                 if (a < 2 || int(stk.size()) < a) return false;
                 std::swap(stk.back(), stk[stk.size() - size_t(a)]);
                 break;
             case PUSH_NULL:
-                stk.push_back(BVal::make_null());
+                if (!stk.push_back(BVal::make_null())) return false;
                 break;
             case LOAD_SMALL_INT:
-                stk.push_back(BVal::make_i64(mp.imm_i64(a, cur_line), true, a));
+                if (!stk.push_back(BVal::make_i64(mp.imm_i64(a, cur_line), true, a))) return false;
                 break;
             case LOAD_CONST:
-                stk.push_back(load_const_val(PyTuple_GET_ITEM(co->co_consts, a)));
+                if (!stk.push_back(load_const_val(PyTuple_GET_ITEM(co->co_consts, a)))) return false;
                 break;
             case LOAD_COMMON_CONSTANT: {
                 PyObject* cc = rt::get_common_const(a);
                 if (!cc) return false;
-                stk.push_back(load_const_val(cc));
+                if (!stk.push_back(load_const_val(cc))) return false;
                 break;
             }
             case LOAD_FAST: case LOAD_FAST_BORROW: case LOAD_FAST_CHECK:
@@ -2922,7 +3018,7 @@ bool MixedSsaCompiler::compile_frame(
                 else if (homes[size_t(a)].kind == HomeKind::PySlot) sv = load_from_home(homes[size_t(a)]);
                 if (sv.kind == BKind::PyObj && homes[size_t(a)].kind == HomeKind::PySlot)
                     sv.vreg = keep_in_nursery(emit_inline_incref(sv.vreg));
-                stk.push_back(sv);
+                if (!stk.push_back(sv)) return false;
                 local_valid[size_t(a)] = false;
                 if (homes[size_t(a)].kind == HomeKind::PySlot)
                     store_pyslot(homes[size_t(a)].pyslot, mp.imm_i64(0, cur_line));
@@ -2951,14 +3047,14 @@ bool MixedSsaCompiler::compile_frame(
                 uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_load_deref),
                                          "v16_rt_load_deref", {v_ctx, mp.imm_i64(cidx, cur_line)}, cur_line);
                 mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
-                stk.push_back(BVal::make_obj(keep_in_nursery(r)));
+                if (!stk.push_back(BVal::make_obj(keep_in_nursery(r)))) return false;
                 break;
             }
             case LOAD_GLOBAL: {
                 PyObject* nm = PyTuple_GET_ITEM(co->co_names, a >> 1);
                 PyObject* hit = nullptr;
                 bool in_globals = false;
-                if (!mutated_globals.count(nm)) {
+                if (!mutated_globals.contains(nm)) {
                     hit = PyDict_GetItemWithError(fn->func_globals, nm);
                     PyErr_Clear();
                     if (hit) in_globals = true;
@@ -2969,7 +3065,7 @@ bool MixedSsaCompiler::compile_frame(
                 }
                 // Never constant-fold a module global currently initialized to `None` (lazy singleton caches).
                 if (hit && !(in_globals && hit == Py_None)) {
-                    stk.push_back(load_const_val(hit));
+                    if (!stk.push_back(load_const_val(hit))) return false;
                 } else {
                     uint16_t gv = const_pyobj(fn->func_globals, "globals");
                     uint16_t bv = fn->func_builtins ? const_pyobj(fn->func_builtins, "builtins") : mp.imm_i64(0, cur_line);
@@ -2977,9 +3073,9 @@ bool MixedSsaCompiler::compile_frame(
                     uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_load_global),
                                              "v16_rt_load_global", {gv, bv, nv}, cur_line);
                     mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
-                    stk.push_back(BVal::make_obj(keep_in_nursery(r)));
+                    if (!stk.push_back(BVal::make_obj(keep_in_nursery(r)))) return false;
                 }
-                if (a & 1) stk.push_back(BVal::make_null());
+                if ((a & 1) && !stk.push_back(BVal::make_null())) return false;
                 break;
             }
             case STORE_GLOBAL: {
@@ -3004,18 +3100,17 @@ bool MixedSsaCompiler::compile_frame(
                         PyErr_Clear();
                         if (mv) {
                             unit.watched_dicts.push_back(md);
-                            stk.push_back(load_const_val(mv));
-                            if (a & 1) stk.push_back(BVal::make_null());
+                            if (!stk.push_back(load_const_val(mv))) return false;
+                            if ((a & 1) && !stk.push_back(BVal::make_null())) return false;
                             break;
                         }
                     }
                 }
                 if (a & 1) {
-                    if (obj.kind == BKind::VirtStruct && obj.sroa_id >= 0) {
+                    if (obj.kind == BKind::VirtStruct && obj.sroa_id >= 0 && obj.sroa_id < int(sroa_objs.size())) {
                         PyObject* mfn = _PyType_Lookup(sroa_objs[size_t(obj.sroa_id)].cls, anm);
                         if (mfn && PyFunction_Check(mfn)) {
-                            stk.push_back(BVal::make_obj(const_pyobj(mfn, "sroa_meth"), mfn));
-                            stk.push_back(obj);
+                            if (!stk.push_back(BVal::make_obj(const_pyobj(mfn, "sroa_meth"), mfn)) || !stk.push_back(obj)) return false;
                             break;
                         }
                     }
@@ -3028,8 +3123,7 @@ bool MixedSsaCompiler::compile_frame(
                                 mp.br_cmp(CondCode::Ne, mp.ld_i64(obj.vreg, 8, cur_line),
                                           mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(obj.exact_tp), obj.exact_tp->tp_name), cur_line), lbl_bail_type, cur_line);
                             }
-                            stk.push_back(BVal::make_obj(const_pyobj(mfn, "heap_meth"), mfn));
-                            stk.push_back(obj);
+                            if (!stk.push_back(BVal::make_obj(const_pyobj(mfn, "heap_meth"), mfn)) || !stk.push_back(obj)) return false;
                             break;
                         }
                     }
@@ -3040,16 +3134,14 @@ bool MixedSsaCompiler::compile_frame(
                         mp.emit({.op = MachOp::LoadU32, .dst = ver, .lhs = otp, .imm32 = rt::kTpVersionOff, .py_line = cur_line});
                         mp.br_cmp_imm(CondCode::Ne, ver, int32_t(mh.tp_ver), lbl_bail_type, cur_line);
                         PyObject* mo = reinterpret_cast<PyObject*>(mh.fn);
-                        stk.push_back(BVal::make_obj(const_pyobj(mo, "ic_meth"), mo));
-                        stk.push_back(obj);
+                        if (!stk.push_back(BVal::make_obj(const_pyobj(mo, "ic_meth"), mo)) || !stk.push_back(obj)) return false;
                         break;
                     }
                     BVal mt; mt.kind = BKind::MethodTarget; mt.known_const = anm;
                     if (mh.valid) { mt.meth_fn = mh.fn; mt.meth_tp_ver = mh.tp_ver; }
-                    stk.push_back(mt);
-                    stk.push_back(obj);
+                    if (!stk.push_back(mt) || !stk.push_back(obj)) return false;
                 } else {
-                    stk.push_back(eval_load_attr(obj, anm, raw_op, ins.cache_ptr));
+                    if (!stk.push_back(eval_load_attr(obj, anm, raw_op, ins.cache_ptr))) return false;
                 }
                 break;
             }
@@ -3067,8 +3159,8 @@ bool MixedSsaCompiler::compile_frame(
                 uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_super_attr),
                                          "v16_rt_super_attr", {box_val(sup_v), box_val(cls_v), box_val(self_v), const_pyobj(anm, "sattr")}, cur_line);
                 mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
-                stk.push_back(BVal::make_obj(keep_in_nursery(r)));
-                if (a & 1) stk.push_back(BVal::make_null());
+                if (!stk.push_back(BVal::make_obj(keep_in_nursery(r)))) return false;
+                if ((a & 1) && !stk.push_back(BVal::make_null())) return false;
                 break;
             }
             case BINARY_SLICE: {
@@ -3079,14 +3171,14 @@ bool MixedSsaCompiler::compile_frame(
                     uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_list_slice_full),
                                              "v16_rt_list_slice_full", {cont.vreg}, cur_line);
                     mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
-                    stk.push_back(BVal::make_obj(keep_in_nursery(r), nullptr, &PyList_Type, cont.elem_vt));
+                    if (!stk.push_back(BVal::make_obj(keep_in_nursery(r), nullptr, &PyList_Type, cont.elem_vt))) return false;
                     break;
                 }
                 uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_binary_slice),
                                          "v16_rt_binary_slice", {box_val(cont), box_val(start), box_val(stop)}, cur_line);
                 mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
-                stk.push_back(BVal::make_obj(keep_in_nursery(r), nullptr, cont.exact_tp == &PyList_Type ? &PyList_Type : nullptr,
-                                             cont.exact_tp == &PyList_Type ? cont.elem_vt : ValType::Unknown));
+                if (!stk.push_back(BVal::make_obj(keep_in_nursery(r), nullptr, cont.exact_tp == &PyList_Type ? &PyList_Type : nullptr,
+                                                  cont.exact_tp == &PyList_Type ? cont.elem_vt : ValType::Unknown))) return false;
                 break;
             }
             case STORE_SLICE: {
@@ -3134,14 +3226,14 @@ bool MixedSsaCompiler::compile_frame(
                             vs.agg_vt[size_t(i)] = ValType::Int64;
                         }
                     }
-                    stk.push_back(vs);
+                    if (!stk.push_back(vs)) return false;
                     break;
                 }
                 uint16_t step_o = (a == 3) ? box_val(step_b) : mp.imm_i64(0, cur_line);
                 uint16_t sl = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_build_slice),
                                           "v16_rt_build_slice", {box_val(start_b), box_val(stop_b), step_o}, cur_line);
                 mp.emit({.op = MachOp::BranchZero, .lhs = sl, .target_label = lbl_callee_exc, .py_line = cur_line});
-                stk.push_back(BVal::make_obj(keep_in_nursery(sl)));
+                if (!stk.push_back(BVal::make_obj(keep_in_nursery(sl)))) return false;
                 break;
             }
             case BUILD_SET: {
@@ -3153,7 +3245,7 @@ bool MixedSsaCompiler::compile_frame(
                 uint16_t st = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_build_set),
                                           "v16_rt_build_set", {stg, mp.imm_i64(a, cur_line)}, cur_line);
                 mp.emit({.op = MachOp::BranchZero, .lhs = st, .target_label = lbl_callee_exc, .py_line = cur_line});
-                stk.push_back(BVal::make_obj(keep_in_nursery(st), nullptr, &PySet_Type));
+                if (!stk.push_back(BVal::make_obj(keep_in_nursery(st), nullptr, &PySet_Type))) return false;
                 break;
             }
             case SET_ADD: {
@@ -3239,10 +3331,12 @@ bool MixedSsaCompiler::compile_frame(
                         auto* sco = reinterpret_cast<PyCodeObject*>(sfn->func_code);
                         if (can_inline_callee(sfn, sco, depth + 1)) {
                             Checkpoint ck = save_ckpt();
-                            std::vector<BVal> iargs = {cont, sub, val};
+                            ArenaVec<BVal> iargs(arena);
                             BVal dummy_ret;
-                            if (resolve_inline_args(sfn, sco, iargs) &&
-                                compile_frame(sfn, sco, iargs, {}, mut_attrs, depth + 1, dummy_ret) && !retry_without_sroa) {
+                            if (iargs.push_back(cont) && iargs.push_back(sub) && iargs.push_back(val) &&
+                                resolve_inline_args(sfn, sco, iargs) &&
+                                compile_frame(sfn, sco, iargs.span(), {}, mut_attrs, depth + 1, dummy_ret) &&
+                                !retry_without_sroa && !arena.oom()) {
                                 unit.intrinsics.push_back({cur_line, "inline_py_func", "__setitem__"});
                                 break;
                             }
@@ -3353,52 +3447,52 @@ bool MixedSsaCompiler::compile_frame(
                     if (x.vt == ValType::Float64) {
                         uint16_t d = mp.new_vreg(true);
                         mp.emit({.op = MachOp::NegF64, .dst = d, .lhs = x.vreg, .py_line = cur_line});
-                        stk.push_back(BVal::make_f64(d, x.has_cf, -x.cf));
+                        if (!stk.push_back(BVal::make_f64(d, x.has_cf, -x.cf))) return false;
                     } else {
                         uint16_t d = mp.new_vreg(false);
                         mp.emit({.op = MachOp::SubI64Ovf, .dst = d, .lhs = mp.imm_i64(0, cur_line), .rhs = x.vreg, .target_label = lbl_bail_ovf, .py_line = cur_line});
-                        stk.push_back(BVal::make_i64(d));
+                        if (!stk.push_back(BVal::make_i64(d))) return false;
                     }
                 } else {
                     uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&PyNumber_Negative), "PyNumber_Negative", {box_val(x)}, cur_line);
                     mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
-                    stk.push_back(BVal::make_obj(keep_in_nursery(r)));
+                    if (!stk.push_back(BVal::make_obj(keep_in_nursery(r)))) return false;
                 }
                 break;
             }
             case UNARY_NOT: {
                 if (stk.empty()) return false;
                 uint16_t t = to_truthy_i64(pop1());
-                stk.push_back(BVal::make_bool(mp.bin_i64(MachOp::XorI64, t, mp.imm_i64(1, cur_line), cur_line)));
+                if (!stk.push_back(BVal::make_bool(mp.bin_i64(MachOp::XorI64, t, mp.imm_i64(1, cur_line), cur_line)))) return false;
                 break;
             }
             case UNARY_INVERT: {
                 if (stk.empty()) return false;
                 BVal x = pop1();
                 if (x.kind == BKind::Scalar && (x.vt == ValType::Int64 || x.vt == ValType::Bool)) {
-                    stk.push_back(BVal::make_i64(mp.bin_i64(MachOp::XorI64, x.vreg, mp.imm_i64(-1, cur_line), cur_line)));
+                    if (!stk.push_back(BVal::make_i64(mp.bin_i64(MachOp::XorI64, x.vreg, mp.imm_i64(-1, cur_line), cur_line)))) return false;
                 } else {
                     uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&PyNumber_Invert), "PyNumber_Invert", {box_val(x)}, cur_line);
                     mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
-                    stk.push_back(BVal::make_obj(keep_in_nursery(r)));
+                    if (!stk.push_back(BVal::make_obj(keep_in_nursery(r)))) return false;
                 }
                 break;
             }
             case TO_BOOL: {
                 if (stk.empty()) return false;
-                stk.push_back(BVal::make_bool(to_truthy_i64(pop1())));
+                if (!stk.push_back(BVal::make_bool(to_truthy_i64(pop1())))) return false;
                 break;
             }
             case BINARY_OP: {
                 if (stk.size() < 2) return false;
                 BVal r = pop1(), l = pop1();
-                stk.push_back(eval_binary_op(a, l, r, raw_op, depth));
+                if (!stk.push_back(eval_binary_op(a, l, r, raw_op, depth))) return false;
                 break;
             }
             case COMPARE_OP: {
                 if (stk.size() < 2) return false;
                 BVal r = pop1(), l = pop1();
-                stk.push_back(eval_compare_op(a, l, r, raw_op));
+                if (!stk.push_back(eval_compare_op(a, l, r, raw_op))) return false;
                 break;
             }
             case IS_OP: {
@@ -3406,7 +3500,7 @@ bool MixedSsaCompiler::compile_frame(
                 BVal r = pop1(), l = pop1();
                 uint16_t d = mp.new_vreg(false);
                 mp.emit({.op = MachOp::CmpI64, .cond = a ? CondCode::Ne : CondCode::Eq, .dst = d, .lhs = box_val(l), .rhs = box_val(r), .py_line = cur_line});
-                stk.push_back(BVal::make_bool(d));
+                if (!stk.push_back(BVal::make_bool(d))) return false;
                 break;
             }
             case CONTAINS_OP: {
@@ -3415,15 +3509,16 @@ bool MixedSsaCompiler::compile_frame(
                 uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_contains),
                                          "v16_rt_contains", {box_val(seq), box_val(item), mp.imm_i64(a ? 1 : 0, cur_line)}, cur_line);
                 mp.br_cmp_imm(CondCode::Lt, r, 0, lbl_callee_exc, cur_line);
-                stk.push_back(BVal::make_bool(r));
+                if (!stk.push_back(BVal::make_bool(r))) return false;
                 break;
             }
             case BUILD_TUPLE: {
                 if (a < 0 || a > 8 || int(stk.size()) < a) return false;
                 if (a == 0) {
                     PyObject* et = PyTuple_New(0);
-                    stk.push_back(BVal::make_obj(const_pyobj(et, "empty_tuple"), et, &PyTuple_Type));
+                    const bool ok_p = stk.push_back(BVal::make_obj(const_pyobj(et, "empty_tuple"), et, &PyTuple_Type));
                     Py_DECREF(et);
+                    if (!ok_p) return false;
                     break;
                 }
                 BVal vt; vt.kind = BKind::VirtTuple; vt.agg_n = uint8_t(a);
@@ -3435,7 +3530,7 @@ bool MixedSsaCompiler::compile_frame(
                         vt.agg_tp[size_t(i)] = el.exact_tp; vt.agg_evt[size_t(i)] = el.elem_vt;
                     }
                 }
-                stk.push_back(vt);
+                if (!stk.push_back(vt)) return false;
                 break;
             }
             case BUILD_LIST: {
@@ -3445,7 +3540,7 @@ bool MixedSsaCompiler::compile_frame(
                     BVal vl; vl.kind = BKind::VirtList1; vl.agg_n = 1;
                     if (el.kind == BKind::Scalar) { vl.agg_v[0] = el.vreg; vl.agg_vt[0] = el.vt; }
                     else { vl.agg_v[0] = box_val(el); vl.agg_vt[0] = ValType::PyObj; vl.known_const = el.known_const; vl.agg_tp[0] = el.exact_tp; }
-                    stk.push_back(vl);
+                    if (!stk.push_back(vl)) return false;
                     break;
                 }
                 std::array<uint16_t, 8> items{};
@@ -3455,7 +3550,7 @@ bool MixedSsaCompiler::compile_frame(
                 uint16_t l = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_build_list),
                                          "v16_rt_build_list", {stg, mp.imm_i64(a, cur_line)}, cur_line);
                 mp.emit({.op = MachOp::BranchZero, .lhs = l, .target_label = lbl_callee_exc, .py_line = cur_line});
-                stk.push_back(BVal::make_obj(keep_in_nursery(l), nullptr, &PyList_Type));
+                if (!stk.push_back(BVal::make_obj(keep_in_nursery(l), nullptr, &PyList_Type))) return false;
                 break;
             }
             case BUILD_MAP: {
@@ -3467,7 +3562,7 @@ bool MixedSsaCompiler::compile_frame(
                 uint16_t m = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_build_map),
                                          "v16_rt_build_map", {stg, mp.imm_i64(a, cur_line)}, cur_line);
                 mp.emit({.op = MachOp::BranchZero, .lhs = m, .target_label = lbl_callee_exc, .py_line = cur_line});
-                stk.push_back(BVal::make_obj(keep_in_nursery(m), nullptr, &PyDict_Type));
+                if (!stk.push_back(BVal::make_obj(keep_in_nursery(m), nullptr, &PyDict_Type))) return false;
                 break;
             }
             case LIST_APPEND: {
@@ -3489,7 +3584,7 @@ bool MixedSsaCompiler::compile_frame(
                         BVal el; el.kind = (vt == ValType::PyObj) ? BKind::PyObj : BKind::Scalar;
                         el.vt = vt; el.vreg = seq.agg_v[size_t(i)];
                         el.exact_tp = seq.agg_tp[size_t(i)]; el.elem_vt = seq.agg_evt[size_t(i)];
-                        stk.push_back(el);
+                        if (!stk.push_back(el)) return false;
                     }
                     break;
                 }
@@ -3522,9 +3617,12 @@ bool MixedSsaCompiler::compile_frame(
                     mp.mark(done_u, cur_line);
                     for (int i = a - 1; i >= 0; --i) {
                         uint16_t el_o = raw[size_t(i)];
-                        if (seq.elem_vt == ValType::Float64) stk.push_back(BVal::make_f64(to_f64_ic_safe(BVal::make_obj(el_o, nullptr, nullptr, ValType::Unknown, nullptr, true))));
-                        else if (seq.elem_vt == ValType::Int64) stk.push_back(BVal::make_i64(to_i64(BVal::make_obj(el_o, nullptr, nullptr, ValType::Unknown, nullptr, true))));
-                        else stk.push_back(BVal::make_obj(el_o, nullptr, nullptr, ValType::Unknown, nullptr, true));
+                        const BVal ev = (seq.elem_vt == ValType::Float64)
+                            ? BVal::make_f64(to_f64_ic_safe(BVal::make_obj(el_o, nullptr, nullptr, ValType::Unknown, nullptr, true)))
+                            : (seq.elem_vt == ValType::Int64
+                                   ? BVal::make_i64(to_i64(BVal::make_obj(el_o, nullptr, nullptr, ValType::Unknown, nullptr, true)))
+                                   : BVal::make_obj(el_o, nullptr, nullptr, ValType::Unknown, nullptr, true));
+                        if (!stk.push_back(ev)) return false;
                     }
                 } else {
                     seen_side_effect = true;
@@ -3535,9 +3633,10 @@ bool MixedSsaCompiler::compile_frame(
                     for (int i = 0; i < a; ++i) raw[size_t(i)] = mp.ld_i64(stg, i * 8, cur_line);
                     for (int i = a - 1; i >= 0; --i) {
                         uint16_t el_o = keep_in_nursery(raw[size_t(i)]);
-                        if (seq.elem_vt == ValType::Float64) stk.push_back(BVal::make_f64(to_f64_ic_safe(BVal::make_obj(el_o))));
-                        else if (seq.elem_vt == ValType::Int64) stk.push_back(BVal::make_i64(to_i64(BVal::make_obj(el_o))));
-                        else stk.push_back(BVal::make_obj(el_o));
+                        const BVal ev = (seq.elem_vt == ValType::Float64)
+                            ? BVal::make_f64(to_f64_ic_safe(BVal::make_obj(el_o)))
+                            : (seq.elem_vt == ValType::Int64 ? BVal::make_i64(to_i64(BVal::make_obj(el_o))) : BVal::make_obj(el_o));
+                        if (!stk.push_back(ev)) return false;
                     }
                 }
                 break;
@@ -3545,13 +3644,16 @@ bool MixedSsaCompiler::compile_frame(
             case GET_ITER: {
                 if (stk.empty()) return false;
                 BVal seq = pop1();
-                if (seq.kind == BKind::RangeIter || seq.kind == BKind::TensorIter || seq.kind == BKind::ListIter) { stk.push_back(seq); stk.push_back(BVal::make_pad()); break; }
+                if (seq.kind == BKind::RangeIter || seq.kind == BKind::TensorIter || seq.kind == BKind::ListIter) {
+                    if (!stk.push_back(seq) || !stk.push_back(BVal::make_pad())) return false;
+                    break;
+                }
                 if (seq.kind == BKind::TensorView && seq.rank_rem == 1 && seq.tensor_id >= 0) {
                     uint16_t idx_v = mp.new_vreg(false);
                     mp.emit({.op = MachOp::MovImm64, .dst = idx_v, .imm64 = 0, .py_line = cur_line});
                     BVal tit; tit.kind = BKind::TensorIter; tit.vreg = idx_v; tit.aux_v1 = seq.vreg;
                     tit.tensor_id = seq.tensor_id; tit.axis_idx = seq.axis_idx; tit.elem_vt = seq.elem_vt;
-                    stk.push_back(tit); stk.push_back(BVal::make_pad());
+                    if (!stk.push_back(tit) || !stk.push_back(BVal::make_pad())) return false;
                     break;
                 }
                 if (seq.kind == BKind::PyObj && seq.exact_tp == &PyList_Type) {
@@ -3559,7 +3661,7 @@ bool MixedSsaCompiler::compile_frame(
                     uint16_t idx_v = mp.new_vreg(false);
                     mp.emit({.op = MachOp::MovImm64, .dst = idx_v, .imm64 = 0, .py_line = cur_line});
                     BVal lit; lit.kind = BKind::ListIter; lit.vreg = idx_v; lit.pyslot = ls; lit.elem_vt = seq.elem_vt; lit.proven_schema = seq.proven_schema; lit.sample_inst = seq.sample_inst;
-                    stk.push_back(lit); stk.push_back(BVal::make_pad());
+                    if (!stk.push_back(lit) || !stk.push_back(BVal::make_pad())) return false;
                     break;
                 }
                 seen_side_effect = true;
@@ -3568,41 +3670,42 @@ bool MixedSsaCompiler::compile_frame(
                 int is = alloc_pyslot(); store_pyslot(is, it_o);
                 emit_inline_decref(it_o);
                 BVal git; git.kind = BKind::GenIter; git.pyslot = is;
-                stk.push_back(git); stk.push_back(BVal::make_pad());
+                if (!stk.push_back(git) || !stk.push_back(BVal::make_pad())) return false;
                 break;
             }
             case FOR_ITER: {
                 if (stk.size() < 2) return false;
                 const BVal it = stk[stk.size() - 2];
                 const Py_ssize_t tpc = npc + a;
-                stk.push_back(BVal::make_pad());
+                if (!stk.push_back(BVal::make_pad())) return false;
                 if (!sync_to_join(tpc)) return false;
                 stk.pop_back();
                 if (it.kind == BKind::RangeIter) {
                     if (depth == 0) (void)try_emit_spliced_vec_loop(ins_idx, it, dec_code, cfg, cur_locals, homes, co, fn);
-                    mp.br_cmp(it.pos_step ? CondCode::Ge : CondCode::Le, it.vreg, it.aux_v1, pc_lbl[tpc], cur_line);
+                    mp.br_cmp(it.pos_step ? CondCode::Ge : CondCode::Le, it.vreg, it.aux_v1, pc_lbl[size_t(tpc)], cur_line);
                     uint16_t cur_val = mp.new_vreg(false);
                     mp.emit({.op = MachOp::MovReg, .dst = cur_val, .lhs = it.vreg, .py_line = cur_line});
                     mp.emit({.op = MachOp::MovReg, .dst = it.vreg, .lhs = mp.bin_i64(MachOp::AddI64, it.vreg, it.aux_v2, cur_line), .py_line = cur_line});
                     ++unit.fast_ops;
-                    stk.push_back(BVal::make_i64(cur_val));
+                    if (!stk.push_back(BVal::make_i64(cur_val))) return false;
                 } else if (it.kind == BKind::TensorIter) {
                     const auto& ti = tensors[size_t(it.tensor_id)];
                     uint16_t sz = ti.v_dims[size_t(it.axis_idx)];
-                    mp.br_cmp(CondCode::Ge, it.vreg, sz, pc_lbl[tpc], cur_line);
+                    mp.br_cmp(CondCode::Ge, it.vreg, sz, pc_lbl[size_t(tpc)], cur_line);
                     uint16_t cur_idx = mp.new_vreg(false);
                     mp.emit({.op = MachOp::MovReg, .dst = cur_idx, .lhs = it.vreg, .py_line = cur_line});
                     uint16_t ptr = mp.bin_i64(MachOp::AddI64, it.aux_v1, mp.bin_i64(MachOp::ShlI64, cur_idx, mp.imm_i64(3, cur_line), cur_line), cur_line);
                     mp.emit({.op = MachOp::MovReg, .dst = it.vreg, .lhs = mp.add_imm(cur_idx, 1, cur_line), .py_line = cur_line});
                     ++unit.fast_ops;
-                    if (it.elem_vt == ValType::Float64) stk.push_back(BVal::make_f64(mp.ld_f64(ptr, 0, cur_line)));
-                    else if (it.elem_vt == ValType::Bool) stk.push_back(BVal::make_bool(mp.ld_i64(ptr, 0, cur_line)));
-                    else stk.push_back(BVal::make_i64(mp.ld_i64(ptr, 0, cur_line)));
+                    const BVal tv = (it.elem_vt == ValType::Float64)
+                        ? BVal::make_f64(mp.ld_f64(ptr, 0, cur_line))
+                        : (it.elem_vt == ValType::Bool ? BVal::make_bool(mp.ld_i64(ptr, 0, cur_line)) : BVal::make_i64(mp.ld_i64(ptr, 0, cur_line)));
+                    if (!stk.push_back(tv)) return false;
                 } else if (it.kind == BKind::ListIter) {
                     uint16_t lo = load_pyslot(it.pyslot);
                     mp.br_cmp(CondCode::Ne, mp.ld_i64(lo, 8, cur_line), mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(&PyList_Type), "PyList_Type"), cur_line), lbl_bail_type, cur_line);
                     uint16_t sz = mp.ld_i64(lo, 16, cur_line);
-                    mp.br_cmp(CondCode::Ge, it.vreg, sz, pc_lbl[tpc], cur_line);
+                    mp.br_cmp(CondCode::Ge, it.vreg, sz, pc_lbl[size_t(tpc)], cur_line);
                     uint16_t cur_idx = mp.new_vreg(false);
                     mp.emit({.op = MachOp::MovReg, .dst = cur_idx, .lhs = it.vreg, .py_line = cur_line});
                     uint16_t items = mp.ld_i64(lo, 24, cur_line);
@@ -3624,16 +3727,16 @@ bool MixedSsaCompiler::compile_frame(
                         vt.agg_v[0] = cur_idx; vt.agg_vt[0] = ValType::Int64;
                         if (ev.kind == BKind::Scalar) { vt.agg_v[1] = ev.vreg; vt.agg_vt[1] = ev.vt; }
                         else { vt.agg_v[1] = ev.vreg; vt.agg_vt[1] = ValType::PyObj; vt.agg_tp[1] = ev.exact_tp; vt.agg_evt[1] = ev.elem_vt; }
-                        stk.push_back(vt);
+                        if (!stk.push_back(vt)) return false;
                     } else {
-                        stk.push_back(ev);
+                        if (!stk.push_back(ev)) return false;
                     }
                 } else if (it.kind == BKind::GenIter) {
                     seen_side_effect = true;
                     uint16_t nx = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_iter_next), "v16_rt_iter_next", {load_pyslot(it.pyslot)}, cur_line);
                     mp.emit({.op = MachOp::BranchZero, .lhs = nx, .target_label = lbl_callee_exc, .py_line = cur_line});
-                    mp.br_cmp_imm(CondCode::Eq, nx, 1, pc_lbl[tpc], cur_line);
-                    stk.push_back(BVal::make_obj(keep_in_nursery(nx)));
+                    mp.br_cmp_imm(CondCode::Eq, nx, 1, pc_lbl[size_t(tpc)], cur_line);
+                    if (!stk.push_back(BVal::make_obj(keep_in_nursery(nx)))) return false;
                 } else return false;
                 break;
             }
@@ -3646,12 +3749,13 @@ bool MixedSsaCompiler::compile_frame(
                     kwn = kwv.known_const;
                 }
                 if (int(stk.size()) < a + 2) return false;
-                std::vector<BVal> pargs(static_cast<size_t>(a));
+                ArenaVec<BVal> pargs(arena);
+                if (!pargs.resize(static_cast<size_t>(a))) return false;
                 for (int i = a - 1; i >= 0; --i) pargs[size_t(i)] = pop1();
                 BVal self_v = pop1(), fn_v = pop1();
                 const uint8_t next_b = (ins_idx + 1 < dec_code.size()) ? dec_code[ins_idx + 1].base_op : 0;
                 if (!kwn && self_v.kind == BKind::NullMarker && fn_v.known_const == reinterpret_cast<PyObject*>(&PyRange_Type) &&
-                    next_b == GET_ITER && !cfg.join_pcs.count(npc) &&
+                    next_b == GET_ITER && !cfg.is_join(npc) &&
                     (a == 1 || a == 2 || (a == 3 && pargs[2].has_ci && pargs[2].ci != 0))) {
                     uint16_t start_i = (a == 1) ? mp.imm_i64(0, cur_line) : to_i64(pargs[0]);
                     uint16_t stop_i  = (a == 1) ? to_i64(pargs[0]) : to_i64(pargs[1]);
@@ -3660,25 +3764,25 @@ bool MixedSsaCompiler::compile_frame(
                     mp.emit({.op = MachOp::MovReg, .dst = cur_v, .lhs = start_i, .py_line = cur_line});
                     BVal ri; ri.kind = BKind::RangeIter; ri.vreg = cur_v; ri.aux_v1 = stop_i;
                     ri.aux_v2 = mp.imm_i64(step_c, cur_line); ri.pos_step = (step_c > 0); ri.has_ci = true; ri.ci = step_c;
-                    stk.push_back(ri);
+                    if (!stk.push_back(ri)) return false;
                     break;
                 }
                 if (!kwn && a == 1 && self_v.kind == BKind::NullMarker && fn_v.known_const == reinterpret_cast<PyObject*>(&PyEnum_Type) &&
-                    next_b == GET_ITER && !cfg.join_pcs.count(npc) &&
+                    next_b == GET_ITER && !cfg.is_join(npc) &&
                     pargs[0].kind == BKind::PyObj && pargs[0].exact_tp == &PyList_Type) {
                     int ls = alloc_pyslot(); store_pyslot(ls, pargs[0].vreg);
                     uint16_t idx_v = mp.new_vreg(false);
                     mp.emit({.op = MachOp::MovImm64, .dst = idx_v, .imm64 = 0, .py_line = cur_line});
                     BVal lit; lit.kind = BKind::ListIter; lit.vreg = idx_v; lit.pyslot = ls;
                     lit.elem_vt = pargs[0].elem_vt; lit.slice_mask = 1;
-                    stk.push_back(lit);
+                    if (!stk.push_back(lit)) return false;
                     break;
                 }
                 pin_borrowed_before_mutation();
-                const bool discard_res = (next_b == POP_TOP && !cfg.join_pcs.count(npc));
-                BVal cv = eval_call(fn_v, self_v, pargs, kwn, mut_attrs, depth, discard_res);
+                const bool discard_res = (next_b == POP_TOP && !cfg.is_join(npc));
+                BVal cv = eval_call(fn_v, self_v, pargs.span(), kwn, mut_attrs, depth, discard_res);
                 if (cv.kind == BKind::NullMarker) return false;
-                stk.push_back(cv);
+                if (!stk.push_back(cv)) return false;
                 break;
             }
             case CALL_INTRINSIC_1: {
@@ -3688,7 +3792,7 @@ bool MixedSsaCompiler::compile_frame(
                     BVal l = pop1();
                     uint16_t t = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&PySequence_Tuple), "PySequence_Tuple", {box_val(l)}, cur_line);
                     mp.emit({.op = MachOp::BranchZero, .lhs = t, .target_label = lbl_callee_exc, .py_line = cur_line});
-                    stk.push_back(BVal::make_obj(keep_in_nursery(t), nullptr, &PyTuple_Type));
+                    if (!stk.push_back(BVal::make_obj(keep_in_nursery(t), nullptr, &PyTuple_Type))) return false;
                     break;
                 }
                 return false;
@@ -3700,7 +3804,7 @@ bool MixedSsaCompiler::compile_frame(
                 uint16_t cond_v = to_truthy_i64(cv);
                 if (!sync_to_join(tpc)) return false;
                 mp.emit({.op = (b == POP_JUMP_IF_TRUE) ? MachOp::BranchNonZero : MachOp::BranchZero,
-                         .lhs = cond_v, .target_label = pc_lbl[tpc], .py_line = cur_line});
+                         .lhs = cond_v, .target_label = pc_lbl[size_t(tpc)], .py_line = cur_line});
                 break;
             }
             case POP_JUMP_IF_NONE: case POP_JUMP_IF_NOT_NONE: {
@@ -3710,38 +3814,38 @@ bool MixedSsaCompiler::compile_frame(
                 if (cv.kind == BKind::Scalar || cv.kind == BKind::VirtTuple || cv.kind == BKind::VirtStruct) {
                     if (b == POP_JUMP_IF_NOT_NONE) {
                         if (!sync_to_join(tpc)) return false;
-                        mp.jmp(pc_lbl[tpc], cur_line);
+                        mp.jmp(pc_lbl[size_t(tpc)], cur_line);
                         dead = true;
                     }
                     break;
                 }
                 uint16_t py = box_val(cv), none_v = const_pyobj(Py_None, "None");
                 if (!sync_to_join(tpc)) return false;
-                mp.br_cmp((b == POP_JUMP_IF_NONE) ? CondCode::Eq : CondCode::Ne, py, none_v, pc_lbl[tpc], cur_line);
+                mp.br_cmp((b == POP_JUMP_IF_NONE) ? CondCode::Eq : CondCode::Ne, py, none_v, pc_lbl[size_t(tpc)], cur_line);
                 break;
             }
             case JUMP_FORWARD: {
                 const Py_ssize_t tpc = npc + a;
                 if (!sync_to_join(tpc)) return false;
-                mp.jmp(pc_lbl[tpc], cur_line);
+                mp.jmp(pc_lbl[size_t(tpc)], cur_line);
                 dead = true;
                 break;
             }
             case JUMP_BACKWARD: case JUMP_BACKWARD_NO_INTERRUPT: {
                 const Py_ssize_t tpc = npc - a;
                 if (!sync_to_join(tpc)) return false;
-                if (used_py_nursery && loop_mark_vreg.count(tpc)) {
-                    uint16_t mv = loop_mark_vreg[tpc];
-                    if (loop_body_lbl.count(tpc)) {
+                if (used_py_nursery && loop_mark_vreg[size_t(tpc)] != kInvalidVReg) {
+                    uint16_t mv = loop_mark_vreg[size_t(tpc)];
+                    if (loop_body_lbl[size_t(tpc)] != kInvalidVReg) {
                         MachInst enter_mi{.op = MachOp::CallConstPtrI64, .num_call_args = 0, .dst = mv,
                                           .const_idx = mp.add_const_u64(reinterpret_cast<uint64_t>(&v16_rt_ref_enter), "v16_rt_ref_enter"),
                                           .py_line = cur_line};
-                        mp.insert_before_label(loop_body_lbl[tpc], {enter_mi});
-                        loop_body_lbl.erase(tpc);
+                        mp.insert_before_label(loop_body_lbl[size_t(tpc)], {enter_mi});
+                        loop_body_lbl[size_t(tpc)] = kInvalidVReg;
                     }
                     emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_ref_leave), "v16_rt_ref_leave", {mv}, cur_line);
                 }
-                mp.jmp(pc_lbl[tpc], cur_line);
+                mp.jmp(pc_lbl[size_t(tpc)], cur_line);
                 dead = true;
                 break;
             }
@@ -3792,12 +3896,14 @@ bool MixedSsaCompiler::compile_frame(
                 break;
             }
             default:
-                unit.missed_opts.push_back({cur_line, uint32_t(pc * 2), "mixed_ssa", "UNSUPPORTED_OPCODE", std::to_string(b)});
+                if (inspect_mode && unit.inspect_data) {
+                    unit.inspect_data->missed_opts.push_back({cur_line, uint32_t(pc * 2), "mixed_ssa", "UNSUPPORTED_OPCODE", std::to_string(b)});
+                }
                 return false;
         }
     }
 
-    if (retry_without_sroa) return false;
+    if (arena.oom() || retry_without_sroa) return false;
     if (depth > 0) {
         mp.mark(inline_done_lbl, cur_line);
         if (inline_ret_count == 0) return false;
@@ -3811,7 +3917,7 @@ inline bool is_pure_compute_bytecode(PyFunctionObject* fn, PyCodeObject* co, int
     if (!co || depth > 3) return false;
     bool ok = true;
     PyObject* last_global = nullptr;
-    rt::for_each_bytecode(co, [&](const rt::DecodedBc& ins) {
+    rt::for_each_bytecode<false>(co, [&](const rt::DecodedBc& ins) {
         const uint8_t b = ins.base_op;
         const int a = ins.arg;
         if (b == STORE_SLICE || b == LIST_APPEND || b == SET_ADD || b == MAP_ADD ||
@@ -3876,17 +3982,23 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
     if (code_obj->co_qualname && PyUnicode_Check(code_obj->co_qualname))
         if (const char* q = PyUnicode_AsUTF8(code_obj->co_qualname)) unit->qualname = q;
     unit->expected_nargs = int(nargs);
+    unit->target_arch = target_arch;
     unit->compile_watcher_epoch = current_watcher_epoch;
     unit->compiled_globals = func_obj ? func_obj->func_globals : nullptr;
+    unit->param_types.fill(ValType::PyObj);
+
+    const bool inspect_mode = !materialize_exec;
+    if (inspect_mode) unit->inspect_data = std::make_unique<InspectPayload>();
 
     if (!func_obj || !code_obj || nargs < 0 || nargs > 16 || code_obj->co_nlocalsplus > 64) {
-        unit->artifact.error = "UNSUPPORTED_SIGNATURE";
+        unit->error = "UNSUPPORTED_SIGNATURE";
         return unit;
     }
 
-    const std::vector<ParamHint> hints = allow_type_hints
+    // Run Python-invoking pre-passes BEFORE opening `dct8::lexical_scope`!
+    const ParamHints hints = allow_type_hints
         ? extract_param_hints(func_obj, code_obj)
-        : std::vector<ParamHint>(size_t(code_obj->co_argcount));
+        : ParamHints{};
 
     PyTypeObject* sample_self_tp = (nargs > 0 && sample_args && sample_args[0] && (Py_TYPE(sample_args[0])->tp_flags & Py_TPFLAGS_HEAPTYPE))
         ? Py_TYPE(sample_args[0]) : nullptr;
@@ -3899,55 +4011,71 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
             PyErr_Clear();
         }
     }
-    ankerl::unordered_dense::set<std::string> mut_attrs;
-    std::vector<bool> mut_params(static_cast<size_t>(nargs), false);
+
+    dct8::lexical_scope outer_scope;
+    CompileArena outer_arena(outer_scope);
+
+    ArenaHashSet<std::string_view> mut_attrs(outer_arena);
+    ArenaVec<uint8_t> mut_params(outer_arena);
+    if (!mut_params.resize_zeroed(static_cast<size_t>(nargs))) {
+        unit->error = "ARENA_OOM";
+        return unit;
+    }
     bool has_self_rec = false;
     bool has_external_call = false;
-    scan_mutations(func_obj, 0, mut_attrs, mut_params, has_self_rec, sample_self_tp, &has_external_call);
+    scan_mutations(outer_arena, func_obj, 0, mut_attrs, mut_params, has_self_rec, sample_self_tp, &has_external_call);
+    if (outer_arena.oom()) {
+        unit->error = "ARENA_OOM";
+        return unit;
+    }
 
     // Pass 1: L1-Tiled Google Highway Strip-Mined Loop (`8 KiB` / 1024-double tiles)
-    if (try_compile_tiled_loop(func_obj, code_obj, hints, sample_args, nargs, target_arch, materialize_exec, *unit)) {
+    if (try_compile_tiled_loop(outer_arena, func_obj, code_obj, hints, sample_args, nargs, target_arch, materialize_exec, inspect_mode, *unit)) {
         for (const auto& h : hints) if (h.kind != HintKind::None) unit->used_type_hints = true;
         return unit;
     }
 
     // Pass 2: Dual-Entry Unboxed Self-Recursion (`CallSelfI64` / `CallSelfF64`)
-    if (has_self_rec && try_compile_unboxed_recursion(func_obj, code_obj, hints, sample_args, nargs, target_arch, materialize_exec, *unit)) {
+    if (has_self_rec && try_compile_unboxed_recursion(outer_arena, func_obj, code_obj, hints, sample_args, nargs, target_arch, materialize_exec, inspect_mode, *unit)) {
         return unit;
     }
 
     // Pass 3: Universal Mixed-Mode Speculative Bytecode-to-Unified64 Compiler
+    const BytecodeCfg root_cfg = analyze_bytecode_cfg(outer_arena, code_obj);
+    unit->has_loop = root_cfg.has_loop;
+    const bool pure_compute = is_pure_compute_bytecode(func_obj, code_obj);
+    uint64_t root_join_live = 0;
+    const Py_ssize_t root_len = Py_SIZE(code_obj);
+    for (Py_ssize_t pc = 0; pc < root_len; ++pc) {
+        if (root_cfg.is_join(pc)) root_join_live |= root_cfg.live_at(pc);
+    }
+    uint64_t must_pyslot_mask = 0, returned_param_mask = 0;
+    int prev_ld = -1;
+    rt::for_each_bytecode<false>(code_obj, [&](const rt::DecodedBc& ins) {
+        if ((ins.base_op == LOAD_FAST_CHECK || ins.base_op == LOAD_FAST_AND_CLEAR) && ins.arg >= 0 && ins.arg < 64)
+            must_pyslot_mask |= (1ULL << ins.arg);
+        if (ins.base_op == RETURN_VALUE && prev_ld >= 0 && prev_ld < 16)
+            returned_param_mask |= (1ULL << prev_ld);
+        prev_ld = (ins.base_op == LOAD_FAST || ins.base_op == LOAD_FAST_BORROW) ? ins.arg : -1;
+        return true;
+    });
+    if (outer_arena.oom()) {
+        unit->error = "ARENA_OOM";
+        return unit;
+    }
+
     bool box_joins = false;
     bool en_sroa = true;
     bool en_arena = true;
     for (int attempt = 0; attempt < 4; ++attempt) {
-        auto fresh = std::make_shared<CompiledPyUnit>();
-        fresh->code_id = unit->code_id;
-        fresh->qualname = unit->qualname;
-        fresh->expected_nargs = unit->expected_nargs;
-        fresh->compile_watcher_epoch = unit->compile_watcher_epoch;
-        fresh->compiled_globals = unit->compiled_globals;
+        if (attempt > 0) unit->reset_for_retry();
 
-        MixedSsaCompiler comp(func_obj, code_obj, *fresh, box_joins, en_sroa);
+        dct8::lexical_scope attempt_scope;
+        CompileArena attempt_arena(attempt_scope);
+
+        MixedSsaCompiler comp(attempt_arena, func_obj, code_obj, *unit, box_joins, en_sroa, inspect_mode);
         comp.target_arch = target_arch;
         comp.cur_line = uint32_t(code_obj->co_firstlineno);
-
-        const BytecodeCfg root_cfg = analyze_bytecode_cfg(code_obj);
-        fresh->has_loop = !root_cfg.loop_headers.empty();
-        const bool pure_compute = is_pure_compute_bytecode(func_obj, code_obj);
-        uint64_t root_join_live = 0;
-        for (Py_ssize_t jpc : root_cfg.join_pcs)
-            if (auto it = root_cfg.live_in.find(jpc); it != root_cfg.live_in.end()) root_join_live |= it->second;
-        uint64_t must_pyslot_mask = 0, returned_param_mask = 0;
-        int prev_ld = -1;
-        rt::for_each_bytecode(code_obj, [&](const rt::DecodedBc& ins) {
-            if ((ins.base_op == LOAD_FAST_CHECK || ins.base_op == LOAD_FAST_AND_CLEAR) && ins.arg >= 0 && ins.arg < 64)
-                must_pyslot_mask |= (1ULL << ins.arg);
-            if (ins.base_op == RETURN_VALUE && prev_ld >= 0 && prev_ld < 16)
-                returned_param_mask |= (1ULL << prev_ld);
-            prev_ld = (ins.base_op == LOAD_FAST || ins.base_op == LOAD_FAST_BORROW) ? ins.arg : -1;
-            return true;
-        });
 
         const bool use_unboxed_rec =
             has_self_rec && !box_joins && allow_type_hints &&
@@ -3960,8 +4088,9 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         uint16_t lbl_rec_err = 0;
         if (use_unboxed_rec) {
             comp.unboxed_self_rec = true;
-            comp.inner_param_kinds.resize(size_t(nargs), HomeKind::BorrowedObj);
-            comp.inner_param_tps.resize(size_t(nargs), nullptr);
+            comp.inner_param_count = size_t(nargs);
+            comp.inner_param_kinds.fill(HomeKind::BorrowedObj);
+            comp.inner_param_tps.fill(nullptr);
             for (Py_ssize_t i = 0; i < nargs; ++i) {
                 ParamHint ph = (i < Py_ssize_t(hints.size())) ? hints[size_t(i)] : ParamHint{};
                 PyObject* sa = sample_args ? sample_args[i] : nullptr;
@@ -3988,7 +4117,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                     if (i == 0 && sa && (Py_TYPE(sa)->tp_flags & Py_TPFLAGS_HEAPTYPE) &&
                         code_obj->co_localsplusnames && PyTuple_GET_SIZE(code_obj->co_localsplusnames) > 0 &&
                         PyUnicode_CompareWithASCIIString(PyTuple_GET_ITEM(code_obj->co_localsplusnames, 0), "self") == 0 &&
-                        (fresh->has_loop || !self_has_subclasses)) {
+                        (unit->has_loop || !self_has_subclasses)) {
                         comp.inner_param_tps[0] = Py_TYPE(sa);
                     }
                 }
@@ -4050,13 +4179,18 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                 ti.v_strides[size_t(d)] = comp.mp.ld_i64(slot_ptr, 48 + d * 8, comp.cur_line);
             }
             int tid = int(comp.tensors.size());
-            comp.tensors.push_back(ti);
+            if (!comp.tensors.push_back(ti)) return BVal::make_pad();
             return BVal::make_tensor_view(ti.v_data, tid, ti.rank, 0, ti.elem_vt);
         };
 
-        std::vector<BVal> init_args(static_cast<size_t>(nargs));
-        std::vector<LocalHome> root_homes(static_cast<size_t>(nargs));
-        fresh->param_types.resize(size_t(nargs), ValType::PyObj);
+        ArenaVec<BVal> init_args(attempt_arena);
+        ArenaVec<LocalHome> root_homes(attempt_arena);
+        if (!init_args.resize(static_cast<size_t>(nargs)) ||
+            !root_homes.resize(static_cast<size_t>(nargs))) {
+            unit->error = "ARENA_OOM";
+            return unit;
+        }
+        unit->param_types.fill(ValType::PyObj);
 
         // Parameter unboxing & optimistic guards BEFORE nursery setup so fast type-guard bailouts cost ~1ns!
         if (use_unboxed_rec) {
@@ -4068,15 +4202,15 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                 ParamHint ph = (i < Py_ssize_t(hints.size())) ? hints[size_t(i)] : ParamHint{};
                 if (pk == HomeKind::Float64) {
                     init_args[size_t(i)] = BVal::make_f64(pv);
-                    fresh->param_types[size_t(i)] = ValType::Float64;
+                    unit->param_types[size_t(i)] = ValType::Float64;
                     comp.emit_ssa_rec(SsaOp::ParamFloat64, ValType::Float64);
                 } else if (pk == HomeKind::Int64) {
                     init_args[size_t(i)] = BVal::make_i64(pv);
-                    fresh->param_types[size_t(i)] = ValType::Int64;
+                    unit->param_types[size_t(i)] = ValType::Int64;
                     comp.emit_ssa_rec(SsaOp::ParamInt64, ValType::Int64);
                 } else if (pk == HomeKind::Bool) {
                     init_args[size_t(i)] = BVal::make_bool(pv);
-                    fresh->param_types[size_t(i)] = ValType::Bool;
+                    unit->param_types[size_t(i)] = ValType::Bool;
                     comp.emit_ssa_rec(SsaOp::ParamBool, ValType::Bool);
                 } else {
                     ValType evt = ValType::Unknown;
@@ -4103,15 +4237,15 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
             if (ph.kind == HintKind::Float64 && (!sa || PyFloat_CheckExact(sa) || (PyLong_CheckExact(sa) && !PyBool_Check(sa)))) {
                 uint16_t fv = emit_unbox_f64(comp.mp, raw_a, comp.ok_slot, lbl_entry_bail, comp.cur_line, true);
                 init_args[size_t(i)] = BVal::make_f64(fv);
-                fresh->param_types[size_t(i)] = ValType::Float64;
-                fresh->used_type_hints = true;
+                unit->param_types[size_t(i)] = ValType::Float64;
+                unit->used_type_hints = true;
                 comp.emit_ssa_rec(SsaOp::ParamFloat64, ValType::Float64);
                 handled = true;
             } else if (ph.kind == HintKind::Int64 && (!sa || (PyLong_CheckExact(sa) && !PyBool_Check(sa)))) {
                 uint16_t iv = emit_unbox_i64(comp.mp, raw_a, comp.ok_slot, lbl_entry_bail, comp.cur_line);
                 init_args[size_t(i)] = BVal::make_i64(iv);
-                fresh->param_types[size_t(i)] = ValType::Int64;
-                fresh->used_type_hints = true;
+                unit->param_types[size_t(i)] = ValType::Int64;
+                unit->used_type_hints = true;
                 comp.emit_ssa_rec(SsaOp::ParamInt64, ValType::Int64);
                 handled = true;
             } else if (ph.kind == HintKind::Bool && (!sa || PyBool_Check(sa))) {
@@ -4119,29 +4253,29 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                 uint16_t bv = comp.mp.new_vreg(false);
                 comp.mp.emit({.op = MachOp::CmpI64, .cond = CondCode::Eq, .dst = bv, .lhs = raw_a, .rhs = comp.const_pyobj(Py_True, "Py_True"), .py_line = comp.cur_line});
                 init_args[size_t(i)] = BVal::make_bool(bv);
-                fresh->param_types[size_t(i)] = ValType::Bool;
-                fresh->used_type_hints = true;
+                unit->param_types[size_t(i)] = ValType::Bool;
+                unit->used_type_hints = true;
                 comp.emit_ssa_rec(SsaOp::ParamBool, ValType::Bool);
                 handled = true;
             } else if ((ph.kind == HintKind::ListF64 || ph.kind == HintKind::ListI64) && sa && PyList_CheckExact(sa) &&
-                       en_arena && pure_compute && fresh->has_loop && !box_joins &&
+                       en_arena && pure_compute && unit->has_loop && !box_joins &&
                        !((root_cfg.all_defs >> i) & 1ULL) && !((returned_param_mask >> i) & 1ULL) &&
                        num_tensor_descs < 15 && rt::inspect_sample_list_tensor(sa).rank >= 1) {
                 init_args[size_t(i)] = emit_tensor_unbox(raw_a, rt::inspect_sample_list_tensor(sa));
-                fresh->used_type_hints = true;
+                unit->used_type_hints = true;
                 comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
                 handled = true;
             } else if ((ph.kind == HintKind::ListF64 || ph.kind == HintKind::ListI64) && (!sa || PyList_CheckExact(sa))) {
                 guard_tp(&PyList_Type, "PyList_Type");
                 ValType evt = (ph.kind == HintKind::ListF64) ? ValType::Float64 : ValType::Int64;
                 init_args[size_t(i)] = BVal::make_obj(raw_a, nullptr, &PyList_Type, evt);
-                fresh->used_type_hints = true;
+                unit->used_type_hints = true;
                 comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
                 handled = true;
             } else if (ph.kind == HintKind::ExactClass && ph.cls && (!sa || Py_TYPE(sa) == ph.cls)) {
                 guard_tp(ph.cls, ph.cls->tp_name);
                 init_args[size_t(i)] = BVal::make_obj(raw_a, nullptr, ph.cls, ValType::Unknown, sa);
-                fresh->used_type_hints = true;
+                unit->used_type_hints = true;
                 comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
                 handled = true;
             }
@@ -4152,20 +4286,20 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                     uint16_t bv = comp.mp.new_vreg(false);
                     comp.mp.emit({.op = MachOp::CmpI64, .cond = CondCode::Eq, .dst = bv, .lhs = raw_a, .rhs = comp.const_pyobj(Py_True, "Py_True"), .py_line = comp.cur_line});
                     init_args[size_t(i)] = BVal::make_bool(bv);
-                    fresh->param_types[size_t(i)] = ValType::Bool;
+                    unit->param_types[size_t(i)] = ValType::Bool;
                     comp.emit_ssa_rec(SsaOp::ParamBool, ValType::Bool);
                 } else if (allow_type_hints && sa && PyLong_CheckExact(sa)) {
                     uint16_t iv = emit_unbox_i64(comp.mp, raw_a, comp.ok_slot, lbl_entry_bail, comp.cur_line);
                     init_args[size_t(i)] = BVal::make_i64(iv);
-                    fresh->param_types[size_t(i)] = ValType::Int64;
+                    unit->param_types[size_t(i)] = ValType::Int64;
                     comp.emit_ssa_rec(SsaOp::ParamInt64, ValType::Int64);
                 } else if (allow_type_hints && sa && PyFloat_CheckExact(sa)) {
                     uint16_t fv = emit_unbox_f64(comp.mp, raw_a, comp.ok_slot, lbl_entry_bail, comp.cur_line, true);
                     init_args[size_t(i)] = BVal::make_f64(fv);
-                    fresh->param_types[size_t(i)] = ValType::Float64;
+                    unit->param_types[size_t(i)] = ValType::Float64;
                     comp.emit_ssa_rec(SsaOp::ParamFloat64, ValType::Float64);
                 } else if (allow_type_hints && sa && PyList_CheckExact(sa) &&
-                           en_arena && pure_compute && fresh->has_loop && !box_joins &&
+                           en_arena && pure_compute && unit->has_loop && !box_joins &&
                            !((root_cfg.all_defs >> i) & 1ULL) && !((returned_param_mask >> i) & 1ULL) &&
                            num_tensor_descs < 15 && rt::inspect_sample_list_tensor(sa).rank >= 1) {
                     init_args[size_t(i)] = emit_tensor_unbox(raw_a, rt::inspect_sample_list_tensor(sa));
@@ -4233,7 +4367,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                 } else if (allow_type_hints && i == 0 && sa && (Py_TYPE(sa)->tp_flags & Py_TPFLAGS_HEAPTYPE) &&
                            code_obj->co_nfreevars == 0 && code_obj->co_localsplusnames && PyTuple_GET_SIZE(code_obj->co_localsplusnames) > 0 &&
                            PyUnicode_CompareWithASCIIString(PyTuple_GET_ITEM(code_obj->co_localsplusnames, 0), "self") == 0 &&
-                           (fresh->has_loop || !self_has_subclasses)) {
+                           (unit->has_loop || !self_has_subclasses)) {
                     // Guard true `self` on leaf classes or loopy methods (3-strike falls back to 4-Way PIC if polymorphic);
                     // never speculatively guard arg0 of closures/lambdas!
                     guard_tp(Py_TYPE(sa), Py_TYPE(sa)->tp_name);
@@ -4247,6 +4381,10 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         }
 
 
+        if (attempt_arena.oom()) {
+            unit->error = "ARENA_OOM";
+            return unit;
+        }
         // Prologue self-attribute hoisting & scalar field promotion (before lbl_prologue_hook -> 0-cost bailout!)
         uint16_t v_self_raw = (nargs > 0) ? init_args[0].vreg : kInvalidVReg;
         if (allow_type_hints && !has_external_call && !box_joins && nargs > 0 &&
@@ -4265,20 +4403,20 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                 comp.mp.emit({.op = MachOp::BranchZero, .lhs = vb, .target_label = lbl_entry_bail, .py_line = comp.cur_line});
             }
 
-            ankerl::unordered_dense::set<std::string> seen_names;
-            rt::for_each_bytecode(code_obj, [&](const rt::DecodedBc& ins) {
+            ArenaHashSet<std::string_view> seen_names(attempt_arena);
+            rt::for_each_bytecode<false>(code_obj, [&](const rt::DecodedBc& ins) {
                 if ((ins.base_op == LOAD_ATTR && !(ins.arg & 1)) || ins.base_op == STORE_ATTR) {
                     int nidx = (ins.base_op == LOAD_ATTR) ? (ins.arg >> 1) : ins.arg;
                     if (nidx < PyTuple_GET_SIZE(code_obj->co_names)) {
                         PyObject* nm_o = PyTuple_GET_ITEM(code_obj->co_names, nidx);
-                        const char* nm_c = PyUnicode_AsUTF8(nm_o);
-                        if (!nm_c || seen_names.count(nm_c)) return true;
-                        seen_names.insert(nm_c);
+                        const std::string_view nm_sv = rt::py_unicode_sv(nm_o);
+                        if (nm_sv.empty() || seen_names.contains(nm_sv)) return true;
+                        (void)seen_names.insert(nm_sv);
                         AttrLayout lay = resolve_attr_offset(stp, nm_o);
                         PyObject* fv = peek_live_attr_value(sinst, lay);
                         if (!lay.found || !fv) return true;
 
-                        if (!mut_attrs.count(nm_c)) {
+                        if (!mut_attrs.contains(nm_sv)) {
                             // Invariant self attribute!
                             if (PyBool_Check(fv)) {
                                 uint16_t sv = comp.mp.ld_i64(v_self_raw, lay.offset, comp.cur_line);
@@ -4288,30 +4426,31 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                                                comp.mp.ld_cp(comp.mp.add_const_u64(reinterpret_cast<uint64_t>(&PyBool_Type), "PyBool_Type"), comp.cur_line), lbl_entry_bail, comp.cur_line);
                                 uint16_t bv = comp.mp.new_vreg(false);
                                 comp.mp.emit({.op = MachOp::CmpI64, .cond = CondCode::Eq, .dst = bv, .lhs = sv, .rhs = comp.const_pyobj(Py_True, "Py_True"), .py_line = comp.cur_line});
-                                comp.hoisted_self_attrs[nm_c] = BVal::make_bool(bv);
+                                (void)comp.hoisted_self_attrs.insert(nm_sv, BVal::make_bool(bv));
                             } else if (PyFloat_CheckExact(fv)) {
                                 uint16_t sv = comp.mp.ld_i64(v_self_raw, lay.offset, comp.cur_line);
                                 comp.mp.emit({.op = MachOp::BranchZero, .lhs = sv, .target_label = lbl_entry_bail, .py_line = comp.cur_line});
-                                comp.hoisted_self_attrs[nm_c] = BVal::make_f64(emit_unbox_f64(comp.mp, sv, comp.ok_slot, lbl_entry_bail, comp.cur_line, true));
+                                (void)comp.hoisted_self_attrs.insert(nm_sv, BVal::make_f64(emit_unbox_f64(comp.mp, sv, comp.ok_slot, lbl_entry_bail, comp.cur_line, true)));
                             } else if (PyLong_CheckExact(fv)) {
                                 uint16_t sv = comp.mp.ld_i64(v_self_raw, lay.offset, comp.cur_line);
                                 comp.mp.emit({.op = MachOp::BranchZero, .lhs = sv, .target_label = lbl_entry_bail, .py_line = comp.cur_line});
-                                comp.hoisted_self_attrs[nm_c] = BVal::make_i64(emit_unbox_i64(comp.mp, sv, comp.ok_slot, lbl_entry_bail, comp.cur_line));
-                            } else if (fresh->has_loop && PyList_CheckExact(fv) && Py_SIZE(fv) > 0) {
+                                (void)comp.hoisted_self_attrs.insert(nm_sv, BVal::make_i64(emit_unbox_i64(comp.mp, sv, comp.ok_slot, lbl_entry_bail, comp.cur_line)));
+                            } else if (unit->has_loop && PyList_CheckExact(fv) && Py_SIZE(fv) > 0) {
                                 PyObject* el0 = PyList_GET_ITEM(fv, 0);
                                 if (el0 && (Py_TYPE(el0)->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
                                     PyTypeObject* etp = Py_TYPE(el0);
                                     bool all_same = true;
                                     for (Py_ssize_t q = 1; q < Py_SIZE(fv); ++q) if (Py_TYPE(PyList_GET_ITEM(fv, q)) != etp) { all_same = false; break; }
                                     if (all_same) {
-                                        std::vector<int32_t> f64_o, i64_o;
-                                        ankerl::unordered_dense::set<std::string> seen_ef;
-                                        rt::for_each_bytecode(code_obj, [&](const rt::DecodedBc& i2) {
+                                        ArenaVec<int32_t> f64_o(attempt_arena), i64_o(attempt_arena);
+                                        ArenaHashSet<std::string_view> seen_ef(attempt_arena);
+                                        rt::for_each_bytecode<false>(code_obj, [&](const rt::DecodedBc& i2) {
+                                            if (attempt_arena.oom()) return false;
                                             if ((i2.base_op == LOAD_ATTR && !(i2.arg & 1)) || i2.base_op == STORE_ATTR) {
                                                 PyObject* fnm = PyTuple_GET_ITEM(code_obj->co_names, (i2.base_op == LOAD_ATTR) ? (i2.arg >> 1) : i2.arg);
-                                                const char* fnm_c = PyUnicode_AsUTF8(fnm);
-                                                if (!fnm_c || seen_ef.count(fnm_c)) return true;
-                                                seen_ef.insert(fnm_c);
+                                                const std::string_view fnm_sv = rt::py_unicode_sv(fnm);
+                                                if (fnm_sv.empty() || seen_ef.contains(fnm_sv)) return true;
+                                                if (!seen_ef.insert(fnm_sv)) return false;
                                                 AttrLayout elay = resolve_attr_offset(etp, fnm);
                                                 if (!elay.found) return true;
                                                 ValType fvt = infer_class_attr_hint(etp, fnm).vt;
@@ -4321,11 +4460,15 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                                                         else if (PyLong_CheckExact(efv) && !PyBool_Check(efv)) fvt = ValType::Int64;
                                                     }
                                                 }
-                                                if (fvt == ValType::Float64) { f64_o.push_back(elay.offset); comp.cls_attr_scalars[etp][fnm_c] = ValType::Float64; }
-                                                else if (fvt == ValType::Int64) { i64_o.push_back(elay.offset); comp.cls_attr_scalars[etp][fnm_c] = ValType::Int64; }
+                                                if (fvt == ValType::Float64) {
+                                                    if (!f64_o.push_back(elay.offset) || !comp.cls_attr_scalars.insert(ClsAttrKey{etp, fnm_sv}, ValType::Float64)) return false;
+                                                } else if (fvt == ValType::Int64) {
+                                                    if (!i64_o.push_back(elay.offset) || !comp.cls_attr_scalars.insert(ClsAttrKey{etp, fnm_sv}, ValType::Int64)) return false;
+                                                }
                                             }
                                             return true;
                                         });
+                                        if (attempt_arena.oom()) return false;
                                         uint16_t sv = comp.mp.ld_i64(v_self_raw, lay.offset, comp.cur_line);
                                         comp.mp.emit({.op = MachOp::BranchZero, .lhs = sv, .target_label = lbl_entry_bail, .py_line = comp.cur_line});
                                         FrameSlot os_slot = comp.mp.alloc_slot(uint32_t(std::max<size_t>((f64_o.size() + i64_o.size()) * 4, 8)));
@@ -4343,7 +4486,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                                         comp.mp.emit({.op = MachOp::BranchZero, .lhs = ok_v, .target_label = lbl_entry_bail, .py_line = comp.cur_line});
                                         BVal lb = BVal::make_obj(sv, nullptr, &PyList_Type, ValType::Unknown, reinterpret_cast<PyObject*>(etp), true);
                                         lb.proven_schema = true;
-                                        comp.hoisted_self_attrs[nm_c] = lb;
+                                        (void)comp.hoisted_self_attrs.insert(nm_sv, lb);
                                     }
                                 } else {
                                     // Homogeneous scalar/general list attribute on self (`self._v`, `self._free_rows`, `self._piles`)!
@@ -4352,7 +4495,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                                     comp.keep_py_ref(reinterpret_cast<PyObject*>(&PyList_Type));
                                     comp.mp.br_cmp(CondCode::Ne, comp.mp.ld_i64(sv, 8, comp.cur_line),
                                                    comp.mp.ld_cp(comp.mp.add_const_u64(reinterpret_cast<uint64_t>(&PyList_Type), "PyList_Type"), comp.cur_line), lbl_entry_bail, comp.cur_line);
-                                    comp.hoisted_self_attrs[nm_c] = BVal::make_obj(sv, nullptr, &PyList_Type, ValType::Unknown, nullptr, true);
+                                    (void)comp.hoisted_self_attrs.insert(nm_sv, BVal::make_obj(sv, nullptr, &PyList_Type, ValType::Unknown, nullptr, true));
                                 }
                             }
                         } else if (!has_self_rec) {
@@ -4366,8 +4509,11 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                                     : emit_unbox_i64(comp.mp, sv, comp.ok_slot, lbl_entry_bail, comp.cur_line);
                                 uint16_t reg_v = comp.mp.new_vreg(fvt == ValType::Float64);
                                 comp.mp.emit({.op = (fvt == ValType::Float64) ? MachOp::MovF64 : MachOp::MovReg, .dst = reg_v, .lhs = uv, .py_line = comp.cur_line});
-                                comp.promoted_self_map[nm_c] = comp.promoted_self_fields.size();
-                                comp.promoted_self_fields.push_back({nm_o, lay.offset, fvt, reg_v, false});
+                                const size_t pf_idx = comp.promoted_self_fields.size();
+                                if (!comp.promoted_self_fields.push_back({nm_o, lay.offset, fvt, reg_v, false}) ||
+                                    !comp.promoted_self_map.insert(nm_sv, pf_idx)) {
+                                    return false;
+                                }
                             }
                         }
                     }
@@ -4376,6 +4522,10 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
             });
         }
 
+        if (attempt_arena.oom()) {
+            unit->error = "ARENA_OOM";
+            return unit;
+        }
         // Label-anchored hook after entry guards so nursery/pyslot prologue inserts without index arithmetic!
         comp.lbl_prologue_hook = comp.mp.new_label();
         comp.mp.mark(comp.lbl_prologue_hook, comp.cur_line);
@@ -4414,12 +4564,12 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         }
 
         BVal unused_ret;
-        if (!comp.compile_frame(func_obj, code_obj, init_args, root_homes, mut_attrs, 0, unused_ret)) {
+        if (!comp.compile_frame(func_obj, code_obj, init_args.span(), root_homes.span(), mut_attrs, 0, unused_ret, &root_cfg)) {
             if (comp.retry_without_arena && en_arena) { en_arena = false; continue; }
             if (comp.retry_without_sroa && en_sroa) { en_sroa = false; continue; }
             if (comp.retry_with_boxed_joins && !box_joins) { box_joins = true; continue; }
-            fresh->artifact.error = "UNSUPPORTED_BYTECODE";
-            return fresh;
+            unit->error = attempt_arena.oom() ? "ARENA_OOM" : "UNSUPPORTED_BYTECODE";
+            return unit;
         }
         if (comp.retry_without_arena && en_arena) { en_arena = false; continue; }
         if (comp.retry_without_sroa && en_sroa) { en_sroa = false; continue; }
@@ -4433,20 +4583,30 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         }
         const bool need_py_frame = comp.used_py_nursery || comp.num_pyslots > 0 || comp.used_local_arena;
         if (comp.used_py_nursery || comp.num_pyslots > 0) {
-            std::vector<MachInst> pro;
+            ArenaVec<MachInst> pro(attempt_arena);
             if (comp.used_py_nursery) {
-                pro.push_back(MachInst{.op = MachOp::CallConstPtrI64, .num_call_args = 0, .dst = comp.v_ref_mark,
-                                       .const_idx = comp.mp.add_const_u64(reinterpret_cast<uint64_t>(&v16_rt_ref_enter), "v16_rt_ref_enter"),
-                                       .py_line = uint32_t(code_obj->co_firstlineno)});
+                if (!pro.push_back(MachInst{.op = MachOp::CallConstPtrI64, .num_call_args = 0, .dst = comp.v_ref_mark,
+                                            .const_idx = comp.mp.add_const_u64(reinterpret_cast<uint64_t>(&v16_rt_ref_enter), "v16_rt_ref_enter"),
+                                            .py_line = uint32_t(code_obj->co_firstlineno)})) {
+                    unit->error = "ARENA_OOM";
+                    return unit;
+                }
             }
             if (comp.num_pyslots > 0) {
                 uint16_t z = comp.mp.new_vreg(false), sa = comp.mp.new_vreg(false);
-                pro.push_back(MachInst{.op = MachOp::MovImm64, .dst = z, .imm64 = 0, .py_line = uint32_t(code_obj->co_firstlineno)});
-                pro.push_back(comp.mp.make_slot_addr_inst(sa, comp.pyslot_arr, 0, uint32_t(code_obj->co_firstlineno)));
-                for (int s = 0; s < comp.num_pyslots; ++s)
-                    pro.push_back(MachInst{.op = MachOp::StoreI64, .lhs = sa, .rhs = z, .imm32 = s * 8, .py_line = uint32_t(code_obj->co_firstlineno)});
+                if (!pro.push_back(MachInst{.op = MachOp::MovImm64, .dst = z, .imm64 = 0, .py_line = uint32_t(code_obj->co_firstlineno)}) ||
+                    !pro.push_back(comp.mp.make_slot_addr_inst(sa, comp.pyslot_arr, 0, uint32_t(code_obj->co_firstlineno)))) {
+                    unit->error = "ARENA_OOM";
+                    return unit;
+                }
+                for (int s = 0; s < comp.num_pyslots; ++s) {
+                    if (!pro.push_back(MachInst{.op = MachOp::StoreI64, .lhs = sa, .rhs = z, .imm32 = s * 8, .py_line = uint32_t(code_obj->co_firstlineno)})) {
+                        unit->error = "ARENA_OOM";
+                        return unit;
+                    }
+                }
             }
-            comp.mp.insert_before_label(comp.lbl_prologue_hook, pro);
+            comp.mp.insert_before_label(comp.lbl_prologue_hook, pro.span());
         }
 
         auto emit_cleanup = [&](bool cold) {
@@ -4549,18 +4709,33 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
             comp.mp.emit({.op = MachOp::RetI64, .lhs = comp.mp.imm_i64(0, comp.cur_line), .py_line = comp.cur_line});
         }
 
-        if (require_profitable && !is_profitable_native_unit(*fresh)) {
-            fresh->artifact.error = "UNPROFITABLE_GENERIC_IR";
-            return fresh;
+        if (require_profitable && !is_profitable_native_unit(*unit)) {
+            unit->error = "UNPROFITABLE_GENERIC_IR";
+            return unit;
         }
-        fresh->artifact = compile_mach_program(comp.mp, target_arch, !materialize_exec);
-        fresh->const_pool = comp.mp.const_pool;
-        if (fresh->artifact.ok() && materialize_exec && target_arch == host_arch()) {
+        if (attempt_arena.oom()) {
+            unit->error = "ARENA_OOM";
+            return unit;
+        }
+        InspectArtifact inspect_art;
+        InspectArtifact* inspect_ptr = inspect_mode ? &inspect_art : nullptr;
+        CompiledArtifact main_art = compile_mach_program(comp.mp, target_arch, inspect_ptr);
+        if (!main_art.ok() || attempt_arena.oom()) {
+            unit->compile_ok = false;
+            unit->error = main_art.error ? main_art.error : "ARENA_OOM";
+            return unit;
+        }
+        unit->compile_ok = true;
+        unit->native_code_bytes = main_art.code_size();
+        if (inspect_mode && unit->inspect_data) {
+            unit->copy_inspect_const_pool(comp.mp);
+            unit->inspect_data->reg_alloc = std::move(inspect_art.reg_alloc);
+            unit->inspect_data->disasm = std::move(inspect_art.disasm);
+        }
+        if (materialize_exec && target_arch == host_arch()) {
             if (use_unboxed_rec) {
-                fresh->inner_exec = materialize_single(fresh->artifact, fresh->qualname + ".inner");
-                if (!fresh->inner_exec.valid()) return fresh;
-                // Emit thin entry-guard wrapper calling `inner_exec(p0..p_{n-1}, 900, v_bail)`
-                MachProgram wmp;
+                // Emit thin entry-guard wrapper calling co-located `InnerUnboxed` (bundle entry 2)
+                MachProgram wmp(attempt_arena);
                 wmp.num_params = 4;
                 uint16_t w_args = wmp.new_vreg(false);
                 (void)wmp.new_vreg(false); // nargs
@@ -4598,32 +4773,32 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                 wca[size_t(nargs)] = wmp.imm_i64(900, wl);
                 wca[size_t(nargs + 1)] = w_bail;
                 uint16_t w_ret = wmp.new_vreg(false);
-                const uint16_t warg_off = wmp.push_call_args(std::span<const uint16_t>{wca.data(), size_t(nargs + 2)});
-                wmp.emit({.op = MachOp::CallConstPtrI64, .num_call_args = uint8_t(nargs + 2), .dst = w_ret,
-                          .const_idx = wmp.add_const_u64(reinterpret_cast<uint64_t>(fresh->inner_exec.entry_as<void*>()), "inner_exec"),
-                          .call_arg_off = warg_off,
-                          .py_line = wl});
+                wmp.emit_call_bundle(2, CallConv::NativeC, RetKind::I64, w_ret, kInvalidVReg,
+                                     std::span<const uint16_t>{wca.data(), size_t(nargs + 2)}, wl);
                 wmp.emit({.op = MachOp::RetI64, .lhs = w_ret, .py_line = wl});
                 wmp.mark(w_ebail, wl);
                 wmp.st_i64(w_bail, 0, wmp.imm_i64(eb_code, wl), wl);
                 wmp.emit({.op = MachOp::RetI64, .lhs = wmp.imm_i64(0, wl), .py_line = wl});
-                CompiledArtifact wart = compile_mach_program(wmp, target_arch, false);
-                if (wart.ok()) {
-                    fresh->exec_handle = materialize_single(wart, fresh->qualname);
-                    if (fresh->exec_handle.valid()) fresh->self_native_fn = fresh->exec_handle.entry_as<void*>();
+                CompiledArtifact outer_art = compile_mach_program(wmp, target_arch, nullptr);
+                if (!outer_art.ok() || attempt_arena.oom() ||
+                    !materialize_unit_bundle(attempt_arena, *unit, outer_art, &main_art, nullptr, inspect_ptr)) {
+                    unit->compile_ok = false;
+                    unit->error = attempt_arena.oom() ? "ARENA_OOM" : (outer_art.error ? outer_art.error : "MATERIALIZE_FAILED");
                 }
             } else {
-                fresh->exec_handle = materialize_single(fresh->artifact, fresh->qualname);
-                if (fresh->exec_handle.valid()) fresh->self_native_fn = fresh->exec_handle.entry_as<void*>();
+                if (!materialize_unit_bundle(attempt_arena, *unit, main_art, nullptr, inspect_ptr, nullptr)) {
+                    unit->compile_ok = false;
+                    unit->error = attempt_arena.oom() ? "ARENA_OOM" : "MATERIALIZE_FAILED";
+                }
             }
         }
-        return fresh;
+        return unit;
     }
     return unit;
 }
 
 bool is_profitable_native_unit(const CompiledPyUnit& u) noexcept {
-    if (!u.vec_kernels.empty() || u.inner_exec.valid()) return true;
+    if (!u.vec_kernels.empty() || u.has_inner_exec) return true;
     for (const auto& intr : u.intrinsics) {
         if (intr.kind != "inline_py_func") return true;
     }
@@ -4639,7 +4814,7 @@ bool can_jit_bytecode(PyCodeObject* co, bool& out_has_loop, bool explicit_jit) n
     out_has_loop = false;
     if (!co || detail::MixedSsaCompiler::code_uses_frame_reflection(co)) return false;
     bool work = false;
-    const bool ok = rt::for_each_bytecode(co, [&](const rt::DecodedBc& ins) {
+    const bool ok = rt::for_each_bytecode<false>(co, [&](const rt::DecodedBc& ins) {
         const uint8_t b = ins.base_op;
         if (b == FOR_ITER || b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT) {
             out_has_loop = true;

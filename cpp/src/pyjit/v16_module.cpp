@@ -46,52 +46,58 @@ inline const char* active_local_gc_label() noexcept {
 PyObject* unit_to_dict(const CompiledPyUnit& u) {
     PyObject* d = PyDict_New();
     if (!d) return nullptr;
+    const auto* ins = u.inspect_data.get();
     dset(d, "qualname", PyUnicode_FromString(u.qualname.c_str()));
-    dset(d, "target", PyUnicode_FromString(std::string(v16::substrate::arch_name(u.artifact.arch)).c_str()));
-    dset(d, "ok", PyBool_FromLong(u.artifact.ok()));
+    dset(d, "target", PyUnicode_FromString(std::string(v16::substrate::arch_name(u.target_arch)).c_str()));
+    dset(d, "ok", PyBool_FromLong(u.compile_ok));
     dset(d, "used_type_hints", PyBool_FromLong(u.used_type_hints));
-    dset(d, "code_bytes", PyLong_FromSize_t(u.artifact.code_size()));
+    dset(d, "code_bytes", PyLong_FromSize_t(u.native_code_bytes));
     dset(d, "native_calls", PyLong_FromUnsignedLongLong(u.total_native_calls()));
     dset(d, "bailout_calls", PyLong_FromUnsignedLongLong(u.total_bailout_calls()));
-    if (!u.artifact.ok()) {
-        dset(d, "error", PyUnicode_FromString(u.artifact.error.c_str()));
+    if (!u.compile_ok) {
+        dset(d, "error", PyUnicode_FromString(u.error.c_str()));
     }
 
-    PyObject* cp = PyList_New(static_cast<Py_ssize_t>(u.const_pool.size()));
-    for (size_t i = 0; i < u.const_pool.size(); ++i) {
+    const size_t cp_n = ins ? ins->const_pool.size() : 0u;
+    PyObject* cp = PyList_New(static_cast<Py_ssize_t>(cp_n));
+    for (size_t i = 0; i < cp_n; ++i) {
         PyList_SET_ITEM(
             cp, static_cast<Py_ssize_t>(i),
-            PyUnicode_FromString(("@const[" + std::to_string(i) + "]:" + u.const_pool[i].sym_label).c_str()));
+            PyUnicode_FromString(("@const[" + std::to_string(i) + "]:" + ins->const_pool[i].sym_label).c_str()));
     }
     dset(d, "const_pool", cp);
 
-    PyObject* ssa = PyList_New(static_cast<Py_ssize_t>(u.ssa_dump.size()));
-    for (size_t i = 0; i < u.ssa_dump.size(); ++i) {
-        PyList_SET_ITEM(ssa, static_cast<Py_ssize_t>(i), PyUnicode_FromString(u.ssa_dump[i].c_str()));
+    const size_t ssa_n = ins ? ins->ssa_dump.size() : 0u;
+    PyObject* ssa = PyList_New(static_cast<Py_ssize_t>(ssa_n));
+    for (size_t i = 0; i < ssa_n; ++i) {
+        PyList_SET_ITEM(ssa, static_cast<Py_ssize_t>(i), PyUnicode_FromString(ins->ssa_dump[i].c_str()));
     }
     dset(d, "flat_ssa", ssa);
 
     PyObject* ra = PyList_New(0);
-    for (const auto& r : u.artifact.reg_alloc) {
-        if (r.live_start > r.live_end) continue;
-        PyObject* it = PyDict_New();
-        std::string loc = r.spilled
-                              ? ("spill[" + std::to_string(r.spill_offset) + "]")
-                              : std::string(r.is_float
-                                                ? v16::substrate::fpr_name(u.artifact.arch, r.phys_reg)
-                                                : v16::substrate::gpr_name(u.artifact.arch, r.phys_reg));
-        dset(it, "vreg", PyLong_FromUnsignedLong(r.vreg));
-        dset(it, "spilled", PyBool_FromLong(r.spilled));
-        dset(it, "location", PyUnicode_FromString(loc.c_str()));
-        dset(it, "live_range", Py_BuildValue("(II)", r.live_start, r.live_end));
-        PyList_Append(ra, it);
-        Py_DECREF(it);
+    if (ins) {
+        for (const auto& r : ins->reg_alloc) {
+            if (r.live_start > r.live_end) continue;
+            PyObject* it = PyDict_New();
+            std::string loc = r.spilled
+                                  ? ("spill[" + std::to_string(r.spill_offset) + "]")
+                                  : std::string(r.is_float
+                                                    ? v16::substrate::fpr_name(u.target_arch, r.phys_reg)
+                                                    : v16::substrate::gpr_name(u.target_arch, r.phys_reg));
+            dset(it, "vreg", PyLong_FromUnsignedLong(r.vreg));
+            dset(it, "spilled", PyBool_FromLong(r.spilled));
+            dset(it, "location", PyUnicode_FromString(loc.c_str()));
+            dset(it, "live_range", Py_BuildValue("(II)", r.live_start, r.live_end));
+            PyList_Append(ra, it);
+            Py_DECREF(it);
+        }
     }
     dset(d, "reg_alloc", ra);
 
-    PyObject* am = PyList_New(static_cast<Py_ssize_t>(u.artifact.disasm.size()));
-    for (size_t i = 0; i < u.artifact.disasm.size(); ++i) {
-        const auto& a = u.artifact.disasm[i];
+    const size_t am_n = ins ? ins->disasm.size() : 0u;
+    PyObject* am = PyList_New(static_cast<Py_ssize_t>(am_n));
+    for (size_t i = 0; i < am_n; ++i) {
+        const auto& a = ins->disasm[i];
         PyObject* row = PyDict_New();
         dset(row, "offset", PyLong_FromUnsignedLong(a.code_offset));
         dset(row, "ssa_id", PyLong_FromUnsignedLong(a.ssa_id));
@@ -112,13 +118,14 @@ PyObject* unit_to_dict(const CompiledPyUnit& u) {
     }
     dset(d, "lowered_intrinsics", il);
 
-    PyObject* ml = PyList_New(static_cast<Py_ssize_t>(u.missed_opts.size()));
-    for (size_t i = 0; i < u.missed_opts.size(); ++i) {
+    const size_t ml_n = ins ? ins->missed_opts.size() : 0u;
+    PyObject* ml = PyList_New(static_cast<Py_ssize_t>(ml_n));
+    for (size_t i = 0; i < ml_n; ++i) {
         PyObject* row = PyDict_New();
-        dset(row, "py_line", PyLong_FromUnsignedLong(u.missed_opts[i].py_line));
-        dset(row, "pass", PyUnicode_FromString(u.missed_opts[i].pass.c_str()));
-        dset(row, "reason", PyUnicode_FromString(u.missed_opts[i].reason_code.c_str()));
-        dset(row, "detail", PyUnicode_FromString(u.missed_opts[i].detail.c_str()));
+        dset(row, "py_line", PyLong_FromUnsignedLong(ins->missed_opts[i].py_line));
+        dset(row, "pass", PyUnicode_FromString(ins->missed_opts[i].pass.c_str()));
+        dset(row, "reason", PyUnicode_FromString(ins->missed_opts[i].reason_code.c_str()));
+        dset(row, "detail", PyUnicode_FromString(ins->missed_opts[i].detail.c_str()));
         PyList_SET_ITEM(ml, static_cast<Py_ssize_t>(i), row);
     }
     dset(d, "missed_optimizations", ml);
@@ -126,7 +133,16 @@ PyObject* unit_to_dict(const CompiledPyUnit& u) {
         d, "jsonl",
         PyUnicode_FromString(
             v16::substrate::format_inspect_jsonl(
-                u.qualname, u.artifact, u.const_pool, u.ssa_dump, u.intrinsics, u.missed_opts)
+                u.qualname, u.target_arch, u.native_code_bytes,
+                ins ? std::span<const v16::substrate::InspectConstEntry>(ins->const_pool)
+                    : std::span<const v16::substrate::InspectConstEntry>{},
+                ins ? std::span<const std::string>(ins->ssa_dump)
+                    : std::span<const std::string>{},
+                ins ? std::span<const v16::substrate::AsmLineRecord>(ins->disasm)
+                    : std::span<const v16::substrate::AsmLineRecord>{},
+                u.intrinsics,
+                ins ? std::span<const v16::substrate::MissedOptRecord>(ins->missed_opts)
+                    : std::span<const v16::substrate::MissedOptRecord>{})
                 .c_str()));
     return d;
 }
@@ -269,8 +285,8 @@ PyObject* py_inspect(PyObject*, PyObject* fn_obj) {
 
         PyObject* entries = PyDict_New();
         dset(entries, "vectorcall_thunk_bytes", PyLong_FromSize_t(snap.vectorcall_thunk_bytes));
-        dset(entries, "native_code_bytes", PyLong_FromSize_t(snap.unit ? snap.unit->artifact.code_size() : 0));
-        dset(entries, "has_inner_exec", PyBool_FromLong(snap.unit && snap.unit->inner_exec.valid() ? 1 : 0));
+        dset(entries, "native_code_bytes", PyLong_FromSize_t(snap.unit ? snap.unit->native_code_bytes : 0));
+        dset(entries, "has_inner_exec", PyBool_FromLong(snap.unit && snap.unit->has_inner_exec ? 1 : 0));
         dset(d, "entries", entries);
 
         PyObject* deps = PyDict_New();

@@ -11,11 +11,11 @@
  *
  * Caller contract:
  *   `WatcherGraph` owns trampoline dispatch callbacks (`v16_vc_slow_dispatch`,
- *   `v16_vc_slow_return`) and installs `unit.vectorcall_entry` after `build_vectorcall_entry`
- *   succeeds.
+ *   `v16_vc_slow_return`) and installs `unit.vectorcall_entry` after
+ *   `materialize_unit_bundle` succeeds.
  *
  * Failure semantics:
- *   `build_vectorcall_entry` returns `false` on codegen/materialization failure without
+ *   `materialize_unit_bundle` returns `false` on codegen/materialization failure without
  *   modifying `fn->vectorcall`; callers fall back to `orig_vectorcall`.
  */
 
@@ -29,15 +29,23 @@
 #include <cstdint>
 
 #include "pyjit/flat_ssa.hpp"
+#include "substrate/compile_arena.hpp"
 
 namespace v16::pyjit {
 
 /**
- * Emit and materialize a per-unit native `vectorcallfunc` entry directly bindable to
- * `fn->vectorcall`, bypassing C++ `jit_trampoline`, `PyUnstable_Code_GetExtra`, `g_enabled`,
- * and epoch-array polling on steady-state calls.
+ * Emit `VectorcallEntry` into `arena` and materialize the entire co-located bundle
+ * `[VectorcallEntry (0), FastEntry/OuterGuard (1)(, InnerUnboxed (2))]` in ONE
+ * `ExecutableCode::materialize()` call (1 lock, 1 W^X toggle, 1 icache flush,
+ * direct PC-relative `bl`/`call rel32` across entries).
  */
-[[nodiscard]] bool build_vectorcall_entry(CompiledPyUnit& unit);
+[[nodiscard]] bool materialize_unit_bundle(
+    v16::substrate::CompileArena& arena,
+    CompiledPyUnit& unit,
+    const v16::substrate::CompiledArtifact& fast_art,
+    const v16::substrate::CompiledArtifact* inner_art = nullptr,
+    const v16::substrate::InspectArtifact* fast_inspect = nullptr,
+    const v16::substrate::InspectArtifact* inner_inspect = nullptr) noexcept;
 
 /** Atomically install `vc` and `func_ver` on `fn` (release-ordered on CPython 3.15t). */
 void store_fn_vectorcall(PyFunctionObject* fn, vectorcallfunc vc, uint32_t func_ver) noexcept;
