@@ -65,7 +65,7 @@ primary_display = "throughput"
 
 [[operations]]
 id = "data_runtime"
-label = "AWFY Pure-Python JSON & Keyed Sort"
+label = "Pure-Python Parsers, Dicts & Keyed Sort"
 reference = "cpython"
 unit = "calls"
 primary_display = "latency"
@@ -73,6 +73,13 @@ primary_display = "latency"
 [[operations]]
 id = "jit_lifecycle"
 label = "Cold Compile + Warmup Tax Gate"
+reference = "cpython"
+unit = "calls"
+primary_display = "latency"
+
+[[operations]]
+id = "interop"
+label = "C-Extension Boundary & Free-Threading Interop"
 reference = "cpython"
 unit = "calls"
 primary_display = "latency"

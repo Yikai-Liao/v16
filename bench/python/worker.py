@@ -1,22 +1,30 @@
 # SPDX-License-Identifier: MIT
-"""Authoritative 5-Regime / 13-Case Benchmark Worker for V16 Python 3.15+ JIT.
+"""Authoritative 7-Operation / 17-Case CI Benchmark Worker for V16 Python 3.15+ JIT.
 
 Managed portably via `uv` (`pyproject.toml` + `uv.lock`) and `nanobind` (`v16._bench_ref`).
 Covers orthogonal compiler/runtime failure modes within a fast (<20s local / <35s CI) budget:
   1. awfy_oop     : DeltaBlue (megamorphic/polymorphic constraints), 6-Way PolyScheduler (4-way PIC + megamorphic), Bounce+Towers (field unboxing & linked stacks) [calls / latency]
   2. numeric_loops: CLBG N-Body, CLBG Spectral-Norm, PolyBench Jacobi-2D stencil [calls / latency]
   3. control_alloc: CLBG BinaryTrees + AWFY Storage, CLBG Fannkuch-Redux, AWFY Sieve + Queens [calls / latency]
-  4. simd_buffers : PEP 3118 Highway Dot over two 80,000-element f64 buffers (1.28 MB/call) [bytes / throughput]
-  5. data_runtime : AWFY Pure-Python JSON Parser, Slotted Keyed Sort [calls / latency]
+  4. simd_buffers : PEP 3118 Highway Dot (1.28 MB/call f64), Narrow-Int Piano-Roll + Arrow Validity Bitmap RMW (130,560 B/call int16/uint8) [bytes / throughput]
+  5. data_runtime : AWFY Pure-Python JSON Parser, Slotted Keyed Sort, SMF Format-1 MIDI Roundtrip (symusic-style), Dense Dict Event Grouping [calls / latency]
   6. jit_lifecycle: Cold Compile + Warmup Tax Gate (fresh FunctionType codegen per batch) [calls / latency]
+  7. interop      : C-Extension Boundary Mix + Rare MetaMessage Cold Exits (`@serial` in CI; `@t4` for local 3.15t 4-thread scaling) [calls / latency]
+
+For local-only Tier-3 real-world ecosystem benchmarking (`pretty_midi` + `mido` vs `symusic`),
+see `bench/local/bench_pretty_midi_vs_symusic.py` (never run in CI).
 """
 
 import array
 import hashlib
 import math
+import os
 import pathlib
 import random
+import struct
 import sys
+import sysconfig
+import threading
 import types
 
 # Allow intra-suite sibling imports (`from benchmark import Benchmark`) inside vendored AWFY files.
@@ -258,6 +266,591 @@ def _cold_template(n: int, bias: int) -> int:
 
 
 # ----------------------------------------------------------------------------
+# 4. Pure-Python SMF Format-1 MIDI Roundtrip (4-attr plain heap objects)
+# ----------------------------------------------------------------------------
+class MidiNote:
+    def __init__(self, velocity: int, pitch: int, start: int, end: int) -> None:
+        self.velocity = velocity
+        self.pitch = pitch
+        self.start = start
+        self.end = end
+
+
+class MidiControl:
+    def __init__(self, time: int, number: int, value: int) -> None:
+        self.time = time
+        self.number = number
+        self.value = value
+
+
+class MidiTempo:
+    def __init__(self, time: int, tempo: float) -> None:
+        self.time = time
+        self.tempo = tempo
+
+
+class MidiPitchBend:
+    def __init__(self, time: int, value: int) -> None:
+        self.time = time
+        self.value = value
+
+
+def _append_vlq(buf: bytearray, delta: int) -> None:
+    if delta < 0x80:
+        buf.append(delta)
+    elif delta < 0x4000:
+        buf.append(((delta >> 7) & 0x7F) | 0x80)
+        buf.append(delta & 0x7F)
+    elif delta < 0x200000:
+        buf.append(((delta >> 14) & 0x7F) | 0x80)
+        buf.append(((delta >> 7) & 0x7F) | 0x80)
+        buf.append(delta & 0x7F)
+    else:
+        buf.append(((delta >> 21) & 0x7F) | 0x80)
+        buf.append(((delta >> 14) & 0x7F) | 0x80)
+        buf.append(((delta >> 7) & 0x7F) | 0x80)
+        buf.append(delta & 0x7F)
+
+
+def _build_synthetic_smf(seed: int) -> bytes:
+    """Deterministically generate a multi-track SMF Format-1 stream (3,060 notes)."""
+    rng = random.Random(0x56313601 + int(seed))
+    tpq = 480
+    n_inst_tracks = 3
+    out = bytearray()
+    out.extend(b"MThd")
+    out.extend(struct.pack(">IHHH", 6, 1, n_inst_tracks + 1, tpq))
+
+    # Track 0: conductor track with 12 tempo changes (Meta 0x51)
+    t0 = bytearray()
+    prev_t = 0
+    for idx in range(12):
+        tk = 0 if idx == 0 else prev_t + 2_400 + rng.randrange(0, 1_200)
+        _append_vlq(t0, tk - prev_t)
+        prev_t = tk
+        mpq = 380_000 + rng.randrange(0, 320_000)
+        t0.extend((0xFF, 0x51, 0x03, (mpq >> 16) & 0xFF, (mpq >> 8) & 0xFF, mpq & 0xFF))
+    t0.extend(b"\x00\xff\x2f\x00")
+    out.extend(b"MTrk")
+    out.extend(struct.pack(">I", len(t0)))
+    out.extend(t0)
+
+    # Tracks 1..3: dense piano chords, CC64 sustain pedal, pitch bends, Running Status
+    chord_shapes = (
+        (0, 4, 7, 12),
+        (0, 3, 7, 10),
+        (0, 5, 9, 12),
+        (0, 4, 7, 11),
+        (0, 2, 7, 12),
+    )
+    for ch in range(n_inst_tracks):
+        raw_events: list[tuple[int, int, int, int, int]] = []
+        base_pitch = 48 + ch * 12
+        cur_tick = 0
+        for step in range(255):
+            chord = chord_shapes[(step + ch + rng.randrange(5)) % len(chord_shapes)]
+            root = base_pitch + rng.randrange(0, 12)
+            dur = 120 + rng.randrange(1, 5) * 60
+            # CC64 sustain pedal on/off + occasional CC11 expression
+            if (step & 1) == 0:
+                raw_events.append((cur_tick, 1, 0xB0 | ch, 64, 127))
+                raw_events.append((cur_tick + dur - 15, 1, 0xB0 | ch, 64, 0))
+            if (step % 5) == 0:
+                raw_events.append((cur_tick + 30, 1, 0xB0 | ch, 11, 70 + rng.randrange(55)))
+            # Pitch bend sweep
+            if (step & 1) == 1:
+                pb = 8192 + rng.randrange(-2048, 2049)
+                raw_events.append((cur_tick + 20, 2, 0xE0 | ch, pb & 0x7F, (pb >> 7) & 0x7F))
+            # 4-note dense chord (mix explicit 0x80 Note Off and velocity-0 0x90 Running Status)
+            for iv in chord:
+                p = min(120, root + iv)
+                vel = 48 + rng.randrange(76)
+                raw_events.append((cur_tick, 3, 0x90 | ch, p, vel))
+                if (step & 1) == 0:
+                    # Velocity-0 Note On triggers Running Status compression on release
+                    raw_events.append((cur_tick + dur, 0, 0x90 | ch, p, 0))
+                else:
+                    raw_events.append((cur_tick + dur, 0, 0x80 | ch, p, 0))
+            cur_tick += 120 + rng.randrange(0, 3) * 30
+
+        raw_events.sort(key=lambda r: (r[0], r[1], r[2], r[3], r[4]))
+        trk = bytearray()
+        prev_tick = 0
+        prev_status = -1
+        for tk, _prio, st, d1, d2 in raw_events:
+            _append_vlq(trk, tk - prev_tick)
+            prev_tick = tk
+            if st != prev_status:
+                trk.append(st)
+                prev_status = st
+            trk.append(d1)
+            trk.append(d2)
+        trk.extend(b"\x00\xff\x2f\x00")
+        out.extend(b"MTrk")
+        out.extend(struct.pack(">I", len(trk)))
+        out.extend(trk)
+
+    return bytes(out)
+
+
+def run_midi_smf_roundtrip(data: bytes) -> tuple[bytes, int, int, float]:
+    """Pure-Python SMF Format-1 parse -> plain heap objects -> tempo/sort -> serialize."""
+    total_len = len(data)
+    if total_len < 14 or data[0:4] != b"MThd":
+        return (b"", 0, 0, 0.0)
+    hlen = (data[4] << 24) | (data[5] << 16) | (data[6] << 8) | data[7]
+    fmt = (data[8] << 8) | data[9]
+    ntracks = (data[10] << 8) | data[11]
+    tpq = (data[12] << 8) | data[13]
+    if hlen < 6 or tpq == 0 or 8 + hlen > total_len:
+        return (b"", 0, 0, 0.0)
+    pos = 8 + hlen
+
+    tempos: list[MidiTempo] = []
+    tracks: list[tuple[int, list[MidiNote], list[MidiControl], list[MidiPitchBend]]] = []
+
+    for t_idx in range(ntracks):
+        if pos + 8 > total_len or data[pos : pos + 4] != b"MTrk":
+            break
+        trk_len = (
+            (data[pos + 4] << 24)
+            | (data[pos + 5] << 16)
+            | (data[pos + 6] << 8)
+            | data[pos + 7]
+        )
+        pos += 8
+        end_pos = pos + trk_len
+        if end_pos > total_len:
+            end_pos = total_len
+
+        tick = 0
+        running_status = 0
+        track_ch = -1
+        active: dict[tuple[int, int], list[tuple[int, int]]] = {}
+        notes: list[MidiNote] = []
+        controls: list[MidiControl] = []
+        bends: list[MidiPitchBend] = []
+
+        while pos < end_pos:
+            delta = 0
+            while pos < end_pos:
+                b = data[pos]
+                pos += 1
+                delta = (delta << 7) | (b & 0x7F)
+                if (b & 0x80) == 0:
+                    break
+            tick += delta
+            if pos >= end_pos:
+                break
+
+            st = data[pos]
+            if st < 0x80:
+                st = running_status
+            else:
+                pos += 1
+                if st < 0xF0:
+                    running_status = st
+
+            if st == 0xFF:
+                if pos >= end_pos:
+                    break
+                mtype = data[pos]
+                pos += 1
+                mlen = 0
+                while pos < end_pos:
+                    b = data[pos]
+                    pos += 1
+                    mlen = (mlen << 7) | (b & 0x7F)
+                    if (b & 0x80) == 0:
+                        break
+                if mtype == 0x51 and mlen == 3 and pos + 3 <= end_pos:
+                    mpq = (data[pos] << 16) | (data[pos + 1] << 8) | data[pos + 2]
+                    if mpq > 0:
+                        tempos.append(MidiTempo(tick, 60_000_000.0 / mpq))
+                pos += mlen
+                if pos > end_pos:
+                    pos = end_pos
+                if mtype == 0x2F:
+                    break
+            elif st == 0xF0 or st == 0xF7:
+                slen = 0
+                while pos < end_pos:
+                    b = data[pos]
+                    pos += 1
+                    slen = (slen << 7) | (b & 0x7F)
+                    if (b & 0x80) == 0:
+                        break
+                pos += slen
+                if pos > end_pos:
+                    pos = end_pos
+            else:
+                msg = st & 0xF0
+                ch = st & 0x0F
+                if track_ch < 0:
+                    track_ch = ch
+                if msg == 0x90:
+                    if pos + 2 > end_pos:
+                        break
+                    pitch = data[pos]
+                    vel = data[pos + 1]
+                    pos += 2
+                    key = (ch, pitch)
+                    if vel > 0:
+                        stk = active.get(key)
+                        if stk is None:
+                            active[key] = [(tick, vel)]
+                        else:
+                            stk.append((tick, vel))
+                    else:
+                        stk = active.get(key)
+                        if stk:
+                            s_tick, s_vel = stk.pop()
+                            notes.append(MidiNote(s_vel, pitch, s_tick, tick))
+                elif msg == 0x80:
+                    if pos + 2 > end_pos:
+                        break
+                    pitch = data[pos]
+                    pos += 2
+                    stk = active.get((ch, pitch))
+                    if stk:
+                        s_tick, s_vel = stk.pop()
+                        notes.append(MidiNote(s_vel, pitch, s_tick, tick))
+                elif msg == 0xB0:
+                    if pos + 2 > end_pos:
+                        break
+                    num = data[pos]
+                    val = data[pos + 1]
+                    pos += 2
+                    controls.append(MidiControl(tick, num, val))
+                elif msg == 0xE0:
+                    if pos + 2 > end_pos:
+                        break
+                    lsb = data[pos]
+                    msb = data[pos + 1]
+                    pos += 2
+                    bends.append(MidiPitchBend(tick, ((msb << 7) | lsb) - 8192))
+                elif msg == 0xC0 or msg == 0xD0:
+                    pos += 1
+                else:
+                    pos += 2
+        pos = end_pos
+        if t_idx > 0:
+            tracks.append((0 if track_ch < 0 else track_ch, notes, controls, bends))
+
+    if not tempos:
+        tempos.append(MidiTempo(0, 120.0))
+    tempos.sort(key=lambda t: t.time)
+
+    n_segs = len(tempos)
+    seg_ticks = [t.time for t in tempos]
+    tpq_f = float(tpq)
+    seg_spt = [60.0 / (t.tempo * tpq_f) for t in tempos]
+    seg_secs = [0.0] * n_segs
+    for k in range(1, n_segs):
+        seg_secs[k] = seg_secs[k - 1] + (seg_ticks[k] - seg_ticks[k - 1]) * seg_spt[k - 1]
+
+    out = bytearray()
+    out.extend(b"MThd")
+    out.extend(struct.pack(">IHHH", 6, fmt, len(tracks) + 1, tpq))
+
+    # Track 0: tempo track
+    trk_buf = bytearray()
+    prev_tempo_tick = 0
+    for t in tempos:
+        delta = t.time - prev_tempo_tick
+        prev_tempo_tick = t.time
+        if delta < 0x80:
+            trk_buf.append(delta)
+        elif delta < 0x4000:
+            trk_buf.append(((delta >> 7) & 0x7F) | 0x80)
+            trk_buf.append(delta & 0x7F)
+        elif delta < 0x200000:
+            trk_buf.append(((delta >> 14) & 0x7F) | 0x80)
+            trk_buf.append(((delta >> 7) & 0x7F) | 0x80)
+            trk_buf.append(delta & 0x7F)
+        else:
+            trk_buf.append(((delta >> 21) & 0x7F) | 0x80)
+            trk_buf.append(((delta >> 14) & 0x7F) | 0x80)
+            trk_buf.append(((delta >> 7) & 0x7F) | 0x80)
+            trk_buf.append(delta & 0x7F)
+        mpq = int(60_000_000.0 / t.tempo + 0.5)
+        trk_buf.append(0xFF)
+        trk_buf.append(0x51)
+        trk_buf.append(0x03)
+        trk_buf.append((mpq >> 16) & 0xFF)
+        trk_buf.append((mpq >> 8) & 0xFF)
+        trk_buf.append(mpq & 0xFF)
+    trk_buf.extend(b"\x00\xff\x2f\x00")
+    out.extend(b"MTrk")
+    out.extend(struct.pack(">I", len(trk_buf)))
+    out.extend(trk_buf)
+
+    total_notes = 0
+    note_hash = 0
+    total_dur_sec = 0.0
+
+    for ch, notes, controls, bends in tracks:
+        notes.sort(key=lambda n: (n.start, n.pitch, n.end, n.velocity))
+
+        seg_idx = 0
+        for n in notes:
+            st_t = n.start
+            en_t = n.end
+            while seg_idx + 1 < n_segs and seg_ticks[seg_idx + 1] <= st_t:
+                seg_idx += 1
+            start_sec = seg_secs[seg_idx] + (st_t - seg_ticks[seg_idx]) * seg_spt[seg_idx]
+            e_idx = seg_idx
+            while e_idx + 1 < n_segs and seg_ticks[e_idx + 1] <= en_t:
+                e_idx += 1
+            end_sec = seg_secs[e_idx] + (en_t - seg_ticks[e_idx]) * seg_spt[e_idx]
+            total_dur_sec += end_sec - start_sec
+            term = st_t ^ (en_t << 1) ^ (n.pitch << 8) ^ n.velocity
+            note_hash = (note_hash * 1315423911 + term) & 0xFFFFFFFFFFFFFFFF
+            total_notes += 1
+
+        st_on = 0x90 | ch
+        st_off = 0x80 | ch
+        st_cc = 0xB0 | ch
+        st_pb = 0xE0 | ch
+        events: list[tuple[int, int, int, int]] = []
+        ev_append = events.append
+        for n in notes:
+            ev_append((n.start, 3, (n.pitch << 8) | n.velocity, st_on))
+            ev_append((n.end, 0, n.pitch << 8, st_off))
+        for c in controls:
+            ev_append((c.time, 1, (c.number << 8) | c.value, st_cc))
+        for pb in bends:
+            raw = pb.value + 8192
+            ev_append((pb.time, 2, ((raw & 0x7F) << 8) | ((raw >> 7) & 0x7F), st_pb))
+
+        events.sort()
+
+        trk_buf = bytearray()
+        trk_append = trk_buf.append
+        prev_tick = 0
+        prev_status = -1
+        for ev_tick, _prio, d, st in events:
+            delta = ev_tick - prev_tick
+            prev_tick = ev_tick
+            if delta < 0x80:
+                trk_append(delta)
+            elif delta < 0x4000:
+                trk_append(((delta >> 7) & 0x7F) | 0x80)
+                trk_append(delta & 0x7F)
+            elif delta < 0x200000:
+                trk_append(((delta >> 14) & 0x7F) | 0x80)
+                trk_append(((delta >> 7) & 0x7F) | 0x80)
+                trk_append(delta & 0x7F)
+            else:
+                trk_append(((delta >> 21) & 0x7F) | 0x80)
+                trk_append(((delta >> 14) & 0x7F) | 0x80)
+                trk_append(((delta >> 7) & 0x7F) | 0x80)
+                trk_append(delta & 0x7F)
+            if st != prev_status:
+                trk_append(st)
+                prev_status = st
+            trk_append((d >> 8) & 0xFF)
+            trk_append(d & 0xFF)
+        trk_buf.extend(b"\x00\xff\x2f\x00")
+
+        out.extend(b"MTrk")
+        out.extend(struct.pack(">I", len(trk_buf)))
+        out.extend(trk_buf)
+
+    return (bytes(out), total_notes, note_hash, total_dur_sec)
+
+
+# ----------------------------------------------------------------------------
+# 5. Dense Local + Module Dict Churn (Event Grouping & Sliding-Window Eviction)
+# ----------------------------------------------------------------------------
+_MODULE_CHANNEL_WEIGHTS: dict[int, int] = {ch: ((ch * 7 + 3) & 15) + 1 for ch in range(16)}
+_MODULE_CC_BIAS: dict[int, int] = {64: 17, 11: 11, 7: 7, 1: 5, 10: 3}
+_MODULE_BAR_SUMMARY: dict[int, int] = {}
+
+
+def _build_dict_event_stream(seed: int) -> list[tuple[int, int, int, int, int]]:
+    """Build deterministic musical/event records: (tick, channel, kind, key_id, value)."""
+    rng = random.Random(0x56313602 + int(seed))
+    stream: list[tuple[int, int, int, int, int]] = []
+    open_notes: list[tuple[int, int]] = []
+    tick = 0
+    for step in range(4_500):
+        ch = step & 7
+        pitch = 36 + ((step * 7 + rng.randrange(0, 17)) % 60)
+        vel = 40 + rng.randrange(0, 88)
+        stream.append((tick, ch, 1, pitch, vel))
+        open_notes.append((ch, pitch))
+        if (step & 3) == 0:
+            cc = (64, 11, 7, 1, 10)[rng.randrange(5)]
+            stream.append((tick + 5, ch, 2, cc, rng.randrange(0, 128)))
+        if len(open_notes) > 12:
+            och, op = open_notes.pop(0)
+            stream.append((tick + 40, och, 0, op, 0))
+        tick += 15 + (step & 7) * 5
+    while open_notes:
+        och, op = open_notes.pop()
+        stream.append((tick + 40, och, 0, op, 0))
+        tick += 5
+    return stream
+
+
+def run_dict_event_group(events: list[tuple[int, int, int, int, int]]) -> int:
+    """Group and aggregate events across local dicts (insert/update/del) and module dicts."""
+    active: dict[tuple[int, int], int] = {}
+    grouped: dict[tuple[int, int], int] = {}
+    window: dict[tuple[int, int], int] = {}
+    _MODULE_BAR_SUMMARY.clear()
+
+    evicted_acc = 0
+    last_bar = 0
+    for tick, ch, kind, key_id, val in events:
+        ch_w = _MODULE_CHANNEL_WEIGHTS[ch]
+        bar = tick >> 9
+        if kind == 1:
+            nkey = (ch, key_id)
+            active[nkey] = (tick << 8) | val
+            wkey = (ch, bar)
+            prev = window.get(wkey)
+            if prev is None:
+                window[wkey] = val * ch_w
+            else:
+                window[wkey] = prev + val * ch_w
+        elif kind == 0:
+            nkey = (ch, key_id)
+            packed = active.pop(nkey, -1)
+            if packed >= 0:
+                start_tick = packed >> 8
+                start_vel = packed & 0xFF
+                dur = tick - start_tick
+                gkey = (ch, key_id % 12)
+                grouped[gkey] = grouped.get(gkey, 0) + dur * start_vel * ch_w
+        else:
+            bias = _MODULE_CC_BIAS.get(key_id, 1)
+            gkey = (ch, key_id & 7)
+            grouped[gkey] = grouped.get(gkey, 0) + (val + bias) * ch_w
+
+        if bar > last_bar:
+            old_bar = bar - 4
+            if old_bar >= 0:
+                bar_total = 0
+                for c_idx in range(8):
+                    ekey = (c_idx, old_bar)
+                    if ekey in window:
+                        bar_total += window[ekey]
+                        del window[ekey]
+                if bar_total:
+                    _MODULE_BAR_SUMMARY[old_bar] = bar_total
+                    evicted_acc = (evicted_acc * 31 + bar_total) & 0xFFFFFFFFFFFFFFFF
+            last_bar = bar
+
+    acc = evicted_acc
+    for (ch, pc), total in grouped.items():
+        acc = (acc ^ ((total + ch * 131 + pc * 17) & 0xFFFFFFFFFFFFFFFF)) & 0xFFFFFFFFFFFFFFFF
+    for (ch, b_idx), total in window.items():
+        acc = (acc + ((total * (ch + 1)) ^ (b_idx * 257))) & 0xFFFFFFFFFFFFFFFF
+    for b_idx, total in _MODULE_BAR_SUMMARY.items():
+        acc = (acc + (total ^ (b_idx * 97))) & 0xFFFFFFFFFFFFFFFF
+    return (acc ^ (len(active) << 3) ^ (len(grouped) << 11)) & 0xFFFFFFFFFFFFFFFF
+
+
+# ----------------------------------------------------------------------------
+# 6. Narrow-Int Piano-Roll Rasterization + Arrow Validity Bitmap RMW
+# ----------------------------------------------------------------------------
+def run_pianoroll_arrow_rmw(
+    starts: array.array,
+    ends: array.array,
+    pitches: array.array,
+    velocities: array.array,
+    note_valid: array.array,
+    frame_valid: array.array,
+    roll_vel: array.array,
+    roll_acc: array.array,
+    zero_u8: bytes,
+    zero_i16: array.array,
+    note_offset: int,
+    n_notes: int,
+    n_pitches: int,
+    stride: int,
+    frame_offset: int,
+    active_frames: int,
+) -> int:
+    memoryview(roll_vel)[:] = zero_u8
+    memoryview(roll_acc)[:] = zero_i16
+
+    for i in range(n_notes):
+        idx_n = note_offset + i
+        if (note_valid[idx_n >> 3] >> (idx_n & 7)) & 1:
+            s = starts[idx_n]
+            e = ends[idx_n]
+            p = pitches[idx_n]
+            v = velocities[idx_n]
+            row = p * stride
+            for t in range(s, e):
+                cell = row + t
+                if v > roll_vel[cell]:
+                    roll_vel[cell] = v
+                cur = roll_acc[cell] + v
+                roll_acc[cell] = cur if cur < 32000 else 32000
+
+    chk = 0
+    end_frame = frame_offset + active_frames
+    for p in range(n_pitches):
+        row = p * stride
+        w = (p & 15) + 1
+        for t in range(frame_offset, end_frame):
+            if (frame_valid[t >> 3] >> (t & 7)) & 1:
+                cell = row + t
+                nv = (roll_acc[cell] + roll_vel[cell]) >> 1
+                roll_acc[cell] = nv
+                chk += nv * w
+    return chk
+
+
+# ----------------------------------------------------------------------------
+# 7. C-Extension Boundary Mix + Rare ~0.5% Cold-Exit MetaMessage (Serial & t4)
+# ----------------------------------------------------------------------------
+class ChannelFrame:
+    def __init__(self, tick: int, channel: int, pitch: int, velocity: int) -> None:
+        self.tick = tick
+        self.channel = channel
+        self.pitch = pitch
+        self.velocity = velocity
+
+
+class MetaMessage:
+    def __init__(self, kind: int, tick: int, payload: int) -> None:
+        self.kind = kind
+        self.tick = tick
+        self.payload = payload
+
+    def fold(self, acc: int) -> int:
+        return ((acc ^ (self.kind * 131)) + self.tick + self.payload) & 0x7FFFFFFF
+
+
+def _run_interop_chunk(
+    events: list,
+    weights: array.array,
+    mv: memoryview,
+    seed_bias: int,
+) -> int:
+    acc = seed_bias & 0x7FFFFFFF
+    meta_hits = 0
+    c_mix = _bench_ref.c_boundary_mix_window
+    n = len(events)
+    for i in range(n):
+        ev = events[i]
+        if isinstance(ev, MetaMessage):
+            acc = ev.fold(acc)
+            meta_hits += 1
+        else:
+            v = (ev.tick + ev.pitch * 3 + ev.velocity * 5 + ev.channel) & 0xFFFFFF
+            acc = (acc + v + mv[i]) & 0x7FFFFFFF
+            if (i & 15) == 15:
+                acc = c_mix(weights, i - 15, 16, acc) & 0x7FFFFFFF
+    return ((acc << 12) ^ meta_hits) & 0x7FFFFFFFFFFFFFFF
+
+
+# ----------------------------------------------------------------------------
 # Kernel Wrappers Speaking benchkit.ipc.v1
 # ----------------------------------------------------------------------------
 class CallableKernel:
@@ -441,6 +1034,345 @@ class ColdCompileKernel:
                 return benchkit.VerifyResult(ok=False, digest="", error="cold gate did not compile")
             aux["compiled_fns"] = float(st.get("compiled_functions", 0))
         return benchkit.VerifyResult(ok=True, digest=_hex_digest(str(self.last)), aux=aux)
+
+
+class MidiSmfRoundtripKernel:
+    def __init__(self, col: str, seed: int) -> None:
+        self.mode = col.split("/", 1)[0]
+        self.smf_bytes = _build_synthetic_smf(seed)
+        v16.disable()
+        exp_bytes, exp_notes, exp_hash, exp_sec = run_midi_smf_roundtrip(self.smf_bytes)
+        self.expected_bytes = exp_bytes
+        self.expected_checksum = f"{exp_notes}:{exp_hash:016x}:{exp_sec:.4f}"
+        self.expected_digest = hashlib.sha256(
+            exp_bytes + b"|" + self.expected_checksum.encode("ascii")
+        ).hexdigest()
+        _reset_v16_stats()
+        if self.mode == "v16":
+            v16.enable(warmup=2)
+            for _ in range(3):
+                run_midi_smf_roundtrip(self.smf_bytes)
+        self.last_bytes = b""
+        self.last_checksum = ""
+
+    def restore(self, batch: int) -> None:
+        pass
+
+    def run_batch(self, batch: int) -> None:
+        raw = self.smf_bytes
+        out_b = b""
+        notes = 0
+        nhash = 0
+        dsec = 0.0
+        if self.mode == "cpp-o3":
+            fn = _bench_ref.midi_smf_roundtrip
+            for _ in range(batch):
+                out_b, notes, nhash, dsec = fn(raw)
+        else:
+            for _ in range(batch):
+                out_b, notes, nhash, dsec = run_midi_smf_roundtrip(raw)
+        self.last_bytes = out_b
+        self.last_checksum = f"{notes}:{nhash:016x}:{dsec:.4f}"
+
+    def verify(self, batch: int) -> benchkit.VerifyResult:
+        if self.last_bytes != self.expected_bytes or self.last_checksum != self.expected_checksum:
+            return benchkit.VerifyResult(
+                ok=False,
+                digest="",
+                error=(
+                    f"SMF roundtrip mismatch: len={len(self.last_bytes)} vs "
+                    f"{len(self.expected_bytes)}, chk={self.last_checksum!r} vs "
+                    f"{self.expected_checksum!r}"
+                ),
+            )
+        digest = hashlib.sha256(
+            self.last_bytes + b"|" + self.last_checksum.encode("ascii")
+        ).hexdigest()
+        if digest != self.expected_digest:
+            return benchkit.VerifyResult(ok=False, digest="", error="SMF SHA-256 digest mismatch")
+        aux: dict[str, float] = {}
+        if self.mode == "v16":
+            st = v16.stats()
+            aux["compiled_fns"] = float(st.get("compiled_functions", 0))
+            aux["bailouts"] = float(st.get("bailouts", 0))
+        return benchkit.VerifyResult(ok=True, digest=digest, aux=aux)
+
+
+class PianorollArrowKernel:
+    N_PITCHES = 128
+    STRIDE = 224
+    FRAME_OFFSET = 16
+    ACTIVE_FRAMES = 192
+    NOTE_OFFSET = 13
+    N_NOTES = 1_280
+    WORK_BYTES = N_PITCHES * ACTIVE_FRAMES * 5 + N_NOTES * 6
+
+    def __init__(self, col: str, seed: int) -> None:
+        self.mode = col.split("/", 1)[0]
+        rng = random.Random(0x56313603 + int(seed))
+        total_notes = self.NOTE_OFFSET + self.N_NOTES + 19
+        starts = [0] * total_notes
+        ends = [0] * total_notes
+        pitches = [0] * total_notes
+        vels = [0] * total_notes
+        for i in range(total_notes):
+            s = self.FRAME_OFFSET + rng.randrange(0, self.ACTIVE_FRAMES - 16)
+            dur = 2 + rng.randrange(0, 18)
+            e = min(s + dur, self.FRAME_OFFSET + self.ACTIVE_FRAMES)
+            starts[i] = s
+            ends[i] = e
+            pitches[i] = 21 + rng.randrange(0, 88)
+            vels[i] = 24 + rng.randrange(0, 104)
+
+        nv_bytes = (total_notes + 7) // 8
+        note_valid = [0] * nv_bytes
+        for i in range(total_notes):
+            if rng.randrange(0, 10) != 0:
+                note_valid[i >> 3] |= 1 << (i & 7)
+
+        fv_bytes = (self.STRIDE + 7) // 8
+        frame_valid = [0] * fv_bytes
+        for t in range(self.STRIDE):
+            if rng.randrange(0, 8) != 0:
+                frame_valid[t >> 3] |= 1 << (t & 7)
+
+        self.starts = array.array("h", starts)
+        self.ends = array.array("h", ends)
+        self.pitches = array.array("B", pitches)
+        self.velocities = array.array("B", vels)
+        self.note_valid = array.array("B", note_valid)
+        self.frame_valid = array.array("B", frame_valid)
+
+        roll_len = self.N_PITCHES * self.STRIDE
+        self.roll_vel = array.array("B", [0] * roll_len)
+        self.roll_acc = array.array("h", [0] * roll_len)
+        self.zero_u8 = bytes(roll_len)
+        self.zero_i16 = array.array("h", [0] * roll_len)
+
+        v16.disable()
+        self.expected_chk = run_pianoroll_arrow_rmw(
+            self.starts,
+            self.ends,
+            self.pitches,
+            self.velocities,
+            self.note_valid,
+            self.frame_valid,
+            self.roll_vel,
+            self.roll_acc,
+            self.zero_u8,
+            self.zero_i16,
+            self.NOTE_OFFSET,
+            self.N_NOTES,
+            self.N_PITCHES,
+            self.STRIDE,
+            self.FRAME_OFFSET,
+            self.ACTIVE_FRAMES,
+        )
+        self.expected_digest = hashlib.sha256(
+            memoryview(self.roll_acc).tobytes()
+            + memoryview(self.roll_vel).tobytes()
+            + f":{self.expected_chk}".encode("ascii")
+        ).hexdigest()
+        _reset_v16_stats()
+        if self.mode == "v16":
+            v16.enable(warmup=2)
+            for _ in range(3):
+                run_pianoroll_arrow_rmw(
+                    self.starts,
+                    self.ends,
+                    self.pitches,
+                    self.velocities,
+                    self.note_valid,
+                    self.frame_valid,
+                    self.roll_vel,
+                    self.roll_acc,
+                    self.zero_u8,
+                    self.zero_i16,
+                    self.NOTE_OFFSET,
+                    self.N_NOTES,
+                    self.N_PITCHES,
+                    self.STRIDE,
+                    self.FRAME_OFFSET,
+                    self.ACTIVE_FRAMES,
+                )
+        self.last_chk = 0
+
+    def restore(self, batch: int) -> None:
+        pass
+
+    def run_batch(self, batch: int) -> None:
+        res = 0
+        if self.mode == "cpp-o3":
+            fn = _bench_ref.pianoroll_arrow_rmw
+            for _ in range(batch):
+                res = fn(
+                    self.starts,
+                    self.ends,
+                    self.pitches,
+                    self.velocities,
+                    self.note_valid,
+                    self.frame_valid,
+                    self.roll_vel,
+                    self.roll_acc,
+                    self.NOTE_OFFSET,
+                    self.N_NOTES,
+                    self.N_PITCHES,
+                    self.STRIDE,
+                    self.FRAME_OFFSET,
+                    self.ACTIVE_FRAMES,
+                )
+        else:
+            for _ in range(batch):
+                res = run_pianoroll_arrow_rmw(
+                    self.starts,
+                    self.ends,
+                    self.pitches,
+                    self.velocities,
+                    self.note_valid,
+                    self.frame_valid,
+                    self.roll_vel,
+                    self.roll_acc,
+                    self.zero_u8,
+                    self.zero_i16,
+                    self.NOTE_OFFSET,
+                    self.N_NOTES,
+                    self.N_PITCHES,
+                    self.STRIDE,
+                    self.FRAME_OFFSET,
+                    self.ACTIVE_FRAMES,
+                )
+        self.last_chk = int(res)
+
+    def verify(self, batch: int) -> benchkit.VerifyResult:
+        digest = hashlib.sha256(
+            memoryview(self.roll_acc).tobytes()
+            + memoryview(self.roll_vel).tobytes()
+            + f":{self.last_chk}".encode("ascii")
+        ).hexdigest()
+        if self.last_chk != self.expected_chk or digest != self.expected_digest:
+            return benchkit.VerifyResult(
+                ok=False,
+                digest="",
+                error=(
+                    f"pianoroll_or_arrow mismatch: chk={self.last_chk} vs {self.expected_chk}, "
+                    f"digest={digest[:16]} vs {self.expected_digest[:16]}"
+                ),
+            )
+        aux: dict[str, float] = {}
+        if self.mode == "v16":
+            st = v16.stats()
+            aux["compiled_fns"] = float(st.get("compiled_functions", 0))
+            aux["bailouts"] = float(st.get("bailouts", 0))
+        return benchkit.VerifyResult(ok=True, digest=digest, aux=aux)
+
+
+class InteropBoundaryKernel:
+    CHUNKS = 4
+    CHUNK_LEN = 2_000
+
+    def __init__(self, col: str, seed: int) -> None:
+        self.mode, self.execution = col.split("/", 1)
+        self.threads = 4 if self.execution == "t4" else 1
+        self.free_threaded_build = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+        rng = random.Random(0x56313604 + int(seed))
+        self.chunks: list[tuple[list, array.array, memoryview, int]] = []
+        for c_idx in range(self.CHUNKS):
+            meta_phase = (int(seed) + c_idx * 37) % 200
+            events: list = []
+            w_list: list[int] = []
+            for i in range(self.CHUNK_LEN):
+                if (i % 200) == meta_phase:
+                    events.append(MetaMessage((i & 7) + 1, i * 12, rng.randrange(1, 500)))
+                else:
+                    events.append(
+                        ChannelFrame(
+                            i * 12,
+                            (c_idx * 4 + (i & 3)) & 15,
+                            24 + rng.randrange(0, 84),
+                            32 + rng.randrange(0, 96),
+                        )
+                    )
+                w_list.append(rng.randrange(1, 65_536))
+            weights = array.array("q", w_list)
+            mv = memoryview(weights)
+            bias = ((int(seed) * 131 + c_idx * 997) & 0xFFFF) + 17
+            self.chunks.append((events, weights, mv, bias))
+
+        v16.disable()
+        self.expected = tuple(_run_interop_chunk(ev, w, mv, b) for ev, w, mv, b in self.chunks)
+        _reset_v16_stats()
+        if self.mode == "v16":
+            v16.enable(warmup=2)
+            for _ in range(3):
+                for ev, w, mv, b in self.chunks:
+                    _run_interop_chunk(ev, w, mv, b)
+        self.last: tuple[int, ...] = ()
+
+    def restore(self, batch: int) -> None:
+        pass
+
+    def run_batch(self, batch: int) -> None:
+        if self.threads == 1:
+            out = [0, 0, 0, 0]
+            for _ in range(batch):
+                for c_idx in range(self.CHUNKS):
+                    ev, w, mv, b = self.chunks[c_idx]
+                    out[c_idx] = _run_interop_chunk(ev, w, mv, b)
+            self.last = tuple(out)
+            return
+
+        out = [0, 0, 0, 0]
+        errs: list[BaseException] = []
+
+        def _worker(c_idx: int) -> None:
+            try:
+                ev, w, mv, b = self.chunks[c_idx]
+                val = 0
+                for _ in range(batch):
+                    val = _run_interop_chunk(ev, w, mv, b)
+                out[c_idx] = val
+            except BaseException as exc:  # noqa: BLE001 - propagate worker thread exception
+                errs.append(exc)
+
+        workers = [threading.Thread(target=_worker, args=(i,)) for i in range(self.CHUNKS)]
+        for t in workers:
+            t.start()
+        for t in workers:
+            t.join()
+        if errs:
+            raise errs[0]
+        self.last = tuple(out)
+
+    def verify(self, batch: int) -> benchkit.VerifyResult:
+        if self.last != self.expected:
+            return benchkit.VerifyResult(
+                ok=False,
+                digest="",
+                error=f"interop mismatch: {self.last!r} != {self.expected!r}",
+            )
+        gil_now = bool(getattr(sys, "_is_gil_enabled", lambda: True)())
+        if (
+            self.threads > 1
+            and self.free_threaded_build
+            and gil_now
+            and os.environ.get("PYTHON_GIL") != "1"
+        ):
+            return benchkit.VerifyResult(
+                ok=False,
+                digest="",
+                error=(
+                    "GIL was unexpectedly re-enabled on free-threaded build during @t4 run "
+                    "(verify _bench_ref FREE_THREADED and C-extension Py_MOD_GIL_NOT_USED)"
+                ),
+            )
+        aux: dict[str, float] = {}
+        if self.threads > 1:
+            aux["gil_enabled"] = 1.0 if gil_now else 0.0
+        if self.mode == "v16":
+            st = v16.stats()
+            aux["compiled_fns"] = float(st.get("compiled_functions", 0))
+            aux["bailouts"] = float(st.get("bailouts", 0))
+        return benchkit.VerifyResult(ok=True, digest=_hex_digest(repr(self.last)), aux=aux)
 
 
 def main() -> int:
@@ -654,7 +1586,7 @@ def main() -> int:
 
         return CallableKernel(col, run)
 
-    # 4. PEP 3118 SIMD Buffer Bandwidth (two 80,000-element f64 arrays = 1,280,000 bytes read/call)
+    # 4. PEP 3118 SIMD Buffer Bandwidth (dot f64 + narrow-int piano-roll/Arrow RMW)
     reg.add_case(
         benchkit.CaseDef(
             id="simd_buffers/pep3118_dot@serial",
@@ -666,8 +1598,23 @@ def main() -> int:
             prepare=lambda col, seed: DotBufferKernel(col, seed),
         )
     )
+    reg.add_case(
+        benchkit.CaseDef(
+            id="simd_buffers/pianoroll_or_arrow@serial",
+            operation="simd_buffers",
+            axes={"workload": "pianoroll_or_arrow"},
+            work_units=PianorollArrowKernel.WORK_BYTES,
+            unit="bytes",
+            columns=tri_cols,
+            prepare=lambda col, seed: PianorollArrowKernel(col, seed),
+        )
+    )
 
-    # 5. Data Runtime (AWFY JSON Parser & Keyed Sort)
+    # 5. Data Runtime (AWFY JSON Parser, Keyed Sort, SMF MIDI Roundtrip, Dense Dict Grouping)
+    def make_dict_event_group(col: str, seed: int):
+        events = _build_dict_event_stream(seed)
+        return CallableKernel(col, lambda: run_dict_event_group(events))
+
     reg.add_case(
         benchkit.CaseDef(
             id="data_runtime/awfy_json_parser@serial",
@@ -690,6 +1637,28 @@ def main() -> int:
             prepare=lambda col, seed: SortKernel(col, seed),
         )
     )
+    reg.add_case(
+        benchkit.CaseDef(
+            id="data_runtime/midi_smf_roundtrip@serial",
+            operation="data_runtime",
+            axes={"workload": "midi_smf_roundtrip"},
+            work_units=1,
+            unit="calls",
+            columns=tri_cols,
+            prepare=lambda col, seed: MidiSmfRoundtripKernel(col, seed),
+        )
+    )
+    reg.add_case(
+        benchkit.CaseDef(
+            id="data_runtime/dict_event_group@serial",
+            operation="data_runtime",
+            axes={"workload": "dict_event_group"},
+            work_units=1,
+            unit="calls",
+            columns=py_cols,
+            prepare=make_dict_event_group,
+        )
+    )
 
     # 6. Cold Compile + Warmup Gate
     reg.add_case(
@@ -701,6 +1670,30 @@ def main() -> int:
             unit="calls",
             columns=py_cols,
             prepare=lambda col, seed: ColdCompileKernel(col, seed),
+        )
+    )
+
+    # 7. C-Extension Boundary & Free-Threading Interop (`@serial` in CI; `@t4` for local 3.15t)
+    reg.add_case(
+        benchkit.CaseDef(
+            id="interop/c_boundary_mix@serial",
+            operation="interop",
+            axes={"workload": "c_boundary_mix"},
+            work_units=1,
+            unit="calls",
+            columns=py_cols,
+            prepare=lambda col, seed: InteropBoundaryKernel(col, seed),
+        )
+    )
+    reg.add_case(
+        benchkit.CaseDef(
+            id="interop/c_boundary_mix@t4",
+            operation="interop",
+            axes={"workload": "c_boundary_mix"},
+            work_units=1,
+            unit="calls",
+            columns=["v16/t4", "cpython/t4"],
+            prepare=lambda col, seed: InteropBoundaryKernel(col, seed),
         )
     )
 
