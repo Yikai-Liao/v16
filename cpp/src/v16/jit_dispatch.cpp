@@ -88,15 +88,26 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
             apply_profile_funcs_locked(p);
             return nullptr;
         }
-        s.attempted = true;
-        if (dict_wid_ >= 0) {
-            need_watch_globals = (globals && PyDict_CheckExact(globals) && !watched_dicts_.contains(globals));
-            need_watch_builtins = (builtins && builtins != globals && PyDict_CheckExact(builtins) && !watched_dicts_.contains(builtins));
+        if (dict_wid_ < 0 || !globals) {
+            s.attempted = true;
+            apply_profile_funcs_locked(p);
+            return nullptr;
         }
+        s.attempted = true;
+        need_watch_globals = (!PyDict_CheckExact(globals) || !watched_dicts_.contains(globals));
+        need_watch_builtins = (builtins && builtins != globals && PyDict_Check(builtins) &&
+                               (!PyDict_CheckExact(builtins) || !watched_dicts_.contains(builtins)));
     }
 
-    if (need_watch_globals) ensure_dict_watched(globals);
-    if (need_watch_builtins) ensure_dict_watched(builtins);
+    if ((need_watch_globals && !ensure_dict_watched(globals)) ||
+        (need_watch_builtins && !ensure_dict_watched(builtins))) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (auto it = code_profiles_.find(co); it != code_profiles_.end()) {
+            it->second->slots[explicit_jit ? 1 : 0].attempted = true;
+            apply_profile_funcs_locked(*it->second);
+        }
+        return nullptr;
+    }
 
     const uint64_t start_inv_ep = global_invalidation_epoch_.load(std::memory_order_acquire);
     const uint64_t ep = type_epoch_.load(std::memory_order_acquire);
@@ -120,16 +131,35 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
     unit->compile_watcher_epoch = type_epoch_.load(std::memory_order_acquire);
     unit->is_explicit_jit = explicit_jit;
 
-    for (PyObject* wd : unit->watched_dicts) ensure_dict_watched(wd);
+    bool watchers_ok = true;
+    for (PyObject* wd : unit->watched_dicts) {
+        if (!ensure_dict_watched(wd)) {
+            watchers_ok = false;
+            break;
+        }
+    }
     std::vector<PyTypeObject*> unit_types;
-    for (PyObject* ref : unit->owned_py_refs) {
-        if (ref && PyType_Check(ref)) {
-            auto* tp = reinterpret_cast<PyTypeObject*>(ref);
-            if (tp->tp_flags & Py_TPFLAGS_HEAPTYPE) {
-                ensure_type_watched(tp);
-                unit_types.push_back(tp);
+    if (watchers_ok) {
+        for (PyObject* ref : unit->owned_py_refs) {
+            if (ref && PyType_Check(ref)) {
+                auto* tp = reinterpret_cast<PyTypeObject*>(ref);
+                if (tp->tp_flags & Py_TPFLAGS_HEAPTYPE) {
+                    if (!ensure_type_watched(tp)) {
+                        watchers_ok = false;
+                        break;
+                    }
+                    unit_types.push_back(tp);
+                }
             }
         }
+    }
+    if (!watchers_ok) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (auto it = code_profiles_.find(co); it != code_profiles_.end()) {
+            it->second->slots[explicit_jit ? 1 : 0].attempted = true;
+            apply_profile_funcs_locked(*it->second);
+        }
+        return nullptr;
     }
 
     const std::string& trace_path = trace_compiles_path();
@@ -404,7 +434,8 @@ PyObject* WatcherGraphImpl::handle_bailout_common(
             orig_vc = b.orig_vectorcall;
             if (CodeProfile* p = b.profile) {
                 UnitSlot& s = p->slots[b.explicit_jit ? 1 : 0];
-                if (reason == BailoutReason::TypeGuardMismatch && !p->distrust_hints && ++p->hint_strikes > 3) {
+                if (reason == BailoutReason::TypeGuardMismatch && unit->used_type_hints &&
+                    !p->distrust_hints && ++p->hint_strikes > 3) {
                     p->distrust_hints = true;
                     retire_slot_locked(s);
                     s.invalidated = false;
@@ -412,7 +443,7 @@ PyObject* WatcherGraphImpl::handle_bailout_common(
                     const uint64_t eff_w = (b.warmup_override >= 0) ? static_cast<uint64_t>(b.warmup_override) : config_.warmup;
                     p->calls.store(eff_w, std::memory_order_relaxed);
                     apply_profile_funcs_locked(*p);
-                } else if (nb >= 16 && (nb >= 64 || nb * 4 >= unit->total_native_calls())) {
+                } else if (nb >= 16 && nb * 8 >= unit->total_native_calls()) {
                     retire_slot_locked(s);
                     if (!p->slots[0].unit && !p->slots[1].unit) unsubscribe_profile_locked(*p);
                     s.invalidated = false;

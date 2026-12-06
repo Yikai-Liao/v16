@@ -222,26 +222,37 @@ void WatcherGraphImpl::collect_reclaimable_locked(std::vector<std::shared_ptr<Co
 #endif
 }
 
-void WatcherGraphImpl::ensure_dict_watched(PyObject* d) noexcept {
-    if (!d || !PyDict_CheckExact(d) || dict_wid_ < 0) return;
-    { std::lock_guard<std::mutex> lk(mu_); if (watched_dicts_.contains(d)) return; }
+bool WatcherGraphImpl::ensure_dict_watched(PyObject* d) noexcept {
+    if (!d || !PyDict_CheckExact(d) || dict_wid_ < 0) return false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (watched_dicts_.contains(d)) return true;
+    }
     if (PyDict_Watch(dict_wid_, d) == 0) {
         std::lock_guard<std::mutex> lk(mu_);
         watched_dicts_.insert(d);
-    } else {
-        PyErr_Clear();
+        return true;
     }
+    PyErr_Clear();
+    return false;
 }
 
-void WatcherGraphImpl::ensure_type_watched(PyTypeObject* tp) noexcept {
-    if (!tp || !(tp->tp_flags & Py_TPFLAGS_HEAPTYPE) || type_wid_ < 0) return;
-    { std::lock_guard<std::mutex> lk(mu_); if (watched_types_.contains(tp)) return; }
+bool WatcherGraphImpl::ensure_type_watched(PyTypeObject* tp) noexcept {
+    if (!tp || !(tp->tp_flags & Py_TPFLAGS_HEAPTYPE) || type_wid_ < 0) return false;
+    // Assign a non-zero `tp_version_tag` before checking `watched_types_` so both
+    // fresh classes and re-mutated classes always notify type watchers on modification.
+    if (PyUnstable_Type_AssignVersionTag(tp) == 0) return false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (watched_types_.contains(tp)) return true;
+    }
     if (PyType_Watch(type_wid_, reinterpret_cast<PyObject*>(tp)) == 0) {
         std::lock_guard<std::mutex> lk(mu_);
         watched_types_.insert(tp);
-    } else {
-        PyErr_Clear();
+        return true;
     }
+    PyErr_Clear();
+    return false;
 }
 
 void WatcherGraphImpl::ensure_code_destroy_hook(PyCodeObject* co) noexcept {
@@ -582,10 +593,22 @@ WatcherGraph& WatcherGraph::instance() noexcept {
 
 void WatcherGraph::install_cpython_watchers() noexcept {
     std::lock_guard<std::mutex> lk(impl_->mu_);
-    if (impl_->code_extra_idx_ < 0) impl_->code_extra_idx_ = PyUnstable_Eval_RequestCodeExtraIndex(&v16_free_code_extra);
-    if (impl_->dict_wid_ < 0) { impl_->dict_wid_ = PyDict_AddWatcher(&v16_on_dict_event); PyErr_Clear(); }
-    if (impl_->type_wid_ < 0) { impl_->type_wid_ = PyType_AddWatcher(&v16_on_type_event); PyErr_Clear(); }
-    if (impl_->func_wid_ < 0) { impl_->func_wid_ = PyFunction_AddWatcher(&v16_on_func_event); PyErr_Clear(); }
+    if (impl_->code_extra_idx_ < 0) {
+        impl_->code_extra_idx_ = PyUnstable_Eval_RequestCodeExtraIndex(&v16_free_code_extra);
+        if (impl_->code_extra_idx_ < 0) PyErr_Clear();
+    }
+    if (impl_->dict_wid_ < 0) {
+        impl_->dict_wid_ = PyDict_AddWatcher(&v16_on_dict_event);
+        if (impl_->dict_wid_ < 0) PyErr_Clear();
+    }
+    if (impl_->type_wid_ < 0) {
+        impl_->type_wid_ = PyType_AddWatcher(&v16_on_type_event);
+        if (impl_->type_wid_ < 0) PyErr_Clear();
+    }
+    if (impl_->func_wid_ < 0) {
+        impl_->func_wid_ = PyFunction_AddWatcher(&v16_on_func_event);
+        if (impl_->func_wid_ < 0) PyErr_Clear();
+    }
 }
 
 void WatcherGraph::enable(const EnableConfig& cfg) {

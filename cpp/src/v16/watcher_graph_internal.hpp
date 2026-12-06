@@ -127,8 +127,8 @@ struct WatcherGraphImpl {
     void retire_slot_locked(UnitSlot& s) noexcept;
     void collect_reclaimable_locked(std::vector<std::shared_ptr<CompiledPyUnit>>& out_drop) noexcept;
 
-    void ensure_dict_watched(PyObject* d) noexcept;
-    void ensure_type_watched(PyTypeObject* tp) noexcept;
+    [[nodiscard]] bool ensure_dict_watched(PyObject* d) noexcept;
+    [[nodiscard]] bool ensure_type_watched(PyTypeObject* tp) noexcept;
     void ensure_code_destroy_hook(PyCodeObject* co) noexcept;
     void on_code_deallocated(PyCodeObject* co) noexcept;
     CodeProfile* get_or_create_profile(PyCodeObject* co, bool explicit_jit);

@@ -8,6 +8,9 @@
 
 #include <ankerl/unordered_dense.h>
 
+#if defined(Py_GIL_DISABLED)
+#include "substrate/parallel_exec.hpp"
+#endif
 #include "v16/flat_ssa.hpp"
 
 namespace v16 {
@@ -82,6 +85,12 @@ ThreadStatsShard::ThreadStatsShard() noexcept {
 
 ThreadStatsShard::~ThreadStatsShard() noexcept {
     active_epoch.store(0, std::memory_order_release);
+#if defined(Py_GIL_DISABLED)
+    if (ft_jit_depth > 0) {
+        ft_jit_depth = 0;
+        v16::substrate::parallel_host_thread_leave();
+    }
+#endif
     StatsRegistry::instance().unregister_shard(this);
 }
 
@@ -135,6 +144,7 @@ extern "C" {
 int64_t v16_rt_ft_enter() noexcept {
     auto& s = v16::tls_stats_shard();
     if (s.ft_jit_depth++ == 0) {
+        v16::substrate::parallel_host_thread_enter();
         s.active_epoch.store(
             v16::g_qsbr_epoch.load(std::memory_order_seq_cst),
             std::memory_order_seq_cst);
@@ -150,6 +160,7 @@ int64_t v16_rt_ft_leave_ok(void* unit_raw) noexcept {
     }
     if (s.ft_jit_depth > 0 && --s.ft_jit_depth == 0) {
         s.active_epoch.store(0, std::memory_order_release);
+        v16::substrate::parallel_host_thread_leave();
     }
     return 0;
 }
@@ -158,6 +169,7 @@ int64_t v16_rt_ft_leave_only() noexcept {
     auto& s = v16::tls_stats_shard();
     if (s.ft_jit_depth > 0 && --s.ft_jit_depth == 0) {
         s.active_epoch.store(0, std::memory_order_release);
+        v16::substrate::parallel_host_thread_leave();
     }
     return 0;
 }

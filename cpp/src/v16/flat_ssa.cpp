@@ -30,6 +30,7 @@ struct MixedSsaCompiler {
     uint16_t v_arena_mark = kInvalidVReg;
     uint16_t lbl_prologue_hook = 0;
     FrameSlot ok_slot;
+    FrameSlot vc_raw_slot;
     FrameSlot vc_slot;
     FrameSlot pyslot_arr;
     FrameSlot tape_slot;
@@ -66,8 +67,11 @@ struct MixedSsaCompiler {
           tensors(ar), hoisted_self_attrs(ar), promoted_self_map(ar),
           promoted_self_fields(ar), cls_attr_scalars(ar), sroa_objs(ar) {
         ok_slot = mp.alloc_slot(8);
-        FrameSlot raw_vc = mp.alloc_slot(17u * 8u, 8u);
-        vc_slot = FrameSlot{raw_vc.offset + 8, 16u * 8u};
+        // Reserve +1 leading int64_t slot (`args[-1]`) before `vc_slot` (`args[0..15]`)
+        // so PEP 590 callees using `PY_VECTORCALL_ARGUMENTS_OFFSET` never overwrite
+        // adjacent stack slots.
+        vc_raw_slot = mp.alloc_slot(17u * 8u, 8u);
+        vc_slot = FrameSlot{vc_raw_slot.offset + 8, 16u * 8u};
         tape_slot = mp.alloc_slot(128);
         pyslot_arr = mp.begin_slot_array();
     }
@@ -1142,7 +1146,8 @@ struct MixedSsaCompiler {
         uint32_t exp_ver = ic.valid ? ic.tp_ver : ((tp && tp->tp_version_tag) ? tp->tp_version_tag : 0u);
 
         // Zero-allocation in-place float overwrite when slot holds unique (`ob_refcnt == 1`) `PyFloat`!
-        if (exp_ver != 0 && val.kind == BKind::Scalar && val.vt == ValType::Float64 && (ic.valid || lay.found)) {
+#if !defined(Py_GIL_DISABLED)
+        if (exp_ver != 0 && val.kind == BKind::Scalar && val.vt == ValType::Float64 && (ic.valid || (lay.found && lay.can_store))) {
             const bool is_slot = ic.valid ? ic.is_slot : lay.is_slot;
             int32_t off = ic.valid ? ic.byte_offset : lay.offset;
             uint16_t slow_st = mp.new_label(), fallback_set = mp.new_label(), st_done = mp.new_label();
@@ -1151,6 +1156,8 @@ struct MixedSsaCompiler {
             mp.emit({.op = MachOp::LoadU32, .dst = ver, .lhs = otp, .imm32 = rt::kTpVersionOff, .py_line = cur_line});
             mp.br_cmp_imm(CondCode::Ne, ver, int32_t(exp_ver), fallback_set, cur_line);
             if (!is_slot) {
+                uint16_t md = mp.ld_i64(py_o, -24, cur_line);
+                mp.emit({.op = MachOp::BranchNonZero, .lhs = md, .target_label = fallback_set, .py_line = cur_line});
                 uint16_t bsz = tp ? mp.imm_i64(tp->tp_basicsize, cur_line) : mp.ld_i64(otp, 32, cur_line);
                 uint16_t vbase = mp.bin_i64(MachOp::AddI64, py_o, bsz, cur_line);
                 uint16_t vb = mp.new_vreg(false);
@@ -1158,7 +1165,7 @@ struct MixedSsaCompiler {
                 mp.emit({.op = MachOp::BranchZero, .lhs = vb, .target_label = fallback_set, .py_line = cur_line});
             }
             uint16_t cur_f = mp.ld_i64(py_o, off, cur_line);
-            mp.emit({.op = MachOp::BranchZero, .lhs = cur_f, .target_label = slow_st, .py_line = cur_line});
+            mp.emit({.op = MachOp::BranchZero, .lhs = cur_f, .target_label = is_slot ? slow_st : fallback_set, .py_line = cur_line});
             mp.br_cmp(CondCode::Ne, mp.ld_i64(cur_f, 8, cur_line), mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(&PyFloat_Type), "PyFloat_Type"), cur_line), slow_st, cur_line);
             emit_branch_if_refcnt_not_one(cur_f, slow_st);
             mp.st_f64(cur_f, 16, val.vreg, cur_line);
@@ -1180,6 +1187,7 @@ struct MixedSsaCompiler {
             mp.mark(st_done, cur_line);
             return;
         }
+#endif
 
         if (exp_ver != 0 && val.kind == BKind::Scalar && (val.vt == ValType::Int64 || val.vt == ValType::Bool) && (ic.valid || lay.found)) {
             const bool is_slot = ic.valid ? ic.is_slot : lay.is_slot;
@@ -1331,6 +1339,22 @@ struct MixedSsaCompiler {
     bool compile_frame(PyFunctionObject* fn, PyCodeObject* co, std::span<const BVal> init_args,
                        std::span<const LocalHome> root_homes, const ArenaHashSet<std::string_view>& mut_attrs,
                        int depth, BVal& out_inline_ret, const BytecodeCfg* precomputed_cfg = nullptr);
+
+    uint16_t emit_pic_vcmethod_call(
+        uint16_t mpic_v, uint16_t self_o, std::span<const BVal> pos_args,
+        int64_t total_pos_args, uint16_t kw_o, bool cold) {
+        std::array<uint16_t, 16> ba{};
+        ba[0] = self_o;
+        for (size_t i = 0; i < pos_args.size(); ++i) ba[i + 1] = box_val(pos_args[i]);
+        // Stage `args[-1] = nullptr` at `vc_raw_slot[0]` and `args[0..N]` at `vc_raw_slot[1..N+1]`,
+        // passing `stg = vc_raw_slot + 8` as `args` for PEP 590 `PY_VECTORCALL_ARGUMENTS_OFFSET`.
+        uint16_t raw_stg = mp.slot_addr(vc_raw_slot, 0, cur_line);
+        mp.st_i64(raw_stg, 0, mp.imm_i64(0, cur_line), cur_line);
+        for (size_t i = 0; i <= pos_args.size(); ++i) mp.st_i64(raw_stg, int32_t((i + 1) * 8), ba[i], cur_line);
+        uint16_t stg = mp.slot_addr(vc_raw_slot, 1, cur_line);
+        return emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_pic_vcmethod),
+                           "v16_rt_pic_vcmethod", {mpic_v, stg, mp.imm_i64(total_pos_args, cur_line), kw_o}, cur_line, cold);
+    }
 
     BVal eval_call(const BVal& fn_val, const BVal& self_val, std::span<const BVal> pos_args, PyObject* kwnames,
                    const ArenaHashSet<std::string_view>& mut_attrs, int depth, bool discard_result = false, int dest_pyslot = -1) {
@@ -1567,17 +1591,13 @@ struct MixedSsaCompiler {
 
                     MethPicSite* mpic = alloc_meth_pic(mname, guard_cls, mfn, fn_val.meth_tp_ver);
                     const uint32_t mpic_cp = mp.add_const_u64(reinterpret_cast<uint64_t>(mpic), "meth_pic");
+                    const int64_t n_tot = int64_t(1 + pos_args.size());
                     if (discard_result) {
                         mp.jmp(done_m, cur_line);
                         mp.mark(slow_m, cur_line);
                         seen_side_effect = true;
                         uint16_t mpic_v = mp.ld_cp(mpic_cp, cur_line);
-                        std::array<uint16_t, 16> ba{}; ba[0] = self_o;
-                        for (size_t i = 0; i < pos_args.size(); ++i) ba[i + 1] = box_val(pos_args[i]);
-                        uint16_t stg = mp.slot_addr(vc_slot, 0, cur_line);
-                        for (size_t i = 0; i <= pos_args.size(); ++i) mp.st_i64(stg, int32_t(i * 8), ba[i], cur_line);
-                        uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_pic_vcmethod),
-                                                 "v16_rt_pic_vcmethod", {mpic_v, stg, mp.imm_i64(int64_t(1 + pos_args.size()), cur_line), mp.imm_i64(0, cur_line)}, cur_line, true);
+                        uint16_t r = emit_pic_vcmethod_call(mpic_v, self_o, pos_args, n_tot, mp.imm_i64(0, cur_line), true);
                         mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
                         emit_inline_decref(r);
                         mp.mark(done_m, cur_line);
@@ -1590,12 +1610,7 @@ struct MixedSsaCompiler {
                         mp.mark(slow_m, cur_line);
                         seen_side_effect = true;
                         uint16_t mpic_v = mp.ld_cp(mpic_cp, cur_line);
-                        std::array<uint16_t, 16> ba{}; ba[0] = self_o;
-                        for (size_t i = 0; i < pos_args.size(); ++i) ba[i + 1] = box_val(pos_args[i]);
-                        uint16_t stg = mp.slot_addr(vc_slot, 0, cur_line);
-                        for (size_t i = 0; i <= pos_args.size(); ++i) mp.st_i64(stg, int32_t(i * 8), ba[i], cur_line);
-                        uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_pic_vcmethod),
-                                                 "v16_rt_pic_vcmethod", {mpic_v, stg, mp.imm_i64(int64_t(1 + pos_args.size()), cur_line), mp.imm_i64(0, cur_line)}, cur_line, true);
+                        uint16_t r = emit_pic_vcmethod_call(mpic_v, self_o, pos_args, n_tot, mp.imm_i64(0, cur_line), true);
                         mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
                         mp.emit({.op = MachOp::MovReg, .dst = out_v, .lhs = to_truthy_i64(BVal::make_obj(keep_in_nursery(r))), .py_line = cur_line});
                         mp.mark(done_m, cur_line);
@@ -1608,12 +1623,7 @@ struct MixedSsaCompiler {
                         mp.mark(slow_m, cur_line);
                         seen_side_effect = true;
                         uint16_t mpic_v = mp.ld_cp(mpic_cp, cur_line);
-                        std::array<uint16_t, 16> ba{}; ba[0] = self_o;
-                        for (size_t i = 0; i < pos_args.size(); ++i) ba[i + 1] = box_val(pos_args[i]);
-                        uint16_t stg = mp.slot_addr(vc_slot, 0, cur_line);
-                        for (size_t i = 0; i <= pos_args.size(); ++i) mp.st_i64(stg, int32_t(i * 8), ba[i], cur_line);
-                        uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_pic_vcmethod),
-                                                 "v16_rt_pic_vcmethod", {mpic_v, stg, mp.imm_i64(int64_t(1 + pos_args.size()), cur_line), mp.imm_i64(0, cur_line)}, cur_line, true);
+                        uint16_t r = emit_pic_vcmethod_call(mpic_v, self_o, pos_args, n_tot, mp.imm_i64(0, cur_line), true);
                         mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
                         mp.emit({.op = MachOp::MovReg, .dst = out_v, .lhs = emit_unbox_i64(mp, keep_in_nursery(r), ok_slot, lbl_bail_type, cur_line), .py_line = cur_line});
                         mp.mark(done_m, cur_line);
@@ -1626,12 +1636,7 @@ struct MixedSsaCompiler {
                         mp.mark(slow_m, cur_line);
                         seen_side_effect = true;
                         uint16_t mpic_v = mp.ld_cp(mpic_cp, cur_line);
-                        std::array<uint16_t, 16> ba{}; ba[0] = self_o;
-                        for (size_t i = 0; i < pos_args.size(); ++i) ba[i + 1] = box_val(pos_args[i]);
-                        uint16_t stg = mp.slot_addr(vc_slot, 0, cur_line);
-                        for (size_t i = 0; i <= pos_args.size(); ++i) mp.st_i64(stg, int32_t(i * 8), ba[i], cur_line);
-                        uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_pic_vcmethod),
-                                                 "v16_rt_pic_vcmethod", {mpic_v, stg, mp.imm_i64(int64_t(1 + pos_args.size()), cur_line), mp.imm_i64(0, cur_line)}, cur_line, true);
+                        uint16_t r = emit_pic_vcmethod_call(mpic_v, self_o, pos_args, n_tot, mp.imm_i64(0, cur_line), true);
                         mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
                         mp.emit({.op = MachOp::MovF64, .dst = out_v, .lhs = emit_unbox_f64(mp, keep_in_nursery(r), ok_slot, lbl_bail_type, cur_line, true), .py_line = cur_line});
                         mp.mark(done_m, cur_line);
@@ -1643,12 +1648,7 @@ struct MixedSsaCompiler {
                     mp.mark(slow_m, cur_line);
                     seen_side_effect = true;
                     uint16_t mpic_v = mp.ld_cp(mpic_cp, cur_line);
-                    std::array<uint16_t, 16> ba{}; ba[0] = self_o;
-                    for (size_t i = 0; i < pos_args.size(); ++i) ba[i + 1] = box_val(pos_args[i]);
-                    uint16_t stg = mp.slot_addr(vc_slot, 0, cur_line);
-                    for (size_t i = 0; i <= pos_args.size(); ++i) mp.st_i64(stg, int32_t(i * 8), ba[i], cur_line);
-                    uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_pic_vcmethod),
-                                             "v16_rt_pic_vcmethod", {mpic_v, stg, mp.imm_i64(int64_t(1 + pos_args.size()), cur_line), mp.imm_i64(0, cur_line)}, cur_line, true);
+                    uint16_t r = emit_pic_vcmethod_call(mpic_v, self_o, pos_args, n_tot, mp.imm_i64(0, cur_line), true);
                     mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
                     mp.emit({.op = MachOp::MovReg, .dst = out_o, .lhs = keep_in_nursery(r), .py_line = cur_line});
                     mp.mark(done_m, cur_line);
@@ -1663,18 +1663,12 @@ struct MixedSsaCompiler {
 
             seen_side_effect = true;
             uint16_t self_o = box_val(self_val);
-            std::array<uint16_t, 16> ba{};
-            ba[0] = self_o;
-            for (size_t i = 0; i < pos_args.size(); ++i) ba[i + 1] = box_val(pos_args[i]);
-            uint16_t stg = mp.slot_addr(vc_slot, 0, cur_line);
-            for (size_t i = 0; i <= pos_args.size(); ++i) mp.st_i64(stg, int32_t(i * 8), ba[i], cur_line);
             int64_t tot = int64_t(1 + pos_args.size()) - (kwnames ? PyTuple_GET_SIZE(kwnames) : 0);
             uint16_t kw_o = kwnames ? const_pyobj(kwnames, "kwnames") : mp.imm_i64(0, cur_line);
             MethPicSite* mpic = alloc_meth_pic(mname, self_val.exact_tp, fn_val.meth_fn, fn_val.meth_tp_ver);
             uint16_t mpic_v = mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(mpic), "meth_pic"), cur_line);
             ++unit.fast_ops;
-            uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_pic_vcmethod),
-                                     "v16_rt_pic_vcmethod", {mpic_v, stg, mp.imm_i64(tot, cur_line), kw_o}, cur_line);
+            uint16_t r = emit_pic_vcmethod_call(mpic_v, self_o, pos_args, tot, kw_o, false);
             mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
             emit_ssa_rec(SsaOp::CallVectorcall, ValType::PyObj);
             return finalize_call_obj(r, discard_result, dest_pyslot, nullptr);
@@ -1825,6 +1819,7 @@ struct MixedSsaCompiler {
                                     for (int i = 0; i < sroa_objs[size_t(sid)].schema.num_fields; ++i)
                                         all_init &= sroa_objs[size_t(sid)].init[size_t(i)];
                                     if (all_init) {
+                                        keep_py_ref(reinterpret_cast<PyObject*>(tp));
                                         unit.intrinsics.push_back({cur_line, "sroa_virt_struct", tp->tp_name});
                                         return vself;
                                     }
@@ -3119,6 +3114,7 @@ bool MixedSsaCompiler::compile_frame(
                         if (mfn && PyFunction_Check(mfn) &&
                             can_inline_callee(reinterpret_cast<PyFunctionObject*>(mfn),
                                               reinterpret_cast<PyCodeObject*>(reinterpret_cast<PyFunctionObject*>(mfn)->func_code), depth + 1)) {
+                            keep_py_ref(reinterpret_cast<PyObject*>(obj.exact_tp));
                             if (!seen_side_effect) {
                                 mp.br_cmp(CondCode::Ne, mp.ld_i64(obj.vreg, 8, cur_line),
                                           mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(obj.exact_tp), obj.exact_tp->tp_name), cur_line), lbl_bail_type, cur_line);
@@ -4390,7 +4386,9 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         if (allow_type_hints && !has_external_call && !box_joins && nargs > 0 &&
             init_args[0].kind == BKind::PyObj && init_args[0].exact_tp && init_args[0].sample_inst &&
             !((root_cfg.all_defs >> 0) & 1ULL) &&
-            (init_args[0].exact_tp->tp_flags & Py_TPFLAGS_HEAPTYPE) && init_args[0].exact_tp->tp_version_tag != 0) {
+            (init_args[0].exact_tp->tp_flags & Py_TPFLAGS_HEAPTYPE) &&
+            PyUnstable_Type_AssignVersionTag(init_args[0].exact_tp) != 0 &&
+            init_args[0].exact_tp->tp_version_tag != 0) {
             comp.v_root_self = v_self_raw;
             PyTypeObject* stp = init_args[0].exact_tp;
             PyObject* sinst = init_args[0].sample_inst;
