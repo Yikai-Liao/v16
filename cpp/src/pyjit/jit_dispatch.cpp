@@ -26,6 +26,16 @@ using v16::substrate::TargetArch;
 
 thread_local uint32_t g_tls_compile_depth = 0;
 
+constexpr size_t kMaxCompiledLogEntries = 4096;
+
+inline const std::string& trace_compiles_path() noexcept {
+    static const std::string path = []() {
+        const char* tr = std::getenv("V16_TRACE_COMPILES");
+        return (tr && tr[0]) ? std::string(tr) : std::string();
+    }();
+    return path;
+}
+
 inline std::string json_escape(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 4);
@@ -49,6 +59,8 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
 
     bool allow_hints = true;
     bool explicit_jit = false;
+    bool need_watch_globals = false;
+    bool need_watch_builtins = false;
     PyObject* globals = fn->func_globals;
     PyObject* builtins = fn->func_builtins;
 
@@ -77,10 +89,14 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
             return nullptr;
         }
         s.attempted = true;
+        if (dict_wid_ >= 0) {
+            need_watch_globals = (globals && PyDict_CheckExact(globals) && !watched_dicts_.contains(globals));
+            need_watch_builtins = (builtins && builtins != globals && PyDict_CheckExact(builtins) && !watched_dicts_.contains(builtins));
+        }
     }
 
-    ensure_dict_watched(globals);
-    ensure_dict_watched(builtins);
+    if (need_watch_globals) ensure_dict_watched(globals);
+    if (need_watch_builtins) ensure_dict_watched(builtins);
 
     const uint64_t start_inv_ep = global_invalidation_epoch_.load(std::memory_order_acquire);
     const uint64_t ep = type_epoch_.load(std::memory_order_acquire);
@@ -92,7 +108,7 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
             v16::substrate::host_arch(), true, allow_hints, !explicit_jit);
     }
 
-    if (!unit || !unit->exec_handle.valid()) {
+    if (!unit || !unit->exec_handle.valid() || !unit->vectorcall_entry || !unit->self_native_fn) {
         std::lock_guard<std::mutex> lk(mu_);
         if (auto it = code_profiles_.find(co); it != code_profiles_.end()) {
             it->second->slots[explicit_jit ? 1 : 0].attempted = true;
@@ -103,15 +119,6 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
 
     unit->compile_watcher_epoch = type_epoch_.load(std::memory_order_acquire);
     unit->is_explicit_jit = explicit_jit;
-    if (!unit->self_native_fn) unit->self_native_fn = unit->exec_handle.entry_as<void*>();
-    if (!build_vectorcall_entry(*unit)) {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (auto it = code_profiles_.find(co); it != code_profiles_.end()) {
-            it->second->slots[explicit_jit ? 1 : 0].attempted = true;
-            apply_profile_funcs_locked(*it->second);
-        }
-        return nullptr;
-    }
 
     for (PyObject* wd : unit->watched_dicts) ensure_dict_watched(wd);
     std::vector<PyTypeObject*> unit_types;
@@ -125,9 +132,11 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
         }
     }
 
+    const std::string& trace_path = trace_compiles_path();
+    const bool trace_enabled = !trace_path.empty();
     const char* fnm = (co->co_filename && PyUnicode_Check(co->co_filename))
                           ? PyUnicode_AsUTF8(co->co_filename) : "<unknown>";
-    const std::string filename_str = fnm ? fnm : "<unknown>";
+    const char* safe_fnm = fnm ? fnm : "<unknown>";
     const uint32_t lineno = static_cast<uint32_t>(co->co_firstlineno);
 
     std::vector<std::shared_ptr<CompiledPyUnit>> to_drop;
@@ -181,14 +190,17 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
         }
 
         const uint64_t seq = compiled_count_.fetch_add(1, std::memory_order_relaxed) + 1u;
-        log_entry = {seq, unit->qualname, filename_str, lineno, unit->artifact.code_size(), unit->used_type_hints};
-        compiled_log_.push_back(log_entry);
+        const bool record_log = compiled_log_.size() < kMaxCompiledLogEntries;
+        if (record_log || trace_enabled) {
+            log_entry = {seq, unit->qualname, std::string(safe_fnm), lineno, unit->native_code_bytes, unit->used_type_hints};
+            if (record_log) compiled_log_.push_back(log_entry);
+        }
         apply_profile_funcs_locked(p);
         installed = slot_active_locked(explicit_jit);
     }
 
-    if (const char* tr = std::getenv("V16_TRACE_COMPILES"); tr && tr[0]) {
-        if (std::FILE* fp = std::fopen(tr, "a")) {
+    if (trace_enabled) {
+        if (std::FILE* fp = std::fopen(trace_path.c_str(), "a")) {
             std::fprintf(
                 fp,
                 "{\"seq\":%llu,\"qualname\":\"%s\",\"filename\":\"%s\",\"lineno\":%u,\"code_bytes\":%zu,\"used_type_hints\":%s}\n",
@@ -534,7 +546,7 @@ InspectSnapshot WatcherGraph::inspect_function(PyFunctionObject* fn) {
         snap.unit = s.unit;
         if (s.unit && s.unit->exec_handle.valid()) {
             snap.compiled = true;
-            snap.vectorcall_thunk_bytes = s.unit->vectorcall_exec.code_bytes();
+            snap.vectorcall_thunk_bytes = s.unit->vectorcall_code_bytes;
             snap.vectorcall_bound = (load_fn_vectorcall(fn) == s.unit->vectorcall_entry && s.unit->vectorcall_entry != nullptr);
             snap.active = s.unit->is_valid() && snap.vectorcall_bound;
         }

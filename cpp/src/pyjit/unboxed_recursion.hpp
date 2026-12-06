@@ -8,16 +8,15 @@
 // zero refcount writes) paired with a thin Python vectorcall guard wrapper.
 // ============================================================================
 
-#include <ankerl/unordered_dense.h>
-
 #include "tiled_loops.hpp"
 
 namespace v16::pyjit::detail {
 
 inline bool try_compile_unboxed_recursion(
-    PyFunctionObject* fn, PyCodeObject* co, const std::vector<ParamHint>& hints,
+    CompileArena& arena,
+    PyFunctionObject* fn, PyCodeObject* co, const ParamHints& hints,
     PyObject* const* sample_args, Py_ssize_t nargs, TargetArch arch,
-    bool materialize_exec, CompiledPyUnit& unit) {
+    bool materialize_exec, bool inspect_mode, CompiledPyUnit& unit) {
     if (nargs < 1 || nargs > 8 || co->co_nfreevars > 0) return false;
 
     bool all_i64 = true, all_f64 = true, used_hint = false;
@@ -39,9 +38,10 @@ inline bool try_compile_unboxed_recursion(
             if (PyFloat_CheckExact(PyTuple_GET_ITEM(co->co_consts, i))) return false;
     }
 
-    MachProgram imp;
+    MachProgram imp(arena);
     imp.num_params = uint8_t(nargs + 1); // scalar params + `int64_t* err_out`
-    std::vector<uint16_t> loc_v(size_t(co->co_nlocalsplus), kInvalidVReg);
+    ArenaVec<uint16_t> loc_v(arena);
+    if (!loc_v.resize(size_t(co->co_nlocalsplus), kInvalidVReg)) return false;
     for (Py_ssize_t i = 0; i < nargs; ++i) loc_v[size_t(i)] = imp.new_vreg(is_f64);
     uint16_t v_err = imp.new_vreg(false);
     for (int i = int(nargs); i < co->co_nlocalsplus; ++i) {
@@ -50,8 +50,9 @@ inline bool try_compile_unboxed_recursion(
         else        imp.emit({.op = MachOp::MovImm64, .dst = loc_v[size_t(i)], .imm64 = 0});
     }
     const int max_stk = std::max<int>(co->co_stacksize + 4, 8);
-    std::vector<uint16_t> stk_v(size_t(max_stk), kInvalidVReg);
-    std::vector<bool> stk_is_fn(size_t(max_stk), false);
+    ArenaVec<uint16_t> stk_v(arena);
+    ArenaVec<uint8_t> stk_is_fn(arena);
+    if (!stk_v.resize(size_t(max_stk), kInvalidVReg) || !stk_is_fn.resize_zeroed(size_t(max_stk))) return false;
     for (int i = 0; i < max_stk; ++i) {
         stk_v[size_t(i)] = imp.new_vreg(is_f64);
         if (is_f64) imp.emit({.op = MachOp::MovF64, .dst = stk_v[size_t(i)], .lhs = imp.imm_f64(0.0)});
@@ -63,24 +64,32 @@ inline bool try_compile_unboxed_recursion(
     uint16_t ok_d = emit_c_call(imp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_rec_enter), "v16_rt_rec_enter", {}, fln);
     imp.emit({.op = MachOp::BranchZero, .lhs = ok_d, .target_label = depth_fail, .py_line = fln});
 
-    _Py_CODEUNIT* bc = _PyCode_CODE(co);
     const Py_ssize_t code_len = Py_SIZE(co);
-    ankerl::unordered_dense::map<Py_ssize_t, uint16_t> pc_lbl;
-    ankerl::unordered_dense::map<Py_ssize_t, int> pc_sp;
-    for (Py_ssize_t pc = 0; pc < code_len;) {
-        uint8_t b = _PyOpcode_Deopt[bc[pc].op.code];
-        int a = bc[pc].op.arg;
-        Py_ssize_t npc = pc + 1 + _PyOpcode_Caches[b];
-        if (b == JUMP_FORWARD || b == POP_JUMP_IF_FALSE || b == POP_JUMP_IF_TRUE) pc_lbl[npc + a] = imp.new_label();
-        else if (b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT) pc_lbl[npc - a] = imp.new_label();
-        pc = npc;
+    ArenaVec<uint16_t> pc_lbl(arena);
+    ArenaVec<int32_t> pc_sp(arena);
+    if (!pc_lbl.resize(size_t(code_len + 1), uint16_t(0xFFFF)) || !pc_sp.resize(size_t(code_len + 1), int32_t(-1))) {
+        return false;
     }
+    bool label_ok = rt::for_each_bytecode<false>(co, [&](const rt::DecodedBc& ins) {
+        const uint8_t b = ins.base_op;
+        const int a = ins.arg;
+        const Py_ssize_t npc = ins.npc;
+        Py_ssize_t tpc = -1;
+        if (b == JUMP_FORWARD || b == POP_JUMP_IF_FALSE || b == POP_JUMP_IF_TRUE) tpc = npc + a;
+        else if (b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT) tpc = npc - a;
+        if (tpc >= 0) {
+            if (tpc > code_len) return false;
+            if (pc_lbl[size_t(tpc)] == 0xFFFF) pc_lbl[size_t(tpc)] = imp.new_label();
+        }
+        return true;
+    });
+    if (!label_ok || arena.oom()) return false;
 
     int sp = 0;
     bool dead = false;
     auto push_val = [&](uint16_t v, uint32_t ln, bool fn_marker = false) -> bool {
         if (sp < 0 || sp >= max_stk) return false;
-        stk_is_fn[size_t(sp)] = fn_marker;
+        stk_is_fn[size_t(sp)] = fn_marker ? 1u : 0u;
         if (!fn_marker) {
             if (is_f64) imp.emit({.op = MachOp::MovF64, .dst = stk_v[size_t(sp)], .lhs = v, .py_line = ln});
             else        imp.emit({.op = MachOp::MovReg, .dst = stk_v[size_t(sp)], .lhs = v, .py_line = ln});
@@ -90,25 +99,24 @@ inline bool try_compile_unboxed_recursion(
     };
     auto pop_val = [&]() -> uint16_t { return (sp > 0) ? stk_v[size_t(--sp)] : kInvalidVReg; };
 
-    for (Py_ssize_t pc = 0; pc < code_len;) {
-        const uint8_t b = _PyOpcode_Deopt[bc[pc].op.code];
-        const int a = bc[pc].op.arg;
-        const Py_ssize_t npc = pc + 1 + _PyOpcode_Caches[b];
-        const int raw_ln = PyCode_Addr2Line(co, int(pc * 2));
-        const uint32_t ln = uint32_t(raw_ln > 0 ? raw_ln : co->co_firstlineno);
+    const bool body_ok = rt::for_each_bytecode<true>(co, [&](const rt::DecodedBc& ins) -> bool {
+        const Py_ssize_t pc = ins.pc;
+        const Py_ssize_t npc = ins.npc;
+        const uint8_t b = ins.base_op;
+        const int a = ins.arg;
+        const uint32_t ln = ins.py_line;
 
-        if (auto it = pc_lbl.find(pc); it != pc_lbl.end()) {
-            imp.mark(it->second, ln);
+        if (pc_lbl[size_t(pc)] != 0xFFFF) {
+            imp.mark(pc_lbl[size_t(pc)], ln);
             if (dead) {
-                auto sit = pc_sp.find(pc);
-                if (sit == pc_sp.end()) return false;
-                sp = sit->second;
+                if (pc_sp[size_t(pc)] < 0) return false;
+                sp = pc_sp[size_t(pc)];
                 dead = false;
             } else {
-                pc_sp[pc] = sp;
+                pc_sp[size_t(pc)] = sp;
             }
         }
-        if (dead) { pc = npc; continue; }
+        if (dead) return true;
 
         switch (b) {
             case RESUME: case NOP: case NOT_TAKEN: break;
@@ -222,14 +230,16 @@ inline bool try_compile_unboxed_recursion(
                 if (is_f64) return false;
                 uint16_t c = pop_val(); if (c == kInvalidVReg) return false;
                 Py_ssize_t tpc = npc + a;
-                pc_sp[tpc] = sp;
-                imp.emit({.op = (b == POP_JUMP_IF_TRUE) ? MachOp::BranchNonZero : MachOp::BranchZero, .lhs = c, .target_label = pc_lbl[tpc], .py_line = ln});
+                if (tpc < 0 || tpc > code_len) return false;
+                pc_sp[size_t(tpc)] = sp;
+                imp.emit({.op = (b == POP_JUMP_IF_TRUE) ? MachOp::BranchNonZero : MachOp::BranchZero, .lhs = c, .target_label = pc_lbl[size_t(tpc)], .py_line = ln});
                 break;
             }
             case JUMP_FORWARD: case JUMP_BACKWARD: case JUMP_BACKWARD_NO_INTERRUPT: {
                 Py_ssize_t tpc = (b == JUMP_FORWARD) ? (npc + a) : (npc - a);
-                pc_sp[tpc] = sp;
-                imp.jmp(pc_lbl[tpc], ln);
+                if (tpc < 0 || tpc > code_len) return false;
+                pc_sp[size_t(tpc)] = sp;
+                imp.jmp(pc_lbl[size_t(tpc)], ln);
                 dead = true;
                 break;
             }
@@ -245,7 +255,8 @@ inline bool try_compile_unboxed_recursion(
                 break;
             case CALL: {
                 if (a != int(nargs) || sp < a + 2) return false;
-                std::array<uint16_t, 6> cargs{kInvalidVReg, kInvalidVReg, kInvalidVReg, kInvalidVReg, kInvalidVReg, kInvalidVReg};
+                std::array<uint16_t, 10> cargs;
+                cargs.fill(kInvalidVReg);
                 for (int k = a - 1; k >= 0; --k) cargs[size_t(k)] = pop_val();
                 if (!stk_is_fn[size_t(sp - 1)] && !stk_is_fn[size_t(sp - 2)]) return false;
                 sp -= 2;
@@ -269,8 +280,9 @@ inline bool try_compile_unboxed_recursion(
             default:
                 return false;
         }
-        pc = npc;
-    }
+        return !arena.oom();
+    });
+    if (!body_ok || arena.oom()) return false;
 
     auto emit_err_ret = [&](uint16_t lbl, BailoutReason r, bool leave_rec) {
         imp.mark(lbl, fln);
@@ -283,22 +295,21 @@ inline bool try_compile_unboxed_recursion(
     emit_err_ret(div0_lbl, BailoutReason::ZeroDivision, true);
     emit_err_ret(prop_err, BailoutReason::None, true);
 
-    CompiledArtifact inner_art = compile_mach_program(imp, arch, !materialize_exec);
-    if (!inner_art.ok()) return false;
-    if (materialize_exec && arch == host_arch()) {
-        unit.inner_exec = materialize_single(inner_art, unit.qualname + "::inner");
-        if (!unit.inner_exec.valid()) return false;
-    }
+    InspectArtifact inner_inspect;
+    InspectArtifact* inspect_ptr = inspect_mode ? &inner_inspect : nullptr;
+    CompiledArtifact inner_art = compile_mach_program(imp, arch, inspect_ptr);
+    if (!inner_art.ok() || arena.oom()) return false;
 
-    // Outer Python vectorcall entry wrapper -> calls `inner_exec`
-    MachProgram omp;
+    // Outer Python entry guard wrapper -> calls co-located `InnerUnboxed` (bundle entry 2)
+    MachProgram omp(arena);
     omp.num_params = 4;
     const FrameSlot ok_slot = omp.alloc_slot(8);
     const FrameSlot err_slot = omp.alloc_slot(8);
     uint16_t v_args = omp.new_vreg(false), v_na = omp.new_vreg(false), v_ctx = omp.new_vreg(false), v_bail = omp.new_vreg(false);
     (void)v_na; (void)v_ctx;
     uint16_t bail_type = omp.new_label(), bail_inner = omp.new_label();
-    std::array<uint16_t, 6> call_a{kInvalidVReg, kInvalidVReg, kInvalidVReg, kInvalidVReg, kInvalidVReg, kInvalidVReg};
+    std::array<uint16_t, 10> call_a;
+    call_a.fill(kInvalidVReg);
     for (Py_ssize_t i = 0; i < nargs; ++i) {
         uint16_t pa = omp.ld_i64(v_args, int32_t(i * 8), fln);
         call_a[size_t(i)] = is_f64 ? emit_unbox_f64(omp, pa, ok_slot, bail_type, fln, true)
@@ -308,14 +319,9 @@ inline bool try_compile_unboxed_recursion(
     omp.st_i64(err_ptr, 0, omp.imm_i64(0, fln), fln);
     call_a[size_t(nargs)] = err_ptr;
 
-    void* inner_fn = unit.inner_exec.valid() ? unit.inner_exec.entry_as<void*>() : reinterpret_cast<void*>(0x1000);
     uint16_t res_v = omp.new_vreg(is_f64);
-    const uint16_t oarg_off = omp.push_call_args(std::span<const uint16_t>{call_a.data(), size_t(nargs + 1)});
-    MachInst cmi{.op = is_f64 ? MachOp::CallConstPtrF64 : MachOp::CallConstPtrI64,
-                 .num_call_args = uint8_t(nargs + 1), .dst = res_v,
-                 .const_idx = omp.add_const_u64(reinterpret_cast<uint64_t>(inner_fn), "inner_unboxed_self"),
-                 .call_arg_off = oarg_off, .py_line = fln};
-    omp.emit(cmi);
+    omp.emit_call_bundle(2, CallConv::NativeC, is_f64 ? RetKind::F64 : RetKind::I64,
+                         res_v, kInvalidVReg, std::span<const uint16_t>{call_a.data(), size_t(nargs + 1)}, fln);
     uint16_t err_v = omp.ld_i64(err_ptr, 0, fln);
     omp.emit({.op = MachOp::BranchNonZero, .lhs = err_v, .target_label = bail_inner, .py_line = fln});
 
@@ -332,17 +338,28 @@ inline bool try_compile_unboxed_recursion(
     omp.st_i64(v_bail, 0, omp.imm_i64((int64_t(fln) << 8) | int64_t(BailoutReason::TypeGuardMismatch), fln), fln);
     omp.emit({.op = MachOp::RetI64, .lhs = omp.imm_i64(0, fln), .py_line = fln});
 
-    CompiledArtifact outer_art = compile_mach_program(omp, arch, false);
-    if (!outer_art.ok()) return false;
+    CompiledArtifact outer_art = compile_mach_program(omp, arch, nullptr);
+    if (!outer_art.ok() || arena.oom()) return false;
+
     // Expose `inner_art` disasm + reg_alloc for `v16.inspect` / `compile_dry_run` transparency!
-    unit.artifact = std::move(inner_art);
-    unit.const_pool = imp.const_pool;
+    unit.target_arch = arch;
+    unit.compile_ok = true;
+    unit.native_code_bytes = inner_art.code_size();
     unit.used_type_hints = used_hint;
     unit.intrinsics.push_back({fln, "unboxed_self_recursion", is_f64 ? "CallSelfF64" : "CallSelfI64"});
-    unit.ssa_insts.push_back({.op = SsaOp::CallSelfUnboxed, .type = is_f64 ? ValType::Float64 : ValType::Int64, .dst = 0, .py_line = fln});
-    unit.ssa_dump.push_back(std::string("#0 [L") + std::to_string(fln) + "] %0 = ssa.call_self_unboxed");
-    if (materialize_exec && arch == host_arch())
-        unit.exec_handle = materialize_single(outer_art, unit.qualname);
+    if (inspect_mode && unit.inspect_data) {
+        unit.copy_inspect_const_pool(imp);
+        unit.inspect_data->reg_alloc = std::move(inner_inspect.reg_alloc);
+        unit.inspect_data->disasm = std::move(inner_inspect.disasm);
+        unit.inspect_data->ssa_insts.push_back({.op = SsaOp::CallSelfUnboxed, .type = is_f64 ? ValType::Float64 : ValType::Int64, .dst = 0, .py_line = fln});
+        unit.inspect_data->ssa_dump.push_back(std::string("#0 [L") + std::to_string(fln) + "] %0 = ssa.call_self_unboxed");
+    }
+    if (materialize_exec && arch == host_arch()) {
+        if (!materialize_unit_bundle(arena, unit, outer_art, &inner_art, nullptr, inspect_ptr)) {
+            unit.reset_for_retry();
+            return false;
+        }
+    }
     return true;
 }
 

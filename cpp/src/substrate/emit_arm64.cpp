@@ -1,4 +1,8 @@
+// SPDX-License-Identifier: MIT
 #include "reg_alloc.hpp"
+
+#include <cstdio>
+#include <cstring>
 
 namespace v16::substrate::detail {
 
@@ -30,45 +34,116 @@ bool encode_arm64_bitmask64(uint64_t val, uint32_t& out_bits) noexcept {
 
 } // namespace
 
-void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const AllocPlan& plan, CompiledArtifact& out, bool dis) {
-    std::vector<uint8_t> code;
-    code.reserve(prog.insts.size() * 8 + 96);
+void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const AllocPlan& plan,
+                   CompiledArtifact& out, InspectArtifact* inspect_out) noexcept {
+    CompileArena& arena = prog.arena();
+    const uint32_t cp_bytes = uint32_t(prog.const_pool.size() * sizeof(uint64_t));
+    out.const_pool_bytes = cp_bytes;
+    out.entry_offset = cp_bytes;
+
+    ArenaVec<uint8_t> raw(arena);
+    const size_t est_bytes = size_t(cp_bytes) + prog.insts.size() * 8u + 96u;
+    if (!raw.reserve(est_bytes) || !raw.resize_uninit(cp_bytes)) {
+        out.error = "COMPILE_ARENA_OOM";
+        return;
+    }
+    for (size_t i = 0; i < prog.const_pool.size(); ++i) {
+        std::memcpy(raw.data() + i * 8u, &prog.const_pool[i].raw_bits, 8u);
+    }
+
+    auto code_pos = [&]() noexcept -> uint32_t { return uint32_t(raw.size() - cp_bytes); };
     uint32_t ssa = 0, line = 0;
-    auto emit32 = [&](uint32_t w, std::string m) -> uint32_t {
-        uint32_t off = uint32_t(code.size());
-        uint8_t b[4] = {uint8_t(w), uint8_t(w >> 8), uint8_t(w >> 16), uint8_t(w >> 24)};
-        code.insert(code.end(), b, b + 4);
-        if (dis) out.disasm.push_back({off, ssa, line, hex_enc(b, 4), std::move(m)});
+    auto push_disasm = [&](uint32_t off, const uint8_t b[4], std::string m) noexcept {
+        if (!inspect_out) return;
+        try {
+            inspect_out->disasm.push_back({off, ssa, line, hex_enc(b, 4), std::move(m)});
+        } catch (...) {
+            out.error = "INSPECT_ALLOC_FAILED";
+        }
+    };
+    auto emit32 = [&](uint32_t w, const char* m) noexcept -> uint32_t {
+        const uint32_t off = code_pos();
+        const uint8_t b[4] = {uint8_t(w), uint8_t(w >> 8), uint8_t(w >> 16), uint8_t(w >> 24)};
+        (void)raw.append(b, 4);
+        if (inspect_out) [[unlikely]] push_disasm(off, b, std::string(m));
         return off;
     };
-    auto rg = [](uint8_t r) { return std::string(gpr_name(TargetArch::ARM64, r)); };
-    auto rf = [](uint8_t r) { return std::string(fpr_name(TargetArch::ARM64, r)); };
+    auto emit32_reg = [&](uint32_t w, const char* pfx, uint8_t r, bool flt) noexcept -> uint32_t {
+        const uint32_t off = code_pos();
+        const uint8_t b[4] = {uint8_t(w), uint8_t(w >> 8), uint8_t(w >> 16), uint8_t(w >> 24)};
+        (void)raw.append(b, 4);
+        if (inspect_out) [[unlikely]] {
+            const auto rn = flt ? fpr_name(TargetArch::ARM64, r) : gpr_name(TargetArch::ARM64, r);
+            char mbuf[48];
+            std::snprintf(mbuf, sizeof(mbuf), "%s %.*s", pfx, int(rn.size()), rn.data());
+            push_disasm(off, b, std::string(mbuf));
+        }
+        return off;
+    };
+    auto emit32_rr = [&](uint32_t w, const char* pfx, uint8_t d, uint8_t s, bool flt) noexcept -> uint32_t {
+        const uint32_t off = code_pos();
+        const uint8_t b[4] = {uint8_t(w), uint8_t(w >> 8), uint8_t(w >> 16), uint8_t(w >> 24)};
+        (void)raw.append(b, 4);
+        if (inspect_out) [[unlikely]] {
+            const auto dn = flt ? fpr_name(TargetArch::ARM64, d) : gpr_name(TargetArch::ARM64, d);
+            const auto sn = flt ? fpr_name(TargetArch::ARM64, s) : gpr_name(TargetArch::ARM64, s);
+            char mbuf[48];
+            std::snprintf(mbuf, sizeof(mbuf), "%s %.*s, %.*s", pfx, int(dn.size()), dn.data(), int(sn.size()), sn.data());
+            push_disasm(off, b, std::string(mbuf));
+        }
+        return off;
+    };
+    auto emit32_lbl = [&](uint32_t w, const char* nm, uint16_t lbl) noexcept -> uint32_t {
+        const uint32_t off = code_pos();
+        const uint8_t b[4] = {uint8_t(w), uint8_t(w >> 8), uint8_t(w >> 16), uint8_t(w >> 24)};
+        (void)raw.append(b, 4);
+        if (inspect_out) [[unlikely]] {
+            char mbuf[48];
+            std::snprintf(mbuf, sizeof(mbuf), "%s L%u", nm, unsigned(lbl));
+            push_disasm(off, b, std::string(mbuf));
+        }
+        return off;
+    };
+    auto emit32_bundle = [&](uint32_t w, const char* pfx, uint16_t tgt) noexcept -> uint32_t {
+        const uint32_t off = code_pos();
+        const uint8_t b[4] = {uint8_t(w), uint8_t(w >> 8), uint8_t(w >> 16), uint8_t(w >> 24)};
+        (void)raw.append(b, 4);
+        if (inspect_out) [[unlikely]] {
+            char mbuf[48];
+            std::snprintf(mbuf, sizeof(mbuf), "%s bundle#%u", pfx, unsigned(tgt));
+            push_disasm(off, b, std::string(mbuf));
+        }
+        return off;
+    };
 
-    std::vector<uint8_t> sg, sf;
-    for (uint8_t r = 19; r <= 28; ++r) if ((plan.used_callee_gpr >> r) & 1u) sg.push_back(r);
-    for (uint8_t r = 8; r <= 15; ++r)  if ((plan.used_callee_fpr >> r) & 1u) sf.push_back(r);
+    uint8_t sg[10];
+    uint8_t nsg = 0;
+    uint8_t sf[8];
+    uint8_t nsf = 0;
+    for (uint8_t r = 19; r <= 28; ++r) if ((plan.used_callee_gpr >> r) & 1u) sg[nsg++] = r;
+    for (uint8_t r = 8; r <= 15; ++r)  if ((plan.used_callee_fpr >> r) & 1u) sf[nsf++] = r;
 
     const uint32_t out_arg_bytes = ((plan.max_out_stack_args * 8u) + 15u) & ~15u;
-    const uint32_t hdr = ((uint32_t(2 + sg.size() + sf.size()) * 8u) + 15u) & ~15u;
+    const uint32_t hdr = ((uint32_t(2u + nsg + nsf) * 8u) + 15u) & ~15u;
     const uint32_t scratch_off = hdr + plan.num_spill_slots * 8u;
     const uint32_t stage_off = scratch_off + ((prog.scratch_bytes() + 7u) & ~7u);
     const uint32_t save_off = stage_off + plan.max_stage_slots * 8u;
     const uint32_t body_bytes = (save_off + plan.max_call_save_slots * 8u + 15u) & ~15u;
     const uint32_t fb = out_arg_bytes + body_bytes;
 
-    auto mov_imm = [&](uint8_t d, int64_t val) {
+    auto mov_imm = [&](uint8_t d, int64_t val) noexcept {
         uint64_t u = uint64_t(val);
         if (val < 0 && val >= -65536) {
-            emit32(0x92800000u | (uint32_t(~u & 0xFFFFu) << 5) | d, "movn " + rg(d));
+            emit32_reg(0x92800000u | (uint32_t(~u & 0xFFFFu) << 5) | d, "movn", d, false);
             return;
         }
-        emit32(0xD2800000u | (uint32_t(u & 0xFFFFu) << 5) | d, "movz " + rg(d));
+        emit32_reg(0xD2800000u | (uint32_t(u & 0xFFFFu) << 5) | d, "movz", d, false);
         for (uint32_t hw = 1; hw < 4; ++hw)
             if (uint16_t c = uint16_t((u >> (hw * 16)) & 0xFFFFu))
-                emit32(0xF2800000u | (hw << 21) | (uint32_t(c) << 5) | d, "movk " + rg(d));
+                emit32_reg(0xF2800000u | (hw << 21) | (uint32_t(c) << 5) | d, "movk", d, false);
     };
 
-    auto emit_mem = [&](uint32_t opc_sc, uint32_t opc_unsc, uint8_t sh, uint8_t rt, uint8_t rn, int32_t off, const char* nm) {
+    auto emit_mem = [&](uint32_t opc_sc, uint32_t opc_unsc, uint8_t sh, uint8_t rt, uint8_t rn, int32_t off, const char* nm) noexcept {
         const int32_t unit = 1 << sh;
         if (off >= 0 && (off % unit == 0) && (off / unit < 4096)) {
             emit32(opc_sc | (uint32_t(off / unit) << 10) | (uint32_t(rn) << 5) | rt, nm);
@@ -82,7 +157,7 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
         }
     };
 
-    auto emit_add_sp = [&](bool sub, uint32_t bytes) {
+    auto emit_add_sp = [&](bool sub, uint32_t bytes) noexcept {
         if (bytes <= 4080u) {
             emit32((sub ? 0xD10003FFu : 0x910003FFu) | ((bytes & 0xFFFu) << 10), sub ? "sub sp" : "add sp");
         } else {
@@ -107,34 +182,34 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
         else { mov_imm(16, out_arg_bytes); emit32(0x8B3063FDu, "add x29, sp, x16"); }
     }
 
-    for (size_t i = 0; i < sg.size(); ++i) emit_mem(0xF9000000u, 0xF8000000u, 3, sg[i], 29, int32_t(16 + i * 8), "str callee_x");
-    const uint32_t fbase = uint32_t(16 + sg.size() * 8);
-    for (size_t j = 0; j < sf.size(); ++j) emit_mem(0xFD000000u, 0xFC000000u, 3, sf[j], 29, int32_t(fbase + j * 8), "str callee_d");
+    for (uint8_t i = 0; i < nsg; ++i) emit_mem(0xF9000000u, 0xF8000000u, 3, sg[i], 29, int32_t(16 + i * 8), "str callee_x");
+    const uint32_t fbase = uint32_t(16u + nsg * 8u);
+    for (uint8_t j = 0; j < nsf; ++j) emit_mem(0xFD000000u, 0xFC000000u, 3, sf[j], 29, int32_t(fbase + j * 8), "str callee_d");
     if (!prog.const_pool.empty()) {
-        int32_t rel = -int32_t(out.entry_offset + code.size());
+        int32_t rel = -int32_t(raw.size());
         emit32(0x10000000u | ((uint32_t(rel) & 3u) << 29) | ((uint32_t(rel >> 2) & 0x7FFFFu) << 5) | 20u, "adr x20, R_CONST");
     }
 
-    auto mov_r = [&](uint8_t d, uint8_t s) { if (d != s) emit32(0xAA0003E0u | (uint32_t(s) << 16) | d, "mov " + rg(d) + ", " + rg(s)); };
-    auto mov_f = [&](uint8_t d, uint8_t s) { if (d != s) emit32(0x1E604000u | (uint32_t(s) << 5) | d, "fmov " + rf(d) + ", " + rf(s)); };
-    auto ld_g = [&](uint16_t v, uint8_t sc) -> uint8_t {
+    auto mov_r = [&](uint8_t d, uint8_t s) noexcept { if (d != s) emit32_rr(0xAA0003E0u | (uint32_t(s) << 16) | d, "mov", d, s, false); };
+    auto mov_f = [&](uint8_t d, uint8_t s) noexcept { if (d != s) emit32_rr(0x1E604000u | (uint32_t(s) << 5) | d, "fmov", d, s, true); };
+    auto ld_g = [&](uint16_t v, uint8_t sc) noexcept -> uint8_t {
         const auto& vi = plan.vregs[v];
         if (!vi.spilled) return vi.phys_reg;
         emit_mem(0xF9400000u, 0xF8400000u, 3, sc, 29, int32_t(hdr) + vi.spill_offset, "ldr spill_x");
         return sc;
     };
-    auto st_g = [&](uint16_t v, uint8_t s) {
+    auto st_g = [&](uint16_t v, uint8_t s) noexcept {
         const auto& vi = plan.vregs[v];
         if (!vi.spilled) { mov_r(vi.phys_reg, s); return; }
         emit_mem(0xF9000000u, 0xF8000000u, 3, s, 29, int32_t(hdr) + vi.spill_offset, "str spill_x");
     };
-    auto ld_f = [&](uint16_t v, uint8_t sc) -> uint8_t {
+    auto ld_f = [&](uint16_t v, uint8_t sc) noexcept -> uint8_t {
         const auto& vi = plan.vregs[v];
         if (!vi.spilled) return vi.phys_reg;
         emit_mem(0xFD400000u, 0xFC400000u, 3, sc, 29, int32_t(hdr) + vi.spill_offset, "ldr spill_d");
         return sc;
     };
-    auto st_f = [&](uint16_t v, uint8_t s) {
+    auto st_f = [&](uint16_t v, uint8_t s) noexcept {
         const auto& vi = plan.vregs[v];
         if (!vi.spilled) { mov_f(vi.phys_reg, s); return; }
         emit_mem(0xFD000000u, 0xFC000000u, 3, s, 29, int32_t(hdr) + vi.spill_offset, "str spill_d");
@@ -144,7 +219,7 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
     {
         uint8_t gi = 0, fi = 0, si = 0;
         for (uint8_t p = 0; p < prog.num_params && p < prog.num_vregs; ++p) {
-            const bool flt = prog.vreg_is_float[p];
+            const bool flt = prog.vreg_is_float[p] != 0;
             const bool in_reg = flt ? (fi < spec.num_arg_fprs) : (gi < spec.num_arg_gprs);
             const uint8_t src = in_reg ? (flt ? spec.arg_fprs[fi++] : spec.arg_gprs[gi++]) : 0xFF;
             const uint8_t st_idx = in_reg ? 0xFF : si++;
@@ -171,21 +246,29 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
         }
     }
 
-    std::vector<uint32_t> loff(prog.num_labels, 0xFFFFFFFFu);
-    std::vector<Fixup> fxs;
+    ArenaVec<uint32_t> loff(arena);
+    ArenaVec<Fixup> fxs(arena);
+    ArenaVec<BundleReloc> relocs(arena);
+    if (!loff.resize(prog.num_labels, 0xFFFFFFFFu)) {
+        out.error = "COMPILE_ARENA_OOM";
+        return;
+    }
+
     static constexpr uint8_t kICc[10] = {0x0, 0x1, 0xB, 0xD, 0xC, 0xA, 0x3, 0x9, 0x8, 0x2};
     static constexpr uint8_t kFCc[6]  = {0x0, 0x1, 0x4, 0x9, 0xC, 0xA};
-    auto bcond = [&](uint8_t cc, uint16_t lbl, const char* nm) {
-        uint32_t di = uint32_t(out.disasm.size()), off = emit32(0x54000000u | cc, std::string(nm) + " L" + std::to_string(lbl));
-        fxs.push_back({off, di, lbl, 1});
+    auto bcond = [&](uint8_t cc, uint16_t lbl, const char* nm) noexcept {
+        const uint32_t di = inspect_out ? uint32_t(inspect_out->disasm.size()) : 0u;
+        const uint32_t off = emit32_lbl(0x54000000u | cc, nm, lbl);
+        (void)fxs.push_back({off, di, lbl, 1});
     };
-    auto emit_jmp = [&](uint16_t lbl) {
-        uint32_t di = uint32_t(out.disasm.size()), off = emit32(0x14000000u, "b L" + std::to_string(lbl));
-        fxs.push_back({off, di, lbl, 0});
+    auto emit_jmp = [&](uint16_t lbl) noexcept {
+        const uint32_t di = inspect_out ? uint32_t(inspect_out->disasm.size()) : 0u;
+        const uint32_t off = emit32_lbl(0x14000000u, "b", lbl);
+        (void)fxs.push_back({off, di, lbl, 0});
     };
-    auto emit_epilogue = [&](bool do_ret) {
-        for (size_t j = 0; j < sf.size(); ++j) emit_mem(0xFD400000u, 0xFC400000u, 3, sf[j], 29, int32_t(fbase + j * 8), "ldr callee_d");
-        for (size_t i = 0; i < sg.size(); ++i) emit_mem(0xF9400000u, 0xF8400000u, 3, sg[i], 29, int32_t(16 + i * 8), "ldr callee_x");
+    auto emit_epilogue = [&](bool do_ret) noexcept {
+        for (uint8_t j = 0; j < nsf; ++j) emit_mem(0xFD400000u, 0xFC400000u, 3, sf[j], 29, int32_t(fbase + j * 8), "ldr callee_d");
+        for (uint8_t i = 0; i < nsg; ++i) emit_mem(0xF9400000u, 0xF8400000u, 3, sg[i], 29, int32_t(16 + i * 8), "ldr callee_x");
         if (out_arg_bytes == 0 && fb <= 504u) {
             emit32(0xA8C00000u | (((fb / 8u) & 0x7Fu) << 15) | (30u << 10) | (31u << 5) | 29u, "ldp x29, x30");
         } else {
@@ -195,7 +278,7 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
         }
         if (do_ret) emit32(0xD65F03C0u, "ret");
     };
-    auto emit_atomic_addr = [&](uint8_t b, int32_t off) -> uint8_t {
+    auto emit_atomic_addr = [&](uint8_t b, int32_t off) noexcept -> uint8_t {
         if (off == 0) return b;
         if (off > 0 && off < 4096) emit32(0x91000008u | (uint32_t(off) << 10) | (uint32_t(b) << 5), "add x8, b, #imm");
         else if (off < 0 && -off < 4096) emit32(0xD1000008u | (uint32_t(-off) << 10) | (uint32_t(b) << 5), "sub x8, b, #imm");
@@ -206,14 +289,15 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
     bool recorded_hot_end = false;
     for (const auto& blk : plan.layout) {
         if (blk.is_cold && !recorded_hot_end) {
-            out.hot_code_bytes = uint32_t(code.size());
+            out.hot_code_bytes = code_pos();
             recorded_hot_end = true;
         }
         for (uint32_t idx = blk.start; idx < blk.end; ++idx) {
+            if (arena.oom()) { out.error = "COMPILE_ARENA_OOM"; return; }
             const auto& ins = prog.insts[idx];
             ssa = ins.ssa_id; line = ins.py_line;
             switch (ins.op) {
-                case MachOp::Label: if (ins.target_label < loff.size()) loff[ins.target_label] = uint32_t(code.size()); break;
+                case MachOp::Label: if (ins.target_label < loff.size()) loff[ins.target_label] = code_pos(); break;
                 case MachOp::MovImm64: { uint8_t d = plan.vregs[ins.dst].spilled ? 16 : plan.vregs[ins.dst].phys_reg; mov_imm(d, int64_t(ins.imm64)); if (plan.vregs[ins.dst].spilled) st_g(ins.dst, d); break; }
                 case MachOp::LoadConstPool: { uint8_t d = plan.vregs[ins.dst].spilled ? 16 : plan.vregs[ins.dst].phys_reg; emit_mem(0xF9400000u, 0xF8400000u, 3, d, 20, int32_t(ins.const_idx * 8), "ldr x, [x20]"); if (plan.vregs[ins.dst].spilled) st_g(ins.dst, d); break; }
                 case MachOp::LoadConstF64:  { uint8_t d = plan.vregs[ins.dst].spilled ? 16 : plan.vregs[ins.dst].phys_reg; emit_mem(0xFD400000u, 0xFC400000u, 3, d, 20, int32_t(ins.const_idx * 8), "ldr d, [x20]"); if (plan.vregs[ins.dst].spilled) st_f(ins.dst, d); break; }
@@ -294,15 +378,15 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
                     uint32_t opc = ins.op == MachOp::AddI64 ? 0x8B000000u : (ins.op == MachOp::SubI64 ? 0xCB000000u : (ins.op == MachOp::MulI64 ? 0x9B007C00u :
                                   (ins.op == MachOp::AndI64 ? 0x8A000000u : (ins.op == MachOp::OrI64 ? 0xAA000000u : (ins.op == MachOp::XorI64 ? 0xCA000000u :
                                   (ins.op == MachOp::ShlI64 ? 0x9AC02000u : (ins.op == MachOp::ShrU64 ? 0x9AC02400u : 0x9AC02800u)))))));
-                    emit32(opc | (uint32_t(b) << 16) | (uint32_t(a) << 5) | d, "alu " + rg(d));
+                    emit32_reg(opc | (uint32_t(b) << 16) | (uint32_t(a) << 5) | d, "alu", d, false);
                     if (plan.vregs[ins.dst].spilled) st_g(ins.dst, d);
                     break;
                 }
-                case MachOp::NegI64: { uint8_t a = ld_g(ins.lhs, 16), d = plan.vregs[ins.dst].spilled ? 16 : plan.vregs[ins.dst].phys_reg; emit32(0xCB0003E0u | (uint32_t(a) << 16) | d, "neg " + rg(d)); if (plan.vregs[ins.dst].spilled) st_g(ins.dst, d); break; }
+                case MachOp::NegI64: { uint8_t a = ld_g(ins.lhs, 16), d = plan.vregs[ins.dst].spilled ? 16 : plan.vregs[ins.dst].phys_reg; emit32_reg(0xCB0003E0u | (uint32_t(a) << 16) | d, "neg", d, false); if (plan.vregs[ins.dst].spilled) st_g(ins.dst, d); break; }
                 case MachOp::SelectI64: {
                     uint8_t rc = ld_g(ins.fn_vreg, 16); emit32(0xF100001Fu | (uint32_t(rc) << 5), "cmp cond, #0");
                     uint8_t a = ld_g(ins.lhs, 16), b = ld_g(ins.rhs, 17), d = plan.vregs[ins.dst].spilled ? 16 : plan.vregs[ins.dst].phys_reg;
-                    emit32(0x9A801000u | (uint32_t(b) << 16) | (uint32_t(a) << 5) | d, "csel " + rg(d));
+                    emit32_reg(0x9A801000u | (uint32_t(b) << 16) | (uint32_t(a) << 5) | d, "csel", d, false);
                     if (plan.vregs[ins.dst].spilled) st_g(ins.dst, d);
                     break;
                 }
@@ -316,7 +400,7 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
                 case MachOp::MulI64Ovf: {
                     uint8_t a = ld_g(ins.lhs, 16), b = ld_g(ins.rhs, 17), d = plan.vregs[ins.dst].spilled ? 16 : plan.vregs[ins.dst].phys_reg;
                     emit32(0x9B407C00u | (uint32_t(b) << 16) | (uint32_t(a) << 5) | 8u, "smulh x8");
-                    emit32(0x9B007C00u | (uint32_t(b) << 16) | (uint32_t(a) << 5) | d, "mul " + rg(d));
+                    emit32_reg(0x9B007C00u | (uint32_t(b) << 16) | (uint32_t(a) << 5) | d, "mul", d, false);
                     emit32(0xEB80FC1Fu | (uint32_t(d) << 16) | (8u << 5), "cmp x8, asr #63");
                     if (plan.vregs[ins.dst].spilled) st_g(ins.dst, d);
                     bcond(0x1u, ins.target_label, "b.ne");
@@ -329,21 +413,21 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
                 case MachOp::AddF64: case MachOp::SubF64: case MachOp::MulF64: case MachOp::DivF64: {
                     uint8_t fa = ld_f(ins.lhs, 16), fb_r = ld_f(ins.rhs, 17), fd = plan.vregs[ins.dst].spilled ? 16 : plan.vregs[ins.dst].phys_reg;
                     uint32_t opc = ins.op == MachOp::AddF64 ? 0x1E602800u : (ins.op == MachOp::SubF64 ? 0x1E603800u : (ins.op == MachOp::MulF64 ? 0x1E600800u : 0x1E601800u));
-                    emit32(opc | (uint32_t(fb_r) << 16) | (uint32_t(fa) << 5) | fd, "fop " + rf(fd));
+                    emit32_reg(opc | (uint32_t(fb_r) << 16) | (uint32_t(fa) << 5) | fd, "fop", fd, true);
                     if (plan.vregs[ins.dst].spilled) st_f(ins.dst, fd);
                     break;
                 }
                 case MachOp::NegF64: case MachOp::SqrtF64: case MachOp::AbsF64: {
                     uint8_t fa = ld_f(ins.lhs, 16), fd = plan.vregs[ins.dst].spilled ? 16 : plan.vregs[ins.dst].phys_reg;
                     uint32_t opc = ins.op == MachOp::SqrtF64 ? 0x1E61C000u : (ins.op == MachOp::AbsF64 ? 0x1E60C000u : 0x1E614000u);
-                    emit32(opc | (uint32_t(fa) << 5) | fd, "funary " + rf(fd));
+                    emit32_reg(opc | (uint32_t(fa) << 5) | fd, "funary", fd, true);
                     if (plan.vregs[ins.dst].spilled) st_f(ins.dst, fd);
                     break;
                 }
                 case MachOp::SelectF64: {
                     uint8_t rc = ld_g(ins.fn_vreg, 16); emit32(0xF100001Fu | (uint32_t(rc) << 5), "cmp cond, #0");
                     uint8_t fa = ld_f(ins.lhs, 16), fb_r = ld_f(ins.rhs, 17), fd = plan.vregs[ins.dst].spilled ? 16 : plan.vregs[ins.dst].phys_reg;
-                    emit32(0x1E601C00u | (uint32_t(fb_r) << 16) | (uint32_t(fa) << 5) | fd, "fcsel " + rf(fd));
+                    emit32_reg(0x1E601C00u | (uint32_t(fb_r) << 16) | (uint32_t(fa) << 5) | fd, "fcsel", fd, true);
                     if (plan.vregs[ins.dst].spilled) st_f(ins.dst, fd);
                     break;
                 }
@@ -364,8 +448,9 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
                 case MachOp::Jump: emit_jmp(ins.target_label); break;
                 case MachOp::BranchZero: case MachOp::BranchNonZero: {
                     uint8_t r = ld_g(ins.lhs, 16); bool nz = (ins.op == MachOp::BranchNonZero);
-                    uint32_t di = uint32_t(out.disasm.size()), off = emit32((nz ? 0xB5000000u : 0xB4000000u) | r, nz ? "cbnz" : "cbz");
-                    fxs.push_back({off, di, ins.target_label, 1});
+                    const uint32_t di = inspect_out ? uint32_t(inspect_out->disasm.size()) : 0u;
+                    const uint32_t off = emit32((nz ? 0xB5000000u : 0xB4000000u) | r, nz ? "cbnz" : "cbz");
+                    (void)fxs.push_back({off, di, ins.target_label, 1});
                     break;
                 }
                 case MachOp::BranchCmpI64: {
@@ -399,8 +484,8 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
                         else                             emit_mem(0xF9400000u, 0xF8400000u, 3, spec.arg_gprs[gi++], 29, int32_t(stage_off + k * 8u), "ld tail_x");
                     }
                     emit_epilogue(false);
-                    const uint32_t off = emit32(0x14000000u, "b bundle#" + std::to_string(ins.target_label));
-                    out.bundle_relocs.push_back({off, uint8_t(ins.target_label), BundleRelocKind::Arm64Branch26});
+                    const uint32_t off = emit32_bundle(0x14000000u, "b", ins.target_label);
+                    (void)relocs.push_back({off, uint8_t(ins.target_label), BundleRelocKind::Arm64Branch26});
                     break;
                 }
                 case MachOp::CallConstPtrI64: case MachOp::CallRegI64:
@@ -437,11 +522,11 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
                         }
                     }
                     if (ins.op == MachOp::CallSelfI64 || ins.op == MachOp::CallSelfF64) {
-                        int32_t dw = -int32_t(code.size() / 4);
+                        int32_t dw = -int32_t(code_pos() / 4u);
                         emit32(0x94000000u | (uint32_t(dw) & 0x03FFFFFFu), "bl self");
                     } else if (ins.op == MachOp::CallBundleEntry) {
-                        const uint32_t off = emit32(0x94000000u, "bl bundle#" + std::to_string(ins.target_label));
-                        out.bundle_relocs.push_back({off, uint8_t(ins.target_label), BundleRelocKind::Arm64Branch26});
+                        const uint32_t off = emit32_bundle(0x94000000u, "bl", ins.target_label);
+                        (void)relocs.push_back({off, uint8_t(ins.target_label), BundleRelocKind::Arm64Branch26});
                     } else if (ins.op == MachOp::CallRegI64) {
                         emit_mem(0xF9400000u, 0xF8400000u, 3, 16, 29, int32_t(fn_stage_off), "ldr x16, fn");
                         emit32(0xD63F0200u, "blr x16");
@@ -489,17 +574,29 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
         }
         if (blk.fallthrough_lbl != 0xFFFF) emit_jmp(blk.fallthrough_lbl);
     }
-    if (!recorded_hot_end) out.hot_code_bytes = uint32_t(code.size());
+    if (arena.oom()) { out.error = "COMPILE_ARENA_OOM"; return; }
+    if (!recorded_hot_end) out.hot_code_bytes = code_pos();
 
+    uint8_t* const code_base = raw.data() + cp_bytes;
+    const size_t csz = raw.size() - cp_bytes;
     for (const auto& fx : fxs) {
         if (fx.lbl >= loff.size() || loff[fx.lbl] == 0xFFFFFFFFu) { out.error = "UNRESOLVED_LABEL_ARM64"; return; }
+        if (size_t(fx.off) + 4u > csz) { out.error = "COMPILE_ARENA_OOM"; return; }
         int32_t dw = (int32_t(loff[fx.lbl]) - int32_t(fx.off)) / 4;
-        uint32_t w = 0; std::memcpy(&w, code.data() + fx.off, 4);
+        uint32_t w = 0; std::memcpy(&w, code_base + fx.off, 4);
         w |= (fx.kind == 0) ? (uint32_t(dw) & 0x03FFFFFFu) : ((uint32_t(dw) & 0x7FFFFu) << 5);
-        std::memcpy(code.data() + fx.off, &w, 4);
-        if (dis && fx.di < out.disasm.size()) out.disasm[fx.di].hex_bytes = hex_enc(code.data() + fx.off, 4);
+        std::memcpy(code_base + fx.off, &w, 4);
+        if (inspect_out && fx.di < inspect_out->disasm.size()) [[unlikely]] {
+            try {
+                inspect_out->disasm[fx.di].hex_bytes = hex_enc(code_base + fx.off, 4);
+            } catch (...) {
+                out.error = "INSPECT_ALLOC_FAILED";
+                return;
+            }
+        }
     }
-    out.raw_buffer.insert(out.raw_buffer.end(), code.begin(), code.end());
+    out.raw_buffer = raw.span();
+    out.bundle_relocs = relocs.span();
 }
 
 } // namespace v16::substrate::detail

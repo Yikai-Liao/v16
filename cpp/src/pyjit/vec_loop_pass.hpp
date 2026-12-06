@@ -38,20 +38,24 @@ struct VecDagBuilder {
         uint8_t su_need = 1;
     };
 
-    std::vector<Node> nodes;
+    explicit VecDagBuilder(CompileArena& arena) noexcept : nodes(arena) {}
 
-    int add_node(const Node& n) {
+    ArenaVec<Node> nodes;
+
+    int add_node(const Node& n) noexcept {
         int id = int(nodes.size());
-        nodes.push_back(n);
+        if (!nodes.push_back(n)) return -1;
         return id;
     }
 
     bool is_vec(int id) const noexcept {
+        if (id < 0 || size_t(id) >= nodes.size()) return false;
         Kind k = nodes[size_t(id)].kind;
         return k >= Kind::VecLoad;
     }
 
     int ensure_vec(int id) {
+        if (id < 0 || size_t(id) >= nodes.size()) return -1;
         if (is_vec(id)) return id;
         const auto& nd = nodes[size_t(id)];
         if (nd.kind != Kind::InvF64 && nd.kind != Kind::InvInt) return -1;
@@ -63,6 +67,7 @@ struct VecDagBuilder {
     }
 
     uint8_t compute_need(int id, uint8_t min_reg) {
+        if (id < 0 || size_t(id) >= nodes.size()) return 99;
         auto& nd = nodes[size_t(id)];
         const uint8_t avail = uint8_t(4 - min_reg);
         if (nd.kind == Kind::VecLoad || nd.kind == Kind::VecBcast) {
@@ -107,33 +112,29 @@ struct VecDagBuilder {
         int32_t shift_elems = 0;
     };
 
-    bool emit_schedule(int id, uint8_t dst, std::vector<substrate::VecStep>& steps, std::vector<TapeEntry>& tape) {
+    bool emit_schedule(int id, uint8_t dst, ArenaVec<substrate::VecStep>& steps, ArenaVec<TapeEntry>& tape) noexcept {
         using substrate::VecOp;
-        if (dst > 3) return false;
+        if (dst > 3 || id < 0 || size_t(id) >= nodes.size()) return false;
         const Node nd = nodes[size_t(id)];
         if (nd.kind == Kind::VecLoad) {
-            steps.push_back({VecOp::LoadF64, dst, 0, 0});
-            tape.push_back({false, -1, nd.lhs, nd.rhs, nd.shift});
-            return true;
+            return steps.push_back({VecOp::LoadF64, dst, 0, 0}) &&
+                   tape.push_back({false, -1, nd.lhs, nd.rhs, nd.shift});
         }
         if (nd.kind == Kind::VecBcast) {
-            steps.push_back({VecOp::BcastF64, dst, 0, 0});
-            tape.push_back({true, nd.lhs, -1, -1, 0});
-            return true;
+            return steps.push_back({VecOp::BcastF64, dst, 0, 0}) &&
+                   tape.push_back({true, nd.lhs, -1, -1, 0});
         }
         if (nd.kind == Kind::VecNeg || nd.kind == Kind::VecAbs || nd.kind == Kind::VecSqrt) {
             if (!emit_schedule(nd.lhs, dst, steps, tape)) return false;
             VecOp uo = (nd.kind == Kind::VecNeg) ? VecOp::NegF64 : (nd.kind == Kind::VecAbs ? VecOp::AbsF64 : VecOp::SqrtF64);
-            steps.push_back({uo, dst, dst, 0});
-            return true;
+            return steps.push_back({uo, dst, dst, 0});
         }
         if (nd.kind == Kind::VecFma || nd.kind == Kind::VecFnma) {
             if (dst > 1) return false;
             if (!emit_schedule(nd.acc, dst, steps, tape)) return false;
             if (!emit_schedule(nd.lhs, uint8_t(dst + 1), steps, tape)) return false;
             if (!emit_schedule(nd.rhs, uint8_t(dst + 2), steps, tape)) return false;
-            steps.push_back({nd.kind == Kind::VecFma ? VecOp::FmaF64 : VecOp::FnmaF64, dst, uint8_t(dst + 1), uint8_t(dst + 2)});
-            return true;
+            return steps.push_back({nd.kind == Kind::VecFma ? VecOp::FmaF64 : VecOp::FnmaF64, dst, uint8_t(dst + 1), uint8_t(dst + 2)});
         }
 
         // Binary op
@@ -157,14 +158,13 @@ struct VecDagBuilder {
         if (!do_rl) {
             if (!emit_schedule(nd.lhs, dst, steps, tape)) return false;
             if (!emit_schedule(nd.rhs, uint8_t(dst + 1), steps, tape)) return false;
-            steps.push_back({bo, dst, dst, uint8_t(dst + 1)});
+            return steps.push_back({bo, dst, dst, uint8_t(dst + 1)});
         } else {
             if (!emit_schedule(nd.rhs, dst, steps, tape)) return false;
             if (!emit_schedule(nd.lhs, uint8_t(dst + 1), steps, tape)) return false;
             // Note: LHS is in `dst + 1` and RHS is in `dst`!
-            steps.push_back({bo, dst, uint8_t(dst + 1), dst});
+            return steps.push_back({bo, dst, uint8_t(dst + 1), dst});
         }
-        return true;
     }
 };
 

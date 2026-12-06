@@ -4,11 +4,25 @@
 // Pass 3 Core State: Bytecode Liveness, Canonical Homes & Value Lowering
 // ============================================================================
 
-#include <ankerl/unordered_dense.h>
-
 #include "ssa_values.hpp"
 
 namespace v16::pyjit::detail {
+
+struct ClsAttrKey {
+    PyTypeObject* tp = nullptr;
+    std::string_view name;
+    bool operator==(const ClsAttrKey& o) const noexcept { return tp == o.tp && name == o.name; }
+};
+
+struct ClsAttrKeyHash {
+    uint64_t operator()(const ClsAttrKey& k) const noexcept {
+        const uint64_t h1 = v16::substrate::detail::ArenaKeyHash<PyTypeObject*>{}(k.tp);
+        const uint64_t h2 = v16::substrate::detail::ArenaKeyHash<std::string_view>{}(k.name);
+        return v16::substrate::detail::arena_mix64(h1 ^ (h2 + 0x9E3779B97F4A7C15ULL));
+    }
+};
+
+using ClsAttrScalarMap = v16::substrate::ArenaHashMap<ClsAttrKey, ValType, ClsAttrKeyHash>;
 
 enum class HomeKind : uint8_t { None = 0, Int64, Float64, Bool, TensorView, BorrowedObj, PySlot };
 
@@ -26,27 +40,51 @@ struct LocalHome {
     ValType elem_vt = ValType::Unknown;
 };
 
+inline constexpr uint8_t kPcFlagJoin = 1u << 0;
+inline constexpr uint8_t kPcFlagLoopHeader = 1u << 1;
+
 struct BytecodeCfg {
     uint64_t all_defs = 0;
     uint64_t multi_defs = 0;
-    ankerl::unordered_dense::map<Py_ssize_t, uint64_t> live_in;
-    ankerl::unordered_dense::set<Py_ssize_t> join_pcs;
-    ankerl::unordered_dense::set<Py_ssize_t> loop_headers;
+    bool has_loop = false;
+    ArenaVec<uint64_t> live_in;
+    ArenaVec<uint8_t> pc_flags;
+
+    explicit BytecodeCfg(CompileArena& arena) noexcept : live_in(arena), pc_flags(arena) {}
+
+    [[nodiscard]] bool is_join(Py_ssize_t pc) const noexcept {
+        return pc >= 0 && size_t(pc) < pc_flags.size() && (pc_flags[size_t(pc)] & kPcFlagJoin) != 0;
+    }
+    [[nodiscard]] bool is_loop_header(Py_ssize_t pc) const noexcept {
+        return pc >= 0 && size_t(pc) < pc_flags.size() && (pc_flags[size_t(pc)] & kPcFlagLoopHeader) != 0;
+    }
+    [[nodiscard]] uint64_t live_at(Py_ssize_t pc) const noexcept {
+        return (pc >= 0 && size_t(pc) < live_in.size()) ? live_in[size_t(pc)] : 0ULL;
+    }
 };
 
-inline BytecodeCfg analyze_bytecode_cfg(PyCodeObject* co) {
-    BytecodeCfg cfg;
+inline BytecodeCfg analyze_bytecode_cfg(CompileArena& arena, PyCodeObject* co) noexcept {
+    BytecodeCfg cfg(arena);
     const Py_ssize_t len = Py_SIZE(co);
+    if (len <= 0) return cfg;
+    if (!cfg.live_in.resize_zeroed(size_t(len)) || !cfg.pc_flags.resize_zeroed(size_t(len))) return cfg;
+
     struct Node {
         Py_ssize_t pc = 0;
         uint64_t use_m = 0, def_m = 0;
         std::array<Py_ssize_t, 2> succ{-1, -1};
     };
-    std::vector<Node> nodes;
-    ankerl::unordered_dense::map<Py_ssize_t, size_t> pc2idx;
-    ankerl::unordered_dense::map<Py_ssize_t, int> pred_cnt;
+    ArenaVec<Node> nodes(arena);
+    ArenaVec<int32_t> pc2idx(arena);
+    ArenaVec<uint16_t> pred_cnt(arena);
+    if (!nodes.reserve(size_t(len)) || !pc2idx.resize(size_t(len), int32_t(-1)) || !pred_cnt.resize_zeroed(size_t(len))) {
+        return cfg;
+    }
+    auto mark_flag = [&](Py_ssize_t pc, uint8_t fl) noexcept {
+        if (pc >= 0 && pc < len) cfg.pc_flags[size_t(pc)] |= fl;
+    };
 
-    rt::for_each_bytecode(co, [&](const rt::DecodedBc& ins) {
+    rt::for_each_bytecode<false>(co, [&](const rt::DecodedBc& ins) {
         const uint8_t b = ins.base_op;
         const int a = ins.arg;
         const Py_ssize_t pc = ins.pc, npc = ins.npc;
@@ -77,68 +115,83 @@ inline BytecodeCfg analyze_bytecode_cfg(PyCodeObject* co) {
             // no successors
         } else if (b == JUMP_FORWARD) {
             nd.succ[0] = npc + a;
-            cfg.join_pcs.insert(npc + a);
+            mark_flag(npc + a, kPcFlagJoin);
         } else if (b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT) {
             nd.succ[0] = npc - a;
-            cfg.join_pcs.insert(npc - a);
-            cfg.loop_headers.insert(npc - a);
+            mark_flag(npc - a, kPcFlagJoin | kPcFlagLoopHeader);
+            cfg.has_loop = true;
         } else if (b == POP_JUMP_IF_FALSE || b == POP_JUMP_IF_TRUE ||
                    b == POP_JUMP_IF_NONE || b == POP_JUMP_IF_NOT_NONE || b == FOR_ITER) {
             nd.succ[0] = npc;
             nd.succ[1] = npc + a;
-            cfg.join_pcs.insert(npc + a);
+            mark_flag(npc + a, kPcFlagJoin);
         } else if (npc < len) {
             nd.succ[0] = npc;
         }
-        for (Py_ssize_t s : nd.succ) if (s >= 0) ++pred_cnt[s];
+        for (Py_ssize_t s : nd.succ) {
+            if (s >= 0 && s < len && pred_cnt[size_t(s)] < 0xFFFFu) ++pred_cnt[size_t(s)];
+        }
         cfg.multi_defs |= (cfg.all_defs & nd.def_m);
         cfg.all_defs |= nd.def_m;
-        pc2idx[pc] = nodes.size();
-        nodes.push_back(nd);
-        return true;
+        if (pc >= 0 && pc < len) pc2idx[size_t(pc)] = int32_t(nodes.size());
+        return nodes.push_back(nd);
     });
-    for (const auto& kv : pred_cnt) if (kv.second > 1) cfg.join_pcs.insert(kv.first);
+    if (arena.oom()) return cfg;
 
-    std::vector<uint64_t> lin(nodes.size(), 0);
+    for (Py_ssize_t pc = 0; pc < len; ++pc) {
+        if (pred_cnt[size_t(pc)] > 1) cfg.pc_flags[size_t(pc)] |= kPcFlagJoin;
+    }
+
+    ArenaVec<uint64_t> lin(arena);
+    if (!lin.resize_zeroed(nodes.size())) return cfg;
     for (bool chg = true; chg;) {
         chg = false;
         for (size_t i = nodes.size(); i-- > 0;) {
             uint64_t out = 0;
-            for (Py_ssize_t s : nodes[i].succ)
-                if (s >= 0) if (auto it = pc2idx.find(s); it != pc2idx.end()) out |= lin[it->second];
-            uint64_t nin = nodes[i].use_m | (out & ~nodes[i].def_m);
+            for (Py_ssize_t s : nodes[i].succ) {
+                if (s >= 0 && s < len) {
+                    const int32_t si = pc2idx[size_t(s)];
+                    if (si >= 0) out |= lin[size_t(si)];
+                }
+            }
+            const uint64_t nin = nodes[i].use_m | (out & ~nodes[i].def_m);
             if (nin != lin[i]) { lin[i] = nin; chg = true; }
         }
     }
-    for (size_t i = 0; i < nodes.size(); ++i) cfg.live_in[nodes[i].pc] = lin[i];
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        if (nodes[i].pc >= 0 && nodes[i].pc < len) cfg.live_in[size_t(nodes[i].pc)] = lin[i];
+    }
     return cfg;
 }
 
-inline std::vector<LocalHome> infer_all_local_homes(
+inline ArenaVec<LocalHome> infer_all_local_homes(
+    CompileArena& arena,
     PyFunctionObject* fn, PyCodeObject* co,
-    const std::vector<bool>& flt_acc,
-    const std::vector<LocalHome>& param_homes,
-    const ankerl::unordered_dense::map<std::string, ValType>& attr_scalar_map = {},
-    const ankerl::unordered_dense::map<std::string, BVal>* hoisted_self = nullptr,
-    const ankerl::unordered_dense::map<PyTypeObject*, ankerl::unordered_dense::map<std::string, ValType>>* cls_attr_scalars = nullptr) {
+    const ArenaVec<uint8_t>& flt_acc,
+    std::span<const LocalHome> param_homes,
+    const ArenaHashMap<std::string_view, ValType>* attr_scalar_map = nullptr,
+    const ArenaHashMap<std::string_view, BVal>* hoisted_self = nullptr,
+    const ClsAttrScalarMap* cls_attr_scalars = nullptr) noexcept {
     const int nloc = co->co_nlocalsplus;
-    std::vector<LocalHome> out_h(static_cast<size_t>(nloc));
-    std::vector<bool> force_ps(static_cast<size_t>(nloc), false);
+    ArenaVec<LocalHome> out_h(arena);
+    ArenaVec<uint8_t> force_ps(arena);
+    if (nloc <= 0 || !out_h.resize(size_t(nloc), LocalHome{}) || !force_ps.resize_zeroed(size_t(nloc))) return out_h;
     for (size_t i = 0; i < param_homes.size() && i < size_t(nloc); ++i) out_h[i] = param_homes[i];
 
     bool frame_can_drop_heap_refs = false;
-    std::vector<rt::DecodedBc> dec;
-    rt::for_each_bytecode(co, [&](const rt::DecodedBc& ins) {
+    ArenaVec<rt::DecodedBc> dec(arena);
+    (void)dec.reserve(size_t(Py_SIZE(co)));
+    rt::for_each_bytecode<false>(co, [&](const rt::DecodedBc& ins) {
         const uint8_t b = ins.base_op;
         const int a = ins.arg;
         if ((b == LOAD_FAST_CHECK || b == LOAD_FAST_AND_CLEAR) && a >= 0 && a < nloc)
-            force_ps[size_t(a)] = true;
+            force_ps[size_t(a)] = 1;
         if (b == CALL || b == CALL_KW || b == STORE_ATTR || b == STORE_SUBSCR ||
             b == STORE_SLICE || b == STORE_GLOBAL || b == LIST_APPEND || b == SET_ADD || b == MAP_ADD)
             frame_can_drop_heap_refs = true;
-        dec.push_back(ins);
-        return true;
+        return dec.push_back(ins);
     });
+    if (arena.oom()) return out_h;
 
     for (int k = int(param_homes.size()); k < nloc; ++k)
         if (!force_ps[size_t(k)] && k < int(flt_acc.size()) && flt_acc[size_t(k)]) out_h[size_t(k)].kind = HomeKind::Float64;
@@ -235,9 +288,14 @@ inline std::vector<LocalHome> infer_all_local_homes(
         LocalHome ps{}; ps.kind = HomeKind::PySlot; return ps;
     };
 
+    ArenaVec<Tag> st(arena);
+    ArenaVec<Tag> loop_iter_tags(arena);
+    (void)st.reserve(size_t(std::max<int>(co->co_stacksize + 8, 16)));
+    (void)loop_iter_tags.reserve(8);
     for (int pass = 0; pass < 3; ++pass) {
-        std::vector<Tag> st;
-        std::vector<Tag> loop_iter_tags;
+        st.clear();
+        loop_iter_tags.clear();
+        auto push_t = [&](const Tag& t) noexcept { (void)st.push_back(t); };
         auto pop_t = [&]() -> Tag {
             if (st.empty()) return {TagKind::Obj};
             Tag t = st.back(); st.pop_back(); return t;
@@ -260,34 +318,34 @@ inline std::vector<LocalHome> infer_all_local_homes(
                 case RESUME: case NOP: case NOT_TAKEN: case COPY_FREE_VARS:
                 case JUMP_FORWARD: case JUMP_BACKWARD: case JUMP_BACKWARD_NO_INTERRUPT:
                     break;
-                case PUSH_NULL: st.push_back({TagKind::NullPad}); break;
+                case PUSH_NULL: push_t({TagKind::NullPad}); break;
                 case POP_TOP: case END_FOR: (void)pop_t(); break;
                 case POP_ITER: (void)pop_t(); (void)pop_t(); if (!loop_iter_tags.empty()) loop_iter_tags.pop_back(); break;
-                case COPY: st.push_back((a > 0 && int(st.size()) >= a) ? st[st.size() - size_t(a)] : Tag{TagKind::Obj}); break;
+                case COPY: push_t((a > 0 && int(st.size()) >= a) ? st[st.size() - size_t(a)] : Tag{TagKind::Obj}); break;
                 case SWAP: if (a >= 2 && int(st.size()) >= a) std::swap(st.back(), st[st.size() - size_t(a)]); break;
-                case LOAD_SMALL_INT: st.push_back({TagKind::Int}); break;
+                case LOAD_SMALL_INT: push_t({TagKind::Int}); break;
                 case LOAD_COMMON_CONSTANT: {
                     PyObject* cc = rt::get_common_const(a);
-                    if (cc && PyBool_Check(cc)) st.push_back({TagKind::Bool});
-                    else st.push_back({TagKind::Obj});
+                    if (cc && PyBool_Check(cc)) push_t({TagKind::Bool});
+                    else push_t({TagKind::Obj});
                     break;
                 }
                 case LOAD_CONST: {
                     PyObject* c = (a < PyTuple_GET_SIZE(co->co_consts)) ? PyTuple_GET_ITEM(co->co_consts, a) : nullptr;
-                    if (c && PyBool_Check(c)) st.push_back({TagKind::Bool});
-                    else if (c && PyFloat_CheckExact(c)) st.push_back({TagKind::Flt});
+                    if (c && PyBool_Check(c)) push_t({TagKind::Bool});
+                    else if (c && PyFloat_CheckExact(c)) push_t({TagKind::Flt});
                     else if (c && PyLong_CheckExact(c)) {
                         int ov = 0; (void)PyLong_AsLongLongAndOverflow(c, &ov);
-                        st.push_back({ov ? TagKind::Obj : TagKind::Int});
-                    } else st.push_back({TagKind::Obj});
+                        push_t({ov ? TagKind::Obj : TagKind::Int});
+                    } else push_t({TagKind::Obj});
                     break;
                 }
                 case LOAD_FAST: case LOAD_FAST_BORROW: case LOAD_FAST_CHECK:
-                    st.push_back(read_t(a)); break;
+                    push_t(read_t(a)); break;
                 case LOAD_FAST_AND_CLEAR:
-                    st.push_back(read_t(a)); break;
+                    push_t(read_t(a)); break;
                 case LOAD_FAST_LOAD_FAST: case LOAD_FAST_BORROW_LOAD_FAST_BORROW:
-                    st.push_back(read_t((a >> 4) & 0xF)); st.push_back(read_t(a & 0xF)); break;
+                    push_t(read_t((a >> 4) & 0xF)); push_t(read_t(a & 0xF)); break;
                 case STORE_FAST:
                     store_t(a, pop_t()); break;
                 case STORE_FAST_STORE_FAST: {
@@ -299,11 +357,11 @@ inline std::vector<LocalHome> infer_all_local_homes(
                 case STORE_FAST_LOAD_FAST: {
                     Tag vt = pop_t();
                     store_t((a >> 4) & 0xF, vt);
-                    st.push_back(read_t(a & 0xF));
+                    push_t(read_t(a & 0xF));
                     break;
                 }
                 case LOAD_DEREF:
-                    st.push_back({TagKind::Obj}); break;
+                    push_t({TagKind::Obj}); break;
                 case LOAD_GLOBAL: {
                     Tag gt{TagKind::Obj};
                     if ((a >> 1) < PyTuple_GET_SIZE(co->co_names)) {
@@ -333,8 +391,8 @@ inline std::vector<LocalHome> infer_all_local_homes(
                             }
                         }
                     }
-                    st.push_back(gt);
-                    if (a & 1) st.push_back({TagKind::NullPad});
+                    push_t(gt);
+                    if (a & 1) push_t({TagKind::NullPad});
                     break;
                 }
                 case STORE_GLOBAL:
@@ -343,56 +401,47 @@ inline std::vector<LocalHome> infer_all_local_homes(
                     Tag recv = pop_t();
                     Tag rt{TagKind::Obj};
                     if ((a >> 1) < PyTuple_GET_SIZE(co->co_names)) {
-                        const char* an = PyUnicode_AsUTF8(PyTuple_GET_ITEM(co->co_names, a >> 1));
-                        if (an) {
+                        const std::string_view an = rt::py_unicode_sv(PyTuple_GET_ITEM(co->co_names, a >> 1));
+                        if (!an.empty()) {
                             if (!(a & 1)) {
                                 if (recv.k == TagKind::SelfRef) {
-                                    auto it = attr_scalar_map.find(an);
-                                    if (it != attr_scalar_map.end()) {
-                                        if (it->second == ValType::Float64) rt.k = TagKind::Flt;
-                                        else if (it->second == ValType::Int64) rt.k = TagKind::Int;
-                                        else if (it->second == ValType::Bool) rt.k = TagKind::Bool;
-                                    } else if (hoisted_self) {
-                                        auto hit = hoisted_self->find(an);
-                                        if (hit != hoisted_self->end()) {
-                                            const BVal& hv = hit->second;
-                                            if (hv.elem_vt == ValType::Float64) { rt.k = TagKind::FltListSeq; rt.exact_tp = hv.exact_tp; rt.evt = ValType::Float64; }
-                                            else if (hv.elem_vt == ValType::Int64) { rt.k = TagKind::IntListSeq; rt.exact_tp = hv.exact_tp; rt.evt = ValType::Int64; }
-                                            else {
-                                                rt.exact_tp = hv.exact_tp;
-                                                rt.sample_inst = hv.sample_inst;
-                                                rt.proven_schema = hv.proven_schema;
-                                                rt.evt = hv.elem_vt;
-                                            }
+                                    if (const ValType* av = attr_scalar_map ? attr_scalar_map->find(an) : nullptr) {
+                                        if (*av == ValType::Float64) rt.k = TagKind::Flt;
+                                        else if (*av == ValType::Int64) rt.k = TagKind::Int;
+                                        else if (*av == ValType::Bool) rt.k = TagKind::Bool;
+                                    } else if (const BVal* hv = hoisted_self ? hoisted_self->find(an) : nullptr) {
+                                        if (hv->elem_vt == ValType::Float64) { rt.k = TagKind::FltListSeq; rt.exact_tp = hv->exact_tp; rt.evt = ValType::Float64; }
+                                        else if (hv->elem_vt == ValType::Int64) { rt.k = TagKind::IntListSeq; rt.exact_tp = hv->exact_tp; rt.evt = ValType::Int64; }
+                                        else {
+                                            rt.exact_tp = hv->exact_tp;
+                                            rt.sample_inst = hv->sample_inst;
+                                            rt.proven_schema = hv->proven_schema;
+                                            rt.evt = hv->elem_vt;
                                         }
                                     }
                                 } else if (recv.proven_schema && recv.exact_tp && cls_attr_scalars) {
-                                    auto cit = cls_attr_scalars->find(recv.exact_tp);
-                                    if (cit != cls_attr_scalars->end()) {
-                                        auto fit = cit->second.find(an);
-                                        if (fit != cit->second.end()) {
-                                            if (fit->second == ValType::Float64) rt.k = TagKind::Flt;
-                                            else if (fit->second == ValType::Int64) rt.k = TagKind::Int;
-                                            else if (fit->second == ValType::Bool) rt.k = TagKind::Bool;
-                                        }
+                                    if (const ValType* fv = cls_attr_scalars->find(ClsAttrKey{recv.exact_tp, an})) {
+                                        if (*fv == ValType::Float64) rt.k = TagKind::Flt;
+                                        else if (*fv == ValType::Int64) rt.k = TagKind::Int;
+                                        else if (*fv == ValType::Bool) rt.k = TagKind::Bool;
                                     }
                                 }
-                            } else if (!std::strcmp(an, "sin") || !std::strcmp(an, "cos") || !std::strcmp(an, "sqrt") ||
-                                       !std::strcmp(an, "exp") || !std::strcmp(an, "log") || !std::strcmp(an, "fabs") ||
-                                       !std::strcmp(an, "tan") || !std::strcmp(an, "hypot") || !std::strcmp(an, "atan2") ||
-                                       !std::strcmp(an, "pow")) {
+                            } else if (an == "sin" || an == "cos" || an == "sqrt" ||
+                                       an == "exp" || an == "log" || an == "fabs" ||
+                                       an == "tan" || an == "hypot" || an == "atan2" ||
+                                       an == "pow") {
                                 rt.k = TagKind::LibmFn;
                             }
                         }
                     }
-                    st.push_back(rt);
-                    if (a & 1) st.push_back({TagKind::NullPad});
+                    push_t(rt);
+                    if (a & 1) push_t({TagKind::NullPad});
                     break;
                 }
                 case LOAD_SUPER_ATTR: {
                     (void)pop_t(); (void)pop_t(); (void)pop_t();
-                    st.push_back({TagKind::Obj});
-                    if (a & 1) st.push_back({TagKind::NullPad});
+                    push_t({TagKind::Obj});
+                    if (a & 1) push_t({TagKind::NullPad});
                     break;
                 }
                 case STORE_ATTR:
@@ -403,13 +452,13 @@ inline std::vector<LocalHome> infer_all_local_homes(
                     (void)pop_t(); (void)pop_t(); (void)pop_t(); (void)pop_t(); break;
                 case BUILD_SLICE: {
                     for (int i = 0; i < a; ++i) (void)pop_t();
-                    st.push_back({TagKind::Obj});
+                    push_t({TagKind::Obj});
                     break;
                 }
                 case BUILD_TUPLE: {
                     for (int i = 0; i < a; ++i) (void)pop_t();
                     Tag tt{TagKind::Obj}; tt.exact_tp = &PyTuple_Type;
-                    st.push_back(tt);
+                    push_t(tt);
                     break;
                 }
                 case BUILD_LIST: {
@@ -422,19 +471,19 @@ inline std::vector<LocalHome> infer_all_local_homes(
                         else if (e0.k == TagKind::Bool) { lt.k = TagKind::SingleBoolList; lt.evt = ValType::Bool; }
                         else lt.k = TagKind::SingleObjList;
                     }
-                    st.push_back(lt);
+                    push_t(lt);
                     break;
                 }
                 case BUILD_SET: {
                     for (int i = 0; i < a; ++i) (void)pop_t();
                     Tag st_t{TagKind::Obj}; st_t.exact_tp = &PySet_Type;
-                    st.push_back(st_t);
+                    push_t(st_t);
                     break;
                 }
                 case BUILD_MAP: {
                     for (int i = 0; i < a * 2; ++i) (void)pop_t();
                     Tag mt{TagKind::Obj}; mt.exact_tp = &PyDict_Type;
-                    st.push_back(mt);
+                    push_t(mt);
                     break;
                 }
                 case LIST_APPEND: case SET_ADD:
@@ -443,7 +492,7 @@ inline std::vector<LocalHome> infer_all_local_homes(
                     (void)pop_t(); (void)pop_t(); break;
                 case CALL_INTRINSIC_1: {
                     Tag x = pop_t();
-                    st.push_back(a == 5 ? x : Tag{TagKind::Obj});
+                    push_t(a == 5 ? x : Tag{TagKind::Obj});
                     break;
                 }
                 case CALL: case CALL_KW: {
@@ -460,24 +509,24 @@ inline std::vector<LocalHome> infer_all_local_homes(
                     (void)pop_t(); // self/null
                     Tag ft = pop_t();
                     if (b == CALL && ft.k == TagKind::RangeFn && a >= 1 && a <= 3 && all_int)
-                        st.push_back({TagKind::RangeSeq, -1, 0, 0, ValType::Int64, &PyRange_Type});
+                        push_t({TagKind::RangeSeq, -1, 0, 0, ValType::Int64, &PyRange_Type});
                     else if (b == CALL && ft.k == TagKind::ListFn && a == 1 && (a0.k == TagKind::RangeSeq || a0.k == TagKind::IntListSeq))
-                        st.push_back({TagKind::IntListSeq, -1, 0, 0, ValType::Int64, &PyList_Type});
+                        push_t({TagKind::IntListSeq, -1, 0, 0, ValType::Int64, &PyList_Type});
                     else if (b == CALL && ft.k == TagKind::EnumFn && a == 1 && (a0.k == TagKind::FltListSeq || (a0.k == TagKind::Tensor && a0.r_rem == 1 && a0.evt == ValType::Float64)))
-                        st.push_back({TagKind::EnumFltSeq});
+                        push_t({TagKind::EnumFltSeq});
                     else if (b == CALL && ft.k == TagKind::EnumFn && a == 1 && (a0.k == TagKind::IntListSeq || a0.k == TagKind::RangeSeq || (a0.k == TagKind::Tensor && a0.r_rem == 1 && a0.evt != ValType::Float64)))
-                        st.push_back({TagKind::EnumIntSeq});
-                    else if (b == CALL && ft.k == TagKind::LibmFn && all_num) st.push_back({TagKind::Flt});
-                    else if (b == CALL && ft.k == TagKind::IntFn && a == 1 && all_int) st.push_back({TagKind::Int});
-                    else if (b == CALL && ft.k == TagKind::BoolFn && a == 1) st.push_back({TagKind::Bool});
-                    else if (b == CALL && ft.k == TagKind::IsInstFn && a == 2) st.push_back({TagKind::Bool});
-                    else if (b == CALL && ft.k == TagKind::LenFn && a == 1) st.push_back({TagKind::Int});
-                    else if (b == CALL && ft.k == TagKind::AbsFn && a == 1 && all_num) st.push_back({any_flt ? TagKind::Flt : TagKind::Int});
-                    else if (b == CALL && ft.k == TagKind::MinMaxFn && a == 2 && all_num) st.push_back({any_flt ? TagKind::Flt : TagKind::Int});
+                        push_t({TagKind::EnumIntSeq});
+                    else if (b == CALL && ft.k == TagKind::LibmFn && all_num) push_t({TagKind::Flt});
+                    else if (b == CALL && ft.k == TagKind::IntFn && a == 1 && all_int) push_t({TagKind::Int});
+                    else if (b == CALL && ft.k == TagKind::BoolFn && a == 1) push_t({TagKind::Bool});
+                    else if (b == CALL && ft.k == TagKind::IsInstFn && a == 2) push_t({TagKind::Bool});
+                    else if (b == CALL && ft.k == TagKind::LenFn && a == 1) push_t({TagKind::Int});
+                    else if (b == CALL && ft.k == TagKind::AbsFn && a == 1 && all_num) push_t({any_flt ? TagKind::Flt : TagKind::Int});
+                    else if (b == CALL && ft.k == TagKind::MinMaxFn && a == 2 && all_num) push_t({any_flt ? TagKind::Flt : TagKind::Int});
                     else if (b == CALL && ft.k == TagKind::CtorFn && ft.exact_tp) {
                         Tag ct{TagKind::Obj}; ct.exact_tp = ft.exact_tp;
-                        st.push_back(ct);
-                    } else st.push_back({TagKind::Obj});
+                        push_t(ct);
+                    } else push_t({TagKind::Obj});
                     break;
                 }
                 case GET_ITER: {
@@ -492,29 +541,29 @@ inline std::vector<LocalHome> infer_all_local_homes(
                         elem.exact_tp = reinterpret_cast<PyTypeObject*>(sq.sample_inst);
                         elem.proven_schema = true;
                     }
-                    loop_iter_tags.push_back(elem);
-                    st.push_back(elem); st.push_back({TagKind::NullPad});
+                    (void)loop_iter_tags.push_back(elem);
+                    push_t(elem); push_t({TagKind::NullPad});
                     break;
                 }
                 case FOR_ITER:
-                    st.push_back(loop_iter_tags.empty() ? Tag{TagKind::Obj} : loop_iter_tags.back());
+                    push_t(loop_iter_tags.empty() ? Tag{TagKind::Obj} : loop_iter_tags.back());
                     break;
                 case BINARY_SLICE: {
                     (void)pop_t(); (void)pop_t();
                     Tag ct = pop_t();
-                    if (ct.k == TagKind::IntListSeq || ct.k == TagKind::FltListSeq) st.push_back(ct);
+                    if (ct.k == TagKind::IntListSeq || ct.k == TagKind::FltListSeq) push_t(ct);
                     else if (ct.exact_tp == &PyList_Type) {
                         Tag lt{TagKind::Obj}; lt.exact_tp = &PyList_Type; lt.evt = ct.evt;
                         lt.proven_schema = ct.proven_schema; lt.sample_inst = ct.sample_inst;
-                        st.push_back(lt);
-                    } else st.push_back({TagKind::Obj});
+                        push_t(lt);
+                    } else push_t({TagKind::Obj});
                     break;
                 }
                 case UNPACK_SEQUENCE: {
                     Tag sq = pop_t();
-                    if (a == 2 && sq.k == TagKind::EnumFltSeq) { st.push_back({TagKind::Flt}); st.push_back({TagKind::Int}); }
-                    else if (a == 2 && sq.k == TagKind::EnumIntSeq) { st.push_back({TagKind::Int}); st.push_back({TagKind::Int}); }
-                    else { for (int i = 0; i < a; ++i) st.push_back({TagKind::Obj}); }
+                    if (a == 2 && sq.k == TagKind::EnumFltSeq) { push_t({TagKind::Flt}); push_t({TagKind::Int}); }
+                    else if (a == 2 && sq.k == TagKind::EnumIntSeq) { push_t({TagKind::Int}); push_t({TagKind::Int}); }
+                    else { for (int i = 0; i < a; ++i) push_t({TagKind::Obj}); }
                     break;
                 }
                 case BINARY_OP: {
@@ -523,53 +572,53 @@ inline std::vector<LocalHome> infer_all_local_homes(
                     const uint8_t rop = ins.raw_op;
                     if (a == 26) {
                         if (lt.k == TagKind::Tensor) {
-                            if (lt.r_rem > 1) st.push_back({TagKind::Tensor, lt.tid, uint8_t(lt.r_rem - 1), uint8_t(lt.ax + 1), lt.evt});
-                            else st.push_back({lt.evt == ValType::Float64 ? TagKind::Flt : (lt.evt == ValType::Bool ? TagKind::Bool : TagKind::Int)});
+                            if (lt.r_rem > 1) push_t({TagKind::Tensor, lt.tid, uint8_t(lt.r_rem - 1), uint8_t(lt.ax + 1), lt.evt});
+                            else push_t({lt.evt == ValType::Float64 ? TagKind::Flt : (lt.evt == ValType::Bool ? TagKind::Bool : TagKind::Int)});
                         } else if (lt.k == TagKind::FltListSeq || lt.k == TagKind::SingleFltList) {
-                            st.push_back({TagKind::Flt});
+                            push_t({TagKind::Flt});
                         } else if (lt.k == TagKind::IntListSeq || lt.k == TagKind::SingleIntList) {
-                            st.push_back({TagKind::Int});
+                            push_t({TagKind::Int});
                         } else if (lt.evt == ValType::Bool) {
-                            st.push_back({TagKind::Bool});
+                            push_t({TagKind::Bool});
                         } else if (lt.exact_tp == &PyList_Type && lt.proven_schema && lt.sample_inst &&
                                    (rt.k == TagKind::Int || rt.k == TagKind::Bool)) {
                             Tag et{TagKind::Obj};
                             et.exact_tp = reinterpret_cast<PyTypeObject*>(lt.sample_inst);
                             et.proven_schema = true;
-                            st.push_back(et);
+                            push_t(et);
                         } else {
-                            st.push_back({TagKind::Obj});
+                            push_t({TagKind::Obj});
                         }
                     } else if (bop == 5 && (rt.k == TagKind::Int || rt.k == TagKind::Bool) &&
                                (lt.k == TagKind::SingleIntList || lt.k == TagKind::SingleFltList || lt.k == TagKind::SingleBoolList || lt.k == TagKind::SingleObjList)) {
-                        if (lt.k == TagKind::SingleIntList) st.push_back({TagKind::IntListSeq, -1, 0, 0, ValType::Int64, &PyList_Type});
-                        else if (lt.k == TagKind::SingleFltList) st.push_back({TagKind::FltListSeq, -1, 0, 0, ValType::Float64, &PyList_Type});
+                        if (lt.k == TagKind::SingleIntList) push_t({TagKind::IntListSeq, -1, 0, 0, ValType::Int64, &PyList_Type});
+                        else if (lt.k == TagKind::SingleFltList) push_t({TagKind::FltListSeq, -1, 0, 0, ValType::Float64, &PyList_Type});
                         else {
                             Tag lst_t{TagKind::Obj}; lst_t.exact_tp = &PyList_Type;
                             if (lt.k == TagKind::SingleBoolList) lst_t.evt = ValType::Bool;
-                            st.push_back(lst_t);
+                            push_t(lst_t);
                         }
                     } else if (rop == BINARY_OP_ADD_FLOAT || rop == BINARY_OP_SUBTRACT_FLOAT || rop == BINARY_OP_MULTIPLY_FLOAT) {
-                        st.push_back({TagKind::Flt});
+                        push_t({TagKind::Flt});
                     } else if ((lt.k == TagKind::Int || lt.k == TagKind::Bool) && (rt.k == TagKind::Int || rt.k == TagKind::Bool)) {
-                        if (bop == 11) st.push_back({TagKind::Flt});
+                        if (bop == 11) push_t({TagKind::Flt});
                         else if (bop == 0 || bop == 1 || bop == 2 || bop == 3 || bop == 5 || bop == 6 || bop == 7 || bop == 9 || bop == 10 || bop == 12)
-                            st.push_back({(lt.k == TagKind::Bool && rt.k == TagKind::Bool && (bop == 1 || bop == 7 || bop == 12)) ? TagKind::Bool : TagKind::Int});
-                        else st.push_back({TagKind::Obj});
+                            push_t({(lt.k == TagKind::Bool && rt.k == TagKind::Bool && (bop == 1 || bop == 7 || bop == 12)) ? TagKind::Bool : TagKind::Int});
+                        else push_t({TagKind::Obj});
                     } else if ((lt.k == TagKind::Flt || lt.k == TagKind::Int || lt.k == TagKind::Bool) &&
                                (rt.k == TagKind::Flt || rt.k == TagKind::Int || rt.k == TagKind::Bool) &&
                                (bop == 0 || bop == 2 || bop == 5 || bop == 8 || bop == 10 || bop == 11)) {
-                        st.push_back({TagKind::Flt});
+                        push_t({TagKind::Flt});
                     } else {
-                        st.push_back({TagKind::Obj});
+                        push_t({TagKind::Obj});
                     }
                     break;
                 }
-                case COMPARE_OP: (void)pop_t(); (void)pop_t(); st.push_back({(a & 16) ? TagKind::Bool : TagKind::Obj}); break;
-                case IS_OP: case CONTAINS_OP: (void)pop_t(); (void)pop_t(); st.push_back({TagKind::Bool}); break;
-                case UNARY_NOT: case TO_BOOL: (void)pop_t(); st.push_back({TagKind::Bool}); break;
-                case UNARY_NEGATIVE: { Tag x = pop_t(); st.push_back({(x.k == TagKind::Int || x.k == TagKind::Flt) ? x.k : TagKind::Obj}); break; }
-                case UNARY_INVERT: { Tag x = pop_t(); st.push_back({(x.k == TagKind::Int || x.k == TagKind::Bool) ? TagKind::Int : TagKind::Obj}); break; }
+                case COMPARE_OP: (void)pop_t(); (void)pop_t(); push_t({(a & 16) ? TagKind::Bool : TagKind::Obj}); break;
+                case IS_OP: case CONTAINS_OP: (void)pop_t(); (void)pop_t(); push_t({TagKind::Bool}); break;
+                case UNARY_NOT: case TO_BOOL: (void)pop_t(); push_t({TagKind::Bool}); break;
+                case UNARY_NEGATIVE: { Tag x = pop_t(); push_t({(x.k == TagKind::Int || x.k == TagKind::Flt) ? x.k : TagKind::Obj}); break; }
+                case UNARY_INVERT: { Tag x = pop_t(); push_t({(x.k == TagKind::Int || x.k == TagKind::Bool) ? TagKind::Int : TagKind::Obj}); break; }
                 case POP_JUMP_IF_FALSE: case POP_JUMP_IF_TRUE: case POP_JUMP_IF_NONE: case POP_JUMP_IF_NOT_NONE:
                     (void)pop_t(); break;
                 case RETURN_VALUE: case RAISE_VARARGS:

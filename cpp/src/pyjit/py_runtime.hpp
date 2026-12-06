@@ -52,6 +52,7 @@ inline void arena_leave(uint64_t mark) noexcept {
 #include <cstddef>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <algorithm>
 #include <vector>
 
@@ -60,10 +61,24 @@ namespace v16::pyjit::rt {
 // Layout invariants live in single-authority `pyjit/abi_layout.hpp` (GIL 3.15 + 3.15t).
 inline constexpr int32_t kTpVersionOff = abi::PYTYPE_VERSION_TAG_OFF;
 
+// Zero-copy UTF-8 view into a CPython `str` (ideal for interned `co_names` keys).
+inline std::string_view py_unicode_sv(PyObject* o) noexcept {
+    if (!o || !PyUnicode_Check(o)) return {};
+    Py_ssize_t sz = 0;
+    const char* p = PyUnicode_AsUTF8AndSize(o, &sz);
+    if (!p || sz < 0) {
+        PyErr_Clear();
+        return {};
+    }
+    return std::string_view(p, static_cast<size_t>(sz));
+}
+
 // Single-authority CPython 3.15+ wordcode decoder (`EXTENDED_ARG` + PEP 659 caches).
 // `pc` is the logical start offset (including any `EXTENDED_ARG` prefix, matching all
 // CPython jump targets); `cache_ptr` points immediately after the real opcode word;
 // `npc` is the offset after inline cache words (base for relative jump offsets).
+// When `NeedLine == false`, line-table decoding is skipped completely; when
+// `NeedLine == true`, an O(N) monotonic `PyCodeAddressRange` cursor is used.
 struct DecodedBc {
     Py_ssize_t pc = 0;
     Py_ssize_t npc = 0;
@@ -74,11 +89,17 @@ struct DecodedBc {
     uint32_t py_line = 0;
 };
 
-template <typename Fn>
+template <bool NeedLine = false, typename Fn>
 inline bool for_each_bytecode(PyCodeObject* co, Fn&& cb) {
     if (!co) return false;
     const _Py_CODEUNIT* bc = _PyCode_CODE(co);
     const Py_ssize_t len = Py_SIZE(co);
+    PyCodeAddressRange lr{};
+    bool lr_valid = false;
+    if constexpr (NeedLine) {
+        _PyCode_InitAddressRange(co, &lr);
+        lr_valid = (_PyLineTable_NextAddressRange(&lr) != 0);
+    }
     Py_ssize_t prefix_pc = -1;
     uint32_t ext = 0;
     for (Py_ssize_t cur = 0; cur < len;) {
@@ -93,9 +114,18 @@ inline bool for_each_bytecode(PyCodeObject* co, Fn&& cb) {
         const Py_ssize_t logical_pc = (prefix_pc >= 0) ? prefix_pc : cur;
         const int full_arg = int(ext | uint32_t(bc[cur].op.arg));
         const Py_ssize_t next_pc = cur + 1 + _PyOpcode_Caches[bop];
-        const int rln = PyCode_Addr2Line(co, int(cur * 2));
-        DecodedBc ins{logical_pc, next_pc, rop, bop, full_arg, bc + cur + 1,
-                      uint32_t(rln > 0 ? rln : co->co_firstlineno)};
+        uint32_t py_line = 0;
+        if constexpr (NeedLine) {
+            const int byte_off = int(cur * 2);
+            while (lr_valid && lr.ar_end <= byte_off) {
+                lr_valid = (_PyLineTable_NextAddressRange(&lr) != 0);
+            }
+            const int rln = (lr_valid && lr.ar_start <= byte_off && lr.ar_line > 0)
+                                ? lr.ar_line
+                                : co->co_firstlineno;
+            py_line = uint32_t(rln > 0 ? rln : 0);
+        }
+        DecodedBc ins{logical_pc, next_pc, rop, bop, full_arg, bc + cur + 1, py_line};
         prefix_pc = -1;
         ext = 0;
         if (!cb(ins)) return false;
@@ -277,22 +307,38 @@ inline const void* get_array_double_descr() noexcept {
 }
 
 // PEP 649 / 749 Lazy Annotation Reader (`annotationlib.Format.FORWARDREF = 3`)
+// Lock-free atomic publication avoids holding any C++ lock across Python import/STW.
 inline PyObject* get_annotations_forwardref(PyObject* obj) noexcept {
-    static PyObject* get_ann_fn = nullptr;
-    static PyObject* fmt_fwd = nullptr;
-    if (!get_ann_fn) {
+    static std::atomic<PyObject*> s_get_ann_fn{nullptr};
+    static std::atomic<PyObject*> s_fmt_fwd{nullptr};
+    static std::atomic<PyObject*> s_kwn_format{nullptr};
+    PyObject* get_ann_fn = s_get_ann_fn.load(std::memory_order_acquire);
+    PyObject* fmt_fwd = s_fmt_fwd.load(std::memory_order_acquire);
+    PyObject* kwn_format = s_kwn_format.load(std::memory_order_acquire);
+    if (!get_ann_fn || !fmt_fwd || !kwn_format) {
         if (PyObject* mod = PyImport_ImportModule("annotationlib")) {
-            get_ann_fn = PyObject_GetAttrString(mod, "get_annotations");
-            fmt_fwd = PyLong_FromLong(3); // Format.FORWARDREF
+            PyObject* fn = PyObject_GetAttrString(mod, "get_annotations");
+            PyObject* fmt = PyLong_FromLong(3); // Format.FORWARDREF
+            PyObject* kwn = Py_BuildValue("(s)", "format");
             Py_DECREF(mod);
+            auto publish = [](std::atomic<PyObject*>& slot, PyObject* val) noexcept -> PyObject* {
+                if (!val) return slot.load(std::memory_order_acquire);
+                PyObject* exp = nullptr;
+                if (slot.compare_exchange_strong(exp, val, std::memory_order_release, std::memory_order_acquire)) {
+                    return val;
+                }
+                Py_DECREF(val);
+                return exp;
+            };
+            get_ann_fn = publish(s_get_ann_fn, fn);
+            fmt_fwd = publish(s_fmt_fwd, fmt);
+            kwn_format = publish(s_kwn_format, kwn);
         }
         PyErr_Clear();
     }
-    if (!get_ann_fn || !fmt_fwd) return nullptr;
+    if (!get_ann_fn || !fmt_fwd || !kwn_format) return nullptr;
     PyObject* args[2] = {obj, fmt_fwd};
-    PyObject* kwn = Py_BuildValue("(s)", "format");
-    PyObject* res = PyObject_Vectorcall(get_ann_fn, args, 1, kwn);
-    Py_XDECREF(kwn);
+    PyObject* res = PyObject_Vectorcall(get_ann_fn, args, 1, kwn_format);
     if (!res) { PyErr_Clear(); return nullptr; }
     if (!PyDict_Check(res)) { Py_DECREF(res); return nullptr; }
     return res;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #pragma once
 
 // ============================================================================
@@ -15,15 +16,17 @@
 //     bitcast `double` scalar respectively).
 //   - Callers pass `end_bytes = (n & ~(witness.step_f64() - 1)) * sizeof(double)`
 //     and execute their scalar loop for the remaining tail elements.
-//   - Returns non-empty `CompiledArtifact::error` if `!witness.can_splice_f64()`
-//     or if `body` contains an invalid `(op, dst, lhs, rhs)` tuple.
+//   - Returned `CompiledArtifact::raw_buffer` is arena-backed by `arena`.
+//   - Returns non-empty `CompiledArtifact::error` if `!witness.can_splice_f64()`,
+//     `arena.oom()`, or if `body` contains an invalid `(op, dst, lhs, rhs)` tuple.
 // ============================================================================
-
-#include "substrate/executable_pool.hpp"
-#include "substrate/simd_witness.hpp"
 
 #include <cstdint>
 #include <span>
+
+#include "substrate/compile_arena.hpp"
+#include "substrate/executable_pool.hpp"
+#include "substrate/simd_witness.hpp"
 
 namespace v16::substrate {
 
@@ -55,14 +58,20 @@ struct VecStep {
 using VecLoopFn = void (*)(intptr_t end_bytes, const uint64_t* tape_base) noexcept;
 using VecReduceF64Fn = double (*)(intptr_t end_bytes, const uint64_t* tape_base, double init_acc) noexcept;
 
-CompiledArtifact splice_vec_loop(std::span<const VecStep> body, const HostSimdWitness& witness = host_simd_witness());
-CompiledArtifact splice_vec_reduce_f64(std::span<const VecStep> body, const HostSimdWitness& witness = host_simd_witness());
+[[nodiscard]] CompiledArtifact splice_vec_loop(
+    CompileArena& arena, std::span<const VecStep> body,
+    const HostSimdWitness& witness = host_simd_witness()) noexcept;
+[[nodiscard]] CompiledArtifact splice_vec_reduce_f64(
+    CompileArena& arena, std::span<const VecStep> body,
+    const HostSimdWitness& witness = host_simd_witness()) noexcept;
 
-inline CompiledArtifact splice_vec_loop(std::span<const VecStep> body, TargetArch arch) {
-    return splice_vec_loop(body, witness_for_arch(arch));
+[[nodiscard]] inline CompiledArtifact splice_vec_loop(
+    CompileArena& arena, std::span<const VecStep> body, TargetArch arch) noexcept {
+    return splice_vec_loop(arena, body, witness_for_arch(arch));
 }
-inline CompiledArtifact splice_vec_reduce_f64(std::span<const VecStep> body, TargetArch arch) {
-    return splice_vec_reduce_f64(body, witness_for_arch(arch));
+[[nodiscard]] inline CompiledArtifact splice_vec_reduce_f64(
+    CompileArena& arena, std::span<const VecStep> body, TargetArch arch) noexcept {
+    return splice_vec_reduce_f64(arena, body, witness_for_arch(arch));
 }
 
 } // namespace v16::substrate

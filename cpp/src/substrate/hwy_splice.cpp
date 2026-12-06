@@ -1,7 +1,9 @@
+// SPDX-License-Identifier: MIT
 #include "substrate/hwy_splice.hpp"
-#include "substrate/hwy_stencils_gen.hpp"
 
 #include <cstring>
+
+#include "substrate/hwy_stencils_gen.hpp"
 
 namespace v16::substrate {
 namespace {
@@ -136,19 +138,24 @@ bool resolve_stencil(const VecStep& s, StencilId& out) noexcept {
     return false;
 }
 
-inline void emit_u32(std::vector<uint8_t>& buf, uint32_t w) {
+inline void emit_u32(ArenaVec<uint8_t>& buf, uint32_t w) noexcept {
     uint8_t b[4];
     std::memcpy(b, &w, 4);
-    buf.insert(buf.end(), b, b + 4);
+    (void)buf.append(b, 4);
 }
 
-inline void emit_bytes(std::vector<uint8_t>& buf, const uint8_t* p, size_t n) {
-    buf.insert(buf.end(), p, p + n);
+inline void emit_bytes(ArenaVec<uint8_t>& buf, const uint8_t* p, size_t n) noexcept {
+    (void)buf.append(p, n);
 }
 
-CompiledArtifact splice_impl(std::span<const VecStep> body, const HostSimdWitness& witness, bool is_reduce) {
+CompiledArtifact splice_impl(CompileArena& arena, std::span<const VecStep> body,
+                             const HostSimdWitness& witness, bool is_reduce) noexcept {
     CompiledArtifact art;
     art.arch = witness.arch;
+    if (arena.oom()) {
+        art.error = "COMPILE_ARENA_OOM";
+        return art;
+    }
     if (!witness.can_splice_f64()) {
         art.error = "WITNESS_SCALAR_ONLY";
         return art;
@@ -159,8 +166,11 @@ CompiledArtifact splice_impl(std::span<const VecStep> body, const HostSimdWitnes
     }
 
     const StencilSpan* tbl = witness.select_stencils();
-    std::vector<StencilSpan> spans;
-    spans.reserve(body.size());
+    ArenaVec<StencilSpan> spans(arena);
+    if (!spans.reserve(body.size())) {
+        art.error = "COMPILE_ARENA_OOM";
+        return art;
+    }
     for (const auto& step : body) {
         if (step.op == VecOp::MovF64 && step.dst == step.lhs) continue;
         StencilId sid{};
@@ -168,12 +178,18 @@ CompiledArtifact splice_impl(std::span<const VecStep> body, const HostSimdWitnes
             art.error = "UNSUPPORTED_VEC_STEP";
             return art;
         }
-        spans.push_back(tbl[static_cast<uint16_t>(sid)]);
+        if (!spans.push_back(tbl[static_cast<uint16_t>(sid)])) {
+            art.error = "COMPILE_ARENA_OOM";
+            return art;
+        }
     }
 
     const size_t passes = witness.step_f64() / 4; // 1 for 4-lane, 2 for 8-lane (64B cache line), 4 for 16-lane
-    auto& code = art.raw_buffer;
-    code.reserve(128 + spans.size() * passes * 12);
+    ArenaVec<uint8_t> code(arena);
+    if (!code.reserve(128 + spans.size() * passes * 12)) {
+        art.error = "COMPILE_ARENA_OOM";
+        return art;
+    }
 
     if (witness.arch == TargetArch::ARM64) {
         emit_u32(code, 0xF100001Fu); // cmp x0, #0
@@ -203,10 +219,15 @@ CompiledArtifact splice_impl(std::span<const VecStep> body, const HostSimdWitnes
             emit_u32(code, 0x7E70D800u); // faddp d0, v0.2d
         }
         const size_t exit_pos = code.size();
+        emit_u32(code, 0xD65F03C0u); // ret
+        if (arena.oom() || br_exit_off + 4u > code.size()) {
+            art.error = "COMPILE_ARENA_OOM";
+            return art;
+        }
         const int32_t exit_words = static_cast<int32_t>(intptr_t(exit_pos) - intptr_t(br_exit_off)) / 4;
         uint32_t patched_ble = 0x5400000Du | ((static_cast<uint32_t>(exit_words) & 0x7FFFFu) << 5);
         std::memcpy(code.data() + br_exit_off, &patched_ble, 4);
-        emit_u32(code, 0xD65F03C0u); // ret
+        art.raw_buffer = code.span();
         return art;
     }
 
@@ -259,9 +280,14 @@ CompiledArtifact splice_impl(std::span<const VecStep> body, const HostSimdWitnes
         }
 
         const size_t exit_pos = code.size();
+        (void)code.push_back(0xC3); // ret
+        if (arena.oom() || jle_disp_off + 4u > code.size()) {
+            art.error = "COMPILE_ARENA_OOM";
+            return art;
+        }
         const int32_t fwd_disp = static_cast<int32_t>(intptr_t(exit_pos) - intptr_t(jle_disp_off + 4));
         std::memcpy(code.data() + jle_disp_off, &fwd_disp, 4);
-        code.push_back(0xC3); // ret
+        art.raw_buffer = code.span();
         return art;
     }
 
@@ -271,12 +297,14 @@ CompiledArtifact splice_impl(std::span<const VecStep> body, const HostSimdWitnes
 
 } // namespace
 
-CompiledArtifact splice_vec_loop(std::span<const VecStep> body, const HostSimdWitness& witness) {
-    return splice_impl(body, witness, false);
+CompiledArtifact splice_vec_loop(CompileArena& arena, std::span<const VecStep> body,
+                                 const HostSimdWitness& witness) noexcept {
+    return splice_impl(arena, body, witness, false);
 }
 
-CompiledArtifact splice_vec_reduce_f64(std::span<const VecStep> body, const HostSimdWitness& witness) {
-    return splice_impl(body, witness, true);
+CompiledArtifact splice_vec_reduce_f64(CompileArena& arena, std::span<const VecStep> body,
+                                       const HostSimdWitness& witness) noexcept {
+    return splice_impl(arena, body, witness, true);
 }
 
 } // namespace v16::substrate

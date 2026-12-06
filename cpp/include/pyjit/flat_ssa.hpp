@@ -15,6 +15,7 @@
 #include "substrate/executable_pool.hpp"
 #include "substrate/mach_ir.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -32,6 +33,19 @@ enum class HintKind : uint8_t {
 struct ParamHint {
     HintKind kind = HintKind::None;
     PyTypeObject* cls = nullptr;
+};
+
+struct ParamHints {
+    static constexpr size_t kMax = 16;
+    std::array<ParamHint, kMax> items{};
+    size_t count = 0;
+
+    [[nodiscard]] size_t size() const noexcept { return count; }
+    [[nodiscard]] bool empty() const noexcept { return count == 0; }
+    [[nodiscard]] ParamHint& operator[](size_t i) noexcept { return items[i]; }
+    [[nodiscard]] const ParamHint& operator[](size_t i) const noexcept { return items[i]; }
+    [[nodiscard]] const ParamHint* begin() const noexcept { return items.data(); }
+    [[nodiscard]] const ParamHint* end() const noexcept { return items.data() + count; }
 };
 
 enum class SsaOp : uint8_t {
@@ -118,11 +132,34 @@ struct alignas(64) HotUnitState {
 static_assert(offsetof(HotUnitState, valid_flag) == 0, "HotUnitState::valid_flag must be at +0");
 static_assert(offsetof(HotUnitState, fast_calls_gil) == 8, "HotUnitState::fast_calls_gil must be at +8");
 
+struct InspectPayload {
+    std::vector<FlatSsaInst> ssa_insts;
+    std::vector<std::string> ssa_dump;
+    std::vector<v16::substrate::InspectConstEntry> const_pool;
+    std::vector<v16::substrate::VRegAllocationInfo> reg_alloc;
+    std::vector<v16::substrate::AsmLineRecord> disasm;
+    std::vector<v16::substrate::MissedOptRecord> missed_opts;
+
+    void clear() noexcept {
+        ssa_insts.clear();
+        ssa_dump.clear();
+        const_pool.clear();
+        reg_alloc.clear();
+        disasm.clear();
+        missed_opts.clear();
+    }
+};
+
 struct CompiledPyUnit {
     HotUnitState hot{};
     uint32_t code_id = 0;
     std::string qualname;
     int expected_nargs = 0;
+    v16::substrate::TargetArch target_arch = v16::substrate::host_arch();
+    size_t native_code_bytes = 0;
+    size_t vectorcall_code_bytes = 0;
+    bool compile_ok = false;
+    bool has_inner_exec = false;
     bool used_type_hints = false;
     bool has_loop = false;
     bool is_explicit_jit = false;
@@ -132,23 +169,21 @@ struct CompiledPyUnit {
     PyObject* compiled_globals = nullptr;
     void* self_native_fn = nullptr;
     vectorcallfunc vectorcall_entry = nullptr;
+    std::string error;
 
-    std::vector<ValType> param_types;
-    std::vector<FlatSsaInst> ssa_insts;
-    std::vector<std::string> ssa_dump;
-    std::vector<v16::substrate::ConstPoolEntry> const_pool;
+    std::array<ValType, 16> param_types{};
     std::vector<v16::substrate::LoweredIntrinsicRecord> intrinsics;
-    std::vector<v16::substrate::MissedOptRecord> missed_opts;
 
-    v16::substrate::CompiledArtifact artifact;
-    v16::substrate::ExecutableCode inner_exec;
+    // Single co-located W^X bundle: [VectorcallEntry (0), FastEntry/OuterGuard (1)(, InnerUnboxed (2))]
     v16::substrate::ExecutableCode exec_handle;
-    v16::substrate::ExecutableCode vectorcall_exec;
     std::vector<v16::substrate::ExecutableCode> vec_kernels;
     std::vector<std::unique_ptr<AttrPicSite>> attr_pics;
     std::vector<std::unique_ptr<MethPicSite>> meth_pics;
     std::vector<PyObject*> owned_py_refs;
     std::vector<PyObject*> watched_dicts;
+
+    // Null in Production; populated ONLY when inspect/dry_run diagnostics are requested.
+    std::unique_ptr<InspectPayload> inspect_data;
 
     bool is_valid() const noexcept { return hot.valid_flag.load(std::memory_order_acquire) != 0; }
     uint64_t total_native_calls() const noexcept {
@@ -158,10 +193,49 @@ struct CompiledPyUnit {
         return hot.bailout_calls.load(std::memory_order_relaxed);
     }
 
-    ~CompiledPyUnit() { if (Py_IsInitialized() && !Py_IsFinalizing()) { for (PyObject* o : owned_py_refs) Py_XDECREF(o); } }
+    void clear_py_refs() noexcept {
+        if (Py_IsInitialized() && !Py_IsFinalizing()) {
+            for (PyObject* o : owned_py_refs) Py_XDECREF(o);
+        }
+        owned_py_refs.clear();
+    }
+
+    void reset_for_retry() noexcept {
+        native_code_bytes = 0;
+        vectorcall_code_bytes = 0;
+        compile_ok = false;
+        has_inner_exec = false;
+        used_type_hints = false;
+        fast_ops = 0;
+        generic_fallback_ops = 0;
+        self_native_fn = nullptr;
+        vectorcall_entry = nullptr;
+        error.clear();
+        param_types.fill(ValType::PyObj);
+        intrinsics.clear();
+        exec_handle.release();
+        vec_kernels.clear();
+        attr_pics.clear();
+        meth_pics.clear();
+        clear_py_refs();
+        watched_dicts.clear();
+        if (inspect_data) inspect_data->clear();
+    }
+
+    void copy_inspect_const_pool(const v16::substrate::MachProgram& mp) {
+        if (!inspect_data) return;
+        inspect_data->const_pool.clear();
+        inspect_data->const_pool.reserve(mp.const_pool.size());
+        for (size_t i = 0; i < mp.const_pool.size(); ++i) {
+            const auto& c = mp.const_pool[i];
+            inspect_data->const_pool.push_back({c.raw_bits, c.sym_label ? std::string(c.sym_label) : std::string()});
+        }
+    }
+
+    ~CompiledPyUnit() { clear_py_refs(); }
 };
 
-std::vector<ParamHint> extract_param_hints(PyFunctionObject* fn, PyCodeObject* co) noexcept;
+ParamHints extract_param_hints(PyFunctionObject* fn, PyCodeObject* co) noexcept;
 bool can_jit_bytecode(PyCodeObject* co, bool& out_has_loop, bool explicit_jit = false) noexcept;
 bool verify_cpython_ic_contract(std::string& out_detail) noexcept;
 bool is_profitable_native_unit(const CompiledPyUnit& u) noexcept;

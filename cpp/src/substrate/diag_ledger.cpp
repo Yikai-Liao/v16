@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #include "substrate/diag_ledger.hpp"
 
 #include <algorithm>
@@ -57,12 +58,15 @@ std::vector<BailoutEventSummary> get_top_bailouts(size_t max_entries) {
 void reset_bailouts() noexcept { std::lock_guard<std::mutex> lk(g_mu); g_buckets.clear(); }
 
 std::string format_inspect_jsonl(
-    std::string_view qualname, const CompiledArtifact& art,
-    const std::vector<ConstPoolEntry>& cp, const std::vector<std::string>& ssa,
-    const std::vector<LoweredIntrinsicRecord>& intr, const std::vector<MissedOptRecord>& miss) {
+    std::string_view qualname, TargetArch arch, size_t code_bytes,
+    std::span<const InspectConstEntry> cp,
+    std::span<const std::string> ssa,
+    std::span<const AsmLineRecord> disasm,
+    std::span<const LoweredIntrinsicRecord> intr,
+    std::span<const MissedOptRecord> miss) {
     std::ostringstream oss;
-    oss << "{\"qualname\":\"" << esc(qualname) << "\",\"target\":\"" << arch_name(art.arch)
-        << "\",\"code_bytes\":" << art.code_size() << ",\"const_pool\":[";
+    oss << "{\"qualname\":\"" << esc(qualname) << "\",\"target\":\"" << arch_name(arch)
+        << "\",\"code_bytes\":" << code_bytes << ",\"const_pool\":[";
     for (size_t i = 0; i < cp.size(); ++i) oss << (i ? "," : "") << "\"@const[" << i << "]:" << esc(cp[i].sym_label) << "\"";
     oss << "],\"lowered_intrinsics\":[";
     for (size_t i = 0; i < intr.size(); ++i)
@@ -73,8 +77,8 @@ std::string format_inspect_jsonl(
     oss << "],\"flat_ssa\":[";
     for (size_t i = 0; i < ssa.size(); ++i) oss << (i ? "," : "") << "\"" << esc(ssa[i]) << "\"";
     oss << "],\"ir_asm_map\":[";
-    for (size_t i = 0; i < art.disasm.size(); ++i) {
-        const auto& d = art.disasm[i];
+    for (size_t i = 0; i < disasm.size(); ++i) {
+        const auto& d = disasm[i];
         oss << (i ? "," : "") << "{\"offset\":" << d.code_offset << ",\"ssa_id\":" << d.ssa_id << ",\"py_line\":" << d.py_line << ",\"bytes\":\"" << esc(d.hex_bytes) << "\",\"asm\":\"" << esc(d.mnemonic) << "\"}";
     }
     oss << "]}";
