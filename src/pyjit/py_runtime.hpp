@@ -443,6 +443,10 @@ inline PyObject* v16_rt_ref_keep(PyObject* o) noexcept { return v16::pyjit::rt::
 inline int64_t   v16_rt_ref_leave(uint64_t m) noexcept { v16::pyjit::rt::tls_refs().leave(m); return 0; }
 inline int64_t   v16_rt_rec_enter() noexcept { int64_t& d = v16::pyjit::rt::tls_rec_depth(); if (d >= 900) return 0; ++d; return 1; }
 inline int64_t   v16_rt_rec_leave() noexcept { --v16::pyjit::rt::tls_rec_depth(); return 0; }
+inline int64_t   v16_rt_raise_rec_error() noexcept {
+    PyErr_SetString(PyExc_RecursionError, "maximum recursion depth exceeded");
+    return 0;
+}
 
 inline int64_t v16_rt_store_pyslot(PyObject** slot, PyObject* val) noexcept {
     Py_XINCREF(val);

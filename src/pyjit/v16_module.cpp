@@ -362,7 +362,7 @@ extern "C" PyObject* jit_trampoline(PyObject* callable, PyObject* const* args, s
             PyFunction_SetVectorcall(fn, &warmup_trampoline); fn->func_version = 0;
             return ex->orig_vectorcall(callable, args, nargsf, kwnames);
         }
-        if (nb >= 16 && (nb >= 64 || nb * 4 >= u_keep->native_calls.load(std::memory_order_relaxed))) restore_vectorcall(fn, ex);
+        if (nb >= 16 && (nb >= 64 || nb * 4 >= u_keep->native_calls.load(std::memory_order_relaxed))) { retire_unit(ex); restore_vectorcall(fn, ex); }
         return ex->orig_vectorcall(callable, args, nargsf, kwnames);
     }
     return nullptr;
