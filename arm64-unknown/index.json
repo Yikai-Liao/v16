@@ -82,6 +82,13 @@
       }
     },
     {
+      "id": "simd_buffers/pianoroll_or_arrow@serial",
+      "operation": "simd_buffers",
+      "axes": {
+        "workload": "pianoroll_or_arrow"
+      }
+    },
+    {
       "id": "data_runtime/awfy_json_parser@serial",
       "operation": "data_runtime",
       "axes": {
@@ -96,12 +103,33 @@
       }
     },
     {
+      "id": "data_runtime/midi_smf_roundtrip@serial",
+      "operation": "data_runtime",
+      "axes": {
+        "workload": "midi_smf_roundtrip"
+      }
+    },
+    {
+      "id": "data_runtime/dict_event_group@serial",
+      "operation": "data_runtime",
+      "axes": {
+        "workload": "dict_event_group"
+      }
+    },
+    {
       "id": "jit_lifecycle/cold_compile_gate@serial",
       "operation": "jit_lifecycle",
       "axes": {
         "workload": "cold_compile_gate"
       }
+    },
+    {
+      "id": "interop/c_boundary_mix@serial",
+      "operation": "interop",
+      "axes": {
+        "workload": "c_boundary_mix"
+      }
     }
   ],
-  "updated_at": "2026-12-06T16:38:14.182Z"
+  "updated_at": "2026-12-06T18:11:24.099Z"
 }
