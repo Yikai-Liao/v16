@@ -17,8 +17,34 @@
 #define NEED_OPCODE_METADATA
 #include <internal/pycore_opcode_metadata.h>
 
-#include "substrate/bedrock_hooks.hpp"
+#include "substrate/parallel_exec.hpp"
 #include "substrate/simd_witness.hpp"
+
+#if defined(V16_HAS_DCT8)
+#include <dct8/lexical_arena.hpp>
+namespace dct8::detail {
+std::uint64_t lexical_enter() noexcept;
+void* lexical_alloc(std::size_t bytes, std::size_t align) noexcept;
+void lexical_leave(std::uint64_t mark) noexcept;
+} // namespace dct8::detail
+namespace v16::pyjit::rt::detail {
+template <typename Arena = dct8::lexical_arena>
+inline uint64_t arena_enter() noexcept {
+    if constexpr (requires { Arena::enter(); }) return Arena::enter();
+    else return dct8::detail::lexical_enter();
+}
+template <typename Arena = dct8::lexical_arena>
+inline void* arena_alloc(size_t bytes) noexcept {
+    if constexpr (requires { Arena::alloc(bytes); }) return Arena::alloc(bytes);
+    else return dct8::detail::lexical_alloc(bytes, 64u);
+}
+template <typename Arena = dct8::lexical_arena>
+inline void arena_leave(uint64_t mark) noexcept {
+    if constexpr (requires { Arena::leave(mark); }) Arena::leave(mark);
+    else dct8::detail::lexical_leave(mark);
+}
+} // namespace v16::pyjit::rt::detail
+#endif
 
 #include <atomic>
 #include <cmath>
@@ -1042,16 +1068,42 @@ inline int64_t v16_rt_py_to_i64(PyObject* o, int64_t* ok_out) noexcept {
     return 0;
 }
 
+inline uint64_t v16_rt_arena_enter() noexcept {
+#if defined(V16_HAS_DCT8)
+    return v16::pyjit::rt::detail::arena_enter();
+#else
+    return 0;
+#endif
+}
+
+inline void* v16_rt_arena_alloc(size_t bytes) noexcept {
+#if defined(V16_HAS_DCT8)
+    return v16::pyjit::rt::detail::arena_alloc(bytes);
+#else
+    return std::malloc(bytes ? bytes : 16u);
+#endif
+}
+
+inline void v16_rt_arena_leave(uint64_t mark) noexcept {
+#if defined(V16_HAS_DCT8)
+    v16::pyjit::rt::detail::arena_leave(mark);
+#else
+    (void)mark;
+#endif
+}
+
 inline double* v16_rt_unbox_num_list_f64(PyObject* lo, int64_t* out_len) noexcept {
     if (!PyList_CheckExact(lo)) return nullptr;
     auto* lst = reinterpret_cast<PyListObject*>(lo);
     const int64_t n = Py_SIZE(lst); *out_len = n;
-    auto* buf = static_cast<double*>(v16::substrate::v16_local_alloc(size_t(n ? n : 1) * 8u));
+    auto* buf = static_cast<double*>(v16_rt_arena_alloc(size_t(n ? n : 1) * 8u));
     if (!buf) return nullptr;
     // Fast Highway batch check & gather when all elements are exact PyFloat!
-    if (n > 0 && v16::substrate::host_simd_witness().select_reduction_kernels(size_t(n)).gather_pyfloat_f64(
+    if (n > 0 && v16::substrate::host_simd_witness().select_reduction_kernels(size_t(n)).gather_typed_f64(
                      reinterpret_cast<void* const*>(lst->ob_item),
-                     reinterpret_cast<uintptr_t>(&PyFloat_Type), buf, size_t(n))) {
+                     offsetof(PyObject, ob_type),
+                     reinterpret_cast<uintptr_t>(&PyFloat_Type),
+                     offsetof(PyFloatObject, ob_fval), buf, size_t(n))) {
         return buf;
     }
     for (int64_t i = 0; i < n; ++i) {
@@ -1070,7 +1122,7 @@ inline int64_t* v16_rt_unbox_list_i64(PyObject* lo, int64_t* out_len) noexcept {
     if (!PyList_CheckExact(lo)) return nullptr;
     auto* lst = reinterpret_cast<PyListObject*>(lo);
     const int64_t n = Py_SIZE(lst); *out_len = n;
-    auto* buf = static_cast<int64_t*>(v16::substrate::v16_local_alloc(size_t(n ? n : 1) * 8u));
+    auto* buf = static_cast<int64_t*>(v16_rt_arena_alloc(size_t(n ? n : 1) * 8u));
     if (!buf) return nullptr;
     for (int64_t i = 0; i < n; ++i) {
         PyObject* it = lst->ob_item[i];
@@ -1122,9 +1174,11 @@ inline const double* v16_rt_fetch_tile_f64(PyObject* obj, int64_t offset, int64_
         auto* lst = reinterpret_cast<PyListObject*>(obj);
         if (offset < 0 || offset + count > Py_SIZE(lst)) return nullptr;
         PyObject** items = lst->ob_item + offset;
-        if (count > 0 && v16::substrate::host_simd_witness().select_reduction_kernels(size_t(count)).gather_pyfloat_f64(
+        if (count > 0 && v16::substrate::host_simd_witness().select_reduction_kernels(size_t(count)).gather_typed_f64(
                              reinterpret_cast<void* const*>(items),
-                             reinterpret_cast<uintptr_t>(&PyFloat_Type), dst, size_t(count))) {
+                             offsetof(PyObject, ob_type),
+                             reinterpret_cast<uintptr_t>(&PyFloat_Type),
+                             offsetof(PyFloatObject, ob_fval), dst, size_t(count))) {
             return dst;
         }
         for (int64_t i = 0; i < count; ++i) {
@@ -1404,7 +1458,7 @@ inline int64_t v16_rt_unbox_arena_tensor(
             if (sp[i] == sp[i - 1]) return 0; // Self-aliased rows (`[[0]*N]*M`) -> bail cleanly!
     }
 
-    void* buf = v16::substrate::v16_local_alloc(size_t(std::max<int64_t>(total_elems, 1)) * 8);
+    void* buf = v16_rt_arena_alloc(size_t(std::max<int64_t>(total_elems, 1)) * 8);
     if (!buf) return 0;
 
     const auto& tk = v16::substrate::host_simd_witness().select_reduction_kernels(size_t(std::max<int64_t>(total_elems, 1)));
@@ -1416,7 +1470,10 @@ inline int64_t v16_rt_unbox_arena_tensor(
         for (int64_t r = 0; r < outer_cnt; ++r) {
             PyObject** items = leaves[r]->ob_item;
             double* row_dst = dst + r * leaf_len;
-            if (leaf_len > 0 && tk.gather_pyfloat_f64(reinterpret_cast<void* const*>(items), flt_tp, row_dst, size_t(leaf_len)))
+            if (leaf_len > 0 && tk.gather_typed_f64(
+                                    reinterpret_cast<void* const*>(items),
+                                    offsetof(PyObject, ob_type), flt_tp,
+                                    offsetof(PyFloatObject, ob_fval), row_dst, size_t(leaf_len)))
                 continue;
             for (int64_t c = 0; c < leaf_len; ++c) {
                 PyObject* el = items[c];
@@ -1554,7 +1611,7 @@ inline int64_t v16_rt_commit_arena_tensor(const ArenaTensorSlot* slot) noexcept 
 inline int64_t v16_rt_alloc_local_tensor_1d(ArenaTensorSlot* slot, int64_t len, int64_t init_bits, int64_t mode) noexcept {
     // mode: 1 = fill Float64 (init_bits bitcast double), 2 = fill Int64, 3 = fill Bool, 4 = range(len) Int64
     if (len < 0 || len > (1LL << 27)) return 0;
-    void* buf = v16::substrate::v16_local_alloc(size_t(std::max<int64_t>(len, 1)) * 8);
+    void* buf = v16_rt_arena_alloc(size_t(std::max<int64_t>(len, 1)) * 8);
     if (!buf) return 0;
     if (mode == 1) {
         double fv; std::memcpy(&fv, &init_bits, 8);

@@ -251,7 +251,8 @@ inline bool try_compile_unboxed_recursion(
                 sp -= 2;
                 cargs[size_t(a)] = v_err;
                 uint16_t rd = imp.new_vreg(is_f64);
-                MachInst mi{.op = is_f64 ? MachOp::CallSelfF64 : MachOp::CallSelfI64, .num_call_args = uint8_t(a + 1), .dst = rd, .call_args = cargs, .py_line = ln};
+                const uint16_t arg_off = imp.push_call_args(std::span<const uint16_t>{cargs.data(), size_t(a + 1)});
+                MachInst mi{.op = is_f64 ? MachOp::CallSelfF64 : MachOp::CallSelfI64, .num_call_args = uint8_t(a + 1), .dst = rd, .call_arg_off = arg_off, .py_line = ln};
                 imp.emit(mi);
                 uint16_t ev = imp.ld_i64(v_err, 0, ln);
                 imp.emit({.op = MachOp::BranchNonZero, .lhs = ev, .target_label = prop_err, .py_line = ln});
@@ -285,7 +286,7 @@ inline bool try_compile_unboxed_recursion(
     CompiledArtifact inner_art = compile_mach_program(imp, arch, true);
     if (!inner_art.ok()) return false;
     if (materialize_exec && arch == host_arch()) {
-        unit.inner_exec = materialize_executable(inner_art, unit.qualname + "::inner");
+        unit.inner_exec = materialize_single(inner_art, unit.qualname + "::inner");
         if (!unit.inner_exec.valid()) return false;
     }
 
@@ -309,9 +310,11 @@ inline bool try_compile_unboxed_recursion(
 
     void* inner_fn = unit.inner_exec.valid() ? unit.inner_exec.entry_as<void*>() : reinterpret_cast<void*>(0x1000);
     uint16_t res_v = omp.new_vreg(is_f64);
+    const uint16_t oarg_off = omp.push_call_args(std::span<const uint16_t>{call_a.data(), size_t(nargs + 1)});
     MachInst cmi{.op = is_f64 ? MachOp::CallConstPtrF64 : MachOp::CallConstPtrI64,
-                 .num_call_args = uint8_t(nargs + 1), .dst = res_v, .call_args = call_a,
-                 .const_idx = omp.add_const_u64(reinterpret_cast<uint64_t>(inner_fn), "inner_unboxed_self"), .py_line = fln};
+                 .num_call_args = uint8_t(nargs + 1), .dst = res_v,
+                 .const_idx = omp.add_const_u64(reinterpret_cast<uint64_t>(inner_fn), "inner_unboxed_self"),
+                 .call_arg_off = oarg_off, .py_line = fln};
     omp.emit(cmi);
     uint16_t err_v = omp.ld_i64(err_ptr, 0, fln);
     omp.emit({.op = MachOp::BranchNonZero, .lhs = err_v, .target_label = bail_inner, .py_line = fln});
@@ -339,7 +342,7 @@ inline bool try_compile_unboxed_recursion(
     unit.ssa_insts.push_back({.op = SsaOp::CallSelfUnboxed, .type = is_f64 ? ValType::Float64 : ValType::Int64, .dst = 0, .py_line = fln});
     unit.ssa_dump.push_back(std::string("#0 [L") + std::to_string(fln) + "] %0 = ssa.call_self_unboxed");
     if (materialize_exec && arch == host_arch())
-        unit.exec_handle = materialize_executable(outer_art, unit.qualname);
+        unit.exec_handle = materialize_single(outer_art, unit.qualname);
     return true;
 }
 

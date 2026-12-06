@@ -30,23 +30,46 @@ endfunction()
 find_package(Threads REQUIRED)
 
 # Mandatory Google Highway discovery (CMake package -> PkgConfig -> system prefix -> FetchContent)
-find_package(hwy CONFIG QUIET)
-if(TARGET hwy::hwy)
-    get_target_property(HWY_INCLUDE_DIR hwy::hwy INTERFACE_INCLUDE_DIRECTORIES)
+set(V16_HWY_TARGET "")
+set(_v16_skip_sys_hwy FALSE)
+if(APPLE AND CMAKE_OSX_ARCHITECTURES AND NOT CMAKE_OSX_ARCHITECTURES STREQUAL CMAKE_HOST_SYSTEM_PROCESSOR)
+    set(_v16_skip_sys_hwy TRUE)
 endif()
-if(NOT HWY_INCLUDE_DIR)
-    find_package(PkgConfig QUIET)
-    if(PkgConfig_FOUND)
-        pkg_check_modules(PC_HWY QUIET libhwy)
-        if(PC_HWY_INCLUDE_DIRS)
-            list(GET PC_HWY_INCLUDE_DIRS 0 HWY_INCLUDE_DIR)
+if(NOT _v16_skip_sys_hwy)
+    find_package(hwy CONFIG QUIET)
+    if(TARGET hwy::hwy)
+        set(V16_HWY_TARGET hwy::hwy)
+        get_target_property(_v16_hwy_inc hwy::hwy INTERFACE_INCLUDE_DIRECTORIES)
+        if(_v16_hwy_inc)
+            list(GET _v16_hwy_inc 0 HWY_INCLUDE_DIR)
+        endif()
+    endif()
+    if(NOT V16_HWY_TARGET)
+        find_package(PkgConfig QUIET)
+        if(PkgConfig_FOUND)
+            pkg_check_modules(PC_HWY QUIET IMPORTED_TARGET libhwy)
+            if(TARGET PkgConfig::PC_HWY)
+                set(V16_HWY_TARGET PkgConfig::PC_HWY)
+                if(PC_HWY_INCLUDE_DIRS)
+                    list(GET PC_HWY_INCLUDE_DIRS 0 HWY_INCLUDE_DIR)
+                endif()
+            endif()
+        endif()
+    endif()
+    if(NOT V16_HWY_TARGET)
+        find_path(HWY_INCLUDE_DIR NAMES hwy/highway.h)
+        find_library(HWY_LIBRARY NAMES hwy)
+        if(HWY_INCLUDE_DIR AND HWY_LIBRARY)
+            add_library(v16_hwy_sys UNKNOWN IMPORTED)
+            set_target_properties(v16_hwy_sys PROPERTIES
+                IMPORTED_LOCATION "${HWY_LIBRARY}"
+                INTERFACE_INCLUDE_DIRECTORIES "${HWY_INCLUDE_DIR}"
+            )
+            set(V16_HWY_TARGET v16_hwy_sys)
         endif()
     endif()
 endif()
-if(NOT HWY_INCLUDE_DIR)
-    find_path(HWY_INCLUDE_DIR NAMES hwy/highway.h)
-endif()
-if(NOT HWY_INCLUDE_DIR)
+if(NOT V16_HWY_TARGET)
     include(FetchContent)
     set(HWY_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
     set(HWY_ENABLE_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -57,11 +80,18 @@ if(NOT HWY_INCLUDE_DIR)
         GIT_TAG        1.2.0
         GIT_SHALLOW    TRUE
     )
-    FetchContent_Populate(highway)
+    FetchContent_MakeAvailable(highway)
+    if(TARGET hwy AND NOT TARGET hwy::hwy)
+        add_library(hwy::hwy ALIAS hwy)
+    endif()
+    set(V16_HWY_TARGET hwy)
     set(HWY_INCLUDE_DIR "${highway_SOURCE_DIR}")
 endif()
-if(NOT HWY_INCLUDE_DIR OR NOT EXISTS "${HWY_INCLUDE_DIR}/hwy/highway.h")
-    message(FATAL_ERROR "v16 unconditionally requires Google Highway (hwy/highway.h not found)")
+if(NOT HWY_INCLUDE_DIR)
+    find_path(HWY_INCLUDE_DIR NAMES hwy/highway.h)
+endif()
+if(NOT V16_HWY_TARGET OR NOT HWY_INCLUDE_DIR OR NOT EXISTS "${HWY_INCLUDE_DIR}/hwy/highway.h")
+    message(FATAL_ERROR "v16 unconditionally requires Google Highway (hwy/highway.h and libhwy not found)")
 endif()
 
 # Portable ankerl::unordered_dense discovery (CMake package -> system prefix -> FetchContent)
@@ -90,14 +120,18 @@ if(DEFINED ENV{FOUNDRY_REPO_ROOT} AND EXISTS "$ENV{FOUNDRY_REPO_ROOT}")
     set(V16_SIBLING_ROOT "$ENV{FOUNDRY_REPO_ROOT}/..")
 endif()
 
-find_path(DCT8_INCLUDE_DIR NAMES dct8/lexical_arena.hpp
-    HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../dct8/cpp/include"
-          "${CMAKE_CURRENT_SOURCE_DIR}/../dct8/include"
-          "${V16_SIBLING_ROOT}/dct8/cpp/include"
-          "${V16_SIBLING_ROOT}/dct8/include"
-          "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dct8/cpp/include"
-          "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dct8/include")
-if(NOT DCT8_INCLUDE_DIR)
+set(DCT8_DIR "")
+foreach(_dct8_cand
+    "${CMAKE_CURRENT_SOURCE_DIR}/../dct8"
+    "${V16_SIBLING_ROOT}/dct8"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../dct8"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dct8")
+    if(EXISTS "${_dct8_cand}/CMakeLists.txt")
+        set(DCT8_DIR "${_dct8_cand}")
+        break()
+    endif()
+endforeach()
+if(NOT DCT8_DIR AND NOT TARGET dct8::dct8)
     include(FetchContent)
     FetchContent_Declare(
         dct8_ext
@@ -106,18 +140,31 @@ if(NOT DCT8_INCLUDE_DIR)
         GIT_SHALLOW    TRUE
     )
     FetchContent_Populate(dct8_ext)
-    if(EXISTS "${dct8_ext_SOURCE_DIR}/cpp/include/dct8/lexical_arena.hpp")
-        set(DCT8_INCLUDE_DIR "${dct8_ext_SOURCE_DIR}/cpp/include")
-    else()
-        set(DCT8_INCLUDE_DIR "${dct8_ext_SOURCE_DIR}/include")
+    set(DCT8_DIR "${dct8_ext_SOURCE_DIR}")
+endif()
+if(EXISTS "${DCT8_DIR}/CMakeLists.txt" AND NOT TARGET dct8::dct8)
+    if(TARGET hwy::hwy)
+        set(CMAKE_DISABLE_FIND_PACKAGE_hwy TRUE)
     endif()
+    set(DCT8_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(DCT8_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
+    set(DCT8_ENABLE_NATIVE_OPT OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${DCT8_DIR}" "${CMAKE_BINARY_DIR}/dct8_build" EXCLUDE_FROM_ALL)
+    unset(CMAKE_DISABLE_FIND_PACKAGE_hwy)
 endif()
 
-set(UNIPAR_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../unipar")
-if(NOT EXISTS "${UNIPAR_DIR}/CMakeLists.txt" AND EXISTS "${V16_SIBLING_ROOT}/unipar/CMakeLists.txt")
-    set(UNIPAR_DIR "${V16_SIBLING_ROOT}/unipar")
-endif()
-if(NOT EXISTS "${UNIPAR_DIR}/CMakeLists.txt" AND NOT TARGET unipar::unipar)
+set(UNIPAR_DIR "")
+foreach(_unipar_cand
+    "${CMAKE_CURRENT_SOURCE_DIR}/../unipar"
+    "${V16_SIBLING_ROOT}/unipar"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../unipar"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/unipar")
+    if(EXISTS "${_unipar_cand}/CMakeLists.txt")
+        set(UNIPAR_DIR "${_unipar_cand}")
+        break()
+    endif()
+endforeach()
+if(NOT UNIPAR_DIR AND NOT TARGET unipar::unipar)
     include(FetchContent)
     FetchContent_Declare(
         unipar_ext
@@ -134,9 +181,10 @@ if(EXISTS "${UNIPAR_DIR}/CMakeLists.txt" AND NOT TARGET unipar::unipar)
     set(UNIPAR_NATIVE_ARCH OFF CACHE BOOL "" FORCE)
     set(HIGHWAY_INCLUDE_DIR "${HWY_INCLUDE_DIR}" CACHE PATH "" FORCE)
     add_subdirectory("${UNIPAR_DIR}" "${CMAKE_BINARY_DIR}/unipar_build" EXCLUDE_FROM_ALL)
+    unset(CMAKE_DISABLE_FIND_PACKAGE_hwy)
 endif()
 
-add_library(v16_substrate STATIC
+set(V16_SUBSTRATE_SOURCES
     cpp/src/substrate/arch_traits.cpp
     cpp/src/substrate/diag_ledger.cpp
     cpp/src/substrate/executable_pool.cpp
@@ -145,14 +193,23 @@ add_library(v16_substrate STATIC
     cpp/src/substrate/emit_arm64.cpp
     cpp/src/substrate/emit_x86_64.cpp
 )
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/substrate/parallel_exec.cpp")
+    list(APPEND V16_SUBSTRATE_SOURCES cpp/src/substrate/parallel_exec.cpp)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/substrate/reg_alloc.cpp")
+    list(APPEND V16_SUBSTRATE_SOURCES cpp/src/substrate/reg_alloc.cpp)
+endif()
+
+add_library(v16_substrate STATIC ${V16_SUBSTRATE_SOURCES})
 target_compile_features(v16_substrate PUBLIC cxx_std_20)
 v16_apply_warnings(v16_substrate)
 target_include_directories(v16_substrate PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/cpp/include>)
 target_include_directories(v16_substrate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(v16_substrate SYSTEM PRIVATE ${HWY_INCLUDE_DIR})
-if(DCT8_INCLUDE_DIR)
-    message(STATUS "v16: Integrating DCT8 lexical_arena from ${DCT8_INCLUDE_DIR}")
-    target_include_directories(v16_substrate SYSTEM PUBLIC ${DCT8_INCLUDE_DIR})
+target_link_libraries(v16_substrate PRIVATE ${V16_HWY_TARGET})
+if(TARGET dct8::dct8)
+    message(STATUS "v16: Integrating DCT8 target dct8::dct8 from ${DCT8_DIR}")
+    target_link_libraries(v16_substrate PUBLIC dct8::dct8)
     target_compile_definitions(v16_substrate PUBLIC V16_HAS_DCT8=1)
 endif()
 if(TARGET unipar::unipar)
