@@ -4,25 +4,26 @@ V16 uses [Foundry](https://github.com/Yikai-Liao/foundry) (`bench/catalog.toml`,
 
 ## Benchmark regimes and physical metrics
 
-All 13 cases in `bench/python/worker.py` use first-principles physical units rather than synthetic `ops/s` multipliers:
+All 17 CI cases (`@serial`) in `bench/python/worker.py` use first-principles physical units rather than synthetic `ops/s` multipliers (plus an opt-in `@t4` execution on `interop/c_boundary_mix` for local CPython 3.15t 4-thread measurements):
 
 | Operation | Cases | Implementations | Unit & display |
 |---|---|---|---|
 | `awfy_oop` | `deltablue`, `poly_scheduler`, `bounce_towers` | `v16`, `cpython` | `calls` (`work_units = 1`), wall-clock latency |
 | `numeric_loops` | `clbg_nbody`, `clbg_spectral_norm`, `polybench_jacobi2d` | `v16`, `cpython` | `calls` (`work_units = 1`), wall-clock latency |
 | `control_alloc` | `storage_binarytrees`, `clbg_fannkuch`, `sieve_queens` | `v16`, `cpython` | `calls` (`work_units = 1`), wall-clock latency |
-| `simd_buffers` | `pep3118_dot` (2 × 80,000 `float64` = 1.28 MB/call) | `v16`, `cpython`, `cpp-o3` | `bytes` (`work_units = 1_280_000`), bandwidth (`GB/s`) |
-| `data_runtime` | `awfy_json_parser`, `keyed_sort` | `v16`, `cpython` (+ `cpp-o3` on `keyed_sort`) | `calls` (`work_units = 1`), wall-clock latency |
+| `simd_buffers` | `pep3118_dot` (2 × 80,000 `float64` = 1,280,000 B/call), `pianoroll_or_arrow` (128 × 192 `int16`/`uint8` RMW + 1,280 Arrow-masked notes = 130,560 B/call) | `v16`, `cpython`, `cpp-o3` | `bytes`, bandwidth (`GB/s`) |
+| `data_runtime` | `awfy_json_parser`, `keyed_sort`, `midi_smf_roundtrip` (3,060-note SMF Format-1 VLQ + 4-attr plain objects), `dict_event_group` (dense local + module dict churn) | `v16`, `cpython` (+ `cpp-o3` on `keyed_sort`, `midi_smf_roundtrip`) | `calls` (`work_units = 1`), wall-clock latency |
 | `jit_lifecycle` | `cold_compile_gate` | `v16`, `cpython` | `calls` (`work_units = 1`), wall-clock latency |
+| `interop` | `c_boundary_mix` (hot Python loop + `memoryview` + `_bench_ref` `FREE_THREADED` C boundary calls + ~0.5% `MetaMessage` cold exits; `@serial` in CI, `@t4` reports `gil_enabled` in `aux` and guards against silent GIL re-enable on 3.15t) | `v16`, `cpython` | `calls` (`work_units = 1`), wall-clock latency |
 
-Every case derives its inputs from the IPC `seed` (verified by Foundry's `seed=99991` anti-hardcoding canary), verifies its output digest against stock CPython 3.15, and requires `compiled_functions >= 1` on `cold_compile_gate`.
+Every case derives its inputs from the IPC `seed` (verified by Foundry's `seed=99991` anti-hardcoding canary), verifies its output digest against stock CPython 3.15 (and byte-for-byte against `cpp-o3` where present), and requires `compiled_functions >= 1` on `cold_compile_gate`.
 
 ## Commands
 
 Run from the repository root (with `uv` synced via `uv sync --locked --no-editable`):
 
 ```sh
-# Fast smoke check across all 13 cases and peers
+# Fast smoke check across all 17 CI cases (+ interop@t4) and peers
 uv run python bench/python/worker.py
 
 # Paired A/B regression gate against a baseline commit
@@ -53,6 +54,22 @@ Hosted CI/CD (`pr-benchmarks` and `main-benchmarks`) runs only lightweight, dete
 | **4. Static AOT & 3.15t multi-core** | Typed OOP, 3.15t parallel loops | **mypyc (Mypy 2.4) / Cython**, **Nuitka 4.4 / Codon 0.20.8**, Stock CPython 3.15t (`--disable-gil`) | Zero-build-step in-process JIT vs offline AOT/static-dialect boundaries and 3.15t multi-core scaling |
 
 Discontinued method-at-a-time Python JITs (Pyston, Pyjion) and orthogonal tensor-graph or new-language compilers (`torch.compile`, JAX, Mojo) are intentionally excluded from this competitive matrix.
+
+## Local-only Tier-3 MIDI ecosystem benchmark (`pretty_midi` + `mido` vs `symusic`)
+
+To track real-world third-party Python + C-wheel overhead outside CI without adding heavy external dependencies to `uv.lock`, run the local-only Tier-3 script [`bench/local/bench_pretty_midi_vs_symusic.py`](../../bench/local/bench_pretty_midi_vs_symusic.py) (strictly **local-only**, never run in CI/CD):
+
+- Auto-discovers real-world MIDI fixtures (`Maestro_6.mid`, `Aicha.mid`, or fallback `*.mid`) via `--midi-dir` or a relative sibling `../symusic/tests/testcases` checkout (zero hardcoded host paths).
+- Gracefully checks optional local wheels (`pretty_midi`, `mido`, `symusic`) and prints `uv pip install` hints if any are missing.
+- Compares Stock CPython 3.15 vs V16 (and `symusic` C++20 `-O3` if installed) on full load + `.write()` roundtrips with output SHA-256 verification, and prints `v16.debug.top_bailouts()` to surface third-party bailouts (`mido.BaseMessage.__setattr__`, NumPy boundaries, etc.).
+
+```sh
+# Inspect options (no external wheels required)
+uv run python bench/local/bench_pretty_midi_vs_symusic.py --help
+
+# Run locally against real MIDI fixtures (after installing optional local wheels in a scratch venv)
+uv run python bench/local/bench_pretty_midi_vs_symusic.py --midi-dir ../symusic/tests/testcases
+```
 
 ## Local-only dual-baseline C++ reference (`-DV16_BUILD_LOCAL_WALLS_BENCH=ON`)
 

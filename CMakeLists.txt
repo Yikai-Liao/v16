@@ -266,7 +266,7 @@ if(V16_BUILD_PYEXT)
     Python_add_library(cwheel_probe MODULE WITH_SOABI cpp/tests/cwheel_probe.c)
     v16_apply_warnings(cwheel_probe)
 
-    nanobind_add_module(_bench_ref NB_STATIC bench/cpp/bench_ref.cpp)
+    nanobind_add_module(_bench_ref NB_STATIC FREE_THREADED bench/cpp/bench_ref.cpp)
     v16_apply_warnings(_bench_ref)
     if(NOT MSVC)
         target_compile_options(_bench_ref PRIVATE -O3)

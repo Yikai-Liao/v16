@@ -60,14 +60,15 @@ See [getting started](docs/guide/getting-started.md) for full CLI flags, environ
 
 ## Performance
 
-V16 is measured continuously via [Foundry](https://github.com/Yikai-Liao/foundry) across a 6-operation, 13-case benchmark suite (`bench/python/worker.py`) comparing `v16` against Stock CPython 3.15 and a `nanobind` C++20 `-O3` reference (`bench/cpp/bench_ref.cpp`):
+V16 is measured continuously via [Foundry](https://github.com/Yikai-Liao/foundry) across a multi-regime CI benchmark suite (`bench/python/worker.py`) comparing `v16` against Stock CPython 3.15 and a `nanobind` C++20 `-O3` reference (`bench/cpp/bench_ref.cpp`); see the [benchmarking protocol](docs/development/benchmarking.md) for the full case matrix, physical byte sizes, and local-only Tier-3 runners:
 
-- **AWFY polymorphic OOP & PIC (`awfy_oop`)**: DeltaBlue, 6-way PolyScheduler, Bounce + Towers (wall-clock latency per call).
-- **CLBG & PolyBench numeric stencils (`numeric_loops`)**: N-Body, Spectral-Norm, Jacobi-2D (wall-clock latency per call).
-- **Recursion, allocation & CFG (`control_alloc`)**: BinaryTrees + Storage, Fannkuch-Redux, Sieve + Queens (wall-clock latency per call).
-- **PEP 3118 SIMD buffer bandwidth (`simd_buffers`)**: Highway dot product over two 80,000-element `float64` buffers (1.28 MB/call physical bandwidth in GB/s vs CPython 3.15 & C++20 `-O3`).
-- **Data runtime (`data_runtime`)**: AWFY pure-Python JSON parser and slotted keyed sort (wall-clock latency per call; `keyed_sort` also anchored against C++20 `-O3`).
+- **AWFY polymorphic OOP & PIC (`awfy_oop`)**: DeltaBlue, PolyScheduler, and Bounce + Towers.
+- **CLBG & PolyBench numeric stencils (`numeric_loops`)**: N-Body, Spectral-Norm, and Jacobi-2D.
+- **Recursion, allocation & CFG (`control_alloc`)**: BinaryTrees + Storage, Fannkuch-Redux, and Sieve + Queens.
+- **PEP 3118 SIMD buffer bandwidth (`simd_buffers`)**: Highway `float64` dot product and narrow-integer `int16`/`uint8` piano-roll rasterization with Arrow validity-bitmap RMW (physical bandwidth in GB/s vs CPython 3.15 & C++20 `-O3`).
+- **Data runtime (`data_runtime`)**: AWFY pure-Python JSON parser, slotted keyed sort, pure-Python SMF Format-1 MIDI roundtrip, and dense local + module dict event grouping.
 - **Cold compile + warmup gate (`jit_lifecycle`)**: Fresh `FunctionType` compilation + warmup latency per batch.
+- **C-extension boundary & free-threading interop (`interop`)**: Hot Python loop interleaved with `memoryview` / C-extension boundary calls and rare `MetaMessage` cold exits (`@serial` in CI; `@t4` for local CPython 3.15t scaling).
 
 [![Main performance trend](https://raw.githubusercontent.com/Yikai-Liao/v16/benchmark-data/v16/preview.svg)](docs/development/benchmarking.md)
 
