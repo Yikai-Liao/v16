@@ -1,3 +1,4 @@
+#include "mach_oracle.hpp"
 #include "substrate/compile_arena.hpp"
 #include "substrate/diag_ledger.hpp"
 #include "substrate/executable_pool.hpp"
@@ -11,6 +12,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -197,6 +199,100 @@ extern "C" int64_t helper_twelve_args(
 }
 
 extern "C" int64_t dummy_cold_helper(int64_t x, int64_t y) noexcept { return x * 10 + y; }
+
+extern "C" int64_t oracle_helper_10gpr(
+    int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4,
+    int64_t a5, int64_t a6, int64_t a7, int64_t a8, int64_t a9) noexcept {
+    return a0 * 1 + a1 * 3 + a2 * 5 + a3 * 7 + a4 * 11 +
+           a5 * 13 + a6 * 17 + a7 * 19 + a8 * 23 + a9 * 29;
+}
+
+extern "C" double oracle_helper_12fpr(
+    double f0, double f1, double f2, double f3, double f4, double f5,
+    double f6, double f7, double f8, double f9, double f10, double f11) noexcept {
+    double s0 = (f0 + f1 * 2.0) + (f2 * 3.0 + f3 * 4.0);
+    double s1 = (f4 * 5.0 + f5 * 6.0) + (f6 * 7.0 + f7 * 8.0);
+    double s2 = (f8 * 9.0 + f9 * 10.0) + (f10 * 11.0 + f11 * 12.0);
+    return (s0 + s1) + s2;
+}
+
+extern "C" int64_t oracle_helper_16mixed(
+    int64_t g0, int64_t g1, int64_t g2, int64_t g3,
+    int64_t g4, int64_t g5, int64_t g6, int64_t g7,
+    double f0, double f1, double f2, double f3,
+    double f4, double f5, double f6, double f7) noexcept {
+    int64_t gs = g0 + g1 * 2 + g2 * 3 + g3 * 4 + g4 * 5 + g5 * 6 + g6 * 7 + g7 * 8;
+    double fs = f0 + f1 * 2.0 + f2 * 3.0 + f3 * 4.0 + f4 * 5.0 + f5 * 6.0 + f6 * 7.0 + f7 * 8.0;
+    return gs + static_cast<int64_t>(fs * 16.0);
+}
+
+extern "C" int64_t oracle_helper_box_f64(double x) noexcept {
+    return static_cast<int64_t>(std::bit_cast<uint64_t>(x) ^ 0x5A5A5A5A12345678ULL);
+}
+
+extern "C" double oracle_helper_mix_f64(double a, double b) noexcept {
+    return (a * 1.5) - (b * 0.25);
+}
+
+bool oracle_dispatch_ext_call(void*,
+                              uint64_t fn_addr,
+                              std::span<const uint64_t> args,
+                              std::span<const VRegBank>,
+                              bool returns_f64,
+                              uint64_t& out_bits) noexcept {
+    auto as_i64 = [&](size_t i) noexcept { return static_cast<int64_t>(args[i]); };
+    auto as_f64 = [&](size_t i) noexcept { return std::bit_cast<double>(args[i]); };
+    auto ptr_of = [](auto fn) noexcept -> uint64_t { return reinterpret_cast<uint64_t>(fn); };
+
+    if (fn_addr == ptr_of(static_cast<double (*)(double)>(&std::sin)) && args.size() == 1 && returns_f64) {
+        out_bits = std::bit_cast<uint64_t>(std::sin(as_f64(0)));
+        return true;
+    }
+    if (fn_addr == ptr_of(&dummy_cold_helper) && args.size() == 2 && !returns_f64) {
+        out_bits = static_cast<uint64_t>(dummy_cold_helper(as_i64(0), as_i64(1)));
+        return true;
+    }
+    if (fn_addr == ptr_of(&helper_six_args) && args.size() == 6 && !returns_f64) {
+        const auto* slot_ptr = reinterpret_cast<const int64_t*>(static_cast<uintptr_t>(args[5]));
+        out_bits = static_cast<uint64_t>(
+            helper_six_args(as_i64(0), as_i64(1), as_i64(2), as_i64(3), as_i64(4), slot_ptr));
+        return true;
+    }
+    if (fn_addr == ptr_of(&helper_twelve_args) && args.size() == 12 && !returns_f64) {
+        out_bits = static_cast<uint64_t>(helper_twelve_args(
+            as_i64(0), as_i64(1), as_i64(2), as_i64(3), as_i64(4),
+            as_i64(5), as_i64(6), as_i64(7), as_i64(8), as_i64(9),
+            as_f64(10), as_f64(11)));
+        return true;
+    }
+    if (fn_addr == ptr_of(&oracle_helper_10gpr) && args.size() == 10 && !returns_f64) {
+        out_bits = static_cast<uint64_t>(oracle_helper_10gpr(
+            as_i64(0), as_i64(1), as_i64(2), as_i64(3), as_i64(4),
+            as_i64(5), as_i64(6), as_i64(7), as_i64(8), as_i64(9)));
+        return true;
+    }
+    if (fn_addr == ptr_of(&oracle_helper_12fpr) && args.size() == 12 && returns_f64) {
+        out_bits = std::bit_cast<uint64_t>(oracle_helper_12fpr(
+            as_f64(0), as_f64(1), as_f64(2), as_f64(3), as_f64(4), as_f64(5),
+            as_f64(6), as_f64(7), as_f64(8), as_f64(9), as_f64(10), as_f64(11)));
+        return true;
+    }
+    if (fn_addr == ptr_of(&oracle_helper_16mixed) && args.size() == 16 && !returns_f64) {
+        out_bits = static_cast<uint64_t>(oracle_helper_16mixed(
+            as_i64(0), as_i64(1), as_i64(2), as_i64(3), as_i64(4), as_i64(5), as_i64(6), as_i64(7),
+            as_f64(8), as_f64(9), as_f64(10), as_f64(11), as_f64(12), as_f64(13), as_f64(14), as_f64(15)));
+        return true;
+    }
+    if (fn_addr == ptr_of(&oracle_helper_box_f64) && args.size() == 1 && !returns_f64) {
+        out_bits = static_cast<uint64_t>(oracle_helper_box_f64(as_f64(0)));
+        return true;
+    }
+    if (fn_addr == ptr_of(&oracle_helper_mix_f64) && args.size() == 2 && returns_f64) {
+        out_bits = std::bit_cast<uint64_t>(oracle_helper_mix_f64(as_f64(0), as_f64(1)));
+        return true;
+    }
+    return false;
+}
 
 void check_no_nops(const CompiledArtifact& art, const InspectArtifact& ins) {
     V16_CHECK(art.ok());
@@ -1174,6 +1270,993 @@ void test_multithread_wx_and_parallel_exec() {
                 kRangeN, expected_chunks);
 }
 
+struct SplitMix64 {
+    uint64_t state;
+    explicit constexpr SplitMix64(uint64_t seed) noexcept : state(seed) {}
+    uint64_t next() noexcept {
+        uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31u);
+    }
+    uint32_t range(uint32_t n) noexcept { return static_cast<uint32_t>(next() % n); }
+    int32_t signed_range(int32_t lo, int32_t hi) noexcept {
+        return lo + static_cast<int32_t>(next() % static_cast<uint64_t>(hi - lo + 1));
+    }
+};
+
+void test_mach_ops_def_and_vreg_bank_contracts() {
+    static_assert(K_MACH_OP_COUNT == 69u, "Expected 69 scalar MachOps in mach_ops.def");
+    static_assert(mach_op_name(MachOp::MovImm64) == "MovImm64");
+    static_assert(mach_op_name(MachOp::CallBundleEntry) == "CallBundleEntry");
+    static_assert(mach_op_name(MachOp::RetPair) == "RetPair");
+    static_assert(mach_op_name(static_cast<MachOp>(250)) == "<invalid>");
+    static_assert(K_MACH_OP_TABLE[static_cast<uint8_t>(MachOp::AddI64Ovf)].flags ==
+                  (mach_op_flags::BRANCH | mach_op_flags::TWO_ADDR_X64));
+    static_assert(K_MACH_OP_TABLE[static_cast<uint8_t>(MachOp::CallConstPtrF64)].dst_bank ==
+                  OpBank::Fpr64);
+    static_assert(K_MACH_OP_TABLE[static_cast<uint8_t>(MachOp::SelectF64)].aux_bank ==
+                  OpBank::Gpr64);
+    static_assert(K_MACH_OP_TABLE[static_cast<uint8_t>(MachOp::TailJumpBundleEntry)].flags ==
+                  (mach_op_flags::UNCOND_TERM | mach_op_flags::CALL_WITH_ARGS));
+
+    dct8::lexical_scope scope;
+    CompileArena arena(scope);
+
+    // 1. VRegBank allocation + MachProgram move rebinds `vreg_is_float` compatibility shim cleanly.
+    {
+        MachProgram p1(arena);
+        const uint16_t g = p1.new_vreg(VRegBank::Gpr64);
+        const uint16_t f = p1.new_vreg(VRegBank::Fpr64);
+        const uint16_t v = p1.new_vreg(VRegBank::Vec);
+        const uint16_t b0 = p1.new_vreg(false);
+        const uint16_t b1 = p1.new_vreg(true);
+        V16_CHECK(p1.vreg_bank(g) == VRegBank::Gpr64 && p1.vreg_bank(f) == VRegBank::Fpr64);
+        V16_CHECK(p1.vreg_bank(v) == VRegBank::Vec);
+        V16_CHECK(p1.vreg_bank(b0) == VRegBank::Gpr64 && p1.vreg_bank(b1) == VRegBank::Fpr64);
+
+        MachProgram p2(std::move(p1));
+        V16_CHECK(p2.vreg_banks.size() == 5u);
+        V16_CHECK(p2.vreg_is_float.resize(2u));
+        p2.num_vregs = 2u;
+        V16_CHECK(p2.vreg_banks.size() == 2u && p2.vreg_bank(1u) == VRegBank::Fpr64);
+
+        MachProgram p3(arena);
+        p3 = std::move(p2);
+        V16_CHECK(p3.vreg_is_float.resize(1u));
+        p3.num_vregs = 1u;
+        V16_CHECK(p3.vreg_banks.size() == 1u && p3.vreg_bank(0u) == VRegBank::Gpr64);
+    }
+
+    // 2. Deterministic verifier rejections for Vec bank misuse, OOB MachOp, and unexpected operands.
+    {
+        MachProgram bad_vec_op(arena);
+        uint16_t v = bad_vec_op.new_vreg(VRegBank::Vec);
+        bad_vec_op.emit(MachInst{.op = MachOp::RetI64, .lhs = v});
+        const CompiledArtifact a1 = compile_mach_program(bad_vec_op, host_arch(), nullptr);
+        V16_CHECK(!a1.ok() && std::string_view(a1.error).find("VERIFY_BANK_MISMATCH") != std::string_view::npos);
+
+        MachProgram bad_vec_param(arena);
+        bad_vec_param.num_params = 1;
+        (void)bad_vec_param.new_vreg(VRegBank::Vec);
+        bad_vec_param.emit(MachInst{.op = MachOp::RetI64, .lhs = bad_vec_param.imm_i64(0)});
+        const CompiledArtifact a2 = compile_mach_program(bad_vec_param, host_arch(), nullptr);
+        V16_CHECK(!a2.ok() && std::string_view(a2.error).find("VERIFY_PARAM_BANK_INVALID") != std::string_view::npos);
+
+        MachProgram bad_vec_arg(arena);
+        uint16_t vv = bad_vec_arg.new_vreg(VRegBank::Vec);
+        uint16_t ci = bad_vec_arg.add_const_u64(reinterpret_cast<uint64_t>(&dummy_cold_helper), "hlp");
+        bad_vec_arg.emit(MachInst{.op = MachOp::CallConstPtrI64, .num_call_args = 1, .dst = bad_vec_arg.new_vreg(false),
+                                  .const_idx = ci, .call_arg_off = bad_vec_arg.push_call_args({vv})});
+        const CompiledArtifact a3 = compile_mach_program(bad_vec_arg, host_arch(), nullptr);
+        V16_CHECK(!a3.ok() && std::string_view(a3.error).find("VERIFY_CALL_ARG_BANK") != std::string_view::npos);
+
+        MachProgram bad_op(arena);
+        bad_op.emit(MachInst{.op = static_cast<MachOp>(200u)});
+        const CompiledArtifact a4 = compile_mach_program(bad_op, host_arch(), nullptr);
+        V16_CHECK(!a4.ok() && std::string_view(a4.error).find("VERIFY_OP_OOB") != std::string_view::npos);
+    }
+
+    std::printf("  [OK] mach_ops.def (%zu ops), K_MACH_OP_TABLE, mach_op_name, and VRegBank contracts passed!\n",
+                K_MACH_OP_COUNT);
+}
+
+void verify_dual_isa_zero_nop(const MachProgram& prog,
+                              bool* saw_gpr_spill = nullptr,
+                              bool* saw_fpr_spill = nullptr) {
+    for (TargetArch arch : {TargetArch::ARM64, TargetArch::X86_64}) {
+        InspectArtifact ins;
+        const CompiledArtifact art = compile_mach_program(prog, arch, &ins);
+        check_no_nops(art, ins);
+        V16_CHECK(art.code_size() > 0u);
+        if (saw_gpr_spill || saw_fpr_spill) {
+            for (const auto& ra : ins.reg_alloc) {
+                if (ra.spilled && ra.bank == VRegBank::Gpr64 && saw_gpr_spill) *saw_gpr_spill = true;
+                if (ra.spilled && ra.bank == VRegBank::Fpr64 && saw_fpr_spill) *saw_fpr_spill = true;
+            }
+        }
+    }
+}
+
+void test_mach_differential_oracle() {
+    using test_oracle::OracleOptions;
+    using test_oracle::OracleResult;
+    using test_oracle::eval_mach_bundle_oracle;
+    using test_oracle::eval_mach_program_oracle;
+
+    std::array<uint64_t, K_MACH_OP_COUNT> op_hits{};
+    const OracleOptions opts{&oracle_dispatch_ext_call, nullptr, 2'000'000u, 256u, &op_hits};
+    size_t total_progs = 0;
+    size_t total_runs = 0;
+
+    auto assert_bits_eq = [](uint64_t jit_bits, uint64_t orc_bits) {
+        V16_CHECK(std::memcmp(&jit_bits, &orc_bits, sizeof(uint64_t)) == 0);
+    };
+
+    // 0. Oracle parity on all existing hand-written substrate programs!
+    {
+        dct8::lexical_scope scope;
+        CompileArena arena(scope);
+
+        // loop_prog: normal + overflow trap
+        MachProgram loop_p = build_loop_sum_program(arena);
+        verify_dual_isa_zero_nop(loop_p);
+        ExecutableCode e_loop = mat1(compile_mach_program(loop_p, host_arch(), nullptr), "orc_loop");
+        V16_CHECK(e_loop.valid());
+        for (int64_t n : {int64_t(0), int64_t(1), int64_t(37), int64_t(500)}) {
+            const uint64_t a[1] = {static_cast<uint64_t>(n)};
+            const OracleResult orc = eval_mach_program_oracle(loop_p, a, opts);
+            V16_CHECK(orc.ok && orc.ret_kind == RetKind::I64);
+            const uint64_t jit = static_cast<uint64_t>(e_loop.entry_as<int64_t (*)(int64_t)>()(n));
+            assert_bits_eq(jit, orc.val0);
+            ++total_runs;
+        }
+        ++total_progs;
+
+        // fp_prog: Hot/Cold + sin + stack slot + 6-arg indirect C call + buffer mutation
+        MachProgram fp_p = build_full_fp_cold_and_6arg_program(arena);
+        verify_dual_isa_zero_nop(fp_p);
+        ExecutableCode e_fp = mat1(compile_mach_program(fp_p, host_arch(), nullptr), "orc_fp");
+        V16_CHECK(e_fp.valid());
+        double jit_arr[6] = {-4.0, 9.0, -16.0, 25.0, 1.0, 4.0};
+        double orc_arr[6];
+        std::memcpy(orc_arr, jit_arr, sizeof(jit_arr));
+        const uint64_t fp_args[3] = {
+            reinterpret_cast<uintptr_t>(orc_arr), 6ULL, reinterpret_cast<uintptr_t>(&helper_six_args)
+        };
+        const OracleResult orc_fp = eval_mach_program_oracle(fp_p, fp_args, opts);
+        V16_CHECK(orc_fp.ok);
+        const uint64_t jit_fp = static_cast<uint64_t>(
+            e_fp.entry_as<int64_t (*)(double*, int64_t, void*)>()(jit_arr, 6, reinterpret_cast<void*>(&helper_six_args)));
+        assert_bits_eq(jit_fp, orc_fp.val0);
+        V16_CHECK(std::memcmp(jit_arr, orc_arr, sizeof(jit_arr)) == 0);
+        ++total_progs;
+        ++total_runs;
+
+        // fib_prog: CallSelfI64 recursion
+        MachProgram fib_p = build_recursive_fib_program(arena);
+        verify_dual_isa_zero_nop(fib_p);
+        ExecutableCode e_fib = mat1(compile_mach_program(fib_p, host_arch(), nullptr), "orc_fib");
+        const uint64_t fib_a[1] = {14ULL};
+        const OracleResult orc_fib = eval_mach_program_oracle(fib_p, fib_a, opts);
+        V16_CHECK(orc_fib.ok);
+        assert_bits_eq(static_cast<uint64_t>(e_fib.entry_as<int64_t (*)(int64_t)>()(14)), orc_fib.val0);
+        ++total_progs;
+        ++total_runs;
+
+        // v2_prog: R_TLS + atomics + narrow loads/stores + unsigned cmps + bit-test
+        MachProgram v2_p = build_v2_extensions_program(arena);
+        verify_dual_isa_zero_nop(v2_p);
+        ExecutableCode e_v2 = mat1(compile_mach_program(v2_p, host_arch(), nullptr), "orc_v2");
+        uint8_t j_cards[64]{}, o_cards[64]{};
+        uint16_t u16s[4] = {0x1111, 0xFFFF, 0x2222, 0x3333};
+        int64_t j_atom[16]{}, o_atom[16]{};
+        j_atom[1] = o_atom[1] = 1000;
+        j_atom[8] = o_atom[8] = 777;
+        const uint64_t tval = (3ULL << 22u) | (19ULL << 9u) | (1ULL << 5u);
+        const uint64_t v2_a[4] = {
+            reinterpret_cast<uintptr_t>(o_cards), reinterpret_cast<uintptr_t>(u16s),
+            reinterpret_cast<uintptr_t>(o_atom), tval
+        };
+        const OracleResult orc_v2 = eval_mach_program_oracle(v2_p, v2_a, opts);
+        V16_CHECK(orc_v2.ok);
+        const uint64_t jit_v2 = static_cast<uint64_t>(
+            e_v2.entry_as<int64_t (*)(uint8_t*, uint16_t*, int64_t*, uint64_t)>()(j_cards, u16s, j_atom, tval));
+        assert_bits_eq(jit_v2, orc_v2.val0);
+        V16_CHECK(std::memcmp(j_cards, o_cards, sizeof(j_cards)) == 0);
+        V16_CHECK(std::memcmp(j_atom, o_atom, sizeof(j_atom)) == 0);
+        ++total_progs;
+        ++total_runs;
+
+        // arg12_prog: 12-arg outgoing stack call
+        MachProgram a12_p = build_twelve_arg_caller(arena);
+        verify_dual_isa_zero_nop(a12_p);
+        ExecutableCode e_12 = mat1(compile_mach_program(a12_p, host_arch(), nullptr), "orc_12");
+        const uint64_t a12_a[1] = {reinterpret_cast<uintptr_t>(&helper_twelve_args)};
+        const OracleResult orc_12 = eval_mach_program_oracle(a12_p, a12_a, opts);
+        V16_CHECK(orc_12.ok);
+        assert_bits_eq(static_cast<uint64_t>(e_12.entry_as<int64_t (*)(void*)>()(reinterpret_cast<void*>(&helper_twelve_args))), orc_12.val0);
+        ++total_progs;
+        ++total_runs;
+    }
+
+    SplitMix64 rng(0x5631365F4F524143ULL); // "V16_ORAC"
+
+    // Category A (40 seeded programs): Random DAG + Diamonds + Hot/Cold + StackSlots + Memory Buffers
+    {
+        constexpr size_t K_CAT_A = 40;
+        constexpr size_t K_BUF_BYTES = 256;
+        for (size_t tc = 0; tc < K_CAT_A; ++tc) {
+            dct8::lexical_scope scope;
+            CompileArena arena(scope);
+            MachProgram p(arena);
+            p.num_params = 5; // (uint8_t* buf, int64_t a, int64_t b, double x, double y)
+            const uint16_t v_buf = p.new_vreg(VRegBank::Gpr64);
+            const uint16_t v_a = p.new_vreg(VRegBank::Gpr64);
+            const uint16_t v_b = p.new_vreg(VRegBank::Gpr64);
+            const uint16_t v_x = p.new_vreg(VRegBank::Fpr64);
+            const uint16_t v_y = p.new_vreg(VRegBank::Fpr64);
+
+            FrameSlot fslot = p.alloc_slot(32);
+            FrameSlot arr_slot = p.begin_slot_array();
+            (void)p.push_slot_array(arr_slot);
+            (void)p.push_slot_array(arr_slot);
+
+            std::vector<uint16_t> gpool = {v_a, v_b, p.imm_i64(rng.signed_range(-1000, 1000)),
+                                           p.imm_i64(static_cast<int64_t>(rng.next()))};
+            std::vector<uint16_t> fpool = {v_x, v_y, p.imm_f64(static_cast<double>(rng.signed_range(-50, 50)) * 0.25)};
+
+            // Exercise stack slots (fixed + growable array)
+            const uint16_t s0 = p.slot_addr(fslot, 0);
+            const uint16_t s1 = p.slot_addr(arr_slot, 1);
+            p.st_i64(s0, 0, gpool[0]);
+            p.st_f64(s0, 8, fpool[0]);
+            p.emit(MachInst{.op = MachOp::StoreI32, .lhs = s0, .rhs = gpool[1], .imm32 = 16});
+            p.emit(MachInst{.op = MachOp::StoreU8, .lhs = s0, .rhs = gpool[2], .imm32 = 20});
+            p.st_rel_i64(s1, 0, gpool[3]);
+            gpool.push_back(p.ld_i64(s0, 0));
+            fpool.push_back(p.ld_f64(s0, 8));
+            {
+                const uint16_t lu32 = p.new_vreg(VRegBank::Gpr64);
+                p.emit(MachInst{.op = MachOp::LoadU32, .dst = lu32, .lhs = s0, .imm32 = 16});
+                const uint16_t ls32 = p.new_vreg(VRegBank::Gpr64);
+                p.emit(MachInst{.op = MachOp::LoadS32, .dst = ls32, .lhs = s0, .imm32 = 16});
+                const uint16_t lu8 = p.new_vreg(VRegBank::Gpr64);
+                p.emit(MachInst{.op = MachOp::LoadU8, .dst = lu8, .lhs = s0, .imm32 = 20});
+                const uint16_t lu16 = p.ld_u16(s0, 16);
+                const uint16_t lacq = p.ld_acq_i64(s1, 0);
+                gpool.push_back(p.bin_i64(MachOp::XorI64, lu32, ls32));
+                gpool.push_back(p.bin_i64(MachOp::AddI64, p.bin_i64(MachOp::OrI64, lu8, lu16), lacq));
+            }
+
+            // Random integer + float + conversion + select + compare ops
+            const uint32_t steps = 12u + rng.range(10u);
+            for (uint32_t s = 0; s < steps; ++s) {
+                const uint16_t ga = gpool[rng.range(static_cast<uint32_t>(gpool.size()))];
+                const uint16_t gb = gpool[rng.range(static_cast<uint32_t>(gpool.size()))];
+                const uint16_t fa = fpool[rng.range(static_cast<uint32_t>(fpool.size()))];
+                const uint16_t fb = fpool[rng.range(static_cast<uint32_t>(fpool.size()))];
+                switch (rng.range(14u)) {
+                    case 0: gpool.push_back(p.bin_i64(MachOp::AddI64, ga, gb)); break;
+                    case 1: gpool.push_back(p.bin_i64(MachOp::SubI64, ga, gb)); break;
+                    case 2: gpool.push_back(p.bin_i64(MachOp::MulI64, ga, gb)); break;
+                    case 3: gpool.push_back(p.bin_i64(MachOp::AndI64, ga, gb)); break;
+                    case 4: gpool.push_back(p.bin_i64(MachOp::OrI64, ga, gb)); break;
+                    case 5: gpool.push_back(p.bin_i64(MachOp::XorI64, ga, gb)); break;
+                    case 6: {
+                        const MachOp shops[3] = {MachOp::ShlI64, MachOp::ShrU64, MachOp::SarI64};
+                        gpool.push_back(p.bin_i64(shops[rng.range(3u)], ga, gb));
+                        break;
+                    }
+                    case 7: {
+                        const uint16_t r = p.new_vreg(VRegBank::Gpr64);
+                        const uint32_t sub = rng.range(4u);
+                        if (sub == 0u) p.emit(MachInst{.op = MachOp::NegI64, .dst = r, .lhs = ga});
+                        else if (sub == 1u) p.emit(MachInst{.op = MachOp::AddImmI64, .dst = r, .lhs = ga, .imm32 = rng.signed_range(-5000, 5000)});
+                        else if (sub == 2u) p.emit(MachInst{.op = MachOp::SubImmI64, .dst = r, .lhs = ga, .imm32 = rng.signed_range(-5000, 5000)});
+                        else p.emit(MachInst{.op = MachOp::AndImmI64, .dst = r, .lhs = ga, .imm32 = rng.signed_range(-65536, 65535)});
+                        gpool.push_back(r);
+                        break;
+                    }
+                    case 8: {
+                        const ShiftKind sk = static_cast<ShiftKind>(rng.range(3u));
+                        gpool.push_back(p.sh_imm(sk, ga, rng.signed_range(0, 63)));
+                        break;
+                    }
+                    case 9: {
+                        const uint16_t c = p.new_vreg(VRegBank::Gpr64);
+                        p.emit(MachInst{.op = MachOp::CmpI64, .cond = static_cast<CondCode>(rng.range(10u)), .dst = c, .lhs = ga, .rhs = gb});
+                        const uint16_t sel = p.new_vreg(VRegBank::Gpr64);
+                        p.emit(MachInst{.op = MachOp::SelectI64, .dst = sel, .lhs = ga, .rhs = gb, .fn_vreg = c});
+                        gpool.push_back(sel);
+                        break;
+                    }
+                    case 10: {
+                        const MachOp fops[4] = {MachOp::AddF64, MachOp::SubF64, MachOp::MulF64, MachOp::DivF64};
+                        const uint16_t denom = (rng.range(2u) == 0u) ? p.bin_f64(MachOp::AddF64, p.imm_f64(1.25), fb) : fb;
+                        const uint32_t fi = rng.range(4u);
+                        fpool.push_back(p.bin_f64(fops[fi], fa, (fi == 3u) ? denom : fb));
+                        break;
+                    }
+                    case 11: {
+                        const uint16_t r = p.new_vreg(VRegBank::Fpr64);
+                        const uint32_t fu = rng.range(3u);
+                        if (fu == 0u) p.emit(MachInst{.op = MachOp::NegF64, .dst = r, .lhs = fa});
+                        else if (fu == 1u) p.emit(MachInst{.op = MachOp::AbsF64, .dst = r, .lhs = fa});
+                        else {
+                            const uint16_t ab = p.new_vreg(VRegBank::Fpr64);
+                            p.emit(MachInst{.op = MachOp::AbsF64, .dst = ab, .lhs = fa});
+                            p.emit(MachInst{.op = MachOp::SqrtF64, .dst = r, .lhs = ab});
+                        }
+                        fpool.push_back(r);
+                        break;
+                    }
+                    case 12: {
+                        const uint16_t c = p.new_vreg(VRegBank::Gpr64);
+                        p.emit(MachInst{.op = MachOp::CmpF64, .cond = static_cast<CondCode>(rng.range(6u)), .dst = c, .lhs = fa, .rhs = fb});
+                        const uint16_t sf = p.new_vreg(VRegBank::Fpr64);
+                        p.emit(MachInst{.op = MachOp::SelectF64, .dst = sf, .lhs = fa, .rhs = fb, .fn_vreg = c});
+                        fpool.push_back(sf);
+                        break;
+                    }
+                    default: {
+                        const uint16_t cv = p.new_vreg(VRegBank::Fpr64);
+                        p.emit(MachInst{.op = MachOp::CvtI64ToF64, .dst = cv, .lhs = p.and_imm(ga, 0xFFFF)});
+                        const uint16_t bc = p.new_vreg(VRegBank::Gpr64);
+                        p.emit(MachInst{.op = MachOp::BitcastF64ToI64, .dst = bc, .lhs = fa});
+                        const uint16_t bc2 = p.new_vreg(VRegBank::Fpr64);
+                        p.emit(MachInst{.op = MachOp::BitcastI64ToF64, .dst = bc2, .lhs = bc});
+                        const uint16_t ci = p.new_vreg(VRegBank::Gpr64);
+                        p.emit(MachInst{.op = MachOp::CvtF64ToI64, .dst = ci, .lhs = cv});
+                        gpool.push_back(p.bin_i64(MachOp::XorI64, bc, ci));
+                        fpool.push_back(bc2);
+                        break;
+                    }
+                }
+            }
+
+            // Diamond with Hot/Cold branch + BranchCmpF64 + BranchZero/NonZero/CmpImm
+            const uint16_t v_acc = p.new_vreg(VRegBank::Gpr64);
+            p.emit(MachInst{.op = MachOp::MovReg, .dst = v_acc, .lhs = gpool.back()});
+            const uint16_t v_facc = p.new_vreg(VRegBank::Fpr64);
+            p.emit(MachInst{.op = MachOp::MovF64, .dst = v_facc, .lhs = fpool.back()});
+
+            const uint16_t l_cold = p.new_label(), l_else = p.new_label(), l_join = p.new_label();
+            const uint32_t br_kind = static_cast<uint32_t>(tc % 5u);
+            if (br_kind == 0u) p.emit(MachInst{.op = MachOp::BranchZero, .lhs = p.and_imm(v_a, 1), .target_label = l_cold});
+            else if (br_kind == 1u) p.emit(MachInst{.op = MachOp::BranchNonZero, .lhs = p.and_imm(v_b, 1), .target_label = l_cold});
+            else if (br_kind == 2u) p.br_cmp(static_cast<CondCode>(tc % 10u), v_a, v_b, l_cold);
+            else if (br_kind == 3u) p.br_cmp_imm(static_cast<CondCode>(tc % 10u), v_a, rng.signed_range(-100, 100), l_cold);
+            else p.br_fcmp(static_cast<CondCode>(tc % 6u), v_x, v_y, l_cold);
+
+            p.jmp(l_else);
+            p.mark_cold(l_cold);
+            p.emit(MachInst{.op = MachOp::AddImmI64, .dst = v_acc, .lhs = v_acc, .imm32 = 1337});
+            p.emit(MachInst{.op = MachOp::AddF64, .dst = v_facc, .lhs = v_facc, .rhs = p.imm_f64(3.5)});
+            p.jmp(l_join);
+
+            p.mark(l_else);
+            p.emit(MachInst{.op = MachOp::SubImmI64, .dst = v_acc, .lhs = v_acc, .imm32 = 42});
+            p.emit(MachInst{.op = MachOp::SubF64, .dst = v_facc, .lhs = v_facc, .rhs = p.imm_f64(1.25)});
+            p.mark(l_join);
+
+            // Mutate output memory buffer via StoreI64, StoreI32, StoreU8, StoreU8Idx (reg+imm), StoreF64, StoreReleaseI64
+            p.st_i64(v_buf, 0, v_acc);
+            p.st_f64(v_buf, 8, v_facc);
+            p.emit(MachInst{.op = MachOp::StoreI32, .lhs = v_buf, .rhs = gpool[0], .imm32 = 16});
+            p.emit(MachInst{.op = MachOp::StoreU8, .lhs = v_buf, .rhs = gpool[1], .imm32 = 20});
+            p.st_u8_idx(v_buf, p.imm_i64(24 + static_cast<int64_t>(tc % 16u)), gpool[2]);
+            p.st_u8_idx(v_buf, p.imm_i64(48 + static_cast<int64_t>(tc % 16u)), kInvalidVReg, static_cast<int32_t>(0xA0u + (tc & 0x1Fu)));
+            p.st_rel_i64(v_buf, 64, p.bin_i64(MachOp::XorI64, v_acc, p.ld_i64(v_buf, 0)));
+
+            const uint16_t fb_bits = p.new_vreg(VRegBank::Gpr64);
+            p.emit(MachInst{.op = MachOp::BitcastF64ToI64, .dst = fb_bits, .lhs = v_facc});
+            p.emit(MachInst{.op = MachOp::RetI64, .lhs = p.bin_i64(MachOp::XorI64, v_acc, fb_bits)});
+
+            verify_dual_isa_zero_nop(p);
+            ExecutableCode code = mat1(compile_mach_program(p, host_arch(), nullptr), "fuzz_cat_a");
+            V16_CHECK(code.valid());
+            using CatAFn = int64_t (*)(uint8_t*, int64_t, int64_t, double, double);
+            auto fn = code.entry_as<CatAFn>();
+
+            for (int r = 0; r < 2; ++r) {
+                alignas(8) uint8_t jbuf[K_BUF_BYTES]{};
+                alignas(8) uint8_t obuf[K_BUF_BYTES]{};
+                for (size_t i = 0; i < K_BUF_BYTES; ++i) jbuf[i] = obuf[i] = static_cast<uint8_t>((i * 7u + tc + uint32_t(r)) & 0xFFu);
+                const int64_t a = static_cast<int64_t>(rng.next());
+                const int64_t b = static_cast<int64_t>(rng.next());
+                const double x = static_cast<double>(rng.signed_range(-200, 200)) * 0.125;
+                const double y = static_cast<double>(rng.signed_range(-200, 200)) * 0.125 + 0.375;
+                const uint64_t oargs[5] = {
+                    reinterpret_cast<uintptr_t>(obuf), static_cast<uint64_t>(a), static_cast<uint64_t>(b),
+                    std::bit_cast<uint64_t>(x), std::bit_cast<uint64_t>(y)
+                };
+                const OracleResult orc = eval_mach_program_oracle(p, oargs, opts);
+                V16_CHECK(orc.ok);
+                const uint64_t jit = static_cast<uint64_t>(fn(jbuf, a, b, x, y));
+                assert_bits_eq(jit, orc.val0);
+                V16_CHECK(std::memcmp(jbuf, obuf, K_BUF_BYTES) == 0);
+                ++total_runs;
+            }
+            ++total_progs;
+        }
+    }
+
+    // Category B (35 seeded programs): Loops with GPR+FPR accumulators, early exits, and overflow traps
+    {
+        constexpr size_t K_CAT_B = 35;
+        for (size_t tc = 0; tc < K_CAT_B; ++tc) {
+            dct8::lexical_scope scope;
+            CompileArena arena(scope);
+            MachProgram p(arena);
+            p.num_params = 4; // (int64_t* out, int64_t n, int64_t step, double init_f)
+            const uint16_t v_out = p.new_vreg(VRegBank::Gpr64);
+            const uint16_t v_n = p.new_vreg(VRegBank::Gpr64);
+            const uint16_t v_step = p.new_vreg(VRegBank::Gpr64);
+            const uint16_t v_init = p.new_vreg(VRegBank::Fpr64);
+
+            const uint16_t v_i = p.imm_i64(0);
+            const uint16_t v_sum = p.imm_i64(rng.signed_range(-100, 100));
+            const uint16_t v_facc = p.new_vreg(VRegBank::Fpr64);
+            p.emit(MachInst{.op = MachOp::MovF64, .dst = v_facc, .lhs = v_init});
+            const uint16_t l_hdr = p.new_label(), l_exit = p.new_label(), l_ovf = p.new_label();
+
+            p.mark(l_hdr);
+            p.br_cmp(CondCode::Ge, v_i, v_n, l_exit);
+            const uint16_t v_prod = p.new_vreg(VRegBank::Gpr64);
+            p.emit(MachInst{.op = MachOp::MulI64Ovf, .dst = v_prod, .lhs = v_i, .rhs = v_step, .target_label = l_ovf});
+            if ((tc & 1u) == 0u) {
+                p.emit(MachInst{.op = MachOp::AddI64Ovf, .dst = v_sum, .lhs = v_sum, .rhs = v_prod, .target_label = l_ovf});
+            } else {
+                p.emit(MachInst{.op = MachOp::SubI64Ovf, .dst = v_sum, .lhs = v_sum, .rhs = v_prod, .target_label = l_ovf});
+            }
+            const uint16_t v_fi = p.new_vreg(VRegBank::Fpr64);
+            p.emit(MachInst{.op = MachOp::CvtI64ToF64, .dst = v_fi, .lhs = v_i});
+            const uint16_t v_fnxt = p.bin_f64(MachOp::AddF64, p.bin_f64(MachOp::MulF64, v_facc, p.imm_f64(1.0625)), v_fi);
+            p.emit(MachInst{.op = MachOp::MovF64, .dst = v_facc, .lhs = v_fnxt});
+            const uint16_t v_slot = p.bin_i64(MachOp::AddI64, v_out, p.sh_imm(ShiftKind::Shl, p.and_imm(v_i, 7), 3));
+            p.st_i64(v_slot, 0, v_sum);
+            p.emit(MachInst{.op = MachOp::AddImmI64, .dst = v_i, .lhs = v_i, .imm32 = 1});
+            p.jmp(l_hdr);
+
+            p.mark(l_exit);
+            const uint16_t fbits = p.new_vreg(VRegBank::Gpr64);
+            p.emit(MachInst{.op = MachOp::BitcastF64ToI64, .dst = fbits, .lhs = v_facc});
+            p.emit(MachInst{.op = MachOp::RetI64, .lhs = p.bin_i64(MachOp::XorI64, v_sum, fbits)});
+
+            p.mark_cold(l_ovf);
+            p.st_i64(v_out, 0, v_i);
+            p.emit(MachInst{.op = MachOp::RetI64, .lhs = p.imm_i64(-77777)});
+
+            verify_dual_isa_zero_nop(p);
+            ExecutableCode code = mat1(compile_mach_program(p, host_arch(), nullptr), "fuzz_cat_b");
+            V16_CHECK(code.valid());
+            using CatBFn = int64_t (*)(int64_t*, int64_t, int64_t, double);
+            auto fn = code.entry_as<CatBFn>();
+
+            const int64_t steps_list[2] = {rng.signed_range(-17, 17), int64_t(1LL << 60)};
+            for (int64_t step_v : steps_list) {
+                int64_t jout[8]{}, oout[8]{};
+                const int64_t n = 12 + static_cast<int64_t>(tc % 19u);
+                const double init_f = 0.5 + static_cast<double>(tc) * 0.125;
+                const uint64_t oargs[4] = {
+                    reinterpret_cast<uintptr_t>(oout), static_cast<uint64_t>(n),
+                    static_cast<uint64_t>(step_v), std::bit_cast<uint64_t>(init_f)
+                };
+                const OracleResult orc = eval_mach_program_oracle(p, oargs, opts);
+                V16_CHECK(orc.ok);
+                const uint64_t jit = static_cast<uint64_t>(fn(jout, n, step_v, init_f));
+                assert_bits_eq(jit, orc.val0);
+                V16_CHECK(std::memcmp(jout, oout, sizeof(jout)) == 0);
+                ++total_runs;
+            }
+            ++total_progs;
+        }
+    }
+
+    // Category C (35 seeded programs): High register pressure forcing GPR (>20) + FPR (>26) spills across calls!
+    bool saw_gpr_spill = false;
+    bool saw_fpr_spill = false;
+    {
+        constexpr size_t K_CAT_C = 35;
+        constexpr size_t K_NGPR = 22;
+        constexpr size_t K_NFPR = 28;
+        for (size_t tc = 0; tc < K_CAT_C; ++tc) {
+            dct8::lexical_scope scope;
+            CompileArena arena(scope);
+            MachProgram p(arena);
+            p.num_params = 2; // (int64_t seed_i, double seed_f)
+            const uint16_t v_si = p.new_vreg(VRegBank::Gpr64);
+            const uint16_t v_sf = p.new_vreg(VRegBank::Fpr64);
+
+            std::array<uint16_t, K_NGPR> gs{};
+            std::array<uint16_t, K_NFPR> fs{};
+            for (size_t k = 0; k < K_NGPR; ++k) {
+                gs[k] = p.add_imm(v_si, static_cast<int32_t>((k + 1u) * 31u + tc));
+            }
+            for (size_t k = 0; k < K_NFPR; ++k) {
+                fs[k] = p.bin_f64(MachOp::AddF64, v_sf, p.imm_f64(static_cast<double>(k + 1u) * 0.25));
+            }
+
+            // Interleave a C call while ALL 22 GPRs and ALL 28 FPRs are live!
+            const uint16_t c_hlp = p.add_const_u64(reinterpret_cast<uint64_t>(&dummy_cold_helper), "hlp");
+            const uint16_t c_fhlp = p.add_const_u64(reinterpret_cast<uint64_t>(&oracle_helper_mix_f64), "fhlp");
+            const uint16_t call_g = p.new_vreg(VRegBank::Gpr64);
+            p.emit(MachInst{.op = MachOp::CallConstPtrI64, .num_call_args = 2, .dst = call_g, .const_idx = c_hlp,
+                            .call_arg_off = p.push_call_args({gs[tc % K_NGPR], gs[(tc + 7u) % K_NGPR]})});
+            const uint16_t call_f = p.new_vreg(VRegBank::Fpr64);
+            p.emit(MachInst{.op = MachOp::CallConstPtrF64, .num_call_args = 2, .dst = call_f, .const_idx = c_fhlp,
+                            .call_arg_off = p.push_call_args({fs[tc % K_NFPR], fs[(tc + 11u) % K_NFPR]})});
+
+            // Consume EVERY live GPR and FPR in shuffled order to prevent dead-range shortening.
+            uint16_t gacc = call_g;
+            for (size_t k = 0; k < K_NGPR; ++k) {
+                const uint16_t x = gs[(k * 5u + tc) % K_NGPR];
+                gacc = p.bin_i64((k & 1u) ? MachOp::XorI64 : MachOp::AddI64, gacc, x);
+            }
+            uint16_t facc = call_f;
+            for (size_t k = 0; k < K_NFPR; ++k) {
+                const uint16_t y = fs[(k * 7u + tc) % K_NFPR];
+                facc = p.bin_f64((k & 1u) ? MachOp::SubF64 : MachOp::AddF64, facc, y);
+            }
+            const uint16_t fbits = p.new_vreg(VRegBank::Gpr64);
+            p.emit(MachInst{.op = MachOp::BitcastF64ToI64, .dst = fbits, .lhs = facc});
+            p.emit(MachInst{.op = MachOp::RetI64, .lhs = p.bin_i64(MachOp::XorI64, gacc, fbits)});
+
+            verify_dual_isa_zero_nop(p, &saw_gpr_spill, &saw_fpr_spill);
+            ExecutableCode code = mat1(compile_mach_program(p, host_arch(), nullptr), "fuzz_cat_c");
+            V16_CHECK(code.valid());
+            const int64_t si = rng.signed_range(-10000, 10000);
+            const double sf = static_cast<double>(rng.signed_range(-100, 100)) * 0.5;
+            const uint64_t oargs[2] = {static_cast<uint64_t>(si), std::bit_cast<uint64_t>(sf)};
+            const OracleResult orc = eval_mach_program_oracle(p, oargs, opts);
+            V16_CHECK(orc.ok);
+            const uint64_t jit = static_cast<uint64_t>(code.entry_as<int64_t (*)(int64_t, double)>()(si, sf));
+            assert_bits_eq(jit, orc.val0);
+            ++total_progs;
+            ++total_runs;
+        }
+    }
+    V16_CHECK(saw_gpr_spill && saw_fpr_spill);
+
+    // Category D (30 seeded programs): >6 GPR / >8 FPR outgoing stack args, 16 mixed args & CallConstPtrBoxF64
+    {
+        constexpr size_t K_CAT_D = 30;
+        for (size_t tc = 0; tc < K_CAT_D; ++tc) {
+            dct8::lexical_scope scope;
+            CompileArena arena(scope);
+            MachProgram p(arena);
+            p.num_params = 2; // (int64_t base_i, double base_f)
+            const uint16_t v_gi = p.new_vreg(VRegBank::Gpr64);
+            const uint16_t v_gf = p.new_vreg(VRegBank::Fpr64);
+            const uint32_t kind = static_cast<uint32_t>(tc % 3u);
+
+            if (kind == 0u) {
+                // 10 GPR outgoing args (>6 x86_64, >8 ARM64) + CallConstPtrBoxF64
+                std::array<uint16_t, 10> args{};
+                for (size_t k = 0; k < 10; ++k) args[k] = p.add_imm(v_gi, static_cast<int32_t>(k * 3u + tc));
+                const uint16_t c10 = p.add_const_u64(reinterpret_cast<uint64_t>(&oracle_helper_10gpr), "h10g");
+                const uint16_t r10 = p.new_vreg(VRegBank::Gpr64);
+                p.emit(MachInst{.op = MachOp::CallConstPtrI64, .num_call_args = 10, .dst = r10,
+                                .const_idx = c10, .call_arg_off = p.push_call_args(args)});
+                const uint16_t cbox = p.add_const_u64(reinterpret_cast<uint64_t>(&oracle_helper_box_f64), "hbox");
+                const uint16_t rbox = p.new_vreg(VRegBank::Gpr64);
+                p.emit(MachInst{.op = MachOp::CallConstPtrBoxF64, .num_call_args = 1, .dst = rbox,
+                                .const_idx = cbox, .call_arg_off = p.push_call_args({v_gf})});
+                p.emit(MachInst{.op = MachOp::RetI64, .lhs = p.bin_i64(MachOp::XorI64, r10, rbox)});
+            } else if (kind == 1u) {
+                // 12 FPR outgoing args (>8 FPR on BOTH ARM64 and x86_64!)
+                std::array<uint16_t, 12> fargs{};
+                for (size_t k = 0; k < 12; ++k) fargs[k] = p.bin_f64(MachOp::AddF64, v_gf, p.imm_f64(static_cast<double>(k) * 0.5 + 0.125));
+                const uint16_t c12 = p.add_const_u64(reinterpret_cast<uint64_t>(&oracle_helper_12fpr), "h12f");
+                const uint16_t r12 = p.new_vreg(VRegBank::Fpr64);
+                p.emit(MachInst{.op = MachOp::CallConstPtrF64, .num_call_args = 12, .dst = r12,
+                                .const_idx = c12, .call_arg_off = p.push_call_args(fargs)});
+                const uint16_t bits = p.new_vreg(VRegBank::Gpr64);
+                p.emit(MachInst{.op = MachOp::BitcastF64ToI64, .dst = bits, .lhs = r12});
+                p.emit(MachInst{.op = MachOp::RetI64, .lhs = p.bin_i64(MachOp::AddI64, bits, v_gi)});
+            } else {
+                // 16 mixed args (max kMaxCallArgs: 8 GPR + 8 FPR) via CallRegI64!
+                const uint16_t v_fn = p.ld_cp(p.add_const_u64(reinterpret_cast<uint64_t>(&oracle_helper_16mixed), "h16m"));
+                std::array<uint16_t, 16> margs{};
+                for (size_t k = 0; k < 8; ++k) margs[k] = p.add_imm(v_gi, static_cast<int32_t>(k * 5u - 10));
+                for (size_t k = 0; k < 8; ++k) margs[8 + k] = p.bin_f64(MachOp::AddF64, v_gf, p.imm_f64(static_cast<double>(k) * 0.25));
+                const uint16_t r16 = p.new_vreg(VRegBank::Gpr64);
+                p.emit(MachInst{.op = MachOp::CallRegI64, .num_call_args = 16, .dst = r16, .fn_vreg = v_fn,
+                                .call_arg_off = p.push_call_args(margs)});
+                p.emit(MachInst{.op = MachOp::RetI64, .lhs = r16});
+            }
+
+            verify_dual_isa_zero_nop(p);
+            ExecutableCode code = mat1(compile_mach_program(p, host_arch(), nullptr), "fuzz_cat_d");
+            V16_CHECK(code.valid());
+            const int64_t bi = rng.signed_range(-500, 500);
+            const double bf = static_cast<double>(rng.signed_range(-50, 50)) * 0.25;
+            const uint64_t oargs[2] = {static_cast<uint64_t>(bi), std::bit_cast<uint64_t>(bf)};
+            const OracleResult orc = eval_mach_program_oracle(p, oargs, opts);
+            V16_CHECK(orc.ok);
+            const uint64_t jit = static_cast<uint64_t>(code.entry_as<int64_t (*)(int64_t, double)>()(bi, bf));
+            assert_bits_eq(jit, orc.val0);
+            ++total_progs;
+            ++total_runs;
+        }
+    }
+
+    // Category E (30 seeded programs): FMA-tripwire float expressions proving `allow_fma=false` bit-exactness!
+    {
+        constexpr size_t K_CAT_E = 30;
+        const double trip_a = 1.0 + 0x1p-27;
+        const double trip_b = 1.0 - 0x1p-27;
+        const double trip_c = -1.0;
+        // Sanity: std::fma MUST differ from non-fused (a * b) + c so tripwire is genuinely discriminating!
+        V16_CHECK(std::bit_cast<uint64_t>(std::fma(trip_a, trip_b, trip_c)) != 0ULL);
+
+        for (size_t tc = 0; tc < K_CAT_E; ++tc) {
+            dct8::lexical_scope scope;
+            CompileArena arena(scope);
+            MachProgram p(arena);
+            p.ret_kind = RetKind::F64;
+            p.num_params = 4; // (double a, double b, double c, double d)
+            const uint16_t va = p.new_vreg(VRegBank::Fpr64);
+            const uint16_t vb = p.new_vreg(VRegBank::Fpr64);
+            const uint16_t vc = p.new_vreg(VRegBank::Fpr64);
+            const uint16_t vd = p.new_vreg(VRegBank::Fpr64);
+
+            uint16_t cur = p.bin_f64(MachOp::AddF64, p.bin_f64(MachOp::MulF64, va, vb), vc);
+            if (tc > 0u) {
+                const uint16_t kahan = p.bin_f64(MachOp::SubF64, p.bin_f64(MachOp::MulF64, va, vd),
+                                                 p.bin_f64(MachOp::MulF64, vb, vc));
+                cur = p.bin_f64((tc & 1u) ? MachOp::AddF64 : MachOp::SubF64, cur, kahan);
+                for (size_t step = 0; step < (tc % 5u); ++step) {
+                    const double eps = std::ldexp(1.0, -27 - static_cast<int>(step % 4u));
+                    const uint16_t u1 = p.bin_f64(MachOp::AddF64, p.imm_f64(1.0), p.imm_f64(eps));
+                    const uint16_t u2 = p.bin_f64(MachOp::SubF64, p.imm_f64(1.0), p.imm_f64(eps));
+                    cur = p.bin_f64(MachOp::AddF64, cur,
+                                    p.bin_f64(MachOp::AddF64, p.bin_f64(MachOp::MulF64, u1, u2), p.imm_f64(-1.0)));
+                }
+            }
+            p.emit(MachInst{.op = MachOp::RetF64, .lhs = cur});
+
+            verify_dual_isa_zero_nop(p);
+            ExecutableCode code = mat1(compile_mach_program(p, host_arch(), nullptr), "fuzz_cat_e");
+            V16_CHECK(code.valid());
+            using CatEFn = double (*)(double, double, double, double);
+            auto fn = code.entry_as<CatEFn>();
+
+            const double da = (tc == 0u) ? trip_a : (1.0 + std::ldexp(static_cast<double>(1u + (tc % 7u)), -27));
+            const double db = (tc == 0u) ? trip_b : (1.0 - std::ldexp(static_cast<double>(1u + (tc % 7u)), -27));
+            const double dc = (tc == 0u) ? trip_c : -(1.0 + std::ldexp(static_cast<double>(tc % 3u), -51));
+            const double dd = 1.0 + std::ldexp(static_cast<double>(1u + ((tc + 2u) % 5u)), -26);
+            const uint64_t oargs[4] = {
+                std::bit_cast<uint64_t>(da), std::bit_cast<uint64_t>(db),
+                std::bit_cast<uint64_t>(dc), std::bit_cast<uint64_t>(dd)
+            };
+            const OracleResult orc = eval_mach_program_oracle(p, oargs, opts);
+            V16_CHECK(orc.ok && orc.ret_kind == RetKind::F64);
+            const uint64_t jit_bits = std::bit_cast<uint64_t>(fn(da, db, dc, dd));
+            assert_bits_eq(jit_bits, orc.val0);
+            if (tc == 0u) V16_CHECK(jit_bits == 0ULL); // Non-FMA exact +0.0!
+            ++total_progs;
+            ++total_runs;
+        }
+    }
+
+    // Category F (25 seeded programs): NaN / +-0.0 / +-inf / subnormals / DBL_MAX edge-case matrix!
+    {
+        constexpr size_t K_CAT_F = 25;
+        static constexpr std::array<uint64_t, 14> K_SPECIAL_F64_BITS = {
+            0x0000000000000000ULL, // +0.0
+            0x8000000000000000ULL, // -0.0
+            0x7FF0000000000000ULL, // +inf
+            0xFFF0000000000000ULL, // -inf
+            0x7FF8000000000000ULL, // canonical +qNaN
+            0xFFF8000000000000ULL, // -qNaN
+            0x7FF8000000001234ULL, // payload qNaN
+            0x0000000000000001ULL, // +DBL_TRUE_MIN (subnormal)
+            0x8000000000000001ULL, // -DBL_TRUE_MIN (subnormal)
+            0x000FFFFFFFFFFFFFULL, // max subnormal
+            0x0010000000000000ULL, // min normal
+            0x7FEFFFFFFFFFFFFFULL, // +DBL_MAX
+            0xFFEFFFFFFFFFFFFFULL, // -DBL_MAX
+            0x3FF0000000000000ULL, // +1.0
+        };
+        for (size_t tc = 0; tc < K_CAT_F; ++tc) {
+            dct8::lexical_scope scope;
+            CompileArena arena(scope);
+            MachProgram p(arena);
+            p.num_params = 2; // (double a, double b)
+            const uint16_t va = p.new_vreg(VRegBank::Fpr64);
+            const uint16_t vb = p.new_vreg(VRegBank::Fpr64);
+
+            // Pack all 6 CmpF64 bits + all 6 BranchCmpF64 bits + NegF64/AbsF64/SelectF64/arith bits!
+            uint16_t mask = p.imm_i64(0);
+            for (uint8_t c = 0; c < 6; ++c) {
+                const uint16_t cr = p.new_vreg(VRegBank::Gpr64);
+                p.emit(MachInst{.op = MachOp::CmpF64, .cond = static_cast<CondCode>(c), .dst = cr, .lhs = va, .rhs = vb});
+                mask = p.bin_i64(MachOp::OrI64, mask, p.sh_imm(ShiftKind::Shl, cr, c));
+
+                const uint16_t l_t = p.new_label(), l_d = p.new_label();
+                p.br_fcmp(static_cast<CondCode>(c), va, vb, l_t);
+                p.jmp(l_d);
+                p.mark(l_t);
+                p.emit(MachInst{.op = MachOp::OrI64, .dst = mask, .lhs = mask, .rhs = p.imm_i64(1LL << (6 + c))});
+                p.mark(l_d);
+            }
+
+            const uint16_t neg_a = p.new_vreg(VRegBank::Fpr64);
+            p.emit(MachInst{.op = MachOp::NegF64, .dst = neg_a, .lhs = va});
+            const uint16_t abs_b = p.new_vreg(VRegBank::Fpr64);
+            p.emit(MachInst{.op = MachOp::AbsF64, .dst = abs_b, .lhs = vb});
+            const uint16_t sel = p.new_vreg(VRegBank::Fpr64);
+            p.emit(MachInst{.op = MachOp::SelectF64, .dst = sel, .lhs = neg_a, .rhs = abs_b, .fn_vreg = p.and_imm(mask, 1)});
+
+            uint16_t fexpr = sel;
+            const uint32_t op_sel = static_cast<uint32_t>(tc % 5u);
+            if (op_sel == 0u) fexpr = p.bin_f64(MachOp::AddF64, va, vb);
+            else if (op_sel == 1u) fexpr = p.bin_f64(MachOp::SubF64, va, vb);
+            else if (op_sel == 2u) fexpr = p.bin_f64(MachOp::MulF64, va, vb);
+            else if (op_sel == 3u) fexpr = p.bin_f64(MachOp::DivF64, va, vb);
+            else {
+                const uint16_t sq = p.new_vreg(VRegBank::Fpr64);
+                p.emit(MachInst{.op = MachOp::SqrtF64, .dst = sq, .lhs = va});
+                fexpr = sq;
+            }
+
+            const uint16_t b_sel = p.new_vreg(VRegBank::Gpr64);
+            p.emit(MachInst{.op = MachOp::BitcastF64ToI64, .dst = b_sel, .lhs = sel});
+            const uint16_t b_exp = p.new_vreg(VRegBank::Gpr64);
+            p.emit(MachInst{.op = MachOp::BitcastF64ToI64, .dst = b_exp, .lhs = fexpr});
+            const uint16_t out = p.bin_i64(MachOp::XorI64, mask, p.bin_i64(MachOp::XorI64, b_sel, b_exp));
+            p.emit(MachInst{.op = MachOp::RetI64, .lhs = out});
+
+            verify_dual_isa_zero_nop(p);
+            ExecutableCode code = mat1(compile_mach_program(p, host_arch(), nullptr), "fuzz_cat_f");
+            V16_CHECK(code.valid());
+            using CatFFn = int64_t (*)(double, double);
+            auto fn = code.entry_as<CatFFn>();
+
+            for (size_t k = 0; k < 4; ++k) {
+                const uint64_t ba = K_SPECIAL_F64_BITS[(tc + k) % K_SPECIAL_F64_BITS.size()];
+                const uint64_t bb = K_SPECIAL_F64_BITS[(tc * 3u + k * 5u) % K_SPECIAL_F64_BITS.size()];
+                const uint64_t oargs[2] = {ba, bb};
+                const OracleResult orc = eval_mach_program_oracle(p, oargs, opts);
+                V16_CHECK(orc.ok);
+                const uint64_t jit = static_cast<uint64_t>(fn(std::bit_cast<double>(ba), std::bit_cast<double>(bb)));
+                assert_bits_eq(jit, orc.val0);
+                ++total_runs;
+            }
+            ++total_progs;
+        }
+    }
+
+    // Category G (20 seeded programs): INT64_MIN/INT64_MAX overflow corners, shifts (&63), signed/unsigned cmps
+    {
+        constexpr size_t K_CAT_G = 20;
+        static constexpr std::array<int64_t, 11> K_I64_CORNERS = {
+            std::numeric_limits<int64_t>::min(),
+            std::numeric_limits<int64_t>::min() + 1,
+            -1LL, 0LL, 1LL,
+            std::numeric_limits<int64_t>::max() - 1,
+            std::numeric_limits<int64_t>::max(),
+            (1LL << 32), (1LL << 31), -(1LL << 32), -(1LL << 31),
+        };
+        for (size_t tc = 0; tc < K_CAT_G; ++tc) {
+            dct8::lexical_scope scope;
+            CompileArena arena(scope);
+            MachProgram p(arena);
+            p.num_params = 2; // (int64_t a, int64_t b)
+            const uint16_t va = p.new_vreg(VRegBank::Gpr64);
+            const uint16_t vb = p.new_vreg(VRegBank::Gpr64);
+
+            const uint16_t v_flag = p.imm_i64(0);
+            const uint16_t v_ovf_res = p.new_vreg(VRegBank::Gpr64);
+            const uint16_t l_ovf = p.new_label(), l_after = p.new_label();
+            const MachOp ovf_ops[3] = {MachOp::AddI64Ovf, MachOp::SubI64Ovf, MachOp::MulI64Ovf};
+            p.emit(MachInst{.op = ovf_ops[tc % 3u], .dst = v_ovf_res, .lhs = va, .rhs = vb, .target_label = l_ovf});
+            p.jmp(l_after);
+            p.mark_cold(l_ovf);
+            p.emit(MachInst{.op = MachOp::MovImm64, .dst = v_flag, .imm64 = 1});
+            p.mark(l_after);
+
+            const uint16_t neg_a = p.new_vreg(VRegBank::Gpr64);
+            p.emit(MachInst{.op = MachOp::NegI64, .dst = neg_a, .lhs = va});
+            const uint16_t shl = p.bin_i64(MachOp::ShlI64, va, vb);
+            const uint16_t shru = p.bin_i64(MachOp::ShrU64, va, vb);
+            const uint16_t sar = p.bin_i64(MachOp::SarI64, va, vb);
+            uint16_t acc = p.bin_i64(MachOp::XorI64, v_ovf_res, p.sh_imm(ShiftKind::Shl, v_flag, 62));
+            acc = p.bin_i64(MachOp::XorI64, acc, p.bin_i64(MachOp::XorI64, neg_a, shl));
+            acc = p.bin_i64(MachOp::XorI64, acc, p.bin_i64(MachOp::XorI64, shru, sar));
+            for (uint8_t c = 0; c < 10; ++c) {
+                const uint16_t cr = p.new_vreg(VRegBank::Gpr64);
+                p.emit(MachInst{.op = MachOp::CmpI64, .cond = static_cast<CondCode>(c), .dst = cr, .lhs = va, .rhs = vb});
+                acc = p.bin_i64(MachOp::XorI64, acc, p.sh_imm(ShiftKind::Shl, cr, c));
+            }
+            p.emit(MachInst{.op = MachOp::RetI64, .lhs = acc});
+
+            verify_dual_isa_zero_nop(p);
+            ExecutableCode code = mat1(compile_mach_program(p, host_arch(), nullptr), "fuzz_cat_g");
+            V16_CHECK(code.valid());
+            auto fn = code.entry_as<int64_t (*)(int64_t, int64_t)>();
+
+            for (size_t k = 0; k < 5; ++k) {
+                const int64_t a = K_I64_CORNERS[(tc + k) % K_I64_CORNERS.size()];
+                const int64_t b = K_I64_CORNERS[(tc * 2u + k * 3u) % K_I64_CORNERS.size()];
+                const uint64_t oargs[2] = {static_cast<uint64_t>(a), static_cast<uint64_t>(b)};
+                const OracleResult orc = eval_mach_program_oracle(p, oargs, opts);
+                V16_CHECK(orc.ok);
+                assert_bits_eq(static_cast<uint64_t>(fn(a, b)), orc.val0);
+                ++total_runs;
+            }
+            ++total_progs;
+        }
+    }
+
+    // Category H (20 seeded multi-entry bundles): CallBundleEntry (Void/I64/F64/PairI64/F64Status/PairF64),
+    // TailJumpBundleEntry, CallSelfF64 recursion, and >8-arg bundle calls!
+    {
+        constexpr size_t K_CAT_H = 20;
+        for (size_t tc = 0; tc < K_CAT_H; ++tc) {
+            dct8::lexical_scope scope;
+            CompileArena arena(scope);
+
+            // Entry 1 (FastJit): CallSelfF64 recursive float decay f(n, x) = (n <= 0) ? x : f(n - 1, x * 0.5 + 1.0)
+            MachProgram p_recf(arena);
+            p_recf.call_conv = CallConv::FastJit;
+            p_recf.ret_kind = RetKind::F64;
+            p_recf.num_params = 2;
+            const uint16_t rn = p_recf.new_vreg(VRegBank::Gpr64);
+            const uint16_t rx = p_recf.new_vreg(VRegBank::Fpr64);
+            const uint16_t l_step = p_recf.new_label();
+            p_recf.br_cmp_imm(CondCode::Gt, rn, 0, l_step);
+            p_recf.emit(MachInst{.op = MachOp::RetF64, .lhs = rx});
+            p_recf.mark(l_step);
+            const uint16_t nx = p_recf.bin_f64(MachOp::AddF64, p_recf.bin_f64(MachOp::MulF64, rx, p_recf.imm_f64(0.5)), p_recf.imm_f64(1.0));
+            const uint16_t rres = p_recf.new_vreg(VRegBank::Fpr64);
+            p_recf.emit(MachInst{.op = MachOp::CallSelfF64, .num_call_args = 2, .dst = rres,
+                                 .call_arg_off = p_recf.push_call_args({p_recf.add_imm(rn, -1), nx})});
+            p_recf.emit(MachInst{.op = MachOp::RetF64, .lhs = rres});
+
+            // Entry 2 (FastJit): F64Status return (x + y, tag)
+            MachProgram p_fstat(arena);
+            p_fstat.call_conv = CallConv::FastJit;
+            p_fstat.ret_kind = RetKind::F64Status;
+            p_fstat.num_params = 2;
+            const uint16_t fs_x = p_fstat.new_vreg(VRegBank::Fpr64);
+            const uint16_t fs_y = p_fstat.new_vreg(VRegBank::Fpr64);
+            p_fstat.ret_pair(RetKind::F64Status, p_fstat.bin_f64(MachOp::AddF64, fs_x, fs_y),
+                             p_fstat.imm_i64(static_cast<int64_t>(100 + tc)));
+
+            // Entry 3 (FastJit): PairF64 return (x * 2.0, y - 0.5)
+            MachProgram p_fpair(arena);
+            p_fpair.call_conv = CallConv::FastJit;
+            p_fpair.ret_kind = RetKind::PairF64;
+            p_fpair.num_params = 2;
+            const uint16_t fp_x = p_fpair.new_vreg(VRegBank::Fpr64);
+            const uint16_t fp_y = p_fpair.new_vreg(VRegBank::Fpr64);
+            p_fpair.ret_pair(RetKind::PairF64,
+                             p_fpair.bin_f64(MachOp::MulF64, fp_x, p_fpair.imm_f64(2.0)),
+                             p_fpair.bin_f64(MachOp::SubF64, fp_y, p_fpair.imm_f64(0.5)));
+
+            // Entry 4 (FastJit): TailJumpBundleEntry -> Entry 3 (PairF64), swapping args!
+            MachProgram p_tail(arena);
+            p_tail.call_conv = CallConv::FastJit;
+            p_tail.ret_kind = RetKind::PairF64;
+            p_tail.num_params = 2;
+            const uint16_t tx = p_tail.new_vreg(VRegBank::Fpr64);
+            const uint16_t ty = p_tail.new_vreg(VRegBank::Fpr64);
+            const uint16_t targs[2] = {ty, tx};
+            p_tail.emit_tail_jump_bundle(3, CallConv::FastJit, targs);
+
+            // Entry 5 (FastJit): 10-FPR incoming stack-param bundle callee!
+            MachProgram p_f10(arena);
+            p_f10.call_conv = CallConv::FastJit;
+            p_f10.ret_kind = RetKind::F64;
+            p_f10.num_params = 10;
+            std::array<uint16_t, 10> fp10{};
+            for (size_t k = 0; k < 10; ++k) fp10[k] = p_f10.new_vreg(VRegBank::Fpr64);
+            uint16_t fsum = fp10[0];
+            for (size_t k = 1; k < 10; ++k) fsum = p_f10.bin_f64(MachOp::AddF64, fsum, fp10[k]);
+            p_f10.emit(MachInst{.op = MachOp::RetF64, .lhs = fsum});
+
+            // Entry 6 (FastJit): PairI64 return (a + b, a ^ b)
+            MachProgram p_ipair(arena);
+            p_ipair.call_conv = CallConv::FastJit;
+            p_ipair.ret_kind = RetKind::PairI64;
+            p_ipair.num_params = 2;
+            const uint16_t ip_a = p_ipair.new_vreg(VRegBank::Gpr64);
+            const uint16_t ip_b = p_ipair.new_vreg(VRegBank::Gpr64);
+            p_ipair.ret_pair(RetKind::PairI64, p_ipair.bin_i64(MachOp::AddI64, ip_a, ip_b),
+                             p_ipair.bin_i64(MachOp::XorI64, ip_a, ip_b));
+
+            // Entry 0 (NativeC): calls Entry 1, Entry 2, Entry 4 (tail -> 3), Entry 5 (10 FPR stack args), Entry 6 (PairI64)
+            MachProgram p_root(arena);
+            p_root.num_params = 3; // (int64_t n, double x, double y)
+            const uint16_t en = p_root.new_vreg(VRegBank::Gpr64);
+            const uint16_t ex = p_root.new_vreg(VRegBank::Fpr64);
+            const uint16_t ey = p_root.new_vreg(VRegBank::Fpr64);
+
+            const uint16_t r_rec = p_root.new_vreg(VRegBank::Fpr64);
+            const uint16_t a_rec[2] = {en, ex};
+            p_root.emit_call_bundle(1, CallConv::FastJit, RetKind::F64, r_rec, kInvalidVReg, a_rec);
+
+            const uint16_t r_fv = p_root.new_vreg(VRegBank::Fpr64);
+            const uint16_t r_st = p_root.new_vreg(VRegBank::Gpr64);
+            const uint16_t a_fs[2] = {r_rec, ey};
+            p_root.emit_call_bundle(2, CallConv::FastJit, RetKind::F64Status, r_fv, r_st, a_fs);
+
+            const uint16_t r_p0 = p_root.new_vreg(VRegBank::Fpr64);
+            const uint16_t r_p1 = p_root.new_vreg(VRegBank::Fpr64);
+            const uint16_t a_tl[2] = {r_fv, ex};
+            p_root.emit_call_bundle(4, CallConv::FastJit, RetKind::PairF64, r_p0, r_p1, a_tl);
+
+            std::array<uint16_t, 10> a_f10{};
+            for (size_t k = 0; k < 10; ++k) a_f10[k] = p_root.bin_f64(MachOp::AddF64, (k & 1u) ? r_p0 : r_p1, p_root.imm_f64(static_cast<double>(k) * 0.25));
+            const uint16_t r_f10 = p_root.new_vreg(VRegBank::Fpr64);
+            p_root.emit_call_bundle(5, CallConv::FastJit, RetKind::F64, r_f10, kInvalidVReg, a_f10);
+
+            const uint16_t r_i0 = p_root.new_vreg(VRegBank::Gpr64);
+            const uint16_t r_i1 = p_root.new_vreg(VRegBank::Gpr64);
+            const uint16_t a_ip[2] = {en, r_st};
+            p_root.emit_call_bundle(6, CallConv::FastJit, RetKind::PairI64, r_i0, r_i1, a_ip);
+
+            const uint16_t fb = p_root.new_vreg(VRegBank::Gpr64);
+            p_root.emit(MachInst{.op = MachOp::BitcastF64ToI64, .dst = fb, .lhs = r_f10});
+            const uint16_t mix = p_root.bin_i64(MachOp::XorI64, fb, p_root.bin_i64(MachOp::AddI64, r_i0, r_i1));
+            p_root.emit(MachInst{.op = MachOp::RetI64, .lhs = mix});
+
+            const std::array<const MachProgram*, 7> bundle_progs = {
+                &p_root, &p_recf, &p_fstat, &p_fpair, &p_tail, &p_f10, &p_ipair
+            };
+            for (const MachProgram* bp : bundle_progs) verify_dual_isa_zero_nop(*bp);
+
+            const CompiledArtifact arts[7] = {
+                compile_mach_program(p_root, host_arch(), nullptr),
+                compile_mach_program(p_recf, host_arch(), nullptr),
+                compile_mach_program(p_fstat, host_arch(), nullptr),
+                compile_mach_program(p_fpair, host_arch(), nullptr),
+                compile_mach_program(p_tail, host_arch(), nullptr),
+                compile_mach_program(p_f10, host_arch(), nullptr),
+                compile_mach_program(p_ipair, host_arch(), nullptr),
+            };
+            const CodeEntrySpec specs[7] = {
+                {&arts[0], "hb_root"}, {&arts[1], "hb_recf"}, {&arts[2], "hb_fstat"},
+                {&arts[3], "hb_fpair"}, {&arts[4], "hb_tail"}, {&arts[5], "hb_f10"},
+                {&arts[6], "hb_ipair"},
+            };
+            ExecutableCode code = materialize(specs);
+            V16_CHECK(code.valid() && code.entry_count() == 7);
+
+            const int64_t n = static_cast<int64_t>(tc % 7u);
+            const double x = static_cast<double>(rng.signed_range(-40, 40)) * 0.25;
+            const double y = static_cast<double>(rng.signed_range(-40, 40)) * 0.25;
+            const uint64_t oargs[3] = {
+                static_cast<uint64_t>(n), std::bit_cast<uint64_t>(x), std::bit_cast<uint64_t>(y)
+            };
+            const OracleResult orc = eval_mach_bundle_oracle(bundle_progs, 0u, oargs, opts);
+            V16_CHECK(orc.ok);
+            const uint64_t jit = static_cast<uint64_t>(
+                code.entry_as<int64_t (*)(int64_t, double, double)>(0)(n, x, y));
+            assert_bits_eq(jit, orc.val0);
+            ++total_progs;
+            ++total_runs;
+        }
+    }
+
+    // Verify 100% opcode coverage across ALL 69 MachOps in `mach_ops.def`!
+    size_t covered_ops = 0;
+    for (size_t i = 0; i < K_MACH_OP_COUNT; ++i) {
+        if (op_hits[i] == 0u) {
+            std::fprintf(stderr, "MISSING ORACLE COVERAGE FOR MachOp: %.*s\n",
+                         static_cast<int>(K_MACH_OP_TABLE[i].name.size()), K_MACH_OP_TABLE[i].name.data());
+        }
+        V16_CHECK(op_hits[i] > 0u);
+        ++covered_ops;
+    }
+    V16_CHECK(total_progs >= 235u);
+    std::printf("  [OK] Dual-ISA MachProgram Differential Oracle #1 passed: %zu programs, %zu bit-exact runs, %zu/%zu MachOps covered (0 nop ARM64+x86_64, GPR+FPR spills verified)!\n",
+                total_progs, total_runs, covered_ops, K_MACH_OP_COUNT);
+}
+
 } // namespace
 
 int main() {
@@ -1181,8 +2264,10 @@ int main() {
                 arch_name(host_arch()).data(), active_parallel_name(), parallel_worker_count());
 
     test_compile_arena_contracts();
+    test_mach_ops_def_and_vreg_bank_contracts();
     test_deterministic_oom_sweep();
     test_production_zero_malloc();
+    test_mach_differential_oracle();
 
     {
         dct8::lexical_scope scope;

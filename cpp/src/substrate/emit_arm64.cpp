@@ -219,7 +219,7 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
     {
         uint8_t gi = 0, fi = 0, si = 0;
         for (uint8_t p = 0; p < prog.num_params && p < prog.num_vregs; ++p) {
-            const bool flt = prog.vreg_is_float[p] != 0;
+            const bool flt = prog.vreg_bank(p) == VRegBank::Fpr64;
             const bool in_reg = flt ? (fi < spec.num_arg_fprs) : (gi < spec.num_arg_gprs);
             const uint8_t src = in_reg ? (flt ? spec.arg_fprs[fi++] : spec.arg_gprs[gi++]) : 0xFF;
             const uint8_t st_idx = in_reg ? 0xFF : si++;
@@ -236,7 +236,7 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
         for (uint8_t p = 0; p < prog.num_params && p < prog.num_vregs; ++p) {
             if (plan.vregs[p].live_start > plan.vregs[p].live_end) continue;
             uint8_t d = plan.vregs[p].spilled ? 16 : plan.vregs[p].phys_reg;
-            if (prog.vreg_is_float[p]) {
+            if (prog.vreg_bank(p) == VRegBank::Fpr64) {
                 emit_mem(0xFD400000u, 0xFC400000u, 3, d, 29, int32_t(stage_off + p * 8u), "load param_d");
                 if (plan.vregs[p].spilled) st_f(p, d);
             } else {
@@ -475,13 +475,13 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
                 case MachOp::TailJumpBundleEntry: {
                     const auto args = prog.call_args_of(ins);
                     for (size_t k = 0; k < args.size(); ++k) {
-                        if (prog.vreg_is_float[args[k]]) emit_mem(0xFD000000u, 0xFC000000u, 3, ld_f(args[k], 16), 29, int32_t(stage_off + k * 8u), "stage tail_d");
-                        else                             emit_mem(0xF9000000u, 0xF8000000u, 3, ld_g(args[k], 16), 29, int32_t(stage_off + k * 8u), "stage tail_x");
+                        if (prog.vreg_bank(args[k]) == VRegBank::Fpr64) emit_mem(0xFD000000u, 0xFC000000u, 3, ld_f(args[k], 16), 29, int32_t(stage_off + k * 8u), "stage tail_d");
+                        else                                            emit_mem(0xF9000000u, 0xF8000000u, 3, ld_g(args[k], 16), 29, int32_t(stage_off + k * 8u), "stage tail_x");
                     }
                     uint8_t gi = 0, fi = 0;
                     for (size_t k = 0; k < args.size(); ++k) {
-                        if (prog.vreg_is_float[args[k]]) emit_mem(0xFD400000u, 0xFC400000u, 3, spec.arg_fprs[fi++], 29, int32_t(stage_off + k * 8u), "ld tail_d");
-                        else                             emit_mem(0xF9400000u, 0xF8400000u, 3, spec.arg_gprs[gi++], 29, int32_t(stage_off + k * 8u), "ld tail_x");
+                        if (prog.vreg_bank(args[k]) == VRegBank::Fpr64) emit_mem(0xFD400000u, 0xFC400000u, 3, spec.arg_fprs[fi++], 29, int32_t(stage_off + k * 8u), "ld tail_d");
+                        else                                            emit_mem(0xF9400000u, 0xF8400000u, 3, spec.arg_gprs[gi++], 29, int32_t(stage_off + k * 8u), "ld tail_x");
                     }
                     emit_epilogue(false);
                     const uint32_t off = emit32_bundle(0x14000000u, "b", ins.target_label);
@@ -495,25 +495,21 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
                     const auto sv = plan.call_saves[idx];
                     const auto args = prog.call_args_of(ins);
                     const uint16_t dst2 = call_dst2(ins);
-                    const bool ret_flt = (ins.op == MachOp::CallConstPtrF64 || ins.op == MachOp::CallSelfF64 ||
-                                          (ins.op == MachOp::CallBundleEntry &&
-                                           (static_cast<RetKind>(ins.aux) == RetKind::F64 ||
-                                            static_cast<RetKind>(ins.aux) == RetKind::F64Status ||
-                                            static_cast<RetKind>(ins.aux) == RetKind::PairF64)));
-                    const bool ret2_flt = (ins.op == MachOp::CallBundleEntry && static_cast<RetKind>(ins.aux) == RetKind::PairF64);
+                    const bool ret_flt = mach_op_dst_bank(ins) == OpBank::Fpr64;
+                    const bool ret2_flt = mach_op_dst2_bank(ins) == OpBank::Fpr64;
                     const uint32_t fn_stage_off = stage_off + uint32_t(args.size()) * 8u;
                     if (ins.op == MachOp::CallRegI64)
                         emit_mem(0xF9000000u, 0xF8000000u, 3, ld_g(ins.fn_vreg, 16), 29, int32_t(fn_stage_off), "stage fn");
                     for (size_t k = 0; k < args.size(); ++k) {
-                        if (prog.vreg_is_float[args[k]]) emit_mem(0xFD000000u, 0xFC000000u, 3, ld_f(args[k], 16), 29, int32_t(stage_off + k * 8u), "stage arg_d");
-                        else                             emit_mem(0xF9000000u, 0xF8000000u, 3, ld_g(args[k], 16), 29, int32_t(stage_off + k * 8u), "stage arg_x");
+                        if (prog.vreg_bank(args[k]) == VRegBank::Fpr64) emit_mem(0xFD000000u, 0xFC000000u, 3, ld_f(args[k], 16), 29, int32_t(stage_off + k * 8u), "stage arg_d");
+                        else                                            emit_mem(0xF9000000u, 0xF8000000u, 3, ld_g(args[k], 16), 29, int32_t(stage_off + k * 8u), "stage arg_x");
                     }
                     uint32_t sslot = 0;
                     for (uint8_t r = 0; r < 31; ++r) if ((sv.gpr >> r) & 1u) emit_mem(0xF9000000u, 0xF8000000u, 3, r, 29, int32_t(save_off + (sslot++) * 8u), "save caller_x");
-                    for (uint8_t r = 0; r < 32; ++r) if ((sv.fpr >> r) & 1u) emit_mem(0xFD000000u, 0xFC000000u, 3, r, 29, int32_t(save_off + (sslot++) * 8u), "save caller_d");
+                    for (uint8_t r = 0; r < 32; ++r) if ((sv.fpr64 >> r) & 1u) emit_mem(0xFD000000u, 0xFC000000u, 3, r, 29, int32_t(save_off + (sslot++) * 8u), "save caller_d");
                     uint8_t gi = 0, fi = 0, si = 0;
                     for (size_t k = 0; k < args.size(); ++k) {
-                        if (prog.vreg_is_float[args[k]]) {
+                        if (prog.vreg_bank(args[k]) == VRegBank::Fpr64) {
                             if (fi < spec.num_arg_fprs) emit_mem(0xFD400000u, 0xFC400000u, 3, spec.arg_fprs[fi++], 29, int32_t(stage_off + k * 8u), "ld arg_d");
                             else { emit_mem(0xFD400000u, 0xFC400000u, 3, 16, 29, int32_t(stage_off + k * 8u), "ld stk_d"); emit_mem(0xFD000000u, 0xFC000000u, 3, 16, 31, int32_t((si++) * 8u), "st out_d"); }
                         } else {
@@ -538,7 +534,7 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
                     if (dst2 != kInvalidVReg) { if (ret2_flt) mov_f(17, 1); else mov_r(17, spec.ret1_gpr); }
                     sslot = 0;
                     for (uint8_t r = 0; r < 31; ++r) if ((sv.gpr >> r) & 1u) emit_mem(0xF9400000u, 0xF8400000u, 3, r, 29, int32_t(save_off + (sslot++) * 8u), "rest caller_x");
-                    for (uint8_t r = 0; r < 32; ++r) if ((sv.fpr >> r) & 1u) emit_mem(0xFD400000u, 0xFC400000u, 3, r, 29, int32_t(save_off + (sslot++) * 8u), "rest caller_d");
+                    for (uint8_t r = 0; r < 32; ++r) if ((sv.fpr64 >> r) & 1u) emit_mem(0xFD400000u, 0xFC400000u, 3, r, 29, int32_t(save_off + (sslot++) * 8u), "rest caller_d");
                     if (ins.dst != kInvalidVReg) { if (ret_flt) st_f(ins.dst, 16); else st_g(ins.dst, 16); }
                     if (dst2 != kInvalidVReg) { if (ret2_flt) st_f(dst2, 17); else st_g(dst2, 17); }
                     break;

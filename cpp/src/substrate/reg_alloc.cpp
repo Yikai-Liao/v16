@@ -21,105 +21,23 @@ std::string hex_enc(const uint8_t* p, size_t n) {
     return s;
 }
 
-bool is_returning_call(MachOp op) noexcept {
-    return op == MachOp::CallConstPtrI64 || op == MachOp::CallRegI64 ||
-           op == MachOp::CallConstPtrF64 || op == MachOp::CallConstPtrBoxF64 ||
-           op == MachOp::CallSelfI64 || op == MachOp::CallSelfF64 ||
-           op == MachOp::CallBundleEntry;
-}
-
-bool is_call_with_args(MachOp op) noexcept {
-    return is_returning_call(op) || op == MachOp::TailJumpBundleEntry;
-}
-
-bool is_branch_op(MachOp op) noexcept {
-    return op == MachOp::Jump || op == MachOp::BranchZero || op == MachOp::BranchNonZero ||
-           op == MachOp::BranchCmpI64 || op == MachOp::BranchCmpImmI64 || op == MachOp::BranchCmpF64 ||
-           op == MachOp::AddI64Ovf || op == MachOp::SubI64Ovf || op == MachOp::MulI64Ovf;
-}
-
-bool is_uncond_term(MachOp op) noexcept {
-    return op == MachOp::Jump || op == MachOp::RetI64 || op == MachOp::RetF64 ||
-           op == MachOp::RetPair || op == MachOp::TailJumpBundleEntry;
-}
-
-uint16_t call_dst2(const MachInst& ins) noexcept {
-    if (ins.op == MachOp::CallBundleEntry) {
-        const auto rk = static_cast<RetKind>(ins.aux);
-        if (rk == RetKind::PairI64 || rk == RetKind::F64Status || rk == RetKind::PairF64) return ins.fn_vreg;
-    }
-    return kInvalidVReg;
-}
-
-uint16_t read_aux_vreg(const MachInst& ins) noexcept {
-    if (ins.op == MachOp::CallRegI64 || ins.op == MachOp::SelectI64 ||
-        ins.op == MachOp::SelectF64 || ins.op == MachOp::StoreU8Idx) {
-        return ins.fn_vreg;
-    }
-    return kInvalidVReg;
-}
-
 namespace {
 
-bool dst_is_float(const MachInst& ins) noexcept {
-    switch (ins.op) {
-        case MachOp::LoadConstF64: case MachOp::MovF64: case MachOp::LoadF64:
-        case MachOp::CvtI64ToF64: case MachOp::BitcastI64ToF64:
-        case MachOp::AddF64: case MachOp::SubF64: case MachOp::MulF64: case MachOp::DivF64:
-        case MachOp::NegF64: case MachOp::SqrtF64: case MachOp::AbsF64: case MachOp::SelectF64:
-        case MachOp::CallConstPtrF64: case MachOp::CallSelfF64:
-            return true;
-        case MachOp::CallBundleEntry: {
-            const auto rk = static_cast<RetKind>(ins.aux);
-            return rk == RetKind::F64 || rk == RetKind::F64Status || rk == RetKind::PairF64;
-        }
-        default: return false;
-    }
+constexpr bool has_op_flag(MachOp op, uint32_t flag) noexcept {
+    return (K_MACH_OP_TABLE[static_cast<uint8_t>(op)].flags & flag) != 0u;
 }
-
-bool dst2_is_float(const MachInst& ins) noexcept {
-    return ins.op == MachOp::CallBundleEntry && static_cast<RetKind>(ins.aux) == RetKind::PairF64;
+constexpr bool is_returning_call(MachOp op) noexcept { return has_op_flag(op, mach_op_flags::CALL); }
+constexpr bool is_call_with_args(MachOp op) noexcept { return has_op_flag(op, mach_op_flags::CALL_WITH_ARGS); }
+constexpr bool is_branch_op(MachOp op) noexcept { return has_op_flag(op, mach_op_flags::BRANCH); }
+constexpr bool is_uncond_term(MachOp op) noexcept { return has_op_flag(op, mach_op_flags::UNCOND_TERM); }
+constexpr bool is_two_addr_op(MachOp op) noexcept { return has_op_flag(op, mach_op_flags::TWO_ADDR_X64); }
+constexpr uint16_t read_aux_vreg(const MachInst& ins) noexcept {
+    return (K_MACH_OP_TABLE[static_cast<uint8_t>(ins.op)].aux_bank != OpBank::None) ? ins.fn_vreg : kInvalidVReg;
 }
-
-bool lhs_is_float(const MachInst& ins) noexcept {
-    switch (ins.op) {
-        case MachOp::MovF64: case MachOp::CvtF64ToI64: case MachOp::BitcastF64ToI64:
-        case MachOp::AddF64: case MachOp::SubF64: case MachOp::MulF64: case MachOp::DivF64:
-        case MachOp::NegF64: case MachOp::SqrtF64: case MachOp::AbsF64: case MachOp::SelectF64:
-        case MachOp::CmpF64: case MachOp::BranchCmpF64: case MachOp::RetF64:
-            return true;
-        case MachOp::RetPair: {
-            const auto rk = static_cast<RetKind>(ins.aux);
-            return rk == RetKind::F64Status || rk == RetKind::PairF64;
-        }
-        default: return false;
-    }
-}
-
-bool rhs_is_float(const MachInst& ins) noexcept {
-    switch (ins.op) {
-        case MachOp::StoreF64: case MachOp::AddF64: case MachOp::SubF64:
-        case MachOp::MulF64: case MachOp::DivF64: case MachOp::SelectF64:
-        case MachOp::CmpF64: case MachOp::BranchCmpF64:
-            return true;
-        case MachOp::RetPair:
-            return static_cast<RetKind>(ins.aux) == RetKind::PairF64;
-        default: return false;
-    }
-}
-
-bool is_two_addr_op(MachOp op) noexcept {
-    switch (op) {
-        case MachOp::MovReg: case MachOp::MovF64:
-        case MachOp::AddI64: case MachOp::SubI64: case MachOp::MulI64:
-        case MachOp::AndI64: case MachOp::OrI64: case MachOp::XorI64:
-        case MachOp::AddImmI64: case MachOp::SubImmI64: case MachOp::AndImmI64:
-        case MachOp::ShiftImmI64: case MachOp::NegI64:
-        case MachOp::AddI64Ovf: case MachOp::SubI64Ovf: case MachOp::MulI64Ovf:
-        case MachOp::AddF64: case MachOp::SubF64: case MachOp::MulF64: case MachOp::DivF64:
-            return true;
-        default: return false;
-    }
+constexpr bool bank_matches(VRegBank actual, OpBank want) noexcept {
+    return (want == OpBank::Gpr64 && actual == VRegBank::Gpr64) ||
+           (want == OpBank::Fpr64 && actual == VRegBank::Fpr64) ||
+           (want == OpBank::Vec && actual == VRegBank::Vec);
 }
 
 const char* fmt_verify_err(CompileArena& arena, const char* fallback, const char* fmt, uint32_t a, uint32_t b = 0) noexcept {
@@ -210,10 +128,16 @@ static_assert(std::is_trivially_copyable_v<OccNode> && std::is_trivially_destruc
 bool verify_mach_program(const MachProgram& prog, const char*& err) noexcept {
     CompileArena& arena = prog.arena();
     if (prog.oom()) { err = "COMPILE_ARENA_OOM"; return false; }
-    if (prog.vreg_is_float.size() != prog.num_vregs) { err = "VERIFY_VREG_TABLE_MISMATCH"; return false; }
+    if (prog.vreg_banks.size() != prog.num_vregs) { err = "VERIFY_VREG_TABLE_MISMATCH"; return false; }
     if (prog.num_params > prog.num_vregs || prog.num_params > kMaxCallArgs) { err = "VERIFY_PARAMS_OOB"; return false; }
+    for (uint8_t p = 0; p < prog.num_params; ++p) {
+        if (prog.vreg_bank(p) == VRegBank::Vec) {
+            err = fmt_verify_err(arena, "VERIFY_PARAM_BANK_INVALID", "VERIFY_PARAM_BANK_INVALID_V%u", p);
+            return false;
+        }
+    }
     if (prog.tls_vreg != kInvalidVReg) {
-        if (!prog.needs_tls || prog.tls_vreg >= prog.num_vregs || prog.vreg_is_float[prog.tls_vreg]) {
+        if (!prog.needs_tls || prog.tls_vreg >= prog.num_vregs || prog.vreg_bank(prog.tls_vreg) != VRegBank::Gpr64) {
             err = "VERIFY_TLS_VREG_INVALID";
             return false;
         }
@@ -221,13 +145,13 @@ bool verify_mach_program(const MachProgram& prog, const char*& err) noexcept {
     ArenaVec<uint8_t> label_defined(arena);
     if (!label_defined.resize_zeroed(prog.num_labels)) { err = "COMPILE_ARENA_OOM"; return false; }
 
-    auto chk_v = [&](uint16_t v, bool want_flt, uint32_t idx) noexcept -> bool {
+    auto chk_v = [&](uint16_t v, OpBank want, uint32_t idx) noexcept -> bool {
         if (v == kInvalidVReg) return true;
         if (v >= prog.num_vregs) {
             err = fmt_verify_err(arena, "VERIFY_VREG_OOB", "VERIFY_VREG_OOB_AT_%u", idx);
             return false;
         }
-        if ((prog.vreg_is_float[v] != 0) != want_flt) {
+        if (!bank_matches(prog.vreg_bank(v), want)) {
             err = fmt_verify_err(arena, "VERIFY_BANK_MISMATCH", "VERIFY_BANK_MISMATCH_V%u_AT_%u", v, idx);
             return false;
         }
@@ -236,6 +160,11 @@ bool verify_mach_program(const MachProgram& prog, const char*& err) noexcept {
 
     for (uint32_t i = 0; i < prog.insts.size(); ++i) {
         const auto& ins = prog.insts[i];
+        if (static_cast<size_t>(ins.op) >= K_MACH_OP_COUNT) {
+            err = fmt_verify_err(arena, "VERIFY_OP_OOB", "VERIFY_OP_OOB_AT_%u", i);
+            return false;
+        }
+        const auto& desc = K_MACH_OP_TABLE[static_cast<uint8_t>(ins.op)];
         if (ins.op == MachOp::Label) {
             if (ins.target_label >= prog.num_labels) { err = "VERIFY_LABEL_DEF_OOB"; return false; }
             label_defined[ins.target_label] = 1u;
@@ -245,9 +174,7 @@ bool verify_mach_program(const MachProgram& prog, const char*& err) noexcept {
             err = fmt_verify_err(arena, "VERIFY_BRANCH_TARGET_OOB", "VERIFY_BRANCH_TARGET_OOB_AT_%u", i);
             return false;
         }
-        if ((ins.op == MachOp::LoadConstPool || ins.op == MachOp::LoadConstF64 ||
-             ins.op == MachOp::CallConstPtrI64 || ins.op == MachOp::CallConstPtrF64 ||
-             ins.op == MachOp::CallConstPtrBoxF64) &&
+        if ((desc.flags & mach_op_flags::CONST_POOL) != 0u &&
             ins.const_idx >= prog.const_pool.size()) {
             err = fmt_verify_err(arena, "VERIFY_CONST_IDX_OOB", "VERIFY_CONST_IDX_OOB_AT_%u", i);
             return false;
@@ -295,11 +222,11 @@ bool verify_mach_program(const MachProgram& prog, const char*& err) noexcept {
             err = fmt_verify_err(arena, "VERIFY_TAIL_JUMP_INVALID", "VERIFY_TAIL_JUMP_INVALID_AT_%u", i);
             return false;
         }
-        if (!chk_v(ins.dst, dst_is_float(ins), i) ||
-            !chk_v(ins.lhs, lhs_is_float(ins), i) ||
-            !chk_v(ins.rhs, rhs_is_float(ins), i) ||
-            !chk_v(read_aux_vreg(ins), false, i) ||
-            !chk_v(call_dst2(ins), dst2_is_float(ins), i)) {
+        if (!chk_v(ins.dst, mach_op_dst_bank(ins), i) ||
+            !chk_v(ins.lhs, mach_op_lhs_bank(ins), i) ||
+            !chk_v(ins.rhs, mach_op_rhs_bank(ins), i) ||
+            !chk_v(read_aux_vreg(ins), desc.aux_bank, i) ||
+            !chk_v(call_dst2(ins), mach_op_dst2_bank(ins), i)) {
             return false;
         }
         if (is_call_with_args(ins.op)) {
@@ -314,7 +241,12 @@ bool verify_mach_program(const MachProgram& prog, const char*& err) noexcept {
                     err = fmt_verify_err(arena, "VERIFY_CALL_ARG_OOB", "VERIFY_CALL_ARG_OOB_AT_%u", i);
                     return false;
                 }
-                if (prog.vreg_is_float[av]) ++cf; else ++cg;
+                const VRegBank ab = prog.vreg_bank(av);
+                if (ab == VRegBank::Vec) {
+                    err = fmt_verify_err(arena, "VERIFY_CALL_ARG_BANK", "VERIFY_CALL_ARG_BANK_AT_%u", i);
+                    return false;
+                }
+                if (ab == VRegBank::Fpr64) ++cf; else ++cg;
             }
             if (ins.op == MachOp::TailJumpBundleEntry && (cg > 6u || cf > 8u)) {
                 err = "VERIFY_TAIL_JUMP_REG_ARITY_OOB";
@@ -341,8 +273,10 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Al
     if (arena.oom()) return;
 
     plan.max_stage_slots = std::max<uint32_t>(8u, uint32_t(prog.num_params) + 1u);
-    for (uint16_t v = 0; v < nv; ++v)
-        plan.vregs[v] = {v, prog.vreg_is_float[v] != 0, false, 0xFF, 0, ninst, 0};
+    for (uint16_t v = 0; v < nv; ++v) {
+        const VRegBank bank = prog.vreg_bank(v);
+        plan.vregs[v] = {v, bank, bank == VRegBank::Fpr64, false, 0xFF, 0, ninst, 0};
+    }
 
     if (ninst == 0 || nv == 0) return;
 
@@ -363,7 +297,7 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Al
             plan.max_stage_slots = std::max<uint32_t>(plan.max_stage_slots, uint32_t(ins.num_call_args) + 1u);
             uint32_t cg = 0, cf = 0;
             for (uint16_t av : prog.call_args_of(ins)) {
-                if (prog.vreg_is_float[av]) ++cf; else ++cg;
+                if (prog.vreg_bank(av) == VRegBank::Fpr64) ++cf; else ++cg;
             }
             const uint32_t st_args = (cg > spec.num_arg_gprs ? cg - spec.num_arg_gprs : 0u) +
                                      (cf > spec.num_arg_fprs ? cf - spec.num_arg_fprs : 0u);
@@ -424,10 +358,11 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Al
     for (uint8_t p = 0; p < prog.num_params && p < nv; ++p)
         if ((live_in[p >> 6] >> (p & 63)) & 1ULL) touch(p, 0);
 
-    ArenaVec<uint32_t> touch_cnt(arena), hot_xcalls(arena), forbidden_gpr(arena);
+    ArenaVec<uint32_t> touch_cnt(arena), hot_xcalls(arena), any_xcalls(arena), forbidden_gpr(arena);
     ArenaVec<int8_t> pref_reg(arena);
     ArenaVec<uint16_t> coalesce_src(arena), order(arena);
     if (!touch_cnt.resize_zeroed(nv) || !hot_xcalls.resize_zeroed(nv) ||
+        !any_xcalls.resize_zeroed(nv) ||
         !forbidden_gpr.resize(nv, prog.needs_tls ? (1u << spec.tls_gpr) : 0u) ||
         !pref_reg.resize(nv, int8_t(-1)) || !coalesce_src.resize(nv, kInvalidVReg) ||
         !order.reserve(nv)) {
@@ -467,7 +402,7 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Al
     }
 
     for (uint32_t cp : all_calls) {
-        if (prog.insts[cp].is_cold_call) continue;
+        const bool is_cold = prog.insts[cp].is_cold_call != 0;
         const uint64_t* in_r  = &live_in[size_t(cp) * words];
         const uint64_t* out_r = &live_out[size_t(cp) * words];
         const uint16_t cdst = prog.insts[cp].dst, cdst2 = call_dst2(prog.insts[cp]);
@@ -475,7 +410,10 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Al
             uint64_t m = in_r[w] & out_r[w];
             while (m) {
                 uint16_t v = uint16_t(w * 64 + unsigned(__builtin_ctzll(m)));
-                if (v < nv && v != cdst && v != cdst2) ++hot_xcalls[v];
+                if (v < nv && v != cdst && v != cdst2) {
+                    ++any_xcalls[v];
+                    if (!is_cold) ++hot_xcalls[v];
+                }
                 m &= (m - 1ULL);
             }
         }
@@ -484,7 +422,7 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Al
     {
         uint8_t gi = 0, fi = 0;
         for (uint8_t p = 0; p < prog.num_params && p < nv; ++p) {
-            if (prog.vreg_is_float[p]) {
+            if (prog.vreg_bank(p) == VRegBank::Fpr64) {
                 if (fi < spec.num_arg_fprs) pref_reg[p] = int8_t(spec.arg_fprs[fi]);
                 ++fi;
             } else {
@@ -511,14 +449,18 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Al
                 }
             }
         }
-        const bool want_coalesce = (spec.arch == TargetArch::X86_64)
+        const uint32_t op_flags = K_MACH_OP_TABLE[static_cast<uint8_t>(ins.op)].flags;
+        const bool want_aux_coalesce = (op_flags & mach_op_flags::COALESCE_AUX) != 0u;
+        const bool want_lhs_coalesce = (spec.arch == TargetArch::X86_64)
             ? is_two_addr_op(ins.op)
             : (ins.op == MachOp::MovReg || ins.op == MachOp::MovF64);
-        if (want_coalesce && ins.dst < nv && ins.lhs < nv &&
-            plan.vregs[ins.lhs].live_end == i &&
-            (((live_out[size_t(i) * words + (ins.lhs >> 6)] >> (ins.lhs & 63)) & 1ULL) == 0) &&
+        const uint16_t csrc = want_aux_coalesce ? ins.fn_vreg
+                                                : (want_lhs_coalesce ? ins.lhs : kInvalidVReg);
+        if (csrc < nv && ins.dst < nv &&
+            plan.vregs[csrc].live_end == i &&
+            (((live_out[size_t(i) * words + (csrc >> 6)] >> (csrc & 63)) & 1ULL) == 0) &&
             coalesce_src[ins.dst] == kInvalidVReg) {
-            coalesce_src[ins.dst] = ins.lhs;
+            coalesce_src[ins.dst] = csrc;
         }
         if (ins.op == MachOp::RetI64 && ins.lhs < nv && pref_reg[ins.lhs] < 0) pref_reg[ins.lhs] = int8_t(spec.ret0_gpr);
         if (ins.op == MachOp::RetF64 && ins.lhs < nv && pref_reg[ins.lhs] < 0) pref_reg[ins.lhs] = int8_t(spec.ret0_fpr);
@@ -546,7 +488,7 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Al
     ArenaVec<OccNode> occ_nodes(arena);
     if (!occ_nodes.reserve(nv)) return;
 
-    auto run_bank = [&](bool flt, const uint8_t* regs, uint8_t nregs, uint32_t cmask, uint32_t& used_c) noexcept {
+    auto run_bank = [&](VRegBank bank, const uint8_t* regs, uint8_t nregs, uint32_t cmask, uint32_t& used_c) noexcept {
         uint32_t pool_mask = 0;
         for (uint8_t k = 0; k < nregs; ++k) pool_mask |= (1u << regs[k]);
         int32_t occ_head[32];
@@ -563,9 +505,10 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Al
         };
         for (uint16_t v : order) {
             auto& vi = plan.vregs[v];
-            if (vi.is_float != flt) continue;
-            const uint32_t hc = hot_xcalls[v];
-            const uint32_t forb = flt ? 0u : forbidden_gpr[v];
+            if (vi.bank != bank) continue;
+            // ARM64 v8..v15 only preserve low 64 bits across calls, so Vec uses `any_xcalls`.
+            const uint32_t hc = (bank == VRegBank::Vec) ? any_xcalls[v] : hot_xcalls[v];
+            const uint32_t forb = (bank == VRegBank::Gpr64) ? forbidden_gpr[v] : 0u;
             int ch = -1;
 
             int hint = -1;
@@ -618,9 +561,9 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Al
             }
         }
     };
-    run_bank(false, spec.alloc_gprs.data(), spec.num_alloc_gprs, spec.callee_saved_gpr_mask, plan.used_callee_gpr);
+    run_bank(VRegBank::Gpr64, spec.alloc_gprs.data(), spec.num_alloc_gprs, spec.callee_saved_gpr_mask, plan.used_callee_gpr);
     if (arena.oom()) return;
-    run_bank(true, spec.alloc_fprs.data(), spec.num_alloc_fprs, spec.callee_saved_fpr_mask, plan.used_callee_fpr);
+    run_bank(VRegBank::Fpr64, spec.alloc_fprs.data(), spec.num_alloc_fprs, spec.callee_saved_fpr_mask, plan.used_callee_fpr);
     if (arena.oom()) return;
 
     for (uint32_t cp : all_calls) {
@@ -628,17 +571,19 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Al
         const uint64_t* in_r  = &live_in[size_t(cp) * words];
         const uint64_t* out_r = &live_out[size_t(cp) * words];
         const uint16_t cdst2 = call_dst2(ins);
-        uint32_t gm = 0, fm = 0;
+        uint32_t gm = 0, fm = 0, vm = 0;
         for (const auto& vi : plan.vregs) {
             if (vi.spilled || vi.phys_reg == 0xFF || vi.vreg == ins.dst || vi.vreg == cdst2) continue;
             if (((in_r[vi.vreg >> 6] & out_r[vi.vreg >> 6]) >> (vi.vreg & 63)) & 1ULL) {
-                if (!vi.is_float && !((spec.callee_saved_gpr_mask >> vi.phys_reg) & 1u))
+                if (vi.bank == VRegBank::Gpr64 && !((spec.callee_saved_gpr_mask >> vi.phys_reg) & 1u))
                     gm |= (1u << vi.phys_reg);
-                else if (vi.is_float && !((spec.callee_saved_fpr_mask >> vi.phys_reg) & 1u))
+                else if (vi.bank == VRegBank::Fpr64 && !((spec.callee_saved_fpr_mask >> vi.phys_reg) & 1u))
                     fm |= (1u << vi.phys_reg);
+                else if (vi.bank == VRegBank::Vec)
+                    vm |= (1u << vi.phys_reg);
             }
         }
-        plan.call_saves[cp] = {gm, fm};
+        plan.call_saves[cp] = {gm, fm, vm};
         uint32_t cnt = uint32_t(__builtin_popcount(gm) + __builtin_popcount(fm));
         if (cnt > plan.max_call_save_slots) plan.max_call_save_slots = cnt;
     }
