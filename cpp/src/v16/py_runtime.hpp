@@ -42,13 +42,17 @@ inline void arena_leave(uint64_t mark) noexcept {
 } // namespace v16::rt::detail
 #endif
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <string>
 #include <string_view>
-#include <algorithm>
 #include <vector>
 
 namespace v16::rt {
@@ -123,47 +127,71 @@ inline bool for_each_bytecode(PyCodeObject* co, Fn&& cb) {
     return true;
 }
 
+inline constexpr int64_t SMALL_INT_MIN = -5;
+inline constexpr int64_t SMALL_INT_MAX = 256;
+inline constexpr size_t SMALL_INT_COUNT = static_cast<size_t>(SMALL_INT_MAX - SMALL_INT_MIN + 1);
+inline constexpr int64_t MAX_ARENA_TENSOR_LEAVES = (1LL << 20);
+inline constexpr int64_t MAX_ARENA_TENSOR_ELEMS = (1LL << 27);
+
 inline PyObject* get_common_const(int idx) noexcept {
-    static PyObject* tbl[32] = {};
-    static int count = -1;
-    if (count < 0) {
-        count = 0;
+    struct CommonConstTable {
+        PyObject* tbl[32] = {};
+        int count = 0;
+    };
+    static std::atomic<const CommonConstTable*> s_cache{nullptr};
+    const CommonConstTable* cache = s_cache.load(std::memory_order_acquire);
+    if (!cache) {
+        auto* built = new (std::nothrow) CommonConstTable{};
+        if (!built) return nullptr;
         if (PyObject* mod = PyImport_ImportModule("opcode")) {
             if (PyObject* lst = PyObject_GetAttrString(mod, "_common_constants")) {
                 if (PySequence_Check(lst)) {
                     Py_ssize_t n = PySequence_Size(lst);
-                    for (Py_ssize_t i = 0; i < n && i < 32; ++i) tbl[count++] = PySequence_GetItem(lst, i);
+                    for (Py_ssize_t i = 0; i < n && i < 32; ++i) {
+                        built->tbl[built->count++] = PySequence_GetItem(lst, i);
+                    }
                 }
                 Py_DECREF(lst);
             }
             Py_DECREF(mod);
         }
         PyErr_Clear();
+        const CommonConstTable* exp = nullptr;
+        if (s_cache.compare_exchange_strong(exp, built, std::memory_order_release, std::memory_order_acquire)) {
+            cache = built;
+        } else {
+            for (int i = 0; i < built->count; ++i) Py_XDECREF(built->tbl[i]);
+            delete built;
+            cache = exp;
+        }
     }
-    return (idx >= 0 && idx < count) ? tbl[idx] : nullptr;
+    return (cache && idx >= 0 && idx < cache->count) ? cache->tbl[idx] : nullptr;
+}
+
+inline PyObject* const* fast_small_int_table() noexcept {
+    static const std::array<PyObject*, SMALL_INT_COUNT> TBL = []() noexcept {
+        std::array<PyObject*, SMALL_INT_COUNT> arr{};
+        for (int64_t i = SMALL_INT_MIN; i <= SMALL_INT_MAX; ++i) {
+            arr[static_cast<size_t>(i - SMALL_INT_MIN)] = PyLong_FromLong(static_cast<long>(i));
+        }
+        return arr;
+    }();
+    return TBL.data();
 }
 
 inline PyObject* const* small_int_table() noexcept {
-    static PyObject* tbl[257] = {};
-    static bool ok = false;
-    if (!ok) { for (int i = 0; i <= 256; ++i) tbl[i] = PyLong_FromLong(i); ok = true; }
-    return tbl;
-}
-
-
-inline PyObject* const* fast_small_int_table() noexcept {
-    static PyObject* tbl[2305] = {};
-    static bool ok = false;
-    if (!ok) {
-        for (int i = -256; i <= 2048; ++i) tbl[i + 256] = PyLong_FromLong(i);
-        ok = true;
-    }
-    return tbl;
+    return fast_small_int_table() + static_cast<size_t>(-SMALL_INT_MIN);
 }
 
 inline PyObject* fast_box_small_i64(int64_t v) noexcept {
-    if (v >= -256 && v <= 2048) return Py_NewRef(fast_small_int_table()[v + 256]);
+    if (v >= SMALL_INT_MIN && v <= SMALL_INT_MAX) {
+        return Py_NewRef(fast_small_int_table()[static_cast<size_t>(v - SMALL_INT_MIN)]);
+    }
     return PyLong_FromLongLong(v);
+}
+
+inline bool instance_has_no_shadowing_attr(PyObject* self, PyTypeObject* tp, PyObject* name) noexcept {
+    return v16::core::instance_has_no_shadowing_attr(self, tp, name);
 }
 
 struct PicAttrLayout {
@@ -241,35 +269,71 @@ inline ArenaTensorShape inspect_sample_list_tensor(PyObject* obj) noexcept {
 }
 
 inline PyTypeObject* get_array_type() noexcept {
-    static PyTypeObject* cached = nullptr;
+    static std::atomic<PyTypeObject*> s_cached{nullptr};
+    PyTypeObject* cached = s_cached.load(std::memory_order_acquire);
     if (cached) return cached;
     PyObject* m = PyImport_ImportModule("array");
     if (m) {
         PyObject* c = PyObject_GetAttrString(m, "array");
-        if (c && PyType_Check(c)) cached = reinterpret_cast<PyTypeObject*>(c);
-        Py_XDECREF(c);
         Py_DECREF(m);
+        if (c && PyType_Check(c)) {
+            auto* tp = reinterpret_cast<PyTypeObject*>(c);
+            PyTypeObject* exp = nullptr;
+            if (s_cached.compare_exchange_strong(exp, tp, std::memory_order_release, std::memory_order_acquire)) {
+                return tp; // Ownership of `c` transfers to process-lifetime cache (never dangling)
+            }
+            Py_DECREF(c);
+            return exp;
+        }
+        Py_XDECREF(c);
     }
     PyErr_Clear();
-    return cached;
+    return s_cached.load(std::memory_order_acquire);
 }
 
 inline const void* get_array_double_descr() noexcept {
-    static const void* cached = nullptr;
+    static std::atomic<const void*> s_cached{nullptr};
+    const void* cached = s_cached.load(std::memory_order_acquire);
     if (cached) return cached;
     if (PyTypeObject* atp = get_array_type()) {
-        PyObject* args = Py_BuildValue("(s)", "d");
-        if (args) {
-            PyObject* inst = PyObject_Call(reinterpret_cast<PyObject*>(atp), args, nullptr);
-            Py_DECREF(args);
-            if (inst) {
-                cached = *reinterpret_cast<const void* const*>(reinterpret_cast<const char*>(inst) + 40);
-                Py_DECREF(inst);
+        PyObject* init_list = PyList_New(1);
+        PyObject* one = init_list ? PyFloat_FromDouble(1.0) : nullptr;
+        if (init_list && one) {
+            PyList_SET_ITEM(init_list, 0, one);
+            PyObject* args = Py_BuildValue("(sO)", "d", init_list);
+            Py_DECREF(init_list);
+            if (args) {
+                PyObject* inst = PyObject_Call(reinterpret_cast<PyObject*>(atp), args, nullptr);
+                Py_DECREF(args);
+                if (inst) {
+                    Py_buffer view{};
+                    const void* descr = nullptr;
+                    if (PyObject_GetBuffer(inst, &view, PyBUF_SIMPLE) == 0) {
+                        const void* item_ptr = *reinterpret_cast<void* const*>(
+                            reinterpret_cast<const char*>(inst) + abi::PYARRAY_ITEM_OFF);
+                        if (item_ptr == view.buf) {
+                            descr = *reinterpret_cast<const void* const*>(
+                                reinterpret_cast<const char*>(inst) + abi::PYARRAY_DESCR_OFF);
+                        }
+                        PyBuffer_Release(&view);
+                    }
+                    Py_DECREF(inst);
+                    if (descr) {
+                        const void* exp = nullptr;
+                        if (s_cached.compare_exchange_strong(exp, descr, std::memory_order_release, std::memory_order_acquire)) {
+                            return descr;
+                        }
+                        return exp;
+                    }
+                }
             }
+        } else {
+            Py_XDECREF(init_list);
+            Py_XDECREF(one);
         }
         PyErr_Clear();
     }
-    return cached;
+    return s_cached.load(std::memory_order_acquire);
 }
 
 // PEP 649 / 749 Lazy Annotation Reader (`annotationlib.Format.FORWARDREF = 3`)
@@ -416,7 +480,7 @@ inline bool verify_cpython_ic_contract(std::string& out_detail) noexcept {
             } else if (rop == LOAD_ATTR_SLOT) {
                 IcAttrHint h = rt::read_ic_attr(rop, &bc[pc + 1]);
                 PyObject* actual = h.valid ? *reinterpret_cast<PyObject* const*>(reinterpret_cast<const char*>(ps) + h.byte_offset) : nullptr;
-                if (!h.valid || !h.is_slot || h.tp_ver != Py_TYPE(ps)->tp_version_tag || h.byte_offset < 16 || actual != exp_sb) {
+                if (!h.valid || !h.is_slot || h.tp_ver != Py_TYPE(ps)->tp_version_tag || h.byte_offset < abi::PYOBJECT_SIZE || actual != exp_sb) {
                     ok = false; out_detail = "LOAD_ATTR_SLOT_DRIFT";
                 } else saw_slot = true;
             } else if (rop == LOAD_ATTR_METHOD_WITH_VALUES) {
@@ -549,8 +613,136 @@ inline PyObject* v16_rt_box_bool(int64_t b) noexcept { return Py_NewRef(b ? Py_T
 inline PyObject* v16_rt_incref(PyObject* o) noexcept { Py_XINCREF(o); return o; }
 inline int64_t   v16_rt_decref(PyObject* o) noexcept { Py_XDECREF(o); return 0; }
 
-inline int64_t v16_rt_floordiv_i64(int64_t a, int64_t b) noexcept { int64_t q = a / b, r = a % b; if (r && ((r ^ b) < 0)) --q; return q; }
-inline int64_t v16_rt_mod_i64(int64_t a, int64_t b) noexcept { int64_t r = a % b; if (r && ((r ^ b) < 0)) r += b; return r; }
+inline int64_t v16_rt_floordiv_i64(int64_t a, int64_t b) noexcept {
+    if (b == -1) return (a == INT64_MIN) ? 0 : -a; // Caller guards (a == INT64_MIN && b == -1)
+    int64_t q = a / b, r = a % b;
+    if (r && ((r ^ b) < 0)) --q;
+    return q;
+}
+inline int64_t v16_rt_mod_i64(int64_t a, int64_t b) noexcept {
+    if (b == -1) return 0; // Avoids INT64_MIN % -1 UB/SIGFPE
+    int64_t r = a % b;
+    if (r && ((r ^ b) < 0)) r += b;
+    return r;
+}
+inline double v16_rt_float_floordiv(double a, double b) noexcept {
+    // Exact Stock CPython `float_divmod` floor-quotient algorithm (Objects/floatobject.c)
+    double mod = std::fmod(a, b);
+    double div = (a - mod) / b;
+    if (mod != 0.0) {
+        if ((b < 0.0) != (mod < 0.0)) {
+            mod += b;
+            div -= 1.0;
+        }
+    }
+    if (div != 0.0) {
+        double floordiv = std::floor(div);
+        if (div - floordiv > 0.5) floordiv += 1.0;
+        return floordiv;
+    }
+    return std::copysign(0.0, a / b);
+}
+inline double v16_rt_pow_f64(double a, double b, int64_t* status_out) noexcept {
+    if (b == 0.0) { *status_out = 0; return 1.0; }
+    if (a == 0.0 && b < 0.0 && std::isfinite(b)) {
+        PyErr_SetString(PyExc_ZeroDivisionError, "zero to a negative power");
+        *status_out = 1;
+        return 0.0;
+    }
+    if (a < 0.0 && std::isfinite(a) && std::isfinite(b) && b != std::floor(b)) {
+        *status_out = 2; // Complex result -> caller delegates to PyNumber_Power
+        return 0.0;
+    }
+    double r = std::pow(a, b);
+    if (std::isinf(r) && std::isfinite(a) && std::isfinite(b)) {
+        PyErr_SetString(PyExc_OverflowError, "(34, 'Result too large')");
+        *status_out = 1;
+        return 0.0;
+    }
+    *status_out = 0;
+    return r;
+}
+inline int64_t v16_rt_raise_overflow() noexcept {
+    PyErr_SetString(PyExc_OverflowError, "(34, 'Result too large')");
+    return 0;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+inline void v16_rt_scale_bias_ieee_f64(
+    double* dst, const double* src, double scale, double bias, int64_t n, int64_t sb_flags) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    if (sb_flags == 1) {
+        for (int64_t i = 0; i < n; ++i) dst[i] = src[i] * scale;
+    } else if (sb_flags == 2) {
+        for (int64_t i = 0; i < n; ++i) dst[i] = src[i] + bias;
+    } else {
+        for (int64_t i = 0; i < n; ++i) {
+            const double prod = src[i] * scale;
+            dst[i] = prod + bias;
+        }
+    }
+}
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+inline double v16_rt_sum_ieee_f64(double acc, const double* src, int64_t n) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    int64_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        acc = acc + src[i];
+        acc = acc + src[i + 1];
+        acc = acc + src[i + 2];
+        acc = acc + src[i + 3];
+    }
+    for (; i < n; ++i) {
+        acc = acc + src[i];
+    }
+    return acc;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+inline double v16_rt_dot_ieee_f64(double acc, const double* a, const double* b, int64_t n) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    int64_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const double p0 = a[i] * b[i];
+        const double p1 = a[i + 1] * b[i + 1];
+        const double p2 = a[i + 2] * b[i + 2];
+        const double p3 = a[i + 3] * b[i + 3];
+        acc = acc + p0;
+        acc = acc + p1;
+        acc = acc + p2;
+        acc = acc + p3;
+    }
+    for (; i < n; ++i) {
+        const double p = a[i] * b[i];
+        acc = acc + p;
+    }
+    return acc;
+}
+inline PyObject* v16_rt_exc_save() noexcept { return PyErr_GetRaisedException(); }
+inline int64_t v16_rt_exc_restore(PyObject* exc) noexcept {
+    if (exc) {
+        if (PyErr_Occurred()) Py_DECREF(exc);
+        else PyErr_SetRaisedException(exc);
+    }
+    return 0;
+}
+inline PyObject* v16_rt_call_orig_self(PyObject* fn_obj, PyObject* const* args, int64_t nargs) noexcept {
+    return v16::call_orig_vectorcall(
+        reinterpret_cast<PyFunctionObject*>(fn_obj), args, static_cast<size_t>(nargs), nullptr);
+}
+inline int64_t v16_rt_method_unshadowed(PyObject* self, PyObject* name) noexcept {
+    return v16::rt::instance_has_no_shadowing_attr(self, Py_TYPE(self), name) ? 1 : 0;
+}
 
 inline int64_t v16_rt_raise_exc(PyObject* exc) noexcept {
     if (!exc) PyErr_SetString(PyExc_RuntimeError, "V16 raised error");
@@ -560,6 +752,15 @@ inline int64_t v16_rt_raise_exc(PyObject* exc) noexcept {
     return 0;
 }
 
+inline int64_t v16_rt_list_all_exact_f64(PyObject* o) noexcept {
+    if (!o || !PyList_CheckExact(o)) return 0;
+    const Py_ssize_t n = PyList_GET_SIZE(o);
+    PyObject** items = reinterpret_cast<PyListObject*>(o)->ob_item;
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        if (Py_TYPE(items[i]) != &PyFloat_Type) return 0;
+    }
+    return 1;
+}
 inline int64_t v16_rt_list_store_f64_slow(PyObject* lo, int64_t idx, uint64_t bits) noexcept {
     double d = 0.0; std::memcpy(&d, &bits, 8);
     PyObject* nf = PyFloat_FromDouble(d); if (!nf) return 0;
@@ -614,6 +815,20 @@ inline PyObject* v16_rt_binop(int64_t op, PyObject* a, PyObject* b) noexcept {
         case 26: return v16_rt_subscr(a, b);
         default: PyErr_SetString(PyExc_SystemError, "unknown binop"); return nullptr;
     }
+}
+
+inline PyObject* v16_rt_binop_i64_ovf(int64_t op, int64_t a, int64_t b) noexcept {
+    PyObject* pa = PyLong_FromLongLong(a);
+    if (!pa) return nullptr;
+    PyObject* pb = PyLong_FromLongLong(b);
+    if (!pb) {
+        Py_DECREF(pa);
+        return nullptr;
+    }
+    PyObject* res = v16_rt_binop(op, pa, pb);
+    Py_DECREF(pa);
+    Py_DECREF(pb);
+    return res;
 }
 
 inline int64_t v16_rt_richcmp(PyObject* a, PyObject* b, int64_t op) noexcept {
@@ -737,15 +952,17 @@ inline PyObject* v16_rt_load_deref(PyObject* fn_obj, int64_t idx) noexcept {
 }
 
 inline PyObject* v16_rt_alloc_heap_obj(PyTypeObject* tp) noexcept {
-    static PyObject* empty_tup = nullptr;
-    if (!empty_tup) empty_tup = PyTuple_New(0);
-    return PyBaseObject_Type.tp_new(tp, empty_tup, nullptr);
+    PyObject* empty_tup = PyTuple_New(0);
+    if (!empty_tup) return nullptr;
+    PyObject* obj = PyBaseObject_Type.tp_new(tp, empty_tup, nullptr);
+    Py_DECREF(empty_tup);
+    return obj;
 }
 
 inline PyObject* v16_rt_new_heap_instance(PyTypeObject* tp, PyObject* const* names, PyObject* const* fields, int64_t k) noexcept {
     PyObject* obj = v16_rt_alloc_heap_obj(tp);
     if (!obj) return nullptr;
-    if (v16::core::init_inline_values(obj, tp, fields, k)) {
+    if (v16::core::init_inline_values(obj, tp, names, fields, k)) {
         return obj;
     }
     for (int64_t i = 0; i < k; ++i) {
@@ -789,7 +1006,7 @@ inline PyObject* v16_rt_pic_getattr(PyObject* obj, v16::AttrPicSite* site, PyObj
                     e.slot_idx = lay.slot_idx;
                     e.kind = lay.is_slot ? 2 : 1;
                     e.can_store = lay.can_store ? 1 : 0;
-                    if (i == 0 && !lay.is_slot && tp->tp_basicsize == 16) {
+                    if (i == 0 && !lay.is_slot && tp->tp_basicsize == v16::abi::PYOBJECT_SIZE) {
                         site->fast_i16_tp = tp;
                         site->fast_i16_ver = ver;
                         site->fast_i16_off = lay.offset;
@@ -833,7 +1050,7 @@ inline int64_t v16_rt_pic_setattr(PyObject* obj, v16::AttrPicSite* site, PyObjec
                     e.slot_idx = lay.slot_idx;
                     e.kind = lay.is_slot ? 2 : 1;
                     e.can_store = lay.can_store ? 1 : 0;
-                    if (i == 0 && !lay.is_slot && tp->tp_basicsize == 16) {
+                    if (i == 0 && !lay.is_slot && tp->tp_basicsize == v16::abi::PYOBJECT_SIZE) {
                         site->fast_i16_tp = tp;
                         site->fast_i16_ver = ver;
                         site->fast_i16_off = lay.offset;
@@ -922,13 +1139,87 @@ inline int64_t v16_rt_pic_setattr_i64(PyObject* obj, v16::AttrPicSite* site, int
     return ok;
 }
 
+inline void v16_rt_init_meth_pic_shadow(
+    v16::MethPicEntry& e, PyTypeObject* tp, PyObject* meth_name) noexcept {
+    e.shadow_mode = 0;
+    e.shadow_dk_ptr = nullptr;
+    e.shadow_nentries = -1;
+    e.shadow_match_idx = -1;
+    e.shadow_nentries_off = 0;
+    if (!tp || tp->tp_getattro != PyObject_GenericGetAttr) return;
+    if (!(tp->tp_flags & Py_TPFLAGS_MANAGED_DICT) && tp->tp_dictoffset == 0) {
+        e.shadow_mode = 1;
+        return;
+    }
+#if !defined(Py_GIL_DISABLED)
+    const auto sg = v16::core::inspect_inline_shadow_guard(tp, meth_name);
+    if (sg.ok) {
+        e.shadow_mode = 2;
+        e.shadow_dk_ptr = sg.dk_ptr;
+        e.shadow_match_idx = sg.match_idx;
+        e.shadow_nentries_off = sg.dk_nentries_off;
+        e.shadow_nentries = sg.nentries;
+    }
+#else
+    (void)meth_name;
+#endif
+}
+
+inline bool v16_rt_meth_pic_unshadowed(
+    const v16::MethPicEntry& e, PyObject* self, PyTypeObject* tp, PyObject* meth_name) noexcept {
+    if (__builtin_expect(e.shadow_mode == 1, 0)) return true;
+#if !defined(Py_GIL_DISABLED)
+    if (__builtin_expect(e.shadow_mode == 2, 1)) {
+        const auto* sb = reinterpret_cast<const char*>(self);
+        const auto* tb = reinterpret_cast<const char*>(tp);
+        if (__builtin_expect(
+                *reinterpret_cast<const void* const*>(sb + v16::abi::MANAGED_DICT_OFF) == nullptr &&
+                *reinterpret_cast<const uint8_t*>(sb + tp->tp_basicsize + v16::abi::PYDICTV_VALID_OFF) != 0 &&
+                *reinterpret_cast<const void* const*>(tb + v16::abi::PYHEAPTYPE_CACHED_KEYS_OFF) == e.shadow_dk_ptr,
+                1)) {
+            if (e.shadow_match_idx >= 0) {
+                return *reinterpret_cast<const void* const*>(
+                           sb + tp->tp_basicsize + v16::abi::PYDICTV_VALUES_OFF +
+                           static_cast<Py_ssize_t>(e.shadow_match_idx) * 8) == nullptr;
+            }
+            const int64_t cur_ne = *reinterpret_cast<const int64_t*>(
+                reinterpret_cast<const char*>(e.shadow_dk_ptr) + e.shadow_nentries_off);
+            if (__builtin_expect(cur_ne == e.shadow_nentries, 1)) return true;
+        }
+    }
+#endif
+    return v16::rt::instance_has_no_shadowing_attr(self, tp, meth_name);
+}
+
+#if !defined(Py_GIL_DISABLED)
+struct PicUnitRetireGuard {
+    static inline thread_local uint32_t depth = 0;
+    static inline thread_local std::vector<std::shared_ptr<v16::CompiledPyUnit>> deferred;
+    PicUnitRetireGuard() noexcept { ++depth; }
+    ~PicUnitRetireGuard() noexcept {
+        if (--depth == 0 && __builtin_expect(!deferred.empty(), 0)) {
+            std::vector<std::shared_ptr<v16::CompiledPyUnit>> tmp;
+            tmp.swap(deferred);
+            PyObject* exc = PyErr_GetRaisedException();
+            tmp.clear();
+            if (exc) PyErr_SetRaisedException(exc);
+        }
+    }
+    static void retire(std::shared_ptr<v16::CompiledPyUnit>& hold) noexcept {
+        if (!hold) return;
+        if (depth > 0) deferred.push_back(std::move(hold));
+        else hold.reset();
+    }
+};
+#endif
+
 inline PyObject* v16_rt_pic_vcmethod(
     v16::MethPicSite* site, PyObject* const* args, int64_t total_args, PyObject* kwnames) noexcept {
 #if !defined(Py_GIL_DISABLED)
     PyObject* self = args[0];
     PyTypeObject* tp = Py_TYPE(self);
     const uint32_t ver = tp->tp_version_tag;
-    if (__builtin_expect(ver != 0, 1)) {
+    if (__builtin_expect(ver != 0 && tp->tp_getattro == PyObject_GenericGetAttr, 1)) {
         for (int i = 0; i < 4; ++i) {
             auto& e = site->entries[i];
             if (e.tp == nullptr) {
@@ -938,47 +1229,75 @@ inline PyObject* v16_rt_pic_vcmethod(
                     e.tp_ver = ver;
                     e.fn = reinterpret_cast<PyFunctionObject*>(descr);
                     e.expected_nargs = -1;
+                    e.orig_vectorcall = nullptr;
+                    v16_rt_init_meth_pic_shadow(e, tp, site->meth_name);
                 } else {
                     break;
                 }
             }
             if (e.tp == tp) {
-                if (__builtin_expect(e.tp_ver == ver && e.fn != nullptr, 1)) {
+                if (__builtin_expect(
+                        e.tp_ver == ver && e.fn != nullptr &&
+                        v16_rt_meth_pic_unshadowed(e, self, tp, site->meth_name), 1)) {
                     if (__builtin_expect(kwnames == nullptr, 1)) {
                         if (__builtin_expect(e.native_entry != nullptr, 1)) {
                             if (__builtin_expect(
                                     total_args == e.expected_nargs &&
-                                    e.unit_ptr && e.unit_ptr->is_valid(), 1)) {
+                                    e.unit_ptr && e.unit_ptr->is_valid() &&
+                                    e.fn->func_code == e.unit_ptr->code_obj &&
+                                    e.fn->func_globals == e.unit_ptr->compiled_globals &&
+                                    e.fn->func_builtins == e.unit_ptr->compiled_builtins, 1)) {
+                                PyFunctionObject* fn_cur = e.fn;
+                                vectorcallfunc orig_vc = e.orig_vectorcall ? e.orig_vectorcall : e.unit_ptr->orig_vectorcall;
                                 int64_t bcode = 0;
-                                PyObject* res = e.native_entry(args, total_args, reinterpret_cast<void*>(e.fn), &bcode);
+                                PyObject* res = nullptr;
+                                {
+                                    PicUnitRetireGuard guard;
+                                    res = e.native_entry(args, total_args, reinterpret_cast<void*>(fn_cur), &bcode);
+                                }
                                 if (__builtin_expect(res != nullptr, 1)) return res;
                                 if (bcode == 0) return nullptr;
+                                PyErr_Clear();
                                 e.native_entry = nullptr;
                                 e.unit_ptr = nullptr;
-                                e.unit_hold.reset();
+                                PicUnitRetireGuard::retire(e.unit_hold);
                                 e.expected_nargs = -2;
+                                return orig_vc ? orig_vc(reinterpret_cast<PyObject*>(fn_cur), args, size_t(total_args), kwnames)
+                                               : v16::call_orig_vectorcall(fn_cur, args, size_t(total_args), kwnames);
                             } else {
                                 e.native_entry = nullptr;
                                 e.unit_ptr = nullptr;
-                                e.unit_hold.reset();
+                                PicUnitRetireGuard::retire(e.unit_hold);
                             }
                         } else if (e.expected_nargs != -2) {
                             int32_t st = 0;
                             v16::JitNativeEntryFn ne = nullptr;
                             std::shared_ptr<v16::CompiledPyUnit> uhold;
-                            if (v16::query_direct_jit_callee(e.fn, int32_t(total_args), ne, uhold, st)) {
+                            vectorcallfunc orig_vc = nullptr;
+                            if (v16::query_direct_jit_callee(e.fn, int32_t(total_args), ne, uhold, st, &orig_vc)) {
+                                PyFunctionObject* fn_cur = e.fn;
+                                vectorcallfunc bail_vc = orig_vc ? orig_vc : uhold->orig_vectorcall;
+                                PicUnitRetireGuard::retire(e.unit_hold);
                                 e.native_entry = ne;
+                                e.orig_vectorcall = bail_vc;
                                 e.unit_ptr = uhold.get();
                                 e.unit_hold = std::move(uhold);
                                 e.expected_nargs = int32_t(total_args);
                                 int64_t bcode = 0;
-                                PyObject* res = ne(args, total_args, reinterpret_cast<void*>(e.fn), &bcode);
+                                PyObject* res = nullptr;
+                                {
+                                    PicUnitRetireGuard guard;
+                                    res = ne(args, total_args, reinterpret_cast<void*>(fn_cur), &bcode);
+                                }
                                 if (__builtin_expect(res != nullptr, 1)) return res;
                                 if (bcode == 0) return nullptr;
+                                PyErr_Clear();
                                 e.native_entry = nullptr;
                                 e.unit_ptr = nullptr;
-                                e.unit_hold.reset();
+                                PicUnitRetireGuard::retire(e.unit_hold);
                                 e.expected_nargs = -2;
+                                return bail_vc ? bail_vc(reinterpret_cast<PyObject*>(fn_cur), args, size_t(total_args), kwnames)
+                                               : v16::call_orig_vectorcall(fn_cur, args, size_t(total_args), kwnames);
                             } else if (st == -2) {
                                 e.expected_nargs = -2;
                             }
@@ -1004,7 +1323,16 @@ inline PyObject* v16_rt_list_repeat_one(PyObject* item, int64_t n) noexcept {
     if (sz > 0) {
         PyObject** dst = reinterpret_cast<PyListObject*>(lst)->ob_item;
 #if !defined(Py_GIL_DISABLED) && !defined(Py_REF_DEBUG)
-        if (!_Py_IsImmortal(item)) item->ob_refcnt += sz;
+        if (!_Py_IsImmortal(item)) {
+            const uint64_t cur = static_cast<uint64_t>(item->ob_refcnt);
+            const uint64_t add = static_cast<uint64_t>(sz);
+            if (add >= static_cast<uint64_t>(_Py_IMMORTAL_MINIMUM_REFCNT) ||
+                cur + add >= static_cast<uint64_t>(_Py_IMMORTAL_MINIMUM_REFCNT)) {
+                item->ob_refcnt = _Py_IMMORTAL_INITIAL_REFCNT;
+            } else {
+                item->ob_refcnt = static_cast<decltype(item->ob_refcnt)>(cur + add);
+            }
+        }
         std::fill_n(dst, sz, item);
 #else
         for (Py_ssize_t i = 0; i < sz; ++i) dst[i] = Py_NewRef(item);
@@ -1119,19 +1447,14 @@ inline PyObject* v16_rt_box_f64_list(const double* buf, int64_t n) noexcept {
 // Works uniformly across `list[float]`, `memoryview('d')`, `array('d')`, and 1D `float64` buffers
 inline int64_t v16_rt_seq_len_f64(PyObject* obj) noexcept {
     if (PyList_CheckExact(obj)) return Py_SIZE(obj);
-    if (PyMemoryView_Check(obj)) {
-        const Py_buffer* v = PyMemoryView_GET_BUFFER(obj);
-        if (v->buf && v->itemsize == 8 && v->ndim <= 1 &&
-            (!v->strides || v->strides[0] == 8) && v->format && v->format[0] == 'd' && v->format[1] == '\0')
-            return int64_t(v->len / 8);
-        return -1;
-    }
     if (PyObject_CheckBuffer(obj)) {
         Py_buffer v{};
         if (PyObject_GetBuffer(obj, &v, PyBUF_FORMAT | PyBUF_STRIDES) == 0) {
-            bool ok = v.buf && v.itemsize == 8 && v.ndim == 1 &&
-                      (!v.strides || v.strides[0] == 8) && v.format && v.format[0] == 'd' && v.format[1] == '\0';
-            int64_t n = ok ? int64_t(v.len / 8) : -1;
+            const bool ok = v.buf != nullptr && v.len >= 0 && v.itemsize == 8 && v.ndim == 1 &&
+                            v.suboffsets == nullptr &&
+                            (!v.strides || v.strides[0] == 8) &&
+                            v.format && v.format[0] == 'd' && v.format[1] == '\0';
+            const int64_t n = ok ? int64_t(v.len / 8) : -1;
             PyBuffer_Release(&v);
             return n;
         }
@@ -1141,9 +1464,11 @@ inline int64_t v16_rt_seq_len_f64(PyObject* obj) noexcept {
 }
 
 inline const double* v16_rt_fetch_tile_f64(PyObject* obj, int64_t offset, int64_t count, double* dst) noexcept {
+    if (offset < 0 || count < 0) return nullptr;
     if (PyList_CheckExact(obj)) {
         auto* lst = reinterpret_cast<PyListObject*>(obj);
-        if (offset < 0 || offset + count > Py_SIZE(lst)) return nullptr;
+        const Py_ssize_t n = Py_SIZE(lst);
+        if (offset > n || count > n - offset) return nullptr;
         PyObject** items = lst->ob_item + offset;
         if (count > 0 && v16::substrate::host_simd_witness().select_reduction_kernels(size_t(count)).gather_typed_f64(
                              reinterpret_cast<void* const*>(items),
@@ -1163,15 +1488,22 @@ inline const double* v16_rt_fetch_tile_f64(PyObject* obj, int64_t offset, int64_
         }
         return dst;
     }
-    if (PyMemoryView_Check(obj)) {
-        const Py_buffer* v = PyMemoryView_GET_BUFFER(obj);
-        return static_cast<const double*>(v->buf) + offset;
-    }
     Py_buffer v{};
-    if (PyObject_GetBuffer(obj, &v, PyBUF_SIMPLE) == 0) {
-        if (count > 0) std::memcpy(dst, static_cast<const double*>(v.buf) + offset, size_t(count) * sizeof(double));
+    if (PyObject_GetBuffer(obj, &v, PyBUF_FORMAT | PyBUF_STRIDES) == 0) {
+        size_t end_elems = 0;
+        size_t end_bytes = 0;
+        const bool ok = v.buf != nullptr && v.len >= 0 && v.itemsize == 8 && v.ndim == 1 &&
+                        v.suboffsets == nullptr &&
+                        (!v.strides || v.strides[0] == 8) &&
+                        v.format && v.format[0] == 'd' && v.format[1] == '\0' &&
+                        !__builtin_add_overflow(static_cast<size_t>(offset), static_cast<size_t>(count), &end_elems) &&
+                        !__builtin_mul_overflow(end_elems, sizeof(double), &end_bytes) &&
+                        end_bytes <= static_cast<size_t>(v.len);
+        if (ok && count > 0) {
+            std::memcpy(dst, static_cast<const double*>(v.buf) + offset, static_cast<size_t>(count) * sizeof(double));
+        }
         PyBuffer_Release(&v);
-        return dst;
+        return ok ? dst : nullptr;
     }
     PyErr_Clear();
     return nullptr;
@@ -1212,9 +1544,7 @@ inline int64_t v16_rt_list_store_i64(PyObject* lst_o, int64_t idx, int64_t val) 
         const Py_ssize_t n = Py_SIZE(lst);
         int64_t adj = (idx < 0) ? (idx + n) : idx;
         if (adj >= 0 && adj < n) {
-            PyObject* nv = (val >= 0 && val <= 256)
-                ? Py_NewRef(v16::rt::small_int_table()[val])
-                : PyLong_FromLongLong(val);
+            PyObject* nv = v16::rt::fast_box_small_i64(val);
             if (!nv) return 0;
             PyObject* old = lst->ob_item[adj];
             lst->ob_item[adj] = nv;
@@ -1366,15 +1696,27 @@ inline int64_t v16_rt_unbox_arena_tensor(
 
     // Collect leaf PyListObject* pointers and verify rectangularity + non-aliasing
     int64_t outer_cnt = 1;
-    for (int d = 0; d < rank - 1; ++d) outer_cnt *= dims[d];
+    for (int d = 0; d < rank - 1; ++d) {
+        if (__builtin_mul_overflow(outer_cnt, dims[d], &outer_cnt) ||
+            outer_cnt > v16::rt::MAX_ARENA_TENSOR_LEAVES) {
+            return 0;
+        }
+    }
     const int64_t leaf_len = dims[rank - 1];
-    const int64_t total_elems = outer_cnt * leaf_len;
-    if (total_elems > (1LL << 27)) return 0; // Cap arena slice at 1 GiB
+    int64_t total_elems = 0;
+    if (__builtin_mul_overflow(outer_cnt, leaf_len, &total_elems) ||
+        total_elems > v16::rt::MAX_ARENA_TENSOR_ELEMS) {
+        return 0; // Cap arena slice at 1 GiB without overflow
+    }
 
     PyListObject* stack_leaves[64];
-    std::vector<PyListObject*> heap_leaves;
-    PyListObject** leaves = (outer_cnt <= 64) ? stack_leaves : nullptr;
-    if (!leaves) { heap_leaves.resize(size_t(outer_cnt)); leaves = heap_leaves.data(); }
+    std::unique_ptr<PyListObject*[]> heap_leaves;
+    PyListObject** leaves = stack_leaves;
+    if (outer_cnt > 64) {
+        heap_leaves.reset(new (std::nothrow) PyListObject*[static_cast<size_t>(outer_cnt)]);
+        if (!heap_leaves) return 0;
+        leaves = heap_leaves.get();
+    }
 
     if (rank == 1) {
         leaves[0] = reinterpret_cast<PyListObject*>(obj);
@@ -1420,10 +1762,14 @@ inline int64_t v16_rt_unbox_arena_tensor(
 
     if (outer_cnt > 1) {
         PyListObject* sorted_ptrs[64];
-        std::vector<PyListObject*> heap_sorted;
-        PyListObject** sp = (outer_cnt <= 64) ? sorted_ptrs : nullptr;
-        if (!sp) { heap_sorted.assign(leaves, leaves + outer_cnt); sp = heap_sorted.data(); }
-        else std::memcpy(sp, leaves, size_t(outer_cnt) * sizeof(PyListObject*));
+        std::unique_ptr<PyListObject*[]> heap_sorted;
+        PyListObject** sp = sorted_ptrs;
+        if (outer_cnt > 64) {
+            heap_sorted.reset(new (std::nothrow) PyListObject*[static_cast<size_t>(outer_cnt)]);
+            if (!heap_sorted) return 0;
+            sp = heap_sorted.get();
+        }
+        std::memcpy(sp, leaves, static_cast<size_t>(outer_cnt) * sizeof(PyListObject*));
         std::sort(sp, sp + outer_cnt);
         for (int64_t i = 1; i < outer_cnt; ++i)
             if (sp[i] == sp[i - 1]) return 0; // Self-aliased rows (`[[0]*N]*M`) -> bail cleanly!
@@ -1448,13 +1794,9 @@ inline int64_t v16_rt_unbox_arena_tensor(
                 continue;
             for (int64_t c = 0; c < leaf_len; ++c) {
                 PyObject* el = items[c];
-                uintptr_t tp = reinterpret_cast<uintptr_t>(Py_TYPE(el));
-                if (tp == flt_tp) row_dst[c] = PyFloat_AS_DOUBLE(el);
-                else if (tp == int_tp) {
-                    double dv = PyLong_AsDouble(el);
-                    if (dv == -1.0 && PyErr_Occurred()) { PyErr_Clear(); return 0; }
-                    row_dst[c] = dv;
-                } else return 0;
+                // Strict exact PyFloat only: never coerce int elements to float (preserves Python int vs float semantics).
+                if (reinterpret_cast<uintptr_t>(Py_TYPE(el)) != flt_tp) return 0;
+                row_dst[c] = PyFloat_AS_DOUBLE(el);
             }
         }
     } else if (kind == 2) {
@@ -1650,15 +1992,22 @@ inline int64_t v16_rt_validate_obj_list(
     const Py_ssize_t n = Py_SIZE(list_obj);
     PyObject** items = reinterpret_cast<PyListObject*>(list_obj)->ob_item;
     const bool inline_vals = (elem_tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) != 0;
+#if defined(Py_GIL_DISABLED)
+    if (inline_vals) return 0;
+#endif
     const Py_ssize_t bsz = elem_tp->tp_basicsize;
     for (Py_ssize_t i = 0; i < n; ++i) {
         PyObject* el = items[i];
         if (!el || Py_TYPE(el) != elem_tp) return 0;
         const char* base = reinterpret_cast<const char*>(el);
+#if !defined(Py_GIL_DISABLED)
         if (inline_vals) {
             uint8_t valid = *reinterpret_cast<const uint8_t*>(base + bsz + v16::abi::PYDICTV_VALID_OFF);
             if (!valid) return 0;
         }
+#else
+        (void)bsz;
+#endif
         for (int64_t k = 0; k < n_f64; ++k) {
             PyObject* fv = *reinterpret_cast<PyObject* const*>(base + f64_offs[k]);
             if (!fv || !PyFloat_CheckExact(fv)) return 0;

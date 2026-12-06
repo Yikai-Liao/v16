@@ -85,6 +85,8 @@ static_assert(_Py_IMMORTAL_MINIMUM_REFCNT == (1ULL << 31), "CPython 3.15 immorta
 inline constexpr int32_t PYTYPE_BASICSIZE_OFF = static_cast<int32_t>(offsetof(PyTypeObject, tp_basicsize));
 inline constexpr int32_t PYTYPE_FLAGS_OFF = static_cast<int32_t>(offsetof(PyTypeObject, tp_flags));
 inline constexpr int32_t PYTYPE_VERSION_TAG_OFF = static_cast<int32_t>(offsetof(PyTypeObject, tp_version_tag));
+inline constexpr int32_t PYTYPE_GETATTRO_OFF = static_cast<int32_t>(offsetof(PyTypeObject, tp_getattro));
+inline constexpr int32_t PYHEAPTYPE_CACHED_KEYS_OFF = static_cast<int32_t>(offsetof(PyHeapTypeObject, ht_cached_keys));
 
 inline constexpr int32_t PYTSTATE_EVAL_BREAKER_OFF = static_cast<int32_t>(offsetof(PyThreadState, eval_breaker));
 
@@ -98,8 +100,11 @@ inline constexpr int32_t PYLIST_ITEM_OFF = static_cast<int32_t>(offsetof(PyListO
 inline constexpr int32_t PYTUPLE_ITEM_OFF = static_cast<int32_t>(offsetof(PyTupleObject, ob_item));
 inline constexpr int32_t PYBYTES_SVAL_OFF = static_cast<int32_t>(offsetof(PyBytesObject, ob_sval));
 inline constexpr int32_t PYBYTEARRAY_START_OFF = static_cast<int32_t>(offsetof(PyByteArrayObject, ob_start));
+inline constexpr int32_t PYARRAY_ITEM_OFF = PYVAR_SIZE_OFF + 8;
+inline constexpr int32_t PYARRAY_DESCR_OFF = PYVAR_SIZE_OFF + 24;
 
 inline constexpr int32_t PYFUNC_GLOBALS_OFF = static_cast<int32_t>(offsetof(PyFunctionObject, func_globals));
+inline constexpr int32_t PYFUNC_BUILTINS_OFF = static_cast<int32_t>(offsetof(PyFunctionObject, func_builtins));
 inline constexpr int32_t PYFUNC_CODE_OFF = static_cast<int32_t>(offsetof(PyFunctionObject, func_code));
 inline constexpr int32_t PYFUNC_VECTORCALL_OFF = static_cast<int32_t>(offsetof(PyFunctionObject, vectorcall));
 inline constexpr int32_t PYFUNC_VERSION_OFF = static_cast<int32_t>(offsetof(PyFunctionObject, func_version));
@@ -111,8 +116,13 @@ static_assert(PYLONG_OB_DIGIT_OFF == PYOBJECT_SIZE + 8, "PyLongObject::ob_digit 
 static_assert(PYLONG_DIGIT_SIZE == 4, "CPython 3.15 PyLong digit must be 32-bit");
 static_assert(PYLIST_ITEM_OFF == PYVAR_SIZE_OFF + 8, "PyListObject::ob_item offset drift");
 static_assert(PYTUPLE_ITEM_OFF == PYVAR_SIZE_OFF + 16, "PyTupleObject::ob_item offset drift");
+static_assert(PYARRAY_ITEM_OFF == static_cast<int32_t>(sizeof(PyVarObject)), "arrayobject::ob_item offset drift");
+static_assert(PYARRAY_DESCR_OFF == static_cast<int32_t>(sizeof(PyVarObject) + 16), "arrayobject::ob_descr offset drift");
 static_assert(PYTYPE_BASICSIZE_OFF == PYVAR_SIZE_OFF + 16, "PyTypeObject::tp_basicsize offset drift");
+static_assert(PYTYPE_GETATTRO_OFF >= PYTYPE_BASICSIZE_OFF, "PyTypeObject::tp_getattro offset drift");
+static_assert(PYHEAPTYPE_CACHED_KEYS_OFF >= static_cast<int32_t>(sizeof(PyTypeObject)), "PyHeapTypeObject::ht_cached_keys offset drift");
 static_assert(PYTSTATE_EVAL_BREAKER_OFF >= 0, "PyThreadState::eval_breaker must be addressable");
+static_assert(PYFUNC_BUILTINS_OFF == PYFUNC_GLOBALS_OFF + 8, "PyFunctionObject::func_builtins offset drift");
 static_assert(PYFUNC_VECTORCALL_OFF >= PYOBJECT_SIZE, "PyFunctionObject::vectorcall offset drift");
 
 // ----------------------------------------------------------------------------
@@ -125,6 +135,7 @@ inline constexpr int32_t PYDICTV_VALID_OFF = 3;
 inline constexpr int32_t PYDICTV_VALUES_OFF = 8;
 
 #if defined(Py_BUILD_CORE)
+static_assert(sizeof(PyDictKeysObject::dk_nentries) == 8, "PyDictKeysObject::dk_nentries must be 64-bit");
 static_assert(offsetof(PyDictValues, capacity) == PYDICTV_CAPACITY_OFF, "PyDictValues::capacity offset drift");
 static_assert(offsetof(PyDictValues, size) == PYDICTV_SIZE_OFF, "PyDictValues::size offset drift");
 static_assert(offsetof(PyDictValues, embedded) == PYDICTV_EMBEDDED_OFF, "PyDictValues::embedded offset drift");

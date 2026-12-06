@@ -35,20 +35,20 @@ inline ExecutableCode materialize_single(const CompiledArtifact& art, std::strin
 
 // Unbox `PyObject*` -> `int64_t` (fast path for <=1-digit CPython 3.15 compact PyLong)
 inline uint16_t emit_unbox_i64(MachProgram& mp, uint16_t py_v, FrameSlot ok_slot, uint16_t bail_lbl, uint32_t line) {
-    uint16_t tp = mp.ld_i64(py_v, 8, line);
+    uint16_t tp = mp.ld_i64(py_v, abi::PYOBJECT_TYPE_OFF, line);
     uint16_t exp = mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(&PyLong_Type), "PyLong_Type"), line);
     mp.br_cmp(CondCode::Ne, tp, exp, bail_lbl, line); // Exact PyLong_Type check also rejects bool!
 
     uint16_t res = mp.new_vreg(false);
     mp.emit({.op = MachOp::MovImm64, .dst = res, .imm64 = 0, .py_line = line});
-    uint16_t tag = mp.ld_i64(py_v, 16, line);
+    uint16_t tag = mp.ld_i64(py_v, abi::PYLONG_LV_TAG_OFF, line);
     uint16_t ndig = mp.new_vreg(false);
     mp.emit({.op = MachOp::SarI64, .dst = ndig, .lhs = tag, .rhs = mp.imm_i64(3, line), .py_line = line});
     uint16_t slow_lbl = mp.new_label(), done_lbl = mp.new_label(), zero_lbl = mp.new_label();
     mp.br_cmp_imm(CondCode::Gt, ndig, 1, slow_lbl, line);
     mp.br_cmp_imm(CondCode::Eq, ndig, 0, zero_lbl, line);
     uint16_t d0 = mp.new_vreg(false);
-    mp.emit({.op = MachOp::LoadU32, .dst = d0, .lhs = py_v, .imm32 = 24, .py_line = line});
+    mp.emit({.op = MachOp::LoadU32, .dst = d0, .lhs = py_v, .imm32 = abi::PYLONG_OB_DIGIT_OFF, .py_line = line});
     uint16_t sgn = mp.bin_i64(MachOp::AndI64, tag, mp.imm_i64(3, line), line);
     uint16_t neg_d0 = mp.new_vreg(false);
     mp.emit({.op = MachOp::NegI64, .dst = neg_d0, .lhs = d0, .py_line = line});
@@ -76,11 +76,11 @@ inline uint16_t emit_unbox_i64(MachProgram& mp, uint16_t py_v, FrameSlot ok_slot
 inline uint16_t emit_unbox_f64(MachProgram& mp, uint16_t py_v, FrameSlot ok_slot, uint16_t bail_lbl, uint32_t line, bool allow_int = true) {
     uint16_t res = mp.new_vreg(true);
     mp.emit({.op = MachOp::MovF64, .dst = res, .lhs = mp.imm_f64(0.0, line), .py_line = line});
-    uint16_t tp = mp.ld_i64(py_v, 8, line);
+    uint16_t tp = mp.ld_i64(py_v, abi::PYOBJECT_TYPE_OFF, line);
     uint16_t flt_tp = mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(&PyFloat_Type), "PyFloat_Type"), line);
     uint16_t chk_int = mp.new_label(), done = mp.new_label();
     mp.br_cmp(CondCode::Ne, tp, flt_tp, allow_int ? chk_int : bail_lbl, line);
-    uint16_t fv = mp.ld_f64(py_v, 16, line);
+    uint16_t fv = mp.ld_f64(py_v, abi::PYFLOAT_FVAL_OFF, line);
     mp.emit({.op = MachOp::MovF64, .dst = res, .lhs = fv, .py_line = line});
     mp.jmp(done, line);
     if (allow_int) {
@@ -102,6 +102,7 @@ struct TiledPattern {
     int seq_a = 0, seq_b = -1, len_param = -1;
     double scale = 1.0, bias = 0.0;
     uint32_t py_line = 0;
+    uint8_t sb_flags = 0; // bit 0: apply scale, bit 1: apply bias
 };
 
 inline TiledPattern detect_tiled_pattern(CompileArena& arena, PyFunctionObject* fn, PyCodeObject* co, const ParamHints& hints,
@@ -130,10 +131,10 @@ inline TiledPattern detect_tiled_pattern(CompileArena& arena, PyFunctionObject* 
         return (d.op == LOAD_FAST || d.op == LOAD_FAST_BORROW) && d.arg == slot;
     };
     auto is_zero_const = [&](const Dec& d) -> bool {
-        if (d.op == LOAD_SMALL_INT && d.arg == 0) return true;
         if (d.op == LOAD_CONST && d.arg < PyTuple_GET_SIZE(co->co_consts)) {
             PyObject* c = PyTuple_GET_ITEM(co->co_consts, d.arg);
-            return (PyFloat_CheckExact(c) && PyFloat_AS_DOUBLE(c) == 0.0) || (PyLong_CheckExact(c) && !PyBool_Check(c) && PyLong_AsLong(c) == 0);
+            // Require exact `+0.0` float accumulator: `0` (int) returns `int` on empty/int sequences!
+            return PyFloat_CheckExact(c) && PyFloat_AS_DOUBLE(c) == 0.0 && !std::signbit(PyFloat_AS_DOUBLE(c));
         }
         return false;
     };
@@ -218,15 +219,15 @@ inline TiledPattern detect_tiled_pattern(CompileArena& arena, PyFunctionObject* 
         size_t j = 8;
         double sc = 1.0, bi = 0.0, c1 = 0.0, c2 = 0.0;
         if (tail_ok && j + 3 == n - 6 && const_f64(ops[j], c1) && ops[j + 1].op == BINARY_OP && ops[j + 2].op == LIST_APPEND) {
-            if (ops[j + 1].arg == 5) { sc = c1; return {TiledKind::MapScaleBias, 0, -1, -1, sc, 0.0, line_at(ops[6].pc)}; }
-            if (ops[j + 1].arg == 0) { bi = c1; return {TiledKind::MapScaleBias, 0, -1, -1, 1.0, bi, line_at(ops[6].pc)}; }
-            if (ops[j + 1].arg == 10) { bi = -c1; return {TiledKind::MapScaleBias, 0, -1, -1, 1.0, bi, line_at(ops[6].pc)}; }
+            if (ops[j + 1].arg == 5) { sc = c1; return {TiledKind::MapScaleBias, 0, -1, -1, sc, 0.0, line_at(ops[6].pc), 1u}; }
+            if (ops[j + 1].arg == 0) { bi = c1; return {TiledKind::MapScaleBias, 0, -1, -1, 1.0, bi, line_at(ops[6].pc), 2u}; }
+            if (ops[j + 1].arg == 10) { bi = -c1; return {TiledKind::MapScaleBias, 0, -1, -1, 1.0, bi, line_at(ops[6].pc), 2u}; }
         }
         if (tail_ok && j + 5 == n - 6 && const_f64(ops[j], c1) && ops[j + 1].op == BINARY_OP && ops[j + 1].arg == 5 &&
             const_f64(ops[j + 2], c2) && ops[j + 3].op == BINARY_OP && (ops[j + 3].arg == 0 || ops[j + 3].arg == 10) &&
             ops[j + 4].op == LIST_APPEND) {
             sc = c1; bi = (ops[j + 3].arg == 10) ? -c2 : c2;
-            return {TiledKind::MapScaleBias, 0, -1, -1, sc, bi, line_at(ops[6].pc)};
+            return {TiledKind::MapScaleBias, 0, -1, -1, sc, bi, line_at(ops[6].pc), 3u};
         }
         (void)fn;
     }
@@ -235,7 +236,8 @@ inline TiledPattern detect_tiled_pattern(CompileArena& arena, PyFunctionObject* 
 
 inline bool try_compile_tiled_loop(CompileArena& arena, PyFunctionObject* fn, PyCodeObject* co, const ParamHints& hints,
                                    PyObject* const* sample_args, Py_ssize_t nargs, TargetArch arch,
-                                   bool materialize_exec, bool inspect_mode, CompiledPyUnit& unit) {
+                                   bool materialize_exec, bool inspect_mode, CompiledPyUnit& unit,
+                                   bool allow_fma = false, bool allow_fp_reassoc = false) {
     const TiledPattern pat = detect_tiled_pattern(arena, fn, co, hints, sample_args, nargs);
     if (pat.kind == TiledKind::None) return false;
     if (pat.kind == TiledKind::Dot1D && fn && fn->func_globals) {
@@ -287,10 +289,12 @@ inline bool try_compile_tiled_loop(CompileArena& arena, PyFunctionObject* fn, Py
         mp.br_cmp_imm(CondCode::Lt, v_nb, 0, bail_type, ln);
         if (pat.len_param >= 0) {
             uint16_t v_lp = mp.ld_i64(v_args, pat.len_param * 8, ln);
-            v_n = emit_unbox_i64(mp, v_lp, ok_slot, bail_type, ln);
+            uint16_t v_n_raw = emit_unbox_i64(mp, v_lp, ok_slot, bail_type, ln);
+            v_n = mp.new_vreg(false);
+            mp.emit({.op = MachOp::MovReg, .dst = v_n, .lhs = v_n_raw, .py_line = ln});
             uint16_t clamp0 = mp.new_label();
             mp.br_cmp_imm(CondCode::Ge, v_n, 0, clamp0, ln);
-            v_n = mp.imm_i64(0, ln);
+            mp.emit({.op = MachOp::MovImm64, .dst = v_n, .imm64 = 0, .py_line = ln});
             mp.mark(clamp0, ln);
             mp.br_cmp(CondCode::Gt, v_n, v_na, bail_type, ln);
             mp.br_cmp(CondCode::Gt, v_n, v_nb, bail_type, ln);
@@ -336,19 +340,37 @@ inline bool try_compile_tiled_loop(CompileArena& arena, PyFunctionObject* fn, Py
 
     const auto& tk = host_simd_witness().select_reduction_kernels(kL1TileElems);
     if (pat.kind == TiledKind::Sum1D) {
-        uint16_t part = emit_c_call(mp, MachOp::CallConstPtrF64, reinterpret_cast<void*>(tk.sum_f64), "hwy_tile::sum_f64", {pa, v_cnt}, ln);
-        uint16_t nxt = mp.bin_f64(MachOp::AddF64, v_acc, part, ln);
-        mp.emit({.op = MachOp::MovF64, .dst = v_acc, .lhs = nxt, .py_line = ln});
+        if (allow_fp_reassoc) {
+            uint16_t part = emit_c_call(mp, MachOp::CallConstPtrF64, reinterpret_cast<void*>(tk.sum_f64), "hwy_tile::sum_f64", {pa, v_cnt}, ln);
+            uint16_t nxt = mp.bin_f64(MachOp::AddF64, v_acc, part, ln);
+            mp.emit({.op = MachOp::MovF64, .dst = v_acc, .lhs = nxt, .py_line = ln});
+        } else {
+            uint16_t nxt = emit_c_call(mp, MachOp::CallConstPtrF64, reinterpret_cast<void*>(&v16_rt_sum_ieee_f64),
+                                       "v16_rt_sum_ieee_f64", {v_acc, pa, v_cnt}, ln);
+            mp.emit({.op = MachOp::MovF64, .dst = v_acc, .lhs = nxt, .py_line = ln});
+        }
     } else if (pat.kind == TiledKind::Dot1D) {
         uint16_t pb = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_fetch_tile_f64),
                                   "v16_rt_fetch_tile_f64", {v_sb, v_off, v_cnt, v_tb}, ln);
         mp.emit({.op = MachOp::BranchZero, .lhs = pb, .target_label = bail_clean, .py_line = ln});
-        uint16_t part = emit_c_call(mp, MachOp::CallConstPtrF64, reinterpret_cast<void*>(tk.dot_f64), "hwy_tile::dot_f64", {pa, pb, v_cnt}, ln);
-        uint16_t nxt = mp.bin_f64(MachOp::AddF64, v_acc, part, ln);
-        mp.emit({.op = MachOp::MovF64, .dst = v_acc, .lhs = nxt, .py_line = ln});
+        if (allow_fp_reassoc && allow_fma) {
+            uint16_t part = emit_c_call(mp, MachOp::CallConstPtrF64, reinterpret_cast<void*>(tk.dot_f64), "hwy_tile::dot_f64", {pa, pb, v_cnt}, ln);
+            uint16_t nxt = mp.bin_f64(MachOp::AddF64, v_acc, part, ln);
+            mp.emit({.op = MachOp::MovF64, .dst = v_acc, .lhs = nxt, .py_line = ln});
+        } else {
+            uint16_t nxt = emit_c_call(mp, MachOp::CallConstPtrF64, reinterpret_cast<void*>(&v16_rt_dot_ieee_f64),
+                                       "v16_rt_dot_ieee_f64", {v_acc, pa, pb, v_cnt}, ln);
+            mp.emit({.op = MachOp::MovF64, .dst = v_acc, .lhs = nxt, .py_line = ln});
+        }
     } else if (pat.kind == TiledKind::MapScaleBias) {
-        emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(tk.scale_bias_f64),
-                    "hwy_tile::scale_bias_f64", {v_tb, pa, v_scale, v_bias, v_cnt}, ln);
+        if (allow_fma && pat.sb_flags == 3u) {
+            emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(tk.scale_bias_f64),
+                        "hwy_tile::scale_bias_f64", {v_tb, pa, v_scale, v_bias, v_cnt}, ln);
+        } else {
+            emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_scale_bias_ieee_f64),
+                        "v16_rt_scale_bias_ieee_f64",
+                        {v_tb, pa, v_scale, v_bias, v_cnt, mp.imm_i64(pat.sb_flags, ln)}, ln);
+        }
         uint16_t ok = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_scatter_tile_f64),
                                   "v16_rt_scatter_tile_f64", {v_out_list, v_off, v_tb, v_cnt}, ln);
         mp.emit({.op = MachOp::BranchZero, .lhs = ok, .target_label = bail_exc, .py_line = ln});
@@ -391,9 +413,11 @@ inline bool try_compile_tiled_loop(CompileArena& arena, PyFunctionObject* fn, Py
     unit.target_arch = arch;
     unit.compile_ok = true;
     unit.native_code_bytes = art.code_size();
-    const char* kname = (pat.kind == TiledKind::Sum1D) ? "hwy_tile::sum_f64[8KiB]"
-                      : (pat.kind == TiledKind::Dot1D) ? "hwy_tile::dot_f64[8KiB]"
-                                                       : "hwy_tile::scale_bias_f64[8KiB]";
+    const char* kname = (pat.kind == TiledKind::Sum1D)
+                            ? (allow_fp_reassoc ? "hwy_tile::sum_f64[8KiB]" : "ieee_tile::sum_f64[8KiB]")
+                      : (pat.kind == TiledKind::Dot1D)
+                            ? ((allow_fp_reassoc && allow_fma) ? "hwy_tile::dot_f64[8KiB]" : "ieee_tile::dot_f64[8KiB]")
+                            : (allow_fma ? "hwy_tile::scale_bias_f64[8KiB]" : "ieee_tile::scale_bias_f64[8KiB]");
     unit.intrinsics.push_back({ln, "l1_tiled_highway_loop", kname});
     if (inspect_mode && unit.inspect_data) {
         unit.copy_inspect_const_pool(mp);

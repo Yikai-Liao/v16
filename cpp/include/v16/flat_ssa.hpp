@@ -105,8 +105,14 @@ struct MethPicEntry {
     int32_t expected_nargs = -1;
     PyFunctionObject* fn = nullptr;
     JitNativeEntryFn native_entry = nullptr;
+    vectorcallfunc orig_vectorcall = nullptr;
     struct CompiledPyUnit* unit_ptr = nullptr;
     std::shared_ptr<struct CompiledPyUnit> unit_hold;
+    const void* shadow_dk_ptr = nullptr;
+    int64_t shadow_nentries = -1;
+    int32_t shadow_match_idx = -1;
+    int32_t shadow_nentries_off = 0;
+    uint8_t shadow_mode = 0; // 0 = slow check, 1 = slotted (no instance dict), 2 = inline-values fast guard
 };
 
 struct alignas(64) MethPicSite {
@@ -184,6 +190,7 @@ struct CompiledPyUnit {
     PyObject* compiled_builtins = nullptr;
     void* self_native_fn = nullptr;
     vectorcallfunc vectorcall_entry = nullptr;
+    vectorcallfunc orig_vectorcall = nullptr;
     std::string error;
 
     std::array<ValType, 16> param_types{};
@@ -266,7 +273,9 @@ uint64_t current_type_watcher_epoch() noexcept;
 bool query_direct_jit_callee(
     PyFunctionObject* fn, int32_t total_args,
     JitNativeEntryFn& out_entry, std::shared_ptr<CompiledPyUnit>& out_unit,
-    int32_t& out_state) noexcept;
+    int32_t& out_state, vectorcallfunc* out_orig_vc = nullptr) noexcept;
+PyObject* call_orig_vectorcall(
+    PyFunctionObject* fn, PyObject* const* args, size_t nargsf, PyObject* kwnames) noexcept;
 
 std::shared_ptr<CompiledPyUnit> compile_python_function(
     PyFunctionObject* func_obj, PyCodeObject* code_obj,

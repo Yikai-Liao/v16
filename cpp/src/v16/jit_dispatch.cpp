@@ -354,6 +354,9 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
                     to_drop.push_back(std::move(unit));
                 } else {
                     retire_slot_locked(p, slot_idx);
+                    if (auto fit = funcs_.find(fn); fit != funcs_.end()) {
+                        unit->orig_vectorcall = fit->second.orig_vectorcall;
+                    }
                     s.unit = unit;
                     s.invalidated = false;
                     s.attempted = true;
@@ -875,8 +878,10 @@ std::shared_ptr<CompiledPyUnit> WatcherGraph::compile_dry_run(
 
 bool WatcherGraph::query_direct_callee(
     PyFunctionObject* fn, int32_t total_args, JitNativeEntryFn& out_entry,
-    std::shared_ptr<CompiledPyUnit>& out_unit, int32_t& out_state) noexcept {
+    std::shared_ptr<CompiledPyUnit>& out_unit, int32_t& out_state,
+    vectorcallfunc* out_orig_vc) noexcept {
     out_state = 0;
+    if (out_orig_vc) *out_orig_vc = nullptr;
     if (!fn || !fn->func_code || !PyCode_Check(fn->func_code)) {
         out_state = -2;
         return false;
@@ -904,8 +909,16 @@ bool WatcherGraph::query_direct_callee(
     }
     out_entry = reinterpret_cast<JitNativeEntryFn>(s.unit->self_native_fn);
     out_unit = s.unit;
+    if (out_orig_vc) *out_orig_vc = b.orig_vectorcall;
     out_state = 1;
     return true;
+}
+
+vectorcallfunc WatcherGraph::lookup_orig_vectorcall(PyFunctionObject* fn) const noexcept {
+    if (!fn) return nullptr;
+    std::lock_guard<std::mutex> lk(impl_->mu_);
+    auto it = impl_->funcs_.find(fn);
+    return (it != impl_->funcs_.end()) ? it->second.orig_vectorcall : nullptr;
 }
 
 uint64_t current_type_watcher_epoch() noexcept {
@@ -914,9 +927,19 @@ uint64_t current_type_watcher_epoch() noexcept {
 
 bool query_direct_jit_callee(
     PyFunctionObject* fn, int32_t total_args, JitNativeEntryFn& out_entry,
-    std::shared_ptr<CompiledPyUnit>& out_unit, int32_t& out_state) noexcept {
+    std::shared_ptr<CompiledPyUnit>& out_unit, int32_t& out_state,
+    vectorcallfunc* out_orig_vc) noexcept {
     return WatcherGraph::instance().query_direct_callee(
-        fn, total_args, out_entry, out_unit, out_state);
+        fn, total_args, out_entry, out_unit, out_state, out_orig_vc);
+}
+
+PyObject* call_orig_vectorcall(
+    PyFunctionObject* fn, PyObject* const* args, size_t nargsf, PyObject* kwnames) noexcept {
+    if (!fn) return nullptr;
+    vectorcallfunc vc = WatcherGraph::instance().lookup_orig_vectorcall(fn);
+    if (!vc) vc = load_fn_vectorcall(fn);
+    return vc ? vc(reinterpret_cast<PyObject*>(fn), args, nargsf, kwnames)
+              : PyObject_Vectorcall(reinterpret_cast<PyObject*>(fn), args, nargsf, kwnames);
 }
 
 } // namespace v16
