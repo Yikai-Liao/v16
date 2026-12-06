@@ -8,7 +8,7 @@ Implementation lands as focused pull requests ordered single-thread-first (Phase
 
 ## Phase 1: `v16_substrate` v2, modular `_v16`, and single-threaded JIT core
 
-- **`v16_substrate` v2 purification and separate `.cpp` TUs:** Land the `mach_ir.hpp` extensions (`FastJit`, unsigned compares, shifts, acquire/release, `call_arg_pool`), unified `ExecutableCode`, overflow-checked `sum_i64_checked`, language-neutral `gather_typed_f64`, and `parallel_exec.hpp` (deleting `bedrock_hooks.hpp`), moving `reg_alloc` and substrate helpers into separately compiled `.cpp` translation units within `policy.toml` SLOC budgets.
+- **`v16_substrate` v2 purification, first-class x86_64 parity, and separate `.cpp` TUs:** Land the `mach_ir.hpp` extensions (`FastJit`, unsigned compares, shifts, acquire/release, `call_arg_pool`), first-class x86_64 codegen (`R_TLS = rbx`, native `bt`/`and`/`RetPair` idioms, 2-address/`rcx`-aware `reg_alloc`, Highway `HWY_DYNAMIC_DISPATCH` for portable AVX2/AVX-512, and Linux x86_64 ELF support in [`tools/extract_hwy_stencils.py`](tools/extract_hwy_stencils.py)), unified `ExecutableCode`, overflow-checked `sum_i64_checked`, language-neutral `gather_typed_f64`, and `parallel_exec.hpp` (deleting `bedrock_hooks.hpp`), moving `reg_alloc` and substrate helpers into separately compiled `.cpp` translation units within `policy.toml` SLOC budgets.
 - **`_v16` modular decomposition and direct `fn->vectorcall`:** Break up `flat_ssa.cpp` and header-heavy `py_runtime.hpp` into thin `cpp/include/pyjit/*.hpp` headers and separately compiled `.cpp` TUs (`watcher_graph.cpp`, `shape_registry.cpp`, `module_summary.cpp`, `mid_ssa.cpp`, `compile_driver.cpp`, `py_runtime.cpp`) as specified in [architecture v2](docs/design/architecture-v2.md). Land `WatcherGraph` (`PyFunction_EVENT_DESTROY`, direct `fn->vectorcall` dispatch, epoch-deferred `CompiledUnit`/`CallTable::Slab` reclamation, and the 2-variable `user_enabled × disable_depth` state machine).
 - **Single-arena 5-pass `MidSsa` pipeline:** Land `dct8::lexical_scope`-backed `MidSsa` with Bounded BBV, Loop Versioning, `kSideEffect` restart verification, `ShapeRegistry`/`CallTable` polymorphic dispatch, closure and `try/except` lowering, and L1-tile narrowed `i64` Highway SIMD while meeting the cold-compile latency gate and dual-ISA zero-`nop` invariant.
 - **Free-threaded CPython 3.15t and clean `python/v16/` API:** Declare `PyUnstable_Module_SetGIL(m, Py_MOD_GIL_NOT_USED)`, add 3.15t concurrency stress tests, and converge the Python surface to the minimal public primitives and `v16.debug` submodule specified in [architecture v2](docs/design/architecture-v2.md) sharing a single option parser.
@@ -26,7 +26,6 @@ Implementation lands as focused pull requests ordered single-thread-first (Phase
 ## Tooling and packaging
 
 - **Prebuilt binary wheels:** Publish manylinux (`x86_64`, `aarch64`) and macOS (`arm64`) wheels for CPython 3.15+ via `scikit-build-core` once the ABI matrix stabilizes.
-- **Linux ELF stencil extractor:** Extend [`tools/extract_hwy_stencils.py`](tools/extract_hwy_stencils.py) with a native ELF section parser so Highway stencil tables can be regenerated identically on Linux hosts as well as macOS.
 
 ## Not planned
 
