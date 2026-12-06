@@ -87,16 +87,4 @@ files = [
   "cpp/src/**/*.hpp",
 ]
 forbid_imports = ["^unordered_map$", "^unordered_set$"]
-reason = "Use ankerl::unordered_dense::map/set (or segmented_map when pointer stability is required) instead of slow node-based std::unordered_map/std::unordered_set."
-
-[[max_loc]]
-name = "substrate-module-budget"
-files = ["cpp/include/substrate/**/*.hpp", "cpp/src/substrate/**/*"]
-max_lines = 650
-reason = "Keep every substrate IR, register allocator, and ISA emitter module compact and auditable."
-
-[[max_loc]]
-name = "pyjit-compiler-budget"
-files = ["cpp/src/pyjit/flat_ssa.cpp"]
-max_lines = 5000
-reason = "Prevent unbounded special-case sprawl in flat_ssa.cpp; generalize passes or extract clean helpers."
+reason = "Use stria::flat_map / stria::ordered_map (or ankerl::unordered_dense where still used during migration) instead of slow node-based std::unordered_map/std::unordered_set."

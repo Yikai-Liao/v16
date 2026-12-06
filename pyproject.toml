@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "v16"
-version = "0.5.0"
+version = "0.0.1"
 description = "High-performance C++20 + Google Highway + DCT8 + unipar JIT for CPython 3.15+"
 readme = "README.md"
 requires-python = ">=3.15"
