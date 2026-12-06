@@ -346,7 +346,7 @@ inline bool try_compile_tiled_loop(PyFunctionObject* fn, PyCodeObject* co, const
     mp.st_i64(v_bail, 0, mp.imm_i64(bc, ln), ln);
     mp.emit({.op = MachOp::RetI64, .lhs = mp.imm_i64(0, ln), .py_line = ln});
 
-    unit.artifact = compile_mach_program(mp, arch, true);
+    unit.artifact = compile_mach_program(mp, arch, !materialize_exec);
     if (!unit.artifact.ok()) return false;
     unit.const_pool = mp.const_pool;
     const char* kname = (pat.kind == TiledKind::Sum1D) ? "hwy_tile::sum_f64[8KiB]"

@@ -4553,7 +4553,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
             fresh->artifact.error = "UNPROFITABLE_GENERIC_IR";
             return fresh;
         }
-        fresh->artifact = compile_mach_program(comp.mp, target_arch, true);
+        fresh->artifact = compile_mach_program(comp.mp, target_arch, !materialize_exec);
         fresh->const_pool = comp.mp.const_pool;
         if (fresh->artifact.ok() && materialize_exec && target_arch == host_arch()) {
             if (use_unboxed_rec) {

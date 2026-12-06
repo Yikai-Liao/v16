@@ -1,10 +1,13 @@
-"""Dedicated structured debugging & fault-bisection surface for V16 JIT.
+"""Dedicated internal diagnostics, CI controls, and fault-bisection surface (`v16.debug`).
 
-Provides deterministic state observation and O(log N) compile-fuel bisection:
-  - `snapshot(fn, sample_args=())`: aligns CPython 3.15 adaptive bytecode,
-    FlatSSA IR, register allocation, and symmetric ARM64 + x86_64 machine code.
-  - `bisect_command(cmd)`: isolates the exact first compiled function causing a
-    crash or output divergence across multi-module workloads via `V16_MAX_COMPILES`.
+Consolidates internal controls away from the 8-primitive top-level `v16` API:
+  - `snapshot(fn, sample_args=())`: aligns CPython 3.15 adaptive bytecode, FlatSSA IR,
+    register allocation, and symmetric ARM64 + x86_64 machine code.
+  - `dry_run(fn, sample_args=(), arch="arm64", *, type_hints=True)`: dual-ISA dry compilation.
+  - `bisect_command(cmd)`: isolates the first compiled function causing a crash or output
+    divergence across multi-module workloads via `V16_MAX_COMPILES`.
+  - `set_compile_fuel`, `set_max_code_bytes`, `set_allocator_mode`, `compiled_units`,
+    `top_bailouts`, `enable_crash_diagnostics`, `memory_report`.
 
 CLI usage:
   python -m v16.debug inspect pkg.mod:Class.method --args "[1.0, 2.0]" [--json]
@@ -12,6 +15,7 @@ CLI usage:
 """
 
 from __future__ import annotations
+
 import argparse
 import ast
 import dis
@@ -24,13 +28,47 @@ import tempfile
 from typing import Any
 
 import v16
+from ._v16 import (
+    compile_dry_run as _compile_dry_run,
+    compiled_units,
+    enable_crash_diagnostics,
+    memory_report,
+    set_allocator_mode,
+    set_compile_fuel,
+    set_max_code_bytes,
+    top_bailouts,
+)
+
+__all__ = [
+    "snapshot",
+    "dry_run",
+    "bisect_command",
+    "set_compile_fuel",
+    "set_max_code_bytes",
+    "set_allocator_mode",
+    "compiled_units",
+    "top_bailouts",
+    "enable_crash_diagnostics",
+    "memory_report",
+]
+
+
+def dry_run(
+    fn: Any,
+    sample_args: tuple[Any, ...] | list[Any] = (),
+    arch: str = "arm64",
+    *,
+    type_hints: bool = True,
+) -> dict[str, Any]:
+    """Cross-compile `fn` to `arm64` or `x86_64` without installing executable code."""
+    return _compile_dry_run(fn, tuple(sample_args), arch=arch, type_hints=type_hints)
 
 
 def snapshot(fn: Any, sample_args: tuple[Any, ...] | list[Any] = ()) -> dict[str, Any]:
     """Return a typed tri-layer snapshot (CPython 3.15 IC bytecode + SSA + dual-ISA ASM)."""
     args_tup = tuple(sample_args)
-    arm = v16.compile_dry_run(fn, args_tup, arch="arm64")
-    x64 = v16.compile_dry_run(fn, args_tup, arch="x86_64")
+    arm = dry_run(fn, args_tup, arch="arm64")
+    x64 = dry_run(fn, args_tup, arch="x86_64")
     bc_rows = [
         {
             "offset": ins.offset,
@@ -62,7 +100,9 @@ def snapshot(fn: Any, sample_args: tuple[Any, ...] | list[Any] = ()) -> dict[str
     }
 
 
-def _run_probe(cmd: list[str], env_patch: dict[str, str], timeout_sec: float, hook_dir: str = "") -> subprocess.CompletedProcess[str]:
+def _run_probe(
+    cmd: list[str], env_patch: dict[str, str], timeout_sec: float, hook_dir: str = ""
+) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     py_dir = os.path.dirname(os.path.dirname(os.path.abspath(v16.__file__)))
     cur_pp = env.get("PYTHONPATH", "")
@@ -72,12 +112,26 @@ def _run_probe(cmd: list[str], env_patch: dict[str, str], timeout_sec: float, ho
     try:
         return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout_sec)
     except subprocess.TimeoutExpired as exc:
-        out_s = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        err_s = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        out_s = (
+            exc.stdout.decode("utf-8", "replace")
+            if isinstance(exc.stdout, bytes)
+            else (exc.stdout or "")
+        )
+        err_s = (
+            exc.stderr.decode("utf-8", "replace")
+            if isinstance(exc.stderr, bytes)
+            else (exc.stderr or "")
+        )
         return subprocess.CompletedProcess(cmd, -9, out_s, err_s + "\nTIMEOUT")
 
 
-def bisect_command(cmd: list[str], *, warmup: int = 2, timeout_sec: float = 60.0, auto_site_hook: bool = False) -> dict[str, Any]:
+def bisect_command(
+    cmd: list[str],
+    *,
+    warmup: int = 2,
+    timeout_sec: float = 60.0,
+    auto_site_hook: bool = False,
+) -> dict[str, Any]:
     """Isolate the first compiled function causing crash, timeout, or stdout mismatch in O(log N) runs."""
     with tempfile.TemporaryDirectory(prefix="v16_bisect_") as tmpdir:
         hook_dir = ""
@@ -89,8 +143,8 @@ def bisect_command(cmd: list[str], *, warmup: int = 2, timeout_sec: float = 60.0
                     "import os\n"
                     "w = os.environ.get('V16', '0')\n"
                     "if w not in ('', '0', 'false', 'False'):\n"
-                    "    import v16\n"
-                    "    v16.enable_crash_diagnostics()\n"
+                    "    import v16, v16.debug\n"
+                    "    v16.debug.enable_crash_diagnostics()\n"
                     "    v16.enable(warmup=int(w) if w.isdigit() else 8)\n"
                 )
         trace_path = os.path.join(tmpdir, "compiles.jsonl")
@@ -185,8 +239,13 @@ def main(argv: list[str] | None = None) -> int:
         if ns.json:
             print(json.dumps(snap, indent=2))
         else:
-            print(f"=== V16 Snapshot: {snap['qualname']} ({snap['filename']}:{snap['firstlineno']}) ===")
-            print(f"ok={snap['ok']} hints={snap['used_type_hints']} arm64={snap['arm64']['code_bytes']}B x86_64={snap['x86_64']['code_bytes']}B")
+            print(
+                f"=== V16 Snapshot: {snap['qualname']} ({snap['filename']}:{snap['firstlineno']}) ==="
+            )
+            print(
+                f"ok={snap['ok']} hints={snap['used_type_hints']} "
+                f"arm64={snap['arm64']['code_bytes']}B x86_64={snap['x86_64']['code_bytes']}B"
+            )
             for s in snap["flat_ssa"]:
                 print("  SSA:", s)
             for a in snap["arm64"]["asm"][:24]:

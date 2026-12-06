@@ -243,10 +243,21 @@ if(V16_BUILD_PYEXT)
     endif()
     find_package(nanobind CONFIG REQUIRED)
 
-    Python_add_library(_v16 MODULE WITH_SOABI
+    set(_V16_PYJIT_SOURCES
         cpp/src/pyjit/flat_ssa.cpp
         cpp/src/pyjit/v16_module.cpp
     )
+    foreach(_pyjit_tu
+        cpp/src/pyjit/runtime_stats.cpp
+        cpp/src/pyjit/direct_dispatch.cpp
+        cpp/src/pyjit/watcher_graph.cpp
+        cpp/src/pyjit/jit_dispatch.cpp
+    )
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_pyjit_tu}")
+            list(APPEND _V16_PYJIT_SOURCES "${_pyjit_tu}")
+        endif()
+    endforeach()
+    Python_add_library(_v16 MODULE WITH_SOABI ${_V16_PYJIT_SOURCES})
     v16_apply_warnings(_v16)
     target_include_directories(_v16 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cpp/include)
     target_include_directories(_v16 SYSTEM PRIVATE ${HWY_INCLUDE_DIR})
