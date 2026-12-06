@@ -1,0 +1,107 @@
+{
+  "schema": "benchkit.index.v1",
+  "project": {
+    "id": "v16",
+    "title": "V16 Python 3.15+ JIT",
+    "repo": "Yikai-Liao/v16",
+    "primary": "v16"
+  },
+  "uarch": "arm64-neoverse-n2",
+  "months": [
+    "2026-12"
+  ],
+  "cases": [
+    {
+      "id": "awfy_oop/deltablue@serial",
+      "operation": "awfy_oop",
+      "axes": {
+        "workload": "deltablue"
+      }
+    },
+    {
+      "id": "awfy_oop/poly_scheduler@serial",
+      "operation": "awfy_oop",
+      "axes": {
+        "workload": "poly_scheduler"
+      }
+    },
+    {
+      "id": "awfy_oop/bounce_towers@serial",
+      "operation": "awfy_oop",
+      "axes": {
+        "workload": "bounce_towers"
+      }
+    },
+    {
+      "id": "numeric_loops/clbg_nbody@serial",
+      "operation": "numeric_loops",
+      "axes": {
+        "workload": "clbg_nbody"
+      }
+    },
+    {
+      "id": "numeric_loops/clbg_spectral_norm@serial",
+      "operation": "numeric_loops",
+      "axes": {
+        "workload": "clbg_spectral_norm"
+      }
+    },
+    {
+      "id": "numeric_loops/polybench_jacobi2d@serial",
+      "operation": "numeric_loops",
+      "axes": {
+        "workload": "polybench_jacobi2d"
+      }
+    },
+    {
+      "id": "control_alloc/storage_binarytrees@serial",
+      "operation": "control_alloc",
+      "axes": {
+        "workload": "storage_binarytrees"
+      }
+    },
+    {
+      "id": "control_alloc/clbg_fannkuch@serial",
+      "operation": "control_alloc",
+      "axes": {
+        "workload": "clbg_fannkuch"
+      }
+    },
+    {
+      "id": "control_alloc/sieve_queens@serial",
+      "operation": "control_alloc",
+      "axes": {
+        "workload": "sieve_queens"
+      }
+    },
+    {
+      "id": "simd_buffers/pep3118_dot@serial",
+      "operation": "simd_buffers",
+      "axes": {
+        "workload": "pep3118_dot"
+      }
+    },
+    {
+      "id": "data_runtime/awfy_json_parser@serial",
+      "operation": "data_runtime",
+      "axes": {
+        "workload": "awfy_json_parser"
+      }
+    },
+    {
+      "id": "data_runtime/keyed_sort@serial",
+      "operation": "data_runtime",
+      "axes": {
+        "workload": "keyed_sort"
+      }
+    },
+    {
+      "id": "jit_lifecycle/cold_compile_gate@serial",
+      "operation": "jit_lifecycle",
+      "axes": {
+        "workload": "cold_compile_gate"
+      }
+    }
+  ],
+  "updated_at": "2026-12-06T14:21:30.610Z"
+}
