@@ -1,5 +1,6 @@
-cmake_minimum_required(VERSION 3.20)
-project(w16 VERSION 0.5.0 LANGUAGES C CXX)
+# SPDX-License-Identifier: MIT
+cmake_minimum_required(VERSION 3.22)
+project(v16 VERSION 0.5.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,14 +14,74 @@ endif()
 add_compile_options(-Wall -Wextra -Wpedantic -Werror=switch -O3)
 find_package(Threads REQUIRED)
 
-find_path(HWY_INCLUDE_DIR NAMES hwy/highway.h HINTS /opt/homebrew/include /usr/local/include REQUIRED)
+# Portable Google Highway discovery (CMake package -> PkgConfig -> system prefix -> FetchContent)
+find_package(hwy CONFIG QUIET)
+if(TARGET hwy::hwy)
+    get_target_property(HWY_INCLUDE_DIR hwy::hwy INTERFACE_INCLUDE_DIRECTORIES)
+endif()
+if(NOT HWY_INCLUDE_DIR)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(PC_HWY QUIET libhwy)
+        if(PC_HWY_INCLUDE_DIRS)
+            list(GET PC_HWY_INCLUDE_DIRS 0 HWY_INCLUDE_DIR)
+        endif()
+    endif()
+endif()
+if(NOT HWY_INCLUDE_DIR)
+    find_path(HWY_INCLUDE_DIR NAMES hwy/highway.h)
+endif()
+if(NOT HWY_INCLUDE_DIR)
+    include(FetchContent)
+    set(HWY_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+    set(HWY_ENABLE_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(HWY_ENABLE_CONTRIB OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        highway
+        GIT_REPOSITORY https://github.com/google/highway.git
+        GIT_TAG        1.2.0
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_Populate(highway)
+    set(HWY_INCLUDE_DIR "${highway_SOURCE_DIR}")
+endif()
 
-find_path(PULSEGC_INCLUDE_DIR NAMES pulse/lexical_arena.hpp
-    HINTS ${CMAKE_CURRENT_SOURCE_DIR}/../pulsegc/include
-          ${CMAKE_CURRENT_SOURCE_DIR}/third_party/pulsegc/include
-          /opt/homebrew/include /usr/local/include)
+set(V16_SIBLING_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
+if(DEFINED ENV{FOUNDRY_REPO_ROOT} AND EXISTS "$ENV{FOUNDRY_REPO_ROOT}")
+    set(V16_SIBLING_ROOT "$ENV{FOUNDRY_REPO_ROOT}/..")
+endif()
+
+find_path(DCT8_INCLUDE_DIR NAMES dct8/lexical_arena.hpp
+    HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../dct8/include"
+          "${V16_SIBLING_ROOT}/dct8/include"
+          "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dct8/include")
+if(NOT DCT8_INCLUDE_DIR)
+    include(FetchContent)
+    FetchContent_Declare(
+        dct8_ext
+        GIT_REPOSITORY https://github.com/Yikai-Liao/dct8.git
+        GIT_TAG        main
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_Populate(dct8_ext)
+    set(DCT8_INCLUDE_DIR "${dct8_ext_SOURCE_DIR}/include")
+endif()
 
 set(UNIPAR_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../unipar")
+if(NOT EXISTS "${UNIPAR_DIR}/CMakeLists.txt" AND EXISTS "${V16_SIBLING_ROOT}/unipar/CMakeLists.txt")
+    set(UNIPAR_DIR "${V16_SIBLING_ROOT}/unipar")
+endif()
+if(NOT EXISTS "${UNIPAR_DIR}/CMakeLists.txt" AND NOT TARGET unipar::unipar)
+    include(FetchContent)
+    FetchContent_Declare(
+        unipar_ext
+        GIT_REPOSITORY https://github.com/Yikai-Liao/unipar.git
+        GIT_TAG        main
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_Populate(unipar_ext)
+    set(UNIPAR_DIR "${unipar_ext_SOURCE_DIR}")
+endif()
 if(EXISTS "${UNIPAR_DIR}/CMakeLists.txt" AND NOT TARGET unipar::unipar)
     set(CMAKE_DISABLE_FIND_PACKAGE_hwy TRUE)
     set(UNIPAR_TESTS OFF CACHE BOOL "" FORCE)
@@ -29,7 +90,7 @@ if(EXISTS "${UNIPAR_DIR}/CMakeLists.txt" AND NOT TARGET unipar::unipar)
     add_subdirectory("${UNIPAR_DIR}" "${CMAKE_BINARY_DIR}/unipar_build" EXCLUDE_FROM_ALL)
 endif()
 
-add_library(w16_substrate STATIC
+add_library(v16_substrate STATIC
     src/substrate/arch_traits.cpp
     src/substrate/diag_ledger.cpp
     src/substrate/executable_pool.cpp
@@ -38,81 +99,80 @@ add_library(w16_substrate STATIC
     src/substrate/emit_arm64.cpp
     src/substrate/emit_x86_64.cpp
 )
-target_include_directories(w16_substrate PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-target_include_directories(w16_substrate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_include_directories(w16_substrate SYSTEM PRIVATE ${HWY_INCLUDE_DIR})
-if(PULSEGC_INCLUDE_DIR)
-    message(STATUS "w16: Integrating PulseGC lexical_arena from ${PULSEGC_INCLUDE_DIR}")
-    target_include_directories(w16_substrate SYSTEM PUBLIC ${PULSEGC_INCLUDE_DIR})
-    target_compile_definitions(w16_substrate PUBLIC W16_HAS_PULSEGC=1)
+target_include_directories(v16_substrate PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+target_include_directories(v16_substrate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(v16_substrate SYSTEM PRIVATE ${HWY_INCLUDE_DIR})
+if(DCT8_INCLUDE_DIR)
+    message(STATUS "v16: Integrating DCT8 lexical_arena from ${DCT8_INCLUDE_DIR}")
+    target_include_directories(v16_substrate SYSTEM PUBLIC ${DCT8_INCLUDE_DIR})
+    target_compile_definitions(v16_substrate PUBLIC V16_HAS_DCT8=1)
 endif()
 if(TARGET unipar::unipar)
-    message(STATUS "w16: Integrating unipar from ${UNIPAR_DIR}")
-    target_link_libraries(w16_substrate PUBLIC unipar::unipar)
-    target_compile_definitions(w16_substrate PUBLIC W16_HAS_UNIPAR=1)
+    message(STATUS "v16: Integrating unipar from ${UNIPAR_DIR}")
+    target_link_libraries(v16_substrate PUBLIC unipar::unipar)
+    target_compile_definitions(v16_substrate PUBLIC V16_HAS_UNIPAR=1)
 endif()
-target_link_libraries(w16_substrate PUBLIC Threads::Threads)
+target_link_libraries(v16_substrate PUBLIC Threads::Threads)
 if(APPLE)
-    target_link_libraries(w16_substrate PUBLIC "-framework Accelerate")
+    target_link_libraries(v16_substrate PUBLIC "-framework Accelerate")
 endif()
 
 enable_testing()
 add_executable(test_substrate tests/test_substrate.cpp)
-target_link_libraries(test_substrate PRIVATE w16_substrate)
+target_link_libraries(test_substrate PRIVATE v16_substrate)
+target_compile_options(test_substrate PRIVATE -UNDEBUG)
 add_test(NAME substrate_unit_tests COMMAND test_substrate)
 
-option(W16_BUILD_PYEXT "Build Python 3.15+ _w16 C extension" ON)
-if(W16_BUILD_PYEXT)
-    find_program(PYTHON3_EXECUTABLE NAMES python3.15 python3 HINTS /opt/homebrew/opt/python@3.15/bin /opt/homebrew/bin REQUIRED)
-    execute_process(COMMAND ${PYTHON3_EXECUTABLE} -c "import sys; assert sys.version_info >= (3, 15), f'Python >= 3.15 required, got {sys.version}'" RESULT_VARIABLE PY_VER_OK)
-    if(NOT PY_VER_OK EQUAL 0)
-        message(FATAL_ERROR "W16 locks minimum Python version to 3.15+")
+option(V16_BUILD_PYEXT "Build Python 3.15+ _v16 C extension and nanobind _bench_ref" ON)
+if(V16_BUILD_PYEXT)
+    find_package(Python 3.15 REQUIRED COMPONENTS Interpreter Development.Module)
+    execute_process(
+        COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        OUTPUT_VARIABLE NB_CMAKE_DIR
+        RESULT_VARIABLE NB_OK
+    )
+    if(NB_OK EQUAL 0 AND NB_CMAKE_DIR)
+        list(APPEND CMAKE_PREFIX_PATH "${NB_CMAKE_DIR}")
     endif()
-    execute_process(COMMAND ${PYTHON3_EXECUTABLE} -c "import sysconfig; print(sysconfig.get_path('include'), end='')" OUTPUT_VARIABLE PYTHON_INCLUDE_DIR)
-    execute_process(COMMAND ${PYTHON3_EXECUTABLE} -c "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'), end='')" OUTPUT_VARIABLE PYTHON_EXT_SUFFIX)
+    find_package(nanobind CONFIG REQUIRED)
 
-    add_library(_w16 MODULE
+    Python_add_library(_v16 MODULE WITH_SOABI
         src/pyjit/flat_ssa.cpp
-        src/pyjit/w16_module.cpp
+        src/pyjit/v16_module.cpp
     )
-    target_include_directories(_w16 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_include_directories(_w16 SYSTEM PRIVATE ${PYTHON_INCLUDE_DIR} ${HWY_INCLUDE_DIR})
-    target_link_libraries(_w16 PRIVATE w16_substrate)
+    target_include_directories(_v16 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_include_directories(_v16 SYSTEM PRIVATE ${HWY_INCLUDE_DIR})
+    target_link_libraries(_v16 PRIVATE v16_substrate)
 
-    add_library(cwheel_probe MODULE tests/cwheel_probe.c)
-    target_include_directories(cwheel_probe SYSTEM PRIVATE ${PYTHON_INCLUDE_DIR})
+    Python_add_library(cwheel_probe MODULE WITH_SOABI tests/cwheel_probe.c)
 
-    if(APPLE)
-        target_link_options(_w16 PRIVATE -Wl,-undefined,dynamic_lookup)
-        target_link_options(cwheel_probe PRIVATE -Wl,-undefined,dynamic_lookup)
+    nanobind_add_module(_bench_ref NB_STATIC benchmarks/cpp_baseline.cpp)
+    target_compile_options(_bench_ref PRIVATE -O3)
+
+    if(SKBUILD)
+        install(TARGETS _v16 _bench_ref LIBRARY DESTINATION v16)
+        install(TARGETS cwheel_probe LIBRARY DESTINATION .)
+    else()
+        set_target_properties(_v16 _bench_ref PROPERTIES
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python/v16"
+        )
+        set_target_properties(cwheel_probe PROPERTIES
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python"
+        )
+        add_custom_command(TARGET _v16 POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/python/v16" "${CMAKE_BINARY_DIR}/python/v16"
+        )
     endif()
-
-    set_target_properties(_w16 PROPERTIES
-        PREFIX ""
-        SUFFIX "${PYTHON_EXT_SUFFIX}"
-        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python/w16"
-    )
-    set_target_properties(cwheel_probe PROPERTIES
-        PREFIX ""
-        SUFFIX "${PYTHON_EXT_SUFFIX}"
-        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python"
-    )
-
-    add_custom_command(TARGET _w16 POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/python/w16" "${CMAKE_BINARY_DIR}/python/w16"
-    )
 
     add_test(
-        NAME w16_conformance_tests
+        NAME v16_conformance_tests
         COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
-                ${PYTHON3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_w16.py
+                "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v16.py"
     )
     add_test(
         NAME wheel_compat_tests
         COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
-                ${PYTHON3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wheel_compat.py
+                "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wheel_compat.py"
     )
 endif()
-
-add_library(bench_cpp_ref SHARED benchmarks/cpp_baseline.cpp)
-target_compile_options(bench_cpp_ref PRIVATE -O3)

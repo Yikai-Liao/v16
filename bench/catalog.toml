@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: MIT
+schema = 1
+
+[project]
+id = "v16"
+title = "V16 Python 3.15+ JIT"
+repo = "Yikai-Liao/v16"
+primary = "v16"
+language = "python"
+library_paths = ["include", "src", "python/v16"]
+
+[build]
+type = "python"
+worker_relpath = "bench/worker.py"
+
+[[axes]]
+id = "workload"
+label = "Workload"
+
+[[implementations]]
+id = "v16"
+label = "V16 Native JIT"
+role = "primary"
+language = "python"
+
+[[implementations]]
+id = "cpython"
+label = "Stock CPython 3.15"
+role = "reference"
+language = "python"
+
+[[implementations]]
+id = "cpp-o3"
+label = "C++20 -O3 (nanobind)"
+role = "peer"
+language = "cpp"
+
+[[operations]]
+id = "awfy_oop"
+label = "AWFY Polymorphic OOP & PIC"
+reference = "cpython"
+unit = "ops"
+primary_display = "throughput"
+
+[[operations]]
+id = "numeric_loops"
+label = "CLBG & PolyBench Numeric Stencils"
+reference = "cpython"
+unit = "ops"
+primary_display = "throughput"
+
+[[operations]]
+id = "control_alloc"
+label = "CLBG & AWFY Recursion / Allocation / CFG"
+reference = "cpython"
+unit = "ops"
+primary_display = "throughput"
+
+[[operations]]
+id = "data_runtime"
+label = "PEP 3118 SIMD, AWFY JSON & Keyed Sort"
+reference = "cpython"
+unit = "ops"
+primary_display = "throughput"
+
+[[operations]]
+id = "jit_lifecycle"
+label = "Cold Compile + Warmup Tax Gate"
+reference = "cpython"
+unit = "ops"
+primary_display = "throughput"

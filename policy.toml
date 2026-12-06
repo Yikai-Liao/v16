@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: MIT
+schema = 1
+
+[license]
+spdx = "MIT"
+include = [
+  "CMakeLists.txt",
+  "policy.toml",
+  "bench/worker.py",
+  "bench/catalog.toml",
+  "bench/plans/*.toml",
+  ".github/workflows/*.yml",
+]
+
+[symlinks]
+"CLAUDE.md" = "AGENTS.md"
+
+[pins]
+bun_package_manager = true
+uv_lock = true
+
+[code]
+core = [
+  "include/**/*.hpp",
+  "src/**/*.cpp",
+  "src/**/*.hpp",
+  "python/v16/**/*.py",
+]
+
+[code.subsystems]
+substrate = ["include/substrate/**/*.hpp", "src/substrate/**/*"]
+pyjit = ["include/pyjit/**/*.hpp", "src/pyjit/**/*"]
+python_api = ["python/v16/**/*.py"]
+
+[[boundaries]]
+name = "substrate-zero-python"
+files = [
+  "include/substrate/**/*.hpp",
+  "src/substrate/**/*.cpp",
+  "src/substrate/**/*.hpp",
+]
+forbid_imports = ["^Python\\.h$", "^cpython/", "^pyjit/"]
+reason = "v16_substrate is a language-neutral 64-bit native IR, Highway SIMD, DCT8 arena, and unipar runtime layer; it must never include CPython headers or pyjit internals."
+
+[[boundaries]]
+name = "portable-uv-and-nanobind"
+files = [
+  "CMakeLists.txt",
+  "python/**/*.py",
+  "bench/worker.py",
+  "benchmarks/*.py",
+  "tests/**/*.py",
+]
+forbid_patterns = ["/opt/homebrew", "/Users/", "/home/", "ctypes\\.CDLL"]
+reason = "All Python environments and native benchmark extensions must be managed portably via uv, scikit-build-core, and nanobind without machine-local paths or raw ctypes.CDLL dlopen hacks."
+
+[[max_loc]]
+name = "substrate-module-budget"
+files = ["include/substrate/**/*.hpp", "src/substrate/**/*"]
+max_lines = 650
+reason = "Keep every substrate IR, register allocator, and ISA emitter module compact and auditable."
+
+[[max_loc]]
+name = "pyjit-compiler-budget"
+files = ["src/pyjit/flat_ssa.cpp"]
+max_lines = 5000
+reason = "Prevent unbounded special-case sprawl in flat_ssa.cpp; generalize passes or extract clean helpers."

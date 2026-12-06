@@ -19,7 +19,7 @@
 #endif
 
 HWY_BEFORE_NAMESPACE();
-namespace w16::substrate::HWY_NAMESPACE {
+namespace v16::substrate::HWY_NAMESPACE {
 namespace hn = hwy::HWY_NAMESPACE;
 
 HWY_ATTR bool gather_pyfloat_f64_impl(void* const* HWY_RESTRICT items, uintptr_t pyfloat_tp, double* HWY_RESTRICT dst, size_t n) noexcept {
@@ -143,11 +143,11 @@ inline TileKernelTable make_table() noexcept {
     };
 }
 
-} // namespace w16::substrate::HWY_NAMESPACE
+} // namespace v16::substrate::HWY_NAMESPACE
 HWY_AFTER_NAMESPACE();
 
 #if HWY_ONCE
-namespace w16::substrate {
+namespace v16::substrate {
 
 const HostSimdWitness& host_simd_witness() noexcept {
     static const HostSimdWitness kWitness = []() noexcept {
@@ -285,5 +285,5 @@ const TileKernelTable& tile_kernels() noexcept {
     return host_simd_witness().select_reduction_kernels();
 }
 
-} // namespace w16::substrate
+} // namespace v16::substrate
 #endif

@@ -1,15 +1,14 @@
 import array
-import ctypes
 import json
 import math
-import os
 import platform
 import random
 import statistics
 import sys
 import time
 
-import w16
+import v16
+from v16 import _bench_ref
 
 
 class SlottedOrder:
@@ -26,14 +25,6 @@ class RegularOrder:
         self.score = score
         self.bonus = bonus
         self.tag = tag
-
-
-class CppOrderStruct(ctypes.Structure):
-    _fields_ = [
-        ("score", ctypes.c_double),
-        ("bonus", ctypes.c_double),
-        ("tag", ctypes.c_int64),
-    ]
 
 
 def bitmix_loop(n: int) -> int:
@@ -109,46 +100,7 @@ def measure_in_place_sort_ms(master_list, sort_callable, repeats: int = 9, warmu
     return statistics.median(samples)
 
 
-def load_cpp_baseline():
-    here = os.path.dirname(os.path.abspath(__file__))
-    lib_path = os.path.join(here, "..", "build", "libbench_cpp_ref.dylib")
-    if not os.path.exists(lib_path):
-        lib_path = os.path.join(here, "..", "build", "libbench_cpp_ref.so")
-    lib = ctypes.CDLL(lib_path)
-    lib.cpp_bitmix_loop.argtypes = [ctypes.c_int64]
-    lib.cpp_bitmix_loop.restype = ctypes.c_int64
-    lib.cpp_nested_grid.argtypes = [ctypes.c_int64, ctypes.c_int64]
-    lib.cpp_nested_grid.restype = ctypes.c_int64
-    lib.cpp_trig_energy.argtypes = [ctypes.c_int64, ctypes.c_double]
-    lib.cpp_trig_energy.restype = ctypes.c_double
-    lib.cpp_dot_f64_scalar.argtypes = [
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.c_size_t,
-    ]
-    lib.cpp_dot_f64_scalar.restype = ctypes.c_double
-    lib.cpp_count_byte_scalar.argtypes = [
-        ctypes.c_char_p,
-        ctypes.c_size_t,
-        ctypes.c_uint8,
-    ]
-    lib.cpp_count_byte_scalar.restype = ctypes.c_size_t
-    lib.cpp_init_order_ptrs.argtypes = [
-        ctypes.POINTER(CppOrderStruct),
-        ctypes.POINTER(ctypes.POINTER(CppOrderStruct)),
-        ctypes.c_size_t,
-    ]
-    lib.cpp_init_order_ptrs.restype = None
-    lib.cpp_stable_sort_with_callback.argtypes = [
-        ctypes.POINTER(ctypes.POINTER(CppOrderStruct)),
-        ctypes.c_size_t,
-    ]
-    lib.cpp_stable_sort_with_callback.restype = None
-    return lib
-
-
 def main():
-    cpp = load_cpp_baseline()
     print(f"Python: {sys.version.split()[0]} | Platform: {platform.platform()} ({platform.machine()})")
 
     N_BITMIX = 2_000_000
@@ -159,22 +111,17 @@ def main():
 
     arr_a = array.array("d", [(i % 97) * 0.125 + 0.5 for i in range(N_DOT)])
     arr_b = array.array("d", [(i % 53) * 0.25 - 1.0 for i in range(N_DOT)])
-    ptr_a = (ctypes.c_double * N_DOT).from_buffer(arr_a)
-    ptr_b = (ctypes.c_double * N_DOT).from_buffer(arr_b)
 
-    payload_2mb = (b"w16_highway_velori_swar_scan_line_\n" * 53_800)[: 2 * 1024 * 1024]
+    payload_2mb = (b"v16_highway_velori_swar_scan_line_\n" * 53_800)[: 2 * 1024 * 1024]
 
     rng = random.Random(20261205)
     raw_pairs = [(rng.uniform(-1000.0, 1000.0), rng.uniform(-50.0, 50.0), idx) for idx in range(N_SORT)]
     slotted_master = [SlottedOrder(s, b, t) for s, b, t in raw_pairs]
     regular_master = [RegularOrder(s, b, t) for s, b, t in raw_pairs]
+    cpp_orders = _bench_ref.OrderBatch(raw_pairs, 1)
 
-    cpp_structs = (CppOrderStruct * N_SORT)(*[CppOrderStruct(s, b, t) for s, b, t in raw_pairs])
-    PtrArrayType = ctypes.POINTER(CppOrderStruct) * N_SORT
-    work_ptrs = PtrArrayType()
-
-    # 1. Stock CPython 3.15.7
-    w16.disable()
+    # 1. Stock CPython 3.15
+    v16.disable()
     ref_bitmix = bitmix_loop(N_BITMIX)
     ref_grid = nested_grid(N_GRID, N_GRID)
     ref_trig = trig_energy(N_TRIG, 0.0001)
@@ -193,32 +140,32 @@ def main():
         regular_master, lambda w: w.sort(key=lambda o: o.score * 0.8 + o.bonus), repeats=7, warmup=2
     )
 
-    # 2. AppleClang -O3 C++20 baseline (pure C++ execution, zero ctypes unpacking inside timer!)
-    assert cpp.cpp_bitmix_loop(N_BITMIX) == ref_bitmix
-    assert cpp.cpp_nested_grid(N_GRID, N_GRID) == ref_grid
-    assert abs(cpp.cpp_trig_energy(N_TRIG, 0.0001) - ref_trig) < 1e-6
-    assert abs(cpp.cpp_dot_f64_scalar(ptr_a, ptr_b, N_DOT) - ref_dot) < 1e-6
-    assert cpp.cpp_count_byte_scalar(payload_2mb, len(payload_2mb), ord("\n")) == ref_cnt
+    # 2. C++20 -O3 nanobind baseline
+    assert _bench_ref.bitmix_loop(N_BITMIX) == ref_bitmix
+    assert _bench_ref.nested_grid(N_GRID, N_GRID) == ref_grid
+    assert abs(_bench_ref.trig_energy(N_TRIG, 0.0001) - ref_trig) < 1e-6
+    assert abs(_bench_ref.dot_f64_scalar(arr_a, arr_b) - ref_dot) < 1e-6
+    assert _bench_ref.count_byte_scalar(payload_2mb, ord("\n")) == ref_cnt
 
-    cpp_bitmix_ms = measure_ms(lambda: cpp.cpp_bitmix_loop(N_BITMIX), repeats=11, warmup=3)
-    cpp_grid_ms = measure_ms(lambda: cpp.cpp_nested_grid(N_GRID, N_GRID), repeats=11, warmup=3)
-    cpp_trig_ms = measure_ms(lambda: cpp.cpp_trig_energy(N_TRIG, 0.0001), repeats=9, warmup=3)
-    cpp_dot_ms = measure_ms(lambda: cpp.cpp_dot_f64_scalar(ptr_a, ptr_b, N_DOT), repeats=15, warmup=3)
-    cpp_cnt_ms = measure_ms(lambda: cpp.cpp_count_byte_scalar(payload_2mb, len(payload_2mb), ord("\n")), repeats=15, warmup=3)
+    cpp_bitmix_ms = measure_ms(lambda: _bench_ref.bitmix_loop(N_BITMIX), repeats=11, warmup=3)
+    cpp_grid_ms = measure_ms(lambda: _bench_ref.nested_grid(N_GRID, N_GRID), repeats=11, warmup=3)
+    cpp_trig_ms = measure_ms(lambda: _bench_ref.trig_energy(N_TRIG, 0.0001), repeats=9, warmup=3)
+    cpp_dot_ms = measure_ms(lambda: _bench_ref.dot_f64_scalar(arr_a, arr_b), repeats=15, warmup=3)
+    cpp_cnt_ms = measure_ms(lambda: _bench_ref.count_byte_scalar(payload_2mb, ord("\n")), repeats=15, warmup=3)
 
     cpp_sort_samples = []
     for i in range(11):
-        cpp.cpp_init_order_ptrs(cpp_structs, work_ptrs, N_SORT)
+        cpp_orders.reset(1)
         t0 = time.perf_counter_ns()
-        cpp.cpp_stable_sort_with_callback(work_ptrs, N_SORT)
+        cpp_orders.sort_all()
         t1 = time.perf_counter_ns()
         if i >= 2:
             cpp_sort_samples.append((t1 - t0) / 1e6)
     cpp_sort_ms = statistics.median(cpp_sort_samples)
 
-    # 3. w16 (Python 3.14.7 + Unified64 + Google Highway 1.4 NEON)
-    w16.reset_stats()
-    w16.enable(warmup=4)
+    # 3. v16 (Python 3.14.7 + Unified64 + Google Highway 1.4 NEON)
+    v16.reset_stats()
+    v16.enable(warmup=4)
     for _ in range(6):
         bitmix_loop(64)
         nested_grid(8, 8)
@@ -248,7 +195,7 @@ def main():
     jit_sort_slot_ms = measure_in_place_sort_ms(slotted_master, sort_slotted, repeats=9, warmup=2)
     jit_sort_reg_ms = measure_in_place_sort_ms(regular_master, sort_regular, repeats=9, warmup=2)
 
-    w16.disable()
+    v16.disable()
 
     rows = [
         ("bitmix_loop (2M int64)", py_bitmix_ms, jit_bitmix_ms, cpp_bitmix_ms),
@@ -261,7 +208,7 @@ def main():
     ]
 
     print("\n=== Apple M4 Pure Execution Median Latency & Speedup ===")
-    header = f"{'Workload':<32} | {'CPython 3.15':>12} | {'w16':>10} | {'C++20 -O3':>10} | {'vs CPython':>10} | {'vs C++ -O3':>10}"
+    header = f"{'Workload':<32} | {'CPython 3.15':>12} | {'v16':>10} | {'C++20 -O3':>10} | {'vs CPython':>10} | {'vs C++ -O3':>10}"
     print(header)
     print("-" * len(header))
     for name, py_t, jit_t, cpp_t in rows:
@@ -269,8 +216,8 @@ def main():
         vs_cpp = cpp_t / jit_t
         print(f"{name:<32} | {py_t:>9.3f} ms | {jit_t:>7.3f} ms | {cpp_t:>7.3f} ms | {sp:>9.2f}x | {vs_cpp:>9.2f}x")
 
-    print("\nw16 Runtime Telemetry:", json.dumps(w16.stats(), indent=2))
-    print("Top Bailouts:", w16.top_bailouts())
+    print("\nv16 Runtime Telemetry:", json.dumps(v16.stats(), indent=2))
+    print("Top Bailouts:", v16.top_bailouts())
 
 
 if __name__ == "__main__":

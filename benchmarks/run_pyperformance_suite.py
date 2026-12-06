@@ -1,8 +1,8 @@
-"""Unfiltered full-suite pyperformance runner for W16 on Python 3.15+.
+"""Unfiltered full-suite pyperformance runner for V16 on Python 3.15+.
 
 Discovers ALL `bm_*/run_benchmark.py` benchmarks shipped in `pyperformance`
 without any cherry-picked allowlist. Every benchmark that executes on stock
-CPython 3.15+ MUST execute and pass under W16 (`w16.enable(warmup=8)`).
+CPython 3.15+ MUST execute and pass under V16 (`v16.enable(warmup=8)`).
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ def main() -> int:
 
     here = os.path.dirname(os.path.abspath(__file__))
     root = os.path.abspath(os.path.join(here, ".."))
-    w16_py_dir = os.path.join(root, "build", "python")
+    v16_py_dir = os.path.join(root, "build", "python")
 
     pkg_dir = os.path.dirname(os.path.abspath(pyperformance.__file__))
     bm_root = os.path.join(pkg_dir, "data-files", "benchmarks")
@@ -62,16 +62,16 @@ def main() -> int:
         f"benchmark suites on Python {sys.version.split()[0]} (pyperf {pyperf.__version__})"
     )
 
-    with tempfile.TemporaryDirectory(prefix="w16_pyperf_") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="v16_pyperf_") as tmpdir:
         hook_dir = os.path.join(tmpdir, "site_hook")
         os.makedirs(hook_dir, exist_ok=True)
         with open(os.path.join(hook_dir, "sitecustomize.py"), "w", encoding="utf-8") as f:
             f.write(
                 "import os\n"
-                "if os.environ.get('W16_SUITE_ENABLE') == '1':\n"
-                "    import w16\n"
-                "    w16.enable_crash_diagnostics()\n"
-                f"    w16.enable(warmup={ns.warmup})\n"
+                "if os.environ.get('V16_SUITE_ENABLE') == '1':\n"
+                "    import v16\n"
+                "    v16.enable_crash_diagnostics()\n"
+                f"    v16.enable(warmup={ns.warmup})\n"
             )
 
         venv_bin = os.path.dirname(sys.executable)
@@ -79,10 +79,10 @@ def main() -> int:
         base_env = dict(os.environ)
         jit_env = dict(os.environ)
         existing_pp = os.environ.get("PYTHONPATH", "")
-        jit_pp_parts = [hook_dir, w16_py_dir] + ([existing_pp] if existing_pp else [])
+        jit_pp_parts = [hook_dir, v16_py_dir] + ([existing_pp] if existing_pp else [])
         jit_env["PYTHONPATH"] = os.pathsep.join(jit_pp_parts)
-        jit_env["W16_SUITE_ENABLE"] = "1"
-        inherit_args = ["--inherit-environ", "PYTHONPATH,W16_SUITE_ENABLE"]
+        jit_env["V16_SUITE_ENABLE"] = "1"
+        inherit_args = ["--inherit-environ", "PYTHONPATH,V16_SUITE_ENABLE"]
 
         ratios: list[float] = []
         rows: list[dict] = []
@@ -124,13 +124,13 @@ def main() -> int:
                     timeout=ns.timeout,
                 )
             except subprocess.TimeoutExpired:
-                jit_failures.append({"benchmark": name, "rc": -9, "stderr": "w16_timeout"})
-                print(f"[{idx:02d}/{len(all_bms)}] {name:<26} FAIL (W16 timeout!)")
+                jit_failures.append({"benchmark": name, "rc": -9, "stderr": "v16_timeout"})
+                print(f"[{idx:02d}/{len(all_bms)}] {name:<26} FAIL (V16 timeout!)")
                 continue
 
             if j_cp.returncode != 0 or not os.path.exists(j_out):
                 jit_failures.append({"benchmark": name, "rc": j_cp.returncode, "stderr": j_cp.stderr[-1200:]})
-                print(f"[{idx:02d}/{len(all_bms)}] {name:<26} FAIL (W16 rc={j_cp.returncode})")
+                print(f"[{idx:02d}/{len(all_bms)}] {name:<26} FAIL (V16 rc={j_cp.returncode})")
                 continue
 
             b_suite = pyperf.BenchmarkSuite.load(b_out)
@@ -141,10 +141,10 @@ def main() -> int:
                 j_mean = j_bm.mean()
                 sp = b_mean / j_mean
                 ratios.append(sp)
-                rows.append({"name": sub_name, "suite": name, "cpython_s": b_mean, "w16_s": j_mean, "speedup": sp})
+                rows.append({"name": sub_name, "suite": name, "cpython_s": b_mean, "v16_s": j_mean, "speedup": sp})
                 print(
                     f"[{idx:02d}/{len(all_bms)}] {sub_name:<26} "
-                    f"CPython={b_mean*1e3:9.3f} ms | W16={j_mean*1e3:9.3f} ms | {sp:7.2f}x"
+                    f"CPython={b_mean*1e3:9.3f} ms | V16={j_mean*1e3:9.3f} ms | {sp:7.2f}x"
                 )
 
         elapsed = time.monotonic() - t_start

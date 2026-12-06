@@ -13,7 +13,7 @@
 #include <memory>
 #include <string_view>
 
-namespace w16::substrate {
+namespace v16::substrate {
 
 struct ExecutableSlab;
 
@@ -38,4 +38,4 @@ ExecutableCodeHandle materialize_executable(const CompiledArtifact& artifact, st
 void install_jit_crash_handler() noexcept;
 std::string symbolize_jit_pc(uintptr_t pc);
 
-} // namespace w16::substrate
+} // namespace v16::substrate

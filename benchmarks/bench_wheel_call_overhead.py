@@ -7,7 +7,7 @@ import time
 import zlib
 
 import cwheel_probe
-import w16
+import v16
 
 
 def loop_noargs(n: int) -> int:
@@ -67,7 +67,7 @@ def measure_ns_per_call(fn, n_calls: int, repeats: int = 9, warmup: int = 3) -> 
 
 def main():
     N = 2_000_000
-    payload = b"w16_wheel_abi"
+    payload = b"v16_wheel_abi"
     payload2 = b"second_arg"
 
     optional_cases = []
@@ -128,29 +128,29 @@ def main():
     print(f"Python: {sys.version.split()[0]} | Platform: {platform.platform()} ({platform.machine()})")
 
     # 1. Measure stock CPython 3.15.7 (PEP 659 CALL_BUILTIN_O / CALL_BUILTIN_FAST)
-    w16.disable()
+    v16.disable()
     py_ns = {}
     for label, fn, bench_args, warm_args in cases:
         for _ in range(4):
             fn(*warm_args)
         py_ns[label] = measure_ns_per_call(lambda f=fn, a=bench_args: f(*a), bench_args[0], repeats=7, warmup=2)
 
-    # 2. Measure w16 direct C-wheel dispatch
-    w16.reset_stats()
-    w16.enable(warmup=4)
+    # 2. Measure v16 direct C-wheel dispatch
+    v16.reset_stats()
+    v16.enable(warmup=4)
     jit_ns = {}
     compiled_flags = {}
     for label, fn, bench_args, warm_args in cases:
         for _ in range(6):
             fn(*warm_args)
-        info = w16.inspect(fn)
+        info = v16.inspect(fn)
         compiled_flags[label] = info["compiled"]
         jit_ns[label] = measure_ns_per_call(lambda f=fn, a=bench_args: f(*a), bench_args[0], repeats=9, warmup=2)
 
-    w16.disable()
+    v16.disable()
 
     print("\n=== Precompiled C-Wheel Call Overhead (ns / call, Lower is Better) ===")
-    hdr = f"{'Calling Convention / Wheel':<38} | {'CPython 3.15':>12} | {'w16':>10} | {'Speedup':>9} | {'JIT?':>5}"
+    hdr = f"{'Calling Convention / Wheel':<38} | {'CPython 3.15':>12} | {'v16':>10} | {'Speedup':>9} | {'JIT?':>5}"
     print(hdr)
     print("-" * len(hdr))
     for label, _, _, _ in cases:

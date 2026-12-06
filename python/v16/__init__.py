@@ -1,11 +1,11 @@
-"""W16: Minimalist C++20 + Google Highway + PulseGC Arena + unipar JIT for CPython 3.15+."""
+"""V16: Minimalist C++20 + Google Highway + DCT8 Arena + unipar JIT for CPython 3.15+."""
 
 from __future__ import annotations
 import copy
 import gc
 import os
 import sys
-from ._w16 import (
+from ._v16 import (
     compile_dry_run,
     compiled_units,
     disable,
@@ -39,7 +39,7 @@ __all__ = [
 
 
 def jit(fn=None, *, warmup: int | None = None):
-    """Decorator to mark a Python 3.15+ function for W16 native compilation."""
+    """Decorator to mark a Python 3.15+ function for V16 native compilation."""
     if warmup is not None:
         enable(warmup=warmup)
 
@@ -50,7 +50,7 @@ def jit(fn=None, *, warmup: int | None = None):
 
 
 def verify(fn, sample_args=(), *, runs: int = 6, check_refcounts: bool = True) -> dict:
-    """Differential verification & debugging surface for W16 JIT compilation.
+    """Differential verification & debugging surface for V16 JIT compilation.
 
     1. Cross-compiles `fn` to both `arm64` and `x86_64`, running the MachProgram
        IR/bank/bounds verifier and checking strictly zero `nop` instructions.
@@ -108,9 +108,9 @@ def verify(fn, sample_args=(), *, runs: int = 6, check_refcounts: bool = True) -
     }
 
 
-if os.environ.get("W16", "").strip() not in ("", "0", "false", "False"):
+if os.environ.get("V16", "").strip() not in ("", "0", "false", "False"):
     try:
-        _w = int(os.environ["W16"]) if os.environ["W16"].isdigit() else 2
+        _w = int(os.environ["V16"]) if os.environ["V16"].isdigit() else 2
     except ValueError:
         _w = 2
     enable(warmup=_w)

@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: MIT
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  governance:
+    uses: Yikai-Liao/foundry/.github/workflows/governance.yml@main
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            name: macOS (ARM64)
+          - os: ubuntu-latest
+            name: Linux (x86_64)
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Install Google Highway (macOS)
+        if: runner.os == 'macOS'
+        run: brew install highway
+      - name: Install Google Highway & Clang (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libhwy-dev clang
+      - name: Sync uv environment & run C++ substrate + Python 3.15 suites
+        env:
+          CXX: clang++
+        run: |
+          uv sync --locked --no-editable
+          uv run cmake -B build -DCMAKE_BUILD_TYPE=Release
+          uv run cmake --build build -j 4 --target test_substrate
+          ./build/test_substrate
+          uv run python tests/test_v16.py
+          uv run python tests/test_wheel_compat.py
+          uv run python bench/worker.py
+
+  pr-benchmarks:
+    if: github.event_name == 'pull_request'
+    needs: [governance, test]
+    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@main
+    with:
+      runner: ubuntu-24.04-arm
+      apt-packages: libhwy-dev
+
+  main-benchmarks:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [governance, test]
+    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@main
+    with:
+      runner: ubuntu-24.04-arm
+      apt-packages: libhwy-dev

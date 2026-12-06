@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <string_view>
 
-namespace w16::substrate {
+namespace v16::substrate {
 
 enum class TargetArch : uint8_t { ARM64 = 0, X86_64 = 1 };
 
@@ -62,4 +62,4 @@ constexpr RuntimeArchSpec get_arch_spec(TargetArch arch) noexcept {
 std::string_view gpr_name(TargetArch arch, uint8_t reg) noexcept;
 std::string_view fpr_name(TargetArch arch, uint8_t reg) noexcept;
 
-} // namespace w16::substrate
+} // namespace v16::substrate

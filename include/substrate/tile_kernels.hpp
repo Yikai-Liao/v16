@@ -6,13 +6,13 @@
 // Isolates multi-generation SIMD (SSE4 / AVX2 / AVX-512 / NEON, tail masking,
 // and x86 `vzeroupper`) behind a flat C function-pointer table resolved once
 // at startup. Scalar Unified64 emits outer 1024-element strip-mining loops on
-// PulseGC L1 scratch tiles and calls these primitives directly by address.
+// DCT8 L1 scratch tiles and calls these primitives directly by address.
 // ============================================================================
 
 #include <cstddef>
 #include <cstdint>
 
-namespace w16::substrate {
+namespace v16::substrate {
 
 inline constexpr size_t kL1TileElems = 1024; // 1024 * 8B = 8 KiB per L1D tile
 
@@ -36,4 +36,4 @@ struct TileKernelTable {
 
 const TileKernelTable& tile_kernels() noexcept;
 
-} // namespace w16::substrate
+} // namespace v16::substrate

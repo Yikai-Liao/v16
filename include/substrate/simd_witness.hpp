@@ -25,7 +25,7 @@
 #include <cstdint>
 #include <string_view>
 
-namespace w16::substrate {
+namespace v16::substrate {
 
 namespace stencils { struct StencilSpan; }
 
@@ -122,4 +122,4 @@ public:
 const HostSimdWitness& host_simd_witness() noexcept;
 const HostSimdWitness& witness_for_arch(TargetArch arch) noexcept;
 
-} // namespace w16::substrate
+} // namespace v16::substrate

@@ -5,26 +5,26 @@
 #include <new>
 #include <vector>
 
-#if defined(W16_HAS_PULSEGC)
-#include <pulse/lexical_arena.hpp>
+#if defined(V16_HAS_DCT8)
+#include <dct8/lexical_arena.hpp>
 #endif
 
-#if defined(W16_HAS_UNIPAR)
+#if defined(V16_HAS_UNIPAR)
 #include <unipar/detail/core.hpp>
 #endif
 
-namespace w16::substrate {
+namespace v16::substrate {
 
 const char* active_local_gc_name() noexcept {
-#if defined(W16_HAS_PULSEGC)
-    return "pulse::lexical_arena[4GiB-cage,zero-scan]";
+#if defined(V16_HAS_DCT8)
+    return "dct8::lexical_arena[4GiB-cage,zero-scan]";
 #else
     return "fallback::malloc";
 #endif
 }
 
 const char* active_parallel_name() noexcept {
-#if defined(W16_HAS_UNIPAR)
+#if defined(V16_HAS_UNIPAR)
     return "unipar::executor[v4.0]";
 #else
     return "inline::serial";
@@ -32,7 +32,7 @@ const char* active_parallel_name() noexcept {
 }
 
 unsigned parallel_worker_count() noexcept {
-#if defined(W16_HAS_UNIPAR)
+#if defined(V16_HAS_UNIPAR)
     return unipar::detail::executor::worker_count();
 #else
     return 1u;
@@ -41,7 +41,7 @@ unsigned parallel_worker_count() noexcept {
 
 void submit_background_task(void (*fn)(void*) noexcept, void* ctx) noexcept {
     if (!fn) return;
-#if defined(W16_HAS_UNIPAR)
+#if defined(V16_HAS_UNIPAR)
     struct HeapTask {
         unipar::detail::task_node node;
         void (*fn)(void*) noexcept;
@@ -65,7 +65,7 @@ void submit_background_task(void (*fn)(void*) noexcept, void* ctx) noexcept {
     fn(ctx);
 }
 
-#if !defined(W16_HAS_PULSEGC)
+#if !defined(V16_HAS_DCT8)
 namespace {
 inline std::vector<void*>& tls_fallback_arena() noexcept {
     thread_local std::vector<void*> vec;
@@ -74,17 +74,17 @@ inline std::vector<void*>& tls_fallback_arena() noexcept {
 } // namespace
 #endif
 
-extern "C" uint64_t w16_local_enter() noexcept {
-#if defined(W16_HAS_PULSEGC)
-    return pulse::lexical_region::enter();
+extern "C" uint64_t v16_local_enter() noexcept {
+#if defined(V16_HAS_DCT8)
+    return dct8::lexical_arena::enter();
 #else
     return uint64_t(tls_fallback_arena().size());
 #endif
 }
 
-extern "C" void* w16_local_alloc(size_t bytes) noexcept {
-#if defined(W16_HAS_PULSEGC)
-    return pulse::lexical_region::alloc(bytes);
+extern "C" void* v16_local_alloc(size_t bytes) noexcept {
+#if defined(V16_HAS_DCT8)
+    return dct8::lexical_arena::alloc(bytes);
 #else
     void* p = std::malloc(bytes ? bytes : 16u);
     if (p) tls_fallback_arena().push_back(p);
@@ -92,9 +92,9 @@ extern "C" void* w16_local_alloc(size_t bytes) noexcept {
 #endif
 }
 
-extern "C" void w16_local_leave(uint64_t mark) noexcept {
-#if defined(W16_HAS_PULSEGC)
-    pulse::lexical_arena::leave(mark);
+extern "C" void v16_local_leave(uint64_t mark) noexcept {
+#if defined(V16_HAS_DCT8)
+    dct8::lexical_arena::leave(mark);
 #else
     auto& vec = tls_fallback_arena();
     while (vec.size() > size_t(mark)) {
@@ -104,9 +104,9 @@ extern "C" void w16_local_leave(uint64_t mark) noexcept {
 #endif
 }
 
-extern "C" bool w16_in_local_arena(const void* ptr) noexcept {
-#if defined(W16_HAS_PULSEGC)
-    return pulse::lexical_arena::in_cage(ptr);
+extern "C" bool v16_in_local_arena(const void* ptr) noexcept {
+#if defined(V16_HAS_DCT8)
+    return dct8::lexical_arena::in_cage(ptr);
 #else
     (void)ptr;
     return false;
@@ -131,4 +131,4 @@ std::string_view fpr_name(TargetArch arch, uint8_t r) noexcept {
     return (arch == TargetArch::X86_64) ? (r < 16 ? kX64[r] : "xmm?") : (r < 32 ? kArm[r] : "d?");
 }
 
-} // namespace w16::substrate
+} // namespace v16::substrate

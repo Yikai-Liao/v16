@@ -1,14 +1,14 @@
-"""Dedicated structured debugging & fault-bisection surface for W16 JIT.
+"""Dedicated structured debugging & fault-bisection surface for V16 JIT.
 
 Provides deterministic state observation and O(log N) compile-fuel bisection:
   - `snapshot(fn, sample_args=())`: aligns CPython 3.15 adaptive bytecode,
     FlatSSA IR, register allocation, and symmetric ARM64 + x86_64 machine code.
   - `bisect_command(cmd)`: isolates the exact first compiled function causing a
-    crash or output divergence across multi-module workloads via `W16_MAX_COMPILES`.
+    crash or output divergence across multi-module workloads via `V16_MAX_COMPILES`.
 
 CLI usage:
-  python -m w16.debug inspect pkg.mod:Class.method --args "[1.0, 2.0]" [--json]
-  python -m w16.debug bisect -- python path/to/workload.py
+  python -m v16.debug inspect pkg.mod:Class.method --args "[1.0, 2.0]" [--json]
+  python -m v16.debug bisect -- python path/to/workload.py
 """
 
 from __future__ import annotations
@@ -23,14 +23,14 @@ import sys
 import tempfile
 from typing import Any
 
-import w16
+import v16
 
 
 def snapshot(fn: Any, sample_args: tuple[Any, ...] | list[Any] = ()) -> dict[str, Any]:
     """Return a typed tri-layer snapshot (CPython 3.15 IC bytecode + SSA + dual-ISA ASM)."""
     args_tup = tuple(sample_args)
-    arm = w16.compile_dry_run(fn, args_tup, arch="arm64")
-    x64 = w16.compile_dry_run(fn, args_tup, arch="x86_64")
+    arm = v16.compile_dry_run(fn, args_tup, arch="arm64")
+    x64 = v16.compile_dry_run(fn, args_tup, arch="x86_64")
     bc_rows = [
         {
             "offset": ins.offset,
@@ -42,9 +42,9 @@ def snapshot(fn: Any, sample_args: tuple[Any, ...] | list[Any] = ()) -> dict[str
         }
         for ins in dis.get_instructions(fn, adaptive=True)
     ]
-    st = w16.stats()
+    st = v16.stats()
     return {
-        "schema": "w16.debug.snapshot.v1",
+        "schema": "v16.debug.snapshot.v1",
         "qualname": fn.__qualname__,
         "filename": fn.__code__.co_filename,
         "firstlineno": fn.__code__.co_firstlineno,
@@ -64,7 +64,7 @@ def snapshot(fn: Any, sample_args: tuple[Any, ...] | list[Any] = ()) -> dict[str
 
 def _run_probe(cmd: list[str], env_patch: dict[str, str], timeout_sec: float, hook_dir: str = "") -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
-    py_dir = os.path.dirname(os.path.dirname(os.path.abspath(w16.__file__)))
+    py_dir = os.path.dirname(os.path.dirname(os.path.abspath(v16.__file__)))
     cur_pp = env.get("PYTHONPATH", "")
     parts = ([hook_dir] if hook_dir else []) + [py_dir] + ([cur_pp] if cur_pp else [])
     env["PYTHONPATH"] = os.pathsep.join(parts)
@@ -79,7 +79,7 @@ def _run_probe(cmd: list[str], env_patch: dict[str, str], timeout_sec: float, ho
 
 def bisect_command(cmd: list[str], *, warmup: int = 2, timeout_sec: float = 60.0, auto_site_hook: bool = False) -> dict[str, Any]:
     """Isolate the first compiled function causing crash, timeout, or stdout mismatch in O(log N) runs."""
-    with tempfile.TemporaryDirectory(prefix="w16_bisect_") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="v16_bisect_") as tmpdir:
         hook_dir = ""
         if auto_site_hook:
             hook_dir = os.path.join(tmpdir, "site_hook")
@@ -87,17 +87,17 @@ def bisect_command(cmd: list[str], *, warmup: int = 2, timeout_sec: float = 60.0
             with open(os.path.join(hook_dir, "sitecustomize.py"), "w", encoding="utf-8") as hf:
                 hf.write(
                     "import os\n"
-                    "w = os.environ.get('W16', '0')\n"
+                    "w = os.environ.get('V16', '0')\n"
                     "if w not in ('', '0', 'false', 'False'):\n"
-                    "    import w16\n"
-                    "    w16.enable_crash_diagnostics()\n"
-                    "    w16.enable(warmup=int(w) if w.isdigit() else 8)\n"
+                    "    import v16\n"
+                    "    v16.enable_crash_diagnostics()\n"
+                    "    v16.enable(warmup=int(w) if w.isdigit() else 8)\n"
                 )
         trace_path = os.path.join(tmpdir, "compiles.jsonl")
-        base = _run_probe(cmd, {"W16": "0", "W16_MAX_COMPILES": "0"}, timeout_sec, hook_dir)
+        base = _run_probe(cmd, {"V16": "0", "V16_MAX_COMPILES": "0"}, timeout_sec, hook_dir)
         full = _run_probe(
             cmd,
-            {"W16": str(warmup), "W16_DEBUG": "1", "W16_TRACE_COMPILES": trace_path},
+            {"V16": str(warmup), "V16_DEBUG": "1", "V16_TRACE_COMPILES": trace_path},
             timeout_sec,
             hook_dir,
         )
@@ -115,7 +115,7 @@ def bisect_command(cmd: list[str], *, warmup: int = 2, timeout_sec: float = 60.0
 
         if matches_base(full):
             return {
-                "schema": "w16.debug.bisect.v1",
+                "schema": "v16.debug.bisect.v1",
                 "status": "clean",
                 "compiled_count": len(units),
                 "baseline_rc": base.returncode,
@@ -129,7 +129,7 @@ def bisect_command(cmd: list[str], *, warmup: int = 2, timeout_sec: float = 60.0
             steps += 1
             probe = _run_probe(
                 cmd,
-                {"W16": str(warmup), "W16_DEBUG": "1", "W16_MAX_COMPILES": str(mid)},
+                {"V16": str(warmup), "V16_DEBUG": "1", "V16_MAX_COMPILES": str(mid)},
                 timeout_sec,
                 hook_dir,
             )
@@ -141,7 +141,7 @@ def bisect_command(cmd: list[str], *, warmup: int = 2, timeout_sec: float = 60.0
 
         culprit = units[lo - 1] if 1 <= lo <= len(units) else {"seq": lo, "qualname": "<unknown>"}
         return {
-            "schema": "w16.debug.bisect.v1",
+            "schema": "v16.debug.bisect.v1",
             "status": "isolated",
             "compiled_count": len(units),
             "bisect_steps": steps,
@@ -163,7 +163,7 @@ def _resolve_target(spec: str) -> Any:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="python -m w16.debug")
+    ap = argparse.ArgumentParser(prog="python -m v16.debug")
     sub = ap.add_subparsers(dest="subcmd", required=True)
 
     p_ins = sub.add_parser("inspect", help="Snapshot bytecode, FlatSSA, and dual-ISA ASM")
@@ -185,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
         if ns.json:
             print(json.dumps(snap, indent=2))
         else:
-            print(f"=== W16 Snapshot: {snap['qualname']} ({snap['filename']}:{snap['firstlineno']}) ===")
+            print(f"=== V16 Snapshot: {snap['qualname']} ({snap['filename']}:{snap['firstlineno']}) ===")
             print(f"ok={snap['ok']} hints={snap['used_type_hints']} arm64={snap['arm64']['code_bytes']}B x86_64={snap['x86_64']['code_bytes']}B")
             for s in snap["flat_ssa"]:
                 print("  SSA:", s)

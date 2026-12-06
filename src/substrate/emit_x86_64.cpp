@@ -1,6 +1,6 @@
 #include "reg_alloc.hpp"
 
-namespace w16::substrate::detail {
+namespace v16::substrate::detail {
 
 void compile_x86_64(const MachProgram& prog, const RuntimeArchSpec& spec, const AllocPlan& plan, CompiledArtifact& out, bool dis) {
     std::vector<uint8_t> code;
@@ -357,4 +357,4 @@ void compile_x86_64(const MachProgram& prog, const RuntimeArchSpec& spec, const 
     out.raw_buffer.insert(out.raw_buffer.end(), code.begin(), code.end());
 }
 
-} // namespace w16::substrate::detail
+} // namespace v16::substrate::detail

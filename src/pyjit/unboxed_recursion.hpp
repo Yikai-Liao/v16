@@ -10,7 +10,7 @@
 
 #include "tiled_loops.hpp"
 
-namespace w16::pyjit::detail {
+namespace v16::pyjit::detail {
 
 inline bool try_compile_unboxed_recursion(
     PyFunctionObject* fn, PyCodeObject* co, const std::vector<ParamHint>& hints,
@@ -58,7 +58,7 @@ inline bool try_compile_unboxed_recursion(
 
     const uint32_t fln = uint32_t(co->co_firstlineno);
     uint16_t depth_fail = imp.new_label(), ovf_lbl = imp.new_label(), div0_lbl = imp.new_label(), prop_err = imp.new_label();
-    uint16_t ok_d = emit_c_call(imp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&w16_rt_rec_enter), "w16_rt_rec_enter", {}, fln);
+    uint16_t ok_d = emit_c_call(imp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_rec_enter), "v16_rt_rec_enter", {}, fln);
     imp.emit({.op = MachOp::BranchZero, .lhs = ok_d, .target_label = depth_fail, .py_line = fln});
 
     _Py_CODEUNIT* bc = _PyCode_CODE(co);
@@ -178,8 +178,8 @@ inline bool try_compile_unboxed_recursion(
                     else if (bop == 5) imp.emit({.op = MachOp::MulI64Ovf, .dst = d, .lhs = l, .rhs = r, .target_label = ovf_lbl, .py_line = ln});
                     else if (bop == 2 || bop == 6) {
                         imp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = div0_lbl, .py_line = ln});
-                        void* fp = (bop == 2) ? reinterpret_cast<void*>(&w16_rt_floordiv_i64) : reinterpret_cast<void*>(&w16_rt_mod_i64);
-                        d = emit_c_call(imp, MachOp::CallConstPtrI64, fp, (bop == 2) ? "w16_rt_floordiv_i64" : "w16_rt_mod_i64", {l, r}, ln);
+                        void* fp = (bop == 2) ? reinterpret_cast<void*>(&v16_rt_floordiv_i64) : reinterpret_cast<void*>(&v16_rt_mod_i64);
+                        d = emit_c_call(imp, MachOp::CallConstPtrI64, fp, (bop == 2) ? "v16_rt_floordiv_i64" : "v16_rt_mod_i64", {l, r}, ln);
                     } else if (bop == 1) d = imp.bin_i64(MachOp::AndI64, l, r, ln);
                     else if (bop == 7) d = imp.bin_i64(MachOp::OrI64, l, r, ln);
                     else if (bop == 12) d = imp.bin_i64(MachOp::XorI64, l, r, ln);
@@ -258,7 +258,7 @@ inline bool try_compile_unboxed_recursion(
             }
             case RETURN_VALUE: {
                 uint16_t rv = pop_val(); if (rv == kInvalidVReg) return false;
-                emit_c_call(imp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&w16_rt_rec_leave), "w16_rt_rec_leave", {}, ln);
+                emit_c_call(imp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_rec_leave), "v16_rt_rec_leave", {}, ln);
                 imp.emit({.op = is_f64 ? MachOp::RetF64 : MachOp::RetI64, .lhs = rv, .py_line = ln});
                 dead = true;
                 break;
@@ -271,7 +271,7 @@ inline bool try_compile_unboxed_recursion(
 
     auto emit_err_ret = [&](uint16_t lbl, BailoutReason r, bool leave_rec) {
         imp.mark(lbl, fln);
-        if (leave_rec) emit_c_call(imp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&w16_rt_rec_leave), "w16_rt_rec_leave", {}, fln, true);
+        if (leave_rec) emit_c_call(imp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_rec_leave), "v16_rt_rec_leave", {}, fln, true);
         if (r != BailoutReason::None) imp.st_i64(v_err, 0, imp.imm_i64((int64_t(fln) << 8) | int64_t(r), fln), fln);
         imp.emit({.op = is_f64 ? MachOp::RetF64 : MachOp::RetI64, .lhs = is_f64 ? imp.imm_f64(0.0, fln) : imp.imm_i64(0, fln), .py_line = fln});
     };
@@ -316,7 +316,7 @@ inline bool try_compile_unboxed_recursion(
 
     uint16_t boxed = is_f64
         ? emit_c_call(omp, MachOp::CallConstPtrBoxF64, reinterpret_cast<void*>(&PyFloat_FromDouble), "PyFloat_FromDouble", {res_v}, fln)
-        : emit_c_call(omp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&w16_rt_box_i64), "w16_rt_box_i64", {res_v}, fln);
+        : emit_c_call(omp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_box_i64), "v16_rt_box_i64", {res_v}, fln);
     omp.emit({.op = MachOp::RetI64, .lhs = boxed, .py_line = fln});
 
     omp.mark(bail_inner, fln);
@@ -329,7 +329,7 @@ inline bool try_compile_unboxed_recursion(
 
     CompiledArtifact outer_art = compile_mach_program(omp, arch, true);
     if (!outer_art.ok()) return false;
-    // Expose `inner_art` disasm + reg_alloc for `w16.inspect` / `compile_dry_run` transparency!
+    // Expose `inner_art` disasm + reg_alloc for `v16.inspect` / `compile_dry_run` transparency!
     unit.artifact = std::move(inner_art);
     unit.const_pool = imp.const_pool;
     unit.used_type_hints = used_hint;
@@ -341,4 +341,4 @@ inline bool try_compile_unboxed_recursion(
     return true;
 }
 
-} // namespace w16::pyjit::detail
+} // namespace v16::pyjit::detail

@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// W16 Python 3.15+ Mixed-Mode Speculative SSA Compiler Interface
+// V16 Python 3.15+ Mixed-Mode Speculative SSA Compiler Interface
 // ----------------------------------------------------------------------------
 // Combines PEP 649/749 Type-Hint optimistic priors, PEP 659 adaptive inline
 // caches, L1-tiled Google Highway strip-mining, dual-entry unboxed recursion,
@@ -21,7 +21,7 @@
 #include <string>
 #include <vector>
 
-namespace w16::pyjit {
+namespace v16::pyjit {
 
 enum class ValType : uint8_t { Unknown = 0, Int64 = 1, Float64 = 2, Bool = 3, PyObj = 4 };
 
@@ -50,7 +50,7 @@ enum class SsaOp : uint8_t {
 struct alignas(16) FlatSsaInst {
     SsaOp op = SsaOp::ParamInt64;
     ValType type = ValType::Unknown;
-    w16::substrate::CondCode cond = w16::substrate::CondCode::Eq;
+    v16::substrate::CondCode cond = v16::substrate::CondCode::Eq;
     uint8_t aux_u8 = 0;
     uint16_t dst = 0xFFFF, lhs = 0xFFFF, rhs = 0xFFFF, extra = 0xFFFF;
     uint32_t py_line = 0;
@@ -120,14 +120,14 @@ struct CompiledPyUnit {
     std::vector<ValType> param_types;
     std::vector<FlatSsaInst> ssa_insts;
     std::vector<std::string> ssa_dump;
-    std::vector<w16::substrate::ConstPoolEntry> const_pool;
-    std::vector<w16::substrate::LoweredIntrinsicRecord> intrinsics;
-    std::vector<w16::substrate::MissedOptRecord> missed_opts;
+    std::vector<v16::substrate::ConstPoolEntry> const_pool;
+    std::vector<v16::substrate::LoweredIntrinsicRecord> intrinsics;
+    std::vector<v16::substrate::MissedOptRecord> missed_opts;
 
-    w16::substrate::CompiledArtifact artifact;
-    w16::substrate::ExecutableCodeHandle inner_exec;
-    w16::substrate::ExecutableCodeHandle exec_handle;
-    std::vector<w16::substrate::ExecutableCodeHandle> vec_kernels;
+    v16::substrate::CompiledArtifact artifact;
+    v16::substrate::ExecutableCodeHandle inner_exec;
+    v16::substrate::ExecutableCodeHandle exec_handle;
+    std::vector<v16::substrate::ExecutableCodeHandle> vec_kernels;
     std::vector<std::unique_ptr<AttrPicSite>> attr_pics;
     std::vector<std::unique_ptr<MethPicSite>> meth_pics;
     std::vector<PyObject*> owned_py_refs;
@@ -153,8 +153,8 @@ bool query_direct_jit_callee(
 std::shared_ptr<CompiledPyUnit> compile_python_function(
     PyFunctionObject* func_obj, PyCodeObject* code_obj,
     PyObject* const* sample_args, Py_ssize_t nargs, uint64_t current_watcher_epoch,
-    w16::substrate::TargetArch target_arch = w16::substrate::host_arch(),
+    v16::substrate::TargetArch target_arch = v16::substrate::host_arch(),
     bool materialize_exec = true, bool allow_type_hints = true,
     bool require_profitable = false);
 
-} // namespace w16::pyjit
+} // namespace v16::pyjit

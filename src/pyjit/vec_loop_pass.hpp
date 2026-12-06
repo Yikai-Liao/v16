@@ -14,7 +14,7 @@
 #include "mixed_compiler.hpp"
 #include "substrate/hwy_splice.hpp"
 
-namespace w16::pyjit::detail {
+namespace v16::pyjit::detail {
 
 struct VecDagBuilder {
     enum class Kind : uint8_t {
@@ -168,4 +168,4 @@ struct VecDagBuilder {
     }
 };
 
-} // namespace w16::pyjit::detail
+} // namespace v16::pyjit::detail

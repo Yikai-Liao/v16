@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Official Are We Fast Yet (14-Benchmark Suite) Runner: CPython 3.15 vs W16 JIT vs Node V8."""
+"""Official Are We Fast Yet (14-Benchmark Suite) Runner: CPython 3.15 vs V16 JIT vs Node V8."""
 
 from __future__ import annotations
 import json
 import math
 import os
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -15,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 AWFY_PY = ROOT / "benchmarks" / "_repos" / "are-we-fast-yet" / "benchmarks" / "Python"
 AWFY_JS = ROOT / "benchmarks" / "_repos" / "are-we-fast-yet" / "benchmarks" / "JavaScript"
 PYTHON = sys.executable
-NODE = "/Users/lyk/.local/share/fnm/aliases/default/bin/node"
+NODE = shutil.which("node") or ""
 
 # Official verified AWFY inner_iterations matching both Python & JS checksums
 BENCHMARKS = [
@@ -41,8 +42,8 @@ del sys.modules["json"]
 sys.path.insert(0, sys.argv[1])
 if sys.argv[2] == "1":
     sys.path.insert(0, sys.argv[3])
-    import w16
-    w16.enable(warmup=2)
+    import v16
+    v16.enable(warmup=2)
 from run import _get_suite_from_name
 cls = _get_suite_from_name(sys.argv[4])
 inner = int(sys.argv[5])
@@ -59,7 +60,7 @@ for _ in range(iters):
     assert ok
     samples_us.append((t1 - t0) / 1000.0)
 if sys.argv[2] == "1":
-    st = w16.stats()
+    st = v16.stats()
     print("RESULT_JSON:" + _std_json.dumps({"samples_us": samples_us, "compiled": st["compiled_functions"], "native_calls": st["native_calls"], "bailouts": st["bailouts"]}))
 else:
     print("RESULT_JSON:" + _std_json.dumps({"samples_us": samples_us}))
@@ -84,7 +85,7 @@ def main():
     rows = []
     ratios_jit = []
     ratios_v8 = []
-    lines = [f"{'Benchmark':<12} {'Inner':>7} {'CPython(ms)':>12} {'W16(ms)':>12} {'Speedup':>9} {'NodeV8(ms)':>11} {'Comp/Bail':>10}"]
+    lines = [f"{'Benchmark':<12} {'Inner':>7} {'CPython(ms)':>12} {'V16(ms)':>12} {'Speedup':>9} {'NodeV8(ms)':>11} {'Comp/Bail':>10}"]
     for name, inner in BENCHMARKS:
         py_res = run_py(name, inner, False)
         jit_res = run_py(name, inner, True)
@@ -101,7 +102,7 @@ def main():
         rows.append({
             "name": name, "inner_iterations": inner,
             "cpython_median_ms": round(py_med, 4),
-            "w16_median_ms": round(jit_med, 4),
+            "v16_median_ms": round(jit_med, 4),
             "speedup_vs_cpython": round(sp, 4),
             "node_v8_median_ms": round(v8_med, 4),
             "compiled_functions": jit_res["compiled"],

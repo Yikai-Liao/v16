@@ -1,19 +1,30 @@
 [build-system]
-requires = ["scikit-build-core>=0.10"]
+requires = ["scikit-build-core>=0.10", "nanobind>=2.4"]
 build-backend = "scikit_build_core.build"
 
 [project]
-name = "w16"
+name = "v16"
 version = "0.5.0"
-description = "High-performance ultra-compact C++20 + Highway + PulseGC + unipar JIT for CPython 3.15+"
+description = "High-performance C++20 + Google Highway + DCT8 + unipar JIT for CPython 3.15+"
 readme = "README.md"
 requires-python = ">=3.15"
 license = { file = "LICENSE" }
 authors = [{ name = "Yikai Liao" }]
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "nanobind>=2.4",
+    "numpy>=2.0",
+    "orjson>=3.10",
+    "pyyaml>=6.0",
+    "xxhash>=3.4",
+    "zstandard>=0.23",
+]
 
 [project.scripts]
-w16 = "w16.cli:main"
+v16 = "v16.cli:main"
 
 [tool.scikit-build]
-wheel.packages = ["python/w16"]
+wheel.packages = ["python/v16"]
 cmake.build-type = "Release"

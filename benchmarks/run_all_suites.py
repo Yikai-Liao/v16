@@ -2,12 +2,12 @@
 """Unified Canonical 4-Suite Benchmark Runner (AWFY, PolyBench/Python, PyPy, CLBG 1T + Real-World C/MIDI/Regex/Str)."""
 
 from __future__ import annotations
-import glob, html, json, math, os, platform, re, statistics, subprocess, sys, tempfile, time, types
+import glob, html, json, math, os, platform, re, shutil, statistics, subprocess, sys, tempfile, time, types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PY = sys.executable
-NODE = "/Users/lyk/.local/share/fnm/aliases/default/bin/node"
+NODE = shutil.which("node") or ""
 BUILD_PY = str(ROOT / "build" / "python")
 
 def geomean(xs):
@@ -43,8 +43,8 @@ impl_name = sys.argv[6]
 sys.path.insert(0, poly_root)
 if use_jit:
     sys.path.insert(0, build_py)
-    import w16
-    w16.enable(warmup=1)
+    import v16
+    v16.enable(warmup=1)
 
 from benchmarks.polybench_classes import ArrayImplementation, DataSetSize, PolyBenchOptions, PolyBenchSpec
 spec_file = os.path.join(poly_root, "polybench.spec")
@@ -69,8 +69,8 @@ for _ in range(3):
     times_ms.append((t1 - t0) / 1e6)
 intr = []
 if use_jit:
-    st = w16.stats()
-    info = w16.inspect(b.kernel.__func__)
+    st = v16.stats()
+    info = v16.inspect(b.kernel.__func__)
     intr = [x["kind"] + ":" + x["kernel"] for x in info.get("lowered_intrinsics", [])]
     print("POLY_JSON:" + json.dumps({"ms": statistics.median(times_ms) if False else sorted(times_ms)[1], "intr": intr, "comp": st["compiled_functions"]}))
 else:
@@ -121,7 +121,7 @@ for mod_rel, fallback_cls in POLY_KERNELS:
             d0 = json.loads([l[10:] for l in o0.splitlines() if l.startswith("POLY_JSON:")][0])
             d1 = json.loads([l[10:] for l in o1.splitlines() if l.startswith("POLY_JSON:")][0])
             sp = d0["ms"] / max(d1["ms"], 1e-6)
-            rec[impl] = {"cpython_ms": round(d0["ms"], 4), "w16_ms": round(d1["ms"], 4), "speedup": round(sp, 3), "intrinsics": d1.get("intr", [])}
+            rec[impl] = {"cpython_ms": round(d0["ms"], 4), "v16_ms": round(d1["ms"], 4), "speedup": round(sp, 3), "intrinsics": d1.get("intr", [])}
         except Exception as e:
             ok_all = False
             break
@@ -151,8 +151,8 @@ sys.path.insert(0, {str(PYPY_ROOT)!r})
 sys.path.insert(0, {str(PYPY_ROOT / 'own')!r})
 if sys.argv[1] == '1':
     sys.path.insert(0, {BUILD_PY!r})
-    import w16
-    w16.enable(warmup=2)
+    import v16
+    v16.enable(warmup=2)
 import importlib.util
 spec = importlib.util.spec_from_file_location('bm', {str(bfile)!r})
 mod = importlib.util.module_from_spec(spec)
@@ -165,7 +165,7 @@ print('PYPY_JSON:' + json.dumps(sorted(times)[len(times)//2] * 1000.0))
         o1 = subprocess.check_output([PY, "-c", drv, "1"], text=True, stderr=subprocess.DEVNULL, timeout=20)
         t0 = json.loads([l[10:] for l in o0.splitlines() if l.startswith("PYPY_JSON:")][0])
         t1 = json.loads([l[10:] for l in o1.splitlines() if l.startswith("PYPY_JSON:")][0])
-        pypy_rows.append({"name": bname, "cpython_ms": round(t0, 3), "w16_ms": round(t1, 3), "speedup": round(t0 / max(t1, 1e-6), 3)})
+        pypy_rows.append({"name": bname, "cpython_ms": round(t0, 3), "v16_ms": round(t1, 3), "speedup": round(t0 / max(t1, 1e-6), 3)})
     except Exception:
         pass
 pypy_summary = {"geomean_speedup": round(geomean([r["speedup"] for r in pypy_rows]), 3), "benchmarks": pypy_rows}
@@ -206,9 +206,9 @@ with tempfile.TemporaryDirectory() as td:
             env0 = os.environ.copy()
             env1 = os.environ.copy()
             env1["PYTHONPATH"] = BUILD_PY
-            env1["W16"] = "1"
+            env1["V16"] = "1"
             t_py = time_cmd([PY, str(pf), arg], env0)
-            t_jit = time_cmd([PY, "-c", f"import sys, runpy, w16; w16.enable(warmup=1); sys.argv=[{str(pf)!r}, {arg!r}]; runpy.run_path({str(pf)!r}, run_name='__main__')"], env1)
+            t_jit = time_cmd([PY, "-c", f"import sys, runpy, v16; v16.enable(warmup=1); sys.argv=[{str(pf)!r}, {arg!r}]; runpy.run_path({str(pf)!r}, run_name='__main__')"], env1)
             t_v8 = 0.0
             if (CLBG_DIR / js_h).exists() and os.path.exists(NODE):
                 jf = Path(td) / f"{name}.js"
@@ -217,7 +217,7 @@ with tempfile.TemporaryDirectory() as td:
                     t_v8 = time_cmd([NODE, str(jf), arg])
                 except Exception:
                     t_v8 = 0.0
-            clbg_rows.append({"name": name, "arg": arg, "cpython_ms": round(t_py, 3), "w16_ms": round(t_jit, 3), "speedup": round(t_py / max(t_jit, 1e-6), 3), "node_v8_ms": round(t_v8, 3)})
+            clbg_rows.append({"name": name, "arg": arg, "cpython_ms": round(t_py, 3), "v16_ms": round(t_jit, 3), "speedup": round(t_py / max(t_jit, 1e-6), 3), "node_v8_ms": round(t_v8, 3)})
         except Exception:
             pass
 clbg_summary = {"geomean_speedup": round(geomean([r["speedup"] for r in clbg_rows]), 3), "benchmarks": clbg_rows}
@@ -227,21 +227,21 @@ clbg_summary = {"geomean_speedup": round(geomean([r["speedup"] for r in clbg_row
 rw_drv = f"""
 import io, json, re, struct, sys, time, zlib
 sys.path.insert(0, {BUILD_PY!r})
-import w16, cwheel_probe, orjson, xxhash
+import v16, cwheel_probe, orjson, xxhash
 
 def bench_pair(fn, args, reps=2000):
-    w16.disable()
+    v16.disable()
     fn(*args)
     t0 = time.perf_counter_ns()
     for _ in range(reps): fn(*args)
     py_ns = (time.perf_counter_ns() - t0) / reps
-    w16.enable(warmup=1)
-    w16.jit(fn)
+    v16.enable(warmup=1)
+    v16.jit(fn)
     fn(*args); fn(*args)
     t1 = time.perf_counter_ns()
     for _ in range(reps): fn(*args)
     jit_ns = (time.perf_counter_ns() - t1) / reps
-    w16.disable()
+    v16.disable()
     return round(py_ns / max(jit_ns, 1e-3), 3), round(py_ns / 1e3, 3), round(jit_ns / 1e3, 3)
 
 def cw_loop(n: int) -> int:
@@ -313,7 +313,7 @@ for pkg in ("miditoolkit", "pretty_midi"):
             bio = io.BytesIO(raw)
             return m.MidiFile(file=bio) if pkg == "miditoolkit" else m.PrettyMIDI(bio)
         sp, p_us, j_us = bench_pair(parse_fn, (midi_raw,), reps=15)
-        midi_res[pkg] = {{"speedup": sp, "cpython_us": p_us, "w16_us": j_us}}
+        midi_res[pkg] = {{"speedup": sp, "cpython_us": p_us, "v16_us": j_us}}
     except Exception as e:
         midi_res[pkg] = {{"installed": False, "detail": str(e)}}
 
@@ -337,7 +337,7 @@ def py_smf_vlq_decode(buf: list[int], n: int) -> int:
     return tick + notes
 
 codes_re = [97, 97, 98, 98, 99, 120, 97, 99] * 2500
-codes_st = [ord(c) for c in ("hello world w16 jit engine " * 700)]
+codes_st = [ord(c) for c in ("hello world v16 jit engine " * 700)]
 objs = [{{"id": i, "v": i * 1.5, "ok": True}} for i in range(64)]
 
 out = {{

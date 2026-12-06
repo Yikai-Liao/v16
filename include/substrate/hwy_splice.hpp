@@ -25,7 +25,7 @@
 #include <cstdint>
 #include <span>
 
-namespace w16::substrate {
+namespace v16::substrate {
 
 enum class VecOp : uint8_t {
     LoadF64 = 0,   // S[dst] = LoadU((const double*)(*tape++) + off/8)
@@ -65,4 +65,4 @@ inline CompiledArtifact splice_vec_reduce_f64(std::span<const VecStep> body, Tar
     return splice_vec_reduce_f64(body, witness_for_arch(arch));
 }
 
-} // namespace w16::substrate
+} // namespace v16::substrate

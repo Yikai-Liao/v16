@@ -1,9 +1,9 @@
-"""uv-friendly zero-intrusion CLI runner: `uv run w16 script.py` or `w16 -m pytest`."""
+"""uv-friendly zero-intrusion CLI runner: `uv run v16 script.py` or `v16 -m pytest`."""
 
 from __future__ import annotations
 import runpy
 import sys
-import w16
+import v16
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -13,13 +13,13 @@ def main(argv: list[str] | None = None) -> int:
         warmup = int(args.pop(0).split("=", 1)[1])
 
     if not args or args[0] in ("-h", "--help"):
-        print("Usage: w16 [--warmup=N] [-m module | script.py] [args...]")
+        print("Usage: v16 [--warmup=N] [-m module | script.py] [args...]")
         return 0
 
-    w16.enable(warmup=warmup)
+    v16.enable(warmup=warmup)
     if args[0] == "-m":
         if len(args) < 2:
-            print("w16: -m requires a module name", file=sys.stderr)
+            print("v16: -m requires a module name", file=sys.stderr)
             return 2
         mod_name = args[1]
         sys.argv = [mod_name, *args[2:]]

@@ -15,7 +15,7 @@
 #include <limits>
 #include <thread>
 
-#define W16_CHECK(expr)                                                                \
+#define V16_CHECK(expr)                                                                \
     do {                                                                                  \
         if (!(expr)) {                                                                    \
             std::fprintf(stderr, "CHECK FAILED at %s:%d: %s\n", __FILE__, __LINE__, #expr); \
@@ -23,7 +23,7 @@
         }                                                                                 \
     } while (0)
 
-using namespace w16::substrate;
+using namespace v16::substrate;
 
 namespace {
 
@@ -134,9 +134,9 @@ int main() {
     for (TargetArch arch : {TargetArch::ARM64, TargetArch::X86_64}) {
         for (const MachProgram* mp : {&loop_prog, &fp_prog, &fib_prog}) {
             CompiledArtifact art = compile_mach_program(*mp, arch, true);
-            W16_CHECK(art.ok());
-            W16_CHECK(art.code_size() > 24);
-            for (const auto& d : art.disasm) W16_CHECK(d.mnemonic != "nop");
+            V16_CHECK(art.ok());
+            V16_CHECK(art.code_size() > 24);
+            for (const auto& d : art.disasm) V16_CHECK(d.mnemonic != "nop");
         }
         std::printf("  [OK] Symmetric %s backend verified across all IR suites (0 nop instructions)\n", arch_name(arch).data());
     }
@@ -148,19 +148,19 @@ int main() {
         uint16_t r = bad.slot_addr(FrameSlot{}); // unallocated slot -> offset -1
         bad.emit(MachInst{.op = MachOp::RetI64, .lhs = r});
         CompiledArtifact bad_art = compile_mach_program(bad, host_arch(), false);
-        W16_CHECK(!bad_art.ok() && bad_art.error.find("VERIFY_STACK_SLOT_OOB") != std::string::npos);
+        V16_CHECK(!bad_art.ok() && bad_art.error.find("VERIFY_STACK_SLOT_OOB") != std::string::npos);
     }
 
     // Execute all 3 programs natively on host_arch() (tested on BOTH arm64 AND arch -x86_64!)
     {
         ExecutableCodeHandle e_loop = materialize_executable(compile_mach_program(loop_prog, host_arch(), false), "test_loop");
-        W16_CHECK(e_loop.valid());
+        V16_CHECK(e_loop.valid());
         int64_t ref_sum = 0;
         for (int64_t i = 0; i < 1000; ++i) ref_sum += (i * 3) ^ (i >> 1);
-        W16_CHECK(e_loop.entry_as<int64_t (*)(int64_t)>()(1000) == ref_sum);
+        V16_CHECK(e_loop.entry_as<int64_t (*)(int64_t)>()(1000) == ref_sum);
 
         ExecutableCodeHandle e_fp = materialize_executable(compile_mach_program(fp_prog, host_arch(), false), "test_fp");
-        W16_CHECK(e_fp.valid());
+        V16_CHECK(e_fp.valid());
         double arr[6] = {-4.0, 9.0, -16.0, 25.0, 1.0, 4.0};
         double ref[6]; std::memcpy(ref, arr, sizeof(arr));
         double racc = 0.25;
@@ -175,31 +175,31 @@ int main() {
         int64_t exp = int64_t(racc * 1000.0) + helper_six_args(1, 2, 3, 4, 5, slots);
         using FpFn = int64_t (*)(double*, int64_t, void*);
         int64_t got = e_fp.entry_as<FpFn>()(arr, 6, reinterpret_cast<void*>(&helper_six_args));
-        W16_CHECK(got == exp);
-        for (int i = 0; i < 6; ++i) W16_CHECK(std::abs(arr[i] - ref[i]) < 1e-12);
+        V16_CHECK(got == exp);
+        for (int i = 0; i < 6; ++i) V16_CHECK(std::abs(arr[i] - ref[i]) < 1e-12);
 
         ExecutableCodeHandle e_fib = materialize_executable(compile_mach_program(fib_prog, host_arch(), false), "test_fib");
-        W16_CHECK(e_fib.valid());
-        W16_CHECK(e_fib.entry_as<int64_t (*)(int64_t)>()(20) == 6765);
+        V16_CHECK(e_fib.valid());
+        V16_CHECK(e_fib.entry_as<int64_t (*)(int64_t)>()(20) == 6765);
         std::printf("  [OK] Native %s execution passed: loop=%lld, fp+6arg=%lld, recursive_fib(20)=6765\n",
                     arch_name(host_arch()).data(), (long long)ref_sum, (long long)got);
     }
 
-    // Verify L1-Tiled Highway Primitive Table + PulseGC lexical_region + unipar background task dispatch
+    // Verify L1-Tiled Highway Primitive Table + DCT8 lexical_region + unipar background task dispatch
     {
         const auto& tk = tile_kernels();
         std::printf("  [OK] Highway TileKernelTable active SIMD target: %s\n", tk.target_name);
-        uint64_t m = w16_local_enter();
-        auto* a = static_cast<double*>(w16_local_alloc(kL1TileElems * sizeof(double)));
-        auto* b = static_cast<double*>(w16_local_alloc(kL1TileElems * sizeof(double)));
-        auto* c = static_cast<double*>(w16_local_alloc(kL1TileElems * sizeof(double)));
+        uint64_t m = v16_local_enter();
+        auto* a = static_cast<double*>(v16_local_alloc(kL1TileElems * sizeof(double)));
+        auto* b = static_cast<double*>(v16_local_alloc(kL1TileElems * sizeof(double)));
+        auto* c = static_cast<double*>(v16_local_alloc(kL1TileElems * sizeof(double)));
         for (size_t i = 0; i < kL1TileElems; ++i) { a[i] = double(i) * 0.5; b[i] = 2.0; }
         tk.scale_bias_f64(c, a, 3.0, 1.0, kL1TileElems);
         double s = tk.dot_f64(c, b, kL1TileElems);
         double ref = 0.0;
         for (size_t i = 0; i < kL1TileElems; ++i) ref += (double(i) * 0.5 * 3.0 + 1.0) * 2.0;
-        W16_CHECK(std::abs(s - ref) < 1e-7);
-        w16_local_leave(m);
+        V16_CHECK(std::abs(s - ref) < 1e-7);
+        v16_local_leave(m);
 
         std::atomic<int> done{0};
         submit_background_task(+[](void* ctx) noexcept {
@@ -222,11 +222,11 @@ int main() {
             {VecOp::MinF64,   0, 0, 1}, // S0 = min(S0, +1.0)
             {VecOp::StoreF64, 0, 0, 0}, // out[i] = S0
         };
-        W16_CHECK(splice_vec_loop(soft_clip, TargetArch::ARM64).ok());
-        W16_CHECK(splice_vec_loop(soft_clip, TargetArch::X86_64).ok());
+        V16_CHECK(splice_vec_loop(soft_clip, TargetArch::ARM64).ok());
+        V16_CHECK(splice_vec_loop(soft_clip, TargetArch::X86_64).ok());
 
         ExecutableCodeHandle h_sc = materialize_executable(splice_vec_loop(soft_clip, host_arch()), "vec_soft_clip");
-        W16_CHECK(h_sc.valid());
+        V16_CHECK(h_sc.valid());
         constexpr size_t N = 259;
         double x[N], out[N] = {};
         for (size_t i = 0; i < N; ++i) x[i] = (double(i) - 120.0) * 0.02;
@@ -236,13 +236,13 @@ int main() {
             bcast(-1.0), bcast(1.0), reinterpret_cast<uintptr_t>(out)
         };
         const auto& hw = host_simd_witness();
-        W16_CHECK(hw.can_splice_f64());
+        V16_CHECK(hw.can_splice_f64());
         const size_t vec_n = N & ~(hw.step_f64() - 1);
         h_sc.entry_as<VecLoopFn>()(intptr_t(vec_n * 8), tape_sc);
         for (size_t i = vec_n; i < N; ++i) out[i] = std::min(std::max(x[i] * 1.5 + 0.15, -1.0), 1.0);
         for (size_t i = 0; i < N; ++i) {
             double exp = std::min(std::max(x[i] * 1.5 + 0.15, -1.0), 1.0);
-            W16_CHECK(std::abs(out[i] - exp) < 1e-12);
+            V16_CHECK(std::abs(out[i] - exp) < 1e-12);
         }
 
         // Centered covariance reduction: acc += (a[i] - ma) * (b[i] - mb)
@@ -255,10 +255,10 @@ int main() {
             {VecOp::SubF64,   2, 2, 3},
             {VecOp::FmaF64,   0, 1, 2},
         };
-        W16_CHECK(splice_vec_reduce_f64(cov_red, TargetArch::ARM64).ok());
-        W16_CHECK(splice_vec_reduce_f64(cov_red, TargetArch::X86_64).ok());
+        V16_CHECK(splice_vec_reduce_f64(cov_red, TargetArch::ARM64).ok());
+        V16_CHECK(splice_vec_reduce_f64(cov_red, TargetArch::X86_64).ok());
         ExecutableCodeHandle h_red = materialize_executable(splice_vec_reduce_f64(cov_red, host_arch()), "vec_cov_red");
-        W16_CHECK(h_red.valid());
+        V16_CHECK(h_red.valid());
         const uint64_t tape_red[4] = {
             reinterpret_cast<uintptr_t>(x), bcast(0.25),
             reinterpret_cast<uintptr_t>(out), bcast(-0.1)
@@ -267,23 +267,23 @@ int main() {
         for (size_t i = vec_n; i < N; ++i) acc += (x[i] - 0.25) * (out[i] - (-0.1));
         double ref_acc = 5.0;
         for (size_t i = 0; i < N; ++i) ref_acc += (x[i] - 0.25) * (out[i] - (-0.1));
-        W16_CHECK(std::abs(acc - ref_acc) < 1e-9);
+        V16_CHECK(std::abs(acc - ref_acc) < 1e-9);
         // Test `HostSimdWitness::for_testing`: degraded Scalar, 4/8/16-lane unroll widths, Skylake-X wide_threshold, and vzeroupper!
         const auto w_scalar = HostSimdWitness::for_testing(
             SimdTier::Scalar, host_arch(), 1, 1, false, 0, nullptr, nullptr, hw.primary_reduction_kernels);
-        W16_CHECK(!w_scalar.can_splice_f64());
-        W16_CHECK(!splice_vec_loop(soft_clip, w_scalar).ok());
+        V16_CHECK(!w_scalar.can_splice_f64());
+        V16_CHECK(!splice_vec_loop(soft_clip, w_scalar).ok());
 
         for (uint8_t uf : {uint8_t(2), uint8_t(4), uint8_t(8)}) {
             const auto w_u = HostSimdWitness::for_testing(
                 hw.tier, host_arch(), 2, uf, false, 0, hw.primary_stencils, hw.large_buf_stencils, hw.primary_reduction_kernels);
-            W16_CHECK(w_u.step_f64() == size_t(2u * uf));
+            V16_CHECK(w_u.step_f64() == size_t(2u * uf));
             ExecutableCodeHandle hu = materialize_executable(splice_vec_reduce_f64(cov_red, w_u), "vec_cov_unroll");
-            W16_CHECK(hu.valid());
+            V16_CHECK(hu.valid());
             const size_t vn = N & ~(w_u.step_f64() - 1);
             double a_u = hu.entry_as<VecReduceF64Fn>()(intptr_t(vn * 8), tape_red, 5.0);
             for (size_t i = vn; i < N; ++i) a_u += (x[i] - 0.25) * (out[i] - (-0.1));
-            W16_CHECK(std::abs(a_u - ref_acc) < 1e-9);
+            V16_CHECK(std::abs(a_u - ref_acc) < 1e-9);
         }
 
         // Verify x86_64 vzeroupper (`0xC5 0xF8 0x77`) controlled strictly by `needs_vzeroupper`
@@ -297,8 +297,8 @@ int main() {
             SimdTier::Avx2, TargetArch::X86_64, 4, 2, true, 0, stencils::kTable_x86_64, nullptr, hw.primary_reduction_kernels);
         const auto w_x64_novzu = HostSimdWitness::for_testing(
             SimdTier::Avx2, TargetArch::X86_64, 4, 1, false, 0, stencils::kTable_x86_64, nullptr, hw.primary_reduction_kernels);
-        W16_CHECK(has_vzu(splice_vec_loop(soft_clip, w_x64_vzu)));
-        W16_CHECK(!has_vzu(splice_vec_loop(soft_clip, w_x64_novzu)));
+        V16_CHECK(has_vzu(splice_vec_loop(soft_clip, w_x64_vzu)));
+        V16_CHECK(!has_vzu(splice_vec_loop(soft_clip, w_x64_novzu)));
 
         // Verify Skylake-X / Cascade Lake dual-tier `wide_threshold` split
         TileKernelTable fake_avx2 = *hw.primary_reduction_kernels; fake_avx2.target_name = "AVX2_PRIMARY";
@@ -306,8 +306,8 @@ int main() {
         const auto w_skx = HostSimdWitness::for_testing(
             SimdTier::Avx2, TargetArch::X86_64, 4, 2, true, 4096,
             stencils::kTable_x86_64, stencils::kTable_x86_64, &fake_avx2, &fake_avx512);
-        W16_CHECK(std::strcmp(w_skx.select_reduction_kernels(512).target_name, "AVX2_PRIMARY") == 0);
-        W16_CHECK(std::strcmp(w_skx.select_reduction_kernels(4096).target_name, "AVX3_LARGE") == 0);
+        V16_CHECK(std::strcmp(w_skx.select_reduction_kernels(512).target_name, "AVX2_PRIMARY") == 0);
+        V16_CHECK(std::strcmp(w_skx.select_reduction_kernels(4096).target_name, "AVX3_LARGE") == 0);
 
         std::printf("  [OK] HostSimdWitness (%s, lanes=%u, unroll=%u, step=%zu) + Vector Copy-and-Patch passed!\n",
                     simd_tier_name(hw.tier).data(), hw.lanes_f64, hw.unroll_factor, hw.step_f64());

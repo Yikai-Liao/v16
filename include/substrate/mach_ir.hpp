@@ -17,7 +17,7 @@
 #include <string>
 #include <vector>
 
-namespace w16::substrate {
+namespace v16::substrate {
 
 enum class MachOp : uint8_t {
     MovImm64 = 0, LoadConstPool, LoadConstF64, MovReg, MovF64, StackSlotAddr,
@@ -249,4 +249,4 @@ struct CompiledArtifact {
 
 CompiledArtifact compile_mach_program(const MachProgram& prog, TargetArch arch, bool record_disasm = true);
 
-} // namespace w16::substrate
+} // namespace v16::substrate
