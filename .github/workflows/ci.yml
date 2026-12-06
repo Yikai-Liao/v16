@@ -30,25 +30,58 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - name: Install Google Highway (macOS)
+        with:
+          enable-cache: true
+      - name: Install Google Highway & ccache (macOS)
         if: runner.os == 'macOS'
-        run: brew install highway
-      - name: Install Google Highway & Clang (Linux)
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: brew install highway ccache
+      - name: Install Google Highway, Clang & ccache (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libhwy-dev clang
+          sudo apt-get install -y --no-install-recommends libhwy-dev clang ccache
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+        with:
+          variant: ccache
+          max-size: 1G
+          key: v16-test-${{ runner.os }}-${{ runner.arch }}
       - name: Sync uv environment & run C++ substrate + Python 3.15 suites
         env:
+          CC: clang
           CXX: clang++
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+          CCACHE_NOHASHDIR: "true"
+          CCACHE_SLOPPINESS: "pch_defines,time_macros,locale"
+          TMPDIR: ${{ runner.temp }}
         run: |
-          uv sync --locked --no-editable
-          uv run cmake -B build -DCMAKE_BUILD_TYPE=Release
-          uv run cmake --build build -j 4 --target test_substrate
+          set -euo pipefail
+          runner_work="$(dirname "$RUNNER_TEMP")"
+          case "$GITHUB_WORKSPACE" in
+            "$runner_work"/*) export CCACHE_BASEDIR="$runner_work" ;;
+            *) export CCACHE_BASEDIR="$GITHUB_WORKSPACE" ;;
+          esac
+          JOBS=$(nproc 2>/dev/null || sysctl -n hw.ncpu)
+          FETCH_DIR="${RUNNER_TEMP}/v16-fetchcontent"
+          CMAKE_ARGS="-DFETCHCONTENT_BASE_DIR=${FETCH_DIR}" uv sync --locked --no-editable
+          fc_args=()
+          for src_dir in "${FETCH_DIR}"/*-src; do
+            [ -d "$src_dir" ] || continue
+            dep=$(basename "$src_dir" -src | tr '[:lower:]' '[:upper:]')
+            fc_args+=("-DFETCHCONTENT_SOURCE_DIR_${dep}=${src_dir}")
+          done
+          uv run --no-sync cmake -B build -DCMAKE_BUILD_TYPE=Release ${fc_args[@]+"${fc_args[@]}"}
+          uv run --no-sync cmake --build build -j "$JOBS" --target test_substrate
           ./build/test_substrate
-          uv run python tests/test_v16.py
-          uv run python tests/test_wheel_compat.py
-          uv run python bench/python/worker.py
+          uv run --no-sync python tests/test_v16.py
+          uv run --no-sync python tests/test_wheel_compat.py
+          uv run --no-sync python bench/python/worker.py
 
   ci-ok:
     if: always()
@@ -65,7 +98,7 @@ jobs:
 
   pr-benchmarks:
     if: github.event_name == 'pull_request'
-    needs: [governance, test]
+    needs: [governance]
     uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@main
     with:
       runner: ubuntu-24.04-arm
@@ -73,7 +106,7 @@ jobs:
 
   main-benchmarks:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [governance, test]
+    needs: [governance]
     uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@main
     with:
       runner: ubuntu-24.04-arm
