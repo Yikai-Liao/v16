@@ -1,0 +1,59 @@
+{
+  "geomean_speedup": 1.187,
+  "benchmarks": [
+    {
+      "name": "float",
+      "cpython_ms": 34.878,
+      "fulmen_ms": 26.331,
+      "speedup": 1.325
+    },
+    {
+      "name": "spectral-norm",
+      "cpython_ms": 46.096,
+      "fulmen_ms": 25.078,
+      "speedup": 1.838
+    },
+    {
+      "name": "fannkuch",
+      "cpython_ms": 184.534,
+      "fulmen_ms": 151.068,
+      "speedup": 1.222
+    },
+    {
+      "name": "nbody_modified",
+      "cpython_ms": 48.679,
+      "fulmen_ms": 8.404,
+      "speedup": 5.792
+    },
+    {
+      "name": "chaos",
+      "cpython_ms": 26.611,
+      "fulmen_ms": 25.026,
+      "speedup": 1.063
+    },
+    {
+      "name": "raytrace-simple",
+      "cpython_ms": 129.476,
+      "fulmen_ms": 117.172,
+      "speedup": 1.105
+    },
+    {
+      "name": "deltablue",
+      "cpython_ms": 1.676,
+      "fulmen_ms": 8.228,
+      "speedup": 0.204
+    },
+    {
+      "name": "crypto_pyaes",
+      "cpython_ms": 331.785,
+      "fulmen_ms": 293.243,
+      "speedup": 1.131
+    },
+    {
+      "name": "nqueens",
+      "cpython_ms": 5453.526,
+      "fulmen_ms": 5460.968,
+      "speedup": 0.999
+    }
+  ]
+}

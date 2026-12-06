@@ -143,7 +143,7 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
             case MachOp::MovF64: st_f(ins.dst, ld_f(ins.lhs, 16)); break;
             case MachOp::StackSlotAddr: {
                 uint8_t d = plan.vregs[ins.dst].spilled ? 16 : plan.vregs[ins.dst].phys_reg;
-                int32_t off = int32_t(scratch_off) + ins.imm32;
+                int32_t off = int32_t(scratch_off) + prog.resolve_slot_offset(ins.imm32);
                 if (off >= 0 && off < 4096) emit32(0x91000000u | (uint32_t(off) << 10) | (29u << 5) | d, "add slot_addr");
                 else { mov_imm(d, off); emit32(0x8B0003A0u | (uint32_t(d) << 16) | d, "add slot_addr"); }
                 if (plan.vregs[ins.dst].spilled) st_g(ins.dst, d);

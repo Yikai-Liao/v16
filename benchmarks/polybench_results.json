@@ -1,0 +1,709 @@
+{
+  "dataset": "MINI",
+  "count": 30,
+  "valid_counts": {
+    "LIST": 15,
+    "LIST_FLATTENED": 20,
+    "NUMPY": 30
+  },
+  "geomean_LIST": 1.066,
+  "geomean_LIST_FLATTENED": 0.23,
+  "geomean_NUMPY": 0.859,
+  "kernels": [
+    {
+      "kernel": "correlation",
+      "LIST": {
+        "cpython_ms": 0.4783,
+        "fulmen_ms": 0.7021,
+        "speedup": 0.681,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "LIST_FLATTENED": {
+        "cpython_ms": 0.7401,
+        "fulmen_ms": 1.08,
+        "speedup": 0.685,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "NUMPY": {
+        "cpython_ms": 0.1631,
+        "fulmen_ms": 0.1888,
+        "speedup": 0.864,
+        "intrinsics": [
+          "c_wheel_vectorcall:numpy.ufunc",
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher",
+          "c_wheel_meth_fastcall:arange",
+          "inline_py_func:diag_indices"
+        ],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "covariance",
+      "LIST": {
+        "error": "n, data, cov, mean)\n    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/polybench.py\", line 395, in time_kernel\n    self.kernel(*args, **kwargs)\n    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^\nTypeError: 'NoneType' object is not subscriptable\n"
+      },
+      "LIST_FLATTENED": {
+        "cpython_ms": 1.3039,
+        "fulmen_ms": 691.1209,
+        "speedup": 0.002,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "NUMPY": {
+        "cpython_ms": 0.0789,
+        "fulmen_ms": 0.104,
+        "speedup": 0.759,
+        "intrinsics": [],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "gemm",
+      "LIST": {
+        "error": "l(alpha, beta, C, A, B)\n    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/polybench.py\", line 395, in time_kernel\n    self.kernel(*args, **kwargs)\n    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^\nTypeError: 'NoneType' object is not subscriptable\n"
+      },
+      "LIST_FLATTENED": {
+        "cpython_ms": 0.767,
+        "fulmen_ms": 250.9928,
+        "speedup": 0.003,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "NUMPY": {
+        "cpython_ms": 0.0319,
+        "fulmen_ms": 0.0372,
+        "speedup": 0.859,
+        "intrinsics": [
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher"
+        ],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "gemver",
+      "LIST": {
+        "error": ")\n    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/polybench.py\", line 395, in time_kernel\n    self.kernel(*args, **kwargs)\n    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^\nTypeError: 'NoneType' object is not subscriptable\n"
+      },
+      "LIST_FLATTENED": {
+        "cpython_ms": 0.191,
+        "fulmen_ms": 76.0591,
+        "speedup": 0.003,
+        "intrinsics": [
+          "hwy_vec_splice:fused_loop_f64x8"
+        ],
+        "bailouts": 10
+      },
+      "NUMPY": {
+        "cpython_ms": 0.0298,
+        "fulmen_ms": 0.0432,
+        "speedup": 0.691,
+        "intrinsics": [
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher",
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher",
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher",
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher"
+        ],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "gesummv",
+      "LIST": {
+        "cpython_ms": 0.0472,
+        "fulmen_ms": 0.046,
+        "speedup": 1.026,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "LIST_FLATTENED": {
+        "cpython_ms": 0.0567,
+        "fulmen_ms": 0.0541,
+        "speedup": 1.048,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "NUMPY": {
+        "cpython_ms": 0.0198,
+        "fulmen_ms": 0.0348,
+        "speedup": 0.568,
+        "intrinsics": [
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher",
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher"
+        ],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "symm",
+      "LIST": {
+        "cpython_ms": 0.3493,
+        "fulmen_ms": 0.3569,
+        "speedup": 0.979,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "LIST_FLATTENED": {
+        "cpython_ms": 0.5398,
+        "fulmen_ms": 0.5379,
+        "speedup": 1.004,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "NUMPY": {
+        "cpython_ms": 0.104,
+        "fulmen_ms": 0.1149,
+        "speedup": 0.905,
+        "intrinsics": [
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher",
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher"
+        ],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "syr2k",
+      "LIST": {
+        "cpython_ms": 0.535,
+        "fulmen_ms": 0.5269,
+        "speedup": 1.015,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "LIST_FLATTENED": {
+        "cpython_ms": 0.7868,
+        "fulmen_ms": 0.7942,
+        "speedup": 0.991,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "NUMPY": {
+        "cpython_ms": 0.1752,
+        "fulmen_ms": 0.1831,
+        "speedup": 0.957,
+        "intrinsics": [],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "syrk",
+      "LIST": {
+        "error": "_kernel(alpha, beta, C, A)\n    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^\n  File \"/Users/lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/polybench.py\", line 395, in time_kernel\n    self.kernel(*args, **kwargs)\n    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^\nTypeError: 'NoneType' object is not subscriptable\n"
+      },
+      "LIST_FLATTENED": {
+        "cpython_ms": 0.504,
+        "fulmen_ms": 0.526,
+        "speedup": 0.958,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "NUMPY": {
+        "cpython_ms": 0.103,
+        "fulmen_ms": 0.1099,
+        "speedup": 0.937,
+        "intrinsics": [],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "trmm",
+      "LIST": {
+        "error": "   self.time_kernel(alpha, A, B)\n    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^\n  File \"/Users/lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/polybench.py\", line 395, in time_kernel\n    self.kernel(*args, **kwargs)\n    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^\nTypeError: 'NoneType' object is not subscriptable\n"
+      },
+      "LIST_FLATTENED": {
+        "error": " \"/Users/lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/linear_algebra/blas/trmm/trmm.py\", line 155, in __init__\n    if options.LOAD_ELIMINATION: self.kernel = self.kernel_le\n       ^^^^^^^^^^^^^^^^^^^^^^^^\nAttributeError: 'PolyBenchOptions' object has no attribute 'LOAD_ELIMINATION'\n"
+      },
+      "NUMPY": {
+        "cpython_ms": 0.0789,
+        "fulmen_ms": 0.0808,
+        "speedup": 0.976,
+        "intrinsics": [],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "2mm",
+      "LIST": {
+        "error": "mp, A, B, C, D)\n    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/polybench.py\", line 395, in time_kernel\n    self.kernel(*args, **kwargs)\n    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^\nTypeError: 'NoneType' object is not subscriptable\n"
+      },
+      "LIST_FLATTENED": {
+        "error": "Users/lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/linear_algebra/kernels/_2mm/_2mm.py\", line 193, in __init__\n    if options.LOAD_ELIMINATION: self.kernel = self.kernel_le\n       ^^^^^^^^^^^^^^^^^^^^^^^^\nAttributeError: 'PolyBenchOptions' object has no attribute 'LOAD_ELIMINATION'\n"
+      },
+      "NUMPY": {
+        "cpython_ms": 0.0231,
+        "fulmen_ms": 0.0436,
+        "speedup": 0.53,
+        "intrinsics": [
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher",
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher"
+        ],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "3mm",
+      "LIST": {
+        "error": "nel(E, A, B, F, C, D, G)\n    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/polybench.py\", line 395, in time_kernel\n    self.kernel(*args, **kwargs)\n    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^\nTypeError: 'NoneType' object is not subscriptable\n"
+      },
+      "LIST_FLATTENED": {
+        "error": "Users/lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/linear_algebra/kernels/_3mm/_3mm.py\", line 205, in __init__\n    if options.LOAD_ELIMINATION: self.kernel = self.kernel_le\n       ^^^^^^^^^^^^^^^^^^^^^^^^\nAttributeError: 'PolyBenchOptions' object has no attribute 'LOAD_ELIMINATION'\n"
+      },
+      "NUMPY": {
+        "cpython_ms": 0.015,
+        "fulmen_ms": 0.0319,
+        "speedup": 0.47,
+        "intrinsics": [
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher",
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher",
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher"
+        ],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "atax",
+      "LIST": {
+        "error": " self.time_kernel(A, x, y, tmp)\n    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^\n  File \"/Users/lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/polybench.py\", line 395, in time_kernel\n    self.kernel(*args, **kwargs)\n    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^\nTypeError: 'NoneType' object is not subscriptable\n"
+      },
+      "LIST_FLATTENED": {
+        "cpython_ms": 0.0927,
+        "fulmen_ms": 38.6896,
+        "speedup": 0.002,
+        "intrinsics": [
+          "hwy_vec_splice:fused_loop_f64x8"
+        ],
+        "bailouts": 10
+      },
+      "NUMPY": {
+        "cpython_ms": 0.015,
+        "fulmen_ms": 0.0248,
+        "speedup": 0.606,
+        "intrinsics": [
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher",
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher"
+        ],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "bicg",
+      "LIST": {
+        "error": "elf.time_kernel(A, s, q, p, r)\n    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^\n  File \"/Users/lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/polybench.py\", line 395, in time_kernel\n    self.kernel(*args, **kwargs)\n    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^\nTypeError: 'NoneType' object is not subscriptable\n"
+      },
+      "LIST_FLATTENED": {
+        "cpython_ms": 0.0968,
+        "fulmen_ms": 39.8283,
+        "speedup": 0.002,
+        "intrinsics": [
+          "hwy_vec_splice:fused_loop_f64x8"
+        ],
+        "bailouts": 10
+      },
+      "NUMPY": {
+        "cpython_ms": 0.0181,
+        "fulmen_ms": 0.0193,
+        "speedup": 0.938,
+        "intrinsics": [
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher",
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher"
+        ],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "doitgen",
+      "LIST": {
+        "error": "\n    self.time_kernel(A, C4, sum)\n    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^\n  File \"/Users/lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/polybench.py\", line 395, in time_kernel\n    self.kernel(*args, **kwargs)\n    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^\nTypeError: 'NoneType' object is not subscriptable\n"
+      },
+      "LIST_FLATTENED": {
+        "error": "lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/linear_algebra/kernels/doitgen/doitgen.py\", line 152, in __init__\n    if options.LOAD_ELIMINATION: self.kernel = self.kernel_le\n       ^^^^^^^^^^^^^^^^^^^^^^^^\nAttributeError: 'PolyBenchOptions' object has no attribute 'LOAD_ELIMINATION'\n"
+      },
+      "NUMPY": {
+        "cpython_ms": 0.0732,
+        "fulmen_ms": 0.0789,
+        "speedup": 0.927,
+        "intrinsics": [],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "mvt",
+      "LIST": {
+        "error": "nel(x1, x2, y_1, y_2, A)\n    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/polybench.py\", line 395, in time_kernel\n    self.kernel(*args, **kwargs)\n    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^\nTypeError: 'NoneType' object is not subscriptable\n"
+      },
+      "LIST_FLATTENED": {
+        "error": "\"/Users/lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/linear_algebra/kernels/mvt/mvt.py\", line 144, in __init__\n    if options.LOAD_ELIMINATION: self.kernel = self.kernel_le\n       ^^^^^^^^^^^^^^^^^^^^^^^^\nAttributeError: 'PolyBenchOptions' object has no attribute 'LOAD_ELIMINATION'\n"
+      },
+      "NUMPY": {
+        "cpython_ms": 0.031,
+        "fulmen_ms": 0.0358,
+        "speedup": 0.867,
+        "intrinsics": [
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher",
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher"
+        ],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "cholesky",
+      "LIST": {
+        "cpython_ms": 0.3641,
+        "fulmen_ms": 0.3693,
+        "speedup": 0.986,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "LIST_FLATTENED": {
+        "error": "k/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/linear_algebra/solvers/cholesky/cholesky.py\", line 170, in __init__\n    if options.LOAD_ELIMINATION: self.kernel = self.kernel_le\n       ^^^^^^^^^^^^^^^^^^^^^^^^\nAttributeError: 'PolyBenchOptions' object has no attribute 'LOAD_ELIMINATION'\n"
+      },
+      "NUMPY": {
+        "cpython_ms": 0.52,
+        "fulmen_ms": 0.5751,
+        "speedup": 0.904,
+        "intrinsics": [
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher",
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher",
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher",
+          "c_wheel_vectorcall:numpy.ufunc",
+          "c_wheel_meth_fastcall:arange",
+          "inline_py_func:diag_indices"
+        ],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "durbin",
+      "LIST": {
+        "cpython_ms": 0.0579,
+        "fulmen_ms": 0.061,
+        "speedup": 0.949,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "LIST_FLATTENED": {
+        "cpython_ms": 0.0551,
+        "fulmen_ms": 0.0629,
+        "speedup": 0.875,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "NUMPY": {
+        "cpython_ms": 0.0961,
+        "fulmen_ms": 0.0949,
+        "speedup": 1.013,
+        "intrinsics": [
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher"
+        ],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "gramschmidt",
+      "LIST": {
+        "cpython_ms": 0.6042,
+        "fulmen_ms": 0.855,
+        "speedup": 0.707,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "LIST_FLATTENED": {
+        "cpython_ms": 0.963,
+        "fulmen_ms": 0.952,
+        "speedup": 1.012,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "NUMPY": {
+        "cpython_ms": 0.1459,
+        "fulmen_ms": 0.2022,
+        "speedup": 0.722,
+        "intrinsics": [
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher",
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher",
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher"
+        ],
+        "bailouts": 15
+      }
+    },
+    {
+      "kernel": "lu",
+      "LIST": {
+        "error": ", in run_benchmark\n    self.time_kernel(A)\n    ~~~~~~~~~~~~~~~~^^^\n  File \"/Users/lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/polybench.py\", line 395, in time_kernel\n    self.kernel(*args, **kwargs)\n    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^\nTypeError: 'NoneType' object is not subscriptable\n"
+      },
+      "LIST_FLATTENED": {
+        "error": "e \"/Users/lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/linear_algebra/solvers/lu/lu.py\", line 163, in __init__\n    if options.LOAD_ELIMINATION: self.kernel = self.kernel_le\n       ^^^^^^^^^^^^^^^^^^^^^^^^\nAttributeError: 'PolyBenchOptions' object has no attribute 'LOAD_ELIMINATION'\n"
+      },
+      "NUMPY": {
+        "cpython_ms": 0.854,
+        "fulmen_ms": 0.8619,
+        "speedup": 0.991,
+        "intrinsics": [
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher",
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher"
+        ],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "ludcmp",
+      "LIST": {
+        "error": "\n    self.time_kernel(A, b, x, y)\n    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^\n  File \"/Users/lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/polybench.py\", line 395, in time_kernel\n    self.kernel(*args, **kwargs)\n    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^\nTypeError: 'NoneType' object is not subscriptable\n"
+      },
+      "LIST_FLATTENED": {
+        "cpython_ms": 0.9,
+        "fulmen_ms": 0.8829,
+        "speedup": 1.019,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "NUMPY": {
+        "cpython_ms": 0.8509,
+        "fulmen_ms": 0.8719,
+        "speedup": 0.976,
+        "intrinsics": [
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher",
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher",
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher",
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher"
+        ],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "trisolv",
+      "LIST": {
+        "error": "chmark\n    self.time_kernel(L, x, b)\n    ~~~~~~~~~~~~~~~~^^^^^^^^^\n  File \"/Users/lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/polybench.py\", line 395, in time_kernel\n    self.kernel(*args, **kwargs)\n    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^\nTypeError: 'NoneType' object is not subscriptable\n"
+      },
+      "LIST_FLATTENED": {
+        "error": "lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/linear_algebra/solvers/trisolv/trisolv.py\", line 137, in __init__\n    if options.LOAD_ELIMINATION: self.kernel = self.kernel_le\n       ^^^^^^^^^^^^^^^^^^^^^^^^\nAttributeError: 'PolyBenchOptions' object has no attribute 'LOAD_ELIMINATION'\n"
+      },
+      "NUMPY": {
+        "cpython_ms": 0.0436,
+        "fulmen_ms": 0.0391,
+        "speedup": 1.116,
+        "intrinsics": [
+          "c_wheel_vectorcall:numpy._ArrayFunctionDispatcher"
+        ],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "deriche",
+      "LIST": {
+        "cpython_ms": 1.1349,
+        "fulmen_ms": 1.9772,
+        "speedup": 0.574,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "LIST_FLATTENED": {
+        "cpython_ms": 1.6439,
+        "fulmen_ms": 1.6603,
+        "speedup": 0.99,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "NUMPY": {
+        "cpython_ms": 0.6461,
+        "fulmen_ms": 0.679,
+        "speedup": 0.952,
+        "intrinsics": [],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "floyd-warshall",
+      "LIST": {
+        "error": "un_benchmark\n    self.time_kernel(path)\n    ~~~~~~~~~~~~~~~~^^^^^^\n  File \"/Users/lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/polybench.py\", line 395, in time_kernel\n    self.kernel(*args, **kwargs)\n    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^\nTypeError: 'NoneType' object is not subscriptable\n"
+      },
+      "LIST_FLATTENED": {
+        "cpython_ms": 14.3461,
+        "fulmen_ms": 14.318,
+        "speedup": 1.002,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "NUMPY": {
+        "cpython_ms": 0.3891,
+        "fulmen_ms": 0.3703,
+        "speedup": 1.051,
+        "intrinsics": [
+          "c_wheel_vectorcall:numpy.ufunc",
+          "c_wheel_vectorcall:numpy.ufunc",
+          "c_wheel_vectorcall:numpy.ufunc"
+        ],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "nussinov",
+      "LIST": {
+        "cpython_ms": 2.6169,
+        "fulmen_ms": 2.754,
+        "speedup": 0.95,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "LIST_FLATTENED": {
+        "error": " File \"/Users/lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/medley/nussinov/nussinov.py\", line 165, in __init__\n    if options.LOAD_ELIMINATION: self.kernel = self.kernel_le\n       ^^^^^^^^^^^^^^^^^^^^^^^^\nAttributeError: 'PolyBenchOptions' object has no attribute 'LOAD_ELIMINATION'\n"
+      },
+      "NUMPY": {
+        "cpython_ms": 0.3288,
+        "fulmen_ms": 0.33,
+        "speedup": 0.996,
+        "intrinsics": [],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "adi",
+      "LIST": {
+        "cpython_ms": 2.265,
+        "fulmen_ms": 2.274,
+        "speedup": 0.996,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "LIST_FLATTENED": {
+        "error": " spec)\n  File \"/Users/lyk/code/fulmen/benchmarks/_repos/polybench-python/benchmarks/stencils/adi/adi.py\", line 216, in __init__\n    if options.LOAD_ELIMINATION: self.kernel = self.kernel_le\n       ^^^^^^^^^^^^^^^^^^^^^^^^\nAttributeError: 'PolyBenchOptions' object has no attribute 'LOAD_ELIMINATION'\n"
+      },
+      "NUMPY": {
+        "cpython_ms": 3.3438,
+        "fulmen_ms": 3.3052,
+        "speedup": 1.012,
+        "intrinsics": [],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "fdtd-2d",
+      "LIST": {
+        "cpython_ms": 1.488,
+        "fulmen_ms": 0.5629,
+        "speedup": 2.643,
+        "intrinsics": [
+          "hwy_vec_splice:fused_loop_f64x8"
+        ],
+        "bailouts": 10
+      },
+      "LIST_FLATTENED": {
+        "cpython_ms": 2.4049,
+        "fulmen_ms": 2.3222,
+        "speedup": 1.036,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "NUMPY": {
+        "cpython_ms": 0.1962,
+        "fulmen_ms": 0.21,
+        "speedup": 0.934,
+        "intrinsics": [],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "heat-3d",
+      "LIST": {
+        "cpython_ms": 3.2988,
+        "fulmen_ms": 3.2988,
+        "speedup": 1.0,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "LIST_FLATTENED": {
+        "cpython_ms": 6.1579,
+        "fulmen_ms": 6.0999,
+        "speedup": 1.009,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "NUMPY": {
+        "cpython_ms": 0.442,
+        "fulmen_ms": 0.458,
+        "speedup": 0.965,
+        "intrinsics": [],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "jacobi-1d",
+      "LIST": {
+        "cpython_ms": 0.0353,
+        "fulmen_ms": 0.0088,
+        "speedup": 4.0,
+        "intrinsics": [
+          "hwy_vec_splice:fused_loop_f64x8",
+          "hwy_vec_splice:fused_loop_f64x8"
+        ],
+        "bailouts": 10
+      },
+      "LIST_FLATTENED": {
+        "cpython_ms": 0.0362,
+        "fulmen_ms": 0.0091,
+        "speedup": 4.0,
+        "intrinsics": [
+          "hwy_vec_splice:fused_loop_f64x8",
+          "hwy_vec_splice:fused_loop_f64x8"
+        ],
+        "bailouts": 10
+      },
+      "NUMPY": {
+        "cpython_ms": 0.0491,
+        "fulmen_ms": 0.0591,
+        "speedup": 0.831,
+        "intrinsics": [],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "jacobi-2d",
+      "LIST": {
+        "cpython_ms": 1.8878,
+        "fulmen_ms": 1.9081,
+        "speedup": 0.989,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "LIST_FLATTENED": {
+        "cpython_ms": 3.1319,
+        "fulmen_ms": 3.0642,
+        "speedup": 1.022,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "NUMPY": {
+        "cpython_ms": 0.1919,
+        "fulmen_ms": 0.195,
+        "speedup": 0.984,
+        "intrinsics": [],
+        "bailouts": 10
+      }
+    },
+    {
+      "kernel": "seidel-2d",
+      "LIST": {
+        "cpython_ms": 3.227,
+        "fulmen_ms": 3.2082,
+        "speedup": 1.006,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "LIST_FLATTENED": {
+        "cpython_ms": 5.6279,
+        "fulmen_ms": 5.9719,
+        "speedup": 0.942,
+        "intrinsics": [],
+        "bailouts": 10
+      },
+      "NUMPY": {
+        "cpython_ms": 4.133,
+        "fulmen_ms": 4.1029,
+        "speedup": 1.007,
+        "intrinsics": [],
+        "bailouts": 10
+      }
+    }
+  ]
+}

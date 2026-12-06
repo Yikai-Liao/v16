@@ -145,7 +145,7 @@ void compile_x86_64(const MachProgram& prog, const RuntimeArchSpec& spec, const 
             case MachOp::MovF64: st_f(ins.dst, ld_f(ins.lhs, 14)); break;
             case MachOp::StackSlotAddr: {
                 uint8_t d = plan.vregs[ins.dst].spilled ? 10 : plan.vregs[ins.dst].phys_reg;
-                emit_mem(0, true, true, 0x8D, 0, false, d, 5, -scratch_low + ins.imm32, "lea slot_addr");
+                emit_mem(0, true, true, 0x8D, 0, false, d, 5, -scratch_low + prog.resolve_slot_offset(ins.imm32), "lea slot_addr");
                 if (plan.vregs[ins.dst].spilled) st_g(ins.dst, d);
                 break;
             }

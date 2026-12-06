@@ -271,7 +271,7 @@ class TestWheelCompatibility(unittest.TestCase):
             pass
 
         # 7. zstandard, PyYAML, psutil, and SciPy C/C++/Fortran wheels
-        for mod_name in ("zstandard", "yaml", "psutil", "scipy.special"):
+        for mod_name in ("zstandard", "yaml", "psutil", "scipy.special", "ujson", "regex", "lxml.etree", "cryptography.hazmat.primitives.hashes", "PIL.Image", "polars"):
             try:
                 mod = importlib.import_module(mod_name)
                 if mod_name == "scipy.special":
@@ -290,6 +290,21 @@ class TestWheelCompatibility(unittest.TestCase):
                     self.assertEqual(doc["engine"], "fluxjit")
                 elif mod_name == "psutil":
                     self.assertGreaterEqual(mod.cpu_count(), 1)
+                elif mod_name == "ujson":
+                    self.assertEqual(mod.loads(mod.dumps({"a": [1, 2, 3]})), {"a": [1, 2, 3]})
+                elif mod_name == "regex":
+                    self.assertEqual(mod.findall(r"(?i)[a-z]+", "Fulmen 315 JIT"), ["Fulmen", "JIT"])
+                elif mod_name == "lxml.etree":
+                    root = mod.fromstring(b"<fulmen><v>315</v></fulmen>")
+                    self.assertEqual(root[0].text, "315")
+                elif mod_name == "cryptography.hazmat.primitives.hashes":
+                    d = mod.Hash(mod.SHA256()); d.update(b"fulmen"); self.assertEqual(len(d.finalize()), 32)
+                elif mod_name == "PIL.Image":
+                    im = mod.new("RGB", (8, 8), (12, 34, 56))
+                    self.assertEqual(im.getpixel((3, 3)), (12, 34, 56))
+                elif mod_name == "polars":
+                    s = mod.Series("x", [1.0, 2.5, 4.5])
+                    self.assertAlmostEqual(float(s.sum()), 8.0)
                 ver = getattr(mod, "__version__", "ok")
                 tested_wheels.append(f"{mod_name}=={ver}")
             except ImportError:

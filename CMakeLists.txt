@@ -34,6 +34,7 @@ add_library(fulmen_substrate STATIC
     src/substrate/diag_ledger.cpp
     src/substrate/executable_pool.cpp
     src/substrate/tile_kernels.cpp
+    src/substrate/hwy_splice.cpp
     src/substrate/emit_arm64.cpp
     src/substrate/emit_x86_64.cpp
 )
@@ -51,6 +52,9 @@ if(TARGET unipar::unipar)
     target_compile_definitions(fulmen_substrate PUBLIC FULMEN_HAS_UNIPAR=1)
 endif()
 target_link_libraries(fulmen_substrate PUBLIC Threads::Threads)
+if(APPLE)
+    target_link_libraries(fulmen_substrate PUBLIC "-framework Accelerate")
+endif()
 
 enable_testing()
 add_executable(test_substrate tests/test_substrate.cpp)

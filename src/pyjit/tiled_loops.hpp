@@ -295,7 +295,7 @@ inline bool try_compile_tiled_loop(PyFunctionObject* fn, PyCodeObject* co, const
                               "fulmen_rt_fetch_tile_f64", {v_sa, v_off, v_cnt, v_ta}, ln);
     mp.emit({.op = MachOp::BranchZero, .lhs = pa, .target_label = bail_clean, .py_line = ln});
 
-    const auto& tk = tile_kernels();
+    const auto& tk = host_simd_witness().select_reduction_kernels(kL1TileElems);
     if (pat.kind == TiledKind::Sum1D) {
         uint16_t part = emit_c_call(mp, MachOp::CallConstPtrF64, reinterpret_cast<void*>(tk.sum_f64), "hwy_tile::sum_f64", {pa, v_cnt}, ln);
         uint16_t nxt = mp.bin_f64(MachOp::AddF64, v_acc, part, ln);

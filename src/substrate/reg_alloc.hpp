@@ -122,7 +122,8 @@ inline bool verify_mach_program(const MachProgram& prog, std::string& err) {
             return false;
         }
         if (ins.op == MachOp::StackSlotAddr) {
-            if (ins.imm32 < 0 || uint32_t(ins.imm32) + 8u > prog.scratch_bytes()) {
+            const int32_t r_off = prog.resolve_slot_offset(ins.imm32);
+            if (r_off < 0 || uint32_t(r_off) + 8u > prog.scratch_bytes()) {
                 err = "VERIFY_STACK_SLOT_OOB_" + std::to_string(ins.imm32) + "_CAP_" + std::to_string(prog.scratch_bytes());
                 return false;
             }

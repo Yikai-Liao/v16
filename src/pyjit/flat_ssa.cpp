@@ -1,4 +1,5 @@
-#include "mixed_compiler.hpp"
+#include <functional>
+#include "vec_loop_pass.hpp"
 
 namespace fulmen::pyjit {
 namespace detail {
@@ -13,24 +14,47 @@ struct MixedSsaCompiler {
     bool retry_with_boxed_joins = false;
     bool retry_without_sroa = false;
 
-    uint16_t v_args = kInvalidVReg, v_nargs = kInvalidVReg, v_ctx = kInvalidVReg, v_bail = kInvalidVReg;
+    uint16_t v_args = kInvalidVReg, v_nargs = kInvalidVReg, v_ctx = kInvalidVReg, v_bail = kInvalidVReg, v_root_self = kInvalidVReg;
+    TargetArch target_arch = host_arch();
     uint16_t v_ref_mark = kInvalidVReg;
+    uint16_t v_arena_mark = kInvalidVReg;
     uint16_t lbl_prologue_hook = 0;
     FrameSlot ok_slot;
     FrameSlot vc_slot;
     FrameSlot pyslot_arr;
+    FrameSlot tape_slot;
     bool used_py_nursery = false;
+    bool used_local_arena = false;
     bool seen_side_effect = false;
+    bool allow_arena_tensors = false;
     int num_pyslots = 0;
 
-    uint16_t lbl_bail_type = 0, lbl_bail_ovf = 0, lbl_raise_div0 = 0, lbl_callee_exc = 0;
+    struct PromotedSelfField {
+        PyObject* name_obj = nullptr;
+        int32_t byte_off = 0;
+        ValType vt = ValType::Int64;
+        uint16_t vreg = kInvalidVReg;
+        bool mutated = false;
+    };
+    std::vector<ArenaTensorInfo> tensors;
+    std::unordered_map<std::string, BVal> hoisted_self_attrs;
+    std::unordered_map<std::string, size_t> promoted_self_map;
+    std::vector<PromotedSelfField> promoted_self_fields;
+    std::unordered_map<std::string, PyTypeObject*> validated_obj_lists;
+    std::unordered_map<PyTypeObject*, std::unordered_map<std::string, ValType>> cls_attr_scalars;
+
+    uint16_t lbl_bail_type = 0, lbl_bail_ovf = 0, lbl_raise_div0 = 0, lbl_callee_exc = 0, lbl_prop_bail = 0;
     uint32_t cur_line = 1;
+    bool forbid_new_bails = false;
+    bool emitted_forbidden_bail = false;
+    const std::unordered_set<std::string>* active_mut_attrs = nullptr;
     std::vector<VirtualObjState> sroa_objs;
 
     MixedSsaCompiler(PyFunctionObject* fn, PyCodeObject* co, CompiledPyUnit& u, bool box_joins, bool en_sroa = true)
         : root_fn(fn), root_co(co), unit(u), force_box_joins(box_joins), allow_sroa(en_sroa) {
         ok_slot = mp.alloc_slot(8);
-        vc_slot = mp.alloc_vectorcall_staging(8);
+        vc_slot = mp.alloc_vectorcall_staging(16);
+        tape_slot = mp.alloc_slot(128);
         pyslot_arr = mp.begin_slot_array();
     }
 
@@ -59,9 +83,51 @@ struct MixedSsaCompiler {
     }
 
     uint16_t keep_in_nursery(uint16_t py_v) {
-        used_py_nursery = true;
-        return emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_ref_keep),
-                           "fulmen_rt_ref_keep", {py_v}, cur_line);
+        const int ts = alloc_pyslot();
+        move_pyslot(ts, py_v);
+        return py_v;
+    }
+
+    AttrPicSite* alloc_attr_pic(PyObject* attr_name, PyTypeObject* seed_tp = nullptr) {
+        auto pic = std::make_unique<AttrPicSite>();
+        pic->attr_name = keep_py_ref(attr_name);
+        if (seed_tp && seed_tp->tp_version_tag != 0) {
+            keep_py_ref(reinterpret_cast<PyObject*>(seed_tp));
+            AttrLayout lay = resolve_attr_offset(seed_tp, attr_name);
+            if (lay.found) {
+                auto& e = pic->entries[0];
+                e.tp = seed_tp;
+                e.tp_ver = seed_tp->tp_version_tag;
+                e.byte_off = lay.offset;
+                e.valid_off = lay.is_slot ? 0 : int32_t(seed_tp->tp_basicsize + offsetof(PyDictValues, valid));
+                e.slot_idx = lay.slot_idx;
+                e.kind = lay.is_slot ? 2 : 1;
+                e.can_store = lay.can_store ? 1 : 0;
+                if (!lay.is_slot && seed_tp->tp_basicsize == 16) {
+                    pic->fast_i16_tp = seed_tp;
+                    pic->fast_i16_ver = seed_tp->tp_version_tag;
+                    pic->fast_i16_off = lay.offset;
+                }
+            }
+        }
+        AttrPicSite* raw = pic.get();
+        unit.attr_pics.push_back(std::move(pic));
+        return raw;
+    }
+
+    MethPicSite* alloc_meth_pic(PyObject* meth_name, PyTypeObject* seed_tp = nullptr, PyFunctionObject* seed_fn = nullptr, uint32_t seed_ver = 0) {
+        auto pic = std::make_unique<MethPicSite>();
+        pic->meth_name = keep_py_ref(meth_name);
+        if (seed_tp && seed_fn && seed_ver != 0) {
+            keep_py_ref(reinterpret_cast<PyObject*>(seed_tp));
+            keep_py_ref(reinterpret_cast<PyObject*>(seed_fn));
+            pic->entries[0].tp = seed_tp;
+            pic->entries[0].tp_ver = seed_ver;
+            pic->entries[0].fn = seed_fn;
+        }
+        MethPicSite* raw = pic.get();
+        unit.meth_pics.push_back(std::move(pic));
+        return raw;
     }
 
     uint16_t emit_inline_incref(uint16_t py_v) {
@@ -120,16 +186,50 @@ struct MixedSsaCompiler {
 #endif
     }
 
+    void emit_inline_decref_nullable(uint16_t py_v) {
+#if !defined(Py_GIL_DISABLED) && !defined(Py_REF_DEBUG) && !PY_BIG_ENDIAN && SIZEOF_VOID_P == 8
+        uint16_t done_lbl = mp.new_label();
+        mp.emit({.op = MachOp::BranchZero, .lhs = py_v, .target_label = done_lbl, .py_line = cur_line});
+        uint16_t rc32 = mp.new_vreg(false);
+        mp.emit({.op = MachOp::LoadS32, .dst = rc32, .lhs = py_v, .imm32 = 0, .py_line = cur_line});
+        mp.br_cmp_imm(CondCode::Lt, rc32, 0, done_lbl, cur_line);
+        uint16_t dec = mp.add_imm(rc32, -1, cur_line);
+        mp.emit({.op = MachOp::StoreI32, .lhs = py_v, .rhs = dec, .imm32 = 0, .py_line = cur_line});
+        mp.br_cmp_imm(CondCode::Ne, dec, 0, done_lbl, cur_line);
+        emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&_Py_Dealloc),
+                    "_Py_Dealloc", {py_v}, cur_line, true);
+        mp.mark(done_lbl, cur_line);
+#else
+        emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_decref),
+                    "fulmen_rt_decref", {py_v}, cur_line);
+#endif
+    }
+
     void store_pyslot(int slot_idx, uint16_t py_v) {
+#if !defined(Py_GIL_DISABLED) && !defined(Py_REF_DEBUG) && !PY_BIG_ENDIAN && SIZEOF_VOID_P == 8
+        uint16_t addr = mp.slot_addr(pyslot_arr, uint32_t(slot_idx), cur_line);
+        uint16_t old_v = mp.ld_i64(addr, 0, cur_line);
+        emit_inline_incref(py_v);
+        mp.st_i64(addr, 0, py_v, cur_line);
+        emit_inline_decref_nullable(old_v);
+#else
         uint16_t addr = mp.slot_addr(pyslot_arr, uint32_t(slot_idx), cur_line);
         emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_store_pyslot),
                     "fulmen_rt_store_pyslot", {addr, py_v}, cur_line);
+#endif
     }
 
     void move_pyslot(int slot_idx, uint16_t owned_py_v) {
+#if !defined(Py_GIL_DISABLED) && !defined(Py_REF_DEBUG) && !PY_BIG_ENDIAN && SIZEOF_VOID_P == 8
+        uint16_t addr = mp.slot_addr(pyslot_arr, uint32_t(slot_idx), cur_line);
+        uint16_t old_v = mp.ld_i64(addr, 0, cur_line);
+        mp.st_i64(addr, 0, owned_py_v, cur_line);
+        emit_inline_decref_nullable(old_v);
+#else
         uint16_t addr = mp.slot_addr(pyslot_arr, uint32_t(slot_idx), cur_line);
         emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_move_pyslot),
                     "fulmen_rt_move_pyslot", {addr, owned_py_v}, cur_line);
+#endif
     }
 
     BVal finalize_call_obj(uint16_t r, bool discard_result, int dest_pyslot = -1, PyTypeObject* rtp = nullptr) {
@@ -163,13 +263,27 @@ struct MixedSsaCompiler {
                 return r;
             }
             if (v.vt == ValType::Int64) {
-                if (v.has_ci && v.ci >= 0 && v.ci <= 256)
-                    return const_pyobj(rt::small_int_table()[v.ci], "small_int");
+                if (v.has_ci && v.ci >= -256 && v.ci <= 2048) {
+                    uint16_t c = const_pyobj(rt::fast_small_int_table()[v.ci + 256], "small_int");
+                    return nursery ? c : emit_inline_incref(c);
+                }
                 emit_ssa_rec(SsaOp::BoxInt64, ValType::PyObj);
+                uint16_t adj = mp.add_imm(v.vreg, 256, cur_line);
+                uint16_t slow_bi = mp.new_label(), done_bi = mp.new_label(), out_bi = mp.new_vreg(false);
+                mp.br_cmp_imm(CondCode::Lt, adj, 0, slow_bi, cur_line);
+                mp.br_cmp_imm(CondCode::Gt, adj, 2304, slow_bi, cur_line);
+                uint16_t tbl_p = mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(rt::fast_small_int_table()), "small_int_tbl"), cur_line);
+                uint16_t hit_o = mp.ld_i64(mp.bin_i64(MachOp::AddI64, tbl_p, mp.bin_i64(MachOp::ShlI64, adj, mp.imm_i64(3, cur_line), cur_line), cur_line), 0, cur_line);
+                if (!nursery) hit_o = emit_inline_incref(hit_o);
+                mp.emit({.op = MachOp::MovReg, .dst = out_bi, .lhs = hit_o, .py_line = cur_line});
+                mp.jmp(done_bi, cur_line);
+                mp.mark(slow_bi, cur_line);
                 uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_box_i64),
-                                         "fulmen_rt_box_i64", {v.vreg}, cur_line);
+                                         "fulmen_rt_box_i64", {v.vreg}, cur_line, true);
                 mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
-                return nursery ? keep_in_nursery(r) : r;
+                mp.emit({.op = MachOp::MovReg, .dst = out_bi, .lhs = nursery ? keep_in_nursery(r) : r, .py_line = cur_line});
+                mp.mark(done_bi, cur_line);
+                return out_bi;
             }
             if (v.vt == ValType::Float64) {
                 emit_ssa_rec(SsaOp::BoxFloat64, ValType::PyObj);
@@ -184,7 +298,14 @@ struct MixedSsaCompiler {
             for (uint8_t i = 0; i < v.agg_n; ++i) {
                 BVal el; el.kind = (v.agg_vt[i] == ValType::PyObj) ? BKind::PyObj : BKind::Scalar;
                 el.vt = v.agg_vt[i]; el.vreg = v.agg_v[i];
+                el.exact_tp = v.agg_tp[i]; el.elem_vt = v.agg_evt[i];
                 boxed[i] = box_val_impl(el, true);
+            }
+            if (v.agg_n == 2) {
+                uint16_t t = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_tuple2),
+                                         "fulmen_rt_tuple2", {boxed[0], boxed[1]}, cur_line);
+                mp.emit({.op = MachOp::BranchZero, .lhs = t, .target_label = lbl_callee_exc, .py_line = cur_line});
+                return nursery ? keep_in_nursery(t) : t;
             }
             uint16_t stg = mp.slot_addr(vc_slot, 0, cur_line);
             for (uint8_t i = 0; i < v.agg_n; ++i) mp.st_i64(stg, int32_t(i * 8), boxed[i], cur_line);
@@ -192,6 +313,34 @@ struct MixedSsaCompiler {
                                      "fulmen_rt_build_tuple", {stg, mp.imm_i64(v.agg_n, cur_line)}, cur_line);
             mp.emit({.op = MachOp::BranchZero, .lhs = t, .target_label = lbl_callee_exc, .py_line = cur_line});
             return nursery ? keep_in_nursery(t) : t;
+        }
+        if (v.kind == BKind::VirtList1) {
+            BVal el; el.kind = (v.agg_vt[0] == ValType::PyObj) ? BKind::PyObj : BKind::Scalar;
+            el.vt = v.agg_vt[0]; el.vreg = v.agg_v[0]; el.known_const = v.known_const; el.exact_tp = v.agg_tp[0];
+            uint16_t eo = box_val_impl(el, true);
+            uint16_t l = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_list_repeat_one),
+                                     "fulmen_rt_list_repeat_one", {eo, mp.imm_i64(1, cur_line)}, cur_line);
+            mp.emit({.op = MachOp::BranchZero, .lhs = l, .target_label = lbl_callee_exc, .py_line = cur_line});
+            return nursery ? keep_in_nursery(l) : l;
+        }
+        if (v.kind == BKind::VirtSlice) {
+            uint16_t none_o = const_pyobj(Py_None, "None");
+            auto part = [&](int i) -> uint16_t {
+                if ((v.slice_mask >> i) & 1u) return none_o;
+                if (v.agg_vt[size_t(i)] == ValType::PyObj) return v.agg_v[size_t(i)];
+                return box_val_impl(BVal::make_i64(v.agg_v[size_t(i)]), true);
+            };
+            uint16_t sl = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_build_slice),
+                                      "fulmen_rt_build_slice", {part(0), part(1), (v.agg_n == 3) ? part(2) : mp.imm_i64(0, cur_line)}, cur_line);
+            mp.emit({.op = MachOp::BranchZero, .lhs = sl, .target_label = lbl_callee_exc, .py_line = cur_line});
+            return nursery ? keep_in_nursery(sl) : sl;
+        }
+        if (v.kind == BKind::ListSliceView) {
+            uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_eval_slice_view),
+                                     "fulmen_rt_eval_slice_view",
+                                     {v.vreg, v.agg_v[0], v.agg_v[1], v.agg_v[2], mp.imm_i64(v.slice_mask, cur_line)}, cur_line);
+            mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
+            return nursery ? keep_in_nursery(r) : r;
         }
         if (v.kind == BKind::VirtStruct && v.sroa_id >= 0 && v.sroa_id < int(sroa_objs.size())) {
             auto& st = sroa_objs[size_t(v.sroa_id)];
@@ -216,6 +365,14 @@ struct MixedSsaCompiler {
             mp.emit({.op = MachOp::BranchZero, .lhs = inst, .target_label = lbl_callee_exc, .py_line = cur_line});
             return inst;
         }
+        if (v.kind == BKind::TensorView && v.rank_rem == 1 && v.tensor_id >= 0 && v.tensor_id < int(tensors.size())) {
+            const auto& ti = tensors[size_t(v.tensor_id)];
+            uint16_t len_v = ti.v_dims[size_t(v.axis_idx)];
+            uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_box_arena_tensor_1d),
+                                     "fulmen_rt_box_arena_tensor_1d", {v.vreg, len_v, mp.imm_i64(ti.elem_kind, cur_line)}, cur_line);
+            mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
+            return nursery ? keep_in_nursery(r) : r;
+        }
         return const_pyobj(Py_None, "None");
     }
 
@@ -230,12 +387,30 @@ struct MixedSsaCompiler {
             emit_ssa_rec(SsaOp::IntToFloat, ValType::Float64);
             return d;
         }
+        if (forbid_new_bails) emitted_forbidden_bail = true;
         uint16_t py = box_val(v);
         return emit_unbox_f64(mp, py, ok_slot, lbl_bail_type, cur_line, true);
     }
 
+    uint16_t to_f64_ic_safe(const BVal& v) {
+        if (v.kind == BKind::Scalar || (!seen_side_effect && !forbid_new_bails)) return to_f64(v);
+        uint16_t py = box_val(v), d = mp.new_vreg(true), slow = mp.new_label(), done = mp.new_label();
+        mp.br_cmp(CondCode::Ne, mp.ld_i64(py, 8, cur_line),
+                  mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(&PyFloat_Type), "PyFloat_Type"), cur_line), slow, cur_line);
+        mp.emit({.op = MachOp::LoadF64, .dst = d, .lhs = py, .imm32 = 16, .py_line = cur_line});
+        mp.jmp(done, cur_line);
+        mp.mark(slow, cur_line);
+        uint16_t ok_ptr = mp.slot_addr(ok_slot, 0, cur_line);
+        uint16_t ds = emit_c_call(mp, MachOp::CallConstPtrF64, reinterpret_cast<void*>(&fulmen_rt_py_to_f64), "fulmen_rt_py_to_f64", {py, ok_ptr}, cur_line, true);
+        mp.emit({.op = MachOp::BranchZero, .lhs = mp.ld_i64(ok_ptr, 0, cur_line), .target_label = lbl_callee_exc, .py_line = cur_line});
+        mp.emit({.op = MachOp::MovF64, .dst = d, .lhs = ds, .py_line = cur_line});
+        mp.mark(done, cur_line);
+        return d;
+    }
+
     uint16_t to_i64(const BVal& v) {
         if (v.kind == BKind::Scalar && (v.vt == ValType::Int64 || v.vt == ValType::Bool)) return v.vreg;
+        if (forbid_new_bails) emitted_forbidden_bail = true;
         uint16_t py = box_val(v);
         return emit_unbox_i64(mp, py, ok_slot, lbl_bail_type, cur_line);
     }
@@ -253,11 +428,25 @@ struct MixedSsaCompiler {
             return r;
         }
         if (v.kind == BKind::VirtTuple) return mp.imm_i64(v.agg_n > 0 ? 1 : 0, cur_line);
-        if (v.kind == BKind::VirtStruct) return mp.imm_i64(1, cur_line);
+        if (v.kind == BKind::VirtList1 || v.kind == BKind::VirtStruct) return mp.imm_i64(1, cur_line);
         uint16_t py = box_val(v);
-        uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_truthy), "fulmen_rt_truthy", {py}, cur_line);
+        uint16_t out_b = mp.new_vreg(false), check_f = mp.new_label(), slow_t = mp.new_label(), done_t = mp.new_label();
+        mp.br_cmp(CondCode::Ne, py, const_pyobj(Py_True, "Py_True"), check_f, cur_line);
+        mp.emit({.op = MachOp::MovImm64, .dst = out_b, .imm64 = 1, .py_line = cur_line});
+        mp.jmp(done_t, cur_line);
+        mp.mark(check_f, cur_line);
+        uint16_t is_fn = mp.new_label();
+        mp.br_cmp(CondCode::Eq, py, const_pyobj(Py_False, "Py_False"), is_fn, cur_line);
+        mp.br_cmp(CondCode::Ne, py, const_pyobj(Py_None, "None"), slow_t, cur_line);
+        mp.mark(is_fn, cur_line);
+        mp.emit({.op = MachOp::MovImm64, .dst = out_b, .imm64 = 0, .py_line = cur_line});
+        mp.jmp(done_t, cur_line);
+        mp.mark(slow_t, cur_line);
+        uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_truthy), "fulmen_rt_truthy", {py}, cur_line, true);
         mp.br_cmp_imm(CondCode::Lt, r, 0, lbl_callee_exc, cur_line);
-        return r;
+        mp.emit({.op = MachOp::MovReg, .dst = out_b, .lhs = r, .py_line = cur_line});
+        mp.mark(done_t, cur_line);
+        return out_b;
     }
 
     BVal load_const_val(PyObject* c) {
@@ -276,17 +465,111 @@ struct MixedSsaCompiler {
         return BVal::make_obj(const_pyobj(c, "const"), c, Py_TYPE(c));
     }
 
-    BVal eval_binary_op(int oparg, const BVal& lhs, const BVal& rhs) {
+    BVal eval_binary_op(int oparg, BVal lhs, BVal rhs, uint8_t raw_op = 0, int depth = 0) {
         const int bop = (oparg >= 13 && oparg <= 25) ? (oparg - 13) : oparg;
         if (oparg == 26) {
+            if (lhs.kind == BKind::TensorView && rhs.kind == BKind::Scalar && (rhs.vt == ValType::Int64 || rhs.vt == ValType::Bool)) {
+                const auto& ti = tensors[size_t(lhs.tensor_id)];
+                uint16_t sz = ti.v_dims[size_t(lhs.axis_idx)];
+                uint16_t idx = mp.new_vreg(false);
+                mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = rhs.vreg, .py_line = cur_line});
+                if (!rhs.has_ci || rhs.ci < 0) {
+                    uint16_t nn = mp.new_label();
+                    mp.br_cmp_imm(CondCode::Ge, idx, 0, nn, cur_line);
+                    mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = mp.bin_i64(MachOp::AddI64, idx, sz, cur_line), .py_line = cur_line});
+                    mp.mark(nn, cur_line);
+                }
+                uint16_t oob = mp.new_label();
+                mp.br_cmp_imm(CondCode::Lt, idx, 0, oob, cur_line);
+                mp.br_cmp(CondCode::Ge, idx, sz, oob, cur_line);
+                emit_cold_raise_void(reinterpret_cast<void*>(&fulmen_rt_raise_index_err), "fulmen_rt_raise_index_err", oob);
+                if (lhs.rank_rem > 1) {
+                    uint16_t st_v = ti.v_strides[size_t(lhs.axis_idx)];
+                    uint16_t byte_off = mp.bin_i64(MachOp::ShlI64, mp.bin_i64(MachOp::MulI64, idx, st_v, cur_line), mp.imm_i64(3, cur_line), cur_line);
+                    uint16_t sub_ptr = mp.bin_i64(MachOp::AddI64, lhs.vreg, byte_off, cur_line);
+                    ++unit.fast_ops;
+                    return BVal::make_tensor_view(sub_ptr, lhs.tensor_id, uint8_t(lhs.rank_rem - 1), uint8_t(lhs.axis_idx + 1), lhs.elem_vt);
+                }
+                uint16_t ptr = mp.bin_i64(MachOp::AddI64, lhs.vreg, mp.bin_i64(MachOp::ShlI64, idx, mp.imm_i64(3, cur_line), cur_line), cur_line);
+                ++unit.fast_ops;
+                if (lhs.elem_vt == ValType::Float64) {
+                    uint16_t fv = mp.new_vreg(true);
+                    mp.emit({.op = MachOp::LoadF64, .dst = fv, .lhs = ptr, .imm32 = 0, .py_line = cur_line});
+                    emit_ssa_rec(SsaOp::LoadArrayF64, ValType::Float64);
+                    return BVal::make_f64(fv);
+                }
+                uint16_t iv = mp.ld_i64(ptr, 0, cur_line);
+                emit_ssa_rec(SsaOp::LoadArrayI32, lhs.elem_vt);
+                return (lhs.elem_vt == ValType::Bool) ? BVal::make_bool(iv) : BVal::make_i64(iv);
+            }
+            if (lhs.kind == BKind::PyObj && rhs.kind == BKind::Scalar && rhs.vt == ValType::Int64 &&
+                (lhs.exact_tp == &PyBytes_Type || lhs.exact_tp == &PyByteArray_Type)) {
+                const bool is_ba = (lhs.exact_tp == &PyByteArray_Type);
+                uint16_t slow_b = mp.new_label(), done_b = mp.new_label(), nn_b = mp.new_label(), bv = mp.new_vreg(false);
+                mp.br_cmp(CondCode::Ne, mp.ld_i64(lhs.vreg, 8, cur_line),
+                          mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(lhs.exact_tp), is_ba ? "PyByteArray_Type" : "PyBytes_Type"), cur_line), slow_b, cur_line);
+                uint16_t sz = mp.ld_i64(lhs.vreg, 16, cur_line), idx = mp.new_vreg(false);
+                mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = rhs.vreg, .py_line = cur_line});
+                mp.br_cmp_imm(CondCode::Ge, idx, 0, nn_b, cur_line);
+                mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = mp.bin_i64(MachOp::AddI64, idx, sz, cur_line), .py_line = cur_line});
+                mp.mark(nn_b, cur_line);
+                mp.br_cmp_imm(CondCode::Lt, idx, 0, slow_b, cur_line);
+                mp.br_cmp(CondCode::Ge, idx, sz, slow_b, cur_line);
+                uint16_t base = is_ba ? mp.ld_i64(lhs.vreg, int32_t(offsetof(PyByteArrayObject, ob_start)), cur_line)
+                                      : mp.add_imm(lhs.vreg, int32_t(offsetof(PyBytesObject, ob_sval)), cur_line);
+                mp.emit({.op = MachOp::LoadU8, .dst = bv, .lhs = mp.bin_i64(MachOp::AddI64, base, idx, cur_line), .imm32 = 0, .py_line = cur_line});
+                ++unit.fast_ops;
+                mp.jmp(done_b, cur_line);
+                mp.mark(slow_b, cur_line);
+                uint16_t sr = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_subscr), "fulmen_rt_subscr", {lhs.vreg, box_val(rhs)}, cur_line, true);
+                mp.emit({.op = MachOp::BranchZero, .lhs = sr, .target_label = lbl_callee_exc, .py_line = cur_line});
+                mp.emit({.op = MachOp::MovReg, .dst = bv, .lhs = emit_unbox_i64(mp, keep_in_nursery(sr), ok_slot, lbl_bail_type, cur_line), .py_line = cur_line});
+                mp.mark(done_b, cur_line);
+                return BVal::make_i64(bv);
+            }
             if (lhs.kind == BKind::VirtTuple && rhs.kind == BKind::Scalar && rhs.vt == ValType::Int64 && rhs.has_ci) {
                 int64_t idx = rhs.ci < 0 ? (int64_t(lhs.agg_n) + rhs.ci) : rhs.ci;
                 if (idx >= 0 && idx < lhs.agg_n) {
                     ValType vt = lhs.agg_vt[size_t(idx)];
                     BVal r; r.kind = (vt == ValType::PyObj) ? BKind::PyObj : BKind::Scalar;
                     r.vt = vt; r.vreg = lhs.agg_v[size_t(idx)];
+                    r.exact_tp = lhs.agg_tp[size_t(idx)]; r.elem_vt = lhs.agg_evt[size_t(idx)];
                     return r;
                 }
+            }
+            if (rhs.kind == BKind::VirtSlice && lhs.kind == BKind::PyObj &&
+                rhs.agg_vt[0] != ValType::PyObj && rhs.agg_vt[1] != ValType::PyObj && rhs.agg_vt[2] != ValType::PyObj) {
+                BVal sv; sv.kind = BKind::ListSliceView; sv.vreg = lhs.vreg;
+                sv.exact_tp = lhs.exact_tp; sv.elem_vt = lhs.elem_vt;
+                sv.slice_mask = rhs.slice_mask; sv.agg_v = rhs.agg_v;
+                return sv;
+            }
+            if (lhs.kind == BKind::PyObj && rhs.kind == BKind::Scalar && rhs.vt == ValType::Int64 &&
+                rt::get_array_type() && rt::get_array_double_descr() &&
+                lhs.exact_tp == rt::get_array_type() && lhs.elem_vt == ValType::Float64) {
+                uint16_t slow_a = mp.new_label(), done_a = mp.new_label(), nn_a = mp.new_label(), fv = mp.new_vreg(true);
+                mp.br_cmp(CondCode::Ne, mp.ld_i64(lhs.vreg, 8, cur_line),
+                          mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(rt::get_array_type()), "array_type"), cur_line), slow_a, cur_line);
+                mp.br_cmp(CondCode::Ne, mp.ld_i64(lhs.vreg, 40, cur_line),
+                          mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(rt::get_array_double_descr()), "array_d_descr"), cur_line), slow_a, cur_line);
+                uint16_t sz = mp.ld_i64(lhs.vreg, 16, cur_line), idx = mp.new_vreg(false);
+                mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = rhs.vreg, .py_line = cur_line});
+                mp.br_cmp_imm(CondCode::Ge, idx, 0, nn_a, cur_line);
+                mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = mp.bin_i64(MachOp::AddI64, idx, sz, cur_line), .py_line = cur_line});
+                mp.mark(nn_a, cur_line);
+                mp.br_cmp_imm(CondCode::Lt, idx, 0, slow_a, cur_line);
+                mp.br_cmp(CondCode::Ge, idx, sz, slow_a, cur_line);
+                uint16_t base = mp.ld_i64(lhs.vreg, 24, cur_line);
+                uint16_t ptr = mp.bin_i64(MachOp::AddI64, base, mp.bin_i64(MachOp::ShlI64, idx, mp.imm_i64(3, cur_line), cur_line), cur_line);
+                mp.emit({.op = MachOp::LoadF64, .dst = fv, .lhs = ptr, .imm32 = 0, .py_line = cur_line});
+                emit_ssa_rec(SsaOp::LoadArrayF64, ValType::Float64);
+                mp.jmp(done_a, cur_line);
+                mp.mark(slow_a, cur_line);
+                uint16_t sr = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_subscr), "fulmen_rt_subscr", {lhs.vreg, box_val(rhs)}, cur_line, true);
+                mp.emit({.op = MachOp::BranchZero, .lhs = sr, .target_label = lbl_callee_exc, .py_line = cur_line});
+                mp.emit({.op = MachOp::MovF64, .dst = fv, .lhs = to_f64_ic_safe(BVal::make_obj(keep_in_nursery(sr))), .py_line = cur_line});
+                mp.mark(done_a, cur_line);
+                return BVal::make_f64(fv);
             }
             if (lhs.known_const && PyFrozenDict_CheckExact(lhs.known_const) &&
                 ((rhs.known_const != nullptr) || (rhs.kind == BKind::Scalar && (rhs.has_ci || rhs.has_cf)))) {
@@ -301,8 +584,8 @@ struct MixedSsaCompiler {
                     }
                 }
             }
-            if (lhs.kind == BKind::PyObj && rhs.kind == BKind::Scalar && rhs.vt == ValType::Int64 &&
-                (lhs.exact_tp == &PyList_Type || lhs.elem_vt == ValType::Float64 || lhs.elem_vt == ValType::Int64)) {
+            if (lhs.kind == BKind::PyObj && rhs.kind == BKind::Scalar && (rhs.vt == ValType::Int64 || rhs.vt == ValType::Bool) &&
+                (lhs.exact_tp == &PyList_Type || lhs.elem_vt != ValType::Unknown || raw_op == BINARY_OP_SUBSCR_LIST_INT)) {
                 uint16_t slow_sub = mp.new_label(), sub_done = mp.new_label();
                 uint16_t tp = mp.ld_i64(lhs.vreg, 8, cur_line);
                 mp.br_cmp(CondCode::Ne, tp, mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(&PyList_Type), "PyList_Type"), cur_line), slow_sub, cur_line);
@@ -337,6 +620,8 @@ struct MixedSsaCompiler {
                     return BVal::make_f64(fv);
                 }
                 if (lhs.elem_vt == ValType::Int64) {
+                    if (forbid_new_bails) emitted_forbidden_bail = true;
+                    ++unit.fast_ops;
                     uint16_t iv = mp.new_vreg(false);
                     mp.emit({.op = MachOp::MovReg, .dst = iv, .lhs = emit_unbox_i64(mp, raw_it, ok_slot, lbl_bail_type, cur_line), .py_line = cur_line});
                     mp.jmp(sub_done, cur_line);
@@ -347,20 +632,65 @@ struct MixedSsaCompiler {
                     mp.mark(sub_done, cur_line);
                     return BVal::make_i64(iv);
                 }
+                if (lhs.elem_vt == ValType::Bool) {
+                    if (forbid_new_bails) emitted_forbidden_bail = true;
+                    ++unit.fast_ops;
+                    uint16_t bv = mp.new_vreg(false);
+                    mp.br_cmp(CondCode::Ne, mp.ld_i64(raw_it, 8, cur_line),
+                              mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(&PyBool_Type), "PyBool_Type"), cur_line), lbl_bail_type, cur_line);
+                    mp.emit({.op = MachOp::CmpI64, .cond = CondCode::Eq, .dst = bv, .lhs = raw_it, .rhs = const_pyobj(Py_True, "Py_True"), .py_line = cur_line});
+                    mp.jmp(sub_done, cur_line);
+                    mp.mark(slow_sub, cur_line);
+                    uint16_t sr = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_subscr), "fulmen_rt_subscr", {lhs.vreg, box_val(rhs)}, cur_line, true);
+                    mp.emit({.op = MachOp::BranchZero, .lhs = sr, .target_label = lbl_callee_exc, .py_line = cur_line});
+                    mp.emit({.op = MachOp::MovReg, .dst = bv, .lhs = to_truthy_i64(BVal::make_obj(keep_in_nursery(sr))), .py_line = cur_line});
+                    mp.mark(sub_done, cur_line);
+                    return BVal::make_bool(bv);
+                }
+                ++unit.fast_ops;
                 uint16_t out_o = mp.new_vreg(false);
-                mp.emit({.op = MachOp::MovReg, .dst = out_o, .lhs = keep_in_nursery(emit_inline_incref(raw_it)), .py_line = cur_line});
+                mp.emit({.op = MachOp::MovReg, .dst = out_o, .lhs = raw_it, .py_line = cur_line});
                 mp.jmp(sub_done, cur_line);
                 mp.mark(slow_sub, cur_line);
                 uint16_t sr = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_subscr), "fulmen_rt_subscr", {lhs.vreg, box_val(rhs)}, cur_line, true);
                 mp.emit({.op = MachOp::BranchZero, .lhs = sr, .target_label = lbl_callee_exc, .py_line = cur_line});
                 mp.emit({.op = MachOp::MovReg, .dst = out_o, .lhs = keep_in_nursery(sr), .py_line = cur_line});
                 mp.mark(sub_done, cur_line);
-                return BVal::make_obj(out_o);
+                if (lhs.proven_schema && lhs.sample_inst) {
+                    BVal res_o = BVal::make_obj(out_o, nullptr, reinterpret_cast<PyTypeObject*>(lhs.sample_inst), ValType::Unknown, nullptr, true);
+                    res_o.proven_schema = true;
+                    return res_o;
+                }
+                return BVal::make_obj(out_o, nullptr, nullptr, ValType::Unknown, nullptr, true);
+            }
+            if (lhs.kind == BKind::PyObj && lhs.exact_tp && (lhs.exact_tp->tp_flags & Py_TPFLAGS_HEAPTYPE) && active_mut_attrs) {
+                PyObject* gi = _PyType_Lookup(lhs.exact_tp, PyUnicode_InternFromString("__getitem__"));
+                if (gi && PyFunction_Check(gi)) {
+                    auto* gfn = reinterpret_cast<PyFunctionObject*>(gi);
+                    auto* gco = reinterpret_cast<PyCodeObject*>(gfn->func_code);
+                    if (can_inline_callee(gfn, gco, depth + 1)) {
+                        Checkpoint ck = save_ckpt();
+                        std::vector<BVal> iargs = {lhs, rhs};
+                        BVal inl_ret;
+                        if (resolve_inline_args(gfn, gco, iargs) &&
+                            compile_frame(gfn, gco, iargs, {}, *active_mut_attrs, depth + 1, inl_ret) && !retry_without_sroa) {
+                            unit.intrinsics.push_back({cur_line, "inline_py_func", "__getitem__"});
+                            return inl_ret;
+                        }
+                        restore_ckpt(ck);
+                    }
+                }
             }
             uint16_t lo = box_val(lhs), ro = box_val(rhs);
             uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_subscr), "fulmen_rt_subscr", {lo, ro}, cur_line);
             mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
             return BVal::make_obj(keep_in_nursery(r));
+        }
+
+        if ((raw_op == BINARY_OP_ADD_FLOAT || raw_op == BINARY_OP_SUBTRACT_FLOAT || raw_op == BINARY_OP_MULTIPLY_FLOAT) &&
+            (lhs.kind == BKind::Scalar || lhs.kind == BKind::PyObj) && (rhs.kind == BKind::Scalar || rhs.kind == BKind::PyObj)) {
+            lhs = BVal::make_f64(to_f64_ic_safe(lhs));
+            rhs = BVal::make_f64(to_f64_ic_safe(rhs));
         }
 
         if (lhs.kind == BKind::Scalar && rhs.kind == BKind::Scalar) {
@@ -370,26 +700,36 @@ struct MixedSsaCompiler {
                     if (bop == 11) mp.br_fcmp(CondCode::Eq, fb, mp.imm_f64(0.0, cur_line), lbl_raise_div0, cur_line);
                     MachOp mop = (bop == 0) ? MachOp::AddF64 : (bop == 10) ? MachOp::SubF64 : (bop == 5) ? MachOp::MulF64 : MachOp::DivF64;
                     SsaOp sop = (bop == 0) ? SsaOp::AddF64 : (bop == 10) ? SsaOp::SubF64 : (bop == 5) ? SsaOp::MulF64 : SsaOp::DivF64;
-                    emit_ssa_rec(sop, ValType::Float64);
+                    emit_ssa_rec(sop, ValType::Float64); ++unit.fast_ops;
                     return BVal::make_f64(mp.bin_f64(mop, fa, fb, cur_line));
                 }
-                if (bop == 8 && !seen_side_effect) {
-                    if ((rhs.has_cf && rhs.cf == 2.0) || (rhs.has_ci && rhs.ci == 2))
+                if (bop == 8) {
+                    if ((rhs.has_cf && rhs.cf == 2.0) || (rhs.has_ci && rhs.ci == 2)) {
+                        emit_ssa_rec(SsaOp::MulF64, ValType::Float64);
                         return BVal::make_f64(mp.bin_f64(MachOp::MulF64, fa, fa, cur_line));
-                    if (rhs.has_cf && rhs.cf == 0.5) {
-                        mp.br_fcmp(CondCode::Lt, fa, mp.imm_f64(0.0, cur_line), lbl_bail_type, cur_line);
-                        uint16_t d = mp.new_vreg(true);
-                        mp.emit({.op = MachOp::SqrtF64, .dst = d, .lhs = fa, .py_line = cur_line});
-                        emit_ssa_rec(SsaOp::SqrtF64, ValType::Float64);
-                        return BVal::make_f64(d);
                     }
-                    if (!rhs.has_ci) mp.br_fcmp(CondCode::Lt, fa, mp.imm_f64(0.0, cur_line), lbl_bail_type, cur_line);
-                    uint16_t z_ok = mp.new_label();
-                    mp.br_fcmp(CondCode::Ne, fa, mp.imm_f64(0.0, cur_line), z_ok, cur_line);
-                    mp.br_fcmp(CondCode::Lt, fb, mp.imm_f64(0.0, cur_line), lbl_raise_div0, cur_line);
-                    mp.mark(z_ok, cur_line);
-                    emit_ssa_rec(SsaOp::CallLibm2F64, ValType::Float64);
-                    return BVal::make_f64(emit_c_call(mp, MachOp::CallConstPtrF64, libm_fn_ptr(LibmId::Pow), "libm::pow", {fa, fb}, cur_line));
+                    if (rhs.has_cf && (rhs.cf == 0.5 || rhs.cf == -0.5 || rhs.cf == -1.5)) {
+                        if (!seen_side_effect) mp.br_fcmp(CondCode::Lt, fa, mp.imm_f64(0.0, cur_line), lbl_bail_type, cur_line);
+                        if (rhs.cf < 0.0) mp.br_fcmp(CondCode::Eq, fa, mp.imm_f64(0.0, cur_line), lbl_raise_div0, cur_line);
+                        if (!seen_side_effect || rhs.cf < 0.0) {
+                            uint16_t sq = mp.new_vreg(true);
+                            mp.emit({.op = MachOp::SqrtF64, .dst = sq, .lhs = fa, .py_line = cur_line});
+                            emit_ssa_rec(SsaOp::SqrtF64, ValType::Float64);
+                            if (rhs.cf == 0.5) return BVal::make_f64(sq);
+                            uint16_t den = (rhs.cf == -1.5) ? mp.bin_f64(MachOp::MulF64, fa, sq, cur_line) : sq;
+                            emit_ssa_rec(SsaOp::DivF64, ValType::Float64);
+                            return BVal::make_f64(mp.bin_f64(MachOp::DivF64, mp.imm_f64(1.0, cur_line), den, cur_line));
+                        }
+                    }
+                    if (!seen_side_effect) {
+                        if (!rhs.has_ci) mp.br_fcmp(CondCode::Lt, fa, mp.imm_f64(0.0, cur_line), lbl_bail_type, cur_line);
+                        uint16_t z_ok = mp.new_label();
+                        mp.br_fcmp(CondCode::Ne, fa, mp.imm_f64(0.0, cur_line), z_ok, cur_line);
+                        mp.br_fcmp(CondCode::Lt, fb, mp.imm_f64(0.0, cur_line), lbl_raise_div0, cur_line);
+                        mp.mark(z_ok, cur_line);
+                        emit_ssa_rec(SsaOp::CallLibm2F64, ValType::Float64);
+                        return BVal::make_f64(emit_c_call(mp, MachOp::CallConstPtrF64, libm_fn_ptr(LibmId::Pow), "libm::pow", {fa, fb}, cur_line));
+                    }
                 }
                 if (bop == 2) {
                     mp.br_fcmp(CondCode::Eq, fb, mp.imm_f64(0.0, cur_line), lbl_raise_div0, cur_line);
@@ -403,7 +743,7 @@ struct MixedSsaCompiler {
                     MachOp mop = (bop == 0) ? MachOp::AddI64Ovf : (bop == 10) ? MachOp::SubI64Ovf : MachOp::MulI64Ovf;
                     SsaOp sop = (bop == 0) ? SsaOp::AddI64 : (bop == 10) ? SsaOp::SubI64 : SsaOp::MulI64;
                     mp.emit({.op = mop, .dst = d, .lhs = ia, .rhs = ib, .target_label = lbl_bail_ovf, .py_line = cur_line});
-                    emit_ssa_rec(sop, ValType::Int64);
+                    emit_ssa_rec(sop, ValType::Int64); ++unit.fast_ops;
                     return BVal::make_i64(d);
                 }
                 if (bop == 2 || bop == 6) {
@@ -444,33 +784,104 @@ struct MixedSsaCompiler {
                     emit_ssa_rec(SsaOp::SarI64, ValType::Int64);
                     return BVal::make_i64(mp.bin_i64(MachOp::SarI64, ia, sh, cur_line));
                 }
-                if (bop == 3 && rhs.has_ci && rhs.ci >= 0 && rhs.ci <= 30) {
+                if (bop == 3) {
+                    uint16_t neg_sh = mp.new_label(), sh_done = mp.new_label();
+                    mp.br_cmp_imm(CondCode::Lt, ib, 0, neg_sh, cur_line);
+                    emit_cold_raise_void(reinterpret_cast<void*>(&fulmen_rt_raise_neg_shift), "fulmen_rt_raise_neg_shift", neg_sh);
                     uint16_t d = mp.new_vreg(false);
-                    mp.emit({.op = MachOp::MulI64Ovf, .dst = d, .lhs = ia, .rhs = mp.imm_i64(1LL << rhs.ci, cur_line), .target_label = lbl_bail_ovf, .py_line = cur_line});
+                    mp.emit({.op = MachOp::MovImm64, .dst = d, .imm64 = 0, .py_line = cur_line});
+                    mp.emit({.op = MachOp::BranchZero, .lhs = ia, .target_label = sh_done, .py_line = cur_line});
+                    mp.br_cmp_imm(CondCode::Ge, ib, 63, lbl_bail_ovf, cur_line);
+                    uint16_t s_res = mp.bin_i64(MachOp::ShlI64, ia, ib, cur_line);
+                    uint16_t back = mp.bin_i64(MachOp::SarI64, s_res, ib, cur_line);
+                    mp.br_cmp(CondCode::Ne, back, ia, lbl_bail_ovf, cur_line);
+                    mp.emit({.op = MachOp::MovReg, .dst = d, .lhs = s_res, .py_line = cur_line});
+                    mp.mark(sh_done, cur_line);
+                    emit_ssa_rec(SsaOp::ShlI64, ValType::Int64);
+                    ++unit.fast_ops;
                     return BVal::make_i64(d);
                 }
             }
         }
 
+        // Fast `[elem] * n` single-allocation repeat (`VirtList1 * Int64`)!
+        if (bop == 5 && lhs.kind == BKind::VirtList1 && rhs.kind == BKind::Scalar && (rhs.vt == ValType::Int64 || rhs.vt == ValType::Bool)) {
+            BVal el; el.kind = (lhs.agg_vt[0] == ValType::PyObj) ? BKind::PyObj : BKind::Scalar;
+            el.vt = lhs.agg_vt[0]; el.vreg = lhs.agg_v[0]; el.known_const = lhs.known_const; el.exact_tp = lhs.agg_tp[0];
+            uint16_t eo = box_val(el);
+            uint16_t lr = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_list_repeat_one),
+                                      "fulmen_rt_list_repeat_one", {eo, rhs.vreg}, cur_line);
+            mp.emit({.op = MachOp::BranchZero, .lhs = lr, .target_label = lbl_callee_exc, .py_line = cur_line});
+            ++unit.fast_ops;
+            ValType levt = (lhs.agg_vt[0] == ValType::Int64 || lhs.agg_vt[0] == ValType::Float64 || lhs.agg_vt[0] == ValType::Bool)
+                ? lhs.agg_vt[0] : ValType::Unknown;
+            return BVal::make_obj(keep_in_nursery(lr), nullptr, &PyList_Type, levt);
+        }
+
+        // Speculative operator dunder inlining (`__add__`, `__sub__`, `__mul__`, `__rmul__`, `__truediv__`) on `VirtStruct` / `HEAPTYPE`!
+        if (active_mut_attrs && (bop == 0 || bop == 10 || bop == 5 || bop == 11)) {
+            const char* dunder = (bop == 0) ? "__add__" : (bop == 10 ? "__sub__" : (bop == 5 ? "__mul__" : "__truediv__"));
+            PyTypeObject* ltp = (lhs.kind == BKind::VirtStruct && lhs.sroa_id >= 0) ? sroa_objs[size_t(lhs.sroa_id)].cls : lhs.exact_tp;
+            PyTypeObject* rtp = (rhs.kind == BKind::VirtStruct && rhs.sroa_id >= 0) ? sroa_objs[size_t(rhs.sroa_id)].cls : rhs.exact_tp;
+            auto try_dunder = [&](PyTypeObject* dtp, const char* dnm, const BVal& a0, const BVal& a1, BVal& out_d) -> bool {
+                if (!dtp || !(dtp->tp_flags & Py_TPFLAGS_HEAPTYPE)) return false;
+                PyObject* dm = _PyType_Lookup(dtp, PyUnicode_InternFromString(dnm));
+                if (!dm || !PyFunction_Check(dm)) return false;
+                auto* dfn = reinterpret_cast<PyFunctionObject*>(dm);
+                auto* dco = reinterpret_cast<PyCodeObject*>(dfn->func_code);
+                if (!can_inline_callee(dfn, dco, depth + 1)) return false;
+                Checkpoint ck = save_ckpt();
+                bool prev_rs = retry_without_sroa;
+                std::vector<BVal> iargs = {a0, a1};
+                if (resolve_inline_args(dfn, dco, iargs) &&
+                    compile_frame(dfn, dco, iargs, {}, *active_mut_attrs, depth + 1, out_d) && !retry_without_sroa) {
+                    if (dfn->func_globals != root_fn->func_globals) unit.watched_dicts.push_back(dfn->func_globals);
+                    unit.intrinsics.push_back({cur_line, "inline_py_func", dnm});
+                    ++unit.fast_ops;
+                    return true;
+                }
+                retry_without_sroa = prev_rs;
+                restore_ckpt(ck);
+                return false;
+            };
+            BVal d_ret;
+            if (ltp && (lhs.kind == BKind::VirtStruct || !seen_side_effect) && try_dunder(ltp, dunder, lhs, rhs, d_ret)) {
+                if (lhs.kind != BKind::VirtStruct) {
+                    // Note: exact_tp already proven on lhs
+                }
+                return d_ret;
+            }
+            if (bop == 5 && rtp && lhs.kind == BKind::Scalar && (rhs.kind == BKind::VirtStruct || !seen_side_effect) &&
+                try_dunder(rtp, "__rmul__", rhs, lhs, d_ret)) {
+                return d_ret;
+            }
+        }
+
         uint16_t lo = box_val(lhs), ro = box_val(rhs);
+        ++unit.generic_fallback_ops;
         uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_binop),
                                  "fulmen_rt_binop", {mp.imm_i64(oparg, cur_line), lo, ro}, cur_line);
         mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
         return BVal::make_obj(keep_in_nursery(r));
     }
 
-    BVal eval_compare_op(int oparg, const BVal& lhs, const BVal& rhs) {
+    BVal eval_compare_op(int oparg, BVal lhs, BVal rhs, uint8_t raw_op = 0) {
         static constexpr CondCode kCc[6] = {CondCode::Lt, CondCode::Le, CondCode::Eq, CondCode::Ne, CondCode::Gt, CondCode::Ge};
         const int idx = (oparg >> 5) & 7;
         const bool force_bool = (oparg & 16) != 0;
+        if (idx <= 5 && force_bool && raw_op == COMPARE_OP_FLOAT &&
+            (lhs.kind == BKind::Scalar || lhs.kind == BKind::PyObj) && (rhs.kind == BKind::Scalar || rhs.kind == BKind::PyObj)) {
+            lhs = BVal::make_f64(to_f64_ic_safe(lhs));
+            rhs = BVal::make_f64(to_f64_ic_safe(rhs));
+        }
         if (idx <= 5 && lhs.kind == BKind::Scalar && rhs.kind == BKind::Scalar) {
             uint16_t d = mp.new_vreg(false);
             if (lhs.vt == ValType::Float64 || rhs.vt == ValType::Float64) {
                 mp.emit({.op = MachOp::CmpF64, .cond = kCc[idx], .dst = d, .lhs = to_f64(lhs), .rhs = to_f64(rhs), .py_line = cur_line});
-                emit_ssa_rec(SsaOp::CmpF64, ValType::Bool);
+                emit_ssa_rec(SsaOp::CmpF64, ValType::Bool); ++unit.fast_ops;
             } else {
                 mp.emit({.op = MachOp::CmpI64, .cond = kCc[idx], .dst = d, .lhs = lhs.vreg, .rhs = rhs.vreg, .py_line = cur_line});
-                emit_ssa_rec(SsaOp::CmpI64, ValType::Bool);
+                emit_ssa_rec(SsaOp::CmpI64, ValType::Bool); ++unit.fast_ops;
             }
             return BVal::make_bool(d);
         }
@@ -487,25 +898,104 @@ struct MixedSsaCompiler {
         return BVal::make_bool(r);
     }
 
+    bool is_root_self(const BVal& obj) const noexcept {
+        return v_root_self != kInvalidVReg && obj.kind == BKind::PyObj && obj.vreg == v_root_self;
+    }
+
     BVal eval_load_attr(const BVal& obj, PyObject* attr_name, uint8_t raw_op, const _Py_CODEUNIT* cache_ptr) {
+        if (is_root_self(obj) && PyUnicode_Check(attr_name)) {
+            if (const char* anm = PyUnicode_AsUTF8(attr_name)) {
+                auto pit = promoted_self_map.find(anm);
+                if (pit != promoted_self_map.end()) {
+                    const auto& pf = promoted_self_fields[pit->second];
+                    ++unit.fast_ops;
+                    if (pf.vt == ValType::Float64) return BVal::make_f64(pf.vreg);
+                    if (pf.vt == ValType::Bool) return BVal::make_bool(pf.vreg);
+                    return BVal::make_i64(pf.vreg);
+                }
+                auto hit = hoisted_self_attrs.find(anm);
+                if (hit != hoisted_self_attrs.end()) {
+                    ++unit.fast_ops;
+                    return hit->second;
+                }
+            }
+        }
+        if (obj.kind == BKind::PyObj && obj.proven_schema && obj.exact_tp) {
+            AttrLayout lay = resolve_attr_offset(obj.exact_tp, attr_name);
+            ValType svt = infer_class_attr_hint(obj.exact_tp, attr_name).vt;
+            if (svt != ValType::Float64 && svt != ValType::Int64 && PyUnicode_Check(attr_name)) {
+                if (const char* anm = PyUnicode_AsUTF8(attr_name)) {
+                    auto cit = cls_attr_scalars.find(obj.exact_tp);
+                    if (cit != cls_attr_scalars.end()) {
+                        auto fit = cit->second.find(anm);
+                        if (fit != cit->second.end()) svt = fit->second;
+                    }
+                }
+            }
+            if (lay.found && (svt == ValType::Float64 || svt == ValType::Int64)) {
+                uint16_t fv = mp.ld_i64(obj.vreg, lay.offset, cur_line);
+                ++unit.fast_ops;
+                if (svt == ValType::Float64) return BVal::make_f64(mp.ld_f64(fv, 16, cur_line));
+                if (forbid_new_bails) emitted_forbidden_bail = true;
+                return BVal::make_i64(emit_unbox_i64(mp, fv, ok_slot, lbl_bail_type, cur_line));
+            }
+        }
         if (obj.kind == BKind::VirtStruct && obj.sroa_id >= 0 && obj.sroa_id < int(sroa_objs.size())) {
             const auto& st = sroa_objs[size_t(obj.sroa_id)];
             int fidx = st.schema.index_of(attr_name);
             if (fidx >= 0 && st.init[size_t(fidx)]) return st.fields[size_t(fidx)];
         }
 
-        uint16_t py_o = box_val(obj);
-        rt::IcAttrHint ic = rt::read_ic_attr(raw_op, cache_ptr);
         PyTypeObject* tp = obj.exact_tp;
         AttrLayout lay = tp ? resolve_attr_offset(tp, attr_name) : AttrLayout{};
+        if (tp && !lay.found && active_mut_attrs && PyUnicode_Check(attr_name)) {
+            if (const char* anm_c = PyUnicode_AsUTF8(attr_name); anm_c && !active_mut_attrs->count(anm_c)) {
+                PyObject* cv = _PyType_Lookup(tp, attr_name);
+                if (cv && (PyFloat_CheckExact(cv) || (PyLong_CheckExact(cv) && !PyBool_Check(cv))) && !seen_side_effect) {
+                    uint16_t py_o = box_val(obj);
+                    mp.br_cmp(CondCode::Ne, mp.ld_i64(py_o, 8, cur_line),
+                              mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(tp), tp->tp_name), cur_line), lbl_bail_type, cur_line);
+                    return load_const_val(cv);
+                }
+            }
+        }
+
+        uint16_t py_o = box_val(obj);
+        rt::IcAttrHint ic = rt::read_ic_attr(raw_op, cache_ptr);
         uint32_t exp_ver = ic.valid ? ic.tp_ver : ((tp && tp->tp_version_tag) ? tp->tp_version_tag : 0u);
+        AttrPicSite* pic = alloc_attr_pic(attr_name, tp);
+        uint16_t pic_v = mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(pic), "attr_pic"), cur_line);
+        const int fb_slot = alloc_pyslot();
+        ++unit.fast_ops;
 
         if (exp_ver != 0 && (ic.valid || lay.found)) {
+            PyTypeObject* attr_tp = nullptr;
+            ValType attr_evt = ValType::Unknown;
+            if (tp && obj.sample_inst && Py_TYPE(obj.sample_inst) == tp && lay.found) {
+                if (PyObject* fv = peek_live_attr_value(obj.sample_inst, lay)) {
+                    if (rt::get_array_type() && Py_TYPE(fv) == rt::get_array_type() &&
+                        *reinterpret_cast<const void* const*>(reinterpret_cast<const char*>(fv) + 40) == rt::get_array_double_descr()) {
+                        attr_tp = rt::get_array_type();
+                        attr_evt = ValType::Float64;
+                    } else if (PyList_CheckExact(fv) && Py_SIZE(fv) > 0) {
+                        bool af = true, ai = true;
+                        Py_ssize_t lim = std::min<Py_ssize_t>(Py_SIZE(fv), 8);
+                        for (Py_ssize_t k = 0; k < lim; ++k) {
+                            PyObject* el = PyList_GET_ITEM(fv, k);
+                            af &= PyFloat_CheckExact(el);
+                            ai &= (PyLong_CheckExact(el) && !PyBool_Check(el));
+                        }
+                        attr_tp = &PyList_Type;
+                        if (af) attr_evt = ValType::Float64;
+                        else if (ai) attr_evt = ValType::Int64;
+                    }
+                }
+            }
             ValType unbox_vt = ValType::Unknown;
-            if (tp) {
+            if (tp && !seen_side_effect && !forbid_new_bails) {
                 AttrHint ah = infer_class_attr_hint(tp, attr_name);
                 if (ah.vt == ValType::Float64 || ah.vt == ValType::Int64) unbox_vt = ah.vt;
-                else if (!seen_side_effect && obj.sample_inst && Py_TYPE(obj.sample_inst) == tp && lay.found) {
+                else if (obj.sample_inst && Py_TYPE(obj.sample_inst) == tp && lay.found) {
                     if (PyObject* fv = peek_live_attr_value(obj.sample_inst, lay); fv && PyFloat_CheckExact(fv))
                         unbox_vt = ValType::Float64;
                 }
@@ -523,43 +1013,105 @@ struct MixedSsaCompiler {
                 int32_t off = ic.valid ? ic.byte_offset : lay.offset;
                 uint16_t fv = mp.ld_i64(py_o, off, cur_line);
                 mp.emit({.op = MachOp::BranchZero, .lhs = fv, .target_label = slow_lbl, .py_line = cur_line});
-                if (unbox_vt == ValType::Unknown) fv = keep_in_nursery(emit_inline_incref(fv));
                 mp.emit({.op = MachOp::MovReg, .dst = loaded, .lhs = fv, .py_line = cur_line});
             } else {
-                uint16_t bsz = tp ? mp.imm_i64(tp->tp_basicsize, cur_line) : mp.ld_i64(otp, 32, cur_line);
-                uint16_t vbase = mp.bin_i64(MachOp::AddI64, py_o, bsz, cur_line);
                 uint16_t valid_b = mp.new_vreg(false);
-                mp.emit({.op = MachOp::LoadU8, .dst = valid_b, .lhs = vbase, .imm32 = 3, .py_line = cur_line});
+                if (tp) {
+                    mp.emit({.op = MachOp::LoadU8, .dst = valid_b, .lhs = py_o, .imm32 = int32_t(tp->tp_basicsize + 3), .py_line = cur_line});
+                } else {
+                    uint16_t bsz = mp.ld_i64(otp, 32, cur_line);
+                    mp.emit({.op = MachOp::LoadU8, .dst = valid_b, .lhs = mp.bin_i64(MachOp::AddI64, py_o, bsz, cur_line), .imm32 = 3, .py_line = cur_line});
+                }
                 mp.emit({.op = MachOp::BranchZero, .lhs = valid_b, .target_label = slow_lbl, .py_line = cur_line});
                 int32_t byte_off = ic.valid ? ic.byte_offset : lay.offset;
                 uint16_t fv = mp.ld_i64(py_o, byte_off, cur_line);
                 mp.emit({.op = MachOp::BranchZero, .lhs = fv, .target_label = slow_lbl, .py_line = cur_line});
-                if (unbox_vt == ValType::Unknown) fv = keep_in_nursery(emit_inline_incref(fv));
                 mp.emit({.op = MachOp::MovReg, .dst = loaded, .lhs = fv, .py_line = cur_line});
             }
             mp.jmp(done_lbl, cur_line);
 
             mp.mark(slow_lbl, cur_line);
-            uint16_t nm_v = const_pyobj(attr_name, "attr");
-            uint16_t gr = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_getattr), "fulmen_rt_getattr", {py_o, nm_v}, cur_line, true);
+            uint16_t fb_addr = mp.slot_addr(pyslot_arr, uint32_t(fb_slot), cur_line);
+            uint16_t gr = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_pic_getattr),
+                                      "fulmen_rt_pic_getattr", {py_o, pic_v, fb_addr}, cur_line, true);
             mp.emit({.op = MachOp::BranchZero, .lhs = gr, .target_label = lbl_callee_exc, .py_line = cur_line});
-            mp.emit({.op = MachOp::MovReg, .dst = loaded, .lhs = keep_in_nursery(gr), .py_line = cur_line});
+            mp.emit({.op = MachOp::MovReg, .dst = loaded, .lhs = gr, .py_line = cur_line});
             mp.mark(done_lbl, cur_line);
 
             if (unbox_vt == ValType::Float64)
                 return BVal::make_f64(emit_unbox_f64(mp, loaded, ok_slot, lbl_bail_type, cur_line, true));
             if (unbox_vt == ValType::Int64)
                 return BVal::make_i64(emit_unbox_i64(mp, loaded, ok_slot, lbl_bail_type, cur_line));
-            return BVal::make_obj(loaded);
+            return BVal::make_obj(loaded, nullptr, attr_tp, attr_evt, nullptr, true);
         }
 
-        uint16_t nm_v = const_pyobj(attr_name, "attr");
-        uint16_t gr = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_getattr), "fulmen_rt_getattr", {py_o, nm_v}, cur_line);
+        // Dynamic 4-Way PIC with inline Slot-0 fast check (`fast_i16_tp` at +8, `fast_i16_ver` at +16, `fast_i16_off` at +20)!
+        uint16_t slow_pic = mp.new_label(), done_pic = mp.new_label(), loaded_p = mp.new_vreg(false);
+        uint16_t otp = mp.ld_i64(py_o, 8, cur_line);
+        uint16_t e0_tp = mp.ld_i64(pic_v, int32_t(offsetof(AttrPicSite, fast_i16_tp)), cur_line);
+        mp.br_cmp(CondCode::Ne, otp, e0_tp, slow_pic, cur_line);
+        uint16_t o_ver = mp.new_vreg(false), e_ver = mp.new_vreg(false);
+        mp.emit({.op = MachOp::LoadU32, .dst = o_ver, .lhs = otp, .imm32 = rt::kTpVersionOff, .py_line = cur_line});
+        mp.emit({.op = MachOp::LoadU32, .dst = e_ver, .lhs = pic_v, .imm32 = int32_t(offsetof(AttrPicSite, fast_i16_ver)), .py_line = cur_line});
+        mp.br_cmp(CondCode::Ne, o_ver, e_ver, slow_pic, cur_line);
+        uint16_t vb16 = mp.new_vreg(false);
+        mp.emit({.op = MachOp::LoadU8, .dst = vb16, .lhs = py_o, .imm32 = 19, .py_line = cur_line});
+        mp.emit({.op = MachOp::BranchZero, .lhs = vb16, .target_label = slow_pic, .py_line = cur_line});
+        uint16_t boff = mp.new_vreg(false);
+        mp.emit({.op = MachOp::LoadS32, .dst = boff, .lhs = pic_v, .imm32 = int32_t(offsetof(AttrPicSite, fast_i16_off)), .py_line = cur_line});
+        uint16_t fv0 = mp.ld_i64(mp.bin_i64(MachOp::AddI64, py_o, boff, cur_line), 0, cur_line);
+        mp.emit({.op = MachOp::BranchZero, .lhs = fv0, .target_label = slow_pic, .py_line = cur_line});
+        mp.emit({.op = MachOp::MovReg, .dst = loaded_p, .lhs = fv0, .py_line = cur_line});
+        mp.jmp(done_pic, cur_line);
+
+        mp.mark(slow_pic, cur_line);
+        uint16_t fb_addr = mp.slot_addr(pyslot_arr, uint32_t(fb_slot), cur_line);
+        uint16_t gr = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_pic_getattr),
+                                  "fulmen_rt_pic_getattr", {py_o, pic_v, fb_addr}, cur_line);
         mp.emit({.op = MachOp::BranchZero, .lhs = gr, .target_label = lbl_callee_exc, .py_line = cur_line});
-        return BVal::make_obj(keep_in_nursery(gr));
+        mp.emit({.op = MachOp::MovReg, .dst = loaded_p, .lhs = gr, .py_line = cur_line});
+        mp.mark(done_pic, cur_line);
+        return BVal::make_obj(loaded_p, nullptr, nullptr, ValType::Unknown, nullptr, true);
     }
 
     void eval_store_attr(const BVal& obj, PyObject* attr_name, const BVal& val, uint8_t raw_op, const _Py_CODEUNIT* cache_ptr) {
+        if (is_root_self(obj) && val.kind == BKind::Scalar && PyUnicode_Check(attr_name)) {
+            if (const char* anm = PyUnicode_AsUTF8(attr_name)) {
+                auto pit = promoted_self_map.find(anm);
+                if (pit != promoted_self_map.end()) {
+                    auto& pf = promoted_self_fields[pit->second];
+                    if (pf.vt == ValType::Float64) {
+                        mp.emit({.op = MachOp::MovF64, .dst = pf.vreg, .lhs = to_f64(val), .py_line = cur_line});
+                        pf.mutated = true; ++unit.fast_ops; return;
+                    }
+                    if ((pf.vt == ValType::Int64 || pf.vt == ValType::Bool) && (val.vt == ValType::Int64 || val.vt == ValType::Bool)) {
+                        mp.emit({.op = MachOp::MovReg, .dst = pf.vreg, .lhs = val.vreg, .py_line = cur_line});
+                        pf.mutated = true; ++unit.fast_ops; return;
+                    }
+                }
+            }
+        }
+        if (obj.kind == BKind::PyObj && obj.proven_schema && obj.exact_tp && val.kind == BKind::Scalar && val.vt == ValType::Float64) {
+            AttrLayout lay = resolve_attr_offset(obj.exact_tp, attr_name);
+            if (lay.found) {
+                seen_side_effect = true;
+                uint16_t slow_p = mp.new_label(), done_p = mp.new_label();
+                uint16_t cur_f = mp.ld_i64(obj.vreg, lay.offset, cur_line);
+                emit_branch_if_refcnt_not_one(cur_f, slow_p);
+                mp.st_f64(cur_f, 16, val.vreg, cur_line);
+                emit_ssa_rec(SsaOp::StoreSlotFloatInplace, ValType::Unknown);
+                ++unit.fast_ops;
+                mp.jmp(done_p, cur_line);
+                mp.mark(slow_p, cur_line);
+                uint16_t fbits = mp.new_vreg(false);
+                mp.emit({.op = MachOp::BitcastF64ToI64, .dst = fbits, .lhs = val.vreg, .py_line = cur_line});
+                uint16_t ok1 = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_slot_store_f64_slow),
+                                           "fulmen_rt_slot_store_f64_slow", {obj.vreg, mp.imm_i64(lay.offset, cur_line), fbits}, cur_line, true);
+                mp.emit({.op = MachOp::BranchZero, .lhs = ok1, .target_label = lbl_callee_exc, .py_line = cur_line});
+                mp.mark(done_p, cur_line);
+                return;
+            }
+        }
         if (obj.kind == BKind::VirtStruct && obj.sroa_id >= 0 && obj.sroa_id < int(sroa_objs.size())) {
             auto& st = sroa_objs[size_t(obj.sroa_id)];
             int fidx = st.schema.index_of(attr_name);
@@ -616,8 +1168,85 @@ struct MixedSsaCompiler {
             return;
         }
 
-        uint16_t bv = box_val(val), nm_v = const_pyobj(attr_name, "attr");
-        uint16_t ok = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_setattr), "fulmen_rt_setattr", {py_o, nm_v, bv}, cur_line);
+        if (exp_ver != 0 && val.kind == BKind::Scalar && (val.vt == ValType::Int64 || val.vt == ValType::Bool) && (ic.valid || lay.found)) {
+            const bool is_slot = ic.valid ? ic.is_slot : lay.is_slot;
+            int32_t off = ic.valid ? ic.byte_offset : lay.offset;
+            uint16_t fallback_i = mp.new_label(), done_i = mp.new_label();
+            uint16_t otp = mp.ld_i64(py_o, 8, cur_line), ver = mp.new_vreg(false);
+            mp.emit({.op = MachOp::LoadU32, .dst = ver, .lhs = otp, .imm32 = rt::kTpVersionOff, .py_line = cur_line});
+            mp.br_cmp_imm(CondCode::Ne, ver, int32_t(exp_ver), fallback_i, cur_line);
+            if (!is_slot) {
+                uint16_t bsz = tp ? mp.imm_i64(tp->tp_basicsize, cur_line) : mp.ld_i64(otp, 32, cur_line);
+                uint16_t vb = mp.new_vreg(false);
+                mp.emit({.op = MachOp::LoadU8, .dst = vb, .lhs = mp.bin_i64(MachOp::AddI64, py_o, bsz, cur_line), .imm32 = 3, .py_line = cur_line});
+                mp.emit({.op = MachOp::BranchZero, .lhs = vb, .target_label = fallback_i, .py_line = cur_line});
+            }
+            uint16_t cur_v = mp.ld_i64(py_o, off, cur_line);
+            mp.emit({.op = MachOp::BranchZero, .lhs = cur_v, .target_label = fallback_i, .py_line = cur_line});
+            uint16_t ok_f = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_slot_store_i64_fast),
+                                        "fulmen_rt_slot_store_i64_fast", {py_o, mp.imm_i64(off, cur_line), val.vreg}, cur_line);
+            mp.emit({.op = MachOp::BranchZero, .lhs = ok_f, .target_label = lbl_callee_exc, .py_line = cur_line});
+            ++unit.fast_ops;
+            mp.jmp(done_i, cur_line);
+            mp.mark(fallback_i, cur_line);
+            AttrPicSite* pic_i = alloc_attr_pic(attr_name, tp);
+            uint16_t pic_iv = mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(pic_i), "attr_pic_st"), cur_line);
+            uint16_t bv_fb = box_val(val);
+            uint16_t ok_fb = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_pic_setattr), "fulmen_rt_pic_setattr", {py_o, pic_iv, bv_fb}, cur_line, true);
+            mp.emit({.op = MachOp::BranchZero, .lhs = ok_fb, .target_label = lbl_callee_exc, .py_line = cur_line});
+            mp.mark(done_i, cur_line);
+            return;
+        }
+        AttrPicSite* pic_s = alloc_attr_pic(attr_name, tp);
+        uint16_t pic_sv = mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(pic_s), "attr_pic_st"), cur_line);
+        ++unit.fast_ops;
+        if (val.kind == BKind::Scalar && val.vt == ValType::Float64) {
+            uint16_t fb = mp.new_vreg(false);
+            mp.emit({.op = MachOp::BitcastF64ToI64, .dst = fb, .lhs = val.vreg, .py_line = cur_line});
+            uint16_t ok = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_pic_setattr_f64),
+                                      "fulmen_rt_pic_setattr_f64", {py_o, pic_sv, fb}, cur_line);
+            mp.emit({.op = MachOp::BranchZero, .lhs = ok, .target_label = lbl_callee_exc, .py_line = cur_line});
+            return;
+        }
+        if (val.kind == BKind::Scalar && val.vt == ValType::Int64) {
+            uint16_t ok = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_pic_setattr_i64),
+                                      "fulmen_rt_pic_setattr_i64", {py_o, pic_sv, val.vreg}, cur_line);
+            mp.emit({.op = MachOp::BranchZero, .lhs = ok, .target_label = lbl_callee_exc, .py_line = cur_line});
+            return;
+        }
+        uint16_t bv = box_val(val);
+        if (exp_ver != 0 && lay.found && lay.can_store) {
+            uint16_t slow_po = mp.new_label(), done_po = mp.new_label();
+            uint16_t otp = mp.ld_i64(py_o, 8, cur_line), ver = mp.new_vreg(false);
+            mp.emit({.op = MachOp::LoadU32, .dst = ver, .lhs = otp, .imm32 = rt::kTpVersionOff, .py_line = cur_line});
+            mp.br_cmp_imm(CondCode::Ne, ver, int32_t(exp_ver), slow_po, cur_line);
+            if (!lay.is_slot) {
+#if !defined(Py_GIL_DISABLED)
+                uint16_t md = mp.ld_i64(py_o, -24, cur_line);
+                mp.emit({.op = MachOp::BranchNonZero, .lhs = md, .target_label = slow_po, .py_line = cur_line});
+                uint16_t vb = mp.new_vreg(false);
+                mp.emit({.op = MachOp::LoadU8, .dst = vb, .lhs = py_o, .imm32 = int32_t(tp ? (tp->tp_basicsize + 3) : 19), .py_line = cur_line});
+                mp.emit({.op = MachOp::BranchZero, .lhs = vb, .target_label = slow_po, .py_line = cur_line});
+#else
+                mp.jmp(slow_po, cur_line);
+#endif
+            }
+            uint16_t old_v = mp.ld_i64(py_o, lay.offset, cur_line);
+            mp.emit({.op = MachOp::BranchZero, .lhs = old_v, .target_label = slow_po, .py_line = cur_line});
+            emit_inline_incref(bv);
+            mp.st_i64(py_o, lay.offset, bv, cur_line);
+            emit_inline_decref(old_v);
+            mp.jmp(done_po, cur_line);
+
+            mp.mark(slow_po, cur_line);
+            uint16_t ok_s = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_pic_setattr),
+                                        "fulmen_rt_pic_setattr", {py_o, pic_sv, bv}, cur_line, true);
+            mp.emit({.op = MachOp::BranchZero, .lhs = ok_s, .target_label = lbl_callee_exc, .py_line = cur_line});
+            mp.mark(done_po, cur_line);
+            return;
+        }
+        uint16_t ok = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_pic_setattr),
+                                  "fulmen_rt_pic_setattr", {py_o, pic_sv, bv}, cur_line);
         mp.emit({.op = MachOp::BranchZero, .lhs = ok, .target_label = lbl_callee_exc, .py_line = cur_line});
     }
 
@@ -655,10 +1284,10 @@ struct MixedSsaCompiler {
     }
 
     bool can_inline_callee(PyFunctionObject* fn, PyCodeObject* co, int depth) const noexcept {
-        if (!fn || !co || depth >= 4 || fn->func_globals != root_fn->func_globals) return false;
+        if (!fn || !co || depth >= 4 || fn == root_fn || !fn->func_globals || !PyDict_CheckExact(fn->func_globals)) return false;
         if (co->co_kwonlyargcount != 0 || co->co_nfreevars > 0 || co->co_ncellvars > 0) return false;
         if (co->co_flags & (CO_VARARGS | CO_VARKEYWORDS | CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR)) return false;
-        if (Py_SIZE(co) > 120 || code_uses_frame_reflection(co)) return false;
+        if (Py_SIZE(co) > 180 || code_uses_frame_reflection(co)) return false;
         return rt::for_each_bytecode(co, [](const rt::DecodedBc& ins) {
             const uint8_t b = ins.base_op;
             return !(b == FOR_ITER || b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT ||
@@ -691,35 +1320,175 @@ struct MixedSsaCompiler {
         if (has_self) full_args.push_back(self_val);
         for (const auto& a : pos_args) full_args.push_back(a);
 
-        // 0. VectorcallMethod (`obj.method(a, b)` without allocating a bound PyMethodObject!)
-        if (fn_val.kind == BKind::MethodTarget && fn_val.known_const && pos_args.size() <= 7) {
+        // 0. Direct Self-Recursion (`CallSelfI64` PC-relative native branch, zero trampoline/MRO!)
+        bool is_direct_self = false;
+        if (!kwnames && depth == 0 && int(full_args.size()) == unit.expected_nargs) {
+            if (fn_val.known_const == reinterpret_cast<PyObject*>(root_fn)) {
+                is_direct_self = true;
+            } else if (fn_val.kind == BKind::MethodTarget && fn_val.known_const && self_val.exact_tp &&
+                       _PyType_Lookup(self_val.exact_tp, fn_val.known_const) == reinterpret_cast<PyObject*>(root_fn)) {
+                is_direct_self = true;
+            }
+        }
+        if (is_direct_self) {
             seen_side_effect = true;
+            std::array<uint16_t, 16> ba{};
+            for (size_t i = 0; i < full_args.size(); ++i) ba[i] = box_val(full_args[i]);
+            uint16_t stg = mp.slot_addr(vc_slot, 0, cur_line);
+            for (size_t i = 0; i < full_args.size(); ++i) mp.st_i64(stg, int32_t(i * 8), ba[i], cur_line);
+            uint16_t ok_rec = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_rec_enter), "fulmen_rt_rec_enter", {}, cur_line);
+            mp.emit({.op = MachOp::BranchZero, .lhs = ok_rec, .target_label = lbl_bail_ovf, .py_line = cur_line});
+            uint16_t r = mp.new_vreg(false);
+            mp.emit({.op = MachOp::CallSelfI64, .num_call_args = 4, .dst = r,
+                     .call_args = {stg, mp.imm_i64(int64_t(full_args.size()), cur_line), v_ctx, v_bail, kInvalidVReg, kInvalidVReg},
+                     .py_line = cur_line});
+            emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_rec_leave), "fulmen_rt_rec_leave", {}, cur_line);
+            uint16_t ok_self = mp.new_label();
+            mp.emit({.op = MachOp::BranchNonZero, .lhs = r, .target_label = ok_self, .py_line = cur_line});
+            uint16_t bc_v = mp.ld_i64(v_bail, 0, cur_line);
+            mp.emit({.op = MachOp::BranchNonZero, .lhs = bc_v, .target_label = lbl_prop_bail, .py_line = cur_line});
+            mp.jmp(lbl_callee_exc, cur_line);
+            mp.mark(ok_self, cur_line);
+            emit_ssa_rec(SsaOp::CallSelfUnboxed, ValType::PyObj);
+            ++unit.fast_ops;
+            return finalize_call_obj(r, discard_result, dest_pyslot);
+        }
+
+        // 0b. MethodTarget: Side-Effect-Safe Guarded Method Inlining + 4-Way Method PIC (`fulmen_rt_pic_vcmethod`)
+        if (fn_val.kind == BKind::MethodTarget && fn_val.known_const && pos_args.size() <= 15) {
             PyObject* mname = fn_val.known_const;
-            // Fast path for `list.append(x)` when receiver is `PyObj`!
             if (!kwnames && pos_args.size() == 1 && self_val.exact_tp == &PyList_Type &&
                 PyUnicode_CompareWithASCIIString(mname, "append") == 0) {
+                seen_side_effect = true;
                 uint16_t lo = box_val(self_val), vo = box_val(pos_args[0]);
                 uint16_t ok = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_list_append),
                                           "fulmen_rt_list_append", {lo, vo}, cur_line);
                 mp.emit({.op = MachOp::BranchZero, .lhs = ok, .target_label = lbl_callee_exc, .py_line = cur_line});
+                ++unit.fast_ops;
                 if (discard_result) return BVal::make_pad();
                 if (dest_pyslot >= 0) { store_pyslot(dest_pyslot, const_pyobj(Py_None, "None")); return BVal::make_pad(); }
                 return BVal::make_obj(const_pyobj(Py_None, "None"), Py_None);
             }
+
+            // Side-effect-safe guarded PEP 659 method inlining (branches to 4-way PIC on version mismatch, NEVER bails!)
+            if (!kwnames && fn_val.meth_fn && fn_val.meth_tp_ver != 0 &&
+                can_inline_callee(fn_val.meth_fn, reinterpret_cast<PyCodeObject*>(fn_val.meth_fn->func_code), depth + 1)) {
+                auto* mfn = fn_val.meth_fn;
+                auto* mco = reinterpret_cast<PyCodeObject*>(mfn->func_code);
+                // Discover defining heap type if available in globals for slot offsets inside the guarded block
+                PyTypeObject* guard_cls = self_val.exact_tp;
+                if (!guard_cls && mfn->func_globals && PyDict_CheckExact(mfn->func_globals)) {
+                    Py_ssize_t gpos = 0; PyObject *gk = nullptr, *gv = nullptr;
+                    while (PyDict_Next(mfn->func_globals, &gpos, &gk, &gv)) {
+                        if (PyType_Check(gv) && reinterpret_cast<PyTypeObject*>(gv)->tp_version_tag == fn_val.meth_tp_ver) {
+                            guard_cls = reinterpret_cast<PyTypeObject*>(gv);
+                            break;
+                        }
+                    }
+                }
+                Checkpoint ck = save_ckpt();
+                bool prev_forbid = forbid_new_bails, prev_emit = emitted_forbidden_bail, prev_rs = retry_without_sroa;
+                forbid_new_bails = true;
+                emitted_forbidden_bail = false;
+                uint16_t self_o = box_val(self_val);
+                uint16_t slow_m = mp.new_label(), done_m = mp.new_label();
+                uint16_t otp = mp.ld_i64(self_o, 8, cur_line), ver = mp.new_vreg(false);
+                mp.emit({.op = MachOp::LoadU32, .dst = ver, .lhs = otp, .imm32 = rt::kTpVersionOff, .py_line = cur_line});
+                mp.br_cmp_imm(CondCode::Ne, ver, int32_t(fn_val.meth_tp_ver), slow_m, cur_line);
+
+                BVal guarded_self = BVal::make_obj(self_o, nullptr, guard_cls, self_val.elem_vt, nullptr, true);
+                std::vector<BVal> iargs;
+                iargs.reserve(pos_args.size() + 1);
+                iargs.push_back(guarded_self);
+                for (const auto& pa : pos_args) iargs.push_back(pa);
+                BVal inl_ret;
+                if (resolve_inline_args(mfn, mco, iargs) &&
+                    compile_frame(mfn, mco, iargs, {}, mut_attrs, depth + 1, inl_ret) &&
+                    !emitted_forbidden_bail && !retry_without_sroa &&
+                    (discard_result || inl_ret.kind == BKind::Scalar || inl_ret.kind == BKind::PyObj)) {
+                    forbid_new_bails = prev_forbid;
+                    emitted_forbidden_bail = prev_emit;
+                    if (mfn->func_globals != root_fn->func_globals) unit.watched_dicts.push_back(mfn->func_globals);
+                    unit.intrinsics.push_back({cur_line, "inline_py_func", PyUnicode_AsUTF8(mco->co_qualname) ? PyUnicode_AsUTF8(mco->co_qualname) : "meth"});
+                    ++unit.fast_ops;
+
+                    MethPicSite* mpic = alloc_meth_pic(mname, guard_cls, mfn, fn_val.meth_tp_ver);
+                    const uint32_t mpic_cp = mp.add_const_u64(reinterpret_cast<uint64_t>(mpic), "meth_pic");
+                    if (discard_result) {
+                        mp.jmp(done_m, cur_line);
+                        mp.mark(slow_m, cur_line);
+                        seen_side_effect = true;
+                        uint16_t mpic_v = mp.ld_cp(mpic_cp, cur_line);
+                        std::array<uint16_t, 16> ba{}; ba[0] = self_o;
+                        for (size_t i = 0; i < pos_args.size(); ++i) ba[i + 1] = box_val(pos_args[i]);
+                        uint16_t stg = mp.slot_addr(vc_slot, 0, cur_line);
+                        for (size_t i = 0; i <= pos_args.size(); ++i) mp.st_i64(stg, int32_t(i * 8), ba[i], cur_line);
+                        uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_pic_vcmethod),
+                                                 "fulmen_rt_pic_vcmethod", {mpic_v, stg, mp.imm_i64(int64_t(1 + pos_args.size()), cur_line), mp.imm_i64(0, cur_line)}, cur_line, true);
+                        mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
+                        emit_inline_decref(r);
+                        mp.mark(done_m, cur_line);
+                        return BVal::make_pad();
+                    }
+                    if (inl_ret.kind == BKind::Scalar && inl_ret.vt == ValType::Bool) {
+                        uint16_t out_v = mp.new_vreg(false);
+                        mp.emit({.op = MachOp::MovReg, .dst = out_v, .lhs = inl_ret.vreg, .py_line = cur_line});
+                        mp.jmp(done_m, cur_line);
+                        mp.mark(slow_m, cur_line);
+                        seen_side_effect = true;
+                        uint16_t mpic_v = mp.ld_cp(mpic_cp, cur_line);
+                        std::array<uint16_t, 16> ba{}; ba[0] = self_o;
+                        for (size_t i = 0; i < pos_args.size(); ++i) ba[i + 1] = box_val(pos_args[i]);
+                        uint16_t stg = mp.slot_addr(vc_slot, 0, cur_line);
+                        for (size_t i = 0; i <= pos_args.size(); ++i) mp.st_i64(stg, int32_t(i * 8), ba[i], cur_line);
+                        uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_pic_vcmethod),
+                                                 "fulmen_rt_pic_vcmethod", {mpic_v, stg, mp.imm_i64(int64_t(1 + pos_args.size()), cur_line), mp.imm_i64(0, cur_line)}, cur_line, true);
+                        mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
+                        mp.emit({.op = MachOp::MovReg, .dst = out_v, .lhs = to_truthy_i64(BVal::make_obj(keep_in_nursery(r))), .py_line = cur_line});
+                        mp.mark(done_m, cur_line);
+                        return BVal::make_bool(out_v);
+                    }
+                    uint16_t out_o = mp.new_vreg(false);
+                    mp.emit({.op = MachOp::MovReg, .dst = out_o, .lhs = box_val(inl_ret), .py_line = cur_line});
+                    mp.jmp(done_m, cur_line);
+                    mp.mark(slow_m, cur_line);
+                    seen_side_effect = true;
+                    uint16_t mpic_v = mp.ld_cp(mpic_cp, cur_line);
+                    std::array<uint16_t, 16> ba{}; ba[0] = self_o;
+                    for (size_t i = 0; i < pos_args.size(); ++i) ba[i + 1] = box_val(pos_args[i]);
+                    uint16_t stg = mp.slot_addr(vc_slot, 0, cur_line);
+                    for (size_t i = 0; i <= pos_args.size(); ++i) mp.st_i64(stg, int32_t(i * 8), ba[i], cur_line);
+                    uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_pic_vcmethod),
+                                             "fulmen_rt_pic_vcmethod", {mpic_v, stg, mp.imm_i64(int64_t(1 + pos_args.size()), cur_line), mp.imm_i64(0, cur_line)}, cur_line, true);
+                    mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
+                    mp.emit({.op = MachOp::MovReg, .dst = out_o, .lhs = keep_in_nursery(r), .py_line = cur_line});
+                    mp.mark(done_m, cur_line);
+                    if (dest_pyslot >= 0) { store_pyslot(dest_pyslot, out_o); return BVal::make_pad(); }
+                    return BVal::make_obj(out_o, nullptr, nullptr, ValType::Unknown, nullptr, true);
+                }
+                forbid_new_bails = prev_forbid;
+                emitted_forbidden_bail = prev_emit;
+                retry_without_sroa = prev_rs;
+                restore_ckpt(ck);
+            }
+
+            seen_side_effect = true;
             uint16_t self_o = box_val(self_val);
-            std::array<uint16_t, 8> ba{};
+            std::array<uint16_t, 16> ba{};
             ba[0] = self_o;
             for (size_t i = 0; i < pos_args.size(); ++i) ba[i + 1] = box_val(pos_args[i]);
             uint16_t stg = mp.slot_addr(vc_slot, 0, cur_line);
             for (size_t i = 0; i <= pos_args.size(); ++i) mp.st_i64(stg, int32_t(i * 8), ba[i], cur_line);
             int64_t tot = int64_t(1 + pos_args.size()) - (kwnames ? PyTuple_GET_SIZE(kwnames) : 0);
             uint16_t kw_o = kwnames ? const_pyobj(kwnames, "kwnames") : mp.imm_i64(0, cur_line);
-            uint16_t nm_o = const_pyobj(mname, "meth_name");
-            uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_vcmethod),
-                                     "fulmen_rt_vcmethod", {nm_o, stg, mp.imm_i64(tot, cur_line), kw_o}, cur_line);
+            MethPicSite* mpic = alloc_meth_pic(mname, self_val.exact_tp, fn_val.meth_fn, fn_val.meth_tp_ver);
+            uint16_t mpic_v = mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(mpic), "meth_pic"), cur_line);
+            ++unit.fast_ops;
+            uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_pic_vcmethod),
+                                     "fulmen_rt_pic_vcmethod", {mpic_v, stg, mp.imm_i64(tot, cur_line), kw_o}, cur_line);
             mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
             emit_ssa_rec(SsaOp::CallVectorcall, ValType::PyObj);
-            return finalize_call_obj(r, discard_result, dest_pyslot);
+            return finalize_call_obj(r, discard_result, dest_pyslot, nullptr);
         }
 
         PyObject* kc = fn_val.known_const;
@@ -799,6 +1568,10 @@ struct MixedSsaCompiler {
                     return BVal::make_i64(d);
                 }
                 if (full_args.size() == 1 && !std::strcmp(nm, "len")) {
+                    if (full_args[0].kind == BKind::TensorView && full_args[0].tensor_id >= 0) {
+                        ++unit.fast_ops;
+                        return BVal::make_i64(tensors[size_t(full_args[0].tensor_id)].v_dims[size_t(full_args[0].axis_idx)]);
+                    }
                     if (full_args[0].kind == BKind::VirtTuple)
                         return BVal::make_i64(mp.imm_i64(full_args[0].agg_n, cur_line), true, full_args[0].agg_n);
                     if (full_args[0].kind == BKind::PyObj &&
@@ -806,6 +1579,20 @@ struct MixedSsaCompiler {
                          full_args[0].exact_tp == &PyBytes_Type || full_args[0].exact_tp == &PyByteArray_Type)) {
                         return BVal::make_i64(mp.ld_i64(full_args[0].vreg, 16, cur_line));
                     }
+                }
+                if (full_args.size() == 2 && !std::strcmp(nm, "isinstance")) {
+                    if (full_args[0].kind == BKind::VirtStruct && full_args[0].exact_tp &&
+                        full_args[1].known_const && PyType_Check(full_args[1].known_const)) {
+                        int is_sub = PyType_IsSubtype(full_args[0].exact_tp, reinterpret_cast<PyTypeObject*>(full_args[1].known_const));
+                        ++unit.fast_ops;
+                        return BVal::make_bool(mp.imm_i64(is_sub ? 1 : 0, cur_line), true, is_sub ? 1 : 0);
+                    }
+                    uint16_t io = box_val(full_args[0]), co_v = box_val(full_args[1]);
+                    uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_isinstance),
+                                             "fulmen_rt_isinstance", {io, co_v}, cur_line);
+                    mp.br_cmp_imm(CondCode::Lt, r, 0, lbl_callee_exc, cur_line);
+                    ++unit.fast_ops;
+                    return BVal::make_bool(r);
                 }
                 if (full_args.size() == 2 && (!std::strcmp(nm, "min") || !std::strcmp(nm, "max")) &&
                     full_args[0].kind == BKind::Scalar && full_args[1].kind == BKind::Scalar) {
@@ -860,7 +1647,48 @@ struct MixedSsaCompiler {
                 }
             }
 
-            // 4. Speculative Pure-Python Function / Bound-Method Inlining (up to depth 4)
+            // 3b. Fast Escaping Heap Instance Allocation + Inlined `__init__` (`FastAllocAndInit`)
+            if (PyType_Check(kc)) {
+                auto* tp = reinterpret_cast<PyTypeObject*>(kc);
+                if ((tp->tp_flags & Py_TPFLAGS_HEAPTYPE) && tp->tp_itemsize == 0 &&
+                    tp->tp_new == PyBaseObject_Type.tp_new && tp->tp_finalize == nullptr) {
+                    PyObject* init_fn_o = _PyType_Lookup(tp, PyUnicode_InternFromString("__init__"));
+                    if (init_fn_o && PyFunction_Check(init_fn_o)) {
+                        auto* ifn = reinterpret_cast<PyFunctionObject*>(init_fn_o);
+                        auto* ico = reinterpret_cast<PyCodeObject*>(ifn->func_code);
+                        if (can_inline_callee(ifn, ico, depth + 1)) {
+                            Checkpoint ck = save_ckpt();
+                            bool prev_rs = retry_without_sroa;
+                            uint16_t tp_v = const_pyobj(reinterpret_cast<PyObject*>(tp), tp->tp_name);
+                            uint16_t raw_inst = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_alloc_heap_obj),
+                                                            "fulmen_rt_alloc_heap_obj", {tp_v}, cur_line);
+                            mp.emit({.op = MachOp::BranchZero, .lhs = raw_inst, .target_label = lbl_callee_exc, .py_line = cur_line});
+                            uint16_t held_inst = keep_in_nursery(raw_inst);
+                            BVal inst_bv = BVal::make_obj(held_inst, nullptr, tp, ValType::Unknown, nullptr, false);
+                            std::vector<BVal> iargs;
+                            iargs.reserve(full_args.size() + 1);
+                            iargs.push_back(inst_bv);
+                            for (const auto& a : full_args) iargs.push_back(a);
+                            BVal dummy_ret;
+                            if (resolve_inline_args(ifn, ico, iargs) &&
+                                compile_frame(ifn, ico, iargs, {}, mut_attrs, depth + 1, dummy_ret) &&
+                                !retry_without_sroa) {
+                                seen_side_effect = true;
+                                if (ifn->func_globals != root_fn->func_globals) unit.watched_dicts.push_back(ifn->func_globals);
+                                unit.intrinsics.push_back({cur_line, "fast_alloc_init", tp->tp_name});
+                                ++unit.fast_ops;
+                                if (discard_result) return BVal::make_pad();
+                                if (dest_pyslot >= 0) { store_pyslot(dest_pyslot, held_inst); return BVal::make_pad(); }
+                                return inst_bv;
+                            }
+                            retry_without_sroa = prev_rs;
+                            restore_ckpt(ck);
+                        }
+                    }
+                }
+            }
+
+            // 4. Speculative Pure-Python Function / Bound-Method Inlining (up to depth 4, cross-module supported!)
             if (PyFunction_Check(kc)) {
                 auto* cfn = reinterpret_cast<PyFunctionObject*>(kc);
                 auto* cco = reinterpret_cast<PyCodeObject*>(cfn->func_code);
@@ -871,7 +1699,9 @@ struct MixedSsaCompiler {
                     if (resolve_inline_args(cfn, cco, iargs) &&
                         compile_frame(cfn, cco, iargs, {}, mut_attrs, depth + 1, inl_ret) &&
                         !retry_without_sroa) {
+                        if (cfn->func_globals != root_fn->func_globals) unit.watched_dicts.push_back(cfn->func_globals);
                         unit.intrinsics.push_back({cur_line, "inline_py_func", PyUnicode_AsUTF8(cco->co_qualname) ? PyUnicode_AsUTF8(cco->co_qualname) : "fn"});
+                        ++unit.fast_ops;
                         if (discard_result) return BVal::make_pad();
                         if (dest_pyslot >= 0) { store_pyslot(dest_pyslot, box_val(inl_ret)); return BVal::make_pad(); }
                         return inl_ret;
@@ -893,6 +1723,7 @@ struct MixedSsaCompiler {
                                              cf->m_ml->ml_name, {ms, mp.imm_i64(0, cur_line)}, cur_line);
                     mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
                     emit_ssa_rec(SsaOp::CallCFunctionNoArgs, ValType::PyObj);
+                    ++unit.fast_ops;
                     unit.intrinsics.push_back({cur_line, "c_wheel_meth_noargs", cf->m_ml->ml_name});
                     return finalize_call_obj(r, discard_result, dest_pyslot);
                 }
@@ -905,14 +1736,15 @@ struct MixedSsaCompiler {
                                              cf->m_ml->ml_name, {ms, a0}, cur_line);
                     mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
                     emit_ssa_rec(SsaOp::CallCFunctionO, ValType::PyObj);
+                    ++unit.fast_ops;
                     unit.intrinsics.push_back({cur_line, "c_wheel_meth_o", cf->m_ml->ml_name});
                     return finalize_call_obj(r, discard_result, dest_pyslot);
                 }
-                if ((flags == METH_FASTCALL || flags == (METH_FASTCALL | METH_KEYWORDS)) && full_args.size() <= 8) {
+                if ((flags == METH_FASTCALL || flags == (METH_FASTCALL | METH_KEYWORDS)) && full_args.size() <= 16) {
                     seen_side_effect = true;
                     keep_py_ref(kc);
                     uint16_t ms = cf->m_self ? const_pyobj(cf->m_self, "m_self") : mp.imm_i64(0, cur_line);
-                    std::array<uint16_t, 8> ba{};
+                    std::array<uint16_t, 16> ba{};
                     for (size_t i = 0; i < full_args.size(); ++i) ba[i] = box_val(full_args[i]);
                     uint16_t stg = mp.slot_addr(vc_slot, 0, cur_line);
                     for (size_t i = 0; i < full_args.size(); ++i) mp.st_i64(stg, int32_t(i * 8), ba[i], cur_line);
@@ -924,16 +1756,17 @@ struct MixedSsaCompiler {
                                       cf->m_ml->ml_name, {ms, stg, n_v, mp.imm_i64(0, cur_line)}, cur_line);
                     mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
                     emit_ssa_rec(SsaOp::CallVectorcall, ValType::PyObj);
+                    ++unit.fast_ops;
                     unit.intrinsics.push_back({cur_line, "c_wheel_meth_fastcall", cf->m_ml->ml_name});
                     return finalize_call_obj(r, discard_result, dest_pyslot);
                 }
             }
 
             vectorcallfunc vcf = PyVectorcall_Function(kc);
-            if (vcf && !PyFunction_Check(kc) && full_args.size() <= 8) {
+            if (vcf && !PyFunction_Check(kc) && full_args.size() <= 16) {
                 seen_side_effect = true;
                 uint16_t fn_o = const_pyobj(kc, "wheel_vc_callable");
-                std::array<uint16_t, 8> ba{};
+                std::array<uint16_t, 16> ba{};
                 for (size_t i = 0; i < full_args.size(); ++i) ba[i] = box_val(full_args[i]);
                 uint16_t stg = mp.slot_addr(vc_slot, 0, cur_line);
                 for (size_t i = 0; i < full_args.size(); ++i) mp.st_i64(stg, int32_t(i * 8), ba[i], cur_line);
@@ -941,21 +1774,34 @@ struct MixedSsaCompiler {
                                          "wheel_vectorcall", {fn_o, stg, mp.imm_i64(int64_t(full_args.size()), cur_line), mp.imm_i64(0, cur_line)}, cur_line);
                 mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
                 emit_ssa_rec(SsaOp::CallVectorcall, ValType::PyObj);
+                ++unit.fast_ops;
                 unit.intrinsics.push_back({cur_line, "c_wheel_vectorcall", Py_TYPE(kc)->tp_name});
-                return finalize_call_obj(r, discard_result, dest_pyslot);
+                PyTypeObject* rtp = nullptr;
+                ValType revt = ValType::Unknown;
+                if (kc == reinterpret_cast<PyObject*>(&PyRange_Type)) rtp = &PyRange_Type;
+                else if (kc == reinterpret_cast<PyObject*>(&PyList_Type)) {
+                    rtp = &PyList_Type;
+                    if (full_args.size() == 1 && full_args[0].exact_tp == &PyRange_Type) revt = ValType::Int64;
+                } else if (PyType_Check(kc) && (reinterpret_cast<PyTypeObject*>(kc)->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
+                    rtp = reinterpret_cast<PyTypeObject*>(kc);
+                }
+                BVal res_v = finalize_call_obj(r, discard_result, dest_pyslot, rtp);
+                res_v.elem_vt = revt;
+                return res_v;
             }
         }
 
         // 6. Universal Vectorcall Fallback (supports up to 8 args + keyword names!)
-        if (full_args.size() <= 8) {
+        if (full_args.size() <= 16) {
             seen_side_effect = true;
             uint16_t fn_o = box_val(fn_val);
-            std::array<uint16_t, 8> ba{};
+            std::array<uint16_t, 16> ba{};
             for (size_t i = 0; i < full_args.size(); ++i) ba[i] = box_val(full_args[i]);
             uint16_t stg = mp.slot_addr(vc_slot, 0, cur_line);
             for (size_t i = 0; i < full_args.size(); ++i) mp.st_i64(stg, int32_t(i * 8), ba[i], cur_line);
             int64_t pos_cnt = int64_t(full_args.size()) - (kwnames ? PyTuple_GET_SIZE(kwnames) : 0);
             uint16_t kw_o = kwnames ? const_pyobj(kwnames, "kwnames") : mp.imm_i64(0, cur_line);
+            ++unit.generic_fallback_ops;
             uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_vectorcall),
                                      "fulmen_rt_vectorcall", {fn_o, stg, mp.imm_i64(pos_cnt, cur_line), kw_o}, cur_line);
             mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
@@ -969,7 +1815,7 @@ struct MixedSsaCompiler {
     uint16_t v_ret_obj = kInvalidVReg;
 
     struct Checkpoint {
-        size_t insts_n, cp_n, ssa_n, dump_n, intr_n, miss_n, refs_n, sroa_n;
+        size_t insts_n, cp_n, ssa_n, dump_n, intr_n, miss_n, refs_n, sroa_n, apic_n, mpic_n, wd_n;
         uint16_t nv, nl;
         int nps;
         bool un, se;
@@ -977,6 +1823,7 @@ struct MixedSsaCompiler {
     Checkpoint save_ckpt() const {
         return {mp.insts.size(), mp.const_pool.size(), unit.ssa_insts.size(), unit.ssa_dump.size(),
                 unit.intrinsics.size(), unit.missed_opts.size(), unit.owned_py_refs.size(), sroa_objs.size(),
+                unit.attr_pics.size(), unit.meth_pics.size(), unit.watched_dicts.size(),
                 mp.num_vregs, mp.num_labels, num_pyslots, used_py_nursery, seen_side_effect};
     }
     void restore_ckpt(const Checkpoint& c) {
@@ -986,9 +1833,13 @@ struct MixedSsaCompiler {
         mp.vreg_is_float.resize(c.nv);
         mp.num_labels = c.nl;
         num_pyslots = c.nps;
+        mp.truncate_slot_array(pyslot_arr, uint32_t(c.nps));
         used_py_nursery = c.un;
         seen_side_effect = c.se;
         sroa_objs.resize(c.sroa_n);
+        unit.attr_pics.resize(c.apic_n);
+        unit.meth_pics.resize(c.mpic_n);
+        unit.watched_dicts.resize(c.wd_n);
         unit.ssa_insts.resize(c.ssa_n);
         unit.ssa_dump.resize(c.dump_n);
         unit.intrinsics.resize(c.intr_n);
@@ -997,8 +1848,14 @@ struct MixedSsaCompiler {
     }
 
     void store_to_home(const LocalHome& h, const BVal& v) {
-        if (h.kind == HomeKind::BorrowedObj) return; // Immutable borrowed parameter pinned by caller
-        if (h.kind == HomeKind::Int64) mp.emit({.op = MachOp::MovReg, .dst = h.vreg, .lhs = to_i64(v), .py_line = cur_line});
+        if (h.kind == HomeKind::BorrowedObj) {
+            uint16_t pv = box_val(v);
+            if (pv != h.vreg) mp.emit({.op = MachOp::MovReg, .dst = h.vreg, .lhs = pv, .py_line = cur_line});
+            return;
+        }
+        if (h.kind == HomeKind::TensorView) {
+            mp.emit({.op = MachOp::MovReg, .dst = h.vreg, .lhs = v.vreg, .py_line = cur_line});
+        } else if (h.kind == HomeKind::Int64) mp.emit({.op = MachOp::MovReg, .dst = h.vreg, .lhs = to_i64(v), .py_line = cur_line});
         else if (h.kind == HomeKind::Float64) mp.emit({.op = MachOp::MovF64, .dst = h.vreg, .lhs = to_f64(v), .py_line = cur_line});
         else if (h.kind == HomeKind::Bool) mp.emit({.op = MachOp::MovReg, .dst = h.vreg, .lhs = to_truthy_i64(v), .py_line = cur_line});
         else if (h.kind == HomeKind::PySlot) store_pyslot(h.pyslot, box_val(v));
@@ -1008,8 +1865,533 @@ struct MixedSsaCompiler {
         if (h.kind == HomeKind::Int64) return BVal::make_i64(h.vreg);
         if (h.kind == HomeKind::Float64) return BVal::make_f64(h.vreg);
         if (h.kind == HomeKind::Bool) return BVal::make_bool(h.vreg);
-        if (h.kind == HomeKind::BorrowedObj) return BVal::make_obj(h.vreg, h.known_const, h.exact_tp, h.elem_vt, h.sample_inst);
-        return BVal::make_obj(load_pyslot(h.pyslot), nullptr, h.exact_tp, h.elem_vt, h.sample_inst);
+        if (h.kind == HomeKind::TensorView) return BVal::make_tensor_view(h.vreg, h.tensor_id, h.rank_rem, h.axis_idx, h.elem_vt);
+        if (h.kind == HomeKind::BorrowedObj) {
+            BVal b = BVal::make_obj(h.vreg, h.known_const, h.exact_tp, h.elem_vt, h.sample_inst, true);
+            b.proven_schema = h.proven_schema;
+            return b;
+        }
+        BVal b = BVal::make_obj(load_pyslot(h.pyslot), nullptr, h.exact_tp, h.elem_vt, h.sample_inst, true);
+        b.proven_schema = h.proven_schema;
+        return b;
+    }
+
+
+    bool try_emit_spliced_vec_loop(
+        size_t for_idx, const BVal& it, const std::vector<rt::DecodedBc>& dec_code,
+        const BytecodeCfg& cfg, std::vector<BVal>& cur_locals,
+        const std::vector<LocalHome>& homes, PyCodeObject* co, PyFunctionObject* fn) {
+        if (it.kind != BKind::RangeIter || !it.pos_step || !it.has_ci || it.ci != 1) return false;
+        const Py_ssize_t hdr_pc = dec_code[for_idx].pc;
+        // Find matching single straight-line JUMP_BACKWARD to hdr_pc
+        size_t back_idx = 0;
+        for (size_t k = for_idx + 1; k < dec_code.size(); ++k) {
+            const uint8_t b = dec_code[k].base_op;
+            if ((b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT) && (dec_code[k].npc - dec_code[k].arg) == hdr_pc) {
+                back_idx = k;
+                break;
+            }
+            if (b == FOR_ITER || b == JUMP_FORWARD || b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT ||
+                b == POP_JUMP_IF_FALSE || b == POP_JUMP_IF_TRUE || b == POP_JUMP_IF_NONE || b == POP_JUMP_IF_NOT_NONE ||
+                b == RETURN_VALUE || b == RAISE_VARARGS)
+                return false;
+            if (k > for_idx + 1 && cfg.join_pcs.count(dec_code[k].pc)) return false;
+        }
+        if (back_idx <= for_idx + 2) return false;
+        if (dec_code[for_idx + 1].base_op != STORE_FAST) return false;
+        const int iv_slot = dec_code[for_idx + 1].arg;
+
+        // Collect locals written inside the loop body
+        std::unordered_set<int> written_locals;
+        for (size_t k = for_idx + 2; k < back_idx; ++k) {
+            uint8_t b = dec_code[k].base_op; int a = dec_code[k].arg;
+            if (b == STORE_FAST) written_locals.insert(a);
+            else if (b == STORE_FAST_LOAD_FAST) written_locals.insert((a >> 4) & 0xF);
+            else if (b == STORE_FAST_STORE_FAST) return false;
+        }
+        if (written_locals.count(iv_slot) || written_locals.size() > 1) return false;
+        const int red_slot = written_locals.empty() ? -1 : *written_locals.begin();
+        if (red_slot >= 0 && (homes[size_t(red_slot)].kind != HomeKind::Float64 || cur_locals[size_t(red_slot)].kind != BKind::Scalar))
+            return false;
+
+        VecDagBuilder dag;
+        struct StoreOp { int row_node; int base_inv_node; int32_t shift; int val_node; };
+        std::vector<StoreOp> stores;
+        int red_val_node = -1;
+        bool red_is_sub = false;
+        int red_acc_leaf = -1;
+
+        auto read_slot_node = [&](int s) -> int {
+            if (s == iv_slot) {
+                VecDagBuilder::Node n{}; n.kind = VecDagBuilder::Kind::IvOffset; n.shift = 0;
+                return dag.add_node(n);
+            }
+            if (s == red_slot) {
+                if (red_acc_leaf < 0) {
+                    VecDagBuilder::Node n{}; n.kind = VecDagBuilder::Kind::InvF64; n.inv_vreg = homes[size_t(s)].vreg;
+                    red_acc_leaf = dag.add_node(n);
+                }
+                return red_acc_leaf;
+            }
+            if (s < 0 || s >= int(cur_locals.size())) return -1;
+            const BVal& lv = cur_locals[size_t(s)];
+            if (lv.kind == BKind::Scalar && (lv.vt == ValType::Float64 || lv.vt == ValType::Int64 || lv.vt == ValType::Bool)) {
+                VecDagBuilder::Node n{};
+                n.kind = (lv.vt == ValType::Float64) ? VecDagBuilder::Kind::InvF64 : VecDagBuilder::Kind::InvInt;
+                n.inv_vreg = lv.vreg;
+                if (lv.has_cf) { n.has_const = true; n.const_f = lv.cf; }
+                if (lv.has_ci) { n.has_const = true; n.const_i = lv.ci; }
+                return dag.add_node(n);
+            }
+            if (lv.kind == BKind::TensorView && lv.tensor_id >= 0) {
+                VecDagBuilder::Node n{};
+                n.kind = VecDagBuilder::Kind::RowView;
+                n.tensor_id = lv.tensor_id; n.rank_rem = lv.rank_rem; n.axis_idx = lv.axis_idx;
+                n.inv_vreg = lv.vreg; n.row_key = s + 1000;
+                return dag.add_node(n);
+            }
+            return -1;
+        };
+
+        enum class FnTag : uint8_t { None = 0, Abs, Sqrt, Min, Max, Flt };
+        struct SymItem { int node = -1; FnTag fn = FnTag::None; bool is_null = false, is_self = false; };
+        std::vector<SymItem> stk;
+        auto pop_s = [&]() -> SymItem { SymItem x = stk.back(); stk.pop_back(); return x; };
+
+        for (size_t k = for_idx + 2; k < back_idx; ++k) {
+            const uint8_t b = dec_code[k].base_op;
+            const int a = dec_code[k].arg;
+            switch (b) {
+                case NOP: case NOT_TAKEN: break;
+                case PUSH_NULL: stk.push_back({-1, FnTag::None, true, false}); break;
+                case COPY: if (a <= 0 || int(stk.size()) < a) return false; stk.push_back(stk[stk.size() - size_t(a)]); break;
+                case SWAP: if (a < 2 || int(stk.size()) < a) return false; std::swap(stk.back(), stk[stk.size() - size_t(a)]); break;
+                case LOAD_SMALL_INT: {
+                    VecDagBuilder::Node n{}; n.kind = VecDagBuilder::Kind::InvInt; n.has_const = true; n.const_i = a;
+                    stk.push_back({dag.add_node(n)}); break;
+                }
+                case LOAD_CONST: {
+                    PyObject* c = PyTuple_GET_ITEM(co->co_consts, a);
+                    VecDagBuilder::Node n{};
+                    if (PyFloat_CheckExact(c)) { n.kind = VecDagBuilder::Kind::InvF64; n.has_const = true; n.const_f = PyFloat_AS_DOUBLE(c); }
+                    else if (PyLong_CheckExact(c) && !PyBool_Check(c)) {
+                        int ov = 0; long long iv = PyLong_AsLongLongAndOverflow(c, &ov); if (ov) return false;
+                        n.kind = VecDagBuilder::Kind::InvInt; n.has_const = true; n.const_i = iv;
+                    } else return false;
+                    stk.push_back({dag.add_node(n)}); break;
+                }
+                case LOAD_FAST: case LOAD_FAST_BORROW: {
+                    if (a == 0 && !hoisted_self_attrs.empty()) { stk.push_back({-1, FnTag::None, false, true}); break; }
+                    int nd = read_slot_node(a); if (nd < 0) return false;
+                    stk.push_back({nd}); break;
+                }
+                case LOAD_FAST_LOAD_FAST: case LOAD_FAST_BORROW_LOAD_FAST_BORROW: {
+                    int s0 = (a >> 4) & 0xF, s1 = a & 0xF;
+                    if (s0 == 0 && !hoisted_self_attrs.empty()) stk.push_back({-1, FnTag::None, false, true});
+                    else { int n0 = read_slot_node(s0); if (n0 < 0) return false; stk.push_back({n0}); }
+                    if (s1 == 0 && !hoisted_self_attrs.empty()) stk.push_back({-1, FnTag::None, false, true});
+                    else { int n1 = read_slot_node(s1); if (n1 < 0) return false; stk.push_back({n1}); }
+                    break;
+                }
+                case STORE_FAST: {
+                    if (stk.empty() || a != red_slot || red_val_node >= 0) return false;
+                    SymItem sv = pop_s(); if (sv.node < 0) return false;
+                    const auto& rn = dag.nodes[size_t(sv.node)];
+                    if (rn.kind == VecDagBuilder::Kind::VecAdd && rn.lhs == red_acc_leaf) { red_val_node = rn.rhs; red_is_sub = false; }
+                    else if (rn.kind == VecDagBuilder::Kind::VecAdd && rn.rhs == red_acc_leaf) { red_val_node = rn.lhs; red_is_sub = false; }
+                    else if (rn.kind == VecDagBuilder::Kind::VecSub && rn.lhs == red_acc_leaf) { red_val_node = rn.rhs; red_is_sub = true; }
+                    else if (rn.kind == VecDagBuilder::Kind::VecFma && rn.acc == red_acc_leaf) {
+                        VecDagBuilder::Node mn{}; mn.kind = VecDagBuilder::Kind::VecMul; mn.lhs = rn.lhs; mn.rhs = rn.rhs;
+                        red_val_node = dag.add_node(mn); red_is_sub = false;
+                    } else if (rn.kind == VecDagBuilder::Kind::VecFnma && rn.acc == red_acc_leaf) {
+                        VecDagBuilder::Node mn{}; mn.kind = VecDagBuilder::Kind::VecMul; mn.lhs = rn.lhs; mn.rhs = rn.rhs;
+                        red_val_node = dag.add_node(mn); red_is_sub = true;
+                    } else return false;
+                    break;
+                }
+                case LOAD_ATTR: {
+                    if (stk.empty() || (a & 1)) return false;
+                    SymItem base = pop_s();
+                    if (!base.is_self) return false;
+                    const char* anm = PyUnicode_AsUTF8(PyTuple_GET_ITEM(co->co_names, a >> 1));
+                    if (!anm) return false;
+                    auto hit = hoisted_self_attrs.find(anm);
+                    if (hit == hoisted_self_attrs.end()) return false;
+                    const BVal& hv = hit->second;
+                    VecDagBuilder::Node n{};
+                    if (hv.kind == BKind::Scalar && hv.vt == ValType::Float64) { n.kind = VecDagBuilder::Kind::InvF64; n.inv_vreg = hv.vreg; }
+                    else if (hv.kind == BKind::Scalar && hv.vt == ValType::Int64) { n.kind = VecDagBuilder::Kind::InvInt; n.inv_vreg = hv.vreg; }
+                    else return false;
+                    stk.push_back({dag.add_node(n)});
+                    break;
+                }
+                case LOAD_GLOBAL: {
+                    PyObject* nm = PyTuple_GET_ITEM(co->co_names, a >> 1);
+                    FnTag ft = FnTag::None;
+                    if (PyUnicode_CompareWithASCIIString(nm, "abs") == 0 || PyUnicode_CompareWithASCIIString(nm, "fabs") == 0) ft = FnTag::Abs;
+                    else if (PyUnicode_CompareWithASCIIString(nm, "sqrt") == 0) ft = FnTag::Sqrt;
+                    else if (PyUnicode_CompareWithASCIIString(nm, "min") == 0) ft = FnTag::Min;
+                    else if (PyUnicode_CompareWithASCIIString(nm, "max") == 0) ft = FnTag::Max;
+                    else if (PyUnicode_CompareWithASCIIString(nm, "float") == 0) ft = FnTag::Flt;
+                    else if (fn && fn->func_globals) {
+                        PyObject* g = PyDict_GetItemWithError(fn->func_globals, nm); PyErr_Clear();
+                        if (g && PyFloat_CheckExact(g)) {
+                            VecDagBuilder::Node n{}; n.kind = VecDagBuilder::Kind::InvF64; n.has_const = true; n.const_f = PyFloat_AS_DOUBLE(g);
+                            stk.push_back({dag.add_node(n)});
+                            if (a & 1) stk.push_back({-1, FnTag::None, true, false});
+                            break;
+                        }
+                    }
+                    if (ft == FnTag::None) return false;
+                    stk.push_back({-1, ft});
+                    if (a & 1) stk.push_back({-1, FnTag::None, true, false});
+                    break;
+                }
+                case CALL: {
+                    if (int(stk.size()) < a + 2) return false;
+                    std::vector<SymItem> cargs(static_cast<size_t>(a));
+                    for (int i = a - 1; i >= 0; --i) cargs[size_t(i)] = pop_s();
+                    SymItem slf = pop_s(), fn_it = pop_s();
+                    if (!slf.is_null || fn_it.fn == FnTag::None) return false;
+                    if (fn_it.fn == FnTag::Flt && a == 1 && cargs[0].node >= 0) { stk.push_back(cargs[0]); break; }
+                    if ((fn_it.fn == FnTag::Abs || fn_it.fn == FnTag::Sqrt) && a == 1 && cargs[0].node >= 0) {
+                        int v0 = dag.ensure_vec(cargs[0].node); if (v0 < 0) return false;
+                        VecDagBuilder::Node u{}; u.kind = (fn_it.fn == FnTag::Abs) ? VecDagBuilder::Kind::VecAbs : VecDagBuilder::Kind::VecSqrt;
+                        u.lhs = v0; stk.push_back({dag.add_node(u)}); break;
+                    }
+                    if ((fn_it.fn == FnTag::Min || fn_it.fn == FnTag::Max) && a == 2 && cargs[0].node >= 0 && cargs[1].node >= 0) {
+                        int v0 = dag.ensure_vec(cargs[0].node), v1 = dag.ensure_vec(cargs[1].node);
+                        if (v0 < 0 || v1 < 0) return false;
+                        VecDagBuilder::Node m{}; m.kind = (fn_it.fn == FnTag::Min) ? VecDagBuilder::Kind::VecMin : VecDagBuilder::Kind::VecMax;
+                        m.lhs = v0; m.rhs = v1; stk.push_back({dag.add_node(m)}); break;
+                    }
+                    return false;
+                }
+                case UNARY_NEGATIVE: {
+                    if (stk.empty() || stk.back().node < 0) return false;
+                    int x = pop_s().node;
+                    const auto& xn = dag.nodes[size_t(x)];
+                    if (xn.kind == VecDagBuilder::Kind::InvInt && xn.has_const) {
+                        VecDagBuilder::Node n{}; n.kind = VecDagBuilder::Kind::InvInt; n.has_const = true; n.const_i = -xn.const_i;
+                        stk.push_back({dag.add_node(n)}); break;
+                    }
+                    if (xn.kind == VecDagBuilder::Kind::InvF64 && xn.has_const) {
+                        VecDagBuilder::Node n{}; n.kind = VecDagBuilder::Kind::InvF64; n.has_const = true; n.const_f = -xn.const_f;
+                        stk.push_back({dag.add_node(n)}); break;
+                    }
+                    int vx = dag.ensure_vec(x); if (vx < 0) return false;
+                    VecDagBuilder::Node u{}; u.kind = VecDagBuilder::Kind::VecNeg; u.lhs = vx;
+                    stk.push_back({dag.add_node(u)}); break;
+                }
+                case BINARY_OP: {
+                    if (stk.size() < 2) return false;
+                    SymItem rs = pop_s(), ls = pop_s();
+                    if (ls.node < 0 || rs.node < 0) return false;
+                    const auto& ln = dag.nodes[size_t(ls.node)];
+                    const auto& rn = dag.nodes[size_t(rs.node)];
+                    if (a == 26) {
+                        if (ln.kind != VecDagBuilder::Kind::RowView) return false;
+                        const auto& ti = tensors[size_t(ln.tensor_id)];
+                        if (ln.rank_rem > 1) {
+                            if (rn.kind != VecDagBuilder::Kind::InvInt) return false;
+                            VecDagBuilder::Node sub{};
+                            sub.kind = VecDagBuilder::Kind::RowView;
+                            sub.tensor_id = ln.tensor_id; sub.rank_rem = uint8_t(ln.rank_rem - 1); sub.axis_idx = uint8_t(ln.axis_idx + 1);
+                            sub.lhs = ls.node; sub.rhs = rs.node;
+                            sub.row_key = ls.node * 131 + rs.node + 1;
+                            stk.push_back({dag.add_node(sub)});
+                            break;
+                        }
+                        // Rank-1 leaf load: either loop-invariant index `A[i][k]` OR affine `iv + shift`!
+                        if (ti.elem_vt != ValType::Float64) return false;
+                        if (rn.kind == VecDagBuilder::Kind::InvInt) {
+                            VecDagBuilder::Node inv_ld{};
+                            inv_ld.kind = VecDagBuilder::Kind::InvF64;
+                            inv_ld.lhs = ls.node; inv_ld.rhs = rs.node; inv_ld.tensor_id = ln.tensor_id;
+                            stk.push_back({dag.add_node(inv_ld)});
+                            break;
+                        }
+                        if (rn.kind == VecDagBuilder::Kind::IvOffset && rn.shift >= -16 && rn.shift <= 16) {
+                            VecDagBuilder::Node vld{};
+                            vld.kind = VecDagBuilder::Kind::VecLoad;
+                            vld.lhs = ls.node; vld.rhs = rn.rhs; vld.tensor_id = ln.tensor_id; vld.row_key = ln.row_key; vld.shift = rn.shift;
+                            stk.push_back({dag.add_node(vld)});
+                            break;
+                        }
+                        return false;
+                    }
+                    int bop = (a >= 13 && a <= 25) ? (a - 13) : a;
+                    // General affine `base_inv_int + iv + const_shift` for 1D flattened & 2D stencil indexing!
+                    if (ln.kind == VecDagBuilder::Kind::IvOffset && rn.kind == VecDagBuilder::Kind::InvInt && (bop == 0 || bop == 10)) {
+                        VecDagBuilder::Node ivn = ln;
+                        if (rn.has_const) {
+                            ivn.shift += int32_t(bop == 0 ? rn.const_i : -rn.const_i);
+                        } else if (ivn.rhs < 0 && bop == 0) {
+                            ivn.rhs = rs.node;
+                        } else {
+                            VecDagBuilder::Node comb{}; comb.kind = VecDagBuilder::Kind::InvInt;
+                            if (ivn.rhs < 0) {
+                                VecDagBuilder::Node z{}; z.kind = VecDagBuilder::Kind::InvInt; z.has_const = true; z.const_i = 0;
+                                comb.lhs = dag.add_node(z);
+                            } else comb.lhs = ivn.rhs;
+                            comb.rhs = rs.node; comb.shift = bop;
+                            ivn.rhs = dag.add_node(comb);
+                        }
+                        stk.push_back({dag.add_node(ivn)}); break;
+                    }
+                    if (bop == 0 && rn.kind == VecDagBuilder::Kind::IvOffset && ln.kind == VecDagBuilder::Kind::InvInt) {
+                        VecDagBuilder::Node ivn = rn;
+                        if (ln.has_const) {
+                            ivn.shift += int32_t(ln.const_i);
+                        } else if (ivn.rhs < 0) {
+                            ivn.rhs = ls.node;
+                        } else {
+                            VecDagBuilder::Node comb{}; comb.kind = VecDagBuilder::Kind::InvInt;
+                            comb.lhs = ls.node; comb.rhs = ivn.rhs; comb.shift = 0;
+                            ivn.rhs = dag.add_node(comb);
+                        }
+                        stk.push_back({dag.add_node(ivn)}); break;
+                    }
+                    if (bop != 0 && bop != 10 && bop != 5 && bop != 11) return false;
+                    // Loop-invariant scalar arithmetic stays loop-invariant (automatic LICM!)
+                    if (!dag.is_vec(ls.node) && !dag.is_vec(rs.node) && ls.node != red_acc_leaf && rs.node != red_acc_leaf &&
+                        ln.kind != VecDagBuilder::Kind::IvOffset && rn.kind != VecDagBuilder::Kind::IvOffset) {
+                        VecDagBuilder::Node inv{};
+                        inv.kind = (ln.kind == VecDagBuilder::Kind::InvInt && rn.kind == VecDagBuilder::Kind::InvInt && bop != 11)
+                            ? VecDagBuilder::Kind::InvInt : VecDagBuilder::Kind::InvF64;
+                        inv.lhs = ls.node; inv.rhs = rs.node; inv.shift = bop;
+                        if (ln.has_const && rn.has_const && inv.kind == VecDagBuilder::Kind::InvInt) {
+                            inv.has_const = true;
+                            inv.const_i = (bop == 0) ? (ln.const_i + rn.const_i) : (bop == 10 ? (ln.const_i - rn.const_i) : (ln.const_i * rn.const_i));
+                        }
+                        stk.push_back({dag.add_node(inv)}); break;
+                    }
+                    if (ls.node == red_acc_leaf || rs.node == red_acc_leaf) {
+                        int other = (ls.node == red_acc_leaf) ? rs.node : ls.node;
+                        int vo = dag.ensure_vec(other); if (vo < 0) return false;
+                        if (bop == 0) {
+                            if (dag.nodes[size_t(vo)].kind == VecDagBuilder::Kind::VecMul) {
+                                VecDagBuilder::Node fma{}; fma.kind = VecDagBuilder::Kind::VecFma;
+                                fma.acc = red_acc_leaf; fma.lhs = dag.nodes[size_t(vo)].lhs; fma.rhs = dag.nodes[size_t(vo)].rhs;
+                                stk.push_back({dag.add_node(fma)}); break;
+                            }
+                            VecDagBuilder::Node ad{}; ad.kind = VecDagBuilder::Kind::VecAdd; ad.lhs = red_acc_leaf; ad.rhs = vo;
+                            stk.push_back({dag.add_node(ad)}); break;
+                        }
+                        if (bop == 10 && ls.node == red_acc_leaf) {
+                            if (dag.nodes[size_t(vo)].kind == VecDagBuilder::Kind::VecMul) {
+                                VecDagBuilder::Node fnm{}; fnm.kind = VecDagBuilder::Kind::VecFnma;
+                                fnm.acc = red_acc_leaf; fnm.lhs = dag.nodes[size_t(vo)].lhs; fnm.rhs = dag.nodes[size_t(vo)].rhs;
+                                stk.push_back({dag.add_node(fnm)}); break;
+                            }
+                            VecDagBuilder::Node sb{}; sb.kind = VecDagBuilder::Kind::VecSub; sb.lhs = red_acc_leaf; sb.rhs = vo;
+                            stk.push_back({dag.add_node(sb)}); break;
+                        }
+                        return false;
+                    }
+                    int vl = dag.ensure_vec(ls.node), vr = dag.ensure_vec(rs.node);
+                    if (vl < 0 || vr < 0) return false;
+                    // Peephole FMA / FNMA fusion!
+                    if (bop == 0 && dag.nodes[size_t(vr)].kind == VecDagBuilder::Kind::VecMul) {
+                        VecDagBuilder::Node fma{}; fma.kind = VecDagBuilder::Kind::VecFma;
+                        fma.acc = vl; fma.lhs = dag.nodes[size_t(vr)].lhs; fma.rhs = dag.nodes[size_t(vr)].rhs;
+                        stk.push_back({dag.add_node(fma)}); break;
+                    }
+                    if (bop == 0 && dag.nodes[size_t(vl)].kind == VecDagBuilder::Kind::VecMul) {
+                        VecDagBuilder::Node fma{}; fma.kind = VecDagBuilder::Kind::VecFma;
+                        fma.acc = vr; fma.lhs = dag.nodes[size_t(vl)].lhs; fma.rhs = dag.nodes[size_t(vl)].rhs;
+                        stk.push_back({dag.add_node(fma)}); break;
+                    }
+                    if (bop == 10 && dag.nodes[size_t(vr)].kind == VecDagBuilder::Kind::VecMul) {
+                        VecDagBuilder::Node fnm{}; fnm.kind = VecDagBuilder::Kind::VecFnma;
+                        fnm.acc = vl; fnm.lhs = dag.nodes[size_t(vr)].lhs; fnm.rhs = dag.nodes[size_t(vr)].rhs;
+                        stk.push_back({dag.add_node(fnm)}); break;
+                    }
+                    VecDagBuilder::Node bn{};
+                    bn.kind = (bop == 0) ? VecDagBuilder::Kind::VecAdd : (bop == 10 ? VecDagBuilder::Kind::VecSub : (bop == 5 ? VecDagBuilder::Kind::VecMul : VecDagBuilder::Kind::VecDiv));
+                    bn.lhs = vl; bn.rhs = vr;
+                    stk.push_back({dag.add_node(bn)}); break;
+                }
+                case STORE_SUBSCR: {
+                    if (stk.size() < 3 || red_slot >= 0) return false;
+                    SymItem sub = pop_s(), cont = pop_s(), val = pop_s();
+                    if (sub.node < 0 || cont.node < 0 || val.node < 0) return false;
+                    const auto& cn = dag.nodes[size_t(cont.node)];
+                    const auto& sn = dag.nodes[size_t(sub.node)];
+                    if (cn.kind != VecDagBuilder::Kind::RowView || cn.rank_rem != 1 || tensors[size_t(cn.tensor_id)].elem_vt != ValType::Float64) return false;
+                    if (sn.kind != VecDagBuilder::Kind::IvOffset || sn.shift < -4 || sn.shift > 4) return false;
+                    int vv = dag.ensure_vec(val.node); if (vv < 0) return false;
+                    stores.push_back({cont.node, sn.rhs, sn.shift, vv});
+                    break;
+                }
+                default: return false;
+            }
+        }
+        if (!stk.empty()) return false;
+        const bool is_reduce = (red_slot >= 0);
+        if (is_reduce ? (red_val_node < 0 || !stores.empty()) : (stores.empty() || stores.size() > 2)) return false;
+
+        // Dependence safety check: reject any loop-carried self-dependence (e.g. Gauss-Seidel A[i][j] = f(A[i][j-1]))
+        if (!is_reduce) {
+            for (const auto& st_op : stores) {
+                const auto& wn = dag.nodes[size_t(st_op.row_node)];
+                for (const auto& nd : dag.nodes) {
+                    if (nd.kind == VecDagBuilder::Kind::VecLoad && nd.tensor_id == wn.tensor_id) {
+                        if (nd.row_key != wn.row_key || nd.rhs != st_op.base_inv_node || nd.shift != st_op.shift) return false;
+                    }
+                    if (nd.kind == VecDagBuilder::Kind::InvF64 && nd.lhs >= 0 && nd.tensor_id == wn.tensor_id) return false;
+                }
+            }
+        }
+
+        std::vector<substrate::VecStep> vec_steps;
+        std::vector<VecDagBuilder::TapeEntry> tape_entries;
+        if (is_reduce) {
+            const auto& rvn = dag.nodes[size_t(red_val_node)];
+            if (rvn.kind == VecDagBuilder::Kind::VecMul &&
+                dag.compute_need(rvn.lhs, 1) <= 3 && dag.compute_need(rvn.rhs, 2) <= 2) {
+                if (!dag.emit_schedule(rvn.lhs, 1, vec_steps, tape_entries)) return false;
+                if (!dag.emit_schedule(rvn.rhs, 2, vec_steps, tape_entries)) return false;
+                vec_steps.push_back({red_is_sub ? substrate::VecOp::FnmaF64 : substrate::VecOp::FmaF64, 0, 1, 2});
+            } else {
+                if (dag.compute_need(red_val_node, 1) > 3) return false;
+                if (!dag.emit_schedule(red_val_node, 1, vec_steps, tape_entries)) return false;
+                vec_steps.push_back({red_is_sub ? substrate::VecOp::SubF64 : substrate::VecOp::AddF64, 0, 0, 1});
+            }
+        } else {
+            for (const auto& st_op : stores) {
+                if (dag.compute_need(st_op.val_node, 0) > 4) return false;
+                if (!dag.emit_schedule(st_op.val_node, 0, vec_steps, tape_entries)) return false;
+                vec_steps.push_back({substrate::VecOp::StoreF64, 0, 0, 0});
+                tape_entries.push_back({false, -1, st_op.row_node, st_op.base_inv_node, st_op.shift});
+            }
+        }
+        if (tape_entries.size() > 16) return false;
+
+        const auto& witness = substrate::witness_for_arch(target_arch);
+        if (!witness.can_splice_f64()) return false;
+        const int64_t vec_step = static_cast<int64_t>(witness.step_f64());
+
+        substrate::CompiledArtifact vart = is_reduce
+            ? substrate::splice_vec_reduce_f64(vec_steps, witness)
+            : substrate::splice_vec_loop(vec_steps, witness);
+        if (!vart.ok()) return false;
+
+        void* fn_entry = nullptr;
+        if (target_arch == substrate::host_arch()) {
+            auto vh = substrate::materialize_executable(vart, unit.qualname + "::vec_splice");
+            if (!vh.valid()) return false;
+            fn_entry = vh.entry_as<void*>();
+            unit.vec_kernels.push_back(std::move(vh));
+        }
+
+        // Emit preheader: fold `witness.step_f64()` directly into machine immediate & tail mask!
+        uint16_t skip_vec = mp.new_label();
+        uint16_t v_start = it.vreg, v_stop = it.aux_v1;
+        uint16_t cnt = mp.bin_i64(MachOp::SubI64, v_stop, v_start, cur_line);
+        mp.br_cmp_imm(CondCode::Lt, cnt, static_cast<int32_t>(vec_step), skip_vec, cur_line);
+        uint16_t vec_cnt = mp.bin_i64(MachOp::AndI64, cnt, mp.imm_i64(~(vec_step - 1LL), cur_line), cur_line);
+
+        std::unordered_map<int, uint16_t> mat_cache;
+        std::function<uint16_t(int, bool)> mat_inv = [&](int nid, bool as_f64) -> uint16_t {
+            if (auto it_c = mat_cache.find(nid * 2 + (as_f64 ? 1 : 0)); it_c != mat_cache.end()) return it_c->second;
+            const auto& nd = dag.nodes[size_t(nid)];
+            uint16_t out_v = kInvalidVReg;
+            if (nd.kind == VecDagBuilder::Kind::RowView) {
+                if (nd.inv_vreg != kInvalidVReg) out_v = nd.inv_vreg;
+                else {
+                    uint16_t p_ptr = mat_inv(nd.lhs, false);
+                    uint16_t idx_v = mat_inv(nd.rhs, false);
+                    const auto& pnode = dag.nodes[size_t(nd.lhs)];
+                    const auto& ti = tensors[size_t(nd.tensor_id)];
+                    uint16_t sz = ti.v_dims[size_t(pnode.axis_idx)];
+                    mp.br_cmp_imm(CondCode::Lt, idx_v, 0, skip_vec, cur_line);
+                    mp.br_cmp(CondCode::Ge, idx_v, sz, skip_vec, cur_line);
+                    uint16_t st_v = ti.v_strides[size_t(pnode.axis_idx)];
+                    uint16_t bo = mp.bin_i64(MachOp::ShlI64, mp.bin_i64(MachOp::MulI64, idx_v, st_v, cur_line), mp.imm_i64(3, cur_line), cur_line);
+                    out_v = mp.bin_i64(MachOp::AddI64, p_ptr, bo, cur_line);
+                }
+            } else if (nd.kind == VecDagBuilder::Kind::InvInt && nd.lhs < 0) {
+                uint16_t iv = (nd.inv_vreg != kInvalidVReg) ? nd.inv_vreg : mp.imm_i64(nd.const_i, cur_line);
+                if (as_f64) { out_v = mp.new_vreg(true); mp.emit({.op = MachOp::CvtI64ToF64, .dst = out_v, .lhs = iv, .py_line = cur_line}); }
+                else out_v = iv;
+            } else if (nd.kind == VecDagBuilder::Kind::InvF64 && nd.lhs < 0) {
+                out_v = (nd.inv_vreg != kInvalidVReg) ? nd.inv_vreg : mp.imm_f64(nd.const_f, cur_line);
+            } else if (nd.kind == VecDagBuilder::Kind::InvF64 && nd.lhs >= 0 && nd.tensor_id >= 0) {
+                // Loop-invariant 1D/row element load `A[i][k]`!
+                uint16_t r_ptr = mat_inv(nd.lhs, false);
+                uint16_t idx_v = mat_inv(nd.rhs, false);
+                const auto& rnode = dag.nodes[size_t(nd.lhs)];
+                const auto& ti = tensors[size_t(nd.tensor_id)];
+                uint16_t sz = ti.v_dims[size_t(rnode.axis_idx)];
+                mp.br_cmp_imm(CondCode::Lt, idx_v, 0, skip_vec, cur_line);
+                mp.br_cmp(CondCode::Ge, idx_v, sz, skip_vec, cur_line);
+                uint16_t addr = mp.bin_i64(MachOp::AddI64, r_ptr, mp.bin_i64(MachOp::ShlI64, idx_v, mp.imm_i64(3, cur_line), cur_line), cur_line);
+                out_v = mp.ld_f64(addr, 0, cur_line);
+            } else {
+                // Loop-invariant binary scalar op
+                if (!as_f64 && nd.kind == VecDagBuilder::Kind::InvInt) {
+                    uint16_t a = mat_inv(nd.lhs, false), b = mat_inv(nd.rhs, false);
+                    MachOp mo = (nd.shift == 0) ? MachOp::AddI64 : (nd.shift == 10 ? MachOp::SubI64 : MachOp::MulI64);
+                    out_v = mp.bin_i64(mo, a, b, cur_line);
+                } else {
+                    uint16_t a = mat_inv(nd.lhs, true), b = mat_inv(nd.rhs, true);
+                    if (nd.shift == 11) mp.br_fcmp(CondCode::Eq, b, mp.imm_f64(0.0, cur_line), skip_vec, cur_line);
+                    MachOp mo = (nd.shift == 0) ? MachOp::AddF64 : (nd.shift == 10 ? MachOp::SubF64 : (nd.shift == 5 ? MachOp::MulF64 : MachOp::DivF64));
+                    out_v = mp.bin_f64(mo, a, b, cur_line);
+                }
+            }
+            mat_cache[nid * 2 + (as_f64 ? 1 : 0)] = out_v;
+            return out_v;
+        };
+
+        uint16_t tape_addr = mp.slot_addr(tape_slot, 0, cur_line);
+        uint16_t start_bytes = mp.bin_i64(MachOp::ShlI64, v_start, mp.imm_i64(3, cur_line), cur_line);
+        for (size_t ti_idx = 0; ti_idx < tape_entries.size(); ++ti_idx) {
+            const auto& te = tape_entries[ti_idx];
+            if (te.is_bcast_f64) {
+                uint16_t fv = mat_inv(te.inv_node, true);
+                mp.st_f64(tape_addr, int32_t(ti_idx * 8), fv, cur_line);
+            } else {
+                const auto& rn = dag.nodes[size_t(te.row_node)];
+                const auto& tinfo = tensors[size_t(rn.tensor_id)];
+                uint16_t row_base = mat_inv(te.row_node, false);
+                uint16_t dim_v = tinfo.v_dims[size_t(rn.axis_idx)];
+                uint16_t eff_start = (te.base_inv_node >= 0)
+                    ? mp.bin_i64(MachOp::AddI64, mat_inv(te.base_inv_node, false), v_start, cur_line)
+                    : v_start;
+                uint16_t min_idx = (te.shift_elems == 0) ? eff_start : mp.add_imm(eff_start, te.shift_elems, cur_line);
+                uint16_t max_idx = mp.add_imm(mp.bin_i64(MachOp::AddI64, eff_start, vec_cnt, cur_line), te.shift_elems - 1, cur_line);
+                mp.br_cmp_imm(CondCode::Lt, min_idx, 0, skip_vec, cur_line);
+                mp.br_cmp(CondCode::Ge, max_idx, dim_v, skip_vec, cur_line);
+                uint16_t eff_bytes = (te.base_inv_node >= 0)
+                    ? mp.bin_i64(MachOp::ShlI64, eff_start, mp.imm_i64(3, cur_line), cur_line)
+                    : start_bytes;
+                uint16_t eff_ptr = mp.bin_i64(MachOp::AddI64, row_base, eff_bytes, cur_line);
+                if (te.shift_elems != 0) eff_ptr = mp.add_imm(eff_ptr, te.shift_elems * 8, cur_line);
+                mp.st_i64(tape_addr, int32_t(ti_idx * 8), eff_ptr, cur_line);
+            }
+        }
+
+        for (const auto& st_op : stores) tensors[size_t(dag.nodes[size_t(st_op.row_node)].tensor_id)].dirty = true;
+        uint16_t vec_bytes = mp.bin_i64(MachOp::ShlI64, vec_cnt, mp.imm_i64(3, cur_line), cur_line);
+        if (fn_entry) {
+            if (is_reduce) {
+                uint16_t acc_v = homes[size_t(red_slot)].vreg;
+                uint16_t new_acc = emit_c_call(mp, MachOp::CallConstPtrF64, fn_entry, "hwy_vec_reduce_f64", {vec_bytes, tape_addr, acc_v}, cur_line);
+                mp.emit({.op = MachOp::MovF64, .dst = acc_v, .lhs = new_acc, .py_line = cur_line});
+                cur_locals[size_t(red_slot)] = BVal::make_f64(acc_v);
+            } else {
+                emit_c_call(mp, MachOp::CallConstPtrI64, fn_entry, "hwy_vec_loop_f64", {vec_bytes, tape_addr}, cur_line);
+            }
+            mp.emit({.op = MachOp::MovReg, .dst = v_start, .lhs = mp.bin_i64(MachOp::AddI64, v_start, vec_cnt, cur_line), .py_line = cur_line});
+        }
+        mp.mark(skip_vec, cur_line);
+        emit_ssa_rec(SsaOp::SpliceVecLoop, ValType::Float64);
+        unit.fast_ops += 8;
+        const std::string ktag = (is_reduce ? "reduce_f64x" : "fused_loop_f64x") + std::to_string(witness.step_f64());
+        unit.intrinsics.push_back({cur_line, "hwy_vec_splice", ktag});
+        return true;
     }
 
     struct JoinStackSlot {
@@ -1025,6 +2407,7 @@ bool MixedSsaCompiler::compile_frame(
     int depth, BVal& out_inline_ret) {
     const int nlocals = co->co_nlocalsplus;
     if (nlocals > 64) return false;
+    active_mut_attrs = &mut_attrs;
 
     const BytecodeCfg cfg = analyze_bytecode_cfg(co);
     const std::vector<bool> flt_acc = prescan_float_accumulators(co);
@@ -1036,18 +2419,22 @@ bool MixedSsaCompiler::compile_frame(
     std::vector<LocalHome> homes(static_cast<size_t>(nlocals));
     if (depth == 0) {
         for (size_t i = 0; i < root_homes.size() && i < size_t(nlocals); ++i) homes[i] = root_homes[i];
-        const std::vector<HomeKind> inferred_hk = infer_all_home_kinds(fn, co, flt_acc, root_homes);
+        std::unordered_map<std::string, ValType> attr_sc_map;
+        for (const auto& kv : promoted_self_map) attr_sc_map[kv.first] = promoted_self_fields[kv.second].vt;
+        for (const auto& kv : hoisted_self_attrs) if (kv.second.kind == BKind::Scalar) attr_sc_map[kv.first] = kv.second.vt;
+        const std::vector<LocalHome> inferred_h = infer_all_local_homes(fn, co, flt_acc, root_homes, attr_sc_map, &hoisted_self_attrs, &cls_attr_scalars);
         for (int k = int(root_homes.size()); k < nlocals; ++k) {
             if (!((any_join_live >> k) & 1ULL)) continue;
-            const HomeKind hk = inferred_hk[size_t(k)];
-            homes[size_t(k)].kind = hk;
-            if (hk == HomeKind::Int64 || hk == HomeKind::Bool) {
+            LocalHome lh = inferred_h[size_t(k)];
+            if (force_box_joins && lh.kind != HomeKind::TensorView) { lh = LocalHome{}; lh.kind = HomeKind::PySlot; }
+            homes[size_t(k)] = lh;
+            if (lh.kind == HomeKind::Int64 || lh.kind == HomeKind::Bool || lh.kind == HomeKind::TensorView || lh.kind == HomeKind::BorrowedObj) {
                 homes[size_t(k)].vreg = mp.new_vreg(false);
                 mp.emit({.op = MachOp::MovImm64, .dst = homes[size_t(k)].vreg, .imm64 = 0, .py_line = cur_line});
-            } else if (hk == HomeKind::Float64) {
+            } else if (lh.kind == HomeKind::Float64) {
                 homes[size_t(k)].vreg = mp.new_vreg(true);
                 mp.emit({.op = MachOp::MovF64, .dst = homes[size_t(k)].vreg, .lhs = mp.imm_f64(0.0, cur_line), .py_line = cur_line});
-            } else if (hk == HomeKind::PySlot) {
+            } else if (lh.kind == HomeKind::PySlot) {
                 homes[size_t(k)].pyslot = alloc_pyslot();
             }
         }
@@ -1119,15 +2506,18 @@ bool MixedSsaCompiler::compile_frame(
         uint64_t lmask = 0;
         if (auto it = cfg.live_in.find(tpc); it != cfg.live_in.end()) lmask = it->second;
         for (int k = 0; k < nlocals; ++k) {
-            if (((lmask >> k) & 1ULL) && local_valid[size_t(k)] && homes[size_t(k)].kind != HomeKind::None)
+            if (((lmask >> k) & 1ULL) && local_valid[size_t(k)] && homes[size_t(k)].kind != HomeKind::None) {
+                if (homes[size_t(k)].kind == HomeKind::PySlot && pyslot_synced[size_t(k)]) continue;
                 store_to_home(homes[size_t(k)], cur_locals[size_t(k)]);
+                if (homes[size_t(k)].kind == HomeKind::PySlot) pyslot_synced[size_t(k)] = true;
+            }
         }
         auto jit = join_stacks.find(tpc);
         if (jit == join_stacks.end()) {
             std::vector<JoinStackSlot> js(stk.size());
             for (size_t d = 0; d < stk.size(); ++d) {
                 const BVal& sv = stk[d];
-                if (sv.kind == BKind::RangeIter || sv.kind == BKind::ListIter || sv.kind == BKind::GenIter ||
+                if (sv.kind == BKind::RangeIter || sv.kind == BKind::TensorIter || sv.kind == BKind::ListIter || sv.kind == BKind::GenIter ||
                     sv.kind == BKind::IterPad || sv.kind == BKind::NullMarker || sv.kind == BKind::MethodTarget) {
                     js[d].passthrough = true;
                     js[d].tmpl = sv;
@@ -1161,10 +2551,57 @@ bool MixedSsaCompiler::compile_frame(
         return true;
     };
 
+    auto is_immortal_or_root_arg = [&](const BVal& x) -> bool {
+        if (x.known_const != nullptr) return true;
+        for (size_t pi = 0; pi < init_args.size(); ++pi) {
+            if (init_args[pi].kind == BKind::PyObj && init_args[pi].vreg == x.vreg && !((cfg.all_defs >> pi) & 1ULL))
+                return true;
+        }
+        return false;
+    };
+    auto pin_borrowed_before_mutation = [&](size_t skip_top = 0) {
+        for (int k = 0; k < nlocals; ++k) {
+            BVal& lv = cur_locals[size_t(k)];
+            if (local_valid[size_t(k)] && lv.kind == BKind::PyObj && lv.borrowed && !pyslot_synced[size_t(k)] && !is_immortal_or_root_arg(lv)) {
+                if (homes[size_t(k)].kind == HomeKind::PySlot) {
+                    store_pyslot(homes[size_t(k)].pyslot, lv.vreg);
+                    pyslot_synced[size_t(k)] = true;
+                } else {
+                    lv.vreg = keep_in_nursery(emit_inline_incref(lv.vreg));
+                    lv.borrowed = false;
+                }
+            }
+        }
+        const size_t lim = (stk.size() > skip_top) ? (stk.size() - skip_top) : 0;
+        for (size_t si = 0; si < lim; ++si) {
+            BVal& sv = stk[si];
+            if (sv.kind == BKind::PyObj && sv.borrowed && !is_immortal_or_root_arg(sv)) {
+                sv.vreg = keep_in_nursery(emit_inline_incref(sv.vreg));
+                sv.borrowed = false;
+            }
+        }
+    };
     auto pop1 = [&]() -> BVal { BVal v = stk.back(); stk.pop_back(); return v; };
     auto write_local = [&](int slot, const BVal& v) {
+        if (local_valid[size_t(slot)] && cur_locals[size_t(slot)].kind == BKind::PyObj && homes[size_t(slot)].kind == HomeKind::PySlot) {
+            uint16_t prev_v = cur_locals[size_t(slot)].vreg;
+            for (BVal& sv : stk) {
+                if (sv.kind == BKind::PyObj && sv.borrowed && sv.vreg == prev_v && !is_immortal_or_root_arg(sv)) {
+                    sv.vreg = keep_in_nursery(emit_inline_incref(sv.vreg));
+                    sv.borrowed = false;
+                }
+            }
+        }
         cur_locals[size_t(slot)] = v;
         local_valid[size_t(slot)] = true;
+        pyslot_synced[size_t(slot)] = false;
+        if (homes[size_t(slot)].kind == HomeKind::PySlot && v.kind == BKind::PyObj) {
+            store_pyslot(homes[size_t(slot)].pyslot, v.vreg);
+            pyslot_synced[size_t(slot)] = true;
+            cur_locals[size_t(slot)].borrowed = true;
+            if (!cur_locals[size_t(slot)].exact_tp) cur_locals[size_t(slot)].exact_tp = homes[size_t(slot)].exact_tp;
+            if (!cur_locals[size_t(slot)].proven_schema) cur_locals[size_t(slot)].proven_schema = homes[size_t(slot)].proven_schema;
+        }
     };
     auto emit_raise_unbound_slot = [&](int slot) {
         PyObject* vname = (co->co_localsplusnames && slot >= 0 && slot < PyTuple_GET_SIZE(co->co_localsplusnames))
@@ -1196,9 +2633,9 @@ bool MixedSsaCompiler::compile_frame(
             emit_raise_unbound_slot(slot);
             mp.mark(bound_lbl, cur_line);
         }
-        // Protect mutable PySlot value if local might be overwritten before stack pop
+        // Borrow directly from PySlot (zero incref, zero nursery!); write_local pins stack copies if overwritten.
         if (v.kind == BKind::PyObj && homes[size_t(slot)].kind == HomeKind::PySlot) {
-            v.vreg = keep_in_nursery(emit_inline_incref(v.vreg));
+            v.borrowed = true;
         }
         stk.push_back(v);
         return true;
@@ -1384,7 +2821,33 @@ bool MixedSsaCompiler::compile_frame(
                             break;
                         }
                     }
+                    if (obj.kind == BKind::PyObj && obj.exact_tp && (obj.exact_tp->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
+                        PyObject* mfn = _PyType_Lookup(obj.exact_tp, anm);
+                        if (mfn && PyFunction_Check(mfn) &&
+                            can_inline_callee(reinterpret_cast<PyFunctionObject*>(mfn),
+                                              reinterpret_cast<PyCodeObject*>(reinterpret_cast<PyFunctionObject*>(mfn)->func_code), depth + 1)) {
+                            if (!seen_side_effect) {
+                                mp.br_cmp(CondCode::Ne, mp.ld_i64(obj.vreg, 8, cur_line),
+                                          mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(obj.exact_tp), obj.exact_tp->tp_name), cur_line), lbl_bail_type, cur_line);
+                            }
+                            stk.push_back(BVal::make_obj(const_pyobj(mfn, "heap_meth"), mfn));
+                            stk.push_back(obj);
+                            break;
+                        }
+                    }
+                    rt::IcMethHint mh = (obj.kind == BKind::PyObj) ? rt::read_ic_method(raw_op, ins.cache_ptr) : rt::IcMethHint{};
+                    if (!seen_side_effect && !forbid_new_bails && mh.valid &&
+                        can_inline_callee(mh.fn, reinterpret_cast<PyCodeObject*>(mh.fn->func_code), depth + 1)) {
+                        uint16_t otp = mp.ld_i64(obj.vreg, 8, cur_line), ver = mp.new_vreg(false);
+                        mp.emit({.op = MachOp::LoadU32, .dst = ver, .lhs = otp, .imm32 = rt::kTpVersionOff, .py_line = cur_line});
+                        mp.br_cmp_imm(CondCode::Ne, ver, int32_t(mh.tp_ver), lbl_bail_type, cur_line);
+                        PyObject* mo = reinterpret_cast<PyObject*>(mh.fn);
+                        stk.push_back(BVal::make_obj(const_pyobj(mo, "ic_meth"), mo));
+                        stk.push_back(obj);
+                        break;
+                    }
                     BVal mt; mt.kind = BKind::MethodTarget; mt.known_const = anm;
+                    if (mh.valid) { mt.meth_fn = mh.fn; mt.meth_tp_ver = mh.tp_ver; }
                     stk.push_back(mt);
                     stk.push_back(obj);
                 } else {
@@ -1394,6 +2857,7 @@ bool MixedSsaCompiler::compile_frame(
             }
             case STORE_ATTR: {
                 if (stk.size() < 2) return false;
+                pin_borrowed_before_mutation();
                 BVal obj = pop1(), val = pop1();
                 eval_store_attr(obj, PyTuple_GET_ITEM(co->co_names, a), val, raw_op, ins.cache_ptr);
                 break;
@@ -1412,16 +2876,41 @@ bool MixedSsaCompiler::compile_frame(
             case BINARY_SLICE: {
                 if (stk.size() < 3) return false;
                 BVal stop = pop1(), start = pop1(), cont = pop1();
+                if (cont.kind == BKind::PyObj && cont.exact_tp == &PyList_Type &&
+                    start.known_const == Py_None && stop.known_const == Py_None) {
+                    uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_list_slice_full),
+                                             "fulmen_rt_list_slice_full", {cont.vreg}, cur_line);
+                    mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
+                    stk.push_back(BVal::make_obj(keep_in_nursery(r), nullptr, &PyList_Type, cont.elem_vt));
+                    break;
+                }
                 uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_binary_slice),
                                          "fulmen_rt_binary_slice", {box_val(cont), box_val(start), box_val(stop)}, cur_line);
                 mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
-                stk.push_back(BVal::make_obj(keep_in_nursery(r), nullptr, cont.exact_tp == &PyList_Type ? &PyList_Type : nullptr));
+                stk.push_back(BVal::make_obj(keep_in_nursery(r), nullptr, cont.exact_tp == &PyList_Type ? &PyList_Type : nullptr,
+                                             cont.exact_tp == &PyList_Type ? cont.elem_vt : ValType::Unknown));
                 break;
             }
             case STORE_SLICE: {
                 if (stk.size() < 4) return false;
+                pin_borrowed_before_mutation();
                 seen_side_effect = true;
                 BVal stop = pop1(), start = pop1(), cont = pop1(), val = pop1();
+                const bool s_none = (start.known_const == Py_None);
+                const bool e_none = (stop.known_const == Py_None);
+                const bool s_i64 = (start.kind == BKind::Scalar && (start.vt == ValType::Int64 || start.vt == ValType::Bool));
+                const bool e_i64 = (stop.kind == BKind::Scalar && (stop.vt == ValType::Int64 || stop.vt == ValType::Bool));
+                if (val.kind == BKind::ListSliceView && cont.kind == BKind::PyObj && (s_none || s_i64) && (e_none || e_i64)) {
+                    uint8_t d_mask = (s_none ? 1u : 0u) | (e_none ? 2u : 0u);
+                    uint16_t ds_v = s_i64 ? start.vreg : mp.imm_i64(0, cur_line);
+                    uint16_t de_v = e_i64 ? stop.vreg : mp.imm_i64(0, cur_line);
+                    uint16_t ok = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_list_assign_slice_view),
+                                              "fulmen_rt_list_assign_slice_view",
+                                              {cont.vreg, ds_v, de_v, mp.imm_i64(d_mask, cur_line),
+                                               val.vreg, val.agg_v[0], val.agg_v[1], val.agg_v[2], mp.imm_i64(val.slice_mask, cur_line)}, cur_line);
+                    mp.emit({.op = MachOp::BranchZero, .lhs = ok, .target_label = lbl_callee_exc, .py_line = cur_line});
+                    break;
+                }
                 uint16_t ok = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_store_slice),
                                           "fulmen_rt_store_slice", {box_val(cont), box_val(start), box_val(stop), box_val(val)}, cur_line);
                 mp.emit({.op = MachOp::BranchZero, .lhs = ok, .target_label = lbl_callee_exc, .py_line = cur_line});
@@ -1429,10 +2918,30 @@ bool MixedSsaCompiler::compile_frame(
             }
             case BUILD_SLICE: {
                 if ((a != 2 && a != 3) || int(stk.size()) < a) return false;
-                uint16_t step_o = (a == 3) ? box_val(pop1()) : mp.imm_i64(0, cur_line);
-                uint16_t stop_o = box_val(pop1()), start_o = box_val(pop1());
+                BVal step_b = (a == 3) ? pop1() : BVal::make_obj(const_pyobj(Py_None, "None"), Py_None);
+                BVal stop_b = pop1(), start_b = pop1();
+                auto can_virt = [](const BVal& x) {
+                    return x.known_const == Py_None || (x.kind == BKind::Scalar && (x.vt == ValType::Int64 || x.vt == ValType::Bool));
+                };
+                if (can_virt(start_b) && can_virt(stop_b) && can_virt(step_b)) {
+                    BVal vs; vs.kind = BKind::VirtSlice; vs.agg_n = uint8_t(a);
+                    const BVal parts[3] = {start_b, stop_b, step_b};
+                    for (int i = 0; i < 3; ++i) {
+                        if (parts[i].known_const == Py_None) {
+                            vs.slice_mask |= uint8_t(1u << i);
+                            vs.agg_v[size_t(i)] = mp.imm_i64((i == 2) ? 1 : 0, cur_line);
+                            vs.agg_vt[size_t(i)] = ValType::Int64;
+                        } else {
+                            vs.agg_v[size_t(i)] = parts[i].vreg;
+                            vs.agg_vt[size_t(i)] = ValType::Int64;
+                        }
+                    }
+                    stk.push_back(vs);
+                    break;
+                }
+                uint16_t step_o = (a == 3) ? box_val(step_b) : mp.imm_i64(0, cur_line);
                 uint16_t sl = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_build_slice),
-                                          "fulmen_rt_build_slice", {start_o, stop_o, step_o}, cur_line);
+                                          "fulmen_rt_build_slice", {box_val(start_b), box_val(stop_b), step_o}, cur_line);
                 mp.emit({.op = MachOp::BranchZero, .lhs = sl, .target_label = lbl_callee_exc, .py_line = cur_line});
                 stk.push_back(BVal::make_obj(keep_in_nursery(sl)));
                 break;
@@ -1471,42 +2980,149 @@ bool MixedSsaCompiler::compile_frame(
             }
             case STORE_SUBSCR: {
                 if (stk.size() < 3) return false;
+                pin_borrowed_before_mutation();
                 seen_side_effect = true;
                 BVal sub = pop1(), cont = pop1(), val = pop1();
-                if (cont.kind == BKind::PyObj && cont.exact_tp == &PyList_Type &&
-                    sub.kind == BKind::Scalar && sub.vt == ValType::Int64 &&
-                    val.kind == BKind::Scalar && val.vt == ValType::Float64) {
-                    uint16_t slow_s = mp.new_label(), fallback_s = mp.new_label(), s_done = mp.new_label();
-                    mp.br_cmp(CondCode::Ne, mp.ld_i64(cont.vreg, 8, cur_line), mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(&PyList_Type), "PyList_Type"), cur_line), fallback_s, cur_line);
+                if (cont.kind == BKind::TensorView && cont.rank_rem == 1 &&
+                    sub.kind == BKind::Scalar && (sub.vt == ValType::Int64 || sub.vt == ValType::Bool) &&
+                    val.kind == BKind::Scalar) {
+                    auto& ti = tensors[size_t(cont.tensor_id)];
+                    ti.dirty = true;
+                    uint16_t sz = ti.v_dims[size_t(cont.axis_idx)], idx = mp.new_vreg(false);
+                    mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = sub.vreg, .py_line = cur_line});
+                    if (!sub.has_ci || sub.ci < 0) {
+                        uint16_t nn = mp.new_label();
+                        mp.br_cmp_imm(CondCode::Ge, idx, 0, nn, cur_line);
+                        mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = mp.bin_i64(MachOp::AddI64, idx, sz, cur_line), .py_line = cur_line});
+                        mp.mark(nn, cur_line);
+                    }
+                    uint16_t oob = mp.new_label();
+                    mp.br_cmp_imm(CondCode::Lt, idx, 0, oob, cur_line);
+                    mp.br_cmp(CondCode::Ge, idx, sz, oob, cur_line);
+                    emit_cold_raise_void(reinterpret_cast<void*>(&fulmen_rt_raise_index_err), "fulmen_rt_raise_index_err", oob);
+                    uint16_t ptr = mp.bin_i64(MachOp::AddI64, cont.vreg, mp.bin_i64(MachOp::ShlI64, idx, mp.imm_i64(3, cur_line), cur_line), cur_line);
+                    ++unit.fast_ops;
+                    if (ti.elem_vt == ValType::Float64) { mp.st_f64(ptr, 0, to_f64(val), cur_line); emit_ssa_rec(SsaOp::StoreArrayF64, ValType::Unknown); }
+                    else { mp.st_i64(ptr, 0, (ti.elem_vt == ValType::Bool) ? to_truthy_i64(val) : to_i64(val), cur_line); emit_ssa_rec(SsaOp::StoreArrayI32, ValType::Unknown); }
+                    break;
+                }
+                if (cont.kind == BKind::PyObj && sub.kind == BKind::Scalar && sub.vt == ValType::Int64 &&
+                    val.kind == BKind::Scalar && rt::get_array_type() && rt::get_array_double_descr() &&
+                    cont.exact_tp == rt::get_array_type() && cont.elem_vt == ValType::Float64) {
+                    uint16_t slow_a = mp.new_label(), done_a = mp.new_label(), nn_a = mp.new_label();
+                    uint16_t fv = to_f64(val);
+                    mp.br_cmp(CondCode::Ne, mp.ld_i64(cont.vreg, 8, cur_line),
+                              mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(rt::get_array_type()), "array_type"), cur_line), slow_a, cur_line);
+                    mp.br_cmp(CondCode::Ne, mp.ld_i64(cont.vreg, 40, cur_line),
+                              mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(rt::get_array_double_descr()), "array_d_descr"), cur_line), slow_a, cur_line);
+                    uint16_t sz = mp.ld_i64(cont.vreg, 16, cur_line), idx = mp.new_vreg(false);
+                    mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = sub.vreg, .py_line = cur_line});
+                    mp.br_cmp_imm(CondCode::Ge, idx, 0, nn_a, cur_line);
+                    mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = mp.bin_i64(MachOp::AddI64, idx, sz, cur_line), .py_line = cur_line});
+                    mp.mark(nn_a, cur_line);
+                    mp.br_cmp_imm(CondCode::Lt, idx, 0, slow_a, cur_line);
+                    mp.br_cmp(CondCode::Ge, idx, sz, slow_a, cur_line);
+                    uint16_t base = mp.ld_i64(cont.vreg, 24, cur_line);
+                    uint16_t ptr = mp.bin_i64(MachOp::AddI64, base, mp.bin_i64(MachOp::ShlI64, idx, mp.imm_i64(3, cur_line), cur_line), cur_line);
+                    mp.emit({.op = MachOp::StoreF64, .lhs = ptr, .rhs = fv, .imm32 = 0, .py_line = cur_line});
+                    emit_ssa_rec(SsaOp::StoreArrayF64, ValType::Unknown);
+                    mp.jmp(done_a, cur_line);
+                    mp.mark(slow_a, cur_line);
+                    uint16_t ok_s = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_store_subscr),
+                                                "fulmen_rt_store_subscr", {cont.vreg, box_val(sub), box_val(BVal::make_f64(fv))}, cur_line, true);
+                    mp.emit({.op = MachOp::BranchZero, .lhs = ok_s, .target_label = lbl_callee_exc, .py_line = cur_line});
+                    mp.mark(done_a, cur_line);
+                    break;
+                }
+                if (cont.kind == BKind::PyObj && cont.exact_tp && (cont.exact_tp->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
+                    PyObject* si = _PyType_Lookup(cont.exact_tp, PyUnicode_InternFromString("__setitem__"));
+                    if (si && PyFunction_Check(si)) {
+                        auto* sfn = reinterpret_cast<PyFunctionObject*>(si);
+                        auto* sco = reinterpret_cast<PyCodeObject*>(sfn->func_code);
+                        if (can_inline_callee(sfn, sco, depth + 1)) {
+                            Checkpoint ck = save_ckpt();
+                            std::vector<BVal> iargs = {cont, sub, val};
+                            BVal dummy_ret;
+                            if (resolve_inline_args(sfn, sco, iargs) &&
+                                compile_frame(sfn, sco, iargs, {}, mut_attrs, depth + 1, dummy_ret) && !retry_without_sroa) {
+                                unit.intrinsics.push_back({cur_line, "inline_py_func", "__setitem__"});
+                                break;
+                            }
+                            restore_ckpt(ck);
+                        }
+                    }
+                }
+                if (cont.kind == BKind::PyObj && (cont.exact_tp == &PyList_Type || raw_op == STORE_SUBSCR_LIST_INT) &&
+                    sub.kind == BKind::Scalar && (sub.vt == ValType::Int64 || sub.vt == ValType::Bool)) {
+                    if (val.kind == BKind::Scalar && val.vt == ValType::Int64) {
+                        uint16_t ok_i = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_list_store_i64),
+                                                    "fulmen_rt_list_store_i64", {cont.vreg, sub.vreg, val.vreg}, cur_line);
+                        mp.emit({.op = MachOp::BranchZero, .lhs = ok_i, .target_label = lbl_callee_exc, .py_line = cur_line});
+                        emit_ssa_rec(SsaOp::StoreArrayI32, ValType::Unknown);
+                        ++unit.fast_ops;
+                        break;
+                    }
+                    if (val.kind == BKind::Scalar && val.vt == ValType::Float64) {
+                        uint16_t slow_s = mp.new_label(), fallback_s = mp.new_label(), s_done = mp.new_label();
+                        mp.br_cmp(CondCode::Ne, mp.ld_i64(cont.vreg, 8, cur_line), mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(&PyList_Type), "PyList_Type"), cur_line), fallback_s, cur_line);
+                        uint16_t sz = mp.ld_i64(cont.vreg, 16, cur_line), idx = mp.new_vreg(false);
+                        mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = sub.vreg, .py_line = cur_line});
+                        uint16_t nn = mp.new_label();
+                        mp.br_cmp_imm(CondCode::Ge, idx, 0, nn, cur_line);
+                        mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = mp.bin_i64(MachOp::AddI64, idx, sz, cur_line), .py_line = cur_line});
+                        mp.mark(nn, cur_line);
+                        mp.br_cmp_imm(CondCode::Lt, idx, 0, fallback_s, cur_line);
+                        mp.br_cmp(CondCode::Ge, idx, sz, fallback_s, cur_line);
+                        uint16_t items = mp.ld_i64(cont.vreg, 24, cur_line);
+                        uint16_t cur_it = mp.ld_i64(mp.bin_i64(MachOp::AddI64, items, mp.bin_i64(MachOp::ShlI64, idx, mp.imm_i64(3, cur_line), cur_line), cur_line), 0, cur_line);
+                        mp.br_cmp(CondCode::Ne, mp.ld_i64(cur_it, 8, cur_line), mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(&PyFloat_Type), "PyFloat_Type"), cur_line), slow_s, cur_line);
+                        emit_branch_if_refcnt_not_one(cur_it, slow_s);
+                        mp.st_f64(cur_it, 16, val.vreg, cur_line);
+                        emit_ssa_rec(SsaOp::StoreArrayF64, ValType::Unknown);
+                        ++unit.fast_ops;
+                        mp.jmp(s_done, cur_line);
+
+                        mp.mark(slow_s, cur_line);
+                        uint16_t fb = mp.new_vreg(false);
+                        mp.emit({.op = MachOp::BitcastF64ToI64, .dst = fb, .lhs = val.vreg, .py_line = cur_line});
+                        uint16_t ok1 = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_list_store_f64_slow), "fulmen_rt_list_store_f64_slow", {cont.vreg, idx, fb}, cur_line, true);
+                        mp.emit({.op = MachOp::BranchZero, .lhs = ok1, .target_label = lbl_callee_exc, .py_line = cur_line});
+                        mp.jmp(s_done, cur_line);
+
+                        mp.mark(fallback_s, cur_line);
+                        uint16_t ok2 = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_store_subscr), "fulmen_rt_store_subscr", {cont.vreg, box_val(sub), box_val(val)}, cur_line, true);
+                        mp.emit({.op = MachOp::BranchZero, .lhs = ok2, .target_label = lbl_callee_exc, .py_line = cur_line});
+                        mp.mark(s_done, cur_line);
+                        break;
+                    }
+                    // Fast inline Bool / PyObj list element overwrite (`self._free_rows[r] = v`, `self._piles[pile] = disk`, `balls[i] = b`)!
+                    uint16_t nv_o = box_val(val);
+                    uint16_t fallback_o = mp.new_label(), o_done = mp.new_label();
+                    mp.br_cmp(CondCode::Ne, mp.ld_i64(cont.vreg, 8, cur_line), mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(&PyList_Type), "PyList_Type"), cur_line), fallback_o, cur_line);
                     uint16_t sz = mp.ld_i64(cont.vreg, 16, cur_line), idx = mp.new_vreg(false);
                     mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = sub.vreg, .py_line = cur_line});
                     uint16_t nn = mp.new_label();
                     mp.br_cmp_imm(CondCode::Ge, idx, 0, nn, cur_line);
                     mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = mp.bin_i64(MachOp::AddI64, idx, sz, cur_line), .py_line = cur_line});
                     mp.mark(nn, cur_line);
-                    mp.br_cmp_imm(CondCode::Lt, idx, 0, fallback_s, cur_line);
-                    mp.br_cmp(CondCode::Ge, idx, sz, fallback_s, cur_line);
+                    mp.br_cmp_imm(CondCode::Lt, idx, 0, fallback_o, cur_line);
+                    mp.br_cmp(CondCode::Ge, idx, sz, fallback_o, cur_line);
                     uint16_t items = mp.ld_i64(cont.vreg, 24, cur_line);
-                    uint16_t cur_it = mp.ld_i64(mp.bin_i64(MachOp::AddI64, items, mp.bin_i64(MachOp::ShlI64, idx, mp.imm_i64(3, cur_line), cur_line), cur_line), 0, cur_line);
-                    mp.br_cmp(CondCode::Ne, mp.ld_i64(cur_it, 8, cur_line), mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(&PyFloat_Type), "PyFloat_Type"), cur_line), slow_s, cur_line);
-                    emit_branch_if_refcnt_not_one(cur_it, slow_s);
-                    mp.st_f64(cur_it, 16, val.vreg, cur_line);
-                    emit_ssa_rec(SsaOp::StoreArrayF64, ValType::Unknown);
-                    mp.jmp(s_done, cur_line);
+                    uint16_t slot_p = mp.bin_i64(MachOp::AddI64, items, mp.bin_i64(MachOp::ShlI64, idx, mp.imm_i64(3, cur_line), cur_line), cur_line);
+                    uint16_t old_o = mp.ld_i64(slot_p, 0, cur_line);
+                    if (!(val.kind == BKind::Scalar && val.vt == ValType::Bool)) emit_inline_incref(nv_o);
+                    mp.st_i64(slot_p, 0, nv_o, cur_line);
+                    emit_inline_decref(old_o);
+                    ++unit.fast_ops;
+                    mp.jmp(o_done, cur_line);
 
-                    mp.mark(slow_s, cur_line);
-                    uint16_t fb = mp.new_vreg(false);
-                    mp.emit({.op = MachOp::BitcastF64ToI64, .dst = fb, .lhs = val.vreg, .py_line = cur_line});
-                    uint16_t ok1 = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_list_store_f64_slow), "fulmen_rt_list_store_f64_slow", {cont.vreg, idx, fb}, cur_line, true);
-                    mp.emit({.op = MachOp::BranchZero, .lhs = ok1, .target_label = lbl_callee_exc, .py_line = cur_line});
-                    mp.jmp(s_done, cur_line);
-
-                    mp.mark(fallback_s, cur_line);
-                    uint16_t ok2 = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_store_subscr), "fulmen_rt_store_subscr", {cont.vreg, box_val(sub), box_val(val)}, cur_line, true);
-                    mp.emit({.op = MachOp::BranchZero, .lhs = ok2, .target_label = lbl_callee_exc, .py_line = cur_line});
-                    mp.mark(s_done, cur_line);
+                    mp.mark(fallback_o, cur_line);
+                    uint16_t ok_fb = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_store_subscr), "fulmen_rt_store_subscr", {cont.vreg, box_val(sub), nv_o}, cur_line, true);
+                    mp.emit({.op = MachOp::BranchZero, .lhs = ok_fb, .target_label = lbl_callee_exc, .py_line = cur_line});
+                    mp.mark(o_done, cur_line);
                     break;
                 }
+                ++unit.generic_fallback_ops;
                 uint16_t ok = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_store_subscr),
                                           "fulmen_rt_store_subscr", {box_val(cont), box_val(sub), box_val(val)}, cur_line);
                 mp.emit({.op = MachOp::BranchZero, .lhs = ok, .target_label = lbl_callee_exc, .py_line = cur_line});
@@ -1526,7 +3142,9 @@ bool MixedSsaCompiler::compile_frame(
                         stk.push_back(BVal::make_i64(d));
                     }
                 } else {
-                    stk.push_back(eval_binary_op(10, BVal::make_i64(mp.imm_i64(0, cur_line), true, 0), x));
+                    uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&PyNumber_Negative), "PyNumber_Negative", {box_val(x)}, cur_line);
+                    mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
+                    stk.push_back(BVal::make_obj(keep_in_nursery(r)));
                 }
                 break;
             }
@@ -1556,13 +3174,13 @@ bool MixedSsaCompiler::compile_frame(
             case BINARY_OP: {
                 if (stk.size() < 2) return false;
                 BVal r = pop1(), l = pop1();
-                stk.push_back(eval_binary_op(a, l, r));
+                stk.push_back(eval_binary_op(a, l, r, raw_op, depth));
                 break;
             }
             case COMPARE_OP: {
                 if (stk.size() < 2) return false;
                 BVal r = pop1(), l = pop1();
-                stk.push_back(eval_compare_op(a, l, r));
+                stk.push_back(eval_compare_op(a, l, r, raw_op));
                 break;
             }
             case IS_OP: {
@@ -1594,13 +3212,24 @@ bool MixedSsaCompiler::compile_frame(
                 for (int i = a - 1; i >= 0; --i) {
                     BVal el = pop1();
                     if (el.kind == BKind::Scalar) { vt.agg_v[size_t(i)] = el.vreg; vt.agg_vt[size_t(i)] = el.vt; }
-                    else { vt.agg_v[size_t(i)] = box_val(el); vt.agg_vt[size_t(i)] = ValType::PyObj; }
+                    else {
+                        vt.agg_v[size_t(i)] = box_val(el); vt.agg_vt[size_t(i)] = ValType::PyObj;
+                        vt.agg_tp[size_t(i)] = el.exact_tp; vt.agg_evt[size_t(i)] = el.elem_vt;
+                    }
                 }
                 stk.push_back(vt);
                 break;
             }
             case BUILD_LIST: {
                 if (a < 0 || a > 8 || int(stk.size()) < a) return false;
+                if (a == 1) {
+                    BVal el = pop1();
+                    BVal vl; vl.kind = BKind::VirtList1; vl.agg_n = 1;
+                    if (el.kind == BKind::Scalar) { vl.agg_v[0] = el.vreg; vl.agg_vt[0] = el.vt; }
+                    else { vl.agg_v[0] = box_val(el); vl.agg_vt[0] = ValType::PyObj; vl.known_const = el.known_const; vl.agg_tp[0] = el.exact_tp; }
+                    stk.push_back(vl);
+                    break;
+                }
                 std::array<uint16_t, 8> items{};
                 for (int i = a - 1; i >= 0; --i) items[size_t(i)] = box_val(pop1());
                 uint16_t stg = mp.slot_addr(vc_slot, 0, cur_line);
@@ -1641,35 +3270,77 @@ bool MixedSsaCompiler::compile_frame(
                         ValType vt = seq.agg_vt[size_t(i)];
                         BVal el; el.kind = (vt == ValType::PyObj) ? BKind::PyObj : BKind::Scalar;
                         el.vt = vt; el.vreg = seq.agg_v[size_t(i)];
+                        el.exact_tp = seq.agg_tp[size_t(i)]; el.elem_vt = seq.agg_evt[size_t(i)];
                         stk.push_back(el);
                     }
                     break;
                 }
-                seen_side_effect = true;
                 uint16_t so = box_val(seq);
-                uint16_t stg = mp.slot_addr(vc_slot, 0, cur_line);
-                uint16_t ok = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_unpack_seq),
-                                          "fulmen_rt_unpack_seq", {so, stg, mp.imm_i64(a, cur_line)}, cur_line);
-                mp.emit({.op = MachOp::BranchZero, .lhs = ok, .target_label = lbl_callee_exc, .py_line = cur_line});
                 std::array<uint16_t, 8> raw{};
-                for (int i = 0; i < a; ++i) raw[size_t(i)] = mp.ld_i64(stg, i * 8, cur_line);
-                for (int i = a - 1; i >= 0; --i) {
-                    uint16_t el_o = keep_in_nursery(raw[size_t(i)]);
-                    if (seq.elem_vt == ValType::Float64) stk.push_back(BVal::make_f64(emit_unbox_f64(mp, el_o, ok_slot, lbl_bail_type, cur_line, true)));
-                    else if (seq.elem_vt == ValType::Int64) stk.push_back(BVal::make_i64(emit_unbox_i64(mp, el_o, ok_slot, lbl_bail_type, cur_line)));
-                    else stk.push_back(BVal::make_obj(el_o));
+                if (a >= 1 && a <= 4 && (raw_op == UNPACK_SEQUENCE_TWO_TUPLE || raw_op == UNPACK_SEQUENCE_TUPLE || raw_op == UNPACK_SEQUENCE_LIST)) {
+                    const bool is_tup = (raw_op != UNPACK_SEQUENCE_LIST);
+                    PyTypeObject* exp_tp = is_tup ? &PyTuple_Type : &PyList_Type;
+                    uint16_t slow_u = mp.new_label(), done_u = mp.new_label();
+                    for (int i = 0; i < a; ++i) raw[size_t(i)] = mp.new_vreg(false);
+                    mp.br_cmp(CondCode::Ne, mp.ld_i64(so, 8, cur_line),
+                              mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(exp_tp), is_tup ? "PyTuple_Type" : "PyList_Type"), cur_line), slow_u, cur_line);
+                    mp.br_cmp_imm(CondCode::Ne, mp.ld_i64(so, 16, cur_line), a, slow_u, cur_line);
+                    uint16_t items_base = is_tup ? so : mp.ld_i64(so, 24, cur_line);
+                    int32_t base_off = is_tup ? 32 : 0;
+                    for (int i = 0; i < a; ++i) {
+                        uint16_t v = mp.ld_i64(items_base, base_off + i * 8, cur_line);
+                        mp.emit({.op = MachOp::MovReg, .dst = raw[size_t(i)], .lhs = v, .py_line = cur_line});
+                    }
+                    ++unit.fast_ops;
+                    mp.jmp(done_u, cur_line);
+                    mp.mark(slow_u, cur_line);
+                    seen_side_effect = true;
+                    uint16_t stg = mp.slot_addr(vc_slot, 0, cur_line);
+                    uint16_t ok = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_unpack_seq),
+                                              "fulmen_rt_unpack_seq", {so, stg, mp.imm_i64(a, cur_line)}, cur_line, true);
+                    mp.emit({.op = MachOp::BranchZero, .lhs = ok, .target_label = lbl_callee_exc, .py_line = cur_line});
+                    for (int i = 0; i < a; ++i)
+                        mp.emit({.op = MachOp::MovReg, .dst = raw[size_t(i)], .lhs = keep_in_nursery(mp.ld_i64(stg, i * 8, cur_line)), .py_line = cur_line});
+                    mp.mark(done_u, cur_line);
+                    for (int i = a - 1; i >= 0; --i) {
+                        uint16_t el_o = raw[size_t(i)];
+                        if (seq.elem_vt == ValType::Float64) stk.push_back(BVal::make_f64(to_f64_ic_safe(BVal::make_obj(el_o, nullptr, nullptr, ValType::Unknown, nullptr, true))));
+                        else if (seq.elem_vt == ValType::Int64) stk.push_back(BVal::make_i64(to_i64(BVal::make_obj(el_o, nullptr, nullptr, ValType::Unknown, nullptr, true))));
+                        else stk.push_back(BVal::make_obj(el_o, nullptr, nullptr, ValType::Unknown, nullptr, true));
+                    }
+                } else {
+                    seen_side_effect = true;
+                    uint16_t stg = mp.slot_addr(vc_slot, 0, cur_line);
+                    uint16_t ok = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_unpack_seq),
+                                              "fulmen_rt_unpack_seq", {so, stg, mp.imm_i64(a, cur_line)}, cur_line);
+                    mp.emit({.op = MachOp::BranchZero, .lhs = ok, .target_label = lbl_callee_exc, .py_line = cur_line});
+                    for (int i = 0; i < a; ++i) raw[size_t(i)] = mp.ld_i64(stg, i * 8, cur_line);
+                    for (int i = a - 1; i >= 0; --i) {
+                        uint16_t el_o = keep_in_nursery(raw[size_t(i)]);
+                        if (seq.elem_vt == ValType::Float64) stk.push_back(BVal::make_f64(to_f64_ic_safe(BVal::make_obj(el_o))));
+                        else if (seq.elem_vt == ValType::Int64) stk.push_back(BVal::make_i64(to_i64(BVal::make_obj(el_o))));
+                        else stk.push_back(BVal::make_obj(el_o));
+                    }
                 }
                 break;
             }
             case GET_ITER: {
                 if (stk.empty()) return false;
                 BVal seq = pop1();
-                if (seq.kind == BKind::RangeIter) { stk.push_back(seq); stk.push_back(BVal::make_pad()); break; }
+                if (seq.kind == BKind::RangeIter || seq.kind == BKind::TensorIter || seq.kind == BKind::ListIter) { stk.push_back(seq); stk.push_back(BVal::make_pad()); break; }
+                if (seq.kind == BKind::TensorView && seq.rank_rem == 1 && seq.tensor_id >= 0) {
+                    uint16_t idx_v = mp.new_vreg(false);
+                    mp.emit({.op = MachOp::MovImm64, .dst = idx_v, .imm64 = 0, .py_line = cur_line});
+                    BVal tit; tit.kind = BKind::TensorIter; tit.vreg = idx_v; tit.aux_v1 = seq.vreg;
+                    tit.tensor_id = seq.tensor_id; tit.axis_idx = seq.axis_idx; tit.elem_vt = seq.elem_vt;
+                    stk.push_back(tit); stk.push_back(BVal::make_pad());
+                    break;
+                }
                 if (seq.kind == BKind::PyObj && seq.exact_tp == &PyList_Type) {
                     int ls = alloc_pyslot(); store_pyslot(ls, seq.vreg);
                     uint16_t idx_v = mp.new_vreg(false);
                     mp.emit({.op = MachOp::MovImm64, .dst = idx_v, .imm64 = 0, .py_line = cur_line});
-                    BVal lit; lit.kind = BKind::ListIter; lit.vreg = idx_v; lit.pyslot = ls; lit.elem_vt = seq.elem_vt;
+                    BVal lit; lit.kind = BKind::ListIter; lit.vreg = idx_v; lit.pyslot = ls; lit.elem_vt = seq.elem_vt; lit.proven_schema = seq.proven_schema; lit.sample_inst = seq.sample_inst;
                     stk.push_back(lit); stk.push_back(BVal::make_pad());
                     break;
                 }
@@ -1690,22 +3361,55 @@ bool MixedSsaCompiler::compile_frame(
                 if (!sync_to_join(tpc)) return false;
                 stk.pop_back();
                 if (it.kind == BKind::RangeIter) {
+                    if (depth == 0) (void)try_emit_spliced_vec_loop(ins_idx, it, dec_code, cfg, cur_locals, homes, co, fn);
                     mp.br_cmp(it.pos_step ? CondCode::Ge : CondCode::Le, it.vreg, it.aux_v1, pc_lbl[tpc], cur_line);
                     uint16_t cur_val = mp.new_vreg(false);
                     mp.emit({.op = MachOp::MovReg, .dst = cur_val, .lhs = it.vreg, .py_line = cur_line});
                     mp.emit({.op = MachOp::MovReg, .dst = it.vreg, .lhs = mp.bin_i64(MachOp::AddI64, it.vreg, it.aux_v2, cur_line), .py_line = cur_line});
+                    ++unit.fast_ops;
                     stk.push_back(BVal::make_i64(cur_val));
+                } else if (it.kind == BKind::TensorIter) {
+                    const auto& ti = tensors[size_t(it.tensor_id)];
+                    uint16_t sz = ti.v_dims[size_t(it.axis_idx)];
+                    mp.br_cmp(CondCode::Ge, it.vreg, sz, pc_lbl[tpc], cur_line);
+                    uint16_t cur_idx = mp.new_vreg(false);
+                    mp.emit({.op = MachOp::MovReg, .dst = cur_idx, .lhs = it.vreg, .py_line = cur_line});
+                    uint16_t ptr = mp.bin_i64(MachOp::AddI64, it.aux_v1, mp.bin_i64(MachOp::ShlI64, cur_idx, mp.imm_i64(3, cur_line), cur_line), cur_line);
+                    mp.emit({.op = MachOp::MovReg, .dst = it.vreg, .lhs = mp.add_imm(cur_idx, 1, cur_line), .py_line = cur_line});
+                    ++unit.fast_ops;
+                    if (it.elem_vt == ValType::Float64) stk.push_back(BVal::make_f64(mp.ld_f64(ptr, 0, cur_line)));
+                    else if (it.elem_vt == ValType::Bool) stk.push_back(BVal::make_bool(mp.ld_i64(ptr, 0, cur_line)));
+                    else stk.push_back(BVal::make_i64(mp.ld_i64(ptr, 0, cur_line)));
                 } else if (it.kind == BKind::ListIter) {
                     uint16_t lo = load_pyslot(it.pyslot);
                     mp.br_cmp(CondCode::Ne, mp.ld_i64(lo, 8, cur_line), mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(&PyList_Type), "PyList_Type"), cur_line), lbl_bail_type, cur_line);
                     uint16_t sz = mp.ld_i64(lo, 16, cur_line);
                     mp.br_cmp(CondCode::Ge, it.vreg, sz, pc_lbl[tpc], cur_line);
+                    uint16_t cur_idx = mp.new_vreg(false);
+                    mp.emit({.op = MachOp::MovReg, .dst = cur_idx, .lhs = it.vreg, .py_line = cur_line});
                     uint16_t items = mp.ld_i64(lo, 24, cur_line);
-                    uint16_t raw = mp.ld_i64(mp.bin_i64(MachOp::AddI64, items, mp.bin_i64(MachOp::ShlI64, it.vreg, mp.imm_i64(3, cur_line), cur_line), cur_line), 0, cur_line);
-                    mp.emit({.op = MachOp::MovReg, .dst = it.vreg, .lhs = mp.add_imm(it.vreg, 1, cur_line), .py_line = cur_line});
-                    if (it.elem_vt == ValType::Float64) stk.push_back(BVal::make_f64(emit_unbox_f64(mp, raw, ok_slot, lbl_bail_type, cur_line, true)));
-                    else if (it.elem_vt == ValType::Int64) stk.push_back(BVal::make_i64(emit_unbox_i64(mp, raw, ok_slot, lbl_bail_type, cur_line)));
-                    else stk.push_back(BVal::make_obj(keep_in_nursery(emit_inline_incref(raw))));
+                    uint16_t raw = mp.ld_i64(mp.bin_i64(MachOp::AddI64, items, mp.bin_i64(MachOp::ShlI64, cur_idx, mp.imm_i64(3, cur_line), cur_line), cur_line), 0, cur_line);
+                    mp.emit({.op = MachOp::MovReg, .dst = it.vreg, .lhs = mp.add_imm(cur_idx, 1, cur_line), .py_line = cur_line});
+                    BVal ev;
+                    if (!seen_side_effect && it.elem_vt == ValType::Float64) ev = BVal::make_f64(emit_unbox_f64(mp, raw, ok_slot, lbl_bail_type, cur_line, true));
+                    else if (!seen_side_effect && it.elem_vt == ValType::Int64) ev = BVal::make_i64(emit_unbox_i64(mp, raw, ok_slot, lbl_bail_type, cur_line));
+                    else if (it.elem_vt == ValType::Float64) ev = BVal::make_f64(to_f64_ic_safe(BVal::make_obj(raw)));
+                    else {
+                        ev = BVal::make_obj(raw, nullptr,
+                                            it.proven_schema ? reinterpret_cast<PyTypeObject*>(it.sample_inst) : nullptr,
+                                            ValType::Unknown, nullptr, true);
+                        ev.proven_schema = it.proven_schema;
+                    }
+                    ++unit.fast_ops;
+                    if (it.slice_mask == 1) {
+                        BVal vt; vt.kind = BKind::VirtTuple; vt.agg_n = 2;
+                        vt.agg_v[0] = cur_idx; vt.agg_vt[0] = ValType::Int64;
+                        if (ev.kind == BKind::Scalar) { vt.agg_v[1] = ev.vreg; vt.agg_vt[1] = ev.vt; }
+                        else { vt.agg_v[1] = ev.vreg; vt.agg_vt[1] = ValType::PyObj; vt.agg_tp[1] = ev.exact_tp; vt.agg_evt[1] = ev.elem_vt; }
+                        stk.push_back(vt);
+                    } else {
+                        stk.push_back(ev);
+                    }
                 } else if (it.kind == BKind::GenIter) {
                     seen_side_effect = true;
                     uint16_t nx = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_iter_next), "fulmen_rt_iter_next", {load_pyslot(it.pyslot)}, cur_line);
@@ -1737,10 +3441,22 @@ bool MixedSsaCompiler::compile_frame(
                     uint16_t cur_v = mp.new_vreg(false);
                     mp.emit({.op = MachOp::MovReg, .dst = cur_v, .lhs = start_i, .py_line = cur_line});
                     BVal ri; ri.kind = BKind::RangeIter; ri.vreg = cur_v; ri.aux_v1 = stop_i;
-                    ri.aux_v2 = mp.imm_i64(step_c, cur_line); ri.pos_step = (step_c > 0);
+                    ri.aux_v2 = mp.imm_i64(step_c, cur_line); ri.pos_step = (step_c > 0); ri.has_ci = true; ri.ci = step_c;
                     stk.push_back(ri);
                     break;
                 }
+                if (!kwn && a == 1 && self_v.kind == BKind::NullMarker && fn_v.known_const == reinterpret_cast<PyObject*>(&PyEnum_Type) &&
+                    next_b == GET_ITER && !cfg.join_pcs.count(npc) &&
+                    pargs[0].kind == BKind::PyObj && pargs[0].exact_tp == &PyList_Type) {
+                    int ls = alloc_pyslot(); store_pyslot(ls, pargs[0].vreg);
+                    uint16_t idx_v = mp.new_vreg(false);
+                    mp.emit({.op = MachOp::MovImm64, .dst = idx_v, .imm64 = 0, .py_line = cur_line});
+                    BVal lit; lit.kind = BKind::ListIter; lit.vreg = idx_v; lit.pyslot = ls;
+                    lit.elem_vt = pargs[0].elem_vt; lit.slice_mask = 1;
+                    stk.push_back(lit);
+                    break;
+                }
+                pin_borrowed_before_mutation();
                 const bool discard_res = (next_b == POP_TOP && !cfg.join_pcs.count(npc));
                 BVal cv = eval_call(fn_v, self_v, pargs, kwn, mut_attrs, depth, discard_res);
                 if (cv.kind == BKind::NullMarker) return false;
@@ -1828,8 +3544,30 @@ bool MixedSsaCompiler::compile_frame(
                     mp.emit({.op = MachOp::MovReg, .dst = v_ret_obj, .lhs = ro, .py_line = cur_line});
                     mp.jmp(lbl_func_ret, cur_line);
                 } else {
-                    if (++inline_ret_count > 1) return false;
-                    single_inline_ret = rv;
+                    ++inline_ret_count;
+                    if (inline_ret_count == 1) {
+                        if (rv.kind == BKind::Scalar) {
+                            uint16_t mv = mp.new_vreg(rv.vt == ValType::Float64);
+                            mp.emit({.op = (rv.vt == ValType::Float64) ? MachOp::MovF64 : MachOp::MovReg, .dst = mv, .lhs = rv.vreg, .py_line = cur_line});
+                            single_inline_ret = (rv.vt == ValType::Float64) ? BVal::make_f64(mv) : (rv.vt == ValType::Bool ? BVal::make_bool(mv) : BVal::make_i64(mv));
+                        } else if (rv.kind == BKind::PyObj) {
+                            uint16_t mv = mp.new_vreg(false);
+                            mp.emit({.op = MachOp::MovReg, .dst = mv, .lhs = rv.vreg, .py_line = cur_line});
+                            single_inline_ret = BVal::make_obj(mv, nullptr, rv.exact_tp, rv.elem_vt, nullptr, rv.borrowed);
+                        } else {
+                            single_inline_ret = rv;
+                        }
+                    } else if (single_inline_ret.kind == BKind::Scalar && rv.kind == BKind::Scalar && single_inline_ret.vt == rv.vt) {
+                        mp.emit({.op = (rv.vt == ValType::Float64) ? MachOp::MovF64 : MachOp::MovReg,
+                                 .dst = single_inline_ret.vreg, .lhs = rv.vreg, .py_line = cur_line});
+                    } else if (single_inline_ret.kind == BKind::PyObj && (rv.kind == BKind::PyObj || rv.kind == BKind::Scalar)) {
+                        uint16_t ro = box_val(rv);
+                        mp.emit({.op = MachOp::MovReg, .dst = single_inline_ret.vreg, .lhs = ro, .py_line = cur_line});
+                        if (single_inline_ret.exact_tp != rv.exact_tp) single_inline_ret.exact_tp = nullptr;
+                        single_inline_ret.borrowed = true;
+                    } else {
+                        return false;
+                    }
                     mp.jmp(inline_done_lbl, cur_line);
                 }
                 dead = true;
@@ -1850,12 +3588,67 @@ bool MixedSsaCompiler::compile_frame(
     return true;
 }
 
+
+inline bool is_pure_compute_bytecode(PyFunctionObject* fn, PyCodeObject* co, int depth = 0) noexcept {
+    if (!co || depth > 3) return false;
+    bool ok = true;
+    PyObject* last_global = nullptr;
+    rt::for_each_bytecode(co, [&](const rt::DecodedBc& ins) {
+        const uint8_t b = ins.base_op;
+        const int a = ins.arg;
+        if (b == STORE_SLICE || b == LIST_APPEND || b == SET_ADD || b == MAP_ADD ||
+            b == LOAD_SUPER_ATTR || b == STORE_GLOBAL || b == RAISE_VARARGS) {
+            ok = false; return false;
+        }
+        if (b == LOAD_GLOBAL && (a >> 1) < PyTuple_GET_SIZE(co->co_names)) {
+            last_global = PyTuple_GET_ITEM(co->co_names, a >> 1);
+            return true;
+        }
+        if (b == LOAD_ATTR && (a & 1)) {
+            // Method call on an object (other than math.xxx): conservatively not pure-tensor frame
+            const char* mn = ((a >> 1) < PyTuple_GET_SIZE(co->co_names)) ? PyUnicode_AsUTF8(PyTuple_GET_ITEM(co->co_names, a >> 1)) : nullptr;
+            if (!mn || (std::strcmp(mn, "sin") && std::strcmp(mn, "cos") && std::strcmp(mn, "sqrt") &&
+                        std::strcmp(mn, "exp") && std::strcmp(mn, "log") && std::strcmp(mn, "fabs") &&
+                        std::strcmp(mn, "pow") && std::strcmp(mn, "hypot") && std::strcmp(mn, "atan2"))) {
+                ok = false; return false;
+            }
+            last_global = PyTuple_GET_ITEM(co->co_names, a >> 1);
+            return true;
+        }
+        if (b == CALL_KW) { ok = false; return false; }
+        if (b == CALL) {
+            if (!last_global || !PyUnicode_Check(last_global)) { ok = false; return false; }
+            const char* gn = PyUnicode_AsUTF8(last_global);
+            bool pure_b = gn && (!std::strcmp(gn, "range") || !std::strcmp(gn, "len") || !std::strcmp(gn, "abs") ||
+                                 !std::strcmp(gn, "min") || !std::strcmp(gn, "max") || !std::strcmp(gn, "int") ||
+                                 !std::strcmp(gn, "float") || !std::strcmp(gn, "bool") || !std::strcmp(gn, "ord") ||
+                                 !std::strcmp(gn, "enumerate") || !std::strcmp(gn, "sin") || !std::strcmp(gn, "cos") ||
+                                 !std::strcmp(gn, "sqrt") || !std::strcmp(gn, "exp") || !std::strcmp(gn, "log") ||
+                                 !std::strcmp(gn, "fabs") || !std::strcmp(gn, "pow") || !std::strcmp(gn, "hypot") || !std::strcmp(gn, "atan2"));
+            if (!pure_b && fn && fn->func_globals) {
+                PyObject* g = PyDict_GetItemWithError(fn->func_globals, last_global); PyErr_Clear();
+                int ar = 0;
+                if (g && identify_libm(g, ar) != LibmId::None) pure_b = true;
+                else if (g && PyFunction_Check(g) && g != reinterpret_cast<PyObject*>(fn)) {
+                    auto* gfn = reinterpret_cast<PyFunctionObject*>(g);
+                    auto* gco = reinterpret_cast<PyCodeObject*>(gfn->func_code);
+                    if (Py_SIZE(gco) <= 180 && is_pure_compute_bytecode(gfn, gco, depth + 1)) pure_b = true;
+                }
+            }
+            last_global = nullptr;
+            if (!pure_b) { ok = false; return false; }
+        }
+        return true;
+    });
+    return ok;
+}
+
 } // namespace detail
 
 std::shared_ptr<CompiledPyUnit> compile_python_function(
     PyFunctionObject* func_obj, PyCodeObject* code_obj,
     PyObject* const* sample_args, Py_ssize_t nargs, uint64_t current_watcher_epoch,
-    fulmen::substrate::TargetArch target_arch, bool materialize_exec, bool allow_type_hints) {
+    fulmen::substrate::TargetArch target_arch, bool materialize_exec, bool allow_type_hints, bool require_profitable) {
     using namespace detail;
     using namespace fulmen::substrate;
 
@@ -1868,7 +3661,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
     unit->compile_watcher_epoch = current_watcher_epoch;
     unit->compiled_globals = func_obj ? func_obj->func_globals : nullptr;
 
-    if (!func_obj || !code_obj || nargs < 0 || nargs > 8 || code_obj->co_nlocalsplus > 64) {
+    if (!func_obj || !code_obj || nargs < 0 || nargs > 16 || code_obj->co_nlocalsplus > 64) {
         unit->artifact.error = "UNSUPPORTED_SIGNATURE";
         return unit;
     }
@@ -1877,10 +3670,22 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         ? extract_param_hints(func_obj, code_obj)
         : std::vector<ParamHint>(size_t(code_obj->co_argcount));
 
+    PyTypeObject* sample_self_tp = (nargs > 0 && sample_args && sample_args[0] && (Py_TYPE(sample_args[0])->tp_flags & Py_TPFLAGS_HEAPTYPE))
+        ? Py_TYPE(sample_args[0]) : nullptr;
+    bool self_has_subclasses = false;
+    if (sample_self_tp) {
+        if (PyObject* subs = PyObject_CallMethod(reinterpret_cast<PyObject*>(sample_self_tp), "__subclasses__", nullptr)) {
+            self_has_subclasses = PyList_Check(subs) && PyList_GET_SIZE(subs) > 0;
+            Py_DECREF(subs);
+        } else {
+            PyErr_Clear();
+        }
+    }
     std::unordered_set<std::string> mut_attrs;
     std::vector<bool> mut_params(static_cast<size_t>(nargs), false);
     bool has_self_rec = false;
-    scan_mutations(func_obj, 0, mut_attrs, mut_params, has_self_rec);
+    bool has_external_call = false;
+    scan_mutations(func_obj, 0, mut_attrs, mut_params, has_self_rec, sample_self_tp, &has_external_call);
 
     // Pass 1: L1-Tiled Google Highway Strip-Mined Loop (`8 KiB` / 1024-double tiles)
     if (try_compile_tiled_loop(func_obj, code_obj, hints, sample_args, nargs, target_arch, materialize_exec, *unit)) {
@@ -1905,6 +3710,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         fresh->compiled_globals = unit->compiled_globals;
 
         MixedSsaCompiler comp(func_obj, code_obj, *fresh, box_joins, en_sroa);
+        comp.target_arch = target_arch;
         comp.cur_line = uint32_t(code_obj->co_firstlineno);
         comp.mp.num_params = 4;
         comp.v_args = comp.mp.new_vreg(false);
@@ -1912,7 +3718,10 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         comp.v_ctx = comp.mp.new_vreg(false);
         comp.v_bail = comp.mp.new_vreg(false);
         comp.v_ref_mark = comp.mp.new_vreg(false);
+        comp.v_arena_mark = comp.mp.new_vreg(false);
         comp.v_ret_obj = comp.mp.new_vreg(false);
+        uint16_t lbl_arena_hook = comp.mp.new_label();
+        comp.mp.mark(lbl_arena_hook, comp.cur_line);
 
         comp.lbl_func_ret = comp.mp.new_label();
         uint16_t lbl_entry_bail = comp.mp.new_label();
@@ -1920,17 +3729,54 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         comp.lbl_bail_ovf = comp.mp.new_label();
         comp.lbl_raise_div0 = comp.mp.new_label();
         comp.lbl_callee_exc = comp.mp.new_label();
+        comp.lbl_prop_bail = comp.mp.new_label();
 
         const BytecodeCfg root_cfg = analyze_bytecode_cfg(code_obj);
+        fresh->has_loop = !root_cfg.loop_headers.empty();
+        const bool pure_compute = is_pure_compute_bytecode(func_obj, code_obj);
         uint64_t root_join_live = 0;
         for (Py_ssize_t jpc : root_cfg.join_pcs)
             if (auto it = root_cfg.live_in.find(jpc); it != root_cfg.live_in.end()) root_join_live |= it->second;
-        uint64_t must_pyslot_mask = 0;
+        uint64_t must_pyslot_mask = 0, returned_param_mask = 0;
+        int prev_ld = -1;
         rt::for_each_bytecode(code_obj, [&](const rt::DecodedBc& ins) {
             if ((ins.base_op == LOAD_FAST_CHECK || ins.base_op == LOAD_FAST_AND_CLEAR) && ins.arg >= 0 && ins.arg < 64)
                 must_pyslot_mask |= (1ULL << ins.arg);
+            if (ins.base_op == RETURN_VALUE && prev_ld >= 0 && prev_ld < 16)
+                returned_param_mask |= (1ULL << prev_ld);
+            prev_ld = (ins.base_op == LOAD_FAST || ins.base_op == LOAD_FAST_BORROW) ? ins.arg : -1;
             return true;
         });
+        FrameSlot tensor_desc_bank;
+        int num_tensor_descs = 0;
+        auto emit_tensor_unbox = [&](uint16_t list_vreg, const rt::ArenaTensorShape& shp) -> BVal {
+            if (!tensor_desc_bank.valid()) {
+                uint32_t cap = uint32_t(std::clamp<Py_ssize_t>(nargs + 2, 1, 16));
+                tensor_desc_bank = comp.mp.alloc_slot(cap * uint32_t(sizeof(ArenaTensorSlot)));
+            }
+            comp.used_local_arena = true;
+            const int d_idx = num_tensor_descs++;
+            uint16_t bank_base = comp.mp.slot_addr(tensor_desc_bank, 0, comp.cur_line);
+            uint16_t slot_ptr = (d_idx == 0) ? bank_base : comp.mp.add_imm(bank_base, int32_t(d_idx * sizeof(ArenaTensorSlot)), comp.cur_line);
+            int64_t spec = int64_t(shp.rank) | (int64_t(shp.elem_kind) << 8);
+            uint16_t ok_u = emit_c_call(comp.mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_unbox_arena_tensor),
+                                        "fulmen_rt_unbox_arena_tensor",
+                                        {list_vreg, slot_ptr, comp.mp.imm_i64(spec, comp.cur_line), bank_base, comp.mp.imm_i64(d_idx, comp.cur_line)}, comp.cur_line);
+            comp.mp.emit({.op = MachOp::BranchZero, .lhs = ok_u, .target_label = lbl_entry_bail, .py_line = comp.cur_line});
+            ArenaTensorInfo ti{};
+            ti.desc_slot = tensor_desc_bank; ti.desc_index = d_idx;
+            ti.rank = uint8_t(shp.rank); ti.elem_kind = shp.elem_kind;
+            ti.elem_vt = (shp.elem_kind == 1) ? ValType::Float64 : (shp.elem_kind == 3 ? ValType::Bool : ValType::Int64);
+            ti.is_param_backed = true;
+            ti.v_data = comp.mp.ld_i64(slot_ptr, 0, comp.cur_line);
+            for (int d = 0; d < shp.rank; ++d) {
+                ti.v_dims[size_t(d)] = comp.mp.ld_i64(slot_ptr, 16 + d * 8, comp.cur_line);
+                ti.v_strides[size_t(d)] = comp.mp.ld_i64(slot_ptr, 48 + d * 8, comp.cur_line);
+            }
+            int tid = int(comp.tensors.size());
+            comp.tensors.push_back(ti);
+            return BVal::make_tensor_view(ti.v_data, tid, ti.rank, 0, ti.elem_vt);
+        };
 
         std::vector<BVal> init_args(static_cast<size_t>(nargs));
         std::vector<LocalHome> root_homes(static_cast<size_t>(nargs));
@@ -1973,6 +3819,14 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                 fresh->used_type_hints = true;
                 comp.emit_ssa_rec(SsaOp::ParamBool, ValType::Bool);
                 handled = true;
+            } else if ((ph.kind == HintKind::ListF64 || ph.kind == HintKind::ListI64) && sa && PyList_CheckExact(sa) &&
+                       pure_compute && fresh->has_loop && !box_joins &&
+                       !((root_cfg.all_defs >> i) & 1ULL) && !((returned_param_mask >> i) & 1ULL) &&
+                       num_tensor_descs < 15 && rt::inspect_sample_list_tensor(sa).rank >= 1) {
+                init_args[size_t(i)] = emit_tensor_unbox(raw_a, rt::inspect_sample_list_tensor(sa));
+                fresh->used_type_hints = true;
+                comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
+                handled = true;
             } else if ((ph.kind == HintKind::ListF64 || ph.kind == HintKind::ListI64) && (!sa || PyList_CheckExact(sa))) {
                 guard_tp(&PyList_Type, "PyList_Type");
                 ValType evt = (ph.kind == HintKind::ListF64) ? ValType::Float64 : ValType::Int64;
@@ -2006,6 +3860,12 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                     init_args[size_t(i)] = BVal::make_f64(fv);
                     fresh->param_types[size_t(i)] = ValType::Float64;
                     comp.emit_ssa_rec(SsaOp::ParamFloat64, ValType::Float64);
+                } else if (allow_type_hints && sa && PyList_CheckExact(sa) &&
+                           pure_compute && fresh->has_loop && !box_joins &&
+                           !((root_cfg.all_defs >> i) & 1ULL) && !((returned_param_mask >> i) & 1ULL) &&
+                           num_tensor_descs < 15 && rt::inspect_sample_list_tensor(sa).rank >= 1) {
+                    init_args[size_t(i)] = emit_tensor_unbox(raw_a, rt::inspect_sample_list_tensor(sa));
+                    comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
                 } else if (allow_type_hints && sa && PyList_CheckExact(sa)) {
                     guard_tp(&PyList_Type, "PyList_Type");
                     ValType evt = ValType::Unknown;
@@ -2022,23 +3882,207 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                     }
                     init_args[size_t(i)] = BVal::make_obj(raw_a, nullptr, &PyList_Type, evt);
                     comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
-                } else if (allow_type_hints && sa && (Py_TYPE(sa)->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
+                } else if (allow_type_hints && sa && rt::get_array_type() && Py_TYPE(sa) == rt::get_array_type()) {
+                    guard_tp(rt::get_array_type(), "array.array");
+                    ValType evt = (rt::get_array_double_descr() && *reinterpret_cast<const void* const*>(reinterpret_cast<const char*>(sa) + 40) == rt::get_array_double_descr())
+                        ? ValType::Float64 : ValType::Unknown;
+                    init_args[size_t(i)] = BVal::make_obj(raw_a, nullptr, rt::get_array_type(), evt, sa);
+                    comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
+                } else if (allow_type_hints && sa && PyTuple_CheckExact(sa) && Py_SIZE(sa) >= 1 && Py_SIZE(sa) <= 4 && !((root_join_live >> i) & 1ULL)) {
+                    const Py_ssize_t tk = Py_SIZE(sa);
+                    guard_tp(&PyTuple_Type, "PyTuple_Type");
+                    comp.mp.br_cmp_imm(CondCode::Ne, comp.mp.ld_i64(raw_a, 16, comp.cur_line), int32_t(tk), lbl_entry_bail, comp.cur_line);
+                    BVal vt; vt.kind = BKind::VirtTuple; vt.agg_n = uint8_t(tk);
+                    for (Py_ssize_t ti = 0; ti < tk; ++ti) {
+                        PyObject* tel = PyTuple_GET_ITEM(sa, ti);
+                        uint16_t tev = comp.mp.ld_i64(raw_a, int32_t(32 + ti * 8), comp.cur_line);
+                        if (PyLong_CheckExact(tel) && !PyBool_Check(tel)) {
+                            vt.agg_v[size_t(ti)] = emit_unbox_i64(comp.mp, tev, comp.ok_slot, lbl_entry_bail, comp.cur_line);
+                            vt.agg_vt[size_t(ti)] = ValType::Int64;
+                        } else if (PyFloat_CheckExact(tel)) {
+                            vt.agg_v[size_t(ti)] = emit_unbox_f64(comp.mp, tev, comp.ok_slot, lbl_entry_bail, comp.cur_line, true);
+                            vt.agg_vt[size_t(ti)] = ValType::Float64;
+                        } else if (PyList_CheckExact(tel)) {
+                            comp.keep_py_ref(reinterpret_cast<PyObject*>(&PyList_Type));
+                            comp.mp.br_cmp(CondCode::Ne, comp.mp.ld_i64(tev, 8, comp.cur_line),
+                                           comp.mp.ld_cp(comp.mp.add_const_u64(reinterpret_cast<uint64_t>(&PyList_Type), "PyList_Type"), comp.cur_line), lbl_entry_bail, comp.cur_line);
+                            ValType levt = ValType::Unknown;
+                            if (Py_SIZE(tel) > 0) {
+                                bool af = true, ai = true;
+                                Py_ssize_t lim = std::min<Py_ssize_t>(Py_SIZE(tel), 8);
+                                for (Py_ssize_t q = 0; q < lim; ++q) {
+                                    PyObject* le = PyList_GET_ITEM(tel, q);
+                                    af &= PyFloat_CheckExact(le);
+                                    ai &= (PyLong_CheckExact(le) && !PyBool_Check(le));
+                                }
+                                if (af) levt = ValType::Float64;
+                                else if (ai) levt = ValType::Int64;
+                            }
+                            vt.agg_v[size_t(ti)] = tev; vt.agg_vt[size_t(ti)] = ValType::PyObj;
+                            vt.agg_tp[size_t(ti)] = &PyList_Type; vt.agg_evt[size_t(ti)] = levt;
+                        } else {
+                            vt.agg_v[size_t(ti)] = tev; vt.agg_vt[size_t(ti)] = ValType::PyObj;
+                        }
+                    }
+                    init_args[size_t(i)] = vt;
+                    comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
+                } else if (allow_type_hints && i == 0 && sa && (Py_TYPE(sa)->tp_flags & Py_TPFLAGS_HEAPTYPE) && !self_has_subclasses) {
+                    // Guard leaf `self` class only; polymorphic base classes & non-self args use 4-Way PIC with zero bailouts!
                     guard_tp(Py_TYPE(sa), Py_TYPE(sa)->tp_name);
-                    init_args[size_t(i)] = BVal::make_obj(raw_a, nullptr, Py_TYPE(sa), ValType::Unknown, sa);
+                    init_args[size_t(i)] = BVal::make_obj(raw_a, nullptr, Py_TYPE(sa), ValType::Unknown, sa, true);
                     comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
                 } else {
-                    init_args[size_t(i)] = BVal::make_obj(raw_a);
+                    init_args[size_t(i)] = BVal::make_obj(raw_a, nullptr, nullptr, ValType::Unknown, nullptr, true);
                     comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
                 }
             }
+        }
+
+
+        // Prologue self-attribute hoisting & scalar field promotion (before lbl_prologue_hook -> 0-cost bailout!)
+        uint16_t v_self_raw = (nargs > 0) ? init_args[0].vreg : kInvalidVReg;
+        if (allow_type_hints && !has_external_call && !box_joins && nargs > 0 &&
+            init_args[0].kind == BKind::PyObj && init_args[0].exact_tp && init_args[0].sample_inst &&
+            !((root_cfg.all_defs >> 0) & 1ULL) &&
+            (init_args[0].exact_tp->tp_flags & Py_TPFLAGS_HEAPTYPE) && init_args[0].exact_tp->tp_version_tag != 0) {
+            comp.v_root_self = v_self_raw;
+            PyTypeObject* stp = init_args[0].exact_tp;
+            PyObject* sinst = init_args[0].sample_inst;
+            uint16_t otp = comp.mp.ld_i64(v_self_raw, 8, comp.cur_line), ver = comp.mp.new_vreg(false);
+            comp.mp.emit({.op = MachOp::LoadU32, .dst = ver, .lhs = otp, .imm32 = rt::kTpVersionOff, .py_line = comp.cur_line});
+            comp.mp.br_cmp_imm(CondCode::Ne, ver, int32_t(stp->tp_version_tag), lbl_entry_bail, comp.cur_line);
+            if (stp->tp_flags & Py_TPFLAGS_INLINE_VALUES) {
+                uint16_t vb = comp.mp.new_vreg(false);
+                comp.mp.emit({.op = MachOp::LoadU8, .dst = vb, .lhs = comp.mp.add_imm(v_self_raw, int32_t(stp->tp_basicsize), comp.cur_line), .imm32 = 3, .py_line = comp.cur_line});
+                comp.mp.emit({.op = MachOp::BranchZero, .lhs = vb, .target_label = lbl_entry_bail, .py_line = comp.cur_line});
+            }
+
+            std::unordered_set<std::string> seen_names;
+            rt::for_each_bytecode(code_obj, [&](const rt::DecodedBc& ins) {
+                if ((ins.base_op == LOAD_ATTR && !(ins.arg & 1)) || ins.base_op == STORE_ATTR) {
+                    int nidx = (ins.base_op == LOAD_ATTR) ? (ins.arg >> 1) : ins.arg;
+                    if (nidx < PyTuple_GET_SIZE(code_obj->co_names)) {
+                        PyObject* nm_o = PyTuple_GET_ITEM(code_obj->co_names, nidx);
+                        const char* nm_c = PyUnicode_AsUTF8(nm_o);
+                        if (!nm_c || seen_names.count(nm_c)) return true;
+                        seen_names.insert(nm_c);
+                        AttrLayout lay = resolve_attr_offset(stp, nm_o);
+                        PyObject* fv = peek_live_attr_value(sinst, lay);
+                        if (!lay.found || !fv) return true;
+
+                        if (!mut_attrs.count(nm_c)) {
+                            // Invariant self attribute!
+                            if (PyBool_Check(fv)) {
+                                uint16_t sv = comp.mp.ld_i64(v_self_raw, lay.offset, comp.cur_line);
+                                comp.mp.emit({.op = MachOp::BranchZero, .lhs = sv, .target_label = lbl_entry_bail, .py_line = comp.cur_line});
+                                comp.keep_py_ref(reinterpret_cast<PyObject*>(&PyBool_Type));
+                                comp.mp.br_cmp(CondCode::Ne, comp.mp.ld_i64(sv, 8, comp.cur_line),
+                                               comp.mp.ld_cp(comp.mp.add_const_u64(reinterpret_cast<uint64_t>(&PyBool_Type), "PyBool_Type"), comp.cur_line), lbl_entry_bail, comp.cur_line);
+                                uint16_t bv = comp.mp.new_vreg(false);
+                                comp.mp.emit({.op = MachOp::CmpI64, .cond = CondCode::Eq, .dst = bv, .lhs = sv, .rhs = comp.const_pyobj(Py_True, "Py_True"), .py_line = comp.cur_line});
+                                comp.hoisted_self_attrs[nm_c] = BVal::make_bool(bv);
+                            } else if (PyFloat_CheckExact(fv)) {
+                                uint16_t sv = comp.mp.ld_i64(v_self_raw, lay.offset, comp.cur_line);
+                                comp.mp.emit({.op = MachOp::BranchZero, .lhs = sv, .target_label = lbl_entry_bail, .py_line = comp.cur_line});
+                                comp.hoisted_self_attrs[nm_c] = BVal::make_f64(emit_unbox_f64(comp.mp, sv, comp.ok_slot, lbl_entry_bail, comp.cur_line, true));
+                            } else if (PyLong_CheckExact(fv)) {
+                                uint16_t sv = comp.mp.ld_i64(v_self_raw, lay.offset, comp.cur_line);
+                                comp.mp.emit({.op = MachOp::BranchZero, .lhs = sv, .target_label = lbl_entry_bail, .py_line = comp.cur_line});
+                                comp.hoisted_self_attrs[nm_c] = BVal::make_i64(emit_unbox_i64(comp.mp, sv, comp.ok_slot, lbl_entry_bail, comp.cur_line));
+                            } else if (fresh->has_loop && PyList_CheckExact(fv) && Py_SIZE(fv) > 0) {
+                                PyObject* el0 = PyList_GET_ITEM(fv, 0);
+                                if (el0 && (Py_TYPE(el0)->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
+                                    PyTypeObject* etp = Py_TYPE(el0);
+                                    bool all_same = true;
+                                    for (Py_ssize_t q = 1; q < Py_SIZE(fv); ++q) if (Py_TYPE(PyList_GET_ITEM(fv, q)) != etp) { all_same = false; break; }
+                                    if (all_same) {
+                                        std::vector<int32_t> f64_o, i64_o;
+                                        std::unordered_set<std::string> seen_ef;
+                                        rt::for_each_bytecode(code_obj, [&](const rt::DecodedBc& i2) {
+                                            if ((i2.base_op == LOAD_ATTR && !(i2.arg & 1)) || i2.base_op == STORE_ATTR) {
+                                                PyObject* fnm = PyTuple_GET_ITEM(code_obj->co_names, (i2.base_op == LOAD_ATTR) ? (i2.arg >> 1) : i2.arg);
+                                                const char* fnm_c = PyUnicode_AsUTF8(fnm);
+                                                if (!fnm_c || seen_ef.count(fnm_c)) return true;
+                                                seen_ef.insert(fnm_c);
+                                                AttrLayout elay = resolve_attr_offset(etp, fnm);
+                                                if (!elay.found) return true;
+                                                ValType fvt = infer_class_attr_hint(etp, fnm).vt;
+                                                if (fvt != ValType::Float64 && fvt != ValType::Int64) {
+                                                    if (PyObject* efv = peek_live_attr_value(el0, elay)) {
+                                                        if (PyFloat_CheckExact(efv)) fvt = ValType::Float64;
+                                                        else if (PyLong_CheckExact(efv) && !PyBool_Check(efv)) fvt = ValType::Int64;
+                                                    }
+                                                }
+                                                if (fvt == ValType::Float64) { f64_o.push_back(elay.offset); comp.cls_attr_scalars[etp][fnm_c] = ValType::Float64; }
+                                                else if (fvt == ValType::Int64) { i64_o.push_back(elay.offset); comp.cls_attr_scalars[etp][fnm_c] = ValType::Int64; }
+                                            }
+                                            return true;
+                                        });
+                                        uint16_t sv = comp.mp.ld_i64(v_self_raw, lay.offset, comp.cur_line);
+                                        comp.mp.emit({.op = MachOp::BranchZero, .lhs = sv, .target_label = lbl_entry_bail, .py_line = comp.cur_line});
+                                        FrameSlot os_slot = comp.mp.alloc_slot(uint32_t(std::max<size_t>((f64_o.size() + i64_o.size()) * 4, 8)));
+                                        uint16_t os_base = comp.mp.slot_addr(os_slot, 0, comp.cur_line);
+                                        for (size_t k = 0; k < f64_o.size(); ++k)
+                                            comp.mp.emit({.op = MachOp::StoreI32, .lhs = os_base, .rhs = comp.mp.imm_i64(f64_o[k], comp.cur_line), .imm32 = int32_t(k * 4), .py_line = comp.cur_line});
+                                        for (size_t k = 0; k < i64_o.size(); ++k)
+                                            comp.mp.emit({.op = MachOp::StoreI32, .lhs = os_base, .rhs = comp.mp.imm_i64(i64_o[k], comp.cur_line), .imm32 = int32_t((f64_o.size() + k) * 4), .py_line = comp.cur_line});
+                                        uint16_t i_ptr = comp.mp.add_imm(os_base, int32_t(f64_o.size() * 4), comp.cur_line);
+                                        uint16_t etp_v = comp.const_pyobj(reinterpret_cast<PyObject*>(etp), etp->tp_name);
+                                        uint16_t ok_v = emit_c_call(comp.mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_validate_obj_list),
+                                                                    "fulmen_rt_validate_obj_list",
+                                                                    {sv, etp_v, os_base, comp.mp.imm_i64(int64_t(f64_o.size()), comp.cur_line),
+                                                                     i_ptr, comp.mp.imm_i64(int64_t(i64_o.size()), comp.cur_line)}, comp.cur_line);
+                                        comp.mp.emit({.op = MachOp::BranchZero, .lhs = ok_v, .target_label = lbl_entry_bail, .py_line = comp.cur_line});
+                                        BVal lb = BVal::make_obj(sv, nullptr, &PyList_Type, ValType::Unknown, reinterpret_cast<PyObject*>(etp), true);
+                                        lb.proven_schema = true;
+                                        comp.hoisted_self_attrs[nm_c] = lb;
+                                    }
+                                } else {
+                                    // Homogeneous scalar/general list attribute on self (`self._v`, `self._free_rows`, `self._piles`)!
+                                    uint16_t sv = comp.mp.ld_i64(v_self_raw, lay.offset, comp.cur_line);
+                                    comp.mp.emit({.op = MachOp::BranchZero, .lhs = sv, .target_label = lbl_entry_bail, .py_line = comp.cur_line});
+                                    comp.keep_py_ref(reinterpret_cast<PyObject*>(&PyList_Type));
+                                    comp.mp.br_cmp(CondCode::Ne, comp.mp.ld_i64(sv, 8, comp.cur_line),
+                                                   comp.mp.ld_cp(comp.mp.add_const_u64(reinterpret_cast<uint64_t>(&PyList_Type), "PyList_Type"), comp.cur_line), lbl_entry_bail, comp.cur_line);
+                                    comp.hoisted_self_attrs[nm_c] = BVal::make_obj(sv, nullptr, &PyList_Type, ValType::Unknown, nullptr, true);
+                                }
+                            }
+                        } else if (!has_self_rec) {
+                            // Mutable scalar self field (e.g. Ball.bounce, Vec3.scale_in_place)!
+                            if (PyFloat_CheckExact(fv) || (PyLong_CheckExact(fv) && !PyBool_Check(fv))) {
+                                uint16_t sv = comp.mp.ld_i64(v_self_raw, lay.offset, comp.cur_line);
+                                comp.mp.emit({.op = MachOp::BranchZero, .lhs = sv, .target_label = lbl_entry_bail, .py_line = comp.cur_line});
+                                ValType fvt = PyFloat_CheckExact(fv) ? ValType::Float64 : ValType::Int64;
+                                uint16_t uv = (fvt == ValType::Float64)
+                                    ? emit_unbox_f64(comp.mp, sv, comp.ok_slot, lbl_entry_bail, comp.cur_line, false)
+                                    : emit_unbox_i64(comp.mp, sv, comp.ok_slot, lbl_entry_bail, comp.cur_line);
+                                uint16_t reg_v = comp.mp.new_vreg(fvt == ValType::Float64);
+                                comp.mp.emit({.op = (fvt == ValType::Float64) ? MachOp::MovF64 : MachOp::MovReg, .dst = reg_v, .lhs = uv, .py_line = comp.cur_line});
+                                comp.promoted_self_map[nm_c] = comp.promoted_self_fields.size();
+                                comp.promoted_self_fields.push_back({nm_o, lay.offset, fvt, reg_v, false});
+                            }
+                        }
+                    }
+                }
+                return true;
+            });
         }
 
         // Label-anchored hook after entry guards so nursery/pyslot prologue inserts without index arithmetic!
         comp.lbl_prologue_hook = comp.mp.new_label();
         comp.mp.mark(comp.lbl_prologue_hook, comp.cur_line);
         for (Py_ssize_t i = 0; i < nargs; ++i) {
-            if (!((root_join_live >> i) & 1ULL)) continue;
             const BVal& ia = init_args[size_t(i)];
+            if (ia.kind == BKind::TensorView) {
+                root_homes[size_t(i)].kind = HomeKind::TensorView;
+                root_homes[size_t(i)].vreg = ia.vreg;
+                root_homes[size_t(i)].tensor_id = ia.tensor_id;
+                root_homes[size_t(i)].rank_rem = ia.rank_rem;
+                root_homes[size_t(i)].axis_idx = ia.axis_idx;
+                root_homes[size_t(i)].elem_vt = ia.elem_vt;
+                continue;
+            }
+            if (!((root_join_live >> i) & 1ULL)) continue;
             const bool force_ps = ((must_pyslot_mask >> i) & 1ULL) != 0;
             if (!force_ps && ia.kind == BKind::Scalar) {
                 root_homes[size_t(i)].kind = (ia.vt == ValType::Float64) ? HomeKind::Float64 : (ia.vt == ValType::Bool ? HomeKind::Bool : HomeKind::Int64);
@@ -2069,8 +4113,14 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
             return fresh;
         }
 
-        const bool need_py_frame = comp.used_py_nursery || comp.num_pyslots > 0;
-        if (need_py_frame) {
+        if (comp.used_local_arena) {
+            MachInst a_ent{.op = MachOp::CallConstPtrI64, .num_call_args = 0, .dst = comp.v_arena_mark,
+                           .const_idx = comp.mp.add_const_u64(reinterpret_cast<uint64_t>(&fulmen::substrate::fulmen_local_enter), "fulmen_local_enter"),
+                           .py_line = uint32_t(code_obj->co_firstlineno)};
+            comp.mp.insert_before_label(lbl_arena_hook, {a_ent});
+        }
+        const bool need_py_frame = comp.used_py_nursery || comp.num_pyslots > 0 || comp.used_local_arena;
+        if (comp.used_py_nursery || comp.num_pyslots > 0) {
             std::vector<MachInst> pro;
             if (comp.used_py_nursery) {
                 pro.push_back(MachInst{.op = MachOp::CallConstPtrI64, .num_call_args = 0, .dst = comp.v_ref_mark,
@@ -2090,17 +4140,57 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         auto emit_cleanup = [&](bool cold) {
             if (comp.num_pyslots > 0) {
                 uint16_t sa = comp.mp.slot_addr(comp.pyslot_arr, 0, comp.cur_line);
-                emit_c_call(comp.mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_clear_pyslots),
-                            "fulmen_rt_clear_pyslots", {sa, comp.mp.imm_i64(comp.num_pyslots, comp.cur_line)}, comp.cur_line, cold);
+                if (!cold && comp.num_pyslots <= 8) {
+                    for (int s = 0; s < comp.num_pyslots; ++s)
+                        comp.emit_inline_decref_nullable(comp.mp.ld_i64(sa, s * 8, comp.cur_line));
+                } else {
+                    emit_c_call(comp.mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_clear_pyslots),
+                                "fulmen_rt_clear_pyslots", {sa, comp.mp.imm_i64(comp.num_pyslots, comp.cur_line)}, comp.cur_line, cold);
+                }
             }
             if (comp.used_py_nursery) {
                 emit_c_call(comp.mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_ref_leave),
                             "fulmen_rt_ref_leave", {comp.v_ref_mark}, comp.cur_line, cold);
             }
+            if (comp.used_local_arena) {
+                emit_c_call(comp.mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen::substrate::fulmen_local_leave),
+                            "fulmen_local_leave", {comp.v_arena_mark}, comp.cur_line, cold);
+            }
+        };
+
+        auto emit_commits = [&](bool cold) {
+            for (const auto& ti : comp.tensors) {
+                if (ti.is_param_backed && ti.dirty) {
+                    uint16_t sp = comp.mp.slot_addr(ti.desc_slot, 0, comp.cur_line);
+                    if (ti.desc_index > 0) sp = comp.mp.add_imm(sp, int32_t(ti.desc_index * sizeof(ArenaTensorSlot)), comp.cur_line);
+                    emit_c_call(comp.mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_commit_arena_tensor),
+                                "fulmen_rt_commit_arena_tensor", {sp}, comp.cur_line, cold);
+                }
+            }
+            for (const auto& pf : comp.promoted_self_fields) {
+                if (!pf.mutated) continue;
+                if (pf.vt == ValType::Float64) {
+                    uint16_t slow_c = comp.mp.new_label(), done_c = comp.mp.new_label();
+                    uint16_t cur_f = comp.mp.ld_i64(v_self_raw, pf.byte_off, comp.cur_line);
+                    comp.emit_branch_if_refcnt_not_one(cur_f, slow_c);
+                    comp.mp.st_f64(cur_f, 16, pf.vreg, comp.cur_line);
+                    comp.mp.jmp(done_c, comp.cur_line);
+                    comp.mp.mark(slow_c, comp.cur_line);
+                    uint16_t fb = comp.mp.new_vreg(false);
+                    comp.mp.emit({.op = MachOp::BitcastF64ToI64, .dst = fb, .lhs = pf.vreg, .py_line = comp.cur_line});
+                    emit_c_call(comp.mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_slot_store_f64_slow),
+                                "fulmen_rt_slot_store_f64_slow", {v_self_raw, comp.mp.imm_i64(pf.byte_off, comp.cur_line), fb}, comp.cur_line, true);
+                    comp.mp.mark(done_c, comp.cur_line);
+                } else {
+                    emit_c_call(comp.mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_slot_store_i64_fast),
+                                "fulmen_rt_slot_store_i64_fast", {v_self_raw, comp.mp.imm_i64(pf.byte_off, comp.cur_line), pf.vreg}, comp.cur_line, cold);
+                }
+            }
         };
 
         // Normal return epilogue (`v_ret_obj` already holds +1 owned reference from `box_owned_ret`)
         comp.mp.mark(comp.lbl_func_ret, comp.cur_line);
+        emit_commits(false);
         emit_cleanup(false);
         comp.mp.emit({.op = MachOp::RetI64, .lhs = comp.v_ret_obj, .py_line = comp.cur_line});
 
@@ -2117,18 +4207,53 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                     "fulmen_rt_raise_div0", {}, comp.cur_line, true);
         comp.mp.jmp(comp.lbl_callee_exc, comp.cur_line);
 
-        emit_bail_epilogue(lbl_entry_bail, BailoutReason::TypeGuardMismatch, false);
+        comp.mp.mark(lbl_entry_bail, comp.cur_line);
+        if (comp.used_local_arena) {
+            emit_c_call(comp.mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen::substrate::fulmen_local_leave),
+                        "fulmen_local_leave", {comp.v_arena_mark}, comp.cur_line, true);
+        }
+        int64_t eb_code = (int64_t(code_obj->co_firstlineno) << 8) | int64_t(BailoutReason::TypeGuardMismatch);
+        comp.mp.st_i64(comp.v_bail, 0, comp.mp.imm_i64(eb_code, comp.cur_line), comp.cur_line);
+        comp.mp.emit({.op = MachOp::RetI64, .lhs = comp.mp.imm_i64(0, comp.cur_line), .py_line = comp.cur_line});
+
         emit_bail_epilogue(comp.lbl_bail_type, BailoutReason::TypeGuardMismatch, need_py_frame);
         emit_bail_epilogue(comp.lbl_bail_ovf, BailoutReason::Int64Overflow, need_py_frame);
-        emit_bail_epilogue(comp.lbl_callee_exc, BailoutReason::None, need_py_frame);
+        comp.mp.mark(comp.lbl_prop_bail, comp.cur_line);
+        emit_commits(true);
+        if (need_py_frame) emit_cleanup(true);
+        comp.mp.emit({.op = MachOp::RetI64, .lhs = comp.mp.imm_i64(0, comp.cur_line), .py_line = comp.cur_line});
 
+        comp.mp.mark(comp.lbl_callee_exc, comp.cur_line);
+        emit_commits(true);
+        if (need_py_frame) emit_cleanup(true);
+        comp.mp.st_i64(comp.v_bail, 0, comp.mp.imm_i64(0, comp.cur_line), comp.cur_line);
+        comp.mp.emit({.op = MachOp::RetI64, .lhs = comp.mp.imm_i64(0, comp.cur_line), .py_line = comp.cur_line});
+
+        if (require_profitable && !is_profitable_native_unit(*fresh)) {
+            fresh->artifact.error = "UNPROFITABLE_GENERIC_IR";
+            return fresh;
+        }
         fresh->artifact = compile_mach_program(comp.mp, target_arch, true);
         fresh->const_pool = comp.mp.const_pool;
-        if (fresh->artifact.ok() && materialize_exec && target_arch == host_arch())
+        if (fresh->artifact.ok() && materialize_exec && target_arch == host_arch()) {
             fresh->exec_handle = materialize_executable(fresh->artifact, fresh->qualname);
+            if (fresh->exec_handle.valid()) fresh->self_native_fn = fresh->exec_handle.entry_as<void*>();
+        }
         return fresh;
     }
     return unit;
+}
+
+bool is_profitable_native_unit(const CompiledPyUnit& u) noexcept {
+    if (!u.vec_kernels.empty() || u.inner_exec.valid()) return true;
+    for (const auto& intr : u.intrinsics) {
+        if (intr.kind != "inline_py_func") return true;
+    }
+    if (u.has_loop) {
+        return (u.used_type_hints && u.fast_ops > 0) || (u.fast_ops >= u.generic_fallback_ops && u.fast_ops > 0);
+    }
+    if (u.generic_fallback_ops == 0) return u.fast_ops > 0;
+    return u.fast_ops >= u.generic_fallback_ops * 2 && u.fast_ops >= 3;
 }
 
 bool can_jit_bytecode(PyCodeObject* co, bool& out_has_loop, bool explicit_jit) noexcept {

@@ -1,17 +1,19 @@
 #pragma once
 
 // ============================================================================
-// Mixed-Mode SSA Value Lattice, SROA Schema & Boxing/Unboxing Authority
+// Mixed-Mode SSA Value Lattice, SROA Schema, Tensor Views & Value Authority
 // ============================================================================
 
 #include "unboxed_recursion.hpp"
 
 namespace fulmen::pyjit::detail {
 
+inline constexpr int kMaxSroaFields = 16;
+
 struct SroaClassSchema {
     bool ok = false;
     int num_fields = 0;
-    std::array<PyObject*, 8> names{};
+    std::array<PyObject*, kMaxSroaFields> names{};
 
     int index_of(PyObject* nm) const noexcept {
         for (int i = 0; i < num_fields; ++i)
@@ -28,7 +30,7 @@ inline SroaClassSchema inspect_sroa_class(PyTypeObject* tp) noexcept {
     if (tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) {
         if (tp->tp_basicsize != 16) return s;
         PyDictKeysObject* dk = reinterpret_cast<PyHeapTypeObject*>(tp)->ht_cached_keys;
-        if (!dk || !DK_IS_UNICODE(dk) || dk->dk_nentries < 1 || dk->dk_nentries > 8) return s;
+        if (!dk || !DK_IS_UNICODE(dk) || dk->dk_nentries < 1 || dk->dk_nentries > kMaxSroaFields) return s;
         PyDictUnicodeEntry* e = DK_UNICODE_ENTRIES(dk);
         for (Py_ssize_t i = 0; i < dk->dk_nentries; ++i) {
             if (!e[i].me_key) return s;
@@ -40,7 +42,7 @@ inline SroaClassSchema inspect_sroa_class(PyTypeObject* tp) noexcept {
     }
 
     int k = 0;
-    if (!check_fixed_slot_class(tp, k) || k < 1 || k > 8) return s;
+    if (!check_fixed_slot_class(tp, k) || k < 1 || k > kMaxSroaFields) return s;
     Py_ssize_t pos = 0;
     PyObject *key = nullptr, *val = nullptr;
     while (PyDict_Next(tp->tp_dict, &pos, &key, &val)) {
@@ -57,33 +59,46 @@ inline SroaClassSchema inspect_sroa_class(PyTypeObject* tp) noexcept {
 }
 
 enum class BKind : uint8_t {
-    Scalar = 0, PyObj, VirtTuple, VirtStruct, MethodTarget, RangeIter, ListIter, GenIter, IterPad, NullMarker
+    Scalar = 0, PyObj, TensorView, VirtTuple, VirtList1, VirtStruct, VirtSlice, ListSliceView,
+    MethodTarget, RangeIter, TensorIter, ListIter, GenIter, IterPad, NullMarker
 };
 
 struct BVal {
     BKind kind = BKind::PyObj;
     ValType vt = ValType::PyObj;
-    uint16_t vreg = kInvalidVReg;
+    uint16_t vreg = kInvalidVReg; // For TensorView: current sub-tensor base byte pointer
 
     bool has_ci = false, has_cf = false;
+    bool proven_schema = false;   // For PyObj from validated homogeneous object-list
+    bool borrowed = false;        // True iff PyObj is backed by live root/slot/container without nursery ref
     int64_t ci = 0;
     double cf = 0.0;
 
     PyObject* known_const = nullptr;
     PyTypeObject* exact_tp = nullptr;
     PyObject* sample_inst = nullptr;
+    PyFunctionObject* meth_fn = nullptr;
+    uint32_t meth_tp_ver = 0;
     ValType elem_vt = ValType::Unknown;
 
-    // RangeIter / ListIter / GenIter
+    // TensorView metadata (rank_rem 1..4 into ArenaTensorInfo[tensor_id])
+    int tensor_id = -1;
+    uint8_t rank_rem = 0;
+    uint8_t axis_idx = 0;
+
+    // RangeIter / TensorIter / ListIter / GenIter
     uint16_t aux_v1 = kInvalidVReg, aux_v2 = kInvalidVReg;
     bool pos_step = true;
     int pyslot = -1;
 
-    // VirtTuple / VirtStruct (up to 8 fields)
+    // VirtTuple / VirtStruct
     uint8_t agg_n = 0;
+    uint8_t slice_mask = 0;
     int sroa_id = -1;
     std::array<uint16_t, 8> agg_v{};
     std::array<ValType, 8> agg_vt{};
+    std::array<PyTypeObject*, 8> agg_tp{};
+    std::array<ValType, 8> agg_evt{};
 
     static BVal make_i64(uint16_t v, bool hc = false, int64_t c = 0) {
         BVal b; b.kind = BKind::Scalar; b.vt = ValType::Int64; b.vreg = v; b.has_ci = hc; b.ci = c; return b;
@@ -94,20 +109,39 @@ struct BVal {
     static BVal make_bool(uint16_t v, bool hc = false, int64_t c = 0) {
         BVal b; b.kind = BKind::Scalar; b.vt = ValType::Bool; b.vreg = v; b.has_ci = hc; b.ci = c; return b;
     }
-    static BVal make_obj(uint16_t v, PyObject* kc = nullptr, PyTypeObject* tp = nullptr, ValType el = ValType::Unknown, PyObject* si = nullptr) {
+    static BVal make_tensor_view(uint16_t ptr_v, int tid, uint8_t r_rem, uint8_t ax, ValType ev) {
+        BVal b; b.kind = BKind::TensorView; b.vt = ValType::PyObj; b.vreg = ptr_v;
+        b.tensor_id = tid; b.rank_rem = r_rem; b.axis_idx = ax; b.elem_vt = ev;
+        return b;
+    }
+    static BVal make_obj(uint16_t v, PyObject* kc = nullptr, PyTypeObject* tp = nullptr, ValType el = ValType::Unknown, PyObject* si = nullptr, bool is_borrowed = false) {
         BVal b; b.kind = BKind::PyObj; b.vt = ValType::PyObj; b.vreg = v;
         b.known_const = kc; b.exact_tp = tp ? tp : (kc ? Py_TYPE(kc) : nullptr); b.elem_vt = el; b.sample_inst = si;
+        b.borrowed = is_borrowed || (kc != nullptr);
         return b;
     }
     static BVal make_null() { BVal b; b.kind = BKind::NullMarker; return b; }
     static BVal make_pad()  { BVal b; b.kind = BKind::IterPad; return b; }
 };
 
+struct ArenaTensorInfo {
+    FrameSlot desc_slot;
+    int desc_index = -1;
+    uint8_t rank = 1;
+    uint8_t elem_kind = 1; // 1=Float64, 2=Int64, 3=Bool
+    ValType elem_vt = ValType::Float64;
+    bool is_param_backed = false;
+    bool dirty = false;
+    uint16_t v_data = kInvalidVReg;
+    std::array<uint16_t, 4> v_dims{kInvalidVReg, kInvalidVReg, kInvalidVReg, kInvalidVReg};
+    std::array<uint16_t, 4> v_strides{kInvalidVReg, kInvalidVReg, kInvalidVReg, kInvalidVReg};
+};
+
 struct VirtualObjState {
     PyTypeObject* cls = nullptr;
     SroaClassSchema schema;
-    std::array<BVal, 8> fields{};
-    std::array<bool, 8> init{};
+    std::array<BVal, kMaxSroaFields> fields{};
+    std::array<bool, kMaxSroaFields> init{};
     bool escaped = false;
     uint16_t mat_vreg = kInvalidVReg;
 };

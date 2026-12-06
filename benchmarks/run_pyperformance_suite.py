@@ -15,17 +15,24 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 
 import pyperf
 import pyperformance
 
 
-def discover_all_benchmarks(bm_root: str) -> list[tuple[str, str]]:
-    out: list[tuple[str, str]] = []
+def discover_all_benchmarks(bm_root: str) -> list[tuple[str, str, list[str]]]:
+    out: list[tuple[str, str, list[str]]] = []
     for script in sorted(glob.glob(os.path.join(bm_root, "bm_*", "run_benchmark.py"))):
-        dname = os.path.basename(os.path.dirname(script))
+        bdir = os.path.dirname(script)
+        dname = os.path.basename(bdir)
         name = dname[3:] if dname.startswith("bm_") else dname
-        out.append((name, script))
+        extra: list[str] = []
+        pp = os.path.join(bdir, "pyproject.toml")
+        if os.path.exists(pp):
+            with open(pp, "rb") as tf:
+                extra = list(tomllib.load(tf).get("tool", {}).get("pyperformance", {}).get("extra_opts", []))
+        out.append((name, script, extra))
     return out
 
 
@@ -67,6 +74,8 @@ def main() -> int:
                 f"    fulmen.enable(warmup={ns.warmup})\n"
             )
 
+        venv_bin = os.path.dirname(sys.executable)
+        os.environ['PATH'] = f"{venv_bin}{os.pathsep}{os.environ.get('PATH', '')}"
         base_env = dict(os.environ)
         jit_env = dict(os.environ)
         existing_pp = os.environ.get("PYTHONPATH", "")
@@ -82,13 +91,13 @@ def main() -> int:
 
         t_start = time.monotonic()
         mode_args = ["--worker", "--debug-single-value"] if ns.smoke else ["--fast"]
-        for idx, (name, script) in enumerate(all_bms, 1):
+        for idx, (name, script, extra_opts) in enumerate(all_bms, 1):
             b_out = os.path.join(tmpdir, f"base_{name}.json")
             j_out = os.path.join(tmpdir, f"jit_{name}.json")
 
             try:
                 b_cp = subprocess.run(
-                    [sys.executable, script, *mode_args, *inherit_args, "-o", b_out],
+                    [sys.executable, script, *mode_args, *inherit_args, "-o", b_out, *extra_opts],
                     env=base_env,
                     capture_output=True,
                     text=True,
@@ -108,7 +117,7 @@ def main() -> int:
 
             try:
                 j_cp = subprocess.run(
-                    [sys.executable, script, *mode_args, *inherit_args, "-o", j_out],
+                    [sys.executable, script, *mode_args, *inherit_args, "-o", j_out, *extra_opts],
                     env=jit_env,
                     capture_output=True,
                     text=True,

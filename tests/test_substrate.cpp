@@ -1,8 +1,10 @@
+#include "substrate/hwy_splice.hpp"
 #include "substrate/bedrock_hooks.hpp"
 #include "substrate/diag_ledger.hpp"
 #include "substrate/executable_pool.hpp"
 #include "substrate/mach_ir.hpp"
-#include "substrate/tile_kernels.hpp"
+#include "substrate/hwy_stencils_gen.hpp"
+#include "substrate/simd_witness.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -204,6 +206,111 @@ int main() {
             static_cast<std::atomic<int>*>(ctx)->store(1, std::memory_order_release);
         }, &done);
         while (done.load(std::memory_order_acquire) == 0) std::this_thread::yield();
+    }
+
+
+    // Verify Highway Vector Copy-and-Patch Loop Synthesizer (ARM64 + X86_64 codegen & live fused execution)
+    {
+        const VecStep soft_clip[] = {
+            {VecOp::BcastF64, 0, 0, 0}, // S0 = bias
+            {VecOp::LoadF64,  1, 0, 0}, // S1 = x[i]
+            {VecOp::BcastF64, 2, 0, 0}, // S2 = gain
+            {VecOp::FmaF64,   0, 1, 2}, // S0 = bias + x[i] * gain
+            {VecOp::BcastF64, 1, 0, 0}, // S1 = -1.0
+            {VecOp::MaxF64,   0, 0, 1}, // S0 = max(S0, -1.0)
+            {VecOp::BcastF64, 1, 0, 0}, // S1 = +1.0
+            {VecOp::MinF64,   0, 0, 1}, // S0 = min(S0, +1.0)
+            {VecOp::StoreF64, 0, 0, 0}, // out[i] = S0
+        };
+        FULMEN_CHECK(splice_vec_loop(soft_clip, TargetArch::ARM64).ok());
+        FULMEN_CHECK(splice_vec_loop(soft_clip, TargetArch::X86_64).ok());
+
+        ExecutableCodeHandle h_sc = materialize_executable(splice_vec_loop(soft_clip, host_arch()), "vec_soft_clip");
+        FULMEN_CHECK(h_sc.valid());
+        constexpr size_t N = 259;
+        double x[N], out[N] = {};
+        for (size_t i = 0; i < N; ++i) x[i] = (double(i) - 120.0) * 0.02;
+        auto bcast = [](double v) { uint64_t u; std::memcpy(&u, &v, 8); return u; };
+        const uint64_t tape_sc[6] = {
+            bcast(0.15), reinterpret_cast<uintptr_t>(x), bcast(1.5),
+            bcast(-1.0), bcast(1.0), reinterpret_cast<uintptr_t>(out)
+        };
+        const auto& hw = host_simd_witness();
+        FULMEN_CHECK(hw.can_splice_f64());
+        const size_t vec_n = N & ~(hw.step_f64() - 1);
+        h_sc.entry_as<VecLoopFn>()(intptr_t(vec_n * 8), tape_sc);
+        for (size_t i = vec_n; i < N; ++i) out[i] = std::min(std::max(x[i] * 1.5 + 0.15, -1.0), 1.0);
+        for (size_t i = 0; i < N; ++i) {
+            double exp = std::min(std::max(x[i] * 1.5 + 0.15, -1.0), 1.0);
+            FULMEN_CHECK(std::abs(out[i] - exp) < 1e-12);
+        }
+
+        // Centered covariance reduction: acc += (a[i] - ma) * (b[i] - mb)
+        const VecStep cov_red[] = {
+            {VecOp::LoadF64,  1, 0, 0},
+            {VecOp::BcastF64, 2, 0, 0},
+            {VecOp::SubF64,   1, 1, 2},
+            {VecOp::LoadF64,  2, 0, 0},
+            {VecOp::BcastF64, 3, 0, 0},
+            {VecOp::SubF64,   2, 2, 3},
+            {VecOp::FmaF64,   0, 1, 2},
+        };
+        FULMEN_CHECK(splice_vec_reduce_f64(cov_red, TargetArch::ARM64).ok());
+        FULMEN_CHECK(splice_vec_reduce_f64(cov_red, TargetArch::X86_64).ok());
+        ExecutableCodeHandle h_red = materialize_executable(splice_vec_reduce_f64(cov_red, host_arch()), "vec_cov_red");
+        FULMEN_CHECK(h_red.valid());
+        const uint64_t tape_red[4] = {
+            reinterpret_cast<uintptr_t>(x), bcast(0.25),
+            reinterpret_cast<uintptr_t>(out), bcast(-0.1)
+        };
+        double acc = h_red.entry_as<VecReduceF64Fn>()(intptr_t(vec_n * 8), tape_red, 5.0);
+        for (size_t i = vec_n; i < N; ++i) acc += (x[i] - 0.25) * (out[i] - (-0.1));
+        double ref_acc = 5.0;
+        for (size_t i = 0; i < N; ++i) ref_acc += (x[i] - 0.25) * (out[i] - (-0.1));
+        FULMEN_CHECK(std::abs(acc - ref_acc) < 1e-9);
+        // Test `HostSimdWitness::for_testing`: degraded Scalar, 4/8/16-lane unroll widths, Skylake-X wide_threshold, and vzeroupper!
+        const auto w_scalar = HostSimdWitness::for_testing(
+            SimdTier::Scalar, host_arch(), 1, 1, false, 0, nullptr, nullptr, hw.primary_reduction_kernels);
+        FULMEN_CHECK(!w_scalar.can_splice_f64());
+        FULMEN_CHECK(!splice_vec_loop(soft_clip, w_scalar).ok());
+
+        for (uint8_t uf : {uint8_t(2), uint8_t(4), uint8_t(8)}) {
+            const auto w_u = HostSimdWitness::for_testing(
+                hw.tier, host_arch(), 2, uf, false, 0, hw.primary_stencils, hw.large_buf_stencils, hw.primary_reduction_kernels);
+            FULMEN_CHECK(w_u.step_f64() == size_t(2u * uf));
+            ExecutableCodeHandle hu = materialize_executable(splice_vec_reduce_f64(cov_red, w_u), "vec_cov_unroll");
+            FULMEN_CHECK(hu.valid());
+            const size_t vn = N & ~(w_u.step_f64() - 1);
+            double a_u = hu.entry_as<VecReduceF64Fn>()(intptr_t(vn * 8), tape_red, 5.0);
+            for (size_t i = vn; i < N; ++i) a_u += (x[i] - 0.25) * (out[i] - (-0.1));
+            FULMEN_CHECK(std::abs(a_u - ref_acc) < 1e-9);
+        }
+
+        // Verify x86_64 vzeroupper (`0xC5 0xF8 0x77`) controlled strictly by `needs_vzeroupper`
+        auto has_vzu = [](const CompiledArtifact& a) {
+            const auto& b = a.raw_buffer;
+            for (size_t i = 0; i + 3 <= b.size(); ++i)
+                if (b[i] == 0xC5 && b[i + 1] == 0xF8 && b[i + 2] == 0x77) return true;
+            return false;
+        };
+        const auto w_x64_vzu = HostSimdWitness::for_testing(
+            SimdTier::Avx2, TargetArch::X86_64, 4, 2, true, 0, stencils::kTable_x86_64, nullptr, hw.primary_reduction_kernels);
+        const auto w_x64_novzu = HostSimdWitness::for_testing(
+            SimdTier::Avx2, TargetArch::X86_64, 4, 1, false, 0, stencils::kTable_x86_64, nullptr, hw.primary_reduction_kernels);
+        FULMEN_CHECK(has_vzu(splice_vec_loop(soft_clip, w_x64_vzu)));
+        FULMEN_CHECK(!has_vzu(splice_vec_loop(soft_clip, w_x64_novzu)));
+
+        // Verify Skylake-X / Cascade Lake dual-tier `wide_threshold` split
+        TileKernelTable fake_avx2 = *hw.primary_reduction_kernels; fake_avx2.target_name = "AVX2_PRIMARY";
+        TileKernelTable fake_avx512 = *hw.primary_reduction_kernels; fake_avx512.target_name = "AVX3_LARGE";
+        const auto w_skx = HostSimdWitness::for_testing(
+            SimdTier::Avx2, TargetArch::X86_64, 4, 2, true, 4096,
+            stencils::kTable_x86_64, stencils::kTable_x86_64, &fake_avx2, &fake_avx512);
+        FULMEN_CHECK(std::strcmp(w_skx.select_reduction_kernels(512).target_name, "AVX2_PRIMARY") == 0);
+        FULMEN_CHECK(std::strcmp(w_skx.select_reduction_kernels(4096).target_name, "AVX3_LARGE") == 0);
+
+        std::printf("  [OK] HostSimdWitness (%s, lanes=%u, unroll=%u, step=%zu) + Vector Copy-and-Patch passed!\n",
+                    simd_tier_name(hw.tier).data(), hw.lanes_f64, hw.unroll_factor, hw.step_f64());
     }
 
     std::printf("[test_substrate] ALL PASSED!\n");

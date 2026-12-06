@@ -1,0 +1,45 @@
+{
+  "geomean_speedup": 1.068,
+  "benchmarks": [
+    {
+      "name": "spectralnorm",
+      "arg": "500",
+      "cpython_ms": 768.776,
+      "fulmen_ms": 385.769,
+      "speedup": 1.993,
+      "node_v8_ms": 40.308
+    },
+    {
+      "name": "nbody",
+      "arg": "200000",
+      "cpython_ms": 494.827,
+      "fulmen_ms": 498.797,
+      "speedup": 0.992,
+      "node_v8_ms": 32.8
+    },
+    {
+      "name": "fannkuchredux",
+      "arg": "9",
+      "cpython_ms": 168.167,
+      "fulmen_ms": 174.206,
+      "speedup": 0.965,
+      "node_v8_ms": 34.823
+    },
+    {
+      "name": "binarytrees",
+      "arg": "12",
+      "cpython_ms": 43.314,
+      "fulmen_ms": 53.801,
+      "speedup": 0.805,
+      "node_v8_ms": 24.009
+    },
+    {
+      "name": "fasta",
+      "arg": "100000",
+      "cpython_ms": 84.224,
+      "fulmen_ms": 92.914,
+      "speedup": 0.906,
+      "node_v8_ms": 58.748
+    }
+  ]
+}

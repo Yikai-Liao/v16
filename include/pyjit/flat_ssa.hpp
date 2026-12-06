@@ -37,12 +37,12 @@ struct ParamHint {
 enum class SsaOp : uint8_t {
     ParamInt64 = 0, ParamFloat64, ParamBool, ParamPyObj, ConstInt64,
     Move, IntToFloat, FloatToInt,
-    AddI64, SubI64, MulI64, FloorDivI64, ModI64, BitAndI64, SarI64,
+    AddI64, SubI64, MulI64, FloorDivI64, ModI64, BitAndI64, BitOrI64, BitXorI64, ShlI64, SarI64,
     AddF64, SubF64, MulF64, DivF64, SqrtF64, AbsF64,
     CmpI64, CmpF64,
     LoadArrayF64, StoreArrayF64, LoadArrayI32, StoreArrayI32, StoreSlotFloatInplace,
     Label, Jump, BranchFalse, BranchTrue, BranchCmpI64,
-    CallLibm1F64, CallLibm2F64, CallTileLoopF64, CallSelfUnboxed,
+    CallLibm1F64, CallLibm2F64, CallTileLoopF64, SpliceVecLoop, CallSelfUnboxed,
     CallCFunctionNoArgs, CallCFunctionO, CallVectorcall,
     BoxInt64, BoxFloat64, BoxBool, RetPyObj,
 };
@@ -59,13 +59,63 @@ static_assert(sizeof(FlatSsaInst) == 16, "FlatSsaInst must be 16 bytes");
 
 using JitNativeEntryFn = PyObject* (*)(PyObject* const* args, int64_t nargs, void* callable_ctx, int64_t* out_bailout);
 
+// 4-Way Polymorphic Attribute Inline Cache (owned by `CompiledPyUnit`).
+// Slot 0 supports inline Unified64 fast-path checks for standard 16-byte-header
+// `Py_TPFLAGS_INLINE_VALUES` heap instances; slots 0..3 serve polymorphic lookups
+// and mutations without `PyObject_GetAttr` / `PyObject_SetAttr` dictionary probes.
+struct AttrPicEntry {
+    PyTypeObject* tp = nullptr; // +0
+    uint32_t tp_ver = 0;        // +8
+    int32_t byte_off = 0;       // +12
+    int32_t valid_off = 0;      // +16 (0 for fixed __slots__, tp_basicsize + 3 for inline_values)
+    uint16_t slot_idx = 0;      // +20 (index in PyDictValues::values)
+    uint8_t kind = 0;           // +22 (0 = empty, 1 = inline_values, 2 = fixed_slot)
+    uint8_t can_store = 0;      // +23 (1 iff tp_setattro == PyObject_GenericSetAttr && no descriptor)
+};
+static_assert(sizeof(AttrPicEntry) == 24, "AttrPicEntry must be 24 bytes");
+
+struct alignas(64) AttrPicSite {
+    PyObject* attr_name = nullptr;      // +0
+    PyTypeObject* fast_i16_tp = nullptr;// +8  (non-null iff entries[0] is inline_values with tp_basicsize == 16)
+    uint32_t fast_i16_ver = 0;          // +16
+    int32_t fast_i16_off = 0;           // +20
+    AttrPicEntry entries[4]{};          // +24
+};
+
+// 4-Way Polymorphic Method Dispatch Cache (owned by `CompiledPyUnit`).
+// Maps `(Py_TYPE(self), tp_version_tag)` directly to the resolved `PyFunctionObject*`
+// and (when compiled) its native `JitNativeEntryFn`, bypassing MRO lookup & trampoline.
+struct MethPicEntry {
+    PyTypeObject* tp = nullptr;
+    uint32_t tp_ver = 0;
+    int32_t expected_nargs = -1;
+    PyFunctionObject* fn = nullptr;
+    JitNativeEntryFn native_entry = nullptr;
+    const struct CompiledPyUnit* unit_ptr = nullptr;
+    uint64_t type_epoch = 0;
+    const std::atomic<uint64_t>* globals_ver = nullptr;
+    uint64_t globals_epoch = 0;
+    const std::atomic<uint64_t>* builtins_ver = nullptr;
+    uint64_t builtins_epoch = 0;
+};
+
+struct alignas(64) MethPicSite {
+    PyObject* meth_name = nullptr;
+    MethPicEntry entries[4]{};
+};
+
 struct CompiledPyUnit {
     uint32_t code_id = 0;
     std::string qualname;
     int expected_nargs = 0;
     bool used_type_hints = false;
+    bool has_loop = false;
+    bool retired = false;
+    uint32_t fast_ops = 0;
+    uint32_t generic_fallback_ops = 0;
     uint64_t compile_watcher_epoch = 0;
     PyObject* compiled_globals = nullptr;
+    void* self_native_fn = nullptr;
 
     std::vector<ValType> param_types;
     std::vector<FlatSsaInst> ssa_insts;
@@ -77,23 +127,34 @@ struct CompiledPyUnit {
     fulmen::substrate::CompiledArtifact artifact;
     fulmen::substrate::ExecutableCodeHandle inner_exec;
     fulmen::substrate::ExecutableCodeHandle exec_handle;
+    std::vector<fulmen::substrate::ExecutableCodeHandle> vec_kernels;
+    std::vector<std::unique_ptr<AttrPicSite>> attr_pics;
+    std::vector<std::unique_ptr<MethPicSite>> meth_pics;
     std::vector<PyObject*> owned_py_refs;
     std::vector<PyObject*> watched_dicts;
 
     std::atomic<uint64_t> native_calls{0};
     std::atomic<uint64_t> bailout_calls{0};
 
-    ~CompiledPyUnit() { for (PyObject* o : owned_py_refs) Py_XDECREF(o); }
+    ~CompiledPyUnit() { if (Py_IsInitialized() && !Py_IsFinalizing()) { for (PyObject* o : owned_py_refs) Py_XDECREF(o); } }
 };
 
 std::vector<ParamHint> extract_param_hints(PyFunctionObject* fn, PyCodeObject* co) noexcept;
 bool can_jit_bytecode(PyCodeObject* co, bool& out_has_loop, bool explicit_jit = false) noexcept;
 bool verify_cpython_ic_contract(std::string& out_detail) noexcept;
+bool is_profitable_native_unit(const CompiledPyUnit& u) noexcept;
+uint64_t current_type_watcher_epoch() noexcept;
+bool query_direct_jit_callee(
+    PyFunctionObject* fn, int32_t total_args,
+    JitNativeEntryFn& out_entry, const CompiledPyUnit*& out_unit, int32_t& out_state, uint64_t& out_type_epoch,
+    const std::atomic<uint64_t>*& out_glob_ver, uint64_t& out_glob_epoch,
+    const std::atomic<uint64_t>*& out_built_ver, uint64_t& out_built_epoch) noexcept;
 
 std::shared_ptr<CompiledPyUnit> compile_python_function(
     PyFunctionObject* func_obj, PyCodeObject* code_obj,
     PyObject* const* sample_args, Py_ssize_t nargs, uint64_t current_watcher_epoch,
     fulmen::substrate::TargetArch target_arch = fulmen::substrate::host_arch(),
-    bool materialize_exec = true, bool allow_type_hints = true);
+    bool materialize_exec = true, bool allow_type_hints = true,
+    bool require_profitable = false);
 
 } // namespace fulmen::pyjit

@@ -7,9 +7,16 @@
 #include <hwy/foreach_target.h>
 #include <hwy/highway.h>
 
-#include "substrate/tile_kernels.hpp"
+#include "substrate/hwy_stencils_gen.hpp"
+#include "substrate/simd_witness.hpp"
 #include <cmath>
 #include <cstring>
+#if defined(__APPLE__)
+#ifndef ACCELERATE_NEW_LAPACK
+#define ACCELERATE_NEW_LAPACK 1
+#endif
+#include <Accelerate/Accelerate.h>
+#endif
 
 HWY_BEFORE_NAMESPACE();
 namespace fulmen::substrate::HWY_NAMESPACE {
@@ -94,6 +101,11 @@ HWY_ATTR double sum_f64_impl(const double* HWY_RESTRICT a, size_t n) noexcept {
     return s;
 }
 HWY_ATTR double dot_f64_impl(const double* HWY_RESTRICT a, const double* HWY_RESTRICT b, size_t n) noexcept {
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (n >= 4096 && n <= 0x40000000u) {
+        return cblas_ddot(static_cast<int>(n), a, 1, b, 1);
+    }
+#endif
     const hn::ScalableTag<double> d; const size_t L = hn::Lanes(d), s4 = L * 4;
     auto v0 = hn::Zero(d), v1 = hn::Zero(d), v2 = hn::Zero(d), v3 = hn::Zero(d); size_t i = 0;
     for (; i + s4 <= n; i += s4) {
@@ -117,6 +129,11 @@ HWY_ATTR int64_t sum_i64_impl(const int64_t* HWY_RESTRICT a, size_t n) noexcept 
     return int64_t(s);
 }
 
+HWY_ATTR uint8_t query_lanes_f64() noexcept {
+    const hn::ScalableTag<double> d;
+    return static_cast<uint8_t>(hn::Lanes(d));
+}
+
 inline TileKernelTable make_table() noexcept {
     return TileKernelTable{
         hwy::TargetName(HWY_TARGET), &gather_pyfloat_f64_impl,
@@ -131,29 +148,142 @@ HWY_AFTER_NAMESPACE();
 
 #if HWY_ONCE
 namespace fulmen::substrate {
-namespace {
-TileKernelTable select_best_table() noexcept {
+
+const HostSimdWitness& host_simd_witness() noexcept {
+    static const HostSimdWitness kWitness = []() noexcept {
+        HostSimdWitness w;
+        w.arch = host_arch();
 #if defined(__x86_64__) || defined(_M_X64)
 #if (HWY_TARGETS & HWY_AVX3) != 0
-    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512dq"))
-        return N_AVX3::make_table();
+        static const TileKernelTable kAvx3 = N_AVX3::make_table();
 #endif
 #if (HWY_TARGETS & HWY_AVX2) != 0
-    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))
-        return N_AVX2::make_table();
+        static const TileKernelTable kAvx2 = N_AVX2::make_table();
 #endif
 #if (HWY_TARGETS & HWY_SSE4) != 0
-    if (__builtin_cpu_supports("sse4.2"))
-        return N_SSE4::make_table();
+        static const TileKernelTable kSse4 = N_SSE4::make_table();
+#endif
+        static const TileKernelTable kFallback = HWY_STATIC_DISPATCH(make_table)();
+
+#if (HWY_TARGETS & HWY_AVX3) != 0
+        const bool has_avx3 = __builtin_cpu_supports("avx512f") &&
+                              __builtin_cpu_supports("avx512vl") &&
+                              __builtin_cpu_supports("avx512dq");
+        const bool downclock_free = __builtin_cpu_supports("avx512vbmi2") ||
+                                    __builtin_cpu_supports("avx512vnni");
+        if (has_avx3 && downclock_free) {
+            w.tier = SimdTier::Avx512;
+            w.lanes_f64 = 8;
+            w.unroll_factor = 1; // step_f64 = 8 (2 x 4-lane stencil blocks)
+            w.needs_vzeroupper = true;
+            w.wide_threshold = 0;
+            w.primary_stencils = stencils::kTable_x86_64;
+            w.large_buf_stencils = stencils::kTable_x86_64;
+            w.primary_reduction_kernels = &kAvx3;
+            w.large_reduction_kernels = &kAvx3;
+            return w;
+        }
+#if (HWY_TARGETS & HWY_AVX2) != 0
+        if (has_avx3 && !downclock_free) {
+            // Skylake-X / Cascade Lake policy: avoid 512-bit ZMM downclock on < 4096 elements!
+            w.tier = SimdTier::Avx2;
+            w.lanes_f64 = 4;
+            w.unroll_factor = 2; // step_f64 = 8
+            w.needs_vzeroupper = true;
+            w.wide_threshold = 4096;
+            w.primary_stencils = stencils::kTable_x86_64;
+            w.large_buf_stencils = stencils::kTable_x86_64;
+            w.primary_reduction_kernels = &kAvx2;
+            w.large_reduction_kernels = &kAvx3;
+            return w;
+        }
 #endif
 #endif
-    return HWY_STATIC_DISPATCH(make_table)();
+#if (HWY_TARGETS & HWY_AVX2) != 0
+        if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
+            w.tier = SimdTier::Avx2;
+            w.lanes_f64 = 4;
+            w.unroll_factor = 2; // step_f64 = 8
+            w.needs_vzeroupper = true;
+            w.wide_threshold = 0;
+            w.primary_stencils = stencils::kTable_x86_64;
+            w.large_buf_stencils = stencils::kTable_x86_64;
+            w.primary_reduction_kernels = &kAvx2;
+            w.large_reduction_kernels = &kAvx2;
+            return w;
+        }
+#endif
+#if (HWY_TARGETS & HWY_SSE4) != 0
+        if (__builtin_cpu_supports("sse4.2")) {
+            w.tier = SimdTier::Sse4;
+            w.lanes_f64 = 2;
+            w.unroll_factor = 1;
+            w.needs_vzeroupper = false;
+            w.wide_threshold = 0;
+            w.primary_stencils = nullptr;
+            w.large_buf_stencils = nullptr;
+            w.primary_reduction_kernels = &kSse4;
+            w.large_reduction_kernels = &kSse4;
+            return w;
+        }
+#endif
+        w.tier = SimdTier::Scalar;
+        w.lanes_f64 = 1;
+        w.unroll_factor = 1;
+        w.primary_reduction_kernels = &kFallback;
+        w.large_reduction_kernels = &kFallback;
+        return w;
+#else
+        static const TileKernelTable kHost = HWY_STATIC_DISPATCH(make_table)();
+        const uint8_t hw_lanes = HWY_STATIC_DISPATCH(query_lanes_f64)();
+#if HWY_TARGET_IS_SVE
+        w.tier = SimdTier::Sve;
+        w.lanes_f64 = (hw_lanes >= 2) ? hw_lanes : 2;
+        w.unroll_factor = (w.lanes_f64 == 2) ? 4 : ((w.lanes_f64 == 4) ? 2 : 1);
+#elif HWY_TARGET == HWY_RVV
+        w.tier = SimdTier::Rvv;
+        w.lanes_f64 = (hw_lanes >= 2) ? hw_lanes : 2;
+        w.unroll_factor = (w.lanes_f64 == 2) ? 2 : 1;
+#else
+        // ARM64 NEON (e.g. Apple M1-M5 4-pipe 128b SIMD -> lanes_f64 = 2, unroll = 4 -> step_f64 = 8 = 64B cache line)
+        w.tier = (hw_lanes >= 2) ? SimdTier::Neon : SimdTier::Scalar;
+        w.lanes_f64 = (hw_lanes >= 2) ? hw_lanes : 1;
+#if defined(__APPLE__)
+        w.unroll_factor = (w.lanes_f64 == 2) ? 4 : 1;
+#else
+        w.unroll_factor = (w.lanes_f64 == 2) ? 2 : 1;
+#endif
+#endif
+        w.needs_vzeroupper = false;
+        w.wide_threshold = 0;
+        w.primary_stencils = (w.arch == TargetArch::ARM64 && w.tier != SimdTier::Scalar) ? stencils::kTable_arm64 : nullptr;
+        w.large_buf_stencils = w.primary_stencils;
+        w.primary_reduction_kernels = &kHost;
+        w.large_reduction_kernels = &kHost;
+        return w;
+#endif
+    }();
+    return kWitness;
 }
-} // namespace
+
+const HostSimdWitness& witness_for_arch(TargetArch arch) noexcept {
+    const auto& hw = host_simd_witness();
+    if (arch == hw.arch) return hw;
+    if (arch == TargetArch::X86_64) {
+        static const HostSimdWitness kCrossX64 = HostSimdWitness::for_testing(
+            SimdTier::Avx2, TargetArch::X86_64, 4, 2, true, 0,
+            stencils::kTable_x86_64, stencils::kTable_x86_64, hw.primary_reduction_kernels);
+        return kCrossX64;
+    }
+    static const HostSimdWitness kCrossArm = HostSimdWitness::for_testing(
+        SimdTier::Neon, TargetArch::ARM64, 2, 4, false, 0,
+        stencils::kTable_arm64, stencils::kTable_arm64, hw.primary_reduction_kernels);
+    return kCrossArm;
+}
 
 const TileKernelTable& tile_kernels() noexcept {
-    static const TileKernelTable kTable = select_best_table();
-    return kTable;
+    return host_simd_witness().select_reduction_kernels();
 }
+
 } // namespace fulmen::substrate
 #endif

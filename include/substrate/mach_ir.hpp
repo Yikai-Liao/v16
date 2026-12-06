@@ -61,14 +61,16 @@ struct ConstPoolEntry { uint64_t raw_bits = 0; std::string sym_label; };
 // Failure semantics: invalid or out-of-range `FrameSlot` access emits offset `-1`,
 // rejected deterministically by `verify_mach_program` before code generation.
 struct FrameSlot {
+    static constexpr int32_t kGrowableArray = -2;
     int32_t offset = -1;
     uint32_t bytes = 0;
-    constexpr bool valid() const noexcept { return offset >= 0; }
+    constexpr bool valid() const noexcept { return offset >= 0 || offset == kGrowableArray; }
     constexpr uint32_t count_qwords() const noexcept { return bytes / 8u; }
 };
 
 class MachProgram {
-    uint32_t scratch_bytes_ = 0;
+    uint32_t fixed_bytes_ = 0;
+    uint32_t array_qwords_ = 0;
 
 public:
     uint8_t num_params = 0;
@@ -78,13 +80,25 @@ public:
     std::vector<ConstPoolEntry> const_pool;
     std::vector<MachInst> insts;
 
-    uint32_t scratch_bytes() const noexcept { return scratch_bytes_; }
+    uint32_t fixed_scratch_bytes() const noexcept { return (fixed_bytes_ + 7u) & ~7u; }
+    uint32_t scratch_bytes() const noexcept { return fixed_scratch_bytes() + array_qwords_ * 8u; }
+
+    int32_t resolve_slot_offset(int32_t sym_off) const noexcept {
+        if (sym_off >= 0) {
+            return (uint32_t(sym_off) + 8u <= fixed_scratch_bytes()) ? sym_off : -1;
+        }
+        if (sym_off <= FrameSlot::kGrowableArray) {
+            const uint32_t idx = uint32_t(-(sym_off - FrameSlot::kGrowableArray));
+            return (idx < array_qwords_) ? int32_t(fixed_scratch_bytes() + idx * 8u) : -1;
+        }
+        return -1;
+    }
 
     FrameSlot alloc_slot(uint32_t bytes = 8, uint32_t align = 8) {
         const uint32_t a = (align < 8u) ? 8u : align;
-        scratch_bytes_ = (scratch_bytes_ + a - 1u) & ~(a - 1u);
-        FrameSlot s{int32_t(scratch_bytes_), (bytes + 7u) & ~7u};
-        scratch_bytes_ += s.bytes;
+        fixed_bytes_ = (fixed_bytes_ + a - 1u) & ~(a - 1u);
+        FrameSlot s{int32_t(fixed_bytes_), (bytes + 7u) & ~7u};
+        fixed_bytes_ += s.bytes;
         return s;
     }
 
@@ -94,16 +108,20 @@ public:
     }
 
     FrameSlot begin_slot_array() {
-        scratch_bytes_ = (scratch_bytes_ + 7u) & ~7u;
-        return FrameSlot{int32_t(scratch_bytes_), 0u};
+        return FrameSlot{FrameSlot::kGrowableArray, array_qwords_ * 8u};
     }
 
     uint32_t push_slot_array(FrameSlot& arr) {
-        if (!arr.valid() || uint32_t(arr.offset) + arr.bytes != scratch_bytes_) std::abort();
-        const uint32_t idx = arr.bytes / 8u;
-        arr.bytes += 8u;
-        scratch_bytes_ += 8u;
+        if (arr.offset != FrameSlot::kGrowableArray) std::abort();
+        const uint32_t idx = array_qwords_++;
+        arr.bytes = array_qwords_ * 8u;
         return idx;
+    }
+
+    void truncate_slot_array(FrameSlot& arr, uint32_t qwords) {
+        if (arr.offset != FrameSlot::kGrowableArray) std::abort();
+        array_qwords_ = qwords;
+        arr.bytes = array_qwords_ * 8u;
     }
 
     uint16_t new_vreg(bool is_float = false) {
@@ -146,7 +164,12 @@ public:
         return r;
     }
     MachInst make_slot_addr_inst(uint16_t dst, FrameSlot s, uint32_t elem_idx = 0, uint32_t line = 0, uint32_t sid = 0) const {
-        const int32_t off = (s.valid() && (elem_idx + 1u) * 8u <= s.bytes) ? (s.offset + int32_t(elem_idx * 8u)) : -1;
+        int32_t off = -1;
+        if (s.offset >= 0 && (elem_idx + 1u) * 8u <= s.bytes) {
+            off = s.offset + int32_t(elem_idx * 8u);
+        } else if (s.offset == FrameSlot::kGrowableArray && elem_idx < array_qwords_) {
+            off = FrameSlot::kGrowableArray - int32_t(elem_idx);
+        }
         return MachInst{.op = MachOp::StackSlotAddr, .dst = dst, .imm32 = off, .ssa_id = sid, .py_line = line};
     }
     uint16_t slot_addr(FrameSlot s, uint32_t elem_idx = 0, uint32_t line = 0, uint32_t sid = 0) {

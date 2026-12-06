@@ -16,7 +16,7 @@ inline bool try_compile_unboxed_recursion(
     PyFunctionObject* fn, PyCodeObject* co, const std::vector<ParamHint>& hints,
     PyObject* const* sample_args, Py_ssize_t nargs, TargetArch arch,
     bool materialize_exec, CompiledPyUnit& unit) {
-    if (nargs < 1 || nargs > 4 || co->co_nfreevars > 0) return false;
+    if (nargs < 1 || nargs > 8 || co->co_nfreevars > 0) return false;
 
     bool all_i64 = true, all_f64 = true, used_hint = false;
     for (Py_ssize_t i = 0; i < nargs; ++i) {
@@ -183,7 +183,20 @@ inline bool try_compile_unboxed_recursion(
                     } else if (bop == 1) d = imp.bin_i64(MachOp::AndI64, l, r, ln);
                     else if (bop == 7) d = imp.bin_i64(MachOp::OrI64, l, r, ln);
                     else if (bop == 12) d = imp.bin_i64(MachOp::XorI64, l, r, ln);
-                    else return false;
+                    else if (bop == 3) {
+                        imp.br_cmp_imm(CondCode::Lt, r, 0, ovf_lbl, ln);
+                        imp.br_cmp_imm(CondCode::Ge, r, 63, ovf_lbl, ln);
+                        d = imp.bin_i64(MachOp::ShlI64, l, r, ln);
+                        imp.br_cmp(CondCode::Ne, imp.bin_i64(MachOp::SarI64, d, r, ln), l, ovf_lbl, ln);
+                    } else if (bop == 9) {
+                        imp.br_cmp_imm(CondCode::Lt, r, 0, ovf_lbl, ln);
+                        uint16_t cap = imp.new_label(), sh = imp.new_vreg(false);
+                        imp.emit({.op = MachOp::MovReg, .dst = sh, .lhs = r, .py_line = ln});
+                        imp.br_cmp_imm(CondCode::Lt, sh, 63, cap, ln);
+                        imp.emit({.op = MachOp::MovImm64, .dst = sh, .imm64 = 63, .py_line = ln});
+                        imp.mark(cap, ln);
+                        d = imp.bin_i64(MachOp::SarI64, l, sh, ln);
+                    } else return false;
                 }
                 if (!push_val(d, ln)) return false;
                 break;

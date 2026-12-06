@@ -405,5 +405,53 @@ class TestFulmenConformance(unittest.TestCase):
         self.assertEqual(ev, [1, 1])  # Exactly ONE append before ZeroDivisionError, zero replay!
 
 
+
+    def test_py315_pyperformance_regressions(self):
+        # 1. UNARY_NEGATIVE must invoke __neg__, NOT 0 - x (__rsub__) (SymPy signsimp regression)
+        class NegExpr:
+            def __init__(self, v): self.v = v
+            def __neg__(self): return NegExpr(-self.v)
+            def __rsub__(self, other): raise RuntimeError("__rsub__ must never be called for -x")
+
+        @fulmen.jit
+        def double_neg(e):
+            return (-(-e)).v
+
+        for _ in range(4):
+            self.assertEqual(double_neg(NegExpr(19)), 19)
+
+        # 2. Side-effecting function reading int-initialized attribute holding int-subclass (_ZeroSentinel)
+        class ZeroSub(int): pass
+        class FlagState:
+            def __init__(self, f): self.flags = f
+
+        @fulmen.jit
+        def consume_and_or(it_list: list, st: FlagState) -> int:
+            tok = it_list.pop(0)
+            st.flags |= tok
+            return int(st.flags)
+
+        s1 = FlagState(0)
+        self.assertEqual(consume_and_or([2], s1), 2)
+        s2 = FlagState(ZeroSub(0))
+        q = [4, 99]
+        self.assertEqual(consume_and_or(q, s2), 4)
+        self.assertEqual(q, [99])  # Must NOT replay pop(0)!
+
+        # 3. Re-entrant recursive invalidation keeps active CompiledPyUnit alive (raytrace/sphinx 0x1a8 regression)
+        class BaseNode:
+            def eval_rec(self, children):
+                s = 1
+                for c in children:
+                    s += c.eval_rec([])
+                return s
+        class SubNode(BaseNode): pass
+
+        b, sub = BaseNode(), SubNode()
+        for _ in range(10):
+            self.assertEqual(b.eval_rec([b, b]), 3)
+        self.assertEqual(b.eval_rec([sub, sub, sub, sub, sub]), 6)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
