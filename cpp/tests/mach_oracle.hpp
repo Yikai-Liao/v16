@@ -38,6 +38,9 @@ struct OracleOptions {
     uint64_t max_steps = 2'000'000u;
     uint32_t max_call_depth = 256u;
     std::array<uint64_t, K_MACH_OP_COUNT>* op_counts = nullptr;
+    SimdMode simd_mode = SimdMode::None; // None => default_simd_mode(host_arch())
+    bool allow_fma = false;
+    bool allow_fp_reassoc = false;
 };
 
 struct OracleResult {
@@ -64,6 +67,31 @@ V16_ORACLE_NOINLINE inline double oracle_f64_sub(double a, double b) noexcept { 
 V16_ORACLE_NOINLINE inline double oracle_f64_mul(double a, double b) noexcept { return a * b; }
 V16_ORACLE_NOINLINE inline double oracle_f64_div(double a, double b) noexcept { return a / b; }
 V16_ORACLE_NOINLINE inline double oracle_f64_sqrt(double a) noexcept { return std::sqrt(a); }
+V16_ORACLE_NOINLINE inline double oracle_f64_fma(double a, double b, double c) noexcept { return std::fma(a, b, c); }
+
+[[nodiscard]] inline uint64_t oracle_fminnm_bits(uint64_t ba, uint64_t bb) noexcept {
+    const double a = std::bit_cast<double>(ba);
+    const double b = std::bit_cast<double>(bb);
+    if (std::isnan(a) && std::isnan(b)) return ba;
+    if (std::isnan(a)) return bb;
+    if (std::isnan(b)) return ba;
+    if (a == 0.0 && b == 0.0) return ((ba | bb) & (1ULL << 63u)) ? (1ULL << 63u) : 0ULL;
+    return (a < b) ? ba : bb;
+}
+
+[[nodiscard]] inline uint64_t oracle_fmaxnm_bits(uint64_t ba, uint64_t bb) noexcept {
+    const double a = std::bit_cast<double>(ba);
+    const double b = std::bit_cast<double>(bb);
+    if (std::isnan(a) && std::isnan(b)) return ba;
+    if (std::isnan(a)) return bb;
+    if (std::isnan(b)) return ba;
+    if (a == 0.0 && b == 0.0) return ((ba & bb) & (1ULL << 63u)) ? (1ULL << 63u) : 0ULL;
+    return (a > b) ? ba : bb;
+}
+
+struct alignas(32) VecReg {
+    std::array<uint8_t, 32> bytes{};
+};
 
 [[nodiscard]] inline uint64_t oracle_sar_u64(uint64_t val, unsigned shift) noexcept {
     const unsigned sh = shift & 63u;
@@ -141,8 +169,12 @@ struct OracleFrame {
     uint64_t* total_steps = nullptr;
     size_t pc = 0;
     std::vector<uint64_t> regs;
+    std::vector<VecReg> vregs;
     std::vector<uint64_t> stack_words;
+    std::vector<VecReg> vec_stack;
     std::vector<size_t> label_pos;
+    SimdMode eff_simd_mode = SimdMode::Neon128;
+    uint32_t vec_bytes = 16u;
     bool returned = false;
     bool tail_jumped = false;
     uint16_t tail_target = 0;
@@ -162,6 +194,17 @@ struct OracleFrame {
 
     void wr(uint16_t v, uint64_t val) noexcept {
         if (v < regs.size()) regs[v] = val;
+    }
+
+    [[nodiscard]] VecReg rdv(uint16_t v) const noexcept {
+        return (v < vregs.size()) ? vregs[v] : VecReg{};
+    }
+
+    void wrv(uint16_t v, const VecReg& val) noexcept {
+        if (v < vregs.size()) {
+            vregs[v] = val;
+            for (uint32_t i = vec_bytes; i < 32u; ++i) vregs[v].bytes[i] = 0u;
+        }
     }
 
     [[nodiscard]] bool jump_label(uint16_t lbl) noexcept {
@@ -230,6 +273,15 @@ inline bool exec_mach_op<MachOp::MovF64>(OracleFrame& f, const MachInst& ins) no
 
 template <>
 inline bool exec_mach_op<MachOp::StackSlotAddr>(OracleFrame& f, const MachInst& ins) noexcept {
+    if (MachProgram::is_aligned32_slot_off(ins.imm32)) {
+        const int32_t off = f.prog->resolve_aligned32_slot_offset(ins.imm32);
+        if (off < 0 || static_cast<size_t>(off) + 8u > f.vec_stack.size() * sizeof(VecReg)) {
+            return f.fail("ORACLE_STACK_SLOT_OOB");
+        }
+        const auto base = reinterpret_cast<uintptr_t>(f.vec_stack.data());
+        f.wr(ins.dst, static_cast<uint64_t>(base + static_cast<uintptr_t>(off)));
+        return true;
+    }
     const int32_t off = f.prog->resolve_slot_offset(ins.imm32);
     if (off < 0 || static_cast<size_t>(off) + 8u > f.stack_words.size() * sizeof(uint64_t)) {
         return f.fail("ORACLE_STACK_SLOT_OOB");
@@ -706,6 +758,546 @@ inline bool exec_mach_op<MachOp::RetPair>(OracleFrame& f, const MachInst& ins) n
     return true;
 }
 
+template <typename T>
+[[nodiscard]] inline T vec_get(const VecReg& r, uint32_t lane) noexcept {
+    T val{};
+    std::memcpy(&val, r.bytes.data() + lane * sizeof(T), sizeof(T));
+    return val;
+}
+
+template <typename T>
+inline void vec_set(VecReg& r, uint32_t lane, T val) noexcept {
+    std::memcpy(r.bytes.data() + lane * sizeof(T), &val, sizeof(T));
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecMov>(OracleFrame& f, const MachInst& ins) noexcept {
+    f.wrv(ins.dst, f.rdv(ins.lhs));
+    return true;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecLoad>(OracleFrame& f, const MachInst& ins) noexcept {
+    const uintptr_t addr = static_cast<uintptr_t>(f.rd(ins.lhs) + static_cast<uint64_t>(static_cast<int64_t>(ins.imm32)));
+    VecReg r{};
+    std::memcpy(r.bytes.data(), reinterpret_cast<const void*>(addr), f.vec_bytes);
+    f.wrv(ins.dst, r);
+    return true;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecStore>(OracleFrame& f, const MachInst& ins) noexcept {
+    const uintptr_t addr = static_cast<uintptr_t>(f.rd(ins.lhs) + static_cast<uint64_t>(static_cast<int64_t>(ins.imm32)));
+    const VecReg r = f.rdv(ins.rhs);
+    std::memcpy(reinterpret_cast<void*>(addr), r.bytes.data(), f.vec_bytes);
+    return true;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecSplat>(OracleFrame& f, const MachInst& ins) noexcept {
+    VecReg out{};
+    if (ins.lhs == kInvalidVReg) {
+        f.wrv(ins.dst, out);
+        return true;
+    }
+    const auto elem = static_cast<VecElem>(ins.aux);
+    const uint64_t raw = f.rd(ins.lhs);
+    switch (elem) {
+        case VecElem::U8: {
+            const uint8_t v = static_cast<uint8_t>(raw);
+            for (uint32_t i = 0; i < f.vec_bytes; ++i) vec_set<uint8_t>(out, i, v);
+            break;
+        }
+        case VecElem::I16: {
+            const uint16_t v = static_cast<uint16_t>(raw);
+            for (uint32_t i = 0; i < f.vec_bytes / 2u; ++i) vec_set<uint16_t>(out, i, v);
+            break;
+        }
+        case VecElem::I32: {
+            const uint32_t v = static_cast<uint32_t>(raw);
+            for (uint32_t i = 0; i < f.vec_bytes / 4u; ++i) vec_set<uint32_t>(out, i, v);
+            break;
+        }
+        case VecElem::I64:
+        case VecElem::F64: {
+            for (uint32_t i = 0; i < f.vec_bytes / 8u; ++i) vec_set<uint64_t>(out, i, raw);
+            break;
+        }
+    }
+    f.wrv(ins.dst, out);
+    return true;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecAdd>(OracleFrame& f, const MachInst& ins) noexcept {
+    const VecReg a = f.rdv(ins.lhs), b = f.rdv(ins.rhs);
+    VecReg out{};
+    switch (static_cast<VecElem>(ins.aux)) {
+        case VecElem::U8:
+            for (uint32_t i = 0; i < f.vec_bytes; ++i) vec_set<uint8_t>(out, i, uint8_t(vec_get<uint8_t>(a, i) + vec_get<uint8_t>(b, i)));
+            break;
+        case VecElem::I16:
+            for (uint32_t i = 0; i < f.vec_bytes / 2u; ++i) vec_set<uint16_t>(out, i, uint16_t(vec_get<uint16_t>(a, i) + vec_get<uint16_t>(b, i)));
+            break;
+        case VecElem::I32:
+            for (uint32_t i = 0; i < f.vec_bytes / 4u; ++i) vec_set<uint32_t>(out, i, vec_get<uint32_t>(a, i) + vec_get<uint32_t>(b, i));
+            break;
+        case VecElem::I64:
+            for (uint32_t i = 0; i < f.vec_bytes / 8u; ++i) vec_set<uint64_t>(out, i, vec_get<uint64_t>(a, i) + vec_get<uint64_t>(b, i));
+            break;
+        case VecElem::F64:
+            for (uint32_t i = 0; i < f.vec_bytes / 8u; ++i) {
+                const double r = oracle_f64_add(std::bit_cast<double>(vec_get<uint64_t>(a, i)),
+                                                std::bit_cast<double>(vec_get<uint64_t>(b, i)));
+                vec_set<uint64_t>(out, i, std::bit_cast<uint64_t>(r));
+            }
+            break;
+    }
+    f.wrv(ins.dst, out);
+    return true;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecSub>(OracleFrame& f, const MachInst& ins) noexcept {
+    const VecReg a = f.rdv(ins.lhs), b = f.rdv(ins.rhs);
+    VecReg out{};
+    switch (static_cast<VecElem>(ins.aux)) {
+        case VecElem::U8:
+            for (uint32_t i = 0; i < f.vec_bytes; ++i) vec_set<uint8_t>(out, i, uint8_t(vec_get<uint8_t>(a, i) - vec_get<uint8_t>(b, i)));
+            break;
+        case VecElem::I16:
+            for (uint32_t i = 0; i < f.vec_bytes / 2u; ++i) vec_set<uint16_t>(out, i, uint16_t(vec_get<uint16_t>(a, i) - vec_get<uint16_t>(b, i)));
+            break;
+        case VecElem::I32:
+            for (uint32_t i = 0; i < f.vec_bytes / 4u; ++i) vec_set<uint32_t>(out, i, vec_get<uint32_t>(a, i) - vec_get<uint32_t>(b, i));
+            break;
+        case VecElem::I64:
+            for (uint32_t i = 0; i < f.vec_bytes / 8u; ++i) vec_set<uint64_t>(out, i, vec_get<uint64_t>(a, i) - vec_get<uint64_t>(b, i));
+            break;
+        case VecElem::F64:
+            for (uint32_t i = 0; i < f.vec_bytes / 8u; ++i) {
+                const double r = oracle_f64_sub(std::bit_cast<double>(vec_get<uint64_t>(a, i)),
+                                                std::bit_cast<double>(vec_get<uint64_t>(b, i)));
+                vec_set<uint64_t>(out, i, std::bit_cast<uint64_t>(r));
+            }
+            break;
+    }
+    f.wrv(ins.dst, out);
+    return true;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecMul>(OracleFrame& f, const MachInst& ins) noexcept {
+    const VecReg a = f.rdv(ins.lhs), b = f.rdv(ins.rhs);
+    VecReg out{};
+    switch (static_cast<VecElem>(ins.aux)) {
+        case VecElem::I16:
+            for (uint32_t i = 0; i < f.vec_bytes / 2u; ++i) {
+                vec_set<uint16_t>(out, i, static_cast<uint16_t>(
+                    uint32_t(vec_get<uint16_t>(a, i)) * uint32_t(vec_get<uint16_t>(b, i))));
+            }
+            break;
+        case VecElem::I32:
+            for (uint32_t i = 0; i < f.vec_bytes / 4u; ++i) vec_set<uint32_t>(out, i, vec_get<uint32_t>(a, i) * vec_get<uint32_t>(b, i));
+            break;
+        case VecElem::F64:
+            for (uint32_t i = 0; i < f.vec_bytes / 8u; ++i) {
+                const double r = oracle_f64_mul(std::bit_cast<double>(vec_get<uint64_t>(a, i)),
+                                                std::bit_cast<double>(vec_get<uint64_t>(b, i)));
+                vec_set<uint64_t>(out, i, std::bit_cast<uint64_t>(r));
+            }
+            break;
+        default:
+            return f.fail("ORACLE_VEC_MUL_ELEM_INVALID");
+    }
+    f.wrv(ins.dst, out);
+    return true;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecDiv>(OracleFrame& f, const MachInst& ins) noexcept {
+    if (static_cast<VecElem>(ins.aux) != VecElem::F64) return f.fail("ORACLE_VEC_DIV_ELEM_INVALID");
+    const VecReg a = f.rdv(ins.lhs), b = f.rdv(ins.rhs);
+    VecReg out{};
+    for (uint32_t i = 0; i < f.vec_bytes / 8u; ++i) {
+        const double r = oracle_f64_div(std::bit_cast<double>(vec_get<uint64_t>(a, i)),
+                                        std::bit_cast<double>(vec_get<uint64_t>(b, i)));
+        vec_set<uint64_t>(out, i, std::bit_cast<uint64_t>(r));
+    }
+    f.wrv(ins.dst, out);
+    return true;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecMin>(OracleFrame& f, const MachInst& ins) noexcept {
+    const VecReg a = f.rdv(ins.lhs), b = f.rdv(ins.rhs);
+    VecReg out{};
+    switch (static_cast<VecElem>(ins.aux)) {
+        case VecElem::U8:
+            for (uint32_t i = 0; i < f.vec_bytes; ++i) {
+                const uint8_t xa = vec_get<uint8_t>(a, i), xb = vec_get<uint8_t>(b, i);
+                vec_set<uint8_t>(out, i, xa < xb ? xa : xb);
+            }
+            break;
+        case VecElem::I16:
+            for (uint32_t i = 0; i < f.vec_bytes / 2u; ++i) {
+                const int16_t xa = vec_get<int16_t>(a, i), xb = vec_get<int16_t>(b, i);
+                vec_set<int16_t>(out, i, xa < xb ? xa : xb);
+            }
+            break;
+        case VecElem::F64:
+            for (uint32_t i = 0; i < f.vec_bytes / 8u; ++i) {
+                const uint64_t ba = vec_get<uint64_t>(a, i), bb = vec_get<uint64_t>(b, i);
+                if (f.eff_simd_mode == SimdMode::Neon128 && f.opts->allow_fp_reassoc) {
+                    vec_set<uint64_t>(out, i, oracle_fminnm_bits(ba, bb));
+                } else {
+                    const double da = std::bit_cast<double>(ba), db = std::bit_cast<double>(bb);
+                    vec_set<uint64_t>(out, i, (da < db) ? ba : bb);
+                }
+            }
+            break;
+        default:
+            return f.fail("ORACLE_VEC_MIN_ELEM_INVALID");
+    }
+    f.wrv(ins.dst, out);
+    return true;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecMax>(OracleFrame& f, const MachInst& ins) noexcept {
+    const VecReg a = f.rdv(ins.lhs), b = f.rdv(ins.rhs);
+    VecReg out{};
+    switch (static_cast<VecElem>(ins.aux)) {
+        case VecElem::U8:
+            for (uint32_t i = 0; i < f.vec_bytes; ++i) {
+                const uint8_t xa = vec_get<uint8_t>(a, i), xb = vec_get<uint8_t>(b, i);
+                vec_set<uint8_t>(out, i, xa > xb ? xa : xb);
+            }
+            break;
+        case VecElem::I16:
+            for (uint32_t i = 0; i < f.vec_bytes / 2u; ++i) {
+                const int16_t xa = vec_get<int16_t>(a, i), xb = vec_get<int16_t>(b, i);
+                vec_set<int16_t>(out, i, xa > xb ? xa : xb);
+            }
+            break;
+        case VecElem::F64:
+            for (uint32_t i = 0; i < f.vec_bytes / 8u; ++i) {
+                const uint64_t ba = vec_get<uint64_t>(a, i), bb = vec_get<uint64_t>(b, i);
+                if (f.eff_simd_mode == SimdMode::Neon128 && f.opts->allow_fp_reassoc) {
+                    vec_set<uint64_t>(out, i, oracle_fmaxnm_bits(ba, bb));
+                } else {
+                    const double da = std::bit_cast<double>(ba), db = std::bit_cast<double>(bb);
+                    vec_set<uint64_t>(out, i, (da > db) ? ba : bb);
+                }
+            }
+            break;
+        default:
+            return f.fail("ORACLE_VEC_MAX_ELEM_INVALID");
+    }
+    f.wrv(ins.dst, out);
+    return true;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecFma>(OracleFrame& f, const MachInst& ins) noexcept {
+    const VecReg a = f.rdv(ins.lhs), b = f.rdv(ins.rhs), acc = f.rdv(ins.fn_vreg);
+    VecReg out{};
+    const bool neg = (ins.pad_ == 1u);
+    for (uint32_t i = 0; i < f.vec_bytes / 8u; ++i) {
+        const double da = std::bit_cast<double>(vec_get<uint64_t>(a, i));
+        const double db = std::bit_cast<double>(vec_get<uint64_t>(b, i));
+        const double dc = std::bit_cast<double>(vec_get<uint64_t>(acc, i));
+        const double r = oracle_f64_fma(neg ? -da : da, db, dc);
+        vec_set<uint64_t>(out, i, std::bit_cast<uint64_t>(r));
+    }
+    f.wrv(ins.dst, out);
+    return true;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecBitAnd>(OracleFrame& f, const MachInst& ins) noexcept {
+    const VecReg a = f.rdv(ins.lhs), b = f.rdv(ins.rhs);
+    VecReg out{};
+    for (uint32_t i = 0; i < f.vec_bytes; ++i) out.bytes[i] = uint8_t(a.bytes[i] & b.bytes[i]);
+    f.wrv(ins.dst, out);
+    return true;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecBitOr>(OracleFrame& f, const MachInst& ins) noexcept {
+    const VecReg a = f.rdv(ins.lhs), b = f.rdv(ins.rhs);
+    VecReg out{};
+    for (uint32_t i = 0; i < f.vec_bytes; ++i) out.bytes[i] = uint8_t(a.bytes[i] | b.bytes[i]);
+    f.wrv(ins.dst, out);
+    return true;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecBitXor>(OracleFrame& f, const MachInst& ins) noexcept {
+    const VecReg a = f.rdv(ins.lhs), b = f.rdv(ins.rhs);
+    VecReg out{};
+    for (uint32_t i = 0; i < f.vec_bytes; ++i) out.bytes[i] = uint8_t(a.bytes[i] ^ b.bytes[i]);
+    f.wrv(ins.dst, out);
+    return true;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecShlImm>(OracleFrame& f, const MachInst& ins) noexcept {
+    const VecReg a = f.rdv(ins.lhs);
+    VecReg out{};
+    const unsigned sh = static_cast<unsigned>(ins.imm32);
+    switch (static_cast<VecElem>(ins.aux)) {
+        case VecElem::I16:
+            for (uint32_t i = 0; i < f.vec_bytes / 2u; ++i) {
+                vec_set<uint16_t>(out, i, static_cast<uint16_t>(uint32_t(vec_get<uint16_t>(a, i)) << sh));
+            }
+            break;
+        case VecElem::I32:
+            for (uint32_t i = 0; i < f.vec_bytes / 4u; ++i) vec_set<uint32_t>(out, i, vec_get<uint32_t>(a, i) << sh);
+            break;
+        case VecElem::I64:
+            for (uint32_t i = 0; i < f.vec_bytes / 8u; ++i) vec_set<uint64_t>(out, i, vec_get<uint64_t>(a, i) << sh);
+            break;
+        default:
+            return f.fail("ORACLE_VEC_SHIFT_ELEM_INVALID");
+    }
+    f.wrv(ins.dst, out);
+    return true;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecShrImm>(OracleFrame& f, const MachInst& ins) noexcept {
+    const VecReg a = f.rdv(ins.lhs);
+    VecReg out{};
+    const unsigned sh = static_cast<unsigned>(ins.imm32);
+    switch (static_cast<VecElem>(ins.aux)) {
+        case VecElem::I16:
+            for (uint32_t i = 0; i < f.vec_bytes / 2u; ++i) vec_set<uint16_t>(out, i, uint16_t(vec_get<uint16_t>(a, i) >> sh));
+            break;
+        case VecElem::I32:
+            for (uint32_t i = 0; i < f.vec_bytes / 4u; ++i) vec_set<uint32_t>(out, i, vec_get<uint32_t>(a, i) >> sh);
+            break;
+        case VecElem::I64:
+            for (uint32_t i = 0; i < f.vec_bytes / 8u; ++i) vec_set<uint64_t>(out, i, vec_get<uint64_t>(a, i) >> sh);
+            break;
+        default:
+            return f.fail("ORACLE_VEC_SHIFT_ELEM_INVALID");
+    }
+    f.wrv(ins.dst, out);
+    return true;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecSarImm>(OracleFrame& f, const MachInst& ins) noexcept {
+    const VecReg a = f.rdv(ins.lhs);
+    VecReg out{};
+    const unsigned sh = static_cast<unsigned>(ins.imm32);
+    switch (static_cast<VecElem>(ins.aux)) {
+        case VecElem::I16:
+            for (uint32_t i = 0; i < f.vec_bytes / 2u; ++i) {
+                const uint32_t u = vec_get<uint16_t>(a, i);
+                const uint32_t fill = (sh > 0u && (u & 0x8000u)) ? (0xFFFFu << (16u - sh)) : 0u;
+                vec_set<uint16_t>(out, i, static_cast<uint16_t>((u >> sh) | fill));
+            }
+            break;
+        case VecElem::I32:
+            for (uint32_t i = 0; i < f.vec_bytes / 4u; ++i) {
+                const uint32_t u = vec_get<uint32_t>(a, i);
+                const uint32_t fill = (sh > 0u && (u & 0x80000000u)) ? (~0u << (32u - sh)) : 0u;
+                vec_set<uint32_t>(out, i, (u >> sh) | fill);
+            }
+            break;
+        case VecElem::I64:
+            for (uint32_t i = 0; i < f.vec_bytes / 8u; ++i) {
+                vec_set<uint64_t>(out, i, oracle_sar_u64(vec_get<uint64_t>(a, i), sh));
+            }
+            break;
+        default:
+            return f.fail("ORACLE_VEC_SHIFT_ELEM_INVALID");
+    }
+    f.wrv(ins.dst, out);
+    return true;
+}
+
+inline bool exec_vec_cmp_impl(OracleFrame& f, const MachInst& ins, int mode) noexcept {
+    // mode: 0=Eq, 1=Lt, 2=Gt
+    const VecReg a = f.rdv(ins.lhs), b = f.rdv(ins.rhs);
+    VecReg out{};
+    auto cmp_bool = [mode](auto x, auto y) noexcept -> bool {
+        return (mode == 0) ? (x == y) : ((mode == 1) ? (x < y) : (x > y));
+    };
+    switch (static_cast<VecElem>(ins.aux)) {
+        case VecElem::U8:
+            for (uint32_t i = 0; i < f.vec_bytes; ++i) {
+                vec_set<uint8_t>(out, i, cmp_bool(vec_get<uint8_t>(a, i), vec_get<uint8_t>(b, i)) ? 0xFFu : 0x00u);
+            }
+            break;
+        case VecElem::I16:
+            for (uint32_t i = 0; i < f.vec_bytes / 2u; ++i) {
+                vec_set<uint16_t>(out, i, cmp_bool(vec_get<int16_t>(a, i), vec_get<int16_t>(b, i)) ? 0xFFFFu : 0x0000u);
+            }
+            break;
+        case VecElem::I32:
+            for (uint32_t i = 0; i < f.vec_bytes / 4u; ++i) {
+                vec_set<uint32_t>(out, i, cmp_bool(vec_get<int32_t>(a, i), vec_get<int32_t>(b, i)) ? 0xFFFFFFFFu : 0u);
+            }
+            break;
+        case VecElem::I64:
+            for (uint32_t i = 0; i < f.vec_bytes / 8u; ++i) {
+                vec_set<uint64_t>(out, i, cmp_bool(vec_get<int64_t>(a, i), vec_get<int64_t>(b, i)) ? ~0ULL : 0ULL);
+            }
+            break;
+        case VecElem::F64:
+            for (uint32_t i = 0; i < f.vec_bytes / 8u; ++i) {
+                const double da = std::bit_cast<double>(vec_get<uint64_t>(a, i));
+                const double db = std::bit_cast<double>(vec_get<uint64_t>(b, i));
+                vec_set<uint64_t>(out, i, cmp_bool(da, db) ? ~0ULL : 0ULL);
+            }
+            break;
+    }
+    f.wrv(ins.dst, out);
+    return true;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecCmpEq>(OracleFrame& f, const MachInst& ins) noexcept {
+    return exec_vec_cmp_impl(f, ins, 0);
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecCmpLt>(OracleFrame& f, const MachInst& ins) noexcept {
+    return exec_vec_cmp_impl(f, ins, 1);
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecCmpGt>(OracleFrame& f, const MachInst& ins) noexcept {
+    return exec_vec_cmp_impl(f, ins, 2);
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecSelect>(OracleFrame& f, const MachInst& ins) noexcept {
+    const VecReg a = f.rdv(ins.lhs), b = f.rdv(ins.rhs), m = f.rdv(ins.fn_vreg);
+    VecReg out{};
+    for (uint32_t i = 0; i < f.vec_bytes; ++i) {
+        out.bytes[i] = ((m.bytes[i] & 0x80u) != 0u) ? a.bytes[i] : b.bytes[i];
+    }
+    f.wrv(ins.dst, out);
+    return true;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecAvgU8>(OracleFrame& f, const MachInst& ins) noexcept {
+    const VecReg a = f.rdv(ins.lhs), b = f.rdv(ins.rhs);
+    VecReg out{};
+    for (uint32_t i = 0; i < f.vec_bytes; ++i) {
+        out.bytes[i] = static_cast<uint8_t>((uint32_t(a.bytes[i]) + uint32_t(b.bytes[i]) + 1u) >> 1u);
+    }
+    f.wrv(ins.dst, out);
+    return true;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecAddSatI16>(OracleFrame& f, const MachInst& ins) noexcept {
+    const VecReg a = f.rdv(ins.lhs), b = f.rdv(ins.rhs);
+    VecReg out{};
+    for (uint32_t i = 0; i < f.vec_bytes / 2u; ++i) {
+        int32_t s = int32_t(vec_get<int16_t>(a, i)) + int32_t(vec_get<int16_t>(b, i));
+        if (s > 32767) s = 32767;
+        if (s < -32768) s = -32768;
+        vec_set<int16_t>(out, i, static_cast<int16_t>(s));
+    }
+    f.wrv(ins.dst, out);
+    return true;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecWidenSumI64>(OracleFrame& f, const MachInst& ins) noexcept {
+    const VecReg a = f.rdv(ins.lhs);
+    VecReg out{};
+    const uint32_t chunks = f.vec_bytes / 8u;
+    const auto elem = static_cast<VecElem>(ins.aux);
+    for (uint32_t c = 0; c < chunks; ++c) {
+        int64_t sum = 0;
+        if (elem == VecElem::U8) {
+            for (uint32_t j = 0; j < 8u; ++j) sum += int64_t(vec_get<uint8_t>(a, c * 8u + j));
+        } else if (elem == VecElem::I16) {
+            for (uint32_t j = 0; j < 4u; ++j) sum += int64_t(vec_get<int16_t>(a, c * 4u + j));
+        } else if (elem == VecElem::I32) {
+            for (uint32_t j = 0; j < 2u; ++j) sum += int64_t(vec_get<int32_t>(a, c * 2u + j));
+        } else {
+            return f.fail("ORACLE_VEC_WIDEN_ELEM_INVALID");
+        }
+        vec_set<int64_t>(out, c, sum);
+    }
+    f.wrv(ins.dst, out);
+    return true;
+}
+
+inline uint64_t vec_msb_bits(const VecReg& a, uint32_t vec_bytes, VecElem elem) noexcept {
+    uint64_t mask = 0ULL;
+    switch (elem) {
+        case VecElem::U8:
+            for (uint32_t i = 0; i < vec_bytes; ++i)
+                if ((vec_get<uint8_t>(a, i) & 0x80u) != 0u) mask |= (1ULL << i);
+            break;
+        case VecElem::I16:
+            for (uint32_t i = 0; i < vec_bytes / 2u; ++i)
+                if ((vec_get<uint16_t>(a, i) & 0x8000u) != 0u) mask |= (1ULL << i);
+            break;
+        case VecElem::I32:
+            for (uint32_t i = 0; i < vec_bytes / 4u; ++i)
+                if ((vec_get<uint32_t>(a, i) & 0x80000000u) != 0u) mask |= (1ULL << i);
+            break;
+        case VecElem::I64:
+        case VecElem::F64:
+            for (uint32_t i = 0; i < vec_bytes / 8u; ++i)
+                if ((vec_get<uint64_t>(a, i) & (1ULL << 63u)) != 0ULL) mask |= (1ULL << i);
+            break;
+    }
+    return mask;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecBranchAnyMsb>(OracleFrame& f, const MachInst& ins) noexcept {
+    const uint64_t m = vec_msb_bits(f.rdv(ins.lhs), f.vec_bytes, static_cast<VecElem>(ins.aux));
+    return (m != 0ULL) ? f.jump_label(ins.target_label) : true;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecMaskToBits>(OracleFrame& f, const MachInst& ins) noexcept {
+    f.wr(ins.dst, vec_msb_bits(f.rdv(ins.lhs), f.vec_bytes, static_cast<VecElem>(ins.aux)));
+    return true;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::VecReduceAdd>(OracleFrame& f, const MachInst& ins) noexcept {
+    const VecReg a = f.rdv(ins.lhs);
+    const auto elem = static_cast<VecElem>(ins.aux);
+    if (elem == VecElem::I64) {
+        uint64_t sum = 0ULL;
+        for (uint32_t i = 0; i < f.vec_bytes / 8u; ++i) sum += vec_get<uint64_t>(a, i);
+        f.wr(ins.dst, sum);
+        return true;
+    }
+    if (elem == VecElem::F64) {
+        if (f.vec_bytes == 16u) {
+            const double e0 = std::bit_cast<double>(vec_get<uint64_t>(a, 0));
+            const double e1 = std::bit_cast<double>(vec_get<uint64_t>(a, 1));
+            f.wr(ins.dst, std::bit_cast<uint64_t>(oracle_f64_add(e0, e1)));
+        } else {
+            const double e0 = std::bit_cast<double>(vec_get<uint64_t>(a, 0));
+            const double e1 = std::bit_cast<double>(vec_get<uint64_t>(a, 1));
+            const double e2 = std::bit_cast<double>(vec_get<uint64_t>(a, 2));
+            const double e3 = std::bit_cast<double>(vec_get<uint64_t>(a, 3));
+            const double lo = oracle_f64_add(e0, e2);
+            const double hi = oracle_f64_add(e1, e3);
+            f.wr(ins.dst, std::bit_cast<uint64_t>(oracle_f64_add(lo, hi)));
+        }
+        return true;
+    }
+    return f.fail("ORACLE_VEC_REDUCE_ELEM_INVALID");
+}
+
 [[nodiscard]] inline OracleResult eval_entry_impl(std::span<const MachProgram* const> bundle,
                                                   uint16_t entry_idx,
                                                   std::span<const uint64_t> args,
@@ -741,8 +1333,13 @@ inline bool exec_mach_op<MachOp::RetPair>(OracleFrame& f, const MachInst& ins) n
         frame.depth = depth;
         frame.total_steps = &total_steps;
         frame.regs.assign(prog.num_vregs, 0ULL);
+        frame.vregs.assign(prog.num_vregs, VecReg{});
         frame.stack_words.assign((prog.scratch_bytes() + 7u) / 8u, 0ULL);
+        frame.vec_stack.assign((prog.vec_scratch_bytes() + 31u) / 32u, VecReg{});
         frame.label_pos.assign(prog.num_labels, std::numeric_limits<size_t>::max());
+        frame.eff_simd_mode = (opts.simd_mode == SimdMode::None) ? default_simd_mode(host_arch()) : opts.simd_mode;
+        frame.vec_bytes = simd_vec_bytes(frame.eff_simd_mode);
+        if (frame.vec_bytes == 0u) frame.vec_bytes = 16u;
 
         for (uint8_t p = 0; p < prog.num_params; ++p) frame.regs[p] = arg_buf[p];
         for (size_t i = 0; i < prog.insts.size(); ++i) {
