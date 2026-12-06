@@ -6,7 +6,7 @@
 
 #include "ssa_values.hpp"
 
-namespace fulmen::pyjit::detail {
+namespace w16::pyjit::detail {
 
 enum class HomeKind : uint8_t { None = 0, Int64, Float64, Bool, TensorView, BorrowedObj, PySlot };
 
@@ -596,4 +596,4 @@ inline std::vector<LocalHome> infer_all_local_homes(
     return out_h;
 }
 
-} // namespace fulmen::pyjit::detail
+} // namespace w16::pyjit::detail

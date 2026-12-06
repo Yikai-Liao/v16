@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(fulmen VERSION 0.5.0 LANGUAGES C CXX)
+project(w16 VERSION 0.5.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -29,7 +29,7 @@ if(EXISTS "${UNIPAR_DIR}/CMakeLists.txt" AND NOT TARGET unipar::unipar)
     add_subdirectory("${UNIPAR_DIR}" "${CMAKE_BINARY_DIR}/unipar_build" EXCLUDE_FROM_ALL)
 endif()
 
-add_library(fulmen_substrate STATIC
+add_library(w16_substrate STATIC
     src/substrate/arch_traits.cpp
     src/substrate/diag_ledger.cpp
     src/substrate/executable_pool.cpp
@@ -38,59 +38,59 @@ add_library(fulmen_substrate STATIC
     src/substrate/emit_arm64.cpp
     src/substrate/emit_x86_64.cpp
 )
-target_include_directories(fulmen_substrate PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-target_include_directories(fulmen_substrate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_include_directories(fulmen_substrate SYSTEM PRIVATE ${HWY_INCLUDE_DIR})
+target_include_directories(w16_substrate PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+target_include_directories(w16_substrate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(w16_substrate SYSTEM PRIVATE ${HWY_INCLUDE_DIR})
 if(PULSEGC_INCLUDE_DIR)
-    message(STATUS "fulmen: Integrating PulseGC lexical_arena from ${PULSEGC_INCLUDE_DIR}")
-    target_include_directories(fulmen_substrate SYSTEM PUBLIC ${PULSEGC_INCLUDE_DIR})
-    target_compile_definitions(fulmen_substrate PUBLIC FULMEN_HAS_PULSEGC=1)
+    message(STATUS "w16: Integrating PulseGC lexical_arena from ${PULSEGC_INCLUDE_DIR}")
+    target_include_directories(w16_substrate SYSTEM PUBLIC ${PULSEGC_INCLUDE_DIR})
+    target_compile_definitions(w16_substrate PUBLIC W16_HAS_PULSEGC=1)
 endif()
 if(TARGET unipar::unipar)
-    message(STATUS "fulmen: Integrating unipar from ${UNIPAR_DIR}")
-    target_link_libraries(fulmen_substrate PUBLIC unipar::unipar)
-    target_compile_definitions(fulmen_substrate PUBLIC FULMEN_HAS_UNIPAR=1)
+    message(STATUS "w16: Integrating unipar from ${UNIPAR_DIR}")
+    target_link_libraries(w16_substrate PUBLIC unipar::unipar)
+    target_compile_definitions(w16_substrate PUBLIC W16_HAS_UNIPAR=1)
 endif()
-target_link_libraries(fulmen_substrate PUBLIC Threads::Threads)
+target_link_libraries(w16_substrate PUBLIC Threads::Threads)
 if(APPLE)
-    target_link_libraries(fulmen_substrate PUBLIC "-framework Accelerate")
+    target_link_libraries(w16_substrate PUBLIC "-framework Accelerate")
 endif()
 
 enable_testing()
 add_executable(test_substrate tests/test_substrate.cpp)
-target_link_libraries(test_substrate PRIVATE fulmen_substrate)
+target_link_libraries(test_substrate PRIVATE w16_substrate)
 add_test(NAME substrate_unit_tests COMMAND test_substrate)
 
-option(FULMEN_BUILD_PYEXT "Build Python 3.15+ _fulmen C extension" ON)
-if(FULMEN_BUILD_PYEXT)
+option(W16_BUILD_PYEXT "Build Python 3.15+ _w16 C extension" ON)
+if(W16_BUILD_PYEXT)
     find_program(PYTHON3_EXECUTABLE NAMES python3.15 python3 HINTS /opt/homebrew/opt/python@3.15/bin /opt/homebrew/bin REQUIRED)
     execute_process(COMMAND ${PYTHON3_EXECUTABLE} -c "import sys; assert sys.version_info >= (3, 15), f'Python >= 3.15 required, got {sys.version}'" RESULT_VARIABLE PY_VER_OK)
     if(NOT PY_VER_OK EQUAL 0)
-        message(FATAL_ERROR "Fulmen locks minimum Python version to 3.15+")
+        message(FATAL_ERROR "W16 locks minimum Python version to 3.15+")
     endif()
     execute_process(COMMAND ${PYTHON3_EXECUTABLE} -c "import sysconfig; print(sysconfig.get_path('include'), end='')" OUTPUT_VARIABLE PYTHON_INCLUDE_DIR)
     execute_process(COMMAND ${PYTHON3_EXECUTABLE} -c "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'), end='')" OUTPUT_VARIABLE PYTHON_EXT_SUFFIX)
 
-    add_library(_fulmen MODULE
+    add_library(_w16 MODULE
         src/pyjit/flat_ssa.cpp
-        src/pyjit/fulmen_module.cpp
+        src/pyjit/w16_module.cpp
     )
-    target_include_directories(_fulmen PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_include_directories(_fulmen SYSTEM PRIVATE ${PYTHON_INCLUDE_DIR} ${HWY_INCLUDE_DIR})
-    target_link_libraries(_fulmen PRIVATE fulmen_substrate)
+    target_include_directories(_w16 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_include_directories(_w16 SYSTEM PRIVATE ${PYTHON_INCLUDE_DIR} ${HWY_INCLUDE_DIR})
+    target_link_libraries(_w16 PRIVATE w16_substrate)
 
     add_library(cwheel_probe MODULE tests/cwheel_probe.c)
     target_include_directories(cwheel_probe SYSTEM PRIVATE ${PYTHON_INCLUDE_DIR})
 
     if(APPLE)
-        target_link_options(_fulmen PRIVATE -Wl,-undefined,dynamic_lookup)
+        target_link_options(_w16 PRIVATE -Wl,-undefined,dynamic_lookup)
         target_link_options(cwheel_probe PRIVATE -Wl,-undefined,dynamic_lookup)
     endif()
 
-    set_target_properties(_fulmen PROPERTIES
+    set_target_properties(_w16 PROPERTIES
         PREFIX ""
         SUFFIX "${PYTHON_EXT_SUFFIX}"
-        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python/fulmen"
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python/w16"
     )
     set_target_properties(cwheel_probe PROPERTIES
         PREFIX ""
@@ -98,14 +98,14 @@ if(FULMEN_BUILD_PYEXT)
         LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python"
     )
 
-    add_custom_command(TARGET _fulmen POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/python/fulmen" "${CMAKE_BINARY_DIR}/python/fulmen"
+    add_custom_command(TARGET _w16 POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/python/w16" "${CMAKE_BINARY_DIR}/python/w16"
     )
 
     add_test(
-        NAME fulmen_conformance_tests
+        NAME w16_conformance_tests
         COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
-                ${PYTHON3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fluxjit.py
+                ${PYTHON3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_w16.py
     )
     add_test(
         NAME wheel_compat_tests

@@ -21,10 +21,10 @@
 
 namespace {
 
-using fulmen::pyjit::CompiledPyUnit;
-using fulmen::pyjit::JitNativeEntryFn;
-using fulmen::substrate::BailoutReason;
-using fulmen::substrate::TargetArch;
+using w16::pyjit::CompiledPyUnit;
+using w16::pyjit::JitNativeEntryFn;
+using w16::substrate::BailoutReason;
+using w16::substrate::TargetArch;
 
 struct JitCodeExtra {
     uint64_t calls = 0;
@@ -114,7 +114,7 @@ bool can_jit(PyCodeObject* co, bool& has_loop, bool explicit_jit = false) noexce
         const char* cnm = PyUnicode_AsUTF8(co->co_name);
         if (cnm && std::strcmp(cnm, "__annotate__") == 0) return false;
     }
-    return fulmen::pyjit::can_jit_bytecode(co, has_loop, explicit_jit);
+    return w16::pyjit::can_jit_bytecode(co, has_loop, explicit_jit);
 }
 
 [[maybe_unused]] inline bool fn_has_annotations(PyFunctionObject* fn) noexcept {
@@ -153,7 +153,7 @@ void instrument_fn(PyFunctionObject* fn, bool explicit_jit = false) {
     if (!fn || !fn->func_code || !PyCode_Check(fn->func_code)) return;
     if (!explicit_jit && fn->func_module && PyUnicode_Check(fn->func_module)) {
         const char* mn = PyUnicode_AsUTF8(fn->func_module);
-        if (mn && (std::strcmp(mn, "fulmen") == 0 || std::strncmp(mn, "fulmen.", 7) == 0)) return;
+        if (mn && (std::strcmp(mn, "w16") == 0 || std::strncmp(mn, "w16.", 7) == 0)) return;
     }
     auto* co = reinterpret_cast<PyCodeObject*>(fn->func_code);
     bool has_loop = false;
@@ -225,9 +225,9 @@ bool try_compile_now(PyFunctionObject* fn, PyCodeObject* co, JitCodeExtra* ex, c
     retire_unit(ex);
     const uint64_t ep = g_type_epoch.load(std::memory_order_acquire);
     g_in_compile = true;
-    ex->unit = fulmen::pyjit::compile_python_function(
+    ex->unit = w16::pyjit::compile_python_function(
         fn, co, const_cast<PyObject* const*>(eff_args), eff_nargs, ep,
-        fulmen::substrate::host_arch(), true, !ex->distrust_hints,
+        w16::substrate::host_arch(), true, !ex->distrust_hints,
         !ex->explicit_jit);
     g_in_compile = false;
     if (ex->unit && ex->unit->exec_handle.valid()) {
@@ -244,7 +244,7 @@ bool try_compile_now(PyFunctionObject* fn, PyCodeObject* co, JitCodeExtra* ex, c
         {
             std::lock_guard<std::mutex> lk(g_log_mu);
             g_compiled_log.push_back(ent);
-            if (const char* tr = std::getenv("FULMEN_TRACE_COMPILES"); tr && tr[0]) {
+            if (const char* tr = std::getenv("W16_TRACE_COMPILES"); tr && tr[0]) {
                 if (std::FILE* fp = std::fopen(tr, "a")) {
                     std::fprintf(fp, "{\"seq\":%llu,\"qualname\":\"%s\",\"filename\":\"%s\",\"lineno\":%u,\"code_bytes\":%zu,\"used_type_hints\":%s}\n",
                                  (unsigned long long)ent.seq, json_esc(ent.qualname).c_str(), json_esc(ent.filename).c_str(),
@@ -312,7 +312,7 @@ extern "C" PyObject* jit_trampoline(PyObject* callable, PyObject* const* args, s
         (ex->globals_ver && ex->globals_ver->load(std::memory_order_relaxed) != ex->globals_epoch) ||
         (ex->builtins_ver && ex->builtins_ver->load(std::memory_order_relaxed) != ex->builtins_epoch), 0)) {
         std::shared_ptr<CompiledPyUnit> u_keep = ex->unit;
-        fulmen::substrate::record_bailout_event(u_keep->code_id, u_keep->qualname, uint32_t(co->co_firstlineno), BailoutReason::WatcherInvalidated, "globals_or_type_mutated");
+        w16::substrate::record_bailout_event(u_keep->code_id, u_keep->qualname, uint32_t(co->co_firstlineno), BailoutReason::WatcherInvalidated, "globals_or_type_mutated");
         ++g_bailouts; u_keep->bailout_calls.fetch_add(1, std::memory_order_relaxed);
         if (++ex->watcher_recompiles > 2) {
             retire_unit(ex);
@@ -330,7 +330,7 @@ extern "C" PyObject* jit_trampoline(PyObject* callable, PyObject* const* args, s
         ? args
         : resolve_args(fn, co, args, raw_nargs, kwnames, buf, eff_n);
     if (__builtin_expect(!eff_a || eff_n != u->expected_nargs || fn->func_globals != u->compiled_globals, 0)) {
-        fulmen::substrate::record_bailout_event(u->code_id, u->qualname, uint32_t(co->co_firstlineno), BailoutReason::KeywordOrVarargsFallback, "kwargs_or_arity");
+        w16::substrate::record_bailout_event(u->code_id, u->qualname, uint32_t(co->co_firstlineno), BailoutReason::KeywordOrVarargsFallback, "kwargs_or_arity");
         ++g_bailouts; u->bailout_calls.fetch_add(1, std::memory_order_relaxed);
         return ex->orig_vectorcall(callable, args, nargsf, kwnames);
     }
@@ -350,7 +350,7 @@ extern "C" PyObject* jit_trampoline(PyObject* callable, PyObject* const* args, s
     if (bcode != 0) {
         std::shared_ptr<CompiledPyUnit> u_keep = ex->unit;
         const auto reason = static_cast<BailoutReason>(bcode & 0xFF);
-        fulmen::substrate::record_bailout_event(u_keep->code_id, u_keep->qualname, uint32_t((bcode >> 8) ? (bcode >> 8) : co->co_firstlineno),
+        w16::substrate::record_bailout_event(u_keep->code_id, u_keep->qualname, uint32_t((bcode >> 8) ? (bcode >> 8) : co->co_firstlineno),
                                                 reason, (eff_n > 0 && eff_a[0]) ? Py_TYPE(eff_a[0])->tp_name : "scalar_ovf");
         ++g_bailouts;
         uint64_t nb = u_keep->bailout_calls.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -373,7 +373,7 @@ inline void dset(PyObject* d, const char* k, PyObject* v) { if (v) { PyDict_SetI
 PyObject* unit_to_dict(const CompiledPyUnit& u) {
     PyObject* d = PyDict_New();
     dset(d, "qualname", PyUnicode_FromString(u.qualname.c_str()));
-    dset(d, "target", PyUnicode_FromString(std::string(fulmen::substrate::arch_name(u.artifact.arch)).c_str()));
+    dset(d, "target", PyUnicode_FromString(std::string(w16::substrate::arch_name(u.artifact.arch)).c_str()));
     dset(d, "ok", PyBool_FromLong(u.artifact.ok()));
     dset(d, "used_type_hints", PyBool_FromLong(u.used_type_hints));
     dset(d, "code_bytes", PyLong_FromSize_t(u.artifact.code_size()));
@@ -395,7 +395,7 @@ PyObject* unit_to_dict(const CompiledPyUnit& u) {
         if (r.live_start > r.live_end) continue;
         PyObject* it = PyDict_New();
         std::string loc = r.spilled ? ("spill[" + std::to_string(r.spill_offset) + "]")
-                                    : std::string(r.is_float ? fulmen::substrate::fpr_name(u.artifact.arch, r.phys_reg) : fulmen::substrate::gpr_name(u.artifact.arch, r.phys_reg));
+                                    : std::string(r.is_float ? w16::substrate::fpr_name(u.artifact.arch, r.phys_reg) : w16::substrate::gpr_name(u.artifact.arch, r.phys_reg));
         dset(it, "vreg", PyLong_FromUnsignedLong(r.vreg));
         dset(it, "spilled", PyBool_FromLong(r.spilled));
         dset(it, "location", PyUnicode_FromString(loc.c_str()));
@@ -433,7 +433,7 @@ PyObject* unit_to_dict(const CompiledPyUnit& u) {
         PyList_SET_ITEM(ml, Py_ssize_t(i), row);
     }
     dset(d, "missed_optimizations", ml);
-    dset(d, "jsonl", PyUnicode_FromString(fulmen::substrate::format_inspect_jsonl(u.qualname, u.artifact, u.const_pool, u.ssa_dump, u.intrinsics, u.missed_opts).c_str()));
+    dset(d, "jsonl", PyUnicode_FromString(w16::substrate::format_inspect_jsonl(u.qualname, u.artifact, u.const_pool, u.ssa_dump, u.intrinsics, u.missed_opts).c_str()));
     return d;
 }
 
@@ -524,18 +524,18 @@ PyObject* py_dry_run(PyObject*, PyObject* args, PyObject* kwargs) {
     PyObject* buf[16]; Py_ssize_t eff_n = 0;
     const PyObject* const* eff_a = resolve_args(fn, co, PySequence_Fast_ITEMS(tup), PySequence_Fast_GET_SIZE(tup), nullptr, buf, eff_n);
     g_in_compile = true;
-    auto u = fulmen::pyjit::compile_python_function(fn, co, eff_a ? const_cast<PyObject* const*>(eff_a) : PySequence_Fast_ITEMS(tup), eff_a ? eff_n : PySequence_Fast_GET_SIZE(tup), g_type_epoch.load(), arch, false, true);
+    auto u = w16::pyjit::compile_python_function(fn, co, eff_a ? const_cast<PyObject* const*>(eff_a) : PySequence_Fast_ITEMS(tup), eff_a ? eff_n : PySequence_Fast_GET_SIZE(tup), g_type_epoch.load(), arch, false, true);
     g_in_compile = false; Py_DECREF(tup);
     return unit_to_dict(*u);
 }
 
 PyObject* py_top_bailouts(PyObject*, PyObject*) {
-    auto evs = fulmen::substrate::get_top_bailouts(32);
+    auto evs = w16::substrate::get_top_bailouts(32);
     PyObject* lst = PyList_New(Py_ssize_t(evs.size()));
     for (size_t i = 0; i < evs.size(); ++i) {
         PyObject* r = PyDict_New();
         dset(r, "qualname", PyUnicode_FromString(evs[i].qualname.c_str())); dset(r, "py_line", PyLong_FromUnsignedLong(evs[i].py_line));
-        dset(r, "reason", PyUnicode_FromString(std::string(fulmen::substrate::bailout_reason_name(evs[i].reason)).c_str()));
+        dset(r, "reason", PyUnicode_FromString(std::string(w16::substrate::bailout_reason_name(evs[i].reason)).c_str()));
         dset(r, "observed_type", PyUnicode_FromString(evs[i].observed_type.c_str())); dset(r, "count", PyLong_FromUnsignedLongLong(evs[i].count));
         PyList_SET_ITEM(lst, Py_ssize_t(i), r);
     }
@@ -551,24 +551,24 @@ PyObject* py_stats(PyObject*, PyObject*) {
     dset(d, "bailouts", PyLong_FromUnsignedLongLong(g_bailouts.load()));
     dset(d, "ic_contract_verified", PyBool_FromLong(g_ic_verified));
     dset(d, "ic_contract_detail", PyUnicode_FromString(g_ic_detail.c_str()));
-    dset(d, "host_arch", PyUnicode_FromString(std::string(fulmen::substrate::arch_name(fulmen::substrate::host_arch())).c_str()));
-    const auto& sw = fulmen::substrate::host_simd_witness();
+    dset(d, "host_arch", PyUnicode_FromString(std::string(w16::substrate::arch_name(w16::substrate::host_arch())).c_str()));
+    const auto& sw = w16::substrate::host_simd_witness();
     dset(d, "simd_target", PyUnicode_FromString(sw.select_reduction_kernels().target_name));
-    dset(d, "simd_tier", PyUnicode_FromString(std::string(fulmen::substrate::simd_tier_name(sw.tier)).c_str()));
+    dset(d, "simd_tier", PyUnicode_FromString(std::string(w16::substrate::simd_tier_name(sw.tier)).c_str()));
     dset(d, "simd_lanes_f64", PyLong_FromUnsignedLong(sw.lanes_f64));
     dset(d, "simd_unroll", PyLong_FromUnsignedLong(sw.unroll_factor));
     dset(d, "simd_step_f64", PyLong_FromSize_t(sw.step_f64()));
     dset(d, "simd_wide_threshold", PyLong_FromUnsignedLong(sw.wide_threshold));
-    dset(d, "local_gc", PyUnicode_FromString(fulmen::substrate::active_local_gc_name()));
-    dset(d, "parallel_backend", PyUnicode_FromString(fulmen::substrate::active_parallel_name()));
+    dset(d, "local_gc", PyUnicode_FromString(w16::substrate::active_local_gc_name()));
+    dset(d, "parallel_backend", PyUnicode_FromString(w16::substrate::active_parallel_name()));
     return d;
 }
 
-PyObject* py_enable_crash_diag(PyObject*, PyObject*) { fulmen::substrate::install_jit_crash_handler(); Py_RETURN_NONE; }
+PyObject* py_enable_crash_diag(PyObject*, PyObject*) { w16::substrate::install_jit_crash_handler(); Py_RETURN_NONE; }
 PyObject* py_reset_stats(PyObject*, PyObject*) {
     g_native_calls.store(0);
     g_bailouts.store(0);
-    fulmen::substrate::reset_bailouts();
+    w16::substrate::reset_bailouts();
     Py_RETURN_NONE;
 }
 
@@ -601,7 +601,7 @@ static PyMethodDef kMethods[] = {
     {"enable", _PyCFunction_CAST(py_enable), METH_VARARGS | METH_KEYWORDS, "Enable zero-eval-frame vectorcall JIT"},
     {"disable", &py_disable, METH_NOARGS, "Disable JIT hook"},
     {"is_enabled", &py_is_enabled, METH_NOARGS, "Check JIT status"},
-    {"instrument", &py_instrument_one, METH_O, "Instrument single function for @fulmen.jit"},
+    {"instrument", &py_instrument_one, METH_O, "Instrument single function for @w16.jit"},
     {"inspect", &py_inspect, METH_O, "Inspect FlatSSA, reg_alloc, and assembly ledger"},
     {"compile_dry_run", _PyCFunction_CAST(py_dry_run), METH_VARARGS | METH_KEYWORDS, "Cross-compile to symmetric arm64/x86_64"},
     {"top_bailouts", &py_top_bailouts, METH_NOARGS, "Get aggregated bailout events"},
@@ -613,11 +613,11 @@ static PyMethodDef kMethods[] = {
     {nullptr, nullptr, 0, nullptr},
 };
 
-static struct PyModuleDef kMod = { PyModuleDef_HEAD_INIT, "_fulmen", "Fulmen Python 3.15+ native JIT core", -1, kMethods, nullptr, nullptr, nullptr, nullptr };
+static struct PyModuleDef kMod = { PyModuleDef_HEAD_INIT, "_w16", "W16 Python 3.15+ native JIT core", -1, kMethods, nullptr, nullptr, nullptr, nullptr };
 
 } // namespace
 
-namespace fulmen::pyjit {
+namespace w16::pyjit {
 
 uint64_t current_type_watcher_epoch() noexcept {
     return g_type_epoch.load(std::memory_order_relaxed);
@@ -657,17 +657,17 @@ bool query_direct_jit_callee(
     return true;
 }
 
-} // namespace fulmen::pyjit
+} // namespace w16::pyjit
 
-PyMODINIT_FUNC PyInit__fulmen(void) {
-    g_ic_verified = fulmen::pyjit::verify_cpython_ic_contract(g_ic_detail);
+PyMODINIT_FUNC PyInit__w16(void) {
+    g_ic_verified = w16::pyjit::verify_cpython_ic_contract(g_ic_detail);
     if (!g_ic_verified) {
-        if (const char* strict = std::getenv("FULMEN_STRICT_ABI"); strict && strict[0] && strict[0] != '0') {
-            PyErr_Format(PyExc_RuntimeError, "Fulmen CPython 3.15 IC contract drift detected: %s", g_ic_detail.c_str());
+        if (const char* strict = std::getenv("W16_STRICT_ABI"); strict && strict[0] && strict[0] != '0') {
+            PyErr_Format(PyExc_RuntimeError, "W16 CPython 3.15 IC contract drift detected: %s", g_ic_detail.c_str());
             return nullptr;
         }
     }
-    if (const char* mf = std::getenv("FULMEN_MAX_COMPILES"); mf && mf[0])
+    if (const char* mf = std::getenv("W16_MAX_COMPILES"); mf && mf[0])
         g_compile_fuel.store(std::strtoll(mf, nullptr, 10), std::memory_order_relaxed);
     PyObject* m = PyModule_Create(&kMod);
     if (!m) return nullptr;

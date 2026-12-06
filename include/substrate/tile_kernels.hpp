@@ -12,7 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace fulmen::substrate {
+namespace w16::substrate {
 
 inline constexpr size_t kL1TileElems = 1024; // 1024 * 8B = 8 KiB per L1D tile
 
@@ -36,4 +36,4 @@ struct TileKernelTable {
 
 const TileKernelTable& tile_kernels() noexcept;
 
-} // namespace fulmen::substrate
+} // namespace w16::substrate

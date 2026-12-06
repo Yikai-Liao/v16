@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace fulmen::substrate::stencils {
+namespace w16::substrate::stencils {
 
 enum class StencilId : uint16_t {
     st_abs_0 = 0,
@@ -527,4 +527,4 @@ inline constexpr StencilSpan kTable_x86_64[121] = {
     {kBlob_x86_64 + 1245, 9}, // st_sub_2_3_2
 };
 
-} // namespace fulmen::substrate::stencils
+} // namespace w16::substrate::stencils

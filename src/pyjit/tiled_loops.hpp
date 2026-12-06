@@ -13,9 +13,9 @@
 
 #include "analysis.hpp"
 
-namespace fulmen::pyjit::detail {
+namespace w16::pyjit::detail {
 
-using namespace fulmen::substrate;
+using namespace w16::substrate;
 
 inline uint16_t emit_c_call(MachProgram& mp, MachOp op, void* fn_ptr, const char* sym,
                             std::initializer_list<uint16_t> args, uint32_t line = 0, bool cold = false) {
@@ -59,8 +59,8 @@ inline uint16_t emit_unbox_i64(MachProgram& mp, uint16_t py_v, FrameSlot ok_slot
 
     mp.mark(slow_lbl, line);
     uint16_t ok_ptr = mp.slot_addr(ok_slot, 0, line);
-    uint16_t sv = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_unbox_i64_slow),
-                              "fulmen_rt_unbox_i64_slow", {py_v, ok_ptr}, line, true);
+    uint16_t sv = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&w16_rt_unbox_i64_slow),
+                              "w16_rt_unbox_i64_slow", {py_v, ok_ptr}, line, true);
     uint16_t ok_v = mp.ld_i64(ok_ptr, 0, line);
     mp.emit({.op = MachOp::BranchZero, .lhs = ok_v, .target_label = bail_lbl, .py_line = line});
     mp.emit({.op = MachOp::MovReg, .dst = res, .lhs = sv, .py_line = line});
@@ -105,8 +105,8 @@ inline TiledPattern detect_tiled_pattern(PyFunctionObject* fn, PyCodeObject* co,
     auto seq_ok = [&](int p) -> bool {
         if (p < 0 || p >= nargs) return false;
         if (p < int(hints.size()) && (hints[size_t(p)].kind == HintKind::ListF64 || hints[size_t(p)].kind == HintKind::Buffer1DF64))
-            return !sample_args || fulmen_rt_seq_len_f64(sample_args[p]) >= 0;
-        return sample_args && fulmen_rt_seq_len_f64(sample_args[p]) >= 8;
+            return !sample_args || w16_rt_seq_len_f64(sample_args[p]) >= 0;
+        return sample_args && w16_rt_seq_len_f64(sample_args[p]) >= 8;
     };
 
     struct Dec { uint8_t op; int arg; uint32_t line; };
@@ -238,13 +238,13 @@ inline bool try_compile_tiled_loop(PyFunctionObject* fn, PyCodeObject* co, const
     uint16_t bail_type = mp.new_label(), bail_exc = mp.new_label();
 
     uint16_t v_sa = mp.ld_i64(v_args, pat.seq_a * 8, ln);
-    uint16_t v_na = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_seq_len_f64), "fulmen_rt_seq_len_f64", {v_sa}, ln);
+    uint16_t v_na = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&w16_rt_seq_len_f64), "w16_rt_seq_len_f64", {v_sa}, ln);
     mp.br_cmp_imm(CondCode::Lt, v_na, 0, bail_type, ln);
 
     uint16_t v_n = v_na, v_sb = kInvalidVReg;
     if (pat.kind == TiledKind::Dot1D) {
         v_sb = mp.ld_i64(v_args, pat.seq_b * 8, ln);
-        uint16_t v_nb = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_seq_len_f64), "fulmen_rt_seq_len_f64", {v_sb}, ln);
+        uint16_t v_nb = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&w16_rt_seq_len_f64), "w16_rt_seq_len_f64", {v_sb}, ln);
         mp.br_cmp_imm(CondCode::Lt, v_nb, 0, bail_type, ln);
         if (pat.len_param >= 0) {
             uint16_t v_lp = mp.ld_i64(v_args, pat.len_param * 8, ln);
@@ -261,17 +261,17 @@ inline bool try_compile_tiled_loop(PyFunctionObject* fn, PyCodeObject* co, const
     }
 
     // Enter zero-scan `pulse::lexical_arena` and allocate fixed 8 KiB (1024-double) L1 tiles!
-    uint16_t v_mark = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_local_enter), "fulmen_local_enter", {}, ln);
+    uint16_t v_mark = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&w16_local_enter), "w16_local_enter", {}, ln);
     uint16_t v_tile_bytes = mp.imm_i64(int64_t(kL1TileElems * sizeof(double)), ln);
-    uint16_t v_ta = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_local_alloc), "fulmen_local_alloc", {v_tile_bytes}, ln);
+    uint16_t v_ta = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&w16_local_alloc), "w16_local_alloc", {v_tile_bytes}, ln);
     uint16_t v_tb = (pat.kind == TiledKind::Dot1D || pat.kind == TiledKind::MapScaleBias)
-                        ? emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_local_alloc), "fulmen_local_alloc", {v_tile_bytes}, ln)
+                        ? emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&w16_local_alloc), "w16_local_alloc", {v_tile_bytes}, ln)
                         : kInvalidVReg;
 
     uint16_t bail_clean = mp.new_label(), loop_hdr = mp.new_label(), loop_end = mp.new_label();
     uint16_t v_out_list = kInvalidVReg;
     if (pat.kind == TiledKind::MapScaleBias) {
-        v_out_list = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_alloc_list_uninit), "fulmen_rt_alloc_list_uninit", {v_n}, ln);
+        v_out_list = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&w16_rt_alloc_list_uninit), "w16_rt_alloc_list_uninit", {v_n}, ln);
         mp.emit({.op = MachOp::BranchZero, .lhs = v_out_list, .target_label = bail_exc, .py_line = ln});
     }
 
@@ -291,8 +291,8 @@ inline bool try_compile_tiled_loop(PyFunctionObject* fn, PyCodeObject* co, const
     uint16_t v_cnt = mp.new_vreg(false);
     mp.emit({.op = MachOp::SelectI64, .dst = v_cnt, .lhs = v_rem, .rhs = v_tile_cap, .fn_vreg = v_lt, .py_line = ln});
 
-    uint16_t pa = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_fetch_tile_f64),
-                              "fulmen_rt_fetch_tile_f64", {v_sa, v_off, v_cnt, v_ta}, ln);
+    uint16_t pa = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&w16_rt_fetch_tile_f64),
+                              "w16_rt_fetch_tile_f64", {v_sa, v_off, v_cnt, v_ta}, ln);
     mp.emit({.op = MachOp::BranchZero, .lhs = pa, .target_label = bail_clean, .py_line = ln});
 
     const auto& tk = host_simd_witness().select_reduction_kernels(kL1TileElems);
@@ -301,8 +301,8 @@ inline bool try_compile_tiled_loop(PyFunctionObject* fn, PyCodeObject* co, const
         uint16_t nxt = mp.bin_f64(MachOp::AddF64, v_acc, part, ln);
         mp.emit({.op = MachOp::MovF64, .dst = v_acc, .lhs = nxt, .py_line = ln});
     } else if (pat.kind == TiledKind::Dot1D) {
-        uint16_t pb = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_fetch_tile_f64),
-                                  "fulmen_rt_fetch_tile_f64", {v_sb, v_off, v_cnt, v_tb}, ln);
+        uint16_t pb = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&w16_rt_fetch_tile_f64),
+                                  "w16_rt_fetch_tile_f64", {v_sb, v_off, v_cnt, v_tb}, ln);
         mp.emit({.op = MachOp::BranchZero, .lhs = pb, .target_label = bail_clean, .py_line = ln});
         uint16_t part = emit_c_call(mp, MachOp::CallConstPtrF64, reinterpret_cast<void*>(tk.dot_f64), "hwy_tile::dot_f64", {pa, pb, v_cnt}, ln);
         uint16_t nxt = mp.bin_f64(MachOp::AddF64, v_acc, part, ln);
@@ -310,8 +310,8 @@ inline bool try_compile_tiled_loop(PyFunctionObject* fn, PyCodeObject* co, const
     } else if (pat.kind == TiledKind::MapScaleBias) {
         emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(tk.scale_bias_f64),
                     "hwy_tile::scale_bias_f64", {v_tb, pa, v_scale, v_bias, v_cnt}, ln);
-        uint16_t ok = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_scatter_tile_f64),
-                                  "fulmen_rt_scatter_tile_f64", {v_out_list, v_off, v_tb, v_cnt}, ln);
+        uint16_t ok = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&w16_rt_scatter_tile_f64),
+                                  "w16_rt_scatter_tile_f64", {v_out_list, v_off, v_tb, v_cnt}, ln);
         mp.emit({.op = MachOp::BranchZero, .lhs = ok, .target_label = bail_exc, .py_line = ln});
     }
     uint16_t noff = mp.bin_i64(MachOp::AddI64, v_off, v_cnt, ln);
@@ -319,7 +319,7 @@ inline bool try_compile_tiled_loop(PyFunctionObject* fn, PyCodeObject* co, const
     mp.jmp(loop_hdr, ln);
 
     mp.mark(loop_end, ln);
-    emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_local_leave), "fulmen_local_leave", {v_mark}, ln);
+    emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&w16_local_leave), "w16_local_leave", {v_mark}, ln);
     uint16_t ret_obj = (v_out_list != kInvalidVReg)
                            ? v_out_list
                            : emit_c_call(mp, MachOp::CallConstPtrBoxF64, reinterpret_cast<void*>(&PyFloat_FromDouble), "PyFloat_FromDouble", {v_acc}, ln);
@@ -327,14 +327,14 @@ inline bool try_compile_tiled_loop(PyFunctionObject* fn, PyCodeObject* co, const
 
     mp.mark(bail_clean, ln);
     if (v_out_list != kInvalidVReg)
-        emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_decref), "fulmen_rt_decref", {v_out_list}, ln, true);
-    emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_local_leave), "fulmen_local_leave", {v_mark}, ln, true);
+        emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&w16_rt_decref), "w16_rt_decref", {v_out_list}, ln, true);
+    emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&w16_local_leave), "w16_local_leave", {v_mark}, ln, true);
     mp.jmp(bail_type, ln);
 
     mp.mark(bail_exc, ln);
     if (v_out_list != kInvalidVReg)
-        emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_rt_decref), "fulmen_rt_decref", {v_out_list}, ln, true);
-    emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&fulmen_local_leave), "fulmen_local_leave", {v_mark}, ln, true);
+        emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&w16_rt_decref), "w16_rt_decref", {v_out_list}, ln, true);
+    emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&w16_local_leave), "w16_local_leave", {v_mark}, ln, true);
     mp.st_i64(v_bail, 0, mp.imm_i64(0, ln), ln);
     mp.emit({.op = MachOp::RetI64, .lhs = mp.imm_i64(0, ln), .py_line = ln});
 
@@ -357,4 +357,4 @@ inline bool try_compile_tiled_loop(PyFunctionObject* fn, PyCodeObject* co, const
     return true;
 }
 
-} // namespace fulmen::pyjit::detail
+} // namespace w16::pyjit::detail

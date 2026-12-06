@@ -1,6 +1,6 @@
 #include "reg_alloc.hpp"
 
-namespace fulmen::substrate {
+namespace w16::substrate {
 
 namespace detail {
 
@@ -343,4 +343,4 @@ CompiledArtifact compile_mach_program(const MachProgram& prog, TargetArch arch, 
     return out;
 }
 
-} // namespace fulmen::substrate
+} // namespace w16::substrate

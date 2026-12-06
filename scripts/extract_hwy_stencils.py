@@ -29,14 +29,14 @@ using VHalf = __Float64x2_t;
     VHalf v0, VHalf v1, VHalf v2, VHalf v3, VHalf v4, VHalf v5, VHalf v6, VHalf v7
 #define ST_PASS off, end, tape, tape_base, v0, v1, v2, v3, v4, v5, v6, v7
 
-extern "C" void fulmen_stencil_next(ST_ARGS);
+extern "C" void w16_stencil_next(ST_ARGS);
 
 #define LOAD_F64(N, VL, VH) \
 extern "C" void st_load_f64_##N(ST_ARGS) { \
     const D2 d; \
     const auto* p = reinterpret_cast<const double*>(reinterpret_cast<const char*>(*tape++) + off); \
     VL = hn::LoadU(d, p).raw; VH = hn::LoadU(d, p + 2).raw; \
-    [[clang::musttail]] return fulmen_stencil_next(ST_PASS); \
+    [[clang::musttail]] return w16_stencil_next(ST_PASS); \
 }
 LOAD_F64(0, v0, v1) LOAD_F64(1, v2, v3) LOAD_F64(2, v4, v5) LOAD_F64(3, v6, v7)
 
@@ -45,7 +45,7 @@ extern "C" void st_bcast_f64_##N(ST_ARGS) { \
     const D2 d; \
     const double c = *reinterpret_cast<const double*>(tape++); \
     VL = hn::Set(d, c).raw; VH = VL; \
-    [[clang::musttail]] return fulmen_stencil_next(ST_PASS); \
+    [[clang::musttail]] return w16_stencil_next(ST_PASS); \
 }
 BCAST_F64(0, v0, v1) BCAST_F64(1, v2, v3) BCAST_F64(2, v4, v5) BCAST_F64(3, v6, v7)
 
@@ -54,7 +54,7 @@ extern "C" void st_store_f64_##N(ST_ARGS) { \
     const D2 d; \
     auto* p = reinterpret_cast<double*>(reinterpret_cast<char*>(*tape++) + off); \
     hn::StoreU(hn::Vec<D2>{VL}, d, p); hn::StoreU(hn::Vec<D2>{VH}, d, p + 2); \
-    [[clang::musttail]] return fulmen_stencil_next(ST_PASS); \
+    [[clang::musttail]] return w16_stencil_next(ST_PASS); \
 }
 STORE_F64(0, v0, v1) STORE_F64(1, v2, v3) STORE_F64(2, v4, v5) STORE_F64(3, v6, v7)
 
@@ -62,7 +62,7 @@ STORE_F64(0, v0, v1) STORE_F64(1, v2, v3) STORE_F64(2, v4, v5) STORE_F64(3, v6, 
 extern "C" void st_##NM(ST_ARGS) { \
     const D2 d; (void)d; \
     EXPR_L; EXPR_H; \
-    [[clang::musttail]] return fulmen_stencil_next(ST_PASS); \
+    [[clang::musttail]] return w16_stencil_next(ST_PASS); \
 }
 
 #define S_L(i) (i==0?v0:(i==1?v2:(i==2?v4:v6)))
@@ -74,7 +74,7 @@ extern "C" void st_##OPNM##_##D##_##A##_##B(ST_ARGS) { \
     auto rl = hn::FN(hn::Vec<D2>{S_L(A)}, hn::Vec<D2>{S_L(B)}).raw; \
     auto rh = hn::FN(hn::Vec<D2>{S_H(A)}, hn::Vec<D2>{S_H(B)}).raw; \
     S_L(D) = rl; S_H(D) = rh; \
-    [[clang::musttail]] return fulmen_stencil_next(ST_PASS); \
+    [[clang::musttail]] return w16_stencil_next(ST_PASS); \
 }
 
 #define GEN_FMA_PAIR(OPNM, FN, D, A, B) \
@@ -83,7 +83,7 @@ extern "C" void st_##OPNM##_##D##_##A##_##B(ST_ARGS) { \
     auto rl = hn::FN(hn::Vec<D2>{S_L(A)}, hn::Vec<D2>{S_L(B)}, hn::Vec<D2>{S_L(D)}).raw; \
     auto rh = hn::FN(hn::Vec<D2>{S_H(A)}, hn::Vec<D2>{S_H(B)}, hn::Vec<D2>{S_H(D)}).raw; \
     S_L(D) = rl; S_H(D) = rh; \
-    [[clang::musttail]] return fulmen_stencil_next(ST_PASS); \
+    [[clang::musttail]] return w16_stencil_next(ST_PASS); \
 }
 
 #define GEN_UN_SLOT(OPNM, FN, S) \
@@ -91,7 +91,7 @@ extern "C" void st_##OPNM##_##S(ST_ARGS) { \
     const D2 d; \
     S_L(S) = hn::FN(hn::Vec<D2>{S_L(S)}).raw; \
     S_H(S) = hn::FN(hn::Vec<D2>{S_H(S)}).raw; \
-    [[clang::musttail]] return fulmen_stencil_next(ST_PASS); \
+    [[clang::musttail]] return w16_stencil_next(ST_PASS); \
 }
 
 #elif defined(__x86_64__)
@@ -102,7 +102,7 @@ using VFull = __m256d;
     VFull v0, VFull v1, VFull v2, VFull v3
 #define ST_PASS off, end, tape, tape_base, v0, v1, v2, v3
 
-extern "C" void fulmen_stencil_next(ST_ARGS);
+extern "C" void w16_stencil_next(ST_ARGS);
 
 #define S_V(i) (i==0?v0:(i==1?v1:(i==2?v2:v3)))
 
@@ -111,7 +111,7 @@ extern "C" void st_load_f64_##N(ST_ARGS) { \
     const D4 d; \
     const auto* p = reinterpret_cast<const double*>(reinterpret_cast<const char*>(*tape++) + off); \
     S_V(N) = hn::LoadU(d, p).raw; \
-    [[clang::musttail]] return fulmen_stencil_next(ST_PASS); \
+    [[clang::musttail]] return w16_stencil_next(ST_PASS); \
 }
 LOAD_F64(0) LOAD_F64(1) LOAD_F64(2) LOAD_F64(3)
 
@@ -120,7 +120,7 @@ extern "C" void st_bcast_f64_##N(ST_ARGS) { \
     const D4 d; \
     const double c = *reinterpret_cast<const double*>(tape++); \
     S_V(N) = hn::Set(d, c).raw; \
-    [[clang::musttail]] return fulmen_stencil_next(ST_PASS); \
+    [[clang::musttail]] return w16_stencil_next(ST_PASS); \
 }
 BCAST_F64(0) BCAST_F64(1) BCAST_F64(2) BCAST_F64(3)
 
@@ -129,7 +129,7 @@ extern "C" void st_store_f64_##N(ST_ARGS) { \
     const D4 d; \
     auto* p = reinterpret_cast<double*>(reinterpret_cast<char*>(*tape++) + off); \
     hn::StoreU(hn::Vec<D4>{S_V(N)}, d, p); \
-    [[clang::musttail]] return fulmen_stencil_next(ST_PASS); \
+    [[clang::musttail]] return w16_stencil_next(ST_PASS); \
 }
 STORE_F64(0) STORE_F64(1) STORE_F64(2) STORE_F64(3)
 
@@ -137,35 +137,35 @@ STORE_F64(0) STORE_F64(1) STORE_F64(2) STORE_F64(3)
 extern "C" void st_##OPNM##_##D##_##A##_##B(ST_ARGS) { \
     const D4 d; \
     S_V(D) = hn::FN(hn::Vec<D4>{S_V(A)}, hn::Vec<D4>{S_V(B)}).raw; \
-    [[clang::musttail]] return fulmen_stencil_next(ST_PASS); \
+    [[clang::musttail]] return w16_stencil_next(ST_PASS); \
 }
 
 #define GEN_FMA_PAIR(OPNM, FN, D, A, B) \
 extern "C" void st_##OPNM##_##D##_##A##_##B(ST_ARGS) { \
     const D4 d; \
     S_V(D) = hn::FN(hn::Vec<D4>{S_V(A)}, hn::Vec<D4>{S_V(B)}, hn::Vec<D4>{S_V(D)}).raw; \
-    [[clang::musttail]] return fulmen_stencil_next(ST_PASS); \
+    [[clang::musttail]] return w16_stencil_next(ST_PASS); \
 }
 
 #define GEN_UN_SQRT(S) \
 extern "C" void st_sqrt_##S(ST_ARGS) { \
     const D4 d; \
     S_V(S) = hn::Sqrt(hn::Vec<D4>{S_V(S)}).raw; \
-    [[clang::musttail]] return fulmen_stencil_next(ST_PASS); \
+    [[clang::musttail]] return w16_stencil_next(ST_PASS); \
 }
 #define GEN_UN_NEG(S) \
 extern "C" void st_neg_##S(ST_ARGS) { \
     const D4 d; __m256d m; \
     asm("vpcmpeqd %0, %0, %0\n\tvpsllq $63, %0, %0" : "=x"(m)); \
     S_V(S) = hn::Xor(hn::Vec<D4>{S_V(S)}, hn::Vec<D4>{m}).raw; \
-    [[clang::musttail]] return fulmen_stencil_next(ST_PASS); \
+    [[clang::musttail]] return w16_stencil_next(ST_PASS); \
 }
 #define GEN_UN_ABS(S) \
 extern "C" void st_abs_##S(ST_ARGS) { \
     const D4 d; __m256d m; \
     asm("vpcmpeqd %0, %0, %0\n\tvpsrlq $1, %0, %0" : "=x"(m)); \
     S_V(S) = hn::And(hn::Vec<D4>{S_V(S)}, hn::Vec<D4>{m}).raw; \
-    [[clang::musttail]] return fulmen_stencil_next(ST_PASS); \
+    [[clang::musttail]] return w16_stencil_next(ST_PASS); \
 }
 GEN_UN_NEG(0) GEN_UN_NEG(1) GEN_UN_NEG(2) GEN_UN_NEG(3)
 GEN_UN_ABS(0) GEN_UN_ABS(1) GEN_UN_ABS(2) GEN_UN_ABS(3)
@@ -183,13 +183,13 @@ FOR_SLOTS_1(GEN_UN_SLOT, sqrt, Sqrt)
 #define GEN_MOV(D, A) \
 extern "C" void st_mov_##D##_##A(ST_ARGS) { \
     S_L(D) = S_L(A); S_H(D) = S_H(A); \
-    [[clang::musttail]] return fulmen_stencil_next(ST_PASS); \
+    [[clang::musttail]] return w16_stencil_next(ST_PASS); \
 }
 #else
 #define GEN_MOV(D, A) \
 extern "C" void st_mov_##D##_##A(ST_ARGS) { \
     S_V(D) = S_V(A); \
-    [[clang::musttail]] return fulmen_stencil_next(ST_PASS); \
+    [[clang::musttail]] return w16_stencil_next(ST_PASS); \
 }
 #endif
 
@@ -338,7 +338,7 @@ def generate_header(arm_map: dict[str, bytes], x86_map: dict[str, bytes], out_pa
         "#include <cstddef>",
         "#include <cstdint>",
         "",
-        "namespace fulmen::substrate::stencils {",
+        "namespace w16::substrate::stencils {",
         "",
         "enum class StencilId : uint16_t {",
     ]
@@ -368,7 +368,7 @@ def generate_header(arm_map: dict[str, bytes], x86_map: dict[str, bytes], out_pa
         lines.append("};")
         lines.append("")
 
-    lines.append("} // namespace fulmen::substrate::stencils")
+    lines.append("} // namespace w16::substrate::stencils")
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     with open(out_path, "w") as f:
         f.write("\n".join(lines) + "\n")

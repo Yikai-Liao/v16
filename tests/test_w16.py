@@ -7,7 +7,7 @@ import subprocess
 import sys
 import unittest
 
-import fulmen
+import w16
 
 
 class SlottedOrder:
@@ -108,18 +108,18 @@ def sort_orders_in_jit(items):
     return items
 
 
-class TestFulmenConformance(unittest.TestCase):
+class TestW16Conformance(unittest.TestCase):
     def setUp(self):
-        fulmen.reset_stats()
-        fulmen.enable(warmup=4)
+        w16.reset_stats()
+        w16.enable(warmup=4)
 
     def tearDown(self):
-        fulmen.disable()
+        w16.disable()
 
     def test_decorator_cli_and_env_autoload(self):
-        fulmen.disable()
+        w16.disable()
 
-        @fulmen.jit
+        @w16.jit
         def sq_sum(n: int) -> int:
             s = 0
             for i in range(n):
@@ -128,27 +128,27 @@ class TestFulmenConformance(unittest.TestCase):
 
         for _ in range(4):
             self.assertEqual(sq_sum(20), sum(i * i for i in range(20)))
-        self.assertTrue(fulmen.inspect(sq_sum)["compiled"])
+        self.assertTrue(w16.inspect(sq_sum)["compiled"])
 
-        # Verify `python -m fulmen -c "..."` CLI entry point & `FULMEN=1` env var!
+        # Verify `python -m w16 -c "..."` CLI entry point & `W16=1` env var!
         env = dict(os.environ)
         out = subprocess.check_output(
-            [sys.executable, "-m", "fulmen", "-c", "import fulmen; assert fulmen.is_enabled(); print('CLI_OK')"],
+            [sys.executable, "-m", "w16", "-c", "import w16; assert w16.is_enabled(); print('CLI_OK')"],
             env=env,
             text=True,
         )
         self.assertEqual(out.strip(), "CLI_OK")
 
     def test_general_list_slice_and_aos_sroa(self):
-        fulmen.disable()
+        w16.disable()
         ref_list = general_list_mutations(12)
         ref_aos = aos_sroa_pipeline(16)
-        fulmen.enable(warmup=2)
+        w16.enable(warmup=2)
         for _ in range(5):
             self.assertEqual(general_list_mutations(12), ref_list)
             self.assertAlmostEqual(aos_sroa_pipeline(16), ref_aos, places=12)
-        self.assertTrue(fulmen.inspect(general_list_mutations)["compiled"])
-        self.assertTrue(fulmen.inspect(aos_sroa_pipeline)["compiled"])
+        self.assertTrue(w16.inspect(general_list_mutations)["compiled"])
+        self.assertTrue(w16.inspect(aos_sroa_pipeline)["compiled"])
 
     def test_overflow_floordiv_and_watcher_invalidation(self):
         def mul_add(a: int, b: int, c: int) -> int:
@@ -156,7 +156,7 @@ class TestFulmenConformance(unittest.TestCase):
 
         for _ in range(10):
             self.assertEqual(mul_add(12, 34, 5), 413)
-        self.assertTrue(fulmen.inspect(mul_add)["compiled"])
+        self.assertTrue(w16.inspect(mul_add)["compiled"])
         self.assertEqual(mul_add(10**16, 10**16, 99), 10**32 + 99)
         self.assertEqual(mul_add("ab", 3, "c"), "abababc")
 
@@ -179,7 +179,7 @@ class TestFulmenConformance(unittest.TestCase):
     def test_symmetric_arm64_and_x86_64_float_backends_zero_nop(self):
         # Both ARM64 and x86_64 MUST compile full floating-point + libm + array loops with ZERO nop shells!
         for arch in ("arm64", "x86_64"):
-            res = fulmen.compile_dry_run(trig_energy, [100, 0.05], arch=arch)
+            res = w16.compile_dry_run(trig_energy, [100, 0.05], arch=arch)
             self.assertTrue(res["ok"], f"{arch} FP compile failed: {res}")
             self.assertEqual(res["target"], arch)
             self.assertGreater(res["code_bytes"], 64)
@@ -189,7 +189,7 @@ class TestFulmenConformance(unittest.TestCase):
             self.assertEqual(parsed["target"], arch)
 
         for arch in ("arm64", "x86_64"):
-            res = fulmen.compile_dry_run(bitmix_loop, [100], arch=arch)
+            res = w16.compile_dry_run(bitmix_loop, [100], arch=arch)
             self.assertTrue(res["ok"], f"{arch} failed: {res}")
             self.assertEqual([ins for ins in res["ir_asm_map"] if "nop" in ins["asm"].lower()], [])
 
@@ -203,7 +203,7 @@ class TestFulmenConformance(unittest.TestCase):
 
         self.assertAlmostEqual(cold_hint(42, 50), 42 * 1275, places=9)
         self.assertAlmostEqual(cold_hint(2.5, 50), 2.5 * 1275, places=9)
-        ih = fulmen.inspect(cold_hint)
+        ih = w16.inspect(cold_hint)
         self.assertTrue(ih["compiled"] and ih["used_type_hints"])
         self.assertEqual(ih["bailout_calls"], 0)
         self.assertEqual(ih["native_calls"], 2)
@@ -218,7 +218,7 @@ class TestFulmenConformance(unittest.TestCase):
         self.assertEqual(dishonest_hint(5), 20)
         for _ in range(5):
             self.assertEqual(dishonest_hint("xy"), "xyxyxyxy")
-        idish = fulmen.inspect(dishonest_hint)
+        idish = w16.inspect(dishonest_hint)
         self.assertTrue(idish["compiled"] and not idish["used_type_hints"])
 
         # 3. PEP 814 frozendict constant folding + L1-Tiled 8KiB Highway comprehension & reduction
@@ -240,12 +240,12 @@ class TestFulmenConformance(unittest.TestCase):
         self.assertEqual(len(mapped), 4096)
         self.assertAlmostEqual(mapped[3333], big[3333] * 2.5 - 1.25, places=9)
         self.assertEqual(top_rec_fib(18), 2584)
-        vrep = fulmen.verify(aos_sroa_pipeline, [12])
+        vrep = w16.verify(aos_sroa_pipeline, [12])
         self.assertTrue(vrep['ok'] and vrep['compiled'])
-        self.assertTrue(any(r["kind"] == "unboxed_self_recursion" for r in fulmen.inspect(top_rec_fib)["lowered_intrinsics"]))
+        self.assertTrue(any(r["kind"] == "unboxed_self_recursion" for r in w16.inspect(top_rec_fib)["lowered_intrinsics"]))
         for arch in ("arm64", "x86_64"):
-            dr_f = fulmen.compile_dry_run(top_rec_fib, [18], arch=arch)
-            dr_t = fulmen.compile_dry_run(tiled_comp, [big], arch=arch)
+            dr_f = w16.compile_dry_run(top_rec_fib, [18], arch=arch)
+            dr_t = w16.compile_dry_run(tiled_comp, [big], arch=arch)
             self.assertTrue(dr_f["ok"] and dr_t["ok"])
             self.assertEqual([ins for ins in dr_f["ir_asm_map"] if "nop" in ins["asm"].lower()], [])
             self.assertEqual([ins for ins in dr_t["ir_asm_map"] if "nop" in ins["asm"].lower()], [])
@@ -266,20 +266,20 @@ class TestFulmenConformance(unittest.TestCase):
             self.assertEqual([o.tag for o in cp], [o.tag for o in s_ref])
 
     def test_ic_contract_and_agent_debug_surface(self):
-        import fulmen.debug as fdbg
+        import w16.debug as fdbg
 
-        st = fulmen.stats()
+        st = w16.stats()
         self.assertTrue(st["ic_contract_verified"], st.get("ic_contract_detail"))
         self.assertEqual(st["ic_contract_detail"], "verified_py315_pep659")
 
         snap = fdbg.snapshot(aos_sroa_pipeline, [8])
-        self.assertEqual(snap["schema"], "fulmen.debug.snapshot.v1")
+        self.assertEqual(snap["schema"], "w16.debug.snapshot.v1")
         self.assertTrue(snap["ok"] and snap["ic_contract_verified"])
         self.assertTrue(len(snap["bytecode"]) > 0 and len(snap["flat_ssa"]) > 0)
         self.assertTrue(snap["arm64"]["code_bytes"] > 0 and snap["x86_64"]["code_bytes"] > 0)
 
         probe_code = (
-            "import sys, fulmen\n"
+            "import sys, w16\n"
             "def f1(n: int) -> int:\n"
             "    s = 0\n"
             "    for i in range(n): s += i\n"
@@ -297,9 +297,9 @@ class TestFulmenConformance(unittest.TestCase):
             "    for i in range(n): s += i * 4\n"
             "    return s\n"
             "for fn in (f1, f2, f3, f4):\n"
-            "    if fulmen.is_enabled(): fulmen.jit(fn)\n"
+            "    if w16.is_enabled(): w16.jit(fn)\n"
             "    fn(8); fn(8)\n"
-            "if fulmen.inspect(f3).get('compiled'):\n"
+            "if w16.inspect(f3).get('compiled'):\n"
             "    sys.exit(42)\n"
             "print('ok')\n"
         )
@@ -313,7 +313,7 @@ class TestFulmenConformance(unittest.TestCase):
     def test_semantic_edge_contracts(self):
         # 1. Shared PyCodeObject closures read their own func_closure via callable_ctx
         def make_scaler(k):
-            @fulmen.jit
+            @w16.jit
             def apply(n: int) -> int:
                 s = 0
                 for i in range(n):
@@ -325,10 +325,10 @@ class TestFulmenConformance(unittest.TestCase):
         for _ in range(4):
             self.assertEqual(c10(5), sum(i + 10 for i in range(5)))
             self.assertEqual(c25(5), sum(i + 25 for i in range(5)))
-        self.assertTrue(fulmen.inspect(c10).get("compiled"))
+        self.assertTrue(w16.inspect(c10).get("compiled"))
 
         # 2. LOAD_FAST_CHECK raises UnboundLocalError without crashing
-        @fulmen.jit
+        @w16.jit
         def maybe_unbound(flag: bool) -> object:
             for _ in range(2):
                 if flag:
@@ -344,7 +344,7 @@ class TestFulmenConformance(unittest.TestCase):
             def __init__(self, name): self.name = name
             def __eq__(self, other): return ("eq_node", self.name, other)
 
-        @fulmen.jit
+        @w16.jit
         def cmp_rich_and_bool(e, rhs, b1: bool, b2: bool):
             for _ in range(2):
                 r = (e == rhs)
@@ -356,7 +356,7 @@ class TestFulmenConformance(unittest.TestCase):
         self.assertIs(bo, True)
 
         # 4. int(float) arbitrary magnitude / NaN error & Sum1D Highway tiling
-        @fulmen.jit
+        @w16.jit
         def conv_f2i(x: float):
             for _ in range(2):
                 out = int(x)
@@ -366,7 +366,7 @@ class TestFulmenConformance(unittest.TestCase):
         with self.assertRaises(ValueError):
             conv_f2i(float("nan"))
 
-        @fulmen.jit
+        @w16.jit
         def tiled_sum1d(xs: list[float]) -> float:
             s = 0.0
             for x in xs:
@@ -375,10 +375,10 @@ class TestFulmenConformance(unittest.TestCase):
 
         vals = [float(i) * 0.5 for i in range(2050)]
         self.assertAlmostEqual(tiled_sum1d(vals), sum(vals), places=9)
-        self.assertTrue(any(r["kernel"] == "hwy_tile::sum_f64[8KiB]" for r in fulmen.inspect(tiled_sum1d)["lowered_intrinsics"]))
+        self.assertTrue(any(r["kernel"] == "hwy_tile::sum_f64[8KiB]" for r in w16.inspect(tiled_sum1d)["lowered_intrinsics"]))
 
         # 5. Borrowed list[0] survival across mutation + zero side-effect replay on ZeroDivisionError
-        @fulmen.jit
+        @w16.jit
         def overwrite_head(xs: list):
             for _ in range(1):
                 keep = xs[0]
@@ -390,7 +390,7 @@ class TestFulmenConformance(unittest.TestCase):
         del unique_str
         self.assertEqual(overwrite_head(box), "uniq_12345")
 
-        @fulmen.jit
+        @w16.jit
         def side_effect_then_div0(log: list, denom: int) -> int:
             log.append(1)
             for _ in range(1):
@@ -413,7 +413,7 @@ class TestFulmenConformance(unittest.TestCase):
             def __neg__(self): return NegExpr(-self.v)
             def __rsub__(self, other): raise RuntimeError("__rsub__ must never be called for -x")
 
-        @fulmen.jit
+        @w16.jit
         def double_neg(e):
             return (-(-e)).v
 
@@ -425,7 +425,7 @@ class TestFulmenConformance(unittest.TestCase):
         class FlagState:
             def __init__(self, f): self.flags = f
 
-        @fulmen.jit
+        @w16.jit
         def consume_and_or(it_list: list, st: FlagState) -> int:
             tok = it_list.pop(0)
             st.flags |= tok

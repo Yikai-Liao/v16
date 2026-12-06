@@ -3,7 +3,7 @@
 
 #include <cstring>
 
-namespace fulmen::substrate {
+namespace w16::substrate {
 namespace {
 
 using stencils::StencilId;
@@ -279,4 +279,4 @@ CompiledArtifact splice_vec_reduce_f64(std::span<const VecStep> body, const Host
     return splice_impl(body, witness, true);
 }
 
-} // namespace fulmen::substrate
+} // namespace w16::substrate

@@ -18,7 +18,7 @@
 #include <string>
 #include <vector>
 
-namespace fulmen::substrate::detail {
+namespace w16::substrate::detail {
 
 inline std::string hex_enc(const uint8_t* p, size_t n) {
     static constexpr char kH[] = "0123456789abcdef";
@@ -361,4 +361,4 @@ inline AllocPlan allocate_registers(const MachProgram& prog, const RuntimeArchSp
 void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const AllocPlan& plan, CompiledArtifact& out, bool dis);
 void compile_x86_64(const MachProgram& prog, const RuntimeArchSpec& spec, const AllocPlan& plan, CompiledArtifact& out, bool dis);
 
-} // namespace fulmen::substrate::detail
+} // namespace w16::substrate::detail

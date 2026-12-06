@@ -10,7 +10,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace fulmen::pyjit {
+namespace w16::pyjit {
 
 inline std::vector<ParamHint> extract_param_hints(PyFunctionObject* fn, PyCodeObject* co) noexcept {
     std::vector<ParamHint> out(size_t(co->co_argcount));
@@ -306,4 +306,4 @@ inline std::string fmt_ssa(size_t idx, const FlatSsaInst& s) {
 }
 
 } // namespace detail
-} // namespace fulmen::pyjit
+} // namespace w16::pyjit

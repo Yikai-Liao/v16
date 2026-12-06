@@ -3,7 +3,7 @@ requires = ["scikit-build-core>=0.10"]
 build-backend = "scikit_build_core.build"
 
 [project]
-name = "fulmen"
+name = "w16"
 version = "0.5.0"
 description = "High-performance ultra-compact C++20 + Highway + PulseGC + unipar JIT for CPython 3.15+"
 readme = "README.md"
@@ -12,8 +12,8 @@ license = { file = "LICENSE" }
 authors = [{ name = "Yikai Liao" }]
 
 [project.scripts]
-fulmen = "fulmen.cli:main"
+w16 = "w16.cli:main"
 
 [tool.scikit-build]
-wheel.packages = ["python/fulmen"]
+wheel.packages = ["python/w16"]
 cmake.build-type = "Release"

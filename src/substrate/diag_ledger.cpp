@@ -4,7 +4,7 @@
 #include <mutex>
 #include <sstream>
 
-namespace fulmen::substrate {
+namespace w16::substrate {
 
 namespace {
 
@@ -81,4 +81,4 @@ std::string format_inspect_jsonl(
     return oss.str();
 }
 
-} // namespace fulmen::substrate
+} // namespace w16::substrate

@@ -15,7 +15,7 @@ import unittest
 import zlib
 
 import cwheel_probe
-import fulmen
+import w16
 
 
 def loop_noargs(n: int):
@@ -73,11 +73,11 @@ def sum_pep3118(a):
 
 class TestWheelCompatibility(unittest.TestCase):
     def setUp(self):
-        fulmen.reset_stats()
-        fulmen.enable(warmup=4)
+        w16.reset_stats()
+        w16.enable(warmup=4)
 
     def tearDown(self):
-        fulmen.disable()
+        w16.disable()
 
     def test_cwheel_conventions_and_zero_refcount_leak(self):
         sentinel = bytearray(b"refcount_sentinel_payload")
@@ -90,10 +90,10 @@ class TestWheelCompatibility(unittest.TestCase):
             self.assertEqual(loop_meth_o_assign(10, sentinel), (sentinel, sentinel))
             self.assertIs(loop_fastcall2(10, b"a", sentinel), sentinel)
 
-        self.assertTrue(fulmen.inspect(loop_noargs)["compiled"])
-        self.assertTrue(fulmen.inspect(loop_meth_o_pop)["compiled"])
-        self.assertTrue(fulmen.inspect(loop_meth_o_assign)["compiled"])
-        self.assertTrue(fulmen.inspect(loop_fastcall2)["compiled"])
+        self.assertTrue(w16.inspect(loop_noargs)["compiled"])
+        self.assertTrue(w16.inspect(loop_meth_o_pop)["compiled"])
+        self.assertTrue(w16.inspect(loop_meth_o_assign)["compiled"])
+        self.assertTrue(w16.inspect(loop_fastcall2)["compiled"])
 
         # Verify exact refcount invariance across 50,000 heap-allocating C-wheel calls!
         gc.collect()
@@ -115,7 +115,7 @@ class TestWheelCompatibility(unittest.TestCase):
 
         for _ in range(8):
             self.assertEqual(call_raise_guard(non_empty), 4)
-        self.assertTrue(fulmen.inspect(call_raise_guard)["compiled"])
+        self.assertTrue(w16.inspect(call_raise_guard)["compiled"])
 
         rc_empty_before = sys.getrefcount(empty)
         with self.assertRaisesRegex(ValueError, "empty container rejected"):
@@ -127,11 +127,11 @@ class TestWheelCompatibility(unittest.TestCase):
         # C -> JIT re-entrancy: warm up inner_jit_target AND outer_reenter_bridge
         for _ in range(8):
             self.assertEqual(inner_jit_target(21), 21 * 21)
-        self.assertTrue(fulmen.inspect(inner_jit_target)["compiled"])
+        self.assertTrue(w16.inspect(inner_jit_target)["compiled"])
 
         for _ in range(8):
             self.assertEqual(outer_reenter_bridge(inner_jit_target), 21 * 21)
-        self.assertTrue(fulmen.inspect(outer_reenter_bridge)["compiled"])
+        self.assertTrue(w16.inspect(outer_reenter_bridge)["compiled"])
 
     def test_stdlib_c_extensions_compat(self):
         def compress_crc_roundtrip(raw: bytes):
@@ -144,7 +144,7 @@ class TestWheelCompatibility(unittest.TestCase):
         expected = zlib.crc32(binascii.b2a_base64(payload))
         for _ in range(10):
             self.assertEqual(compress_crc_roundtrip(payload), expected)
-        info = fulmen.inspect(compress_crc_roundtrip)
+        info = w16.inspect(compress_crc_roundtrip)
         self.assertTrue(info["compiled"])
         self.assertGreaterEqual(len(info["lowered_intrinsics"]), 4)
         self.assertEqual(
@@ -176,7 +176,7 @@ class TestWheelCompatibility(unittest.TestCase):
             for _ in range(10):
                 self.assertAlmostEqual(dot_pep3118(a, b), ref_dot, places=7)
                 self.assertAlmostEqual(sum_pep3118(a), ref_sum, places=7)
-            self.assertTrue(fulmen.inspect(dot_pep3118)["compiled"])
+            self.assertTrue(w16.inspect(dot_pep3118)["compiled"])
 
             # Non-contiguous strided slice a[::2] MUST cleanly bail out to CPython without error!
             a_strided = a[::2]
@@ -199,7 +199,7 @@ class TestWheelCompatibility(unittest.TestCase):
             sample = {"k": [1, 2, 3], "ok": True, "pi": 3.14159}
             for _ in range(10):
                 self.assertEqual(fast_orjson_roundtrip(sample), sample)
-            self.assertTrue(fulmen.inspect(fast_orjson_roundtrip)["compiled"])
+            self.assertTrue(w16.inspect(fast_orjson_roundtrip)["compiled"])
             tested_wheels.append(f"orjson=={orjson.__version__}")
         except ImportError:
             pass
@@ -218,7 +218,7 @@ class TestWheelCompatibility(unittest.TestCase):
             sample = {"engine": "fluxjit", "nums": [10, 20, 30]}
             for _ in range(10):
                 self.assertEqual(fast_msgspec_roundtrip(sample), sample)
-            self.assertTrue(fulmen.inspect(fast_msgspec_roundtrip)["compiled"])
+            self.assertTrue(w16.inspect(fast_msgspec_roundtrip)["compiled"])
             tested_wheels.append(f"msgspec=={msgspec.__version__}")
         except ImportError:
             pass
@@ -235,7 +235,7 @@ class TestWheelCompatibility(unittest.TestCase):
             p = b"fluxjit_xxhash_wheel_check"
             for _ in range(10):
                 self.assertEqual(fast_xxh64(p), xxhash.xxh64_intdigest(p))
-            self.assertTrue(fulmen.inspect(fast_xxh64)["compiled"])
+            self.assertTrue(w16.inspect(fast_xxh64)["compiled"])
             tested_wheels.append(f"xxhash=={xxhash.VERSION}")
         except ImportError:
             pass
@@ -293,12 +293,12 @@ class TestWheelCompatibility(unittest.TestCase):
                 elif mod_name == "ujson":
                     self.assertEqual(mod.loads(mod.dumps({"a": [1, 2, 3]})), {"a": [1, 2, 3]})
                 elif mod_name == "regex":
-                    self.assertEqual(mod.findall(r"(?i)[a-z]+", "Fulmen 315 JIT"), ["Fulmen", "JIT"])
+                    self.assertEqual(mod.findall(r"(?i)[a-z]+", "Engine 315 JIT"), ["Engine", "JIT"])
                 elif mod_name == "lxml.etree":
-                    root = mod.fromstring(b"<fulmen><v>315</v></fulmen>")
+                    root = mod.fromstring(b"<w16><v>315</v></w16>")
                     self.assertEqual(root[0].text, "315")
                 elif mod_name == "cryptography.hazmat.primitives.hashes":
-                    d = mod.Hash(mod.SHA256()); d.update(b"fulmen"); self.assertEqual(len(d.finalize()), 32)
+                    d = mod.Hash(mod.SHA256()); d.update(b"w16"); self.assertEqual(len(d.finalize()), 32)
                 elif mod_name == "PIL.Image":
                     im = mod.new("RGB", (8, 8), (12, 34, 56))
                     self.assertEqual(im.getpixel((3, 3)), (12, 34, 56))

@@ -19,7 +19,7 @@
 #include <ucontext.h>
 #endif
 
-namespace fulmen::substrate {
+namespace w16::substrate {
 
 struct ExecutableSlab {
     uint8_t* base = nullptr;
@@ -56,7 +56,7 @@ void dump_pc_context(int fd, const char* tag, uintptr_t pc) noexcept {
             const uint32_t off = uint32_t(pc - e.start_pc);
             char buf[512];
             int len = std::snprintf(buf, sizeof(buf),
-                "  [%s] 0x%llx -> fulmen::%s + 0x%x (%u bytes)\n",
+                "  [%s] 0x%llx -> w16::%s + 0x%x (%u bytes)\n",
                 tag, (unsigned long long)pc, e.name, off, off);
             if (len > 0) (void)::write(fd, buf, size_t(len));
             for (const auto& d : e.disasm) {
@@ -109,7 +109,7 @@ void jit_crash_sigaction(int sig, siginfo_t* info, void* uctx_raw) noexcept {
     }
 #endif
     int n = std::snprintf(hdr, sizeof(hdr),
-        "\n=== [FULMEN JIT CRASH DIAGNOSTIC] %s fault_addr=0x%llx pc=0x%llx lr=0x%llx sp=0x%llx fp=0x%llx ===\n",
+        "\n=== [W16 JIT CRASH DIAGNOSTIC] %s fault_addr=0x%llx pc=0x%llx lr=0x%llx sp=0x%llx fp=0x%llx ===\n",
         sname, (unsigned long long)fault_addr, (unsigned long long)pc,
         (unsigned long long)lr, (unsigned long long)sp, (unsigned long long)fp);
     if (n > 0) (void)::write(STDERR_FILENO, hdr, size_t(n));
@@ -163,7 +163,7 @@ std::string symbolize_jit_pc(uintptr_t pc) {
 
 ExecutableCodeHandle materialize_executable(const CompiledArtifact& art, std::string_view sym) {
     if (!art.ok() || art.arch != host_arch() || art.raw_buffer.empty()) return {};
-    if (const char* dbg = std::getenv("FULMEN_DEBUG"); dbg && dbg[0] && dbg[0] != '0')
+    if (const char* dbg = std::getenv("W16_DEBUG"); dbg && dbg[0] && dbg[0] != '0')
         install_jit_crash_handler();
 
     const size_t raw_sz = art.raw_buffer.size();
@@ -224,4 +224,4 @@ ExecutableCodeHandle materialize_executable(const CompiledArtifact& art, std::st
     return ExecutableCodeHandle(std::move(slab), art.code_size(), entry);
 }
 
-} // namespace fulmen::substrate
+} // namespace w16::substrate

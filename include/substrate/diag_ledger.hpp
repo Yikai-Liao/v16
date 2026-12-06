@@ -7,7 +7,7 @@
 #include <string_view>
 #include <vector>
 
-namespace fulmen::substrate {
+namespace w16::substrate {
 
 enum class BailoutReason : uint8_t {
     None = 0, TypeGuardMismatch = 1, Int64Overflow = 2, ZeroDivision = 3,
@@ -43,4 +43,4 @@ std::string format_inspect_jsonl(
     const std::vector<ConstPoolEntry>& const_pool, const std::vector<std::string>& flat_ssa_dump,
     const std::vector<LoweredIntrinsicRecord>& intrinsics, const std::vector<MissedOptRecord>& missed_opts);
 
-} // namespace fulmen::substrate
+} // namespace w16::substrate
