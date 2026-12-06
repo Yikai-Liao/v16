@@ -38,6 +38,41 @@ enum class VRegBank : uint8_t { Gpr64 = 0, Fpr64 = 1, Vec = 2 };
 
 enum class OpBank : uint8_t { None = 0, Gpr64 = 1, Fpr64 = 2, Vec = 3, Dynamic = 4 };
 
+enum class SimdMode : uint8_t { None = 0, Neon128 = 1, Sse2_128 = 2, Avx2_256 = 3 };
+
+enum class VecElem : uint8_t { U8 = 0, I16 = 1, I32 = 2, I64 = 3, F64 = 4 };
+
+[[nodiscard]] constexpr uint32_t simd_vec_bytes(SimdMode m) noexcept {
+    switch (m) {
+        case SimdMode::None:     return 0u;
+        case SimdMode::Neon128:  return 16u;
+        case SimdMode::Sse2_128: return 16u;
+        case SimdMode::Avx2_256: return 32u;
+    }
+    return 0u;
+}
+
+[[nodiscard]] constexpr uint32_t vec_elem_bytes(VecElem e) noexcept {
+    switch (e) {
+        case VecElem::U8:  return 1u;
+        case VecElem::I16: return 2u;
+        case VecElem::I32: return 4u;
+        case VecElem::I64: return 8u;
+        case VecElem::F64: return 8u;
+    }
+    return 1u;
+}
+
+[[nodiscard]] constexpr uint32_t vec_lanes(SimdMode m, VecElem e) noexcept {
+    return simd_vec_bytes(m) / vec_elem_bytes(e);
+}
+
+struct CompileOptions {
+    SimdMode simd_mode = SimdMode::None;
+    bool allow_fma = false;
+    bool allow_fp_reassoc = false;
+};
+
 enum class MachOp : uint8_t {
 #define MACH_OP(Name, DstBank, LhsBank, RhsBank, AuxBank, Flags) Name,
 #include "substrate/mach_ops.def"
@@ -131,6 +166,9 @@ static_assert(std::is_trivially_copyable_v<MachInst> && std::is_trivially_destru
 [[nodiscard]] constexpr OpBank mach_op_dst_bank(const MachInst& ins) noexcept {
     const OpBank b = K_MACH_OP_TABLE[static_cast<uint8_t>(ins.op)].dst_bank;
     if (b != OpBank::Dynamic) return b;
+    if (ins.op == MachOp::VecReduceAdd) {
+        return (static_cast<VecElem>(ins.aux) == VecElem::F64) ? OpBank::Fpr64 : OpBank::Gpr64;
+    }
     const auto rk = static_cast<RetKind>(ins.aux);
     if (rk == RetKind::Void) return OpBank::None;
     return (rk == RetKind::F64 || rk == RetKind::F64Status || rk == RetKind::PairF64) ? OpBank::Fpr64 : OpBank::Gpr64;
@@ -145,6 +183,10 @@ static_assert(std::is_trivially_copyable_v<MachInst> && std::is_trivially_destru
 [[nodiscard]] constexpr OpBank mach_op_lhs_bank(const MachInst& ins) noexcept {
     const OpBank b = K_MACH_OP_TABLE[static_cast<uint8_t>(ins.op)].lhs_bank;
     if (b != OpBank::Dynamic) return b;
+    if (ins.op == MachOp::VecSplat) {
+        if (ins.lhs == kInvalidVReg) return OpBank::None;
+        return (static_cast<VecElem>(ins.aux) == VecElem::F64) ? OpBank::Fpr64 : OpBank::Gpr64;
+    }
     const auto rk = static_cast<RetKind>(ins.aux);
     return (rk == RetKind::F64Status || rk == RetKind::PairF64) ? OpBank::Fpr64 : OpBank::Gpr64;
 }
@@ -178,9 +220,12 @@ static_assert(std::is_trivially_copyable_v<BundleReloc> && std::is_trivially_des
 // emits offset `-1`, rejected deterministically by `verify_mach_program`.
 struct FrameSlot {
     static constexpr int32_t kGrowableArray = -2;
+    static constexpr int32_t K_ALIGNED32_BASE = -0x40000000;
     int32_t offset = -1;
     uint32_t bytes = 0;
-    constexpr bool valid() const noexcept { return offset >= 0 || offset == kGrowableArray; }
+    constexpr bool valid() const noexcept {
+        return offset >= 0 || offset == kGrowableArray || offset <= K_ALIGNED32_BASE;
+    }
     constexpr uint32_t count_qwords() const noexcept { return bytes / 8u; }
 };
 
@@ -209,6 +254,7 @@ struct MachProgramData {
 class MachProgram : public MachProgramData {
     CompileArena* arena_ = nullptr;
     uint32_t fixed_bytes_ = 0;
+    uint32_t vec_fixed_bytes_ = 0;
     uint32_t array_qwords_ = 0;
 
 public:
@@ -225,11 +271,15 @@ public:
     MachProgram& operator=(const MachProgram&) = delete;
     MachProgram(MachProgram&& other) noexcept
         : MachProgramData(std::move(other)), arena_(other.arena_), fixed_bytes_(other.fixed_bytes_),
-          array_qwords_(other.array_qwords_), vreg_is_float{&vreg_banks} {}
+          vec_fixed_bytes_(other.vec_fixed_bytes_), array_qwords_(other.array_qwords_),
+          vreg_is_float{&vreg_banks} {}
     MachProgram& operator=(MachProgram&& other) noexcept {
         if (this != &other) {
             MachProgramData::operator=(std::move(other));
-            arena_ = other.arena_; fixed_bytes_ = other.fixed_bytes_; array_qwords_ = other.array_qwords_;
+            arena_ = other.arena_;
+            fixed_bytes_ = other.fixed_bytes_;
+            vec_fixed_bytes_ = other.vec_fixed_bytes_;
+            array_qwords_ = other.array_qwords_;
             vreg_is_float.banks_ = &vreg_banks;
         }
         return *this;
@@ -241,11 +291,25 @@ public:
 
     [[nodiscard]] uint32_t fixed_scratch_bytes() const noexcept { return (fixed_bytes_ + 7u) & ~7u; }
     [[nodiscard]] uint32_t scratch_bytes() const noexcept { return fixed_scratch_bytes() + array_qwords_ * 8u; }
+    [[nodiscard]] uint32_t vec_scratch_bytes() const noexcept { return (vec_fixed_bytes_ + 31u) & ~31u; }
+
+    [[nodiscard]] static constexpr bool is_aligned32_slot_off(int32_t sym_off) noexcept {
+        return sym_off <= FrameSlot::K_ALIGNED32_BASE;
+    }
+
+    [[nodiscard]] int32_t resolve_aligned32_slot_offset(int32_t sym_off) const noexcept {
+        if (sym_off > FrameSlot::K_ALIGNED32_BASE) return -1;
+        const int64_t diff = int64_t(FrameSlot::K_ALIGNED32_BASE) - int64_t(sym_off);
+        if (diff < 0 || diff > int64_t(vec_scratch_bytes())) return -1;
+        const uint32_t off = static_cast<uint32_t>(diff);
+        return (off + 8u <= vec_scratch_bytes()) ? int32_t(off) : -1;
+    }
 
     [[nodiscard]] int32_t resolve_slot_offset(int32_t sym_off) const noexcept {
         if (sym_off >= 0) {
             return (uint32_t(sym_off) + 8u <= fixed_scratch_bytes()) ? sym_off : -1;
         }
+        if (sym_off <= FrameSlot::K_ALIGNED32_BASE) return -1;
         if (sym_off <= FrameSlot::kGrowableArray) {
             const uint32_t idx = uint32_t(-(sym_off - FrameSlot::kGrowableArray));
             return (idx < array_qwords_) ? int32_t(fixed_scratch_bytes() + idx * 8u) : -1;
@@ -254,6 +318,13 @@ public:
     }
 
     FrameSlot alloc_slot(uint32_t bytes = 8, uint32_t align = 8) noexcept {
+        if (align >= 32u) {
+            vec_fixed_bytes_ = (vec_fixed_bytes_ + 31u) & ~31u;
+            const uint32_t sz = (bytes == 0u) ? 32u : ((bytes + 31u) & ~31u);
+            FrameSlot s{FrameSlot::K_ALIGNED32_BASE - int32_t(vec_fixed_bytes_), sz};
+            vec_fixed_bytes_ += sz;
+            return s;
+        }
         const uint32_t a = (align < 8u) ? 8u : align;
         fixed_bytes_ = (fixed_bytes_ + a - 1u) & ~(a - 1u);
         FrameSlot s{int32_t(fixed_bytes_), (bytes + 7u) & ~7u};
@@ -373,6 +444,8 @@ public:
         int32_t off = -1;
         if (s.offset >= 0 && (elem_idx + 1u) * 8u <= s.bytes) {
             off = s.offset + int32_t(elem_idx * 8u);
+        } else if (s.offset <= FrameSlot::K_ALIGNED32_BASE && (elem_idx + 1u) * 8u <= s.bytes) {
+            off = s.offset - int32_t(elem_idx * 8u);
         } else if (s.offset == FrameSlot::kGrowableArray && elem_idx < array_qwords_) {
             off = FrameSlot::kGrowableArray - int32_t(elem_idx);
         }
@@ -507,6 +580,69 @@ public:
     void mark(uint16_t lbl, uint32_t line = 0) noexcept { emit(MachInst{.op = MachOp::Label, .target_label = lbl, .py_line = line}); }
     void mark_cold(uint16_t lbl, uint32_t line = 0) noexcept { emit(MachInst{.op = MachOp::Label, .is_cold_label = 1, .target_label = lbl, .py_line = line}); }
     void jmp(uint16_t lbl, uint32_t line = 0, uint32_t sid = 0) noexcept { emit(MachInst{.op = MachOp::Jump, .target_label = lbl, .ssa_id = uint16_t(sid), .py_line = line}); }
+
+    uint16_t vec_load(VecElem elem, uint16_t base, int32_t off = 0, uint32_t line = 0, uint32_t sid = 0) noexcept {
+        uint16_t r = new_vreg(VRegBank::Vec);
+        emit(MachInst{.op = MachOp::VecLoad, .aux = uint8_t(elem), .dst = r, .lhs = base, .ssa_id = uint16_t(sid), .imm32 = off, .py_line = line});
+        return r;
+    }
+
+    void vec_store(VecElem elem, uint16_t base, int32_t off, uint16_t val, uint32_t line = 0, uint32_t sid = 0) noexcept {
+        emit(MachInst{.op = MachOp::VecStore, .aux = uint8_t(elem), .lhs = base, .rhs = val, .ssa_id = uint16_t(sid), .imm32 = off, .py_line = line});
+    }
+
+    uint16_t vec_splat(VecElem elem, uint16_t scalar = kInvalidVReg, uint32_t line = 0, uint32_t sid = 0) noexcept {
+        uint16_t r = new_vreg(VRegBank::Vec);
+        emit(MachInst{.op = MachOp::VecSplat, .aux = uint8_t(elem), .dst = r, .lhs = scalar, .ssa_id = uint16_t(sid), .py_line = line});
+        return r;
+    }
+
+    uint16_t vec_bin(MachOp op, VecElem elem, uint16_t a, uint16_t b, uint32_t line = 0, uint32_t sid = 0) noexcept {
+        uint16_t r = new_vreg(VRegBank::Vec);
+        emit(MachInst{.op = op, .aux = uint8_t(elem), .dst = r, .lhs = a, .rhs = b, .ssa_id = uint16_t(sid), .py_line = line});
+        return r;
+    }
+
+    uint16_t vec_fma(uint16_t a, uint16_t b, uint16_t acc, bool negate = false, uint32_t line = 0, uint32_t sid = 0) noexcept {
+        uint16_t r = new_vreg(VRegBank::Vec);
+        emit(MachInst{.op = MachOp::VecFma, .aux = uint8_t(VecElem::F64), .pad_ = uint8_t(negate ? 1u : 0u),
+                      .dst = r, .lhs = a, .rhs = b, .fn_vreg = acc, .ssa_id = uint16_t(sid), .py_line = line});
+        return r;
+    }
+
+    uint16_t vec_shift_imm(MachOp op, VecElem elem, uint16_t a, int32_t sh, uint32_t line = 0, uint32_t sid = 0) noexcept {
+        uint16_t r = new_vreg(VRegBank::Vec);
+        emit(MachInst{.op = op, .aux = uint8_t(elem), .dst = r, .lhs = a, .ssa_id = uint16_t(sid), .imm32 = sh, .py_line = line});
+        return r;
+    }
+
+    uint16_t vec_select(VecElem elem, uint16_t mask, uint16_t tval, uint16_t fval, uint32_t line = 0, uint32_t sid = 0) noexcept {
+        uint16_t r = new_vreg(VRegBank::Vec);
+        emit(MachInst{.op = MachOp::VecSelect, .aux = uint8_t(elem), .dst = r, .lhs = tval, .rhs = fval, .fn_vreg = mask, .ssa_id = uint16_t(sid), .py_line = line});
+        return r;
+    }
+
+    uint16_t vec_widen_sum_i64(VecElem src_elem, uint16_t a, uint32_t line = 0, uint32_t sid = 0) noexcept {
+        uint16_t r = new_vreg(VRegBank::Vec);
+        emit(MachInst{.op = MachOp::VecWidenSumI64, .aux = uint8_t(src_elem), .dst = r, .lhs = a, .ssa_id = uint16_t(sid), .py_line = line});
+        return r;
+    }
+
+    uint16_t vec_mask_to_bits(VecElem elem, uint16_t a, uint32_t line = 0, uint32_t sid = 0) noexcept {
+        uint16_t r = new_vreg(VRegBank::Gpr64);
+        emit(MachInst{.op = MachOp::VecMaskToBits, .aux = uint8_t(elem), .dst = r, .lhs = a, .ssa_id = uint16_t(sid), .py_line = line});
+        return r;
+    }
+
+    uint16_t vec_reduce_add(VecElem elem, uint16_t a, uint32_t line = 0, uint32_t sid = 0) noexcept {
+        uint16_t r = new_vreg(elem == VecElem::F64 ? VRegBank::Fpr64 : VRegBank::Gpr64);
+        emit(MachInst{.op = MachOp::VecReduceAdd, .aux = uint8_t(elem), .dst = r, .lhs = a, .ssa_id = uint16_t(sid), .py_line = line});
+        return r;
+    }
+
+    void vec_br_any_msb(VecElem elem, uint16_t a, uint16_t lbl, uint32_t line = 0, uint32_t sid = 0) noexcept {
+        emit(MachInst{.op = MachOp::VecBranchAnyMsb, .aux = uint8_t(elem), .lhs = a, .target_label = lbl, .ssa_id = uint16_t(sid), .py_line = line});
+    }
 };
 static_assert(std::is_trivially_destructible_v<MachProgram>,
               "MachProgram must be trivially destructible");
@@ -554,6 +690,12 @@ struct CompiledArtifact {
 };
 static_assert(std::is_trivially_destructible_v<CompiledArtifact>,
               "CompiledArtifact must be trivially destructible");
+
+[[nodiscard]] SimdMode default_simd_mode(TargetArch arch) noexcept;
+
+[[nodiscard]] CompiledArtifact compile_mach_program(
+    const MachProgram& prog, TargetArch arch, CompileOptions opts,
+    InspectArtifact* inspect_out = nullptr) noexcept;
 
 [[nodiscard]] CompiledArtifact compile_mach_program(
     const MachProgram& prog, TargetArch arch, InspectArtifact* inspect_out = nullptr) noexcept;

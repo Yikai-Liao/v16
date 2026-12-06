@@ -197,8 +197,10 @@ CompiledArtifact splice_impl(CompileArena& arena, std::span<const VecStep> body,
         emit_u32(code, 0x5400000Du); // b.le exit (patched below)
 
         if (is_reduce) {
-            emit_u32(code, 0x4E181FE0u); // ins v0.d[1], xzr (keep init_acc in d0 = v0.d[0])
-            emit_u32(code, 0x6E211C21u); // eor v1.16b, v1.16b, v1.16b
+            // IEEE-754 additive identity is `-0.0` (0x8000'0000'0000'0000): preserves `-0.0 + (-0.0) == -0.0`.
+            emit_u32(code, 0xD2F00010u); // movz x16, #0x8000, lsl #48 (-0.0 bits)
+            emit_u32(code, 0x4E181E00u); // ins v0.d[1], x16 (keep init_acc in d0 = v0.d[0])
+            emit_u32(code, 0x4E080E01u); // dup v1.2d, x16 (v1 = [-0.0, -0.0])
         }
         emit_u32(code, 0xAA0103E3u); // mov x3, x1 (tape_base)
         emit_u32(code, 0xAA0003E1u); // mov x1, x0 (end_bytes)
@@ -239,8 +241,14 @@ CompiledArtifact splice_impl(CompileArena& arena, std::span<const VecStep> body,
         emit_bytes(code, jle_placeholder, sizeof(jle_placeholder));
 
         if (is_reduce) {
-            const uint8_t movq_xmm0[] = {0xC5, 0xF9, 0x7E, 0xC0}; // vmovq %xmm0, %xmm0
-            emit_bytes(code, movq_xmm0, sizeof(movq_xmm0));
+            // IEEE-754 additive identity is `-0.0` (0x8000'0000'0000'0000) in non-primary lanes 1..3.
+            const uint8_t init_neg_zero[] = {
+                0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, // movabs rax, -0.0
+                0xC4, 0xE1, 0xF9, 0x6E, 0xC8,                               // vmovq xmm1, rax
+                0xC4, 0xE2, 0x7D, 0x59, 0xC9,                               // vpbroadcastq ymm1, xmm1
+                0xC4, 0xE3, 0x75, 0x0D, 0xC0, 0x01,                         // vblendpd ymm0, ymm1, ymm0, 0x1
+            };
+            emit_bytes(code, init_neg_zero, sizeof(init_neg_zero));
         }
         const uint8_t setup_regs[] = {
             0x48, 0x89, 0xF1, // movq %rsi, %rcx
