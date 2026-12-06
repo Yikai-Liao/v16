@@ -1,9 +1,11 @@
+// SPDX-License-Identifier: MIT
 #define PY_SSIZE_T_CLEAN
 
 #include "watcher_graph_internal.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -15,6 +17,7 @@
 #include "substrate/diag_ledger.hpp"
 #include "v16/abi_layout.hpp"
 #include "v16/direct_dispatch.hpp"
+#include "entry_stub_table.hpp"
 #include "v16/runtime_stats.hpp"
 
 namespace v16 {
@@ -30,15 +33,38 @@ const char* allocator_mode_name(AllocatorMode mode) noexcept {
 
 bool parse_allocator_mode(const char* name, AllocatorMode& out_mode) noexcept {
     if (!name) return false;
-    if (std::strcmp(name, "auto") == 0) { out_mode = AllocatorMode::Auto; return true; }
-    if (std::strcmp(name, "stock") == 0) { out_mode = AllocatorMode::Stock; return true; }
-    if (std::strcmp(name, "manual") == 0) { out_mode = AllocatorMode::Manual; return true; }
+    if (std::strcmp(name, "auto") == 0) {
+        out_mode = AllocatorMode::Auto;
+        return true;
+    }
+    if (std::strcmp(name, "stock") == 0) {
+        out_mode = AllocatorMode::Stock;
+        return true;
+    }
+    if (std::strcmp(name, "manual") == 0) {
+        out_mode = AllocatorMode::Manual;
+        return true;
+    }
     return false;
 }
 
 namespace {
 
 detail::WatcherGraphImpl* g_impl_ptr = nullptr;
+thread_local uint32_t g_tls_watcher_depth = 0;
+
+struct ReclaimGuard {
+    std::atomic<bool>& flag;
+    bool acquired = false;
+
+    explicit ReclaimGuard(std::atomic<bool>& f) noexcept
+        : flag(f), acquired(!f.exchange(true, std::memory_order_acq_rel)) {}
+    ~ReclaimGuard() noexcept {
+        if (acquired) flag.store(false, std::memory_order_release);
+    }
+    ReclaimGuard(const ReclaimGuard&) = delete;
+    ReclaimGuard& operator=(const ReclaimGuard&) = delete;
+};
 
 inline bool runtime_gil_enabled() noexcept {
 #if defined(Py_GIL_DISABLED)
@@ -61,6 +87,20 @@ inline bool runtime_gil_enabled() noexcept {
 #endif
 }
 
+PyObject* py_on_type_weakref_dead(PyObject*, PyObject* wr) {
+    if (g_impl_ptr) {
+        g_impl_ptr->on_type_weakref_dead(wr);
+    }
+    Py_RETURN_NONE;
+}
+
+PyMethodDef TYPE_DEAD_CB_DEF = {
+    "_v16_on_type_dead",
+    &py_on_type_weakref_dead,
+    METH_O,
+    "Internal heap-type weakref cleanup callback",
+};
+
 extern "C" {
 
 void v16_free_code_extra(void* p) {
@@ -71,8 +111,9 @@ void v16_free_code_extra(void* p) {
     }
 }
 
-int v16_on_dict_event(PyDict_WatchEvent ev, PyObject* d, PyObject*, PyObject*) {
-    return g_impl_ptr ? g_impl_ptr->handle_dict_event(ev, d) : 0;
+int v16_on_dict_event(
+    PyDict_WatchEvent ev, PyObject* d, PyObject* key, PyObject* new_val) {
+    return g_impl_ptr ? g_impl_ptr->handle_dict_event(ev, d, key, new_val) : 0;
 }
 
 int v16_on_type_event(PyTypeObject* tp) {
@@ -89,21 +130,19 @@ int v16_on_func_event(PyFunction_WatchEvent ev, PyFunctionObject* fn, PyObject* 
 
 namespace detail {
 
+uint32_t& tls_watcher_depth() noexcept { return g_tls_watcher_depth; }
+
 WatcherGraphImpl* watcher_graph_impl_ptr() noexcept { return g_impl_ptr; }
 
 bool WatcherGraphImpl::slot_active_locked(bool explicit_jit) const noexcept {
-    return (disable_depth_ == 0) && (explicit_jit || user_enabled_);
+    return (disable_depth_ == 0u) && (explicit_jit || user_enabled_);
 }
 
-bool WatcherGraphImpl::is_our_vectorcall_locked(vectorcallfunc vc, const CodeProfile* prof) const noexcept {
+bool WatcherGraphImpl::is_our_vectorcall_locked(
+    vectorcallfunc vc, const CodeProfile*) const noexcept {
     if (!vc) return false;
     if (vc == &v16_warmup_trampoline || vc == &v16_invalidated_trampoline) return true;
-    if (prof) {
-        for (const auto& s : prof->slots) {
-            if (s.unit && s.unit->vectorcall_entry == vc) return true;
-        }
-    }
-    return false;
+    return EntryStubTable::instance().is_stub_address(vc);
 }
 
 size_t WatcherGraphImpl::unit_total_code_bytes(const CompiledPyUnit& u) const noexcept {
@@ -120,106 +159,265 @@ void WatcherGraphImpl::update_fast_flags_locked() noexcept {
 void WatcherGraphImpl::sync_profile_valid_flags_locked(CodeProfile& p) noexcept {
     for (int idx = 0; idx < 2; ++idx) {
         if (p.slots[idx].unit) {
-            const uint8_t v = (slot_active_locked(idx == 1) && !p.slots[idx].invalidated) ? 1u : 0u;
+            const uint8_t v =
+                (slot_active_locked(idx == 1) && !p.slots[idx].invalidated) ? 1u : 0u;
             p.slots[idx].unit->hot.valid_flag.store(v, std::memory_order_release);
         }
     }
 }
 
-void WatcherGraphImpl::apply_binding_vectorcall_locked(FuncBinding& b) noexcept {
-    if (!b.fn || !b.orig_vectorcall || !b.profile) return;
+void WatcherGraphImpl::apply_binding_vectorcall_locked(
+    PyFunctionObject* fn, FuncBinding& b) noexcept {
+    if (!fn || !b.orig_vectorcall || !b.profile) return;
     CodeProfile& p = *b.profile;
-    if (!p.can_jit || !slot_active_locked(b.explicit_jit)) {
-        store_fn_vectorcall(b.fn, b.orig_vectorcall, abi::FUNC_VERSION_UNSET_VAL);
+    const bool is_explicit = (b.explicit_jit != 0u);
+    if (!p.can_jit || !slot_active_locked(is_explicit)) {
+        if (b.stub_slot != ENTRY_STUB_INVALID) {
+            EntryStubTable::instance().store_slot(
+                b.stub_slot, nullptr, std::memory_order_seq_cst);
+        }
+        store_fn_vectorcall(fn, b.orig_vectorcall, abi::FUNC_VERSION_UNSET_VAL);
         return;
     }
-    const UnitSlot& s = p.slots[b.explicit_jit ? 1 : 0];
-    if (s.unit && !s.invalidated && s.unit->vectorcall_entry != nullptr &&
-        b.fn->func_globals == s.unit->compiled_globals) {
-        s.unit->hot.valid_flag.store(1, std::memory_order_release);
-        store_fn_vectorcall(b.fn, s.unit->vectorcall_entry, abi::FUNC_VERSION_UNSET_VAL);
-        return;
+
+    const UnitSlot& s = p.slots[is_explicit ? 1 : 0];
+    if (s.unit && !s.invalidated && s.unit->self_native_fn != nullptr &&
+        fn->func_code == s.unit->code_obj &&
+        fn->func_globals == s.unit->compiled_globals &&
+        fn->func_builtins == s.unit->compiled_builtins) {
+        if (b.stub_slot == ENTRY_STUB_INVALID) {
+            b.stub_slot = EntryStubTable::instance().alloc_slot();
+        }
+        if (b.stub_slot != ENTRY_STUB_INVALID) {
+            s.unit->hot.valid_flag.store(1u, std::memory_order_release);
+            EntryStubTable::instance().store_slot(
+                b.stub_slot, s.unit.get(), std::memory_order_release);
+            store_fn_vectorcall(
+                fn, EntryStubTable::instance().stub_fn(b.stub_slot), abi::FUNC_VERSION_UNSET_VAL);
+            return;
+        }
+    }
+
+    if (b.stub_slot != ENTRY_STUB_INVALID) {
+        EntryStubTable::instance().store_slot(b.stub_slot, nullptr, std::memory_order_seq_cst);
     }
     if (s.invalidated) {
-        vectorcallfunc target = (p.watcher_recompiles <= 2) ? &v16_invalidated_trampoline : b.orig_vectorcall;
-        store_fn_vectorcall(b.fn, target, abi::FUNC_VERSION_UNSET_VAL);
+        vectorcallfunc target =
+            (p.watcher_recompiles <= 2u) ? &v16_invalidated_trampoline : b.orig_vectorcall;
+        store_fn_vectorcall(fn, target, abi::FUNC_VERSION_UNSET_VAL);
         return;
     }
-    store_fn_vectorcall(b.fn, s.attempted ? b.orig_vectorcall : &v16_warmup_trampoline, abi::FUNC_VERSION_UNSET_VAL);
+    store_fn_vectorcall(
+        fn, s.attempted ? b.orig_vectorcall : &v16_warmup_trampoline, abi::FUNC_VERSION_UNSET_VAL);
 }
 
 void WatcherGraphImpl::apply_profile_funcs_locked(CodeProfile& p) noexcept {
     sync_profile_valid_flags_locked(p);
-    for (PyFunctionObject* fn : p.live_funcs) {
+    p.live_funcs.for_each([&](PyFunctionObject* fn) {
         if (auto it = funcs_.find(fn); it != funcs_.end()) {
-            apply_binding_vectorcall_locked(*it->second);
+            apply_binding_vectorcall_locked(fn, it->second);
         }
-    }
+    });
 }
 
 void WatcherGraphImpl::reconcile_all_locked() noexcept {
-    for (auto& [co, pptr] : code_profiles_) {
+    for (auto [co, prof] : code_profiles_) {
         (void)co;
-        sync_profile_valid_flags_locked(*pptr);
+        if (prof) sync_profile_valid_flags_locked(*prof);
     }
-    for (auto& [fn, bptr] : funcs_) {
-        (void)fn;
-        apply_binding_vectorcall_locked(*bptr);
+    for (auto [fn, binding] : funcs_) {
+        apply_binding_vectorcall_locked(fn, binding);
     }
 }
 
 void WatcherGraphImpl::unsubscribe_profile_locked(CodeProfile& p) noexcept {
-    for (PyObject* d : p.subscribed_dicts) {
-        if (auto it = dict_subscribers_.find(d); it != dict_subscribers_.end()) {
-            it->second.erase(&p);
-            if (it->second.empty()) dict_subscribers_.erase(it);
-        }
-    }
-    p.subscribed_dicts.clear();
-    for (PyTypeObject* tp : p.subscribed_types) {
-        if (auto it = type_subscribers_.find(tp); it != type_subscribers_.end()) {
-            it->second.erase(&p);
-            if (it->second.empty()) type_subscribers_.erase(it);
-        }
-    }
-    p.subscribed_types.clear();
-}
-
-void WatcherGraphImpl::retire_slot_locked(UnitSlot& s) noexcept {
-    if (!s.unit) return;
-    s.unit->hot.valid_flag.store(0, std::memory_order_seq_cst);
-#if defined(Py_GIL_DISABLED)
-    const CompiledPyUnit* raw = s.unit.get();
-    if (auto bit = active_unit_bytes_.find(raw); bit != active_unit_bytes_.end()) {
-        total_code_bytes_ = (total_code_bytes_ >= bit->second) ? (total_code_bytes_ - bit->second) : 0;
-        active_unit_bytes_.erase(bit);
-    }
-#endif
-    retired_units_.push_back(RetiredUnit{advance_qsbr_epoch(), std::move(s.unit)});
-}
-
-void WatcherGraphImpl::collect_reclaimable_locked(std::vector<std::shared_ptr<CompiledPyUnit>>& out_drop) noexcept {
-#if defined(Py_GIL_DISABLED)
-    // On 3.15t, a concurrent caller may have already loaded `fn->vectorcall` before swap-out
-    // and be preempted before `v16_rt_ft_enter()`. Retain retired units safely without
-    // unmapping executable code until process teardown / a future CPython STW barrier.
-    (void)out_drop;
-    return;
-#else
-    if (retired_units_.empty() || current_gil_jit_depth() != 0) return;
-    for (auto& entry : retired_units_) {
-        if (entry.unit) {
-            const CompiledPyUnit* raw = entry.unit.get();
-            if (auto bit = active_unit_bytes_.find(raw); bit != active_unit_bytes_.end()) {
-                dead_units_native_calls_ += raw->hot.fast_calls_gil;
-                total_code_bytes_ = (total_code_bytes_ >= bit->second) ? (total_code_bytes_ - bit->second) : 0;
-                active_unit_bytes_.erase(bit);
+    for (const auto& sub : p.subscribed_dict_keys) {
+        if (auto dit = dict_buckets_.find(sub.dict); dit != dict_buckets_.end()) {
+            DictWatchBucket& bucket = dit->second;
+            if (!sub.interned_key) {
+                bucket.wildcard_subs.erase(&p);
+            } else if (auto kit = bucket.key_parts.find(sub.interned_key);
+                       kit != bucket.key_parts.end()) {
+                BindingPartition& part = kit->second;
+                part.subs.erase(&p);
+                if (part.state == WatchpointState::Watched && part.subs.empty()) {
+                    part.state = WatchpointState::Clear;
+                    part.expected_val = nullptr;
+                }
             }
-            out_drop.push_back(std::move(entry.unit));
         }
     }
-    retired_units_.clear();
-#endif
+    p.subscribed_dict_keys.clear();
+
+    p.subscribed_types.for_each([&](PyTypeObject* tp) {
+        if (auto tit = type_buckets_.find(tp); tit != type_buckets_.end()) {
+            tit->second.subs.erase(&p);
+            if (tit->second.state == WatchpointState::Watched && tit->second.subs.empty()) {
+                tit->second.state = WatchpointState::Clear;
+            }
+        }
+    });
+    p.subscribed_types.clear();
+
+    p.subscribed_funcs.for_each([&](PyFunctionObject* dep_fn) {
+        if (auto fit = func_subscribers_.find(dep_fn); fit != func_subscribers_.end()) {
+            fit->second.erase(&p);
+            if (fit->second.empty()) {
+                func_subscribers_.erase(fit);
+            }
+        }
+    });
+    p.subscribed_funcs.clear();
+}
+
+void WatcherGraphImpl::add_func_dependency_locked(
+    CodeProfile& p, PyFunctionObject* dep_fn) noexcept {
+    if (!dep_fn) return;
+    if (func_subscribers_[dep_fn].insert(&p)) {
+        p.subscribed_funcs.insert(dep_fn);
+    }
+}
+
+void WatcherGraphImpl::retire_slot_locked(CodeProfile& p, int slot_idx) noexcept {
+    UnitSlot& s = p.slots[slot_idx];
+    if (!s.unit) return;
+    CompiledPyUnit* old_raw = s.unit.get();
+    old_raw->hot.valid_flag.store(0u, std::memory_order_release);
+
+    // Clear every EntrySlotData referencing `old_raw` with `seq_cst` BEFORE stamping retire epoch!
+    p.live_funcs.for_each([&](PyFunctionObject* lf) {
+        if (auto fit = funcs_.find(lf); fit != funcs_.end()) {
+            const uint32_t sid = fit->second.stub_slot;
+            if (sid != ENTRY_STUB_INVALID &&
+                EntryStubTable::instance().load_slot(sid) == old_raw) {
+                EntryStubTable::instance().store_slot(sid, nullptr, std::memory_order_seq_cst);
+            }
+        }
+    });
+
+    const uint64_t retire_ep = stamp_retire_epoch();
+    size_t unit_bytes = 0;
+    if (auto bit = active_unit_bytes_.find(old_raw); bit != active_unit_bytes_.end()) {
+        unit_bytes = bit->second;
+    } else {
+        unit_bytes = unit_total_code_bytes(*old_raw);
+    }
+    retired_units_.push_back(RetiredUnit{retire_ep, unit_bytes, std::move(s.unit)});
+    retired_units_count_.store(retired_units_.size(), std::memory_order_relaxed);
+    retired_code_bytes_.fetch_add(unit_bytes, std::memory_order_relaxed);
+}
+
+void WatcherGraphImpl::queue_stub_slot_retire_locked(uint32_t slot_id) noexcept {
+    if (slot_id == ENTRY_STUB_INVALID) return;
+    EntryStubTable::instance().store_slot(slot_id, nullptr, std::memory_order_seq_cst);
+    const uint64_t retire_ep = stamp_retire_epoch();
+    try {
+        retired_stub_slots_.push_back(RetiredStubSlot{retire_ep, slot_id});
+        retired_slots_count_.store(retired_stub_slots_.size(), std::memory_order_relaxed);
+    } catch (...) {
+        // Leave slot cleared on OOM; safe leak of one 64 B slot ID.
+    }
+}
+
+void WatcherGraphImpl::maybe_reclaim_retired_unlocked(bool force) noexcept {
+    // Never reclaim inside CPython watcher / dealloc / GC callbacks.
+    if (tls_watcher_depth() > 0u) return;
+
+    const size_t n_units = retired_units_count_.load(std::memory_order_relaxed);
+    const size_t n_slots = retired_slots_count_.load(std::memory_order_relaxed);
+    const size_t r_bytes = retired_code_bytes_.load(std::memory_order_relaxed);
+    if (n_units == 0u && n_slots == 0u) return;
+    if (!force && n_units < RECLAIM_BATCH_UNITS && r_bytes < RECLAIM_BATCH_BYTES &&
+        n_slots < RECLAIM_BATCH_SLOTS) {
+        return;
+    }
+
+    ReclaimGuard guard(reclaim_in_progress_);
+    if (!guard.acquired) return;
+
+    // Zero-STW Batch EBR: advance epoch -> global membarrier (or seq_cst fence) -> wait-free scan.
+    const uint64_t pre_barrier_ep = take_pre_barrier_epoch();
+    ebr_global_barrier();
+    const uint64_t min_ep = min_active_qsbr_epoch();
+
+    std::vector<std::shared_ptr<CompiledPyUnit>> to_drop;
+    std::vector<uint32_t> slots_to_recycle;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!retired_units_.empty()) {
+            size_t keep = 0u;
+            size_t dropped_bytes = 0u;
+            for (size_t i = 0; i < retired_units_.size(); ++i) {
+                auto& ru = retired_units_[i];
+                if (ru.retire_epoch < min_ep && ru.retire_epoch <= pre_barrier_ep) {
+                    if (ru.unit) {
+                        const CompiledPyUnit* raw = ru.unit.get();
+                        if (auto bit = active_unit_bytes_.find(raw);
+                            bit != active_unit_bytes_.end()) {
+                            total_code_bytes_ = (total_code_bytes_ >= bit->second)
+                                                    ? (total_code_bytes_ - bit->second)
+                                                    : 0u;
+                            active_unit_bytes_.erase(bit);
+                        }
+                        to_drop.push_back(std::move(ru.unit));
+                    }
+                    dropped_bytes += ru.code_bytes;
+                } else {
+                    if (keep != i) retired_units_[keep] = std::move(ru);
+                    ++keep;
+                }
+            }
+            retired_units_.resize(keep);
+            retired_units_count_.store(retired_units_.size(), std::memory_order_relaxed);
+            size_t rem_bytes = 0u;
+            for (const auto& ru : retired_units_) rem_bytes += ru.code_bytes;
+            (void)dropped_bytes;
+            retired_code_bytes_.store(rem_bytes, std::memory_order_relaxed);
+        }
+
+        if (!retired_stub_slots_.empty()) {
+            size_t keep = 0u;
+            for (size_t i = 0; i < retired_stub_slots_.size(); ++i) {
+                const auto& rs = retired_stub_slots_[i];
+                if (rs.retire_epoch < min_ep && rs.retire_epoch <= pre_barrier_ep) {
+                    slots_to_recycle.push_back(rs.slot_id);
+                } else {
+                    if (keep != i) retired_stub_slots_[keep] = rs;
+                    ++keep;
+                }
+            }
+            retired_stub_slots_.resize(keep);
+            retired_slots_count_.store(retired_stub_slots_.size(), std::memory_order_relaxed);
+        }
+    }
+
+    for (uint32_t sid : slots_to_recycle) {
+        EntryStubTable::instance().recycle_slot(sid);
+    }
+
+    if (!to_drop.empty()) {
+        // Protect caller Python exception state while `~CompiledPyUnit()` runs `Py_XDECREF`.
+        PyObject* saved_exc = PyErr_GetRaisedException();
+        to_drop.clear();
+        PyErr_SetRaisedException(saved_exc);
+    }
+}
+
+void WatcherGraphImpl::register_pending_watch_locked(PendingCompileWatch* tx) noexcept {
+    if (!tx) return;
+    tx->prev = nullptr;
+    tx->next = active_compiles_;
+    if (active_compiles_) active_compiles_->prev = tx;
+    active_compiles_ = tx;
+}
+
+void WatcherGraphImpl::unregister_pending_watch_locked(PendingCompileWatch* tx) noexcept {
+    if (!tx) return;
+    if (tx->prev) tx->prev->next = tx->next;
+    else if (active_compiles_ == tx) active_compiles_ = tx->next;
+    if (tx->next) tx->next->prev = tx->prev;
+    tx->prev = nullptr;
+    tx->next = nullptr;
 }
 
 bool WatcherGraphImpl::ensure_dict_watched(PyObject* d) noexcept {
@@ -238,21 +436,46 @@ bool WatcherGraphImpl::ensure_dict_watched(PyObject* d) noexcept {
 }
 
 bool WatcherGraphImpl::ensure_type_watched(PyTypeObject* tp) noexcept {
-    if (!tp || !(tp->tp_flags & Py_TPFLAGS_HEAPTYPE) || type_wid_ < 0) return false;
-    // Assign a non-zero `tp_version_tag` before checking `watched_types_` so both
-    // fresh classes and re-mutated classes always notify type watchers on modification.
-    if (PyUnstable_Type_AssignVersionTag(tp) == 0) return false;
+    if (!tp || !(tp->tp_flags & Py_TPFLAGS_HEAPTYPE) || type_wid_ < 0 || !type_dead_cb_) {
+        return false;
+    }
+    // Bug #1 fix: always assign a non-zero `tp_version_tag` BEFORE checking `watched_types_`
+    // so both fresh classes and re-mutated watched classes always notify type watchers!
+    if (PyUnstable_Type_AssignVersionTag(tp) == 0 || tp->tp_version_tag == 0u) {
+        return false;
+    }
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (watched_types_.contains(tp)) return true;
     }
-    if (PyType_Watch(type_wid_, reinterpret_cast<PyObject*>(tp)) == 0) {
-        std::lock_guard<std::mutex> lk(mu_);
-        watched_types_.insert(tp);
-        return true;
+
+    // Bug #2 fix: install weakref cleanup BEFORE watching; fail-closed if metaclass forbids weakrefs!
+    PyObject* wr = PyWeakref_NewRef(reinterpret_cast<PyObject*>(tp), type_dead_cb_);
+    if (!wr) {
+        PyErr_Clear();
+        return false;
     }
-    PyErr_Clear();
-    return false;
+
+    if (PyType_Watch(type_wid_, reinterpret_cast<PyObject*>(tp)) != 0) {
+        PyErr_Clear();
+        Py_DECREF(wr);
+        return false;
+    }
+
+    bool duplicate = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (watched_types_.contains(tp)) {
+            duplicate = true;
+        } else {
+            watched_types_.emplace(tp, wr);
+            weakref_to_type_.emplace(wr, tp);
+        }
+    }
+    if (duplicate) {
+        Py_DECREF(wr);
+    }
+    return true;
 }
 
 void WatcherGraphImpl::ensure_code_destroy_hook(PyCodeObject* co) noexcept {
@@ -272,28 +495,74 @@ void WatcherGraphImpl::ensure_code_destroy_hook(PyCodeObject* co) noexcept {
 }
 
 void WatcherGraphImpl::on_code_deallocated(PyCodeObject* co) noexcept {
+    WatcherCallbackGuard wg;
     if (!co) return;
-    std::vector<std::shared_ptr<CompiledPyUnit>> to_drop;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (auto it = code_profiles_.find(co); it != code_profiles_.end()) {
+        CodeProfile* p = it->second;
+        if (p) {
+            unsubscribe_profile_locked(*p);
+            retire_slot_locked(*p, 0);
+            retire_slot_locked(*p, 1);
+            p->live_funcs.for_each([&](PyFunctionObject* fn) {
+                if (auto fit = funcs_.find(fn); fit != funcs_.end()) {
+                    fit->second.profile = nullptr;
+                }
+            });
+            profile_pool_.destroy(p);
+        }
+        code_profiles_.erase(it);
+    }
+}
+
+void WatcherGraphImpl::on_type_weakref_dead(PyObject* wr) noexcept {
+    WatcherCallbackGuard wg;
+    if (!wr) return;
+    PyObject* wr_to_decref = nullptr;
+    bool any_inv = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (auto it = code_profiles_.find(co); it != code_profiles_.end()) {
-            CodeProfile& p = *it->second;
-            unsubscribe_profile_locked(p);
-            retire_slot_locked(p.slots[0]);
-            retire_slot_locked(p.slots[1]);
-            for (PyFunctionObject* fn : p.live_funcs) {
-                if (auto fit = funcs_.find(fn); fit != funcs_.end()) fit->second->profile = nullptr;
-            }
-            code_profiles_.erase(it);
+        auto wit = weakref_to_type_.find(wr);
+        if (wit == weakref_to_type_.end()) return;
+        PyTypeObject* dead_tp = wit->second;
+        weakref_to_type_.erase(wit);
+
+        if (auto wtit = watched_types_.find(dead_tp); wtit != watched_types_.end()) {
+            wr_to_decref = wtit->second;
+            watched_types_.erase(wtit);
         }
-        collect_reclaimable_locked(to_drop);
+
+        for (PendingCompileWatch* tx = active_compiles_; tx != nullptr; tx = tx->next) {
+            if (tx->watched_types.contains(dead_tp)) {
+                tx->dirty.store(true, std::memory_order_release);
+            }
+        }
+
+        if (auto tit = type_buckets_.find(dead_tp); tit != type_buckets_.end()) {
+            const uint64_t pmask =
+                1ULL << ((reinterpret_cast<uintptr_t>(dead_tp) >> 4u) & 63u);
+            tit->second.subs.for_each([&](CodeProfile* p) {
+                invalidate_profile_locked(*p, nullptr, nullptr, dead_tp, nullptr, pmask, any_inv);
+            });
+            type_buckets_.erase(tit);
+        }
+    }
+    if (wr_to_decref) {
+        PyObject* saved_exc = PyErr_GetRaisedException();
+        Py_DECREF(wr_to_decref);
+        PyErr_SetRaisedException(saved_exc);
+    }
+    if (any_inv) {
+        type_epoch_.fetch_add(1u, std::memory_order_release);
+        global_invalidation_epoch_.fetch_add(1u, std::memory_order_release);
+        record_tls_watcher_invalidation();
     }
 }
 
 CodeProfile* WatcherGraphImpl::get_or_create_profile(PyCodeObject* co, bool explicit_jit) {
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (auto it = code_profiles_.find(co); it != code_profiles_.end()) return it->second.get();
+        if (auto it = code_profiles_.find(co); it != code_profiles_.end()) return it->second;
     }
     bool has_loop = false;
     const bool ok = is_code_jit_eligible(co, has_loop, explicit_jit);
@@ -301,19 +570,20 @@ CodeProfile* WatcherGraphImpl::get_or_create_profile(PyCodeObject* co, bool expl
     if (ok && co->co_filename && PyUnicode_Check(co->co_filename)) {
         if (const char* fnm = PyUnicode_AsUTF8(co->co_filename)) {
             is_stdlib = (std::strstr(fnm, "/lib/python3.") != nullptr);
+        } else {
+            PyErr_Clear();
         }
     }
     ensure_code_destroy_hook(co);
     std::lock_guard<std::mutex> lk(mu_);
-    auto& pptr = code_profiles_[co];
-    if (!pptr) {
-        pptr = std::make_unique<CodeProfile>();
-        pptr->code = co;
-        pptr->can_jit = ok;
-        pptr->has_loop = has_loop;
-        pptr->is_stdlib = is_stdlib;
-    }
-    return pptr.get();
+    if (auto it = code_profiles_.find(co); it != code_profiles_.end()) return it->second;
+    CodeProfile* prof = profile_pool_.emplace();
+    prof->code = co;
+    prof->can_jit = ok;
+    prof->has_loop = has_loop;
+    prof->is_stdlib = is_stdlib;
+    code_profiles_.emplace(co, prof);
+    return prof;
 }
 
 void WatcherGraphImpl::register_function(PyFunctionObject* fn, const InstrumentOptions& opts) {
@@ -321,28 +591,24 @@ void WatcherGraphImpl::register_function(PyFunctionObject* fn, const InstrumentO
     if (!opts.explicit_jit && fn->func_module && PyUnicode_Check(fn->func_module)) {
         const char* mn = PyUnicode_AsUTF8(fn->func_module);
         if (mn && (std::strcmp(mn, "v16") == 0 || std::strncmp(mn, "v16.", 4) == 0)) return;
+        if (!mn) PyErr_Clear();
     }
     auto* co = reinterpret_cast<PyCodeObject*>(fn->func_code);
     CodeProfile* prof = get_or_create_profile(co, opts.explicit_jit);
     if (!prof || !prof->can_jit) return;
 
-    std::vector<std::shared_ptr<CompiledPyUnit>> to_drop;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        collect_reclaimable_locked(to_drop);
-
-        auto& bptr = funcs_[fn];
-        if (!bptr) {
-            bptr = std::make_unique<FuncBinding>();
-            bptr->fn = fn;
-            bptr->profile = prof;
-        } else if (bptr->profile != prof) {
-            if (bptr->profile) bptr->profile->live_funcs.erase(fn);
-            bptr->profile = prof;
+        auto [it, inserted] = funcs_.try_emplace(fn);
+        FuncBinding& b = it->second;
+        if (inserted) {
+            b.profile = prof;
+        } else if (b.profile != prof) {
+            if (b.profile) b.profile->live_funcs.erase(fn);
+            b.profile = prof;
         }
         prof->live_funcs.insert(fn);
 
-        FuncBinding& b = *bptr;
         if (!b.orig_vectorcall) {
             vectorcallfunc cur_vc = load_fn_vectorcall(fn);
             if (!is_our_vectorcall_locked(cur_vc, prof)) {
@@ -352,15 +618,21 @@ void WatcherGraphImpl::register_function(PyFunctionObject* fn, const InstrumentO
         }
         if (!b.orig_vectorcall) return;
 
+        bool retired_slot = false;
         if (opts.explicit_jit) {
-            b.explicit_jit = true;
-            if (opts.warmup >= 0) b.warmup_override = opts.warmup;
+            b.explicit_jit = 1u;
+            if (opts.warmup >= 0) {
+                b.warmup_override = static_cast<int32_t>(
+                    std::min<int64_t>(opts.warmup, static_cast<int64_t>(INT32_MAX)));
+            }
             if (opts.type_hints >= 0) {
                 b.type_hints_override = opts.type_hints;
-                if (opts.type_hints == 0 && prof->slots[1].unit && prof->slots[1].unit->used_type_hints) {
-                    retire_slot_locked(prof->slots[1]);
+                if (opts.type_hints == 0 && prof->slots[1].unit &&
+                    prof->slots[1].unit->used_type_hints) {
+                    retire_slot_locked(*prof, 1);
                     prof->slots[1].attempted = false;
                     prof->slots[1].invalidated = false;
+                    retired_slot = true;
                 }
             }
             if (!prof->slots[1].unit || !prof->slots[1].unit->exec_handle.valid()) {
@@ -368,8 +640,14 @@ void WatcherGraphImpl::register_function(PyFunctionObject* fn, const InstrumentO
                 prof->slots[1].invalidated = false;
             }
         }
-        apply_binding_vectorcall_locked(b);
+        if (retired_slot) {
+            // Sibling-closure UAF fix: update ALL live closures sharing `prof`!
+            apply_profile_funcs_locked(*prof);
+        } else {
+            apply_binding_vectorcall_locked(fn, b);
+        }
     }
+    maybe_reclaim_retired_unlocked(false);
 }
 
 void WatcherGraphImpl::scan_dict_functions(PyObject* d, int depth) {
@@ -378,7 +656,8 @@ void WatcherGraphImpl::scan_dict_functions(PyObject* d, int depth) {
     std::vector<PyObject*> dicts_to_scan;
     Py_BEGIN_CRITICAL_SECTION(d);
     Py_ssize_t pos = 0;
-    PyObject *k = nullptr, *v = nullptr;
+    PyObject* k = nullptr;
+    PyObject* v = nullptr;
     while (PyDict_Next(d, &pos, &k, &v)) {
         if (PyFunction_Check(v)) {
             funcs_to_reg.push_back(Py_NewRef(v));
@@ -404,7 +683,8 @@ void WatcherGraphImpl::scan_loaded_modules_and_frames() {
         std::vector<PyObject*> mod_dicts;
         Py_BEGIN_CRITICAL_SECTION(mods);
         Py_ssize_t pos = 0;
-        PyObject *mk = nullptr, *mv = nullptr;
+        PyObject* mk = nullptr;
+        PyObject* mv = nullptr;
         while (PyDict_Next(mods, &pos, &mk, &mv)) {
             if (!mk || !PyUnicode_Check(mk) || !mv || !PyModule_Check(mv)) continue;
             const char* mn = PyUnicode_AsUTF8(mk);
@@ -433,7 +713,8 @@ void WatcherGraphImpl::scan_loaded_modules_and_frames() {
                 for (Py_ssize_t i = 0; i < nv; ++i) {
                     PyObject* it = PySequence_Fast_GET_ITEM(vals, i);
                     if (it && PyFunction_Check(it)) {
-                        register_function(reinterpret_cast<PyFunctionObject*>(it), InstrumentOptions{});
+                        register_function(
+                            reinterpret_cast<PyFunctionObject*>(it), InstrumentOptions{});
                     }
                 }
                 Py_DECREF(vals);
@@ -451,130 +732,295 @@ void WatcherGraphImpl::scan_loaded_modules_and_frames() {
     Py_XDECREF(cur_f);
 }
 
-void WatcherGraphImpl::invalidate_profiles_locked(
-    const std::vector<CodeProfile*>& subs, PyObject* dead_dict, bool& any_inv) noexcept {
-    for (CodeProfile* p : subs) {
-        if (dead_dict) {
-            auto& sd = p->subscribed_dicts;
-            sd.erase(std::remove(sd.begin(), sd.end(), dead_dict), sd.end());
+void WatcherGraphImpl::invalidate_profile_locked(
+    CodeProfile& p, PyObject* dead_dict, PyObject* dead_dict_key, PyTypeObject* dead_type,
+    PyFunctionObject* dead_func, uint64_t poison_bit_mask, bool& any_inv) noexcept {
+    if (poison_bit_mask != 0u) {
+        p.poisoned_mask.fetch_or(poison_bit_mask, std::memory_order_release);
+    }
+    if (dead_dict) {
+        auto& sd = p.subscribed_dict_keys;
+        sd.erase(
+            std::remove_if(
+                sd.begin(), sd.end(),
+                [dead_dict, dead_dict_key](const ProfileDictSub& s) {
+                    return s.dict == dead_dict &&
+                           (dead_dict_key == nullptr || s.interned_key == dead_dict_key);
+                }),
+            sd.end());
+    }
+    if (dead_type) {
+        p.subscribed_types.erase(dead_type);
+    }
+    if (dead_func) {
+        p.subscribed_funcs.erase(dead_func);
+    }
+    bool changed = false;
+    for (auto& s : p.slots) {
+        if (s.unit && !s.invalidated) {
+            s.unit->hot.valid_flag.store(0u, std::memory_order_release);
+            s.invalidated = true;
+            changed = true;
         }
-        bool changed = false;
-        for (auto& s : p->slots) {
-            if (s.unit && !s.invalidated) {
-                s.unit->hot.valid_flag.store(0, std::memory_order_release);
-                s.invalidated = true;
-                changed = true;
-            }
-        }
-        if (changed) {
-            any_inv = true;
-            apply_profile_funcs_locked(*p);
-        }
+    }
+    if (changed) {
+        any_inv = true;
+        apply_profile_funcs_locked(p);
     }
 }
 
-int WatcherGraphImpl::handle_dict_event(PyDict_WatchEvent ev, PyObject* d) noexcept {
+int WatcherGraphImpl::handle_dict_event(
+    PyDict_WatchEvent ev, PyObject* d, PyObject* key, PyObject* new_val) noexcept {
+    WatcherCallbackGuard wg;
     if (ev == PyDict_EVENT_CLONED) return 0;
     const bool is_dealloc = (ev == PyDict_EVENT_DEALLOCATED);
-    if (!is_dealloc && tls_compile_depth() > 0) return 0;
-    if (!is_dealloc) global_invalidation_epoch_.fetch_add(1, std::memory_order_release);
+    const bool is_clear = (ev == PyDict_EVENT_CLEARED);
+
     bool any_inv = false;
+    std::vector<PyObject*> keys_to_decref;
     {
         std::lock_guard<std::mutex> lk(mu_);
+
+        // Step 3 of Watch-Before-Read: mark any concurrent compile watching `d` dirty.
+        for (PendingCompileWatch* tx = active_compiles_; tx != nullptr; tx = tx->next) {
+            if (tx->watched_dicts.contains(d)) {
+                tx->dirty.store(true, std::memory_order_release);
+            }
+        }
+
         if (is_dealloc) watched_dicts_.erase(d);
-        auto it = dict_subscribers_.find(d);
-        if (it == dict_subscribers_.end()) return 0;
-        std::vector<CodeProfile*> subs(it->second.begin(), it->second.end());
-        if (is_dealloc) dict_subscribers_.erase(it);
-        invalidate_profiles_locked(subs, is_dealloc ? d : nullptr, any_inv);
+        auto dit = dict_buckets_.find(d);
+        if (dit == dict_buckets_.end()) return 0;
+
+        DictWatchBucket& bucket = dit->second;
+        if (is_dealloc || is_clear) {
+            // Zero-copy in-place iteration BEFORE erasing on DEALLOCATED/CLEARED; prune
+            // `{d, *}` from `p.subscribed_dict_keys` so no dangling `{d, key}` survives clear!
+            bucket.wildcard_subs.for_each([&](CodeProfile* p) {
+                invalidate_profile_locked(*p, d, nullptr, nullptr, nullptr, 0u, any_inv);
+            });
+            bucket.key_parts.for_each([&](PyObject* const&, BindingPartition& part) {
+                if (!is_dealloc) {
+                    part.state = WatchpointState::Invalidated;
+                    part.expected_val = nullptr;
+                }
+                const uint64_t pmask =
+                    1ULL << ((reinterpret_cast<uintptr_t>(part.interned_key) >> 4u) & 63u);
+                part.subs.for_each([&](CodeProfile* p) {
+                    invalidate_profile_locked(*p, d, nullptr, nullptr, nullptr, pmask, any_inv);
+                });
+                part.subs.clear();
+                if (is_dealloc && part.interned_key) {
+                    keys_to_decref.push_back(part.interned_key);
+                    part.interned_key = nullptr;
+                }
+            });
+            bucket.wildcard_subs.clear();
+            if (is_dealloc) {
+                dict_buckets_.erase(dit);
+            }
+        } else {
+            // Wildcard whole-dict subscribers always fire on any mutation.
+            if (!bucket.wildcard_subs.empty()) {
+                bucket.wildcard_subs.for_each([&](CodeProfile* p) {
+                    invalidate_profile_locked(*p, nullptr, nullptr, nullptr, nullptr, 0u, any_inv);
+                });
+            }
+
+            if (!key || !PyUnicode_CheckExact(key)) {
+                // Fail closed for `str` subclasses (`StrEnum`, `MyStr`) or custom-`__eq__` keys:
+                // invalidate every `(d, key)` partition so no shadowed string key is missed.
+                bucket.key_parts.for_each([&](PyObject* const&, BindingPartition& part) {
+                    part.state = WatchpointState::Invalidated;
+                    part.expected_val = nullptr;
+                    const uint64_t pmask =
+                        1ULL << ((reinterpret_cast<uintptr_t>(part.interned_key) >> 4u) & 63u);
+                    part.subs.for_each([&](CodeProfile* p) {
+                        invalidate_profile_locked(
+                            *p, d, part.interned_key, nullptr, nullptr, pmask, any_inv);
+                    });
+                    part.subs.clear();
+                });
+            } else {
+                // Julia 1.12 `(dict, key)` BindingPartition lookup (O(1) interned ptr + non-interned fallback).
+                BindingPartition* part = nullptr;
+                if (auto kit = bucket.key_parts.find(key); kit != bucket.key_parts.end()) {
+                    part = &kit->second;
+                } else if (!PyUnicode_CHECK_INTERNED(key)) {
+                    bucket.key_parts.for_each([&](PyObject* const&, BindingPartition& cand) {
+                        if (!part && cand.interned_key &&
+                            PyUnicode_Compare(cand.interned_key, key) == 0) {
+                            part = &cand;
+                        }
+                    });
+                }
+
+                if (part) {
+                    const bool is_identity_noop =
+                        (ev == PyDict_EVENT_MODIFIED || ev == PyDict_EVENT_ADDED) &&
+                        new_val != nullptr && part->expected_val != nullptr &&
+                        new_val == part->expected_val;
+                    if (!is_identity_noop) {
+                        part->state = WatchpointState::Invalidated;
+                        part->expected_val = nullptr;
+                        const uint64_t pmask =
+                            1ULL << ((reinterpret_cast<uintptr_t>(part->interned_key) >> 4u) & 63u);
+                        part->subs.for_each([&](CodeProfile* p) {
+                            invalidate_profile_locked(
+                                *p, d, part->interned_key, nullptr, nullptr, pmask, any_inv);
+                        });
+                        part->subs.clear();
+                    }
+                }
+            }
+        }
     }
-    if (any_inv) record_tls_watcher_invalidation();
+
+    if (!keys_to_decref.empty()) {
+        PyObject* saved_exc = PyErr_GetRaisedException();
+        for (PyObject* k : keys_to_decref) Py_DECREF(k);
+        PyErr_SetRaisedException(saved_exc);
+    }
+    if (any_inv) {
+        global_invalidation_epoch_.fetch_add(1u, std::memory_order_release);
+        record_tls_watcher_invalidation();
+    }
     return 0;
 }
 
 int WatcherGraphImpl::handle_type_event(PyTypeObject* tp) noexcept {
-    if (tls_compile_depth() > 0) return 0;
-    type_epoch_.fetch_add(1, std::memory_order_release);
-    global_invalidation_epoch_.fetch_add(1, std::memory_order_release);
+    WatcherCallbackGuard wg;
+    type_epoch_.fetch_add(1u, std::memory_order_release);
+    global_invalidation_epoch_.fetch_add(1u, std::memory_order_release);
     bool any_inv = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        auto it = type_subscribers_.find(tp);
-        if (it == type_subscribers_.end()) return 0;
-        std::vector<CodeProfile*> subs(it->second.begin(), it->second.end());
-        invalidate_profiles_locked(subs, nullptr, any_inv);
+        for (PendingCompileWatch* tx = active_compiles_; tx != nullptr; tx = tx->next) {
+            if (tx->watched_types.contains(tp)) {
+                tx->dirty.store(true, std::memory_order_release);
+            }
+        }
+        auto it = type_buckets_.find(tp);
+        if (it == type_buckets_.end()) return 0;
+        it->second.state = WatchpointState::Invalidated;
+        const uint64_t pmask = 1ULL << ((reinterpret_cast<uintptr_t>(tp) >> 4u) & 63u);
+        it->second.subs.for_each([&](CodeProfile* p) {
+            invalidate_profile_locked(*p, nullptr, nullptr, nullptr, nullptr, pmask, any_inv);
+        });
     }
     if (any_inv) record_tls_watcher_invalidation();
     return 0;
 }
 
-int WatcherGraphImpl::handle_func_event(PyFunction_WatchEvent ev, PyFunctionObject* fn, PyObject* new_value) noexcept {
+int WatcherGraphImpl::handle_func_event(
+    PyFunction_WatchEvent ev, PyFunctionObject* fn, PyObject* new_value) noexcept {
+    WatcherCallbackGuard wg;
     if (ev == PyFunction_EVENT_DESTROY) {
-        std::vector<std::shared_ptr<CompiledPyUnit>> to_drop;
+        bool any_sub_inv = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (auto it = funcs_.find(fn); it != funcs_.end()) {
-                if (it->second->profile) it->second->profile->live_funcs.erase(fn);
-                funcs_.erase(it);
+            for (PendingCompileWatch* tx = active_compiles_; tx != nullptr; tx = tx->next) {
+                if (tx->watched_funcs.contains(fn)) {
+                    tx->dirty.store(true, std::memory_order_release);
+                }
             }
-            collect_reclaimable_locked(to_drop);
+            if (auto it = funcs_.find(fn); it != funcs_.end()) {
+                const uint32_t sid = it->second.stub_slot;
+                if (it->second.profile) it->second.profile->live_funcs.erase(fn);
+                funcs_.erase(it);
+                if (sid != ENTRY_STUB_INVALID) {
+                    queue_stub_slot_retire_locked(sid);
+                }
+            }
+            if (auto sit = func_subscribers_.find(fn); sit != func_subscribers_.end()) {
+                const uint64_t pmask = 1ULL << ((reinterpret_cast<uintptr_t>(fn) >> 4u) & 63u);
+                sit->second.for_each([&](CodeProfile* sub) {
+                    invalidate_profile_locked(*sub, nullptr, nullptr, nullptr, fn, pmask, any_sub_inv);
+                });
+                func_subscribers_.erase(sit);
+            }
+        }
+        if (any_sub_inv) {
+            global_invalidation_epoch_.fetch_add(1u, std::memory_order_release);
+            record_tls_watcher_invalidation();
         }
         return 0;
     }
     if (ev == PyFunction_EVENT_CREATE) {
-        if (tls_compile_depth() == 0 && user_enabled_fast_.load(std::memory_order_acquire)) {
+        if (tls_compile_depth() == 0u && user_enabled_fast_.load(std::memory_order_acquire)) {
             register_function(fn, InstrumentOptions{});
         }
         return 0;
     }
-    if (ev == PyFunction_EVENT_MODIFY_CODE || ev == PyFunction_EVENT_MODIFY_DEFAULTS ||
-        ev == PyFunction_EVENT_MODIFY_KWDEFAULTS) {
-        global_invalidation_epoch_.fetch_add(1, std::memory_order_release);
-        if (ev == PyFunction_EVENT_MODIFY_CODE) type_epoch_.fetch_add(1, std::memory_order_release);
+    const bool is_modify =
+        ev == PyFunction_EVENT_MODIFY_CODE || ev == PyFunction_EVENT_MODIFY_DEFAULTS ||
+        ev == PyFunction_EVENT_MODIFY_KWDEFAULTS;
+    if (is_modify) {
+        global_invalidation_epoch_.fetch_add(1u, std::memory_order_release);
+        if (ev == PyFunction_EVENT_MODIFY_CODE) {
+            type_epoch_.fetch_add(1u, std::memory_order_release);
+        }
         bool had_unit = false;
         bool was_explicit = false;
-        std::vector<std::shared_ptr<CompiledPyUnit>> to_drop;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            for (PendingCompileWatch* tx = active_compiles_; tx != nullptr; tx = tx->next) {
+                tx->dirty.store(true, std::memory_order_release);
+            }
             if (auto it = funcs_.find(fn); it != funcs_.end()) {
-                FuncBinding& b = *it->second;
-                was_explicit = b.explicit_jit;
+                FuncBinding& b = it->second;
+                was_explicit = (b.explicit_jit != 0u);
                 if (CodeProfile* p = b.profile) {
                     if (p->slots[0].unit || p->slots[1].unit) {
                         had_unit = true;
-                        type_epoch_.fetch_add(1, std::memory_order_release);
+                        type_epoch_.fetch_add(1u, std::memory_order_release);
                     }
                     if (ev == PyFunction_EVENT_MODIFY_CODE) {
                         p->live_funcs.erase(fn);
                         b.profile = nullptr;
+                        if (b.stub_slot != ENTRY_STUB_INVALID) {
+                            EntryStubTable::instance().store_slot(
+                                b.stub_slot, nullptr, std::memory_order_seq_cst);
+                        }
                         store_fn_vectorcall(fn, b.orig_vectorcall, abi::FUNC_VERSION_UNSET_VAL);
-                        // Invalidate old profile slots so no PIC direct call can target stale code.
                         for (auto& s : p->slots) {
                             if (s.unit && !s.invalidated) {
-                                s.unit->hot.valid_flag.store(0, std::memory_order_release);
+                                s.unit->hot.valid_flag.store(0u, std::memory_order_release);
                                 s.invalidated = true;
                             }
                         }
                         apply_profile_funcs_locked(*p);
                     } else {
                         unsubscribe_profile_locked(*p);
-                        for (auto& s : p->slots) { retire_slot_locked(s); s.attempted = false; s.invalidated = false; }
-                        p->calls.store(0, std::memory_order_relaxed);
-                        p->hint_strikes = 0;
-                        p->watcher_recompiles = 0;
+                        for (int idx = 0; idx < 2; ++idx) {
+                            retire_slot_locked(*p, idx);
+                            p->slots[idx].attempted = false;
+                            p->slots[idx].invalidated = false;
+                        }
+                        p->calls.store(0u, std::memory_order_relaxed);
+                        p->hint_strikes = 0u;
+                        p->watcher_recompiles = 0u;
                         apply_profile_funcs_locked(*p);
                     }
                 }
             }
-            collect_reclaimable_locked(to_drop);
+            // F-05: invalidate every caller CodeProfile that inlined or depended on `fn`.
+            if (auto sit = func_subscribers_.find(fn); sit != func_subscribers_.end()) {
+                const uint64_t pmask = 1ULL << ((reinterpret_cast<uintptr_t>(fn) >> 4u) & 63u);
+                sit->second.for_each([&](CodeProfile* sub) {
+                    invalidate_profile_locked(*sub, nullptr, nullptr, nullptr, fn, pmask, had_unit);
+                });
+                func_subscribers_.erase(sit);
+            }
         }
         if (ev == PyFunction_EVENT_MODIFY_CODE && new_value && PyCode_Check(new_value)) {
-            CodeProfile* new_prof = get_or_create_profile(reinterpret_cast<PyCodeObject*>(new_value), was_explicit);
+            CodeProfile* new_prof =
+                get_or_create_profile(reinterpret_cast<PyCodeObject*>(new_value), was_explicit);
             std::lock_guard<std::mutex> lk(mu_);
             if (auto it = funcs_.find(fn); it != funcs_.end() && new_prof) {
-                it->second->profile = new_prof;
+                it->second.profile = new_prof;
                 new_prof->live_funcs.insert(fn);
-                apply_binding_vectorcall_locked(*it->second);
+                apply_binding_vectorcall_locked(fn, it->second);
             }
         }
         if (had_unit) record_tls_watcher_invalidation();
@@ -593,6 +1039,10 @@ WatcherGraph& WatcherGraph::instance() noexcept {
 
 void WatcherGraph::install_cpython_watchers() noexcept {
     std::lock_guard<std::mutex> lk(impl_->mu_);
+    if (!impl_->type_dead_cb_) {
+        impl_->type_dead_cb_ = PyCFunction_New(&TYPE_DEAD_CB_DEF, nullptr);
+        if (!impl_->type_dead_cb_) PyErr_Clear();
+    }
     if (impl_->code_extra_idx_ < 0) {
         impl_->code_extra_idx_ = PyUnstable_Eval_RequestCodeExtraIndex(&v16_free_code_extra);
         if (impl_->code_extra_idx_ < 0) PyErr_Clear();
@@ -612,7 +1062,6 @@ void WatcherGraph::install_cpython_watchers() noexcept {
 }
 
 void WatcherGraph::enable(const EnableConfig& cfg) {
-    std::vector<std::shared_ptr<CompiledPyUnit>> to_drop;
     {
         std::lock_guard<std::mutex> lk(impl_->mu_);
         const bool was_global = impl_->slot_active_locked(false);
@@ -621,33 +1070,35 @@ void WatcherGraph::enable(const EnableConfig& cfg) {
         impl_->user_enabled_ = true;
         impl_->update_fast_flags_locked();
         if (hints_off) {
-            for (auto& [co, pptr] : impl_->code_profiles_) {
+            for (auto [co, prof] : impl_->code_profiles_) {
                 (void)co;
-                auto& s = pptr->slots[0];
+                if (!prof) continue;
+                auto& s = prof->slots[0];
                 if (s.unit && s.unit->used_type_hints) {
-                    impl_->retire_slot_locked(s);
+                    impl_->retire_slot_locked(*prof, 0);
                     s.attempted = false;
                     s.invalidated = false;
-                    pptr->calls.store(0, std::memory_order_relaxed);
+                    prof->calls.store(0u, std::memory_order_relaxed);
                 }
             }
         }
-        if (was_global != impl_->slot_active_locked(false) || hints_off) impl_->reconcile_all_locked();
-        impl_->collect_reclaimable_locked(to_drop);
+        if (was_global != impl_->slot_active_locked(false) || hints_off) {
+            impl_->reconcile_all_locked();
+        }
     }
+    impl_->maybe_reclaim_retired_unlocked(false);
     impl_->scan_loaded_modules_and_frames();
 }
 
 void WatcherGraph::disable() noexcept {
-    std::vector<std::shared_ptr<CompiledPyUnit>> to_drop;
     {
         std::lock_guard<std::mutex> lk(impl_->mu_);
         const bool was_global = impl_->slot_active_locked(false);
         impl_->user_enabled_ = false;
         impl_->update_fast_flags_locked();
         if (was_global != impl_->slot_active_locked(false)) impl_->reconcile_all_locked();
-        impl_->collect_reclaimable_locked(to_drop);
     }
+    impl_->maybe_reclaim_retired_unlocked(true);
 }
 
 bool WatcherGraph::is_enabled() const noexcept {
@@ -655,27 +1106,25 @@ bool WatcherGraph::is_enabled() const noexcept {
 }
 
 void WatcherGraph::enter_disabled() noexcept {
-    std::vector<std::shared_ptr<CompiledPyUnit>> to_drop;
     {
         std::lock_guard<std::mutex> lk(impl_->mu_);
-        const bool was_zero = (impl_->disable_depth_ == 0);
+        const bool was_zero = (impl_->disable_depth_ == 0u);
         ++impl_->disable_depth_;
         impl_->update_fast_flags_locked();
         if (was_zero) impl_->reconcile_all_locked();
-        impl_->collect_reclaimable_locked(to_drop);
     }
+    impl_->maybe_reclaim_retired_unlocked(false);
 }
 
 void WatcherGraph::exit_disabled() noexcept {
-    std::vector<std::shared_ptr<CompiledPyUnit>> to_drop;
     {
         std::lock_guard<std::mutex> lk(impl_->mu_);
-        if (impl_->disable_depth_ == 0) return;
+        if (impl_->disable_depth_ == 0u) return;
         --impl_->disable_depth_;
         impl_->update_fast_flags_locked();
-        if (impl_->disable_depth_ == 0) impl_->reconcile_all_locked();
-        impl_->collect_reclaimable_locked(to_drop);
+        if (impl_->disable_depth_ == 0u) impl_->reconcile_all_locked();
     }
+    impl_->maybe_reclaim_retired_unlocked(false);
 }
 
 void WatcherGraph::instrument_function(PyFunctionObject* fn, const InstrumentOptions& opts) {
@@ -683,13 +1132,13 @@ void WatcherGraph::instrument_function(PyFunctionObject* fn, const InstrumentOpt
 }
 
 RuntimeStatsSnapshot WatcherGraph::stats(bool reset) {
+    impl_->maybe_reclaim_retired_unlocked(true);
+
     RuntimeStatsSnapshot out{};
-    std::vector<std::shared_ptr<CompiledPyUnit>> to_drop;
     const ThreadStatsTotals shards = read_sharded_stats_totals();
     const bool gil_now = runtime_gil_enabled();
     {
         std::lock_guard<std::mutex> lk(impl_->mu_);
-        impl_->collect_reclaimable_locked(to_drop);
 
         out.user_enabled = impl_->user_enabled_;
         out.disable_depth = impl_->disable_depth_;
@@ -709,29 +1158,27 @@ RuntimeStatsSnapshot WatcherGraph::stats(bool reset) {
         out.free_threaded = abi::IS_FREE_THREADED;
         out.gil_enabled = gil_now;
 
-        for (const auto& [fn_ptr, bptr] : impl_->funcs_) {
-            if (!bptr->profile) continue;
-            const auto& u = bptr->profile->slots[bptr->explicit_jit ? 1 : 0].unit;
-            if (u && u->is_valid() && u->vectorcall_entry != nullptr && load_fn_vectorcall(fn_ptr) == u->vectorcall_entry) {
+        impl_->funcs_.for_each([&](PyFunctionObject* const& fn_ptr, const detail::FuncBinding& b) {
+            if (!b.profile || b.stub_slot == ENTRY_STUB_INVALID) return;
+            const auto& u = b.profile->slots[b.explicit_jit ? 1 : 0].unit;
+            if (u && u->is_valid() &&
+                EntryStubTable::instance().load_slot(b.stub_slot) == u.get() &&
+                load_fn_vectorcall(fn_ptr) == EntryStubTable::instance().stub_fn(b.stub_slot)) {
                 ++out.active_functions;
             }
-        }
+        });
 
-#if !defined(Py_GIL_DISABLED)
-        uint64_t live_gil_calls = 0;
-        for (const auto& [co, pptr] : impl_->code_profiles_) {
-            (void)co;
-            for (const auto& s : pptr->slots) if (s.unit) live_gil_calls += s.unit->hot.fast_calls_gil;
-        }
-        for (const auto& ru : impl_->retired_units_) if (ru.unit) live_gil_calls += ru.unit->hot.fast_calls_gil;
-        const uint64_t total_native = live_gil_calls + impl_->dead_units_native_calls_ + shards.native_calls;
-#else
         const uint64_t total_native = shards.native_calls;
-#endif
-        out.native_calls = (total_native >= impl_->reset_offset_native_calls_) ? (total_native - impl_->reset_offset_native_calls_) : 0;
-        out.bailouts = (shards.bailouts >= impl_->reset_offset_bailouts_) ? (shards.bailouts - impl_->reset_offset_bailouts_) : 0;
-        out.watcher_invalidations = (shards.watcher_invalidations >= impl_->reset_offset_invalidations_)
-                                        ? (shards.watcher_invalidations - impl_->reset_offset_invalidations_) : 0;
+        out.native_calls = (total_native >= impl_->reset_offset_native_calls_)
+                               ? (total_native - impl_->reset_offset_native_calls_)
+                               : 0u;
+        out.bailouts = (shards.bailouts >= impl_->reset_offset_bailouts_)
+                           ? (shards.bailouts - impl_->reset_offset_bailouts_)
+                           : 0u;
+        out.watcher_invalidations =
+            (shards.watcher_invalidations >= impl_->reset_offset_invalidations_)
+                ? (shards.watcher_invalidations - impl_->reset_offset_invalidations_)
+                : 0u;
 
         if (reset) {
             impl_->reset_offset_native_calls_ = total_native;
@@ -748,15 +1195,118 @@ std::vector<CompiledLogEntry> WatcherGraph::compiled_units() const {
     return impl_->compiled_log_;
 }
 
-void WatcherGraph::set_compile_fuel(int64_t limit) noexcept { impl_->compile_fuel_.store(limit, std::memory_order_relaxed); }
-void WatcherGraph::set_max_code_bytes(int64_t limit) noexcept { impl_->max_code_bytes_.store(limit, std::memory_order_relaxed); }
-void WatcherGraph::set_allocator_mode(AllocatorMode mode) noexcept { std::lock_guard<std::mutex> lk(impl_->mu_); impl_->allocator_mode_ = mode; }
-AllocatorMode WatcherGraph::allocator_mode() const noexcept { std::lock_guard<std::mutex> lk(impl_->mu_); return impl_->allocator_mode_; }
-uint64_t WatcherGraph::type_watcher_epoch() const noexcept { return impl_->type_epoch_.load(std::memory_order_relaxed); }
+void WatcherGraph::set_compile_fuel(int64_t limit) noexcept {
+    impl_->compile_fuel_.store(limit, std::memory_order_relaxed);
+}
+void WatcherGraph::set_max_code_bytes(int64_t limit) noexcept {
+    impl_->max_code_bytes_.store(limit, std::memory_order_relaxed);
+}
+void WatcherGraph::set_allocator_mode(AllocatorMode mode) noexcept {
+    std::lock_guard<std::mutex> lk(impl_->mu_);
+    impl_->allocator_mode_ = mode;
+}
+AllocatorMode WatcherGraph::allocator_mode() const noexcept {
+    std::lock_guard<std::mutex> lk(impl_->mu_);
+    return impl_->allocator_mode_;
+}
+uint64_t WatcherGraph::type_watcher_epoch() const noexcept {
+    return impl_->type_epoch_.load(std::memory_order_relaxed);
+}
 
 void WatcherGraph::try_reclaim_retired() noexcept {
-    std::vector<std::shared_ptr<CompiledPyUnit>> to_drop;
-    { std::lock_guard<std::mutex> lk(impl_->mu_); impl_->collect_reclaimable_locked(to_drop); }
+    impl_->maybe_reclaim_retired_unlocked(true);
+}
+
+bool WatcherGraph::watch_before_read_dict(PyObject* d) noexcept {
+    if (!d || !PyDict_CheckExact(d)) return false;
+    detail::PendingCompileWatch* tx = detail::tls_pending_compile_watch();
+    if (!tx) {
+        // Dry-run compilation: do not mutate live watcher subscriptions.
+        return true;
+    }
+    if (impl_->dict_wid_ < 0) return false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu_);
+        tx->watched_dicts.insert(d);
+    }
+    return impl_->ensure_dict_watched(d);
+}
+
+bool WatcherGraph::watch_before_read_type(PyTypeObject* tp) noexcept {
+    if (!tp) return false;
+    if (!(tp->tp_flags & Py_TPFLAGS_HEAPTYPE)) return true;
+    detail::PendingCompileWatch* tx = detail::tls_pending_compile_watch();
+    if (!tx) {
+        if (tp->tp_version_tag == 0u) {
+            (void)PyUnstable_Type_AssignVersionTag(tp);
+        }
+        return true;
+    }
+    if (impl_->type_wid_ < 0) return false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu_);
+        tx->watched_types.insert(tp);
+    }
+    return impl_->ensure_type_watched(tp);
+}
+
+bool WatcherGraph::watch_before_read_func(PyFunctionObject* fn) noexcept {
+    if (!fn) return false;
+    detail::PendingCompileWatch* tx = detail::tls_pending_compile_watch();
+    if (!tx) return true;
+    if (impl_->func_wid_ < 0) return false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu_);
+        tx->watched_funcs.insert(fn);
+    }
+    return true;
+}
+
+bool WatcherGraph::is_dict_key_invalidated(PyObject* d, PyObject* key) const noexcept {
+    if (!d || !key) return false;
+    if (!PyUnicode_CheckExact(key)) return true;
+    std::lock_guard<std::mutex> lk(impl_->mu_);
+    auto dit = impl_->dict_buckets_.find(d);
+    if (dit == impl_->dict_buckets_.end()) return false;
+    const auto& parts = dit->second.key_parts;
+    if (auto kit = parts.find(key); kit != parts.end()) {
+        return kit->second.state == detail::WatchpointState::Invalidated;
+    }
+    if (PyUnicode_CheckExact(key) && !PyUnicode_CHECK_INTERNED(key)) {
+        bool inv = false;
+        parts.for_each([&](PyObject* const&, const detail::BindingPartition& part) {
+            if (!inv && part.interned_key && PyUnicode_Compare(part.interned_key, key) == 0) {
+                inv = (part.state == detail::WatchpointState::Invalidated);
+            }
+        });
+        return inv;
+    }
+    return false;
+}
+
+bool WatcherGraph::watched_dict_lookup(
+    PyObject* d, PyObject* key, PyObject*& out_strong_val) noexcept {
+    out_strong_val = nullptr;
+    if (!d || !key || !PyDict_CheckExact(d)) return false;
+    // Step 1: register dirty-bit placeholder + install watcher BEFORE reading!
+    if (!watch_before_read_dict(d)) return false;
+    // Sticky JSC WatchpointSet: do not re-fold a mutable global key once invalidated!
+    if (is_dict_key_invalidated(d, key)) return false;
+    // Step 2: read under Py_BEGIN_CRITICAL_SECTION(d) with strong ref (3.15t-safe!).
+    int rc = 0;
+    Py_BEGIN_CRITICAL_SECTION(d);
+    rc = PyDict_GetItemRef(d, key, &out_strong_val);
+    Py_END_CRITICAL_SECTION();
+    if (rc < 0) {
+        PyErr_Clear();
+        out_strong_val = nullptr;
+        return false;
+    }
+    return true;
+}
+
+bool WatcherGraph::has_active_watchers() const noexcept {
+    return impl_->dict_wid_ >= 0 && impl_->type_wid_ >= 0 && impl_->func_wid_ >= 0;
 }
 
 } // namespace v16

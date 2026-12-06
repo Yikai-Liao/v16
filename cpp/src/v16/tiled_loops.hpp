@@ -238,6 +238,35 @@ inline bool try_compile_tiled_loop(CompileArena& arena, PyFunctionObject* fn, Py
                                    bool materialize_exec, bool inspect_mode, CompiledPyUnit& unit) {
     const TiledPattern pat = detect_tiled_pattern(arena, fn, co, hints, sample_args, nargs);
     if (pat.kind == TiledKind::None) return false;
+    if (pat.kind == TiledKind::Dot1D && fn && fn->func_globals) {
+        auto watch_builtin_unshadowed = [&](const char* bname) -> bool {
+            PyObject* key = PyUnicode_InternFromString(bname);
+            if (!key) { PyErr_Clear(); return false; }
+            PyObject* g_val = nullptr;
+            bool ok = WatcherGraph::instance().watched_dict_lookup(fn->func_globals, key, g_val);
+            if (!ok || g_val != nullptr) {
+                Py_XDECREF(g_val);
+                Py_DECREF(key);
+                return false;
+            }
+            unit.watched_dict_keys.push_back({fn->func_globals, key, nullptr});
+            if (fn->func_builtins && PyDict_CheckExact(fn->func_builtins)) {
+                PyObject* b_val = nullptr;
+                ok = WatcherGraph::instance().watched_dict_lookup(fn->func_builtins, key, b_val);
+                if (!ok || !b_val) {
+                    Py_XDECREF(b_val);
+                    Py_DECREF(key);
+                    return false;
+                }
+                unit.watched_dict_keys.push_back({fn->func_builtins, key, b_val});
+                Py_DECREF(b_val);
+            }
+            unit.owned_py_refs.push_back(key);
+            return true;
+        };
+        if (!watch_builtin_unshadowed("range")) return false;
+        if (pat.len_param < 0 && !watch_builtin_unshadowed("len")) return false;
+    }
 
     MachProgram mp(arena);
     mp.num_params = 4; // (args, nargs, unit_ctx, out_bailout)

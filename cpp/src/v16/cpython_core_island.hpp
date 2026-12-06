@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+/**
+ * Public `Py_BUILD_CORE`-free interface to CPython 3.15+ internal bytecode, PEP 659
+ * inline-cache, `ht_cached_keys`, and `PyDictValues` helpers.
+ *
+ * Hides:
+ *   - All `<internal/pycore_*.h>` includes inside the sole `cpython_core_island.cpp` TU;
+ *   - `_PyCode_CODE`, `_PyOpcode_Deopt`, `_PyOpcode_Caches`, and `PyCodeAddressRange`;
+ *   - `_PyAttrCache`, `_PyLoadMethodCache`, `PyHeapTypeObject::ht_cached_keys`, and
+ *     `PyDictValues` insertion-order maintenance;
+ *   - Compile-time `abi_layout.hpp` `Py_BUILD_CORE` `static_assert` verification.
+ *
+ * Caller contract:
+ *   Callers must NEVER define `Py_BUILD_CORE`. Pass valid `PyCodeObject*`, `PyTypeObject*`,
+ *   or `PyObject*` pointers on an attached Python thread.
+ *
+ * Failure semantics:
+ *   All query functions are `noexcept` and return empty/false results without leaving stale
+ *   Python errors on failure.
+ */
+
+#ifndef PY_SSIZE_T_CLEAN
+#define PY_SSIZE_T_CLEAN
+#endif
+#include <Python.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace v16::core {
+
+struct CoreCodeUnit {
+    uint8_t code = 0;
+    uint8_t arg = 0;
+};
+static_assert(sizeof(CoreCodeUnit) == 2u, "CoreCodeUnit must match 2-byte _Py_CODEUNIT");
+
+struct CoreLineCursor {
+    alignas(8) std::byte opaque[128]{};
+    int32_t ar_start = 0;
+    int32_t ar_end = 0;
+    int32_t ar_line = 0;
+    uint8_t valid = 0;
+};
+
+struct CoreIcAttrHint {
+    bool valid = false;
+    bool is_slot = false;
+    uint32_t tp_ver = 0;
+    int32_t byte_offset = 0;
+};
+
+struct CoreIcMethHint {
+    bool valid = false;
+    uint32_t tp_ver = 0;
+    PyFunctionObject* fn = nullptr;
+};
+
+struct CorePicAttrLayout {
+    bool found = false;
+    bool is_slot = false;
+    bool can_store = false;
+    uint16_t slot_idx = 0;
+    int32_t offset = 0;
+};
+
+/** Return raw wordcode array and element count for `co`. */
+[[nodiscard]] const CoreCodeUnit* code_units(PyCodeObject* co, Py_ssize_t& out_len) noexcept;
+
+/** Return 256-entry `_PyOpcode_Deopt` table. */
+[[nodiscard]] const uint8_t* opcode_deopt_table() noexcept;
+
+/** Return 256-entry `_PyOpcode_Caches` table. */
+[[nodiscard]] const uint8_t* opcode_caches_table() noexcept;
+
+/** Initialize a monotonic O(N) CPython line-table cursor for `co`. */
+void line_cursor_init(PyCodeObject* co, CoreLineCursor& cur) noexcept;
+
+/** Advance `cur` monotonically to `byte_off` and return the source line number. */
+[[nodiscard]] uint32_t line_cursor_advance(
+    CoreLineCursor& cur, int32_t byte_off, int32_t fallback_line) noexcept;
+
+/** Read a speculative PEP 659 attribute inline cache entry. */
+[[nodiscard]] CoreIcAttrHint read_ic_attr(uint8_t raw_op, const CoreCodeUnit* cache_ptr) noexcept;
+
+/** Read a speculative PEP 659 method inline cache entry. */
+[[nodiscard]] CoreIcMethHint read_ic_method(uint8_t raw_op, const CoreCodeUnit* cache_ptr) noexcept;
+
+/** Resolve fixed-slot or inline-values attribute layout for `(tp, name)` (3.15t-safe). */
+[[nodiscard]] CorePicAttrLayout resolve_pic_attr_layout(PyTypeObject* tp, PyObject* name) noexcept;
+
+/** Extract ordered unicode key names from `tp->ht_cached_keys` (`0` if unsupported). */
+[[nodiscard]] int extract_inline_keys(
+    PyTypeObject* tp, PyObject** out_names, int max_names) noexcept;
+
+/** Initialize `k` inline-values fields on a freshly allocated heap instance. */
+[[nodiscard]] bool init_inline_values(
+    PyObject* obj, PyTypeObject* tp, PyObject* const* fields, int64_t k) noexcept;
+
+/** Store a Python object into an inline-values slot, maintaining insertion order. */
+[[nodiscard]] bool store_inline_value_obj(
+    PyObject* obj, PyTypeObject* tp, int32_t byte_off, uint16_t slot_idx, PyObject* val) noexcept;
+
+/** Store a float64 into an inline-values slot (reusing refcnt==1 PyFloat when possible). */
+[[nodiscard]] int64_t store_inline_value_f64(
+    PyObject* obj, PyTypeObject* tp, int32_t byte_off, uint16_t slot_idx, double val) noexcept;
+
+} // namespace v16::core

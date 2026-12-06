@@ -7,10 +7,14 @@
 
 #include "substrate/diag_ledger.hpp"
 #include "substrate/executable_pool.hpp"
+#include "substrate/external_span_view.hpp"
 #include "substrate/parallel_exec.hpp"
 #include "substrate/simd_witness.hpp"
+#include "entry_stub_table.hpp"
+#include "external_span.hpp"
 #include "v16/abi_layout.hpp"
 #include "v16/flat_ssa.hpp"
+#include "v16/runtime_stats.hpp"
 #include "v16/watcher_graph.hpp"
 
 namespace {
@@ -545,6 +549,246 @@ PyObject* py_abi_layout(PyObject*, PyObject*) {
     return d;
 }
 
+const char* span_dtype_name(v16::substrate::SpanDType dt) noexcept {
+    using v16::substrate::SpanDType;
+    switch (dt) {
+        case SpanDType::Invalid: return "invalid";
+        case SpanDType::F64: return "f64";
+        case SpanDType::F32: return "f32";
+        case SpanDType::I64: return "i64";
+        case SpanDType::I32: return "i32";
+        case SpanDType::I16: return "i16";
+        case SpanDType::I8: return "i8";
+        case SpanDType::U64: return "u64";
+        case SpanDType::U32: return "u32";
+        case SpanDType::U16: return "u16";
+        case SpanDType::U8: return "u8";
+        case SpanDType::BoolByte: return "bool_byte";
+        case SpanDType::BoolBitArrow: return "bool_bit_arrow";
+        case SpanDType::Utf8Arrow32: return "utf8_arrow32";
+        case SpanDType::Utf8Arrow64: return "utf8_arrow64";
+    }
+    return "invalid";
+}
+
+bool read_bitmap_bit(const uint8_t* bits, uint8_t bit_off, int64_t idx) noexcept {
+    if (!bits) return true;
+    const uint64_t b = static_cast<uint64_t>(bit_off) + static_cast<uint64_t>(idx);
+    return ((bits[b >> 3u] >> (b & 7u)) & 1u) != 0u;
+}
+
+template <typename T>
+inline T read_span_scalar(const uint8_t* raw, int64_t idx, int64_t byte_stride) noexcept {
+    T x{};
+    std::memcpy(&x, raw + idx * byte_stride, sizeof(T));
+    return x;
+}
+
+template <typename OffT>
+inline PyObject* read_arrow_utf8(const void* offs_raw, const void* chars_raw, int64_t idx) {
+    const auto* offs = static_cast<const OffT*>(offs_raw);
+    const OffT a = offs[idx];
+    const OffT b = offs[idx + 1];
+    if (a < 0 || b < a) {
+        PyErr_SetString(PyExc_ValueError, "malformed Arrow UTF-8 offsets");
+        return nullptr;
+    }
+    if (b == a) return PyUnicode_FromStringAndSize("", 0);
+    const char* chars = static_cast<const char*>(chars_raw);
+    if (!chars) {
+        PyErr_SetString(PyExc_ValueError, "null Arrow UTF-8 char buffer with non-empty span");
+        return nullptr;
+    }
+    return PyUnicode_FromStringAndSize(chars + a, static_cast<Py_ssize_t>(b - a));
+}
+
+PyObject* decode_span_view_dict(const v16::substrate::ExternalSpanView& v) {
+    using v16::substrate::SpanDType;
+    PyObject* d = PyDict_New();
+    if (!d) return nullptr;
+    dset(d, "ok", PyBool_FromLong(v.ok() ? 1 : 0));
+    dset(d, "dtype", PyUnicode_FromString(span_dtype_name(v.dtype)));
+    dset(d, "len", PyLong_FromLongLong(v.len));
+    dset(d, "byte_stride", PyLong_FromLongLong(v.byte_stride));
+    dset(d, "total_elem_offset", PyLong_FromLongLong(v.total_elem_offset));
+    dset(d, "bit_offset", PyLong_FromUnsignedLong(v.bit_offset));
+    dset(d, "parent_bit_offset", PyLong_FromUnsignedLong(v.parent_bit_offset));
+    dset(d, "flags", PyLong_FromUnsignedLong(v.flags));
+    dset(d, "writable", PyBool_FromLong(v.is_writable() ? 1 : 0));
+    dset(d, "has_nulls", PyBool_FromLong(v.has_nulls() ? 1 : 0));
+    dset(d, "has_validity", PyBool_FromLong(v.validity_bits != nullptr ? 1 : 0));
+    dset(d, "has_parent_validity", PyBool_FromLong(v.parent_validity_bits != nullptr ? 1 : 0));
+    dset(d, "data_is_null", PyBool_FromLong(v.data == nullptr ? 1 : 0));
+    dset(d, "aux_data_is_null", PyBool_FromLong(v.aux_data == nullptr ? 1 : 0));
+
+    PyObject* vals = PyList_New(static_cast<Py_ssize_t>(v.len));
+    if (!vals) {
+        Py_DECREF(d);
+        return nullptr;
+    }
+    const auto* raw = static_cast<const uint8_t*>(v.data);
+    for (int64_t i = 0; i < v.len; ++i) {
+        if (!read_bitmap_bit(v.parent_validity_bits, v.parent_bit_offset, i) ||
+            !read_bitmap_bit(v.validity_bits, v.bit_offset, i)) {
+            PyList_SET_ITEM(vals, static_cast<Py_ssize_t>(i), Py_NewRef(Py_None));
+            continue;
+        }
+        PyObject* item = nullptr;
+        switch (v.dtype) {
+            case SpanDType::F64: item = PyFloat_FromDouble(read_span_scalar<double>(raw, i, v.byte_stride)); break;
+            case SpanDType::F32: item = PyFloat_FromDouble(static_cast<double>(read_span_scalar<float>(raw, i, v.byte_stride))); break;
+            case SpanDType::I64: item = PyLong_FromLongLong(read_span_scalar<int64_t>(raw, i, v.byte_stride)); break;
+            case SpanDType::I32: item = PyLong_FromLong(read_span_scalar<int32_t>(raw, i, v.byte_stride)); break;
+            case SpanDType::I16: item = PyLong_FromLong(read_span_scalar<int16_t>(raw, i, v.byte_stride)); break;
+            case SpanDType::I8: item = PyLong_FromLong(read_span_scalar<int8_t>(raw, i, v.byte_stride)); break;
+            case SpanDType::U64: item = PyLong_FromUnsignedLongLong(read_span_scalar<uint64_t>(raw, i, v.byte_stride)); break;
+            case SpanDType::U32: item = PyLong_FromUnsignedLong(read_span_scalar<uint32_t>(raw, i, v.byte_stride)); break;
+            case SpanDType::U16: item = PyLong_FromUnsignedLong(read_span_scalar<uint16_t>(raw, i, v.byte_stride)); break;
+            case SpanDType::U8: item = PyLong_FromUnsignedLong(read_span_scalar<uint8_t>(raw, i, v.byte_stride)); break;
+            case SpanDType::BoolByte: item = PyBool_FromLong(read_span_scalar<uint8_t>(raw, i, v.byte_stride) != 0u ? 1 : 0); break;
+            case SpanDType::BoolBitArrow: item = PyBool_FromLong(read_bitmap_bit(raw, v.bit_offset, i) ? 1 : 0); break;
+            case SpanDType::Utf8Arrow32: item = read_arrow_utf8<int32_t>(v.data, v.aux_data, i); break;
+            case SpanDType::Utf8Arrow64: item = read_arrow_utf8<int64_t>(v.data, v.aux_data, i); break;
+            case SpanDType::Invalid: item = Py_NewRef(Py_None); break;
+        }
+        if (!item) {
+            Py_DECREF(vals);
+            Py_DECREF(d);
+            return nullptr;
+        }
+        PyList_SET_ITEM(vals, static_cast<Py_ssize_t>(i), item);
+    }
+    dset(d, "values", vals);
+    return d;
+}
+
+PyObject* py_probe_external_span(PyObject*, PyObject* args, PyObject* kwargs) {
+    static const char* KW[] = {"obj", "req_flags", "struct_field_idx", nullptr};
+    PyObject* obj = nullptr;
+    unsigned int req_flags = 0;
+    int struct_field_idx = -1;
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwargs, "O|Ii", const_cast<char**>(KW), &obj, &req_flags, &struct_field_idx)) {
+        return nullptr;
+    }
+    const uint64_t mark = v16_span_nursery_enter();
+    v16::substrate::ExternalSpanView view{};
+    const int64_t ok = v16_acquire_external_span(obj, req_flags, struct_field_idx, &view);
+    PyObject* out = nullptr;
+    if (ok == 0 || !view.ok()) {
+        out = PyDict_New();
+        if (out) {
+            dset(out, "ok", PyBool_FromLong(0));
+            dset(out, "nursery_depth_inside", PyLong_FromUnsignedLongLong(v16::span_nursery_depth()));
+        }
+    } else {
+        out = decode_span_view_dict(view);
+        if (out) {
+            dset(out, "nursery_depth_inside", PyLong_FromUnsignedLongLong(v16::span_nursery_depth()));
+        }
+    }
+    v16_release_external_span(mark);
+    return out;
+}
+
+PyObject* py_probe_arrow_stream(PyObject*, PyObject* args, PyObject* kwargs) {
+    static const char* KW[] = {"obj", "req_flags", "struct_field_idx", "raise_on_batch", nullptr};
+    PyObject* obj = nullptr;
+    unsigned int req_flags = 0;
+    int struct_field_idx = -1;
+    int raise_on_batch = -1;
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwargs, "O|Iii", const_cast<char**>(KW), &obj, &req_flags, &struct_field_idx,
+            &raise_on_batch)) {
+        return nullptr;
+    }
+    v16::SpanScopeGuard guard;
+    v16::ArrowStreamHandle* handle = v16::acquire_arrow_stream(obj, req_flags);
+    if (!handle) {
+        PyObject* d = PyDict_New();
+        if (d) dset(d, "ok", PyBool_FromLong(0));
+        return d;
+    }
+    PyObject* batches = PyList_New(0);
+    if (!batches) return nullptr;
+    int batch_idx = 0;
+    while (true) {
+        v16::substrate::ExternalSpanView view{};
+        const int64_t rc = v16::advance_arrow_stream_batch(handle, &view, struct_field_idx);
+        if (rc == 0) break;
+        if (rc < 0) {
+            PyObject* d = PyDict_New();
+            if (d) {
+                dset(d, "ok", PyBool_FromLong(0));
+                dset(d, "batches", batches);
+            } else {
+                Py_DECREF(batches);
+            }
+            return d;
+        }
+        if (raise_on_batch >= 0 && batch_idx == raise_on_batch) {
+            Py_DECREF(batches);
+            PyErr_SetString(PyExc_RuntimeError, "simulated_mid_loop_exception");
+            return nullptr;
+        }
+        PyObject* bdict = decode_span_view_dict(view);
+        if (!bdict) {
+            Py_DECREF(batches);
+            return nullptr;
+        }
+        if (PyList_Append(batches, bdict) < 0) {
+            Py_DECREF(bdict);
+            Py_DECREF(batches);
+            return nullptr;
+        }
+        Py_DECREF(bdict);
+        ++batch_idx;
+    }
+    PyObject* d = PyDict_New();
+    if (!d) {
+        Py_DECREF(batches);
+        return nullptr;
+    }
+    dset(d, "ok", PyBool_FromLong(1));
+    dset(d, "batches", batches);
+    return d;
+}
+
+PyObject* py_span_nursery_depth(PyObject*, PyObject*) {
+    return PyLong_FromUnsignedLongLong(v16::span_nursery_depth());
+}
+
+PyObject* py_probe_entry_stub_page(PyObject*, PyObject* arg) {
+    if (!PyUnicode_Check(arg)) {
+        PyErr_SetString(PyExc_TypeError, "arch must be a string ('arm64' or 'x86_64')");
+        return nullptr;
+    }
+    const char* s = PyUnicode_AsUTF8(arg);
+    if (!s) return nullptr;
+    TargetArch arch = TargetArch::ARM64;
+    if (std::strcmp(s, "arm64") == 0) arch = TargetArch::ARM64;
+    else if (std::strcmp(s, "x86_64") == 0) arch = TargetArch::X86_64;
+    else {
+        PyErr_SetString(PyExc_ValueError, "arch must be 'arm64' or 'x86_64'");
+        return nullptr;
+    }
+    std::vector<uint8_t> page(v16::STUB_PAGE_BYTES, 0u);
+    v16::EntryStubPageHeader hdr{};
+    v16::EntryStubOffsets offs = v16::host_entry_stub_offsets();
+    if (arch == TargetArch::ARM64 && offs.tid_mode != v16::FAST_TID_MODE_ARM64_TPIDRRO &&
+        offs.tid_mode != v16::FAST_TID_MODE_ARM64_TPIDR) {
+        offs.tid_mode = v16::FAST_TID_MODE_ARM64_TPIDR;
+    } else if (arch == TargetArch::X86_64 && offs.tid_mode != v16::FAST_TID_MODE_X64_FS0) {
+        offs.tid_mode = v16::FAST_TID_MODE_X64_FS0;
+    }
+    if (!v16::emit_entry_stub_page(arch, page.data(), hdr, offs)) {
+        PyErr_SetString(PyExc_RuntimeError, "emit_entry_stub_page failed");
+        return nullptr;
+    }
+    return PyBytes_FromStringAndSize(
+        reinterpret_cast<const char*>(page.data()), static_cast<Py_ssize_t>(v16::STUB_HEADER_BYTES + v16::STUB_SLOT_BYTES));
+}
+
 static PyMethodDef kMethods[] = {
     {"enable", _PyCFunction_CAST(py_enable), METH_VARARGS | METH_KEYWORDS, "Enable direct-vectorcall JIT"},
     {"disable", &py_disable, METH_NOARGS, "Disable global JIT"},
@@ -565,6 +809,10 @@ static PyMethodDef kMethods[] = {
     {"compiled_units", &py_compiled_units, METH_NOARGS, "Return ordered ledger of compiled Python functions"},
     {"memory_report", &py_memory_report, METH_NOARGS, "Return native code and watcher memory telemetry"},
     {"_abi_layout", &py_abi_layout, METH_NOARGS, "Return compile-time verified CPython 3.15/3.15t ABI offsets"},
+    {"_probe_external_span", _PyCFunction_CAST(py_probe_external_span), METH_VARARGS | METH_KEYWORDS, "Probe ExternalSpan PEP 3118 / Arrow PyCapsule adapter"},
+    {"_probe_arrow_stream", _PyCFunction_CAST(py_probe_arrow_stream), METH_VARARGS | METH_KEYWORDS, "Probe ExternalSpan Arrow C Stream adapter"},
+    {"_span_nursery_depth", &py_span_nursery_depth, METH_NOARGS, "Return active TlsSpanNursery depth on current thread"},
+    {"_probe_entry_stub_page", &py_probe_entry_stub_page, METH_O, "Dry-emit EntryStubPage header and slot 0 bytes for arm64 or x86_64"},
     {nullptr, nullptr, 0, nullptr},
 };
 

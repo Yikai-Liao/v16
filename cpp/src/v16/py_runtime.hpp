@@ -5,18 +5,13 @@
 // ============================================================================
 
 #define PY_SSIZE_T_CLEAN
-#define Py_BUILD_CORE
 #include "v16/abi_layout.hpp"
+#include "cpython_core_island.hpp"
+#include "external_span.hpp"
 #include "v16/flat_ssa.hpp"
 
 #include <opcode_ids.h>
 #include <structmember.h>
-#include <internal/pycore_code.h>
-#include <internal/pycore_dict.h>
-#include <internal/pycore_long.h>
-#include <internal/pycore_object.h>
-#define NEED_OPCODE_METADATA
-#include <internal/pycore_opcode_metadata.h>
 
 #include "substrate/parallel_exec.hpp"
 #include "substrate/simd_witness.hpp"
@@ -85,45 +80,39 @@ struct DecodedBc {
     uint8_t raw_op = 0;
     uint8_t base_op = 0;
     int arg = 0;
-    const _Py_CODEUNIT* cache_ptr = nullptr;
+    const v16::core::CoreCodeUnit* cache_ptr = nullptr;
     uint32_t py_line = 0;
 };
 
 template <bool NeedLine = false, typename Fn>
 inline bool for_each_bytecode(PyCodeObject* co, Fn&& cb) {
     if (!co) return false;
-    const _Py_CODEUNIT* bc = _PyCode_CODE(co);
-    const Py_ssize_t len = Py_SIZE(co);
-    PyCodeAddressRange lr{};
-    bool lr_valid = false;
+    Py_ssize_t len = 0;
+    const v16::core::CoreCodeUnit* bc = v16::core::code_units(co, len);
+    if (!bc) return false;
+    const uint8_t* deopt_tbl = v16::core::opcode_deopt_table();
+    const uint8_t* caches_tbl = v16::core::opcode_caches_table();
+    v16::core::CoreLineCursor lr{};
     if constexpr (NeedLine) {
-        _PyCode_InitAddressRange(co, &lr);
-        lr_valid = (_PyLineTable_NextAddressRange(&lr) != 0);
+        v16::core::line_cursor_init(co, lr);
     }
     Py_ssize_t prefix_pc = -1;
     uint32_t ext = 0;
     for (Py_ssize_t cur = 0; cur < len;) {
-        const uint8_t rop = bc[cur].op.code;
-        const uint8_t bop = _PyOpcode_Deopt[rop];
+        const uint8_t rop = bc[cur].code;
+        const uint8_t bop = deopt_tbl[rop];
         if (bop == EXTENDED_ARG) {
             if (prefix_pc < 0) prefix_pc = cur;
-            ext = (ext | uint32_t(bc[cur].op.arg)) << 8;
+            ext = (ext | uint32_t(bc[cur].arg)) << 8;
             ++cur;
             continue;
         }
         const Py_ssize_t logical_pc = (prefix_pc >= 0) ? prefix_pc : cur;
-        const int full_arg = int(ext | uint32_t(bc[cur].op.arg));
-        const Py_ssize_t next_pc = cur + 1 + _PyOpcode_Caches[bop];
+        const int full_arg = int(ext | uint32_t(bc[cur].arg));
+        const Py_ssize_t next_pc = cur + 1 + caches_tbl[bop];
         uint32_t py_line = 0;
         if constexpr (NeedLine) {
-            const int byte_off = int(cur * 2);
-            while (lr_valid && lr.ar_end <= byte_off) {
-                lr_valid = (_PyLineTable_NextAddressRange(&lr) != 0);
-            }
-            const int rln = (lr_valid && lr.ar_start <= byte_off && lr.ar_line > 0)
-                                ? lr.ar_line
-                                : co->co_firstlineno;
-            py_line = uint32_t(rln > 0 ? rln : 0);
+            py_line = v16::core::line_cursor_advance(lr, int32_t(cur * 2), int32_t(co->co_firstlineno));
         }
         DecodedBc ins{logical_pc, next_pc, rop, bop, full_arg, bc + cur + 1, py_line};
         prefix_pc = -1;
@@ -186,31 +175,8 @@ struct PicAttrLayout {
 };
 
 inline PicAttrLayout resolve_pic_attr_layout(PyTypeObject* tp, PyObject* name) noexcept {
-    if (!tp || !name || !PyUnicode_Check(name)) return {};
-    if (tp->tp_getattro != PyObject_GenericGetAttr) return {};
-    PyObject* descr = _PyType_Lookup(tp, name);
-    if (descr && Py_TYPE(descr) == &PyMemberDescr_Type) {
-        auto* md = reinterpret_cast<PyMemberDescrObject*>(descr);
-        if (md->d_common.d_type == tp && md->d_member->type == Py_T_OBJECT_EX) {
-            bool writable = (tp->tp_setattro == PyObject_GenericSetAttr) && ((md->d_member->flags & Py_READONLY) == 0);
-            return {true, true, writable, 0, int32_t(md->d_member->offset)};
-        }
-        return {};
-    }
-    if ((tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) && (tp->tp_flags & Py_TPFLAGS_HEAPTYPE) && !descr) {
-        PyDictKeysObject* dk = reinterpret_cast<PyHeapTypeObject*>(tp)->ht_cached_keys;
-        if (dk && DK_IS_UNICODE(dk)) {
-            PyDictUnicodeEntry* e = DK_UNICODE_ENTRIES(dk);
-            for (Py_ssize_t i = 0; i < dk->dk_nentries && i < 255; ++i) {
-                if (e[i].me_key && PyUnicode_Compare(e[i].me_key, name) == 0) {
-                    bool writable = (tp->tp_setattro == PyObject_GenericSetAttr);
-                    return {true, false, writable, uint16_t(i),
-                            int32_t(tp->tp_basicsize + offsetof(PyDictValues, values) + i * sizeof(PyObject*))};
-                }
-            }
-        }
-    }
-    return {};
+    const auto c = v16::core::resolve_pic_attr_layout(tp, name);
+    return {c.found, c.is_slot, c.can_store, c.slot_idx, c.offset};
 }
 
 struct ArenaTensorShape {
@@ -386,26 +352,16 @@ inline std::atomic<bool>& ic_contract_ok() noexcept {
     return ok;
 }
 
-inline IcAttrHint read_ic_attr(uint8_t rop, const _Py_CODEUNIT* cache_ptr) noexcept {
+inline IcAttrHint read_ic_attr(uint8_t rop, const v16::core::CoreCodeUnit* cache_ptr) noexcept {
     if (!ic_contract_ok().load(std::memory_order_relaxed)) return {};
-    if (rop != LOAD_ATTR_SLOT && rop != STORE_ATTR_SLOT && rop != LOAD_ATTR_INSTANCE_VALUE && rop != STORE_ATTR_INSTANCE_VALUE)
-        return {};
-    const auto* ac = reinterpret_cast<const _PyAttrCache*>(cache_ptr);
-    uint32_t ver = 0; std::memcpy(&ver, ac->version, 4);
-    if (ver == 0) return {};
-    bool slot = (rop == LOAD_ATTR_SLOT || rop == STORE_ATTR_SLOT);
-    return {true, slot, ver, int32_t(ac->index)};
+    const auto h = v16::core::read_ic_attr(rop, cache_ptr);
+    return {h.valid, h.is_slot, h.tp_ver, h.byte_offset};
 }
 
-inline IcMethHint read_ic_method(uint8_t rop, const _Py_CODEUNIT* cache_ptr) noexcept {
+inline IcMethHint read_ic_method(uint8_t rop, const v16::core::CoreCodeUnit* cache_ptr) noexcept {
     if (!ic_contract_ok().load(std::memory_order_relaxed)) return {};
-    if (rop != LOAD_ATTR_METHOD_WITH_VALUES && rop != LOAD_ATTR_METHOD_NO_DICT && rop != LOAD_ATTR_METHOD_LAZY_DICT)
-        return {};
-    const auto* mc = reinterpret_cast<const _PyLoadMethodCache*>(cache_ptr);
-    uint32_t ver = 0; std::memcpy(&ver, mc->type_version, 4);
-    PyObject* descr = nullptr; std::memcpy(&descr, mc->descr, sizeof(PyObject*));
-    if (ver == 0 || !descr || !PyFunction_Check(descr)) return {};
-    return {true, ver, reinterpret_cast<PyFunctionObject*>(descr)};
+    const auto m = v16::core::read_ic_method(rop, cache_ptr);
+    return {m.valid, m.tp_ver, m.fn};
 }
 
 inline bool verify_cpython_ic_contract(std::string& out_detail) noexcept {
@@ -443,30 +399,33 @@ inline bool verify_cpython_ic_contract(std::string& out_detail) noexcept {
         PyObject* exp_ib = PyObject_GetAttrString(pi, "b");
         PyObject* exp_sb = PyObject_GetAttrString(ps, "b");
         auto* co = reinterpret_cast<PyCodeObject*>(reinterpret_cast<PyFunctionObject*>(fn)->func_code);
-        _Py_CODEUNIT* bc = _PyCode_CODE(co);
-        for (Py_ssize_t pc = 0; pc < Py_SIZE(co) && ok;) {
-            const uint8_t rop = bc[pc].op.code;
-            const uint8_t b = _PyOpcode_Deopt[rop];
+        Py_ssize_t clen = 0;
+        const v16::core::CoreCodeUnit* bc = v16::core::code_units(co, clen);
+        const uint8_t* deopt_tbl = v16::core::opcode_deopt_table();
+        const uint8_t* caches_tbl = v16::core::opcode_caches_table();
+        for (Py_ssize_t pc = 0; bc && pc < clen && ok;) {
+            const uint8_t rop = bc[pc].code;
+            const uint8_t b = deopt_tbl[rop];
             if (rop == LOAD_ATTR_INSTANCE_VALUE) {
-                IcAttrHint h = read_ic_attr(rop, &bc[pc + 1]);
-                const int32_t exp_off = int32_t(Py_TYPE(pi)->tp_basicsize + offsetof(PyDictValues, values) + 1 * sizeof(PyObject*));
+                IcAttrHint h = rt::read_ic_attr(rop, &bc[pc + 1]);
+                const int32_t exp_off = int32_t(Py_TYPE(pi)->tp_basicsize + abi::PYDICTV_VALUES_OFF + 1 * sizeof(PyObject*));
                 PyObject* actual = h.valid ? *reinterpret_cast<PyObject* const*>(reinterpret_cast<const char*>(pi) + h.byte_offset) : nullptr;
                 if (!h.valid || h.is_slot || h.tp_ver != Py_TYPE(pi)->tp_version_tag || h.byte_offset != exp_off || actual != exp_ib) {
                     ok = false; out_detail = "LOAD_ATTR_INSTANCE_VALUE_DRIFT";
                 } else saw_inline = true;
             } else if (rop == LOAD_ATTR_SLOT) {
-                IcAttrHint h = read_ic_attr(rop, &bc[pc + 1]);
+                IcAttrHint h = rt::read_ic_attr(rop, &bc[pc + 1]);
                 PyObject* actual = h.valid ? *reinterpret_cast<PyObject* const*>(reinterpret_cast<const char*>(ps) + h.byte_offset) : nullptr;
                 if (!h.valid || !h.is_slot || h.tp_ver != Py_TYPE(ps)->tp_version_tag || h.byte_offset < 16 || actual != exp_sb) {
                     ok = false; out_detail = "LOAD_ATTR_SLOT_DRIFT";
                 } else saw_slot = true;
             } else if (rop == LOAD_ATTR_METHOD_WITH_VALUES) {
-                IcMethHint m = read_ic_method(rop, &bc[pc + 1]);
+                IcMethHint m = rt::read_ic_method(rop, &bc[pc + 1]);
                 if (!m.valid || m.tp_ver != Py_TYPE(pi)->tp_version_tag || !m.fn) {
                     ok = false; out_detail = "LOAD_ATTR_METHOD_DRIFT";
                 } else saw_meth = true;
             }
-            pc += 1 + _PyOpcode_Caches[b];
+            pc += 1 + caches_tbl[b];
         }
         Py_XDECREF(exp_ib);
         Py_XDECREF(exp_sb);
@@ -786,19 +745,8 @@ inline PyObject* v16_rt_alloc_heap_obj(PyTypeObject* tp) noexcept {
 inline PyObject* v16_rt_new_heap_instance(PyTypeObject* tp, PyObject* const* names, PyObject* const* fields, int64_t k) noexcept {
     PyObject* obj = v16_rt_alloc_heap_obj(tp);
     if (!obj) return nullptr;
-    if ((tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) && tp->tp_setattro == PyObject_GenericSetAttr &&
-        _PyObject_GetManagedDict(obj) == nullptr) {
-        auto* dv = _PyObject_InlineValues(obj);
-        if (dv->valid) {
-            for (int64_t i = 0; i < k; ++i) {
-                PyObject* v = Py_NewRef(fields[i]);
-                PyObject* old = dv->values[i];
-                dv->values[i] = v;
-                if (old) Py_DECREF(old);
-                else _PyDictValues_AddToInsertionOrder(dv, Py_ssize_t(i));
-            }
-            return obj;
-        }
+    if (v16::core::init_inline_values(obj, tp, fields, k)) {
+        return obj;
     }
     for (int64_t i = 0; i < k; ++i) {
         if (PyObject_SetAttr(obj, names[i], fields[i]) < 0) {
@@ -837,7 +785,7 @@ inline PyObject* v16_rt_pic_getattr(PyObject* obj, v16::AttrPicSite* site, PyObj
                     e.tp = tp;
                     e.tp_ver = ver;
                     e.byte_off = lay.offset;
-                    e.valid_off = lay.is_slot ? 0 : int32_t(tp->tp_basicsize + offsetof(PyDictValues, valid));
+                    e.valid_off = lay.is_slot ? 0 : int32_t(tp->tp_basicsize + v16::abi::PYDICTV_VALID_OFF);
                     e.slot_idx = lay.slot_idx;
                     e.kind = lay.is_slot ? 2 : 1;
                     e.can_store = lay.can_store ? 1 : 0;
@@ -881,7 +829,7 @@ inline int64_t v16_rt_pic_setattr(PyObject* obj, v16::AttrPicSite* site, PyObjec
                     e.tp = tp;
                     e.tp_ver = ver;
                     e.byte_off = lay.offset;
-                    e.valid_off = lay.is_slot ? 0 : int32_t(tp->tp_basicsize + offsetof(PyDictValues, valid));
+                    e.valid_off = lay.is_slot ? 0 : int32_t(tp->tp_basicsize + v16::abi::PYDICTV_VALID_OFF);
                     e.slot_idx = lay.slot_idx;
                     e.kind = lay.is_slot ? 2 : 1;
                     e.can_store = lay.can_store ? 1 : 0;
@@ -898,17 +846,8 @@ inline int64_t v16_rt_pic_setattr(PyObject* obj, v16::AttrPicSite* site, PyObjec
                 if (__builtin_expect(e.tp_ver == ver && e.can_store != 0, 1)) {
                     char* base = reinterpret_cast<char*>(obj);
                     if (e.kind == 1) {
-                        if (__builtin_expect(_PyObject_GetManagedDict(obj) == nullptr, 1)) {
-                            auto* dv = reinterpret_cast<PyDictValues*>(base + tp->tp_basicsize);
-                            if (__builtin_expect(dv->valid != 0, 1)) {
-                                auto* sp = reinterpret_cast<PyObject**>(base + e.byte_off);
-                                PyObject* old = *sp;
-                                Py_INCREF(val);
-                                *sp = val;
-                                if (old) Py_DECREF(old);
-                                else _PyDictValues_AddToInsertionOrder(dv, Py_ssize_t(e.slot_idx));
-                                return 1;
-                            }
+                        if (v16::core::store_inline_value_obj(obj, tp, e.byte_off, e.slot_idx, val)) {
+                            return 1;
                         }
                     } else if (e.kind == 2) {
                         auto* sp = reinterpret_cast<PyObject**>(base + e.byte_off);
@@ -940,28 +879,15 @@ inline int64_t v16_rt_pic_setattr_f64(PyObject* obj, v16::AttrPicSite* site, uin
                 auto lay = v16::rt::resolve_pic_attr_layout(tp, site->attr_name);
                 if (!lay.found) break;
                 e.tp = tp; e.tp_ver = ver; e.byte_off = lay.offset;
-                e.valid_off = lay.is_slot ? 0 : int32_t(tp->tp_basicsize + offsetof(PyDictValues, valid));
+                e.valid_off = lay.is_slot ? 0 : int32_t(tp->tp_basicsize + v16::abi::PYDICTV_VALID_OFF);
                 e.slot_idx = lay.slot_idx; e.kind = lay.is_slot ? 2 : 1; e.can_store = lay.can_store ? 1 : 0;
             }
             if (e.tp == tp) {
                 if (__builtin_expect(e.tp_ver == ver && e.can_store != 0, 1)) {
                     char* base = reinterpret_cast<char*>(obj);
-                    if (e.kind == 1 && _PyObject_GetManagedDict(obj) == nullptr) {
-                        auto* dv = reinterpret_cast<PyDictValues*>(base + tp->tp_basicsize);
-                        if (dv->valid) {
-                            auto* sp = reinterpret_cast<PyObject**>(base + e.byte_off);
-                            PyObject* old = *sp;
-                            if (old && PyFloat_CheckExact(old) && Py_REFCNT(old) == 1) {
-                                reinterpret_cast<PyFloatObject*>(old)->ob_fval = d;
-                                return 1;
-                            }
-                            PyObject* nf = PyFloat_FromDouble(d);
-                            if (!nf) return 0;
-                            *sp = nf;
-                            if (old) Py_DECREF(old);
-                            else _PyDictValues_AddToInsertionOrder(dv, Py_ssize_t(e.slot_idx));
-                            return 1;
-                        }
+                    if (e.kind == 1) {
+                        const int64_t r = v16::core::store_inline_value_f64(obj, tp, e.byte_off, e.slot_idx, d);
+                        if (r >= 0) return r;
                     } else if (e.kind == 2) {
                         auto* sp = reinterpret_cast<PyObject**>(base + e.byte_off);
                         PyObject* old = *sp;
@@ -1730,7 +1656,7 @@ inline int64_t v16_rt_validate_obj_list(
         if (!el || Py_TYPE(el) != elem_tp) return 0;
         const char* base = reinterpret_cast<const char*>(el);
         if (inline_vals) {
-            uint8_t valid = *reinterpret_cast<const uint8_t*>(base + bsz + offsetof(PyDictValues, valid));
+            uint8_t valid = *reinterpret_cast<const uint8_t*>(base + bsz + v16::abi::PYDICTV_VALID_OFF);
             if (!valid) return 0;
         }
         for (int64_t k = 0; k < n_f64; ++k) {

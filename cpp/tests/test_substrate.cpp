@@ -2,6 +2,7 @@
 #include "substrate/compile_arena.hpp"
 #include "substrate/diag_ledger.hpp"
 #include "substrate/executable_pool.hpp"
+#include "substrate/external_span_view.hpp"
 #include "substrate/hwy_splice.hpp"
 #include "substrate/hwy_stencils_gen.hpp"
 #include "substrate/mach_ir.hpp"
@@ -2482,6 +2483,25 @@ int main() {
 
         std::printf("  [OK] HostSimdWitness (%s, lanes=%u, unroll=%u, step=%zu) + Vector Copy-and-Patch passed!\n",
                     simd_tier_name(hw.tier).data(), hw.lanes_f64, hw.unroll_factor, hw.step_f64());
+    }
+
+    // Pure-substrate ExternalSpanView 64-byte POD contract (zero <Python.h>)
+    {
+        ExternalSpanView v{};
+        V16_CHECK(!v.ok() && !v.has_nulls() && !v.is_writable());
+        uint8_t fake_valid = 0xFFu;
+        v.dtype = SpanDType::F64;
+        v.len = 4;
+        v.byte_stride = 8;
+        v.validity_bits = &fake_valid;
+        v.flags = SPAN_FLAG_WRITABLE | SPAN_FLAG_ARROW | SPAN_FLAG_CONTIGUOUS;
+        V16_CHECK(v.ok() && v.is_writable() && v.has_nulls());
+        V16_CHECK(span_dtype_elem_bytes(SpanDType::F64) == 8);
+        V16_CHECK(span_dtype_elem_bytes(SpanDType::U8) == 1);
+        V16_CHECK(span_dtype_elem_bytes(SpanDType::Utf8Arrow32) == 4);
+        V16_CHECK(span_dtype_elem_bytes(SpanDType::Utf8Arrow64) == 8);
+        V16_CHECK(span_dtype_elem_bytes(SpanDType::BoolBitArrow) == 0);
+        std::printf("  [OK] ExternalSpanView pure-substrate 64-byte POD contract passed!\n");
     }
 
     std::printf("[test_substrate] ALL PASSED!\n");
