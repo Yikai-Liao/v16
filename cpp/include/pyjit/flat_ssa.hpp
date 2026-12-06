@@ -84,19 +84,15 @@ struct alignas(64) AttrPicSite {
 
 // 4-Way Polymorphic Method Dispatch Cache (owned by `CompiledPyUnit`).
 // Maps `(Py_TYPE(self), tp_version_tag)` directly to the resolved `PyFunctionObject*`
-// and (when compiled) its native `JitNativeEntryFn`, bypassing MRO lookup & trampoline.
+// and (when compiled) its native `JitNativeEntryFn`, push-invalidated via `unit->hot.valid_flag`.
 struct MethPicEntry {
     PyTypeObject* tp = nullptr;
     uint32_t tp_ver = 0;
     int32_t expected_nargs = -1;
     PyFunctionObject* fn = nullptr;
     JitNativeEntryFn native_entry = nullptr;
-    const struct CompiledPyUnit* unit_ptr = nullptr;
-    uint64_t type_epoch = 0;
-    const std::atomic<uint64_t>* globals_ver = nullptr;
-    uint64_t globals_epoch = 0;
-    const std::atomic<uint64_t>* builtins_ver = nullptr;
-    uint64_t builtins_epoch = 0;
+    struct CompiledPyUnit* unit_ptr = nullptr;
+    std::shared_ptr<struct CompiledPyUnit> unit_hold;
 };
 
 struct alignas(64) MethPicSite {
@@ -104,18 +100,38 @@ struct alignas(64) MethPicSite {
     MethPicEntry entries[4]{};
 };
 
+// Cache-line-isolated hot execution header read by compiled direct `VectorcallEntry`
+// and `MethPicSite` fast paths (zero `g_enabled` or epoch-array polling).
+struct alignas(64) HotUnitState {
+    std::atomic<uint8_t> valid_flag{0};      // +0: 1 iff valid & active; 0 iff disabled or invalidated
+    uint8_t pad_[7]{};                       // +1..+7
+    uint64_t fast_calls_gil{0};              // +8: GIL-mode non-atomic counter (same cache line!)
+#if defined(Py_GIL_DISABLED)
+    // Isolate mutable 3.15t counters onto their own cache line so valid_flag stays read-mostly.
+    alignas(64) std::atomic<uint64_t> fast_calls_ft{0};
+    std::atomic<uint64_t> bailout_calls{0};
+#else
+    std::atomic<uint64_t> fast_calls_ft{0};  // +16: unused in GIL mode
+    std::atomic<uint64_t> bailout_calls{0};  // +24: bailout call counter
+#endif
+};
+static_assert(offsetof(HotUnitState, valid_flag) == 0, "HotUnitState::valid_flag must be at +0");
+static_assert(offsetof(HotUnitState, fast_calls_gil) == 8, "HotUnitState::fast_calls_gil must be at +8");
+
 struct CompiledPyUnit {
+    HotUnitState hot{};
     uint32_t code_id = 0;
     std::string qualname;
     int expected_nargs = 0;
     bool used_type_hints = false;
     bool has_loop = false;
-    bool retired = false;
+    bool is_explicit_jit = false;
     uint32_t fast_ops = 0;
     uint32_t generic_fallback_ops = 0;
     uint64_t compile_watcher_epoch = 0;
     PyObject* compiled_globals = nullptr;
     void* self_native_fn = nullptr;
+    vectorcallfunc vectorcall_entry = nullptr;
 
     std::vector<ValType> param_types;
     std::vector<FlatSsaInst> ssa_insts;
@@ -127,14 +143,20 @@ struct CompiledPyUnit {
     v16::substrate::CompiledArtifact artifact;
     v16::substrate::ExecutableCode inner_exec;
     v16::substrate::ExecutableCode exec_handle;
+    v16::substrate::ExecutableCode vectorcall_exec;
     std::vector<v16::substrate::ExecutableCode> vec_kernels;
     std::vector<std::unique_ptr<AttrPicSite>> attr_pics;
     std::vector<std::unique_ptr<MethPicSite>> meth_pics;
     std::vector<PyObject*> owned_py_refs;
     std::vector<PyObject*> watched_dicts;
 
-    std::atomic<uint64_t> native_calls{0};
-    std::atomic<uint64_t> bailout_calls{0};
+    bool is_valid() const noexcept { return hot.valid_flag.load(std::memory_order_acquire) != 0; }
+    uint64_t total_native_calls() const noexcept {
+        return hot.fast_calls_gil + hot.fast_calls_ft.load(std::memory_order_relaxed);
+    }
+    uint64_t total_bailout_calls() const noexcept {
+        return hot.bailout_calls.load(std::memory_order_relaxed);
+    }
 
     ~CompiledPyUnit() { if (Py_IsInitialized() && !Py_IsFinalizing()) { for (PyObject* o : owned_py_refs) Py_XDECREF(o); } }
 };
@@ -146,9 +168,8 @@ bool is_profitable_native_unit(const CompiledPyUnit& u) noexcept;
 uint64_t current_type_watcher_epoch() noexcept;
 bool query_direct_jit_callee(
     PyFunctionObject* fn, int32_t total_args,
-    JitNativeEntryFn& out_entry, const CompiledPyUnit*& out_unit, int32_t& out_state, uint64_t& out_type_epoch,
-    const std::atomic<uint64_t>*& out_glob_ver, uint64_t& out_glob_epoch,
-    const std::atomic<uint64_t>*& out_built_ver, uint64_t& out_built_epoch) noexcept;
+    JitNativeEntryFn& out_entry, std::shared_ptr<CompiledPyUnit>& out_unit,
+    int32_t& out_state) noexcept;
 
 std::shared_ptr<CompiledPyUnit> compile_python_function(
     PyFunctionObject* func_obj, PyCodeObject* code_obj,

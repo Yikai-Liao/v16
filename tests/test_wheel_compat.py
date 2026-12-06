@@ -73,7 +73,7 @@ def sum_pep3118(a):
 
 class TestWheelCompatibility(unittest.TestCase):
     def setUp(self):
-        v16.reset_stats()
+        v16.stats(reset=True)
         v16.enable(warmup=4)
 
     def tearDown(self):
@@ -311,6 +311,43 @@ class TestWheelCompatibility(unittest.TestCase):
                 pass
 
         print(f"\n[Wheel Matrix] Verified precompiled wheels ({len(tested_wheels)}): {', '.join(tested_wheels)}")
+
+    def test_abi_layout_runtime_contract_and_disabled_cwheel(self):
+        layout = v16._v16._abi_layout()
+        st = v16.stats()
+        expected_gil = getattr(sys, "_is_gil_enabled", lambda: True)()
+        self.assertEqual(st["gil_enabled"], expected_gil)
+        self.assertEqual(layout["swar_prefix_bytes"], 48)
+        self.assertEqual(layout["preheader_bytes"] + layout["pyobject_size"], 48)
+        self.assertEqual(layout["pydictv_valid_off"], 3)
+        self.assertEqual(layout["pydictv_values_off"], 8)
+
+        # Live runtime ctypes probe against `abi_layout.hpp` offsets (float ob_fval & ob_type)
+        val = 3.141592653589793
+        addr = id(val)
+        read_fval = ctypes.c_double.from_address(addr + layout["pyfloat_fval_off"]).value
+        read_type_ptr = ctypes.c_void_p.from_address(addr + layout["pyobject_type_off"]).value
+        self.assertEqual(read_fval, val)
+        self.assertEqual(read_type_ptr, id(float))
+
+        # Direct vectorcall + `with v16.disabled():` over C-extension calls preserves refcounts
+        sentinel = bytearray(b"cwheel_disabled_probe")
+        for _ in range(6):
+            self.assertEqual(loop_meth_o_assign(20, sentinel), (sentinel, sentinel))
+        self.assertTrue(v16.inspect(loop_meth_o_assign)["vectorcall_bound"])
+        gc.collect()
+        rc0 = sys.getrefcount(sentinel)
+        with v16.disabled():
+            self.assertFalse(v16.inspect(loop_meth_o_assign)["active"])
+            res_dis = loop_meth_o_assign(20, sentinel)
+            self.assertEqual(res_dis, (sentinel, sentinel))
+            del res_dis
+        self.assertTrue(v16.inspect(loop_meth_o_assign)["active"])
+        res_en = loop_meth_o_assign(20, sentinel)
+        self.assertEqual(res_en, (sentinel, sentinel))
+        del res_en
+        gc.collect()
+        self.assertEqual(sys.getrefcount(sentinel), rc0)
 
 
 if __name__ == "__main__":

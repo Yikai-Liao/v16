@@ -1,22 +1,37 @@
 """uv-friendly zero-intrusion CLI runner: `uv run v16 script.py` or `v16 -m pytest`."""
 
 from __future__ import annotations
+
 import runpy
 import sys
+
 import v16
+from ._options import parse_cli_options
+
+_USAGE = (
+    "Usage: v16 [--warmup=N] [--[no-]type-hints] [--[no-]parallel-loops] "
+    "[-m module | -c code | script.py] [args...]"
+)
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = list(sys.argv[1:] if argv is None else argv)
-    warmup = 2
-    while args and args[0].startswith("--warmup="):
-        warmup = int(args.pop(0).split("=", 1)[1])
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    try:
+        opts, args, show_help = parse_cli_options(raw_args)
+    except (ValueError, TypeError) as exc:
+        print(f"v16: {exc}", file=sys.stderr)
+        print(_USAGE, file=sys.stderr)
+        return 2
 
-    if not args or args[0] in ("-h", "--help"):
-        print("Usage: v16 [--warmup=N] [-m module | script.py] [args...]")
+    if show_help or not args:
+        print(_USAGE)
         return 0
 
-    v16.enable(warmup=warmup)
+    v16.enable(
+        warmup=opts.warmup,
+        type_hints=opts.type_hints,
+        parallel_loops=opts.parallel_loops,
+    )
     if args[0] == "-m":
         if len(args) < 2:
             print("v16: -m requires a module name", file=sys.stderr)

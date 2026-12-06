@@ -62,17 +62,17 @@ Alternatively, set the `V16` environment variable (`V16=1` or an integer warmup 
 
 | API | Use |
 |---|---|
-| `v16.enable(warmup=...)` / `v16.disable()` / `v16.is_enabled()` | Toggle global PEP 523 warmup and native vectorcall promotion |
-| `@v16.jit` / `@v16.jit(warmup=N)` | Mark a specific function for immediate instrumentation |
-| `v16.verify(fn, sample_args=..., runs=6, check_refcounts=True)` | Cross-compile to `arm64` + `x86_64`, assert zero `nop`s, compare against stock CPython, and verify `sys.getrefcount` invariance |
-| `v16.inspect(fn)` / `v16.compiled_units()` | Inspect compilation status, call/bailout counts, and lowered intrinsics |
-| `v16.compile_dry_run(fn, sample_args, arch=...)` | Emit `FlatSSA`, register allocation, and disassembly for `arm64` or `x86_64` without mutating runtime state |
-| `v16.stats()` / `v16.top_bailouts()` / `v16.reset_stats()` | Read global compiler counters and ranked bailout sites |
-| `v16.set_compile_fuel(n)` / `v16.enable_crash_diagnostics()` | Bound compilations for bisection and enable symbolized native crash reports |
+| `v16.enable(*, warmup=8, type_hints=True, parallel_loops=False)` | Enable process-wide direct-vectorcall JIT compilation |
+| `v16.disable()` / `v16.is_enabled()` | Disable global JIT or query derived active status (`user_enabled and disable_depth == 0`) |
+| `with v16.disabled():` | Re-entrant, thread-safe context manager pausing all JIT execution without recompilation |
+| `@v16.jit` / `@v16.jit(warmup=N, type_hints=...)` | Strictly function-scoped decorator; never mutates global JIT state |
+| `v16.inspect(fn)` | Inspect Schema v2 compilation metadata, vectorcall status, deps, SSA, and assembly |
+| `v16.stats(*, reset=False)` | Read aggregated sharded runtime counters (`free_threaded`, `gil_enabled`, `watcher_invalidations`, `native_calls`, `bailouts`) |
+| `v16.verify(fn, sample_args=..., runs=6, thorough=False)` | Cross-compile to `arm64` + `x86_64`, assert zero `nop`s, compare against stock CPython under `with v16.disabled():`, and verify `sys.getrefcount` invariance without mutating global config |
 
 ## Debugging and fault bisection
 
-Use `v16.debug` to align CPython 3.15 adaptive bytecode, `FlatSSA`, register allocation, and dual-ISA disassembly, or to bisect multi-module workloads in O(log N) runs via `V16_MAX_COMPILES`:
+Internal diagnostics and CI controls live in `v16.debug` (`snapshot`, `dry_run`, `bisect_command`, `set_compile_fuel`, `set_max_code_bytes`, `set_allocator_mode`, `compiled_units`, `top_bailouts`, `enable_crash_diagnostics`, `memory_report`):
 
 ```sh
 uv run python -m v16.debug inspect mypkg.mod:hot_fn --args "(1000,)"

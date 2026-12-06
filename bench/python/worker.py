@@ -40,6 +40,13 @@ def _hex_digest(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
 
 
+def _reset_v16_stats() -> None:
+    if hasattr(v16, "reset_stats"):
+        v16.reset_stats()
+    else:
+        v16.stats(reset=True)
+
+
 class SlottedOrder:
     __slots__ = ("score", "bonus", "tag")
 
@@ -259,7 +266,7 @@ class CallableKernel:
         self.fn = fn
         v16.disable()
         self.expected = self.fn()
-        v16.reset_stats()
+        _reset_v16_stats()
         if self.mode == "v16":
             v16.enable(warmup=2)
             for _ in range(warmup_runs):
@@ -298,7 +305,7 @@ class DotBufferKernel:
         self.arr_b = array.array("d", [((i % 53) * 0.25 - 1.0) for i in range(n)])
         v16.disable()
         self.expected = f"{dot_buf(self.arr_a, self.arr_b):.4f}"
-        v16.reset_stats()
+        _reset_v16_stats()
         if self.mode == "v16":
             v16.enable(warmup=2)
             for _ in range(4):
@@ -348,7 +355,7 @@ class SortKernel:
             ref[-1].tag,
             sum(o.tag * (i + 1) for i, o in enumerate(ref[:128])),
         ]
-        v16.reset_stats()
+        _reset_v16_stats()
         if self.mode == "v16":
             v16.enable(warmup=3)
             for _ in range(6):
@@ -394,7 +401,7 @@ class ColdCompileKernel:
         self.n = 4_000
         v16.disable()
         self.expected = _cold_template(self.n, self.bias)
-        v16.reset_stats()
+        _reset_v16_stats()
         if self.mode == "v16":
             v16.enable(warmup=1)
         self.fresh_fns: list = []

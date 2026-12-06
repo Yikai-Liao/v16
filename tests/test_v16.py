@@ -1,13 +1,17 @@
 import array
+import gc
 import json
 import math
 import os
 import random
 import subprocess
 import sys
+import threading
+import types
 import unittest
 
 import v16
+import v16.debug
 
 
 class SlottedOrder:
@@ -110,11 +114,17 @@ def sort_orders_in_jit(items):
 
 class TestV16Conformance(unittest.TestCase):
     def setUp(self):
-        v16.reset_stats()
+        v16.debug.set_compile_fuel(None)
+        v16.debug.set_max_code_bytes(None)
+        v16.debug.set_allocator_mode("auto")
+        v16.stats(reset=True)
         v16.enable(warmup=4)
 
     def tearDown(self):
         v16.disable()
+        v16.debug.set_compile_fuel(None)
+        v16.debug.set_max_code_bytes(None)
+        v16.debug.set_allocator_mode("auto")
 
     def test_decorator_cli_and_env_autoload(self):
         v16.disable()
@@ -179,7 +189,7 @@ class TestV16Conformance(unittest.TestCase):
     def test_symmetric_arm64_and_x86_64_float_backends_zero_nop(self):
         # Both ARM64 and x86_64 MUST compile full floating-point + libm + array loops with ZERO nop shells!
         for arch in ("arm64", "x86_64"):
-            res = v16.compile_dry_run(trig_energy, [100, 0.05], arch=arch)
+            res = v16.debug.dry_run(trig_energy, [100, 0.05], arch=arch)
             self.assertTrue(res["ok"], f"{arch} FP compile failed: {res}")
             self.assertEqual(res["target"], arch)
             self.assertGreater(res["code_bytes"], 64)
@@ -189,7 +199,7 @@ class TestV16Conformance(unittest.TestCase):
             self.assertEqual(parsed["target"], arch)
 
         for arch in ("arm64", "x86_64"):
-            res = v16.compile_dry_run(bitmix_loop, [100], arch=arch)
+            res = v16.debug.dry_run(bitmix_loop, [100], arch=arch)
             self.assertTrue(res["ok"], f"{arch} failed: {res}")
             self.assertEqual([ins for ins in res["ir_asm_map"] if "nop" in ins["asm"].lower()], [])
 
@@ -244,8 +254,8 @@ class TestV16Conformance(unittest.TestCase):
         self.assertTrue(vrep['ok'] and vrep['compiled'])
         self.assertTrue(any(r["kind"] == "unboxed_self_recursion" for r in v16.inspect(top_rec_fib)["lowered_intrinsics"]))
         for arch in ("arm64", "x86_64"):
-            dr_f = v16.compile_dry_run(top_rec_fib, [18], arch=arch)
-            dr_t = v16.compile_dry_run(tiled_comp, [big], arch=arch)
+            dr_f = v16.debug.dry_run(top_rec_fib, [18], arch=arch)
+            dr_t = v16.debug.dry_run(tiled_comp, [big], arch=arch)
             self.assertTrue(dr_f["ok"] and dr_t["ok"])
             self.assertEqual([ins for ins in dr_f["ir_asm_map"] if "nop" in ins["asm"].lower()], [])
             self.assertEqual([ins for ins in dr_t["ir_asm_map"] if "nop" in ins["asm"].lower()], [])
@@ -451,6 +461,406 @@ class TestV16Conformance(unittest.TestCase):
         for _ in range(10):
             self.assertEqual(b.eval_rec([b, b]), 3)
         self.assertEqual(b.eval_rec([sub, sub, sub, sub, sub]), 6)
+
+    def test_public_api_surface_and_shared_options(self):
+        expected_public = {
+            "enable",
+            "disable",
+            "is_enabled",
+            "disabled",
+            "jit",
+            "inspect",
+            "stats",
+            "verify",
+        }
+        self.assertEqual(set(v16.__all__), expected_public)
+        for moved in (
+            "reset_stats",
+            "compile_dry_run",
+            "compiled_units",
+            "set_compile_fuel",
+            "enable_crash_diagnostics",
+            "top_bailouts",
+        ):
+            self.assertFalse(hasattr(v16, moved), f"{moved} should live in v16.debug, not v16")
+
+        expected_debug = {
+            "snapshot",
+            "dry_run",
+            "bisect_command",
+            "set_compile_fuel",
+            "set_max_code_bytes",
+            "set_allocator_mode",
+            "compiled_units",
+            "top_bailouts",
+            "enable_crash_diagnostics",
+            "memory_report",
+        }
+        self.assertTrue(expected_debug.issubset(set(v16.debug.__all__)))
+
+        # Validate allocator mode and memory_report controls
+        for mode in ("stock", "manual", "auto"):
+            v16.debug.set_allocator_mode(mode)
+            self.assertEqual(v16.stats()["allocator_mode"], mode)
+            self.assertEqual(v16.debug.memory_report()["allocator_mode"], mode)
+        with self.assertRaises(ValueError):
+            v16.debug.set_allocator_mode("invalid_mode")
+
+        # Validate CLI and env share the same option parser
+        env = dict(os.environ)
+        env["V16"] = "3"
+        env["V16_TYPE_HINTS"] = "0"
+        env["V16_PARALLEL_LOOPS"] = "1"
+        out_env = subprocess.check_output(
+            [
+                sys.executable,
+                "-c",
+                "import v16; st = v16.stats(); "
+                "assert st['enabled'] and st['warmup_threshold'] == 3 and "
+                "not st['type_hints'] and st['parallel_loops']; print('ENV_OK')",
+            ],
+            env=env,
+            text=True,
+        )
+        self.assertEqual(out_env.strip(), "ENV_OK")
+
+        env_clean = dict(os.environ)
+        env_clean.pop("V16", None)
+        env_clean.pop("V16_TYPE_HINTS", None)
+        env_clean.pop("V16_PARALLEL_LOOPS", None)
+        out_cli = subprocess.check_output(
+            [
+                sys.executable,
+                "-m",
+                "v16",
+                "--warmup=5",
+                "--no-type-hints",
+                "--parallel-loops",
+                "-c",
+                "import v16; st = v16.stats(); "
+                "assert st['enabled'] and st['warmup_threshold'] == 5 and "
+                "not st['type_hints'] and st['parallel_loops']; print('CLI_OPTS_OK')",
+            ],
+            env=env_clean,
+            text=True,
+        )
+        self.assertEqual(out_cli.strip(), "CLI_OPTS_OK")
+
+    def test_jit_decorator_isolation_when_global_disabled(self):
+        v16.disable()
+        self.assertFalse(v16.is_enabled())
+
+        @v16.jit(warmup=2)
+        def isolated_jit_fn(n: int) -> int:
+            s = 0
+            for i in range(n):
+                s += i * 3
+            return s
+
+        def plain_global_fn(n: int) -> int:
+            s = 0
+            for i in range(n):
+                s += i * 5
+            return s
+
+        # `@v16.jit` MUST NOT flip global `user_enabled`!
+        self.assertFalse(v16.is_enabled())
+
+        for _ in range(6):
+            self.assertEqual(isolated_jit_fn(10), sum(i * 3 for i in range(10)))
+            self.assertEqual(plain_global_fn(10), sum(i * 5 for i in range(10)))
+
+        self.assertFalse(v16.is_enabled())
+        info_jit = v16.inspect(isolated_jit_fn)
+        info_plain = v16.inspect(plain_global_fn)
+        self.assertTrue(info_jit["compiled"] and info_jit["active"] and info_jit["explicit_jit"])
+        self.assertTrue(info_jit["vectorcall_bound"])
+        self.assertFalse(info_plain["compiled"])
+
+        # `with v16.disabled():` pauses even `@v16.jit` functions, then resumes with zero recompilation.
+        comp_before = v16.stats()["compiled_functions"]
+        with v16.disabled():
+            self.assertFalse(v16.is_enabled())
+            self.assertFalse(v16.inspect(isolated_jit_fn)["active"])
+            self.assertEqual(isolated_jit_fn(12), sum(i * 3 for i in range(12)))
+        self.assertFalse(v16.is_enabled())
+        self.assertTrue(v16.inspect(isolated_jit_fn)["active"])
+        self.assertEqual(isolated_jit_fn(12), sum(i * 3 for i in range(12)))
+        self.assertEqual(v16.stats()["compiled_functions"], comp_before)
+
+    def test_nested_and_concurrent_disabled_state_machine(self):
+        v16.enable(warmup=2)
+
+        def global_sum(n: int) -> int:
+            s = 0
+            for i in range(n):
+                s += i
+            return s
+
+        @v16.jit
+        def explicit_sum(n: int) -> int:
+            s = 0
+            for i in range(n):
+                s += i * 2
+            return s
+
+        for _ in range(4):
+            self.assertEqual(global_sum(20), 190)
+            self.assertEqual(explicit_sum(20), 380)
+        self.assertTrue(v16.inspect(global_sum)["active"])
+        self.assertTrue(v16.inspect(explicit_sum)["active"])
+        compiled_before = v16.stats()["compiled_functions"]
+
+        # Nested `with v16.disabled():` preserves `user_enabled` and resumes with zero recompilation.
+        with v16.disabled():
+            self.assertFalse(v16.is_enabled())
+            self.assertEqual(v16.stats()["disable_depth"], 1)
+            self.assertFalse(v16.inspect(global_sum)["active"])
+            self.assertFalse(v16.inspect(explicit_sum)["active"])
+            with v16.disabled():
+                self.assertFalse(v16.is_enabled())
+                self.assertEqual(v16.stats()["disable_depth"], 2)
+                self.assertEqual(global_sum(15), 105)
+                self.assertEqual(explicit_sum(15), 210)
+            self.assertFalse(v16.is_enabled())
+            self.assertEqual(v16.stats()["disable_depth"], 1)
+
+        self.assertTrue(v16.is_enabled())
+        self.assertEqual(v16.stats()["disable_depth"], 0)
+        self.assertTrue(v16.inspect(global_sum)["active"])
+        self.assertTrue(v16.inspect(explicit_sum)["active"])
+        self.assertEqual(global_sum(20), 190)
+        self.assertEqual(explicit_sum(20), 380)
+        self.assertEqual(v16.stats()["compiled_functions"], compiled_before)
+
+        # Calling `v16.disable()` INSIDE `with v16.disabled():` keeps global JIT off on exit,
+        # while `@v16.jit` resumes!
+        with v16.disabled():
+            v16.disable()
+            self.assertFalse(v16.is_enabled())
+        self.assertFalse(v16.is_enabled())
+        self.assertFalse(v16.inspect(global_sum)["active"])
+        self.assertTrue(v16.inspect(explicit_sum)["active"])
+
+        # Calling `v16.enable()` INSIDE `with v16.disabled():` stays paused until exit!
+        with v16.disabled():
+            v16.enable(warmup=2)
+            self.assertFalse(v16.is_enabled())
+            self.assertFalse(v16.inspect(global_sum)["active"])
+        self.assertTrue(v16.is_enabled())
+        self.assertTrue(v16.inspect(global_sum)["active"])
+
+        # Multi-threaded stress on concurrent `with v16.disabled():` + native calls
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(4)
+
+        def worker(tid: int) -> None:
+            try:
+                barrier.wait()
+                for k in range(40):
+                    if (k + tid) % 5 == 0:
+                        with v16.disabled():
+                            assert global_sum(10) == 45
+                            assert explicit_sum(10) == 90
+                    else:
+                        assert global_sum(10) == 45
+                        assert explicit_sum(10) == 90
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(v16.stats()["disable_depth"], 0)
+        self.assertTrue(v16.is_enabled())
+
+    def test_function_destroy_cleanup_no_leak_or_uaf(self):
+        v16.enable(warmup=1)
+        gc.collect()
+        base_tracked = v16.stats()["tracked_functions"]
+        sentinel = object()
+        rc_before = sys.getrefcount(sentinel)
+
+        def template(n: int) -> int:
+            s = 0
+            for i in range(n):
+                s += i + 1
+            return s
+
+        # Repeatedly create, compile, invoke, and destroy both closures and fresh FunctionTypes.
+        for idx in range(150):
+            def make_closure(k: int, tag: object):
+                def inner(n: int) -> int:
+                    s = 0
+                    for i in range(n):
+                        s += i + k
+                    return s if tag is not None else -1
+                return inner
+
+            cl = make_closure(idx, sentinel)
+            self.assertEqual(cl(12), sum(i + idx for i in range(12)))
+            self.assertEqual(cl(12), sum(i + idx for i in range(12)))
+
+            fresh_code = template.__code__.replace(co_name=f"_dyn_destroy_{idx}")
+            fresh_fn = types.FunctionType(fresh_code, globals(), f"_dyn_destroy_{idx}")
+            fresh_fn.__annotations__ = {"n": int, "return": int}
+            self.assertEqual(fresh_fn(10), 55)
+            self.assertEqual(fresh_fn(10), 55)
+            del cl, fresh_fn, fresh_code
+
+        gc.collect()
+        st = v16.stats()
+        self.assertLessEqual(st["tracked_functions"], base_tracked + 4)
+        if not st["free_threaded"]:
+            self.assertEqual(st["retired_units_pending"], 0)
+        self.assertEqual(sys.getrefcount(sentinel), rc_before)
+
+    def test_verify_non_mutation_and_stats_reset(self):
+        def mutate_and_sum(xs: list[float]) -> float:
+            s = 0.0
+            for i in range(len(xs)):
+                xs[i] = xs[i] + 1.0
+                s += xs[i]
+            return s
+
+        # 1. Global JIT OFF: verify(thorough=False/True) MUST NOT enable global JIT,
+        #    MUST NOT promote into global slot or leak bindings, and MUST NOT false-fail
+        #    refcount checks on custom class instances!
+        class CustomBox:
+            def __init__(self, x: float):
+                self.x = x
+
+        def read_custom_box(b: CustomBox, n: int) -> float:
+            s = 0.0
+            for _ in range(n):
+                s += b.x
+            return s
+
+        v16.disable()
+        gc.collect()
+        st_off_before = v16.stats()
+        rep_fast = v16.verify(mutate_and_sum, [[1.0, 2.0, 3.0]], runs=4, thorough=False)
+        self.assertTrue(rep_fast["ok"] and rep_fast["compiled"] and not rep_fast["thorough"])
+        self.assertFalse(v16.is_enabled())
+        self.assertFalse(v16.inspect(mutate_and_sum)["active"])
+        self.assertFalse(v16.inspect(mutate_and_sum)["compiled"])
+
+        rep_thorough = v16.verify(mutate_and_sum, [[1.0, 2.0, 3.0]], runs=4, thorough=True)
+        self.assertTrue(rep_thorough["ok"] and rep_thorough["compiled"] and rep_thorough["thorough"])
+        self.assertIn("dry_run_no_hints", rep_thorough)
+        self.assertFalse(v16.is_enabled())
+
+        custom_obj = CustomBox(2.5)
+        rep_custom = v16.verify(read_custom_box, (custom_obj, 5), runs=4, thorough=True)
+        self.assertTrue(rep_custom["ok"] and rep_custom["compiled"] and rep_custom["thorough"])
+        self.assertFalse(v16.inspect(read_custom_box)["compiled"])
+        self.assertFalse(v16.inspect(read_custom_box)["active"])
+
+        gc.collect()
+        st_off_after = v16.stats()
+        self.assertLessEqual(st_off_after["tracked_functions"], st_off_before["tracked_functions"])
+        self.assertEqual(st_off_after["warmup_threshold"], st_off_before["warmup_threshold"])
+        self.assertEqual(st_off_after["type_hints"], st_off_before["type_hints"])
+        self.assertEqual(st_off_after["parallel_loops"], st_off_before["parallel_loops"])
+
+        # 2. Global JIT ON with custom options: verify() MUST preserve every global setting!
+        v16.enable(warmup=11, type_hints=False, parallel_loops=True)
+        rep_on = v16.verify(aos_sroa_pipeline, [10], runs=4, thorough=True)
+        self.assertTrue(rep_on["ok"] and rep_on["compiled"])
+        st_on = v16.stats()
+        self.assertTrue(st_on["enabled"])
+        self.assertEqual(st_on["warmup_threshold"], 11)
+        self.assertFalse(st_on["type_hints"])
+        self.assertTrue(st_on["parallel_loops"])
+
+        # 3. `stats(reset=True)` returns pre-reset snapshot & zeroes sharded counters cleanly.
+        v16.enable(warmup=1, type_hints=True, parallel_loops=False)
+        v16.stats(reset=True)
+        self.assertEqual(v16.stats()["native_calls"], 0)
+        self.assertEqual(v16.stats()["bailouts"], 0)
+        self.assertEqual(v16.stats()["watcher_invalidations"], 0)
+
+        @v16.jit(warmup=1)
+        def count_target(n: int) -> int:
+            s = 0
+            for i in range(n):
+                s += i
+            return s
+
+        for _ in range(5):
+            self.assertEqual(count_target(10), 45)
+        pre_reset = v16.stats(reset=True)
+        self.assertGreaterEqual(pre_reset["native_calls"], 5)
+        self.assertIn("free_threaded", pre_reset)
+        self.assertIn("gil_enabled", pre_reset)
+        self.assertIn("watcher_invalidations", pre_reset)
+        post_reset = v16.stats()
+        self.assertEqual(post_reset["native_calls"], 0)
+        self.assertEqual(post_reset["bailouts"], 0)
+        self.assertEqual(post_reset["watcher_invalidations"], 0)
+
+    def test_code_budget_and_type_and_code_watchers(self):
+        # 1. `v16.debug.set_max_code_bytes(0)` blocks installing new native code cleanly
+        v16.enable(warmup=1)
+        v16.debug.set_max_code_bytes(0)
+
+        @v16.jit(warmup=1)
+        def blocked_by_budget(n: int) -> int:
+            s = 0
+            for i in range(n):
+                s += i
+            return s
+
+        for _ in range(4):
+            self.assertEqual(blocked_by_budget(10), 45)
+        self.assertFalse(v16.inspect(blocked_by_budget)["compiled"])
+        v16.debug.set_max_code_bytes(None)
+
+        # 2. Type watcher invalidates method-specialized unit when class attribute changes
+        class Box:
+            scale = 2
+
+            def __init__(self, v: int):
+                self.v = v
+
+            def compute(self) -> int:
+                return self.v * self.scale
+
+        def run_box(b: Box) -> int:
+            s = 0
+            for _ in range(4):
+                s += b.compute()
+            return s
+
+        bx = Box(5)
+        for _ in range(6):
+            self.assertEqual(run_box(bx), 40)
+        self.assertTrue(v16.inspect(run_box)["compiled"])
+        Box.scale = 10
+        self.assertEqual(run_box(bx), 200)
+
+        # 3. `PyFunction_EVENT_MODIFY_CODE` invalidates old unit and re-binds cleanly
+        def f_a(n: int) -> int:
+            s = 0
+            for i in range(n):
+                s += i
+            return s
+
+        def f_b(n: int) -> int:
+            s = 0
+            for i in range(n):
+                s += i * 3
+            return s
+
+        for _ in range(4):
+            self.assertEqual(f_a(10), 45)
+        self.assertTrue(v16.inspect(f_a)["compiled"])
+        f_a.__code__ = f_b.__code__
+        self.assertEqual(f_a(10), 135)
+        self.assertEqual(f_a(10), 135)
 
 
 if __name__ == "__main__":

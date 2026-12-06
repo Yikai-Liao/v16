@@ -283,7 +283,7 @@ inline bool try_compile_unboxed_recursion(
     emit_err_ret(div0_lbl, BailoutReason::ZeroDivision, true);
     emit_err_ret(prop_err, BailoutReason::None, true);
 
-    CompiledArtifact inner_art = compile_mach_program(imp, arch, true);
+    CompiledArtifact inner_art = compile_mach_program(imp, arch, !materialize_exec);
     if (!inner_art.ok()) return false;
     if (materialize_exec && arch == host_arch()) {
         unit.inner_exec = materialize_single(inner_art, unit.qualname + "::inner");
@@ -332,7 +332,7 @@ inline bool try_compile_unboxed_recursion(
     omp.st_i64(v_bail, 0, omp.imm_i64((int64_t(fln) << 8) | int64_t(BailoutReason::TypeGuardMismatch), fln), fln);
     omp.emit({.op = MachOp::RetI64, .lhs = omp.imm_i64(0, fln), .py_line = fln});
 
-    CompiledArtifact outer_art = compile_mach_program(omp, arch, true);
+    CompiledArtifact outer_art = compile_mach_program(omp, arch, false);
     if (!outer_art.ok()) return false;
     // Expose `inner_art` disasm + reg_alloc for `v16.inspect` / `compile_dry_run` transparency!
     unit.artifact = std::move(inner_art);

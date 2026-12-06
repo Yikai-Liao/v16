@@ -6,6 +6,7 @@
 
 #define PY_SSIZE_T_CLEAN
 #define Py_BUILD_CORE
+#include "pyjit/abi_layout.hpp"
 #include "pyjit/flat_ssa.hpp"
 
 #include <opcode_ids.h>
@@ -56,19 +57,8 @@ inline void arena_leave(uint64_t mark) noexcept {
 
 namespace v16::pyjit::rt {
 
-// Compile-time verified CPython 3.15+ layout invariants (zero silent drift!)
-static_assert(PY_VERSION_HEX >= 0x030F0000, "V16 locks minimum Python version to 3.15+");
-static_assert(offsetof(PyObject, ob_refcnt) == 0 && offsetof(PyObject, ob_type) == 8);
-#if !defined(Py_GIL_DISABLED) && !PY_BIG_ENDIAN && SIZEOF_VOID_P == 8
-static_assert(sizeof(reinterpret_cast<PyObject*>(0)->ob_refcnt) == 4 && _Py_IMMORTAL_MINIMUM_REFCNT == (1ULL << 31));
-#endif
-static_assert(offsetof(PyVarObject, ob_size) == 16 && offsetof(PyFloatObject, ob_fval) == 16);
-static_assert(offsetof(PyLongObject, long_value.lv_tag) == 16 && offsetof(PyLongObject, long_value.ob_digit) == 24 && sizeof(digit) == 4);
-static_assert(offsetof(PyListObject, ob_item) == 24 && offsetof(PyTupleObject, ob_item) == 32);
-static_assert(offsetof(PyDictValues, valid) == 3 && offsetof(PyDictValues, values) == 8);
-static_assert(offsetof(PyTypeObject, tp_basicsize) == 32);
-
-inline constexpr int32_t kTpVersionOff = int32_t(offsetof(PyTypeObject, tp_version_tag));
+// Layout invariants live in single-authority `pyjit/abi_layout.hpp` (GIL 3.15 + 3.15t).
+inline constexpr int32_t kTpVersionOff = abi::PYTYPE_VERSION_TAG_OFF;
 
 // Single-authority CPython 3.15+ wordcode decoder (`EXTENDED_ARG` + PEP 659 caches).
 // `pc` is the logical start offset (including any `EXTENDED_ARG` prefix, matching all
@@ -774,6 +764,7 @@ inline PyObject* v16_rt_new_heap_instance(PyTypeObject* tp, PyObject* const* nam
 }
 
 inline PyObject* v16_rt_pic_getattr(PyObject* obj, v16::pyjit::AttrPicSite* site, PyObject** fallback_slot) noexcept {
+#if !defined(Py_GIL_DISABLED)
     PyTypeObject* tp = Py_TYPE(obj);
     const uint32_t ver = tp->tp_version_tag;
     if (__builtin_expect(ver != 0, 1)) {
@@ -819,6 +810,7 @@ inline PyObject* v16_rt_pic_getattr(PyObject* obj, v16::pyjit::AttrPicSite* site
             }
         }
     }
+#endif
     PyObject* owned = PyObject_GetAttr(obj, site->attr_name);
     if (!owned) return nullptr;
     if (fallback_slot) {
@@ -831,6 +823,7 @@ inline PyObject* v16_rt_pic_getattr(PyObject* obj, v16::pyjit::AttrPicSite* site
 }
 
 inline int64_t v16_rt_pic_setattr(PyObject* obj, v16::pyjit::AttrPicSite* site, PyObject* val) noexcept {
+#if !defined(Py_GIL_DISABLED)
     PyTypeObject* tp = Py_TYPE(obj);
     const uint32_t ver = tp->tp_version_tag;
     if (__builtin_expect(ver != 0, 1)) {
@@ -884,12 +877,14 @@ inline int64_t v16_rt_pic_setattr(PyObject* obj, v16::pyjit::AttrPicSite* site, 
             }
         }
     }
+#endif
     return PyObject_SetAttr(obj, site->attr_name, val) == 0 ? 1 : 0;
 }
 
 inline int64_t v16_rt_pic_setattr_f64(PyObject* obj, v16::pyjit::AttrPicSite* site, uint64_t fbits) noexcept {
     double d = 0.0;
     std::memcpy(&d, &fbits, 8);
+#if !defined(Py_GIL_DISABLED)
     PyTypeObject* tp = Py_TYPE(obj);
     const uint32_t ver = tp->tp_version_tag;
     if (__builtin_expect(ver != 0, 1)) {
@@ -939,6 +934,7 @@ inline int64_t v16_rt_pic_setattr_f64(PyObject* obj, v16::pyjit::AttrPicSite* si
             }
         }
     }
+#endif
     PyObject* nf = PyFloat_FromDouble(d);
     if (!nf) return 0;
     int rc = PyObject_SetAttr(obj, site->attr_name, nf);
@@ -956,6 +952,7 @@ inline int64_t v16_rt_pic_setattr_i64(PyObject* obj, v16::pyjit::AttrPicSite* si
 
 inline PyObject* v16_rt_pic_vcmethod(
     v16::pyjit::MethPicSite* site, PyObject* const* args, int64_t total_args, PyObject* kwnames) noexcept {
+#if !defined(Py_GIL_DISABLED)
     PyObject* self = args[0];
     PyTypeObject* tp = Py_TYPE(self);
     const uint32_t ver = tp->tp_version_tag;
@@ -979,37 +976,36 @@ inline PyObject* v16_rt_pic_vcmethod(
                         if (__builtin_expect(e.native_entry != nullptr, 1)) {
                             if (__builtin_expect(
                                     total_args == e.expected_nargs &&
-                                    e.unit_ptr && !e.unit_ptr->retired &&
-                                    e.type_epoch == v16::pyjit::current_type_watcher_epoch() &&
-                                    (!e.globals_ver || e.globals_ver->load(std::memory_order_relaxed) == e.globals_epoch) &&
-                                    (!e.builtins_ver || e.builtins_ver->load(std::memory_order_relaxed) == e.builtins_epoch), 1)) {
+                                    e.unit_ptr && e.unit_ptr->is_valid(), 1)) {
                                 int64_t bcode = 0;
                                 PyObject* res = e.native_entry(args, total_args, reinterpret_cast<void*>(e.fn), &bcode);
                                 if (__builtin_expect(res != nullptr, 1)) return res;
                                 if (bcode == 0) return nullptr;
                                 e.native_entry = nullptr;
+                                e.unit_ptr = nullptr;
+                                e.unit_hold.reset();
                                 e.expected_nargs = -2;
                             } else {
                                 e.native_entry = nullptr;
+                                e.unit_ptr = nullptr;
+                                e.unit_hold.reset();
                             }
                         } else if (e.expected_nargs != -2) {
                             int32_t st = 0;
                             v16::pyjit::JitNativeEntryFn ne = nullptr;
-                            const v16::pyjit::CompiledPyUnit* uptr = nullptr;
-                            uint64_t tep = 0, gep = 0, bep = 0;
-                            const std::atomic<uint64_t> *gv = nullptr, *bv = nullptr;
-                            if (v16::pyjit::query_direct_jit_callee(e.fn, int32_t(total_args), ne, uptr, st, tep, gv, gep, bv, bep)) {
+                            std::shared_ptr<v16::pyjit::CompiledPyUnit> uhold;
+                            if (v16::pyjit::query_direct_jit_callee(e.fn, int32_t(total_args), ne, uhold, st)) {
                                 e.native_entry = ne;
-                                e.unit_ptr = uptr;
+                                e.unit_ptr = uhold.get();
+                                e.unit_hold = std::move(uhold);
                                 e.expected_nargs = int32_t(total_args);
-                                e.type_epoch = tep;
-                                e.globals_ver = gv; e.globals_epoch = gep;
-                                e.builtins_ver = bv; e.builtins_epoch = bep;
                                 int64_t bcode = 0;
                                 PyObject* res = ne(args, total_args, reinterpret_cast<void*>(e.fn), &bcode);
                                 if (__builtin_expect(res != nullptr, 1)) return res;
                                 if (bcode == 0) return nullptr;
                                 e.native_entry = nullptr;
+                                e.unit_ptr = nullptr;
+                                e.unit_hold.reset();
                                 e.expected_nargs = -2;
                             } else if (st == -2) {
                                 e.expected_nargs = -2;
@@ -1023,6 +1019,7 @@ inline PyObject* v16_rt_pic_vcmethod(
             }
         }
     }
+#endif
     return PyObject_VectorcallMethod(site->meth_name, args, size_t(total_args) | PY_VECTORCALL_ARGUMENTS_OFFSET, kwnames);
 }
 
