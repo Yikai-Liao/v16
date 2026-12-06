@@ -208,15 +208,133 @@ struct ProfileDictSub {
     PyObject* interned_key = nullptr; // nullptr => whole-dict wildcard
 };
 
+// ZJIT `N=4` warmup micro-profile & bailout `PolySiteTable (k <= 4)` constants.
+inline constexpr uint32_t WARMUP_PROFILE_SAMPLES = 4u;
+inline constexpr uint32_t POLY_SITE_MAX_TYPES = 4u;
+inline constexpr uint32_t POLY_SITE_MAX_ENTRIES = 16u;
+inline constexpr uint32_t PROFILE_MAX_PARAMS = 16u;
+
+struct PolyTypeSet {
+    uintptr_t type_addrs[POLY_SITE_MAX_TYPES]{};
+    uint32_t type_vers[POLY_SITE_MAX_TYPES]{};
+    uint8_t count = 0;
+    uint8_t megamorphic = 0;
+    uint16_t pad_ = 0;
+
+    bool record(PyTypeObject* tp) noexcept {
+        if (!tp) return false;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(tp);
+        const uint32_t ver = tp->tp_version_tag;
+        for (uint8_t i = 0; i < count; ++i) {
+            if (type_addrs[i] == addr) {
+                type_vers[i] = ver;
+                return false;
+            }
+        }
+        if (count < POLY_SITE_MAX_TYPES) {
+            type_addrs[count] = addr;
+            type_vers[count] = ver;
+            ++count;
+            return true;
+        }
+        megamorphic = 1u;
+        return false;
+    }
+
+    [[nodiscard]] bool is_monomorphic() const noexcept { return count == 1u && megamorphic == 0u; }
+    [[nodiscard]] bool is_polymorphic() const noexcept { return count >= 2u || megamorphic != 0u; }
+    [[nodiscard]] bool is_megamorphic() const noexcept { return megamorphic != 0u; }
+};
+
+struct PolySiteEntry {
+    uint32_t bc_pc = 0;
+    uint8_t op = 0;
+    uint8_t pad_[3]{};
+    PolyTypeSet observed{};
+};
+
+struct PolySiteTable {
+    PolySiteEntry sites[POLY_SITE_MAX_ENTRIES]{};
+    uint8_t count = 0;
+    uint8_t overflowed = 0;
+    uint16_t pad_ = 0;
+
+    bool record_site(uint32_t bc_pc, uint8_t op, PyTypeObject* tp) noexcept {
+        if (!tp) return false;
+        for (uint8_t i = 0; i < count; ++i) {
+            if (sites[i].bc_pc == bc_pc) {
+                return sites[i].observed.record(tp);
+            }
+        }
+        if (count < POLY_SITE_MAX_ENTRIES) {
+            PolySiteEntry& s = sites[count++];
+            s.bc_pc = bc_pc;
+            s.op = op;
+            s.observed = PolyTypeSet{};
+            return s.observed.record(tp);
+        }
+        overflowed = 1u;
+        return false;
+    }
+
+    [[nodiscard]] const PolySiteEntry* find_site(uint32_t bc_pc) const noexcept {
+        for (uint8_t i = 0; i < count; ++i) {
+            if (sites[i].bc_pc == bc_pc) return &sites[i];
+        }
+        return nullptr;
+    }
+
+    void clear() noexcept {
+        count = 0u;
+        overflowed = 0u;
+    }
+};
+
+struct WarmupMicroProfile {
+    uint8_t samples_recorded = 0;
+    uint8_t observed_nargs = 0;
+    uint16_t pad_ = 0;
+    PolyTypeSet param_types[PROFILE_MAX_PARAMS]{};
+    PolySiteTable poly_sites{};
+
+    void record_call(
+        const PyObject* const* eff_args, Py_ssize_t eff_nargs, bool force = false) noexcept {
+        if (!eff_args || eff_nargs <= 0) return;
+        if (!force && samples_recorded >= WARMUP_PROFILE_SAMPLES) return;
+        const uint8_t n = static_cast<uint8_t>(
+            eff_nargs < static_cast<Py_ssize_t>(PROFILE_MAX_PARAMS)
+                ? eff_nargs
+                : static_cast<Py_ssize_t>(PROFILE_MAX_PARAMS));
+        if (n > observed_nargs) observed_nargs = n;
+        for (uint8_t i = 0; i < n; ++i) {
+            if (eff_args[i]) {
+                param_types[i].record(Py_TYPE(eff_args[i]));
+            }
+        }
+        if (samples_recorded < 255u) ++samples_recorded;
+    }
+
+    [[nodiscard]] uint64_t polymorphic_param_mask() const noexcept {
+        uint64_t mask = 0ULL;
+        for (uint8_t i = 0; i < observed_nargs && i < PROFILE_MAX_PARAMS; ++i) {
+            if (param_types[i].is_polymorphic()) mask |= (1ULL << i);
+        }
+        return mask;
+    }
+};
+
 // Code-level state (lifetime = `PyCodeObject*`, pooled in `SlabPool<CodeProfile, 64>`).
 struct CodeProfile {
     PyCodeObject* code = nullptr;
     bool can_jit = false;
     bool has_loop = false;
     bool is_stdlib = false;
-    bool distrust_hints = false;
-    uint8_t hint_strikes = 0;
     uint8_t watcher_recompiles = 0;
+    uint8_t poly_recompiles = 0;
+    uint8_t fallback_hint_strikes = 0;
+    uint8_t param_hint_strikes[PROFILE_MAX_PARAMS]{};
+    uint64_t trusted_hint_mask = ~0ULL;     // Luau per-param 64-bit trusted hint mask
+    WarmupMicroProfile micro_profile{};     // ZJIT N=4 micro-profile + PolySiteTable (k<=4)
     std::atomic<uint8_t> compiling_mask{0}; // bit 0 => slot 0, bit 1 => slot 1
     std::atomic<uint64_t> poisoned_mask{0}; // 64-bit assumption poison bitmask
     std::atomic<uint64_t> calls{0};

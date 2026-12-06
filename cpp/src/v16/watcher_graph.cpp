@@ -998,7 +998,10 @@ int WatcherGraphImpl::handle_func_event(
                             p->slots[idx].invalidated = false;
                         }
                         p->calls.store(0u, std::memory_order_relaxed);
-                        p->hint_strikes = 0u;
+                        p->trusted_hint_mask = ~0ULL;
+                        std::memset(p->param_hint_strikes, 0, sizeof(p->param_hint_strikes));
+                        p->fallback_hint_strikes = 0u;
+                        p->poly_recompiles = 0u;
                         p->watcher_recompiles = 0u;
                         apply_profile_funcs_locked(*p);
                     }

@@ -100,6 +100,64 @@ inline PyObject* intern_key_owned(PyObject* nm) noexcept {
     return key;
 }
 
+inline bool param_matches_hint(const PyObject* raw_arg, const v16::ParamHint& ph) noexcept {
+    if (ph.kind == v16::HintKind::None) return true;
+    if (!raw_arg) return false;
+    auto* arg = const_cast<PyObject*>(raw_arg);
+    switch (ph.kind) {
+        case v16::HintKind::None: return true;
+        case v16::HintKind::Int64: {
+            if (!PyLong_CheckExact(arg) || PyBool_Check(arg)) return false;
+            int ovf = 0;
+            const long long v = PyLong_AsLongLongAndOverflow(arg, &ovf);
+            if (ovf != 0 || (v == -1 && PyErr_Occurred())) {
+                PyErr_Clear();
+                return false;
+            }
+            return true;
+        }
+        case v16::HintKind::Float64:
+            return PyFloat_CheckExact(arg) || (PyLong_CheckExact(arg) && !PyBool_Check(arg));
+        case v16::HintKind::Bool: return PyBool_Check(arg);
+        case v16::HintKind::ListF64: {
+            if (!PyList_CheckExact(arg)) return false;
+            bool ok = true;
+            Py_BEGIN_CRITICAL_SECTION(arg);
+            const Py_ssize_t n = PyList_GET_SIZE(arg);
+            const Py_ssize_t lim = (n < 64) ? n : 64;
+            for (Py_ssize_t i = 0; i < lim; ++i) {
+                PyObject* el = PyList_GET_ITEM(arg, i);
+                if (!PyFloat_CheckExact(el)) {
+                    ok = false;
+                    break;
+                }
+            }
+            Py_END_CRITICAL_SECTION();
+            return ok;
+        }
+        case v16::HintKind::ListI64: {
+            if (!PyList_CheckExact(arg)) return false;
+            bool ok = true;
+            Py_BEGIN_CRITICAL_SECTION(arg);
+            const Py_ssize_t n = PyList_GET_SIZE(arg);
+            const Py_ssize_t lim = (n < 64) ? n : 64;
+            for (Py_ssize_t i = 0; i < lim; ++i) {
+                PyObject* el = PyList_GET_ITEM(arg, i);
+                if (!PyLong_CheckExact(el) || PyBool_Check(el)) {
+                    ok = false;
+                    break;
+                }
+            }
+            Py_END_CRITICAL_SECTION();
+            return ok;
+        }
+        case v16::HintKind::Buffer1DF64: return PyObject_CheckBuffer(arg) != 0;
+        case v16::HintKind::BytesBuf: return PyBytes_CheckExact(arg) || PyByteArray_CheckExact(arg);
+        case v16::HintKind::ExactClass: return ph.cls != nullptr && Py_TYPE(arg) == ph.cls;
+    }
+    return true;
+}
+
 } // namespace
 
 namespace detail {
@@ -133,6 +191,7 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
     bool allow_hints = true;
     bool explicit_jit = false;
     int slot_idx = 0;
+    CompileProfileView pview{};
     PyObject* globals = fn->func_globals;
     PyObject* builtins = fn->func_builtins;
 
@@ -148,7 +207,11 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
         slot_idx = explicit_jit ? 1 : 0;
         const bool policy_hints =
             (b.type_hints_override >= 0) ? (b.type_hints_override != 0) : config_.type_hints;
-        allow_hints = policy_hints && !p.distrust_hints;
+        pview.trusted_hint_mask = policy_hints ? p.trusted_hint_mask : 0ULL;
+        pview.param_poly_mask = p.micro_profile.polymorphic_param_mask();
+        pview.warmup_samples = p.micro_profile.samples_recorded;
+        pview.poly_site_count = p.micro_profile.poly_sites.count;
+        allow_hints = policy_hints && (p.trusted_hint_mask != 0ULL);
 
         UnitSlot& s = p.slots[slot_idx];
         if (s.unit && !s.invalidated && s.unit->self_native_fn != nullptr &&
@@ -197,7 +260,7 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
         CompileDepthGuard cg;
         unit = compile_python_function(
             fn, co, const_cast<PyObject* const*>(eff_args), eff_nargs, ep,
-            v16::substrate::host_arch(), true, allow_hints, !explicit_jit);
+            v16::substrate::host_arch(), true, allow_hints, !explicit_jit, &pview);
     }
 
     if (!unit || !unit->exec_handle.valid() || !unit->self_native_fn) {
@@ -474,6 +537,7 @@ PyObject* WatcherGraphImpl::handle_warmup(
     bool explicit_jit = false;
     bool distrust_hints = false;
     bool attempted = false;
+    bool need_profile_sample = false;
     uint64_t eff_warmup = 8u;
     uint64_t call_no = 0u;
 
@@ -505,8 +569,9 @@ PyObject* WatcherGraphImpl::handle_warmup(
                 is_stdlib = p.is_stdlib;
                 const bool policy_hints =
                     (b.type_hints_override >= 0) ? (b.type_hints_override != 0) : config_.type_hints;
-                distrust_hints = p.distrust_hints || !policy_hints;
+                distrust_hints = (p.trusted_hint_mask == 0ULL) || !policy_hints;
                 attempted = s.attempted;
+                need_profile_sample = (p.micro_profile.samples_recorded < WARMUP_PROFILE_SAMPLES);
                 eff_warmup = (b.warmup_override >= 0)
                                  ? static_cast<uint64_t>(b.warmup_override)
                                  : config_.warmup;
@@ -525,6 +590,13 @@ PyObject* WatcherGraphImpl::handle_warmup(
     const PyObject* const* eff_a =
         resolve_vectorcall_args(fn, co, args, PyVectorcall_NARGS(nargsf), kwnames, buf, eff_n);
     if (!eff_a) return orig_vc(callable, args, nargsf, kwnames);
+
+    if (need_profile_sample && eff_n > 0) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (auto it = code_profiles_.find(co); it != code_profiles_.end() && it->second) {
+            it->second->micro_profile.record_call(eff_a, eff_n, false);
+        }
+    }
 
     const bool cold_start_loop =
         has_loop && function_has_annotations(fn) && !distrust_hints && !is_stdlib;
@@ -672,13 +744,30 @@ PyObject* WatcherGraphImpl::handle_bailout_common(
     PyObject* orig_kwnames, const PyObject* const* eff_a, Py_ssize_t eff_n, CompiledPyUnit* unit,
     int64_t bcode) {
     const auto reason = static_cast<BailoutReason>(bcode & 0xFF);
-    const uint32_t bline = static_cast<uint32_t>((bcode >> 8) ? (bcode >> 8) : co->co_firstlineno);
+    const uint32_t raw_line = static_cast<uint32_t>((static_cast<uint64_t>(bcode) >> 8u) & 0xFFFFFFULL);
+    const uint32_t bline = raw_line ? raw_line : static_cast<uint32_t>(co->co_firstlineno);
+    const int32_t bail_param_idx =
+        static_cast<int32_t>((static_cast<uint64_t>(bcode) >> 32u) & 0xFFULL) - 1;
     const char* obs_tp =
         (eff_n > 0 && eff_a && eff_a[0]) ? Py_TYPE(eff_a[0])->tp_name : "scalar_ovf";
     v16::substrate::record_bailout_event(unit->code_id, unit->qualname, bline, reason, obs_tp);
     record_tls_bailout();
     const uint64_t nb = unit->hot.bailout_calls.fetch_add(1u, std::memory_order_relaxed) + 1u;
     PyErr_Clear();
+
+    // Compute exact per-parameter PEP 649 hint mismatches OUTSIDE `mu_` (may inspect Python objs).
+    uint64_t failed_hint_mask = 0ULL;
+    if (reason == BailoutReason::TypeGuardMismatch && unit->used_type_hints &&
+        unit->hinted_param_mask != 0ULL && eff_a && eff_n > 0) {
+        const size_t lim = std::min<size_t>(
+            static_cast<size_t>(eff_n), std::min<size_t>(unit->compiled_param_hints.size(), PROFILE_MAX_PARAMS));
+        for (size_t i = 0; i < lim; ++i) {
+            if (((unit->hinted_param_mask >> i) & 1ULL) == 0ULL) continue;
+            if (!param_matches_hint(eff_a[i], unit->compiled_param_hints[i])) {
+                failed_hint_mask |= (1ULL << i);
+            }
+        }
+    }
 
     vectorcallfunc orig_vc = nullptr;
     {
@@ -689,9 +778,51 @@ PyObject* WatcherGraphImpl::handle_bailout_common(
             if (CodeProfile* p = b.profile) {
                 const int slot_idx = b.explicit_jit ? 1 : 0;
                 UnitSlot& s = p->slots[slot_idx];
+
+                // Populate PolySiteTable & micro_profile on TypeGuardMismatch bailouts.
+                if (reason == BailoutReason::TypeGuardMismatch && eff_a && eff_n > 0) {
+                    const uint64_t prev_poly = p->micro_profile.polymorphic_param_mask();
+                    p->micro_profile.record_call(eff_a, eff_n, /*force=*/true);
+                    const uint64_t now_poly = p->micro_profile.polymorphic_param_mask();
+                    const uint64_t record_mask = (now_poly ^ prev_poly) | failed_hint_mask |
+                                                 ((bail_param_idx >= 0 && bail_param_idx < 16)
+                                                      ? (1ULL << static_cast<unsigned>(bail_param_idx))
+                                                      : 0ULL);
+                    const size_t nlim = std::min<size_t>(static_cast<size_t>(eff_n), PROFILE_MAX_PARAMS);
+                    for (size_t i = 0; i < nlim; ++i) {
+                        if (eff_a[i] && (((record_mask >> i) & 1ULL) != 0ULL || (i == 0 && record_mask == 0ULL))) {
+                            p->micro_profile.poly_sites.record_site(
+                                bline + static_cast<uint32_t>(i), static_cast<uint8_t>(i), Py_TYPE(eff_a[i]));
+                        }
+                    }
+                }
+
+                // Luau per-parameter `trusted_hint_mask`: clear ONLY bit `i` for failing param `i`!
+                bool trigger_hint_recompile = false;
                 if (reason == BailoutReason::TypeGuardMismatch && unit->used_type_hints &&
-                    !p->distrust_hints && ++p->hint_strikes > 3u) {
-                    p->distrust_hints = true;
+                    p->trusted_hint_mask != 0ULL) {
+                    const uint64_t active_fails = failed_hint_mask & p->trusted_hint_mask;
+                    if (active_fails != 0ULL) {
+                        for (size_t i = 0; i < PROFILE_MAX_PARAMS; ++i) {
+                            if (((active_fails >> i) & 1ULL) == 0ULL) continue;
+                            if (++p->param_hint_strikes[i] > 3u) {
+                                p->trusted_hint_mask &= ~(1ULL << i);
+                                trigger_hint_recompile = true;
+                            }
+                        }
+                    } else if (bail_param_idx >= 0 && bail_param_idx < static_cast<int32_t>(PROFILE_MAX_PARAMS) &&
+                               ((p->trusted_hint_mask >> static_cast<unsigned>(bail_param_idx)) & 1ULL) != 0ULL) {
+                        if (++p->param_hint_strikes[static_cast<size_t>(bail_param_idx)] > 3u) {
+                            p->trusted_hint_mask &= ~(1ULL << static_cast<unsigned>(bail_param_idx));
+                            trigger_hint_recompile = true;
+                        }
+                    } else if (++p->fallback_hint_strikes > 3u) {
+                        p->trusted_hint_mask = 0ULL;
+                        trigger_hint_recompile = true;
+                    }
+                }
+
+                if (trigger_hint_recompile) {
                     retire_slot_locked(*p, slot_idx);
                     s.invalidated = false;
                     s.attempted = false;
@@ -701,11 +832,25 @@ PyObject* WatcherGraphImpl::handle_bailout_common(
                     p->calls.store(eff_w, std::memory_order_relaxed);
                     apply_profile_funcs_locked(*p);
                 } else if (nb >= 16u && nb * 8u >= unit->total_native_calls()) {
-                    retire_slot_locked(*p, slot_idx);
-                    if (!p->slots[0].unit && !p->slots[1].unit) unsubscribe_profile_locked(*p);
-                    s.invalidated = false;
-                    s.attempted = true;
-                    apply_profile_funcs_locked(*p);
+                    if (reason == BailoutReason::TypeGuardMismatch &&
+                        p->micro_profile.polymorphic_param_mask() != 0ULL &&
+                        p->poly_recompiles < 1u) {
+                        ++p->poly_recompiles;
+                        retire_slot_locked(*p, slot_idx);
+                        s.invalidated = false;
+                        s.attempted = false;
+                        const uint64_t eff_w = (b.warmup_override >= 0)
+                                                   ? static_cast<uint64_t>(b.warmup_override)
+                                                   : config_.warmup;
+                        p->calls.store(eff_w, std::memory_order_relaxed);
+                        apply_profile_funcs_locked(*p);
+                    } else {
+                        retire_slot_locked(*p, slot_idx);
+                        if (!p->slots[0].unit && !p->slots[1].unit) unsubscribe_profile_locked(*p);
+                        s.invalidated = false;
+                        s.attempted = true;
+                        apply_profile_funcs_locked(*p);
+                    }
                 }
             }
         }
@@ -843,6 +988,10 @@ InspectSnapshot WatcherGraph::inspect_function(PyFunctionObject* fn) {
         snap.warmup_calls = prof->calls.load(std::memory_order_relaxed);
         snap.watched_dicts_count = prof->subscribed_dict_keys.size();
         snap.watched_types_count = prof->subscribed_types.size();
+        snap.trusted_hint_mask = prof->trusted_hint_mask;
+        snap.param_poly_mask = prof->micro_profile.polymorphic_param_mask();
+        snap.warmup_profile_samples = prof->micro_profile.samples_recorded;
+        snap.poly_site_count = prof->micro_profile.poly_sites.count;
         const int pref = explicit_jit ? 1 : 0;
         const detail::UnitSlot& s = prof->slots[pref].unit ? prof->slots[pref] : prof->slots[1 - pref];
         snap.invalidated = s.invalidated;

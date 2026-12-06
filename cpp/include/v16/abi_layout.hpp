@@ -51,6 +51,7 @@ inline constexpr int32_t PYVAR_SIZE_OFF = static_cast<int32_t>(offsetof(PyVarObj
 
 #if defined(Py_GIL_DISABLED)
 inline constexpr int32_t PYOBJECT_TID_OFF = static_cast<int32_t>(offsetof(PyObject, ob_tid));
+inline constexpr int32_t PYOBJECT_MUTEX_OFF = static_cast<int32_t>(offsetof(PyObject, ob_mutex));
 inline constexpr int32_t PYOBJECT_REF_LOCAL_OFF = static_cast<int32_t>(offsetof(PyObject, ob_ref_local));
 inline constexpr int32_t PYOBJECT_REF_SHARED_OFF = static_cast<int32_t>(offsetof(PyObject, ob_ref_shared));
 inline constexpr int32_t MANAGED_DICT_OFF = -8;
@@ -59,6 +60,7 @@ inline constexpr int32_t PREHEADER_BYTES = 16;
 
 static_assert(PYOBJECT_SIZE == 32, "CPython 3.15t PyObject must be 32 bytes");
 static_assert(PYOBJECT_TID_OFF == 0, "CPython 3.15t ob_tid offset drift");
+static_assert(PYOBJECT_MUTEX_OFF == 10, "CPython 3.15t ob_mutex offset drift");
 static_assert(PYOBJECT_REF_LOCAL_OFF == 12, "CPython 3.15t ob_ref_local offset drift");
 static_assert(PYOBJECT_REF_SHARED_OFF == 16, "CPython 3.15t ob_ref_shared offset drift");
 static_assert(PYOBJECT_TYPE_OFF == 24, "CPython 3.15t ob_type offset drift");
@@ -148,7 +150,7 @@ static_assert(FUNC_VERSION_UNSET == FUNC_VERSION_UNSET_VAL, "FUNC_VERSION_UNSET 
 #endif
 
 // ----------------------------------------------------------------------------
-// V16 48 B SWAR Object Bridge Constants (identical across GIL 3.15 & 3.15t!)
+// V16 48 B SWAR_UNIFIED_RC Object Bridge Constants (identical across GIL 3.15 & 3.15t!)
 // ----------------------------------------------------------------------------
 enum class SwarTag : uint8_t {
     Empty = 0,
@@ -157,14 +159,16 @@ enum class SwarTag : uint8_t {
     PyObj = 3,
 };
 
+inline constexpr uint8_t SWAR_FLAG_NONE = 0u;
+inline constexpr uint8_t SWAR_FLAG_INLINE_ACTIVE = 1u << 0; // 1 = raw_slots active; 0 = materialized
+inline constexpr uint8_t SWAR_FLAG_DCT8_MANUAL = 1u << 1;   // 1 = allocated via swar_raw_alloc
+
 struct alignas(8) SwarHeader {
-    uint8_t dv_cap = 0;      // +0 (matches PyDictValues::capacity)
-    uint8_t dv_size = 0;     // +1 (matches PyDictValues::size)
-    uint8_t dv_embedded = 0; // +2 (0x56 magic for SWAR; matches PyDictValues::embedded)
-    uint8_t dv_valid = 0;    // +3 (0 so CPython inline-values fast paths bail to tp_getattro)
-    uint16_t shape_id = 0;   // +4
-    uint8_t swar_flags = 0;  // +6
-    uint8_t num_slots = 0;   // +7
+    uint8_t num_slots = 0;   // +0 (1..30; reuses PyDictValues::capacity while dv_valid == 0)
+    uint8_t swar_flags = 0;  // +1 (SwarFlags bitmask; reuses PyDictValues::size while dv_valid == 0)
+    uint8_t dv_embedded = 0; // +2 (0x56 magic for SWAR; reuses PyDictValues::embedded)
+    uint8_t dv_valid = 0;    // +3 (always 0 so CPython inline-values fast paths bail to tp_getattro)
+    uint32_t fast_gate = 0;  // +4..+7 (0 on stock/subclass/materialized; shape_id when active)
 };
 
 inline constexpr uint8_t SWAR_EMBEDDED_MAGIC = 0x56u;
@@ -172,13 +176,33 @@ inline constexpr int32_t SWAR_PREFIX_BYTES = PREHEADER_BYTES + PYOBJECT_SIZE;
 inline constexpr int32_t SWAR_HEADER_OFFSET = 48;
 inline constexpr int32_t SWAR_SLOT_TAGS_OFFSET = 56;
 inline constexpr int32_t SWAR_RAW_SLOTS_OFFSET = 64;
-inline constexpr uint32_t SWAR_MAX_SLOTS = 32;
+inline constexpr uint32_t SWAR_MAX_SLOTS = 30u; // Matches CPython 3.15 SHARED_KEYS_MAX_SIZE
+inline constexpr uint64_t SWAR_EVEN_BIT_MASK = 0x5555555555555555ULL;
+
+/** 3-instruction SWAR bitmask identifying slots with `SwarTag::PyObj` (`0b11`) at even bit `2*i`. */
+[[nodiscard]] inline constexpr uint64_t swar_pyobj_even_bits(uint64_t slot_tags) noexcept {
+    return slot_tags & (slot_tags >> 1u) & SWAR_EVEN_BIT_MASK;
+}
+
+[[nodiscard]] inline constexpr SwarTag swar_get_tag(uint64_t slot_tags, uint32_t slot_idx) noexcept {
+    return static_cast<SwarTag>((slot_tags >> (2u * slot_idx)) & 0b11ULL);
+}
+
+[[nodiscard]] inline constexpr uint64_t swar_set_tag(
+    uint64_t slot_tags, uint32_t slot_idx, SwarTag tag) noexcept {
+    const uint32_t shift = 2u * slot_idx;
+    return (slot_tags & ~(0b11ULL << shift)) | (static_cast<uint64_t>(tag) << shift);
+}
 
 static_assert(SWAR_PREFIX_BYTES == 48, "PreHeader + PyObject must be 48 bytes across GIL 3.15 and 3.15t");
 static_assert(sizeof(SwarHeader) == 8, "SwarHeader must be exactly 8 bytes");
+static_assert(offsetof(SwarHeader, num_slots) == PYDICTV_CAPACITY_OFF, "SwarHeader::num_slots must align with PyDictValues::capacity");
+static_assert(offsetof(SwarHeader, swar_flags) == PYDICTV_SIZE_OFF, "SwarHeader::swar_flags must align with PyDictValues::size");
 static_assert(offsetof(SwarHeader, dv_embedded) == PYDICTV_EMBEDDED_OFF, "SwarHeader::dv_embedded must align with PyDictValues::embedded");
 static_assert(offsetof(SwarHeader, dv_valid) == PYDICTV_VALID_OFF, "SwarHeader::dv_valid must align with PyDictValues::valid");
+static_assert(offsetof(SwarHeader, fast_gate) == 4, "SwarHeader::fast_gate must sit in bytes +4..+7");
 static_assert(SWAR_HEADER_OFFSET + static_cast<int32_t>(sizeof(SwarHeader)) == SWAR_SLOT_TAGS_OFFSET);
 static_assert(SWAR_SLOT_TAGS_OFFSET + static_cast<int32_t>(sizeof(uint64_t)) == SWAR_RAW_SLOTS_OFFSET);
+static_assert(SWAR_MAX_SLOTS * 2u <= 64u, "2-bit tags for SWAR_MAX_SLOTS must fit in uint64_t");
 
 } // namespace v16::abi
