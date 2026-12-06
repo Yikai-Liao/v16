@@ -87,7 +87,7 @@ struct CompiledPyUnit {
 };
 
 std::vector<ParamHint> extract_param_hints(PyFunctionObject* fn, PyCodeObject* co) noexcept;
-bool can_jit_bytecode(PyCodeObject* co, bool& out_has_loop) noexcept;
+bool can_jit_bytecode(PyCodeObject* co, bool& out_has_loop, bool explicit_jit = false) noexcept;
 bool verify_cpython_ic_contract(std::string& out_detail) noexcept;
 
 std::shared_ptr<CompiledPyUnit> compile_python_function(

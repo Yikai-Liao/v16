@@ -314,6 +314,54 @@ inline int64_t fulmen_rt_store_pyslot(PyObject** slot, PyObject* val) noexcept {
     Py_XDECREF(old);
     return 0;
 }
+inline int64_t fulmen_rt_move_pyslot(PyObject** slot, PyObject* owned_val) noexcept {
+    PyObject* old = *slot;
+    *slot = owned_val;
+    Py_XDECREF(old);
+    return 0;
+}
+inline int64_t fulmen_rt_unpack_seq(PyObject* seq, PyObject** out, int64_t expected_n) noexcept {
+    if (PyTuple_CheckExact(seq) || PyList_CheckExact(seq)) {
+        const Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+        if (n != expected_n) {
+            PyErr_Format(PyExc_ValueError,
+                         n < expected_n ? "not enough values to unpack (expected %lld, got %zd)"
+                                        : "too many values to unpack (expected %lld)",
+                         (long long)expected_n, n);
+            return 0;
+        }
+        PyObject** items = PySequence_Fast_ITEMS(seq);
+        for (int64_t i = 0; i < expected_n; ++i) out[i] = Py_NewRef(items[i]);
+        return 1;
+    }
+    PyObject* it = PyObject_GetIter(seq);
+    if (!it) return 0;
+    for (int64_t i = 0; i < expected_n; ++i) {
+        PyObject* item = PyIter_Next(it);
+        if (!item) {
+            if (!PyErr_Occurred())
+                PyErr_Format(PyExc_ValueError, "not enough values to unpack (expected %lld, got %lld)",
+                             (long long)expected_n, (long long)i);
+            for (int64_t k = 0; k < i; ++k) Py_DECREF(out[k]);
+            Py_DECREF(it);
+            return 0;
+        }
+        out[i] = item;
+    }
+    PyObject* extra = PyIter_Next(it);
+    Py_DECREF(it);
+    if (extra) {
+        Py_DECREF(extra);
+        for (int64_t k = 0; k < expected_n; ++k) Py_DECREF(out[k]);
+        PyErr_Format(PyExc_ValueError, "too many values to unpack (expected %lld)", (long long)expected_n);
+        return 0;
+    }
+    if (PyErr_Occurred()) {
+        for (int64_t k = 0; k < expected_n; ++k) Py_DECREF(out[k]);
+        return 0;
+    }
+    return 1;
+}
 inline int64_t fulmen_rt_clear_pyslots(PyObject** slots, int64_t n) noexcept {
     for (int64_t i = 0; i < n; ++i) { Py_XDECREF(slots[i]); slots[i] = nullptr; }
     return 0;

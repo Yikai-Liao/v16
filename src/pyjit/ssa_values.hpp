@@ -108,6 +108,8 @@ struct VirtualObjState {
     SroaClassSchema schema;
     std::array<BVal, 8> fields{};
     std::array<bool, 8> init{};
+    bool escaped = false;
+    uint16_t mat_vreg = kInvalidVReg;
 };
 
 inline double libm_eval1(LibmId id, double x) noexcept {

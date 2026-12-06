@@ -199,7 +199,7 @@ inline std::vector<bool> prescan_float_accumulators(PyCodeObject* co) {
     for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(co->co_consts); ++i) if (PyFloat_CheckExact(PyTuple_GET_ITEM(co->co_consts, i))) uses_flt = true;
     rt::for_each_bytecode(co, [&](const rt::DecodedBc& ins) {
         const uint8_t b = ins.base_op; const int a = ins.arg;
-        if ((b == BINARY_OP && (a == 11 || a == 24)) || b == CALL) uses_flt = true;
+        if (b == BINARY_OP && (a == 11 || a == 24)) uses_flt = true;
         if (b == LOAD_FAST_CHECK && a < nloc) int_only[size_t(a)] = true;
         if (b == BINARY_OP && (a == 1 || a == 2 || a == 3 || a == 6 || a == 7 || a == 9 || a == 12 ||
                                a == 14 || a == 15 || a == 16 || a == 19 || a == 20 || a == 22 || a == 25 || a == 26)) {

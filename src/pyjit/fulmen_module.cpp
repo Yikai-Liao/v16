@@ -27,7 +27,7 @@ using fulmen::substrate::TargetArch;
 
 struct JitCodeExtra {
     uint64_t calls = 0;
-    uint8_t hint_strikes = 0;
+    uint8_t hint_strikes = 0, watcher_recompiles = 0;
     bool compile_attempted = false, has_loop = false, distrust_hints = false;
     uint32_t orig_func_version = 0;
     vectorcallfunc orig_vectorcall = nullptr;
@@ -93,7 +93,7 @@ JitCodeExtra* get_extra(PyCodeObject* co) {
     return static_cast<JitCodeExtra*>(raw);
 }
 
-bool can_jit(PyCodeObject* co, bool& has_loop) noexcept {
+bool can_jit(PyCodeObject* co, bool& has_loop, bool explicit_jit = false) noexcept {
     has_loop = false;
     if (!co || co->co_argcount > 8 || co->co_kwonlyargcount != 0 || co->co_ncellvars > 0) return false;
     if (co->co_flags & (CO_VARARGS | CO_VARKEYWORDS | CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR)) return false;
@@ -105,7 +105,7 @@ bool can_jit(PyCodeObject* co, bool& has_loop) noexcept {
         const char* cnm = PyUnicode_AsUTF8(co->co_name);
         if (cnm && std::strcmp(cnm, "__annotate__") == 0) return false;
     }
-    return fulmen::pyjit::can_jit_bytecode(co, has_loop);
+    return fulmen::pyjit::can_jit_bytecode(co, has_loop, explicit_jit);
 }
 
 inline bool fn_has_annotations(PyFunctionObject* fn) noexcept {
@@ -140,15 +140,15 @@ std::shared_ptr<std::atomic<uint64_t>> watch_dict(PyObject* d) {
 extern "C" PyObject* jit_trampoline(PyObject*, PyObject* const*, size_t, PyObject*);
 extern "C" PyObject* warmup_trampoline(PyObject*, PyObject* const*, size_t, PyObject*);
 
-void instrument_fn(PyFunctionObject* fn) {
+void instrument_fn(PyFunctionObject* fn, bool explicit_jit = false) {
     if (!fn || !fn->func_code || !PyCode_Check(fn->func_code)) return;
-    if (fn->func_module && PyUnicode_Check(fn->func_module)) {
+    if (!explicit_jit && fn->func_module && PyUnicode_Check(fn->func_module)) {
         const char* mn = PyUnicode_AsUTF8(fn->func_module);
         if (mn && (std::strcmp(mn, "fulmen") == 0 || std::strncmp(mn, "fulmen.", 7) == 0)) return;
     }
     auto* co = reinterpret_cast<PyCodeObject*>(fn->func_code);
     bool has_loop = false;
-    if (!can_jit(co, has_loop)) return;
+    if (!can_jit(co, has_loop, explicit_jit)) return;
     JitCodeExtra* ex = get_extra(co);
     if (!ex) return;
     ex->has_loop = has_loop;
@@ -275,6 +275,11 @@ extern "C" PyObject* jit_trampoline(PyObject* callable, PyObject* const* args, s
         (ex->builtins_ver && ex->builtins_ver->load(std::memory_order_relaxed) != ex->builtins_epoch), 0)) {
         fulmen::substrate::record_bailout_event(u->code_id, u->qualname, uint32_t(co->co_firstlineno), BailoutReason::WatcherInvalidated, "globals_or_type_mutated");
         ++g_bailouts; u->bailout_calls.fetch_add(1, std::memory_order_relaxed);
+        if (++ex->watcher_recompiles > 2) {
+            ex->unit.reset();
+            restore_vectorcall(fn, ex);
+            return ex->orig_vectorcall(callable, args, nargsf, kwnames);
+        }
         PyFunction_SetVectorcall(fn, &warmup_trampoline); fn->func_version = 0;
         ex->unit.reset(); ex->compile_attempted = false; ex->calls = g_warmup;
         return warmup_trampoline(callable, args, nargsf, kwnames);
@@ -310,8 +315,8 @@ extern "C" PyObject* jit_trampoline(PyObject* callable, PyObject* const* args, s
         ++g_bailouts;
         uint64_t nb = u->bailout_calls.fetch_add(1, std::memory_order_relaxed) + 1;
         PyErr_Clear();
-        // 3-Strike Type-Hint Distrust: if optimistic hint guard fails >3 times, recompile from empirical IC!
-        if (reason == BailoutReason::TypeGuardMismatch && u->used_type_hints && !ex->distrust_hints && ++ex->hint_strikes > 3) {
+        // 3-Strike Speculative Guard Distrust: if optimistic type-hint OR empirical base-class guard fails >3 times, recompile polymorphically!
+        if (reason == BailoutReason::TypeGuardMismatch && !ex->distrust_hints && ++ex->hint_strikes > 3) {
             ex->distrust_hints = true;
             ex->unit.reset(); ex->compile_attempted = false; ex->calls = g_warmup;
             PyFunction_SetVectorcall(fn, &warmup_trampoline); fn->func_version = 0;
@@ -448,7 +453,7 @@ PyObject* py_is_enabled(PyObject*, PyObject*) { return PyBool_FromLong(g_enabled
 PyObject* py_instrument_one(PyObject*, PyObject* fn_obj) {
     if (!PyFunction_Check(fn_obj)) { PyErr_SetString(PyExc_TypeError, "jit() expects a Python function"); return nullptr; }
     g_enabled = true;
-    instrument_fn(reinterpret_cast<PyFunctionObject*>(fn_obj));
+    instrument_fn(reinterpret_cast<PyFunctionObject*>(fn_obj), true);
     return Py_NewRef(fn_obj);
 }
 

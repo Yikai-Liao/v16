@@ -22,6 +22,7 @@ struct LocalHome {
 
 struct BytecodeCfg {
     uint64_t all_defs = 0;
+    uint64_t multi_defs = 0;
     std::unordered_map<Py_ssize_t, uint64_t> live_in;
     std::unordered_set<Py_ssize_t> join_pcs;
     std::unordered_set<Py_ssize_t> loop_headers;
@@ -84,6 +85,7 @@ inline BytecodeCfg analyze_bytecode_cfg(PyCodeObject* co) {
             nd.succ[0] = npc;
         }
         for (Py_ssize_t s : nd.succ) if (s >= 0) ++pred_cnt[s];
+        cfg.multi_defs |= (cfg.all_defs & nd.def_m);
         cfg.all_defs |= nd.def_m;
         pc2idx[pc] = nodes.size();
         nodes.push_back(nd);
@@ -106,82 +108,220 @@ inline BytecodeCfg analyze_bytecode_cfg(PyCodeObject* co) {
     return cfg;
 }
 
-inline HomeKind infer_home_kind_for_local(PyCodeObject* co, int slot, const std::vector<bool>& flt_acc,
-                                          const std::vector<LocalHome>& param_homes) {
-    bool si = false, sf = false, sb = false, so = false;
-    uint8_t p1 = 0, p2 = 0, p3 = 0;
-    int a1 = 0, a2 = 0, a3 = 0;
+inline std::vector<HomeKind> infer_all_home_kinds(PyFunctionObject* fn, PyCodeObject* co,
+                                                  const std::vector<bool>& flt_acc,
+                                                  const std::vector<LocalHome>& param_homes) {
+    const int nloc = co->co_nlocalsplus;
+    std::vector<HomeKind> hk(static_cast<size_t>(nloc), HomeKind::None);
+    std::vector<bool> force_ps(static_cast<size_t>(nloc), false);
+    for (size_t i = 0; i < param_homes.size() && i < size_t(nloc); ++i) hk[i] = param_homes[i].kind;
 
+    std::vector<rt::DecodedBc> dec;
     rt::for_each_bytecode(co, [&](const rt::DecodedBc& ins) {
         const uint8_t b = ins.base_op;
         const int a = ins.arg;
-        if ((b == LOAD_FAST_CHECK || b == LOAD_FAST_AND_CLEAR) && a == slot) so = true;
-        auto classify_prev = [&]() {
-            if (p1 == FOR_ITER) {
-                if (p2 == GET_ITER && p3 == CALL) { si = true; return; }
-                if (p2 == GET_ITER && (p3 == LOAD_FAST || p3 == LOAD_FAST_BORROW) && a3 < int(param_homes.size())) {
-                    if (param_homes[size_t(a3)].elem_vt == ValType::Float64) { sf = true; return; }
-                    if (param_homes[size_t(a3)].elem_vt == ValType::Int64)   { si = true; return; }
-                }
-                so = true; return;
-            }
-            if (p1 == LOAD_SMALL_INT) { si = true; return; }
-            if (p1 == LOAD_CONST && a1 < PyTuple_GET_SIZE(co->co_consts)) {
-                PyObject* c = PyTuple_GET_ITEM(co->co_consts, a1);
-                if (PyBool_Check(c)) sb = true;
-                else if (PyFloat_CheckExact(c)) sf = true;
-                else if (PyLong_CheckExact(c)) si = true;
-                else so = true;
-                return;
-            }
-            if ((p1 == COMPARE_OP && (a1 & 16)) || p1 == IS_OP || p1 == CONTAINS_OP || p1 == UNARY_NOT || p1 == TO_BOOL) {
-                sb = true; return;
-            }
-            if (p1 == LOAD_FAST || p1 == LOAD_FAST_BORROW) {
-                if (a1 < int(param_homes.size())) {
-                    HomeKind hk = param_homes[size_t(a1)].kind;
-                    if (hk == HomeKind::Int64) si = true;
-                    else if (hk == HomeKind::Float64) sf = true;
-                    else if (hk == HomeKind::Bool) sb = true;
-                    else so = true;
-                    return;
-                }
-            }
-            if (p1 == BINARY_OP) {
-                int bop = (a1 >= 13 && a1 <= 25) ? (a1 - 13) : a1;
-                if (bop == 11) { sf = true; return; }
-                if (bop == 1 || bop == 2 || bop == 3 || bop == 6 || bop == 7 || bop == 9 || bop == 12) { si = true; return; }
-                if (bop == 0 || bop == 5 || bop == 10) {
-                    bool any_f = sf;
-                    for (const auto& ph : param_homes) if (ph.kind == HomeKind::Float64) any_f = true;
-                    if (!any_f) {
-                        for (Py_ssize_t k = 0; k < PyTuple_GET_SIZE(co->co_consts); ++k)
-                            if (PyFloat_CheckExact(PyTuple_GET_ITEM(co->co_consts, k))) any_f = true;
-                    }
-                    if (!any_f && !so) si = true;
-                    else if (any_f && !si && !so) sf = true;
-                    else so = true;
-                    return;
-                }
-            }
-            so = true;
-        };
-
-        if (b == STORE_FAST && a == slot) classify_prev();
-        else if (b == STORE_FAST_LOAD_FAST && ((a >> 4) & 0xF) == slot) classify_prev();
-        else if (b == STORE_FAST_STORE_FAST && (((a >> 4) & 0xF) == slot || (a & 0xF) == slot)) so = true;
-        else if (b == LOAD_FAST_AND_CLEAR && a == slot) so = true;
-
-        p3 = p2; a3 = a2; p2 = p1; a2 = a1; p1 = b; a1 = a;
+        if ((b == LOAD_FAST_CHECK || b == LOAD_FAST_AND_CLEAR) && a >= 0 && a < nloc) force_ps[size_t(a)] = true;
+        if (b == STORE_FAST_STORE_FAST) {
+            int s0 = (a >> 4) & 0xF, s1 = a & 0xF;
+            if (s0 < nloc) force_ps[size_t(s0)] = true;
+            if (s1 < nloc) force_ps[size_t(s1)] = true;
+        }
+        dec.push_back(ins);
         return true;
     });
 
-    if (so) return HomeKind::PySlot;
-    if (slot < int(flt_acc.size()) && flt_acc[size_t(slot)]) return HomeKind::Float64;
-    if (sf && !sb) return HomeKind::Float64;
-    if (si && !sf && !sb) return HomeKind::Int64;
-    if (sb && !si && !sf) return HomeKind::Bool;
-    return HomeKind::PySlot;
+    for (int k = int(param_homes.size()); k < nloc; ++k)
+        if (!force_ps[size_t(k)] && k < int(flt_acc.size()) && flt_acc[size_t(k)]) hk[size_t(k)] = HomeKind::Float64;
+
+    auto join_hk = [](HomeKind x, HomeKind y) -> HomeKind {
+        if (x == HomeKind::BorrowedObj) x = HomeKind::PySlot;
+        if (y == HomeKind::BorrowedObj) y = HomeKind::PySlot;
+        if (x == HomeKind::None) return y;
+        if (y == HomeKind::None || x == y) return x;
+        if ((x == HomeKind::Float64 && y == HomeKind::Int64) || (x == HomeKind::Int64 && y == HomeKind::Float64))
+            return HomeKind::Float64;
+        return HomeKind::PySlot;
+    };
+
+    enum class Tag : uint8_t { Int = 0, Flt, Bool, Obj, RangeFn, RangeSeq, FltListSeq, IntListSeq, LibmFn, NullPad };
+    auto hk_to_tag = [](HomeKind k) -> Tag {
+        if (k == HomeKind::Int64) return Tag::Int;
+        if (k == HomeKind::Float64) return Tag::Flt;
+        if (k == HomeKind::Bool) return Tag::Bool;
+        return Tag::Obj;
+    };
+    auto tag_to_hk = [](Tag t) -> HomeKind {
+        if (t == Tag::Int) return HomeKind::Int64;
+        if (t == Tag::Flt) return HomeKind::Float64;
+        if (t == Tag::Bool) return HomeKind::Bool;
+        return HomeKind::PySlot;
+    };
+
+    for (int pass = 0; pass < 3; ++pass) {
+        std::vector<Tag> st;
+        std::vector<Tag> loop_iter_tags;
+        auto pop_t = [&]() -> Tag {
+            if (st.empty()) return Tag::Obj;
+            Tag t = st.back(); st.pop_back(); return t;
+        };
+        auto read_t = [&](int s) -> Tag {
+            if (s < 0 || s >= nloc || force_ps[size_t(s)]) return Tag::Obj;
+            if (s < int(param_homes.size())) {
+                if (param_homes[size_t(s)].elem_vt == ValType::Float64) return Tag::FltListSeq;
+                if (param_homes[size_t(s)].elem_vt == ValType::Int64)   return Tag::IntListSeq;
+            }
+            HomeKind k = hk[size_t(s)];
+            if (k == HomeKind::None) return (pass == 0) ? Tag::Int : Tag::Obj;
+            return hk_to_tag(k);
+        };
+        bool prev_small_shift = false;
+        for (const auto& ins : dec) {
+            const uint8_t b = ins.base_op;
+            const int a = ins.arg;
+            bool cur_small_shift = false;
+            switch (b) {
+                case RESUME: case NOP: case NOT_TAKEN: case COPY_FREE_VARS: break;
+                case PUSH_NULL: st.push_back(Tag::NullPad); break;
+                case POP_TOP: (void)pop_t(); break;
+                case END_FOR: (void)pop_t(); break;
+                case POP_ITER: (void)pop_t(); (void)pop_t(); if (!loop_iter_tags.empty()) loop_iter_tags.pop_back(); break;
+                case COPY: st.push_back((a > 0 && int(st.size()) >= a) ? st[st.size() - size_t(a)] : Tag::Obj); break;
+                case SWAP: if (a >= 2 && int(st.size()) >= a) std::swap(st.back(), st[st.size() - size_t(a)]); break;
+                case LOAD_SMALL_INT:
+                    st.push_back(Tag::Int);
+                    cur_small_shift = (a >= 0 && a <= 30);
+                    break;
+                case LOAD_CONST: {
+                    PyObject* c = (a < PyTuple_GET_SIZE(co->co_consts)) ? PyTuple_GET_ITEM(co->co_consts, a) : nullptr;
+                    if (c && PyBool_Check(c)) st.push_back(Tag::Bool);
+                    else if (c && PyFloat_CheckExact(c)) st.push_back(Tag::Flt);
+                    else if (c && PyLong_CheckExact(c)) {
+                        int ov = 0; long long iv = PyLong_AsLongLongAndOverflow(c, &ov);
+                        st.push_back(ov ? Tag::Obj : Tag::Int);
+                        cur_small_shift = (!ov && iv >= 0 && iv <= 30);
+                    } else st.push_back(Tag::Obj);
+                    break;
+                }
+                case LOAD_FAST: case LOAD_FAST_BORROW: case LOAD_FAST_CHECK:
+                    st.push_back(read_t(a)); break;
+                case LOAD_FAST_LOAD_FAST: case LOAD_FAST_BORROW_LOAD_FAST_BORROW:
+                    st.push_back(read_t((a >> 4) & 0xF)); st.push_back(read_t(a & 0xF)); break;
+                case STORE_FAST: {
+                    Tag vt = pop_t();
+                    if (a >= int(param_homes.size()) && a < nloc)
+                        hk[size_t(a)] = force_ps[size_t(a)] ? HomeKind::PySlot : join_hk(hk[size_t(a)], tag_to_hk(vt));
+                    break;
+                }
+                case STORE_FAST_LOAD_FAST: {
+                    Tag vt = pop_t();
+                    int s = (a >> 4) & 0xF;
+                    if (s >= int(param_homes.size()) && s < nloc)
+                        hk[size_t(s)] = force_ps[size_t(s)] ? HomeKind::PySlot : join_hk(hk[size_t(s)], tag_to_hk(vt));
+                    st.push_back(read_t(a & 0xF));
+                    break;
+                }
+                case LOAD_GLOBAL: {
+                    Tag gt = Tag::Obj;
+                    if ((a >> 1) < PyTuple_GET_SIZE(co->co_names)) {
+                        PyObject* nm = PyTuple_GET_ITEM(co->co_names, a >> 1);
+                        if (PyUnicode_CompareWithASCIIString(nm, "range") == 0) gt = Tag::RangeFn;
+                        else if (PyUnicode_CompareWithASCIIString(nm, "float") == 0) gt = Tag::LibmFn;
+                        else if (fn && fn->func_globals) {
+                            PyObject* g = PyDict_GetItemWithError(fn->func_globals, nm); PyErr_Clear();
+                            int ar = 0;
+                            if (g && identify_libm(g, ar) != LibmId::None) gt = Tag::LibmFn;
+                        }
+                    }
+                    st.push_back(gt);
+                    if (a & 1) st.push_back(Tag::NullPad);
+                    break;
+                }
+                case LOAD_ATTR: {
+                    Tag ot = pop_t();
+                    Tag rt = Tag::Obj;
+                    if ((a >> 1) < PyTuple_GET_SIZE(co->co_names)) {
+                        const char* an = PyUnicode_AsUTF8(PyTuple_GET_ITEM(co->co_names, a >> 1));
+                        if (an && (!std::strcmp(an, "sin") || !std::strcmp(an, "cos") || !std::strcmp(an, "sqrt") ||
+                                   !std::strcmp(an, "exp") || !std::strcmp(an, "log") || !std::strcmp(an, "fabs") ||
+                                   !std::strcmp(an, "tan") || !std::strcmp(an, "hypot") || !std::strcmp(an, "atan2") ||
+                                   !std::strcmp(an, "pow")))
+                            rt = Tag::LibmFn;
+                    }
+                    (void)ot;
+                    st.push_back(rt);
+                    if (a & 1) st.push_back(Tag::NullPad);
+                    break;
+                }
+                case CALL: case CALL_KW: {
+                    if (b == CALL_KW) (void)pop_t();
+                    bool all_int = true, all_num = true;
+                    Tag a0 = Tag::Obj;
+                    for (int i = 0; i < a; ++i) {
+                        Tag at = pop_t();
+                        if (i == a - 1) a0 = at;
+                        all_int &= (at == Tag::Int || at == Tag::Bool);
+                        all_num &= (at == Tag::Int || at == Tag::Flt || at == Tag::Bool);
+                    }
+                    (void)pop_t(); // self/null
+                    Tag ft = pop_t();
+                    if (b == CALL && ft == Tag::RangeFn && a >= 1 && a <= 3 && all_int) st.push_back(Tag::RangeSeq);
+                    else if (b == CALL && ft == Tag::LibmFn && all_num) st.push_back(Tag::Flt);
+                    else { (void)a0; st.push_back(Tag::Obj); }
+                    break;
+                }
+                case GET_ITER: {
+                    Tag sq = pop_t();
+                    Tag elem = (sq == Tag::RangeSeq || sq == Tag::IntListSeq) ? Tag::Int
+                             : (sq == Tag::FltListSeq) ? Tag::Flt : Tag::Obj;
+                    loop_iter_tags.push_back(elem);
+                    st.push_back(elem); st.push_back(Tag::NullPad);
+                    break;
+                }
+                case FOR_ITER:
+                    st.push_back(loop_iter_tags.empty() ? Tag::Obj : loop_iter_tags.back());
+                    break;
+                case BINARY_OP: {
+                    Tag rt = pop_t(), lt = pop_t();
+                    int bop = (a >= 13 && a <= 25) ? (a - 13) : a;
+                    if (a == 26) {
+                        st.push_back(lt == Tag::FltListSeq ? Tag::Flt : (lt == Tag::IntListSeq ? Tag::Int : Tag::Obj));
+                    } else if ((lt == Tag::Int || lt == Tag::Bool) && (rt == Tag::Int || rt == Tag::Bool)) {
+                        if (bop == 11) st.push_back(Tag::Flt);
+                        else if (bop == 3) st.push_back(prev_small_shift ? Tag::Int : Tag::Obj);
+                        else if (bop == 0 || bop == 1 || bop == 2 || bop == 5 || bop == 6 || bop == 7 || bop == 9 || bop == 10 || bop == 12)
+                            st.push_back((lt == Tag::Bool && rt == Tag::Bool && (bop == 1 || bop == 7 || bop == 12)) ? Tag::Bool : Tag::Int);
+                        else st.push_back(Tag::Obj);
+                    } else if ((lt == Tag::Flt || lt == Tag::Int || lt == Tag::Bool) &&
+                               (rt == Tag::Flt || rt == Tag::Int || rt == Tag::Bool) &&
+                               (bop == 0 || bop == 2 || bop == 5 || bop == 8 || bop == 10 || bop == 11)) {
+                        st.push_back(Tag::Flt);
+                    } else {
+                        st.push_back(Tag::Obj);
+                    }
+                    break;
+                }
+                case COMPARE_OP: (void)pop_t(); (void)pop_t(); st.push_back((a & 16) ? Tag::Bool : Tag::Obj); break;
+                case IS_OP: case CONTAINS_OP: (void)pop_t(); (void)pop_t(); st.push_back(Tag::Bool); break;
+                case UNARY_NOT: case TO_BOOL: (void)pop_t(); st.push_back(Tag::Bool); break;
+                case UNARY_NEGATIVE: { Tag x = pop_t(); st.push_back((x == Tag::Int || x == Tag::Flt) ? x : Tag::Obj); break; }
+                case UNARY_INVERT: { Tag x = pop_t(); st.push_back((x == Tag::Int || x == Tag::Bool) ? Tag::Int : Tag::Obj); break; }
+                case POP_JUMP_IF_FALSE: case POP_JUMP_IF_TRUE: case POP_JUMP_IF_NONE: case POP_JUMP_IF_NOT_NONE:
+                    (void)pop_t(); break;
+                default:
+                    st.clear();
+                    break;
+            }
+            prev_small_shift = cur_small_shift;
+        }
+        if (pass == 0) {
+            // Reset uninitialized `None` locals before pass 1 confirms fixed point without optimistic self-seed
+            for (int k = int(param_homes.size()); k < nloc; ++k)
+                if (force_ps[size_t(k)]) hk[size_t(k)] = HomeKind::PySlot;
+        }
+    }
+    for (int k = int(param_homes.size()); k < nloc; ++k)
+        if (hk[size_t(k)] == HomeKind::None || force_ps[size_t(k)]) hk[size_t(k)] = HomeKind::PySlot;
+    return hk;
 }
 
 } // namespace fulmen::pyjit::detail

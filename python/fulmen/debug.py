@@ -62,33 +62,55 @@ def snapshot(fn: Any, sample_args: tuple[Any, ...] | list[Any] = ()) -> dict[str
     }
 
 
-def _run_probe(cmd: list[str], env_patch: dict[str, str], timeout_sec: float) -> subprocess.CompletedProcess[str]:
+def _run_probe(cmd: list[str], env_patch: dict[str, str], timeout_sec: float, hook_dir: str = "") -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     py_dir = os.path.dirname(os.path.dirname(os.path.abspath(fulmen.__file__)))
     cur_pp = env.get("PYTHONPATH", "")
-    if py_dir not in cur_pp.split(os.pathsep):
-        env["PYTHONPATH"] = f"{py_dir}{os.pathsep}{cur_pp}" if cur_pp else py_dir
+    parts = ([hook_dir] if hook_dir else []) + [py_dir] + ([cur_pp] if cur_pp else [])
+    env["PYTHONPATH"] = os.pathsep.join(parts)
     env.update(env_patch)
-    return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout_sec)
-
-
-def bisect_command(cmd: list[str], *, warmup: int = 2, timeout_sec: float = 60.0) -> dict[str, Any]:
-    """Isolate the first compiled function causing crash or stdout mismatch in O(log N) runs."""
-    base = _run_probe(cmd, {"FULMEN": "0", "FULMEN_MAX_COMPILES": "0"}, timeout_sec)
-    with tempfile.NamedTemporaryFile(mode="w+", suffix=".jsonl", delete=False) as tf:
-        trace_path = tf.name
     try:
+        return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout_sec)
+    except subprocess.TimeoutExpired as exc:
+        out_s = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err_s = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        return subprocess.CompletedProcess(cmd, -9, out_s, err_s + "\nTIMEOUT")
+
+
+def bisect_command(cmd: list[str], *, warmup: int = 2, timeout_sec: float = 60.0, auto_site_hook: bool = False) -> dict[str, Any]:
+    """Isolate the first compiled function causing crash, timeout, or stdout mismatch in O(log N) runs."""
+    with tempfile.TemporaryDirectory(prefix="fulmen_bisect_") as tmpdir:
+        hook_dir = ""
+        if auto_site_hook:
+            hook_dir = os.path.join(tmpdir, "site_hook")
+            os.makedirs(hook_dir, exist_ok=True)
+            with open(os.path.join(hook_dir, "sitecustomize.py"), "w", encoding="utf-8") as hf:
+                hf.write(
+                    "import os\n"
+                    "w = os.environ.get('FULMEN', '0')\n"
+                    "if w not in ('', '0', 'false', 'False'):\n"
+                    "    import fulmen\n"
+                    "    fulmen.enable_crash_diagnostics()\n"
+                    "    fulmen.enable(warmup=int(w) if w.isdigit() else 8)\n"
+                )
+        trace_path = os.path.join(tmpdir, "compiles.jsonl")
+        base = _run_probe(cmd, {"FULMEN": "0", "FULMEN_MAX_COMPILES": "0"}, timeout_sec, hook_dir)
         full = _run_probe(
             cmd,
             {"FULMEN": str(warmup), "FULMEN_DEBUG": "1", "FULMEN_TRACE_COMPILES": trace_path},
             timeout_sec,
+            hook_dir,
         )
         units: list[dict[str, Any]] = []
         if os.path.exists(trace_path):
             with open(trace_path, encoding="utf-8") as fp:
                 units = [json.loads(ln) for ln in fp if ln.strip()]
 
+        rc_mismatch = full.returncode != base.returncode
+
         def matches_base(cp: subprocess.CompletedProcess[str]) -> bool:
+            if rc_mismatch:
+                return cp.returncode == base.returncode
             return cp.returncode == base.returncode and cp.stdout == base.stdout
 
         if matches_base(full):
@@ -109,6 +131,7 @@ def bisect_command(cmd: list[str], *, warmup: int = 2, timeout_sec: float = 60.0
                 cmd,
                 {"FULMEN": str(warmup), "FULMEN_DEBUG": "1", "FULMEN_MAX_COMPILES": str(mid)},
                 timeout_sec,
+                hook_dir,
             )
             if matches_base(probe):
                 lo = mid + 1
@@ -127,9 +150,6 @@ def bisect_command(cmd: list[str], *, warmup: int = 2, timeout_sec: float = 60.0
             "failure_rc": fail_run.returncode,
             "stderr_tail": fail_run.stderr[-2000:],
         }
-    finally:
-        if os.path.exists(trace_path):
-            os.remove(trace_path)
 
 
 def _resolve_target(spec: str) -> Any:

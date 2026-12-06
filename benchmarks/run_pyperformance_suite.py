@@ -35,6 +35,7 @@ def main() -> int:
     ap.add_argument("--timeout", type=float, default=90.0)
     ap.add_argument("--start", type=int, default=0)
     ap.add_argument("--end", type=int, default=0)
+    ap.add_argument("--smoke", action="store_true", help="Fast single-value worker correctness check across all suites")
     ap.add_argument("--json-out", default="")
     ns = ap.parse_args()
 
@@ -80,13 +81,14 @@ def main() -> int:
         jit_failures: list[dict] = []
 
         t_start = time.monotonic()
+        mode_args = ["--worker", "--debug-single-value"] if ns.smoke else ["--fast"]
         for idx, (name, script) in enumerate(all_bms, 1):
             b_out = os.path.join(tmpdir, f"base_{name}.json")
             j_out = os.path.join(tmpdir, f"jit_{name}.json")
 
             try:
                 b_cp = subprocess.run(
-                    [sys.executable, script, "--fast", *inherit_args, "-o", b_out],
+                    [sys.executable, script, *mode_args, *inherit_args, "-o", b_out],
                     env=base_env,
                     capture_output=True,
                     text=True,
@@ -106,7 +108,7 @@ def main() -> int:
 
             try:
                 j_cp = subprocess.run(
-                    [sys.executable, script, "--fast", *inherit_args, "-o", j_out],
+                    [sys.executable, script, *mode_args, *inherit_args, "-o", j_out],
                     env=jit_env,
                     capture_output=True,
                     text=True,
