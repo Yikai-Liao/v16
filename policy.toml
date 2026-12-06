@@ -6,14 +6,17 @@ spdx = "MIT"
 include = [
   "CMakeLists.txt",
   "policy.toml",
-  "bench/worker.py",
+  "bench/python/worker.py",
+  "bench/cpp/bench_ref.cpp",
   "bench/catalog.toml",
   "bench/plans/*.toml",
+  "tools/extract_hwy_stencils.py",
   ".github/workflows/*.yml",
 ]
 
 [symlinks]
 "CLAUDE.md" = "AGENTS.md"
+"cpp/CLAUDE.md" = "AGENTS.md"
 
 [pins]
 bun_package_manager = true
@@ -21,23 +24,44 @@ uv_lock = true
 
 [code]
 core = [
-  "include/**/*.hpp",
-  "src/**/*.cpp",
-  "src/**/*.hpp",
-  "python/v16/**/*.py",
+  "cpp/include/substrate/**/*.hpp",
+  "cpp/src/substrate/**/*.cpp",
+  "cpp/src/substrate/**/*.hpp",
+  "cpp/include/pyjit/**/*.hpp",
+  "cpp/src/pyjit/**/*.cpp",
+  "cpp/src/pyjit/**/*.hpp",
+]
+exclude = [
+  "cpp/include/substrate/hwy_stencils_gen.hpp",
 ]
 
 [code.subsystems]
-substrate = ["include/substrate/**/*.hpp", "src/substrate/**/*"]
-pyjit = ["include/pyjit/**/*.hpp", "src/pyjit/**/*"]
-python_api = ["python/v16/**/*.py"]
+substrate = ["cpp/include/substrate/**/*.hpp", "cpp/src/substrate/**/*"]
+pyjit = ["cpp/include/pyjit/**/*.hpp", "cpp/src/pyjit/**/*"]
+
+[code.languages.cpp]
+core = [
+  "cpp/include/substrate/**/*.hpp",
+  "cpp/src/substrate/**/*.cpp",
+  "cpp/src/substrate/**/*.hpp",
+  "cpp/include/pyjit/**/*.hpp",
+  "cpp/src/pyjit/**/*.cpp",
+  "cpp/src/pyjit/**/*.hpp",
+]
+exclude = [
+  "cpp/include/substrate/hwy_stencils_gen.hpp",
+]
+
+[code.languages.cpp.subsystems]
+substrate = ["cpp/include/substrate/**/*.hpp", "cpp/src/substrate/**/*"]
+pyjit = ["cpp/include/pyjit/**/*.hpp", "cpp/src/pyjit/**/*"]
 
 [[boundaries]]
 name = "substrate-zero-python"
 files = [
-  "include/substrate/**/*.hpp",
-  "src/substrate/**/*.cpp",
-  "src/substrate/**/*.hpp",
+  "cpp/include/substrate/**/*.hpp",
+  "cpp/src/substrate/**/*.cpp",
+  "cpp/src/substrate/**/*.hpp",
 ]
 forbid_imports = ["^Python\\.h$", "^cpython/", "^pyjit/"]
 reason = "v16_substrate is a language-neutral 64-bit native IR, Highway SIMD, DCT8 arena, and unipar runtime layer; it must never include CPython headers or pyjit internals."
@@ -47,21 +71,32 @@ name = "portable-uv-and-nanobind"
 files = [
   "CMakeLists.txt",
   "python/**/*.py",
-  "bench/worker.py",
-  "benchmarks/*.py",
+  "bench/python/worker.py",
+  "bench/cpp/**/*.cpp",
+  "tools/**/*.py",
   "tests/**/*.py",
 ]
 forbid_patterns = ["/opt/homebrew", "/Users/", "/home/", "ctypes\\.CDLL"]
 reason = "All Python environments and native benchmark extensions must be managed portably via uv, scikit-build-core, and nanobind without machine-local paths or raw ctypes.CDLL dlopen hacks."
 
+[[boundaries]]
+name = "no-std-unordered-containers"
+files = [
+  "cpp/include/**/*.hpp",
+  "cpp/src/**/*.cpp",
+  "cpp/src/**/*.hpp",
+]
+forbid_imports = ["^unordered_map$", "^unordered_set$"]
+reason = "Use ankerl::unordered_dense::map/set (or segmented_map when pointer stability is required) instead of slow node-based std::unordered_map/std::unordered_set."
+
 [[max_loc]]
 name = "substrate-module-budget"
-files = ["include/substrate/**/*.hpp", "src/substrate/**/*"]
+files = ["cpp/include/substrate/**/*.hpp", "cpp/src/substrate/**/*"]
 max_lines = 650
 reason = "Keep every substrate IR, register allocator, and ISA emitter module compact and auditable."
 
 [[max_loc]]
 name = "pyjit-compiler-budget"
-files = ["src/pyjit/flat_ssa.cpp"]
+files = ["cpp/src/pyjit/flat_ssa.cpp"]
 max_lines = 5000
 reason = "Prevent unbounded special-case sprawl in flat_ssa.cpp; generalize passes or extract clean helpers."

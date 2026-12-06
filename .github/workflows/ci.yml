@@ -48,7 +48,7 @@ jobs:
           ./build/test_substrate
           uv run python tests/test_v16.py
           uv run python tests/test_wheel_compat.py
-          uv run python bench/worker.py
+          uv run python bench/python/worker.py
 
   pr-benchmarks:
     if: github.event_name == 'pull_request'

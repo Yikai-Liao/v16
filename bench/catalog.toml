@@ -7,11 +7,11 @@ title = "V16 Python 3.15+ JIT"
 repo = "Yikai-Liao/v16"
 primary = "v16"
 language = "python"
-library_paths = ["include", "src", "python/v16"]
+library_paths = ["cpp", "python"]
 
 [build]
 type = "python"
-worker_relpath = "bench/worker.py"
+worker_relpath = "bench/python/worker.py"
 
 [[axes]]
 id = "workload"
@@ -39,33 +39,40 @@ language = "cpp"
 id = "awfy_oop"
 label = "AWFY Polymorphic OOP & PIC"
 reference = "cpython"
-unit = "ops"
-primary_display = "throughput"
+unit = "calls"
+primary_display = "latency"
 
 [[operations]]
 id = "numeric_loops"
 label = "CLBG & PolyBench Numeric Stencils"
 reference = "cpython"
-unit = "ops"
-primary_display = "throughput"
+unit = "calls"
+primary_display = "latency"
 
 [[operations]]
 id = "control_alloc"
 label = "CLBG & AWFY Recursion / Allocation / CFG"
 reference = "cpython"
-unit = "ops"
+unit = "calls"
+primary_display = "latency"
+
+[[operations]]
+id = "simd_buffers"
+label = "PEP 3118 SIMD Buffer Bandwidth"
+reference = "cpython"
+unit = "bytes"
 primary_display = "throughput"
 
 [[operations]]
 id = "data_runtime"
-label = "PEP 3118 SIMD, AWFY JSON & Keyed Sort"
+label = "AWFY Pure-Python JSON & Keyed Sort"
 reference = "cpython"
-unit = "ops"
-primary_display = "throughput"
+unit = "calls"
+primary_display = "latency"
 
 [[operations]]
 id = "jit_lifecycle"
 label = "Cold Compile + Warmup Tax Gate"
 reference = "cpython"
-unit = "ops"
-primary_display = "throughput"
+unit = "calls"
+primary_display = "latency"

@@ -11,10 +11,25 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
-add_compile_options(-Wall -Wextra -Wpedantic -Werror=switch -O3)
+option(V16_WARNINGS_AS_ERRORS "Treat compiler warnings as errors on V16 targets" OFF)
+
+function(v16_apply_warnings target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4 /utf-8 /permissive-)
+        if(V16_WARNINGS_AS_ERRORS)
+            target_compile_options(${target} PRIVATE /WX)
+        endif()
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Werror=switch)
+        if(V16_WARNINGS_AS_ERRORS)
+            target_compile_options(${target} PRIVATE -Werror)
+        endif()
+    endif()
+endfunction()
+
 find_package(Threads REQUIRED)
 
-# Portable Google Highway discovery (CMake package -> PkgConfig -> system prefix -> FetchContent)
+# Mandatory Google Highway discovery (CMake package -> PkgConfig -> system prefix -> FetchContent)
 find_package(hwy CONFIG QUIET)
 if(TARGET hwy::hwy)
     get_target_property(HWY_INCLUDE_DIR hwy::hwy INTERFACE_INCLUDE_DIRECTORIES)
@@ -45,6 +60,30 @@ if(NOT HWY_INCLUDE_DIR)
     FetchContent_Populate(highway)
     set(HWY_INCLUDE_DIR "${highway_SOURCE_DIR}")
 endif()
+if(NOT HWY_INCLUDE_DIR OR NOT EXISTS "${HWY_INCLUDE_DIR}/hwy/highway.h")
+    message(FATAL_ERROR "v16 unconditionally requires Google Highway (hwy/highway.h not found)")
+endif()
+
+# Portable ankerl::unordered_dense discovery (CMake package -> system prefix -> FetchContent)
+find_package(unordered_dense CONFIG QUIET)
+if(NOT TARGET unordered_dense::unordered_dense)
+    find_path(UNORDERED_DENSE_INCLUDE_DIR NAMES ankerl/unordered_dense.h)
+    if(UNORDERED_DENSE_INCLUDE_DIR)
+        add_library(unordered_dense::unordered_dense INTERFACE IMPORTED)
+        set_target_properties(unordered_dense::unordered_dense PROPERTIES
+            INTERFACE_INCLUDE_DIRECTORIES "${UNORDERED_DENSE_INCLUDE_DIR}"
+        )
+    else()
+        include(FetchContent)
+        FetchContent_Declare(
+            unordered_dense
+            GIT_REPOSITORY https://github.com/martinus/unordered_dense.git
+            GIT_TAG        v4.5.0
+            GIT_SHALLOW    TRUE
+        )
+        FetchContent_MakeAvailable(unordered_dense)
+    endif()
+endif()
 
 set(V16_SIBLING_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
 if(DEFINED ENV{FOUNDRY_REPO_ROOT} AND EXISTS "$ENV{FOUNDRY_REPO_ROOT}")
@@ -52,8 +91,11 @@ if(DEFINED ENV{FOUNDRY_REPO_ROOT} AND EXISTS "$ENV{FOUNDRY_REPO_ROOT}")
 endif()
 
 find_path(DCT8_INCLUDE_DIR NAMES dct8/lexical_arena.hpp
-    HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../dct8/include"
+    HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../dct8/cpp/include"
+          "${CMAKE_CURRENT_SOURCE_DIR}/../dct8/include"
+          "${V16_SIBLING_ROOT}/dct8/cpp/include"
           "${V16_SIBLING_ROOT}/dct8/include"
+          "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dct8/cpp/include"
           "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dct8/include")
 if(NOT DCT8_INCLUDE_DIR)
     include(FetchContent)
@@ -64,7 +106,11 @@ if(NOT DCT8_INCLUDE_DIR)
         GIT_SHALLOW    TRUE
     )
     FetchContent_Populate(dct8_ext)
-    set(DCT8_INCLUDE_DIR "${dct8_ext_SOURCE_DIR}/include")
+    if(EXISTS "${dct8_ext_SOURCE_DIR}/cpp/include/dct8/lexical_arena.hpp")
+        set(DCT8_INCLUDE_DIR "${dct8_ext_SOURCE_DIR}/cpp/include")
+    else()
+        set(DCT8_INCLUDE_DIR "${dct8_ext_SOURCE_DIR}/include")
+    endif()
 endif()
 
 set(UNIPAR_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../unipar")
@@ -91,15 +137,17 @@ if(EXISTS "${UNIPAR_DIR}/CMakeLists.txt" AND NOT TARGET unipar::unipar)
 endif()
 
 add_library(v16_substrate STATIC
-    src/substrate/arch_traits.cpp
-    src/substrate/diag_ledger.cpp
-    src/substrate/executable_pool.cpp
-    src/substrate/tile_kernels.cpp
-    src/substrate/hwy_splice.cpp
-    src/substrate/emit_arm64.cpp
-    src/substrate/emit_x86_64.cpp
+    cpp/src/substrate/arch_traits.cpp
+    cpp/src/substrate/diag_ledger.cpp
+    cpp/src/substrate/executable_pool.cpp
+    cpp/src/substrate/tile_kernels.cpp
+    cpp/src/substrate/hwy_splice.cpp
+    cpp/src/substrate/emit_arm64.cpp
+    cpp/src/substrate/emit_x86_64.cpp
 )
-target_include_directories(v16_substrate PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+target_compile_features(v16_substrate PUBLIC cxx_std_20)
+v16_apply_warnings(v16_substrate)
+target_include_directories(v16_substrate PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/cpp/include>)
 target_include_directories(v16_substrate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(v16_substrate SYSTEM PRIVATE ${HWY_INCLUDE_DIR})
 if(DCT8_INCLUDE_DIR)
@@ -118,8 +166,9 @@ if(APPLE)
 endif()
 
 enable_testing()
-add_executable(test_substrate tests/test_substrate.cpp)
+add_executable(test_substrate cpp/tests/test_substrate.cpp)
 target_link_libraries(test_substrate PRIVATE v16_substrate)
+v16_apply_warnings(test_substrate)
 target_compile_options(test_substrate PRIVATE -UNDEBUG)
 add_test(NAME substrate_unit_tests COMMAND test_substrate)
 
@@ -138,17 +187,22 @@ if(V16_BUILD_PYEXT)
     find_package(nanobind CONFIG REQUIRED)
 
     Python_add_library(_v16 MODULE WITH_SOABI
-        src/pyjit/flat_ssa.cpp
-        src/pyjit/v16_module.cpp
+        cpp/src/pyjit/flat_ssa.cpp
+        cpp/src/pyjit/v16_module.cpp
     )
-    target_include_directories(_v16 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    v16_apply_warnings(_v16)
+    target_include_directories(_v16 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cpp/include)
     target_include_directories(_v16 SYSTEM PRIVATE ${HWY_INCLUDE_DIR})
-    target_link_libraries(_v16 PRIVATE v16_substrate)
+    target_link_libraries(_v16 PRIVATE v16_substrate unordered_dense::unordered_dense)
 
-    Python_add_library(cwheel_probe MODULE WITH_SOABI tests/cwheel_probe.c)
+    Python_add_library(cwheel_probe MODULE WITH_SOABI cpp/tests/cwheel_probe.c)
+    v16_apply_warnings(cwheel_probe)
 
-    nanobind_add_module(_bench_ref NB_STATIC benchmarks/cpp_baseline.cpp)
-    target_compile_options(_bench_ref PRIVATE -O3)
+    nanobind_add_module(_bench_ref NB_STATIC bench/cpp/bench_ref.cpp)
+    v16_apply_warnings(_bench_ref)
+    if(NOT MSVC)
+        target_compile_options(_bench_ref PRIVATE -O3)
+    endif()
 
     if(SKBUILD)
         install(TARGETS _v16 _bench_ref LIBRARY DESTINATION v16)
