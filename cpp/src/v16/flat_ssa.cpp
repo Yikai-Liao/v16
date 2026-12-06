@@ -3,7 +3,7 @@
 
 #include "vec_loop_pass.hpp"
 
-namespace v16::pyjit {
+namespace v16 {
 namespace detail {
 
 struct MixedSsaCompiler {
@@ -4837,4 +4837,4 @@ bool verify_cpython_ic_contract(std::string& out_detail) noexcept {
     return rt::verify_cpython_ic_contract(out_detail);
 }
 
-} // namespace v16::pyjit
+} // namespace v16

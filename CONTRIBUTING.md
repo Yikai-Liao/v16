@@ -12,7 +12,7 @@ A refactor reduces the concepts, states, and coordinated edits needed to maintai
 
 ### Engine changes
 
-Read [shared semantics](conformance/semantics.md), the [engine reference](docs/design/engine.md), and [`cpp/AGENTS.md`](cpp/AGENTS.md) before changing `cpp/src/substrate/` or `cpp/src/pyjit/`.
+Read [shared semantics](conformance/semantics.md), the [engine reference](docs/design/engine.md), and [`cpp/AGENTS.md`](cpp/AGENTS.md) before changing `cpp/src/substrate/` or `cpp/src/v16/`.
 
 1. Identify the affected pass, IR contract, or runtime invariant in the reference, source, and tests. Reproduce a bug or bailout before changing codegen.
 2. Make the smallest general change. Preserve `v16_substrate` zero-`<Python.h>` isolation, dual-ISA (`arm64` + `x86_64`) parity, zero `nop` instructions, exact `sys.getrefcount` preservation, and safe deoptimization under dynamic mutation.

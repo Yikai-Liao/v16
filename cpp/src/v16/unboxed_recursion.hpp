@@ -10,7 +10,7 @@
 
 #include "tiled_loops.hpp"
 
-namespace v16::pyjit::detail {
+namespace v16::detail {
 
 inline bool try_compile_unboxed_recursion(
     CompileArena& arena,
@@ -363,4 +363,4 @@ inline bool try_compile_unboxed_recursion(
     return true;
 }
 
-} // namespace v16::pyjit::detail
+} // namespace v16::detail

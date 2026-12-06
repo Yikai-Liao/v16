@@ -12,12 +12,12 @@
 
 #include <Python.h>
 
-#include "pyjit/abi_layout.hpp"
-#include "pyjit/direct_dispatch.hpp"
-#include "pyjit/runtime_stats.hpp"
 #include "substrate/diag_ledger.hpp"
+#include "v16/abi_layout.hpp"
+#include "v16/direct_dispatch.hpp"
+#include "v16/runtime_stats.hpp"
 
-namespace v16::pyjit {
+namespace v16 {
 
 const char* allocator_mode_name(AllocatorMode mode) noexcept {
     switch (mode) {
@@ -736,4 +736,4 @@ void WatcherGraph::try_reclaim_retired() noexcept {
     { std::lock_guard<std::mutex> lk(impl_->mu_); impl_->collect_reclaimable_locked(to_drop); }
 }
 
-} // namespace v16::pyjit
+} // namespace v16

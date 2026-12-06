@@ -243,21 +243,29 @@ if(V16_BUILD_PYEXT)
     endif()
     find_package(nanobind CONFIG REQUIRED)
 
-    set(_V16_PYJIT_SOURCES
-        cpp/src/pyjit/flat_ssa.cpp
-        cpp/src/pyjit/v16_module.cpp
+    set(_V16_SRC_DIR "cpp/src/v16")
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_V16_SRC_DIR}/flat_ssa.cpp")
+        file(GLOB _v16_baseline_flat LIST_DIRECTORIES false RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "cpp/src/*/flat_ssa.cpp")
+        if(_v16_baseline_flat)
+            list(GET _v16_baseline_flat 0 _v16_baseline_flat_first)
+            get_filename_component(_V16_SRC_DIR "${_v16_baseline_flat_first}" DIRECTORY)
+        endif()
+    endif()
+    set(_V16_SOURCES
+        ${_V16_SRC_DIR}/flat_ssa.cpp
+        ${_V16_SRC_DIR}/v16_module.cpp
     )
-    foreach(_pyjit_tu
-        cpp/src/pyjit/runtime_stats.cpp
-        cpp/src/pyjit/direct_dispatch.cpp
-        cpp/src/pyjit/watcher_graph.cpp
-        cpp/src/pyjit/jit_dispatch.cpp
+    foreach(_v16_tu
+        ${_V16_SRC_DIR}/runtime_stats.cpp
+        ${_V16_SRC_DIR}/direct_dispatch.cpp
+        ${_V16_SRC_DIR}/watcher_graph.cpp
+        ${_V16_SRC_DIR}/jit_dispatch.cpp
     )
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_pyjit_tu}")
-            list(APPEND _V16_PYJIT_SOURCES "${_pyjit_tu}")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_v16_tu}")
+            list(APPEND _V16_SOURCES "${_v16_tu}")
         endif()
     endforeach()
-    Python_add_library(_v16 MODULE WITH_SOABI ${_V16_PYJIT_SOURCES})
+    Python_add_library(_v16 MODULE WITH_SOABI ${_V16_SOURCES})
     v16_apply_warnings(_v16)
     target_include_directories(_v16 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cpp/include)
     target_include_directories(_v16 SYSTEM PRIVATE ${HWY_INCLUDE_DIR})

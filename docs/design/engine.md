@@ -6,8 +6,8 @@ V16 is organized into two C++20 layers with a strict one-way dependency boundary
 python/v16/          Public API, v16.verify(), CLI, v16.debug bisector
       │
       ▼
-cpp/src/pyjit/       CPython 3.15+ extension (_v16): PEP 523/659/649,
-cpp/include/pyjit/   FlatSSA, 4-way PICs, watchers, vectorcall binding
+cpp/src/v16/         CPython 3.15+ extension (_v16): PEP 523/659/649,
+cpp/include/v16/     FlatSSA, 4-way PICs, watchers, vectorcall binding
       │
       ▼  (strict zero-<Python.h> boundary enforced by policy.toml)
 cpp/src/substrate/   v16_substrate static library: Unified64 IR, RegAlloc,
@@ -28,9 +28,9 @@ cpp/include/substrate/ ARM64/x86_64 emitters, W^X ExecutablePool, Highway,
   - Position-independent Highway vector stencils generated offline by [`tools/extract_hwy_stencils.py`](../../tools/extract_hwy_stencils.py) (NEON 2x2 `f64` on ARM64, AVX2 4-lane `f64` on x86_64) and spliced by `hwy_splice.cpp` so fused vector loops keep intermediate lanes pinned in hardware SIMD registers without runtime LLVM overhead.
 - **Bedrock runtime hooks (`arch_traits.cpp`, `bedrock_hooks.hpp`, `diag_ledger.cpp`)**: Integrates [`dct8::lexical_arena`](https://github.com/Yikai-Liao/dct8) (4 GiB virtual cage with 1-ALU `in_cage(ptr)` check and 1-store LIFO rewind), [`unipar`](https://github.com/Yikai-Liao/unipar) work-stealing tasks, and the diagnostic/bailout flight recorder (`diag_ledger`).
 
-## Layer 2: `_v16` (`pyjit` CPython 3.15+ compiler)
+## Layer 2: `_v16` (CPython 3.15+ compiler)
 
-`_v16` (`cpp/include/pyjit/`, `cpp/src/pyjit/`) bridges CPython 3.15+ bytecode and object semantics onto `v16_substrate`.
+`_v16` (`cpp/include/v16/`, `cpp/src/v16/`) bridges CPython 3.15+ bytecode and object semantics onto `v16_substrate`.
 
 - **Warmup and promotion (`v16_module.cpp`)**: Hooks CPython's PEP 523 frame evaluation during warmup to observe call frequency and PEP 659 adaptive inline caches. Once compiled and confirmed profitable (`is_profitable_native_unit`), binds `PyFunction_SetVectorcall` directly to `CompiledPyUnit::exec_handle` so steady-state calls skip `_PyInterpreterFrame` allocation.
 - **Bytecode analysis and `FlatSSA` (`analysis.hpp`, `ssa_values.hpp`, `flat_ssa.hpp`, `flat_ssa.cpp`, `mixed_compiler.hpp`)**: Decodes CPython 3.15 bytecode through `rt::for_each_bytecode`, combines PEP 649/749 type-hint priors (`extract_param_hints`) with observed runtime types, builds compact 16-byte `FlatSsaInst` streams, performs scalar/unboxed lowering, and emits `Unified64` IR.
@@ -42,4 +42,4 @@ cpp/include/substrate/ ARM64/x86_64 emitters, W^X ExecutablePool, Highway,
 
 ## Handwritten Core Engine SLOC
 
-Foundry tracks handwritten Core Engine Production SLOC (`bun run --silent tools code HEAD --text`) over `cpp/include/substrate/**/*.hpp`, `cpp/src/substrate/**/*.{cpp,hpp}`, `cpp/include/pyjit/**/*.hpp`, and `cpp/src/pyjit/**/*.{cpp,hpp}`, excluding the generated stencil byte table (`cpp/include/substrate/hwy_stencils_gen.hpp`) and the thin Python wrapper (`python/v16/`). The authoritative scope is defined in [`policy.toml`](../../policy.toml).
+Foundry tracks handwritten Core Engine Production SLOC (`bun run --silent tools code HEAD --text`) over `cpp/include/substrate/**/*.hpp`, `cpp/src/substrate/**/*.{cpp,hpp}`, `cpp/include/v16/**/*.hpp`, and `cpp/src/v16/**/*.{cpp,hpp}`, excluding the generated stencil byte table (`cpp/include/substrate/hwy_stencils_gen.hpp`) and the thin Python wrapper (`python/v16/`). The authoritative scope is defined in [`policy.toml`](../../policy.toml).

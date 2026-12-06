@@ -85,7 +85,7 @@ Run paired revision comparisons (`bun run --silent tools compare commit HEAD`) o
 V16 separates its C++20 implementation into two layers with a mechanically enforced dependency boundary (`policy.toml`):
 
 1. **`v16_substrate` (`cpp/include/substrate/`, `cpp/src/substrate/`)** — Zero-`<Python.h>` static library owning `Unified64` IR, backward-loop-aware register allocation, symmetric `arm64`/`x86_64` emitters, W^X `ExecutablePool`, mandatory Google Highway micro-kernels and spliced register stencils, `dct8::lexical_arena`, and `unipar` hooks.
-2. **`_v16` (`cpp/include/pyjit/`, `cpp/src/pyjit/`) + `python/v16/`** — CPython 3.15+ extension owning PEP 523/659/649 bytecode analysis, `FlatSSA`, 4-way attribute/method PICs, dict/type/function watchers, vectorcall binding, and the thin Python verification/CLI layer.
+2. **`_v16` (`cpp/include/v16/`, `cpp/src/v16/`) + `python/v16/`** — CPython 3.15+ extension owning PEP 523/659/649 bytecode analysis, `FlatSSA`, 4-way attribute/method PICs, dict/type/function watchers, vectorcall binding, and the thin Python verification/CLI layer.
 
 ## Learn more
 

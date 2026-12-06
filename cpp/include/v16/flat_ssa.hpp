@@ -22,7 +22,7 @@
 #include <string>
 #include <vector>
 
-namespace v16::pyjit {
+namespace v16 {
 
 enum class ValType : uint8_t { Unknown = 0, Int64 = 1, Float64 = 2, Bool = 3, PyObj = 4 };
 
@@ -252,4 +252,4 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
     bool materialize_exec = true, bool allow_type_hints = true,
     bool require_profitable = false);
 
-} // namespace v16::pyjit
+} // namespace v16

@@ -1,13 +1,13 @@
 # Runtime and compiler semantics
 
-This document defines the behavioral, ABI, refcount, invalidation, and exception guarantees of V16 on stock CPython 3.15+. Every optimization in `cpp/src/pyjit/` and every lowering in `cpp/src/substrate/` must preserve these contracts.
+This document defines the behavioral, ABI, refcount, invalidation, and exception guarantees of V16 on stock CPython 3.15+. Every optimization in `cpp/src/v16/` and every lowering in `cpp/src/substrate/` must preserve these contracts.
 
 ## Semantic equivalence with stock CPython 3.15+
 
 Executing any Python function under V16 must produce the same return value, side effects, mutated containers, and raised exceptions (type and observable state) as executing the same function with V16 disabled on stock CPython 3.15+.
 
 - **Exact integer and float semantics.** Speculative `int64` arithmetic guards against 64-bit signed overflow (`AddI64Ovf`, `SubI64Ovf`, `MulI64Ovf`) and deoptimizes to CPython arbitrary-precision `PyLong` arithmetic before committing observable state. Floating-point operations follow IEEE 754 `double` semantics matching CPython `float`.
-- **Single bytecode authority.** All bytecode inspection in `cpp/src/pyjit/` decodes CPython 3.15 adaptive bytecode through `rt::for_each_bytecode` (`EXTENDED_ARG`-exact) and checks the CPython inline-cache contract (`verify_cpython_ic_contract`) before specializing on PEP 659 cache entries.
+- **Single bytecode authority.** All bytecode inspection in `cpp/src/v16/` decodes CPython 3.15 adaptive bytecode through `rt::for_each_bytecode` (`EXTENDED_ARG`-exact) and checks the CPython inline-cache contract (`verify_cpython_ic_contract`) before specializing on PEP 659 cache entries.
 - **Type-hint optimism with mandatory guards.** PEP 649/749 annotations (`extract_param_hints`) provide speculative priors only; runtime type guards at entry and dynamic boundaries verify actual object types before entering unboxed paths.
 
 ## CPython 3.15+ ABI, PEP 523, and Vectorcall

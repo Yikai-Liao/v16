@@ -6,8 +6,8 @@
 
 #define PY_SSIZE_T_CLEAN
 #define Py_BUILD_CORE
-#include "pyjit/abi_layout.hpp"
-#include "pyjit/flat_ssa.hpp"
+#include "v16/abi_layout.hpp"
+#include "v16/flat_ssa.hpp"
 
 #include <opcode_ids.h>
 #include <structmember.h>
@@ -28,7 +28,7 @@ std::uint64_t lexical_enter() noexcept;
 void* lexical_alloc(std::size_t bytes, std::size_t align) noexcept;
 void lexical_leave(std::uint64_t mark) noexcept;
 } // namespace dct8::detail
-namespace v16::pyjit::rt::detail {
+namespace v16::rt::detail {
 template <typename Arena = dct8::lexical_arena>
 inline uint64_t arena_enter() noexcept {
     if constexpr (requires { Arena::enter(); }) return Arena::enter();
@@ -44,7 +44,7 @@ inline void arena_leave(uint64_t mark) noexcept {
     if constexpr (requires { Arena::leave(mark); }) Arena::leave(mark);
     else dct8::detail::lexical_leave(mark);
 }
-} // namespace v16::pyjit::rt::detail
+} // namespace v16::rt::detail
 #endif
 
 #include <atomic>
@@ -56,9 +56,9 @@ inline void arena_leave(uint64_t mark) noexcept {
 #include <algorithm>
 #include <vector>
 
-namespace v16::pyjit::rt {
+namespace v16::rt {
 
-// Layout invariants live in single-authority `pyjit/abi_layout.hpp` (GIL 3.15 + 3.15t).
+// Layout invariants live in single-authority `v16/abi_layout.hpp` (GIL 3.15 + 3.15t).
 inline constexpr int32_t kTpVersionOff = abi::PYTYPE_VERSION_TAG_OFF;
 
 // Zero-copy UTF-8 view into a CPython `str` (ideal for interned `co_names` keys).
@@ -493,18 +493,18 @@ struct TlsRefPool {
 inline TlsRefPool& tls_refs() noexcept { thread_local TlsRefPool p; return p; }
 inline int64_t& tls_rec_depth() noexcept { thread_local int64_t d = 0; return d; }
 
-} // namespace v16::pyjit::rt
+} // namespace v16::rt
 
 // ============================================================================
 // Orthogonal C-ABI Runtime Primitives Called by Native Unified64 Code
 // ============================================================================
 extern "C" {
 
-inline uint64_t  v16_rt_ref_enter() noexcept { return v16::pyjit::rt::tls_refs().enter(); }
-inline PyObject* v16_rt_ref_keep(PyObject* o) noexcept { return v16::pyjit::rt::tls_refs().keep(o); }
-inline int64_t   v16_rt_ref_leave(uint64_t m) noexcept { v16::pyjit::rt::tls_refs().leave(m); return 0; }
-inline int64_t   v16_rt_rec_enter() noexcept { int64_t& d = v16::pyjit::rt::tls_rec_depth(); if (d >= 900) return 0; ++d; return 1; }
-inline int64_t   v16_rt_rec_leave() noexcept { --v16::pyjit::rt::tls_rec_depth(); return 0; }
+inline uint64_t  v16_rt_ref_enter() noexcept { return v16::rt::tls_refs().enter(); }
+inline PyObject* v16_rt_ref_keep(PyObject* o) noexcept { return v16::rt::tls_refs().keep(o); }
+inline int64_t   v16_rt_ref_leave(uint64_t m) noexcept { v16::rt::tls_refs().leave(m); return 0; }
+inline int64_t   v16_rt_rec_enter() noexcept { int64_t& d = v16::rt::tls_rec_depth(); if (d >= 900) return 0; ++d; return 1; }
+inline int64_t   v16_rt_rec_leave() noexcept { --v16::rt::tls_rec_depth(); return 0; }
 inline int64_t   v16_rt_raise_rec_error() noexcept {
     PyErr_SetString(PyExc_RecursionError, "maximum recursion depth exceeded");
     return 0;
@@ -809,7 +809,7 @@ inline PyObject* v16_rt_new_heap_instance(PyTypeObject* tp, PyObject* const* nam
     return obj;
 }
 
-inline PyObject* v16_rt_pic_getattr(PyObject* obj, v16::pyjit::AttrPicSite* site, PyObject** fallback_slot) noexcept {
+inline PyObject* v16_rt_pic_getattr(PyObject* obj, v16::AttrPicSite* site, PyObject** fallback_slot) noexcept {
 #if !defined(Py_GIL_DISABLED)
     PyTypeObject* tp = Py_TYPE(obj);
     const uint32_t ver = tp->tp_version_tag;
@@ -832,7 +832,7 @@ inline PyObject* v16_rt_pic_getattr(PyObject* obj, v16::pyjit::AttrPicSite* site
                 break;
             }
             if (e.tp == nullptr) {
-                auto lay = v16::pyjit::rt::resolve_pic_attr_layout(tp, site->attr_name);
+                auto lay = v16::rt::resolve_pic_attr_layout(tp, site->attr_name);
                 if (lay.found) {
                     e.tp = tp;
                     e.tp_ver = ver;
@@ -865,10 +865,10 @@ inline PyObject* v16_rt_pic_getattr(PyObject* obj, v16::pyjit::AttrPicSite* site
         Py_XDECREF(prev);
         return owned;
     }
-    return v16::pyjit::rt::tls_refs().keep(owned);
+    return v16::rt::tls_refs().keep(owned);
 }
 
-inline int64_t v16_rt_pic_setattr(PyObject* obj, v16::pyjit::AttrPicSite* site, PyObject* val) noexcept {
+inline int64_t v16_rt_pic_setattr(PyObject* obj, v16::AttrPicSite* site, PyObject* val) noexcept {
 #if !defined(Py_GIL_DISABLED)
     PyTypeObject* tp = Py_TYPE(obj);
     const uint32_t ver = tp->tp_version_tag;
@@ -876,7 +876,7 @@ inline int64_t v16_rt_pic_setattr(PyObject* obj, v16::pyjit::AttrPicSite* site, 
         for (int i = 0; i < 4; ++i) {
             auto& e = site->entries[i];
             if (e.tp == nullptr) {
-                auto lay = v16::pyjit::rt::resolve_pic_attr_layout(tp, site->attr_name);
+                auto lay = v16::rt::resolve_pic_attr_layout(tp, site->attr_name);
                 if (lay.found) {
                     e.tp = tp;
                     e.tp_ver = ver;
@@ -927,7 +927,7 @@ inline int64_t v16_rt_pic_setattr(PyObject* obj, v16::pyjit::AttrPicSite* site, 
     return PyObject_SetAttr(obj, site->attr_name, val) == 0 ? 1 : 0;
 }
 
-inline int64_t v16_rt_pic_setattr_f64(PyObject* obj, v16::pyjit::AttrPicSite* site, uint64_t fbits) noexcept {
+inline int64_t v16_rt_pic_setattr_f64(PyObject* obj, v16::AttrPicSite* site, uint64_t fbits) noexcept {
     double d = 0.0;
     std::memcpy(&d, &fbits, 8);
 #if !defined(Py_GIL_DISABLED)
@@ -937,7 +937,7 @@ inline int64_t v16_rt_pic_setattr_f64(PyObject* obj, v16::pyjit::AttrPicSite* si
         for (int i = 0; i < 4; ++i) {
             auto& e = site->entries[i];
             if (e.tp == nullptr) {
-                auto lay = v16::pyjit::rt::resolve_pic_attr_layout(tp, site->attr_name);
+                auto lay = v16::rt::resolve_pic_attr_layout(tp, site->attr_name);
                 if (!lay.found) break;
                 e.tp = tp; e.tp_ver = ver; e.byte_off = lay.offset;
                 e.valid_off = lay.is_slot ? 0 : int32_t(tp->tp_basicsize + offsetof(PyDictValues, valid));
@@ -988,8 +988,8 @@ inline int64_t v16_rt_pic_setattr_f64(PyObject* obj, v16::pyjit::AttrPicSite* si
     return rc == 0 ? 1 : 0;
 }
 
-inline int64_t v16_rt_pic_setattr_i64(PyObject* obj, v16::pyjit::AttrPicSite* site, int64_t ival) noexcept {
-    PyObject* ni = v16::pyjit::rt::fast_box_small_i64(ival);
+inline int64_t v16_rt_pic_setattr_i64(PyObject* obj, v16::AttrPicSite* site, int64_t ival) noexcept {
+    PyObject* ni = v16::rt::fast_box_small_i64(ival);
     if (!ni) return 0;
     int64_t ok = v16_rt_pic_setattr(obj, site, ni);
     Py_DECREF(ni);
@@ -997,7 +997,7 @@ inline int64_t v16_rt_pic_setattr_i64(PyObject* obj, v16::pyjit::AttrPicSite* si
 }
 
 inline PyObject* v16_rt_pic_vcmethod(
-    v16::pyjit::MethPicSite* site, PyObject* const* args, int64_t total_args, PyObject* kwnames) noexcept {
+    v16::MethPicSite* site, PyObject* const* args, int64_t total_args, PyObject* kwnames) noexcept {
 #if !defined(Py_GIL_DISABLED)
     PyObject* self = args[0];
     PyTypeObject* tp = Py_TYPE(self);
@@ -1038,9 +1038,9 @@ inline PyObject* v16_rt_pic_vcmethod(
                             }
                         } else if (e.expected_nargs != -2) {
                             int32_t st = 0;
-                            v16::pyjit::JitNativeEntryFn ne = nullptr;
-                            std::shared_ptr<v16::pyjit::CompiledPyUnit> uhold;
-                            if (v16::pyjit::query_direct_jit_callee(e.fn, int32_t(total_args), ne, uhold, st)) {
+                            v16::JitNativeEntryFn ne = nullptr;
+                            std::shared_ptr<v16::CompiledPyUnit> uhold;
+                            if (v16::query_direct_jit_callee(e.fn, int32_t(total_args), ne, uhold, st)) {
                                 e.native_entry = ne;
                                 e.unit_ptr = uhold.get();
                                 e.unit_hold = std::move(uhold);
@@ -1113,7 +1113,7 @@ inline int64_t v16_rt_py_to_i64(PyObject* o, int64_t* ok_out) noexcept {
 
 inline uint64_t v16_rt_arena_enter() noexcept {
 #if defined(V16_HAS_DCT8)
-    return v16::pyjit::rt::detail::arena_enter();
+    return v16::rt::detail::arena_enter();
 #else
     return 0;
 #endif
@@ -1121,7 +1121,7 @@ inline uint64_t v16_rt_arena_enter() noexcept {
 
 inline void* v16_rt_arena_alloc(size_t bytes) noexcept {
 #if defined(V16_HAS_DCT8)
-    return v16::pyjit::rt::detail::arena_alloc(bytes);
+    return v16::rt::detail::arena_alloc(bytes);
 #else
     return std::malloc(bytes ? bytes : 16u);
 #endif
@@ -1129,7 +1129,7 @@ inline void* v16_rt_arena_alloc(size_t bytes) noexcept {
 
 inline void v16_rt_arena_leave(uint64_t mark) noexcept {
 #if defined(V16_HAS_DCT8)
-    v16::pyjit::rt::detail::arena_leave(mark);
+    v16::rt::detail::arena_leave(mark);
 #else
     (void)mark;
 #endif
@@ -1285,7 +1285,7 @@ inline int64_t v16_rt_list_store_i64(PyObject* lst_o, int64_t idx, int64_t val) 
         int64_t adj = (idx < 0) ? (idx + n) : idx;
         if (adj >= 0 && adj < n) {
             PyObject* nv = (val >= 0 && val <= 256)
-                ? Py_NewRef(v16::pyjit::rt::small_int_table()[val])
+                ? Py_NewRef(v16::rt::small_int_table()[val])
                 : PyLong_FromLongLong(val);
             if (!nv) return 0;
             PyObject* old = lst->ob_item[adj];
@@ -1604,7 +1604,7 @@ inline int64_t v16_rt_commit_arena_tensor(const ArenaTensorSlot* slot) noexcept 
         } else if (kind == 2) {
             const int64_t* src = static_cast<const int64_t*>(slot->data) + base_idx;
             for (int64_t c = 0; c < leaf_len; ++c) {
-                PyObject* ni = v16::pyjit::rt::fast_box_small_i64(src[c]);
+                PyObject* ni = v16::rt::fast_box_small_i64(src[c]);
                 if (!ni) return false;
                 PyObject* old = items[c];
                 items[c] = ni;
@@ -1693,7 +1693,7 @@ inline PyObject* v16_rt_box_arena_tensor_1d(const void* data, int64_t len, int64
     } else if (kind == 2) {
         const auto* src = static_cast<const int64_t*>(data);
         for (int64_t i = 0; i < len; ++i) {
-            PyObject* v = v16::pyjit::rt::fast_box_small_i64(src[i]);
+            PyObject* v = v16::rt::fast_box_small_i64(src[i]);
             if (!v) { Py_DECREF(out); return nullptr; }
             items[i] = v;
         }
@@ -1705,7 +1705,7 @@ inline PyObject* v16_rt_box_arena_tensor_1d(const void* data, int64_t len, int64
 }
 
 inline int64_t v16_rt_slot_store_i64_fast(PyObject* obj, int64_t byte_off, int64_t val) noexcept {
-    PyObject* nv = v16::pyjit::rt::fast_box_small_i64(val);
+    PyObject* nv = v16::rt::fast_box_small_i64(val);
     if (!nv) return 0;
     auto* slot_p = reinterpret_cast<PyObject**>(reinterpret_cast<char*>(obj) + byte_off);
     PyObject* old = *slot_p;
