@@ -983,7 +983,195 @@ void test_multithread_wx_and_parallel_exec() {
         for (size_t i = first; i < last; ++i) arr[i] = uint32_t(i + 1);
     }, hits.data());
     for (size_t i = 0; i < kRangeN; ++i) V16_CHECK(hits[i] == uint32_t(i + 1));
-    std::printf("  [OK] Multi-threaded W^X stress + parallel_for_range (%zu elems) passed!\n", kRangeN);
+
+    // 3. Deterministic contiguous chunk_id ordering & bitwise-exact FP reduction
+    constexpr size_t DET_N = 65537u;
+    constexpr size_t DET_GRAIN = 1024u;
+    const unsigned max_chunks = parallel_max_chunks();
+    const unsigned workers = parallel_worker_count();
+    const size_t expected_chunks = (workers > 1u)
+        ? std::min<size_t>(static_cast<size_t>(PARALLEL_CHUNKS_PER_WORKER) * workers, DET_N / DET_GRAIN)
+        : 1u;
+    V16_CHECK(expected_chunks <= max_chunks);
+
+    uint64_t ref_bits = 0u;
+    for (int trial = 0; trial < 12; ++trial) {
+        struct DetCtx {
+            std::vector<uint32_t> seen;
+            std::vector<size_t> firsts;
+            std::vector<size_t> lasts;
+            std::vector<double> partials;
+        };
+        DetCtx dctx{
+            std::vector<uint32_t>(max_chunks, 0u),
+            std::vector<size_t>(max_chunks, 0u),
+            std::vector<size_t>(max_chunks, 0u),
+            std::vector<double>(max_chunks, 0.0),
+        };
+        parallel_for_range(
+            DET_N, DET_GRAIN,
+            +[](void* raw, unsigned chunk_id, size_t first, size_t last) noexcept {
+                auto* d = static_cast<DetCtx*>(raw);
+                V16_CHECK(chunk_id < d->seen.size());
+                d->seen[chunk_id] += 1u;
+                d->firsts[chunk_id] = first;
+                d->lasts[chunk_id] = last;
+                double acc = 0.0;
+                for (size_t i = first; i < last; ++i) {
+                    const double sign = (i & 1u) ? -1.0 : 1.0;
+                    acc += sign / (static_cast<double>(i) + 1.125);
+                }
+                d->partials[chunk_id] = acc;
+            },
+            &dctx);
+
+        size_t cursor = 0u;
+        double total = 0.0;
+        for (size_t c = 0u; c < expected_chunks; ++c) {
+            V16_CHECK(dctx.seen[c] == 1u);
+            V16_CHECK(dctx.firsts[c] == cursor);
+            V16_CHECK(dctx.lasts[c] > dctx.firsts[c]);
+            cursor = dctx.lasts[c];
+            total += dctx.partials[c];
+        }
+        V16_CHECK(cursor == DET_N);
+        for (size_t c = expected_chunks; c < max_chunks; ++c) V16_CHECK(dctx.seen[c] == 0u);
+        const uint64_t bits = std::bit_cast<uint64_t>(total);
+        if (trial == 0) ref_bits = bits;
+        else V16_CHECK(bits == ref_bits);
+    }
+
+    // 4. Small-work (< MIN_PARALLEL_WORK) serial fallback
+    {
+        struct SerialCheckCtx {
+            std::thread::id expected_tid;
+            std::atomic<uint32_t> calls{0u};
+            size_t got_first = 0u;
+            size_t got_last = 0u;
+            unsigned got_chunk = 999u;
+        };
+        constexpr size_t SMALL_N = MIN_PARALLEL_WORK - 1u;
+        SerialCheckCtx sctx{std::this_thread::get_id()};
+        parallel_for_range(
+            SMALL_N, 1024u,
+            +[](void* raw, unsigned chunk_id, size_t first, size_t last) noexcept {
+                auto* s = static_cast<SerialCheckCtx*>(raw);
+                V16_CHECK(std::this_thread::get_id() == s->expected_tid);
+                s->calls.fetch_add(1u, std::memory_order_relaxed);
+                s->got_chunk = chunk_id;
+                s->got_first = first;
+                s->got_last = last;
+            },
+            &sctx);
+        V16_CHECK(sctx.calls.load() == 1u && sctx.got_chunk == 0u && sctx.got_first == 0u && sctx.got_last == SMALL_N);
+    }
+
+    // 5. Nested parallel_for_range serial fallback (both host thread & worker threads)
+    {
+        struct NestedCtx {
+            std::atomic<uint32_t> outer_chunks{0u};
+            std::atomic<uint32_t> bad_nested{0u};
+        };
+        NestedCtx nctx{};
+        parallel_for_range(
+            DET_N, DET_GRAIN,
+            +[](void* raw, unsigned, size_t, size_t) noexcept {
+                auto* n = static_cast<NestedCtx*>(raw);
+                n->outer_chunks.fetch_add(1u, std::memory_order_relaxed);
+                struct InnerCtx {
+                    std::thread::id owner_tid;
+                    uint32_t inner_calls = 0u;
+                    bool ok = true;
+                };
+                InnerCtx ictx{std::this_thread::get_id()};
+                parallel_for_range(
+                    MIN_PARALLEL_WORK, 1024u,
+                    +[](void* iraw, unsigned chunk_id, size_t first, size_t last) noexcept {
+                        auto* in = static_cast<InnerCtx*>(iraw);
+                        ++in->inner_calls;
+                        if (std::this_thread::get_id() != in->owner_tid ||
+                            chunk_id != 0u || first != 0u || last != MIN_PARALLEL_WORK) {
+                            in->ok = false;
+                        }
+                    },
+                    &ictx);
+                if (!ictx.ok || ictx.inner_calls != 1u) {
+                    n->bad_nested.fetch_add(1u, std::memory_order_relaxed);
+                }
+            },
+            &nctx);
+        V16_CHECK(nctx.outer_chunks.load() == expected_chunks);
+        V16_CHECK(nctx.bad_nested.load() == 0u);
+    }
+
+    // 6. Active concurrent host thread (>1) & on_worker() serial fallback
+    {
+        std::atomic<bool> peer_ready{false};
+        std::atomic<bool> peer_release{false};
+        std::thread peer([&]() {
+            ParallelActiveThreadGuard peer_guard;
+            peer_ready.store(true, std::memory_order_release);
+            while (!peer_release.load(std::memory_order_acquire)) std::this_thread::yield();
+        });
+        while (!peer_ready.load(std::memory_order_acquire)) std::this_thread::yield();
+
+        struct OversubCtx {
+            std::thread::id caller_tid;
+            uint32_t calls = 0u;
+            bool ok = true;
+        };
+        OversubCtx octx{std::this_thread::get_id()};
+        parallel_for_range(
+            DET_N, DET_GRAIN,
+            +[](void* raw, unsigned chunk_id, size_t first, size_t last) noexcept {
+                auto* o = static_cast<OversubCtx*>(raw);
+                ++o->calls;
+                if (std::this_thread::get_id() != o->caller_tid ||
+                    chunk_id != 0u || first != 0u || last != DET_N) {
+                    o->ok = false;
+                }
+            },
+            &octx);
+        peer_release.store(true, std::memory_order_release);
+        peer.join();
+        V16_CHECK(octx.ok && octx.calls == 1u);
+    }
+    {
+        struct WorkerTaskCtx {
+            std::atomic<int> done{0};
+            std::atomic<bool> ok{false};
+        };
+        WorkerTaskCtx wctx{};
+        submit_background_task(
+            +[](void* raw) noexcept {
+                auto* w = static_cast<WorkerTaskCtx*>(raw);
+                struct InnerCtx {
+                    std::thread::id worker_tid;
+                    uint32_t calls = 0u;
+                    bool ok = true;
+                };
+                InnerCtx ictx{std::this_thread::get_id()};
+                parallel_for_range(
+                    MIN_PARALLEL_WORK, 1024u,
+                    +[](void* iraw, unsigned chunk_id, size_t first, size_t last) noexcept {
+                        auto* in = static_cast<InnerCtx*>(iraw);
+                        ++in->calls;
+                        if (std::this_thread::get_id() != in->worker_tid ||
+                            chunk_id != 0u || first != 0u || last != MIN_PARALLEL_WORK) {
+                            in->ok = false;
+                        }
+                    },
+                    &ictx);
+                w->ok.store(ictx.ok && ictx.calls == 1u, std::memory_order_release);
+                w->done.store(1, std::memory_order_release);
+            },
+            &wctx);
+        while (wctx.done.load(std::memory_order_acquire) == 0) std::this_thread::yield();
+        V16_CHECK(wctx.ok.load(std::memory_order_acquire));
+    }
+
+    std::printf("  [OK] Multi-threaded W^X stress + parallel_for_range (%zu elems, %zu deterministic chunks) passed!\n",
+                kRangeN, expected_chunks);
 }
 
 } // namespace

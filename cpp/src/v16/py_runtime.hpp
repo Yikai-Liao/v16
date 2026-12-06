@@ -1058,8 +1058,10 @@ inline PyObject* v16_rt_pic_vcmethod(
                             }
                         }
                     }
+                    // `args[0]` is already `self`; strip `PY_VECTORCALL_ARGUMENTS_OFFSET` when calling
+                    // a directly resolved `PyFunctionObject::vectorcall` so it cannot overwrite `args[-1]`.
                     return e.fn->vectorcall(reinterpret_cast<PyObject*>(e.fn), args,
-                                            size_t(total_args) | PY_VECTORCALL_ARGUMENTS_OFFSET, kwnames);
+                                            size_t(total_args), kwnames);
                 }
                 break;
             }

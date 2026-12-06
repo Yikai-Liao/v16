@@ -89,6 +89,7 @@ inline bool check_fixed_slot_class(PyTypeObject* tp, int& out_k) noexcept {
     if (tp->tp_itemsize != 0 || tp->tp_basicsize < 24 || tp->tp_basicsize > 144 || ((tp->tp_basicsize - 16) % 8 != 0)) return false;
     const int k = int((tp->tp_basicsize - 16) / 8);
     if (!tp->tp_dict || !PyDict_Check(tp->tp_dict)) return false;
+    if (PyUnstable_Type_AssignVersionTag(tp) == 0) return false;
     int cnt = 0; Py_ssize_t pos = 0; PyObject *key = nullptr, *val = nullptr;
     while (PyDict_Next(tp->tp_dict, &pos, &key, &val)) {
         if (Py_TYPE(val) == &PyMemberDescr_Type) {
@@ -106,6 +107,7 @@ struct AttrHint { ValType vt = ValType::PyObj; PyTypeObject* cls = nullptr; };
 
 inline AttrHint infer_class_attr_hint(PyTypeObject* tp, PyObject* attr_name) noexcept {
     if (!tp || !tp->tp_dict || !PyDict_Check(tp->tp_dict)) return {};
+    if (PyUnstable_Type_AssignVersionTag(tp) == 0) return {};
     // 1. Check PEP 649 class annotations (e.g. `@dataclass` or typed class fields)
     // Only invoke `get_annotations_forwardref` if the type's dict actually declares annotations;
     // calling `annotationlib.get_annotations(tp)` unconditionally mutates `tp_version_tag`!

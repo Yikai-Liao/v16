@@ -26,6 +26,7 @@ inline SroaClassSchema inspect_sroa_class(PyTypeObject* tp) noexcept {
     SroaClassSchema s;
     if (!tp || !(tp->tp_flags & Py_TPFLAGS_HEAPTYPE) || tp->tp_itemsize != 0) return s;
     if (tp->tp_new != PyBaseObject_Type.tp_new || tp->tp_finalize != nullptr) return s;
+    if (PyUnstable_Type_AssignVersionTag(tp) == 0) return s;
 
     if (tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) {
         if (tp->tp_basicsize != 16) return s;

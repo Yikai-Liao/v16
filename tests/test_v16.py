@@ -862,6 +862,202 @@ class TestV16Conformance(unittest.TestCase):
         self.assertEqual(f_a(10), 135)
         self.assertEqual(f_a(10), 135)
 
+    def test_wave2b0_memory_safety_and_soundness_regressions(self):
+        # 1. Bug #8: STORE_ATTR Float64 after obj.__dict__ materialization
+        class InlineFloatBox:
+            def __init__(self, x: float, y: float):
+                self.x = x
+                self.y = y
+
+        @v16.jit(warmup=1)
+        def write_float_attr(o: InlineFloatBox, v: float) -> float:
+            o.x = v + 0.5
+            return o.x
+
+        box = InlineFloatBox(1.0, 2.0)
+        for k in range(6):
+            self.assertAlmostEqual(write_float_attr(box, float(k)), k + 0.5, places=12)
+        self.assertTrue(v16.inspect(write_float_attr)["compiled"])
+
+        d = box.__dict__
+        del box.x
+        self.assertNotIn("x", d)
+        self.assertAlmostEqual(write_float_attr(box, 42.0), 42.5, places=12)
+        self.assertIn("x", d)
+        self.assertEqual(d["x"], 42.5)
+        self.assertEqual(box.x, 42.5)
+        self.assertEqual(len(d), 2)
+
+        prev = d["x"]
+        self.assertAlmostEqual(write_float_attr(box, 99.0), 99.5, places=12)
+        self.assertEqual(prev, 42.5)
+        self.assertEqual(d["x"], 99.5)
+        self.assertEqual(box.x, 99.5)
+
+        # 2. Bug #1: tp_version_tag == 0 fresh class + repeated class mutation invalidation
+        class FreshMutClass:
+            __slots__ = ("v",)
+            scale = 3
+
+            def __init__(self, v: int):
+                self.v = v
+
+            def calc(self) -> int:
+                return self.v * self.scale
+
+        @v16.jit(warmup=1)
+        def eval_fresh(obj: FreshMutClass) -> int:
+            s = 0
+            for _ in range(3):
+                s += obj.calc()
+            return s
+
+        inst = FreshMutClass(4)
+        self.assertEqual(eval_fresh(inst), 36)
+        self.assertTrue(v16.inspect(eval_fresh)["compiled"])
+
+        # Mutation #1 resets `tp_version_tag` to 0; recompilation must reassign a tag
+        FreshMutClass.calc = lambda self: self.v * 10
+        self.assertEqual(eval_fresh(inst), 120)
+        self.assertEqual(eval_fresh(inst), 120)
+        self.assertTrue(v16.inspect(eval_fresh)["compiled"])
+
+        # Mutation #2 must still trigger type-watcher invalidation
+        FreshMutClass.calc = lambda self: self.v * 25
+        self.assertEqual(eval_fresh(inst), 300)
+
+        # Fresh class compiled cold-start BEFORE any instantiation (`tp_version_tag == 0`):
+        # SROA must assign a version tag and watch the class so mutating `__init__` invalidates!
+        sroa_ns: dict[str, object] = {"__builtins__": __builtins__, "v16": v16}
+        exec(
+            "class FreshSroaPoint:\n"
+            "    __slots__ = ('x', 'y')\n"
+            "    def __init__(self, a: float, b: float):\n"
+            "        self.x = a + 1.0\n"
+            "        self.y = b + 2.0\n"
+            "@v16.jit(warmup=1)\n"
+            "def use_fresh_sroa(a: float, b: float) -> float:\n"
+            "    total = 0.0\n"
+            "    for _ in range(2):\n"
+            "        p = FreshSroaPoint(a, b)\n"
+            "        total += p.x + p.y\n"
+            "    return total\n",
+            sroa_ns,
+        )
+        FreshSroaPoint = sroa_ns["FreshSroaPoint"]
+        use_fresh_sroa = sroa_ns["use_fresh_sroa"]
+        self.assertAlmostEqual(use_fresh_sroa(1.0, 2.0), 12.0, places=12)
+        sroa_info = v16.inspect(use_fresh_sroa)
+        self.assertTrue(sroa_info["compiled"])
+        self.assertTrue(any(r["kind"] == "sroa_virt_struct" for r in sroa_info["lowered_intrinsics"]))
+
+        def _mut_init(self, a: float, b: float):
+            self.x = a * 10.0
+            self.y = b * 10.0
+
+        FreshSroaPoint.__init__ = _mut_init
+        self.assertAlmostEqual(use_fresh_sroa(1.0, 2.0), 60.0, places=12)
+
+        # 2b. Bug #3: fail-closed when globals dict cannot be watched (dict subclass)
+        class CustomGlobals(dict):
+            pass
+
+        cg = CustomGlobals({"__builtins__": __builtins__, "FACTOR": 5})
+        exec("def custom_g_fn(x: int) -> int:\n    return x * FACTOR\n", cg)
+        custom_g_fn = v16.jit(warmup=1)(cg["custom_g_fn"])
+        for _ in range(5):
+            self.assertEqual(custom_g_fn(7), 35)
+        self.assertFalse(v16.inspect(custom_g_fn)["compiled"])
+        cg["FACTOR"] = 11
+        self.assertEqual(custom_g_fn(7), 77)
+
+        # 3. Bug #10a: >64 rare bailouts with high call count must NOT permanently blacklist
+        @v16.jit(warmup=1)
+        def rare_ovf_add(a: int, b: int) -> int:
+            return a + b
+
+        for _ in range(1000):
+            self.assertEqual(rare_ovf_add(3, 4), 7)
+        half_max = 1 << 62
+        for _ in range(70):
+            self.assertEqual(rare_ovf_add(half_max, half_max), 1 << 63)
+            for _ in range(10):
+                self.assertEqual(rare_ovf_add(1, 2), 3)
+        info_rare = v16.inspect(rare_ovf_add)
+        self.assertTrue(info_rare["compiled"] and info_rare["active"])
+        self.assertGreaterEqual(info_rare["bailout_calls"], 70)
+        self.assertGreaterEqual(info_rare["native_calls"], 1500)
+
+        @v16.jit(warmup=1)
+        def frequent_ovf_add(a: int, b: int) -> int:
+            return a + b
+
+        for _ in range(4):
+            self.assertEqual(frequent_ovf_add(3, 4), 7)
+        self.assertTrue(v16.inspect(frequent_ovf_add)["active"])
+        for _ in range(20):
+            self.assertEqual(frequent_ovf_add(half_max, half_max), 1 << 63)
+        self.assertFalse(v16.inspect(frequent_ovf_add)["active"])
+
+        # 4. Bug #10b: unannotated function must NOT trip `distrust_hints`
+        @v16.jit(warmup=1)
+        def unannotated_add(a, b):
+            return a + b
+
+        for _ in range(100):
+            self.assertEqual(unannotated_add(3, 4), 7)
+        info_u0 = v16.inspect(unannotated_add)
+        self.assertTrue(info_u0["compiled"] and info_u0["active"])
+        self.assertFalse(info_u0["used_type_hints"])
+        compiles_before = v16.stats()["compiled_functions"]
+
+        for _ in range(6):
+            self.assertEqual(unannotated_add("a", "b"), "ab")
+        self.assertEqual(unannotated_add(10, 20), 30)
+        info_u1 = v16.inspect(unannotated_add)
+        self.assertTrue(info_u1["compiled"] and info_u1["active"])
+        self.assertEqual(v16.stats()["compiled_functions"], compiles_before)
+        self.assertEqual(info_u1["native_calls"], info_u0["native_calls"] + 1)
+
+        # 5. Bug #7: vectorcall method call stack-safety (`PY_VECTORCALL_ARGUMENTS_OFFSET` + `args[-1]`)
+        class MethodTargetObj:
+            def __init__(self, base: int):
+                self.base = base
+
+            def combine(self, a, b, c, d, e, f, g, h):
+                return self.base + a + b + c + d + e + f + g + h
+
+        class CallableAttrObj:
+            def __init__(self, scale: int):
+                self.scale = scale
+                self.combine = lambda a, b, c, d, e, f, g, h: scale * (a + b + c + d + e + f + g + h)
+
+        @v16.jit(warmup=1)
+        def call_poly_method(objs, x: int) -> int:
+            acc = 0
+            for o in objs:
+                acc += o.combine(x, x + 1, x + 2, x + 3, x + 4, x + 5, x + 6, x + 7)
+            return acc
+
+        @v16.jit(warmup=1)
+        def call_kw_method(objs, x: int) -> int:
+            acc = 0
+            for o in objs:
+                acc += o.combine(x, x + 1, x + 2, x + 3, x + 4, x + 5, g=x + 6, h=x + 7)
+            return acc
+
+        mixed_objs = [MethodTargetObj(10), CallableAttrObj(2), MethodTargetObj(20), CallableAttrObj(3)]
+        expected = sum(o.combine(5, 6, 7, 8, 9, 10, 11, 12) for o in mixed_objs)
+        for _ in range(6):
+            self.assertEqual(call_poly_method(mixed_objs, 5), expected)
+            self.assertEqual(call_kw_method(mixed_objs, 5), expected)
+        self.assertTrue(v16.inspect(call_poly_method)["compiled"])
+        self.assertTrue(v16.inspect(call_kw_method)["compiled"])
+        vrep = v16.verify(call_poly_method, [mixed_objs, 5])
+        self.assertTrue(vrep["ok"] and vrep["compiled"])
+        vrep_kw = v16.verify(call_kw_method, [mixed_objs, 5])
+        self.assertTrue(vrep_kw["ok"] and vrep_kw["compiled"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
