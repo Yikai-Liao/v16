@@ -4,7 +4,7 @@ V16 versions the Python package (`pyproject.toml`) and the CMake project (`CMake
 
 | Object | Identifier | Identifies |
 |---|---|---|
-| Python package & native extension | SemVer, tag `v0.5.0` | Public `v16` Python API, CLI, CPython 3.15+ JIT engine, and `v16_substrate` |
+| Python package & native extension | SemVer, tag `v0.0.1` | Public `v16` Python API, CLI, CPython 3.15+ JIT engine, and `v16_substrate` |
 | Repository | Full Git commit | Source, tests, conformance specification, docs, and benchmarks together |
 
 Changes to documentation, governance configuration, or benchmarks alone do not require a package release.
