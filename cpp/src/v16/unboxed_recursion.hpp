@@ -333,8 +333,9 @@ inline bool try_compile_unboxed_recursion(
     call_a[size_t(nargs)] = err_ptr;
 
     uint16_t res_v = omp.new_vreg(is_f64);
-    omp.emit_call_bundle(1, CallConv::NativeC, is_f64 ? RetKind::F64 : RetKind::I64,
-                         res_v, kInvalidVReg, std::span<const uint16_t>{call_a.data(), size_t(nargs + 1)}, fln);
+    omp.emit_call_bundle(1, is_f64 ? RetKind::F64 : RetKind::I64, res_v,
+                         std::span<const uint16_t>{call_a.data(), static_cast<size_t>(nargs + 1)},
+                         fln);
     uint16_t err_v = omp.ld_i64(err_ptr, 0, fln);
     omp.emit({.op = MachOp::BranchNonZero, .lhs = err_v, .target_label = bail_inner, .py_line = fln});
 

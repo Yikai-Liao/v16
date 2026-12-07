@@ -16,7 +16,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <new>
 #include <span>
 #include <string>
 #include <string_view>
@@ -50,29 +49,18 @@ struct ExecutablePoolStats {
 
 class ExecutableCode {
 public:
-    static constexpr uint8_t kInlineEntries = 4;
+    static constexpr uint8_t kMaxEntries = kMaxBundleEntries;
 
     ExecutableCode() noexcept = default;
     ExecutableCode(std::shared_ptr<ExecutableSlab> slab, uint32_t subpage_idx, size_t code_bytes,
                    std::span<void* const> entries) noexcept
         : slab_(std::move(slab)), subpage_idx_(subpage_idx), code_bytes_(code_bytes) {
-        if (entries.empty() || entries.size() > 255u) {
+        if (entries.empty() || entries.size() > kMaxEntries) {
             release();
             return;
         }
-        const size_t n = entries.size();
-        const size_t inline_n = (n < kInlineEntries) ? n : kInlineEntries;
-        for (size_t i = 0; i < inline_n; ++i) entries_[i] = entries[i];
-        if (n > kInlineEntries) {
-            const size_t ext_n = n - kInlineEntries;
-            extra_.reset(new (std::nothrow) void*[ext_n]);
-            if (!extra_) {
-                release();
-                return;
-            }
-            for (size_t i = 0; i < ext_n; ++i) extra_[i] = entries[kInlineEntries + i];
-        }
-        entry_count_ = static_cast<uint8_t>(n);
+        for (size_t i = 0; i < entries.size(); ++i) entries_[i] = entries[i];
+        entry_count_ = static_cast<uint8_t>(entries.size());
     }
 
     ExecutableCode(std::shared_ptr<ExecutableSlab> slab, size_t code_bytes,
@@ -86,9 +74,8 @@ public:
         : slab_(std::move(other.slab_)),
           subpage_idx_(other.subpage_idx_),
           code_bytes_(other.code_bytes_),
-          entry_count_(other.entry_count_),
-          extra_(std::move(other.extra_)) {
-        for (uint8_t i = 0; i < kInlineEntries; ++i) {
+          entry_count_(other.entry_count_) {
+        for (uint8_t i = 0; i < kMaxEntries; ++i) {
             entries_[i] = other.entries_[i];
             other.entries_[i] = nullptr;
         }
@@ -104,8 +91,7 @@ public:
             subpage_idx_ = other.subpage_idx_;
             code_bytes_ = other.code_bytes_;
             entry_count_ = other.entry_count_;
-            extra_ = std::move(other.extra_);
-            for (uint8_t i = 0; i < kInlineEntries; ++i) {
+            for (uint8_t i = 0; i < kMaxEntries; ++i) {
                 entries_[i] = other.entries_[i];
                 other.entries_[i] = nullptr;
             }
@@ -126,8 +112,7 @@ public:
     template <typename FnPtr>
     [[nodiscard]] FnPtr entry_as(uint8_t idx = 0) const noexcept {
         if (idx >= entry_count_) return static_cast<FnPtr>(nullptr);
-        void* p = (idx < kInlineEntries) ? entries_[idx] : (extra_ ? extra_[idx - kInlineEntries] : nullptr);
-        return reinterpret_cast<FnPtr>(p);
+        return reinterpret_cast<FnPtr>(entries_[idx]);
     }
 
     void release() noexcept {
@@ -138,8 +123,7 @@ public:
         slab_.reset();
         code_bytes_ = 0;
         entry_count_ = 0;
-        for (uint8_t i = 0; i < kInlineEntries; ++i) entries_[i] = nullptr;
-        extra_.reset();
+        for (uint8_t i = 0; i < kMaxEntries; ++i) entries_[i] = nullptr;
     }
 
 private:
@@ -147,23 +131,15 @@ private:
     uint32_t subpage_idx_ = K_INVALID_SUBPAGE;
     size_t code_bytes_ = 0;
     uint8_t entry_count_ = 0;
-    void* entries_[kInlineEntries]{};
-    std::unique_ptr<void*[]> extra_;
+    void* entries_[kMaxEntries]{};
 };
 
 /**
- * Materialize one or more co-located entries into executable W^X memory and
- * resolve all intra-bundle PC-relative relocations atomically before publishing.
- *
- * Returns an invalid `ExecutableCode` (`!valid()`) on empty input, compile
- * error, architecture mismatch, out-of-bounds `target_idx`, or allocation failure.
+ * Materialize one or more co-located entries (up to `ExecutableCode::kMaxEntries`)
+ * into executable W^X memory and resolve intra-bundle PC-relative relocations.
  */
 [[nodiscard]] ExecutableCode materialize(std::span<const CodeEntrySpec> entries) noexcept;
 
-/**
- * Snapshot current 64 KiB sub-page pool statistics (active slabs, free/recycled
- * 64 KiB sub-pages, live allocations).
- */
 [[nodiscard]] ExecutablePoolStats executable_pool_stats() noexcept;
 
 void install_jit_crash_handler() noexcept;

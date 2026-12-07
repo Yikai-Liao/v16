@@ -6032,8 +6032,9 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                 wca[size_t(nargs)] = wmp.imm_i64(900, wl);
                 wca[size_t(nargs + 1)] = w_bail;
                 uint16_t w_ret = wmp.new_vreg(false);
-                wmp.emit_call_bundle(1, CallConv::NativeC, RetKind::I64, w_ret, kInvalidVReg,
-                                     std::span<const uint16_t>{wca.data(), size_t(nargs + 2)}, wl);
+                wmp.emit_call_bundle(
+                    1, RetKind::I64, w_ret,
+                    std::span<const uint16_t>{wca.data(), static_cast<size_t>(nargs + 2)}, wl);
                 wmp.emit({.op = MachOp::RetI64, .lhs = w_ret, .py_line = wl});
                 wmp.mark(w_ebail, wl);
                 wmp.st_i64(w_bail, 0, wmp.imm_i64(eb_code, wl), wl);

@@ -85,12 +85,6 @@ constexpr bool is_commutative_op(MachOp op) noexcept {
         case MachOp::MulF64:
         case MachOp::VecAdd:
         case MachOp::VecMul:
-        case MachOp::VecBitAnd:
-        case MachOp::VecBitOr:
-        case MachOp::VecBitXor:
-        case MachOp::VecCmpEq:
-        case MachOp::VecAvgU8:
-        case MachOp::VecAddSatI16:
             return true;
         default:
             return false;
@@ -119,7 +113,7 @@ bool verify_vec_inst(CompileArena& arena, const MachInst& ins, uint32_t idx, Com
         err = fmt_verify_err(arena, "VERIFY_SIMD_MODE_NONE", "VERIFY_SIMD_MODE_NONE_AT_%u", idx);
         return false;
     }
-    if (ins.aux > uint8_t(VecElem::F64)) {
+    if (ins.aux > static_cast<uint8_t>(VecElem::F64)) {
         err = fmt_verify_err(arena, "VERIFY_VEC_ELEM_OOB", "VERIFY_VEC_ELEM_OOB_AT_%u", idx);
         return false;
     }
@@ -131,8 +125,9 @@ bool verify_vec_inst(CompileArena& arena, const MachInst& ins, uint32_t idx, Com
         char buf[96];
         const int n = std::snprintf(buf, sizeof(buf), "%s_AT_%u", tag, idx);
         if (n > 0) {
-            const char* s = arena.dup_cstr(
-                std::string_view(buf, static_cast<size_t>(std::min<int>(n, int(sizeof(buf) - 1)))));
+            const size_t len = static_cast<size_t>(
+                std::min<int>(n, static_cast<int>(sizeof(buf) - 1u)));
+            const char* s = arena.dup_cstr(std::string_view(buf, len));
             err = s ? s : tag;
         } else {
             err = tag;
@@ -143,107 +138,46 @@ bool verify_vec_inst(CompileArena& arena, const MachInst& ins, uint32_t idx, Com
     switch (ins.op) {
         case MachOp::VecMov:
         case MachOp::VecLoad:
-            return req(ins.dst != kInvalidVReg && ins.lhs != kInvalidVReg, "VERIFY_VEC_OPERAND_MISSING");
+            return req(ins.dst != kInvalidVReg && ins.lhs != kInvalidVReg,
+                       "VERIFY_VEC_OPERAND_MISSING");
         case MachOp::VecStore:
-            return req(ins.lhs != kInvalidVReg && ins.rhs != kInvalidVReg, "VERIFY_VEC_OPERAND_MISSING");
+            return req(ins.lhs != kInvalidVReg && ins.rhs != kInvalidVReg,
+                       "VERIFY_VEC_OPERAND_MISSING");
         case MachOp::VecSplat:
             return req(ins.dst != kInvalidVReg, "VERIFY_VEC_OPERAND_MISSING");
         case MachOp::VecAdd:
         case MachOp::VecSub:
-        case MachOp::VecBitAnd:
-        case MachOp::VecBitOr:
-        case MachOp::VecBitXor:
-            return req(ins.dst != kInvalidVReg && ins.lhs != kInvalidVReg && ins.rhs != kInvalidVReg,
+            return req(ins.dst != kInvalidVReg && ins.lhs != kInvalidVReg &&
+                           ins.rhs != kInvalidVReg,
                        "VERIFY_VEC_OPERAND_MISSING");
         case MachOp::VecMul:
-            if (!req(ins.dst != kInvalidVReg && ins.lhs != kInvalidVReg && ins.rhs != kInvalidVReg,
-                     "VERIFY_VEC_OPERAND_MISSING")) {
-                return false;
-            }
-            if (elem == VecElem::U8 || elem == VecElem::I64) {
-                return req(false, "VERIFY_VEC_MUL_ELEM_INVALID");
-            }
-            if (is_sse2 && elem == VecElem::I32) {
-                return req(false, "VERIFY_VEC_SSE2_UNSUPPORTED");
-            }
-            return true;
         case MachOp::VecDiv:
-            if (!req(ins.dst != kInvalidVReg && ins.lhs != kInvalidVReg && ins.rhs != kInvalidVReg,
-                     "VERIFY_VEC_OPERAND_MISSING")) {
-                return false;
-            }
-            return req(elem == VecElem::F64, "VERIFY_VEC_DIV_ELEM_INVALID");
         case MachOp::VecMin:
         case MachOp::VecMax:
-            if (!req(ins.dst != kInvalidVReg && ins.lhs != kInvalidVReg && ins.rhs != kInvalidVReg,
+            if (!req(ins.dst != kInvalidVReg && ins.lhs != kInvalidVReg &&
+                         ins.rhs != kInvalidVReg,
                      "VERIFY_VEC_OPERAND_MISSING")) {
                 return false;
             }
-            return req(elem == VecElem::U8 || elem == VecElem::I16 || elem == VecElem::F64,
-                       "VERIFY_VEC_MINMAX_ELEM_INVALID");
+            return req(elem == VecElem::F64, "VERIFY_VEC_FP_ELEM_INVALID");
         case MachOp::VecFma:
-            if (!req(ins.dst != kInvalidVReg && ins.lhs != kInvalidVReg && ins.rhs != kInvalidVReg &&
-                         ins.fn_vreg != kInvalidVReg,
+            if (!req(ins.dst != kInvalidVReg && ins.lhs != kInvalidVReg &&
+                         ins.rhs != kInvalidVReg && ins.fn_vreg != kInvalidVReg,
                      "VERIFY_VEC_OPERAND_MISSING")) {
                 return false;
             }
-            if (!req(elem == VecElem::F64 && ins.pad_ <= 1u, "VERIFY_VEC_FMA_ELEM_INVALID")) return false;
+            if (!req(elem == VecElem::F64 && ins.pad_ <= 1u, "VERIFY_VEC_FMA_ELEM_INVALID")) {
+                return false;
+            }
             if (!req(opts.allow_fma, "VERIFY_VEC_FMA_DISABLED")) return false;
-            if (!req(!is_sse2, "VERIFY_VEC_SSE2_UNSUPPORTED")) return false;
-            return true;
-        case MachOp::VecShlImm:
-        case MachOp::VecShrImm:
-            if (!req(ins.dst != kInvalidVReg && ins.lhs != kInvalidVReg, "VERIFY_VEC_OPERAND_MISSING")) return false;
-            if (elem == VecElem::I16) return req(ins.imm32 >= 0 && ins.imm32 <= 15, "VERIFY_VEC_SHIFT_IMM_OOB");
-            if (elem == VecElem::I32) return req(ins.imm32 >= 0 && ins.imm32 <= 31, "VERIFY_VEC_SHIFT_IMM_OOB");
-            if (elem == VecElem::I64) return req(ins.imm32 >= 0 && ins.imm32 <= 63, "VERIFY_VEC_SHIFT_IMM_OOB");
-            return req(false, "VERIFY_VEC_SHIFT_ELEM_INVALID");
-        case MachOp::VecSarImm:
-            if (!req(ins.dst != kInvalidVReg && ins.lhs != kInvalidVReg, "VERIFY_VEC_OPERAND_MISSING")) return false;
-            if (elem == VecElem::I16) return req(ins.imm32 >= 0 && ins.imm32 <= 15, "VERIFY_VEC_SHIFT_IMM_OOB");
-            if (elem == VecElem::I32) return req(ins.imm32 >= 0 && ins.imm32 <= 31, "VERIFY_VEC_SHIFT_IMM_OOB");
-            if (elem == VecElem::I64) return req(ins.imm32 == 63, "VERIFY_VEC_SAR_I64_IMM_INVALID");
-            return req(false, "VERIFY_VEC_SHIFT_ELEM_INVALID");
-        case MachOp::VecCmpEq:
-        case MachOp::VecCmpLt:
-        case MachOp::VecCmpGt:
-            if (!req(ins.dst != kInvalidVReg && ins.lhs != kInvalidVReg && ins.rhs != kInvalidVReg,
-                     "VERIFY_VEC_OPERAND_MISSING")) {
-                return false;
-            }
-            if (is_sse2 && elem == VecElem::I64) return req(false, "VERIFY_VEC_SSE2_UNSUPPORTED");
-            return true;
-        case MachOp::VecSelect:
-            return req(ins.dst != kInvalidVReg && ins.lhs != kInvalidVReg && ins.rhs != kInvalidVReg &&
-                           ins.fn_vreg != kInvalidVReg,
-                       "VERIFY_VEC_OPERAND_MISSING");
-        case MachOp::VecAvgU8:
-            if (!req(ins.dst != kInvalidVReg && ins.lhs != kInvalidVReg && ins.rhs != kInvalidVReg,
-                     "VERIFY_VEC_OPERAND_MISSING")) {
-                return false;
-            }
-            return req(elem == VecElem::U8, "VERIFY_VEC_AVG_ELEM_INVALID");
-        case MachOp::VecAddSatI16:
-            if (!req(ins.dst != kInvalidVReg && ins.lhs != kInvalidVReg && ins.rhs != kInvalidVReg,
-                     "VERIFY_VEC_OPERAND_MISSING")) {
-                return false;
-            }
-            return req(elem == VecElem::I16, "VERIFY_VEC_ADDSAT_ELEM_INVALID");
-        case MachOp::VecWidenSumI64:
-            if (!req(ins.dst != kInvalidVReg && ins.lhs != kInvalidVReg, "VERIFY_VEC_OPERAND_MISSING")) return false;
-            return req(elem == VecElem::U8 || elem == VecElem::I16 || elem == VecElem::I32,
-                       "VERIFY_VEC_WIDEN_ELEM_INVALID");
-        case MachOp::VecBranchAnyMsb:
-            if (!req(ins.lhs != kInvalidVReg, "VERIFY_VEC_OPERAND_MISSING")) return false;
-            return req(elem != VecElem::F64, "VERIFY_VEC_MSB_ELEM_INVALID");
-        case MachOp::VecMaskToBits:
-            if (!req(ins.dst != kInvalidVReg && ins.lhs != kInvalidVReg, "VERIFY_VEC_OPERAND_MISSING")) return false;
-            return req(elem != VecElem::F64, "VERIFY_VEC_MASK_ELEM_INVALID");
+            return req(!is_sse2, "VERIFY_VEC_SSE2_UNSUPPORTED");
         case MachOp::VecReduceAdd:
-            if (!req(ins.dst != kInvalidVReg && ins.lhs != kInvalidVReg, "VERIFY_VEC_OPERAND_MISSING")) return false;
+            if (!req(ins.dst != kInvalidVReg && ins.lhs != kInvalidVReg,
+                     "VERIFY_VEC_OPERAND_MISSING")) {
+                return false;
+            }
             if (elem == VecElem::I64) return true;
-            if (elem == VecElem::F64) return req(opts.allow_fp_reassoc, "VERIFY_VEC_REDUCE_F64_DISABLED");
-            return req(false, "VERIFY_VEC_REDUCE_ELEM_INVALID");
+            return req(opts.allow_fp_reassoc, "VERIFY_VEC_REDUCE_F64_DISABLED");
         default:
             return true;
     }
@@ -431,27 +365,18 @@ bool verify_mach_program(const MachProgram& prog, TargetArch arch, CompileOption
             err = fmt_verify_err(arena, "VERIFY_I64_COND_OOB", "VERIFY_I64_COND_OOB_AT_%u", i);
             return false;
         }
-        if (ins.op == MachOp::RetPair) {
-            const auto rk = static_cast<RetKind>(ins.aux);
-            if ((rk != RetKind::PairI64 && rk != RetKind::F64Status && rk != RetKind::PairF64) ||
-                ins.lhs == kInvalidVReg || ins.rhs == kInvalidVReg) {
-                err = fmt_verify_err(arena, "VERIFY_RET_PAIR_INVALID", "VERIFY_RET_PAIR_INVALID_AT_%u", i);
-                return false;
-            }
-        }
         if (ins.op == MachOp::CallBundleEntry) {
-            if (ins.aux > uint8_t(RetKind::PairF64) || ins.target_label >= 255u) {
-                err = fmt_verify_err(arena, "VERIFY_BUNDLE_CALL_INVALID", "VERIFY_BUNDLE_CALL_INVALID_AT_%u", i);
+            if (ins.aux > static_cast<uint8_t>(RetKind::F64) ||
+                ins.target_label >= kMaxBundleEntries) {
+                err = fmt_verify_err(arena, "VERIFY_BUNDLE_CALL_INVALID",
+                                     "VERIFY_BUNDLE_CALL_INVALID_AT_%u", i);
                 return false;
             }
             if (static_cast<RetKind>(ins.aux) == RetKind::Void && ins.dst != kInvalidVReg) {
-                err = fmt_verify_err(arena, "VERIFY_VOID_CALL_DST", "VERIFY_VOID_CALL_DST_AT_%u", i);
+                err = fmt_verify_err(arena, "VERIFY_VOID_CALL_DST",
+                                     "VERIFY_VOID_CALL_DST_AT_%u", i);
                 return false;
             }
-        }
-        if (ins.op == MachOp::TailJumpBundleEntry && (ins.target_label >= 255u || ins.dst != kInvalidVReg)) {
-            err = fmt_verify_err(arena, "VERIFY_TAIL_JUMP_INVALID", "VERIFY_TAIL_JUMP_INVALID_AT_%u", i);
-            return false;
         }
         if (is_simd_op(ins.op) && !verify_vec_inst(arena, ins, i, opts, err)) {
             return false;
@@ -459,32 +384,26 @@ bool verify_mach_program(const MachProgram& prog, TargetArch arch, CompileOption
         if (!chk_v(ins.dst, mach_op_dst_bank(ins), i) ||
             !chk_v(ins.lhs, mach_op_lhs_bank(ins), i) ||
             !chk_v(ins.rhs, mach_op_rhs_bank(ins), i) ||
-            !chk_v(read_aux_vreg(ins), desc.aux_bank, i) ||
-            !chk_v(call_dst2(ins), mach_op_dst2_bank(ins), i)) {
+            !chk_v(read_aux_vreg(ins), desc.aux_bank, i)) {
             return false;
         }
         if (is_call_with_args(ins.op)) {
-            if (ins.num_call_args > kMaxCallArgs ||
-                size_t(ins.call_arg_off) + size_t(ins.num_call_args) > prog.call_arg_pool.size()) {
+            const size_t end_off = static_cast<size_t>(ins.call_arg_off) + ins.num_call_args;
+            if (ins.num_call_args > kMaxCallArgs || end_off > prog.call_arg_pool.size()) {
                 err = "VERIFY_CALL_ARITY_OOB";
                 return false;
             }
-            uint8_t cg = 0, cf = 0;
             for (uint16_t av : prog.call_args_of(ins)) {
                 if (av == kInvalidVReg || av >= prog.num_vregs) {
-                    err = fmt_verify_err(arena, "VERIFY_CALL_ARG_OOB", "VERIFY_CALL_ARG_OOB_AT_%u", i);
+                    err = fmt_verify_err(arena, "VERIFY_CALL_ARG_OOB",
+                                         "VERIFY_CALL_ARG_OOB_AT_%u", i);
                     return false;
                 }
-                const VRegBank ab = prog.vreg_bank(av);
-                if (ab == VRegBank::Vec) {
-                    err = fmt_verify_err(arena, "VERIFY_CALL_ARG_BANK", "VERIFY_CALL_ARG_BANK_AT_%u", i);
+                if (prog.vreg_bank(av) == VRegBank::Vec) {
+                    err = fmt_verify_err(arena, "VERIFY_CALL_ARG_BANK",
+                                         "VERIFY_CALL_ARG_BANK_AT_%u", i);
                     return false;
                 }
-                if (ab == VRegBank::Fpr64) ++cf; else ++cg;
-            }
-            if (ins.op == MachOp::TailJumpBundleEntry && (cg > 6u || cf > 8u)) {
-                err = "VERIFY_TAIL_JUMP_REG_ARITY_OOB";
-                return false;
             }
         }
     }
@@ -677,9 +596,10 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
         uint64_t* kill_r = &bb_kill[size_t(b) * words];
         for (uint32_t i = bbs[b].end; i-- > bbs[b].start;) {
             const auto& ins = prog.insts[i];
-            if (ins.dst != kInvalidVReg) { clr_bit(use_r, ins.dst); set_bit(kill_r, ins.dst); }
-            const uint16_t d2 = call_dst2(ins);
-            if (d2 != kInvalidVReg) { clr_bit(use_r, d2); set_bit(kill_r, d2); }
+            if (ins.dst != kInvalidVReg) {
+                clr_bit(use_r, ins.dst);
+                set_bit(kill_r, ins.dst);
+            }
             set_bit(use_r, ins.lhs);
             set_bit(use_r, ins.rhs);
             set_bit(use_r, read_aux_vreg(ins));
@@ -794,21 +714,20 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
             const auto& ins = prog.insts[i];
             const uint32_t ev_use = i * 2u;
             const uint32_t ev_def = i * 2u + 1u;
-            const uint16_t d2 = call_dst2(ins);
             const uint16_t aux_v = read_aux_vreg(ins);
 
-            // Live across returning call site = cur_live \ {dst, dst2}.
+            // Live across returning call site = cur_live \ {dst}.
             if (is_returning_call(ins.op)) {
                 const uint32_t ci = inst_to_call_slot[i];
                 const bool is_cold = (ins.is_cold_call != 0) || bb.is_cold;
-                uint64_t* cl_row = &call_live[size_t(ci) * words];
+                uint64_t* cl_row = &call_live[static_cast<size_t>(ci) * words];
                 for (size_t w = 0; w < words; ++w) {
                     uint64_t m = cur_live[w];
                     if (ins.dst < nv && (ins.dst >> 6) == w) m &= ~(1ULL << (ins.dst & 63));
-                    if (d2 < nv && (d2 >> 6) == w) m &= ~(1ULL << (d2 & 63));
                     cl_row[w] = m;
                     while (m) {
-                        const uint16_t v = uint16_t(w * 64u + unsigned(__builtin_ctzll(m)));
+                        const auto v = static_cast<uint16_t>(
+                            w * 64u + static_cast<unsigned>(__builtin_ctzll(m)));
                         ++any_xcalls[v];
                         if (!is_cold) ++hot_xcalls[v];
                         m &= (m - 1ULL);
@@ -818,7 +737,7 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
 
             // x86-64 variable shifts clobber rcx (reg 1).
             if (spec.arch == TargetArch::X86_64 &&
-                (ins.op == MachOp::ShlI64 || ins.op == MachOp::SarI64 || ins.op == MachOp::ShrU64)) {
+                (ins.op == MachOp::ShlI64 || ins.op == MachOp::SarI64)) {
                 if (ins.rhs < nv && pref_reg[ins.rhs] < 0) pref_reg[ins.rhs] = 1;
                 if (ins.dst < nv) forbidden_gpr[ins.dst] |= (1u << 1);
                 if (ins.lhs < nv && ins.lhs != ins.rhs) forbidden_gpr[ins.lhs] |= (1u << 1);
@@ -874,13 +793,6 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
                 single_def_idx[ins.dst] = i;
                 clr_bit(cur_live.data(), ins.dst);
             }
-            if (d2 < nv) {
-                touch_ev(d2, i, ev_def);
-                add_weight(d2, w_bb);
-                ++def_count[d2];
-                single_def_idx[d2] = i;
-                clr_bit(cur_live.data(), d2);
-            }
 
             // Uses at EarlyUse = 2*i.
             auto mark_use = [&](uint16_t u) noexcept {
@@ -896,14 +808,11 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
             for (uint16_t av : prog.call_args_of(ins)) mark_use(av);
 
             // Preferred return register hints.
-            if (ins.op == MachOp::RetI64 && ins.lhs < nv && pref_reg[ins.lhs] < 0) pref_reg[ins.lhs] = int8_t(spec.ret0_gpr);
-            if (ins.op == MachOp::RetF64 && ins.lhs < nv && pref_reg[ins.lhs] < 0) pref_reg[ins.lhs] = int8_t(spec.ret0_fpr);
-            if (ins.op == MachOp::RetPair) {
-                const auto rk = static_cast<RetKind>(ins.aux);
-                const bool f0 = (rk == RetKind::F64Status || rk == RetKind::PairF64);
-                const bool f1 = (rk == RetKind::PairF64);
-                if (ins.lhs < nv && pref_reg[ins.lhs] < 0) pref_reg[ins.lhs] = int8_t(f0 ? spec.ret0_fpr : spec.ret0_gpr);
-                if (ins.rhs < nv && pref_reg[ins.rhs] < 0) pref_reg[ins.rhs] = int8_t(f1 ? 1 : spec.ret1_gpr);
+            if (ins.op == MachOp::RetI64 && ins.lhs < nv && pref_reg[ins.lhs] < 0) {
+                pref_reg[ins.lhs] = static_cast<int8_t>(spec.ret0_gpr);
+            }
+            if (ins.op == MachOp::RetF64 && ins.lhs < nv && pref_reg[ins.lhs] < 0) {
+                pref_reg[ins.lhs] = static_cast<int8_t>(spec.ret0_fpr);
             }
         }
     }

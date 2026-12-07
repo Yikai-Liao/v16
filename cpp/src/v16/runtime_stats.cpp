@@ -23,9 +23,6 @@
 
 #include <stria/flat_map.hpp>
 
-#if defined(Py_GIL_DISABLED)
-#include "substrate/parallel_exec.hpp"
-#endif
 #include "entry_stub_table.hpp"
 #include "v16/direct_dispatch.hpp"
 #include "v16/flat_ssa.hpp"
@@ -149,14 +146,7 @@ public:
 
     void release_shard(ThreadStatsShard* s) noexcept {
         if (!s) return;
-#if defined(Py_GIL_DISABLED)
-        if (s->ft_jit_depth > 0u) {
-            s->ft_jit_depth = 0u;
-            v16::substrate::parallel_host_thread_leave();
-        }
-#else
         s->ft_jit_depth = 0u;
-#endif
         s->active_epoch.store(0, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(totals_mu_);
@@ -324,9 +314,6 @@ inline ThreadStatsShard* fast_tls_shard() noexcept {
 inline void ebr_reader_leave_shard(ThreadStatsShard* shard) noexcept {
     if (shard->ft_jit_depth > 0u && --shard->ft_jit_depth == 0u) {
         shard->active_epoch.store(0u, std::memory_order_release);
-#if defined(Py_GIL_DISABLED)
-        v16::substrate::parallel_host_thread_leave();
-#endif
     }
 }
 
@@ -461,9 +448,6 @@ void ebr_global_barrier() noexcept {
 void ebr_reader_enter() noexcept {
     auto* shard = fast_tls_shard();
     if (shard->ft_jit_depth++ == 0u) {
-#if defined(Py_GIL_DISABLED)
-        v16::substrate::parallel_host_thread_enter();
-#endif
         auto& st = mutable_ebr_state();
         const uint64_t ep = st.epoch.load(std::memory_order_acquire);
 #if defined(__linux__) && defined(SYS_membarrier)
@@ -514,9 +498,6 @@ V16StubEnterResult v16_stub_enter(
     }
     v16::CompiledPyUnit* unit = nullptr;
     if (shard->ft_jit_depth++ == 0u) {
-#if defined(Py_GIL_DISABLED)
-        v16::substrate::parallel_host_thread_enter();
-#endif
         auto& st = v16::mutable_ebr_state();
         const uint64_t ep = st.epoch.load(std::memory_order_acquire);
 #if defined(__linux__) && defined(SYS_membarrier)

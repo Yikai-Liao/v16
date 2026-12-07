@@ -15,7 +15,7 @@
 //      FPR+Vec coloring with ARM64 v8..v15 `any_xcalls` rules, and exact
 //      per-call `CallSaveMasks{gpr, fpr64, vec}`.
 //   3. `resolve_parallel_moves`: QBE cycle-breaking parallel move resolver
-//      eliminating `stage_base` stack round-trips on entry/calls/tail-jumps.
+//      eliminating `stage_base` stack round-trips on entry and calls.
 //
 // All scratch structures are arena-backed via `CompileArena` (zero heap allocs
 // in Production).
@@ -167,10 +167,6 @@ void resolve_parallel_moves(std::span<ParallelMove> moves, uint8_t scratch_reg,
 
 std::string hex_enc(const uint8_t* p, size_t n);
 
-[[nodiscard]] constexpr uint16_t call_dst2(const MachInst& ins) noexcept {
-    return (mach_op_dst2_bank(ins) != OpBank::None) ? ins.fn_vreg : kInvalidVReg;
-}
-
 bool verify_mach_program(const MachProgram& prog, TargetArch arch, CompileOptions opts,
                          const char*& err) noexcept;
 void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, CompileOptions opts,
@@ -219,7 +215,6 @@ struct Arm64Emitter {
     uint8_t ld_v(uint16_t v, uint8_t sc) noexcept;
     void st_v(uint16_t v, uint8_t s) noexcept;
     void bcond(uint8_t cc, uint16_t lbl, const char* nm) noexcept;
-    void emit_cbnz(uint8_t reg, uint16_t lbl, const char* nm) noexcept;
 };
 
 struct X64Emitter {

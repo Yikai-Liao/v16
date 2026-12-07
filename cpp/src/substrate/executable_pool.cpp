@@ -34,7 +34,7 @@ inline constexpr size_t K_MAX_CRASH_SYMS = 2048;
 inline constexpr size_t K_SLAB_BYTES = 2ULL << 20;
 inline constexpr size_t K_SUBPAGES_PER_SLAB = K_SLAB_BYTES / K_CODE_SUBPAGE_BYTES;
 inline constexpr size_t K_MAX_IDLE_SLABS = 1;
-inline constexpr size_t K_MAX_BUNDLE_ENTRIES = 255;
+inline constexpr size_t K_MAX_BUNDLE_ENTRIES = ExecutableCode::kMaxEntries;
 static_assert(K_SLAB_BYTES % K_CODE_SUBPAGE_BYTES == 0u);
 static_assert(K_SUBPAGES_PER_SLAB == 32u);
 } // namespace

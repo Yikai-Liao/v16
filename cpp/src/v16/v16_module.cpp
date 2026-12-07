@@ -8,7 +8,6 @@
 #include "substrate/diag_ledger.hpp"
 #include "substrate/executable_pool.hpp"
 #include "substrate/external_span_view.hpp"
-#include "substrate/parallel_exec.hpp"
 #include "substrate/simd_witness.hpp"
 #include "entry_stub_table.hpp"
 #include "external_span.hpp"
@@ -419,7 +418,12 @@ PyObject* py_stats(PyObject*, PyObject* args, PyObject* kwargs) {
         dset(d, "simd_step_f64", PyLong_FromSize_t(sw.step_f64()));
         dset(d, "simd_wide_threshold", PyLong_FromUnsignedLong(sw.wide_threshold));
         dset(d, "local_gc", PyUnicode_FromString(active_local_gc_label()));
-        dset(d, "parallel_backend", PyUnicode_FromString(v16::substrate::active_parallel_name()));
+#if defined(V16_HAS_UNIPAR)
+        constexpr const char* kParallelBackend = "unipar::executor[v4.0]";
+#else
+        constexpr const char* kParallelBackend = "inline::serial";
+#endif
+        dset(d, "parallel_backend", PyUnicode_FromString(kParallelBackend));
         return d;
     } catch (const std::exception& e) {
         PyErr_SetString(PyExc_RuntimeError, e.what());

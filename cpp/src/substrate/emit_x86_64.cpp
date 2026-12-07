@@ -389,24 +389,6 @@ void compile_x86_64(const MachProgram& prog, const RuntimeArchSpec& spec, const 
                       uint8_t(u), uint8_t(u >> 8), uint8_t(u >> 16), uint8_t(u >> 24)}, m);
         }
     };
-    auto emit_sib_store_u8 = [&](uint8_t base, uint8_t idx, uint8_t val_r, bool use_imm, uint8_t imm8) noexcept {
-        if ((idx & 7u) == 4u) {
-            if ((base & 7u) != 4u) { uint8_t t = base; base = idx; idx = t; }
-            else { e.rex_rr(0x89, idx, 11, "mov r11, idx"); idx = 11; }
-        }
-        uint8_t buf[12];
-        size_t n = 0;
-        const uint8_t rf = use_imm ? 0u : val_r;
-        const uint8_t rx = X64Emitter::rex(false, rf, base, idx);
-        if (rx != 0x40u || (!use_imm && val_r >= 4u)) buf[n++] = rx;
-        buf[n++] = use_imm ? 0xC6u : 0x88u;
-        const bool need_disp0 = ((base & 7u) == 5u);
-        buf[n++] = uint8_t((need_disp0 ? 0x44u : 0x04u) | ((rf & 7u) << 3));
-        buf[n++] = uint8_t(((idx & 7u) << 3) | (base & 7u));
-        if (need_disp0) buf[n++] = 0x00u;
-        if (use_imm) buf[n++] = imm8;
-        e.emit_v(buf, n, use_imm ? "mov [b+i], imm8" : "mov [b+i], r8");
-    };
     auto emit_ucomisd = [&](uint8_t rf, uint8_t rmf, const char* m) noexcept {
         if (use_vex) e.vex_rr(false, 1u, 1u, false, 0x2Eu, rf, 0u, rmf, m);
         else         e.sse_rr(0x66u, false, 0x2Eu, rf, rmf, m);
@@ -514,13 +496,13 @@ void compile_x86_64(const MachProgram& prog, const RuntimeArchSpec& spec, const 
         const uint32_t off = e.emit_b_lbl({0xE9, 0, 0, 0, 0}, "jmp", lbl);
         (void)fxs.push_back({off, di, lbl, 0});
     };
-    auto emit_epilogue = [&](bool do_ret) noexcept {
+    auto emit_epilogue = [&]() noexcept {
         for (uint8_t i = 0; i < nsg; ++i) {
-            e.emit_mem(0, true, true, 0x8B, 0, false, sg[i], 5, -int32_t((i + 1u) * 8u), "rest callee");
+            const int32_t disp = -static_cast<int32_t>((i + 1u) * 8u);
+            e.emit_mem(0, true, true, 0x8B, 0, false, sg[i], 5, disp, "rest callee");
         }
         if (plan.uses_ymm256) e.emit_b({0xC5u, 0xF8u, 0x77u}, "vzeroupper");
-        if (do_ret) e.emit_b({0x48, 0x89, 0xEC, 0x5D, 0xC3}, "leave; ret");
-        else        e.emit_b({0x48, 0x89, 0xEC, 0x5D}, "leave");
+        e.emit_b({0x48, 0x89, 0xEC, 0x5D, 0xC3}, "leave; ret");
     };
     auto vreg_move_src = [&](uint16_t v) noexcept -> MoveLoc {
         if (plan.is_remat(v)) return MoveLoc{MoveLoc::Kind::Remat, 0, int32_t(v), 0};
@@ -577,40 +559,87 @@ void compile_x86_64(const MachProgram& prog, const RuntimeArchSpec& spec, const 
                     if (plan.vregs[ins.dst].spilled) e.st_g(ins.dst, d);
                     break;
                 }
-                case MachOp::LoadI64:        { uint8_t b = e.ld_g(ins.lhs, 10), d = plan.vregs[ins.dst].spilled ? 11 : plan.vregs[ins.dst].phys_reg; e.emit_mem(0, true, true, 0x8B, 0, false, d, b, ins.imm32, "mov r64,[m]"); if (plan.vregs[ins.dst].spilled) e.st_g(ins.dst, d); break; }
-                case MachOp::LoadAcquireI64: { uint8_t b = e.ld_g(ins.lhs, 10), d = plan.vregs[ins.dst].spilled ? 11 : plan.vregs[ins.dst].phys_reg; e.emit_mem(0, true, true, 0x8B, 0, false, d, b, ins.imm32, "mov.acq r64,[m]"); if (plan.vregs[ins.dst].spilled) e.st_g(ins.dst, d); break; }
-                case MachOp::LoadU32:        { uint8_t b = e.ld_g(ins.lhs, 10), d = plan.vregs[ins.dst].spilled ? 11 : plan.vregs[ins.dst].phys_reg; e.emit_mem(0, false, false, 0x8B, 0, false, d, b, ins.imm32, "mov r32,[m]"); if (plan.vregs[ins.dst].spilled) e.st_g(ins.dst, d); break; }
-                case MachOp::LoadS32:        { uint8_t b = e.ld_g(ins.lhs, 10), d = plan.vregs[ins.dst].spilled ? 11 : plan.vregs[ins.dst].phys_reg; e.emit_mem(0, true, true, 0x63, 0, false, d, b, ins.imm32, "movsxd"); if (plan.vregs[ins.dst].spilled) e.st_g(ins.dst, d); break; }
-                case MachOp::LoadU16:        { uint8_t b = e.ld_g(ins.lhs, 10), d = plan.vregs[ins.dst].spilled ? 11 : plan.vregs[ins.dst].phys_reg; e.emit_mem(0, true, true, 0x0F, 0xB7, true, d, b, ins.imm32, "movzx u16"); if (plan.vregs[ins.dst].spilled) e.st_g(ins.dst, d); break; }
-                case MachOp::LoadU8:         { uint8_t b = e.ld_g(ins.lhs, 10), d = plan.vregs[ins.dst].spilled ? 11 : plan.vregs[ins.dst].phys_reg; e.emit_mem(0, true, true, 0x0F, 0xB6, true, d, b, ins.imm32, "movzx u8"); if (plan.vregs[ins.dst].spilled) e.st_g(ins.dst, d); break; }
-                case MachOp::StoreI64:        { uint8_t b = e.ld_g(ins.lhs, 10), v = e.ld_g(ins.rhs, 11); e.emit_mem(0, true, true, 0x89, 0, false, v, b, ins.imm32, "mov [m],r64"); break; }
-                case MachOp::StoreReleaseI64: { uint8_t b = e.ld_g(ins.lhs, 10), v = e.ld_g(ins.rhs, 11); e.emit_mem(0, true, true, 0x89, 0, false, v, b, ins.imm32, "mov.rel [m],r64"); break; }
-                case MachOp::StoreI32:        { uint8_t b = e.ld_g(ins.lhs, 10), v = e.ld_g(ins.rhs, 11); e.emit_mem(0, false, false, 0x89, 0, false, v, b, ins.imm32, "mov [m],r32"); break; }
-                case MachOp::StoreU8:         { uint8_t b = e.ld_g(ins.lhs, 10), v = e.ld_g(ins.rhs, 11); e.emit_mem(0, false, true, 0x88, 0, false, v, b, ins.imm32, "mov [m],r8"); break; }
-                case MachOp::StoreU8Idx: {
-                    const uint8_t b = e.ld_g(ins.lhs, 10), ix = e.ld_g(ins.rhs, 11);
-                    if (ins.fn_vreg != kInvalidVReg) {
-                        uint8_t v = plan.vregs[ins.fn_vreg].spilled ? 0xFF : plan.vregs[ins.fn_vreg].phys_reg;
-                        if (v == 0xFF) {
-                            if (b != 10) e.rex_rr(0x89, b, 10, "mov r10, b");
-                            e.rex_rr(0x01, ix, 10, "add r10, idx");
-                            v = e.ld_g(ins.fn_vreg, 11);
-                            e.emit_mem(0, false, true, 0x88, 0, false, v, 10, 0, "mov [r10], r8");
-                        } else {
-                            emit_sib_store_u8(b, ix, v, false, 0);
-                        }
-                    } else {
-                        emit_sib_store_u8(b, ix, 0, true, uint8_t(ins.imm32 & 0xFF));
-                    }
+                case MachOp::LoadI64: {
+                    const uint8_t b = e.ld_g(ins.lhs, 10);
+                    const uint8_t d =
+                        plan.vregs[ins.dst].spilled ? 11 : plan.vregs[ins.dst].phys_reg;
+                    e.emit_mem(0, true, true, 0x8B, 0, false, d, b, ins.imm32, "mov r64,[m]");
+                    if (plan.vregs[ins.dst].spilled) e.st_g(ins.dst, d);
                     break;
                 }
-                case MachOp::LoadF64:  { uint8_t b = e.ld_g(ins.lhs, 10), d = plan.vregs[ins.dst].spilled ? 14 : plan.vregs[ins.dst].phys_reg; e.load_f_mem(d, b, ins.imm32, use_vex ? "vmovsd xmm,[m]" : "movsd xmm,[m]"); if (plan.vregs[ins.dst].spilled) e.st_f(ins.dst, d); break; }
-                case MachOp::StoreF64: { uint8_t b = e.ld_g(ins.lhs, 10), v = e.ld_f(ins.rhs, 14); e.store_f_mem(v, b, ins.imm32, use_vex ? "vmovsd [m],xmm" : "movsd [m],xmm"); break; }
-                case MachOp::AddImmI64: case MachOp::SubImmI64: case MachOp::AndImmI64: {
-                    const uint8_t a = e.ld_g(ins.lhs, 10), d = plan.vregs[ins.dst].spilled ? 10 : plan.vregs[ins.dst].phys_reg;
+                case MachOp::LoadU32: {
+                    const uint8_t b = e.ld_g(ins.lhs, 10);
+                    const uint8_t d =
+                        plan.vregs[ins.dst].spilled ? 11 : plan.vregs[ins.dst].phys_reg;
+                    e.emit_mem(0, false, false, 0x8B, 0, false, d, b, ins.imm32, "mov r32,[m]");
+                    if (plan.vregs[ins.dst].spilled) e.st_g(ins.dst, d);
+                    break;
+                }
+                case MachOp::LoadS32: {
+                    const uint8_t b = e.ld_g(ins.lhs, 10);
+                    const uint8_t d =
+                        plan.vregs[ins.dst].spilled ? 11 : plan.vregs[ins.dst].phys_reg;
+                    e.emit_mem(0, true, true, 0x63, 0, false, d, b, ins.imm32, "movsxd");
+                    if (plan.vregs[ins.dst].spilled) e.st_g(ins.dst, d);
+                    break;
+                }
+                case MachOp::LoadU16: {
+                    const uint8_t b = e.ld_g(ins.lhs, 10);
+                    const uint8_t d =
+                        plan.vregs[ins.dst].spilled ? 11 : plan.vregs[ins.dst].phys_reg;
+                    e.emit_mem(0, true, true, 0x0F, 0xB7, true, d, b, ins.imm32, "movzx u16");
+                    if (plan.vregs[ins.dst].spilled) e.st_g(ins.dst, d);
+                    break;
+                }
+                case MachOp::LoadU8: {
+                    const uint8_t b = e.ld_g(ins.lhs, 10);
+                    const uint8_t d =
+                        plan.vregs[ins.dst].spilled ? 11 : plan.vregs[ins.dst].phys_reg;
+                    e.emit_mem(0, true, true, 0x0F, 0xB6, true, d, b, ins.imm32, "movzx u8");
+                    if (plan.vregs[ins.dst].spilled) e.st_g(ins.dst, d);
+                    break;
+                }
+                case MachOp::StoreI64: {
+                    const uint8_t b = e.ld_g(ins.lhs, 10);
+                    const uint8_t v = e.ld_g(ins.rhs, 11);
+                    e.emit_mem(0, true, true, 0x89, 0, false, v, b, ins.imm32, "mov [m],r64");
+                    break;
+                }
+                case MachOp::StoreI32: {
+                    const uint8_t b = e.ld_g(ins.lhs, 10);
+                    const uint8_t v = e.ld_g(ins.rhs, 11);
+                    e.emit_mem(0, false, false, 0x89, 0, false, v, b, ins.imm32, "mov [m],r32");
+                    break;
+                }
+                case MachOp::StoreU8: {
+                    const uint8_t b = e.ld_g(ins.lhs, 10);
+                    const uint8_t v = e.ld_g(ins.rhs, 11);
+                    e.emit_mem(0, false, true, 0x88, 0, false, v, b, ins.imm32, "mov [m],r8");
+                    break;
+                }
+                case MachOp::LoadF64: {
+                    const uint8_t b = e.ld_g(ins.lhs, 10);
+                    const uint8_t d =
+                        plan.vregs[ins.dst].spilled ? 14 : plan.vregs[ins.dst].phys_reg;
+                    e.load_f_mem(d, b, ins.imm32, use_vex ? "vmovsd xmm,[m]" : "movsd xmm,[m]");
+                    if (plan.vregs[ins.dst].spilled) e.st_f(ins.dst, d);
+                    break;
+                }
+                case MachOp::StoreF64: {
+                    const uint8_t b = e.ld_g(ins.lhs, 10);
+                    const uint8_t v = e.ld_f(ins.rhs, 14);
+                    e.store_f_mem(v, b, ins.imm32, use_vex ? "vmovsd [m],xmm" : "movsd [m],xmm");
+                    break;
+                }
+                case MachOp::AddImmI64:
+                case MachOp::AndImmI64: {
+                    const uint8_t a = e.ld_g(ins.lhs, 10);
+                    const uint8_t d =
+                        plan.vregs[ins.dst].spilled ? 10 : plan.vregs[ins.dst].phys_reg;
                     if (d != a) e.rex_rr(0x89, a, d, "mov");
-                    const uint8_t ext = (ins.op == MachOp::SubImmI64) ? 0xE8u : (ins.op == MachOp::AndImmI64 ? 0xE0u : 0xC0u);
-                    emit_alu_imm(ext, d, ins.imm32, ins.op == MachOp::AndImmI64 ? "and imm" : "alu imm");
+                    const uint8_t ext = (ins.op == MachOp::AndImmI64) ? 0xE0u : 0xC0u;
+                    emit_alu_imm(ext, d, ins.imm32,
+                                 ins.op == MachOp::AndImmI64 ? "and imm" : "add imm");
                     if (plan.vregs[ins.dst].spilled) e.st_g(ins.dst, d);
                     break;
                 }
@@ -647,39 +676,22 @@ void compile_x86_64(const MachProgram& prog, const RuntimeArchSpec& spec, const 
                     if (ins.op == MachOp::MulI64Ovf) e.jcc32(0x80, ins.target_label, "jo");
                     break;
                 }
-                case MachOp::ShlI64: case MachOp::ShrU64: case MachOp::SarI64: {
-                    if (ins.op == MachOp::ShrU64 && idx + 1 < blk.end) {
-                        const auto& nxt = prog.insts[idx + 1];
-                        if (nxt.op == MachOp::AndImmI64 && nxt.lhs == ins.dst && nxt.imm32 == 1 &&
-                            plan.vregs[ins.dst].live_start == idx && plan.vregs[ins.dst].live_end == idx + 1) {
-                            const uint8_t r_bits = e.ld_g(ins.lhs, 10), r_idx = e.ld_g(ins.rhs, 11);
-                            e.sse_rr(0, true, 0xA3, r_idx, r_bits, "bt");
-                            if (idx + 2 < blk.end &&
-                                (prog.insts[idx + 2].op == MachOp::BranchNonZero || prog.insts[idx + 2].op == MachOp::BranchZero) &&
-                                prog.insts[idx + 2].lhs == nxt.dst &&
-                                plan.vregs[nxt.dst].live_start == idx + 1 && plan.vregs[nxt.dst].live_end == idx + 2) {
-                                const auto& br = prog.insts[idx + 2];
-                                e.jcc32(br.op == MachOp::BranchNonZero ? 0x82 : 0x83, br.target_label,
-                                        br.op == MachOp::BranchNonZero ? "jc" : "jnc");
-                                idx += 2;
-                                break;
-                            }
-                            const uint8_t d = plan.vregs[nxt.dst].spilled ? 10 : plan.vregs[nxt.dst].phys_reg;
-                            e.emit_b({0x41, 0x0F, 0x92, 0xC2}, "setc r10b");
-                            e.sse_rr(0, true, 0xB6, d, 10, "movzx r64, r10b");
-                            if (plan.vregs[nxt.dst].spilled) e.st_g(nxt.dst, d);
-                            idx += 1;
-                            break;
-                        }
-                    }
+                case MachOp::ShlI64:
+                case MachOp::SarI64: {
                     uint8_t a = e.ld_g(ins.lhs, 10);
-                    const uint8_t b = e.ld_g(ins.rhs, 11), d = plan.vregs[ins.dst].spilled ? 10 : plan.vregs[ins.dst].phys_reg;
-                    if (a == 1) { e.rex_rr(0x89, 1, 10, "mov r10, rcx"); a = 10; }
+                    const uint8_t b = e.ld_g(ins.rhs, 11);
+                    const uint8_t d =
+                        plan.vregs[ins.dst].spilled ? 10 : plan.vregs[ins.dst].phys_reg;
+                    if (a == 1) {
+                        e.rex_rr(0x89, 1, 10, "mov r10, rcx");
+                        a = 10;
+                    }
                     if (b != 1) e.rex_rr(0x89, b, 1, "mov rcx");
                     if (d != a) e.rex_rr(0x89, a, d, "mov");
-                    const uint8_t ext = (ins.op == MachOp::ShlI64) ? 0xE0u : (ins.op == MachOp::ShrU64 ? 0xE8u : 0xF8u);
-                    e.emit_b({X64Emitter::rex(true, 0, d), 0xD3, uint8_t(ext | (d & 7u))},
-                             ins.op == MachOp::ShlI64 ? "shl cl" : (ins.op == MachOp::ShrU64 ? "shr cl" : "sar cl"));
+                    const uint8_t ext = (ins.op == MachOp::ShlI64) ? 0xE0u : 0xF8u;
+                    const uint8_t mr = static_cast<uint8_t>(ext | (d & 7u));
+                    e.emit_b({X64Emitter::rex(true, 0, d), 0xD3, mr},
+                             ins.op == MachOp::ShlI64 ? "shl cl" : "sar cl");
                     if (plan.vregs[ins.dst].spilled) e.st_g(ins.dst, d);
                     break;
                 }
@@ -702,7 +714,9 @@ void compile_x86_64(const MachProgram& prog, const RuntimeArchSpec& spec, const 
                     break;
                 }
                 case MachOp::CvtI64ToF64: {
-                    const uint8_t a = e.ld_g(ins.lhs, 10), d = plan.vregs[ins.dst].spilled ? 14 : plan.vregs[ins.dst].phys_reg;
+                    const uint8_t a = e.ld_g(ins.lhs, 10);
+                    const uint8_t d =
+                        plan.vregs[ins.dst].spilled ? 14 : plan.vregs[ins.dst].phys_reg;
                     if (use_vex) {
                         e.vex_rr(false, 1u, 1u, false, 0x57u, d, d, d, "vxorpd");
                         e.vex_rr(false, 3u, 1u, true, 0x2Au, d, d, a, "vcvtsi2sd");
@@ -712,25 +726,13 @@ void compile_x86_64(const MachProgram& prog, const RuntimeArchSpec& spec, const 
                     if (plan.vregs[ins.dst].spilled) e.st_f(ins.dst, d);
                     break;
                 }
-                case MachOp::CvtF64ToI64: {
-                    const uint8_t a = e.ld_f(ins.lhs, 14), d = plan.vregs[ins.dst].spilled ? 10 : plan.vregs[ins.dst].phys_reg;
-                    if (use_vex) e.vex_rr(false, 3u, 1u, true, 0x2Cu, d, 0u, a, "vcvttsd2si");
-                    else         e.sse_rr(0xF2, true, 0x2C, d, a, "cvttsd2si");
-                    if (plan.vregs[ins.dst].spilled) e.st_g(ins.dst, d);
-                    break;
-                }
                 case MachOp::BitcastF64ToI64: {
-                    const uint8_t a = e.ld_f(ins.lhs, 14), d = plan.vregs[ins.dst].spilled ? 10 : plan.vregs[ins.dst].phys_reg;
+                    const uint8_t a = e.ld_f(ins.lhs, 14);
+                    const uint8_t d =
+                        plan.vregs[ins.dst].spilled ? 10 : plan.vregs[ins.dst].phys_reg;
                     if (use_vex) e.vex_rr(false, 1u, 1u, true, 0x7Eu, a, 0u, d, "vmovq r64, xmm");
                     else         e.sse_rr(0x66, true, 0x7E, a, d, "movq r64, xmm");
                     if (plan.vregs[ins.dst].spilled) e.st_g(ins.dst, d);
-                    break;
-                }
-                case MachOp::BitcastI64ToF64: {
-                    const uint8_t a = e.ld_g(ins.lhs, 10), d = plan.vregs[ins.dst].spilled ? 14 : plan.vregs[ins.dst].phys_reg;
-                    if (use_vex) e.vex_rr(false, 1u, 1u, true, 0x6Eu, d, 0u, a, "vmovq xmm, r64");
-                    else         e.sse_rr(0x66, true, 0x6E, d, a, "movq xmm, r64");
-                    if (plan.vregs[ins.dst].spilled) e.st_f(ins.dst, d);
                     break;
                 }
                 case MachOp::AddF64: case MachOp::SubF64: case MachOp::MulF64: case MachOp::DivF64: {
@@ -852,131 +854,135 @@ void compile_x86_64(const MachProgram& prog, const RuntimeArchSpec& spec, const 
                     }
                     break;
                 }
-                case MachOp::TailJumpBundleEntry: {
-                    const auto args = prog.call_args_of(ins);
-                    ParallelMove gm[kMaxCallArgs]{};
-                    ParallelMove fm[kMaxCallArgs]{};
-                    size_t ng = 0, nf = 0;
-                    uint8_t gi = 0, fi = 0;
-                    for (uint16_t av : args) {
-                        if (prog.vreg_bank(av) == VRegBank::Fpr64) {
-                            fm[nf++] = {MoveLoc{MoveLoc::Kind::Reg, spec.arg_fprs[fi++], 0, 0}, vreg_move_src(av)};
-                        } else {
-                            gm[ng++] = {MoveLoc{MoveLoc::Kind::Reg, spec.arg_gprs[gi++], 0, 0}, vreg_move_src(av)};
-                        }
-                    }
-                    resolve_parallel_moves(std::span<ParallelMove>(gm, ng), 10u, emit_gpr_pmove);
-                    resolve_parallel_moves(std::span<ParallelMove>(fm, nf), 14u, emit_fpr_pmove);
-                    emit_epilogue(false);
-                    const uint32_t off = e.emit_b_bundle({0xE9, 0, 0, 0, 0}, "jmp", ins.target_label);
-                    (void)relocs.push_back({off + 1u, uint8_t(ins.target_label), BundleRelocKind::X64Rel32});
-                    break;
-                }
-                case MachOp::CallConstPtrI64: case MachOp::CallRegI64:
-                case MachOp::CallConstPtrF64: case MachOp::CallConstPtrBoxF64:
-                case MachOp::CallSelfI64:     case MachOp::CallSelfF64:
+                case MachOp::CallConstPtrI64:
+                case MachOp::CallConstPtrF64:
+                case MachOp::CallConstPtrBoxF64:
+                case MachOp::CallSelfI64:
+                case MachOp::CallSelfF64:
                 case MachOp::CallBundleEntry: {
                     const auto sv = plan.call_saves[idx];
                     const auto args = prog.call_args_of(ins);
-                    const uint16_t dst2 = call_dst2(ins);
                     const bool ret_flt = mach_op_dst_bank(ins) == OpBank::Fpr64;
-                    const bool ret2_flt = mach_op_dst2_bank(ins) == OpBank::Fpr64;
 
-                    // 1. Save live caller-saved GPRs, FPR64s, and aligned Vec regs first (zero reg clobber).
                     int32_t sslot = 0;
-                    for (uint8_t r = 0; r < 16; ++r) if ((sv.gpr >> r) & 1u) e.emit_mem(0, true, true, 0x89, 0, false, r, 5, -(save_base + (sslot++) * 8), "save caller_gpr");
-                    for (uint8_t r = 0; r < 16; ++r) if ((sv.fpr64 >> r) & 1u) e.store_f_mem(r, 5, -(save_base + (sslot++) * 8), "save caller_xmm");
+                    for (uint8_t r = 0; r < 16; ++r) {
+                        if ((sv.gpr >> r) & 1u) {
+                            e.emit_mem(0, true, true, 0x89, 0, false, r, 5,
+                                       -(save_base + (sslot++) * 8), "save caller_gpr");
+                        }
+                    }
+                    for (uint8_t r = 0; r < 16; ++r) {
+                        if ((sv.fpr64 >> r) & 1u) {
+                            e.store_f_mem(r, 5, -(save_base + (sslot++) * 8), "save caller_xmm");
+                        }
+                    }
                     uint32_t vslot = 0;
-                    for (uint8_t r = 0; r < 16; ++r) if ((sv.vec >> r) & 1u) e.store_v_aligned(r, 4, int32_t(vec_save_base + (vslot++) * eff_vb), "save caller_vec");
+                    for (uint8_t r = 0; r < 16; ++r) {
+                        if ((sv.vec >> r) & 1u) {
+                            const auto voff =
+                                static_cast<int32_t>(vec_save_base + (vslot++) * eff_vb);
+                            e.store_v_aligned(r, 4, voff, "save caller_vec");
+                        }
+                    }
 
-                    // 2. Transfer call arguments (+ fn_vreg -> r11) via QBE ParallelMoveResolver.
-                    ParallelMove gm[kMaxCallArgs + 1]{};
+                    ParallelMove gm[kMaxCallArgs]{};
                     ParallelMove fm[kMaxCallArgs]{};
                     size_t ng = 0, nf = 0;
-                    if (ins.op == MachOp::CallRegI64) {
-                        gm[ng++] = {MoveLoc{MoveLoc::Kind::Reg, 11u, 0, 0}, vreg_move_src(ins.fn_vreg)};
-                    }
                     uint8_t gi = 0, fi = 0, si = 0;
                     for (uint16_t av : args) {
                         const MoveLoc src = vreg_move_src(av);
                         if (prog.vreg_bank(av) == VRegBank::Fpr64) {
                             const MoveLoc dst = (fi < spec.num_arg_fprs)
                                 ? MoveLoc{MoveLoc::Kind::Reg, spec.arg_fprs[fi++], 0, 0}
-                                : MoveLoc{MoveLoc::Kind::Mem, 0, int32_t((si++) * 8u), 2};
+                                : MoveLoc{MoveLoc::Kind::Mem, 0,
+                                          static_cast<int32_t>((si++) * 8u), 2};
                             fm[nf++] = {dst, src};
                         } else {
                             const MoveLoc dst = (gi < spec.num_arg_gprs)
                                 ? MoveLoc{MoveLoc::Kind::Reg, spec.arg_gprs[gi++], 0, 0}
-                                : MoveLoc{MoveLoc::Kind::Mem, 0, int32_t((si++) * 8u), 2};
+                                : MoveLoc{MoveLoc::Kind::Mem, 0,
+                                          static_cast<int32_t>((si++) * 8u), 2};
                             gm[ng++] = {dst, src};
                         }
                     }
                     resolve_parallel_moves(std::span<ParallelMove>(gm, ng), 10u, emit_gpr_pmove);
                     resolve_parallel_moves(std::span<ParallelMove>(fm, nf), 14u, emit_fpr_pmove);
 
-                    // 3. Emit `vzeroupper` before ALL non-self calls (including CallBundleEntry!).
-                    if (plan.uses_ymm256 && ins.op != MachOp::CallSelfI64 && ins.op != MachOp::CallSelfF64) {
+                    if (plan.uses_ymm256 && ins.op != MachOp::CallSelfI64 &&
+                        ins.op != MachOp::CallSelfF64) {
                         e.emit_b({0xC5u, 0xF8u, 0x77u}, "vzeroupper");
                     }
 
-                    // 4. Emit call.
                     if (ins.op == MachOp::CallSelfI64 || ins.op == MachOp::CallSelfF64) {
-                        const int64_t rel64 = -int64_t(e.code_pos() + 5u);
+                        const int64_t rel64 = -static_cast<int64_t>(e.code_pos() + 5u);
                         if (rel64 < INT32_MIN || rel64 > INT32_MAX) {
                             out.error = "BRANCH_DISP_OVERFLOW_X86_64";
                             return;
                         }
-                        const int32_t rel = static_cast<int32_t>(rel64);
-                        e.emit_b({0xE8, uint8_t(rel), uint8_t(rel >> 8), uint8_t(rel >> 16), uint8_t(rel >> 24)}, "call self");
+                        const auto rel = static_cast<uint32_t>(static_cast<int32_t>(rel64));
+                        e.emit_b({0xE8, static_cast<uint8_t>(rel), static_cast<uint8_t>(rel >> 8),
+                                  static_cast<uint8_t>(rel >> 16), static_cast<uint8_t>(rel >> 24)},
+                                 "call self");
                     } else if (ins.op == MachOp::CallBundleEntry) {
-                        const uint32_t off = e.emit_b_bundle({0xE8, 0, 0, 0, 0}, "call", ins.target_label);
-                        (void)relocs.push_back({off + 1u, uint8_t(ins.target_label), BundleRelocKind::X64Rel32});
-                    } else if (ins.op == MachOp::CallRegI64) {
-                        e.emit_b({0x41, 0xFF, 0xD3}, "call r11");
+                        const uint32_t off =
+                            e.emit_b_bundle({0xE8, 0, 0, 0, 0}, "call", ins.target_label);
+                        [[maybe_unused]] const bool ok = relocs.push_back(
+                            {off + 1u, static_cast<uint8_t>(ins.target_label),
+                             BundleRelocKind::X64Rel32});
                     } else {
-                        const int32_t disp = int32_t(ins.const_idx * 8) - int32_t(raw.size() + 6u);
-                        e.emit_b({0xFF, 0x15, uint8_t(disp), uint8_t(disp >> 8), uint8_t(disp >> 16), uint8_t(disp >> 24)}, "call [rip]");
+                        const int32_t disp = static_cast<int32_t>(ins.const_idx * 8u) -
+                                             static_cast<int32_t>(raw.size() + 6u);
+                        const auto du = static_cast<uint32_t>(disp);
+                        e.emit_b({0xFF, 0x15, static_cast<uint8_t>(du),
+                                  static_cast<uint8_t>(du >> 8), static_cast<uint8_t>(du >> 16),
+                                  static_cast<uint8_t>(du >> 24)},
+                                 "call [rip]");
                     }
 
-                    // 5. Capture returns, restore caller-saved regs, commit results.
-                    if (ins.dst != kInvalidVReg) { if (ret_flt) e.mov_f(14, 0); else e.rex_rr(0x89, 0, 10, "mov r10, rax"); }
-                    if (dst2 != kInvalidVReg) { if (ret2_flt) e.mov_f(15, 1); else e.rex_rr(0x89, spec.ret1_gpr, 11, "mov r11, rdx"); }
+                    if (ins.dst != kInvalidVReg) {
+                        if (ret_flt) e.mov_f(14, 0);
+                        else         e.rex_rr(0x89, 0, 10, "mov r10, rax");
+                    }
                     sslot = 0;
-                    for (uint8_t r = 0; r < 16; ++r) if ((sv.gpr >> r) & 1u) e.emit_mem(0, true, true, 0x8B, 0, false, r, 5, -(save_base + (sslot++) * 8), "rest caller_gpr");
-                    for (uint8_t r = 0; r < 16; ++r) if ((sv.fpr64 >> r) & 1u) e.load_f_mem(r, 5, -(save_base + (sslot++) * 8), "rest caller_xmm");
-                    vslot = 0;
-                    for (uint8_t r = 0; r < 16; ++r) if ((sv.vec >> r) & 1u) e.load_v_aligned(r, 4, int32_t(vec_save_base + (vslot++) * eff_vb), "rest caller_vec");
-                    if (ins.dst != kInvalidVReg) { if (ret_flt) e.st_f(ins.dst, 14); else e.st_g(ins.dst, 10); }
-                    if (dst2 != kInvalidVReg) { if (ret2_flt) e.st_f(dst2, 15); else e.st_g(dst2, 11); }
-                    break;
-                }
-                case MachOp::RetI64: { if (ins.lhs != kInvalidVReg) { const uint8_t r = e.ld_g(ins.lhs, 10); if (r != 0) e.rex_rr(0x89, r, 0, "mov rax"); } emit_epilogue(true); break; }
-                case MachOp::RetF64: { if (ins.lhs != kInvalidVReg) { const uint8_t r = e.ld_f(ins.lhs, 14); e.mov_f(0, r); } emit_epilogue(true); break; }
-                case MachOp::RetPair: {
-                    const auto rk = static_cast<RetKind>(ins.aux);
-                    if (rk == RetKind::PairF64) {
-                        const uint8_t f0 = e.ld_f(ins.lhs, 14), f1 = e.ld_f(ins.rhs, 15);
-                        if (f1 == 0) {
-                            if (f0 == 1) { e.mov_f(14, 0); e.mov_f(0, 1); e.mov_f(1, 14); }
-                            else { e.mov_f(1, 0); e.mov_f(0, f0); }
-                        } else {
-                            e.mov_f(0, f0); e.mov_f(1, f1);
-                        }
-                    } else if (rk == RetKind::F64Status) {
-                        const uint8_t rf = e.ld_f(ins.lhs, 14), rs = e.ld_g(ins.rhs, 10);
-                        e.mov_f(0, rf);
-                        if (rs != spec.ret1_gpr) e.rex_rr(0x89, rs, spec.ret1_gpr, "mov rdx");
-                    } else {
-                        const uint8_t r0 = e.ld_g(ins.lhs, 10), r1 = e.ld_g(ins.rhs, 11);
-                        if (r1 == 0) {
-                            if (r0 == spec.ret1_gpr) { e.rex_rr(0x89, 0, 10, "mov r10, rax"); e.rex_rr(0x89, spec.ret1_gpr, 0, "mov rax, rdx"); e.rex_rr(0x89, 10, spec.ret1_gpr, "mov rdx, r10"); }
-                            else { e.rex_rr(0x89, 0, spec.ret1_gpr, "mov rdx, rax"); if (r0 != 0) e.rex_rr(0x89, r0, 0, "mov rax"); }
-                        } else {
-                            if (r0 != 0) e.rex_rr(0x89, r0, 0, "mov rax");
-                            if (r1 != spec.ret1_gpr) e.rex_rr(0x89, r1, spec.ret1_gpr, "mov rdx");
+                    for (uint8_t r = 0; r < 16; ++r) {
+                        if ((sv.gpr >> r) & 1u) {
+                            e.emit_mem(0, true, true, 0x8B, 0, false, r, 5,
+                                       -(save_base + (sslot++) * 8), "rest caller_gpr");
                         }
                     }
-                    emit_epilogue(true);
+                    for (uint8_t r = 0; r < 16; ++r) {
+                        if ((sv.fpr64 >> r) & 1u) {
+                            e.load_f_mem(r, 5, -(save_base + (sslot++) * 8), "rest caller_xmm");
+                        }
+                    }
+                    vslot = 0;
+                    for (uint8_t r = 0; r < 16; ++r) {
+                        if ((sv.vec >> r) & 1u) {
+                            const auto voff =
+                                static_cast<int32_t>(vec_save_base + (vslot++) * eff_vb);
+                            e.load_v_aligned(r, 4, voff, "rest caller_vec");
+                        }
+                    }
+                    if (ins.dst != kInvalidVReg) {
+                        if (ret_flt) e.st_f(ins.dst, 14);
+                        else         e.st_g(ins.dst, 10);
+                    }
+                    break;
+                }
+                case MachOp::RetI64: {
+                    if (ins.lhs != kInvalidVReg) {
+                        const uint8_t r = e.ld_g(ins.lhs, 10);
+                        if (r != 0) e.rex_rr(0x89, r, 0, "mov rax");
+                    }
+                    emit_epilogue();
+                    break;
+                }
+                case MachOp::RetF64: {
+                    if (ins.lhs != kInvalidVReg) {
+                        const uint8_t r = e.ld_f(ins.lhs, 14);
+                        e.mov_f(0, r);
+                    }
+                    emit_epilogue();
                     break;
                 }
                 default: break;
