@@ -50,9 +50,15 @@ double trig_energy(std::int64_t n, double step) noexcept {
     return acc;
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
+[[gnu::optimize("fp-contract=off")]]
+#endif
 double dot_f64_scalar(
     nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> a,
     nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> b) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
     const std::size_t n = std::min(a.shape(0), b.shape(0));
     const double* pa = a.data();
     const double* pb = b.data();
@@ -95,20 +101,37 @@ double default_order_key(const CppOrder* o) {
 
 class OrderBatch {
 public:
-    OrderBatch(const std::vector<std::tuple<double, double, std::int64_t>>& items, std::size_t copies)
-        : items_(items.size()) {
+    OrderBatch(const std::vector<std::tuple<double, double, std::int64_t>>& items,
+               std::size_t copies)
+        : items_(items.size()), decorated_(items.size()) {
         for (std::size_t i = 0; i < items.size(); ++i) {
-            items_[i] = CppOrder{std::get<0>(items[i]), std::get<1>(items[i]), std::get<2>(items[i])};
+            items_[i] = CppOrder{
+                std::get<0>(items[i]), std::get<1>(items[i]), std::get<2>(items[i])};
         }
-        reset(copies);
+        reset_epoch(copies, 0U);
     }
 
-    void reset(std::size_t copies) {
+    void reset(std::size_t copies) { reset_epoch(copies, 0U); }
+
+    void reset_epoch(std::size_t copies, std::size_t seq_base) {
+        const std::size_t n = items_.size();
+        batch_storage_.resize(copies);
         batches_.resize(copies);
-        for (auto& vec : batches_) {
-            vec.resize(items_.size());
-            for (std::size_t i = 0; i < items_.size(); ++i) {
-                vec[i] = &items_[i];
+        decorated_.resize(n);
+        for (std::size_t b = 0; b < copies; ++b) {
+            auto& store = batch_storage_[b];
+            store = items_;
+            const std::size_t seq = seq_base + b;
+            if (n > 0U && seq > 0U) {
+                const std::size_t slot = (seq * 131U) % n;
+                const double delta =
+                    static_cast<double>(((seq * 17U) % 97U) + 1U) * 0.125;
+                store[slot].bonus += delta;
+            }
+            auto& vec = batches_[b];
+            vec.resize(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                vec[i] = &store[i];
             }
         }
     }
@@ -117,37 +140,47 @@ public:
         volatile KeyCallbackFn cb = &default_order_key;
         KeyCallbackFn key_fn = cb;
         for (auto& vec : batches_) {
-            std::stable_sort(vec.begin(), vec.end(), [key_fn](const CppOrder* a, const CppOrder* b) {
-                return key_fn(a) < key_fn(b);
-            });
+            const std::size_t n = vec.size();
+            for (std::size_t i = 0; i < n; ++i) {
+                decorated_[i] = {key_fn(vec[i]), vec[i]};
+            }
+            std::stable_sort(
+                decorated_.begin(),
+                decorated_.begin() + static_cast<std::ptrdiff_t>(n),
+                [](const KeyPair& a, const KeyPair& b) { return a.first < b.first; });
+            for (std::size_t i = 0; i < n; ++i) {
+                vec[i] = decorated_[i].second;
+            }
         }
+    }
+
+    std::vector<std::int64_t> summary_tags_at(std::size_t copy_idx) const {
+        if (copy_idx >= batches_.size() || batches_[copy_idx].empty()) return {};
+        const auto& arr = batches_[copy_idx];
+        std::uint64_t h = 0x9E3779B97F4A7C15ULL;
+        for (std::size_t i = 0; i < arr.size(); ++i) {
+            const auto term =
+                static_cast<std::uint64_t>(arr[i]->tag) + static_cast<std::uint64_t>(i + 1U);
+            h = ((h * 1315423911ULL) ^ term) & 0x7FFFFFFFFFFFFFFFULL;
+        }
+        const std::size_t n = arr.size();
+        return {arr.front()->tag,
+                arr[n / 2]->tag,
+                arr.back()->tag,
+                static_cast<std::int64_t>(h)};
     }
 
     std::vector<std::int64_t> summary_tags() const {
-        if (batches_.empty() || batches_.back().empty()) return {};
-        const auto fold_vec = [](const std::vector<const CppOrder*>& arr) noexcept -> std::int64_t {
-            std::uint64_t h = 0x9E3779B97F4A7C15ULL;
-            for (std::size_t i = 0; i < arr.size(); ++i) {
-                const auto term =
-                    static_cast<std::uint64_t>(arr[i]->tag) + static_cast<std::uint64_t>(i + 1U);
-                h = ((h * 1315423911ULL) ^ term) & 0x7FFFFFFFFFFFFFFFULL;
-            }
-            return static_cast<std::int64_t>(h);
-        };
-        const auto& arr = batches_.back();
-        const std::int64_t expected_fold = fold_vec(arr);
-        for (std::size_t b = 0; b + 1U < batches_.size(); ++b) {
-            if (fold_vec(batches_[b]) != expected_fold) {
-                return {-1};
-            }
-        }
-        const std::size_t n = arr.size();
-        return {arr.front()->tag, arr[n / 2]->tag, arr.back()->tag, expected_fold};
+        if (batches_.empty()) return {};
+        return summary_tags_at(batches_.size() - 1U);
     }
 
 private:
+    using KeyPair = std::pair<double, const CppOrder*>;
     std::vector<CppOrder> items_;
+    std::vector<std::vector<CppOrder>> batch_storage_;
     std::vector<std::vector<const CppOrder*>> batches_;
+    std::vector<KeyPair> decorated_;
 };
 
 // ----------------------------------------------------------------------------
@@ -232,6 +265,9 @@ inline void write_vlq(std::vector<std::uint8_t>& out, std::uint32_t delta) {
     }
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
+[[gnu::optimize("fp-contract=off")]]
+#endif
 std::tuple<nb::bytes, std::int64_t, std::uint64_t, double> midi_smf_roundtrip(nb::bytes smf_data) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -674,6 +710,8 @@ NB_MODULE(_bench_ref, m) {
         .def(nb::init<const std::vector<std::tuple<double, double, std::int64_t>>&, std::size_t>(),
              nb::arg("items"), nb::arg("copies") = 1)
         .def("reset", &OrderBatch::reset)
+        .def("reset_epoch", &OrderBatch::reset_epoch)
         .def("sort_all", &OrderBatch::sort_all)
-        .def("summary_tags", &OrderBatch::summary_tags);
+        .def("summary_tags", &OrderBatch::summary_tags)
+        .def("summary_tags_at", &OrderBatch::summary_tags_at);
 }
