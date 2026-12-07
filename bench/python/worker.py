@@ -63,10 +63,30 @@ class SlottedOrder:
         self.bonus = bonus
         self.tag = tag
 
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, SlottedOrder) and (
-            self.tag == other.tag and self.score == other.score and self.bonus == other.bonus
-        )
+
+class PriorityOrder(SlottedOrder):
+    __slots__ = ("tier",)
+
+    def __init__(self, score: float, bonus: float, tag: int, tier: int) -> None:
+        super().__init__(score, bonus, tag)
+        self.tier = tier
+
+
+class PlainOrder:
+    def __init__(self, score: float, bonus: float, tag: int, label: str) -> None:
+        self.score = score
+        self.bonus = bonus
+        self.tag = tag
+        if (tag & 1) == 0:
+            self.label = label
+
+
+def _fold_order_tags(items: list) -> int:
+    h = 0x9E3779B97F4A7C15
+    for idx, obj in enumerate(items):
+        term = (int(obj.tag) + idx + 1) & 0xFFFFFFFFFFFFFFFF
+        h = ((h * 1315423911) ^ term) & 0x7FFFFFFFFFFFFFFF
+    return h
 
 
 # ----------------------------------------------------------------------------
@@ -158,9 +178,18 @@ def run_spectral_norm(n: int, u0: float) -> float:
     return math.sqrt(v_bv / vv)
 
 
-def run_jacobi_2d(steps: int, n: int, bias: float) -> float:
+def _make_jacobi_templates(
+    n: int, bias: float
+) -> tuple[list[list[float]], list[list[float]]]:
     a = [[(i * (j + 2.0) + bias) / n for j in range(n)] for i in range(n)]
     b = [[(i * (j + 3.0) + bias) / n for j in range(n)] for i in range(n)]
+    return (a, b)
+
+
+def run_jacobi_2d_grid(
+    a: list[list[float]], b: list[list[float]], steps: int
+) -> float:
+    n = len(a)
     for _ in range(steps):
         for i in range(1, n - 1):
             ai = a[i]
@@ -176,7 +205,13 @@ def run_jacobi_2d(steps: int, n: int, bias: float) -> float:
             bip1 = b[i + 1]
             for j in range(1, n - 1):
                 ai[j] = 0.2 * (bi[j] + bi[j - 1] + bi[j + 1] + bip1[j] + bim1[j])
-    return a[n // 2][n // 2] + a[n // 3][n // 3]
+    checksum = 0.0
+    for i in range(1, n - 1):
+        row = a[i]
+        wi = i * 0.03125 + 0.5
+        for j in range(1, n - 1):
+            checksum += row[j] * (wi + (j & 7) * 0.0625)
+    return checksum
 
 
 # ----------------------------------------------------------------------------
@@ -205,11 +240,15 @@ def run_storage_and_trees(seed_val: int) -> int:
     return st._count + t_sum
 
 
-def run_fannkuch_redux(n: int, rot: int) -> int:
+def run_fannkuch_redux(n: int, rot: int, tap_limit: int = 64) -> int:
     perm1 = [(i + rot) % n for i in range(n)]
+    if (tap_limit & 1) == 1:
+        perm1[0], perm1[1] = perm1[1], perm1[0]
     count = [0] * n
     max_flips = 0
     checksum = 0
+    prefix_trace = 0
+    visited = 0
     r = n
     sign = 1
     while True:
@@ -218,8 +257,8 @@ def run_fannkuch_redux(n: int, rot: int) -> int:
             r -= 1
         perm = perm1[:]
         f = perm[0]
+        flips = 0
         if f != 0:
-            flips = 0
             while f != 0:
                 perm[: f + 1] = perm[f::-1]
                 flips += 1
@@ -227,9 +266,12 @@ def run_fannkuch_redux(n: int, rot: int) -> int:
             if flips > max_flips:
                 max_flips = flips
             checksum += flips if sign > 0 else -flips
+        if visited < tap_limit:
+            prefix_trace = ((prefix_trace * 131) + flips * 17 + perm1[rot % n]) & 0xFFFFFF
+        visited += 1
         while True:
             if r == n:
-                return (checksum << 8) ^ max_flips
+                return (checksum << 32) ^ (prefix_trace << 8) ^ max_flips
             p0 = perm1[0]
             i = 0
             while i < r:
@@ -259,7 +301,17 @@ def _cold_template(n: int, bias: int) -> int:
     acc = 0
     for i in range(n):
         if (i & 3) == 0:
-            acc += (i + bias) * 5
+            acc += (i + bias) * 5 + 257
+        else:
+            acc ^= i + bias
+    return acc
+
+
+def _cold_ref_eval(n: int, bias: int, addend: int) -> int:
+    acc = 0
+    for i in range(n):
+        if (i & 3) == 0:
+            acc += (i + bias) * 5 + addend
         else:
             acc ^= i + bias
     return acc
@@ -694,10 +746,16 @@ def _build_dict_event_stream(seed: int) -> list[tuple[int, int, int, int, int]]:
     return stream
 
 
-def run_dict_event_group(events: list[tuple[int, int, int, int, int]]) -> int:
-    """Group and aggregate events across local dicts (insert/update/del) and module dicts."""
+_INSTR_SECTIONS: tuple[str, ...] = ("woodwind", "brass", "strings", "perc")
+
+
+def run_dict_event_group(
+    events: list[tuple[int, int, int, int, int]],
+) -> tuple[int, int, int]:
+    """Group and aggregate events across heterogeneous local dicts and module dicts."""
     active: dict[tuple[int, int], int] = {}
-    grouped: dict[tuple[int, int], int] = {}
+    grouped: dict[tuple[str, int], int] = {}
+    section_totals: dict[str, int] = {name: 0 for name in _INSTR_SECTIONS}
     window: dict[tuple[int, int], int] = {}
     _MODULE_BAR_SUMMARY.clear()
 
@@ -705,16 +763,19 @@ def run_dict_event_group(events: list[tuple[int, int, int, int, int]]) -> int:
     last_bar = 0
     for tick, ch, kind, key_id, val in events:
         ch_w = _MODULE_CHANNEL_WEIGHTS[ch]
+        sec = _INSTR_SECTIONS[ch & 3]
         bar = tick >> 9
         if kind == 1:
             nkey = (ch, key_id)
             active[nkey] = (tick << 8) | val
             wkey = (ch, bar)
             prev = window.get(wkey)
+            gain = val * ch_w
             if prev is None:
-                window[wkey] = val * ch_w
+                window[wkey] = gain
             else:
-                window[wkey] = prev + val * ch_w
+                window[wkey] = prev + gain
+            section_totals[sec] = section_totals[sec] + gain
         elif kind == 0:
             nkey = (ch, key_id)
             packed = active.pop(nkey, -1)
@@ -722,11 +783,11 @@ def run_dict_event_group(events: list[tuple[int, int, int, int, int]]) -> int:
                 start_tick = packed >> 8
                 start_vel = packed & 0xFF
                 dur = tick - start_tick
-                gkey = (ch, key_id % 12)
+                gkey = (sec, (ch << 4) | (key_id % 12))
                 grouped[gkey] = grouped.get(gkey, 0) + dur * start_vel * ch_w
         else:
             bias = _MODULE_CC_BIAS.get(key_id, 1)
-            gkey = (ch, key_id & 7)
+            gkey = (sec, (ch << 4) | (key_id & 7))
             grouped[gkey] = grouped.get(gkey, 0) + (val + bias) * ch_w
 
         if bar > last_bar:
@@ -744,13 +805,18 @@ def run_dict_event_group(events: list[tuple[int, int, int, int, int]]) -> int:
             last_bar = bar
 
     acc = evicted_acc
-    for (ch, pc), total in grouped.items():
-        acc = (acc ^ ((total + ch * 131 + pc * 17) & 0xFFFFFFFFFFFFFFFF)) & 0xFFFFFFFFFFFFFFFF
+    for (sec, slot_id), total in grouped.items():
+        sec_tag = len(sec) * 97 + ord(sec[0])
+        term = (total + sec_tag * 131 + slot_id * 17) & 0xFFFFFFFFFFFFFFFF
+        acc = (acc ^ term) & 0xFFFFFFFFFFFFFFFF
     for (ch, b_idx), total in window.items():
         acc = (acc + ((total * (ch + 1)) ^ (b_idx * 257))) & 0xFFFFFFFFFFFFFFFF
     for b_idx, total in _MODULE_BAR_SUMMARY.items():
         acc = (acc + (total ^ (b_idx * 97))) & 0xFFFFFFFFFFFFFFFF
-    return (acc ^ (len(active) << 3) ^ (len(grouped) << 11)) & 0xFFFFFFFFFFFFFFFF
+    for sec_name, sec_sum in section_totals.items():
+        acc = (acc ^ ((sec_sum + ord(sec_name[-1]) * 53) & 0xFFFFFFFFFFFFFFFF)) & 0xFFFFFFFFFFFFFFFF
+    final_acc = (acc ^ (len(active) << 3) ^ (len(grouped) << 11)) & 0xFFFFFFFFFFFFFFFF
+    return (final_acc, len(grouped), section_totals["strings"])
 
 
 # ----------------------------------------------------------------------------
@@ -854,39 +920,63 @@ def _run_interop_chunk(
 # Kernel Wrappers Speaking benchkit.ipc.v1
 # ----------------------------------------------------------------------------
 class CallableKernel:
-    def __init__(self, col: str, fn, warmup_runs: int = 3) -> None:
+    def __init__(self, col: str, fn, alt_fn=None, warmup_runs: int = 3) -> None:
         self.mode = col.split("/", 1)[0]
         self.fn = fn
+        self.alt_fn = alt_fn
         v16.disable()
         self.expected = self.fn()
+        self.expected_alt = self.alt_fn() if self.alt_fn is not None else self.expected
         _reset_v16_stats()
         if self.mode == "v16":
             v16.enable(warmup=2)
             for _ in range(warmup_runs):
                 self.fn()
+                if self.alt_fn is not None:
+                    self.alt_fn()
         self.last = None
+        self.last_alt = None
 
     def restore(self, batch: int) -> None:
         pass
 
     def run_batch(self, batch: int) -> None:
-        f = self.fn
-        val = None
-        for _ in range(batch):
-            val = f()
-        self.last = val
+        f0 = self.fn
+        f1 = self.alt_fn
+        if f1 is None:
+            val = None
+            for _ in range(batch):
+                val = f0()
+            self.last = val
+            self.last_alt = val
+            return
+        v0 = None
+        v1 = None
+        for idx in range(batch):
+            if (idx & 1) == 0:
+                v0 = f0()
+            else:
+                v1 = f1()
+        self.last = v0
+        self.last_alt = v1
 
     def verify(self, batch: int) -> benchkit.VerifyResult:
         if self.last != self.expected:
             return benchkit.VerifyResult(
                 ok=False, digest="", error=f"Oracle mismatch: {self.last!r} != {self.expected!r}"
             )
+        if batch >= 2 and self.alt_fn is not None and self.last_alt != self.expected_alt:
+            return benchkit.VerifyResult(
+                ok=False,
+                digest="",
+                error=f"Alt-input oracle mismatch: {self.last_alt!r} != {self.expected_alt!r}",
+            )
         aux: dict[str, float] = {}
         if self.mode == "v16":
             st = v16.stats()
             aux["compiled_fns"] = float(st.get("compiled_functions", 0))
             aux["bailouts"] = float(st.get("bailouts", 0))
-        return benchkit.VerifyResult(ok=True, digest=_hex_digest(repr(self.last)), aux=aux)
+        return benchkit.VerifyResult(ok=True, digest=_hex_digest(repr(self.expected)), aux=aux)
 
 
 class DotBufferKernel:
@@ -934,10 +1024,28 @@ class SortKernel:
     def __init__(self, col: str, seed: int) -> None:
         self.mode = col.split("/", 1)[0]
         rng = random.Random(20261206 + int(seed))
-        pairs = [(rng.uniform(-1000.0, 1000.0), rng.uniform(-50.0, 50.0), idx) for idx in range(self.N)]
-        self.master = [SlottedOrder(s, b, t) for s, b, t in pairs]
+        pairs: list[tuple[float, float, int]] = []
+        for idx in range(self.N):
+            if idx >= 5 and (idx % 5) == 0:
+                prev_s, prev_b, _ = pairs[idx - 5]
+                pairs.append((prev_s, prev_b, idx))
+            else:
+                s = round(rng.uniform(-1000.0, 1000.0), 3)
+                b = round(rng.uniform(-50.0, 50.0), 3)
+                pairs.append((s, b, idx))
+
+        master: list = []
+        for s, b, t in pairs:
+            kind = t % 3
+            if kind == 0:
+                master.append(SlottedOrder(s, b, t))
+            elif kind == 1:
+                master.append(PriorityOrder(s, b, t, t & 7))
+            else:
+                master.append(PlainOrder(s, b, t, "ord"))
+        self.master = master
         self.cpp_batch = _bench_ref.OrderBatch(pairs, 1) if self.mode == "cpp-o3" else None
-        self.work_lists: list[list[SlottedOrder]] = []
+        self.work_lists: list[list] = []
 
         v16.disable()
         ref = list(self.master)
@@ -946,7 +1054,7 @@ class SortKernel:
             ref[0].tag,
             ref[self.N // 2].tag,
             ref[-1].tag,
-            sum(o.tag * (i + 1) for i, o in enumerate(ref[:128])),
+            _fold_order_tags(ref),
         ]
         _reset_v16_stats()
         if self.mode == "v16":
@@ -972,11 +1080,17 @@ class SortKernel:
             got = list(self.cpp_batch.summary_tags())
         else:
             lst = self.work_lists[-1]
+            exp_fold = _fold_order_tags(lst)
+            for earlier in self.work_lists[:-1]:
+                if _fold_order_tags(earlier) != exp_fold:
+                    return benchkit.VerifyResult(
+                        ok=False, digest="", error="sort intermediate batch list mismatch"
+                    )
             got = [
                 lst[0].tag,
                 lst[self.N // 2].tag,
                 lst[-1].tag,
-                sum(o.tag * (i + 1) for i, o in enumerate(lst[:128])),
+                exp_fold,
             ]
         if got != self.expected:
             return benchkit.VerifyResult(
@@ -986,54 +1100,78 @@ class SortKernel:
 
 
 class ColdCompileKernel:
-    """Forces fresh bytecode analysis + FlatSSA + RegAlloc + codegen inside every call."""
+    """Forces distinct bytecode + co_consts analysis, SSA, RegAlloc & codegen per call."""
 
     def __init__(self, col: str, seed: int) -> None:
         self.mode = col.split("/", 1)[0]
         self.bias = int((seed % 997) + 3)
+        self.seed_mod = int(seed % 29)
         self.n = 4_000
         v16.disable()
-        self.expected = _cold_template(self.n, self.bias)
+        self.expected0 = _cold_ref_eval(self.n, self.bias, 257 + self.seed_mod)
         _reset_v16_stats()
         if self.mode == "v16":
             v16.enable(warmup=1)
         self.fresh_fns: list = []
-        self.last = 0
+        self.results: list[int] = []
+        self.compiled_before = 0
 
     def restore(self, batch: int) -> None:
+        if self.mode == "v16":
+            self.compiled_before = int(v16.stats().get("compiled_functions", 0))
         code = _cold_template.__code__
-        self.fresh_fns = [
-            types.FunctionType(
-                code.replace(co_name=f"_cold_{i}"),
+        base_consts = code.co_consts
+        fns = []
+        for idx in range(batch):
+            addend = 257 + ((idx + self.seed_mod) % 29)
+            patched_consts = tuple(
+                (addend if (type(c) is int and c == 257) else c) for c in base_consts
+            )
+            fn = types.FunctionType(
+                code.replace(co_name=f"_cold_{idx}", co_consts=patched_consts),
                 globals(),
-                f"_cold_{i}",
+                f"_cold_{idx}",
                 None,
                 None,
             )
-            for i in range(batch)
-        ]
-        for fn in self.fresh_fns:
             fn.__annotations__ = {"n": int, "bias": int, "return": int}
+            fns.append(fn)
+        self.fresh_fns = fns
+        self.results = [0] * batch
 
     def run_batch(self, batch: int) -> None:
         n, b = self.n, self.bias
-        val = 0
-        for fn in self.fresh_fns:
+        out = self.results
+        for idx, fn in enumerate(self.fresh_fns):
             fn(16, b)
             fn(16, b)
-            val = fn(n, b)
-        self.last = int(val)
+            out[idx] = int(fn(n, b))
 
     def verify(self, batch: int) -> benchkit.VerifyResult:
-        if self.last != self.expected:
-            return benchkit.VerifyResult(ok=False, digest="", error="cold compile mismatch")
+        for idx in range(batch):
+            addend = 257 + ((idx + self.seed_mod) % 29)
+            exp = _cold_ref_eval(self.n, self.bias, addend)
+            if self.results[idx] != exp:
+                return benchkit.VerifyResult(
+                    ok=False,
+                    digest="",
+                    error=f"cold compile mismatch at idx={idx}: {self.results[idx]} != {exp}",
+                )
         aux: dict[str, float] = {}
         if self.mode == "v16":
             st = v16.stats()
-            if st.get("compiled_functions", 0) < 1:
-                return benchkit.VerifyResult(ok=False, digest="", error="cold gate did not compile")
-            aux["compiled_fns"] = float(st.get("compiled_functions", 0))
-        return benchkit.VerifyResult(ok=True, digest=_hex_digest(str(self.last)), aux=aux)
+            compiled_now = int(st.get("compiled_functions", 0))
+            if compiled_now - self.compiled_before < batch:
+                return benchkit.VerifyResult(
+                    ok=False,
+                    digest="",
+                    error=(
+                        f"cold gate compiled only {compiled_now - self.compiled_before} "
+                        f"of {batch} distinct functions"
+                    ),
+                )
+            aux["compiled_fns"] = float(compiled_now)
+        return benchkit.VerifyResult(ok=True, digest=_hex_digest(str(self.expected0)), aux=aux)
 
 
 class MidiSmfRoundtripKernel:
@@ -1381,15 +1519,35 @@ def main() -> int:
     reg = benchkit.Registry(flags="-O3 + Highway + DCT8 + unipar")
 
     # 1. AWFY Polymorphic OOP & PIC
+    def _run_deltablue_verified(n: int, probe_in: int) -> tuple[int, int]:
+        awfy_deltablue_mod._Planner.chain_test(n)
+        awfy_deltablue_mod._Planner.projection_test(n)
+        planner = awfy_deltablue_mod._Planner()
+        scale = awfy_deltablue_mod._Variable(7)
+        offset = awfy_deltablue_mod._Variable(300)
+        src = awfy_deltablue_mod._Variable(probe_in)
+        mid = awfy_deltablue_mod._Variable(0)
+        dst = awfy_deltablue_mod._Variable(0)
+        awfy_deltablue_mod._StayConstraint(src, awfy_deltablue_mod._DEFAULT, planner)
+        awfy_deltablue_mod._EqualityConstraint(src, mid, awfy_deltablue_mod._REQUIRED, planner)
+        awfy_deltablue_mod._ScaleConstraint(
+            mid, scale, offset, dst, awfy_deltablue_mod._REQUIRED, planner
+        )
+        planner.change(src, probe_in + n)
+        v_fwd = dst.value
+        planner.change(scale, 11)
+        return (int(v_fwd), int(dst.value))
+
     def make_deltablue(col: str, seed: int):
-        n = 50 + int(seed % 17)
-
-        def run():
-            awfy_deltablue_mod._Planner.chain_test(n)
-            awfy_deltablue_mod._Planner.projection_test(n)
-            return n * 101
-
-        return CallableKernel(col, run, warmup_runs=3)
+        n0 = 50 + int(seed % 15)
+        n1 = n0 + 2
+        p0 = 13 + int(seed % 53)
+        return CallableKernel(
+            col,
+            lambda: _run_deltablue_verified(n0, p0),
+            alt_fn=lambda: _run_deltablue_verified(n1, p0 + 19),
+            warmup_runs=3,
+        )
 
     def make_poly_sched(col: str, seed: int):
         tasks = [
@@ -1401,15 +1559,19 @@ def main() -> int:
             DeviceBTask(),
         ]
         bias = int((seed % 4093) + 7)
-        return CallableKernel(col, lambda: run_poly_scheduler(tasks, 4_000, bias))
+        return CallableKernel(
+            col,
+            lambda: run_poly_scheduler(tasks, 4_000, bias),
+            alt_fn=lambda: run_poly_scheduler(tasks, 4_000, bias + 257),
+        )
 
     def make_bounce_towers(col: str, seed: int):
         s_init = (74755 + int(seed % 4093)) & 65535
         disks = 11 + int(seed & 1)
 
-        def run():
+        def run_with(seed_v: int, d_cnt: int) -> int:
             rng = awfy_random_mod.Random()
-            rng._seed = s_init
+            rng._seed = seed_v
             balls = [awfy_bounce_mod.Ball(rng) for _ in range(100)]
             bounces = 0
             for _ in range(40):
@@ -1418,12 +1580,16 @@ def main() -> int:
                         bounces += 1
             tw = awfy_towers_mod.Towers()
             tw._piles = [None, None, None]
-            tw._build_tower_at(0, disks)
+            tw._build_tower_at(0, d_cnt)
             tw._moves_done = 0
-            tw._move_disks(disks, 0, 1)
+            tw._move_disks(d_cnt, 0, 1)
             return bounces * 100_000 + tw._moves_done
 
-        return CallableKernel(col, run)
+        return CallableKernel(
+            col,
+            lambda: run_with(s_init, disks),
+            alt_fn=lambda: run_with((s_init + 977) & 65535, disks),
+        )
 
     reg.add_case(
         benchkit.CaseDef(
@@ -1461,24 +1627,41 @@ def main() -> int:
 
     # 2. CLBG & PolyBench Numeric Loops
     def make_nbody(col: str, seed: int):
-        dt = 0.01 + (seed % 19) * 1e-5
+        dt0 = 0.01 + (seed % 19) * 1e-5
+        dt1 = dt0 + 2e-5
 
-        def run():
+        def run_dt(dt_v: float) -> str:
             sys_nb = awfy_nbody_mod.NBodySystem()
             for _ in range(1_500):
-                sys_nb.advance(dt)
+                sys_nb.advance(dt_v)
             return f"{sys_nb.energy():.7f}"
 
-        return CallableKernel(col, run)
+        return CallableKernel(col, lambda: run_dt(dt0), alt_fn=lambda: run_dt(dt1))
 
     def make_spectral(col: str, seed: int):
         n = 48 + int(seed % 7)
         u0 = 1.0 + (seed % 13) * 0.05
-        return CallableKernel(col, lambda: f"{run_spectral_norm(n, u0):.7f}")
+        return CallableKernel(
+            col,
+            lambda: f"{run_spectral_norm(n, u0):.7f}",
+            alt_fn=lambda: f"{run_spectral_norm(n, u0 + 0.125):.7f}",
+        )
 
     def make_jacobi(col: str, seed: int):
         bias = (seed % 23) * 0.125
-        return CallableKernel(col, lambda: f"{run_jacobi_2d(6, 40, bias):.6f}")
+        tpl_a0, tpl_b0 = _make_jacobi_templates(40, bias)
+        tpl_a1, tpl_b1 = _make_jacobi_templates(38, bias + 0.375)
+
+        def run_grid(ta: list[list[float]], tb: list[list[float]]) -> str:
+            ga = [row[:] for row in ta]
+            gb = [row[:] for row in tb]
+            return f"{run_jacobi_2d_grid(ga, gb, 6):.6f}"
+
+        return CallableKernel(
+            col,
+            lambda: run_grid(tpl_a0, tpl_b0),
+            alt_fn=lambda: run_grid(tpl_a1, tpl_b1),
+        )
 
     reg.add_case(
         benchkit.CaseDef(
@@ -1517,21 +1700,32 @@ def main() -> int:
     # 3. CLBG & AWFY Recursion / Allocation / CFG
     def make_storage_trees(col: str, seed: int):
         s = int(seed)
-        return CallableKernel(col, lambda: run_storage_and_trees(s))
+        return CallableKernel(
+            col,
+            lambda: run_storage_and_trees(s),
+            alt_fn=lambda: run_storage_and_trees(s + 31),
+        )
 
     def make_fannkuch(col: str, seed: int):
-        rot = int(seed % 7)
-        return CallableKernel(col, lambda: run_fannkuch_redux(7, rot))
+        rot0 = int(seed % 7)
+        tap0 = 32 + int(seed % 97)
+        rot1 = (rot0 + 3) % 7
+        return CallableKernel(
+            col,
+            lambda: run_fannkuch_redux(7, rot0, tap0),
+            alt_fn=lambda: run_fannkuch_redux(7, rot1, tap0 + 1),
+        )
 
     def make_sieve_queens(col: str, seed: int):
-        sz = 4_500 + int(seed % 251)
+        sz0 = 4_500 + int(seed % 251)
+        sz1 = sz0 + 37
 
-        def run():
-            primes = awfy_sieve_mod.Sieve._sieve([True] * sz, sz)
+        def run_sz(sz_v: int) -> int:
+            primes = awfy_sieve_mod.Sieve._sieve([True] * sz_v, sz_v)
             q_ok = 1 if awfy_queens_mod.Queens().benchmark() else 0
             return primes * 10 + q_ok
 
-        return CallableKernel(col, run)
+        return CallableKernel(col, lambda: run_sz(sz0), alt_fn=lambda: run_sz(sz1))
 
     reg.add_case(
         benchkit.CaseDef(
@@ -1568,23 +1762,71 @@ def main() -> int:
     )
 
     # 4. Data / SIMD / Parser / Sort
+    def _fold_awfy_json_value(val) -> int:
+        if val.is_null():
+            return 0x13579BDF
+        if val.is_boolean():
+            return 0x2468ACE1 if val.is_true() else 0x11223344
+        if val.is_number():
+            s = val.as_string()
+            h = 0x517CC1B7
+            for ch in s:
+                h = ((h * 131) ^ ord(ch)) & 0x7FFFFFFFFFFFFFFF
+            return h
+        if val.is_string():
+            s = val._string
+            h = 0x9E3779B9
+            for ch in s:
+                h = ((h * 257) + ord(ch)) & 0x7FFFFFFFFFFFFFFF
+            return h
+        if val.is_array():
+            arr = val.as_array()
+            h = 0xA5A50000 ^ arr.size()
+            for idx in range(arr.size()):
+                h = ((h * 65599) ^ _fold_awfy_json_value(arr.get(idx))) & 0x7FFFFFFFFFFFFFFF
+            return h
+        obj = val.as_object()
+        h = 0x5A5A0000 ^ obj.size()
+        for idx in range(obj.size()):
+            k = obj._names.at(idx)
+            v = obj._values.at(idx)
+            kh = 0
+            for ch in k:
+                kh = ((kh * 137) + ord(ch)) & 0x7FFFFFFFFFFFFFFF
+            h = ((h * 1315423911) ^ kh ^ _fold_awfy_json_value(v)) & 0x7FFFFFFFFFFFFFFF
+        return h
+
     def make_awfy_json(col: str, seed: int):
         req_id = 4 + int(seed % 997)
-        doc_str = (
-            '{"head":{"requestCounter":'
-            + str(req_id)
-            + '},"operations":[["destroy","w54"],["set","w2",{"activeControl":"w99"}],'
-            + '["create","w95","rwt.widgets.Composite",{"parent":"w53","style":["NONE"],"bounds":[0,0,1008,586],"children":["w96","w97"],"tabIndex":-1}],'
-            + '["create","w98","rwt.widgets.Text",{"text":"TableViewer\\\\nLine2","activeKeys":["#13","#27"],"enabled":true,"nullField":null}]]}'
-        )
+        bias_f = -12.75 + (seed % 11) * 0.125
 
-        def run():
-            val = awfy_json_mod._Parser(doc_str).parse()
+        def build_doc(rid: int, delta_f: float, tag_str: str) -> str:
+            return (
+                '{"head":{"requestCounter":'
+                + str(rid)
+                + ',"locale":"zh-CN/奏鸣曲 — Café µs","gain":'
+                + f"{delta_f:.3f}"
+                + '},"operations":[["destroy","w54"],["set","w2",{"activeControl":"w99"}],'
+                + '["create","w95","rwt.widgets.Composite",{"parent":"w53","style":["NONE"],'
+                + '"bounds":[0,0,1008,586],"children":["w96","w97"],"tabIndex":-1}],'
+                + '["create","w98","rwt.widgets.Text",{"text":"TableViewer\\nLine2\\t'
+                + tag_str
+                + '\\"\\/\\\\","activeKeys":["#13","#27"],"enabled":true,"muted":false,"nullField":null}]]}'
+            )
+
+        doc0 = build_doc(req_id, bias_f, "Δt_α")
+        doc1 = build_doc(req_id + 17, bias_f + 1.5, "Δt_β")
+
+        def parse_and_fold(src: str) -> int:
+            val = awfy_json_mod._Parser(src).parse()
             rc = int(val.as_object().get("head").as_object().get("requestCounter").as_string())
-            ops = val.as_object().get("operations").as_array().size()
-            return rc * 100 + ops
+            return (_fold_awfy_json_value(val) ^ (rc * 1009)) & 0x7FFFFFFFFFFFFFFF
 
-        return CallableKernel(col, run)
+        return CallableKernel(
+            col,
+            lambda: parse_and_fold(doc0),
+            alt_fn=lambda: parse_and_fold(doc1),
+        )
 
     # 4. PEP 3118 SIMD Buffer Bandwidth (dot f64 + narrow-int piano-roll/Arrow RMW)
     reg.add_case(
@@ -1612,8 +1854,13 @@ def main() -> int:
 
     # 5. Data Runtime (AWFY JSON Parser, Keyed Sort, SMF MIDI Roundtrip, Dense Dict Grouping)
     def make_dict_event_group(col: str, seed: int):
-        events = _build_dict_event_stream(seed)
-        return CallableKernel(col, lambda: run_dict_event_group(events))
+        events0 = _build_dict_event_stream(seed)
+        events1 = _build_dict_event_stream(seed + 101)
+        return CallableKernel(
+            col,
+            lambda: run_dict_event_group(events0),
+            alt_fn=lambda: run_dict_event_group(events1),
+        )
 
     reg.add_case(
         benchkit.CaseDef(

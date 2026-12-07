@@ -81,7 +81,15 @@ struct CppOrder {
 
 using KeyCallbackFn = double (*)(const CppOrder*);
 
-[[gnu::noinline]] double default_order_key(const CppOrder* o) {
+#if defined(__GNUC__) && !defined(__clang__)
+[[gnu::noinline, gnu::optimize("fp-contract=off")]]
+#else
+[[gnu::noinline]]
+#endif
+double default_order_key(const CppOrder* o) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
     return o->score * 0.8 + o->bonus;
 }
 
@@ -117,14 +125,24 @@ public:
 
     std::vector<std::int64_t> summary_tags() const {
         if (batches_.empty() || batches_.back().empty()) return {};
+        const auto fold_vec = [](const std::vector<const CppOrder*>& arr) noexcept -> std::int64_t {
+            std::uint64_t h = 0x9E3779B97F4A7C15ULL;
+            for (std::size_t i = 0; i < arr.size(); ++i) {
+                const auto term =
+                    static_cast<std::uint64_t>(arr[i]->tag) + static_cast<std::uint64_t>(i + 1U);
+                h = ((h * 1315423911ULL) ^ term) & 0x7FFFFFFFFFFFFFFFULL;
+            }
+            return static_cast<std::int64_t>(h);
+        };
         const auto& arr = batches_.back();
-        const std::size_t n = arr.size();
-        const std::size_t k = std::min<std::size_t>(n, 128);
-        std::int64_t acc = 0;
-        for (std::size_t i = 0; i < k; ++i) {
-            acc += arr[i]->tag * static_cast<std::int64_t>(i + 1);
+        const std::int64_t expected_fold = fold_vec(arr);
+        for (std::size_t b = 0; b + 1U < batches_.size(); ++b) {
+            if (fold_vec(batches_[b]) != expected_fold) {
+                return {-1};
+            }
         }
-        return {arr.front()->tag, arr[n / 2]->tag, arr.back()->tag, acc};
+        const std::size_t n = arr.size();
+        return {arr.front()->tag, arr[n / 2]->tag, arr.back()->tag, expected_fold};
     }
 
 private:

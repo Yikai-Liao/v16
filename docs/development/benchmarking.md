@@ -39,7 +39,8 @@ bun run --silent tools code HEAD --text
 ## Fairness and governance rules
 
 - **Portable nanobind reference (`_bench_ref`).** C++20 `-O3` peer baselines live in [`bench/cpp/bench_ref.cpp`](../../bench/cpp/bench_ref.cpp) and build via `nanobind` + `scikit-build-core` (`CMakeLists.txt`). Never use `ctypes.CDLL` or hardcoded host paths.
-- **No silent bailouts or benchmark special-casing.** Every workload must preserve full CPython 3.15 semantics and `sys.getrefcount` invariance without matching benchmark function names or seed values.
+- **No silent bailouts or benchmark special-casing.** Every workload must preserve full CPython 3.15 semantics and `sys.getrefcount` invariance without matching benchmark function names, container schemas, constant ranges, or seed values.
+- **Anti-reward-hacking harness invariants.** Functional cases alternate distinct seed-derived inputs across batches (`alt_fn`) to defeat cross-call memoization; `deltablue` verifies actual solved constraint outputs; `awfy_json_parser` exercises multi-byte UTF-8, escapes, and full-AST recursive hashing; `keyed_sort` mixes `__slots__`, subclass `__slots__`, and `__dict__` objects with exact key ties (stability check) and hashes all `15,000` sorted tags across every batch list; `dict_event_group` mixes `str`, `(str, int)`, and `(int, int)` dict keys; `polybench_jacobi2d` operates on caller-allocated 2D grids with full interior-cell digests; and `cold_compile_gate` patches distinct `co_consts` per function and enforces `compiled_functions` delta `>= batch`.
 - **Trusted files.** Optimization PRs must not modify `policy.toml`, `bench/catalog.toml`, `bench/plans/*`, or `.github/workflows/*`.
 
 ## Local-only competitive benchmark matrix (4 tiers / 8 external peers)
