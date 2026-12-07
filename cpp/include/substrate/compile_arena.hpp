@@ -36,7 +36,7 @@ namespace v16::substrate {
 
 class CompileArena {
 public:
-    static constexpr size_t kDefaultMaxBytes = 16ULL << 20;
+    static constexpr size_t kDefaultMaxBytes = 64ULL << 20;
 
     explicit CompileArena(dct8::lexical_scope& scope, size_t max_bytes = kDefaultMaxBytes) noexcept
         : scope_(&scope), max_bytes_(max_bytes) {}

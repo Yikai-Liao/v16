@@ -3781,23 +3781,64 @@ int main() {
                     simd_tier_name(hw.tier).data(), hw.lanes_f64, hw.unroll_factor, hw.step_f64());
     }
 
-    // Pure-substrate ExternalSpanView 64-byte POD contract (zero <Python.h>)
+    // Pure-substrate ExternalSpanView 64B / 8B-aligned slot POD contract (zero <Python.h>)
     {
-        ExternalSpanView v{};
-        V16_CHECK(!v.ok() && !v.has_nulls() && !v.is_writable());
+        static_assert(
+            sizeof(ExternalSpanView) == 64 && alignof(ExternalSpanView) == 8,
+            "ExternalSpanView must keep 8B alignment for 8B-aligned MachProgram FrameSlots");
+        alignas(16) uint8_t raw_buf[80]{};
+        // Test at an 8-mod-16 address matching ordinary 8B-aligned MachProgram FrameSlots.
+        auto* odd8_slot = reinterpret_cast<ExternalSpanView*>(raw_buf + 8);
+        V16_CHECK((reinterpret_cast<uintptr_t>(odd8_slot) & 15u) == 8u);
+        auto populate_view = [](ExternalSpanView* out, const uint8_t* valid_ptr) noexcept {
+            ExternalSpanView tmp{};
+            tmp.dtype = SpanDType::F64;
+            tmp.len = 4;
+            tmp.byte_stride = 8;
+            tmp.validity_bits = valid_ptr;
+            tmp.flags = SPAN_FLAG_WRITABLE | SPAN_FLAG_ARROW | SPAN_FLAG_CONTIGUOUS;
+            *out = tmp;
+        };
         uint8_t fake_valid = 0xFFu;
-        v.dtype = SpanDType::F64;
-        v.len = 4;
-        v.byte_stride = 8;
-        v.validity_bits = &fake_valid;
-        v.flags = SPAN_FLAG_WRITABLE | SPAN_FLAG_ARROW | SPAN_FLAG_CONTIGUOUS;
+        populate_view(odd8_slot, &fake_valid);
+        ExternalSpanView v = *odd8_slot;
+        ExternalSpanView empty_v{};
+        V16_CHECK(!empty_v.ok() && !empty_v.has_nulls() && !empty_v.is_writable());
         V16_CHECK(v.ok() && v.is_writable() && v.has_nulls());
         V16_CHECK(span_dtype_elem_bytes(SpanDType::F64) == 8);
         V16_CHECK(span_dtype_elem_bytes(SpanDType::U8) == 1);
         V16_CHECK(span_dtype_elem_bytes(SpanDType::Utf8Arrow32) == 4);
         V16_CHECK(span_dtype_elem_bytes(SpanDType::Utf8Arrow64) == 8);
         V16_CHECK(span_dtype_elem_bytes(SpanDType::BoolBitArrow) == 0);
-        std::printf("  [OK] ExternalSpanView pure-substrate 64-byte POD contract passed!\n");
+
+        // Regression: parameter referenced ONLY in a disconnected cold block must still
+        // anchor its live interval at entry (ev = 0) on both ARM64 and x86_64 so entry
+        // parallel-moves materialize it, while wholly unused params stay unallocated.
+        for (TargetArch arch : {TargetArch::ARM64, TargetArch::X86_64}) {
+            dct8::lexical_scope scope;
+            CompileArena arena(scope);
+            MachProgram p(arena);
+            p.num_params = 3;
+            const uint16_t v_hot = p.new_vreg(false);
+            [[maybe_unused]] const uint16_t v_unused = p.new_vreg(false);
+            const uint16_t v_disc_cold = p.new_vreg(false);
+            const uint16_t l_disc = p.new_label();
+            p.emit(MachInst{.op = MachOp::RetI64, .lhs = v_hot});
+            p.mark_cold(l_disc);
+            p.emit(MachInst{.op = MachOp::RetI64, .lhs = p.add_imm(v_disc_cold, 1)});
+
+            InspectArtifact insp;
+            CompiledArtifact art = compile_mach_program(p, arch, &insp);
+            V16_CHECK(art.ok());
+            V16_CHECK(insp.reg_alloc.size() > v_disc_cold);
+            const auto& ra_unused = insp.reg_alloc[v_unused];
+            const auto& ra_cold = insp.reg_alloc[v_disc_cold];
+            V16_CHECK(!ra_unused.spilled && ra_unused.phys_reg == 0xFF);
+            V16_CHECK(ra_cold.spilled || ra_cold.phys_reg != 0xFF);
+            V16_CHECK(ra_cold.live_start == 0u && ra_cold.live_end > 0u);
+        }
+        std::printf(
+            "  [OK] ExternalSpanView 8B-slot + disconnected-cold param liveness passed!\n");
     }
 
     std::printf("[test_substrate] ALL PASSED!\n");

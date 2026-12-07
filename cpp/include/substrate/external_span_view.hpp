@@ -86,7 +86,7 @@ inline constexpr uint8_t SPAN_FLAG_CONTIGUOUS = 1u << 3;
     return 0;
 }
 
-struct alignas(64) ExternalSpanView {
+struct alignas(8) ExternalSpanView {
     void* data = nullptr;                          // +0:  nullptr when len == 0; else offset-adjusted
     const void* aux_data = nullptr;                // +8:  Arrow UTF-8 char buffer[2] (UNSHIFTED; nullptr if empty)
     const uint8_t* validity_bits = nullptr;        // +16: child/array buffer[0] + (total_offset >> 3)
