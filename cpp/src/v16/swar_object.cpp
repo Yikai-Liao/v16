@@ -1382,8 +1382,8 @@ PyObject* read_slot_for_pic(
     if (__builtin_expect(is_active_gate_locked(self, shape), 1)) {
         const auto tag = abi::swar_get_tag(swar_slot_tags(self), slot_idx);
         if (tag == abi::SwarTag::PyObj) {
-            // Borrowed PyObj hit directly from slot (zero refcount ops!)
-            return reinterpret_cast<PyObject*>(swar_raw_slots_const(self)[slot_idx]);
+            PyObject* v = reinterpret_cast<PyObject*>(swar_raw_slots_const(self)[slot_idx]);
+            return fallback_slot ? v : Py_NewRef(v);
         }
         if (tag == abi::SwarTag::Empty) {
             out_miss = true;
@@ -1405,9 +1405,7 @@ PyObject* read_slot_for_pic(
             Py_XDECREF(prev);
             return owned;
         }
-        out_miss = true;
-        Py_DECREF(owned);
-        return nullptr;
+        return owned;
     }
     out_miss = true;
     return nullptr;
@@ -1424,9 +1422,7 @@ PyObject* read_slot_for_pic(
         Py_XDECREF(prev);
         return owned;
     }
-    out_miss = true;
-    Py_DECREF(owned);
-    return nullptr;
+    return owned;
 #endif
 }
 

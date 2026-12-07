@@ -192,26 +192,37 @@ bool init_inline_values(
     PyDictValues* dv = _PyObject_InlineValues(obj);
     PyDictKeysObject* dk = reinterpret_cast<PyHeapTypeObject*>(tp)->ht_cached_keys;
     if (!dv || !dv->valid || !dk || !DK_IS_UNICODE(dk) ||
-        k > static_cast<int64_t>(dv->capacity) || k > static_cast<int64_t>(dk->dk_nentries)) {
+        k > static_cast<int64_t>(dv->capacity) || k > static_cast<int64_t>(dk->dk_nentries) || k > 32) {
         return false;
     }
     PyDictUnicodeEntry* entries = DK_UNICODE_ENTRIES(dk);
+    int32_t slot_map[32]{};
+    uint32_t used_mask = 0u;
     for (int64_t i = 0; i < k; ++i) {
-        PyObject* ek = entries[i].me_key;
         PyObject* nk = names[i];
-        if (!ek || !nk ||
-            (ek != nk && (!PyUnicode_CheckExact(ek) || !PyUnicode_CheckExact(nk) || PyUnicode_Compare(ek, nk) != 0))) {
-            return false;
+        if (!nk) return false;
+        int32_t found = -1;
+        for (Py_ssize_t j = 0; j < dk->dk_nentries; ++j) {
+            PyObject* ek = entries[j].me_key;
+            if (ek && (ek == nk || (PyUnicode_CheckExact(ek) && PyUnicode_CheckExact(nk) && PyUnicode_Compare(ek, nk) == 0))) {
+                found = static_cast<int32_t>(j);
+                break;
+            }
         }
+        if (found < 0 || found >= 32 || found >= static_cast<int32_t>(dv->capacity) ||
+            (used_mask & (1u << static_cast<unsigned>(found))) != 0u) return false;
+        used_mask |= (1u << static_cast<unsigned>(found));
+        slot_map[i] = found;
     }
     for (int64_t i = 0; i < k; ++i) {
+        const int32_t sidx = slot_map[i];
         PyObject* v = Py_NewRef(fields[i]);
-        PyObject* old = dv->values[i];
-        dv->values[i] = v;
+        PyObject* old = dv->values[sidx];
+        dv->values[sidx] = v;
         if (old) {
             Py_DECREF(old);
         } else {
-            _PyDictValues_AddToInsertionOrder(dv, static_cast<Py_ssize_t>(i));
+            _PyDictValues_AddToInsertionOrder(dv, static_cast<Py_ssize_t>(sidx));
         }
     }
     return true;

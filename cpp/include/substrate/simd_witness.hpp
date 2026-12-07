@@ -27,8 +27,6 @@
 
 namespace v16::substrate {
 
-namespace stencils { struct StencilSpan; }
-
 enum class SimdTier : uint8_t {
     Scalar = 0,
     Sse4,
@@ -63,8 +61,6 @@ public:
     bool needs_vzeroupper = false;
     uint32_t wide_threshold = 0;
 
-    const stencils::StencilSpan* primary_stencils = nullptr;
-    const stencils::StencilSpan* large_buf_stencils = nullptr;
     const TileKernelTable* primary_reduction_kernels = nullptr;
     const TileKernelTable* large_reduction_kernels = nullptr;
 
@@ -76,18 +72,6 @@ public:
         return static_cast<intptr_t>(step_f64() * sizeof(double));
     }
 
-    constexpr bool can_splice_f64() const noexcept {
-        const size_t s = step_f64();
-        return tier != SimdTier::Scalar && primary_stencils != nullptr &&
-               s >= 4 && (s % 4 == 0) && (s & (s - 1)) == 0;
-    }
-
-    constexpr const stencils::StencilSpan* select_stencils(size_t est_elems = 0) const noexcept {
-        if (wide_threshold > 0 && est_elems >= wide_threshold && large_buf_stencils != nullptr)
-            return large_buf_stencils;
-        return primary_stencils;
-    }
-
     constexpr const TileKernelTable& select_reduction_kernels(size_t est_elems = 0) const noexcept {
         if (wide_threshold > 0 && est_elems >= wide_threshold && large_reduction_kernels != nullptr)
             return *large_reduction_kernels;
@@ -97,8 +81,6 @@ public:
     static HostSimdWitness for_testing(
         SimdTier tier, TargetArch arch, uint8_t lanes_f64, uint8_t unroll_factor,
         bool needs_vzeroupper, uint32_t wide_threshold,
-        const stencils::StencilSpan* primary_stencils,
-        const stencils::StencilSpan* large_buf_stencils,
         const TileKernelTable* primary_reductions,
         const TileKernelTable* large_reductions = nullptr) noexcept {
         HostSimdWitness w;
@@ -108,8 +90,6 @@ public:
         w.unroll_factor = unroll_factor;
         w.needs_vzeroupper = needs_vzeroupper;
         w.wide_threshold = wide_threshold;
-        w.primary_stencils = primary_stencils;
-        w.large_buf_stencils = large_buf_stencils ? large_buf_stencils : primary_stencils;
         w.primary_reduction_kernels = primary_reductions;
         w.large_reduction_kernels = large_reductions ? large_reductions : primary_reductions;
         return w;

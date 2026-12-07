@@ -2,6 +2,7 @@
 #define PY_SSIZE_T_CLEAN
 
 #include "watcher_graph_internal.hpp"
+#include "speculative_env.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -654,6 +655,7 @@ void WatcherGraphImpl::scan_dict_functions(PyObject* d, int depth) {
     if (!d || !PyDict_Check(d) || depth > 1) return;
     std::vector<PyObject*> funcs_to_reg;
     std::vector<PyObject*> dicts_to_scan;
+    std::vector<PyObject*> wraps_to_unwrap;
     Py_BEGIN_CRITICAL_SECTION(d);
     Py_ssize_t pos = 0;
     PyObject* k = nullptr;
@@ -661,6 +663,10 @@ void WatcherGraphImpl::scan_dict_functions(PyObject* d, int depth) {
     while (PyDict_Next(d, &pos, &k, &v)) {
         if (PyFunction_Check(v)) {
             funcs_to_reg.push_back(Py_NewRef(v));
+        } else if (depth == 1 && (Py_IS_TYPE(v, &PyStaticMethod_Type) ||
+                                  Py_IS_TYPE(v, &PyClassMethod_Type) ||
+                                  Py_IS_TYPE(v, &PyProperty_Type))) {
+            wraps_to_unwrap.push_back(Py_NewRef(v));
         } else if (depth == 0 && PyType_Check(v) &&
                    (reinterpret_cast<PyTypeObject*>(v)->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
             PyObject* td = reinterpret_cast<PyTypeObject*>(v)->tp_dict;
@@ -668,6 +674,24 @@ void WatcherGraphImpl::scan_dict_functions(PyObject* d, int depth) {
         }
     }
     Py_END_CRITICAL_SECTION();
+    for (PyObject* w : wraps_to_unwrap) {
+        if (Py_IS_TYPE(w, &PyProperty_Type)) {
+            for (const char* attr : {"fget", "fset"}) {
+                if (PyObject* fn_o = PyObject_GetAttrString(w, attr)) {
+                    if (PyFunction_Check(fn_o)) funcs_to_reg.push_back(fn_o);
+                    else Py_DECREF(fn_o);
+                } else {
+                    PyErr_Clear();
+                }
+            }
+        } else if (PyObject* fn_o = PyObject_GetAttrString(w, "__func__")) {
+            if (PyFunction_Check(fn_o)) funcs_to_reg.push_back(fn_o);
+            else Py_DECREF(fn_o);
+        } else {
+            PyErr_Clear();
+        }
+        Py_DECREF(w);
+    }
     for (PyObject* fn_obj : funcs_to_reg) {
         register_function(reinterpret_cast<PyFunctionObject*>(fn_obj), InstrumentOptions{});
         Py_DECREF(fn_obj);
@@ -880,6 +904,11 @@ int WatcherGraphImpl::handle_dict_event(
         PyObject* saved_exc = PyErr_GetRaisedException();
         for (PyObject* k : keys_to_decref) Py_DECREF(k);
         PyErr_SetRaisedException(saved_exc);
+    }
+    if (is_dealloc) {
+        spec_budget_forget_dict(d);
+    } else if (any_inv) {
+        spec_budget_note_dict_invalidation(d);
     }
     if (any_inv) {
         global_invalidation_epoch_.fetch_add(1u, std::memory_order_release);

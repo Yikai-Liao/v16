@@ -85,6 +85,7 @@ jobs:
           uv run --no-sync python tests/test_315t_reclaim_stress.py
           uv run --no-sync python tests/test_formal_soundness.py
           uv run --no-sync python tests/test_swar_oracle.py
+          uv run --no-sync python tests/test_differential_jit.py
           uv run --no-sync python bench/python/worker.py
 
   ci-ok:

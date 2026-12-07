@@ -3,7 +3,6 @@
 #include <hwy/foreach_target.h>
 #include <hwy/highway.h>
 
-#include "substrate/hwy_stencils_gen.hpp"
 #include "substrate/simd_witness.hpp"
 
 #include <algorithm>
@@ -411,8 +410,6 @@ const HostSimdWitness& host_simd_witness() noexcept {
             w.unroll_factor = 1;
             w.needs_vzeroupper = true;
             w.wide_threshold = 0;
-            w.primary_stencils = stencils::kTable_x86_64;
-            w.large_buf_stencils = stencils::kTable_x86_64;
             w.primary_reduction_kernels = &kDyn;
             w.large_reduction_kernels = &kDyn;
             return w;
@@ -426,8 +423,6 @@ const HostSimdWitness& host_simd_witness() noexcept {
             w.unroll_factor = 2;
             w.needs_vzeroupper = true;
             w.wide_threshold = 4096;
-            w.primary_stencils = stencils::kTable_x86_64;
-            w.large_buf_stencils = stencils::kTable_x86_64;
             w.primary_reduction_kernels = &kAvx2;
             w.large_reduction_kernels = &kDyn;
             return w;
@@ -436,8 +431,6 @@ const HostSimdWitness& host_simd_witness() noexcept {
             w.lanes_f64 = 8;
             w.unroll_factor = 1;
             w.needs_vzeroupper = true;
-            w.primary_stencils = stencils::kTable_x86_64;
-            w.large_buf_stencils = stencils::kTable_x86_64;
             w.primary_reduction_kernels = &kDyn;
             w.large_reduction_kernels = &kDyn;
             return w;
@@ -449,8 +442,6 @@ const HostSimdWitness& host_simd_witness() noexcept {
             w.unroll_factor = 2;
             w.needs_vzeroupper = true;
             w.wide_threshold = 0;
-            w.primary_stencils = stencils::kTable_x86_64;
-            w.large_buf_stencils = stencils::kTable_x86_64;
             w.primary_reduction_kernels = &kDyn;
             w.large_reduction_kernels = &kDyn;
             return w;
@@ -508,8 +499,6 @@ const HostSimdWitness& host_simd_witness() noexcept {
         }
         w.needs_vzeroupper = false;
         w.wide_threshold = 0;
-        w.primary_stencils = (w.arch == TargetArch::ARM64 && w.tier != SimdTier::Scalar) ? stencils::kTable_arm64 : nullptr;
-        w.large_buf_stencils = w.primary_stencils;
         w.primary_reduction_kernels = &kDyn;
         w.large_reduction_kernels = &kDyn;
         return w;
@@ -523,13 +512,11 @@ const HostSimdWitness& witness_for_arch(TargetArch arch) noexcept {
     if (arch == hw.arch) return hw;
     if (arch == TargetArch::X86_64) {
         static const HostSimdWitness kCrossX64 = HostSimdWitness::for_testing(
-            SimdTier::Avx2, TargetArch::X86_64, 4, 2, true, 0,
-            stencils::kTable_x86_64, stencils::kTable_x86_64, hw.primary_reduction_kernels);
+            SimdTier::Avx2, TargetArch::X86_64, 4, 2, true, 0, hw.primary_reduction_kernels);
         return kCrossX64;
     }
     static const HostSimdWitness kCrossArm = HostSimdWitness::for_testing(
-        SimdTier::Neon, TargetArch::ARM64, 2, 4, false, 0,
-        stencils::kTable_arm64, stencils::kTable_arm64, hw.primary_reduction_kernels);
+        SimdTier::Neon, TargetArch::ARM64, 2, 4, false, 0, hw.primary_reduction_kernels);
     return kCrossArm;
 }
 

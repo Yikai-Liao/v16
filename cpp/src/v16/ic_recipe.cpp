@@ -479,14 +479,14 @@ PyObject* exec_getattr_recipe(
                 PyObject* v = *reinterpret_cast<PyObject* const*>(base + ins.offset);
                 if (!v) return nullptr;
                 out_hit = true;
-                return v;
+                return fallback_slot ? v : Py_NewRef(v);
             }
             case IcOp::LoadInlineSlot: {
 #if !defined(Py_GIL_DISABLED)
                 PyObject* v = *reinterpret_cast<PyObject* const*>(base + ins.offset);
                 if (!v) return nullptr;
                 out_hit = true;
-                return v;
+                return fallback_slot ? v : Py_NewRef(v);
 #else
                 return nullptr;
 #endif

@@ -909,6 +909,12 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
         }
     }
 
+    // Any parameter used anywhere in the program is written by the prologue at entry (ev = 0),
+    // even if its only uses are in cold/unreachable blocks not propagating into bb_in[0].
+    for (uint8_t p = 0; p < prog.num_params && p < nv; ++p) {
+        if (plan.vregs[p].live_start <= plan.vregs[p].live_end) touch_ev(p, 0u, 0u);
+    }
+
     // Validate coalesce hints (ensure peer truly ends <= dst start to allow zero-move sharing).
     for (uint16_t v = 0; v < nv; ++v) {
         const uint16_t src = coalesce_src[v];

@@ -216,10 +216,12 @@ set(V16_SUBSTRATE_SOURCES
     cpp/src/substrate/diag_ledger.cpp
     cpp/src/substrate/executable_pool.cpp
     cpp/src/substrate/tile_kernels.cpp
-    cpp/src/substrate/hwy_splice.cpp
     cpp/src/substrate/emit_arm64.cpp
     cpp/src/substrate/emit_x86_64.cpp
 )
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/substrate/hwy_splice.cpp")
+    list(APPEND V16_SUBSTRATE_SOURCES cpp/src/substrate/hwy_splice.cpp)
+endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/substrate/parallel_exec.cpp")
     list(APPEND V16_SUBSTRATE_SOURCES cpp/src/substrate/parallel_exec.cpp)
 endif()
@@ -277,7 +279,8 @@ if(V16_BUILD_PYEXT)
     find_package(nanobind CONFIG REQUIRED)
 
     set(_V16_SRC_DIR "cpp/src/v16")
-    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_V16_SRC_DIR}/flat_ssa.cpp")
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_V16_SRC_DIR}/mid_lower.cpp"
+       AND NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_V16_SRC_DIR}/flat_ssa.cpp")
         file(GLOB _v16_baseline_flat LIST_DIRECTORIES false RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "cpp/src/*/flat_ssa.cpp")
         if(_v16_baseline_flat)
             list(GET _v16_baseline_flat 0 _v16_baseline_flat_first)
@@ -285,10 +288,17 @@ if(V16_BUILD_PYEXT)
         endif()
     endif()
     set(_V16_SOURCES
-        ${_V16_SRC_DIR}/flat_ssa.cpp
         ${_V16_SRC_DIR}/v16_module.cpp
     )
     foreach(_v16_tu
+        ${_V16_SRC_DIR}/flat_ssa.cpp
+        ${_V16_SRC_DIR}/speculative_env.cpp
+        ${_V16_SRC_DIR}/mid_ssa.cpp
+        ${_V16_SRC_DIR}/mid_bbv_opt.cpp
+        ${_V16_SRC_DIR}/mid_loop_ver.cpp
+        ${_V16_SRC_DIR}/mid_sroa_tile.cpp
+        ${_V16_SRC_DIR}/mid_refcount.cpp
+        ${_V16_SRC_DIR}/mid_lower.cpp
         ${_V16_SRC_DIR}/cpython_core_island.cpp
         ${_V16_SRC_DIR}/runtime_stats.cpp
         ${_V16_SRC_DIR}/entry_stub_table.cpp
@@ -373,6 +383,13 @@ if(V16_BUILD_PYEXT)
             NAME swar_oracle_tests
             COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
                     "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_swar_oracle.py"
+        )
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_differential_jit.py")
+        add_test(
+            NAME differential_jit_tests
+            COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
+                    "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_differential_jit.py"
         )
     endif()
 endif()
