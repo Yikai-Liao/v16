@@ -160,6 +160,15 @@ inline PyObject* const* fast_small_int_table() noexcept {
     return TBL.data();
 }
 
+inline PyObject* const* fast_ascii_char_table() noexcept {
+    static const std::array<PyObject*, 256> TBL = []() noexcept {
+        std::array<PyObject*, 256> arr{};
+        for (int i = 0; i < 256; ++i) arr[static_cast<size_t>(i)] = PyUnicode_FromOrdinal(i);
+        return arr;
+    }();
+    return TBL.data();
+}
+
 inline PyObject* fast_box_small_i64(int64_t v) noexcept {
     if (v >= SMALL_INT_MIN && v <= SMALL_INT_MAX) {
         return Py_NewRef(fast_small_int_table()[static_cast<size_t>(v - SMALL_INT_MIN)]);
@@ -515,7 +524,11 @@ inline int64_t v16_rt_unpack_seq(PyObject* seq, PyObject** out, int64_t expected
     return PyErr_Occurred() ? fail_it(expected_n) : 1;
 }
 inline int64_t v16_rt_clear_pyslots(PyObject** slots, int64_t n) noexcept {
-    for (int64_t i = 0; i < n; ++i) { Py_XDECREF(slots[i]); slots[i] = nullptr; }
+    for (int64_t i = 0; i < n; ++i) {
+        PyObject* o = slots[i];
+        slots[i] = nullptr;
+        if ((reinterpret_cast<uintptr_t>(o) & 1u) == 0u) Py_XDECREF(o);
+    }
     return 0;
 }
 inline PyObject* v16_rt_get_iter(PyObject* seq) noexcept { return PyObject_GetIter(seq); }
@@ -535,8 +548,14 @@ inline int64_t v16_rt_unbox_i64_slow(PyObject* o, int64_t* ok) noexcept {
     *ok = 1; return int64_t(v);
 }
 inline PyObject* v16_rt_box_i64(int64_t v) noexcept { return PyLong_FromLongLong(v); }
-inline PyObject* v16_rt_incref(PyObject* o) noexcept { Py_XINCREF(o); return o; }
-inline int64_t   v16_rt_decref(PyObject* o) noexcept { Py_XDECREF(o); return 0; }
+inline PyObject* v16_rt_incref(PyObject* o) noexcept {
+    if ((reinterpret_cast<uintptr_t>(o) & 1u) == 0u) Py_XINCREF(o);
+    return o;
+}
+inline int64_t v16_rt_decref(PyObject* o) noexcept {
+    if ((reinterpret_cast<uintptr_t>(o) & 1u) == 0u) Py_XDECREF(o);
+    return 0;
+}
 
 inline int64_t v16_rt_floordiv_i64(int64_t a, int64_t b) noexcept {
     if (b == -1) return (a == INT64_MIN) ? 0 : -a; // Caller guards (a == INT64_MIN && b == -1)
@@ -869,10 +888,163 @@ inline int64_t v16_rt_contains(PyObject* seq, PyObject* item, int64_t invert) no
     return int64_t(invert ? !r : r);
 }
 inline int64_t v16_rt_truthy(PyObject* o) noexcept {
+    if ((reinterpret_cast<uintptr_t>(o) & 1u) != 0u) return reinterpret_cast<uintptr_t>(o) != 1u ? 1 : 0;
     if (o == Py_True) return 1;
     if (o == Py_False || o == Py_None) return 0;
     int r = PyObject_IsTrue(o);
     return (r < 0) ? -1 : int64_t(r);
+}
+
+inline constexpr int64_t V16_SMI63_MIN = -(1LL << 62);
+inline constexpr int64_t V16_SMI63_MAX = (1LL << 62) - 1;
+[[nodiscard]] inline constexpr bool v16_fits_smi63(int64_t v) noexcept { return v >= V16_SMI63_MIN && v <= V16_SMI63_MAX; }
+[[nodiscard]] inline constexpr uint64_t v16_encode_smi63(int64_t v) noexcept { return (static_cast<uint64_t>(v) << 1u) | 1ULL; }
+[[nodiscard]] inline constexpr int64_t v16_decode_smi63(uint64_t raw) noexcept { return static_cast<int64_t>(raw) >> 1; }
+
+inline uint64_t v16_rt_tag_owned_obj(PyObject* o) noexcept {
+    if (!o) return 0u;
+    if (Py_TYPE(o) == &PyLong_Type) {
+        int ov = 0;
+        const long long v = PyLong_AsLongLongAndOverflow(o, &ov);
+        if (!ov && !(v == -1 && PyErr_Occurred()) && v16_fits_smi63(static_cast<int64_t>(v))) {
+            Py_DECREF(o);
+            return v16_encode_smi63(static_cast<int64_t>(v));
+        }
+        PyErr_Clear();
+    }
+    return reinterpret_cast<uint64_t>(o);
+}
+
+inline uint64_t v16_rt_tag_pyobj(PyObject* o) noexcept {
+    if (!o) return 0u;
+    if (Py_TYPE(o) == &PyLong_Type) {
+        int ov = 0;
+        const long long v = PyLong_AsLongLongAndOverflow(o, &ov);
+        if (!ov && !(v == -1 && PyErr_Occurred()) && v16_fits_smi63(static_cast<int64_t>(v)))
+            return v16_encode_smi63(static_cast<int64_t>(v));
+        PyErr_Clear();
+    }
+    return reinterpret_cast<uint64_t>(Py_NewRef(o));
+}
+
+inline PyObject* v16_rt_box_tagged(uint64_t tv) noexcept {
+    if ((tv & 1u) != 0u) return v16::rt::fast_box_small_i64(v16_decode_smi63(tv));
+    return tv ? Py_NewRef(reinterpret_cast<PyObject*>(tv)) : nullptr;
+}
+
+inline uint64_t v16_rt_tagged_binop_cold(uint64_t a, uint64_t b, int64_t op) noexcept {
+    if ((a & b & 1u) != 0u) {
+        const int64_t x = v16_decode_smi63(a), y = v16_decode_smi63(b);
+        const int64_t base = (op >= 13 && op <= 25) ? (op - 13) : op;
+        if (base == 2) {
+            if (y == 0) { v16_rt_raise_div0(); return 0u; }
+            __int128 q = static_cast<__int128>(x) / static_cast<__int128>(y);
+            const __int128 r = static_cast<__int128>(x) % static_cast<__int128>(y);
+            if (r != 0 && ((r < 0) != (y < 0))) --q;
+            if (q >= V16_SMI63_MIN && q <= V16_SMI63_MAX) return v16_encode_smi63(static_cast<int64_t>(q));
+            return reinterpret_cast<uint64_t>(PyLong_FromLongLong(static_cast<int64_t>(q)));
+        }
+        if (base == 6) {
+            if (y == 0) { v16_rt_raise_div0(); return 0u; }
+            return v16_encode_smi63(v16_rt_mod_i64(x, y));
+        }
+        if (base == 3) {
+            if (y < 0) { v16_rt_raise_neg_shift(); return 0u; }
+            if (x == 0) return v16_encode_smi63(0);
+            if (y < 63) {
+                const __int128 s = static_cast<__int128>(x) << y;
+                if (s >= V16_SMI63_MIN && s <= V16_SMI63_MAX) return v16_encode_smi63(static_cast<int64_t>(s));
+                if (s >= INT64_MIN && s <= INT64_MAX) return reinterpret_cast<uint64_t>(PyLong_FromLongLong(static_cast<int64_t>(s)));
+            }
+        }
+    }
+    PyObject* oa = v16_rt_box_tagged(a);
+    if (!oa) return 0u;
+    PyObject* ob = v16_rt_box_tagged(b);
+    if (!ob) { Py_DECREF(oa); return 0u; }
+    if (op == 27 || op == 28) {
+        const int cr = PyObject_RichCompareBool(oa, ob, (op == 27) ? Py_LT : Py_GT);
+        if (cr < 0) { Py_DECREF(oa); Py_DECREF(ob); return 0u; }
+        PyObject* res = Py_NewRef(cr > 0 ? oa : ob);
+        Py_DECREF(oa); Py_DECREF(ob);
+        return v16_rt_tag_owned_obj(res);
+    }
+    PyObject* res = v16_rt_binop(op, oa, ob);
+    Py_DECREF(oa); Py_DECREF(ob);
+    return v16_rt_tag_owned_obj(res);
+}
+
+inline uint64_t v16_rt_tagged_unary_cold(uint64_t a, int64_t kind) noexcept {
+    PyObject* oa = v16_rt_box_tagged(a);
+    if (!oa) return 0u;
+    PyObject* res = (kind == 0) ? PyNumber_Negative(oa) : (kind == 1) ? PyNumber_Invert(oa) : PyNumber_Absolute(oa);
+    Py_DECREF(oa);
+    return v16_rt_tag_owned_obj(res);
+}
+
+inline int64_t v16_rt_tagged_cmp_cold(uint64_t a, uint64_t b, int64_t cmp_op) noexcept {
+    PyObject* oa = v16_rt_box_tagged(a);
+    if (!oa) return -1;
+    PyObject* ob = v16_rt_box_tagged(b);
+    if (!ob) { Py_DECREF(oa); return -1; }
+    const int64_t r = v16_rt_richcmp(oa, ob, cmp_op);
+    Py_DECREF(oa); Py_DECREF(ob);
+    return r;
+}
+
+inline double v16_rt_as_f64_total(PyObject* o, int64_t* err_out) noexcept {
+    *err_out = 0;
+    if ((reinterpret_cast<uintptr_t>(o) & 1u) != 0u) return static_cast<double>(v16_decode_smi63(reinterpret_cast<uint64_t>(o)));
+    if (PyFloat_CheckExact(o)) return PyFloat_AS_DOUBLE(o);
+    const double d = PyFloat_AsDouble(o);
+    if (d == -1.0 && PyErr_Occurred()) { *err_out = 1; return 0.0; }
+    return d;
+}
+
+inline int64_t v16_rt_unbox_index_total(uint64_t tv, int64_t* err_out) noexcept {
+    *err_out = 0;
+    if ((tv & 1u) != 0u) return v16_decode_smi63(tv);
+    const Py_ssize_t idx = PyNumber_AsSsize_t(reinterpret_cast<PyObject*>(tv), PyExc_IndexError);
+    if (idx == -1 && PyErr_Occurred()) { *err_out = 1; return 0; }
+    return static_cast<int64_t>(idx);
+}
+
+inline int64_t v16_rt_bytearray_append_any(PyObject* ba_o, uint64_t tv) noexcept {
+#if !defined(Py_GIL_DISABLED)
+    if (PyByteArray_CheckExact(ba_o)) {
+        int64_t bv = -1;
+        if ((tv & 1u) != 0u) bv = v16_decode_smi63(tv);
+        else if (PyObject* vo = reinterpret_cast<PyObject*>(tv); PyLong_CheckExact(vo)) {
+            int ov = 0; const long long t = PyLong_AsLongLongAndOverflow(vo, &ov);
+            if (!ov) bv = static_cast<int64_t>(t);
+        }
+        if (bv >= 0 && bv <= 255) {
+            auto* ba = reinterpret_cast<PyByteArrayObject*>(ba_o);
+            const Py_ssize_t n = Py_SIZE(ba);
+            if (ba->ob_exports == 0 && n + 1 < ba->ob_alloc) {
+                ba->ob_start[n] = static_cast<char>(bv);
+                ba->ob_start[n + 1] = '\0';
+                Py_SET_SIZE(ba, n + 1);
+                return 1;
+            }
+            if (PyByteArray_Resize(ba_o, n + 1) < 0) return 0;
+            PyByteArray_AS_STRING(ba_o)[n] = static_cast<char>(bv);
+            return 1;
+        }
+    }
+#endif
+    PyObject* vo = v16_rt_box_tagged(tv);
+    if (!vo) return 0;
+    PyObject* r = PyObject_CallMethod(ba_o, "append", "O", vo);
+    Py_DECREF(vo);
+    if (!r) return 0;
+    Py_DECREF(r);
+    return 1;
+}
+
+inline int64_t v16_rt_raise_slot_unbound(PyObject* obj, PyObject* name) noexcept {
+    PyErr_Format(PyExc_AttributeError, "'%.100s' object has no attribute '%U'", Py_TYPE(obj)->tp_name, name);
+    return 0;
 }
 
 inline PyObject* v16_rt_vectorcall(PyObject* fn, PyObject* const* args, int64_t nargs, PyObject* kwnames) noexcept {

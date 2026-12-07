@@ -338,15 +338,17 @@ void run_mid_sroa_tile(MidGraph& g) noexcept {
                         g.vals[load_dst].flags |= val_flags::VF_NON_NULL;
                     }
                     if (sc.is_slotted) {
+                        const ValId nb = sc.field_names[fidx] ? static_cast<ValId>(g.intern_pool(g.name_table, sc.field_names[fidx]) + 1) : 0u;
                         (void)new_insts.push_back(MidInst{.op = MidOp::LoadSlot, .sub_op = 1u, .bc_pc = inst.bc_pc,
-                                                          .dst = load_dst, .a = vs.mat_val, .imm = sc.field_offs[fidx]});
+                                                          .dst = load_dst, .a = vs.mat_val, .b = nb, .imm = sc.field_offs[fidx]});
                     } else {
                         emit_virt_attr_pic(sc, fidx, MidOp::LoadAttrPic, 0u, inst.bc_pc, load_dst, vs.mat_val, INVALID_VAL);
                     }
                     if (drep == RepKind::Int64 || drep == RepKind::Float64 || drep == RepKind::Bool) {
                         const MidOp uop = (drep == RepKind::Int64) ? MidOp::UnboxI64
                                         : (drep == RepKind::Float64 ? MidOp::UnboxF64 : MidOp::ToBool);
-                        (void)new_insts.push_back(MidInst{.op = uop, .bc_pc = inst.bc_pc, .dst = inst.dst, .a = load_dst});
+                        (void)new_insts.push_back(MidInst{.op = uop, .sub_op = static_cast<uint8_t>((drep == RepKind::Float64) ? 1u : 0u),
+                                                          .bc_pc = inst.bc_pc, .dst = inst.dst, .a = load_dst});
                     }
                     continue;
                 }

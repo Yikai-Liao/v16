@@ -35,6 +35,13 @@ MID_OP(CvtI64ToF64,       EFF_NONE,                                             
 MID_OP(CvtF64ToPyInt,     EFF_ALLOC | EFF_MAY_RAISE,                                               MOF_HAS_RESULT)
 MID_OP(ToBool,            EFF_READ_HEAP | EFF_MAY_RAISE | EFF_MAY_REENTER_PY,                      MOF_HAS_RESULT)
 MID_OP(ToBoolPure,        EFF_NONE,                                                                MOF_PURE | MOF_HAS_RESULT)
+MID_OP(TagI64,            EFF_ALLOC | EFF_MAY_RAISE,                                               MOF_HAS_RESULT)
+MID_OP(TagPyObj,          EFF_NONE,                                                                MOF_HAS_RESULT)
+MID_OP(BoxTagged,         EFF_ALLOC | EFF_MAY_RAISE,                                               MOF_HAS_RESULT)
+MID_OP(TaggedBinOp,       EFF_READ_HEAP | EFF_WRITE_HEAP | EFF_MAY_RAISE | EFF_MAY_REENTER_PY | EFF_ALLOC, MOF_CALL | MOF_HAS_RESULT | MOF_ESCAPE_SINK)
+MID_OP(TaggedUnaryOp,     EFF_READ_HEAP | EFF_WRITE_HEAP | EFF_MAY_RAISE | EFF_MAY_REENTER_PY | EFF_ALLOC, MOF_CALL | MOF_HAS_RESULT | MOF_ESCAPE_SINK)
+MID_OP(TaggedCmp,         EFF_READ_HEAP | EFF_WRITE_HEAP | EFF_MAY_RAISE | EFF_MAY_REENTER_PY | EFF_ALLOC, MOF_CALL | MOF_HAS_RESULT | MOF_ESCAPE_SINK)
+MID_OP(UnboxIndexTotal,   EFF_READ_HEAP | EFF_MAY_RAISE | EFF_MAY_REENTER_PY,                      MOF_CALL | MOF_HAS_RESULT)
 
 // Unboxed 64-bit integer ALU (overflow-free vs overflow-checked)
 MID_OP(AddI64,            EFF_NONE,                                                                MOF_PURE | MOF_COMMUTATIVE | MOF_HAS_RESULT)

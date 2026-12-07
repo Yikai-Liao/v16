@@ -90,7 +90,7 @@ void run_mid_refcount(MidGraph& g) noexcept {
         for (uint32_t ii = 0; ii < ispan.size(); ++ii) {
             const auto& inst = ispan[ii];
             for_each_inst_use(g, inst, [&](ValId v) noexcept {
-                if (g.vals[v].rep != RepKind::PyObj) return;
+                if (!is_gc_rep(g.vals[v].rep)) return;
                 if (def_block[v] != b ||
                     ((mid_op_flags(inst.op) & mid_flags::MOF_TERMINATOR) != 0u && inst.op != MidOp::Return)) {
                     escapes_block[v] = 1u;
@@ -103,7 +103,7 @@ void run_mid_refcount(MidGraph& g) noexcept {
         const uint32_t total_ea = static_cast<uint32_t>(blk.edge0_argc) + blk.edge1_argc;
         for (uint32_t k = 0; k < total_ea && blk.edge_arg_off + k < g.edge_args.size(); ++k) {
             const ValId ev = g.edge_args[blk.edge_arg_off + k];
-            if (ev < nv && g.vals[ev].rep == RepKind::PyObj) {
+            if (ev < nv && is_gc_rep(g.vals[ev].rep)) {
                 escapes_block[ev] = 1u;
             }
         }
@@ -125,7 +125,7 @@ void run_mid_refcount(MidGraph& g) noexcept {
         }
         for (uint32_t ii = 0; ii < ispan.size(); ++ii) {
             const ValId d = ispan[ii].dst;
-            if (d == INVALID_VAL || d >= nv || g.vals[d].rep != RepKind::PyObj) continue;
+            if (d == INVALID_VAL || d >= nv || !is_gc_rep(g.vals[d].rep)) continue;
             if (escapes_block[d]) {
                 crosses_mut_or_raise[d] = 1u;
             } else if (last_use_pos[d] > ii + 1u) {
@@ -147,7 +147,7 @@ void run_mid_refcount(MidGraph& g) noexcept {
 
     for (ValId v = 1u; v < nv; ++v) {
         auto& vm = g.vals[v];
-        if (vm.rep != RepKind::PyObj) continue;
+        if (!is_gc_rep(vm.rep)) continue;
         // Mark strict primitive `VF_NO_REENTER_DEALLOC` allowlist bit!
         if (is_no_reenter_val(g, v)) vm.flags |= val_flags::VF_NO_REENTER_DEALLOC;
 
@@ -172,8 +172,8 @@ void run_mid_refcount(MidGraph& g) noexcept {
     //       Short-lived non-crossing `Owned` temporaries get `aux_tag = 0` (pure register, 0 stack traffic!).
     for (ValId v = 1u; v < nv; ++v) {
         auto& vm = g.vals[v];
-        if (vm.rep == RepKind::PyObj && vm.own == OwnKind::Owned) {
-            vm.aux_tag = (escapes_block[v] != 0u || crosses_mut_or_raise[v] != 0u) ? 1u : 0u;
+        if (is_gc_rep(vm.rep) && vm.own == OwnKind::Owned) {
+            vm.aux_tag = (escapes_block[v] != 0u) ? 2u : ((crosses_mut_or_raise[v] != 0u) ? 1u : 0u);
         }
     }
 
@@ -228,7 +228,7 @@ void run_mid_refcount(MidGraph& g) noexcept {
             if ((mid_op_flags(inst.op) & mid_flags::MOF_TERMINATOR) == 0u) {
                 dying.clear();
                 for_each_inst_use(g, inst, [&](ValId v) noexcept {
-                    if (g.vals[v].rep != RepKind::PyObj || g.vals[v].own != OwnKind::Owned) return;
+                    if (!is_gc_rep(g.vals[v].rep) || g.vals[v].own != OwnKind::Owned) return;
                     if (def_block[v] != b || escapes_block[v] != 0u || used_in_return[v] != 0u) return;
                     if (last_use_pos[v] != ii + 1u) return;
                     for (ValId dv : dying) {
@@ -238,7 +238,7 @@ void run_mid_refcount(MidGraph& g) noexcept {
                 });
                 // Also release immediately-dead unused Owned results (e.g., statement-discarded `POP_TOP`)!
                 if (inst.dst != INVALID_VAL && inst.dst < nv &&
-                    g.vals[inst.dst].rep == RepKind::PyObj && g.vals[inst.dst].own == OwnKind::Owned &&
+                    is_gc_rep(g.vals[inst.dst].rep) && g.vals[inst.dst].own == OwnKind::Owned &&
                     def_block[inst.dst] == b && escapes_block[inst.dst] == 0u &&
                     used_in_return[inst.dst] == 0u && last_use_pos[inst.dst] == ii + 1u) {
                     (void)dying.push_back(inst.dst);

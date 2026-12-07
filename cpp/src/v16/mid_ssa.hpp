@@ -142,7 +142,12 @@ enum class RepKind : uint8_t {
     VirtualObj = 7,
     VirtualTuple = 8,
     LocalDict = 9,
+    TaggedVal = 10, // `Smi63 ((i63 << 1) | 1)` for exact `PyLong_Type` or aligned `PyObject*` (bit 0 == 0)
 };
+
+[[nodiscard]] constexpr bool is_gc_rep(RepKind r) noexcept {
+    return r == RepKind::PyObj || r == RepKind::TaggedVal;
+}
 
 enum class OwnKind : uint8_t {
     Unboxed = 0,
@@ -240,21 +245,11 @@ struct CompilePolicy {
     bool inspect_mode = false;
     bool materialize_exec = true;
     bool require_profitable = false;
-    bool box_post_se = false;
     bool allow_homog_lists = true;
     bool allow_local_dicts = true;
     uint64_t trusted_hint_mask = ~0ULL;
     uint64_t param_poly_mask = 0ULL;
-    uint16_t bail_pcs[32]{};
-    uint8_t num_bail_pcs = 0;
     v16::substrate::TargetArch target_arch = v16::substrate::host_arch();
-
-    [[nodiscard]] bool is_bail_pc(uint16_t pc) const noexcept {
-        for (uint8_t i = 0; i < num_bail_pcs; ++i) {
-            if (bail_pcs[i] == pc) return true;
-        }
-        return false;
-    }
 };
 
 inline constexpr uint32_t MAX_SROA_FIELDS = 16u;
@@ -548,10 +543,11 @@ static_assert(std::is_trivially_destructible_v<MidGraph>,
 void run_mid_bbv_opt(MidGraph& g) noexcept;
 void run_mid_loop_ver(MidGraph& g) noexcept;
 void run_mid_sroa_tile(MidGraph& g) noexcept;
+[[nodiscard]] bool make_post_entry_total(MidGraph& g) noexcept;
 void run_mid_refcount(MidGraph& g) noexcept;
 [[nodiscard]] bool lower_mid_to_mach(
     const MidGraph& g, v16::substrate::MachProgram& mp, v16::substrate::MachProgram* inner_mp,
-    bool& out_has_inner, uint16_t* out_bail_pcs = nullptr, uint8_t* out_num_bail_pcs = nullptr) noexcept;
+    bool& out_has_inner) noexcept;
 void dump_mid_graph(const MidGraph& g, InspectPayload& out);
 
 // Shared utility helpers (defined in `mid_ssa.cpp`).
@@ -575,7 +571,6 @@ void dump_mid_graph(const MidGraph& g, InspectPayload& out);
 }
 void compute_rpo_order(
     const MidGraph& g, v16::substrate::ArenaVec<BlockId>& out_rpo) noexcept;
-void compute_block_post_side_effects(MidGraph& g) noexcept;
 
 // Shared CSR predecessor graph + Cooper-Harvey-Kennedy dominators (defined in `mid_loop_ver.cpp`).
 struct MidPredGraph {
@@ -629,7 +624,7 @@ void for_each_inst_use(GraphT& g, InstT& inst, Fn&& cb) noexcept {
             for (uint32_t i = 0; i < cnt && inst.a + i < g.op_args.size(); ++i) visit(g.op_args[inst.a + i]);
             return;
         }
-        case MidOp::PyUnpackSeq: case MidOp::GuardMethodUnshad:
+        case MidOp::PyUnpackSeq: case MidOp::GuardMethodUnshad: case MidOp::LoadSlot:
             visit(inst.a);
             return;
         case MidOp::CallVectorcall: case MidOp::LocalDictGet: case MidOp::LocalDictSet:

@@ -335,6 +335,9 @@ struct MidSsaBuilder {
     ArenaVec<BlockOutState> in_state;
     ArenaVec<StackSlot>* active_locals = nullptr;
     LocalBits any_local_def{};
+    LocalBits b1_dom{};
+    ArenaVec<StackSlot> b1_dom_slots;
+    ArenaVec<PyObject*> local_bound_meth;
     uint16_t cur_pc = 0;
     BlockId cur_blk = 0;
     int inline_depth = 0;
@@ -342,6 +345,8 @@ struct MidSsaBuilder {
     bool any_homog_f64_list = false;
     bool homog_f64_tainted = false;
     bool ldict_tainted = false;
+    bool has_store_deref = false;
+    bool emitted_se_yet = false;
 
     MidSsaBuilder(MidGraph& graph, const ParamHints& h, PyObject* const* sargs, Py_ssize_t na) noexcept
         : g(graph), arena(*graph.arena), fn(graph.root_fn), co(graph.root_co), hints(h), sample_args(sargs), nargs(na),
@@ -351,7 +356,8 @@ struct MidSsaBuilder {
           local_comp_cleared(arena), local_is_ldict(arena), local_join_aux(arena), local_aux_conflict(arena), param_mutated(arena),
           local_join_rep(arena), local_join_tp(arena), param_span_map(arena), unboxed_to_raw_param(arena),
           mutated_globals(arena), hoisted_self_attrs(arena), promoted_self_locals(arena), promoted_self_list(arena),
-          obj_list_elem_tp(arena), proven_cls_fields(arena), in_state(arena) {
+          obj_list_elem_tp(arena), proven_cls_fields(arena), in_state(arena),
+          b1_dom_slots(arena), local_bound_meth(arena) {
         (void)val_const_py.push_back(nullptr); (void)val_const_i64.push_back(0); (void)val_has_ci64.push_back(0);
         (void)val_exact_f64_i64.push_back(0);
         (void)val_const_f64.push_back(0.0);    (void)val_has_cf64.push_back(0); (void)unboxed_to_raw_param.push_back(INVALID_VAL);
@@ -380,6 +386,7 @@ struct MidSsaBuilder {
     void emit(BlockId blk, MidInst mi) noexcept {
         if (failed || blk >= blk_insts.size() || !blk_insts[blk]) return;
         if (mi.bc_pc == 0u) mi.bc_pc = cur_pc;
+        if (blk != 0u && !is_pure_native_c(g, mi) && mid_eff::has_observable_side_effect(mid_op_effects(mi.op))) emitted_se_yet = true;
         if (!blk_insts[blk]->push_back(mi)) failed = true;
     }
 
@@ -467,6 +474,7 @@ struct MidSsaBuilder {
         if (v == INVALID_VAL || v >= g.vals.size()) return emit_const_py(blk, Py_None);
         const auto m = g.vals[v];
         if (m.rep == RepKind::PyObj) return v;
+        if (m.rep == RepKind::TaggedVal) return emit_v(blk, mk_obj(OwnKind::Owned), MidInst{.op = MidOp::BoxTagged, .a = v});
         if (m.rep == RepKind::Int64) return emit_v(blk, mk_obj(OwnKind::Owned, &PyLong_Type), MidInst{.op = MidOp::BoxI64, .a = v});
         if (m.rep == RepKind::Float64) return emit_v(blk, mk_obj(OwnKind::Owned, &PyFloat_Type), MidInst{.op = MidOp::BoxF64, .a = v});
         if (m.rep == RepKind::Bool) return emit_v(blk, mk_obj(OwnKind::Immortal, &PyBool_Type), MidInst{.op = MidOp::BoxBool, .a = v});
@@ -489,12 +497,12 @@ struct MidSsaBuilder {
         return emit_v(blk, ValMeta{RepKind::Int64, OwnKind::Unboxed}, MidInst{.op = MidOp::UnboxI64, .a = ensure_pyobj(blk, v)});
     }
 
-    ValId ensure_f64(BlockId blk, ValId v) noexcept {
+    ValId ensure_f64(BlockId blk, ValId v, uint8_t total_mode = 0u) noexcept {
         if (v == INVALID_VAL || v >= g.vals.size()) return emit_const_f64(blk, 0.0);
         const RepKind r = g.vals[v].rep;
         if (r == RepKind::Float64) return v;
         if (r == RepKind::Int64 || r == RepKind::Bool) return emit_v(blk, ValMeta{RepKind::Float64, OwnKind::Unboxed}, MidInst{.op = MidOp::CvtI64ToF64, .a = v});
-        return emit_v(blk, ValMeta{RepKind::Float64, OwnKind::Unboxed}, MidInst{.op = MidOp::UnboxF64, .a = ensure_pyobj(blk, v)});
+        return emit_v(blk, ValMeta{RepKind::Float64, OwnKind::Unboxed}, MidInst{.op = MidOp::UnboxF64, .sub_op = total_mode, .a = ensure_pyobj(blk, v)});
     }
 
     ValId ensure_bool(BlockId blk, ValId v) noexcept {
@@ -502,6 +510,7 @@ struct MidSsaBuilder {
         const RepKind r = g.vals[v].rep;
         if (r == RepKind::Bool) return v;
         if (r == RepKind::Int64 || r == RepKind::Float64) return emit_v(blk, ValMeta{RepKind::Bool, OwnKind::Unboxed}, MidInst{.op = MidOp::ToBoolPure, .a = v});
+        if (r == RepKind::TaggedVal) return emit_v(blk, ValMeta{RepKind::Bool, OwnKind::Unboxed}, MidInst{.op = MidOp::ToBool, .a = v});
         return emit_v(blk, ValMeta{RepKind::Bool, OwnKind::Unboxed}, MidInst{.op = MidOp::ToBool, .a = ensure_pyobj(blk, v)});
     }
 
@@ -798,7 +807,7 @@ struct MidSsaBuilder {
     }
 
     void detect_local_dicts() noexcept {
-        if (g.policy.box_post_se || !g.policy.allow_local_dicts) return;
+        if (!g.policy.allow_local_dicts) return;
         ArenaVec<uint8_t> cand(arena);
         if (!cand.resize_zeroed(g.num_locals)) return;
         bool has_any_pair = false;
@@ -966,7 +975,7 @@ struct MidSsaBuilder {
             if (!poly && ((ph.kind == HintKind::Int64 && (!sa || (PyLong_CheckExact(sa) && !PyBool_Check(sa)))) ||
                           (ph.kind == HintKind::None && sa && PyLong_CheckExact(sa) && !PyBool_Check(sa)))) {
                 const ValId iv = ensure_i64(0u, raw_p);
-                if (!g.policy.box_post_se && sa && PyLong_CheckExact(sa)) {
+                if (sa && PyLong_CheckExact(sa)) {
                     int ovf = 0;
                     const long long sv = PyLong_AsLongLongAndOverflow(sa, &ovf);
                     const int32_t lim = (ovf == 0 && sv >= -(1LL << 20) && sv <= (1LL << 20)) ? (1 << 20)
@@ -1001,7 +1010,7 @@ struct MidSsaBuilder {
             if (exact_tp) {
                 guard_exact_type(0u, raw_p, exact_tp);
                 local_join_tp[static_cast<size_t>(i)] = exact_tp;
-                if (!g.policy.box_post_se && g.policy.allow_homog_lists && exact_tp == &PyList_Type &&
+                if (g.policy.allow_homog_lists && exact_tp == &PyList_Type &&
                     sa && PyList_CheckExact(sa) && PyList_GET_SIZE(sa) > 0) {
                     // Authoritative post-lowering IR verifier in `finalize_graph()` enforces non-mutation/non-reentry!
                     if (ph.kind == HintKind::ListF64 || (PyList_GET_SIZE(sa) <= 4096 && v16_rt_list_all_exact_f64(sa) == 1)) {
@@ -1052,7 +1061,7 @@ struct MidSsaBuilder {
         }
 
         // Entry `self` invariant attribute hoisting + mutable scalar promotion + `ObjListSchema` validation!
-        if (!g.policy.box_post_se && g.policy.allow_homog_lists && g.self_param_val != INVALID_VAL && g.self_exact_tp != nullptr &&
+        if (g.policy.allow_homog_lists && g.self_param_val != INVALID_VAL && g.self_exact_tp != nullptr &&
             nargs > 0 && sample_args && sample_args[0] && Py_TYPE(sample_args[0]) == g.self_exact_tp &&
             g.self_exact_tp->tp_getattro == PyObject_GenericGetAttr &&
             PyUnstable_Type_AssignVersionTag(g.self_exact_tp) != 0 && g.self_exact_tp->tp_version_tag != 0u) {
@@ -1383,18 +1392,89 @@ struct MidSsaBuilder {
             }
         }
         for (const auto& pl : promoted_self_list) cur_rep[pl.local_slot] = pl.rep;
-        if (g.policy.num_bail_pcs > 0u) {
+        for (uint16_t s = 0; s < g.num_locals; ++s) {
+            local_join_rep[s] = local_is_ldict[s] ? RepKind::LocalDict : (cur_rep[s] == RepKind::Void ? RepKind::PyObj : cur_rep[s]);
+        }
+
+        // Infer invariant container types (`[]` -> list, `bytearray()` -> bytearray) and non-escaping bound methods!
+        if (!b1_dom_slots.resize(g.num_locals) || !local_bound_meth.resize(g.num_locals, nullptr)) return false;
+        bool has_call_ex = false;
+        for (const auto& ins : bcs) {
+            if (ins.base_op == CALL_FUNCTION_EX) has_call_ex = true;
+            if (ins.base_op == STORE_DEREF) has_store_deref = true;
+        }
+        for (uint16_t s = g.num_params; s < g.num_locals; ++s) {
+            if (local_join_rep[s] != RepKind::PyObj || local_must_nullable[s] || local_join_tp[s] != nullptr) continue;
+            PyTypeObject* inferred = nullptr;
+            bool ok_tp = true;
+            int nst = 0;
             for (size_t i = 0; i < bcs.size(); ++i) {
-                if (!g.policy.is_bail_pc(static_cast<uint16_t>(bcs[i].pc))) continue;
-                for (size_t j = i; j < bcs.size() && j <= i + 8u; ++j) {
-                    const int s = (bcs[j].base_op == STORE_FAST) ? bcs[j].arg
-                                : (bcs[j].base_op == STORE_FAST_LOAD_FAST ? ((bcs[j].arg >> 4) & 0xF) : -1);
-                    if (s >= 0 && s < g.num_locals && local_is_ldict[static_cast<size_t>(s)] == 0u) { cur_rep[static_cast<size_t>(s)] = RepKind::PyObj; break; }
+                if (!bc_stores_local(bcs[i], s)) continue;
+                ++nst;
+                PyTypeObject* stp = nullptr;
+                if (bcs[i].base_op == STORE_FAST && i > 0) {
+                    if (bcs[i - 1].base_op == BUILD_LIST) stp = &PyList_Type;
+                    else if (bcs[i - 1].base_op == CALL && bcs[i - 1].arg == 0 && i >= 2 &&
+                             bcs[i - 2].base_op == LOAD_GLOBAL && (bcs[i - 2].arg >> 1) < PyTuple_GET_SIZE(co->co_names)) {
+                        const std::string_view gsv = rt::py_unicode_sv(PyTuple_GET_ITEM(co->co_names, bcs[i - 2].arg >> 1));
+                        if (gsv == "bytearray") stp = &PyByteArray_Type;
+                        else if (gsv == "list") stp = &PyList_Type;
+                    }
+                }
+                if (!stp || (inferred && inferred != stp)) { ok_tp = false; break; }
+                inferred = stp;
+            }
+            if (ok_tp && nst > 0 && inferred) local_join_tp[s] = inferred;
+        }
+        if (!has_call_ex) {
+            for (uint16_t s = g.num_params; s < g.num_locals; ++s) {
+                if (local_join_rep[s] != RepKind::PyObj || local_must_nullable[s]) continue;
+                PyObject* bmeth = nullptr;
+                PyTypeObject* btp = nullptr;
+                bool ok_bm = true;
+                int nst = 0, nld = 0;
+                for (size_t i = 0; i < bcs.size(); ++i) {
+                    const auto& ins = bcs[i];
+                    if (bc_stores_local(ins, s)) {
+                        ++nst;
+                        if (ins.base_op != STORE_FAST || i < 2 ||
+                            (bcs[i - 2].base_op != LOAD_FAST && bcs[i - 2].base_op != LOAD_FAST_BORROW) ||
+                            bcs[i - 1].base_op != LOAD_ATTR || (bcs[i - 1].arg & 1) != 0) { ok_bm = false; break; }
+                        const int rs = bcs[i - 2].arg;
+                        PyTypeObject* rtp = (rs >= 0 && rs < g.num_locals) ? local_join_tp[static_cast<size_t>(rs)] : nullptr;
+                        if (rtp != &PyList_Type && rtp != &PyByteArray_Type) { ok_bm = false; break; }
+                        PyObject* anm = PyTuple_GET_ITEM(co->co_names, bcs[i - 1].arg >> 1);
+                        const std::string_view msv = rt::py_unicode_sv(anm);
+                        if (msv != "append" && !(rtp == &PyList_Type && msv == "pop")) { ok_bm = false; break; }
+                        if ((bmeth && bmeth != anm) || (btp && btp != rtp)) { ok_bm = false; break; }
+                        bmeth = anm; btp = rtp;
+                    } else if (((ins.base_op == LOAD_FAST || ins.base_op == LOAD_FAST_BORROW || ins.base_op == LOAD_FAST_CHECK) && ins.arg == s) ||
+                               ((ins.base_op == LOAD_FAST_LOAD_FAST || ins.base_op == LOAD_FAST_BORROW_LOAD_FAST_BORROW) &&
+                                ((((ins.arg >> 4) & 0xF) == s) || ((ins.arg & 0xF) == s))) ||
+                               (ins.base_op == STORE_FAST_LOAD_FAST && (ins.arg & 0xF) == s) ||
+                               (ins.base_op == LOAD_FAST_AND_CLEAR && ins.arg == s)) {
+                        ++nld;
+                        if ((ins.base_op != LOAD_FAST && ins.base_op != LOAD_FAST_BORROW) ||
+                            i + 1 >= bcs.size() || bcs[i + 1].base_op != PUSH_NULL) { ok_bm = false; break; }
+                    }
+                }
+                if (ok_bm && nst > 0 && nld > 0 && bmeth && btp) {
+                    local_bound_meth[s] = g.keep_py_ref(bmeth);
+                    local_join_tp[s] = btp;
                 }
             }
         }
-        for (uint16_t s = 0; s < g.num_locals; ++s) {
-            local_join_rep[s] = local_is_ldict[s] ? RepKind::LocalDict : (cur_rep[s] == RepKind::Void ? RepKind::PyObj : cur_rep[s]);
+        if (binfo.size() >= 2u && !binfo[1].is_join) {
+            LocalBits defs_after_b1{};
+            for (BlockId bid = 2u; bid < binfo.size(); ++bid) (void)defs_after_b1.or_with(binfo[bid].def_b);
+            for (uint32_t k = binfo[1].bc_begin; k < binfo[1].bc_end; ++k) {
+                const auto& ins = bcs[k];
+                if (ins.base_op == CALL || ins.base_op == CALL_KW || ins.base_op == CALL_FUNCTION_EX) break;
+                if (ins.base_op == STORE_FAST && ins.arg >= g.num_params && ins.arg < g.num_locals &&
+                    !defs_after_b1.test(static_cast<uint16_t>(ins.arg)) && !local_must_nullable[static_cast<size_t>(ins.arg)]) {
+                    b1_dom.set(static_cast<uint16_t>(ins.arg));
+                }
+            }
         }
         return true;
     }
@@ -1411,31 +1491,35 @@ struct MidSsaBuilder {
             return StackSlot::of(emit_v(blk, mk_obj(), MidInst{.op = MidOp::PyBinOp, .sub_op = static_cast<uint8_t>(oparg),
                                                                .a = ensure_pyobj(blk, lv), .b = ensure_pyobj(blk, rv)}));
         };
-        if (g.policy.is_bail_pc(cur_pc)) return generic_op();
         const int base = (oparg >= 13 && oparg <= 25) ? (oparg - 13) : oparg;
-        const bool l_lf64 = (lv != INVALID_VAL && lr == RepKind::PyObj && g.vals[lv].aux_tag == 2u);
-        const bool r_lf64 = (rv != INVALID_VAL && rr == RepKind::PyObj && g.vals[rv].aux_tag == 2u);
+        const bool l_lf64 = (lv != INVALID_VAL && lr == RepKind::PyObj && (g.vals[lv].aux_tag == 2u || ((g.vals[lv].flags & val_flags::VF_EXACT_TYPE) != 0u && g.type_of(lv) == &PyFloat_Type)));
+        const bool r_lf64 = (rv != INVALID_VAL && rr == RepKind::PyObj && (g.vals[rv].aux_tag == 2u || ((g.vals[rv].flags & val_flags::VF_EXACT_TYPE) != 0u && g.type_of(rv) == &PyFloat_Type)));
 
         const bool exact_i64_div = (base == 11 && l_int && r_int &&
             lv != INVALID_VAL && rv != INVALID_VAL &&
             lv < val_exact_f64_i64.size() && rv < val_exact_f64_i64.size() &&
             val_exact_f64_i64[lv] != 0u && val_exact_f64_i64[rv] != 0u);
         if ((l_flt && (r_flt || r_int)) || (r_flt && l_int) || exact_i64_div ||
-            (!g.policy.box_post_se && ((l_flt && r_lf64) || (r_flt && l_lf64)) && (base == 0 || base == 5 || base == 10)) ||
-            (!g.policy.box_post_se && (raw_op == BINARY_OP_ADD_FLOAT || raw_op == BINARY_OP_SUBTRACT_FLOAT || raw_op == BINARY_OP_MULTIPLY_FLOAT) && (l_flt || r_flt))) {
+            (((l_flt && r_lf64) || (r_flt && l_lf64)) && (base == 0 || base == 5 || base == 10)) ||
+            ((raw_op == BINARY_OP_ADD_FLOAT || raw_op == BINARY_OP_SUBTRACT_FLOAT || raw_op == BINARY_OP_MULTIPLY_FLOAT) && (l_flt || r_flt))) {
             static constexpr MidOp K_FMOP[13] = {
                 MidOp::AddF64, MidOp::PyBinOp, MidOp::FloorDivF64, MidOp::PyBinOp, MidOp::PyBinOp,
                 MidOp::MulF64, MidOp::PyBinOp, MidOp::PyBinOp, MidOp::PowF64, MidOp::PyBinOp,
                 MidOp::SubF64, MidOp::DivF64, MidOp::PyBinOp,
             };
-            const MidOp mop = (base >= 0 && base < 13) ? K_FMOP[base] : MidOp::PyBinOp;
+            MidOp mop = (base >= 0 && base < 13) ? K_FMOP[base] : MidOp::PyBinOp;
+            if (mop == MidOp::PowF64) {
+                const bool int_exp = (rv != INVALID_VAL && rv < val_has_cf64.size() && val_has_cf64[rv] != 0u &&
+                                      std::isfinite(val_const_f64[rv]) && val_const_f64[rv] == std::floor(val_const_f64[rv])) || r_int;
+                if (!int_exp) mop = MidOp::PyBinOp;
+            }
             if (mop != MidOp::PyBinOp) {
                 if (g.unit) ++g.unit->fast_ops;
                 return StackSlot::of(emit_v(blk, ValMeta{RepKind::Float64, OwnKind::Unboxed},
-                                            MidInst{.op = mop, .a = ensure_f64(blk, lv), .b = ensure_f64(blk, rv)}));
+                                            MidInst{.op = mop, .a = ensure_f64(blk, lv, 1u), .b = ensure_f64(blk, rv, 1u)}));
             }
         }
-        if (!g.policy.box_post_se && l_int && r_int && base != 4 && base != 8 && base != 11) {
+        if (l_int && r_int && base != 4 && base != 8 && base != 11) {
             static constexpr MidOp K_IMOP[13] = {
                 MidOp::AddI64Ovf, MidOp::BitAndI64, MidOp::FloorDivI64, MidOp::ShlI64, MidOp::PyBinOp,
                 MidOp::MulI64Ovf, MidOp::ModI64, MidOp::BitOrI64, MidOp::PyBinOp, MidOp::SarI64,
@@ -1497,7 +1581,7 @@ struct MidSsaBuilder {
             }
             ldict_tainted = true;
         }
-        if (!g.policy.box_post_se && cont.known_const && key.val != INVALID_VAL &&
+        if (cont.known_const && key.val != INVALID_VAL &&
             (g.vals[key.val].rep == RepKind::Int64 || g.vals[key.val].rep == RepKind::Bool)) {
             bool all_small = false;
             if (classify_small_int_dict(cont.known_const, all_small) && g.unit &&
@@ -1559,7 +1643,7 @@ struct MidSsaBuilder {
         const bool key_int = (key.val != INVALID_VAL && (g.vals[key.val].rep == RepKind::Int64 || g.vals[key.val].rep == RepKind::Bool));
         if (const ValId span_v = resolve_span_val(cont.val);
             span_v != INVALID_VAL && g.vals[span_v].extra_id != 0u && key_int &&
-            (!g.policy.box_post_se || val.val == INVALID_VAL || g.vals[val.val].rep != RepKind::PyObj)) {
+            val.val != INVALID_VAL && (g.vals[val.val].rep == RepKind::Int64 || g.vals[val.val].rep == RepKind::Bool || g.vals[val.val].rep == RepKind::Float64)) {
             const auto dt = static_cast<SpanDType>(g.vals[span_v].aux_tag);
             emit(blk, MidInst{.op = MidOp::StoreSpanElem, .sub_op = static_cast<uint8_t>(dt), .a = span_v,
                               .b = ensure_i64(blk, key.val), .c = (dt == SpanDType::F64) ? ensure_f64(blk, val.val) : ensure_i64(blk, val.val)});
@@ -1861,7 +1945,7 @@ struct MidSsaBuilder {
                     if (a == 3 && sv.is_null && fv.known_const && spec_is_object_setattr(fv.known_const) &&
                         sub_args[1].known_const && PyUnicode_CheckExact(sub_args[1].known_const) && sub_args[0].val != INVALID_VAL &&
                         (g.vals[sub_args[0].val].rep == RepKind::VirtualObj ||
-                         ((g.vals[sub_args[0].val].flags & val_flags::VF_EXACT_TYPE) != 0u && !g.policy.box_post_se &&
+                         ((g.vals[sub_args[0].val].flags & val_flags::VF_EXACT_TYPE) != 0u &&
                           g.type_of(sub_args[0].val) != nullptr && spec_resolve_attr_layout(g.type_of(sub_args[0].val), sub_args[1].known_const, g.unit).is_slot))) {
                         emit_direct_slot_store(cur_cb, sub_args[0], sub_args[1].known_const, sub_args[2]);
                         ok = cstk.push_back(StackSlot::of(emit_const_py(cur_cb, Py_None), Py_None));
@@ -2062,6 +2146,7 @@ struct MidSsaBuilder {
     void store_root_local(ArenaVec<StackSlot>& locals, int a, const StackSlot& sv) noexcept {
         if (sv.is_null && sv.is_unbound && !local_must_nullable[static_cast<size_t>(a)]) { locals[static_cast<size_t>(a)] = StackSlot::unbound_slot(); return; }
         locals[static_cast<size_t>(a)] = sv;
+        if (cur_blk == 1u && a >= 0 && a < g.num_locals && b1_dom.test(static_cast<uint16_t>(a))) b1_dom_slots[static_cast<size_t>(a)] = sv;
         auto tag_list_params = [&](uint8_t aux) noexcept {
             const uint16_t ltid = g.intern_type(&PyList_Type);
             for (BlockId ob = 0u; ob < binfo.size(); ++ob) {
@@ -2117,7 +2202,7 @@ struct MidSsaBuilder {
             }
         }
         PyTypeObject* tp = (obj.val != INVALID_VAL) ? g.type_of(obj.val) : nullptr;
-        if (!g.policy.box_post_se && tp && tp->tp_version_tag != 0u && (g.vals[obj.val].flags & val_flags::VF_EXACT_TYPE) != 0u) {
+        if (tp && tp->tp_version_tag != 0u && (g.vals[obj.val].flags & val_flags::VF_EXACT_TYPE) != 0u) {
             if (const SpecAttrLayout lay = spec_resolve_attr_layout(tp, anm, g.unit); lay.found && lay.is_slot) {
                 emit(blk, MidInst{.op = MidOp::StoreSlot, .sub_op = 1u, .a = ensure_pyobj(blk, obj.val), .b = ensure_pyobj(blk, val.val), .imm = lay.offset});
                 if (g.unit) ++g.unit->fast_ops;
@@ -2125,7 +2210,7 @@ struct MidSsaBuilder {
             }
         }
         emit(blk, MidInst{.op = MidOp::StoreAttrPic, .a = ensure_pyobj(blk, obj.val), .b = ensure_pyobj(blk, val.val), .imm = static_cast<int32_t>(add_attr_site(anm, tp))});
-        if (g.unit) { if (!g.policy.box_post_se) ++g.unit->fast_ops; else ++g.unit->generic_fallback_ops; }
+        if (g.unit) ++g.unit->fast_ops;
     }
 
     StackSlot emit_load_attr(BlockId blk, const StackSlot& obj, PyObject* anm, bool is_method) noexcept {
@@ -2171,7 +2256,7 @@ struct MidSsaBuilder {
             if (active_locals) { if (const auto* pl = promoted_self_locals.find(anm_sv)) { if (g.unit) ++g.unit->fast_ops; return (*active_locals)[pl->local_slot]; } }
         }
         PyTypeObject* tp = (obj.val != INVALID_VAL) ? g.type_of(obj.val) : nullptr;
-        if (!is_method && !g.policy.box_post_se && obj.val != INVALID_VAL && tp && g.vals[obj.val].aux_tag == 5u &&
+        if (!is_method && obj.val != INVALID_VAL && tp && g.vals[obj.val].aux_tag == 5u &&
             (g.vals[obj.val].flags & val_flags::VF_EXACT_TYPE) != 0u) {
             if (const auto* pf = proven_cls_fields.find(ClsAttrKey{tp, rt::py_unicode_sv(anm)})) {
                 if (g.unit) ++g.unit->fast_ops;
@@ -2181,23 +2266,22 @@ struct MidSsaBuilder {
             }
         }
         if (is_method) { StackSlot ms{}; ms.val = ms.meth_self = obj.val; ms.meth_name = g.keep_py_ref(anm); return ms; }
-        bool recipe_fast = false;
         if (tp && tp->tp_version_tag != 0u && (g.vals[obj.val].flags & val_flags::VF_EXACT_TYPE) != 0u) {
             if (const ic::IcRecipe r = ic::build_getattr_recipe(tp, anm); r.valid()) {
-                recipe_fast = true;
-                if (!g.policy.box_post_se && r.storage == ic::IcAttrStorage::FixedSlot) {
+                if (r.storage == ic::IcAttrStorage::FixedSlot) {
                     for (const ic::IcInst& ins : r.ic_recipe_ops()) {
                         if (ins.op == ic::IcOp::LoadFixedSlot) {
                             (void)WatcherGraph::instance().watch_before_read_type(tp);
                             if (g.unit) ++g.unit->fast_ops;
                             return StackSlot::of(emit_v(blk, ValMeta{RepKind::PyObj, OwnKind::BorrowedHeap, val_flags::VF_NON_NULL},
-                                                        MidInst{.op = MidOp::LoadSlot, .sub_op = 1u, .a = ensure_pyobj(blk, obj.val), .imm = ins.offset}));
+                                                        MidInst{.op = MidOp::LoadSlot, .sub_op = 1u, .a = ensure_pyobj(blk, obj.val),
+                                                                .b = static_cast<ValId>(intern_name(anm) + 1u), .imm = ins.offset}));
                         }
                     }
                 }
             }
         }
-        if (g.unit) { if (recipe_fast || !g.policy.box_post_se) ++g.unit->fast_ops; else ++g.unit->generic_fallback_ops; }
+        if (g.unit) ++g.unit->fast_ops;
         return StackSlot::of(emit_v(blk, mk_obj(), MidInst{.op = MidOp::LoadAttrPic, .a = ensure_pyobj(blk, obj.val), .imm = static_cast<int32_t>(add_attr_site(anm, tp))}));
     }
 
@@ -2221,7 +2305,7 @@ struct MidSsaBuilder {
             }
         }
         if (obj.val != INVALID_VAL && g.vals[obj.val].rep == RepKind::VirtualObj && tp && tp->tp_setattro == PyObject_GenericSetAttr) { emit_direct_slot_store(blk, obj, anm, val); return; }
-        if (!g.policy.box_post_se && obj.val != INVALID_VAL && tp && g.vals[obj.val].aux_tag == 5u &&
+        if (obj.val != INVALID_VAL && tp && g.vals[obj.val].aux_tag == 5u &&
             (g.vals[obj.val].flags & val_flags::VF_EXACT_TYPE) != 0u) {
             if (const auto* pf = proven_cls_fields.find(ClsAttrKey{tp, rt::py_unicode_sv(anm)}); pf && pf->can_store) {
                 if (val.val == INVALID_VAL || g.vals[val.val].rep != pf->rep) { homog_f64_tainted = true; return; }
@@ -2232,7 +2316,7 @@ struct MidSsaBuilder {
             }
         }
         if (tp && tp->tp_version_tag != 0u && (g.vals[obj.val].flags & val_flags::VF_EXACT_TYPE) != 0u) {
-            if (const ic::IcRecipe r = ic::build_setattr_recipe(tp, anm); r.valid() && r.can_store && !g.policy.box_post_se && r.storage == ic::IcAttrStorage::FixedSlot) {
+            if (const ic::IcRecipe r = ic::build_setattr_recipe(tp, anm); r.valid() && r.can_store && r.storage == ic::IcAttrStorage::FixedSlot) {
                 for (const ic::IcInst& ins : r.ic_recipe_ops()) {
                     if (ins.op == ic::IcOp::StoreFixedSlot) {
                         (void)WatcherGraph::instance().watch_before_read_type(tp);
@@ -2255,7 +2339,7 @@ struct MidSsaBuilder {
         if (fn_v.meth_name != nullptr) {
             const ValId recv = fn_v.meth_self;
             const std::string_view msv = rt::py_unicode_sv(fn_v.meth_name);
-            if (!kwnames && msv == "get" && args.size() == 2 && !g.policy.box_post_se &&
+            if (!kwnames && msv == "get" && args.size() == 2 &&
                 recv != INVALID_VAL && recv < val_const_py.size() && val_const_py[recv] &&
                 args[0].val != INVALID_VAL && args[1].val != INVALID_VAL &&
                 (g.vals[args[0].val].rep == RepKind::Int64 || g.vals[args[0].val].rep == RepKind::Bool) &&
@@ -2300,8 +2384,13 @@ struct MidSsaBuilder {
                 PyTypeObject* rtp = g.type_of(recv);
                 if ((rtp == &PyList_Type || rtp == &PyByteArray_Type) && msv == "append" && args.size() == 1) {
                     const bool is_ba = (rtp == &PyByteArray_Type);
+                    const ValId av = args[0].val;
+                    const bool arg_i64 = (av != INVALID_VAL && (g.vals[av].rep == RepKind::Int64 || g.vals[av].rep == RepKind::Bool));
                     emit(blk, MidInst{.op = is_ba ? MidOp::PyBytearrayAppend : MidOp::PyListAppend,
-                                      .a = ensure_pyobj(blk, recv), .b = is_ba ? ensure_i64(blk, args[0].val) : ensure_pyobj(blk, args[0].val)});
+                                      .sub_op = static_cast<uint8_t>((is_ba && !arg_i64) ? 1u : 0u),
+                                      .a = ensure_pyobj(blk, recv),
+                                      .b = is_ba ? (arg_i64 ? ensure_i64(blk, av) : (av != INVALID_VAL && g.vals[av].rep == RepKind::TaggedVal ? av : ensure_pyobj(blk, av)))
+                                                 : ensure_pyobj(blk, av)});
                     if (g.unit) ++g.unit->fast_ops;
                     out_res = StackSlot::of(emit_const_py(blk, Py_None), Py_None); return true;
                 }
@@ -2311,7 +2400,7 @@ struct MidSsaBuilder {
                     if (g.unit) ++g.unit->fast_ops;
                     out_res = StackSlot::of(d); return true;
                 }
-                if (!g.policy.box_post_se && !g.policy.is_bail_pc(cur_pc) && rtp && (rtp->tp_flags & Py_TPFLAGS_HEAPTYPE) &&
+                if (rtp && (rtp->tp_flags & Py_TPFLAGS_HEAPTYPE) &&
                     (g.vals[recv].flags & val_flags::VF_EXACT_TYPE) != 0u &&
                     (rtp->tp_getattro == PyObject_GenericGetAttr || swar::has_swar_getattro(rtp)) &&
                     WatcherGraph::instance().watch_before_read_type(rtp)) {
@@ -2367,9 +2456,9 @@ struct MidSsaBuilder {
                 }
                 for (const auto& ri : bcs) if (ri.base_op == BUILD_TUPLE || ri.base_op == BUILD_LIST || ri.base_op == BUILD_MAP) { ret_agg = true; break; }
                 if (g.unit) { if (all_i64 || all_f64) ++g.unit->fast_ops; else ++g.unit->generic_fallback_ops; }
-                if (!g.policy.box_post_se && !ret_agg && all_i64 && !g.has_external_call && co->co_nfreevars == 0)
+                if (!ret_agg && all_i64 && !g.has_external_call && co->co_nfreevars == 0)
                     out_res = StackSlot::of(emit_v(blk, ValMeta{RepKind::Int64, OwnKind::Unboxed}, MidInst{.op = MidOp::UnboxI64, .a = d}));
-                else if (!g.policy.box_post_se && all_f64 && !g.has_external_call && co->co_nfreevars == 0)
+                else if (all_f64 && !g.has_external_call && co->co_nfreevars == 0)
                     out_res = StackSlot::of(emit_v(blk, ValMeta{RepKind::Float64, OwnKind::Unboxed}, MidInst{.op = MidOp::UnboxF64, .a = d}));
                 else out_res = StackSlot::of(d);
                 return true;
@@ -2420,16 +2509,12 @@ struct MidSsaBuilder {
                 }
                 int marity = 0;
                 const LibmId lid = identify_libm_func(cfn, marity);
-                bool libm_ok = (lid != LibmId::None && static_cast<int>(args.size()) == marity);
-                if (libm_ok && g.policy.box_post_se) {
-                    for (const auto& a_s : args) if (a_s.val == INVALID_VAL || g.vals[a_s.val].rep == RepKind::PyObj) libm_ok = false;
-                }
-                if (libm_ok) {
+                if (lid != LibmId::None && static_cast<int>(args.size()) == marity) {
                     if (g.unit) ++g.unit->fast_ops;
                     out_res = StackSlot::of(emit_v(blk, ValMeta{RepKind::Float64, OwnKind::Unboxed},
                                                    MidInst{.op = (marity == 1) ? (lid == LibmId::Sqrt ? MidOp::SqrtF64 : MidOp::CallLibm1) : MidOp::CallLibm2,
-                                                           .sub_op = static_cast<uint8_t>(lid), .a = ensure_f64(blk, args[0].val),
-                                                           .b = (marity == 2) ? ensure_f64(blk, args[1].val) : INVALID_VAL}));
+                                                           .sub_op = static_cast<uint8_t>(lid), .a = ensure_f64(blk, args[0].val, 1u),
+                                                           .b = (marity == 2) ? ensure_f64(blk, args[1].val, 1u) : INVALID_VAL}));
                     return true;
                 }
                 ArenaVec<ValId> vargs(arena);
@@ -2508,9 +2593,9 @@ struct MidSsaBuilder {
             auto& bi = binfo[bid];
             if (!bi.is_join) continue;
             for (uint16_t s = 0; s < g.num_locals; ++s) {
-                if (!bi.live_in.test(s) || (s < g.num_params && !any_local_def.test(s))) continue;
+                if (!bi.live_in.test(s) || (s < g.num_params && !any_local_def.test(s)) || (bid >= 2u && b1_dom.test(s))) continue;
                 ValMeta pm{};
-                pm.rep = g.policy.box_post_se ? (local_is_ldict[s] ? RepKind::LocalDict : RepKind::PyObj) : local_join_rep[s];
+                pm.rep = local_join_rep[s];
                 if (pm.rep == RepKind::PyObj) {
                     pm = mk_obj(OwnKind::Owned, local_join_tp[s], local_must_nullable[s] ? val_flags::VF_NULLABLE : val_flags::VF_NON_NULL, local_join_aux[s]);
                 } else {
@@ -2535,10 +2620,17 @@ struct MidSsaBuilder {
                 auto* jl = arena_new<ArenaVec<StackSlot>>(arena, arena);
                 auto* js = arena_new<ArenaVec<StackSlot>>(arena, arena);
                 if (!jl || !js || !jl->resize(g.num_locals) || !js->resize(stk.size())) return false;
-                for (uint16_t s = 0; s < g.num_locals; ++s) (*jl)[s] = (s < g.num_params && !any_local_def.test(s)) ? entry_locals[s] : StackSlot::unbound_slot();
+                for (uint16_t s = 0; s < g.num_locals; ++s) {
+                    (*jl)[s] = (s < g.num_params && !any_local_def.test(s)) ? entry_locals[s]
+                             : (dst_blk >= 2u && b1_dom.test(s)) ? b1_dom_slots[s] : StackSlot::unbound_slot();
+                }
                 for (size_t pi = 0; pi < blk_params[dst_blk]->size(); ++pi) {
                     const uint16_t slot = (*blk_param_locals[dst_blk])[pi]; const ValId pv = (*blk_params[dst_blk])[pi];
                     (*jl)[slot] = StackSlot::of(pv);
+                    if (slot < local_bound_meth.size() && local_bound_meth[slot] != nullptr) {
+                        (*jl)[slot].meth_self = pv;
+                        (*jl)[slot].meth_name = local_bound_meth[slot];
+                    }
                     if (slot < locals.size() && locals[slot].val != INVALID_VAL && g.vals[locals[slot].val].rep == RepKind::LocalDict) {
                         g.vals[pv].rep = RepKind::LocalDict; g.vals[pv].aux_tag = g.vals[locals[slot].val].aux_tag;
                     }
@@ -2596,6 +2688,15 @@ struct MidSsaBuilder {
                 auto pop1 = [&]() noexcept -> StackSlot { if (stk.empty()) { failed = true; return {}; } auto s = stk.back(); stk.pop_back(); return s; };
                 auto push1 = [&](const StackSlot& s) noexcept { if (!stk.push_back(s)) failed = true; };
 
+                if (b == LOAD_ATTR && !(a & 1) && k + 1u < bi.bc_end && bcs[k + 1u].base_op == STORE_FAST &&
+                    bcs[k + 1u].arg >= 0 && bcs[k + 1u].arg < static_cast<int>(local_bound_meth.size()) &&
+                    local_bound_meth[static_cast<size_t>(bcs[k + 1u].arg)] != nullptr) {
+                    const StackSlot obj = pop1();
+                    StackSlot ms{}; ms.val = ms.meth_self = obj.val;
+                    ms.meth_name = local_bound_meth[static_cast<size_t>(bcs[k + 1u].arg)];
+                    push1(ms);
+                    continue;
+                }
                 bool sh_ok = true;
                 if (lower_shared_op(bid, ins, co, locals, stk, sh_ok)) { if (!sh_ok) failed = true; continue; }
                 switch (b) {
@@ -2640,18 +2741,24 @@ struct MidSsaBuilder {
                     case STORE_GLOBAL: { const StackSlot v = pop1(); emit(bid, MidInst{.op = MidOp::PyStoreGlobal, .a = ensure_pyobj(bid, v.val), .imm = intern_name(PyTuple_GET_ITEM(co->co_names, a))}); break; }
                     case LOAD_DEREF: {
                         const int fidx = a - co->co_nlocals;
-                        ValId rv = emit_v(bid, mk_obj(), MidInst{.op = MidOp::PyLoadDeref, .imm = fidx});
-                        if (g.unit) ++g.unit->fast_ops;
-                        if (!g.policy.box_post_se && fn && fn->func_closure && PyTuple_Check(fn->func_closure) && fidx >= 0 && fidx < PyTuple_GET_SIZE(fn->func_closure)) {
+                        if (!has_store_deref && !emitted_se_yet && fn && fn->func_closure && PyTuple_Check(fn->func_closure) && fidx >= 0 && fidx < PyTuple_GET_SIZE(fn->func_closure)) {
                             PyObject* cell = PyTuple_GET_ITEM(fn->func_closure, fidx);
-                            PyObject* cv = (cell && PyCell_Check(cell)) ? PyCell_GET(cell) : nullptr;
-                            if (cv && PyLong_CheckExact(cv)) {
-                                int ovf = 0; (void)PyLong_AsLongLongAndOverflow(cv, &ovf);
-                                if (ovf == 0) rv = emit_v(bid, ValMeta{RepKind::Int64, OwnKind::Unboxed}, MidInst{.op = MidOp::UnboxI64, .a = rv});
-                            } else if (cv && PyFloat_CheckExact(cv)) {
-                                rv = emit_v(bid, ValMeta{RepKind::Float64, OwnKind::Unboxed}, MidInst{.op = MidOp::UnboxF64, .a = rv});
+                            PyObject* cv = (cell && PyCell_Check(cell) && !PyBool_Check(PyCell_GET(cell) ? PyCell_GET(cell) : Py_None)) ? PyCell_GET(cell) : nullptr;
+                            if (cv && (PyLong_CheckExact(cv) || PyFloat_CheckExact(cv))) {
+                                int ovf = 0;
+                                if (PyLong_CheckExact(cv)) (void)PyLong_AsLongLongAndOverflow(cv, &ovf);
+                                if (ovf == 0) {
+                                    const ValId raw_d = emit_v(bid, mk_obj(), MidInst{.op = MidOp::PyLoadDeref, .imm = fidx});
+                                    const ValId uv = PyFloat_CheckExact(cv)
+                                        ? emit_v(bid, ValMeta{RepKind::Float64, OwnKind::Unboxed}, MidInst{.op = MidOp::UnboxF64, .a = raw_d})
+                                        : emit_v(bid, ValMeta{RepKind::Int64, OwnKind::Unboxed}, MidInst{.op = MidOp::UnboxI64, .a = raw_d});
+                                    if (g.unit) ++g.unit->fast_ops;
+                                    push1(StackSlot::of(uv)); break;
+                                }
                             }
                         }
+                        ValId rv = emit_v(bid, mk_obj(), MidInst{.op = MidOp::PyLoadDeref, .imm = fidx});
+                        if (g.unit) ++g.unit->fast_ops;
                         push1(StackSlot::of(rv)); break;
                     }
                     case DELETE_ATTR: { const StackSlot obj = pop1(); emit(bid, MidInst{.op = MidOp::PyDelAttr, .a = ensure_pyobj(bid, obj.val), .imm = intern_name(PyTuple_GET_ITEM(co->co_names, a))}); break; }
@@ -2794,7 +2901,7 @@ struct MidSsaBuilder {
                         const StackSlot val = pop1();
                         if (a <= 0 || static_cast<size_t>(a) > stk.size()) { failed = true; break; }
                         const StackSlot lst = stk[stk.size() - static_cast<size_t>(a)];
-                        if (lst.val != INVALID_VAL && !g.policy.box_post_se && g.policy.allow_homog_lists && val.val != INVALID_VAL) {
+                        if (lst.val != INVALID_VAL && g.policy.allow_homog_lists && val.val != INVALID_VAL) {
                             const uint8_t et = (g.vals[val.val].rep == RepKind::Float64) ? 3u
                                              : (g.vals[val.val].rep == RepKind::PyObj && g.type_of(val.val) == &PyList_Type && g.vals[val.val].aux_tag == 3u) ? 4u : 0xFEu;
                             const uint8_t cur_at = g.vals[lst.val].aux_tag;
@@ -2887,7 +2994,7 @@ struct MidSsaBuilder {
                             if (lop != LOAD_FAST_AND_CLEAR && lop != SWAP && !(lop == BUILD_LIST && bcs[la].arg == 0)) break;
                         }
                         bool range_ok = (!kwn && sv.is_null && fv.known_const == reinterpret_cast<PyObject*>(&PyRange_Type) && next_is_iter && a >= 1 && a <= 3);
-                        if (range_ok && g.policy.box_post_se) {
+                        if (range_ok && emitted_se_yet) {
                             for (int ri = 0; ri < a; ++ri) {
                                 if (cargs[static_cast<size_t>(ri)].val == INVALID_VAL ||
                                     (g.vals[cargs[static_cast<size_t>(ri)].val].rep != RepKind::Int64 && g.vals[cargs[static_cast<size_t>(ri)].val].rep != RepKind::Bool)) range_ok = false;
@@ -3255,134 +3362,522 @@ void compute_rpo_order(const MidGraph& g, ArenaVec<BlockId>& out_rpo) noexcept {
     for (size_t i = post.size(); i-- > 0;) (void)out_rpo.push_back(post[i]);
 }
 
-void compute_block_post_side_effects(MidGraph& g) noexcept {
+bool make_post_entry_total(MidGraph& g) noexcept {
     const size_t nb = g.blocks.size();
-    const size_t nv = g.vals.size();
-    if (nb == 0u || !g.arena) return;
-    g.block_post_se.clear();
-    ArenaVec<uint8_t> blk_gen(*g.arena), is_local_alloc(*g.arena);
-    if (!g.block_post_se.resize_zeroed(nb) || !blk_gen.resize_zeroed(nb) || !is_local_alloc.resize_zeroed(nv)) return;
-    g.any_observable_side_effect = 0u;
+    const size_t nv_orig = g.vals.size();
+    if (nb == 0u || !g.arena) return false;
+    CompileArena& arena = *g.arena;
 
-    bool all_imm = true;
-    for (uint16_t p = 0; p < g.num_params; ++p) {
-        const ValId pv = (p < g.param_vals.size()) ? g.param_vals[p] : INVALID_VAL;
-        const bool is_unb = g.unit && p < 16u &&
-            (g.unit->param_types[p] == ValType::Int64 || g.unit->param_types[p] == ValType::Float64 || g.unit->param_types[p] == ValType::Bool);
-        const bool is_imm_o = (pv != INVALID_VAL && (g.vals[pv].flags & val_flags::VF_EXACT_TYPE) != 0u &&
-                               (g.type_of(pv) == &PyBytes_Type || g.type_of(pv) == &PyUnicode_Type));
-        if (!is_unb && !is_imm_o) { all_imm = false; break; }
-    }
-    if (all_imm) {
-        ArenaVec<uint8_t> is_prim_elem(*g.arena), is_prim_slice(*g.arena);
-        if (!is_prim_elem.resize_zeroed(nv) || !is_prim_slice.resize_zeroed(nv)) return;
-        for (size_t v = 1u; v < nv; ++v) {
-            if (g.vals[v].rep != RepKind::PyObj || (g.vals[v].flags & val_flags::VF_NO_REENTER_DEALLOC) != 0u) is_prim_elem[v] = 1u;
-        }
-        auto is_prim_py_op = [&](const MidInst& inst) noexcept {
-            return ((inst.op == MidOp::PyBinOp || inst.op == MidOp::PyRichCmp) && inst.a < nv && inst.b < nv && is_prim_elem[inst.a] && is_prim_elem[inst.b]) ||
-                   ((inst.op == MidOp::PyUnaryNeg || inst.op == MidOp::PyUnaryInv) && inst.a < nv && is_prim_elem[inst.a]);
-        };
-        auto is_safe_repeat8 = [&](const MidInst& inst) noexcept {
-            return inst.op == MidOp::CallNativeC && inst.sub_op == 8u && inst.a + 1u < g.op_args.size() &&
-                   g.op_args[inst.a] < nv && is_prim_elem[g.op_args[inst.a]] &&
-                   g.op_args[inst.a + 1u] < nv && is_prim_elem[g.op_args[inst.a + 1u]];
+    // 1. Ring-homomorphism bitmask non-overflow peephole:
+    //    In Z -> Z/2^64Z, {+, -, *, unary -, &, |, ^, ~, << const[0..63]} commute with mod 2^64,
+    //    so any expression feeding solely `& C` (0 <= C <= INT64_MAX) is bit-exact with wrapping 64-bit ALU!
+    {
+        ArenaVec<uint16_t> ucnt(arena);
+        ArenaVec<uint16_t> msafe_cnt(arena);
+        ArenaVec<uint8_t> msafe(arena);
+        if (!ucnt.resize_zeroed(nv_orig) || !msafe_cnt.resize_zeroed(nv_orig) || !msafe.resize_zeroed(nv_orig)) return false;
+        auto is_nonneg_ci64 = [&](ValId v, int64_t max_v) noexcept -> bool {
+            if (v == INVALID_VAL || v >= nv_orig || (g.vals[v].flags & val_flags::VF_CONST_VAL) == 0u ||
+                g.vals[v].rep != RepKind::Int64 || g.vals[v].extra_id >= g.const_i64_pool.size()) return false;
+            const int64_t cv = g.const_i64_pool[g.vals[v].extra_id];
+            return cv >= 0 && cv <= max_v;
         };
         for (BlockId b = 0u; b < nb; ++b) {
-            if ((g.blocks[b].flags & block_flags::BF_DEAD) != 0u) continue;
-            for (ValId pv : g.block_param_span(b)) if (pv < nv && g.vals[pv].rep == RepKind::PyObj) { is_local_alloc[pv] = is_prim_elem[pv] = 1u; }
+            const auto& blk = g.blocks[b];
+            if ((blk.flags & block_flags::BF_DEAD) != 0u) continue;
+            for (const auto& inst : g.block_insts(b)) {
+                for_each_inst_use(g, inst, [&](ValId v) noexcept {
+                    if (v < nv_orig && ucnt[v] < 0xFFFEu) ++ucnt[v];
+                });
+            }
+            const uint32_t nea = static_cast<uint32_t>(blk.edge0_argc) + blk.edge1_argc;
+            for (uint32_t k = 0; k < nea && blk.edge_arg_off + k < g.edge_args.size(); ++k) {
+                const ValId ev = g.edge_args[blk.edge_arg_off + k];
+                if (ev < nv_orig) ucnt[ev] = 0xFFFFu;
+            }
         }
-        bool gfp_changed = true;
-        for (int pass = 0; gfp_changed && pass < 16; ++pass) {
-            gfp_changed = false;
+        bool mch = true;
+        for (int pass = 0; mch && pass < 8; ++pass) {
+            mch = false;
+            std::fill(msafe_cnt.begin(), msafe_cnt.end(), uint16_t{0});
             for (BlockId b = 0u; b < nb; ++b) {
                 if ((g.blocks[b].flags & block_flags::BF_DEAD) != 0u) continue;
                 for (const auto& inst : g.block_insts(b)) {
-                    if (inst.dst == INVALID_VAL || inst.dst >= nv) continue;
-                    uint8_t nw_loc = 0u, nw_prim = is_prim_elem[inst.dst], nw_sl = is_prim_slice[inst.dst];
-                    if (inst.op == MidOp::PyBuildList) {
-                        nw_loc = 1u;
-                        for (uint32_t k = 0; k < inst.b && inst.a + k < g.op_args.size(); ++k)
-                            if (const ValId ev = g.op_args[inst.a + k]; ev >= nv || !is_prim_elem[ev]) { nw_loc = 0u; break; }
-                    } else if ((inst.op == MidOp::CallNativeC && inst.sub_op == 5u && inst.a < g.op_args.size() && g.op_args[inst.a] < nv && is_prim_elem[g.op_args[inst.a]]) ||
-                               is_safe_repeat8(inst)) {
-                        nw_loc = 1u;
-                    } else if (inst.op == MidOp::ConstPyObj && inst.imm >= 0 && static_cast<size_t>(inst.imm) < g.const_py_pool.size()) {
-                        PyObject* co_o = g.const_py_pool[static_cast<size_t>(inst.imm)];
-                        if (co_o && PySlice_Check(co_o)) {
-                            auto* sl = reinterpret_cast<PySliceObject*>(co_o);
-                            if (is_exact_primitive_no_reenter(sl->start) && is_exact_primitive_no_reenter(sl->stop) && is_exact_primitive_no_reenter(sl->step)) nw_sl = 1u;
+                    if (inst.op == MidOp::BitAndI64) {
+                        if (is_nonneg_ci64(inst.b, INT64_MAX) && inst.a < nv_orig) ++msafe_cnt[inst.a];
+                        if (is_nonneg_ci64(inst.a, INT64_MAX) && inst.b < nv_orig) ++msafe_cnt[inst.b];
+                        if (inst.dst < nv_orig && msafe[inst.dst]) {
+                            if (inst.a < nv_orig && !is_nonneg_ci64(inst.b, INT64_MAX)) ++msafe_cnt[inst.a];
+                            if (inst.b < nv_orig && !is_nonneg_ci64(inst.a, INT64_MAX)) ++msafe_cnt[inst.b];
                         }
-                    } else if (inst.op == MidOp::PyBuildSlice && inst.a < nv && is_prim_elem[inst.a] && inst.b < nv && is_prim_elem[inst.b] && inst.c < nv && is_prim_elem[inst.c]) {
-                        nw_sl = 1u;
-                    } else if ((inst.op == MidOp::LoadSubscr && inst.a < nv && is_local_alloc[inst.a] && inst.b < nv && is_prim_slice[inst.b]) ||
-                               (inst.op == MidOp::PyBinarySlice && inst.a < nv && is_local_alloc[inst.a] && inst.b < nv && is_prim_elem[inst.b] && inst.c < nv && is_prim_elem[inst.c])) {
-                        nw_loc = 1u;
-                    } else if ((inst.op == MidOp::LoadListElem && inst.a < nv && is_local_alloc[inst.a]) || is_prim_py_op(inst)) {
-                        nw_prim = 1u;
-                    } else { continue; }
-                    if (is_local_alloc[inst.dst] != nw_loc) { is_local_alloc[inst.dst] = nw_loc; gfp_changed = true; }
-                    if (is_prim_elem[inst.dst] != nw_prim) { is_prim_elem[inst.dst] = nw_prim; gfp_changed = true; }
-                    if (is_prim_slice[inst.dst] != nw_sl) { is_prim_slice[inst.dst] = nw_sl; gfp_changed = true; }
-                }
-            }
-            for (BlockId b = 0u; b < nb; ++b) {
-                const auto& blk = g.blocks[b];
-                if ((blk.flags & block_flags::BF_DEAD) != 0u) continue;
-                for (uint32_t si = 0; si < 2u; ++si) {
-                    const BlockId s = (si == 0u) ? blk.succ0 : blk.succ1;
-                    if (s == INVALID_BLOCK || s >= nb) continue;
-                    const auto ps = g.block_param_span(s), ea = g.edge_arg_span(b, si);
-                    for (size_t k = 0; k < ps.size() && k < ea.size(); ++k) {
-                        if (ps[k] < nv && ea[k] < nv) {
-                            if (is_local_alloc[ps[k]] && !is_local_alloc[ea[k]]) { is_local_alloc[ps[k]] = 0u; gfp_changed = true; }
-                            if (is_prim_elem[ps[k]] && !is_prim_elem[ea[k]]) { is_prim_elem[ps[k]] = 0u; gfp_changed = true; }
-                            if (is_prim_slice[ps[k]] && !is_prim_slice[ea[k]]) { is_prim_slice[ps[k]] = 0u; gfp_changed = true; }
+                    } else if (inst.dst < nv_orig && msafe[inst.dst]) {
+                        switch (inst.op) {
+                            case MidOp::Copy: case MidOp::NegI64: case MidOp::NegI64Ovf: case MidOp::InvertI64:
+                                if (inst.a < nv_orig) ++msafe_cnt[inst.a];
+                                break;
+                            case MidOp::AddI64: case MidOp::AddI64Ovf: case MidOp::SubI64: case MidOp::SubI64Ovf:
+                            case MidOp::MulI64: case MidOp::MulI64Ovf: case MidOp::BitOrI64: case MidOp::BitXorI64:
+                                if (inst.a < nv_orig) ++msafe_cnt[inst.a];
+                                if (inst.b < nv_orig) ++msafe_cnt[inst.b];
+                                break;
+                            case MidOp::ShlI64: case MidOp::ShlI64Unchecked:
+                                if (inst.a < nv_orig && is_nonneg_ci64(inst.b, 63)) ++msafe_cnt[inst.a];
+                                break;
+                            default: break;
                         }
                     }
                 }
             }
-        }
-        bool has_ext = gfp_changed;
-        for (BlockId b = 0u; b < nb && !has_ext; ++b) {
-            if ((g.blocks[b].flags & block_flags::BF_DEAD) != 0u) continue;
-            for (const auto& inst : g.block_insts(b)) {
-                if (is_pure_native_c(g, inst) || !mid_eff::has_observable_side_effect(mid_op_effects(inst.op))) continue;
-                const bool local_mut = is_prim_py_op(inst) || is_safe_repeat8(inst) ||
-                    (inst.op == MidOp::ToBool && inst.a < nv && is_prim_elem[inst.a]) ||
-                    (inst.op == MidOp::StoreListElem && inst.a < nv && is_local_alloc[inst.a] && (inst.sub_op == 2u || (inst.c < nv && is_prim_elem[inst.c]))) ||
-                    (inst.op == MidOp::PyListAppend && inst.a < nv && is_local_alloc[inst.a] && inst.b < nv && (is_prim_elem[inst.b] || is_local_alloc[inst.b])) ||
-                    (inst.op == MidOp::LoadSubscr && inst.a < nv && is_local_alloc[inst.a] && inst.b < nv && is_prim_slice[inst.b]) ||
-                    (inst.op == MidOp::PyBinarySlice && inst.a < nv && is_local_alloc[inst.a] && inst.b < nv && is_prim_elem[inst.b] && inst.c < nv && is_prim_elem[inst.c]) ||
-                    (inst.op == MidOp::PyStoreSlice && inst.b == 4u && inst.a + 3u < g.op_args.size() &&
-                     g.op_args[inst.a] < nv && is_local_alloc[g.op_args[inst.a]] &&
-                     g.op_args[inst.a + 1u] < nv && is_prim_elem[g.op_args[inst.a + 1u]] &&
-                     g.op_args[inst.a + 2u] < nv && is_prim_elem[g.op_args[inst.a + 2u]] &&
-                     g.op_args[inst.a + 3u] < nv && is_local_alloc[g.op_args[inst.a + 3u]]) ||
-                    ((inst.op == MidOp::LocalDictSet || inst.op == MidOp::LocalDictPop || inst.op == MidOp::LocalDictDel) && is_ldict_i64_val(inst.sub_op)) ||
-                    (inst.op == MidOp::LocalDictIterNext);
-                if (!local_mut) { has_ext = true; break; }
+            for (size_t v = 1u; v < nv_orig; ++v) {
+                if (!msafe[v] && ucnt[v] > 0u && ucnt[v] < 0xFFFFu && msafe_cnt[v] == ucnt[v]) {
+                    msafe[v] = 1u;
+                    mch = true;
+                }
             }
         }
-        if (!has_ext) return;
+        for (BlockId b = 0u; b < nb; ++b) {
+            auto& blk = g.blocks[b];
+            if ((blk.flags & block_flags::BF_DEAD) != 0u) continue;
+            for (uint32_t k = 0; k < blk.inst_count; ++k) {
+                MidInst& inst = g.insts[blk.inst_head + k];
+                if (inst.dst >= nv_orig || !msafe[inst.dst]) continue;
+                if (inst.op == MidOp::AddI64Ovf) inst.op = MidOp::AddI64;
+                else if (inst.op == MidOp::SubI64Ovf) inst.op = MidOp::SubI64;
+                else if (inst.op == MidOp::MulI64Ovf) inst.op = MidOp::MulI64;
+                else if (inst.op == MidOp::NegI64Ovf) inst.op = MidOp::NegI64;
+                else if (inst.op == MidOp::ShlI64 && is_nonneg_ci64(inst.b, 63)) inst.op = MidOp::ShlI64Unchecked;
+            }
+        }
     }
 
+    // 2. Compute observable external side-effect reachability across CFG blocks.
+    g.block_post_se.clear();
+    ArenaVec<uint8_t> blk_gen(arena);
+    if (!g.block_post_se.resize_zeroed(nb) || !blk_gen.resize_zeroed(nb)) return false;
+    g.any_observable_side_effect = 0u;
+
+    ArenaVec<uint8_t> loc_lst(arena), is_slice_v(arena);
+    if (!loc_lst.resize_zeroed(nv_orig) || !is_slice_v.resize_zeroed(nv_orig)) return false;
     for (BlockId b = 0u; b < nb; ++b) {
-        for (const auto& inst : g.block_insts(b)) {
-            if (is_pure_native_c(g, inst)) continue;
-            if (mid_eff::has_observable_side_effect(mid_op_effects(inst.op))) { blk_gen[b] = g.any_observable_side_effect = 1u; break; }
-        }
+        if ((g.blocks[b].flags & block_flags::BF_DEAD) != 0u) continue;
+        for (const auto& inst : g.block_insts(b))
+            if (inst.dst < nv_orig && (inst.op == MidOp::PyBuildSlice || g.type_of(inst.dst) == &PySlice_Type)) is_slice_v[inst.dst] = 1u;
     }
-    bool changed = true;
-    for (int iter = 0; changed && iter < 64; ++iter) {
-        changed = false;
+    for (int lp = 0; lp < 8; ++lp) {
+        bool lch = false;
         for (BlockId b = 0u; b < nb; ++b) {
-            if (!(g.block_post_se[b] | blk_gen[b])) continue;
+            if ((g.blocks[b].flags & block_flags::BF_DEAD) != 0u) continue;
+            for (const auto& inst : g.block_insts(b)) {
+                if (inst.dst == INVALID_VAL || inst.dst >= nv_orig) continue;
+                uint8_t nl = loc_lst[inst.dst];
+                if (inst.op == MidOp::PyBuildList || (inst.op == MidOp::CallNativeC && inst.sub_op == 5u) ||
+                    (inst.op == MidOp::PyBinarySlice && inst.a < nv_orig && g.type_of(inst.a) == &PyList_Type) ||
+                    (inst.op == MidOp::LoadSubscr && inst.a < nv_orig && loc_lst[inst.a] && inst.b < nv_orig && is_slice_v[inst.b])) nl = 1u;
+                else if (inst.op == MidOp::Copy && inst.a < nv_orig) nl = loc_lst[inst.a];
+                if (nl != loc_lst[inst.dst]) { loc_lst[inst.dst] = nl; lch = true; }
+            }
+        }
+        for (BlockId b = 0u; b < nb; ++b) {
             const auto& blk = g.blocks[b];
-            auto prop = [&](BlockId s) noexcept { if (s != INVALID_BLOCK && s < nb && g.block_post_se[s] == 0u) { g.block_post_se[s] = 1u; changed = true; } };
-            prop(blk.succ0); prop(blk.succ1);
+            if ((blk.flags & block_flags::BF_DEAD) != 0u) continue;
+            for (uint32_t si = 0; si < 2u; ++si) {
+                const BlockId sc = (si == 0u) ? blk.succ0 : blk.succ1;
+                if (sc == INVALID_BLOCK || sc >= nb) continue;
+                const auto ps = g.block_param_span(sc), ea = g.edge_arg_span(b, si);
+                for (size_t i = 0; i < ps.size() && i < ea.size(); ++i) {
+                    if (ps[i] < nv_orig && ea[i] < nv_orig && loc_lst[ea[i]] && !loc_lst[ps[i]]) {
+                        bool all_ok = true;
+                        for (BlockId pb = 0u; pb < nb && all_ok; ++pb) {
+                            if ((g.blocks[pb].flags & block_flags::BF_DEAD) != 0u) continue;
+                            for (uint32_t psi = 0; psi < 2u; ++psi) {
+                                if (((psi == 0u) ? g.blocks[pb].succ0 : g.blocks[pb].succ1) != sc) continue;
+                                const auto pea = g.edge_arg_span(pb, psi);
+                                if (i < pea.size() && (pea[i] >= nv_orig || !loc_lst[pea[i]])) all_ok = false;
+                            }
+                        }
+                        if (all_ok) { loc_lst[ps[i]] = 1u; lch = true; }
+                    }
+                }
+            }
+        }
+        if (!lch) break;
+    }
+    for (int ep = 0; ep < 4; ++ep) {
+        for (BlockId b = 0u; b < nb; ++b) {
+            if ((g.blocks[b].flags & block_flags::BF_DEAD) != 0u) continue;
+            for (const auto& inst : g.block_insts(b)) {
+                auto esc = [&](ValId v) noexcept { if (v < nv_orig) loc_lst[v] = 0u; };
+                if (inst.op == MidOp::StoreAttrPic || inst.op == MidOp::StoreSlot) esc(inst.b);
+                else if (inst.op == MidOp::StoreSubscr) esc(inst.c);
+                else if (inst.op == MidOp::StoreListElem && (inst.a >= nv_orig || !loc_lst[inst.a])) esc(inst.c);
+                else if (inst.op == MidOp::PyListAppend && (inst.a >= nv_orig || !loc_lst[inst.a])) esc(inst.b);
+                else if (inst.op == MidOp::CallVectorcall || inst.op == MidOp::CallMethodPic || inst.op == MidOp::CallTablePoly) {
+                    for_each_inst_use(g, inst, [&](ValId u) noexcept { esc(u); });
+                }
+            }
         }
     }
+    auto is_loc_list_op = [&](const MidInst& inst) noexcept -> bool {
+        if ((inst.op == MidOp::PyListAppend || inst.op == MidOp::StoreListElem) && inst.a < nv_orig && loc_lst[inst.a]) return true;
+        if (inst.op == MidOp::LoadSubscr && inst.a < nv_orig && loc_lst[inst.a] && inst.b < nv_orig && is_slice_v[inst.b]) return true;
+        if (inst.op == MidOp::PyStoreSlice && inst.b == 4u && inst.a + 3u < g.op_args.size()) {
+            const ValId tgt = g.op_args[inst.a], src = g.op_args[inst.a + 3u];
+            if (tgt < nv_orig && loc_lst[tgt] && src < nv_orig && (loc_lst[src] || g.type_of(src) == &PyList_Type)) return true;
+        }
+        return false;
+    };
+    bool has_non_self_se = false;
+    for (BlockId b = 0u; b < nb && !has_non_self_se; ++b) {
+        if ((g.blocks[b].flags & block_flags::BF_DEAD) != 0u) continue;
+        for (const auto& inst : g.block_insts(b)) {
+            if (inst.op != MidOp::CallSelfDirect && !is_pure_native_c(g, inst) && inst.op != MidOp::LocalDictIterNext &&
+                !is_loc_list_op(inst) && mid_eff::has_observable_side_effect(mid_op_effects(inst.op))) { has_non_self_se = true; break; }
+        }
+    }
+    auto is_local_only_se = [&](const MidInst& inst) noexcept -> bool {
+        if ((inst.op == MidOp::CallSelfDirect && !has_non_self_se) || is_pure_native_c(g, inst) ||
+            inst.op == MidOp::LocalDictIterNext || is_loc_list_op(inst)) return true;
+        if ((inst.op == MidOp::LocalDictSet || inst.op == MidOp::LocalDictPop || inst.op == MidOp::LocalDictDel) &&
+            (inst.sub_op == static_cast<uint8_t>(LocalDictKind::I64ToI64) ||
+             inst.sub_op == static_cast<uint8_t>(LocalDictKind::PairI64ToI64))) {
+            bool any_esc = false;
+            for (const auto& ld : g.local_dicts) if (ld.escaped != 0u) any_esc = true;
+            if (!any_esc) return true;
+        }
+        return false;
+    };
+
+    for (BlockId b = 0u; b < nb; ++b) {
+        if ((g.blocks[b].flags & block_flags::BF_DEAD) != 0u) continue;
+        for (const auto& inst : g.block_insts(b)) {
+            if (!is_local_only_se(inst) && mid_eff::has_observable_side_effect(mid_op_effects(inst.op))) {
+                blk_gen[b] = g.any_observable_side_effect = 1u;
+                break;
+            }
+        }
+    }
+    if (g.any_observable_side_effect != 0u) {
+        bool ch = true;
+        for (int it = 0; ch && it < 64; ++it) {
+            ch = false;
+            for (BlockId b = 0u; b < nb; ++b) {
+                if (!(g.block_post_se[b] | blk_gen[b])) continue;
+                const auto& blk = g.blocks[b];
+                auto prop = [&](BlockId s) noexcept {
+                    if (s != INVALID_BLOCK && s < nb && g.block_post_se[s] == 0u) { g.block_post_se[s] = 1u; ch = true; }
+                };
+                prop(blk.succ0); prop(blk.succ1);
+            }
+        }
+    } else {
+        return true;
+    }
+
+    // 3. Make every post-side-effect operation total (zero post-SE bailouts!):
+    //    - UnboxF64 -> sub_op = 1 (total PyFloat_AsDouble);
+    //    - Unproven post-SE Int64 *Ovf / FloorDivI64 / ShlI64 / UnboxI64 / LoadSlot(sub_op=3)
+    //      seed a `RepKind::TaggedVal` (`Smi63 | PyObject*`) SSA web!
+    ArenaVec<uint8_t> tainted(arena);
+    if (!tainted.resize_zeroed(nv_orig)) return false;
+    bool any_tainted = false;
+
+    for (BlockId b = 0u; b < nb; ++b) {
+        auto& blk = g.blocks[b];
+        if ((blk.flags & block_flags::BF_DEAD) != 0u) continue;
+        bool cur_se = (g.block_post_se[b] != 0u);
+        for (uint32_t k = 0; k < blk.inst_count; ++k) {
+            MidInst& inst = g.insts[blk.inst_head + k];
+            if (cur_se) {
+                if (inst.op == MidOp::UnboxF64) {
+                    inst.sub_op = 1u;
+                } else if (inst.dst != INVALID_VAL && inst.dst < nv_orig && g.vals[inst.dst].rep == RepKind::Int64) {
+                    switch (inst.op) {
+                        case MidOp::AddI64Ovf: case MidOp::SubI64Ovf: case MidOp::MulI64Ovf:
+                        case MidOp::NegI64Ovf: case MidOp::AbsI64Ovf: case MidOp::FloorDivI64:
+                        case MidOp::ShlI64: case MidOp::UnboxI64:
+                            tainted[inst.dst] = 1u; any_tainted = true;
+                            break;
+                        case MidOp::LoadSlot:
+                            if (inst.sub_op == 3u) { tainted[inst.dst] = 1u; any_tainted = true; }
+                            break;
+                        default: break;
+                    }
+                }
+            }
+            if (!is_local_only_se(inst) && mid_eff::has_observable_side_effect(mid_op_effects(inst.op))) cur_se = true;
+        }
+    }
+    if (!any_tainted) return true;
+
+    // Forward-close the `TaggedVal` SSA web across Int64 ALU ops and Int64 block-arg joins.
+    bool tch = true;
+    while (tch) {
+        tch = false;
+        for (BlockId b = 0u; b < nb; ++b) {
+            const auto& blk = g.blocks[b];
+            if ((blk.flags & block_flags::BF_DEAD) != 0u) continue;
+            for (const auto& inst : g.block_insts(b)) {
+                if (inst.dst == INVALID_VAL || inst.dst >= nv_orig || tainted[inst.dst] ||
+                    g.vals[inst.dst].rep != RepKind::Int64) continue;
+                switch (inst.op) {
+                    case MidOp::Copy:
+                    case MidOp::AddI64: case MidOp::AddI64Ovf: case MidOp::SubI64: case MidOp::SubI64Ovf:
+                    case MidOp::MulI64: case MidOp::MulI64Ovf: case MidOp::FloorDivI64: case MidOp::ModI64:
+                    case MidOp::BitAndI64: case MidOp::BitOrI64: case MidOp::BitXorI64:
+                    case MidOp::ShlI64: case MidOp::ShlI64Unchecked: case MidOp::SarI64: case MidOp::SarI64Unchecked:
+                    case MidOp::NegI64: case MidOp::NegI64Ovf: case MidOp::AbsI64: case MidOp::AbsI64Ovf:
+                    case MidOp::InvertI64: case MidOp::MinI64: case MidOp::MaxI64: {
+                        const bool ta = (inst.a != INVALID_VAL && inst.a < nv_orig && tainted[inst.a]);
+                        const bool tb = (inst.b != INVALID_VAL && inst.b < nv_orig && tainted[inst.b]);
+                        if (ta || tb) { tainted[inst.dst] = 1u; tch = true; }
+                        break;
+                    }
+                    default: break;
+                }
+            }
+            for (uint32_t si = 0; si < 2u; ++si) {
+                const BlockId succ = (si == 0u) ? blk.succ0 : blk.succ1;
+                if (succ == INVALID_BLOCK || succ >= nb) continue;
+                const auto ps = g.block_param_span(succ), ea = g.edge_arg_span(b, si);
+                for (size_t i = 0; i < ps.size() && i < ea.size(); ++i) {
+                    if (ps[i] < nv_orig && ea[i] < nv_orig && !tainted[ps[i]] && tainted[ea[i]] &&
+                        g.vals[ps[i]].rep == RepKind::Int64) {
+                        tainted[ps[i]] = 1u; tch = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // If an unproven/arbitrary-precision `TaggedVal` flows into a fixed-width I64 LocalDict, rebuild once with PyDict.
+    for (BlockId b = 0u; b < nb; ++b) {
+        if ((g.blocks[b].flags & block_flags::BF_DEAD) != 0u) continue;
+        for (const auto& inst : g.block_insts(b)) {
+            if (inst.op == MidOp::LocalDictGet || inst.op == MidOp::LocalDictSet || inst.op == MidOp::LocalDictPop ||
+                inst.op == MidOp::LocalDictContains || inst.op == MidOp::LocalDictDel) {
+                const bool obj_val = (inst.sub_op == static_cast<uint8_t>(LocalDictKind::PairI64ToObj) ||
+                                      inst.sub_op == static_cast<uint8_t>(LocalDictKind::I64ToObj));
+                const uint32_t i64_argc = (inst.op == MidOp::LocalDictSet || inst.op == MidOp::LocalDictGet || inst.op == MidOp::LocalDictPop)
+                    ? (obj_val ? (inst.c - 1u) : inst.c) : inst.c;
+                for (uint32_t k = 0; k < i64_argc && inst.b + k < g.op_args.size(); ++k) {
+                    const ValId av = g.op_args[inst.b + k];
+                    if (av < nv_orig && tainted[av] && g.policy.allow_local_dicts) {
+                        g.policy.allow_local_dicts = false;
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    auto is_tainted = [&](ValId v) noexcept -> bool { return v != INVALID_VAL && v < nv_orig && tainted[v] != 0u; };
+    for (size_t v = 1u; v < nv_orig; ++v) {
+        if (tainted[v]) {
+            g.vals[v].rep = RepKind::TaggedVal;
+            g.vals[v].own = OwnKind::Owned;
+            g.vals[v].flags = val_flags::VF_NON_NULL;
+            g.vals[v].type_id = 0u;
+        }
+    }
+
+    ArenaVec<MidInst> new_insts(arena);
+    if (!new_insts.reserve(g.insts.size() + 32u)) return false;
+
+    auto new_tv = [&]() noexcept -> ValId { return g.new_val(ValMeta{RepKind::TaggedVal, OwnKind::Owned, val_flags::VF_NON_NULL}); };
+    auto new_obj = [&]() noexcept -> ValId { return g.new_val(ValMeta{RepKind::PyObj, OwnKind::Owned, val_flags::VF_NON_NULL}); };
+    auto new_i64 = [&]() noexcept -> ValId { return g.new_val(ValMeta{RepKind::Int64, OwnKind::Unboxed}); };
+
+    auto emit_to_tagged = [&](ValId v, uint16_t pc) noexcept -> ValId {
+        if (v == INVALID_VAL) return INVALID_VAL;
+        if (g.vals[v].rep == RepKind::TaggedVal) return v;
+        if ((g.vals[v].flags & val_flags::VF_CONST_VAL) != 0u) {
+            if (g.vals[v].rep == RepKind::Int64 && g.vals[v].extra_id < g.const_i64_pool.size()) {
+                const int64_t cv = g.const_i64_pool[g.vals[v].extra_id];
+                if (cv >= -(int64_t{1} << 62) && cv < (int64_t{1} << 62)) {
+                    const int64_t smi = static_cast<int64_t>((static_cast<uint64_t>(cv) << 1) | 1ULL);
+                    const uint16_t cid = static_cast<uint16_t>(g.add_const_i64(smi));
+                    const ValId d = g.new_val(ValMeta{RepKind::TaggedVal, OwnKind::Immortal, val_flags::VF_NON_NULL});
+                    (void)new_insts.push_back(MidInst{.op = MidOp::ConstI64, .bc_pc = pc, .dst = d, .imm = static_cast<int32_t>(cid)});
+                    return d;
+                }
+            } else if (g.vals[v].rep == RepKind::PyObj && g.vals[v].extra_id < g.const_py_pool.size()) {
+                PyObject* po = g.const_py_pool[g.vals[v].extra_id];
+                if (po && PyLong_CheckExact(po)) {
+                    int ovf = 0;
+                    const long long cv = PyLong_AsLongLongAndOverflow(po, &ovf);
+                    if (!ovf && cv >= -(1LL << 62) && cv < (1LL << 62)) {
+                        const int64_t smi = static_cast<int64_t>((static_cast<uint64_t>(cv) << 1) | 1ULL);
+                        const uint16_t cid = static_cast<uint16_t>(g.add_const_i64(smi));
+                        const ValId d = g.new_val(ValMeta{RepKind::TaggedVal, OwnKind::Immortal, val_flags::VF_NON_NULL});
+                        (void)new_insts.push_back(MidInst{.op = MidOp::ConstI64, .bc_pc = pc, .dst = d, .imm = static_cast<int32_t>(cid)});
+                        return d;
+                    }
+                }
+                if (po) {
+                    const ValId d = g.new_val(ValMeta{RepKind::TaggedVal, OwnKind::Immortal, val_flags::VF_NON_NULL});
+                    (void)new_insts.push_back(MidInst{.op = MidOp::ConstPyObj, .bc_pc = pc, .dst = d, .imm = static_cast<int32_t>(g.vals[v].extra_id)});
+                    return d;
+                }
+            }
+        }
+        if (g.vals[v].rep == RepKind::Int64) {
+            const ValId d = new_tv();
+            (void)new_insts.push_back(MidInst{.op = MidOp::TagI64, .bc_pc = pc, .dst = d, .a = v});
+            return d;
+        }
+        if (g.vals[v].rep == RepKind::Bool) {
+            const ValId d = g.new_val(ValMeta{RepKind::TaggedVal, OwnKind::Immortal, val_flags::VF_NON_NULL});
+            (void)new_insts.push_back(MidInst{.op = MidOp::BoxBool, .bc_pc = pc, .dst = d, .a = v});
+            return d;
+        }
+        const ValId d = new_tv();
+        (void)new_insts.push_back(MidInst{.op = MidOp::TagPyObj, .bc_pc = pc, .dst = d, .a = v});
+        return d;
+    };
+    auto emit_box_tagged = [&](ValId v, uint16_t pc) noexcept -> ValId {
+        const ValId d = new_obj();
+        (void)new_insts.push_back(MidInst{.op = MidOp::BoxTagged, .bc_pc = pc, .dst = d, .a = v});
+        return d;
+    };
+    auto emit_unbox_idx = [&](ValId v, uint16_t pc) noexcept -> ValId {
+        const ValId d = new_i64();
+        (void)new_insts.push_back(MidInst{.op = MidOp::UnboxIndexTotal, .bc_pc = pc, .dst = d, .a = v});
+        return d;
+    };
+
+    for (BlockId b = 0u; b < nb; ++b) {
+        auto& blk = g.blocks[b];
+        if ((blk.flags & block_flags::BF_DEAD) != 0u) continue;
+        const uint32_t nhead = static_cast<uint32_t>(new_insts.size());
+        const auto ispan = g.block_insts(b);
+
+        for (uint32_t ii = 0; ii < ispan.size(); ++ii) {
+            MidInst inst = ispan[ii];
+            const bool is_term = mid_op_is_terminator(inst.op);
+
+            // Convert edge args before block terminator if representation crosses TaggedVal boundary!
+            if (is_term) {
+                for (uint32_t si = 0; si < 2u; ++si) {
+                    const BlockId succ = (si == 0u) ? blk.succ0 : blk.succ1;
+                    if (succ == INVALID_BLOCK || succ >= nb) continue;
+                    const auto ps = g.block_param_span(succ);
+                    const uint32_t eoff = blk.edge_arg_off + (si == 0u ? 0u : blk.edge0_argc);
+                    const uint32_t eargc = (si == 0u) ? blk.edge0_argc : blk.edge1_argc;
+                    for (uint32_t k = 0; k < eargc && k < ps.size() && eoff + k < g.edge_args.size(); ++k) {
+                        const ValId pv = ps[k], av = g.edge_args[eoff + k];
+                        if (pv == INVALID_VAL || av == INVALID_VAL) continue;
+                        const RepKind prep = g.vals[pv].rep, arep = g.vals[av].rep;
+                        if (prep == arep) continue;
+                        if (prep == RepKind::TaggedVal) {
+                            g.edge_args[eoff + k] = emit_to_tagged(av, inst.bc_pc);
+                        } else if (arep == RepKind::TaggedVal) {
+                            if (prep == RepKind::PyObj) g.edge_args[eoff + k] = emit_box_tagged(av, inst.bc_pc);
+                            else if (prep == RepKind::Bool) {
+                                const ValId bv = g.new_val(ValMeta{RepKind::Bool, OwnKind::Unboxed});
+                                (void)new_insts.push_back(MidInst{.op = MidOp::ToBool, .bc_pc = inst.bc_pc, .dst = bv, .a = av});
+                                g.edge_args[eoff + k] = bv;
+                            } else if (prep == RepKind::Float64) {
+                                const ValId bo = emit_box_tagged(av, inst.bc_pc);
+                                const ValId fv = g.new_val(ValMeta{RepKind::Float64, OwnKind::Unboxed});
+                                (void)new_insts.push_back(MidInst{.op = MidOp::UnboxF64, .sub_op = 1u, .bc_pc = inst.bc_pc, .dst = fv, .a = bo});
+                                g.edge_args[eoff + k] = fv;
+                            } else {
+                                g.edge_args[eoff + k] = emit_unbox_idx(av, inst.bc_pc);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (is_tainted(inst.dst)) {
+                if (inst.op == MidOp::UnboxI64) {
+                    if (inst.a != INVALID_VAL && g.vals[inst.a].rep == RepKind::TaggedVal) {
+                        inst.op = MidOp::Copy;
+                    } else {
+                        inst.op = MidOp::TagPyObj;
+                    }
+                } else if (inst.op == MidOp::LoadSlot && inst.sub_op == 3u) {
+                    const ValId po = g.new_val(ValMeta{RepKind::PyObj, OwnKind::BorrowedHeap, val_flags::VF_NON_NULL});
+                    (void)new_insts.push_back(MidInst{.op = MidOp::LoadSlot, .sub_op = 1u, .bc_pc = inst.bc_pc, .dst = po, .a = inst.a, .b = inst.b, .imm = inst.imm});
+                    inst = MidInst{.op = MidOp::TagPyObj, .bc_pc = inst.bc_pc, .dst = inst.dst, .a = po};
+                } else if (inst.op == MidOp::Copy) {
+                    inst.a = emit_to_tagged(inst.a, inst.bc_pc);
+                } else if (inst.op == MidOp::NegI64 || inst.op == MidOp::NegI64Ovf ||
+                           inst.op == MidOp::InvertI64 || inst.op == MidOp::AbsI64 || inst.op == MidOp::AbsI64Ovf) {
+                    const uint8_t ukind = (inst.op == MidOp::InvertI64) ? 1u : ((inst.op == MidOp::AbsI64 || inst.op == MidOp::AbsI64Ovf) ? 2u : 0u);
+                    inst = MidInst{.op = MidOp::TaggedUnaryOp, .sub_op = ukind, .bc_pc = inst.bc_pc, .dst = inst.dst, .a = emit_to_tagged(inst.a, inst.bc_pc)};
+                } else {
+                    uint8_t bop = 0u;
+                    switch (inst.op) {
+                        case MidOp::AddI64: case MidOp::AddI64Ovf: bop = 0u; break;
+                        case MidOp::BitAndI64: bop = 1u; break;
+                        case MidOp::FloorDivI64: bop = 2u; break;
+                        case MidOp::ShlI64: case MidOp::ShlI64Unchecked: bop = 3u; break;
+                        case MidOp::MulI64: case MidOp::MulI64Ovf: bop = 5u; break;
+                        case MidOp::ModI64: bop = 6u; break;
+                        case MidOp::BitOrI64: bop = 7u; break;
+                        case MidOp::SarI64: case MidOp::SarI64Unchecked: bop = 9u; break;
+                        case MidOp::SubI64: case MidOp::SubI64Ovf: bop = 10u; break;
+                        case MidOp::BitXorI64: bop = 12u; break;
+                        case MidOp::MinI64: bop = 27u; break;
+                        case MidOp::MaxI64: bop = 28u; break;
+                        default: return false;
+                    }
+                    inst = MidInst{.op = MidOp::TaggedBinOp, .sub_op = bop, .bc_pc = inst.bc_pc, .dst = inst.dst,
+                                   .a = emit_to_tagged(inst.a, inst.bc_pc), .b = emit_to_tagged(inst.b, inst.bc_pc)};
+                }
+                if (!new_insts.push_back(inst)) return false;
+                continue;
+            }
+
+            // Non-tainted instruction consuming one or more tainted (`TaggedVal`) inputs:
+            bool any_use_tainted = false;
+            for_each_inst_use(g, inst, [&](ValId& u) noexcept { if (is_tainted(u)) any_use_tainted = true; });
+            if (any_use_tainted) {
+                if (inst.op == MidOp::BoxI64) {
+                    inst.op = MidOp::BoxTagged;
+                } else if (inst.op == MidOp::ToBoolPure) {
+                    inst.op = MidOp::ToBool;
+                } else if (inst.op == MidOp::CvtI64ToF64) {
+                    inst.op = MidOp::UnboxF64; inst.sub_op = 1u; inst.a = emit_box_tagged(inst.a, inst.bc_pc);
+                } else if (inst.op == MidOp::CmpI64) {
+                    inst.op = MidOp::TaggedCmp;
+                    inst.a = emit_to_tagged(inst.a, inst.bc_pc);
+                    inst.b = emit_to_tagged(inst.b, inst.bc_pc);
+                } else if (inst.op == MidOp::BranchCmpI64) {
+                    const ValId cv = g.new_val(ValMeta{RepKind::Bool, OwnKind::Unboxed});
+                    (void)new_insts.push_back(MidInst{.op = MidOp::TaggedCmp, .sub_op = inst.sub_op, .bc_pc = inst.bc_pc,
+                                                      .dst = cv, .a = emit_to_tagged(inst.a, inst.bc_pc), .b = emit_to_tagged(inst.b, inst.bc_pc)});
+                    inst = MidInst{.op = MidOp::BranchIf, .bc_pc = inst.bc_pc, .a = cv};
+                } else if (inst.op == MidOp::PyBytearrayAppend && is_tainted(inst.b)) {
+                    inst.sub_op = 1u;
+                } else if (inst.op == MidOp::StoreAttrPic && inst.sub_op == 1u && is_tainted(inst.b)) {
+                    inst.sub_op = 0u; inst.b = emit_box_tagged(inst.b, inst.bc_pc);
+                } else if (inst.op == MidOp::StoreSlot && inst.sub_op == 3u && is_tainted(inst.b)) {
+                    inst.sub_op = 1u; inst.b = emit_box_tagged(inst.b, inst.bc_pc);
+                } else if (inst.op == MidOp::CallNativeC) {
+                    for (uint32_t k = 0; k < inst.b && inst.a + k < g.op_args.size(); ++k) {
+                        if (is_tainted(g.op_args[inst.a + k])) {
+                            if (inst.sub_op == 8u && k == 0u) g.op_args[inst.a + k] = emit_box_tagged(g.op_args[inst.a + k], inst.bc_pc);
+                            else g.op_args[inst.a + k] = emit_unbox_idx(g.op_args[inst.a + k], inst.bc_pc);
+                        }
+                    }
+                } else {
+                    for_each_inst_use(g, inst, [&](ValId& u) noexcept {
+                        if (is_tainted(u)) u = emit_unbox_idx(u, inst.bc_pc);
+                    });
+                }
+            }
+
+            if (!new_insts.push_back(inst)) return false;
+        }
+        blk.inst_head = nhead;
+        blk.inst_count = static_cast<uint32_t>(new_insts.size()) - nhead;
+    }
+
+    g.insts.clear();
+    (void)g.insts.append(new_insts.span());
+    return !g.oom();
 }
 
 void dump_mid_graph(const MidGraph& g, InspectPayload& out) {
