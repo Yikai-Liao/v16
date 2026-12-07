@@ -857,7 +857,7 @@ struct MidLowerer {
             else if (vm.rep == RepKind::LocalDict) val_ldict_idx[v] = num_ldicts++;
             else if (vm.rep == RepKind::Ptr) val_iter_idx[v] = num_iters++;
         }
-        if (num_spans > 0) span_arr = mp.alloc_slot(static_cast<uint32_t>(num_spans * sizeof(ExternalSpanView)), 8u);
+        if (num_spans > 0) span_arr = mp.alloc_slot(static_cast<uint32_t>(num_spans * sizeof(ExternalSpanView)), 32u);
         if (num_ldicts > 0) ldict_arr = mp.alloc_slot(static_cast<uint32_t>(num_ldicts) * 8u, 8u);
         if (num_iters > 0) iter_arr = mp.alloc_slot(static_cast<uint32_t>(num_iters * sizeof(V16LocalDictIterState)), 8u);
         if (g.uses_vec_ops) { vec_tmp_vel = mp.alloc_slot(32u, 32u); vec_tmp_mask = mp.alloc_slot(32u, 32u); }

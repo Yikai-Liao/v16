@@ -656,10 +656,9 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
         return;
     }
     const size_t bb_grid = size_t(nb) * words;
-    ArenaVec<uint64_t> bb_use(arena), bb_kill(arena), bb_in(arena), bb_out(arena), cur_live(arena);
+    ArenaVec<uint64_t> bb_use(arena), bb_kill(arena), bb_in(arena), cur_live(arena);
     if (!bb_use.resize_zeroed(bb_grid) || !bb_kill.resize_zeroed(bb_grid) ||
-        !bb_in.resize_zeroed(bb_grid) || !bb_out.resize_zeroed(bb_grid) ||
-        !cur_live.resize_zeroed(words)) {
+        !bb_in.resize_zeroed(bb_grid) || !cur_live.resize_zeroed(words)) {
         return;
     }
 
@@ -689,26 +688,28 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
         std::memcpy(&bb_in[size_t(b) * words], use_r, words * sizeof(uint64_t));
     }
 
+    auto fill_bb_out = [&](uint32_t b, uint64_t* dst_r) noexcept {
+        for (size_t w = 0; w < words; ++w) dst_r[w] = 0ULL;
+        if (bbs[b].succ0 != INVALID_BB) {
+            const uint64_t* s0 = &bb_in[size_t(bbs[b].succ0) * words];
+            for (size_t w = 0; w < words; ++w) dst_r[w] |= s0[w];
+        }
+        if (bbs[b].succ1 != INVALID_BB) {
+            const uint64_t* s1 = &bb_in[size_t(bbs[b].succ1) * words];
+            for (size_t w = 0; w < words; ++w) dst_r[w] |= s1[w];
+        }
+    };
+
     if (nb > 1u) {
         for (bool chg = true; chg;) {
             chg = false;
             for (uint32_t b = nb; b-- > 0;) {
-                uint64_t* out_r = &bb_out[size_t(b) * words];
                 uint64_t* in_r = &bb_in[size_t(b) * words];
                 const uint64_t* use_r = &bb_use[size_t(b) * words];
                 const uint64_t* kill_r = &bb_kill[size_t(b) * words];
-
-                for (size_t w = 0; w < words; ++w) out_r[w] = 0ULL;
-                if (bbs[b].succ0 != INVALID_BB) {
-                    const uint64_t* s0 = &bb_in[size_t(bbs[b].succ0) * words];
-                    for (size_t w = 0; w < words; ++w) out_r[w] |= s0[w];
-                }
-                if (bbs[b].succ1 != INVALID_BB) {
-                    const uint64_t* s1 = &bb_in[size_t(bbs[b].succ1) * words];
-                    for (size_t w = 0; w < words; ++w) out_r[w] |= s1[w];
-                }
+                fill_bb_out(b, cur_live.data());
                 for (size_t w = 0; w < words; ++w) {
-                    const uint64_t ni = use_r[w] | (out_r[w] & ~kill_r[w]);
+                    const uint64_t ni = use_r[w] | (cur_live[w] & ~kill_r[w]);
                     if (ni != in_r[w]) {
                         in_r[w] = ni;
                         chg = true;
@@ -772,7 +773,7 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
         const auto& bb = bbs[b];
         const uint32_t w_bb = bb.is_cold ? 0u : LOOP_WEIGHT_TABLE[bb.loop_depth];
         const uint64_t* in_r = &bb_in[size_t(b) * words];
-        const uint64_t* out_r = &bb_out[size_t(b) * words];
+        fill_bb_out(b, cur_live.data());
 
         // Extend intervals for values live across BB boundaries (including loop back-edges!).
         for (size_t w = 0; w < words; ++w) {
@@ -782,15 +783,13 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
                 touch_ev(v, bb.start, bb.start * 2u);
                 mi &= (mi - 1ULL);
             }
-            uint64_t mo = out_r[w];
+            uint64_t mo = cur_live[w];
             while (mo) {
                 const uint16_t v = uint16_t(w * 64u + unsigned(__builtin_ctzll(mo)));
                 touch_ev(v, bb.end - 1u, (bb.end - 1u) * 2u + 1u);
                 mo &= (mo - 1ULL);
             }
         }
-
-        std::memcpy(cur_live.data(), out_r, words * sizeof(uint64_t));
         for (uint32_t i = bb.end; i-- > bb.start;) {
             const auto& ins = prog.insts[i];
             const uint32_t ev_use = i * 2u;
