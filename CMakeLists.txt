@@ -216,10 +216,12 @@ set(V16_SUBSTRATE_SOURCES
     cpp/src/substrate/diag_ledger.cpp
     cpp/src/substrate/executable_pool.cpp
     cpp/src/substrate/tile_kernels.cpp
-    cpp/src/substrate/hwy_splice.cpp
     cpp/src/substrate/emit_arm64.cpp
     cpp/src/substrate/emit_x86_64.cpp
 )
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/substrate/hwy_splice.cpp")
+    list(APPEND V16_SUBSTRATE_SOURCES cpp/src/substrate/hwy_splice.cpp)
+endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/substrate/parallel_exec.cpp")
     list(APPEND V16_SUBSTRATE_SOURCES cpp/src/substrate/parallel_exec.cpp)
 endif()

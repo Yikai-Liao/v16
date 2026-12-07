@@ -15,7 +15,6 @@
 #include <opcode_ids.h>
 #include <structmember.h>
 
-#include "substrate/parallel_exec.hpp"
 #include "substrate/simd_witness.hpp"
 
 #if defined(V16_HAS_DCT8)
