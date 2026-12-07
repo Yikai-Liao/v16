@@ -159,6 +159,9 @@ public:
         PyFunctionObject* fn, int32_t total_args,
         JitNativeEntryFn& out_entry, std::shared_ptr<CompiledPyUnit>& out_unit,
         int32_t& out_state, vectorcallfunc* out_orig_vc = nullptr) noexcept;
+    bool ensure_1arg_unit(
+        PyFunctionObject* fn, PyObject* sample_arg,
+        std::shared_ptr<CompiledPyUnit>& out_unit) noexcept;
     [[nodiscard]] vectorcallfunc lookup_orig_vectorcall(PyFunctionObject* fn) const noexcept;
 
     void try_reclaim_retired() noexcept;

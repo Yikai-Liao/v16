@@ -169,16 +169,19 @@ struct MidLowerer {
     ArenaVec<uint16_t> val_vreg;
     ArenaVec<int32_t> val_pyslot, val_span_idx, val_ldict_idx, val_iter_idx;
     ArenaVec<uint16_t> blk_lbl;
+    ArenaVec<ValId> unbox_ret_src;
 
     bool cur_post_se = false;
     bool has_tagged_pyslot = false;
+    uint8_t inner_1arg_mode = 0u;
     uint32_t cur_line = 1;
     uint32_t max_vc_qwords = 16u;
     bool hit_forbidden_post_se_bail = false;
 
-    MidLowerer(const MidGraph& graph, MachProgram& prog, CompiledPyUnit& u, TargetArch arch) noexcept
+    MidLowerer(const MidGraph& graph, MachProgram& prog, CompiledPyUnit& u, TargetArch arch, uint8_t mode_1arg = 0u) noexcept
         : g(graph), arena(*graph.arena), mp(prog), unit(u), target_arch(arch), simd_mode(default_simd_mode(arch)),
-          val_vreg(arena), val_pyslot(arena), val_span_idx(arena), val_ldict_idx(arena), val_iter_idx(arena), blk_lbl(arena) {
+          val_vreg(arena), val_pyslot(arena), val_span_idx(arena), val_ldict_idx(arena), val_iter_idx(arena),
+          blk_lbl(arena), unbox_ret_src(arena), inner_1arg_mode(mode_1arg) {
         for (const auto& inst : g.insts) {
             uint32_t need = 0u;
             switch (inst.op) {
@@ -196,10 +199,12 @@ struct MidLowerer {
             if (need > max_vc_qwords) max_vc_qwords = need;
         }
         ok_slot = mp.alloc_slot(16, 8);
-        // Reserve leading `args[-1]` slot for `PY_VECTORCALL_ARGUMENTS_OFFSET`!
-        const uint32_t alloc_qw = (max_vc_qwords <= 4096u) ? max_vc_qwords : 16u;
-        vc_raw_slot = mp.alloc_slot((alloc_qw + 1u) * 8u, 8u);
-        vc_slot = FrameSlot{vc_raw_slot.offset + 8, alloc_qw * 8u};
+        if (max_vc_qwords > 0u) {
+            // Reserve leading `args[-1]` slot for `PY_VECTORCALL_ARGUMENTS_OFFSET`!
+            const uint32_t alloc_qw = (max_vc_qwords <= 4096u) ? max_vc_qwords : 16u;
+            vc_raw_slot = mp.alloc_slot((alloc_qw + 1u) * 8u, 8u);
+            vc_slot = FrameSlot{vc_raw_slot.offset + 8, alloc_qw * 8u};
+        }
         pyslot_arr = mp.begin_slot_array();
     }
 
@@ -855,16 +860,35 @@ struct MidLowerer {
         if (max_vc_qwords > 4096u) return false;
         const size_t nv = g.vals.size(), nb = g.blocks.size();
         if (!val_vreg.resize(nv, kInvalidVReg) || !val_pyslot.resize(nv, -1) || !val_span_idx.resize(nv, -1) ||
-            !val_ldict_idx.resize(nv, -1) || !val_iter_idx.resize(nv, -1) || !blk_lbl.resize(nb, 0u)) return false;
+            !val_ldict_idx.resize(nv, -1) || !val_iter_idx.resize(nv, -1) || !blk_lbl.resize(nb, 0u) ||
+            !unbox_ret_src.resize(nv, INVALID_VAL)) return false;
 
-        mp.num_params = 4;
-        v_args = mp.new_vreg(false); v_nargs = mp.new_vreg(false);
-        v_ctx = mp.new_vreg(false);  v_bail = mp.new_vreg(false);
-        v_ret_obj = mp.new_vreg(false);
+        if (inner_1arg_mode != 0u) {
+            ArenaVec<ValId> bsrc(arena);
+            if (!bsrc.resize(nv, INVALID_VAL)) return false;
+            for (const auto& inst : g.insts) {
+                if (inner_1arg_mode == 1u && inst.op == MidOp::BoxI64 && inst.dst < nv) bsrc[inst.dst] = inst.a;
+                else if (inner_1arg_mode == 2u && inst.op == MidOp::BoxF64 && inst.dst < nv) bsrc[inst.dst] = inst.a;
+            }
+            for (const auto& inst : g.insts) {
+                if (inst.op == MidOp::Return && inst.a < nv && bsrc[inst.a] != INVALID_VAL) unbox_ret_src[inst.a] = bsrc[inst.a];
+            }
+            mp.num_params = 3;
+            mp.ret_kind = (inner_1arg_mode == 2u) ? RetKind::F64 : RetKind::I64;
+            v_args = mp.new_vreg(false);
+            v_ctx = mp.new_vreg(false);
+            v_bail = mp.new_vreg(false);
+            v_ret_obj = mp.new_vreg(inner_1arg_mode == 2u);
+        } else {
+            mp.num_params = 4;
+            v_args = mp.new_vreg(false); v_nargs = mp.new_vreg(false);
+            v_ctx = mp.new_vreg(false);  v_bail = mp.new_vreg(false);
+            v_ret_obj = mp.new_vreg(false);
+        }
 
         for (ValId v = 1u; v < nv; ++v) {
             const auto& vm = g.vals[v];
-            if (vm.rep == RepKind::Void) continue;
+            if (vm.rep == RepKind::Void || unbox_ret_src[v] != INVALID_VAL) continue;
             val_vreg[v] = mp.new_vreg(vm.rep == RepKind::Float64);
             if (is_gc_rep(vm.rep) && vm.own == OwnKind::Owned && vm.aux_tag != 0u) {
                 if (vm.rep == RepKind::TaggedVal) has_tagged_pyslot = true;
@@ -987,7 +1011,7 @@ struct MidLowerer {
 
         mp.mark(lbl_func_ret, cur_line);
         emit_cleanup(false);
-        mp.emit({.op = MachOp::RetI64, .lhs = v_ret_obj, .py_line = cur_line});
+        mp.emit({.op = (inner_1arg_mode == 2u) ? MachOp::RetF64 : MachOp::RetI64, .lhs = v_ret_obj, .py_line = cur_line});
 
         static const struct { void* fn; const char* sym; } K_RAISE_FNS[6] = {
             {reinterpret_cast<void*>(&v16_rt_raise_div0), "v16_rt_raise_div0"},
@@ -1017,7 +1041,8 @@ struct MidLowerer {
             mp.mark_cold(lbl, cur_line);
             emit_cleanup(true);
             mp.st_i64(v_bail, 0, imm((fline << 8) | static_cast<int64_t>(reason)), cur_line);
-            mp.emit({.op = MachOp::RetI64, .lhs = imm(0), .py_line = cur_line});
+            if (inner_1arg_mode == 2u) mp.emit({.op = MachOp::RetF64, .lhs = mp.imm_f64(0.0, cur_line), .py_line = cur_line});
+            else mp.emit({.op = MachOp::RetI64, .lhs = imm(0), .py_line = cur_line});
         };
         if (need_bail_type) emit_bail(lbl_bail_type, BailoutReason::TypeGuardMismatch);
         if (need_bail_ovf) emit_bail(lbl_bail_ovf, BailoutReason::Int64Overflow);
@@ -1029,8 +1054,9 @@ struct MidLowerer {
             emit_cleanup(true);
             (void)emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_exc_restore),
                               "v16_rt_exc_restore", {saved_exc}, cur_line, true);
-            mp.st_i64(v_bail, 0, imm(0), cur_line);
-            mp.emit({.op = MachOp::RetI64, .lhs = imm(0), .py_line = cur_line});
+            mp.st_i64(v_bail, 0, imm(inner_1arg_mode != 0u ? -1 : 0), cur_line);
+            if (inner_1arg_mode == 2u) mp.emit({.op = MachOp::RetF64, .lhs = mp.imm_f64(0.0, cur_line), .py_line = cur_line});
+            else mp.emit({.op = MachOp::RetI64, .lhs = imm(0), .py_line = cur_line});
         }
         return !mp.oom() && !hit_forbidden_post_se_bail;
     }
@@ -1060,7 +1086,10 @@ struct MidLowerer {
             return true;
         }
         switch (inst.op) {
-            case MidOp::Param: mp.emit({.op = MachOp::LoadI64, .dst = dst, .lhs = v_args, .imm32 = inst.imm * 8, .py_line = cur_line}); return true;
+            case MidOp::Param:
+                if (inner_1arg_mode != 0u) { mov(dst, v_args); return true; }
+                mp.emit({.op = MachOp::LoadI64, .dst = dst, .lhs = v_args, .imm32 = inst.imm * 8, .py_line = cur_line});
+                return true;
             case MidOp::ConstI64: mov(dst, imm(g.const_i64_pool[static_cast<size_t>(inst.imm)])); return true;
             case MidOp::ConstF64: movf(dst, mp.imm_f64(g.const_f64_pool[static_cast<size_t>(inst.imm)], cur_line)); return true;
             case MidOp::ConstBool: mp.emit({.op = MachOp::MovImm64, .dst = dst, .imm64 = inst.imm ? 1 : 0, .py_line = cur_line}); return true;
@@ -1179,6 +1208,7 @@ struct MidLowerer {
                 mp.emit({.op = MachOp::CmpI64, .cond = CondCode::Eq, .dst = dst, .lhs = r(inst.a), .rhs = const_pyobj(Py_True, "Py_True"), .py_line = cur_line});
                 return true;
             case MidOp::BoxI64: {
+                if (inst.dst < unbox_ret_src.size() && unbox_ret_src[inst.dst] != INVALID_VAL) return true;
 #if !defined(Py_GIL_DISABLED) && !defined(Py_REF_DEBUG) && !PY_BIG_ENDIAN && SIZEOF_VOID_P == 8
                 const uint16_t l_slow = mp.new_label();
                 const uint16_t sh = mp.add_imm(r(inst.a), static_cast<int32_t>(-rt::SMALL_INT_MIN), cur_line);
@@ -1193,7 +1223,10 @@ struct MidLowerer {
 #endif
                 return true;
             }
-            case MidOp::BoxF64: rt_obj(inst.dst, dst, reinterpret_cast<void*>(&PyFloat_FromDouble), "PyFloat_FromDouble", {r(inst.a)}, MachOp::CallConstPtrBoxF64); return true;
+            case MidOp::BoxF64:
+                if (inst.dst < unbox_ret_src.size() && unbox_ret_src[inst.dst] != INVALID_VAL) return true;
+                rt_obj(inst.dst, dst, reinterpret_cast<void*>(&PyFloat_FromDouble), "PyFloat_FromDouble", {r(inst.a)}, MachOp::CallConstPtrBoxF64);
+                return true;
             case MidOp::BoxBool:
                 mp.emit({.op = MachOp::SelectI64, .dst = dst, .lhs = const_pyobj(Py_True, "Py_True"),
                          .rhs = const_pyobj(Py_False, "Py_False"), .fn_vreg = r(inst.a), .py_line = cur_line});
@@ -1681,6 +1714,16 @@ struct MidLowerer {
                     });
                     return true;
                 }
+                if (fast_swar && (inst.sub_op == 1u || inst.sub_op == 2u)) {
+                    const auto* shape = static_cast<const swar::SwarShapeDescriptor*>(site->entries[0].swar_shape);
+                    const uint16_t sidx = site->entries[0].slot_idx;
+                    emit_swar_slot_guard(obj_v, site->entries[0].tp, site->entries[0].tp_ver, shape->shape_id, sidx,
+                                         (inst.sub_op == 2u) ? abi::SwarTag::Float64 : abi::SwarTag::Int64, bail_target(lbl_bail_type));
+                    const int32_t soff = abi::PYOBJECT_SIZE + 16 + static_cast<int32_t>(sidx) * 8;
+                    if (inst.sub_op == 2u) movf(dst, mp.ld_f64(obj_v, soff, cur_line));
+                    else mov(dst, mp.ld_i64(obj_v, soff, cur_line));
+                    return true;
+                }
                 if (fast_swar) {
                     const auto* shape = static_cast<const swar::SwarShapeDescriptor*>(site->entries[0].swar_shape);
                     const uint16_t sidx = site->entries[0].slot_idx;
@@ -2049,17 +2092,22 @@ struct MidLowerer {
                 rt_obj(inst.dst, dst, reinterpret_cast<void*>(&v16_rt_super_attr), "v16_rt_super_attr",
                        {r(inst.a), r(inst.b), r(inst.c), const_pyobj(g.name_table[static_cast<size_t>(inst.imm)], "sattr")});
                 return true;
+            case MidOp::PyListSort:
+                rt_ok(reinterpret_cast<void*>(&v16_rt_list_sort), "v16_rt_list_sort", {r(inst.a), r(inst.b), r(inst.c)});
+                return true;
 
             case MidOp::VecLoopKernel: emit_vec_loop_kernel(inst); return true;
             case MidOp::EvalFuelCheck: return true;
 
             // Late Refcount Ops (`mid_refcount.cpp` — ZERO TlsRefPool!)
             case MidOp::IncRef:
+                if (inst.a < unbox_ret_src.size() && unbox_ret_src[inst.a] != INVALID_VAL) return true;
                 emit_inline_incref(r(inst.a), (g.vals[inst.a].flags & val_flags::VF_NULLABLE) != 0u, g.vals[inst.a].rep == RepKind::TaggedVal);
                 if (inst.imm != 0) commit_owned_def(inst.a, r(inst.a));
                 return true;
             case MidOp::DecRef:
             case MidOp::DecRefNoReenter:
+                if (inst.a < unbox_ret_src.size() && unbox_ret_src[inst.a] != INVALID_VAL) return true;
                 if (inst.imm != 0 && inst.a < val_pyslot.size() && val_pyslot[inst.a] >= 0)
                     clear_pyslot(val_pyslot[inst.a], g.vals[inst.a].rep == RepKind::TaggedVal);
                 else emit_inline_decref(r(inst.a), (g.vals[inst.a].flags & val_flags::VF_NULLABLE) != 0u, g.vals[inst.a].rep == RepKind::TaggedVal);
@@ -2078,6 +2126,12 @@ struct MidLowerer {
                 return true;
             }
             case MidOp::Return:
+                if (inner_1arg_mode != 0u && inst.a < unbox_ret_src.size() && unbox_ret_src[inst.a] != INVALID_VAL) {
+                    if (inner_1arg_mode == 2u) movf(v_ret_obj, r(unbox_ret_src[inst.a]));
+                    else mov(v_ret_obj, r(unbox_ret_src[inst.a]));
+                    mp.jmp(lbl_func_ret, cur_line);
+                    return true;
+                }
                 if (inst.imm == 1 && inst.a < val_pyslot.size() && val_pyslot[inst.a] >= 0) {
                     const uint16_t sa = mp.slot_addr(pyslot_arr, static_cast<uint32_t>(val_pyslot[inst.a]), cur_line);
                     mov(v_ret_obj, mp.ld_i64(sa, 0, cur_line));
@@ -2366,7 +2420,52 @@ bool lower_mid_to_mach(const MidGraph& g, MachProgram& mp, MachProgram* inner_mp
     }
 
     MidLowerer lower(g, mp, *g.unit, g.policy.target_arch);
-    return lower.lower_graph();
+    if (!lower.lower_graph()) return false;
+
+    if (inner_mp && g.num_params == 1u && g.any_observable_side_effect == 0u && !g.oom()) {
+        const size_t nv = g.vals.size();
+        ArenaVec<uint8_t> bkind(*g.arena);
+        ArenaVec<uint32_t> ucnt(*g.arena);
+        if (bkind.resize_zeroed(nv) && ucnt.resize_zeroed(nv)) {
+            bool any_ret = false, ok_1arg = true;
+            uint8_t mode = 0u;
+            for (BlockId b = 0u; b < g.blocks.size() && ok_1arg; ++b) {
+                const auto& blk = g.blocks[b];
+                if ((blk.flags & block_flags::BF_DEAD) != 0u) continue;
+                for (const auto& inst : g.block_insts(b)) {
+                    if (inst.op == MidOp::CallSelfDirect) { ok_1arg = false; break; }
+                    if (inst.op == MidOp::BoxI64 && inst.dst < nv) bkind[inst.dst] = 1u;
+                    else if (inst.op == MidOp::BoxF64 && inst.dst < nv) bkind[inst.dst] = 2u;
+                    if (inst.op != MidOp::IncRef && inst.op != MidOp::DecRef && inst.op != MidOp::DecRefNoReenter) {
+                        for_each_inst_use(g, inst, [&](ValId u) noexcept { if (u < nv) ++ucnt[u]; });
+                    }
+                }
+                const uint32_t nea = static_cast<uint32_t>(blk.edge0_argc) + blk.edge1_argc;
+                for (uint32_t k = 0; k < nea && blk.edge_arg_off + k < g.edge_args.size(); ++k)
+                    if (const ValId ev = g.edge_args[blk.edge_arg_off + k]; ev < nv) ++ucnt[ev];
+            }
+            for (BlockId b = 0u; b < g.blocks.size() && ok_1arg; ++b) {
+                if ((g.blocks[b].flags & block_flags::BF_DEAD) != 0u) continue;
+                for (const auto& inst : g.block_insts(b)) {
+                    if (inst.op != MidOp::Return) continue;
+                    any_ret = true;
+                    const uint8_t rk = (inst.a < nv) ? bkind[inst.a] : 0u;
+                    if (rk == 0u || ucnt[inst.a] != 1u || (mode != 0u && mode != rk)) { ok_1arg = false; break; }
+                    mode = rk;
+                }
+            }
+            if (ok_1arg && any_ret && mode != 0u) {
+                MachProgram tmp_inner(*g.arena);
+                MidLowerer inner_lower(g, tmp_inner, *g.unit, g.policy.target_arch, mode);
+                if (inner_lower.lower_graph() && !g.arena->oom()) {
+                    *inner_mp = std::move(tmp_inner);
+                    out_has_inner = true;
+                    g.unit->unboxed_1arg_kind = mode;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 std::shared_ptr<CompiledPyUnit> compile_python_function(

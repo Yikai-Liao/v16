@@ -3,11 +3,15 @@
 
 #include "speculative_env.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <bit>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <new>
 
+#include <dct8/lexical_arena.hpp>
 #include <stria/flat_map.hpp>
 #include <stria/ordered_map.hpp>
 
@@ -620,6 +624,227 @@ int64_t v16_rt_bytearray_append(PyObject* ba_o, int64_t byte_val) noexcept {
     Py_DECREF(r);
     return 1;
 }
+int64_t v16_rt_list_sort(PyObject* lst_o, PyObject* key_o, PyObject* rev_o) noexcept {
+    const int has_key = (key_o != nullptr && key_o != Py_None) ? 1 : 0;
+    const int rv = (!rev_o || rev_o == Py_False) ? 0 : ((rev_o == Py_True) ? 1 : PyObject_IsTrue(rev_o));
+    if (rv < 0) return 0;
+
+    auto slow_sort = [&]() noexcept -> int64_t {
+        if (!has_key && rv == 0 && PyList_CheckExact(lst_o)) return PyList_Sort(lst_o) == 0 ? 1 : 0;
+        static PyObject* s_sort = PyUnicode_InternFromString("sort");
+        static PyObject* kw_both = Py_BuildValue("(ss)", "key", "reverse");
+        static PyObject* kw_key = Py_BuildValue("(s)", "key");
+        static PyObject* kw_rev = Py_BuildValue("(s)", "reverse");
+        if (!s_sort || !kw_both || !kw_key || !kw_rev) return 0;
+        PyObject* r_bool = rv ? Py_True : Py_False;
+        PyObject* res = nullptr;
+        if (has_key && rv != 0) {
+            PyObject* va[4] = {nullptr, lst_o, key_o, r_bool};
+            res = PyObject_VectorcallMethod(s_sort, va + 1, 1u | PY_VECTORCALL_ARGUMENTS_OFFSET, kw_both);
+        } else if (has_key) {
+            PyObject* va[3] = {nullptr, lst_o, key_o};
+            res = PyObject_VectorcallMethod(s_sort, va + 1, 1u | PY_VECTORCALL_ARGUMENTS_OFFSET, kw_key);
+        } else {
+            PyObject* va[3] = {nullptr, lst_o, r_bool};
+            res = PyObject_VectorcallMethod(s_sort, va + 1, 1u | PY_VECTORCALL_ARGUMENTS_OFFSET, kw_rev);
+        }
+        if (!res) return 0;
+        Py_DECREF(res);
+        return 1;
+    };
+
+#if !defined(Py_GIL_DISABLED)
+    if (!PyList_CheckExact(lst_o)) return slow_sort();
+    const Py_ssize_t n = PyList_GET_SIZE(lst_o);
+    if (n <= 1) return has_key ? slow_sort() : 1;
+    if (static_cast<uint64_t>(n) > 0x7FFFFFFFULL) return slow_sort();
+
+    auto* lst = reinterpret_cast<PyListObject*>(lst_o);
+    const size_t un = static_cast<size_t>(n);
+    auto map_f64 = [&](double d) noexcept -> uint64_t {
+        if (rv) d = -d;
+        if (d == 0.0) d = 0.0;
+        const uint64_t u = std::bit_cast<uint64_t>(d);
+        return u ^ (static_cast<uint64_t>(static_cast<int64_t>(u) >> 63) | 0x8000000000000000ULL);
+    };
+    auto map_i64 = [&](int64_t iv) noexcept -> uint64_t {
+        const uint64_t u = static_cast<uint64_t>(iv) ^ 0x8000000000000000ULL;
+        return rv ? ~u : u;
+    };
+    auto fast_pylong_i64 = [](PyObject* o, int64_t& out) noexcept -> bool {
+        if (!PyLong_CheckExact(o)) return false;
+#if !PY_BIG_ENDIAN && SIZEOF_VOID_P == 8
+        const uintptr_t lv = *reinterpret_cast<const uintptr_t*>(reinterpret_cast<const char*>(o) + v16::abi::PYLONG_LV_TAG_OFF);
+        if (lv < 16u) {
+            const int64_t d0 = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const char*>(o) + v16::abi::PYLONG_OB_DIGIT_OFF);
+            const uintptr_t sign = lv & 3u;
+            out = (sign == 1u) ? 0 : ((sign == 2u) ? -d0 : d0);
+            return true;
+        }
+#endif
+        int ov = 0;
+        const long long v = PyLong_AsLongLongAndOverflow(o, &ov);
+        if (ov || (v == -1 && PyErr_Occurred())) { PyErr_Clear(); return false; }
+        out = static_cast<int64_t>(v);
+        return true;
+    };
+    auto finish_radix = [&](PyObject** saved_items, Py_ssize_t saved_alloc, uint64_t* skeys, uint32_t* perm,
+                            uint64_t diff_bits, bool already_sorted, dct8::lexical_scope& sc) noexcept -> bool {
+        if (!already_sorted) {
+            uint32_t* fin_p = perm;
+            if (un < 64u) {
+                for (size_t i = 1; i < un; ++i) {
+                    const uint64_t kv = skeys[i];
+                    const uint32_t pv = perm[i];
+                    size_t j = i;
+                    while (j > 0 && skeys[j - 1] > kv) { skeys[j] = skeys[j - 1]; perm[j] = perm[j - 1]; --j; }
+                    skeys[j] = kv; perm[j] = pv;
+                }
+            } else {
+                auto sk_tmp = sc.alloc_array<uint64_t>(un);
+                auto pm_tmp = sc.alloc_array<uint32_t>(un);
+                if (sk_tmp.empty() || pm_tmp.empty()) return false;
+                uint64_t *ck = skeys, *nk = sk_tmp.data();
+                uint32_t *cp = perm, *np = pm_tmp.data();
+                for (int b = 0; b < 8; ++b) {
+                    const int sh = b * 8;
+                    if (((diff_bits >> sh) & 0xFFULL) == 0ULL) continue;
+                    uint32_t cnt[256]{};
+                    for (size_t i = 0; i < un; ++i) ++cnt[(ck[i] >> sh) & 0xFFu];
+                    uint32_t sum = 0;
+                    for (int c = 0; c < 256; ++c) { const uint32_t t = cnt[c]; cnt[c] = sum; sum += t; }
+                    for (size_t i = 0; i < un; ++i) {
+                        const uint32_t d = cnt[(ck[i] >> sh) & 0xFFu]++;
+                        nk[d] = ck[i]; np[d] = cp[i];
+                    }
+                    std::swap(ck, nk); std::swap(cp, np);
+                }
+                fin_p = cp;
+            }
+            auto it_tmp = sc.alloc_array<PyObject*>(un);
+            if (it_tmp.empty()) return false;
+            for (size_t i = 0; i < un; ++i) it_tmp[i] = saved_items[fin_p[i]];
+            std::memcpy(saved_items, it_tmp.data(), un * sizeof(PyObject*));
+        }
+        lst->ob_item = saved_items;
+        Py_SET_SIZE(lst, n);
+        lst->allocated = saved_alloc;
+        return true;
+    };
+
+    if (has_key && PyFunction_Check(key_o)) {
+        std::shared_ptr<v16::CompiledPyUnit> unit;
+        if (v16::ensure_1arg_jit_unit(reinterpret_cast<PyFunctionObject*>(key_o), lst->ob_item[0], unit) &&
+            unit && unit->has_inner_exec && (unit->unboxed_1arg_kind == 1u || unit->unboxed_1arg_kind == 2u)) {
+            dct8::lexical_scope sc;
+            auto skeys = sc.alloc_array<uint64_t>(un);
+            auto perm = sc.alloc_array<uint32_t>(un);
+            if (!skeys.empty() && !perm.empty()) {
+                PyObject** const saved_items = lst->ob_item;
+                const Py_ssize_t saved_alloc = lst->allocated;
+                lst->ob_item = nullptr; Py_SET_SIZE(lst, 0); lst->allocated = 0;
+
+                const bool is_f64 = (unit->unboxed_1arg_kind == 2u);
+                auto fn_i64 = unit->exec_handle.entry_as<int64_t (*)(PyObject*, PyObject*, int64_t*)>(1);
+                auto fn_f64 = unit->exec_handle.entry_as<double (*)(PyObject*, PyObject*, int64_t*)>(1);
+                uint64_t diff_bits = 0, prev_u = 0;
+                bool sorted = true, fast_ok = true;
+
+                for (size_t i = 0; i < un; ++i) {
+                    int64_t bail = 0;
+                    uint64_t u = 0;
+                    if (is_f64) {
+                        const double dv = fn_f64(saved_items[i], key_o, &bail);
+                        if (bail == 0 && std::isnan(dv)) bail = 1;
+                        if (bail == 0) u = map_f64(dv);
+                    } else {
+                        const int64_t iv = fn_i64(saved_items[i], key_o, &bail);
+                        if (bail == 0) u = map_i64(iv);
+                    }
+                    if (lst->ob_item != nullptr || Py_SIZE(lst) != 0) {
+                        PyObject** mut = lst->ob_item; const Py_ssize_t mn = Py_SIZE(lst);
+                        lst->ob_item = saved_items; Py_SET_SIZE(lst, n); lst->allocated = saved_alloc;
+                        for (Py_ssize_t j = 0; j < mn; ++j) Py_DECREF(mut[j]);
+                        PyMem_Free(mut);
+                        if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "list modified during sort");
+                        return 0;
+                    }
+                    if (bail < 0) {
+                        lst->ob_item = saved_items; Py_SET_SIZE(lst, n); lst->allocated = saved_alloc;
+                        return 0;
+                    }
+                    if (bail > 0) { fast_ok = false; break; }
+                    skeys[i] = u; perm[i] = static_cast<uint32_t>(i);
+                    if (i > 0) { diff_bits |= (u ^ prev_u); if (u < prev_u) sorted = false; }
+                    prev_u = u;
+                }
+                if (fast_ok && finish_radix(saved_items, saved_alloc, skeys.data(), perm.data(), diff_bits, sorted, sc)) return 1;
+                lst->ob_item = saved_items; Py_SET_SIZE(lst, n); lst->allocated = saved_alloc;
+            }
+        }
+    } else if (!has_key) {
+        PyObject* const first = lst->ob_item[0];
+        dct8::lexical_scope sc;
+        if (PyLong_CheckExact(first) || PyFloat_CheckExact(first)) {
+            const bool want_f = PyFloat_CheckExact(first);
+            auto skeys = sc.alloc_array<uint64_t>(un);
+            auto perm = sc.alloc_array<uint32_t>(un);
+            if (!skeys.empty() && !perm.empty()) {
+                PyObject** const saved_items = lst->ob_item;
+                const Py_ssize_t saved_alloc = lst->allocated;
+                uint64_t diff_bits = 0, prev_u = 0;
+                bool sorted = true, ok = true;
+                for (size_t i = 0; i < un; ++i) {
+                    PyObject* it = saved_items[i];
+                    uint64_t u = 0;
+                    if (want_f) {
+                        if (!PyFloat_CheckExact(it) || std::isnan(PyFloat_AS_DOUBLE(it))) { ok = false; break; }
+                        u = map_f64(PyFloat_AS_DOUBLE(it));
+                    } else {
+                        int64_t iv = 0;
+                        if (!fast_pylong_i64(it, iv)) { ok = false; break; }
+                        u = map_i64(iv);
+                    }
+                    skeys[i] = u; perm[i] = static_cast<uint32_t>(i);
+                    if (i > 0) { diff_bits |= (u ^ prev_u); if (u < prev_u) sorted = false; }
+                    prev_u = u;
+                }
+                if (ok && finish_radix(saved_items, saved_alloc, skeys.data(), perm.data(), diff_bits, sorted, sc)) return 1;
+            }
+        } else if (PyTuple_CheckExact(first)) {
+            const Py_ssize_t ar = PyTuple_GET_SIZE(first);
+            if (ar >= 2 && ar <= 4) {
+                struct TupKey { int64_t c[4]; uint32_t idx; };
+                auto tkeys = sc.alloc_array<TupKey>(un);
+                auto it_tmp = sc.alloc_array<PyObject*>(un);
+                if (!tkeys.empty() && !it_tmp.empty()) {
+                    PyObject** const saved_items = lst->ob_item;
+                    bool ok = true;
+                    for (size_t i = 0; i < un && ok; ++i) {
+                        PyObject* t = saved_items[i];
+                        if (!PyTuple_CheckExact(t) || PyTuple_GET_SIZE(t) != ar) { ok = false; break; }
+                        tkeys[i] = {{0, 0, 0, 0}, static_cast<uint32_t>(i)};
+                        for (Py_ssize_t k = 0; k < ar; ++k)
+                            if (!fast_pylong_i64(PyTuple_GET_ITEM(t, k), tkeys[i].c[k])) { ok = false; break; }
+                    }
+                    if (ok) {
+                        std::sort(tkeys.begin(), tkeys.end(), [&](const TupKey& a, const TupKey& b) noexcept {
+                            for (Py_ssize_t k = 0; k < ar; ++k)
+                                if (a.c[k] != b.c[k]) return rv ? (a.c[k] > b.c[k]) : (a.c[k] < b.c[k]);
+                            return a.idx < b.idx;
+                        });
+                        for (size_t i = 0; i < un; ++i) it_tmp[i] = saved_items[tkeys[i].idx];
+                        std::memcpy(saved_items, it_tmp.data(), un * sizeof(PyObject*));
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+#endif
+    return slow_sort();
+}
+
 int64_t v16_rt_dealloc_cold(PyObject* o) noexcept { if (o) _Py_Dealloc(o); return 0; }
 
 } // extern "C"

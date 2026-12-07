@@ -211,6 +211,7 @@ struct CompiledPyUnit {
     size_t vectorcall_code_bytes = 0;
     bool compile_ok = false;
     bool has_inner_exec = false;
+    uint8_t unboxed_1arg_kind = 0; // 0 = none, 1 = int64(PyObject*, int64_t*), 2 = double(PyObject*, int64_t*)
     bool used_type_hints = false;
     bool has_loop = false;
     bool is_explicit_jit = false;
@@ -264,6 +265,7 @@ struct CompiledPyUnit {
         vectorcall_code_bytes = 0;
         compile_ok = false;
         has_inner_exec = false;
+        unboxed_1arg_kind = 0;
         used_type_hints = false;
         fast_ops = 0;
         generic_fallback_ops = 0;
@@ -311,6 +313,9 @@ bool query_direct_jit_callee(
     PyFunctionObject* fn, int32_t total_args,
     JitNativeEntryFn& out_entry, std::shared_ptr<CompiledPyUnit>& out_unit,
     int32_t& out_state, vectorcallfunc* out_orig_vc = nullptr) noexcept;
+bool ensure_1arg_jit_unit(
+    PyFunctionObject* fn, PyObject* sample_arg,
+    std::shared_ptr<CompiledPyUnit>& out_unit) noexcept;
 PyObject* call_orig_vectorcall(
     PyFunctionObject* fn, PyObject* const* args, size_t nargsf, PyObject* kwnames) noexcept;
 

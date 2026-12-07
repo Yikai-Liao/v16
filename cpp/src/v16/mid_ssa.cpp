@@ -2273,9 +2273,22 @@ struct MidSsaBuilder {
                         if (ins.op == ic::IcOp::LoadFixedSlot) {
                             (void)WatcherGraph::instance().watch_before_read_type(tp);
                             if (g.unit) ++g.unit->fast_ops;
-                            return StackSlot::of(emit_v(blk, ValMeta{RepKind::PyObj, OwnKind::BorrowedHeap, val_flags::VF_NON_NULL},
-                                                        MidInst{.op = MidOp::LoadSlot, .sub_op = 1u, .a = ensure_pyobj(blk, obj.val),
-                                                                .b = static_cast<ValId>(intern_name(anm) + 1u), .imm = ins.offset}));
+                            const ValId pv = ensure_pyobj(blk, obj.val);
+                            const ValId raw_s = emit_v(blk, ValMeta{RepKind::PyObj, OwnKind::BorrowedHeap, val_flags::VF_NON_NULL},
+                                                       MidInst{.op = MidOp::LoadSlot, .sub_op = 1u, .a = pv,
+                                                               .b = static_cast<ValId>(intern_name(anm) + 1u), .imm = ins.offset});
+                            if (!emitted_se_yet && inline_depth == 0 && sample_args) {
+                                for (uint16_t pi = 0; pi < g.num_params && pi < static_cast<uint16_t>(nargs); ++pi) {
+                                    if (pi < g.param_vals.size() && g.param_vals[pi] == pv && sample_args[pi] && Py_TYPE(sample_args[pi]) == tp) {
+                                        PyObject* sv = *reinterpret_cast<PyObject* const*>(reinterpret_cast<const char*>(sample_args[pi]) + ins.offset);
+                                        if (sv && PyFloat_CheckExact(sv))
+                                            return StackSlot::of(emit_v(blk, ValMeta{RepKind::Float64, OwnKind::Unboxed}, MidInst{.op = MidOp::UnboxF64, .a = raw_s}));
+                                        if (sv && PyLong_CheckExact(sv) && !PyBool_Check(sv))
+                                            return StackSlot::of(emit_v(blk, ValMeta{RepKind::Int64, OwnKind::Unboxed}, MidInst{.op = MidOp::UnboxI64, .a = raw_s}));
+                                    }
+                                }
+                            }
+                            return StackSlot::of(raw_s);
                         }
                     }
                 }
@@ -2379,6 +2392,31 @@ struct MidSsaBuilder {
                     }
                 }
                 ldict_tainted = true;
+            }
+            if (recv != INVALID_VAL && g.type_of(recv) == &PyList_Type &&
+                (g.vals[recv].flags & val_flags::VF_EXACT_TYPE) != 0u && msv == "sort") {
+                const Py_ssize_t nkw = (kwnames && PyTuple_Check(kwnames)) ? PyTuple_GET_SIZE(kwnames) : 0;
+                if (args.size() == static_cast<size_t>(nkw) && nkw <= 2) {
+                    ValId key_v = INVALID_VAL, rev_v = INVALID_VAL;
+                    bool kw_ok = (!kwnames || PyTuple_Check(kwnames));
+                    for (Py_ssize_t ki = 0; ki < nkw && kw_ok; ++ki) {
+                        const std::string_view ksv = rt::py_unicode_sv(PyTuple_GET_ITEM(kwnames, ki));
+                        if (ksv == "key" && key_v == INVALID_VAL) key_v = ensure_pyobj(blk, args[static_cast<size_t>(ki)].val);
+                        else if (ksv == "reverse" && rev_v == INVALID_VAL) rev_v = ensure_pyobj(blk, args[static_cast<size_t>(ki)].val);
+                        else kw_ok = false;
+                    }
+                    if (kw_ok) {
+                        if (key_v == INVALID_VAL) key_v = emit_const_py(blk, Py_None);
+                        if (rev_v == INVALID_VAL) rev_v = emit_const_py(blk, Py_False);
+                        emit(blk, MidInst{.op = MidOp::PyListSort, .a = ensure_pyobj(blk, recv), .b = key_v, .c = rev_v});
+                        if (g.unit) {
+                            ++g.unit->fast_ops;
+                            record_intrinsic(g.unit, g.line_for_pc(cur_pc), "list_sort", "v16_rt_list_sort");
+                        }
+                        out_res = StackSlot::of(emit_const_py(blk, Py_None), Py_None);
+                        return true;
+                    }
+                }
             }
             if (!kwnames && recv != INVALID_VAL) {
                 PyTypeObject* rtp = g.type_of(recv);

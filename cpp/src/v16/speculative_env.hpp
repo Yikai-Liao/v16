@@ -157,6 +157,7 @@ PyObject* v16_rt_make_function(PyObject* code_obj, PyObject* globals) noexcept;
 PyObject* v16_rt_list_pop_last(PyObject* lst) noexcept;
 PyObject* v16_rt_list_pop_idx(PyObject* lst, int64_t idx) noexcept;
 int64_t v16_rt_bytearray_append(PyObject* ba, int64_t byte_val) noexcept;
+int64_t v16_rt_list_sort(PyObject* lst_o, PyObject* key_o, PyObject* rev_o) noexcept;
 int64_t v16_rt_dealloc_cold(PyObject* o) noexcept;
 
 } // extern "C"

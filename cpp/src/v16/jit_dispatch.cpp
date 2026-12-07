@@ -1063,6 +1063,29 @@ bool WatcherGraph::query_direct_callee(
     return true;
 }
 
+bool WatcherGraph::ensure_1arg_unit(
+    PyFunctionObject* fn, PyObject* sample_arg,
+    std::shared_ptr<CompiledPyUnit>& out_unit) noexcept {
+    out_unit.reset();
+    if (!fn || !sample_arg || !fn->func_code || !PyCode_Check(fn->func_code)) return false;
+    JitNativeEntryFn dummy_e = nullptr;
+    int32_t st = 0;
+    if (query_direct_callee(fn, 1, dummy_e, out_unit, st)) return out_unit != nullptr;
+    if (st == -2 || g_tls_compile_depth > 0u) return false;
+    auto* co = reinterpret_cast<PyCodeObject*>(fn->func_code);
+    PyObject* buf[16];
+    Py_ssize_t eff_n = 0;
+    const PyObject* const* eff_a = resolve_vectorcall_args(fn, co, &sample_arg, 1, nullptr, buf, eff_n);
+    if (!eff_a || eff_n != 1) return false;
+    try {
+        out_unit = impl_->compile_and_bind(fn, co, eff_a, 1, nullptr);
+    } catch (...) {
+        out_unit.reset();
+        return false;
+    }
+    return out_unit && out_unit->is_valid();
+}
+
 vectorcallfunc WatcherGraph::lookup_orig_vectorcall(PyFunctionObject* fn) const noexcept {
     if (!fn) return nullptr;
     std::lock_guard<std::mutex> lk(impl_->mu_);
@@ -1080,6 +1103,12 @@ bool query_direct_jit_callee(
     vectorcallfunc* out_orig_vc) noexcept {
     return WatcherGraph::instance().query_direct_callee(
         fn, total_args, out_entry, out_unit, out_state, out_orig_vc);
+}
+
+bool ensure_1arg_jit_unit(
+    PyFunctionObject* fn, PyObject* sample_arg,
+    std::shared_ptr<CompiledPyUnit>& out_unit) noexcept {
+    return WatcherGraph::instance().ensure_1arg_unit(fn, sample_arg, out_unit);
 }
 
 PyObject* call_orig_vectorcall(
