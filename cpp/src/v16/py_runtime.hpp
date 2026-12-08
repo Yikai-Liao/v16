@@ -462,6 +462,26 @@ inline PicUnitRetireState& pic_retire_state() noexcept {
     static thread_local PicUnitRetireState st;
     return st;
 }
+
+inline PyObject* call_pic_native(
+    v16::MethPicEntry* e, PyObject* const* args, int64_t total_args, PyObject* kwnames) noexcept {
+    PyFunctionObject* fn_cur = e->fn;
+    vectorcallfunc orig_vc = e->orig_vectorcall ? e->orig_vectorcall : e->unit_ptr->orig_vectorcall;
+    int64_t bcode = 0;
+    auto& rtls = pic_retire_state();
+    ++rtls.depth;
+    PyObject* res = e->native_entry(args, total_args, reinterpret_cast<void*>(fn_cur), &bcode);
+    if (--rtls.depth == 0u && __builtin_expect(!rtls.deferred.empty(), 0)) rtls.flush();
+    if (__builtin_expect(res != nullptr, 1)) return res;
+    if (bcode == 0) return nullptr;
+    PyErr_Clear();
+    e->native_entry = nullptr;
+    e->unit_ptr = nullptr;
+    rtls.retire(e->unit_hold);
+    e->expected_nargs = -2;
+    return orig_vc ? orig_vc(reinterpret_cast<PyObject*>(fn_cur), args, size_t(total_args), kwnames)
+                   : v16::call_orig_vectorcall(fn_cur, args, size_t(total_args), kwnames);
+}
 #endif
 
 } // namespace v16::rt
@@ -1184,64 +1204,27 @@ inline PyObject* v16_rt_pic_vcmethod(
                                     e.fn->func_code == e.unit_ptr->code_obj &&
                                     e.fn->func_globals == e.unit_ptr->compiled_globals &&
                                     e.fn->func_builtins == e.unit_ptr->compiled_builtins, 1)) {
-                                PyFunctionObject* fn_cur = e.fn;
-                                vectorcallfunc orig_vc =
-                                    e.orig_vectorcall ? e.orig_vectorcall : e.unit_ptr->orig_vectorcall;
-                                int64_t bcode = 0;
-                                auto& rtls = v16::rt::pic_retire_state();
-                                ++rtls.depth;
-                                PyObject* res = e.native_entry(
-                                    args, total_args, reinterpret_cast<void*>(fn_cur), &bcode);
-                                if (--rtls.depth == 0u && __builtin_expect(!rtls.deferred.empty(), 0)) {
-                                    rtls.flush();
-                                }
-                                if (__builtin_expect(res != nullptr, 1)) return res;
-                                if (bcode == 0) return nullptr;
-                                PyErr_Clear();
-                                e.native_entry = nullptr;
-                                e.unit_ptr = nullptr;
-                                rtls.retire(e.unit_hold);
-                                e.expected_nargs = -2;
-                                return orig_vc ? orig_vc(reinterpret_cast<PyObject*>(fn_cur), args, size_t(total_args), kwnames)
-                                               : v16::call_orig_vectorcall(fn_cur, args, size_t(total_args), kwnames);
-                            } else {
-                                e.native_entry = nullptr;
-                                e.unit_ptr = nullptr;
-                                v16::rt::pic_retire_state().retire(e.unit_hold);
+                                return v16::rt::call_pic_native(&e, args, total_args, kwnames);
                             }
+                            e.native_entry = nullptr;
+                            e.unit_ptr = nullptr;
+                            v16::rt::pic_retire_state().retire(e.unit_hold);
                         } else if (e.expected_nargs != -2) {
                             int32_t st = 0;
                             v16::JitNativeEntryFn ne = nullptr;
                             std::shared_ptr<v16::CompiledPyUnit> uhold;
                             vectorcallfunc orig_vc = nullptr;
-                            if (v16::query_direct_jit_callee(e.fn, int32_t(total_args), ne, uhold, st, &orig_vc)) {
-                                PyFunctionObject* fn_cur = e.fn;
-                                vectorcallfunc bail_vc = orig_vc ? orig_vc : uhold->orig_vectorcall;
-                                auto& rtls = v16::rt::pic_retire_state();
-                                rtls.retire(e.unit_hold);
+                            if (v16::query_direct_jit_callee(
+                                    e.fn, int32_t(total_args), ne, uhold, st, &orig_vc)) {
+                                v16::rt::pic_retire_state().retire(e.unit_hold);
                                 e.native_entry = ne;
-                                e.orig_vectorcall = bail_vc;
+                                e.orig_vectorcall = orig_vc ? orig_vc : uhold->orig_vectorcall;
                                 e.unit_ptr = uhold.get();
                                 e.unit_hold = std::move(uhold);
                                 e.expected_nargs = int32_t(total_args);
-                                int64_t bcode = 0;
-                                ++rtls.depth;
-                                PyObject* res = ne(args, total_args, reinterpret_cast<void*>(fn_cur), &bcode);
-                                if (--rtls.depth == 0u && __builtin_expect(!rtls.deferred.empty(), 0)) {
-                                    rtls.flush();
-                                }
-                                if (__builtin_expect(res != nullptr, 1)) return res;
-                                if (bcode == 0) return nullptr;
-                                PyErr_Clear();
-                                e.native_entry = nullptr;
-                                e.unit_ptr = nullptr;
-                                rtls.retire(e.unit_hold);
-                                e.expected_nargs = -2;
-                                return bail_vc ? bail_vc(reinterpret_cast<PyObject*>(fn_cur), args, size_t(total_args), kwnames)
-                                               : v16::call_orig_vectorcall(fn_cur, args, size_t(total_args), kwnames);
-                            } else if (st == -2) {
-                                e.expected_nargs = -2;
+                                return v16::rt::call_pic_native(&e, args, total_args, kwnames);
                             }
+                            if (st == -2) e.expected_nargs = -2;
                         }
                     }
                     // `args[0]` is already `self`; strip `PY_VECTORCALL_ARGUMENTS_OFFSET` when calling

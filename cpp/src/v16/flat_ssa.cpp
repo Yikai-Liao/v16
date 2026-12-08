@@ -35,6 +35,18 @@ inline bool is_leaf_pure_scalar_fn(PyFunctionObject* gfn) noexcept {
     return pure;
 }
 
+inline ValType sample_list_elem_vt(PyObject* lst) noexcept {
+    if (Py_SIZE(lst) <= 0) return ValType::Unknown;
+    bool af = true, ai = true;
+    const Py_ssize_t lim = std::min<Py_ssize_t>(Py_SIZE(lst), 8);
+    for (Py_ssize_t k = 0; k < lim; ++k) {
+        PyObject* el = PyList_GET_ITEM(lst, k);
+        af &= PyFloat_CheckExact(el);
+        ai &= (PyLong_CheckExact(el) && !PyBool_Check(el));
+    }
+    return af ? ValType::Float64 : (ai ? ValType::Int64 : ValType::Unknown);
+}
+
 struct MixedSsaCompiler {
     CompileArena& arena;
     PyFunctionObject* root_fn = nullptr;
@@ -59,8 +71,8 @@ struct MixedSsaCompiler {
     std::array<PyTypeObject*, 16> inner_param_tps{};
     size_t inner_param_count = 0;
 
-    uint16_t v_args = kInvalidVReg, v_nargs = kInvalidVReg, v_ctx = kInvalidVReg, v_bail = kInvalidVReg, v_root_self = kInvalidVReg;
-    TargetArch target_arch = host_arch();
+    uint16_t v_args = kInvalidVReg, v_ctx = kInvalidVReg, v_bail = kInvalidVReg;
+    uint16_t v_root_self = kInvalidVReg;
     uint16_t lbl_prologue_hook = 0;
     FrameSlot ok_slot;
     FrameSlot vc_raw_slot;
@@ -69,8 +81,6 @@ struct MixedSsaCompiler {
     bool seen_side_effect = false;
     bool self_rec_has_side_effects = false;
     bool no_observable_mutations = false;
-    bool allow_fma = false;
-    bool allow_fp_reassoc = false;
     int num_pyslots = 0;
 
     struct PromotedSelfField {
@@ -264,9 +274,13 @@ struct MixedSsaCompiler {
     // Inline CPython 3.15+ Py_DECREF for statement-discarded (`POP_TOP`) owned returns:
     // checks 32-bit sign bit for immortal objects (`>= 2**31`), decrements `ob_refcnt`
     // in 4 scalar instructions, and calls `_Py_Dealloc` only on the cold `0` edge.
-    void emit_inline_decref(uint16_t py_v) {
+    void emit_inline_decref(uint16_t py_v, bool nullable = false) {
 #if !defined(Py_GIL_DISABLED) && !defined(Py_REF_DEBUG) && !PY_BIG_ENDIAN && SIZEOF_VOID_P == 8
         uint16_t done_lbl = mp.new_label();
+        if (nullable) {
+            mp.emit({.op = MachOp::BranchZero, .lhs = py_v, .target_label = done_lbl,
+                     .py_line = cur_line});
+        }
         uint16_t rc32 = mp.new_vreg(false);
         mp.emit({.op = MachOp::LoadS32, .dst = rc32, .lhs = py_v, .imm32 = 0, .py_line = cur_line});
         mp.br_cmp_imm(CondCode::Lt, rc32, 0, done_lbl, cur_line);
@@ -277,28 +291,69 @@ struct MixedSsaCompiler {
                     "_Py_Dealloc", {py_v}, cur_line, true);
         mp.mark(done_lbl, cur_line);
 #else
+        (void)nullable;
         emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_decref),
                     "v16_rt_decref", {py_v}, cur_line);
 #endif
     }
 
-    void emit_inline_decref_nullable(uint16_t py_v) {
-#if !defined(Py_GIL_DISABLED) && !defined(Py_REF_DEBUG) && !PY_BIG_ENDIAN && SIZEOF_VOID_P == 8
-        uint16_t done_lbl = mp.new_label();
-        mp.emit({.op = MachOp::BranchZero, .lhs = py_v, .target_label = done_lbl, .py_line = cur_line});
-        uint16_t rc32 = mp.new_vreg(false);
-        mp.emit({.op = MachOp::LoadS32, .dst = rc32, .lhs = py_v, .imm32 = 0, .py_line = cur_line});
-        mp.br_cmp_imm(CondCode::Lt, rc32, 0, done_lbl, cur_line);
-        uint16_t dec = mp.add_imm(rc32, -1, cur_line);
-        mp.emit({.op = MachOp::StoreI32, .lhs = py_v, .rhs = dec, .imm32 = 0, .py_line = cur_line});
-        mp.br_cmp_imm(CondCode::Ne, dec, 0, done_lbl, cur_line);
-        emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&_Py_Dealloc),
-                    "_Py_Dealloc", {py_v}, cur_line, true);
+    void emit_inline_decref_nullable(uint16_t py_v) { emit_inline_decref(py_v, true); }
+
+    uint16_t emit_checked_seq_index(uint16_t seq_v, uint16_t idx_v, uint16_t slow_lbl) {
+        uint16_t sz = mp.ld_i64(seq_v, abi::PYVAR_SIZE_OFF, cur_line), idx = mp.new_vreg(false);
+        uint16_t nn = mp.new_label();
+        mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = idx_v, .py_line = cur_line});
+        mp.br_cmp_imm(CondCode::Ge, idx, 0, nn, cur_line);
+        mp.emit({.op = MachOp::MovReg, .dst = idx,
+                 .lhs = mp.bin_i64(MachOp::AddI64, idx, sz, cur_line), .py_line = cur_line});
+        mp.mark(nn, cur_line);
+        mp.br_cmp_imm(CondCode::Lt, idx, 0, slow_lbl, cur_line);
+        mp.br_cmp(CondCode::Ge, idx, sz, slow_lbl, cur_line);
+        return idx;
+    }
+
+    BVal finish_i64_binop_ovf(
+        int oparg, uint16_t ia, uint16_t ib, uint16_t fast_v, uint16_t ovf_lbl) {
+        uint16_t done_lbl = mp.new_label(), out_o = mp.new_vreg(false);
+        uint16_t boxed_fast = box_val(BVal::make_i64(fast_v));
+        mp.emit({.op = MachOp::MovReg, .dst = out_o, .lhs = boxed_fast, .py_line = cur_line});
+        mp.jmp(done_lbl, cur_line);
+        mp.mark(ovf_lbl, cur_line);
+        uint16_t r = emit_c_call(
+            mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_binop_i64_ovf),
+            "v16_rt_binop_i64_ovf", {mp.imm_i64(oparg, cur_line), ia, ib}, cur_line, true);
+        mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc,
+                 .py_line = cur_line});
+        uint16_t nr = keep_in_nursery(r);
+        mp.emit({.op = MachOp::MovReg, .dst = out_o, .lhs = nr, .py_line = cur_line});
         mp.mark(done_lbl, cur_line);
+        return BVal::make_obj(out_o, nullptr, &PyLong_Type);
+    }
+
+    void emit_attr_store_guard(
+        uint16_t py_o, PyTypeObject* tp, uint32_t exp_ver, bool is_slot, uint16_t fail_lbl) {
+        uint16_t otp = mp.ld_i64(py_o, abi::PYOBJECT_TYPE_OFF, cur_line), ver = mp.new_vreg(false);
+        mp.emit({.op = MachOp::LoadU32, .dst = ver, .lhs = otp, .imm32 = rt::kTpVersionOff,
+                 .py_line = cur_line});
+        mp.br_cmp_imm(CondCode::Ne, ver, int32_t(exp_ver), fail_lbl, cur_line);
+        if (!is_slot) {
+#if !defined(Py_GIL_DISABLED)
+            uint16_t md = mp.ld_i64(py_o, abi::MANAGED_DICT_OFF, cur_line);
+            mp.emit({.op = MachOp::BranchNonZero, .lhs = md, .target_label = fail_lbl,
+                     .py_line = cur_line});
+            uint16_t bsz = tp ? mp.imm_i64(tp->tp_basicsize, cur_line)
+                              : mp.ld_i64(otp, abi::PYTYPE_BASICSIZE_OFF, cur_line);
+            uint16_t vb = mp.new_vreg(false);
+            mp.emit({.op = MachOp::LoadU8, .dst = vb,
+                     .lhs = mp.bin_i64(MachOp::AddI64, py_o, bsz, cur_line),
+                     .imm32 = abi::PYDICTV_VALID_OFF, .py_line = cur_line});
+            mp.emit({.op = MachOp::BranchZero, .lhs = vb, .target_label = fail_lbl,
+                     .py_line = cur_line});
 #else
-        emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_decref),
-                    "v16_rt_decref", {py_v}, cur_line);
+            (void)tp;
+            mp.jmp(fail_lbl, cur_line);
 #endif
+        }
     }
 
     void store_pyslot(int slot_idx, uint16_t py_v) {
@@ -585,16 +640,10 @@ struct MixedSsaCompiler {
             if (lhs.kind == BKind::PyObj && rhs.kind == BKind::Scalar && rhs.vt == ValType::Int64 &&
                 (lhs.exact_tp == &PyBytes_Type || lhs.exact_tp == &PyByteArray_Type) && can_bail()) {
                 const bool is_ba = (lhs.exact_tp == &PyByteArray_Type);
-                uint16_t slow_b = mp.new_label(), done_b = mp.new_label(), nn_b = mp.new_label(), bv = mp.new_vreg(false);
+                uint16_t slow_b = mp.new_label(), done_b = mp.new_label(), bv = mp.new_vreg(false);
                 mp.br_cmp(CondCode::Ne, mp.ld_i64(lhs.vreg, abi::PYOBJECT_TYPE_OFF, cur_line),
                           mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(lhs.exact_tp), is_ba ? "PyByteArray_Type" : "PyBytes_Type"), cur_line), slow_b, cur_line);
-                uint16_t sz = mp.ld_i64(lhs.vreg, abi::PYVAR_SIZE_OFF, cur_line), idx = mp.new_vreg(false);
-                mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = rhs.vreg, .py_line = cur_line});
-                mp.br_cmp_imm(CondCode::Ge, idx, 0, nn_b, cur_line);
-                mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = mp.bin_i64(MachOp::AddI64, idx, sz, cur_line), .py_line = cur_line});
-                mp.mark(nn_b, cur_line);
-                mp.br_cmp_imm(CondCode::Lt, idx, 0, slow_b, cur_line);
-                mp.br_cmp(CondCode::Ge, idx, sz, slow_b, cur_line);
+                uint16_t idx = emit_checked_seq_index(lhs.vreg, rhs.vreg, slow_b);
                 uint16_t base = is_ba ? mp.ld_i64(lhs.vreg, abi::PYBYTEARRAY_START_OFF, cur_line)
                                       : mp.add_imm(lhs.vreg, abi::PYBYTES_SVAL_OFF, cur_line);
                 mp.emit({.op = MachOp::LoadU8, .dst = bv, .lhs = mp.bin_i64(MachOp::AddI64, base, idx, cur_line), .imm32 = 0, .py_line = cur_line});
@@ -627,18 +676,12 @@ struct MixedSsaCompiler {
             if (lhs.kind == BKind::PyObj && rhs.kind == BKind::Scalar && rhs.vt == ValType::Int64 &&
                 rt::get_array_type() && rt::get_array_double_descr() &&
                 lhs.exact_tp == rt::get_array_type() && lhs.elem_vt == ValType::Float64) {
-                uint16_t slow_a = mp.new_label(), done_a = mp.new_label(), nn_a = mp.new_label(), fv = mp.new_vreg(true);
+                uint16_t slow_a = mp.new_label(), done_a = mp.new_label(), fv = mp.new_vreg(true);
                 mp.br_cmp(CondCode::Ne, mp.ld_i64(lhs.vreg, abi::PYOBJECT_TYPE_OFF, cur_line),
                           mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(rt::get_array_type()), "array_type"), cur_line), slow_a, cur_line);
                 mp.br_cmp(CondCode::Ne, mp.ld_i64(lhs.vreg, abi::PYARRAY_DESCR_OFF, cur_line),
                           mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(rt::get_array_double_descr()), "array_d_descr"), cur_line), slow_a, cur_line);
-                uint16_t sz = mp.ld_i64(lhs.vreg, abi::PYVAR_SIZE_OFF, cur_line), idx = mp.new_vreg(false);
-                mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = rhs.vreg, .py_line = cur_line});
-                mp.br_cmp_imm(CondCode::Ge, idx, 0, nn_a, cur_line);
-                mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = mp.bin_i64(MachOp::AddI64, idx, sz, cur_line), .py_line = cur_line});
-                mp.mark(nn_a, cur_line);
-                mp.br_cmp_imm(CondCode::Lt, idx, 0, slow_a, cur_line);
-                mp.br_cmp(CondCode::Ge, idx, sz, slow_a, cur_line);
+                uint16_t idx = emit_checked_seq_index(lhs.vreg, rhs.vreg, slow_a);
                 uint16_t base = mp.ld_i64(lhs.vreg, abi::PYARRAY_ITEM_OFF, cur_line);
                 uint16_t ptr = mp.bin_i64(MachOp::AddI64, base, mp.bin_i64(MachOp::ShlI64, idx, mp.imm_i64(3, cur_line), cur_line), cur_line);
                 mp.emit({.op = MachOp::LoadF64, .dst = fv, .lhs = ptr, .imm32 = 0, .py_line = cur_line});
@@ -676,45 +719,26 @@ struct MixedSsaCompiler {
                     uint16_t non_list_lbl = ((fast_unbox_f64 || fast_unbox_i64 || fast_unbox_bool) && can_bail()) ? lbl_bail_type : slow_sub;
                     mp.br_cmp(CondCode::Ne, tp, mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(&PyList_Type), "PyList_Type"), cur_line), non_list_lbl, cur_line);
                 }
-                uint16_t sz = mp.ld_i64(lhs.vreg, abi::PYVAR_SIZE_OFF, cur_line);
-                uint16_t idx = mp.new_vreg(false);
-                mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = rhs.vreg, .py_line = cur_line});
-                uint16_t nonneg = mp.new_label();
-                mp.br_cmp_imm(CondCode::Ge, idx, 0, nonneg, cur_line);
-                mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = mp.bin_i64(MachOp::AddI64, idx, sz, cur_line), .py_line = cur_line});
-                mp.mark(nonneg, cur_line);
-                mp.br_cmp_imm(CondCode::Lt, idx, 0, slow_sub, cur_line);
-                mp.br_cmp(CondCode::Ge, idx, sz, slow_sub, cur_line);
+                uint16_t idx = emit_checked_seq_index(lhs.vreg, rhs.vreg, slow_sub);
                 uint16_t items = mp.ld_i64(lhs.vreg, abi::PYLIST_ITEM_OFF, cur_line);
                 uint16_t raw_it = mp.ld_i64(mp.bin_i64(MachOp::AddI64, items, mp.bin_i64(MachOp::ShlI64, idx, mp.imm_i64(3, cur_line), cur_line), cur_line), 0, cur_line);
 
                 if (fast_unbox_f64) {
                     emit_ssa_rec(SsaOp::LoadArrayF64, ValType::Float64);
                     uint16_t fv = mp.new_vreg(true);
-                    if (proven_list_f64) {
-                        mp.emit({.op = MachOp::MovF64, .dst = fv, .lhs = mp.ld_f64(raw_it, abi::PYFLOAT_FVAL_OFF, cur_line), .py_line = cur_line});
-                        mp.jmp(sub_done, cur_line);
-                        mp.mark(slow_sub, cur_line);
-                        // For exact PyList + int64 index, out-of-bounds always raises IndexError -> lbl_callee_exc (zero bailouts).
-                        uint16_t sr = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_subscr), "v16_rt_subscr", {lhs.vreg, box_val(rhs)}, cur_line, true);
-                        mp.emit({.op = MachOp::BranchZero, .lhs = sr, .target_label = lbl_callee_exc, .py_line = cur_line});
-                        keep_in_nursery(sr);
-                        mp.emit({.op = MachOp::MovF64, .dst = fv, .lhs = mp.imm_f64(0.0, cur_line), .py_line = cur_line});
-                        mp.mark(sub_done, cur_line);
-                        return BVal::make_f64(fv);
-                    }
-                    mp.emit({.op = MachOp::MovF64, .dst = fv, .lhs = mp.imm_f64(0.0, cur_line), .py_line = cur_line});
-                    uint16_t chk = mp.new_label();
-                    mp.br_cmp(CondCode::Ne, mp.ld_i64(raw_it, abi::PYOBJECT_TYPE_OFF, cur_line), mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(&PyFloat_Type), "PyFloat_Type"), cur_line), chk, cur_line);
-                    mp.emit({.op = MachOp::MovF64, .dst = fv, .lhs = mp.ld_f64(raw_it, abi::PYFLOAT_FVAL_OFF, cur_line), .py_line = cur_line});
-                    mp.jmp(sub_done, cur_line);
-                    mp.mark(chk, cur_line);
-                    mp.emit({.op = MachOp::MovF64, .dst = fv, .lhs = emit_unbox_f64(mp, raw_it, ok_slot, lbl_bail_type, cur_line, false), .py_line = cur_line});
+                    uint16_t fast_f = proven_list_f64
+                        ? mp.ld_f64(raw_it, abi::PYFLOAT_FVAL_OFF, cur_line)
+                        : emit_unbox_f64(mp, raw_it, ok_slot, lbl_bail_type, cur_line, false);
+                    mp.emit({.op = MachOp::MovF64, .dst = fv, .lhs = fast_f, .py_line = cur_line});
                     mp.jmp(sub_done, cur_line);
                     mp.mark(slow_sub, cur_line);
                     uint16_t sr = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_subscr), "v16_rt_subscr", {lhs.vreg, box_val(rhs)}, cur_line, true);
                     mp.emit({.op = MachOp::BranchZero, .lhs = sr, .target_label = lbl_callee_exc, .py_line = cur_line});
-                    mp.emit({.op = MachOp::MovF64, .dst = fv, .lhs = emit_unbox_f64(mp, keep_in_nursery(sr), ok_slot, lbl_bail_type, cur_line, false), .py_line = cur_line});
+                    uint16_t sn = keep_in_nursery(sr);
+                    uint16_t slow_f = proven_list_f64
+                        ? mp.imm_f64(0.0, cur_line)
+                        : emit_unbox_f64(mp, sn, ok_slot, lbl_bail_type, cur_line, false);
+                    mp.emit({.op = MachOp::MovF64, .dst = fv, .lhs = slow_f, .py_line = cur_line});
                     mp.mark(sub_done, cur_line);
                     return BVal::make_f64(fv);
                 }
@@ -900,51 +924,28 @@ struct MixedSsaCompiler {
                         return BVal::make_i64(d, false, 0, res_bd);
                     }
                     MachOp mop = (bop == 0) ? MachOp::AddI64Ovf : (bop == 10) ? MachOp::SubI64Ovf : MachOp::MulI64Ovf;
-                    if (can_bail()) {
-                        uint16_t d = mp.new_vreg(false);
-                        mp.emit({.op = mop, .dst = d, .lhs = ia, .rhs = ib, .target_label = lbl_bail_ovf, .py_line = cur_line});
-                        emit_ssa_rec(sop, ValType::Int64); ++unit.fast_ops;
-                        return BVal::make_i64(d);
-                    }
-                    uint16_t d = mp.new_vreg(false), ovf_slow = mp.new_label(), done_i = mp.new_label(), out_o = mp.new_vreg(false);
-                    mp.emit({.op = mop, .dst = d, .lhs = ia, .rhs = ib, .target_label = ovf_slow, .py_line = cur_line});
+                    uint16_t ovf_lbl = can_bail() ? lbl_bail_ovf : mp.new_label();
+                    uint16_t d = mp.new_vreg(false);
+                    mp.emit({.op = mop, .dst = d, .lhs = ia, .rhs = ib, .target_label = ovf_lbl,
+                             .py_line = cur_line});
                     emit_ssa_rec(sop, ValType::Int64); ++unit.fast_ops;
-                    mp.emit({.op = MachOp::MovReg, .dst = out_o, .lhs = box_val(BVal::make_i64(d)), .py_line = cur_line});
-                    mp.jmp(done_i, cur_line);
-                    mp.mark(ovf_slow, cur_line);
-                    uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_binop_i64_ovf),
-                                             "v16_rt_binop_i64_ovf", {mp.imm_i64(oparg, cur_line), ia, ib}, cur_line, true);
-                    mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
-                    mp.emit({.op = MachOp::MovReg, .dst = out_o, .lhs = keep_in_nursery(r), .py_line = cur_line});
-                    mp.mark(done_i, cur_line);
-                    return BVal::make_obj(out_o, nullptr, &PyLong_Type);
+                    return can_bail() ? BVal::make_i64(d)
+                                      : finish_i64_binop_ovf(oparg, ia, ib, d, ovf_lbl);
                 }
                 if (bop == 2 || bop == 6) {
                     mp.emit({.op = MachOp::BranchZero, .lhs = ib, .target_label = lbl_raise_div0, .py_line = cur_line});
                     if (bop == 2) {
-                        if (can_bail()) {
-                            uint16_t nm1 = mp.new_label(), nc = mp.new_vreg(false);
-                            mp.br_cmp_imm(CondCode::Ne, ib, -1, nm1, cur_line);
-                            mp.emit({.op = MachOp::SubI64Ovf, .dst = nc, .lhs = mp.imm_i64(0, cur_line), .rhs = ia, .target_label = lbl_bail_ovf, .py_line = cur_line});
-                            mp.mark(nm1, cur_line);
-                        } else {
-                            uint16_t nm1 = mp.new_label(), ovf_slow = mp.new_label(), done_fd = mp.new_label();
-                            uint16_t nc = mp.new_vreg(false), out_o = mp.new_vreg(false);
-                            mp.br_cmp_imm(CondCode::Ne, ib, -1, nm1, cur_line);
-                            mp.emit({.op = MachOp::SubI64Ovf, .dst = nc, .lhs = mp.imm_i64(0, cur_line), .rhs = ia, .target_label = ovf_slow, .py_line = cur_line});
-                            mp.mark(nm1, cur_line);
+                        uint16_t nm1 = mp.new_label(), nc = mp.new_vreg(false);
+                        uint16_t ovf_lbl = can_bail() ? lbl_bail_ovf : mp.new_label();
+                        mp.br_cmp_imm(CondCode::Ne, ib, -1, nm1, cur_line);
+                        mp.emit({.op = MachOp::SubI64Ovf, .dst = nc, .lhs = mp.imm_i64(0, cur_line),
+                                 .rhs = ia, .target_label = ovf_lbl, .py_line = cur_line});
+                        mp.mark(nm1, cur_line);
+                        if (!can_bail()) {
                             emit_ssa_rec(SsaOp::FloorDivI64, ValType::Int64);
                             uint16_t q = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_floordiv_i64),
                                                      "v16_rt_floordiv_i64", {ia, ib}, cur_line);
-                            mp.emit({.op = MachOp::MovReg, .dst = out_o, .lhs = box_val(BVal::make_i64(q)), .py_line = cur_line});
-                            mp.jmp(done_fd, cur_line);
-                            mp.mark(ovf_slow, cur_line);
-                            uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_binop_i64_ovf),
-                                                     "v16_rt_binop_i64_ovf", {mp.imm_i64(oparg, cur_line), ia, ib}, cur_line, true);
-                            mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
-                            mp.emit({.op = MachOp::MovReg, .dst = out_o, .lhs = keep_in_nursery(r), .py_line = cur_line});
-                            mp.mark(done_fd, cur_line);
-                            return BVal::make_obj(out_o, nullptr, &PyLong_Type);
+                            return finish_i64_binop_ovf(oparg, ia, ib, q, ovf_lbl);
                         }
                     }
                     void* fp = (bop == 2) ? reinterpret_cast<void*>(&v16_rt_floordiv_i64) : reinterpret_cast<void*>(&v16_rt_mod_i64);
@@ -989,43 +990,22 @@ struct MixedSsaCompiler {
                 }
                 if (bop == 3) {
                     uint16_t neg_sh = mp.new_label(), sh_done = mp.new_label();
+                    uint16_t d = mp.new_vreg(false);
+                    uint16_t ovf_lbl = can_bail() ? lbl_bail_ovf : mp.new_label();
                     mp.br_cmp_imm(CondCode::Lt, ib, 0, neg_sh, cur_line);
                     emit_cold_raise_void(reinterpret_cast<void*>(&v16_rt_raise_neg_shift), "v16_rt_raise_neg_shift", neg_sh);
-                    if (can_bail()) {
-                        uint16_t d = mp.new_vreg(false);
-                        mp.emit({.op = MachOp::MovImm64, .dst = d, .imm64 = 0, .py_line = cur_line});
-                        mp.emit({.op = MachOp::BranchZero, .lhs = ia, .target_label = sh_done, .py_line = cur_line});
-                        mp.br_cmp_imm(CondCode::Ge, ib, 63, lbl_bail_ovf, cur_line);
-                        uint16_t s_res = mp.bin_i64(MachOp::ShlI64, ia, ib, cur_line);
-                        uint16_t back = mp.bin_i64(MachOp::SarI64, s_res, ib, cur_line);
-                        mp.br_cmp(CondCode::Ne, back, ia, lbl_bail_ovf, cur_line);
-                        mp.emit({.op = MachOp::MovReg, .dst = d, .lhs = s_res, .py_line = cur_line});
-                        mp.mark(sh_done, cur_line);
-                        emit_ssa_rec(SsaOp::ShlI64, ValType::Int64);
-                        ++unit.fast_ops;
-                        return BVal::make_i64(d);
-                    }
-                    uint16_t ovf_sh = mp.new_label(), done_sh_obj = mp.new_label();
-                    uint16_t d = mp.new_vreg(false), out_o = mp.new_vreg(false);
                     mp.emit({.op = MachOp::MovImm64, .dst = d, .imm64 = 0, .py_line = cur_line});
                     mp.emit({.op = MachOp::BranchZero, .lhs = ia, .target_label = sh_done, .py_line = cur_line});
-                    mp.br_cmp_imm(CondCode::Ge, ib, 63, ovf_sh, cur_line);
+                    mp.br_cmp_imm(CondCode::Ge, ib, 63, ovf_lbl, cur_line);
                     uint16_t s_res = mp.bin_i64(MachOp::ShlI64, ia, ib, cur_line);
                     uint16_t back = mp.bin_i64(MachOp::SarI64, s_res, ib, cur_line);
-                    mp.br_cmp(CondCode::Ne, back, ia, ovf_sh, cur_line);
+                    mp.br_cmp(CondCode::Ne, back, ia, ovf_lbl, cur_line);
                     mp.emit({.op = MachOp::MovReg, .dst = d, .lhs = s_res, .py_line = cur_line});
                     mp.mark(sh_done, cur_line);
-                    mp.emit({.op = MachOp::MovReg, .dst = out_o, .lhs = box_val(BVal::make_i64(d)), .py_line = cur_line});
-                    mp.jmp(done_sh_obj, cur_line);
-                    mp.mark(ovf_sh, cur_line);
-                    uint16_t r = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_binop_i64_ovf),
-                                             "v16_rt_binop_i64_ovf", {mp.imm_i64(oparg, cur_line), ia, ib}, cur_line, true);
-                    mp.emit({.op = MachOp::BranchZero, .lhs = r, .target_label = lbl_callee_exc, .py_line = cur_line});
-                    mp.emit({.op = MachOp::MovReg, .dst = out_o, .lhs = keep_in_nursery(r), .py_line = cur_line});
-                    mp.mark(done_sh_obj, cur_line);
                     emit_ssa_rec(SsaOp::ShlI64, ValType::Int64);
                     ++unit.fast_ops;
-                    return BVal::make_obj(out_o, nullptr, &PyLong_Type);
+                    return can_bail() ? BVal::make_i64(d)
+                                      : finish_i64_binop_ovf(oparg, ia, ib, d, ovf_lbl);
                 }
             }
         }
@@ -1254,16 +1234,8 @@ struct MixedSsaCompiler {
                         attr_tp = rt::get_array_type();
                         attr_evt = ValType::Float64;
                     } else if (PyList_CheckExact(fv) && Py_SIZE(fv) > 0) {
-                        bool af = true, ai = true;
-                        Py_ssize_t lim = std::min<Py_ssize_t>(Py_SIZE(fv), 8);
-                        for (Py_ssize_t k = 0; k < lim; ++k) {
-                            PyObject* el = PyList_GET_ITEM(fv, k);
-                            af &= PyFloat_CheckExact(el);
-                            ai &= (PyLong_CheckExact(el) && !PyBool_Check(el));
-                        }
                         attr_tp = &PyList_Type;
-                        if (af) attr_evt = ValType::Float64;
-                        else if (ai) attr_evt = ValType::Int64;
+                        attr_evt = sample_list_elem_vt(fv);
                     }
                 }
             }
@@ -1406,19 +1378,7 @@ struct MixedSsaCompiler {
             const bool is_slot = ic.valid ? ic.is_slot : lay.is_slot;
             int32_t off = ic.valid ? ic.byte_offset : lay.offset;
             uint16_t slow_st = mp.new_label(), fallback_set = mp.new_label(), st_done = mp.new_label();
-            uint16_t otp = mp.ld_i64(py_o, abi::PYOBJECT_TYPE_OFF, cur_line);
-            uint16_t ver = mp.new_vreg(false);
-            mp.emit({.op = MachOp::LoadU32, .dst = ver, .lhs = otp, .imm32 = rt::kTpVersionOff, .py_line = cur_line});
-            mp.br_cmp_imm(CondCode::Ne, ver, int32_t(exp_ver), fallback_set, cur_line);
-            if (!is_slot) {
-                uint16_t md = mp.ld_i64(py_o, abi::MANAGED_DICT_OFF, cur_line);
-                mp.emit({.op = MachOp::BranchNonZero, .lhs = md, .target_label = fallback_set, .py_line = cur_line});
-                uint16_t bsz = tp ? mp.imm_i64(tp->tp_basicsize, cur_line) : mp.ld_i64(otp, abi::PYTYPE_BASICSIZE_OFF, cur_line);
-                uint16_t vbase = mp.bin_i64(MachOp::AddI64, py_o, bsz, cur_line);
-                uint16_t vb = mp.new_vreg(false);
-                mp.emit({.op = MachOp::LoadU8, .dst = vb, .lhs = vbase, .imm32 = abi::PYDICTV_VALID_OFF, .py_line = cur_line});
-                mp.emit({.op = MachOp::BranchZero, .lhs = vb, .target_label = fallback_set, .py_line = cur_line});
-            }
+            emit_attr_store_guard(py_o, tp, exp_ver, is_slot, fallback_set);
             uint16_t cur_f = mp.ld_i64(py_o, off, cur_line);
             mp.emit({.op = MachOp::BranchZero, .lhs = cur_f, .target_label = is_slot ? slow_st : fallback_set, .py_line = cur_line});
             mp.br_cmp(CondCode::Ne, mp.ld_i64(cur_f, abi::PYOBJECT_TYPE_OFF, cur_line), mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(&PyFloat_Type), "PyFloat_Type"), cur_line), slow_st, cur_line);
@@ -1444,29 +1404,18 @@ struct MixedSsaCompiler {
         }
 #endif
 
-        if (exp_ver != 0 && val.kind == BKind::Scalar && (val.vt == ValType::Int64 || val.vt == ValType::Bool) && (ic.valid || lay.found)) {
+        if (exp_ver != 0 && !(val.kind == BKind::Scalar && val.vt == ValType::Float64) &&
+            (ic.valid || (lay.found && lay.can_store))) {
             const bool is_slot = ic.valid ? ic.is_slot : lay.is_slot;
             int32_t off = ic.valid ? ic.byte_offset : lay.offset;
             uint16_t fallback_i = mp.new_label(), done_i = mp.new_label();
-            uint16_t otp = mp.ld_i64(py_o, abi::PYOBJECT_TYPE_OFF, cur_line), ver = mp.new_vreg(false);
-            mp.emit({.op = MachOp::LoadU32, .dst = ver, .lhs = otp, .imm32 = rt::kTpVersionOff, .py_line = cur_line});
-            mp.br_cmp_imm(CondCode::Ne, ver, int32_t(exp_ver), fallback_i, cur_line);
-            if (!is_slot) {
-#if !defined(Py_GIL_DISABLED)
-                uint16_t md = mp.ld_i64(py_o, abi::MANAGED_DICT_OFF, cur_line);
-                mp.emit({.op = MachOp::BranchNonZero, .lhs = md, .target_label = fallback_i, .py_line = cur_line});
-                uint16_t bsz = tp ? mp.imm_i64(tp->tp_basicsize, cur_line) : mp.ld_i64(otp, abi::PYTYPE_BASICSIZE_OFF, cur_line);
-                uint16_t vb = mp.new_vreg(false);
-                mp.emit({.op = MachOp::LoadU8, .dst = vb, .lhs = mp.bin_i64(MachOp::AddI64, py_o, bsz, cur_line), .imm32 = abi::PYDICTV_VALID_OFF, .py_line = cur_line});
-                mp.emit({.op = MachOp::BranchZero, .lhs = vb, .target_label = fallback_i, .py_line = cur_line});
-#else
-                mp.jmp(fallback_i, cur_line);
-#endif
-            }
+            emit_attr_store_guard(py_o, tp, exp_ver, is_slot, fallback_i);
             uint16_t cur_v = mp.ld_i64(py_o, off, cur_line);
             mp.emit({.op = MachOp::BranchZero, .lhs = cur_v, .target_label = fallback_i, .py_line = cur_line});
             uint16_t boxed_i = box_val(val);
-            emit_inline_incref(boxed_i);
+            if (!(val.kind == BKind::Scalar && val.vt == ValType::Bool)) {
+                emit_inline_incref(boxed_i);
+            }
             mp.st_i64(py_o, off, boxed_i, cur_line);
             emit_inline_decref(cur_v);
             ++unit.fast_ops;
@@ -1474,8 +1423,9 @@ struct MixedSsaCompiler {
             mp.mark(fallback_i, cur_line);
             AttrPicSite* pic_i = alloc_attr_pic(attr_name, tp);
             uint16_t pic_iv = mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(pic_i), "attr_pic_st"), cur_line);
-            uint16_t bv_fb = box_val(val);
-            uint16_t ok_fb = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_pic_setattr), "v16_rt_pic_setattr", {py_o, pic_iv, bv_fb}, cur_line, true);
+            uint16_t ok_fb = emit_c_call(
+                mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_pic_setattr),
+                "v16_rt_pic_setattr", {py_o, pic_iv, box_val(val)}, cur_line, true);
             mp.emit({.op = MachOp::BranchZero, .lhs = ok_fb, .target_label = lbl_callee_exc, .py_line = cur_line});
             mp.mark(done_i, cur_line);
             return;
@@ -1498,36 +1448,6 @@ struct MixedSsaCompiler {
             return;
         }
         uint16_t bv = box_val(val);
-        if (exp_ver != 0 && lay.found && lay.can_store) {
-            uint16_t slow_po = mp.new_label(), done_po = mp.new_label();
-            uint16_t otp = mp.ld_i64(py_o, abi::PYOBJECT_TYPE_OFF, cur_line), ver = mp.new_vreg(false);
-            mp.emit({.op = MachOp::LoadU32, .dst = ver, .lhs = otp, .imm32 = rt::kTpVersionOff, .py_line = cur_line});
-            mp.br_cmp_imm(CondCode::Ne, ver, int32_t(exp_ver), slow_po, cur_line);
-            if (!lay.is_slot) {
-#if !defined(Py_GIL_DISABLED)
-                uint16_t md = mp.ld_i64(py_o, abi::MANAGED_DICT_OFF, cur_line);
-                mp.emit({.op = MachOp::BranchNonZero, .lhs = md, .target_label = slow_po, .py_line = cur_line});
-                uint16_t vb = mp.new_vreg(false);
-                mp.emit({.op = MachOp::LoadU8, .dst = vb, .lhs = py_o, .imm32 = int32_t(tp ? (tp->tp_basicsize + abi::PYDICTV_VALID_OFF) : (abi::PYOBJECT_SIZE + abi::PYDICTV_VALID_OFF)), .py_line = cur_line});
-                mp.emit({.op = MachOp::BranchZero, .lhs = vb, .target_label = slow_po, .py_line = cur_line});
-#else
-                mp.jmp(slow_po, cur_line);
-#endif
-            }
-            uint16_t old_v = mp.ld_i64(py_o, lay.offset, cur_line);
-            mp.emit({.op = MachOp::BranchZero, .lhs = old_v, .target_label = slow_po, .py_line = cur_line});
-            emit_inline_incref(bv);
-            mp.st_i64(py_o, lay.offset, bv, cur_line);
-            emit_inline_decref(old_v);
-            mp.jmp(done_po, cur_line);
-
-            mp.mark(slow_po, cur_line);
-            uint16_t ok_s = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_pic_setattr),
-                                        "v16_rt_pic_setattr", {py_o, pic_sv, bv}, cur_line, true);
-            mp.emit({.op = MachOp::BranchZero, .lhs = ok_s, .target_label = lbl_callee_exc, .py_line = cur_line});
-            mp.mark(done_po, cur_line);
-            return;
-        }
         uint16_t ok = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_pic_setattr),
                                   "v16_rt_pic_setattr", {py_o, pic_sv, bv}, cur_line);
         mp.emit({.op = MachOp::BranchZero, .lhs = ok, .target_label = lbl_callee_exc, .py_line = cur_line});
@@ -2246,7 +2166,7 @@ struct MixedSsaCompiler {
                             Checkpoint ck = save_ckpt();
                             bool prev_retry_sroa = retry_without_sroa;
                             const int sid = int(sroa_objs.size());
-                            if (sroa_objs.push_back(VirtualObjState{tp, sch, {}, {}, false, kInvalidVReg})) {
+                            if (sroa_objs.push_back(VirtualObjState{tp, sch, {}, {}, false})) {
                                 BVal vself; vself.kind = BKind::VirtStruct; vself.sroa_id = sid; vself.exact_tp = tp;
                                 ArenaVec<BVal> iargs(arena);
                                 bool iargs_ok = iargs.reserve(full_args.size() + 1) && iargs.push_back(vself);
@@ -2528,7 +2448,6 @@ bool MixedSsaCompiler::compile_frame(
     BytecodeCfg local_cfg(arena);
     if (!precomputed_cfg) local_cfg = analyze_bytecode_cfg(arena, co);
     const BytecodeCfg& cfg = precomputed_cfg ? *precomputed_cfg : local_cfg;
-    const ArenaVec<uint8_t> flt_acc = prescan_float_accumulators(arena, co);
     if (arena.oom()) return false;
 
     uint64_t any_join_live = 0;
@@ -2548,7 +2467,7 @@ bool MixedSsaCompiler::compile_frame(
             if (v.kind == BKind::Scalar) (void)attr_sc_map.insert(k, v.vt);
         });
         const ArenaVec<LocalHome> inferred_h = infer_all_local_homes(
-            arena, fn, co, flt_acc, root_homes, &attr_sc_map, &hoisted_self_attrs);
+            arena, fn, co, root_homes, &attr_sc_map, &hoisted_self_attrs);
         if (arena.oom() || inferred_h.size() < size_t(nlocals)) return false;
         for (int k = int(root_homes.size()); k < nlocals; ++k) {
             if (!((any_join_live >> k) & 1ULL)) continue;
@@ -2605,7 +2524,8 @@ bool MixedSsaCompiler::compile_frame(
                     promoted_self_map.for_each([&](const std::string_view& key, const size_t& idx) {
                         (void)attr_sc_map.insert(key, promoted_self_fields[idx].vt);
                     });
-                    inf_cached = infer_all_local_homes(arena, fn, co, flt_acc, arg_h.span(), &attr_sc_map, nullptr);
+                    inf_cached = infer_all_local_homes(
+                        arena, fn, co, arg_h.span(), &attr_sc_map, nullptr);
                     inf_computed = true;
                     if (arena.oom()) return false;
                 }
@@ -3317,19 +3237,13 @@ bool MixedSsaCompiler::compile_frame(
                 if (cont.kind == BKind::PyObj && sub.kind == BKind::Scalar && sub.vt == ValType::Int64 &&
                     val.kind == BKind::Scalar && rt::get_array_type() && rt::get_array_double_descr() &&
                     cont.exact_tp == rt::get_array_type() && cont.elem_vt == ValType::Float64) {
-                    uint16_t slow_a = mp.new_label(), done_a = mp.new_label(), nn_a = mp.new_label();
+                    uint16_t slow_a = mp.new_label(), done_a = mp.new_label();
                     uint16_t fv = to_f64(val);
                     mp.br_cmp(CondCode::Ne, mp.ld_i64(cont.vreg, abi::PYOBJECT_TYPE_OFF, cur_line),
                               mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(rt::get_array_type()), "array_type"), cur_line), slow_a, cur_line);
                     mp.br_cmp(CondCode::Ne, mp.ld_i64(cont.vreg, abi::PYARRAY_DESCR_OFF, cur_line),
                               mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(rt::get_array_double_descr()), "array_d_descr"), cur_line), slow_a, cur_line);
-                    uint16_t sz = mp.ld_i64(cont.vreg, abi::PYVAR_SIZE_OFF, cur_line), idx = mp.new_vreg(false);
-                    mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = sub.vreg, .py_line = cur_line});
-                    mp.br_cmp_imm(CondCode::Ge, idx, 0, nn_a, cur_line);
-                    mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = mp.bin_i64(MachOp::AddI64, idx, sz, cur_line), .py_line = cur_line});
-                    mp.mark(nn_a, cur_line);
-                    mp.br_cmp_imm(CondCode::Lt, idx, 0, slow_a, cur_line);
-                    mp.br_cmp(CondCode::Ge, idx, sz, slow_a, cur_line);
+                    uint16_t idx = emit_checked_seq_index(cont.vreg, sub.vreg, slow_a);
                     uint16_t base = mp.ld_i64(cont.vreg, abi::PYARRAY_ITEM_OFF, cur_line);
                     uint16_t ptr = mp.bin_i64(MachOp::AddI64, base, mp.bin_i64(MachOp::ShlI64, idx, mp.imm_i64(3, cur_line), cur_line), cur_line);
                     mp.emit({.op = MachOp::StoreF64, .lhs = ptr, .rhs = fv, .imm32 = 0, .py_line = cur_line});
@@ -3366,45 +3280,10 @@ bool MixedSsaCompiler::compile_frame(
                 }
                 if (cont.kind == BKind::PyObj && (cont.exact_tp == &PyList_Type || raw_op == STORE_SUBSCR_LIST_INT) &&
                     sub.kind == BKind::Scalar && (sub.vt == ValType::Int64 || sub.vt == ValType::Bool)) {
-                    if (val.kind == BKind::PyObj || (val.kind == BKind::Scalar && (val.vt == ValType::Int64 || val.vt == ValType::Bool))) {
-                        uint16_t fb_ls = mp.new_label(), done_ls = mp.new_label(), nn_ls = mp.new_label();
-                        mp.br_cmp(CondCode::Ne, mp.ld_i64(cont.vreg, abi::PYOBJECT_TYPE_OFF, cur_line),
-                                  mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(&PyList_Type), "PyList_Type"), cur_line), fb_ls, cur_line);
-                        uint16_t sz = mp.ld_i64(cont.vreg, abi::PYVAR_SIZE_OFF, cur_line), idx = mp.new_vreg(false);
-                        mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = sub.vreg, .py_line = cur_line});
-                        mp.br_cmp_imm(CondCode::Ge, idx, 0, nn_ls, cur_line);
-                        mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = mp.bin_i64(MachOp::AddI64, idx, sz, cur_line), .py_line = cur_line});
-                        mp.mark(nn_ls, cur_line);
-                        mp.br_cmp_imm(CondCode::Lt, idx, 0, fb_ls, cur_line);
-                        mp.br_cmp(CondCode::Ge, idx, sz, fb_ls, cur_line);
-                        uint16_t items = mp.ld_i64(cont.vreg, abi::PYLIST_ITEM_OFF, cur_line);
-                        uint16_t sptr = mp.bin_i64(MachOp::AddI64, items, mp.bin_i64(MachOp::ShlI64, idx, mp.imm_i64(3, cur_line), cur_line), cur_line);
-                        uint16_t old_it = mp.ld_i64(sptr, 0, cur_line);
-                        uint16_t new_it = box_val(val);
-                        emit_inline_incref(new_it);
-                        mp.st_i64(sptr, 0, new_it, cur_line);
-                        emit_inline_decref(old_it);
-                        emit_ssa_rec(SsaOp::StoreArrayI32, ValType::Unknown);
-                        ++unit.fast_ops;
-                        mp.jmp(done_ls, cur_line);
-                        mp.mark(fb_ls, cur_line);
-                        uint16_t ok_fb = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_store_subscr),
-                                                     "v16_rt_store_subscr", {cont.vreg, box_val(sub), box_val(val)}, cur_line, true);
-                        mp.emit({.op = MachOp::BranchZero, .lhs = ok_fb, .target_label = lbl_callee_exc, .py_line = cur_line});
-                        mp.mark(done_ls, cur_line);
-                        break;
-                    }
                     if (val.kind == BKind::Scalar && val.vt == ValType::Float64) {
                         uint16_t slow_s = mp.new_label(), fallback_s = mp.new_label(), s_done = mp.new_label();
                         mp.br_cmp(CondCode::Ne, mp.ld_i64(cont.vreg, abi::PYOBJECT_TYPE_OFF, cur_line), mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(&PyList_Type), "PyList_Type"), cur_line), fallback_s, cur_line);
-                        uint16_t sz = mp.ld_i64(cont.vreg, abi::PYVAR_SIZE_OFF, cur_line), idx = mp.new_vreg(false);
-                        mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = sub.vreg, .py_line = cur_line});
-                        uint16_t nn = mp.new_label();
-                        mp.br_cmp_imm(CondCode::Ge, idx, 0, nn, cur_line);
-                        mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = mp.bin_i64(MachOp::AddI64, idx, sz, cur_line), .py_line = cur_line});
-                        mp.mark(nn, cur_line);
-                        mp.br_cmp_imm(CondCode::Lt, idx, 0, fallback_s, cur_line);
-                        mp.br_cmp(CondCode::Ge, idx, sz, fallback_s, cur_line);
+                        uint16_t idx = emit_checked_seq_index(cont.vreg, sub.vreg, fallback_s);
                         uint16_t items = mp.ld_i64(cont.vreg, abi::PYLIST_ITEM_OFF, cur_line);
                         uint16_t cur_it = mp.ld_i64(mp.bin_i64(MachOp::AddI64, items, mp.bin_i64(MachOp::ShlI64, idx, mp.imm_i64(3, cur_line), cur_line), cur_line), 0, cur_line);
                         mp.br_cmp(CondCode::Ne, mp.ld_i64(cur_it, abi::PYOBJECT_TYPE_OFF, cur_line), mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(&PyFloat_Type), "PyFloat_Type"), cur_line), slow_s, cur_line);
@@ -3427,29 +3306,25 @@ bool MixedSsaCompiler::compile_frame(
                         mp.mark(s_done, cur_line);
                         break;
                     }
-                    // Fast inline Bool / PyObj list element overwrite (`self._free_rows[r] = v`, `self._piles[pile] = disk`, `balls[i] = b`)!
-                    uint16_t nv_o = box_val(val);
                     uint16_t fallback_o = mp.new_label(), o_done = mp.new_label();
                     mp.br_cmp(CondCode::Ne, mp.ld_i64(cont.vreg, abi::PYOBJECT_TYPE_OFF, cur_line), mp.ld_cp(mp.add_const_u64(reinterpret_cast<uint64_t>(&PyList_Type), "PyList_Type"), cur_line), fallback_o, cur_line);
-                    uint16_t sz = mp.ld_i64(cont.vreg, abi::PYVAR_SIZE_OFF, cur_line), idx = mp.new_vreg(false);
-                    mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = sub.vreg, .py_line = cur_line});
-                    uint16_t nn = mp.new_label();
-                    mp.br_cmp_imm(CondCode::Ge, idx, 0, nn, cur_line);
-                    mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = mp.bin_i64(MachOp::AddI64, idx, sz, cur_line), .py_line = cur_line});
-                    mp.mark(nn, cur_line);
-                    mp.br_cmp_imm(CondCode::Lt, idx, 0, fallback_o, cur_line);
-                    mp.br_cmp(CondCode::Ge, idx, sz, fallback_o, cur_line);
+                    uint16_t idx = emit_checked_seq_index(cont.vreg, sub.vreg, fallback_o);
                     uint16_t items = mp.ld_i64(cont.vreg, abi::PYLIST_ITEM_OFF, cur_line);
                     uint16_t slot_p = mp.bin_i64(MachOp::AddI64, items, mp.bin_i64(MachOp::ShlI64, idx, mp.imm_i64(3, cur_line), cur_line), cur_line);
                     uint16_t old_o = mp.ld_i64(slot_p, 0, cur_line);
+                    uint16_t nv_o = box_val(val);
                     if (!(val.kind == BKind::Scalar && val.vt == ValType::Bool)) emit_inline_incref(nv_o);
                     mp.st_i64(slot_p, 0, nv_o, cur_line);
                     emit_inline_decref(old_o);
+                    emit_ssa_rec(SsaOp::StoreArrayI32, ValType::Unknown);
                     ++unit.fast_ops;
                     mp.jmp(o_done, cur_line);
 
                     mp.mark(fallback_o, cur_line);
-                    uint16_t ok_fb = emit_c_call(mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_store_subscr), "v16_rt_store_subscr", {cont.vreg, box_val(sub), nv_o}, cur_line, true);
+                    uint16_t ok_fb = emit_c_call(
+                        mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_store_subscr),
+                        "v16_rt_store_subscr", {cont.vreg, box_val(sub), box_val(val)},
+                        cur_line, true);
                     mp.emit({.op = MachOp::BranchZero, .lhs = ok_fb, .target_label = lbl_callee_exc, .py_line = cur_line});
                     mp.mark(o_done, cur_line);
                     break;
@@ -4381,7 +4256,6 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         CompileArena attempt_arena(attempt_scope);
 
         MixedSsaCompiler comp(attempt_arena, func_obj, code_obj, *unit, box_joins, en_sroa, inspect_mode);
-        comp.target_arch = target_arch;
         comp.cur_line = uint32_t(code_obj->co_firstlineno);
         comp.forced_se_hdrs = &forced_se_hdrs;
         comp.forced_se_hdr_n = &forced_se_hdr_n;
@@ -4443,7 +4317,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         } else {
             comp.mp.num_params = 4;
             comp.v_args = comp.mp.new_vreg(false);
-            comp.v_nargs = comp.mp.new_vreg(false);
+            (void)comp.mp.new_vreg(false); // nargs
             comp.v_ctx = comp.mp.new_vreg(false);
             comp.v_bail = comp.mp.new_vreg(false);
         }
@@ -4607,18 +4481,8 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                     comp.emit_ssa_rec(SsaOp::ParamFloat64, ValType::Float64);
                 } else if (param_allow_spec && sa && PyList_CheckExact(sa)) {
                     guard_tp(&PyList_Type, "PyList_Type");
-                    ValType evt = ValType::Unknown;
-                    if (!mut_params[size_t(i)] && Py_SIZE(sa) > 0) {
-                        bool af = true, ai = true;
-                        Py_ssize_t lim = std::min<Py_ssize_t>(Py_SIZE(sa), 8);
-                        for (Py_ssize_t k = 0; k < lim; ++k) {
-                            PyObject* el = PyList_GET_ITEM(sa, k);
-                            af &= PyFloat_CheckExact(el);
-                            ai &= (PyLong_CheckExact(el) && !PyBool_Check(el));
-                        }
-                        if (af) evt = ValType::Float64;
-                        else if (ai) evt = ValType::Int64;
-                    }
+                    ValType evt = mut_params[size_t(i)] ? ValType::Unknown
+                                                        : sample_list_elem_vt(sa);
                     init_args[size_t(i)] = BVal::make_obj(raw_a, nullptr, &PyList_Type, evt);
                     comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
                 } else if (param_allow_spec && sa && rt::get_array_type() && Py_TYPE(sa) == rt::get_array_type()) {
@@ -4645,20 +4509,9 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                             comp.keep_py_ref(reinterpret_cast<PyObject*>(&PyList_Type));
                             comp.mp.br_cmp(CondCode::Ne, comp.mp.ld_i64(tev, abi::PYOBJECT_TYPE_OFF, comp.cur_line),
                                            comp.mp.ld_cp(comp.mp.add_const_u64(reinterpret_cast<uint64_t>(&PyList_Type), "PyList_Type"), comp.cur_line), lbl_entry_bail, comp.cur_line);
-                            ValType levt = ValType::Unknown;
-                            if (Py_SIZE(tel) > 0) {
-                                bool af = true, ai = true;
-                                Py_ssize_t lim = std::min<Py_ssize_t>(Py_SIZE(tel), 8);
-                                for (Py_ssize_t q = 0; q < lim; ++q) {
-                                    PyObject* le = PyList_GET_ITEM(tel, q);
-                                    af &= PyFloat_CheckExact(le);
-                                    ai &= (PyLong_CheckExact(le) && !PyBool_Check(le));
-                                }
-                                if (af) levt = ValType::Float64;
-                                else if (ai) levt = ValType::Int64;
-                            }
                             vt.agg_v[size_t(ti)] = tev; vt.agg_vt[size_t(ti)] = ValType::PyObj;
-                            vt.agg_tp[size_t(ti)] = &PyList_Type; vt.agg_evt[size_t(ti)] = levt;
+                            vt.agg_tp[size_t(ti)] = &PyList_Type;
+                            vt.agg_evt[size_t(ti)] = sample_list_elem_vt(tel);
                         } else {
                             vt.agg_v[size_t(ti)] = tev; vt.agg_vt[size_t(ti)] = ValType::PyObj;
                         }
@@ -4957,15 +4810,10 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                     "v16_rt_raise_overflow", {}, comp.cur_line, true);
         comp.mp.jmp(comp.lbl_callee_exc, comp.cur_line);
 
-        comp.mp.mark(lbl_entry_bail, comp.cur_line);
-        int64_t eb_code = (int64_t(code_obj->co_firstlineno) << 8) | int64_t(BailoutReason::TypeGuardMismatch);
-        comp.mp.st_i64(comp.v_bail, 0, comp.mp.imm_i64(eb_code, comp.cur_line), comp.cur_line);
-        comp.mp.emit({.op = MachOp::RetI64, .lhs = comp.mp.imm_i64(0, comp.cur_line), .py_line = comp.cur_line});
-
-        comp.mp.mark(lbl_entry_ovf, comp.cur_line);
-        int64_t eo_code = (int64_t(code_obj->co_firstlineno) << 8) | int64_t(BailoutReason::Int64Overflow);
-        comp.mp.st_i64(comp.v_bail, 0, comp.mp.imm_i64(eo_code, comp.cur_line), comp.cur_line);
-        comp.mp.emit({.op = MachOp::RetI64, .lhs = comp.mp.imm_i64(0, comp.cur_line), .py_line = comp.cur_line});
+        const int64_t eb_code =
+            (int64_t(code_obj->co_firstlineno) << 8) | int64_t(BailoutReason::TypeGuardMismatch);
+        emit_bail_epilogue(lbl_entry_bail, BailoutReason::TypeGuardMismatch, false);
+        emit_bail_epilogue(lbl_entry_ovf, BailoutReason::Int64Overflow, false);
 
         emit_bail_epilogue(comp.lbl_bail_type, BailoutReason::TypeGuardMismatch, need_py_frame);
         emit_bail_epilogue(comp.lbl_bail_ovf, BailoutReason::Int64Overflow, need_py_frame);
