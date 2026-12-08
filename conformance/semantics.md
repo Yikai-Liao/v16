@@ -17,7 +17,7 @@ V16 embeds into stock CPython 3.15+ without altering `PyObject` layouts, interpr
 - **Warmup via PEP 523.** While a function warms up (`warmup` invocations), CPython executes its normal frame evaluator so PEP 659 adaptive inline caches populate.
 - **Steady state via `PyFunction_SetVectorcall`.** Once a function compiles and passes profitability checks (`is_profitable_native_unit`), V16 binds its vectorcall slot directly to the compiled `JitNativeEntryFn` entry point, avoiding `_PyInterpreterFrame` allocation on steady-state calls.
 - **Precompiled C-extension wheel compatibility.** Native code invokes `METH_NOARGS`, `METH_O`, `METH_FASTCALL`, and general `PyObject_Vectorcall` targets (including `numpy`, `orjson`, `xxhash`, `zstandard`, `pyyaml`, `sqlite3`, and `cwheel_probe`) using CPython's official calling conventions and `PY_VECTORCALL_ARGUMENTS_OFFSET` staging (`MachProgram::alloc_vectorcall_staging`). C-to-JIT reentrancy (a C extension calling back into a JIT-compiled Python callable) preserves stack, frame, and exception invariants.
-- **PEP 3118 buffer protocol.** Vectorized buffer loops (`dot_f64`, `sum_f64`, `scale_bias_f64`, `hwy_splice`) acquire and release `Py_buffer` views strictly around the native kernel, verifying contiguity, item format, and element count before reading or writing raw memory.
+- **PEP 3118 buffer protocol.** Vectorized buffer loops (`dot_f64`, `sum_f64`, `scale_bias_f64`) acquire and release `Py_buffer` views strictly around the native kernel, verifying contiguity, item format, and element count before reading or writing raw memory.
 
 ## Reference-count invariance
 

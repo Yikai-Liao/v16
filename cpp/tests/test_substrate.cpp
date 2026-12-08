@@ -4,8 +4,6 @@
 #include "substrate/diag_ledger.hpp"
 #include "substrate/executable_pool.hpp"
 #include "substrate/external_span_view.hpp"
-#include "substrate/hwy_splice.hpp"
-#include "substrate/hwy_stencils_gen.hpp"
 #include "substrate/mach_ir.hpp"
 #include "substrate/simd_witness.hpp"
 #include "substrate/tile_kernels.hpp"
@@ -654,17 +652,6 @@ void test_compile_arena_contracts() {
 }
 
 void test_deterministic_oom_sweep() {
-    const VecStep soft_clip[] = {
-        {VecOp::BcastF64, 0, 0, 0}, {VecOp::LoadF64, 1, 0, 0}, {VecOp::BcastF64, 2, 0, 0},
-        {VecOp::FmaF64, 0, 1, 2},   {VecOp::BcastF64, 1, 0, 0}, {VecOp::MaxF64, 0, 0, 1},
-        {VecOp::BcastF64, 1, 0, 0}, {VecOp::MinF64, 0, 0, 1},  {VecOp::StoreF64, 0, 0, 0},
-    };
-    const VecStep cov_red[] = {
-        {VecOp::LoadF64, 1, 0, 0}, {VecOp::BcastF64, 2, 0, 0}, {VecOp::SubF64, 1, 1, 2},
-        {VecOp::LoadF64, 2, 0, 0}, {VecOp::BcastF64, 3, 0, 0}, {VecOp::SubF64, 2, 2, 3},
-        {VecOp::FmaF64, 0, 1, 2},
-    };
-
     size_t oom_hits = 0;
     size_t ok_hits = 0;
     for (size_t budget = 0; budget <= 8192; budget += 64) {
@@ -691,18 +678,6 @@ void test_deterministic_oom_sweep() {
         }
     }
 
-    if (host_simd_witness().can_splice_f64()) {
-        for (size_t budget = 0; budget <= 2048; budget += 32) {
-            dct8::lexical_scope scope;
-            CompileArena arena(scope, budget);
-            CompiledArtifact a1 = splice_vec_loop(arena, soft_clip, host_arch());
-            if (!a1.ok()) V16_CHECK(a1.error != nullptr && a1.raw_buffer.empty());
-            dct8::lexical_scope scope2;
-            CompileArena arena2(scope2, budget);
-            CompiledArtifact a2 = splice_vec_reduce_f64(arena2, cov_red, host_arch());
-            if (!a2.ok()) V16_CHECK(a2.error != nullptr && a2.raw_buffer.empty());
-        }
-    }
     V16_CHECK(oom_hits > 0 && ok_hits > 0);
     std::printf("  [OK] Deterministic OOM sweep (0..8192B): oom_rejects=%zu ok=%zu\n",
                 oom_hits, ok_hits);
@@ -717,17 +692,6 @@ void test_production_zero_malloc() {
         ExecutableCode we = mat1(wart, "warm_slab");
         V16_CHECK(we.valid());
     }
-
-    const VecStep soft_clip[] = {
-        {VecOp::BcastF64, 0, 0, 0}, {VecOp::LoadF64, 1, 0, 0}, {VecOp::BcastF64, 2, 0, 0},
-        {VecOp::FmaF64, 0, 1, 2},   {VecOp::BcastF64, 1, 0, 0}, {VecOp::MaxF64, 0, 0, 1},
-        {VecOp::BcastF64, 1, 0, 0}, {VecOp::MinF64, 0, 0, 1},  {VecOp::StoreF64, 0, 0, 0},
-    };
-    const VecStep cov_red[] = {
-        {VecOp::LoadF64, 1, 0, 0}, {VecOp::BcastF64, 2, 0, 0}, {VecOp::SubF64, 1, 1, 2},
-        {VecOp::LoadF64, 2, 0, 0}, {VecOp::BcastF64, 3, 0, 0}, {VecOp::SubF64, 2, 2, 3},
-        {VecOp::FmaF64, 0, 1, 2},
-    };
 
 #if !defined(V16_TEST_HAS_ASAN)
     {
@@ -794,10 +758,6 @@ void test_production_zero_malloc() {
                 V16_CHECK(compile_mach_program(fib, arch, nullptr).ok());
                 V16_CHECK(compile_mach_program(v2, arch, nullptr).ok());
                 V16_CHECK(compile_mach_program(a12, arch, nullptr).ok());
-            }
-            if (host_simd_witness().can_splice_f64()) {
-                V16_CHECK(splice_vec_loop(arena, soft_clip, host_arch()).ok());
-                V16_CHECK(splice_vec_reduce_f64(arena, cov_red, host_arch()).ok());
             }
 
             // 4-entry bundle materialized into warm slab with 0 heap allocs!
@@ -3069,25 +3029,6 @@ void test_vec_structural_encodings_regalloc_and_subpages() {
             for (int k = 0; k < 12; ++k) exp += 7 + (k + 1) * 11;
             V16_CHECK(code.entry_as<int64_t (*)(int64_t)>(0)(7) == exp);
         }
-
-        if (host_simd_witness().can_splice_f64()) {
-            const VecStep sum_steps[] = {
-                {VecOp::LoadF64, 1, 0, 0},
-                {VecOp::AddF64, 0, 0, 1},
-            };
-            ExecutableCode h_negz =
-                mat1(splice_vec_reduce_f64(arena, sum_steps, host_arch()), "vec_neg_zero");
-            V16_CHECK(h_negz.valid());
-            const size_t n = host_simd_witness().step_f64() * 2u;
-            std::vector<double> neg_zeros(n, -0.0);
-            const uint64_t tape[1] = {reinterpret_cast<uintptr_t>(neg_zeros.data())};
-            const double res_neg =
-                h_negz.entry_as<VecReduceF64Fn>()(static_cast<intptr_t>(n * 8u), tape, -0.0);
-            V16_CHECK(std::bit_cast<uint64_t>(res_neg) == 0x8000000000000000ULL);
-            const double res_pos =
-                h_negz.entry_as<VecReduceF64Fn>()(static_cast<intptr_t>(n * 8u), tape, +0.0);
-            V16_CHECK(std::bit_cast<uint64_t>(res_pos) == 0x0000000000000000ULL);
-        }
     }
 
     // 5. 64 KiB Recyclable Code Sub-Pages test
@@ -3479,144 +3420,21 @@ int main() {
                   !dct8::lexical_arena::in_cage(a.data()));
     }
 
-    // Verify Highway Vector Copy-and-Patch Loop Synthesizer (ARM64 + X86_64 codegen & execution)
+    // Verify HostSimdWitness capability token & reduction kernel table
     {
-        dct8::lexical_scope scope;
-        CompileArena arena(scope);
-        const VecStep soft_clip[] = {
-            {VecOp::BcastF64, 0, 0, 0}, {VecOp::LoadF64, 1, 0, 0}, {VecOp::BcastF64, 2, 0, 0},
-            {VecOp::FmaF64, 0, 1, 2},   {VecOp::BcastF64, 1, 0, 0}, {VecOp::MaxF64, 0, 0, 1},
-            {VecOp::BcastF64, 1, 0, 0}, {VecOp::MinF64, 0, 0, 1},  {VecOp::StoreF64, 0, 0, 0},
-        };
         const auto& hw = host_simd_witness();
-        V16_CHECK(splice_vec_loop(arena, soft_clip, TargetArch::ARM64).ok());
-        const auto w_x64_avx2 = HostSimdWitness::for_testing(SimdTier::Avx2,
-                                                             TargetArch::X86_64,
-                                                             4,
-                                                             2,
-                                                             true,
-                                                             0,
-                                                             stencils::kTable_x86_64,
-                                                             nullptr,
-                                                             hw.primary_reduction_kernels);
-        V16_CHECK(splice_vec_loop(arena, soft_clip, w_x64_avx2).ok());
-
-        constexpr size_t kNumElems = 259;
-        double x[kNumElems];
-        double out[kNumElems] = {};
-        for (size_t i = 0; i < kNumElems; ++i) {
-            x[i] = (static_cast<double>(i) - 120.0) * 0.02;
-        }
-        auto bcast = [](double v) { return std::bit_cast<uint64_t>(v); };
-        const uint64_t tape_sc[6] = {bcast(0.15),
-                                     reinterpret_cast<uintptr_t>(x),
-                                     bcast(1.5),
-                                     bcast(-1.0),
-                                     bcast(1.0),
-                                     reinterpret_cast<uintptr_t>(out)};
-        const VecStep cov_red[] = {
-            {VecOp::LoadF64, 1, 0, 0}, {VecOp::BcastF64, 2, 0, 0}, {VecOp::SubF64, 1, 1, 2},
-            {VecOp::LoadF64, 2, 0, 0}, {VecOp::BcastF64, 3, 0, 0}, {VecOp::SubF64, 2, 2, 3},
-            {VecOp::FmaF64, 0, 1, 2},
-        };
-        if (hw.can_splice_f64()) {
-            ExecutableCode h_sc =
-                mat1(splice_vec_loop(arena, soft_clip, host_arch()), "vec_soft_clip");
-            V16_CHECK(h_sc.valid());
-            const size_t vec_n = kNumElems & ~(hw.step_f64() - 1);
-            h_sc.entry_as<VecLoopFn>()(static_cast<intptr_t>(vec_n * 8u), tape_sc);
-            for (size_t i = vec_n; i < kNumElems; ++i) {
-                out[i] = std::min(std::max(x[i] * 1.5 + 0.15, -1.0), 1.0);
-            }
-            for (size_t i = 0; i < kNumElems; ++i) {
-                V16_CHECK(
-                    std::abs(out[i] - std::min(std::max(x[i] * 1.5 + 0.15, -1.0), 1.0)) < 1e-12);
-            }
-
-            ExecutableCode h_red =
-                mat1(splice_vec_reduce_f64(arena, cov_red, host_arch()), "vec_cov_red");
-            V16_CHECK(h_red.valid());
-            const uint64_t tape_red[4] = {reinterpret_cast<uintptr_t>(x),
-                                          bcast(0.25),
-                                          reinterpret_cast<uintptr_t>(out),
-                                          bcast(-0.1)};
-            double acc =
-                h_red.entry_as<VecReduceF64Fn>()(static_cast<intptr_t>(vec_n * 8u), tape_red, 5.0);
-            for (size_t i = vec_n; i < kNumElems; ++i) {
-                acc += (x[i] - 0.25) * (out[i] - (-0.1));
-            }
-            double ref_acc = 5.0;
-            for (size_t i = 0; i < kNumElems; ++i) ref_acc += (x[i] - 0.25) * (out[i] - (-0.1));
-            V16_CHECK(std::abs(acc - ref_acc) < 1e-9);
-
-            for (uint8_t uf : {uint8_t{2}, uint8_t{4}, uint8_t{8}}) {
-                const auto w_u = HostSimdWitness::for_testing(hw.tier,
-                                                              host_arch(),
-                                                              2,
-                                                              uf,
-                                                              false,
-                                                              0,
-                                                              hw.primary_stencils,
-                                                              hw.large_buf_stencils,
-                                                              hw.primary_reduction_kernels);
-                ExecutableCode hu =
-                    mat1(splice_vec_reduce_f64(arena, cov_red, w_u), "vec_cov_unroll");
-                V16_CHECK(hu.valid());
-                const size_t vn = kNumElems & ~(w_u.step_f64() - 1);
-                double a_u =
-                    hu.entry_as<VecReduceF64Fn>()(static_cast<intptr_t>(vn * 8u), tape_red, 5.0);
-                for (size_t i = vn; i < kNumElems; ++i) {
-                    a_u += (x[i] - 0.25) * (out[i] - (-0.1));
-                }
-                V16_CHECK(std::abs(a_u - ref_acc) < 1e-9);
-            }
-        }
-
-        const auto w_scalar = HostSimdWitness::for_testing(SimdTier::Scalar,
-                                                           host_arch(),
-                                                           1,
-                                                           1,
-                                                           false,
-                                                           0,
-                                                           nullptr,
-                                                           nullptr,
-                                                           hw.primary_reduction_kernels);
-        V16_CHECK(!w_scalar.can_splice_f64() && !splice_vec_loop(arena, soft_clip, w_scalar).ok());
-
-        auto has_vzu = [](const CompiledArtifact& a) {
-            const auto& b = a.raw_buffer;
-            for (size_t i = 0; i + 3 <= b.size(); ++i) {
-                if (b[i] == 0xC5 && b[i + 1] == 0xF8 && b[i + 2] == 0x77) return true;
-            }
-            return false;
-        };
-        const auto w_x64_vzu = HostSimdWitness::for_testing(SimdTier::Avx2,
-                                                            TargetArch::X86_64,
-                                                            4,
-                                                            2,
-                                                            true,
-                                                            0,
-                                                            stencils::kTable_x86_64,
-                                                            nullptr,
-                                                            hw.primary_reduction_kernels);
-        const auto w_x64_novzu = HostSimdWitness::for_testing(SimdTier::Avx2,
-                                                              TargetArch::X86_64,
-                                                              4,
-                                                              1,
-                                                              false,
-                                                              0,
-                                                              stencils::kTable_x86_64,
-                                                              nullptr,
-                                                              hw.primary_reduction_kernels);
-        V16_CHECK(has_vzu(splice_vec_loop(arena, soft_clip, w_x64_vzu)));
-        V16_CHECK(!has_vzu(splice_vec_loop(arena, soft_clip, w_x64_novzu)));
-
-        std::printf(
-            "  [OK] HostSimdWitness (%s, lanes=%u, unroll=%u, step=%zu) + Copy-and-Patch passed!\n",
-            simd_tier_name(hw.tier).data(),
-            hw.lanes_f64,
-            hw.unroll_factor,
-            hw.step_f64());
+        V16_CHECK(hw.arch == host_arch());
+        V16_CHECK(hw.lanes_f64 >= 1 && hw.unroll_factor >= 1);
+        V16_CHECK(hw.step_f64() ==
+                  static_cast<size_t>(hw.lanes_f64) * static_cast<size_t>(hw.unroll_factor));
+        V16_CHECK(hw.primary_reduction_kernels != nullptr &&
+                  hw.large_reduction_kernels != nullptr);
+        V16_CHECK(hw.select_reduction_kernels().target_name != nullptr);
+        std::printf("  [OK] HostSimdWitness (%s, lanes=%u, unroll=%u, step=%zu) passed!\n",
+                    simd_tier_name(hw.tier).data(),
+                    hw.lanes_f64,
+                    hw.unroll_factor,
+                    hw.step_f64());
     }
 
     // Pure-substrate ExternalSpanView 64B / 8B-aligned slot POD contract (zero <Python.h>)

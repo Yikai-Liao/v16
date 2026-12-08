@@ -33,7 +33,7 @@ flowchart LR
 
 ## 2. Layer 1: `v16_substrate` v2 Boundaries
 
-`v16_substrate` strips all leaked CPython layout knowledge (`gather_pyfloat_f64`, `alloc_vectorcall_staging`) and mixed thin shims (`bedrock_hooks.hpp`), converging on four single-responsibility deep-module headers backed by separately compiled `.cpp` translation units (`reg_alloc.cpp`, `emit_arm64.cpp`, `emit_x86_64.cpp`, `executable_pool.cpp`, `tile_kernels.cpp`, `hwy_splice.cpp`, `parallel_exec.cpp`, `arch_traits.cpp`, `diag_ledger.cpp`).
+`v16_substrate` strips all leaked CPython layout knowledge (`gather_pyfloat_f64`, `alloc_vectorcall_staging`) and mixed thin shims (`bedrock_hooks.hpp`), converging on four single-responsibility deep-module headers backed by separately compiled `.cpp` translation units (`reg_alloc.cpp`, `emit_arm64.cpp`, `emit_x86_64.cpp`, `executable_pool.cpp`, `tile_kernels.cpp`, `parallel_exec.cpp`, `arch_traits.cpp`, `diag_ledger.cpp`).
 
 1. **`cpp/include/substrate/mach_ir.hpp` (backed by `reg_alloc.{hpp,cpp}`, `emit_arm64.cpp`, `emit_x86_64.cpp`):**
    - *Contract:* Hides ARM64/x86_64 machine encoding, Hot/Cold two-pass layout, parallel-move argument shuffling, and PC-relative constant pools; callers supply bank-typed virtual registers and valid `FrameSlot`s; `verify_mach_program` deterministically rejects malformed IR and emitters never emit `nop` instructions.
@@ -177,7 +177,6 @@ Each Python thread lazily creates a private `dct8_heap_t` backed by DCT8 1.0's u
 |---|---|---|---|
 | CPython 3.15/3.15t and SWAR offsets in `cpp/include/v16/abi_layout.hpp` | Installed CPython 3.15+ headers (`object.h`, `pycore_*.h`, `pystate.h`) | Emit immediate offsets in JIT codegen without pulling `Py_BUILD_CORE` into every TU | Compile-time `static_assert(offsetof(...))` in `abi_layout.hpp` (GIL and 3.15t) + runtime probes in `tests/test_wheel_compat.py` |
 | ISA instruction encoders in `emit_arm64.cpp` / `emit_x86_64.cpp` (and Phase-2a `emit_vec_arm64.cpp` / `emit_vec_x86_64.cpp`) | `cpp/include/substrate/mach_ir.hpp` + `arch_traits.hpp` | Distinct physical encodings for ARM64 and x86_64 | `-Werror=switch`, cross-ISA `v16.verify()` dry-run validation, zero-`nop` gate, and `test_substrate` differential fuzz oracle against live Highway `tile_kernels` |
-| `cpp/include/substrate/hwy_stencils_gen.hpp` (Wave-1 interim; retired in Phase 2a) | [`tools/extract_hwy_stencils.py`](../../tools/extract_hwy_stencils.py) + Google Highway | Wave-1 copy-and-patch vector splicing prior to Phase-2a table-driven in-`MachProgram` `Vec*` | Differential oracle in `test_substrate` against live Highway `tile_kernels` until retired in Phase 2a |
 | `dct8_thread_hot` field offsets | `<dct8/jit_abi.h>` (zero copy: `_v16` uses `offsetof(...)` directly) | — | Bidirectional `static_assert` in `dct8/cpp/src/jit_abi.cpp` and `v16/cpp/include/v16/abi_layout.hpp` |
 
 ## 9. PR-Scoped Three-Phase Delivery Plan
