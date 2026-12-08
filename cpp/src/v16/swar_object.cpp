@@ -5,7 +5,6 @@
 
 #include <atomic>
 #include <bit>
-#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -23,6 +22,12 @@ struct SwarLiveTracker {
     stria::flat_set<PyObject*> inline_objs;
 };
 
+static PyDictObject* ensure_materialized(
+    PyObject* self, const SwarShapeDescriptor* shape) noexcept;
+static int read_slot_owned(
+    PyObject* self, const SwarShapeDescriptor* shape, uint16_t slot_idx,
+    PyObject*& out_val) noexcept;
+
 namespace {
 
 constexpr uint32_t SWAR_MAX_SHAPE_ID = 65535u;
@@ -30,12 +35,35 @@ constexpr size_t SWAR_DEALLOC_INLINE_CAP = 256u;
 constexpr int64_t SWAR_SMALL_INT_MIN = -5;
 constexpr int64_t SWAR_SMALL_INT_MAX = 256;
 
-void* default_swar_alloc(size_t bytes) noexcept { return PyObject_Malloc(bytes); }
+inline abi::SwarHeader* swar_header(PyObject* self) noexcept {
+    return reinterpret_cast<abi::SwarHeader*>(reinterpret_cast<char*>(self) + abi::PYOBJECT_SIZE);
+}
 
-void default_swar_free(void* ptr, size_t) noexcept { PyObject_Free(ptr); }
+inline const abi::SwarHeader* swar_header_const(const PyObject* self) noexcept {
+    return reinterpret_cast<const abi::SwarHeader*>(
+        reinterpret_cast<const char*>(self) + abi::PYOBJECT_SIZE);
+}
 
-std::atomic<SwarRawAllocFn> g_raw_alloc{&default_swar_alloc};
-std::atomic<SwarRawFreeFn> g_raw_free{&default_swar_free};
+inline uint64_t swar_slot_tags(const PyObject* self) noexcept {
+    return *reinterpret_cast<const uint64_t*>(
+        reinterpret_cast<const char*>(self) + abi::PYOBJECT_SIZE +
+        static_cast<int32_t>(sizeof(abi::SwarHeader)));
+}
+
+inline void swar_set_slot_tags(PyObject* self, uint64_t tags) noexcept {
+    *reinterpret_cast<uint64_t*>(
+        reinterpret_cast<char*>(self) + abi::PYOBJECT_SIZE +
+        static_cast<int32_t>(sizeof(abi::SwarHeader))) = tags;
+}
+
+inline uint64_t* swar_raw_slots(PyObject* self) noexcept {
+    return reinterpret_cast<uint64_t*>(reinterpret_cast<char*>(self) + abi::PYOBJECT_SIZE + 16);
+}
+
+inline const uint64_t* swar_raw_slots_const(const PyObject* self) noexcept {
+    return reinterpret_cast<const uint64_t*>(
+        reinterpret_cast<const char*>(self) + abi::PYOBJECT_SIZE + 16);
+}
 
 // ----------------------------------------------------------------------------
 // 3.15t Zero-STW `PyObject::ob_mutex` Fast Lock / Unlock (ZERO StopTheWorld!)
@@ -612,7 +640,7 @@ PyObject* v16_swar_alloc(PyTypeObject* tp, Py_ssize_t nitems) {
     const size_t total_bytes =
         static_cast<size_t>(abi::SWAR_RAW_SLOTS_OFFSET) +
         static_cast<size_t>(shape->num_slots) * sizeof(uint64_t);
-    void* raw = swar_raw_alloc(total_bytes);
+    void* raw = PyObject_Malloc(total_bytes);
     if (!raw) return PyErr_NoMemory();
     std::memset(raw, 0, total_bytes);
     auto* self = reinterpret_cast<PyObject*>(static_cast<char*>(raw) + abi::PREHEADER_BYTES);
@@ -661,11 +689,7 @@ void v16_swar_free(void* self_raw) {
         const abi::SwarHeader* hdr = swar_header_const(self);
         if (hdr->dv_embedded == abi::SWAR_EMBEDDED_MAGIC && hdr->dv_valid == 0u &&
             (hdr->swar_flags & abi::SWAR_FLAG_DCT8_MANUAL) != 0u) {
-            const size_t total_bytes =
-                static_cast<size_t>(abi::SWAR_RAW_SLOTS_OFFSET) +
-                static_cast<size_t>(hdr->num_slots) * sizeof(uint64_t);
-            void* raw = reinterpret_cast<char*>(self) - abi::PREHEADER_BYTES;
-            swar_raw_free(raw, total_bytes);
+            PyObject_Free(reinterpret_cast<char*>(self) - abi::PREHEADER_BYTES);
             return;
         }
         if (shape->orig_free) {
@@ -986,19 +1010,6 @@ int32_t SwarShapeDescriptor::find_slot(PyObject* name) const noexcept {
     return -1;
 }
 
-void* swar_raw_alloc(size_t bytes) noexcept {
-    return g_raw_alloc.load(std::memory_order_acquire)(bytes);
-}
-
-void swar_raw_free(void* ptr, size_t bytes) noexcept {
-    g_raw_free.load(std::memory_order_acquire)(ptr, bytes);
-}
-
-void set_swar_raw_allocator(SwarRawAllocFn alloc_fn, SwarRawFreeFn free_fn) noexcept {
-    g_raw_alloc.store(alloc_fn ? alloc_fn : &default_swar_alloc, std::memory_order_release);
-    g_raw_free.store(free_fn ? free_fn : &default_swar_free, std::memory_order_release);
-}
-
 const SwarShapeDescriptor* lookup_shape(PyTypeObject* tp) noexcept {
     // 1-instruction fast reject for every non-SWAR type!
     if (!tp || tp->tp_free != &v16_swar_free) return nullptr;
@@ -1120,9 +1131,6 @@ bool register_type_with_slots(
     desc->pure_scalar_only.store(pure_scalar_hint, std::memory_order_relaxed);
     desc->orig_alloc = tp->tp_alloc;
     desc->orig_free = tp->tp_free;
-    desc->orig_dealloc = tp->tp_dealloc;
-    desc->orig_traverse = tp->tp_traverse;
-    desc->orig_clear = tp->tp_clear;
     desc->orig_getattro = tp->tp_getattro;
     desc->orig_setattro = tp->tp_setattro;
     desc->type_weakref = wr;
@@ -1182,7 +1190,8 @@ bool register_type(PyTypeObject* tp, bool pure_scalar_hint) noexcept {
 // ----------------------------------------------------------------------------
 // 3-Phase Lock-Separated Materialization (ALL 3 Locked v2 Micro-Fixes!)
 // ----------------------------------------------------------------------------
-PyDictObject* ensure_materialized(PyObject* self, const SwarShapeDescriptor* shape) noexcept {
+static PyDictObject* ensure_materialized(
+    PyObject* self, const SwarShapeDescriptor* shape) noexcept {
     if (!self || !shape) return nullptr;
 
     uint64_t snap_tags = 0ULL;
@@ -1329,7 +1338,7 @@ PyDictObject* ensure_materialized(PyObject* self, const SwarShapeDescriptor* sha
     }
 }
 
-int read_slot_owned(
+static int read_slot_owned(
     PyObject* self, const SwarShapeDescriptor* shape, uint16_t slot_idx,
     PyObject*& out_val) noexcept {
     out_val = nullptr;

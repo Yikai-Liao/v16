@@ -104,7 +104,6 @@ struct IcRecipe {
 
     PyTypeObject* guarded_tp = nullptr;
     uint32_t guarded_ver = 0;
-    uint32_t swar_shape_id = 0;
     int32_t byte_off = 0;
     int32_t valid_off = 0;
     uint16_t slot_idx = 0;
@@ -163,12 +162,6 @@ struct IcRecipe {
     MethPicSite& site, int entry_idx, PyTypeObject* tp,
     PyFunctionObject* known_fn = nullptr) noexcept;
 
-/** Clear stale fields and owned recipe on an `AttrPicEntry` (optionally negative-caching `tp_ver`). */
-void clear_attr_pic_entry(AttrPicSite& site, int entry_idx, uint32_t neg_ver = 0u) noexcept;
-
-/** Clear stale fields and owned recipe on a `MethPicEntry` (caller must retire `unit_hold` first!). */
-void clear_meth_pic_entry(MethPicSite& site, int entry_idx, uint32_t neg_ver = 0u) noexcept;
-
 /** Execute a `GetAttr` `IcRecipe` linearly; sets `out_hit=false` on guard miss (no exception). */
 [[nodiscard]] PyObject* exec_getattr_recipe(
     const IcRecipe& recipe, PyObject* obj, PyObject** fallback_slot, bool& out_hit) noexcept;
@@ -177,19 +170,8 @@ void clear_meth_pic_entry(MethPicSite& site, int entry_idx, uint32_t neg_ver = 0
 [[nodiscard]] int exec_setattr_recipe(
     const IcRecipe& recipe, PyObject* obj, PyObject* val) noexcept;
 
-/** Execute an unboxed `float64` `SetAttr` `IcRecipe` (returns `1` stored, `0` error, `-1` miss). */
-[[nodiscard]] int exec_setattr_f64_recipe(
-    const IcRecipe& recipe, PyObject* obj, double val) noexcept;
-
-/** Execute an unboxed `int64` `SetAttr` `IcRecipe` (returns `1` stored, `0` error, `-1` miss). */
-[[nodiscard]] int exec_setattr_i64_recipe(
-    const IcRecipe& recipe, PyObject* obj, int64_t val) noexcept;
-
 /** Check `GuardInlineAbsent` / `GuardSwarShape` shadow condition on a `CallMethod` recipe. */
 [[nodiscard]] bool eval_method_guards(
     const IcRecipe& recipe, PyObject* self, PyObject* meth_name) noexcept;
-
-/** Destroy an owned `IcRecipe*` stored on a PIC entry. */
-void destroy_recipe(IcRecipe* recipe) noexcept;
 
 } // namespace v16::ic
