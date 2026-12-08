@@ -27,7 +27,6 @@ inline constexpr uint8_t kPcFlagLoopHeader = 1u << 1;
 
 struct BytecodeCfg {
     uint64_t all_defs = 0;
-    uint64_t multi_defs = 0;
     bool has_loop = false;
     ArenaVec<uint64_t> live_in;
     ArenaVec<uint8_t> pc_flags;
@@ -113,7 +112,6 @@ inline BytecodeCfg analyze_bytecode_cfg(CompileArena& arena, PyCodeObject* co) n
         for (Py_ssize_t s : nd.succ) {
             if (s >= 0 && s < len && pred_cnt[size_t(s)] < 0xFFFFu) ++pred_cnt[size_t(s)];
         }
-        cfg.multi_defs |= (cfg.all_defs & nd.def_m);
         cfg.all_defs |= nd.def_m;
         if (pc >= 0 && pc < len) pc2idx[size_t(pc)] = int32_t(nodes.size());
         return nodes.push_back(nd);
@@ -149,7 +147,6 @@ inline BytecodeCfg analyze_bytecode_cfg(CompileArena& arena, PyCodeObject* co) n
 inline ArenaVec<LocalHome> infer_all_local_homes(
     CompileArena& arena,
     PyFunctionObject* fn, PyCodeObject* co,
-    const ArenaVec<uint8_t>& flt_acc,
     std::span<const LocalHome> param_homes,
     const ArenaHashMap<std::string_view, ValType>* attr_scalar_map = nullptr,
     const ArenaHashMap<std::string_view, BVal>* hoisted_self = nullptr) noexcept {
@@ -174,15 +171,11 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
     });
     if (arena.oom()) return out_h;
 
-    // Do not pre-promote `int`-initialized locals (`flt_acc`) to `Float64`: a 0-trip loop or untaken
-    // branch must preserve exact Python `int` type (e.g. `s = 0; for x in []: s += x` -> `int 0`).
-    (void)flt_acc;
-
     enum class TagKind : uint8_t {
         Int = 0, Flt, Bool, Obj,
         RangeFn, RangeSeq, ListFn, EnumFn, EnumFltSeq, EnumIntSeq, FltListSeq, IntListSeq,
-        SingleIntList, SingleFltList, SingleBoolList, SingleObjList,
-        LibmFn, AbsFn, MinMaxFn, LenFn, IntFn, BoolFn, IsInstFn, CtorFn, SelfRef, NullPad
+        SingleList, LibmFn, AbsFn, MinMaxFn, LenFn, IntFn, BoolFn, IsInstFn, CtorFn, SelfRef,
+        NullPad
     };
     struct Tag {
         TagKind k = TagKind::Obj;
@@ -213,11 +206,11 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
         if (t.k == TagKind::Int) nh.kind = HomeKind::Int64;
         else if (t.k == TagKind::Flt) nh.kind = HomeKind::Float64;
         else if (t.k == TagKind::Bool) nh.kind = HomeKind::Bool;
-        else if (t.k == TagKind::IntListSeq || t.k == TagKind::SingleIntList) {
+        else if (t.k == TagKind::IntListSeq) {
             nh.kind = HomeKind::PySlot;
             nh.exact_tp = &PyList_Type;
             nh.elem_vt = ValType::Int64;
-        } else if (t.k == TagKind::FltListSeq || t.k == TagKind::SingleFltList) {
+        } else if (t.k == TagKind::FltListSeq) {
             nh.kind = HomeKind::PySlot;
             nh.exact_tp = &PyList_Type;
             nh.elem_vt = ValType::Float64;
@@ -227,7 +220,7 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
             nh.elem_vt = ValType::Int64;
         } else {
             nh.kind = HomeKind::PySlot;
-            nh.exact_tp = (t.k == TagKind::SingleBoolList || t.k == TagKind::SingleObjList) ? &PyList_Type : t.exact_tp;
+            nh.exact_tp = t.exact_tp;
             nh.sample_inst = t.sample_inst;
             nh.elem_vt = t.evt;
         }
@@ -266,6 +259,7 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
             if (st.empty()) return {TagKind::Obj};
             Tag t = st.back(); st.pop_back(); return t;
         };
+        auto pop_n = [&](int n) { for (int i = 0; i < n; ++i) (void)pop_t(); };
         auto read_t = [&](int s) -> Tag {
             if (s < 0 || s >= nloc || force_ps[size_t(s)]) return {TagKind::Obj};
             return home_to_tag(out_h[size_t(s)], s, pass == 0);
@@ -404,58 +398,35 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
                     if (a & 1) push_t({TagKind::NullPad});
                     break;
                 }
-                case LOAD_SUPER_ATTR: {
-                    (void)pop_t(); (void)pop_t(); (void)pop_t();
+                case LOAD_SUPER_ATTR:
+                    pop_n(3);
                     push_t({TagKind::Obj});
                     if (a & 1) push_t({TagKind::NullPad});
                     break;
-                }
-                case STORE_ATTR:
-                    (void)pop_t(); (void)pop_t(); break;
-                case STORE_SUBSCR:
-                    (void)pop_t(); (void)pop_t(); (void)pop_t(); break;
-                case STORE_SLICE:
-                    (void)pop_t(); (void)pop_t(); (void)pop_t(); (void)pop_t(); break;
-                case BUILD_SLICE: {
-                    for (int i = 0; i < a; ++i) (void)pop_t();
-                    push_t({TagKind::Obj});
-                    break;
-                }
-                case BUILD_TUPLE: {
-                    for (int i = 0; i < a; ++i) (void)pop_t();
-                    Tag tt{TagKind::Obj}; tt.exact_tp = &PyTuple_Type;
-                    push_t(tt);
-                    break;
-                }
+                case STORE_ATTR: case MAP_ADD: pop_n(2); break;
+                case STORE_SUBSCR: pop_n(3); break;
+                case STORE_SLICE: pop_n(4); break;
+                case BUILD_SLICE: pop_n(a); push_t({TagKind::Obj}); break;
+                case BUILD_TUPLE:
+                    pop_n(a); push_t({TagKind::Obj, ValType::Unknown, &PyTuple_Type}); break;
                 case BUILD_LIST: {
                     Tag e0{TagKind::Obj};
                     for (int i = 0; i < a; ++i) e0 = pop_t();
-                    Tag lt{TagKind::Obj}; lt.exact_tp = &PyList_Type;
+                    Tag lt{a == 1 ? TagKind::SingleList : TagKind::Obj, ValType::Unknown,
+                           &PyList_Type};
                     if (a == 1) {
-                        if (e0.k == TagKind::Int) lt.k = TagKind::SingleIntList;
-                        else if (e0.k == TagKind::Flt) lt.k = TagKind::SingleFltList;
-                        else if (e0.k == TagKind::Bool) { lt.k = TagKind::SingleBoolList; lt.evt = ValType::Bool; }
-                        else lt.k = TagKind::SingleObjList;
+                        if (e0.k == TagKind::Int) lt.evt = ValType::Int64;
+                        else if (e0.k == TagKind::Flt) lt.evt = ValType::Float64;
+                        else if (e0.k == TagKind::Bool) lt.evt = ValType::Bool;
                     }
                     push_t(lt);
                     break;
                 }
-                case BUILD_SET: {
-                    for (int i = 0; i < a; ++i) (void)pop_t();
-                    Tag st_t{TagKind::Obj}; st_t.exact_tp = &PySet_Type;
-                    push_t(st_t);
-                    break;
-                }
-                case BUILD_MAP: {
-                    for (int i = 0; i < a * 2; ++i) (void)pop_t();
-                    Tag mt{TagKind::Obj}; mt.exact_tp = &PyDict_Type;
-                    push_t(mt);
-                    break;
-                }
-                case LIST_APPEND: case SET_ADD:
-                    (void)pop_t(); break;
-                case MAP_ADD:
-                    (void)pop_t(); (void)pop_t(); break;
+                case BUILD_SET:
+                    pop_n(a); push_t({TagKind::Obj, ValType::Unknown, &PySet_Type}); break;
+                case BUILD_MAP:
+                    pop_n(a * 2); push_t({TagKind::Obj, ValType::Unknown, &PyDict_Type}); break;
+                case LIST_APPEND: case SET_ADD: (void)pop_t(); break;
                 case CALL_INTRINSIC_1: {
                     Tag x = pop_t();
                     push_t(a == 5 ? x : Tag{TagKind::Obj});
@@ -499,10 +470,12 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
                     break;
                 }
                 case GET_ITER: {
-                    Tag sq = pop_t();
-                    Tag elem{TagKind::Obj};
-                    if (sq.k == TagKind::RangeSeq || sq.k == TagKind::IntListSeq || sq.k == TagKind::SingleIntList) elem.k = TagKind::Int;
-                    else if (sq.k == TagKind::FltListSeq || sq.k == TagKind::SingleFltList) elem.k = TagKind::Flt;
+                    Tag sq = pop_t(), elem{TagKind::Obj};
+                    const bool s1 = (sq.k == TagKind::SingleList);
+                    if (sq.k == TagKind::RangeSeq || sq.k == TagKind::IntListSeq ||
+                        (s1 && sq.evt == ValType::Int64)) elem.k = TagKind::Int;
+                    else if (sq.k == TagKind::FltListSeq || (s1 && sq.evt == ValType::Float64))
+                        elem.k = TagKind::Flt;
                     else if (sq.k == TagKind::EnumFltSeq || sq.k == TagKind::EnumIntSeq) elem = sq;
                     (void)loop_iter_tags.push_back(elem);
                     push_t(elem); push_t({TagKind::NullPad});
@@ -533,26 +506,19 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
                     int bop = (a >= 13 && a <= 25) ? (a - 13) : a;
                     const uint8_t rop = ins.raw_op;
                     if (a == 26) {
-                        if (lt.k == TagKind::FltListSeq || lt.k == TagKind::SingleFltList) {
+                        const bool s1 = (lt.k == TagKind::SingleList);
+                        if (lt.k == TagKind::FltListSeq || (s1 && lt.evt == ValType::Float64))
                             push_t({TagKind::Flt});
-                        } else if (lt.k == TagKind::IntListSeq || lt.k == TagKind::SingleIntList) {
+                        else if (lt.k == TagKind::IntListSeq || (s1 && lt.evt == ValType::Int64))
                             push_t({TagKind::Int});
-                        } else if (lt.evt == ValType::Bool) {
-                            push_t({TagKind::Bool});
-                        } else {
-                            push_t({TagKind::Obj});
-                        }
+                        else if (lt.evt == ValType::Bool) push_t({TagKind::Bool});
+                        else push_t({TagKind::Obj});
                     } else if (bop == 5 && (rt.k == TagKind::Int || rt.k == TagKind::Bool) &&
-                               (lt.k == TagKind::SingleIntList || lt.k == TagKind::SingleFltList || lt.k == TagKind::SingleBoolList || lt.k == TagKind::SingleObjList)) {
-                        if (lt.k == TagKind::SingleIntList)
-                            push_t({TagKind::IntListSeq, ValType::Int64, &PyList_Type});
-                        else if (lt.k == TagKind::SingleFltList)
-                            push_t({TagKind::FltListSeq, ValType::Float64, &PyList_Type});
-                        else {
-                            Tag lst_t{TagKind::Obj}; lst_t.exact_tp = &PyList_Type;
-                            if (lt.k == TagKind::SingleBoolList) lst_t.evt = ValType::Bool;
-                            push_t(lst_t);
-                        }
+                               lt.k == TagKind::SingleList) {
+                        const TagKind rk = (lt.evt == ValType::Int64) ? TagKind::IntListSeq
+                                         : (lt.evt == ValType::Float64) ? TagKind::FltListSeq
+                                                                        : TagKind::Obj;
+                        push_t({rk, lt.evt, &PyList_Type});
                     } else if (rop == BINARY_OP_ADD_FLOAT || rop == BINARY_OP_SUBTRACT_FLOAT || rop == BINARY_OP_MULTIPLY_FLOAT) {
                         push_t({TagKind::Flt});
                     } else if ((lt.k == TagKind::Int || lt.k == TagKind::Bool) && (rt.k == TagKind::Int || rt.k == TagKind::Bool)) {

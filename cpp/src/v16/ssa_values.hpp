@@ -142,7 +142,6 @@ struct VirtualObjState {
     std::array<BVal, kMaxSroaFields> fields{};
     std::array<bool, kMaxSroaFields> init{};
     bool escaped = false;
-    uint16_t mat_vreg = kInvalidVReg;
 };
 
 inline void* libm_fn_ptr(LibmId id) noexcept {
