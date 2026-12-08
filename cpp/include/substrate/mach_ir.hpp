@@ -27,6 +27,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "substrate/arch_traits.hpp"
@@ -53,10 +54,6 @@ enum class VecElem : uint8_t { I64 = 0, F64 = 1 };
 }
 
 [[nodiscard]] constexpr uint32_t vec_elem_bytes(VecElem) noexcept { return 8u; }
-
-[[nodiscard]] constexpr uint32_t vec_lanes(SimdMode m, VecElem e) noexcept {
-    return simd_vec_bytes(m) / vec_elem_bytes(e);
-}
 
 struct CompileOptions {
     SimdMode simd_mode = SimdMode::None;
@@ -106,10 +103,6 @@ constexpr auto build_mach_op_table() noexcept {
 inline constexpr auto K_MACH_OP_TABLE = mach_op_flags::build_mach_op_table();
 inline constexpr size_t K_MACH_OP_COUNT = K_MACH_OP_TABLE.size();
 static_assert(K_MACH_OP_COUNT <= 255u, "MachOp must fit in uint8_t");
-
-[[nodiscard]] constexpr const MachOpDesc& mach_op_desc(MachOp op) noexcept {
-    return K_MACH_OP_TABLE[static_cast<uint8_t>(op)];
-}
 
 [[nodiscard]] constexpr std::string_view mach_op_name(MachOp op) noexcept {
     const size_t idx = static_cast<size_t>(op);
@@ -170,10 +163,6 @@ static_assert(std::is_trivially_copyable_v<MachInst> && std::is_trivially_destru
     return (static_cast<VecElem>(ins.aux) == VecElem::F64) ? OpBank::Fpr64 : OpBank::Gpr64;
 }
 
-[[nodiscard]] constexpr OpBank mach_op_rhs_bank(const MachInst& ins) noexcept {
-    return K_MACH_OP_TABLE[static_cast<uint8_t>(ins.op)].rhs_bank;
-}
-
 struct ConstPoolEntry {
     uint64_t raw_bits = 0;
     const char* sym_label = "";
@@ -219,11 +208,6 @@ struct MachProgramData {
 
     explicit MachProgramData(CompileArena& arena) noexcept
         : vreg_banks(arena), const_pool(arena), call_arg_pool(arena), insts(arena) {}
-    MachProgramData(const MachProgramData&) = delete;
-    MachProgramData& operator=(const MachProgramData&) = delete;
-    MachProgramData(MachProgramData&&) noexcept = default;
-    MachProgramData& operator=(MachProgramData&&) noexcept = default;
-    ~MachProgramData() = default;
 };
 
 class MachProgram : public MachProgramData {
@@ -262,7 +246,6 @@ public:
         }
         return *this;
     }
-    ~MachProgram() = default;
 
     [[nodiscard]] CompileArena& arena() const noexcept { return *arena_; }
     [[nodiscard]] bool oom() const noexcept { return arena_->oom(); }
@@ -377,10 +360,6 @@ public:
         return id;
     }
 
-    uint16_t add_const_f64(double val, const char* label = "") noexcept {
-        return add_const_u64(std::bit_cast<uint64_t>(val), label);
-    }
-
     uint16_t push_call_args(std::span<const uint16_t> args) noexcept {
         if (args.size() > 0xFFFFu || call_arg_pool.size() > 0xFFFFu - args.size()) {
             arena_->mark_oom();
@@ -427,7 +406,7 @@ public:
         const uint16_t r = new_vreg(true);
         emit(MachInst{.op = MachOp::LoadConstF64,
                       .dst = r,
-                      .const_idx = add_const_f64(v, "f64"),
+                      .const_idx = add_const_u64(std::bit_cast<uint64_t>(v), "f64"),
                       .ssa_id = static_cast<uint16_t>(sid),
                       .py_line = line});
         return r;
@@ -476,10 +455,6 @@ public:
             }
         }
         std::abort();
-    }
-
-    void insert_before_label(uint16_t lbl, std::initializer_list<MachInst> seq) noexcept {
-        insert_before_label(lbl, std::span<const MachInst>(seq.begin(), seq.size()));
     }
 
     uint16_t ld_i64(uint16_t b, int32_t off, uint32_t line = 0, uint32_t sid = 0) noexcept {
