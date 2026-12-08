@@ -41,21 +41,17 @@ struct ParamHints {
     size_t count = 0;
 
     [[nodiscard]] size_t size() const noexcept { return count; }
-    [[nodiscard]] bool empty() const noexcept { return count == 0; }
     [[nodiscard]] ParamHint& operator[](size_t i) noexcept { return items[i]; }
     [[nodiscard]] const ParamHint& operator[](size_t i) const noexcept { return items[i]; }
-    [[nodiscard]] const ParamHint* begin() const noexcept { return items.data(); }
-    [[nodiscard]] const ParamHint* end() const noexcept { return items.data() + count; }
 };
 
 enum class SsaOp : uint8_t {
-    ParamInt64 = 0, ParamFloat64, ParamBool, ParamPyObj, ConstInt64,
-    Move, IntToFloat, FloatToInt,
-    AddI64, SubI64, MulI64, FloorDivI64, ModI64, BitAndI64, BitOrI64, BitXorI64, ShlI64, SarI64,
+    ParamInt64 = 0, ParamFloat64, ParamBool, ParamPyObj,
+    IntToFloat, FloatToInt,
+    AddI64, SubI64, MulI64, FloorDivI64, ModI64, BitAndI64, ShlI64, SarI64,
     AddF64, SubF64, MulF64, DivF64, SqrtF64, AbsF64,
     CmpI64, CmpF64,
-    LoadArrayF64, StoreArrayF64, LoadArrayI32, StoreArrayI32, StoreSlotFloatInplace,
-    Label, Jump, BranchFalse, BranchTrue, BranchCmpI64,
+    LoadArrayF64, StoreArrayF64, StoreArrayI32, StoreSlotFloatInplace,
     CallLibm1F64, CallLibm2F64, CallTileLoopF64, CallSelfUnboxed,
     CallCFunctionNoArgs, CallCFunctionO, CallVectorcall,
     BoxInt64, BoxFloat64, BoxBool, RetPyObj,
@@ -64,9 +60,7 @@ enum class SsaOp : uint8_t {
 struct alignas(16) FlatSsaInst {
     SsaOp op = SsaOp::ParamInt64;
     ValType type = ValType::Unknown;
-    v16::substrate::CondCode cond = v16::substrate::CondCode::Eq;
-    uint8_t aux_u8 = 0;
-    uint16_t dst = 0xFFFF, lhs = 0xFFFF, rhs = 0xFFFF, extra = 0xFFFF;
+    uint16_t dst = 0xFFFF, lhs = 0xFFFF, rhs = 0xFFFF;
     uint32_t py_line = 0;
 };
 static_assert(sizeof(FlatSsaInst) == 16, "FlatSsaInst must be 16 bytes");
@@ -189,15 +183,6 @@ struct InspectPayload {
     std::vector<v16::substrate::VRegAllocationInfo> reg_alloc;
     std::vector<v16::substrate::AsmLineRecord> disasm;
     std::vector<v16::substrate::MissedOptRecord> missed_opts;
-
-    void clear() noexcept {
-        ssa_insts.clear();
-        ssa_dump.clear();
-        const_pool.clear();
-        reg_alloc.clear();
-        disasm.clear();
-        missed_opts.clear();
-    }
 };
 
 struct CompiledPyUnit {
@@ -280,16 +265,14 @@ struct CompiledPyUnit {
         watched_dicts.clear();
         watched_dict_keys.clear();
         watched_funcs.clear();
-        if (inspect_data) inspect_data->clear();
+        if (inspect_data) *inspect_data = {};
     }
 
     void copy_inspect_const_pool(const v16::substrate::MachProgram& mp) {
         if (!inspect_data) return;
         inspect_data->const_pool.clear();
-        inspect_data->const_pool.reserve(mp.const_pool.size());
-        for (size_t i = 0; i < mp.const_pool.size(); ++i) {
-            const auto& c = mp.const_pool[i];
-            inspect_data->const_pool.push_back({c.raw_bits, c.sym_label ? std::string(c.sym_label) : std::string()});
+        for (const auto& c : mp.const_pool) {
+            inspect_data->const_pool.push_back({c.raw_bits, c.sym_label ? c.sym_label : ""});
         }
     }
 
