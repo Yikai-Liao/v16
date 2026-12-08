@@ -31,7 +31,6 @@
 namespace v16::detail {
 
 [[nodiscard]] uint32_t& tls_compile_depth() noexcept;
-[[nodiscard]] uint32_t& tls_watcher_depth() noexcept;
 
 struct PendingCompileWatch;
 [[nodiscard]] PendingCompileWatch*& tls_pending_compile_watch() noexcept;
@@ -41,13 +40,6 @@ struct CompileDepthGuard {
     ~CompileDepthGuard() noexcept { --tls_compile_depth(); }
     CompileDepthGuard(const CompileDepthGuard&) = delete;
     CompileDepthGuard& operator=(const CompileDepthGuard&) = delete;
-};
-
-struct WatcherCallbackGuard {
-    WatcherCallbackGuard() noexcept { ++tls_watcher_depth(); }
-    ~WatcherCallbackGuard() noexcept { --tls_watcher_depth(); }
-    WatcherCallbackGuard(const WatcherCallbackGuard&) = delete;
-    WatcherCallbackGuard& operator=(const WatcherCallbackGuard&) = delete;
 };
 
 /**
@@ -193,10 +185,6 @@ enum class WatchpointState : uint8_t {
     Invalidated = 2,
 };
 
-struct CodeExtraTag {
-    PyCodeObject* code = nullptr;
-};
-
 struct UnitSlot {
     std::shared_ptr<CompiledPyUnit> unit;
     bool attempted = false;
@@ -241,9 +229,7 @@ struct PolyTypeSet {
         return false;
     }
 
-    [[nodiscard]] bool is_monomorphic() const noexcept { return count == 1u && megamorphic == 0u; }
     [[nodiscard]] bool is_polymorphic() const noexcept { return count >= 2u || megamorphic != 0u; }
-    [[nodiscard]] bool is_megamorphic() const noexcept { return megamorphic != 0u; }
 };
 
 struct PolySiteEntry {
@@ -256,8 +242,7 @@ struct PolySiteEntry {
 struct PolySiteTable {
     PolySiteEntry sites[POLY_SITE_MAX_ENTRIES]{};
     uint8_t count = 0;
-    uint8_t overflowed = 0;
-    uint16_t pad_ = 0;
+    uint8_t pad_[3]{};
 
     bool record_site(uint32_t bc_pc, uint8_t op, PyTypeObject* tp) noexcept {
         if (!tp) return false;
@@ -273,20 +258,7 @@ struct PolySiteTable {
             s.observed = PolyTypeSet{};
             return s.observed.record(tp);
         }
-        overflowed = 1u;
         return false;
-    }
-
-    [[nodiscard]] const PolySiteEntry* find_site(uint32_t bc_pc) const noexcept {
-        for (uint8_t i = 0; i < count; ++i) {
-            if (sites[i].bc_pc == bc_pc) return &sites[i];
-        }
-        return nullptr;
-    }
-
-    void clear() noexcept {
-        count = 0u;
-        overflowed = 0u;
     }
 };
 
@@ -349,14 +321,6 @@ struct CodeProfile {
 class CompileLease {
 public:
     CompileLease() noexcept = default;
-    CompileLease(CodeProfile* prof, int slot_idx) noexcept
-        : prof_(prof), bit_(static_cast<uint8_t>(1u << slot_idx)) {
-        if (prof_) {
-            const uint8_t prev = prof_->compiling_mask.fetch_or(bit_, std::memory_order_acq_rel);
-            acquired_ = ((prev & bit_) == 0u);
-            if (!acquired_) prof_ = nullptr;
-        }
-    }
     ~CompileLease() noexcept { release(); }
 
     void acquire(CodeProfile* prof, int slot_idx) noexcept {
@@ -462,7 +426,6 @@ struct WatcherGraphImpl {
     std::atomic<int64_t> max_code_bytes_{-1};
     std::atomic<uint64_t> compiled_count_{0};
     std::atomic<uint64_t> type_epoch_{1};
-    std::atomic<uint64_t> global_invalidation_epoch_{1};
 
     int dict_wid_ = -1;
     int type_wid_ = -1;
@@ -499,14 +462,10 @@ struct WatcherGraphImpl {
 
     // Implemented in `watcher_graph.cpp`
     [[nodiscard]] bool slot_active_locked(bool explicit_jit) const noexcept;
-    [[nodiscard]] bool is_our_vectorcall_locked(
-        vectorcallfunc vc, const CodeProfile* prof) const noexcept;
     [[nodiscard]] size_t unit_total_code_bytes(const CompiledPyUnit& u) const noexcept;
-    void update_fast_flags_locked() noexcept;
     void sync_profile_valid_flags_locked(CodeProfile& p) noexcept;
     void apply_binding_vectorcall_locked(PyFunctionObject* fn, FuncBinding& b) noexcept;
     void apply_profile_funcs_locked(CodeProfile& p) noexcept;
-    void reconcile_all_locked() noexcept;
     void unsubscribe_profile_locked(CodeProfile& p) noexcept;
     void add_func_dependency_locked(CodeProfile& p, PyFunctionObject* dep_fn) noexcept;
     void retire_slot_locked(CodeProfile& p, int slot_idx) noexcept;
@@ -516,24 +475,8 @@ struct WatcherGraphImpl {
     void register_pending_watch_locked(PendingCompileWatch* tx) noexcept;
     void unregister_pending_watch_locked(PendingCompileWatch* tx) noexcept;
 
-    [[nodiscard]] bool ensure_dict_watched(PyObject* d) noexcept;
-    [[nodiscard]] bool ensure_type_watched(PyTypeObject* tp) noexcept;
-    void ensure_code_destroy_hook(PyCodeObject* co) noexcept;
     void on_code_deallocated(PyCodeObject* co) noexcept;
-    void on_type_weakref_dead(PyObject* wr) noexcept;
-    CodeProfile* get_or_create_profile(PyCodeObject* co, bool explicit_jit);
     void register_function(PyFunctionObject* fn, const InstrumentOptions& opts);
-    void scan_dict_functions(PyObject* d, int depth);
-    void scan_loaded_modules_and_frames();
-
-    void invalidate_profile_locked(
-        CodeProfile& p, PyObject* dead_dict, PyObject* dead_dict_key, PyTypeObject* dead_type,
-        PyFunctionObject* dead_func, uint64_t poison_bit_mask, bool& any_inv) noexcept;
-    int handle_dict_event(
-        PyDict_WatchEvent ev, PyObject* d, PyObject* key, PyObject* new_val) noexcept;
-    int handle_type_event(PyTypeObject* tp) noexcept;
-    int handle_func_event(
-        PyFunction_WatchEvent ev, PyFunctionObject* fn, PyObject* new_value) noexcept;
 
     // Implemented in `jit_dispatch.cpp`
     std::shared_ptr<CompiledPyUnit> compile_and_bind(

@@ -33,8 +33,6 @@ namespace v16 {
 struct CompiledPyUnit;
 
 inline constexpr size_t CALL_CACHE_SLOTS = 16u;
-inline constexpr uint32_t CALL_CACHE_FLUSH_THRESHOLD = 64u;
-inline constexpr uint32_t CALL_CACHE_EVICT_MISSES = 8u;
 inline constexpr int32_t DEFAULT_EVAL_FUEL = 16384;
 inline constexpr size_t FAST_TLS_SLOTS = 128u;
 inline constexpr uint8_t FAST_TID_MODE_NONE = 0u;
@@ -91,7 +89,6 @@ static_assert(offsetof(EbrGlobalState, free_threaded) == 9u, "EbrGlobalState::fr
 [[nodiscard]] uint64_t stamp_retire_epoch() noexcept;
 [[nodiscard]] uint64_t take_pre_barrier_epoch() noexcept;
 void ebr_global_barrier() noexcept;
-[[nodiscard]] bool ebr_uses_membarrier() noexcept;
 
 void ebr_reader_enter() noexcept;
 void ebr_reader_leave() noexcept;
@@ -107,11 +104,6 @@ inline void record_tls_bailout() noexcept {
 
 inline void record_tls_watcher_invalidation() noexcept {
     auto& c = tls_stats_shard().watcher_invalidations;
-    c.store(c.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
-}
-
-inline void record_tls_native_call() noexcept {
-    auto& c = tls_stats_shard().native_calls;
     c.store(c.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
 }
 

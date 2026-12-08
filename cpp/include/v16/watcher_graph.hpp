@@ -161,16 +161,12 @@ public:
         int32_t& out_state, vectorcallfunc* out_orig_vc = nullptr) noexcept;
     [[nodiscard]] vectorcallfunc lookup_orig_vectorcall(PyFunctionObject* fn) const noexcept;
 
-    void try_reclaim_retired() noexcept;
-
     // 3-Step Watch-Before-Read transaction helpers for compiler passes (fail-closed on wid < 0).
     [[nodiscard]] bool watch_before_read_dict(PyObject* d) noexcept;
     [[nodiscard]] bool watch_before_read_type(PyTypeObject* tp) noexcept;
     [[nodiscard]] bool watch_before_read_func(PyFunctionObject* fn) noexcept;
-    [[nodiscard]] bool is_dict_key_invalidated(PyObject* d, PyObject* key) const noexcept;
     [[nodiscard]] bool watched_dict_lookup(
         PyObject* d, PyObject* key, PyObject*& out_strong_val) noexcept;
-    [[nodiscard]] bool has_active_watchers() const noexcept;
 
 private:
     WatcherGraph();

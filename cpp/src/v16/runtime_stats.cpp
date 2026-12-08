@@ -32,6 +32,8 @@ namespace v16 {
 namespace {
 
 inline constexpr size_t SHARD_CHUNK_SIZE = 64u;
+inline constexpr uint32_t CALL_CACHE_FLUSH_THRESHOLD = 64u;
+inline constexpr uint32_t CALL_CACHE_EVICT_MISSES = 8u;
 
 struct alignas(64) ShardChunk {
     ThreadStatsShard shards[SHARD_CHUNK_SIZE]{};
@@ -426,10 +428,6 @@ uint64_t stamp_retire_epoch() noexcept {
 
 uint64_t take_pre_barrier_epoch() noexcept {
     return mutable_ebr_state().epoch.fetch_add(1u, std::memory_order_seq_cst);
-}
-
-bool ebr_uses_membarrier() noexcept {
-    return mutable_ebr_state().membarrier.load(std::memory_order_acquire) != 0u;
 }
 
 void ebr_global_barrier() noexcept {

@@ -13,9 +13,7 @@
  *     `tp_traverse`, `tp_clear`, `tp_getattro`, `tp_setattro`) plus injected `tp_dict`
  *     `"__dict__"` (`PyGetSetDescrObject`) and `"__getstate__"` C method descriptors;
  *   - Pure-scalar-only untracked birth (immediate `PyObject_GC_Track` on any `PyObject_IS_GC`
- *     store or materialization) and 3-phase lock-separated materialization;
- *   - Swappable 2-function raw allocator seam (`swar_raw_alloc`/`swar_raw_free`, defaulting to
- *     `PyObject_Malloc`/`PyObject_Free`, ready for `dct8_manual_free_n` in DCT8 ABI v2).
+ *     store or materialization) and 3-phase lock-separated materialization.
  *
  * Caller contract:
  *   Call from an attached Python thread. Register eligible heap types with `register_type(...)`.
@@ -33,16 +31,12 @@
 #include <Python.h>
 
 #include <atomic>
-#include <cstddef>
 #include <cstdint>
 #include <memory>
 
 #include "v16/abi_layout.hpp"
 
 namespace v16::swar {
-
-using SwarRawAllocFn = void* (*)(size_t bytes) noexcept;
-using SwarRawFreeFn = void (*)(void* ptr, size_t bytes) noexcept;
 
 struct SwarLiveTracker;
 
@@ -56,9 +50,6 @@ struct SwarShapeDescriptor {
 
     allocfunc orig_alloc = nullptr;
     freefunc orig_free = nullptr;
-    destructor orig_dealloc = nullptr;
-    traverseproc orig_traverse = nullptr;
-    inquiry orig_clear = nullptr;
     getattrofunc orig_getattro = nullptr;
     setattrofunc orig_setattro = nullptr;
 
@@ -87,45 +78,6 @@ struct SwarInspectInfo {
     uint8_t dv_valid = 0;
     uint64_t slot_tags = 0;
 };
-
-/** 2-function raw allocator seam (defaults to `PyObject_Malloc` / `PyObject_Free`). */
-[[nodiscard]] void* swar_raw_alloc(size_t bytes) noexcept;
-void swar_raw_free(void* ptr, size_t bytes) noexcept;
-void set_swar_raw_allocator(SwarRawAllocFn alloc_fn, SwarRawFreeFn free_fn) noexcept;
-
-/** Return pointer to `SwarHeader` inside a SWAR-compatible heap object (`self + sizeof(PyObject)`). */
-[[nodiscard]] inline abi::SwarHeader* swar_header(PyObject* self) noexcept {
-    return reinterpret_cast<abi::SwarHeader*>(
-        reinterpret_cast<char*>(self) + abi::PYOBJECT_SIZE);
-}
-[[nodiscard]] inline const abi::SwarHeader* swar_header_const(const PyObject* self) noexcept {
-    return reinterpret_cast<const abi::SwarHeader*>(
-        reinterpret_cast<const char*>(self) + abi::PYOBJECT_SIZE);
-}
-
-/** Return pointer to 64-bit `slot_tags` (`self + sizeof(PyObject) + 8`). */
-[[nodiscard]] inline uint64_t* swar_slot_tags_ptr(PyObject* self) noexcept {
-    return reinterpret_cast<uint64_t*>(
-        reinterpret_cast<char*>(self) + abi::PYOBJECT_SIZE + static_cast<int32_t>(sizeof(abi::SwarHeader)));
-}
-[[nodiscard]] inline uint64_t swar_slot_tags(const PyObject* self) noexcept {
-    return *reinterpret_cast<const uint64_t*>(
-        reinterpret_cast<const char*>(self) + abi::PYOBJECT_SIZE +
-        static_cast<int32_t>(sizeof(abi::SwarHeader)));
-}
-inline void swar_set_slot_tags(PyObject* self, uint64_t tags) noexcept {
-    *swar_slot_tags_ptr(self) = tags;
-}
-
-/** Return pointer to `raw_slots[0..N-1]` (`self + sizeof(PyObject) + 16`). */
-[[nodiscard]] inline uint64_t* swar_raw_slots(PyObject* self) noexcept {
-    return reinterpret_cast<uint64_t*>(
-        reinterpret_cast<char*>(self) + abi::PYOBJECT_SIZE + 16);
-}
-[[nodiscard]] inline const uint64_t* swar_raw_slots_const(const PyObject* self) noexcept {
-    return reinterpret_cast<const uint64_t*>(
-        reinterpret_cast<const char*>(self) + abi::PYOBJECT_SIZE + 16);
-}
 
 /** Register an eligible heap class `tp` with `1 <= num_slots <= 30` explicit slot names. */
 [[nodiscard]] bool register_type_with_slots(
@@ -158,24 +110,6 @@ inline void swar_set_slot_tags(PyObject* self, uint64_t tags) noexcept {
  */
 [[nodiscard]] bool is_shape_unshadowed(
     PyTypeObject* tp, const SwarShapeDescriptor* shape) noexcept;
-
-/**
- * 3-phase lock-separated materialization from SWAR slots into `managed_dict`.
- * Returns a borrowed `PyDictObject*` (owned by `self`), or `nullptr` on Python error.
- */
-[[nodiscard]] PyDictObject* ensure_materialized(
-    PyObject* self, const SwarShapeDescriptor* shape) noexcept;
-
-/**
- * Read slot `slot_idx` from a SWAR instance (GIL dual-gate / 3.15t `ob_mutex` safe).
- * Returns:
- *   - `1` with `out_val` populated as a NEW strong reference if found;
- *   - `0` if slot is `Empty` (no exception set);
- *   - `-1` if object is materialized / dirty / fallback needed (`PyObject_GetAttr` should run).
- */
-[[nodiscard]] int read_slot_owned(
-    PyObject* self, const SwarShapeDescriptor* shape, uint16_t slot_idx,
-    PyObject*& out_val) noexcept;
 
 /**
  * Read slot `slot_idx` returning a borrowed `PyObject*` on GIL `PyObj` hit, or parking any
