@@ -44,20 +44,21 @@ inline bool try_compile_unboxed_recursion(
     if (!loc_v.resize(size_t(co->co_nlocalsplus), kInvalidVReg)) return false;
     for (Py_ssize_t i = 0; i < nargs; ++i) loc_v[size_t(i)] = imp.new_vreg(is_f64);
     uint16_t v_err = imp.new_vreg(false);
-    for (int i = int(nargs); i < co->co_nlocalsplus; ++i) {
-        loc_v[size_t(i)] = imp.new_vreg(is_f64);
-        if (is_f64) imp.emit({.op = MachOp::MovF64, .dst = loc_v[size_t(i)], .lhs = imp.imm_f64(0.0)});
-        else        imp.emit({.op = MachOp::MovImm64, .dst = loc_v[size_t(i)], .imm64 = 0});
-    }
+    auto mov_val = [&](uint16_t dst, uint16_t src, uint32_t ln) {
+        imp.emit({.op = is_f64 ? MachOp::MovF64 : MachOp::MovReg, .dst = dst, .lhs = src, .py_line = ln});
+    };
+    auto new_zero_vreg = [&]() -> uint16_t {
+        uint16_t r = imp.new_vreg(is_f64);
+        if (is_f64) imp.emit({.op = MachOp::MovF64, .dst = r, .lhs = imp.imm_f64(0.0)});
+        else        imp.emit({.op = MachOp::MovImm64, .dst = r, .imm64 = 0});
+        return r;
+    };
+    for (int i = int(nargs); i < co->co_nlocalsplus; ++i) loc_v[size_t(i)] = new_zero_vreg();
     const int max_stk = std::max<int>(co->co_stacksize + 4, 8);
     ArenaVec<uint16_t> stk_v(arena);
     ArenaVec<uint8_t> stk_is_fn(arena);
     if (!stk_v.resize(size_t(max_stk), kInvalidVReg) || !stk_is_fn.resize_zeroed(size_t(max_stk))) return false;
-    for (int i = 0; i < max_stk; ++i) {
-        stk_v[size_t(i)] = imp.new_vreg(is_f64);
-        if (is_f64) imp.emit({.op = MachOp::MovF64, .dst = stk_v[size_t(i)], .lhs = imp.imm_f64(0.0)});
-        else        imp.emit({.op = MachOp::MovImm64, .dst = stk_v[size_t(i)], .imm64 = 0});
-    }
+    for (int i = 0; i < max_stk; ++i) stk_v[size_t(i)] = new_zero_vreg();
 
     const uint32_t fln = uint32_t(co->co_firstlineno);
     uint16_t depth_fail = imp.new_label(), ovf_lbl = imp.new_label(), div0_lbl = imp.new_label(), prop_err = imp.new_label();
@@ -70,17 +71,17 @@ inline bool try_compile_unboxed_recursion(
     if (!pc_lbl.resize(size_t(code_len + 1), uint16_t(0xFFFF)) || !pc_sp.resize(size_t(code_len + 1), int32_t(-1))) {
         return false;
     }
+    auto jump_tpc = [&](const rt::DecodedBc& ins) -> Py_ssize_t {
+        if (ins.base_op == JUMP_FORWARD || ins.base_op == POP_JUMP_IF_FALSE || ins.base_op == POP_JUMP_IF_TRUE)
+            return ins.npc + ins.arg;
+        if (ins.base_op == JUMP_BACKWARD || ins.base_op == JUMP_BACKWARD_NO_INTERRUPT)
+            return ins.npc - ins.arg;
+        return -1;
+    };
     bool label_ok = rt::for_each_bytecode<false>(co, [&](const rt::DecodedBc& ins) {
-        const uint8_t b = ins.base_op;
-        const int a = ins.arg;
-        const Py_ssize_t npc = ins.npc;
-        Py_ssize_t tpc = -1;
-        if (b == JUMP_FORWARD || b == POP_JUMP_IF_FALSE || b == POP_JUMP_IF_TRUE) tpc = npc + a;
-        else if (b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT) tpc = npc - a;
-        if (tpc >= 0) {
-            if (tpc > code_len) return false;
-            if (pc_lbl[size_t(tpc)] == 0xFFFF) pc_lbl[size_t(tpc)] = imp.new_label();
-        }
+        const Py_ssize_t tpc = jump_tpc(ins);
+        if (tpc > code_len) return false;
+        if (tpc >= 0 && pc_lbl[size_t(tpc)] == 0xFFFF) pc_lbl[size_t(tpc)] = imp.new_label();
         return true;
     });
     if (!label_ok || arena.oom()) return false;
@@ -90,10 +91,7 @@ inline bool try_compile_unboxed_recursion(
     auto push_val = [&](uint16_t v, uint32_t ln, bool fn_marker = false) -> bool {
         if (sp < 0 || sp >= max_stk) return false;
         stk_is_fn[size_t(sp)] = fn_marker ? 1u : 0u;
-        if (!fn_marker) {
-            if (is_f64) imp.emit({.op = MachOp::MovF64, .dst = stk_v[size_t(sp)], .lhs = v, .py_line = ln});
-            else        imp.emit({.op = MachOp::MovReg, .dst = stk_v[size_t(sp)], .lhs = v, .py_line = ln});
-        }
+        if (!fn_marker) mov_val(stk_v[size_t(sp)], v, ln);
         ++sp;
         return true;
     };
@@ -101,7 +99,6 @@ inline bool try_compile_unboxed_recursion(
 
     const bool body_ok = rt::for_each_bytecode<true>(co, [&](const rt::DecodedBc& ins) -> bool {
         const Py_ssize_t pc = ins.pc;
-        const Py_ssize_t npc = ins.npc;
         const uint8_t b = ins.base_op;
         const int a = ins.arg;
         const uint32_t ln = ins.py_line;
@@ -130,33 +127,20 @@ inline bool try_compile_unboxed_recursion(
                 break;
             case STORE_FAST: {
                 uint16_t v = pop_val(); if (v == kInvalidVReg) return false;
-                if (is_f64) imp.emit({.op = MachOp::MovF64, .dst = loc_v[size_t(a)], .lhs = v, .py_line = ln});
-                else        imp.emit({.op = MachOp::MovReg, .dst = loc_v[size_t(a)], .lhs = v, .py_line = ln});
+                mov_val(loc_v[size_t(a)], v, ln);
                 break;
             }
             case STORE_FAST_LOAD_FAST: {
                 uint16_t v = pop_val(); if (v == kInvalidVReg) return false;
-                int st = (a >> 4) & 0xF, ld = a & 0xF;
-                if (is_f64) imp.emit({.op = MachOp::MovF64, .dst = loc_v[size_t(st)], .lhs = v, .py_line = ln});
-                else        imp.emit({.op = MachOp::MovReg, .dst = loc_v[size_t(st)], .lhs = v, .py_line = ln});
-                if (!push_val(loc_v[size_t(ld)], ln)) return false;
+                mov_val(loc_v[size_t((a >> 4) & 0xF)], v, ln);
+                if (!push_val(loc_v[size_t(a & 0xF)], ln)) return false;
                 break;
             }
             case LOAD_SMALL_INT:
-                if (!push_val(is_f64 ? imp.imm_f64(double(a), ln) : imp.imm_i64(a, ln), ln)) return false;
-                break;
             case LOAD_CONST: {
-                PyObject* c = PyTuple_GET_ITEM(co->co_consts, a);
-                if (is_f64) {
-                    if (PyFloat_CheckExact(c)) { if (!push_val(imp.imm_f64(PyFloat_AS_DOUBLE(c), ln), ln)) return false; }
-                    else if (PyLong_CheckExact(c) && !PyBool_Check(c)) { if (!push_val(imp.imm_f64(PyLong_AsDouble(c), ln), ln)) return false; }
-                    else return false;
-                } else {
-                    if (!PyLong_CheckExact(c) || PyBool_Check(c)) return false;
-                    int ov = 0; long long iv = PyLong_AsLongLongAndOverflow(c, &ov);
-                    if (ov) return false;
-                    if (!push_val(imp.imm_i64(int64_t(iv), ln), ln)) return false;
-                }
+                int64_t iv = 0; double fv = 0.0;
+                if (!decode_bc_scalar_const(co, b, a, is_f64, iv, fv)) return false;
+                if (!push_val(is_f64 ? imp.imm_f64(fv, ln) : imp.imm_i64(iv, ln), ln)) return false;
                 break;
             }
             case UNARY_NEGATIVE: {
@@ -235,14 +219,14 @@ inline bool try_compile_unboxed_recursion(
             case POP_JUMP_IF_FALSE: case POP_JUMP_IF_TRUE: {
                 if (is_f64) return false;
                 uint16_t c = pop_val(); if (c == kInvalidVReg) return false;
-                Py_ssize_t tpc = npc + a;
+                const Py_ssize_t tpc = jump_tpc(ins);
                 if (tpc < 0 || tpc > code_len) return false;
                 pc_sp[size_t(tpc)] = sp;
                 imp.emit({.op = (b == POP_JUMP_IF_TRUE) ? MachOp::BranchNonZero : MachOp::BranchZero, .lhs = c, .target_label = pc_lbl[size_t(tpc)], .py_line = ln});
                 break;
             }
             case JUMP_FORWARD: case JUMP_BACKWARD: case JUMP_BACKWARD_NO_INTERRUPT: {
-                Py_ssize_t tpc = (b == JUMP_FORWARD) ? (npc + a) : (npc - a);
+                const Py_ssize_t tpc = jump_tpc(ins);
                 if (tpc < 0 || tpc > code_len) return false;
                 pc_sp[size_t(tpc)] = sp;
                 imp.jmp(pc_lbl[size_t(tpc)], ln);
@@ -250,15 +234,9 @@ inline bool try_compile_unboxed_recursion(
                 break;
             }
             case LOAD_GLOBAL: {
+                if ((a >> 1) >= PyTuple_GET_SIZE(co->co_names)) return false;
                 PyObject* nm = PyTuple_GET_ITEM(co->co_names, a >> 1);
-                PyObject* g = nullptr;
-                const bool w_ok =
-                    WatcherGraph::instance().watched_dict_lookup(fn->func_globals, nm, g);
-                const bool match = w_ok && (g == reinterpret_cast<PyObject*>(fn));
-                Py_XDECREF(g);
-                if (!match) return false;
-                unit.watched_dict_keys.push_back(
-                    {fn->func_globals, nm, reinterpret_cast<PyObject*>(fn)});
+                if (!watch_dict_expect(fn->func_globals, nm, reinterpret_cast<PyObject*>(fn), unit)) return false;
                 if (!push_val(imp.imm_i64(0, ln), ln, true)) return false;
                 if ((a & 1) && !push_val(imp.imm_i64(0, ln), ln, true)) return false;
                 break;
@@ -345,36 +323,19 @@ inline bool try_compile_unboxed_recursion(
     omp.emit({.op = MachOp::RetI64, .lhs = boxed, .py_line = fln});
 
     omp.mark(bail_inner, fln);
-    omp.st_i64(v_bail, 0, err_v, fln);
-    omp.emit({.op = MachOp::RetI64, .lhs = omp.imm_i64(0, fln), .py_line = fln});
+    emit_bail_ret(omp, v_bail, err_v, fln);
 
     omp.mark(bail_type, fln);
-    omp.st_i64(v_bail, 0, omp.imm_i64((int64_t(fln) << 8) | int64_t(BailoutReason::TypeGuardMismatch), fln), fln);
-    omp.emit({.op = MachOp::RetI64, .lhs = omp.imm_i64(0, fln), .py_line = fln});
+    emit_bail_ret(omp, v_bail, omp.imm_i64((static_cast<int64_t>(fln) << 8) | static_cast<int64_t>(BailoutReason::TypeGuardMismatch), fln), fln);
 
     CompiledArtifact outer_art = compile_mach_program(omp, arch, nullptr);
     if (!outer_art.ok() || arena.oom()) return false;
 
-    // Expose `inner_art` disasm + reg_alloc for `v16.inspect` / `compile_dry_run` transparency!
-    unit.target_arch = arch;
-    unit.compile_ok = true;
-    unit.native_code_bytes = inner_art.code_size();
     unit.used_type_hints = used_hint;
-    unit.intrinsics.push_back({fln, "unboxed_self_recursion", is_f64 ? "CallSelfF64" : "CallSelfI64"});
-    if (inspect_mode && unit.inspect_data) {
-        unit.copy_inspect_const_pool(imp);
-        unit.inspect_data->reg_alloc = std::move(inner_inspect.reg_alloc);
-        unit.inspect_data->disasm = std::move(inner_inspect.disasm);
-        unit.inspect_data->ssa_insts.push_back({.op = SsaOp::CallSelfUnboxed, .type = is_f64 ? ValType::Float64 : ValType::Int64, .dst = 0, .py_line = fln});
-        unit.inspect_data->ssa_dump.push_back(std::string("#0 [L") + std::to_string(fln) + "] %0 = ssa.call_self_unboxed");
-    }
-    if (materialize_exec && arch == host_arch()) {
-        if (!materialize_unit_bundle(arena, unit, outer_art, &inner_art, nullptr, inspect_ptr)) {
-            unit.reset_for_retry();
-            return false;
-        }
-    }
-    return true;
+    return finalize_subpass_unit(
+        arena, unit, arch, materialize_exec, imp, outer_art, &inner_art, inspect_ptr,
+        fln, "unboxed_self_recursion", is_f64 ? "CallSelfF64" : "CallSelfI64",
+        SsaOp::CallSelfUnboxed, is_f64 ? ValType::Float64 : ValType::Int64, "ssa.call_self_unboxed");
 }
 
 } // namespace v16::detail
