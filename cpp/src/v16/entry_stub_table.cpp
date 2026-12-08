@@ -75,126 +75,106 @@ bool emit_page_arm64(
     };
     auto patch32 = [&](size_t at, uint32_t w) noexcept { std::memcpy(dst + at, &w, 4u); };
 
-    auto stp64_pre = [](uint8_t rt, uint8_t rt2, uint8_t rn, int32_t imm_bytes) noexcept -> uint32_t {
-        return 0xA9800000u | ((static_cast<uint32_t>(imm_bytes / 8) & 0x7Fu) << 15) |
+    auto pair64 = [](uint32_t op, uint8_t rt, uint8_t rt2, uint8_t rn, int32_t imm) noexcept {
+        return op | ((static_cast<uint32_t>(imm / 8) & 0x7Fu) << 15) |
                (static_cast<uint32_t>(rt2) << 10) | (static_cast<uint32_t>(rn) << 5) | rt;
     };
-    auto stp64_off = [](uint8_t rt, uint8_t rt2, uint8_t rn, int32_t imm_bytes) noexcept -> uint32_t {
-        return 0xA9000000u | ((static_cast<uint32_t>(imm_bytes / 8) & 0x7Fu) << 15) |
-               (static_cast<uint32_t>(rt2) << 10) | (static_cast<uint32_t>(rn) << 5) | rt;
+    auto stp64_pre = [&](uint8_t a, uint8_t b, uint8_t n, int32_t i) {
+        return pair64(0xA9800000u, a, b, n, i);
     };
-    auto ldp64_off = [](uint8_t rt, uint8_t rt2, uint8_t rn, int32_t imm_bytes) noexcept -> uint32_t {
-        return 0xA9400000u | ((static_cast<uint32_t>(imm_bytes / 8) & 0x7Fu) << 15) |
-               (static_cast<uint32_t>(rt2) << 10) | (static_cast<uint32_t>(rn) << 5) | rt;
+    auto stp64_off = [&](uint8_t a, uint8_t b, uint8_t n, int32_t i) {
+        return pair64(0xA9000000u, a, b, n, i);
     };
-    auto ldp64_post = [](uint8_t rt, uint8_t rt2, uint8_t rn, int32_t imm_bytes) noexcept -> uint32_t {
-        return 0xA8C00000u | ((static_cast<uint32_t>(imm_bytes / 8) & 0x7Fu) << 15) |
-               (static_cast<uint32_t>(rt2) << 10) | (static_cast<uint32_t>(rn) << 5) | rt;
+    auto ldp64_off = [&](uint8_t a, uint8_t b, uint8_t n, int32_t i) {
+        return pair64(0xA9400000u, a, b, n, i);
     };
-    auto ldr64_uoff = [](uint8_t rt, uint8_t rn, uint32_t imm_bytes) noexcept -> uint32_t {
-        return 0xF9400000u | (((imm_bytes / 8u) & 0xFFFu) << 10) |
-               (static_cast<uint32_t>(rn) << 5) | rt;
+    auto ldp64_post = [&](uint8_t a, uint8_t b, uint8_t n, int32_t i) {
+        return pair64(0xA8C00000u, a, b, n, i);
     };
-    auto str64_uoff = [](uint8_t rt, uint8_t rn, uint32_t imm_bytes) noexcept -> uint32_t {
-        return 0xF9000000u | (((imm_bytes / 8u) & 0xFFFu) << 10) |
-               (static_cast<uint32_t>(rn) << 5) | rt;
+    auto mem_uoff = [](uint32_t op, uint32_t sh, uint8_t rt, uint8_t rn, uint32_t imm) noexcept {
+        return op | (((imm >> sh) & 0xFFFu) << 10) | (static_cast<uint32_t>(rn) << 5) | rt;
     };
-    auto ldr32_uoff = [](uint8_t rt, uint8_t rn, uint32_t imm_bytes) noexcept -> uint32_t {
-        return 0xB9400000u | (((imm_bytes / 4u) & 0xFFFu) << 10) |
-               (static_cast<uint32_t>(rn) << 5) | rt;
+    auto ldr64_uoff = [&](uint8_t t, uint8_t n, uint32_t i) {
+        return mem_uoff(0xF9400000u, 3u, t, n, i);
     };
-    auto str32_uoff = [](uint8_t rt, uint8_t rn, uint32_t imm_bytes) noexcept -> uint32_t {
-        return 0xB9000000u | (((imm_bytes / 4u) & 0xFFFu) << 10) |
-               (static_cast<uint32_t>(rn) << 5) | rt;
+    auto str64_uoff = [&](uint8_t t, uint8_t n, uint32_t i) {
+        return mem_uoff(0xF9000000u, 3u, t, n, i);
     };
-    auto ldrsw_uoff = [](uint8_t rt, uint8_t rn, uint32_t imm_bytes) noexcept -> uint32_t {
-        return 0xB9800000u | (((imm_bytes / 4u) & 0xFFFu) << 10) |
-               (static_cast<uint32_t>(rn) << 5) | rt;
+    auto ldr32_uoff = [&](uint8_t t, uint8_t n, uint32_t i) {
+        return mem_uoff(0xB9400000u, 2u, t, n, i);
     };
-    auto ldrb_uoff = [](uint8_t rt, uint8_t rn, uint32_t imm_bytes) noexcept -> uint32_t {
-        return 0x39400000u | ((imm_bytes & 0xFFFu) << 10) |
-               (static_cast<uint32_t>(rn) << 5) | rt;
+    auto str32_uoff = [&](uint8_t t, uint8_t n, uint32_t i) {
+        return mem_uoff(0xB9000000u, 2u, t, n, i);
     };
-    auto ldar64 = [](uint8_t rt, uint8_t rn) noexcept -> uint32_t {
+    auto ldrsw_uoff = [&](uint8_t t, uint8_t n, uint32_t i) {
+        return mem_uoff(0xB9800000u, 2u, t, n, i);
+    };
+    auto ldrb_uoff = [&](uint8_t t, uint8_t n, uint32_t i) {
+        return mem_uoff(0x39400000u, 0u, t, n, i);
+    };
+    auto ldar64 = [](uint8_t rt, uint8_t rn) noexcept {
         return 0xC8DFFC00u | (static_cast<uint32_t>(rn) << 5) | rt;
     };
-    auto stlr64 = [](uint8_t rt, uint8_t rn) noexcept -> uint32_t {
+    auto stlr64 = [](uint8_t rt, uint8_t rn) noexcept {
         return 0xC89FFC00u | (static_cast<uint32_t>(rn) << 5) | rt;
     };
-    auto mov_reg64 = [](uint8_t rd, uint8_t rm) noexcept -> uint32_t {
+    auto mov_reg64 = [](uint8_t rd, uint8_t rm) noexcept {
         return 0xAA0003E0u | (static_cast<uint32_t>(rm) << 16) | rd;
     };
-    auto add_imm64 = [](uint8_t rd, uint8_t rn, uint32_t imm12) noexcept -> uint32_t {
-        return 0x91000000u | ((imm12 & 0xFFFu) << 10) | (static_cast<uint32_t>(rn) << 5) | rd;
+    auto alu_imm12 = [](uint32_t op, uint8_t rd, uint8_t rn, uint32_t i) noexcept {
+        return op | ((i & 0xFFFu) << 10) | (static_cast<uint32_t>(rn) << 5) | rd;
     };
-    auto add_imm32 = [](uint8_t rd, uint8_t rn, uint32_t imm12) noexcept -> uint32_t {
-        return 0x11000000u | ((imm12 & 0xFFFu) << 10) | (static_cast<uint32_t>(rn) << 5) | rd;
+    auto add_imm64 = [&](uint8_t d, uint8_t n, uint32_t i) {
+        return alu_imm12(0x91000000u, d, n, i);
     };
-    auto subs_imm32 = [](uint8_t rd, uint8_t rn, uint32_t imm12) noexcept -> uint32_t {
-        return 0x71000000u | ((imm12 & 0xFFFu) << 10) | (static_cast<uint32_t>(rn) << 5) | rd;
+    auto add_imm32 = [&](uint8_t d, uint8_t n, uint32_t i) {
+        return alu_imm12(0x11000000u, d, n, i);
     };
-    auto add_lsl_64 = [](uint8_t rd, uint8_t rn, uint8_t rm, uint32_t shift) noexcept -> uint32_t {
-        return 0x8B000000u | (static_cast<uint32_t>(rm) << 16) | ((shift & 0x3Fu) << 10) |
+    auto subs_imm32 = [&](uint8_t d, uint8_t n, uint32_t i) {
+        return alu_imm12(0x71000000u, d, n, i);
+    };
+    auto reg_sh64 = [](uint32_t op, uint8_t rd, uint8_t rn, uint8_t rm, uint32_t sh) noexcept {
+        return op | (static_cast<uint32_t>(rm) << 16) | ((sh & 0x3Fu) << 10) |
                (static_cast<uint32_t>(rn) << 5) | rd;
     };
-    auto eor_lsr_64 = [](uint8_t rd, uint8_t rn, uint8_t rm, uint32_t shift) noexcept -> uint32_t {
-        return 0xCA400000u | (static_cast<uint32_t>(rm) << 16) | ((shift & 0x3Fu) << 10) |
-               (static_cast<uint32_t>(rn) << 5) | rd;
+    auto add_lsl_64 = [&](uint8_t d, uint8_t n, uint8_t m, uint32_t s) {
+        return reg_sh64(0x8B000000u, d, n, m, s);
+    };
+    auto eor_lsr_64 = [&](uint8_t d, uint8_t n, uint8_t m, uint32_t s) {
+        return reg_sh64(0xCA400000u, d, n, m, s);
     };
     auto ubfx_64 = [](uint8_t rd, uint8_t rn, uint32_t lsb, uint32_t width) noexcept -> uint32_t {
         return 0xD3400000u | ((lsb & 0x3Fu) << 16) | (((lsb + width - 1u) & 0x3Fu) << 10) |
                (static_cast<uint32_t>(rn) << 5) | rd;
     };
-    auto and_mask63_64 = [](uint8_t rd, uint8_t rn) noexcept -> uint32_t {
+    auto and_mask63_64 = [](uint8_t rd, uint8_t rn) noexcept {
         return 0x9240F800u | (static_cast<uint32_t>(rn) << 5) | rd;
     };
-    auto cmp_reg64 = [](uint8_t rn, uint8_t rm) noexcept -> uint32_t {
+    auto cmp_reg64 = [](uint8_t rn, uint8_t rm) noexcept {
         return 0xEB00001Fu | (static_cast<uint32_t>(rm) << 16) | (static_cast<uint32_t>(rn) << 5);
     };
-    auto movz_w = [](uint8_t rd, uint16_t imm16) noexcept -> uint32_t {
+    auto movz_w = [](uint8_t rd, uint16_t imm16) noexcept {
         return 0x52800000u | (static_cast<uint32_t>(imm16) << 5) | rd;
     };
     auto adr_to_zero = [](uint8_t rd, size_t pc_off) noexcept -> uint32_t {
-        const int32_t delta = -static_cast<int32_t>(pc_off);
-        const uint32_t u = static_cast<uint32_t>(delta);
+        const uint32_t u = static_cast<uint32_t>(-static_cast<int32_t>(pc_off));
         return 0x10000000u | ((u & 3u) << 29) | (((u >> 2) & 0x7FFFFu) << 5) | rd;
     };
-    auto b_to = [](size_t from, size_t to) noexcept -> uint32_t {
-        const int32_t dw =
-            static_cast<int32_t>(static_cast<intptr_t>(to) - static_cast<intptr_t>(from)) / 4;
-        return 0x14000000u | (static_cast<uint32_t>(dw) & 0x03FFFFFFu);
+    auto rel_words = [](size_t from, size_t to) noexcept -> uint32_t {
+        return static_cast<uint32_t>(
+            static_cast<int32_t>(static_cast<intptr_t>(to) - static_cast<intptr_t>(from)) / 4);
     };
-    auto bl_to = [](size_t from, size_t to) noexcept -> uint32_t {
-        const int32_t dw =
-            static_cast<int32_t>(static_cast<intptr_t>(to) - static_cast<intptr_t>(from)) / 4;
-        return 0x94000000u | (static_cast<uint32_t>(dw) & 0x03FFFFFFu);
+    auto b_to = [&](size_t f, size_t t) { return 0x14000000u | (rel_words(f, t) & 0x03FFFFFFu); };
+    auto bl_to = [&](size_t f, size_t t) { return 0x94000000u | (rel_words(f, t) & 0x03FFFFFFu); };
+    auto br19 = [&](uint32_t op, uint8_t low5, size_t f, size_t t) noexcept {
+        return op | ((rel_words(f, t) & 0x7FFFFu) << 5) | low5;
     };
-    auto cbz64_to = [](uint8_t rt, size_t from, size_t to) noexcept -> uint32_t {
-        const int32_t dw =
-            static_cast<int32_t>(static_cast<intptr_t>(to) - static_cast<intptr_t>(from)) / 4;
-        return 0xB4000000u | ((static_cast<uint32_t>(dw) & 0x7FFFFu) << 5) | rt;
-    };
-    auto cbnz64_to = [](uint8_t rt, size_t from, size_t to) noexcept -> uint32_t {
-        const int32_t dw =
-            static_cast<int32_t>(static_cast<intptr_t>(to) - static_cast<intptr_t>(from)) / 4;
-        return 0xB5000000u | ((static_cast<uint32_t>(dw) & 0x7FFFFu) << 5) | rt;
-    };
-    auto cbz32_to = [](uint8_t rt, size_t from, size_t to) noexcept -> uint32_t {
-        const int32_t dw =
-            static_cast<int32_t>(static_cast<intptr_t>(to) - static_cast<intptr_t>(from)) / 4;
-        return 0x34000000u | ((static_cast<uint32_t>(dw) & 0x7FFFFu) << 5) | rt;
-    };
-    auto cbnz32_to = [](uint8_t rt, size_t from, size_t to) noexcept -> uint32_t {
-        const int32_t dw =
-            static_cast<int32_t>(static_cast<intptr_t>(to) - static_cast<intptr_t>(from)) / 4;
-        return 0x35000000u | ((static_cast<uint32_t>(dw) & 0x7FFFFu) << 5) | rt;
-    };
-    auto bne_to = [](size_t from, size_t to) noexcept -> uint32_t {
-        const int32_t dw =
-            static_cast<int32_t>(static_cast<intptr_t>(to) - static_cast<intptr_t>(from)) / 4;
-        return 0x54000001u | ((static_cast<uint32_t>(dw) & 0x7FFFFu) << 5);
-    };
-    auto blr_reg = [](uint8_t rn) noexcept -> uint32_t {
+    auto cbz64_to = [&](uint8_t rt, size_t f, size_t t) { return br19(0xB4000000u, rt, f, t); };
+    auto cbnz64_to = [&](uint8_t rt, size_t f, size_t t) { return br19(0xB5000000u, rt, f, t); };
+    auto cbz32_to = [&](uint8_t rt, size_t f, size_t t) { return br19(0x34000000u, rt, f, t); };
+    auto cbnz32_to = [&](uint8_t rt, size_t f, size_t t) { return br19(0x35000000u, rt, f, t); };
+    auto bne_to = [&](size_t f, size_t t) { return br19(0x54000000u, 1u, f, t); };
+    auto blr_reg = [](uint8_t rn) noexcept {
         return 0xD63F0000u | (static_cast<uint32_t>(rn) << 5);
     };
 
@@ -773,42 +753,22 @@ bool EntryStubTable::grow_page_locked() noexcept {
 #if defined(__APPLE__) && defined(__aarch64__)
     void* mem = ::mmap(nullptr, STUB_PAGE_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
-    if (mem == MAP_FAILED) {
-        std::free(rw_raw);
-        return false;
+    if (mem != MAP_FAILED) {
+        rx_page = static_cast<uint8_t*>(mem);
+        bool emitted = false;
+        {
+            StubJitWriteGuard guard;
+            emitted = emit_entry_stub_page(host, rx_page, hdr, offs);
+        }
+        ::sys_icache_invalidate(rx_page, STUB_PAGE_BYTES);
+        if (!emitted) {
+            ::munmap(rx_page, STUB_PAGE_BYTES);
+            rx_page = nullptr;
+        }
     }
-    rx_page = static_cast<uint8_t*>(mem);
-    bool emitted = false;
-    {
-        StubJitWriteGuard guard;
-        emitted = emit_entry_stub_page(host, rx_page, hdr, offs);
-    }
-    ::sys_icache_invalidate(rx_page, STUB_PAGE_BYTES);
-    if (!emitted) {
-        ::munmap(rx_page, STUB_PAGE_BYTES);
-        std::free(rw_raw);
-        return false;
-    }
-#elif defined(__APPLE__)
-    void* mem = ::mmap(nullptr, STUB_PAGE_BYTES, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mem == MAP_FAILED) {
-        std::free(rw_raw);
-        return false;
-    }
-    rx_page = static_cast<uint8_t*>(mem);
-    const bool emitted = emit_entry_stub_page(host, rx_page, hdr, offs);
-    __builtin___clear_cache(
-        reinterpret_cast<char*>(rx_page), reinterpret_cast<char*>(rx_page) + STUB_PAGE_BYTES);
-    if (!emitted || ::mprotect(rx_page, STUB_PAGE_BYTES, PROT_READ | PROT_EXEC) != 0) {
-        ::munmap(rx_page, STUB_PAGE_BYTES);
-        std::free(rw_raw);
-        return false;
-    }
-#elif defined(__linux__)
-    uint8_t* rw_alias = nullptr;
-    bool dual_ok = false;
-#if defined(SYS_memfd_create)
+#elif defined(__APPLE__) || defined(__linux__)
+    bool hard_fail = false;
+#if defined(__linux__) && defined(SYS_memfd_create)
     const int fd = static_cast<int>(::syscall(SYS_memfd_create, "v16_entry_stubs", MFD_CLOEXEC));
     if (fd >= 0) {
         if (::ftruncate(fd, static_cast<off_t>(STUB_PAGE_BYTES)) == 0) {
@@ -817,9 +777,21 @@ bool EntryStubTable::grow_page_locked() noexcept {
                 ? ::mmap(nullptr, STUB_PAGE_BYTES, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0)
                 : MAP_FAILED;
             if (rw_m != MAP_FAILED && rx_m != MAP_FAILED) {
-                rw_alias = static_cast<uint8_t*>(rw_m);
+                auto* rw_alias = static_cast<uint8_t*>(rw_m);
                 rx_page = static_cast<uint8_t*>(rx_m);
-                dual_ok = true;
+                const bool emitted = emit_entry_stub_page(host, rw_alias, hdr, offs);
+                __builtin___clear_cache(
+                    reinterpret_cast<char*>(rw_alias),
+                    reinterpret_cast<char*>(rw_alias) + STUB_PAGE_BYTES);
+                __builtin___clear_cache(
+                    reinterpret_cast<char*>(rx_page),
+                    reinterpret_cast<char*>(rx_page) + STUB_PAGE_BYTES);
+                ::munmap(rw_alias, STUB_PAGE_BYTES);
+                if (!emitted) {
+                    ::munmap(rx_page, STUB_PAGE_BYTES);
+                    rx_page = nullptr;
+                    hard_fail = true;
+                }
             } else {
                 if (rw_m != MAP_FAILED) ::munmap(rw_m, STUB_PAGE_BYTES);
                 if (rx_m != MAP_FAILED) ::munmap(rx_m, STUB_PAGE_BYTES);
@@ -828,39 +800,27 @@ bool EntryStubTable::grow_page_locked() noexcept {
         ::close(fd);
     }
 #endif
-    if (dual_ok) {
-        const bool emitted = emit_entry_stub_page(host, rw_alias, hdr, offs);
-        __builtin___clear_cache(
-            reinterpret_cast<char*>(rw_alias), reinterpret_cast<char*>(rw_alias) + STUB_PAGE_BYTES);
-        __builtin___clear_cache(
-            reinterpret_cast<char*>(rx_page), reinterpret_cast<char*>(rx_page) + STUB_PAGE_BYTES);
-        ::munmap(rw_alias, STUB_PAGE_BYTES);
-        if (!emitted) {
-            ::munmap(rx_page, STUB_PAGE_BYTES);
-            std::free(rw_raw);
-            return false;
-        }
-    } else {
+    if (!rx_page && !hard_fail) {
         void* mem = ::mmap(nullptr, STUB_PAGE_BYTES, PROT_READ | PROT_WRITE,
                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (mem == MAP_FAILED) {
-            std::free(rw_raw);
-            return false;
+        if (mem != MAP_FAILED) {
+            rx_page = static_cast<uint8_t*>(mem);
+            if (!emit_entry_stub_page(host, rx_page, hdr, offs) ||
+                ::mprotect(rx_page, STUB_PAGE_BYTES, PROT_READ | PROT_EXEC) != 0) {
+                ::munmap(rx_page, STUB_PAGE_BYTES);
+                rx_page = nullptr;
+            } else {
+                __builtin___clear_cache(
+                    reinterpret_cast<char*>(rx_page),
+                    reinterpret_cast<char*>(rx_page) + STUB_PAGE_BYTES);
+            }
         }
-        rx_page = static_cast<uint8_t*>(mem);
-        const bool emitted = emit_entry_stub_page(host, rx_page, hdr, offs);
-        if (!emitted || ::mprotect(rx_page, STUB_PAGE_BYTES, PROT_READ | PROT_EXEC) != 0) {
-            ::munmap(rx_page, STUB_PAGE_BYTES);
-            std::free(rw_raw);
-            return false;
-        }
-        __builtin___clear_cache(
-            reinterpret_cast<char*>(rx_page), reinterpret_cast<char*>(rx_page) + STUB_PAGE_BYTES);
     }
-#else
-    std::free(rw_raw);
-    return false;
 #endif
+    if (!rx_page) {
+        std::free(rw_raw);
+        return false;
+    }
 
     auto* page = new (std::nothrow) Page{rx_page, rw_slots};
     if (!page) {
@@ -909,12 +869,18 @@ void EntryStubTable::recycle_slot(uint32_t slot_id) noexcept {
     }
 }
 
-vectorcallfunc EntryStubTable::stub_fn(uint32_t slot_id) const noexcept {
-    if (slot_id == ENTRY_STUB_INVALID) return nullptr;
+EntryStubTable::SlotLoc EntryStubTable::locate_slot(uint32_t slot_id) const noexcept {
+    if (slot_id == ENTRY_STUB_INVALID) return {};
     const uint32_t page_idx = slot_id / static_cast<uint32_t>(STUB_SLOTS_PER_PAGE);
-    const uint32_t local_idx = slot_id % static_cast<uint32_t>(STUB_SLOTS_PER_PAGE);
-    if (page_idx >= page_count_.load(std::memory_order_acquire)) return nullptr;
-    const Page* page = pages_[page_idx].load(std::memory_order_acquire);
+    if (page_idx >= page_count_.load(std::memory_order_acquire)) return {};
+    return {
+        pages_[page_idx].load(std::memory_order_acquire),
+        slot_id % static_cast<uint32_t>(STUB_SLOTS_PER_PAGE),
+    };
+}
+
+vectorcallfunc EntryStubTable::stub_fn(uint32_t slot_id) const noexcept {
+    const auto [page, local_idx] = locate_slot(slot_id);
     if (!page || !page->rx_page) return nullptr;
     return reinterpret_cast<vectorcallfunc>(
         page->rx_page + STUB_HEADER_BYTES + static_cast<size_t>(local_idx) * STUB_SLOT_BYTES);
@@ -922,23 +888,15 @@ vectorcallfunc EntryStubTable::stub_fn(uint32_t slot_id) const noexcept {
 
 void EntryStubTable::store_slot(
     uint32_t slot_id, CompiledPyUnit* unit, std::memory_order order) noexcept {
-    if (slot_id == ENTRY_STUB_INVALID) return;
-    const uint32_t page_idx = slot_id / static_cast<uint32_t>(STUB_SLOTS_PER_PAGE);
-    const uint32_t local_idx = slot_id % static_cast<uint32_t>(STUB_SLOTS_PER_PAGE);
-    if (page_idx >= page_count_.load(std::memory_order_acquire)) return;
-    Page* page = pages_[page_idx].load(std::memory_order_acquire);
-    if (!page || !page->rw_slots) return;
-    page->rw_slots[local_idx].active_unit.store(unit, order);
+    const auto [page, local_idx] = locate_slot(slot_id);
+    if (page && page->rw_slots) page->rw_slots[local_idx].active_unit.store(unit, order);
 }
 
 CompiledPyUnit* EntryStubTable::load_slot(uint32_t slot_id) const noexcept {
-    if (slot_id == ENTRY_STUB_INVALID) return nullptr;
-    const uint32_t page_idx = slot_id / static_cast<uint32_t>(STUB_SLOTS_PER_PAGE);
-    const uint32_t local_idx = slot_id % static_cast<uint32_t>(STUB_SLOTS_PER_PAGE);
-    if (page_idx >= page_count_.load(std::memory_order_acquire)) return nullptr;
-    const Page* page = pages_[page_idx].load(std::memory_order_acquire);
-    if (!page || !page->rw_slots) return nullptr;
-    return page->rw_slots[local_idx].active_unit.load(std::memory_order_acquire);
+    const auto [page, local_idx] = locate_slot(slot_id);
+    return (page && page->rw_slots)
+               ? page->rw_slots[local_idx].active_unit.load(std::memory_order_acquire)
+               : nullptr;
 }
 
 bool EntryStubTable::is_stub_address(vectorcallfunc vc) const noexcept {
@@ -953,10 +911,6 @@ bool EntryStubTable::is_stub_address(vectorcallfunc vc) const noexcept {
         if (addr >= start && addr < end) return true;
     }
     return false;
-}
-
-size_t EntryStubTable::allocated_pages() const noexcept {
-    return page_count_.load(std::memory_order_acquire);
 }
 
 } // namespace v16

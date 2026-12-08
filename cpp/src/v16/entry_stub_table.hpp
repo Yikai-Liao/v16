@@ -110,7 +110,6 @@ public:
                     std::memory_order order = std::memory_order_release) noexcept;
     [[nodiscard]] CompiledPyUnit* load_slot(uint32_t slot_id) const noexcept;
     [[nodiscard]] bool is_stub_address(vectorcallfunc vc) const noexcept;
-    [[nodiscard]] size_t allocated_pages() const noexcept;
 
 private:
     static constexpr size_t MAX_STUB_PAGES = 1024u;
@@ -119,6 +118,10 @@ private:
         uint8_t* rx_page = nullptr;
         EntrySlotData* rw_slots = nullptr;
     };
+    struct SlotLoc {
+        Page* page = nullptr;
+        uint32_t local_idx = 0;
+    };
 
     EntryStubTable() noexcept = default;
     ~EntryStubTable() = delete;
@@ -126,6 +129,7 @@ private:
     EntryStubTable& operator=(const EntryStubTable&) = delete;
 
     [[nodiscard]] bool grow_page_locked() noexcept;
+    [[nodiscard]] SlotLoc locate_slot(uint32_t slot_id) const noexcept;
 
     mutable std::mutex mu_;
     std::atomic<Page*> pages_[MAX_STUB_PAGES]{};

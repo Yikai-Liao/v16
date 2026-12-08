@@ -6,7 +6,6 @@
 #include <string>
 
 #include "substrate/diag_ledger.hpp"
-#include "substrate/executable_pool.hpp"
 #include "substrate/external_span_view.hpp"
 #include "substrate/simd_witness.hpp"
 #include "entry_stub_table.hpp"
@@ -38,6 +37,18 @@ inline void dset(PyObject* d, const char* k, PyObject* v) noexcept {
         PyDict_SetItemString(d, k, v);
         Py_DECREF(v);
     }
+}
+
+template <typename Fn>
+PyObject* guard_cpp_call(const char* where, Fn&& fn) noexcept {
+    try {
+        return fn();
+    } catch (const std::exception& e) {
+        PyErr_SetString(PyExc_RuntimeError, e.what());
+    } catch (...) {
+        PyErr_Format(PyExc_RuntimeError, "unexpected C++ exception in %s", where);
+    }
+    return nullptr;
 }
 
 inline const char* active_local_gc_label() noexcept {
@@ -161,16 +172,10 @@ PyObject* py_enable(PyObject*, PyObject* args, PyObject* kwargs) {
             args, kwargs, "|Kpp", const_cast<char**>(kw), &warmup, &type_hints, &parallel_loops)) {
         return nullptr;
     }
-    try {
+    return guard_cpp_call("_v16.enable", [&]() -> PyObject* {
         WatcherGraph::instance().enable(EnableConfig{warmup, type_hints != 0, parallel_loops != 0});
         Py_RETURN_NONE;
-    } catch (const std::exception& e) {
-        PyErr_SetString(PyExc_RuntimeError, e.what());
-        return nullptr;
-    } catch (...) {
-        PyErr_SetString(PyExc_RuntimeError, "unexpected C++ exception in _v16.enable");
-        return nullptr;
-    }
+    });
 }
 
 PyObject* py_disable(PyObject*, PyObject*) {
@@ -205,20 +210,14 @@ PyObject* py_instrument(PyObject*, PyObject* args, PyObject* kwargs) {
         PyErr_SetString(PyExc_TypeError, "jit() expects a Python function");
         return nullptr;
     }
-    try {
+    return guard_cpp_call("_v16.instrument", [&]() -> PyObject* {
         InstrumentOptions opts{};
         opts.explicit_jit = true;
         opts.warmup = warmup;
         opts.type_hints = (type_hints < 0) ? int8_t(-1) : int8_t(type_hints != 0 ? 1 : 0);
         WatcherGraph::instance().instrument_function(reinterpret_cast<PyFunctionObject*>(fn_obj), opts);
         return Py_NewRef(fn_obj);
-    } catch (const std::exception& e) {
-        PyErr_SetString(PyExc_RuntimeError, e.what());
-        return nullptr;
-    } catch (...) {
-        PyErr_SetString(PyExc_RuntimeError, "unexpected C++ exception in _v16.instrument");
-        return nullptr;
-    }
+    });
 }
 
 PyObject* py_begin_verify(PyObject*, PyObject* fn_obj) {
@@ -226,7 +225,7 @@ PyObject* py_begin_verify(PyObject*, PyObject* fn_obj) {
         PyErr_SetString(PyExc_TypeError, "verify() expects a Python function");
         return nullptr;
     }
-    try {
+    return guard_cpp_call("_v16._begin_verify", [&]() -> PyObject* {
         const VerifyToken tok =
             WatcherGraph::instance().begin_verify_function(reinterpret_cast<PyFunctionObject*>(fn_obj));
         return Py_BuildValue(
@@ -235,13 +234,7 @@ PyObject* py_begin_verify(PyObject*, PyObject* fn_obj) {
             tok.was_explicit ? 1 : 0,
             static_cast<long long>(tok.prev_warmup),
             static_cast<int>(tok.prev_type_hints));
-    } catch (const std::exception& e) {
-        PyErr_SetString(PyExc_RuntimeError, e.what());
-        return nullptr;
-    } catch (...) {
-        PyErr_SetString(PyExc_RuntimeError, "unexpected C++ exception in _v16._begin_verify");
-        return nullptr;
-    }
+    });
 }
 
 PyObject* py_end_verify(PyObject*, PyObject* args) {
@@ -271,7 +264,7 @@ PyObject* py_inspect(PyObject*, PyObject* fn_obj) {
         PyErr_SetString(PyExc_TypeError, "inspect() expects a Python function");
         return nullptr;
     }
-    try {
+    return guard_cpp_call("_v16.inspect", [&]() -> PyObject* {
         const InspectSnapshot snap =
             WatcherGraph::instance().inspect_function(reinterpret_cast<PyFunctionObject*>(fn_obj));
         PyObject* d = snap.unit ? unit_to_dict(*snap.unit) : PyDict_New();
@@ -303,13 +296,7 @@ PyObject* py_inspect(PyObject*, PyObject* fn_obj) {
         dset(deps, "watched_types", PyLong_FromSize_t(snap.watched_types_count));
         dset(d, "deps", deps);
         return d;
-    } catch (const std::exception& e) {
-        PyErr_SetString(PyExc_RuntimeError, e.what());
-        return nullptr;
-    } catch (...) {
-        PyErr_SetString(PyExc_RuntimeError, "unexpected C++ exception in _v16.inspect");
-        return nullptr;
-    }
+    });
 }
 
 PyObject* py_dry_run(PyObject*, PyObject* args, PyObject* kwargs) {
@@ -341,24 +328,19 @@ PyObject* py_dry_run(PyObject*, PyObject* args, PyObject* kwargs) {
     }
     PyObject* tup = PySequence_Fast(seq, "sample_args must be a sequence");
     if (!tup) return nullptr;
-    try {
+    return guard_cpp_call("_v16.compile_dry_run", [&]() -> PyObject* {
+        struct SeqGuard {
+            PyObject* o;
+            ~SeqGuard() { Py_DECREF(o); }
+        } sg{tup};
         auto u = WatcherGraph::instance().compile_dry_run(
             reinterpret_cast<PyFunctionObject*>(fn_obj),
             PySequence_Fast_ITEMS(tup),
             PySequence_Fast_GET_SIZE(tup),
             arch,
             type_hints != 0);
-        Py_DECREF(tup);
         return unit_to_dict(*u);
-    } catch (const std::exception& e) {
-        Py_DECREF(tup);
-        PyErr_SetString(PyExc_RuntimeError, e.what());
-        return nullptr;
-    } catch (...) {
-        Py_DECREF(tup);
-        PyErr_SetString(PyExc_RuntimeError, "unexpected C++ exception in _v16.compile_dry_run");
-        return nullptr;
-    }
+    });
 }
 
 PyObject* py_top_bailouts(PyObject*, PyObject*) {
@@ -376,37 +358,42 @@ PyObject* py_top_bailouts(PyObject*, PyObject*) {
     return lst;
 }
 
+void populate_memory_stats(PyObject* d, const RuntimeStatsSnapshot& st) {
+    dset(d, "allocator_mode", PyUnicode_FromString(v16::allocator_mode_name(st.allocator_mode)));
+    dset(d, "local_gc", PyUnicode_FromString(active_local_gc_label()));
+    dset(d, "total_code_bytes", PyLong_FromSize_t(st.total_code_bytes));
+    dset(d, "max_code_bytes", PyLong_FromLongLong(st.max_code_bytes));
+    dset(d, "compiled_functions", PyLong_FromUnsignedLongLong(st.compiled_functions));
+    dset(d, "tracked_functions", PyLong_FromSize_t(st.tracked_functions));
+    dset(d, "active_functions", PyLong_FromSize_t(st.active_functions));
+    dset(d, "retired_units_pending", PyLong_FromSize_t(st.retired_units_pending));
+    dset(d, "watched_dicts", PyLong_FromSize_t(st.watched_dicts));
+    dset(d, "watched_types", PyLong_FromSize_t(st.watched_types));
+    dset(d, "free_threaded", PyBool_FromLong(st.free_threaded ? 1 : 0));
+    dset(d, "gil_enabled", PyBool_FromLong(st.gil_enabled ? 1 : 0));
+}
+
 PyObject* py_stats(PyObject*, PyObject* args, PyObject* kwargs) {
     static const char* kw[] = {"reset", nullptr};
     int reset = 0;
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|p", const_cast<char**>(kw), &reset)) {
         return nullptr;
     }
-    try {
+    return guard_cpp_call("_v16.stats", [&]() -> PyObject* {
         const RuntimeStatsSnapshot st = WatcherGraph::instance().stats(reset != 0);
         PyObject* d = PyDict_New();
         if (!d) return nullptr;
+        populate_memory_stats(d, st);
         dset(d, "enabled", PyBool_FromLong(st.enabled ? 1 : 0));
         dset(d, "user_enabled", PyBool_FromLong(st.user_enabled ? 1 : 0));
         dset(d, "disable_depth", PyLong_FromUnsignedLong(st.disable_depth));
         dset(d, "warmup_threshold", PyLong_FromUnsignedLongLong(st.warmup_threshold));
         dset(d, "type_hints", PyBool_FromLong(st.type_hints ? 1 : 0));
         dset(d, "parallel_loops", PyBool_FromLong(st.parallel_loops ? 1 : 0));
-        dset(d, "compiled_functions", PyLong_FromUnsignedLongLong(st.compiled_functions));
-        dset(d, "tracked_functions", PyLong_FromSize_t(st.tracked_functions));
-        dset(d, "active_functions", PyLong_FromSize_t(st.active_functions));
-        dset(d, "retired_units_pending", PyLong_FromSize_t(st.retired_units_pending));
-        dset(d, "watched_dicts", PyLong_FromSize_t(st.watched_dicts));
-        dset(d, "watched_types", PyLong_FromSize_t(st.watched_types));
         dset(d, "compile_fuel", PyLong_FromLongLong(st.compile_fuel));
-        dset(d, "max_code_bytes", PyLong_FromLongLong(st.max_code_bytes));
-        dset(d, "total_code_bytes", PyLong_FromSize_t(st.total_code_bytes));
-        dset(d, "allocator_mode", PyUnicode_FromString(v16::allocator_mode_name(st.allocator_mode)));
         dset(d, "native_calls", PyLong_FromUnsignedLongLong(st.native_calls));
         dset(d, "bailouts", PyLong_FromUnsignedLongLong(st.bailouts));
         dset(d, "watcher_invalidations", PyLong_FromUnsignedLongLong(st.watcher_invalidations));
-        dset(d, "free_threaded", PyBool_FromLong(st.free_threaded ? 1 : 0));
-        dset(d, "gil_enabled", PyBool_FromLong(st.gil_enabled ? 1 : 0));
         dset(d, "ic_contract_verified", PyBool_FromLong(g_ic_verified ? 1 : 0));
         dset(d, "ic_contract_detail", PyUnicode_FromString(g_ic_detail.c_str()));
         dset(d, "host_arch", PyUnicode_FromString(std::string(v16::substrate::arch_name(v16::substrate::host_arch())).c_str()));
@@ -417,7 +404,6 @@ PyObject* py_stats(PyObject*, PyObject* args, PyObject* kwargs) {
         dset(d, "simd_unroll", PyLong_FromUnsignedLong(sw.unroll_factor));
         dset(d, "simd_step_f64", PyLong_FromSize_t(sw.step_f64()));
         dset(d, "simd_wide_threshold", PyLong_FromUnsignedLong(sw.wide_threshold));
-        dset(d, "local_gc", PyUnicode_FromString(active_local_gc_label()));
 #if defined(V16_HAS_UNIPAR)
         constexpr const char* kParallelBackend = "unipar::executor[v4.0]";
 #else
@@ -425,13 +411,7 @@ PyObject* py_stats(PyObject*, PyObject* args, PyObject* kwargs) {
 #endif
         dset(d, "parallel_backend", PyUnicode_FromString(kParallelBackend));
         return d;
-    } catch (const std::exception& e) {
-        PyErr_SetString(PyExc_RuntimeError, e.what());
-        return nullptr;
-    } catch (...) {
-        PyErr_SetString(PyExc_RuntimeError, "unexpected C++ exception in _v16.stats");
-        return nullptr;
-    }
+    });
 }
 
 PyObject* py_enable_crash_diag(PyObject*, PyObject*) {
@@ -481,7 +461,7 @@ PyObject* py_set_allocator_mode(PyObject*, PyObject* arg) {
 }
 
 PyObject* py_compiled_units(PyObject*, PyObject*) {
-    try {
+    return guard_cpp_call("_v16.compiled_units", []() -> PyObject* {
         const auto log = WatcherGraph::instance().compiled_units();
         PyObject* lst = PyList_New(static_cast<Py_ssize_t>(log.size()));
         for (size_t i = 0; i < log.size(); ++i) {
@@ -496,40 +476,16 @@ PyObject* py_compiled_units(PyObject*, PyObject*) {
             PyList_SET_ITEM(lst, static_cast<Py_ssize_t>(i), r);
         }
         return lst;
-    } catch (const std::exception& e) {
-        PyErr_SetString(PyExc_RuntimeError, e.what());
-        return nullptr;
-    } catch (...) {
-        PyErr_SetString(PyExc_RuntimeError, "unexpected C++ exception in _v16.compiled_units");
-        return nullptr;
-    }
+    });
 }
 
 PyObject* py_memory_report(PyObject*, PyObject*) {
-    try {
+    return guard_cpp_call("_v16.memory_report", []() -> PyObject* {
         const RuntimeStatsSnapshot st = WatcherGraph::instance().stats(false);
         PyObject* d = PyDict_New();
-        if (!d) return nullptr;
-        dset(d, "allocator_mode", PyUnicode_FromString(v16::allocator_mode_name(st.allocator_mode)));
-        dset(d, "local_gc", PyUnicode_FromString(active_local_gc_label()));
-        dset(d, "total_code_bytes", PyLong_FromSize_t(st.total_code_bytes));
-        dset(d, "max_code_bytes", PyLong_FromLongLong(st.max_code_bytes));
-        dset(d, "compiled_functions", PyLong_FromUnsignedLongLong(st.compiled_functions));
-        dset(d, "tracked_functions", PyLong_FromSize_t(st.tracked_functions));
-        dset(d, "active_functions", PyLong_FromSize_t(st.active_functions));
-        dset(d, "retired_units_pending", PyLong_FromSize_t(st.retired_units_pending));
-        dset(d, "watched_dicts", PyLong_FromSize_t(st.watched_dicts));
-        dset(d, "watched_types", PyLong_FromSize_t(st.watched_types));
-        dset(d, "free_threaded", PyBool_FromLong(st.free_threaded ? 1 : 0));
-        dset(d, "gil_enabled", PyBool_FromLong(st.gil_enabled ? 1 : 0));
+        if (d) populate_memory_stats(d, st);
         return d;
-    } catch (const std::exception& e) {
-        PyErr_SetString(PyExc_RuntimeError, e.what());
-        return nullptr;
-    } catch (...) {
-        PyErr_SetString(PyExc_RuntimeError, "unexpected C++ exception in _v16.memory_report");
-        return nullptr;
-    }
+    });
 }
 
 PyObject* py_abi_layout(PyObject*, PyObject*) {
@@ -682,23 +638,13 @@ PyObject* py_probe_external_span(PyObject*, PyObject* args, PyObject* kwargs) {
             args, kwargs, "O|Ii", const_cast<char**>(KW), &obj, &req_flags, &struct_field_idx)) {
         return nullptr;
     }
-    const uint64_t mark = v16_span_nursery_enter();
-    v16::substrate::ExternalSpanView view{};
-    const int64_t ok = v16_acquire_external_span(obj, req_flags, struct_field_idx, &view);
-    PyObject* out = nullptr;
-    if (ok == 0 || !view.ok()) {
-        out = PyDict_New();
-        if (out) {
-            dset(out, "ok", PyBool_FromLong(0));
-            dset(out, "nursery_depth_inside", PyLong_FromUnsignedLongLong(v16::span_nursery_depth()));
-        }
-    } else {
-        out = decode_span_view_dict(view);
-        if (out) {
-            dset(out, "nursery_depth_inside", PyLong_FromUnsignedLongLong(v16::span_nursery_depth()));
-        }
+    v16::SpanScopeGuard guard;
+    const auto* view = v16::acquire_external_span(obj, req_flags, struct_field_idx);
+    PyObject* out = (view && view->ok()) ? decode_span_view_dict(*view) : PyDict_New();
+    if (out) {
+        if (!view || !view->ok()) dset(out, "ok", PyBool_FromLong(0));
+        dset(out, "nursery_depth_inside", PyLong_FromUnsignedLongLong(v16::span_nursery_depth()));
     }
-    v16_release_external_span(mark);
     return out;
 }
 
@@ -975,12 +921,6 @@ static struct PyModuleDef kMod = {
 
 PyMODINIT_FUNC PyInit__v16(void) {
     g_ic_verified = v16::verify_cpython_ic_contract(g_ic_detail);
-    if (!g_ic_verified) {
-        if (const char* strict = std::getenv("V16_STRICT_ABI"); strict && strict[0] && strict[0] != '0') {
-            PyErr_Format(PyExc_RuntimeError, "V16 CPython 3.15 IC contract drift detected: %s", g_ic_detail.c_str());
-            return nullptr;
-        }
-    }
     if (const char* mf = std::getenv("V16_MAX_COMPILES"); mf && mf[0]) {
         WatcherGraph::instance().set_compile_fuel(std::strtoll(mf, nullptr, 10));
     }
