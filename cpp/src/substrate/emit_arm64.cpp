@@ -288,6 +288,9 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
                  "adr x20, R_CONST");
     }
 
+    // `st` must be an AArch64 scaled unsigned-offset store base with bit 24 = 1 and opc[0] = 0
+    // (STR Xt = 0xF9000000, STR Dt = 0xFD000000, STR Qt = 0x3D800000): setting bit 22 (0x00400000)
+    // selects the matching LDR, and clearing bit 24 (- 0x01000000) yields unscaled STUR/LDUR.
     auto rw_mem = [&](uint32_t    st,
                       bool        ld,
                       uint8_t     sh,
