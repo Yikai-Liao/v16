@@ -13,8 +13,7 @@
  *   - Exception-preserving LIFO `TlsSpanNursery` (`PyErr_GetRaisedException`/`SetRaisedException`).
  *
  * Caller contract:
- *   Acquire spans on an attached Python thread inside a `SpanScopeGuard` (or matched
- *   `v16_acquire_external_span` / `v16_release_external_span` watermark pair). Returned
+ *   Acquire spans on an attached Python thread inside a `SpanScopeGuard`. Returned
  *   `ExternalSpanView` values remain valid until `span_nursery_leave(mark)`.
  *
  * Failure semantics:
@@ -45,7 +44,6 @@ struct V16SpanProtocolV1 {
     void (*release_span)(PyObject* obj, void* token) noexcept;
 };
 
-[[nodiscard]] uint64_t span_nursery_enter() noexcept;
 [[nodiscard]] uint64_t span_nursery_depth() noexcept;
 void span_nursery_leave(uint64_t mark) noexcept;
 
@@ -69,20 +67,10 @@ struct ArrowStreamHandle;
 struct SpanScopeGuard {
     uint64_t mark = 0;
 
-    SpanScopeGuard() noexcept : mark(span_nursery_enter()) {}
+    SpanScopeGuard() noexcept : mark(span_nursery_depth()) {}
     ~SpanScopeGuard() noexcept { span_nursery_leave(mark); }
     SpanScopeGuard(const SpanScopeGuard&) = delete;
     SpanScopeGuard& operator=(const SpanScopeGuard&) = delete;
 };
 
 } // namespace v16
-
-extern "C" {
-
-uint64_t v16_span_nursery_enter() noexcept;
-int64_t v16_acquire_external_span(
-    PyObject* obj, uint32_t req_flags, int32_t struct_field_idx,
-    v16::substrate::ExternalSpanView* out_view) noexcept;
-void v16_release_external_span(uint64_t mark) noexcept;
-
-} // extern "C"

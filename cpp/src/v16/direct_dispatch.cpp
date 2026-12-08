@@ -13,10 +13,8 @@
 
 #include "substrate/compile_arena.hpp"
 #include "substrate/executable_pool.hpp"
-#include "substrate/mach_ir.hpp"
 #include "entry_stub_table.hpp"
 #include "v16/flat_ssa.hpp"
-#include "v16/runtime_stats.hpp"
 
 namespace v16 {
 
@@ -134,7 +132,6 @@ bool materialize_unit_bundle(
     }
     unit.hot.expected_nargs = static_cast<int32_t>(unit.expected_nargs);
     unit.self_native_fn = unit.exec_handle.entry_as<void*>(0);
-    unit.vectorcall_entry = nullptr;
     unit.vectorcall_code_bytes = STUB_SLOT_BYTES;
     unit.has_inner_exec = (inner_art != nullptr);
     return unit.self_native_fn != nullptr;

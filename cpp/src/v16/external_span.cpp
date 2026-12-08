@@ -54,13 +54,17 @@ struct ArrowStreamHandle {
     uint32_t req_flags = 0u;
     bool released = false;
 
-    void teardown() noexcept {
-        if (released) return;
-        released = true;
+    void release_batch() noexcept {
         if (batch.release) {
             batch.release(&batch);
             batch.release = nullptr;
         }
+    }
+
+    void teardown() noexcept {
+        if (released) return;
+        released = true;
+        release_batch();
         if (stream_schema.release) {
             stream_schema.release(&stream_schema);
             stream_schema.release = nullptr;
@@ -316,6 +320,18 @@ bool parse_arrow_array_view(
 
     const uint8_t* parent_val_bits = nullptr;
     uint8_t parent_bit_off = 0u;
+    auto resolve_validity = [&](const ArrowArray* a, int64_t off, const uint8_t*& out_bits,
+                                uint8_t& out_boff) noexcept -> bool {
+        if (a->null_count == 0) return true;
+        if (a->n_buffers >= 1 && a->buffers && a->buffers[0] != nullptr) {
+            if ((req_flags & SPAN_REQ_REJECT_NULLS) != 0u) return false;
+            out_bits =
+                static_cast<const uint8_t*>(a->buffers[0]) + (static_cast<uint64_t>(off) >> 3u);
+            out_boff = static_cast<uint8_t>(off & 7);
+            return true;
+        }
+        return a->null_count < 0;
+    };
 
     if (std::strcmp(schema->format, "+s") == 0) {
         // Depth-1 StructArray extraction (reject nested "+s" or out-of-range child index).
@@ -336,17 +352,8 @@ bool parse_arrow_array_view(
         if (!checked_add_i64(arr->offset, arr->length, parent_end)) return false;
         if (child->length < parent_end) return false;
         if (!checked_add_i64(arr->offset, child->offset, total_offset)) return false;
-
-        if (len > 0 && arr->null_count != 0) {
-            if (arr->n_buffers >= 1 && arr->buffers && arr->buffers[0] != nullptr) {
-                if ((req_flags & SPAN_REQ_REJECT_NULLS) != 0u) return false;
-                // ABI Fix #1: dedicated parent_validity_bits (NEVER alias aux_data!).
-                parent_val_bits = static_cast<const uint8_t*>(arr->buffers[0]) +
-                                  (static_cast<uint64_t>(arr->offset) >> 3u);
-                parent_bit_off = static_cast<uint8_t>(arr->offset & 7);
-            } else if (arr->null_count > 0) {
-                return false;
-            }
+        if (len > 0 && !resolve_validity(arr, arr->offset, parent_val_bits, parent_bit_off)) {
+            return false;
         }
 
         leaf_schema = child_schema;
@@ -381,18 +388,7 @@ bool parse_arrow_array_view(
 
     out.parent_validity_bits = parent_val_bits;
     out.parent_bit_offset = parent_bit_off;
-
-    // Child/array validity bitmap indexed by total_offset.
-    if (leaf->null_count != 0) {
-        if (leaf->buffers[0] != nullptr) {
-            if ((req_flags & SPAN_REQ_REJECT_NULLS) != 0u) return false;
-            out.validity_bits = static_cast<const uint8_t*>(leaf->buffers[0]) +
-                                (static_cast<uint64_t>(total_offset) >> 3u);
-            out.bit_offset = static_cast<uint8_t>(total_offset & 7);
-        } else if (leaf->null_count > 0) {
-            return false;
-        }
-    }
+    if (!resolve_validity(leaf, total_offset, out.validity_bits, out.bit_offset)) return false;
 
     if (!leaf->buffers[1]) return false;
 
@@ -472,20 +468,23 @@ const ExternalSpanView* try_acquire_custom_protocol(
     return &ticket->view;
 }
 
-const ExternalSpanView* try_acquire_arrow_array(
-    PyObject* obj, uint32_t req_flags, int32_t struct_field_idx) noexcept {
+PyObject* call_optional_noargs(PyObject* obj, const char* attr) noexcept {
     PyObject* method = nullptr;
-    const int has_attr = PyObject_GetOptionalAttrString(obj, "__arrow_c_array__", &method);
+    const int has_attr = PyObject_GetOptionalAttrString(obj, attr, &method);
     if (has_attr <= 0 || !method) {
         if (has_attr < 0) PyErr_Clear();
         return nullptr;
     }
     PyObject* res = PyObject_CallNoArgs(method);
     Py_DECREF(method);
-    if (!res) {
-        PyErr_Clear();
-        return nullptr;
-    }
+    if (!res) PyErr_Clear();
+    return res;
+}
+
+const ExternalSpanView* try_acquire_arrow_array(
+    PyObject* obj, uint32_t req_flags, int32_t struct_field_idx) noexcept {
+    PyObject* res = call_optional_noargs(obj, "__arrow_c_array__");
+    if (!res) return nullptr;
     if (!PyTuple_Check(res) || PyTuple_GET_SIZE(res) != 2) {
         Py_DECREF(res);
         return nullptr;
@@ -598,8 +597,6 @@ const ExternalSpanView* try_acquire_pep3118(
 
 } // namespace
 
-uint64_t span_nursery_enter() noexcept { return tls_span_nursery().depth(); }
-
 uint64_t span_nursery_depth() noexcept { return tls_span_nursery().depth(); }
 
 void span_nursery_leave(uint64_t mark) noexcept { tls_span_nursery().unwind_to(mark); }
@@ -618,18 +615,8 @@ const ExternalSpanView* acquire_external_span(
 
 ArrowStreamHandle* acquire_arrow_stream(PyObject* obj, uint32_t req_flags) noexcept {
     if (!obj || (req_flags & SPAN_REQ_WRITABLE) != 0u) return nullptr;
-    PyObject* method = nullptr;
-    const int has_attr = PyObject_GetOptionalAttrString(obj, "__arrow_c_stream__", &method);
-    if (has_attr <= 0 || !method) {
-        if (has_attr < 0) PyErr_Clear();
-        return nullptr;
-    }
-    PyObject* cap = PyObject_CallNoArgs(method);
-    Py_DECREF(method);
-    if (!cap) {
-        PyErr_Clear();
-        return nullptr;
-    }
+    PyObject* cap = call_optional_noargs(obj, "__arrow_c_stream__");
+    if (!cap) return nullptr;
     if (!PyCapsule_IsValid(cap, "arrow_array_stream")) {
         Py_DECREF(cap);
         return nullptr;
@@ -669,18 +656,11 @@ int64_t advance_arrow_stream_batch(
     if (!handle || handle->released || !handle->stream || !out_view) return -1;
     *out_view = ExternalSpanView{};
 
-    if (handle->batch.release) {
-        handle->batch.release(&handle->batch);
-        handle->batch.release = nullptr;
-    }
+    handle->release_batch();
     std::memset(&handle->batch, 0, sizeof(ArrowArray));
 
-    const int rc = handle->stream->get_next(handle->stream, &handle->batch);
-    if (rc != 0) {
-        if (handle->batch.release) {
-            handle->batch.release(&handle->batch);
-            handle->batch.release = nullptr;
-        }
+    if (handle->stream->get_next(handle->stream, &handle->batch) != 0) {
+        handle->release_batch();
         return -1;
     }
     if (handle->batch.release == nullptr) {
@@ -690,30 +670,10 @@ int64_t advance_arrow_stream_batch(
     if (!parse_arrow_array_view(
             &handle->stream_schema, &handle->batch, handle->req_flags, struct_field_idx,
             *out_view)) {
-        handle->batch.release(&handle->batch);
-        handle->batch.release = nullptr;
+        handle->release_batch();
         return -1;
     }
     return 1;
 }
 
 } // namespace v16
-
-extern "C" {
-
-uint64_t v16_span_nursery_enter() noexcept { return v16::span_nursery_enter(); }
-
-int64_t v16_acquire_external_span(
-    PyObject* obj, uint32_t req_flags, int32_t struct_field_idx,
-    v16::substrate::ExternalSpanView* out_view) noexcept {
-    if (!out_view) return 0;
-    *out_view = v16::substrate::ExternalSpanView{};
-    const auto* view = v16::acquire_external_span(obj, req_flags, struct_field_idx);
-    if (!view || !view->ok()) return 0;
-    *out_view = *view;
-    return 1;
-}
-
-void v16_release_external_span(uint64_t mark) noexcept { v16::span_nursery_leave(mark); }
-
-} // extern "C"
