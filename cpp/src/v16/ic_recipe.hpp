@@ -5,9 +5,9 @@
  * Unified CacheIR-Lite `IcRecipe` — Single Source of Semantics for C++ PICs and `MidSsa`.
  *
  * Hides:
- *   - Compact 18-opcode linear `IcRecipe` IR (`GuardType`, `GuardTypeVer`, `GuardGenericGetAttr`,
+ *   - Compact 17-opcode linear `IcRecipe` IR (`GuardType`, `GuardTypeVer`, `GuardGenericGetAttr`,
  *     `GuardNoManagedDict`, `GuardInlineValid`, `GuardInlineAbsent`, `GuardInlineKeyEq`,
- *     `GuardSwarShape`, `GuardFuncVer`, `LoadFixedSlot`, `StoreFixedSlot`, `LoadInlineSlot`,
+ *     `GuardSwarShape`, `LoadFixedSlot`, `StoreFixedSlot`, `LoadInlineSlot`,
  *     `StoreInlineSlot`, `LoadSwarSlot`, `StoreSwarSlot`, `LoadDescrMethod`, `CallVectorcall`);
  *   - 3-way `LOAD_METHOD` specialization (slotted no-dict / GIL inline negative `dk_version`
  *     + `dk_nentries` cache / 48 B SWAR negative slot cache);
@@ -53,7 +53,6 @@ enum class IcOp : uint8_t {
     GuardInlineAbsent,
     GuardInlineKeyEq,
     GuardSwarShape,
-    GuardFuncVer,
     LoadFixedSlot,
     StoreFixedSlot,
     LoadInlineSlot,
@@ -100,14 +99,12 @@ struct IcRecipe {
     IcMethodShadowMode shadow_mode = IcMethodShadowMode::SlowCheck;
     uint8_t op_count = 0;
     uint8_t can_store = 0;
-    uint8_t pad_[3]{};
 
     PyTypeObject* guarded_tp = nullptr;
     uint32_t guarded_ver = 0;
     int32_t byte_off = 0;
     int32_t valid_off = 0;
     uint16_t slot_idx = 0;
-    uint16_t pad2_ = 0;
 
     // 3-way LOAD_METHOD negative-cache metadata derived from the exact same recipe build:
     const void* shadow_dk_ptr = nullptr;

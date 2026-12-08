@@ -46,6 +46,7 @@ inline void arena_leave(uint64_t mark) noexcept {
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -440,7 +441,28 @@ inline bool verify_cpython_ic_contract(std::string& out_detail) noexcept {
 
 inline int64_t& tls_rec_depth() noexcept { thread_local int64_t d = 0; return d; }
 
+inline int64_t replace_owned_slot(PyObject** slot, PyObject* nv) noexcept {
+    if (!nv) return 0;
+    PyObject* old = *slot;
+    *slot = nv;
+    Py_XDECREF(old);
+    return 1;
+}
 #if !defined(Py_GIL_DISABLED)
+inline const v16::AttrPicEntry* resolve_attr_pic_entry(
+    v16::AttrPicSite* site, PyTypeObject* tp, bool for_store) noexcept {
+    const uint32_t ver = tp->tp_version_tag;
+    if (__builtin_expect(ver == 0u, 0)) return nullptr;
+    for (int i = 0; i < 4; ++i) {
+        auto& e = site->entries[i];
+        if (e.tp == tp)
+            return (__builtin_expect(e.tp_ver == ver, 1) ||
+                    v16::ic::populate_attr_pic_entry(*site, i, tp, for_store)) ? &e : nullptr;
+        if (!e.tp) return v16::ic::populate_attr_pic_entry(*site, i, tp, for_store) ? &e : nullptr;
+    }
+    return nullptr;
+}
+
 struct PicUnitRetireState {
     uint32_t depth = 0;
     std::vector<std::shared_ptr<v16::CompiledPyUnit>> deferred;
@@ -726,18 +748,14 @@ inline int64_t v16_rt_list_all_exact_f64(PyObject* o) noexcept {
     return 1;
 }
 inline int64_t v16_rt_list_store_f64_slow(PyObject* lo, int64_t idx, uint64_t bits) noexcept {
-    double d = 0.0; std::memcpy(&d, &bits, 8);
-    PyObject* nf = PyFloat_FromDouble(d); if (!nf) return 0;
-    auto* lst = reinterpret_cast<PyListObject*>(lo);
-    PyObject* old = lst->ob_item[idx]; lst->ob_item[idx] = nf; Py_DECREF(old);
-    return 1;
+    return v16::rt::replace_owned_slot(
+        &reinterpret_cast<PyListObject*>(lo)->ob_item[idx],
+        PyFloat_FromDouble(std::bit_cast<double>(bits)));
 }
 inline int64_t v16_rt_slot_store_f64_slow(PyObject* o, int64_t off, uint64_t bits) noexcept {
-    double d = 0.0; std::memcpy(&d, &bits, 8);
-    PyObject* nf = PyFloat_FromDouble(d); if (!nf) return 0;
-    auto* sl = reinterpret_cast<PyObject**>(reinterpret_cast<char*>(o) + off);
-    PyObject* old = *sl; *sl = nf; Py_XDECREF(old);
-    return 1;
+    return v16::rt::replace_owned_slot(
+        reinterpret_cast<PyObject**>(reinterpret_cast<char*>(o) + off),
+        PyFloat_FromDouble(std::bit_cast<double>(bits)));
 }
 
 inline int64_t   v16_rt_setattr(PyObject* o, PyObject* name, PyObject* v) noexcept { return PyObject_SetAttr(o, name, v) == 0 ? 1 : 0; }
@@ -930,43 +948,19 @@ inline PyObject* v16_rt_new_heap_instance(PyTypeObject* tp, PyObject* const* nam
 
 inline PyObject* v16_rt_pic_getattr(PyObject* obj, v16::AttrPicSite* site, PyObject** fallback_slot) noexcept {
 #if !defined(Py_GIL_DISABLED)
-    PyTypeObject* tp = Py_TYPE(obj);
-    const uint32_t ver = tp->tp_version_tag;
-    if (__builtin_expect(ver != 0u, 1)) {
-        for (int i = 0; i < 4; ++i) {
-            auto& e = site->entries[i];
-            if (e.tp == tp) {
-                if (__builtin_expect(e.tp_ver != ver, 0)) {
-                    if (!v16::ic::populate_attr_pic_entry(*site, i, tp, false)) break;
-                }
-                const char* base = reinterpret_cast<const char*>(obj);
-                if (e.kind == 1u) {
-                    if (__builtin_expect(
-                            *reinterpret_cast<const void* const*>(base + v16::abi::MANAGED_DICT_OFF) == nullptr &&
-                            *reinterpret_cast<const uint8_t*>(base + e.valid_off) != 0u, 1)) {
-                        PyObject* v = *reinterpret_cast<PyObject* const*>(base + e.byte_off);
-                        if (__builtin_expect(v != nullptr, 1)) return v;
-                    }
-                } else if (e.kind == 2u) {
-                    PyObject* v = *reinterpret_cast<PyObject* const*>(base + e.byte_off);
-                    if (__builtin_expect(v != nullptr, 1)) return v;
-                } else if (e.kind == 3u && e.swar_shape) {
-                    bool miss = false;
-                    PyObject* v = v16::swar::read_slot_for_pic(
-                        obj, static_cast<const v16::swar::SwarShapeDescriptor*>(e.swar_shape),
-                        e.slot_idx, fallback_slot, miss);
-                    if (!miss) return v;
-                }
-                break;
-            }
-            if (e.tp == nullptr) {
-                if (v16::ic::populate_attr_pic_entry(*site, i, tp, false) && e.recipe) {
-                    bool hit = false;
-                    PyObject* v = v16::ic::exec_getattr_recipe(*e.recipe, obj, fallback_slot, hit);
-                    if (hit) return v;
-                }
-                break;
-            }
+    if (const auto* e = v16::rt::resolve_attr_pic_entry(site, Py_TYPE(obj), false)) {
+        const char* b = reinterpret_cast<const char*>(obj);
+        const bool ok1 = e->kind == 1u &&
+            *reinterpret_cast<const void* const*>(b + v16::abi::MANAGED_DICT_OFF) == nullptr &&
+            *reinterpret_cast<const uint8_t*>(b + e->valid_off) != 0u;
+        if (ok1 || e->kind == 2u) {
+            if (PyObject* v = *reinterpret_cast<PyObject* const*>(b + e->byte_off)) return v;
+        } else if (e->kind == 3u && e->swar_shape) {
+            bool miss = false;
+            PyObject* v = v16::swar::read_slot_for_pic(
+                obj, static_cast<const v16::swar::SwarShapeDescriptor*>(e->swar_shape),
+                e->slot_idx, fallback_slot, miss);
+            if (!miss) return v;
         }
     }
 #endif
@@ -977,48 +971,27 @@ inline PyObject* v16_rt_pic_getattr(PyObject* obj, v16::AttrPicSite* site, PyObj
         PyErr_SetString(PyExc_SystemError, "v16_rt_pic_getattr missing fallback_slot");
         return nullptr;
     }
-    PyObject* prev = *fallback_slot;
-    *fallback_slot = owned;
-    Py_XDECREF(prev);
+    v16::rt::replace_owned_slot(fallback_slot, owned);
     return owned;
 }
 
 inline int64_t v16_rt_pic_setattr(PyObject* obj, v16::AttrPicSite* site, PyObject* val) noexcept {
 #if !defined(Py_GIL_DISABLED)
     PyTypeObject* tp = Py_TYPE(obj);
-    const uint32_t ver = tp->tp_version_tag;
-    if (__builtin_expect(ver != 0u, 1)) {
-        for (int i = 0; i < 4; ++i) {
-            auto& e = site->entries[i];
-            if (e.tp == nullptr) {
-                if (!v16::ic::populate_attr_pic_entry(*site, i, tp, true)) break;
-            }
-            if (e.tp == tp) {
-                if (__builtin_expect(e.tp_ver != ver, 0)) {
-                    if (!v16::ic::populate_attr_pic_entry(*site, i, tp, true)) break;
-                }
-                if (__builtin_expect(e.can_store != 0u, 1)) {
-                    char* base = reinterpret_cast<char*>(obj);
-                    if (e.kind == 1u) {
-                        if (v16::core::store_inline_value_obj(obj, tp, e.byte_off, e.slot_idx, val)) {
-                            return 1;
-                        }
-                    } else if (e.kind == 2u) {
-                        auto* sp = reinterpret_cast<PyObject**>(base + e.byte_off);
-                        PyObject* old = *sp;
-                        Py_INCREF(val);
-                        *sp = val;
-                        Py_XDECREF(old);
-                        return 1;
-                    } else if (e.kind == 3u && e.swar_shape) {
-                        const int rc = v16::swar::write_slot_obj(
-                            obj, static_cast<const v16::swar::SwarShapeDescriptor*>(e.swar_shape),
-                            e.slot_idx, val);
-                        if (rc >= 0) return rc;
-                    }
-                }
-                break;
-            }
+    if (const auto* e = v16::rt::resolve_attr_pic_entry(site, tp, true);
+        e && __builtin_expect(e->can_store != 0u, 1)) {
+        if (e->kind == 1u &&
+            v16::core::store_inline_value_obj(obj, tp, e->byte_off, e->slot_idx, val)) return 1;
+        if (e->kind == 2u) {
+            Py_INCREF(val);
+            return v16::rt::replace_owned_slot(
+                reinterpret_cast<PyObject**>(reinterpret_cast<char*>(obj) + e->byte_off), val);
+        }
+        if (e->kind == 3u && e->swar_shape) {
+            const int rc = v16::swar::write_slot_obj(
+                obj, static_cast<const v16::swar::SwarShapeDescriptor*>(e->swar_shape),
+                e->slot_idx, val);
+            if (rc >= 0) return rc;
         }
     }
 #endif
@@ -1026,47 +999,27 @@ inline int64_t v16_rt_pic_setattr(PyObject* obj, v16::AttrPicSite* site, PyObjec
 }
 
 inline int64_t v16_rt_pic_setattr_f64(PyObject* obj, v16::AttrPicSite* site, uint64_t fbits) noexcept {
-    double d = 0.0;
-    std::memcpy(&d, &fbits, 8);
+    const double d = std::bit_cast<double>(fbits);
     PyTypeObject* tp = Py_TYPE(obj);
 #if !defined(Py_GIL_DISABLED)
-    const uint32_t ver = tp->tp_version_tag;
-    if (__builtin_expect(ver != 0u, 1)) {
-        for (int i = 0; i < 4; ++i) {
-            auto& e = site->entries[i];
-            if (e.tp == nullptr) {
-                if (!v16::ic::populate_attr_pic_entry(*site, i, tp, true)) break;
+    if (const auto* e = v16::rt::resolve_attr_pic_entry(site, tp, true);
+        e && __builtin_expect(e->can_store != 0u, 1)) {
+        if (e->kind == 1u) {
+            const int64_t r = v16::core::store_inline_value_f64(
+                obj, tp, e->byte_off, e->slot_idx, d);
+            if (r >= 0) return r;
+        } else if (e->kind == 2u) {
+            auto* sp = reinterpret_cast<PyObject**>(reinterpret_cast<char*>(obj) + e->byte_off);
+            if (*sp && PyFloat_CheckExact(*sp) && Py_REFCNT(*sp) == 1) {
+                reinterpret_cast<PyFloatObject*>(*sp)->ob_fval = d;
+                return 1;
             }
-            if (e.tp == tp) {
-                if (__builtin_expect(e.tp_ver != ver, 0)) {
-                    if (!v16::ic::populate_attr_pic_entry(*site, i, tp, true)) break;
-                }
-                if (__builtin_expect(e.can_store != 0u, 1)) {
-                    char* base = reinterpret_cast<char*>(obj);
-                    if (e.kind == 1u) {
-                        const int64_t r = v16::core::store_inline_value_f64(obj, tp, e.byte_off, e.slot_idx, d);
-                        if (r >= 0) return r;
-                    } else if (e.kind == 2u) {
-                        auto* sp = reinterpret_cast<PyObject**>(base + e.byte_off);
-                        PyObject* old = *sp;
-                        if (old && PyFloat_CheckExact(old) && Py_REFCNT(old) == 1) {
-                            reinterpret_cast<PyFloatObject*>(old)->ob_fval = d;
-                            return 1;
-                        }
-                        PyObject* nf = PyFloat_FromDouble(d);
-                        if (!nf) return 0;
-                        *sp = nf;
-                        Py_XDECREF(old);
-                        return 1;
-                    } else if (e.kind == 3u && e.swar_shape) {
-                        const int rc = v16::swar::write_slot_f64(
-                            obj, static_cast<const v16::swar::SwarShapeDescriptor*>(e.swar_shape),
-                            e.slot_idx, d);
-                        if (rc >= 0) return rc;
-                    }
-                }
-                break;
-            }
+            return v16::rt::replace_owned_slot(sp, PyFloat_FromDouble(d));
+        } else if (e->kind == 3u && e->swar_shape) {
+            const int rc = v16::swar::write_slot_f64(
+                obj, static_cast<const v16::swar::SwarShapeDescriptor*>(e->swar_shape),
+                e->slot_idx, d);
+            if (rc >= 0) return rc;
         }
     }
 #else
@@ -1090,27 +1043,12 @@ inline int64_t v16_rt_pic_setattr_f64(PyObject* obj, v16::AttrPicSite* site, uin
 inline int64_t v16_rt_pic_setattr_i64(PyObject* obj, v16::AttrPicSite* site, int64_t ival) noexcept {
     PyTypeObject* tp = Py_TYPE(obj);
 #if !defined(Py_GIL_DISABLED)
-    const uint32_t ver = tp->tp_version_tag;
-    if (__builtin_expect(ver != 0u, 1)) {
-        for (int i = 0; i < 4; ++i) {
-            auto& e = site->entries[i];
-            if (e.tp == nullptr) {
-                if (!v16::ic::populate_attr_pic_entry(*site, i, tp, true)) break;
-            }
-            if (e.tp == tp) {
-                if (__builtin_expect(e.tp_ver != ver, 0)) {
-                    if (!v16::ic::populate_attr_pic_entry(*site, i, tp, true)) break;
-                }
-                if (e.can_store != 0u && e.kind == 3u && e.swar_shape) {
-                    // Zero-boxing direct SWAR Int64 slot store!
-                    const int rc = v16::swar::write_slot_i64(
-                        obj, static_cast<const v16::swar::SwarShapeDescriptor*>(e.swar_shape),
-                        e.slot_idx, ival);
-                    if (rc >= 0) return rc;
-                }
-                break;
-            }
-        }
+    if (const auto* e = v16::rt::resolve_attr_pic_entry(site, tp, true);
+        e && e->can_store != 0u && e->kind == 3u && e->swar_shape) {
+        const int rc = v16::swar::write_slot_i64(
+            obj, static_cast<const v16::swar::SwarShapeDescriptor*>(e->swar_shape),
+            e->slot_idx, ival);
+        if (rc >= 0) return rc;
     }
 #else
     if (v16::swar::has_swar_setattro(tp)) {
@@ -1386,11 +1324,8 @@ inline PyObject* v16_rt_alloc_list_uninit(int64_t n) noexcept { return PyList_Ne
 inline int64_t v16_rt_scatter_tile_f64(PyObject* list_obj, int64_t offset, const double* src, int64_t count) noexcept {
     auto* lst = reinterpret_cast<PyListObject*>(list_obj);
     for (int64_t i = 0; i < count; ++i) {
-        PyObject* f = PyFloat_FromDouble(src[i]);
-        if (!f) return 0;
-        PyObject* old = lst->ob_item[offset + i];
-        lst->ob_item[offset + i] = f;
-        Py_XDECREF(old);
+        if (!v16::rt::replace_owned_slot(&lst->ob_item[offset + i], PyFloat_FromDouble(src[i])))
+            return 0;
     }
     return 1;
 }
@@ -1508,13 +1443,9 @@ inline int64_t v16_rt_list_assign_slice_view(
 }
 
 inline int64_t v16_rt_slot_store_i64_fast(PyObject* obj, int64_t byte_off, int64_t val) noexcept {
-    PyObject* nv = v16::rt::fast_box_small_i64(val);
-    if (!nv) return 0;
-    auto* slot_p = reinterpret_cast<PyObject**>(reinterpret_cast<char*>(obj) + byte_off);
-    PyObject* old = *slot_p;
-    *slot_p = nv;
-    Py_XDECREF(old);
-    return 1;
+    return v16::rt::replace_owned_slot(
+        reinterpret_cast<PyObject**>(reinterpret_cast<char*>(obj) + byte_off),
+        v16::rt::fast_box_small_i64(val));
 }
 
 } // extern "C"
