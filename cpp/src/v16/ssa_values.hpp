@@ -86,7 +86,7 @@ struct BVal {
     uint16_t vreg = kInvalidVReg;
 
     bool has_ci = false, has_cf = false;
-    bool proven_schema = false;   // For PyObj from validated homogeneous object-list
+    bool proven_list_f64 = false; // True iff PyList_Type param entry-validated as all exact PyFloat
     bool borrowed = false;        // True iff PyObj is backed by live root/slot/container without nursery ref
     I64Bound i64_bound = I64Bound::Unknown;
     int64_t ci = 0;
@@ -144,16 +144,6 @@ struct VirtualObjState {
     bool escaped = false;
     uint16_t mat_vreg = kInvalidVReg;
 };
-
-inline double libm_eval1(LibmId id, double x) noexcept {
-    switch (id) {
-        case LibmId::Sin: return std::sin(x);   case LibmId::Cos: return std::cos(x);
-        case LibmId::Sqrt: return std::sqrt(x); case LibmId::Exp: return std::exp(x);
-        case LibmId::Log: return std::log(x);   case LibmId::Fabs: return std::fabs(x);
-        case LibmId::Tan: return std::tan(x);   case LibmId::Floor: return std::floor(x);
-        case LibmId::Ceil: return std::ceil(x); default: return x;
-    }
-}
 
 inline void* libm_fn_ptr(LibmId id) noexcept {
     using F1 = double (*)(double);
