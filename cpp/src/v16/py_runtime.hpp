@@ -178,10 +178,6 @@ inline PyObject* const* fast_small_int_table() noexcept {
     return TBL.data();
 }
 
-inline PyObject* const* small_int_table() noexcept {
-    return fast_small_int_table() + static_cast<size_t>(-SMALL_INT_MIN);
-}
-
 inline PyObject* fast_box_small_i64(int64_t v) noexcept {
     if (v >= SMALL_INT_MIN && v <= SMALL_INT_MAX) {
         return Py_NewRef(fast_small_int_table()[static_cast<size_t>(v - SMALL_INT_MIN)]);
@@ -442,16 +438,6 @@ inline bool verify_cpython_ic_contract(std::string& out_detail) noexcept {
     return ok;
 }
 
-// Thread-local LIFO Borrowed-Ref Nursery for branch-merged / complex PyObj expressions
-struct TlsRefPool {
-    std::vector<PyObject*> refs;
-    uint64_t enter() noexcept { return uint64_t(refs.size()); }
-    PyObject* keep(PyObject* o) noexcept { if (o) refs.push_back(o); return o; }
-    void leave(uint64_t m) noexcept {
-        while (refs.size() > size_t(m)) { PyObject* o = refs.back(); refs.pop_back(); Py_DECREF(o); }
-    }
-};
-inline TlsRefPool& tls_refs() noexcept { thread_local TlsRefPool p; return p; }
 inline int64_t& tls_rec_depth() noexcept { thread_local int64_t d = 0; return d; }
 
 #if !defined(Py_GIL_DISABLED)
@@ -485,9 +471,6 @@ inline PicUnitRetireState& pic_retire_state() noexcept {
 // ============================================================================
 extern "C" {
 
-inline uint64_t  v16_rt_ref_enter() noexcept { return v16::rt::tls_refs().enter(); }
-inline PyObject* v16_rt_ref_keep(PyObject* o) noexcept { return v16::rt::tls_refs().keep(o); }
-inline int64_t   v16_rt_ref_leave(uint64_t m) noexcept { v16::rt::tls_refs().leave(m); return 0; }
 inline int64_t   v16_rt_rec_enter() noexcept { int64_t& d = v16::rt::tls_rec_depth(); if (d >= 900) return 0; ++d; return 1; }
 inline int64_t   v16_rt_rec_leave() noexcept { --v16::rt::tls_rec_depth(); return 0; }
 inline int64_t   v16_rt_raise_rec_error() noexcept {
@@ -571,7 +554,6 @@ inline int64_t v16_rt_unbox_i64_slow(PyObject* o, int64_t* ok) noexcept {
     *ok = 1; return int64_t(v);
 }
 inline PyObject* v16_rt_box_i64(int64_t v) noexcept { return PyLong_FromLongLong(v); }
-inline PyObject* v16_rt_box_bool(int64_t b) noexcept { return Py_NewRef(b ? Py_True : Py_False); }
 inline PyObject* v16_rt_incref(PyObject* o) noexcept { Py_XINCREF(o); return o; }
 inline int64_t   v16_rt_decref(PyObject* o) noexcept { Py_XDECREF(o); return 0; }
 
@@ -737,14 +719,7 @@ inline int64_t v16_rt_slot_store_f64_slow(PyObject* o, int64_t off, uint64_t bit
     PyObject* old = *sl; *sl = nf; Py_XDECREF(old);
     return 1;
 }
-inline int64_t v16_rt_slot_store_i64_slow(PyObject* o, int64_t off, int64_t val) noexcept {
-    PyObject* ni = PyLong_FromLongLong(val); if (!ni) return 0;
-    auto* sl = reinterpret_cast<PyObject**>(reinterpret_cast<char*>(o) + off);
-    PyObject* old = *sl; *sl = ni; Py_XDECREF(old);
-    return 1;
-}
 
-inline PyObject* v16_rt_getattr(PyObject* o, PyObject* name) noexcept { return PyObject_GetAttr(o, name); }
 inline int64_t   v16_rt_setattr(PyObject* o, PyObject* name, PyObject* v) noexcept { return PyObject_SetAttr(o, name, v) == 0 ? 1 : 0; }
 inline PyObject* v16_rt_subscr(PyObject* c, PyObject* k) noexcept {
     if (PyDict_CheckExact(c)) {
@@ -836,9 +811,6 @@ inline int64_t v16_rt_truthy(PyObject* o) noexcept {
 
 inline PyObject* v16_rt_vectorcall(PyObject* fn, PyObject* const* args, int64_t nargs, PyObject* kwnames) noexcept {
     return PyObject_Vectorcall(fn, args, size_t(nargs), kwnames);
-}
-inline PyObject* v16_rt_vcmethod(PyObject* name, PyObject* const* args, int64_t total_args, PyObject* kwnames) noexcept {
-    return PyObject_VectorcallMethod(name, args, size_t(total_args) | PY_VECTORCALL_ARGUMENTS_OFFSET, kwnames);
 }
 inline PyObject* v16_rt_super_attr(PyObject* super_cls, PyObject* tp, PyObject* self, PyObject* name) noexcept {
     PyObject* sa[2] = {tp, self};
@@ -980,13 +952,15 @@ inline PyObject* v16_rt_pic_getattr(PyObject* obj, v16::AttrPicSite* site, PyObj
 #endif
     PyObject* owned = PyObject_GetAttr(obj, site->attr_name);
     if (!owned) return nullptr;
-    if (fallback_slot) {
-        PyObject* prev = *fallback_slot;
-        *fallback_slot = owned;
-        Py_XDECREF(prev);
-        return owned;
+    if (!fallback_slot) {
+        Py_DECREF(owned);
+        PyErr_SetString(PyExc_SystemError, "v16_rt_pic_getattr missing fallback_slot");
+        return nullptr;
     }
-    return v16::rt::tls_refs().keep(owned);
+    PyObject* prev = *fallback_slot;
+    *fallback_slot = owned;
+    Py_XDECREF(prev);
+    return owned;
 }
 
 inline int64_t v16_rt_pic_setattr(PyObject* obj, v16::AttrPicSite* site, PyObject* val) noexcept {
@@ -1334,16 +1308,6 @@ inline int64_t v16_rt_isinstance(PyObject* inst, PyObject* cls) noexcept {
     return (r < 0) ? -1 : int64_t(r);
 }
 
-inline int64_t v16_rt_py_to_i64(PyObject* o, int64_t* ok_out) noexcept {
-    if (PyLong_CheckExact(o) && !PyBool_Check(o)) {
-        int ov = 0;
-        long long v = PyLong_AsLongLongAndOverflow(o, &ov);
-        if (!ov) { *ok_out = 1; return int64_t(v); }
-    }
-    *ok_out = 0;
-    return 0;
-}
-
 inline uint64_t v16_rt_arena_enter() noexcept {
 #if defined(V16_HAS_DCT8)
     return v16::rt::detail::arena_enter();
@@ -1463,28 +1427,6 @@ inline double v16_rt_py_to_f64(PyObject* o, int64_t* ok_out) noexcept {
     return v;
 }
 
-inline int64_t v16_rt_list_store_i64(PyObject* lst_o, int64_t idx, int64_t val) noexcept {
-    if (PyList_CheckExact(lst_o)) {
-        auto* lst = reinterpret_cast<PyListObject*>(lst_o);
-        const Py_ssize_t n = Py_SIZE(lst);
-        int64_t adj = (idx < 0) ? (idx + n) : idx;
-        if (adj >= 0 && adj < n) {
-            PyObject* nv = v16::rt::fast_box_small_i64(val);
-            if (!nv) return 0;
-            PyObject* old = lst->ob_item[adj];
-            lst->ob_item[adj] = nv;
-            Py_DECREF(old);
-            return 1;
-        }
-    }
-    PyObject* ko = PyLong_FromLongLong(idx);
-    PyObject* vo = PyLong_FromLongLong(val);
-    int rc = (ko && vo) ? PyObject_SetItem(lst_o, ko, vo) : -1;
-    Py_XDECREF(ko);
-    Py_XDECREF(vo);
-    return rc == 0 ? 1 : 0;
-}
-
 inline PyObject* v16_rt_list_slice_full(PyObject* cont) noexcept {
     if (PyList_CheckExact(cont)) return PyList_GetSlice(cont, 0, PY_SSIZE_T_MAX);
     PyObject* sl = PySlice_New(Py_None, Py_None, Py_None);
@@ -1589,47 +1531,6 @@ inline int64_t v16_rt_slot_store_i64_fast(PyObject* obj, int64_t byte_off, int64
     PyObject* old = *slot_p;
     *slot_p = nv;
     Py_XDECREF(old);
-    return 1;
-}
-
-inline int64_t v16_rt_validate_obj_list(
-    PyObject* list_obj, PyTypeObject* elem_tp,
-    const int32_t* f64_offs, int64_t n_f64,
-    const int32_t* i64_offs, int64_t n_i64) noexcept {
-    if (!list_obj || !PyList_CheckExact(list_obj) || !elem_tp) return 0;
-    const Py_ssize_t n = Py_SIZE(list_obj);
-    PyObject** items = reinterpret_cast<PyListObject*>(list_obj)->ob_item;
-    const bool inline_vals = (elem_tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) != 0;
-#if defined(Py_GIL_DISABLED)
-    if (inline_vals) return 0;
-#endif
-    const Py_ssize_t bsz = elem_tp->tp_basicsize;
-    for (Py_ssize_t i = 0; i < n; ++i) {
-        PyObject* el = items[i];
-        if (!el || Py_TYPE(el) != elem_tp) return 0;
-        const char* base = reinterpret_cast<const char*>(el);
-#if !defined(Py_GIL_DISABLED)
-        if (inline_vals) {
-            uint8_t valid = *reinterpret_cast<const uint8_t*>(base + bsz + v16::abi::PYDICTV_VALID_OFF);
-            if (!valid) return 0;
-        }
-#else
-        (void)bsz;
-#endif
-        for (int64_t k = 0; k < n_f64; ++k) {
-            PyObject* fv = *reinterpret_cast<PyObject* const*>(base + f64_offs[k]);
-            if (!fv || !PyFloat_CheckExact(fv)) return 0;
-        }
-        for (int64_t k = 0; k < n_i64; ++k) {
-            PyObject* iv = *reinterpret_cast<PyObject* const*>(base + i64_offs[k]);
-            if (!iv || !PyLong_CheckExact(iv) || PyBool_Check(iv)) return 0;
-            auto* lo = reinterpret_cast<PyLongObject*>(iv);
-            if ((lo->long_value.lv_tag >> 3) > 2) {
-                int ov = 0; (void)PyLong_AsLongLongAndOverflow(iv, &ov);
-                if (ov) return 0;
-            }
-        }
-    }
     return 1;
 }
 

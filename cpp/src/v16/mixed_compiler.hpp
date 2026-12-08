@@ -8,29 +8,13 @@
 
 namespace v16::detail {
 
-struct ClsAttrKey {
-    PyTypeObject* tp = nullptr;
-    std::string_view name;
-    bool operator==(const ClsAttrKey& o) const noexcept { return tp == o.tp && name == o.name; }
-};
-
-struct ClsAttrKeyHash {
-    uint64_t operator()(const ClsAttrKey& k) const noexcept {
-        const uint64_t h1 = v16::substrate::detail::ArenaKeyHash<PyTypeObject*>{}(k.tp);
-        const uint64_t h2 = v16::substrate::detail::ArenaKeyHash<std::string_view>{}(k.name);
-        return v16::substrate::detail::arena_mix64(h1 ^ (h2 + 0x9E3779B97F4A7C15ULL));
-    }
-};
-
-using ClsAttrScalarMap = v16::substrate::ArenaHashMap<ClsAttrKey, ValType, ClsAttrKeyHash>;
-
 enum class HomeKind : uint8_t { None = 0, Int64, Float64, Bool, BorrowedObj, PySlot };
 
 struct LocalHome {
     HomeKind kind = HomeKind::None;
     uint16_t vreg = kInvalidVReg; // For Int64 / Float64 / Bool / BorrowedObj
     int pyslot = -1;              // For PySlot
-    bool proven_schema = false;
+    bool proven_list_f64 = false;
     I64Bound i64_bound = I64Bound::Unknown;
     PyObject* known_const = nullptr;
     PyTypeObject* exact_tp = nullptr;
@@ -168,8 +152,7 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
     const ArenaVec<uint8_t>& flt_acc,
     std::span<const LocalHome> param_homes,
     const ArenaHashMap<std::string_view, ValType>* attr_scalar_map = nullptr,
-    const ArenaHashMap<std::string_view, BVal>* hoisted_self = nullptr,
-    const ClsAttrScalarMap* cls_attr_scalars = nullptr) noexcept {
+    const ArenaHashMap<std::string_view, BVal>* hoisted_self = nullptr) noexcept {
     const int nloc = co->co_nlocalsplus;
     ArenaVec<LocalHome> out_h(arena);
     ArenaVec<uint8_t> force_ps(arena);
@@ -206,7 +189,6 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
         ValType evt = ValType::Unknown;
         PyTypeObject* exact_tp = nullptr;
         PyObject* sample_inst = nullptr;
-        bool proven_schema = false;
     };
 
     auto home_to_tag = [](const LocalHome& h, int slot, bool opt_pass0) -> Tag {
@@ -222,7 +204,6 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
         Tag t{slot == 0 ? TagKind::SelfRef : TagKind::Obj};
         t.exact_tp = h.exact_tp;
         t.sample_inst = h.sample_inst;
-        t.proven_schema = h.proven_schema;
         t.evt = h.elem_vt;
         return t;
     };
@@ -248,7 +229,6 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
             nh.kind = HomeKind::PySlot;
             nh.exact_tp = (t.k == TagKind::SingleBoolList || t.k == TagKind::SingleObjList) ? &PyList_Type : t.exact_tp;
             nh.sample_inst = t.sample_inst;
-            nh.proven_schema = t.proven_schema;
             nh.elem_vt = t.evt;
         }
 
@@ -261,12 +241,11 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
                 if (ps.elem_vt != nh.elem_vt) ps.elem_vt = ValType::Unknown;
                 if (ps.exact_tp != nh.exact_tp) {
                     ps.exact_tp = nullptr;
-                    ps.proven_schema = false;
                     ps.sample_inst = nullptr;
-                } else {
-                    ps.proven_schema = ps.proven_schema && nh.proven_schema;
-                    if (ps.sample_inst != nh.sample_inst) ps.sample_inst = nullptr;
+                } else if (ps.sample_inst != nh.sample_inst) {
+                    ps.sample_inst = nullptr;
                 }
+                ps.proven_list_f64 = ps.proven_list_f64 && nh.proven_list_f64;
                 return ps;
             }
             return cur;
@@ -409,15 +388,8 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
                                         else {
                                             rt.exact_tp = hv->exact_tp;
                                             rt.sample_inst = hv->sample_inst;
-                                            rt.proven_schema = hv->proven_schema;
                                             rt.evt = hv->elem_vt;
                                         }
-                                    }
-                                } else if (recv.proven_schema && recv.exact_tp && cls_attr_scalars) {
-                                    if (const ValType* fv = cls_attr_scalars->find(ClsAttrKey{recv.exact_tp, an})) {
-                                        if (*fv == ValType::Float64) rt.k = TagKind::Flt;
-                                        else if (*fv == ValType::Int64) rt.k = TagKind::Int;
-                                        else if (*fv == ValType::Bool) rt.k = TagKind::Bool;
                                     }
                                 }
                             } else if (an == "sin" || an == "cos" || an == "sqrt" ||
@@ -532,10 +504,6 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
                     if (sq.k == TagKind::RangeSeq || sq.k == TagKind::IntListSeq || sq.k == TagKind::SingleIntList) elem.k = TagKind::Int;
                     else if (sq.k == TagKind::FltListSeq || sq.k == TagKind::SingleFltList) elem.k = TagKind::Flt;
                     else if (sq.k == TagKind::EnumFltSeq || sq.k == TagKind::EnumIntSeq) elem = sq;
-                    else if (sq.exact_tp == &PyList_Type && sq.proven_schema && sq.sample_inst) {
-                        elem.exact_tp = reinterpret_cast<PyTypeObject*>(sq.sample_inst);
-                        elem.proven_schema = true;
-                    }
                     (void)loop_iter_tags.push_back(elem);
                     push_t(elem); push_t({TagKind::NullPad});
                     break;
@@ -549,7 +517,6 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
                     if (ct.k == TagKind::IntListSeq || ct.k == TagKind::FltListSeq) push_t(ct);
                     else if (ct.exact_tp == &PyList_Type) {
                         Tag lt{TagKind::Obj}; lt.exact_tp = &PyList_Type; lt.evt = ct.evt;
-                        lt.proven_schema = ct.proven_schema; lt.sample_inst = ct.sample_inst;
                         push_t(lt);
                     } else push_t({TagKind::Obj});
                     break;
@@ -572,12 +539,6 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
                             push_t({TagKind::Int});
                         } else if (lt.evt == ValType::Bool) {
                             push_t({TagKind::Bool});
-                        } else if (lt.exact_tp == &PyList_Type && lt.proven_schema && lt.sample_inst &&
-                                   (rt.k == TagKind::Int || rt.k == TagKind::Bool)) {
-                            Tag et{TagKind::Obj};
-                            et.exact_tp = reinterpret_cast<PyTypeObject*>(lt.sample_inst);
-                            et.proven_schema = true;
-                            push_t(et);
                         } else {
                             push_t({TagKind::Obj});
                         }
