@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -13,8 +14,7 @@ namespace v16::substrate {
 
 enum class BailoutReason : uint8_t {
     None = 0, TypeGuardMismatch = 1, Int64Overflow = 2, ZeroDivision = 3,
-    BoundsOrRangeFallback = 4, WatcherInvalidated = 5, CalleeException = 6,
-    NonContiguousBuffer = 7, KeywordOrVarargsFallback = 8,
+    BoundsOrRangeFallback = 4, WatcherInvalidated = 5, KeywordOrVarargsFallback = 8,
 };
 
 constexpr std::string_view bailout_reason_name(BailoutReason r) noexcept {
@@ -25,8 +25,6 @@ constexpr std::string_view bailout_reason_name(BailoutReason r) noexcept {
         case BailoutReason::ZeroDivision:             return "ZERO_DIVISION";
         case BailoutReason::BoundsOrRangeFallback:    return "BOUNDS_OR_RANGE_FALLBACK";
         case BailoutReason::WatcherInvalidated:       return "WATCHER_INVALIDATED";
-        case BailoutReason::CalleeException:          return "CALLEE_EXCEPTION";
-        case BailoutReason::NonContiguousBuffer:      return "NON_CONTIGUOUS_BUFFER";
         case BailoutReason::KeywordOrVarargsFallback: return "KEYWORD_OR_VARARGS_FALLBACK";
     }
     return "UNKNOWN";
