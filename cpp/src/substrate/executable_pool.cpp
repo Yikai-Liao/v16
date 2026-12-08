@@ -9,7 +9,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
-#include <sstream>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <vector>
@@ -53,7 +52,6 @@ struct ExecutableSlab {
     size_t cap = 0;
     pid_t owner_pid = 0;
     int memfd = -1;
-    bool is_subpaged = false;
     uint32_t total_live_allocs = 0;
     std::mutex rw_mu;
     CodeSubPage subpages[K_SUBPAGES_PER_SLAB]{};
@@ -85,18 +83,14 @@ struct PoolState {
     CodeSubPage* cur_subpage = nullptr;
     CodeSubPage* free_head = nullptr;
     size_t active_slabs = 0;
-    size_t free_subpage_count = 0;
     size_t recycled_subpages = 0;
-    size_t total_live_allocs = 0;
     pid_t pool_pid = 0;
     std::atomic<bool> destroyed{false};
 
     void clear_locked() noexcept {
         cur_subpage = nullptr;
         free_head = nullptr;
-        free_subpage_count = 0;
         active_slabs = 0;
-        total_live_allocs = 0;
         std::shared_ptr<ExecutableSlab> cur = std::move(slab_head);
         while (cur) {
             std::shared_ptr<ExecutableSlab> nxt = std::move(cur->pool_next);
@@ -231,78 +225,40 @@ void jit_crash_sigaction(int sig, siginfo_t* info, void* uctx_raw) noexcept {
     std::raise(sig);
 }
 
-void init_slab_subpages(ExecutableSlab& slab) noexcept {
-    slab.is_subpaged = true;
-    for (uint32_t i = 0; i < K_SUBPAGES_PER_SLAB; ++i) {
-        slab.subpages[i].owner = &slab;
-        slab.subpages[i].idx = i;
-        slab.subpages[i].used = 0;
-        slab.subpages[i].live_allocs = 0;
-        slab.subpages[i].in_freelist = false;
-        slab.subpages[i].next_free = nullptr;
-    }
-}
-
-#if defined(__linux__)
-std::shared_ptr<ExecutableSlab> allocate_linux_memfd_slab(size_t min_bytes, pid_t pid) noexcept {
-    const size_t pg = host_page_size();
-    const size_t cap = std::max<size_t>(K_SLAB_BYTES, (min_bytes + pg - 1u) & ~(pg - 1u));
-#if defined(SYS_memfd_create)
-    const int fd = static_cast<int>(::syscall(SYS_memfd_create, "v16_jit_slab", MFD_CLOEXEC));
-    if (fd >= 0) {
-        if (::ftruncate(fd, static_cast<off_t>(cap)) == 0) {
-            // Strict W^X: map ONLY `PROT_READ | PROT_EXEC` (zero writable virtual alias!).
-            // Code bytes are staged into a private buffer and copied via `pwrite(fd, ...)`,
-            // eliminating per-compile `mprotect` VMA splits, page faults, and TLB shootdowns.
-            void* rx = ::mmap(nullptr, cap, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
-            if (rx != MAP_FAILED) {
-                auto slab = std::make_shared<ExecutableSlab>();
-                slab->rx_base = static_cast<uint8_t*>(rx);
-                slab->cap = cap;
-                slab->owner_pid = pid;
-                slab->memfd = fd;
-                return slab;
-            }
-        }
-        ::close(fd);
-    }
-#endif
-    (void)pid;
-    return nullptr;
-}
-#endif
-
 std::shared_ptr<ExecutableSlab> allocate_subpaged_slab(pid_t pid) noexcept {
+    void* rx = MAP_FAILED;
+    int memfd = -1;
 #if defined(__APPLE__) && defined(__aarch64__)
-    void* mem = ::mmap(nullptr, K_SLAB_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC,
-                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
-    if (mem == MAP_FAILED) return nullptr;
-    auto slab = std::make_shared<ExecutableSlab>();
-    slab->rx_base = static_cast<uint8_t*>(mem);
-    slab->cap = K_SLAB_BYTES;
-    slab->owner_pid = pid;
-    init_slab_subpages(*slab);
-    return slab;
+    rx = ::mmap(nullptr, K_SLAB_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
 #elif defined(__APPLE__)
-    // macOS x86_64: NEVER allocate RWX; start PROT_NONE and toggle only newly reserved OS pages RW->RX.
-    void* mem = ::mmap(nullptr, K_SLAB_BYTES, PROT_NONE,
-                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mem == MAP_FAILED) return nullptr;
+    // macOS x86_64: NEVER allocate RWX; start PROT_NONE and toggle only reserved OS pages RW->RX.
+    rx = ::mmap(nullptr, K_SLAB_BYTES, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#elif defined(__linux__) && defined(SYS_memfd_create)
+    memfd = static_cast<int>(::syscall(SYS_memfd_create, "v16_jit_slab", MFD_CLOEXEC));
+    if (memfd >= 0) {
+        // Strict W^X: map ONLY `PROT_READ | PROT_EXEC` (zero writable virtual alias);
+        // code bytes are staged privately and copied via `pwrite(memfd, ...)`.
+        if (::ftruncate(memfd, static_cast<off_t>(K_SLAB_BYTES)) == 0) {
+            rx = ::mmap(nullptr, K_SLAB_BYTES, PROT_READ | PROT_EXEC, MAP_SHARED, memfd, 0);
+        }
+        if (rx == MAP_FAILED) {
+            ::close(memfd);
+            memfd = -1;
+        }
+    }
+#endif
+    if (rx == MAP_FAILED) return nullptr;
     auto slab = std::make_shared<ExecutableSlab>();
-    slab->rx_base = static_cast<uint8_t*>(mem);
+    slab->rx_base = static_cast<uint8_t*>(rx);
     slab->cap = K_SLAB_BYTES;
     slab->owner_pid = pid;
-    init_slab_subpages(*slab);
+    slab->memfd = memfd;
+    for (uint32_t i = 0; i < K_SUBPAGES_PER_SLAB; ++i) {
+        slab->subpages[i].owner = slab.get();
+        slab->subpages[i].idx = i;
+    }
     return slab;
-#elif defined(__linux__)
-    auto slab = allocate_linux_memfd_slab(K_SLAB_BYTES, pid);
-    if (!slab) return nullptr;
-    init_slab_subpages(*slab);
-    return slab;
-#else
-    (void)pid;
-    return nullptr;
-#endif
 }
 
 struct BundleLayout {
@@ -398,13 +354,6 @@ void register_symbols(uint8_t* rx_dst, std::span<const CodeEntrySpec> entries,
     }
 }
 
-std::shared_ptr<ExecutableSlab> find_slab_ref_locked(const PoolState& p, const ExecutableSlab* target) noexcept {
-    for (auto cur = p.slab_head; cur; cur = cur->pool_next) {
-        if (cur.get() == target) return cur;
-    }
-    return nullptr;
-}
-
 bool reserve_subpage_slot(size_t bytes, pid_t cur_pid, std::shared_ptr<ExecutableSlab>& out_slab,
                           uint32_t& out_sp_idx, size_t& out_off_in_slab) noexcept {
     auto& p = pool_state();
@@ -422,7 +371,6 @@ bool reserve_subpage_slot(size_t bytes, pid_t cur_pid, std::shared_ptr<Executabl
             sp->next_free = nullptr;
             sp->in_freelist = false;
             sp->used = 0u;
-            --p.free_subpage_count;
             p.cur_subpage = sp;
         } else {
             auto fresh = allocate_subpaged_slab(cur_pid);
@@ -437,21 +385,25 @@ bool reserve_subpage_slot(size_t bytes, pid_t cur_pid, std::shared_ptr<Executabl
                 fsp.next_free = p.free_head;
                 fsp.in_freelist = true;
                 p.free_head = &fsp;
-                ++p.free_subpage_count;
             }
             sp = &raw_slab->subpages[0];
             p.cur_subpage = sp;
         }
     }
 
-    out_slab = find_slab_ref_locked(p, sp->owner);
+    out_slab.reset();
+    for (auto cur = p.slab_head; cur; cur = cur->pool_next) {
+        if (cur.get() == sp->owner) {
+            out_slab = cur;
+            break;
+        }
+    }
     if (!out_slab) return false;
     out_sp_idx = sp->idx;
     out_off_in_slab = size_t(sp->idx) * K_CODE_SUBPAGE_BYTES + size_t(sp->used);
     sp->used += static_cast<uint32_t>(bytes);
     ++sp->live_allocs;
     ++out_slab->total_live_allocs;
-    ++p.total_live_allocs;
     return true;
 }
 
@@ -460,7 +412,7 @@ bool reserve_subpage_slot(size_t bytes, pid_t cur_pid, std::shared_ptr<Executabl
 namespace detail {
 
 void free_subpage(ExecutableSlab* slab, uint32_t subpage_idx) noexcept {
-    if (!slab || !slab->is_subpaged || subpage_idx >= K_SUBPAGES_PER_SLAB) return;
+    if (!slab || subpage_idx >= K_SUBPAGES_PER_SLAB || !slab->subpages[subpage_idx].owner) return;
     auto& p = pool_state();
     if (p.destroyed.load(std::memory_order_acquire)) return;
 
@@ -474,7 +426,6 @@ void free_subpage(ExecutableSlab* slab, uint32_t subpage_idx) noexcept {
         if (sp.live_allocs == 0u) return;
         --sp.live_allocs;
         if (slab->total_live_allocs > 0u) --slab->total_live_allocs;
-        if (p.total_live_allocs > 0u) --p.total_live_allocs;
 
         if (sp.live_allocs == 0u) {
             sp.used = 0u;
@@ -483,7 +434,6 @@ void free_subpage(ExecutableSlab* slab, uint32_t subpage_idx) noexcept {
                 sp.next_free = p.free_head;
                 sp.in_freelist = true;
                 p.free_head = &sp;
-                ++p.free_subpage_count;
             }
         }
 
@@ -499,7 +449,6 @@ void free_subpage(ExecutableSlab* slab, uint32_t subpage_idx) noexcept {
                     *pp = rem->next_free;
                     rem->next_free = nullptr;
                     rem->in_freelist = false;
-                    if (p.free_subpage_count > 0u) --p.free_subpage_count;
                 } else {
                     pp = &(*pp)->next_free;
                 }
@@ -527,13 +476,7 @@ ExecutablePoolStats executable_pool_stats() noexcept {
     if (p.pool_pid != 0 && p.pool_pid != ::getpid()) {
         return ExecutablePoolStats{};
     }
-    return ExecutablePoolStats{
-        K_CODE_SUBPAGE_BYTES,
-        p.active_slabs,
-        p.free_subpage_count,
-        p.recycled_subpages,
-        p.total_live_allocs,
-    };
+    return ExecutablePoolStats{K_CODE_SUBPAGE_BYTES, p.active_slabs, p.recycled_subpages};
 }
 
 void install_jit_crash_handler() noexcept {
@@ -547,24 +490,6 @@ void install_jit_crash_handler() noexcept {
     ::sigaction(SIGILL, &sa, nullptr);
 }
 
-std::string symbolize_jit_pc(uintptr_t pc) {
-    std::lock_guard<std::mutex> lk(g_sym_mu);
-    const size_t n = std::min<size_t>(g_sym_count.load(std::memory_order_acquire), K_MAX_CRASH_SYMS);
-    for (size_t i = n; i-- > 0;) {
-        const auto& e = g_sym_ring[i];
-        if (pc >= e.start_pc && pc < e.end_pc) {
-            std::ostringstream oss;
-            const uint32_t off = uint32_t(pc - e.start_pc);
-            oss << e.name << "+0x" << std::hex << off << std::dec;
-            for (const auto& d : e.disasm) {
-                if (d.code_offset == off) oss << " [L" << d.py_line << ": " << d.mnemonic << "]";
-            }
-            return oss.str();
-        }
-    }
-    return "external_or_unknown";
-}
-
 ExecutableCode materialize(std::span<const CodeEntrySpec> entries) noexcept {
     try {
         BundleLayout layout;
@@ -574,25 +499,28 @@ ExecutableCode materialize(std::span<const CodeEntrySpec> entries) noexcept {
         }
 
         std::shared_ptr<ExecutableSlab> slab;
-        uint32_t subpage_idx = K_INVALID_SUBPAGE;
+        uint32_t subpage_idx = detail::K_INVALID_SUBPAGE;
         uint8_t* rx_dst = nullptr;
-
-#if defined(__APPLE__) || defined(__linux__)
-        ensure_fork_guards();
-        const pid_t cur_pid = ::getpid();
-        size_t off_in_slab = 0;
+        pid_t cur_pid = 0;
 
         struct SubpageLease {
             std::shared_ptr<ExecutableSlab>* slab = nullptr;
-            uint32_t subpage_idx = K_INVALID_SUBPAGE;
+            uint32_t subpage_idx = detail::K_INVALID_SUBPAGE;
             ~SubpageLease() noexcept {
-                if (slab && *slab && subpage_idx != K_INVALID_SUBPAGE) {
+                if (slab && *slab && subpage_idx != detail::K_INVALID_SUBPAGE) {
                     detail::free_subpage(slab->get(), subpage_idx);
                 }
             }
-            void disarm() noexcept { slab = nullptr; subpage_idx = K_INVALID_SUBPAGE; }
+            void disarm() noexcept {
+                slab = nullptr;
+                subpage_idx = detail::K_INVALID_SUBPAGE;
+            }
         } lease;
 
+#if defined(__APPLE__) || defined(__linux__)
+        ensure_fork_guards();
+        cur_pid = ::getpid();
+        size_t off_in_slab = 0;
         size_t reserve_bytes = layout.total_bytes;
 #if defined(__APPLE__) && !defined(__aarch64__)
         // On macOS x86_64, align each sub-page allocation to OS page granularity (4 KiB) so
@@ -659,62 +587,46 @@ ExecutableCode materialize(std::span<const CodeEntrySpec> entries) noexcept {
             __builtin___clear_cache(reinterpret_cast<char*>(rx_dst),
                                     reinterpret_cast<char*>(rx_dst) + layout.total_bytes);
 #endif
-        } else {
-            // Oversized bundle (> 64 KiB) or memfd-unavailable fallback: dedicated single-use mapping.
+        }
+#endif
+
+        if (!rx_dst) {
+            // Oversized bundle (> 64 KiB) or fallback: dedicated single-use W^X mapping.
             const size_t pg = host_page_size();
             const size_t cap = (layout.total_bytes + pg - 1u) & ~(pg - 1u);
 #if defined(__APPLE__) && defined(__aarch64__)
             void* mem = ::mmap(nullptr, cap, PROT_READ | PROT_WRITE | PROT_EXEC,
                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
             if (mem == MAP_FAILED) return {};
-            auto isolated = std::make_shared<ExecutableSlab>();
-            isolated->rx_base = static_cast<uint8_t*>(mem);
-            isolated->cap = cap;
-            isolated->owner_pid = cur_pid;
+            slab = std::make_shared<ExecutableSlab>();
+            slab->rx_base = static_cast<uint8_t*>(mem);
+            slab->cap = cap;
+            slab->owner_pid = cur_pid;
             {
                 JitWriteGuard write_guard;
-                write_and_relocate_bundle(isolated->rx_base, entries, layout);
+                write_and_relocate_bundle(slab->rx_base, entries, layout);
             }
-            ::sys_icache_invalidate(isolated->rx_base, layout.total_bytes);
-            slab = std::move(isolated);
-            rx_dst = slab->rx_base;
+            ::sys_icache_invalidate(slab->rx_base, layout.total_bytes);
 #else
-            void* mem = ::mmap(nullptr, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            void* mem = ::mmap(nullptr, cap, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (mem == MAP_FAILED) return {};
-            auto isolated = std::make_shared<ExecutableSlab>();
-            isolated->rx_base = static_cast<uint8_t*>(mem);
-            isolated->cap = cap;
-            isolated->owner_pid = cur_pid;
-            write_and_relocate_bundle(isolated->rx_base, entries, layout);
+            slab = std::make_shared<ExecutableSlab>();
+            slab->rx_base = static_cast<uint8_t*>(mem);
+            slab->cap = cap;
+            slab->owner_pid = cur_pid;
+            write_and_relocate_bundle(slab->rx_base, entries, layout);
             if (::mprotect(mem, cap, PROT_READ | PROT_EXEC) != 0) return {};
             __builtin___clear_cache(reinterpret_cast<char*>(mem),
                                     reinterpret_cast<char*>(mem) + layout.total_bytes);
-            slab = std::move(isolated);
+#endif
             rx_dst = slab->rx_base;
-#endif
         }
-#else
-        const size_t pg = host_page_size();
-        const size_t cap = (layout.total_bytes + pg - 1u) & ~(pg - 1u);
-        void* mem = ::mmap(nullptr, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (mem == MAP_FAILED) return {};
-        auto isolated = std::make_shared<ExecutableSlab>();
-        isolated->rx_base = static_cast<uint8_t*>(mem);
-        isolated->cap = cap;
-        write_and_relocate_bundle(isolated->rx_base, entries, layout);
-        if (::mprotect(mem, cap, PROT_READ | PROT_EXEC) != 0) return {};
-        __builtin___clear_cache(reinterpret_cast<char*>(mem),
-                                reinterpret_cast<char*>(mem) + layout.total_bytes);
-        slab = std::move(isolated);
-        rx_dst = slab->rx_base;
-#endif
 
         register_symbols(rx_dst, entries, layout);
         void* entry_ptrs[K_MAX_BUNDLE_ENTRIES]{};
         for (size_t i = 0; i < entries.size(); ++i) entry_ptrs[i] = rx_dst + layout.entry_off[i];
-#if defined(__APPLE__) || defined(__linux__)
         lease.disarm();
-#endif
         return ExecutableCode(std::move(slab), subpage_idx, layout.total_code_bytes,
                               std::span<void* const>(entry_ptrs, entries.size()));
     } catch (...) {

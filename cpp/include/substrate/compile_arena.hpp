@@ -29,6 +29,7 @@
 #include <span>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 #include <dct8/lexical_arena.hpp>
 
@@ -49,7 +50,6 @@ public:
 
     [[nodiscard]] bool oom() const noexcept { return oom_; }
     [[nodiscard]] size_t bytes_used() const noexcept { return used_bytes_; }
-    [[nodiscard]] size_t max_bytes() const noexcept { return max_bytes_; }
     void mark_oom() noexcept { oom_ = true; }
 
     /**
@@ -112,14 +112,6 @@ public:
         void* p = alloc_bytes(count * sizeof(T), kAlign);
         if (!p) return {};
         return std::span<T>(static_cast<T*>(p), count);
-    }
-
-    template <typename T>
-    requires(std::is_trivially_copyable_v<T> && std::is_trivially_destructible_v<T>)
-    [[nodiscard]] std::span<T> alloc_zeroed(size_t count) noexcept {
-        auto sp = alloc_array<T>(count);
-        if (!sp.empty()) std::memset(sp.data(), 0, sp.size_bytes());
-        return sp;
     }
 
     [[nodiscard]] const char* dup_cstr(std::string_view sv) noexcept {
@@ -273,7 +265,6 @@ public:
     [[nodiscard]] T* data() noexcept { return data_; }
     [[nodiscard]] const T* data() const noexcept { return data_; }
     [[nodiscard]] size_t size() const noexcept { return size_; }
-    [[nodiscard]] size_t capacity() const noexcept { return cap_; }
     [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
 
     [[nodiscard]] T* begin() noexcept { return data_; }
@@ -344,6 +335,21 @@ struct ArenaKeyHash {
     }
 };
 
+struct EmptyVal {};
+
+template <typename K, typename V>
+struct ArenaSlot {
+    K key;
+    V val;
+    uint8_t occupied;
+};
+
+template <typename K>
+struct ArenaSlot<K, EmptyVal> {
+    K key;
+    uint8_t occupied;
+};
+
 } // namespace detail
 
 template <typename K, typename V, typename Hash = detail::ArenaKeyHash<K>>
@@ -352,12 +358,7 @@ class ArenaHashMap {
                   "ArenaHashMap key must be trivially copyable and destructible");
     static_assert(std::is_trivially_copyable_v<V> && std::is_trivially_destructible_v<V>,
                   "ArenaHashMap value must be trivially copyable and destructible");
-
-    struct Slot {
-        K key;
-        V val;
-        uint8_t occupied;
-    };
+    using Slot = detail::ArenaSlot<K, V>;
 
 public:
     ArenaHashMap() noexcept = default;
@@ -367,21 +368,17 @@ public:
     ArenaHashMap& operator=(const ArenaHashMap&) = delete;
 
     ArenaHashMap(ArenaHashMap&& other) noexcept
-        : arena_(other.arena_), slots_(other.slots_), size_(other.size_), cap_(other.cap_) {
-        other.slots_ = nullptr;
-        other.size_ = 0;
-        other.cap_ = 0;
-    }
+        : arena_(other.arena_),
+          slots_(std::exchange(other.slots_, nullptr)),
+          size_(std::exchange(other.size_, 0)),
+          cap_(std::exchange(other.cap_, 0)) {}
 
     ArenaHashMap& operator=(ArenaHashMap&& other) noexcept {
         if (this != &other) {
             arena_ = other.arena_;
-            slots_ = other.slots_;
-            size_ = other.size_;
-            cap_ = other.cap_;
-            other.slots_ = nullptr;
-            other.size_ = 0;
-            other.cap_ = 0;
+            slots_ = std::exchange(other.slots_, nullptr);
+            size_ = std::exchange(other.size_, 0);
+            cap_ = std::exchange(other.cap_, 0);
         }
         return *this;
     }
@@ -391,87 +388,78 @@ public:
     [[nodiscard]] size_t size() const noexcept { return size_; }
     [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
 
-    void clear() noexcept {
-        if (slots_ && cap_ > 0) std::memset(slots_, 0, cap_ * sizeof(Slot));
-        size_ = 0;
+    [[nodiscard]] V* find(const K& key) noexcept
+        requires(!std::is_same_v<V, detail::EmptyVal>)
+    {
+        Slot* s = find_slot(key);
+        return s ? &s->val : nullptr;
     }
 
-    [[nodiscard]] V* find(const K& key) noexcept {
-        if (size_ == 0 || cap_ == 0) return nullptr;
-        const size_t mask = cap_ - 1u;
-        size_t idx = static_cast<size_t>(Hash{}(key)) & mask;
-        while (slots_[idx].occupied) {
-            if (slots_[idx].key == key) return &slots_[idx].val;
-            idx = (idx + 1u) & mask;
-        }
-        return nullptr;
+    [[nodiscard]] const V* find(const K& key) const noexcept
+        requires(!std::is_same_v<V, detail::EmptyVal>)
+    {
+        const Slot* s = find_slot(key);
+        return s ? &s->val : nullptr;
     }
 
-    [[nodiscard]] const V* find(const K& key) const noexcept {
-        if (size_ == 0 || cap_ == 0) return nullptr;
-        const size_t mask = cap_ - 1u;
-        size_t idx = static_cast<size_t>(Hash{}(key)) & mask;
-        while (slots_[idx].occupied) {
-            if (slots_[idx].key == key) return &slots_[idx].val;
-            idx = (idx + 1u) & mask;
-        }
-        return nullptr;
-    }
+    [[nodiscard]] bool contains(const K& key) const noexcept { return find_slot(key) != nullptr; }
 
-    [[nodiscard]] bool contains(const K& key) const noexcept { return find(key) != nullptr; }
-
-    [[nodiscard]] V* insert_or_assign(const K& key, const V& val) noexcept {
-        if (V* existing = find(key)) {
-            *existing = val;
-            return existing;
-        }
-        if (cap_ == 0 || (size_ + 1u) > (cap_ >> 1u)) {
-            if (cap_ > (std::numeric_limits<size_t>::max() >> 1u)) {
-                if (arena_) arena_->mark_oom();
-                return nullptr;
+    [[nodiscard]] bool insert(const K& key, [[maybe_unused]] const V& val) noexcept {
+        Slot* dst = find_slot(key);
+        if (!dst) {
+            if (cap_ == 0 || (size_ + 1u) > (cap_ >> 1u)) {
+                if (cap_ > (std::numeric_limits<size_t>::max() >> 1u)) {
+                    if (arena_) arena_->mark_oom();
+                    return false;
+                }
+                if (!rehash(cap_ == 0 ? 16u : (cap_ << 1u))) return false;
             }
-            if (!rehash(cap_ == 0 ? 16u : (cap_ << 1u))) return nullptr;
+            dst = probe(slots_, cap_, key);
+            dst->key = key;
+            dst->occupied = 1u;
+            ++size_;
         }
-        const size_t mask = cap_ - 1u;
-        size_t idx = static_cast<size_t>(Hash{}(key)) & mask;
-        while (slots_[idx].occupied) {
-            idx = (idx + 1u) & mask;
-        }
-        slots_[idx].key = key;
-        slots_[idx].val = val;
-        slots_[idx].occupied = 1u;
-        ++size_;
-        return &slots_[idx].val;
-    }
-
-    [[nodiscard]] bool insert(const K& key, const V& val) noexcept {
-        return insert_or_assign(key, val) != nullptr;
+        if constexpr (!std::is_same_v<V, detail::EmptyVal>) dst->val = val;
+        return true;
     }
 
     template <typename Fn>
-    void for_each(Fn&& fn) const {
-        if (!slots_) return;
+    void for_each(Fn&& fn) const
+        requires(!std::is_same_v<V, detail::EmptyVal>)
+    {
         for (size_t i = 0; i < cap_; ++i) {
             if (slots_[i].occupied) fn(slots_[i].key, slots_[i].val);
         }
     }
 
 private:
+    template <typename SlotT>
+    [[nodiscard]] static SlotT* probe(SlotT* base, size_t cap, const K& key) noexcept {
+        const size_t mask = cap - 1u;
+        size_t idx = static_cast<size_t>(Hash{}(key)) & mask;
+        while (base[idx].occupied && !(base[idx].key == key)) idx = (idx + 1u) & mask;
+        return &base[idx];
+    }
+
+    [[nodiscard]] Slot* find_slot(const K& key) noexcept {
+        if (size_ == 0 || cap_ == 0) return nullptr;
+        Slot* s = probe(slots_, cap_, key);
+        return s->occupied ? s : nullptr;
+    }
+
+    [[nodiscard]] const Slot* find_slot(const K& key) const noexcept {
+        if (size_ == 0 || cap_ == 0) return nullptr;
+        const Slot* s = probe(static_cast<const Slot*>(slots_), cap_, key);
+        return s->occupied ? s : nullptr;
+    }
+
     [[nodiscard]] bool rehash(size_t new_cap) noexcept {
-        if (!arena_ || new_cap == 0 || (new_cap & (new_cap - 1u)) != 0) {
-            if (arena_) arena_->mark_oom();
-            return false;
-        }
-        auto sp = arena_->alloc_zeroed<Slot>(new_cap);
+        if (!arena_) return false;
+        auto sp = arena_->alloc_array<Slot>(new_cap);
         if (sp.empty()) return false;
-        const size_t mask = new_cap - 1u;
-        if (slots_) {
-            for (size_t i = 0; i < cap_; ++i) {
-                if (!slots_[i].occupied) continue;
-                size_t idx = static_cast<size_t>(Hash{}(slots_[i].key)) & mask;
-                while (sp[idx].occupied) idx = (idx + 1u) & mask;
-                sp[idx] = slots_[i];
-            }
+        std::memset(sp.data(), 0, sp.size_bytes());
+        for (size_t i = 0; i < cap_; ++i) {
+            if (slots_[i].occupied) *probe(sp.data(), new_cap, slots_[i].key) = slots_[i];
         }
         slots_ = sp.data();
         cap_ = new_cap;
@@ -490,19 +478,13 @@ public:
     ArenaHashSet() noexcept = default;
     explicit ArenaHashSet(CompileArena& arena) noexcept : map_(arena) {}
 
-    [[nodiscard]] bool insert(const K& key) noexcept { return map_.insert(key, 1u); }
+    [[nodiscard]] bool insert(const K& key) noexcept { return map_.insert(key, {}); }
     [[nodiscard]] bool contains(const K& key) const noexcept { return map_.contains(key); }
     [[nodiscard]] size_t size() const noexcept { return map_.size(); }
     [[nodiscard]] bool empty() const noexcept { return map_.empty(); }
-    void clear() noexcept { map_.clear(); }
-
-    template <typename Fn>
-    void for_each(Fn&& fn) const {
-        map_.for_each([&](const K& k, uint8_t) { fn(k); });
-    }
 
 private:
-    ArenaHashMap<K, uint8_t, Hash> map_;
+    ArenaHashMap<K, detail::EmptyVal, Hash> map_;
 };
 
 } // namespace v16::substrate
