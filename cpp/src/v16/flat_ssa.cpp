@@ -1,8 +1,7 @@
 #include <bit>
-#include <functional>
 #include <limits>
 
-#include "vec_loop_pass.hpp"
+#include "mixed_compiler.hpp"
 
 namespace v16 {
 namespace detail {
@@ -47,7 +46,6 @@ struct MixedSsaCompiler {
     bool inspect_mode = false;
     bool retry_with_boxed_joins = false;
     bool retry_without_sroa = false;
-    bool retry_without_arena = false;
     bool retry_without_self_promote = false;
     bool retry_without_proven_list_f64 = false;
     bool retry_with_se_loop_hdr = false;
@@ -64,19 +62,15 @@ struct MixedSsaCompiler {
     uint16_t v_args = kInvalidVReg, v_nargs = kInvalidVReg, v_ctx = kInvalidVReg, v_bail = kInvalidVReg, v_root_self = kInvalidVReg;
     TargetArch target_arch = host_arch();
     uint16_t v_ref_mark = kInvalidVReg;
-    uint16_t v_arena_mark = kInvalidVReg;
     uint16_t lbl_prologue_hook = 0;
     FrameSlot ok_slot;
     FrameSlot vc_raw_slot;
     FrameSlot vc_slot;
     FrameSlot pyslot_arr;
-    FrameSlot tape_slot;
     bool used_py_nursery = false;
-    bool used_local_arena = false;
     bool seen_side_effect = false;
     bool self_rec_has_side_effects = false;
     bool no_observable_mutations = false;
-    bool allow_arena_tensors = false;
     bool allow_fma = false;
     bool allow_fp_reassoc = false;
     int num_pyslots = 0;
@@ -88,7 +82,6 @@ struct MixedSsaCompiler {
         uint16_t vreg = kInvalidVReg;
         bool mutated = false;
     };
-    ArenaVec<ArenaTensorInfo> tensors;
     ArenaHashMap<std::string_view, BVal> hoisted_self_attrs;
     ArenaHashMap<std::string_view, size_t> promoted_self_map;
     ArenaVec<PromotedSelfField> promoted_self_fields;
@@ -106,7 +99,7 @@ struct MixedSsaCompiler {
                      bool box_joins, bool en_sroa = true, bool inspect = false)
         : arena(ar), root_fn(fn), root_co(co), unit(u), mp(ar),
           force_box_joins(box_joins), allow_sroa(en_sroa), inspect_mode(inspect),
-          tensors(ar), hoisted_self_attrs(ar), promoted_self_map(ar),
+          hoisted_self_attrs(ar), promoted_self_map(ar),
           promoted_self_fields(ar), cls_attr_scalars(ar), sroa_objs(ar) {
         ok_slot = mp.alloc_slot(8);
         // Reserve +1 leading int64_t slot (`args[-1]`) before `vc_slot` (`args[0..15]`)
@@ -114,7 +107,6 @@ struct MixedSsaCompiler {
         // adjacent stack slots.
         vc_raw_slot = mp.alloc_slot(17u * 8u, 8u);
         vc_slot = FrameSlot{vc_raw_slot.offset + 8, 16u * 8u};
-        tape_slot = mp.alloc_slot(128);
         pyslot_arr = mp.begin_slot_array();
     }
 
@@ -463,10 +455,6 @@ struct MixedSsaCompiler {
             mp.emit({.op = MachOp::BranchZero, .lhs = inst, .target_label = lbl_callee_exc, .py_line = cur_line});
             return inst;
         }
-        if (v.kind == BKind::TensorView) {
-            retry_without_arena = true;
-            return const_pyobj(Py_None, "None");
-        }
         return const_pyobj(Py_None, "None");
     }
 
@@ -599,40 +587,6 @@ struct MixedSsaCompiler {
     BVal eval_binary_op(int oparg, BVal lhs, BVal rhs, uint8_t raw_op = 0, int depth = 0) {
         const int bop = (oparg >= 13 && oparg <= 25) ? (oparg - 13) : oparg;
         if (oparg == 26) {
-            if (lhs.kind == BKind::TensorView && rhs.kind == BKind::Scalar && (rhs.vt == ValType::Int64 || rhs.vt == ValType::Bool)) {
-                const auto& ti = tensors[size_t(lhs.tensor_id)];
-                uint16_t sz = ti.v_dims[size_t(lhs.axis_idx)];
-                uint16_t idx = mp.new_vreg(false);
-                mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = rhs.vreg, .py_line = cur_line});
-                if (!rhs.has_ci || rhs.ci < 0) {
-                    uint16_t nn = mp.new_label();
-                    mp.br_cmp_imm(CondCode::Ge, idx, 0, nn, cur_line);
-                    mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = mp.bin_i64(MachOp::AddI64, idx, sz, cur_line), .py_line = cur_line});
-                    mp.mark(nn, cur_line);
-                }
-                uint16_t oob = mp.new_label();
-                mp.br_cmp_imm(CondCode::Lt, idx, 0, oob, cur_line);
-                mp.br_cmp(CondCode::Ge, idx, sz, oob, cur_line);
-                emit_cold_raise_void(reinterpret_cast<void*>(&v16_rt_raise_index_err), "v16_rt_raise_index_err", oob);
-                if (lhs.rank_rem > 1) {
-                    uint16_t st_v = ti.v_strides[size_t(lhs.axis_idx)];
-                    uint16_t byte_off = mp.bin_i64(MachOp::ShlI64, mp.bin_i64(MachOp::MulI64, idx, st_v, cur_line), mp.imm_i64(3, cur_line), cur_line);
-                    uint16_t sub_ptr = mp.bin_i64(MachOp::AddI64, lhs.vreg, byte_off, cur_line);
-                    ++unit.fast_ops;
-                    return BVal::make_tensor_view(sub_ptr, lhs.tensor_id, uint8_t(lhs.rank_rem - 1), uint8_t(lhs.axis_idx + 1), lhs.elem_vt);
-                }
-                uint16_t ptr = mp.bin_i64(MachOp::AddI64, lhs.vreg, mp.bin_i64(MachOp::ShlI64, idx, mp.imm_i64(3, cur_line), cur_line), cur_line);
-                ++unit.fast_ops;
-                if (lhs.elem_vt == ValType::Float64) {
-                    uint16_t fv = mp.new_vreg(true);
-                    mp.emit({.op = MachOp::LoadF64, .dst = fv, .lhs = ptr, .imm32 = 0, .py_line = cur_line});
-                    emit_ssa_rec(SsaOp::LoadArrayF64, ValType::Float64);
-                    return BVal::make_f64(fv);
-                }
-                uint16_t iv = mp.ld_i64(ptr, 0, cur_line);
-                emit_ssa_rec(SsaOp::LoadArrayI32, lhs.elem_vt);
-                return (lhs.elem_vt == ValType::Bool) ? BVal::make_bool(iv) : BVal::make_i64(iv);
-            }
             if (lhs.kind == BKind::PyObj && rhs.kind == BKind::Scalar && rhs.vt == ValType::Int64 &&
                 (lhs.exact_tp == &PyBytes_Type || lhs.exact_tp == &PyByteArray_Type) && can_bail()) {
                 const bool is_ba = (lhs.exact_tp == &PyByteArray_Type);
@@ -2265,12 +2219,6 @@ struct MixedSsaCompiler {
                     return BVal::make_obj(out_o, nullptr, &PyLong_Type);
                 }
                 if (full_args.size() == 1 && !std::strcmp(nm, "len")) {
-                    if (full_args[0].kind == BKind::TensorView && full_args[0].tensor_id >= 0) {
-                        ++unit.fast_ops;
-                        // Arena tensors are validated <= MAX_ARENA_TENSOR_ELEMS (2^27) < I64_BOUND_F29 (2^29).
-                        return BVal::make_i64(tensors[size_t(full_args[0].tensor_id)].v_dims[size_t(full_args[0].axis_idx)],
-                                              false, 0, I64Bound::Fits29);
-                    }
                     if (full_args[0].kind == BKind::VirtTuple)
                         return BVal::make_i64(mp.imm_i64(full_args[0].agg_n, cur_line), true, full_args[0].agg_n);
                     if (full_args[0].kind == BKind::PyObj &&
@@ -2585,9 +2533,9 @@ struct MixedSsaCompiler {
             if (pv != h.vreg) mp.emit({.op = MachOp::MovReg, .dst = h.vreg, .lhs = pv, .py_line = cur_line});
             return;
         }
-        if (h.kind == HomeKind::TensorView) {
-            mp.emit({.op = MachOp::MovReg, .dst = h.vreg, .lhs = v.vreg, .py_line = cur_line});
-        } else if (h.kind == HomeKind::Int64) mp.emit({.op = MachOp::MovReg, .dst = h.vreg, .lhs = to_i64(v), .py_line = cur_line});
+        if (h.kind == HomeKind::Int64) {
+            mp.emit({.op = MachOp::MovReg, .dst = h.vreg, .lhs = to_i64(v), .py_line = cur_line});
+        }
         else if (h.kind == HomeKind::Float64) mp.emit({.op = MachOp::MovF64, .dst = h.vreg, .lhs = to_f64(v), .py_line = cur_line});
         else if (h.kind == HomeKind::Bool) mp.emit({.op = MachOp::MovReg, .dst = h.vreg, .lhs = to_truthy_i64(v), .py_line = cur_line});
         else if (h.kind == HomeKind::PySlot) store_pyslot(h.pyslot, box_val(v));
@@ -2597,7 +2545,6 @@ struct MixedSsaCompiler {
         if (h.kind == HomeKind::Int64) return BVal::make_i64(h.vreg, false, 0, h.i64_bound);
         if (h.kind == HomeKind::Float64) return BVal::make_f64(h.vreg);
         if (h.kind == HomeKind::Bool) return BVal::make_bool(h.vreg);
-        if (h.kind == HomeKind::TensorView) return BVal::make_tensor_view(h.vreg, h.tensor_id, h.rank_rem, h.axis_idx, h.elem_vt);
         if (h.kind == HomeKind::BorrowedObj) {
             BVal b = BVal::make_obj(h.vreg, h.known_const, h.exact_tp, h.elem_vt, h.sample_inst, true);
             b.proven_schema = h.proven_schema;
@@ -2606,585 +2553,6 @@ struct MixedSsaCompiler {
         BVal b = BVal::make_obj(load_pyslot(h.pyslot), nullptr, h.exact_tp, h.elem_vt, h.sample_inst, true);
         b.proven_schema = h.proven_schema;
         return b;
-    }
-
-
-    bool try_emit_spliced_vec_loop(
-        size_t for_idx, const BVal& it, const ArenaVec<rt::DecodedBc>& dec_code,
-        const BytecodeCfg& cfg, ArenaVec<BVal>& cur_locals,
-        const ArenaVec<LocalHome>& homes, PyCodeObject* co, PyFunctionObject* fn) {
-        if (it.kind != BKind::RangeIter || !it.pos_step || !it.has_ci || it.ci != 1) return false;
-        const Py_ssize_t hdr_pc = dec_code[for_idx].pc;
-        // Find matching single straight-line JUMP_BACKWARD to hdr_pc
-        size_t back_idx = 0;
-        for (size_t k = for_idx + 1; k < dec_code.size(); ++k) {
-            const uint8_t b = dec_code[k].base_op;
-            if ((b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT) && (dec_code[k].npc - dec_code[k].arg) == hdr_pc) {
-                back_idx = k;
-                break;
-            }
-            if (b == FOR_ITER || b == JUMP_FORWARD || b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT ||
-                b == POP_JUMP_IF_FALSE || b == POP_JUMP_IF_TRUE || b == POP_JUMP_IF_NONE || b == POP_JUMP_IF_NOT_NONE ||
-                b == RETURN_VALUE || b == RAISE_VARARGS)
-                return false;
-            if (k > for_idx + 1 && cfg.is_join(dec_code[k].pc)) return false;
-        }
-        if (back_idx <= for_idx + 2) return false;
-        if (dec_code[for_idx + 1].base_op != STORE_FAST) return false;
-        const int iv_slot = dec_code[for_idx + 1].arg;
-
-        // Collect locals written inside the loop body (direct 64-bit bitmask, zero heap alloc)
-        uint64_t written_mask = 0;
-        for (size_t k = for_idx + 2; k < back_idx; ++k) {
-            uint8_t b = dec_code[k].base_op; int a = dec_code[k].arg;
-            if (b == STORE_FAST) {
-                if (a < 0 || a >= 64) return false;
-                written_mask |= (1ULL << a);
-            } else if (b == STORE_FAST_LOAD_FAST) {
-                int s = (a >> 4) & 0xF;
-                written_mask |= (1ULL << s);
-            } else if (b == STORE_FAST_STORE_FAST) return false;
-        }
-        if ((iv_slot >= 0 && iv_slot < 64 && ((written_mask >> iv_slot) & 1ULL)) ||
-            (written_mask & (written_mask - 1ULL)) != 0) return false;
-        const int red_slot = (written_mask == 0) ? -1 : int(std::countr_zero(written_mask));
-        if (red_slot >= 0 && (homes[size_t(red_slot)].kind != HomeKind::Float64 || cur_locals[size_t(red_slot)].kind != BKind::Scalar))
-            return false;
-
-        VecDagBuilder dag(arena);
-        struct StoreOp { int row_node; int base_inv_node; int32_t shift; int val_node; };
-        ArenaVec<StoreOp> stores(arena);
-        int red_val_node = -1;
-        bool red_is_sub = false;
-        int red_acc_leaf = -1;
-
-        auto read_slot_node = [&](int s) -> int {
-            if (s == iv_slot) {
-                VecDagBuilder::Node n{}; n.kind = VecDagBuilder::Kind::IvOffset; n.shift = 0;
-                return dag.add_node(n);
-            }
-            if (s == red_slot) {
-                if (red_acc_leaf < 0) {
-                    VecDagBuilder::Node n{}; n.kind = VecDagBuilder::Kind::InvF64; n.inv_vreg = homes[size_t(s)].vreg;
-                    red_acc_leaf = dag.add_node(n);
-                }
-                return red_acc_leaf;
-            }
-            if (s < 0 || s >= int(cur_locals.size())) return -1;
-            const BVal& lv = cur_locals[size_t(s)];
-            if (lv.kind == BKind::Scalar && (lv.vt == ValType::Float64 || lv.vt == ValType::Int64 || lv.vt == ValType::Bool)) {
-                VecDagBuilder::Node n{};
-                n.kind = (lv.vt == ValType::Float64) ? VecDagBuilder::Kind::InvF64 : VecDagBuilder::Kind::InvInt;
-                n.inv_vreg = lv.vreg;
-                if (lv.has_cf) { n.has_const = true; n.const_f = lv.cf; }
-                if (lv.has_ci) { n.has_const = true; n.const_i = lv.ci; }
-                return dag.add_node(n);
-            }
-            if (lv.kind == BKind::TensorView && lv.tensor_id >= 0) {
-                VecDagBuilder::Node n{};
-                n.kind = VecDagBuilder::Kind::RowView;
-                n.tensor_id = lv.tensor_id; n.rank_rem = lv.rank_rem; n.axis_idx = lv.axis_idx;
-                n.inv_vreg = lv.vreg; n.row_key = s + 1000;
-                return dag.add_node(n);
-            }
-            return -1;
-        };
-
-        enum class FnTag : uint8_t { None = 0, Abs, Sqrt, Min, Max, Flt };
-        struct SymItem { int node = -1; FnTag fn = FnTag::None; bool is_null = false, is_self = false; };
-        ArenaVec<SymItem> stk(arena);
-        auto pop_s = [&]() -> SymItem { SymItem x = stk.back(); stk.pop_back(); return x; };
-        auto push_s = [&](const SymItem& x) noexcept -> bool { return stk.push_back(x); };
-        auto push_node = [&](const VecDagBuilder::Node& n) noexcept -> bool {
-            const int id = dag.add_node(n);
-            return id >= 0 && stk.push_back({id});
-        };
-
-        for (size_t k = for_idx + 2; k < back_idx; ++k) {
-            if (arena.oom()) return false;
-            const uint8_t b = dec_code[k].base_op;
-            const int a = dec_code[k].arg;
-            switch (b) {
-                case NOP: case NOT_TAKEN: break;
-                case PUSH_NULL: if (!push_s({-1, FnTag::None, true, false})) return false; break;
-                case COPY: if (a <= 0 || int(stk.size()) < a || !push_s(stk[stk.size() - size_t(a)])) return false; break;
-                case SWAP: if (a < 2 || int(stk.size()) < a) return false; std::swap(stk.back(), stk[stk.size() - size_t(a)]); break;
-                case LOAD_SMALL_INT: {
-                    VecDagBuilder::Node n{}; n.kind = VecDagBuilder::Kind::InvInt; n.has_const = true; n.const_i = a;
-                    if (!push_node(n)) return false;
-                    break;
-                }
-                case LOAD_CONST: {
-                    PyObject* c = PyTuple_GET_ITEM(co->co_consts, a);
-                    VecDagBuilder::Node n{};
-                    if (PyFloat_CheckExact(c)) { n.kind = VecDagBuilder::Kind::InvF64; n.has_const = true; n.const_f = PyFloat_AS_DOUBLE(c); }
-                    else if (PyLong_CheckExact(c) && !PyBool_Check(c)) {
-                        int ov = 0; long long iv = PyLong_AsLongLongAndOverflow(c, &ov); if (ov) return false;
-                        n.kind = VecDagBuilder::Kind::InvInt; n.has_const = true; n.const_i = iv;
-                    } else return false;
-                    if (!push_node(n)) return false;
-                    break;
-                }
-                case LOAD_FAST: case LOAD_FAST_BORROW: {
-                    if (a == 0 && !hoisted_self_attrs.empty()) { if (!push_s({-1, FnTag::None, false, true})) return false; break; }
-                    int nd = read_slot_node(a); if (nd < 0 || !push_s({nd})) return false;
-                    break;
-                }
-                case LOAD_FAST_LOAD_FAST: case LOAD_FAST_BORROW_LOAD_FAST_BORROW: {
-                    int s0 = (a >> 4) & 0xF, s1 = a & 0xF;
-                    if (s0 == 0 && !hoisted_self_attrs.empty()) { if (!push_s({-1, FnTag::None, false, true})) return false; }
-                    else { int n0 = read_slot_node(s0); if (n0 < 0 || !push_s({n0})) return false; }
-                    if (s1 == 0 && !hoisted_self_attrs.empty()) { if (!push_s({-1, FnTag::None, false, true})) return false; }
-                    else { int n1 = read_slot_node(s1); if (n1 < 0 || !push_s({n1})) return false; }
-                    break;
-                }
-                case STORE_FAST: {
-                    if (stk.empty() || a != red_slot || red_val_node >= 0) return false;
-                    SymItem sv = pop_s(); if (sv.node < 0) return false;
-                    const auto& rn = dag.nodes[size_t(sv.node)];
-                    if (rn.kind == VecDagBuilder::Kind::VecAdd && rn.lhs == red_acc_leaf) { red_val_node = rn.rhs; red_is_sub = false; }
-                    else if (rn.kind == VecDagBuilder::Kind::VecAdd && rn.rhs == red_acc_leaf) { red_val_node = rn.lhs; red_is_sub = false; }
-                    else if (rn.kind == VecDagBuilder::Kind::VecSub && rn.lhs == red_acc_leaf) { red_val_node = rn.rhs; red_is_sub = true; }
-                    else if (rn.kind == VecDagBuilder::Kind::VecFma && rn.acc == red_acc_leaf) {
-                        VecDagBuilder::Node mn{}; mn.kind = VecDagBuilder::Kind::VecMul; mn.lhs = rn.lhs; mn.rhs = rn.rhs;
-                        red_val_node = dag.add_node(mn); if (red_val_node < 0) return false;
-                        red_is_sub = false;
-                    } else if (rn.kind == VecDagBuilder::Kind::VecFnma && rn.acc == red_acc_leaf) {
-                        VecDagBuilder::Node mn{}; mn.kind = VecDagBuilder::Kind::VecMul; mn.lhs = rn.lhs; mn.rhs = rn.rhs;
-                        red_val_node = dag.add_node(mn); if (red_val_node < 0) return false;
-                        red_is_sub = true;
-                    } else return false;
-                    break;
-                }
-                case LOAD_ATTR: {
-                    if (stk.empty() || (a & 1)) return false;
-                    SymItem base = pop_s();
-                    if (!base.is_self) return false;
-                    const std::string_view anm = rt::py_unicode_sv(PyTuple_GET_ITEM(co->co_names, a >> 1));
-                    if (anm.empty()) return false;
-                    const BVal* hit = hoisted_self_attrs.find(anm);
-                    if (!hit) return false;
-                    const BVal& hv = *hit;
-                    VecDagBuilder::Node n{};
-                    if (hv.kind == BKind::Scalar && hv.vt == ValType::Float64) { n.kind = VecDagBuilder::Kind::InvF64; n.inv_vreg = hv.vreg; }
-                    else if (hv.kind == BKind::Scalar && hv.vt == ValType::Int64) { n.kind = VecDagBuilder::Kind::InvInt; n.inv_vreg = hv.vreg; }
-                    else return false;
-                    if (!push_node(n)) return false;
-                    break;
-                }
-                case LOAD_GLOBAL: {
-                    PyObject* nm = PyTuple_GET_ITEM(co->co_names, a >> 1);
-                    FnTag ft = FnTag::None;
-                    if (PyUnicode_CompareWithASCIIString(nm, "abs") == 0 || PyUnicode_CompareWithASCIIString(nm, "fabs") == 0) ft = FnTag::Abs;
-                    else if (PyUnicode_CompareWithASCIIString(nm, "sqrt") == 0) ft = FnTag::Sqrt;
-                    else if (PyUnicode_CompareWithASCIIString(nm, "min") == 0) ft = FnTag::Min;
-                    else if (PyUnicode_CompareWithASCIIString(nm, "max") == 0) ft = FnTag::Max;
-                    else if (PyUnicode_CompareWithASCIIString(nm, "float") == 0) ft = FnTag::Flt;
-                    else if (fn && fn->func_globals) {
-                        PyObject* g = nullptr;
-                        if (WatcherGraph::instance().watched_dict_lookup(fn->func_globals, nm, g) &&
-                            g && PyFloat_CheckExact(g)) {
-                            const double dv = PyFloat_AS_DOUBLE(g);
-                            unit.watched_dict_keys.push_back({fn->func_globals, nm, g});
-                            Py_DECREF(g);
-                            VecDagBuilder::Node n{}; n.kind = VecDagBuilder::Kind::InvF64; n.has_const = true; n.const_f = dv;
-                            if (!push_node(n)) return false;
-                            if ((a & 1) && !push_s({-1, FnTag::None, true, false})) return false;
-                            break;
-                        }
-                        Py_XDECREF(g);
-                    }
-                    if (ft == FnTag::None) return false;
-                    if (fn && fn->func_globals) {
-                        PyObject* g = nullptr;
-                        if (!WatcherGraph::instance().watched_dict_lookup(fn->func_globals, nm, g) || g != nullptr) {
-                            Py_XDECREF(g);
-                            return false;
-                        }
-                        unit.watched_dict_keys.push_back({fn->func_globals, nm, nullptr});
-                        if (fn->func_builtins && PyDict_CheckExact(fn->func_builtins)) {
-                            PyObject* bv = nullptr;
-                            if (!WatcherGraph::instance().watched_dict_lookup(fn->func_builtins, nm, bv) || !bv) {
-                                Py_XDECREF(bv);
-                                return false;
-                            }
-                            unit.watched_dict_keys.push_back({fn->func_builtins, nm, bv});
-                            Py_DECREF(bv);
-                        }
-                    }
-                    if (!push_s({-1, ft})) return false;
-                    if ((a & 1) && !push_s({-1, FnTag::None, true, false})) return false;
-                    break;
-                }
-                case CALL: {
-                    if (int(stk.size()) < a + 2) return false;
-                    ArenaVec<SymItem> cargs(arena);
-                    if (!cargs.resize(static_cast<size_t>(a))) return false;
-                    for (int i = a - 1; i >= 0; --i) cargs[size_t(i)] = pop_s();
-                    SymItem slf = pop_s(), fn_it = pop_s();
-                    if (!slf.is_null || fn_it.fn == FnTag::None) return false;
-                    if (fn_it.fn == FnTag::Flt && a == 1 && cargs[0].node >= 0) { if (!push_s(cargs[0])) return false; break; }
-                    if ((fn_it.fn == FnTag::Abs || fn_it.fn == FnTag::Sqrt) && a == 1 && cargs[0].node >= 0) {
-                        int v0 = dag.ensure_vec(cargs[0].node); if (v0 < 0) return false;
-                        VecDagBuilder::Node u{}; u.kind = (fn_it.fn == FnTag::Abs) ? VecDagBuilder::Kind::VecAbs : VecDagBuilder::Kind::VecSqrt;
-                        u.lhs = v0; if (!push_node(u)) return false; break;
-                    }
-                    if (allow_fp_reassoc && (fn_it.fn == FnTag::Min || fn_it.fn == FnTag::Max) && a == 2 && cargs[0].node >= 0 && cargs[1].node >= 0) {
-                        int v0 = dag.ensure_vec(cargs[0].node), v1 = dag.ensure_vec(cargs[1].node);
-                        if (v0 < 0 || v1 < 0) return false;
-                        VecDagBuilder::Node m{}; m.kind = (fn_it.fn == FnTag::Min) ? VecDagBuilder::Kind::VecMin : VecDagBuilder::Kind::VecMax;
-                        m.lhs = v0; m.rhs = v1; if (!push_node(m)) return false; break;
-                    }
-                    return false;
-                }
-                case UNARY_NEGATIVE: {
-                    if (stk.empty() || stk.back().node < 0) return false;
-                    int x = pop_s().node;
-                    const auto& xn = dag.nodes[size_t(x)];
-                    if (xn.kind == VecDagBuilder::Kind::InvInt && xn.has_const) {
-                        VecDagBuilder::Node n{}; n.kind = VecDagBuilder::Kind::InvInt; n.has_const = true; n.const_i = -xn.const_i;
-                        if (!push_node(n)) return false; break;
-                    }
-                    if (xn.kind == VecDagBuilder::Kind::InvF64 && xn.has_const) {
-                        VecDagBuilder::Node n{}; n.kind = VecDagBuilder::Kind::InvF64; n.has_const = true; n.const_f = -xn.const_f;
-                        if (!push_node(n)) return false; break;
-                    }
-                    int vx = dag.ensure_vec(x); if (vx < 0) return false;
-                    VecDagBuilder::Node u{}; u.kind = VecDagBuilder::Kind::VecNeg; u.lhs = vx;
-                    if (!push_node(u)) return false; break;
-                }
-                case BINARY_OP: {
-                    if (stk.size() < 2) return false;
-                    SymItem rs = pop_s(), ls = pop_s();
-                    if (ls.node < 0 || rs.node < 0) return false;
-                    const auto& ln = dag.nodes[size_t(ls.node)];
-                    const auto& rn = dag.nodes[size_t(rs.node)];
-                    if (a == 26) {
-                        if (ln.kind != VecDagBuilder::Kind::RowView) return false;
-                        const auto& ti = tensors[size_t(ln.tensor_id)];
-                        if (ln.rank_rem > 1) {
-                            if (rn.kind != VecDagBuilder::Kind::InvInt) return false;
-                            VecDagBuilder::Node sub{};
-                            sub.kind = VecDagBuilder::Kind::RowView;
-                            sub.tensor_id = ln.tensor_id; sub.rank_rem = uint8_t(ln.rank_rem - 1); sub.axis_idx = uint8_t(ln.axis_idx + 1);
-                            sub.lhs = ls.node; sub.rhs = rs.node;
-                            sub.row_key = ls.node * 131 + rs.node + 1;
-                            if (!push_node(sub)) return false;
-                            break;
-                        }
-                        // Rank-1 leaf load: either loop-invariant index `A[i][k]` OR affine `iv + shift`!
-                        if (ti.elem_vt != ValType::Float64) return false;
-                        if (rn.kind == VecDagBuilder::Kind::InvInt) {
-                            VecDagBuilder::Node inv_ld{};
-                            inv_ld.kind = VecDagBuilder::Kind::InvF64;
-                            inv_ld.lhs = ls.node; inv_ld.rhs = rs.node; inv_ld.tensor_id = ln.tensor_id;
-                            if (!push_node(inv_ld)) return false;
-                            break;
-                        }
-                        if (rn.kind == VecDagBuilder::Kind::IvOffset && rn.shift >= -16 && rn.shift <= 16) {
-                            VecDagBuilder::Node vld{};
-                            vld.kind = VecDagBuilder::Kind::VecLoad;
-                            vld.lhs = ls.node; vld.rhs = rn.rhs; vld.tensor_id = ln.tensor_id; vld.row_key = ln.row_key; vld.shift = rn.shift;
-                            if (!push_node(vld)) return false;
-                            break;
-                        }
-                        return false;
-                    }
-                    int bop = (a >= 13 && a <= 25) ? (a - 13) : a;
-                    // General affine `base_inv_int + iv + const_shift` for 1D flattened & 2D stencil indexing!
-                    if (ln.kind == VecDagBuilder::Kind::IvOffset && rn.kind == VecDagBuilder::Kind::InvInt && (bop == 0 || bop == 10)) {
-                        VecDagBuilder::Node ivn = ln;
-                        if (rn.has_const) {
-                            ivn.shift += int32_t(bop == 0 ? rn.const_i : -rn.const_i);
-                        } else if (ivn.rhs < 0 && bop == 0) {
-                            ivn.rhs = rs.node;
-                        } else {
-                            VecDagBuilder::Node comb{}; comb.kind = VecDagBuilder::Kind::InvInt;
-                            if (ivn.rhs < 0) {
-                                VecDagBuilder::Node z{}; z.kind = VecDagBuilder::Kind::InvInt; z.has_const = true; z.const_i = 0;
-                                comb.lhs = dag.add_node(z); if (comb.lhs < 0) return false;
-                            } else comb.lhs = ivn.rhs;
-                            comb.rhs = rs.node; comb.shift = bop;
-                            ivn.rhs = dag.add_node(comb); if (ivn.rhs < 0) return false;
-                        }
-                        if (!push_node(ivn)) return false; break;
-                    }
-                    if (bop == 0 && rn.kind == VecDagBuilder::Kind::IvOffset && ln.kind == VecDagBuilder::Kind::InvInt) {
-                        VecDagBuilder::Node ivn = rn;
-                        if (ln.has_const) {
-                            ivn.shift += int32_t(ln.const_i);
-                        } else if (ivn.rhs < 0) {
-                            ivn.rhs = ls.node;
-                        } else {
-                            VecDagBuilder::Node comb{}; comb.kind = VecDagBuilder::Kind::InvInt;
-                            comb.lhs = ls.node; comb.rhs = ivn.rhs; comb.shift = 0;
-                            ivn.rhs = dag.add_node(comb); if (ivn.rhs < 0) return false;
-                        }
-                        if (!push_node(ivn)) return false; break;
-                    }
-                    if (bop != 0 && bop != 10 && bop != 5 && bop != 11) return false;
-                    // Loop-invariant scalar arithmetic stays loop-invariant (automatic LICM!)
-                    if (!dag.is_vec(ls.node) && !dag.is_vec(rs.node) && ls.node != red_acc_leaf && rs.node != red_acc_leaf &&
-                        ln.kind != VecDagBuilder::Kind::IvOffset && rn.kind != VecDagBuilder::Kind::IvOffset) {
-                        VecDagBuilder::Node inv{};
-                        inv.kind = (ln.kind == VecDagBuilder::Kind::InvInt && rn.kind == VecDagBuilder::Kind::InvInt && bop != 11)
-                            ? VecDagBuilder::Kind::InvInt : VecDagBuilder::Kind::InvF64;
-                        inv.lhs = ls.node; inv.rhs = rs.node; inv.shift = bop;
-                        if (ln.has_const && rn.has_const && inv.kind == VecDagBuilder::Kind::InvInt) {
-                            int64_t cv = 0;
-                            bool ovf = (bop == 0) ? __builtin_add_overflow(ln.const_i, rn.const_i, &cv)
-                                     : (bop == 10 ? __builtin_sub_overflow(ln.const_i, rn.const_i, &cv)
-                                                  : __builtin_mul_overflow(ln.const_i, rn.const_i, &cv));
-                            if (ovf) return false;
-                            inv.has_const = true;
-                            inv.const_i = cv;
-                        }
-                        if (!push_node(inv)) return false; break;
-                    }
-                    if (ls.node == red_acc_leaf || rs.node == red_acc_leaf) {
-                        int other = (ls.node == red_acc_leaf) ? rs.node : ls.node;
-                        int vo = dag.ensure_vec(other); if (vo < 0) return false;
-                        if (bop == 0) {
-                            if (allow_fma && dag.nodes[size_t(vo)].kind == VecDagBuilder::Kind::VecMul) {
-                                VecDagBuilder::Node fma{}; fma.kind = VecDagBuilder::Kind::VecFma;
-                                fma.acc = red_acc_leaf; fma.lhs = dag.nodes[size_t(vo)].lhs; fma.rhs = dag.nodes[size_t(vo)].rhs;
-                                if (!push_node(fma)) return false; break;
-                            }
-                            VecDagBuilder::Node ad{}; ad.kind = VecDagBuilder::Kind::VecAdd; ad.lhs = red_acc_leaf; ad.rhs = vo;
-                            if (!push_node(ad)) return false; break;
-                        }
-                        if (bop == 10 && ls.node == red_acc_leaf) {
-                            if (allow_fma && dag.nodes[size_t(vo)].kind == VecDagBuilder::Kind::VecMul) {
-                                VecDagBuilder::Node fnm{}; fnm.kind = VecDagBuilder::Kind::VecFnma;
-                                fnm.acc = red_acc_leaf; fnm.lhs = dag.nodes[size_t(vo)].lhs; fnm.rhs = dag.nodes[size_t(vo)].rhs;
-                                if (!push_node(fnm)) return false; break;
-                            }
-                            VecDagBuilder::Node sb{}; sb.kind = VecDagBuilder::Kind::VecSub; sb.lhs = red_acc_leaf; sb.rhs = vo;
-                            if (!push_node(sb)) return false; break;
-                        }
-                        return false;
-                    }
-                    int vl = dag.ensure_vec(ls.node), vr = dag.ensure_vec(rs.node);
-                    if (vl < 0 || vr < 0) return false;
-                    // Peephole FMA / FNMA fusion (gated strictly behind `allow_fma` — default `false` for bit-exact IEEE-754!)
-                    if (allow_fma && bop == 0 && dag.nodes[size_t(vr)].kind == VecDagBuilder::Kind::VecMul) {
-                        VecDagBuilder::Node fma{}; fma.kind = VecDagBuilder::Kind::VecFma;
-                        fma.acc = vl; fma.lhs = dag.nodes[size_t(vr)].lhs; fma.rhs = dag.nodes[size_t(vr)].rhs;
-                        if (!push_node(fma)) return false; break;
-                    }
-                    if (allow_fma && bop == 0 && dag.nodes[size_t(vl)].kind == VecDagBuilder::Kind::VecMul) {
-                        VecDagBuilder::Node fma{}; fma.kind = VecDagBuilder::Kind::VecFma;
-                        fma.acc = vr; fma.lhs = dag.nodes[size_t(vl)].lhs; fma.rhs = dag.nodes[size_t(vl)].rhs;
-                        if (!push_node(fma)) return false; break;
-                    }
-                    if (allow_fma && bop == 10 && dag.nodes[size_t(vr)].kind == VecDagBuilder::Kind::VecMul) {
-                        VecDagBuilder::Node fnm{}; fnm.kind = VecDagBuilder::Kind::VecFnma;
-                        fnm.acc = vl; fnm.lhs = dag.nodes[size_t(vr)].lhs; fnm.rhs = dag.nodes[size_t(vr)].rhs;
-                        if (!push_node(fnm)) return false; break;
-                    }
-                    VecDagBuilder::Node bn{};
-                    bn.kind = (bop == 0) ? VecDagBuilder::Kind::VecAdd : (bop == 10 ? VecDagBuilder::Kind::VecSub : (bop == 5 ? VecDagBuilder::Kind::VecMul : VecDagBuilder::Kind::VecDiv));
-                    bn.lhs = vl; bn.rhs = vr;
-                    if (!push_node(bn)) return false; break;
-                }
-                case STORE_SUBSCR: {
-                    if (stk.size() < 3 || red_slot >= 0) return false;
-                    SymItem sub = pop_s(), cont = pop_s(), val = pop_s();
-                    if (sub.node < 0 || cont.node < 0 || val.node < 0) return false;
-                    const auto& cn = dag.nodes[size_t(cont.node)];
-                    const auto& sn = dag.nodes[size_t(sub.node)];
-                    if (cn.kind != VecDagBuilder::Kind::RowView || cn.rank_rem != 1 || tensors[size_t(cn.tensor_id)].elem_vt != ValType::Float64) return false;
-                    if (sn.kind != VecDagBuilder::Kind::IvOffset || sn.shift < -4 || sn.shift > 4) return false;
-                    int vv = dag.ensure_vec(val.node); if (vv < 0) return false;
-                    if (!stores.push_back({cont.node, sn.rhs, sn.shift, vv})) return false;
-                    break;
-                }
-                default: return false;
-            }
-        }
-        if (arena.oom() || !stk.empty()) return false;
-        const bool is_reduce = (red_slot >= 0);
-        if (is_reduce && !allow_fp_reassoc) return false;
-        if (is_reduce ? (red_val_node < 0 || !stores.empty()) : (stores.empty() || stores.size() > 2)) return false;
-
-        // Dependence safety check: reject any loop-carried self-dependence (e.g. Gauss-Seidel A[i][j] = f(A[i][j-1]))
-        if (!is_reduce) {
-            for (const auto& st_op : stores) {
-                const auto& wn = dag.nodes[size_t(st_op.row_node)];
-                for (const auto& nd : dag.nodes) {
-                    if (nd.kind == VecDagBuilder::Kind::VecLoad && nd.tensor_id == wn.tensor_id) {
-                        if (nd.row_key != wn.row_key || nd.rhs != st_op.base_inv_node || nd.shift != st_op.shift) return false;
-                    }
-                    if (nd.kind == VecDagBuilder::Kind::InvF64 && nd.lhs >= 0 && nd.tensor_id == wn.tensor_id) return false;
-                }
-            }
-        }
-
-        ArenaVec<substrate::VecStep> vec_steps(arena);
-        ArenaVec<VecDagBuilder::TapeEntry> tape_entries(arena);
-        if (is_reduce) {
-            const auto& rvn = dag.nodes[size_t(red_val_node)];
-            if (allow_fma && rvn.kind == VecDagBuilder::Kind::VecMul &&
-                dag.compute_need(rvn.lhs, 1) <= 3 && dag.compute_need(rvn.rhs, 2) <= 2) {
-                if (!dag.emit_schedule(rvn.lhs, 1, vec_steps, tape_entries)) return false;
-                if (!dag.emit_schedule(rvn.rhs, 2, vec_steps, tape_entries)) return false;
-                if (!vec_steps.push_back({red_is_sub ? substrate::VecOp::FnmaF64 : substrate::VecOp::FmaF64, 0, 1, 2})) return false;
-            } else {
-                if (dag.compute_need(red_val_node, 1) > 3) return false;
-                if (!dag.emit_schedule(red_val_node, 1, vec_steps, tape_entries)) return false;
-                if (!vec_steps.push_back({red_is_sub ? substrate::VecOp::SubF64 : substrate::VecOp::AddF64, 0, 0, 1})) return false;
-            }
-        } else {
-            for (const auto& st_op : stores) {
-                if (dag.compute_need(st_op.val_node, 0) > 4) return false;
-                if (!dag.emit_schedule(st_op.val_node, 0, vec_steps, tape_entries)) return false;
-                if (!vec_steps.push_back({substrate::VecOp::StoreF64, 0, 0, 0})) return false;
-                if (!tape_entries.push_back({false, -1, st_op.row_node, st_op.base_inv_node, st_op.shift})) return false;
-            }
-        }
-        if (tape_entries.size() > 16 || arena.oom()) return false;
-
-        const auto& witness = substrate::witness_for_arch(target_arch);
-        if (!witness.can_splice_f64()) return false;
-        const int64_t vec_step = static_cast<int64_t>(witness.step_f64());
-
-        substrate::CompiledArtifact vart = is_reduce
-            ? substrate::splice_vec_reduce_f64(arena, vec_steps.span(), witness)
-            : substrate::splice_vec_loop(arena, vec_steps.span(), witness);
-        if (!vart.ok() || arena.oom()) return false;
-
-        void* fn_entry = nullptr;
-        if (target_arch == substrate::host_arch()) {
-            char vsym_buf[256];
-            const int vlen = std::snprintf(vsym_buf, sizeof(vsym_buf), "%.*s::vec_splice",
-                                           int(std::min<size_t>(unit.qualname.size(), 230u)), unit.qualname.data());
-            const std::string_view vsym(vsym_buf, vlen > 0 ? std::min<size_t>(size_t(vlen), sizeof(vsym_buf) - 1u) : 0u);
-            auto vh = materialize_single(vart, vsym);
-            if (!vh.valid()) return false;
-            fn_entry = vh.entry_as<void*>();
-            unit.vec_kernels.push_back(std::move(vh));
-        }
-
-        // Emit preheader: fold `witness.step_f64()` directly into machine immediate & tail mask!
-        uint16_t skip_vec = mp.new_label();
-        uint16_t v_start = it.vreg, v_stop = it.aux_v1;
-        uint16_t cnt = mp.new_vreg(false);
-        mp.emit({.op = MachOp::SubI64Ovf, .dst = cnt, .lhs = v_stop, .rhs = v_start, .target_label = skip_vec, .py_line = cur_line});
-        mp.br_cmp_imm(CondCode::Lt, cnt, static_cast<int32_t>(vec_step), skip_vec, cur_line);
-        uint16_t vec_cnt = mp.bin_i64(MachOp::AndI64, cnt, mp.imm_i64(~(vec_step - 1LL), cur_line), cur_line);
-
-        ArenaVec<uint16_t> mat_cache(arena);
-        if (!mat_cache.resize(dag.nodes.size() * 2u, kInvalidVReg)) return false;
-        std::function<uint16_t(int, bool)> mat_inv = [&](int nid, bool as_f64) -> uint16_t {
-            const size_t cidx = size_t(nid) * 2u + (as_f64 ? 1u : 0u);
-            if (mat_cache[cidx] != kInvalidVReg) return mat_cache[cidx];
-            const auto& nd = dag.nodes[size_t(nid)];
-            uint16_t out_v = kInvalidVReg;
-            if (nd.kind == VecDagBuilder::Kind::RowView) {
-                if (nd.inv_vreg != kInvalidVReg) out_v = nd.inv_vreg;
-                else {
-                    uint16_t p_ptr = mat_inv(nd.lhs, false);
-                    uint16_t idx_v = mat_inv(nd.rhs, false);
-                    const auto& pnode = dag.nodes[size_t(nd.lhs)];
-                    const auto& ti = tensors[size_t(nd.tensor_id)];
-                    uint16_t sz = ti.v_dims[size_t(pnode.axis_idx)];
-                    mp.br_cmp_imm(CondCode::Lt, idx_v, 0, skip_vec, cur_line);
-                    mp.br_cmp(CondCode::Ge, idx_v, sz, skip_vec, cur_line);
-                    uint16_t st_v = ti.v_strides[size_t(pnode.axis_idx)];
-                    uint16_t bo = mp.bin_i64(MachOp::ShlI64, mp.bin_i64(MachOp::MulI64, idx_v, st_v, cur_line), mp.imm_i64(3, cur_line), cur_line);
-                    out_v = mp.bin_i64(MachOp::AddI64, p_ptr, bo, cur_line);
-                }
-            } else if (nd.kind == VecDagBuilder::Kind::InvInt && nd.lhs < 0) {
-                uint16_t iv = (nd.inv_vreg != kInvalidVReg) ? nd.inv_vreg : mp.imm_i64(nd.const_i, cur_line);
-                if (as_f64) { out_v = mp.new_vreg(true); mp.emit({.op = MachOp::CvtI64ToF64, .dst = out_v, .lhs = iv, .py_line = cur_line}); }
-                else out_v = iv;
-            } else if (nd.kind == VecDagBuilder::Kind::InvF64 && nd.lhs < 0) {
-                out_v = (nd.inv_vreg != kInvalidVReg) ? nd.inv_vreg : mp.imm_f64(nd.const_f, cur_line);
-            } else if (nd.kind == VecDagBuilder::Kind::InvF64 && nd.lhs >= 0 && nd.tensor_id >= 0) {
-                // Loop-invariant 1D/row element load `A[i][k]`!
-                uint16_t r_ptr = mat_inv(nd.lhs, false);
-                uint16_t idx_v = mat_inv(nd.rhs, false);
-                const auto& rnode = dag.nodes[size_t(nd.lhs)];
-                const auto& ti = tensors[size_t(nd.tensor_id)];
-                uint16_t sz = ti.v_dims[size_t(rnode.axis_idx)];
-                mp.br_cmp_imm(CondCode::Lt, idx_v, 0, skip_vec, cur_line);
-                mp.br_cmp(CondCode::Ge, idx_v, sz, skip_vec, cur_line);
-                uint16_t addr = mp.bin_i64(MachOp::AddI64, r_ptr, mp.bin_i64(MachOp::ShlI64, idx_v, mp.imm_i64(3, cur_line), cur_line), cur_line);
-                out_v = mp.ld_f64(addr, 0, cur_line);
-            } else {
-                // Loop-invariant binary scalar op (overflow-checked for InvInt -> skip_vec!)
-                if (!as_f64 && nd.kind == VecDagBuilder::Kind::InvInt) {
-                    uint16_t a = mat_inv(nd.lhs, false), b = mat_inv(nd.rhs, false);
-                    MachOp mo = (nd.shift == 0) ? MachOp::AddI64Ovf : (nd.shift == 10 ? MachOp::SubI64Ovf : MachOp::MulI64Ovf);
-                    out_v = mp.new_vreg(false);
-                    mp.emit({.op = mo, .dst = out_v, .lhs = a, .rhs = b, .target_label = skip_vec, .py_line = cur_line});
-                } else {
-                    uint16_t a = mat_inv(nd.lhs, true), b = mat_inv(nd.rhs, true);
-                    if (nd.shift == 11) mp.br_fcmp(CondCode::Eq, b, mp.imm_f64(0.0, cur_line), skip_vec, cur_line);
-                    MachOp mo = (nd.shift == 0) ? MachOp::AddF64 : (nd.shift == 10 ? MachOp::SubF64 : (nd.shift == 5 ? MachOp::MulF64 : MachOp::DivF64));
-                    out_v = mp.bin_f64(mo, a, b, cur_line);
-                }
-            }
-            mat_cache[cidx] = out_v;
-            return out_v;
-        };
-
-        uint16_t tape_addr = mp.slot_addr(tape_slot, 0, cur_line);
-        for (size_t ti_idx = 0; ti_idx < tape_entries.size(); ++ti_idx) {
-            const auto& te = tape_entries[ti_idx];
-            if (te.is_bcast_f64) {
-                uint16_t fv = mat_inv(te.inv_node, true);
-                mp.st_f64(tape_addr, int32_t(ti_idx * 8), fv, cur_line);
-            } else {
-                const auto& rn = dag.nodes[size_t(te.row_node)];
-                const auto& tinfo = tensors[size_t(rn.tensor_id)];
-                uint16_t row_base = mat_inv(te.row_node, false);
-                uint16_t dim_v = tinfo.v_dims[size_t(rn.axis_idx)];
-                uint16_t eff_start = v_start;
-                if (te.base_inv_node >= 0) {
-                    uint16_t base_v = mat_inv(te.base_inv_node, false);
-                    eff_start = mp.new_vreg(false);
-                    mp.emit({.op = MachOp::AddI64Ovf, .dst = eff_start, .lhs = base_v, .rhs = v_start,
-                             .target_label = skip_vec, .py_line = cur_line});
-                }
-                uint16_t min_idx = eff_start;
-                if (te.shift_elems != 0) {
-                    min_idx = mp.new_vreg(false);
-                    mp.emit({.op = MachOp::AddI64Ovf, .dst = min_idx, .lhs = eff_start,
-                             .rhs = mp.imm_i64(te.shift_elems, cur_line), .target_label = skip_vec, .py_line = cur_line});
-                }
-                uint16_t max_idx = mp.new_vreg(false);
-                mp.emit({.op = MachOp::AddI64Ovf, .dst = max_idx, .lhs = min_idx,
-                         .rhs = mp.add_imm(vec_cnt, -1, cur_line), .target_label = skip_vec, .py_line = cur_line});
-                mp.br_cmp_imm(CondCode::Lt, min_idx, 0, skip_vec, cur_line);
-                mp.br_cmp(CondCode::Ge, max_idx, dim_v, skip_vec, cur_line);
-                // Proven `0 <= min_idx <= max_idx < dim_v <= 2^27`: byte offset `min_idx * 8` cannot overflow!
-                uint16_t min_bytes = mp.bin_i64(MachOp::ShlI64, min_idx, mp.imm_i64(3, cur_line), cur_line);
-                uint16_t eff_ptr = mp.bin_i64(MachOp::AddI64, row_base, min_bytes, cur_line);
-                mp.st_i64(tape_addr, int32_t(ti_idx * 8), eff_ptr, cur_line);
-            }
-        }
-
-        if (!stores.empty()) seen_side_effect = true;
-        for (const auto& st_op : stores) tensors[size_t(dag.nodes[size_t(st_op.row_node)].tensor_id)].dirty = true;
-        uint16_t vec_bytes = mp.bin_i64(MachOp::ShlI64, vec_cnt, mp.imm_i64(3, cur_line), cur_line);
-        if (fn_entry) {
-            if (is_reduce) {
-                uint16_t acc_v = homes[size_t(red_slot)].vreg;
-                uint16_t new_acc = emit_c_call(mp, MachOp::CallConstPtrF64, fn_entry, "hwy_vec_reduce_f64", {vec_bytes, tape_addr, acc_v}, cur_line);
-                mp.emit({.op = MachOp::MovF64, .dst = acc_v, .lhs = new_acc, .py_line = cur_line});
-                cur_locals[size_t(red_slot)] = BVal::make_f64(acc_v);
-            } else {
-                emit_c_call(mp, MachOp::CallConstPtrI64, fn_entry, "hwy_vec_loop_f64", {vec_bytes, tape_addr}, cur_line);
-            }
-            mp.emit({.op = MachOp::MovReg, .dst = v_start, .lhs = mp.bin_i64(MachOp::AddI64, v_start, vec_cnt, cur_line), .py_line = cur_line});
-        }
-        mp.mark(skip_vec, cur_line);
-        emit_ssa_rec(SsaOp::SpliceVecLoop, ValType::Float64);
-        unit.fast_ops += 8;
-        const std::string ktag = (is_reduce ? "reduce_f64x" : "fused_loop_f64x") + std::to_string(witness.step_f64());
-        unit.intrinsics.push_back({cur_line, "hwy_vec_splice", ktag});
-        return true;
     }
 
     struct JoinStackSlot {
@@ -3235,9 +2603,10 @@ bool MixedSsaCompiler::compile_frame(
         for (int k = int(root_homes.size()); k < nlocals; ++k) {
             if (!((any_join_live >> k) & 1ULL)) continue;
             LocalHome lh = inferred_h[size_t(k)];
-            if (force_box_joins && lh.kind != HomeKind::TensorView) { lh = LocalHome{}; lh.kind = HomeKind::PySlot; }
+            if (force_box_joins) { lh = LocalHome{}; lh.kind = HomeKind::PySlot; }
             homes[size_t(k)] = lh;
-            if (lh.kind == HomeKind::Int64 || lh.kind == HomeKind::Bool || lh.kind == HomeKind::TensorView || lh.kind == HomeKind::BorrowedObj) {
+            if (lh.kind == HomeKind::Int64 || lh.kind == HomeKind::Bool ||
+                lh.kind == HomeKind::BorrowedObj) {
                 homes[size_t(k)].vreg = mp.new_vreg(false);
                 mp.emit({.op = MachOp::MovImm64, .dst = homes[size_t(k)].vreg, .imm64 = 0, .py_line = cur_line});
             } else if (lh.kind == HomeKind::Float64) {
@@ -3488,7 +2857,8 @@ bool MixedSsaCompiler::compile_frame(
             for (size_t d = 0; d < n; ++d) {
                 JoinStackSlot slot{};
                 const BVal& sv = stk[d];
-                if (sv.kind == BKind::RangeIter || sv.kind == BKind::TensorIter || sv.kind == BKind::ListIter || sv.kind == BKind::GenIter ||
+                if (sv.kind == BKind::RangeIter || sv.kind == BKind::ListIter ||
+                    sv.kind == BKind::GenIter ||
                     sv.kind == BKind::IterPad || sv.kind == BKind::NullMarker || sv.kind == BKind::MethodTarget) {
                     slot.passthrough = true;
                     slot.tmpl = sv;
@@ -3992,29 +3362,6 @@ bool MixedSsaCompiler::compile_frame(
                 if (stk.size() < 3) return false;
                 pin_borrowed_before_mutation();
                 BVal sub = pop1(), cont = pop1(), val = pop1();
-                if (cont.kind == BKind::TensorView && cont.rank_rem == 1 &&
-                    sub.kind == BKind::Scalar && (sub.vt == ValType::Int64 || sub.vt == ValType::Bool) &&
-                    val.kind == BKind::Scalar) {
-                    auto& ti = tensors[size_t(cont.tensor_id)];
-                    ti.dirty = true;
-                    uint16_t sz = ti.v_dims[size_t(cont.axis_idx)], idx = mp.new_vreg(false);
-                    mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = sub.vreg, .py_line = cur_line});
-                    if (!sub.has_ci || sub.ci < 0) {
-                        uint16_t nn = mp.new_label();
-                        mp.br_cmp_imm(CondCode::Ge, idx, 0, nn, cur_line);
-                        mp.emit({.op = MachOp::MovReg, .dst = idx, .lhs = mp.bin_i64(MachOp::AddI64, idx, sz, cur_line), .py_line = cur_line});
-                        mp.mark(nn, cur_line);
-                    }
-                    uint16_t oob = mp.new_label();
-                    mp.br_cmp_imm(CondCode::Lt, idx, 0, oob, cur_line);
-                    mp.br_cmp(CondCode::Ge, idx, sz, oob, cur_line);
-                    emit_cold_raise_void(reinterpret_cast<void*>(&v16_rt_raise_index_err), "v16_rt_raise_index_err", oob);
-                    uint16_t ptr = mp.bin_i64(MachOp::AddI64, cont.vreg, mp.bin_i64(MachOp::ShlI64, idx, mp.imm_i64(3, cur_line), cur_line), cur_line);
-                    ++unit.fast_ops;
-                    if (ti.elem_vt == ValType::Float64) { mp.st_f64(ptr, 0, to_f64(val), cur_line); emit_ssa_rec(SsaOp::StoreArrayF64, ValType::Unknown); }
-                    else { mp.st_i64(ptr, 0, (ti.elem_vt == ValType::Bool) ? to_truthy_i64(val) : to_i64(val), cur_line); emit_ssa_rec(SsaOp::StoreArrayI32, ValType::Unknown); }
-                    break;
-                }
                 if (!no_observable_mutations) seen_side_effect = true;
                 if (has_proven_all_f64_lists) {
                     const bool safe_f64_store =
@@ -4286,7 +3633,7 @@ bool MixedSsaCompiler::compile_frame(
                 BVal r = pop1(), l = pop1();
                 auto is_non_none = [](const BVal& v) noexcept -> bool {
                     return v.kind == BKind::Scalar || v.kind == BKind::VirtTuple || v.kind == BKind::VirtStruct ||
-                           v.kind == BKind::VirtSlice || v.kind == BKind::ListSliceView || v.kind == BKind::TensorView;
+                           v.kind == BKind::VirtSlice || v.kind == BKind::ListSliceView;
                 };
                 if ((l.known_const == Py_None && is_non_none(r)) || (r.known_const == Py_None && is_non_none(l))) {
                     const int64_t bv = a ? 1 : 0;
@@ -4533,16 +3880,8 @@ bool MixedSsaCompiler::compile_frame(
             case GET_ITER: {
                 if (stk.empty()) return false;
                 BVal seq = pop1();
-                if (seq.kind == BKind::RangeIter || seq.kind == BKind::TensorIter || seq.kind == BKind::ListIter) {
+                if (seq.kind == BKind::RangeIter || seq.kind == BKind::ListIter) {
                     if (!stk.push_back(seq) || !stk.push_back(BVal::make_pad())) return false;
-                    break;
-                }
-                if (seq.kind == BKind::TensorView && seq.rank_rem == 1 && seq.tensor_id >= 0) {
-                    uint16_t idx_v = mp.new_vreg(false);
-                    mp.emit({.op = MachOp::MovImm64, .dst = idx_v, .imm64 = 0, .py_line = cur_line});
-                    BVal tit; tit.kind = BKind::TensorIter; tit.vreg = idx_v; tit.aux_v1 = seq.vreg;
-                    tit.tensor_id = seq.tensor_id; tit.axis_idx = seq.axis_idx; tit.elem_vt = seq.elem_vt;
-                    if (!stk.push_back(tit) || !stk.push_back(BVal::make_pad())) return false;
                     break;
                 }
                 if (seq.kind == BKind::PyObj && seq.exact_tp == &PyList_Type && (can_bail() || seq.proven_schema)) {
@@ -4575,7 +3914,6 @@ bool MixedSsaCompiler::compile_frame(
                 if (!sync_to_join(tpc)) return false;
                 stk.pop_back();
                 if (it.kind == BKind::RangeIter) {
-                    if (depth == 0) (void)try_emit_spliced_vec_loop(ins_idx, it, dec_code, cfg, cur_locals, homes, co, fn);
                     mp.br_cmp(it.pos_step ? CondCode::Ge : CondCode::Le, it.vreg, it.aux_v1, pc_lbl[size_t(tpc)], cur_line);
                     uint16_t cur_val = mp.new_vreg(false);
                     mp.emit({.op = MachOp::MovReg, .dst = cur_val, .lhs = it.vreg, .py_line = cur_line});
@@ -4594,19 +3932,6 @@ bool MixedSsaCompiler::compile_frame(
                     }
                     ++unit.fast_ops;
                     if (!stk.push_back(BVal::make_i64(cur_val, false, 0, it.i64_bound))) return false;
-                } else if (it.kind == BKind::TensorIter) {
-                    const auto& ti = tensors[size_t(it.tensor_id)];
-                    uint16_t sz = ti.v_dims[size_t(it.axis_idx)];
-                    mp.br_cmp(CondCode::Ge, it.vreg, sz, pc_lbl[size_t(tpc)], cur_line);
-                    uint16_t cur_idx = mp.new_vreg(false);
-                    mp.emit({.op = MachOp::MovReg, .dst = cur_idx, .lhs = it.vreg, .py_line = cur_line});
-                    uint16_t ptr = mp.bin_i64(MachOp::AddI64, it.aux_v1, mp.bin_i64(MachOp::ShlI64, cur_idx, mp.imm_i64(3, cur_line), cur_line), cur_line);
-                    mp.emit({.op = MachOp::MovReg, .dst = it.vreg, .lhs = mp.add_imm(cur_idx, 1, cur_line), .py_line = cur_line});
-                    ++unit.fast_ops;
-                    const BVal tv = (it.elem_vt == ValType::Float64)
-                        ? BVal::make_f64(mp.ld_f64(ptr, 0, cur_line))
-                        : (it.elem_vt == ValType::Bool ? BVal::make_bool(mp.ld_i64(ptr, 0, cur_line)) : BVal::make_i64(mp.ld_i64(ptr, 0, cur_line)));
-                    if (!stk.push_back(tv)) return false;
                 } else if (it.kind == BKind::ListIter) {
                     uint16_t lo = load_pyslot(it.pyslot);
                     uint16_t sz = mp.ld_i64(lo, abi::PYVAR_SIZE_OFF, cur_line);
@@ -4838,67 +4163,6 @@ bool MixedSsaCompiler::compile_frame(
     return true;
 }
 
-
-inline bool is_pure_compute_bytecode(PyFunctionObject* fn, PyCodeObject* co, int depth = 0) noexcept {
-    if (!co || depth > 3) return false;
-    bool ok = true;
-    PyObject* last_global = nullptr;
-    rt::for_each_bytecode<false>(co, [&](const rt::DecodedBc& ins) {
-        const uint8_t b = ins.base_op;
-        const int a = ins.arg;
-        if (b == STORE_SLICE || b == LIST_APPEND || b == SET_ADD || b == MAP_ADD ||
-            b == LOAD_SUPER_ATTR || b == STORE_GLOBAL || b == RAISE_VARARGS) {
-            ok = false; return false;
-        }
-        if (b == LOAD_GLOBAL && (a >> 1) < PyTuple_GET_SIZE(co->co_names)) {
-            last_global = PyTuple_GET_ITEM(co->co_names, a >> 1);
-            return true;
-        }
-        if (b == LOAD_ATTR && (a & 1)) {
-            // Method call on an object (other than math.xxx): conservatively not pure-tensor frame
-            const char* mn = ((a >> 1) < PyTuple_GET_SIZE(co->co_names)) ? PyUnicode_AsUTF8(PyTuple_GET_ITEM(co->co_names, a >> 1)) : nullptr;
-            if (!mn || (std::strcmp(mn, "sin") && std::strcmp(mn, "cos") && std::strcmp(mn, "sqrt") &&
-                        std::strcmp(mn, "exp") && std::strcmp(mn, "log") && std::strcmp(mn, "fabs") &&
-                        std::strcmp(mn, "pow") && std::strcmp(mn, "hypot") && std::strcmp(mn, "atan2"))) {
-                ok = false; return false;
-            }
-            last_global = PyTuple_GET_ITEM(co->co_names, a >> 1);
-            return true;
-        }
-        if (b == CALL_KW) { ok = false; return false; }
-        if (b == CALL) {
-            if (!last_global || !PyUnicode_Check(last_global)) { ok = false; return false; }
-            const char* gn = PyUnicode_AsUTF8(last_global);
-            bool pure_b = gn && (!std::strcmp(gn, "range") || !std::strcmp(gn, "len") || !std::strcmp(gn, "abs") ||
-                                 !std::strcmp(gn, "min") || !std::strcmp(gn, "max") || !std::strcmp(gn, "int") ||
-                                 !std::strcmp(gn, "float") || !std::strcmp(gn, "bool") || !std::strcmp(gn, "ord") ||
-                                 !std::strcmp(gn, "enumerate") || !std::strcmp(gn, "sin") || !std::strcmp(gn, "cos") ||
-                                 !std::strcmp(gn, "sqrt") || !std::strcmp(gn, "exp") || !std::strcmp(gn, "log") ||
-                                 !std::strcmp(gn, "fabs") || !std::strcmp(gn, "pow") || !std::strcmp(gn, "hypot") || !std::strcmp(gn, "atan2"));
-            if (!pure_b && fn && fn->func_globals && PyDict_CheckExact(fn->func_globals)) {
-                PyObject* g = nullptr;
-                Py_BEGIN_CRITICAL_SECTION(fn->func_globals);
-                if (PyDict_GetItemRef(fn->func_globals, last_global, &g) < 0) {
-                    PyErr_Clear();
-                    g = nullptr;
-                }
-                Py_END_CRITICAL_SECTION();
-                int ar = 0;
-                if (g && identify_libm(g, ar) != LibmId::None) pure_b = true;
-                else if (g && PyFunction_Check(g) && g != reinterpret_cast<PyObject*>(fn)) {
-                    auto* gfn = reinterpret_cast<PyFunctionObject*>(g);
-                    auto* gco = reinterpret_cast<PyCodeObject*>(gfn->func_code);
-                    if (Py_SIZE(gco) <= 180 && is_pure_compute_bytecode(gfn, gco, depth + 1)) pure_b = true;
-                }
-                Py_XDECREF(g);
-            }
-            last_global = nullptr;
-            if (!pure_b) { ok = false; return false; }
-        }
-        return true;
-    });
-    return ok;
-}
 
 inline bool is_provably_local_pure(
     PyFunctionObject* fn, PyCodeObject* co, CompiledPyUnit& unit, MixedSsaCompiler& comp,
@@ -5160,20 +4424,17 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
     // Pass 3: Universal Mixed-Mode Speculative Bytecode-to-Unified64 Compiler
     const BytecodeCfg root_cfg = analyze_bytecode_cfg(outer_arena, code_obj);
     unit->has_loop = root_cfg.has_loop;
-    const bool pure_compute = is_pure_compute_bytecode(func_obj, code_obj);
     uint64_t root_join_live = 0;
     const Py_ssize_t root_len = Py_SIZE(code_obj);
     for (Py_ssize_t pc = 0; pc < root_len; ++pc) {
         if (root_cfg.is_join(pc)) root_join_live |= root_cfg.live_at(pc);
     }
-    uint64_t must_pyslot_mask = 0, returned_param_mask = 0;
-    int prev_ld = -1;
+    uint64_t must_pyslot_mask = 0;
     rt::for_each_bytecode<false>(code_obj, [&](const rt::DecodedBc& ins) {
-        if ((ins.base_op == LOAD_FAST_CHECK || ins.base_op == LOAD_FAST_AND_CLEAR) && ins.arg >= 0 && ins.arg < 64)
+        if ((ins.base_op == LOAD_FAST_CHECK || ins.base_op == LOAD_FAST_AND_CLEAR) &&
+            ins.arg >= 0 && ins.arg < 64) {
             must_pyslot_mask |= (1ULL << ins.arg);
-        if (ins.base_op == RETURN_VALUE && prev_ld >= 0 && prev_ld < 16)
-            returned_param_mask |= (1ULL << prev_ld);
-        prev_ld = (ins.base_op == LOAD_FAST || ins.base_op == LOAD_FAST_BORROW) ? ins.arg : -1;
+        }
         return true;
     });
     if (outer_arena.oom()) {
@@ -5183,7 +4444,6 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
 
     bool box_joins = false;
     bool en_sroa = true;
-    bool en_arena = true;
     bool en_self_promote = true;
     bool en_proven_list_f64 = true;
     bool force_rec_se = false;
@@ -5263,10 +4523,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
             comp.v_bail = comp.mp.new_vreg(false);
         }
         comp.v_ref_mark = comp.mp.new_vreg(false);
-        comp.v_arena_mark = comp.mp.new_vreg(false);
         comp.v_ret_obj = comp.mp.new_vreg(false);
-        uint16_t lbl_arena_hook = comp.mp.new_label();
-        comp.mp.mark(lbl_arena_hook, comp.cur_line);
 
         comp.lbl_func_ret = comp.mp.new_label();
         uint16_t lbl_entry_bail = comp.mp.new_label();
@@ -5281,37 +4538,6 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
             lbl_rec_err = comp.mp.new_label();
             comp.mp.br_cmp_imm(CondCode::Le, comp.v_depth_rem, 0, lbl_rec_err, comp.cur_line);
         }
-
-        FrameSlot tensor_desc_bank;
-        int num_tensor_descs = 0;
-        auto emit_tensor_unbox = [&](uint16_t list_vreg, const rt::ArenaTensorShape& shp) -> BVal {
-            if (!tensor_desc_bank.valid()) {
-                uint32_t cap = uint32_t(std::clamp<Py_ssize_t>(nargs + 2, 1, 16));
-                tensor_desc_bank = comp.mp.alloc_slot(cap * uint32_t(sizeof(ArenaTensorSlot)));
-            }
-            comp.used_local_arena = true;
-            const int d_idx = num_tensor_descs++;
-            uint16_t bank_base = comp.mp.slot_addr(tensor_desc_bank, 0, comp.cur_line);
-            uint16_t slot_ptr = (d_idx == 0) ? bank_base : comp.mp.add_imm(bank_base, int32_t(d_idx * sizeof(ArenaTensorSlot)), comp.cur_line);
-            int64_t spec = int64_t(shp.rank) | (int64_t(shp.elem_kind) << 8);
-            uint16_t ok_u = emit_c_call(comp.mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_unbox_arena_tensor),
-                                        "v16_rt_unbox_arena_tensor",
-                                        {list_vreg, slot_ptr, comp.mp.imm_i64(spec, comp.cur_line), bank_base, comp.mp.imm_i64(d_idx, comp.cur_line)}, comp.cur_line);
-            comp.mp.emit({.op = MachOp::BranchZero, .lhs = ok_u, .target_label = lbl_entry_bail, .py_line = comp.cur_line});
-            ArenaTensorInfo ti{};
-            ti.desc_slot = tensor_desc_bank; ti.desc_index = d_idx;
-            ti.rank = uint8_t(shp.rank); ti.elem_kind = shp.elem_kind;
-            ti.elem_vt = (shp.elem_kind == 1) ? ValType::Float64 : (shp.elem_kind == 3 ? ValType::Bool : ValType::Int64);
-            ti.is_param_backed = true;
-            ti.v_data = comp.mp.ld_i64(slot_ptr, 0, comp.cur_line);
-            for (int d = 0; d < shp.rank; ++d) {
-                ti.v_dims[size_t(d)] = comp.mp.ld_i64(slot_ptr, 16 + d * 8, comp.cur_line);
-                ti.v_strides[size_t(d)] = comp.mp.ld_i64(slot_ptr, 48 + d * 8, comp.cur_line);
-            }
-            int tid = int(comp.tensors.size());
-            if (!comp.tensors.push_back(ti)) return BVal::make_pad();
-            return BVal::make_tensor_view(ti.v_data, tid, ti.rank, 0, ti.elem_vt);
-        };
 
         ArenaVec<BVal> init_args(attempt_arena);
         ArenaVec<LocalHome> root_homes(attempt_arena);
@@ -5414,14 +4640,6 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                 record_hint_used(size_t(i), ph);
                 comp.emit_ssa_rec(SsaOp::ParamBool, ValType::Bool);
                 handled = true;
-            } else if ((ph.kind == HintKind::ListF64 || ph.kind == HintKind::ListI64) && sa && PyList_CheckExact(sa) &&
-                       en_arena && pure_compute && unit->has_loop && !box_joins &&
-                       !((root_cfg.all_defs >> i) & 1ULL) && !((returned_param_mask >> i) & 1ULL) &&
-                       num_tensor_descs < 15 && rt::inspect_sample_list_tensor(sa).rank >= 1) {
-                init_args[size_t(i)] = emit_tensor_unbox(raw_a, rt::inspect_sample_list_tensor(sa));
-                record_hint_used(size_t(i), ph);
-                comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
-                handled = true;
             } else if ((ph.kind == HintKind::ListF64 || ph.kind == HintKind::ListI64) && (!sa || PyList_CheckExact(sa))) {
                 guard_tp(&PyList_Type, "PyList_Type");
                 ValType evt = (ph.kind == HintKind::ListF64) ? ValType::Float64 : ValType::Int64;
@@ -5463,12 +4681,6 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                     init_args[size_t(i)] = BVal::make_f64(fv);
                     unit->param_types[size_t(i)] = ValType::Float64;
                     comp.emit_ssa_rec(SsaOp::ParamFloat64, ValType::Float64);
-                } else if (param_allow_spec && sa && PyList_CheckExact(sa) &&
-                           en_arena && pure_compute && unit->has_loop && !box_joins &&
-                           !((root_cfg.all_defs >> i) & 1ULL) && !((returned_param_mask >> i) & 1ULL) &&
-                           num_tensor_descs < 15 && rt::inspect_sample_list_tensor(sa).rank >= 1) {
-                    init_args[size_t(i)] = emit_tensor_unbox(raw_a, rt::inspect_sample_list_tensor(sa));
-                    comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
                 } else if (param_allow_spec && sa && PyList_CheckExact(sa)) {
                     guard_tp(&PyList_Type, "PyList_Type");
                     ValType evt = ValType::Unknown;
@@ -5748,15 +4960,6 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         comp.mp.mark(comp.lbl_prologue_hook, comp.cur_line);
         for (Py_ssize_t i = 0; i < nargs; ++i) {
             const BVal& ia = init_args[size_t(i)];
-            if (ia.kind == BKind::TensorView) {
-                root_homes[size_t(i)].kind = HomeKind::TensorView;
-                root_homes[size_t(i)].vreg = ia.vreg;
-                root_homes[size_t(i)].tensor_id = ia.tensor_id;
-                root_homes[size_t(i)].rank_rem = ia.rank_rem;
-                root_homes[size_t(i)].axis_idx = ia.axis_idx;
-                root_homes[size_t(i)].elem_vt = ia.elem_vt;
-                continue;
-            }
             if (!((root_join_live >> i) & 1ULL)) continue;
             const bool force_ps = ((must_pyslot_mask >> i) & 1ULL) != 0;
             if (!force_ps && ia.kind == BKind::Scalar) {
@@ -5791,7 +4994,6 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         if (!comp.compile_frame(func_obj, code_obj, init_args.span(), root_homes.span(), mut_attrs, 0, unused_ret, &root_cfg)) {
             if (comp.retry_with_se_loop_hdr) continue;
             if (comp.retry_without_proven_list_f64 && en_proven_list_f64) { en_proven_list_f64 = false; continue; }
-            if (comp.retry_without_arena && en_arena) { en_arena = false; continue; }
             if (comp.retry_without_sroa && en_sroa) { en_sroa = false; continue; }
             if (comp.retry_without_self_promote && en_self_promote) { en_self_promote = false; continue; }
             if (comp.retry_with_boxed_joins && !box_joins) { box_joins = true; continue; }
@@ -5804,18 +5006,11 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         }
         if (comp.retry_with_se_loop_hdr) continue;
         if (comp.retry_without_proven_list_f64 && en_proven_list_f64) { en_proven_list_f64 = false; continue; }
-        if (comp.retry_without_arena && en_arena) { en_arena = false; continue; }
         if (comp.retry_without_sroa && en_sroa) { en_sroa = false; continue; }
         if (comp.retry_without_self_promote && en_self_promote) { en_self_promote = false; continue; }
         if (comp.retry_with_boxed_joins && !box_joins) { box_joins = true; continue; }
 
-        if (comp.used_local_arena) {
-            MachInst a_ent{.op = MachOp::CallConstPtrI64, .num_call_args = 0, .dst = comp.v_arena_mark,
-                           .const_idx = comp.mp.add_const_u64(reinterpret_cast<uint64_t>(&v16_rt_arena_enter), "v16_rt_arena_enter"),
-                           .py_line = uint32_t(code_obj->co_firstlineno)};
-            comp.mp.insert_before_label(lbl_arena_hook, {a_ent});
-        }
-        const bool need_py_frame = comp.used_py_nursery || comp.num_pyslots > 0 || comp.used_local_arena;
+        const bool need_py_frame = comp.used_py_nursery || comp.num_pyslots > 0;
         if (comp.used_py_nursery || comp.num_pyslots > 0) {
             ArenaVec<MachInst> pro(attempt_arena);
             if (comp.used_py_nursery) {
@@ -5858,21 +5053,9 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                 emit_c_call(comp.mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_ref_leave),
                             "v16_rt_ref_leave", {comp.v_ref_mark}, comp.cur_line, cold);
             }
-            if (comp.used_local_arena) {
-                emit_c_call(comp.mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_arena_leave),
-                            "v16_rt_arena_leave", {comp.v_arena_mark}, comp.cur_line, cold);
-            }
         };
 
         auto emit_commits = [&](bool cold) {
-            for (const auto& ti : comp.tensors) {
-                if (ti.is_param_backed && ti.dirty) {
-                    uint16_t sp = comp.mp.slot_addr(ti.desc_slot, 0, comp.cur_line);
-                    if (ti.desc_index > 0) sp = comp.mp.add_imm(sp, int32_t(ti.desc_index * sizeof(ArenaTensorSlot)), comp.cur_line);
-                    emit_c_call(comp.mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_commit_arena_tensor),
-                                "v16_rt_commit_arena_tensor", {sp}, comp.cur_line, cold);
-                }
-            }
             for (const auto& pf : comp.promoted_self_fields) {
                 if (!pf.mutated) continue;
                 if (pf.vt == ValType::Float64) {
@@ -5919,19 +5102,11 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         comp.mp.jmp(comp.lbl_callee_exc, comp.cur_line);
 
         comp.mp.mark(lbl_entry_bail, comp.cur_line);
-        if (comp.used_local_arena) {
-            emit_c_call(comp.mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_arena_leave),
-                        "v16_rt_arena_leave", {comp.v_arena_mark}, comp.cur_line, true);
-        }
         int64_t eb_code = (int64_t(code_obj->co_firstlineno) << 8) | int64_t(BailoutReason::TypeGuardMismatch);
         comp.mp.st_i64(comp.v_bail, 0, comp.mp.imm_i64(eb_code, comp.cur_line), comp.cur_line);
         comp.mp.emit({.op = MachOp::RetI64, .lhs = comp.mp.imm_i64(0, comp.cur_line), .py_line = comp.cur_line});
 
         comp.mp.mark(lbl_entry_ovf, comp.cur_line);
-        if (comp.used_local_arena) {
-            emit_c_call(comp.mp, MachOp::CallConstPtrI64, reinterpret_cast<void*>(&v16_rt_arena_leave),
-                        "v16_rt_arena_leave", {comp.v_arena_mark}, comp.cur_line, true);
-        }
         int64_t eo_code = (int64_t(code_obj->co_firstlineno) << 8) | int64_t(BailoutReason::Int64Overflow);
         comp.mp.st_i64(comp.v_bail, 0, comp.mp.imm_i64(eo_code, comp.cur_line), comp.cur_line);
         comp.mp.emit({.op = MachOp::RetI64, .lhs = comp.mp.imm_i64(0, comp.cur_line), .py_line = comp.cur_line});
@@ -6058,7 +5233,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
 }
 
 bool is_profitable_native_unit(const CompiledPyUnit& u) noexcept {
-    if (!u.vec_kernels.empty() || u.has_inner_exec) return true;
+    if (u.has_inner_exec) return true;
     for (const auto& intr : u.intrinsics) {
         if (intr.kind != "inline_py_func") return true;
     }

@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// Mixed-Mode SSA Value Lattice, SROA Schema, Tensor Views & Value Authority
+// Mixed-Mode SSA Value Lattice, SROA Schema & Value Authority
 // ============================================================================
 
 #include "unboxed_recursion.hpp"
@@ -56,8 +56,8 @@ inline SroaClassSchema inspect_sroa_class(PyTypeObject* tp) noexcept {
 }
 
 enum class BKind : uint8_t {
-    Scalar = 0, PyObj, TensorView, VirtTuple, VirtStruct, VirtSlice, ListSliceView,
-    MethodTarget, RangeIter, TensorIter, ListIter, GenIter, IterPad, NullMarker
+    Scalar = 0, PyObj, VirtTuple, VirtStruct, VirtSlice, ListSliceView,
+    MethodTarget, RangeIter, ListIter, GenIter, IterPad, NullMarker
 };
 
 enum class I64Bound : uint8_t { Unknown = 0, Fits29 = 1, Fits30 = 2, Fits31 = 3, Fits61 = 4 };
@@ -83,7 +83,7 @@ inline I64Bound widen_i64_bound(I64Bound a, I64Bound b) noexcept {
 struct BVal {
     BKind kind = BKind::PyObj;
     ValType vt = ValType::PyObj;
-    uint16_t vreg = kInvalidVReg; // For TensorView: current sub-tensor base byte pointer
+    uint16_t vreg = kInvalidVReg;
 
     bool has_ci = false, has_cf = false;
     bool proven_schema = false;   // For PyObj from validated homogeneous object-list
@@ -99,12 +99,7 @@ struct BVal {
     uint32_t meth_tp_ver = 0;
     ValType elem_vt = ValType::Unknown;
 
-    // TensorView metadata (rank_rem 1..4 into ArenaTensorInfo[tensor_id])
-    int tensor_id = -1;
-    uint8_t rank_rem = 0;
-    uint8_t axis_idx = 0;
-
-    // RangeIter / TensorIter / ListIter / GenIter
+    // RangeIter / ListIter / GenIter
     uint16_t aux_v1 = kInvalidVReg, aux_v2 = kInvalidVReg;
     bool pos_step = true;
     int pyslot = -1;
@@ -131,11 +126,6 @@ struct BVal {
         b.i64_bound = I64Bound::Fits29;
         return b;
     }
-    static BVal make_tensor_view(uint16_t ptr_v, int tid, uint8_t r_rem, uint8_t ax, ValType ev) {
-        BVal b; b.kind = BKind::TensorView; b.vt = ValType::PyObj; b.vreg = ptr_v;
-        b.tensor_id = tid; b.rank_rem = r_rem; b.axis_idx = ax; b.elem_vt = ev;
-        return b;
-    }
     static BVal make_obj(uint16_t v, PyObject* kc = nullptr, PyTypeObject* tp = nullptr, ValType el = ValType::Unknown, PyObject* si = nullptr, bool is_borrowed = false) {
         BVal b; b.kind = BKind::PyObj; b.vt = ValType::PyObj; b.vreg = v;
         b.known_const = kc; b.exact_tp = tp ? tp : (kc ? Py_TYPE(kc) : nullptr); b.elem_vt = el; b.sample_inst = si;
@@ -144,19 +134,6 @@ struct BVal {
     }
     static BVal make_null() { BVal b; b.kind = BKind::NullMarker; return b; }
     static BVal make_pad()  { BVal b; b.kind = BKind::IterPad; return b; }
-};
-
-struct ArenaTensorInfo {
-    FrameSlot desc_slot;
-    int desc_index = -1;
-    uint8_t rank = 1;
-    uint8_t elem_kind = 1; // 1=Float64, 2=Int64, 3=Bool
-    ValType elem_vt = ValType::Float64;
-    bool is_param_backed = false;
-    bool dirty = false;
-    uint16_t v_data = kInvalidVReg;
-    std::array<uint16_t, 4> v_dims{kInvalidVReg, kInvalidVReg, kInvalidVReg, kInvalidVReg};
-    std::array<uint16_t, 4> v_strides{kInvalidVReg, kInvalidVReg, kInvalidVReg, kInvalidVReg};
 };
 
 struct VirtualObjState {

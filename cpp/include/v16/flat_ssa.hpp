@@ -56,7 +56,7 @@ enum class SsaOp : uint8_t {
     CmpI64, CmpF64,
     LoadArrayF64, StoreArrayF64, LoadArrayI32, StoreArrayI32, StoreSlotFloatInplace,
     Label, Jump, BranchFalse, BranchTrue, BranchCmpI64,
-    CallLibm1F64, CallLibm2F64, CallTileLoopF64, SpliceVecLoop, CallSelfUnboxed,
+    CallLibm1F64, CallLibm2F64, CallTileLoopF64, CallSelfUnboxed,
     CallCFunctionNoArgs, CallCFunctionO, CallVectorcall,
     BoxInt64, BoxFloat64, BoxBool, RetPyObj,
 };
@@ -232,7 +232,6 @@ struct CompiledPyUnit {
 
     // Single co-located W^X bundle: [FastEntry/OuterGuard (0)(, InnerUnboxed (1))]
     v16::substrate::ExecutableCode exec_handle;
-    std::vector<v16::substrate::ExecutableCode> vec_kernels;
     std::vector<std::unique_ptr<AttrPicSite>> attr_pics;
     std::vector<std::unique_ptr<MethPicSite>> meth_pics;
     std::vector<PyObject*> owned_py_refs;
@@ -275,7 +274,6 @@ struct CompiledPyUnit {
         compiled_param_hints = ParamHints{};
         intrinsics.clear();
         exec_handle.release();
-        vec_kernels.clear();
         attr_pics.clear();
         meth_pics.clear();
         clear_py_refs();

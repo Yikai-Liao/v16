@@ -146,9 +146,7 @@ bool WatcherGraphImpl::is_our_vectorcall_locked(
 }
 
 size_t WatcherGraphImpl::unit_total_code_bytes(const CompiledPyUnit& u) const noexcept {
-    size_t total = u.exec_handle.valid() ? u.exec_handle.code_bytes() : u.native_code_bytes;
-    for (const auto& vk : u.vec_kernels) total += vk.code_bytes();
-    return total;
+    return u.exec_handle.valid() ? u.exec_handle.code_bytes() : u.native_code_bytes;
 }
 
 void WatcherGraphImpl::update_fast_flags_locked() noexcept {
