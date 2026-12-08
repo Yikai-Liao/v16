@@ -23,9 +23,8 @@ cpp/include/substrate/ ARM64/x86_64 emitters, W^X ExecutablePool, Highway,
 - **Register allocation (`reg_alloc.hpp`)**: Backward-loop-aware linear scan allocator separating integer and floating-point register banks and tracking live caller-saved registers across call sites.
 - **Symmetric dual-ISA emitters (`emit_arm64.cpp`, `emit_x86_64.cpp`)**: Lower every `MachOp` identically to AArch64 and x86-64 machine code with PC-relative constant pools, frame-pointer preservation, and zero `nop` padding instructions. Both backends can always run dry-run emission on any host for cross-ISA verification.
 - **W^X code memory (`executable_pool.hpp`, `executable_pool.cpp`)**: Allocates and manages executable pages using `MAP_JIT` + `pthread_jit_write_protect_np` on macOS ARM64 and `mprotect` RW/RX transitions on Linux, flushing the instruction cache before handing out `ExecutableCodeHandle` pointers.
-- **Google Highway SIMD & register stencil splicing (`tile_kernels.cpp`, `hwy_splice.cpp`, `hwy_stencils_gen.hpp`)**:
-  - Hand-written L1-tiled Highway micro-kernels (`sum_f64`, `dot_f64`, `scale_bias_f64`, SWAR+SIMD `count_byte_u8`, 128-bit `VQSort` `stable_argsort`).
-  - Position-independent Highway vector stencils generated offline by [`tools/extract_hwy_stencils.py`](../../tools/extract_hwy_stencils.py) (NEON 2x2 `f64` on ARM64, AVX2 4-lane `f64` on x86_64) and spliced by `hwy_splice.cpp` so fused vector loops keep intermediate lanes pinned in hardware SIMD registers without runtime LLVM overhead.
+- **Google Highway SIMD micro-kernels (`tile_kernels.cpp`, `simd_witness.hpp`)**:
+  - Hand-written L1-tiled Highway micro-kernels (`sum_f64`, `dot_f64`, `scale_bias_f64`, SWAR+SIMD `count_byte_u8`, 128-bit `VQSort` `stable_argsort`) dispatched via `HostSimdWitness` (`HWY_DYNAMIC_DISPATCH`).
 - **Bedrock runtime hooks (`arch_traits.cpp`, `bedrock_hooks.hpp`, `diag_ledger.cpp`)**: Integrates [`dct8::lexical_arena`](https://github.com/Yikai-Liao/dct8) (4 GiB virtual cage with 1-ALU `in_cage(ptr)` check and 1-store LIFO rewind), [`unipar`](https://github.com/Yikai-Liao/unipar) work-stealing tasks, and the diagnostic/bailout flight recorder (`diag_ledger`).
 
 ## Layer 2: `_v16` (CPython 3.15+ compiler)
@@ -42,4 +41,4 @@ cpp/include/substrate/ ARM64/x86_64 emitters, W^X ExecutablePool, Highway,
 
 ## Handwritten Core Engine SLOC
 
-Foundry tracks handwritten Core Engine Production SLOC (`bun run --silent tools code HEAD --text`) over `cpp/include/substrate/**/*.hpp`, `cpp/src/substrate/**/*.{cpp,hpp}`, `cpp/include/v16/**/*.hpp`, and `cpp/src/v16/**/*.{cpp,hpp}`, excluding the generated stencil byte table (`cpp/include/substrate/hwy_stencils_gen.hpp`) and the thin Python wrapper (`python/v16/`). The authoritative scope is defined in [`policy.toml`](../../policy.toml).
+Foundry tracks handwritten Core Engine Production SLOC (`bun run --silent tools code HEAD --text`) over `cpp/include/substrate/**/*.hpp`, `cpp/src/substrate/**/*.{cpp,hpp}`, `cpp/include/v16/**/*.hpp`, and `cpp/src/v16/**/*.{cpp,hpp}`, excluding the thin Python wrapper (`python/v16/`). The authoritative scope is defined in [`policy.toml`](../../policy.toml).

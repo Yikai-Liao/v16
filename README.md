@@ -19,7 +19,7 @@ Alternative Python runtimes trade away the CPython C-API and precompiled wheels 
 - **Zero-frame vectorcall steady state.** Uses PEP 523 during warmup to harvest PEP 659 inline caches and PEP 649/749 type-hint priors, then binds `PyFunction_SetVectorcall` directly to native machine code.
 - **100% CPython ABI and wheel compatibility.** Calls `METH_NOARGS`, `METH_O`, `METH_FASTCALL`, and `PyObject_Vectorcall` extensions (`numpy`, `orjson`, `xxhash`, `zstandard`, `pyyaml`, `sqlite3`) natively with exact `sys.getrefcount` invariance and exception propagation.
 - **Zero-branch watcher invalidation.** Subscribes to `PyDict_AddWatcher`, `PyType_AddWatcher`, and `PyFunction_AddWatcher` to guard globals, builtins, inline-value layouts, and 4-way polymorphic attribute/method caches (`AttrPicSite`, `MethPicSite`).
-- **Mandatory Google Highway SIMD + dual-ISA substrate.** Combines L1-tiled Highway micro-kernels, position-independent NEON/AVX2 register stencils (`hwy_splice`), and symmetric `arm64`/`x86_64` emitters (`Unified64`) with W^X `ExecutablePool` pages and zero `nop` instructions.
+- **Mandatory Google Highway SIMD + dual-ISA substrate.** Combines L1-tiled Highway micro-kernels and symmetric `arm64`/`x86_64` emitters (`Unified64`) with W^X `ExecutablePool` pages and zero `nop` instructions.
 - **Bedrock runtime integration.** Uses [`dct8::lexical_arena`](https://github.com/Yikai-Liao/dct8) (4 GiB virtual cage, 1-ALU `in_cage` check, 1-store LIFO rewind) and [`unipar`](https://github.com/Yikai-Liao/unipar) work-stealing tasks inside the language-neutral `v16_substrate` layer.
 - **Agent-native differential verification.** `v16.verify` cross-compiles to both `arm64` and `x86_64`, verifies IR/register banks and zero `nop`s, checks CPython differential equivalence, and asserts exact `sys.getrefcount` invariance.
 
@@ -84,7 +84,7 @@ Run paired revision comparisons (`bun run --silent tools compare commit HEAD`) o
 
 V16 separates its C++20 implementation into two layers with a mechanically enforced dependency boundary (`policy.toml`):
 
-1. **`v16_substrate` (`cpp/include/substrate/`, `cpp/src/substrate/`)** — Zero-`<Python.h>` static library owning `Unified64` IR, backward-loop-aware register allocation, symmetric `arm64`/`x86_64` emitters, W^X `ExecutablePool`, mandatory Google Highway micro-kernels and spliced register stencils, `dct8::lexical_arena`, and `unipar` hooks.
+1. **`v16_substrate` (`cpp/include/substrate/`, `cpp/src/substrate/`)** — Zero-`<Python.h>` static library owning `Unified64` IR, backward-loop-aware register allocation, symmetric `arm64`/`x86_64` emitters, W^X `ExecutablePool`, mandatory Google Highway micro-kernels, `dct8::lexical_arena`, and `unipar` hooks.
 2. **`_v16` (`cpp/include/v16/`, `cpp/src/v16/`) + `python/v16/`** — CPython 3.15+ extension owning PEP 523/659/649 bytecode analysis, `FlatSSA`, 4-way attribute/method PICs, dict/type/function watchers, vectorcall binding, and the thin Python verification/CLI layer.
 
 ## Learn more
