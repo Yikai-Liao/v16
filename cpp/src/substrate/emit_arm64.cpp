@@ -51,55 +51,29 @@ uint32_t Arm64Emitter::emit32(uint32_t w, const char* m) noexcept {
     return off;
 }
 
-uint32_t Arm64Emitter::emit32_reg(uint32_t w, const char* pfx, uint8_t r, bool flt) noexcept {
-    const uint32_t off = code_pos();
-    const uint8_t b[4] = {uint8_t(w), uint8_t(w >> 8), uint8_t(w >> 16), uint8_t(w >> 24)};
-    (void)raw.append(b, 4);
-    if (inspect_out) [[unlikely]] {
-        const auto rn = flt ? fpr_name(TargetArch::ARM64, r) : gpr_name(TargetArch::ARM64, r);
-        char mbuf[48];
-        std::snprintf(mbuf, sizeof(mbuf), "%s %.*s", pfx, int(rn.size()), rn.data());
-        push_disasm(off, b, std::string(mbuf));
+uint32_t Arm64Emitter::emit32_reg(uint32_t w, const char* nm, uint8_t d, bool flt, int s) noexcept {
+    if (!inspect_out) [[likely]]
+        return emit32(w, nm);
+    const auto dn = flt ? fpr_name(TargetArch::ARM64, d) : gpr_name(TargetArch::ARM64, d);
+    const int  dl = static_cast<int>(dn.size());
+    char       mbuf[48];
+    if (s < 0) {
+        std::snprintf(mbuf, sizeof(mbuf), "%s %.*s", nm, dl, dn.data());
+    } else {
+        const auto sr = static_cast<uint8_t>(s);
+        const auto sn = flt ? fpr_name(TargetArch::ARM64, sr) : gpr_name(TargetArch::ARM64, sr);
+        const int  sl = static_cast<int>(sn.size());
+        std::snprintf(mbuf, sizeof(mbuf), "%s %.*s, %.*s", nm, dl, dn.data(), sl, sn.data());
     }
-    return off;
+    return emit32(w, mbuf);
 }
 
-uint32_t Arm64Emitter::emit32_rr(uint32_t w, const char* pfx, uint8_t d, uint8_t s, bool flt) noexcept {
-    const uint32_t off = code_pos();
-    const uint8_t b[4] = {uint8_t(w), uint8_t(w >> 8), uint8_t(w >> 16), uint8_t(w >> 24)};
-    (void)raw.append(b, 4);
-    if (inspect_out) [[unlikely]] {
-        const auto dn = flt ? fpr_name(TargetArch::ARM64, d) : gpr_name(TargetArch::ARM64, d);
-        const auto sn = flt ? fpr_name(TargetArch::ARM64, s) : gpr_name(TargetArch::ARM64, s);
-        char mbuf[48];
-        std::snprintf(mbuf, sizeof(mbuf), "%s %.*s, %.*s", pfx, int(dn.size()), dn.data(), int(sn.size()), sn.data());
-        push_disasm(off, b, std::string(mbuf));
-    }
-    return off;
-}
-
-uint32_t Arm64Emitter::emit32_lbl(uint32_t w, const char* nm, uint16_t lbl) noexcept {
-    const uint32_t off = code_pos();
-    const uint8_t b[4] = {uint8_t(w), uint8_t(w >> 8), uint8_t(w >> 16), uint8_t(w >> 24)};
-    (void)raw.append(b, 4);
-    if (inspect_out) [[unlikely]] {
-        char mbuf[48];
-        std::snprintf(mbuf, sizeof(mbuf), "%s L%u", nm, unsigned(lbl));
-        push_disasm(off, b, std::string(mbuf));
-    }
-    return off;
-}
-
-uint32_t Arm64Emitter::emit32_bundle(uint32_t w, const char* pfx, uint16_t tgt) noexcept {
-    const uint32_t off = code_pos();
-    const uint8_t b[4] = {uint8_t(w), uint8_t(w >> 8), uint8_t(w >> 16), uint8_t(w >> 24)};
-    (void)raw.append(b, 4);
-    if (inspect_out) [[unlikely]] {
-        char mbuf[48];
-        std::snprintf(mbuf, sizeof(mbuf), "%s bundle#%u", pfx, unsigned(tgt));
-        push_disasm(off, b, std::string(mbuf));
-    }
-    return off;
+uint32_t Arm64Emitter::emit32_lbl(uint32_t w, const char* nm, uint16_t lbl, bool bundle) noexcept {
+    if (!inspect_out) [[likely]]
+        return emit32(w, nm);
+    char mbuf[48];
+    std::snprintf(mbuf, sizeof(mbuf), "%s %s%u", nm, bundle ? "bundle#" : "L", unsigned{lbl});
+    return emit32(w, mbuf);
 }
 
 void Arm64Emitter::mov_imm(uint8_t d, int64_t val) noexcept {
@@ -132,11 +106,11 @@ void Arm64Emitter::emit_mem(uint32_t opc_sc, uint32_t opc_unsc, uint8_t sh, uint
 }
 
 void Arm64Emitter::mov_r(uint8_t d, uint8_t s) noexcept {
-    if (d != s) emit32_rr(0xAA0003E0u | (uint32_t(s) << 16) | d, "mov", d, s, false);
+    if (d != s) emit32_reg(0xAA0003E0u | (static_cast<uint32_t>(s) << 16) | d, "mov", d, false, s);
 }
 
 void Arm64Emitter::mov_f(uint8_t d, uint8_t s) noexcept {
-    if (d != s) emit32_rr(0x1E604000u | (uint32_t(s) << 5) | d, "fmov", d, s, true);
+    if (d != s) emit32_reg(0x1E604000u | (static_cast<uint32_t>(s) << 5) | d, "fmov", d, true, s);
 }
 
 void Arm64Emitter::mov_v(uint8_t d, uint8_t s) noexcept {
@@ -314,94 +288,58 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
                  "adr x20, R_CONST");
     }
 
-    auto emit_gpr_pmove = [&](const MoveLoc& dst, const MoveLoc& src) noexcept {
-        auto base_off = [&](const MoveLoc& m, uint8_t& base, int32_t& off) noexcept {
-            if (m.tag == 2u) { base = 31u; off = m.offset; }
-            else if (m.tag == 1u) { base = 29u; off = int32_t(body_bytes) + m.offset; }
-            else { base = 29u; off = int32_t(hdr) + m.offset; }
-        };
-        if (dst.kind == MoveLoc::Kind::Reg) {
-            if (src.kind == MoveLoc::Kind::Reg) {
-                e.mov_r(dst.reg, src.reg);
-            } else if (src.kind == MoveLoc::Kind::Remat) {
-                e.emit_remat_g(uint16_t(src.offset), dst.reg);
-            } else {
-                uint8_t base = 29u; int32_t off = 0;
-                base_off(src, base, off);
-                e.emit_mem(0xF9400000u, 0xF8400000u, 3, dst.reg, base, off, "ldr pmove_x");
-            }
-        } else {
-            uint8_t sreg = 16u;
-            if (src.kind == MoveLoc::Kind::Reg) {
-                sreg = src.reg;
-            } else if (src.kind == MoveLoc::Kind::Remat) {
-                e.emit_remat_g(uint16_t(src.offset), 16u);
-            } else {
-                uint8_t sb = 29u; int32_t soff = 0;
-                base_off(src, sb, soff);
-                e.emit_mem(0xF9400000u, 0xF8400000u, 3, 16u, sb, soff, "ldr pmove_x");
-            }
-            uint8_t db = 29u; int32_t doff = 0;
-            base_off(dst, db, doff);
-            e.emit_mem(0xF9000000u, 0xF8000000u, 3, sreg, db, doff, "str pmove_x");
-        }
+    auto rw_mem = [&](uint32_t    st,
+                      bool        ld,
+                      uint8_t     sh,
+                      uint8_t     r,
+                      int32_t     off,
+                      const char* nm,
+                      uint8_t     rn = 29u) noexcept {
+        const uint32_t sc = st | (ld ? 0x00400000u : 0u);
+        e.emit_mem(sc, sc - 0x01000000u, sh, r, rn, off, nm);
     };
-    auto emit_fpr_pmove = [&](const MoveLoc& dst, const MoveLoc& src) noexcept {
-        auto base_off = [&](const MoveLoc& m, uint8_t& base, int32_t& off) noexcept {
-            if (m.tag == 2u) { base = 31u; off = m.offset; }
-            else if (m.tag == 1u) { base = 29u; off = int32_t(body_bytes) + m.offset; }
-            else { base = 29u; off = int32_t(hdr) + m.offset; }
+    auto emit_pmove = [&](bool flt, const MoveLoc& dst, const MoveLoc& src) noexcept {
+        struct FrameAddr {
+            uint8_t base;
+            int32_t off;
         };
-        if (dst.kind == MoveLoc::Kind::Reg) {
+        auto addr = [&](const MoveLoc& m) noexcept -> FrameAddr {
+            if (m.tag == 2u) return {31u, m.offset};
+            return {29u, static_cast<int32_t>(m.tag == 1u ? body_bytes : hdr) + m.offset};
+        };
+        const uint32_t st        = flt ? 0xFD000000u : 0xF9000000u;
+        auto           load_into = [&](uint8_t r) noexcept {
             if (src.kind == MoveLoc::Kind::Reg) {
-                e.mov_f(dst.reg, src.reg);
+                flt ? e.mov_f(r, src.reg) : e.mov_r(r, src.reg);
             } else if (src.kind == MoveLoc::Kind::Remat) {
-                e.emit_remat_f(uint16_t(src.offset), dst.reg);
+                const auto rv = static_cast<uint16_t>(src.offset);
+                flt ? e.emit_remat_f(rv, r) : e.emit_remat_g(rv, r);
             } else {
-                uint8_t base = 29u; int32_t off = 0;
-                base_off(src, base, off);
-                e.emit_mem(0xFD400000u, 0xFC400000u, 3, dst.reg, base, off, "ldr pmove_d");
+                const FrameAddr a = addr(src);
+                rw_mem(st, true, 3, r, a.off, flt ? "ldr pmove_d" : "ldr pmove_x", a.base);
             }
-        } else {
-            uint8_t sreg = 16u;
-            if (src.kind == MoveLoc::Kind::Reg) {
-                sreg = src.reg;
-            } else if (src.kind == MoveLoc::Kind::Remat) {
-                e.emit_remat_f(uint16_t(src.offset), 16u);
-            } else {
-                uint8_t sb = 29u; int32_t soff = 0;
-                base_off(src, sb, soff);
-                e.emit_mem(0xFD400000u, 0xFC400000u, 3, 16u, sb, soff, "ldr pmove_d");
-            }
-            uint8_t db = 29u; int32_t doff = 0;
-            base_off(dst, db, doff);
-            e.emit_mem(0xFD000000u, 0xFC000000u, 3, sreg, db, doff, "str pmove_d");
-        }
+        };
+        if (dst.kind == MoveLoc::Kind::Reg) return load_into(dst.reg);
+        const uint8_t sreg = (src.kind == MoveLoc::Kind::Reg) ? src.reg : 16u;
+        if (src.kind != MoveLoc::Kind::Reg) load_into(16u);
+        const FrameAddr da = addr(dst);
+        rw_mem(st, false, 3, sreg, da.off, flt ? "str pmove_d" : "str pmove_x", da.base);
     };
-
-    // Incoming parameter transfer via QBE ParallelMoveResolver (zero stack staging!).
-    {
-        ParallelMove gm[kMaxCallArgs]{};
-        ParallelMove fm[kMaxCallArgs]{};
-        size_t ng = 0, nf = 0;
-        uint8_t gi = 0, fi = 0, si = 0;
-        for (uint8_t p = 0; p < prog.num_params && p < prog.num_vregs; ++p) {
-            const bool flt = prog.vreg_bank(p) == VRegBank::Fpr64;
-            const bool in_reg = flt ? (fi < spec.num_arg_fprs) : (gi < spec.num_arg_gprs);
-            const uint8_t src_r = in_reg ? (flt ? spec.arg_fprs[fi++] : spec.arg_gprs[gi++]) : 0xFF;
-            const uint8_t st_idx = in_reg ? 0xFF : si++;
-            if (plan.vregs[p].live_start > plan.vregs[p].live_end) continue;
-            const MoveLoc src = in_reg ? MoveLoc{MoveLoc::Kind::Reg, src_r, 0, 0}
-                                       : MoveLoc{MoveLoc::Kind::Mem, 0, int32_t(st_idx * 8u), 1};
-            const MoveLoc dst = plan.vregs[p].spilled
-                ? MoveLoc{MoveLoc::Kind::Mem, 0, plan.vregs[p].spill_offset, 0}
-                : MoveLoc{MoveLoc::Kind::Reg, plan.vregs[p].phys_reg, 0, 0};
-            if (flt) fm[nf++] = {dst, src};
-            else     gm[ng++] = {dst, src};
-        }
-        resolve_parallel_moves(std::span<ParallelMove>(gm, ng), 16u, emit_gpr_pmove);
-        resolve_parallel_moves(std::span<ParallelMove>(fm, nf), 16u, emit_fpr_pmove);
-    }
+    auto xfer_call_saves = [&](bool ld, const CallSaveMasks& sv) noexcept {
+        uint32_t sslot = 0, vslot = 0;
+        auto     soff = [&]() noexcept { return static_cast<int32_t>(save_off + (sslot++) * 8u); };
+        auto voff = [&]() noexcept { return static_cast<int32_t>(vec_save_off + (vslot++) * 16u); };
+        for (uint8_t r = 0; r < 31; ++r)
+            if ((sv.gpr >> r) & 1u)
+                rw_mem(0xF9000000u, ld, 3, r, soff(), ld ? "rest caller_x" : "save caller_x");
+        for (uint8_t r = 0; r < 32; ++r)
+            if ((sv.fpr64 >> r) & 1u)
+                rw_mem(0xFD000000u, ld, 3, r, soff(), ld ? "rest caller_d" : "save caller_d");
+        for (uint8_t r = 0; r < 32; ++r)
+            if ((sv.vec >> r) & 1u)
+                rw_mem(0x3D800000u, ld, 4, r, voff(), ld ? "rest caller_q" : "save caller_q");
+    };
+    emit_abi_moves(AbiMoveDir::Params, e, {}, 16u, 16u, emit_pmove);
 
     static constexpr uint8_t ARM64_ICC[10] = {0x0, 0x1, 0xB, 0xD, 0xC, 0xA, 0x3, 0x9, 0x8, 0x2};
     static constexpr uint8_t ARM64_FCC[6]  = {0x0, 0x1, 0x4, 0x9, 0xC, 0xA};
@@ -438,12 +376,6 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
             emit_add_sp(false, fb);
         }
         e.emit32(0xD65F03C0u, "ret");
-    };
-
-    auto vreg_move_src = [&](uint16_t v) noexcept -> MoveLoc {
-        if (plan.is_remat(v)) return MoveLoc{MoveLoc::Kind::Remat, 0, int32_t(v), 0};
-        if (plan.vregs[v].spilled) return MoveLoc{MoveLoc::Kind::Mem, 0, plan.vregs[v].spill_offset, 0};
-        return MoveLoc{MoveLoc::Kind::Reg, plan.vregs[v].phys_reg, 0, 0};
     };
 
     bool recorded_hot_end = false;
@@ -697,52 +629,8 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
                     const auto args = prog.call_args_of(ins);
                     const bool ret_flt = mach_op_dst_bank(ins) == OpBank::Fpr64;
 
-                    uint32_t sslot = 0;
-                    for (uint8_t r = 0; r < 31; ++r) {
-                        if ((sv.gpr >> r) & 1u) {
-                            e.emit_mem(0xF9000000u, 0xF8000000u, 3, r, 29,
-                                       static_cast<int32_t>(save_off + (sslot++) * 8u),
-                                       "save caller_x");
-                        }
-                    }
-                    for (uint8_t r = 0; r < 32; ++r) {
-                        if ((sv.fpr64 >> r) & 1u) {
-                            e.emit_mem(0xFD000000u, 0xFC000000u, 3, r, 29,
-                                       static_cast<int32_t>(save_off + (sslot++) * 8u),
-                                       "save caller_d");
-                        }
-                    }
-                    uint32_t vslot = 0;
-                    for (uint8_t r = 0; r < 32; ++r) {
-                        if ((sv.vec >> r) & 1u) {
-                            e.emit_mem(0x3D800000u, 0x3C800000u, 4, r, 29,
-                                       static_cast<int32_t>(vec_save_off + (vslot++) * 16u),
-                                       "save caller_q");
-                        }
-                    }
-
-                    ParallelMove gm[kMaxCallArgs]{};
-                    ParallelMove fm[kMaxCallArgs]{};
-                    size_t ng = 0, nf = 0;
-                    uint8_t gi = 0, fi = 0, si = 0;
-                    for (uint16_t av : args) {
-                        const MoveLoc src = vreg_move_src(av);
-                        if (prog.vreg_bank(av) == VRegBank::Fpr64) {
-                            const MoveLoc dst = (fi < spec.num_arg_fprs)
-                                ? MoveLoc{MoveLoc::Kind::Reg, spec.arg_fprs[fi++], 0, 0}
-                                : MoveLoc{MoveLoc::Kind::Mem, 0,
-                                          static_cast<int32_t>((si++) * 8u), 2};
-                            fm[nf++] = {dst, src};
-                        } else {
-                            const MoveLoc dst = (gi < spec.num_arg_gprs)
-                                ? MoveLoc{MoveLoc::Kind::Reg, spec.arg_gprs[gi++], 0, 0}
-                                : MoveLoc{MoveLoc::Kind::Mem, 0,
-                                          static_cast<int32_t>((si++) * 8u), 2};
-                            gm[ng++] = {dst, src};
-                        }
-                    }
-                    resolve_parallel_moves(std::span<ParallelMove>(gm, ng), 16u, emit_gpr_pmove);
-                    resolve_parallel_moves(std::span<ParallelMove>(fm, nf), 16u, emit_fpr_pmove);
+                    xfer_call_saves(false, sv);
+                    emit_abi_moves(AbiMoveDir::CallArgs, e, args, 16u, 16u, emit_pmove);
 
                     if (ins.op == MachOp::CallSelfI64 || ins.op == MachOp::CallSelfF64) {
                         const int64_t dw = -static_cast<int64_t>(e.code_pos() / 4u);
@@ -753,7 +641,8 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
                         const auto dw_u = static_cast<uint32_t>(static_cast<int32_t>(dw));
                         e.emit32(0x94000000u | (dw_u & 0x03FFFFFFu), "bl self");
                     } else if (ins.op == MachOp::CallBundleEntry) {
-                        const uint32_t off = e.emit32_bundle(0x94000000u, "bl", ins.target_label);
+                        const uint32_t off
+                            = e.emit32_lbl(0x94000000u, "bl", ins.target_label, true);
                         [[maybe_unused]] const bool ok = relocs.push_back(
                             {off, static_cast<uint8_t>(ins.target_label),
                              BundleRelocKind::Arm64Branch26});
@@ -767,29 +656,7 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
                         if (ret_flt) e.mov_f(16, 0);
                         else         e.mov_r(16, 0);
                     }
-                    sslot = 0;
-                    for (uint8_t r = 0; r < 31; ++r) {
-                        if ((sv.gpr >> r) & 1u) {
-                            e.emit_mem(0xF9400000u, 0xF8400000u, 3, r, 29,
-                                       static_cast<int32_t>(save_off + (sslot++) * 8u),
-                                       "rest caller_x");
-                        }
-                    }
-                    for (uint8_t r = 0; r < 32; ++r) {
-                        if ((sv.fpr64 >> r) & 1u) {
-                            e.emit_mem(0xFD400000u, 0xFC400000u, 3, r, 29,
-                                       static_cast<int32_t>(save_off + (sslot++) * 8u),
-                                       "rest caller_d");
-                        }
-                    }
-                    vslot = 0;
-                    for (uint8_t r = 0; r < 32; ++r) {
-                        if ((sv.vec >> r) & 1u) {
-                            e.emit_mem(0x3DC00000u, 0x3CC00000u, 4, r, 29,
-                                       static_cast<int32_t>(vec_save_off + (vslot++) * 16u),
-                                       "rest caller_q");
-                        }
-                    }
+                    xfer_call_saves(true, sv);
                     if (ins.dst != kInvalidVReg) {
                         if (ret_flt) e.st_f(ins.dst, 16);
                         else         e.st_g(ins.dst, 16);

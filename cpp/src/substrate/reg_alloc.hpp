@@ -78,6 +78,9 @@ struct AllocPlan {
     [[nodiscard]] bool is_remat(uint16_t v) const noexcept {
         return v < remat_def.size() && remat_def[v] != K_NO_REMAT;
     }
+    [[nodiscard]] uint8_t dst_reg(uint16_t v, uint8_t sc) const noexcept {
+        return vregs[v].spilled ? sc : vregs[v].phys_reg;
+    }
 };
 
 struct MoveLoc {
@@ -165,6 +168,50 @@ void resolve_parallel_moves(std::span<ParallelMove> moves, uint8_t scratch_reg,
     }
 }
 
+enum class AbiMoveDir : uint8_t { Params = 0, CallArgs = 1 };
+
+template<typename Emitter, typename EmitFn>
+void emit_abi_moves(
+    AbiMoveDir                dir,
+    const Emitter&            e,
+    std::span<const uint16_t> args,
+    uint8_t                   gpr_sc,
+    uint8_t                   fpr_sc,
+    EmitFn&&                  emit_pmove
+) noexcept {
+    ParallelMove gm[kMaxCallArgs]{}, fm[kMaxCallArgs]{};
+    size_t       ng = 0, nf = 0;
+    uint8_t      gi = 0, fi = 0, si = 0;
+    const bool   incoming = (dir == AbiMoveDir::Params);
+    const size_t n
+        = incoming ? (e.prog.num_params < e.prog.num_vregs ? e.prog.num_params : e.prog.num_vregs) :
+                     args.size();
+    auto reg_loc = [](uint8_t r) noexcept { return MoveLoc{MoveLoc::Kind::Reg, r, 0, 0}; };
+    auto mem_loc
+        = [](int32_t o, uint8_t t) noexcept { return MoveLoc{MoveLoc::Kind::Mem, 0, o, t}; };
+    for (size_t i = 0; i < n; ++i) {
+        const uint16_t v      = incoming ? static_cast<uint16_t>(i) : args[i];
+        const bool     flt    = e.prog.vreg_bank(v) == VRegBank::Fpr64;
+        const bool     in_reg = flt ? (fi < e.spec.num_arg_fprs) : (gi < e.spec.num_arg_gprs);
+        const uint8_t  ar     = in_reg ? (flt ? e.spec.arg_fprs[fi++] : e.spec.arg_gprs[gi++]) : 0u;
+        const int32_t  so     = in_reg ? 0 : static_cast<int32_t>(si++) * 8;
+        const MoveLoc  abi    = in_reg ? reg_loc(ar) : mem_loc(so, incoming ? 1u : 2u);
+        const auto&    vi     = e.plan.vregs[v];
+        if (incoming && vi.live_start > vi.live_end) continue;
+        MoveLoc vloc = vi.spilled ? mem_loc(vi.spill_offset, 0u) : reg_loc(vi.phys_reg);
+        if (!incoming && e.plan.is_remat(v)) {
+            vloc = {MoveLoc::Kind::Remat, 0, static_cast<int32_t>(v), 0};
+        }
+        (flt ? fm[nf++] : gm[ng++]) = incoming ? ParallelMove{vloc, abi} : ParallelMove{abi, vloc};
+    }
+    resolve_parallel_moves({gm, ng}, gpr_sc, [&](const MoveLoc& d, const MoveLoc& s) {
+        emit_pmove(false, d, s);
+    });
+    resolve_parallel_moves({fm, nf}, fpr_sc, [&](const MoveLoc& d, const MoveLoc& s) {
+        emit_pmove(true, d, s);
+    });
+}
+
 std::string hex_enc(const uint8_t* p, size_t n);
 
 bool verify_mach_program(const MachProgram& prog, TargetArch arch, CompileOptions opts,
@@ -195,10 +242,8 @@ struct Arm64Emitter {
     [[nodiscard]] uint32_t code_pos() const noexcept { return uint32_t(raw.size() - cp_bytes); }
     void push_disasm(uint32_t off, const uint8_t b[4], std::string m) noexcept;
     uint32_t emit32(uint32_t w, const char* m) noexcept;
-    uint32_t emit32_reg(uint32_t w, const char* pfx, uint8_t r, bool flt) noexcept;
-    uint32_t emit32_rr(uint32_t w, const char* pfx, uint8_t d, uint8_t s, bool flt) noexcept;
-    uint32_t emit32_lbl(uint32_t w, const char* nm, uint16_t lbl) noexcept;
-    uint32_t emit32_bundle(uint32_t w, const char* pfx, uint16_t tgt) noexcept;
+    uint32_t emit32_reg(uint32_t w, const char* pfx, uint8_t d, bool flt, int s = -1) noexcept;
+    uint32_t emit32_lbl(uint32_t w, const char* nm, uint16_t lbl, bool bundle = false) noexcept;
     void mov_imm(uint8_t d, int64_t val) noexcept;
     void emit_mem(uint32_t opc_sc, uint32_t opc_unsc, uint8_t sh, uint8_t rt, uint8_t rn,
                   int32_t off, const char* nm) noexcept;
