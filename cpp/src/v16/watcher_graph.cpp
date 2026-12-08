@@ -33,17 +33,11 @@ const char* allocator_mode_name(AllocatorMode mode) noexcept {
 
 bool parse_allocator_mode(const char* name, AllocatorMode& out_mode) noexcept {
     if (!name) return false;
-    if (std::strcmp(name, "auto") == 0) {
-        out_mode = AllocatorMode::Auto;
-        return true;
-    }
-    if (std::strcmp(name, "stock") == 0) {
-        out_mode = AllocatorMode::Stock;
-        return true;
-    }
-    if (std::strcmp(name, "manual") == 0) {
-        out_mode = AllocatorMode::Manual;
-        return true;
+    for (auto m : {AllocatorMode::Auto, AllocatorMode::Stock, AllocatorMode::Manual}) {
+        if (std::strcmp(name, allocator_mode_name(m)) == 0) {
+            out_mode = m;
+            return true;
+        }
     }
     return false;
 }
@@ -104,8 +98,7 @@ namespace detail {
 
 static void invalidate_profile_locked(
     WatcherGraphImpl& impl, CodeProfile& p, PyObject* dead_dict, PyObject* dead_dict_key,
-    PyTypeObject* dead_type, PyFunctionObject* dead_func, uint64_t poison_bit_mask,
-    bool& any_inv) noexcept;
+    PyTypeObject* dead_type, PyFunctionObject* dead_func, bool& any_inv) noexcept;
 static void on_type_weakref_dead(WatcherGraphImpl& impl, PyObject* wr) noexcept;
 static int handle_dict_event(
     WatcherGraphImpl& impl, PyDict_WatchEvent ev, PyObject* d, PyObject* key,
@@ -346,6 +339,28 @@ void WatcherGraphImpl::queue_stub_slot_retire_locked(uint32_t slot_id) noexcept 
     }
 }
 
+template <typename T>
+static void mark_compiles_dirty_locked(
+    WatcherGraphImpl& impl, InlinePtrSet<T, 4> PendingCompileWatch::* set, T* obj) noexcept {
+    for (PendingCompileWatch* tx = impl.active_compiles_; tx != nullptr; tx = tx->next) {
+        if (!set || (tx->*set).contains(obj)) tx->dirty.store(true, std::memory_order_release);
+    }
+}
+
+template <typename MapT>
+static auto* find_key_partition(MapT& parts, PyObject* key) noexcept {
+    if (auto kit = parts.find(key); kit != parts.end()) return &kit->second;
+    decltype(&parts.find(key)->second) hit = nullptr;
+    if (!PyUnicode_CHECK_INTERNED(key)) {
+        parts.for_each([&](PyObject* const&, auto& cand) {
+            if (!hit && cand.interned_key && PyUnicode_Compare(cand.interned_key, key) == 0) {
+                hit = &cand;
+            }
+        });
+    }
+    return hit;
+}
+
 void WatcherGraphImpl::maybe_reclaim_retired_unlocked(bool force) noexcept {
     // Never reclaim inside CPython watcher / dealloc / GC callbacks.
     if (g_tls_watcher_depth > 0u) return;
@@ -363,7 +378,7 @@ void WatcherGraphImpl::maybe_reclaim_retired_unlocked(bool force) noexcept {
     if (!guard.acquired) return;
 
     // Zero-STW Batch EBR: advance epoch -> global membarrier (or seq_cst fence) -> wait-free scan.
-    const uint64_t pre_barrier_ep = take_pre_barrier_epoch();
+    const uint64_t pre_barrier_ep = stamp_retire_epoch();
     ebr_global_barrier();
     const uint64_t min_ep = min_active_qsbr_epoch();
 
@@ -373,7 +388,7 @@ void WatcherGraphImpl::maybe_reclaim_retired_unlocked(bool force) noexcept {
         std::lock_guard<std::mutex> lk(mu_);
         if (!retired_units_.empty()) {
             size_t keep = 0u;
-            size_t dropped_bytes = 0u;
+            size_t rem_bytes = 0u;
             for (size_t i = 0; i < retired_units_.size(); ++i) {
                 auto& ru = retired_units_[i];
                 if (ru.retire_epoch < min_ep && ru.retire_epoch <= pre_barrier_ep) {
@@ -388,17 +403,14 @@ void WatcherGraphImpl::maybe_reclaim_retired_unlocked(bool force) noexcept {
                         }
                         to_drop.push_back(std::move(ru.unit));
                     }
-                    dropped_bytes += ru.code_bytes;
                 } else {
+                    rem_bytes += ru.code_bytes;
                     if (keep != i) retired_units_[keep] = std::move(ru);
                     ++keep;
                 }
             }
             retired_units_.resize(keep);
             retired_units_count_.store(retired_units_.size(), std::memory_order_relaxed);
-            size_t rem_bytes = 0u;
-            for (const auto& ru : retired_units_) rem_bytes += ru.code_bytes;
-            (void)dropped_bytes;
             retired_code_bytes_.store(rem_bytes, std::memory_order_relaxed);
         }
 
@@ -560,18 +572,11 @@ static void on_type_weakref_dead(WatcherGraphImpl& impl, PyObject* wr) noexcept 
             impl.watched_types_.erase(wtit);
         }
 
-        for (PendingCompileWatch* tx = impl.active_compiles_; tx != nullptr; tx = tx->next) {
-            if (tx->watched_types.contains(dead_tp)) {
-                tx->dirty.store(true, std::memory_order_release);
-            }
-        }
+        mark_compiles_dirty_locked(impl, &PendingCompileWatch::watched_types, dead_tp);
 
         if (auto tit = impl.type_buckets_.find(dead_tp); tit != impl.type_buckets_.end()) {
-            const uint64_t pmask =
-                1ULL << ((reinterpret_cast<uintptr_t>(dead_tp) >> 4u) & 63u);
             tit->second.subs.for_each([&](CodeProfile* p) {
-                invalidate_profile_locked(
-                    impl, *p, nullptr, nullptr, dead_tp, nullptr, pmask, any_inv);
+                invalidate_profile_locked(impl, *p, nullptr, nullptr, dead_tp, nullptr, any_inv);
             });
             impl.type_buckets_.erase(tit);
         }
@@ -765,11 +770,7 @@ static void scan_loaded_modules_and_frames(WatcherGraphImpl& impl) {
 
 static void invalidate_profile_locked(
     WatcherGraphImpl& impl, CodeProfile& p, PyObject* dead_dict, PyObject* dead_dict_key,
-    PyTypeObject* dead_type, PyFunctionObject* dead_func, uint64_t poison_bit_mask,
-    bool& any_inv) noexcept {
-    if (poison_bit_mask != 0u) {
-        p.poisoned_mask.fetch_or(poison_bit_mask, std::memory_order_release);
-    }
+    PyTypeObject* dead_type, PyFunctionObject* dead_func, bool& any_inv) noexcept {
     if (dead_dict) {
         auto& sd = p.subscribed_dict_keys;
         sd.erase(
@@ -781,12 +782,8 @@ static void invalidate_profile_locked(
                 }),
             sd.end());
     }
-    if (dead_type) {
-        p.subscribed_types.erase(dead_type);
-    }
-    if (dead_func) {
-        p.subscribed_funcs.erase(dead_func);
-    }
+    if (dead_type) p.subscribed_types.erase(dead_type);
+    if (dead_func) p.subscribed_funcs.erase(dead_func);
     bool changed = false;
     for (auto& s : p.slots) {
         if (s.unit && !s.invalidated) {
@@ -798,6 +795,29 @@ static void invalidate_profile_locked(
     if (changed) {
         any_inv = true;
         impl.apply_profile_funcs_locked(p);
+    }
+}
+
+static void invalidate_partition_locked(
+    WatcherGraphImpl& impl, PyObject* d, PyObject* match_key, BindingPartition& part,
+    bool mark_invalidated, bool& any_inv) noexcept {
+    if (mark_invalidated) {
+        part.state = WatchpointState::Invalidated;
+        part.expected_val = nullptr;
+    }
+    part.subs.for_each([&](CodeProfile* p) {
+        invalidate_profile_locked(impl, *p, d, match_key, nullptr, nullptr, any_inv);
+    });
+    part.subs.clear();
+}
+
+static void invalidate_func_subscribers_locked(
+    WatcherGraphImpl& impl, PyFunctionObject* fn, bool& any_inv) noexcept {
+    if (auto sit = impl.func_subscribers_.find(fn); sit != impl.func_subscribers_.end()) {
+        sit->second.for_each([&](CodeProfile* sub) {
+            invalidate_profile_locked(impl, *sub, nullptr, nullptr, nullptr, fn, any_inv);
+        });
+        impl.func_subscribers_.erase(sit);
     }
 }
 
@@ -815,11 +835,7 @@ static int handle_dict_event(
         std::lock_guard<std::mutex> lk(impl.mu_);
 
         // Step 3 of Watch-Before-Read: mark any concurrent compile watching `d` dirty.
-        for (PendingCompileWatch* tx = impl.active_compiles_; tx != nullptr; tx = tx->next) {
-            if (tx->watched_dicts.contains(d)) {
-                tx->dirty.store(true, std::memory_order_release);
-            }
-        }
+        mark_compiles_dirty_locked(impl, &PendingCompileWatch::watched_dicts, d);
 
         if (is_dealloc) impl.watched_dicts_.erase(d);
         auto dit = impl.dict_buckets_.find(d);
@@ -830,82 +846,37 @@ static int handle_dict_event(
             // Zero-copy in-place iteration BEFORE erasing on DEALLOCATED/CLEARED; prune
             // `{d, *}` from `p.subscribed_dict_keys` so no dangling `{d, key}` survives clear!
             bucket.wildcard_subs.for_each([&](CodeProfile* p) {
-                invalidate_profile_locked(impl, *p, d, nullptr, nullptr, nullptr, 0u, any_inv);
+                invalidate_profile_locked(impl, *p, d, nullptr, nullptr, nullptr, any_inv);
             });
             bucket.key_parts.for_each([&](PyObject* const&, BindingPartition& part) {
-                if (!is_dealloc) {
-                    part.state = WatchpointState::Invalidated;
-                    part.expected_val = nullptr;
-                }
-                const uint64_t pmask =
-                    1ULL << ((reinterpret_cast<uintptr_t>(part.interned_key) >> 4u) & 63u);
-                part.subs.for_each([&](CodeProfile* p) {
-                    invalidate_profile_locked(
-                        impl, *p, d, nullptr, nullptr, nullptr, pmask, any_inv);
-                });
-                part.subs.clear();
+                invalidate_partition_locked(impl, d, nullptr, part, !is_dealloc, any_inv);
                 if (is_dealloc && part.interned_key) {
                     keys_to_decref.push_back(part.interned_key);
                     part.interned_key = nullptr;
                 }
             });
             bucket.wildcard_subs.clear();
-            if (is_dealloc) {
-                impl.dict_buckets_.erase(dit);
-            }
+            if (is_dealloc) impl.dict_buckets_.erase(dit);
         } else {
-            // Wildcard whole-dict subscribers always fire on any mutation.
             if (!bucket.wildcard_subs.empty()) {
                 bucket.wildcard_subs.for_each([&](CodeProfile* p) {
                     invalidate_profile_locked(
-                        impl, *p, nullptr, nullptr, nullptr, nullptr, 0u, any_inv);
+                        impl, *p, nullptr, nullptr, nullptr, nullptr, any_inv);
                 });
             }
 
             if (!key || !PyUnicode_CheckExact(key)) {
-                // Fail closed for `str` subclasses (`StrEnum`, `MyStr`) or custom-`__eq__` keys:
-                // invalidate every `(d, key)` partition so no shadowed string key is missed.
+                // Fail closed for `str` subclasses (`StrEnum`, `MyStr`) or custom-`__eq__` keys.
                 bucket.key_parts.for_each([&](PyObject* const&, BindingPartition& part) {
-                    part.state = WatchpointState::Invalidated;
-                    part.expected_val = nullptr;
-                    const uint64_t pmask =
-                        1ULL << ((reinterpret_cast<uintptr_t>(part.interned_key) >> 4u) & 63u);
-                    part.subs.for_each([&](CodeProfile* p) {
-                        invalidate_profile_locked(
-                            impl, *p, d, part.interned_key, nullptr, nullptr, pmask, any_inv);
-                    });
-                    part.subs.clear();
+                    invalidate_partition_locked(impl, d, part.interned_key, part, true, any_inv);
                 });
-            } else {
-                // Julia 1.12 `(dict, key)` BindingPartition lookup (O(1) interned ptr + non-interned fallback).
-                BindingPartition* part = nullptr;
-                if (auto kit = bucket.key_parts.find(key); kit != bucket.key_parts.end()) {
-                    part = &kit->second;
-                } else if (!PyUnicode_CHECK_INTERNED(key)) {
-                    bucket.key_parts.for_each([&](PyObject* const&, BindingPartition& cand) {
-                        if (!part && cand.interned_key &&
-                            PyUnicode_Compare(cand.interned_key, key) == 0) {
-                            part = &cand;
-                        }
-                    });
-                }
-
-                if (part) {
-                    const bool is_identity_noop =
-                        (ev == PyDict_EVENT_MODIFIED || ev == PyDict_EVENT_ADDED) &&
-                        new_val != nullptr && part->expected_val != nullptr &&
-                        new_val == part->expected_val;
-                    if (!is_identity_noop) {
-                        part->state = WatchpointState::Invalidated;
-                        part->expected_val = nullptr;
-                        const uint64_t pmask =
-                            1ULL << ((reinterpret_cast<uintptr_t>(part->interned_key) >> 4u) & 63u);
-                        part->subs.for_each([&](CodeProfile* p) {
-                            invalidate_profile_locked(
-                                impl, *p, d, part->interned_key, nullptr, nullptr, pmask, any_inv);
-                        });
-                        part->subs.clear();
-                    }
+            } else if (BindingPartition* part = find_key_partition(bucket.key_parts, key)) {
+                const bool is_identity_noop =
+                    (ev == PyDict_EVENT_MODIFIED || ev == PyDict_EVENT_ADDED) &&
+                    new_val != nullptr && part->expected_val != nullptr &&
+                    new_val == part->expected_val;
+                if (!is_identity_noop) {
+                    invalidate_partition_locked(impl, d, part->interned_key, *part, true, any_inv);
                 }
             }
         }
@@ -926,17 +897,12 @@ static int handle_type_event(WatcherGraphImpl& impl, PyTypeObject* tp) noexcept 
     bool any_inv = false;
     {
         std::lock_guard<std::mutex> lk(impl.mu_);
-        for (PendingCompileWatch* tx = impl.active_compiles_; tx != nullptr; tx = tx->next) {
-            if (tx->watched_types.contains(tp)) {
-                tx->dirty.store(true, std::memory_order_release);
-            }
-        }
+        mark_compiles_dirty_locked(impl, &PendingCompileWatch::watched_types, tp);
         auto it = impl.type_buckets_.find(tp);
         if (it == impl.type_buckets_.end()) return 0;
         it->second.state = WatchpointState::Invalidated;
-        const uint64_t pmask = 1ULL << ((reinterpret_cast<uintptr_t>(tp) >> 4u) & 63u);
         it->second.subs.for_each([&](CodeProfile* p) {
-            invalidate_profile_locked(impl, *p, nullptr, nullptr, nullptr, nullptr, pmask, any_inv);
+            invalidate_profile_locked(impl, *p, nullptr, nullptr, nullptr, nullptr, any_inv);
         });
     }
     if (any_inv) record_tls_watcher_invalidation();
@@ -951,27 +917,14 @@ static int handle_func_event(
         bool any_sub_inv = false;
         {
             std::lock_guard<std::mutex> lk(impl.mu_);
-            for (PendingCompileWatch* tx = impl.active_compiles_; tx != nullptr; tx = tx->next) {
-                if (tx->watched_funcs.contains(fn)) {
-                    tx->dirty.store(true, std::memory_order_release);
-                }
-            }
+            mark_compiles_dirty_locked(impl, &PendingCompileWatch::watched_funcs, fn);
             if (auto it = impl.funcs_.find(fn); it != impl.funcs_.end()) {
                 const uint32_t sid = it->second.stub_slot;
                 if (it->second.profile) it->second.profile->live_funcs.erase(fn);
                 impl.funcs_.erase(it);
-                if (sid != ENTRY_STUB_INVALID) {
-                    impl.queue_stub_slot_retire_locked(sid);
-                }
+                if (sid != ENTRY_STUB_INVALID) impl.queue_stub_slot_retire_locked(sid);
             }
-            if (auto sit = impl.func_subscribers_.find(fn); sit != impl.func_subscribers_.end()) {
-                const uint64_t pmask = 1ULL << ((reinterpret_cast<uintptr_t>(fn) >> 4u) & 63u);
-                sit->second.for_each([&](CodeProfile* sub) {
-                    invalidate_profile_locked(
-                        impl, *sub, nullptr, nullptr, nullptr, fn, pmask, any_sub_inv);
-                });
-                impl.func_subscribers_.erase(sit);
-            }
+            invalidate_func_subscribers_locked(impl, fn, any_sub_inv);
         }
         if (any_sub_inv) record_tls_watcher_invalidation();
         return 0;
@@ -993,9 +946,7 @@ static int handle_func_event(
         bool was_explicit = false;
         {
             std::lock_guard<std::mutex> lk(impl.mu_);
-            for (PendingCompileWatch* tx = impl.active_compiles_; tx != nullptr; tx = tx->next) {
-                tx->dirty.store(true, std::memory_order_release);
-            }
+            mark_compiles_dirty_locked<PyObject>(impl, nullptr, nullptr);
             if (auto it = impl.funcs_.find(fn); it != impl.funcs_.end()) {
                 FuncBinding& b = it->second;
                 was_explicit = (b.explicit_jit != 0u);
@@ -1037,14 +988,7 @@ static int handle_func_event(
                 }
             }
             // F-05: invalidate every caller CodeProfile that inlined or depended on `fn`.
-            if (auto sit = impl.func_subscribers_.find(fn); sit != impl.func_subscribers_.end()) {
-                const uint64_t pmask = 1ULL << ((reinterpret_cast<uintptr_t>(fn) >> 4u) & 63u);
-                sit->second.for_each([&](CodeProfile* sub) {
-                    invalidate_profile_locked(
-                        impl, *sub, nullptr, nullptr, nullptr, fn, pmask, had_unit);
-                });
-                impl.func_subscribers_.erase(sit);
-            }
+            invalidate_func_subscribers_locked(impl, fn, had_unit);
         }
         if (ev == PyFunction_EVENT_MODIFY_CODE && new_value && PyCode_Check(new_value)) {
             CodeProfile* new_prof = get_or_create_profile(
@@ -1201,20 +1145,14 @@ RuntimeStatsSnapshot WatcherGraph::stats(bool reset) {
             }
         });
 
-        const uint64_t total_native = shards.native_calls;
-        out.native_calls = (total_native >= impl_->reset_offset_native_calls_)
-                               ? (total_native - impl_->reset_offset_native_calls_)
-                               : 0u;
-        out.bailouts = (shards.bailouts >= impl_->reset_offset_bailouts_)
-                           ? (shards.bailouts - impl_->reset_offset_bailouts_)
-                           : 0u;
+        auto sub_floor = [](uint64_t v, uint64_t off) noexcept { return v >= off ? v - off : 0u; };
+        out.native_calls = sub_floor(shards.native_calls, impl_->reset_offset_native_calls_);
+        out.bailouts = sub_floor(shards.bailouts, impl_->reset_offset_bailouts_);
         out.watcher_invalidations =
-            (shards.watcher_invalidations >= impl_->reset_offset_invalidations_)
-                ? (shards.watcher_invalidations - impl_->reset_offset_invalidations_)
-                : 0u;
+            sub_floor(shards.watcher_invalidations, impl_->reset_offset_invalidations_);
 
         if (reset) {
-            impl_->reset_offset_native_calls_ = total_native;
+            impl_->reset_offset_native_calls_ = shards.native_calls;
             impl_->reset_offset_bailouts_ = shards.bailouts;
             impl_->reset_offset_invalidations_ = shards.watcher_invalidations;
         }
@@ -1298,20 +1236,8 @@ static bool is_dict_key_invalidated(
     std::lock_guard<std::mutex> lk(impl.mu_);
     auto dit = impl.dict_buckets_.find(d);
     if (dit == impl.dict_buckets_.end()) return false;
-    const auto& parts = dit->second.key_parts;
-    if (auto kit = parts.find(key); kit != parts.end()) {
-        return kit->second.state == detail::WatchpointState::Invalidated;
-    }
-    if (PyUnicode_CheckExact(key) && !PyUnicode_CHECK_INTERNED(key)) {
-        bool inv = false;
-        parts.for_each([&](PyObject* const&, const detail::BindingPartition& part) {
-            if (!inv && part.interned_key && PyUnicode_Compare(part.interned_key, key) == 0) {
-                inv = (part.state == detail::WatchpointState::Invalidated);
-            }
-        });
-        return inv;
-    }
-    return false;
+    const auto* part = detail::find_key_partition(dit->second.key_parts, key);
+    return part && part->state == detail::WatchpointState::Invalidated;
 }
 
 bool WatcherGraph::watched_dict_lookup(

@@ -50,16 +50,11 @@ bool init_membarrier_support() noexcept {
 EbrGlobalState& mutable_ebr_state() noexcept {
     static auto* st = []() noexcept {
         auto* p = new EbrGlobalState();
-        p->epoch.store(1u, std::memory_order_relaxed);
 #if defined(__linux__) && defined(SYS_membarrier)
-        p->membarrier.store(init_membarrier_support() ? 1u : 0u, std::memory_order_relaxed);
-#else
-        p->membarrier.store(0u, std::memory_order_relaxed);
+        if (init_membarrier_support()) p->membarrier.store(1u, std::memory_order_relaxed);
 #endif
 #if defined(Py_GIL_DISABLED)
         p->free_threaded = 1u;
-#else
-        p->free_threaded = 0u;
 #endif
         return p;
     }();
@@ -89,6 +84,14 @@ inline uintptr_t host_fast_tid() noexcept {
 
 inline size_t fast_tls_index(uintptr_t tid) noexcept {
     return static_cast<size_t>(((tid ^ (tid >> 7u)) >> 8u) & (FAST_TLS_SLOTS - 1u));
+}
+
+inline size_t call_cache_index(uint64_t uid) noexcept {
+    return static_cast<size_t>((uid ^ (uid >> 4u)) & (CALL_CACHE_SLOTS - 1u));
+}
+
+inline void inc_relaxed(std::atomic<uint64_t>& counter) noexcept {
+    counter.store(counter.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
 }
 
 void register_fast_tls_slot(ThreadStatsShard* s) noexcept {
@@ -152,18 +155,7 @@ public:
         s->active_epoch.store(0, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(totals_mu_);
-            for (auto& slot : s->call_cache) {
-                // Never dereference cached units on thread teardown (zero-UAF / zero-ABA):
-                // spill any unflushed per-unit pending count by integer `unit_uid`.
-                const uint64_t uid = slot.unit_uid.exchange(0u, std::memory_order_relaxed);
-                const uint32_t pend = slot.pending.exchange(0u, std::memory_order_relaxed);
-                slot.misses = 0u;
-                if (uid != 0u && pend > 0u) {
-                    if (auto it = spilled_unit_calls_.find(uid); it != spilled_unit_calls_.end()) {
-                        it->second += pend;
-                    }
-                }
-            }
+            for (auto& slot : s->call_cache) spill_slot_locked(slot);
             exited_native_calls_ += s->native_calls.exchange(0, std::memory_order_relaxed);
             exited_bailouts_ += s->bailouts.exchange(0, std::memory_order_relaxed);
             exited_watcher_invalidations_ +=
@@ -179,31 +171,20 @@ public:
             exited_bailouts_,
             exited_watcher_invalidations_,
         };
-        for (const ShardChunk* chunk = head_.load(std::memory_order_acquire); chunk != nullptr;
-             chunk = chunk->next.load(std::memory_order_acquire)) {
-            for (size_t i = 0; i < SHARD_CHUNK_SIZE; ++i) {
-                const auto& s = chunk->shards[i];
-                out.native_calls += s.native_calls.load(std::memory_order_relaxed);
-                out.bailouts += s.bailouts.load(std::memory_order_relaxed);
-                out.watcher_invalidations +=
-                    s.watcher_invalidations.load(std::memory_order_relaxed);
-            }
-        }
+        for_each_shard([&](const ThreadStatsShard& s) noexcept {
+            out.native_calls += s.native_calls.load(std::memory_order_relaxed);
+            out.bailouts += s.bailouts.load(std::memory_order_relaxed);
+            out.watcher_invalidations += s.watcher_invalidations.load(std::memory_order_relaxed);
+        });
         return out;
     }
 
     [[nodiscard]] uint64_t min_active_epoch_waitfree() const noexcept {
         uint64_t min_ep = UINT64_MAX;
-        for (const ShardChunk* chunk = head_.load(std::memory_order_acquire); chunk != nullptr;
-             chunk = chunk->next.load(std::memory_order_acquire)) {
-            for (size_t i = 0; i < SHARD_CHUNK_SIZE; ++i) {
-                const uint64_t ep =
-                    chunk->shards[i].active_epoch.load(std::memory_order_seq_cst);
-                if (ep != 0 && ep < min_ep) {
-                    min_ep = ep;
-                }
-            }
-        }
+        for_each_shard([&](const ThreadStatsShard& s) noexcept {
+            const uint64_t ep = s.active_epoch.load(std::memory_order_seq_cst);
+            if (ep != 0u && ep < min_ep) min_ep = ep;
+        });
         return min_ep;
     }
 
@@ -218,16 +199,9 @@ public:
 
     void evict_slot_and_replace(UnitCallSlot& slot, uint64_t cur_uid) noexcept {
         std::lock_guard<std::mutex> lk(totals_mu_);
-        const uint64_t old_uid = slot.unit_uid.exchange(0u, std::memory_order_relaxed);
-        const uint32_t old_pend = slot.pending.exchange(0u, std::memory_order_relaxed);
-        if (old_uid != 0u && old_pend > 0u) {
-            if (auto it = spilled_unit_calls_.find(old_uid); it != spilled_unit_calls_.end()) {
-                it->second += old_pend;
-            }
-        }
+        spill_slot_locked(slot);
         slot.pending.store(1u, std::memory_order_relaxed);
         slot.unit_uid.store(cur_uid, std::memory_order_release);
-        slot.misses = 0u;
     }
 
     void erase_spilled_unit(uint64_t target_uid) noexcept {
@@ -243,24 +217,40 @@ public:
         if (auto it = spilled_unit_calls_.find(target_uid); it != spilled_unit_calls_.end()) {
             sum += it->second;
         }
-        const size_t idx = (target_uid ^ (target_uid >> 4u)) & (CALL_CACHE_SLOTS - 1u);
-        for (const ShardChunk* chunk = head_.load(std::memory_order_acquire); chunk != nullptr;
-             chunk = chunk->next.load(std::memory_order_acquire)) {
-            for (size_t i = 0; i < SHARD_CHUNK_SIZE; ++i) {
-                const auto& slot = chunk->shards[i].call_cache[idx];
-                if (slot.unit_uid.load(std::memory_order_acquire) == target_uid) {
-                    sum += slot.pending.load(std::memory_order_relaxed);
-                }
+        const size_t idx = call_cache_index(target_uid);
+        for_each_shard([&](const ThreadStatsShard& s) noexcept {
+            const auto& slot = s.call_cache[idx];
+            if (slot.unit_uid.load(std::memory_order_acquire) == target_uid) {
+                sum += slot.pending.load(std::memory_order_relaxed);
             }
-        }
+        });
         return sum;
     }
 
 private:
+    template <typename Fn>
+    void for_each_shard(Fn&& fn) const noexcept {
+        for (const ShardChunk* c = head_.load(std::memory_order_acquire); c != nullptr;
+             c = c->next.load(std::memory_order_acquire)) {
+            for (const auto& s : c->shards) fn(s);
+        }
+    }
+
+    // Spill any unflushed per-unit pending count by integer `unit_uid` (zero-UAF / zero-ABA).
+    void spill_slot_locked(UnitCallSlot& slot) noexcept {
+        const uint64_t uid = slot.unit_uid.exchange(0u, std::memory_order_relaxed);
+        const uint32_t pend = slot.pending.exchange(0u, std::memory_order_relaxed);
+        slot.misses = 0u;
+        if (uid != 0u && pend > 0u) {
+            if (auto it = spilled_unit_calls_.find(uid); it != spilled_unit_calls_.end()) {
+                it->second += pend;
+            }
+        }
+    }
+
     static void reset_shard_for_owner(ThreadStatsShard& s) noexcept {
         s.active_epoch.store(0, std::memory_order_relaxed);
         s.ft_jit_depth = 0;
-        s.eval_fuel = DEFAULT_EVAL_FUEL;
         s.fast_tls_idx = -1;
         for (auto& slot : s.call_cache) {
             slot.unit_uid.store(0u, std::memory_order_relaxed);
@@ -343,23 +333,12 @@ void record_unit_call_slow(ThreadStatsShard* shard, CompiledPyUnit* cur_u, size_
     }
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-[[gnu::noinline, gnu::cold]]
-#endif
-void stub_leave_ok_slow(ThreadStatsShard* shard, CompiledPyUnit* cur_u, size_t idx) noexcept {
-    if (cur_u) {
-        record_unit_call_slow(shard, cur_u, idx);
-    }
-    ebr_reader_leave_shard(shard);
-}
-
 inline void record_unit_call_shard(ThreadStatsShard* shard, CompiledPyUnit* cur_u) noexcept {
-    shard->native_calls.store(
-        shard->native_calls.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+    inc_relaxed(shard->native_calls);
     if (__builtin_expect(!cur_u, 0)) return;
 
     const uint64_t cur_uid = cur_u->unit_uid;
-    const size_t idx = (cur_uid ^ (cur_uid >> 4u)) & (CALL_CACHE_SLOTS - 1u);
+    const size_t idx = call_cache_index(cur_uid);
     auto& slot = shard->call_cache[idx];
     const uint64_t old_uid = slot.unit_uid.load(std::memory_order_relaxed);
     const uint32_t next_pending = slot.pending.load(std::memory_order_relaxed) + 1u;
@@ -410,10 +389,6 @@ uint8_t host_fast_tid_mode() noexcept {
 #endif
 }
 
-ThreadStatsShard& tls_stats_shard() noexcept {
-    return *fast_tls_shard();
-}
-
 ThreadStatsTotals read_sharded_stats_totals() noexcept {
     return StatsPool::instance().read_totals();
 }
@@ -423,10 +398,6 @@ uint64_t min_active_qsbr_epoch() noexcept {
 }
 
 uint64_t stamp_retire_epoch() noexcept {
-    return mutable_ebr_state().epoch.fetch_add(1u, std::memory_order_seq_cst);
-}
-
-uint64_t take_pre_barrier_epoch() noexcept {
     return mutable_ebr_state().epoch.fetch_add(1u, std::memory_order_seq_cst);
 }
 
@@ -478,6 +449,12 @@ void register_unit_pending_calls(uint64_t unit_uid) noexcept {
 
 void erase_unit_pending_calls(uint64_t unit_uid) noexcept {
     StatsPool::instance().erase_spilled_unit(unit_uid);
+}
+
+void record_tls_bailout() noexcept { inc_relaxed(fast_tls_shard()->bailouts); }
+
+void record_tls_watcher_invalidation() noexcept {
+    inc_relaxed(fast_tls_shard()->watcher_invalidations);
 }
 
 } // namespace v16
@@ -538,23 +515,7 @@ V16StubEnterResult v16_stub_enter(
 #endif
 void v16_stub_leave_ok(void* unit_raw, v16::ThreadStatsShard* shard) noexcept {
     if (__builtin_expect(shard == nullptr, 0)) return;
-    shard->native_calls.store(
-        shard->native_calls.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
-    auto* cur_u = static_cast<v16::CompiledPyUnit*>(unit_raw);
-    if (__builtin_expect(cur_u != nullptr, 1)) {
-        const uint64_t cur_uid = cur_u->unit_uid;
-        const size_t idx = (cur_uid ^ (cur_uid >> 4u)) & (v16::CALL_CACHE_SLOTS - 1u);
-        auto& slot = shard->call_cache[idx];
-        const uint64_t old_uid = slot.unit_uid.load(std::memory_order_relaxed);
-        const uint32_t next_pending = slot.pending.load(std::memory_order_relaxed) + 1u;
-        if (__builtin_expect(
-                old_uid != cur_uid || next_pending >= v16::CALL_CACHE_FLUSH_THRESHOLD, 0)) {
-            v16::stub_leave_ok_slow(shard, cur_u, idx);
-            return;
-        }
-        slot.misses = 0u;
-        slot.pending.store(next_pending, std::memory_order_relaxed);
-    }
+    v16::record_unit_call_shard(shard, static_cast<v16::CompiledPyUnit*>(unit_raw));
     v16::ebr_reader_leave_shard(shard);
 }
 
