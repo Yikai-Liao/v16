@@ -22,11 +22,15 @@ struct SwarLiveTracker {
     stria::flat_set<PyObject*> inline_objs;
 };
 
+struct SlotRead {
+    int       status = -1;
+    PyObject* value  = nullptr;
+};
 static PyDictObject* ensure_materialized(
     PyObject* self, const SwarShapeDescriptor* shape) noexcept;
-static int read_slot_owned(
-    PyObject* self, const SwarShapeDescriptor* shape, uint16_t slot_idx,
-    PyObject*& out_val) noexcept;
+static SlotRead read_slot_owned(
+    PyObject* self, const SwarShapeDescriptor* shape, uint16_t slot_idx
+) noexcept;
 
 namespace {
 
@@ -132,32 +136,39 @@ inline bool is_active_gate_locked(const PyObject* self, const SwarShapeDescripto
            v16::core::get_managed_dict(const_cast<PyObject*>(self)) == nullptr;
 }
 
-inline void collect_inline_pyobjs(
-    const uint64_t* raw, uint64_t tags, uint8_t n, PyObject** out, uint32_t& out_cnt) noexcept {
+template<typename Fn>
+inline void for_each_inline_pyobj(const uint64_t* raw, uint64_t tags, uint8_t n, Fn&& fn) noexcept {
     uint64_t lanes = abi::swar_pyobj_even_bits(tags);
     while (lanes != 0ULL) {
         const uint32_t i = static_cast<uint32_t>(std::countr_zero(lanes)) >> 1u;
         lanes &= (lanes - 1ULL);
-        if (i < n) out[out_cnt++] = reinterpret_cast<PyObject*>(raw[i]);
+        if (i < n) fn(reinterpret_cast<PyObject*>(raw[i]));
     }
 }
 
-inline void incref_inline_pyobjs(const uint64_t* raw, uint64_t tags, uint8_t n) noexcept {
-    uint64_t lanes = abi::swar_pyobj_even_bits(tags);
-    while (lanes != 0ULL) {
-        const uint32_t i = static_cast<uint32_t>(std::countr_zero(lanes)) >> 1u;
-        lanes &= (lanes - 1ULL);
-        if (i < n) Py_INCREF(reinterpret_cast<PyObject*>(raw[i]));
+struct ClearedInlineObjs {
+    PyObject* objs[abi::SWAR_MAX_SLOTS]{};
+    uint32_t  count = 0u;
+    void      decref_all() const noexcept {
+        for (uint32_t i = 0; i < count; ++i) Py_DECREF(objs[i]);
     }
-}
+};
 
-inline void decref_inline_pyobjs(const uint64_t* raw, uint64_t tags, uint8_t n) noexcept {
-    uint64_t lanes = abi::swar_pyobj_even_bits(tags);
-    while (lanes != 0ULL) {
-        const uint32_t i = static_cast<uint32_t>(std::countr_zero(lanes)) >> 1u;
-        lanes &= (lanes - 1ULL);
-        if (i < n) Py_DECREF(reinterpret_cast<PyObject*>(raw[i]));
-    }
+inline ClearedInlineObjs detach_inline_slots(
+    PyObject* self, abi::SwarHeader* hdr, PyDictObject* publish_dict = nullptr
+) noexcept {
+    ClearedInlineObjs out{};
+    const uint8_t     n   = hdr->num_slots;
+    uint64_t*         raw = swar_raw_slots(self);
+    for_each_inline_pyobj(raw, swar_slot_tags(self), n, [&](PyObject* o) noexcept {
+        out.objs[out.count++] = o;
+    });
+    swar_set_slot_tags(self, 0ULL);
+    std::memset(raw, 0, static_cast<size_t>(n) * sizeof(uint64_t));
+    hdr->fast_gate = 0u;
+    if (publish_dict) v16::core::publish_managed_dict(self, publish_dict);
+    clear_inline_active_release(hdr);
+    return out;
 }
 
 inline bool materialize_if_active(PyObject* self, const SwarShapeDescriptor* shape) noexcept {
@@ -180,12 +191,15 @@ inline PyObject* box_i64_canonical(int64_t v) noexcept {
     return PyLong_FromLongLong(static_cast<long long>(v));
 }
 
-// Forward declarations of hooked CPython type slots & descriptors
-PyObject* v16_swar_alloc(PyTypeObject* tp, Py_ssize_t nitems);
-void v16_swar_free(void* self_raw);
-void v16_swar_dealloc(PyObject* self);
-int v16_swar_traverse(PyObject* self, visitproc visit, void* arg);
-int v16_swar_clear(PyObject* self);
+inline PyObject* box_slot_value_owned(
+    abi::SwarTag tag, uint64_t raw, bool pyobj_already_owned = false
+) noexcept {
+    if (tag == abi::SwarTag::Int64) return box_i64_canonical(static_cast<int64_t>(raw));
+    if (tag == abi::SwarTag::Float64) return PyFloat_FromDouble(std::bit_cast<double>(raw));
+    auto* obj = reinterpret_cast<PyObject*>(raw);
+    return pyobj_already_owned ? obj : Py_NewRef(obj);
+}
+
 PyObject* v16_swar_getattro(PyObject* self, PyObject* name);
 int v16_swar_setattro(PyObject* self, PyObject* name, PyObject* value);
 PyObject* v16_swar_dict_get(PyObject* self, void* closure);
@@ -215,14 +229,17 @@ struct SwarRegistry {
     PyObject* type_dead_cb = nullptr;
     PyObject* base_getstate_fn = nullptr;
     PyObject* str_class = nullptr;
-    PyObject* str_dict = nullptr;
-    PyObject* str_getattr = nullptr;
-    PyObject* str_getattribute = nullptr;
-    PyObject* str_setattr = nullptr;
-    PyObject* str_delattr = nullptr;
-    PyObject* str_getstate = nullptr;
-    PyObject* str_reduce = nullptr;
-    PyObject* str_reduce_ex = nullptr;
+    static constexpr const char* DEMOTING_DUNDERS[8] = {
+        "__dict__",
+        "__getattr__",
+        "__getattribute__",
+        "__setattr__",
+        "__delattr__",
+        "__getstate__",
+        "__reduce__",
+        "__reduce_ex__",
+    };
+    PyObject*                                                            demoting_dunders[8]{};
     stria::flat_map<PyTypeObject*, std::shared_ptr<SwarShapeDescriptor>> shapes;
     stria::flat_map<PyObject*, std::shared_ptr<SwarShapeDescriptor>> dict_to_shape;
     stria::flat_map<PyObject*, PyTypeObject*> weakref_to_type;
@@ -303,23 +320,16 @@ void demote_swar_shape(const SwarShapeDescriptor* shape) noexcept {
 
 inline bool is_swar_demoting_dunder_key(PyObject* key, const SwarRegistry& reg) noexcept {
     if (!key) return false;
-    if (key == reg.str_getattr || key == reg.str_getattribute || key == reg.str_setattr ||
-        key == reg.str_delattr || key == reg.str_dict || key == reg.str_getstate ||
-        key == reg.str_reduce || key == reg.str_reduce_ex) {
-        return true;
+    for (PyObject* s : reg.demoting_dunders) {
+        if (key == s) return true;
     }
     if (!PyUnicode_CheckExact(key)) return false;
-    // Fast pre-filter: all 8 dunders start with "__" and have length 8..16!
     const Py_ssize_t len = PyUnicode_GET_LENGTH(key);
     if (len < 8 || len > 16) return false;
-    return PyUnicode_CompareWithASCIIString(key, "__getattr__") == 0 ||
-           PyUnicode_CompareWithASCIIString(key, "__getattribute__") == 0 ||
-           PyUnicode_CompareWithASCIIString(key, "__setattr__") == 0 ||
-           PyUnicode_CompareWithASCIIString(key, "__delattr__") == 0 ||
-           PyUnicode_CompareWithASCIIString(key, "__dict__") == 0 ||
-           PyUnicode_CompareWithASCIIString(key, "__getstate__") == 0 ||
-           PyUnicode_CompareWithASCIIString(key, "__reduce__") == 0 ||
-           PyUnicode_CompareWithASCIIString(key, "__reduce_ex__") == 0;
+    for (const char* lit : SwarRegistry::DEMOTING_DUNDERS) {
+        if (PyUnicode_CompareWithASCIIString(key, lit) == 0) return true;
+    }
+    return false;
 }
 
 int py_on_swar_type_dict_event(
@@ -415,16 +425,11 @@ inline void ensure_registry_helpers_init() noexcept {
         PyErr_Clear();
     }
     init_interned(reg.str_class, "__class__");
-    init_interned(reg.str_dict, "__dict__");
-    init_interned(reg.str_getattr, "__getattr__");
-    init_interned(reg.str_getattribute, "__getattribute__");
-    init_interned(reg.str_setattr, "__setattr__");
-    init_interned(reg.str_delattr, "__delattr__");
-    init_interned(reg.str_getstate, "__getstate__");
-    init_interned(reg.str_reduce, "__reduce__");
-    init_interned(reg.str_reduce_ex, "__reduce_ex__");
-    if (!reg.base_getstate_fn && reg.str_getstate) {
-        PyObject* gs = v16::core::lookup_type_attr_ref(&PyBaseObject_Type, reg.str_getstate);
+    for (size_t i = 0; i < 8u; ++i) {
+        init_interned(reg.demoting_dunders[i], SwarRegistry::DEMOTING_DUNDERS[i]);
+    }
+    if (!reg.base_getstate_fn && reg.demoting_dunders[5]) {
+        PyObject* gs = v16::core::lookup_type_attr_ref(&PyBaseObject_Type, reg.demoting_dunders[5]);
         if (gs) {
             std::lock_guard<std::mutex> lk(reg.mu);
             if (!reg.base_getstate_fn) {
@@ -506,20 +511,26 @@ inline int delete_swar_slot(
  * or `-1` if object is not in active SWAR state (fallback needed).
  */
 inline int write_swar_slot_tagged(
-    PyObject* self, const SwarShapeDescriptor* shape, uint16_t slot_idx,
-    abi::SwarTag new_tag, uint64_t new_raw, PyObject*& out_old_obj) noexcept {
-    out_old_obj = nullptr;
-    return with_swar_object_lock(self, [&]() noexcept -> int {
+    PyObject*                  self,
+    const SwarShapeDescriptor* shape,
+    uint16_t                   slot_idx,
+    abi::SwarTag               new_tag,
+    uint64_t                   new_raw
+) noexcept {
+    PyObject* old_obj = nullptr;
+    const int rc      = with_swar_object_lock(self, [&]() noexcept -> int {
         if (!is_active_gate_locked(self, shape)) return -1;
         const uint64_t tags = swar_slot_tags(self);
         uint64_t* raw = swar_raw_slots(self);
         if (abi::swar_get_tag(tags, slot_idx) == abi::SwarTag::PyObj) {
-            out_old_obj = reinterpret_cast<PyObject*>(raw[slot_idx]);
+            old_obj = reinterpret_cast<PyObject*>(raw[slot_idx]);
         }
         raw[slot_idx] = new_raw;
         swar_set_slot_tags(self, abi::swar_set_tag(tags, slot_idx, new_tag));
         return 1;
     });
+    Py_XDECREF(old_obj);
+    return rc;
 }
 
 // Iterative thread-local dealloc worklist (eliminates C-stack overflow on deep SWAR chains!)
@@ -565,7 +576,7 @@ inline SwarDeallocWorklist& tls_dealloc_worklist() noexcept {
     return wl;
 }
 
-void destroy_single_swar_obj(PyObject* obj) noexcept {
+void destroy_single_swar_obj(PyObject* obj, bool swar_layout = true) noexcept {
     PyTypeObject* tp = Py_TYPE(obj);
     // Support dynamic `C.__del__` attached after SWAR registration (handles resurrection safely!)
     if (tp->tp_finalize != nullptr && PyObject_CallFinalizerFromDealloc(obj) < 0) {
@@ -579,20 +590,16 @@ void destroy_single_swar_obj(PyObject* obj) noexcept {
         PyObject_ClearWeakRefs(obj);
     }
 
-    PyDictObject* md = v16::core::take_managed_dict(obj);
-
-    PyObject* old_objs[abi::SWAR_MAX_SLOTS];
-    uint32_t old_cnt = 0u;
-    abi::SwarHeader* hdr = swar_header(obj);
-    if ((hdr->swar_flags & abi::SWAR_FLAG_INLINE_ACTIVE) != 0u) {
+    PyDictObject*     md = swar_layout ? v16::core::take_managed_dict(obj) : nullptr;
+    ClearedInlineObjs cleared{};
+    if (!swar_layout) {
+        PyObject_ClearManagedDict(obj);
+    } else if (abi::SwarHeader* hdr = swar_header(obj);
+               (hdr->swar_flags & abi::SWAR_FLAG_INLINE_ACTIVE) != 0u) {
         if (const SwarShapeDescriptor* shape = lookup_shape(Py_TYPE(obj))) {
             untrack_live_inline(obj, shape);
         }
-        collect_inline_pyobjs(
-            swar_raw_slots_const(obj), swar_slot_tags(obj), hdr->num_slots, old_objs, old_cnt);
-        swar_set_slot_tags(obj, 0ULL);
-        hdr->fast_gate = 0u;
-        clear_inline_active_release(hdr);
+        cleared = detach_inline_slots(obj, hdr);
     }
 
     // Re-fetch `tp` in case `__del__` mutated `obj.__class__`
@@ -601,9 +608,7 @@ void destroy_single_swar_obj(PyObject* obj) noexcept {
     Py_DECREF(tp);
 
     Py_XDECREF(md);
-    for (uint32_t k = 0; k < old_cnt; ++k) {
-        Py_DECREF(old_objs[k]);
-    }
+    cleared.decref_all();
 }
 
 // ----------------------------------------------------------------------------
@@ -710,21 +715,7 @@ void v16_swar_dealloc(PyObject* self) {
         return;
     }
     if (!is_swar_instance(self, shape)) {
-        // Pre-existing stock instance of `C`: invoke dynamic `__del__` if present, then destroy
-        // directly without calling `subtype_dealloc` (which would recurse into `v16_swar_dealloc`).
-        if (tp->tp_finalize != nullptr && PyObject_CallFinalizerFromDealloc(self) < 0) {
-            return;
-        }
-        if (PyObject_GC_IsTracked(self)) {
-            PyObject_GC_UnTrack(self);
-        }
-        if (v16::core::has_managed_weakrefs(self)) {
-            PyObject_ClearWeakRefs(self);
-        }
-        PyObject_ClearManagedDict(self);
-        tp = Py_TYPE(self);
-        tp->tp_free(self);
-        Py_DECREF(tp);
+        destroy_single_swar_obj(self, false);
         return;
     }
 
@@ -788,18 +779,12 @@ int v16_swar_clear(PyObject* self) {
     }
 
     PyDictObject* md = v16::core::take_managed_dict(self);
-    PyObject* old_objs[abi::SWAR_MAX_SLOTS];
-    uint32_t old_cnt = 0u;
+    ClearedInlineObjs cleared{};
     bool cleared_inline = false;
     with_swar_object_lock(self, [&]() noexcept {
         abi::SwarHeader* hdr = swar_header(self);
         if ((hdr->swar_flags & abi::SWAR_FLAG_INLINE_ACTIVE) != 0u) {
-            uint64_t* raw = swar_raw_slots(self);
-            collect_inline_pyobjs(raw, swar_slot_tags(self), hdr->num_slots, old_objs, old_cnt);
-            swar_set_slot_tags(self, 0ULL);
-            std::memset(raw, 0, static_cast<size_t>(hdr->num_slots) * sizeof(uint64_t));
-            hdr->fast_gate = 0u;
-            clear_inline_active_release(hdr);
+            cleared        = detach_inline_slots(self, hdr);
             cleared_inline = true;
         }
         return 0;
@@ -807,9 +792,7 @@ int v16_swar_clear(PyObject* self) {
     if (cleared_inline) untrack_live_inline(self, shape);
 
     Py_XDECREF(md);
-    for (uint32_t k = 0; k < old_cnt; ++k) {
-        Py_DECREF(old_objs[k]);
-    }
+    cleared.decref_all();
     return 0;
 }
 
@@ -822,21 +805,8 @@ PyObject* v16_swar_getattro(PyObject* self, PyObject* name) {
                                              : PyObject_GenericGetAttr(self, name);
     }
     const int32_t slot_idx = shape->find_slot(name);
-    if (slot_idx >= 0 && is_class_name_unshadowed(tp, shape)) {
-        PyObject* val = nullptr;
-        const int rc = read_slot_owned(self, shape, static_cast<uint16_t>(slot_idx), val);
-        if (rc > 0) return val;
-        if (rc == 0) {
-            PyErr_Format(
-                PyExc_AttributeError, "'%.100s' object has no attribute '%U'", tp->tp_name, name);
-            return nullptr;
-        }
-        if (!materialize_if_active(self, shape)) return nullptr;
-        return PyObject_GenericGetAttr(self, name);
-    }
-
-    // Full Python descriptor protocol: data descriptors win over instance attrs!
-    PyObject* descr = v16::core::lookup_type_attr_ref(tp, name);
+    const bool    unshadowed = (slot_idx >= 0) && is_class_name_unshadowed(tp, shape);
+    PyObject*     descr      = unshadowed ? nullptr : v16::core::lookup_type_attr_ref(tp, name);
     if (descr && is_data_descriptor(descr)) {
         PyObject* res = Py_TYPE(descr)->tp_descr_get(descr, self, reinterpret_cast<PyObject*>(tp));
         Py_DECREF(descr);
@@ -844,13 +814,12 @@ PyObject* v16_swar_getattro(PyObject* self, PyObject* name) {
     }
 
     if (slot_idx >= 0) {
-        PyObject* val = nullptr;
-        const int rc = read_slot_owned(self, shape, static_cast<uint16_t>(slot_idx), val);
-        if (rc > 0) {
+        const SlotRead r = read_slot_owned(self, shape, static_cast<uint16_t>(slot_idx));
+        if (r.status > 0) {
             Py_XDECREF(descr);
-            return val;
+            return r.value;
         }
-        if (rc < 0) {
+        if (r.status < 0) {
             const bool mat_ok = materialize_if_active(self, shape);
             Py_XDECREF(descr);
             return mat_ok ? PyObject_GenericGetAttr(self, name) : nullptr;
@@ -891,26 +860,16 @@ int v16_swar_setattro(PyObject* self, PyObject* name, PyObject* value) {
     }
 
     const int32_t slot_idx = shape->find_slot(name);
-    if (slot_idx >= 0 && is_class_name_unshadowed(tp, shape)) {
-        const int rc =
-            (value == nullptr)
-                ? delete_swar_slot(self, tp, shape, static_cast<uint16_t>(slot_idx), name)
-                : write_slot_obj(self, shape, static_cast<uint16_t>(slot_idx), value);
-        if (rc > 0) return 0;
-        if (rc == 0) return -1;
-        if (!materialize_if_active(self, shape)) return -1;
-        return PyObject_GenericSetAttr(self, name, value);
-    }
-
-    // Check data descriptor on MRO first (covers `__dict__`, `@property.setter`, etc.)
-    if (PyObject* descr = v16::core::lookup_type_attr_ref(tp, name)) {
-        descrsetfunc f = Py_TYPE(descr)->tp_descr_set;
-        if (f) {
-            const int res = f(descr, self, value);
+    if (slot_idx < 0 || !is_class_name_unshadowed(tp, shape)) {
+        if (PyObject* descr = v16::core::lookup_type_attr_ref(tp, name)) {
+            descrsetfunc f = Py_TYPE(descr)->tp_descr_set;
+            if (f) {
+                const int res = f(descr, self, value);
+                Py_DECREF(descr);
+                return res;
+            }
             Py_DECREF(descr);
-            return res;
         }
-        Py_DECREF(descr);
     }
 
     if (slot_idx >= 0) {
@@ -918,8 +877,7 @@ int v16_swar_setattro(PyObject* self, PyObject* name, PyObject* value) {
             (value == nullptr)
                 ? delete_swar_slot(self, tp, shape, static_cast<uint16_t>(slot_idx), name)
                 : write_slot_obj(self, shape, static_cast<uint16_t>(slot_idx), value);
-        if (rc > 0) return 0;
-        if (rc == 0) return -1;
+        if (rc >= 0) return (rc > 0) ? 0 : -1;
     }
 
     // Dynamic attribute outside the SWAR shape (or dirty/materialized): materialize then delegate.
@@ -1099,9 +1057,9 @@ bool register_type_with_slots(
 
     ensure_registry_helpers_init();
     auto& reg = SwarRegistry::instance();
-    if (!reg.type_dead_cb || !reg.base_getstate_fn || !reg.str_getattr || !reg.str_getattribute ||
-        !reg.str_setattr || !reg.str_delattr || !reg.str_dict || !reg.str_getstate ||
-        !reg.str_reduce || !reg.str_reduce_ex || reg.dict_watcher_id < 0) {
+    bool  helpers_ok = reg.type_dead_cb && reg.base_getstate_fn && reg.dict_watcher_id >= 0;
+    for (PyObject* s : reg.demoting_dunders) helpers_ok = helpers_ok && (s != nullptr);
+    if (!helpers_ok) {
         for (uint8_t i = 0; i < num_slots; ++i) Py_DECREF(interned[i]);
         return false;
     }
@@ -1212,7 +1170,9 @@ static PyDictObject* ensure_materialized(
             snap_tags = swar_slot_tags(self);
             std::memcpy(
                 snap_slots, swar_raw_slots_const(self), static_cast<size_t>(n) * sizeof(uint64_t));
-            incref_inline_pyobjs(snap_slots, snap_tags, n);
+            for_each_inline_pyobj(snap_slots, snap_tags, n, [](PyObject* o) noexcept {
+                Py_INCREF(o);
+            });
         }
         Py_END_CRITICAL_SECTION();
         if (already_done) return ensure_dict_after_clear(self, done_dict);
@@ -1223,29 +1183,18 @@ static PyDictObject* ensure_materialized(
         for (uint8_t i = 0; ok && i < n; ++i) {
             const auto tag = abi::swar_get_tag(snap_tags, i);
             if (tag == abi::SwarTag::Empty) continue;
-            PyObject* val = nullptr;
-            if (tag == abi::SwarTag::Int64) {
-                val = box_i64_canonical(static_cast<int64_t>(snap_slots[i]));
-            } else if (tag == abi::SwarTag::Float64) {
-                double d = 0.0;
-                std::memcpy(&d, &snap_slots[i], sizeof(double));
-                val = PyFloat_FromDouble(d);
-            } else {
-                val = Py_NewRef(reinterpret_cast<PyObject*>(snap_slots[i]));
-            }
+            PyObject* val = box_slot_value_owned(tag, snap_slots[i]);
             if (!val || PyDict_SetItem(fresh, shape->slot_names[i], val) < 0) ok = false;
             Py_XDECREF(val);
         }
-        // Release Phase-1 temporary strong refs strictly outside locks
-        decref_inline_pyobjs(snap_slots, snap_tags, n);
+        for_each_inline_pyobj(snap_slots, snap_tags, n, [](PyObject* o) noexcept { Py_DECREF(o); });
         if (!ok) {
             Py_XDECREF(fresh);
             return nullptr;
         }
 
         // === Phase 3: Atomic compare & zero-exception commit (ALL Py_DECREFs outside locks!) ===
-        PyObject* old_pyobjs[abi::SWAR_MAX_SLOTS];
-        uint32_t old_pyobj_cnt = 0u;
+        ClearedInlineObjs cleared{};
         bool committed = false;
         bool need_retry = false;
         bool need_dirty_merge = false;
@@ -1266,16 +1215,8 @@ static PyDictObject* ensure_materialized(
         } else if (!snapshot_matches()) {
             need_retry = true;
         } else if (existing == nullptr) {
-            uint64_t* raw = swar_raw_slots(self);
-            collect_inline_pyobjs(raw, snap_tags, n, old_pyobjs, old_pyobj_cnt);
-            swar_set_slot_tags(self, 0ULL);
-            std::memset(raw, 0, static_cast<size_t>(n) * sizeof(uint64_t));
-            hdr2->fast_gate = 0u;
-            // Publish managed_dict BEFORE release-clearing INLINE_ACTIVE so unlocked acquire-readers
-            // on ARM64/3.15t always observe the published dict once INLINE_ACTIVE == 0!
-            // Micro-fix (iii): ZERO unexported _PyDict_EnablePerThreadRefcounting!
-            v16::core::publish_managed_dict(self, reinterpret_cast<PyDictObject*>(fresh));
-            clear_inline_active_release(hdr2);
+            // Publish managed_dict BEFORE release-clearing INLINE_ACTIVE on ARM64/3.15t.
+            cleared   = detach_inline_slots(self, hdr2, reinterpret_cast<PyDictObject*>(fresh));
             done_dict = reinterpret_cast<PyDictObject*>(fresh);
             fresh = nullptr; // Ownership transferred to managed_dict
             committed = true;
@@ -1299,12 +1240,7 @@ static PyDictObject* ensure_materialized(
                 // Micro-fix (ii): Re-verify ALL invariants after PyDict_Merge (may suspend locks on 3.15t!)
                 if ((hdr3->swar_flags & abi::SWAR_FLAG_INLINE_ACTIVE) != 0u &&
                     v16::core::get_managed_dict(self) == dirty_ex && snapshot_matches()) {
-                    uint64_t* raw = swar_raw_slots(self);
-                    collect_inline_pyobjs(raw, snap_tags, n, old_pyobjs, old_pyobj_cnt);
-                    swar_set_slot_tags(self, 0ULL);
-                    std::memset(raw, 0, static_cast<size_t>(n) * sizeof(uint64_t));
-                    hdr3->fast_gate = 0u;
-                    clear_inline_active_release(hdr3);
+                    cleared   = detach_inline_slots(self, hdr3);
                     done_dict = dirty_ex;
                     committed = true;
                 } else if ((hdr3->swar_flags & abi::SWAR_FLAG_INLINE_ACTIVE) == 0u) {
@@ -1326,9 +1262,7 @@ static PyDictObject* ensure_materialized(
 
         // === Outside all locks: drop unused fresh dict, decref old PyObj slots, ensure GC tracking ===
         Py_XDECREF(fresh);
-        for (uint32_t k = 0; k < old_pyobj_cnt; ++k) {
-            Py_DECREF(old_pyobjs[k]);
-        }
+        cleared.decref_all();
         if (committed) {
             untrack_live_inline(self, shape);
             if (!PyObject_GC_IsTracked(self)) PyObject_GC_Track(self);
@@ -1338,11 +1272,10 @@ static PyDictObject* ensure_materialized(
     }
 }
 
-static int read_slot_owned(
-    PyObject* self, const SwarShapeDescriptor* shape, uint16_t slot_idx,
-    PyObject*& out_val) noexcept {
-    out_val = nullptr;
-    if (!self || !shape || slot_idx >= shape->num_slots) return -1;
+static SlotRead read_slot_owned(
+    PyObject* self, const SwarShapeDescriptor* shape, uint16_t slot_idx
+) noexcept {
+    if (!self || !shape || slot_idx >= shape->num_slots) return {};
 
     struct Snap {
         int status = -1; // -1 = fallback, 0 = empty, 1 = scalar/obj read
@@ -1362,19 +1295,9 @@ static int read_slot_owned(
         return {1, tag, raw};
     });
 
-    if (s.status <= 0) return s.status;
-    if (s.tag == abi::SwarTag::PyObj) {
-        out_val = reinterpret_cast<PyObject*>(s.raw);
-        return 1;
-    }
-    if (s.tag == abi::SwarTag::Int64) {
-        out_val = box_i64_canonical(static_cast<int64_t>(s.raw));
-        return out_val ? 1 : -1;
-    }
-    double d = 0.0;
-    std::memcpy(&d, &s.raw, sizeof(double));
-    out_val = PyFloat_FromDouble(d);
-    return out_val ? 1 : -1;
+    if (s.status <= 0) return {s.status, nullptr};
+    PyObject* val = box_slot_value_owned(s.tag, s.raw, true);
+    return {val ? 1 : -1, val};
 }
 
 PyObject* read_slot_for_pic(
@@ -1398,16 +1321,8 @@ PyObject* read_slot_for_pic(
             out_miss = true;
             return nullptr;
         }
-        const uint64_t raw = swar_raw_slots_const(self)[slot_idx];
-        PyObject* owned = nullptr;
-        if (tag == abi::SwarTag::Int64) {
-            owned = box_i64_canonical(static_cast<int64_t>(raw));
-        } else {
-            double d = 0.0;
-            std::memcpy(&d, &raw, sizeof(double));
-            owned = PyFloat_FromDouble(d);
-        }
-        if (!owned) return nullptr; // MemoryError
+        PyObject* owned = box_slot_value_owned(tag, swar_raw_slots_const(self)[slot_idx]);
+        if (!owned) return nullptr;
         if (fallback_slot) {
             PyObject* prev = *fallback_slot;
             *fallback_slot = owned;
@@ -1421,20 +1336,19 @@ PyObject* read_slot_for_pic(
     out_miss = true;
     return nullptr;
 #else
-    PyObject* owned = nullptr;
-    const int rc = read_slot_owned(self, shape, slot_idx, owned);
-    if (rc <= 0 || !owned) {
+    const SlotRead r = read_slot_owned(self, shape, slot_idx);
+    if (r.status <= 0 || !r.value) {
         out_miss = true;
         return nullptr;
     }
     if (fallback_slot) {
         PyObject* prev = *fallback_slot;
-        *fallback_slot = owned;
+        *fallback_slot = r.value;
         Py_XDECREF(prev);
-        return owned;
+        return r.value;
     }
     out_miss = true;
-    Py_DECREF(owned);
+    Py_DECREF(r.value);
     return nullptr;
 #endif
 }
@@ -1449,8 +1363,7 @@ int write_slot_obj(
 
     if (PyFloat_CheckExact(val)) {
         new_tag = abi::SwarTag::Float64;
-        const double d = PyFloat_AS_DOUBLE(val);
-        std::memcpy(&new_raw, &d, sizeof(double));
+        new_raw = std::bit_cast<uint64_t>(PyFloat_AS_DOUBLE(val));
     } else if (PyLong_CheckExact(val) && !PyBool_Check(val)) {
         int ovf = 0;
         const long long iv = PyLong_AsLongLongAndOverflow(val, &ovf);
@@ -1467,16 +1380,10 @@ int write_slot_obj(
     }
 
     if (new_tag == abi::SwarTag::PyObj) Py_INCREF(val);
-
-    PyObject* old_obj = nullptr;
-    const int rc = write_swar_slot_tagged(self, shape, slot_idx, new_tag, new_raw, old_obj);
-    if (rc < 0) {
+    if (write_swar_slot_tagged(self, shape, slot_idx, new_tag, new_raw) < 0) {
         if (new_tag == abi::SwarTag::PyObj) Py_DECREF(val);
         return -1;
     }
-
-    // Strictly outside lock: drop old PyObj ref and uphold GC tracking invariant!
-    Py_XDECREF(old_obj);
     if (new_is_gc) {
         shape->pure_scalar_only.store(false, std::memory_order_release);
         if (!PyObject_GC_IsTracked(self)) PyObject_GC_Track(self);
@@ -1487,22 +1394,17 @@ int write_slot_obj(
 int write_slot_f64(
     PyObject* self, const SwarShapeDescriptor* shape, uint16_t slot_idx, double val) noexcept {
     if (!self || !shape || slot_idx >= shape->num_slots) return -1;
-    uint64_t bits = 0ULL;
-    std::memcpy(&bits, &val, sizeof(double));
-    PyObject* old_obj = nullptr;
-    const int rc = write_swar_slot_tagged(self, shape, slot_idx, abi::SwarTag::Float64, bits, old_obj);
-    Py_XDECREF(old_obj);
-    return rc;
+    return write_swar_slot_tagged(
+        self, shape, slot_idx, abi::SwarTag::Float64, std::bit_cast<uint64_t>(val)
+    );
 }
 
 int write_slot_i64(
     PyObject* self, const SwarShapeDescriptor* shape, uint16_t slot_idx, int64_t val) noexcept {
     if (!self || !shape || slot_idx >= shape->num_slots) return -1;
-    PyObject* old_obj = nullptr;
-    const int rc = write_swar_slot_tagged(
-        self, shape, slot_idx, abi::SwarTag::Int64, static_cast<uint64_t>(val), old_obj);
-    Py_XDECREF(old_obj);
-    return rc;
+    return write_swar_slot_tagged(
+        self, shape, slot_idx, abi::SwarTag::Int64, static_cast<uint64_t>(val)
+    );
 }
 
 bool instance_slot_unshadowed(

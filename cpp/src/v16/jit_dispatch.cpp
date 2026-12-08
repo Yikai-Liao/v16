@@ -100,6 +100,22 @@ inline PyObject* intern_key_owned(PyObject* nm) noexcept {
     return key;
 }
 
+inline bool is_exact_nonbool_long(PyObject* o) noexcept {
+    return PyLong_CheckExact(o) && !PyBool_Check(o);
+}
+inline bool is_exact_float(PyObject* o) noexcept { return PyFloat_CheckExact(o); }
+
+template<typename Pred>
+inline bool list_prefix_all(PyObject* arg, Pred&& pred) noexcept {
+    if (!PyList_CheckExact(arg)) return false;
+    bool ok = true;
+    Py_BEGIN_CRITICAL_SECTION(arg);
+    const Py_ssize_t lim = std::min<Py_ssize_t>(PyList_GET_SIZE(arg), 64);
+    for (Py_ssize_t i = 0; i < lim && ok; ++i) ok = pred(PyList_GET_ITEM(arg, i));
+    Py_END_CRITICAL_SECTION();
+    return ok;
+}
+
 inline bool param_matches_hint(const PyObject* raw_arg, const v16::ParamHint& ph) noexcept {
     if (ph.kind == v16::HintKind::None) return true;
     if (!raw_arg) return false;
@@ -107,7 +123,7 @@ inline bool param_matches_hint(const PyObject* raw_arg, const v16::ParamHint& ph
     switch (ph.kind) {
         case v16::HintKind::None: return true;
         case v16::HintKind::Int64: {
-            if (!PyLong_CheckExact(arg) || PyBool_Check(arg)) return false;
+            if (!is_exact_nonbool_long(arg)) return false;
             int ovf = 0;
             const long long v = PyLong_AsLongLongAndOverflow(arg, &ovf);
             if (ovf != 0 || (v == -1 && PyErr_Occurred())) {
@@ -116,41 +132,10 @@ inline bool param_matches_hint(const PyObject* raw_arg, const v16::ParamHint& ph
             }
             return true;
         }
-        case v16::HintKind::Float64:
-            return PyFloat_CheckExact(arg) || (PyLong_CheckExact(arg) && !PyBool_Check(arg));
+        case v16::HintKind::Float64: return PyFloat_CheckExact(arg) || is_exact_nonbool_long(arg);
         case v16::HintKind::Bool: return PyBool_Check(arg);
-        case v16::HintKind::ListF64: {
-            if (!PyList_CheckExact(arg)) return false;
-            bool ok = true;
-            Py_BEGIN_CRITICAL_SECTION(arg);
-            const Py_ssize_t n = PyList_GET_SIZE(arg);
-            const Py_ssize_t lim = (n < 64) ? n : 64;
-            for (Py_ssize_t i = 0; i < lim; ++i) {
-                PyObject* el = PyList_GET_ITEM(arg, i);
-                if (!PyFloat_CheckExact(el)) {
-                    ok = false;
-                    break;
-                }
-            }
-            Py_END_CRITICAL_SECTION();
-            return ok;
-        }
-        case v16::HintKind::ListI64: {
-            if (!PyList_CheckExact(arg)) return false;
-            bool ok = true;
-            Py_BEGIN_CRITICAL_SECTION(arg);
-            const Py_ssize_t n = PyList_GET_SIZE(arg);
-            const Py_ssize_t lim = (n < 64) ? n : 64;
-            for (Py_ssize_t i = 0; i < lim; ++i) {
-                PyObject* el = PyList_GET_ITEM(arg, i);
-                if (!PyLong_CheckExact(el) || PyBool_Check(el)) {
-                    ok = false;
-                    break;
-                }
-            }
-            Py_END_CRITICAL_SECTION();
-            return ok;
-        }
+        case v16::HintKind::ListF64: return list_prefix_all(arg, is_exact_float);
+        case v16::HintKind::ListI64: return list_prefix_all(arg, is_exact_nonbool_long);
         case v16::HintKind::Buffer1DF64: return PyObject_CheckBuffer(arg) != 0;
         case v16::HintKind::BytesBuf: return PyBytes_CheckExact(arg) || PyByteArray_CheckExact(arg);
         case v16::HintKind::ExactClass: return ph.cls != nullptr && Py_TYPE(arg) == ph.cls;
@@ -161,6 +146,38 @@ inline bool param_matches_hint(const PyObject* raw_arg, const v16::ParamHint& ph
 } // namespace
 
 namespace detail {
+namespace {
+uint64_t effective_warmup(const WatcherGraphImpl& impl, const FuncBinding& b) noexcept {
+    return (b.warmup_override >= 0) ? static_cast<uint64_t>(b.warmup_override) :
+                                      impl.config_.warmup;
+}
+bool unit_matches_fn_env(
+    const CompiledPyUnit* u, const PyFunctionObject* fn, const PyObject* co = nullptr
+) noexcept {
+    return u && u->self_native_fn != nullptr && u->code_obj == (co ? co : fn->func_code)
+           && u->compiled_globals == fn->func_globals && u->compiled_builtins == fn->func_builtins;
+}
+uint64_t record_bailout(
+    CompiledPyUnit* u, const PyCodeObject* co, BailoutReason r, const char* msg, uint32_t ln = 0
+) noexcept {
+    const uint32_t line = ln ? ln : static_cast<uint32_t>(co->co_firstlineno);
+    v16::substrate::record_bailout_event(u->code_id, u->qualname, line, r, msg);
+    record_tls_bailout();
+    return u->hot.bailout_calls.fetch_add(1u, std::memory_order_relaxed) + 1u;
+}
+void retire_and_reset_slot(
+    WatcherGraphImpl& impl, const FuncBinding& b, int slot_idx, bool rewarm, bool unsub
+) {
+    CodeProfile& p = *b.profile;
+    impl.retire_slot_locked(p, slot_idx);
+    if (unsub && !p.slots[0].unit && !p.slots[1].unit) impl.unsubscribe_profile_locked(p);
+    UnitSlot& s   = p.slots[slot_idx];
+    s.invalidated = false;
+    s.attempted   = !rewarm;
+    if (rewarm) p.calls.store(effective_warmup(impl, b), std::memory_order_relaxed);
+    impl.apply_profile_funcs_locked(p);
+}
+}   // namespace
 
 uint32_t& tls_compile_depth() noexcept { return g_tls_compile_depth; }
 PendingCompileWatch*& tls_pending_compile_watch() noexcept { return g_tls_compile_watch; }
@@ -214,10 +231,8 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
         allow_hints = policy_hints && (p.trusted_hint_mask != 0ULL);
 
         UnitSlot& s = p.slots[slot_idx];
-        if (s.unit && !s.invalidated && s.unit->self_native_fn != nullptr &&
-            s.unit->code_obj == reinterpret_cast<PyObject*>(co) &&
-            s.unit->compiled_globals == globals && s.unit->compiled_builtins == builtins &&
-            s.unit->expected_nargs == int(eff_nargs)) {
+        if (!s.invalidated && unit_matches_fn_env(s.unit.get(), fn, reinterpret_cast<PyObject*>(co))
+            && s.unit->expected_nargs == static_cast<int>(eff_nargs)) {
             apply_binding_vectorcall_locked(fn, b);
             if (out_stub_vc && b.stub_slot != ENTRY_STUB_INVALID) {
                 *out_stub_vc = EntryStubTable::instance().stub_fn(b.stub_slot);
@@ -348,9 +363,8 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
     const char* safe_fnm = fnm ? fnm : "<unknown>";
     const uint32_t lineno = static_cast<uint32_t>(co->co_firstlineno);
 
-    std::vector<std::shared_ptr<CompiledPyUnit>> to_drop;
-    std::vector<PyObject*> unused_interned_keys;
     CompiledLogEntry log_entry{};
+    bool             unit_stored = false;
     bool installed = false;
     vectorcallfunc bound_stub = nullptr;
     {
@@ -360,10 +374,7 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
 
         auto pit = code_profiles_.find(co);
         if (pit == code_profiles_.end() || !pit->second) {
-            for (auto& ik : interned_keys) {
-                if (ik.interned_key) unused_interned_keys.push_back(ik.interned_key);
-            }
-            to_drop.push_back(std::move(unit));
+            // Code object concurrently deallocated before install.
         } else {
             CodeProfile& p = *pit->second;
             UnitSlot& s = p.slots[slot_idx];
@@ -387,19 +398,11 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
             if (!watchers_ok) {
                 s.attempted = true;
                 apply_profile_funcs_locked(p);
-                for (auto& ik : interned_keys) {
-                    if (ik.interned_key) unused_interned_keys.push_back(ik.interned_key);
-                }
-                to_drop.push_back(std::move(unit));
             } else if (tx_dirty || key_poisoned) {
                 // Concurrent mutation during Watch-Before-Read window: discard stale unit and retry!
                 s.attempted = false;
                 s.invalidated = false;
                 apply_profile_funcs_locked(p);
-                for (auto& ik : interned_keys) {
-                    if (ik.interned_key) unused_interned_keys.push_back(ik.interned_key);
-                }
-                to_drop.push_back(std::move(unit));
             } else {
                 const size_t new_bytes = unit_total_code_bytes(*unit);
                 const int64_t max_bytes = max_code_bytes_.load(std::memory_order_relaxed);
@@ -411,16 +414,13 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
                          fuel)) {
                     s.attempted = true;
                     apply_profile_funcs_locked(p);
-                    for (auto& ik : interned_keys) {
-                        if (ik.interned_key) unused_interned_keys.push_back(ik.interned_key);
-                    }
-                    to_drop.push_back(std::move(unit));
                 } else {
                     retire_slot_locked(p, slot_idx);
                     if (auto fit = funcs_.find(fn); fit != funcs_.end()) {
                         unit->orig_vectorcall = fit->second.orig_vectorcall;
                     }
                     s.unit = unit;
+                    unit_stored                    = true;
                     s.invalidated = false;
                     s.attempted = true;
                     active_unit_bytes_[unit.get()] = new_bytes;
@@ -437,11 +437,10 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
                             auto [kit, created] = bucket.key_parts.try_emplace(ik.interned_key);
                             BindingPartition& part = kit->second;
                             if (created) {
-                                part.interned_key = ik.interned_key; // transfers owned ref
+                                part.interned_key = std::exchange(ik.interned_key, nullptr);
                                 part.expected_val = ik.expected_val;
                                 part.state = WatchpointState::Watched;
                             } else {
-                                unused_interned_keys.push_back(ik.interned_key);
                                 if (part.state == WatchpointState::Clear) {
                                     part.expected_val = ik.expected_val;
                                     part.state = WatchpointState::Watched;
@@ -498,10 +497,10 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
 
     lease.release();
 
-    if (!unused_interned_keys.empty() || !to_drop.empty()) {
+    {
         PyObject* saved_exc = PyErr_GetRaisedException();
-        for (PyObject* k : unused_interned_keys) Py_DECREF(k);
-        to_drop.clear();
+        for (auto& ik : interned_keys) Py_XDECREF(ik.interned_key);
+        if (!unit_stored) unit.reset();
         PyErr_SetRaisedException(saved_exc);
     }
 
@@ -556,10 +555,7 @@ PyObject* WatcherGraphImpl::handle_warmup(
             apply_binding_vectorcall_locked(fn, b);
         } else {
             const UnitSlot& s = p.slots[explicit_jit ? 1 : 0];
-            if (s.unit && !s.invalidated && s.unit->self_native_fn != nullptr &&
-                fn->func_code == s.unit->code_obj &&
-                fn->func_globals == s.unit->compiled_globals &&
-                fn->func_builtins == s.unit->compiled_builtins) {
+            if (!s.invalidated && unit_matches_fn_env(s.unit.get(), fn)) {
                 apply_binding_vectorcall_locked(fn, b);
                 if (b.stub_slot != ENTRY_STUB_INVALID) {
                     ready_stub = EntryStubTable::instance().stub_fn(b.stub_slot);
@@ -572,9 +568,7 @@ PyObject* WatcherGraphImpl::handle_warmup(
                 distrust_hints = (p.trusted_hint_mask == 0ULL) || !policy_hints;
                 attempted = s.attempted;
                 need_profile_sample = (p.micro_profile.samples_recorded < WARMUP_PROFILE_SAMPLES);
-                eff_warmup = (b.warmup_override >= 0)
-                                 ? static_cast<uint64_t>(b.warmup_override)
-                                 : config_.warmup;
+                eff_warmup          = effective_warmup(*this, b);
                 if (g_tls_compile_depth == 0u) {
                     call_no = p.calls.fetch_add(1u, std::memory_order_relaxed) + 1u;
                 }
@@ -640,30 +634,15 @@ PyObject* WatcherGraphImpl::handle_invalidated(
             return orig_vc(callable, args, nargsf, kwnames);
         }
         const int slot_idx = is_explicit ? 1 : 0;
-        UnitSlot& s = p.slots[slot_idx];
-        old_unit = s.unit;
-        retire_slot_locked(p, slot_idx);
-        if (!p.slots[0].unit && !p.slots[1].unit) unsubscribe_profile_locked(p);
-        s.invalidated = false;
-        if (++p.watcher_recompiles > 2u) {
-            s.attempted = true;
-        } else {
-            const uint64_t eff_w = (b.warmup_override >= 0)
-                                       ? static_cast<uint64_t>(b.warmup_override)
-                                       : config_.warmup;
-            s.attempted = false;
-            p.calls.store(eff_w, std::memory_order_relaxed);
-            should_rewarm = true;
-        }
-        apply_profile_funcs_locked(p);
+        old_unit           = p.slots[slot_idx].unit;
+        should_rewarm      = (++p.watcher_recompiles <= 2u);
+        retire_and_reset_slot(*this, b, slot_idx, should_rewarm, true);
     }
 
     if (old_unit) {
-        v16::substrate::record_bailout_event(
-            old_unit->code_id, old_unit->qualname, static_cast<uint32_t>(co->co_firstlineno),
-            BailoutReason::WatcherInvalidated, "globals_or_type_mutated");
-        record_tls_bailout();
-        old_unit->hot.bailout_calls.fetch_add(1u, std::memory_order_relaxed);
+        record_bailout(
+            old_unit.get(), co, BailoutReason::WatcherInvalidated, "globals_or_type_mutated"
+        );
         old_unit.reset();
     }
     maybe_reclaim_retired_unlocked(false);
@@ -712,18 +691,9 @@ PyObject* WatcherGraphImpl::handle_slow_dispatch(
     Py_ssize_t eff_n = 0;
     const PyObject* const* eff_a =
         resolve_vectorcall_args(fn, co, args, PyVectorcall_NARGS(nargsf), kwnames, buf, eff_n);
-    if (!eff_a || eff_n != unit->expected_nargs || fn->func_globals != unit->compiled_globals ||
-        fn->func_builtins != unit->compiled_builtins) {
-        v16::substrate::record_bailout_event(
-            unit->code_id, unit->qualname, static_cast<uint32_t>(co->co_firstlineno),
-            BailoutReason::KeywordOrVarargsFallback, "kwargs_or_arity");
-        record_tls_bailout();
-        unit->hot.bailout_calls.fetch_add(1u, std::memory_order_relaxed);
-        vectorcallfunc orig_vc = nullptr;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (auto it = funcs_.find(fn); it != funcs_.end()) orig_vc = it->second.orig_vectorcall;
-        }
+    if (!eff_a || eff_n != unit->expected_nargs || !unit_matches_fn_env(unit, fn)) {
+        record_bailout(unit, co, BailoutReason::KeywordOrVarargsFallback, "kwargs_or_arity");
+        vectorcallfunc orig_vc = WatcherGraph::instance().lookup_orig_vectorcall(fn);
         return orig_vc ? orig_vc(callable, args, nargsf, kwnames) : nullptr;
     }
 
@@ -750,9 +720,7 @@ PyObject* WatcherGraphImpl::handle_bailout_common(
         static_cast<int32_t>((static_cast<uint64_t>(bcode) >> 32u) & 0xFFULL) - 1;
     const char* obs_tp =
         (eff_n > 0 && eff_a && eff_a[0]) ? Py_TYPE(eff_a[0])->tp_name : "scalar_ovf";
-    v16::substrate::record_bailout_event(unit->code_id, unit->qualname, bline, reason, obs_tp);
-    record_tls_bailout();
-    const uint64_t nb = unit->hot.bailout_calls.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    const uint64_t nb = record_bailout(unit, co, reason, obs_tp, bline);
     PyErr_Clear();
 
     // Compute exact per-parameter PEP 649 hint mismatches OUTSIDE `mu_` (may inspect Python objs).
@@ -777,7 +745,6 @@ PyObject* WatcherGraphImpl::handle_bailout_common(
             orig_vc = b.orig_vectorcall;
             if (CodeProfile* p = b.profile) {
                 const int slot_idx = b.explicit_jit ? 1 : 0;
-                UnitSlot& s = p->slots[slot_idx];
 
                 // Populate PolySiteTable & micro_profile on TypeGuardMismatch bailouts.
                 if (reason == BailoutReason::TypeGuardMismatch && eff_a && eff_n > 0) {
@@ -823,34 +790,13 @@ PyObject* WatcherGraphImpl::handle_bailout_common(
                 }
 
                 if (trigger_hint_recompile) {
-                    retire_slot_locked(*p, slot_idx);
-                    s.invalidated = false;
-                    s.attempted = false;
-                    const uint64_t eff_w = (b.warmup_override >= 0)
-                                               ? static_cast<uint64_t>(b.warmup_override)
-                                               : config_.warmup;
-                    p->calls.store(eff_w, std::memory_order_relaxed);
-                    apply_profile_funcs_locked(*p);
+                    retire_and_reset_slot(*this, b, slot_idx, true, false);
                 } else if (nb >= 16u && nb * 8u >= unit->total_native_calls()) {
-                    if (reason == BailoutReason::TypeGuardMismatch &&
-                        p->micro_profile.polymorphic_param_mask() != 0ULL &&
-                        p->poly_recompiles < 1u) {
-                        ++p->poly_recompiles;
-                        retire_slot_locked(*p, slot_idx);
-                        s.invalidated = false;
-                        s.attempted = false;
-                        const uint64_t eff_w = (b.warmup_override >= 0)
-                                                   ? static_cast<uint64_t>(b.warmup_override)
-                                                   : config_.warmup;
-                        p->calls.store(eff_w, std::memory_order_relaxed);
-                        apply_profile_funcs_locked(*p);
-                    } else {
-                        retire_slot_locked(*p, slot_idx);
-                        if (!p->slots[0].unit && !p->slots[1].unit) unsubscribe_profile_locked(*p);
-                        s.invalidated = false;
-                        s.attempted = true;
-                        apply_profile_funcs_locked(*p);
-                    }
+                    const bool poly_rewarm = reason == BailoutReason::TypeGuardMismatch
+                                             && p->micro_profile.polymorphic_param_mask() != 0ULL
+                                             && p->poly_recompiles < 1u;
+                    if (poly_rewarm) ++p->poly_recompiles;
+                    retire_and_reset_slot(*this, b, slot_idx, poly_rewarm, !poly_rewarm);
                 }
             }
         }
@@ -1049,10 +995,8 @@ bool WatcherGraph::query_direct_callee(
     }
     const detail::UnitSlot& s = b.profile->slots[is_explicit ? 1 : 0];
     if (!s.attempted) return false;
-    if (!s.unit || !s.unit->is_valid() || !s.unit->self_native_fn ||
-        s.unit->expected_nargs != total_args || fn->func_code != s.unit->code_obj ||
-        fn->func_globals != s.unit->compiled_globals ||
-        fn->func_builtins != s.unit->compiled_builtins) {
+    if (!s.unit || !s.unit->is_valid() || s.unit->expected_nargs != total_args
+        || !detail::unit_matches_fn_env(s.unit.get(), fn)) {
         out_state = -2;
         return false;
     }
