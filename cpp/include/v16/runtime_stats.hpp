@@ -16,7 +16,7 @@
  * Caller contract:
  *   Call `ebr_reader_enter()` before loading `EntrySlotData::active_unit`, call
  *   `record_unit_call_pinned(cur_u)` BEFORE `ebr_reader_leave()`, and call
- *   `take_pre_barrier_epoch()` + `ebr_global_barrier()` + `min_active_qsbr_epoch()` during
+ *   `stamp_retire_epoch()` + `ebr_global_barrier()` + `min_active_qsbr_epoch()` during
  *   batch reclamation outside `WatcherGraph::mu_`.
  *
  * Failure semantics:
@@ -33,7 +33,6 @@ namespace v16 {
 struct CompiledPyUnit;
 
 inline constexpr size_t CALL_CACHE_SLOTS = 16u;
-inline constexpr int32_t DEFAULT_EVAL_FUEL = 16384;
 inline constexpr size_t FAST_TLS_SLOTS = 128u;
 inline constexpr uint8_t FAST_TID_MODE_NONE = 0u;
 inline constexpr uint8_t FAST_TID_MODE_ARM64_TPIDRRO = 1u;
@@ -59,7 +58,6 @@ struct alignas(64) ThreadStatsShard {
     std::atomic<uint64_t> active_epoch{0}; // 0 => idle outside JIT; >0 => pinned at EBR epoch
     std::atomic<uint8_t> in_use{0};        // 1 => owned by a live thread; 0 => available for reuse
     uint32_t ft_jit_depth = 0;
-    int32_t eval_fuel = DEFAULT_EVAL_FUEL;
     int32_t fast_tls_idx = -1;
     UnitCallSlot call_cache[CALL_CACHE_SLOTS]{};
 };
@@ -83,11 +81,9 @@ static_assert(offsetof(EbrGlobalState, free_threaded) == 9u, "EbrGlobalState::fr
 [[nodiscard]] const EbrGlobalState* ebr_global_state() noexcept;
 [[nodiscard]] uint8_t host_fast_tid_mode() noexcept;
 
-[[nodiscard]] ThreadStatsShard& tls_stats_shard() noexcept;
 [[nodiscard]] ThreadStatsTotals read_sharded_stats_totals() noexcept;
 [[nodiscard]] uint64_t min_active_qsbr_epoch() noexcept;
 [[nodiscard]] uint64_t stamp_retire_epoch() noexcept;
-[[nodiscard]] uint64_t take_pre_barrier_epoch() noexcept;
 void ebr_global_barrier() noexcept;
 
 void ebr_reader_enter() noexcept;
@@ -96,16 +92,8 @@ void record_unit_call_pinned(CompiledPyUnit* cur_u) noexcept;
 [[nodiscard]] uint64_t read_unit_pending_calls(uint64_t unit_uid) noexcept;
 void register_unit_pending_calls(uint64_t unit_uid) noexcept;
 void erase_unit_pending_calls(uint64_t unit_uid) noexcept;
-
-inline void record_tls_bailout() noexcept {
-    auto& c = tls_stats_shard().bailouts;
-    c.store(c.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
-}
-
-inline void record_tls_watcher_invalidation() noexcept {
-    auto& c = tls_stats_shard().watcher_invalidations;
-    c.store(c.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
-}
+void record_tls_bailout() noexcept;
+void record_tls_watcher_invalidation() noexcept;
 
 struct ActiveJitCallGuard {
     ActiveJitCallGuard() noexcept { ebr_reader_enter(); }

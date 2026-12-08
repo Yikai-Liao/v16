@@ -204,47 +204,32 @@ inline constexpr uint32_t PROFILE_MAX_PARAMS = 16u;
 
 struct PolyTypeSet {
     uintptr_t type_addrs[POLY_SITE_MAX_TYPES]{};
-    uint32_t type_vers[POLY_SITE_MAX_TYPES]{};
     uint8_t count = 0;
-    uint8_t megamorphic = 0;
-    uint16_t pad_ = 0;
 
     bool record(PyTypeObject* tp) noexcept {
         if (!tp) return false;
         const uintptr_t addr = reinterpret_cast<uintptr_t>(tp);
-        const uint32_t ver = tp->tp_version_tag;
         for (uint8_t i = 0; i < count; ++i) {
-            if (type_addrs[i] == addr) {
-                type_vers[i] = ver;
-                return false;
-            }
+            if (type_addrs[i] == addr) return false;
         }
-        if (count < POLY_SITE_MAX_TYPES) {
-            type_addrs[count] = addr;
-            type_vers[count] = ver;
-            ++count;
-            return true;
-        }
-        megamorphic = 1u;
-        return false;
+        if (count >= POLY_SITE_MAX_TYPES) return false;
+        type_addrs[count++] = addr;
+        return true;
     }
 
-    [[nodiscard]] bool is_polymorphic() const noexcept { return count >= 2u || megamorphic != 0u; }
+    [[nodiscard]] bool is_polymorphic() const noexcept { return count >= 2u; }
 };
 
 struct PolySiteEntry {
     uint32_t bc_pc = 0;
-    uint8_t op = 0;
-    uint8_t pad_[3]{};
     PolyTypeSet observed{};
 };
 
 struct PolySiteTable {
     PolySiteEntry sites[POLY_SITE_MAX_ENTRIES]{};
     uint8_t count = 0;
-    uint8_t pad_[3]{};
 
-    bool record_site(uint32_t bc_pc, uint8_t op, PyTypeObject* tp) noexcept {
+    bool record_site(uint32_t bc_pc, uint8_t, PyTypeObject* tp) noexcept {
         if (!tp) return false;
         for (uint8_t i = 0; i < count; ++i) {
             if (sites[i].bc_pc == bc_pc) {
@@ -254,7 +239,6 @@ struct PolySiteTable {
         if (count < POLY_SITE_MAX_ENTRIES) {
             PolySiteEntry& s = sites[count++];
             s.bc_pc = bc_pc;
-            s.op = op;
             s.observed = PolyTypeSet{};
             return s.observed.record(tp);
         }
@@ -265,7 +249,6 @@ struct PolySiteTable {
 struct WarmupMicroProfile {
     uint8_t samples_recorded = 0;
     uint8_t observed_nargs = 0;
-    uint16_t pad_ = 0;
     PolyTypeSet param_types[PROFILE_MAX_PARAMS]{};
     PolySiteTable poly_sites{};
 
@@ -308,7 +291,6 @@ struct CodeProfile {
     uint64_t trusted_hint_mask = ~0ULL;     // Luau per-param 64-bit trusted hint mask
     WarmupMicroProfile micro_profile{};     // ZJIT N=4 micro-profile + PolySiteTable (k<=4)
     std::atomic<uint8_t> compiling_mask{0}; // bit 0 => slot 0, bit 1 => slot 1
-    std::atomic<uint64_t> poisoned_mask{0}; // 64-bit assumption poison bitmask
     std::atomic<uint64_t> calls{0};
     UnitSlot slots[2]{}; // 0 => global JIT, 1 => explicit `@v16.jit`
     std::vector<ProfileDictSub> subscribed_dict_keys;
