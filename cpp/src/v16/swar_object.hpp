@@ -48,11 +48,6 @@ struct SwarShapeDescriptor {
     std::atomic<bool> mutable demoted{false};
     std::atomic<uint32_t> mutable unshadowed_tp_ver{0};
 
-    allocfunc orig_alloc = nullptr;
-    freefunc orig_free = nullptr;
-    getattrofunc orig_getattro = nullptr;
-    setattrofunc orig_setattro = nullptr;
-
     PyObject* slot_names[abi::SWAR_MAX_SLOTS]{}; // Owned interned PyUnicode* keys
     PyObject* type_weakref = nullptr;            // Owned weakref to `exact_type`
     PyObject* watched_tp_dict = nullptr;         // Non-owning `tp->tp_dict` key in dict_to_shape
