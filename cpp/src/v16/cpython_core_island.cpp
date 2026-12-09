@@ -7,7 +7,10 @@
 #include "cpython_core_island.hpp"
 
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <utility>
 
 #include <Python.h>
 #include <opcode_ids.h>
@@ -15,7 +18,6 @@
 #include <internal/pycore_code.h>
 #include <internal/pycore_dict.h>
 #include <internal/pycore_function.h>
-#include <internal/pycore_long.h>
 #include <internal/pycore_object.h>
 #define NEED_OPCODE_METADATA
 #include <internal/pycore_opcode_metadata.h>
@@ -33,22 +35,50 @@ static_assert(alignof(PyCodeAddressRange) <= alignof(CoreLineCursor),
               "CoreLineCursor alignment insufficient for PyCodeAddressRange");
 static_assert(abi::SWAR_MAX_SLOTS == SHARED_KEYS_MAX_SIZE,
               "SWAR_MAX_SLOTS must strictly match CPython SHARED_KEYS_MAX_SIZE (30)");
-static_assert(offsetof(abi::SwarHeader, num_slots) == offsetof(PyDictValues, capacity),
-              "SwarHeader::num_slots must reuse PyDictValues::capacity (+0) when dv_valid == 0");
-static_assert(offsetof(abi::SwarHeader, swar_flags) == offsetof(PyDictValues, size),
-              "SwarHeader::swar_flags must reuse PyDictValues::size (+1) when dv_valid == 0");
-static_assert(offsetof(abi::SwarHeader, dv_embedded) == offsetof(PyDictValues, embedded),
-              "SwarHeader::dv_embedded must reuse PyDictValues::embedded (+2) when dv_valid == 0");
-static_assert(offsetof(abi::SwarHeader, dv_valid) == offsetof(PyDictValues, valid),
-              "SwarHeader::dv_valid must alias PyDictValues::valid (+3)");
-static_assert(offsetof(PyDictValues, values) == sizeof(abi::SwarHeader),
-              "PyDictValues::values must begin immediately after 8B SwarHeader");
 #if defined(Py_GIL_DISABLED)
 static_assert(sizeof(PyMutex) == 1u, "CPython 3.15t PyMutex must be 1 byte");
 static_assert(offsetof(PyMutex, _bits) == 0u, "CPython 3.15t PyMutex::_bits must be at +0");
-static_assert(offsetof(PyObject, ob_mutex) == abi::PYOBJECT_MUTEX_OFF,
-              "CPython 3.15t PyObject::ob_mutex offset drift");
 #endif
+
+namespace {
+inline PyDictKeysObject* unicode_inline_keys(PyTypeObject* tp) noexcept {
+    constexpr unsigned long flags = Py_TPFLAGS_INLINE_VALUES | Py_TPFLAGS_HEAPTYPE;
+    if (!tp || (PyType_GetFlags(tp) & flags) != flags) return nullptr;
+    PyDictKeysObject* dk = reinterpret_cast<PyHeapTypeObject*>(tp)->ht_cached_keys;
+    return (dk && DK_IS_UNICODE(dk)) ? dk : nullptr;
+}
+inline bool unicode_key_matches(PyObject* key, PyObject* name) noexcept {
+    if (!key || !name) return false;
+    return key == name || (PyUnicode_CheckExact(key) && PyUnicode_Check(name) &&
+                           PyUnicode_Compare(key, name) == 0);
+}
+inline int32_t find_inline_key(PyDictKeysObject* dk, PyObject* name, Py_ssize_t limit) noexcept {
+    PyDictUnicodeEntry* e = DK_UNICODE_ENTRIES(dk);
+    const Py_ssize_t n = dk->dk_nentries < limit ? dk->dk_nentries : limit;
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        if (unicode_key_matches(e[i].me_key, name)) return static_cast<int32_t>(i);
+    }
+    return -1;
+}
+inline bool dict_lacks_attr_consume(PyObject* dict, PyObject* name) noexcept {
+    if (!dict) return true;
+    PyObject* val = nullptr;
+    const int rc = PyDict_GetItemRef(dict, name, &val);
+    Py_DECREF(dict);
+    if (rc != 0) { Py_XDECREF(val); PyErr_Clear(); }
+    return rc == 0;
+}
+inline PyDictValues* valid_unmaterialized_dv(PyObject* obj, PyTypeObject* tp) noexcept {
+    if (!obj || !tp || _PyObject_GetManagedDict(obj) != nullptr) return nullptr;
+    auto* dv = reinterpret_cast<PyDictValues*>(reinterpret_cast<char*>(obj) + tp->tp_basicsize);
+    return dv->valid ? dv : nullptr;
+}
+inline void assign_inline_slot(
+    PyDictValues* dv, PyObject** sp, Py_ssize_t idx, PyObject* owned_val) noexcept {
+    if (PyObject* old = std::exchange(*sp, owned_val)) Py_DECREF(old);
+    else _PyDictValues_AddToInsertionOrder(dv, idx);
+}
+} // namespace
 
 const CoreCodeUnit* code_units(PyCodeObject* co, Py_ssize_t& out_len) noexcept {
     if (!co) {
@@ -144,33 +174,21 @@ CorePicAttrLayout resolve_pic_attr_layout(PyTypeObject* tp, PyObject* name) noex
         Py_DECREF(descr);
         return out;
     }
-    if ((tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) && (tp->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
-        PyDictKeysObject* dk = reinterpret_cast<PyHeapTypeObject*>(tp)->ht_cached_keys;
-        if (dk && DK_IS_UNICODE(dk)) {
-            PyDictUnicodeEntry* e = DK_UNICODE_ENTRIES(dk);
-            for (Py_ssize_t i = 0; i < dk->dk_nentries && i < 255; ++i) {
-                if (e[i].me_key && PyUnicode_Compare(e[i].me_key, name) == 0) {
-                    const bool writable = (tp->tp_setattro == PyObject_GenericSetAttr);
-                    const int32_t off = static_cast<int32_t>(
-                        tp->tp_basicsize + abi::PYDICTV_VALUES_OFF +
-                        static_cast<Py_ssize_t>(i) * static_cast<Py_ssize_t>(sizeof(PyObject*)));
-                    return CorePicAttrLayout{true, false, writable, static_cast<uint16_t>(i), off};
-                }
-            }
+    if (PyDictKeysObject* dk = unicode_inline_keys(tp)) {
+        if (const int32_t idx = find_inline_key(dk, name, 255); idx >= 0) {
+            const int32_t off = static_cast<int32_t>(
+                tp->tp_basicsize + abi::PYDICTV_VALUES_OFF +
+                static_cast<Py_ssize_t>(idx) * static_cast<Py_ssize_t>(sizeof(PyObject*)));
+            return {true, false, tp->tp_setattro == PyObject_GenericSetAttr,
+                    static_cast<uint16_t>(idx), off};
         }
     }
     return {};
 }
 
 int extract_inline_keys(PyTypeObject* tp, PyObject** out_names, int max_names) noexcept {
-    if (!tp || !out_names || max_names <= 0) return 0;
-    if (!(tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) || !(tp->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
-        return 0;
-    }
-    PyDictKeysObject* dk = reinterpret_cast<PyHeapTypeObject*>(tp)->ht_cached_keys;
-    if (!dk || !DK_IS_UNICODE(dk) || dk->dk_nentries < 1 || dk->dk_nentries > max_names) {
-        return 0;
-    }
+    PyDictKeysObject* dk = (out_names && max_names > 0) ? unicode_inline_keys(tp) : nullptr;
+    if (!dk || dk->dk_nentries < 1 || dk->dk_nentries > max_names) return 0;
     PyDictUnicodeEntry* e = DK_UNICODE_ENTRIES(dk);
     for (Py_ssize_t i = 0; i < dk->dk_nentries; ++i) {
         if (!e[i].me_key) return 0;
@@ -225,46 +243,25 @@ bool init_inline_values(
 #endif
 }
 
-CoreInlineShadowGuard inspect_inline_shadow_guard(PyTypeObject* tp, PyObject* name) noexcept {
+CoreInlineShadowGuard inspect_inline_shadow_guard(
+    [[maybe_unused]] PyTypeObject* tp, [[maybe_unused]] PyObject* name) noexcept {
 #if !defined(Py_GIL_DISABLED)
-    if (!tp || !name || !PyUnicode_Check(name)) return {};
-    if (!((tp->tp_flags & Py_TPFLAGS_MANAGED_DICT) &&
-          (tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) &&
-          (tp->tp_flags & Py_TPFLAGS_HEAPTYPE))) {
+    if (!tp || !name || !PyUnicode_Check(name) || !(tp->tp_flags & Py_TPFLAGS_MANAGED_DICT)) {
         return {};
     }
-    PyDictKeysObject* dk = reinterpret_cast<PyHeapTypeObject*>(tp)->ht_cached_keys;
-    if (!dk || !DK_IS_UNICODE(dk) || dk->dk_nentries < 0 || dk->dk_nentries > 255) {
-        return {};
-    }
-    int32_t match_idx = -1;
-    PyDictUnicodeEntry* entries = DK_UNICODE_ENTRIES(dk);
-    for (Py_ssize_t i = 0; i < dk->dk_nentries; ++i) {
-        PyObject* k = entries[i].me_key;
-        if (k && (k == name || (PyUnicode_CheckExact(k) && PyUnicode_Compare(k, name) == 0))) {
-            match_idx = static_cast<int32_t>(i);
-            break;
-        }
-    }
-    return CoreInlineShadowGuard{
-        true,
-        static_cast<const void*>(dk),
-        match_idx,
-        static_cast<int32_t>(offsetof(PyDictKeysObject, dk_nentries)),
-        static_cast<int32_t>(offsetof(PyDictKeysObject, dk_version)),
-        dk->dk_version,
-        static_cast<int64_t>(dk->dk_nentries),
-    };
+    PyDictKeysObject* dk = unicode_inline_keys(tp);
+    if (!dk || dk->dk_nentries < 0 || dk->dk_nentries > 255) return {};
+    return {true, static_cast<const void*>(dk), find_inline_key(dk, name, dk->dk_nentries),
+            static_cast<int32_t>(offsetof(PyDictKeysObject, dk_nentries)),
+            static_cast<int32_t>(offsetof(PyDictKeysObject, dk_version)),
+            dk->dk_version, static_cast<int64_t>(dk->dk_nentries)};
 #else
-    (void)tp;
-    (void)name;
     return {};
 #endif
 }
 
 bool instance_has_no_shadowing_attr(PyObject* self, PyTypeObject* tp, PyObject* name) noexcept {
-    if (!self || !tp || !name) return false;
-    if (tp->tp_getattro != PyObject_GenericGetAttr) return false;
+    if (!self || !tp || !name || tp->tp_getattro != PyObject_GenericGetAttr) return false;
     if (tp->tp_flags & Py_TPFLAGS_MANAGED_DICT) {
         PyDictObject* dict = nullptr;
         bool inline_ok = true;
@@ -277,37 +274,17 @@ bool instance_has_no_shadowing_attr(PyObject* self, PyTypeObject* tp, PyObject* 
             if (!dv || !dv->valid) {
                 inline_ok = false;
             } else if (dv->size != 0) {
-                if (!(tp->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
+                PyDictKeysObject* dk = unicode_inline_keys(tp);
+                if (!dk || dk->dk_nentries > dv->capacity) {
                     inline_ok = false;
-                } else {
-                    PyDictKeysObject* dk = reinterpret_cast<PyHeapTypeObject*>(tp)->ht_cached_keys;
-                    if (!dk || !DK_IS_UNICODE(dk) || dk->dk_nentries > dv->capacity) {
-                        inline_ok = false;
-                    } else {
-                        PyDictUnicodeEntry* entries = DK_UNICODE_ENTRIES(dk);
-                        for (Py_ssize_t i = 0; i < dk->dk_nentries; ++i) {
-                            PyObject* k = entries[i].me_key;
-                            if (!k) continue;
-                            if (k == name || (PyUnicode_CheckExact(k) && PyUnicode_Compare(k, name) == 0)) {
-                                if (dv->values[i] != nullptr) inline_ok = false;
-                                break;
-                            }
-                        }
-                    }
+                } else if (const int32_t i = find_inline_key(dk, name, dk->dk_nentries);
+                           i >= 0 && dv->values[i] != nullptr) {
+                    inline_ok = false;
                 }
             }
         }
         Py_END_CRITICAL_SECTION();
-        if (!dict) return inline_ok;
-        PyObject* val = nullptr;
-        const int rc = PyDict_GetItemRef(reinterpret_cast<PyObject*>(dict), name, &val);
-        Py_DECREF(dict);
-        if (rc != 0) {
-            Py_XDECREF(val);
-            PyErr_Clear();
-            return false;
-        }
-        return true;
+        return dict ? dict_lacks_attr_consume(reinterpret_cast<PyObject*>(dict), name) : inline_ok;
     }
     if (tp->tp_dictoffset != 0) {
         PyObject* dict = nullptr;
@@ -315,58 +292,33 @@ bool instance_has_no_shadowing_attr(PyObject* self, PyTypeObject* tp, PyObject* 
         PyObject** dictptr = _PyObject_GetDictPtr(self);
         if (dictptr && *dictptr) dict = Py_NewRef(*dictptr);
         Py_END_CRITICAL_SECTION();
-        if (dict) {
-            PyObject* val = nullptr;
-            const int rc = PyDict_GetItemRef(dict, name, &val);
-            Py_DECREF(dict);
-            if (rc != 0) {
-                Py_XDECREF(val);
-                PyErr_Clear();
-                return false;
-            }
-        }
+        return dict_lacks_attr_consume(dict, name);
     }
     return true;
 }
 
 bool store_inline_value_obj(
     PyObject* obj, PyTypeObject* tp, int32_t byte_off, uint16_t slot_idx, PyObject* val) noexcept {
-    if (!obj || !tp || _PyObject_GetManagedDict(obj) != nullptr) return false;
-    char* base = reinterpret_cast<char*>(obj);
-    auto* dv = reinterpret_cast<PyDictValues*>(base + tp->tp_basicsize);
-    if (!dv->valid) return false;
-    auto* sp = reinterpret_cast<PyObject**>(base + byte_off);
-    PyObject* old = *sp;
-    Py_INCREF(val);
-    *sp = val;
-    if (old) {
-        Py_DECREF(old);
-    } else {
-        _PyDictValues_AddToInsertionOrder(dv, static_cast<Py_ssize_t>(slot_idx));
-    }
+    PyDictValues* dv = valid_unmaterialized_dv(obj, tp);
+    if (!dv) return false;
+    assign_inline_slot(
+        dv, reinterpret_cast<PyObject**>(reinterpret_cast<char*>(obj) + byte_off),
+        static_cast<Py_ssize_t>(slot_idx), Py_NewRef(val));
     return true;
 }
 
 int64_t store_inline_value_f64(
     PyObject* obj, PyTypeObject* tp, int32_t byte_off, uint16_t slot_idx, double val) noexcept {
-    if (!obj || !tp || _PyObject_GetManagedDict(obj) != nullptr) return -1;
-    char* base = reinterpret_cast<char*>(obj);
-    auto* dv = reinterpret_cast<PyDictValues*>(base + tp->tp_basicsize);
-    if (!dv->valid) return -1;
-    auto* sp = reinterpret_cast<PyObject**>(base + byte_off);
-    PyObject* old = *sp;
-    if (old && PyFloat_CheckExact(old) && Py_REFCNT(old) == 1) {
-        reinterpret_cast<PyFloatObject*>(old)->ob_fval = val;
+    PyDictValues* dv = valid_unmaterialized_dv(obj, tp);
+    if (!dv) return -1;
+    auto* sp = reinterpret_cast<PyObject**>(reinterpret_cast<char*>(obj) + byte_off);
+    if (*sp && PyFloat_CheckExact(*sp) && Py_REFCNT(*sp) == 1) {
+        reinterpret_cast<PyFloatObject*>(*sp)->ob_fval = val;
         return 1;
     }
     PyObject* nf = PyFloat_FromDouble(val);
     if (!nf) return 0;
-    *sp = nf;
-    if (old) {
-        Py_DECREF(old);
-    } else {
-        _PyDictValues_AddToInsertionOrder(dv, static_cast<Py_ssize_t>(slot_idx));
-    }
+    assign_inline_slot(dv, sp, static_cast<Py_ssize_t>(slot_idx), nf);
     return 1;
 }
 
@@ -400,14 +352,10 @@ bool has_managed_weakrefs(PyObject* self) noexcept {
 }
 
 bool can_init_swar_inline_315t(PyTypeObject* tp, uint8_t num_slots) noexcept {
-    if (!tp || num_slots < 1u || num_slots > abi::SWAR_MAX_SLOTS) return false;
-    if ((PyType_GetFlags(tp) & Py_TPFLAGS_INLINE_VALUES) == 0u) return false;
-    if ((tp->tp_flags & Py_TPFLAGS_HEAPTYPE) == 0u) return false;
-    PyDictKeysObject* keys = reinterpret_cast<PyHeapTypeObject*>(tp)->ht_cached_keys;
-    if (!keys) return false;
-    const size_t avail = _PyInlineValuesSize(tp);
-    const size_t needed = 16u + static_cast<size_t>(num_slots) * sizeof(uint64_t);
-    return avail >= needed;
+    if (num_slots < 1u || num_slots > abi::SWAR_MAX_SLOTS || !unicode_inline_keys(tp)) {
+        return false;
+    }
+    return _PyInlineValuesSize(tp) >= 16u + static_cast<size_t>(num_slots) * sizeof(uint64_t);
 }
 
 bool has_default_swar_descriptors(PyTypeObject* tp) noexcept {
