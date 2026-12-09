@@ -178,10 +178,12 @@ class TestReclaimAndWatcherStress(unittest.TestCase):
         expected_calls = 0
         for _ in range(70):
             for idx, fn in enumerate(fns):
-                self.assertEqual(fn(6), sum(i + idx for i in range(6)))
+                if fn(6) != 15 + 6 * idx:
+                    self.fail("mismatch")
                 expected_calls += 1
 
         st = v16.stats()
+        self.assertTrue(v16.inspect(fns[0])["active"])
         # Every function compiles on call #1 (cold-start annotated loop) so native_calls == expected_calls!
         self.assertGreaterEqual(st["native_calls"], expected_calls - len(fns))
         self.assertLessEqual(st["native_calls"], expected_calls)

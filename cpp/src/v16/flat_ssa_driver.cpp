@@ -259,10 +259,12 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
 
     bool box_joins = false, en_sroa = true, en_self_promote = true;
     bool en_proven_list_f64 = true, force_rec_se = false;
+    uint64_t force_pyslot_mask = 0;
+    int pyslot_retries = 0;
     std::array<uint32_t, 16> forced_se_hdrs{};
     size_t forced_se_hdr_n = 0;
 
-    for (int attempt = 0; attempt < 7; ++attempt) {
+    for (int attempt = 0; attempt < 9; ++attempt) {
         if (attempt > 0) unit->reset_for_retry();
         dct8::lexical_scope attempt_scope;
         CompileArena attempt_arena(attempt_scope);
@@ -270,7 +272,9 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         ScopedMixedCompiler comp_holder(
             attempt_arena, func_obj, code_obj, *unit, box_joins, en_sroa, inspect_mode);
         MixedSsaState& comp = *comp_holder.ptr;
+        const uint64_t eff_pyslot_mask = must_pyslot_mask | force_pyslot_mask;
         comp.cur_line = uint32_t(code_obj->co_firstlineno);
+        comp.force_pyslot_mask = eff_pyslot_mask;
         comp.forced_se_hdrs = &forced_se_hdrs;
         comp.forced_se_hdr_n = &forced_se_hdr_n;
 
@@ -279,7 +283,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
             target_arch == host_arch() && nargs >= 1 && nargs <= 4 &&
             code_obj->co_nfreevars == 0 && code_obj->co_kwonlyargcount == 0 &&
             !(code_obj->co_flags & (CO_VARARGS | CO_VARKEYWORDS)) &&
-            (must_pyslot_mask & ((1ULL << nargs) - 1ULL)) == 0;
+            (eff_pyslot_mask & ((1ULL << nargs) - 1ULL)) == 0;
         const bool rec_has_side_effects = has_self_rec &&
             (force_rec_se || has_external_call || !mut_attrs.empty() ||
              !is_provably_local_pure(func_obj, code_obj, comp, false, true));
@@ -668,15 +672,21 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                 return true;
             }
             if (comp.retry_with_boxed_joins && !box_joins) { box_joins = true; return true; }
+            if (const uint64_t new_ps = comp.retry_pyslot_mask & ~force_pyslot_mask;
+                !box_joins && new_ps != 0) {
+                if (++pyslot_retries <= 3) force_pyslot_mask |= new_ps;
+                else box_joins = true;
+                return true;
+            }
             return false;
         };
 
         uint64_t root_home_mask = root_join_live;
         if (unit->has_loop && !box_joins) for (Py_ssize_t i = 0; i < nargs; ++i)
             if (init_args[size_t(i)].kind != BKind::VirtTuple)
-                root_home_mask |= (1ULL << i) & ~(root_cfg.all_defs | must_pyslot_mask);
+                root_home_mask |= (1ULL << i) & ~(root_cfg.all_defs | eff_pyslot_mask);
         if (!compile_root_frame(comp, func_obj, code_obj, init_args.span(),
-                                root_home_mask, must_pyslot_mask, mut_attrs, root_cfg)) {
+                                root_home_mask, eff_pyslot_mask, mut_attrs, root_cfg)) {
             if (take_retry()) continue;
             unit->error = attempt_arena.oom() ? "ARENA_OOM" : "UNSUPPORTED_BYTECODE";
             return unit;

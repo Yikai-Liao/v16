@@ -1178,6 +1178,160 @@ class TestV16Conformance(unittest.TestCase):
                 rw_bytearray(src_b, dst_b, bad_idx, 42, cb_b)
             self.assertEqual(cb_b.hits, before_hits + 1)
 
+    def test_guarded_scalar_i64_chain_exact_cmp_and_per_slot_joins(self):
+        class HitsBox:
+            def __init__(self):
+                self.hits = 0
+
+        class MaybeNoneNum:
+            def __init__(self, val):
+                self.val = val
+
+            def __add__(self, other):
+                return self.val
+
+            def __radd__(self, other):
+                return self.val
+
+        @v16.jit(warmup=1)
+        def post_se_i64_chain(xs, out_l, out_ba, scale: int, bias: float, box):
+            fsum = 0.0
+            last_pair = (0, 0.0)
+            for i in range(len(xs)):
+                box.hits += 1
+                x = xs[i]
+                t = (((-(x + 3) * scale) - 7) // 3) ^ (~(x & 0xFF))
+                s = ((t << 2) >> 1) | (x & 3)
+                b = s % 251
+                out_l[i] = s
+                out_ba[i] = b
+                fsum = fsum + (s + bias)
+                if s and (s is not None) and not (s is None):
+                    last_pair = (s, fsum)
+            return last_pair
+
+        big_p, big_n = pow(2, 60), -pow(2, 61)
+        for scale in (big_p, big_n, 17, -29):
+            xs = [0, 1, -5, 42, 255, -128]
+            ol_j, oba_j, box_j = [0] * len(xs), bytearray(len(xs)), HitsBox()
+            ol_p, oba_p, box_p = [0] * len(xs), bytearray(len(xs)), HitsBox()
+            got = post_se_i64_chain(xs, ol_j, oba_j, scale, 1.5, box_j)
+            with v16.disabled():
+                exp = post_se_i64_chain(xs, ol_p, oba_p, scale, 1.5, box_p)
+            self.assertEqual(got, exp)
+            self.assertEqual(ol_j, ol_p)
+            self.assertEqual(oba_j, oba_p)
+            self.assertEqual(box_j.hits, box_p.hits)
+
+        info_chain = v16.inspect(post_se_i64_chain)
+        self.assertTrue(info_chain["compiled"] and info_chain["active"])
+        self.assertEqual(info_chain["bailout_calls"], 0)
+        for arch in ("arm64", "x86_64"):
+            dr = v16.debug.dry_run(
+                post_se_i64_chain, [[1, 2], [0, 0], bytearray(2), 5, 0.5, HitsBox()], arch=arch
+            )
+            self.assertTrue(dr["ok"])
+
+        @v16.jit(warmup=1)
+        def exact_int_float_cmp(iv: int, fv: float, box) -> tuple[bool, bool, bool, bool]:
+            pre_eq = iv == fv
+            pre_lit = ((1 << 53) + 1) == float(1 << 53)
+            box.hits += 1
+            gv = iv + 0
+            return pre_eq, pre_lit, gv == fv, gv > fv
+
+        f53 = float(1 << 53)
+        for iv_t, fv_t in [
+            (42, 42.0),
+            (1 << 53, f53),
+            ((1 << 53) + 1, f53),
+            ((1 << 53) - 1, f53),
+            (-((1 << 53) + 1), -f53),
+            (1 << 80, f53),
+        ]:
+            bj, bp = HitsBox(), HitsBox()
+            got_c = exact_int_float_cmp(iv_t, fv_t, bj)
+            with v16.disabled():
+                exp_c = exact_int_float_cmp(iv_t, fv_t, bp)
+            self.assertEqual(got_c, exp_c)
+            self.assertFalse(got_c[1])
+            self.assertEqual(bj.hits, 1)
+        self.assertTrue(v16.inspect(exact_int_float_cmp)["compiled"])
+
+        @v16.jit(warmup=1)
+        def guarded_none_checks(items, box) -> tuple[int, int]:
+            n_none = 0
+            n_val = 0
+            for x in items:
+                box.hits += 1
+                gi = x + 1
+                gf = x + 0.5
+                eq_i = gi is None
+                ne_f = gf is not None
+                if gi is None:
+                    n_none += 1
+                if gf is not None and not eq_i and ne_f:
+                    n_val += 1
+            return n_none, n_val
+
+        mix_items = [1, 2, MaybeNoneNum(None), 3, MaybeNoneNum(9), MaybeNoneNum(None)]
+        bj_n, bp_n = HitsBox(), HitsBox()
+        self.assertEqual(
+            guarded_none_checks(mix_items, bj_n),
+            (2, 4),
+        )
+        with v16.disabled():
+            self.assertEqual(guarded_none_checks(mix_items, bp_n), (2, 4))
+        self.assertEqual(bj_n.hits, bp_n.hits)
+        self.assertTrue(v16.inspect(guarded_none_checks)["compiled"])
+
+        @v16.jit(warmup=1)
+        def local_join_isolates_loop_counter(n: int, flag: bool, box):
+            box.hits += 1
+            dyn = 0
+            if flag:
+                dyn = (n << 70) + 5
+            tag = 7
+            if not flag:
+                tag = "alt"
+            acc = 0
+            for i in range(n):
+                acc = (acc & 0x7FFFFF) + (i & 0x7FFFFF)
+            return acc, dyn, tag
+
+        for fl in (True, False):
+            bj_l, bp_l = HitsBox(), HitsBox()
+            got_l = local_join_isolates_loop_counter(64, fl, bj_l)
+            with v16.disabled():
+                exp_l = local_join_isolates_loop_counter(64, fl, bp_l)
+            self.assertEqual(got_l, exp_l)
+            self.assertEqual(bj_l.hits, 1)
+        self.assertTrue(v16.inspect(local_join_isolates_loop_counter)["compiled"])
+        snap_l = v16.debug.snapshot(local_join_isolates_loop_counter, [64, True, HitsBox()])
+        self.assertTrue(snap_l["ok"])
+        self.assertLessEqual(sum("BoxInt64" in s for s in snap_l["flat_ssa"]), 2)
+
+        @v16.jit(warmup=1)
+        def exact_i64_truediv(a: int, b: int):
+            return a / b
+
+        @v16.jit(warmup=1)
+        def post_se_i64_truediv(a: int, b: int, box):
+            box.hits += 1
+            return a / b
+
+        big_a = 3 * (pow(2, 53) + 2)
+        self.assertEqual(exact_i64_truediv(big_a, 3), 9007199254740994.0)
+        self.assertEqual(exact_i64_truediv(-big_a, 3), -9007199254740994.0)
+        self.assertEqual(exact_i64_truediv(15, 6), 2.5)
+        self.assertTrue(v16.inspect(exact_i64_truediv)["compiled"])
+        td_box = HitsBox()
+        self.assertEqual(post_se_i64_truediv(big_a, 3, td_box), 9007199254740994.0)
+        self.assertEqual(td_box.hits, 1)
+        with self.assertRaises(ZeroDivisionError):
+            post_se_i64_truediv(big_a, 0, td_box)
+        self.assertEqual(td_box.hits, 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

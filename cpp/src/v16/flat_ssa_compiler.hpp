@@ -65,13 +65,17 @@ struct MixedSsaCompiler : MixedSsaState {
         return BVal::make_obj(out, nullptr, rtp);
     }
     template <typename ColdFn>
-    BVal join_maybe_f64(uint16_t fast_f, uint16_t slow_lbl, ColdFn&& cold_fn) {
-        uint16_t out_f = mp.new_vreg(true), out_o = mp.new_vreg(false), done = mp.new_label();
-        mov_f64(out_f, fast_f); mov_imm(out_o, 0); mp.jmp(done, cur_line);
+    BVal join_guarded(ValType vt, uint16_t fast_v, uint16_t slow_lbl, ColdFn&& cold_fn,
+                      PyTypeObject* rtp = nullptr, I64Bound bd = I64Bound::Unknown) {
+        const bool is_f = (vt == ValType::Float64);
+        uint16_t out_v = mp.new_vreg(is_f), out_o = mp.new_vreg(false), done = mp.new_label();
+        emit_u1(is_f ? MachOp::MovF64 : MachOp::MovReg, out_v, fast_v);
+        mov_imm(out_o, 0);
+        mp.jmp(done, cur_line);
         mp.mark(slow_lbl, cur_line);
-        emit_unbox_or_keep_maybe_f64(cold_fn(), out_f, out_o);
+        emit_unbox_or_keep_guarded(vt, cold_fn(), out_v, out_o);
         mp.mark(done, cur_line);
-        return BVal::make_maybe_f64(out_f, out_o);
+        return BVal::make_guarded(vt, out_v, out_o, rtp, bd);
     }
     static constexpr HomeKind scalar_home(ValType vt) noexcept {
         return (vt == ValType::Float64) ? HomeKind::Float64
@@ -84,6 +88,11 @@ struct MixedSsaCompiler : MixedSsaState {
         h.exact_tp = ia.exact_tp;
         h.sample_inst = ia.sample_inst;
         h.elem_vt = ia.elem_vt;
+    }
+    void note_unbox_bail_blocked(int slot) noexcept {
+        emitted_forbidden_bail = true;
+        if (slot >= 0 && slot < 64) retry_pyslot_mask |= (1ULL << slot);
+        else retry_with_boxed_joins = true;
     }
     uint16_t select_i64(uint16_t t, uint16_t f, uint16_t cond) {
         uint16_t d = mp.new_vreg(false);
@@ -136,14 +145,14 @@ struct MixedSsaCompiler : MixedSsaState {
     uint16_t stage_vc_args(std::span<const BVal> args);
     void emit_cold_raise_void(void* fn_ptr, const char* sym, uint16_t err_lbl);
     uint16_t box_val_impl(const BVal& v, bool nursery);
-    uint16_t to_f64(const BVal& v);
+    uint16_t to_f64(const BVal& v, int slot = -1);
     uint16_t to_f64_ic_safe(const BVal& v);
-    uint16_t to_i64(const BVal& v);
+    uint16_t to_i64(const BVal& v, int slot = -1);
     uint16_t to_truthy_i64(const BVal& v);
     BVal load_const_val(PyObject* c);
     Checkpoint save_ckpt() const;
     void restore_ckpt(const Checkpoint& c);
-    void store_to_home(const LocalHome& h, const BVal& v);
+    void store_to_home(const LocalHome& h, const BVal& v, int slot = -1);
     BVal load_from_home(const LocalHome& h);
     bool compile_frame(PyFunctionObject* fn, PyCodeObject* co, std::span<const BVal> init_args,
                        std::span<const LocalHome> root_homes,
@@ -153,12 +162,12 @@ struct MixedSsaCompiler : MixedSsaState {
     uint16_t emit_checked_seq_index(uint16_t seq_v, uint16_t idx_v, uint16_t slow_lbl);
     uint16_t emit_array_f64_ptr(uint16_t arr_v, uint16_t idx_v, uint16_t slow_lbl);
     uint16_t emit_try_unbox_1digit_i64(uint16_t py_v, uint16_t slow_lbl);
-    void emit_unbox_or_keep_maybe_f64(uint16_t sr, uint16_t out_f, uint16_t out_obj);
-    uint16_t emit_guard_maybe_f64_operand(const BVal& v, uint16_t slow_lbl);
-    BVal finish_i64_binop_ovf(int oparg, uint16_t ia, uint16_t ib, uint16_t fast_v, uint16_t ovf);
+    void emit_unbox_or_keep_guarded(ValType vt, uint16_t sr, uint16_t out_v, uint16_t out_obj);
+    uint16_t emit_guard_f64_operand(const BVal& v, uint16_t slow_lbl, bool cmp_exact = false);
+    uint16_t emit_guard_i64_operand(const BVal& v, uint16_t slow_lbl);
     BVal finish_i64_unary_ovf(uint16_t fast_v, uint16_t ovf_lbl, PyObject* (*rt_fn)(PyObject*),
                               const char* sym, const BVal& orig);
-    BVal eval_unary_negative(const BVal& x);
+    BVal eval_unary_num(const BVal& x, bool invert);
     BVal eval_binary_op(int oparg, BVal lhs, BVal rhs, uint8_t raw_op = 0, int depth = 0);
     BVal eval_compare_op(int oparg, BVal lhs, BVal rhs, uint8_t raw_op = 0);
     bool eval_store_subscr(const BVal& cont, const BVal& sub, const BVal& val, uint8_t raw_op,
