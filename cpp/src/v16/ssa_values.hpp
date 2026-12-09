@@ -57,7 +57,8 @@ inline SroaClassSchema inspect_sroa_class(PyTypeObject* tp) noexcept {
 
 enum class BKind : uint8_t {
     Scalar = 0, MaybeF64, PyObj, VirtTuple, VirtStruct, VirtSlice, ListSliceView,
-    MethodTarget, RangeIter, ListIter, GenIter, IterPad, NullMarker
+    MethodTarget, RangeIter, ListIter, GenIter, IterPad, NullMarker,
+    GuardedScalar = MaybeF64
 };
 
 enum class I64Bound : uint8_t { Unknown = 0, Fits29 = 1, Fits30 = 2, Fits31 = 3, Fits61 = 4 };
@@ -122,7 +123,21 @@ struct BVal {
         BVal b; b.kind = BKind::Scalar; b.vt = ValType::Float64; b.vreg = v; b.has_cf = hc; b.cf = c; return b;
     }
     static BVal make_maybe_f64(uint16_t fv, uint16_t obj_v) {
-        return {.kind = BKind::MaybeF64, .vt = ValType::Float64, .vreg = fv, .aux_v1 = obj_v};
+        return {.kind = BKind::GuardedScalar, .vt = ValType::Float64, .vreg = fv, .aux_v1 = obj_v};
+    }
+    static BVal make_guarded_i64(uint16_t iv, uint16_t ov, I64Bound bd = I64Bound::Unknown) {
+        return {.kind = BKind::GuardedScalar, .vt = ValType::Int64, .vreg = iv, .i64_bound = bd,
+                .aux_v1 = ov};
+    }
+    bool is_guarded_f64() const noexcept {
+        return kind == BKind::GuardedScalar && vt == ValType::Float64;
+    }
+    bool is_guarded_i64() const noexcept {
+        return kind == BKind::GuardedScalar && vt == ValType::Int64;
+    }
+    bool is_i64_like() const noexcept {
+        return is_guarded_i64() ||
+               (kind == BKind::Scalar && (vt == ValType::Int64 || vt == ValType::Bool));
     }
     static BVal make_bool(uint16_t v, bool hc = false, int64_t c = 0) {
         BVal b; b.kind = BKind::Scalar; b.vt = ValType::Bool; b.vreg = v; b.has_ci = hc; b.ci = c;

@@ -143,6 +143,14 @@ void publish_managed_dict(PyObject* self, PyDictObject* dict) noexcept;
 /** Dynamic 3.15t SWAR alloc guard: verify `INLINE_VALUES` flag and `_PyInlineValuesSize >= 16 + 8*N`. */
 [[nodiscard]] bool can_init_swar_inline_315t(PyTypeObject* tp, uint8_t num_slots) noexcept;
 
+struct CoreArrayDescr {
+    const void* descr = nullptr;
+    int64_t min_i64 = 0, max_i64 = 0;
+    uint8_t shift = 0, tc_idx = 0xFF;
+    bool is_float = false, is_signed = false, is_u64 = false;
+};
+[[nodiscard]] CoreArrayDescr lookup_array_descr(const void* ob_descr) noexcept;
+
 /** Verify `tp` retains CPython's default `__dict__`/`__getstate__`/`__reduce*` descriptors. */
 [[nodiscard]] bool has_default_swar_descriptors(PyTypeObject* tp) noexcept;
 

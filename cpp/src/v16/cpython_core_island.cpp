@@ -6,10 +6,13 @@
 
 #include "cpython_core_island.hpp"
 
+#include <array>
 #include <atomic>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <utility>
 
 #include <Python.h>
@@ -35,6 +38,7 @@ static_assert(alignof(PyCodeAddressRange) <= alignof(CoreLineCursor),
               "CoreLineCursor alignment insufficient for PyCodeAddressRange");
 static_assert(abi::SWAR_MAX_SLOTS == SHARED_KEYS_MAX_SIZE,
               "SWAR_MAX_SLOTS must strictly match CPython SHARED_KEYS_MAX_SIZE (30)");
+static_assert(PyLong_SHIFT == 30, "CPython 3.15 64-bit PyLong_SHIFT must be 30");
 #if defined(Py_GIL_DISABLED)
 static_assert(sizeof(PyMutex) == 1u, "CPython 3.15t PyMutex must be 1 byte");
 static_assert(offsetof(PyMutex, _bits) == 0u, "CPython 3.15t PyMutex::_bits must be at +0");
@@ -81,31 +85,20 @@ inline void assign_inline_slot(
 } // namespace
 
 const CoreCodeUnit* code_units(PyCodeObject* co, Py_ssize_t& out_len) noexcept {
-    if (!co) {
-        out_len = 0;
-        return nullptr;
-    }
-    out_len = Py_SIZE(co);
-    return reinterpret_cast<const CoreCodeUnit*>(_PyCode_CODE(co));
+    out_len = co ? Py_SIZE(co) : 0;
+    return co ? reinterpret_cast<const CoreCodeUnit*>(_PyCode_CODE(co)) : nullptr;
 }
-
 const uint8_t* opcode_deopt_table() noexcept { return _PyOpcode_Deopt; }
-
 const uint8_t* opcode_caches_table() noexcept { return _PyOpcode_Caches; }
 
 void line_cursor_init(PyCodeObject* co, CoreLineCursor& cur) noexcept {
-    cur.valid = 0u;
-    cur.ar_start = 0;
-    cur.ar_end = 0;
-    cur.ar_line = 0;
+    cur.valid = 0u; cur.ar_start = cur.ar_end = cur.ar_line = 0;
     if (!co) return;
     auto* lr = reinterpret_cast<PyCodeAddressRange*>(cur.opaque);
     std::memset(lr, 0, sizeof(PyCodeAddressRange));
     _PyCode_InitAddressRange(co, lr);
     if (_PyLineTable_NextAddressRange(lr) != 0) {
-        cur.valid = 1u;
-        cur.ar_start = lr->ar_start;
-        cur.ar_end = lr->ar_end;
+        cur.valid = 1u; cur.ar_start = lr->ar_start; cur.ar_end = lr->ar_end;
         cur.ar_line = lr->ar_line;
     }
 }
@@ -115,15 +108,11 @@ uint32_t line_cursor_advance(
     auto* lr = reinterpret_cast<PyCodeAddressRange*>(cur.opaque);
     while (cur.valid != 0u && cur.ar_end <= byte_off) {
         if (_PyLineTable_NextAddressRange(lr) != 0) {
-            cur.ar_start = lr->ar_start;
-            cur.ar_end = lr->ar_end;
-            cur.ar_line = lr->ar_line;
-        } else {
-            cur.valid = 0u;
-        }
+            cur.ar_start = lr->ar_start; cur.ar_end = lr->ar_end; cur.ar_line = lr->ar_line;
+        } else cur.valid = 0u;
     }
-    const int32_t rln =
-        (cur.valid != 0u && cur.ar_start <= byte_off && cur.ar_line > 0) ? cur.ar_line : fallback_line;
+    const int32_t rln = (cur.valid != 0u && cur.ar_start <= byte_off && cur.ar_line > 0)
+        ? cur.ar_line : fallback_line;
     return static_cast<uint32_t>(rln > 0 ? rln : 0);
 }
 
@@ -200,45 +189,20 @@ int extract_inline_keys(PyTypeObject* tp, PyObject** out_names, int max_names) n
 bool init_inline_values(
     PyObject* obj, PyTypeObject* tp, PyObject* const* names, PyObject* const* fields, int64_t k) noexcept {
 #if !defined(Py_GIL_DISABLED)
-    if (!obj || !tp || !names || !fields || k < 0) return false;
-    if (!((tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) &&
-          (tp->tp_flags & Py_TPFLAGS_HEAPTYPE) &&
-          tp->tp_setattro == PyObject_GenericSetAttr &&
-          _PyObject_GetManagedDict(obj) == nullptr)) {
+    if (!names || !fields || k < 0 || !tp || tp->tp_setattro != PyObject_GenericSetAttr)
         return false;
-    }
-    PyDictValues* dv = _PyObject_InlineValues(obj);
-    PyDictKeysObject* dk = reinterpret_cast<PyHeapTypeObject*>(tp)->ht_cached_keys;
-    if (!dv || !dv->valid || !dk || !DK_IS_UNICODE(dk) ||
-        k > static_cast<int64_t>(dv->capacity) || k > static_cast<int64_t>(dk->dk_nentries)) {
+    PyDictKeysObject* dk = unicode_inline_keys(tp);
+    PyDictValues* dv = dk ? valid_unmaterialized_dv(obj, tp) : nullptr;
+    if (!dv || k > static_cast<int64_t>(dv->capacity) || k > static_cast<int64_t>(dk->dk_nentries))
         return false;
-    }
     PyDictUnicodeEntry* entries = DK_UNICODE_ENTRIES(dk);
-    for (int64_t i = 0; i < k; ++i) {
-        PyObject* ek = entries[i].me_key;
-        PyObject* nk = names[i];
-        if (!ek || !nk ||
-            (ek != nk && (!PyUnicode_CheckExact(ek) || !PyUnicode_CheckExact(nk) || PyUnicode_Compare(ek, nk) != 0))) {
-            return false;
-        }
-    }
-    for (int64_t i = 0; i < k; ++i) {
-        PyObject* v = Py_NewRef(fields[i]);
-        PyObject* old = dv->values[i];
-        dv->values[i] = v;
-        if (old) {
-            Py_DECREF(old);
-        } else {
-            _PyDictValues_AddToInsertionOrder(dv, static_cast<Py_ssize_t>(i));
-        }
-    }
+    for (int64_t i = 0; i < k; ++i)
+        if (!unicode_key_matches(entries[i].me_key, names[i])) return false;
+    for (int64_t i = 0; i < k; ++i)
+        assign_inline_slot(dv, &dv->values[i], static_cast<Py_ssize_t>(i), Py_NewRef(fields[i]));
     return true;
 #else
-    (void)obj;
-    (void)tp;
-    (void)names;
-    (void)fields;
-    (void)k;
+    (void)obj; (void)tp; (void)names; (void)fields; (void)k;
     return false;
 #endif
 }
@@ -246,9 +210,8 @@ bool init_inline_values(
 CoreInlineShadowGuard inspect_inline_shadow_guard(
     [[maybe_unused]] PyTypeObject* tp, [[maybe_unused]] PyObject* name) noexcept {
 #if !defined(Py_GIL_DISABLED)
-    if (!tp || !name || !PyUnicode_Check(name) || !(tp->tp_flags & Py_TPFLAGS_MANAGED_DICT)) {
+    if (!tp || !name || !PyUnicode_Check(name) || !(tp->tp_flags & Py_TPFLAGS_MANAGED_DICT))
         return {};
-    }
     PyDictKeysObject* dk = unicode_inline_keys(tp);
     if (!dk || dk->dk_nentries < 0 || dk->dk_nentries > 255) return {};
     return {true, static_cast<const void*>(dk), find_inline_key(dk, name, dk->dk_nentries),
@@ -266,21 +229,16 @@ bool instance_has_no_shadowing_attr(PyObject* self, PyTypeObject* tp, PyObject* 
         PyDictObject* dict = nullptr;
         bool inline_ok = true;
         Py_BEGIN_CRITICAL_SECTION(self);
-        dict = _PyObject_GetManagedDict(self);
-        if (dict) {
+        if ((dict = _PyObject_GetManagedDict(self))) {
             Py_INCREF(dict);
         } else if (tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) {
             PyDictValues* dv = _PyObject_InlineValues(self);
-            if (!dv || !dv->valid) {
-                inline_ok = false;
-            } else if (dv->size != 0) {
+            if (!dv || !dv->valid) inline_ok = false;
+            else if (dv->size != 0) {
                 PyDictKeysObject* dk = unicode_inline_keys(tp);
-                if (!dk || dk->dk_nentries > dv->capacity) {
-                    inline_ok = false;
-                } else if (const int32_t i = find_inline_key(dk, name, dk->dk_nentries);
-                           i >= 0 && dv->values[i] != nullptr) {
-                    inline_ok = false;
-                }
+                if (!dk || dk->dk_nentries > dv->capacity) inline_ok = false;
+                else if (int32_t i = find_inline_key(dk, name, dk->dk_nentries);
+                         i >= 0 && dv->values[i] != nullptr) inline_ok = false;
             }
         }
         Py_END_CRITICAL_SECTION();
@@ -352,10 +310,58 @@ bool has_managed_weakrefs(PyObject* self) noexcept {
 }
 
 bool can_init_swar_inline_315t(PyTypeObject* tp, uint8_t num_slots) noexcept {
-    if (num_slots < 1u || num_slots > abi::SWAR_MAX_SLOTS || !unicode_inline_keys(tp)) {
-        return false;
+    return num_slots >= 1u && num_slots <= abi::SWAR_MAX_SLOTS && unicode_inline_keys(tp) &&
+           _PyInlineValuesSize(tp) >= 16u + static_cast<size_t>(num_slots) * sizeof(uint64_t);
+}
+
+CoreArrayDescr lookup_array_descr(const void* ob_descr) noexcept {
+    if (!ob_descr) return {};
+    using ArrTbl = std::array<CoreArrayDescr, 12>;
+    static std::atomic<const ArrTbl*> s_tbl{nullptr};
+    const ArrTbl* tbl = s_tbl.load(std::memory_order_acquire);
+    if (!tbl) {
+        static constexpr bool L64 = (sizeof(long) == 8);
+        ArrTbl tmp{{
+            {nullptr, INT8_MIN, INT8_MAX, 0, 0, false, true, false}, {nullptr, 0, UINT8_MAX, 0, 1},
+            {nullptr, INT16_MIN, INT16_MAX, 1, 2, false, true}, {nullptr, 0, UINT16_MAX, 1, 3},
+            {nullptr, INT32_MIN, INT32_MAX, 2, 4, false, true}, {nullptr, 0, UINT32_MAX, 2, 5},
+            {nullptr, LONG_MIN, LONG_MAX, L64 ? 3 : 2, 6, false, true, false},
+            {nullptr, 0, L64 ? INT64_MAX : int64_t(ULONG_MAX), L64 ? 3 : 2, 7, false, false, L64},
+            {nullptr, INT64_MIN, INT64_MAX, 3, 8, false, true},
+            {nullptr, 0, INT64_MAX, 3, 9, false, false, true},
+            {nullptr, 0, 0, 2, 10, true, true}, {nullptr, 0, 0, 3, 11, true, true}}};
+        static constexpr char TCS[13] = "bBhHiIlLqQfd";
+        PyObject* mod = PyImport_ImportModule("array");
+        PyObject* atp = mod ? PyObject_GetAttrString(mod, "array") : nullptr;
+        PyObject* zl = atp ? PyList_New(1) : nullptr;
+        if (zl) PyList_SET_ITEM(zl, 0, PyLong_FromLong(0));
+        bool ok = (zl && PyList_GET_ITEM(zl, 0) != nullptr);
+        for (size_t i = 0; i < 12 && ok; ++i) {
+            const char ts[2] = {TCS[i], '\0'};
+            PyObject* inst = PyObject_CallFunction(atp, "sO", ts, zl);
+            Py_buffer view{};
+            if (inst && PyObject_GetBuffer(inst, &view, PyBUF_SIMPLE) == 0) {
+                const char* p = reinterpret_cast<const char*>(inst);
+                if (*reinterpret_cast<void* const*>(p + abi::PYARRAY_ITEM_OFF) == view.buf &&
+                    view.itemsize == (Py_ssize_t(1) << tmp[i].shift)) {
+                    tmp[i].descr =
+                        *reinterpret_cast<const void* const*>(p + abi::PYARRAY_DESCR_OFF);
+                }
+                PyBuffer_Release(&view);
+            }
+            Py_XDECREF(inst);
+            ok = (tmp[i].descr != nullptr);
+        }
+        Py_XDECREF(zl); Py_XDECREF(atp); Py_XDECREF(mod); PyErr_Clear();
+        if (ok) if (auto* h = new (std::nothrow) ArrTbl(tmp)) {
+            const ArrTbl* exp = nullptr;
+            if (s_tbl.compare_exchange_strong(exp, h, std::memory_order_release,
+                                              std::memory_order_acquire)) tbl = h;
+            else { delete h; tbl = exp; }
+        }
     }
-    return _PyInlineValuesSize(tp) >= 16u + static_cast<size_t>(num_slots) * sizeof(uint64_t);
+    if (tbl) for (const auto& d : *tbl) if (d.descr == ob_descr) return d;
+    return {};
 }
 
 bool has_default_swar_descriptors(PyTypeObject* tp) noexcept {
