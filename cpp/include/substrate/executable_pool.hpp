@@ -61,9 +61,6 @@ public:
         entry_count_ = static_cast<uint8_t>(entries.size());
     }
 
-    ExecutableCode(const ExecutableCode&) = delete;
-    ExecutableCode& operator=(const ExecutableCode&) = delete;
-
     ExecutableCode(ExecutableCode&& other) noexcept { *this = std::move(other); }
 
     ExecutableCode& operator=(ExecutableCode&& other) noexcept {
