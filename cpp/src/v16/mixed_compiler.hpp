@@ -37,45 +37,76 @@ struct LocalHome {
     ValType elem_vt = ValType::Unknown;
 };
 
+inline constexpr int MAX_JIT_LOCALS = 256;
+
+struct LocalMask {
+    std::array<uint64_t, 4> w{};
+
+    void set(int s) noexcept {
+        if (s >= 0 && s < MAX_JIT_LOCALS) w[size_t(s) >> 6] |= (1ULL << (s & 63));
+    }
+    [[nodiscard]] bool test(int s) const noexcept {
+        return s >= 0 && s < MAX_JIT_LOCALS && ((w[size_t(s) >> 6] >> (s & 63)) & 1ULL) != 0;
+    }
+    void or_with(const LocalMask& o) noexcept {
+        for (size_t i = 0; i < 4; ++i) w[i] |= o.w[i];
+    }
+    [[nodiscard]] static LocalMask step_in(
+        const LocalMask& u, const LocalMask& out, const LocalMask& d) noexcept {
+        return {{u.w[0] | (out.w[0] & ~d.w[0]), u.w[1] | (out.w[1] & ~d.w[1]),
+                 u.w[2] | (out.w[2] & ~d.w[2]), u.w[3] | (out.w[3] & ~d.w[3])}};
+    }
+    bool operator==(const LocalMask&) const noexcept = default;
+};
+
 inline constexpr uint8_t kPcFlagJoin = 1u << 0;
 inline constexpr uint8_t kPcFlagLoopHeader = 1u << 1;
 
 struct BytecodeCfg {
     uint64_t all_defs = 0;
+    LocalMask all_defs_mask{};
     bool has_loop = false;
-    ArenaVec<uint64_t> live_in;
+    ArenaVec<LocalMask> live_in;
     ArenaVec<uint8_t> pc_flags;
 
     explicit BytecodeCfg(CompileArena& arena) noexcept : live_in(arena), pc_flags(arena) {}
+
+    void set_all_defs(const LocalMask& m) noexcept { all_defs_mask = m; all_defs = m.w[0]; }
 
     [[nodiscard]] bool is_join(Py_ssize_t pc) const noexcept {
         return pc >= 0 && size_t(pc) < pc_flags.size() && (pc_flags[size_t(pc)] & kPcFlagJoin) != 0;
     }
     [[nodiscard]] bool is_loop_header(Py_ssize_t pc) const noexcept {
-        return pc >= 0 && size_t(pc) < pc_flags.size() && (pc_flags[size_t(pc)] & kPcFlagLoopHeader) != 0;
+        return pc >= 0 && size_t(pc) < pc_flags.size() &&
+               (pc_flags[size_t(pc)] & kPcFlagLoopHeader) != 0;
     }
     [[nodiscard]] uint64_t live_at(Py_ssize_t pc) const noexcept {
-        return (pc >= 0 && size_t(pc) < live_in.size()) ? live_in[size_t(pc)] : 0ULL;
+        return (pc >= 0 && size_t(pc) < live_in.size()) ? live_in[size_t(pc)].w[0] : 0ULL;
+    }
+    [[nodiscard]] bool is_live(Py_ssize_t pc, int slot) const noexcept {
+        return pc >= 0 && size_t(pc) < live_in.size() && live_in[size_t(pc)].test(slot);
+    }
+    [[nodiscard]] bool is_def(int slot) const noexcept {
+        return (slot >= 0 && slot < 64) ? (((all_defs >> slot) & 1ULL) != 0)
+                                        : all_defs_mask.test(slot);
     }
 };
 
 inline BytecodeCfg analyze_bytecode_cfg(CompileArena& arena, PyCodeObject* co) noexcept {
     BytecodeCfg cfg(arena);
     const Py_ssize_t len = Py_SIZE(co);
-    if (len <= 0) return cfg;
-    if (!cfg.live_in.resize_zeroed(size_t(len)) || !cfg.pc_flags.resize_zeroed(size_t(len))) return cfg;
-
     struct Node {
         Py_ssize_t pc = 0;
-        uint64_t use_m = 0, def_m = 0;
+        LocalMask use_m{}, def_m{};
         std::array<Py_ssize_t, 2> succ{-1, -1};
     };
     ArenaVec<Node> nodes(arena);
     ArenaVec<int32_t> pc2idx(arena);
     ArenaVec<uint16_t> pred_cnt(arena);
-    if (!nodes.reserve(size_t(len)) || !pc2idx.resize(size_t(len), int32_t(-1)) || !pred_cnt.resize_zeroed(size_t(len))) {
+    if (len <= 0 || !cfg.live_in.resize_zeroed(size_t(len)) ||
+        !cfg.pc_flags.resize_zeroed(size_t(len)) || !nodes.reserve(size_t(len)) ||
+        !pc2idx.resize(size_t(len), int32_t(-1)) || !pred_cnt.resize_zeroed(size_t(len)))
         return cfg;
-    }
     auto mark_flag = [&](Py_ssize_t pc, uint8_t fl) noexcept {
         if (pc >= 0 && pc < len) cfg.pc_flags[size_t(pc)] |= fl;
     };
@@ -84,78 +115,56 @@ inline BytecodeCfg analyze_bytecode_cfg(CompileArena& arena, PyCodeObject* co) n
         const uint8_t b = ins.base_op;
         const int a = ins.arg;
         const Py_ssize_t pc = ins.pc, npc = ins.npc;
-        Node nd; nd.pc = pc;
-        auto bit = [](int s) -> uint64_t { return (s >= 0 && s < 64) ? (1ULL << s) : 0ULL; };
-
-        switch (b) {
-            case LOAD_FAST: case LOAD_FAST_BORROW: case LOAD_FAST_CHECK:
-                nd.use_m |= bit(a); break;
-            case LOAD_FAST_AND_CLEAR:
-                nd.use_m |= bit(a); nd.def_m |= bit(a); break;
-            case LOAD_FAST_LOAD_FAST: case LOAD_FAST_BORROW_LOAD_FAST_BORROW:
-                nd.use_m |= bit((a >> 4) & 0xF) | bit(a & 0xF); break;
-            case STORE_FAST:
-                nd.def_m |= bit(a); break;
-            case STORE_FAST_STORE_FAST:
-                nd.def_m |= bit((a >> 4) & 0xF) | bit(a & 0xF); break;
-            case STORE_FAST_LOAD_FAST: {
-                int st = (a >> 4) & 0xF, ld = a & 0xF;
-                nd.def_m |= bit(st);
-                if (ld != st) nd.use_m |= bit(ld);
-                break;
-            }
-            default: break;
+        Node nd{pc};
+        if (b == LOAD_FAST || b == LOAD_FAST_BORROW || b == LOAD_FAST_CHECK ||
+            b == LOAD_FAST_AND_CLEAR) {
+            nd.use_m.set(a);
+            if (b == LOAD_FAST_AND_CLEAR) nd.def_m.set(a);
+        } else if (b == LOAD_FAST_LOAD_FAST || b == LOAD_FAST_BORROW_LOAD_FAST_BORROW) {
+            nd.use_m.set((a >> 4) & 0xF); nd.use_m.set(a & 0xF);
+        } else if (b == STORE_FAST || b == DELETE_FAST) nd.def_m.set(a);
+        else if (b == STORE_FAST_STORE_FAST) {
+            nd.def_m.set((a >> 4) & 0xF); nd.def_m.set(a & 0xF);
+        } else if (b == STORE_FAST_LOAD_FAST) {
+            nd.def_m.set((a >> 4) & 0xF);
+            if ((a & 0xF) != ((a >> 4) & 0xF)) nd.use_m.set(a & 0xF);
         }
 
-        if (b == RETURN_VALUE || b == RAISE_VARARGS || b == RERAISE) {
-            // no successors
-        } else if (b == JUMP_FORWARD) {
-            nd.succ[0] = npc + a;
-            mark_flag(npc + a, kPcFlagJoin);
-        } else if (b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT) {
+        if (b == JUMP_FORWARD) { nd.succ[0] = npc + a; mark_flag(npc + a, kPcFlagJoin); }
+        else if (b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT) {
             nd.succ[0] = npc - a;
             mark_flag(npc - a, kPcFlagJoin | kPcFlagLoopHeader);
             cfg.has_loop = true;
         } else if (b == POP_JUMP_IF_FALSE || b == POP_JUMP_IF_TRUE ||
                    b == POP_JUMP_IF_NONE || b == POP_JUMP_IF_NOT_NONE || b == FOR_ITER) {
-            nd.succ[0] = npc;
-            nd.succ[1] = npc + a;
-            mark_flag(npc + a, kPcFlagJoin);
-        } else if (npc < len) {
+            nd.succ = {npc, npc + a}; mark_flag(npc + a, kPcFlagJoin);
+        } else if (b != RETURN_VALUE && b != RAISE_VARARGS && b != RERAISE && npc < len) {
             nd.succ[0] = npc;
         }
-        for (Py_ssize_t s : nd.succ) {
+        for (Py_ssize_t s : nd.succ)
             if (s >= 0 && s < len && pred_cnt[size_t(s)] < 0xFFFFu) ++pred_cnt[size_t(s)];
-        }
-        cfg.all_defs |= nd.def_m;
+        cfg.all_defs_mask.or_with(nd.def_m);
         if (pc >= 0 && pc < len) pc2idx[size_t(pc)] = int32_t(nodes.size());
         return nodes.push_back(nd);
     });
-    if (arena.oom()) return cfg;
-
-    for (Py_ssize_t pc = 0; pc < len; ++pc) {
+    cfg.all_defs = cfg.all_defs_mask.w[0];
+    ArenaVec<LocalMask> lin(arena);
+    if (arena.oom() || !lin.resize_zeroed(nodes.size())) return cfg;
+    for (Py_ssize_t pc = 0; pc < len; ++pc)
         if (pred_cnt[size_t(pc)] > 1) cfg.pc_flags[size_t(pc)] |= kPcFlagJoin;
-    }
-
-    ArenaVec<uint64_t> lin(arena);
-    if (!lin.resize_zeroed(nodes.size())) return cfg;
     for (bool chg = true; chg;) {
         chg = false;
         for (size_t i = nodes.size(); i-- > 0;) {
-            uint64_t out = 0;
-            for (Py_ssize_t s : nodes[i].succ) {
-                if (s >= 0 && s < len) {
-                    const int32_t si = pc2idx[size_t(s)];
-                    if (si >= 0) out |= lin[size_t(si)];
-                }
-            }
-            const uint64_t nin = nodes[i].use_m | (out & ~nodes[i].def_m);
-            if (nin != lin[i]) { lin[i] = nin; chg = true; }
+            LocalMask out{};
+            for (Py_ssize_t s : nodes[i].succ)
+                if (s >= 0 && s < len && pc2idx[size_t(s)] >= 0)
+                    out.or_with(lin[size_t(pc2idx[size_t(s)])]);
+            const LocalMask nin = LocalMask::step_in(nodes[i].use_m, out, nodes[i].def_m);
+            if (nin != lin[i]) lin[i] = nin, chg = true;
         }
     }
-    for (size_t i = 0; i < nodes.size(); ++i) {
+    for (size_t i = 0; i < nodes.size(); ++i)
         if (nodes[i].pc >= 0 && nodes[i].pc < len) cfg.live_in[size_t(nodes[i].pc)] = lin[i];
-    }
     return cfg;
 }
 
@@ -164,11 +173,13 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
     PyFunctionObject* fn, PyCodeObject* co,
     std::span<const LocalHome> param_homes,
     const ArenaHashMap<std::string_view, ValType>* attr_scalar_map = nullptr,
-    const ArenaHashMap<std::string_view, BVal>* hoisted_self = nullptr) noexcept {
+    const ArenaHashMap<std::string_view, BVal>* hoisted_self = nullptr,
+    int root_self_slot = 0) noexcept {
     const int nloc = co->co_nlocalsplus;
     ArenaVec<LocalHome> out_h(arena);
     ArenaVec<uint8_t> force_ps(arena);
-    if (nloc <= 0 || !out_h.resize(size_t(nloc), LocalHome{}) || !force_ps.resize_zeroed(size_t(nloc))) return out_h;
+    if (nloc <= 0 || !out_h.resize(size_t(nloc), LocalHome{}) ||
+        !force_ps.resize_zeroed(size_t(nloc))) return out_h;
     for (size_t i = 0; i < param_homes.size() && i < size_t(nloc); ++i) out_h[i] = param_homes[i];
 
     bool frame_can_drop_heap_refs = false;
@@ -177,11 +188,15 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
     rt::for_each_bytecode<false>(co, [&](const rt::DecodedBc& ins) {
         const uint8_t b = ins.base_op;
         const int a = ins.arg;
-        if ((b == LOAD_FAST_CHECK || b == LOAD_FAST_AND_CLEAR) && a >= 0 && a < nloc)
+        if ((b == LOAD_FAST_CHECK || b == LOAD_FAST_AND_CLEAR || b == DELETE_FAST) &&
+            a >= 0 && a < nloc) {
             force_ps[size_t(a)] = 1;
-        if (b == CALL || b == CALL_KW || b == STORE_ATTR || b == STORE_SUBSCR ||
-            b == STORE_SLICE || b == STORE_GLOBAL || b == LIST_APPEND || b == SET_ADD || b == MAP_ADD)
+        }
+        if (b == CALL || b == CALL_KW || b == STORE_ATTR || b == DELETE_ATTR ||
+            b == STORE_SUBSCR || b == DELETE_SUBSCR || b == STORE_SLICE || b == STORE_GLOBAL ||
+            b == LIST_APPEND || b == SET_ADD || b == MAP_ADD || b == MAKE_FUNCTION) {
             frame_can_drop_heap_refs = true;
+        }
         return dec.push_back(ins);
     });
     if (arena.oom()) return out_h;
@@ -199,67 +214,48 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
         PyObject* sample_inst = nullptr;
     };
 
-    auto home_to_tag = [](const LocalHome& h, int slot, bool opt_pass0) -> Tag {
-        if (h.kind == HomeKind::Int64) return {TagKind::Int};
-        if (h.kind == HomeKind::Float64) return {TagKind::Flt};
-        if (h.kind == HomeKind::Bool) return {TagKind::Bool};
-        if (h.elem_vt == ValType::Float64) {
-            return {TagKind::FltListSeq, ValType::Float64, h.exact_tp};
-        }
-        if (h.elem_vt == ValType::Int64) return {TagKind::IntListSeq, ValType::Int64, h.exact_tp};
-        if (h.exact_tp == &PyRange_Type) return {TagKind::RangeSeq, ValType::Int64, &PyRange_Type};
-        if (h.kind == HomeKind::None) return opt_pass0 ? Tag{TagKind::Int} : Tag{TagKind::Obj};
-        Tag t{slot == 0 ? TagKind::SelfRef : TagKind::Obj};
-        t.exact_tp = h.exact_tp;
-        t.sample_inst = h.sample_inst;
-        t.evt = h.elem_vt;
-        return t;
+    auto home_to_tag = [&](const LocalHome& h, int slot, bool opt_pass0) -> Tag {
+        return h.kind == HomeKind::Int64   ? Tag{TagKind::Int}
+             : h.kind == HomeKind::Float64 ? Tag{TagKind::Flt}
+             : h.kind == HomeKind::Bool    ? Tag{TagKind::Bool}
+             : h.elem_vt == ValType::Float64
+                 ? Tag{TagKind::FltListSeq, ValType::Float64, h.exact_tp}
+             : h.elem_vt == ValType::Int64
+                 ? Tag{TagKind::IntListSeq, ValType::Int64, h.exact_tp}
+             : h.exact_tp == &PyRange_Type
+                 ? Tag{TagKind::RangeSeq, ValType::Int64, &PyRange_Type}
+             : h.kind == HomeKind::None ? Tag{opt_pass0 ? TagKind::Int : TagKind::Obj}
+             : Tag{slot == root_self_slot ? TagKind::SelfRef : TagKind::Obj,
+                   h.elem_vt, h.exact_tp, h.sample_inst};
     };
 
     auto join_home = [](const LocalHome& cur, const Tag& t) -> LocalHome {
-        LocalHome nh{};
-        if (t.k == TagKind::Int) nh.kind = HomeKind::Int64;
-        else if (t.k == TagKind::Flt) nh.kind = HomeKind::Float64;
-        else if (t.k == TagKind::Bool) nh.kind = HomeKind::Bool;
-        else if (t.k == TagKind::IntListSeq) {
-            nh.kind = HomeKind::PySlot;
-            nh.exact_tp = &PyList_Type;
-            nh.elem_vt = ValType::Int64;
-        } else if (t.k == TagKind::FltListSeq) {
-            nh.kind = HomeKind::PySlot;
-            nh.exact_tp = &PyList_Type;
-            nh.elem_vt = ValType::Float64;
-        } else if (t.k == TagKind::RangeSeq) {
-            nh.kind = HomeKind::PySlot;
-            nh.exact_tp = &PyRange_Type;
-            nh.elem_vt = ValType::Int64;
-        } else {
-            nh.kind = HomeKind::PySlot;
-            nh.exact_tp = t.exact_tp;
-            nh.sample_inst = t.sample_inst;
-            nh.elem_vt = t.evt;
-        }
-
+        LocalHome nh =
+            t.k == TagKind::Int ? LocalHome{.kind = HomeKind::Int64}
+          : t.k == TagKind::Flt ? LocalHome{.kind = HomeKind::Float64}
+          : t.k == TagKind::Bool ? LocalHome{.kind = HomeKind::Bool}
+          : t.k == TagKind::IntListSeq
+              ? LocalHome{.kind = HomeKind::PySlot, .exact_tp = &PyList_Type,
+                          .elem_vt = ValType::Int64}
+          : t.k == TagKind::FltListSeq
+              ? LocalHome{.kind = HomeKind::PySlot, .exact_tp = &PyList_Type,
+                          .elem_vt = ValType::Float64}
+          : t.k == TagKind::RangeSeq
+              ? LocalHome{.kind = HomeKind::PySlot, .exact_tp = &PyRange_Type,
+                          .elem_vt = ValType::Int64}
+              : LocalHome{.kind = HomeKind::PySlot, .exact_tp = t.exact_tp,
+                          .sample_inst = t.sample_inst, .elem_vt = t.evt};
         HomeKind ck = (cur.kind == HomeKind::BorrowedObj) ? HomeKind::PySlot : cur.kind;
         if (ck == HomeKind::None) return nh;
-        if (nh.kind == ck) {
-            if (ck == HomeKind::PySlot) {
-                LocalHome ps = cur;
-                ps.kind = HomeKind::PySlot;
-                if (ps.elem_vt != nh.elem_vt) ps.elem_vt = ValType::Unknown;
-                if (ps.exact_tp != nh.exact_tp) {
-                    ps.exact_tp = nullptr;
-                    ps.sample_inst = nullptr;
-                } else if (ps.sample_inst != nh.sample_inst) {
-                    ps.sample_inst = nullptr;
-                }
-                ps.proven_list_f64 = ps.proven_list_f64 && nh.proven_list_f64;
-                return ps;
-            }
-            return cur;
-        }
-        // Never silently coerce `Int64` <-> `Float64` across joins: preserve exact Python `int` vs `float` type!
-        LocalHome ps{}; ps.kind = HomeKind::PySlot; return ps;
+        if (nh.kind != ck) return LocalHome{.kind = HomeKind::PySlot};
+        if (ck != HomeKind::PySlot) return cur;
+        LocalHome ps = cur;
+        ps.kind = HomeKind::PySlot;
+        if (ps.elem_vt != nh.elem_vt) ps.elem_vt = ValType::Unknown;
+        if (ps.exact_tp != nh.exact_tp) ps.exact_tp = nullptr, ps.sample_inst = nullptr;
+        else if (ps.sample_inst != nh.sample_inst) ps.sample_inst = nullptr;
+        ps.proven_list_f64 = ps.proven_list_f64 && nh.proven_list_f64;
+        return ps;
     };
 
     ArenaVec<Tag> st(arena);
@@ -290,85 +286,88 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
             const uint8_t b = ins.base_op;
             const int a = ins.arg;
             switch (b) {
-                case RESUME: case NOP: case NOT_TAKEN: case COPY_FREE_VARS:
+                case RESUME: case NOP: case NOT_TAKEN: case COPY_FREE_VARS: case DELETE_FAST:
                 case JUMP_FORWARD: case JUMP_BACKWARD: case JUMP_BACKWARD_NO_INTERRUPT:
                     break;
                 case PUSH_NULL: push_t({TagKind::NullPad}); break;
-                case POP_TOP: case END_FOR: (void)pop_t(); break;
-                case POP_ITER: (void)pop_t(); (void)pop_t(); if (!loop_iter_tags.empty()) loop_iter_tags.pop_back(); break;
-                case COPY: push_t((a > 0 && int(st.size()) >= a) ? st[st.size() - size_t(a)] : Tag{TagKind::Obj}); break;
-                case SWAP: if (a >= 2 && int(st.size()) >= a) std::swap(st.back(), st[st.size() - size_t(a)]); break;
+                case POP_TOP: case END_FOR: case STORE_GLOBAL: case DELETE_ATTR:
+                case LIST_APPEND: case SET_ADD:
+                case POP_JUMP_IF_FALSE: case POP_JUMP_IF_TRUE:
+                case POP_JUMP_IF_NONE: case POP_JUMP_IF_NOT_NONE:
+                    (void)pop_t(); break;
+                case POP_ITER:
+                    pop_n(2);
+                    if (!loop_iter_tags.empty()) loop_iter_tags.pop_back();
+                    break;
+                case COPY:
+                    push_t((a > 0 && int(st.size()) >= a)
+                        ? st[st.size() - size_t(a)] : Tag{TagKind::Obj});
+                    break;
+                case SWAP:
+                    if (a >= 2 && int(st.size()) >= a)
+                        std::swap(st.back(), st[st.size() - size_t(a)]);
+                    break;
                 case LOAD_SMALL_INT: push_t({TagKind::Int}); break;
                 case LOAD_COMMON_CONSTANT: {
                     PyObject* cc = rt::get_common_const(a);
-                    if (cc && PyBool_Check(cc)) push_t({TagKind::Bool});
-                    else push_t({TagKind::Obj});
+                    push_t({(cc && PyBool_Check(cc)) ? TagKind::Bool : TagKind::Obj});
                     break;
                 }
                 case LOAD_CONST: {
-                    PyObject* c = (a < PyTuple_GET_SIZE(co->co_consts)) ? PyTuple_GET_ITEM(co->co_consts, a) : nullptr;
-                    if (c && PyBool_Check(c)) push_t({TagKind::Bool});
-                    else if (c && PyFloat_CheckExact(c)) push_t({TagKind::Flt});
-                    else if (c && PyLong_CheckExact(c)) {
-                        int ov = 0; (void)PyLong_AsLongLongAndOverflow(c, &ov);
-                        push_t({ov ? TagKind::Obj : TagKind::Int});
-                    } else push_t({TagKind::Obj});
+                    PyObject* c = (a < PyTuple_GET_SIZE(co->co_consts))
+                        ? PyTuple_GET_ITEM(co->co_consts, a) : nullptr;
+                    int ov = 0;
+                    push_t({!c ? TagKind::Obj
+                               : PyBool_Check(c) ? TagKind::Bool
+                               : PyFloat_CheckExact(c) ? TagKind::Flt
+                               : (PyLong_CheckExact(c) &&
+                                  (PyLong_AsLongLongAndOverflow(c, &ov), !ov))
+                                     ? TagKind::Int : TagKind::Obj});
                     break;
                 }
                 case LOAD_FAST: case LOAD_FAST_BORROW: case LOAD_FAST_CHECK:
-                    push_t(read_t(a)); break;
                 case LOAD_FAST_AND_CLEAR:
                     push_t(read_t(a)); break;
                 case LOAD_FAST_LOAD_FAST: case LOAD_FAST_BORROW_LOAD_FAST_BORROW:
                     push_t(read_t((a >> 4) & 0xF)); push_t(read_t(a & 0xF)); break;
-                case STORE_FAST:
-                    store_t(a, pop_t()); break;
-                case STORE_FAST_STORE_FAST: {
-                    Tag t0 = pop_t(), t1 = pop_t();
-                    store_t((a >> 4) & 0xF, t0);
-                    store_t(a & 0xF, t1);
-                    break;
-                }
-                case STORE_FAST_LOAD_FAST: {
-                    Tag vt = pop_t();
-                    store_t((a >> 4) & 0xF, vt);
-                    push_t(read_t(a & 0xF));
-                    break;
-                }
-                case LOAD_DEREF:
-                    push_t({TagKind::Obj}); break;
+                case STORE_FAST: store_t(a, pop_t()); break;
+                case STORE_FAST_STORE_FAST:
+                    store_t((a >> 4) & 0xF, pop_t()); store_t(a & 0xF, pop_t()); break;
+                case STORE_FAST_LOAD_FAST:
+                    store_t((a >> 4) & 0xF, pop_t()); push_t(read_t(a & 0xF)); break;
+                case LOAD_DEREF: push_t({TagKind::Obj}); break;
                 case LOAD_GLOBAL: {
                     Tag gt{TagKind::Obj};
                     if ((a >> 1) < PyTuple_GET_SIZE(co->co_names)) {
                         PyObject* nm = PyTuple_GET_ITEM(co->co_names, a >> 1);
-                        if (PyUnicode_CompareWithASCIIString(nm, "range") == 0 ||
-                            PyUnicode_CompareWithASCIIString(nm, "xrange") == 0) gt.k = TagKind::RangeFn;
-                        else if (PyUnicode_CompareWithASCIIString(nm, "list") == 0) gt.k = TagKind::ListFn;
-                        else if (PyUnicode_CompareWithASCIIString(nm, "enumerate") == 0) gt.k = TagKind::EnumFn;
-                        else if (PyUnicode_CompareWithASCIIString(nm, "float") == 0) gt.k = TagKind::LibmFn;
-                        else if (PyUnicode_CompareWithASCIIString(nm, "int") == 0) gt.k = TagKind::IntFn;
-                        else if (PyUnicode_CompareWithASCIIString(nm, "bool") == 0) gt.k = TagKind::BoolFn;
-                        else if (PyUnicode_CompareWithASCIIString(nm, "isinstance") == 0) gt.k = TagKind::IsInstFn;
-                        else if (PyUnicode_CompareWithASCIIString(nm, "abs") == 0) gt.k = TagKind::AbsFn;
-                        else if (PyUnicode_CompareWithASCIIString(nm, "min") == 0 ||
-                                 PyUnicode_CompareWithASCIIString(nm, "max") == 0) gt.k = TagKind::MinMaxFn;
-                        else if (PyUnicode_CompareWithASCIIString(nm, "len") == 0 ||
-                                 PyUnicode_CompareWithASCIIString(nm, "ord") == 0) gt.k = TagKind::LenFn;
-                        else if (fn && fn->func_globals && PyDict_CheckExact(fn->func_globals)) {
+                        const std::string_view gs = rt::py_unicode_sv(nm);
+                        gt.k = (gs == "range" || gs == "xrange") ? TagKind::RangeFn
+                             : gs == "list"       ? TagKind::ListFn
+                             : gs == "enumerate"  ? TagKind::EnumFn
+                             : gs == "float"      ? TagKind::LibmFn
+                             : gs == "int"        ? TagKind::IntFn
+                             : gs == "bool"       ? TagKind::BoolFn
+                             : gs == "isinstance" ? TagKind::IsInstFn
+                             : gs == "abs"        ? TagKind::AbsFn
+                             : (gs == "min" || gs == "max") ? TagKind::MinMaxFn
+                             : (gs == "len" || gs == "ord") ? TagKind::LenFn : TagKind::Obj;
+                        if (gt.k == TagKind::Obj && fn && fn->func_globals &&
+                            PyDict_CheckExact(fn->func_globals)) {
                             PyObject* g = nullptr;
                             Py_BEGIN_CRITICAL_SECTION(fn->func_globals);
-                            if (PyDict_GetItemRef(fn->func_globals, nm, &g) < 0) {
-                                PyErr_Clear();
-                                g = nullptr;
-                            }
+                            if (PyDict_GetItemRef(fn->func_globals, nm, &g) < 0)
+                                PyErr_Clear(), g = nullptr;
                             Py_END_CRITICAL_SECTION();
                             int ar = 0;
                             if (g && identify_libm(g, ar) != LibmId::None) gt.k = TagKind::LibmFn;
-                            else if (g && (PyFloat_CheckExact(g) || (PyLong_CheckExact(g) && !PyBool_Check(g)))) {
+                            else if (g && (PyFloat_CheckExact(g) ||
+                                           (PyLong_CheckExact(g) && !PyBool_Check(g))))
                                 gt.k = PyFloat_CheckExact(g) ? TagKind::Flt : TagKind::Int;
-                            } else if (g && PyType_Check(g) && (reinterpret_cast<PyTypeObject*>(g)->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
-                                gt.k = TagKind::CtorFn;
-                                gt.exact_tp = reinterpret_cast<PyTypeObject*>(g);
+                            else if (g && PyType_Check(g) &&
+                                     (reinterpret_cast<PyTypeObject*>(g)->tp_flags &
+                                      Py_TPFLAGS_HEAPTYPE)) {
+                                gt = {TagKind::CtorFn, ValType::Unknown,
+                                      reinterpret_cast<PyTypeObject*>(g)};
                             }
                             Py_XDECREF(g);
                         }
@@ -377,36 +376,27 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
                     if (a & 1) push_t({TagKind::NullPad});
                     break;
                 }
-                case STORE_GLOBAL:
-                    (void)pop_t(); break;
                 case LOAD_ATTR: {
-                    Tag recv = pop_t();
-                    Tag rt{TagKind::Obj};
+                    Tag recv = pop_t(), rt{TagKind::Obj};
                     if ((a >> 1) < PyTuple_GET_SIZE(co->co_names)) {
-                        const std::string_view an = rt::py_unicode_sv(PyTuple_GET_ITEM(co->co_names, a >> 1));
-                        if (!an.empty()) {
-                            if (!(a & 1)) {
-                                if (recv.k == TagKind::SelfRef) {
-                                    if (const ValType* av = attr_scalar_map ? attr_scalar_map->find(an) : nullptr) {
-                                        if (*av == ValType::Float64) rt.k = TagKind::Flt;
-                                        else if (*av == ValType::Int64) rt.k = TagKind::Int;
-                                        else if (*av == ValType::Bool) rt.k = TagKind::Bool;
-                                    } else if (const BVal* hv = hoisted_self ? hoisted_self->find(an) : nullptr) {
-                                        if (hv->elem_vt == ValType::Float64) { rt.k = TagKind::FltListSeq; rt.exact_tp = hv->exact_tp; rt.evt = ValType::Float64; }
-                                        else if (hv->elem_vt == ValType::Int64) { rt.k = TagKind::IntListSeq; rt.exact_tp = hv->exact_tp; rt.evt = ValType::Int64; }
-                                        else {
-                                            rt.exact_tp = hv->exact_tp;
-                                            rt.sample_inst = hv->sample_inst;
-                                            rt.evt = hv->elem_vt;
-                                        }
-                                    }
-                                }
-                            } else if (an == "sin" || an == "cos" || an == "sqrt" ||
-                                       an == "exp" || an == "log" || an == "fabs" ||
-                                       an == "tan" || an == "hypot" || an == "atan2" ||
-                                       an == "pow") {
-                                rt.k = TagKind::LibmFn;
+                        const std::string_view an =
+                            rt::py_unicode_sv(PyTuple_GET_ITEM(co->co_names, a >> 1));
+                        if (!(a & 1) && recv.k == TagKind::SelfRef && !an.empty()) {
+                            if (const ValType* av =
+                                    attr_scalar_map ? attr_scalar_map->find(an) : nullptr) {
+                                rt.k = (*av == ValType::Float64) ? TagKind::Flt
+                                     : (*av == ValType::Int64)   ? TagKind::Int : TagKind::Bool;
+                            } else if (const BVal* hv =
+                                           hoisted_self ? hoisted_self->find(an) : nullptr) {
+                                rt = {hv->elem_vt == ValType::Float64 ? TagKind::FltListSeq
+                                    : hv->elem_vt == ValType::Int64   ? TagKind::IntListSeq
+                                                                      : TagKind::Obj,
+                                      hv->elem_vt, hv->exact_tp, hv->sample_inst};
                             }
+                        } else if ((a & 1) && (an == "sin" || an == "cos" || an == "sqrt" ||
+                                   an == "exp" || an == "log" || an == "fabs" || an == "tan" ||
+                                   an == "hypot" || an == "atan2" || an == "pow")) {
+                            rt.k = TagKind::LibmFn;
                         }
                     }
                     push_t(rt);
@@ -414,38 +404,35 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
                     break;
                 }
                 case LOAD_SUPER_ATTR:
-                    pop_n(3);
-                    push_t({TagKind::Obj});
+                    pop_n(3); push_t({TagKind::Obj});
                     if (a & 1) push_t({TagKind::NullPad});
                     break;
-                case STORE_ATTR: case MAP_ADD: pop_n(2); break;
+                case STORE_ATTR: case DELETE_SUBSCR: case MAP_ADD: pop_n(2); break;
                 case STORE_SUBSCR: pop_n(3); break;
                 case STORE_SLICE: pop_n(4); break;
+                case MAKE_FUNCTION:
+                    (void)pop_t();
+                    push_t({TagKind::Obj, ValType::Unknown, &PyFunction_Type});
+                    break;
                 case BUILD_SLICE: pop_n(a); push_t({TagKind::Obj}); break;
                 case BUILD_TUPLE:
                     pop_n(a); push_t({TagKind::Obj, ValType::Unknown, &PyTuple_Type}); break;
                 case BUILD_LIST: {
                     Tag e0{TagKind::Obj};
                     for (int i = 0; i < a; ++i) e0 = pop_t();
-                    Tag lt{a == 1 ? TagKind::SingleList : TagKind::Obj, ValType::Unknown,
-                           &PyList_Type};
-                    if (a == 1) {
-                        if (e0.k == TagKind::Int) lt.evt = ValType::Int64;
-                        else if (e0.k == TagKind::Flt) lt.evt = ValType::Float64;
-                        else if (e0.k == TagKind::Bool) lt.evt = ValType::Bool;
-                    }
-                    push_t(lt);
+                    ValType evt = (a != 1) ? ValType::Unknown
+                                : e0.k == TagKind::Int  ? ValType::Int64
+                                : e0.k == TagKind::Flt  ? ValType::Float64
+                                : e0.k == TagKind::Bool ? ValType::Bool : ValType::Unknown;
+                    push_t({a == 1 ? TagKind::SingleList : TagKind::Obj, evt, &PyList_Type});
                     break;
                 }
                 case BUILD_SET:
                     pop_n(a); push_t({TagKind::Obj, ValType::Unknown, &PySet_Type}); break;
                 case BUILD_MAP:
                     pop_n(a * 2); push_t({TagKind::Obj, ValType::Unknown, &PyDict_Type}); break;
-                case LIST_APPEND: case SET_ADD: (void)pop_t(); break;
                 case CALL_INTRINSIC_1: {
-                    Tag x = pop_t();
-                    push_t(a == 5 ? x : Tag{TagKind::Obj});
-                    break;
+                    Tag x = pop_t(); push_t(a == 5 ? x : Tag{TagKind::Obj}); break;
                 }
                 case CALL: case CALL_KW: {
                     if (b == CALL_KW) (void)pop_t();
@@ -455,43 +442,44 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
                         Tag at = pop_t();
                         if (i == a - 1) a0 = at;
                         all_int &= (at.k == TagKind::Int || at.k == TagKind::Bool);
-                        all_num &= (at.k == TagKind::Int || at.k == TagKind::Flt || at.k == TagKind::Bool);
+                        all_num &= (all_int || at.k == TagKind::Flt);
                         any_flt |= (at.k == TagKind::Flt);
                     }
-                    (void)pop_t(); // self/null
+                    (void)pop_t();
                     Tag ft = pop_t();
-                    if (b == CALL && ft.k == TagKind::RangeFn && a >= 1 && a <= 3 && all_int)
-                        push_t({TagKind::RangeSeq, ValType::Int64, &PyRange_Type});
-                    else if (b == CALL && ft.k == TagKind::ListFn && a == 1 &&
-                             (a0.k == TagKind::RangeSeq || a0.k == TagKind::IntListSeq))
-                        push_t({TagKind::IntListSeq, ValType::Int64, &PyList_Type});
-                    else if (b == CALL && ft.k == TagKind::EnumFn && a == 1 &&
-                             a0.k == TagKind::FltListSeq)
-                        push_t({TagKind::EnumFltSeq});
-                    else if (b == CALL && ft.k == TagKind::EnumFn && a == 1 &&
-                             (a0.k == TagKind::IntListSeq || a0.k == TagKind::RangeSeq))
-                        push_t({TagKind::EnumIntSeq});
-                    else if (b == CALL && ft.k == TagKind::LibmFn && all_num) push_t({TagKind::Flt});
-                    else if (b == CALL && ft.k == TagKind::IntFn && a == 1 && all_int) push_t({TagKind::Int});
-                    else if (b == CALL && ft.k == TagKind::BoolFn && a == 1) push_t({TagKind::Bool});
-                    else if (b == CALL && ft.k == TagKind::IsInstFn && a == 2) push_t({TagKind::Bool});
-                    else if (b == CALL && ft.k == TagKind::LenFn && a == 1) push_t({TagKind::Int});
-                    else if (b == CALL && ft.k == TagKind::AbsFn && a == 1 && all_num) push_t({any_flt ? TagKind::Flt : TagKind::Int});
-                    else if (b == CALL && ft.k == TagKind::MinMaxFn && a == 2 && all_num) push_t({any_flt ? TagKind::Flt : TagKind::Int});
-                    else if (b == CALL && ft.k == TagKind::CtorFn && ft.exact_tp) {
-                        Tag ct{TagKind::Obj}; ct.exact_tp = ft.exact_tp;
-                        push_t(ct);
-                    } else push_t({TagKind::Obj});
+                    const TagKind num_k = any_flt ? TagKind::Flt : TagKind::Int;
+                    push_t(b != CALL ? Tag{TagKind::Obj}
+                         : (ft.k == TagKind::RangeFn && a >= 1 && a <= 3 && all_int)
+                             ? Tag{TagKind::RangeSeq, ValType::Int64, &PyRange_Type}
+                         : (ft.k == TagKind::ListFn && a == 1 &&
+                            (a0.k == TagKind::RangeSeq || a0.k == TagKind::IntListSeq))
+                             ? Tag{TagKind::IntListSeq, ValType::Int64, &PyList_Type}
+                         : (ft.k == TagKind::EnumFn && a == 1 && a0.k == TagKind::FltListSeq)
+                             ? Tag{TagKind::EnumFltSeq}
+                         : (ft.k == TagKind::EnumFn && a == 1 &&
+                            (a0.k == TagKind::IntListSeq || a0.k == TagKind::RangeSeq))
+                             ? Tag{TagKind::EnumIntSeq}
+                         : (ft.k == TagKind::LibmFn && all_num) ? Tag{TagKind::Flt}
+                         : ((ft.k == TagKind::IntFn && a == 1 && all_int) ||
+                            (ft.k == TagKind::LenFn && a == 1)) ? Tag{TagKind::Int}
+                         : ((ft.k == TagKind::BoolFn && a == 1) ||
+                            (ft.k == TagKind::IsInstFn && a == 2)) ? Tag{TagKind::Bool}
+                         : (((ft.k == TagKind::AbsFn && a == 1) ||
+                             (ft.k == TagKind::MinMaxFn && a == 2)) && all_num) ? Tag{num_k}
+                         : (ft.k == TagKind::CtorFn && ft.exact_tp)
+                             ? Tag{TagKind::Obj, ValType::Unknown, ft.exact_tp}
+                             : Tag{TagKind::Obj});
                     break;
                 }
                 case GET_ITER: {
-                    Tag sq = pop_t(), elem{TagKind::Obj};
+                    Tag sq = pop_t();
                     const bool s1 = (sq.k == TagKind::SingleList);
-                    if (sq.k == TagKind::RangeSeq || sq.k == TagKind::IntListSeq ||
-                        (s1 && sq.evt == ValType::Int64)) elem.k = TagKind::Int;
-                    else if (sq.k == TagKind::FltListSeq || (s1 && sq.evt == ValType::Float64))
-                        elem.k = TagKind::Flt;
-                    else if (sq.k == TagKind::EnumFltSeq || sq.k == TagKind::EnumIntSeq) elem = sq;
+                    Tag elem = (sq.k == TagKind::RangeSeq || sq.k == TagKind::IntListSeq ||
+                                (s1 && sq.evt == ValType::Int64)) ? Tag{TagKind::Int}
+                             : (sq.k == TagKind::FltListSeq || (s1 && sq.evt == ValType::Float64))
+                                 ? Tag{TagKind::Flt}
+                             : (sq.k == TagKind::EnumFltSeq || sq.k == TagKind::EnumIntSeq)
+                                 ? sq : Tag{TagKind::Obj};
                     (void)loop_iter_tags.push_back(elem);
                     push_t(elem); push_t({TagKind::NullPad});
                     break;
@@ -500,82 +488,79 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
                     push_t(loop_iter_tags.empty() ? Tag{TagKind::Obj} : loop_iter_tags.back());
                     break;
                 case BINARY_SLICE: {
-                    (void)pop_t(); (void)pop_t();
+                    pop_n(2);
                     Tag ct = pop_t();
-                    if (ct.k == TagKind::IntListSeq || ct.k == TagKind::FltListSeq) push_t(ct);
-                    else if (ct.exact_tp == &PyList_Type) {
-                        Tag lt{TagKind::Obj}; lt.exact_tp = &PyList_Type; lt.evt = ct.evt;
-                        push_t(lt);
-                    } else push_t({TagKind::Obj});
+                    push_t((ct.k == TagKind::IntListSeq || ct.k == TagKind::FltListSeq) ? ct
+                         : ct.exact_tp == &PyList_Type ? Tag{TagKind::Obj, ct.evt, &PyList_Type}
+                                                       : Tag{TagKind::Obj});
                     break;
                 }
                 case UNPACK_SEQUENCE: {
                     Tag sq = pop_t();
-                    if (a == 2 && sq.k == TagKind::EnumFltSeq) { push_t({TagKind::Flt}); push_t({TagKind::Int}); }
-                    else if (a == 2 && sq.k == TagKind::EnumIntSeq) { push_t({TagKind::Int}); push_t({TagKind::Int}); }
-                    else { for (int i = 0; i < a; ++i) push_t({TagKind::Obj}); }
+                    if (a == 2 && (sq.k == TagKind::EnumFltSeq || sq.k == TagKind::EnumIntSeq)) {
+                        push_t({sq.k == TagKind::EnumFltSeq ? TagKind::Flt : TagKind::Int});
+                        push_t({TagKind::Int});
+                    } else for (int i = 0; i < a; ++i) push_t({TagKind::Obj});
                     break;
                 }
                 case BINARY_OP: {
                     Tag rt = pop_t(), lt = pop_t();
                     int bop = (a >= 13 && a <= 25) ? (a - 13) : a;
                     const uint8_t rop = ins.raw_op;
+                    const bool s1 = (lt.k == TagKind::SingleList);
+                    const bool li = (lt.k == TagKind::Int || lt.k == TagKind::Bool);
+                    const bool ri = (rt.k == TagKind::Int || rt.k == TagKind::Bool);
                     if (a == 26) {
-                        const bool s1 = (lt.k == TagKind::SingleList);
-                        if (lt.k == TagKind::FltListSeq || (s1 && lt.evt == ValType::Float64))
-                            push_t({TagKind::Flt});
-                        else if (lt.k == TagKind::IntListSeq || (s1 && lt.evt == ValType::Int64))
-                            push_t({TagKind::Int});
-                        else if (lt.evt == ValType::Bool) push_t({TagKind::Bool});
-                        else push_t({TagKind::Obj});
-                    } else if (bop == 5 && (rt.k == TagKind::Int || rt.k == TagKind::Bool) &&
-                               lt.k == TagKind::SingleList) {
-                        const TagKind rk = (lt.evt == ValType::Int64) ? TagKind::IntListSeq
-                                         : (lt.evt == ValType::Float64) ? TagKind::FltListSeq
-                                                                        : TagKind::Obj;
-                        push_t({rk, lt.evt, &PyList_Type});
-                    } else if (rop == BINARY_OP_ADD_FLOAT || rop == BINARY_OP_SUBTRACT_FLOAT || rop == BINARY_OP_MULTIPLY_FLOAT) {
+                        push_t({(lt.k == TagKind::FltListSeq || (s1 && lt.evt == ValType::Float64))
+                                  ? TagKind::Flt
+                              : (lt.k == TagKind::IntListSeq || (s1 && lt.evt == ValType::Int64))
+                                  ? TagKind::Int
+                              : lt.evt == ValType::Bool ? TagKind::Bool : TagKind::Obj});
+                    } else if (bop == 5 && ri && s1) {
+                        push_t({lt.evt == ValType::Int64   ? TagKind::IntListSeq
+                              : lt.evt == ValType::Float64 ? TagKind::FltListSeq : TagKind::Obj,
+                                lt.evt, &PyList_Type});
+                    } else if (rop == BINARY_OP_ADD_FLOAT || rop == BINARY_OP_SUBTRACT_FLOAT ||
+                               rop == BINARY_OP_MULTIPLY_FLOAT ||
+                               (li && ri && bop == 11) ||
+                               ((li || lt.k == TagKind::Flt) && (ri || rt.k == TagKind::Flt) &&
+                                !(li && ri) &&
+                                (bop == 0 || bop == 2 || bop == 5 || bop == 10 || bop == 11))) {
                         push_t({TagKind::Flt});
-                    } else if ((lt.k == TagKind::Int || lt.k == TagKind::Bool) && (rt.k == TagKind::Int || rt.k == TagKind::Bool)) {
-                        if (bop == 11) push_t({TagKind::Flt});
-                        else if (bop == 0 || bop == 1 || bop == 2 || bop == 3 || bop == 5 || bop == 6 || bop == 7 || bop == 9 || bop == 10 || bop == 12)
-                            push_t({(lt.k == TagKind::Bool && rt.k == TagKind::Bool && (bop == 1 || bop == 7 || bop == 12)) ? TagKind::Bool : TagKind::Int});
-                        else push_t({TagKind::Obj});
-                    } else if ((lt.k == TagKind::Flt || lt.k == TagKind::Int || lt.k == TagKind::Bool) &&
-                               (rt.k == TagKind::Flt || rt.k == TagKind::Int || rt.k == TagKind::Bool) &&
-                               (bop == 0 || bop == 2 || bop == 5 || bop == 10 || bop == 11)) {
-                        push_t({TagKind::Flt});
-                    } else {
-                        push_t({TagKind::Obj});
-                    }
+                    } else if (li && ri && bop <= 12 && bop != 4 && bop != 8 && bop != 11) {
+                        push_t({(lt.k == TagKind::Bool && rt.k == TagKind::Bool &&
+                                 (bop == 1 || bop == 7 || bop == 12)) ? TagKind::Bool
+                                                                      : TagKind::Int});
+                    } else push_t({TagKind::Obj});
                     break;
                 }
-                case COMPARE_OP: (void)pop_t(); (void)pop_t(); push_t({(a & 16) ? TagKind::Bool : TagKind::Obj}); break;
-                case IS_OP: case CONTAINS_OP: (void)pop_t(); (void)pop_t(); push_t({TagKind::Bool}); break;
+                case COMPARE_OP:
+                    pop_n(2); push_t({(a & 16) ? TagKind::Bool : TagKind::Obj}); break;
+                case IS_OP: case CONTAINS_OP: pop_n(2); push_t({TagKind::Bool}); break;
                 case UNARY_NOT: case TO_BOOL: (void)pop_t(); push_t({TagKind::Bool}); break;
-                case UNARY_NEGATIVE: { Tag x = pop_t(); push_t({(x.k == TagKind::Int || x.k == TagKind::Flt) ? x.k : TagKind::Obj}); break; }
-                case UNARY_INVERT: { Tag x = pop_t(); push_t({(x.k == TagKind::Int || x.k == TagKind::Bool) ? TagKind::Int : TagKind::Obj}); break; }
-                case POP_JUMP_IF_FALSE: case POP_JUMP_IF_TRUE: case POP_JUMP_IF_NONE: case POP_JUMP_IF_NOT_NONE:
-                    (void)pop_t(); break;
-                case RETURN_VALUE: case RAISE_VARARGS:
-                    st.clear(); break;
-                default:
-                    st.clear();
+                case UNARY_NEGATIVE: {
+                    Tag x = pop_t();
+                    push_t({(x.k == TagKind::Int || x.k == TagKind::Flt) ? x.k : TagKind::Obj});
                     break;
+                }
+                case UNARY_INVERT: {
+                    Tag x = pop_t();
+                    push_t({(x.k == TagKind::Int || x.k == TagKind::Bool) ? TagKind::Int
+                                                                          : TagKind::Obj});
+                    break;
+                }
+                default: st.clear(); break;
             }
         }
-        if (pass == 0) {
+        if (pass == 0)
             for (int k = int(param_homes.size()); k < nloc; ++k)
                 if (force_ps[size_t(k)]) out_h[size_t(k)].kind = HomeKind::PySlot;
-        }
     }
     for (int k = int(param_homes.size()); k < nloc; ++k) {
         if (out_h[size_t(k)].kind == HomeKind::None || force_ps[size_t(k)]) {
             out_h[size_t(k)].kind = HomeKind::PySlot;
-        } else if (out_h[size_t(k)].kind == HomeKind::PySlot && !frame_can_drop_heap_refs && !force_ps[size_t(k)]) {
+        } else if (out_h[size_t(k)].kind == HomeKind::PySlot && !frame_can_drop_heap_refs) {
 #if !defined(Py_GIL_DISABLED)
-            // Pure pointer-traversal local in a frame that never drops heap references:
-            // keep in a machine register (`BorrowedObj`) with zero refcount writes!
             out_h[size_t(k)].kind = HomeKind::BorrowedObj;
 #endif
         }
@@ -588,37 +573,26 @@ inline bool is_exact_py_int(PyObject* o) noexcept {
 }
 
 inline bool is_pure_local_scalar_op(uint8_t b) noexcept {
-    switch (b) {
-        case RESUME: case NOP: case NOT_TAKEN: case POP_TOP: case COPY: case SWAP:
-        case LOAD_SMALL_INT: case LOAD_CONST: case LOAD_COMMON_CONSTANT:
-        case LOAD_FAST: case LOAD_FAST_BORROW: case LOAD_FAST_CHECK:
-        case LOAD_FAST_LOAD_FAST: case LOAD_FAST_BORROW_LOAD_FAST_BORROW:
-        case STORE_FAST: case STORE_FAST_LOAD_FAST: case STORE_FAST_STORE_FAST:
-        case COMPARE_OP: case IS_OP: case UNARY_NEGATIVE: case UNARY_NOT: case UNARY_INVERT:
-        case TO_BOOL: case RETURN_VALUE:
-            return true;
-        default:
-            return false;
-    }
+    return b == RESUME || b == NOP || b == NOT_TAKEN || b == POP_TOP || b == COPY || b == SWAP ||
+           b == LOAD_SMALL_INT || b == LOAD_CONST || b == LOAD_COMMON_CONSTANT ||
+           b == LOAD_FAST || b == LOAD_FAST_BORROW || b == LOAD_FAST_CHECK ||
+           b == LOAD_FAST_LOAD_FAST || b == LOAD_FAST_BORROW_LOAD_FAST_BORROW ||
+           b == STORE_FAST || b == STORE_FAST_LOAD_FAST || b == STORE_FAST_STORE_FAST ||
+           b == COMPARE_OP || b == IS_OP || b == UNARY_NEGATIVE || b == UNARY_NOT ||
+           b == UNARY_INVERT || b == TO_BOOL || b == RETURN_VALUE;
 }
 
 inline bool is_leaf_pure_scalar_fn(PyFunctionObject* gfn) noexcept {
-    if (!gfn || !gfn->func_code || !PyCode_Check(gfn->func_code)) return false;
-    if (gfn->func_defaults || gfn->func_kwdefaults || gfn->func_closure) return false;
+    if (!gfn || !gfn->func_code || !PyCode_Check(gfn->func_code) ||
+        gfn->func_defaults || gfn->func_kwdefaults || gfn->func_closure) return false;
     auto* gco = reinterpret_cast<PyCodeObject*>(gfn->func_code);
     if (gco->co_nfreevars != 0 || Py_SIZE(gco) > 128) return false;
-    bool pure = true;
-    rt::for_each_bytecode<false>(gco, [&](const rt::DecodedBc& ins) {
+    return rt::for_each_bytecode<false>(gco, [](const rt::DecodedBc& ins) {
         const uint8_t b = ins.base_op;
-        if (is_pure_local_scalar_op(b) || b == POP_JUMP_IF_FALSE || b == POP_JUMP_IF_TRUE ||
-            b == POP_JUMP_IF_NONE || b == POP_JUMP_IF_NOT_NONE || b == JUMP_FORWARD) {
-            return true;
-        }
-        if (b == BINARY_OP && ins.arg >= 0 && ins.arg < 13) return true;
-        pure = false;
-        return false;
+        return is_pure_local_scalar_op(b) || b == POP_JUMP_IF_FALSE || b == POP_JUMP_IF_TRUE ||
+               b == POP_JUMP_IF_NONE || b == POP_JUMP_IF_NOT_NONE || b == JUMP_FORWARD ||
+               (b == BINARY_OP && ins.arg >= 0 && ins.arg < 13);
     });
-    return pure;
 }
 
 inline ValType sample_list_elem_vt(PyObject* lst) noexcept {
@@ -666,6 +640,7 @@ struct MixedSsaState {
         int32_t byte_off = 0;
         ValType vt = ValType::Int64;
         uint16_t vreg = kInvalidVReg;
+        uint16_t init_vreg = kInvalidVReg;
         bool mutated = false;
     };
     ArenaHashMap<std::string_view, BVal> hoisted_self_attrs;
@@ -731,46 +706,37 @@ struct MixedSsaState {
     bool watch_pure_global(PyFunctionObject* fn, PyObject* nm, bool allow_immut_const,
                            bool& out_pure_callable) noexcept {
         out_pure_callable = false;
-        if (!fn || !fn->func_globals || !PyDict_CheckExact(fn->func_globals)) return false;
+        auto& wg = WatcherGraph::instance();
         PyObject* g = nullptr;
-        if (!WatcherGraph::instance().watched_dict_lookup(fn->func_globals, nm, g)) return false;
+        if (!fn || !fn->func_globals || !PyDict_CheckExact(fn->func_globals) ||
+            !wg.watched_dict_lookup(fn->func_globals, nm, g)) return false;
         bool ok = false;
         if (g) {
             int ar = 0;
-            if (allow_immut_const &&
+            auto* gfn = reinterpret_cast<PyFunctionObject*>(g);
+            const bool im = allow_immut_const &&
                 (g == Py_None || PyLong_CheckExact(g) || PyFloat_CheckExact(g) ||
-                 PyBool_Check(g) || PyUnicode_CheckExact(g) || PyBytes_CheckExact(g))) {
+                 PyBool_Check(g) || PyUnicode_CheckExact(g) || PyBytes_CheckExact(g));
+            const bool pfn = !im && PyFunction_Check(g) && g != reinterpret_cast<PyObject*>(fn) &&
+                wg.watch_before_read_func(gfn) && is_leaf_pure_scalar_fn(gfn);
+            if (im || identify_libm(g, ar) != LibmId::None || pfn) {
                 unit.watched_dict_keys.push_back({fn->func_globals, nm, g});
                 keep_py_ref(nm);
+                if (pfn) record_watched_func(gfn);
                 ok = true;
-            } else if (identify_libm(g, ar) != LibmId::None) {
-                unit.watched_dict_keys.push_back({fn->func_globals, nm, g});
-                keep_py_ref(nm);
-                ok = out_pure_callable = true;
-            } else if (PyFunction_Check(g) && g != reinterpret_cast<PyObject*>(fn)) {
-                auto* gfn = reinterpret_cast<PyFunctionObject*>(g);
-                if (WatcherGraph::instance().watch_before_read_func(gfn) &&
-                    is_leaf_pure_scalar_fn(gfn)) {
-                    unit.watched_dict_keys.push_back({fn->func_globals, nm, g});
-                    keep_py_ref(nm);
-                    record_watched_func(gfn);
-                    ok = out_pure_callable = true;
-                }
+                out_pure_callable = !im;
             }
             Py_DECREF(g);
         } else if (fn->func_builtins && PyDict_CheckExact(fn->func_builtins)) {
             PyObject* bi = nullptr;
-            if (WatcherGraph::instance().watched_dict_lookup(fn->func_builtins, nm, bi) && bi) {
-                if (bi == reinterpret_cast<PyObject*>(&PyRange_Type)) {
-                    unit.watched_dict_keys.push_back({fn->func_globals, nm, nullptr});
-                    unit.watched_dict_keys.push_back({fn->func_builtins, nm, bi});
-                    keep_py_ref(nm);
-                    ok = out_pure_callable = true;
-                }
-                Py_DECREF(bi);
-            } else {
-                Py_XDECREF(bi);
+            if (wg.watched_dict_lookup(fn->func_builtins, nm, bi) && bi &&
+                bi == reinterpret_cast<PyObject*>(&PyRange_Type)) {
+                unit.watched_dict_keys.push_back({fn->func_globals, nm, nullptr});
+                unit.watched_dict_keys.push_back({fn->func_builtins, nm, bi});
+                keep_py_ref(nm);
+                ok = out_pure_callable = true;
             }
+            Py_XDECREF(bi);
         }
         return ok;
     }
@@ -937,13 +903,72 @@ struct MixedSsaState {
                  .target_label = fail_lbl, .py_line = cur_line});
         const bool is_f64 = (fvt == ValType::Float64);
         uint16_t uv = is_f64 ? emit_unbox_f64(mp, sv, ok_slot, fail_lbl, cur_line, false)
-                             : emit_unbox_i64(mp, sv, ok_slot, fail_lbl, cur_line);
+                             : (fvt == ValType::Bool
+                                    ? emit_unbox_bool(sv, fail_lbl)
+                                    : emit_unbox_i64(mp, sv, ok_slot, fail_lbl, cur_line));
         uint16_t reg_v = mp.new_vreg(is_f64);
         mp.emit({.op = is_f64 ? MachOp::MovF64 : MachOp::MovReg,
                  .dst = reg_v, .lhs = uv, .py_line = cur_line});
+        uint16_t init_v = (!is_f64 && promoted_self_fields.size() < 6) ? uv : kInvalidVReg;
         const size_t pf_idx = promoted_self_fields.size();
-        return promoted_self_fields.push_back({nm_o, byte_off, fvt, reg_v, false}) &&
+        return promoted_self_fields.push_back({nm_o, byte_off, fvt, reg_v, init_v, false}) &&
                promoted_self_map.insert(nm_sv, pf_idx);
+    }
+
+    void emit_slot_commit_scalar(uint16_t obj_v, const PromotedSelfField& pf, bool cold) {
+        if (pf.vt == ValType::Float64)
+            return emit_slot_commit_f64(obj_v, pf.byte_off, pf.vreg, false);
+        auto sel_bool = [&] {
+            uint16_t r = mp.new_vreg(false);
+            mp.emit({.op = MachOp::SelectI64, .dst = r,
+                     .lhs = const_pyobj(Py_True, "Py_True"),
+                     .rhs = const_pyobj(Py_False, "Py_False"),
+                     .fn_vreg = pf.vreg, .py_line = cur_line});
+            return r;
+        };
+        auto emit_slow = [&](uint16_t bo, bool is_cold) {
+            if (pf.vt == ValType::Bool)
+                (void)call_rt(&v16_rt_store_pyslot, "v16_rt_store_pyslot",
+                              {mp.add_imm(obj_v, pf.byte_off, cur_line),
+                               bo != kInvalidVReg ? bo : sel_bool()}, is_cold);
+            else
+                (void)call_rt(&v16_rt_slot_store_i64_fast, "v16_rt_slot_store_i64_fast",
+                              {obj_v, mp.imm_i64(pf.byte_off, cur_line), pf.vreg}, is_cold);
+        };
+#if !defined(Py_GIL_DISABLED) && !defined(Py_REF_DEBUG) && !PY_BIG_ENDIAN && SIZEOF_VOID_P == 8
+        if (!cold) {
+            uint16_t slow_c = mp.new_label(), imm_c = mp.new_label(), done_c = mp.new_label();
+            if (pf.init_vreg != kInvalidVReg)
+                mp.br_cmp(CondCode::Eq, pf.vreg, pf.init_vreg, done_c, cur_line);
+            uint16_t new_o = (pf.vt == ValType::Bool) ? sel_bool() : [&] {
+                uint16_t adj = mp.add_imm(pf.vreg, int32_t(-rt::SMALL_INT_MIN), cur_line);
+                mp.br_cmp_imm(CondCode::Ugt, adj, int32_t(rt::SMALL_INT_COUNT - 1),
+                              slow_c, cur_line);
+                uint32_t tcp = mp.add_const_u64(
+                    reinterpret_cast<uint64_t>(rt::fast_small_int_table()), "small_int_tbl");
+                return mp.ld_i64(mp.bin_i64(MachOp::AddI64, mp.ld_cp(tcp, cur_line),
+                                            mp.sh_imm(ShiftKind::Shl, adj, 3, cur_line), cur_line),
+                                 0, cur_line);
+            }();
+            uint16_t old_v = mp.ld_i64(obj_v, pf.byte_off, cur_line), rc32 = mp.new_vreg(false);
+            mp.emit({.op = MachOp::BranchZero, .lhs = old_v,
+                     .target_label = slow_c, .py_line = cur_line});
+            mp.emit({.op = MachOp::LoadS32, .dst = rc32, .lhs = old_v,
+                     .imm32 = 0, .py_line = cur_line});
+            mp.br_cmp_imm(CondCode::Lt, rc32, 0, imm_c, cur_line);
+            mp.br_cmp_imm(CondCode::Le, rc32, 1, slow_c, cur_line);
+            mp.emit({.op = MachOp::StoreI32, .lhs = old_v,
+                     .rhs = mp.add_imm(rc32, -1, cur_line), .imm32 = 0, .py_line = cur_line});
+            mp.mark(imm_c, cur_line);
+            mp.st_i64(obj_v, pf.byte_off, new_o, cur_line);
+            mp.jmp(done_c, cur_line);
+            mp.mark_cold(slow_c, cur_line);
+            emit_slow(new_o, true);
+            mp.mark(done_c, cur_line);
+            return;
+        }
+#endif
+        emit_slow(kInvalidVReg, cold);
     }
 
     void emit_slot_commit_f64(
@@ -956,13 +981,10 @@ struct MixedSsaState {
         mp.mark(slow_c, cur_line);
         uint16_t fb = mp.new_vreg(false), off_v = mp.imm_i64(byte_off, cur_line);
         mp.emit({.op = MachOp::BitcastF64ToI64, .dst = fb, .lhs = f64_v, .py_line = cur_line});
-        if (check_exc) {
-            (void)call_rt_nz(&v16_rt_slot_store_f64_slow, "v16_rt_slot_store_f64_slow",
-                             {obj_v, off_v, fb}, true);
-        } else {
-            (void)call_rt(&v16_rt_slot_store_f64_slow, "v16_rt_slot_store_f64_slow",
-                          {obj_v, off_v, fb}, true);
-        }
+        (void)(check_exc ? call_rt_nz(&v16_rt_slot_store_f64_slow, "v16_rt_slot_store_f64_slow",
+                                      {obj_v, off_v, fb}, true)
+                         : call_rt(&v16_rt_slot_store_f64_slow, "v16_rt_slot_store_f64_slow",
+                                   {obj_v, off_v, fb}, true));
         mp.mark(done_c, cur_line);
     }
 };
@@ -986,7 +1008,7 @@ struct ScopedMixedCompiler {
 bool compile_root_frame(
     MixedSsaState& st, PyFunctionObject* fn, PyCodeObject* co,
     std::span<const BVal> init_args, uint64_t root_join_live,
-    uint64_t must_pyslot_mask, const ArenaHashSet<std::string_view>& mut_attrs,
-    const BytecodeCfg& root_cfg);
+    const LocalMask& must_pyslot_mask, const ArenaHashSet<std::string_view>& mut_attrs,
+    const BytecodeCfg& root_cfg, int root_self_slot = 0);
 
 } // namespace v16::detail
