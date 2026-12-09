@@ -291,6 +291,8 @@ if(V16_BUILD_PYEXT)
         ${_V16_SRC_DIR}/v16_module.cpp
     )
     foreach(_v16_tu
+        ${_V16_SRC_DIR}/flat_ssa_ops.cpp
+        ${_V16_SRC_DIR}/flat_ssa_calls.cpp
         ${_V16_SRC_DIR}/flat_ssa_driver.cpp
         ${_V16_SRC_DIR}/cpython_core_island.cpp
         ${_V16_SRC_DIR}/runtime_stats.cpp
