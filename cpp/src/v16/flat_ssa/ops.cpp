@@ -1,17 +1,9 @@
 // SPDX-License-Identifier: MIT
-#include "flat_ssa_compiler.hpp"
+#include "flat_ssa/compiler.hpp"
 
-#include <cstddef>
-#include <cstdint>
 #include <limits>
 
-#include "py_runtime.hpp"
-#include "ssa_values.hpp"
-#include "substrate/mach_ir.hpp"
 #include "tiled_loops.hpp"
-#include "v16/abi_layout.hpp"
-#include "v16/flat_ssa.hpp"
-
 namespace v16::detail {
 
 uint16_t MixedSsaCompiler::emit_checked_seq_index(uint16_t seq_v, uint16_t idx_v,
@@ -244,8 +236,7 @@ BVal MixedSsaCompiler::eval_binary_op(int oparg, BVal lhs, BVal rhs, uint8_t raw
         return BVal::make_obj(keep_in_nursery(sr));
     }
 
-    if (can_bail() &&
-        (raw_op == BINARY_OP_ADD_FLOAT || raw_op == BINARY_OP_SUBTRACT_FLOAT ||
+    if (can_bail() && (raw_op == BINARY_OP_ADD_FLOAT || raw_op == BINARY_OP_SUBTRACT_FLOAT ||
          raw_op == BINARY_OP_MULTIPLY_FLOAT) &&
         (lhs.kind == BKind::Scalar || lhs.kind == BKind::PyObj) &&
         (rhs.kind == BKind::Scalar || rhs.kind == BKind::PyObj)) {
@@ -434,8 +425,7 @@ BVal MixedSsaCompiler::eval_binary_op(int oparg, BVal lhs, BVal rhs, uint8_t raw
     }
 
     const auto is_f64_cand = [](const BVal& v) noexcept {
-        return v.kind == BKind::Scalar || v.kind == BKind::MaybeF64 ||
-               (v.kind == BKind::PyObj &&
+        return v.kind == BKind::Scalar || v.kind == BKind::MaybeF64 || (v.kind == BKind::PyObj &&
                 (!v.exact_tp || v.exact_tp == &PyFloat_Type || v.exact_tp == &PyLong_Type));
     };
     if ((!can_bail() || lhs.kind == BKind::MaybeF64 || rhs.kind == BKind::MaybeF64) &&
@@ -473,8 +463,7 @@ BVal MixedSsaCompiler::eval_binary_op(int oparg, BVal lhs, BVal rhs, uint8_t raw
     };
 
     if (!can_bail() && lhs.kind == BKind::PyObj && rhs.kind == BKind::Scalar &&
-        rhs.vt == ValType::Int64 &&
-        (bop == 0 || bop == 10 ||
+        rhs.vt == ValType::Int64 && (bop == 0 || bop == 10 ||
          (bop == 6 && rhs.has_ci && rhs.ci > 0 && rhs.ci <= I64_BOUND_F29))) {
         uint16_t slow_bi = mp.new_label(), la = emit_try_unbox_1digit_i64(lhs.vreg, slow_bi);
         uint16_t res_i = mp.new_vreg(false);
@@ -575,8 +564,7 @@ BVal MixedSsaCompiler::eval_compare_op(int oparg, BVal lhs, BVal rhs, uint8_t ra
         return BVal::make_bool(join_vreg(false, cmp_f64(kCc[idx], fa, fb), slow_fc,
                                          [&] { return richcmp_bool(true); }));
     }
-    if (!can_bail() && idx <= 5 && force_bool &&
-        ((lhs.kind == BKind::PyObj &&
+    if (!can_bail() && idx <= 5 && force_bool && ((lhs.kind == BKind::PyObj &&
           (rhs.kind == BKind::PyObj || (rhs.kind == BKind::Scalar && rhs.vt == ValType::Int64))) ||
          (rhs.kind == BKind::PyObj && lhs.kind == BKind::Scalar && lhs.vt == ValType::Int64))) {
         uint16_t slow_c = mp.new_label();
@@ -591,8 +579,7 @@ BVal MixedSsaCompiler::eval_compare_op(int oparg, BVal lhs, BVal rhs, uint8_t ra
     }
     if (!force_bool) {
         if (!no_observable_mutations) seen_side_effect = true;
-        return BVal::make_obj(keep_in_nursery(
-            call_rt_nz(&v16_rt_richcmp_obj, "v16_rt_richcmp_obj",
+        return BVal::make_obj(keep_in_nursery(call_rt_nz(&v16_rt_richcmp_obj, "v16_rt_richcmp_obj",
                        {box_val(lhs), box_val(rhs), mp.imm_i64(idx, cur_line)})));
     }
     return BVal::make_bool(richcmp_bool(false));
@@ -601,8 +588,7 @@ BVal MixedSsaCompiler::eval_compare_op(int oparg, BVal lhs, BVal rhs, uint8_t ra
 bool MixedSsaCompiler::eval_store_subscr(const BVal& cont, const BVal& sub, const BVal& val,
                                          uint8_t raw_op, int depth) {
     if (!no_observable_mutations) seen_side_effect = true;
-    if (has_proven_all_f64_lists &&
-        !(cont.kind == BKind::PyObj && cont.exact_tp == &PyList_Type &&
+    if (has_proven_all_f64_lists && !(cont.kind == BKind::PyObj && cont.exact_tp == &PyList_Type &&
           sub.kind == BKind::Scalar && (sub.vt == ValType::Int64 || sub.vt == ValType::Bool) &&
           val.kind == BKind::Scalar && val.vt == ValType::Float64)) {
         retry_without_proven_list_f64 = true;

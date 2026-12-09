@@ -287,10 +287,16 @@ if(V16_BUILD_PYEXT)
         endif()
     endif()
     set(_V16_SOURCES
-        ${_V16_SRC_DIR}/flat_ssa.cpp
         ${_V16_SRC_DIR}/v16_module.cpp
     )
+    file(GLOB _v16_flat_ssa_dir_tus LIST_DIRECTORIES false
+        RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "${_V16_SRC_DIR}/flat_ssa/*.cpp")
+    if(_v16_flat_ssa_dir_tus)
+        list(SORT _v16_flat_ssa_dir_tus)
+        list(APPEND _V16_SOURCES ${_v16_flat_ssa_dir_tus})
+    endif()
     foreach(_v16_tu
+        ${_V16_SRC_DIR}/flat_ssa.cpp
         ${_V16_SRC_DIR}/flat_ssa_ops.cpp
         ${_V16_SRC_DIR}/flat_ssa_calls.cpp
         ${_V16_SRC_DIR}/flat_ssa_driver.cpp
@@ -310,7 +316,10 @@ if(V16_BUILD_PYEXT)
     endforeach()
     Python_add_library(_v16 MODULE WITH_SOABI ${_V16_SOURCES})
     v16_apply_warnings(_v16)
-    target_include_directories(_v16 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cpp/include)
+    target_include_directories(_v16 PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/cpp/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/${_V16_SRC_DIR}
+    )
     target_include_directories(_v16 SYSTEM PRIVATE ${HWY_INCLUDE_DIR})
     target_link_libraries(_v16 PRIVATE v16_substrate)
     if(TARGET stria::stria)
