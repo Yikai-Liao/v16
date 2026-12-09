@@ -56,7 +56,7 @@ inline SroaClassSchema inspect_sroa_class(PyTypeObject* tp) noexcept {
 }
 
 enum class BKind : uint8_t {
-    Scalar = 0, PyObj, VirtTuple, VirtStruct, VirtSlice, ListSliceView,
+    Scalar = 0, MaybeF64, PyObj, VirtTuple, VirtStruct, VirtSlice, ListSliceView,
     MethodTarget, RangeIter, ListIter, GenIter, IterPad, NullMarker
 };
 
@@ -120,6 +120,9 @@ struct BVal {
     }
     static BVal make_f64(uint16_t v, bool hc = false, double c = 0.0) {
         BVal b; b.kind = BKind::Scalar; b.vt = ValType::Float64; b.vreg = v; b.has_cf = hc; b.cf = c; return b;
+    }
+    static BVal make_maybe_f64(uint16_t fv, uint16_t obj_v) {
+        return {.kind = BKind::MaybeF64, .vt = ValType::Float64, .vreg = fv, .aux_v1 = obj_v};
     }
     static BVal make_bool(uint16_t v, bool hc = false, int64_t c = 0) {
         BVal b; b.kind = BKind::Scalar; b.vt = ValType::Bool; b.vreg = v; b.has_ci = hc; b.ci = c;

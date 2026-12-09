@@ -64,6 +64,15 @@ struct MixedSsaCompiler : MixedSsaState {
                                  [&] { return keep_in_nursery(cold_fn()); });
         return BVal::make_obj(out, nullptr, rtp);
     }
+    template <typename ColdFn>
+    BVal join_maybe_f64(uint16_t fast_f, uint16_t slow_lbl, ColdFn&& cold_fn) {
+        uint16_t out_f = mp.new_vreg(true), out_o = mp.new_vreg(false), done = mp.new_label();
+        mov_f64(out_f, fast_f); mov_imm(out_o, 0); mp.jmp(done, cur_line);
+        mp.mark(slow_lbl, cur_line);
+        emit_unbox_or_keep_maybe_f64(cold_fn(), out_f, out_o);
+        mp.mark(done, cur_line);
+        return BVal::make_maybe_f64(out_f, out_o);
+    }
     static constexpr HomeKind scalar_home(ValType vt) noexcept {
         return (vt == ValType::Float64) ? HomeKind::Float64
              : (vt == ValType::Bool)    ? HomeKind::Bool : HomeKind::Int64;
@@ -144,6 +153,8 @@ struct MixedSsaCompiler : MixedSsaState {
     uint16_t emit_checked_seq_index(uint16_t seq_v, uint16_t idx_v, uint16_t slow_lbl);
     uint16_t emit_array_f64_ptr(uint16_t arr_v, uint16_t idx_v, uint16_t slow_lbl);
     uint16_t emit_try_unbox_1digit_i64(uint16_t py_v, uint16_t slow_lbl);
+    void emit_unbox_or_keep_maybe_f64(uint16_t sr, uint16_t out_f, uint16_t out_obj);
+    uint16_t emit_guard_maybe_f64_operand(const BVal& v, uint16_t slow_lbl);
     BVal finish_i64_binop_ovf(int oparg, uint16_t ia, uint16_t ib, uint16_t fast_v, uint16_t ovf);
     BVal finish_i64_unary_ovf(uint16_t fast_v, uint16_t ovf_lbl, PyObject* (*rt_fn)(PyObject*),
                               const char* sym, const BVal& orig);

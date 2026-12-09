@@ -1058,6 +1058,126 @@ class TestV16Conformance(unittest.TestCase):
         vrep_kw = v16.verify(call_kw_method, [mixed_objs, 5])
         self.assertTrue(vrep_kw["ok"] and vrep_kw["compiled"])
 
+    def test_post_side_effect_maybe_f64_and_bytearray_ops(self):
+        class CounterBox:
+            def __init__(self):
+                self.hits = 0
+
+        class SymbolicVal:
+            def __init__(self, tag: str):
+                self.tag = tag
+
+            def __radd__(self, other):
+                return SymbolicVal(f"{other:.1f}+{self.tag}")
+
+            def __add__(self, other):
+                return SymbolicVal(f"{self.tag}+{other:.1f}")
+
+            def __rmul__(self, other):
+                return SymbolicVal(f"{other:.1f}*({self.tag})")
+
+            def __neg__(self):
+                return SymbolicVal(f"-({self.tag})")
+
+            def __truediv__(self, other):
+                return SymbolicVal(f"({self.tag})/{other:.1f}")
+
+            def __lt__(self, other):
+                return True
+
+            def __gt__(self, other):
+                return True
+
+            def __eq__(self, other):
+                return isinstance(other, SymbolicVal) and self.tag == other.tag
+
+        @v16.jit(warmup=1)
+        def stencil_step(a, b, denoms, box):
+            n = len(a)
+            peaks = 0
+            for i in range(1, n - 1):
+                box.hits += 1
+                ai, aim1, aip1, bi = a[i], a[i - 1], a[i + 1], b[i]
+                for j in range(1, n - 1):
+                    v = 0.2 * (ai[j] + ai[j - 1] + ai[j + 1] + aip1[j] + aim1[j])
+                    if -v < -0.5 and v > 0.5:
+                        peaks += 1
+                    bi[j] = v / denoms[j]
+            return peaks
+
+        def make_grid(n: int, bias: float):
+            return [[(r * 1.25 + c * 0.5 + bias) for c in range(n)] for r in range(n)]
+
+        for step in range(4):
+            ga, gb = make_grid(6, step * 0.25), make_grid(6, 0.1)
+            ra, rb = make_grid(6, step * 0.25), make_grid(6, 0.1)
+            den = [1.0, 2.0, 0.5, 4.0, 1.25, 1.0]
+            cb_j, cb_p = CounterBox(), CounterBox()
+            got = stencil_step(ga, gb, den, cb_j)
+            with v16.disabled():
+                exp = stencil_step(ra, rb, den, cb_p)
+            self.assertEqual(got, exp)
+            self.assertEqual(gb, rb)
+            self.assertEqual(cb_j.hits, cb_p.hits)
+
+        info = v16.inspect(stencil_step)
+        self.assertTrue(info["compiled"] and info["active"])
+        self.assertEqual(info["bailout_calls"], 0)
+
+        # Mid-grid custom __radd__/__add__/__rmul__/__neg__ object without side-effect replay
+        sym = SymbolicVal("S")
+        ga_s, gb_s = make_grid(4, 1.0), make_grid(4, 0.0)
+        ra_s, rb_s = make_grid(4, 1.0), make_grid(4, 0.0)
+        ga_s[1][2] = sym
+        ra_s[1][2] = sym
+        cb_sj, cb_sp = CounterBox(), CounterBox()
+        got_s = stencil_step(ga_s, gb_s, [1.0, 1.0, 1.0, 1.0], cb_sj)
+        with v16.disabled():
+            exp_s = stencil_step(ra_s, rb_s, [1.0, 1.0, 1.0, 1.0], cb_sp)
+        self.assertEqual(got_s, exp_s)
+        self.assertEqual(gb_s, rb_s)
+        self.assertEqual(cb_sj.hits, 2)
+
+        # Exact ZeroDivisionError after side effects without re-running loop prefix
+        ga_z, gb_z = make_grid(4, 1.0), make_grid(4, 0.0)
+        cb_z = CounterBox()
+        with self.assertRaises(ZeroDivisionError):
+            stencil_step(ga_z, gb_z, [1.0, 2.0, 0.0, 1.0], cb_z)
+        self.assertEqual(cb_z.hits, 1)
+
+        # Post-side-effect bytes/bytearray reads, writes, ValueError, and IndexError
+        @v16.jit(warmup=1)
+        def rw_bytearray(src: bytes, dst: bytearray, idx: int, val: int, box) -> int:
+            local_ba = bytearray(b"\x10\x20\x30")
+            box.hits += 1
+            local_ba[-1] = src[0] ^ 0x0F
+            dst[idx] = val
+            return src[-1] + dst[idx] + local_ba[2]
+
+        src_b = b"\x05\x09\x7f"
+        dst_b = bytearray(b"\x01\x02\x03\x04")
+        cb_b = CounterBox()
+        for k in range(4):
+            val_k = (k * 50) & 0xFF
+            exp_k = 0x7F + val_k + (0x05 ^ 0x0F)
+            self.assertEqual(rw_bytearray(src_b, dst_b, k, val_k, cb_b), exp_k)
+        self.assertEqual(bytes(dst_b), bytes([0, 50, 100, 150]))
+        self.assertEqual(rw_bytearray(src_b, dst_b, -1, 255, cb_b), 0x7F + 255 + (0x05 ^ 0x0F))
+        self.assertEqual(dst_b[3], 255)
+        self.assertTrue(v16.inspect(rw_bytearray)["compiled"])
+
+        for bad_val in (-1, 256):
+            before_hits = cb_b.hits
+            with self.assertRaises(ValueError):
+                rw_bytearray(src_b, dst_b, 0, bad_val, cb_b)
+            self.assertEqual(cb_b.hits, before_hits + 1)
+
+        for bad_idx in (4, -5):
+            before_hits = cb_b.hits
+            with self.assertRaises(IndexError):
+                rw_bytearray(src_b, dst_b, bad_idx, 42, cb_b)
+            self.assertEqual(cb_b.hits, before_hits + 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

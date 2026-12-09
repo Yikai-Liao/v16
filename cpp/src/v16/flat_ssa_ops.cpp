@@ -55,6 +55,26 @@ uint16_t MixedSsaCompiler::emit_try_unbox_1digit_i64(uint16_t py_v, uint16_t slo
     return res;
 }
 
+void MixedSsaCompiler::emit_unbox_or_keep_maybe_f64(uint16_t sr, uint16_t out_f, uint16_t out_obj) {
+    uint16_t not_f = mp.new_label(), done = mp.new_label();
+    emit_guard_type(sr, &PyFloat_Type, not_f, "PyFloat_Type");
+    mov_f64(out_f, mp.ld_f64(sr, abi::PYFLOAT_FVAL_OFF, cur_line));
+    emit_inline_decref(sr); mov_imm(out_obj, 0); mp.jmp(done, cur_line);
+    mp.mark(not_f, cur_line);
+    mov_f64(out_f, mp.imm_f64(0.0, cur_line)); mov_i64(out_obj, keep_in_nursery(sr));
+    mp.mark(done, cur_line);
+}
+
+uint16_t MixedSsaCompiler::emit_guard_maybe_f64_operand(const BVal& v, uint16_t slow_lbl) {
+    if (v.kind == BKind::Scalar) return to_f64(v);
+    if (v.kind == BKind::MaybeF64) {
+        br_nz(v.aux_v1, slow_lbl);
+        return v.vreg;
+    }
+    emit_guard_type(v.vreg, &PyFloat_Type, slow_lbl, "PyFloat_Type");
+    return mp.ld_f64(v.vreg, abi::PYFLOAT_FVAL_OFF, cur_line);
+}
+
 BVal MixedSsaCompiler::finish_i64_binop_ovf(int oparg, uint16_t ia, uint16_t ib, uint16_t fast_v,
                                             uint16_t ovf_lbl) {
     return join_boxed_obj(box_val(BVal::make_i64(fast_v)), ovf_lbl, [&] {
@@ -85,6 +105,14 @@ BVal MixedSsaCompiler::eval_unary_negative(const BVal& x) {
                           : finish_i64_unary_ovf(d, ovf_n, &PyNumber_Negative,
                                                  "PyNumber_Negative", x);
     }
+    if (x.kind == BKind::MaybeF64) {
+        uint16_t slow_n = mp.new_label(), fast_n = mp.new_vreg(true);
+        br_nz(x.aux_v1, slow_n); emit_u1(MachOp::NegF64, fast_n, x.vreg); ++unit.fast_ops;
+        return join_maybe_f64(fast_n, slow_n, [&] {
+            if (!no_observable_mutations) seen_side_effect = true;
+            return call_rt_nz(&PyNumber_Negative, "PyNumber_Negative", {x.aux_v1}, true);
+        });
+    }
     if (!no_observable_mutations) seen_side_effect = true;
     return BVal::make_obj(keep_in_nursery(call_rt_nz(&PyNumber_Negative, "PyNumber_Negative",
                                                      {box_val(x)})));
@@ -97,8 +125,9 @@ BVal MixedSsaCompiler::eval_binary_op(int oparg, BVal lhs, BVal rhs, uint8_t raw
             return keep_in_nursery(
                 call_rt_nz(&v16_rt_subscr, "v16_rt_subscr", {lhs.vreg, box_val(rhs)}, true));
         };
-        if (lhs.kind == BKind::PyObj && rhs.kind == BKind::Scalar && rhs.vt == ValType::Int64 &&
-            (lhs.exact_tp == &PyBytes_Type || lhs.exact_tp == &PyByteArray_Type) && can_bail()) {
+        if (lhs.kind == BKind::PyObj && rhs.kind == BKind::Scalar &&
+            (rhs.vt == ValType::Int64 || rhs.vt == ValType::Bool) &&
+            (lhs.exact_tp == &PyBytes_Type || lhs.exact_tp == &PyByteArray_Type)) {
             const bool is_ba = (lhs.exact_tp == &PyByteArray_Type);
             uint16_t slow_b = mp.new_label(), fast_b = mp.new_vreg(false);
             emit_guard_type(lhs.vreg, lhs.exact_tp, slow_b,
@@ -110,8 +139,17 @@ BVal MixedSsaCompiler::eval_binary_op(int oparg, BVal lhs, BVal rhs, uint8_t raw
                      .lhs = mp.bin_i64(MachOp::AddI64, base, idx, cur_line), .py_line = cur_line});
             ++unit.fast_ops;
             return BVal::make_i64(join_vreg(false, fast_b, slow_b, [&] {
-                return emit_unbox_i64(mp, subscr_cold(), ok_slot, lbl_bail_type, cur_line);
-            }));
+                uint16_t sn = subscr_cold();
+                if (can_bail()) return emit_unbox_i64(mp, sn, ok_slot, lbl_bail_type, cur_line);
+                uint16_t ndig = mp.bin_i64(MachOp::SarI64,
+                    mp.ld_i64(sn, abi::PYLONG_LV_TAG_OFF, cur_line), mp.imm_i64(3, cur_line),
+                    cur_line);
+                uint16_t d0 = mp.new_vreg(false);
+                mp.emit({.op = MachOp::LoadU32, .dst = d0, .lhs = sn,
+                         .imm32 = abi::PYLONG_OB_DIGIT_OFF, .py_line = cur_line});
+                return select_i64(mp.imm_i64(0, cur_line), d0,
+                                  cmp_i64(CondCode::Eq, ndig, mp.imm_i64(0, cur_line)));
+            }), false, 0, I64Bound::Fits29);
         }
         if (lhs.kind == BKind::VirtTuple && rhs.kind == BKind::Scalar &&
             rhs.vt == ValType::Int64 && rhs.has_ci) {
@@ -151,8 +189,9 @@ BVal MixedSsaCompiler::eval_binary_op(int oparg, BVal lhs, BVal rhs, uint8_t raw
                 }
             }
         }
-        if (lhs.kind == BKind::PyObj && rhs.kind == BKind::Scalar &&
-            (rhs.vt == ValType::Int64 || rhs.vt == ValType::Bool) &&
+        if (lhs.kind == BKind::PyObj &&
+            ((rhs.kind == BKind::Scalar && (rhs.vt == ValType::Int64 || rhs.vt == ValType::Bool)) ||
+             (rhs.kind == BKind::PyObj && rhs.exact_tp == &PyLong_Type)) &&
             (lhs.exact_tp == &PyList_Type || lhs.elem_vt != ValType::Unknown ||
              raw_op == BINARY_OP_SUBSCR_LIST_INT)) {
             const bool proven_f64 = lhs.elem_vt == ValType::Float64 && lhs.proven_list_f64 &&
@@ -165,7 +204,9 @@ BVal MixedSsaCompiler::eval_binary_op(int oparg, BVal lhs, BVal rhs, uint8_t raw
                 uint16_t nl = ((u_f64 || u_i64 || u_bool) && can_bail()) ? lbl_bail_type : slow_sub;
                 emit_guard_type(lhs.vreg, &PyList_Type, nl, "PyList_Type");
             }
-            uint16_t idx = emit_checked_seq_index(lhs.vreg, rhs.vreg, slow_sub);
+            uint16_t idx_in = (rhs.kind == BKind::Scalar)
+                ? rhs.vreg : emit_try_unbox_1digit_i64(rhs.vreg, slow_sub);
+            uint16_t idx = emit_checked_seq_index(lhs.vreg, idx_in, slow_sub);
             uint16_t raw_it = mp.ld_i64(emit_list_slot_ptr(lhs.vreg, idx), 0, cur_line);
             if (u_f64) {
                 emit_ssa_rec(SsaOp::LoadArrayF64, ValType::Float64);
@@ -392,6 +433,36 @@ BVal MixedSsaCompiler::eval_binary_op(int oparg, BVal lhs, BVal rhs, uint8_t raw
         }
     }
 
+    const auto is_f64_cand = [](const BVal& v) noexcept {
+        return v.kind == BKind::Scalar || v.kind == BKind::MaybeF64 ||
+               (v.kind == BKind::PyObj &&
+                (!v.exact_tp || v.exact_tp == &PyFloat_Type || v.exact_tp == &PyLong_Type));
+    };
+    if ((!can_bail() || lhs.kind == BKind::MaybeF64 || rhs.kind == BKind::MaybeF64) &&
+        (bop == 0 || bop == 10 || bop == 5 || bop == 11) && is_f64_cand(lhs) && is_f64_cand(rhs) &&
+        (lhs.kind == BKind::MaybeF64 || rhs.kind == BKind::MaybeF64 ||
+         (lhs.kind == BKind::Scalar && lhs.vt == ValType::Float64) ||
+         (rhs.kind == BKind::Scalar && rhs.vt == ValType::Float64) ||
+         raw_op == BINARY_OP_ADD_FLOAT || raw_op == BINARY_OP_SUBTRACT_FLOAT ||
+         raw_op == BINARY_OP_MULTIPLY_FLOAT)) {
+        uint16_t slow_f = mp.new_label();
+        uint16_t fa = emit_guard_maybe_f64_operand(lhs, slow_f);
+        uint16_t fb = emit_guard_maybe_f64_operand(rhs, slow_f);
+        if (bop == 11) mp.br_fcmp(CondCode::Eq, fb, mp.imm_f64(0.0, cur_line), lbl_raise_div0,
+                                  cur_line);
+        MachOp mop = (bop == 0) ? MachOp::AddF64 : (bop == 10) ? MachOp::SubF64
+                   : (bop == 5) ? MachOp::MulF64 : MachOp::DivF64;
+        emit_ssa_rec((bop == 0) ? SsaOp::AddF64 : (bop == 10) ? SsaOp::SubF64
+                   : (bop == 5) ? SsaOp::MulF64 : SsaOp::DivF64, ValType::Float64);
+        ++unit.fast_ops;
+        return join_maybe_f64(mp.bin_f64(mop, fa, fb, cur_line), slow_f, [&] {
+            uint16_t lo = box_val(lhs), ro = box_val(rhs);
+            if (!no_observable_mutations) seen_side_effect = true;
+            return call_rt_nz(&v16_rt_binop, "v16_rt_binop",
+                              {mp.imm_i64(oparg, cur_line), lo, ro}, true);
+        });
+    }
+
     auto finish_fast_binop_obj = [&](uint16_t fast_o, uint16_t slow_lbl) {
         ++unit.fast_ops;
         return join_boxed_obj(fast_o, slow_lbl, [&] {
@@ -483,6 +554,27 @@ BVal MixedSsaCompiler::eval_compare_op(int oparg, BVal lhs, BVal rhs, uint8_t ra
         return call_rt_nonneg(&v16_rt_richcmp, "v16_rt_richcmp",
                               {box_val(lhs), box_val(rhs), mp.imm_i64(idx, cur_line)}, cold);
     };
+    const auto is_f64_cmp_cand = [](const BVal& v) noexcept {
+        if (v.kind == BKind::MaybeF64) return true;
+        if (v.kind == BKind::PyObj)
+            return !v.exact_tp || v.exact_tp == &PyFloat_Type || v.exact_tp == &PyLong_Type;
+        if (v.kind != BKind::Scalar) return false;
+        return v.vt == ValType::Float64 || v.vt == ValType::Bool ||
+               (v.has_ci && v.ci >= -(1LL << 53) && v.ci <= (1LL << 53)) ||
+               (v.i64_bound != I64Bound::Unknown && uint8_t(v.i64_bound) <= 3u);
+    };
+    if (idx <= 5 && force_bool && !(lhs.kind == BKind::Scalar && rhs.kind == BKind::Scalar) &&
+        is_f64_cmp_cand(lhs) && is_f64_cmp_cand(rhs) &&
+        (lhs.kind == BKind::MaybeF64 || rhs.kind == BKind::MaybeF64 || raw_op == COMPARE_OP_FLOAT ||
+         (lhs.kind == BKind::Scalar && lhs.vt == ValType::Float64) ||
+         (rhs.kind == BKind::Scalar && rhs.vt == ValType::Float64))) {
+        uint16_t slow_fc = mp.new_label();
+        uint16_t fa = emit_guard_maybe_f64_operand(lhs, slow_fc);
+        uint16_t fb = emit_guard_maybe_f64_operand(rhs, slow_fc);
+        emit_ssa_rec(SsaOp::CmpF64, ValType::Bool); ++unit.fast_ops;
+        return BVal::make_bool(join_vreg(false, cmp_f64(kCc[idx], fa, fb), slow_fc,
+                                         [&] { return richcmp_bool(true); }));
+    }
     if (!can_bail() && idx <= 5 && force_bool &&
         ((lhs.kind == BKind::PyObj &&
           (rhs.kind == BKind::PyObj || (rhs.kind == BKind::Scalar && rhs.vt == ValType::Int64))) ||
@@ -542,7 +634,9 @@ bool MixedSsaCompiler::eval_store_subscr(const BVal& cont, const BVal& sub, cons
         uint16_t idx = emit_checked_seq_index(cont.vreg, sub.vreg, fallback_s);
         uint16_t slot_p = emit_list_slot_ptr(cont.vreg, idx);
         uint16_t old_o = mp.ld_i64(slot_p, 0, cur_line);
-        if (val.kind == BKind::Scalar && val.vt == ValType::Float64) {
+        if ((val.kind == BKind::Scalar && val.vt == ValType::Float64) ||
+            val.kind == BKind::MaybeF64) {
+            if (val.kind == BKind::MaybeF64) br_nz(val.aux_v1, fallback_s);
             uint16_t slow_s = mp.new_label();
             emit_guard_type(old_o, &PyFloat_Type, slow_s, "PyFloat_Type");
             emit_branch_if_refcnt_not_one(old_o, slow_s);
@@ -564,6 +658,26 @@ bool MixedSsaCompiler::eval_store_subscr(const BVal& cont, const BVal& sub, cons
         (void)call_rt_nz(&v16_rt_store_subscr, "v16_rt_store_subscr",
                          {cont.vreg, box_val(sub), box_val(val)}, true);
         mp.mark(s_done, cur_line);
+        return true;
+    }
+    if (cont.kind == BKind::PyObj &&
+        (cont.exact_tp == &PyByteArray_Type || (!cont.exact_tp && raw_op == STORE_SUBSCR)) &&
+        sub.kind == BKind::Scalar && (sub.vt == ValType::Int64 || sub.vt == ValType::Bool) &&
+        val.kind == BKind::Scalar && (val.vt == ValType::Int64 || val.vt == ValType::Bool)) {
+        uint16_t slow_ba = mp.new_label(), ba_done = mp.new_label();
+        emit_guard_type(cont.vreg, &PyByteArray_Type, slow_ba, "PyByteArray_Type");
+        uint16_t idx = emit_checked_seq_index(cont.vreg, sub.vreg, slow_ba);
+        if (val.vt != ValType::Bool) {
+            mp.br_cmp_imm(CondCode::Lt, val.vreg, 0, slow_ba, cur_line);
+            mp.br_cmp_imm(CondCode::Gt, val.vreg, 255, slow_ba, cur_line);
+        }
+        uint16_t base = mp.ld_i64(cont.vreg, abi::PYBYTEARRAY_START_OFF, cur_line);
+        mp.emit({.op = MachOp::StoreU8, .lhs = mp.bin_i64(MachOp::AddI64, base, idx, cur_line),
+                 .rhs = val.vreg, .py_line = cur_line});
+        ++unit.fast_ops; mp.jmp(ba_done, cur_line); mp.mark(slow_ba, cur_line);
+        (void)call_rt_nz(&v16_rt_store_subscr, "v16_rt_store_subscr",
+                         {cont.vreg, box_val(sub), box_val(val)}, true);
+        mp.mark(ba_done, cur_line);
         return true;
     }
     ++unit.generic_fallback_ops;
