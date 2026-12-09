@@ -49,9 +49,12 @@ constexpr bool has_op_flag(MachOp op, uint32_t flag) noexcept {
 constexpr bool is_returning_call(MachOp op) noexcept { return has_op_flag(op, mach_op_flags::CALL); }
 constexpr bool is_call_with_args(MachOp op) noexcept { return has_op_flag(op, mach_op_flags::CALL_WITH_ARGS); }
 constexpr bool is_branch_op(MachOp op) noexcept { return has_op_flag(op, mach_op_flags::BRANCH); }
-constexpr bool is_uncond_term(MachOp op) noexcept { return has_op_flag(op, mach_op_flags::UNCOND_TERM); }
-constexpr bool is_two_addr_op(MachOp op) noexcept { return has_op_flag(op, mach_op_flags::TWO_ADDR_X64); }
-constexpr bool is_simd_op(MachOp op) noexcept { return has_op_flag(op, mach_op_flags::SIMD_OP); }
+constexpr bool is_uncond_term(MachOp op) noexcept {
+    return has_op_flag(op, mach_op_flags::UNCOND_TERM);
+}
+constexpr bool is_two_addr_op(MachOp op) noexcept {
+    return has_op_flag(op, mach_op_flags::TWO_ADDR_X64);
+}
 
 constexpr uint16_t read_aux_vreg(const MachInst& ins) noexcept {
     return (K_MACH_OP_TABLE[static_cast<uint8_t>(ins.op)].aux_bank != OpBank::None) ? ins.fn_vreg : kInvalidVReg;
@@ -76,8 +79,7 @@ void for_each_live_vreg(const uint64_t* row, size_t words, uint16_t nv, uint16_t
 
 constexpr bool bank_matches(VRegBank actual, OpBank want) noexcept {
     return (want == OpBank::Gpr64 && actual == VRegBank::Gpr64) ||
-           (want == OpBank::Fpr64 && actual == VRegBank::Fpr64) ||
-           (want == OpBank::Vec && actual == VRegBank::Vec);
+           (want == OpBank::Fpr64 && actual == VRegBank::Fpr64);
 }
 
 constexpr bool is_remat_op(const MachInst& ins) noexcept {
@@ -87,8 +89,6 @@ constexpr bool is_remat_op(const MachInst& ins) noexcept {
         case MachOp::LoadConstF64:
         case MachOp::StackSlotAddr:
             return true;
-        case MachOp::VecSplat:
-            return ins.lhs == kInvalidVReg;
         default:
             return false;
     }
@@ -105,8 +105,6 @@ constexpr bool is_commutative_op(MachOp op) noexcept {
         case MachOp::MulI64Ovf:
         case MachOp::AddF64:
         case MachOp::MulF64:
-        case MachOp::VecAdd:
-        case MachOp::VecMul:
             return true;
         default:
             return false;
@@ -122,52 +120,6 @@ const char* fmt_verify_err(CompileArena& arena, const char* fallback, const char
     const auto len = static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(buf) - 1)));
     const char* s = arena.dup_cstr({buf, len});
     return s ? s : fallback;
-}
-
-bool verify_vec_inst(CompileArena& arena, const MachInst& ins, uint32_t idx, CompileOptions opts,
-                     const char*& err) noexcept {
-    auto req = [&](bool cond, const char* tag) noexcept {
-        if (!cond) err = fmt_verify_err(arena, tag, "%s_AT_%u", tag, idx);
-        return cond;
-    };
-    if (!req(opts.simd_mode != SimdMode::None, "VERIFY_SIMD_MODE_NONE") ||
-        !req(ins.aux <= static_cast<uint8_t>(VecElem::F64), "VERIFY_VEC_ELEM_OOB")) {
-        return false;
-    }
-    const auto elem = static_cast<VecElem>(ins.aux);
-    const bool has_dl = ins.dst != kInvalidVReg && ins.lhs != kInvalidVReg;
-    const bool has_dlr = has_dl && ins.rhs != kInvalidVReg;
-
-    switch (ins.op) {
-        case MachOp::VecMov:
-        case MachOp::VecLoad:
-            return req(has_dl, "VERIFY_VEC_OPERAND_MISSING");
-        case MachOp::VecStore:
-            return req(ins.lhs != kInvalidVReg && ins.rhs != kInvalidVReg,
-                       "VERIFY_VEC_OPERAND_MISSING");
-        case MachOp::VecSplat:
-            return req(ins.dst != kInvalidVReg, "VERIFY_VEC_OPERAND_MISSING");
-        case MachOp::VecAdd:
-        case MachOp::VecSub:
-            return req(has_dlr, "VERIFY_VEC_OPERAND_MISSING");
-        case MachOp::VecMul:
-        case MachOp::VecDiv:
-        case MachOp::VecMin:
-        case MachOp::VecMax:
-            return req(has_dlr, "VERIFY_VEC_OPERAND_MISSING") &&
-                   req(elem == VecElem::F64, "VERIFY_VEC_FP_ELEM_INVALID");
-        case MachOp::VecFma:
-            return req(has_dlr && ins.fn_vreg != kInvalidVReg, "VERIFY_VEC_OPERAND_MISSING") &&
-                   req(elem == VecElem::F64 && ins.pad_ <= 1u, "VERIFY_VEC_FMA_ELEM_INVALID") &&
-                   req(opts.allow_fma, "VERIFY_VEC_FMA_DISABLED") &&
-                   req(opts.simd_mode != SimdMode::Sse2_128, "VERIFY_VEC_SSE2_UNSUPPORTED");
-        case MachOp::VecReduceAdd:
-            return req(has_dl, "VERIFY_VEC_OPERAND_MISSING") &&
-                   (elem == VecElem::I64 ||
-                    req(opts.allow_fp_reassoc, "VERIFY_VEC_REDUCE_F64_DISABLED"));
-        default:
-            return true;
-    }
 }
 
 void build_hot_cold_layout(const MachProgram& prog, ArenaVec<LayoutBlock>& out) noexcept {
@@ -261,22 +213,14 @@ bool verify_mach_program(const MachProgram& prog, TargetArch arch, CompileOption
         err = "VERIFY_SIMD_MODE_ARCH_MISMATCH";
         return false;
     }
-    if (prog.vreg_banks.size() != prog.num_vregs) { err = "VERIFY_VREG_TABLE_MISMATCH"; return false; }
-    if (prog.insts.empty()) { err = "VERIFY_EMPTY_PROGRAM"; return false; }
-    if (prog.num_params > prog.num_vregs || prog.num_params > kMaxCallArgs) { err = "VERIFY_PARAMS_OOB"; return false; }
-    for (uint8_t p = 0; p < prog.num_params; ++p) {
-        if (prog.vreg_bank(p) == VRegBank::Vec) {
-            err = fmt_verify_err(arena, "VERIFY_PARAM_BANK_INVALID", "VERIFY_PARAM_BANK_INVALID_V%u", p);
-            return false;
-        }
+    if (prog.vreg_banks.size() != prog.num_vregs) {
+        err = "VERIFY_VREG_TABLE_MISMATCH";
+        return false;
     }
-    if (opts.simd_mode == SimdMode::None) {
-        for (uint16_t v = 0; v < prog.num_vregs; ++v) {
-            if (prog.vreg_bank(v) == VRegBank::Vec) {
-                err = "VERIFY_SIMD_MODE_NONE";
-                return false;
-            }
-        }
+    if (prog.insts.empty()) { err = "VERIFY_EMPTY_PROGRAM"; return false; }
+    if (prog.num_params > prog.num_vregs || prog.num_params > kMaxCallArgs) {
+        err = "VERIFY_PARAMS_OOB";
+        return false;
     }
     if (prog.tls_vreg != kInvalidVReg) {
         if (!prog.needs_tls || prog.tls_vreg >= prog.num_vregs || prog.vreg_bank(prog.tls_vreg) != VRegBank::Gpr64) {
@@ -322,10 +266,8 @@ bool verify_mach_program(const MachProgram& prog, TargetArch arch, CompileOption
             return false;
         }
         if (ins.op == MachOp::StackSlotAddr) {
-            const bool vec_slot = MachProgram::is_aligned32_slot_off(ins.imm32);
-            const uint32_t cap = vec_slot ? prog.vec_scratch_bytes() : prog.scratch_bytes();
-            const int32_t r_off = vec_slot ? prog.resolve_aligned32_slot_offset(ins.imm32)
-                                           : prog.resolve_slot_offset(ins.imm32);
+            const uint32_t cap = prog.scratch_bytes();
+            const int32_t r_off = prog.resolve_slot_offset(ins.imm32);
             if (r_off < 0 || static_cast<uint32_t>(r_off) + 8u > cap) {
                 err = fmt_verify_err(arena, "VERIFY_STACK_SLOT_OOB",
                                      "VERIFY_STACK_SLOT_OOB_%d_CAP_%u", ins.imm32, cap);
@@ -358,11 +300,8 @@ bool verify_mach_program(const MachProgram& prog, TargetArch arch, CompileOption
                 return false;
             }
         }
-        if (is_simd_op(ins.op) && !verify_vec_inst(arena, ins, i, opts, err)) {
-            return false;
-        }
         if (!chk_v(ins.dst, mach_op_dst_bank(ins), i) ||
-            !chk_v(ins.lhs, mach_op_lhs_bank(ins), i) ||
+            !chk_v(ins.lhs, desc.lhs_bank, i) ||
             !chk_v(ins.rhs, desc.rhs_bank, i) ||
             !chk_v(read_aux_vreg(ins), desc.aux_bank, i)) {
             return false;
@@ -377,11 +316,6 @@ bool verify_mach_program(const MachProgram& prog, TargetArch arch, CompileOption
                 if (av == kInvalidVReg || av >= prog.num_vregs) {
                     err = fmt_verify_err(arena, "VERIFY_CALL_ARG_OOB",
                                          "VERIFY_CALL_ARG_OOB_AT_%u", i);
-                    return false;
-                }
-                if (prog.vreg_bank(av) == VRegBank::Vec) {
-                    err = fmt_verify_err(arena, "VERIFY_CALL_ARG_BANK",
-                                         "VERIFY_CALL_ARG_BANK_AT_%u", i);
                     return false;
                 }
             }
@@ -401,7 +335,7 @@ bool verify_mach_program(const MachProgram& prog, TargetArch arch, CompileOption
     return true;
 }
 
-void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, CompileOptions opts,
+void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec,
                         AllocPlan& plan) noexcept {
     CompileArena& arena = prog.arena();
     const uint16_t nv = prog.num_vregs;
@@ -413,16 +347,10 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
     build_hot_cold_layout(prog, plan.layout);
     if (arena.oom()) return;
 
-    bool has_vec = false;
     for (uint16_t v = 0; v < nv; ++v) {
         const VRegBank bank = prog.vreg_bank(v);
-        if (bank == VRegBank::Vec) has_vec = true;
         plan.vregs[v] = {v, bank, bank == VRegBank::Fpr64, false, 0xFF, 0, ninst, 0};
     }
-    for (uint32_t i = 0; i < ninst && !has_vec; ++i) {
-        if (is_simd_op(prog.insts[i].op)) has_vec = true;
-    }
-    plan.uses_ymm256 = (opts.simd_mode == SimdMode::Avx2_256) && has_vec;
 
     if (ninst == 0 || nv == 0) return;
 
@@ -621,7 +549,7 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
     // 4. Single backward pass per BB: exact intervals (EarlyUse=2*i, LateDef=2*i+1),
     //    MIR spill weights, TPDE remat candidates, call-live bitsets, and coalesce hints.
     ArenaVec<uint32_t> ev_start(arena), ev_end(arena), spill_weight(arena);
-    ArenaVec<uint32_t> hot_xcalls(arena), any_xcalls(arena), forbidden_gpr(arena);
+    ArenaVec<uint32_t> hot_xcalls(arena), forbidden_gpr(arena);
     ArenaVec<uint32_t> def_count(arena), single_def_idx(arena);
     ArenaVec<int8_t> pref_reg(arena);
     ArenaVec<uint16_t> coalesce_src(arena), coalesce_peer(arena), order(arena);
@@ -635,7 +563,6 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
     }
     if (!ev_start.resize(nv, max_ev) || !ev_end.resize_zeroed(nv) ||
         !spill_weight.resize_zeroed(nv) || !hot_xcalls.resize_zeroed(nv) ||
-        !any_xcalls.resize_zeroed(nv) ||
         !forbidden_gpr.resize(nv, prog.needs_tls ? (1u << spec.tls_gpr) : 0u) ||
         !def_count.resize_zeroed(nv) || !single_def_idx.resize(nv, K_NO_REMAT) ||
         !pref_reg.resize(nv, int8_t(-1)) || !coalesce_src.resize(nv, kInvalidVReg) ||
@@ -692,10 +619,10 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
                 uint64_t* cl_row = &call_live[static_cast<size_t>(inst_to_call_slot[i]) * words];
                 std::memcpy(cl_row, cur_live.data(), words * sizeof(uint64_t));
                 clr_bit(cl_row, ins.dst);
-                for_each_live_vreg(cl_row, words, nv, kInvalidVReg, [&](uint16_t v) {
-                    ++any_xcalls[v];
-                    if (!is_cold) ++hot_xcalls[v];
-                });
+                if (!is_cold) {
+                    for_each_live_vreg(cl_row, words, nv, kInvalidVReg,
+                                       [&](uint16_t v) { ++hot_xcalls[v]; });
+                }
             }
 
             // x86-64 variable shifts clobber rcx (reg 1).
@@ -708,26 +635,20 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
                                    [&](uint16_t v) { forbidden_gpr[v] |= (1u << 1); });
             }
 
-            // Record coalesce hints when the preferred source operand is dead after `i` (remaining_uses == 0).
+            // Record coalesce hints when preferred source operand is dead after `i`.
             if (ins.dst < nv && coalesce_src[ins.dst] == kInvalidVReg) {
-                const uint32_t op_flags = K_MACH_OP_TABLE[static_cast<uint8_t>(ins.op)].flags;
-                const bool want_aux = (op_flags & mach_op_flags::COALESCE_AUX) != 0u;
-                const bool x64_two_addr = (spec.arch == TargetArch::X86_64) && is_two_addr_op(ins.op) &&
-                                          (!is_simd_op(ins.op) || opts.simd_mode == SimdMode::Sse2_128);
-                const bool copy_like = (ins.op == MachOp::MovReg || ins.op == MachOp::MovF64 ||
-                                        ins.op == MachOp::VecMov);
+                const bool x64_two_addr =
+                    (spec.arch == TargetArch::X86_64) && is_two_addr_op(ins.op);
+                const bool copy_like = (ins.op == MachOp::MovReg || ins.op == MachOp::MovF64);
                 auto dead_same_bank = [&](uint16_t cand) noexcept -> bool {
                     return cand < nv && cand != ins.dst && cand != prog.tls_vreg &&
                            prog.vreg_bank(cand) == prog.vreg_bank(ins.dst) &&
                            !test_bit(cur_live.data(), cand);
                 };
-                const bool three_addr_or_comm = spec.arch == TargetArch::ARM64 ||
-                    opts.simd_mode == SimdMode::Avx2_256 || is_commutative_op(ins.op);
+                const bool three_addr_or_comm =
+                    (spec.arch == TargetArch::ARM64) || is_commutative_op(ins.op);
                 uint16_t csrc = kInvalidVReg;
-                if (want_aux && dead_same_bank(aux_v)) {
-                    csrc = aux_v;
-                } else if ((x64_two_addr || copy_like || three_addr_or_comm) &&
-                           dead_same_bank(ins.lhs)) {
+                if ((x64_two_addr || copy_like || three_addr_or_comm) && dead_same_bank(ins.lhs)) {
                     csrc = ins.lhs;
                 } else if (three_addr_or_comm && dead_same_bank(ins.rhs)) {
                     csrc = ins.rhs;
@@ -843,7 +764,7 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
     ArenaVec<OccNode> occ_nodes(arena);
     if (!occ_nodes.reserve(nv)) return;
 
-    auto allocate_pool = [&](bool fp_vec_pool, const uint8_t* regs, uint8_t nregs, uint32_t cmask,
+    auto allocate_pool = [&](bool fp_pool, const uint8_t* regs, uint8_t nregs, uint32_t cmask,
                              uint32_t& used_c) noexcept {
         uint32_t pool_mask = 0;
         for (uint8_t k = 0; k < nregs; ++k) pool_mask |= (1u << regs[k]);
@@ -853,7 +774,8 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
 
         auto can_use = [&](uint8_t r, uint32_t s, uint32_t e, uint32_t forb) noexcept -> bool {
             if (!((pool_mask >> r) & 1u) || ((forb >> r) & 1u)) return false;
-            for (int32_t cur = occ_head[r]; cur >= 0; cur = occ_nodes[static_cast<size_t>(cur)].next) {
+            for (int32_t cur = occ_head[r]; cur >= 0;
+                 cur = occ_nodes[static_cast<size_t>(cur)].next) {
                 const auto& iv = occ_nodes[static_cast<size_t>(cur)];
                 if (!(iv.end < s || e < iv.start)) return false;
             }
@@ -867,15 +789,12 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
             const int32_t nid = static_cast<int32_t>(occ_nodes.size());
             if (!occ_nodes.push_back(OccNode{ev_start[v], ev_end[v], occ_head[ch]})) return false;
             occ_head[ch] = nid;
-            if ((cmask >> ch) & 1u) {
-                used_c |= (1u << ch);
-                if (vi.bank == VRegBank::Vec) plan.used_callee_vec |= (1u << ch);
-            }
+            if ((cmask >> ch) & 1u) used_c |= (1u << ch);
             return true;
         };
 
         auto in_pool = [&](VRegBank b) noexcept {
-            return fp_vec_pool ? (b != VRegBank::Gpr64) : (b == VRegBank::Gpr64);
+            return fp_pool ? (b == VRegBank::Fpr64) : (b == VRegBank::Gpr64);
         };
         auto pick_reg = [&](uint32_t mask, uint32_t s, uint32_t e, uint32_t forb) noexcept -> int {
             if ((mask & pool_mask) == 0u) return -1;
@@ -891,8 +810,7 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
             auto& vi = plan.vregs[v];
             if (!in_pool(vi.bank)) continue;
 
-            const bool is_vec = (vi.bank == VRegBank::Vec);
-            const uint32_t hc = is_vec ? any_xcalls[v] : hot_xcalls[v];
+            const uint32_t hc = hot_xcalls[v];
             const uint32_t forb = (vi.bank == VRegBank::Gpr64) ? forbidden_gpr[v] : 0u;
             const uint32_t s = ev_start[v];
             const uint32_t e = ev_end[v];
@@ -912,16 +830,13 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
 
             if (hint >= 0) {
                 const bool hint_callee = ((cmask >> hint) & 1u) != 0u;
-                // Vec on ARM64 always saves full q via `sv.vec` across calls, so caller-saved is preferred.
-                const bool ok_for_calls = is_vec
-                    ? (!hint_callee || hc == 0u)
-                    : ((hc == 0u) ? !hint_callee : (hint_callee || cmask == 0u));
+                const bool ok_for_calls = (hc == 0u) ? !hint_callee : (hint_callee || cmask == 0u);
                 if (ok_for_calls && can_use(uint8_t(hint), s, e, forb)) ch = hint;
             }
 
             // 2. Hot-call scalar -> callee-saved; 3. caller-saved; 4. fallback callee-saved.
-            if (ch < 0 && !is_vec && hc > 0u) ch = pick_reg(cmask, s, e, forb);
-            if (ch < 0 && (is_vec || hc == 0u || spill_weight[v] > hc * 2u))
+            if (ch < 0 && hc > 0u) ch = pick_reg(cmask, s, e, forb);
+            if (ch < 0 && (hc == 0u || spill_weight[v] > hc * 2u))
                 ch = pick_reg(~cmask, s, e, forb);
             if (ch < 0) ch = pick_reg(cmask, s, e, forb);
 
@@ -958,40 +873,32 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
     allocate_pool(true, spec.alloc_fprs.data(), spec.num_alloc_fprs, spec.callee_saved_fpr_mask, plan.used_callee_fpr);
     if (arena.oom()) return;
 
-    // Assign compact spill offsets (8B scalar slots vs vb-byte aligned vector slots).
-    const uint32_t vb = simd_vec_bytes(opts.simd_mode);
+    // Assign compact 8B spill offsets.
     for (uint16_t v = 0; v < nv; ++v) {
         auto& vi = plan.vregs[v];
         if (!vi.spilled || plan.is_remat(v)) continue;
-        if (vi.bank == VRegBank::Vec) {
-            vi.spill_offset = int32_t((plan.num_vec_spill_slots++) * (vb > 0u ? vb : 16u));
-        } else {
-            vi.spill_offset = int32_t((plan.num_spill_slots++) * 8u);
-        }
+        vi.spill_offset = static_cast<int32_t>((plan.num_spill_slots++) * 8u);
     }
 
-    // Compute exact per-call `CallSaveMasks{gpr, fpr64, vec}`.
+    // Compute exact per-call `CallSaveMasks{gpr, fpr64}`.
     for (uint32_t ci = 0; ci < all_calls.size(); ++ci) {
         const uint32_t cp = all_calls[ci];
         const uint64_t* cl_row = &call_live[size_t(ci) * words];
-        uint32_t gm = 0, fm = 0, vm = 0;
+        uint32_t gm = 0, fm = 0;
         for (const auto& vi : plan.vregs) {
             if (vi.spilled || vi.phys_reg == 0xFF) continue;
             if (((cl_row[vi.vreg >> 6] >> (vi.vreg & 63)) & 1ULL) == 0ULL) continue;
-            if (vi.bank == VRegBank::Gpr64 && !((spec.callee_saved_gpr_mask >> vi.phys_reg) & 1u)) {
+            if (vi.bank == VRegBank::Gpr64 &&
+                !((spec.callee_saved_gpr_mask >> vi.phys_reg) & 1u)) {
                 gm |= (1u << vi.phys_reg);
-            } else if (vi.bank == VRegBank::Fpr64 && !((spec.callee_saved_fpr_mask >> vi.phys_reg) & 1u)) {
+            } else if (vi.bank == VRegBank::Fpr64 &&
+                       !((spec.callee_saved_fpr_mask >> vi.phys_reg) & 1u)) {
                 fm |= (1u << vi.phys_reg);
-            } else if (vi.bank == VRegBank::Vec) {
-                // Always save full 128b/256b Vec register across calls (including ARM64 q8..q15!).
-                vm |= (1u << vi.phys_reg);
             }
         }
-        plan.call_saves[cp] = {gm, fm, vm};
+        plan.call_saves[cp] = {gm, fm};
         const uint32_t cnt = uint32_t(__builtin_popcount(gm) + __builtin_popcount(fm));
-        const uint32_t vcnt = uint32_t(__builtin_popcount(vm));
         if (cnt > plan.max_call_save_slots) plan.max_call_save_slots = cnt;
-        if (vcnt > plan.max_vec_call_save_slots) plan.max_vec_call_save_slots = vcnt;
     }
 }
 
@@ -1011,7 +918,7 @@ CompiledArtifact compile_mach_program(
 
     const RuntimeArchSpec spec = get_arch_spec(arch);
     detail::AllocPlan plan(arena);
-    detail::allocate_registers(prog, spec, opts, plan);
+    detail::allocate_registers(prog, spec, plan);
     if (arena.oom()) {
         out.error = "COMPILE_ARENA_OOM";
         return out;
@@ -1027,8 +934,11 @@ CompiledArtifact compile_mach_program(
         }
     }
 
-    if (arch == TargetArch::X86_64) detail::compile_x86_64(prog, spec, plan, opts, out, inspect_out);
-    else                            detail::compile_arm64(prog, spec, plan, opts, out, inspect_out);
+    if (arch == TargetArch::X86_64) {
+        detail::compile_x86_64(prog, spec, plan, opts, out, inspect_out);
+    } else {
+        detail::compile_arm64(prog, spec, plan, out, inspect_out);
+    }
 
     if (arena.oom() && out.ok()) {
         out.error = "COMPILE_ARENA_OOM";
