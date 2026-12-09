@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <utility>
 
 #include <Python.h>
@@ -198,47 +199,33 @@ int extract_inline_keys(PyTypeObject* tp, PyObject** out_names, int max_names) n
 }
 
 bool init_inline_values(
-    PyObject* obj, PyTypeObject* tp, PyObject* const* names, PyObject* const* fields, int64_t k) noexcept {
+    [[maybe_unused]] PyObject* obj, [[maybe_unused]] PyTypeObject* tp,
+    [[maybe_unused]] PyObject* const* names, [[maybe_unused]] PyObject* const* fields,
+    [[maybe_unused]] int64_t k) noexcept {
 #if !defined(Py_GIL_DISABLED)
-    if (!obj || !tp || !names || !fields || k < 0) return false;
-    if (!((tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) &&
-          (tp->tp_flags & Py_TPFLAGS_HEAPTYPE) &&
-          tp->tp_setattro == PyObject_GenericSetAttr &&
-          _PyObject_GetManagedDict(obj) == nullptr)) {
+    if (!names || !fields || k < 0 || !tp || tp->tp_setattro != PyObject_GenericSetAttr) {
         return false;
     }
-    PyDictValues* dv = _PyObject_InlineValues(obj);
-    PyDictKeysObject* dk = reinterpret_cast<PyHeapTypeObject*>(tp)->ht_cached_keys;
-    if (!dv || !dv->valid || !dk || !DK_IS_UNICODE(dk) ||
-        k > static_cast<int64_t>(dv->capacity) || k > static_cast<int64_t>(dk->dk_nentries)) {
+    PyDictValues* dv = valid_unmaterialized_dv(obj, tp);
+    PyDictKeysObject* dk = dv ? unicode_inline_keys(tp) : nullptr;
+    if (!dk || k > static_cast<int64_t>(dv->capacity) ||
+        k > static_cast<int64_t>(dk->dk_nentries)) {
         return false;
     }
     PyDictUnicodeEntry* entries = DK_UNICODE_ENTRIES(dk);
     for (int64_t i = 0; i < k; ++i) {
         PyObject* ek = entries[i].me_key;
         PyObject* nk = names[i];
-        if (!ek || !nk ||
-            (ek != nk && (!PyUnicode_CheckExact(ek) || !PyUnicode_CheckExact(nk) || PyUnicode_Compare(ek, nk) != 0))) {
+        if (!ek || !nk || (ek != nk && (!PyUnicode_CheckExact(ek) || !PyUnicode_CheckExact(nk) ||
+                                        PyUnicode_Compare(ek, nk) != 0))) {
             return false;
         }
     }
     for (int64_t i = 0; i < k; ++i) {
-        PyObject* v = Py_NewRef(fields[i]);
-        PyObject* old = dv->values[i];
-        dv->values[i] = v;
-        if (old) {
-            Py_DECREF(old);
-        } else {
-            _PyDictValues_AddToInsertionOrder(dv, static_cast<Py_ssize_t>(i));
-        }
+        assign_inline_slot(dv, &dv->values[i], static_cast<Py_ssize_t>(i), Py_NewRef(fields[i]));
     }
     return true;
 #else
-    (void)obj;
-    (void)tp;
-    (void)names;
-    (void)fields;
-    (void)k;
     return false;
 #endif
 }
@@ -396,6 +383,112 @@ bool has_default_swar_descriptors(PyTypeObject* tp) noexcept {
         if (!same) return false;
     }
     return true;
+}
+
+namespace {
+
+struct ArrayDescrCache {
+    PyTypeObject* tp = nullptr;
+    CoreArrayDescr entries[NUM_ARRAY_NUMERIC_DESCRS]{};
+};
+
+const ArrayDescrCache* ensure_array_descr_cache() noexcept {
+    static std::atomic<const ArrayDescrCache*> s_cache{nullptr};
+    if (const auto* hit = s_cache.load(std::memory_order_acquire)) return hit;
+
+    using v16::substrate::SpanDType;
+    using v16::substrate::span_dtype_elem_bytes;
+    static constexpr struct {
+        char tc;
+        SpanDType dt;
+    } SPECS[NUM_ARRAY_NUMERIC_DESCRS] = {
+        {'b', SpanDType::I8}, {'B', SpanDType::U8}, {'h', SpanDType::I16}, {'H', SpanDType::U16},
+        {'i', SpanDType::I32}, {'I', SpanDType::U32},
+        {'l', (sizeof(long) == 8u) ? SpanDType::I64 : SpanDType::I32},
+        {'L', (sizeof(unsigned long) == 8u) ? SpanDType::U64 : SpanDType::U32},
+        {'q', SpanDType::I64}, {'Q', SpanDType::U64}, {'f', SpanDType::F32}, {'d', SpanDType::F64},
+    };
+
+    PyObject* mod = PyImport_ImportModule("array");
+    PyObject* cls = mod ? PyObject_GetAttrString(mod, "array") : nullptr;
+    Py_XDECREF(mod);
+    if (!cls || !PyType_Check(cls)) {
+        Py_XDECREF(cls);
+        PyErr_Clear();
+        return s_cache.load(std::memory_order_acquire);
+    }
+    ArrayDescrCache local{reinterpret_cast<PyTypeObject*>(cls), {}};
+    PyObject* seed = Py_BuildValue("[i]", 0);
+    bool ok = (seed != nullptr);
+    for (size_t i = 0; ok && i < NUM_ARRAY_NUMERIC_DESCRS; ++i) {
+        const char tc_str[2] = {SPECS[i].tc, '\0'};
+        PyObject* inst = PyObject_CallFunction(cls, "sO", tc_str, seed);
+        Py_buffer view{};
+        if (!inst || Py_TYPE(inst) != local.tp || Py_SIZE(inst) != 1 ||
+            PyObject_GetBuffer(inst, &view, PyBUF_SIMPLE) != 0) {
+            Py_XDECREF(inst);
+            ok = false;
+            break;
+        }
+        const auto* raw = reinterpret_cast<const char*>(inst);
+        const void* item_ptr = *reinterpret_cast<void* const*>(raw + abi::PYARRAY_ITEM_OFF);
+        const void* descr = *reinterpret_cast<const void* const*>(raw + abi::PYARRAY_DESCR_OFF);
+        const int64_t eb = span_dtype_elem_bytes(SPECS[i].dt);
+        ok = (item_ptr == view.buf) && (descr != nullptr) &&
+             (static_cast<int64_t>(view.itemsize) == eb) && (static_cast<int64_t>(view.len) == eb);
+        for (size_t j = 0; ok && j < i; ++j) ok = (local.entries[j].ob_descr != descr);
+        local.entries[i] = {descr, SPECS[i].dt, SPECS[i].tc};
+        PyBuffer_Release(&view);
+        Py_DECREF(inst);
+    }
+    Py_XDECREF(seed);
+    auto* box = ok ? new (std::nothrow) ArrayDescrCache(local) : nullptr;
+    const ArrayDescrCache* exp = nullptr;
+    if (box && s_cache.compare_exchange_strong(
+                   exp, box, std::memory_order_release, std::memory_order_acquire)) {
+        return box;
+    }
+    delete box;
+    Py_DECREF(cls);
+    if (!ok) PyErr_Clear();
+    return exp ? exp : s_cache.load(std::memory_order_acquire);
+}
+
+} // namespace
+
+PyTypeObject* array_type() noexcept {
+    const auto* c = ensure_array_descr_cache();
+    return c ? c->tp : nullptr;
+}
+
+const CoreArrayDescr* array_numeric_descrs() noexcept {
+    const auto* c = ensure_array_descr_cache();
+    return c ? c->entries : nullptr;
+}
+
+CoreArrayDescr classify_array_descr(const void* ob_descr) noexcept {
+    if (const auto* e = ob_descr ? array_numeric_descrs() : nullptr) {
+        for (size_t i = 0; i < NUM_ARRAY_NUMERIC_DESCRS; ++i) {
+            if (e[i].ob_descr == ob_descr) return e[i];
+        }
+    }
+    return {};
+}
+
+CoreArrayDescr classify_array_obj(PyObject* obj) noexcept {
+    const auto* c = obj ? ensure_array_descr_cache() : nullptr;
+    if (!c || Py_TYPE(obj) != c->tp) return {};
+    return classify_array_descr(*reinterpret_cast<const void* const*>(
+        reinterpret_cast<const char*>(obj) + abi::PYARRAY_DESCR_OFF));
+}
+
+CoreArrayDescr array_descr_for_typecode(char typecode) noexcept {
+    if (const auto* e = array_numeric_descrs()) {
+        for (size_t i = 0; i < NUM_ARRAY_NUMERIC_DESCRS; ++i) {
+            if (e[i].typecode == typecode) return e[i];
+        }
+    }
+    return {};
 }
 
 } // namespace v16::core

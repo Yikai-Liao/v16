@@ -10,6 +10,8 @@
 #include <memory>
 #include <vector>
 
+#include "cpython_core_island.hpp"
+
 namespace v16 {
 
 // Standard Apache Arrow C Data & C Stream ABI (zero libarrow dependency).
@@ -376,15 +378,7 @@ bool parse_arrow_array_view(
     out.flags = flags;
 
     // ABI Fix #5: guard null-pointer arithmetic when len == 0 (buffers[1] may be NULL!).
-    if (len == 0) {
-        out.data = nullptr;
-        out.aux_data = nullptr;
-        out.validity_bits = nullptr;
-        out.parent_validity_bits = nullptr;
-        out.bit_offset = 0u;
-        out.parent_bit_offset = 0u;
-        return true;
-    }
+    if (len == 0) return true;
 
     out.parent_validity_bits = parent_val_bits;
     out.parent_bit_offset = parent_bit_off;
@@ -532,10 +526,15 @@ const ExternalSpanView* try_acquire_arrow_array(
 
 const ExternalSpanView* try_acquire_pep3118(
     PyObject* obj, uint32_t req_flags, int32_t struct_field_idx) noexcept {
-    if (struct_field_idx >= 0 || !PyObject_CheckBuffer(obj)) return nullptr;
+    if (struct_field_idx >= 0) return nullptr;
+    const bool is_arr = (core::array_type() && Py_TYPE(obj) == core::array_type());
+    const SpanDType arr_dt = is_arr ? core::classify_array_obj(obj).dtype : SpanDType::Invalid;
+    if (is_arr ? (arr_dt == SpanDType::Invalid) : !PyObject_CheckBuffer(obj)) return nullptr;
 
     const bool want_writable = (req_flags & SPAN_REQ_WRITABLE) != 0u;
-    const int buf_flags = PyBUF_STRIDES | PyBUF_FORMAT | (want_writable ? PyBUF_WRITABLE : 0);
+    const int buf_flags = is_arr
+        ? (want_writable ? PyBUF_WRITABLE : PyBUF_SIMPLE)
+        : (PyBUF_STRIDES | PyBUF_FORMAT | (want_writable ? PyBUF_WRITABLE : 0));
     Py_buffer view{};
     if (PyObject_GetBuffer(obj, &view, buf_flags) != 0) {
         PyErr_Clear();
@@ -548,7 +547,7 @@ const ExternalSpanView* try_acquire_pep3118(
     };
 
     if (view.ndim != 1 || view.suboffsets != nullptr || view.itemsize <= 0) return reject();
-    const SpanDType dt = parse_pep3118_format(view.format, view.itemsize);
+    const SpanDType dt = is_arr ? arr_dt : parse_pep3118_format(view.format, view.itemsize);
     if (dt == SpanDType::Invalid) return reject();
 
     const int64_t elem_bytes = span_dtype_elem_bytes(dt);
@@ -576,16 +575,9 @@ const ExternalSpanView* try_acquire_pep3118(
 
     ExternalSpanView out{};
     out.data = (len == 0) ? nullptr : view.buf;
-    out.aux_data = nullptr;
-    out.validity_bits = nullptr;
-    out.parent_validity_bits = nullptr;
     out.len = len;
     out.byte_stride = byte_stride;
-    out.total_elem_offset = 0;
     out.dtype = dt;
-    out.bit_offset = 0u;
-    out.parent_bit_offset = 0u;
-    out.flags = SPAN_FLAG_NONE;
     if (want_writable && view.readonly == 0) out.flags |= SPAN_FLAG_WRITABLE;
     if (byte_stride == elem_bytes) out.flags |= SPAN_FLAG_CONTIGUOUS;
 
@@ -604,11 +596,13 @@ void span_nursery_leave(uint64_t mark) noexcept { tls_span_nursery().unwind_to(m
 const ExternalSpanView* acquire_external_span(
     PyObject* obj, uint32_t req_flags, int32_t struct_field_idx) noexcept {
     if (!obj) return nullptr;
-    if (const auto* custom = try_acquire_custom_protocol(obj, req_flags, struct_field_idx)) {
-        return custom;
-    }
-    if (const auto* arrow = try_acquire_arrow_array(obj, req_flags, struct_field_idx)) {
-        return arrow;
+    PyTypeObject* tp = Py_TYPE(obj);
+    if (tp != core::array_type() && tp != &PyMemoryView_Type &&
+        tp != &PyBytes_Type && tp != &PyByteArray_Type) {
+        if (const auto* c = try_acquire_custom_protocol(obj, req_flags, struct_field_idx)) {
+            return c;
+        }
+        if (const auto* a = try_acquire_arrow_array(obj, req_flags, struct_field_idx)) return a;
     }
     return try_acquire_pep3118(obj, req_flags, struct_field_idx);
 }

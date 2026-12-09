@@ -15,6 +15,7 @@ from __future__ import annotations
 import array
 import ctypes
 import gc
+import math
 import struct
 import sys
 import unittest
@@ -23,6 +24,7 @@ from typing import Any
 import numpy as np
 
 import cwheel_probe
+import v16
 import v16.debug
 
 SPAN_REQ_READONLY = 0
@@ -839,6 +841,265 @@ class TestExternalSpanOracle(unittest.TestCase):
             self.assertTrue(res["ok"], f"large={large} sliced empty strings must succeed")
             self.assertEqual(res["values"], ["", ""])
             self.assertEqual(v16.debug.span_nursery_depth(), 0)
+
+    def test_all_12_numeric_array_typecodes_read_write_and_bounds(self) -> None:
+        l_bits = struct.calcsize("l") * 8
+        l_signed = -(1 << (l_bits - 1))
+        l_smax = (1 << (l_bits - 1)) - 1
+        l_umax = (1 << l_bits) - 1
+        l_sdt = "i64" if l_bits == 64 else "i32"
+        l_udt = "u64" if l_bits == 64 else "u32"
+
+        specs: list[tuple[str, str, list[Any]]] = [
+            ("b", "i8", [-128, -1, 0, 1, 127]),
+            ("B", "u8", [0, 1, 127, 128, 255]),
+            ("h", "i16", [-32768, -1, 0, 1, 32767]),
+            ("H", "u16", [0, 1, 32767, 32768, 65535]),
+            ("i", "i32", [-(1 << 31), -1, 0, 1, (1 << 31) - 1]),
+            ("I", "u32", [0, 1, (1 << 31) - 1, 1 << 31, (1 << 32) - 1]),
+            ("l", l_sdt, [l_signed, -1, 0, 1, l_smax]),
+            ("L", l_udt, [0, 1, l_smax, l_smax + 1, l_umax]),
+            ("q", "i64", [-(1 << 63), -1, 0, 1, (1 << 63) - 1]),
+            ("Q", "u64", [0, 1, (1 << 63) - 1, 1 << 63, (1 << 64) - 1]),
+            ("f", "f32", [-3.5, -0.0, 0.0, 1.25, float("inf")]),
+            ("d", "f64", [float("-inf"), -1e300, -0.0, 0.0, 5e-324, 1e300, float("inf")]),
+        ]
+        self.assertEqual(len(specs), 12)
+
+        @v16.jit(warmup=1)
+        def rw_elem(a: Any, idx: int, val: Any) -> Any:
+            old = a[idx]
+            a[idx] = val
+            return old
+
+        for tc, exp_dt, vals in specs:
+            empty = array.array(tc)
+            re = v16.debug.probe_external_span(
+                empty, req_flags=SPAN_REQ_WRITABLE | SPAN_REQ_CONTIGUOUS_1D
+            )
+            self.assertTrue(re["ok"], f"empty array({tc!r}) failed")
+            self.assertEqual(re["dtype"], exp_dt)
+            self.assertEqual(re["len"], 0)
+            self.assertTrue(re["writable"])
+
+            arr = array.array(tc, vals)
+            r = v16.debug.probe_external_span(
+                arr, req_flags=SPAN_REQ_WRITABLE | SPAN_REQ_CONTIGUOUS_1D
+            )
+            self.assertTrue(r["ok"], f"array({tc!r}) failed")
+            self.assertEqual(r["dtype"], exp_dt)
+            self.assertEqual(r["byte_stride"], arr.itemsize)
+            self.assertTrue(r["writable"])
+            self.assertEqual(r["values"], list(arr))
+
+            ref = array.array(tc, vals)
+            old_jit = rw_elem(arr, -1, vals[0])
+            old_ref = ref[-1]
+            ref[-1] = vals[0]
+            self.assertEqual(old_jit, old_ref)
+            self.assertEqual(arr.tobytes(), ref.tobytes())
+            arr.append(vals[0])
+            self.assertEqual(len(arr), len(vals) + 1)
+
+        # Non-numeric Unicode array('w') must be rejected cleanly with ob_exports == 0.
+        u_arr = array.array("w", "xyz")
+        self.assertFalse(v16.debug.probe_external_span(u_arr)["ok"])
+        u_arr.append("!")
+        self.assertEqual(len(u_arr), 4)
+
+    def test_tiled_loops_f64_span_ieee754_bitwise_oracle(self) -> None:
+        def ref_sum(xs: Any) -> float:
+            s = 0.0
+            for x in xs:
+                s += x
+            return s
+
+        def ref_dot(a: Any, b: Any) -> float:
+            s = 0.0
+            for i in range(len(a)):
+                s += a[i] * b[i]
+            return s
+
+        def ref_map(xs: Any) -> list[float]:
+            return [x * -2.25 + 0.5 for x in xs]
+
+        def ref_map_mul_only(xs: Any) -> list[float]:
+            return [x * 3.0 for x in xs]
+
+        def ref_store(dst: Any, src: Any) -> None:
+            for i in range(len(dst)):
+                dst[i] = src[i] * 1.75 - 0.125
+
+        jit_sum = v16.jit(warmup=1)(ref_sum)
+        jit_dot = v16.jit(warmup=1)(ref_dot)
+        jit_map = v16.jit(warmup=1)(ref_map)
+        jit_map_mul = v16.jit(warmup=1)(ref_map_mul_only)
+        jit_store = v16.jit(warmup=1)(ref_store)
+
+        def assert_f64_bits(got: float, exp: float, msg: str = "") -> None:
+            if math.isnan(exp):
+                self.assertTrue(math.isnan(got), msg)
+            self.assertEqual(struct.pack("<d", got), struct.pack("<d", exp), msg)
+
+        specials = [-0.0, 0.0, -1.5, 2.25, 1.0 + 2.0**-27, -1.0, 5e-324]
+        for n in (0, 1, 3, 7, 65, 1025):
+            raw_a = [specials[i % len(specials)] + float(i) * 0.125 for i in range(n)]
+            raw_b = [specials[(i * 3 + 1) % len(specials)] - float(i) * 0.0625 for i in range(n)]
+            if n >= 1:
+                raw_a[0] = -0.0
+            if n >= 7:
+                raw_a[5] = float("nan")
+
+            for use_mv in (False, True):
+                arr_a = array.array("d", raw_a)
+                arr_b = array.array("d", raw_b)
+                xa: Any = memoryview(arr_a) if use_mv else arr_a
+                xb: Any = memoryview(arr_b) if use_mv else arr_b
+
+                assert_f64_bits(jit_sum(xa), ref_sum(xa), f"sum n={n} mv={use_mv}")
+                assert_f64_bits(jit_dot(xa, xb), ref_dot(xa, xb), f"dot n={n} mv={use_mv}")
+
+                gm = jit_map(xa)
+                em = ref_map(xa)
+                self.assertEqual(len(gm), len(em))
+                for g_el, e_el in zip(gm, em):
+                    assert_f64_bits(g_el, e_el, f"map n={n} mv={use_mv}")
+
+                gm2 = jit_map_mul(xa)
+                em2 = ref_map_mul_only(xa)
+                for g_el, e_el in zip(gm2, em2):
+                    assert_f64_bits(g_el, e_el, f"map_mul n={n} mv={use_mv}")
+
+                dst_j = array.array("d", [0.0] * n)
+                dst_r = array.array("d", [0.0] * n)
+                dj_arg: Any = memoryview(dst_j) if use_mv else dst_j
+                jit_store(dj_arg, xa)
+                ref_store(dst_r, xa)
+                self.assertEqual(dst_j.tobytes(), dst_r.tobytes(), f"store n={n} mv={use_mv}")
+                if use_mv:
+                    dj_arg.release()
+                    xa.release()
+                    xb.release()
+                dst_j.append(1.0)
+                arr_a.append(1.0)
+                arr_b.append(1.0)
+
+        for fn, kn in (
+            (jit_sum, "ieee_tile::sum_f64[8KiB]"),
+            (jit_dot, "ieee_tile::dot_f64[8KiB]"),
+            (jit_map, "ieee_tile::scale_bias_f64[8KiB]"),
+            (jit_store, "ieee_tile::scale_bias_f64[8KiB]"),
+        ):
+            intrs = v16.inspect(fn)["lowered_intrinsics"]
+            self.assertTrue(any(r["kernel"] == kn for r in intrs), f"missing {kn} in {intrs}")
+
+        # Out-of-bounds `len(a) > len(b)` must raise exact IndexError with zero export leak.
+        big_a = array.array("d", [1.0, 2.0, 3.0, 4.0])
+        small_b = array.array("d", [1.0, 2.0])
+        with self.assertRaises(IndexError):
+            jit_dot(big_a, small_b)
+        big_a.append(5.0)
+        small_b.append(3.0)
+
+        # Overlapping shifted slices `mv[1:]` vs `mv[:-1]` must preserve sequential semantics!
+        ov_j = array.array("d", [1.0, 2.0, 3.0, 4.0, 5.0])
+        ov_r = array.array("d", [1.0, 2.0, 3.0, 4.0, 5.0])
+        mv_j = memoryview(ov_j)
+        d_sl, s_sl = mv_j[1:], mv_j[:-1]
+        jit_store(d_sl, s_sl)
+        ref_store(memoryview(ov_r)[1:], memoryview(ov_r)[:-1])
+        self.assertEqual(ov_j.tobytes(), ov_r.tobytes())
+        d_sl.release()
+        s_sl.release()
+        mv_j.release()
+        ov_j.append(6.0)
+
+        # Dual-ISA (ARM64 + x86_64) & refcount verification via `v16.verify`!
+        va = array.array("d", [1.25, -2.5, 3.75, -0.0, 8.0])
+        vb = array.array("d", [0.5, 4.0, -1.0, 2.0, 0.25])
+        self.assertTrue(v16.verify(jit_sum, (va,))["ok"])
+        self.assertTrue(v16.verify(jit_dot, (va, vb))["ok"])
+        self.assertTrue(v16.verify(jit_map, (va,))["ok"])
+
+    def test_readonly_memoryview_write_target_rejected_untouched(self) -> None:
+        @v16.jit(warmup=1)
+        def write_scale_bias(dst: memoryview, src: Any) -> None:
+            for i in range(len(dst)):
+                dst[i] = src[i] * 2.5 + 1.0
+
+        @v16.jit(warmup=1)
+        def write_inplace_mul(dst: memoryview) -> None:
+            for i in range(len(dst)):
+                dst[i] *= 4.0
+
+        # Warm up on writable memoryview first, then pass `.toreadonly()` view!
+        warm_dst = array.array("d", [1.0, 2.0, 3.0, 4.0])
+        src_arr = array.array("d", [10.0, 20.0, 30.0, 40.0])
+        write_scale_bias(memoryview(warm_dst), src_arr)
+        self.assertEqual(list(warm_dst), [26.0, 51.0, 76.0, 101.0])
+
+        backing = array.array("d", [7.5, -3.25, 0.0, 12.0])
+        snap = backing.tobytes()
+        ro_mv = memoryview(backing).toreadonly()
+        self.assertFalse(
+            v16.debug.probe_external_span(ro_mv, req_flags=SPAN_REQ_WRITABLE)["ok"]
+        )
+        with self.assertRaises(TypeError):
+            write_scale_bias(ro_mv, src_arr)
+        self.assertEqual(backing.tobytes(), snap, "readonly backing buffer must stay untouched")
+        self.assertEqual(v16.debug.span_nursery_depth(), 0)
+        src_arr.append(50.0)
+
+        # Cold-first call on `.toreadonly()` must also raise TypeError without mutation!
+        with self.assertRaises(TypeError):
+            write_inplace_mul(ro_mv)
+        self.assertEqual(backing.tobytes(), snap)
+        ro_mv.release()
+        backing.append(99.0)
+        self.assertEqual(len(backing), 5)
+
+    def test_mid_loop_zero_division_error_releases_ob_exports(self) -> None:
+        class _ZeroDivOnRMul:
+            def __rmul__(self, lhs: float) -> float:
+                return lhs / 0.0
+
+        @v16.jit(warmup=1)
+        def tiled_dot_mid_div0(a: Any, b: Any) -> float:
+            s = 0.0
+            for i in range(len(a)):
+                s += a[i] * b[i]
+            return s
+
+        @v16.jit(warmup=1)
+        def elemwise_div_loop(a: array.array, denoms: array.array) -> float:
+            s = 0.0
+            for i in range(len(a)):
+                s += a[i] / denoms[i]
+            return s
+
+        # 1. Tiled Dot1D executes Tile 0 (0..1023) on pinned `arr`, then fails in Tile 1 (idx 1300)
+        arr = array.array("d", [float(i + 1) for i in range(2050)])
+        warm_rhs = [1.0] * 2050
+        self.assertEqual(tiled_dot_mid_div0(arr, warm_rhs), sum(arr))
+        poison_rhs: list[Any] = [1.0] * 1300 + [_ZeroDivOnRMul()] + [1.0] * 749
+        with self.assertRaises(ZeroDivisionError):
+            tiled_dot_mid_div0(arr, poison_rhs)
+        self.assertEqual(v16.debug.span_nursery_depth(), 0)
+        arr.append(1.0)  # Must NOT raise BufferError (`ob_exports == 0`)!
+        self.assertEqual(len(arr), 2051)
+
+        # 2. Direct mid-loop float division by zero on `array('d')` -> immediate `arr.append(1.0)`
+        arr2 = array.array("d", [float(i + 1) for i in range(1050)])
+        den_ok = array.array("d", [2.0] * 1050)
+        self.assertEqual(elemwise_div_loop(arr2, den_ok), sum(x / 2.0 for x in arr2))
+        den_zero = array.array("d", [2.0] * 1050)
+        den_zero[1025] = 0.0
+        with self.assertRaises(ZeroDivisionError):
+            elemwise_div_loop(arr2, den_zero)
+        self.assertEqual(v16.debug.span_nursery_depth(), 0)
+        arr2.append(1.0)
+        den_zero.append(1.0)
+        self.assertEqual(len(arr2), 1051)
 
 
 if __name__ == "__main__":

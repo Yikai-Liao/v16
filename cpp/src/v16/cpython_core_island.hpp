@@ -29,6 +29,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "substrate/external_span_view.hpp"
+
 namespace v16::core {
 
 struct CoreCodeUnit {
@@ -145,5 +147,28 @@ void publish_managed_dict(PyObject* self, PyDictObject* dict) noexcept;
 
 /** Verify `tp` retains CPython's default `__dict__`/`__getstate__`/`__reduce*` descriptors. */
 [[nodiscard]] bool has_default_swar_descriptors(PyTypeObject* tp) noexcept;
+
+struct CoreArrayDescr {
+    const void* ob_descr = nullptr;
+    v16::substrate::SpanDType dtype = v16::substrate::SpanDType::Invalid;
+    char typecode = '\0';
+};
+
+inline constexpr size_t NUM_ARRAY_NUMERIC_DESCRS = 12u;
+
+/** Return process-lifetime cached `array.array` type (`nullptr` on import failure). */
+[[nodiscard]] PyTypeObject* array_type() noexcept;
+
+/** Return 12 cached numeric `(ob_descr, SpanDType, typecode)` entries (`nullptr` on failure). */
+[[nodiscard]] const CoreArrayDescr* array_numeric_descrs() noexcept;
+
+/** Map a raw `arrayobject::ob_descr` pointer to its `CoreArrayDescr` (`Invalid` if unknown). */
+[[nodiscard]] CoreArrayDescr classify_array_descr(const void* ob_descr) noexcept;
+
+/** Classify an exact `array.array` instance via its `ob_descr` (`Invalid` if non-numeric). */
+[[nodiscard]] CoreArrayDescr classify_array_obj(PyObject* obj) noexcept;
+
+/** Look up cached `CoreArrayDescr` for a numeric `array.array` typecode (`Invalid` if none). */
+[[nodiscard]] CoreArrayDescr array_descr_for_typecode(char typecode) noexcept;
 
 } // namespace v16::core
