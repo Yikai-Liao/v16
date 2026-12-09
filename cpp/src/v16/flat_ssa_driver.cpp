@@ -4,7 +4,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <memory>
 #include <span>
 #include <string>
@@ -21,18 +20,25 @@
 namespace v16 {
 namespace detail {
 
+inline int classify_reflection_name(PyObject* nm) noexcept {
+    const Py_ssize_t n = (nm && PyUnicode_Check(nm)) ? PyUnicode_GET_LENGTH(nm) : 0;
+    const Py_UCS4 c = (n >= 3 && n <= 12 && n != 10 && n != 11) ? PyUnicode_READ_CHAR(nm, 0) : 0;
+    if (c != '_' && c != 'c' && c != 'd' && c != 'e' && c != 'f' &&
+        c != 'g' && c != 'l' && c != 's' && c != 'v') return 0;
+    const std::string_view s = rt::py_unicode_sv(nm);
+    return (s == "dir" || s == "super") ? 2 : ((s == "locals" || s == "globals" || s == "vars" ||
+        s == "eval" || s == "exec" || s == "_getframe" || s == "_caller" || s == "currentframe" ||
+        s == "stack" || s == "f_back" || s == "f_locals" || s == "f_globals") ? 1 : 0);
+}
+
 bool code_uses_frame_reflection(PyCodeObject* co) noexcept {
     if (!co || !co->co_names || !PyTuple_Check(co->co_names)) return false;
+    const Py_ssize_t n_names = PyTuple_GET_SIZE(co->co_names);
     bool has_dir_or_super = false;
-    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(co->co_names); ++i) {
-        const char* s = PyUnicode_AsUTF8(PyTuple_GET_ITEM(co->co_names, i));
-        if (!s) continue;
-        if (!std::strcmp(s, "locals") || !std::strcmp(s, "globals") || !std::strcmp(s, "vars") ||
-            !std::strcmp(s, "eval") || !std::strcmp(s, "exec") || !std::strcmp(s, "_getframe") ||
-            !std::strcmp(s, "_caller") || !std::strcmp(s, "currentframe") ||
-            !std::strcmp(s, "stack") || !std::strcmp(s, "f_back") ||
-            !std::strcmp(s, "f_locals") || !std::strcmp(s, "f_globals")) return true;
-        if (!std::strcmp(s, "dir") || !std::strcmp(s, "super")) has_dir_or_super = true;
+    for (Py_ssize_t i = 0; i < n_names; ++i) {
+        const int c = classify_reflection_name(PyTuple_GET_ITEM(co->co_names, i));
+        if (c == 1) return true;
+        if (c == 2) has_dir_or_super = true;
     }
     if (!has_dir_or_super) return false;
     bool prev_frame_zero_arg = false, uses_zero_arg = false;
@@ -41,13 +47,8 @@ bool code_uses_frame_reflection(PyCodeObject* co) noexcept {
             uses_zero_arg = true;
             return false;
         }
-        prev_frame_zero_arg = false;
-        if (ins.base_op == LOAD_GLOBAL && (ins.arg >> 1) < PyTuple_GET_SIZE(co->co_names)) {
-            const char* s = PyUnicode_AsUTF8(PyTuple_GET_ITEM(co->co_names, ins.arg >> 1));
-            if (s && (!std::strcmp(s, "dir") || !std::strcmp(s, "super"))) {
-                prev_frame_zero_arg = true;
-            }
-        }
+        prev_frame_zero_arg = ins.base_op == LOAD_GLOBAL && (ins.arg >> 1) < n_names &&
+            classify_reflection_name(PyTuple_GET_ITEM(co->co_names, ins.arg >> 1)) == 2;
         return true;
     });
     return uses_zero_arg;
@@ -55,7 +56,7 @@ bool code_uses_frame_reflection(PyCodeObject* co) noexcept {
 
 inline bool is_provably_local_pure(
     PyFunctionObject* fn, PyCodeObject* co, MixedSsaState& comp,
-    bool allow_list_f64_store_only = false) noexcept {
+    bool allow_list_f64_store_only = false, bool self_rec_only = false) noexcept {
     if (!fn || !co || co->co_nfreevars != 0 ||
         !fn->func_globals || !PyDict_CheckExact(fn->func_globals)) return false;
     bool ok = true;
@@ -64,19 +65,24 @@ inline bool is_provably_local_pure(
     rt::for_each_bytecode<false>(co, [&](const rt::DecodedBc& ins) {
         const uint8_t b = ins.base_op;
         const int a = ins.arg;
-        if (is_pure_local_scalar_op(b)) return true;
+        if (is_pure_local_scalar_op(b) || b == BUILD_TUPLE) return true;
         switch (b) {
+            case UNPACK_SEQUENCE:
+                return ok = self_rec_only && (ins.raw_op == UNPACK_SEQUENCE_TUPLE ||
+                                              ins.raw_op == UNPACK_SEQUENCE_TWO_TUPLE);
             case LOAD_FAST_AND_CLEAR: case BINARY_OP:
             case GET_ITER: case END_FOR: case POP_ITER:
-            case BUILD_TUPLE: case STORE_SUBSCR: case RERAISE:
-                return true;
+            case STORE_SUBSCR: case RERAISE:
+                return ok = (!self_rec_only || (b == BINARY_OP && a >= 0 && a < 13));
             case BUILD_LIST: case LIST_APPEND: case LIST_EXTEND:
             case BINARY_SLICE: case STORE_SLICE: case BUILD_SLICE:
-                if (allow_list_f64_store_only) { ok = false; return false; }
+                if (self_rec_only || allow_list_f64_store_only) { ok = false; return false; }
                 return true;
             case POP_JUMP_IF_FALSE: case POP_JUMP_IF_TRUE:
             case POP_JUMP_IF_NONE: case POP_JUMP_IF_NOT_NONE:
             case JUMP_FORWARD: case JUMP_BACKWARD: case JUMP_BACKWARD_NO_INTERRUPT: case FOR_ITER:
+                if (self_rec_only && (b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT ||
+                                      b == FOR_ITER)) return ok = false;
                 call_pure_sp = 0;
                 return true;
             case LOAD_GLOBAL: {
@@ -84,6 +90,16 @@ inline bool is_provably_local_pure(
                 if (nidx < 0 || nidx >= PyTuple_GET_SIZE(co->co_names)) {
                     ok = false;
                     return false;
+                }
+                if (self_rec_only) {
+                    PyObject *nm = PyTuple_GET_ITEM(co->co_names, nidx), *g = nullptr;
+                    const bool s = (a & 1) && call_pure_sp < 32 &&
+                        WatcherGraph::instance().watched_dict_lookup(fn->func_globals, nm, g) &&
+                        g == reinterpret_cast<PyObject*>(fn);
+                    if (s) { comp.unit.watched_dict_keys.push_back({fn->func_globals, nm, g});
+                             comp.keep_py_ref(nm); call_pure_stk[call_pure_sp++] = 1u; }
+                    Py_XDECREF(g);
+                    return ok = s;
                 }
                 bool pure_callable = false;
                 if (!comp.watch_pure_global(fn, PyTuple_GET_ITEM(co->co_names, nidx),
@@ -98,70 +114,11 @@ inline bool is_provably_local_pure(
                 return true;
             }
             case PUSH_NULL:
-                if (call_pure_sp >= 64) { ok = false; return false; }
+                if (self_rec_only || call_pure_sp >= 64) { ok = false; return false; }
                 call_pure_stk[call_pure_sp++] = 0u;
                 return true;
             case CALL:
                 if (call_pure_sp == 0 || call_pure_stk[--call_pure_sp] == 0u) {
-                    ok = false;
-                    return false;
-                }
-                return true;
-            default:
-                ok = false;
-                return false;
-        }
-    });
-    return ok;
-}
-
-inline bool is_pure_self_rec_bytecode(
-    PyFunctionObject* fn, PyCodeObject* co, CompiledPyUnit& unit, MixedSsaState& comp) noexcept {
-    if (!fn || !co || co->co_nfreevars != 0 ||
-        !fn->func_globals || !PyDict_CheckExact(fn->func_globals)) return false;
-    bool ok = true;
-    uint8_t self_call_stk[32];
-    size_t self_call_sp = 0;
-    rt::for_each_bytecode<false>(co, [&](const rt::DecodedBc& ins) {
-        const uint8_t b = ins.base_op;
-        const int a = ins.arg;
-        if (is_pure_local_scalar_op(b) || b == BUILD_TUPLE) return true;
-        switch (b) {
-            case POP_JUMP_IF_FALSE: case POP_JUMP_IF_TRUE:
-            case POP_JUMP_IF_NONE: case POP_JUMP_IF_NOT_NONE: case JUMP_FORWARD:
-                self_call_sp = 0;
-                return true;
-            case BINARY_OP:
-                if (a < 0 || a >= 13) { ok = false; return false; }
-                return true;
-            case UNPACK_SEQUENCE:
-                if (ins.raw_op != UNPACK_SEQUENCE_TUPLE &&
-                    ins.raw_op != UNPACK_SEQUENCE_TWO_TUPLE) {
-                    ok = false;
-                    return false;
-                }
-                return true;
-            case LOAD_GLOBAL: {
-                if (!(a & 1) || (a >> 1) >= PyTuple_GET_SIZE(co->co_names) || self_call_sp >= 32) {
-                    ok = false;
-                    return false;
-                }
-                PyObject* nm = PyTuple_GET_ITEM(co->co_names, a >> 1);
-                PyObject* g = nullptr;
-                const bool watched =
-                    WatcherGraph::instance().watched_dict_lookup(fn->func_globals, nm, g);
-                const bool is_self = watched && g == reinterpret_cast<PyObject*>(fn);
-                if (is_self) {
-                    unit.watched_dict_keys.push_back({fn->func_globals, nm, g});
-                    comp.keep_py_ref(nm);
-                }
-                Py_XDECREF(g);
-                if (!is_self) { ok = false; return false; }
-                self_call_stk[self_call_sp++] = 1u;
-                return true;
-            }
-            case CALL:
-                if (self_call_sp == 0 || self_call_stk[--self_call_sp] == 0u) {
                     ok = false;
                     return false;
                 }
@@ -228,8 +185,43 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         (nargs > 0 && sample_args && sample_args[0] &&
          (Py_TYPE(sample_args[0])->tp_flags & Py_TPFLAGS_HEAPTYPE))
             ? Py_TYPE(sample_args[0]) : nullptr;
+    const bool arg0_named_self =
+        code_obj->co_localsplusnames && PyTuple_GET_SIZE(code_obj->co_localsplusnames) > 0 &&
+        rt::py_unicode_sv(PyTuple_GET_ITEM(code_obj->co_localsplusnames, 0)) == "self";
+    dct8::lexical_scope outer_scope;
+    CompileArena outer_arena(outer_scope);
+    ArenaVec<int32_t> attr_nidxs(outer_arena);
+    uint64_t pre_defs = 0, must_pyslot_mask = 0, root_join_live = 0;
+    bool has_br = false, mut = false;
+    const Py_ssize_t n_nm = code_obj->co_names ? PyTuple_GET_SIZE(code_obj->co_names) : 0;
+    rt::for_each_bytecode<false>(code_obj, [&](const rt::DecodedBc& ins) {
+        const uint8_t b = ins.base_op; const int a = ins.arg;
+        auto bit = [](int s) noexcept { return (s >= 0 && s < 64) ? (1ULL << s) : 0ULL; };
+        if (b == LOAD_FAST_CHECK || b == LOAD_FAST_AND_CLEAR) must_pyslot_mask |= bit(a);
+        if (b == STORE_FAST || b == LOAD_FAST_AND_CLEAR) pre_defs |= bit(a);
+        else if (b == STORE_FAST_STORE_FAST || b == STORE_FAST_LOAD_FAST)
+            pre_defs |= bit((a >> 4) & 0xF) | (b == STORE_FAST_STORE_FAST ? bit(a & 0xF) : 0ULL);
+        else if (b == JUMP_FORWARD || b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT ||
+                 b == POP_JUMP_IF_FALSE || b == POP_JUMP_IF_TRUE || b == POP_JUMP_IF_NONE ||
+                 b == POP_JUMP_IF_NOT_NONE || b == FOR_ITER) has_br = true;
+        else if (b == STORE_ATTR || b == LOAD_ATTR) {
+            mut = true;
+            const int ni = (b == LOAD_ATTR) ? (a >> 1) : a;
+            if ((b == STORE_ATTR || !(a & 1)) && ni >= 0 && ni < n_nm) {
+                bool dup = false; for (int32_t p : attr_nidxs) dup |= (p == ni);
+                if (!dup) (void)attr_nidxs.push_back(ni);
+            }
+        } else if (b == STORE_SUBSCR || b == LOAD_GLOBAL || b == CALL || b == CALL_KW) mut = true;
+        return true;
+    });
+    BytecodeCfg root_cfg = has_br ? analyze_bytecode_cfg(outer_arena, code_obj)
+                                  : BytecodeCfg(outer_arena);
+    if (!has_br) root_cfg.all_defs = pre_defs;
+    unit->has_loop = root_cfg.has_loop;
+    if (has_br) for (Py_ssize_t pc = 0, n = Py_SIZE(code_obj); pc < n; ++pc)
+        if (root_cfg.is_join(pc)) root_join_live |= root_cfg.live_at(pc);
     bool self_has_subclasses = false;
-    if (sample_self_tp) {
+    if (sample_self_tp && !unit->has_loop && arg0_named_self) {
         PyObject* tp_obj = reinterpret_cast<PyObject*>(sample_self_tp);
         if (PyObject* subs = PyObject_CallMethod(tp_obj, "__subclasses__", nullptr)) {
             self_has_subclasses = PyList_Check(subs) && PyList_GET_SIZE(subs) > 0;
@@ -239,8 +231,6 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         }
     }
 
-    dct8::lexical_scope outer_scope;
-    CompileArena outer_arena(outer_scope);
     ArenaHashSet<std::string_view> mut_attrs(outer_arena);
     ArenaVec<uint8_t> mut_params(outer_arena);
     if (!mut_params.resize_zeroed(static_cast<size_t>(nargs))) {
@@ -248,11 +238,14 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         return unit;
     }
     bool has_self_rec = false, has_external_call = false;
-    scan_mutations(outer_arena, func_obj, 0, mut_attrs, mut_params,
-                   has_self_rec, sample_self_tp, &has_external_call);
+    if (mut) scan_mutations(outer_arena, func_obj, 0, mut_attrs, mut_params,
+                            has_self_rec, sample_self_tp, &has_external_call);
     if (outer_arena.oom()) { unit->error = "ARENA_OOM"; return unit; }
 
-    if (try_compile_tiled_loop(outer_arena, func_obj, code_obj, hints, sample_args, nargs,
+    if (unit->has_loop && nargs >= 1 && nargs <= 3 &&
+        (!sample_args || !PyLong_Check(sample_args[0]) ||
+         (nargs == 3 && !PyLong_Check(sample_args[1]))) &&
+        try_compile_tiled_loop(outer_arena, func_obj, code_obj, hints, sample_args, nargs,
                                target_arch, materialize_exec, inspect_mode, *unit, false, false)) {
         apply_all_param_hints(*unit, hints, true);
         return unit;
@@ -263,23 +256,6 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         apply_all_param_hints(*unit, hints, false);
         return unit;
     }
-
-    const BytecodeCfg root_cfg = analyze_bytecode_cfg(outer_arena, code_obj);
-    unit->has_loop = root_cfg.has_loop;
-    uint64_t root_join_live = 0, must_pyslot_mask = 0;
-    for (Py_ssize_t pc = 0, n = Py_SIZE(code_obj); pc < n; ++pc)
-        if (root_cfg.is_join(pc)) root_join_live |= root_cfg.live_at(pc);
-    rt::for_each_bytecode<false>(code_obj, [&](const rt::DecodedBc& ins) {
-        if ((ins.base_op == LOAD_FAST_CHECK || ins.base_op == LOAD_FAST_AND_CLEAR) &&
-            ins.arg >= 0 && ins.arg < 64) must_pyslot_mask |= (1ULL << ins.arg);
-        return true;
-    });
-    if (outer_arena.oom()) { unit->error = "ARENA_OOM"; return unit; }
-
-    const bool arg0_named_self =
-        code_obj->co_localsplusnames && PyTuple_GET_SIZE(code_obj->co_localsplusnames) > 0 &&
-        PyUnicode_CompareWithASCIIString(
-            PyTuple_GET_ITEM(code_obj->co_localsplusnames, 0), "self") == 0;
 
     bool box_joins = false, en_sroa = true, en_self_promote = true;
     bool en_proven_list_f64 = true, force_rec_se = false;
@@ -306,7 +282,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
             (must_pyslot_mask & ((1ULL << nargs) - 1ULL)) == 0;
         const bool rec_has_side_effects = has_self_rec &&
             (force_rec_se || has_external_call || !mut_attrs.empty() ||
-             !is_pure_self_rec_bytecode(func_obj, code_obj, *unit, comp));
+             !is_provably_local_pure(func_obj, code_obj, comp, false, true));
         comp.self_rec_has_side_effects = rec_has_side_effects;
         uint16_t lbl_rec_err = 0;
 
@@ -376,7 +352,6 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
             unit->error = "ARENA_OOM";
             return unit;
         }
-        unit->param_types.fill(ValType::PyObj);
 
         if (use_unboxed_rec) {
             for (Py_ssize_t i = 0; i < nargs; ++i) {
@@ -593,16 +568,10 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
             if (stp->tp_flags & Py_TPFLAGS_INLINE_VALUES)
                 comp.emit_inline_values_guard(v_self_raw, otp, stp, lbl_entry_bail);
 
-            ArenaHashSet<std::string_view> seen_names(attempt_arena);
-            rt::for_each_bytecode<false>(code_obj, [&](const rt::DecodedBc& ins) {
-                if ((ins.base_op != LOAD_ATTR || (ins.arg & 1)) && ins.base_op != STORE_ATTR)
-                    return true;
-                int nidx = (ins.base_op == LOAD_ATTR) ? (ins.arg >> 1) : ins.arg;
-                if (nidx >= PyTuple_GET_SIZE(code_obj->co_names)) return true;
+            for (int32_t nidx : attr_nidxs) if (![&]() {
                 PyObject* nm_o = PyTuple_GET_ITEM(code_obj->co_names, nidx);
                 const std::string_view nm_sv = rt::py_unicode_sv(nm_o);
-                if (nm_sv.empty() || seen_names.contains(nm_sv)) return true;
-                (void)seen_names.insert(nm_sv);
+                if (nm_sv.empty()) return true;
                 AttrLayout lay = resolve_attr_offset(stp, nm_o);
                 PyObject* fv = peek_live_attr_value(sinst, lay);
                 if (!lay.found || !fv) return true;
@@ -639,7 +608,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                             v_self_raw, nm_o, nm_sv, lay.offset, fvt, lbl_entry_bail)) return false;
                 }
                 return true;
-            });
+            }()) break;
         }
 
         if (attempt_arena.oom()) { unit->error = "ARENA_OOM"; return unit; }
@@ -702,8 +671,12 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
             return false;
         };
 
+        uint64_t root_home_mask = root_join_live;
+        if (unit->has_loop && !box_joins) for (Py_ssize_t i = 0; i < nargs; ++i)
+            if (init_args[size_t(i)].kind != BKind::VirtTuple)
+                root_home_mask |= (1ULL << i) & ~(root_cfg.all_defs | must_pyslot_mask);
         if (!compile_root_frame(comp, func_obj, code_obj, init_args.span(),
-                                root_join_live, must_pyslot_mask, mut_attrs, root_cfg)) {
+                                root_home_mask, must_pyslot_mask, mut_attrs, root_cfg)) {
             if (take_retry()) continue;
             unit->error = attempt_arena.oom() ? "ARENA_OOM" : "UNSUPPORTED_BYTECODE";
             return unit;

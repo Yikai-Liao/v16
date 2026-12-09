@@ -39,14 +39,11 @@ struct PendingCompileWatchGuard {
     detail::PendingCompileWatch tx{};
     bool registered = false;
 
-    explicit PendingCompileWatchGuard(detail::WatcherGraphImpl* owner) noexcept : impl(owner) {
-        prev = detail::tls_pending_compile_watch();
+    PendingCompileWatchGuard() noexcept : prev(detail::tls_pending_compile_watch()) {
         detail::tls_pending_compile_watch() = &tx;
-        if (impl) {
-            std::lock_guard<std::mutex> lk(impl->mu_);
-            impl->register_pending_watch_locked(&tx);
-            registered = true;
-        }
+    }
+    void register_locked(detail::WatcherGraphImpl& o) noexcept {
+        impl = &o; o.register_pending_watch_locked(&tx); registered = true;
     }
 
     void unregister_locked() noexcept {
@@ -212,6 +209,7 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
     PyObject* globals = fn->func_globals;
     PyObject* builtins = fn->func_builtins;
 
+    PendingCompileWatchGuard tx_guard;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = funcs_.find(fn);
@@ -249,22 +247,22 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
         // Acquire single-flight compile lease under `mu_` while `p.code == co` is pinned.
         lease.acquire(&p, slot_idx);
         if (!lease.acquired()) return nullptr;
+        tx_guard.register_locked(*this);
     }
 
-    // 3-Step Watch-Before-Read transaction: register dirty-bit placeholder BEFORE installing watchers!
-    PendingCompileWatchGuard tx_guard(this);
+    auto fail_compile = [&]() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        tx_guard.unregister_locked();
+        if (auto it = code_profiles_.find(co); it != code_profiles_.end() && it->second) {
+            it->second->slots[slot_idx].attempted = true;
+            apply_profile_funcs_locked(*it->second);
+        }
+    };
     auto& wg = WatcherGraph::instance();
     if (dict_wid_ < 0 || !globals || !wg.watch_before_read_dict(globals) ||
         (builtins && builtins != globals && PyDict_Check(builtins) &&
          !wg.watch_before_read_dict(builtins))) {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            tx_guard.unregister_locked();
-            if (auto it = code_profiles_.find(co); it != code_profiles_.end() && it->second) {
-                it->second->slots[slot_idx].attempted = true;
-                apply_profile_funcs_locked(*it->second);
-            }
-        }
+        fail_compile();
         lease.release();
         return nullptr;
     }
@@ -279,14 +277,7 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
     }
 
     if (!unit || !unit->exec_handle.valid() || !unit->self_native_fn) {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            tx_guard.unregister_locked();
-            if (auto it = code_profiles_.find(co); it != code_profiles_.end() && it->second) {
-                it->second->slots[slot_idx].attempted = true;
-                apply_profile_funcs_locked(*it->second);
-            }
-        }
+        fail_compile();
         lease.release();
         maybe_reclaim_retired_unlocked(false);
         return nullptr;
@@ -416,9 +407,8 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
                     apply_profile_funcs_locked(p);
                 } else {
                     retire_slot_locked(p, slot_idx);
-                    if (auto fit = funcs_.find(fn); fit != funcs_.end()) {
-                        unit->orig_vectorcall = fit->second.orig_vectorcall;
-                    }
+                    auto fit = funcs_.find(fn);
+                    if (fit != funcs_.end()) unit->orig_vectorcall = fit->second.orig_vectorcall;
                     s.unit = unit;
                     unit_stored                    = true;
                     s.invalidated = false;
@@ -485,8 +475,7 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
                         if (record_log) compiled_log_.push_back(log_entry);
                     }
                     apply_profile_funcs_locked(p);
-                    if (auto fit = funcs_.find(fn);
-                        fit != funcs_.end() && fit->second.stub_slot != ENTRY_STUB_INVALID) {
+                    if (fit != funcs_.end() && fit->second.stub_slot != ENTRY_STUB_INVALID) {
                         bound_stub = EntryStubTable::instance().stub_fn(fit->second.stub_slot);
                     }
                     installed = slot_active_locked(explicit_jit) && (bound_stub != nullptr);
@@ -536,9 +525,13 @@ PyObject* WatcherGraphImpl::handle_warmup(
     bool explicit_jit = false;
     bool distrust_hints = false;
     bool attempted = false;
-    bool need_profile_sample = false;
     uint64_t eff_warmup = 8u;
     uint64_t call_no = 0u;
+    const bool in_compile = (g_tls_compile_depth > 0u);
+    PyObject* buf[16];
+    Py_ssize_t eff_n = 0;
+    const auto* eff_a = in_compile ? nullptr
+        : resolve_vectorcall_args(fn, co, args, PyVectorcall_NARGS(nargsf), kwnames, buf, eff_n);
 
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -567,33 +560,21 @@ PyObject* WatcherGraphImpl::handle_warmup(
                     (b.type_hints_override >= 0) ? (b.type_hints_override != 0) : config_.type_hints;
                 distrust_hints = (p.trusted_hint_mask == 0ULL) || !policy_hints;
                 attempted = s.attempted;
-                need_profile_sample = (p.micro_profile.samples_recorded < WARMUP_PROFILE_SAMPLES);
-                eff_warmup          = effective_warmup(*this, b);
-                if (g_tls_compile_depth == 0u) {
+                eff_warmup = effective_warmup(*this, b);
+                if (!in_compile) {
                     call_no = p.calls.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                    p.micro_profile.record_call(eff_a, eff_n, false);
                 }
             }
         }
     }
 
-    if (!active || g_tls_compile_depth > 0u) return orig_vc(callable, args, nargsf, kwnames);
+    if (!active || in_compile) return orig_vc(callable, args, nargsf, kwnames);
     if (ready_stub) return ready_stub(callable, args, nargsf, kwnames);
-
-    PyObject* buf[16];
-    Py_ssize_t eff_n = 0;
-    const PyObject* const* eff_a =
-        resolve_vectorcall_args(fn, co, args, PyVectorcall_NARGS(nargsf), kwnames, buf, eff_n);
     if (!eff_a) return orig_vc(callable, args, nargsf, kwnames);
 
-    if (need_profile_sample && eff_n > 0) {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (auto it = code_profiles_.find(co); it != code_profiles_.end() && it->second) {
-            it->second->micro_profile.record_call(eff_a, eff_n, false);
-        }
-    }
-
     const bool cold_start_loop =
-        has_loop && function_has_annotations(fn) && !distrust_hints && !is_stdlib;
+        has_loop && call_no <= 1u && !distrust_hints && !is_stdlib && function_has_annotations(fn);
     const uint64_t thr = cold_start_loop
                              ? 0ULL
                              : ((is_stdlib && eff_warmup >= 8u && !explicit_jit)
