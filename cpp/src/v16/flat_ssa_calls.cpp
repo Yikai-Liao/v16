@@ -26,6 +26,40 @@
 
 namespace v16::detail {
 
+namespace {
+
+PyTypeObject* find_type_by_ver(PyObject* globals, uint32_t exp_ver) noexcept {
+    if (exp_ver == 0u || !globals || !PyDict_CheckExact(globals)) return nullptr;
+    PyTypeObject* found = nullptr;
+    Py_BEGIN_CRITICAL_SECTION(globals);
+    Py_ssize_t gpos = 0;
+    PyObject *gk = nullptr, *gv = nullptr;
+    while (PyDict_Next(globals, &gpos, &gk, &gv)) {
+        if (PyType_Check(gv) && reinterpret_cast<PyTypeObject*>(gv)->tp_version_tag == exp_ver) {
+            found = reinterpret_cast<PyTypeObject*>(gv);
+            break;
+        }
+    }
+    Py_END_CRITICAL_SECTION();
+    return found;
+}
+
+PyTypeObject* resolve_guard_tp(MixedSsaState& st, PyTypeObject* tp, uint32_t exp_ver) {
+    PyTypeObject* g = tp ? tp : (st.root_fn ? find_type_by_ver(st.root_fn->func_globals, exp_ver)
+                                            : nullptr);
+    if (!g && exp_ver != 0u) {
+        for (PyObject* wd : st.unit.watched_dicts) {
+            if ((g = find_type_by_ver(wd, exp_ver)) != nullptr) break;
+        }
+    }
+    if (g && (g->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
+        st.keep_py_ref(reinterpret_cast<PyObject*>(g));
+    }
+    return g;
+}
+
+} // namespace
+
 void MixedSsaCompiler::record_inlined_func(PyFunctionObject* inl_fn, const char* intr_kind,
                                            const char* intr_detail, PyTypeObject* keep_tp) {
     if (keep_tp) keep_py_ref(reinterpret_cast<PyObject*>(keep_tp));
@@ -297,15 +331,22 @@ BVal MixedSsaCompiler::eval_load_attr(const BVal& obj, PyObject* attr_name, uint
     uint16_t py_o = box_val(obj);
     rt::IcAttrHint ic = rt::read_ic_attr(raw_op, cache_ptr);
     uint32_t exp_ver = ic.valid ? ic.tp_ver : (tp ? tp->tp_version_tag : 0u);
-    uint16_t pic_v = ld_cp_ptr(alloc_attr_pic(attr_name, tp), "attr_pic");
+    PyTypeObject* guard_tp = resolve_guard_tp(*this, tp, exp_ver);
+    AttrPicSite* pic = alloc_attr_pic(attr_name, guard_tp);
     const int fb_slot = alloc_pyslot();
     ++unit.fast_ops;
-    auto call_pic_getattr = [&](bool cold) {
+    auto call_pic_getattr = [&](uint16_t pv, bool cold) {
         uint16_t fb_addr = mp.slot_addr(pyslot_arr, uint32_t(fb_slot), cur_line);
-        return call_rt_nz(&v16_rt_pic_getattr, "v16_rt_pic_getattr", {py_o, pic_v, fb_addr}, cold);
+        return call_rt_nz(&v16_rt_pic_getattr, "v16_rt_pic_getattr", {py_o, pv, fb_addr}, cold);
     };
 
-    if (exp_ver != 0 && (ic.valid || lay.found)) {
+    const bool is_slot = ic.valid ? ic.is_slot : lay.is_slot;
+#if defined(Py_GIL_DISABLED)
+    const bool can_inl_ld = is_slot;
+#else
+    const bool can_inl_ld = true;
+#endif
+    if (exp_ver != 0 && can_inl_ld && (ic.valid || lay.found)) {
         PyTypeObject* attr_tp = nullptr;
         ValType attr_evt = ValType::Unknown, unbox_vt = ValType::Unknown;
         if (tp && obj.sample_inst && Py_TYPE(obj.sample_inst) == tp && lay.found) {
@@ -329,33 +370,26 @@ BVal MixedSsaCompiler::eval_load_attr(const BVal& obj, PyObject* attr_name, uint
             }
         }
 
-        const bool is_slot = ic.valid ? ic.is_slot : lay.is_slot;
         uint16_t slow_lbl = mp.new_label(), done_lbl = mp.new_label(), loaded = mp.new_vreg(false);
         uint16_t otp = emit_guard_tp_ver(py_o, exp_ver, slow_lbl);
         (void)otp;
-        if (!is_slot) {
 #if !defined(Py_GIL_DISABLED)
+        if (!is_slot) {
             uint16_t valid_b = mp.new_vreg(false);
-            uint16_t base = tp ? py_o
+            uint16_t base = guard_tp ? py_o
                 : mp.bin_i64(MachOp::AddI64, py_o,
                              mp.ld_i64(otp, abi::PYTYPE_BASICSIZE_OFF, cur_line), cur_line);
-            int32_t v_off = int32_t((tp ? tp->tp_basicsize : 0) + abi::PYDICTV_VALID_OFF);
+            int32_t v_off = int32_t((guard_tp ? guard_tp->tp_basicsize : 0) +
+                                    abi::PYDICTV_VALID_OFF);
             mp.emit({.op = MachOp::LoadU8, .dst = valid_b, .lhs = base, .imm32 = v_off,
                      .py_line = cur_line});
             br_z(valid_b, slow_lbl);
-#else
-            mp.jmp(slow_lbl, cur_line);
-#endif
         }
-#if defined(Py_GIL_DISABLED)
-        if (is_slot)
 #endif
-        {
-            uint16_t fv = mp.ld_i64(py_o, ic.valid ? ic.byte_offset : lay.offset, cur_line);
-            br_z(fv, slow_lbl); mov_i64(loaded, fv); mp.jmp(done_lbl, cur_line);
-        }
+        uint16_t fv = mp.ld_i64(py_o, ic.valid ? ic.byte_offset : lay.offset, cur_line);
+        br_z(fv, slow_lbl); mov_i64(loaded, fv); mp.jmp(done_lbl, cur_line);
         mp.mark(slow_lbl, cur_line);
-        mov_i64(loaded, call_pic_getattr(true));
+        mov_i64(loaded, call_pic_getattr(ld_cp_ptr(pic, "attr_pic"), true));
         mp.mark(done_lbl, cur_line);
 
         if (unbox_vt == ValType::Float64) {
@@ -368,6 +402,7 @@ BVal MixedSsaCompiler::eval_load_attr(const BVal& obj, PyObject* attr_name, uint
         return make_borrowed_obj(loaded, attr_tp, attr_evt);
     }
 
+    uint16_t pic_v = ld_cp_ptr(pic, "attr_pic");
 #if !defined(Py_GIL_DISABLED)
     uint16_t slow_pic = mp.new_label(), o_ver = mp.new_vreg(false);
     uint16_t e_ver = mp.new_vreg(false), vb16 = mp.new_vreg(false), boff = mp.new_vreg(false);
@@ -388,9 +423,9 @@ BVal MixedSsaCompiler::eval_load_attr(const BVal& obj, PyObject* attr_name, uint
     uint16_t fv0 = mp.ld_i64(mp.bin_i64(MachOp::AddI64, py_o, boff, cur_line), 0, cur_line);
     br_z(fv0, slow_pic);
     return make_borrowed_obj(
-        join_vreg(false, fv0, slow_pic, [&] { return call_pic_getattr(false); }));
+        join_vreg(false, fv0, slow_pic, [&] { return call_pic_getattr(pic_v, false); }));
 #else
-    return make_borrowed_obj(call_pic_getattr(false));
+    return make_borrowed_obj(call_pic_getattr(pic_v, false));
 #endif
 }
 
@@ -425,7 +460,10 @@ void MixedSsaCompiler::eval_store_attr(const BVal& obj, PyObject* attr_name, con
     PyTypeObject* tp = obj.exact_tp;
     AttrLayout lay = tp ? resolve_attr_offset(tp, attr_name) : AttrLayout{};
     uint32_t exp_ver = ic.valid ? ic.tp_ver : (tp ? tp->tp_version_tag : 0u);
-    auto ld_store_pic = [&]() { return ld_cp_ptr(alloc_attr_pic(attr_name, tp), "attr_pic_st"); };
+    PyTypeObject* guard_tp = resolve_guard_tp(*this, tp, exp_ver);
+    auto ld_store_pic = [&]() {
+        return ld_cp_ptr(alloc_attr_pic(attr_name, guard_tp), "attr_pic_st");
+    };
 
     if (exp_ver != 0 && (ic.valid || (lay.found && lay.can_store))) {
         const bool is_f64 = (val.kind == BKind::Scalar && val.vt == ValType::Float64);
@@ -434,28 +472,35 @@ void MixedSsaCompiler::eval_store_attr(const BVal& obj, PyObject* attr_name, con
 #if !defined(Py_GIL_DISABLED)
         if (is_f64) {
             uint16_t slow_st = mp.new_label(), fb_set = mp.new_label(), st_done = mp.new_label();
-            emit_attr_store_guard(py_o, tp, exp_ver, is_slot, fb_set);
+            emit_attr_store_guard(py_o, guard_tp, exp_ver, is_slot, fb_set);
             uint16_t cur_f = mp.ld_i64(py_o, off, cur_line);
             br_z(cur_f, is_slot ? slow_st : fb_set);
             emit_guard_type(cur_f, &PyFloat_Type, slow_st, "PyFloat_Type");
             emit_branch_if_refcnt_not_one(cur_f, slow_st);
             mp.st_f64(cur_f, abi::PYFLOAT_FVAL_OFF, val.vreg, cur_line);
             emit_ssa_rec(SsaOp::StoreSlotFloatInplace, ValType::Unknown);
+            ++unit.fast_ops;
             mp.jmp(st_done, cur_line);
             mp.mark(slow_st, cur_line);
+            uint16_t fbits = bitcast_f64_i64(val.vreg);
             (void)call_rt_nz(&v16_rt_slot_store_f64_slow, "v16_rt_slot_store_f64_slow",
-                             {py_o, mp.imm_i64(off, cur_line), bitcast_f64_i64(val.vreg)}, true);
+                             {py_o, mp.imm_i64(off, cur_line), fbits}, true);
             mp.jmp(st_done, cur_line);
             mp.mark(fb_set, cur_line);
-            (void)call_rt_nz(&v16_rt_setattr, "v16_rt_setattr",
-                             {py_o, const_pyobj(attr_name, "attr"), box_val(val)}, true);
+            (void)call_rt_nz(&v16_rt_pic_setattr_f64, "v16_rt_pic_setattr_f64",
+                             {py_o, ld_store_pic(), bitcast_f64_i64(val.vreg)}, true);
             mp.mark(st_done, cur_line);
             return;
         }
 #endif
-        if (!is_f64) {
+#if defined(Py_GIL_DISABLED)
+        const bool can_inl_obj = !is_f64 && is_slot;
+#else
+        const bool can_inl_obj = !is_f64;
+#endif
+        if (can_inl_obj) {
             uint16_t fb_i = mp.new_label(), done_i = mp.new_label();
-            emit_attr_store_guard(py_o, tp, exp_ver, is_slot, fb_i);
+            emit_attr_store_guard(py_o, guard_tp, exp_ver, is_slot, fb_i);
             uint16_t cur_v = mp.ld_i64(py_o, off, cur_line);
             br_z(cur_v, fb_i);
             uint16_t boxed_i = box_val(val);
@@ -466,8 +511,14 @@ void MixedSsaCompiler::eval_store_attr(const BVal& obj, PyObject* attr_name, con
             emit_inline_decref(cur_v); ++unit.fast_ops;
             mp.jmp(done_i, cur_line);
             mp.mark(fb_i, cur_line);
-            (void)call_rt_nz(&v16_rt_pic_setattr, "v16_rt_pic_setattr",
-                             {py_o, ld_store_pic(), box_val(val)}, true);
+            if (val.kind == BKind::Scalar && val.vt == ValType::Int64) {
+                (void)call_rt_nz(&v16_rt_pic_setattr_i64, "v16_rt_pic_setattr_i64",
+                                 {py_o, ld_store_pic(), val.vreg}, true);
+            } else {
+                uint16_t fb_v = (val.kind == BKind::PyObj) ? val.vreg : box_val(val);
+                (void)call_rt_nz(&v16_rt_pic_setattr, "v16_rt_pic_setattr",
+                                 {py_o, ld_store_pic(), fb_v}, true);
+            }
             mp.mark(done_i, cur_line);
             return;
         }
@@ -656,18 +707,8 @@ BVal MixedSsaCompiler::eval_call(const BVal& fn_val, const BVal& self_val,
                               depth + 1)) {
             auto* mfn = fn_val.meth_fn;
             auto* mco = reinterpret_cast<PyCodeObject*>(mfn->func_code);
-            PyTypeObject* guard_cls = self_val.exact_tp;
-            if (!guard_cls && mfn->func_globals && PyDict_CheckExact(mfn->func_globals)) {
-                Py_BEGIN_CRITICAL_SECTION(mfn->func_globals);
-                Py_ssize_t gpos = 0; PyObject *gk = nullptr, *gv = nullptr;
-                while (PyDict_Next(mfn->func_globals, &gpos, &gk, &gv)) {
-                    if (PyType_Check(gv) &&
-                        reinterpret_cast<PyTypeObject*>(gv)->tp_version_tag == fn_val.meth_tp_ver) {
-                        guard_cls = reinterpret_cast<PyTypeObject*>(gv); break;
-                    }
-                }
-                Py_END_CRITICAL_SECTION();
-            }
+            PyTypeObject* guard_cls = self_val.exact_tp
+                ? self_val.exact_tp : find_type_by_ver(mfn->func_globals, fn_val.meth_tp_ver);
             if (!guard_cls || guard_cls->tp_getattro == PyObject_GenericGetAttr) {
                 Checkpoint ck = save_ckpt();
                 const bool prev_forbid = forbid_new_bails, prev_emit = emitted_forbidden_bail;
@@ -912,6 +953,46 @@ BVal MixedSsaCompiler::eval_call(const BVal& fn_val, const BVal& self_val,
             return BVal::make_f64(emit_c_call(mp, MachOp::CallConstPtrF64, libm_fn_ptr(lid),
                                               "libm2", {a0, a1}, cur_line));
         }
+        if ((lid == LibmId::Sqrt || lid == LibmId::Fabs) && full_args.size() == 1 &&
+            full_args[0].kind == BKind::PyObj) {
+            uint16_t py_a = full_args[0].vreg, slow_m = mp.new_label();
+            emit_guard_type(py_a, &PyFloat_Type, slow_m, "PyFloat_Type");
+            uint16_t f0 = mp.ld_f64(py_a, abi::PYFLOAT_FVAL_OFF, cur_line);
+            if (lid == LibmId::Sqrt) {
+                uint16_t fast_ok = mp.new_label();
+                mp.br_fcmp(CondCode::Ge, f0, mp.imm_f64(0.0, cur_line), fast_ok, cur_line);
+                mp.jmp(slow_m, cur_line);
+                mp.mark(fast_ok, cur_line);
+            }
+            uint16_t fast_d = mp.new_vreg(true);
+            emit_u1((lid == LibmId::Sqrt) ? MachOp::SqrtF64 : MachOp::AbsF64, fast_d, f0);
+            emit_ssa_rec((lid == LibmId::Sqrt) ? SsaOp::SqrtF64 : SsaOp::AbsF64, ValType::Float64);
+            ++unit.fast_ops;
+            uint16_t out_f = join_vreg(true, fast_d, slow_m, [&] {
+                if (!no_observable_mutations) seen_side_effect = true;
+                keep_py_ref(kc);
+                uint16_t r = kInvalidVReg;
+                if (PyCFunction_CheckExact(kc)) {
+                    auto* cf = reinterpret_cast<PyCFunctionObject*>(kc);
+                    const int fl = cf->m_ml->ml_flags & ~(METH_CLASS | METH_STATIC | METH_COEXIST);
+                    if (fl == METH_O) {
+                        uint16_t ms = cf->m_self ? const_pyobj(cf->m_self, "m_self")
+                                                 : mp.imm_i64(0, cur_line);
+                        r = call_rt_nz(cf->m_ml->ml_meth, cf->m_ml->ml_name, {ms, py_a}, true);
+                    }
+                }
+                if (r == kInvalidVReg) {
+                    uint16_t stg = stage_vc_args(full_args.span());
+                    r = call_rt_nz(&v16_rt_vectorcall, "v16_rt_vectorcall",
+                                   {const_pyobj(kc, "libm_fn"), stg, mp.imm_i64(1, cur_line),
+                                    mp.imm_i64(0, cur_line)}, true);
+                }
+                uint16_t cf_v = mp.ld_f64(r, abi::PYFLOAT_FVAL_OFF, cur_line);
+                emit_inline_decref(r);
+                return cf_v;
+            });
+            return discard_result ? BVal::make_pad() : deliver_res(BVal::make_f64(out_f));
+        }
 
         if (kc == reinterpret_cast<PyObject*>(&PyFloat_Type) && full_args.size() == 1 &&
             full_args[0].kind == BKind::Scalar) return BVal::make_f64(to_f64(full_args[0]));
@@ -960,11 +1041,13 @@ BVal MixedSsaCompiler::eval_call(const BVal& fn_val, const BVal& self_val,
                      etp == &PyByteArray_Type ||
                      (rt::get_array_type() && etp == rt::get_array_type()))) {
                     uint16_t v0 = full_args[0].vreg;
-                    if (full_args[0].proven_list_f64) {
+                    if (full_args[0].proven_list_f64 || can_bail()) {
+                        if (!full_args[0].proven_list_f64) emit_guard_type(v0, etp, lbl_bail_type);
                         ++unit.fast_ops;
                         return BVal::make_i64(mp.ld_i64(v0, abi::PYVAR_SIZE_OFF, cur_line),
                                               false, 0, I64Bound::Fits61);
                     }
+                    ++unit.fast_ops;
                     uint16_t slow_ln = mp.new_label();
                     emit_guard_type(v0, etp, slow_ln);
                     uint16_t fast_ln = mp.ld_i64(v0, abi::PYVAR_SIZE_OFF, cur_line);
