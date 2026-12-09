@@ -120,8 +120,11 @@ struct MixedSsaCompiler : MixedSsaState {
         h.vreg = ia.vreg;
         h.known_const = ia.known_const;
         h.exact_tp = ia.exact_tp;
+        h.elem_tp = ia.elem_tp;
         h.sample_inst = ia.sample_inst;
         h.elem_vt = ia.elem_vt;
+        h.poly_id = ia.poly_id;
+        h.elem_poly_id = ia.elem_poly_id;
     }
     uint16_t select_i64(uint16_t t, uint16_t f, uint16_t cond) {
         uint16_t d = mp.new_vreg(false);
@@ -160,6 +163,7 @@ struct MixedSsaCompiler : MixedSsaState {
         BVal r;
         r.kind = (t.agg_vt[i] == ValType::PyObj) ? BKind::PyObj : BKind::Scalar;
         r.vt = t.agg_vt[i]; r.vreg = t.agg_v[i]; r.exact_tp = t.agg_tp[i]; r.elem_vt = t.agg_evt[i];
+        r.poly_id = t.agg_poly[i];
         return r;
     }
     static BVal make_borrowed_obj(uint16_t v, PyTypeObject* tp = nullptr,
@@ -197,7 +201,8 @@ struct MixedSsaCompiler : MixedSsaState {
     BVal finish_i64_unary_ovf(uint16_t fast_v, uint16_t ovf_lbl, PyObject* (*rt_fn)(PyObject*),
                               const char* sym, const BVal& orig);
     BVal eval_unary_negative(const BVal& x);
-    BVal eval_binary_op(int oparg, BVal lhs, BVal rhs, uint8_t raw_op = 0, int depth = 0);
+    BVal eval_binary_op(int oparg, BVal lhs, BVal rhs, uint8_t raw_op = 0, int depth = 0,
+                        bool wrap_mod64 = false);
     BVal eval_compare_op(int oparg, BVal lhs, BVal rhs, uint8_t raw_op = 0);
     bool eval_store_subscr(const BVal& cont, const BVal& sub, const BVal& val, uint8_t op, int d);
 

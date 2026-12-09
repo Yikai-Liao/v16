@@ -198,7 +198,7 @@ struct ProfileDictSub {
 
 // ZJIT `N=4` warmup micro-profile & bailout `PolySiteTable (k <= 4)` constants.
 inline constexpr uint32_t WARMUP_PROFILE_SAMPLES = 4u;
-inline constexpr uint32_t POLY_SITE_MAX_TYPES = 4u;
+inline constexpr uint32_t POLY_SITE_MAX_TYPES = 6u;
 inline constexpr uint32_t POLY_SITE_MAX_ENTRIES = 16u;
 inline constexpr uint32_t PROFILE_MAX_PARAMS = 16u;
 
@@ -459,6 +459,7 @@ struct WatcherGraphImpl {
 
     void on_code_deallocated(PyCodeObject* co) noexcept;
     void register_function(PyFunctionObject* fn, const InstrumentOptions& opts);
+    bool ensure_heap_type_tracked(PyTypeObject* tp) noexcept;
 
     // Implemented in `jit_dispatch.cpp`
     std::shared_ptr<CompiledPyUnit> compile_and_bind(

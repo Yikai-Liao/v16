@@ -138,12 +138,14 @@ struct alignas(64) MethPicSite {
     MethPicSite& operator=(const MethPicSite&) = delete;
 };
 
-// Read-only ZJIT warmup micro-profile & Luau per-parameter `trusted_hint_mask` view passed into compiler.
+// Read-only ZJIT warmup micro-profile & Luau per-parameter `trusted_hint_mask` view.
 struct CompileProfileView {
-    uint64_t trusted_hint_mask = ~0ULL; // Bit i == 1 => param i's PEP 649 type hint is trusted
-    uint64_t param_poly_mask = 0ULL;    // Bit i == 1 => param i observed >=2 types in N=4 warmup/bailout
+    uint64_t trusted_hint_mask = ~0ULL;
+    uint64_t param_poly_mask = 0ULL;
     uint8_t warmup_samples = 0u;
     uint8_t poly_site_count = 0u;
+    std::array<uint8_t, 16> param_tp_counts{};
+    std::array<std::array<PyTypeObject*, 6>, 16> param_tps{};
 };
 
 // Cache-line-isolated hot execution header read by compiled direct `VectorcallEntry`

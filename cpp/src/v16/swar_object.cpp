@@ -478,6 +478,10 @@ inline int write_swar_slot_tagged(
         swar_set_slot_tags(self, abi::swar_set_tag(tags, slot_idx, new_tag));
         return 1;
     });
+    if (rc == 1 && slot_idx < abi::SWAR_MAX_SLOTS) {
+        shape->observed_tag_mask[slot_idx].fetch_or(
+            uint8_t(1u << uint8_t(new_tag)), std::memory_order_relaxed);
+    }
     Py_XDECREF(old_obj);
     return rc;
 }

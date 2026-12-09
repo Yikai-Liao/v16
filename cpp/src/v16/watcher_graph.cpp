@@ -517,6 +517,10 @@ static bool ensure_type_watched(WatcherGraphImpl& impl, PyTypeObject* tp) noexce
     return true;
 }
 
+bool WatcherGraphImpl::ensure_heap_type_tracked(PyTypeObject* tp) noexcept {
+    return ensure_type_watched(*this, tp);
+}
+
 static void ensure_code_destroy_hook(const WatcherGraphImpl& impl, PyCodeObject* co) noexcept {
     if (!co || impl.code_extra_idx_ < 0) return;
     void* raw = nullptr;
@@ -689,6 +693,7 @@ void WatcherGraphImpl::register_function(PyFunctionObject* fn, const InstrumentO
 static void scan_dict_functions(WatcherGraphImpl& impl, PyObject* d, int depth) {
     if (!d || !PyDict_Check(d) || depth > 1) return;
     std::vector<PyObject*> funcs_to_reg;
+    std::vector<PyObject*> wrappers_to_unwrap;
     std::vector<PyObject*> dicts_to_scan;
     Py_BEGIN_CRITICAL_SECTION(d);
     Py_ssize_t pos = 0;
@@ -697,6 +702,9 @@ static void scan_dict_functions(WatcherGraphImpl& impl, PyObject* d, int depth) 
     while (PyDict_Next(d, &pos, &k, &v)) {
         if (PyFunction_Check(v)) {
             funcs_to_reg.push_back(Py_NewRef(v));
+        } else if (depth == 1 &&
+                   (Py_IS_TYPE(v, &PyStaticMethod_Type) || Py_IS_TYPE(v, &PyClassMethod_Type))) {
+            wrappers_to_unwrap.push_back(Py_NewRef(v));
         } else if (depth == 0 && PyType_Check(v) &&
                    (reinterpret_cast<PyTypeObject*>(v)->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
             PyObject* td = reinterpret_cast<PyTypeObject*>(v)->tp_dict;
@@ -704,6 +712,16 @@ static void scan_dict_functions(WatcherGraphImpl& impl, PyObject* d, int depth) 
         }
     }
     Py_END_CRITICAL_SECTION();
+    for (PyObject* w : wrappers_to_unwrap) {
+        PyObject* uf = nullptr;
+        if (PyObject_GetOptionalAttrString(w, "__func__", &uf) > 0 && uf && PyFunction_Check(uf)) {
+            funcs_to_reg.push_back(uf);
+        } else {
+            Py_XDECREF(uf);
+            PyErr_Clear();
+        }
+        Py_DECREF(w);
+    }
     for (PyObject* fn_obj : funcs_to_reg) {
         impl.register_function(reinterpret_cast<PyFunctionObject*>(fn_obj), InstrumentOptions{});
         Py_DECREF(fn_obj);

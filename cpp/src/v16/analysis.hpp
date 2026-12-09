@@ -4,11 +4,16 @@
 // Python 3.15+ Static, PEP 649 Type-Hint & Shape Metadata Analysis
 // ============================================================================
 
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <initializer_list>
+#include <string>
+#include <string_view>
+
 #include "py_runtime.hpp"
 #include "substrate/compile_arena.hpp"
 #include "v16/watcher_graph.hpp"
-
-#include <cstdio>
 
 namespace v16 {
 
@@ -19,43 +24,27 @@ inline ParamHints extract_param_hints(
     const int n = std::min<int>(co->co_argcount, int(ParamHints::kMax));
     out.count = size_t(std::max<int>(n, 0));
     if (n <= 0 || trusted_hint_mask == 0ULL) return out;
-
     PyObject* ann = nullptr;
-    bool has_ann_fn = false;
-    bool has_non_exact_ann = false;
+    bool has_ann_fn = false, non_exact = false;
     Py_BEGIN_CRITICAL_SECTION(fn);
     has_ann_fn = (fn->func_annotate != nullptr);
     if (fn->func_annotations) {
-        if (PyDict_CheckExact(fn->func_annotations)) {
-            ann = Py_NewRef(fn->func_annotations);
-        } else {
-            has_non_exact_ann = true;
-        }
+        if (PyDict_CheckExact(fn->func_annotations)) ann = Py_NewRef(fn->func_annotations);
+        else non_exact = true;
     }
     Py_END_CRITICAL_SECTION();
-
     if (!ann || (PyDict_Size(ann) == 0 && has_ann_fn)) {
         Py_XDECREF(ann);
-        ann = nullptr;
-        if (!has_ann_fn && !has_non_exact_ann) return out;
-        ann = rt::get_annotations_forwardref(reinterpret_cast<PyObject*>(fn));
-        if (!ann) return out;
+        if ((!has_ann_fn && !non_exact) ||
+            !(ann = rt::get_annotations_forwardref(reinterpret_cast<PyObject*>(fn)))) return out;
     }
-    if (PyDict_Size(ann) == 0) {
-        Py_DECREF(ann);
-        return out;
-    }
-
-    for (int i = 0; i < n; ++i) {
-        if (((trusted_hint_mask >> static_cast<unsigned>(i)) & 1ULL) == 0ULL) continue;
-        PyObject* nm = PyTuple_GET_ITEM(co->co_localsplusnames, i);
-        PyObject* h = nullptr;
-        const int rc = PyDict_GetItemRef(ann, nm, &h);
-        if (rc > 0 && h) {
-            out[size_t(i)] = rt::classify_hint_obj(h);
-            Py_DECREF(h);
-        } else if (rc < 0) {
-            PyErr_Clear();
+    if (PyDict_Size(ann) > 0) {
+        for (int i = 0; i < n; ++i) {
+            if (((trusted_hint_mask >> unsigned(i)) & 1ULL) == 0ULL) continue;
+            PyObject* h = nullptr;
+            const int rc = PyDict_GetItemRef(ann, PyTuple_GET_ITEM(co->co_localsplusnames, i), &h);
+            if (rc > 0 && h) { out[size_t(i)] = rt::classify_hint_obj(h); Py_DECREF(h); }
+            else if (rc < 0) PyErr_Clear();
         }
     }
     Py_DECREF(ann);
@@ -68,81 +57,96 @@ using AttrLayout = rt::PicAttrLayout;
 
 [[nodiscard]] inline bool decode_bc_scalar_const(
     PyCodeObject* co, uint8_t op, int arg, bool as_f64, int64_t& out_i, double& out_f) noexcept {
-    if (op == LOAD_SMALL_INT) { out_i = arg; out_f = static_cast<double>(arg); return true; }
+    if (op == LOAD_SMALL_INT) return (out_i = arg), (out_f = double(arg)), true;
     if (op != LOAD_CONST || arg < 0 || arg >= PyTuple_GET_SIZE(co->co_consts)) return false;
     PyObject* c = PyTuple_GET_ITEM(co->co_consts, arg);
-    if (as_f64 && PyFloat_CheckExact(c)) { out_f = PyFloat_AS_DOUBLE(c); return true; }
+    if (as_f64 && PyFloat_CheckExact(c)) return (out_f = PyFloat_AS_DOUBLE(c)), true;
     if (!PyLong_CheckExact(c) || PyBool_Check(c)) return false;
     int ov = 0;
-    if (!as_f64) { out_i = static_cast<int64_t>(PyLong_AsLongLongAndOverflow(c, &ov)); return ov == 0; }
+    if (!as_f64) return (out_i = int64_t(PyLong_AsLongLongAndOverflow(c, &ov))), (ov == 0);
     out_f = PyLong_AsDouble(c);
-    if (!PyErr_Occurred()) return true;
-    PyErr_Clear(); return false;
+    return !PyErr_Occurred() || (PyErr_Clear(), false);
 }
 
-inline bool watch_dict_expect(
-    PyObject* dict, PyObject* key, PyObject* expected,
-    CompiledPyUnit& unit, bool any_nonnull = false) {
+inline bool watch_dict_expect(PyObject* dict, PyObject* key, PyObject* expected,
+                              CompiledPyUnit& unit, bool any_nonnull = false) {
     PyObject* val = nullptr;
-    const bool ok = WatcherGraph::instance().watched_dict_lookup(dict, key, val);
-    const bool match = ok && (any_nonnull ? (val != nullptr) : (val == expected));
-    PyObject* recorded = match ? val : nullptr;
+    const bool ok = WatcherGraph::instance().watched_dict_lookup(dict, key, val) &&
+                    (any_nonnull ? (val != nullptr) : (val == expected));
+    PyObject* rec = ok ? val : nullptr;
     Py_XDECREF(val);
-    if (!match) return false;
-    unit.watched_dict_keys.push_back({dict, key, recorded});
-    return true;
+    if (ok) unit.watched_dict_keys.push_back({dict, key, rec});
+    return ok;
 }
 
 inline AttrLayout resolve_attr_offset(PyTypeObject* tp, PyObject* name) noexcept {
-    if (tp && (tp->tp_flags & Py_TPFLAGS_HEAPTYPE) &&
-        !WatcherGraph::instance().watch_before_read_type(tp)) {
-        return {};
-    }
-    return rt::resolve_pic_attr_layout(tp, name);
+    return (tp && (tp->tp_flags & Py_TPFLAGS_HEAPTYPE) &&
+            !WatcherGraph::instance().watch_before_read_type(tp))
+        ? AttrLayout{} : rt::resolve_pic_attr_layout(tp, name);
 }
 
 inline PyObject* peek_live_attr_value(PyObject* inst, const AttrLayout& lay) noexcept {
     if (!inst || !lay.found) return nullptr;
     const char* base = reinterpret_cast<const char*>(inst);
-    if (!lay.is_slot) {
-        const uint8_t valid = *reinterpret_cast<const uint8_t*>(base + Py_TYPE(inst)->tp_basicsize + abi::PYDICTV_VALID_OFF);
-        if (!valid) return nullptr;
-    }
+    if (!lay.is_slot &&
+        !*reinterpret_cast<const uint8_t*>(base + Py_TYPE(inst)->tp_basicsize +
+                                           abi::PYDICTV_VALID_OFF)) return nullptr;
     return *reinterpret_cast<PyObject* const*>(base + lay.offset);
 }
 
 inline bool check_fixed_slot_class(PyTypeObject* tp, int& out_k) noexcept {
-    if (!tp || !(tp->tp_flags & Py_TPFLAGS_HEAPTYPE) || (tp->tp_flags & Py_TPFLAGS_INLINE_VALUES)) return false;
-    if (tp->tp_itemsize != 0 || tp->tp_basicsize < abi::PYOBJECT_SIZE + 8 ||
-        tp->tp_basicsize > abi::PYOBJECT_SIZE + 128 || ((tp->tp_basicsize - abi::PYOBJECT_SIZE) % 8 != 0)) {
+    if (!tp || !(tp->tp_flags & Py_TPFLAGS_HEAPTYPE) || (tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) ||
+        tp->tp_itemsize != 0 || tp->tp_basicsize < abi::PYOBJECT_SIZE + 8 ||
+        tp->tp_basicsize > abi::PYOBJECT_SIZE + 128 ||
+        ((tp->tp_basicsize - abi::PYOBJECT_SIZE) % 8 != 0) ||
+        !tp->tp_dict || !PyDict_Check(tp->tp_dict) || PyUnstable_Type_AssignVersionTag(tp) == 0)
         return false;
-    }
     const int k = int((tp->tp_basicsize - abi::PYOBJECT_SIZE) / 8);
-    if (!tp->tp_dict || !PyDict_Check(tp->tp_dict)) return false;
-    if (PyUnstable_Type_AssignVersionTag(tp) == 0) return false;
     int cnt = 0; Py_ssize_t pos = 0; PyObject *key = nullptr, *val = nullptr;
     while (PyDict_Next(tp->tp_dict, &pos, &key, &val)) {
-        if (Py_TYPE(val) == &PyMemberDescr_Type) {
-            auto* md = reinterpret_cast<PyMemberDescrObject*>(val);
-            int idx = int((md->d_member->offset - abi::PYOBJECT_SIZE) / 8);
-            if (md->d_member->type != Py_T_OBJECT_EX || idx < 0 || idx >= k) return false;
-            ++cnt;
-        }
+        if (Py_TYPE(val) != &PyMemberDescr_Type) continue;
+        auto* md = reinterpret_cast<PyMemberDescrObject*>(val);
+        int idx = int((md->d_member->offset - abi::PYOBJECT_SIZE) / 8);
+        if (md->d_member->type != Py_T_OBJECT_EX || idx < 0 || idx >= k) return false;
+        ++cnt;
     }
-    if (cnt != k) return false;
-    out_k = k; return true;
+    return cnt == k && ((out_k = k), true);
 }
 
-struct AttrHint { ValType vt = ValType::PyObj; };
+struct AttrHint {
+    ValType vt = ValType::PyObj; PyTypeObject* cls = nullptr; bool nullable = false;
+};
+
+inline AttrHint classify_attr_annotation(PyObject* h) noexcept {
+    if (!h) return {};
+    bool nul = false;
+    ParamHint ph = rt::classify_hint_obj(h);
+    if (ph.kind == HintKind::None) {
+        if (PyObject* ua = PyObject_GetAttrString(h, "__args__")) {
+            if (PyTuple_Check(ua) && PyTuple_GET_SIZE(ua) == 2) {
+                PyObject *a0 = PyTuple_GET_ITEM(ua, 0), *a1 = PyTuple_GET_ITEM(ua, 1);
+                auto* ntp = reinterpret_cast<PyObject*>(Py_TYPE(Py_None));
+                if (a0 == ntp || a1 == ntp) {
+                    ph = rt::classify_hint_obj(a0 == ntp ? a1 : a0);
+                    nul = (ph.kind != HintKind::None);
+                }
+            }
+            Py_DECREF(ua);
+        } else PyErr_Clear();
+    }
+    return (ph.kind == HintKind::Float64)    ? AttrHint{ValType::Float64, nullptr, nul}
+         : (ph.kind == HintKind::Int64)      ? AttrHint{ValType::Int64, nullptr, nul}
+         : (ph.kind == HintKind::Bool)       ? AttrHint{ValType::Bool, nullptr, nul}
+         : (ph.kind == HintKind::ExactClass) ? AttrHint{ValType::PyObj, ph.cls, nul} : AttrHint{};
+}
 
 inline AttrHint infer_class_attr_hint(PyTypeObject* tp, PyObject* attr_name) noexcept {
-    if (!tp || !tp->tp_dict || !PyDict_Check(tp->tp_dict)) return {};
-    if (PyUnstable_Type_AssignVersionTag(tp) == 0) return {};
-    if ((tp->tp_flags & Py_TPFLAGS_HEAPTYPE) &&
-        !WatcherGraph::instance().watch_before_read_type(tp)) {
+    if (!tp || !tp->tp_dict || !PyDict_Check(tp->tp_dict) ||
+        PyUnstable_Type_AssignVersionTag(tp) == 0 ||
+        ((tp->tp_flags & Py_TPFLAGS_HEAPTYPE) &&
+         !WatcherGraph::instance().watch_before_read_type(tp))) {
         return {};
     }
-    // 1. Check PEP 649 class annotations without needlessly mutating `tp_version_tag`.
     auto probe_str = [&](const char* k) noexcept -> PyObject* {
         PyObject* v = nullptr;
         if (PyDict_GetItemStringRef(tp->tp_dict, k, &v) < 0) PyErr_Clear();
@@ -151,9 +155,10 @@ inline AttrHint infer_class_attr_hint(PyTypeObject* tp, PyObject* attr_name) noe
     PyObject* ann = probe_str("__annotations__");
     bool lazy = ann && !PyDict_CheckExact(ann);
     if (ann && (lazy || PyDict_Size(ann) == 0)) { Py_DECREF(ann); ann = nullptr; }
-    for (const char* k : {"__annotate__", "__annotate_func__"}) {
-        if (ann || lazy) break;
-        if (PyObject* fn = probe_str(k)) { Py_DECREF(fn); lazy = true; }
+    if (!ann && !lazy) {
+        for (const char* k : {"__annotate__", "__annotate_func__"}) {
+            if (PyObject* fn = probe_str(k)) { Py_DECREF(fn); lazy = true; break; }
+        }
     }
     if (!ann && lazy) ann = rt::get_annotations_forwardref(reinterpret_cast<PyObject*>(tp));
     if (ann) {
@@ -161,36 +166,37 @@ inline AttrHint infer_class_attr_hint(PyTypeObject* tp, PyObject* attr_name) noe
         if (PyDict_GetItemRef(ann, attr_name, &h) < 0) PyErr_Clear();
         Py_DECREF(ann);
         if (h) {
-            const HintKind hk = rt::classify_hint_obj(h).kind;
+            const AttrHint ah = classify_attr_annotation(h);
             Py_DECREF(h);
-            if (hk == HintKind::Float64 || hk == HintKind::Int64 || hk == HintKind::Bool || hk == HintKind::ExactClass)
-                return {hk == HintKind::Float64 ? ValType::Float64 : hk == HintKind::Int64 ? ValType::Int64 : hk == HintKind::Bool ? ValType::Bool : ValType::PyObj};
+            if (ah.vt != ValType::PyObj || ah.cls != nullptr) return ah;
         }
     }
-    // 2. Scan class method STORE_ATTR sites via single-authority EXTENDED_ARG decoder
-    // Snapshot strong refs under tp_dict critical section before reading hints (3.15t-safe).
     PyFunctionObject* methods[64];
     size_t n_methods = 0;
     Py_BEGIN_CRITICAL_SECTION(tp->tp_dict);
     Py_ssize_t pos = 0; PyObject *mk = nullptr, *mv = nullptr;
-    while (n_methods < 64 && PyDict_Next(tp->tp_dict, &pos, &mk, &mv)) {
-        if (PyFunction_Check(mv)) {
+    while (n_methods < 64 && PyDict_Next(tp->tp_dict, &pos, &mk, &mv))
+        if (PyFunction_Check(mv))
             methods[n_methods++] = reinterpret_cast<PyFunctionObject*>(Py_NewRef(mv));
-        }
-    }
     Py_END_CRITICAL_SECTION();
 
-    bool si = false, sf = false, sb = false;
+    constexpr uint8_t kMInt = 1u, kMFlt = 2u, kMBool = 4u, kMNone = 8u, kMCls = 16u, kMOther = 32u;
+    constexpr uint32_t kIntBinMask = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 6) |
+                                     (1u << 7) | (1u << 9) | (1u << 12) | (1u << 19);
+    uint8_t mask = 0u;
+    PyTypeObject* saw_cls = nullptr;
     for (size_t mi = 0; mi < n_methods; ++mi) {
         PyFunctionObject* mfn = methods[mi];
         auto* co = reinterpret_cast<PyCodeObject*>(mfn->func_code);
         const ParamHints mhints = extract_param_hints(mfn, co);
         auto note_hint = [&](int slot) noexcept {
-            if (slot < 0 || static_cast<size_t>(slot) >= mhints.size()) return;
-            const HintKind hk = mhints[static_cast<size_t>(slot)].kind;
-            if (hk == HintKind::Float64) sf = true;
-            else if (hk == HintKind::Int64) si = true;
-            else if (hk == HintKind::Bool) sb = true;
+            if (slot < 0 || size_t(slot) >= mhints.size()) return;
+            const ParamHint& ph = mhints[size_t(slot)];
+            if (ph.kind == HintKind::Float64) mask |= kMFlt;
+            else if (ph.kind == HintKind::Int64) mask |= kMInt;
+            else if (ph.kind == HintKind::Bool) mask |= kMBool;
+            else if (ph.kind == HintKind::ExactClass && ph.cls)
+                mask |= (saw_cls && saw_cls != ph.cls) ? kMOther : ((saw_cls = ph.cls), kMCls);
         };
         uint8_t p1 = 0, p2 = 0, p3 = 0, r1 = 0, r2 = 0; int a1 = 0, a2 = 0, a3 = 0;
         rt::for_each_bytecode<false>(co, [&](const rt::DecodedBc& ins) {
@@ -200,31 +206,30 @@ inline AttrHint infer_class_attr_hint(PyTypeObject* tp, PyObject* attr_name) noe
                 if (p1 == LOAD_FAST_LOAD_FAST || p1 == LOAD_FAST_BORROW_LOAD_FAST_BORROW) {
                     note_hint((a1 >> 4) & 0xF);
                 } else {
-                    const bool skip_self = (p1 == LOAD_FAST || p1 == LOAD_FAST_BORROW || p1 == SWAP);
-                    uint8_t sop = skip_self ? p2 : p1;
-                    uint8_t srop = skip_self ? r2 : r1;
-                    int sa = skip_self ? a2 : a1;
-                    uint8_t prev_op = skip_self ? p3 : p2;
-                    int prev_a = skip_self ? a3 : a2;
-                    if (sop == LOAD_SMALL_INT) si = true;
+                    const bool skip = (p1 == LOAD_FAST || p1 == LOAD_FAST_BORROW || p1 == SWAP);
+                    uint8_t sop = skip ? p2 : p1, srop = skip ? r2 : r1, pop = skip ? p3 : p2;
+                    int sa = skip ? a2 : a1, pa = skip ? a3 : a2;
+                    if (sop == LOAD_SMALL_INT) mask |= kMInt;
+                    else if (sop == LOAD_FAST || sop == LOAD_FAST_BORROW) note_hint(sa);
                     else if (sop == BINARY_OP) {
-                        const bool is_mul_op = (sa == 5 || sa == 18);
-                        if (srop == BINARY_OP_ADD_FLOAT || srop == BINARY_OP_SUBTRACT_FLOAT || srop == BINARY_OP_MULTIPLY_FLOAT || sa == 11 || sa == 24) sf = true;
-                        else if (srop == BINARY_OP_ADD_INT || srop == BINARY_OP_SUBTRACT_INT || srop == BINARY_OP_MULTIPLY_INT ||
-                                 sa == 1 || sa == 2 || sa == 3 || sa == 6 || sa == 7 || sa == 9 || sa == 12 || sa == 19 ||
-                                 (prev_op == LOAD_SMALL_INT && !is_mul_op)) si = true;
-                        else if (prev_op == LOAD_CONST && prev_a < PyTuple_GET_SIZE(co->co_consts)) {
-                            PyObject* pc = PyTuple_GET_ITEM(co->co_consts, prev_a);
-                            if (PyFloat_CheckExact(pc)) sf = true;
-                            else if (!is_mul_op && PyLong_CheckExact(pc) && !PyBool_Check(pc)) si = true;
+                        const bool is_mul = (sa == 5 || sa == 18);
+                        if (srop == BINARY_OP_ADD_FLOAT || srop == BINARY_OP_SUBTRACT_FLOAT ||
+                            srop == BINARY_OP_MULTIPLY_FLOAT || sa == 11 || sa == 24) mask |= kMFlt;
+                        else if (srop == BINARY_OP_ADD_INT || srop == BINARY_OP_SUBTRACT_INT ||
+                                 srop == BINARY_OP_MULTIPLY_INT ||
+                                 (unsigned(sa) < 32u && ((kIntBinMask >> unsigned(sa)) & 1u)) ||
+                                 (pop == LOAD_SMALL_INT && !is_mul)) mask |= kMInt;
+                        else if (pop == LOAD_CONST && pa < PyTuple_GET_SIZE(co->co_consts)) {
+                            PyObject* pc = PyTuple_GET_ITEM(co->co_consts, pa);
+                            if (PyFloat_CheckExact(pc)) mask |= kMFlt;
+                            else if (!is_mul && PyLong_CheckExact(pc) && !PyBool_Check(pc))
+                                mask |= kMInt;
                         }
-                    } else if (sop == LOAD_FAST || sop == LOAD_FAST_BORROW) {
-                        note_hint(sa);
                     } else if (sop == LOAD_CONST && sa < PyTuple_GET_SIZE(co->co_consts)) {
                         PyObject* c = PyTuple_GET_ITEM(co->co_consts, sa);
-                        if (PyBool_Check(c)) sb = true;
-                        else if (PyFloat_CheckExact(c)) sf = true;
-                        else if (PyLong_CheckExact(c)) si = true;
+                        mask |= (c == Py_None) ? kMNone : PyBool_Check(c) ? kMBool
+                              : PyFloat_CheckExact(c) ? kMFlt : PyLong_CheckExact(c) ? kMInt
+                                                                                     : kMOther;
                     }
                 }
             }
@@ -233,121 +238,106 @@ inline AttrHint infer_class_attr_hint(PyTypeObject* tp, PyObject* attr_name) noe
         });
         Py_DECREF(mfn);
     }
-    if (sf && !si && !sb) return {ValType::Float64};
-    if (sb && !si && !sf) return {ValType::Bool};
-    if (si && !sf && !sb) return {ValType::Int64};
-    return {};
+    const uint8_t core = uint8_t(mask & ~kMNone);
+    const bool nul = (mask & kMNone) != 0u;
+    return (core == kMFlt) ? AttrHint{ValType::Float64, nullptr, nul}
+         : (core == kMBool) ? AttrHint{ValType::Bool, nullptr, nul}
+         : (core == kMInt)  ? AttrHint{ValType::Int64, nullptr, nul}
+         : (core == kMCls && saw_cls) ? AttrHint{ValType::PyObj, saw_cls, nul} : AttrHint{};
 }
 
-enum class LibmId : uint8_t { None = 0, Sin, Cos, Sqrt, Exp, Log, Fabs, Tan, Floor, Ceil, Pow, Hypot, Atan2 };
+enum class LibmId : uint8_t {
+    None = 0, Sin, Cos, Sqrt, Exp, Log, Fabs, Tan, Floor, Ceil, Pow, Hypot, Atan2
+};
 inline LibmId identify_libm(PyObject* obj, int& arity) noexcept {
     if (!PyCFunction_Check(obj)) return LibmId::None;
     auto* cf = reinterpret_cast<PyCFunctionObject*>(obj);
     PyObject* mod = cf->m_module;
-    if (!mod || !PyUnicode_Check(mod) || PyUnicode_CompareWithASCIIString(mod, "math") != 0) {
-        if (!cf->m_self || !PyModule_Check(cf->m_self) || std::strcmp(PyModule_GetName(cf->m_self), "math") != 0) { PyErr_Clear(); return LibmId::None; }
-    }
+    if (!mod || !PyUnicode_Check(mod) || PyUnicode_CompareWithASCIIString(mod, "math") != 0)
+        if (!cf->m_self || !PyModule_Check(cf->m_self) ||
+            std::strcmp(PyModule_GetName(cf->m_self), "math") != 0)
+            return PyErr_Clear(), LibmId::None;
+    static constexpr const char* kNames[] = {
+        "sin", "cos", "sqrt", "exp", "log", "fabs", "tan", "floor", "ceil", "pow", "hypot", "atan2"
+    };
     const char* n = cf->m_ml->ml_name;
-    arity = 1;
-    if (!std::strcmp(n, "sin"))   return LibmId::Sin;   if (!std::strcmp(n, "cos"))   return LibmId::Cos;
-    if (!std::strcmp(n, "sqrt"))  return LibmId::Sqrt;  if (!std::strcmp(n, "exp"))   return LibmId::Exp;
-    if (!std::strcmp(n, "log"))   return LibmId::Log;   if (!std::strcmp(n, "tan"))   return LibmId::Tan;
-    if (!std::strcmp(n, "fabs"))  return LibmId::Fabs;  if (!std::strcmp(n, "floor")) return LibmId::Floor;
-    if (!std::strcmp(n, "ceil"))  return LibmId::Ceil;
-    arity = 2;
-    if (!std::strcmp(n, "pow"))   return LibmId::Pow;   if (!std::strcmp(n, "hypot")) return LibmId::Hypot;
-    if (!std::strcmp(n, "atan2")) return LibmId::Atan2;
+    for (int i = 0; i < 12; ++i)
+        if (std::strcmp(n, kNames[i]) == 0)
+            return (arity = (i >= 9) ? 2 : 1), static_cast<LibmId>(i + 1);
     return LibmId::None;
 }
 
-inline bool is_inlineable_callee_shape(PyFunctionObject* fn, PyCodeObject* co, int next_depth) noexcept {
-    if (!fn || !co || next_depth >= 4 || !fn->func_globals || !PyDict_CheckExact(fn->func_globals)) return false;
-    if (co->co_kwonlyargcount != 0 || co->co_nfreevars > 0 || co->co_ncellvars > 0) return false;
-    if (co->co_flags & (CO_VARARGS | CO_VARKEYWORDS | CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR)) return false;
-    if (Py_SIZE(co) > 450) return false;
-    return rt::for_each_bytecode(co, [](const rt::DecodedBc& ins) {
-        const uint8_t b = ins.base_op;
-        return !(b == FOR_ITER || b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT ||
-                 b == PUSH_EXC_INFO || b == WITH_EXCEPT_START || b == YIELD_VALUE || b == SEND ||
-                 b == IMPORT_NAME || b == DELETE_SUBSCR || b == DELETE_ATTR || b == DELETE_FAST ||
-                 b == LOAD_DEREF || b == STORE_DEREF || b == DELETE_DEREF);
-    });
-}
-
 inline void scan_mutations(
-    v16::substrate::CompileArena& arena,
-    PyFunctionObject* fn, int depth, v16::substrate::ArenaHashSet<std::string_view>& mut_attrs,
+    v16::substrate::CompileArena& arena, PyFunctionObject* fn, int depth,
+    v16::substrate::ArenaHashSet<std::string_view>& mut_attrs,
     v16::substrate::ArenaVec<uint8_t>& mut_params, bool& has_self_rec,
-    PyTypeObject* self_tp = nullptr, bool* out_has_external_call = nullptr) noexcept {
-    if (!fn || depth > 3) {
-        if (out_has_external_call) *out_has_external_call = true;
-        return;
-    }
+    PyTypeObject* self_tp = nullptr, bool* out_ext = nullptr) noexcept {
+    if (!fn || depth > 3) { if (out_ext) *out_ext = true; return; }
     auto* co = reinterpret_cast<PyCodeObject*>(fn->func_code);
-    uint8_t pb = 0; int pa = 0;
-    uint8_t call_safe_stk[64];
-    int call_safe_sp = 0;
+    uint8_t pb = 0, safe_stk[64]; int pa = 0, sp = 0;
+    auto eq_any = [](const char* s, std::initializer_list<const char*> xs) noexcept {
+        if (!s) return false;
+        for (const char* x : xs) if (std::strcmp(s, x) == 0) return true;
+        return false;
+    };
     auto scan_callee = [&](PyObject* cand, PyTypeObject* next_tp) noexcept -> bool {
         if (!cand || !PyFunction_Check(cand)) return false;
         auto* cfn = reinterpret_cast<PyFunctionObject*>(cand);
         auto* cco = reinterpret_cast<PyCodeObject*>(cfn->func_code);
-        if (!is_inlineable_callee_shape(cfn, cco, depth + 1)) {
-            if (out_has_external_call) *out_has_external_call = true;
-            return false;
-        }
-        scan_mutations(arena, cfn, depth + 1, mut_attrs, mut_params, has_self_rec, next_tp, out_has_external_call);
+        const bool ok_shape = cco && depth + 1 < 4 && cfn->func_globals &&
+            PyDict_CheckExact(cfn->func_globals) && cco->co_kwonlyargcount == 0 &&
+            cco->co_nfreevars == 0 && cco->co_ncellvars == 0 && Py_SIZE(cco) <= 450 &&
+            !(cco->co_flags & (CO_VARARGS | CO_VARKEYWORDS | CO_GENERATOR | CO_COROUTINE |
+                               CO_ASYNC_GENERATOR)) &&
+            rt::for_each_bytecode(cco, [](const rt::DecodedBc& ins) {
+                const uint8_t b = ins.base_op;
+                return !(b == FOR_ITER || b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT ||
+                         b == PUSH_EXC_INFO || b == WITH_EXCEPT_START || b == YIELD_VALUE ||
+                         b == SEND || b == IMPORT_NAME || b == DELETE_SUBSCR || b == DELETE_ATTR ||
+                         b == DELETE_FAST || b == LOAD_DEREF || b == STORE_DEREF ||
+                         b == DELETE_DEREF);
+            });
+        if (!ok_shape) return (out_ext ? (*out_ext = true) : false), false;
+        scan_mutations(arena, cfn, depth + 1, mut_attrs, mut_params, has_self_rec, next_tp,
+                       out_ext);
         return true;
     };
     rt::for_each_bytecode<false>(co, [&](const rt::DecodedBc& ins) {
         const uint8_t b = ins.base_op; const int a = ins.arg;
         if (b == STORE_ATTR && a < PyTuple_GET_SIZE(co->co_names)) {
             const std::string_view sv = rt::py_unicode_sv(PyTuple_GET_ITEM(co->co_names, a));
-            if (!sv.empty()) {
-                const char* p = (depth > 0) ? arena.dup_cstr(sv) : sv.data();
-                if (p) (void)mut_attrs.insert(std::string_view(p, sv.size()));
-            }
+            const char* p = sv.empty() ? nullptr : ((depth > 0) ? arena.dup_cstr(sv) : sv.data());
+            if (p) (void)mut_attrs.insert({p, sv.size()});
         }
         if (depth == 0) {
-            if (b == STORE_SUBSCR && (pb == LOAD_FAST_LOAD_FAST || pb == LOAD_FAST_BORROW_LOAD_FAST_BORROW)) {
-                int cs = (pa >> 4) & 0xF; if (cs < int(mut_params.size())) mut_params[size_t(cs)] = 1;
-            }
-            if (b == LOAD_ATTR && (pb == LOAD_FAST || pb == LOAD_FAST_BORROW) && pa < int(mut_params.size()) && (a >> 1) < PyTuple_GET_SIZE(co->co_names)) {
-                const char* m = PyUnicode_AsUTF8(PyTuple_GET_ITEM(co->co_names, a >> 1));
-                if (m && (!std::strcmp(m, "sort") || !std::strcmp(m, "append") || !std::strcmp(m, "pop") || !std::strcmp(m, "insert") || !std::strcmp(m, "extend")))
-                    mut_params[size_t(pa)] = 1;
-            }
+            if (b == STORE_SUBSCR &&
+                (pb == LOAD_FAST_LOAD_FAST || pb == LOAD_FAST_BORROW_LOAD_FAST_BORROW) &&
+                ((pa >> 4) & 0xF) < int(mut_params.size()))
+                mut_params[size_t((pa >> 4) & 0xF)] = 1;
+            if (b == LOAD_ATTR && (pb == LOAD_FAST || pb == LOAD_FAST_BORROW) &&
+                pa < int(mut_params.size()) && (a >> 1) < PyTuple_GET_SIZE(co->co_names) &&
+                eq_any(PyUnicode_AsUTF8(PyTuple_GET_ITEM(co->co_names, a >> 1)),
+                       {"sort", "append", "pop", "insert", "extend"}))
+                mut_params[size_t(pa)] = 1;
         }
         if (b == LOAD_ATTR && (a & 1) && (a >> 1) < PyTuple_GET_SIZE(co->co_names)) {
             PyObject* mnm = PyTuple_GET_ITEM(co->co_names, a >> 1);
-            if (depth == 0 && co->co_name && PyUnicode_Compare(mnm, co->co_name) == 0) {
+            if (depth == 0 && co->co_name && PyUnicode_Compare(mnm, co->co_name) == 0)
                 has_self_rec = true;
-            }
             bool safe = false;
             if (self_tp && (pb == LOAD_FAST || pb == LOAD_FAST_BORROW) && pa == 0) {
                 PyObject* md = _PyType_Lookup(self_tp, mnm);
                 if (md == reinterpret_cast<PyObject*>(fn)) {
-                    has_self_rec = true;
-                    if (out_has_external_call) *out_has_external_call = true;
-                } else {
-                    safe = scan_callee(md, self_tp);
-                }
-            } else if (const char* ms = PyUnicode_AsUTF8(mnm)) {
-                if (!std::strcmp(ms, "append") || !std::strcmp(ms, "sin") || !std::strcmp(ms, "cos") ||
-                    !std::strcmp(ms, "sqrt") || !std::strcmp(ms, "exp") || !std::strcmp(ms, "log") ||
-                    !std::strcmp(ms, "fabs") || !std::strcmp(ms, "pow"))
-                    safe = true;
-            }
-            if (call_safe_sp < 64) call_safe_stk[call_safe_sp++] = safe ? 1u : 0u;
+                    has_self_rec = true; if (out_ext) *out_ext = true;
+                } else safe = scan_callee(md, self_tp);
+            } else safe = eq_any(PyUnicode_AsUTF8(mnm),
+                                 {"append", "sin", "cos", "sqrt", "exp", "log", "fabs", "pow"});
+            if (sp < 64) safe_stk[sp++] = safe ? 1u : 0u;
         } else if (b == LOAD_GLOBAL && (a >> 1) < PyTuple_GET_SIZE(co->co_names)) {
             PyObject* nm = PyTuple_GET_ITEM(co->co_names, a >> 1);
-            bool safe = false;
-            if (const char* gn = PyUnicode_AsUTF8(nm)) {
-                if (!std::strcmp(gn, "range") || !std::strcmp(gn, "len") || !std::strcmp(gn, "abs") ||
-                    !std::strcmp(gn, "min") || !std::strcmp(gn, "max") || !std::strcmp(gn, "int") ||
-                    !std::strcmp(gn, "float") || !std::strcmp(gn, "bool") || !std::strcmp(gn, "ord") ||
-                    !std::strcmp(gn, "enumerate") || !std::strcmp(gn, "isinstance"))
-                    safe = true;
-            }
+            bool safe = eq_any(PyUnicode_AsUTF8(nm),
+                               {"range", "len", "abs", "min", "max", "int", "float", "bool",
+                                "ord", "enumerate", "isinstance"});
             PyObject* g = nullptr;
             if (fn->func_globals && PyDict_CheckExact(fn->func_globals)) {
                 Py_BEGIN_CRITICAL_SECTION(fn->func_globals);
@@ -356,71 +346,17 @@ inline void scan_mutations(
             }
             int ar = 0;
             if (g && identify_libm(g, ar) != LibmId::None) safe = true;
-            if (g == reinterpret_cast<PyObject*>(fn) && depth == 0) {
-                has_self_rec = true;
-                safe = true;
-            } else if (g != reinterpret_cast<PyObject*>(fn) && scan_callee(g, nullptr)) {
-                safe = true;
-            }
+            if (g == reinterpret_cast<PyObject*>(fn) && depth == 0) has_self_rec = safe = true;
+            else if (g != reinterpret_cast<PyObject*>(fn) && scan_callee(g, nullptr)) safe = true;
             Py_XDECREF(g);
-            if ((a & 1) && call_safe_sp < 64) call_safe_stk[call_safe_sp++] = safe ? 1u : 0u;
+            if ((a & 1) && sp < 64) safe_stk[sp++] = safe ? 1u : 0u;
         } else if (b == PUSH_NULL) {
-            if (call_safe_sp < 64) call_safe_stk[call_safe_sp++] = 0u;
-        } else if (b == CALL || b == CALL_KW) {
-            bool safe = false;
-            if (call_safe_sp > 0) {
-                safe = (call_safe_stk[--call_safe_sp] != 0);
-            }
-            if (!safe && out_has_external_call) *out_has_external_call = true;
+            if (sp < 64) safe_stk[sp++] = 0u;
+        } else if ((b == CALL || b == CALL_KW) && !(sp > 0 && safe_stk[--sp] != 0) && out_ext) {
+            *out_ext = true;
         }
-        pb = b; pa = a;
-        return true;
+        pb = b; pa = a; return true;
     });
-}
-
-inline v16::substrate::ArenaVec<uint8_t> prescan_float_accumulators(
-    v16::substrate::CompileArena& arena, PyCodeObject* co) noexcept {
-    const int nloc = co->co_nlocalsplus;
-    v16::substrate::ArenaVec<uint8_t> out(arena);
-    if (nloc <= 0 || !out.resize_zeroed(size_t(nloc))) return out;
-    v16::substrate::ArenaVec<uint8_t> int_st(arena), flt_op(arena), int_only(arena);
-    if (!int_st.resize_zeroed(size_t(nloc)) || !flt_op.resize_zeroed(size_t(nloc)) || !int_only.resize_zeroed(size_t(nloc))) {
-        return out;
-    }
-    uint8_t p2 = 0, p1 = 0; int pa = 0, ld1 = -1, ld2 = -1; bool uses_flt = false;
-    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(co->co_consts); ++i) if (PyFloat_CheckExact(PyTuple_GET_ITEM(co->co_consts, i))) uses_flt = true;
-    rt::for_each_bytecode<false>(co, [&](const rt::DecodedBc& ins) {
-        const uint8_t b = ins.base_op; const int a = ins.arg;
-        if (b == BINARY_OP && (a == 11 || a == 24)) uses_flt = true;
-        if (b == LOAD_FAST_CHECK && a < nloc) int_only[size_t(a)] = 1;
-        if (b == BINARY_OP && (a == 1 || a == 2 || a == 3 || a == 6 || a == 7 || a == 9 || a == 12 ||
-                               a == 14 || a == 15 || a == 16 || a == 19 || a == 20 || a == 22 || a == 25 || a == 26)) {
-            if (ld1 >= 0 && ld1 < nloc) int_only[size_t(ld1)] = 1;
-            if (a != 26 && ld2 >= 0 && ld2 < nloc) int_only[size_t(ld2)] = 1;
-        }
-        if (b == STORE_FAST && a < nloc) {
-            if (p1 == LOAD_SMALL_INT || (p1 == COPY && p2 == LOAD_SMALL_INT)) int_st[size_t(a)] = 1;
-            if (p1 == BINARY_OP && p2 != LOAD_SMALL_INT && (pa == 13 || pa == 23 || pa == 18 || pa == 24 || pa == 11)) flt_op[size_t(a)] = 1;
-        } else if (b == STORE_FAST_STORE_FAST) {
-            int s0 = (a >> 4) & 0xF, s1 = a & 0xF;
-            if (p1 == LOAD_SMALL_INT || (p1 == COPY && p2 == LOAD_SMALL_INT)) {
-                if (s0 < nloc) int_st[size_t(s0)] = 1;
-                if (s1 < nloc) int_st[size_t(s1)] = 1;
-            }
-        }
-        ld2 = ld1;
-        if (b == LOAD_FAST || b == LOAD_FAST_BORROW || b == LOAD_FAST_CHECK) ld1 = a;
-        else if (b == LOAD_FAST_LOAD_FAST || b == LOAD_FAST_BORROW_LOAD_FAST_BORROW) { ld2 = (a >> 4) & 0xF; ld1 = a & 0xF; }
-        else ld1 = -1;
-        p2 = p1; p1 = b; pa = a;
-        return true;
-    });
-    if (uses_flt) {
-        for (int k = co->co_argcount; k < nloc; ++k) {
-            if (int_st[size_t(k)] && flt_op[size_t(k)] && !int_only[size_t(k)]) out[size_t(k)] = 1;
-        }
-    }
-    return out;
 }
 
 inline std::string fmt_ssa(size_t idx, const FlatSsaInst& s) {

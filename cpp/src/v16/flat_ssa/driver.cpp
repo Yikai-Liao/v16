@@ -52,73 +52,55 @@ inline bool is_provably_local_pure(PyFunctionObject* fn, PyCodeObject* co, Mixed
     if (!fn || !co || co->co_nfreevars != 0 ||
         !fn->func_globals || !PyDict_CheckExact(fn->func_globals)) return false;
     bool ok = true;
-    uint8_t call_pure_stk[64];
-    size_t call_pure_sp = 0;
+    uint8_t cstk[64];
+    size_t csp = 0;
     rt::for_each_bytecode<false>(co, [&](const rt::DecodedBc& ins) {
         const uint8_t b = ins.base_op;
         const int a = ins.arg;
         if (is_pure_local_scalar_op(b) || b == BUILD_TUPLE) return true;
-        switch (b) {
-            case UNPACK_SEQUENCE:
-                return ok = self_rec_only && (ins.raw_op == UNPACK_SEQUENCE_TUPLE ||
-                                              ins.raw_op == UNPACK_SEQUENCE_TWO_TUPLE);
-            case LOAD_FAST_AND_CLEAR: case BINARY_OP:
-            case GET_ITER: case END_FOR: case POP_ITER:
-            case STORE_SUBSCR: case RERAISE:
-                return ok = (!self_rec_only || (b == BINARY_OP && a >= 0 && a < 13));
-            case BUILD_LIST: case LIST_APPEND: case LIST_EXTEND:
-            case BINARY_SLICE: case STORE_SLICE: case BUILD_SLICE:
-                if (self_rec_only || allow_list_f64_store_only) { ok = false; return false; }
-                return true;
-            case POP_JUMP_IF_FALSE: case POP_JUMP_IF_TRUE:
-            case POP_JUMP_IF_NONE: case POP_JUMP_IF_NOT_NONE:
-            case JUMP_FORWARD: case JUMP_BACKWARD: case JUMP_BACKWARD_NO_INTERRUPT: case FOR_ITER:
-                if (self_rec_only && (b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT ||
-                                      b == FOR_ITER)) return ok = false;
-                call_pure_sp = 0;
-                return true;
-            case LOAD_GLOBAL: {
-                const int nidx = a >> 1;
-                if (nidx < 0 || nidx >= PyTuple_GET_SIZE(co->co_names)) {
-                    ok = false;
-                    return false;
-                }
-                if (self_rec_only) {
-                    PyObject *nm = PyTuple_GET_ITEM(co->co_names, nidx), *g = nullptr;
-                    const bool s = (a & 1) && call_pure_sp < 32 &&
-                        WatcherGraph::instance().watched_dict_lookup(fn->func_globals, nm, g) &&
-                        g == reinterpret_cast<PyObject*>(fn);
-                    if (s) { comp.unit.watched_dict_keys.push_back({fn->func_globals, nm, g});
-                             comp.keep_py_ref(nm); call_pure_stk[call_pure_sp++] = 1u; }
-                    Py_XDECREF(g);
-                    return ok = s;
-                }
-                bool pure_callable = false;
-                if (!comp.watch_pure_global(fn, PyTuple_GET_ITEM(co->co_names, nidx),
-                                            true, pure_callable)) {
-                    ok = false;
-                    return false;
-                }
-                if (a & 1) {
-                    if (call_pure_sp >= 64) { ok = false; return false; }
-                    call_pure_stk[call_pure_sp++] = pure_callable ? 1u : 0u;
-                }
-                return true;
-            }
-            case PUSH_NULL:
-                if (self_rec_only || call_pure_sp >= 64) { ok = false; return false; }
-                call_pure_stk[call_pure_sp++] = 0u;
-                return true;
-            case CALL:
-                if (call_pure_sp == 0 || call_pure_stk[--call_pure_sp] == 0u) {
-                    ok = false;
-                    return false;
-                }
-                return true;
-            default:
-                ok = false;
-                return false;
+        if (b == UNPACK_SEQUENCE)
+            return ok = self_rec_only && (ins.raw_op == UNPACK_SEQUENCE_TUPLE ||
+                                          ins.raw_op == UNPACK_SEQUENCE_TWO_TUPLE);
+        if (b == LOAD_FAST_AND_CLEAR || b == BINARY_OP || b == GET_ITER || b == END_FOR ||
+            b == POP_ITER || b == STORE_SUBSCR || b == RERAISE)
+            return ok = (!self_rec_only || (b == BINARY_OP && a >= 0 && a < 13));
+        if (b == BUILD_LIST || b == LIST_APPEND || b == LIST_EXTEND ||
+            b == BINARY_SLICE || b == STORE_SLICE || b == BUILD_SLICE)
+            return ok = (!self_rec_only && !allow_list_f64_store_only);
+        if (b == POP_JUMP_IF_FALSE || b == POP_JUMP_IF_TRUE || b == POP_JUMP_IF_NONE ||
+            b == POP_JUMP_IF_NOT_NONE || b == JUMP_FORWARD || b == JUMP_BACKWARD ||
+            b == JUMP_BACKWARD_NO_INTERRUPT || b == FOR_ITER) {
+            csp = 0;
+            return ok = !(self_rec_only &&
+                (b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT || b == FOR_ITER));
         }
+        if (b == LOAD_GLOBAL) {
+            const int nidx = a >> 1;
+            if (nidx < 0 || nidx >= PyTuple_GET_SIZE(co->co_names)) return ok = false;
+            PyObject* nm = PyTuple_GET_ITEM(co->co_names, nidx);
+            if (self_rec_only) {
+                PyObject* g = nullptr;
+                const bool s = (a & 1) && csp < 32 &&
+                    WatcherGraph::instance().watched_dict_lookup(fn->func_globals, nm, g) &&
+                    g == reinterpret_cast<PyObject*>(fn);
+                if (s) {
+                    comp.unit.watched_dict_keys.push_back({fn->func_globals, nm, g});
+                    comp.keep_py_ref(nm);
+                    cstk[csp++] = 1u;
+                }
+                Py_XDECREF(g);
+                return ok = s;
+            }
+            bool pure_fn = false;
+            if (!comp.watch_pure_global(fn, nm, true, pure_fn) || ((a & 1) && csp >= 64))
+                return ok = false;
+            if (a & 1) cstk[csp++] = pure_fn ? 1u : 0u;
+            return true;
+        }
+        if (b == PUSH_NULL)
+            return (ok = (!self_rec_only && csp < 64)) ? (cstk[csp++] = 0u, true) : false;
+        if (b == CALL) return ok = (csp > 0 && cstk[--csp] != 0u);
+        return ok = false;
     });
     return ok;
 }
@@ -132,6 +114,49 @@ inline void apply_all_param_hints(
             u.hinted_param_mask |= (1ULL << hi);
         }
     }
+}
+
+inline bool sample_fits_i64(PyObject* o, bool* out_f29 = nullptr) noexcept {
+    if (!is_exact_py_int(o)) return false;
+    int ov = 0;
+    const long long v = PyLong_AsLongLongAndOverflow(o, &ov);
+    if (ov != 0 || (v == -1 && PyErr_Occurred())) return PyErr_Clear(), false;
+    if (out_f29) *out_f29 = (v >= -I64_BOUND_F29 && v <= I64_BOUND_F29);
+    return true;
+}
+
+struct ParamPlan {
+    HomeKind hk = HomeKind::BorrowedObj;
+    PyTypeObject* tp = nullptr;
+    ValType evt = ValType::Unknown;
+    bool from_hint = false, f29_ok = true, guard_f29 = false, virt_tup = false;
+};
+
+inline uint16_t emit_planned_param(
+    MixedSsaState& c, substrate::MachProgram& p, substrate::FrameSlot ok_s,
+    uint16_t raw_a, uint16_t bail_l, uint32_t ln, const ParamPlan& pl, bool bound_f29) {
+    using namespace v16::substrate;
+    if (pl.hk == HomeKind::Float64) return emit_unbox_f64(p, raw_a, ok_s, bail_l, ln, pl.from_hint);
+    if (pl.hk == HomeKind::Bool) return c.emit_unbox_bool(p, raw_a, bail_l, ln);
+    if (pl.hk == HomeKind::Int64) {
+        uint16_t iv = emit_unbox_i64(p, raw_a, ok_s, bail_l, ln);
+        if (bound_f29) {
+            p.br_cmp(CondCode::Lt, iv, p.imm_i64(-I64_BOUND_F29, ln), bail_l, ln);
+            p.br_cmp(CondCode::Gt, iv, p.imm_i64(I64_BOUND_F29, ln), bail_l, ln);
+        }
+        return iv;
+    }
+    if (pl.tp) {
+        c.emit_guard_type(p, raw_a, pl.tp, bail_l, ln);
+        if ((pl.tp->tp_flags & Py_TPFLAGS_HEAPTYPE) && pl.tp->tp_version_tag != 0u) {
+            uint16_t ver = p.new_vreg(false);
+            p.emit({.op = MachOp::LoadU32, .dst = ver,
+                    .lhs = p.ld_i64(raw_a, abi::PYOBJECT_TYPE_OFF, ln),
+                    .imm32 = rt::kTpVersionOff, .py_line = ln});
+            p.br_cmp_imm(CondCode::Ne, ver, int32_t(pl.tp->tp_version_tag), bail_l, ln);
+        }
+    }
+    return raw_a;
 }
 
 } // namespace detail
@@ -161,7 +186,8 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
 
     const bool inspect_mode = !materialize_exec;
     if (inspect_mode) unit->inspect_data = std::make_unique<InspectPayload>();
-    if (!func_obj || !code_obj || nargs < 0 || nargs > 16 || code_obj->co_nlocalsplus > 64) {
+    if (!func_obj || !code_obj || nargs < 0 || nargs > 16 ||
+        code_obj->co_nlocalsplus > MAX_JIT_LOCALS) {
         unit->error = "UNSUPPORTED_SIGNATURE";
         return unit;
     }
@@ -170,31 +196,44 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         allow_type_hints ? (profile_view ? profile_view->trusted_hint_mask : ~0ULL) : 0ULL;
     const uint64_t param_poly_mask = profile_view ? profile_view->param_poly_mask : 0ULL;
     const ParamHints hints = (trusted_hint_mask != 0ULL)
-        ? extract_param_hints(func_obj, code_obj, trusted_hint_mask)
-        : ParamHints{};
+        ? extract_param_hints(func_obj, code_obj, trusted_hint_mask) : ParamHints{};
 
     PyTypeObject* sample_self_tp = (nargs > 0 && sample_args && sample_args[0] &&
          (Py_TYPE(sample_args[0])->tp_flags & Py_TPFLAGS_HEAPTYPE))
             ? Py_TYPE(sample_args[0]) : nullptr;
-    const bool arg0_named_self =
-        code_obj->co_localsplusnames && PyTuple_GET_SIZE(code_obj->co_localsplusnames) > 0 &&
-        rt::py_unicode_sv(PyTuple_GET_ITEM(code_obj->co_localsplusnames, 0)) == "self";
     dct8::lexical_scope outer_scope;
     CompileArena outer_arena(outer_scope);
     ArenaVec<int32_t> attr_nidxs(outer_arena);
-    uint64_t pre_defs = 0, must_pyslot_mask = 0, root_join_live = 0;
-    bool has_br = false, mut = false;
+    LocalMask pre_defs{}, must_pyslot_mask{}, root_join_live{};
+    uint32_t pstk[32]{};
+    size_t psp = 0;
+    uint16_t non_fwd_mask = 0, range_stop_mask = 0;
+    bool has_br = false, mut = false, has_del_attr = false;
     const Py_ssize_t n_nm = code_obj->co_names ? PyTuple_GET_SIZE(code_obj->co_names) : 0;
+    auto pbit = [&](int s) noexcept -> uint32_t {
+        return (s >= 0 && s < nargs) ? (1u << unsigned(s)) : 0u;
+    };
+    auto ppush = [&](uint32_t m) noexcept {
+        if (psp < 32) pstk[psp++] = m;
+        else non_fwd_mask |= uint16_t(m);
+    };
+    auto ppop = [&](int cnt, bool use) noexcept {
+        for (int k = 0; k < cnt; ++k) {
+            uint32_t m = psp ? pstk[--psp] : 0u;
+            if (use) non_fwd_mask |= uint16_t(m);
+        }
+    };
     rt::for_each_bytecode<false>(code_obj, [&](const rt::DecodedBc& ins) {
         const uint8_t b = ins.base_op; const int a = ins.arg;
-        auto bit = [](int s) noexcept { return (s >= 0 && s < 64) ? (1ULL << s) : 0ULL; };
-        if (b == LOAD_FAST_CHECK || b == LOAD_FAST_AND_CLEAR) must_pyslot_mask |= bit(a);
-        if (b == STORE_FAST || b == LOAD_FAST_AND_CLEAR) pre_defs |= bit(a);
-        else if (b == STORE_FAST_STORE_FAST || b == STORE_FAST_LOAD_FAST)
-            pre_defs |= bit((a >> 4) & 0xF) | (b == STORE_FAST_STORE_FAST ? bit(a & 0xF) : 0ULL);
-        else if (b == JUMP_FORWARD || b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT ||
-                 b == POP_JUMP_IF_FALSE || b == POP_JUMP_IF_TRUE || b == POP_JUMP_IF_NONE ||
-                 b == POP_JUMP_IF_NOT_NONE || b == FOR_ITER) has_br = true;
+        if (b == LOAD_FAST_CHECK || b == LOAD_FAST_AND_CLEAR || b == DELETE_FAST)
+            must_pyslot_mask.set(a);
+        if (b == STORE_FAST || b == LOAD_FAST_AND_CLEAR || b == DELETE_FAST) pre_defs.set(a);
+        else if (b == STORE_FAST_STORE_FAST || b == STORE_FAST_LOAD_FAST) {
+            pre_defs.set((a >> 4) & 0xF);
+            if (b == STORE_FAST_STORE_FAST) pre_defs.set(a & 0xF);
+        } else if (b == JUMP_FORWARD || b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT ||
+                   b == POP_JUMP_IF_FALSE || b == POP_JUMP_IF_TRUE || b == POP_JUMP_IF_NONE ||
+                   b == POP_JUMP_IF_NOT_NONE || b == FOR_ITER) has_br = true;
         else if (b == STORE_ATTR || b == LOAD_ATTR) {
             mut = true;
             const int ni = (b == LOAD_ATTR) ? (a >> 1) : a;
@@ -202,25 +241,58 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                 bool dup = false; for (int32_t p : attr_nidxs) dup |= (p == ni);
                 if (!dup) (void)attr_nidxs.push_back(ni);
             }
-        } else if (b == STORE_SUBSCR || b == LOAD_GLOBAL || b == CALL || b == CALL_KW) mut = true;
+        } else if (b == DELETE_ATTR) mut = has_del_attr = true;
+        else if (b == STORE_SUBSCR || b == DELETE_SUBSCR || b == MAKE_FUNCTION ||
+                 b == LOAD_GLOBAL || b == CALL || b == CALL_KW) mut = true;
+
+        if (b == RESUME || b == NOP || b == NOT_TAKEN || b == COPY_FREE_VARS || b == DELETE_FAST) {}
+        else if (b == LOAD_FAST || b == LOAD_FAST_BORROW || b == LOAD_FAST_CHECK ||
+                 b == LOAD_FAST_AND_CLEAR) ppush(pbit(a));
+        else if (b == LOAD_FAST_LOAD_FAST || b == LOAD_FAST_BORROW_LOAD_FAST_BORROW) {
+            ppush(pbit((a >> 4) & 0xF)); ppush(pbit(a & 0xF));
+        } else if (b == COPY) ppush((a > 0 && psp >= size_t(a)) ? pstk[psp - size_t(a)] : 0u);
+        else if (b == SWAP) {
+            if (a >= 2 && psp >= size_t(a)) std::swap(pstk[psp - 1], pstk[psp - size_t(a)]);
+        } else if (b == LOAD_CONST || b == LOAD_SMALL_INT || b == LOAD_COMMON_CONSTANT ||
+                   b == LOAD_DEREF || b == PUSH_NULL || b == FOR_ITER) ppush(0u);
+        else if (b == LOAD_GLOBAL) {
+            const std::string_view gs = ((a >> 1) < n_nm)
+                ? rt::py_unicode_sv(PyTuple_GET_ITEM(code_obj->co_names, a >> 1))
+                : std::string_view{};
+            ppush((gs == "range" || gs == "xrange") ? 0x10000u : 0u);
+            if (a & 1) ppush(0u);
+        } else if (b == POP_TOP || b == END_FOR || b == LIST_APPEND || b == SET_ADD ||
+                   b == STORE_GLOBAL || b == RETURN_VALUE) {
+            ppop(1, false); if (b == RETURN_VALUE) psp = 0;
+        } else if (b == MAP_ADD || b == POP_ITER || b == IS_OP) {
+            ppop(2, false); if (b == IS_OP) ppush(0u);
+        } else if (b == BUILD_TUPLE || b == BUILD_LIST || b == BUILD_SET || b == BUILD_MAP) {
+            ppop(a * (b == BUILD_MAP ? 2 : 1), false); ppush(0u);
+        } else if (b == STORE_FAST_LOAD_FAST) { ppop(1, true); ppush(pbit(a & 0xF)); }
+        else if (b == STORE_FAST || b == DELETE_ATTR || b == POP_JUMP_IF_FALSE ||
+                 b == POP_JUMP_IF_TRUE || b == POP_JUMP_IF_NONE || b == POP_JUMP_IF_NOT_NONE)
+            ppop(1, true);
+        else if (b == STORE_FAST_STORE_FAST || b == STORE_ATTR || b == DELETE_SUBSCR) ppop(2, true);
+        else if (b == STORE_SUBSCR) ppop(3, true);
+        else if (b == UNARY_NEGATIVE || b == UNARY_NOT || b == UNARY_INVERT || b == TO_BOOL ||
+                 b == MAKE_FUNCTION || b == CALL_INTRINSIC_1 || b == LOAD_ATTR || b == GET_ITER) {
+            ppop(1, true); ppush(0u);
+            if (b == GET_ITER || (b == LOAD_ATTR && (a & 1))) ppush(0u);
+        } else if (b == BINARY_OP || b == COMPARE_OP || b == CONTAINS_OP) {
+            ppop(2, true); ppush(0u);
+        } else if (b == CALL || b == CALL_KW) {
+            if (b == CALL && a == 1 && psp >= 3 && ((pstk[psp - 3] | pstk[psp - 2]) & 0x10000u))
+                range_stop_mask |= uint16_t(pstk[psp - 1]);
+            ppop(a + 2 + (b == CALL_KW ? 1 : 0), true); ppush(0u);
+        } else ppop(int(psp), true);
         return true;
     });
     BytecodeCfg root_cfg = has_br ? analyze_bytecode_cfg(outer_arena, code_obj)
                                   : BytecodeCfg(outer_arena);
-    if (!has_br) root_cfg.all_defs = pre_defs;
+    if (!has_br) root_cfg.set_all_defs(pre_defs);
     unit->has_loop = root_cfg.has_loop;
     if (has_br) for (Py_ssize_t pc = 0, n = Py_SIZE(code_obj); pc < n; ++pc)
-        if (root_cfg.is_join(pc)) root_join_live |= root_cfg.live_at(pc);
-    bool self_has_subclasses = false;
-    if (sample_self_tp && !unit->has_loop && arg0_named_self) {
-        PyObject* tp_obj = reinterpret_cast<PyObject*>(sample_self_tp);
-        if (PyObject* subs = PyObject_CallMethod(tp_obj, "__subclasses__", nullptr)) {
-            self_has_subclasses = PyList_Check(subs) && PyList_GET_SIZE(subs) > 0;
-            Py_DECREF(subs);
-        } else {
-            PyErr_Clear();
-        }
-    }
+        if (root_cfg.is_join(pc)) root_join_live.or_with(root_cfg.live_in[size_t(pc)]);
 
     ArenaHashSet<std::string_view> mut_attrs(outer_arena);
     ArenaVec<uint8_t> mut_params(outer_arena);
@@ -248,6 +320,69 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         return unit;
     }
 
+    std::array<ParamPlan, 16> plans{};
+    bool rec_has_unboxed = false, rec_f29_ok = true;
+    for (Py_ssize_t i = 0; i < nargs; ++i) {
+        const size_t idx = size_t(i);
+        ParamHint ph = (i < Py_ssize_t(hints.size())) ? hints[idx] : ParamHint{};
+        PyObject* sa = sample_args ? sample_args[i] : nullptr;
+        const bool p_spec = allow_type_hints &&
+            (((trusted_hint_mask >> unsigned(i)) & 1ULL) != 0ULL) &&
+            (((param_poly_mask >> unsigned(i)) & 1ULL) == 0ULL);
+        bool f29 = false;
+        const bool fit_i = sample_fits_i64(sa, &f29);
+        ParamPlan& pl = plans[idx];
+        pl.f29_ok = !sa || f29;
+        if (ph.kind == HintKind::Float64 && (!sa || PyFloat_CheckExact(sa) || is_exact_py_int(sa)))
+            { pl.hk = HomeKind::Float64; pl.from_hint = true; }
+        else if (ph.kind == HintKind::Int64 && (!sa || fit_i))
+            { pl.hk = HomeKind::Int64; pl.from_hint = true; }
+        else if (ph.kind == HintKind::Bool && (!sa || PyBool_Check(sa)))
+            { pl.hk = HomeKind::Bool; pl.from_hint = true; }
+        else if ((ph.kind == HintKind::ListF64 || ph.kind == HintKind::ListI64) &&
+                 (!sa || PyList_CheckExact(sa))) {
+            pl.tp = &PyList_Type; pl.from_hint = true;
+            pl.evt = (ph.kind == HintKind::ListF64) ? ValType::Float64 : ValType::Int64;
+        } else if (ph.kind == HintKind::BytesBuf && sa &&
+                   (PyBytes_CheckExact(sa) || PyByteArray_CheckExact(sa))) {
+            pl.tp = Py_TYPE(sa); pl.from_hint = true;
+        } else if (ph.kind == HintKind::ExactClass && ph.cls && (!sa || Py_TYPE(sa) == ph.cls)) {
+            PyUnstable_Type_AssignVersionTag(ph.cls);
+            pl.tp = ph.cls; pl.from_hint = true;
+        } else if (p_spec && sa) {
+            if (PyBool_Check(sa)) pl.hk = HomeKind::Bool;
+            else if (fit_i &&
+                     (((non_fwd_mask >> unsigned(i)) & 1u) != 0u || root_cfg.is_def(int(i))))
+                pl.hk = HomeKind::Int64;
+            else if (PyFloat_CheckExact(sa)) pl.hk = HomeKind::Float64;
+            else if (PyList_CheckExact(sa)) {
+                pl.tp = &PyList_Type;
+                pl.evt = mut_params[idx] ? ValType::Unknown : sample_list_elem_vt(sa);
+            } else if (PyBytes_CheckExact(sa)) pl.tp = &PyBytes_Type;
+            else if (PyByteArray_CheckExact(sa)) pl.tp = &PyByteArray_Type;
+            else if (PyUnicode_CheckExact(sa)) pl.tp = &PyUnicode_Type;
+            else if (PyDict_CheckExact(sa)) pl.tp = &PyDict_Type;
+            else if (rt::get_array_type() && Py_TYPE(sa) == rt::get_array_type()) {
+                pl.tp = rt::get_array_type();
+                const auto* d = *reinterpret_cast<const void* const*>(
+                    reinterpret_cast<const char*>(sa) + abi::PYARRAY_DESCR_OFF);
+                if (rt::get_array_double_descr() && d == rt::get_array_double_descr())
+                    pl.evt = ValType::Float64;
+            } else if (PyTuple_CheckExact(sa) && Py_SIZE(sa) >= 1 && Py_SIZE(sa) <= 4 &&
+                       !root_join_live.test(int(i))) pl.virt_tup = true;
+            else if (Py_TYPE(sa)->tp_flags & Py_TPFLAGS_HEAPTYPE) {
+                PyUnstable_Type_AssignVersionTag(Py_TYPE(sa));
+                pl.tp = Py_TYPE(sa);
+            }
+        }
+        if (pl.hk == HomeKind::Int64 && unit->has_loop && !root_cfg.is_def(int(i)) &&
+            ((range_stop_mask >> unsigned(i)) & 1u) != 0u && sa && f29) pl.guard_f29 = true;
+        if (pl.hk != HomeKind::BorrowedObj) {
+            rec_has_unboxed = true;
+            if (pl.hk == HomeKind::Int64 && !pl.f29_ok) rec_f29_ok = false;
+        }
+    }
+
     bool box_joins = false, en_sroa = true, en_self_promote = true;
     bool en_proven_list_f64 = true, force_rec_se = false;
     std::array<uint32_t, 16> forced_se_hdrs{};
@@ -265,16 +400,17 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         comp.forced_se_hdrs = &forced_se_hdrs;
         comp.forced_se_hdr_n = &forced_se_hdr_n;
 
-        const bool use_unboxed_rec =
-            has_self_rec && !box_joins && allow_type_hints && materialize_exec &&
-            target_arch == host_arch() && nargs >= 1 && nargs <= 4 &&
-            code_obj->co_nfreevars == 0 && code_obj->co_kwonlyargcount == 0 &&
-            !(code_obj->co_flags & (CO_VARARGS | CO_VARKEYWORDS)) &&
-            (must_pyslot_mask & ((1ULL << nargs) - 1ULL)) == 0;
         const bool rec_has_side_effects = has_self_rec &&
             (force_rec_se || has_external_call || !mut_attrs.empty() ||
              !is_provably_local_pure(func_obj, code_obj, comp, false, true));
         comp.self_rec_has_side_effects = rec_has_side_effects;
+        const bool use_unboxed_rec =
+            has_self_rec && rec_has_unboxed && (!rec_has_side_effects || rec_f29_ok) &&
+            !box_joins && allow_type_hints && materialize_exec &&
+            target_arch == host_arch() && nargs >= 1 && nargs <= 4 &&
+            code_obj->co_nfreevars == 0 && code_obj->co_kwonlyargcount == 0 &&
+            !(code_obj->co_flags & (CO_VARARGS | CO_VARKEYWORDS)) &&
+            (must_pyslot_mask.w[0] & ((1ULL << nargs) - 1ULL)) == 0;
         uint16_t lbl_rec_err = 0;
 
         if (use_unboxed_rec) {
@@ -283,37 +419,12 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
             comp.inner_param_count = size_t(nargs);
             comp.inner_param_kinds.fill(HomeKind::BorrowedObj);
             comp.inner_param_tps.fill(nullptr);
-            for (Py_ssize_t i = 0; i < nargs; ++i) {
-                const size_t idx = size_t(i);
-                ParamHint ph = (i < Py_ssize_t(hints.size())) ? hints[idx] : ParamHint{};
-                PyObject* sa = sample_args ? sample_args[i] : nullptr;
-                if (ph.kind == HintKind::Float64 &&
-                    (!sa || PyFloat_CheckExact(sa) || is_exact_py_int(sa))) {
-                    comp.inner_param_kinds[idx] = HomeKind::Float64;
-                } else if (ph.kind == HintKind::Int64 && (!sa || is_exact_py_int(sa))) {
-                    comp.inner_param_kinds[idx] = HomeKind::Int64;
-                } else if (ph.kind == HintKind::Bool && (!sa || PyBool_Check(sa))) {
-                    comp.inner_param_kinds[idx] = HomeKind::Bool;
-                } else if (ph.kind == HintKind::ExactClass && ph.cls &&
-                           (!sa || Py_TYPE(sa) == ph.cls)) {
-                    comp.inner_param_tps[idx] = ph.cls;
-                } else if ((ph.kind == HintKind::ListF64 || ph.kind == HintKind::ListI64) &&
-                           (!sa || PyList_CheckExact(sa))) {
-                    comp.inner_param_tps[idx] = &PyList_Type;
-                } else if (is_exact_py_int(sa)) {
-                    comp.inner_param_kinds[idx] = HomeKind::Int64;
-                } else if (sa && PyFloat_CheckExact(sa)) {
-                    comp.inner_param_kinds[idx] = HomeKind::Float64;
-                } else if (sa && PyBool_Check(sa)) {
-                    comp.inner_param_kinds[idx] = HomeKind::Bool;
-                } else if (i == 0 && sa && (Py_TYPE(sa)->tp_flags & Py_TPFLAGS_HEAPTYPE) &&
-                           arg0_named_self && (unit->has_loop || !self_has_subclasses)) {
-                    comp.inner_param_tps[0] = Py_TYPE(sa);
-                }
-            }
             comp.mp.num_params = uint8_t(nargs + 2);
-            for (Py_ssize_t i = 0; i < nargs; ++i)
-                comp.mp.new_vreg(comp.inner_param_kinds[size_t(i)] == HomeKind::Float64);
+            for (Py_ssize_t i = 0; i < nargs; ++i) {
+                comp.inner_param_kinds[size_t(i)] = plans[size_t(i)].hk;
+                comp.inner_param_tps[size_t(i)] = plans[size_t(i)].tp;
+                comp.mp.new_vreg(plans[size_t(i)].hk == HomeKind::Float64);
+            }
             comp.v_depth_rem = comp.mp.new_vreg(false);
             comp.v_bail = comp.mp.new_vreg(false);
         } else {
@@ -326,7 +437,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         comp.v_ret_obj = comp.mp.new_vreg(false);
 
         comp.lbl_func_ret = comp.mp.new_label();
-        uint16_t lbl_entry_bail = comp.mp.new_label(), lbl_entry_ovf = comp.mp.new_label();
+        uint16_t lbl_entry_bail = comp.mp.new_label();
         comp.lbl_bail_type = comp.mp.new_label();
         comp.lbl_bail_ovf = comp.mp.new_label();
         comp.lbl_raise_div0 = comp.mp.new_label();
@@ -344,216 +455,125 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
             return unit;
         }
 
-        if (use_unboxed_rec) {
-            for (Py_ssize_t i = 0; i < nargs; ++i) {
-                const size_t idx = size_t(i);
-                const uint16_t pv = uint16_t(i);
-                const HomeKind pk = comp.inner_param_kinds[idx];
-                PyTypeObject* ptp = comp.inner_param_tps[idx];
-                PyObject* sa = sample_args ? sample_args[i] : nullptr;
-                ParamHint ph = (i < Py_ssize_t(hints.size())) ? hints[idx] : ParamHint{};
-                if (pk == HomeKind::Float64) {
-                    init_args[idx] = BVal::make_f64(pv);
-                    unit->param_types[idx] = ValType::Float64;
-                    comp.emit_ssa_rec(SsaOp::ParamFloat64, ValType::Float64);
-                } else if (pk == HomeKind::Int64) {
-                    init_args[idx] = BVal::make_i64(
-                        pv, false, 0, rec_has_side_effects ? I64Bound::Fits29 : I64Bound::Unknown);
-                    unit->param_types[idx] = ValType::Int64;
-                    comp.emit_ssa_rec(SsaOp::ParamInt64, ValType::Int64);
-                } else if (pk == HomeKind::Bool) {
-                    init_args[idx] = BVal::make_bool(pv);
-                    unit->param_types[idx] = ValType::Bool;
-                    comp.emit_ssa_rec(SsaOp::ParamBool, ValType::Bool);
-                } else {
-                    ValType evt = (ph.kind == HintKind::ListF64) ? ValType::Float64
-                                : (ph.kind == HintKind::ListI64) ? ValType::Int64
-                                                                 : ValType::Unknown;
-                    init_args[idx] =
-                        BVal::make_obj(pv, nullptr, ptp, evt, ptp ? sa : nullptr, true);
-                    comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
-                    if (i == 0 && ptp) comp.v_root_self = pv;
+        for (Py_ssize_t i = 0; i < nargs; ++i) {
+            const size_t idx = size_t(i);
+            const ParamPlan& pl = plans[idx];
+            PyObject* sa = sample_args ? sample_args[i] : nullptr;
+            if (pl.from_hint && !use_unboxed_rec) {
+                unit->used_type_hints = true;
+                unit->hinted_param_mask |= (1ULL << idx);
+                if (idx < ParamHints::kMax) {
+                    unit->compiled_param_hints[idx] = hints[idx];
+                    unit->compiled_param_hints.count =
+                        std::max(unit->compiled_param_hints.count, idx + 1u);
                 }
             }
-        } else {
-            for (Py_ssize_t i = 0; i < nargs; ++i) {
-                const size_t idx = size_t(i);
+            if (!use_unboxed_rec && pl.virt_tup && sa) {
                 uint16_t raw_a = comp.mp.ld_i64(comp.v_args, int32_t(i * 8), comp.cur_line);
-                ParamHint ph = (i < Py_ssize_t(hints.size())) ? hints[idx] : ParamHint{};
-                PyObject* sa = sample_args ? sample_args[i] : nullptr;
-
-                auto maybe_guard_i64_f29 = [&](uint16_t iv) -> I64Bound {
-                    if (!unit->has_loop || !is_exact_py_int(sa) ||
-                        ((root_cfg.all_defs >> i) & 1ULL)) return I64Bound::Unknown;
-                    int ov = 0;
-                    const long long sv = PyLong_AsLongLongAndOverflow(sa, &ov);
-                    if (ov != 0 || PyErr_Occurred()) { PyErr_Clear(); return I64Bound::Unknown; }
-                    if (sv < -I64_BOUND_F29 || sv > I64_BOUND_F29) return I64Bound::Unknown;
-                    comp.mp.br_cmp(CondCode::Lt, iv, comp.mp.imm_i64(-I64_BOUND_F29, comp.cur_line),
-                                   lbl_entry_ovf, comp.cur_line);
-                    comp.mp.br_cmp(CondCode::Gt, iv, comp.mp.imm_i64(I64_BOUND_F29, comp.cur_line),
-                                   lbl_entry_ovf, comp.cur_line);
-                    return I64Bound::Fits29;
-                };
-
-                auto record_hint_used = [&]() noexcept {
-                    unit->used_type_hints = true;
-                    unit->hinted_param_mask |= (1ULL << idx);
-                    if (idx < ParamHints::kMax) {
-                        unit->compiled_param_hints[idx] = ph;
-                        if (idx + 1u > unit->compiled_param_hints.count)
-                            unit->compiled_param_hints.count = idx + 1u;
-                    }
-                };
-
-                auto set_scalar_param = [&](ValType vt, bool from_hint) {
-                    if (vt == ValType::Float64) {
-                        uint16_t fv = emit_unbox_f64(
-                            comp.mp, raw_a, comp.ok_slot, lbl_entry_bail, comp.cur_line, true);
-                        init_args[idx] = BVal::make_f64(fv);
-                        comp.emit_ssa_rec(SsaOp::ParamFloat64, ValType::Float64);
-                    } else if (vt == ValType::Int64) {
-                        uint16_t iv = emit_unbox_i64(
-                            comp.mp, raw_a, comp.ok_slot, lbl_entry_bail, comp.cur_line);
-                        init_args[idx] = BVal::make_i64(iv, false, 0, maybe_guard_i64_f29(iv));
-                        comp.emit_ssa_rec(SsaOp::ParamInt64, ValType::Int64);
+                const Py_ssize_t tk = Py_SIZE(sa);
+                comp.emit_guard_type(raw_a, &PyTuple_Type, lbl_entry_bail, "PyTuple_Type");
+                comp.mp.br_cmp_imm(CondCode::Ne,
+                    comp.mp.ld_i64(raw_a, abi::PYVAR_SIZE_OFF, comp.cur_line),
+                    int32_t(tk), lbl_entry_bail, comp.cur_line);
+                BVal vt; vt.kind = BKind::VirtTuple; vt.agg_n = uint8_t(tk);
+                for (Py_ssize_t ti = 0; ti < tk; ++ti) {
+                    const size_t tidx = size_t(ti);
+                    PyObject* tel = PyTuple_GET_ITEM(sa, ti);
+                    uint16_t tev = comp.mp.ld_i64(
+                        raw_a, int32_t(abi::PYTUPLE_ITEM_OFF + ti * 8), comp.cur_line);
+                    if (sample_fits_i64(tel)) {
+                        vt.agg_v[tidx] = emit_unbox_i64(
+                            comp.mp, tev, comp.ok_slot, lbl_entry_bail, comp.cur_line);
+                        vt.agg_vt[tidx] = ValType::Int64;
+                    } else if (PyFloat_CheckExact(tel)) {
+                        vt.agg_v[tidx] = emit_unbox_f64(
+                            comp.mp, tev, comp.ok_slot, lbl_entry_bail, comp.cur_line, false);
+                        vt.agg_vt[tidx] = ValType::Float64;
+                    } else if (PyList_CheckExact(tel)) {
+                        comp.emit_guard_type(tev, &PyList_Type, lbl_entry_bail, "PyList_Type");
+                        vt.agg_v[tidx] = tev; vt.agg_vt[tidx] = ValType::PyObj;
+                        vt.agg_tp[tidx] = &PyList_Type; vt.agg_evt[tidx] = sample_list_elem_vt(tel);
                     } else {
-                        init_args[idx] =
-                            BVal::make_bool(comp.emit_unbox_bool(raw_a, lbl_entry_bail));
-                        comp.emit_ssa_rec(SsaOp::ParamBool, ValType::Bool);
-                    }
-                    unit->param_types[idx] = vt;
-                    if (from_hint) record_hint_used();
-                };
-
-                bool handled = true;
-                if (ph.kind == HintKind::Float64 &&
-                    (!sa || PyFloat_CheckExact(sa) || is_exact_py_int(sa))) {
-                    set_scalar_param(ValType::Float64, true);
-                } else if (ph.kind == HintKind::Int64 && (!sa || is_exact_py_int(sa))) {
-                    set_scalar_param(ValType::Int64, true);
-                } else if (ph.kind == HintKind::Bool && (!sa || PyBool_Check(sa))) {
-                    set_scalar_param(ValType::Bool, true);
-                } else if ((ph.kind == HintKind::ListF64 || ph.kind == HintKind::ListI64) &&
-                           (!sa || PyList_CheckExact(sa))) {
-                    comp.emit_guard_type(raw_a, &PyList_Type, lbl_entry_bail, "PyList_Type");
-                    ValType evt = (ph.kind == HintKind::ListF64) ? ValType::Float64
-                                                                 : ValType::Int64;
-                    init_args[idx] = BVal::make_obj(raw_a, nullptr, &PyList_Type, evt);
-                    record_hint_used();
-                    comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
-                } else if (ph.kind == HintKind::ExactClass && ph.cls &&
-                           (!sa || Py_TYPE(sa) == ph.cls)) {
-                    comp.emit_guard_type(raw_a, ph.cls, lbl_entry_bail);
-                    init_args[idx] = BVal::make_obj(raw_a, nullptr, ph.cls, ValType::Unknown, sa);
-                    record_hint_used();
-                    comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
-                } else {
-                    handled = false;
-                }
-
-                const bool param_allow_spec = allow_type_hints &&
-                    (((trusted_hint_mask >> static_cast<unsigned>(i)) & 1ULL) != 0ULL) &&
-                    (((param_poly_mask >> static_cast<unsigned>(i)) & 1ULL) == 0ULL);
-
-                if (!handled) {
-                    if (param_allow_spec && sa && PyBool_Check(sa)) {
-                        set_scalar_param(ValType::Bool, false);
-                    } else if (param_allow_spec && is_exact_py_int(sa)) {
-                        set_scalar_param(ValType::Int64, false);
-                    } else if (param_allow_spec && sa && PyFloat_CheckExact(sa)) {
-                        set_scalar_param(ValType::Float64, false);
-                    } else if (param_allow_spec && sa && PyList_CheckExact(sa)) {
-                        comp.emit_guard_type(raw_a, &PyList_Type, lbl_entry_bail, "PyList_Type");
-                        ValType evt = mut_params[idx] ? ValType::Unknown : sample_list_elem_vt(sa);
-                        init_args[idx] = BVal::make_obj(raw_a, nullptr, &PyList_Type, evt);
-                        comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
-                    } else if (param_allow_spec && sa && rt::get_array_type() &&
-                               Py_TYPE(sa) == rt::get_array_type()) {
-                        comp.emit_guard_type(
-                            raw_a, rt::get_array_type(), lbl_entry_bail, "array.array");
-                        const auto* descr = *reinterpret_cast<const void* const*>(
-                            reinterpret_cast<const char*>(sa) + abi::PYARRAY_DESCR_OFF);
-                        ValType evt = (rt::get_array_double_descr() &&
-                                       descr == rt::get_array_double_descr())
-                            ? ValType::Float64 : ValType::Unknown;
-                        init_args[idx] =
-                            BVal::make_obj(raw_a, nullptr, rt::get_array_type(), evt, sa);
-                        comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
-                    } else if (param_allow_spec && sa && PyTuple_CheckExact(sa) &&
-                               Py_SIZE(sa) >= 1 && Py_SIZE(sa) <= 4 &&
-                               !((root_join_live >> i) & 1ULL)) {
-                        const Py_ssize_t tk = Py_SIZE(sa);
-                        comp.emit_guard_type(raw_a, &PyTuple_Type, lbl_entry_bail, "PyTuple_Type");
-                        comp.mp.br_cmp_imm(CondCode::Ne,
-                            comp.mp.ld_i64(raw_a, abi::PYVAR_SIZE_OFF, comp.cur_line),
-                            int32_t(tk), lbl_entry_bail, comp.cur_line);
-                        BVal vt; vt.kind = BKind::VirtTuple; vt.agg_n = uint8_t(tk);
-                        for (Py_ssize_t ti = 0; ti < tk; ++ti) {
-                            const size_t tidx = size_t(ti);
-                            PyObject* tel = PyTuple_GET_ITEM(sa, ti);
-                            uint16_t tev = comp.mp.ld_i64(
-                                raw_a, int32_t(abi::PYTUPLE_ITEM_OFF + ti * 8), comp.cur_line);
-                            if (is_exact_py_int(tel)) {
-                                vt.agg_v[tidx] = emit_unbox_i64(
-                                    comp.mp, tev, comp.ok_slot, lbl_entry_bail, comp.cur_line);
-                                vt.agg_vt[tidx] = ValType::Int64;
-                            } else if (PyFloat_CheckExact(tel)) {
-                                vt.agg_v[tidx] = emit_unbox_f64(
-                                    comp.mp, tev, comp.ok_slot, lbl_entry_bail,
-                                    comp.cur_line, true);
-                                vt.agg_vt[tidx] = ValType::Float64;
-                            } else if (PyList_CheckExact(tel)) {
-                                comp.emit_guard_type(
-                                    tev, &PyList_Type, lbl_entry_bail, "PyList_Type");
-                                vt.agg_v[tidx] = tev; vt.agg_vt[tidx] = ValType::PyObj;
-                                vt.agg_tp[tidx] = &PyList_Type;
-                                vt.agg_evt[tidx] = sample_list_elem_vt(tel);
-                            } else {
-                                vt.agg_v[tidx] = tev; vt.agg_vt[tidx] = ValType::PyObj;
-                            }
-                        }
-                        init_args[idx] = vt;
-                        comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
-                    } else if (param_allow_spec && i == 0 && sa &&
-                               (Py_TYPE(sa)->tp_flags & Py_TPFLAGS_HEAPTYPE) &&
-                               code_obj->co_nfreevars == 0 && arg0_named_self &&
-                               (unit->has_loop || !self_has_subclasses)) {
-                        comp.emit_guard_type(raw_a, Py_TYPE(sa), lbl_entry_bail);
-                        init_args[idx] = BVal::make_obj(
-                            raw_a, nullptr, Py_TYPE(sa), ValType::Unknown, sa, true);
-                        comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
-                    } else {
-                        init_args[idx] = BVal::make_obj(
-                            raw_a, nullptr, nullptr, ValType::Unknown, nullptr, true);
-                        comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
+                        vt.agg_v[tidx] = tev; vt.agg_vt[tidx] = ValType::PyObj;
                     }
                 }
+                init_args[idx] = vt;
+                comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
+                continue;
+            }
+            const bool bd_f29 = use_unboxed_rec ? rec_has_side_effects : pl.guard_f29;
+            uint16_t pv = use_unboxed_rec
+                ? uint16_t(i)
+                : emit_planned_param(comp, comp.mp, comp.ok_slot,
+                                     comp.mp.ld_i64(comp.v_args, int32_t(i * 8), comp.cur_line),
+                                     lbl_entry_bail, comp.cur_line, pl, bd_f29);
+            if (pl.hk == HomeKind::Float64) {
+                init_args[idx] = BVal::make_f64(pv);
+                unit->param_types[idx] = ValType::Float64;
+                comp.emit_ssa_rec(SsaOp::ParamFloat64, ValType::Float64);
+            } else if (pl.hk == HomeKind::Int64) {
+                init_args[idx] = BVal::make_i64(
+                    pv, false, 0, bd_f29 ? I64Bound::Fits29 : I64Bound::Unknown);
+                unit->param_types[idx] = ValType::Int64;
+                comp.emit_ssa_rec(SsaOp::ParamInt64, ValType::Int64);
+            } else if (pl.hk == HomeKind::Bool) {
+                init_args[idx] = BVal::make_bool(pv);
+                unit->param_types[idx] = ValType::Bool;
+                comp.emit_ssa_rec(SsaOp::ParamBool, ValType::Bool);
+            } else {
+                const bool not_seq = (pl.tp != &PyList_Type && pl.tp != rt::get_array_type());
+                init_args[idx] = BVal::make_obj(
+                    pv, nullptr, pl.tp, pl.evt, (pl.tp != &PyList_Type) ? sa : nullptr,
+                    use_unboxed_rec || not_seq);
+                if (pl.tp == &PyList_Type && sa) {
+                    comp.classify_list_elems(sa, mut_params[idx] != 0, init_args[idx].elem_vt,
+                                             init_args[idx].elem_tp, init_args[idx].elem_poly_id);
+                } else if (!pl.tp && profile_view && idx < 16u &&
+                           profile_view->param_tp_counts[idx] >= 2u) {
+                    init_args[idx].poly_id = comp.intern_poly_tps(
+                        {profile_view->param_tps[idx].data(), profile_view->param_tp_counts[idx]});
+                }
+                comp.emit_ssa_rec(SsaOp::ParamPyObj, ValType::PyObj);
             }
         }
 
         if (attempt_arena.oom()) { unit->error = "ARENA_OOM"; return unit; }
 
-        uint16_t v_self_raw = (nargs > 0) ? init_args[0].vreg : kInvalidVReg;
-        const bool self_hoist_abi_ok =
+        int self_idx = -1;
+        for (Py_ssize_t i = 0; i < nargs; ++i) {
+            const BVal& ia = init_args[size_t(i)];
+            if (ia.kind == BKind::PyObj && ia.exact_tp && ia.sample_inst &&
+                !root_cfg.is_def(int(i)) && (ia.exact_tp->tp_flags & Py_TPFLAGS_HEAPTYPE) &&
+                ia.exact_tp->tp_getattro == PyObject_GenericGetAttr &&
+                PyUnstable_Type_AssignVersionTag(ia.exact_tp) != 0 &&
+                ia.exact_tp->tp_version_tag != 0) {
 #if defined(Py_GIL_DISABLED)
-            (nargs > 0 && init_args[0].exact_tp &&
-             !(init_args[0].exact_tp->tp_flags & Py_TPFLAGS_INLINE_VALUES));
-#else
-            true;
+                if (ia.exact_tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) continue;
 #endif
-        if (allow_type_hints && !has_external_call && !box_joins && nargs > 0 &&
-            self_hoist_abi_ok && init_args[0].kind == BKind::PyObj &&
-            init_args[0].exact_tp && init_args[0].sample_inst &&
-            !((root_cfg.all_defs >> 0) & 1ULL) &&
-            (init_args[0].exact_tp->tp_flags & Py_TPFLAGS_HEAPTYPE) &&
-            init_args[0].exact_tp->tp_getattro == PyObject_GenericGetAttr &&
-            PyUnstable_Type_AssignVersionTag(init_args[0].exact_tp) != 0 &&
-            init_args[0].exact_tp->tp_version_tag != 0) {
+                self_idx = int(i);
+                break;
+            }
+        }
+        uint16_t v_self_raw = (self_idx >= 0) ? init_args[size_t(self_idx)].vreg : kInvalidVReg;
+        if (allow_type_hints && !has_external_call && !has_del_attr && !box_joins &&
+            self_idx >= 0) {
             comp.v_root_self = v_self_raw;
-            PyTypeObject* stp = init_args[0].exact_tp;
-            PyObject* sinst = init_args[0].sample_inst;
-            uint16_t otp = comp.emit_guard_tp_ver(v_self_raw, stp->tp_version_tag, lbl_entry_bail);
+            PyTypeObject* stp = init_args[size_t(self_idx)].exact_tp;
+            PyObject* sinst = init_args[size_t(self_idx)].sample_inst;
+            bool may_alias = false;
+            for (Py_ssize_t j = 0; j < nargs; ++j) {
+                if (int(j) == self_idx) continue;
+                PyTypeObject* jtp = init_args[size_t(j)].exact_tp
+                    ? init_args[size_t(j)].exact_tp
+                    : (sample_args && sample_args[j] ? Py_TYPE(sample_args[j]) : nullptr);
+                if (!jtp || PyType_IsSubtype(jtp, stp) || PyType_IsSubtype(stp, jtp)) {
+                    may_alias = true;
+                    break;
+                }
+            }
+            uint16_t otp = use_unboxed_rec
+                ? comp.emit_guard_tp_ver(v_self_raw, stp->tp_version_tag, lbl_entry_bail)
+                : comp.mp.ld_i64(v_self_raw, abi::PYOBJECT_TYPE_OFF, comp.cur_line);
             if (stp->tp_flags & Py_TPFLAGS_INLINE_VALUES)
                 comp.emit_inline_values_guard(v_self_raw, otp, stp, lbl_entry_bail);
 
@@ -568,8 +588,9 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                 if (!mut_attrs.contains(nm_sv)) {
                     const bool hoist_list =
                         unit->has_loop && PyList_CheckExact(fv) && Py_SIZE(fv) > 0;
+                    const bool fit_i = sample_fits_i64(fv);
                     if (!PyBool_Check(fv) && !PyFloat_CheckExact(fv) &&
-                        !PyLong_CheckExact(fv) && !hoist_list) return true;
+                        !fit_i && !hoist_list) return true;
                     uint16_t sv = comp.mp.ld_i64(v_self_raw, lay.offset, comp.cur_line);
                     comp.mp.emit({.op = MachOp::BranchZero, .lhs = sv,
                                   .target_label = lbl_entry_bail, .py_line = comp.cur_line});
@@ -580,19 +601,23 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                         uint16_t uv = emit_unbox_f64(
                             comp.mp, sv, comp.ok_slot, lbl_entry_bail, comp.cur_line, true);
                         (void)comp.hoisted_self_attrs.insert(nm_sv, BVal::make_f64(uv));
-                    } else if (PyLong_CheckExact(fv)) {
+                    } else if (fit_i) {
                         uint16_t uv = emit_unbox_i64(
                             comp.mp, sv, comp.ok_slot, lbl_entry_bail, comp.cur_line);
                         (void)comp.hoisted_self_attrs.insert(nm_sv, BVal::make_i64(uv));
                     } else {
                         comp.emit_guard_type(sv, &PyList_Type, lbl_entry_bail, "PyList_Type");
-                        (void)comp.hoisted_self_attrs.insert(
-                            nm_sv, BVal::make_obj(sv, nullptr, &PyList_Type,
-                                                  ValType::Unknown, nullptr, true));
+                        BVal hl = BVal::make_obj(sv, nullptr, &PyList_Type,
+                                                 ValType::Unknown, nullptr, true);
+                        comp.classify_list_elems(fv, true, hl.elem_vt, hl.elem_tp, hl.elem_poly_id);
+                        (void)comp.hoisted_self_attrs.insert(nm_sv, hl);
                     }
-                } else if (!has_self_rec && en_self_promote &&
-                           (PyFloat_CheckExact(fv) || is_exact_py_int(fv))) {
-                    ValType fvt = PyFloat_CheckExact(fv) ? ValType::Float64 : ValType::Int64;
+                } else if (!has_self_rec && en_self_promote && !may_alias) {
+                    const bool is_b = PyBool_Check(fv) &&
+                                      infer_class_attr_hint(stp, nm_o).vt == ValType::Bool;
+                    if (!PyFloat_CheckExact(fv) && !sample_fits_i64(fv) && !is_b) return true;
+                    ValType fvt = PyFloat_CheckExact(fv) ? ValType::Float64
+                                : is_b                   ? ValType::Bool : ValType::Int64;
                     if (!comp.promote_scalar_self_field(
                             v_self_raw, nm_o, nm_sv, lay.offset, fvt, lbl_entry_bail)) return false;
                 }
@@ -645,26 +670,23 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         comp.no_observable_mutations = no_obs_mut;
 
         auto take_retry = [&]() noexcept -> bool {
-            if (comp.retry_with_se_loop_hdr) return true;
-            if (comp.retry_without_proven_list_f64 && en_proven_list_f64) {
-                en_proven_list_f64 = false;
-                return true;
-            }
-            if (comp.retry_without_sroa && en_sroa) { en_sroa = false; return true; }
-            if (comp.retry_without_self_promote && en_self_promote) {
-                en_self_promote = false;
-                return true;
-            }
-            if (comp.retry_with_boxed_joins && !box_joins) { box_joins = true; return true; }
-            return false;
+            return comp.retry_with_se_loop_hdr ||
+                (comp.retry_without_proven_list_f64 && en_proven_list_f64 &&
+                 !(en_proven_list_f64 = false)) ||
+                (comp.retry_without_sroa && en_sroa && !(en_sroa = false)) ||
+                (comp.retry_without_self_promote && en_self_promote &&
+                 !(en_self_promote = false)) ||
+                (comp.retry_with_boxed_joins && !box_joins && (box_joins = true));
         };
 
-        uint64_t root_home_mask = root_join_live;
+        LocalMask root_home_mask = root_join_live;
         if (unit->has_loop && !box_joins) for (Py_ssize_t i = 0; i < nargs; ++i)
-            if (init_args[size_t(i)].kind != BKind::VirtTuple)
-                root_home_mask |= (1ULL << i) & ~(root_cfg.all_defs | must_pyslot_mask);
-        if (!compile_root_frame(comp, func_obj, code_obj, init_args.span(),
-                                root_home_mask, must_pyslot_mask, mut_attrs, root_cfg)) {
+            if (init_args[size_t(i)].kind != BKind::VirtTuple && !root_cfg.is_def(int(i)) &&
+                !must_pyslot_mask.test(int(i)))
+                root_home_mask.set(int(i));
+        if (!compile_root_frame(comp, func_obj, code_obj, init_args.span(), root_home_mask,
+                                must_pyslot_mask, mut_attrs, root_cfg,
+                                self_idx >= 0 ? self_idx : 0)) {
             if (take_retry()) continue;
             unit->error = attempt_arena.oom() ? "ARENA_OOM" : "UNSUPPORTED_BYTECODE";
             return unit;
@@ -710,14 +732,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
 
         auto emit_commits = [&](bool cold) {
             for (const auto& pf : comp.promoted_self_fields) {
-                if (!pf.mutated) continue;
-                if (pf.vt == ValType::Float64) {
-                    comp.emit_slot_commit_f64(v_self_raw, pf.byte_off, pf.vreg, false);
-                } else {
-                    uint16_t off_v = comp.mp.imm_i64(pf.byte_off, comp.cur_line);
-                    (void)comp.call_rt(&v16_rt_slot_store_i64_fast, "v16_rt_slot_store_i64_fast",
-                                       {v_self_raw, off_v, pf.vreg}, cold);
-                }
+                if (pf.mutated) comp.emit_slot_commit_scalar(v_self_raw, pf, cold);
             }
         };
 
@@ -748,7 +763,6 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         comp.mp.jmp(comp.lbl_callee_exc, comp.cur_line);
 
         emit_bail_epilogue(lbl_entry_bail, BailoutReason::TypeGuardMismatch, false);
-        emit_bail_epilogue(lbl_entry_ovf, BailoutReason::Int64Overflow, false);
         emit_bail_epilogue(comp.lbl_bail_type, BailoutReason::TypeGuardMismatch, need_py_frame);
         emit_bail_epilogue(comp.lbl_bail_ovf, BailoutReason::Int64Overflow, need_py_frame);
 
@@ -809,27 +823,9 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                 std::array<uint16_t, 6> wca{};
                 wca.fill(kInvalidVReg);
                 for (Py_ssize_t i = 0; i < nargs; ++i) {
-                    const size_t idx = size_t(i);
-                    uint16_t raw_a = wmp.ld_i64(w_args, int32_t(i * 8), wl);
-                    const HomeKind pk = comp.inner_param_kinds[idx];
-                    PyTypeObject* ptp = comp.inner_param_tps[idx];
-                    if (pk == HomeKind::Float64) {
-                        wca[idx] = emit_unbox_f64(wmp, raw_a, w_ok, w_ebail, wl, true);
-                    } else if (pk == HomeKind::Int64) {
-                        uint16_t iv = emit_unbox_i64(wmp, raw_a, w_ok, w_ebail, wl);
-                        if (rec_has_side_effects) {
-                            wmp.br_cmp(CondCode::Lt, iv,
-                                       wmp.imm_i64(-I64_BOUND_F29, wl), w_ebail, wl);
-                            wmp.br_cmp(CondCode::Gt, iv,
-                                       wmp.imm_i64(I64_BOUND_F29, wl), w_ebail, wl);
-                        }
-                        wca[idx] = iv;
-                    } else if (pk == HomeKind::Bool) {
-                        wca[idx] = comp.emit_unbox_bool(wmp, raw_a, w_ebail, wl);
-                    } else {
-                        if (ptp) comp.emit_guard_type(wmp, raw_a, ptp, w_ebail, wl);
-                        wca[idx] = raw_a;
-                    }
+                    wca[size_t(i)] = emit_planned_param(
+                        comp, wmp, w_ok, wmp.ld_i64(w_args, int32_t(i * 8), wl),
+                        w_ebail, wl, plans[size_t(i)], rec_has_side_effects);
                 }
                 wca[size_t(nargs)] = wmp.imm_i64(900, wl);
                 wca[size_t(nargs + 1)] = w_bail;
@@ -863,9 +859,11 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
 bool is_profitable_native_unit(const CompiledPyUnit& u) noexcept {
     if (u.has_inner_exec) return true;
     for (const auto& intr : u.intrinsics) if (intr.kind != "inline_py_func") return true;
-    if (u.has_loop)
-        return (u.used_type_hints && u.fast_ops > 0) ||
-               (u.fast_ops >= u.generic_fallback_ops && u.fast_ops > 0);
+    if (u.has_loop) {
+        const uint32_t floor_ops = u.used_type_hints ? (u.generic_fallback_ops / 2u)
+                                                     : u.generic_fallback_ops;
+        return u.fast_ops > 0 && u.fast_ops >= floor_ops;
+    }
     if (u.generic_fallback_ops == 0) return u.fast_ops > 0;
     return u.fast_ops >= u.generic_fallback_ops * 2 && u.fast_ops >= 3;
 }
@@ -881,12 +879,12 @@ bool can_jit_bytecode(PyCodeObject* co, bool& out_has_loop, bool explicit_jit) n
             out_has_loop = work = true;
         } else if (b == BINARY_OP || b == BINARY_SLICE || b == STORE_SLICE || b == COMPARE_OP ||
                    b == CONTAINS_OP || b == UNARY_NEGATIVE || b == UNARY_NOT || b == UNARY_INVERT ||
-                   b == CALL || b == CALL_KW || b == LOAD_ATTR || b == STORE_ATTR ||
-                   b == LOAD_SUPER_ATTR || b == STORE_SUBSCR) {
+                   b == CALL || b == CALL_KW || b == MAKE_FUNCTION || b == LOAD_ATTR ||
+                   b == STORE_ATTR || b == DELETE_ATTR || b == LOAD_SUPER_ATTR ||
+                   b == STORE_SUBSCR || b == DELETE_SUBSCR) {
             work = true;
         } else if (b == PUSH_EXC_INFO || b == WITH_EXCEPT_START || b == YIELD_VALUE || b == SEND ||
-                   b == IMPORT_NAME || b == DELETE_SUBSCR || b == DELETE_ATTR || b == DELETE_FAST ||
-                   b == STORE_DEREF || b == DELETE_DEREF) {
+                   b == IMPORT_NAME || b == STORE_DEREF || b == DELETE_DEREF) {
             return false;
         }
         return true;

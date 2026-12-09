@@ -3,504 +3,327 @@
 
 #include "ic_recipe.hpp"
 
+#include <initializer_list>
+#include <iterator>
+#include <new>
+#include <utility>
+
 #include "cpython_core_island.hpp"
 #include "v16/abi_layout.hpp"
 
 namespace v16 {
-
 AttrPicSite::~AttrPicSite() noexcept {
-    for (auto& e : entries) {
-        delete e.recipe;
-        e.recipe = nullptr;
-    }
+    for (auto& e : entries) { delete e.recipe; e.recipe = nullptr; }
 }
-
 MethPicSite::~MethPicSite() noexcept {
-    for (auto& e : entries) {
-        delete e.recipe;
-        e.recipe = nullptr;
-    }
+    for (auto& e : entries) { delete e.recipe; e.recipe = nullptr; }
 }
-
 } // namespace v16
 
 namespace v16::ic {
-
 namespace {
 
-inline bool assign_type_version(PyTypeObject* tp, uint32_t& out_ver) noexcept {
-    out_ver = 0u;
-    if (!tp) return false;
-    if (tp->tp_version_tag == 0u) {
-        if (PyUnstable_Type_AssignVersionTag(tp) == 0) return false;
-    }
-    out_ver = tp->tp_version_tag;
-    return out_ver != 0u;
+template <typename T>
+inline uint64_t ptr_u64(T* p) noexcept { return reinterpret_cast<uint64_t>(p); }
+
+inline void push_ops(IcRecipe& r, std::initializer_list<IcInst> xs) noexcept {
+    for (const IcInst& x : xs) r.push(x);
 }
 
-inline void reset_fast_i16(AttrPicSite& site) noexcept {
-    site.fast_i16_tp = nullptr;
-    site.fast_i16_ver = 0u;
-    site.fast_i16_off = 0;
+inline bool assign_type_version(PyTypeObject* tp, uint32_t& out_ver) noexcept {
+    return tp && (tp->tp_version_tag != 0u || PyUnstable_Type_AssignVersionTag(tp) != 0) &&
+           ((out_ver = tp->tp_version_tag) != 0u);
+}
+
+inline void reset_fast_i16(AttrPicSite& s) noexcept {
+    s.fast_i16_tp = nullptr; s.fast_i16_ver = 0u; s.fast_i16_off = 0;
+}
+
+inline bool store_entry_recipe(IcRecipe*& slot, IcRecipe&& r) noexcept {
+    return slot ? ((*slot = std::move(r)), true)
+                : ((slot = new (std::nothrow) IcRecipe(std::move(r))) != nullptr);
 }
 
 } // namespace
 
 const char* ic_op_name(IcOp op) noexcept {
-    switch (op) {
-        case IcOp::Nop: return "Nop";
-        case IcOp::GuardType: return "GuardType";
-        case IcOp::GuardTypeVer: return "GuardTypeVer";
-        case IcOp::GuardGenericGetAttr: return "GuardGenericGetAttr";
-        case IcOp::GuardNoManagedDict: return "GuardNoManagedDict";
-        case IcOp::GuardInlineValid: return "GuardInlineValid";
-        case IcOp::GuardInlineAbsent: return "GuardInlineAbsent";
-        case IcOp::GuardInlineKeyEq: return "GuardInlineKeyEq";
-        case IcOp::GuardSwarShape: return "GuardSwarShape";
-        case IcOp::LoadFixedSlot: return "LoadFixedSlot";
-        case IcOp::StoreFixedSlot: return "StoreFixedSlot";
-        case IcOp::LoadInlineSlot: return "LoadInlineSlot";
-        case IcOp::StoreInlineSlot: return "StoreInlineSlot";
-        case IcOp::LoadSwarSlot: return "LoadSwarSlot";
-        case IcOp::StoreSwarSlot: return "StoreSwarSlot";
-        case IcOp::LoadDescrMethod: return "LoadDescrMethod";
-        case IcOp::CallVectorcall: return "CallVectorcall";
-    }
-    return "Unknown";
+    static constexpr const char* NAMES[] = {
+        "Nop", "GuardType", "GuardTypeVer", "GuardGenericGetAttr", "GuardNoManagedDict",
+        "GuardInlineValid", "GuardInlineAbsent", "GuardInlineKeyEq", "GuardSwarShape",
+        "LoadFixedSlot", "StoreFixedSlot", "LoadInlineSlot", "StoreInlineSlot",
+        "LoadSwarSlot", "StoreSwarSlot", "LoadDescrMethod", "CallVectorcall"};
+    return (size_t(op) < std::size(NAMES)) ? NAMES[size_t(op)] : "Unknown";
 }
 
-static IcRecipe build_attr_recipe(
-    PyTypeObject* tp, PyObject* attr_name, bool for_store) noexcept {
-    IcRecipe r{};
-    if (!tp || !attr_name || !PyUnicode_Check(attr_name)) return r;
+static IcRecipe build_attr_recipe(PyTypeObject* tp, PyObject* anm, bool for_store) noexcept {
     uint32_t ver = 0u;
-    if (!assign_type_version(tp, ver)) return r;
+    if (!tp || !anm || !PyUnicode_Check(anm) || !assign_type_version(tp, ver)) return {};
     const IcKind kind = for_store ? IcKind::SetAttr : IcKind::GetAttr;
-    const uint8_t st_flag = for_store ? 1u : 0u;
-
-    // 1. 48 B SWAR_UNIFIED_RC fast path (takes priority over InlineValues since dv_valid == 0!)
-    if (auto shape_hold = swar::lookup_shape_shared(tp);
-        shape_hold && !shape_hold->demoted.load(std::memory_order_acquire)) {
-        if (!(for_store ? swar::has_swar_setattro(tp) : swar::has_swar_getattro(tp))) return r;
-        const swar::SwarShapeDescriptor* shape = shape_hold.get();
-        const int32_t slot = shape->find_slot(attr_name);
-        if (slot < 0) return r;
-        // Do not bypass data descriptors or class attrs shadowing the slot.
-        if (PyObject* descr = v16::core::lookup_type_attr_ref(tp, attr_name)) {
-            Py_DECREF(descr);
-            return r;
-        }
-        r.kind = kind;
-        r.storage = IcAttrStorage::SwarSlot;
-        r.can_store = 1u;
-        r.guarded_tp = tp;
-        r.guarded_ver = ver;
-        r.slot_idx = static_cast<uint16_t>(slot);
-        r.byte_off = abi::PYOBJECT_SIZE + 16 + slot * 8;
-        r.swar_shape = shape;
-        r.swar_shape_hold = std::move(shape_hold);
-
-        r.push({IcOp::GuardType, 0u, 0u, 0, reinterpret_cast<uint64_t>(tp)});
-        r.push({IcOp::GuardTypeVer, 0u, 0u, 0, static_cast<uint64_t>(ver)});
-        r.push({IcOp::GuardSwarShape, 0u, static_cast<uint16_t>(shape->shape_id),
-                abi::MANAGED_DICT_OFF, reinterpret_cast<uint64_t>(shape)});
-        r.push({for_store ? IcOp::StoreSwarSlot : IcOp::LoadSwarSlot, st_flag, r.slot_idx,
-                r.byte_off, reinterpret_cast<uint64_t>(shape)});
+    const uint8_t st = for_store ? 1u : 0u;
+    if (auto sh_hold = swar::lookup_shape_shared(tp);
+        sh_hold && !sh_hold->demoted.load(std::memory_order_acquire)) {
+        if (!(for_store ? swar::has_swar_setattro(tp) : swar::has_swar_getattro(tp))) return {};
+        const int32_t slot = sh_hold->find_slot(anm);
+        if (slot < 0) return {};
+        if (PyObject* d = v16::core::lookup_type_attr_ref(tp, anm)) return Py_DECREF(d), IcRecipe{};
+        const auto* sh = sh_hold.get();
+        IcRecipe r{.kind = kind, .storage = IcAttrStorage::SwarSlot, .can_store = 1u,
+                   .slot_idx = uint16_t(slot), .guarded_tp = tp, .guarded_ver = ver,
+                   .byte_off = abi::PYOBJECT_SIZE + 16 + slot * 8,
+                   .swar_shape = sh, .swar_shape_hold = std::move(sh_hold)};
+        push_ops(r, {{IcOp::GuardType, 0u, 0u, 0, ptr_u64(tp)},
+                     {IcOp::GuardTypeVer, 0u, 0u, 0, ver},
+                     {IcOp::GuardSwarShape, 0u, uint16_t(sh->shape_id), abi::MANAGED_DICT_OFF,
+                      ptr_u64(sh)},
+                     {for_store ? IcOp::StoreSwarSlot : IcOp::LoadSwarSlot, st, r.slot_idx,
+                      r.byte_off, ptr_u64(sh)}});
         return r;
     }
-
-    // 2. Fixed __slots__ or CPython InlineValues (single authority via cpython_core_island)
-    const v16::core::CorePicAttrLayout lay = v16::core::resolve_pic_attr_layout(tp, attr_name);
-    if (!lay.found || (for_store && !lay.can_store)) return r;
-
-    r.kind = kind;
-    r.storage = lay.is_slot ? IcAttrStorage::FixedSlot : IcAttrStorage::InlineValues;
-    r.can_store = lay.can_store ? 1u : 0u;
-    r.guarded_tp = tp;
-    r.guarded_ver = ver;
-    r.byte_off = lay.offset;
-    r.slot_idx = lay.slot_idx;
-    r.valid_off = lay.is_slot ? 0 : static_cast<int32_t>(tp->tp_basicsize + abi::PYDICTV_VALID_OFF);
-
-    r.push({IcOp::GuardType, 0u, 0u, 0, reinterpret_cast<uint64_t>(tp)});
-    r.push({IcOp::GuardTypeVer, 0u, 0u, 0, static_cast<uint64_t>(ver)});
-    if (!for_store) {
-        r.push({IcOp::GuardGenericGetAttr, 0u, 0u, 0,
-                reinterpret_cast<uint64_t>(&PyObject_GenericGetAttr)});
-    }
-    if (lay.is_slot) {
-        r.push({for_store ? IcOp::StoreFixedSlot : IcOp::LoadFixedSlot, st_flag, 0u, lay.offset,
-                0ULL});
-    } else {
-        r.push({IcOp::GuardNoManagedDict, 0u, 0u, abi::MANAGED_DICT_OFF, 0ULL});
-        r.push({IcOp::GuardInlineValid, 0u, 0u, r.valid_off, 0ULL});
-        r.push({for_store ? IcOp::StoreInlineSlot : IcOp::LoadInlineSlot, st_flag, lay.slot_idx,
-                lay.offset, 0ULL});
-    }
+    const auto lay = v16::core::resolve_pic_attr_layout(tp, anm);
+    if (!lay.found || (for_store && !lay.can_store)) return {};
+    IcRecipe r{.kind = kind,
+               .storage = lay.is_slot ? IcAttrStorage::FixedSlot : IcAttrStorage::InlineValues,
+               .can_store = uint8_t(lay.can_store ? 1u : 0u), .slot_idx = lay.slot_idx,
+               .guarded_tp = tp, .guarded_ver = ver, .byte_off = lay.offset,
+               .valid_off = lay.is_slot ? 0 : int32_t(tp->tp_basicsize + abi::PYDICTV_VALID_OFF)};
+    push_ops(r, {{IcOp::GuardType, 0u, 0u, 0, ptr_u64(tp)}, {IcOp::GuardTypeVer, 0u, 0u, 0, ver}});
+    if (!for_store)
+        r.push({IcOp::GuardGenericGetAttr, 0u, 0u, 0, ptr_u64(&PyObject_GenericGetAttr)});
+    if (lay.is_slot)
+        r.push({for_store ? IcOp::StoreFixedSlot : IcOp::LoadFixedSlot, st, 0u, lay.offset, 0});
+    else
+        push_ops(r, {{IcOp::GuardNoManagedDict, 0u, 0u, abi::MANAGED_DICT_OFF, 0},
+                     {IcOp::GuardInlineValid, 0u, 0u, r.valid_off, 0},
+                     {for_store ? IcOp::StoreInlineSlot : IcOp::LoadInlineSlot, st, lay.slot_idx,
+                      lay.offset, 0}});
     return r;
 }
 
-IcRecipe build_getattr_recipe(PyTypeObject* tp, PyObject* attr_name) noexcept {
-    return build_attr_recipe(tp, attr_name, false);
+IcRecipe build_getattr_recipe(PyTypeObject* tp, PyObject* a) noexcept {
+    return build_attr_recipe(tp, a, false);
+}
+IcRecipe build_setattr_recipe(PyTypeObject* tp, PyObject* a) noexcept {
+    return build_attr_recipe(tp, a, true);
 }
 
-IcRecipe build_setattr_recipe(PyTypeObject* tp, PyObject* attr_name) noexcept {
-    return build_attr_recipe(tp, attr_name, true);
-}
-
-IcRecipe build_method_recipe(
-    PyTypeObject* tp, PyObject* meth_name, PyFunctionObject* known_fn) noexcept {
-    IcRecipe r{};
-    if (!tp || !meth_name || !PyUnicode_Check(meth_name)) return r;
+IcRecipe build_method_recipe(PyTypeObject* tp, PyObject* mnm, PyFunctionObject* kfn) noexcept {
     uint32_t ver = 0u;
-    if (!assign_type_version(tp, ver)) return r;
-
-    auto swar_shape_hold = swar::lookup_shape_shared(tp);
-    if (swar_shape_hold && swar_shape_hold->demoted.load(std::memory_order_acquire)) {
-        swar_shape_hold.reset();
-    }
-    const swar::SwarShapeDescriptor* swar_shape = swar_shape_hold.get();
-    if (swar_shape) {
-        if (!swar::has_swar_getattro(tp)) return r;
-    } else if (tp->tp_getattro != &PyObject_GenericGetAttr) {
-        return r;
-    }
-
-    PyFunctionObject* fn = known_fn;
-    PyObject* owned_descr = nullptr;
-    if (!fn) {
-        owned_descr = v16::core::lookup_type_attr_ref(tp, meth_name);
-        if (!owned_descr || !PyFunction_Check(owned_descr)) {
-            Py_XDECREF(owned_descr);
-            return r;
-        }
-        fn = reinterpret_cast<PyFunctionObject*>(owned_descr);
-    }
-
-    r.kind = IcKind::CallMethod;
-    r.guarded_tp = tp;
-    r.guarded_ver = ver;
-    r.method_fn = fn;
-
-    r.push({IcOp::GuardType, 0u, 0u, 0, reinterpret_cast<uint64_t>(tp)});
-    r.push({IcOp::GuardTypeVer, 0u, 0u, 0, static_cast<uint64_t>(ver)});
-
-    // 3-Way LOAD_METHOD + negative `dk_version`/`dk_nentries` & SWAR slot-absence specialization:
-    if (swar_shape) {
+    if (!tp || !mnm || !PyUnicode_Check(mnm) || !assign_type_version(tp, ver)) return {};
+    auto swar_hold = swar::lookup_shape_shared(tp);
+    if (swar_hold && swar_hold->demoted.load(std::memory_order_acquire)) swar_hold.reset();
+    const auto* sh = swar_hold.get();
+    if (sh ? !swar::has_swar_getattro(tp) : (tp->tp_getattro != &PyObject_GenericGetAttr))
+        return {};
+    PyObject* descr = kfn ? nullptr : v16::core::lookup_type_attr_ref(tp, mnm);
+    if (!kfn && (!descr || !PyFunction_Check(descr))) return Py_XDECREF(descr), IcRecipe{};
+    PyFunctionObject* fn = kfn ? kfn : reinterpret_cast<PyFunctionObject*>(descr);
+    IcRecipe r{.kind = IcKind::CallMethod, .guarded_tp = tp, .guarded_ver = ver, .method_fn = fn};
+    push_ops(r, {{IcOp::GuardType, 0u, 0u, 0, ptr_u64(tp)}, {IcOp::GuardTypeVer, 0u, 0u, 0, ver}});
+    if (sh) {
         r.shadow_mode = IcMethodShadowMode::SwarNegCache;
-        r.swar_shape = swar_shape;
-        r.swar_shape_hold = std::move(swar_shape_hold);
-        r.shadow_match_idx = swar_shape->find_slot(meth_name);
-        r.push({IcOp::GuardSwarShape, 0u, static_cast<uint16_t>(swar_shape->shape_id),
-                abi::MANAGED_DICT_OFF, reinterpret_cast<uint64_t>(swar_shape)});
-        r.push({IcOp::GuardInlineAbsent, static_cast<uint8_t>(IcMethodShadowMode::SwarNegCache),
-                static_cast<uint16_t>(r.shadow_match_idx >= 0 ? r.shadow_match_idx : 0xFFFFu),
-                r.shadow_match_idx, reinterpret_cast<uint64_t>(swar_shape)});
-    } else if (!(tp->tp_flags & Py_TPFLAGS_MANAGED_DICT) && tp->tp_dictoffset == 0) {
-        // Case 1: Slotted class with no instance dict — zero shadowing possible!
-        r.shadow_mode = IcMethodShadowMode::NoInstanceDict;
-        r.push({IcOp::GuardGenericGetAttr, 0u, 0u, 0,
-                reinterpret_cast<uint64_t>(&PyObject_GenericGetAttr)});
+        r.shadow_match_idx = sh->find_slot(mnm);
+        r.swar_shape = sh; r.swar_shape_hold = std::move(swar_hold);
+        push_ops(r, {{IcOp::GuardSwarShape, 0u, uint16_t(sh->shape_id), abi::MANAGED_DICT_OFF,
+                      ptr_u64(sh)},
+                     {IcOp::GuardInlineAbsent, uint8_t(IcMethodShadowMode::SwarNegCache),
+                      uint16_t(r.shadow_match_idx >= 0 ? r.shadow_match_idx : 0xFFFFu),
+                      r.shadow_match_idx, ptr_u64(sh)}});
     } else {
-        r.push({IcOp::GuardGenericGetAttr, 0u, 0u, 0,
-                reinterpret_cast<uint64_t>(&PyObject_GenericGetAttr)});
+        r.push({IcOp::GuardGenericGetAttr, 0u, 0u, 0, ptr_u64(&PyObject_GenericGetAttr)});
+        if (!(tp->tp_flags & Py_TPFLAGS_MANAGED_DICT) && tp->tp_dictoffset == 0) {
+            r.shadow_mode = IcMethodShadowMode::NoInstanceDict;
+        } else {
 #if !defined(Py_GIL_DISABLED)
-        const auto sg = v16::core::inspect_inline_shadow_guard(tp, meth_name);
-        if (sg.ok) {
-            // Case 2: GIL inline-values + negative `dk_version` / `dk_nentries` cache!
-            r.shadow_mode = IcMethodShadowMode::InlineNegCache;
-            r.valid_off = static_cast<int32_t>(tp->tp_basicsize + abi::PYDICTV_VALID_OFF);
-            r.shadow_dk_ptr = sg.dk_ptr;
-            r.shadow_match_idx = sg.match_idx;
-            r.shadow_val_off =
-                (sg.match_idx >= 0)
-                    ? static_cast<int32_t>(
-                          tp->tp_basicsize + abi::PYDICTV_VALUES_OFF +
-                          static_cast<Py_ssize_t>(sg.match_idx) * static_cast<Py_ssize_t>(sizeof(PyObject*)))
-                    : 0;
-            r.shadow_nentries_off = sg.dk_nentries_off;
-            r.shadow_dk_ver_off = sg.dk_version_off;
-            r.shadow_dk_ver = sg.dk_version;
-            r.shadow_nentries = sg.nentries;
-            r.push({IcOp::GuardNoManagedDict, 0u, 0u, abi::MANAGED_DICT_OFF, 0ULL});
-            r.push({IcOp::GuardInlineKeyEq, 0u, 0u, r.shadow_dk_ver_off,
-                    reinterpret_cast<uint64_t>(sg.dk_ptr)});
-            r.push({IcOp::GuardInlineAbsent,
-                    static_cast<uint8_t>(IcMethodShadowMode::InlineNegCache),
-                    static_cast<uint16_t>(sg.match_idx >= 0 ? sg.match_idx : 0xFFFFu),
-                    r.shadow_val_off, static_cast<uint64_t>(sg.nentries)});
-        }
+            if (const auto sg = v16::core::inspect_inline_shadow_guard(tp, mnm); sg.ok) {
+                r.shadow_mode = IcMethodShadowMode::InlineNegCache;
+                r.shadow_dk_ver = sg.dk_version;
+                r.valid_off = int32_t(tp->tp_basicsize + abi::PYDICTV_VALID_OFF);
+                r.shadow_match_idx = sg.match_idx;
+                r.shadow_val_off = (sg.match_idx >= 0)
+                    ? int32_t(tp->tp_basicsize + abi::PYDICTV_VALUES_OFF + sg.match_idx * 8) : 0;
+                r.shadow_nentries_off = sg.dk_nentries_off; r.shadow_dk_ver_off = sg.dk_version_off;
+                r.shadow_dk_ptr = sg.dk_ptr; r.shadow_nentries = sg.nentries;
+                push_ops(r, {{IcOp::GuardNoManagedDict, 0u, 0u, abi::MANAGED_DICT_OFF, 0},
+                             {IcOp::GuardInlineKeyEq, 0u, 0u, r.shadow_dk_ver_off,
+                              ptr_u64(sg.dk_ptr)},
+                             {IcOp::GuardInlineAbsent, uint8_t(IcMethodShadowMode::InlineNegCache),
+                              uint16_t(sg.match_idx >= 0 ? sg.match_idx : 0xFFFFu),
+                              r.shadow_val_off, uint64_t(sg.nentries)}});
+            }
 #endif
-        if (r.shadow_mode == IcMethodShadowMode::SlowCheck) {
-            r.push({IcOp::GuardInlineAbsent, static_cast<uint8_t>(IcMethodShadowMode::SlowCheck),
-                    0u, 0, reinterpret_cast<uint64_t>(meth_name)});
+            if (r.shadow_mode == IcMethodShadowMode::SlowCheck)
+                r.push({IcOp::GuardInlineAbsent, uint8_t(IcMethodShadowMode::SlowCheck), 0u, 0,
+                        ptr_u64(mnm)});
         }
     }
-
-    r.push({IcOp::LoadDescrMethod, 0u, 0u, 0, reinterpret_cast<uint64_t>(fn)});
-    r.push({IcOp::CallVectorcall, 0u, 0u, 0, reinterpret_cast<uint64_t>(fn)});
-    Py_XDECREF(owned_descr);
+    push_ops(r, {{IcOp::LoadDescrMethod, 0u, 0u, 0, ptr_u64(fn)},
+                 {IcOp::CallVectorcall, 0u, 0u, 0, ptr_u64(fn)}});
+    Py_XDECREF(descr);
     return r;
 }
 
-static void clear_attr_pic_entry(AttrPicSite& site, int entry_idx, uint32_t neg_ver) noexcept {
-    auto& e = site.entries[entry_idx];
-    if (entry_idx == 0) reset_fast_i16(site);
-    PyTypeObject* cur_tp = e.tp;
-    delete e.recipe;
-    e = AttrPicEntry{};
-    e.tp = cur_tp;
-    e.tp_ver = neg_ver;
+bool populate_attr_pic_entry(AttrPicSite& site, int idx, PyTypeObject* tp, bool st) noexcept {
+    if (idx < 0 || idx >= 4 || !tp || !site.attr_name) return false;
+    IcRecipe r = build_attr_recipe(tp, site.attr_name, st);
+    auto& e = site.entries[idx];
+    if (!r.valid() || !store_entry_recipe(e.recipe, std::move(r))) {
+        const uint32_t nv = (!r.valid() && e.tp == tp) ? tp->tp_version_tag : 0u;
+        if (idx == 0) reset_fast_i16(site);
+        delete e.recipe;
+        e = {.tp = e.tp, .tp_ver = nv};
+        return false;
+    }
+    IcRecipe* rp = e.recipe;
+    e = {.tp = tp, .tp_ver = rp->guarded_ver, .byte_off = rp->byte_off, .valid_off = rp->valid_off,
+         .slot_idx = rp->slot_idx, .kind = uint8_t(rp->storage), .can_store = rp->can_store,
+         .swar_shape = rp->swar_shape, .recipe = rp};
+    if (idx == 0) {
+        if (rp->storage == IcAttrStorage::InlineValues && tp->tp_basicsize == abi::PYOBJECT_SIZE) {
+            site.fast_i16_tp = tp; site.fast_i16_ver = rp->guarded_ver;
+            site.fast_i16_off = rp->byte_off;
+        } else reset_fast_i16(site);
+    }
+    return true;
 }
 
-static void clear_meth_pic_entry(MethPicSite& site, int entry_idx, uint32_t neg_ver) noexcept {
-    auto& e = site.entries[entry_idx];
+bool populate_meth_pic_entry(MethPicSite& site, int idx, PyTypeObject* tp,
+                             PyFunctionObject* kfn) noexcept {
+    if (idx < 0 || idx >= int(METH_PIC_WAY) || !tp || !site.meth_name) return false;
+    IcRecipe r = build_method_recipe(tp, site.meth_name, kfn);
+    auto& e = site.entries[idx];
     auto hold = std::move(e.unit_hold);
-    PyTypeObject* cur_tp = e.tp;
-    delete e.recipe;
-    e = MethPicEntry{};
-    e.tp = cur_tp;
-    e.tp_ver = neg_ver;
-    e.unit_hold = std::move(hold);
-}
-
-bool populate_attr_pic_entry(
-    AttrPicSite& site, int entry_idx, PyTypeObject* tp, bool for_store) noexcept {
-    if (entry_idx < 0 || entry_idx >= 4 || !tp || !site.attr_name) return false;
-    IcRecipe r = build_attr_recipe(tp, site.attr_name, for_store);
-    if (!r.valid()) {
-        auto& e = site.entries[entry_idx];
-        const uint32_t neg_ver = (e.tp == tp) ? tp->tp_version_tag : 0u;
-        clear_attr_pic_entry(site, entry_idx, neg_ver);
+    if (!r.valid() || !store_entry_recipe(e.recipe, std::move(r))) {
+        const uint32_t nv = (!r.valid() && e.tp == tp) ? tp->tp_version_tag : 0u;
+        delete e.recipe;
+        e = {.tp = e.tp, .tp_ver = nv, .unit_hold = std::move(hold)};
         return false;
     }
-
-    auto& e = site.entries[entry_idx];
-    if (e.recipe) {
-        *e.recipe = std::move(r);
-    } else {
-        e.recipe = new (std::nothrow) IcRecipe(std::move(r));
-        if (!e.recipe) {
-            clear_attr_pic_entry(site, entry_idx, 0u);
-            return false;
-        }
-    }
-    const IcRecipe& rec = *e.recipe;
-    e.tp = tp;
-    e.tp_ver = rec.guarded_ver;
-    e.byte_off = rec.byte_off;
-    e.valid_off = rec.valid_off;
-    e.slot_idx = rec.slot_idx;
-    e.kind = static_cast<uint8_t>(rec.storage);
-    e.can_store = rec.can_store;
-    e.swar_shape = static_cast<const void*>(rec.swar_shape);
-
-    if (entry_idx == 0) {
-        if (rec.storage == IcAttrStorage::InlineValues && tp->tp_basicsize == abi::PYOBJECT_SIZE) {
-            site.fast_i16_tp = tp;
-            site.fast_i16_ver = rec.guarded_ver;
-            site.fast_i16_off = rec.byte_off;
-        } else {
-            reset_fast_i16(site);
-        }
-    }
+    IcRecipe* rp = e.recipe;
+    site.tps[idx] = tp;
+    e = {.tp = tp, .tp_ver = rp->guarded_ver, .fn = rp->method_fn, .unit_hold = std::move(hold),
+         .shadow_dk_ptr = rp->shadow_dk_ptr, .shadow_nentries = rp->shadow_nentries,
+         .shadow_dk_ver = rp->shadow_dk_ver, .shadow_match_idx = rp->shadow_match_idx,
+         .shadow_val_off = rp->shadow_val_off, .shadow_nentries_off = rp->shadow_nentries_off,
+         .shadow_dk_ver_off = rp->shadow_dk_ver_off, .valid_off = rp->valid_off,
+         .shadow_mode = uint8_t(rp->shadow_mode), .swar_shape = rp->swar_shape, .recipe = rp};
     return true;
 }
 
-bool populate_meth_pic_entry(
-    MethPicSite& site, int entry_idx, PyTypeObject* tp, PyFunctionObject* known_fn) noexcept {
-    if (entry_idx < 0 || entry_idx >= static_cast<int>(METH_PIC_WAY) || !tp || !site.meth_name) {
-        return false;
-    }
-    IcRecipe r = build_method_recipe(tp, site.meth_name, known_fn);
-    if (!r.valid()) {
-        auto& e = site.entries[entry_idx];
-        const uint32_t neg_ver = (e.tp == tp) ? tp->tp_version_tag : 0u;
-        clear_meth_pic_entry(site, entry_idx, neg_ver);
-        return false;
-    }
-
-    auto& e = site.entries[entry_idx];
-    if (e.recipe) {
-        *e.recipe = std::move(r);
-    } else {
-        e.recipe = new (std::nothrow) IcRecipe(std::move(r));
-        if (!e.recipe) {
-            clear_meth_pic_entry(site, entry_idx, 0u);
-            return false;
-        }
-    }
-    const IcRecipe& rec = *e.recipe;
-    site.tps[entry_idx] = tp;
-    e.tp = tp;
-    e.tp_ver = rec.guarded_ver;
-    e.fn = rec.method_fn;
-    e.expected_nargs = -1;
-    e.native_entry = nullptr;
-    e.orig_vectorcall = nullptr;
-    e.unit_ptr = nullptr;
-    e.shadow_mode = static_cast<uint8_t>(rec.shadow_mode);
-    e.valid_off = rec.valid_off;
-    e.shadow_dk_ptr = rec.shadow_dk_ptr;
-    e.shadow_nentries = rec.shadow_nentries;
-    e.shadow_dk_ver = rec.shadow_dk_ver;
-    e.shadow_match_idx = rec.shadow_match_idx;
-    e.shadow_val_off = rec.shadow_val_off;
-    e.shadow_nentries_off = rec.shadow_nentries_off;
-    e.shadow_dk_ver_off = rec.shadow_dk_ver_off;
-    e.swar_shape = static_cast<const void*>(rec.swar_shape);
-    return true;
-}
-
-static bool pass_recipe_guard(
-    const IcInst& ins, PyObject* obj, PyTypeObject* tp, const char* base, bool for_store) noexcept {
+static bool pass_recipe_guard(const IcRecipe& r, const IcInst& ins, PyObject* obj, PyTypeObject* tp,
+                              const char* sb, bool for_store, PyObject* mname) noexcept {
     switch (ins.op) {
         case IcOp::Nop: return true;
-        case IcOp::GuardType: return reinterpret_cast<uint64_t>(tp) == ins.operand;
+        case IcOp::GuardType: return ptr_u64(tp) == ins.operand;
         case IcOp::GuardTypeVer:
             return tp->tp_version_tag != 0u && tp->tp_version_tag == ins.operand;
         case IcOp::GuardGenericGetAttr: return tp->tp_getattro == &PyObject_GenericGetAttr;
         case IcOp::GuardNoManagedDict: return v16::core::get_managed_dict(obj) == nullptr;
         case IcOp::GuardInlineValid:
 #if !defined(Py_GIL_DISABLED)
-            return *reinterpret_cast<const uint8_t*>(base + ins.offset) != 0u;
+            return *reinterpret_cast<const uint8_t*>(sb + ins.offset) != 0u;
+#else
+            return false;
+#endif
+        case IcOp::GuardInlineKeyEq:
+#if !defined(Py_GIL_DISABLED)
+            return r.kind == IcKind::CallMethod ||
+                   *reinterpret_cast<const void* const*>(
+                       reinterpret_cast<const char*>(tp) + abi::PYHEAPTYPE_CACHED_KEYS_OFF) ==
+                       reinterpret_cast<const void*>(ins.operand);
 #else
             return false;
 #endif
         case IcOp::GuardSwarShape: {
             const auto* sh = reinterpret_cast<const swar::SwarShapeDescriptor*>(ins.operand);
             return (for_store ? swar::has_swar_setattro(tp) : swar::has_swar_getattro(tp)) &&
-                   swar::is_swar_instance(obj, sh);
+                   (r.kind == IcKind::CallMethod || swar::is_swar_instance(obj, sh));
+        }
+        case IcOp::GuardInlineAbsent: {
+            if (r.shadow_mode == IcMethodShadowMode::SwarNegCache)
+                return swar::instance_slot_unshadowed(obj, r.swar_shape, r.shadow_match_idx);
+#if !defined(Py_GIL_DISABLED)
+            if (r.shadow_mode == IcMethodShadowMode::InlineNegCache &&
+                *reinterpret_cast<const uint8_t*>(sb + r.valid_off) != 0u) {
+                if (*reinterpret_cast<const uint8_t*>(
+                        sb + r.valid_off - abi::PYDICTV_VALID_OFF + abi::PYDICTV_SIZE_OFF) == 0u)
+                    return true;
+                if (*reinterpret_cast<const void* const*>(
+                        reinterpret_cast<const char*>(tp) + abi::PYHEAPTYPE_CACHED_KEYS_OFF) ==
+                    r.shadow_dk_ptr) {
+                    if (r.shadow_match_idx >= 0)
+                        return !*reinterpret_cast<const void* const*>(sb + r.shadow_val_off);
+                    const auto* dkb = static_cast<const char*>(r.shadow_dk_ptr);
+                    return r.shadow_dk_ver
+                        ? (*reinterpret_cast<const uint32_t*>(dkb + r.shadow_dk_ver_off) ==
+                           r.shadow_dk_ver)
+                        : (*reinterpret_cast<const int64_t*>(dkb + r.shadow_nentries_off) ==
+                           r.shadow_nentries);
+                }
+            }
+#endif
+            return v16::core::instance_has_no_shadowing_attr(obj, tp, mname);
         }
         default: return false;
     }
 }
 
-PyObject* exec_getattr_recipe(
-    const IcRecipe& recipe, PyObject* obj, PyObject** fallback_slot, bool& out_hit) noexcept {
-    out_hit = false;
-    if (!obj || !recipe.valid() || recipe.kind != IcKind::GetAttr) return nullptr;
-    PyTypeObject* tp = Py_TYPE(obj);
-    const char* base = reinterpret_cast<const char*>(obj);
-
-    for (const IcInst& ins : recipe.ic_recipe_ops()) {
-        if (ins.op < IcOp::LoadFixedSlot) {
-            if (!pass_recipe_guard(ins, obj, tp, base, false)) return nullptr;
-            continue;
-        }
-        switch (ins.op) {
-            case IcOp::LoadInlineSlot:
-#if defined(Py_GIL_DISABLED)
-                return nullptr;
-#endif
-                [[fallthrough]];
-            case IcOp::LoadFixedSlot: {
-                PyObject* v = *reinterpret_cast<PyObject* const*>(base + ins.offset);
-                if (!v) return nullptr;
-                out_hit = true;
-                return v;
-            }
-            case IcOp::LoadSwarSlot: {
-                const auto* shape = reinterpret_cast<const swar::SwarShapeDescriptor*>(ins.operand);
-                bool miss = false;
-                PyObject* v = swar::read_slot_for_pic(obj, shape, ins.slot_idx, fallback_slot, miss);
-                if (miss) return nullptr;
-                out_hit = true;
-                return v;
-            }
-            default: return nullptr;
-        }
+static const IcInst* run_recipe_guards(const IcRecipe& r, PyObject* obj, PyTypeObject* tp,
+                                       const char* sb, bool st, PyObject* mnm = nullptr) noexcept {
+    for (const IcInst& ins : r.ic_recipe_ops()) {
+        if (ins.op >= IcOp::LoadFixedSlot) return &ins;
+        if (!pass_recipe_guard(r, ins, obj, tp, sb, st, mnm)) return nullptr;
     }
     return nullptr;
 }
 
-int exec_setattr_recipe(const IcRecipe& recipe, PyObject* obj, PyObject* val) noexcept {
-    if (!obj || !val || !recipe.valid() || recipe.kind != IcKind::SetAttr || recipe.can_store == 0u) {
-        return -1;
+PyObject* exec_getattr_recipe(const IcRecipe& r, PyObject* obj, PyObject** fb,
+                              bool& hit) noexcept {
+    hit = false;
+    const char* sb = reinterpret_cast<const char*>(obj);
+    const IcInst* a = (obj && r.valid() && r.kind == IcKind::GetAttr)
+        ? run_recipe_guards(r, obj, Py_TYPE(obj), sb, false) : nullptr;
+    if (!a) return nullptr;
+    if (a->op == IcOp::LoadSwarSlot) {
+        bool miss = false;
+        PyObject* v = swar::read_slot_for_pic(
+            obj, reinterpret_cast<const swar::SwarShapeDescriptor*>(a->operand), a->slot_idx, fb,
+            miss);
+        return miss ? nullptr : ((hit = true), v);
     }
-    PyTypeObject* tp = Py_TYPE(obj);
-    char* base = reinterpret_cast<char*>(obj);
-
-    for (const IcInst& ins : recipe.ic_recipe_ops()) {
-        if (ins.op < IcOp::LoadFixedSlot) {
-            if (!pass_recipe_guard(ins, obj, tp, base, true)) return -1;
-            continue;
-        }
-        switch (ins.op) {
-            case IcOp::StoreFixedSlot: {
-                auto* sp = reinterpret_cast<PyObject**>(base + ins.offset);
-                PyObject* old = *sp;
-                Py_INCREF(val);
-                *sp = val;
-                Py_XDECREF(old);
-                return 1;
-            }
-            case IcOp::StoreInlineSlot: {
-#if !defined(Py_GIL_DISABLED)
-                return v16::core::store_inline_value_obj(obj, tp, ins.offset, ins.slot_idx, val)
-                           ? 1
-                           : -1;
-#else
-                return -1;
+#if defined(Py_GIL_DISABLED)
+    if (a->op == IcOp::LoadInlineSlot) return nullptr;
 #endif
-            }
-            case IcOp::StoreSwarSlot: {
-                const auto* shape = reinterpret_cast<const swar::SwarShapeDescriptor*>(ins.operand);
-                return swar::write_slot_obj(obj, shape, ins.slot_idx, val);
-            }
-            default: return -1;
-        }
+    PyObject* v = (a->op == IcOp::LoadInlineSlot || a->op == IcOp::LoadFixedSlot)
+        ? *reinterpret_cast<PyObject* const*>(sb + a->offset) : nullptr;
+    return v ? ((hit = true), v) : nullptr;
+}
+
+int exec_setattr_recipe(const IcRecipe& r, PyObject* obj, PyObject* val) noexcept {
+    if (!obj || !val || !r.valid() || r.kind != IcKind::SetAttr || !r.can_store) return -1;
+    PyTypeObject* tp = Py_TYPE(obj); char* sb = reinterpret_cast<char*>(obj);
+    const IcInst* a = run_recipe_guards(r, obj, tp, sb, true);
+    if (!a) return -1;
+    if (a->op == IcOp::StoreFixedSlot) {
+        auto* sp = reinterpret_cast<PyObject**>(sb + a->offset);
+        PyObject* old = *sp; Py_INCREF(val); *sp = val; Py_XDECREF(old); return 1;
     }
-    return -1;
+    if (a->op == IcOp::StoreInlineSlot) {
+#if !defined(Py_GIL_DISABLED)
+        return v16::core::store_inline_value_obj(obj, tp, a->offset, a->slot_idx, val) ? 1 : -1;
+#else
+        return -1;
+#endif
+    }
+    return (a->op == IcOp::StoreSwarSlot)
+        ? swar::write_slot_obj(
+              obj, reinterpret_cast<const swar::SwarShapeDescriptor*>(a->operand), a->slot_idx, val)
+        : -1;
 }
 
 bool eval_method_guards(const IcRecipe& recipe, PyObject* self, PyObject* meth_name) noexcept {
-    if (!self || !recipe.valid() || recipe.kind != IcKind::CallMethod) return false;
-    PyTypeObject* tp = Py_TYPE(self);
-    if (tp != recipe.guarded_tp || tp->tp_version_tag == 0u ||
-        tp->tp_version_tag != recipe.guarded_ver) {
-        return false;
-    }
-    if (recipe.shadow_mode == IcMethodShadowMode::NoInstanceDict) {
-        return tp->tp_getattro == &PyObject_GenericGetAttr;
-    }
-    if (recipe.shadow_mode == IcMethodShadowMode::SwarNegCache) {
-        return swar::has_swar_getattro(tp) &&
-               swar::instance_slot_unshadowed(self, recipe.swar_shape, recipe.shadow_match_idx);
-    }
-#if !defined(Py_GIL_DISABLED)
-    if (recipe.shadow_mode == IcMethodShadowMode::InlineNegCache) {
-        if (tp->tp_getattro != &PyObject_GenericGetAttr) return false;
-        const auto* sb = reinterpret_cast<const char*>(self);
-        if (*reinterpret_cast<const void* const*>(sb + abi::MANAGED_DICT_OFF) != nullptr) {
-            return false;
-        }
-        const int32_t dv_base_off = recipe.valid_off - abi::PYDICTV_VALID_OFF;
-        const uint8_t dv_valid = *reinterpret_cast<const uint8_t*>(sb + recipe.valid_off);
-        if (dv_valid == 0u) return v16::core::instance_has_no_shadowing_attr(self, tp, meth_name);
-        const uint8_t dv_size =
-            *reinterpret_cast<const uint8_t*>(sb + dv_base_off + abi::PYDICTV_SIZE_OFF);
-        if (dv_size == 0u) return true; // Zero instance attrs set -> zero shadowing!
-        const auto* tb = reinterpret_cast<const char*>(tp);
-        if (*reinterpret_cast<const void* const*>(tb + abi::PYHEAPTYPE_CACHED_KEYS_OFF) ==
-            recipe.shadow_dk_ptr) {
-            if (recipe.shadow_match_idx >= 0) {
-                return *reinterpret_cast<const void* const*>(sb + recipe.shadow_val_off) == nullptr;
-            }
-            const auto* dk_base = static_cast<const char*>(recipe.shadow_dk_ptr);
-            if (recipe.shadow_dk_ver != 0u &&
-                *reinterpret_cast<const uint32_t*>(dk_base + recipe.shadow_dk_ver_off) ==
-                    recipe.shadow_dk_ver) {
-                return true;
-            }
-            if (*reinterpret_cast<const int64_t*>(dk_base + recipe.shadow_nentries_off) ==
-                recipe.shadow_nentries) {
-                return true;
-            }
-        }
-    }
-#endif
-    return v16::core::instance_has_no_shadowing_attr(self, tp, meth_name);
+    return self && recipe.valid() && recipe.kind == IcKind::CallMethod &&
+           run_recipe_guards(recipe, self, Py_TYPE(self), reinterpret_cast<const char*>(self),
+                             false, meth_name) != nullptr;
 }
 
 } // namespace v16::ic

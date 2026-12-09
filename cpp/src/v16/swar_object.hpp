@@ -47,6 +47,7 @@ struct SwarShapeDescriptor {
     std::atomic<bool> mutable pure_scalar_only{false};
     std::atomic<bool> mutable demoted{false};
     std::atomic<uint32_t> mutable unshadowed_tp_ver{0};
+    std::atomic<uint8_t> mutable observed_tag_mask[abi::SWAR_MAX_SLOTS]{};
 
     PyObject* slot_names[abi::SWAR_MAX_SLOTS]{}; // Owned interned PyUnicode* keys
     PyObject* type_weakref = nullptr;            // Owned weakref to `exact_type`
