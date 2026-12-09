@@ -158,17 +158,12 @@ uint16_t MixedSsaCompiler::emit_try_unbox_1digit_i64(uint16_t py_v, uint16_t slo
     emit_guard_type(py_v, &PyLong_Type, slow_lbl, "PyLong_Type");
     uint16_t tag = mp.ld_i64(py_v, abi::PYLONG_LV_TAG_OFF, cur_line);
     uint16_t ndig = mp.bin_i64(MachOp::SarI64, tag, mp.imm_i64(3, cur_line), cur_line);
-    uint16_t mag = mp.new_vreg(false), multi = mp.new_label(), sign_l = mp.new_label();
+    uint16_t mag = mp.new_vreg(false), sign_l = mp.new_label(), done_l = mp.new_label();
+    mov_imm(mag, 0);
+    mp.br_cmp_imm(CondCode::Eq, ndig, 0, done_l, cur_line);
     mp.emit({.op = MachOp::LoadU32, .dst = mag, .lhs = py_v, .imm32 = abi::PYLONG_OB_DIGIT_OFF,
              .py_line = cur_line});
-    uint16_t is_neg = cmp_i64(
-        CondCode::Eq, mp.bin_i64(MachOp::AndI64, tag, mp.imm_i64(3, cur_line), cur_line),
-        mp.imm_i64(2, cur_line));
-    mp.br_cmp_imm(CondCode::Gt, ndig, 1, multi, cur_line);
-    mov_i64(mag, select_i64(mp.imm_i64(0, cur_line), mag,
-                            cmp_i64(CondCode::Eq, ndig, mp.imm_i64(0, cur_line))));
-    mp.jmp(sign_l, cur_line);
-    mp.mark(multi, cur_line);
+    mp.br_cmp_imm(CondCode::Eq, ndig, 1, sign_l, cur_line);
     mp.br_cmp_imm(CondCode::Gt, ndig, 3, slow_lbl, cur_line);
     uint16_t d = mp.new_vreg(false);
     mp.emit({.op = MachOp::LoadU32, .dst = d, .lhs = py_v, .imm32 = abi::PYLONG_OB_DIGIT_OFF + 4,
@@ -181,12 +176,24 @@ uint16_t MixedSsaCompiler::emit_try_unbox_1digit_i64(uint16_t py_v, uint16_t slo
     mp.br_cmp_imm(CondCode::Gt, d, 8, slow_lbl, cur_line);
     mov_i64(mag, mp.bin_i64(MachOp::OrI64, mag,
         mp.bin_i64(MachOp::ShlI64, d, mp.imm_i64(60, cur_line), cur_line), cur_line));
-    mp.br_cmp_imm(CondCode::Lt, mp.bin_i64(MachOp::SubI64, mag, is_neg, cur_line), 0, slow_lbl,
+    uint16_t neg3 = cmp_i64(
+        CondCode::Eq,
+        mp.bin_i64(MachOp::AndI64, mp.ld_i64(py_v, abi::PYLONG_LV_TAG_OFF, cur_line),
+                   mp.imm_i64(3, cur_line), cur_line),
+        mp.imm_i64(2, cur_line));
+    mp.br_cmp_imm(CondCode::Lt, mp.bin_i64(MachOp::SubI64, mag, neg3, cur_line), 0, slow_lbl,
                   cur_line);
     mp.mark(sign_l, cur_line);
+    uint16_t is_neg = cmp_i64(
+        CondCode::Eq,
+        mp.bin_i64(MachOp::AndI64, mp.ld_i64(py_v, abi::PYLONG_LV_TAG_OFF, cur_line),
+                   mp.imm_i64(3, cur_line), cur_line),
+        mp.imm_i64(2, cur_line));
     uint16_t neg_m = mp.new_vreg(false);
     emit_u1(MachOp::NegI64, neg_m, mag);
-    return select_i64(neg_m, mag, is_neg);
+    mov_i64(mag, select_i64(neg_m, mag, is_neg));
+    mp.mark(done_l, cur_line);
+    return mag;
 }
 
 void MixedSsaCompiler::emit_unbox_or_keep_maybe_f64(uint16_t sr, uint16_t out_f, uint16_t out_obj) {

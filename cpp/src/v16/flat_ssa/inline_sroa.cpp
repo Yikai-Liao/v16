@@ -163,7 +163,6 @@ void MixedSsaCompiler::record_inlined_func(PyFunctionObject* inl_fn, const char*
 bool MixedSsaCompiler::can_inline_callee(PyFunctionObject* fn, PyCodeObject* co,
                                          int depth) const noexcept {
     if (!fn || !co || depth >= 4 || fn == root_fn ||
-        (depth >= 2 && unit.has_loop && mp.insts.size() > 750) ||
         !fn->func_globals || !PyDict_CheckExact(fn->func_globals) ||
         (fn->func_builtins && !PyDict_CheckExact(fn->func_builtins)) ||
         !WatcherGraph::instance().watch_before_read_func(fn) || co->co_kwonlyargcount != 0 ||
