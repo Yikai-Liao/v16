@@ -71,6 +71,24 @@ def sum_pep3118(a):
     return sum(a)
 
 
+class PreEnableDescriptors:
+    FACTOR = 3
+
+    @staticmethod
+    def sm(n: int) -> int:
+        acc = 0
+        for i in range(n):
+            acc += i * 2 + 1
+        return acc
+
+    @classmethod
+    def cm(cls, n: int) -> int:
+        acc = 0
+        for i in range(n):
+            acc += i * cls.FACTOR
+        return acc
+
+
 class TestWheelCompatibility(unittest.TestCase):
     def setUp(self):
         v16.stats(reset=True)
@@ -348,6 +366,81 @@ class TestWheelCompatibility(unittest.TestCase):
         del res_en
         gc.collect()
         self.assertEqual(sys.getrefcount(sentinel), rc0)
+
+    def test_pre_enable_staticmethod_classmethod_and_cold_ic_gate(self):
+        v16.disable()
+
+        class LocalPreEnable:
+            BIAS = 5
+
+            @staticmethod
+            def sm(n: int) -> int:
+                s = 0
+                for i in range(n):
+                    s += i + 1
+                return s
+
+            @classmethod
+            def cm(cls, n: int) -> int:
+                s = 0
+                for i in range(n):
+                    s += i + cls.BIAS
+                return s
+
+        v16.enable(warmup=2)
+        for _ in range(4):
+            self.assertEqual(PreEnableDescriptors.sm(20), 400)
+            self.assertEqual(PreEnableDescriptors.cm(20), 570)
+            self.assertEqual(LocalPreEnable.sm(10), 55)
+            self.assertEqual(LocalPreEnable.cm(10), 95)
+
+        for fn in (
+            PreEnableDescriptors.sm,
+            PreEnableDescriptors.cm.__func__,
+            LocalPreEnable.sm,
+            LocalPreEnable.cm.__func__,
+        ):
+            info = v16.inspect(fn)
+            self.assertTrue(info["active"], info)
+            self.assertGreater(info["native_calls"], 0)
+
+        class Box:
+            def __init__(self, v: int):
+                self.v = v
+
+        def pure_scalar(n: int) -> int:
+            s = 0
+            for i in range(n):
+                s += i * 3
+            return s
+
+        def dyn_attr(b, n: int) -> int:
+            s = 0
+            for i in range(n):
+                s += b.v + i
+            return s
+
+        def dyn_2d(grid: list[list[int]], n: int) -> int:
+            s = 0
+            for i in range(n):
+                s += grid[i][0]
+            return s
+
+        self.assertEqual(pure_scalar(10), 135)
+        self.assertTrue(v16.inspect(pure_scalar)["active"])
+        self.assertEqual(v16.inspect(pure_scalar)["native_calls"], 1)
+
+        box = Box(7)
+        mat = [[i + 1] for i in range(6)]
+        self.assertEqual(dyn_attr(box, 6), 57)
+        self.assertFalse(v16.inspect(dyn_attr)["compiled"])
+        self.assertEqual(dyn_attr(box, 6), 57)
+        self.assertTrue(v16.inspect(dyn_attr)["active"])
+
+        self.assertEqual(dyn_2d(mat, 6), 21)
+        self.assertFalse(v16.inspect(dyn_2d)["compiled"])
+        self.assertEqual(dyn_2d(mat, 6), 21)
+        self.assertTrue(v16.inspect(dyn_2d)["active"])
 
 
 if __name__ == "__main__":

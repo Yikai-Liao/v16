@@ -14,10 +14,10 @@
 
 #include <Python.h>
 
+#include "entry_stub_table.hpp"
 #include "substrate/diag_ledger.hpp"
 #include "v16/abi_layout.hpp"
 #include "v16/direct_dispatch.hpp"
-#include "entry_stub_table.hpp"
 #include "v16/runtime_stats.hpp"
 
 namespace v16 {
@@ -56,6 +56,13 @@ struct WatcherCallbackGuard {
 
 struct CodeExtraTag {
     PyCodeObject* code = nullptr;
+};
+
+struct PreservePyErr {
+    PyObject* saved = PyErr_GetRaisedException();
+    PreservePyErr() noexcept = default;
+    ~PreservePyErr() noexcept { PyErr_SetRaisedException(saved); }
+    PreservePyErr(const PreservePyErr&) = delete;
 };
 
 struct ReclaimGuard {
@@ -250,6 +257,14 @@ static void reconcile_all_locked(WatcherGraphImpl& impl) noexcept {
     }
 }
 
+static void finish_state_change_locked(
+    WatcherGraphImpl& impl, bool was_global, bool force_reconcile = false) noexcept {
+    update_fast_flags_locked(impl);
+    if (was_global != impl.slot_active_locked(false) || force_reconcile) {
+        reconcile_all_locked(impl);
+    }
+}
+
 void WatcherGraphImpl::unsubscribe_profile_locked(CodeProfile& p) noexcept {
     for (const auto& sub : p.subscribed_dict_keys) {
         if (auto dit = dict_buckets_.find(sub.dict); dit != dict_buckets_.end()) {
@@ -386,48 +401,33 @@ void WatcherGraphImpl::maybe_reclaim_retired_unlocked(bool force) noexcept {
     std::vector<uint32_t> slots_to_recycle;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (!retired_units_.empty()) {
-            size_t keep = 0u;
-            size_t rem_bytes = 0u;
-            for (size_t i = 0; i < retired_units_.size(); ++i) {
-                auto& ru = retired_units_[i];
-                if (ru.retire_epoch < min_ep && ru.retire_epoch <= pre_barrier_ep) {
-                    if (ru.unit) {
-                        const CompiledPyUnit* raw = ru.unit.get();
-                        if (auto bit = active_unit_bytes_.find(raw);
-                            bit != active_unit_bytes_.end()) {
-                            total_code_bytes_ = (total_code_bytes_ >= bit->second)
-                                                    ? (total_code_bytes_ - bit->second)
-                                                    : 0u;
-                            active_unit_bytes_.erase(bit);
-                        }
-                        to_drop.push_back(std::move(ru.unit));
-                    }
-                } else {
-                    rem_bytes += ru.code_bytes;
-                    if (keep != i) retired_units_[keep] = std::move(ru);
-                    ++keep;
-                }
+        auto ready = [&](uint64_t ep) noexcept { return ep < min_ep && ep <= pre_barrier_ep; };
+        size_t rem_bytes = 0u;
+        std::erase_if(retired_units_, [&](RetiredUnit& ru) {
+            if (!ready(ru.retire_epoch)) {
+                rem_bytes += ru.code_bytes;
+                return false;
             }
-            retired_units_.resize(keep);
-            retired_units_count_.store(retired_units_.size(), std::memory_order_relaxed);
-            retired_code_bytes_.store(rem_bytes, std::memory_order_relaxed);
-        }
+            if (ru.unit) {
+                if (auto bit = active_unit_bytes_.find(ru.unit.get());
+                    bit != active_unit_bytes_.end()) {
+                    total_code_bytes_ =
+                        (total_code_bytes_ >= bit->second) ? (total_code_bytes_ - bit->second) : 0u;
+                    active_unit_bytes_.erase(bit);
+                }
+                to_drop.push_back(std::move(ru.unit));
+            }
+            return true;
+        });
+        retired_units_count_.store(retired_units_.size(), std::memory_order_relaxed);
+        retired_code_bytes_.store(rem_bytes, std::memory_order_relaxed);
 
-        if (!retired_stub_slots_.empty()) {
-            size_t keep = 0u;
-            for (size_t i = 0; i < retired_stub_slots_.size(); ++i) {
-                const auto& rs = retired_stub_slots_[i];
-                if (rs.retire_epoch < min_ep && rs.retire_epoch <= pre_barrier_ep) {
-                    slots_to_recycle.push_back(rs.slot_id);
-                } else {
-                    if (keep != i) retired_stub_slots_[keep] = rs;
-                    ++keep;
-                }
-            }
-            retired_stub_slots_.resize(keep);
-            retired_slots_count_.store(retired_stub_slots_.size(), std::memory_order_relaxed);
-        }
+        std::erase_if(retired_stub_slots_, [&](const RetiredStubSlot& rs) {
+            if (!ready(rs.retire_epoch)) return false;
+            slots_to_recycle.push_back(rs.slot_id);
+            return true;
+        });
+        retired_slots_count_.store(retired_stub_slots_.size(), std::memory_order_relaxed);
     }
 
     for (uint32_t sid : slots_to_recycle) {
@@ -435,10 +435,8 @@ void WatcherGraphImpl::maybe_reclaim_retired_unlocked(bool force) noexcept {
     }
 
     if (!to_drop.empty()) {
-        // Protect caller Python exception state while `~CompiledPyUnit()` runs `Py_XDECREF`.
-        PyObject* saved_exc = PyErr_GetRaisedException();
+        PreservePyErr err_guard;
         to_drop.clear();
-        PyErr_SetRaisedException(saved_exc);
     }
 }
 
@@ -582,9 +580,8 @@ static void on_type_weakref_dead(WatcherGraphImpl& impl, PyObject* wr) noexcept 
         }
     }
     if (wr_to_decref) {
-        PyObject* saved_exc = PyErr_GetRaisedException();
+        PreservePyErr err_guard;
         Py_DECREF(wr_to_decref);
-        PyErr_SetRaisedException(saved_exc);
     }
     if (any_inv) {
         impl.type_epoch_.fetch_add(1u, std::memory_order_release);
@@ -686,30 +683,48 @@ void WatcherGraphImpl::register_function(PyFunctionObject* fn, const InstrumentO
     maybe_reclaim_retired_unlocked(false);
 }
 
+static void register_scanned_obj(WatcherGraphImpl& impl, PyObject* v) {
+    if (!v) return;
+    if (PyFunction_Check(v)) {
+        impl.register_function(reinterpret_cast<PyFunctionObject*>(v), InstrumentOptions{});
+    } else if (Py_IS_TYPE(v, &PyStaticMethod_Type) || Py_IS_TYPE(v, &PyClassMethod_Type)) {
+        if (PyObject* fn = PyObject_GetAttrString(v, "__func__")) {
+            if (PyFunction_Check(fn)) {
+                impl.register_function(
+                    reinterpret_cast<PyFunctionObject*>(fn), InstrumentOptions{});
+            }
+            Py_DECREF(fn);
+        } else {
+            PyErr_Clear();
+        }
+    }
+}
+
 static void scan_dict_functions(WatcherGraphImpl& impl, PyObject* d, int depth) {
-    if (!d || !PyDict_Check(d) || depth > 1) return;
-    std::vector<PyObject*> funcs_to_reg;
+    if (!d || !PyDict_Check(d) || depth > 2) return;
+    std::vector<PyObject*> items;
     std::vector<PyObject*> dicts_to_scan;
     Py_BEGIN_CRITICAL_SECTION(d);
     Py_ssize_t pos = 0;
     PyObject* k = nullptr;
     PyObject* v = nullptr;
     while (PyDict_Next(d, &pos, &k, &v)) {
-        if (PyFunction_Check(v)) {
-            funcs_to_reg.push_back(Py_NewRef(v));
-        } else if (depth == 0 && PyType_Check(v) &&
+        if (PyFunction_Check(v) || Py_IS_TYPE(v, &PyStaticMethod_Type) ||
+            Py_IS_TYPE(v, &PyClassMethod_Type)) {
+            items.push_back(Py_NewRef(v));
+        } else if (depth < 2 && PyType_Check(v) &&
                    (reinterpret_cast<PyTypeObject*>(v)->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
             PyObject* td = reinterpret_cast<PyTypeObject*>(v)->tp_dict;
             if (td && PyDict_Check(td)) dicts_to_scan.push_back(Py_NewRef(td));
         }
     }
     Py_END_CRITICAL_SECTION();
-    for (PyObject* fn_obj : funcs_to_reg) {
-        impl.register_function(reinterpret_cast<PyFunctionObject*>(fn_obj), InstrumentOptions{});
-        Py_DECREF(fn_obj);
+    for (PyObject* obj : items) {
+        register_scanned_obj(impl, obj);
+        Py_DECREF(obj);
     }
     for (PyObject* td : dicts_to_scan) {
-        scan_dict_functions(impl, td, 1);
+        scan_dict_functions(impl, td, depth + 1);
         Py_DECREF(td);
     }
 }
@@ -748,9 +763,11 @@ static void scan_loaded_modules_and_frames(WatcherGraphImpl& impl) {
                 const Py_ssize_t nv = PySequence_Fast_GET_SIZE(vals);
                 for (Py_ssize_t i = 0; i < nv; ++i) {
                     PyObject* it = PySequence_Fast_GET_ITEM(vals, i);
-                    if (it && PyFunction_Check(it)) {
-                        impl.register_function(
-                            reinterpret_cast<PyFunctionObject*>(it), InstrumentOptions{});
+                    if (it && PyType_Check(it) &&
+                        (reinterpret_cast<PyTypeObject*>(it)->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
+                        scan_dict_functions(impl, reinterpret_cast<PyTypeObject*>(it)->tp_dict, 1);
+                    } else {
+                        register_scanned_obj(impl, it);
                     }
                 }
                 Py_DECREF(vals);
@@ -883,9 +900,8 @@ static int handle_dict_event(
     }
 
     if (!keys_to_decref.empty()) {
-        PyObject* saved_exc = PyErr_GetRaisedException();
+        PreservePyErr err_guard;
         for (PyObject* k : keys_to_decref) Py_DECREF(k);
-        PyErr_SetRaisedException(saved_exc);
     }
     if (any_inv) record_tls_watcher_invalidation();
     return 0;
@@ -935,15 +951,12 @@ static int handle_func_event(
         }
         return 0;
     }
-    const bool is_modify =
-        ev == PyFunction_EVENT_MODIFY_CODE || ev == PyFunction_EVENT_MODIFY_DEFAULTS ||
-        ev == PyFunction_EVENT_MODIFY_KWDEFAULTS;
-    if (is_modify) {
+    if (ev == PyFunction_EVENT_MODIFY_CODE || ev == PyFunction_EVENT_MODIFY_DEFAULTS ||
+        ev == PyFunction_EVENT_MODIFY_KWDEFAULTS) {
         if (ev == PyFunction_EVENT_MODIFY_CODE) {
             impl.type_epoch_.fetch_add(1u, std::memory_order_release);
         }
-        bool had_unit = false;
-        bool was_explicit = false;
+        bool had_unit = false, was_explicit = false;
         {
             std::lock_guard<std::mutex> lk(impl.mu_);
             mark_compiles_dirty_locked<PyObject>(impl, nullptr, nullptr);
@@ -963,31 +976,22 @@ static int handle_func_event(
                                 b.stub_slot, nullptr, std::memory_order_seq_cst);
                         }
                         store_fn_vectorcall(fn, b.orig_vectorcall, abi::FUNC_VERSION_UNSET_VAL);
-                        for (auto& s : p->slots) {
-                            if (s.unit && !s.invalidated) {
-                                s.unit->hot.valid_flag.store(0u, std::memory_order_release);
-                                s.invalidated = true;
-                            }
-                        }
-                        impl.apply_profile_funcs_locked(*p);
+                        invalidate_profile_locked(
+                            impl, *p, nullptr, nullptr, nullptr, nullptr, had_unit);
                     } else {
                         impl.unsubscribe_profile_locked(*p);
                         for (int idx = 0; idx < 2; ++idx) {
                             impl.retire_slot_locked(*p, idx);
-                            p->slots[idx].attempted = false;
-                            p->slots[idx].invalidated = false;
+                            p->slots[idx].attempted = p->slots[idx].invalidated = false;
                         }
                         p->calls.store(0u, std::memory_order_relaxed);
                         p->trusted_hint_mask = ~0ULL;
                         std::memset(p->param_hint_strikes, 0, sizeof(p->param_hint_strikes));
-                        p->fallback_hint_strikes = 0u;
-                        p->poly_recompiles = 0u;
-                        p->watcher_recompiles = 0u;
+                        p->fallback_hint_strikes = p->poly_recompiles = p->watcher_recompiles = 0u;
                         impl.apply_profile_funcs_locked(*p);
                     }
                 }
             }
-            // F-05: invalidate every caller CodeProfile that inlined or depended on `fn`.
             invalidate_func_subscribers_locked(impl, fn, had_unit);
         }
         if (ev == PyFunction_EVENT_MODIFY_CODE && new_value && PyCode_Check(new_value)) {
@@ -1016,26 +1020,18 @@ WatcherGraph& WatcherGraph::instance() noexcept {
 
 void WatcherGraph::install_cpython_watchers() noexcept {
     std::lock_guard<std::mutex> lk(impl_->mu_);
-    if (!impl_->type_dead_cb_) {
-        impl_->type_dead_cb_ = PyCFunction_New(&TYPE_DEAD_CB_DEF, nullptr);
-        if (!impl_->type_dead_cb_) PyErr_Clear();
+    auto ensure = [](auto& id, auto init_fn) noexcept {
+        if (id < 0 && (id = init_fn()) < 0) PyErr_Clear();
+    };
+    if (!impl_->type_dead_cb_ &&
+        !(impl_->type_dead_cb_ = PyCFunction_New(&TYPE_DEAD_CB_DEF, nullptr))) {
+        PyErr_Clear();
     }
-    if (impl_->code_extra_idx_ < 0) {
-        impl_->code_extra_idx_ = PyUnstable_Eval_RequestCodeExtraIndex(&v16_free_code_extra);
-        if (impl_->code_extra_idx_ < 0) PyErr_Clear();
-    }
-    if (impl_->dict_wid_ < 0) {
-        impl_->dict_wid_ = PyDict_AddWatcher(&v16_on_dict_event);
-        if (impl_->dict_wid_ < 0) PyErr_Clear();
-    }
-    if (impl_->type_wid_ < 0) {
-        impl_->type_wid_ = PyType_AddWatcher(&v16_on_type_event);
-        if (impl_->type_wid_ < 0) PyErr_Clear();
-    }
-    if (impl_->func_wid_ < 0) {
-        impl_->func_wid_ = PyFunction_AddWatcher(&v16_on_func_event);
-        if (impl_->func_wid_ < 0) PyErr_Clear();
-    }
+    ensure(impl_->code_extra_idx_,
+           [] { return PyUnstable_Eval_RequestCodeExtraIndex(&v16_free_code_extra); });
+    ensure(impl_->dict_wid_, [] { return PyDict_AddWatcher(&v16_on_dict_event); });
+    ensure(impl_->type_wid_, [] { return PyType_AddWatcher(&v16_on_type_event); });
+    ensure(impl_->func_wid_, [] { return PyFunction_AddWatcher(&v16_on_func_event); });
 }
 
 void WatcherGraph::enable(const EnableConfig& cfg) {
@@ -1045,7 +1041,6 @@ void WatcherGraph::enable(const EnableConfig& cfg) {
         const bool hints_off = impl_->config_.type_hints && !cfg.type_hints;
         impl_->config_ = cfg;
         impl_->user_enabled_ = true;
-        detail::update_fast_flags_locked(*impl_);
         if (hints_off) {
             for (auto [co, prof] : impl_->code_profiles_) {
                 (void)co;
@@ -1059,9 +1054,7 @@ void WatcherGraph::enable(const EnableConfig& cfg) {
                 }
             }
         }
-        if (was_global != impl_->slot_active_locked(false) || hints_off) {
-            detail::reconcile_all_locked(*impl_);
-        }
+        detail::finish_state_change_locked(*impl_, was_global, hints_off);
     }
     impl_->maybe_reclaim_retired_unlocked(false);
     detail::scan_loaded_modules_and_frames(*impl_);
@@ -1072,8 +1065,7 @@ void WatcherGraph::disable() noexcept {
         std::lock_guard<std::mutex> lk(impl_->mu_);
         const bool was_global = impl_->slot_active_locked(false);
         impl_->user_enabled_ = false;
-        detail::update_fast_flags_locked(*impl_);
-        if (was_global != impl_->slot_active_locked(false)) detail::reconcile_all_locked(*impl_);
+        detail::finish_state_change_locked(*impl_, was_global);
     }
     impl_->maybe_reclaim_retired_unlocked(true);
 }
@@ -1085,10 +1077,10 @@ bool WatcherGraph::is_enabled() const noexcept {
 void WatcherGraph::enter_disabled() noexcept {
     {
         std::lock_guard<std::mutex> lk(impl_->mu_);
+        const bool was_global = impl_->slot_active_locked(false);
         const bool was_zero = (impl_->disable_depth_ == 0u);
         ++impl_->disable_depth_;
-        detail::update_fast_flags_locked(*impl_);
-        if (was_zero) detail::reconcile_all_locked(*impl_);
+        detail::finish_state_change_locked(*impl_, was_global, was_zero);
     }
     impl_->maybe_reclaim_retired_unlocked(false);
 }
@@ -1097,9 +1089,9 @@ void WatcherGraph::exit_disabled() noexcept {
     {
         std::lock_guard<std::mutex> lk(impl_->mu_);
         if (impl_->disable_depth_ == 0u) return;
+        const bool was_global = impl_->slot_active_locked(false);
         --impl_->disable_depth_;
-        detail::update_fast_flags_locked(*impl_);
-        if (impl_->disable_depth_ == 0u) detail::reconcile_all_locked(*impl_);
+        detail::finish_state_change_locked(*impl_, was_global, impl_->disable_depth_ == 0u);
     }
     impl_->maybe_reclaim_retired_unlocked(false);
 }
@@ -1186,43 +1178,36 @@ uint64_t WatcherGraph::type_watcher_epoch() const noexcept {
 
 bool WatcherGraph::watch_before_read_dict(PyObject* d) noexcept {
     if (!d || !PyDict_CheckExact(d)) return false;
-    detail::PendingCompileWatch* tx = detail::tls_pending_compile_watch();
-    if (!tx) {
-        // Dry-run compilation: do not mutate live watcher subscriptions.
-        return true;
+    if (auto* tx = detail::tls_pending_compile_watch()) {
+        if (impl_->dict_wid_ < 0) return false;
+        {
+            std::lock_guard<std::mutex> lk(impl_->mu_);
+            tx->watched_dicts.insert(d);
+        }
+        return detail::ensure_dict_watched(*impl_, d);
     }
-    if (impl_->dict_wid_ < 0) return false;
-    {
-        std::lock_guard<std::mutex> lk(impl_->mu_);
-        tx->watched_dicts.insert(d);
-    }
-    return detail::ensure_dict_watched(*impl_, d);
+    return true;
 }
 
 bool WatcherGraph::watch_before_read_type(PyTypeObject* tp) noexcept {
     if (!tp) return false;
     if (!(tp->tp_flags & Py_TPFLAGS_HEAPTYPE)) return true;
-    detail::PendingCompileWatch* tx = detail::tls_pending_compile_watch();
-    if (!tx) {
-        if (tp->tp_version_tag == 0u) {
-            (void)PyUnstable_Type_AssignVersionTag(tp);
+    if (auto* tx = detail::tls_pending_compile_watch()) {
+        if (impl_->type_wid_ < 0) return false;
+        {
+            std::lock_guard<std::mutex> lk(impl_->mu_);
+            tx->watched_types.insert(tp);
         }
-        return true;
+        return detail::ensure_type_watched(*impl_, tp);
     }
-    if (impl_->type_wid_ < 0) return false;
-    {
-        std::lock_guard<std::mutex> lk(impl_->mu_);
-        tx->watched_types.insert(tp);
-    }
-    return detail::ensure_type_watched(*impl_, tp);
+    if (tp->tp_version_tag == 0u) (void)PyUnstable_Type_AssignVersionTag(tp);
+    return true;
 }
 
 bool WatcherGraph::watch_before_read_func(PyFunctionObject* fn) noexcept {
     if (!fn) return false;
-    detail::PendingCompileWatch* tx = detail::tls_pending_compile_watch();
-    if (!tx) return true;
-    if (impl_->func_wid_ < 0) return false;
-    {
+    if (auto* tx = detail::tls_pending_compile_watch()) {
+        if (impl_->func_wid_ < 0) return false;
         std::lock_guard<std::mutex> lk(impl_->mu_);
         tx->watched_funcs.insert(fn);
     }

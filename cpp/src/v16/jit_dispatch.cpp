@@ -14,10 +14,11 @@
 #include <utility>
 #include <vector>
 
+#include "analysis.hpp"
+#include "entry_stub_table.hpp"
 #include "substrate/diag_ledger.hpp"
 #include "v16/abi_layout.hpp"
 #include "v16/direct_dispatch.hpp"
-#include "entry_stub_table.hpp"
 #include "v16/flat_ssa.hpp"
 #include "v16/runtime_stats.hpp"
 
@@ -32,6 +33,13 @@ thread_local uint32_t g_tls_compile_depth = 0;
 thread_local detail::PendingCompileWatch* g_tls_compile_watch = nullptr;
 
 constexpr size_t MAX_COMPILED_LOG_ENTRIES = 4096u;
+
+struct PreservePyErr {
+    PyObject* saved = PyErr_GetRaisedException();
+    PreservePyErr() noexcept = default;
+    ~PreservePyErr() noexcept { PyErr_SetRaisedException(saved); }
+    PreservePyErr(const PreservePyErr&) = delete;
+};
 
 struct PendingCompileWatchGuard {
     detail::WatcherGraphImpl* impl = nullptr;
@@ -140,6 +148,110 @@ inline bool param_matches_hint(const PyObject* raw_arg, const v16::ParamHint& ph
     return true;
 }
 
+inline bool code_has_unhinted_ic_ops(
+    PyFunctionObject* fn, PyCodeObject* co, uint64_t trusted_mask) noexcept {
+    if (!fn || !co) return false;
+    enum Tag : uint8_t { Unk = 0, ExactCls, Seq1D, StaticMod, HeapCtor };
+    Tag loc[64]{}, stk[64]{};
+    int sp = 0;
+    const ParamHints hints = extract_param_hints(fn, co, trusted_mask);
+    for (size_t i = 0; i < hints.size() && i < 64u; ++i) {
+        const HintKind hk = hints[i].kind;
+        if (hk == HintKind::ListF64 || hk == HintKind::ListI64 ||
+            hk == HintKind::Buffer1DF64 || hk == HintKind::BytesBuf) loc[i] = Seq1D;
+        else if (hk == HintKind::ExactClass) loc[i] = ExactCls;
+    }
+    auto push = [&](Tag t) noexcept { if (sp < 64) stk[sp++] = t; };
+    auto pop = [&]() noexcept -> Tag { return sp > 0 ? stk[--sp] : Unk; };
+    auto get_loc = [&](int i) noexcept -> Tag { return (i >= 0 && i < 64) ? loc[i] : Unk; };
+    auto set_loc = [&](int i, Tag t) noexcept {
+        if (i >= 0 && i < 64 && (i >= co->co_argcount || t == Unk)) loc[i] = t;
+    };
+    auto classify_global = [&](int idx) noexcept -> Tag {
+        if (!co->co_names || !PyTuple_Check(co->co_names) || idx < 0 ||
+            idx >= PyTuple_GET_SIZE(co->co_names)) return Unk;
+        PyObject *gv = nullptr, *d = fn->func_globals;
+        if (d && PyDict_CheckExact(d) &&
+            PyDict_GetItemRef(d, PyTuple_GET_ITEM(co->co_names, idx), &gv) < 0) PyErr_Clear();
+        if (!gv) return Unk;
+        const Tag t = (PyType_Check(gv) &&
+                       (reinterpret_cast<PyTypeObject*>(gv)->tp_flags & Py_TPFLAGS_HEAPTYPE))
+                          ? HeapCtor
+                          : (PyModule_Check(gv) ? StaticMod
+                                                : (PyBytes_CheckExact(gv) ? Seq1D : Unk));
+        Py_DECREF(gv);
+        return t;
+    };
+    bool has_unhinted = false;
+    rt::for_each_bytecode<false>(co, [&](const rt::DecodedBc& ins) {
+        const uint8_t op = ins.base_op;
+        const int a = ins.arg;
+        if (op == END_FOR) return true;
+        if (op == LOAD_FAST || op == LOAD_FAST_BORROW || op == LOAD_FAST_CHECK ||
+            op == LOAD_FAST_AND_CLEAR) { push(get_loc(a)); return true; }
+        if (op == LOAD_FAST_LOAD_FAST || op == LOAD_FAST_BORROW_LOAD_FAST_BORROW) {
+            push(get_loc(a >> 4)); push(get_loc(a & 15)); return true;
+        }
+        if (op == STORE_FAST) { set_loc(a, pop()); return true; }
+        if (op == STORE_FAST_LOAD_FAST) {
+            set_loc(a >> 4, pop()); push(get_loc(a & 15)); return true;
+        }
+        if (op == STORE_FAST_STORE_FAST) {
+            const Tag t1 = pop(), t0 = pop();
+            set_loc(a >> 4, t1); set_loc(a & 15, t0); return true;
+        }
+        if (op == COPY) { push((a >= 1 && a <= sp) ? stk[sp - a] : Unk); return true; }
+        if (op == SWAP) { if (a >= 2 && a <= sp) std::swap(stk[sp - 1], stk[sp - a]); return true; }
+        if (op == LOAD_GLOBAL) { push(classify_global(a >> 1)); if (a & 1) push(Unk); return true; }
+        if (op == LOAD_ATTR) {
+            const Tag base = pop();
+            if (base != ExactCls && base != StaticMod && base != Seq1D) {
+                return !(has_unhinted = true);
+            }
+            push(Unk); if (a & 1) push(Unk); return true;
+        }
+        if (op == STORE_ATTR) {
+            const Tag base = pop(); pop();
+            return (base == ExactCls) || !(has_unhinted = true);
+        }
+        if (op == BINARY_OP) {
+            const Tag rhs = pop(), lhs = pop();
+            if (a == 26 && lhs != Seq1D) return !(has_unhinted = true);
+            push(((a == 5 || a == 18) && (lhs == Seq1D || rhs == Seq1D)) ? Seq1D : Unk);
+            return true;
+        }
+        if (op == STORE_SUBSCR) {
+            pop(); const Tag cont = pop(); pop();
+            return (cont == Seq1D) || !(has_unhinted = true);
+        }
+        if (op == BINARY_SLICE) { pop(); pop(); push(pop() == Seq1D ? Seq1D : Unk); return true; }
+        if (op == BUILD_LIST) {
+            bool nested = false;
+            for (int k = 0; k < a; ++k) nested = (pop() == Seq1D) || nested;
+            push(nested ? Unk : Seq1D); return true;
+        }
+        if (op == LIST_APPEND) {
+            if (pop() == Seq1D && a >= 1 && a <= sp) stk[sp - a] = Unk;
+            return true;
+        }
+        if (op == CALL) {
+            const int pop_n = a + 2;
+            const Tag callee = (sp >= pop_n) ? stk[sp - pop_n] : Unk;
+            sp = std::max(0, sp - pop_n);
+            push(callee == HeapCtor ? ExactCls : Unk);
+            return true;
+        }
+        const int eff = PyCompile_OpcodeStackEffectWithJump(op, a, 0);
+        if (eff == PY_INVALID_STACK_EFFECT) sp = 0;
+        else if (eff < 0) sp = std::max(0, sp + eff);
+        else if (eff > 0) for (int k = 0; k < eff; ++k) push(Unk);
+        else if (sp > 0 && op != NOP && op != RESUME && op != JUMP_FORWARD &&
+                 op != JUMP_BACKWARD && op != JUMP_BACKWARD_NO_INTERRUPT) stk[sp - 1] = Unk;
+        return true;
+    });
+    return has_unhinted;
+}
+
 } // namespace
 
 namespace detail {
@@ -190,16 +302,11 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
         PyObject* obj = nullptr;
         explicit PyRefGuard(PyObject* o) noexcept : obj(o ? Py_NewRef(o) : nullptr) {}
         ~PyRefGuard() noexcept {
-            if (obj) {
-                PyObject* saved_exc = PyErr_GetRaisedException();
-                Py_DECREF(obj);
-                PyErr_SetRaisedException(saved_exc);
-            }
+            if (obj) { PreservePyErr eg; Py_DECREF(obj); }
         }
         PyRefGuard(const PyRefGuard&) = delete;
         PyRefGuard& operator=(const PyRefGuard&) = delete;
-    };
-    PyRefGuard co_pin(reinterpret_cast<PyObject*>(co));
+    } co_pin(reinterpret_cast<PyObject*>(co));
     CompileLease lease;
 
     bool allow_hints = true;
@@ -250,21 +357,24 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
         tx_guard.register_locked(*this);
     }
 
-    auto fail_compile = [&]() noexcept {
-        std::lock_guard<std::mutex> lk(mu_);
-        tx_guard.unregister_locked();
-        if (auto it = code_profiles_.find(co); it != code_profiles_.end() && it->second) {
-            it->second->slots[slot_idx].attempted = true;
-            apply_profile_funcs_locked(*it->second);
+    auto fail_compile = [&](bool reclaim) noexcept -> std::shared_ptr<CompiledPyUnit> {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            tx_guard.unregister_locked();
+            if (auto it = code_profiles_.find(co); it != code_profiles_.end() && it->second) {
+                it->second->slots[slot_idx].attempted = true;
+                apply_profile_funcs_locked(*it->second);
+            }
         }
+        lease.release();
+        if (reclaim) maybe_reclaim_retired_unlocked(false);
+        return nullptr;
     };
     auto& wg = WatcherGraph::instance();
     if (dict_wid_ < 0 || !globals || !wg.watch_before_read_dict(globals) ||
         (builtins && builtins != globals && PyDict_Check(builtins) &&
          !wg.watch_before_read_dict(builtins))) {
-        fail_compile();
-        lease.release();
-        return nullptr;
+        return fail_compile(false);
     }
 
     const uint64_t ep = type_epoch_.load(std::memory_order_acquire);
@@ -275,13 +385,7 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
             fn, co, const_cast<PyObject* const*>(eff_args), eff_nargs, ep,
             v16::substrate::host_arch(), true, allow_hints, !explicit_jit, &pview);
     }
-
-    if (!unit || !unit->exec_handle.valid() || !unit->self_native_fn) {
-        fail_compile();
-        lease.release();
-        maybe_reclaim_retired_unlocked(false);
-        return nullptr;
-    }
+    if (!unit || !unit->exec_handle.valid() || !unit->self_native_fn) return fail_compile(true);
 
     unit->compile_watcher_epoch = type_epoch_.load(std::memory_order_acquire);
     unit->is_explicit_jit = explicit_jit;
@@ -289,41 +393,26 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
 
     // Fail-closed: verify every speculative dict / type dependency is watched!
     bool watchers_ok = true;
+    auto watch_dict_ok = [&](PyObject* d) noexcept {
+        return !d || !PyDict_CheckExact(d) || wg.watch_before_read_dict(d);
+    };
     for (PyObject* wd : unit->watched_dicts) {
-        if (wd && PyDict_CheckExact(wd) && !wg.watch_before_read_dict(wd)) {
-            watchers_ok = false;
-            break;
-        }
+        if (!(watchers_ok = watch_dict_ok(wd))) break;
     }
-    if (watchers_ok) {
-        for (const auto& wdk : unit->watched_dict_keys) {
-            if (wdk.dict && PyDict_CheckExact(wdk.dict) && !wg.watch_before_read_dict(wdk.dict)) {
-                watchers_ok = false;
-                break;
-            }
-        }
+    for (const auto& wdk : unit->watched_dict_keys) {
+        if (!watchers_ok || !(watchers_ok = watch_dict_ok(wdk.dict))) break;
     }
-    if (watchers_ok && !unit->watched_funcs.empty()) {
-        for (PyFunctionObject* wf : unit->watched_funcs) {
-            if (wf && !wg.watch_before_read_func(wf)) {
-                watchers_ok = false;
-                break;
-            }
-        }
+    for (PyFunctionObject* wf : unit->watched_funcs) {
+        if (!watchers_ok || (wf && !(watchers_ok = wg.watch_before_read_func(wf)))) break;
     }
     std::vector<PyTypeObject*> unit_types;
-    if (watchers_ok) {
-        for (PyObject* ref : unit->owned_py_refs) {
-            if (ref && PyType_Check(ref)) {
-                auto* tp = reinterpret_cast<PyTypeObject*>(ref);
-                if (tp->tp_flags & Py_TPFLAGS_HEAPTYPE) {
-                    if (!wg.watch_before_read_type(tp)) {
-                        watchers_ok = false;
-                        break;
-                    }
-                    unit_types.push_back(tp);
-                }
-            }
+    for (PyObject* ref : unit->owned_py_refs) {
+        if (!watchers_ok) break;
+        if (ref && PyType_Check(ref) &&
+            (reinterpret_cast<PyTypeObject*>(ref)->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
+            auto* tp = reinterpret_cast<PyTypeObject*>(ref);
+            if (!(watchers_ok = wg.watch_before_read_type(tp))) break;
+            unit_types.push_back(tp);
         }
     }
 
@@ -333,16 +422,9 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
         interned_keys.reserve(unit->watched_dict_keys.size());
         for (const auto& wdk : unit->watched_dict_keys) {
             if (!wdk.dict || !PyDict_CheckExact(wdk.dict)) continue;
-            if (!wdk.interned_key) {
-                interned_keys.push_back({wdk.dict, nullptr, nullptr});
-                continue;
-            }
-            PyObject* ik = intern_key_owned(wdk.interned_key);
-            if (!ik) {
-                watchers_ok = false;
-                break;
-            }
-            interned_keys.push_back({wdk.dict, ik, wdk.expected_val});
+            PyObject* ik = wdk.interned_key ? intern_key_owned(wdk.interned_key) : nullptr;
+            if (wdk.interned_key && !ik) { watchers_ok = false; break; }
+            interned_keys.push_back({wdk.dict, ik, wdk.interned_key ? wdk.expected_val : nullptr});
         }
     }
 
@@ -487,10 +569,9 @@ std::shared_ptr<CompiledPyUnit> WatcherGraphImpl::compile_and_bind(
     lease.release();
 
     {
-        PyObject* saved_exc = PyErr_GetRaisedException();
+        PreservePyErr eg;
         for (auto& ik : interned_keys) Py_XDECREF(ik.interned_key);
         if (!unit_stored) unit.reset();
-        PyErr_SetRaisedException(saved_exc);
     }
 
     if (installed && trace_enabled) {
@@ -525,6 +606,7 @@ PyObject* WatcherGraphImpl::handle_warmup(
     bool explicit_jit = false;
     bool distrust_hints = false;
     bool attempted = false;
+    uint64_t trusted_mask = 0ULL;
     uint64_t eff_warmup = 8u;
     uint64_t call_no = 0u;
     const bool in_compile = (g_tls_compile_depth > 0u);
@@ -558,7 +640,8 @@ PyObject* WatcherGraphImpl::handle_warmup(
                 is_stdlib = p.is_stdlib;
                 const bool policy_hints =
                     (b.type_hints_override >= 0) ? (b.type_hints_override != 0) : config_.type_hints;
-                distrust_hints = (p.trusted_hint_mask == 0ULL) || !policy_hints;
+                trusted_mask = policy_hints ? p.trusted_hint_mask : 0ULL;
+                distrust_hints = (trusted_mask == 0ULL);
                 attempted = s.attempted;
                 eff_warmup = effective_warmup(*this, b);
                 if (!in_compile) {
@@ -573,13 +656,14 @@ PyObject* WatcherGraphImpl::handle_warmup(
     if (ready_stub) return ready_stub(callable, args, nargsf, kwnames);
     if (!eff_a) return orig_vc(callable, args, nargsf, kwnames);
 
-    const bool cold_start_loop =
-        has_loop && call_no <= 1u && !distrust_hints && !is_stdlib && function_has_annotations(fn);
-    const uint64_t thr = cold_start_loop
-                             ? 0ULL
-                             : ((is_stdlib && eff_warmup >= 8u && !explicit_jit)
-                                    ? 64ULL
-                                    : (has_loop ? 1ULL : (eff_warmup > 0u ? eff_warmup : 1ULL)));
+    const bool cold_start_loop = has_loop && call_no <= 1u && !distrust_hints && !is_stdlib &&
+                                 function_has_annotations(fn) &&
+                                 !code_has_unhinted_ic_ops(fn, co, trusted_mask);
+    const uint64_t thr =
+        cold_start_loop ? 0ULL
+                        : ((is_stdlib && !explicit_jit)
+                               ? 64ULL
+                               : (has_loop ? 1ULL : (eff_warmup > 0u ? eff_warmup : 1ULL)));
     if (call_no <= thr) return orig_vc(callable, args, nargsf, kwnames);
 
     if (!attempted) {
@@ -851,21 +935,16 @@ void WatcherGraph::end_verify_function(PyFunctionObject* fn, const VerifyToken& 
                 }
                 if (prof) prof->live_funcs.erase(fn);
                 impl_->funcs_.erase(it);
-                if (sid != ENTRY_STUB_INVALID) {
-                    impl_->queue_stub_slot_retire_locked(sid);
-                }
+                if (sid != ENTRY_STUB_INVALID) impl_->queue_stub_slot_retire_locked(sid);
             } else {
                 b.explicit_jit = token.was_explicit ? 1u : 0u;
                 b.warmup_override = (token.prev_warmup >= 0)
-                                        ? static_cast<int32_t>(std::min<int64_t>(
-                                              token.prev_warmup, static_cast<int64_t>(INT32_MAX)))
-                                        : -1;
+                    ? static_cast<int32_t>(std::min<int64_t>(token.prev_warmup, INT32_MAX)) : -1;
                 b.type_hints_override = token.prev_type_hints;
             }
             if (prof && !token.was_explicit) {
                 bool any_explicit = false;
                 prof->live_funcs.for_each([&](PyFunctionObject* lf) {
-                    if (any_explicit) return;
                     if (auto fit = impl_->funcs_.find(lf);
                         fit != impl_->funcs_.end() && fit->second.explicit_jit != 0u) {
                         any_explicit = true;
@@ -873,17 +952,12 @@ void WatcherGraph::end_verify_function(PyFunctionObject* fn, const VerifyToken& 
                 });
                 if (!any_explicit) {
                     impl_->retire_slot_locked(*prof, 1);
-                    prof->slots[1].attempted = false;
-                    prof->slots[1].invalidated = false;
+                    prof->slots[1].attempted = prof->slots[1].invalidated = false;
                     if (!prof->slots[0].unit) impl_->unsubscribe_profile_locked(*prof);
                 }
                 impl_->sync_profile_valid_flags_locked(*prof);
             }
-            if (token.existed) {
-                if (auto fit = impl_->funcs_.find(fn); fit != impl_->funcs_.end()) {
-                    impl_->apply_binding_vectorcall_locked(fn, fit->second);
-                }
-            }
+            if (token.existed) impl_->apply_binding_vectorcall_locked(fn, it->second);
         }
     }
     impl_->maybe_reclaim_retired_unlocked(false);

@@ -5,43 +5,7 @@
 // ============================================================================
 
 #define PY_SSIZE_T_CLEAN
-#include "v16/abi_layout.hpp"
-#include "cpython_core_island.hpp"
-#include "external_span.hpp"
-#include "ic_recipe.hpp"
-#include "swar_object.hpp"
-#include "v16/flat_ssa.hpp"
-
-#include <opcode_ids.h>
-#include <structmember.h>
-
-#include "substrate/simd_witness.hpp"
-
-#if defined(V16_HAS_DCT8)
-#include <dct8/lexical_arena.hpp>
-namespace dct8::detail {
-std::uint64_t lexical_enter() noexcept;
-void* lexical_alloc(std::size_t bytes, std::size_t align) noexcept;
-void lexical_leave(std::uint64_t mark) noexcept;
-} // namespace dct8::detail
-namespace v16::rt::detail {
-template <typename Arena = dct8::lexical_arena>
-inline uint64_t arena_enter() noexcept {
-    if constexpr (requires { Arena::enter(); }) return Arena::enter();
-    else return dct8::detail::lexical_enter();
-}
-template <typename Arena = dct8::lexical_arena>
-inline void* arena_alloc(size_t bytes) noexcept {
-    if constexpr (requires { Arena::alloc(bytes); }) return Arena::alloc(bytes);
-    else return dct8::detail::lexical_alloc(bytes, 64u);
-}
-template <typename Arena = dct8::lexical_arena>
-inline void arena_leave(uint64_t mark) noexcept {
-    if constexpr (requires { Arena::leave(mark); }) Arena::leave(mark);
-    else dct8::detail::lexical_leave(mark);
-}
-} // namespace v16::rt::detail
-#endif
+#include <Python.h>
 
 #include <algorithm>
 #include <array>
@@ -56,6 +20,22 @@ inline void arena_leave(uint64_t mark) noexcept {
 #include <string>
 #include <string_view>
 #include <vector>
+
+#if defined(V16_HAS_DCT8)
+#include <dct8/lexical_arena.hpp>
+#endif
+
+#include "cpython_core_island.hpp"
+#include "external_span.hpp"
+#include "ic_recipe.hpp"
+#include "substrate/simd_witness.hpp"
+#include "swar_object.hpp"
+#include "v16/abi_layout.hpp"
+#include "v16/flat_ssa.hpp"
+
+// Must follow `v16/flat_ssa.hpp` (`substrate/mach_ir.hpp`), as `<opcode_ids.h>` `#define`s `CALL`.
+#include <opcode_ids.h>
+#include <structmember.h>
 
 namespace v16::rt {
 
@@ -133,11 +113,18 @@ inline constexpr int64_t SMALL_INT_MIN = -5;
 inline constexpr int64_t SMALL_INT_MAX = 256;
 inline constexpr size_t SMALL_INT_COUNT = static_cast<size_t>(SMALL_INT_MAX - SMALL_INT_MIN + 1);
 
+template <typename T, typename Drop>
+inline T* publish_atomic_once(std::atomic<T*>& slot, T* val, Drop drop) noexcept {
+    if (!val) return slot.load(std::memory_order_acquire);
+    T* exp = nullptr;
+    if (slot.compare_exchange_strong(
+            exp, val, std::memory_order_release, std::memory_order_acquire)) return val;
+    drop(val);
+    return exp;
+}
+
 inline PyObject* get_common_const(int idx) noexcept {
-    struct CommonConstTable {
-        PyObject* tbl[32] = {};
-        int count = 0;
-    };
+    struct CommonConstTable { PyObject* tbl[32] = {}; int count = 0; };
     static std::atomic<const CommonConstTable*> s_cache{nullptr};
     const CommonConstTable* cache = s_cache.load(std::memory_order_acquire);
     if (!cache) {
@@ -146,8 +133,8 @@ inline PyObject* get_common_const(int idx) noexcept {
         if (PyObject* mod = PyImport_ImportModule("opcode")) {
             if (PyObject* lst = PyObject_GetAttrString(mod, "_common_constants")) {
                 if (PySequence_Check(lst)) {
-                    Py_ssize_t n = PySequence_Size(lst);
-                    for (Py_ssize_t i = 0; i < n && i < 32; ++i) {
+                    const Py_ssize_t n = std::min<Py_ssize_t>(PySequence_Size(lst), 32);
+                    for (Py_ssize_t i = 0; i < n; ++i) {
                         built->tbl[built->count++] = PySequence_GetItem(lst, i);
                     }
                 }
@@ -156,14 +143,11 @@ inline PyObject* get_common_const(int idx) noexcept {
             Py_DECREF(mod);
         }
         PyErr_Clear();
-        const CommonConstTable* exp = nullptr;
-        if (s_cache.compare_exchange_strong(exp, built, std::memory_order_release, std::memory_order_acquire)) {
-            cache = built;
-        } else {
-            for (int i = 0; i < built->count; ++i) Py_XDECREF(built->tbl[i]);
-            delete built;
-            cache = exp;
-        }
+        cache = publish_atomic_once(s_cache, static_cast<const CommonConstTable*>(built),
+            [](const CommonConstTable* p) noexcept {
+                for (int i = 0; i < p->count; ++i) Py_XDECREF(p->tbl[i]);
+                delete p;
+            });
     }
     return (cache && idx >= 0 && idx < cache->count) ? cache->tbl[idx] : nullptr;
 }
@@ -205,20 +189,13 @@ inline PicAttrLayout resolve_pic_attr_layout(PyTypeObject* tp, PyObject* name) n
 
 inline PyTypeObject* get_array_type() noexcept {
     static std::atomic<PyTypeObject*> s_cached{nullptr};
-    PyTypeObject* cached = s_cached.load(std::memory_order_acquire);
-    if (cached) return cached;
-    PyObject* m = PyImport_ImportModule("array");
-    if (m) {
+    if (PyTypeObject* cached = s_cached.load(std::memory_order_acquire)) return cached;
+    if (PyObject* m = PyImport_ImportModule("array")) {
         PyObject* c = PyObject_GetAttrString(m, "array");
         Py_DECREF(m);
         if (c && PyType_Check(c)) {
-            auto* tp = reinterpret_cast<PyTypeObject*>(c);
-            PyTypeObject* exp = nullptr;
-            if (s_cached.compare_exchange_strong(exp, tp, std::memory_order_release, std::memory_order_acquire)) {
-                return tp; // Ownership of `c` transfers to process-lifetime cache (never dangling)
-            }
-            Py_DECREF(c);
-            return exp;
+            return publish_atomic_once(s_cached, reinterpret_cast<PyTypeObject*>(c),
+                                       [](PyTypeObject* p) { Py_DECREF(p); });
         }
         Py_XDECREF(c);
     }
@@ -228,43 +205,22 @@ inline PyTypeObject* get_array_type() noexcept {
 
 inline const void* get_array_double_descr() noexcept {
     static std::atomic<const void*> s_cached{nullptr};
-    const void* cached = s_cached.load(std::memory_order_acquire);
-    if (cached) return cached;
+    if (const void* cached = s_cached.load(std::memory_order_acquire)) return cached;
     if (PyTypeObject* atp = get_array_type()) {
-        PyObject* init_list = PyList_New(1);
-        PyObject* one = init_list ? PyFloat_FromDouble(1.0) : nullptr;
-        if (init_list && one) {
-            PyList_SET_ITEM(init_list, 0, one);
-            PyObject* args = Py_BuildValue("(sO)", "d", init_list);
-            Py_DECREF(init_list);
-            if (args) {
-                PyObject* inst = PyObject_Call(reinterpret_cast<PyObject*>(atp), args, nullptr);
-                Py_DECREF(args);
-                if (inst) {
-                    Py_buffer view{};
-                    const void* descr = nullptr;
-                    if (PyObject_GetBuffer(inst, &view, PyBUF_SIMPLE) == 0) {
-                        const void* item_ptr = *reinterpret_cast<void* const*>(
-                            reinterpret_cast<const char*>(inst) + abi::PYARRAY_ITEM_OFF);
-                        if (item_ptr == view.buf) {
-                            descr = *reinterpret_cast<const void* const*>(
-                                reinterpret_cast<const char*>(inst) + abi::PYARRAY_DESCR_OFF);
-                        }
-                        PyBuffer_Release(&view);
-                    }
-                    Py_DECREF(inst);
-                    if (descr) {
-                        const void* exp = nullptr;
-                        if (s_cached.compare_exchange_strong(exp, descr, std::memory_order_release, std::memory_order_acquire)) {
-                            return descr;
-                        }
-                        return exp;
-                    }
+        PyObject* inst =
+            PyObject_CallFunction(reinterpret_cast<PyObject*>(atp), "s[d]", "d", 1.0);
+        if (inst) {
+            Py_buffer view{};
+            const void* descr = nullptr;
+            if (PyObject_GetBuffer(inst, &view, PyBUF_SIMPLE) == 0) {
+                const auto* b = reinterpret_cast<const char*>(inst);
+                if (*reinterpret_cast<void* const*>(b + abi::PYARRAY_ITEM_OFF) == view.buf) {
+                    descr = *reinterpret_cast<const void* const*>(b + abi::PYARRAY_DESCR_OFF);
                 }
+                PyBuffer_Release(&view);
             }
-        } else {
-            Py_XDECREF(init_list);
-            Py_XDECREF(one);
+            Py_DECREF(inst);
+            if (descr) return publish_atomic_once(s_cached, descr, [](const void*) {});
         }
         PyErr_Clear();
     }
@@ -286,18 +242,10 @@ inline PyObject* get_annotations_forwardref(PyObject* obj) noexcept {
             PyObject* fmt = PyLong_FromLong(3); // Format.FORWARDREF
             PyObject* kwn = Py_BuildValue("(s)", "format");
             Py_DECREF(mod);
-            auto publish = [](std::atomic<PyObject*>& slot, PyObject* val) noexcept -> PyObject* {
-                if (!val) return slot.load(std::memory_order_acquire);
-                PyObject* exp = nullptr;
-                if (slot.compare_exchange_strong(exp, val, std::memory_order_release, std::memory_order_acquire)) {
-                    return val;
-                }
-                Py_DECREF(val);
-                return exp;
-            };
-            get_ann_fn = publish(s_get_ann_fn, fn);
-            fmt_fwd = publish(s_fmt_fwd, fmt);
-            kwn_format = publish(s_kwn_format, kwn);
+            auto drop_py = [](PyObject* p) noexcept { Py_DECREF(p); };
+            get_ann_fn = publish_atomic_once(s_get_ann_fn, fn, drop_py);
+            fmt_fwd = publish_atomic_once(s_fmt_fwd, fmt, drop_py);
+            kwn_format = publish_atomic_once(s_kwn_format, kwn, drop_py);
         }
         PyErr_Clear();
     }
@@ -398,34 +346,39 @@ inline bool verify_cpython_ic_contract(std::string& out_detail) noexcept {
         PyObject* exp_ib = PyObject_GetAttrString(pi, "b");
         PyObject* exp_sb = PyObject_GetAttrString(ps, "b");
         auto* co = reinterpret_cast<PyCodeObject*>(reinterpret_cast<PyFunctionObject*>(fn)->func_code);
-        Py_ssize_t clen = 0;
-        const v16::core::CoreCodeUnit* bc = v16::core::code_units(co, clen);
-        const uint8_t* deopt_tbl = v16::core::opcode_deopt_table();
-        const uint8_t* caches_tbl = v16::core::opcode_caches_table();
-        for (Py_ssize_t pc = 0; bc && pc < clen && ok;) {
-            const uint8_t rop = bc[pc].code;
-            const uint8_t b = deopt_tbl[rop];
-            if (rop == LOAD_ATTR_INSTANCE_VALUE) {
-                IcAttrHint h = rt::read_ic_attr(rop, &bc[pc + 1]);
-                const int32_t exp_off = int32_t(Py_TYPE(pi)->tp_basicsize + abi::PYDICTV_VALUES_OFF + 1 * sizeof(PyObject*));
-                PyObject* actual = h.valid ? *reinterpret_cast<PyObject* const*>(reinterpret_cast<const char*>(pi) + h.byte_offset) : nullptr;
-                if (!h.valid || h.is_slot || h.tp_ver != Py_TYPE(pi)->tp_version_tag || h.byte_offset != exp_off || actual != exp_ib) {
-                    ok = false; out_detail = "LOAD_ATTR_INSTANCE_VALUE_DRIFT";
-                } else saw_inline = true;
-            } else if (rop == LOAD_ATTR_SLOT) {
-                IcAttrHint h = rt::read_ic_attr(rop, &bc[pc + 1]);
-                PyObject* actual = h.valid ? *reinterpret_cast<PyObject* const*>(reinterpret_cast<const char*>(ps) + h.byte_offset) : nullptr;
-                if (!h.valid || !h.is_slot || h.tp_ver != Py_TYPE(ps)->tp_version_tag || h.byte_offset < abi::PYOBJECT_SIZE || actual != exp_sb) {
-                    ok = false; out_detail = "LOAD_ATTR_SLOT_DRIFT";
-                } else saw_slot = true;
-            } else if (rop == LOAD_ATTR_METHOD_WITH_VALUES) {
-                IcMethHint m = rt::read_ic_method(rop, &bc[pc + 1]);
+        auto attr_val = [](PyObject* o, const IcAttrHint& h) noexcept -> PyObject* {
+            return h.valid ? *reinterpret_cast<PyObject* const*>(
+                                 reinterpret_cast<const char*>(o) + h.byte_offset) : nullptr;
+        };
+        for_each_bytecode<false>(co, [&](const DecodedBc& ins) {
+            if (ins.raw_op == LOAD_ATTR_INSTANCE_VALUE) {
+                const IcAttrHint h = rt::read_ic_attr(ins.raw_op, ins.cache_ptr);
+                const int32_t exp_off = int32_t(
+                    Py_TYPE(pi)->tp_basicsize + abi::PYDICTV_VALUES_OFF + sizeof(PyObject*));
+                if (!h.valid || h.is_slot || h.tp_ver != Py_TYPE(pi)->tp_version_tag ||
+                    h.byte_offset != exp_off || attr_val(pi, h) != exp_ib) {
+                    out_detail = "LOAD_ATTR_INSTANCE_VALUE_DRIFT";
+                    return ok = false;
+                }
+                saw_inline = true;
+            } else if (ins.raw_op == LOAD_ATTR_SLOT) {
+                const IcAttrHint h = rt::read_ic_attr(ins.raw_op, ins.cache_ptr);
+                if (!h.valid || !h.is_slot || h.tp_ver != Py_TYPE(ps)->tp_version_tag ||
+                    h.byte_offset < abi::PYOBJECT_SIZE || attr_val(ps, h) != exp_sb) {
+                    out_detail = "LOAD_ATTR_SLOT_DRIFT";
+                    return ok = false;
+                }
+                saw_slot = true;
+            } else if (ins.raw_op == LOAD_ATTR_METHOD_WITH_VALUES) {
+                const IcMethHint m = rt::read_ic_method(ins.raw_op, ins.cache_ptr);
                 if (!m.valid || m.tp_ver != Py_TYPE(pi)->tp_version_tag || !m.fn) {
-                    ok = false; out_detail = "LOAD_ATTR_METHOD_DRIFT";
-                } else saw_meth = true;
+                    out_detail = "LOAD_ATTR_METHOD_DRIFT";
+                    return ok = false;
+                }
+                saw_meth = true;
             }
-            pc += 1 + caches_tbl[b];
-        }
+            return true;
+        });
         Py_XDECREF(exp_ib);
         Py_XDECREF(exp_sb);
     }
@@ -440,6 +393,27 @@ inline bool verify_cpython_ic_contract(std::string& out_detail) noexcept {
 }
 
 inline int64_t& tls_rec_depth() noexcept { thread_local int64_t d = 0; return d; }
+
+inline int64_t raise_str(PyObject* exc, const char* msg) noexcept {
+    PyErr_SetString(exc, msg);
+    return 0;
+}
+
+inline bool is_contig_f64_buf(const Py_buffer& v) noexcept {
+    return v.buf != nullptr && v.len >= 0 && v.itemsize == 8 && v.ndim == 1 &&
+           v.suboffsets == nullptr && (!v.strides || v.strides[0] == 8) && v.format &&
+           v.format[0] == 'd' && v.format[1] == '\0';
+}
+
+inline const v16::swar::SwarShapeDescriptor* resolve_swar_direct_slot(
+    PyTypeObject* tp, PyObject* attr_name, uint16_t& out_slot) noexcept {
+    if (!v16::swar::has_swar_setattro(tp)) return nullptr;
+    const auto* shape = v16::swar::lookup_shape(tp);
+    const int32_t slot = shape ? shape->find_slot(attr_name) : -1;
+    if (slot < 0 || !v16::swar::is_shape_unshadowed(tp, shape)) return nullptr;
+    out_slot = static_cast<uint16_t>(slot);
+    return shape;
+}
 
 inline int64_t replace_owned_slot(PyObject** slot, PyObject* nv) noexcept {
     if (!nv) return 0;
@@ -485,6 +459,12 @@ inline PicUnitRetireState& pic_retire_state() noexcept {
     return st;
 }
 
+inline void clear_meth_pic_native(v16::MethPicEntry& e) noexcept {
+    e.native_entry = nullptr;
+    e.unit_ptr = nullptr;
+    pic_retire_state().retire(e.unit_hold);
+}
+
 inline PyObject* call_pic_native(
     v16::MethPicEntry* e, PyObject* const* args, int64_t total_args, PyObject* kwnames) noexcept {
     PyFunctionObject* fn_cur = e->fn;
@@ -497,9 +477,7 @@ inline PyObject* call_pic_native(
     if (__builtin_expect(res != nullptr, 1)) return res;
     if (bcode == 0) return nullptr;
     PyErr_Clear();
-    e->native_entry = nullptr;
-    e->unit_ptr = nullptr;
-    rtls.retire(e->unit_hold);
+    clear_meth_pic_native(*e);
     e->expected_nargs = -2;
     return orig_vc ? orig_vc(reinterpret_cast<PyObject*>(fn_cur), args, size_t(total_args), kwnames)
                    : v16::call_orig_vectorcall(fn_cur, args, size_t(total_args), kwnames);
@@ -515,23 +493,19 @@ extern "C" {
 
 inline int64_t   v16_rt_rec_enter() noexcept { int64_t& d = v16::rt::tls_rec_depth(); if (d >= 900) return 0; ++d; return 1; }
 inline int64_t   v16_rt_rec_leave() noexcept { --v16::rt::tls_rec_depth(); return 0; }
-inline int64_t   v16_rt_raise_rec_error() noexcept {
-    PyErr_SetString(PyExc_RecursionError, "maximum recursion depth exceeded");
-    return 0;
+inline int64_t v16_rt_raise_rec_error() noexcept {
+    return v16::rt::raise_str(PyExc_RecursionError, "maximum recursion depth exceeded");
 }
 
-inline int64_t v16_rt_store_pyslot(PyObject** slot, PyObject* val) noexcept {
-    Py_XINCREF(val);
-    PyObject* old = *slot;
-    *slot = val;
-    Py_XDECREF(old);
-    return 0;
-}
 inline int64_t v16_rt_move_pyslot(PyObject** slot, PyObject* owned_val) noexcept {
     PyObject* old = *slot;
     *slot = owned_val;
     Py_XDECREF(old);
     return 0;
+}
+inline int64_t v16_rt_store_pyslot(PyObject** slot, PyObject* val) noexcept {
+    Py_XINCREF(val);
+    return v16_rt_move_pyslot(slot, val);
 }
 inline int64_t v16_rt_unpack_seq(PyObject* seq, PyObject** out, int64_t expected_n) noexcept {
     if (PyTuple_CheckExact(seq) || PyList_CheckExact(seq)) {
@@ -649,8 +623,7 @@ inline double v16_rt_pow_f64(double a, double b, int64_t* status_out) noexcept {
     return r;
 }
 inline int64_t v16_rt_raise_overflow() noexcept {
-    PyErr_SetString(PyExc_OverflowError, "(34, 'Result too large')");
-    return 0;
+    return v16::rt::raise_str(PyExc_OverflowError, "(34, 'Result too large')");
 }
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("fp-contract=off")))
@@ -679,15 +652,8 @@ inline double v16_rt_sum_ieee_f64(double acc, const double* src, int64_t n) noex
 #pragma clang fp contract(off)
 #endif
     int64_t i = 0;
-    for (; i + 4 <= n; i += 4) {
-        acc = acc + src[i];
-        acc = acc + src[i + 1];
-        acc = acc + src[i + 2];
-        acc = acc + src[i + 3];
-    }
-    for (; i < n; ++i) {
-        acc = acc + src[i];
-    }
+    for (; i + 4 <= n; i += 4) acc = (((acc + src[i]) + src[i + 1]) + src[i + 2]) + src[i + 3];
+    for (; i < n; ++i) acc = acc + src[i];
     return acc;
 }
 #if defined(__GNUC__) && !defined(__clang__)
@@ -699,19 +665,11 @@ inline double v16_rt_dot_ieee_f64(double acc, const double* a, const double* b, 
 #endif
     int64_t i = 0;
     for (; i + 4 <= n; i += 4) {
-        const double p0 = a[i] * b[i];
-        const double p1 = a[i + 1] * b[i + 1];
-        const double p2 = a[i + 2] * b[i + 2];
-        const double p3 = a[i + 3] * b[i + 3];
-        acc = acc + p0;
-        acc = acc + p1;
-        acc = acc + p2;
-        acc = acc + p3;
+        const double p0 = a[i] * b[i], p1 = a[i + 1] * b[i + 1];
+        const double p2 = a[i + 2] * b[i + 2], p3 = a[i + 3] * b[i + 3];
+        acc = (((acc + p0) + p1) + p2) + p3;
     }
-    for (; i < n; ++i) {
-        const double p = a[i] * b[i];
-        acc = acc + p;
-    }
+    for (; i < n; ++i) acc = acc + (a[i] * b[i]);
     return acc;
 }
 inline PyObject* v16_rt_exc_save() noexcept { return PyErr_GetRaisedException(); }
@@ -758,7 +716,6 @@ inline int64_t v16_rt_slot_store_f64_slow(PyObject* o, int64_t off, uint64_t bit
         PyFloat_FromDouble(std::bit_cast<double>(bits)));
 }
 
-inline int64_t   v16_rt_setattr(PyObject* o, PyObject* name, PyObject* v) noexcept { return PyObject_SetAttr(o, name, v) == 0 ? 1 : 0; }
 inline PyObject* v16_rt_subscr(PyObject* c, PyObject* k) noexcept {
     if (PyDict_CheckExact(c)) {
         PyObject* r = PyDict_GetItemWithError(c, k);
@@ -793,16 +750,10 @@ inline PyObject* v16_rt_binop(int64_t op, PyObject* a, PyObject* b) noexcept {
 }
 
 inline PyObject* v16_rt_binop_i64_ovf(int64_t op, int64_t a, int64_t b) noexcept {
-    PyObject* pa = PyLong_FromLongLong(a);
-    if (!pa) return nullptr;
-    PyObject* pb = PyLong_FromLongLong(b);
-    if (!pb) {
-        Py_DECREF(pa);
-        return nullptr;
-    }
-    PyObject* res = v16_rt_binop(op, pa, pb);
-    Py_DECREF(pa);
-    Py_DECREF(pb);
+    PyObject *pa = PyLong_FromLongLong(a), *pb = pa ? PyLong_FromLongLong(b) : nullptr;
+    PyObject* res = (pa && pb) ? v16_rt_binop(op, pa, pb) : nullptr;
+    Py_XDECREF(pa);
+    Py_XDECREF(pb);
     return res;
 }
 
@@ -816,20 +767,15 @@ inline int64_t v16_rt_richcmp(PyObject* a, PyObject* b, int64_t op) noexcept {
 inline PyObject* v16_rt_richcmp_obj(PyObject* a, PyObject* b, int64_t op) noexcept {
     return PyObject_RichCompare(a, b, int(op));
 }
-inline PyObject* v16_rt_f64_to_int(double x) noexcept {
-    return PyLong_FromDouble(x);
-}
+inline PyObject* v16_rt_f64_to_int(double x) noexcept { return PyLong_FromDouble(x); }
 inline int64_t v16_rt_raise_div0() noexcept {
-    PyErr_SetString(PyExc_ZeroDivisionError, "division by zero");
-    return 0;
+    return v16::rt::raise_str(PyExc_ZeroDivisionError, "division by zero");
 }
 inline int64_t v16_rt_raise_neg_shift() noexcept {
-    PyErr_SetString(PyExc_ValueError, "negative shift count");
-    return 0;
+    return v16::rt::raise_str(PyExc_ValueError, "negative shift count");
 }
 inline int64_t v16_rt_raise_math_domain() noexcept {
-    PyErr_SetString(PyExc_ValueError, "math domain error");
-    return 0;
+    return v16::rt::raise_str(PyExc_ValueError, "math domain error");
 }
 inline int64_t v16_rt_raise_unbound(PyObject* name) noexcept {
     PyErr_Format(PyExc_UnboundLocalError, "cannot access local variable '%U' where it is not associated with a value", name);
@@ -875,19 +821,21 @@ inline PyObject* v16_rt_build_map(PyObject* const* kv, int64_t npairs) noexcept 
     return d;
 }
 inline int64_t v16_rt_list_append(PyObject* l, PyObject* v) noexcept { return PyList_Append(l, v) == 0 ? 1 : 0; }
-inline PyObject* v16_rt_build_slice(PyObject* start, PyObject* stop, PyObject* step) noexcept { return PySlice_New(start, stop, step); }
+inline PyObject* v16_rt_build_slice(PyObject* start, PyObject* stop, PyObject* step) noexcept {
+    return PySlice_New(start == Py_None ? nullptr : start, stop == Py_None ? nullptr : stop,
+                       step == Py_None ? nullptr : step);
+}
 inline PyObject* v16_rt_binary_slice(PyObject* cont, PyObject* start, PyObject* stop) noexcept {
-    PyObject* sl = PySlice_New(start == Py_None ? nullptr : start, stop == Py_None ? nullptr : stop, nullptr);
-    if (!sl) return nullptr;
-    PyObject* res = PyObject_GetItem(cont, sl);
-    Py_DECREF(sl);
+    PyObject* sl = v16_rt_build_slice(start, stop, nullptr);
+    PyObject* res = sl ? PyObject_GetItem(cont, sl) : nullptr;
+    Py_XDECREF(sl);
     return res;
 }
-inline int64_t v16_rt_store_slice(PyObject* cont, PyObject* start, PyObject* stop, PyObject* val) noexcept {
-    PyObject* sl = PySlice_New(start == Py_None ? nullptr : start, stop == Py_None ? nullptr : stop, nullptr);
-    if (!sl) return 0;
-    int rc = PyObject_SetItem(cont, sl, val);
-    Py_DECREF(sl);
+inline int64_t v16_rt_store_slice(
+    PyObject* cont, PyObject* start, PyObject* stop, PyObject* val) noexcept {
+    PyObject* sl = v16_rt_build_slice(start, stop, nullptr);
+    const int rc = sl ? PyObject_SetItem(cont, sl, val) : -1;
+    Py_XDECREF(sl);
     return rc == 0 ? 1 : 0;
 }
 inline PyObject* v16_rt_build_set(PyObject* const* items, int64_t n) noexcept {
@@ -898,19 +846,17 @@ inline PyObject* v16_rt_build_set(PyObject* const* items, int64_t n) noexcept {
 inline int64_t v16_rt_set_add(PyObject* s, PyObject* v) noexcept { return PySet_Add(s, v) == 0 ? 1 : 0; }
 inline int64_t v16_rt_map_add(PyObject* d, PyObject* k, PyObject* v) noexcept { return PyDict_SetItem(d, k, v) == 0 ? 1 : 0; }
 inline PyObject* v16_rt_load_global(PyObject* globals, PyObject* builtins, PyObject* name) noexcept {
-    PyObject* v = PyDict_GetItemWithError(globals, name);
-    if (v) return Py_NewRef(v);
-    if (PyErr_Occurred()) return nullptr;
-    if (builtins && PyDict_Check(builtins)) {
-        v = PyDict_GetItemWithError(builtins, name);
-        if (v) return Py_NewRef(v);
-        if (PyErr_Occurred()) return nullptr;
+    for (PyObject* d : {globals, builtins}) {
+        if (d && PyDict_Check(d)) {
+            if (PyObject* v = PyDict_GetItemWithError(d, name)) return Py_NewRef(v);
+            if (PyErr_Occurred()) return nullptr;
+        }
     }
     PyErr_Format(PyExc_NameError, "name '%U' is not defined", name);
     return nullptr;
 }
 inline int64_t v16_rt_store_global(PyObject* globals, PyObject* name, PyObject* v) noexcept {
-    return PyDict_SetItem(globals, name, v) == 0 ? 1 : 0;
+    return v16_rt_map_add(globals, name, v);
 }
 inline PyObject* v16_rt_load_deref(PyObject* fn_obj, int64_t idx) noexcept {
     auto* fn = reinterpret_cast<PyFunctionObject*>(fn_obj);
@@ -924,6 +870,10 @@ inline PyObject* v16_rt_load_deref(PyObject* fn_obj, int64_t idx) noexcept {
 }
 
 inline PyObject* v16_rt_alloc_heap_obj(PyTypeObject* tp) noexcept {
+    if (__builtin_expect(
+            tp && !(tp->tp_flags & Py_TPFLAGS_IS_ABSTRACT) && tp->tp_alloc != nullptr, 1)) {
+        return tp->tp_alloc(tp, 0);
+    }
     PyObject* empty_tup = PyTuple_New(0);
     if (!empty_tup) return nullptr;
     PyObject* obj = PyBaseObject_Type.tp_new(tp, empty_tup, nullptr);
@@ -931,12 +881,12 @@ inline PyObject* v16_rt_alloc_heap_obj(PyTypeObject* tp) noexcept {
     return obj;
 }
 
-inline PyObject* v16_rt_new_heap_instance(PyTypeObject* tp, PyObject* const* names, PyObject* const* fields, int64_t k) noexcept {
+inline PyObject* v16_rt_new_heap_instance(
+    PyTypeObject* tp, PyObject* const* names = nullptr, PyObject* const* fields = nullptr,
+    int64_t k = 0) noexcept {
     PyObject* obj = v16_rt_alloc_heap_obj(tp);
-    if (!obj) return nullptr;
-    if (v16::core::init_inline_values(obj, tp, names, fields, k)) {
-        return obj;
-    }
+    if (!obj || k <= 0) return obj;
+    if (v16::core::init_inline_values(obj, tp, names, fields, k)) return obj;
     for (int64_t i = 0; i < k; ++i) {
         if (PyObject_SetAttr(obj, names[i], fields[i]) < 0) {
             Py_DECREF(obj);
@@ -1023,14 +973,10 @@ inline int64_t v16_rt_pic_setattr_f64(PyObject* obj, v16::AttrPicSite* site, uin
         }
     }
 #else
-    if (v16::swar::has_swar_setattro(tp)) {
-        if (const auto* shape = v16::swar::lookup_shape(tp)) {
-            const int32_t slot = shape->find_slot(site->attr_name);
-            if (slot >= 0 && v16::swar::is_shape_unshadowed(tp, shape)) {
-                const int rc = v16::swar::write_slot_f64(obj, shape, static_cast<uint16_t>(slot), d);
-                if (rc >= 0) return rc;
-            }
-        }
+    uint16_t slot = 0;
+    if (const auto* shape = v16::rt::resolve_swar_direct_slot(tp, site->attr_name, slot)) {
+        const int rc = v16::swar::write_slot_f64(obj, shape, slot, d);
+        if (rc >= 0) return rc;
     }
 #endif
     PyObject* nf = PyFloat_FromDouble(d);
@@ -1051,14 +997,10 @@ inline int64_t v16_rt_pic_setattr_i64(PyObject* obj, v16::AttrPicSite* site, int
         if (rc >= 0) return rc;
     }
 #else
-    if (v16::swar::has_swar_setattro(tp)) {
-        if (const auto* shape = v16::swar::lookup_shape(tp)) {
-            const int32_t slot = shape->find_slot(site->attr_name);
-            if (slot >= 0 && v16::swar::is_shape_unshadowed(tp, shape)) {
-                const int rc = v16::swar::write_slot_i64(obj, shape, static_cast<uint16_t>(slot), ival);
-                if (rc >= 0) return rc;
-            }
-        }
+    uint16_t slot = 0;
+    if (const auto* shape = v16::rt::resolve_swar_direct_slot(tp, site->attr_name, slot)) {
+        const int rc = v16::swar::write_slot_i64(obj, shape, slot, ival);
+        if (rc >= 0) return rc;
     }
 #endif
     PyObject* ni = v16::rt::fast_box_small_i64(ival);
@@ -1123,18 +1065,16 @@ inline PyObject* v16_rt_pic_vcmethod(
         PyTypeObject* const* tps = site->tps;
         for (int i = 0; i < static_cast<int>(v16::METH_PIC_WAY); ++i) {
             PyTypeObject* slot_tp = tps[i];
-            if (slot_tp == tp) {
+            if (slot_tp == tp || slot_tp == nullptr) {
                 auto& e = site->entries[i];
-                if (__builtin_expect(e.tp_ver != ver, 0)) {
-                    e.native_entry = nullptr;
-                    e.unit_ptr = nullptr;
-                    auto& rtls = v16::rt::pic_retire_state();
-                    rtls.retire(e.unit_hold);
+                if (__builtin_expect(slot_tp == nullptr || e.tp_ver != ver, 0)) {
+                    v16::rt::clear_meth_pic_native(e);
                     if (!v16::ic::populate_meth_pic_entry(*site, i, tp)) break;
                 }
                 if (__builtin_expect(
-                        e.fn != nullptr && v16_rt_meth_pic_unshadowed(e, self, tp, site->meth_name), 1)) {
-                    if (__builtin_expect(kwnames == nullptr, 1)) {
+                        e.fn != nullptr && v16_rt_meth_pic_unshadowed(e, self, tp, site->meth_name),
+                        1)) {
+                    if (__builtin_expect(slot_tp == tp && kwnames == nullptr, 1)) {
                         if (__builtin_expect(e.native_entry != nullptr, 1)) {
                             if (__builtin_expect(
                                     total_args == e.expected_nargs &&
@@ -1144,9 +1084,7 @@ inline PyObject* v16_rt_pic_vcmethod(
                                     e.fn->func_builtins == e.unit_ptr->compiled_builtins, 1)) {
                                 return v16::rt::call_pic_native(&e, args, total_args, kwnames);
                             }
-                            e.native_entry = nullptr;
-                            e.unit_ptr = nullptr;
-                            v16::rt::pic_retire_state().retire(e.unit_hold);
+                            v16::rt::clear_meth_pic_native(e);
                         } else if (e.expected_nargs != -2) {
                             int32_t st = 0;
                             v16::JitNativeEntryFn ne = nullptr;
@@ -1169,16 +1107,6 @@ inline PyObject* v16_rt_pic_vcmethod(
                     // a directly resolved `PyFunctionObject::vectorcall` so it cannot overwrite `args[-1]`.
                     return e.fn->vectorcall(
                         reinterpret_cast<PyObject*>(e.fn), args, size_t(total_args), kwnames);
-                }
-                break;
-            }
-            if (slot_tp == nullptr) {
-                if (v16::ic::populate_meth_pic_entry(*site, i, tp)) {
-                    auto& e = site->entries[i];
-                    if (e.fn != nullptr && v16_rt_meth_pic_unshadowed(e, self, tp, site->meth_name)) {
-                        return e.fn->vectorcall(
-                            reinterpret_cast<PyObject*>(e.fn), args, size_t(total_args), kwnames);
-                    }
                 }
                 break;
             }
@@ -1214,11 +1142,8 @@ inline PyObject* v16_rt_list_repeat_one(PyObject* item, int64_t n) noexcept {
 }
 
 inline PyObject* v16_rt_tuple2(PyObject* a, PyObject* b) noexcept {
-    PyObject* t = PyTuple_New(2);
-    if (!t) return nullptr;
-    PyTuple_SET_ITEM(t, 0, Py_NewRef(a));
-    PyTuple_SET_ITEM(t, 1, Py_NewRef(b));
-    return t;
+    PyObject* items[2] = {a, b};
+    return v16_rt_build_tuple(items, 2);
 }
 
 inline int64_t v16_rt_isinstance(PyObject* inst, PyObject* cls) noexcept {
@@ -1231,7 +1156,7 @@ inline int64_t v16_rt_isinstance(PyObject* inst, PyObject* cls) noexcept {
 
 inline uint64_t v16_rt_arena_enter() noexcept {
 #if defined(V16_HAS_DCT8)
-    return v16::rt::detail::arena_enter();
+    return dct8::detail::lexical_enter();
 #else
     return 0;
 #endif
@@ -1239,7 +1164,7 @@ inline uint64_t v16_rt_arena_enter() noexcept {
 
 inline void* v16_rt_arena_alloc(size_t bytes) noexcept {
 #if defined(V16_HAS_DCT8)
-    return v16::rt::detail::arena_alloc(bytes);
+    return dct8::detail::lexical_alloc(bytes, 64u);
 #else
     return std::malloc(bytes ? bytes : 16u);
 #endif
@@ -1247,7 +1172,7 @@ inline void* v16_rt_arena_alloc(size_t bytes) noexcept {
 
 inline void v16_rt_arena_leave(uint64_t mark) noexcept {
 #if defined(V16_HAS_DCT8)
-    v16::rt::detail::arena_leave(mark);
+    dct8::detail::lexical_leave(mark);
 #else
     (void)mark;
 #endif
@@ -1260,11 +1185,7 @@ inline int64_t v16_rt_seq_len_f64(PyObject* obj) noexcept {
     if (PyObject_CheckBuffer(obj)) {
         Py_buffer v{};
         if (PyObject_GetBuffer(obj, &v, PyBUF_FORMAT | PyBUF_STRIDES) == 0) {
-            const bool ok = v.buf != nullptr && v.len >= 0 && v.itemsize == 8 && v.ndim == 1 &&
-                            v.suboffsets == nullptr &&
-                            (!v.strides || v.strides[0] == 8) &&
-                            v.format && v.format[0] == 'd' && v.format[1] == '\0';
-            const int64_t n = ok ? int64_t(v.len / 8) : -1;
+            const int64_t n = v16::rt::is_contig_f64_buf(v) ? int64_t(v.len / 8) : -1;
             PyBuffer_Release(&v);
             return n;
         }
@@ -1302,15 +1223,14 @@ inline const double* v16_rt_fetch_tile_f64(PyObject* obj, int64_t offset, int64_
     if (PyObject_GetBuffer(obj, &v, PyBUF_FORMAT | PyBUF_STRIDES) == 0) {
         size_t end_elems = 0;
         size_t end_bytes = 0;
-        const bool ok = v.buf != nullptr && v.len >= 0 && v.itemsize == 8 && v.ndim == 1 &&
-                        v.suboffsets == nullptr &&
-                        (!v.strides || v.strides[0] == 8) &&
-                        v.format && v.format[0] == 'd' && v.format[1] == '\0' &&
-                        !__builtin_add_overflow(static_cast<size_t>(offset), static_cast<size_t>(count), &end_elems) &&
-                        !__builtin_mul_overflow(end_elems, sizeof(double), &end_bytes) &&
-                        end_bytes <= static_cast<size_t>(v.len);
+        const bool ok =
+            v16::rt::is_contig_f64_buf(v) &&
+            !__builtin_add_overflow(size_t(offset), size_t(count), &end_elems) &&
+            !__builtin_mul_overflow(end_elems, sizeof(double), &end_bytes) &&
+            end_bytes <= size_t(v.len);
         if (ok && count > 0) {
-            std::memcpy(dst, static_cast<const double*>(v.buf) + offset, static_cast<size_t>(count) * sizeof(double));
+            std::memcpy(
+                dst, static_cast<const double*>(v.buf) + offset, size_t(count) * sizeof(double));
         }
         PyBuffer_Release(&v);
         return ok ? dst : nullptr;
@@ -1346,12 +1266,8 @@ inline double v16_rt_py_to_f64(PyObject* o, int64_t* ok_out) noexcept {
 }
 
 inline PyObject* v16_rt_list_slice_full(PyObject* cont) noexcept {
-    if (PyList_CheckExact(cont)) return PyList_GetSlice(cont, 0, PY_SSIZE_T_MAX);
-    PyObject* sl = PySlice_New(Py_None, Py_None, Py_None);
-    if (!sl) return nullptr;
-    PyObject* r = PyObject_GetItem(cont, sl);
-    Py_DECREF(sl);
-    return r;
+    return PyList_CheckExact(cont) ? PyList_GetSlice(cont, 0, PY_SSIZE_T_MAX)
+                                   : v16_rt_binary_slice(cont, Py_None, Py_None);
 }
 
 inline PyObject* v16_rt_eval_slice_view(
@@ -1433,13 +1349,11 @@ inline int64_t v16_rt_list_assign_slice_view(
     if (!val_o) return 0;
     PyObject* da = (d_mask & 1) ? Py_NewRef(Py_None) : PyLong_FromLongLong(d_start);
     PyObject* db = (d_mask & 2) ? Py_NewRef(Py_None) : PyLong_FromLongLong(d_stop);
-    int rc = -1;
-    if (da && db) {
-        PyObject* sl = PySlice_New(da, db, Py_None);
-        if (sl) { rc = PyObject_SetItem(dst_o, sl, val_o); Py_DECREF(sl); }
-    }
-    Py_XDECREF(da); Py_XDECREF(db); Py_DECREF(val_o);
-    return rc == 0 ? 1 : 0;
+    const int64_t ok = (da && db) ? v16_rt_store_slice(dst_o, da, db, val_o) : 0;
+    Py_XDECREF(da);
+    Py_XDECREF(db);
+    Py_DECREF(val_o);
+    return ok;
 }
 
 inline int64_t v16_rt_slot_store_i64_fast(PyObject* obj, int64_t byte_off, int64_t val) noexcept {
