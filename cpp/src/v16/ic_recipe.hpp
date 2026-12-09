@@ -36,6 +36,7 @@
 #include <memory>
 #include <span>
 
+#include "cpython_core_island.hpp"
 #include "swar_object.hpp"
 #include "v16/flat_ssa.hpp"
 
@@ -44,43 +45,19 @@ namespace v16::ic {
 inline constexpr uint32_t IC_RECIPE_MAX_OPS = 8u;
 
 enum class IcOp : uint8_t {
-    Nop = 0,
-    GuardType,
-    GuardTypeVer,
-    GuardGenericGetAttr,
-    GuardNoManagedDict,
-    GuardInlineValid,
-    GuardInlineAbsent,
-    GuardInlineKeyEq,
-    GuardSwarShape,
-    LoadFixedSlot,
-    StoreFixedSlot,
-    LoadInlineSlot,
-    StoreInlineSlot,
-    LoadSwarSlot,
-    StoreSwarSlot,
-    LoadDescrMethod,
-    CallVectorcall,
+    Nop = 0, GuardType, GuardTypeVer, GuardGenericGetAttr, GuardNoManagedDict,
+    GuardInlineValid, GuardInlineAbsent, GuardInlineKeyEq, GuardSwarShape,
+    LoadFixedSlot, StoreFixedSlot, LoadInlineSlot, StoreInlineSlot,
+    LoadSwarSlot, StoreSwarSlot, LoadDescrMethod, CallVectorcall,
 };
 
-enum class IcKind : uint8_t {
-    Empty = 0,
-    GetAttr = 1,
-    SetAttr = 2,
-    CallMethod = 3,
-};
-
-enum class IcAttrStorage : uint8_t {
-    None = 0,
-    InlineValues = 1,
-    FixedSlot = 2,
-    SwarSlot = 3,
-};
+enum class IcKind : uint8_t { Empty = 0, GetAttr = 1, SetAttr = 2, CallMethod = 3 };
+enum class IcAttrStorage : uint8_t { None = 0, InlineValues = 1, FixedSlot = 2, SwarSlot = 3 };
 
 enum class IcMethodShadowMode : uint8_t {
     SlowCheck = 0,      // Fallback to `instance_has_no_shadowing_attr`
     NoInstanceDict = 1, // 3-way LOAD_METHOD #1: slotted class with no instance dict
-    InlineNegCache = 2, // 3-way LOAD_METHOD #2: GIL inline-values + negative dk_version/nentries cache
+    InlineNegCache = 2, // 3-way LOAD_METHOD #2: GIL inline-values + negative dk_version/nentries
     SwarNegCache = 3,   // 3-way LOAD_METHOD #3: 48 B SWAR active gate + empty/absent slot check
 };
 
@@ -97,23 +74,19 @@ struct IcRecipe {
     IcKind kind = IcKind::Empty;
     IcAttrStorage storage = IcAttrStorage::None;
     IcMethodShadowMode shadow_mode = IcMethodShadowMode::SlowCheck;
-    uint8_t op_count = 0;
-    uint8_t can_store = 0;
+    uint8_t op_count = 0, can_store = 0;
 
     PyTypeObject* guarded_tp = nullptr;
     uint32_t guarded_ver = 0;
-    int32_t byte_off = 0;
-    int32_t valid_off = 0;
+    int32_t byte_off = 0, valid_off = 0;
     uint16_t slot_idx = 0;
 
     // 3-way LOAD_METHOD negative-cache metadata derived from the exact same recipe build:
     const void* shadow_dk_ptr = nullptr;
     int64_t shadow_nentries = -1;
     uint32_t shadow_dk_ver = 0;
-    int32_t shadow_match_idx = -1;
-    int32_t shadow_val_off = 0;
-    int32_t shadow_nentries_off = 0;
-    int32_t shadow_dk_ver_off = 0;
+    int32_t shadow_match_idx = -1, shadow_val_off = 0;
+    int32_t shadow_nentries_off = 0, shadow_dk_ver_off = 0;
     const swar::SwarShapeDescriptor* swar_shape = nullptr;
     std::shared_ptr<const swar::SwarShapeDescriptor> swar_shape_hold;
     PyFunctionObject* method_fn = nullptr;
@@ -138,26 +111,25 @@ struct IcRecipe {
 [[nodiscard]] const char* ic_op_name(IcOp op) noexcept;
 
 /** Build canonical linear `IcRecipe` for `LOAD_ATTR` on `(tp, attr_name)`. */
-[[nodiscard]] IcRecipe build_getattr_recipe(PyTypeObject* tp, PyObject* attr_name) noexcept;
+[[nodiscard]] IcRecipe build_getattr_recipe(PyTypeObject* tp, PyObject* attr_name,
+                                            const core::CoreIcAttrHint* hint = nullptr) noexcept;
 
 /** Build canonical linear `IcRecipe` for `STORE_ATTR` on `(tp, attr_name)`. */
-[[nodiscard]] IcRecipe build_setattr_recipe(PyTypeObject* tp, PyObject* attr_name) noexcept;
+[[nodiscard]] IcRecipe build_setattr_recipe(PyTypeObject* tp, PyObject* attr_name,
+                                            const core::CoreIcAttrHint* hint = nullptr) noexcept;
 
 /** Build canonical linear 3-way `LOAD_METHOD` `IcRecipe` for `(tp, meth_name)`. */
-[[nodiscard]] IcRecipe build_method_recipe(
-    PyTypeObject* tp, PyObject* meth_name, PyFunctionObject* known_fn = nullptr) noexcept;
+[[nodiscard]] IcRecipe build_method_recipe(PyTypeObject* tp, PyObject* meth_name,
+                                           PyFunctionObject* known_fn = nullptr,
+                                           uint32_t hint_ver = 0u) noexcept;
 
-/**
- * Populate an `AttrPicEntry` (and Slot-0 `fast_i16_*` cache if `entry_idx == 0`) from a
- * freshly built `IcRecipe` (SINGLE source of truth for runtime PICs and `MidSsa`!).
- */
-[[nodiscard]] bool populate_attr_pic_entry(
-    AttrPicSite& site, int entry_idx, PyTypeObject* tp, bool for_store) noexcept;
+/** Populate an `AttrPicEntry` from a freshly built `IcRecipe` (single source of truth). */
+[[nodiscard]] bool populate_attr_pic_entry(AttrPicSite& site, int entry_idx, PyTypeObject* tp,
+                                           bool for_store) noexcept;
 
 /** Populate a `MethPicEntry` from `build_method_recipe`. */
-[[nodiscard]] bool populate_meth_pic_entry(
-    MethPicSite& site, int entry_idx, PyTypeObject* tp,
-    PyFunctionObject* known_fn = nullptr) noexcept;
+[[nodiscard]] bool populate_meth_pic_entry(MethPicSite& site, int entry_idx, PyTypeObject* tp,
+                                           PyFunctionObject* known_fn = nullptr) noexcept;
 
 /** Execute a `GetAttr` `IcRecipe` linearly; sets `out_hit=false` on guard miss (no exception). */
 [[nodiscard]] PyObject* exec_getattr_recipe(

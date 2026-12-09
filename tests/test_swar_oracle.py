@@ -1082,6 +1082,230 @@ class TestSwarAndIcRecipeOracle(unittest.TestCase):
         with self.assertRaises(TypeError):
             jitted([_BodyInline("bad", 1.0)], 0.0, "bad")
 
+    def test_w74_inline_swar_5gate_and_2way_poly_method(self) -> None:
+        class SwarState:
+            def __init__(self, x: int = 0, y: float = 0.0) -> None:
+                self.x = x
+                self.y = y
+
+        pre_stock = SwarState(5, 1.25)
+        pre_stock.flag = False
+        self.assertTrue(_v16._swar_register_type(SwarState, ("x", "y", "flag"), False))
+        self.assertFalse(_v16._swar_inspect_obj(pre_stock)["is_swar_instance"])
+
+        @v16.jit(warmup=1)
+        def read_pair(w: SwarState) -> float:
+            return float(w.x) + w.y
+
+        @v16.jit(warmup=1)
+        def hot_loop_rw(w: SwarState, n: int) -> float:
+            acc = 0.0
+            for i in range(n):
+                w.x = i + 1
+                w.y = float(i) * 0.5 + 0.25
+                w.flag = (i & 1) == 0
+                acc = acc + (1.0 if w.flag else 0.0)
+            return acc + float(w.x) + w.y
+
+        # 1. Hot JIT loop reading/writing float, int, and bool (w.flag MUST be exact True!)
+        w = SwarState(3, 2.5)
+        self.assertEqual(read_pair(w), 5.5)
+        self.assertEqual(read_pair(w), 5.5)
+        res = hot_loop_rw(w, 5)
+        self.assertIs(w.flag, True)
+        self.assertIs(type(w.flag), bool)
+        self.assertEqual((w.x, w.y, res), (5, 2.25, 3.0 + 5.0 + 2.25))
+        if not _v16._abi_layout()["free_threaded"]:
+            self.assertTrue(_v16._swar_inspect_obj(w)["inline_active"])
+
+        # 2. Out-of-loop object.__setattr__ dirty dict injection fallback
+        w_dirty = SwarState(10, 4.0)
+        object.__setattr__(w_dirty, "x", 500)
+        object.__setattr__(w_dirty, "extra", "dirty_ok")
+        self.assertEqual(read_pair(w_dirty), 504.0)
+        self.assertEqual(hot_loop_rw(w_dirty, 3), 2.0 + 3.0 + 1.25)
+        self.assertIs(w_dirty.flag, True)
+        self.assertEqual(w_dirty.extra, "dirty_ok")
+
+        # 3. Pre-registration stock instance passed into the SAME compiled JIT functions
+        self.assertEqual(read_pair(pre_stock), 6.25)
+        self.assertEqual(hot_loop_rw(pre_stock, 3), 2.0 + 3.0 + 1.25)
+        self.assertIs(pre_stock.flag, True)
+
+        # 4. Dynamic @property mounted on SwarState immediately invalidates inline tp_ver gate
+        SwarState.x = property(  # type: ignore[assignment]
+            lambda self: getattr(self, "_px", 1000),
+            lambda self, v: object.__setattr__(self, "_px", v + 200),
+        )
+        w_prop = SwarState(1, 2.0)
+        self.assertEqual(read_pair(w_prop), 203.0)
+        self.assertEqual(hot_loop_rw(w_prop, 3), 2.0 + 203.0 + 1.25)
+        self.assertEqual(w_prop.x, 203)
+
+        # 5. 2-subclass polymorphic method call inline dispatch tree differential oracle
+        class PolyBase:
+            pass
+
+        class PolySubInline(PolyBase):
+            def __init__(self, x: int, y: float) -> None:
+                self.x = x
+                self.y = y
+
+            def step(self, k: int) -> float:
+                return float(self.x + k) + self.y
+
+        class PolySubSlot(PolyBase):
+            __slots__ = ("a", "b")
+
+            def __init__(self, a: int, b: float) -> None:
+                self.a = a
+                self.b = b
+
+            def step(self, k: int) -> float:
+                return float(self.a * k) - self.b
+
+        @v16.jit(warmup=2)
+        def eval_one(o: PolyBase, k: int) -> float:
+            return o.step(k)
+
+        @v16.jit(warmup=1)
+        def eval_batch(o: PolyBase, items: list, k: int) -> float:
+            s = o.step(k)
+            for it in items:
+                s = s + it.step(k)
+            return s
+
+        a0, b0 = PolySubInline(4, 0.5), PolySubSlot(3, 1.25)
+        mix = [a0, b0, PolySubInline(7, 2.0), PolySubSlot(5, 0.75)]
+        for _ in range(3):
+            self.assertEqual(eval_one(a0, 2), 6.5)
+            self.assertEqual(eval_one(b0, 2), 4.75)
+        with v16.disabled():
+            exp_batch = eval_batch(a0, mix, 3)
+        self.assertEqual(eval_batch(a0, mix, 3), exp_batch)
+        self.assertEqual(eval_batch(b0, mix, 3), eval_one(b0, 3) + (exp_batch - eval_one(a0, 3)))
+        intrs = [r["kind"] for r in v16.inspect(eval_one).get("lowered_intrinsics", [])]
+        self.assertGreaterEqual(intrs.count("inline_py_func"), 2)
+        batch_intrs = [r["kind"] for r in v16.inspect(eval_batch).get("lowered_intrinsics", [])]
+        self.assertGreaterEqual(batch_intrs.count("inline_py_func"), 2)
+
+        class SoloLeaf:
+            def __init__(self, v: int) -> None:
+                self.v = v
+
+            def step(self, k: int) -> float:
+                return float(self.v + k)
+
+        @v16.jit(warmup=1)
+        def no_cross_param_bleed(unused: PolyBase, box, k: int) -> float:
+            return box.step(k)
+
+        solo = SoloLeaf(10)
+        for _ in range(3):
+            self.assertEqual(no_cross_param_bleed(a0, solo, 5), 15.0)
+        bleed_krns = [
+            r["kernel"] for r in v16.inspect(no_cross_param_bleed).get("lowered_intrinsics", [])
+        ]
+        self.assertFalse(any("PolySub" in k for k in bleed_krns))
+
+        # Shadowing an instance method on leaf must fall back to lambda cleanly!
+        a0.step = lambda k: -99.5 + float(k)  # type: ignore[method-assign]
+        with v16.disabled():
+            exp_sh = eval_batch(a0, mix, 3)
+        self.assertEqual(eval_batch(a0, mix, 3), exp_sh)
+
+        class SwarMethLeaf:
+            def __init__(self, x: int, y: float) -> None:
+                self.x = x
+                self.y = y
+
+            def step(self, k: int) -> float:
+                return float(self.x + k) + self.y
+
+        self.assertTrue(_v16._swar_register_type(SwarMethLeaf, ("x", "y"), False))
+
+        @v16.jit(warmup=1)
+        def eval_swar_meth(o: SwarMethLeaf, k: int) -> float:
+            return o.step(k)
+
+        sm = SwarMethLeaf(4, 0.5)
+        for _ in range(3):
+            self.assertEqual(eval_swar_meth(sm, 2), 6.5)
+        sm.step = lambda k: -42.0 + float(k)  # type: ignore[method-assign]
+        self.assertEqual(eval_swar_meth(sm, 2), -40.0)
+
+        # 6. Slotted class (__slots__ without __dict__) runtime method monkey-patch invalidation
+        class SlotMethLeaf:
+            __slots__ = ("a", "b")
+
+            def __init__(self, a: int, b: float) -> None:
+                self.a = a
+                self.b = b
+
+            def step(self, k: int) -> float:
+                return float(self.a + k) + self.b
+
+        @v16.jit(warmup=1)
+        def eval_slot_meth(o: SlotMethLeaf, k: int) -> float:
+            return o.step(k)
+
+        sl = SlotMethLeaf(4, 0.5)
+        for _ in range(3):
+            self.assertEqual(eval_slot_meth(sl, 2), 6.5)
+        sl_intrs = [r["kind"] for r in v16.inspect(eval_slot_meth).get("lowered_intrinsics", [])]
+        self.assertIn("inline_py_func", sl_intrs)
+        SlotMethLeaf.step = lambda self, k: float(self.a * 100 + k)  # type: ignore[method-assign]
+        self.assertEqual(eval_slot_meth(sl, 2), 402.0)
+
+        def step_v3(self: SlotMethLeaf, k: int) -> float:
+            return float(self.a - k) - self.b
+
+        SlotMethLeaf.step = step_v3  # type: ignore[assignment]
+        for _ in range(3):
+            self.assertEqual(eval_slot_meth(sl, 2), 1.5)
+
+        # 7. Hot-loop SWAR bool toggling stays inline (immortal rc32 < 0) & mortal PyObj decrefs
+        class SwarBoolToggle:
+            def __init__(self, flag: object = False) -> None:
+                self.flag = flag
+
+        self.assertTrue(_v16._swar_register_type(SwarBoolToggle, ("flag",), False))
+
+        @v16.jit(warmup=1)
+        def toggle_bool_hot(w: SwarBoolToggle, n: int) -> int:
+            acc = 0
+            for i in range(n):
+                w.flag = (i & 1) == 0
+                if w.flag:
+                    acc = acc + 1
+            return acc
+
+        wb = SwarBoolToggle(False)
+        self.assertEqual(toggle_bool_hot(wb, 4), 2)
+        self.assertEqual(toggle_bool_hot(wb, 64), 32)
+        self.assertIs(wb.flag, False)
+        self.assertEqual(toggle_bool_hot(wb, 65), 33)
+        self.assertIs(wb.flag, True)
+        if not _v16._abi_layout()["free_threaded"]:
+            wb_info = _v16._swar_inspect_obj(wb)
+            self.assertTrue(wb_info["inline_active"])
+            self.assertEqual(wb_info["slot_tags"] & 0b11, 0b11)
+            dry = _v16.compile_dry_run(toggle_bool_hot, [wb, 4])
+            asm_ops = " ".join(r["asm"] for r in dry.get("ir_asm_map", []))
+            self.assertTrue("ldrsw" in asm_ops or "movsxd" in asm_ops or "movslq" in asm_ops)
+
+        dropped: list[int] = []
+
+        class MortalSentinel:
+            def __del__(self) -> None:
+                dropped.append(1)
+
+        wb.flag = MortalSentinel()
+        self.assertEqual(dropped, [])
+        self.assertEqual(toggle_bool_hot(wb, 5), 3)
+        self.assertEqual(dropped, [1])
+        self.assertIs(wb.flag, True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
