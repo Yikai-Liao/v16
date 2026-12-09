@@ -1,20 +1,13 @@
+// SPDX-License-Identifier: MIT
 #include "v16/flat_ssa.hpp"
 
-#include <array>
 #include <atomic>
-#include <cstddef>
-#include <cstdint>
 #include <memory>
-#include <span>
 #include <string>
-#include <string_view>
-#include <utility>
 
 #include "mixed_compiler.hpp"
-#include "py_runtime.hpp"
 #include "tiled_loops.hpp"
 #include "unboxed_recursion.hpp"
-#include "v16/abi_layout.hpp"
 #include "v16/watcher_graph.hpp"
 
 namespace v16 {
@@ -54,8 +47,7 @@ bool code_uses_frame_reflection(PyCodeObject* co) noexcept {
     return uses_zero_arg;
 }
 
-inline bool is_provably_local_pure(
-    PyFunctionObject* fn, PyCodeObject* co, MixedSsaState& comp,
+inline bool is_provably_local_pure(PyFunctionObject* fn, PyCodeObject* co, MixedSsaState& comp,
     bool allow_list_f64_store_only = false, bool self_rec_only = false) noexcept {
     if (!fn || !co || co->co_nfreevars != 0 ||
         !fn->func_globals || !PyDict_CheckExact(fn->func_globals)) return false;
@@ -181,8 +173,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         ? extract_param_hints(func_obj, code_obj, trusted_hint_mask)
         : ParamHints{};
 
-    PyTypeObject* sample_self_tp =
-        (nargs > 0 && sample_args && sample_args[0] &&
+    PyTypeObject* sample_self_tp = (nargs > 0 && sample_args && sample_args[0] &&
          (Py_TYPE(sample_args[0])->tp_flags & Py_TPFLAGS_HEAPTYPE))
             ? Py_TYPE(sample_args[0]) : nullptr;
     const bool arg0_named_self =
@@ -461,8 +452,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                     handled = false;
                 }
 
-                const bool param_allow_spec =
-                    allow_type_hints &&
+                const bool param_allow_spec = allow_type_hints &&
                     (((trusted_hint_mask >> static_cast<unsigned>(i)) & 1ULL) != 0ULL) &&
                     (((param_poly_mask >> static_cast<unsigned>(i)) & 1ULL) == 0ULL);
 
@@ -495,8 +485,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                                !((root_join_live >> i) & 1ULL)) {
                         const Py_ssize_t tk = Py_SIZE(sa);
                         comp.emit_guard_type(raw_a, &PyTuple_Type, lbl_entry_bail, "PyTuple_Type");
-                        comp.mp.br_cmp_imm(
-                            CondCode::Ne,
+                        comp.mp.br_cmp_imm(CondCode::Ne,
                             comp.mp.ld_i64(raw_a, abi::PYVAR_SIZE_OFF, comp.cur_line),
                             int32_t(tk), lbl_entry_bail, comp.cur_line);
                         BVal vt; vt.kind = BKind::VirtTuple; vt.agg_n = uint8_t(tk);
@@ -619,8 +608,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         if (no_obs_mut) {
             for (Py_ssize_t i = 0; i < nargs; ++i) {
                 const BVal& ia = init_args[size_t(i)];
-                const bool immut_param =
-                    (ia.kind == BKind::Scalar) ||
+                const bool immut_param = (ia.kind == BKind::Scalar) ||
                     (ia.kind == BKind::PyObj &&
                      (ia.exact_tp == &PyUnicode_Type || ia.exact_tp == &PyBytes_Type ||
                       ia.known_const == Py_None));
@@ -846,8 +834,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                 wca[size_t(nargs)] = wmp.imm_i64(900, wl);
                 wca[size_t(nargs + 1)] = w_bail;
                 uint16_t w_ret = wmp.new_vreg(false);
-                wmp.emit_call_bundle(
-                    1, RetKind::I64, w_ret,
+                wmp.emit_call_bundle(1, RetKind::I64, w_ret,
                     std::span<const uint16_t>{wca.data(), static_cast<size_t>(nargs + 2)}, wl);
                 wmp.emit({.op = MachOp::RetI64, .lhs = w_ret, .py_line = wl});
                 wmp.mark(w_ebail, wl);

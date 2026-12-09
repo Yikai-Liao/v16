@@ -1,23 +1,27 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-#include <cstddef>
-#include <cstdint>
-#include <initializer_list>
-#include <span>
-#include <string_view>
-
 #include "analysis.hpp"
 #include "cpython_core_island.hpp"
 #include "mixed_compiler.hpp"
-#include "py_runtime.hpp"
-#include "ssa_values.hpp"
-#include "substrate/compile_arena.hpp"
-#include "substrate/mach_ir.hpp"
-#include "v16/abi_layout.hpp"
-#include "v16/flat_ssa.hpp"
 
 namespace v16::detail {
+
+inline PyTypeObject* find_type_by_ver(PyObject* globals, uint32_t exp_ver) noexcept {
+    if (exp_ver == 0u || !globals || !PyDict_CheckExact(globals)) return nullptr;
+    PyTypeObject* found = nullptr;
+    Py_BEGIN_CRITICAL_SECTION(globals);
+    Py_ssize_t gpos = 0;
+    PyObject *gk = nullptr, *gv = nullptr;
+    while (PyDict_Next(globals, &gpos, &gk, &gv)) {
+        if (PyType_Check(gv) && reinterpret_cast<PyTypeObject*>(gv)->tp_version_tag == exp_ver) {
+            found = reinterpret_cast<PyTypeObject*>(gv);
+            break;
+        }
+    }
+    Py_END_CRITICAL_SECTION();
+    return found;
+}
 
 struct MixedSsaCompiler : MixedSsaState {
     using MixedSsaState::MixedSsaState;
@@ -34,6 +38,40 @@ struct MixedSsaCompiler : MixedSsaState {
         BVal tmpl;
         LocalHome home;
     };
+    struct JoinStackSlice { uint32_t offset = 0; uint16_t count = 0; uint8_t valid = 0; };
+    struct PendingAnonList1 { size_t stk_idx = 0; BVal elem{}; };
+    struct FrameEnv {
+        PyFunctionObject* fn;
+        PyCodeObject* co;
+        std::span<const BVal> init_args;
+        const BytecodeCfg& cfg;
+        int nlocals;
+        Py_ssize_t code_len;
+        size_t pc_slots, pending_anon_list1_n = 0;
+        ArenaVec<LocalHome> homes;
+        ArenaVec<BVal> cur_locals, stk;
+        ArenaVec<uint8_t> local_valid, pyslot_synced, loop_hdr_has_side_effect, hdr_se_at_entry;
+        ArenaVec<uint16_t> local_def_count, pc_lbl;
+        ArenaVec<JoinStackSlice> join_stack_idx;
+        ArenaVec<JoinStackSlot> join_stack_pool;
+        ArenaVec<rt::DecodedBc> dec_code;
+        std::array<PendingAnonList1, 4> pending_anon_list1{};
+        bool dead = false;
+        FrameEnv(CompileArena& a, PyFunctionObject* f, PyCodeObject* c,
+                 std::span<const BVal> ia, const BytecodeCfg& g) noexcept
+            : fn(f), co(c), init_args(ia), cfg(g), nlocals(c->co_nlocalsplus),
+              code_len(Py_SIZE(c)), pc_slots(size_t(code_len) + 1u), homes(a), cur_locals(a),
+              stk(a), local_valid(a), pyslot_synced(a), loop_hdr_has_side_effect(a),
+              hdr_se_at_entry(a), local_def_count(a), pc_lbl(a), join_stack_idx(a),
+              join_stack_pool(a), dec_code(a) {}
+        BVal pop1() noexcept {
+            if (stk.empty()) return BVal::make_null();
+            BVal v = stk.back(); stk.pop_back(); return v;
+        }
+    };
+    BVal deliver_call_res_at(int dest_ps, const BVal& v) {
+        return (dest_ps >= 0) ? (store_pyslot(dest_ps, box_val(v)), BVal::make_pad()) : v;
+    }
 
     void emit_u1(MachOp op, uint16_t d, uint16_t s) {
         mp.emit({.op = op, .dst = d, .lhs = s, .py_line = cur_line});
@@ -161,19 +199,16 @@ struct MixedSsaCompiler : MixedSsaState {
     BVal eval_unary_negative(const BVal& x);
     BVal eval_binary_op(int oparg, BVal lhs, BVal rhs, uint8_t raw_op = 0, int depth = 0);
     BVal eval_compare_op(int oparg, BVal lhs, BVal rhs, uint8_t raw_op = 0);
-    bool eval_store_subscr(const BVal& cont, const BVal& sub, const BVal& val, uint8_t raw_op,
-                           int depth);
+    bool eval_store_subscr(const BVal& cont, const BVal& sub, const BVal& val, uint8_t op, int d);
 
     void record_inlined_func(PyFunctionObject* inl_fn, const char* intr_kind = nullptr,
-                             const char* intr_detail = nullptr,
-                             PyTypeObject* keep_tp = nullptr);
+                             const char* intr_detail = nullptr, PyTypeObject* keep_tp = nullptr);
     void emit_method_unshadowed_guard(uint16_t self_o, uint16_t otp, PyTypeObject* guard_cls,
                                       PyObject* mname, uint16_t slow_lbl);
     AttrPicSite* alloc_attr_pic(PyObject* attr_name, PyTypeObject* seed_tp = nullptr);
     MethPicSite* alloc_meth_pic(PyObject* meth_name, PyTypeObject* seed_tp = nullptr,
                                 PyFunctionObject* seed_fn = nullptr, uint32_t seed_ver = 0);
-    void emit_attr_store_guard(uint16_t py_o, PyTypeObject* tp, uint32_t exp_ver, bool is_slot,
-                               uint16_t fail_lbl);
+    void emit_attr_store_guard(uint16_t o, PyTypeObject* tp, uint32_t ver, bool slot, uint16_t fl);
     BVal finalize_call_obj(uint16_t r, bool discard, int dest_ps = -1, PyTypeObject* rtp = nullptr);
     bool can_inline_callee(PyFunctionObject* fn, PyCodeObject* co, int depth) const noexcept;
     bool resolve_inline_args(PyFunctionObject* fn, PyCodeObject* co, ArenaVec<BVal>& args);
@@ -192,6 +227,20 @@ struct MixedSsaCompiler : MixedSsaState {
     BVal eval_call(const BVal& fn_val, const BVal& self_val, std::span<const BVal> pos_args,
                    PyObject* kwnames, const ArenaHashSet<std::string_view>& mut_attrs, int depth,
                    bool discard_result = false, int dest_pyslot = -1);
+    bool init_frame_homes(FrameEnv& f, std::span<const LocalHome> root_homes, int depth);
+    bool sync_to_join(FrameEnv& f, Py_ssize_t tpc);
+    bool enter_join_block(FrameEnv& f, Py_ssize_t pc);
+    void pin_borrowed_before_mutation(FrameEnv& f, size_t skip_top = 0);
+    bool eval_fast_local_op(FrameEnv& f, uint8_t b, int a);
+    BVal make_list_iter(const BVal& seq, uint8_t enum_mask);
+    bool eval_anon_list_repeat(FrameEnv& f, const BVal& r, int oparg);
+    int try_eval_iter_call(FrameEnv& f, size_t ins_idx, const BVal& fn_v, const BVal& self_v,
+                           std::span<const BVal> pargs);
+    bool eval_seq_op(FrameEnv& f, size_t& ins_idx);
+    bool try_inline_method_call(const BVal& fn_val, const BVal& self_val,
+        std::span<const BVal> pos_args, int depth, bool discard, int dest_ps, BVal& out_res);
+    bool try_inline_known_callable(PyObject* kc, std::span<const BVal> full_args, int depth,
+        bool discard, int dest_ps, BVal& out_res);
 };
 
 static_assert(sizeof(MixedSsaCompiler) == sizeof(MixedSsaState));
