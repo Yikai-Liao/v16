@@ -2,9 +2,9 @@
 //
 // Single-source-of-truth MachOp table for Unified64 (`ARM64` & `X86_64`).
 // Format: MACH_OP(Name, DstBank, LhsBank, RhsBank, AuxBank, Flags)
-//   Banks: None, Gpr64, Fpr64, Vec, Dynamic
+//   Banks: None, Gpr64, Fpr64, Dynamic
 //   Flags: NONE | BRANCH | UNCOND_TERM | CALL | CALL_WITH_ARGS | CONST_POOL |
-//          TWO_ADDR_X64 | COALESCE_AUX | MEM_READ | MEM_WRITE | SIMD_OP
+//          TWO_ADDR_X64 | MEM_READ | MEM_WRITE
 #ifndef MACH_OP
 #error "Define MACH_OP(Name, DstBank, LhsBank, RhsBank, AuxBank, Flags) before including mach_ops.def"
 #endif
@@ -22,12 +22,17 @@ MACH_OP(LoadI64,             Gpr64,   Gpr64,   None,    None,  MEM_READ)
 MACH_OP(LoadU32,             Gpr64,   Gpr64,   None,    None,  MEM_READ)
 MACH_OP(LoadS32,             Gpr64,   Gpr64,   None,    None,  MEM_READ)
 MACH_OP(LoadU16,             Gpr64,   Gpr64,   None,    None,  MEM_READ)
+MACH_OP(LoadS16,             Gpr64,   Gpr64,   None,    None,  MEM_READ)
 MACH_OP(LoadU8,              Gpr64,   Gpr64,   None,    None,  MEM_READ)
+MACH_OP(LoadS8,              Gpr64,   Gpr64,   None,    None,  MEM_READ)
 MACH_OP(StoreI64,            None,    Gpr64,   Gpr64,   None,  MEM_WRITE)
 MACH_OP(StoreI32,            None,    Gpr64,   Gpr64,   None,  MEM_WRITE)
+MACH_OP(StoreI16,            None,    Gpr64,   Gpr64,   None,  MEM_WRITE)
 MACH_OP(StoreU8,             None,    Gpr64,   Gpr64,   None,  MEM_WRITE)
 MACH_OP(LoadF64,             Fpr64,   Gpr64,   None,    None,  MEM_READ)
+MACH_OP(LoadF32AsF64,        Fpr64,   Gpr64,   None,    None,  MEM_READ)
 MACH_OP(StoreF64,            None,    Gpr64,   Fpr64,   None,  MEM_WRITE)
+MACH_OP(StoreF64AsF32,       None,    Gpr64,   Fpr64,   None,  MEM_WRITE)
 
 // Integer 64-bit ALU, immediates, and overflow-checked arithmetic
 MACH_OP(AddI64,              Gpr64,   Gpr64,   Gpr64,   None,  TWO_ADDR_X64)
@@ -79,17 +84,3 @@ MACH_OP(CallSelfF64,         Fpr64,   None,    None,    None,  CALL | CALL_WITH_
 MACH_OP(CallBundleEntry,     Dynamic, None,    None,    None,  CALL | CALL_WITH_ARGS)
 MACH_OP(RetI64,              None,    Gpr64,   None,    None,  UNCOND_TERM)
 MACH_OP(RetF64,              None,    Fpr64,   None,    None,  UNCOND_TERM)
-
-// 64-bit Dual-ISA SIMD ops (`Neon128`, `Sse2_128`, `Avx2_256`; `aux` = `VecElem::{I64, F64}`)
-MACH_OP(VecMov,              Vec,     Vec,     None,    None,  TWO_ADDR_X64 | SIMD_OP)
-MACH_OP(VecLoad,             Vec,     Gpr64,   None,    None,  MEM_READ | SIMD_OP)
-MACH_OP(VecStore,            None,    Gpr64,   Vec,     None,  MEM_WRITE | SIMD_OP)
-MACH_OP(VecSplat,            Vec,     Dynamic, None,    None,  SIMD_OP)
-MACH_OP(VecAdd,              Vec,     Vec,     Vec,     None,  TWO_ADDR_X64 | SIMD_OP)
-MACH_OP(VecSub,              Vec,     Vec,     Vec,     None,  TWO_ADDR_X64 | SIMD_OP)
-MACH_OP(VecMul,              Vec,     Vec,     Vec,     None,  TWO_ADDR_X64 | SIMD_OP)
-MACH_OP(VecDiv,              Vec,     Vec,     Vec,     None,  TWO_ADDR_X64 | SIMD_OP)
-MACH_OP(VecMin,              Vec,     Vec,     Vec,     None,  TWO_ADDR_X64 | SIMD_OP)
-MACH_OP(VecMax,              Vec,     Vec,     Vec,     None,  TWO_ADDR_X64 | SIMD_OP)
-MACH_OP(VecFma,              Vec,     Vec,     Vec,     Vec,   COALESCE_AUX | SIMD_OP)
-MACH_OP(VecReduceAdd,        Dynamic, Vec,     None,    None,  SIMD_OP)

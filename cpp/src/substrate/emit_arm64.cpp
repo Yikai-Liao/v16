@@ -113,36 +113,31 @@ void Arm64Emitter::mov_f(uint8_t d, uint8_t s) noexcept {
     if (d != s) emit32_reg(0x1E604000u | (static_cast<uint32_t>(s) << 5) | d, "fmov", d, true, s);
 }
 
-void Arm64Emitter::mov_v(uint8_t d, uint8_t s) noexcept {
-    if (d != s) emit32(0x4EA01C00u | (uint32_t(s) << 16) | (uint32_t(s) << 5) | d, "mov.16b");
-}
-
 void Arm64Emitter::emit_remat_g(uint16_t v, uint8_t d) noexcept {
     const auto& def = prog.insts[plan.remat_def[v]];
     if (def.op == MachOp::MovImm64) {
         mov_imm(d, int64_t(def.imm64));
     } else if (def.op == MachOp::LoadConstPool) {
-        emit_mem(0xF9400000u, 0xF8400000u, 3, d, 20, int32_t(def.const_idx * 8u), "ldr x, [x20] remat");
+        const auto off = static_cast<int32_t>(def.const_idx * 8u);
+        emit_mem(0xF9400000u, 0xF8400000u, 3, d, 20, off, "ldr x, [x20] remat");
     } else if (def.op == MachOp::StackSlotAddr) {
-        const int32_t off = MachProgram::is_aligned32_slot_off(def.imm32)
-            ? (int32_t(vec_scratch_off) + prog.resolve_aligned32_slot_offset(def.imm32))
-            : (int32_t(scratch_off) + prog.resolve_slot_offset(def.imm32));
-        if (off >= 0 && off < 4096) emit32(0x91000000u | (uint32_t(off) << 10) | (29u << 5) | d, "add slot_addr remat");
-        else { mov_imm(d, off); emit32(0x8B0003A0u | (uint32_t(d) << 16) | d, "add slot_addr remat"); }
+        const int32_t off =
+            static_cast<int32_t>(scratch_off) + prog.resolve_slot_offset(def.imm32);
+        if (off >= 0 && off < 4096) {
+            emit32(0x91000000u | (static_cast<uint32_t>(off) << 10) | (29u << 5) | d,
+                   "add slot_addr remat");
+        } else {
+            mov_imm(d, off);
+            emit32(0x8B0003A0u | (static_cast<uint32_t>(d) << 16) | d, "add slot_addr remat");
+        }
     }
 }
 
 void Arm64Emitter::emit_remat_f(uint16_t v, uint8_t d) noexcept {
     const auto& def = prog.insts[plan.remat_def[v]];
     if (def.op == MachOp::LoadConstF64) {
-        emit_mem(0xFD400000u, 0xFC400000u, 3, d, 20, int32_t(def.const_idx * 8u), "ldr d, [x20] remat");
-    }
-}
-
-void Arm64Emitter::emit_remat_v(uint16_t v, uint8_t d) noexcept {
-    const auto& def = prog.insts[plan.remat_def[v]];
-    if (def.op == MachOp::VecSplat && def.lhs == kInvalidVReg) {
-        emit32(0x6E201C00u | (uint32_t(d) << 16) | (uint32_t(d) << 5) | d, "eor.16b zero remat");
+        const auto off = static_cast<int32_t>(def.const_idx * 8u);
+        emit_mem(0xFD400000u, 0xFC400000u, 3, d, 20, off, "ldr d, [x20] remat");
     }
 }
 
@@ -176,21 +171,6 @@ void Arm64Emitter::st_f(uint16_t v, uint8_t s) noexcept {
     emit_mem(0xFD000000u, 0xFC000000u, 3, s, 29, int32_t(hdr) + vi.spill_offset, "str spill_d");
 }
 
-uint8_t Arm64Emitter::ld_v(uint16_t v, uint8_t sc) noexcept {
-    const auto& vi = plan.vregs[v];
-    if (!vi.spilled) return vi.phys_reg;
-    if (plan.is_remat(v)) { emit_remat_v(v, sc); return sc; }
-    emit_mem(0x3DC00000u, 0x3CC00000u, 4, sc, 29, int32_t(vec_spill_off) + vi.spill_offset, "ldr spill_q");
-    return sc;
-}
-
-void Arm64Emitter::st_v(uint16_t v, uint8_t s) noexcept {
-    const auto& vi = plan.vregs[v];
-    if (!vi.spilled) { mov_v(vi.phys_reg, s); return; }
-    if (plan.is_remat(v)) return;
-    emit_mem(0x3D800000u, 0x3C800000u, 4, s, 29, int32_t(vec_spill_off) + vi.spill_offset, "str spill_q");
-}
-
 void Arm64Emitter::bcond(uint8_t cc, uint16_t lbl, const char* nm) noexcept {
     const uint32_t di = inspect_out ? static_cast<uint32_t>(inspect_out->disasm.size()) : 0u;
     const uint32_t off = emit32_lbl(0x54000000u | cc, nm, lbl);
@@ -198,8 +178,7 @@ void Arm64Emitter::bcond(uint8_t cc, uint16_t lbl, const char* nm) noexcept {
 }
 
 void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const AllocPlan& plan,
-                   CompileOptions opts, CompiledArtifact& out,
-                   InspectArtifact* inspect_out) noexcept {
+                   CompiledArtifact& out, InspectArtifact* inspect_out) noexcept {
     CompileArena& arena = prog.arena();
     const uint32_t cp_bytes = uint32_t(prog.const_pool.size() * sizeof(uint64_t));
     out.const_pool_bytes = cp_bytes;
@@ -223,30 +202,23 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
     uint8_t nsg = 0;
     uint8_t sf[8];
     uint8_t nsf = 0;
-    uint8_t sq[8];
-    uint8_t nsq = 0;
     for (uint8_t r = 19; r <= 28; ++r) {
         if ((plan.used_callee_gpr >> r) & 1u) sg[nsg++] = r;
     }
     for (uint8_t r = 8; r <= 15; ++r) {
-        if ((plan.used_callee_vec >> r) & 1u) sq[nsq++] = r;
-        else if ((plan.used_callee_fpr >> r) & 1u) sf[nsf++] = r;
+        if ((plan.used_callee_fpr >> r) & 1u) sf[nsf++] = r;
     }
 
     const uint32_t out_arg_bytes = ((plan.max_out_stack_args * 8u) + 15u) & ~15u;
     const uint32_t fbase = uint32_t(16u + nsg * 8u);
-    const uint32_t qvbase = (fbase + uint32_t(nsf) * 8u + 15u) & ~15u;
-    const uint32_t hdr = (qvbase + uint32_t(nsq) * 16u + 15u) & ~15u;
+    const uint32_t hdr = (fbase + uint32_t(nsf) * 8u + 15u) & ~15u;
     const uint32_t scratch_off = hdr + plan.num_spill_slots * 8u;
     const uint32_t save_off = scratch_off + ((prog.scratch_bytes() + 7u) & ~7u);
-    const uint32_t vec_scratch_off = (save_off + plan.max_call_save_slots * 8u + 15u) & ~15u;
-    const uint32_t vec_spill_off = vec_scratch_off + prog.vec_scratch_bytes();
-    const uint32_t vec_save_off = vec_spill_off + plan.num_vec_spill_slots * 16u;
-    const uint32_t body_bytes = (vec_save_off + plan.max_vec_call_save_slots * 16u + 15u) & ~15u;
+    const uint32_t body_bytes = (save_off + plan.max_call_save_slots * 8u + 15u) & ~15u;
     const uint32_t fb = out_arg_bytes + body_bytes;
 
-    Arm64Emitter e{prog, spec, plan, opts, out, inspect_out, raw, fxs,
-                   cp_bytes, hdr, scratch_off, vec_scratch_off, vec_spill_off, save_off, vec_save_off, 0, 0};
+    Arm64Emitter e{prog, spec, plan, out, inspect_out, raw, fxs,
+                   cp_bytes, hdr, scratch_off, save_off, 0, 0};
 
     auto emit_add_sp = [&](bool sub, uint32_t bytes) noexcept {
         if (bytes <= 4080u) {
@@ -276,7 +248,6 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
 
     for (uint8_t i = 0; i < nsg; ++i) e.emit_mem(0xF9000000u, 0xF8000000u, 3, sg[i], 29, int32_t(16 + i * 8), "str callee_x");
     for (uint8_t j = 0; j < nsf; ++j) e.emit_mem(0xFD000000u, 0xFC000000u, 3, sf[j], 29, int32_t(fbase + j * 8), "str callee_d");
-    for (uint8_t q = 0; q < nsq; ++q) e.emit_mem(0x3D800000u, 0x3C800000u, 4, sq[q], 29, int32_t(qvbase + q * 16), "str callee_q");
     if (!prog.const_pool.empty()) {
         const int64_t rel = -int64_t(raw.size());
         if (rel < -(1LL << 20) || rel >= (1LL << 20)) {
@@ -329,18 +300,14 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
         rw_mem(st, false, 3, sreg, da.off, flt ? "str pmove_d" : "str pmove_x", da.base);
     };
     auto xfer_call_saves = [&](bool ld, const CallSaveMasks& sv) noexcept {
-        uint32_t sslot = 0, vslot = 0;
-        auto     soff = [&]() noexcept { return static_cast<int32_t>(save_off + (sslot++) * 8u); };
-        auto voff = [&]() noexcept { return static_cast<int32_t>(vec_save_off + (vslot++) * 16u); };
+        uint32_t sslot = 0;
+        auto soff = [&]() noexcept { return static_cast<int32_t>(save_off + (sslot++) * 8u); };
         for (uint8_t r = 0; r < 31; ++r)
             if ((sv.gpr >> r) & 1u)
                 rw_mem(0xF9000000u, ld, 3, r, soff(), ld ? "rest caller_x" : "save caller_x");
         for (uint8_t r = 0; r < 32; ++r)
             if ((sv.fpr64 >> r) & 1u)
                 rw_mem(0xFD000000u, ld, 3, r, soff(), ld ? "rest caller_d" : "save caller_d");
-        for (uint8_t r = 0; r < 32; ++r)
-            if ((sv.vec >> r) & 1u)
-                rw_mem(0x3D800000u, ld, 4, r, voff(), ld ? "rest caller_q" : "save caller_q");
     };
     emit_abi_moves(AbiMoveDir::Params, e, {}, 16u, 16u, emit_pmove);
 
@@ -353,10 +320,6 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
         (void)fxs.push_back({off, di, lbl, 0});
     };
     auto emit_epilogue = [&]() noexcept {
-        for (uint8_t q = 0; q < nsq; ++q) {
-            e.emit_mem(0x3DC00000u, 0x3CC00000u, 4, sq[q], 29,
-                       static_cast<int32_t>(qvbase + q * 16u), "ldr callee_q");
-        }
         for (uint8_t j = 0; j < nsf; ++j) {
             e.emit_mem(0xFD400000u, 0xFC400000u, 3, sf[j], 29,
                        static_cast<int32_t>(fbase + j * 8u), "ldr callee_d");
@@ -391,10 +354,6 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
             if (arena.oom()) { out.error = "COMPILE_ARENA_OOM"; return; }
             const auto& ins = prog.insts[idx];
             e.ssa = ins.ssa_id; e.line = ins.py_line;
-            if ((K_MACH_OP_TABLE[static_cast<uint8_t>(ins.op)].flags & mach_op_flags::SIMD_OP) != 0u) {
-                emit_vec_arm64(e, ins);
-                continue;
-            }
             switch (ins.op) {
                 case MachOp::Label: if (ins.target_label < loff.size()) loff[ins.target_label] = e.code_pos(); break;
                 case MachOp::MovImm64: {
@@ -422,33 +381,82 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
                 case MachOp::MovF64: e.st_f(ins.dst, e.ld_f(ins.lhs, 16)); break;
                 case MachOp::StackSlotAddr: {
                     if (plan.is_remat(ins.dst)) break;
-                    const uint8_t d = plan.vregs[ins.dst].spilled ? 16 : plan.vregs[ins.dst].phys_reg;
-                    const int32_t off = MachProgram::is_aligned32_slot_off(ins.imm32)
-                        ? (int32_t(vec_scratch_off) + prog.resolve_aligned32_slot_offset(ins.imm32))
-                        : (int32_t(scratch_off) + prog.resolve_slot_offset(ins.imm32));
-                    if (off >= 0 && off < 4096) e.emit32(0x91000000u | (uint32_t(off) << 10) | (29u << 5) | d, "add slot_addr");
-                    else { e.mov_imm(d, off); e.emit32(0x8B0003A0u | (uint32_t(d) << 16) | d, "add slot_addr"); }
+                    const uint8_t d = plan.dst_reg(ins.dst, 16);
+                    const int32_t off =
+                        static_cast<int32_t>(scratch_off) + prog.resolve_slot_offset(ins.imm32);
+                    if (off >= 0 && off < 4096) {
+                        e.emit32(0x91000000u | (static_cast<uint32_t>(off) << 10) | (29u << 5) | d,
+                                 "add slot_addr");
+                    } else {
+                        e.mov_imm(d, off);
+                        e.emit32(0x8B0003A0u | (static_cast<uint32_t>(d) << 16) | d,
+                                 "add slot_addr");
+                    }
                     if (plan.vregs[ins.dst].spilled) e.st_g(ins.dst, d);
                     break;
                 }
-                case MachOp::LoadI64:  { uint8_t b = e.ld_g(ins.lhs, 16), d = plan.vregs[ins.dst].spilled ? 17 : plan.vregs[ins.dst].phys_reg; e.emit_mem(0xF9400000u, 0xF8400000u, 3, d, b, ins.imm32, "ldr x"); if (plan.vregs[ins.dst].spilled) e.st_g(ins.dst, d); break; }
-                case MachOp::LoadU32:  { uint8_t b = e.ld_g(ins.lhs, 16), d = plan.vregs[ins.dst].spilled ? 17 : plan.vregs[ins.dst].phys_reg; e.emit_mem(0xB9400000u, 0xB8400000u, 2, d, b, ins.imm32, "ldr w"); if (plan.vregs[ins.dst].spilled) e.st_g(ins.dst, d); break; }
-                case MachOp::LoadS32:  { uint8_t b = e.ld_g(ins.lhs, 16), d = plan.vregs[ins.dst].spilled ? 17 : plan.vregs[ins.dst].phys_reg; e.emit_mem(0xB9800000u, 0xB8800000u, 2, d, b, ins.imm32, "ldrsw"); if (plan.vregs[ins.dst].spilled) e.st_g(ins.dst, d); break; }
-                case MachOp::LoadU16:  { uint8_t b = e.ld_g(ins.lhs, 16), d = plan.vregs[ins.dst].spilled ? 17 : plan.vregs[ins.dst].phys_reg; e.emit_mem(0x79400000u, 0x78400000u, 1, d, b, ins.imm32, "ldrh"); if (plan.vregs[ins.dst].spilled) e.st_g(ins.dst, d); break; }
-                case MachOp::LoadU8:   { uint8_t b = e.ld_g(ins.lhs, 16), d = plan.vregs[ins.dst].spilled ? 17 : plan.vregs[ins.dst].phys_reg; e.emit_mem(0x39400000u, 0x38400000u, 0, d, b, ins.imm32, "ldrb"); if (plan.vregs[ins.dst].spilled) e.st_g(ins.dst, d); break; }
-                case MachOp::StoreI64: { uint8_t b = e.ld_g(ins.lhs, 16), v = e.ld_g(ins.rhs, 17); e.emit_mem(0xF9000000u, 0xF8000000u, 3, v, b, ins.imm32, "str x"); break; }
-                case MachOp::StoreI32: { uint8_t b = e.ld_g(ins.lhs, 16), v = e.ld_g(ins.rhs, 17); e.emit_mem(0xB9000000u, 0xB8000000u, 2, v, b, ins.imm32, "str w"); break; }
+                case MachOp::LoadI64:
+                case MachOp::LoadU32:
+                case MachOp::LoadS32:
+                case MachOp::LoadU16:
+                case MachOp::LoadS16:
+                case MachOp::LoadU8:
+                case MachOp::LoadS8: {
+                    const uint8_t b = e.ld_g(ins.lhs, 16), d = plan.dst_reg(ins.dst, 17);
+                    const uint32_t sc =
+                        (ins.op == MachOp::LoadI64) ? 0xF9400000u :
+                        (ins.op == MachOp::LoadU32) ? 0xB9400000u :
+                        (ins.op == MachOp::LoadS32) ? 0xB9800000u :
+                        (ins.op == MachOp::LoadU16) ? 0x79400000u :
+                        (ins.op == MachOp::LoadS16) ? 0x79800000u :
+                        (ins.op == MachOp::LoadS8)  ? 0x39800000u : 0x39400000u;
+                    const uint8_t sh =
+                        (ins.op == MachOp::LoadI64) ? 3u :
+                        (ins.op == MachOp::LoadU32 || ins.op == MachOp::LoadS32) ? 2u :
+                        (ins.op == MachOp::LoadU16 || ins.op == MachOp::LoadS16) ? 1u : 0u;
+                    const char* mn =
+                        (ins.op == MachOp::LoadI64) ? "ldr x" :
+                        (ins.op == MachOp::LoadU32) ? "ldr w" :
+                        (ins.op == MachOp::LoadS32) ? "ldrsw" :
+                        (ins.op == MachOp::LoadU16) ? "ldrh"  :
+                        (ins.op == MachOp::LoadS16) ? "ldrsh" :
+                        (ins.op == MachOp::LoadS8)  ? "ldrsb" : "ldrb";
+                    e.emit_mem(sc, sc - 0x01000000u, sh, d, b, ins.imm32, mn);
+                    if (plan.vregs[ins.dst].spilled) e.st_g(ins.dst, d);
+                    break;
+                }
+                case MachOp::StoreI64:
+                case MachOp::StoreI32:
+                case MachOp::StoreI16:
                 case MachOp::StoreU8: {
-                    const uint8_t b = e.ld_g(ins.lhs, 16);
-                    const uint8_t v = e.ld_g(ins.rhs, 17);
-                    e.emit_mem(0x39000000u, 0x38000000u, 0, v, b, ins.imm32, "strb");
+                    const uint8_t b = e.ld_g(ins.lhs, 16), v = e.ld_g(ins.rhs, 17);
+                    const uint32_t sc =
+                        (ins.op == MachOp::StoreI64) ? 0xF9000000u :
+                        (ins.op == MachOp::StoreI32) ? 0xB9000000u :
+                        (ins.op == MachOp::StoreI16) ? 0x79000000u : 0x39000000u;
+                    const uint8_t sh =
+                        (ins.op == MachOp::StoreI64) ? 3u :
+                        (ins.op == MachOp::StoreI32) ? 2u :
+                        (ins.op == MachOp::StoreI16) ? 1u : 0u;
+                    const char* mn =
+                        (ins.op == MachOp::StoreI64) ? "str x" :
+                        (ins.op == MachOp::StoreI32) ? "str w" :
+                        (ins.op == MachOp::StoreI16) ? "strh"  : "strb";
+                    e.emit_mem(sc, sc - 0x01000000u, sh, v, b, ins.imm32, mn);
                     break;
                 }
                 case MachOp::LoadF64: {
                     const uint8_t b = e.ld_g(ins.lhs, 16);
-                    const uint8_t d =
-                        plan.vregs[ins.dst].spilled ? 16 : plan.vregs[ins.dst].phys_reg;
+                    const uint8_t d = plan.dst_reg(ins.dst, 16);
                     e.emit_mem(0xFD400000u, 0xFC400000u, 3, d, b, ins.imm32, "ldr d");
+                    if (plan.vregs[ins.dst].spilled) e.st_f(ins.dst, d);
+                    break;
+                }
+                case MachOp::LoadF32AsF64: {
+                    const uint8_t b = e.ld_g(ins.lhs, 16);
+                    const uint8_t d = plan.dst_reg(ins.dst, 16);
+                    e.emit_mem(0xBD400000u, 0xBC400000u, 2, d, b, ins.imm32, "ldr s");
+                    e.emit32(0x1E22C000u | (static_cast<uint32_t>(d) << 5) | d, "fcvt d, s");
                     if (plan.vregs[ins.dst].spilled) e.st_f(ins.dst, d);
                     break;
                 }
@@ -456,6 +464,13 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
                     const uint8_t b = e.ld_g(ins.lhs, 16);
                     const uint8_t v = e.ld_f(ins.rhs, 16);
                     e.emit_mem(0xFD000000u, 0xFC000000u, 3, v, b, ins.imm32, "str d");
+                    break;
+                }
+                case MachOp::StoreF64AsF32: {
+                    const uint8_t b = e.ld_g(ins.lhs, 16);
+                    const uint8_t v = e.ld_f(ins.rhs, 17);
+                    e.emit32(0x1E624000u | (static_cast<uint32_t>(v) << 5) | 16u, "fcvt s16, d");
+                    e.emit_mem(0xBD000000u, 0xBC000000u, 2, 16u, b, ins.imm32, "str s");
                     break;
                 }
                 case MachOp::AddImmI64: {

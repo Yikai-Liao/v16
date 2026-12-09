@@ -1,5 +1,5 @@
-#include "mach_oracle.hpp"
 #include "../src/substrate/reg_alloc.hpp"
+#include "mach_oracle.hpp"
 #include "substrate/compile_arena.hpp"
 #include "substrate/diag_ledger.hpp"
 #include "substrate/executable_pool.hpp"
@@ -1059,21 +1059,28 @@ struct SplitMix64 {
 };
 
 void test_mach_ops_def_and_vreg_bank_contracts() {
-    static_assert(K_MACH_OP_COUNT == 71u,
-                  "Expected 71 MachOps (59 scalar + 12 64-bit Vec*) in mach_ops.def");
+    static_assert(K_MACH_OP_COUNT == 64u,
+                  "Expected 64 pure-bank scalar MachOps in mach_ops.def");
     static_assert(mach_op_name(MachOp::MovImm64) == "MovImm64");
     static_assert(mach_op_name(MachOp::CallBundleEntry) == "CallBundleEntry");
-    static_assert(mach_op_name(MachOp::VecFma) == "VecFma");
-    static_assert(mach_op_name(MachOp::VecReduceAdd) == "VecReduceAdd");
+    static_assert(mach_op_name(MachOp::LoadS8) == "LoadS8");
+    static_assert(mach_op_name(MachOp::LoadS16) == "LoadS16");
+    static_assert(mach_op_name(MachOp::StoreI16) == "StoreI16");
+    static_assert(mach_op_name(MachOp::LoadF32AsF64) == "LoadF32AsF64");
+    static_assert(mach_op_name(MachOp::StoreF64AsF32) == "StoreF64AsF32");
     static_assert(mach_op_name(static_cast<MachOp>(250)) == "<invalid>");
-    static_assert(simd_vec_bytes(SimdMode::None) == 0u);
-    static_assert(simd_vec_bytes(SimdMode::Neon128) == 16u);
-    static_assert(simd_vec_bytes(SimdMode::Sse2_128) == 16u);
-    static_assert(simd_vec_bytes(SimdMode::Avx2_256) == 32u);
-    static_assert(vec_elem_bytes(VecElem::I64) == 8u);
-    static_assert(vec_elem_bytes(VecElem::F64) == 8u);
-    static_assert(K_MACH_OP_TABLE[static_cast<uint8_t>(MachOp::VecFma)].flags ==
-                  (mach_op_flags::COALESCE_AUX | mach_op_flags::SIMD_OP));
+    static_assert(K_MACH_OP_TABLE[static_cast<uint8_t>(MachOp::LoadS8)].dst_bank ==
+                  OpBank::Gpr64);
+    static_assert(K_MACH_OP_TABLE[static_cast<uint8_t>(MachOp::LoadS16)].flags ==
+                  mach_op_flags::MEM_READ);
+    static_assert(K_MACH_OP_TABLE[static_cast<uint8_t>(MachOp::StoreI16)].rhs_bank ==
+                  OpBank::Gpr64);
+    static_assert(K_MACH_OP_TABLE[static_cast<uint8_t>(MachOp::LoadF32AsF64)].dst_bank ==
+                  OpBank::Fpr64);
+    static_assert(K_MACH_OP_TABLE[static_cast<uint8_t>(MachOp::StoreF64AsF32)].rhs_bank ==
+                  OpBank::Fpr64);
+    static_assert(K_MACH_OP_TABLE[static_cast<uint8_t>(MachOp::StoreF64AsF32)].flags ==
+                  mach_op_flags::MEM_WRITE);
     static_assert(K_MACH_OP_TABLE[static_cast<uint8_t>(MachOp::AddI64Ovf)].flags ==
                   (mach_op_flags::BRANCH | mach_op_flags::TWO_ADDR_X64));
     static_assert(K_MACH_OP_TABLE[static_cast<uint8_t>(MachOp::CallConstPtrF64)].dst_bank ==
@@ -1091,15 +1098,13 @@ void test_mach_ops_def_and_vreg_bank_contracts() {
         MachProgram p1(arena);
         const uint16_t g = p1.new_vreg(VRegBank::Gpr64);
         const uint16_t f = p1.new_vreg(VRegBank::Fpr64);
-        const uint16_t v = p1.new_vreg(VRegBank::Vec);
         const uint16_t b0 = p1.new_vreg(false);
         const uint16_t b1 = p1.new_vreg(true);
         V16_CHECK(p1.vreg_bank(g) == VRegBank::Gpr64 && p1.vreg_bank(f) == VRegBank::Fpr64);
-        V16_CHECK(p1.vreg_bank(v) == VRegBank::Vec);
         V16_CHECK(p1.vreg_bank(b0) == VRegBank::Gpr64 && p1.vreg_bank(b1) == VRegBank::Fpr64);
 
         MachProgram p2(std::move(p1));
-        V16_CHECK(p2.vreg_banks.size() == 5u);
+        V16_CHECK(p2.vreg_banks.size() == 4u);
         V16_CHECK(p2.vreg_is_float.resize(2u));
         p2.num_vregs = 2u;
         V16_CHECK(p2.vreg_banks.size() == 2u && p2.vreg_bank(1u) == VRegBank::Fpr64);
@@ -1111,37 +1116,35 @@ void test_mach_ops_def_and_vreg_bank_contracts() {
         V16_CHECK(p3.vreg_banks.size() == 1u && p3.vreg_bank(0u) == VRegBank::Gpr64);
     }
 
-    // 2. Deterministic verifier rejections for Vec bank misuse, OOB MachOp/VecElem, and FP gates.
+    // 2. Deterministic verifier rejections for bank misuse, OOB MachOp, and SimdMode mismatch.
     {
-        MachProgram bad_vec_op(arena);
-        const uint16_t v = bad_vec_op.new_vreg(VRegBank::Vec);
-        bad_vec_op.emit(MachInst{.op = MachOp::RetI64, .lhs = v});
-        const CompiledArtifact a1 = compile_mach_program(bad_vec_op, host_arch(), nullptr);
+        MachProgram bad_ls8(arena);
+        const uint16_t bp = bad_ls8.imm_i64(0);
+        const uint16_t fd = bad_ls8.new_vreg(VRegBank::Fpr64);
+        bad_ls8.emit(MachInst{.op = MachOp::LoadS8, .dst = fd, .lhs = bp});
+        bad_ls8.emit(MachInst{.op = MachOp::RetF64, .lhs = fd});
+        const CompiledArtifact a1 = compile_mach_program(bad_ls8, host_arch(), nullptr);
         V16_CHECK(!a1.ok() &&
                   std::string_view(a1.error).find("VERIFY_BANK_MISMATCH") !=
                       std::string_view::npos);
 
-        MachProgram bad_vec_param(arena);
-        bad_vec_param.num_params = 1;
-        [[maybe_unused]] const uint16_t unused_vp = bad_vec_param.new_vreg(VRegBank::Vec);
-        bad_vec_param.emit(MachInst{.op = MachOp::RetI64, .lhs = bad_vec_param.imm_i64(0)});
-        const CompiledArtifact a2 = compile_mach_program(bad_vec_param, host_arch(), nullptr);
+        MachProgram bad_lf32(arena);
+        const uint16_t bp2 = bad_lf32.imm_i64(0);
+        const uint16_t gd = bad_lf32.new_vreg(VRegBank::Gpr64);
+        bad_lf32.emit(MachInst{.op = MachOp::LoadF32AsF64, .dst = gd, .lhs = bp2});
+        bad_lf32.emit(MachInst{.op = MachOp::RetI64, .lhs = gd});
+        const CompiledArtifact a2 = compile_mach_program(bad_lf32, host_arch(), nullptr);
         V16_CHECK(!a2.ok() &&
-                  std::string_view(a2.error).find("VERIFY_PARAM_BANK_INVALID") !=
+                  std::string_view(a2.error).find("VERIFY_BANK_MISMATCH") !=
                       std::string_view::npos);
 
-        MachProgram bad_vec_arg(arena);
-        const uint16_t vv = bad_vec_arg.new_vreg(VRegBank::Vec);
-        const uint16_t ci =
-            bad_vec_arg.add_const_u64(reinterpret_cast<uint64_t>(&dummy_cold_helper), "hlp");
-        bad_vec_arg.emit(MachInst{.op = MachOp::CallConstPtrI64,
-                                  .num_call_args = 1,
-                                  .dst = bad_vec_arg.new_vreg(false),
-                                  .const_idx = ci,
-                                  .call_arg_off = bad_vec_arg.push_call_args({vv})});
-        const CompiledArtifact a3 = compile_mach_program(bad_vec_arg, host_arch(), nullptr);
+        MachProgram bad_sf32(arena);
+        const uint16_t bp3 = bad_sf32.imm_i64(0);
+        bad_sf32.emit(MachInst{.op = MachOp::StoreF64AsF32, .lhs = bp3, .rhs = bp3});
+        bad_sf32.emit(MachInst{.op = MachOp::RetI64, .lhs = bp3});
+        const CompiledArtifact a3 = compile_mach_program(bad_sf32, host_arch(), nullptr);
         V16_CHECK(!a3.ok() &&
-                  std::string_view(a3.error).find("VERIFY_CALL_ARG_BANK") !=
+                  std::string_view(a3.error).find("VERIFY_BANK_MISMATCH") !=
                       std::string_view::npos);
 
         MachProgram bad_op(arena);
@@ -1163,142 +1166,41 @@ void test_mach_ops_def_and_vreg_bank_contracts() {
                   std::string_view(a6.error).find("VERIFY_MISSING_FINAL_TERM") !=
                       std::string_view::npos);
 
-        auto make_vec_bin = [&](MachOp op, VecElem elem) {
-            MachProgram vp(arena);
-            const uint16_t z = vp.vec_splat(elem);
-            [[maybe_unused]] const uint16_t r = vp.vec_bin(op, elem, z, z);
-            vp.emit(MachInst{.op = MachOp::RetI64, .lhs = vp.imm_i64(0)});
-            return vp;
-        };
-
-        // SimdMode::None rejects Vec*; arch mismatches rejected deterministically.
+        // SimdMode / TargetArch mismatches rejected deterministically.
         {
-            MachProgram vp = make_vec_bin(MachOp::VecAdd, VecElem::F64);
-            const CompiledArtifact r =
-                compile_mach_program(vp, host_arch(), CompileOptions{.simd_mode = SimdMode::None});
-            V16_CHECK(!r.ok() &&
-                      std::string_view(r.error).find("VERIFY_SIMD_MODE_NONE") !=
-                          std::string_view::npos);
+            MachProgram sp(arena);
+            sp.emit(MachInst{.op = MachOp::RetI64, .lhs = sp.imm_i64(0)});
             const CompiledArtifact m1 = compile_mach_program(
-                vp, TargetArch::X86_64, CompileOptions{.simd_mode = SimdMode::Neon128});
+                sp, TargetArch::X86_64, CompileOptions{.simd_mode = SimdMode::Neon128});
             V16_CHECK(!m1.ok() &&
                       std::string_view(m1.error).find("VERIFY_SIMD_MODE_ARCH_MISMATCH") !=
                           std::string_view::npos);
             const CompiledArtifact m2 = compile_mach_program(
-                vp, TargetArch::ARM64, CompileOptions{.simd_mode = SimdMode::Avx2_256});
+                sp, TargetArch::ARM64, CompileOptions{.simd_mode = SimdMode::Avx2_256});
             V16_CHECK(!m2.ok() &&
                       std::string_view(m2.error).find("VERIFY_SIMD_MODE_ARCH_MISMATCH") !=
                           std::string_view::npos);
         }
 
-        // OOB VecElem (> F64) rejected with VERIFY_VEC_ELEM_OOB!
-        {
-            MachProgram bad_elem(arena);
-            const uint16_t r = bad_elem.new_vreg(VRegBank::Vec);
-            bad_elem.emit(MachInst{.op = MachOp::VecSplat, .aux = 2u, .dst = r});
-            bad_elem.emit(MachInst{.op = MachOp::RetI64, .lhs = bad_elem.imm_i64(0)});
-            const CompiledArtifact res = compile_mach_program(
-                bad_elem, TargetArch::ARM64, CompileOptions{.simd_mode = SimdMode::Neon128});
-            V16_CHECK(!res.ok() &&
-                      std::string_view(res.error).find("VERIFY_VEC_ELEM_OOB") !=
-                          std::string_view::npos);
-        }
+        MachProgram bad_si16(arena);
+        const uint16_t bp4 = bad_si16.imm_i64(0);
+        const uint16_t fv4 = bad_si16.imm_f64(1.5);
+        bad_si16.emit(MachInst{.op = MachOp::StoreI16, .lhs = bp4, .rhs = fv4});
+        bad_si16.emit(MachInst{.op = MachOp::RetI64, .lhs = bp4});
+        const CompiledArtifact a7 = compile_mach_program(bad_si16, host_arch(), nullptr);
+        V16_CHECK(!a7.ok() &&
+                  std::string_view(a7.error).find("VERIFY_BANK_MISMATCH") !=
+                      std::string_view::npos);
 
-        // VecMul, VecDiv, VecMin, VecMax strictly require VecElem::F64!
-        for (MachOp fp_op : {MachOp::VecMul, MachOp::VecDiv, MachOp::VecMin, MachOp::VecMax}) {
-            MachProgram vp = make_vec_bin(fp_op, VecElem::I64);
-            const CompiledArtifact r_arm = compile_mach_program(
-                vp, TargetArch::ARM64, CompileOptions{.simd_mode = SimdMode::Neon128});
-            const CompiledArtifact r_x64 = compile_mach_program(
-                vp, TargetArch::X86_64, CompileOptions{.simd_mode = SimdMode::Avx2_256});
-            V16_CHECK(!r_arm.ok() &&
-                      std::string_view(r_arm.error).find("VERIFY_VEC_FP_ELEM_INVALID") !=
-                          std::string_view::npos);
-            V16_CHECK(!r_x64.ok() &&
-                      std::string_view(r_x64.error).find("VERIFY_VEC_FP_ELEM_INVALID") !=
-                          std::string_view::npos);
-        }
-
-        // VecFma requires VecElem::F64, allow_fma = true, and non-Sse2_128!
-        {
-            MachProgram fma_p(arena);
-            const uint16_t z = fma_p.vec_splat(VecElem::F64);
-            [[maybe_unused]] const uint16_t r = fma_p.vec_fma(z, z, z);
-            fma_p.emit(MachInst{.op = MachOp::RetI64, .lhs = fma_p.imm_i64(0)});
-            V16_CHECK(!compile_mach_program(
-                           fma_p,
-                           TargetArch::ARM64,
-                           CompileOptions{.simd_mode = SimdMode::Neon128, .allow_fma = false})
-                           .ok());
-            V16_CHECK(compile_mach_program(
-                          fma_p,
-                          TargetArch::ARM64,
-                          CompileOptions{.simd_mode = SimdMode::Neon128, .allow_fma = true})
-                          .ok());
-            V16_CHECK(compile_mach_program(
-                          fma_p,
-                          TargetArch::X86_64,
-                          CompileOptions{.simd_mode = SimdMode::Avx2_256, .allow_fma = true})
-                          .ok());
-            V16_CHECK(!compile_mach_program(
-                           fma_p,
-                           TargetArch::X86_64,
-                           CompileOptions{.simd_mode = SimdMode::Sse2_128, .allow_fma = true})
-                           .ok());
-
-            MachProgram fma_i64(arena);
-            const uint16_t zi = fma_i64.vec_splat(VecElem::I64);
-            const uint16_t rf = fma_i64.new_vreg(VRegBank::Vec);
-            fma_i64.emit(MachInst{.op = MachOp::VecFma,
-                                  .aux = static_cast<uint8_t>(VecElem::I64),
-                                  .dst = rf,
-                                  .lhs = zi,
-                                  .rhs = zi,
-                                  .fn_vreg = zi});
-            fma_i64.emit(MachInst{.op = MachOp::RetI64, .lhs = fma_i64.imm_i64(0)});
-            const CompiledArtifact ri = compile_mach_program(
-                fma_i64,
-                TargetArch::ARM64,
-                CompileOptions{.simd_mode = SimdMode::Neon128, .allow_fma = true});
-            V16_CHECK(!ri.ok() &&
-                      std::string_view(ri.error).find("VERIFY_VEC_FMA_ELEM_INVALID") !=
-                          std::string_view::npos);
-        }
-
-        // VecReduceAdd(F64) strictly gated by allow_fp_reassoc
-        {
-            MachProgram red_p(arena);
-            const uint16_t z = red_p.vec_splat(VecElem::F64);
-            const uint16_t s = red_p.vec_reduce_add(VecElem::F64, z);
-            red_p.emit(MachInst{.op = MachOp::RetF64, .lhs = s});
-            V16_CHECK(
-                !compile_mach_program(
-                     red_p,
-                     TargetArch::ARM64,
-                     CompileOptions{.simd_mode = SimdMode::Neon128, .allow_fp_reassoc = false})
-                     .ok());
-            V16_CHECK(
-                compile_mach_program(
-                    red_p,
-                    TargetArch::ARM64,
-                    CompileOptions{.simd_mode = SimdMode::Neon128, .allow_fp_reassoc = true})
-                    .ok());
-        }
-
-        // VecSplat bank checks (F64 requires Fpr64, I64 requires Gpr64)
-        {
-            MachProgram sp_bad1(arena);
-            [[maybe_unused]] const uint16_t r1 =
-                sp_bad1.vec_splat(VecElem::F64, sp_bad1.imm_i64(1));
-            sp_bad1.emit(MachInst{.op = MachOp::RetI64, .lhs = sp_bad1.imm_i64(0)});
-            V16_CHECK(!compile_mach_program(sp_bad1, host_arch(), nullptr).ok());
-
-            MachProgram sp_bad2(arena);
-            [[maybe_unused]] const uint16_t r2 =
-                sp_bad2.vec_splat(VecElem::I64, sp_bad2.imm_f64(1.0));
-            sp_bad2.emit(MachInst{.op = MachOp::RetI64, .lhs = sp_bad2.imm_i64(0)});
-            V16_CHECK(!compile_mach_program(sp_bad2, host_arch(), nullptr).ok());
-        }
+        MachProgram bad_ls16(arena);
+        const uint16_t bp5 = bad_ls16.imm_i64(0);
+        const uint16_t fd5 = bad_ls16.new_vreg(VRegBank::Fpr64);
+        bad_ls16.emit(MachInst{.op = MachOp::LoadS16, .dst = fd5, .lhs = bp5});
+        bad_ls16.emit(MachInst{.op = MachOp::RetF64, .lhs = fd5});
+        const CompiledArtifact a8 = compile_mach_program(bad_ls16, host_arch(), nullptr);
+        V16_CHECK(!a8.ok() &&
+                  std::string_view(a8.error).find("VERIFY_BANK_MISMATCH") !=
+                      std::string_view::npos);
     }
 
     std::printf("  [OK] mach_ops.def (%zu ops), K_MACH_OP_TABLE, and VRegBank contracts passed!\n",
@@ -2294,418 +2196,323 @@ void test_mach_differential_oracle() {
         }
     }
 
-    // Category V: 64-bit Dual-ISA Vec* Differential Oracle (all 12 Vec* ops vs Oracle!)
+    // Category N: Narrow Scalar Memory Ops (`LoadS8`, `LoadS16`, `StoreI16`,
+    // `LoadF32AsF64`, `StoreF64AsF32`) Dual-ISA Encodings, Execution & Differential Oracle
     {
-        const SimdMode host_mode = default_simd_mode(host_arch());
-        const uint32_t vb = simd_vec_bytes(host_mode);
-        auto compile_and_check_vec = [&](const MachProgram& prog,
-                                         CompileOptions host_opts,
-                                         bool check_sse2 = true) {
-            {
-                InspectArtifact ins_a;
-                CompileOptions co = host_opts;
-                co.simd_mode = SimdMode::Neon128;
-                check_no_nops(compile_mach_program(prog, TargetArch::ARM64, co, &ins_a), ins_a);
-            }
-            {
-                InspectArtifact ins_x;
-                CompileOptions co = host_opts;
-                co.simd_mode = SimdMode::Avx2_256;
-                check_no_nops(compile_mach_program(prog, TargetArch::X86_64, co, &ins_x), ins_x);
-            }
-            if (check_sse2) {
-                InspectArtifact ins_s;
-                CompileOptions co = host_opts;
-                co.simd_mode = SimdMode::Sse2_128;
-                check_no_nops(compile_mach_program(prog, TargetArch::X86_64, co, &ins_s), ins_s);
-            }
-            return compile_mach_program(prog, host_arch(), host_opts, nullptr);
-        };
+        // N1: `LoadS8`, `LoadS16`, `StoreI16` (-128/-1/127, -32768/32767, neg/unaligned offsets)
+        {
+            dct8::lexical_scope scope;
+            CompileArena arena(scope);
+            MachProgram p(arena);
+            p.num_params = 3; // (uint8_t* mid, int64_t v_neg_unaligned, int64_t v_pos_aligned)
+            const uint16_t v_mid = p.new_vreg(VRegBank::Gpr64);
+            const uint16_t v_a16 = p.new_vreg(VRegBank::Gpr64);
+            const uint16_t v_b16 = p.new_vreg(VRegBank::Gpr64);
 
-        auto run_vec_prog = [&](const MachProgram& prog,
-                                CompileOptions host_opts,
-                                bool check_sse2,
-                                const uint8_t* in_a,
-                                const uint8_t* in_b,
-                                const uint8_t* in_c,
-                                int64_t s_i64,
-                                double s_f64,
-                                bool returns_f64 = false) {
-            const CompiledArtifact art = compile_and_check_vec(prog, host_opts, check_sse2);
-            V16_CHECK(art.ok());
-            ExecutableCode code = mat1(art, "orc_vec");
-            V16_CHECK(code.valid());
+            // Force high-GPR (`r8..r15`) StoreI16 to verify `0x66` precedes `REX` on x86_64.
+            uint16_t hi_g[8]{};
+            for (int k = 0; k < 8; ++k) {
+                hi_g[k] = p.bin_i64(MachOp::MulI64, v_a16, p.imm_i64(k + 2));
+            }
+            p.emit(MachInst{.op = MachOp::StoreI16, .lhs = v_mid, .rhs = v_a16, .imm32 = -3});
+            p.emit(MachInst{.op = MachOp::StoreI16, .lhs = v_mid, .rhs = v_b16, .imm32 = 6});
+            p.emit(MachInst{.op = MachOp::StoreI16, .lhs = v_mid, .rhs = hi_g[6], .imm32 = 11});
 
-            alignas(32) uint8_t j_out[256]{};
-            alignas(32) uint8_t o_out[256]{};
-            OracleOptions vopts = opts;
-            vopts.simd_mode = host_opts.simd_mode;
-            vopts.allow_fma = host_opts.allow_fma;
-            vopts.allow_fp_reassoc = host_opts.allow_fp_reassoc;
-
-            const uint64_t oargs[6] = {
-                reinterpret_cast<uintptr_t>(in_a),
-                reinterpret_cast<uintptr_t>(in_b),
-                reinterpret_cast<uintptr_t>(in_c),
-                reinterpret_cast<uintptr_t>(o_out),
-                static_cast<uint64_t>(s_i64),
-                std::bit_cast<uint64_t>(s_f64),
+            auto ld_s8 = [&](int32_t off) {
+                const uint16_t r = p.new_vreg(VRegBank::Gpr64);
+                p.emit(MachInst{.op = MachOp::LoadS8, .dst = r, .lhs = v_mid, .imm32 = off});
+                return r;
             };
-            const OracleResult orc = eval_mach_program_oracle(prog, oargs, vopts);
-            V16_CHECK(orc.ok);
+            auto ld_s16 = [&](int32_t off) {
+                const uint16_t r = p.new_vreg(VRegBank::Gpr64);
+                p.emit(MachInst{.op = MachOp::LoadS16, .dst = r, .lhs = v_mid, .imm32 = off});
+                return r;
+            };
 
-            uint64_t jit_bits = 0;
-            if (returns_f64) {
-                using FnF = double (*)(const uint8_t*, const uint8_t*, const uint8_t*, uint8_t*,
-                                       int64_t, double);
-                jit_bits = std::bit_cast<uint64_t>(
-                    code.entry_as<FnF>()(in_a, in_b, in_c, j_out, s_i64, s_f64));
-            } else {
-                using FnI = int64_t (*)(const uint8_t*, const uint8_t*, const uint8_t*, uint8_t*,
-                                        int64_t, double);
-                jit_bits = static_cast<uint64_t>(
-                    code.entry_as<FnI>()(in_a, in_b, in_c, j_out, s_i64, s_f64));
-            }
-            assert_bits_eq(jit_bits, orc.val0);
-            V16_CHECK(std::memcmp(j_out, o_out, sizeof(j_out)) == 0);
-            ++total_progs;
-            ++total_runs;
-        };
+            const uint16_t b_m128 = ld_s8(-16);
+            const uint16_t b_m1 = ld_s8(-15);
+            const uint16_t b_p127 = ld_s8(1);
+            const uint16_t b_far = ld_s8(300);
+            const uint16_t h_m3 = ld_s16(-3);
+            const uint16_t h_p3 = ld_s16(3);
+            const uint16_t h_p6 = ld_s16(6);
+            const uint16_t h_p11 = ld_s16(11);
 
-        // V1: Full F64 suite — Load, Store, Splat(zero+scalar), Mov, Add, Sub, Mul, Div,
-        // strict Min/Max (NaN & +/-0.0!), and 32B FrameSlot round-trip.
-        {
-            dct8::lexical_scope scope;
-            CompileArena arena(scope);
-            MachProgram p(arena);
-            p.num_params = 6;
-            const uint16_t pa = p.new_vreg(VRegBank::Gpr64);
-            const uint16_t pb = p.new_vreg(VRegBank::Gpr64);
-            const uint16_t pc = p.new_vreg(VRegBank::Gpr64);
-            const uint16_t po = p.new_vreg(VRegBank::Gpr64);
-            [[maybe_unused]] const uint16_t si = p.new_vreg(VRegBank::Gpr64);
-            const uint16_t sf = p.new_vreg(VRegBank::Fpr64);
+            uint16_t acc = p.bin_i64(MachOp::AddI64, b_m128, p.sh_imm(ShiftKind::ShrU, b_m128, 48));
+            acc = p.bin_i64(MachOp::AddI64, acc, p.bin_i64(MachOp::MulI64, b_m1, p.imm_i64(17)));
+            acc = p.bin_i64(MachOp::AddI64, acc, b_p127);
+            acc = p.bin_i64(MachOp::AddI64, acc, b_far);
+            acc = p.bin_i64(MachOp::AddI64, acc, p.bin_i64(MachOp::XorI64, h_m3, h_p3));
+            acc = p.bin_i64(MachOp::AddI64, acc, p.sh_imm(ShiftKind::ShrU, h_m3, 48));
+            acc = p.bin_i64(MachOp::AddI64, acc, p.bin_i64(MachOp::SubI64, h_p6, h_p11));
+            for (int k = 0; k < 8; ++k) acc = p.bin_i64(MachOp::AddI64, acc, hi_g[k]);
+            for (int k = 0; k < 6; ++k) acc = p.bin_i64(MachOp::XorI64, acc, hi_g[k]);
+            p.emit(MachInst{.op = MachOp::RetI64, .lhs = acc});
 
-            const FrameSlot fslot32 = p.alloc_slot(64, 32);
-            const uint16_t sp32 = p.slot_addr(fslot32, 0);
-            const uint16_t va = p.vec_load(VecElem::F64, pa, 0);
-            const uint16_t vb_v = p.vec_load(VecElem::F64, pb, 0);
-            const uint16_t vc = p.vec_load(VecElem::F64, pc, 0);
-            const uint16_t vs = p.vec_splat(VecElem::F64, sf);
-            const uint16_t vz = p.vec_splat(VecElem::F64);
-            const uint16_t vmv = p.new_vreg(VRegBank::Vec);
-            p.emit(MachInst{.op = MachOp::VecMov,
-                            .aux = static_cast<uint8_t>(VecElem::F64),
-                            .dst = vmv,
-                            .lhs = va});
-
-            const uint16_t vadd = p.vec_bin(MachOp::VecAdd, VecElem::F64, vmv, vb_v);
-            const uint16_t vsub = p.vec_bin(MachOp::VecSub, VecElem::F64, vadd, vs);
-            const uint16_t vmul = p.vec_bin(MachOp::VecMul, VecElem::F64, vsub, vc);
-            const uint16_t vdenom = p.vec_bin(MachOp::VecAdd, VecElem::F64, vs, vz);
-            const uint16_t vdiv = p.vec_bin(MachOp::VecDiv, VecElem::F64, vmul, vdenom);
-            const uint16_t vmin = p.vec_bin(MachOp::VecMin, VecElem::F64, va, vb_v);
-            const uint16_t vmax = p.vec_bin(MachOp::VecMax, VecElem::F64, va, vb_v);
-
-            p.vec_store(VecElem::F64, sp32, 0, vmin);
-            const uint16_t vrl = p.vec_load(VecElem::F64, sp32, 0);
-
-            p.vec_store(VecElem::F64, po, 0, vdiv);
-            p.vec_store(VecElem::F64, po, static_cast<int32_t>(vb), vmin);
-            p.vec_store(VecElem::F64, po, static_cast<int32_t>(vb * 2u), vmax);
-            p.vec_store(VecElem::F64, po, static_cast<int32_t>(vb * 3u), vrl);
-            p.emit(MachInst{.op = MachOp::RetI64, .lhs = p.imm_i64(777)});
-
-            alignas(32) double a_vals[4] = {
-                -0.0, 1.0, std::numeric_limits<double>::quiet_NaN(), +0.0};
-            alignas(32) double b_vals[4] = {
-                +0.0, std::numeric_limits<double>::quiet_NaN(), 1.0, -0.0};
-            alignas(32) double c_vals[4] = {2.5, -3.25, 0.5, 4.0};
-            run_vec_prog(
-                p,
-                CompileOptions{
-                    .simd_mode = host_mode, .allow_fma = false, .allow_fp_reassoc = false},
-                true,
-                reinterpret_cast<const uint8_t*>(a_vals),
-                reinterpret_cast<const uint8_t*>(b_vals),
-                reinterpret_cast<const uint8_t*>(c_vals),
-                0,
-                1.5);
-            run_vec_prog(
-                p,
-                CompileOptions{
-                    .simd_mode = host_mode, .allow_fma = false, .allow_fp_reassoc = true},
-                true,
-                reinterpret_cast<const uint8_t*>(a_vals),
-                reinterpret_cast<const uint8_t*>(b_vals),
-                reinterpret_cast<const uint8_t*>(c_vals),
-                0,
-                1.5);
-        }
-
-        // V2: VecFma (FMA + FNMA) + VecReduceAdd(F64) including exact `-0.0` reduction identity!
-        {
-            dct8::lexical_scope scope;
-            CompileArena arena(scope);
-            MachProgram p(arena);
-            p.ret_kind = RetKind::F64;
-            p.num_params = 6;
-            const uint16_t pa = p.new_vreg(VRegBank::Gpr64);
-            const uint16_t pb = p.new_vreg(VRegBank::Gpr64);
-            const uint16_t pc = p.new_vreg(VRegBank::Gpr64);
-            const uint16_t po = p.new_vreg(VRegBank::Gpr64);
-            [[maybe_unused]] const uint16_t si = p.new_vreg(VRegBank::Gpr64);
-            const uint16_t sf = p.new_vreg(VRegBank::Fpr64);
-
-            const uint16_t va = p.vec_load(VecElem::F64, pa, 0);
-            const uint16_t vb_v = p.vec_load(VecElem::F64, pb, 0);
-            const uint16_t vc = p.vec_load(VecElem::F64, pc, 0);
-            const uint16_t vf = p.vec_fma(va, vb_v, vc, false);
-            const uint16_t vn = p.vec_fma(va, vb_v, vc, true);
-            p.vec_store(VecElem::F64, po, 0, vf);
-            p.vec_store(VecElem::F64, po, static_cast<int32_t>(vb), vn);
-            const uint16_t vnz = p.vec_splat(VecElem::F64, sf);
-            const uint16_t vsum = p.vec_reduce_add(VecElem::F64, vnz);
-            p.emit(MachInst{.op = MachOp::RetF64, .lhs = vsum});
-
-            const double p27 = 1.0 + std::ldexp(1.0, -27);
-            const double m27 = 1.0 - std::ldexp(1.0, -27);
-            alignas(32) double a_vals[4] = {p27, 1.5, -2.25, 3.75};
-            alignas(32) double b_vals[4] = {m27, 2.5, 4.0, -0.5};
-            alignas(32) double c_vals[4] = {-1.0, 0.125, 10.0, 1.0};
-            if (host_mode != SimdMode::Sse2_128) {
-                run_vec_prog(p,
-                             CompileOptions{.simd_mode = host_mode,
-                                            .allow_fma = true,
-                                            .allow_fp_reassoc = true},
-                             false,
-                             reinterpret_cast<const uint8_t*>(a_vals),
-                             reinterpret_cast<const uint8_t*>(b_vals),
-                             reinterpret_cast<const uint8_t*>(c_vals),
-                             0,
-                             -0.0,
-                             true);
-            } else {
-                alignas(32) uint8_t o_out[256]{};
-                OracleOptions vopts = opts;
-                vopts.simd_mode = SimdMode::Avx2_256;
-                vopts.allow_fma = true;
-                vopts.allow_fp_reassoc = true;
-                const uint64_t oargs[6] = {reinterpret_cast<uintptr_t>(a_vals),
-                                           reinterpret_cast<uintptr_t>(b_vals),
-                                           reinterpret_cast<uintptr_t>(c_vals),
-                                           reinterpret_cast<uintptr_t>(o_out),
-                                           0ULL,
-                                           std::bit_cast<uint64_t>(-0.0)};
-                V16_CHECK(eval_mach_program_oracle(p, oargs, vopts).ok);
-            }
-        }
-
-        // V3 (30 seeded fuzzed 64-bit Vec* programs): random F64 + I64 DAGs + FMA + ReduceAdd
-        {
-            constexpr size_t kVecFuzz = 30;
-            for (size_t tc = 0; tc < kVecFuzz; ++tc) {
-                dct8::lexical_scope scope;
-                CompileArena arena(scope);
-                MachProgram p(arena);
-                p.num_params = 6;
-                const uint16_t pa = p.new_vreg(VRegBank::Gpr64);
-                const uint16_t pb = p.new_vreg(VRegBank::Gpr64);
-                const uint16_t pc = p.new_vreg(VRegBank::Gpr64);
-                const uint16_t po = p.new_vreg(VRegBank::Gpr64);
-                const uint16_t si = p.new_vreg(VRegBank::Gpr64);
-                const uint16_t sf = p.new_vreg(VRegBank::Fpr64);
-
-                const bool use_fma = (host_mode != SimdMode::Sse2_128) && ((tc & 1u) == 0u);
-                const bool use_reassoc = ((tc % 3u) == 0u);
-                const bool sse2_ok = !use_fma;
-
-                std::vector<uint16_t> fpool = {
-                    p.vec_load(VecElem::F64, pa, 0),
-                    p.vec_load(VecElem::F64, pb, 0),
-                    p.vec_load(VecElem::F64, pc, 0),
-                    p.vec_splat(VecElem::F64, sf),
-                    p.vec_splat(VecElem::F64),
-                };
-                std::vector<uint16_t> ipool = {
-                    p.vec_load(VecElem::I64, pa, 0),
-                    p.vec_load(VecElem::I64, pb, 0),
-                    p.vec_splat(VecElem::I64, si),
-                    p.vec_splat(VecElem::I64),
-                };
-
-                const uint32_t steps = 10u + rng.range(10u);
-                for (uint32_t s = 0; s < steps; ++s) {
-                    const uint16_t fa = fpool[rng.range(static_cast<uint32_t>(fpool.size()))];
-                    const uint16_t fb = fpool[rng.range(static_cast<uint32_t>(fpool.size()))];
-                    const uint16_t fc = fpool[rng.range(static_cast<uint32_t>(fpool.size()))];
-                    const uint16_t ia = ipool[rng.range(static_cast<uint32_t>(ipool.size()))];
-                    const uint16_t ib = ipool[rng.range(static_cast<uint32_t>(ipool.size()))];
-                    switch (rng.range(9u)) {
-                        case 0: fpool.push_back(p.vec_bin(MachOp::VecAdd, VecElem::F64, fa, fb)); break;
-                        case 1: fpool.push_back(p.vec_bin(MachOp::VecSub, VecElem::F64, fa, fb)); break;
-                        case 2: fpool.push_back(p.vec_bin(MachOp::VecMul, VecElem::F64, fa, fb)); break;
-                        case 3: fpool.push_back(p.vec_bin(MachOp::VecMin, VecElem::F64, fa, fb)); break;
-                        case 4: fpool.push_back(p.vec_bin(MachOp::VecMax, VecElem::F64, fa, fb)); break;
-                        case 5: {
-                            if (use_fma) {
-                                fpool.push_back(p.vec_fma(fa, fb, fc, (rng.range(2u) == 1u)));
-                            } else {
-                                const uint16_t c25 = p.vec_splat(VecElem::F64, p.imm_f64(2.5));
-                                const uint16_t d = p.vec_bin(MachOp::VecAdd, VecElem::F64, c25, fb);
-                                fpool.push_back(p.vec_bin(MachOp::VecDiv, VecElem::F64, fa, d));
-                            }
-                            break;
-                        }
-                        case 6:
-                            ipool.push_back(p.vec_bin(MachOp::VecAdd, VecElem::I64, ia, ib));
-                            break;
-                        case 7:
-                            ipool.push_back(p.vec_bin(MachOp::VecSub, VecElem::I64, ia, ib));
-                            break;
-                        default: {
-                            const uint16_t mv = p.new_vreg(VRegBank::Vec);
-                            p.emit(MachInst{.op = MachOp::VecMov,
-                                            .aux = static_cast<uint8_t>(VecElem::I64),
-                                            .dst = mv,
-                                            .lhs = ia});
-                            ipool.push_back(mv);
-                            break;
-                        }
-                    }
+            auto arm_word = [](const std::string& hx) noexcept -> uint32_t {
+                uint32_t w = 0;
+                for (size_t k = 0; k < 4 && k * 2 + 1 < hx.size(); ++k) {
+                    const std::string sub = hx.substr(k * 2, 2);
+                    const auto b = static_cast<uint32_t>(std::strtoul(sub.c_str(), nullptr, 16));
+                    w |= (b << (k * 8u));
                 }
-                p.vec_store(VecElem::F64, po, 0, fpool.back());
-                p.vec_store(VecElem::I64, po, static_cast<int32_t>(vb), ipool.back());
-                uint16_t res = p.vec_reduce_add(VecElem::I64, ipool.back());
-                if (use_reassoc) {
-                    const uint16_t rf = p.vec_reduce_add(VecElem::F64, fpool.back());
-                    const uint16_t fb = p.new_vreg(VRegBank::Gpr64);
-                    p.emit(MachInst{.op = MachOp::BitcastF64ToI64, .dst = fb, .lhs = rf});
-                    res = p.bin_i64(MachOp::XorI64, res, fb);
-                }
-                p.emit(MachInst{.op = MachOp::RetI64, .lhs = res});
-
-                alignas(32) double fa_in[4]{};
-                alignas(32) double fb_in[4]{};
-                alignas(32) double fc_in[4]{};
-                for (int k = 0; k < 4; ++k) {
-                    fa_in[k] = static_cast<double>(rng.signed_range(-40, 40)) * 0.25;
-                    fb_in[k] = static_cast<double>(rng.signed_range(1, 40)) * 0.25;
-                    fc_in[k] = static_cast<double>(rng.signed_range(-40, 40)) * 0.25;
-                }
-                run_vec_prog(p,
-                             CompileOptions{.simd_mode = host_mode,
-                                            .allow_fma = use_fma,
-                                            .allow_fp_reassoc = use_reassoc},
-                             sse2_ok,
-                             reinterpret_cast<const uint8_t*>(fa_in),
-                             reinterpret_cast<const uint8_t*>(fb_in),
-                             reinterpret_cast<const uint8_t*>(fc_in),
-                             rng.signed_range(-500, 500),
-                             static_cast<double>(rng.signed_range(-20, 20)) * 0.5);
-            }
-        }
-
-        // V4: High Vec pressure (>20 simultaneously live Vec vregs across a 10-arg external call)
-        {
-            dct8::lexical_scope scope;
-            CompileArena arena(scope);
-            MachProgram p(arena);
-            p.num_params = 6;
-            const uint16_t pa = p.new_vreg(VRegBank::Gpr64);
-            const uint16_t pb = p.new_vreg(VRegBank::Gpr64);
-            [[maybe_unused]] const uint16_t pc = p.new_vreg(VRegBank::Gpr64);
-            const uint16_t po = p.new_vreg(VRegBank::Gpr64);
-            const uint16_t si = p.new_vreg(VRegBank::Gpr64);
-            [[maybe_unused]] const uint16_t sf = p.new_vreg(VRegBank::Fpr64);
-
-            constexpr int kLiveVecs = 22;
-            uint16_t vs[kLiveVecs]{};
-            for (int k = 0; k < kLiveVecs; ++k) {
-                const uint16_t v0 = p.vec_load(VecElem::I64, (k & 1) ? pb : pa, 0);
-                const uint16_t sp_i = p.vec_splat(VecElem::I64, p.add_imm(si, k * 7));
-                vs[k] = p.vec_bin(MachOp::VecAdd, VecElem::I64, v0, sp_i);
-            }
-            const uint16_t ci =
-                p.add_const_u64(reinterpret_cast<uint64_t>(&oracle_helper_10gpr), "h10");
-            const uint16_t a_arr[10] = {
-                p.imm_i64(1), p.imm_i64(2), p.imm_i64(3), p.imm_i64(4), p.imm_i64(5),
-                p.imm_i64(6), p.imm_i64(7), p.imm_i64(8), p.imm_i64(9), si};
-            const uint16_t cres = p.new_vreg(VRegBank::Gpr64);
-            p.emit(MachInst{.op = MachOp::CallConstPtrI64,
-                            .num_call_args = 10,
-                            .dst = cres,
-                            .const_idx = ci,
-                            .call_arg_off = p.push_call_args(a_arr)});
-
-            uint16_t acc = vs[0];
-            for (int k = 1; k < kLiveVecs; ++k) {
-                acc = p.vec_bin(MachOp::VecAdd, VecElem::I64, acc, vs[k]);
-            }
-            p.vec_store(VecElem::I64, po, 0, acc);
-            const uint16_t vsum = p.vec_reduce_add(VecElem::I64, acc);
-            p.emit(MachInst{.op = MachOp::RetI64, .lhs = p.bin_i64(MachOp::AddI64, vsum, cres)});
-
-            alignas(32) int64_t qa[4] = {10, 20, 30, 40};
-            alignas(32) int64_t qb[4] = {-5, 15, -25, 35};
-            run_vec_prog(p,
-                         CompileOptions{.simd_mode = host_mode},
-                         true,
-                         reinterpret_cast<const uint8_t*>(qa),
-                         reinterpret_cast<const uint8_t*>(qb),
-                         reinterpret_cast<const uint8_t*>(qb),
-                         13,
-                         0.0);
-
+                return w;
+            };
             {
                 InspectArtifact ins_a;
-                const CompiledArtifact art_a = compile_mach_program(
-                    p, TargetArch::ARM64, CompileOptions{.simd_mode = SimdMode::Neon128}, &ins_a);
-                check_no_nops(art_a, ins_a);
-                bool saw_save_q = false;
-                bool saw_callee_q = false;
+                check_no_nops(compile_mach_program(p, TargetArch::ARM64, &ins_a), ins_a);
+                bool sc_sb = false, un_sb = false, sc_sh = false, un_sh = false;
+                bool sc_st = false, un_st = false;
                 for (const auto& d : ins_a.disasm) {
-                    if (d.mnemonic == "save caller_q") saw_save_q = true;
-                    if (d.mnemonic == "str callee_q") saw_callee_q = true;
+                    const uint32_t w = arm_word(d.hex_bytes);
+                    if ((w & 0xFFC00000u) == 0x39800000u) sc_sb = true;
+                    if ((w & 0xFFE00000u) == 0x38800000u) un_sb = true;
+                    if ((w & 0xFFC00000u) == 0x79800000u) sc_sh = true;
+                    if ((w & 0xFFE00000u) == 0x78800000u) un_sh = true;
+                    if ((w & 0xFFC00000u) == 0x79000000u) sc_st = true;
+                    if ((w & 0xFFE00000u) == 0x78000000u) un_st = true;
                 }
-                V16_CHECK(saw_save_q && saw_callee_q);
+                V16_CHECK(sc_sb && un_sb && sc_sh && un_sh && sc_st && un_st);
             }
             {
                 InspectArtifact ins_x;
-                const CompiledArtifact art_x = compile_mach_program(
-                    p, TargetArch::X86_64, CompileOptions{.simd_mode = SimdMode::Avx2_256}, &ins_x);
-                check_no_nops(art_x, ins_x);
-                bool saw_align32 = false;
-                bool saw_vzu = false;
+                check_no_nops(compile_mach_program(p, TargetArch::X86_64, &ins_x), ins_x);
+                int cnt_s8 = 0, cnt_s16 = 0, cnt_st16 = 0, cnt_st16_rex = 0;
                 for (const auto& d : ins_x.disasm) {
-                    if (d.mnemonic == "and rsp, -32" && d.hex_bytes == "4883e4e0") {
-                        saw_align32 = true;
+                    if (d.mnemonic == "movsx s8" &&
+                        d.hex_bytes.find("0fbe") != std::string::npos) {
+                        ++cnt_s8;
                     }
-                    if (d.mnemonic == "vzeroupper" && d.hex_bytes == "c5f877") saw_vzu = true;
+                    if (d.mnemonic == "movsx s16" &&
+                        d.hex_bytes.find("0fbf") != std::string::npos) {
+                        ++cnt_s16;
+                    }
+                    if (d.mnemonic == "mov [m],r16") {
+                        V16_CHECK(d.hex_bytes.starts_with("66"));
+                        ++cnt_st16;
+                        if (d.hex_bytes.size() >= 6 && d.hex_bytes[2] == '4') ++cnt_st16_rex;
+                    }
                 }
-                V16_CHECK(saw_align32 && saw_vzu);
+                V16_CHECK(cnt_s8 == 4 && cnt_s16 == 4 && cnt_st16 == 3 && cnt_st16_rex >= 1);
+            }
+
+            ExecutableCode code = mat1(compile_mach_program(p, host_arch(), nullptr), "orc_n1");
+            V16_CHECK(code.valid());
+            using N1Fn = int64_t (*)(uint8_t*, int64_t, int64_t);
+            const int64_t a_vals[3] = {int64_t{-32768} | (int64_t{0x5A5A} << 16), -1, 32767};
+            const int64_t b_vals[3] = {32767, -32768, -1};
+            for (size_t k = 0; k < 3; ++k) {
+                uint8_t jbuf[512];
+                uint8_t obuf[512];
+                std::memset(jbuf, 0xA5, sizeof(jbuf));
+                uint8_t* jmid = jbuf + 128;
+                jmid[-16] = static_cast<uint8_t>(int8_t{-128});
+                jmid[-15] = static_cast<uint8_t>(int8_t{-1});
+                jmid[1] = static_cast<uint8_t>(int8_t{127});
+                jmid[300] = static_cast<uint8_t>(int8_t{-42});
+                const int16_t pre = (k == 0) ? int16_t{32767} : int16_t{-32768};
+                std::memcpy(jmid + 3, &pre, sizeof(pre));
+                std::memcpy(obuf, jbuf, sizeof(jbuf));
+
+                const uint64_t oargs[3] = {reinterpret_cast<uintptr_t>(obuf + 128),
+                                           static_cast<uint64_t>(a_vals[k]),
+                                           static_cast<uint64_t>(b_vals[k])};
+                const OracleResult orc = eval_mach_program_oracle(p, oargs, opts);
+                V16_CHECK(orc.ok);
+                const uint64_t jit =
+                    static_cast<uint64_t>(code.entry_as<N1Fn>()(jmid, a_vals[k], b_vals[k]));
+                assert_bits_eq(jit, orc.val0);
+                V16_CHECK(std::memcmp(jbuf, obuf, sizeof(jbuf)) == 0);
+                V16_CHECK(jmid[-4] == 0xA5u && jmid[-1] == 0xA5u);
+                ++total_runs;
+            }
+            ++total_progs;
+        }
+
+        // N2: `LoadF32AsF64` & `StoreF64AsF32` (f32 rounding, 3.5e38->inf, -0.0, NaN,
+        // non-destructive Fpr64 `rhs`, SSE vs VEX-128 x86_64 & ARM64 encodings)
+        {
+            dct8::lexical_scope scope;
+            CompileArena arena(scope);
+            MachProgram pf(arena);
+            pf.ret_kind = RetKind::F64;
+            pf.num_params = 2; // (uint8_t* mid, double v_src)
+            const uint16_t v_mid = pf.new_vreg(VRegBank::Gpr64);
+            const uint16_t v_src = pf.new_vreg(VRegBank::Fpr64);
+
+            pf.emit(MachInst{.op = MachOp::StoreF64AsF32, .lhs = v_mid, .rhs = v_src, .imm32 = -5});
+            pf.emit(MachInst{.op = MachOp::StoreF64AsF32, .lhs = v_mid, .rhs = v_src, .imm32 = 8});
+            const uint16_t rl_neg = pf.new_vreg(VRegBank::Fpr64);
+            pf.emit(
+                MachInst{.op = MachOp::LoadF32AsF64, .dst = rl_neg, .lhs = v_mid, .imm32 = -5});
+            const uint16_t rl_pre = pf.new_vreg(VRegBank::Fpr64);
+            pf.emit(MachInst{.op = MachOp::LoadF32AsF64, .dst = rl_pre, .lhs = v_mid, .imm32 = 3});
+            const uint16_t rl_pos = pf.new_vreg(VRegBank::Fpr64);
+            pf.emit(MachInst{.op = MachOp::LoadF32AsF64, .dst = rl_pos, .lhs = v_mid, .imm32 = 8});
+
+            pf.st_f64(v_mid, 16, v_src);
+            pf.st_f64(v_mid, 24, rl_neg);
+            pf.st_f64(v_mid, 32, rl_pre);
+            pf.st_f64(v_mid, 40, rl_pos);
+            pf.emit(MachInst{.op = MachOp::RetF64, .lhs = v_src});
+
+            {
+                InspectArtifact ins_a;
+                check_no_nops(compile_mach_program(pf, TargetArch::ARM64, &ins_a), ins_a);
+                bool sc_lds = false, un_lds = false, cvt_ds = false;
+                bool cvt_sd16 = false, sc_sts = false, un_sts = false;
+                for (const auto& d : ins_a.disasm) {
+                    if (d.mnemonic == "ldr s" && d.hex_bytes.ends_with("bd")) sc_lds = true;
+                    if (d.mnemonic == "ldr s" && d.hex_bytes.ends_with("bc")) un_lds = true;
+                    if (d.mnemonic == "fcvt d, s") cvt_ds = true;
+                    if (d.mnemonic == "fcvt s16, d") {
+                        const std::string b0 = d.hex_bytes.substr(0, 2);
+                        if ((std::strtoul(b0.c_str(), nullptr, 16) & 0x1Fu) == 16u) cvt_sd16 = true;
+                    }
+                    if (d.mnemonic == "str s" && d.hex_bytes.ends_with("bd")) sc_sts = true;
+                    if (d.mnemonic == "str s" && d.hex_bytes.ends_with("bc")) un_sts = true;
+                }
+                V16_CHECK(sc_lds && un_lds && cvt_ds && cvt_sd16 && sc_sts && un_sts);
             }
             {
-                InspectArtifact ins_s;
-                const CompiledArtifact art_s = compile_mach_program(
-                    p, TargetArch::X86_64, CompileOptions{.simd_mode = SimdMode::Sse2_128}, &ins_s);
-                check_no_nops(art_s, ins_s);
-                bool saw_align32 = false;
-                bool saw_vzu = false;
-                bool saw_vec_spill = false;
-                bool saw_vec_save = false;
-                for (const auto& d : ins_s.disasm) {
-                    if (d.mnemonic == "and rsp, -32") saw_align32 = true;
-                    if (d.mnemonic == "vzeroupper") saw_vzu = true;
-                    if (d.mnemonic == "st spill vec") saw_vec_spill = true;
-                    if (d.mnemonic == "save caller_vec") saw_vec_save = true;
+                InspectArtifact ins_sse;
+                InspectArtifact ins_vex;
+                check_no_nops(compile_mach_program(
+                                  pf, TargetArch::X86_64,
+                                  CompileOptions{.simd_mode = SimdMode::Sse2_128}, &ins_sse),
+                              ins_sse);
+                check_no_nops(compile_mach_program(
+                                  pf, TargetArch::X86_64,
+                                  CompileOptions{.simd_mode = SimdMode::Avx2_256}, &ins_vex),
+                              ins_vex);
+                int sse_ld = 0, sse_cvt = 0, sse_st = 0;
+                for (const auto& d : ins_sse.disasm) {
+                    V16_CHECK(!d.hex_bytes.starts_with("c4") && !d.hex_bytes.starts_with("c5"));
+                    if (d.mnemonic == "cvtss2sd xmm,[m]" && d.hex_bytes.starts_with("f3")) ++sse_ld;
+                    if (d.mnemonic == "cvtsd2ss" && d.hex_bytes.starts_with("f2")) ++sse_cvt;
+                    if (d.mnemonic == "movss [m],xmm" && d.hex_bytes.starts_with("f3")) ++sse_st;
                 }
-                V16_CHECK(!saw_align32 && !saw_vzu && saw_vec_spill && saw_vec_save);
+                V16_CHECK(sse_ld == 3 && sse_cvt == 2 && sse_st == 2);
+
+                int vex_ld = 0, vex_cvt = 0, vex_st = 0;
+                for (const auto& d : ins_vex.disasm) {
+                    const bool is_vex =
+                        d.hex_bytes.starts_with("c4") || d.hex_bytes.starts_with("c5");
+                    if (d.mnemonic == "vcvtss2sd xmm,[m]" && is_vex) ++vex_ld;
+                    if (d.mnemonic == "vcvtsd2ss" && is_vex) ++vex_cvt;
+                    if (d.mnemonic == "vmovss [m],xmm" && is_vex) ++vex_st;
+                }
+                V16_CHECK(vex_ld == 3 && vex_cvt == 2 && vex_st == 2);
             }
+
+            ExecutableCode code = mat1(compile_mach_program(pf, host_arch(), nullptr), "orc_n2");
+            V16_CHECK(code.valid());
+            using N2Fn = double (*)(uint8_t*, double);
+            const double cases[8] = {
+                1.0 + 0x1p-40,
+                1.0 + 0x1p-24,
+                (1.0 + 0x1p-23) + 0x1p-24,
+                3.5e38,
+                -3.5e38,
+                -0.0,
+                +0.0,
+                std::numeric_limits<double>::quiet_NaN(),
+            };
+            const float pre_f32[4] = {-0.0f, -12.375f, std::numeric_limits<float>::infinity(),
+                                      std::numeric_limits<float>::quiet_NaN()};
+            for (size_t k = 0; k < 8; ++k) {
+                uint8_t jbuf[128];
+                uint8_t obuf[128];
+                std::memset(jbuf, 0x5C, sizeof(jbuf));
+                uint8_t* jmid = jbuf + 32;
+                std::memcpy(jmid + 3, &pre_f32[k & 3u], sizeof(float));
+                std::memcpy(obuf, jbuf, sizeof(jbuf));
+
+                const double src_v = cases[k];
+                const uint64_t src_bits = std::bit_cast<uint64_t>(src_v);
+                const uint64_t oargs[2] = {reinterpret_cast<uintptr_t>(obuf + 32), src_bits};
+                const OracleResult orc = eval_mach_program_oracle(pf, oargs, opts);
+                V16_CHECK(orc.ok && orc.ret_kind == RetKind::F64);
+                const double jit_d = code.entry_as<N2Fn>()(jmid, src_v);
+                const uint64_t jit_ret = std::bit_cast<uint64_t>(jit_d);
+                assert_bits_eq(jit_ret, src_bits);
+                assert_bits_eq(jit_ret, orc.val0);
+                V16_CHECK(std::memcmp(jbuf, obuf, sizeof(jbuf)) == 0);
+                float st_f = 0.0f;
+                uint64_t rl_b = 0;
+                std::memcpy(&st_f, jmid + 8, sizeof(st_f));
+                std::memcpy(&rl_b, jmid + 24, sizeof(rl_b));
+                if (k == 1) V16_CHECK(st_f == 1.0f);
+                if (k == 2) V16_CHECK(st_f == (1.0f + 0x1p-22f));
+                if (k == 3) V16_CHECK(std::isinf(st_f) && st_f > 0.0f);
+                if (k == 5) {
+                    V16_CHECK(std::bit_cast<uint32_t>(st_f) == 0x80000000u);
+                    V16_CHECK(rl_b == 0x8000000000000000ULL);
+                }
+                if (k == 7) V16_CHECK(std::isnan(st_f));
+                ++total_runs;
+            }
+            ++total_progs;
+        }
+
+        // N3: Spilled GPR (>20) + FPR (>28) pressure across all 5 narrow scalar ops
+        {
+            dct8::lexical_scope scope;
+            CompileArena arena(scope);
+            MachProgram ps(arena);
+            ps.num_params = 3; // (uint8_t* mid, int64_t s_i, double s_f)
+            const uint16_t p_mid = ps.new_vreg(VRegBank::Gpr64);
+            const uint16_t p_si = ps.new_vreg(VRegBank::Gpr64);
+            const uint16_t p_sf = ps.new_vreg(VRegBank::Fpr64);
+
+            uint16_t gs[22]{};
+            uint16_t fs[28]{};
+            for (int k = 0; k < 22; ++k) gs[k] = ps.add_imm(p_si, k * 17 - 100);
+            for (int k = 0; k < 28; ++k) {
+                fs[k] = ps.bin_f64(MachOp::AddF64, p_sf, ps.imm_f64(static_cast<double>(k) * 0.5));
+            }
+            ps.emit(MachInst{.op = MachOp::StoreI16, .lhs = p_mid, .rhs = gs[21], .imm32 = -2});
+            ps.emit(
+                MachInst{.op = MachOp::StoreF64AsF32, .lhs = p_mid, .rhs = fs[27], .imm32 = 4});
+            const uint16_t r_s8 = ps.new_vreg(VRegBank::Gpr64);
+            ps.emit(MachInst{.op = MachOp::LoadS8, .dst = r_s8, .lhs = p_mid, .imm32 = -1});
+            const uint16_t r_s16 = ps.new_vreg(VRegBank::Gpr64);
+            ps.emit(MachInst{.op = MachOp::LoadS16, .dst = r_s16, .lhs = p_mid, .imm32 = -2});
+            const uint16_t r_f32 = ps.new_vreg(VRegBank::Fpr64);
+            ps.emit(MachInst{.op = MachOp::LoadF32AsF64, .dst = r_f32, .lhs = p_mid, .imm32 = 4});
+
+            uint16_t gsum = ps.bin_i64(MachOp::AddI64, r_s8, r_s16);
+            for (int k = 0; k < 22; ++k) gsum = ps.bin_i64(MachOp::XorI64, gsum, gs[k]);
+            uint16_t fsum = r_f32;
+            for (int k = 0; k < 28; ++k) fsum = ps.bin_f64(MachOp::AddF64, fsum, fs[k]);
+            const uint16_t fb = ps.new_vreg(VRegBank::Gpr64);
+            ps.emit(MachInst{.op = MachOp::BitcastF64ToI64, .dst = fb, .lhs = fsum});
+            ps.emit(MachInst{.op = MachOp::RetI64, .lhs = ps.bin_i64(MachOp::XorI64, gsum, fb)});
+
+            bool g_sp = false, f_sp = false;
+            verify_dual_isa_zero_nop(ps, &g_sp, &f_sp);
+            V16_CHECK(g_sp && f_sp);
+
+            uint8_t jbuf[64]{}, obuf[64]{};
+            ExecutableCode code = mat1(compile_mach_program(ps, host_arch(), nullptr), "orc_n3");
+            V16_CHECK(code.valid());
+            const double init_f = 1.0 + 0x1p-40;
+            const uint64_t oargs[3] = {reinterpret_cast<uintptr_t>(obuf + 16),
+                                       static_cast<uint64_t>(-12345),
+                                       std::bit_cast<uint64_t>(init_f)};
+            const OracleResult orc = eval_mach_program_oracle(ps, oargs, opts);
+            V16_CHECK(orc.ok);
+            using N3Fn = int64_t (*)(uint8_t*, int64_t, double);
+            const uint64_t jit =
+                static_cast<uint64_t>(code.entry_as<N3Fn>()(jbuf + 16, -12345, init_f));
+            assert_bits_eq(jit, orc.val0);
+            V16_CHECK(std::memcmp(jbuf, obuf, sizeof(jbuf)) == 0);
+            ++total_runs;
+            ++total_progs;
         }
     }
 
-    // Verify 100% opcode coverage across ALL 71 MachOps in `mach_ops.def`!
+    // Verify 100% opcode coverage across ALL 64 MachOps in `mach_ops.def`!
     size_t covered_ops = 0;
     for (size_t i = 0; i < K_MACH_OP_COUNT; ++i) {
         if (op_hits[i] == 0u) {
@@ -2726,50 +2533,11 @@ void test_mach_differential_oracle() {
         K_MACH_OP_COUNT);
 }
 
-void test_vec_structural_encodings_regalloc_and_subpages() {
-    // 1. Structural encoding checks:
-    //    (a) `vzeroupper` before `CallBundleEntry` (skipped before `CallSelf*`) + VEX-128 scalar
-    //    (b) ARM64 strict `fcmgt.2d + bsl/bit/bif` vs `allow_fp_reassoc` `fminnm.2d`
+void test_structural_encodings_regalloc_and_subpages() {
+    // 1. Structural VEX-128 scalar FP encoding check under `SimdMode::Avx2_256`
     {
         dct8::lexical_scope scope;
         CompileArena arena(scope);
-
-        MachProgram cb_p(arena);
-        cb_p.num_params = 2;
-        const uint16_t cp0 = cb_p.new_vreg(VRegBank::Gpr64);
-        const uint16_t cp1 = cb_p.new_vreg(VRegBank::Gpr64);
-        const uint16_t cv = cb_p.vec_load(VecElem::I64, cp0, 0);
-        const uint16_t cs = cb_p.vec_reduce_add(VecElem::I64, cv);
-        const uint16_t cr = cb_p.new_vreg(VRegBank::Gpr64);
-        const uint16_t cargs[1] = {cs};
-        cb_p.emit_call_bundle(1, RetKind::I64, cr, cargs);
-        const uint16_t l_base = cb_p.new_label();
-        cb_p.br_cmp_imm(CondCode::Le, cp1, 0, l_base);
-        const uint16_t sr = cb_p.new_vreg(VRegBank::Gpr64);
-        const uint16_t sargs[2] = {cp0, cb_p.add_imm(cp1, -1)};
-        cb_p.emit(MachInst{.op = MachOp::CallSelfI64,
-                           .num_call_args = 2,
-                           .dst = sr,
-                           .call_arg_off = cb_p.push_call_args(sargs)});
-        cb_p.emit(MachInst{.op = MachOp::RetI64, .lhs = cb_p.bin_i64(MachOp::AddI64, cr, sr)});
-        cb_p.mark(l_base);
-        cb_p.emit(MachInst{.op = MachOp::RetI64, .lhs = cr});
-
-        InspectArtifact ins_cb;
-        const CompiledArtifact art_cb = compile_mach_program(
-            cb_p, TargetArch::X86_64, CompileOptions{.simd_mode = SimdMode::Avx2_256}, &ins_cb);
-        check_no_nops(art_cb, ins_cb);
-        bool vzu_before_bundle = false;
-        bool vzu_before_self = false;
-        for (size_t i = 1; i < ins_cb.disasm.size(); ++i) {
-            if (ins_cb.disasm[i].mnemonic.starts_with("call bundle#")) {
-                if (ins_cb.disasm[i - 1].mnemonic == "vzeroupper") vzu_before_bundle = true;
-            }
-            if (ins_cb.disasm[i].mnemonic == "call self") {
-                if (ins_cb.disasm[i - 1].mnemonic == "vzeroupper") vzu_before_self = true;
-            }
-        }
-        V16_CHECK(vzu_before_bundle && !vzu_before_self);
 
         MachProgram sc_p(arena);
         sc_p.ret_kind = RetKind::F64;
@@ -2805,46 +2573,6 @@ void test_vec_structural_encodings_regalloc_and_subpages() {
             if (d.mnemonic == "vzeroupper") saw_sc_vzu = true;
         }
         V16_CHECK(saw_vex_const && saw_dyn_jnz && !saw_sc_vzu);
-
-        MachProgram mm_p(arena);
-        mm_p.num_params = 2;
-        const uint16_t mp0 = mm_p.new_vreg(VRegBank::Gpr64);
-        const uint16_t mp1 = mm_p.new_vreg(VRegBank::Gpr64);
-        const uint16_t ma = mm_p.vec_load(VecElem::F64, mp0, 0);
-        const uint16_t mb = mm_p.vec_load(VecElem::F64, mp0, 16);
-        mm_p.vec_store(VecElem::F64, mp1, 0, mm_p.vec_bin(MachOp::VecMin, VecElem::F64, ma, mb));
-        mm_p.emit(MachInst{.op = MachOp::RetI64, .lhs = mm_p.imm_i64(0)});
-        InspectArtifact ins_strict;
-        InspectArtifact ins_fast;
-        V16_CHECK(
-            compile_mach_program(
-                mm_p,
-                TargetArch::ARM64,
-                CompileOptions{.simd_mode = SimdMode::Neon128, .allow_fp_reassoc = false},
-                &ins_strict)
-                .ok());
-        V16_CHECK(
-            compile_mach_program(
-                mm_p,
-                TargetArch::ARM64,
-                CompileOptions{.simd_mode = SimdMode::Neon128, .allow_fp_reassoc = true},
-                &ins_fast)
-                .ok());
-        bool saw_fcmgt = false;
-        bool saw_sel = false;
-        bool saw_fminnm_strict = false;
-        bool saw_fminnm_fast = false;
-        for (const auto& d : ins_strict.disasm) {
-            if (d.mnemonic == "fcmgt.2d") saw_fcmgt = true;
-            if (d.mnemonic == "bsl.16b" || d.mnemonic == "bit.16b" || d.mnemonic == "bif.16b") {
-                saw_sel = true;
-            }
-            if (d.mnemonic == "fminnm.2d") saw_fminnm_strict = true;
-        }
-        for (const auto& d : ins_fast.disasm) {
-            if (d.mnemonic == "fminnm.2d") saw_fminnm_fast = true;
-        }
-        V16_CHECK(saw_fcmgt && saw_sel && !saw_fminnm_strict && saw_fminnm_fast);
     }
 
     // 2. QBE ParallelMoveResolver exhaustive tests
@@ -3074,117 +2802,8 @@ void test_vec_structural_encodings_regalloc_and_subpages() {
         V16_CHECK(pinned.entry_as<int64_t (*)(int64_t)>()(20) == ref);
     }
 
-    // 6. High-pressure spilled VecMin/VecMax/VecFma & TPDE-remat `SelectI64(0)` regression tests
+    // 6. TPDE-remat `SelectI64(0)` `ZF` preservation regression test
     {
-        auto run_host_oracle_vec = [](const MachProgram& prog,
-                                      CompileOptions opts,
-                                      std::span<const uint8_t> in_bytes,
-                                      size_t out_bytes) {
-            std::vector<uint8_t> mem_jit(in_bytes.size() + out_bytes, 0);
-            std::vector<uint8_t> mem_orc(in_bytes.size() + out_bytes, 0);
-            std::memcpy(mem_jit.data(), in_bytes.data(), in_bytes.size());
-            std::memcpy(mem_orc.data(), in_bytes.data(), in_bytes.size());
-            const CompiledArtifact art = compile_mach_program(prog, host_arch(), opts, nullptr);
-            V16_CHECK(art.ok());
-            ExecutableCode code = mat1(art, "spill_vec_reg");
-            V16_CHECK(code.valid());
-            const auto jit_r = static_cast<uint64_t>(
-                code.entry_as<int64_t (*)(uintptr_t, uintptr_t)>()(
-                    reinterpret_cast<uintptr_t>(mem_jit.data()),
-                    reinterpret_cast<uintptr_t>(mem_jit.data() + in_bytes.size())));
-            const uint64_t oargs[2] = {
-                reinterpret_cast<uintptr_t>(mem_orc.data()),
-                reinterpret_cast<uintptr_t>(mem_orc.data() + in_bytes.size()),
-            };
-            const test_oracle::OracleOptions oopts{
-                .simd_mode = opts.simd_mode,
-                .allow_fma = opts.allow_fma,
-                .allow_fp_reassoc = opts.allow_fp_reassoc,
-            };
-            const auto orc = test_oracle::eval_mach_program_oracle(prog, oargs, oopts);
-            V16_CHECK(orc.ok);
-            V16_CHECK(jit_r == orc.val0);
-            V16_CHECK(std::memcmp(mem_jit.data() + in_bytes.size(),
-                                  mem_orc.data() + in_bytes.size(),
-                                  out_bytes) == 0);
-        };
-
-        for (SimdMode sm : {SimdMode::Avx2_256, SimdMode::Sse2_128, SimdMode::Neon128}) {
-            const TargetArch arch =
-                (sm == SimdMode::Neon128) ? TargetArch::ARM64 : TargetArch::X86_64;
-            const uint32_t vb = simd_vec_bytes(sm);
-            const bool do_fma = (sm != SimdMode::Sse2_128);
-            dct8::lexical_scope scope;
-            CompileArena arena(scope);
-            MachProgram p(arena);
-            p.num_params = 2;
-            const uint16_t p_in = p.new_vreg(VRegBank::Gpr64);
-            const uint16_t p_out = p.new_vreg(VRegBank::Gpr64);
-            const uint16_t va = p.vec_load(VecElem::F64, p_in, static_cast<int32_t>(26u * vb));
-            const uint16_t vb_v = p.vec_load(VecElem::F64, p_in, static_cast<int32_t>(27u * vb));
-            const uint16_t vc = p.vec_load(VecElem::F64, p_in, static_cast<int32_t>(28u * vb));
-
-            uint16_t hot[26]{};
-            const uint16_t l_lp = p.new_label();
-            const uint16_t l_dn = p.new_label();
-            const uint16_t iv = p.imm_i64(0);
-            const uint16_t lim = p.imm_i64(4);
-            for (int k = 0; k < 26; ++k) {
-                const auto off_k = static_cast<int32_t>(static_cast<uint32_t>(k) * vb);
-                hot[k] = p.vec_load(VecElem::I64, p_in, off_k);
-            }
-            p.mark(l_lp);
-            p.br_cmp(CondCode::Ge, iv, lim, l_dn);
-            for (int k = 0; k < 26; ++k) {
-                p.emit(MachInst{.op = MachOp::VecAdd,
-                                .aux = static_cast<uint8_t>(VecElem::I64),
-                                .dst = hot[k],
-                                .lhs = hot[k],
-                                .rhs = hot[(k + 1) % 26]});
-            }
-            p.emit(MachInst{.op = MachOp::AddImmI64, .dst = iv, .lhs = iv, .imm32 = 1});
-            p.jmp(l_lp);
-            p.mark(l_dn);
-
-            const uint16_t v_min = p.vec_bin(MachOp::VecMin, VecElem::F64, va, vb_v);
-            const uint16_t v_fma = do_fma ? p.vec_fma(va, vb_v, vc, false) : v_min;
-            uint16_t acc = hot[0];
-            for (int k = 1; k < 26; ++k) acc = p.vec_bin(MachOp::VecSub, VecElem::I64, acc, hot[k]);
-            const uint16_t r_hot = p.vec_reduce_add(VecElem::I64, acc);
-            p.vec_store(VecElem::F64, p_out, 0, v_min);
-            p.vec_store(VecElem::F64, p_out, static_cast<int32_t>(vb), v_fma);
-            p.emit(MachInst{.op = MachOp::RetI64, .lhs = r_hot});
-
-            InspectArtifact ins;
-            const CompileOptions opts{.simd_mode = sm, .allow_fma = do_fma};
-            const CompiledArtifact art = compile_mach_program(p, arch, opts, &ins);
-            check_no_nops(art, ins);
-            V16_CHECK(ins.reg_alloc[va].spilled && ins.reg_alloc[vb_v].spilled &&
-                      (!do_fma || ins.reg_alloc[vc].spilled));
-            if (sm == SimdMode::Avx2_256) {
-                bool saw_fma_mem = false;
-                for (const auto& d : ins.disasm) {
-                    if (d.mnemonic == "vfmadd231pd mem") saw_fma_mem = true;
-                }
-                V16_CHECK(saw_fma_mem);
-            }
-            const bool can_run =
-                (arch == host_arch()) &&
-                (sm != SimdMode::Avx2_256 || default_simd_mode(host_arch()) == SimdMode::Avx2_256);
-            if (can_run) {
-                std::vector<uint8_t> in_bytes(29u * vb, 0);
-                for (size_t i = 0; i < 26u * vb; ++i) {
-                    in_bytes[i] = static_cast<uint8_t>((i * 13u + 7u) & 0xFFu);
-                }
-                const double da[4] = {-0.0, -2.25, std::numeric_limits<double>::quiet_NaN(), 0.5};
-                const double db[4] = {+0.0, 8.0, -1.5, 6.0};
-                const double dc[4] = {10.0, -20.0, 30.0, -40.0};
-                std::memcpy(in_bytes.data() + 26u * vb, da, vb);
-                std::memcpy(in_bytes.data() + 27u * vb, db, vb);
-                std::memcpy(in_bytes.data() + 28u * vb, dc, vb);
-                run_host_oracle_vec(p, opts, in_bytes, 2u * vb);
-            }
-        }
 
         // `SelectI64` with TPDE-rematerialized `MovImm64(0)` preserves `ZF` on x86_64!
         {
@@ -3254,7 +2873,7 @@ void test_vec_structural_encodings_regalloc_and_subpages() {
     }
 
     std::printf(
-        "  [OK] Structural Vec encodings, ParallelMoveResolver, TPDE remat, subpages passed!\n");
+        "  [OK] Structural VEX-128, ParallelMoveResolver, TPDE remat, subpages passed!\n");
 }
 
 } // namespace
@@ -3267,7 +2886,7 @@ int main() {
     test_deterministic_oom_sweep();
     test_production_zero_malloc();
     test_mach_differential_oracle();
-    test_vec_structural_encodings_regalloc_and_subpages();
+    test_structural_encodings_regalloc_and_subpages();
 
     {
         dct8::lexical_scope scope;
