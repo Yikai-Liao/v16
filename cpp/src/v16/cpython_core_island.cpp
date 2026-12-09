@@ -13,14 +13,14 @@
 #include <utility>
 
 #include <Python.h>
-#include <opcode_ids.h>
-#include <structmember.h>
 #include <internal/pycore_code.h>
 #include <internal/pycore_dict.h>
 #include <internal/pycore_function.h>
 #include <internal/pycore_object.h>
 #define NEED_OPCODE_METADATA
 #include <internal/pycore_opcode_metadata.h>
+#include <opcode_ids.h>
+#include <structmember.h>
 
 #include "v16/abi_layout.hpp"
 
@@ -78,15 +78,21 @@ inline void assign_inline_slot(
     if (PyObject* old = std::exchange(*sp, owned_val)) Py_DECREF(old);
     else _PyDictValues_AddToInsertionOrder(dv, idx);
 }
+[[nodiscard]] inline bool has_managed_dict_slot(PyObject* self) noexcept {
+    return self && (Py_TYPE(self)->tp_flags & Py_TPFLAGS_MANAGED_DICT) != 0;
+}
+inline void sync_line_cursor(
+    CoreLineCursor& cur, const PyCodeAddressRange* lr, uint8_t ok) noexcept {
+    cur.valid = ok;
+    cur.ar_start = ok ? lr->ar_start : 0;
+    cur.ar_end = ok ? lr->ar_end : 0;
+    cur.ar_line = ok ? lr->ar_line : 0;
+}
 } // namespace
 
 const CoreCodeUnit* code_units(PyCodeObject* co, Py_ssize_t& out_len) noexcept {
-    if (!co) {
-        out_len = 0;
-        return nullptr;
-    }
-    out_len = Py_SIZE(co);
-    return reinterpret_cast<const CoreCodeUnit*>(_PyCode_CODE(co));
+    out_len = co ? Py_SIZE(co) : 0;
+    return co ? reinterpret_cast<const CoreCodeUnit*>(_PyCode_CODE(co)) : nullptr;
 }
 
 const uint8_t* opcode_deopt_table() noexcept { return _PyOpcode_Deopt; }
@@ -94,51 +100,37 @@ const uint8_t* opcode_deopt_table() noexcept { return _PyOpcode_Deopt; }
 const uint8_t* opcode_caches_table() noexcept { return _PyOpcode_Caches; }
 
 void line_cursor_init(PyCodeObject* co, CoreLineCursor& cur) noexcept {
-    cur.valid = 0u;
-    cur.ar_start = 0;
-    cur.ar_end = 0;
-    cur.ar_line = 0;
+    sync_line_cursor(cur, nullptr, 0u);
     if (!co) return;
     auto* lr = reinterpret_cast<PyCodeAddressRange*>(cur.opaque);
     std::memset(lr, 0, sizeof(PyCodeAddressRange));
     _PyCode_InitAddressRange(co, lr);
-    if (_PyLineTable_NextAddressRange(lr) != 0) {
-        cur.valid = 1u;
-        cur.ar_start = lr->ar_start;
-        cur.ar_end = lr->ar_end;
-        cur.ar_line = lr->ar_line;
-    }
+    if (_PyLineTable_NextAddressRange(lr) != 0) sync_line_cursor(cur, lr, 1u);
 }
 
 uint32_t line_cursor_advance(
     CoreLineCursor& cur, int32_t byte_off, int32_t fallback_line) noexcept {
     auto* lr = reinterpret_cast<PyCodeAddressRange*>(cur.opaque);
     while (cur.valid != 0u && cur.ar_end <= byte_off) {
-        if (_PyLineTable_NextAddressRange(lr) != 0) {
-            cur.ar_start = lr->ar_start;
-            cur.ar_end = lr->ar_end;
-            cur.ar_line = lr->ar_line;
-        } else {
-            cur.valid = 0u;
-        }
+        sync_line_cursor(cur, lr, _PyLineTable_NextAddressRange(lr) != 0 ? 1u : 0u);
     }
-    const int32_t rln =
-        (cur.valid != 0u && cur.ar_start <= byte_off && cur.ar_line > 0) ? cur.ar_line : fallback_line;
+    const int32_t rln = (cur.valid != 0u && cur.ar_start <= byte_off && cur.ar_line > 0)
+                            ? cur.ar_line
+                            : fallback_line;
     return static_cast<uint32_t>(rln > 0 ? rln : 0);
 }
 
 CoreIcAttrHint read_ic_attr(uint8_t raw_op, const CoreCodeUnit* cache_ptr) noexcept {
-    if (!cache_ptr) return {};
-    if (raw_op != LOAD_ATTR_SLOT && raw_op != STORE_ATTR_SLOT &&
-        raw_op != LOAD_ATTR_INSTANCE_VALUE && raw_op != STORE_ATTR_INSTANCE_VALUE) {
+    const bool is_slot = (raw_op == LOAD_ATTR_SLOT || raw_op == STORE_ATTR_SLOT);
+    if (!cache_ptr || (!is_slot && raw_op != LOAD_ATTR_INSTANCE_VALUE &&
+                       raw_op != STORE_ATTR_INSTANCE_VALUE)) {
         return {};
     }
     const auto* ac = reinterpret_cast<const _PyAttrCache*>(cache_ptr);
     uint32_t ver = 0;
     std::memcpy(&ver, ac->version, 4u);
-    if (ver == 0u) return {};
-    const bool is_slot = (raw_op == LOAD_ATTR_SLOT || raw_op == STORE_ATTR_SLOT);
-    return CoreIcAttrHint{true, is_slot, ver, static_cast<int32_t>(ac->index)};
+    return ver ? CoreIcAttrHint{true, is_slot, ver, static_cast<int32_t>(ac->index)}
+               : CoreIcAttrHint{};
 }
 
 CoreIcMethHint read_ic_method(uint8_t raw_op, const CoreCodeUnit* cache_ptr) noexcept {
@@ -198,47 +190,29 @@ int extract_inline_keys(PyTypeObject* tp, PyObject** out_names, int max_names) n
 }
 
 bool init_inline_values(
-    PyObject* obj, PyTypeObject* tp, PyObject* const* names, PyObject* const* fields, int64_t k) noexcept {
+    [[maybe_unused]] PyObject* obj, [[maybe_unused]] PyTypeObject* tp,
+    [[maybe_unused]] PyObject* const* names, [[maybe_unused]] PyObject* const* fields,
+    [[maybe_unused]] int64_t k) noexcept {
 #if !defined(Py_GIL_DISABLED)
-    if (!obj || !tp || !names || !fields || k < 0) return false;
-    if (!((tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) &&
-          (tp->tp_flags & Py_TPFLAGS_HEAPTYPE) &&
-          tp->tp_setattro == PyObject_GenericSetAttr &&
-          _PyObject_GetManagedDict(obj) == nullptr)) {
+    if (!names || !fields || k < 0 || !tp || tp->tp_setattro != PyObject_GenericSetAttr) {
         return false;
     }
-    PyDictValues* dv = _PyObject_InlineValues(obj);
-    PyDictKeysObject* dk = reinterpret_cast<PyHeapTypeObject*>(tp)->ht_cached_keys;
-    if (!dv || !dv->valid || !dk || !DK_IS_UNICODE(dk) ||
-        k > static_cast<int64_t>(dv->capacity) || k > static_cast<int64_t>(dk->dk_nentries)) {
-        return false;
-    }
+    PyDictKeysObject* dk = unicode_inline_keys(tp);
+    PyDictValues* dv = dk ? valid_unmaterialized_dv(obj, tp) : nullptr;
+    if (!dv || k > static_cast<int64_t>(dv->capacity) || k > dk->dk_nentries) return false;
     PyDictUnicodeEntry* entries = DK_UNICODE_ENTRIES(dk);
     for (int64_t i = 0; i < k; ++i) {
-        PyObject* ek = entries[i].me_key;
-        PyObject* nk = names[i];
-        if (!ek || !nk ||
-            (ek != nk && (!PyUnicode_CheckExact(ek) || !PyUnicode_CheckExact(nk) || PyUnicode_Compare(ek, nk) != 0))) {
+        if (!names[i] || !PyUnicode_CheckExact(names[i]) ||
+            !unicode_key_matches(entries[i].me_key, names[i])) {
             return false;
         }
     }
     for (int64_t i = 0; i < k; ++i) {
-        PyObject* v = Py_NewRef(fields[i]);
-        PyObject* old = dv->values[i];
-        dv->values[i] = v;
-        if (old) {
-            Py_DECREF(old);
-        } else {
-            _PyDictValues_AddToInsertionOrder(dv, static_cast<Py_ssize_t>(i));
-        }
+        assign_inline_slot(
+            dv, &dv->values[i], static_cast<Py_ssize_t>(i), Py_NewRef(fields[i]));
     }
     return true;
 #else
-    (void)obj;
-    (void)tp;
-    (void)names;
-    (void)fields;
-    (void)k;
     return false;
 #endif
 }
@@ -328,20 +302,19 @@ PyObject* lookup_type_attr_ref(PyTypeObject* tp, PyObject* name) noexcept {
 }
 
 PyDictObject* get_managed_dict(PyObject* self) noexcept {
-    if (!self || !(Py_TYPE(self)->tp_flags & Py_TPFLAGS_MANAGED_DICT)) return nullptr;
-    return _PyObject_GetManagedDict(self);
+    return has_managed_dict_slot(self) ? _PyObject_GetManagedDict(self) : nullptr;
 }
 
 void publish_managed_dict(PyObject* self, PyDictObject* dict) noexcept {
-    if (!self || !(Py_TYPE(self)->tp_flags & Py_TPFLAGS_MANAGED_DICT)) return;
-    PyManagedDictPointer* mp = _PyObject_ManagedDictPointer(self);
-    std::atomic_ref<PyDictObject*>(mp->dict).store(dict, std::memory_order_release);
+    if (!has_managed_dict_slot(self)) return;
+    std::atomic_ref<PyDictObject*>(_PyObject_ManagedDictPointer(self)->dict)
+        .store(dict, std::memory_order_release);
 }
 
 PyDictObject* take_managed_dict(PyObject* self) noexcept {
-    if (!self || !(Py_TYPE(self)->tp_flags & Py_TPFLAGS_MANAGED_DICT)) return nullptr;
-    PyManagedDictPointer* mp = _PyObject_ManagedDictPointer(self);
-    return std::atomic_ref<PyDictObject*>(mp->dict).exchange(nullptr, std::memory_order_acq_rel);
+    if (!has_managed_dict_slot(self)) return nullptr;
+    return std::atomic_ref<PyDictObject*>(_PyObject_ManagedDictPointer(self)->dict)
+        .exchange(nullptr, std::memory_order_acq_rel);
 }
 
 bool has_managed_weakrefs(PyObject* self) noexcept {
@@ -396,6 +369,82 @@ bool has_default_swar_descriptors(PyTypeObject* tp) noexcept {
         if (!same) return false;
     }
     return true;
+}
+
+namespace {
+struct ArrayDescrCache {
+    std::atomic<PyTypeObject*> tp{nullptr};
+    std::atomic<const void*> descrs[12]{};
+};
+
+using substrate::SpanDType;
+inline constexpr SpanDType LONG_I = sizeof(long) == 8u ? SpanDType::I64 : SpanDType::I32;
+inline constexpr SpanDType LONG_U = sizeof(unsigned long) == 8u ? SpanDType::U64 : SpanDType::U32;
+inline constexpr SpanDType ARRAY_DTYPES[12] = {
+    SpanDType::I8,  SpanDType::U8,  SpanDType::I16, SpanDType::U16,
+    SpanDType::I32, SpanDType::U32, LONG_I,         LONG_U,
+    SpanDType::I64, SpanDType::U64, SpanDType::F32, SpanDType::F64};
+
+[[nodiscard]] const ArrayDescrCache* ensure_array_cache() noexcept {
+    static ArrayDescrCache s_cache{};
+    if (s_cache.tp.load(std::memory_order_acquire) != nullptr) return &s_cache;
+    if (!Py_IsInitialized() || PyErr_Occurred()) return nullptr;
+    PyObject* mod = PyImport_ImportModule("array");
+    PyObject* cls = mod ? PyObject_GetAttrString(mod, "array") : nullptr;
+    Py_XDECREF(mod);
+    if (!cls || !PyType_Check(cls)) { Py_XDECREF(cls); PyErr_Clear(); return nullptr; }
+    static constexpr char ARRAY_CODES[12] = {
+        'b', 'B', 'h', 'H', 'i', 'I', 'l', 'L', 'q', 'Q', 'f', 'd'};
+    static constexpr char ZERO8[8] = {};
+    const void* descrs[12]{};
+    for (size_t i = 0; i < 12u; ++i) {
+        const char code[2] = {ARRAY_CODES[i], '\0'};
+        PyObject* inst = PyObject_CallFunction(cls, "sy#", code, ZERO8, Py_ssize_t{8});
+        Py_buffer view{};
+        if (inst && PyObject_GetBuffer(inst, &view, PyBUF_SIMPLE) == 0) {
+            const auto* raw = reinterpret_cast<const char*>(inst);
+            if (*reinterpret_cast<void* const*>(raw + abi::PYARRAY_ITEM_OFF) == view.buf &&
+                view.itemsize == substrate::span_dtype_elem_bytes(ARRAY_DTYPES[i])) {
+                descrs[i] = *reinterpret_cast<const void* const*>(raw + abi::PYARRAY_DESCR_OFF);
+            }
+            PyBuffer_Release(&view);
+        }
+        Py_XDECREF(inst);
+        if (!descrs[i]) { Py_DECREF(cls); PyErr_Clear(); return nullptr; }
+    }
+    for (size_t i = 0; i < 12u; ++i) {
+        s_cache.descrs[i].store(descrs[i], std::memory_order_relaxed);
+    }
+    PyTypeObject* exp = nullptr;
+    if (!s_cache.tp.compare_exchange_strong(
+            exp, reinterpret_cast<PyTypeObject*>(cls),
+            std::memory_order_release, std::memory_order_acquire)) {
+        Py_DECREF(cls);
+    }
+    return &s_cache;
+}
+} // namespace
+
+PyTypeObject* array_type() noexcept {
+    const ArrayDescrCache* c = ensure_array_cache();
+    return c ? c->tp.load(std::memory_order_relaxed) : nullptr;
+}
+
+SpanDType classify_array_descr(const void* descr) noexcept {
+    const ArrayDescrCache* c = descr ? ensure_array_cache() : nullptr;
+    if (!c) return SpanDType::Invalid;
+    for (size_t i = 0; i < 12u; ++i) {
+        if (c->descrs[i].load(std::memory_order_relaxed) == descr) return ARRAY_DTYPES[i];
+    }
+    return SpanDType::Invalid;
+}
+
+SpanDType classify_array_obj(PyObject* obj) noexcept {
+    const ArrayDescrCache* c = obj ? ensure_array_cache() : nullptr;
+    if (!c || !Py_IS_TYPE(obj, c->tp.load(std::memory_order_relaxed))) return SpanDType::Invalid;
+    return classify_array_descr(
+        *reinterpret_cast<const void* const*>(reinterpret_cast<const char*>(obj) +
+                                              abi::PYARRAY_DESCR_OFF));
 }
 
 } // namespace v16::core

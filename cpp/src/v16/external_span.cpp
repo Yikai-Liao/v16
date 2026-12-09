@@ -10,6 +10,8 @@
 #include <memory>
 #include <vector>
 
+#include "cpython_core_island.hpp"
+
 namespace v16 {
 
 // Standard Apache Arrow C Data & C Stream ABI (zero libarrow dependency).
@@ -69,10 +71,7 @@ struct ArrowStreamHandle {
             stream_schema.release(&stream_schema);
             stream_schema.release = nullptr;
         }
-        if (stream_cap) {
-            Py_DECREF(stream_cap);
-            stream_cap = nullptr;
-        }
+        Py_CLEAR(stream_cap);
         stream = nullptr;
     }
 
@@ -116,15 +115,11 @@ struct SpanTicket {
     void release() noexcept {
         switch (kind) {
             case TicketKind::None: break;
-            case TicketKind::Pep3118:
-                PyBuffer_Release(&py_buf);
-                break;
+            case TicketKind::Pep3118: PyBuffer_Release(&py_buf); break;
             case TicketKind::ArrowCapsules:
                 // PyCapsule destructors own ArrowArray::release and ArrowSchema::release!
-                Py_XDECREF(cap_b);
-                Py_XDECREF(cap_a);
-                cap_a = nullptr;
-                cap_b = nullptr;
+                Py_CLEAR(cap_b);
+                Py_CLEAR(cap_a);
                 break;
             case TicketKind::ArrowStream:
                 if (stream_handle) {
@@ -133,15 +128,11 @@ struct SpanTicket {
                 }
                 break;
             case TicketKind::CustomProtocol:
-                if (proto && proto->release_span) {
-                    proto->release_span(cap_a, proto_token);
-                }
-                Py_XDECREF(cap_a);
-                Py_XDECREF(cap_b);
-                cap_a = nullptr;
-                cap_b = nullptr;
+                if (proto && proto->release_span) proto->release_span(cap_a, proto_token);
                 proto = nullptr;
                 proto_token = nullptr;
+                Py_CLEAR(cap_a);
+                Py_CLEAR(cap_b);
                 break;
         }
         kind = TicketKind::None;
@@ -175,14 +166,6 @@ public:
         }
     }
 
-    void pop_one_uninitialized() noexcept {
-        if (count_ == 0u) return;
-        --count_;
-        if (count_ >= INLINE_TICKET_CAPACITY && !overflow_.empty()) {
-            overflow_.pop_back();
-        }
-    }
-
     void unwind_to(uint64_t mark) noexcept {
         if (mark >= count_) return;
         // ABI Fix #6: preserve in-flight Python exception across all release callbacks!
@@ -211,8 +194,7 @@ TlsSpanNursery& tls_span_nursery() noexcept {
 }
 
 bool checked_add_i64(int64_t a, int64_t b, int64_t& out) noexcept {
-    if (a < 0 || b < 0) return false;
-    if (a > std::numeric_limits<int64_t>::max() - b) return false;
+    if (a < 0 || b < 0 || a > std::numeric_limits<int64_t>::max() - b) return false;
     out = a + b;
     return true;
 }
@@ -225,20 +207,16 @@ bool checked_mul_u64(uint64_t a, uint64_t b, size_t& out) noexcept {
 
 template <typename OffT>
 bool validate_arrow_utf8_offsets(const OffT* offs, int64_t len, const void* chars) noexcept {
-    if (!offs || len < 0) return false;
+    if (!offs || len < 0 || offs[0] < 0) return false;
+    constexpr auto MAX_PY_SSIZE = static_cast<uint64_t>(std::numeric_limits<Py_ssize_t>::max());
     OffT prev = offs[0];
-    if (prev < 0) return false;
-    const uint64_t max_py_ssize = static_cast<uint64_t>(std::numeric_limits<Py_ssize_t>::max());
     for (int64_t i = 0; i < len; ++i) {
         const OffT cur = offs[i + 1];
-        if (cur < prev) return false;
-        if (static_cast<uint64_t>(cur - prev) > max_py_ssize) return false;
+        if (cur < prev || static_cast<uint64_t>(cur - prev) > MAX_PY_SSIZE) return false;
         prev = cur;
     }
-    const uint64_t total_bytes = static_cast<uint64_t>(prev - offs[0]);
-    if (total_bytes > max_py_ssize) return false;
-    if (!chars && total_bytes > 0u) return false;
-    return true;
+    const auto total_bytes = static_cast<uint64_t>(prev - offs[0]);
+    return total_bytes <= MAX_PY_SSIZE && (chars != nullptr || total_bytes == 0u);
 }
 
 SpanDType parse_pep3118_format(const char* fmt, Py_ssize_t itemsize) noexcept {
@@ -250,11 +228,8 @@ SpanDType parse_pep3118_format(const char* fmt, Py_ssize_t itemsize) noexcept {
     const bool host_le = (std::endian::native == std::endian::little);
     if (*p == '@' || *p == '=') {
         ++p;
-    } else if (*p == '<') {
-        if (!host_le) return SpanDType::Invalid;
-        ++p;
-    } else if (*p == '>' || *p == '!') {
-        if (host_le) return SpanDType::Invalid;
+    } else if (*p == '<' || *p == '>' || *p == '!') {
+        if ((*p == '<') != host_le) return SpanDType::Invalid;
         ++p;
     }
     if (p[0] == '\0' || p[1] != '\0') return SpanDType::Invalid;
@@ -263,15 +238,13 @@ SpanDType parse_pep3118_format(const char* fmt, Py_ssize_t itemsize) noexcept {
     switch (p[0]) {
         case 'd': dt = SpanDType::F64; break;
         case 'f': dt = SpanDType::F32; break;
-        case 'q': dt = SpanDType::I64; break;
+        case 'q': case 'n': dt = SpanDType::I64; break;
         case 'l': dt = (sizeof(long) == 8u) ? SpanDType::I64 : SpanDType::I32; break;
-        case 'n': dt = (sizeof(Py_ssize_t) == 8u) ? SpanDType::I64 : SpanDType::I32; break;
         case 'i': dt = SpanDType::I32; break;
         case 'h': dt = SpanDType::I16; break;
         case 'b': dt = SpanDType::I8; break;
-        case 'Q': dt = SpanDType::U64; break;
+        case 'Q': case 'N': dt = SpanDType::U64; break;
         case 'L': dt = (sizeof(unsigned long) == 8u) ? SpanDType::U64 : SpanDType::U32; break;
-        case 'N': dt = (sizeof(size_t) == 8u) ? SpanDType::U64 : SpanDType::U32; break;
         case 'I': dt = SpanDType::U32; break;
         case 'H': dt = SpanDType::U16; break;
         case 'B': dt = SpanDType::U8; break;
@@ -376,15 +349,7 @@ bool parse_arrow_array_view(
     out.flags = flags;
 
     // ABI Fix #5: guard null-pointer arithmetic when len == 0 (buffers[1] may be NULL!).
-    if (len == 0) {
-        out.data = nullptr;
-        out.aux_data = nullptr;
-        out.validity_bits = nullptr;
-        out.parent_validity_bits = nullptr;
-        out.bit_offset = 0u;
-        out.parent_bit_offset = 0u;
-        return true;
-    }
+    if (len == 0) return true;
 
     out.parent_validity_bits = parent_val_bits;
     out.parent_bit_offset = parent_bit_off;
@@ -431,31 +396,26 @@ const ExternalSpanView* try_acquire_custom_protocol(
     PyObject* obj, uint32_t req_flags, int32_t struct_field_idx) noexcept {
     if (struct_field_idx >= 0) return nullptr;
     PyObject* cap = nullptr;
-    const int rc =
-        PyObject_GetOptionalAttrString(reinterpret_cast<PyObject*>(Py_TYPE(obj)),
-                                       "__v16_span_protocol__", &cap);
-    if (rc <= 0 || !cap) {
-        if (rc < 0) PyErr_Clear();
+    if (PyObject_GetOptionalAttrString(
+            reinterpret_cast<PyObject*>(Py_TYPE(obj)), "__v16_span_protocol__", &cap) <= 0 ||
+        !cap) {
+        PyErr_Clear();
         return nullptr;
     }
-    const auto* proto =
-        PyCapsule_IsValid(cap, "v16.span_protocol.v1")
-            ? static_cast<const V16SpanProtocolV1*>(
-                  PyCapsule_GetPointer(cap, "v16.span_protocol.v1"))
-            : nullptr;
-    if (!proto || proto->abi_version != SPAN_PROTOCOL_ABI_V1 || !proto->acquire_span) {
+    const auto* proto = PyCapsule_IsValid(cap, "v16.span_protocol.v1")
+                            ? static_cast<const V16SpanProtocolV1*>(
+                                  PyCapsule_GetPointer(cap, "v16.span_protocol.v1"))
+                            : nullptr;
+    ExternalSpanView view{};
+    void* token = nullptr;
+    if (!proto || proto->abi_version != SPAN_PROTOCOL_ABI_V1 || !proto->acquire_span ||
+        proto->acquire_span(obj, req_flags, &view, &token) != 0 || !view.ok()) {
         Py_DECREF(cap);
         return nullptr;
     }
     SpanTicket* ticket = tls_span_nursery().push_slot();
     if (!ticket) {
-        Py_DECREF(cap);
-        return nullptr;
-    }
-    ExternalSpanView view{};
-    void* token = nullptr;
-    if (proto->acquire_span(obj, req_flags, &view, &token) != 0 || !view.ok()) {
-        tls_span_nursery().pop_one_uninitialized();
+        if (proto->release_span) proto->release_span(obj, token);
         Py_DECREF(cap);
         return nullptr;
     }
@@ -489,53 +449,46 @@ const ExternalSpanView* try_acquire_arrow_array(
         Py_DECREF(res);
         return nullptr;
     }
-    PyObject* schema_cap = Py_NewRef(PyTuple_GET_ITEM(res, 0));
-    PyObject* array_cap = Py_NewRef(PyTuple_GET_ITEM(res, 1));
+    PyObject* sc_cap = Py_NewRef(PyTuple_GET_ITEM(res, 0));
+    PyObject* ar_cap = Py_NewRef(PyTuple_GET_ITEM(res, 1));
     Py_DECREF(res);
 
-    if (!PyCapsule_IsValid(schema_cap, "arrow_schema") ||
-        !PyCapsule_IsValid(array_cap, "arrow_array")) {
-        Py_DECREF(array_cap);
-        Py_DECREF(schema_cap);
-        return nullptr;
-    }
-    const auto* schema =
-        static_cast<const ArrowSchema*>(PyCapsule_GetPointer(schema_cap, "arrow_schema"));
-    const auto* arr =
-        static_cast<const ArrowArray*>(PyCapsule_GetPointer(array_cap, "arrow_array"));
-    if (!schema || !arr) {
-        PyErr_Clear();
-        Py_DECREF(array_cap);
-        Py_DECREF(schema_cap);
-        return nullptr;
-    }
-
+    const auto* schema = PyCapsule_IsValid(sc_cap, "arrow_schema")
+                             ? static_cast<const ArrowSchema*>(
+                                   PyCapsule_GetPointer(sc_cap, "arrow_schema"))
+                             : nullptr;
+    const auto* arr = PyCapsule_IsValid(ar_cap, "arrow_array")
+                          ? static_cast<const ArrowArray*>(
+                                PyCapsule_GetPointer(ar_cap, "arrow_array"))
+                          : nullptr;
+    if (!schema || !arr) PyErr_Clear();
     ExternalSpanView view{};
-    if (!parse_arrow_array_view(schema, arr, req_flags, struct_field_idx, view)) {
-        Py_DECREF(array_cap);
-        Py_DECREF(schema_cap);
-        return nullptr;
-    }
-
-    SpanTicket* ticket = tls_span_nursery().push_slot();
+    SpanTicket* ticket =
+        (schema && arr && parse_arrow_array_view(schema, arr, req_flags, struct_field_idx, view))
+            ? tls_span_nursery().push_slot()
+            : nullptr;
     if (!ticket) {
-        Py_DECREF(array_cap);
-        Py_DECREF(schema_cap);
+        Py_DECREF(ar_cap);
+        Py_DECREF(sc_cap);
         return nullptr;
     }
     ticket->kind = TicketKind::ArrowCapsules;
     ticket->view = view;
-    ticket->cap_a = schema_cap;
-    ticket->cap_b = array_cap;
+    ticket->cap_a = sc_cap;
+    ticket->cap_b = ar_cap;
     return &ticket->view;
 }
 
 const ExternalSpanView* try_acquire_pep3118(
-    PyObject* obj, uint32_t req_flags, int32_t struct_field_idx) noexcept {
-    if (struct_field_idx >= 0 || !PyObject_CheckBuffer(obj)) return nullptr;
+    PyObject* obj, uint32_t req_flags, int32_t struct_field_idx,
+    SpanDType known_dt = SpanDType::Invalid) noexcept {
+    if (struct_field_idx >= 0) return nullptr;
+    const bool fast_arr = (known_dt != SpanDType::Invalid);
+    if (!fast_arr && !PyObject_CheckBuffer(obj)) return nullptr;
 
     const bool want_writable = (req_flags & SPAN_REQ_WRITABLE) != 0u;
-    const int buf_flags = PyBUF_STRIDES | PyBUF_FORMAT | (want_writable ? PyBUF_WRITABLE : 0);
+    const int buf_flags = (fast_arr ? PyBUF_SIMPLE : (PyBUF_STRIDES | PyBUF_FORMAT)) |
+                          (want_writable ? PyBUF_WRITABLE : 0);
     Py_buffer view{};
     if (PyObject_GetBuffer(obj, &view, buf_flags) != 0) {
         PyErr_Clear();
@@ -548,50 +501,37 @@ const ExternalSpanView* try_acquire_pep3118(
     };
 
     if (view.ndim != 1 || view.suboffsets != nullptr || view.itemsize <= 0) return reject();
-    const SpanDType dt = parse_pep3118_format(view.format, view.itemsize);
-    if (dt == SpanDType::Invalid) return reject();
-
+    const SpanDType dt = fast_arr ? known_dt : parse_pep3118_format(view.format, view.itemsize);
     const int64_t elem_bytes = span_dtype_elem_bytes(dt);
+    if (dt == SpanDType::Invalid || elem_bytes != static_cast<int64_t>(view.itemsize)) {
+        return reject();
+    }
+
     const int64_t len = view.shape ? static_cast<int64_t>(view.shape[0])
                                    : static_cast<int64_t>(view.len / view.itemsize);
-    if (len < 0) return reject();
-
     const int64_t byte_stride =
-        view.strides ? static_cast<int64_t>(view.strides[0]) : static_cast<int64_t>(view.itemsize);
-
-    if (want_writable) {
-        // Reject readonly, negative-stride, 0-stride broadcast, or overlapping writable views!
-        if (view.readonly != 0 || byte_stride <= 0 || byte_stride < elem_bytes) {
-            return reject();
-        }
+        view.strides ? static_cast<int64_t>(view.strides[0]) : elem_bytes;
+    if (len < 0 || (len > 0 && view.buf == nullptr)) return reject();
+    // Reject readonly, negative-stride, 0-stride broadcast, or overlapping writable views!
+    if (want_writable && (view.readonly != 0 || byte_stride < elem_bytes)) return reject();
+    if ((req_flags & SPAN_REQ_CONTIGUOUS_1D) != 0u && byte_stride != elem_bytes &&
+        (len > 1 || want_writable)) {
+        return reject();
     }
-    if ((req_flags & SPAN_REQ_CONTIGUOUS_1D) != 0u) {
-        if (len > 1 && byte_stride != elem_bytes) return reject();
-        if (want_writable && byte_stride != elem_bytes) return reject();
-    }
-    if (len > 0 && view.buf == nullptr) return reject();
 
     SpanTicket* ticket = tls_span_nursery().push_slot();
     if (!ticket) return reject();
 
-    ExternalSpanView out{};
-    out.data = (len == 0) ? nullptr : view.buf;
-    out.aux_data = nullptr;
-    out.validity_bits = nullptr;
-    out.parent_validity_bits = nullptr;
-    out.len = len;
-    out.byte_stride = byte_stride;
-    out.total_elem_offset = 0;
-    out.dtype = dt;
-    out.bit_offset = 0u;
-    out.parent_bit_offset = 0u;
-    out.flags = SPAN_FLAG_NONE;
-    if (want_writable && view.readonly == 0) out.flags |= SPAN_FLAG_WRITABLE;
-    if (byte_stride == elem_bytes) out.flags |= SPAN_FLAG_CONTIGUOUS;
+    uint8_t flags = (byte_stride == elem_bytes) ? SPAN_FLAG_CONTIGUOUS : SPAN_FLAG_NONE;
+    if (want_writable && view.readonly == 0) flags |= SPAN_FLAG_WRITABLE;
 
     ticket->kind = TicketKind::Pep3118;
     ticket->py_buf = view;
-    ticket->view = out;
+    ticket->view.data = (len == 0) ? nullptr : view.buf;
+    ticket->view.len = len;
+    ticket->view.byte_stride = byte_stride;
+    ticket->view.dtype = dt;
+    ticket->view.flags = flags;
     return &ticket->view;
 }
 
@@ -604,11 +544,19 @@ void span_nursery_leave(uint64_t mark) noexcept { tls_span_nursery().unwind_to(m
 const ExternalSpanView* acquire_external_span(
     PyObject* obj, uint32_t req_flags, int32_t struct_field_idx) noexcept {
     if (!obj) return nullptr;
-    if (const auto* custom = try_acquire_custom_protocol(obj, req_flags, struct_field_idx)) {
-        return custom;
+    if (PyTypeObject* arr_tp = core::array_type(); arr_tp && Py_IS_TYPE(obj, arr_tp)) {
+        const SpanDType dt = core::classify_array_obj(obj);
+        return (dt != SpanDType::Invalid)
+                   ? try_acquire_pep3118(obj, req_flags, struct_field_idx, dt)
+                   : nullptr;
     }
-    if (const auto* arrow = try_acquire_arrow_array(obj, req_flags, struct_field_idx)) {
-        return arrow;
+    if (!PyMemoryView_Check(obj) && !PyBytes_CheckExact(obj) && !PyByteArray_CheckExact(obj)) {
+        if (const auto* custom = try_acquire_custom_protocol(obj, req_flags, struct_field_idx)) {
+            return custom;
+        }
+        if (const auto* arrow = try_acquire_arrow_array(obj, req_flags, struct_field_idx)) {
+            return arrow;
+        }
     }
     return try_acquire_pep3118(obj, req_flags, struct_field_idx);
 }
@@ -617,31 +565,24 @@ ArrowStreamHandle* acquire_arrow_stream(PyObject* obj, uint32_t req_flags) noexc
     if (!obj || (req_flags & SPAN_REQ_WRITABLE) != 0u) return nullptr;
     PyObject* cap = call_optional_noargs(obj, "__arrow_c_stream__");
     if (!cap) return nullptr;
-    if (!PyCapsule_IsValid(cap, "arrow_array_stream")) {
-        Py_DECREF(cap);
-        return nullptr;
-    }
-    auto* stream =
-        static_cast<ArrowArrayStream*>(PyCapsule_GetPointer(cap, "arrow_array_stream"));
+    auto* stream = PyCapsule_IsValid(cap, "arrow_array_stream")
+                       ? static_cast<ArrowArrayStream*>(
+                             PyCapsule_GetPointer(cap, "arrow_array_stream"))
+                       : nullptr;
     // ABI Fix #3: validate stream->release != nullptr before calling any callback!
     if (!stream || !stream->release || !stream->get_schema || !stream->get_next) {
         PyErr_Clear();
         Py_DECREF(cap);
         return nullptr;
     }
-
     auto handle = std::make_unique<ArrowStreamHandle>();
     handle->stream_cap = cap;
     handle->stream = stream;
     handle->req_flags = req_flags;
-
-    if (stream->get_schema(stream, &handle->stream_schema) != 0 ||
-        handle->stream_schema.release == nullptr) {
-        handle->teardown();
-        return nullptr;
-    }
-
-    SpanTicket* ticket = tls_span_nursery().push_slot();
+    SpanTicket* ticket = (stream->get_schema(stream, &handle->stream_schema) == 0 &&
+                          handle->stream_schema.release != nullptr)
+                             ? tls_span_nursery().push_slot()
+                             : nullptr;
     if (!ticket) {
         handle->teardown();
         return nullptr;
@@ -655,18 +596,13 @@ int64_t advance_arrow_stream_batch(
     ArrowStreamHandle* handle, ExternalSpanView* out_view, int32_t struct_field_idx) noexcept {
     if (!handle || handle->released || !handle->stream || !out_view) return -1;
     *out_view = ExternalSpanView{};
-
     handle->release_batch();
-    std::memset(&handle->batch, 0, sizeof(ArrowArray));
-
+    handle->batch = ArrowArray{};
     if (handle->stream->get_next(handle->stream, &handle->batch) != 0) {
         handle->release_batch();
         return -1;
     }
-    if (handle->batch.release == nullptr) {
-        // End-of-stream marker per Arrow C Stream specification.
-        return 0;
-    }
+    if (!handle->batch.release) return 0; // End-of-stream marker per Arrow C Stream spec.
     if (!parse_arrow_array_view(
             &handle->stream_schema, &handle->batch, handle->req_flags, struct_field_idx,
             *out_view)) {

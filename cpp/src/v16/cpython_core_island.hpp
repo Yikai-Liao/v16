@@ -29,6 +29,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "substrate/external_span_view.hpp"
+
 namespace v16::core {
 
 struct CoreCodeUnit {
@@ -145,5 +147,14 @@ void publish_managed_dict(PyObject* self, PyDictObject* dict) noexcept;
 
 /** Verify `tp` retains CPython's default `__dict__`/`__getstate__`/`__reduce*` descriptors. */
 [[nodiscard]] bool has_default_swar_descriptors(PyTypeObject* tp) noexcept;
+
+/** Return cached `array.array` type pointer (`nullptr` on failure). */
+[[nodiscard]] PyTypeObject* array_type() noexcept;
+
+/** Classify an `array.array` `ob_descr` pointer across all 12 numeric typecodes in O(1). */
+[[nodiscard]] substrate::SpanDType classify_array_descr(const void* descr) noexcept;
+
+/** Classify an exact `array.array` object's numeric dtype in O(1) (`Invalid` otherwise). */
+[[nodiscard]] substrate::SpanDType classify_array_obj(PyObject* obj) noexcept;
 
 } // namespace v16::core

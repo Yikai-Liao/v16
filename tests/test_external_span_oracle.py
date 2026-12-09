@@ -840,6 +840,93 @@ class TestExternalSpanOracle(unittest.TestCase):
             self.assertEqual(res["values"], ["", ""])
             self.assertEqual(v16.debug.span_nursery_depth(), 0)
 
+    def test_array_12_numeric_typecodes_readonly_mv_and_ob_exports_oracle(self) -> None:
+        i_long = "i64" if struct.calcsize("l") == 8 else "i32"
+        u_long = "u64" if struct.calcsize("L") == 8 else "u32"
+        cases: list[tuple[str, str, list[int | float]]] = [
+            ("b", "i8", [-128, -1, 0, 127]),
+            ("B", "u8", [0, 1, 128, 255]),
+            ("h", "i16", [-32768, -1, 0, 32767]),
+            ("H", "u16", [0, 1, 32768, 65535]),
+            ("i", "i32", [-2147483648, -7, 0, 2147483647]),
+            ("I", "u32", [0, 7, 2147483648, 4294967295]),
+            ("l", i_long, [-100000, 0, 100000]),
+            ("L", u_long, [0, 42, 100000]),
+            ("q", "i64", [-(2**62), -9, 0, 2**62]),
+            ("Q", "u64", [0, 9, 2**63 + 7]),
+            ("f", "f32", [-1.5, 0.0, 2.25, 8.5]),
+            ("d", "f64", [-3.125, 0.0, 1.5, 16.75]),
+        ]
+        rw_contig = SPAN_REQ_WRITABLE | SPAN_REQ_CONTIGUOUS_1D
+        for code, exp_dt, vals in cases:
+            arr = array.array(code, vals)
+            r_ro = v16.debug.probe_external_span(arr, req_flags=SPAN_REQ_READONLY)
+            self.assertTrue(r_ro["ok"], f"readonly failed for typecode {code!r}")
+            self.assertEqual(r_ro["dtype"], exp_dt)
+            self.assertFalse(r_ro["writable"])
+            self.assertEqual(r_ro["byte_stride"], arr.itemsize)
+            self.assertEqual(r_ro["nursery_depth_inside"], 1)
+            self.assertEqual(r_ro["values"], list(arr))
+
+            r_rw = v16.debug.probe_external_span(arr, req_flags=rw_contig)
+            self.assertTrue(r_rw["ok"], f"writable failed for typecode {code!r}")
+            self.assertEqual(r_rw["dtype"], exp_dt)
+            self.assertTrue(r_rw["writable"])
+            self.assertEqual(r_rw["values"], list(arr))
+            self.assertFalse(v16.debug.probe_external_span(arr, struct_field_idx=0)["ok"])
+
+            # Verify ob_exports returned to 0 (append/pop must not raise BufferError)
+            arr.append(vals[0])
+            self.assertEqual(arr.pop(), vals[0])
+
+            # Empty array for every numeric typecode + post-release append
+            empty = array.array(code)
+            r_emp = v16.debug.probe_external_span(empty, req_flags=rw_contig)
+            self.assertTrue(r_emp["ok"], f"empty failed for typecode {code!r}")
+            self.assertEqual(r_emp["dtype"], exp_dt)
+            self.assertEqual(r_emp["len"], 0)
+            self.assertTrue(r_emp["data_is_null"])
+            self.assertTrue(r_emp["writable"])
+            self.assertEqual(r_emp["values"], [])
+            empty.append(vals[0])
+            self.assertEqual(len(empty), 1)
+
+        # Reject non-numeric 'w' (Py_UCS4) cleanly with ob_exports == 0
+        w_arr = array.array("w", "hello")
+        self.assertFalse(v16.debug.probe_external_span(w_arr)["ok"])
+        self.assertFalse(v16.debug.probe_external_span(w_arr, req_flags=SPAN_REQ_WRITABLE)["ok"])
+        self.assertFalse(v16.debug.probe_external_span(memoryview(w_arr))["ok"])
+        w_arr.append("!")
+        self.assertEqual(len(w_arr), 6)
+
+        # Read-only memoryview protection + cast format preservation + ob_exports release
+        ro_bytes_mv = memoryview(struct.pack("=3d", 1.25, -2.5, 4.0)).cast("d")
+        r_mv_ro = v16.debug.probe_external_span(ro_bytes_mv, req_flags=SPAN_REQ_READONLY)
+        self.assertTrue(r_mv_ro["ok"])
+        self.assertEqual(r_mv_ro["dtype"], "f64")
+        self.assertFalse(r_mv_ro["writable"])
+        self.assertEqual(r_mv_ro["values"], [1.25, -2.5, 4.0])
+        self.assertFalse(
+            v16.debug.probe_external_span(ro_bytes_mv, req_flags=SPAN_REQ_WRITABLE)["ok"]
+        )
+
+        ro_exp = cwheel_probe.make_pep3118(
+            bytearray(struct.pack("=2i", -5, 9)), 2, itemsize=4, stride=4, readonly=1, fmt="i"
+        )
+        ro_mv = memoryview(ro_exp)
+        self.assertTrue(v16.debug.probe_external_span(ro_mv)["ok"])
+        self.assertFalse(v16.debug.probe_external_span(ro_mv, req_flags=SPAN_REQ_WRITABLE)["ok"])
+
+        base_f64 = array.array("d", [1.0, -2.0])
+        cast_u8 = memoryview(base_f64).cast("B")
+        r_cast = v16.debug.probe_external_span(cast_u8, req_flags=rw_contig)
+        self.assertTrue(r_cast["ok"])
+        self.assertEqual(r_cast["dtype"], "u8")
+        self.assertEqual(r_cast["len"], 16)
+        cast_u8.release()
+        base_f64.append(3.0)
+        self.assertEqual(len(base_f64), 3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
