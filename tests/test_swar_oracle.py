@@ -1004,6 +1004,84 @@ class TestSwarAndIcRecipeOracle(unittest.TestCase):
         self.assertEqual(lmask & 0b01, 0, f"param 0 (list[float]) bit should clear, got {lmask:#x}")
         self.assertEqual(lmask & 0b10, 0b10, f"param 1 (int) bit must stay trusted, got {lmask:#x}")
 
+    def test_post_se_ic_attr_inplace_and_math_sqrt_fallbacks(self) -> None:
+        class _BodyInline:
+            def __init__(self, d, r: float = 0.0, tag: object = "init"):
+                self.d = d
+                self.r = r
+                self.tag = tag
+
+        class _BodyAlt:
+            def __init__(self, pad: int, d, r: float = 0.0, tag: object = "alt"):
+                self.pad = pad
+                self.d = d
+                self.r = r
+                self.tag = tag
+
+        class _BodySlots:
+            __slots__ = ("d", "r", "tag")
+
+            def __init__(self, d, r: float = 0.0, tag: object = "slot"):
+                self.d = d
+                self.r = r
+                self.tag = tag
+
+        class _CustomFlt:
+            def __init__(self, v: float):
+                self.v = v
+
+            def __float__(self) -> float:
+                return self.v
+
+        def step_bodies(bodies: list, bias: float, new_tag: object) -> float:
+            acc = 0.0
+            for i in range(len(bodies)):
+                b = bodies[i]
+                b.tag = new_tag
+                b.r = math.sqrt(b.d) + bias
+                acc = acc + b.r + math.fabs(b.d)
+            return acc
+
+        mono = [_BodyInline(4.0, 1.0), _BodyInline(9.0, 2.0), _BodyInline(16.0, 3.0)]
+        for _ in range(10):
+            step_bodies(mono, 0.5, "warm")
+        jitted = v16.jit(warmup=1)(step_bodies)
+
+        shared_f = float("3.125")
+        mono[0].r = shared_f
+        rc0 = sys.getrefcount(shared_f)
+        self.assertEqual(jitted(mono, 0.25, "ok"), (2.25 + 4.0) + (3.25 + 9.0) + (4.25 + 16.0))
+        self.assertEqual(shared_f, 3.125)
+        self.assertEqual(sys.getrefcount(shared_f), rc0 - 1)
+
+        def make_het():
+            db = _BodyInline(25.0, 0.0)
+            _ = vars(db)
+            return [
+                _BodyInline(-0.0, 1.0), _BodyAlt(99, 36.0, 2.0), _BodySlots(49.0, 3.0),
+                db, _BodyInline(9, 4.0), _BodyInline(True, 5.0), _BodyInline(_CustomFlt(64.0), 6.0),
+            ]
+
+        het_jit, het_ref = make_het(), make_het()
+        with v16.disabled():
+            exp_het = step_bodies(het_ref, -0.0, "het")
+        self.assertEqual(jitted(het_jit, -0.0, "het"), exp_het)
+        self.assertEqual(_f64_bits(het_jit[0].r), _f64_bits(het_ref[0].r))
+        self.assertEqual(_f64_bits(het_jit[0].r), _f64_bits(-0.0))
+        self.assertEqual([b.r for b in het_jit[1:]], [b.r for b in het_ref[1:]])
+
+        sp = [_BodyInline(float("inf"), 1.0), _BodyInline(float("nan"), 1.0)]
+        self.assertTrue(math.isnan(jitted(sp, 0.0, "sp")) and math.isinf(sp[0].r))
+
+        neg = [_BodyInline(4.0, 1.0), _BodyInline(-1.0, 9.0)]
+        with self.assertRaises(ValueError):
+            jitted(neg, 0.5, "neg")
+        self.assertEqual((neg[0].r, neg[1].tag, neg[1].r), (2.5, "neg", 9.0))
+        with self.assertRaises(ValueError):
+            jitted([_BodyInline(_CustomFlt(-4.0), 1.0)], 0.0, "cneg")
+        with self.assertRaises(TypeError):
+            jitted([_BodyInline("bad", 1.0)], 0.0, "bad")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
