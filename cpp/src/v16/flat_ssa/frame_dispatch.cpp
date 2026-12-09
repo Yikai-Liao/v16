@@ -603,7 +603,7 @@ bool compile_root_frame(MixedSsaState& st, PyFunctionObject* fn, PyCodeObject* c
     if (preinit) {
         LocalMask any_join{};
         for (Py_ssize_t pc = 0, n = Py_SIZE(co); pc < n; ++pc)
-            if (root_cfg.is_join(pc)) any_join.or_with(root_cfg.live_in[size_t(pc)]);
+            if (root_cfg.is_join(pc)) root_cfg.or_live_into(pc, any_join);
         ArenaHashMap<std::string_view, ValType> sc_map(comp.arena);
         comp.promoted_self_map.for_each([&](const std::string_view& k, const size_t& i) {
             (void)sc_map.insert(k, comp.promoted_self_fields[i].vt);

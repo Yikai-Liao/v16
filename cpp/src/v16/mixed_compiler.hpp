@@ -71,25 +71,38 @@ struct BytecodeCfg {
     uint64_t all_defs = 0;
     LocalMask all_defs_mask{};
     bool has_loop = false;
+    ArenaVec<uint64_t> live_in64;
     ArenaVec<LocalMask> live_in;
     ArenaVec<uint8_t> pc_flags;
 
-    explicit BytecodeCfg(CompileArena& arena) noexcept : live_in(arena), pc_flags(arena) {}
+    explicit BytecodeCfg(CompileArena& arena) noexcept
+        : live_in64(arena), live_in(arena), pc_flags(arena) {}
 
     void set_all_defs(const LocalMask& m) noexcept { all_defs_mask = m; all_defs = m.w[0]; }
 
     [[nodiscard]] bool is_join(Py_ssize_t pc) const noexcept {
-        return pc >= 0 && size_t(pc) < pc_flags.size() && (pc_flags[size_t(pc)] & kPcFlagJoin) != 0;
+        return pc >= 0 && size_t(pc) < pc_flags.size() &&
+               (pc_flags[size_t(pc)] & kPcFlagJoin) != 0;
     }
     [[nodiscard]] bool is_loop_header(Py_ssize_t pc) const noexcept {
         return pc >= 0 && size_t(pc) < pc_flags.size() &&
                (pc_flags[size_t(pc)] & kPcFlagLoopHeader) != 0;
     }
     [[nodiscard]] uint64_t live_at(Py_ssize_t pc) const noexcept {
-        return (pc >= 0 && size_t(pc) < live_in.size()) ? live_in[size_t(pc)].w[0] : 0ULL;
+        if (pc < 0) return 0ULL;
+        if (size_t(pc) < live_in64.size()) return live_in64[size_t(pc)];
+        return (size_t(pc) < live_in.size()) ? live_in[size_t(pc)].w[0] : 0ULL;
     }
     [[nodiscard]] bool is_live(Py_ssize_t pc, int slot) const noexcept {
-        return pc >= 0 && size_t(pc) < live_in.size() && live_in[size_t(pc)].test(slot);
+        if (pc < 0 || slot < 0) return false;
+        if (size_t(pc) < live_in64.size())
+            return slot < 64 && ((live_in64[size_t(pc)] >> slot) & 1ULL) != 0;
+        return size_t(pc) < live_in.size() && live_in[size_t(pc)].test(slot);
+    }
+    void or_live_into(Py_ssize_t pc, LocalMask& dst) const noexcept {
+        if (pc < 0) return;
+        if (size_t(pc) < live_in64.size()) dst.w[0] |= live_in64[size_t(pc)];
+        else if (size_t(pc) < live_in.size()) dst.or_with(live_in[size_t(pc)]);
     }
     [[nodiscard]] bool is_def(int slot) const noexcept {
         return (slot >= 0 && slot < 64) ? (((all_defs >> slot) & 1ULL) != 0)
@@ -100,17 +113,22 @@ struct BytecodeCfg {
 inline BytecodeCfg analyze_bytecode_cfg(CompileArena& arena, PyCodeObject* co) noexcept {
     BytecodeCfg cfg(arena);
     const Py_ssize_t len = Py_SIZE(co);
+    const bool small = (co->co_nlocalsplus <= 64);
     struct Node {
         Py_ssize_t pc = 0;
-        LocalMask use_m{}, def_m{};
+        uint64_t u0 = 0, d0 = 0;
         std::array<Py_ssize_t, 2> succ{-1, -1};
     };
     ArenaVec<Node> nodes(arena);
+    ArenaVec<LocalMask> wide_u(arena), wide_d(arena);
     ArenaVec<int32_t> pc2idx(arena);
     ArenaVec<uint16_t> pred_cnt(arena);
-    if (len <= 0 || !cfg.live_in.resize_zeroed(size_t(len)) ||
-        !cfg.pc_flags.resize_zeroed(size_t(len)) || !nodes.reserve(size_t(len)) ||
-        !pc2idx.resize(size_t(len), int32_t(-1)) || !pred_cnt.resize_zeroed(size_t(len)))
+    const bool live_ok = small ? cfg.live_in64.resize_zeroed(size_t(len))
+                               : cfg.live_in.resize_zeroed(size_t(len));
+    if (len <= 0 || !live_ok || !cfg.pc_flags.resize_zeroed(size_t(len)) ||
+        !nodes.reserve(size_t(len)) || !pc2idx.resize(size_t(len), int32_t(-1)) ||
+        !pred_cnt.resize_zeroed(size_t(len)) ||
+        (!small && (!wide_u.reserve(size_t(len)) || !wide_d.reserve(size_t(len)))))
         return cfg;
     auto mark_flag = [&](Py_ssize_t pc, uint8_t fl) noexcept {
         if (pc >= 0 && pc < len) cfg.pc_flags[size_t(pc)] |= fl;
@@ -121,18 +139,27 @@ inline BytecodeCfg analyze_bytecode_cfg(CompileArena& arena, PyCodeObject* co) n
         const int a = ins.arg;
         const Py_ssize_t pc = ins.pc, npc = ins.npc;
         Node nd{pc};
+        LocalMask um{}, dm{};
+        auto su = [&](int s) noexcept {
+            if (unsigned(s) < 64u) nd.u0 |= (1ULL << s);
+            if (!small) um.set(s);
+        };
+        auto sd = [&](int s) noexcept {
+            if (unsigned(s) < 64u) nd.d0 |= (1ULL << s);
+            if (!small) dm.set(s);
+        };
         if (b == LOAD_FAST || b == LOAD_FAST_BORROW || b == LOAD_FAST_CHECK ||
             b == LOAD_FAST_AND_CLEAR) {
-            nd.use_m.set(a);
-            if (b == LOAD_FAST_AND_CLEAR) nd.def_m.set(a);
+            su(a);
+            if (b == LOAD_FAST_AND_CLEAR) sd(a);
         } else if (b == LOAD_FAST_LOAD_FAST || b == LOAD_FAST_BORROW_LOAD_FAST_BORROW) {
-            nd.use_m.set((a >> 4) & 0xF); nd.use_m.set(a & 0xF);
-        } else if (b == STORE_FAST || b == DELETE_FAST) nd.def_m.set(a);
+            su((a >> 4) & 0xF); su(a & 0xF);
+        } else if (b == STORE_FAST || b == DELETE_FAST) sd(a);
         else if (b == STORE_FAST_STORE_FAST) {
-            nd.def_m.set((a >> 4) & 0xF); nd.def_m.set(a & 0xF);
+            sd((a >> 4) & 0xF); sd(a & 0xF);
         } else if (b == STORE_FAST_LOAD_FAST) {
-            nd.def_m.set((a >> 4) & 0xF);
-            if ((a & 0xF) != ((a >> 4) & 0xF)) nd.use_m.set(a & 0xF);
+            sd((a >> 4) & 0xF);
+            if ((a & 0xF) != ((a >> 4) & 0xF)) su(a & 0xF);
         }
 
         if (b == JUMP_FORWARD) { nd.succ[0] = npc + a; mark_flag(npc + a, kPcFlagJoin); }
@@ -148,28 +175,35 @@ inline BytecodeCfg analyze_bytecode_cfg(CompileArena& arena, PyCodeObject* co) n
         }
         for (Py_ssize_t s : nd.succ)
             if (s >= 0 && s < len && pred_cnt[size_t(s)] < 0xFFFFu) ++pred_cnt[size_t(s)];
-        cfg.all_defs_mask.or_with(nd.def_m);
+        cfg.all_defs |= nd.d0;
+        if (!small) cfg.all_defs_mask.or_with(dm);
         if (pc >= 0 && pc < len) pc2idx[size_t(pc)] = int32_t(nodes.size());
-        return nodes.push_back(nd);
+        return (small || (wide_u.push_back(um) && wide_d.push_back(dm))) && nodes.push_back(nd);
     });
-    cfg.all_defs = cfg.all_defs_mask.w[0];
-    ArenaVec<LocalMask> lin(arena);
-    if (arena.oom() || !lin.resize_zeroed(nodes.size())) return cfg;
+    if (small) cfg.all_defs_mask.w[0] = cfg.all_defs;
+    else cfg.all_defs = cfg.all_defs_mask.w[0];
+    if (arena.oom()) return cfg;
     for (Py_ssize_t pc = 0; pc < len; ++pc)
         if (pred_cnt[size_t(pc)] > 1) cfg.pc_flags[size_t(pc)] |= kPcFlagJoin;
-    if (co->co_nlocalsplus <= 64) {
+    if (small) {
+        ArenaVec<uint64_t> lin0(arena);
+        if (!lin0.resize_zeroed(nodes.size())) return cfg;
         for (bool chg = true; chg;) {
             chg = false;
             for (size_t i = nodes.size(); i-- > 0;) {
                 uint64_t out0 = 0;
                 for (Py_ssize_t s : nodes[i].succ)
                     if (s >= 0 && s < len && pc2idx[size_t(s)] >= 0)
-                        out0 |= lin[size_t(pc2idx[size_t(s)])].w[0];
-                const uint64_t nin0 = nodes[i].use_m.w[0] | (out0 & ~nodes[i].def_m.w[0]);
-                if (nin0 != lin[i].w[0]) lin[i].w[0] = nin0, chg = true;
+                        out0 |= lin0[size_t(pc2idx[size_t(s)])];
+                const uint64_t nin0 = nodes[i].u0 | (out0 & ~nodes[i].d0);
+                if (nin0 != lin0[i]) lin0[i] = nin0, chg = true;
             }
         }
+        for (size_t i = 0; i < nodes.size(); ++i)
+            if (nodes[i].pc >= 0 && nodes[i].pc < len) cfg.live_in64[size_t(nodes[i].pc)] = lin0[i];
     } else {
+        ArenaVec<LocalMask> lin(arena);
+        if (!lin.resize_zeroed(nodes.size())) return cfg;
         for (bool chg = true; chg;) {
             chg = false;
             for (size_t i = nodes.size(); i-- > 0;) {
@@ -177,13 +211,13 @@ inline BytecodeCfg analyze_bytecode_cfg(CompileArena& arena, PyCodeObject* co) n
                 for (Py_ssize_t s : nodes[i].succ)
                     if (s >= 0 && s < len && pc2idx[size_t(s)] >= 0)
                         out.or_with(lin[size_t(pc2idx[size_t(s)])]);
-                const LocalMask nin = LocalMask::step_in(nodes[i].use_m, out, nodes[i].def_m);
+                const LocalMask nin = LocalMask::step_in(wide_u[i], out, wide_d[i]);
                 if (nin != lin[i]) lin[i] = nin, chg = true;
             }
         }
+        for (size_t i = 0; i < nodes.size(); ++i)
+            if (nodes[i].pc >= 0 && nodes[i].pc < len) cfg.live_in[size_t(nodes[i].pc)] = lin[i];
     }
-    for (size_t i = 0; i < nodes.size(); ++i)
-        if (nodes[i].pc >= 0 && nodes[i].pc < len) cfg.live_in[size_t(nodes[i].pc)] = lin[i];
     return cfg;
 }
 

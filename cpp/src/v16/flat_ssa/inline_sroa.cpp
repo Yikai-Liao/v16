@@ -162,16 +162,24 @@ void MixedSsaCompiler::record_inlined_func(PyFunctionObject* inl_fn, const char*
 
 bool MixedSsaCompiler::can_inline_callee(PyFunctionObject* fn, PyCodeObject* co,
                                          int depth) const noexcept {
-    if (!fn || !co || depth >= 4 || fn == root_fn || !fn->func_globals ||
-        !PyDict_CheckExact(fn->func_globals) ||
+    if (!fn || !co || depth >= 4 || fn == root_fn ||
+        (depth >= 2 && unit.has_loop && mp.insts.size() > 750) ||
+        !fn->func_globals || !PyDict_CheckExact(fn->func_globals) ||
         (fn->func_builtins && !PyDict_CheckExact(fn->func_builtins)) ||
         !WatcherGraph::instance().watch_before_read_func(fn) || co->co_kwonlyargcount != 0 ||
         co->co_nfreevars > 0 || co->co_ncellvars > 0 ||
         (co->co_flags &
          (CO_VARARGS | CO_VARKEYWORDS | CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR)) ||
         Py_SIZE(co) > 450 || code_uses_frame_reflection(co)) return false;
-    return rt::for_each_bytecode<false>(co, [](const rt::DecodedBc& ins) {
+    return rt::for_each_bytecode<false>(co, [fn, co, depth](const rt::DecodedBc& ins) {
         const uint8_t b = ins.base_op;
+        if (depth >= 3 && b == LOAD_GLOBAL && co->co_names &&
+            (ins.arg >> 1) < PyTuple_GET_SIZE(co->co_names)) {
+            PyObject* gv = PyDict_GetItemWithError(
+                fn->func_globals, PyTuple_GET_ITEM(co->co_names, ins.arg >> 1));
+            if (!gv) PyErr_Clear();
+            if (gv == reinterpret_cast<PyObject*>(fn)) return false;
+        }
         return !(b == FOR_ITER || b == JUMP_BACKWARD || b == JUMP_BACKWARD_NO_INTERRUPT ||
                  b == PUSH_EXC_INFO || b == WITH_EXCEPT_START || b == YIELD_VALUE ||
                  b == SEND || b == IMPORT_NAME || b == DELETE_SUBSCR || b == DELETE_ATTR ||
@@ -230,7 +238,7 @@ bool MixedSsaCompiler::try_inline_dunder(PyTypeObject* dtp, const char* dnm,
 bool MixedSsaCompiler::try_inline_method_call(const BVal& fn_val, const BVal& self_val,
     std::span<const BVal> pos_args, int depth, bool discard, int dest_ps, BVal& out_res) {
     PyObject* mname = fn_val.known_const;
-    if (!mname || (unboxed_self_rec && !is_root_self(self_val))) return false;
+    if (!mname) return false;
     Checkpoint ck_all = save_ckpt();
     std::array<MethTargetGroup, MAX_POLY_INLINE_GROUPS> groups{};
     const int ng = collect_meth_groups(*this, fn_val, self_val, mname, depth, groups);

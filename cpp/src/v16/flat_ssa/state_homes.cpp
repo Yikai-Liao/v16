@@ -350,7 +350,7 @@ BVal MixedSsaCompiler::load_from_home(const LocalHome& h) {
 bool MixedSsaCompiler::init_frame_homes(FrameEnv& f, std::span<const LocalHome> root_homes, int d) {
     LocalMask any_join_live{};
     for (Py_ssize_t pc = 0; pc < f.code_len; ++pc) {
-        if (f.cfg.is_join(pc)) any_join_live.or_with(f.cfg.live_in[size_t(pc)]);
+        if (f.cfg.is_join(pc)) f.cfg.or_live_into(pc, any_join_live);
     }
 
     auto init_join_home = [&](LocalHome& dst, LocalHome lh) {

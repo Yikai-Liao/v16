@@ -116,12 +116,22 @@ BVal MixedSsaCompiler::eval_call(const BVal& fn_val, const BVal& self_val,
         };
         if (unboxed_self_rec && inner_param_count == full_args.size() && full_args.size() <= 4) {
             std::array<uint16_t, 6> ca{};
+            uint16_t rec_slow = mp.new_label();
+            bool need_bound = false;
             for (size_t i = 0; i < full_args.size(); ++i) {
                 const HomeKind pk = inner_param_kinds[i];
                 if (pk == HomeKind::Int64 || pk == HomeKind::Bool || pk == HomeKind::Float64) {
-                    if (full_args[i].kind != BKind::Scalar)
+                    if (full_args[i].kind == BKind::Scalar) {
+                        ca[i] = (pk == HomeKind::Float64) ? to_f64(full_args[i])
+                                                          : to_i64(full_args[i]);
+                    } else if ((pk == HomeKind::Int64 && full_args[i].is_guarded_i64()) ||
+                               (pk == HomeKind::Float64 && full_args[i].is_guarded_f64())) {
+                        need_bound = true;
+                        br_nz(full_args[i].aux_v1, rec_slow);
+                        ca[i] = full_args[i].vreg;
+                    } else {
                         return (retry_with_boxed_joins = true, BVal::make_pad());
-                    ca[i] = (pk == HomeKind::Float64) ? to_f64(full_args[i]) : to_i64(full_args[i]);
+                    }
                 } else {
                     ca[i] = box_val(full_args[i]);
                     if (inner_param_tps[i] && full_args[i].exact_tp != inner_param_tps[i] &&
@@ -129,8 +139,6 @@ BVal MixedSsaCompiler::eval_call(const BVal& fn_val, const BVal& self_val,
                         return (retry_with_boxed_joins = true, BVal::make_pad());
                 }
             }
-            uint16_t rec_slow = mp.new_label();
-            bool need_bound = false;
             for (size_t i = 0; unboxed_rec_bounded_i64 && i < full_args.size(); ++i) {
                 if (inner_param_kinds[i] == HomeKind::Int64 &&
                     full_args[i].i64_bound != I64Bound::Fits29) {
@@ -145,8 +153,15 @@ BVal MixedSsaCompiler::eval_call(const BVal& fn_val, const BVal& self_val,
                                               mp.imm_i64(1, cur_line), cur_line);
             ca[full_args.size() + 1] = v_bail;
             emit_self_call({ca.data(), full_args.size() + 2});
-            if (need_bound) emit_orig_tail(rec_slow, const_pyobj(reinterpret_cast<PyObject*>(
-                root_fn), "root_fn"), stage_vc_args(full_args.span()));
+            if (need_bound) {
+                uint16_t rec_done = mp.new_label();
+                mp.jmp(rec_done, cur_line); mp.mark(rec_slow, cur_line);
+                uint16_t c_stg = stage_vc_args(full_args.span());
+                mov_i64(out_r, call_rt_nz(&v16_rt_call_orig_self, "v16_rt_call_orig_self",
+                    {const_pyobj(reinterpret_cast<PyObject*>(root_fn), "root_fn"), c_stg,
+                     mp.imm_i64(int64_t(full_args.size()), cur_line)}, true));
+                mp.mark(rec_done, cur_line);
+            }
         } else {
             uint16_t stg = stage_vc_args(full_args.span()), rec_slow = mp.new_label();
             br_z(call_rt(&v16_rt_rec_enter, "v16_rt_rec_enter", {}), rec_slow);

@@ -292,7 +292,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
     if (!has_br) root_cfg.set_all_defs(pre_defs);
     unit->has_loop = root_cfg.has_loop;
     if (has_br) for (Py_ssize_t pc = 0, n = Py_SIZE(code_obj); pc < n; ++pc)
-        if (root_cfg.is_join(pc)) root_join_live.or_with(root_cfg.live_in[size_t(pc)]);
+        if (root_cfg.is_join(pc)) root_cfg.or_live_into(pc, root_join_live);
 
     ArenaHashSet<std::string_view> mut_attrs(outer_arena);
     ArenaVec<uint8_t> mut_params(outer_arena);
@@ -384,7 +384,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
     }
 
     bool box_joins = false, en_sroa = true, en_self_promote = true;
-    bool en_proven_list_f64 = true, force_rec_se = false;
+    bool en_proven_list_f64 = true, force_rec_se = false, drop_unboxed_rec = false;
     std::array<uint32_t, 16> forced_se_hdrs{};
     size_t forced_se_hdr_n = 0;
 
@@ -404,9 +404,11 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
             (force_rec_se || has_external_call || !mut_attrs.empty() ||
              !is_provably_local_pure(func_obj, code_obj, comp, false, true));
         comp.self_rec_has_side_effects = rec_has_side_effects;
+        const bool params_immut = (root_cfg.all_defs & ((1ULL << nargs) - 1ULL)) == 0;
         const bool use_unboxed_rec =
             has_self_rec && rec_has_unboxed && (!rec_has_side_effects || rec_f29_ok) &&
-            !box_joins && allow_type_hints && materialize_exec &&
+            !drop_unboxed_rec && (!box_joins || params_immut) &&
+            allow_type_hints && materialize_exec &&
             target_arch == host_arch() && nargs >= 1 && nargs <= 4 &&
             code_obj->co_nfreevars == 0 && code_obj->co_kwonlyargcount == 0 &&
             !(code_obj->co_flags & (CO_VARARGS | CO_VARKEYWORDS)) &&
@@ -676,11 +678,15 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
                 (comp.retry_without_sroa && en_sroa && !(en_sroa = false)) ||
                 (comp.retry_without_self_promote && en_self_promote &&
                  !(en_self_promote = false)) ||
-                (comp.retry_with_boxed_joins && !box_joins && (box_joins = true));
+                (comp.retry_with_boxed_joins &&
+                 (!box_joins
+                      ? (box_joins = true)
+                      : (use_unboxed_rec && !drop_unboxed_rec && (drop_unboxed_rec = true))));
         };
 
         LocalMask root_home_mask = root_join_live;
-        if (unit->has_loop && !box_joins) for (Py_ssize_t i = 0; i < nargs; ++i)
+        if (unit->has_loop && (!box_joins || use_unboxed_rec))
+            for (Py_ssize_t i = 0; i < nargs; ++i)
             if (init_args[size_t(i)].kind != BKind::VirtTuple && !root_cfg.is_def(int(i)) &&
                 !must_pyslot_mask.test(int(i)))
                 root_home_mask.set(int(i));
