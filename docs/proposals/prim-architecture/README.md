@@ -16,13 +16,13 @@ This directory specifies the complete, schedule-agnostic target architecture for
 
 | ID | Architectural Decision | Core Invariant Enforced |
 |---|---|---|
-| **D1** | Untyped SSA (`prim_node` × `val_rep` in [prim-ir-and-abi.md](prim-ir-and-abi.md)) + Template Instantiation Firewall + `slot_ssa_builder` + `rep_pair_table` | One SSA representation serves both `Unified64` native lowering and `prim::resume_boxed` continuation; zero `<T>` instantiation across CFG/GVN/LICM/RA |
+| **D1** | Untyped SSA (`prim_node` × `val_rep` in [prim-ir-and-abi.md](prim-ir-and-abi.md)) + Template Instantiation Firewall + `slot_ssa_builder` + `rep_pair_table` + varint `slot_map` & `exit_ok` monotonicity | One SSA representation serves both `Unified64` native lowering and `prim::resume_boxed` continuation; zero `<T>` instantiation across CFG/GVN/LICM/RA |
 | **D2** | Zero-thread single-pass synchronous compilation (`15–40 µs`) + passive `PyFunction_AddWatcher` warmup (`tls_suppress_fn_watcher`, `cold_reject_buckets[16]`) | `0` background threads, `0 B` `fn_meta` allocation for `90%+` cold-rejected functions, PEP 659 caches warmed via `interp_vectorcall` during calls `1..K-1` |
-| **D3** | 16-shard `fn_meta` (`py::mutex`) + type-stable `unit_header_pool` (`nonzero_cas` + slot/epoch re-verify) + immutable `dep_snapshot` (`pinned_consts[]`) + 4-slot `sig_table` & `tuple_ret_abi` | Zero borrowed-pointer watcher UAF on `3.13t ~ 3.16t`, zero CMODX live RX code patching, zero `pin_count` dereference UAF (`unit_allocs == unit_reclaims + live_units`) |
-| **D4** | Contiguous `2 MiB` `code_slab` (`32 × 64 KiB` subpages) + reserved scratch `x16`/`r10` (`8 B`/`11 B` cold stubs, ARM64 `TBZ` relaxation) + `256 B` slab-head spill trampoline | Hot code and cold micro-stubs co-reside in `<= 64 KiB`; full-slab `munmap` when empty; zero veneer bloat |
+| **D3** | 16-shard `fn_meta` (`py::mutex`) + type-stable `unit_header_pool` (`nonzero_cas` + slot/epoch re-verify) + immutable `dep_snapshot` (`pinned_consts[]` + leaf-spinlock `(dict, key)` watcher) + 4-slot `sig_table` & `tuple_ret_abi` + `cutpoint_resume_steps > 48` widening | Zero borrowed-pointer watcher UAF on `3.13t ~ 3.16t`, zero CMODX live RX code patching, zero `pin_count` dereference UAF (`unit_allocs == unit_reclaims + live_units`) |
+| **D4** | Contiguous `2 MiB` `code_slab` (`32 × 64 KiB` subpages) + reserved scratch `x16`/`r10` (`8 B`/`11 B` cold stubs, ARM64 `TBZ` relaxation) + shared slab-head spill trampoline ([size owner](runtime-and-deopt.md)) | Hot code and cold micro-stubs co-reside in `<= 64 KiB`; full-slab `munmap` when empty; zero veneer bloat |
 | **D5** | Dual-semantics `prim::resume_boxed` continuation + `span_guard` RAII + public `exc_range` (`PyTraceBack_Here`) + `tls_suppress_fn_watcher` traceback synthesis | Zero `_PyInterpreterFrame` / `_PyStackRef` fabrication, `0` `sys.audit` events, exact-once `PyBuffer_Release`, `Py_DEBUG`-safe across `3.12 ~ 3.16t` |
 | **D6** | `98.8%` `-UPy_BUILD_CORE` engine + dual-ABI `pmost`/`cabi` manifest + isolated `3.14 ~ 3.16` `cpython_core_island.cpp` (`SOLE_CORE_ISLAND`) | `nm -u` enforces `0` `Py*` / `_Py*` symbols in `v16_substrate`; `-Wall -Wextra -Werror -pedantic-errors` clean across C11 and C++20 on `arm64` & `x86_64` |
-| **D7** | `step_cursor` ([ABI owner](prim-ir-and-abi.md#4-dual-language-standard-layout-binary-abi-cppincludesubstrateabihpp)) strip transactions + two-tier comprehension/list algebra + three-domain `borrow_kind::{call_arg, pinned_const, locked_scope}` (`3.15t` 3-tuple private witness + locked `Py_NewRef`) | Non-escaping comprehensions fold to `O(1)`; `stream_kernel` relays `(committed_idx, acc)` on mid-strip fault; zero dangling borrows across `MAY_SUSPEND_CS` |
+| **D7** | `step_cursor` ([ABI owner](prim-ir-and-abi.md#4-dual-language-standard-layout-binary-abi-cppincludesubstrateabihpp)) strip transactions (with signed-stride/same-width entry routing to unboxed `bb_scalar_hdr(0)`) + two-tier comprehension/list algebra + three-domain `borrow_kind::{call_arg, pinned_const, locked_scope}` (`3.15t` 3-tuple private witness + locked `Py_NewRef`) | Non-escaping comprehensions fold to `O(1)`; `stream_kernel` relays `(committed_idx, acc)` on mid-strip fault; zero dangling borrows across `MAY_SUSPEND_CS` |
 | **D8** | Signed `prim_loc` (`V16_NO_LINE = -1`) and `pc_loc` cold side tables ([debug ABI owner](observability-and-debugging.md)) | `0 B` hot `prim_node` inflation; lossless `> 64 KiB` `EXTENDED_ARG` bytecode offsets and `< co_firstlineno` decorator line numbers |
 | **D9** | Dual-track Python stepping: pre-entry `interp_vectorcall` bypass + mid-loop frameless PEP 669 `LINE` vs `PyTrace_CALL`-initialized `c_tracefunc` | Eliminates `Python/legacy_tracing.c:363` `Py_DEBUG` `SIGABRT` and `Python/sysmodule.c:1106` `f_trace == NULL` dropped line callbacks |
 | **D10** | Optional `step_observer` in `prim::resume_boxed` + three-way IR diffing (`v16.debug.trace_prim`) + $O(\log N)$ `bisect_command` | Zero hot-path branch tax (`observer == nullptr`); automated divergence localization across initial `prim_graph`, optimized `prim_graph`, and `mach_ir` |
@@ -65,7 +65,7 @@ cpp/
 │   │   ├── debug.hpp                # Zero-tax diagnostics ABI: prim_loc, pc_loc, strip_mode, compile_metrics, step_observer, sym_record
 │   │   ├── hwy_stencils_gen.hpp     # Build-generated stencils (preserves exact policy.toml exclude path; consumed only by src/substrate/simd/)
 │   │   ├── prim/
-│   │   │   ├── ops.def              # 6-category 32 untyped orthogonal primitives truth table
+│   │   │   ├── ops.def              # 6-category untyped orthogonal primitives truth table
 │   │   │   ├── ir.hpp               # val_rep, val<T>, borrow_kind, prim_node, prim_graph, visit_scalar_rep
 │   │   │   ├── ssa_builder.hpp      # Braun-2013 single-pass on-the-fly sealing slot_ssa_builder
 │   │   │   └── stepper.hpp          # verify_graph() pre-codegen theorem gate + resume_boxed() continuation stepper
@@ -98,7 +98,7 @@ cpp/
     │   │   ├── strip_kernels.cpp    # Google Highway 1.4.0 strip kernels (512-bit exact_acc, f64/f32 map, sequential sum)
     │   │   └── stencil_splice.cpp   # Position-independent SIMD micro-kernel splicing
     │   └── runtime/
-    │       ├── code_pool.cpp        # code_slab (256B offset-0 spill trampoline + .eh_frame FDEs) & subpage reclaim / UDF-0xdead or PROT_NONE poison
+    │       ├── code_pool.cpp        # code_slab (offset-0 spill trampoline + .eh_frame FDEs) & subpage reclaim / UDF-0xdead or PROT_NONE poison
     │       └── sym_table.cpp        # ~90 SLOC append-only sym_arena + sym_mutex copy_sym_records() & CPUPROFILE subpage quarantine
     │
     └── v16/                         # v16::py CPython 3.12 ~ 3.17+ host bridge (stria::flat_map only; zero std::unordered_map)
