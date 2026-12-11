@@ -149,7 +149,7 @@ The 32 primitives serve simultaneously as the **Unified64 lowering IR** and the 
 | 1 | `constant` | `constant<T>(v) -> val<T>` | Const-pool dedup; immortal `obj_ref` constants bypass RC | Immediate or PC-relative load |
 | 2 | `unary` | `unary<T>(kind, val<T>, policy) -> val<T>` | `neg, bit_not, abs, sqrt`; signed `neg` catches `INT64_MIN` -> `cutpoint_id` | Single instruction (+ `b.vs` / `jo`) |
 | 3 | `binary` | `binary<T>(kind, val<T>, val<T>, policy) -> val<T>` | `add, sub, mul, div_ieee, bit_and, bit_or, bit_xor, shl, shr`; `if constexpr` isolates IEEE-754 rounding; range proof downgrades to `wrap` | Integer ALU / `adds+b.vs`; float `fadd/fsub/fmul/fdiv` |
-| 4 | `divmod_floor` | `divmod_floor<T>(kind, val<T>, val<T>, cutpoint_id) -> val<T>` | Python floor `//` and divisor-signed `%`; integer `0` or `MIN // -1` -> `cutpoint_id`; **float uses `Objects/floatobject.c:615` `_float_div_mod`** (never `floor(a/b)` since `1.0 // 0.1 == 9.0`, preserving `-0.0`) | Branchless sign-adjusted integer div; `noexcept` `_float_div_mod` leaf for float |
+| 4 | `divmod_floor` | `divmod_floor<T>(kind, val<T>, val<T>, cutpoint_id) -> val<T>` | Python floor `//` and divisor-signed `%`; **both integer (`rhs == 0` or `MIN // -1`) and float (`rhs == ±0.0` per `Objects/floatobject.c:587-679`) branch to `cutpoint_id` to raise `ZeroDivisionError`**; nonzero float uses `_float_div_mod` (`1.0 // 0.1 == 9.0`, `-0.0` remainder sign preserved) | Branchless sign-adjusted integer div; `fcmp/ucomisd ±0.0 -> cutpoint_id` + `noexcept` `_float_div_mod` leaf |
 | 5 | `compare` | `compare<T>(pred, val<T>, val<T>) -> val<bool>` | First-class `val<bool>` covering signed, unsigned (`ult` bounds merge), and IEEE-754 ordered/unordered predicates | Fuses with `guard_pred` / `region_branch` into `cmp/fcmp + b.cc` |
 | 6 | `select` | `select<T>(val<bool>, val<T>, val<T>) -> val<T>` | Pure ternary select; constant condition or identical arms fold | `csel / fcsel` (`cmovcc / blendv`) |
 | 7 | `cast` | `cast<To, From>(kind, val<From>, cutpoint_id) -> val<To>` | Four disjoint subops: ① `widen_exact` (**strictly lossless injections only**: `bool/i8..i32 -> i64/f64`, `u8..u32 -> i64/u64/f64`, `i8..u64 -> exact_acc`, `f32 -> f64`); ② `int_to_float_ieee` (`i64/u64 -> f64/f32` per `Objects/longobject.c:3567`); ③ `narrow_checked` (bounds, `i64<->u64` sign/MSB, `exact_acc` 512-bit carry, or `3.16` `f64->f32 > FLT_MAX` -> `cutpoint_id`); ④ `bitcast` | Zero/sign extend, `scvtf/ucvtf`, range and carry guards |
@@ -171,10 +171,10 @@ The 32 primitives serve simultaneously as the **Unified64 lowering IR** and the 
 | 23 | `critical_exit` | `critical_exit(val<locked_tok>) -> void` | Closes `val<locked_tok>`; Verifier enforces 1-to-1 pairing | `exit1/2` on `3.13t+`; **0 instructions** on GIL |
 | 24 | `region_branch` | `region_branch(val<bool>, t_bb, f_bb, t_args, f_args)` | Block-argument conditional branch (replaces fragile Phi nodes) | Conditional branch + parallel edge moves |
 | 25 | `region_jump` | `region_jump(target_bb, args)` | Unconditional jump and loop backedge join | Direct branch or fallthrough |
-| 26 | `call_direct` | `call_direct<T>(target, args) -> val<T>` | 4-slot `sig_table` unboxed direct call + `2<=k<=4` `tuple_ret_abi`; pins acyclic `callee_unit->pin_count`; recursive SCCs pin type-stable `compiled_unit` header (`nonzero_cas` + slot/epoch re-verify) | Direct `bl / call` (or atomic slot `blr` for recursion) |
+| 26 | `call_direct` | `call_direct<T>(target, args) -> val<T>` | 4-slot `sig_table` unboxed direct call + `2<=k<=4` `tuple_ret_abi`; pins acyclic `callee_unit->pin_count` and registers reverse `callee_meta->direct_callers[]` invalidation cascade (+ callee prologue `detached` check); recursive SCCs use `try_pin_unit` | Direct `bl / call` (or atomic slot `blr` for recursion) |
 | 27 | `call_frame_pure` | `call_frame_pure<T>(fn, eff, args, cutpoint_id) -> val<T>` | **Restricted to `noexcept` frame-independent internal / `libm` / Tessera C leaves**; `c_profilefunc` or `C_CALL` routes whole call to `interp_vectorcall` | Standard C ABI call |
 | 28 | `safepoint_poll` | `safepoint_poll(cutpoint_id) -> void` | Polls `eval_breaker != clean_eval_breaker` (`3.12` quantum/signal check) AND local `code->_co_monitoring`; clears `locked_scope` borrows; after `_Py_HandlePending`, re-checks observation AND `!unit->detached && unit->expected_dep_epoch == meta->dep_epoch` | 2–4 instructions on backedge |
-| 29 | `deopt_continue` | `deopt_continue(cutpoint_id, fault) -> !` | Jumps via same-subpage micro-stub to Slab-head 64B spill trampoline -> unlocks `active_cs_mask`, transfers `active_span_mask` to `span_guard`, materializes `virt_obj_id` singletons, runs `prim::resume_boxed` | Same-subpage cold micro-stub: **ARM64 `8 B` (`x16`) / x86-64 `11 B` (`r10`)** |
+| 29 | `deopt_continue` | `deopt_continue(cutpoint_id, fault) -> !` | Jumps via same-subpage micro-stub to slab-head spill trampoline -> seeds `cursor->{active_cs_mask, active_span_mask, host_res_base}` from `cutpoint_desc`, unlocks `active_cs_mask` LIFO, hands `active_span_mask` to `span_guard`, materializes `virt_obj_id` singletons, runs `prim::resume_boxed` | Same-subpage cold micro-stub (`x16` on ARM64 / `r10` on x86-64) |
 | 30 | `span_acquire` | `span_acquire(owner, spec, cutpoint_id) -> val<span_view>` | Acquires PEP 3118 buffer into `streams[k]` (`k < 4`), sets `active_span_mask`, classifies `EXACT_INPLACE_ALIAS` vs `SHIFTED_HAZARD_OVERLAP` | `PyObject_GetBuffer` + shape/stride/overlap check |
 | 31 | `span_release` | `span_release(val<span_view>) -> void` | Releases `Py_buffer` and clears `active_span_mask` bit (deopt transfers remaining bits to `span_guard`) | `PyBuffer_Release(&buf_slot)` |
 | 32 | `stream_kernel` | `stream_kernel<T>(dag_id, ins, out) -> val<T>` | **Strip-Prefix Relay**: relays `(committed_idx, acc_slots)` into preserved `bb_scalar_hdr(idx, acc)`; lane `k` fault runs `FindFirstTrue + StoreN(k)` then `resume_boxed` for `k..N-1`. Covers PEP 3118 and homogeneous `PyList` (`512-bit exact_acc`; bans non-associative 4-lane float `+=` reassociation) | Highway `1.4.0` strip kernel; `ALLOW_THREADS` across `>= 65536` buffer strips |
@@ -253,14 +253,19 @@ typedef struct v16_step_cursor {
     uint8_t          cursor_flags;
     uint8_t          stream_count;
     uint16_t         active_cutpoint_id;
-    uint32_t         pad_u32;
+    uint16_t         active_cs_mask;         // Seeded from cutpoint_desc.active_cs_mask; cleared LIFO on unlock
+    uint16_t         active_span_mask;       // Seeded from cutpoint_desc.active_span_mask; cleared per span_release / ~span_guard
     double           fault_f64;
     v16_val_slot    *ext_locals;
     uint8_t         *ext_assigned;
     v16_stream_view  streams[V16_MAX_STREAMS];
     v16_val_slot     slots[V16_HOT_SLOTS];
+    void            *host_res_base;          // Points to activation's frame block holding live PyCriticalSection & Py_buffer[V16_MAX_STREAMS]
+    uint64_t         virt_materialized_mask; // 1-bit-per-virt_obj_id singleton materialization tracker
 } v16_step_cursor;
 V16_STATIC_ASSERT(V16_ALIGNOF(v16_step_cursor) == 64, "v16_step_cursor must have 64B alignment");
+V16_STATIC_ASSERT(offsetof(v16_step_cursor, ext_locals) == 64, "ext_locals must stay at offset 64");
+V16_STATIC_ASSERT(offsetof(v16_step_cursor, slots) == 240, "slots must stay at offset 240");
 V16_STATIC_ASSERT(sizeof(v16_step_cursor) == 1280, "v16_step_cursor must have deterministic 1280B size");
 
 typedef struct v16_virt_obj_plan {

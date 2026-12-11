@@ -1,10 +1,10 @@
 # Zero-Tax Observability, Native Stepping, and Profiling Interfaces
 
-This specification owns decisions **D8–D13**: signed `8 B` `prim_loc`/`pc_loc` side tables, dual-track Python & `v16::prim` stepping, full-stack frame pointers + `48 B` per-slab FDE, the `~90 Core SLOC` append-only `sym_arena` `sym_record` table, offline `pprof`/`JITDUMP`/LLDB tooling in `python/v16/`, and `cold_reject_buckets[16]` + tail-amplification attribution. See [README.md](README.md) for the naming charter and [runtime-and-deopt.md](runtime-and-deopt.md) for `code_slab` and `prim::resume_boxed` execution.
+This specification owns decisions **D8–D13**: signed `prim_loc`/`pc_loc` side tables, dual-track Python & `v16::prim` stepping, full-stack frame pointers + prologue/epilogue-exact unwinding, the `~90 Core SLOC` append-only `sym_arena` `sym_record` table, offline `pprof`/`JITDUMP`/LLDB tooling in `python/v16/`, and `cold_reject_buckets[16]` + tail-amplification attribution. See [README.md](README.md) for the naming charter and [runtime-and-deopt.md](runtime-and-deopt.md) for `code_slab` and `prim::resume_boxed` execution.
 
 ## 1. Zero-Leak Diagnostics ABI (`cpp/include/substrate/debug.hpp`) (D8, D12, D13)
 
-`<substrate/debug.hpp>` keeps `16 B` `prim_node` and `1280 B` `step_cursor` untouched, carries zero `<Python.h>` or OS headers, and compiles cleanly under both `clang -std=c11` and `clang++ -std=c++20` with `-Wall -Wextra -Werror -pedantic-errors`:
+`<substrate/debug.hpp>` keeps [`prim_node` and `step_cursor`](prim-ir-and-abi.md) untouched, carries zero `<Python.h>` or OS headers, and compiles cleanly under both `clang -std=c11` and `clang++ -std=c++20` with `-Wall -Wextra -Werror -pedantic-errors`:
 
 ```c
 // SPDX-License-Identifier: MIT
@@ -44,6 +44,9 @@ typedef struct v16_sym_record {
     const v16_prim_loc *prim_locs;
     uint32_t            pc_loc_count;
     uint32_t            prim_loc_count;
+    uint32_t            epilogue_offset;
+    uint16_t            prologue_bytes;
+    uint16_t            epilogue_bytes;
 } v16_sym_record;
 
 typedef enum v16_reject_reason {
@@ -95,7 +98,7 @@ typedef enum v16_step_verdict {
 } v16_step_verdict;
 
 typedef enum v16_step_granularity {
-    V16_STEP_LINE_CHANGE = 0,
+    V16_STEP_LINE_CHANGE = 0, // Source line change OR executed backward loop edge (skips V16_NO_LINE)
     V16_STEP_EVERY_PRIM  = 1
 } v16_step_granularity;
 
@@ -171,15 +174,15 @@ uint64_t resume_boxed(step_cursor* cursor,
 1. **Pre-Entry Debugger Sessions (`pdb`, `debugpy`, `coverage.py`)**:
    - `jit_vectorcall` checks `ts->tracing > 0 || ts->c_tracefunc != NULL || ts->c_profilefunc != NULL || monitoring_active(interp, code)` and tail-calls `interp_vectorcall`. CPython allocates a genuine `_PyInterpreterFrame`, preserving `LINE`/`INSTRUCTION` events, `frame.f_locals` write-back, and `frame.f_lineno` jumps; clearing breakpoints restores native execution on the very next call.
 2. **Mid-Loop Dynamic Attach (PEP 768 `sys.remote_exec`, `set_local_events`, `3.15t` cross-thread attach)**:
-   - Because `sys.monitoring.set_local_events` updates `code->_co_monitoring` without modifying `tstate->eval_breaker`, `safepoint_poll` checks both `eval_breaker != clean_eval_breaker` and local `_co_monitoring` bits (re-checking after `_Py_HandlePending`). When armed, it cuts out to `prim::resume_boxed` with `step_observer{.granularity = V16_STEP_LINE_CHANGE}`.
+   - Because `sys.monitoring.set_local_events` updates `code->_co_monitoring` without modifying `tstate->eval_breaker`, `safepoint_poll` checks both `eval_breaker != clean_eval_breaker` and local `_co_monitoring` bits (re-checking after `_Py_HandlePending`). When armed, it cuts out to `prim::resume_boxed` with `step_observer{.granularity = V16_STEP_LINE_CHANGE}`, which fires `on_step` whenever `loc.py_lineno != V16_NO_LINE` **and** either `loc.py_lineno != prev_lineno` **or** execution traverses a backward CFG/bytecode jump (`target_bb <= current_bb` / `loc.bc_offset <= prev_bc_offset`), matching `Python/legacy_tracing.c:367-409` (`sys_trace_jump_func`) on single-line loops.
    - **Frameless PEP 669 `LINE` tools (`ts->c_tracefunc == NULL`)**: Invokes `(orig_code, loc.py_lineno)` directly for `loc.py_lineno >= 0` (`0` `PyFrameObject` allocations, skipping `V16_NO_LINE == -1`).
-   - **Legacy `sys.settrace` (`ts->c_tracefunc != NULL`)**: Never calls `_PyMonitoring_FireLineEvent` without a live `_PyInterpreterFrame` (which triggers `assert(args[0] == _PyFrame_GetCode(frame->f_frame))` `SIGABRT` in `Python/legacy_tracing.c:357-363` under `Py_DEBUG`). Instead, under `tls_suppress_fn_watcher = 1 .. 0`, it constructs a public frame (`PyFrame_New` + `PyFrame_LocalsToFast` on `3.12` when `co_nfreevars == 0`; `PyCode_NewEmpty` read-only snapshot when `co_nfreevars > 0`), emits `PyTrace_CALL` once on first synthetic frame creation to initialize `frame->f_trace` (required because `Python/sysmodule.c:1106` `trace_trampoline` silently drops `PyTrace_LINE` when `frame->f_trace == NULL`), emits `PyTrace_LINE` per source-line step, and emits `PyTrace_RETURN` / `PyTrace_EXCEPTION` on exit (plus `PyTrace_C_CALL` / `PyTrace_C_RETURN` around C helpers if `c_profilefunc` attached mid-loop).
+   - **Legacy `sys.settrace` (`ts->c_tracefunc != NULL`)**: Never calls `_PyMonitoring_FireLineEvent` without a live `_PyInterpreterFrame` (which triggers `assert(args[0] == _PyFrame_GetCode(frame->f_frame))` `SIGABRT` in `Python/legacy_tracing.c:357-363` under `Py_DEBUG`). Instead, for non-closures (`co_nfreevars == 0 && co_ncellvars == 0`) under `tls_suppress_fn_watcher = 1 .. 0`, it constructs `PyFrame_New(ts, orig_code, orig_globals, NULL)`, syncs live locals via owned `PyFrame_GetLocals` (`+ PyFrame_LocalsToFast` on `3.12` + `Py_DECREF(locals)`), emits `PyTrace_CALL` once on first synthetic frame creation to initialize `frame->f_trace` (`Python/sysmodule.c:1106`), emits `PyTrace_LINE` on every line change or same-line backward loop edge, and emits `PyTrace_RETURN` / `PyTrace_EXCEPTION` on exit (`+ PyTrace_C_CALL` / `PyTrace_C_RETURN` if `c_profilefunc` attached mid-loop). Compiled pre-`has_side_effect` closures delegate mid-loop `c_tracefunc` attach cleanly to `interp_vectorcall` (see [runtime-and-deopt.md](runtime-and-deopt.md#4-primresume_boxed-continuation-span_guard-raii-and-exc_range-d5)).
 
-## 4. Full-Stack Frame Pointers, `48 B` Per-Slab FDE, and `sym_arena` `sym_record` Bridge (D11, D12)
+## 4. Full-Stack Frame Pointers, Prologue/Epilogue-Exact Unwinding, and `sym_arena` Bridge (D11, D12)
 
 V16 omits C++ in-memory Mach-O, ELF, DWARF `.debug_line`, and `pprof` protobuf serializers (`~90 Core C++ SLOC` total in `v16_substrate`):
 
-- **Async-Signal-Safe Unwinding**: `CMakeLists.txt` enforces `-fno-omit-frame-pointer -mno-omit-leaf-frame-pointer` across `v16_substrate` and `_v16`, every cross-frame C/C++ helper is `noexcept`, and both backends save `[fp, lr/rip]` at the **top** of the frame (`stp x29, x30, [sp, #-16]!; mov x29, sp; sub sp, sp, #(frame_bytes - 16)` on ARM64; `push rbp; mov rbp, rsp; sub rsp, #(frame_bytes - 16)` on x86-64) so `CFA = fp + 16` holds unconditionally across the entire `2 MiB` `code_slab`. Each `code_slab` constructor registers a single static **`48 B` CIE+FDE** (with trailing `uint32_t(0)` terminator for Darwin `libunwind` and Linux `libgcc`) via `__register_frame` and unregisters it in `~code_slab()`, achieving **`0` steady-state DWARF lock contention**.
+- **Async-Signal-Safe & Prologue/Epilogue-Exact Unwinding**: `CMakeLists.txt` enforces `-fno-omit-frame-pointer -mno-omit-leaf-frame-pointer` across `v16_substrate` and `_v16`, every cross-frame C/C++ helper is `noexcept`, and every emitted entry uses a fixed-length canonical top-of-frame prologue (`stp x29, x30, [sp, #-16]!; mov x29, sp` = `8 B` on ARM64; `push rbp; mov rbp, rsp` = `4 B` on x86-64) and canonical epilogue (`ldp x29, x30, [sp], #16; ret` = `8 B` on ARM64; `pop rbp; ret` = `2 B` on x86-64). For DWARF unwinders (LLDB / `libunwind`), pre-allocated per-subpage `.eh_frame` FDE templates encode exact `DW_CFA_def_cfa_offset` / `DW_CFA_offset` transitions across the 2-instruction prologue, `CFA = fp + 16` across the body and shared `256 B` exit trampoline, and `DW_CFA_restore_state` across the epilogue `ret`. For async-signal FP walkers (`gperftools` `generic_fp`, `perf --call-graph fp`), `export_pprof` checks `pc - record.start_pc` against `record.prologue_bytes` and `record.epilogue_offset` (where `fp` still belongs to the caller) so samples at entry or `ret` never skip the immediate caller frame.
 - **Append-Only `sym_arena` `sym_record` Table & `CPUPROFILE` Subpage Quarantine**: Symbol strings (`qualname`, `filename`) and `pc_locs`/`prim_locs` arrays are copied into an append-only `sym_arena` independent of `compiled_unit` lifetime, and `v16_copy_sym_records` copies snapshots out by value under `sym_mutex` (never called from `SIGPROF` signal handlers, eliminating dangling pointers and C++20 non-atomic Seqlock UB). Reclaiming a `64 KiB` subpage stamps `unload_mono_ns = clock_monotonic_ns()` for `CLOCK_MONOTONIC` Linux `JITDUMP`; because `gperftools` raw `.prof` aggregates PC counts without sample timestamps, active `v16.debug.profile(cpu_prof=True)` sessions hold retired subpages in a deferred-reclaim list until `export_pprof` finishes so `PC -> function` remains strictly 1-to-1.
 - **Offline `python/v16/` Exporters & LLDB Bridge (`0` Core C++ SLOC)**: All profile outputs default to `~/.cache/v16/profiles/`. `python/v16/debug.py` translates `gperftools` `CPUPROFILE`/`HEAPPROFILE` raw PC traces into two-layer `pprof` `profile.pb.gz` (`py::<qualname>` + optional inline `v16::prim::<op>`) and Linux `perf inject -j` `CLOCK_MONOTONIC` `JITDUMP` files. `python/v16/_lldb.py` (`~40` Python lines) registers `v16-bt` and `v16-dis [pc]` inside LLDB without global `__jit_debug_register_code` stop-the-world pauses.
 
