@@ -11,7 +11,7 @@ This specification owns V16's six global architectural invariants, crown-path co
 3. **Zero-ABA Unboxed Direct Calls & Multi-Closure Isolation**: 4-slot `sig_table` entries are guarded at `0` hot instructions by `depend_watch`; prologues load `PyFunction_GET_CLOSURE` dynamically (immune to `PyFunction_SetClosure` tuple-address ABA); sharded `fn_meta::ref_count` and `del fn; gc.collect()` leave `0` leaked units.
 4. **Free-Threaded (`3.13t ~ 3.16t`) Safepoint Latency, Three-Domain Borrowing, and Exact Subpage Balance**: Loops respond to STW in `< 1.0 ms`; `borrow_kind::locked_scope` and raw container pointers never cross `MAY_SUSPEND_CS`; dynamic private container witnesses check the full 3-tuple `ob_tid == _Py_ThreadId() && ob_ref_local == 1 && ob_ref_shared == 0`; `unit_allocs == unit_reclaims + live_units` holds at all times (`unit_allocs == unit_reclaims` after drain); `os.register_at_fork` recovers child locks cleanly.
 5. **Dual-Language `-Werror -pedantic-errors` & Zero Private Frame Coupling**: `<substrate/abi.hpp>` and `<substrate/debug.hpp>` compile cleanly under C11 and C++20 on `arm64` and `x86_64`; `v16` never directly includes `internal/pycore_frame.h` / `internal/pycore_stackref.h` or references `_PyInterpreterFrame` / `_PyStackRef`.
-6. **Exact Alias Classification & IEEE-754 Fidelity**: `V16_STRIP_MODE_INPLACE_SIMD` requires identical base address, identical element byte width, and positive contiguous unit stride (rejecting `stride == 0` broadcast writes and shifted overlaps); integer reductions use `512-bit exact_acc`, and horizontal float `builtins.sum` never enables non-associative 4-lane SIMD `ReduceSum`.
+6. **Exact Alias Classification & IEEE-754 Fidelity**: `V16_STRIP_MODE_INPLACE_SIMD` requires identical base address, identical element byte width, and positive contiguous unit stride; disjoint or read-only positive non-unit read strides (`stride > elem_size` within signed gather byte-offset range) take `V16_STRIP_MODE_STRIDED_GATHER`, while shifted/mixed-width overlaps, `stride < 0`, non-unit write strides, or gather-range overflow branch at `stream_kernel` entry to unboxed `bb_scalar_hdr(0)` (`V16_STRIP_MODE_HAZARD_SCALAR`); integer reductions use `512-bit exact_acc`, and horizontal float `builtins.sum` never enables non-associative 4-lane SIMD `ReduceSum`.
 
 ### 1.2 Crown-Path End-to-End Composition Invariant (`composite_strip_deopt_315t`)
 
@@ -26,14 +26,14 @@ This specification owns V16's six global architectural invariants, crown-path co
 | Layer | Target Failure Class | Verification Mechanism and Hard Theorem / Oracle |
 |---|---|---|
 | **1. Weak-Memory Model Checking (Relacy / CDSChecker)** | ARM64 store/load reordering, ABA, `pin_count` / `dep_snapshot` / `compiling_latch` / `span_guard` protocol races | Standalone C++20 harnesses exhaustively check `2–3` threads × `2` epochs under C++20 `acquire/release/relaxed`: (a) type-stable `unit_header_pool` `try_pin_unit` (`nonzero_cas` + slot/`unit_epoch` re-verify + `release_unit_pin` rollback) & `call_direct` `pinned_callees[]`, (b) `dep_snapshot` `pinned_consts[]` & non-detaching `std::atomic_flag` leaf-spinlock `(dict, key)` watcher vs `Py_BEGIN_CRITICAL_SECTION(dict)` `Notify -> Store -> Decref(old)` mutation, (c) `compiling_latch` CAS + `reset_after_fork`, and (d) `span_guard` exact-once `PyBuffer_Release` |
-| **2. Pre-Codegen Theorem Gate (`prim::verify_graph`)** | Dangling `borrow_kind::locked_scope` or raw container pointers across suspension points; frameless callbacks after side effects | Runs in $O(N)$ (`< 1 µs`) before every native emission; proves (1) zero `locked_scope` borrow or raw `ob_item`/`PyDictValues*` pointer crosses `critical_exit` or `MAY_SUSPEND_CS`, (2) zero frameless `MAY_RUN_PY` node is reachable after monotone `has_side_effect == true`, (3) all incoming edges to each `cutpoint_desc` agree bit-for-bit on `active_cs_mask` and `active_span_mask`, and (4) **`exit_ok` post-effect cutpoint monotonicity** (forward CFG `has_prior_effect` forbids post-write guards from referencing pre-write `resume_prim_pc` and verifies all live SSA values appear in varint `slot_map`) |
+| **2. Pre-Codegen Theorem Gate (`prim::verify_graph`)** | Dangling `borrow_kind::locked_scope` or raw container pointers across suspension points; frameless callbacks or finalizers after side effects | Runs in $O(N)$ (`< 1 µs`) before every native emission; proves (1) zero `locked_scope` borrow or raw `ob_item`/`PyDictValues*` pointer crosses `critical_exit` or `MAY_SUSPEND_CS`, (2) zero frameless `MAY_RUN_PY` node is reachable after monotone `has_side_effect == true` (including any `release_ref` or `PyObject*` slot replacement not proven to hold a container-free atomic leaf built-in `{NULL, None, bool, exact int, exact float, exact str, exact bytes}`), (3) all incoming edges to each `cutpoint_desc` agree bit-for-bit on `active_cs_mask` and `active_span_mask`, and (4) **`exit_ok` post-effect cutpoint monotonicity** (forward CFG `has_prior_effect` forbids post-write guards from referencing pre-write `resume_prim_pc` and verifies all live SSA values appear in varint `slot_map`) |
 | **3. Deterministic Race Amplification (`3.15t + TSan + Py_DEBUG`)** | Nanosecond-wide watcher/GC/STW/resize races and premature `64 KiB` subpage recycling | Custom `CPython 3.15t --disable-gil --with-pydebug --with-thread-sanitizer` + ASan/UBSan `_v16.so` activates `-DV16_TESTING_HOOKS=1` `V16_RACE_PAUSE(site_id)` (`v16.debug.race_pause_scope(pause_us=50)`) against a `100 µs` chaos thread (`gc.collect()`, dict/type mutation, `bytearray.resize()`, `PyFunction_SetClosure`, `set_local_events`) and `v16.debug.set_allocator_mode("quarantine_poison")` (macOS `MAP_JIT`: `UDF #0xdead` + `sys_icache_invalidate` quarantine -> `SIGILL`; Linux `memfd`: `mprotect(..., 65536, PROT_NONE)` -> `SIGSEGV`; `PYTHONMALLOC=debug` `0xDD`) |
 | **4. Exhaustive Cutpoint Sweep (`force_cutpoint_sweep`) & Fuzzing** | Mid-execution `step_cursor` continuation drift, `Py_buffer` export leaks, reference-count leaks, or `3.12` frame mismatch | Forces every cutpoint $c \in [0, M)$ to deoptimize into `prim::resume_boxed` at step ordinals `(0, 1, 131)` and asserts 4-tuple conservation against `with v16.disabled():`: (1) return value or full observable exception state `(type(exc), exc.args, str(exc), getattr(exc, "__notes__", None), type(exc.__cause__), type(exc.__context__), tb_frame.f_code, tb_lineno, tb_frame.f_locals)`, (2) mutated input containers, (3) `ob_exports == 0`, and (4) net non-immortal `sys.getrefcount` delta `== 0`, paired with grammar-guided `3.15t` concurrency differential fuzzing |
 
 ## 3. Continuous Performance Monitoring Decisions (D14–D19) and Capability Routing
 
 - **Pure Baseline-Seeding PR First (D14)**: Because Foundry `src/benchkit/continuous.ts:85-90` intersects current and baseline Case IDs (`currInv ∩ baseInv`), the new three-segment suite (`<operation>/<workload>/<regime>@<execution>`) lands first in a **zero-`cpp/` governance PR** (validated on PR CI by Tier-0 `< 35 s` `worker.py --smoke`, with `main` baseline data seeded automatically on merge by Tier-2 `main-benchmarks.yml`) so every subsequent compiler PR has a `100%` paired Case-ID intersection without exceeding the maintenance CI budget.
-- **Physical Dual-ABI Isolation (D14)**: Foundry `--lang` isolates mutually exclusive CPython ABIs into `bench/py315/catalog.toml` (`uv_args = ["--python", "3.15"]`, `60 @serial` cases across `2` shards × `30` cases) and `bench/py315t/catalog.toml` (`uv_args = ["--python", "3.15t"]`, `regime = "ft_core"`, `5 @t4 + 5 @serial = 10` cases in `1` shard); `extended.toml` runs all `165` cases across `9` shuffled blocks.
+- **Physical Dual-ABI Isolation (D14)**: Foundry `--lang` and `--plan` isolate mutually exclusive CPython ABIs and shard counts into `bench/py315/catalog.toml` (`uv_args = ["--python", "3.15"]`, `--plan continuous`, `60 @serial` cases across `2` shards × `30` cases) and `bench/py315t/catalog.toml` (`uv_args = ["--python", "3.15t"]`, `--plan continuous_315t`, `regime = "ft_core"`, `5 @t4 + 5 @serial = 10` cases in `1` shard); `extended.toml` runs all `165` cases across `9` shuffled blocks.
 - **Zero-Hook Timing Worker & `BuildCapabilityContext` (D15)**: `bench/python/worker.py` (`< 95` lines) never calls `sys.addaudithook` (`interp->audit_hooks == NULL`) and lazy-imports only `suites.<operation>`. `suites/_registry.py` owns `PRIM_OBLIGATION_MAP` (machine-checked `(prim_op, val_rep)` coverage proof against [prim-ir-and-abi.md](prim-ir-and-abi.md)) and routes causal assertions by `(producer, BuildCapabilityContext(abi, island, debug))` across [`compile_metrics`](observability-and-debugging.md) (in-worker `verify()`) vs Tier-0 `audit_conformance.py` (`audit_armed`, `tracemalloc`, `v16.debug.snapshot`).
 - **Stratified Reference Efficiency & Exact `3.5%` / Zero-Tax Gates (D16–D19)**: `main` tracks $\eta_{\text{ref}} = T_{\text{cpp-o3}} / T_{\text{v16}} \in (0, +\infty)$ across the `20` compute-isomorphic cases stratified by `(uarch, isa, compiler, abi)`. PR CI runs `zero_tax_veto.py` (`31` same-core `AB/BA` pairs on uncompiled cold paths: `median <= 1.005x`, CI99 `high <= 1.015x`, excluded from positive geomean) and `verify_bundle_gates.py` (CI99 `low <= 1.035` latency / `low <= 1 / 0.965 = 1.03627` throughput, `Δhot_code_bytes <= +15%`, `3.15t` `@t4/@serial >= 3.4x`, plus `foundry preview --publish`), backed by recursive `policy.toml` `"bench/**/*.py"` globs, a hard mixed-PR governance veto, and 4-way semantic-preserving AST `adversarial_canary.py`.
 
@@ -72,7 +72,7 @@ All cases are generated by `bench/python/suites/_registry.py` with zero type ann
 
 | # | Authoritative Case ID | Workload & Dispatch Contract | Capability-Aware Causal Gate | Columns |
 |:-:|---|---|---|---|
-| 14 | `callable_dispatch/sig_table_tuple_ret/pr_core@serial` | Unannotated module call where callee returns `(x, y, z)` unpacked into `a, b, c` (`#26 call_direct` + `tuple_ret_abi`) | `[Metrics]` `virt_commits_emitted == 0`; `[Tier0-Snapshot]` emitted caller/callee native code contains `0` `PyTuple_New`/`PyTuple_Pack` calls across `call_direct` (immune to CPython `tuple_alloc` freelist reuse) AND `total_pytuple_alloc_events == 0` after freelist saturation | `v16`, `cpython` |
+| 14 | `callable_dispatch/sig_table_tuple_ret/pr_core@serial` | Unannotated module call where callee returns `(x, y, z)` unpacked into `a, b, c` (`#26 call_direct` + `tuple_ret_abi`) | `[Metrics]` `virt_commits_emitted == 0`, `Δcutpoint_hits == 0`, and `Δresume_steps == 0` on both caller & callee; `[Tier0-Snapshot]` closed-world native disassembly proves `callee` `tuple_ret_abi` hot body contains `0` call instructions (`bl`/`blr`/`call`) and `caller` hot loop's sole call target is `callee`'s unboxed `tuple_ret_abi` entry (`0` `PyObject_Vectorcall` / `PyTuple_*` / C-API calls, ruling out CPython `BUILD_TUPLE` freelist reuse) + `total_pytuple_alloc_events == 0` | `v16`, `cpython` |
 | 15 | `callable_dispatch/sig_table_12arg_slot4_generic/pr_core@serial` | `12`-arg call (`overflow_hash` > 8 args) + 4 distinct `val_rep` argument signatures to same callee | Slots `0..2` unboxed; 4th signature hits slot `3` `obj_ref` generic entry; zero CMODX patching | `v16`, `cpython` |
 | 16 | `callable_dispatch/sig_table_mutual_recursion/pr_core@serial` | Self-recursion and `A <-> B` mutual recursion via `fn_meta` atomic slot (`try_pin_unit`) | After function teardown + `gc.collect()`, `live_units == 0` (zero `pin_count` cycle leak) | `v16`, `cpython` |
 | 17 | `callable_dispatch/staticmethod_classmethod_closure/pr_core@serial` | Pre-import `@staticmethod`, `@classmethod`, and `co_nfreevars > 0` closure with `PyFunction_SetClosure` swap | All 3 callable shapes compile; `SetClosure` swap observed on next call with zero ABA | `v16`, `cpython` |
@@ -88,7 +88,7 @@ All cases are generated by `bench/python/suites/_registry.py` with zero type ann
 | 20 | `object_layout_sroa/plain_split_dict_chain/pr_core@serial` | Dynamic class without `__slots__`: linked-list traversal (`#11, #12, #13, #21 borrow_pin`) | `island && gil`: `rc_ops_survived == 0, guards_in_loop == 0`; `public_fallback`: `V16_BIND_HELPER_FN` parity | `v16`, `cpython` |
 | 21 | `object_layout_sroa/slotted_dataclass/pr_core@serial` | `__slots__` and `@dataclass(slots=True)` fixed-offset reads/writes (`#13 load_field`, `#14 store_field`) | All build modes use public `PyMemberDef` offset: `guards_in_loop == 0` | `v16`, `cpython`, `cpp-o3` |
 | 22 | `object_layout_sroa/optional_none_narrow/pr_core@serial` | `T \| None` nullable attribute checked and dereferenced in hot loop | Dominator GVN folds redundant `None` and type guards | `v16`, `cpython` |
-| 23 | `object_layout_sroa/property_descriptor/pr_core@serial` | Pure Python `@property` getter/setter updates | Inlined under `tp_getattro == PyObject_GenericGetAttr` (getter) and `tp_setattro == PyObject_GenericSetAttr` (setter, preserving custom `__setattr__`) + `guard_epoch(tp_version_tag)` with callback-free/frame-pure body | `v16`, `cpython` |
+| 23 | `object_layout_sroa/property_descriptor/pr_core@serial` | Pure Python `@property` getter/setter updates | Inlined under `tp_getattro == PyObject_GenericGetAttr` (getter) and `tp_setattro == PyObject_GenericSetAttr` (setter, preserving custom `__setattr__`) + `guard_epoch(tp_version_tag)` with callback-free/frame-pure body and atomic-leaf old-value release proof | `v16`, `cpython` |
 | 24 | `object_layout_sroa/virtual_obj_zero_escape/pr_core@serial` | Per-iteration `Vec2(x, y)` rotation & dot product (`100%` non-escaping `#17 alloc_virt`) | `[Metrics]` `virt_allocs_elided >= 1 && virt_commits_emitted == 0` | `v16`, `cpython`, `cpp-o3` |
 | 25 | `object_layout_sroa/virtual_obj_cold_escape_alias/pr_core@serial` | `b = a` aliased short-lived object escaping on `~0.5%` cold branch (`#18 commit_virt`) | `[Metrics]` `virt_allocs_elided >= 1`; `100%` of escaped pairs satisfy `escaped_a is escaped_b` | `v16`, `cpython` |
 | 26 | `object_layout_sroa/comprehension_2level_deforest/pr_core@serial` | PEP 709 1- and 2-level nested/chained comprehension reduction (`sum([g(y) for x in xs for y in f(x)])`) | `[Tier0-Alloc]` cumulative `PyMem_SetAllocator` `total_pylist_alloc_events == 0` during timed call (catches allocate-and-free temporaries) | `v16`, `cpython` |
@@ -118,7 +118,7 @@ All cases are generated by `bench/python/suites/_registry.py` with zero type ann
 | 36 | `strip_simd/pep3118_narrow_ints_bitmap/pr_core@serial` | `i8 / u8 / i16 / i32` narrow RMW + Arrow validity bitmap (`130,560 B/call`) | Zero narrow write-back overflow; SHA-256 matches `cpp-o3` | `v16`, `cpython`, `cpp-o3` |
 | 37 | `strip_simd/pep3118_f64/inplace_alias@serial` | Pure exact in-place stream `buf[:] = a * buf + c` (`EXACT_INPLACE_ALIAS`) | `[Metrics]` `strip_mode == V16_STRIP_MODE_INPLACE_SIMD` | `v16`, `cpython`, `cpp-o3` |
 | 38 | `strip_simd/pep3118_f64/hazard_overlap@serial` | Pure shifted-overlap (`buf[1:] = buf[:-1] + c`) and negative-stride (`mv[::-1]`) streams routed at `stream_kernel` entry to unboxed `bb_scalar_hdr(0)` | `[Metrics]` `strip_mode == V16_STRIP_MODE_HAZARD_SCALAR`; `Δresume_steps == 0` (runs unboxed scalar loop); bit-exact output | `v16`, `cpython` |
-| 39 | `strip_simd/pep3118_f64/strided_2d@serial` | Non-contiguous fixed-stride `mv[::2]` and 2D matrix column reduction | `[Metrics]` `strip_mode == V16_STRIP_MODE_STRIDED_GATHER` | `v16`, `cpython`, `cpp-o3` |
+| 39 | `strip_simd/pep3118_f64/strided_2d@serial` | Disjoint / read-only positive non-unit stride `mv[::2]` and 2D matrix column reduction (`stride > elem_size` within signed gather range) | `[Metrics]` `strip_mode == V16_STRIP_MODE_STRIDED_GATHER` (`hn::GatherIndex`) | `v16`, `cpython`, `cpp-o3` |
 | 40 | `strip_simd/pylist_int_exact_acc/pr_core@serial` | Homogeneous `list[int]` (1- and 2-limb elements `abs(x) < 2^60`, sum `> 2^64`) 4-way gather (`lv_tag < (3u << 3)`) into `512-bit exact_acc` | `[Ledger]` `Δcutpoint_hits == 0` across `> INT64_MAX` reduction (`>= 3`-limb elements tested separately in `#42`) | `v16`, `cpython` |
 | 41 | `strip_simd/pylist_f64_map_seq_sum/pr_core@serial` | Homogeneous `list[float]` strip map + strictly sequential `builtins.sum` cancellation canary | `0-ULP` bit-exact match with CPython sequential `sum` | `v16`, `cpython`, `cpp-o3` |
 
@@ -194,7 +194,8 @@ bench/
 │   └── catalog.toml                   # --lang py315t: uv_args = ["--python", "3.15t"] (Py_GIL_DISABLED=1 ABI, 10 ft_core cases)
 ├── plans/
 │   ├── local.toml                     # 32 Cases · pairs = 10 · fast local paired verification
-│   ├── continuous.toml                # Shared PR plan: py315 selects 60 @serial (shards = 2 × 30); py315t selects 10 ft_core (shards = 1)
+│   ├── continuous.toml                # Stock GIL PR plan (--lang py315 --plan continuous): 60 @serial cases (shards = 2 × 30)
+│   ├── continuous_315t.toml           # Free-threaded PR plan (--lang py315t --plan continuous_315t): 10 ft_core cases (shards = 1)
 │   └── extended.toml                  # 165 Cases · blocks = 9 · dual-anchor main & nightly matrix
 ├── cpp/
 │   └── bench_ref.cpp                  # nanobind C++20 -O3 peer (_bench_ref, FREE_THREADED, 20 isomorphic cases)
@@ -354,11 +355,11 @@ reference = "cpython"
 ```
 
 ```toml
-# bench/plans/continuous.toml — Selector-disjoint PR plan shared across py315 (shards=2) and py315t (shards=1)
+# bench/plans/continuous.toml — Stock CPython 3.15 PR plan (--lang py315 --plan continuous, shards = 2 × 30)
 # SPDX-License-Identifier: MIT
 schema = 1
 name = "continuous"
-executions = ["serial", "t4"]
+executions = ["serial"]
 shards = 2
 pairs = 16
 warm_ms = 25
@@ -368,8 +369,20 @@ window_ms = 90
 [[include]]
 axes = { regime = ["pr_core", "short_64", "strip_256k", "inplace_alias", "hazard_overlap", "strided_2d"] }
 executions = ["serial"]
+```
 
-# Matches the 5 @serial + 5 @t4 = 10 ft_core cases registered in bench/py315t/catalog.toml
+```toml
+# bench/plans/continuous_315t.toml — Free-Threaded CPython 3.15t PR plan (--lang py315t --plan continuous_315t, shards = 1 × 10)
+# SPDX-License-Identifier: MIT
+schema = 1
+name = "continuous_315t"
+executions = ["serial", "t4"]
+shards = 1
+pairs = 16
+warm_ms = 25
+window_ms = 90
+
+# Matches the 5 @serial + 5 @t4 = 10 ft_core cases registered in bench/py315t/catalog.toml in 1 single matrix shard
 [[include]]
 operation = "free_threading_315t"
 axes = { regime = ["ft_core"] }
@@ -391,7 +404,7 @@ executions = ["serial", "t4"]
    - Dual-ISA (`arm64` + `x86_64`) `-Wall -Wextra -Werror -pedantic-errors` header check compiling dual-language `<substrate/abi.hpp>` and `<substrate/debug.hpp>` as **both C11 and C++20**, and C++-only `<substrate/prim/ir.hpp>`, `<substrate/prim/ssa_builder.hpp>`, `<substrate/prim/stepper.hpp>`, and `<substrate/runtime/code_pool.hpp>` as **C++20**, plus `nm -u` verifying `0` `Py*` / `_Py*` symbols in `v16_substrate`.
    - `audit_conformance.py` across `3.15` (GIL), `3.15t` (`gil=False`), and `-DV16_PURE_PUBLIC_FALLBACK=1`: verifies [`compile_metrics`](observability-and-debugging.md), `0` dynamic code-object audit events under `audit_armed`, `0` temporary loop allocations under `tracemalloc`, `0` loop-body `box`/`unbox` ops in `v16.debug.snapshot`, `100%` primitive coverage in `PRIM_OBLIGATION_MAP`, and standalone `pytest` `os.register_at_fork` recovery. For dedicated benchmark-hardening or `policy.toml` governance PRs that do **not** touch `cpp/**` or `python/v16/**`, Tier 0 also runs `worker.py --smoke` (determinism, `seed=99991` canary, and digest parity) inside the **`< 35 s` CI budget** ([`.agentic-review.md`](../../../.agentic-review.md)); pure documentation PRs (`docs/**`, `*.md`) run `< 20 s` governance only.
 2. **Tier 1 (Engine PRs Touching `cpp/**` or `python/v16/**` — `ubuntu-24.04-arm` Dual-ABI Paired Gate & Loci Preview)**:
-   - Runs `--lang py315` (`2` shards × `30` `@serial` cases), `--lang py315t` (`1` shard × `10` `ft_core` cases), and `zero_tax_veto.py` (`31` same-core `AB/BA` pairs: `median <= 1.005x`, CI99 `high <= 1.015x`).
+   - Runs `--lang py315 --plan continuous` (`2` shards × `30` `@serial` cases), `--lang py315t --plan continuous_315t` (`1` shard × `10` `ft_core` cases), and `zero_tax_veto.py` (`31` same-core `AB/BA` pairs: `median <= 1.005x`, CI99 `high <= 1.015x`).
    - `verify_bundle_gates.py` enforces CI99 `low <= 1.035` latency / `low <= 1 / 0.965` throughput, strips `zero_tax_lifecycle` from the 9-dimension positive geomean, enforces `Δhot_code_bytes <= +15%` and `3.15t` `@t4/@serial >= 3.4x` (`#47`) / `>= 3.3x` (`#48`), and publishes `foundry preview --publish`.
 3. **Tier 2 (`main` Push — Stratified Dual-Anchor Tracking)**:
    - Runs 9-block shuffled interleaved subprocesses, archives $\eta_{\text{ref}} = T_{\text{cpp-o3}} / T_{\text{v16}}$ across the `20` compute-isomorphic cases stratified by `(uarch, isa, compiler, abi)`, and records `Geomean(S_positive) / (Core_SLOC / 1000)`.
