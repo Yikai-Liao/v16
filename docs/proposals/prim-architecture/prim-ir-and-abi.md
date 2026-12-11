@@ -1,0 +1,323 @@
+# `v16::prim` 32-Primitive SSA Middle-End and Standard-Layout ABI
+
+This specification owns decisions **D1** (untyped 32-primitive SSA × 16 `val_rep` tags + Template Instantiation Firewall), **D6** (98.8% `-UPy_BUILD_CORE` core + optional `cpython_core_island.cpp`), and **D7** (`step_cursor` strip transactions × two-tier container algebra × three-domain ownership). See [README.md](README.md) for the naming charter and directory layout.
+
+## 1. Value Representations, Typed Handles `prim::val<T>`, and `16 B` SSA Nodes (`cpp/include/substrate/prim/ir.hpp`)
+
+`<substrate/prim/ir.hpp>` leaks zero `<Python.h>`, `<hwy/highway.h>`, or OS headers. Operations return `result<T>` without C++ exception unwinding:
+
+```cpp
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include <concepts>
+#include <cstdint>
+#include <span>
+
+namespace v16::prim {
+
+enum class val_rep : uint8_t {
+    void_      = 0,
+    bool_      = 1,
+    i8         = 2,  u8  = 3,
+    i16        = 4,  u16 = 5,
+    i32        = 6,  u32 = 7,
+    i64        = 8,  u64 = 9,
+    f32        = 10, f64 = 11,
+    obj_ref    = 12, // 64-bit host object handle (0 = null)
+    exact_acc  = 13, // 512-bit (8 x u64) two's-complement exact integer accumulator
+    span_view  = 14, // Managed PEP 3118 / PEP 393 buffer stream token
+    locked_tok = 15, // Free-threaded critical-section witness (0 physical registers)
+};
+
+struct any_rep {};
+struct obj_ref { uint64_t raw; };
+struct exact_acc {};
+struct span_view {};
+struct locked_tok {};
+
+template <typename T>
+concept scalar_val =
+    std::same_as<T, bool> ||
+    std::same_as<T, int8_t>  || std::same_as<T, uint8_t>  ||
+    std::same_as<T, int16_t> || std::same_as<T, uint16_t> ||
+    std::same_as<T, int32_t> || std::same_as<T, uint32_t> ||
+    std::same_as<T, int64_t> || std::same_as<T, uint64_t> ||
+    std::same_as<T, float>   || std::same_as<T, double>;
+
+template <typename T>
+concept prim_val =
+    scalar_val<T> ||
+    std::same_as<T, obj_ref>    ||
+    std::same_as<T, exact_acc>  ||
+    std::same_as<T, span_view>  ||
+    std::same_as<T, locked_tok>;
+
+template <typename T = any_rep>
+struct val {
+    uint32_t id = UINT32_MAX;
+    [[nodiscard]] constexpr bool valid() const noexcept { return id != UINT32_MAX; }
+    [[nodiscard]] constexpr operator val<any_rep>() const noexcept { return {id}; }
+};
+
+enum class ovf_policy : uint8_t {
+    wrap                 = 0, // Two's-complement wrap or range-proven non-overflowing
+    deopt_on_ovf         = 1, // Branch to cutpoint_id on signed overflow or sign-bit loss
+    deopt_on_zero_or_neg = 2, // Branch to cutpoint_id on zero divisor or negative shift count
+};
+
+enum class borrow_kind : uint8_t {
+    none         = 0, // Must hold an explicit owned reference
+    call_arg     = 1, // Anchored on caller vectorcall stack args[0..nargs)
+    pinned_const = 2, // Immortal co_consts or compiled_unit::pinned_consts[] strong reference
+    locked_scope = 3, // Uninterrupted val<locked_tok> critical section or thread-exclusive domain
+};
+
+// Fixed 16-byte SSA node: 4 nodes pack into one 64-byte cache line
+struct alignas(16) prim_node {
+    uint8_t  op;        // prim_op (0..31)
+    val_rep  rep;       // Output value representation
+    uint8_t  subop;     // Arithmetic subop / comparison predicate / cast kind
+    uint8_t  policy;    // ovf_policy or memory-order modifier
+    uint16_t aux_id;    // cutpoint_id / field_desc_id / target_bb_id
+    uint16_t extra_u16; // Extended slot idx or block-edge arg count
+    uint32_t lhs;       // Operand 0 or const-pool / edge-arg start offset
+    uint32_t rhs;       // Operand 1 or val<locked_tok> witness ID
+};
+static_assert(sizeof(prim_node) == 16, "prim_node must remain 16 bytes");
+
+template <typename Fn>
+decltype(auto) visit_scalar_rep(val_rep rep, Fn&& fn);
+
+} // namespace v16::prim
+```
+
+## 2. Middle-End Invariants and Ownership Algebra
+
+1. **Template Instantiation Firewall**: Only four value-algebra components instantiate `<T>` templates (`graph_builder`, constant/range folding with `if constexpr (std::floating_point<T>)` banning IEEE-754 reassociation, `NaN` self-equality, and `-0.0` sign erasure, Highway strip kernels dispatched once outside the strip loop via `visit_scalar_rep`, and `manifest.codec<T>()`). Dominator trees, DCE, GVN, LICM, refcount elision, cutpoint liveness, linear-scan register allocation, and `prim::resume_boxed` operate exclusively on type-erased `val<>` / `prim_node` and a 1-bit register-bank tag (`gpr` vs `fp_vec`).
+2. **On-the-Fly Block-Argument SSA Sealing (`prim::slot_ssa_builder`)**: Based on Braun et al. (CC 2013), `<substrate/prim/ssa_builder.hpp>` exposes `begin_block`, `seal_block`, `read_local`, `write_local`, `push_eval`, `pop_eval`, `emit_branch`, and `emit_jump`, keeping each version-specific `src/v16/lift/py3XX.cpp` under `~170` lines of single-sweep bytecode translation.
+3. **In-Place Representation Duality (`rep_pair_table`)**: An 8-byte side array `struct rep_pair { uint32_t boxed_id; uint32_t unboxed_id; }` binds `u = unbox<T>(obj, cutpoint_id)` and `obj` across dominated regions, reusing `obj` at escape/cutpoint boundaries (**0 heap allocations, preserving `is` identity**) and eliminating redundant `box <-> unbox` round-trips.
+4. **Two-Tier Borrowing-Compatible Container Algebra**:
+   - **Tier 1 (Non-Escaping Comprehension Deforestation, `40N B -> O(1)`)**: Python 3.12+ PEP 709 inlined comprehensions (`BUILD_LIST 0` + `LIST_APPEND`) and single-consumer generator expressions fed into `sum / min / max / any / all / for` fold directly into `step_cursor` scalar/accumulator slots; prefix elements materialize lazily only if a mid-loop cutpoint fires while the hidden list slot remains live in `co_exceptiontable`.
+   - **Tier 2 (Homogeneous `PyList` Strip Gather & Allocator-Safe Spine Pre-Sizing)**: Under a per-strip `val<locked_tok>`, `stream_kernel` pipelines 4 loads from `PyListObject::ob_item`, batch-guards `PyLong_Type` + `lv_tag < (2u << _PyLong_NON_SIZE_BITS)` (branchless `(sign == 0 ? 0 : ob_digit[0]) * sign`, UBSan/MSan-safe when `ndigits == 0`) or `PyFloat_Type`, stopping at the first heterogeneous lane via `FindFirstTrue`. Escaping comprehensions pre-allocate `PyList_New(N)` once and box elements through CPython-authentic `PyLong_FromLongLong` / `PyFloat_FromDouble` (truncating `Py_SET_SIZE(list, i)` on `OOM`) — **never** contiguous multi-object custom slabs, which would corrupt `float_dealloc` (`Objects/floatobject.c:241`) and `long_dealloc` (`Objects/longobject.c:3667`) `_Py_FREELIST_FREE(..., PyObject_Free)`.
+5. **Dense-Array Three-Domain Ownership Materialization (`prim::materialize_ownership` & `prim::verify_graph`)**: Because CPython's `_PyCriticalSection_SuspendAll` (`Python/critical_section.c:109-128`) temporarily unlocks all active `PyCriticalSection`s across STW, blocking calls, or nested lock contention, free-threaded (`3.13t+`) zero-RC borrows are restricted strictly to `borrow_kind::{call_arg, pinned_const, locked_scope}` over dense `node_id` flat arrays (zero `std::unordered_map`). Every `critical_exit` and every `MAY_SUSPEND_CS` boundary (`safepoint_poll`, C/Python calls, nested locks) terminates all `locked_scope` borrows, promotes surviving references inside the lock via infallible `Py_NewRef` (never optimistic `_Py_TryXGetRef` alone, which can return `NULL` for valid non-null slots on shared-refcount transitions), and invalidates cached backing pointers (`ob_item`, `PyDictValues*`). `verify_graph` also tracks monotone `has_side_effect` and statically rejects any frameless `MAY_RUN_PY` operation reachable after `has_side_effect == true`.
+## 3. Six-Category 32 Untyped Orthogonal Primitives (`cpp/include/substrate/prim/ops.def`)
+
+The 32 primitives serve simultaneously as the **Unified64 lowering IR** and the **single-pass `prim::resume_boxed` execution semantics**:
+
+| # | `prim_op` | C++20 Typed Builder Signature | Middle-End Rewrite & `resume_boxed` Contract | Native Lowering Contract |
+| :- | :--- | :--- | :--- | :--- |
+| 1 | `constant` | `constant<T>(v) -> val<T>` | Const-pool dedup; immortal `obj_ref` constants bypass RC | Immediate or PC-relative load |
+| 2 | `unary` | `unary<T>(kind, val<T>, policy) -> val<T>` | `neg, bit_not, abs, sqrt`; signed `neg` catches `INT64_MIN` -> `cutpoint_id` | Single instruction (+ `b.vs` / `jo`) |
+| 3 | `binary` | `binary<T>(kind, val<T>, val<T>, policy) -> val<T>` | `add, sub, mul, div_ieee, bit_and, bit_or, bit_xor, shl, shr`; `if constexpr` isolates IEEE-754 rounding; range proof downgrades to `wrap` | Integer ALU / `adds+b.vs`; float `fadd/fsub/fmul/fdiv` |
+| 4 | `divmod_floor` | `divmod_floor<T>(kind, val<T>, val<T>, cutpoint_id) -> val<T>` | Python floor `//` and divisor-signed `%`; integer `0` or `MIN // -1` -> `cutpoint_id`; **float uses `Objects/floatobject.c:615` `_float_div_mod`** (never `floor(a/b)` since `1.0 // 0.1 == 9.0`, preserving `-0.0`) | Branchless sign-adjusted integer div; `noexcept` `_float_div_mod` leaf for float |
+| 5 | `compare` | `compare<T>(pred, val<T>, val<T>) -> val<bool>` | First-class `val<bool>` covering signed, unsigned (`ult` bounds merge), and IEEE-754 ordered/unordered predicates | Fuses with `guard_pred` / `region_branch` into `cmp/fcmp + b.cc` |
+| 6 | `select` | `select<T>(val<bool>, val<T>, val<T>) -> val<T>` | Pure ternary select; constant condition or identical arms fold | `csel / fcsel` (`cmovcc / blendv`) |
+| 7 | `cast` | `cast<To, From>(kind, val<From>, cutpoint_id) -> val<To>` | Four disjoint subops: ① `widen_exact` (**strictly lossless injections only**: `bool/i8..i32 -> i64/f64`, `u8..u32 -> i64/u64/f64`, `i8..u64 -> exact_acc`, `f32 -> f64`); ② `int_to_float_ieee` (`i64/u64 -> f64/f32` per `Objects/longobject.c:3567`); ③ `narrow_checked` (bounds, `i64<->u64` sign/MSB, `exact_acc` 512-bit carry, or `3.16` `f64->f32 > FLT_MAX` -> `cutpoint_id`); ④ `bitcast` | Zero/sign extend, `scvtf/ucvtf`, range and carry guards |
+| 8 | `unbox` | `unbox<T>(val<obj_ref>, cutpoint_id) -> val<T>` | Pure scalar read; binds `rep_pair_table`; type mismatch or multi-word `PyLong` > `int64` -> `cutpoint_id` | Position-independent ALU decode from `int_layout_desc` / `field_desc` (zero object-code scraping) |
+| 9 | `box` | `box<T>(val<T>) -> val<obj_ref>` | Lazy boxing sunk to true escape edges or cutpoints; reuses `rep_pair_table` handle when dominated | Calls `box_fn` (`OOM` returns `0` -> exception unwind) |
+| 10 | `depend_watch` | `depend_watch(watch_tok) -> void` | Zero-instruction compile-time assumption bound to `dep_epoch` | **0 hot instructions** |
+| 11 | `guard_pred` | `guard_pred(val<bool>, cutpoint_id) -> void` | Idempotent predicate guard (type, flags, `PyDictValues::valid`, `ult` bounds); GVN + LICM | `cmp/tst/cbz + b.cc cold_stub` |
+| 12 | `guard_epoch` | `guard_epoch(base, desc_id, exp, cutpoint_id) -> void` | Monotone version guard (`tp_version_tag`, `dk_version`); LICM-hoisted to `preheader` | Sized load (`acquire` if needed) `+ cmp + b.ne` |
+| 13 | `load_field` | `load_field<T>(base, desc_id, mem_opts) -> val<T>` | Alias-isolated (`OBJ_TYPE, SLOT_MEMBER, DICT_INLINE_VAL`); `3.13t+` `VOLATILE` requires `val<locked_tok>` (`Py_NewRef`) or `_Py_TryIncrefCompare` with locked `Py_NewRef` fallback | Inline offset load (`ldar` on ARM64 `ACQUIRE`) or `pmost` helper |
+| 14 | `store_field` | `store_field<T>(base, desc_id, val<T>, mem_opts)` | Store-to-load forwarding & DSE within `alias_domain`; `VOLATILE` requires `val<locked_tok>` | Sized store (`stlr` on ARM64 `RELEASE`) |
+| 15 | `load_indexed` | `load_indexed<T>(base, idx, desc_id, mem_opts) -> val<T>` | Isolates `TUPLE_ELEM, LIST_ELEM, RAW_BUFFER`; `3.13t+` `LIST_ELEM` requires `val<locked_tok>` and promotes via infallible `Py_NewRef` before unlock/suspension | Scaled indexed load |
+| 16 | `store_indexed` | `store_indexed<T>(base, idx, desc_id, val<T>, mem_opts)` | Indexed store without clobbering `OBJ_TYPE` or `LIST_HDR` | Scaled indexed store |
+| 17 | `alloc_virt` | `alloc_virt(shape_id, slots) -> val<obj_ref>` | Allocates non-escaping aggregate with unique `virt_obj_id`; SROA promotes fields to registers | **0 instructions, 0 heap allocations** when unescaped |
+| 18 | `commit_virt` | `commit_virt(vref, ctor_id, fields) -> val<obj_ref>` | Materializes host object at escape edge and rebinds downstream cutpoint references to `virt_obj_id` (**preserves `a is b`**) | Host constructor + inline slot writes |
+| 19 | `retain_ref` | `retain_ref(val<obj_ref>) -> val<obj_ref>` | Refcount `+1`; elided against dominated non-escaping `release_ref` | GIL non-debug: 3-instruction inline offset sequence; `3.13t+` / `Py_DEBUG`: `incref_pmost` |
+| 20 | `release_ref` | `release_ref(val<obj_ref>) -> void` | Refcount `-1`; never sunk past cutpoints reading the handle | GIL non-debug: inline dec + cold `dealloc`; `3.13t+` / `Py_DEBUG`: `decref_pmost` |
+| 21 | `borrow_pin` | `borrow_pin(v, owner) -> val<obj_ref>` | Extends `owner` lifetime across uninterrupted non-suspending blocks; cleared at `MAY_SUSPEND_CS` | **0 machine instructions** |
+| 22 | `critical_enter` | `critical_enter(a, opt_b, slot) -> val<locked_tok>` | Single/dual `PyCriticalSection` (non-nested, killed at `MAY_SUSPEND_CS`) or `3.15t+` dynamic uniquely-referenced witness `ob_tid == _Py_ThreadId() && ob_ref_local == 1 && ob_ref_shared == 0` (`ob_ref_local == 1` elided only for statically proven non-escaping fresh allocations) | 3-field header check for uniquely-referenced private objects; `enter1/2` for shared; **0 instructions** on GIL |
+| 23 | `critical_exit` | `critical_exit(val<locked_tok>) -> void` | Closes `val<locked_tok>`; Verifier enforces 1-to-1 pairing | `exit1/2` on `3.13t+`; **0 instructions** on GIL |
+| 24 | `region_branch` | `region_branch(val<bool>, t_bb, f_bb, t_args, f_args)` | Block-argument conditional branch (replaces fragile Phi nodes) | Conditional branch + parallel edge moves |
+| 25 | `region_jump` | `region_jump(target_bb, args)` | Unconditional jump and loop backedge join | Direct branch or fallthrough |
+| 26 | `call_direct` | `call_direct<T>(target, args) -> val<T>` | 4-slot `sig_table` unboxed direct call + `2<=k<=4` `tuple_ret_abi`; pins acyclic `callee_unit->pin_count`; recursive SCCs pin type-stable `compiled_unit` header (`nonzero_cas` + slot/epoch re-verify) | Direct `bl / call` (or atomic slot `blr` for recursion) |
+| 27 | `call_frame_pure` | `call_frame_pure<T>(fn, eff, args, cutpoint_id) -> val<T>` | **Restricted to `noexcept` frame-independent internal / `libm` / Tessera C leaves**; `c_profilefunc` or `C_CALL` routes whole call to `interp_vectorcall` | Standard C ABI call |
+| 28 | `safepoint_poll` | `safepoint_poll(cutpoint_id) -> void` | Polls `eval_breaker != clean_eval_breaker` (`3.12` quantum/signal check) AND local `code->_co_monitoring`; clears `locked_scope` borrows; after `_Py_HandlePending`, re-checks observation AND `unit->detached || unit->expected_dep_epoch != meta->dep_epoch` | 2–4 instructions on backedge |
+| 29 | `deopt_continue` | `deopt_continue(cutpoint_id, fault) -> !` | Jumps via same-subpage micro-stub to Slab-head 64B spill trampoline -> unlocks `active_cs_mask`, transfers `active_span_mask` to `span_guard`, materializes `virt_obj_id` singletons, runs `prim::resume_boxed` | Same-subpage cold micro-stub: **ARM64 `8 B` (`x16`) / x86-64 `11 B` (`r10`)** |
+| 30 | `span_acquire` | `span_acquire(owner, spec, cutpoint_id) -> val<span_view>` | Acquires PEP 3118 buffer into `streams[k]` (`k < 4`), sets `active_span_mask`, classifies `EXACT_INPLACE_ALIAS` vs `SHIFTED_HAZARD_OVERLAP` | `PyObject_GetBuffer` + shape/stride/overlap check |
+| 31 | `span_release` | `span_release(val<span_view>) -> void` | Releases `Py_buffer` and clears `active_span_mask` bit (deopt transfers remaining bits to `span_guard`) | `PyBuffer_Release(&buf_slot)` |
+| 32 | `stream_kernel` | `stream_kernel<T>(dag_id, ins, out) -> val<T>` | **Strip-Prefix Relay**: relays `(committed_idx, acc_slots)` into preserved `bb_scalar_hdr(idx, acc)`; lane `k` fault runs `FindFirstTrue + StoreN(k)` then `resume_boxed` for `k..N-1`. Covers PEP 3118 and homogeneous `PyList` (`512-bit exact_acc`; bans non-associative 4-lane float `+=` reassociation) | Highway `1.4.0` strip kernel; `ALLOW_THREADS` across `>= 65536` buffer strips |
+
+## 4. Dual-Language Standard-Layout Binary ABI (`cpp/include/substrate/abi.hpp`)
+
+```c
+// SPDX-License-Identifier: MIT
+#ifndef V16_SUBSTRATE_ABI_H
+#define V16_SUBSTRATE_ABI_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+#  define V16_ALIGNAS(N)          alignas(N)
+#  define V16_ALIGNOF(T)          alignof(T)
+#  define V16_STATIC_ASSERT(C, M) static_assert(C, M)
+extern "C" {
+#else
+#  define V16_ALIGNAS(N)          _Alignas(N)
+#  define V16_ALIGNOF(T)          _Alignof(T)
+#  define V16_STATIC_ASSERT(C, M) _Static_assert(C, M)
+#endif
+
+#if defined(__clang__) && (defined(__aarch64__) || defined(__x86_64__))
+#  define V16_PRESERVE_MOST __attribute__((preserve_most))
+#else
+#  define V16_PRESERVE_MOST
+#endif
+
+#define V16_ABI_VERSION UINT32_C(1900)
+#define V16_REP_COUNT   16U
+#define V16_MAX_STREAMS 4U
+#define V16_HOT_SLOTS   16U
+#define V16_MAX_LOCALS  1024U
+
+typedef union v16_val_slot {
+    int64_t  i64;
+    uint64_t u64;
+    double   f64;
+    uint64_t obj_ref;
+    uint64_t exact_limbs[8];
+} v16_val_slot;
+V16_STATIC_ASSERT(sizeof(v16_val_slot) == 64, "v16_val_slot must be 64 bytes");
+
+enum {
+    V16_STREAM_CONTIGUOUS             = 1u << 0, // stride == (ptrdiff_t)elem_size (> 0)
+    V16_STREAM_READONLY               = 1u << 1,
+    V16_STREAM_EXACT_INPLACE_ALIAS    = 1u << 2, // rw_base == ro_base && out_elem_size == in_elem_size && out_stride == elem_size && in_stride == elem_size
+    V16_STREAM_SHIFTED_HAZARD_OVERLAP = 1u << 3  // Shifted, stride <= 0, or mixed-width overlap -> sequential single-lane execution
+};
+
+typedef struct v16_stream_view {
+    const uint8_t *ro_base;
+    uint8_t       *rw_base;
+    ptrdiff_t      stride;
+    size_t         elem_count;
+    uint8_t        elem_kind;
+    uint8_t        elem_size;
+    uint8_t        stream_flags;
+    uint8_t        reserved_u8;
+    uint32_t       reserved_u32;
+} v16_stream_view;
+
+typedef struct v16_step_cursor {
+    V16_ALIGNAS(64) uint32_t prim_pc;
+    uint16_t         exit_kind;
+    uint16_t         fault_kind;
+    size_t           committed_idx;
+    size_t           total_count;
+    size_t           strip_quantum;
+    uint64_t         wide_slot_mask;
+    uint32_t         assigned_mask_lo;
+    uint32_t         ext_locals_count;
+    uint8_t          cursor_flags;
+    uint8_t          stream_count;
+    uint16_t         active_cutpoint_id;
+    uint32_t         pad_u32;
+    double           fault_f64;
+    v16_val_slot    *ext_locals;
+    uint8_t         *ext_assigned;
+    v16_stream_view  streams[V16_MAX_STREAMS];
+    v16_val_slot     slots[V16_HOT_SLOTS];
+} v16_step_cursor;
+V16_STATIC_ASSERT(V16_ALIGNOF(v16_step_cursor) == 64, "v16_step_cursor must have 64B alignment");
+V16_STATIC_ASSERT(sizeof(v16_step_cursor) == 1280, "v16_step_cursor must have deterministic 1280B size");
+
+typedef struct v16_virt_obj_plan {
+    uint16_t virt_obj_id;
+    uint16_t ctor_desc_id;
+    uint16_t field_start;
+    uint16_t field_count;
+} v16_virt_obj_plan;
+
+typedef struct v16_cutpoint_slot {
+    uint8_t  space;
+    uint8_t  rep;
+    uint16_t target_idx;
+    uint32_t cursor_or_virt;
+} v16_cutpoint_slot;
+
+typedef struct v16_cutpoint_desc {
+    uint32_t cutpoint_id;
+    uint32_t resume_prim_pc;
+    uint32_t bc_offset;
+    uint32_t active_cs_mask;
+    uint32_t active_span_mask;
+    uint16_t virt_obj_count;
+    uint16_t slot_count;
+    const v16_virt_obj_plan *virt_plans;
+    const v16_cutpoint_slot *slots;
+} v16_cutpoint_desc;
+
+typedef struct v16_exc_range {
+    uint32_t start_prim_pc;
+    uint32_t end_prim_pc;
+    uint32_t handler_bb_id;
+    uint16_t prev_exc_slot;
+    uint16_t exc_val_slot;
+} v16_exc_range;
+
+typedef struct v16_sig_key {
+    uint8_t  arity; // co_argcount > 255 rejected at admission (V16_REJECT_LOCALS_OR_BC_TOO_BIG)
+    uint8_t  call_flags;
+    uint16_t overflow_hash;
+    uint32_t first8_reps;
+} v16_sig_key;
+V16_STATIC_ASSERT(sizeof(v16_sig_key) == 8, "v16_sig_key must remain 8 bytes");
+
+typedef enum v16_binding_kind {
+    V16_BIND_DISABLED      = 0,
+    V16_BIND_INLINE_OFFSET = 1,
+    V16_BIND_HELPER_FN     = 2
+} v16_binding_kind;
+
+typedef struct v16_field_desc {
+    int32_t  byte_offset;
+    uint8_t  byte_width;
+    uint8_t  alias_domain;
+    uint8_t  mutability;
+    uint8_t  mem_order;
+} v16_field_desc;
+
+typedef struct v16_int_layout_desc {
+    int16_t  lv_tag_offset;
+    int16_t  ob_digit0_offset;
+    uint8_t  non_size_bits; // _PyLong_NON_SIZE_BITS == 3 across CPython 3.12 ~ 3.16+ (verified at init)
+    uint8_t  sign_mask;
+    uint8_t  digit_shift;
+    uint8_t  enabled;
+} v16_int_layout_desc;
+
+typedef void (*v16_pmost_unary_fn)(uint64_t obj_ref) V16_PRESERVE_MOST;
+typedef void (*v16_cabi_unary_fn)(uint64_t obj_ref);
+
+typedef struct v16_rc_contract {
+    uint8_t            is_free_threaded;
+    uint8_t            inline_binding;
+    int16_t            refcnt_offset;
+    uint8_t            refcnt_width;
+    uint8_t            pad_u8[3];
+    uint32_t           immortal_bit_check;
+    v16_pmost_unary_fn incref_pmost;
+    v16_pmost_unary_fn decref_pmost;
+    v16_cabi_unary_fn  incref_cabi;
+    v16_cabi_unary_fn  decref_cabi;
+} v16_rc_contract;
+
+#ifdef __cplusplus
+} // extern "C"
+
+namespace v16::prim {
+using val_slot      = ::v16_val_slot;
+using stream_view   = ::v16_stream_view;
+using step_cursor   = ::v16_step_cursor;
+using virt_obj_plan = ::v16_virt_obj_plan;
+using cutpoint_slot = ::v16_cutpoint_slot;
+using cutpoint_desc = ::v16_cutpoint_desc;
+using exc_range     = ::v16_exc_range;
+using sig_key       = ::v16_sig_key;
+} // namespace v16::prim
+#endif
+#endif // V16_SUBSTRATE_ABI_H
+```
