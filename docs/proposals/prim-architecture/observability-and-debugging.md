@@ -63,8 +63,9 @@ typedef enum v16_reject_reason {
 typedef enum v16_strip_mode {
     V16_STRIP_MODE_NONE          = 0,
     V16_STRIP_MODE_FULL_SIMD     = 1,
-    V16_STRIP_MODE_INPLACE_SIMD  = 2,
-    V16_STRIP_MODE_HAZARD_SCALAR = 3
+    V16_STRIP_MODE_INPLACE_SIMD   = 2,
+    V16_STRIP_MODE_HAZARD_SCALAR  = 3,
+    V16_STRIP_MODE_STRIDED_GATHER = 4
 } v16_strip_mode;
 
 typedef struct v16_compile_metrics {
@@ -117,8 +118,12 @@ size_t v16_copy_sym_records(v16_sym_record *out_buf, size_t max_count);
 namespace v16::prim {
 using prim_loc        = ::v16_prim_loc;
 using pc_loc          = ::v16_pc_loc;
-using compile_metrics = ::v16_compile_metrics;
-using step_observer   = ::v16_step_observer;
+using reject_reason    = ::v16_reject_reason;
+using strip_mode       = ::v16_strip_mode;
+using compile_metrics  = ::v16_compile_metrics;
+using step_verdict     = ::v16_step_verdict;
+using step_granularity = ::v16_step_granularity;
+using step_observer    = ::v16_step_observer;
 } // namespace v16::prim
 
 namespace v16::substrate {

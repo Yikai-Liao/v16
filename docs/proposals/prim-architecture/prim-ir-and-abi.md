@@ -92,6 +92,45 @@ decltype(auto) visit_scalar_rep(val_rep rep, Fn&& fn);
 } // namespace v16::prim
 ```
 
+
+### 1.1 Single-Pass On-the-Fly SSA Builder and Duality Side Table (`cpp/include/substrate/prim/ssa_builder.hpp`)
+
+```cpp
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include <cstdint>
+#include "substrate/prim/ir.hpp"
+
+namespace v16::prim {
+
+struct prim_graph;
+
+// 8-byte representation duality projection (Cranelift aegraphs-inspired, zero node bloat).
+struct rep_pair {
+    uint32_t boxed_id;
+    uint32_t unboxed_id;
+};
+static_assert(sizeof(rep_pair) == 8, "rep_pair must remain 8 bytes");
+
+// Braun et al. (CC 2013) single-pass on-the-fly block-argument SSA builder (~220 SLOC).
+class slot_ssa_builder {
+public:
+    explicit slot_ssa_builder(prim_graph& graph, uint16_t local_count) noexcept;
+
+    void          begin_block(uint32_t bb_id) noexcept;
+    void          seal_block(uint32_t bb_id) noexcept;
+    val<any_rep>  read_local(uint32_t bb_id, uint16_t slot_idx, val_rep rep) noexcept;
+    void          write_local(uint32_t bb_id, uint16_t slot_idx, val<any_rep> v) noexcept;
+    void          push_eval(uint32_t bb_id, val<any_rep> v) noexcept;
+    val<any_rep>  pop_eval(uint32_t bb_id) noexcept;
+    void          emit_branch(val<bool> cond, uint32_t t_bb, uint32_t f_bb) noexcept;
+    void          emit_jump(uint32_t target_bb) noexcept;
+};
+
+} // namespace v16::prim
+```
+
 ## 2. Middle-End Invariants and Ownership Algebra
 
 1. **Template Instantiation Firewall**: Only four value-algebra components instantiate `<T>` templates (`graph_builder`, constant/range folding with `if constexpr (std::floating_point<T>)` banning IEEE-754 reassociation, `NaN` self-equality, and `-0.0` sign erasure, Highway strip kernels dispatched once outside the strip loop via `visit_scalar_rep`, and `manifest.codec<T>()`). Dominator trees, DCE, GVN, LICM, refcount elision, cutpoint liveness, linear-scan register allocation, and `prim::resume_boxed` operate exclusively on type-erased `val<>` / `prim_node` and a 1-bit register-bank tag (`gpr` vs `fp_vec`).
@@ -134,7 +173,7 @@ The 32 primitives serve simultaneously as the **Unified64 lowering IR** and the 
 | 25 | `region_jump` | `region_jump(target_bb, args)` | Unconditional jump and loop backedge join | Direct branch or fallthrough |
 | 26 | `call_direct` | `call_direct<T>(target, args) -> val<T>` | 4-slot `sig_table` unboxed direct call + `2<=k<=4` `tuple_ret_abi`; pins acyclic `callee_unit->pin_count`; recursive SCCs pin type-stable `compiled_unit` header (`nonzero_cas` + slot/epoch re-verify) | Direct `bl / call` (or atomic slot `blr` for recursion) |
 | 27 | `call_frame_pure` | `call_frame_pure<T>(fn, eff, args, cutpoint_id) -> val<T>` | **Restricted to `noexcept` frame-independent internal / `libm` / Tessera C leaves**; `c_profilefunc` or `C_CALL` routes whole call to `interp_vectorcall` | Standard C ABI call |
-| 28 | `safepoint_poll` | `safepoint_poll(cutpoint_id) -> void` | Polls `eval_breaker != clean_eval_breaker` (`3.12` quantum/signal check) AND local `code->_co_monitoring`; clears `locked_scope` borrows; after `_Py_HandlePending`, re-checks observation AND `unit->detached || unit->expected_dep_epoch != meta->dep_epoch` | 2–4 instructions on backedge |
+| 28 | `safepoint_poll` | `safepoint_poll(cutpoint_id) -> void` | Polls `eval_breaker != clean_eval_breaker` (`3.12` quantum/signal check) AND local `code->_co_monitoring`; clears `locked_scope` borrows; after `_Py_HandlePending`, re-checks observation AND `!unit->detached && unit->expected_dep_epoch == meta->dep_epoch` | 2–4 instructions on backedge |
 | 29 | `deopt_continue` | `deopt_continue(cutpoint_id, fault) -> !` | Jumps via same-subpage micro-stub to Slab-head 64B spill trampoline -> unlocks `active_cs_mask`, transfers `active_span_mask` to `span_guard`, materializes `virt_obj_id` singletons, runs `prim::resume_boxed` | Same-subpage cold micro-stub: **ARM64 `8 B` (`x16`) / x86-64 `11 B` (`r10`)** |
 | 30 | `span_acquire` | `span_acquire(owner, spec, cutpoint_id) -> val<span_view>` | Acquires PEP 3118 buffer into `streams[k]` (`k < 4`), sets `active_span_mask`, classifies `EXACT_INPLACE_ALIAS` vs `SHIFTED_HAZARD_OVERLAP` | `PyObject_GetBuffer` + shape/stride/overlap check |
 | 31 | `span_release` | `span_release(val<span_view>) -> void` | Releases `Py_buffer` and clears `active_span_mask` bit (deopt transfers remaining bits to `span_guard`) | `PyBuffer_Release(&buf_slot)` |
@@ -315,8 +354,14 @@ using step_cursor   = ::v16_step_cursor;
 using virt_obj_plan = ::v16_virt_obj_plan;
 using cutpoint_slot = ::v16_cutpoint_slot;
 using cutpoint_desc = ::v16_cutpoint_desc;
-using exc_range     = ::v16_exc_range;
-using sig_key       = ::v16_sig_key;
+using exc_range       = ::v16_exc_range;
+using sig_key         = ::v16_sig_key;
+using binding_kind    = ::v16_binding_kind;
+using field_desc      = ::v16_field_desc;
+using int_layout_desc = ::v16_int_layout_desc;
+using pmost_unary_fn  = ::v16_pmost_unary_fn;
+using cabi_unary_fn   = ::v16_cabi_unary_fn;
+using rc_contract     = ::v16_rc_contract;
 } // namespace v16::prim
 #endif
 #endif // V16_SUBSTRATE_ABI_H

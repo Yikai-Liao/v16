@@ -1,67 +1,141 @@
 # V16 Unified `v16::prim` Architecture Proposal
 
-This directory specifies the holistic target architecture for V16 across stock `CPython 3.12 ~ 3.17+` and free-threaded `3.13t ~ 3.16t` (`arm64` and `x86_64`). It converges the C++20 untyped 32-primitive SSA middle-end (`v16::prim`), `1280 B` `step_cursor` strip-transaction SIMD, single-pass `prim::resume_boxed` deoptimization, zero-tax observability, formal weak-memory verification, and Foundry dual-ABI continuous performance monitoring inside an **`~8,000–8,800` AST Core SLOC** budget (down from `21,427` AST Core SLOC at `ff7c82a`).
+This directory specifies the complete, schedule-agnostic target architecture for V16 across stock `CPython 3.12 ~ 3.17+` and free-threaded `3.13t ~ 3.16t` (`arm64` and `x86_64`). It converges the C++20 untyped 32-primitive SSA middle-end (`v16::prim`), `1280 B` `step_cursor` strip-transaction SIMD, single-pass `prim::resume_boxed` deoptimization, zero-tax observability, four-layer weak-memory & race verification, and Foundry dual-ABI continuous performance monitoring inside an **`~8,000–8,800` AST Core SLOC** budget (down from `21,427` AST Core SLOC at `ff7c82a`).
 
-## Proposal Map (Single Owner per Fact)
+## 1. Proposal Map (Single Owner per Fact)
 
 | Document | Scope and Decisions Owned |
 |---|---|
-| [README.md](README.md) | Architectural overview, D1–D19 decision index, First-Principles Naming Charter, hierarchical `include/` & `src/` layout, and Core SLOC budget |
-| [prim-ir-and-abi.md](prim-ir-and-abi.md) | **D1, D6, D7**: `v16::prim` 32 untyped primitives, 16 `val_rep` tags, Template Instantiation Firewall, `slot_ssa_builder`, `rep_pair_table`, two-tier container algebra, `borrow_kind` ownership pass, and `<substrate/abi.hpp>` |
-| [runtime-and-deopt.md](runtime-and-deopt.md) | **D2, D3, D4, D5**: Synchronous single-pass compilation, passive warmup, 16-shard `fn_meta`, `dep_snapshot` `pinned_consts[]`, 4-slot `sig_table` + `tuple_ret_abi`, 2 MiB `code_slab` 8B/11B cold stubs, `prim::resume_boxed`, `exc_range`, and `cpython_core_island.cpp` |
-| [observability-and-debugging.md](observability-and-debugging.md) | **D8–D13**: `<substrate/debug.hpp>` (~90 Core SLOC), 8B signed `prim_loc`/`pc_loc`, 48B per-slab single FDE, append-only `sym_arena` `sym_record` table, `v16` & `v16.debug` Python/CLI/LLDB interfaces, mid-loop stepping, and tail-amplification attribution |
-| [verification-and-benchmarks.md](verification-and-benchmarks.md) | **D14–D19**: 4-layer race & deopt verification (Relacy/CDSChecker, `verify_graph`, `3.15t + TSan + Py_DEBUG` with `V16_RACE_PAUSE` & `quarantine_poison`, `force_cutpoint_sweep`) and Foundry dual-ABI 65-mechanism / 165-case benchmark gate |
+| [README.md](README.md) | Architectural overview, complete **D1–D19** decision ledger, First-Principles Naming Charter, full `cpp/` + `python/v16/` + `bench/` layout, retired legacy module list, and per-layer SLOC budget |
+| [prim-ir-and-abi.md](prim-ir-and-abi.md) | **D1, D6, D7**: `<substrate/prim/ir.hpp>`, `<substrate/prim/ssa_builder.hpp>`, `rep_pair_table`, 32 untyped primitives × 16 `val_rep` tags, Template Instantiation Firewall, two-tier container algebra, three-domain `borrow_kind`, and `<substrate/abi.hpp>` |
+| [runtime-and-deopt.md](runtime-and-deopt.md) | **D2, D3, D4, D5**: Four-state function lifecycle, 7-runtime (`3.12 ~ 3.16t` + `PUBLIC_FALLBACK`) compatibility matrix, type-stable `unit_header_pool` & `compiled_unit` layout, `dep_snapshot` `pinned_consts[]`, 4-slot `sig_table` + `tuple_ret_abi`, `2 MiB` `code_slab` (`8 B`/`11 B` stubs), `prim::resume_boxed`, `exc_range`, and `cpython_core_island.cpp` |
+| [observability-and-debugging.md](observability-and-debugging.md) | **D8–D13**: `<substrate/debug.hpp>` (`~90 Core SLOC`), `<substrate/prim/stepper.hpp>`, dual-track Python/`prim` stepping, `48 B` per-slab `CFA = fp + 16` FDE, append-only `sym_arena` + `CPUPROFILE` subpage quarantine, `v16` & `v16.debug` Python/CLI/LLDB interfaces, and tail-amplification attribution |
+| [verification-and-benchmarks.md](verification-and-benchmarks.md) | **D14–D19**: Six global hard invariants, crown-path `composite_strip_deopt_315t` walkthrough, 4-layer race & deopt verification, full **65-case (`#1..#65`) / 165-extended** authoritative benchmark catalog, Foundry dual-ABI TOML configs, and 4-tier CI/CD gates |
 
-## First-Principles Naming Charter
+## 2. Master Architectural Decision Ledger (D1–D19)
+
+| ID | Architectural Decision | Core Invariant Enforced |
+|---|---|---|
+| **D1** | Untyped 32-primitive SSA (`16 B` `prim_node` × 16 `val_rep`) + Template Instantiation Firewall + `slot_ssa_builder` + `rep_pair_table` | One SSA representation serves both `Unified64` native lowering and `prim::resume_boxed` continuation; zero `<T>` instantiation across CFG/GVN/LICM/RA |
+| **D2** | Zero-thread single-pass synchronous compilation (`15–40 µs`) + passive `PyFunction_AddWatcher` warmup (`tls_suppress_fn_watcher`, `cold_reject_buckets[16]`) | `0` background threads, `0 B` `fn_meta` allocation for `90%+` cold-rejected functions, PEP 659 caches warmed via `interp_vectorcall` during calls `1..K-1` |
+| **D3** | 16-shard `fn_meta` (`py::mutex`) + type-stable `unit_header_pool` (`nonzero_cas` + slot/epoch re-verify) + immutable `dep_snapshot` (`pinned_consts[]`) + 4-slot `sig_table` & `tuple_ret_abi` | Zero borrowed-pointer watcher UAF on `3.13t ~ 3.16t`, zero CMODX live RX code patching, zero `pin_count` dereference UAF (`unit_allocs == unit_reclaims + live_units`) |
+| **D4** | Contiguous `2 MiB` `code_slab` (`32 × 64 KiB` subpages) + reserved scratch `x16`/`r10` (`8 B`/`11 B` cold stubs, ARM64 `TBZ` relaxation) + `64 B` slab-head spill trampoline | Hot code and cold micro-stubs co-reside in `<= 64 KiB`; full-slab `munmap` when empty; zero veneer bloat |
+| **D5** | Dual-semantics `prim::resume_boxed` continuation + `span_guard` RAII + public `exc_range` (`PyTraceBack_Here`) + `tls_suppress_fn_watcher` traceback synthesis | Zero `_PyInterpreterFrame` / `_PyStackRef` fabrication, `0` `sys.audit` events, exact-once `PyBuffer_Release`, `Py_DEBUG`-safe across `3.12 ~ 3.16t` |
+| **D6** | `98.8%` `-UPy_BUILD_CORE` engine + dual-ABI `pmost`/`cabi` manifest + isolated `3.14 ~ 3.16` `cpython_core_island.cpp` (`SOLE_CORE_ISLAND`) | `nm -u` enforces `0` `Py*` / `_Py*` symbols in `v16_substrate`; `-Wall -Wextra -Werror -pedantic-errors` clean across C11 and C++20 on `arm64` & `x86_64` |
+| **D7** | `1280 B` `step_cursor` strip transactions + two-tier comprehension/list algebra + three-domain `borrow_kind::{call_arg, pinned_const, locked_scope}` (`3.15t` 3-tuple private witness + locked `Py_NewRef`) | Non-escaping comprehensions fold to `O(1)`; `stream_kernel` relays `(committed_idx, acc)` on mid-strip fault; zero dangling borrows across `MAY_SUSPEND_CS` |
+| **D8** | Signed `8 B` `prim_loc` (`V16_NO_LINE = -1`) and `8 B` `pc_loc` cold side tables | `0 B` hot `prim_node` inflation; lossless `> 64 KiB` `EXTENDED_ARG` bytecode offsets and `< co_firstlineno` decorator line numbers |
+| **D9** | Dual-track Python stepping: pre-entry `interp_vectorcall` bypass + mid-loop frameless PEP 669 `LINE` vs `PyTrace_CALL`-initialized `c_tracefunc` | Eliminates `Python/legacy_tracing.c:363` `Py_DEBUG` `SIGABRT` and `Python/sysmodule.c:1106` `f_trace == NULL` dropped line callbacks |
+| **D10** | Optional `step_observer` in `prim::resume_boxed` + three-way IR diffing (`v16.debug.trace_prim`) + $O(\log N)$ `bisect_command` | Zero hot-path branch tax (`observer == nullptr`); automated divergence localization across initial `prim_graph`, optimized `prim_graph`, and `mach_ir` |
+| **D11** | Full-stack leaf frame pointers + `noexcept` cross-frame ABI + top-of-frame FP/LR prologue + `48 B` static per-slab `CFA = fp + 16` CIE+FDE | Lock-free async-signal `SIGPROF` unwinding (`gperftools` `generic_fp`, `perf --call-graph fp`, `Instruments`, LLDB) with `0` steady-state FDE lock contention |
+| **D12** | `~90 Core SLOC` append-only `sym_arena` (`v16_copy_sym_records`) + `CPUPROFILE` subpage quarantine + offline `python/v16/` `pprof`/`JITDUMP`/`_lldb.py` | Zero C++ Mach-O/ELF/protobuf serializers; `1-to-1` `PC -> function` bijection for timeless `.prof` and `[load_mono_ns, unload_mono_ns)` for `JITDUMP` |
+| **D13** | Zero-heap `cold_reject_buckets[16]` + `32 B` `compile_metrics` + `tail_amplification = resume_steps / cutpoint_hits` attribution | Zero hot counter instructions and zero global profiling mutexes; directly distinguishes early-iteration guard exits from steady-state execution |
+| **D14** | Single-registry (`suites/_registry.py`) three-segment Foundry IDs + `--lang py315` (`60 @serial`, `2` shards) / `--lang py315t` (`10 ft_core`, `1` shard) + `165` extended matrix + pure baseline-seeding PR | `100%` Case-ID intersection in Foundry `continuous.ts`; physical isolation between mutually exclusive `cp315` and `cp315t` `.venv` builds |
+| **D15** | Zero-`addaudithook` timing `worker.py` (`< 95` lines, lazy per-op import) + Tier-0 `audit_conformance.py` routed by `BuildCapabilityContext` | Eliminates `3.52x` `sys.addaudithook` distortion while proving `0` dynamic code events, `0` temporary loop allocations, and `0` loop `box`/`unbox` ops |
+| **D16** | Stratified 9-block interleaved subprocess reference efficiency $\eta_{\text{ref}} = T_{\text{cpp-o3}} / T_{\text{v16}}$ across 20 compute-isomorphic cases | Honest subprocess-isolated C++20 `-O3` efficiency and `Speedup / 1k Core SLOC` tracking stratified by `(uarch, isa, compiler, abi)` |
+| **D17** | Same-core 31-pair `zero_tax_veto.py` (`median <= 1.005x`, CI99 `high <= 1.015x`) + `verify_bundle_gates.py` (`3.5%` / `1/0.965` CI99 veto, `Δhot_code_bytes <= +15%`) | Closes Foundry's default `±5%` paired deadzone, excludes `zero_tax_lifecycle` from positive geomean, and publishes Loci Sketch PR previews |
+| **D18** | Recursive `policy.toml` `"bench/**/*.py"` & `"bench/cpp/**/*.cpp"` globs + mixed `cpp/**` + `TRUSTED_BENCH_PATHS` hard governance veto | Blocks unlabelled benchmark edits bundled inside compiler PRs |
+| **D19** | Eligibility-contracted 4-way semantic-preserving AST `adversarial_canary.py` normalized against same-variant `cpython` | Detects hidden benchmark overfitting and shape narrowing without breaking keyword calls or penalizing `+576 B` CPython short-leaf frame constants |
+
+## 3. First-Principles Naming Charter
 
 Every C++20 and Python identifier in V16 obeys six lexical invariants:
 
-1. **Three Orthogonal Namespaces, Zero Prefix Stutter**: Physical boundaries in [`policy.toml`](../../../policy.toml) map 1-to-1 onto `v16::prim` (language- and ISA-neutral SSA primitives, ownership passes, graph verifier, and boxed stepper), `v16::substrate` (`Unified64` machine IR, register allocator, dual-ISA emitters, 2 MiB `code_slab` / `code_pool`, Highway strip kernels, and `sym_record` table), and `v16::py` (the sole `<Python.h>` layer, including `v16::py::island` in `cpython_core_island.cpp`). C++ symbols never repeat `v16_` or `V16`; dual-language POD headers expose `v16_*` layout names to C11 and alias them prefix-free into C++ namespaces under `#ifdef __cplusplus`.
+1. **Three Orthogonal Namespaces, Zero Prefix Stutter**: Physical boundaries in [`policy.toml`](../../../policy.toml) map 1-to-1 onto `v16::prim` (language- and ISA-neutral SSA primitives, ownership passes, graph verifier, and boxed stepper), `v16::substrate` (`Unified64` machine IR, register allocator, dual-ISA emitters, `2 MiB` `code_slab` / `code_pool`, Highway strip kernels, and `sym_arena` `sym_record` table), and `v16::py` (the sole `<Python.h>` layer, including `v16::py::island` in `cpython_core_island.cpp`). C++ symbols never repeat `v16_` or `V16`; dual-language POD headers expose `v16_*` layout names to C11 and alias them prefix-free into C++ namespaces under `#ifdef __cplusplus`.
 2. **Uniform Case Grammar**: All C++20 namespaces, classes, structs, unions, enums, concepts, functions, methods, fields, and local variables use STL `snake_case` (zero `PascalCase` structs, zero Hungarian `A*` prefixes). Compile-time constants, macros, and bitflags use `UPPER_CASE` (zero `kCamelCase` mixing). Template type parameters use `T`, `To`, `From`, `Fn`. Python modules follow PEP 8 (`snake_case` functions/variables, `PascalCase` session classes, `kebab-case` CLI subcommands).
 3. **Canonical Stem Law (Consistent Abbreviation)**: When a domain stem is abbreviated, every identifier in the repository uses that exact stem without mixing abbreviated and spelled-out forms:
    - **Value** -> `val` (`val<T>`, `val_rep`, `val_slot`, `scalar_val`, `prim_val`; never `value`)
    - **Object & Virtual Aggregate** -> `obj` + `virt` (`obj_ref`, `alloc_virt`, `commit_virt`, `virt_obj_id`, `virt_obj_plan`; never `object`, `opaque_ref`, or `virtual`)
    - **Function & Calling Convention** -> `fn` + `pmost` / `cabi` (`fn_meta`, `pmost_unary_fn`, `cabi_unary_fn`, `incref_pmost`, `incref_cabi`, `tls_suppress_fn_watcher`; never mix `func` and `fn`)
-   - **Descriptor / Location / Exception / Signature / Symbol / Dependency** -> `desc` (`field_desc`, `cutpoint_desc`), `loc` (`prim_loc`, `pc_loc`), `exc` (`exc_range`, `exc_val_slot`), `sig` (`sig_key`, `sig_table`), `sym` (`sym_record`, `copy_sym_records`), `dep` (`dep_epoch`, `dep_snapshot`)
+   - **Descriptor / Location / Exception / Signature / Symbol / Dependency** -> `desc` (`field_desc`, `int_layout_desc`, `cutpoint_desc`), `loc` (`prim_loc`, `pc_loc`), `exc` (`exc_range`, `exc_val_slot`), `sig` (`sig_key`, `sig_table`), `sym` (`sym_arena`, `sym_record`, `copy_sym_records`), `dep` (`dep_epoch`, `dep_snapshot`)
    - **Index / Offset / Count / Epoch / Cutpoint** -> `idx`, `offset`, `count`, `epoch` (never `dep_gen`), and `cutpoint` (spelled uniformly to avoid colliding with `copy`).
 4. **Ban on Meaningless `fast` Modifiers**: Never prefix or suffix any identifier with `fast` / `Fast` / `slow` / `opt`. Distinguishing names state the actual calling convention, layout, or precondition (e.g., `incref_pmost` vs `incref_cabi`, `interp_vectorcall` vs `warming_vectorcall` vs `jit_vectorcall`).
-5. **Zero Homonym Collision (`box` vs `compiled_unit`)**: `box`, `unbox`, and `resume_boxed` refer exclusively to scalar <-> `PyObject*` representation conversion. Immutable native code artifacts are named `compiled_unit` (`active_unit`, `UNIT_FRAME_OFFSET`, `pin_count`, `pinned_consts[]`, `pinned_callees[]`, `unit_allocs == unit_reclaims + live_units`).
+5. **Zero Homonym Collision (`box` vs `compiled_unit`)**: `box`, `unbox`, and `resume_boxed` refer exclusively to scalar <-> `PyObject*` representation conversion. Immutable native code artifacts are named `compiled_unit` (`active_unit`, `unit_header_pool`, `UNIT_FRAME_OFFSET`, `pin_count`, `pinned_consts[]`, `pinned_callees[]`, `unit_allocs == unit_reclaims + live_units`).
 6. **Self-Evident State Predicates, Zero Paper Acronyms**: Replace external nicknames and metaphors with direct structural names (`sig_table` instead of `CLSV`, `dep_snapshot` instead of `Preloader`, `widened_cutpoint_mask` instead of `blown_fuse_mask`, `borrow_kind` instead of `BorrowSupport`, `has_side_effect` instead of `ext_mutated`, `clean_eval_breaker` instead of `quiescent_breaker`, and `tls_suppress_fn_watcher` instead of `tls_in_tb_synth`).
 
-## Hierarchical `include/` and `src/` Directory Architecture
+## 4. Hierarchical `include/` and `src/` Directory Architecture
 
-Public headers under `cpp/include/` expose only thin cross-layer contracts (zero `<Python.h>`, zero `<hwy/highway.h>`, zero OS headers); private subsystem headers live beside their `.cpp` files in two-level subdirectories without modifying [`policy.toml`](../../../policy.toml):
+Public headers under `cpp/include/` expose only thin cross-layer contracts (zero `<Python.h>`, zero `<hwy/highway.h>`, zero OS headers); private subsystem headers live beside their `.cpp` files in two-level subdirectories (`~90–750` lines per file) without modifying [`policy.toml`](../../../policy.toml) engine rules:
 
 ```text
 cpp/
 ├── include/
-│   ├── substrate/
+│   ├── substrate/                   # v16::prim + v16::substrate public boundary (zero Python.h / highway.h / OS headers)
 │   │   ├── substrate.hpp            # Single top-level umbrella header
-│   │   ├── abi.hpp                  # Standard-layout binary ABI: val_slot, stream_view, step_cursor(1280B), sig_key(8B), cutpoint_desc, exc_range, rc_contract
-│   │   ├── debug.hpp                # Zero-tax diagnostics ABI: prim_loc(8B), pc_loc(8B), compile_metrics(32B), step_observer, sym_record
-│   │   ├── hwy_stencils_gen.hpp     # Build-generated stencils (preserves policy.toml exclude path)
-│   │   ├── prim/{ops.def, ir.hpp, ssa_builder.hpp, stepper.hpp}
-│   │   ├── mach/{ops.def, ir.hpp}   # Consumed only by backend and test_substrate
-│   │   └── runtime/{arena.hpp, code_pool.hpp}
+│   │   ├── abi.hpp                  # Dual-language binary ABI: val_slot, stream_view, step_cursor(1280B), sig_key(8B), cutpoint_desc, exc_range, field_desc, int_layout_desc, rc_contract
+│   │   ├── debug.hpp                # Zero-tax diagnostics ABI: prim_loc(8B), pc_loc(8B), strip_mode, compile_metrics(32B), step_observer, sym_record
+│   │   ├── hwy_stencils_gen.hpp     # Build-generated stencils (preserves exact policy.toml exclude path; consumed only by src/substrate/simd/)
+│   │   ├── prim/
+│   │   │   ├── ops.def              # 6-category 32 untyped orthogonal primitives truth table
+│   │   │   ├── ir.hpp               # val_rep, val<T>, borrow_kind, prim_node(16B), prim_graph, visit_scalar_rep
+│   │   │   ├── ssa_builder.hpp      # Braun-2013 single-pass on-the-fly sealing slot_ssa_builder
+│   │   │   └── stepper.hpp          # verify_graph() pre-codegen theorem gate + resume_boxed() continuation stepper
+│   │   ├── mach/                    # Consumed only by backend and test_substrate (never leaked into v16::py)
+│   │   │   ├── ops.def
+│   │   │   └── ir.hpp
+│   │   └── runtime/
+│   │       ├── arena.hpp            # Single-pass linear compile_arena
+│   │       └── code_pool.hpp        # 2 MiB code_slab (48B static FDE) + 64 KiB subpage code_pool + copy_sym_records()
 │   └── v16/
-│       └── v16.hpp                  # Thin _v16 extension umbrella header
+│       └── v16.hpp                  # Sole external _v16 extension umbrella header
+│
 └── src/
-    ├── substrate/                   # -UPy_BUILD_CORE, nm -u enforces 0 Py* / _Py* symbols
-    │   ├── prim/{ssa_builder, simplify, container, ownership, resume_boxed}.cpp
-    │   ├── mach/{lower_prim, reg_alloc.hpp, reg_alloc, arm64_scalar, arm64_vec, x86_64_scalar, x86_64_vec}.cpp
-    │   ├── simd/{strip_kernels, stencil_splice}.cpp
-    │   └── runtime/{code_pool, sym_table}.cpp
-    └── v16/                         # v16::py adapter (stria::flat_map only)
-        ├── module.cpp
-        ├── cpython_core_island.cpp  # Sole Py_BUILD_CORE file permitted by policy.toml (v16::py::island)
-        ├── runtime/{compat.hpp, manifest.cpp, registry.hpp, registry.cpp, dispatch.cpp, deopt_bridge.cpp}
-        └── lift/{lift_common.hpp, py312.cpp, py313.cpp, py314.cpp, py315.cpp, py316.cpp}
+    ├── substrate/                   # 100% -UPy_BUILD_CORE; nm -u enforces 0 Py* / _Py* symbols
+    │   ├── prim/
+    │   │   ├── ssa_builder.cpp      # slot_ssa_builder block sealing and trivial block-argument pruning
+    │   │   ├── simplify.cpp         # Template-firewall constant folding, range propagation, rep_pair_table, GVN, LICM
+    │   │   ├── container.cpp        # virt_obj_id singleton SROA and two-tier comprehension deforestation
+    │   │   ├── ownership.cpp        # Three-domain borrow_kind materialize_ownership and O(N) verify_graph
+    │   │   └── resume_boxed.cpp     # Isomorphic boxed stepper, span_guard RAII, exc_range dispatch, step_observer hook
+    │   ├── mach/
+    │   │   ├── lower_prim.cpp       # prim_graph -> Unified64 lowering + <= 64 KiB hot/cold subpage layout
+    │   │   ├── reg_alloc.hpp        # Private RA header (permanently reserves ARM64 x16 / x86-64 r10 scratch registers)
+    │   │   ├── reg_alloc.cpp        # Loop-backedge-aware dual-bank linear-scan register allocator
+    │   │   ├── arm64_scalar.cpp     # AArch64 scalar emitter, top-of-frame FP/LR prologue, TBZ > ±32 KiB relaxation
+    │   │   ├── arm64_vec.cpp        # AArch64 NEON vector emitter
+    │   │   ├── x86_64_scalar.cpp    # SysV x86-64 scalar emitter and top-of-frame [rbp - UNIT_FRAME_OFFSET] prologue
+    │   │   └── x86_64_vec.cpp       # x86-64 AVX2 vector emitter
+    │   ├── simd/
+    │   │   ├── strip_kernels.cpp    # Google Highway 1.4.0 strip kernels (512-bit exact_acc, f64/f32 map, sequential sum)
+    │   │   └── stencil_splice.cpp   # Position-independent SIMD micro-kernel splicing
+    │   └── runtime/
+    │       ├── code_pool.cpp        # 2 MiB code_slab (64B offset-0 spill trampoline + 48B FDE) & 64 KiB subpage reclaim / UDF-0xdead or PROT_NONE poison
+    │       └── sym_table.cpp        # ~90 SLOC append-only sym_arena + sym_mutex copy_sym_records() & CPUPROFILE subpage quarantine
+    │
+    └── v16/                         # v16::py CPython 3.12 ~ 3.17+ host bridge (stria::flat_map only; zero std::unordered_map)
+        ├── module.cpp               # _v16 module bindings (enable/disable/inspect/stats/debug) & os.register_at_fork
+        ├── cpython_core_island.cpp  # Sole Py_BUILD_CORE file permitted by policy.toml (v16::py::island; enabled on 3.14 ~ 3.16)
+        ├── runtime/
+        │   ├── compat.hpp           # 3.12 ~ 3.17+ shims (py::mutex, 3.12 PyDict_GetItemWithError+Py_XNewRef & PyFrame_LocalsToFast, V16_RACE_PAUSE)
+        │   ├── manifest.cpp         # Startup offsetof validation, incref_pmost / incref_cabi binding, _PyLong_NON_SIZE_BITS == 3 check
+        │   ├── registry.hpp         # 16-shard stria::flat_map<uintptr_t, fn_meta*>, type-stable unit_header_pool, compiled_unit, cold_reject_buckets[16]
+        │   ├── registry.cpp         # Passive watchers, pre-import scan, pending_overflow drain, dep_snapshot locked strong refs, pin_count cascade reclaim
+        │   ├── dispatch.cpp         # warming_vectorcall, jit_vectorcall, 4-slot sig_table, tuple_ret_abi, compiling_latch, safepoint_poll dep_epoch re-check
+        │   └── deopt_bridge.cpp     # LIFO critical-section unlock, span_guard handoff, PyTraceBack_Here, tls_suppress_fn_watcher frames, PyTrace_CALL / PEP 669 stepping
+        └── lift/                    # Single active per-wheel minor-version lifter (zero cross-version #ifdef tangles)
+            ├── lift_common.hpp      # co_exceptiontable -> exc_range parser and PEP 659 / PEP 709 pattern helpers
+            ├── py312.cpp            # CPython 3.12 single-pass bytecode lifter (~170 lines)
+            ├── py313.cpp            # CPython 3.13 / 3.13t single-pass bytecode lifter (~170 lines)
+            ├── py314.cpp            # CPython 3.14 / 3.14t single-pass bytecode lifter (~170 lines)
+            ├── py315.cpp            # CPython 3.15 / 3.15t single-pass bytecode lifter (~170 lines)
+            └── py316.cpp            # CPython 3.16 / 3.16t single-pass bytecode lifter (~170 lines)
+
+python/v16/                          # Zero Core C++ SLOC thin user wrapper and offline symbol/diagnostic layer
+├── __init__.py                      # Top-level 7-function API: enable, disable, is_enabled, disabled, inspect, stats, verify
+├── _options.py                      # Option and environment variable validation
+├── cli.py                           # uv run v16 zero-intrusion runner
+├── debug.py                         # profile, export_pprof, export_jitdump, trace_prim, snapshot, dry_run, bisect_command, force_cutpoint_sweep, set_allocator_mode, race_pause_scope
+└── _lldb.py                         # LLDB live symbolization plugin (v16-bt / v16-dis)
 ```
 
-## Core Engine SLOC Budget (vs `origin/main` @ `ff7c82a`)
+**Retired Legacy Monoliths and Dead Subsystems**: Replaces and retires `flat_ssa/*` (`flat_ssa.{hpp,cpp}`), `py_runtime.hpp`, `swar_object.{hpp,cpp}`, `watcher_graph*.{hpp,cpp}`, `entry_stub_table.{hpp,cpp}`, `ic_recipe.{hpp,cpp}`, `jit_dispatch.cpp`, `inline_cache.cpp`, `abi_layout.hpp`, `mixed_compiler.hpp`, `tiled_loops.hpp`, `unboxed_recursion.hpp`, `vec_loop_pass.hpp`, `parallel_exec.{hpp,cpp}` (`unipar`), and `diag_ledger.{hpp,cpp}`.
 
-| Subsystem | Current `ff7c82a` AST Core SLOC | Target AST Core SLOC | Target Physical Lines | Key Retired Legacy Modules |
-|---|---:|---:|---:|---|
-| `substrate` (`v16::prim` + `v16::substrate`) | `4,786` | `~6,400–6,900` | `~9,720` | `parallel_exec` (`unipar`), `diag_ledger` |
-| `v16` (`v16::py` + 5 minor lifters + `island`) | `16,641` | `~1,600–1,900` | `~1,740` (~1,060 active/wheel) | `flat_ssa/*`, `py_runtime.hpp`, `swar_object`, `watcher_graph`, `entry_stub_table`, `ic_recipe`, `jit_dispatch` |
-| **Total Core Engine** | **`21,427`** (`policy.toml` cap `27,500`) | **`~8,000–8,800`** | **`~11,460` full-tree `cpp/`** (`~10,780` active/wheel) | **`> 58%` net AST Core SLOC reduction** |
+## 5. Full-Stack Core SLOC and Boundary Budget (vs `origin/main` @ `ff7c82a`)
+
+| Layer / Subsystem | Modules Included | `ff7c82a` AST Core SLOC | Target AST Core SLOC | Target Physical Lines | Compiler & Boundary Redlines |
+|---|---|---:|---:|---:|---|
+| **`v16_substrate` (`v16::prim` + `v16::substrate`)** | `abi.hpp`, `debug.hpp`, `prim/*` (32 ops, `slot_ssa_builder`, `rep_pair_table`, GVN/LICM/SROA, `borrow_kind`, `verify_graph`, `resume_boxed`), `mach/*` (`Unified64`, `reg_alloc`, ARM64/x86-64 scalar & SIMD), `simd/*` (Highway 1.4.0), `runtime/{code_pool, sym_table}` | `4,786` (`policy.toml` cap `7,500`) | `~6,400–6,900` | `~9,720` | `-UPy_BUILD_CORE`, zero `<Python.h>`, `nm -u` enforces **`0` `Py*` / `_Py*` symbols** |
+| **`v16` Public Host Runtime (`v16::py`)** | `module.cpp`, `runtime/{compat.hpp, manifest.cpp, registry.hpp, registry.cpp, dispatch.cpp, deopt_bridge.cpp}` | *(part of `16,641`)* | `~620–720` | `~740` | `-UPy_BUILD_CORE -Wall -Wextra -Werror -pedantic-errors`; `stria::flat_map` only |
+| **`v16` Per-Minor Bytecode Lifters** | `lift/lift_common.hpp` + `lift/py312..316.cpp` (`~170` lines × 5 minor versions; 1 compiled per wheel) | *(part of `16,641`)* | `~850–980` (all 5) | `~850` (`~170` active/wheel) | `-UPy_BUILD_CORE -Wall -Wextra -Werror -pedantic-errors`; zero cross-version `#ifdef` |
+| **`v16` Optional Core Island** | `cpython_core_island.cpp` (`3.14 ~ 3.16`: `PyDictValues` descriptor, `_Py_TryIncrefCompare`, `active_monitors` 16B bitmap, `_Py_HandlePending`, `_PyEval_AddPendingCall`; 15-line stub otherwise) | *(part of `16,641`)* | `~130–180` | `~150` | Sole `Py_BUILD_CORE` `SOLE_CORE_ISLAND`; zero direct `internal/pycore_frame.h` / `internal/pycore_stackref.h` or `_PyInterpreterFrame` / `_PyStackRef` references |
+| **`python/v16/` Offline Tooling** | `__init__.py`, `_options.py`, `cli.py`, `debug.py` (`pprof`/`JITDUMP`/`trace_prim`), `_lldb.py` | `0` Core C++ | **`0` Core C++** | `~280` Python | Zero hot-path residency; writes profiles to `~/.cache/v16/profiles/` |
+| **Total Core Engine (`cpp/`)** | **Full method JIT + 4-slot `sig_table` + strip-SIMD + `prim::resume_boxed` + zero-tax observability** | **`21,427`** (`policy.toml` cap `27,500`) | **`~8,000–8,800`** | **`~11,460` full-tree `cpp/`** (`~10,780` active/wheel) | **`> 58%` net AST Core SLOC reduction; zero runtime LLVM, zero `unipar`, zero background threads** |
