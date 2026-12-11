@@ -134,13 +134,13 @@ public:
 ## 2. Middle-End Invariants and Ownership Algebra
 
 1. **Template Instantiation Firewall**: Only four value-algebra components instantiate `<T>` templates (`graph_builder`, constant/range folding with `if constexpr (std::floating_point<T>)` banning IEEE-754 reassociation, `NaN` self-equality, and `-0.0` sign erasure, Highway strip kernels dispatched once outside the strip loop via `visit_scalar_rep`, and `manifest.codec<T>()`). Dominator trees, DCE, GVN, LICM, refcount elision, cutpoint liveness, linear-scan register allocation, and `prim::resume_boxed` operate exclusively on type-erased `val<>` / `prim_node` and a 1-bit register-bank tag (`gpr` vs `fp_vec`).
-2. **Two-Phase `Unified64 + reg_alloc` & Flat Tagged Storage (Explicit Pareto Rejections)**: V16 retains its two-phase `Unified64` linear-scan allocator (`768` nodes compiled in `16.2 µs`) rather than TPDE-style single-pass greedy register allocation (which regresses steady-state code under `> 14` live GPRs by `+14%–17.7%` and inflates code size by `+20.7%`), and retains flat tagged contiguous buffers with branchless `csel`/`fcsel` rather than PyPy 4-array `Type-Based Stores` (`2.26x–3.29x` slower). Helper calls carry a compile-time `sync_mask`: `V16_SYNC_NONE` elides `step_cursor` memory stores around non-Python-reentering C leaves (`incref_pmost` and non-zero `decref_pmost`, while `rc == 0` `_Py_Dealloc` branches to a `V16_SYNC_FULL_CURSOR` standard C-ABI cold stub). `V16_PRESERVE_MOST` is never applied to FP/SIMD helpers, and `reg_alloc.cpp` explicitly marks Clang's `preserve_most` vector clobbers (`x86_64`: all `xmm0..xmm15`; `arm64`: `v0..v7`, `v16..v31`, and upper 64 bits `v8..v15[127:64]`).
+2. **Two-Phase `Unified64 + reg_alloc` & Flat Tagged Storage (Explicit Pareto Rejections)**: V16 retains its two-phase `Unified64` linear-scan allocator (`768` nodes compiled in `16.2 µs`) rather than TPDE-style single-pass greedy register allocation (which regresses steady-state code under `> 14` live GPRs by `+14%–17.7%` and inflates code size by `+20.7%`), and retains flat tagged contiguous buffers with branchless `csel`/`fcsel` rather than PyPy 4-array `Type-Based Stores` (`2.26x–3.29x` slower). Helper calls carry a compile-time `sync_mask`: `V16_SYNC_NONE` elides `step_cursor` memory stores around non-Python-reentering C leaves (`incref_pmost` and `decref_pmost` returning `0u` when the object stays alive/immortal). `decref_pmost(obj_ref) -> uint32_t` performs **only** the CPython reference-count decrement transition (`--ob_refcnt` on stock GIL; owner `ob_ref_local` decrement + atomic `ob_ref_shared` merge/subtract per `Objects/object.c:375-428` on `3.13t ~ 3.16t`) without calling `_Py_Dealloc`, returning `1u` in `w0`/`eax` to the **sole** thread whose decrement brought total refcount to `0`; non-zero return branches (`cbnz w0` / `test eax, eax; jnz`) to a `V16_SYNC_FULL_CURSOR` standard C-ABI cold stub `dealloc_cabi(obj_ref)` invoking `_Py_Dealloc`. `V16_PRESERVE_MOST` is never applied to FP/SIMD helpers, and `reg_alloc.cpp` explicitly marks Clang's `preserve_most` vector clobbers (`x86_64`: all `xmm0..xmm15`; `arm64`: `v0..v7`, `v16..v31`, and upper 64 bits `v8..v15[127:64]`).
 3. **On-the-Fly Block-Argument SSA Sealing (`prim::slot_ssa_builder`)**: Based on Braun et al. (CC 2013), `<substrate/prim/ssa_builder.hpp>` exposes `begin_block`, `seal_block`, `read_local`, `write_local`, `push_eval`, `pop_eval`, `emit_branch`, and `emit_jump`, keeping each version-specific `src/v16/lift/py3XX.cpp` under `~170` lines of single-sweep bytecode translation.
 4. **In-Place Representation Duality (`rep_pair_table`)**: An 8-byte side array `struct rep_pair { uint32_t boxed_id; uint32_t unboxed_id; }` binds `u = unbox<T>(obj, cutpoint_id)` and `obj` across dominated regions, reusing `obj` at escape/cutpoint boundaries (**0 heap allocations, preserving `is` identity**) and eliminating redundant `box <-> unbox` round-trips.
 5. **Two-Tier Borrowing-Compatible Container Algebra**:
    - **Tier 1 (Non-Escaping Comprehension Deforestation, `40N B -> O(1)`)**: Python 3.12+ PEP 709 inlined comprehensions (`BUILD_LIST 0` + `LIST_APPEND`) and single-consumer generator expressions fed into `sum / min / max / any / all / for` fold directly into `step_cursor` scalar/accumulator slots; prefix elements materialize lazily only if a mid-loop cutpoint fires while the hidden list slot remains live in `co_exceptiontable`.
    - **Tier 2 (Homogeneous `PyList` Strip Gather & Allocator-Safe Spine Pre-Sizing)**: Under a per-strip `val<locked_tok>`, `stream_kernel` pipelines 4 loads from `PyListObject::ob_item`, batch-guards `PyLong_Type` + `lv_tag < (3u << _PyLong_NON_SIZE_BITS)` (1- and 2-limb integers `|x| < 2^60` on 30-bit digit builds, decoded branchlessly by widening 30-bit `uint32_t` digits to 64-bit first: `(ndigits == 0 ? int64_t(0) : int64_t(uint64_t(d0) | (ndigits == 2 ? (uint64_t(d1) << 30) : 0ULL)) * sign)`, UBSan/MSan-safe when `ndigits == 0`; `ndigits >= 3` stops at the exact lane) or `PyFloat_Type`, stopping at the first heterogeneous lane via `FindFirstTrue`. Escaping comprehensions pre-allocate `PyList_New(N)` once and box elements through CPython-authentic `PyLong_FromLongLong` / `PyFloat_FromDouble` (truncating `Py_SET_SIZE(list, i)` on `OOM`) — **never** contiguous multi-object custom slabs, which would corrupt `float_dealloc` (`Objects/floatobject.c:241`) and `long_dealloc` (`Objects/longobject.c:3667`) `_Py_FREELIST_FREE(..., PyObject_Free)`.
-6. **Dense-Array Three-Domain Ownership & `exit_ok` Post-Effect Monotonicity (`prim::materialize_ownership` & `prim::verify_graph`)**: Because CPython's `_PyCriticalSection_SuspendAll` (`Python/critical_section.c:109-128`) temporarily unlocks all active `PyCriticalSection`s across STW, blocking calls, or nested lock contention, free-threaded (`3.13t+`) zero-RC borrows are restricted strictly to `borrow_kind::{call_arg, pinned_const, locked_scope}` over dense `node_id` flat arrays (zero `std::unordered_map`). Every `critical_exit` and every `MAY_SUSPEND_CS` boundary (`safepoint_poll`, C/Python calls, nested locks) terminates all `locked_scope` borrows, promotes surviving references inside the lock via infallible `Py_NewRef` (never optimistic `_Py_TryXGetRef` alone, which can return `NULL` for valid non-null slots on shared-refcount transitions), and invalidates cached backing pointers (`ob_item`, `PyDictValues*`). `verify_graph` also tracks monotone `has_side_effect` (rejecting any frameless `MAY_RUN_PY` operation reachable after `has_side_effect == true`) and propagates forward CFG `has_prior_effect` (`OR`-joined at merges) to enforce **`exit_ok` post-effect cutpoint monotonicity**: no `guard_*` or checked operation reachable after a memory, container, or attribute write may bind a `cutpoint_id` whose `resume_prim_pc` precedes that write, and every live SSA value at `resume_prim_pc` must be encoded in that cutpoint's compact varint `slot_map` byte stream (rejecting `ext_mutated_mask[4]` cursor inflation and preventing double-write replay).
+6. **Dense-Array Three-Domain Ownership & `exit_ok` Post-Effect Monotonicity (`prim::materialize_ownership` & `prim::verify_graph`)**: Because CPython's `_PyCriticalSection_SuspendAll` (`Python/critical_section.c:109-128`) temporarily unlocks all active `PyCriticalSection`s across STW, blocking calls, or nested lock contention, free-threaded (`3.13t+`) zero-RC borrows are restricted strictly to `borrow_kind::{call_arg, pinned_const, locked_scope}` over dense `node_id` flat arrays (zero `std::unordered_map`). Every `critical_exit` and every `MAY_SUSPEND_CS` boundary (`safepoint_poll`, C/Python calls, nested locks) terminates all `locked_scope` borrows, promotes surviving references inside the lock via infallible `Py_NewRef` (never optimistic `_Py_TryXGetRef` alone, which can return `NULL` for valid non-null slots on shared-refcount transitions), and invalidates cached backing pointers (`ob_item`, `PyDictValues*`). `verify_graph` tracks monotone `has_side_effect` (rejecting any frameless `MAY_RUN_PY` operation reachable after `has_side_effect == true` — including any `release_ref` or `PyObject*` slot replacement in `DICT_INLINE_VAL`, `T_OBJECT_EX` `SLOT_MEMBER`, or `LIST_ELEM` whose released value is not proven to be a container-free atomic leaf built-in `{NULL, None, bool, exact int, exact float, exact str, exact bytes}` by SSA `box`/`unbox` provenance or a pre-effect slot guard uninterrupted by `MAY_SUSPEND_CS` or aliasing writes) and propagates forward CFG `has_prior_effect` (`OR`-joined at merges) to enforce **`exit_ok` post-effect cutpoint monotonicity**: no `guard_*` or checked operation reachable after a memory, container, or attribute write may bind a `cutpoint_id` whose `resume_prim_pc` precedes that write, and every live SSA value at `resume_prim_pc` must be encoded in that cutpoint's compact varint `slot_map` byte stream (rejecting `ext_mutated_mask[4]` cursor inflation and preventing double-write replay).
 ## 3. Six-Category 32 Untyped Orthogonal Primitives (`cpp/include/substrate/prim/ops.def`)
 
 The 32 primitives serve simultaneously as the **Unified64 lowering IR** and the **single-pass `prim::resume_boxed` execution semantics**:
@@ -166,7 +166,7 @@ The 32 primitives serve simultaneously as the **Unified64 lowering IR** and the 
 | 17 | `alloc_virt` | `alloc_virt(shape_id, slots) -> val<obj_ref>` | Allocates non-escaping aggregate with unique `virt_obj_id`; SROA promotes fields to registers | **0 instructions, 0 heap allocations** when unescaped |
 | 18 | `commit_virt` | `commit_virt(vref, ctor_id, fields) -> val<obj_ref>` | Materializes host object at escape edge and rebinds downstream cutpoint references to `virt_obj_id` (**preserves `a is b`**) | Host constructor + inline slot writes |
 | 19 | `retain_ref` | `retain_ref(val<obj_ref>) -> val<obj_ref>` | Refcount `+1`; elided against dominated non-escaping `release_ref` | GIL non-debug: 3-instruction inline offset sequence; `3.13t+` / `Py_DEBUG`: `incref_pmost` |
-| 20 | `release_ref` | `release_ref(val<obj_ref>) -> void` | Refcount `-1`; non-zero fast path uses `V16_SYNC_NONE`, whereas `rc == 0` `_Py_Dealloc` (`__del__`/weakrefs) requires `V16_SYNC_FULL_CURSOR` standard C-ABI stub | GIL non-debug: inline dec + cold `cabi` `dealloc`; `3.13t+` / `Py_DEBUG`: `decref_pmost` (non-zero) + cold `decref_cabi` (`rc == 0`) |
+| 20 | `release_ref` | `release_ref(val<obj_ref>) -> void` | Refcount `-1` on proven atomic-leaf `obj_ref` (or pre-`has_side_effect` guarded value); `decref_pmost` returns `0u` (`V16_SYNC_NONE`) when alive/immortal and `1u` to the sole zero-reaching releaser, which branches to `V16_SYNC_FULL_CURSOR` `dealloc_cabi` (`_Py_Dealloc`) | GIL non-debug: inline dec + cold `cabi` `dealloc_cabi`; `3.13t+` / `Py_DEBUG`: `decref_pmost` + `cbnz w0` / `jnz` cold `dealloc_cabi` |
 | 21 | `borrow_pin` | `borrow_pin(v, owner) -> val<obj_ref>` | Extends `owner` lifetime across uninterrupted non-suspending blocks; cleared at `MAY_SUSPEND_CS` | **0 machine instructions** |
 | 22 | `critical_enter` | `critical_enter(a, opt_b, slot) -> val<locked_tok>` | Single/dual `PyCriticalSection` (sets `host_res_base->cs_active[slot] = 1`; killed at `MAY_SUSPEND_CS`) or `3.15t+` dynamic uniquely-referenced witness `ob_tid == _Py_ThreadId() && ob_ref_local == 1 && ob_ref_shared == 0` (sets `cs_active[slot] = 0`; `ob_ref_local == 1` elided only for non-escaping fresh allocations) | 3-field header check (`cs_active = 0`) vs `enter1/2` (`cs_active = 1`); **0 instructions** on GIL |
 | 23 | `critical_exit` | `critical_exit(val<locked_tok>) -> void` | Closes `val<locked_tok>`; Verifier enforces 1-to-1 pairing | `exit1/2` on `3.13t+`; **0 instructions** on GIL |
@@ -176,9 +176,9 @@ The 32 primitives serve simultaneously as the **Unified64 lowering IR** and the 
 | 27 | `call_frame_pure` | `call_frame_pure<T>(fn, eff, args, cutpoint_id) -> val<T>` | **Restricted to `noexcept` frame-independent internal / `libm` / Tessera C leaves**; `c_profilefunc` or `C_CALL` routes whole call to `interp_vectorcall` | Standard C ABI call |
 | 28 | `safepoint_poll` | `safepoint_poll(cutpoint_id) -> void` | Polls `eval_breaker != clean_eval_breaker` (`3.12` quantum/signal check) AND local `code->_co_monitoring`; clears `locked_scope` borrows; after `_Py_HandlePending`, re-checks observation AND `!unit->detached && unit->expected_dep_epoch == meta->dep_epoch` | 2–4 instructions on backedge |
 | 29 | `deopt_continue` | `deopt_continue(cutpoint_id, fault) -> !` | Jumps via same-subpage micro-stub to slab-head spill trampoline -> seeds `cursor->{active_cs_mask, active_span_mask, host_res_base}` from `cutpoint_desc`, unlocks `active_cs_mask` LIFO, hands `active_span_mask` to `span_guard`, materializes `virt_obj_id` singletons, runs `prim::resume_boxed` | Same-subpage cold micro-stub (`x16` on ARM64 / `r10` on x86-64) |
-| 30 | `span_acquire` | `span_acquire(owner, spec, cutpoint_id) -> val<span_view>` | Acquires PEP 3118 buffer into `streams[k]` (`k < 4`), verifies output `!READONLY` and shape/length parity, and classifies every `(write_stream, any_stream)` pair via signed-stride `[min_addr, max_addr + elem_size)` intervals + `out_elem_size == in_elem_size` | `PyObject_GetBuffer` + writability, signed-interval disjointness, and same-width in-place check |
+| 30 | `span_acquire` | `span_acquire(owner, spec, cutpoint_id) -> val<span_view>` | Acquires 1D PEP 3118 buffer into `streams[k]` (`k < 4`), verifies `format`/`itemsize == elem_size`, output `!READONLY`, and equal `elem_count`, and checks pairwise write-alias safety across every `(write_stream, other_stream)` pair via signed `[min_addr, max_addr + elem_size)` disjointness or exact same-base unit-stride equal-width in-place aliasing | `PyObject_GetBuffer` + `ndim`/format/writability, signed-interval disjointness, and same-width in-place check |
 | 31 | `span_release` | `span_release(val<span_view>) -> void` | Releases `Py_buffer` and clears `active_span_mask` bit (deopt transfers remaining bits to `span_guard`) | `PyBuffer_Release(&buf_slot)` |
-| 32 | `stream_kernel` | `stream_kernel<T>(dag_id, ins, out) -> val<T>` | **Entry Scalar Routing & Strip-Prefix Relay**: non-disjoint/non-exact-inplace overlaps, negative/zero/non-unit strides branch directly at entry to the **unboxed native scalar loop `bb_scalar_hdr(idx = 0)`** (advancing by signed byte `stride` without store-to-load forwarding); SIMD lane-`k` faults commit `0..k-1` via `FindFirstTrue + StoreN(k)` then run `resume_boxed` for `k..N-1` (`512-bit exact_acc`; zero non-associative float `+=` reassociation) | Highway `1.4.0` strip kernel or unboxed `bb_scalar_hdr(0)`; `ALLOW_THREADS` across `>= 65536` buffer strips |
+| 32 | `stream_kernel` | `stream_kernel<T>(dag_id, ins, out) -> val<T>` | **Unified 3-Way Entry Routing & Strip-Prefix Relay**: when pairwise write-alias safety holds, every `write_stream` has positive unit stride, and every read stream has `stride >= 0` (`stride == 0` hoisted as splat), all-unit-stride streams run contiguous SIMD (`FULL_SIMD` / `INPLACE_SIMD`) while positive non-unit read strides (`stride > elem_size` within signed gather byte-offset range, e.g. `mv[::2]`) run **`STRIDED_GATHER`** (`hn::GatherIndex`); all other valid views (shifted/mixed-width overlaps, `stride < 0` such as `mv[::-1]`, non-unit write strides, or gather-range overflow) branch at entry to **unboxed native `bb_scalar_hdr(idx = 0)`** (`HAZARD_SCALAR`); SIMD lane-`k` faults commit `0..k-1` via `FindFirstTrue + StoreN(k)` then run `resume_boxed` for `k..N-1` (`512-bit exact_acc`; zero non-associative float `+=` reassociation) | Highway `1.4.0` contiguous / `GatherIndex` strip kernel or unboxed `bb_scalar_hdr(0)`; `ALLOW_THREADS` across `>= 65536` buffer strips |
 
 ## 4. Dual-Language Standard-Layout Binary ABI (`cpp/include/substrate/abi.hpp`)
 
@@ -226,7 +226,8 @@ enum {
     V16_STREAM_CONTIGUOUS             = 1u << 0, // stride == (ptrdiff_t)elem_size (> 0)
     V16_STREAM_READONLY               = 1u << 1,
     V16_STREAM_EXACT_INPLACE_ALIAS    = 1u << 2, // rw_base == ro_base && out_elem_size == in_elem_size && out_stride == elem_size && in_stride == elem_size
-    V16_STREAM_SHIFTED_HAZARD_OVERLAP = 1u << 3  // Shifted, stride <= 0, or mixed-width overlap -> sequential single-lane execution
+    V16_STREAM_STRIDED_GATHER_SAFE    = 1u << 3, // Pairwise alias-safe, write unit-stride, read stride > elem_size within signed gather offset range
+    V16_STREAM_SHIFTED_HAZARD_OVERLAP = 1u << 4  // Shifted/mixed-width overlap, stride < 0, non-unit write stride, or gather overflow -> bb_scalar_hdr(0)
 };
 
 typedef struct v16_stream_view {
@@ -328,37 +329,40 @@ typedef struct v16_int_layout_desc {
     uint8_t  enabled;
 } v16_int_layout_desc;
 
-typedef void (*v16_pmost_unary_fn)(uint64_t obj_ref) V16_PRESERVE_MOST;
-typedef void (*v16_cabi_unary_fn)(uint64_t obj_ref);
+typedef void     (*v16_pmost_unary_fn)(uint64_t obj_ref) V16_PRESERVE_MOST;
+typedef uint32_t (*v16_pmost_decref_fn)(uint64_t obj_ref) V16_PRESERVE_MOST;
+typedef void     (*v16_cabi_unary_fn)(uint64_t obj_ref);
 
 typedef struct v16_rc_contract {
-    uint8_t            is_free_threaded;
-    uint8_t            inline_binding;
-    int16_t            refcnt_offset;
-    uint8_t            refcnt_width;
-    uint8_t            pad_u8[3];
-    uint32_t           immortal_bit_check;
-    v16_pmost_unary_fn incref_pmost;
-    v16_pmost_unary_fn decref_pmost;
-    v16_cabi_unary_fn  incref_cabi;
-    v16_cabi_unary_fn  decref_cabi;
+    uint8_t             is_free_threaded;
+    uint8_t             inline_binding;
+    int16_t             refcnt_offset;
+    uint8_t             refcnt_width;
+    uint8_t             pad_u8[3];
+    uint32_t            immortal_bit_check;
+    v16_pmost_unary_fn  incref_pmost;
+    v16_pmost_decref_fn decref_pmost; // Decrement-only: returns 1u iff atomic transition hit rc == 0 (never calls _Py_Dealloc)
+    v16_cabi_unary_fn   incref_cabi;
+    v16_cabi_unary_fn   decref_cabi;
+    v16_cabi_unary_fn   dealloc_cabi; // Standard C-ABI _Py_Dealloc stub reached at V16_SYNC_FULL_CURSOR when decref_pmost returns 1u
 } v16_rc_contract;
 
 #ifdef __cplusplus
 } // extern "C"
 
 namespace v16::prim {
-using val_slot      = ::v16_val_slot;
-using stream_view   = ::v16_stream_view;
-using step_cursor   = ::v16_step_cursor;
-using virt_obj_plan = ::v16_virt_obj_plan;
-using cutpoint_desc = ::v16_cutpoint_desc;
+using val_slot        = ::v16_val_slot;
+using stream_view     = ::v16_stream_view;
+using step_cursor     = ::v16_step_cursor;
+using virt_obj_plan   = ::v16_virt_obj_plan;
+using cutpoint_desc   = ::v16_cutpoint_desc;
 using exc_range       = ::v16_exc_range;
 using sig_key         = ::v16_sig_key;
 using binding_kind    = ::v16_binding_kind;
 using field_desc      = ::v16_field_desc;
 using int_layout_desc = ::v16_int_layout_desc;
 using pmost_unary_fn  = ::v16_pmost_unary_fn;
+using pmost_decref_fn = ::v16_pmost_decref_fn;
 using cabi_unary_fn   = ::v16_cabi_unary_fn;
 using rc_contract     = ::v16_rc_contract;
 } // namespace v16::prim
