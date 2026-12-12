@@ -140,7 +140,7 @@ python/v16/                          # Zero Core C++ SLOC thin user wrapper and 
 
 ## 5. Full-Stack Core SLOC and Boundary Budget
 
-Measure all versions in the repository with `bun run --silent tools code origin/main --text` under [the current counting rules](../../../policy.toml). At [`1317809`](https://github.com/Yikai-Liao/v16/tree/1317809226218cccedd336d790f9aa12aa8f3b2d) the 22,688 Core lines comprise 5,726 substrate and 16,962 V16 lines including the retiring compiler. The ranges below are planning targets. The policy defines the counted paths and boundaries.
+Run `bun run --silent tools code origin/main --text` on a branch based on current main. Count all versions in the repository under [the current rules](../../../policy.toml). The ranges below are planning targets. The policy defines counted paths and boundaries.
 
 | Owner | Target Core SLOC | Included work |
 |---|---:|---|
@@ -150,4 +150,6 @@ Measure all versions in the repository with `bun run --silent tools code origin/
 | D6 island | 130–180 | Only owner of private frame and stack operations. Include unavailable-build paths. |
 | Total | 8,000–8,780 | Sum of the four ranges. Report Python tooling, generated code and proof artifacts separately. |
 
-Keeping every substrate line would leave **674–1,174** net additions there. No evidence yet establishes that the complete design fits. At each implementation step show retained, removed and new code by layer, including coexistence during migration. Price the working subset before expanding it. Share lowering and recovery rules first. Drop unprofitable optional variants before relaxing any compatibility or verification obligation. Moving logic to generated files or Python does not remove its maintenance cost.
+At [`1317809`](https://github.com/Yikai-Liao/v16/tree/1317809226218cccedd336d790f9aa12aa8f3b2d) the counter reported 5,726 substrate and 16,962 V16 lines. [The initial IR and builder](https://github.com/Yikai-Liao/v16/commit/01aa31dcc3dcd9b0932c8ca91705535be863f96b) added 1,611 substrate lines, bringing the totals to **7,337 substrate and 24,299 Core** during coexistence. Meeting the upper substrate target now requires removing at least **437 lines plus every further net addition**. Retiring the old Python compiler cannot pay down a substrate excess.
+
+Report retained, removed and new code by layer at each step. First share [operand traversal](prim-ir-and-abi.md#11-single-pass-on-the-fly-ssa-builder-and-duality-side-table-cppincludesubstrateprimssa_builderhpp), then measure shared lowering and recovery on a working subset. Remove redundant paths and unprofitable variants before adding optional tiers. If it still does not fit, revise the estimate with that evidence. Preserve compatibility and verification. Account for generated code, schemas and tooling even outside the counter.
