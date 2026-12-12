@@ -175,7 +175,7 @@ The registry names the intended workloads. Treat the gates below as obligations 
 
 *`extended.toml` (+6 = **12**)*: `arity_17_fallback`, `decorator_chain_3deep`, `callable_dunder_call`, `inline_depth_cap`, `kwargs_bridge_call`, `c_profile_c_call_fallback`.
 
-In untimed call controls, let argument evaluation replace the class method and change the old function's default. The pending call must use the old function with its new default, the next lookup the replacement. Also force a nonstandard vectorcall, a binding error, a recursion limit and a frame observer. Compare identity, exception, callback and destruction order with stock CPython. Contrast generic, guarded direct and simplified bodies on the same inputs. Keep case 14 as an explicit direct-ABI test. A fully folded call cannot witness that ABI.
+In untimed call controls, let argument evaluation replace the class method and change the old function's default. The pending call must use the old function with its new default, the next lookup the replacement. Also force a nonstandard vectorcall, a binding error, an elided call at the recursion limit and a frame observer. Retire an unattached leaf during a pending compilation and reject its stale dependency on publication, including after address reuse or resurrection. Compare identity, exception, callback and destruction order with stock CPython. Contrast generic, guarded direct and simplified bodies on the same inputs. Keep case 14 as an explicit direct-ABI test. A fully folded call cannot witness that ABI.
 
 ### 4.4 Dimension 4: `object_layout_sroa` (`7` PR `@serial` · `14` Extended)
 
