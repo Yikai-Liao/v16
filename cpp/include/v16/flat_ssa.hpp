@@ -11,9 +11,8 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
-#include "substrate/diag_ledger.hpp"
-#include "substrate/executable_pool.hpp"
 #include "substrate/mach_ir.hpp"
+#include "substrate/runtime/code_pool.hpp"
 
 #include <array>
 #include <atomic>
@@ -21,6 +20,30 @@
 #include <memory>
 #include <string>
 #include <vector>
+
+namespace v16::substrate {
+
+enum class BailoutReason : uint8_t {
+    None = 0,
+    TypeGuardMismatch = 1,
+    Int64Overflow = 2,
+    ZeroDivision = 3,
+    BoundsOrRangeFallback = 4,
+    WatcherInvalidated = 5,
+    KeywordOrVarargsFallback = 8,
+};
+
+struct MissedOptRecord {
+    uint32_t py_line = 0, bc_offset = 0;
+    std::string pass, reason_code, detail;
+};
+
+struct LoweredIntrinsicRecord {
+    uint32_t py_line = 0;
+    std::string kind, kernel_symbol;
+};
+
+} // namespace v16::substrate
 
 namespace v16 {
 

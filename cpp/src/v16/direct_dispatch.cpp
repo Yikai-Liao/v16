@@ -12,7 +12,7 @@
 #include <string_view>
 
 #include "substrate/compile_arena.hpp"
-#include "substrate/executable_pool.hpp"
+#include "substrate/runtime/code_pool.hpp"
 #include "entry_stub_table.hpp"
 #include "v16/flat_ssa.hpp"
 
