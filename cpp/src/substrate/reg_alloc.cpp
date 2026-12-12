@@ -112,7 +112,7 @@ constexpr bool is_commutative_op(MachOp op) noexcept {
 }
 
 template <typename Arg0, typename... Args>
-const char* fmt_verify_err(CompileArena& arena, const char* fallback, const char* fmt, Arg0 a0,
+const char* fmt_verify_err(compile_arena& arena, const char* fallback, const char* fmt, Arg0 a0,
                            Args... args) noexcept {
     char buf[96];
     const int n = std::snprintf(buf, sizeof(buf), fmt, a0, args...);
@@ -122,18 +122,18 @@ const char* fmt_verify_err(CompileArena& arena, const char* fallback, const char
     return s ? s : fallback;
 }
 
-void build_hot_cold_layout(const MachProgram& prog, ArenaVec<LayoutBlock>& out) noexcept {
+void build_hot_cold_layout(const MachProgram& prog, arena_vec<LayoutBlock>& out) noexcept {
     const uint32_t ninst = uint32_t(prog.insts.size());
     if (ninst == 0) return;
 
-    CompileArena& arena = prog.arena();
+    compile_arena& arena = prog.arena();
     struct RawBlock {
         uint32_t start = 0, end = 0;
         uint16_t entry_lbl = 0xFFFF;
         bool is_cold = false;
         bool ends_uncond = false;
     };
-    ArenaVec<RawBlock> raw(arena);
+    arena_vec<RawBlock> raw(arena);
     uint32_t cur_start = 0;
     for (uint32_t i = 1; i < ninst; ++i) {
         if (prog.insts[i].op == MachOp::Label && prog.insts[i - 1].op != MachOp::Label) {
@@ -153,7 +153,7 @@ void build_hot_cold_layout(const MachProgram& prog, ArenaVec<LayoutBlock>& out) 
         }
     }
 
-    ArenaVec<uint32_t> order(arena);
+    arena_vec<uint32_t> order(arena);
     if (!order.reserve(raw.size())) return;
     for (uint32_t b = 0; b < raw.size(); ++b) if (!raw[b].is_cold && !order.push_back(b)) return;
     for (uint32_t b = 0; b < raw.size(); ++b) if (raw[b].is_cold && !order.push_back(b)) return;
@@ -202,7 +202,7 @@ static_assert(std::is_trivially_copyable_v<OccNode> && std::is_trivially_destruc
 
 bool verify_mach_program(const MachProgram& prog, TargetArch arch, CompileOptions opts,
                          const char*& err) noexcept {
-    CompileArena& arena = prog.arena();
+    compile_arena& arena = prog.arena();
     if (prog.oom()) { err = "COMPILE_ARENA_OOM"; return false; }
     if (opts.simd_mode == SimdMode::Neon128 && arch != TargetArch::ARM64) {
         err = "VERIFY_SIMD_MODE_ARCH_MISMATCH";
@@ -228,7 +228,7 @@ bool verify_mach_program(const MachProgram& prog, TargetArch arch, CompileOption
             return false;
         }
     }
-    ArenaVec<uint8_t> label_defined(arena);
+    arena_vec<uint8_t> label_defined(arena);
     if (!label_defined.resize_zeroed(prog.num_labels)) { err = "COMPILE_ARENA_OOM"; return false; }
 
     auto chk_v = [&](uint16_t v, OpBank want, uint32_t idx) noexcept -> bool {
@@ -337,7 +337,7 @@ bool verify_mach_program(const MachProgram& prog, TargetArch arch, CompileOption
 
 void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec,
                         AllocPlan& plan) noexcept {
-    CompileArena& arena = prog.arena();
+    compile_arena& arena = prog.arena();
     const uint16_t nv = prog.num_vregs;
     const uint32_t ninst = uint32_t(prog.insts.size());
     if (!plan.vregs.resize_uninit(nv) || !plan.remat_def.resize(nv, K_NO_REMAT) ||
@@ -357,9 +357,9 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec,
     const size_t words = (size_t(nv) + 63u) / 64u;
 
     // 1. Build Basic Blocks (Maglev BB-granularity CFG) and collect returning calls.
-    ArenaVec<CfgBlock> bbs(arena);
-    ArenaVec<uint32_t> label_to_bb(arena);
-    ArenaVec<uint32_t> all_calls(arena);
+    arena_vec<CfgBlock> bbs(arena);
+    arena_vec<uint32_t> label_to_bb(arena);
+    arena_vec<uint32_t> all_calls(arena);
     if (!label_to_bb.resize(prog.num_labels, INVALID_BB)) return;
 
     {
@@ -426,8 +426,8 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec,
         }
     }
     if (has_backedge) {
-        ArenaVec<uint32_t> pred_deg(arena), pred_off(arena), pred_edges(arena), work(arena);
-        ArenaVec<uint8_t> in_loop(arena);
+        arena_vec<uint32_t> pred_deg(arena), pred_off(arena), pred_edges(arena), work(arena);
+        arena_vec<uint8_t> in_loop(arena);
         if (!pred_deg.resize_zeroed(nb) || !pred_off.resize_zeroed(nb + 1u) ||
             !in_loop.resize_zeroed(nb) || !work.reserve(nb)) {
             return;
@@ -439,7 +439,7 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec,
         }
         for (uint32_t b = 0; b < nb; ++b) pred_off[b + 1u] = pred_off[b] + pred_deg[b];
         if (!pred_edges.resize_uninit(total_edges)) return;
-        ArenaVec<uint32_t> pred_cur(arena);
+        arena_vec<uint32_t> pred_cur(arena);
         if (!pred_cur.resize_uninit(nb)) return;
         for (uint32_t b = 0; b < nb; ++b) pred_cur[b] = pred_off[b];
         for (uint32_t b = 0; b < nb; ++b) {
@@ -482,7 +482,7 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec,
         return;
     }
     const size_t bb_grid = size_t(nb) * words;
-    ArenaVec<uint64_t> bb_use(arena), bb_kill(arena), bb_in(arena), cur_live(arena);
+    arena_vec<uint64_t> bb_use(arena), bb_kill(arena), bb_in(arena), cur_live(arena);
     if (!bb_use.resize_zeroed(bb_grid) || !bb_kill.resize_zeroed(bb_grid) ||
         !bb_in.resize_zeroed(bb_grid) || !cur_live.resize_zeroed(words)) {
         return;
@@ -548,13 +548,13 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec,
 
     // 4. Single backward pass per BB: exact intervals (EarlyUse=2*i, LateDef=2*i+1),
     //    MIR spill weights, TPDE remat candidates, call-live bitsets, and coalesce hints.
-    ArenaVec<uint32_t> ev_start(arena), ev_end(arena), spill_weight(arena);
-    ArenaVec<uint32_t> hot_xcalls(arena), forbidden_gpr(arena);
-    ArenaVec<uint32_t> def_count(arena), single_def_idx(arena);
-    ArenaVec<int8_t> pref_reg(arena);
-    ArenaVec<uint16_t> coalesce_src(arena), coalesce_peer(arena), order(arena);
-    ArenaVec<uint64_t> call_live(arena);
-    ArenaVec<uint32_t> inst_to_call_slot(arena);
+    arena_vec<uint32_t> ev_start(arena), ev_end(arena), spill_weight(arena);
+    arena_vec<uint32_t> hot_xcalls(arena), forbidden_gpr(arena);
+    arena_vec<uint32_t> def_count(arena), single_def_idx(arena);
+    arena_vec<int8_t> pref_reg(arena);
+    arena_vec<uint16_t> coalesce_src(arena), coalesce_peer(arena), order(arena);
+    arena_vec<uint64_t> call_live(arena);
+    arena_vec<uint32_t> inst_to_call_slot(arena);
 
     const uint32_t max_ev = ninst * 2u + 2u;
     if (all_calls.size() > std::numeric_limits<size_t>::max() / words) {
@@ -721,7 +721,7 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec,
     }
 
     // Identify TPDE trivially recomputable vregs (`def_count == 1` & pure constant/slot-addr).
-    ArenaVec<uint32_t> remat_cand(arena);
+    arena_vec<uint32_t> remat_cand(arena);
     if (!remat_cand.resize(nv, K_NO_REMAT)) return;
     for (uint16_t v = prog.num_params; v < nv; ++v) {
         if (v == prog.tls_vreg) continue;
@@ -761,7 +761,7 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec,
         return a < b;
     });
 
-    ArenaVec<OccNode> occ_nodes(arena);
+    arena_vec<OccNode> occ_nodes(arena);
     if (!occ_nodes.reserve(nv)) return;
 
     auto allocate_pool = [&](bool fp_pool, const uint8_t* regs, uint8_t nregs, uint32_t cmask,
@@ -909,7 +909,7 @@ CompiledArtifact compile_mach_program(
     InspectArtifact* inspect_out) noexcept {
     CompiledArtifact out;
     out.arch = arch;
-    CompileArena& arena = prog.arena();
+    compile_arena& arena = prog.arena();
     if (prog.oom()) {
         out.error = "COMPILE_ARENA_OOM";
         return out;

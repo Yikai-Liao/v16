@@ -9,7 +9,7 @@
 // `rbx`), 16-arg call pools, and intra-bundle calls while keeping `MachInst`
 // compact at 32 B.
 //
-// Production compiles are 100% arena-backed via `CompileArena` (zero heap
+// Production compiles are 100% arena-backed via `compile_arena` (zero heap
 // allocations, trivially destructible `MachProgram` and `CompiledArtifact`).
 // Heap-owning disassembly and register-allocation tables live in optional
 // `InspectArtifact*` populated only when requested (`dry_run` / `inspect`).
@@ -31,7 +31,7 @@
 #include <vector>
 
 #include "substrate/arch_traits.hpp"
-#include "substrate/compile_arena.hpp"
+#include "substrate/runtime/arena.hpp"
 
 namespace v16::substrate {
 
@@ -174,28 +174,28 @@ struct MachProgramData {
     uint16_t num_vregs = 0;
     uint16_t num_labels = 0;
     uint16_t tls_vreg = kInvalidVReg;
-    ArenaVec<VRegBank> vreg_banks;
-    ArenaVec<ConstPoolEntry> const_pool;
-    ArenaVec<uint16_t> call_arg_pool;
-    ArenaVec<MachInst> insts;
+    arena_vec<VRegBank> vreg_banks;
+    arena_vec<ConstPoolEntry> const_pool;
+    arena_vec<uint16_t> call_arg_pool;
+    arena_vec<MachInst> insts;
 
-    explicit MachProgramData(CompileArena& arena) noexcept
+    explicit MachProgramData(compile_arena& arena) noexcept
         : vreg_banks(arena), const_pool(arena), call_arg_pool(arena), insts(arena) {}
 };
 
 class MachProgram : public MachProgramData {
-    CompileArena* arena_ = nullptr;
+    compile_arena* arena_ = nullptr;
     uint32_t fixed_bytes_ = 0;
     uint32_t array_qwords_ = 0;
 
 public:
     // Compatibility shim solely for `cpp/src/v16/flat_ssa.cpp` checkpoint rollback until retired.
     struct LegacyVRegFloatResizeShim {
-        ArenaVec<VRegBank>* banks_ = nullptr;
+        arena_vec<VRegBank>* banks_ = nullptr;
         [[nodiscard]] bool resize(size_t n) noexcept { return banks_->resize(n); }
     } vreg_is_float;
 
-    explicit MachProgram(CompileArena& arena) noexcept
+    explicit MachProgram(compile_arena& arena) noexcept
         : MachProgramData(arena), arena_(&arena), vreg_is_float{&vreg_banks} {}
 
     MachProgram(const MachProgram&) = delete;
@@ -217,7 +217,7 @@ public:
         return *this;
     }
 
-    [[nodiscard]] CompileArena& arena() const noexcept { return *arena_; }
+    [[nodiscard]] compile_arena& arena() const noexcept { return *arena_; }
     [[nodiscard]] bool oom() const noexcept { return arena_->oom(); }
 
     [[nodiscard]] uint32_t fixed_scratch_bytes() const noexcept { return (fixed_bytes_ + 7u) & ~7u; }

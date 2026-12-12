@@ -28,7 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "substrate/compile_arena.hpp"
+#include "substrate/runtime/arena.hpp"
 #include "v16/flat_ssa.hpp"
 
 namespace v16 {
@@ -39,7 +39,7 @@ namespace v16 {
  * Function entry dispatch is served by the immortal 64 KiB `EntryStubTable` (`64 B` slot).
  */
 [[nodiscard]] bool materialize_unit_bundle(
-    v16::substrate::CompileArena& arena,
+    v16::substrate::compile_arena& arena,
     CompiledPyUnit& unit,
     const v16::substrate::CompiledArtifact& fast_art,
     const v16::substrate::CompiledArtifact* inner_art = nullptr,

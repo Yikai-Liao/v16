@@ -91,7 +91,7 @@ inline void emit_bail_ret(MachProgram& mp, uint16_t v_bail, uint16_t code_v, uin
 }
 
 inline bool finalize_subpass_unit(
-    CompileArena& arena, CompiledPyUnit& unit, TargetArch arch, bool materialize_exec,
+    compile_arena& arena, CompiledPyUnit& unit, TargetArch arch, bool materialize_exec,
     const MachProgram& inspect_mp, const CompiledArtifact& outer_art, const CompiledArtifact* inner_art,
     InspectArtifact* inspect_art, uint32_t ln, const char* intr_kind, const char* intr_kernel,
     SsaOp ssa_op, ValType ssa_vt, std::string_view ssa_text) {
@@ -124,7 +124,7 @@ struct TiledPattern {
     uint8_t sb_flags = 0; // bit 0: apply scale, bit 1: apply bias
 };
 
-inline TiledPattern detect_tiled_pattern(CompileArena& arena, PyCodeObject* co, const ParamHints& hints,
+inline TiledPattern detect_tiled_pattern(compile_arena& arena, PyCodeObject* co, const ParamHints& hints,
                                          PyObject* const* sample_args, Py_ssize_t nargs) noexcept {
     auto seq_ok = [&](int p) -> bool {
         if (p < 0 || p >= nargs) return false;
@@ -134,7 +134,7 @@ inline TiledPattern detect_tiled_pattern(CompileArena& arena, PyCodeObject* co, 
     };
 
     struct Dec { uint8_t op; int arg; uint32_t ln; };
-    ArenaVec<Dec> ops(arena);
+    arena_vec<Dec> ops(arena);
     rt::for_each_bytecode<true>(co, [&](const rt::DecodedBc& ins) {
         if (ins.base_op == RESUME || ins.base_op == NOP || ins.base_op == NOT_TAKEN) return true;
         return ops.push_back({ins.base_op, ins.arg, ins.py_line});
@@ -233,7 +233,7 @@ inline TiledPattern detect_tiled_pattern(CompileArena& arena, PyCodeObject* co, 
     return {};
 }
 
-inline bool try_compile_tiled_loop(CompileArena& arena, PyFunctionObject* fn, PyCodeObject* co, const ParamHints& hints,
+inline bool try_compile_tiled_loop(compile_arena& arena, PyFunctionObject* fn, PyCodeObject* co, const ParamHints& hints,
                                    PyObject* const* sample_args, Py_ssize_t nargs, TargetArch arch,
                                    bool materialize_exec, bool inspect_mode, CompiledPyUnit& unit,
                                    bool allow_fma = false, bool allow_fp_reassoc = false) {

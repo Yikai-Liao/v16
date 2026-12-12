@@ -248,15 +248,15 @@ void X64Emitter::jcc32(uint8_t cc2, uint16_t lbl, const char* nm) noexcept {
 void compile_x86_64(const MachProgram& prog, const RuntimeArchSpec& spec, const AllocPlan& plan,
                     CompileOptions opts, CompiledArtifact& out,
                     InspectArtifact* inspect_out) noexcept {
-    CompileArena& arena = prog.arena();
+    compile_arena& arena = prog.arena();
     const uint32_t cp_bytes = uint32_t(prog.const_pool.size() * sizeof(uint64_t));
     out.const_pool_bytes = cp_bytes;
     out.entry_offset = cp_bytes;
 
-    ArenaVec<uint8_t> raw(arena);
-    ArenaVec<Fixup> fxs(arena);
-    ArenaVec<uint32_t> loff(arena);
-    ArenaVec<BundleReloc> relocs(arena);
+    arena_vec<uint8_t> raw(arena);
+    arena_vec<Fixup> fxs(arena);
+    arena_vec<uint32_t> loff(arena);
+    arena_vec<BundleReloc> relocs(arena);
     const size_t est_bytes = size_t(cp_bytes) + prog.insts.size() * 8u + 96u;
     if (!raw.reserve(est_bytes) || !raw.resize_uninit(cp_bytes) ||
         !loff.resize(prog.num_labels, 0xFFFFFFFFu)) {

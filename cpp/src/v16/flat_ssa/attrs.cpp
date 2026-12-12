@@ -98,7 +98,7 @@ void MixedSsaCompiler::emit_attr_store_guard(uint16_t py_o, PyTypeObject* tp, ui
 
 bool MixedSsaCompiler::eval_load_attr_bc(const BVal& obj, PyObject* anm, bool is_meth,
                                          uint8_t raw_op, const v16::core::CoreCodeUnit* cp,
-                                         int depth, ArenaVec<BVal>& stk) {
+                                         int depth, arena_vec<BVal>& stk) {
     if (obj.known_const && PyModule_Check(obj.known_const)) {
         PyObject* md = PyModule_GetDict(obj.known_const);
         if (md && PyDict_CheckExact(md)) {

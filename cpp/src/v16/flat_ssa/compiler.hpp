@@ -48,16 +48,16 @@ struct MixedSsaCompiler : MixedSsaState {
         int nlocals;
         Py_ssize_t code_len;
         size_t pc_slots, pending_anon_list1_n = 0;
-        ArenaVec<LocalHome> homes;
-        ArenaVec<BVal> cur_locals, stk;
-        ArenaVec<uint8_t> local_valid, pyslot_synced, loop_hdr_has_side_effect, hdr_se_at_entry;
-        ArenaVec<uint16_t> local_def_count, pc_lbl;
-        ArenaVec<JoinStackSlice> join_stack_idx;
-        ArenaVec<JoinStackSlot> join_stack_pool;
-        ArenaVec<rt::DecodedBc> dec_code;
+        arena_vec<LocalHome> homes;
+        arena_vec<BVal> cur_locals, stk;
+        arena_vec<uint8_t> local_valid, pyslot_synced, loop_hdr_has_side_effect, hdr_se_at_entry;
+        arena_vec<uint16_t> local_def_count, pc_lbl;
+        arena_vec<JoinStackSlice> join_stack_idx;
+        arena_vec<JoinStackSlot> join_stack_pool;
+        arena_vec<rt::DecodedBc> dec_code;
         std::array<PendingAnonList1, 4> pending_anon_list1{};
         bool dead = false;
-        FrameEnv(CompileArena& a, PyFunctionObject* f, PyCodeObject* c,
+        FrameEnv(compile_arena& a, PyFunctionObject* f, PyCodeObject* c,
                  std::span<const BVal> ia, const BytecodeCfg& g) noexcept
             : fn(f), co(c), init_args(ia), cfg(g), nlocals(c->co_nlocalsplus),
               code_len(Py_SIZE(c)), pc_slots(size_t(code_len) + 1u), homes(a), cur_locals(a),
@@ -185,7 +185,7 @@ struct MixedSsaCompiler : MixedSsaState {
     BVal load_from_home(const LocalHome& h);
     bool compile_frame(PyFunctionObject* fn, PyCodeObject* co, std::span<const BVal> init_args,
                        std::span<const LocalHome> root_homes,
-                       const ArenaHashSet<std::string_view>& mut_attrs, int depth,
+                       const arena_hash_set<std::string_view>& mut_attrs, int depth,
                        BVal& out_inline_ret, const BytecodeCfg* precomputed_cfg = nullptr);
 
     uint16_t emit_checked_seq_index(uint16_t seq_v, uint16_t idx_v, uint16_t slow_lbl);
@@ -211,13 +211,13 @@ struct MixedSsaCompiler : MixedSsaState {
     void emit_attr_store_guard(uint16_t o, PyTypeObject* tp, uint32_t ver, bool slot, uint16_t fl);
     BVal finalize_call_obj(uint16_t r, bool discard, int dest_ps = -1, PyTypeObject* rtp = nullptr);
     bool can_inline_callee(PyFunctionObject* fn, PyCodeObject* co, int depth) const noexcept;
-    bool resolve_inline_args(PyFunctionObject* fn, PyCodeObject* co, ArenaVec<BVal>& args);
+    bool resolve_inline_args(PyFunctionObject* fn, PyCodeObject* co, arena_vec<BVal>& args);
     bool run_inlined_callee(PyFunctionObject* fn, PyCodeObject* co, const BVal* prefix_self,
                             std::span<const BVal> args, int depth, BVal& out_ret);
     bool try_inline_dunder(PyTypeObject* dtp, const char* dnm, std::initializer_list<BVal> args,
                            int depth, BVal& out_ret, bool preserve_rs = false, bool bump = false);
     bool eval_load_attr_bc(const BVal& obj, PyObject* anm, bool is_meth, uint8_t raw_op,
-                           const v16::core::CoreCodeUnit* cp, int depth, ArenaVec<BVal>& stk);
+                           const v16::core::CoreCodeUnit* cp, int depth, arena_vec<BVal>& stk);
     BVal eval_load_attr(const BVal& obj, PyObject* attr_name, uint8_t raw_op,
                         const v16::core::CoreCodeUnit* cache_ptr);
     void eval_store_attr(const BVal& obj, PyObject* attr_name, const BVal& val, uint8_t raw_op,
@@ -225,7 +225,7 @@ struct MixedSsaCompiler : MixedSsaState {
     uint16_t emit_pic_vcmethod_call(uint16_t mpic_v, uint16_t self_o, std::span<const BVal> pargs,
                                     int64_t total_pos_args, uint16_t kw_o, bool cold);
     BVal eval_call(const BVal& fn_val, const BVal& self_val, std::span<const BVal> pos_args,
-                   PyObject* kwnames, const ArenaHashSet<std::string_view>& mut_attrs, int depth,
+                   PyObject* kwnames, const arena_hash_set<std::string_view>& mut_attrs, int depth,
                    bool discard_result = false, int dest_pyslot = -1);
     bool init_frame_homes(FrameEnv& f, std::span<const LocalHome> root_homes, int depth);
     bool sync_to_join(FrameEnv& f, Py_ssize_t tpc);

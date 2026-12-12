@@ -15,7 +15,7 @@
 
 #include "py_runtime.hpp"
 #include "ssa_values.hpp"
-#include "substrate/compile_arena.hpp"
+#include "substrate/runtime/arena.hpp"
 #include "substrate/mach_ir.hpp"
 #include "v16/abi_layout.hpp"
 #include "v16/flat_ssa.hpp"
@@ -43,10 +43,10 @@ inline constexpr uint8_t kPcFlagLoopHeader = 1u << 1;
 struct BytecodeCfg {
     uint64_t all_defs = 0;
     bool has_loop = false;
-    ArenaVec<uint64_t> live_in;
-    ArenaVec<uint8_t> pc_flags;
+    arena_vec<uint64_t> live_in;
+    arena_vec<uint8_t> pc_flags;
 
-    explicit BytecodeCfg(CompileArena& arena) noexcept : live_in(arena), pc_flags(arena) {}
+    explicit BytecodeCfg(compile_arena& arena) noexcept : live_in(arena), pc_flags(arena) {}
 
     [[nodiscard]] bool is_join(Py_ssize_t pc) const noexcept {
         return pc >= 0 && size_t(pc) < pc_flags.size() && (pc_flags[size_t(pc)] & kPcFlagJoin) != 0;
@@ -59,7 +59,7 @@ struct BytecodeCfg {
     }
 };
 
-inline BytecodeCfg analyze_bytecode_cfg(CompileArena& arena, PyCodeObject* co) noexcept {
+inline BytecodeCfg analyze_bytecode_cfg(compile_arena& arena, PyCodeObject* co) noexcept {
     BytecodeCfg cfg(arena);
     const Py_ssize_t len = Py_SIZE(co);
     if (len <= 0) return cfg;
@@ -70,9 +70,9 @@ inline BytecodeCfg analyze_bytecode_cfg(CompileArena& arena, PyCodeObject* co) n
         uint64_t use_m = 0, def_m = 0;
         std::array<Py_ssize_t, 2> succ{-1, -1};
     };
-    ArenaVec<Node> nodes(arena);
-    ArenaVec<int32_t> pc2idx(arena);
-    ArenaVec<uint16_t> pred_cnt(arena);
+    arena_vec<Node> nodes(arena);
+    arena_vec<int32_t> pc2idx(arena);
+    arena_vec<uint16_t> pred_cnt(arena);
     if (!nodes.reserve(size_t(len)) || !pc2idx.resize(size_t(len), int32_t(-1)) || !pred_cnt.resize_zeroed(size_t(len))) {
         return cfg;
     }
@@ -137,7 +137,7 @@ inline BytecodeCfg analyze_bytecode_cfg(CompileArena& arena, PyCodeObject* co) n
         if (pred_cnt[size_t(pc)] > 1) cfg.pc_flags[size_t(pc)] |= kPcFlagJoin;
     }
 
-    ArenaVec<uint64_t> lin(arena);
+    arena_vec<uint64_t> lin(arena);
     if (!lin.resize_zeroed(nodes.size())) return cfg;
     for (bool chg = true; chg;) {
         chg = false;
@@ -159,20 +159,20 @@ inline BytecodeCfg analyze_bytecode_cfg(CompileArena& arena, PyCodeObject* co) n
     return cfg;
 }
 
-inline ArenaVec<LocalHome> infer_all_local_homes(
-    CompileArena& arena,
+inline arena_vec<LocalHome> infer_all_local_homes(
+    compile_arena& arena,
     PyFunctionObject* fn, PyCodeObject* co,
     std::span<const LocalHome> param_homes,
-    const ArenaHashMap<std::string_view, ValType>* attr_scalar_map = nullptr,
-    const ArenaHashMap<std::string_view, BVal>* hoisted_self = nullptr) noexcept {
+    const arena_hash_map<std::string_view, ValType>* attr_scalar_map = nullptr,
+    const arena_hash_map<std::string_view, BVal>* hoisted_self = nullptr) noexcept {
     const int nloc = co->co_nlocalsplus;
-    ArenaVec<LocalHome> out_h(arena);
-    ArenaVec<uint8_t> force_ps(arena);
+    arena_vec<LocalHome> out_h(arena);
+    arena_vec<uint8_t> force_ps(arena);
     if (nloc <= 0 || !out_h.resize(size_t(nloc), LocalHome{}) || !force_ps.resize_zeroed(size_t(nloc))) return out_h;
     for (size_t i = 0; i < param_homes.size() && i < size_t(nloc); ++i) out_h[i] = param_homes[i];
 
     bool frame_can_drop_heap_refs = false;
-    ArenaVec<rt::DecodedBc> dec(arena);
+    arena_vec<rt::DecodedBc> dec(arena);
     (void)dec.reserve(size_t(Py_SIZE(co)));
     rt::for_each_bytecode<false>(co, [&](const rt::DecodedBc& ins) {
         const uint8_t b = ins.base_op;
@@ -262,8 +262,8 @@ inline ArenaVec<LocalHome> infer_all_local_homes(
         LocalHome ps{}; ps.kind = HomeKind::PySlot; return ps;
     };
 
-    ArenaVec<Tag> st(arena);
-    ArenaVec<Tag> loop_iter_tags(arena);
+    arena_vec<Tag> st(arena);
+    arena_vec<Tag> loop_iter_tags(arena);
     (void)st.reserve(size_t(std::max<int>(co->co_stacksize + 8, 16)));
     (void)loop_iter_tags.reserve(8);
     for (int pass = 0; pass < 3; ++pass) {
@@ -636,7 +636,7 @@ inline ValType sample_list_elem_vt(PyObject* lst) noexcept {
 bool code_uses_frame_reflection(PyCodeObject* co) noexcept;
 
 struct MixedSsaState {
-    CompileArena& arena;
+    compile_arena& arena;
     PyFunctionObject* root_fn = nullptr;
     PyCodeObject* root_co = nullptr;
     CompiledPyUnit& unit;
@@ -668,18 +668,18 @@ struct MixedSsaState {
         uint16_t vreg = kInvalidVReg;
         bool mutated = false;
     };
-    ArenaHashMap<std::string_view, BVal> hoisted_self_attrs;
-    ArenaHashMap<std::string_view, size_t> promoted_self_map;
-    ArenaVec<PromotedSelfField> promoted_self_fields;
+    arena_hash_map<std::string_view, BVal> hoisted_self_attrs;
+    arena_hash_map<std::string_view, size_t> promoted_self_map;
+    arena_vec<PromotedSelfField> promoted_self_fields;
 
     uint16_t lbl_bail_type = 0, lbl_bail_ovf = 0, lbl_raise_div0 = 0, lbl_raise_overflow = 0;
     uint16_t lbl_callee_exc = 0, lbl_prop_bail = 0;
     uint32_t cur_line = 1;
     bool forbid_new_bails = false, emitted_forbidden_bail = false;
-    const ArenaHashSet<std::string_view>* active_mut_attrs = nullptr;
-    ArenaVec<VirtualObjState> sroa_objs;
+    const arena_hash_set<std::string_view>* active_mut_attrs = nullptr;
+    arena_vec<VirtualObjState> sroa_objs;
 
-    MixedSsaState(CompileArena& ar, PyFunctionObject* fn, PyCodeObject* co, CompiledPyUnit& u,
+    MixedSsaState(compile_arena& ar, PyFunctionObject* fn, PyCodeObject* co, CompiledPyUnit& u,
                   bool box_joins, bool en_sroa = true, bool inspect = false)
         : arena(ar), root_fn(fn), root_co(co), unit(u), mp(ar),
           force_box_joins(box_joins), allow_sroa(en_sroa), inspect_mode(inspect),
@@ -968,14 +968,14 @@ struct MixedSsaState {
 };
 
 MixedSsaState* init_mixed_compiler(
-    void* buf, CompileArena& ar, PyFunctionObject* fn, PyCodeObject* co,
+    void* buf, compile_arena& ar, PyFunctionObject* fn, PyCodeObject* co,
     CompiledPyUnit& u, bool box_joins, bool en_sroa = true, bool inspect = false);
 void destroy_mixed_compiler(MixedSsaState* st) noexcept;
 
 struct ScopedMixedCompiler {
     alignas(MixedSsaState) std::byte buf[sizeof(MixedSsaState)];
     MixedSsaState* ptr = nullptr;
-    ScopedMixedCompiler(CompileArena& ar, PyFunctionObject* fn, PyCodeObject* co,
+    ScopedMixedCompiler(compile_arena& ar, PyFunctionObject* fn, PyCodeObject* co,
                         CompiledPyUnit& u, bool box_joins, bool en_sroa, bool inspect)
         : ptr(init_mixed_compiler(buf, ar, fn, co, u, box_joins, en_sroa, inspect)) {}
     ScopedMixedCompiler(const ScopedMixedCompiler&) = delete;
@@ -986,7 +986,7 @@ struct ScopedMixedCompiler {
 bool compile_root_frame(
     MixedSsaState& st, PyFunctionObject* fn, PyCodeObject* co,
     std::span<const BVal> init_args, uint64_t root_join_live,
-    uint64_t must_pyslot_mask, const ArenaHashSet<std::string_view>& mut_attrs,
+    uint64_t must_pyslot_mask, const arena_hash_set<std::string_view>& mut_attrs,
     const BytecodeCfg& root_cfg);
 
 } // namespace v16::detail
