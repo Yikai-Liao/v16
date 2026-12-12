@@ -33,7 +33,9 @@ This specification owns V16's six global architectural invariants, crown-path co
 | Suspend, edit a local, then send or throw | Require fresh admission at an actual host entry or report the missing capability. Preserve the original frame and delegation chain. A helper's entry cannot satisfy this case. |
 | Repeated transitions | Match two workloads with equal exit counts and very different intervening work. Compare sparse, alternating, clustered and all-miss inputs, then switch back to stable inputs. Compare stock, direct host action, repeated transfer and a coarser region. Include a long independent tail in each. Report time and coverage separately. |
 
-Disable re-entry while preserving all source effects. Require the same values and a failing native coverage check. Include both a true terminal path and a deliberately omitted eligible entry. The same rule applies to loops below.
+Compare a pre-call miss with a completed boxed return to an eligible successor. Require exactly one call in both executions and zero additional boxed operations before entering the latter successor. Disable re-entry while preserving all source effects. Require unchanged values. Missing an eligible destination must fail coverage. A true terminal path must retain the same empty suffix in both runs. The same rule applies to loops below.
+
+For an offline placement claim, [check the cost certificate](region-selection.md#worked-certificate) separately. Charge a generic prefix followed by an immediate completed-call transfer to the prefix and a zero-step exit. Keep a later long native tail out of both counts. Compare against genuine stock execution, including cases where every generated plan loses.
 
 Run the [stock Python example](continuation_example.py) from the repository root.
 

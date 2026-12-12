@@ -72,6 +72,8 @@ For each selected destination `H`, including ordinary joins and loop headers, re
 
 Check the selection independently of generated entries. Start from the declared region plan, recompute possible boxed arrivals in the source graph, and verify each required entry in the artifact. Deleting an entry or suppressing the first eligible transfer must fail coverage even if another entry is eventually reached. Exclude uncontrollable transitions explicitly and report the resulting lost work. A proof conditional on an empty selection establishes no acceleration.
 
+[A cost certificate](region-selection.md) ranks plans only after their admission obligations have been fixed. It cannot supply a missing control edge or waive either safety theorem. Independently reconstruct weights, feasibility, shared costs and size from the declared cohort and actual artifact before applying a model result to installed code.
+
 ## The leanker boundary
 
 Use [leanker](https://github.com/Yikai-Liao/leanker/tree/b5e4c486448cbc855eec7473fa06d5db9a808805) as the proposed independent checker for proof terms. V16 owns the semantics, the statements and the mapping to artifacts. leanker owns generic term checking and reusable proof construction. Neither the C++ compiler nor an agent proposing a proof gets to choose the statement that counts as success.

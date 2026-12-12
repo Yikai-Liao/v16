@@ -21,6 +21,7 @@ Where a declaration has landed, the source header owns the current layout. This 
 | [observability-and-debugging.md](observability-and-debugging.md) | **D8–D13**: `<substrate/debug.hpp>` (`~90 Core SLOC`), `<substrate/prim/stepper.hpp>`, dual-track Python/`prim` stepping, prologue/epilogue-exact `.eh_frame` + FP unwinding, append-only `sym_arena` + `CPUPROFILE` subpage quarantine, `v16` & `v16.debug` Python/CLI/LLDB interfaces, and tail-amplification attribution |
 | [verification-and-benchmarks.md](verification-and-benchmarks.md) | **D14–D19**: Six global hard invariants, crown-path `composite_strip_deopt_315t` walkthrough, 4-layer race & deopt verification, full **65-case (`#1..#65`) / 165-extended** authoritative benchmark catalog, Foundry dual-ABI TOML configs, and 4-tier CI/CD gates |
 | [semantic-verification.md](semantic-verification.md) | **D20** owns the two top-level theorems, proof boundaries, leanker integration, test admission and release evidence |
+| [region-selection.md](region-selection.md) | **D13** appendix. What can be proved about re-entry cost, including uncertain estimates, switching costs and hard code limits |
 | [jit-design.md](jit-design.md) | Comparative research, rejected alternatives, conditions for reconsideration and the order of experiments. The decision owners above specify the contracts. |
 
 ## 2. Master Architectural Decision Ledger (D1–D20)
