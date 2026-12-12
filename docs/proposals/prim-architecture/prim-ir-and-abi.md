@@ -173,6 +173,48 @@ public:
    - **Tier 2 (Homogeneous `PyList` Strip Gather & Allocator-Safe Spine Pre-Sizing)**: Under a per-strip `val<locked_tok>`, `stream_kernel` pipelines 4 loads from `PyListObject::ob_item`, batch-guards `PyLong_Type` + `lv_tag < (3u << _PyLong_NON_SIZE_BITS)` (1- and 2-limb integers `|x| < 2^60` on 30-bit digit builds, decoded branchlessly by widening 30-bit `uint32_t` digits to 64-bit first: `(ndigits == 0 ? int64_t(0) : int64_t(uint64_t(d0) | (ndigits == 2 ? (uint64_t(d1) << 30) : 0ULL)) * sign)`, UBSan/MSan-safe when `ndigits == 0`; `ndigits >= 3` stops at the exact lane) or `PyFloat_Type`, stopping at the first heterogeneous lane via `FindFirstTrue`. Escaping comprehensions pre-allocate `PyList_New(N)` once and box elements through CPython-authentic `PyLong_FromLongLong` / `PyFloat_FromDouble` (truncating `Py_SET_SIZE(list, i)` on `OOM`) — **never** contiguous multi-object custom slabs, which would corrupt `float_dealloc` (`Objects/floatobject.c:241`) and `long_dealloc` (`Objects/longobject.c:3667`) `_Py_FREELIST_FREE(..., PyObject_Free)`.
 6. **Ownership and effects.** [Track references across edges](#ownership-across-edges) in dense compile-time side tables indexed by node ID (zero `std::unordered_map`). Keep the `16 B` node, three borrow kinds and existing exit ABI. [Check the resulting graph](#checking-the-result) before lowering.
 
+### The source operation survives specialization
+
+Use `#26 call` for an ordinary source call. Its descriptor records the already evaluated callable, receiver convention, arguments, keyword names, source location, consumption and exceptional successor. The boxed graph preserves the versioned host call. `call_direct` is a lowering of that operation when [D3](runtime-and-deopt.md#a-direct-call-can-complete-with-an-unexpected-result) permits it. Losing the target proof cannot erase the call. Reserve `#27` for internal frame-independent leaves.
+
+Likewise, preserve the source operator and object operands on a dynamic lookup, comparison or arithmetic operation. A generic comparison can produce an object. Its truth test is a separate operation with its own failure site. The optimized graph may use a Boolean comparison only where the demanded result permits it. Keep the source descriptor in the existing side tables. Do not reverse-engineer Python semantics from a machine predicate or invent a helper with unspecified effects. If the source action cannot be represented, decline before effects.
+
+### Effects of one operation
+
+Use the existing `ops.def` and the resolved descriptor of each access or call to answer one compile-time query. The substrate describes abstract resources. The lifter and host provide the versioned behavior of Python operations, helpers and local events. Keep these answers out of `prim_node`.
+
+| Question | Consumers |
+|---|---|
+| Which bindings or byte ranges can this operation read, overwrite, relocate or publish? | Value numbering, forwarding, dead stores, borrow validity and strip scheduling |
+| Can it raise, allocate, run Python, expose a frame, suspend protection or invalidate a dependency? | Guard placement, reference handling, call lowering and admission |
+| On **each** outcome, what has been consumed, produced and committed? | Edge transfers, exit liveness and [D5 recovery](runtime-and-deopt.md#4-primresume_boxed-continuation-span_guard-raii-and-exc_range-d5) |
+
+Derive the answers from the actual operands, helper contract and proved facts at the use. For an unknown call assume arbitrary effects and require the host. A field offset, a successful return or a C calling convention establishes none of these permissions. Use the same query across passes. Keep [independent validation](semantic-verification.md#from-a-rule-to-a-particular-compilation) against source behavior.
+
+**Forget a fact at the first possible interference.** Record what a cached fact depends on. Kill it on possible overlap, loss of protection or an intervening observer capable of changing it. An unknown index may overlap every element. A store can invalidate a slot while leaving a captured scalar intact. An exit can observe a store which the next native store appears to overwrite. After a poll retain an invariant scalar, discard an unprotected list address and recheck a mutable binding before reuse. [Watcher registration](runtime-and-deopt.md#when-a-dependency-starts) has a separate lifetime from a code pin.
+
+At a join, first rename facts through the edge arguments. Keep guarantees true on **all** incoming paths and union possible effects. Loop entry facts must also survive the back edge. Conservatively drop a fact if the proof would exceed the compilation budget. A loop with no iterations cannot expose an extra lookup, exception or user callback in its preheader.
+
+### Joining local alternatives
+
+Specialize to the first existing successor that both paths can enter safely. Start with one operation. Emit ordinary `region_branch` tests, one additional straight-line implementation when justified, and `region_jump` with the result. The next operation has one body. A failed test may try the alternative only while all work since the shared source position is discardable. Prior committed effects stay committed. A miss of both arms takes the original exit with the evaluated operands. This local form needs only existing branches. [D5](runtime-and-deopt.md#return-to-the-same-loop) handles a miss that needs boxed execution.
+
+For example, in `if x > t` with an exact binary64 threshold, use the [integer projection](#numeric-lowering) for an exact signed-64-bit integer and an ordered comparison for an exact float. Both arms deliver a boolean. Neither rounds a large integer to compare it. A wider integer or a subclass still reaches the original operation. A user comparison can return a non-boolean object and truth testing it can raise. Keep these events separate on that path.
+
+A join requires the same next source operation and event, compatible stack and local bindings, handler and resource state, and a proved representation and ownership transfer for each live input. Preserve path-specific identities and values through block arguments. Distinct histories may lead to the same code. Each path must already have produced **its own** correct observable prefix. An equal machine result alone cannot license merging two continuations. If these requirements fail, keep the [original continuation](runtime-and-deopt.md#4-primresume_boxed-continuation-span_guard-raii-and-exc_range-d5).
+
+Share identical bodies after their guards, allow at most one extra arm per selected source operation and never clone a suffix or recursively specialize an added arm. Reuse the existing exit for misses when its map agrees. Otherwise charge the distinct map and stub. Evaluate [interacting sites](observability-and-debugging.md#which-exits-can-be-avoided) together.
+
+### Specialize loop inputs independently
+
+Use the same incoming rule at every [selected block](runtime-and-deopt.md#return-to-a-native-block). A loop additionally has recurrence constraints. Compute the demands at a loop header by [backwards substitution](#ownership-across-edges) through its incoming edges. Include the [boxed predecessor](runtime-and-deopt.md#return-to-the-same-loop) before freezing the optimized graph. Seed it with **source** bindings at the header, including the live iterator and locals. A value computed in the old preheader may be unavailable there. For each demanded input choose an existing representation supported by every incoming transfer, possibly after a checked conversion. Merge facts only after those transfers. Drop a fact or keep its input boxed when a proof fails. Iterate to a fixed point within the existing graph budget.
+
+* **Require facts at their first use.** A type test on the next element normally belongs after fetching it. Do not peek at it from the previous iteration or fetch it a second time. A dead numeric projection cannot make the header ineligible. A dead local can still own an object visible through the frame.
+* **Keep independent work native.** In a loop that counts `x > k` and updates `s = s + x`, carrying `s` as an `obj_ref` permits a host addition while the index and comparison remain specialized. An exact integer outside signed 64-bit range can still be compared to a signed 64-bit bound by its overflow direction. [Check the error separately](https://docs.python.org/3.12/c-api/long.html#c.PyLong_AsLongLongAndOverflow) and guard exact type before conversion. A wider bound, an identity use or a subclass changes what is needed.
+* **Keep the representation choice local.** Compare an unboxed recurrence with a boxed one under the same budget. For a mixed loop, carry the actual object when required and specialize its consumers separately using `rep_pair_table`. A result that fits again may be projected only where ownership and identity permit it. Neither a permanently wide value nor an unsupported host operation warrants repeated failed conversion of unrelated inputs. A host addition still pays for its call, allocation, observation and error path. It cannot be declared `call_frame_pure`.
+
+Use one header body for the selected contract. For a dependency that survives every native back edge but can be lost during a boxed interval, place a check or reload on the **incoming cold edge**. Check the initial entry too. For example, a stable immutable threshold can be projected once per entry and reused on the native cycle. If it can be reassigned through an exposed frame, read the current binding on return. If a poll or callback on the native cycle can break the proof, it needs its own revalidation at the affected use. Never replay a lookup, acquire or allocation from the preheader to manufacture an input.
+
 ### Ownership across edges
 
 Python can still own a reference after the last arithmetic use. A list can stay alive after losing the last reference to an element. Track the source binding, the object keeping it valid and the payload used for computation separately. Only the payload follows a numeric simplification.
@@ -190,6 +232,7 @@ Move or cancel reference operations only when every intervening observation, exi
 - An exact, fully initialized [tuple](https://docs.python.org/3.15/c-api/tuple.html#c.PyTuple_GetItem) held by a live argument can anchor an element through an uninterrupted read. Keep the owner live via `borrow_pin`. For a guarded exact float used only for arithmetic, end the borrow after unboxing. If a concurrent observer can see a missing reference, keep it. Restore required source references before transferring control. The element does not inherit immortality or make its own mutable contents stable.
 - For a mutable slot, prove that the **same binding** survives. An aliasing write can drop the [old element](https://github.com/python/cpython/blob/v3.15.2/Objects/listobject.c#L1159-L1177) under the same lock. Preserve a needed object before the write. Invalidate cached slot facts on possible overlap and backing addresses on possible relocation. An owned element keeps neither the address nor the current slot contents valid.
 - CPython can [suspend a critical section](https://docs.python.org/3.15/c-api/synchronization.html#python-critical-section-api) and release its lock. At `critical_exit` or `MAY_SUSPEND_CS` (including calls, polls and nested lock acquisition), end all `locked_scope` borrows and discard raw `ob_item` and `PyDictValues*` pointers. Protect operands needed **during** a reentrant operation too. Acquire any required non-null strong reference under protection with `Py_NewRef`. A failed `_Py_TryXGetRef` alone cannot establish absence. Revalidate affected facts after the boundary.
+- On a free-threaded build, prefer the [host uniqueness check](https://docs.python.org/3.15/c-api/object.html#c.PyUnstable_Object_IsUniquelyReferenced) where supported. Use the particular build's inline predicate only with evidence of equivalence. Ownership bits alone cannot establish continued privacy. End a privacy proof before publication, re-entry or suspension. Fresh, provably private objects can skip the dynamic check. Otherwise take the real critical section.
 - Track `non_null` separately. A checked local load or `box` proves it on success only. Preserve the unbound sentinel through `load_and_clear` and restoration. Require a dominating proof on every incoming path before dereferencing. A nonzero handle alone gives no lifetime guarantee.
 
 ### Resolving exit operands
@@ -207,7 +250,7 @@ For `V` IDs, `R` redirects and `S` operand occurrences, this costs `O(V + R + S)
 
 Use the same transfer rules in the analysis and insertion steps of `materialize_ownership`. Have `verify_graph` check the **emitted** actions against successor requirements, including each back edge, exception and resolved exit map. Reject missing owners, stale borrows, unproved dereferences or a release that crosses an observable boundary. [D20](semantic-verification.md#from-a-rule-to-a-particular-compilation) checks the correspondence to the original program independently. See the [ownership witness](verification-and-benchmarks.md#14-ownership-at-a-join).
 
-**Preserve `exit_ok`.** Track `has_side_effect` monotonically and propagate `has_prior_effect` by OR at merges. After a memory, container, attribute or local-slot write, no guard or checked operation may resume before that write or split a fused pair. Encode all live values in the compact varint `slot_map`. Reject frameless `MAY_RUN_PY` after effects. This includes a `release_ref` or replacement in `DICT_INLINE_VAL`, `T_OBJECT_EX` `SLOT_MEMBER` or `LIST_ELEM` unless the displaced value is null or a proven queue-free, container-free atomic leaf (`None`, `bool`, exact `int`, `float`, `str` or `bytes`). For non-null values on free-threaded builds also require immortality, current-thread ownership or a merged state (`_Py_IsImmortal(v) || v->ob_tid == _Py_ThreadId() || v->ob_tid == 0`) under the [decrement contract](#2-middle-end-invariants-and-ownership-algebra). Establish the proof by SSA provenance or a pre-effect slot guard with no intervening suspension or aliasing write.
+**Preserve `exit_ok`.** Track `has_side_effect` monotonically and propagate `has_prior_effect` by OR at merges. The bit can forbid restart. Its absence cannot prove that the [prefix can be discarded](runtime-and-deopt.md#one-activation-per-invocation). After a memory, container, attribute or local-slot write, no guard or checked operation may resume before that write or split a fused pair. Encode all live values in the compact varint `slot_map`. Reject frameless `MAY_RUN_PY` after effects. This includes a `release_ref` or replacement in `DICT_INLINE_VAL`, `T_OBJECT_EX` `SLOT_MEMBER` or `LIST_ELEM` unless the displaced value is null or a proven queue-free, container-free atomic leaf (`None`, `bool`, exact `int`, `float`, `str` or `bytes`). For non-null values on free-threaded builds also require immortality, current-thread ownership or a merged state (`_Py_IsImmortal(v) || v->ob_tid == _Py_ThreadId() || v->ob_tid == 0`) under the [decrement contract](#2-middle-end-invariants-and-ownership-algebra). Establish the proof by SSA provenance or a pre-effect slot guard with no intervening suspension or aliasing write.
 
 ### Numeric lowering
 
@@ -231,11 +274,15 @@ For unsupported cases use the original host action at its source position under 
 
 For a strip starting at global index `base`, let `lane` be the first failing lane. The prefix transaction may commit the preceding `lane` iterations and their accumulator state, then resume at `bb_scalar_hdr(base + lane)`, **only if the failing iteration has committed no effects and has no pending error**. A source store before a failed division guard can be deferred to this scalar retry only if it has not been published and all dependencies on it were preserved. Once published, the exit needs the precise post-store `(resume_prim_pc, resume_ev_idx, slot_map)`. A header restart would repeat the store.
 
+**Resume vector work after a miss.** For a fixed, legal contiguous stream, partition the original range into groups of `W` active lanes and a tail. Commit the proved prefix of a failing group. Finish the faulting action in source order, then use the native scalar body for the group's remaining eligible elements. Re-enter the vector body at the next original group boundary after [D5 validation](runtime-and-deopt.md#return-to-the-same-loop). Reload all uncommitted inputs. Never reuse speculative lanes after a callback. Derive the boundary from the committed index and original stream origin. Preserve the scalar tail and poll schedule.
+
+For `N` elements and `F` declined lanes, if the schedule, width, legal access and continuation stay valid, each full group is tested at most once. At most `(W - 1) * F + N % W` otherwise eligible elements need scalar handling. Each affected full group charges at most `W - 1` such elements to its first miss. Count vector attempts, committed vector lanes, scalar work and host actions separately. Use the existing Highway kernel and scalar body. A changed export, alias relation or iteration order requires fresh admission.
+
 If that proof fails, choose scalar code before the strip. If scalar code also lacks a valid continuation, reject native entry. Apply the same rule to lists and buffers.
 
 ## 3. Six-Category 32 Untyped Orthogonal Primitives (`cpp/include/substrate/prim/ops.def`)
 
-The 32 primitives serve simultaneously as the **Unified64 lowering IR** and the **single-pass `prim::resume_boxed` execution semantics**:
+The 32 primitives serve simultaneously as the **Unified64 lowering IR** and the **`prim::resume_boxed` execution semantics**:
 
 | # | `prim_op` | C++20 Typed Builder Signature | Middle-End Rewrite & `resume_boxed` Contract | Native Lowering Contract |
 | :- | :--- | :--- | :--- | :--- |
@@ -243,229 +290,53 @@ The 32 primitives serve simultaneously as the **Unified64 lowering IR** and the 
 | 2 | `unary` | `unary<T>(kind, val<T>, policy) -> val<T>` | `neg, bit_not, abs, sqrt`; signed `neg` catches `INT64_MIN` -> `cutpoint_id` | Single instruction (+ `b.vs` / `jo`) |
 | 3 | `binary` | `binary<T>(kind, val<T>, val<T>, policy) -> val<T>` | `add, sub, mul, div_ieee, bit_and, bit_or, bit_xor, shl, shr` under [numeric lowering](#numeric-lowering). Use `wrap` only with the required range proof | Integer ALU / `adds+b.vs`; float `fadd/fsub/fmul/fdiv` |
 | 4 | `divmod_floor` | `divmod_floor<T>(kind, val<T>, val<T>, cutpoint_id) -> val<T>` | Python floor `//` and divisor-signed `%`; **integer `rhs == 0` and float `rhs == ±0.0` (`Objects/floatobject.c:587-679`) branch to `cutpoint_id` to raise `ZeroDivisionError`, while integer `INT64_MIN // -1` branches to `cutpoint_id` for arbitrary-precision `PyLong` overflow continuation (`2**63`, remainder `0`)**; nonzero float uses `_float_div_mod` (`1.0 // 0.1 == 9.0`, `-0.0` sign preserved) | Branchless sign-adjusted integer div; `fcmp/ucomisd ±0.0 -> cutpoint_id` + `noexcept` `_float_div_mod` leaf |
-| 5 | `compare` | `compare<T>(pred, val<T>, val<T>) -> val<bool>` | First-class `val<bool>` for signed, unsigned and IEEE-754 predicates after [mixed operand legalization](#numeric-lowering) | Fuses with `guard_pred` / `region_branch` into `cmp/fcmp + b.cc` |
+| 5 | `compare` | `compare<R>(pred, lhs, rhs) -> val<R>` | Keep [object results](#the-source-operation-survives-specialization) until proved Boolean. Use `val<bool>` for signed, unsigned and IEEE-754 predicates after [mixed operand legalization](#numeric-lowering) | Fuse proved predicates with a branch. Keep dynamic comparisons in D5 |
 | 6 | `select` | `select<T>(val<bool>, val<T>, val<T>) -> val<T>` | Pure ternary select; constant condition or identical arms fold | `csel / fcsel` (`cmovcc / blendv`) |
 | 7 | `cast` | `cast<To, From>(kind, val<From>, cutpoint_id) -> val<To>` | Four disjoint subops: ① `widen_exact` (**strictly lossless injections only**: `bool/i8..i32 -> i64/f64`, `u8..u32 -> i64/u64/f64`, `i8..u64 -> exact_acc`, `f32 -> f64`); ② `int_to_float_ieee` (`i64/u64 -> f64/f32` per `Objects/longobject.c:3567`); ③ `narrow_checked` (bounds, `i64<->u64` sign/MSB, `exact_acc` 512-bit carry, or `3.16` `f64->f32 > FLT_MAX` -> `cutpoint_id`); ④ `bitcast` | Zero/sign extend, `scvtf/ucvtf`, range and carry guards |
 | 8 | `unbox` | `unbox<T>(val<obj_ref>, cutpoint_id) -> val<T>` | Pure scalar read; binds `rep_pair_table`; type mismatch or multi-word `PyLong` > `int64` -> `cutpoint_id` | Position-independent ALU decode from `int_layout_desc` / `field_desc` (zero object-code scraping) |
 | 9 | `box` | `box<T>(val<T>) -> val<obj_ref>` | Lazy boxing sunk to true escape edges or cutpoints; reuses the original definition's dominated `rep_pair_table` handle | Calls `box_fn` (`OOM` returns `0` -> exception unwind) |
-| 10 | `depend_watch` | `depend_watch(watch_tok) -> void` | Zero-instruction compile-time assumption bound to `dep_epoch` | **0 hot instructions** |
-| 11 | `guard_pred` | `guard_pred(val<bool>, cutpoint_id) -> void` | Idempotent predicate guard (type, flags, `PyDictValues::valid`, `ult` bounds); GVN + LICM | `cmp/tst/cbz + b.cc cold_stub` |
-| 12 | `guard_epoch` | `guard_epoch(base, desc_id, exp, cutpoint_id) -> void` | Monotone version guard (`tp_version_tag`, `dk_version`); LICM-hoisted to `preheader` | Sized load (`acquire` if needed) `+ cmp + b.ne` |
+| 10 | `depend_watch` | `depend_watch(watch_tok) -> void` | Compile-time dependency [from enrollment through use](runtime-and-deopt.md#when-a-dependency-starts). Separate guards cover uncovered intervals | **0 hot instructions** |
+| 11 | `guard_pred` | `guard_pred(val<bool>, cutpoint_id) -> void` | Predicate guard (type, flags, validity, bounds). Reuse only if the fact and failure position remain valid | `cmp/tst/cbz + b.cc cold_stub` |
+| 12 | `guard_epoch` | `guard_epoch(base, desc_id, exp, cutpoint_id) -> void` | Validate the specific fact covered by a live version. A [keys version](runtime-and-deopt.md#cache-only-what-is-stable) cannot guard a value. Hoist only across proved stability | Sized load (`acquire` if needed) `+ cmp + b.ne` |
 | 13 | `load_field` | `load_field<T>(base, desc_id, mem_opts) -> val<T>` | Alias-isolated (`OBJ_TYPE, SLOT_MEMBER, DICT_INLINE_VAL`); `3.13t+` `VOLATILE` requires `val<locked_tok>` (`Py_NewRef`) or `_Py_TryIncrefCompare` with locked `Py_NewRef` fallback | Inline offset load (`ldar` on ARM64 `ACQUIRE`) or `pmost` helper |
-| 14 | `store_field` | `store_field<T>(base, desc_id, val<T>, mem_opts)` | Store-to-load forwarding & DSE within `alias_domain`; `VOLATILE` requires `val<locked_tok>` | Sized store (`stlr` on ARM64 `RELEASE`) |
+| 14 | `store_field` | `store_field<T>(base, desc_id, val<T>, mem_opts)` | Forward or remove only under the [effect proof](#effects-of-one-operation), including observers and displaced owners. `VOLATILE` requires `val<locked_tok>` | Sized store (`stlr` on ARM64 `RELEASE`) |
 | 15 | `load_indexed` | `load_indexed<T>(base, idx, desc_id, mem_opts) -> val<T>` | Isolates `TUPLE_ELEM, LIST_ELEM, RAW_BUFFER`; `3.13t+` `LIST_ELEM` requires `val<locked_tok>` and [protects surviving elements](#ownership-across-edges) before invalidation | Scaled indexed load |
-| 16 | `store_indexed` | `store_indexed<T>(base, idx, desc_id, val<T>, mem_opts)` | Indexed store without clobbering `OBJ_TYPE` or `LIST_HDR` | Scaled indexed store |
-| 17 | `alloc_virt` | `alloc_virt(shape_id, slots) -> val<obj_ref>` | Allocates non-escaping aggregate with unique `virt_obj_id`; SROA promotes fields to registers | **0 instructions, 0 heap allocations** when unescaped |
+| 16 | `store_indexed` | `store_indexed<T>(base, idx, desc_id, val<T>, mem_opts)` | Preserve unrelated facts only when slot replacement, release and callbacks cannot affect them | Scaled indexed store |
+| 17 | `alloc_virt` | `alloc_virt(shape_id, slots) -> val<obj_ref>` | Allocates non-escaping aggregate with unique `virt_obj_id`; SROA promotes fields to registers | Elide only with proof of unobservable allocation, failure and lifetime |
 | 18 | `commit_virt` | `commit_virt(vref, ctor_id, fields) -> val<obj_ref>` | Materializes host object at escape edge and rebinds downstream cutpoint references to `virt_obj_id` (**preserves `a is b`**) | Host constructor + inline slot writes |
 | 19 | `retain_ref` | `retain_ref(val<obj_ref>) -> val<obj_ref>` | Refcount `+1` for an owning destination. Elide only under the [edge and observation rules](#ownership-across-edges) | GIL non-debug: 3-instruction inline offset sequence; `3.13t+` / `Py_DEBUG`: `incref_pmost` |
 | 20 | `release_ref` | `release_ref(val<obj_ref>) -> void` | Refcount `-1` on proven queue-free atomic-leaf `obj_ref` (or pre-`has_side_effect` guarded value); `decref_pmost` completes alive non-BRC decrements (`0u`, `V16_SYNC_NONE`) and returns `1u` untouched on `rc == 1` or unmerged cross-thread states, branching to `V16_SYNC_FULL_CURSOR` `decref_cabi` | GIL non-debug: inline `rc > 1` dec + cold `cabi` `decref_cabi`; `3.13t+` / `Py_DEBUG`: `decref_pmost` + `cbnz w0` / `jnz` cold `decref_cabi` |
 | 21 | `borrow_pin` | `borrow_pin(v, owner) -> val<obj_ref>` | Keeps the [anchor](#ownership-across-edges) live through uninterrupted use. Invalidate the borrow on loss of its binding or protection | **0 machine instructions** |
-| 22 | `critical_enter` | `critical_enter(a, opt_b, slot) -> val<locked_tok>` | Single/dual `PyCriticalSection` (sets `host_res_base->cs_active[slot] = 1`; killed at `MAY_SUSPEND_CS`) or `3.15t+` dynamic uniquely-referenced witness `ob_tid == _Py_ThreadId() && ob_ref_local == 1 && ob_ref_shared == 0` (sets `cs_active[slot] = 0`; `ob_ref_local == 1` elided only for non-escaping fresh allocations) | 3-field header check (`cs_active = 0`) vs `enter1/2` (`cs_active = 1`); **0 instructions** on GIL |
+| 22 | `critical_enter` | `critical_enter(a, opt_b, slot) -> val<locked_tok>` | Single/dual `PyCriticalSection` or [proved exclusive access](#ownership-across-edges). Both end at `MAY_SUSPEND_CS` | Set `cs_active[slot]` when actually acquired. Elide only while protected by privacy or the GIL |
 | 23 | `critical_exit` | `critical_exit(val<locked_tok>) -> void` | Closes `val<locked_tok>`; Verifier enforces 1-to-1 pairing | `exit1/2` on `3.13t+`; **0 instructions** on GIL |
 | 24 | `region_branch` | `region_branch(val<bool>, t_bb, f_bb, t_args, f_args)` | Block-argument conditional branch (replaces fragile Phi nodes) | Conditional branch + parallel edge moves |
 | 25 | `region_jump` | `region_jump(target_bb, args)` | Unconditional jump and loop backedge join | Direct branch or fallthrough |
-| 26 | `call_direct` | `call_direct<T>(target, args) -> val<T>` | 4-slot `sig_table` unboxed direct call + `2<=k<=4` `tuple_ret_abi`; pins acyclic `callee_unit->pin_count` and registers reverse `callee_meta->direct_callers[]` invalidation cascade (+ callee prologue `detached` check); recursive SCCs use `try_pin_unit` | Direct `bl / call` (or atomic slot `blr` for recursion) |
+| 26 | `call` | `call<T>(desc, args) -> val<T>` | Preserve the [source call](#the-source-operation-survives-specialization). For `call_direct` bind the [D3 entry and results](runtime-and-deopt.md#a-direct-call-can-complete-with-an-unexpected-result). Only `OK` defines the specialized result. Use distinct cold edges for a miss, error or completed boxed result | Guarded direct call, replaceable slot or D5 at the pending operation |
 | 27 | `call_frame_pure` | `call_frame_pure<T>(fn, eff, args, cutpoint_id) -> val<T>` | **Restricted to `noexcept` frame-independent internal / `libm` / Tessera C leaves**; `c_profilefunc` or `C_CALL` routes whole call to `interp_vectorcall` | Standard C ABI call |
-| 28 | `safepoint_poll` | `safepoint_poll(cutpoint_id) -> void` | Polls `eval_breaker != clean_eval_breaker` (`3.12` quantum/signal check) AND local `code->_co_monitoring`; clears `locked_scope` borrows; after `_Py_HandlePending`, re-checks observation AND `!unit->detached && unit->expected_dep_epoch == meta->dep_epoch` | 2–4 instructions on backedge |
-| 29 | `deopt_continue` | `deopt_continue(cutpoint_id, fault) -> !` | Jumps via same-subpage micro-stub to slab-head spill trampoline -> seeds `cursor->{active_cs_mask, active_span_mask, host_res_base}` from `cutpoint_desc`, unlocks `active_cs_mask` LIFO, hands `active_span_mask` to `span_guard`, materializes `virt_obj_id` singletons, runs `prim::resume_boxed` | Same-subpage cold micro-stub (`x16` on ARM64 / `r10` on x86-64) |
+| 28 | `safepoint_poll` | `safepoint_poll(cutpoint_id) -> void` | Take the cold edge on `eval_breaker != clean_eval_breaker` (`3.12` quantum/signal check) **or** armed local monitoring; clears `locked_scope` borrows; after `_Py_HandlePending`, re-checks observation AND `!unit->detached && unit->expected_dep_epoch == meta->dep_epoch` | 2–4 instructions on backedge |
+| 29 | `deopt_continue` | `deopt_continue(cutpoint_id, fault) -> !` | Ends this path at its exact [D5 state](runtime-and-deopt.md#transfer-and-ownership). Only a separate, predeclared [block edge](runtime-and-deopt.md#return-to-a-native-block) can resume native execution | [Cold stub and shared spill](runtime-and-deopt.md#3-2-mib-code_slab-layout-8-b11-b-exit-stubs-and-tbz-relaxation-d4) |
 | 30 | `span_acquire` | `span_acquire(owner, spec, cutpoint_id) -> val<span_view>` | Acquires 1D PEP 3118 buffer into `streams[k]` (`k < 4`), verifies `format`/`itemsize == elem_size`, output `!READONLY`, and equal `elem_count`, and classifies pairwise address overlap across every `(write_stream, other_stream)` pair via signed `[min_addr, max_addr + elem_size)` disjointness or exact same-base unit-stride equal-width in-place aliasing | `PyObject_GetBuffer` + `ndim`/format/writability, signed-interval disjointness, and same-width in-place check |
 | 31 | `span_release` | `span_release(val<span_view>) -> void` | Releases `Py_buffer` and clears `active_span_mask` bit (deopt transfers remaining bits to `span_guard`) | `PyBuffer_Release(&buf_slot)` |
 | 32 | `stream_kernel` | `stream_kernel<T>(dag_id, ins, out) -> val<T>` | **Unified 3-Way Entry Routing & Strip-Prefix Relay**: when [strip legality](#strip-legality-and-recovery) and pairwise write-alias safety hold, every `write_stream` is element-aligned positive unit stride, and every read stream has `stride >= 0` (`stride == 0` hoisted as splat), all-unit-stride aligned streams run contiguous SIMD (`FULL_SIMD` / `INPLACE_SIMD`) while **element-aligned integral-multiple** positive non-unit read strides (`stride > elem_size && (stride % elem_size) == 0 && (uintptr_t(ro_base) % elem_size) == 0` with `(elem_count - 1) * (stride / elem_size)` in signed `GatherIndex` range, e.g. `16 B` `mv[::2]` on `8 B` `f64`) run **`STRIDED_GATHER`** (`hn::GatherIndex`); all other valid PEP 3118 views (non-integral byte strides such as `9 B` on `8 B` elements, unaligned bases, shifted/mixed-width overlaps, `stride < 0` such as `mv[::-1]`, non-unit write strides, or gather-index overflow) branch at entry to **byte-accurate `std::memcpy`-loaded unboxed native `bb_scalar_hdr(idx = 0)`** (`HAZARD_SCALAR`); use `FindFirstTrue + StoreN(lane)` only for legal prefix transactions (`512-bit exact_acc`; zero non-associative float `+=` reassociation) | Highway `1.4.0` contiguous / `GatherIndex` strip kernel or byte-accurate unboxed `bb_scalar_hdr(0)`; `ALLOW_THREADS` across `>= 65536` buffer strips |
 
 ## 4. Dual-Language Standard-Layout Binary ABI (`cpp/include/substrate/abi.hpp`)
 
-```c
-// SPDX-License-Identifier: MIT
-#ifndef V16_SUBSTRATE_ABI_H
-#define V16_SUBSTRATE_ABI_H
+[`abi.hpp`](../../../cpp/include/substrate/abi.hpp) owns the C layout, tags, function types and C++ aliases. Use it directly for the implemented contract. **Proposed change against internal ABI 1901** for [completed calls](runtime-and-deopt.md#a-direct-call-can-complete-with-an-unexpected-result) and [diagnostic widths](observability-and-debugging.md#1-zero-leak-diagnostics-abi-cppincludesubstratedebughpp-d8-d12-d13) follows. CPython's ABI and the call protocol used by extensions stay unchanged.
 
-#include <stddef.h>
-#include <stdint.h>
-
-#ifdef __cplusplus
-#  define V16_ALIGNAS(N)          alignas(N)
-#  define V16_ALIGNOF(T)          alignof(T)
-#  define V16_STATIC_ASSERT(C, M) static_assert(C, M)
-extern "C" {
-#else
-#  define V16_ALIGNAS(N)          _Alignas(N)
-#  define V16_ALIGNOF(T)          _Alignof(T)
-#  define V16_STATIC_ASSERT(C, M) _Static_assert(C, M)
-#endif
-
-#if defined(__clang__) && (defined(__aarch64__) || defined(__x86_64__))
-#  define V16_PRESERVE_MOST __attribute__((preserve_most))
-#else
-#  define V16_PRESERVE_MOST
-#endif
-
-#define V16_ABI_VERSION UINT32_C(1901) // exc_range now stores byte offsets, depth and lasti
-#define V16_REP_COUNT   16U
-#define V16_MAX_STREAMS 4U
-#define V16_HOT_SLOTS   16U
-#define V16_MAX_LOCALS  1024U
-
-enum {
-    V16_FAULT_NONE       = 0u,
-    V16_FAULT_CALLEE_EXC = 1u // Specialized call_direct returned V16_STATUS_EXC: dispatch active PyErr without re-invoking callee
-};
-typedef union v16_val_slot {
-    int64_t  i64;
-    uint64_t u64;
-    double   f64;
-    uint64_t obj_ref;
-    uint64_t exact_limbs[8];
-} v16_val_slot;
-V16_STATIC_ASSERT(sizeof(v16_val_slot) == 64, "v16_val_slot must be 64 bytes");
-
-enum {
-    V16_STREAM_CONTIGUOUS             = 1u << 0, // stride == (ptrdiff_t)elem_size (> 0)
-    V16_STREAM_READONLY               = 1u << 1,
-    V16_STREAM_EXACT_INPLACE_ALIAS    = 1u << 2, // rw_base == ro_base && out_elem_size == in_elem_size && out_stride == elem_size && in_stride == elem_size
-    V16_STREAM_STRIDED_GATHER_SAFE    = 1u << 3, // Pairwise alias-safe, write unit-stride, read stride > elem_size && (stride % elem_size) == 0 && aligned ro_base within GatherIndex range
-    V16_STREAM_SHIFTED_HAZARD_OVERLAP = 1u << 4  // Non-integral byte stride, misaligned base, shifted/mixed-width overlap, stride < 0, non-unit write stride, or gather overflow -> bb_scalar_hdr(0)
-};
-
-typedef struct v16_stream_view {
-    const uint8_t *ro_base;
-    uint8_t       *rw_base;
-    ptrdiff_t      stride;
-    size_t         elem_count;
-    uint8_t        elem_kind;
-    uint8_t        elem_size;
-    uint8_t        stream_flags;
-    uint8_t        reserved_u8;
-    uint32_t       reserved_u32;
-} v16_stream_view;
-V16_STATIC_ASSERT(sizeof(v16_stream_view) == 40, "v16_stream_view must remain 40 bytes");
-
-typedef struct v16_step_cursor {
-    V16_ALIGNAS(64) uint32_t prim_pc;
-    uint16_t         exit_kind;
-    uint16_t         fault_kind;
-    size_t           committed_idx;        // Global index of first incomplete iteration
-    size_t           total_count;
-    size_t           strip_quantum;
-    uint64_t         wide_slot_mask;
-    uint32_t         assigned_mask_lo;
-    uint32_t         ext_locals_count;
-    uint8_t          cursor_flags;
-    uint8_t          stream_count;
-    uint16_t         active_cutpoint_id;
-    uint16_t         active_cs_mask;         // Seeded from cutpoint_desc.active_cs_mask; cleared LIFO on unlock
-    uint16_t         active_span_mask;       // Seeded from cutpoint_desc.active_span_mask; cleared per span_release / ~span_guard
-    double           fault_f64;
-    v16_val_slot    *ext_locals;
-    uint8_t         *ext_assigned;
-    v16_stream_view  streams[V16_MAX_STREAMS];
-    v16_val_slot     slots[V16_HOT_SLOTS];
-    void            *host_res_base;          // Points to activation's frame block holding live PyCriticalSection & Py_buffer[V16_MAX_STREAMS]
-    uint64_t         virt_materialized_mask; // 1-bit-per-virt_obj_id singleton materialization tracker
-} v16_step_cursor;
-V16_STATIC_ASSERT(V16_ALIGNOF(v16_step_cursor) == 64, "v16_step_cursor must have 64B alignment");
-V16_STATIC_ASSERT(offsetof(v16_step_cursor, ext_locals) == 64, "ext_locals must stay at offset 64");
-V16_STATIC_ASSERT(offsetof(v16_step_cursor, slots) == 240, "slots must stay at offset 240");
-V16_STATIC_ASSERT(sizeof(v16_step_cursor) == 1280, "v16_step_cursor must have deterministic 1280B size");
-
-typedef struct v16_virt_obj_plan {
-    uint16_t virt_obj_id;
-    uint16_t ctor_desc_id;
-    uint16_t field_start;
-    uint16_t field_count;
-} v16_virt_obj_plan;
-
-typedef struct v16_cutpoint_desc {
-    uint32_t cutpoint_id;
-    uint32_t resume_prim_pc;
-    uint32_t resume_ev_idx;   // First uncommitted local_event index in resume_graph::local_events[]
-    uint32_t bc_offset;       // Original byte offset of the source operation at this exit
-    uint32_t active_cs_mask;
-    uint32_t active_span_mask;
-    uint32_t slot_map_offset; // Offset into compiled_unit's compact ZJIT-style varint slot_map byte stream
-    uint16_t virt_obj_count;
-    uint16_t slot_count;
-    const v16_virt_obj_plan *virt_plans;
-} v16_cutpoint_desc;
-V16_STATIC_ASSERT(sizeof(v16_cutpoint_desc) == 40, "v16_cutpoint_desc must remain 40 bytes");
-
-// Original code object's byte offsets, independent of graph rewrites.
-typedef struct v16_exc_range {
-    uint32_t start_bc_offset;  // inclusive
-    uint32_t end_bc_offset;    // exclusive
-    uint32_t handler_bb_id;
-    uint16_t stack_depth;      // retained evaluation stack prefix
-    uint8_t  push_lasti;       // 0 or 1
-    uint8_t  reserved;         // zero
-} v16_exc_range;
-V16_STATIC_ASSERT(sizeof(v16_exc_range) == 16, "v16_exc_range must remain 16 bytes");
-
-typedef struct v16_sig_key {
-    uint8_t  arity; // co_argcount > 255 rejected at admission (V16_REJECT_LOCALS_OR_BC_TOO_BIG)
-    uint8_t  call_flags;
-    uint16_t overflow_hash; // Candidate filter only, verify the full tail before selecting an ABI
-    uint32_t first8_reps;
-} v16_sig_key;
-V16_STATIC_ASSERT(sizeof(v16_sig_key) == 8, "v16_sig_key must remain 8 bytes");
-
-typedef enum v16_binding_kind {
-    V16_BIND_DISABLED      = 0,
-    V16_BIND_INLINE_OFFSET = 1,
-    V16_BIND_HELPER_FN     = 2
-} v16_binding_kind;
-
-typedef struct v16_field_desc {
-    int32_t  byte_offset;
-    uint8_t  byte_width;
-    uint8_t  alias_domain;
-    uint8_t  mutability;
-    uint8_t  mem_order;
-} v16_field_desc;
-
-typedef struct v16_int_layout_desc {
-    int16_t  lv_tag_offset;
-    int16_t  ob_digit0_offset;
-    uint8_t  non_size_bits; // _PyLong_NON_SIZE_BITS == 3 across CPython 3.12 ~ 3.16+ (verified at init)
-    uint8_t  sign_mask;
-    uint8_t  digit_shift;
-    uint8_t  enabled;
-} v16_int_layout_desc;
-
-typedef void     (*v16_pmost_unary_fn)(uint64_t obj_ref) V16_PRESERVE_MOST;
-typedef uint32_t (*v16_pmost_decref_fn)(uint64_t obj_ref) V16_PRESERVE_MOST;
-typedef void     (*v16_cabi_unary_fn)(uint64_t obj_ref);
-
-typedef struct v16_rc_contract {
-    uint8_t             is_free_threaded;
-    uint8_t             inline_binding;
-    int16_t             refcnt_offset;
-    uint8_t             refcnt_width;
-    uint8_t             pad_u8[3];
-    uint32_t            immortal_bit_check;
-    v16_pmost_unary_fn  incref_pmost;
-    v16_pmost_decref_fn decref_pmost; // Queue-free alive decrement -> 0u; leaves rc==1 or unmerged foreign-thread objects untouched -> 1u
-    v16_cabi_unary_fn   incref_cabi;
-    v16_cabi_unary_fn   decref_cabi;  // Standard C-ABI Py_DECREF stub reached at V16_SYNC_FULL_CURSOR when decref_pmost returns 1u
-} v16_rc_contract;
-
-#ifdef __cplusplus
-} // extern "C"
-
-namespace v16::prim {
-using val_slot        = ::v16_val_slot;
-using stream_view     = ::v16_stream_view;
-using step_cursor     = ::v16_step_cursor;
-using virt_obj_plan   = ::v16_virt_obj_plan;
-using cutpoint_desc   = ::v16_cutpoint_desc;
-using exc_range       = ::v16_exc_range;
-using sig_key         = ::v16_sig_key;
-using binding_kind    = ::v16_binding_kind;
-using field_desc      = ::v16_field_desc;
-using int_layout_desc = ::v16_int_layout_desc;
-using pmost_unary_fn  = ::v16_pmost_unary_fn;
-using pmost_decref_fn = ::v16_pmost_decref_fn;
-using cabi_unary_fn   = ::v16_cabi_unary_fn;
-using rc_contract     = ::v16_rc_contract;
-} // namespace v16::prim
-#endif
-#endif // V16_SUBSTRATE_ABI_H
+```diff
+--- a/cpp/include/substrate/abi.hpp
++++ b/cpp/include/substrate/abi.hpp
+@@ -25 +25 @@
+-#define V16_ABI_VERSION UINT32_C(1901)
++#define V16_ABI_VERSION UINT32_C(1902)
+@@ -35 +35,2 @@
+-    V16_STATUS_SUSPENDED = 3u
++    V16_STATUS_SUSPENDED = 3u,
++    V16_STATUS_BOXED     = 4u
 ```
+
+Apply both header changes together, rebuild callers and callees, and update the [C11 layout check](../../../cpp/tests/test_abi_c11.c) and its C++ counterpart. Reject incompatible generated entries and metadata before use. Keep the existing exit, cursor, fault and synchronization codes. `V16_STATUS_SUSPENDED` remains reserved on synchronous calls. Retire these deltas when the declarations land.
+
+* The [host manifest](../../../cpp/src/v16/runtime/manifest.hpp) resolves integer layout, reference handling and exception ranges. Require the actual build's validated layout before emitting a raw access. Route a nonzero `decref_pmost` result through the synchronized path with the original reference still intact.
+* `sig_key` filters candidates. [D3](runtime-and-deopt.md#22-sharded-fn_meta-immutable-dep_snapshot-4-slot-sig_table-and-tuple_ret_abi) checks the complete convention. [D4](runtime-and-deopt.md#3-2-mib-code_slab-layout-8-b11-b-exit-stubs-and-tbz-relaxation-d4) checks all narrowing, spill and mask constraints.
+* `cutpoint_desc` identifies the original byte offset, first uncommitted event and map. [D5](runtime-and-deopt.md#4-primresume_boxed-continuation-span_guard-raii-and-exc_range-d5) defines the half-open exception ranges, ownership of live resources and one materialization per virtual identity. [D7](#strip-legality-and-recovery) defines the committed prefix independently of SIMD width.
