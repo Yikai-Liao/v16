@@ -12,6 +12,7 @@ Every fact has one owner. Other pages link to the owner instead of restating num
 | Review the active compiler proposal and exit semantics | [Unified `v16::prim` architecture](proposals/prim-architecture/README.md) and [continuation example](proposals/prim-architecture/verification-and-benchmarks.md#13-continuation-acceptance) |
 | Look up the superseded v2 plan and SWAR ABI bridge | [Architecture v2](design/architecture-v2.md) |
 | Run paired commits or peer benchmarks | [Benchmarking protocol](development/benchmarking.md) |
+| Review coroutine compatibility and ASGI recovery | [Async continuations](proposals/prim-architecture/async-continuations.md) and [executable example](proposals/prim-architecture/async-continuations.md#executable-example) |
 | Contribute or open a PR | [Contributing](../CONTRIBUTING.md) and [review rubric](../.agentic-review.md) |
 | Release or version V16 | [Versions and releases](../RELEASING.md) |
 | Track unfinished work | [Roadmap](../ROADMAP.md) |

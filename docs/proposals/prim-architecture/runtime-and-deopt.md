@@ -167,6 +167,10 @@ Keep these CPython transitions in the host. At lift time split cold blocks at ea
 
 Backedges check `(eval_breaker != clean_eval_breaker) || local_monitoring_armed`. Entering `cold_safepoint` checks observation *before* pending work, drains `_Py_HandlePending(ts)` (or invokes a 1-instruction `g_quiesce_probe_fn` + reads `probe_code->_co_instrumentation_version` in non-island `-UPy_BUILD_CORE` builds), and immediately re-verifies **both** observation **and** `!unit->detached && unit->expected_dep_epoch == meta->dep_epoch` before resuming native execution.
 
+### Coroutine suspension
+
+See [the async application of D5](async-continuations.md) for entry from a running coroutine, transfer to its existing host frame and admission after an await. D2 still rejects coroutine factories.
+
 ## 5. Seven-Runtime Compatibility Matrix (`3.12 ~ 3.16t`) and `cpython_core_island.cpp` (D6)
 
 | Mechanism | `CPython 3.12` (GIL) | `CPython 3.13 / 3.13t` | `CPython 3.14 ~ 3.16` (GIL & `3.14t ~ 3.16t`) | `-DV16_PURE_PUBLIC_FALLBACK=1` |
