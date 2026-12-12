@@ -1,4 +1,10 @@
 // SPDX-License-Identifier: MIT
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize("fp-contract=off")
+#endif
+
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/tuple.h>
@@ -14,6 +20,10 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+#include <limits>
+#include <queue>
+#include <string>
+#include <nanobind/stl/string.h>
 
 namespace nb = nanobind;
 
@@ -674,9 +684,319 @@ std::int64_t c_boundary_mix_window(
     return static_cast<std::int64_t>(u);
 }
 
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize ("fp-contract=off")
+#endif
+
+std::int64_t int64_multiword_mix(std::int64_t seed, std::int64_t n) {
+    std::int64_t acc = 0;
+    for (std::int64_t i = 0; i < n; ++i) {
+        const auto x = (std::int64_t{1} << 32) + seed + i;
+        acc += ((x * 3) ^ (x >> 1)) & ((std::int64_t{1} << 50) - 1);
+    }
+    return acc;
+}
+
+nb::tuple floor_divmod_int_and_f64(std::int64_t seed, std::int64_t n) {
+    std::int64_t acc = 0;
+    for (std::int64_t i = 0; i < n; ++i) {
+        const auto x = i - seed;
+        for (const std::int64_t d : {7, -8}) {
+            auto q = x / d;
+            auto r = x % d;
+            if (r != 0 && (r < 0) != (d < 0)) { --q; r += d; }
+            acc += q + r;
+        }
+    }
+    return nb::make_tuple(acc, 9.0, -0.0);
+}
+
+nb::tuple f64_ieee_signed_zero_nan(std::int64_t seed, std::int64_t n) {
+    double total = static_cast<double>(seed);
+    const double tiny = std::numeric_limits<double>::denorm_min();
+    for (std::int64_t i = 0; i < n; ++i) total += -0.0;
+    return nb::make_tuple(total, -1.0, true, tiny);
+}
+
+double libm_frame_pure(std::int64_t seed, std::int64_t n) {
+    double acc = 0;
+    for (std::int64_t i = 0; i < n; ++i) {
+        const double x = static_cast<double>(seed % 4093 + i + 1) * 0.0001;
+        acc += std::sqrt(x) + std::sin(x) + std::cos(x) + std::exp(-x) + std::hypot(x, 0.5);
+    }
+    return acc;
+}
+
+nb::tuple slotted_dataclass(std::int64_t seed) {
+    double x = static_cast<double>(seed) * 0.125, y = 0.5;
+    for (int i = 0; i < 256; ++i) { x += y; y = i * 0.125; }
+    return nb::make_tuple(x, y);
+}
+
+double virtual_obj_zero_escape(std::int64_t seed) {
+    double acc = 0;
+    for (int i = 0; i < 256; ++i) {
+        const double x = static_cast<double>(seed + i) * 0.125, y = i * 0.25;
+        acc += x * x + y * y;
+    }
+    return acc;
+}
+
+nb::bytes bytes_bytearray_bitstream(std::int64_t seed) {
+    std::array<unsigned char, 1024> dest{};
+    for (std::size_t i = 0; i < dest.size(); ++i) {
+        const auto x = static_cast<unsigned char>(seed + static_cast<std::int64_t>(i * 13));
+        dest[i] = static_cast<unsigned char>((x << 1) | (x >> 7));
+    }
+    return nb::bytes(dest.data(), dest.size());
+}
+
+template <typename T>
+nb::bytes stream_t(std::int64_t seed, std::size_t n, const std::string& regime) {
+    std::vector<T> output(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto index = regime == "strided_2d" ? i * 2 : i;
+        const T x = static_cast<T>(static_cast<double>(seed % 4093 + static_cast<std::int64_t>(index % 97)) * 0.125);
+        output[i] = static_cast<T>(static_cast<double>(x) * 1.25 + 0.5);
+    }
+    return nb::bytes(output.data(), output.size() * sizeof(T));
+}
+
+nb::bytes pep3118_stream(std::int64_t seed, std::size_t n, const std::string& code, const std::string& regime) {
+    return code == "f" ? stream_t<float>(seed, n, regime) : stream_t<double>(seed, n, regime);
+}
+
+template <typename T>
+nb::bytes narrow_t(std::int64_t seed, bool sign) {
+    std::vector<T> data(1024);
+    for (std::int64_t i = 0; i < 1024; ++i) {
+        const auto x = (seed + i) % 61 - (sign ? 30 : 0);
+        auto y = (x * 3 + 7) % 61;
+        if (y < 0) y += 61;
+        data[static_cast<std::size_t>(i)] = static_cast<T>(y);
+    }
+    return nb::bytes(data.data(), data.size() * sizeof(T));
+}
+
+nb::tuple pep3118_narrow_ints_bitmap(std::int64_t seed) {
+    std::array<unsigned char, 128> bitmap{};
+    for (std::size_t i = 0; i < 1024; ++i) if ((seed + static_cast<std::int64_t>(i)) % 3)
+        bitmap[i >> 3] |= static_cast<unsigned char>(1U << (i & 7));
+    return nb::make_tuple(nb::make_tuple(narrow_t<std::int8_t>(seed, true), narrow_t<std::uint8_t>(seed, false),
+                          narrow_t<std::int16_t>(seed, true), narrow_t<std::int32_t>(seed, true)),
+                          nb::bytes(bitmap.data(), bitmap.size()));
+}
+
+struct AccurateSum {
+    double hi = 0.0, lo = 0.0;
+    void add(double x) {
+        const double t = hi + x;
+        lo += std::abs(hi) >= std::abs(x) ? (hi - t) + x : (x - t) + hi;
+        hi = t;
+    }
+    double value() const { return hi + lo; }
+};
+
+nb::tuple pylist_f64_map_seq_sum(std::int64_t seed) {
+    AccurateSum a, b;
+    b.add(1e16); b.add(1.0); b.add(-1e16);
+    for (int i = 0; i < 1024; ++i) {
+        const double x = ((i % 17) - 8) * 0.125 + static_cast<double>(seed) * 0.0001;
+        const double y = x * 1.25 + 0.5;
+        a.add(y); b.add(y);
+    }
+    return nb::make_tuple(a.value(), b.value());
+}
+
+nb::tuple awfy_mandelbrot(std::int64_t seed) {
+    const int size = 32 + static_cast<int>(seed % 13);
+    int sum = 0, byte = 0, bits = 0;
+    for (int y = 0; y < size; ++y) {
+        const double ci = 2.0 * y / size - 1.0;
+        for (int x = 0; x < size; ++x) {
+            double zrzr = 0, zi = 0, zizi = 0;
+            const double cr = 2.0 * x / size - 1.5;
+            int escape = 0;
+            for (int z = 0; z < 50; ++z) {
+                const double zr = zrzr - zizi + cr;
+                zi = 2.0 * zr * zi + ci;
+                zrzr = zr * zr; zizi = zi * zi;
+                if (zrzr + zizi > 4.0) { escape = 1; break; }
+            }
+            byte = (byte << 1) + escape; ++bits;
+            if (bits == 8) { sum ^= byte; byte = 0; bits = 0; }
+            else if (x == size - 1) { byte <<= 8 - bits; sum ^= byte; byte = 0; bits = 0; }
+        }
+    }
+    return nb::make_tuple(sum, seed);
+}
+
+nb::tuple clbg_fannkuch(std::int64_t seed) {
+    constexpr int n = 6;
+    std::array<int, n> perm1{}, count{};
+    const int s0 = static_cast<int>((seed % n + n) % n);
+    for (int i = 0; i < n; ++i) perm1[i] = (i + s0) % n;
+    const int s1 = (s0 + 1 + static_cast<int>(((seed >> 3) % (n - 1) + n - 1) % (n - 1))) % n;
+    std::swap(perm1[s0], perm1[s1]);
+    const auto weight = static_cast<std::uint64_t>(seed * 17 + 3);
+    int max_flips = 0, checksum = 0, visited = 0, r = n, sign = 1;
+    std::uint64_t prefix_trace = 0;
+    for (;;) {
+        while (r != 1) { count[r - 1] = r; --r; }
+        auto perm = perm1;
+        int f = perm[0], flips = 0;
+        if (f != 0) {
+            while (f != 0) { std::reverse(perm.begin(), perm.begin() + f + 1); ++flips; f = perm[0]; }
+            max_flips = std::max(max_flips, flips);
+            checksum += sign > 0 ? flips : -flips;
+        }
+        if (visited < 64) prefix_trace = (prefix_trace * 131 + flips * weight + perm1[s1]) & 0x3fffffffffffffffULL;
+        ++visited;
+        for (;;) {
+            if (r == n) return nb::make_tuple(checksum, prefix_trace, max_flips);
+            const int p0 = perm1[0];
+            for (int i = 0; i < r; ++i) perm1[i] = perm1[i + 1];
+            perm1[r] = p0;
+            --count[r];
+            if (count[r] > 0) break;
+            ++r;
+        }
+        sign = -sign;
+    }
+}
+
+nb::tuple clbg_nbody(std::int64_t seed) {
+    struct Body { double x, y, z, vx, vy, vz, mass; };
+    std::array<Body, 5> bodies{{
+        {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0},
+        {4.84143144246472090e00, -1.16032004402742839e00, -1.03622044471123109e-01, 1.66007664274403694e-03, 7.69901118419740425e-03, -6.90460016972063023e-05, 9.54791938424326609e-04},
+        {8.34336671824457987e00, 4.12479856412430479e00, -4.03523417114321381e-01, -2.76742510726862411e-03, 4.99852801234917238e-03, 2.30417297573763929e-05, 2.85885980666130812e-04},
+        {1.28943695621391310e01, -1.51111514016986312e01, -2.23307578892655734e-01, 2.96460137564761618e-03, 2.37847173959480950e-03, -2.96589568540237556e-05, 4.36624404335156298e-05},
+        {1.53796971148509165e01, -2.59193146099879641e01, 1.79258772950371181e-01, 2.68067772490389322e-03, 1.62824170038242295e-03, -9.51592254519715870e-05, 5.15138902046611451e-05}}};
+    constexpr double solar_mass = 4 * 3.141592653589793 * 3.141592653589793;
+    double px = 0, py = 0, pz = 0;
+    for (auto& b : bodies) {
+        b.vx *= 365.24; b.vy *= 365.24; b.vz *= 365.24; b.mass *= solar_mass;
+        px += b.vx * b.mass; py += b.vy * b.mass; pz += b.vz * b.mass;
+    }
+    bodies[0].vx = -(px / solar_mass); bodies[0].vy = -(py / solar_mass); bodies[0].vz = -(pz / solar_mass);
+    const double dt = 0.01 + static_cast<double>(seed % 17) * 0.00001;
+    for (int step = 0; step < 64; ++step) {
+        for (std::size_t i = 0; i < bodies.size(); ++i) for (std::size_t j = i + 1; j < bodies.size(); ++j) {
+            auto& a = bodies[i]; auto& b = bodies[j];
+            const double dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+            const double d2 = dx * dx + dy * dy + dz * dz;
+            const double mag = dt / (d2 * std::sqrt(d2));
+            a.vx -= dx * b.mass * mag; a.vy -= dy * b.mass * mag; a.vz -= dz * b.mass * mag;
+            b.vx += dx * a.mass * mag; b.vy += dy * a.mass * mag; b.vz += dz * a.mass * mag;
+        }
+        for (auto& b : bodies) { b.x += dt * b.vx; b.y += dt * b.vy; b.z += dt * b.vz; }
+    }
+    double energy = 0;
+    for (std::size_t i = 0; i < bodies.size(); ++i) {
+        const auto& a = bodies[i];
+        energy += 0.5 * a.mass * (a.vx * a.vx + a.vy * a.vy + a.vz * a.vz);
+        for (std::size_t j = i + 1; j < bodies.size(); ++j) {
+            const auto& b = bodies[j];
+            const double dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+            energy -= (a.mass * b.mass) / std::sqrt(dx * dx + dy * dy + dz * dz);
+        }
+    }
+    return nb::make_tuple(energy, seed);
+}
+
+double eval_a(std::size_t i, std::size_t j) {
+    return 1.0 / static_cast<double>((i + j) * (i + j + 1) / 2 + i + 1);
+}
+
+nb::tuple clbg_spectral_norm(std::int64_t seed) {
+    constexpr std::size_t n = 24;
+    std::vector<double> u(n, 1.0 + static_cast<double>(seed) * 0.0001), v(n), tmp(n);
+    for (std::size_t i = 0; i < n; ++i) u[i] += (i & 7) * 0.03125;
+    const auto multiply = [&](const std::vector<double>& in, std::vector<double>& out) {
+        for (std::size_t i = 0; i < n; ++i) {
+            tmp[i] = 0;
+            for (std::size_t j = 0; j < n; ++j) tmp[i] += eval_a(i, j) * in[j];
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            out[i] = 0;
+            for (std::size_t j = 0; j < n; ++j) out[i] += eval_a(j, i) * tmp[j];
+        }
+    };
+    for (int i = 0; i < 4; ++i) { multiply(u, v); multiply(v, u); }
+    double vbv = 0, vv = 0;
+    for (std::size_t i = 0; i < n; ++i) { vbv += u[i] * v[i]; vv += v[i] * v[i]; }
+    return nb::make_tuple(std::sqrt(vbv / vv), vbv);
+}
+
+nb::tuple polybench_jacobi2d(std::int64_t seed) {
+    constexpr std::size_t n = 18;
+    std::vector<std::vector<double>> a(n, std::vector<double>(n)), b = a;
+    for (std::size_t i = 0; i < n; ++i) for (std::size_t j = 0; j < n; ++j) {
+        a[i][j] = (static_cast<double>(i) * (static_cast<double>(j) + 2.0) + static_cast<double>(seed) * 0.0001) / n;
+        b[i][j] = (static_cast<double>(i) * (static_cast<double>(j) + 3.0) + static_cast<double>(seed) * 0.0002) / n;
+    }
+    for (int step = 0; step < 4; ++step) {
+        for (std::size_t i = 1; i < n - 1; ++i) for (std::size_t j = 1; j < n - 1; ++j)
+            b[i][j] = 0.2 * (a[i][j] + a[i][j-1] + a[i][j+1] + a[i+1][j] + a[i-1][j]);
+        for (std::size_t i = 1; i < n - 1; ++i) for (std::size_t j = 1; j < n - 1; ++j)
+            a[i][j] = 0.2 * (b[i][j] + b[i][j-1] + b[i][j+1] + b[i+1][j] + b[i-1][j]);
+    }
+    return nb::make_tuple(nb::tuple(nb::cast(a)), nb::tuple(nb::cast(b)));
+}
+
+std::int64_t tessera_keyed_sort(std::int64_t seed) {
+    std::vector<CppOrder> data;
+    for (std::int64_t i = 0; i < 15000; ++i) data.push_back({static_cast<double>((seed + i * 17) % 4093) * 0.125,
+        static_cast<double>((seed + i * 7) % 53) * 0.25, i});
+    std::stable_sort(data.begin(), data.end(), [](const auto& a, const auto& b) { return a.score * 1.0000001 + a.bonus < b.score * 1.0000001 + b.bonus; });
+    std::uint64_t h = 0x9E3779B97F4A7C15ULL;
+    for (std::size_t i = 0; i < data.size(); ++i) h = ((h * 1315423911ULL) ^ (static_cast<std::uint64_t>(data[i].tag) + i + 1)) & 0x7fffffffffffffffULL;
+    return static_cast<std::int64_t>(h);
+}
+
+std::vector<std::int64_t> csr_graph_dijkstra(std::int64_t seed) {
+    constexpr std::size_t n = 128;
+    std::vector<std::int64_t> dist(n, std::int64_t{1} << 60);
+    using Item = std::pair<std::int64_t, std::size_t>;
+    std::priority_queue<Item, std::vector<Item>, std::greater<>> queue;
+    dist[0] = 0; queue.push({0, 0});
+    while (!queue.empty()) {
+        const auto [cost, node] = queue.top(); queue.pop();
+        if (cost != dist[node]) continue;
+        for (std::size_t k = 1; k < 5; ++k) {
+            const auto target = (node + k * 17) % n;
+            const auto candidate = cost + 1 + (seed + static_cast<std::int64_t>(node * 13 + k * 7)) % 97;
+            if (candidate < dist[target]) { dist[target] = candidate; queue.push({candidate, target}); }
+        }
+    }
+    return dist;
+}
+
 }  // namespace
 
 NB_MODULE(_bench_ref, m) {
+    m.def("int64_multiword_mix", &int64_multiword_mix);
+    m.def("floor_divmod_int_and_f64", &floor_divmod_int_and_f64);
+    m.def("f64_ieee_signed_zero_nan", &f64_ieee_signed_zero_nan);
+    m.def("libm_frame_pure", &libm_frame_pure);
+    m.def("slotted_dataclass", &slotted_dataclass);
+    m.def("virtual_obj_zero_escape", &virtual_obj_zero_escape);
+    m.def("bytes_bytearray_bitstream", &bytes_bytearray_bitstream);
+    m.def("pep3118_stream", &pep3118_stream);
+    m.def("pep3118_narrow_ints_bitmap", &pep3118_narrow_ints_bitmap);
+    m.def("pylist_f64_map_seq_sum", &pylist_f64_map_seq_sum);
+    m.def("awfy_mandelbrot", &awfy_mandelbrot);
+    m.def("clbg_spectral_norm", &clbg_spectral_norm);
+    m.def("clbg_nbody", &clbg_nbody);
+    m.def("clbg_fannkuch", &clbg_fannkuch);
+    m.def("polybench_jacobi2d", &polybench_jacobi2d);
+    m.def("tessera_keyed_sort", &tessera_keyed_sort);
+    m.def("csr_graph_dijkstra", &csr_graph_dijkstra);
+
     m.doc() = "C++20 -O3 nanobind peer baseline for V16 benchmarks";
     m.def("bitmix_loop", &bitmix_loop, nb::arg("n"), nb::arg("seed_bias") = 0);
     m.def("nested_grid", &nested_grid, nb::arg("n"), nb::arg("m"), nb::arg("seed_bias") = 0);

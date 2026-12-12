@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+schema = 1
+name = "continuous_315t"
+executions = ["serial", "t4"]
+shards = 1
+pairs = 16
+warm_ms = 25
+window_ms = 90
+
+[[include]]
+operation = "free_threading_315t"
+axes = { regime = ["ft_core"] }
+executions = ["serial", "t4"]

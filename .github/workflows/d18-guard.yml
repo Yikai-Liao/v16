@@ -52,7 +52,7 @@ jobs:
           if [ "$fetched_sha" != "$HEAD_SHA" ]; then
             git -C "$bare_dir" fetch -q --no-tags origin "$HEAD_SHA"
           fi
-          GH_TOKEN="$READ_TOKEN" LABELS_JSON="$(gh api "repos/${REPO}/issues/${PR_NUMBER}/labels")"
+          LABELS_JSON="$(GH_TOKEN="$READ_TOKEN" gh api "repos/${REPO}/issues/${PR_NUMBER}/labels")"
           export BARE_DIR="$bare_dir"
           export LABELS_JSON
 

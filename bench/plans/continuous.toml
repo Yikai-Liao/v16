@@ -2,10 +2,14 @@
 schema = 1
 name = "continuous"
 executions = ["serial"]
-pairs = 20
-blocks = 7
-warm_ms = 35
-window_ms = 130
-sample_ms = 14
+shards = 2
+pairs = 16
+warm_ms = 25
+window_ms = 90
 
 [[include]]
+axes = { regime = ["pr_core", "short_64", "strip_256k", "inplace_alias", "hazard_overlap", "strided_2d"] }
+executions = ["serial"]
+
+[[exclude]]
+axes = { workload = ["pep3118_b", "pep3118_B", "pep3118_h", "pep3118_H", "pep3118_i", "pep3118_I", "pep3118_l", "pep3118_L", "pep3118_q", "pep3118_Q", "pep3118_f"] }
