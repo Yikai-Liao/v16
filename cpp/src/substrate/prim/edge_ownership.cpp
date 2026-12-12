@@ -3,9 +3,29 @@
 
 namespace v16::prim {
 
+bool accum_demand_out_edges(std::span<const demand_block_desc> blocks,
+    std::span<const bitword_view> demand_in, std::span<const demand_edge_desc> out_edges,
+    bitword_view dst, bitword_view scratch) noexcept {
+    for (const auto& e : out_edges) {
+        if (e.target_bb >= blocks.size() ||
+            e.actual_args.size() != blocks[e.target_bb].params.size()) return false;
+        const auto sp = blocks[e.target_bb].params;
+        const auto sd = demand_in[e.target_bb];
+        scratch.clear();
+        scratch.union_with(sd);
+        for (const uint32_t p : sp) scratch.reset(p);
+        for (size_t i = 0; i < sp.size(); ++i)
+            if (sd.test(sp[i])) scratch.set(e.actual_args[i]);
+        for (const uint32_t u : e.edge_uses) scratch.set(u);
+        dst.union_with(scratch);
+    }
+    return true;
+}
+
 bool propagate_edge_demand(std::span<const demand_block_desc> blocks,
     std::span<bitword_view> demand_in, bitword_view scratch_a, bitword_view scratch_b) noexcept {
     if (demand_in.size() < blocks.size()) return false;
+    const auto din_const = std::span<const bitword_view>{demand_in.data(), blocks.size()};
     for (auto& d : demand_in.first(blocks.size())) d.clear();
     for (bool changed = true; changed;) {
         changed = false;
@@ -14,19 +34,8 @@ bool propagate_edge_demand(std::span<const demand_block_desc> blocks,
             scratch_a.clear();
             for (const uint32_t u : blk.normal_uses) scratch_a.set(u);
             for (const uint32_t u : blk.recovery_uses) scratch_a.set(u);
-            for (const auto& e : blk.out_edges) {
-                if (e.target_bb >= blocks.size() ||
-                    e.actual_args.size() != blocks[e.target_bb].params.size()) return false;
-                const auto sp = blocks[e.target_bb].params;
-                const auto sd = demand_in[e.target_bb];
-                scratch_b.clear();
-                scratch_b.union_with(sd);
-                for (const uint32_t p : sp) scratch_b.reset(p);
-                for (size_t i = 0; i < sp.size(); ++i)
-                    if (sd.test(sp[i])) scratch_b.set(e.actual_args[i]);
-                for (const uint32_t u : e.edge_uses) scratch_b.set(u);
-                scratch_a.union_with(scratch_b);
-            }
+            if (!accum_demand_out_edges(blocks, din_const, blk.out_edges, scratch_a, scratch_b))
+                return false;
             for (const uint32_t d : blk.inst_defs) scratch_a.reset(d);
             changed = demand_in[bi].union_with(scratch_a) || changed;
         }
