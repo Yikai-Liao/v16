@@ -8,6 +8,7 @@ The [unified `v16::prim` proposal](docs/proposals/prim-architecture/README.md) d
 - Preserve aliases in differential runs and distinguish native coverage from fallback.
 - Demonstrate [recovery after a visible store](docs/proposals/prim-architecture/verification-and-benchmarks.md#13-continuation-acceptance) on a scalar path before applying the same test to strip execution.
 - Qualify frame support separately for each ABI and report the effect of first-exit position on paired timings.
+- Validate [native work inside CPython coroutines](docs/proposals/prim-architecture/async-continuations.md) on the supported builds. Keep in-frame entry and allocation removal deferred until they meet the compatibility, recovery and measurement criteria.
 
 ---
 
