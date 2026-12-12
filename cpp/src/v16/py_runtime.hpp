@@ -6,6 +6,7 @@
 
 #define PY_SSIZE_T_CLEAN
 #include "v16/abi_layout.hpp"
+#include "substrate/prim/scalar_eval.hpp"
 #include "cpython_core_island.hpp"
 #include "external_span.hpp"
 #include "ic_recipe.hpp"
@@ -600,33 +601,16 @@ inline PyObject* v16_rt_incref(PyObject* o) noexcept { Py_XINCREF(o); return o; 
 inline int64_t   v16_rt_decref(PyObject* o) noexcept { Py_XDECREF(o); return 0; }
 
 inline int64_t v16_rt_floordiv_i64(int64_t a, int64_t b) noexcept {
-    if (b == -1) return (a == INT64_MIN) ? 0 : -a; // Caller guards (a == INT64_MIN && b == -1)
-    int64_t q = a / b, r = a % b;
-    if (r && ((r ^ b) < 0)) --q;
-    return q;
+    using namespace v16::prim;
+    return eval_scalar_prim(scalar_op::i64_floordiv, {.i64 = a}, {.i64 = b}).val.i64;
 }
 inline int64_t v16_rt_mod_i64(int64_t a, int64_t b) noexcept {
-    if (b == -1) return 0; // Avoids INT64_MIN % -1 UB/SIGFPE
-    int64_t r = a % b;
-    if (r && ((r ^ b) < 0)) r += b;
-    return r;
+    using namespace v16::prim;
+    return eval_scalar_prim(scalar_op::i64_mod, {.i64 = a}, {.i64 = b}).val.i64;
 }
 inline double v16_rt_float_floordiv(double a, double b) noexcept {
-    // Exact Stock CPython `float_divmod` floor-quotient algorithm (Objects/floatobject.c)
-    double mod = std::fmod(a, b);
-    double div = (a - mod) / b;
-    if (mod != 0.0) {
-        if ((b < 0.0) != (mod < 0.0)) {
-            mod += b;
-            div -= 1.0;
-        }
-    }
-    if (div != 0.0) {
-        double floordiv = std::floor(div);
-        if (div - floordiv > 0.5) floordiv += 1.0;
-        return floordiv;
-    }
-    return std::copysign(0.0, a / b);
+    using namespace v16::prim;
+    return eval_scalar_prim(scalar_op::f64_floordiv, {.f64 = a}, {.f64 = b}).val.f64;
 }
 inline double v16_rt_pow_f64(double a, double b, int64_t* status_out) noexcept {
     if (b == 0.0) { *status_out = 0; return 1.0; }
