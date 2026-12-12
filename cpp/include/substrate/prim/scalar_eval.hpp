@@ -8,6 +8,12 @@
 #include <cstdint>
 #include "substrate/abi.hpp"
 
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize("fp-contract=off")
+#endif
+
 namespace v16::prim {
 
 struct prim_node;
@@ -25,6 +31,8 @@ struct scalar_eval_res {
     scalar_status status = scalar_status::ok;
     v16_val_slot  val{};
 };
+
+[[nodiscard]] scalar_eval_res eval_f64_libm(scalar_op op, double a, double b = 0.0) noexcept;
 
 [[nodiscard]] constexpr int64_t floordiv_i64_nonzero(int64_t a, int64_t b) noexcept {
     if (b == -1) return (a == INT64_MIN) ? 0 : -a;
@@ -66,8 +74,70 @@ template <typename F>
 [[nodiscard]] constexpr bool try_i64_to_f64_exact(int64_t x, double& f) noexcept {
     return x >= -MAX_EXACT_F64_INT && x <= MAX_EXACT_F64_INT && (f = static_cast<double>(x), true);
 }
-[[nodiscard]] scalar_eval_res eval_scalar_prim(scalar_op op, v16_val_slot a,
-                                               v16_val_slot b = {}) noexcept;
+[[nodiscard]] constexpr scalar_eval_res eval_scalar_prim(scalar_op    op,
+                                                         v16_val_slot lhs,
+                                                         v16_val_slot rhs = {}) noexcept {
+    using enum scalar_op;
+    using enum scalar_status;
+    auto ok_i = [](int64_t v) constexpr noexcept -> scalar_eval_res { return {ok, {.i64 = v}}; };
+    auto ok_f = [](double v) constexpr noexcept -> scalar_eval_res { return {ok, {.f64 = v}}; };
+    auto err  = [](scalar_status s) constexpr noexcept -> scalar_eval_res { return {s, {}}; };
+    int64_t r  = 0;
+    double  ef = 0.0;
+    switch (op) {
+        case i64_add:
+            return __builtin_add_overflow(lhs.i64, rhs.i64, &r) ? err(overflow) : ok_i(r);
+        case i64_sub:
+            return __builtin_sub_overflow(lhs.i64, rhs.i64, &r) ? err(overflow) : ok_i(r);
+        case i64_mul:
+            return __builtin_mul_overflow(lhs.i64, rhs.i64, &r) ? err(overflow) : ok_i(r);
+        case i64_neg: return lhs.i64 == INT64_MIN ? err(overflow) : ok_i(-lhs.i64);
+        case i64_abs:
+            return lhs.i64 == INT64_MIN ? err(overflow) : ok_i(lhs.i64 < 0 ? -lhs.i64 : lhs.i64);
+        case i64_floordiv:
+            return rhs.i64 == 0 ? err(zero_div)
+                                : ((lhs.i64 == INT64_MIN && rhs.i64 == -1)
+                                       ? err(overflow)
+                                       : ok_i(floordiv_i64_nonzero(lhs.i64, rhs.i64)));
+        case i64_mod: return rhs.i64 == 0 ? err(zero_div) : ok_i(mod_i64_nonzero(lhs.i64, rhs.i64));
+        case i64_lshift: {
+            if (rhs.i64 < 0) return err(domain_err);
+            if (rhs.i64 >= 64) return lhs.i64 == 0 ? ok_i(0) : err(overflow);
+            const auto sh = static_cast<uint32_t>(rhs.i64);
+            const auto s  = static_cast<int64_t>(static_cast<uint64_t>(lhs.i64) << sh);
+            return (sh != 0u && (s >> sh) != lhs.i64) ? err(overflow) : ok_i(s);
+        }
+        case i64_rshift:
+            return rhs.i64 < 0
+                       ? err(domain_err)
+                       : ok_i(rhs.i64 >= 64 ? (lhs.i64 < 0 ? -1 : 0) : (lhs.i64 >> rhs.i64));
+        case i64_bit_and:
+            return ok_i(static_cast<int64_t>(static_cast<uint64_t>(lhs.i64) &
+                                             static_cast<uint64_t>(rhs.i64)));
+        case i64_bit_or:
+            return ok_i(static_cast<int64_t>(static_cast<uint64_t>(lhs.i64) |
+                                             static_cast<uint64_t>(rhs.i64)));
+        case i64_bit_xor:
+            return ok_i(static_cast<int64_t>(static_cast<uint64_t>(lhs.i64) ^
+                                             static_cast<uint64_t>(rhs.i64)));
+        case i64_bit_not: return ok_i(static_cast<int64_t>(~static_cast<uint64_t>(lhs.i64)));
+        case f64_add:     return ok_f(lhs.f64 + rhs.f64);
+        case f64_sub:     return ok_f(lhs.f64 - rhs.f64);
+        case f64_mul:     return ok_f(lhs.f64 * rhs.f64);
+        case f64_truediv: return rhs.f64 == 0.0 ? err(zero_div) : ok_f(lhs.f64 / rhs.f64);
+        case f64_floordiv:
+        case f64_mod:
+        case f64_hypot: return eval_f64_libm(op, lhs.f64, rhs.f64);
+        case f64_neg:   return ok_f(-lhs.f64);
+        case f64_abs:   return ok_f(__builtin_fabs(lhs.f64));
+        case f64_sqrt:
+        case floor_f64_to_i64:
+        case ceil_f64_to_i64:  return eval_f64_libm(op, lhs.f64);
+        case int_to_f64_ieee:  return ok_f(static_cast<double>(lhs.i64));
+        case i64_to_f64_exact: return try_i64_to_f64_exact(lhs.i64, ef) ? ok_f(ef) : err(overflow);
+    }
+    return err(domain_err);
+}
 [[nodiscard]] inline scalar_eval_res floor_f64_to_i64(double x) noexcept {
     return eval_scalar_prim(scalar_op::floor_f64_to_i64, {.f64 = x});
 }

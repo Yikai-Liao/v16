@@ -19,6 +19,7 @@ dev = [
     "orjson>=3.10",
     "pyyaml>=6.0",
     "xxhash>=3.4",
+    "z3-solver==4.15.4.0",
     "zstandard>=0.23",
 ]
 
