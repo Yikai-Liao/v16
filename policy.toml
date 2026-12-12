@@ -1,17 +1,31 @@
 # SPDX-License-Identifier: MIT
 schema = 1
 
+trusted_files = [
+  ".github/**",
+  "bench/**",
+  "conformance/**",
+  "policy.toml",
+  "package.json",
+]
+
 [license]
 spdx = "MIT"
 include = [
   "CMakeLists.txt",
   "policy.toml",
-  "bench/python/worker.py",
-  "bench/cpp/bench_ref.cpp",
-  "bench/catalog.toml",
+  "bench/**/*.py",
+  "bench/cpp/**/*.cpp",
+  "bench/**/catalog.toml",
   "bench/plans/*.toml",
   "tools/extract_hwy_stencils.py",
   ".github/workflows/*.yml",
+]
+exclude = [
+  "bench/python/benchkit.py",
+  "bench/python/suites/__init__.py",
+  "bench/python/suites/awfy/**",
+  "bench/local/**",
 ]
 
 [symlinks]
@@ -36,20 +50,6 @@ exclude = [
 substrate = ["cpp/include/substrate/**/*.hpp", "cpp/src/substrate/**/*"]
 v16 = ["cpp/include/v16/**/*.hpp", "cpp/src/v16/**/*"]
 
-[code.languages.cpp]
-core = [
-  "cpp/include/**/*.hpp",
-  "cpp/src/**/*.cpp",
-  "cpp/src/**/*.hpp",
-]
-exclude = [
-  "cpp/include/substrate/hwy_stencils_gen.hpp",
-]
-
-[code.languages.cpp.subsystems]
-substrate = ["cpp/include/substrate/**/*.hpp", "cpp/src/substrate/**/*"]
-v16 = ["cpp/include/v16/**/*.hpp", "cpp/src/v16/**/*"]
-
 [[boundaries]]
 name = "substrate-zero-python"
 files = [
@@ -65,7 +65,7 @@ name = "portable-uv-and-nanobind"
 files = [
   "CMakeLists.txt",
   "python/**/*.py",
-  "bench/python/worker.py",
+  "bench/**/*.py",
   "bench/cpp/**/*.cpp",
   "tools/**/*.py",
   "tests/**/*.py",
