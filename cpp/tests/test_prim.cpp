@@ -811,9 +811,475 @@ void test_resume_boxed_exc_range_and_callee_exc() {
 
     const resume_result rr = resume_boxed(g, cur, cp, host, nullptr);
     assert(rr.status == resume_status::returned && rr.obj_ref == 999ULL);
-    // Callee MUST NOT be re-invoked on V16_FAULT_CALLEE_EXC!
     assert(st.callee_runs == 0u);
     assert(st.span_rel_cnt[1] == 1u);
+}
+
+struct ovf_deopt_ctx {
+    const prim_graph* resume_g    = nullptr;
+    uint32_t          deopt_calls = 0;
+    uint32_t          last_cp     = UINT32_MAX;
+    uint32_t          last_fault  = UINT32_MAX;
+    uint64_t          resumed_u64 = 0;
+};
+
+int ovf_host_prim_cb(void* raw_ctx,
+                     uint32_t node_id,
+                     const prim_node& node,
+                     std::span<const uint32_t>,
+                     val_slot* ssa_vals,
+                     step_cursor*) noexcept {
+    (void)raw_ctx;
+    if (static_cast<prim_op>(node.op) == prim_op::binary &&
+        static_cast<binary_kind>(node.subop) == binary_kind::add) {
+        const uint64_t ua = static_cast<uint64_t>(ssa_vals[node.lhs].i64);
+        const uint64_t ub = static_cast<uint64_t>(ssa_vals[node.rhs].i64);
+        // Wrap or widen into unsigned 64-bit space to simulate big-int promotion in stepper.
+        ssa_vals[node_id].u64 = ua + ub;
+        return 0;
+    }
+    return -1;
+}
+
+int ovf_return_cb(void*,
+                  std::span<const val_slot> ret_vals,
+                  std::span<const val_rep>,
+                  uint64_t* out_obj) noexcept {
+    assert(ret_vals.size() == 1u);
+    *out_obj = ret_vals[0].u64;
+    return 0;
+}
+
+int32_t on_loop_ovf_spill(uint32_t cp_id,
+                          uint32_t fault_kind,
+                          const val_slot* live_slots,
+                          uint32_t slot_count,
+                          void* raw_ctx) noexcept {
+    auto* dctx = static_cast<ovf_deopt_ctx*>(raw_ctx);
+    dctx->deopt_calls += 1u;
+    dctx->last_cp = cp_id;
+    dctx->last_fault = fault_kind;
+    assert(dctx->resume_g != nullptr && cp_id < dctx->resume_g->cutpoints.size());
+
+    step_cursor cur{};
+    cur.fault_kind = static_cast<uint16_t>(fault_kind);
+    const uint32_t copy_n = slot_count < V16_HOT_SLOTS ? slot_count : V16_HOT_SLOTS;
+    if (copy_n > 0u && live_slots != nullptr) {
+        std::memcpy(cur.slots, live_slots, copy_n * sizeof(val_slot));
+    }
+
+    resume_host host{};
+    host.ctx = dctx;
+    host.on_host_prim = ovf_host_prim_cb;
+    host.on_return = ovf_return_cb;
+    const resume_result rr = resume_boxed(
+        *dctx->resume_g, cur, dctx->resume_g->cutpoints[cp_id], host, nullptr);
+    assert(rr.status == resume_status::returned);
+    dctx->resumed_u64 = rr.obj_ref;
+    return 0;
+}
+
+void test_lower_prim_native_loop_ovf_deopt_to_resume_boxed() {
+    dct8::lexical_scope scope;
+    compile_arena arena(scope);
+    prim_graph resume_g(arena, 4u);
+    slot_ssa_builder ssa(resume_g, 4u, 8u);
+
+    // Function: acc_loop(acc0: i64, step: i64, n: i64) -> i64
+    //   i = 0
+    //   while i < n:
+    //     acc = checked_add_i64(acc, step)   [cutpoint 0]
+    //     i = i + 1
+    //   return acc
+    ssa.begin_block(0u);
+    ssa.set_loc(0u, 10);
+    (void)ssa.bind_entry_param(0u, val_rep::i64);
+    const auto p_step = ssa.bind_entry_param(1u, val_rep::i64);
+    const auto p_n = ssa.bind_entry_param(2u, val_rep::i64);
+    const auto c0 = ssa.emit().constant<int64_t>(0);
+    const auto c1 = ssa.emit().constant<int64_t>(1);
+    ssa.write_local(0u, 3u, c0);
+    ssa.emit_jump(1u);
+
+    ssa.begin_block(1u);
+    ssa.set_loc(8u, 11);
+    const auto cur_acc = ssa.read_local(1u, 0u, val_rep::i64);
+    const auto cur_i = ssa.read_local(1u, 3u, val_rep::i64);
+    const auto cmp = ssa.emit().compare<int64_t>(
+        cmp_pred::lt, {cur_i.id}, {p_n.id});
+    ssa.emit_branch(cmp, 2u, 3u);
+
+    ssa.begin_block(2u);
+    ssa.seal_block(2u);
+    ssa.set_loc(16u, 12);
+    const auto next_acc = ssa.emit().binary<int64_t>(
+        binary_kind::add, {cur_acc.id}, {p_step.id}, ovf_policy::deopt_on_ovf, 0u);
+    ssa.write_local(2u, 0u, next_acc);
+    const auto next_i = ssa.emit().binary<int64_t>(
+        binary_kind::add, {cur_i.id}, c1, ovf_policy::wrap);
+    ssa.write_local(2u, 3u, next_i);
+    ssa.emit_jump(1u);
+
+    ssa.seal_block(1u);
+
+    ssa.begin_block(3u);
+    ssa.seal_block(3u);
+    ssa.set_loc(24u, 14);
+    const val<any_rep> ret_arr[1] = {cur_acc};
+    ssa.emit_return(ret_arr);
+    assert(ssa.finalize());
+
+    const slot_binding cp0_slots[4] = {
+        {cur_acc.id, 0u, val_rep::i64},
+        {p_step.id,  1u, val_rep::i64},
+        {p_n.id,     2u, val_rep::i64},
+        {cur_i.id,   3u, val_rep::i64},
+    };
+    cutpoint_desc cp0{};
+    cp0.cutpoint_id = 0u;
+    cp0.resume_prim_pc = next_acc.id;
+    cp0.resume_ev_idx = resume_g.blocks[2u].ev_begin;
+    cp0.bc_offset = 16u;
+    cp0.slot_map_offset = encode_slot_map(resume_g, cp0_slots);
+    cp0.slot_count = 4u;
+    assert(resume_g.cutpoints.push_back(cp0));
+
+    prim_graph* opt_g = clone_opt_graph(resume_g);
+    assert(opt_g != nullptr);
+    compile_metrics metrics{};
+    assert(simplify_graph(*opt_g, &metrics));
+    assert(sroa_containers(*opt_g, &metrics));
+    assert(materialize_ownership(*opt_g, false, &metrics));
+
+    ovf_deopt_ctx dctx{};
+    dctx.resume_g = &resume_g;
+
+    lower_env env{};
+    env.on_deopt_spill = on_loop_ovf_spill;
+    env.deopt_ctx = &dctx;
+    env.deopt_sentinel_i64 = -777777LL;
+
+    lower_config cfg{};
+    cfg.abi = entry_abi::c_scalar;
+    cfg.resume_g = &resume_g;
+    cfg.qualname = "prim_test_ovf_loop";
+    cfg.filename = "test_prim.py";
+
+    lower_result lres{};
+    v16::substrate::InspectArtifact inspect{};
+    auto* unit = compile_prim_unit(
+        *opt_g, env, cfg, v16::substrate::host_arch(), &lres, &metrics, &inspect);
+    assert(lres.ok() && unit != nullptr && unit->entry_ptrs[0] != nullptr);
+    assert(metrics.hot_code_bytes > 0u && metrics.cold_code_bytes > 0u);
+    assert(metrics.pc_loc_count > 0u && metrics.cutpoint_count == 1u);
+
+    using loop_fn_t = int64_t (*)(int64_t, int64_t, int64_t);
+    const auto fn = reinterpret_cast<loop_fn_t>(unit->entry_ptrs[0]);
+
+    // 1. In-range execution runs 100% natively in JIT loop with 0 deopts.
+    assert(fn(100, 7, 10) == 170);
+    assert(dctx.deopt_calls == 0u);
+
+    // 2. Mid-loop hardware overflow on iteration i=1 (INT64_MAX - 3 + 7) spills live registers
+    //    into step_cursor and seamlessly finishes iterations i=1,2,3 in resume_boxed!
+    const int64_t near_max = INT64_MAX - 10;
+    const int64_t sentinel = fn(near_max, 7, 4);
+    assert(sentinel == -777777LL);
+    assert(dctx.deopt_calls == 1u && dctx.last_cp == 0u && dctx.last_fault == V16_FAULT_NONE);
+    const uint64_t expected_u64 = static_cast<uint64_t>(near_max) + 28ULL;
+    assert(dctx.resumed_u64 == expected_u64);
+
+    // 3. Verify sym_arena registration satisfies offline exporter bounds.
+    v16::substrate::sym_record recs[16]{};
+    const size_t nrecs = v16::substrate::copy_sym_records(recs, 16u);
+    bool found_sym = false;
+    for (size_t i = 0; i < nrecs; i += 1u) {
+        if (recs[i].qualname != nullptr &&
+            std::strcmp(recs[i].qualname, "prim_test_ovf_loop") == 0) {
+            found_sym = true;
+            const uint64_t sz = recs[i].end_pc - recs[i].start_pc;
+            assert(sz > 0u);
+            assert(recs[i].prologue_bytes <= recs[i].epilogue_offset);
+            assert(recs[i].epilogue_offset <= sz);
+            assert(recs[i].pc_loc_count > 0u);
+        }
+    }
+    assert(found_sym);
+
+    v16::substrate::release_unit_pin(unit);
+}
+
+struct mock_boxed_int {
+    int64_t   refcnt    = 2;
+    uint64_t  type_tag  = 1;
+    uintptr_t lv_tag    = 1;
+    uint32_t  digits[4] = {0, 0, 0, 0};
+};
+
+mock_boxed_int make_mock_int(int64_t v, int64_t rc = 2) noexcept {
+    mock_boxed_int m{};
+    m.refcnt = rc;
+    if (v == 0) {
+        m.lv_tag = 1u;
+        return m;
+    }
+    const unsigned sign = (v < 0) ? 2u : 0u;
+    const uint64_t uv = (v < 0) ? (0ULL - static_cast<uint64_t>(v)) : static_cast<uint64_t>(v);
+    uint64_t rem = uv;
+    uintptr_t cnt = 0u;
+    while (rem != 0ULL && cnt < 4u) {
+        m.digits[cnt] = static_cast<uint32_t>(rem & ((1ULL << 30u) - 1ULL));
+        rem >>= 30u;
+        cnt += 1u;
+    }
+    m.lv_tag = (cnt << 3u) | sign;
+    return m;
+}
+
+int64_t mock_unbox_3limb_slow(uint64_t raw_ptr, int32_t* ok_out) noexcept {
+    const auto* m = reinterpret_cast<const mock_boxed_int*>(raw_ptr);
+    const uintptr_t cnt = m->lv_tag >> 3u;
+    if (cnt == 3u) {
+        const uint64_t mag = static_cast<uint64_t>(m->digits[0]) |
+            (static_cast<uint64_t>(m->digits[1]) << 30u) |
+            (static_cast<uint64_t>(m->digits[2]) << 60u);
+        if (mag <= static_cast<uint64_t>(INT64_MAX)) {
+            *ok_out = 1;
+            const bool neg = (m->lv_tag & 3u) == 2u;
+            return neg ? -static_cast<int64_t>(mag) : static_cast<int64_t>(mag);
+        }
+    }
+    *ok_out = 0;
+    return 0;
+}
+
+uint32_t g_mock_dtor_calls = 0;
+uint32_t g_mock_pmost_inc_calls = 0;
+uint32_t g_mock_pmost_dec_calls = 0;
+
+void mock_cabi_decref(uint64_t raw_ptr) noexcept {
+    auto* m = reinterpret_cast<mock_boxed_int*>(raw_ptr);
+    m->refcnt -= 1;
+    if (m->refcnt == 0) g_mock_dtor_calls += 1u;
+}
+
+void V16_PRESERVE_MOST mock_pmost_incref(uint64_t raw_ptr) noexcept {
+    auto* m = reinterpret_cast<mock_boxed_int*>(raw_ptr);
+    m->refcnt += 1;
+    g_mock_pmost_inc_calls += 1u;
+}
+
+uint32_t V16_PRESERVE_MOST mock_pmost_decref(uint64_t raw_ptr) noexcept {
+    auto* m = reinterpret_cast<mock_boxed_int*>(raw_ptr);
+    g_mock_pmost_dec_calls += 1u;
+    if (m->refcnt <= 1) return 1u;
+    m->refcnt -= 1;
+    return 0u;
+}
+
+void test_lower_prim_unbox_2limb_rc_pmost_and_status_out_tuple() {
+    dct8::lexical_scope scope;
+    compile_arena arena(scope);
+    prim_graph g(arena, 2u);
+    slot_ssa_builder ssa(g, 2u, 4u);
+
+    // Function: pair_unbox_rc(a_obj: obj_ref, b_obj: obj_ref) -> (a + b: i64, a - b: i64)
+    // Also exercises retain_ref + release_ref on a_obj and b_obj.
+    ssa.begin_block(0u);
+    ssa.set_loc(0u, 20);
+    const auto pa = ssa.bind_entry_param(0u, val_rep::obj_ref);
+    const auto pb = ssa.bind_entry_param(1u, val_rep::obj_ref);
+    const auto ra = ssa.emit().retain_ref({pa.id});
+    const auto ua = ssa.emit().unbox<int64_t>(ra, 0u);
+    const auto ub = ssa.emit().unbox<int64_t>({pb.id}, 0u);
+    ssa.emit().release_ref(ra);
+    ssa.emit().release_ref({pb.id});
+    const auto sum = ssa.emit().binary<int64_t>(binary_kind::add, ua, ub, ovf_policy::wrap);
+    const auto diff = ssa.emit().binary<int64_t>(binary_kind::sub, ua, ub, ovf_policy::wrap);
+    const val<any_rep> rets[2] = {sum, diff};
+    ssa.emit_return(rets);
+    assert(ssa.finalize());
+
+    cutpoint_desc cp0{};
+    assert(g.cutpoints.push_back(cp0));
+
+    uint8_t detached_flag = 0u;
+    lower_env env{};
+    env.int_layout.lv_tag_offset = static_cast<int16_t>(offsetof(mock_boxed_int, lv_tag));
+    env.int_layout.ob_digit0_offset = static_cast<int16_t>(offsetof(mock_boxed_int, digits));
+    env.int_layout.non_size_bits = 3u;
+    env.int_layout.sign_mask = 3u;
+    env.int_layout.digit_shift = 30u;
+    env.int_layout.enabled = 1u;
+    env.unbox_int_fn = mock_unbox_3limb_slow;
+    env.detached_flag_addr = &detached_flag;
+
+    // Mode A: Free-threaded preserve_most RC contract + prim_status_out 2-tuple return.
+    env.rc.is_free_threaded = 1u;
+    env.rc.incref_pmost = mock_pmost_incref;
+    env.rc.decref_pmost = mock_pmost_decref;
+    env.rc.decref_cabi = mock_cabi_decref;
+
+    lower_config cfg{};
+    cfg.abi = entry_abi::prim_status_out;
+    cfg.run_verifier = false;
+    cfg.qualname = "prim_test_unbox_tuple";
+
+    lower_result lres{};
+    auto* unit = compile_prim_unit(g, env, cfg, v16::substrate::host_arch(), &lres);
+    assert(lres.ok() && unit != nullptr);
+
+    using status_fn_t = uint32_t (*)(uint64_t, uint64_t, prim_call_out*);
+    const auto fn = reinterpret_cast<status_fn_t>(unit->entry_ptrs[0]);
+
+    g_mock_dtor_calls = 0u;
+    g_mock_pmost_inc_calls = 0u;
+    g_mock_pmost_dec_calls = 0u;
+
+    // Sweep 0, 1-limb, 2-limb (+/- 2^45), and 3-limb (2^61) values + final release_ref slow path!
+    const int64_t cases[][2] = {
+        {0, -1},
+        {(1LL << 30) - 1, -(1LL << 30)},
+        {1LL << 45, -(1LL << 45) + 12345},
+        {1LL << 61, 99},
+    };
+    for (const auto& pair : cases) {
+        mock_boxed_int ma = make_mock_int(pair[0], 2);
+        mock_boxed_int mb = make_mock_int(pair[1], 1);
+        prim_call_out out{};
+        const uint32_t st = fn(
+            reinterpret_cast<uint64_t>(&ma), reinterpret_cast<uint64_t>(&mb), &out);
+        assert(st == V16_STATUS_OK && out.status == V16_STATUS_OK);
+        assert(out.rets[0].i64 == pair[0] + pair[1]);
+        assert(out.rets[1].i64 == pair[0] - pair[1]);
+        assert(ma.refcnt == 2);
+        assert(mb.refcnt == 0);
+    }
+    assert(g_mock_dtor_calls == 4u);
+    if (v16::substrate::host_supports_pmost()) {
+        assert(g_mock_pmost_inc_calls == 4u);
+        assert(g_mock_pmost_dec_calls == 8u);
+    }
+
+    // Detached unit flag triggers fast entry bailout with V16_STATUS_DETACHED.
+    detached_flag = 1u;
+    mock_boxed_int m0 = make_mock_int(42, 2);
+    mock_boxed_int m1 = make_mock_int(10, 2);
+    prim_call_out det_out{};
+    const uint32_t dst = fn(
+        reinterpret_cast<uint64_t>(&m0), reinterpret_cast<uint64_t>(&m1), &det_out);
+    assert(dst == V16_STATUS_DETACHED && det_out.status == V16_STATUS_DETACHED);
+    assert(m0.refcnt == 2 && m1.refcnt == 2);
+
+    v16::substrate::release_unit_pin(unit);
+}
+
+int64_t mock_failing_direct_call(uint32_t target_id,
+                                 const uint64_t* args,
+                                 uint32_t argc,
+                                 int32_t* err_out) noexcept {
+    assert(target_id == 77u && argc == 1u);
+    if (args[0] < 0ULL + 1ULL) {
+        *err_out = 1;
+        return 0;
+    }
+    *err_out = 0;
+    return static_cast<int64_t>(args[0] * 3ULL);
+}
+
+void test_lower_prim_callee_exc_and_cross_isa_x86_64() {
+    dct8::lexical_scope scope;
+    compile_arena arena(scope);
+    prim_graph g(arena, 2u);
+    slot_ssa_builder ssa(g, 2u, 4u);
+
+    ssa.begin_block(0u);
+    ssa.set_loc(4u, 30);
+    const auto p_owner = ssa.bind_entry_param(0u, val_rep::obj_ref);
+    const auto p_val = ssa.bind_entry_param(1u, val_rep::u64);
+    const auto sp = ssa.emit().span_acquire({p_owner.id}, 0u, 8u, 0u);
+    const val<any_rep> cargs[1] = {p_val};
+    const auto res = ssa.emit().call_direct<int64_t>(77u, cargs, 0u);
+    ssa.emit().span_release(sp);
+    const val<any_rep> rets[1] = {res};
+    ssa.emit_return(rets);
+
+    // Unwind handler block 1 returns fallback constant 555 on callee exception.
+    ssa.begin_block(1u);
+    ssa.seal_block(1u);
+    ssa.set_loc(20u, 33);
+    const auto c_handler = ssa.emit().constant<int64_t>(555);
+    const val<any_rep> hrets[1] = {c_handler};
+    ssa.emit_return(hrets);
+    assert(ssa.finalize());
+
+    cutpoint_desc cp0{};
+    cp0.cutpoint_id = 0u;
+    cp0.resume_prim_pc = res.id;
+    cp0.bc_offset = 4u;
+    cp0.active_span_mask = 1u;
+    assert(g.cutpoints.push_back(cp0));
+
+    exc_range er{};
+    er.start_bc_offset = 0u;
+    er.end_bc_offset = 16u;
+    er.handler_bb_id = 1u;
+    assert(g.exc_ranges.push_back(er));
+
+    lower_env env{};
+    env.direct_call_i64_fn = mock_failing_direct_call;
+
+    lower_config cfg{};
+    cfg.abi = entry_abi::prim_status_out;
+    cfg.run_verifier = false;
+    cfg.qualname = "prim_test_callee_exc";
+
+    // Cross-ISA X86_64 verification on ARM64 host.
+    lower_result x64_res{};
+    compile_metrics x64_metrics{};
+    v16::substrate::InspectArtifact x64_insp{};
+    auto* x64_unit = compile_prim_unit(
+        g, env, cfg, v16::substrate::TargetArch::X86_64, &x64_res, &x64_metrics, &x64_insp);
+    assert(x64_res.ok());
+    assert(x64_metrics.hot_code_bytes > 0u && x64_metrics.cold_code_bytes > 0u);
+    assert(!x64_insp.disasm.empty());
+    if (v16::substrate::host_arch() != v16::substrate::TargetArch::X86_64) {
+        assert(x64_unit == nullptr);
+    } else if (x64_unit != nullptr) {
+        v16::substrate::release_unit_pin(x64_unit);
+    }
+
+    // Native host execution: success path vs V16_FAULT_CALLEE_EXC unwind into resume_boxed.
+    lower_result hres{};
+    auto* unit = compile_prim_unit(g, env, cfg, v16::substrate::host_arch(), &hres);
+    assert(hres.ok() && unit != nullptr);
+
+    using fn_t = uint32_t (*)(uint64_t, uint64_t, prim_call_out*);
+    const auto fn = reinterpret_cast<fn_t>(unit->entry_ptrs[0]);
+
+    prim_call_out ok_out{};
+    assert(fn(0x1234ULL, 14ULL, &ok_out) == V16_STATUS_OK);
+    assert(ok_out.rets[0].i64 == 42);
+
+    prim_call_out exc_out{};
+    assert(fn(0x1234ULL, 0ULL, &exc_out) == V16_STATUS_EXC);
+    assert(exc_out.status == V16_STATUS_EXC);
+    assert(exc_out.cutpoint_id == 0u);
+    assert(exc_out.fault_kind == V16_FAULT_CALLEE_EXC);
+
+    step_cursor cur{};
+    cur.fault_kind = exc_out.fault_kind;
+    mock_host_state st{};
+    resume_host host{};
+    host.ctx = &st;
+    host.on_release_span = mock_release_span;
+    host.on_host_prim = mock_host_prim;
+    host.on_return = ovf_return_cb;
+    const resume_result rr = resume_boxed(g, cur, g.cutpoints[exc_out.cutpoint_id], host, nullptr);
+    assert(rr.status == resume_status::returned && rr.obj_ref == 555ULL);
+    assert(st.callee_runs == 0u && st.span_rel_cnt[0] == 1u);
+
+    v16::substrate::release_unit_pin(unit);
 }
 
 } // namespace
@@ -832,6 +1298,9 @@ int main() {
     test_verify_graph_negative_controls();
     test_resume_boxed_lifo_cs_span_guard_and_swap_loop();
     test_resume_boxed_exc_range_and_callee_exc();
+    test_lower_prim_native_loop_ovf_deopt_to_resume_boxed();
+    test_lower_prim_unbox_2limb_rc_pmost_and_status_out_tuple();
+    test_lower_prim_callee_exc_and_cross_isa_x86_64();
     std::puts("prim_ir_unit_tests: ALL PASSED");
     return 0;
 }
