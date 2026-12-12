@@ -24,6 +24,8 @@ Calling a coroutine function creates an object. Driving that object executes its
 
 The first step adds no SSA operation, coroutine type, scheduler or suspended-code cache. A tuple return convention describes results of a completed call. It cannot describe a suspended activation.
 
+**Existing ABI.** The [substrate ABI](https://github.com/Yikai-Liao/v16/blob/a808934750801e4c77792fd5392a74baa518c27e/cpp/include/substrate/abi.hpp#L25-L57) already names `V16_STATUS_SUSPENDED`, `V16_EXIT_SUSPENDED` and `V16_CURSOR_THROW_PENDING`. Leave them unused by synchronous regions. A caller must reject an incompatible result convention before linking. An unexpected suspension tag is a contract violation and cannot be treated as a pre-entry miss. A [step cursor](https://github.com/Yikai-Liao/v16/blob/a808934750801e4c77792fd5392a74baa518c27e/cpp/include/substrate/abi.hpp#L89-L117) contains pointers into the current activation. Copying its bytes cannot extend the lifetime of their targets.
+
 ### First experiment inside a frame
 
 Use the per-minor lifter to split the graph at host actions. Start with a single straight-line region after a normal resume, ending before the next call that can expose the frame. Require a supported entry PC, exact incoming stack shape, no pending injection, no observation and a valid exit map on every edge. Use D5's existing host transfer to commit the new operands, locals and next event into the original frame. Validate the transfer with an escaped frame, including a local edit during the wait. Reject entry on an unknown resume site, an injected exception or an ABI without this capability. A release still needs correct handling of observation enabled during the region.
@@ -67,7 +69,7 @@ At each handoff relate the native state and the CPython activation by the **same
 * Compose over any number of host steps, including callbacks, observation and invalidation. The next entry has to establish its premises anew. Match finite event prefixes even for an operation that never completes.
 * Prove reclamation separately. Close admission to a retired generation and prove each exiting invocation releases its execution pin. Assuming existing users eventually exit, other owners release their pins and the reclaimer runs fairly, every such generation must eventually be reclaimed. Merely showing a path to reclamation from every state (`AG EF free`) permits another path that spins forever. Inject a leaked pin and require failure.
 
-Use independent stock executions and check the first different event. Carry one reviewed statement per obligation into proof checking. Bind each result to the actual build, site, generation, machine range and invocation. An unchanged result from a host-only execution provides compatibility evidence. It earns no native coverage.
+Use [D20's evidence rules](https://github.com/Yikai-Liao/v16/blob/420a7dc9e72c89db45ce60e2cdafe78b691d60d4/docs/proposals/prim-architecture/semantic-verification.md#release-evidence) for the actual build, site, generation, machine range and invocation. Compare with independent stock executions at the first different event. An unchanged result from a host-only execution provides compatibility evidence. It earns no native coverage.
 
 | Boundary | Observation and defect the test must detect |
 |---|---|
@@ -76,6 +78,14 @@ Use independent stock executions and check the first different event. Carry one 
 | Driver and cleanup | Compare immediate return, a bare yield, repeated waits, cancellation caught or propagated, `throw`, `close` and a failing cleanup. Detect missed or duplicated effects even if the final body matches. |
 | Observation and lifetime | Attach tracing or monitoring during a wait. Retain a traceback, form a cycle, drop an unstarted coroutine and re-enter from a finalizer. Compare events, warnings, weakrefs and mortal ownership against the same host build. |
 | Free threading and extensions | Run unchanged binary consumers, concurrent resumption attempts and retirement with a delayed reader. Check legal host outcomes, no stale reads, no premature unmapping and no GIL change attributable to V16. |
+
+### Retirement while the sender waits
+
+Use a real [code pool](https://github.com/Yikai-Liao/v16/blob/a808934750801e4c77792fd5392a74baa518c27e/cpp/include/substrate/runtime/code_pool.hpp#L59-L84) with an isolated dispatch slot. This schedule distinguishes a leaked execution pin from a reader that legitimately delays reclamation.
+
+1. Publish a unit computing `x + 1`. Pin it, call it on 100 and release its execution pin after the native return. Submit 101 once to a sender that waits on a Future.
+2. While the task remains suspended, remove the unit from the slot, mark it detached and release the publishing pin. With no other reader, require the [reclaim callback](https://github.com/Yikai-Liao/v16/blob/a808934750801e4c77792fd5392a74baa518c27e/cpp/src/substrate/runtime/code_pool.cpp#L686-L710) before waking the task. Repeat with an independent reader pinned across retirement. In this case require the callback only after that reader leaves. Unit reclamation need not unmap an entire shared slab.
+3. Publish a unit computing `x + 7` for the next dynamic lookup. On wake the task must obtain 108 from a fresh pin. Also leave the slot empty to force a miss, and separately cancel before wake to prohibit that second call. Require one cleanup, no second submission and balanced allocations and reclaims after draining each run.
 
 ### Executable example
 
