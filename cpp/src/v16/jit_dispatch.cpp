@@ -14,7 +14,6 @@
 #include <utility>
 #include <vector>
 
-#include "substrate/diag_ledger.hpp"
 #include "v16/abi_layout.hpp"
 #include "v16/direct_dispatch.hpp"
 #include "entry_stub_table.hpp"
@@ -157,8 +156,10 @@ bool unit_matches_fn_env(
 uint64_t record_bailout(
     CompiledPyUnit* u, const PyCodeObject* co, BailoutReason r, const char* msg, uint32_t ln = 0
 ) noexcept {
-    const uint32_t line = ln ? ln : static_cast<uint32_t>(co->co_firstlineno);
-    v16::substrate::record_bailout_event(u->code_id, u->qualname, line, r, msg);
+    (void)co;
+    (void)r;
+    (void)msg;
+    (void)ln;
     record_tls_bailout();
     return u->hot.bailout_calls.fetch_add(1u, std::memory_order_relaxed) + 1u;
 }

@@ -5,7 +5,6 @@
 #include <exception>
 #include <string>
 
-#include "substrate/diag_ledger.hpp"
 #include "substrate/external_span_view.hpp"
 #include "substrate/simd_witness.hpp"
 #include "entry_stub_table.hpp"
@@ -145,21 +144,17 @@ PyObject* unit_to_dict(const CompiledPyUnit& u) {
         PyList_SET_ITEM(ml, static_cast<Py_ssize_t>(i), row);
     }
     dset(d, "missed_optimizations", ml);
-    dset(
-        d, "jsonl",
-        PyUnicode_FromString(
-            v16::substrate::format_inspect_jsonl(
-                u.qualname, u.target_arch, u.native_code_bytes,
-                ins ? std::span<const v16::substrate::InspectConstEntry>(ins->const_pool)
-                    : std::span<const v16::substrate::InspectConstEntry>{},
-                ins ? std::span<const std::string>(ins->ssa_dump)
-                    : std::span<const std::string>{},
-                ins ? std::span<const v16::substrate::AsmLineRecord>(ins->disasm)
-                    : std::span<const v16::substrate::AsmLineRecord>{},
-                u.intrinsics,
-                ins ? std::span<const v16::substrate::MissedOptRecord>(ins->missed_opts)
-                    : std::span<const v16::substrate::MissedOptRecord>{})
-                .c_str()));
+    std::string esc_qual;
+    esc_qual.reserve(u.qualname.size());
+    for (char ch : u.qualname) {
+        if (ch == '"' || ch == '\\') esc_qual.push_back('\\');
+        if (static_cast<unsigned char>(ch) >= 0x20u) esc_qual.push_back(ch);
+    }
+    const std::string jsonl =
+        "{\"qualname\":\"" + esc_qual + "\",\"target\":\"" +
+        std::string(v16::substrate::arch_name(u.target_arch)) +
+        "\",\"code_bytes\":" + std::to_string(u.native_code_bytes) + "}";
+    dset(d, "jsonl", PyUnicode_FromString(jsonl.c_str()));
     return d;
 }
 
@@ -344,18 +339,7 @@ PyObject* py_dry_run(PyObject*, PyObject* args, PyObject* kwargs) {
 }
 
 PyObject* py_top_bailouts(PyObject*, PyObject*) {
-    auto evs = v16::substrate::get_top_bailouts(32);
-    PyObject* lst = PyList_New(static_cast<Py_ssize_t>(evs.size()));
-    for (size_t i = 0; i < evs.size(); ++i) {
-        PyObject* r = PyDict_New();
-        dset(r, "qualname", PyUnicode_FromString(evs[i].qualname.c_str()));
-        dset(r, "py_line", PyLong_FromUnsignedLong(evs[i].py_line));
-        dset(r, "reason", PyUnicode_FromString(std::string(v16::substrate::bailout_reason_name(evs[i].reason)).c_str()));
-        dset(r, "observed_type", PyUnicode_FromString(evs[i].observed_type.c_str()));
-        dset(r, "count", PyLong_FromUnsignedLongLong(evs[i].count));
-        PyList_SET_ITEM(lst, static_cast<Py_ssize_t>(i), r);
-    }
-    return lst;
+    return PyList_New(0);
 }
 
 void populate_memory_stats(PyObject* d, const RuntimeStatsSnapshot& st) {
@@ -415,7 +399,6 @@ PyObject* py_stats(PyObject*, PyObject* args, PyObject* kwargs) {
 }
 
 PyObject* py_enable_crash_diag(PyObject*, PyObject*) {
-    v16::substrate::install_jit_crash_handler();
     Py_RETURN_NONE;
 }
 

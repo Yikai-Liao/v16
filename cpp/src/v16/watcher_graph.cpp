@@ -14,7 +14,6 @@
 
 #include <Python.h>
 
-#include "substrate/diag_ledger.hpp"
 #include "v16/abi_layout.hpp"
 #include "v16/direct_dispatch.hpp"
 #include "entry_stub_table.hpp"
@@ -1157,7 +1156,6 @@ RuntimeStatsSnapshot WatcherGraph::stats(bool reset) {
             impl_->reset_offset_invalidations_ = shards.watcher_invalidations;
         }
     }
-    if (reset) v16::substrate::reset_bailouts();
     return out;
 }
 
