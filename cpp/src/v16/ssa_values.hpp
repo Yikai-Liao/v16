@@ -6,6 +6,9 @@
 
 #include "unboxed_recursion.hpp"
 
+#include <cmath>
+#include <limits>
+
 namespace v16::detail {
 
 inline constexpr int kMaxSroaFields = 16;
@@ -147,6 +150,56 @@ struct VirtualObjState {
     bool escaped = false;
 };
 
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+inline double cpython_hypot(double x, double y) noexcept {
+    double vec[2] = {std::fabs(x), std::fabs(y)};
+    const bool found_nan = std::isnan(vec[0]) || std::isnan(vec[1]);
+    double max_v = 0.0;
+    if (vec[0] > max_v) max_v = vec[0];
+    if (vec[1] > max_v) max_v = vec[1];
+    if (std::isinf(max_v)) return max_v;
+    if (found_nan) return std::numeric_limits<double>::quiet_NaN();
+    if (max_v == 0.0) return 0.0;
+    int max_e = 0;
+    std::frexp(max_v, &max_e);
+    double prefix = 1.0;
+    if (max_e < -1023) {
+        constexpr double K_DBL_MIN = std::numeric_limits<double>::min();
+        vec[0] /= K_DBL_MIN;
+        vec[1] /= K_DBL_MIN;
+        max_v /= K_DBL_MIN;
+        std::frexp(max_v, &max_e);
+        prefix = K_DBL_MIN;
+    }
+    const double scale = std::ldexp(1.0, -max_e);
+    double csum = 1.0;
+    double frac1 = 0.0;
+    double frac2 = 0.0;
+    for (int i = 0; i < 2; ++i) {
+        const double u = vec[i] * scale;
+        const double p_hi = u * u;
+        const double p_lo = std::fma(u, u, -p_hi);
+        const double s_hi = csum + p_hi;
+        const double s_lo = (csum - s_hi) + p_hi;
+        csum = s_hi;
+        frac1 += p_lo;
+        frac2 += s_lo;
+    }
+    double h = std::sqrt(csum - 1.0 + (frac1 + frac2));
+    const double p_hi = (-h) * h;
+    const double p_lo = std::fma(-h, h, -p_hi);
+    const double s_hi = csum + p_hi;
+    const double s_lo = (csum - s_hi) + p_hi;
+    csum = s_hi;
+    frac1 += p_lo;
+    frac2 += s_lo;
+    const double rem = csum - 1.0 + (frac1 + frac2);
+    h += rem / (2.0 * h);
+    return prefix * (h / scale);
+}
+
 inline void* libm_fn_ptr(LibmId id) noexcept {
     using F1 = double (*)(double);
     using F2 = double (*)(double, double);
@@ -161,7 +214,7 @@ inline void* libm_fn_ptr(LibmId id) noexcept {
         case LibmId::Floor: return reinterpret_cast<void*>(static_cast<F1>(&std::floor));
         case LibmId::Ceil:  return reinterpret_cast<void*>(static_cast<F1>(&std::ceil));
         case LibmId::Pow:   return reinterpret_cast<void*>(static_cast<F2>(&std::pow));
-        case LibmId::Hypot: return reinterpret_cast<void*>(static_cast<F2>(&std::hypot));
+        case LibmId::Hypot: return reinterpret_cast<void*>(static_cast<F2>(&cpython_hypot));
         case LibmId::Atan2: return reinterpret_cast<void*>(static_cast<F2>(&std::atan2));
         default:            return nullptr;
     }
