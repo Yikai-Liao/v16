@@ -9,44 +9,67 @@ on:
 permissions:
   contents: read
   pull-requests: read
+  checks: write
+
+concurrency:
+  group: d18-guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
-  d18-guard:
+  evaluate:
+    name: Evaluate D18 from base authority
+    if: (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'trusted-bench-governance'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    environment: d18-guard
     steps:
-      - name: Enforce D18 engine vs trusted-governance separation from base branch
+      - name: Mint isolated D18 App token when configured in main-locked environment
+        id: app-token
+        if: vars.D18_GUARD_CLIENT_ID != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          client-id: ${{ vars.D18_GUARD_CLIENT_ID }}
+          private-key: ${{ secrets.D18_GUARD_APP_PRIVATE_KEY }}
+          permission-checks: write
+
+      - name: Evaluate D18 separation & publish required check on PR head SHA
         env:
-          GH_TOKEN: ${{ github.token }}
+          READ_TOKEN: ${{ github.token }}
+          CHECK_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           bare_dir="${RUNNER_TEMP}/d18-bare.git"
           rm -rf "$bare_dir"
           git init --bare -q "$bare_dir"
-          git -C "$bare_dir" remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
-          git -C "$bare_dir" fetch -q --no-tags origin "$BASE_SHA" "+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr-head"
-          fetched_head="$(git -C "$bare_dir" rev-parse refs/remotes/origin/pr-head)"
-          if [ "$fetched_head" != "$HEAD_SHA" ]; then
+          git -C "$bare_dir" remote add origin "https://x-access-token:${READ_TOKEN}@github.com/${REPO}.git"
+          git -C "$bare_dir" fetch -q --no-tags origin "$BASE_SHA" "+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr-ref"
+          fetched_sha="$(git -C "$bare_dir" rev-parse refs/remotes/origin/pr-ref)"
+          if [ "$fetched_sha" != "$HEAD_SHA" ]; then
             git -C "$bare_dir" fetch -q --no-tags origin "$HEAD_SHA"
           fi
-          LABELS_JSON="$(gh api "repos/${REPO}/issues/${PR_NUMBER}/labels")"
+          GH_TOKEN="$READ_TOKEN" LABELS_JSON="$(gh api "repos/${REPO}/issues/${PR_NUMBER}/labels")"
           export BARE_DIR="$bare_dir"
           export LABELS_JSON
+
           python3 - << 'PY'
           import json, os, subprocess, sys
 
           bare = os.environ["BARE_DIR"]
           base = os.environ["BASE_SHA"]
-          head = os.environ["HEAD_SHA"]
+          head_sha = os.environ["HEAD_SHA"]
+          repo = os.environ["REPO"]
+          run_url = os.environ["RUN_URL"]
+          check_token = os.environ["CHECK_TOKEN"]
           raw_labels = json.loads(os.environ["LABELS_JSON"])
           labels = {item["name"] for item in raw_labels if isinstance(item, dict) and "name" in item}
 
           raw = subprocess.check_output(
-              ["git", "-C", bare, "diff", "--name-status", "-z", "-M", f"{base}...{head}"]
+              ["git", "-C", bare, "diff", "--name-status", "-z", "-M", f"{base}...{head_sha}"]
           )
           tokens = raw.split(b"\x00")
           if tokens and tokens[-1] == b"":
@@ -70,21 +93,51 @@ jobs:
                   paths.append(tokens[idx].decode("utf-8", "surrogateescape"))
                   idx += 1
 
-          touches_engine = any(
-              p.startswith(("cpp/", "python/"))
-              or p in ("CMakeLists.txt", "pyproject.toml", "uv.lock")
-              for p in paths
-          )
-          touches_trusted = any(
-              p.startswith(("bench/", ".github/", "conformance/"))
-              or p in ("policy.toml", "package.json")
-              for p in paths
-          )
-          if touches_engine and touches_trusted and "trusted-bench-governance" not in labels:
-              sys.stderr.write(
-                  "ERROR [D18]: Mixed engine (cpp/, python/, build manifests) and trusted "
-                  "governance/benchmark paths require the 'trusted-bench-governance' label or separate PRs.\n"
+          engine_paths = sorted({
+              p for p in paths
+              if p.startswith(("cpp/", "python/")) or p in ("CMakeLists.txt", "pyproject.toml", "uv.lock")
+          })
+          trusted_paths = sorted({
+              p for p in paths
+              if p.startswith(("bench/", ".github/", "conformance/")) or p in ("policy.toml", "package.json")
+          })
+          approved = "trusted-bench-governance" in labels
+          violated = bool(engine_paths and trusted_paths and not approved)
+
+          conclusion = "failure" if violated else "success"
+          if violated:
+              title = "D18 veto: mixed engine and trusted benchmark/governance changes"
+              summary = (
+                  "Unlabelled PR modifies both engine paths and trusted governance/benchmark paths.\n\n"
+                  f"- Engine paths ({len(engine_paths)}): `{', '.join(engine_paths[:10])}`\n"
+                  f"- Trusted paths ({len(trusted_paths)}): `{', '.join(trusted_paths[:10])}`\n"
+                  "- Resolution: split into separate PRs or apply the `trusted-bench-governance` label."
               )
+          else:
+              title = "D18 separation verified"
+              summary = (
+                  f"Evaluated {len(paths)} changed path(s) on `{head_sha[:12]}` "
+                  f"(engine={bool(engine_paths)}, trusted={bool(trusted_paths)}, approved_label={approved})."
+              )
+
+          payload = json.dumps({
+              "name": "d18-guard",
+              "head_sha": head_sha,
+              "status": "completed",
+              "conclusion": conclusion,
+              "details_url": run_url,
+              "output": {"title": title, "summary": summary},
+          })
+          env_check = dict(os.environ, GH_TOKEN=check_token)
+          subprocess.run(
+              ["gh", "api", "-X", "POST", f"repos/{repo}/check-runs", "-H", "Accept: application/vnd.github+json", "--input", "-"],
+              input=payload,
+              text=True,
+              env=env_check,
+              check=True,
+          )
+          if violated:
+              sys.stderr.write(f"ERROR [D18]: {title}\n")
               sys.exit(1)
-          print(f"D18 OK: paths={len(paths)} engine={touches_engine} trusted={touches_trusted}")
+          print(f"D18 OK: {summary}")
           PY

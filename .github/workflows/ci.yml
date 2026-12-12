@@ -4,7 +4,7 @@ name: CI
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
 
@@ -21,7 +21,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: read
     outputs:
       run_tests: ${{ steps.classify.outputs.run_tests }}
       run_engine: ${{ steps.classify.outputs.run_engine }}
@@ -31,20 +30,19 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Classify changed paths & enforce D18 mixed-PR governance veto
+      - name: Classify changed paths for CI & dual-ABI benchmark routing
         id: classify
         env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          FALLBACK_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
           set -euo pipefail
           has_dual="false"
-          if git cat-file -e "${HEAD_SHA}:bench/py315/catalog.toml" 2>/dev/null &&              git cat-file -e "${HEAD_SHA}:bench/py315t/catalog.toml" 2>/dev/null &&              git cat-file -e "${HEAD_SHA}:bench/plans/continuous.toml" 2>/dev/null &&              git cat-file -e "${HEAD_SHA}:bench/plans/continuous_315t.toml" 2>/dev/null; then
+          if git cat-file -e "${HEAD_SHA}:bench/py315/catalog.toml" 2>/dev/null && \
+             git cat-file -e "${HEAD_SHA}:bench/py315t/catalog.toml" 2>/dev/null && \
+             git cat-file -e "${HEAD_SHA}:bench/plans/continuous.toml" 2>/dev/null && \
+             git cat-file -e "${HEAD_SHA}:bench/plans/continuous_315t.toml" 2>/dev/null; then
             has_dual="true"
           fi
           echo "has_dual_abi=$has_dual" >> "$GITHUB_OUTPUT"
@@ -55,25 +53,13 @@ jobs:
             exit 0
           fi
 
-          LIVE_LABELS_JSON=""
-          if LIVE_LABELS_JSON="$(gh api "repos/${REPO}/issues/${PR_NUMBER}/labels" 2>/dev/null)"; then
-            export LIVE_LABELS_JSON
-          fi
-
           python3 - << 'PY' >> "$GITHUB_OUTPUT"
-          import json, os, subprocess, sys
+          import os, subprocess
 
           base = os.environ["BASE_SHA"]
-          head = os.environ["HEAD_SHA"]
-          live_raw = os.environ.get("LIVE_LABELS_JSON", "").strip()
-          if live_raw:
-              parsed = json.loads(live_raw)
-              labels = {item["name"] for item in parsed if isinstance(item, dict) and "name" in item}
-          else:
-              labels = set(json.loads(os.environ.get("FALLBACK_LABELS_JSON") or "[]"))
-
+          head_sha = os.environ["HEAD_SHA"]
           raw = subprocess.check_output(
-              ["git", "diff", "--name-status", "-z", "-M", f"{base}...{head}"]
+              ["git", "diff", "--name-status", "-z", "-M", f"{base}...{head_sha}"]
           )
           tokens = raw.split(b"\x00")
           if tokens and tokens[-1] == b"":
@@ -102,17 +88,6 @@ jobs:
               or p in ("CMakeLists.txt", "pyproject.toml", "uv.lock")
               for p in paths
           )
-          touches_trusted = any(
-              p.startswith(("bench/", ".github/", "conformance/"))
-              or p in ("policy.toml", "package.json")
-              for p in paths
-          )
-          if touches_engine and touches_trusted and "trusted-bench-governance" not in labels:
-              sys.stderr.write(
-                  "ERROR [D18]: Mixed engine (cpp/, python/, build manifests) and trusted "
-                  "governance/benchmark paths require the 'trusted-bench-governance' label or separate PRs.\n"
-              )
-              sys.exit(1)
 
           def is_doc_only(path: str) -> bool:
               if path.startswith("docs/"):
@@ -228,7 +203,7 @@ jobs:
           try:
               cases = rpc({"action": "list"})["cases"]
               assert cases, "Worker listed zero benchmark cases"
-              seed_sensitive = 0
+              insensitive = []
               checked = 0
               for case in cases:
                   cid = case["id"]
@@ -239,12 +214,18 @@ jobs:
                   r1 = rpc({"action": "batch", "case_id": cid, "batch": 1})
                   rpc({"action": "prepare", "case_id": cid, "column": col, "seed": 99991})
                   r2 = rpc({"action": "batch", "case_id": cid, "batch": 1})
-                  assert r1.get("verified") is True and r2.get("verified") is True, cid
-                  if r1["digest"] != r2["digest"]:
-                      seed_sensitive += 1
+                  if r1.get("verified") is not True or r2.get("verified") is not True:
+                      raise RuntimeError(f"Unverified batch result for {cid}: seed1={r1}, seed99991={r2}")
+                  if r1["digest"] == r2["digest"]:
+                      insensitive.append(cid)
                   checked += 1
-              assert checked > 0 and seed_sensitive > 0, (checked, seed_sensitive)
-              print(f"Canary seed=99991 verified across {checked} serial cases ({seed_sensitive} seed-sensitive)")
+              if checked == 0:
+                  raise RuntimeError("Worker exposed zero @serial cases for seed-sensitivity smoke check")
+              if insensitive:
+                  raise RuntimeError(
+                      f"Seed-insensitive @serial workload(s) failed seed=1 vs seed=99991 canary: {', '.join(insensitive)}"
+                  )
+              print(f"Canary seed=99991 verified per-case across all {checked} @serial workloads")
           finally:
               proc.stdin.close()
               proc.wait(timeout=10)
@@ -283,7 +264,7 @@ jobs:
     uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@main
     with:
       runner: ubuntu-24.04-arm
-      apt-packages: libhwy-dev
+      apt-packages: libhwy-dev util-linux
 
   pr-benchmarks-py315:
     if: github.event_name == 'pull_request' && needs.scope.outputs.run_engine == 'true' && needs.scope.outputs.has_dual_abi == 'true'
@@ -296,134 +277,26 @@ jobs:
     with:
       runner: ubuntu-24.04-arm
       language: py315
-      apt-packages: libhwy-dev
+      plan: continuous
+      python-version: "3.15"
+      lane: py315
+      apt-packages: libhwy-dev util-linux
 
-  pr-benchmarks-py315t-measure:
+  pr-benchmarks-py315t:
     if: github.event_name == 'pull_request' && needs.scope.outputs.run_engine == 'true' && needs.scope.outputs.has_dual_abi == 'true'
     needs: [governance, scope]
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 25
-    permissions:
-      contents: read
-    outputs:
-      kind: ${{ steps.prep.outputs.kind }}
-      project: ${{ steps.prep.outputs.project }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Install native packages
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang pkg-config ccache libhwy-dev util-linux
-      - name: Setup ccache
-        uses: hendrikmuhs/ccache-action@v1.2
-        env:
-          CCACHE_DIR: ${{ runner.temp }}/ccache
-        with:
-          variant: ccache
-          max-size: 1G
-          key: bench-ccache-ubuntu-24.04-arm-py315t-${{ github.repository }}
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-      - name: Provision Python 3.15t via uv
-        run: uv python install 3.15t
-      - uses: Yikai-Liao/foundry/.github/actions/setup-foundry@main
-        with:
-          foundry-ref: main
-          with-bun: "false"
-      - name: Prepare and measure single-shard free-threaded paired gate (read-only)
-        id: prep
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          CC: clang
-          CXX: clang++
-          CCACHE_DIR: ${{ runner.temp }}/ccache
-          CMAKE_C_COMPILER_LAUNCHER: ccache
-          CMAKE_CXX_COMPILER_LAUNCHER: ccache
-          CCACHE_NOHASHDIR: "true"
-          CCACHE_SLOPPINESS: "pch_defines,time_macros,locale"
-          TMPDIR: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          runner_work="$(dirname "$RUNNER_TEMP")"
-          case "$GITHUB_WORKSPACE" in
-            "$runner_work"/*) export CCACHE_BASEDIR="$runner_work" ;;
-            *) export CCACHE_BASEDIR="$GITHUB_WORKSPACE" ;;
-          esac
-          baseline=$(git merge-base "$BASE_SHA" HEAD)
-          out=$(foundry continuous prepare "$baseline" --lang py315t --plan continuous_315t --out bench/results/prepared-315t)
-          kind=$(node -e 'console.log(JSON.parse(process.argv[1]).result.kind)' "$out")
-          project=$(node -e 'console.log(JSON.parse(process.argv[1]).result.project)' "$out")
-          echo "kind=$kind" >> "$GITHUB_OUTPUT"
-          echo "project=$project" >> "$GITHUB_OUTPUT"
-          if [ "$kind" = "ready" ]; then
-            chmod +x bench/results/prepared-315t/bin/baseline/worker bench/results/prepared-315t/bin/current/worker
-            foundry continuous measure bench/results/prepared-315t --shard "1/1" --require-aslr-off --out bench/results/paired-shard-1
-            rm -rf bench/results/prepared-315t/bin
-          fi
-      - uses: actions/upload-artifact@v4
-        if: steps.prep.outputs.kind == 'ready'
-        with:
-          name: py315t-prepared-${{ github.run_attempt }}
-          path: |
-            bench/results/prepared-315t/
-            !bench/results/prepared-315t/bin/**
-          retention-days: 7
-      - uses: actions/upload-artifact@v4
-        if: steps.prep.outputs.kind == 'ready'
-        with:
-          name: py315t-shards-${{ github.run_attempt }}
-          path: |
-            bench/results/paired-shard-1/
-            !bench/results/paired-shard-1/bin/**
-          retention-days: 14
-
-  pr-benchmarks-py315t-report:
-    needs: [pr-benchmarks-py315t-measure]
-    if: always() && !cancelled() && needs.pr-benchmarks-py315t-measure.result != 'skipped'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
     permissions:
       contents: write
       checks: write
       pull-requests: write
-    steps:
-      - uses: Yikai-Liao/foundry/.github/actions/setup-foundry@main
-        with:
-          foundry-ref: main
-          with-bun: "false"
-      - uses: actions/download-artifact@v4
-        if: needs.pr-benchmarks-py315t-measure.outputs.kind == 'ready' && needs.pr-benchmarks-py315t-measure.result == 'success'
-        with:
-          name: py315t-prepared-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/prepared-315t
-      - uses: actions/download-artifact@v4
-        if: needs.pr-benchmarks-py315t-measure.outputs.kind == 'ready' && needs.pr-benchmarks-py315t-measure.result == 'success'
-        with:
-          name: py315t-shards-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/shards-315t
-      - name: Publish 3.15t Check Run, SVGs & PR report
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          PREP_KIND: ${{ needs.pr-benchmarks-py315t-measure.outputs.kind }}
-          PROJECT_ID: ${{ needs.pr-benchmarks-py315t-measure.outputs.project }}
-          MEASURE_RES: ${{ needs.pr-benchmarks-py315t-measure.result }}
-        run: |
-          set -euo pipefail
-          if [ "$PREP_KIND" = "no-baseline" ]; then
-            foundry continuous publish-pr               --no-baseline               --project "$PROJECT_ID"               --out "${RUNNER_TEMP}/report-315t"               --pr "$PR_NUMBER"               --sha "$HEAD_SHA"               --publish
-          elif [ "$MEASURE_RES" != "success" ]; then
-            echo "3.15t prepare or measure failed (kind=${PREP_KIND}, result=${MEASURE_RES})." >&2
-            exit 1
-          else
-            foundry continuous publish-pr               --prepared "${RUNNER_TEMP}/prepared-315t"               --shards "${RUNNER_TEMP}/shards-315t"               --out "${RUNNER_TEMP}/report-315t"               --pr "$PR_NUMBER"               --sha "$HEAD_SHA"               --publish
-          fi
+    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@main
+    with:
+      runner: ubuntu-24.04-arm
+      language: py315t
+      plan: continuous_315t
+      python-version: "3.15t"
+      lane: py315t
+      apt-packages: libhwy-dev util-linux
 
   main-benchmarks-legacy:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.scope.outputs.has_dual_abi != 'true'
@@ -433,111 +306,34 @@ jobs:
     uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@main
     with:
       runner: ubuntu-24.04-arm
-      apt-packages: libhwy-dev
+      apt-packages: libhwy-dev util-linux
 
-  main-benchmarks-dual:
+  main-benchmarks-py315:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.scope.outputs.has_dual_abi == 'true'
     needs: [governance, scope]
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
     permissions:
       contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - lang: py315
-            python: "3.15"
-            plan: continuous
-          - lang: py315t
-            python: "3.15t"
-            plan: continuous_315t
-    name: Main Anchor Tracking (${{ matrix.lang }})
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Install native packages
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang pkg-config ccache libhwy-dev util-linux
-      - name: Setup ccache
-        uses: hendrikmuhs/ccache-action@v1.2
-        env:
-          CCACHE_DIR: ${{ runner.temp }}/ccache
-        with:
-          variant: ccache
-          max-size: 1G
-          key: bench-ccache-ubuntu-24.04-arm-${{ matrix.lang }}-${{ github.repository }}
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-      - name: Provision Python ${{ matrix.python }} via uv
-        run: uv python install "${{ matrix.python }}"
-      - uses: Yikai-Liao/foundry/.github/actions/setup-foundry@main
-        with:
-          foundry-ref: main
-          with-bun: "false"
-      - name: Measure shuffled blocks on ${{ matrix.lang }} (${{ matrix.plan }})
-        env:
-          CC: clang
-          CXX: clang++
-          CCACHE_DIR: ${{ runner.temp }}/ccache
-          CMAKE_C_COMPILER_LAUNCHER: ccache
-          CMAKE_CXX_COMPILER_LAUNCHER: ccache
-          CCACHE_NOHASHDIR: "true"
-          CCACHE_SLOPPINESS: "pch_defines,time_macros,locale"
-          TMPDIR: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          runner_work="$(dirname "$RUNNER_TEMP")"
-          case "$GITHUB_WORKSPACE" in
-            "$runner_work"/*) export CCACHE_BASEDIR="$runner_work" ;;
-            *) export CCACHE_BASEDIR="$GITHUB_WORKSPACE" ;;
-          esac
-          foundry compare peers --lang "${{ matrix.lang }}" --plan "${{ matrix.plan }}" --blocks 9 --out "bench/results/main-peers-${{ matrix.lang }}"
-      - name: Publish ${{ matrix.lang }} history to isolated benchmark-data/${{ matrix.lang }} namespace
-        env:
-          GH_TOKEN: ${{ github.token }}
-          LANE: ${{ matrix.lang }}
-          BUNDLE_DIR: bench/results/main-peers-${{ matrix.lang }}
-        run: |
-          set -euo pipefail
-          gh auth setup-git
-          hist_dir="${RUNNER_TEMP}/benchmark-data-${LANE}"
-          bundle_abs="$(cd "$BUNDLE_DIR" && pwd)"
-          for attempt in 1 2 3; do
-            rm -rf "$hist_dir"
-            git init -q "$hist_dir"
-            cd "$hist_dir"
-            git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@main
+    with:
+      runner: ubuntu-24.04-arm
+      language: py315
+      plan: continuous
+      python-version: "3.15"
+      lane: py315
+      namespace: py315
+      apt-packages: libhwy-dev util-linux
 
-            status=0
-            git ls-remote --exit-code --heads origin benchmark-data >/dev/null 2>&1 || status=$?
-            if [ "$status" -eq 0 ]; then
-              git fetch --depth=1 origin benchmark-data
-              git checkout -f -B benchmark-data FETCH_HEAD
-              git clean -fdq
-            elif [ "$status" -eq 2 ]; then
-              git checkout --orphan benchmark-data
-              git rm -rf --quiet --ignore-unmatch .
-              git clean -fdq
-            else
-              exit 1
-            fi
-
-            mkdir -p "${hist_dir}/${LANE}"
-            foundry continuous publish-history "$bundle_abs" "${hist_dir}/${LANE}"
-            git add -A
-            if git diff --cached --quiet; then
-              break
-            fi
-            git commit -s -m "chore(bench): record main ${LANE} anchor tracking (${GITHUB_SHA:0:7})"
-            if git push origin HEAD:refs/heads/benchmark-data; then
-              break
-            fi
-            [ "$attempt" != 3 ] || exit 1
-          done
+  main-benchmarks-py315t:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.scope.outputs.has_dual_abi == 'true'
+    needs: [governance, scope]
+    permissions:
+      contents: write
+    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@main
+    with:
+      runner: ubuntu-24.04-arm
+      language: py315t
+      plan: continuous_315t
+      python-version: "3.15t"
+      lane: py315t
+      namespace: py315t
+      apt-packages: libhwy-dev util-linux
