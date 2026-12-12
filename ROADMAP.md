@@ -1,6 +1,16 @@
 # Roadmap
 
-This page tracks unfinished work and its acceptance conditions. Current 0.x guarantees live in [shared semantics](conformance/semantics.md) and [the engine reference](docs/design/engine.md); the finalized v2 architecture, CPython 3.15/3.15t SWAR ABI bridge, and module boundaries live in [architecture v2](docs/design/architecture-v2.md). Delete an item once it lands or is rejected.
+The [unified `v16::prim` proposal](docs/proposals/prim-architecture/README.md) directs new compiler work. Current 0.x guarantees live in [shared semantics](conformance/semantics.md) and [the engine reference](docs/design/engine.md).
+
+## Continuation acceptance
+
+- Preserve aliases in differential runs and distinguish native coverage from fallback.
+- Demonstrate [recovery after a visible store](docs/proposals/prim-architecture/verification-and-benchmarks.md#13-continuation-acceptance) on a scalar path before applying the same test to strip execution.
+- Qualify frame support separately for each ABI and report the effect of first-exit position on paired timings.
+
+---
+
+The remaining sections record the [superseded v2 plan](docs/design/architecture-v2.md) for historical reference.
 
 ## PR Workflow and Sequencing
 

@@ -1,6 +1,6 @@
 # V16 v2 Architecture, CPython 3.15/3.15t SWAR ABI Bridge, and Interface Specification
 
-This document owns the finalized V16 v2 architecture, `v16_substrate` v2 boundaries, `_v16` modular compiler seams, public `python/v16/` interface contract, byte-verified CPython 3.15/3.15t 48 B SWAR ABI bridge, per-thread `dct8_heap_t` Mode 1 / Mode 2 lifecycle, retained-copy drift registry, and PR-scoped Phase 1–3 plan. The current 0.x implementation is documented in [the engine reference](engine.md), semantic guarantees live in [shared semantics](../../conformance/semantics.md), and phase tracking lives in [the roadmap](../../ROADMAP.md).
+This historical plan has been superseded by the [unified `v16::prim` proposal](../proposals/prim-architecture/README.md). For the current 0.x implementation see [the engine reference](engine.md) and [shared semantics](../../conformance/semantics.md).
 
 ## 1. North-Star Strategy and Five Hard Engineering Rules
 
