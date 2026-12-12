@@ -4,19 +4,22 @@ This directory specifies the target architecture for V16 across stock `CPython 3
 
 **The first acceptance test is an exit after a visible write.** A native prefix and its boxed continuation must together produce exactly one Python execution. The continuation either performs the next operation or delivers an error from an operation that already ran. Every optimization must supply the same evidence at this boundary. Start with the [executable example and acceptance criteria](verification-and-benchmarks.md#13-continuation-acceptance).
 
+**Verification spans the whole compiler.** [D20](semantic-verification.md) requires both safe machine execution and preservation of Python behavior. It links each claim to proofs, deployed code, independent observations and a test that detects a broken assumption.
+
 The version matrix, code budgets, latencies and speedups in this proposal are design targets unless accompanied by measurements. Report native coverage separately from semantic agreement, including paths that still require interpreter entry.
 
 ## 1. Proposal Map (Single Owner per Fact)
 
 | Document | Scope and Decisions Owned |
 |---|---|
-| [README.md](README.md) | Architectural overview, complete **D1–D19** decision ledger, First-Principles Naming Charter, full `cpp/` + `python/v16/` + `bench/` layout, retired legacy module list, and per-layer SLOC budget |
+| [README.md](README.md) | Architectural overview, complete **D1–D20** decision ledger, First-Principles Naming Charter, full `cpp/` + `python/v16/` + `bench/` layout, retired legacy module list, and per-layer SLOC budget |
 | [prim-ir-and-abi.md](prim-ir-and-abi.md) | **D1, D6, D7**: `<substrate/prim/ir.hpp>`, `<substrate/prim/ssa_builder.hpp>`, `rep_pair_table`, orthogonal SSA primitives and `val_rep` tags, Template Instantiation Firewall, two-tier container algebra, three-domain `borrow_kind`, and `<substrate/abi.hpp>` |
 | [runtime-and-deopt.md](runtime-and-deopt.md) | **D2, D3, D4, D5**: Four-state function lifecycle, 7-runtime (`3.12 ~ 3.16t` + `PUBLIC_FALLBACK`) compatibility matrix, type-stable `unit_header_pool` & `compiled_unit` layout, `dep_snapshot` `pinned_consts[]`, 4-slot `sig_table` + `tuple_ret_abi`, `code_slab` layout and exit stubs, `prim::resume_boxed`, `exc_range`, and `cpython_core_island.cpp` |
 | [observability-and-debugging.md](observability-and-debugging.md) | **D8–D13**: `<substrate/debug.hpp>` (`~90 Core SLOC`), `<substrate/prim/stepper.hpp>`, dual-track Python/`prim` stepping, prologue/epilogue-exact `.eh_frame` + FP unwinding, append-only `sym_arena` + `CPUPROFILE` subpage quarantine, `v16` & `v16.debug` Python/CLI/LLDB interfaces, and tail-amplification attribution |
 | [verification-and-benchmarks.md](verification-and-benchmarks.md) | **D14–D19**: Six global hard invariants, crown-path `composite_strip_deopt_315t` walkthrough, 4-layer race & deopt verification, full **65-case (`#1..#65`) / 165-extended** authoritative benchmark catalog, Foundry dual-ABI TOML configs, and 4-tier CI/CD gates |
+| [semantic-verification.md](semantic-verification.md) | **D20** owns the two top-level theorems, proof boundaries, leanker integration, test admission and release evidence |
 
-## 2. Master Architectural Decision Ledger (D1–D19)
+## 2. Master Architectural Decision Ledger (D1–D20)
 
 | ID | Architectural Decision | Core Invariant Enforced |
 |---|---|---|
@@ -34,11 +37,12 @@ The version matrix, code budgets, latencies and speedups in this proposal are de
 | **D12** | `~90 Core SLOC` append-only `sym_arena` (`v16_copy_sym_records`) + `CPUPROFILE` subpage quarantine + offline `python/v16/` `pprof`/`JITDUMP`/`_lldb.py` | Zero C++ Mach-O/ELF/protobuf serializers; `1-to-1` `PC -> function` bijection for timeless `.prof` and `[load_mono_ns, unload_mono_ns)` for `JITDUMP` |
 | **D13** | Zero-heap `cold_reject_buckets[16]` + `compile_metrics` ([debug ABI owner](observability-and-debugging.md)) + per-cause tail attribution | Report exit frequency and remaining work separately without hot counter instructions or a global profiling mutex |
 | **D14** | Single-registry (`suites/_registry.py`) three-segment Foundry IDs + `--lang py315 --plan continuous` (`60 @serial`) / `--lang py315t --plan continuous_315t` (`10 ft_core`, [shard owner](verification-and-benchmarks.md#52-schema-valid-dual-abi-foundry-toml-contracts)) + `165` extended matrix + pure baseline-seeding PR | `100%` Case-ID intersection in Foundry `continuous.ts`; physical isolation between mutually exclusive `cp315` and `cp315t` `.venv` builds |
-| **D15** | Zero-`addaudithook` timing `worker.py` (`< 95` lines, lazy per-op import) + Tier-0 `audit_conformance.py` routed by `BuildCapabilityContext` | Eliminates `3.52x` `sys.addaudithook` distortion while proving `0` dynamic code events, `0` temporary loop allocations, and `0` loop `box`/`unbox` ops |
+| **D15** | Zero-`addaudithook` timing `worker.py` (`< 95` lines, lazy per-op import) + Tier-0 `audit_conformance.py` routed by `BuildCapabilityContext` | Keep audit hooks out of timed execution. Report observed events, allocations and loop conversions on the exercised paths |
 | **D16** | Stratified 9-block interleaved subprocess reference efficiency $\eta_{\text{ref}} = T_{\text{cpp-o3}} / T_{\text{v16}}$ across 20 compute-isomorphic cases | Honest subprocess-isolated C++20 `-O3` efficiency and `Speedup / 1k Core SLOC` tracking stratified by `(uarch, isa, compiler, abi)` |
 | **D17** | Same-core 31-pair `zero_tax_veto.py` (`median <= 1.005x`, CI99 `high <= 1.015x`) + `verify_bundle_gates.py` (`3.5%` / `1/0.965` CI99 veto, `Δhot_code_bytes <= +15%`) | Closes Foundry's default `±5%` paired deadzone, excludes `zero_tax_lifecycle` from positive geomean, and publishes Loci Sketch PR previews |
 | **D18** | Recursive `policy.toml` `"bench/**/*.py"` & `"bench/cpp/**/*.cpp"` globs + mixed `cpp/**` + `TRUSTED_BENCH_PATHS` hard governance veto | Blocks unlabelled benchmark edits bundled inside compiler PRs |
 | **D19** | Eligibility-contracted 4-way semantic-preserving AST `adversarial_canary.py` normalized against same-variant `cpython` | Detects hidden benchmark overfitting and shape narrowing without breaking keyword calls or penalizing `+576 B` CPython short-leaf frame constants |
+| **D20** | [Verify Python behavior and execution safety](semantic-verification.md) from entry through code reclamation | State the assumptions and distinguish a model proof, a checked compilation and a guarantee for every future output. |
 
 ## 3. First-Principles Naming Charter
 
