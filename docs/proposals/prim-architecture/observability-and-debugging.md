@@ -156,7 +156,7 @@ Hot native code emits **`0` counter instructions**. Cold rejections increment pe
 | Large cumulative boxed work | A costly suffix or frequent exits. Use the cause and mean to distinguish them | Apply [D3's eligibility rule](runtime-and-deopt.md#22-sharded-fn_meta-immutable-dep_snapshot-4-slot-sig_table-and-tuple_ret_abi) before recompiling |
 | `rc_ops_survived / max(1, prim_nodes_final) > 0.15` | Borrow ends at a poll or suspending call | Test whether an invariant scalar or a [proved private object](prim-ir-and-abi.md#ownership-across-edges) can span the interval |
 | `virt_commits_emitted > 0 && virt_allocs_elided == 0` | `alloc_virt` escaped on a non-cold edge | Sink `commit_virt` along dominator cold cutpoint edges |
-| `strip_mode == V16_STRIP_MODE_HAZARD_SCALAR` | Non-integral byte stride (`stride % elem_size != 0`), unaligned base, shifted/mixed-width write overlap, `stride < 0` (`mv[::-1]`), non-unit write stride, or gather-index overflow routed at `stream_kernel` entry to byte-accurate `bb_scalar_hdr(0)` | Align buffer strides to integral `elem_size` multiples and separate aliased input/output spans to promote back to `FULL_SIMD` / `STRIDED_GATHER` |
+| `strip_mode == V16_STRIP_MODE_HAZARD_SCALAR` | A valid direct view lacks a proved vector schedule | Check [the access proof and actual read group](prim-ir-and-abi.md#strip-legality-and-recovery) before changing the width or layout |
 | `spilled_vregs > 8` or `hot_code_bytes > 4096` | Register pressure or hot subpage I-cache footprint | Rematerialize constants/addresses and verify cold micro-stubs reside in the shared [`code_slab` exit section](runtime-and-deopt.md#3-2-mib-code_slab-layout-8-b11-b-exit-stubs-and-tbz-relaxation-d4) |
 
 ### Where execution went
