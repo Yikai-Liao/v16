@@ -120,11 +120,34 @@ These layers cover lifecycle and recovery within [D20’s compiler-wide verifica
 
 ## 3. Continuous Performance Monitoring Decisions (D14–D19) and Capability Routing
 
-- **Pure Baseline-Seeding PR First (D14)**: Because Foundry `src/benchkit/continuous.ts:85-90` intersects current and baseline Case IDs (`currInv ∩ baseInv`), the new three-segment suite (`<operation>/<workload>/<regime>@<execution>`) lands first in a **zero-`cpp/` governance PR** (validated on PR CI by Tier-0 `< 35 s` `worker.py --smoke`, with `main` baseline data seeded automatically on merge by Tier-2 `main-benchmarks.yml`) so every subsequent compiler PR has a `100%` paired Case-ID intersection without exceeding the maintenance CI budget.
-- **Physical Dual-ABI Isolation (D14)**: Foundry `--lang` and `--plan` isolate mutually exclusive CPython ABIs and per-lane shard counts ([plan owner](#52-schema-valid-dual-abi-foundry-toml-contracts)) into `bench/py315/catalog.toml` (`uv_args = ["--python", "3.15"]`, `--plan continuous`, `60 @serial` cases) and `bench/py315t/catalog.toml` (`uv_args = ["--python", "3.15t"]`, `--plan continuous_315t`, `regime = "ft_core"`, `5 @t4 + 5 @serial = 10` cases); `extended.toml` runs all `165` cases across `9` shuffled blocks.
+Apply these requirements to the [selected cases](#52-schema-valid-dual-abi-foundry-toml-contracts). They describe acceptance. A tool name, dry run or green workflow is insufficient without the required artifacts.
+
 - **Interpreter identity.** For the stock column run a separate process without V16, with `PYTHON_JIT=0` set before startup on builds supporting it. Match interpreter build, GIL mode, flags and input in the V16 process. Record build, actual GIL state and, where exposed, `sys._jit.is_available()` and `sys._jit.is_enabled()`. Label missing APIs as unknown. Keep any enabled-JIT experiment separate. [CPython 3.15 documents its experimental JIT](https://docs.python.org/3.15/whatsnew/3.15.html#upgraded-experimental-jit-compiler). The withdrawn [PEP 836](https://peps.python.org/pep-0836/) targeted 3.16.
-- **Zero-Hook Timing Worker & `BuildCapabilityContext` (D15)**: `bench/python/worker.py` (`< 95` lines) never calls `sys.addaudithook` (`interp->audit_hooks == NULL`) and lazy-imports only `suites.<operation>`. `suites/_registry.py` owns `PRIM_OBLIGATION_MAP` (static inventory of intended `(prim_op, val_rep)` uses, subject to [D20](semantic-verification.md#release-evidence)) and routes causal assertions by `(producer, BuildCapabilityContext(abi, island, debug))` across [`compile_metrics`](observability-and-debugging.md) (in-worker `verify()`) vs Tier-0 `audit_conformance.py` (`audit_armed`, `tracemalloc`, `v16.debug.snapshot`).
-- **Stratified Reference Efficiency & Exact `3.5%` / Zero-Tax Gates (D16–D19)**: `main` tracks $\eta_{\text{ref}} = T_{\text{cpp-o3}} / T_{\text{v16}} \in (0, +\infty)$ across the `20` compute-isomorphic cases stratified by `(uarch, isa, compiler, abi)`. PR CI runs `zero_tax_veto.py` (`31` same-core `AB/BA` pairs on uncompiled cold paths: `median <= 1.005x`, CI99 `high <= 1.015x`, excluded from positive geomean) and `verify_bundle_gates.py` (CI99 `low <= 1.035` latency / `low <= 1 / 0.965 = 1.03627` throughput, `Δhot_code_bytes <= +15%`, `3.15t` `@t4/@serial >= 3.4x`, plus `foundry preview --publish`), backed by recursive `policy.toml` `"bench/**/*.py"` globs, a hard mixed-PR governance veto, and 4-way semantic-preserving AST `adversarial_canary.py`.
+- **Timing and observation (D15).** Run the [worker](../../../bench/python/worker.py) without audit, allocator, trace or forced-exit instrumentation. Use a separate matched run for verification. Bracket the target activation before the reference or verification calls. Use its code generation, actual entry, source site, outcome and enabled capability to attribute a delta. A missing counter, a process-wide total or a constant digest cannot demonstrate execution. The [inventory check](../../../bench/tools/audit_conformance.py) compares registered operations and representations. Require independent [D20 evidence](semantic-verification.md#release-evidence) for reachable behavior, including non-entry.
+- **Comparable work (D16).** Before reporting `T_cpp / T_v16` or speedup per thousand Core lines, match generated inputs, setup, copies, conversions, exceptions, output and timed boundaries. Stratify by machine, ISA, compiler, build, ABI and GIL state. Show cold first result and warmed execution separately. The [C++ stream](../../../bench/cpp/bench_ref.cpp) synthesizes values by index. The [Python stream](../../../bench/python/suites/strip_simd.py) builds an array and reads a view. An equal result can support a whole-task comparison while saying nothing about relative gather efficiency. Label the claim accordingly.
+- **Work units.** Specify conserved logical work per input. For a direct transform of `N` elements of width `w`, one read and one write give `2*N*w` payload bytes, even in place. This excludes generation and output copies. Keep byte widths, skipped elements and variable work explicit. Do not call this measured bus traffic. Composite list or object workloads without a defensible byte count need a different metric before pooling.
+
+### What a gate can conclude
+
+For each valid workload and deployment stratum compute paired elapsed-time ratios `current / baseline` at equal work. For throughput this is the reciprocal speed ratio. Use the plan's matched pairs and declare thresholds, sample count, exclusion criteria and retry policy before collecting data. Keep pair order, raw times, batch, build and machine details. Investigate order effects and [layout bias](https://web.eecs.umich.edu/~weimerw/2022-481F/readings/producing-wrong-data.pdf). A noisy or drifting run is inconclusive. Never rerun until green.
+
+For the [median interval](../../../bench/tools/zero_tax_veto.py) assume independent observations of a common continuous distribution. The number below its median is `Binomial(n, 1/2)`. Choose the largest nonnegative `k` with `2 * P(X <= k) <= 0.01`. Use 1-based ranks `k+1` and `n-k`. This gives ranks 3 and 14 for 16 pairs, 8 and 24 for 31. Justify independence and stationarity or report the violated assumptions. These are per-case intervals. A simultaneous suite claim requires its own error control.
+
+| Evidence for an upper limit `L` | Conclusion |
+|---|---|
+| Missing or invalid required evidence | Incomplete. Block the affected claim and name the missing records. |
+| Lower endpoint above `L` | Confirmed regression under the stated model. Veto. |
+| Upper endpoint at or below `L` | Within budget at that precision, subject to all other gates. |
+| Otherwise | Inconclusive. Preserve the non-veto result separately. No compliance or speedup claim. |
+
+Keep the positive-case limits `1.035` for latency and `1/0.965` for throughput. [The current veto](../../../bench/tools/verify_bundle_gates.py) uses the **lower** endpoint. With 13 ratios of 1 and three of 1.4 the interval is `[1, 1.4]`. It does not trip the veto. It cannot show compliance. Require an upper endpoint below 1 for a directional improvement claim. Report all cases, including losses and unknowns. Do not drop missing cases from a declared aggregate.
+
+- Exclude the lifecycle dimension from the positive geomean. Report the [same-core toggle](../../../bench/tools/zero_tax_veto.py) separately with 31 alternating pairs, median at most `1.005` and upper endpoint at most `1.015`. Both sides import V16. Also compare with a genuine stock process. Prove the selected leaves stayed uncompiled and unattached throughout.
+- Require comparable hot bytes on both sides for the `+15%` gate. Total bytes are a different quantity. An absent field is missing evidence. A zero baseline requires explicit absolute accounting. For cases 47 and 48 verify both executions, equal total work, actual parallelism and the same free-threaded build. Apply the limits in their rows. Two absent executions are still missing.
+
+### What a variant proves
+
+For [each transformation](../../../bench/tools/adversarial_canary.py), establish applicability before running it. Check scope and capture including comprehensions, fresh names, annotation and frame observation, keyword binding, descriptor dispatch and class creation effects. Exclude and report unsupported shapes. Keep the same transformed input on stock and candidate. Separately verify the intended relation to the original, including effects and errors. Confirm the changed site actually ran, for example that sibling instances reached the dispatch. Then inspect the selected mechanism and compare paired performance. Matching final values alone cannot expose a lost specialization. Include a negative control with a deliberately disabled optimization in an isolated test build.
 
 ## 4. Complete 10-Dimension · 65-Mechanism (`70` PR · `165` Extended) Benchmark Catalog
 
@@ -187,7 +210,7 @@ In untimed call controls, let argument evaluation replace the class method and c
 | 23 | `object_layout_sroa/property_descriptor/pr_core@serial` | Pure Python `@property` getter/setter updates | Inlined under `tp_getattro == PyObject_GenericGetAttr` (getter) and `tp_setattro == PyObject_GenericSetAttr` + `_PyObject_GetManagedDict(obj) == NULL` (setter, preserving custom `__setattr__` and watched `__dict__`) + `guard_epoch(tp_version_tag)` with callback-free/frame-pure body and queue-free atomic-leaf old-value release proof | `v16`, `cpython` |
 | 24 | `object_layout_sroa/virtual_obj_zero_escape/pr_core@serial` | Per-iteration `Vec2(x, y)` rotation & dot product (`100%` non-escaping `#17 alloc_virt`) | `[Metrics]` `virt_allocs_elided >= 1 && virt_commits_emitted == 0` | `v16`, `cpython`, `cpp-o3` |
 | 25 | `object_layout_sroa/virtual_obj_cold_escape_alias/pr_core@serial` | `b = a` aliased short-lived object escaping on `~0.5%` cold branch (`#18 commit_virt`) | `[Metrics]` `virt_allocs_elided >= 1`; `100%` of escaped pairs satisfy `escaped_a is escaped_b` | `v16`, `cpython` |
-| 26 | `object_layout_sroa/comprehension_2level_deforest/pr_core@serial` | Proven order-preserving, bounded-state PEP 709 1- and 2-level nested/chained comprehension reduction (`sum([g(y) for x in xs for y in f(x)])`) | `[Tier0-Alloc]` cumulative `PyMem_SetAllocator` `total_pylist_alloc_events == 0` during timed call (catches allocate-and-free temporaries) | `v16`, `cpython` |
+| 26 | `object_layout_sroa/comprehension_2level_deforest/pr_core@serial` | Proven order-preserving, bounded-state PEP 709 1- and 2-level nested/chained comprehension reduction (`sum([g(y) for x in xs for y in f(x)])`) | `[Tier0-Alloc]` Scoped allocation events in a matched untimed run. Require zero intermediate list allocations, including allocate-and-free temporaries | `v16`, `cpython` |
 
 *`extended.toml` (+7 = **14**)*: `split_to_combined_dk_deopt`, `del_attr_survival`, `multiple_inheritance_slots`, `custom_getattr_reject_guard`, `deep_nested_virt_struct`, `dict_inline_values_overflow`, `public_fallback_peer_ratio`.
 
@@ -211,7 +234,7 @@ In untimed call controls, let argument evaluation replace the class method and c
 | 33 | `strip_simd/pep3118_f64/short_64@serial` | [Transform](../../../bench/python/suites/strip_simd.py) 64 doubles into a separate destination. At 8 bytes per element the kernel reads 512 bytes and writes 512 bytes | Confirm `FULL_SIMD` on the eligible case and charge entry, access and release costs | `v16`, `cpython`, `cpp-o3` |
 | 34 | `strip_simd/pep3118_f64/strip_256k@serial` | `262,144`-element transform. Establish legal access independently of length | Require `FULL_SIMD` for the eligible private case. Test that an outstanding export alone never authorizes `ALLOW_THREADS` | `v16`, `cpython`, `cpp-o3` |
 | 35 | `strip_simd/pep3118_f32/pr_core@serial` | `array('f')` `f32` streaming transform and finite write-back (`val_rep::f32`) | `[Metrics]` `strip_mode == V16_STRIP_MODE_FULL_SIMD` | `v16`, `cpython`, `cpp-o3` |
-| 36 | `strip_simd/pep3118_narrow_ints_bitmap/pr_core@serial` | `i8 / u8 / i16 / i32` narrow RMW + Arrow validity bitmap (`130,560 B/call`) | Zero narrow write-back overflow; SHA-256 matches `cpp-o3` | `v16`, `cpython`, `cpp-o3` |
+| 36 | `strip_simd/pep3118_narrow_ints_bitmap/pr_core@serial` | Four 1,024-element transforms with widths 1, 1, 2 and 4 bytes on the target, plus a 128-byte validity bitmap | Verify platform widths. Count 16,384 element payload bytes and report bitmap output separately from its data-dependent updates. Reject the [registered](../../../bench/python/suites/_registry.py) `130560` as a throughput denominator without an independent derivation. Check outputs against both peers | `v16`, `cpython`, `cpp-o3` |
 | 37 | `strip_simd/pep3118_f64/inplace_alias@serial` | Pure exact in-place stream `buf[:] = a * buf + c` (`EXACT_INPLACE_ALIAS`) | `[Metrics]` `strip_mode == V16_STRIP_MODE_INPLACE_SIMD` | `v16`, `cpython`, `cpp-o3` |
 | 38 | `strip_simd/pep3118_f64/hazard_overlap@serial` | Test `+1` overlap and reverse reads separately. Add direct misaligned and non-integral strides in untimed controls | Expect ordered `HAZARD_SCALAR` on supported direct hazards. Vary `d` over negative, zero, `1`, `g-1`, `g` and `g+1`. Verify actual read groups and all backing bytes. Exercise an indirect view on the host | `v16`, `cpython` |
 | 39 | `strip_simd/pep3118_f64/strided_2d@serial` | The registered transform reads a one-dimensional `source[::2]` with a 16-byte stride on 8-byte doubles. The destination is disjoint and contiguous | Require `STRIDED_GATHER` for the eligible case with representable indices. Validate actual matrix views separately before claiming multidimensional coverage | `v16`, `cpython`, `cpp-o3` |
@@ -276,237 +299,39 @@ All cases use `regime = "ft_core"` so `--lang py315` never selects them; `verify
 
 *`extended.toml` (+8 = **13**)*: `crown_v7_pipeline/ft_core@t4` (`composite_strip_deopt_315t`) plus skewed, deep-nesting, and adversarial-distribution variants of `#62..#65`.
 
-> **Catalog cardinality**
-> - **PR Dual-ABI Total**: `--lang py315` runs Dimensions `1..7, 9..10` = `6 + 7 + 6 + 7 + 6 + 9 + 5 + 9 + 5 =` **`60` `@serial` cases**; `--lang py315t` runs Dimension `8` = `5 @t4 + 5 @serial =` **`10` free-threaded cases** ([shard counts owned by §5.2](#52-schema-valid-dual-abi-foundry-toml-contracts)), targeting **`65` distinct core mechanisms** (`70` PR measurements, `20` cases carrying `cpp-o3` peer columns for $\eta_{\text{ref}}$).
-> - **Extended Total**: `12 + 14 + 12 + 14 + 14 + 44 + 10 + 15 + 17 + 13 =` **`165` authoritative dual-axis cases**, asserted by `_registry.py` unit tests.
-
 ## 5. Dual-ABI Directory Layout, Foundry TOML Contracts, and Subprocess Budget
 
 ### 5.1 Single-Authority Benchmark Directory Tree
 
-```text
-bench/
-├── py315/
-│   └── catalog.toml                   # --lang py315: uv_args = ["--python", "3.15"] (stock GIL ABI, 60 @serial cases)
-├── py315t/
-│   └── catalog.toml                   # --lang py315t: uv_args = ["--python", "3.15t"] (Py_GIL_DISABLED=1 ABI, 10 ft_core cases)
-├── plans/
-│   ├── local.toml                     # 32 Cases · pairs = 10 · fast local paired verification
-│   ├── continuous.toml                # Stock GIL PR plan (--lang py315 --plan continuous): 60 @serial cases
-│   ├── continuous_315t.toml           # Free-threaded PR plan (--lang py315t --plan continuous_315t): 10 ft_core cases
-│   └── extended.toml                  # 165 Cases · blocks = 9 · dual-anchor main & nightly matrix
-├── cpp/
-│   └── bench_ref.cpp                  # nanobind C++20 -O3 peer (_bench_ref, FREE_THREADED, 20 isomorphic cases)
-├── tools/
-│   ├── zero_tax_veto.py               # Same-core 31-pair AB/BA cold-path veto (median <= 1.005x, CI99_high <= 1.015x)
-│   ├── audit_conformance.py           # Tier-0 non-timed causal gate: audit_armed, tracemalloc, v16.debug.snapshot
-│   ├── verify_bundle_gates.py         # CI99 3.5% / (1/0.965) veto, positive geomean split, Δhot_code_bytes <= +15%, @t4/@serial >= 3.4x
-│   └── adversarial_canary.py          # D19 4-way semantic-preserving AST anti-narrowing canary
-└── python/
-    ├── benchkit.py                    # benchkit.ipc.v1 protocol (zero sys.addaudithook)
-    ├── worker.py                      # < 95 lines: lazy-imports suites.<operation> per case_id
-    └── suites/
-        ├── _registry.py               # Single authority: BenchCase, BuildCapabilityContext, PRIM_OBLIGATION_MAP (prim_op x val_rep)
-        └── {zero_tax_lifecycle, scalar_algebra, callable_dispatch, object_layout_sroa, container_bytes_str, strip_simd, deopt_exceptions, free_threading_315t, canonical_suites, realworld_composites}.py
-```
+[The registry](../../../bench/python/suites/_registry.py) owns full case IDs, implementation declarations and lane assignment. At [`1317809`](https://github.com/Yikai-Liao/v16/tree/1317809226218cccedd336d790f9aa12aa8f3b2d/bench) it declares 165 distinct cases and 70 PR executions of 65 mechanisms. **22** PR cases declare a C++ peer. This is an inventory count. Report how many pass the equal-work test before computing reference efficiency.
 
 ### 5.2 Schema-Valid Dual-ABI Foundry TOML Contracts
 
-Foundry `cli.ts` resolves `--lang py315` to `bench/py315/catalog.toml` and `--lang py315t` to `bench/py315t/catalog.toml`, while both catalogs declare `language = "python"` plus complete `[[implementations]]` and `[[operations]]` tables conforming strictly to Foundry's `catalogSchema`:
+Keep independent environments. Resolve build arguments, operations and units from the catalog and selection from its plan.
 
-```toml
-# bench/py315/catalog.toml — Stock CPython 3.15 (GIL) Lane (--lang py315)
-# SPDX-License-Identifier: MIT
-schema = 1
+| Catalog | Plan | Expected PR executions at this revision | Paired records |
+|---|---|---|---:|
+| [py315](../../../bench/py315/catalog.toml) | [continuous](../../../bench/plans/continuous.toml) | 60 serial across two shards | 960 |
+| [py315t](../../../bench/py315t/catalog.toml) | [continuous_315t](../../../bench/plans/continuous_315t.toml) | Five workloads each serial and four-threaded | 160 |
 
-[project]
-id = "v16-py315"
-title = "V16 Stock CPython 3.15 JIT"
-repo = "Yikai-Liao/v16"
-primary = "v16"
-language = "python"
-library_paths = ["cpp", "python"]
+Before [Foundry intersects worker inventories](https://github.com/Yikai-Liao/foundry/blob/e73f142dd525c075363bd4d75cf74c505b1cf770/src/benchkit/continuous.ts#L89-L96), independently [select](https://github.com/Yikai-Liao/foundry/blob/e73f142dd525c075363bd4d75cf74c505b1cf770/src/benchkit/schema.ts#L449-L474) the expected cases from the reviewed registry and plan at both revisions. Reconcile additions, removals and changed semantics first. Seed a changed benchmark separately. The claimed population must survive intersection. A manifest cannot authenticate its own completeness.
 
-[build]
-type = "python"
-uv_args = ["--python", "3.15"]
-worker_relpath = "bench/python/worker.py"
-worker_args = ["--worker", "--lane", "py315"]
-
-[[axes]]
-id = "workload"
-label = "Workload"
-
-[[axes]]
-id = "regime"
-label = "Regime"
-
-[[implementations]]
-id = "v16"
-label = "V16 Native JIT (CPython 3.15)"
-role = "primary"
-language = "python"
-
-[[implementations]]
-id = "cpython"
-label = "Stock CPython 3.15"
-role = "reference"
-language = "python"
-
-[[implementations]]
-id = "cpp-o3"
-label = "C++20 -O3 (nanobind)"
-role = "peer"
-language = "cpp"
-
-[[operations]]
-id = "zero_tax_lifecycle"
-label = "Zero-Tax Cold Path & Lifecycle"
-reference = "cpython"
-
-[[operations]]
-id = "scalar_algebra"
-label = "Scalar Algebra & Precision"
-reference = "cpython"
-
-[[operations]]
-id = "callable_dispatch"
-label = "Callable Dispatch & sig_table"
-reference = "cpython"
-
-[[operations]]
-id = "object_layout_sroa"
-label = "Object Layout & Virtual SROA"
-reference = "cpython"
-
-[[operations]]
-id = "container_bytes_str"
-label = "Containers, Bytes & Unicode"
-reference = "cpython"
-
-[[operations]]
-id = "strip_simd"
-label = "PEP 3118 & List Strip-SIMD"
-reference = "cpython"
-unit = "bytes"
-primary_display = "throughput"
-
-[[operations]]
-id = "deopt_exceptions"
-label = "Boxed Relay & Exception Unwind"
-reference = "cpython"
-
-[[operations]]
-id = "canonical_suites"
-label = "Canonical Literature Suites"
-reference = "cpython"
-
-[[operations]]
-id = "realworld_composites"
-label = "Real-World Composite Pipelines"
-reference = "cpython"
-```
-
-```toml
-# bench/py315t/catalog.toml — Free-Threaded CPython 3.15t Lane (--lang py315t)
-# SPDX-License-Identifier: MIT
-schema = 1
-
-[project]
-id = "v16-py315t"
-title = "V16 Free-Threaded CPython 3.15t JIT"
-repo = "Yikai-Liao/v16"
-primary = "v16"
-language = "python"
-library_paths = ["cpp", "python"]
-
-[build]
-type = "python"
-uv_args = ["--python", "3.15t"]
-worker_relpath = "bench/python/worker.py"
-worker_args = ["--worker", "--lane", "py315t"]
-
-[[axes]]
-id = "workload"
-label = "Workload"
-
-[[axes]]
-id = "regime"
-label = "Regime"
-
-[[implementations]]
-id = "v16"
-label = "V16 Native JIT (CPython 3.15t)"
-role = "primary"
-language = "python"
-
-[[implementations]]
-id = "cpython"
-label = "Free-Threaded CPython 3.15t"
-role = "reference"
-language = "python"
-
-[[operations]]
-id = "free_threading_315t"
-label = "Free-Threaded 3.15t Concurrency & Scaling"
-reference = "cpython"
-```
-
-```toml
-# bench/plans/continuous.toml — Stock CPython 3.15 PR plan (--lang py315 --plan continuous, shards = 2 × 30)
-# SPDX-License-Identifier: MIT
-schema = 1
-name = "continuous"
-executions = ["serial"]
-shards = 2
-pairs = 16
-warm_ms = 25
-window_ms = 90
-
-# Matches the 60 non-ft_core @serial cases registered in bench/py315/catalog.toml
-[[include]]
-axes = { regime = ["pr_core", "short_64", "strip_256k", "inplace_alias", "hazard_overlap", "strided_2d"] }
-executions = ["serial"]
-```
-
-```toml
-# bench/plans/continuous_315t.toml — Free-Threaded CPython 3.15t PR plan (--lang py315t --plan continuous_315t, shards = 1 × 10)
-# SPDX-License-Identifier: MIT
-schema = 1
-name = "continuous_315t"
-executions = ["serial", "t4"]
-shards = 1
-pairs = 16
-warm_ms = 25
-window_ms = 90
-
-# Matches the 5 @serial + 5 @t4 = 10 ft_core cases registered in bench/py315t/catalog.toml in 1 single matrix shard
-[[include]]
-operation = "free_threading_315t"
-axes = { regime = ["ft_core"] }
-executions = ["serial", "t4"]
-```
+Require exactly one verified record for every expected `(lane, case ID, pair index)` across the union of shards. Compare the manifest, actual worker inventory and samples to the independent list. Validate shard assignments, [pair order and numbering](https://github.com/Yikai-Liao/foundry/blob/e73f142dd525c075363bd4d75cf74c505b1cf770/src/benchkit/runner.ts#L292-L349), positive finite times, units, equal input and configuration. Apply checks even with Python assertions disabled. Reject mismatches before computing any statistic. Delete a case from both samples and manifest, omit both scaling rows, duplicate a shard, shorten a 16-pair run to ten, or substitute total bytes for hot bytes. Each must invalidate the affected evidence. Reconcile [extended](../../../bench/plans/extended.toml) runs separately.
 
 ### 5.3 Subprocess Launch Budget and `policy.toml` Recursive Governance
 
-1. **Subprocess Wall-Clock Model (`ubuntu-24.04-arm`, 30-Case `py315` Shard)**:
-   - Foundry `runner.ts` spawns `2 (calibration/canary) + 32 (16 AB/BA pairs) = 34` subprocesses per paired case (`1,020` launches per 30-case shard).
-   - Three startup tax reductions keep each 30-case shard within **`~1.2–1.6 min` of pure measurement** (`~2.5–3.5 min` end-to-end PR wall clock with `ccache` builds): (a) `worker.py` lazy-imports only `importlib.import_module(f"suites.{op}")`, (b) timed `prepare()` uses closed-form/cached canary digests with zero `v16.disable()` pre-runs, and (c) wrapper scripts invoke `.venv/bin/python` directly without per-launch `uv run` CLI resolution overhead.
-2. **Recursive `policy.toml` Coverage & Mixed-PR Hard Veto (D18)**:
-   - The pure baseline-seeding PR upgrades [`policy.toml`](../../../policy.toml) `[license].include` and `portable-uv-and-nanobind` globs to recursive `"bench/**/*.py"` and `"bench/cpp/**/*.cpp"`, and drops the duplicate `[code.languages.cpp]` mirror in favor of top-level `[code]` so Foundry `computeCoreCodeDelta` (`loc.ts:206,247`) accepts both `--lang py315` and `--lang py315t` without `Unknown code language` errors.
-   - CI `governance` enforces `TRUSTED_BENCH_PATHS = ["bench/**", "policy.toml", ".github/workflows/**"]` and hard-fails any PR lacking the `trusted-bench-governance` label that modifies both `cpp/**` and `TRUSTED_BENCH_PATHS`.
+Measure startup, build, calibration, canary, paired windows and export separately before changing batch sizes or the case mix. Retain independent process boundaries and equivalent setup. [The base-authority D18 workflow](../../../.github/workflows/d18-guard.yml) owns mixed-change routing. Keep changes to trusted measurements independent of compiler optimizations. [Policy](../../../policy.toml) owns file coverage.
 
 ## 6. Four-Tier CI/CD Pipeline
 
-Apply [D20's test admission and rollout](semantic-verification.md#which-tests-earn-a-permanent-place) across tiers. A passing benchmark cannot waive missing semantic evidence.
+These are target gates. Compare each against the [actual workflow](../../../.github/workflows/ci.yml) and its resolved reusable workflow revision. A skipped gate supplies no evidence. Apply [D20's test admission and rollout](semantic-verification.md#which-tests-earn-a-permanent-place) across tiers. A passing benchmark cannot waive missing semantic evidence.
 
 1. **Tier 0 (Every PR / Push — `macOS ARM64` + `Linux x86_64`)**:
    - Dual-ISA (`arm64` + `x86_64`) `-Wall -Wextra -Werror -pedantic-errors` header check compiling dual-language `<substrate/abi.hpp>` and `<substrate/debug.hpp>` as **both C11 and C++20**, and C++-only `<substrate/prim/ir.hpp>`, `<substrate/prim/ssa_builder.hpp>`, `<substrate/prim/stepper.hpp>`, and `<substrate/runtime/code_pool.hpp>` as **C++20**, plus `nm -u` verifying `0` `Py*` / `_Py*` symbols in `v16_substrate`.
    - `audit_conformance.py` across `3.15` (GIL), `3.15t` (`gil=False`), and `-DV16_PURE_PUBLIC_FALLBACK=1`: verifies [`compile_metrics`](observability-and-debugging.md), `0` dynamic code-object audit events under `audit_armed`, `0` temporary loop allocations from scoped allocation events (use `tracemalloc` peaks only as diagnostics), `0` loop-body `box`/`unbox` ops in `v16.debug.snapshot`, registry completeness plus separate [observed path evidence](semantic-verification.md#release-evidence), and standalone `pytest` `os.register_at_fork` recovery. For dedicated benchmark-hardening or `policy.toml` governance PRs that do **not** touch `cpp/**` or `python/v16/**`, Tier 0 also runs `worker.py --smoke` (determinism, `seed=99991` canary, and digest parity) inside the **`< 35 s` CI budget** ([`.agentic-review.md`](../../../.agentic-review.md)); pure documentation PRs (`docs/**`, `*.md`) run `< 20 s` governance only.
 2. **Tier 1 (Engine PRs Touching `cpp/**` or `python/v16/**` — `ubuntu-24.04-arm` Dual-ABI Paired Gate & Loci Preview)**:
-   - Runs `--lang py315 --plan continuous` (`60` `@serial` cases) and `--lang py315t --plan continuous_315t` (`10` `ft_core` cases, sharded per [§5.2](#52-schema-valid-dual-abi-foundry-toml-contracts)), plus `zero_tax_veto.py` (`31` same-core `AB/BA` pairs: `median <= 1.005x`, CI99 `high <= 1.015x`).
-   - `verify_bundle_gates.py` enforces CI99 `low <= 1.035` latency / `low <= 1 / 0.965` throughput, strips `zero_tax_lifecycle` from the 9-dimension positive geomean, enforces `Δhot_code_bytes <= +15%` and `3.15t` `@t4/@serial >= 3.4x` (`#47`) / `>= 3.3x` (`#48`), and publishes `foundry preview --publish`.
+   - Reconcile [both PR plans](#52-schema-valid-dual-abi-foundry-toml-contracts) and record [each decision](#what-a-gate-can-conclude), including zero-tax, hot-code and same-ABI scaling results.
 3. **Tier 2 (`main` Push — Stratified Dual-Anchor Tracking)**:
-   - Runs 9-block shuffled interleaved subprocesses, archives $\eta_{\text{ref}} = T_{\text{cpp-o3}} / T_{\text{v16}}$ across the `20` compute-isomorphic cases stratified by `(uarch, isa, compiler, abi)`, and records `Geomean(S_positive) / (Core_SLOC / 1000)`.
+   - Use shuffled interleaved processes for the eligible reference set. Archive per-case times and strata alongside any speedup per thousand Core lines.
 4. **Tier 3 (Nightly Matrix — Full 165-Case & Race/Fuzz Gate)**:
    - Executes all `165` `extended.toml` cases, 4-way `adversarial_canary.py`, `CPython 3.12 ~ 3.16` + `3.15t + TSan + Py_DEBUG` with `race_pause_scope` + `quarantine_poison`, `force_cutpoint_sweep`, paired cross-mode measurements on identical inputs with actual path coverage and interpreter identity, and 8-thread `1000 Hz` `SIGPROF` `pprof` round-trip symbolization.
