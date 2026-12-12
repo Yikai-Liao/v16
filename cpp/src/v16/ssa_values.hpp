@@ -5,6 +5,7 @@
 // ============================================================================
 
 #include "unboxed_recursion.hpp"
+#include "substrate/prim/scalar_eval.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -154,74 +155,7 @@ struct VirtualObjState {
     bool escaped = false;
 };
 
-#if defined(__clang__)
-#pragma clang fp contract(off)
-#endif
-inline double cpython_hypot_unit(double u0, double u1) noexcept {
-    const double p0_hi = u0 * u0;
-    const double p1_hi = u1 * u1;
-    const double s_hi = p0_hi + p1_hi;
-    const double h = std::sqrt(s_hi);
-    const double p0_lo = std::fma(u0, u0, -p0_hi);
-    const double p1_lo = std::fma(u1, u1, -p1_hi);
-    const double s_lo = ((p0_hi - s_hi) + p1_hi) + (p0_lo + p1_lo);
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-    double r = vrsqrted_f64(s_hi);
-    r *= vrsqrtsd_f64(s_hi * r, r);
-    const double rem = std::fma(-h, h, s_hi) + s_lo;
-    return std::fma(rem, 0.5 * r, h);
-#else
-    const double rem = std::fma(-h, h, s_hi) + s_lo;
-    return h + rem / (2.0 * h);
-#endif
-}
-
-inline double cpython_hypot_slow(double x, double y) noexcept {
-    double ax = std::fabs(x);
-    double ay = std::fabs(y);
-    const bool found_nan = std::isnan(ax) || std::isnan(ay);
-    double max_v = ax > ay ? ax : ay;
-    double min_v = ax > ay ? ay : ax;
-    if (std::isinf(max_v)) return max_v;
-    if (found_nan) return std::numeric_limits<double>::quiet_NaN();
-    if (max_v == 0.0) return 0.0;
-    int max_e = 0;
-    std::frexp(max_v, &max_e);
-    double prefix = 1.0;
-    if (max_e < -1023) {
-        constexpr double K_DBL_MIN = std::numeric_limits<double>::min();
-        max_v /= K_DBL_MIN;
-        min_v /= K_DBL_MIN;
-        std::frexp(max_v, &max_e);
-        prefix = K_DBL_MIN;
-    }
-    const double scale = std::ldexp(1.0, -max_e);
-    return prefix * (cpython_hypot_unit(max_v * scale, min_v * scale) / scale);
-}
-
-inline double cpython_hypot(double x, double y) noexcept {
-    const double p0_hi = x * x;
-    const double p1_hi = y * y;
-    const double s_hi = p0_hi + p1_hi;
-    if (!(s_hi >= 0x1p-500 && s_hi <= 0x1p+500)) [[unlikely]] {
-        return cpython_hypot_slow(x, y);
-    }
-    const double h = std::sqrt(s_hi);
-    const double p0_lo = std::fma(x, x, -p0_hi);
-    const double p1_lo = std::fma(y, y, -p1_hi);
-    const double dmax = p0_hi >= p1_hi ? p0_hi : p1_hi;
-    const double dmin = p0_hi >= p1_hi ? p1_hi : p0_hi;
-    const double s_lo = ((dmax - s_hi) + dmin) + (p0_lo + p1_lo);
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-    double r = vrsqrted_f64(s_hi);
-    r *= vrsqrtsd_f64(s_hi * r, r);
-    const double rem = std::fma(-h, h, s_hi) + s_lo;
-    return std::fma(rem, 0.5 * r, h);
-#else
-    const double rem = std::fma(-h, h, s_hi) + s_lo;
-    return h + rem / (2.0 * h);
-#endif
-}
+using v16::prim::cpython_hypot;
 
 inline void* libm_fn_ptr(LibmId id) noexcept {
     using F1 = double (*)(double);

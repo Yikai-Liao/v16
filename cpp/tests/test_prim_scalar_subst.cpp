@@ -1,0 +1,745 @@
+// SPDX-License-Identifier: MIT
+#if defined(Py_BUILD_CORE)
+#error "test_prim_scalar_subst must compile under -UPy_BUILD_CORE"
+#endif
+
+#include "substrate/prim/edge_ownership.hpp"
+#include "substrate/prim/scalar_eval.hpp"
+
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+namespace {
+
+using namespace v16::prim;
+
+void check(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL line %d: %s\n", line, expr);
+        std::abort();
+    }
+}
+#define CHECK(expr) check((expr), #expr, __LINE__)
+
+uint64_t splitmix64(uint64_t& state) noexcept {
+    uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
+    z          = (z ^ (z >> 30u)) * 0xbf58476d1ce4e5b9ULL;
+    z          = (z ^ (z >> 27u)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31u);
+}
+
+void verify_subst_sequence(std::span<const std::pair<uint32_t, uint32_t>> ops) {
+    std::array<uint32_t, 6> nb{}, rb{};
+    payload_subst_table          tbl{};
+    tbl.init(nb, rb);
+
+    std::array<uint32_t, 8> eager{0, 1, 2, 3, 4, 5, 6, 7};
+    for (const auto [u, v] : ops) {
+        CHECK(tbl.record_redirect(u, v));
+        const uint32_t target = eager[v];
+        for (uint32_t& slot : eager) {
+            if (slot == u) slot = target;
+        }
+    }
+    if (!ops.empty()) {
+        const uint32_t first_u = ops.front().first;
+        const uint32_t root_v  = eager[ops.back().second];
+        CHECK(!tbl.record_redirect(first_u, root_v));
+        CHECK(!tbl.record_redirect(root_v, first_u));
+        CHECK(!tbl.record_redirect(root_v, root_v));
+    }
+    for (uint32_t id = 0; id < 8u; ++id) {
+        CHECK(tbl.lookup(id) == eager[id]);
+    }
+    tbl.compress();
+    CHECK(tbl.compressed);
+    for (uint32_t id = 0; id < 6u; ++id) {
+        CHECK(tbl.next[id] == eager[id]);
+    }
+    std::array<uint32_t, 8> payloads{0, 1, 2, 3, 4, 5, 6, 7};
+    std::array<uint32_t, 6> identity_bindings{0, 1, 2, 3, 4, 5};
+    tbl.resolve_payload_slots(payloads);
+    CHECK(payloads == eager);
+    for (uint32_t i = 0; i < 6u; ++i) {
+        CHECK(identity_bindings[i] == i);
+    }
+}
+
+uint32_t test_payload_subst_1951() {
+    uint32_t                    chain_count = 0;
+    std::array<uint32_t, 6> chain{};
+    std::array<bool, 6>     used{};
+
+    verify_subst_sequence({});
+    chain_count += 1u;
+
+    auto dfs = [&](auto& self, uint32_t depth, uint32_t target_len) -> void {
+        if (depth == target_len) {
+            std::vector<std::pair<uint32_t, uint32_t>> fwd, rev;
+            for (uint32_t i = 0; i + 1u < target_len; ++i) {
+                fwd.emplace_back(chain[i], chain[i + 1u]);
+            }
+            for (uint32_t i = target_len - 1u; i > 0u; --i) {
+                rev.emplace_back(chain[i - 1u], chain[i]);
+            }
+            verify_subst_sequence(fwd);
+            verify_subst_sequence(rev);
+            chain_count += 1u;
+            return;
+        }
+        for (uint32_t v = 0; v < 6u; ++v) {
+            if (!used[v]) {
+                used[v]      = true;
+                chain[depth] = v;
+                self(self, depth + 1u, target_len);
+                used[v] = false;
+            }
+        }
+    };
+    for (uint32_t len = 2u; len <= 6u; ++len) {
+        dfs(dfs, 0u, len);
+    }
+    CHECK(chain_count == 1951u);
+
+    dct8::lexical_scope           scope;
+    v16::substrate::compile_arena arena(scope, 4096);
+    auto                          atbl = payload_subst_table::create(arena, 8u);
+    CHECK(atbl.record_redirect(1u, 3u));
+    CHECK(atbl.record_redirect(2u, 3u));
+    CHECK(atbl.record_redirect(3u, 7u));
+    CHECK(!atbl.record_redirect(8u, 0u));
+    atbl.compress();
+    CHECK(atbl.lookup(1u) == 7u && atbl.lookup(2u) == 7u && atbl.lookup(3u) == 7u);
+    return chain_count;
+}
+
+uint32_t test_loop_demand_64() {
+    dct8::lexical_scope           scope;
+    v16::substrate::compile_arena arena(scope, 8192);
+    auto                          wide = alloc_bitwords(arena, 130u);
+    auto                          mask = alloc_bitwords(arena, 130u);
+    wide.set(0u);
+    wide.set(63u);
+    wide.set(64u);
+    wide.set(129u);
+    wide.set(130u);
+    CHECK(wide.test(0u) && wide.test(63u) && wide.test(64u) && wide.test(129u));
+    CHECK(!wide.test(130u));
+    mask.set(63u);
+    wide.and_not(mask);
+    CHECK(!wide.test(63u));
+    uint32_t seen_bits = 0;
+    wide.for_each_set_bit([&](uint32_t b) { seen_bits += b + 1u; });
+    CHECK(seen_bits == (1u + 65u + 130u));
+
+    const std::array<std::array<uint32_t, 2>, 4> back_maps{{
+        {3u, 3u},
+        {3u, 4u},
+        {4u, 3u},
+        {4u, 4u},
+    }};
+    uint32_t verified = 0;
+    for (uint32_t bm = 0; bm < 4u; ++bm) {
+        for (uint32_t nmask = 0; nmask < 4u; ++nmask) {
+            for (uint32_t rmask = 0; rmask < 4u; ++rmask) {
+                const uint32_t           bb0_defs[2]  = {1u, 2u};
+                const uint32_t           bb0_args[2]  = {1u, 2u};
+                const uint32_t           bb0_nuse[1]  = {0u};
+                const demand_edge_desc   bb0_edges[1] = {{1u, bb0_args, {}}};
+                const uint32_t           bb1_pars[2]  = {3u, 4u};
+                const uint32_t           bb1_defs[1]  = {5u};
+                std::vector<uint32_t> bb1_ruse, bb2_nuse;
+                if ((rmask & 1u) != 0u) bb1_ruse.push_back(3u);
+                if ((rmask & 2u) != 0u) bb1_ruse.push_back(4u);
+                if ((nmask & 1u) != 0u) bb2_nuse.push_back(3u);
+                if ((nmask & 2u) != 0u) bb2_nuse.push_back(4u);
+                bb2_nuse.push_back(0u);
+
+                const demand_edge_desc bb1_edges[2] = {
+                    {1u, back_maps[bm], {}},
+                    {2u, {}, {}},
+                };
+                const demand_block_desc blocks[3] = {
+                    {{}, bb0_defs, bb0_nuse, {}, bb0_edges},
+                    {bb1_pars, bb1_defs, {}, bb1_ruse, bb1_edges},
+                    {{}, {}, bb2_nuse, {}, {}},
+                };
+                uint64_t     w0 = 0, w1 = 0, w2 = 0, wa = 0, wb = 0;
+                bitword_view din[3] = {{{&w0, 1}, 8u}, {{&w1, 1}, 8u}, {{&w2, 1}, 8u}};
+                CHECK(propagate_edge_demand(blocks, din, {{&wa, 1}, 8u}, {{&wb, 1}, 8u}));
+
+                uint32_t               fwd_hdr_mask = 0;
+                std::array<uint32_t, 2> cur{1u, 2u};
+                for (uint32_t trip = 0; trip < 5u; ++trip) {
+                    const uint32_t emask = nmask | rmask;
+                    if ((emask & 1u) != 0u) fwd_hdr_mask |= cur[0];
+                    if ((emask & 2u) != 0u) fwd_hdr_mask |= cur[1];
+                    const uint32_t n0 = (back_maps[bm][0] == 3u) ? cur[0] : cur[1];
+                    const uint32_t n1 = (back_maps[bm][1] == 3u) ? cur[0] : cur[1];
+                    cur               = {n0, n1};
+                }
+                const uint32_t got_hdr_mask =
+                    (din[1].test(3u) ? 1u : 0u) | (din[1].test(4u) ? 2u : 0u);
+                CHECK(got_hdr_mask == fwd_hdr_mask);
+                CHECK(din[0].test(0u) && din[1].test(0u) && din[2].test(0u));
+                CHECK(!din[1].test(5u) && !din[0].test(1u) && !din[0].test(2u));
+
+                const demand_block_desc probe_blocks[3] = {
+                    {{}, {}, {}, {}, bb0_edges},
+                    blocks[1],
+                    blocks[2],
+                };
+                CHECK(propagate_edge_demand(probe_blocks, din, {{&wa, 1}, 8u}, {{&wb, 1}, 8u}));
+                const uint32_t got_entry_mask =
+                    (din[0].test(1u) ? 1u : 0u) | (din[0].test(2u) ? 2u : 0u);
+                CHECK(got_entry_mask == fwd_hdr_mask);
+                verified += 1u;
+            }
+        }
+    }
+    CHECK(verified == 64u);
+    return verified;
+}
+
+uint32_t test_edge_transfers_175() {
+    using enum edge_src_kind;
+    using enum edge_dst_kind;
+    using enum transfer_op;
+    using enum transfer_status;
+
+    struct archetype_case {
+        std::vector<edge_src_desc> sources;
+        std::array<uint32_t, 2>    pair;
+    };
+    const std::array<archetype_case, 7> archetypes{{
+        {{{10u, null_sentinel, false}, {11u, null_sentinel, false}}, {10u, 11u}},
+        {{{10u, null_sentinel, false}, {11u, owned, false}}, {10u, 11u}},
+        {{{10u, unanchored_borrow, false}, {11u, unanchored_borrow, false}}, {10u, 11u}},
+        {{{10u, anchored_borrow, false}, {11u, unanchored_borrow, false}}, {10u, 11u}},
+        {{{10u, anchored_borrow, false}, {11u, owned, false}}, {10u, 11u}},
+        {{{10u, owned, false}, {11u, owned, false}}, {10u, 11u}},
+        {{{10u, owned, false}}, {10u, 10u}},
+    }};
+
+    uint32_t total_cases = 0;
+    for (const auto& arch : archetypes) {
+        auto kind_of = [&](uint32_t vid) -> edge_src_kind {
+            for (const auto& s : arch.sources) {
+                if (s.val_id == vid) return s.kind;
+            }
+            std::abort();
+        };
+        auto idx_of = [&](uint32_t vid) -> int {
+            for (size_t i = 0; i < arch.sources.size(); ++i) {
+                if (arch.sources[i].val_id == vid) return static_cast<int>(i);
+            }
+            return -1;
+        };
+        for (uint32_t c0 = 0; c0 < 5u; ++c0) {
+            for (uint32_t c1 = 0; c1 < 5u; ++c1) {
+                std::vector<edge_dst_desc> dsts;
+                const uint32_t                 choices[2] = {c0, c1};
+                bool                           expect_bad = false;
+                for (uint16_t slot = 0; slot < 2u; ++slot) {
+                    const uint32_t ch = choices[slot];
+                    if (ch == 0u) continue;
+                    const uint32_t      vid = arch.pair[(ch - 1u) / 2u];
+                    const edge_dst_kind dk  = ((ch - 1u) % 2u == 0u) ? borrowed : owning;
+                    dsts.push_back({slot, dk, vid});
+                    const auto sk = kind_of(vid);
+                    if (dk == borrowed && sk != null_sentinel && sk != anchored_borrow) {
+                        expect_bad = true;
+                    }
+                }
+                std::array<transfer_action, 16> acts{};
+                const auto plan = plan_edge_transfers(arch.sources, dsts, acts);
+                if (expect_bad) {
+                    CHECK(plan.status == unanchored_borrow_dst);
+                    total_cases += 1u;
+                    continue;
+                }
+                CHECK(plan.status == ok);
+                std::array<int32_t, 16> rc{};
+                std::array<bool, 16>    moved{};
+                for (const auto& s : arch.sources) {
+                    if (s.kind != null_sentinel) rc[s.val_id] = 1;
+                }
+                int      phase = 0, last_rel_idx = -1;
+                uint32_t n_ret = 0, n_mov = 0, n_rel = 0, n_bind = 0;
+                for (uint32_t ai = 0; ai < plan.action_count; ++ai) {
+                    const auto& act = acts[ai];
+                    const auto  sk  = kind_of(act.src_val_id);
+                    if (act.op == retain_ref) {
+                        CHECK(phase == 0 && sk != null_sentinel && rc[act.src_val_id] > 0);
+                        rc[act.src_val_id] += 1;
+                        n_ret += 1u;
+                    } else if (act.op == bind_param) {
+                        CHECK(phase <= 1);
+                        phase = 1;
+                        if (sk != null_sentinel) CHECK(rc[act.src_val_id] > 0);
+                        if (act.moved_owned != 0u) {
+                            CHECK(sk == owned && !moved[act.src_val_id]);
+                            moved[act.src_val_id] = true;
+                            n_mov += 1u;
+                        }
+                        n_bind += 1u;
+                    } else {
+                        CHECK(act.op == release_ref);
+                        phase          = 2;
+                        const int sidx = idx_of(act.src_val_id);
+                        CHECK(sidx > last_rel_idx && sk == owned && !moved[act.src_val_id]);
+                        CHECK(rc[act.src_val_id] > 0);
+                        rc[act.src_val_id] -= 1;
+                        last_rel_idx = sidx;
+                        n_rel += 1u;
+                    }
+                }
+                CHECK(n_ret == plan.retain_count && n_mov == plan.move_count);
+                CHECK(n_rel == plan.release_count && n_bind == dsts.size());
+                for (const auto& s : arch.sources) {
+                    if (s.kind == unanchored_borrow) {
+                        CHECK(rc[s.val_id] >= 1);
+                        rc[s.val_id] -= 1;
+                    }
+                }
+                for (const auto& d : dsts) {
+                    if (d.kind == owning && kind_of(d.src_val_id) != null_sentinel) {
+                        CHECK(rc[d.src_val_id] > 0);
+                        rc[d.src_val_id] -= 1;
+                    }
+                }
+                for (const auto& d : dsts) {
+                    if (d.kind == borrowed && kind_of(d.src_val_id) != null_sentinel) {
+                        CHECK(rc[d.src_val_id] > 0);
+                    }
+                }
+                for (const auto& s : arch.sources) {
+                    const int32_t expected_end = (s.kind == anchored_borrow) ? 1 : 0;
+                    CHECK(rc[s.val_id] == expected_end);
+                }
+                total_cases += 1u;
+            }
+        }
+    }
+    CHECK(total_cases == 175u);
+
+    const edge_src_desc              dom_srcs[1] = {{3u, owned, true}};
+    const edge_dst_desc              dom_dsts[2] = {{0u, borrowed, 3u}, {1u, owning, 3u}};
+    std::array<transfer_action, 4> dom_acts{};
+    const auto                       dom_plan = plan_edge_transfers(dom_srcs, dom_dsts, dom_acts);
+    CHECK(dom_plan.status == ok && dom_plan.retain_count == 1u);
+    CHECK(dom_plan.move_count == 0u && dom_plan.release_count == 0u);
+
+    std::array<transfer_action, 1> tiny_acts{};
+    CHECK(plan_edge_transfers(dom_srcs, dom_dsts, tiny_acts).status == out_of_space);
+    const edge_dst_desc bad_dst[1] = {{0u, owning, 99u}};
+    CHECK(plan_edge_transfers(dom_srcs, bad_dst, dom_acts).status == unknown_src);
+    const edge_src_desc dup_srcs[2] = {{3u, owned, false}, {3u, owned, false}};
+    CHECK(plan_edge_transfers(dup_srcs, {}, dom_acts).status == unknown_src);
+    return total_cases;
+}
+
+uint32_t test_cfg_conservation_10000() {
+    using enum edge_src_kind;
+    using enum edge_dst_kind;
+    using enum transfer_op;
+    using enum transfer_status;
+
+    uint32_t verified_seeds = 0;
+    for (uint64_t seed = 0; seed < 10000u; ++seed) {
+        uint64_t rng  = seed + 0x16004bULL;
+        auto     pick = [&](uint32_t mod) -> uint32_t {
+            return static_cast<uint32_t>(splitmix64(rng) % mod);
+        };
+
+        const bool     dom_owned_live = (pick(2u) == 1u);
+        const bool     take_loop      = (pick(4u) != 0u);
+        const uint32_t trips          = take_loop ? (1u + pick(3u)) : 0u;
+
+        auto pick_bb0_val = [&]() -> uint32_t {
+            constexpr uint32_t pool[5] = {0u, 1u, 2u, 3u, 4u};
+            return pool[pick(5u)];
+        };
+        auto pick_loop_val = [&]() -> uint32_t {
+            const uint32_t v = (std::array<uint32_t, 6>{0u, 1u, 2u, 5u, 6u, 7u})[pick(6u)];
+            return (v == 2u && !dom_owned_live) ? 1u : v;
+        };
+        auto pick_post_val = [&]() -> uint32_t {
+            const uint32_t v = (std::array<uint32_t, 5>{0u, 1u, 2u, 5u, 6u})[pick(5u)];
+            return (v == 2u && !dom_owned_live) ? 1u : v;
+        };
+
+        const uint32_t e01_args[2]  = {pick_bb0_val(), pick_bb0_val()};
+        const uint32_t e03_args[2]  = {pick_bb0_val(), pick_bb0_val()};
+        const uint32_t back_args[2] = {pick_loop_val(), pick_loop_val()};
+        const uint32_t e23_args[2]  = {pick_post_val(), pick_post_val()};
+
+        auto is_borrow_safe_val = [&](uint32_t v) -> bool {
+            return v == 0u || v == 1u || (v == 2u && dom_owned_live);
+        };
+        edge_dst_kind hdr_dk[2]{owning, owning};
+        for (uint32_t i = 0; i < 2u; ++i) {
+            if (pick(2u) == 1u && is_borrow_safe_val(e01_args[i])) {
+                const uint32_t b = back_args[i];
+                if (is_borrow_safe_val(b) || b == 5u || b == 6u) hdr_dk[i] = borrowed;
+            }
+        }
+        if (hdr_dk[0] == borrowed && back_args[0] == 6u && hdr_dk[1] == owning) hdr_dk[0] = owning;
+        if (hdr_dk[1] == borrowed && back_args[1] == 5u && hdr_dk[0] == owning) hdr_dk[1] = owning;
+
+        auto post_safe = [&](uint32_t v) -> bool {
+            return is_borrow_safe_val(v) || (v == 5u && hdr_dk[0] == borrowed) ||
+                   (v == 6u && hdr_dk[1] == borrowed);
+        };
+        edge_dst_kind join_dk[2]{owning, owning};
+        for (uint32_t i = 0; i < 2u; ++i) {
+            if (pick(2u) == 1u && is_borrow_safe_val(e03_args[i]) && post_safe(e23_args[i])) {
+                join_dk[i] = borrowed;
+            }
+        }
+
+        const uint32_t          bb0_defs[2]  = {3u, 4u};
+        const demand_edge_desc  bb0_edges[2] = {{1u, e01_args, {}}, {3u, e03_args, {}}};
+        const uint32_t          bb1_pars[2]  = {5u, 6u};
+        const uint32_t          bb1_defs[1]  = {7u};
+        const demand_edge_desc  bb1_edges[2] = {{1u, back_args, {}}, {2u, {}, {}}};
+        const demand_edge_desc  bb2_edges[1] = {{3u, e23_args, {}}};
+        const uint32_t          bb3_pars[2]  = {8u, 9u};
+        const uint32_t          bb3_uses[3]  = {8u, 9u, dom_owned_live ? 2u : 8u};
+        const demand_block_desc blocks[4]    = {
+            {{}, bb0_defs, {}, {}, bb0_edges},
+            {bb1_pars, bb1_defs, {}, {}, bb1_edges},
+            {{}, {}, {}, {}, bb2_edges},
+            {bb3_pars, {}, bb3_uses, {}, {}},
+        };
+        uint64_t     w[6]{};
+        bitword_view din[4] = {{{&w[0], 1}, 16u}, {{&w[1], 1}, 16u},
+                               {{&w[2], 1}, 16u}, {{&w[3], 1}, 16u}};
+        CHECK(propagate_edge_demand(blocks, din, {{&w[4], 1}, 16u}, {{&w[5], 1}, 16u}));
+
+        std::vector<int32_t> obj_rc(16, 0);
+        auto                     alloc_obj = [&](int32_t init_rc) -> int {
+            obj_rc.push_back(init_rc);
+            return static_cast<int>(obj_rc.size() - 1u);
+        };
+        std::array<int, 16> val_obj{};
+        val_obj.fill(-1);
+        const int anchored_obj = alloc_obj(1);
+        const int dom_obj      = alloc_obj(1);
+        const int bb0_owned    = alloc_obj(1);
+        const int bb0_unanch   = alloc_obj(1);
+        val_obj[0]             = -1;
+        val_obj[1]             = anchored_obj;
+        val_obj[2]             = dom_obj;
+        val_obj[3]             = bb0_owned;
+        val_obj[4]             = bb0_unanch;
+
+        auto run_edge = [&](std::span<const edge_src_desc> srcs,
+                            std::span<const edge_dst_desc> dsts, uint32_t dst_base) {
+            std::array<transfer_action, 16> acts{};
+            const auto plan = plan_edge_transfers(srcs, dsts, acts);
+            CHECK(plan.status == ok);
+            std::array<int, 2> next_objs{-1, -1};
+            for (uint32_t ai = 0; ai < plan.action_count; ++ai) {
+                const auto& a  = acts[ai];
+                auto        sk = null_sentinel;
+                for (const auto& s : srcs) {
+                    if (s.val_id == a.src_val_id) sk = s.kind;
+                }
+                const int oid = val_obj[a.src_val_id];
+                if (a.op == retain_ref) {
+                    CHECK(sk != null_sentinel);
+                    if (oid >= 0) {
+                        CHECK(obj_rc[static_cast<size_t>(oid)] > 0);
+                        obj_rc[static_cast<size_t>(oid)] += 1;
+                    }
+                } else if (a.op == bind_param) {
+                    if (oid >= 0) CHECK(obj_rc[static_cast<size_t>(oid)] > 0);
+                    next_objs[a.dst_param_idx] = oid;
+                } else {
+                    CHECK(sk == owned);
+                    if (oid >= 0) {
+                        CHECK(obj_rc[static_cast<size_t>(oid)] > 0);
+                        obj_rc[static_cast<size_t>(oid)] -= 1;
+                    }
+                }
+            }
+            val_obj[dst_base]      = next_objs[0];
+            val_obj[dst_base + 1u] = next_objs[1];
+        };
+
+        const edge_src_desc bb0_srcs[5] = {
+            {0u, null_sentinel, false},
+            {1u, anchored_borrow, true},
+            {2u, owned, dom_owned_live},
+            {3u, owned, false},
+            {4u, unanchored_borrow, false},
+        };
+        if (!take_loop) {
+            const edge_dst_desc dsts[2] = {{0u, join_dk[0], e03_args[0]},
+                                           {1u, join_dk[1], e03_args[1]}};
+            run_edge(bb0_srcs, dsts, 8u);
+            CHECK(obj_rc[static_cast<size_t>(bb0_unanch)] >= 1);
+            obj_rc[static_cast<size_t>(bb0_unanch)] -= 1;
+        } else {
+            const edge_dst_desc e01_dsts[2] = {{0u, hdr_dk[0], e01_args[0]},
+                                               {1u, hdr_dk[1], e01_args[1]}};
+            run_edge(bb0_srcs, e01_dsts, 5u);
+            CHECK(obj_rc[static_cast<size_t>(bb0_unanch)] >= 1);
+            obj_rc[static_cast<size_t>(bb0_unanch)] -= 1;
+
+            for (uint32_t t = 0; t < trips; ++t) {
+                for (uint32_t p = 0; p < 2u; ++p) {
+                    if (val_obj[5u + p] >= 0) {
+                        CHECK(obj_rc[static_cast<size_t>(val_obj[5u + p])] > 0);
+                    }
+                }
+                val_obj[7] = alloc_obj(1);
+                const edge_src_desc loop_srcs[6] = {
+                    {0u, null_sentinel, false},
+                    {1u, anchored_borrow, true},
+                    {2u, dom_owned_live ? owned : null_sentinel, dom_owned_live},
+                    {5u, hdr_dk[0] == owning ? owned : anchored_borrow, false},
+                    {6u, hdr_dk[1] == owning ? owned : anchored_borrow, false},
+                    {7u, owned, false},
+                };
+                if (!dom_owned_live) val_obj[2] = -1;
+                if (t + 1u < trips) {
+                    const edge_dst_desc b_dsts[2] = {{0u, hdr_dk[0], back_args[0]},
+                                                     {1u, hdr_dk[1], back_args[1]}};
+                    run_edge(loop_srcs, b_dsts, 5u);
+                } else {
+                    const edge_src_desc exit_srcs[1] = {{7u, owned, false}};
+                    run_edge(exit_srcs, {}, 10u);
+                    const edge_src_desc post_srcs[5] = {
+                        loop_srcs[0], loop_srcs[1], loop_srcs[2], loop_srcs[3], loop_srcs[4],
+                    };
+                    const edge_dst_desc j_dsts[2] = {{0u, join_dk[0], e23_args[0]},
+                                                     {1u, join_dk[1], e23_args[1]}};
+                    run_edge(post_srcs, j_dsts, 8u);
+                }
+            }
+        }
+        for (uint32_t p = 0; p < 2u; ++p) {
+            const int oid = val_obj[8u + p];
+            if (oid >= 0) {
+                CHECK(obj_rc[static_cast<size_t>(oid)] > 0);
+                if (join_dk[p] == owning) obj_rc[static_cast<size_t>(oid)] -= 1;
+            }
+        }
+        if (dom_owned_live) {
+            CHECK(obj_rc[static_cast<size_t>(dom_obj)] > 0);
+            obj_rc[static_cast<size_t>(dom_obj)] -= 1;
+        }
+        for (size_t oi = 16u; oi < obj_rc.size(); ++oi) {
+            const int32_t want = (static_cast<int>(oi) == anchored_obj) ? 1 : 0;
+            CHECK(obj_rc[oi] == want);
+        }
+        verified_seeds += 1u;
+    }
+    CHECK(verified_seeds == 10000u);
+    return verified_seeds;
+}
+
+int ref_mixed_ord(int64_t x, double f) noexcept {
+    const uint64_t bits = std::bit_cast<uint64_t>(f);
+    const bool     neg  = (bits >> 63u) != 0u;
+    const int      exp  = static_cast<int>((bits >> 52u) & 0x7ffu);
+    const uint64_t frac = bits & ((uint64_t{1} << 52u) - 1u);
+    if (exp == 0x7ff) return neg ? 1 : -1;
+    if (exp == 0 && frac == 0u) return (x < 0) ? -1 : (x > 0 ? 1 : 0);
+    if (exp == 0) return neg ? (x < 0 ? -1 : 1) : (x <= 0 ? -1 : 1);
+
+    const uint64_t sig = (uint64_t{1} << 52u) | frac;
+    const int      e2  = exp - 1075;
+    const uint64_t ux  = (x < 0) ? (static_cast<uint64_t>(-(x + 1)) + 1ULL)
+                                   : static_cast<uint64_t>(x);
+    if (e2 < 0) {
+        const auto sh = static_cast<uint32_t>(-e2);
+        if (sh >= 53u) return neg ? (x < 0 ? -1 : 1) : (x <= 0 ? -1 : 1);
+        const uint64_t mag = sig >> sh;
+        const uint64_t rem = sig & ((uint64_t{1} << sh) - 1u);
+        if (!neg) {
+            if (x < 0) return -1;
+            return (ux != mag) ? (ux < mag ? -1 : 1) : (rem == 0u ? 0 : -1);
+        }
+        if (x >= 0) return 1;
+        return (ux != mag) ? (ux > mag ? -1 : 1) : (rem == 0u ? 0 : 1);
+    }
+    if (e2 >= 12) return neg ? 1 : -1;
+    if (e2 == 11) {
+        if (!neg) return -1;
+        if (frac != 0u) return 1;
+        return (x == INT64_MIN) ? 0 : 1;
+    }
+    const uint64_t mag = sig << static_cast<uint32_t>(e2);
+    if (!neg) return (x < 0) ? -1 : (ux < mag ? -1 : (ux > mag ? 1 : 0));
+    return (x >= 0) ? 1 : (ux > mag ? -1 : (ux < mag ? 1 : 0));
+}
+
+void test_scalar_and_mixed_cmp_d20() {
+    using enum scalar_op;
+    using enum scalar_status;
+    using enum scalar_cmp;
+
+    auto ei = [](scalar_op op, int64_t a, int64_t b = 0) {
+        return eval_scalar_prim(op, {.i64 = a}, {.i64 = b});
+    };
+    auto ef = [](scalar_op op, double a, double b = 0.0) {
+        return eval_scalar_prim(op, {.f64 = a}, {.f64 = b});
+    };
+
+    CHECK(ei(i64_add, 40, 2).status == ok && ei(i64_add, 40, 2).val.i64 == 42);
+    CHECK(ei(i64_add, INT64_MAX, 1).status == overflow);
+    CHECK(ei(i64_sub, INT64_MIN, 1).status == overflow);
+    CHECK(ei(i64_mul, INT64_MIN, -1).status == overflow);
+    CHECK(ei(i64_mul, -6, 7).val.i64 == -42);
+    CHECK(ei(i64_neg, INT64_MIN).status == overflow);
+    CHECK(ei(i64_neg, -19).val.i64 == 19);
+    CHECK(ei(i64_abs, INT64_MIN).status == overflow);
+    CHECK(ei(i64_abs, -19).val.i64 == 19 && ei(i64_abs, 19).val.i64 == 19);
+
+    CHECK(ei(i64_floordiv, 7, 0).status == zero_div);
+    CHECK(ei(i64_mod, 7, 0).status == zero_div);
+    CHECK(ei(i64_floordiv, INT64_MIN, -1).status == overflow);
+    CHECK(ei(i64_mod, INT64_MIN, -1).status == ok && ei(i64_mod, INT64_MIN, -1).val.i64 == 0);
+    CHECK(ei(i64_floordiv, INT64_MIN, 1).val.i64 == INT64_MIN);
+    CHECK(ei(i64_floordiv, -7, 2).val.i64 == -4 && ei(i64_mod, -7, 2).val.i64 == 1);
+    CHECK(ei(i64_floordiv, 7, -2).val.i64 == -4 && ei(i64_mod, 7, -2).val.i64 == -1);
+    CHECK(ei(i64_floordiv, -7, -2).val.i64 == 3 && ei(i64_mod, -7, -2).val.i64 == -1);
+
+    CHECK(ei(i64_lshift, 1, -1).status == domain_err);
+    CHECK(ei(i64_lshift, 0, 64).status == ok && ei(i64_lshift, 0, 64).val.i64 == 0);
+    CHECK(ei(i64_lshift, 1, 64).status == overflow);
+    CHECK(ei(i64_lshift, 1, 63).status == overflow);
+    CHECK(ei(i64_lshift, -1, 63).status == ok && ei(i64_lshift, -1, 63).val.i64 == INT64_MIN);
+    CHECK(ei(i64_lshift, -2, 63).status == overflow);
+    CHECK(ei(i64_rshift, 1, -1).status == domain_err);
+    CHECK(ei(i64_rshift, -1, 64).val.i64 == -1 && ei(i64_rshift, 42, 64).val.i64 == 0);
+    CHECK(ei(i64_rshift, -8, 2).val.i64 == -2);
+    CHECK(ei(i64_bit_and, 0b1100, 0b1010).val.i64 == 0b1000);
+    CHECK(ei(i64_bit_or, 0b1100, 0b1010).val.i64 == 0b1110);
+    CHECK(ei(i64_bit_xor, 0b1100, 0b1010).val.i64 == 0b0110);
+    CHECK(ei(i64_bit_not, 0).val.i64 == -1);
+
+    const double pos_inf = 1.0 / 0.0, neg_inf = -1.0 / 0.0, qnan = __builtin_nan("");
+    CHECK(ef(f64_truediv, 1.0, 0.0).status == zero_div);
+    CHECK(ef(f64_truediv, 1.0, -0.0).status == zero_div);
+    CHECK(ef(f64_floordiv, 1.0, 0.0).status == zero_div);
+    CHECK(ef(f64_mod, 1.0, 0.0).status == zero_div);
+
+    const auto m_pos_neg = ef(f64_mod, 0.0, -1.0);
+    CHECK(m_pos_neg.status == ok && m_pos_neg.val.f64 == 0.0 && std::signbit(m_pos_neg.val.f64));
+    const auto d_neg_pos = ef(f64_floordiv, -0.0, 1.0);
+    CHECK(d_neg_pos.status == ok && d_neg_pos.val.f64 == 0.0 && std::signbit(d_neg_pos.val.f64));
+    const auto m_neg_pos = ef(f64_mod, -0.0, 1.0);
+    CHECK(m_neg_pos.status == ok && m_neg_pos.val.f64 == 0.0 && !std::signbit(m_neg_pos.val.f64));
+    CHECK(ef(f64_floordiv, 1.0, neg_inf).val.f64 == -1.0);
+    CHECK(ef(f64_mod, 1.0, neg_inf).val.f64 == neg_inf);
+    CHECK(std::isnan(ef(f64_floordiv, pos_inf, 1.0).val.f64));
+    CHECK(std::isnan(ef(f64_mod, qnan, 2.0).val.f64));
+
+    const auto sq_nz = ef(f64_sqrt, -0.0);
+    CHECK(sq_nz.status == ok && sq_nz.val.f64 == 0.0 && std::signbit(sq_nz.val.f64));
+    CHECK(ef(f64_sqrt, -1.0).status == domain_err);
+    CHECK(ef(f64_sqrt, 9.0).val.f64 == 3.0);
+
+    double exact_out = 0.0;
+    CHECK(try_i64_to_f64_exact(MAX_EXACT_F64_INT, exact_out) && exact_out == 9007199254740992.0);
+    CHECK(try_i64_to_f64_exact(-MAX_EXACT_F64_INT, exact_out));
+    CHECK(!try_i64_to_f64_exact(MAX_EXACT_F64_INT + 1, exact_out));
+    CHECK(ei(i64_to_f64_exact, MAX_EXACT_F64_INT + 1).status == overflow);
+    CHECK(v16::prim::floor_f64_to_i64(qnan).status == domain_err);
+    CHECK(v16::prim::ceil_f64_to_i64(pos_inf).status == domain_err);
+    CHECK(v16::prim::floor_f64_to_i64(-9223372036854775808.0).val.i64 == INT64_MIN);
+    CHECK(v16::prim::floor_f64_to_i64(9223372036854775808.0).status == overflow);
+    CHECK(v16::prim::floor_f64_to_i64(-1.25).val.i64 == -2);
+    CHECK(v16::prim::ceil_f64_to_i64(-1.25).val.i64 == -1);
+
+    const std::array<int64_t, 15> cmp_ints{{
+        INT64_MIN, INT64_MIN + 1, -(int64_t{1} << 53) - 1, -(int64_t{1} << 53),
+        -2, -1, 0, 1, 2, (int64_t{1} << 53) - 1, int64_t{1} << 53,
+        (int64_t{1} << 53) + 1, (int64_t{1} << 53) + 2, INT64_MAX - 1, INT64_MAX,
+    }};
+    const std::array<double, 18> cmp_flts{{
+        neg_inf,
+        std::nextafter(-9223372036854775808.0, neg_inf),
+        -9223372036854775808.0,
+        -9007199254740992.0,
+        -2.5, -1.0, -0.5, -0.0, 0.0, 0.5, 1.0, 2.5,
+        9007199254740992.0,
+        9007199254740994.0,
+        std::nextafter(9223372036854775808.0, 0.0),
+        9223372036854775808.0,
+        pos_inf,
+        qnan,
+    }};
+    const std::array<scalar_cmp, 6> preds{{eq, ne, lt, le, gt, ge}};
+    for (const int64_t xi : cmp_ints) {
+        for (const double fd : cmp_flts) {
+            if (std::isnan(fd)) {
+                for (const auto p : preds) {
+                    const bool want = (p == ne);
+                    CHECK(eval_mixed_cmp(p, xi, fd) == want);
+                    CHECK(eval_mixed_cmp_f64_i64(p, fd, xi) == want);
+                }
+                continue;
+            }
+            const int o = ref_mixed_ord(xi, fd);
+            CHECK(eval_mixed_cmp(eq, xi, fd) == (o == 0));
+            CHECK(eval_mixed_cmp(ne, xi, fd) == (o != 0));
+            CHECK(eval_mixed_cmp(lt, xi, fd) == (o < 0));
+            CHECK(eval_mixed_cmp(le, xi, fd) == (o <= 0));
+            CHECK(eval_mixed_cmp(gt, xi, fd) == (o > 0));
+            CHECK(eval_mixed_cmp(ge, xi, fd) == (o >= 0));
+            CHECK(eval_mixed_cmp_f64_i64(eq, fd, xi) == (o == 0));
+            CHECK(eval_mixed_cmp_f64_i64(ne, fd, xi) == (o != 0));
+            CHECK(eval_mixed_cmp_f64_i64(lt, fd, xi) == (o > 0));
+            CHECK(eval_mixed_cmp_f64_i64(le, fd, xi) == (o >= 0));
+            CHECK(eval_mixed_cmp_f64_i64(gt, fd, xi) == (o < 0));
+            CHECK(eval_mixed_cmp_f64_i64(ge, fd, xi) == (o <= 0));
+        }
+    }
+    CHECK(!eval_mixed_cmp(eq, (int64_t{1} << 53) + 1, 9007199254740992.0));
+    CHECK(eval_mixed_cmp(gt, (int64_t{1} << 53) + 1, 9007199254740992.0));
+
+    CHECK(cpython_hypot(3.0, 4.0) == 5.0);
+    CHECK(cpython_hypot(5.0, 12.0) == 13.0);
+    CHECK(cpython_hypot(pos_inf, qnan) == pos_inf);
+    CHECK(cpython_hypot(qnan, neg_inf) == pos_inf);
+    CHECK(std::isnan(cpython_hypot(qnan, 1.0)));
+    const double hz = cpython_hypot(-0.0, -0.0);
+    CHECK(hz == 0.0 && !std::signbit(hz));
+    CHECK(cpython_hypot(0x1p-1074, 0.0) == 0x1p-1074);
+    CHECK(cpython_hypot(0x1p-1050, 0x1p-1050) == std::hypot(0x1p-1050, 0x1p-1050));
+    CHECK(cpython_hypot(0x1p+1023, 0x1p+1023) == std::sqrt(2.0) * 0x1p+1023);
+    CHECK(std::isinf(cpython_hypot(0x1.8p+1023, 0x1.8p+1023)));
+    uint64_t hrng = 0x61b0c9e5ULL;
+    for (uint32_t i = 0; i < 512u; ++i) {
+        const double x  = static_cast<double>(static_cast<int32_t>(splitmix64(hrng))) * 0x1p-11;
+        const double y  = static_cast<double>(static_cast<int32_t>(splitmix64(hrng))) * 0x1p-11;
+        const double h1 = cpython_hypot(x, y), h2 = cpython_hypot(y, x), hr = std::hypot(x, y);
+        CHECK(std::bit_cast<uint64_t>(h1) == std::bit_cast<uint64_t>(h2));
+        const auto u1 = std::bit_cast<uint64_t>(h1), ur = std::bit_cast<uint64_t>(hr);
+        CHECK((u1 > ur ? (u1 - ur) : (ur - u1)) <= 1u);
+    }
+}
+
+} // namespace
+
+int main() {
+    const uint32_t n_subst = test_payload_subst_1951();
+    const uint32_t n_loops = test_loop_demand_64();
+    const uint32_t n_xfers = test_edge_transfers_175();
+    const uint32_t n_seeds = test_cfg_conservation_10000();
+    test_scalar_and_mixed_cmp_d20();
+    std::printf(
+        "test_prim_scalar_subst: subst=%u/1951 loops=%u/64 transfers=%u/175 seeds=%u/10000 ok\n",
+        n_subst, n_loops, n_xfers, n_seeds);
+    return 0;
+}
