@@ -48,6 +48,22 @@ class Trace:
     outcome: str
 
 
+def verify_observation(native):
+    async def child(x):
+        return x + 1
+
+    async def caller(x, omit):
+        if omit:
+            return x + 1
+        return await child(x)
+
+    # Each outer coroutine exists before C installs the observer. Neither yields.
+    original = native.observe_immediate(caller(41, omit=False))
+    mutant = native.observe_immediate(caller(41, omit=True))
+    assert original == (42, True) and mutant == (42, False), (original, mutant)
+    print("immediate (value, child observed)", original, mutant)
+
+
 async def exchange(native, scenario: str, specialize: bool) -> tuple[Trace, int]:
     loop = asyncio.get_running_loop()
     started = loop.create_future()
@@ -165,4 +181,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         native = build_extension(directory, "async_consumer")
         check_runtime()
+        if sys.version_info >= (3, 13):
+            verify_observation(native)
         asyncio.run(verify(native))

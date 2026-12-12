@@ -1,8 +1,8 @@
 # Native work inside CPython coroutines
 
-**Decision for D5.** CPython owns every native coroutine and every suspension. V16 can compile synchronous work reached from an async call. A suspended coroutine holds no V16 return address. The same application uses `await app(scope, receive, send)`, the same task factory and the same extensions with V16 enabled or disabled.
+**Decision for D5.** CPython owns every observable coroutine and every suspension. V16 may compile a region in the running caller that spans several immediately completing awaits. Evaluate entry and call elimination together so the work saved can pay for the transfer. A suspended coroutine holds no V16 return address. The application keeps the same `await app(scope, receive, send)`, task factory and extensions.
 
-This extends the [continuation contract](runtime-and-deopt.md#4-primresume_boxed-continuation-span_guard-raii-and-exc_range-d5). The [executable example](#executable-example) tests the boundary with a separately compiled C function. Compiling code inside a coroutine frame remains an open implementation step.
+This extends the [continuation contract](runtime-and-deopt.md#4-primresume_boxed-continuation-span_guard-raii-and-exc_range-d5). The [executable example](#executable-example) tests the boundary with a separately compiled C consumer. Production entry and automatic region selection remain open.
 
 ## Compatibility commitments
 
@@ -18,19 +18,39 @@ A coroutine-shaped extension object fails [`PyCoro_CheckExact`](https://docs.pyt
 
 Calling a coroutine function creates an object. Driving that object executes its body. The [3.12 `SEND` implementation](https://github.com/python/cpython/blob/v3.12.10/Python/bytecodes.c#L825-L889) and [3.15 `SEND` implementation](https://github.com/python/cpython/blob/v3.15.2/Python/bytecodes.c#L1676-L1745) can enter the receiver's frame directly. Replacing a function's vectorcall target does not intercept those resumptions.
 
-1. **Start at ordinary call boundaries.** Retain [D2's cold rejection](runtime-and-deopt.md#1-four-state-function-lifecycle-passive-warmup-and-monitoring-gate-d2) for coroutine and generator factories. An independently eligible synchronous callee inside middleware, an endpoint or a serializer uses D2 and D3 like any other call. It returns or raises into the existing Python frame. This works without writing interpreter frames and preserves the existing rejection benchmark.
-2. **Qualify entry within a running frame separately.** A host integration must demonstrate a real transfer from the executing coroutine into a synchronous region and back to that same frame at the first unperformed operation. Until that transfer is available, report zero native coverage inside coroutine bodies. No bytecode rewriting, hidden coroutine driver or private event-loop entry is assumed.
-3. **Consider eliminating an inner call only after step 2.** Prove the target and argument binding, immediate completion, unchanged recursion and failure behavior, and absence of any way to observe the removed allocation, frame, reference or event. Include monitoring, audit hooks, finalizers, callbacks and concurrent inspection. A warm history of synchronous completion proves none of these. When the proof is unavailable, keep the call. Do not speculate that an arbitrary `send` will complete immediately.
+Keep [D2's cold rejection](runtime-and-deopt.md#1-four-state-function-lifecycle-passive-warmup-and-monitoring-gate-d2) for coroutine and generator factories. Ordinary synchronous callees still use D2 and D3 independently. They return or raise into the existing Python frame. Record those calls separately from native execution inside a coroutine body.
 
-The first step adds no SSA operation, coroutine type, scheduler or suspended-code cache. A tuple return convention describes results of a completed call. It cannot describe a suspended activation.
+### One region in the caller
+
+Start with a running caller whose next statement is `x = await fn(x, ready)`. A child might in turn await another child. Select a path that completes synchronously from the caller's current inputs. For example, in the function below the `True` path may qualify even if the `False` path blocks.
+
+```python
+async def fn(x, ready):
+    if ready:
+        return x + 1
+    return await fetch(x)
+```
+
+An already bound exact boolean can select a branch without invoking Python. An arbitrary truth test can call `__bool__`, and addition can dispatch to user code. The following obligations apply to the **whole selected path**.
+
+1. **Enter before the first omitted operation.** The host identifies the existing activation, original code, instruction and stack shape. Require a supported entry, no pending injection and valid D5 exit maps. After a prior wait, [the resume instruction can lead back to `SEND`](https://github.com/python/cpython/blob/v3.15.2/Python/codegen.c#L492-L514). Let CPython finish delegation before entering the next statement. Read current locals and preserve already evaluated operands.
+2. **Prove completion before omitting a call.** Check target behavior, binding, closure cells, representations, dependency generation, recursion headroom and the conditions selecting the immediate path. A guard must be safe to evaluate at its new position. For example, [a dictionary lookup can invoke a stored key's equality method](https://github.com/python/cpython/blob/v3.15.2/Objects/dictobject.c#L1182-L1205) even for an exact dictionary and a string query. Never execute a speculative lookup, callback or `send` to discover whether it blocks.
+3. **Prove that the missing objects and events cannot be observed.** Cover allocation failure, GC and finalizers, reference lifetimes, origin tracking, audit events, monitoring, C callbacks and concurrent inspection. Include [reference tracing](#an-observer-before-the-first-yield). A single entry check suffices only for facts proven stable until the last use. Split or decline a region if a callback, safepoint or another thread can invalidate those facts without a safe transfer first.
+4. **Return to the same activation.** Lower the admitted work through ordinary SSA operations. Publish the result, ownership, stack and next event at the first unperformed operation. Preserve error attribution and traceback identity. An entry miss leaves the statement for CPython. A later exit follows [D5](runtime-and-deopt.md#one-activation-per-invocation) with the committed prefix intact. If an exit would need a missing child frame, exclude it before elision or retain the child from the start.
+
+For the first implementation, keep the original caller untouched until the result is ready and admit only discardable work before publication. If a captured child changes into one that waits, enter the original call once and let CPython build the real delegation chain. A history of cache hits cannot justify reconstructing frames after a cache miss has already submitted I/O.
+
+This requires no new suspension primitive, coroutine type, scheduler or suspended-code cache. A tuple return convention describes results of a completed call. It cannot describe a suspended activation.
 
 **Existing ABI.** The [substrate ABI](https://github.com/Yikai-Liao/v16/blob/a808934750801e4c77792fd5392a74baa518c27e/cpp/include/substrate/abi.hpp#L25-L57) already names `V16_STATUS_SUSPENDED`, `V16_EXIT_SUSPENDED` and `V16_CURSOR_THROW_PENDING`. Leave them unused by synchronous regions. A caller must reject an incompatible result convention before linking. An unexpected suspension tag is a contract violation and cannot be treated as a pre-entry miss. A [step cursor](https://github.com/Yikai-Liao/v16/blob/a808934750801e4c77792fd5392a74baa518c27e/cpp/include/substrate/abi.hpp#L89-L117) contains pointers into the current activation. Copying its bytes cannot extend the lifetime of their targets.
 
-### First experiment inside a frame
+### Qualifying an entry mechanism
 
-Use the per-minor lifter to split the graph at host actions. Start with a single straight-line region after a normal resume, ending before the next call that can expose the frame. Require a supported entry PC, exact incoming stack shape, no pending injection, no observation and a valid exit map on every edge. Use D5's existing host transfer to commit the new operands, locals and next event into the original frame. Validate the transfer with an escaped frame, including a local edit during the wait. Reject entry on an unknown resume site, an injected exception or an ABI without this capability. A release still needs correct handling of observation enabled during the region.
+Distinguish **how control reaches V16** from **who can update the frame**. D6 confines private frame operations to the audited island on supported builds. Access to a frame alone cannot trigger entry. Demonstrate both directions of control transfer on each build. Without that evidence, report zero native coverage inside coroutine bodies.
 
-Keep a per-interpreter [PEP 523 evaluator](https://peps.python.org/pep-0523/) out of the default design. It can interfere with another evaluator and disables the inlined delegation path above even for unrelated code. The [cost experiment](#local-cost-experiment) measures the price of forwarding every invocation. Reconsider an entry mechanism only with a working handoff, coexistence with existing tools and a net gain including unaffected workloads. D6 owns any private frame access.
+A [per-code monitoring event](https://docs.python.org/3.15/library/sys.monitoring.html#sys.monitoring.set_local_events) can exercise this transfer in a disposable process. CPython's [instrumented line dispatch](https://github.com/python/cpython/blob/v3.15.2/Python/bytecodes.c#L5949-L5977) follows a changed instruction pointer. This is a research fixture. The tool registration is observable, [the callback runs with tracing active](https://github.com/python/cpython/blob/v3.15.2/Python/instrumentation.c#L978-L1001) and [a debugger line jump](https://github.com/python/cpython/blob/v3.15.2/Objects/frameobject.c#L1651-L1842) can bind unrelated unbound locals. Keep D2's monitoring gate intact. Require coexistence with existing tools, including attach during execution, before shipping an entry.
+
+Keep a per-interpreter [PEP 523 evaluator](https://peps.python.org/pep-0523/) out of the default design. It can interfere with another evaluator and disables the inlined delegation path above even for unrelated code. The [cost experiment](#local-cost-experiment) measures the price of forwarding every invocation. No bytecode rewriting, hidden coroutine driver or private event-loop entry is assumed.
 
 ## The boundary at an await
 
@@ -66,14 +86,16 @@ Treat each call into Python and each actual suspension as a loss of speculative 
 At each handoff relate the native state and the CPython activation by the **same committed trace and next operation**. The relation includes the original code, active frame and delegate identities, named bindings, already evaluated operands, exception stack, next monitoring event, resources and currently valid dependency facts. Use D5's `resume_graph`, `slot_map` and event positions for the synchronous part. There is no second mutable description of a parked task.
 
 * Prove that one admitted region returns the corresponding result, delivers the corresponding error or transfers at a valid cutpoint. Check the actual emitted instructions and exit map. Establish that the host can continue without consulting retired code.
+* For each eliminated child, identify the original creation, delegation and completion sites in the pre-optimization graph. Show that every path admitted by the emitted guards reaches completion without yielding or exposing the child. Check the caller state at the join. Replacing the guard with unconditional success must fail on an input that blocks or exposes a child.
 * Compose over any number of host steps, including callbacks, observation and invalidation. The next entry has to establish its premises anew. Match finite event prefixes even for an operation that never completes.
 * Prove reclamation separately. Close admission to a retired generation and prove each exiting invocation releases its execution pin. Assuming existing users eventually exit, other owners release their pins and the reclaimer runs fairly, every such generation must eventually be reclaimed. Merely showing a path to reclamation from every state (`AG EF free`) permits another path that spins forever. Inject a leaked pin and require failure.
 
-Use [D20's evidence rules](https://github.com/Yikai-Liao/v16/blob/420a7dc9e72c89db45ce60e2cdafe78b691d60d4/docs/proposals/prim-architecture/semantic-verification.md#release-evidence) for the actual build, site, generation, machine range and invocation. Compare with independent stock executions at the first different event. An unchanged result from a host-only execution provides compatibility evidence. It earns no native coverage.
+Use [D20's evidence rules](semantic-verification.md#release-evidence) for the actual build, site, generation, machine range and invocation. Compare with independent stock executions at the first different event. An unchanged result from a host-only execution provides compatibility evidence. It earns no native coverage.
 
 | Boundary | Observation and defect the test must detect |
 |---|---|
 | Creation and running callback | Compare Python classification, exact C type, `cr_code`, `cr_origin`, frame owner and caller chain. Retain the frame before the first yield. Substituting a proxy or recreating the frame must fail. |
+| Immediate calls | Establish the admitted path, then replace an interior closure cell with a blocking child. Check the actual owners down `cr_await`. Let a delegate yield twice and require zero entries into the next region until completion. Force a miss separately by enabling a reference tracer. |
 | Suspension and invalidation | Delay the first response, replace the binding, edit a local independently, detach the unit and retire it before resume. Detect replayed headers, discarded operands, old lookups and stale generation access. |
 | Driver and cleanup | Compare immediate return, a bare yield, repeated waits, cancellation caught or propagated, `throw`, `close` and a failing cleanup. Detect missed or duplicated effects even if the final body matches. |
 | Observation and lifetime | Attach tracing or monitoring during a wait. Retain a traceback, form a cycle, drop an unstarted coroutine and re-enter from a finalizer. Compare events, warnings, weakrefs and mortal ownership against the same host build. |
@@ -105,6 +127,10 @@ To check sensitivity, change just the candidate. Reuse `selected` for the second
 
 The C function stands in for a completed synchronous region. The example exercises real CPython delivery and a guard miss. It cannot certify a compiler, watcher, native resume, cross-thread schedule or every extension.
 
+### An observer before the first yield
+
+On 3.13+ the example also uses [`PyRefTracer`](https://docs.python.org/3.13/c-api/init.html#c.PyRefTracer_SetTracer) in a fresh single-threaded process. The outer coroutine already exists when the C consumer starts observing. A child returns immediately. Removing the child preserves the integer answer and loses its creation event. This negative control isolates an observation that checks of the outer type, frame and answer all miss. The tracer is runtime-wide. Leave other tracers untouched and keep observation out of timed runs. On 3.12 retain the existing identity and suspension tests.
+
 ## FastAPI and performance decisions
 
 Use FastAPI as an independent application. Its [function and request exit stacks](https://github.com/fastapi/fastapi/blob/0.139.2/fastapi/routing.py#L133-L138) and [middleware stack](https://github.com/fastapi/fastapi/blob/0.139.2/fastapi/middleware/asyncexitstack.py#L16-L18) escape into `scope`. A route without generator dependencies can register cleanup. [Form handling](https://github.com/fastapi/fastapi/blob/0.139.2/fastapi/routing.py#L418-L425) does so itself. Verify cleanup on both sides of the response, including cancellation after headers. Never infer an empty stack from the dependency graph or specialize by framework name.
@@ -113,7 +139,7 @@ Use FastAPI as an independent application. Its [function and request exit stacks
 2. Measure synchronous completion, task scheduling with a controlled wait distribution, and a real socket server separately. Report paired cold and warm times, completions per second, tail latency, peak memory and all regressions under the [benchmark protocol](../../development/benchmarking.md). Only the server experiment measures HTTP throughput. Count actual allocations, maximum simultaneous depth, native regions and misses in independent diagnostic runs. Profile call counts cannot supply those quantities.
 3. Spend complexity where the complete request benefits. If the optimized fraction is `p`, even eliminating it costs at least `1 − p` of baseline time with the rest unchanged. A 68× improvement would require removing over 98.5% of the original cost. Require evidence of that work before budgeting extra machinery. Count the CPython bridge in [Core SLOC](../../../policy.toml).
 
-Advance from ordinary synchronous callees to in-frame execution only with a demonstrated host entry, verified recovery on the target ABI and a paired application benefit. Keep the same public contract if the optimization never qualifies.
+Measure entry overhead, work saved inside the region and time saved per complete request independently. Pair an unchanged caller with an empty handoff, then with guarded native execution. Include unsuccessful entries, unrelated workloads and compilation costs. A synthetic chain added to an endpoint can measure how much of a local gain survives in the request. Require a separate benefit on an unchanged application before enabling the optimization. If entry dominates, consider a wider proved region covering argument handling and data operations, or leave the path with CPython. No fixed call depth establishes profitability.
 
 ### Local cost experiment
 
