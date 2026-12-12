@@ -3,9 +3,133 @@ schema = 1
 name = "local"
 executions = ["serial"]
 pairs = 10
-blocks = 3
 warm_ms = 20
 window_ms = 75
-sample_ms = 10
 
 [[include]]
+operation = "zero_tax_lifecycle"
+axes = { workload = ["uncompiled_leaf_exact"], regime = ["pr_core"] }
+
+[[include]]
+operation = "zero_tax_lifecycle"
+axes = { workload = ["uncompiled_kw_defaults"], regime = ["pr_core"] }
+
+[[include]]
+operation = "zero_tax_lifecycle"
+axes = { workload = ["rejected_generator_coro"], regime = ["pr_core"] }
+
+[[include]]
+operation = "zero_tax_lifecycle"
+axes = { workload = ["monitoring_and_trace_recovery"], regime = ["pr_core"] }
+
+[[include]]
+operation = "zero_tax_lifecycle"
+axes = { workload = ["sync_compile_latency"], regime = ["pr_core"] }
+
+[[include]]
+operation = "zero_tax_lifecycle"
+axes = { workload = ["subpage_reclaim_churn"], regime = ["pr_core"] }
+
+[[include]]
+operation = "scalar_algebra"
+axes = { workload = ["int64_multiword_mix"], regime = ["pr_core"] }
+
+[[include]]
+operation = "scalar_algebra"
+axes = { workload = ["floor_divmod_int_and_f64"], regime = ["pr_core"] }
+
+[[include]]
+operation = "scalar_algebra"
+axes = { workload = ["f64_ieee_signed_zero_nan"], regime = ["pr_core"] }
+
+[[include]]
+operation = "scalar_algebra"
+axes = { workload = ["cast_2p53_and_u64_narrow"], regime = ["pr_core"] }
+
+[[include]]
+operation = "scalar_algebra"
+axes = { workload = ["libm_frame_pure"], regime = ["pr_core"] }
+
+[[include]]
+operation = "callable_dispatch"
+axes = { workload = ["sig_table_tuple_ret"], regime = ["pr_core"] }
+
+[[include]]
+operation = "callable_dispatch"
+axes = { workload = ["sig_table_mutual_recursion"], regime = ["pr_core"] }
+
+[[include]]
+operation = "callable_dispatch"
+axes = { workload = ["pic_non_self_2_4_8way"], regime = ["pr_core"] }
+
+[[include]]
+operation = "object_layout_sroa"
+axes = { workload = ["plain_split_dict_chain"], regime = ["pr_core"] }
+
+[[include]]
+operation = "object_layout_sroa"
+axes = { workload = ["slotted_dataclass"], regime = ["pr_core"] }
+
+[[include]]
+operation = "object_layout_sroa"
+axes = { workload = ["virtual_obj_zero_escape"], regime = ["pr_core"] }
+
+[[include]]
+operation = "object_layout_sroa"
+axes = { workload = ["virtual_obj_cold_escape_alias"], regime = ["pr_core"] }
+
+[[include]]
+operation = "container_bytes_str"
+axes = { workload = ["list_indexed_stack"], regime = ["pr_core"] }
+
+[[include]]
+operation = "container_bytes_str"
+axes = { workload = ["dict_watched_and_churn"], regime = ["pr_core"] }
+
+[[include]]
+operation = "container_bytes_str"
+axes = { workload = ["bytes_bytearray_bitstream"], regime = ["pr_core"] }
+
+[[include]]
+operation = "strip_simd"
+axes = { workload = ["pep3118_f64"], regime = ["short_64"] }
+
+[[include]]
+operation = "strip_simd"
+axes = { workload = ["pep3118_f64"], regime = ["strip_256k"] }
+
+[[include]]
+operation = "strip_simd"
+axes = { workload = ["pep3118_f64"], regime = ["hazard_overlap"] }
+
+[[include]]
+operation = "deopt_exceptions"
+axes = { workload = ["strip_midlane_buffer_raii"], regime = ["pr_core"] }
+
+[[include]]
+operation = "deopt_exceptions"
+axes = { workload = ["intra_fn_try_except_finally"], regime = ["pr_core"] }
+
+[[include]]
+operation = "canonical_suites"
+axes = { workload = ["awfy_deltablue"], regime = ["pr_core"] }
+
+[[include]]
+operation = "canonical_suites"
+axes = { workload = ["awfy_mandelbrot"], regime = ["pr_core"] }
+
+[[include]]
+operation = "canonical_suites"
+axes = { workload = ["clbg_nbody"], regime = ["pr_core"] }
+
+[[include]]
+operation = "canonical_suites"
+axes = { workload = ["polybench_jacobi2d"], regime = ["pr_core"] }
+
+[[include]]
+operation = "realworld_composites"
+axes = { workload = ["tessera_keyed_sort"], regime = ["pr_core"] }
+
+[[include]]
+operation = "realworld_composites"
+axes = { workload = ["csr_graph_dijkstra"], regime = ["pr_core"] }

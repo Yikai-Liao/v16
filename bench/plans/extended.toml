@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+schema = 1
+name = "extended"
+blocks = 9
+executions = ["serial", "t2", "t4"]
+
+[[include]]

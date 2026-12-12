@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: MIT
+schema = 1
+
+[project]
+id = "v16-py315t"
+title = "V16 CPython 3.15t JIT"
+repo = "Yikai-Liao/v16"
+primary = "v16"
+language = "python"
+library_paths = ["cpp", "python"]
+
+[build]
+type = "python"
+uv_args = ["--python", "3.15t"]
+worker_relpath = "bench/python/worker.py"
+worker_args = ["--worker", "--lane", "py315t"]
+
+[[axes]]
+id = "workload"
+label = "Workload"
+
+[[axes]]
+id = "regime"
+label = "Regime"
+
+[[implementations]]
+id = "v16"
+label = "v16"
+role = "primary"
+language = "python"
+
+[[implementations]]
+id = "cpython"
+label = "cpython"
+role = "reference"
+language = "python"
+
+[[operations]]
+id = "free_threading_315t"
+label = "Free Threading 315T"
+reference = "cpython"
+unit = "calls"
+primary_display = "latency"
+
+[[operations]]
+id = "realworld_composites"
+label = "Realworld Composites"
+reference = "cpython"
+unit = "calls"
+primary_display = "latency"

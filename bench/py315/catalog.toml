@@ -2,8 +2,8 @@
 schema = 1
 
 [project]
-id = "v16"
-title = "V16 Python 3.15+ JIT"
+id = "v16-py315"
+title = "V16 CPython 3.15 JIT"
 repo = "Yikai-Liao/v16"
 primary = "v16"
 language = "python"
@@ -11,75 +11,95 @@ library_paths = ["cpp", "python"]
 
 [build]
 type = "python"
+uv_args = ["--python", "3.15"]
 worker_relpath = "bench/python/worker.py"
+worker_args = ["--worker", "--lane", "py315"]
 
 [[axes]]
 id = "workload"
 label = "Workload"
 
+[[axes]]
+id = "regime"
+label = "Regime"
+
 [[implementations]]
 id = "v16"
-label = "V16 Native JIT"
+label = "v16"
 role = "primary"
 language = "python"
 
 [[implementations]]
 id = "cpython"
-label = "Stock CPython 3.15"
+label = "cpython"
 role = "reference"
 language = "python"
 
 [[implementations]]
 id = "cpp-o3"
-label = "C++20 -O3 (nanobind)"
+label = "cpp-o3"
 role = "peer"
 language = "cpp"
 
 [[operations]]
-id = "awfy_oop"
-label = "AWFY Polymorphic OOP & PIC"
+id = "zero_tax_lifecycle"
+label = "Zero Tax Lifecycle"
 reference = "cpython"
 unit = "calls"
 primary_display = "latency"
 
 [[operations]]
-id = "numeric_loops"
-label = "CLBG & PolyBench Numeric Stencils"
+id = "scalar_algebra"
+label = "Scalar Algebra"
 reference = "cpython"
 unit = "calls"
 primary_display = "latency"
 
 [[operations]]
-id = "control_alloc"
-label = "CLBG & AWFY Recursion / Allocation / CFG"
+id = "callable_dispatch"
+label = "Callable Dispatch"
 reference = "cpython"
 unit = "calls"
 primary_display = "latency"
 
 [[operations]]
-id = "simd_buffers"
-label = "PEP 3118 SIMD Buffer Bandwidth"
+id = "object_layout_sroa"
+label = "Object Layout Sroa"
+reference = "cpython"
+unit = "calls"
+primary_display = "latency"
+
+[[operations]]
+id = "container_bytes_str"
+label = "Container Bytes Str"
+reference = "cpython"
+unit = "calls"
+primary_display = "latency"
+
+[[operations]]
+id = "strip_simd"
+label = "Strip Simd"
 reference = "cpython"
 unit = "bytes"
 primary_display = "throughput"
 
 [[operations]]
-id = "data_runtime"
-label = "Pure-Python Parsers, Dicts & Keyed Sort"
+id = "deopt_exceptions"
+label = "Deopt Exceptions"
 reference = "cpython"
 unit = "calls"
 primary_display = "latency"
 
 [[operations]]
-id = "jit_lifecycle"
-label = "Cold Compile + Warmup Tax Gate"
+id = "canonical_suites"
+label = "Canonical Suites"
 reference = "cpython"
 unit = "calls"
 primary_display = "latency"
 
 [[operations]]
-id = "interop"
-label = "C-Extension Boundary & Free-Threading Interop"
+id = "realworld_composites"
+label = "Realworld Composites"
 reference = "cpython"
 unit = "calls"
 primary_display = "latency"
