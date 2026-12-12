@@ -102,7 +102,7 @@ cpp/
     │   ├── mach/
     │   │   ├── lower_prim.cpp       # prim_graph -> Unified64 lowering + <= 64 KiB hot/cold subpage layout
     │   │   ├── reg_alloc.hpp        # Private RA header (permanently reserves ARM64 x16 / x86-64 r10 scratch registers)
-    │   │   ├── reg_alloc.cpp        # Loop-backedge-aware dual-bank linear-scan register allocator
+    │   │   ├── reg_alloc.cpp        # Dual-bank priority allocation with block liveness and spill slot reuse
     │   │   ├── arm64_scalar.cpp     # AArch64 scalar emitter, top-of-frame FP/LR prologue, TBZ > ±32 KiB relaxation
     │   │   ├── arm64_vec.cpp        # AArch64 NEON vector emitter
     │   │   ├── x86_64_scalar.cpp    # SysV x86-64 scalar emitter and top-of-frame [rbp - UNIT_FRAME_OFFSET] prologue
