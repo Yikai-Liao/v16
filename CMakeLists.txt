@@ -422,4 +422,20 @@ if(V16_BUILD_PYEXT)
                     "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_swar_oracle.py"
         )
     endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_py_manifest.cpp")
+        Python_add_library(py_manifest_probe MODULE WITH_SOABI
+            cpp/src/v16/runtime/manifest.cpp cpp/tests/test_py_manifest.cpp)
+        v16_apply_warnings(py_manifest_probe)
+        target_include_directories(py_manifest_probe PRIVATE cpp/include cpp/src/v16)
+        target_link_libraries(py_manifest_probe PRIVATE Threads::Threads)
+        target_compile_options(py_manifest_probe PRIVATE -UPy_BUILD_CORE)
+        set_target_properties(py_manifest_probe PROPERTIES
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python"
+        )
+        add_test(NAME py_manifest_tests COMMAND "${Python_EXECUTABLE}" -c
+            "import py_manifest_probe; py_manifest_probe.run_all_tests()")
+        set_tests_properties(py_manifest_tests PROPERTIES
+            ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python")
+    endif()
 endif()
