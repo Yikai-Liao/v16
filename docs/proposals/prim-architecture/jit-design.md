@@ -2,11 +2,29 @@
 
 Research notes for the [architecture proposal](README.md), 2026-12-12. The first target is stock CPython on SysV x86-64. The decisions live in the linked specifications. This study samples public production implementations, retired designs and research prototypes by mechanism. Pinned code links describe those revisions. Papers and design notes describe their authors' systems. Neither is evidence of a speedup in V16.
 
-**Decision.** Bound the scope of a failed prediction by its actual dependents. A transient type can change one operation. A callback or handled exception can change the rest of an iteration. A wide accumulator can change one loop-carried value for the rest of the call. None alone justifies abandoning every later operation. Prove the observable history up to each transfer and the input requirements at its destination separately.
+**Decision.** Keep control of the caller across a Python operation. Bound the scope of a failed prediction by its actual dependents. Separate the proof of observable history at the exit from the proof of required inputs at the next entry. Treat a loop as one instance of this control-flow problem.
 
 ## Start from the next Python observation
 
-Consider three failures in the same loop.
+Start with a function with **no loop**.
+
+```python
+def apply(plugin, row, key, previous, audit):
+    try:
+        previous = plugin(row)
+        matched = previous == key
+    except LookupError:
+        matched = False
+    finally:
+        audit()
+    return matched, row.payload
+```
+
+A plugin can call a C extension, inspect the caller, mutate `row` or throw. If it raises, the assignment never happened. If equality raises, the assignment did happen. Equality can also return an arbitrary object. Both paths can meet at cleanup. If `audit` raises, the final lookup must not run. Otherwise, a failed type prediction for `previous` alone cannot disqualify an independent specialization of `row.payload`. Recheck the receiver and its lookup semantics **after** cleanup. A previously captured value and a fresh lookup are different operations.
+
+The general answer to “where do we come back?” is the first selected block **actually reached** under a valid contract. Two exits can share one entry. One exit can lead to different entries or no entry. A failed first entry must leave the next one reachable. A cold boxed prefix can reach its first native block without ever executing a native prologue specialized to its arguments. [D2](runtime-and-deopt.md#selecting-native-regions) finds these edges. [D5](runtime-and-deopt.md#who-controls-the-next-transition) specifies which transitions V16 can actually control. A location map cannot make CPython call us there.
+
+Now consider three failures that can also occur inside one loop.
 
 | What just happened? | What is still owed? | Candidate to measure |
 |---|---|---|
@@ -124,9 +142,23 @@ A polymorphic call site, a versioned block, a trace bridge and a specialized con
 
 The most tempting shortcut changes who owns Python. [PyPy](https://aosabook.org/en/v2/pypy.html), [GraalPy](https://graalpy.org/python-developers/docs/), [Pyston](https://raw.githubusercontent.com/pyston/pyston/pyston_main/README.md), [Pyjion](https://raw.githubusercontent.com/tonybaloney/Pyjion/develop/main/README.md) and [CinderX](https://raw.githubusercontent.com/facebookincubator/cinderx/main/README.md) make different runtime or backend choices. Evaluate ideas independently of their host integrations. [Numba dispatch](https://numba.readthedocs.io/en/stable/developer/dispatching.html), [TorchDynamo graph breaks](https://docs.pytorch.org/docs/main/user_guide/torch_compiler/compile/programming_model.dynamo_core_concepts.html), [JAX staging](https://docs.jax.dev/en/latest/201/jit.html) and [Dr.Jit](https://arxiv.org/pdf/2202.01284) show the value of narrowing a computation. V16 must **prove** such a boundary for ordinary Python. A function annotation, a tensor workload or a presumed framework invariant cannot grant purity or change the ABI.
 
+## What to learn from a repeated miss
+
+A prediction supplies a candidate implementation. The guard establishes its validity on this execution. The continuation describes work still owed after effects. History can change the first decision only. A software counter can resemble a branch predictor. A wrong guess still has to respect every published effect.
+
+| System | What changes when a prediction stops paying | Choice for V16 |
+|---|---|---|
+| [PEP 659](https://peps.python.org/pep-0659/#specialization), [Maglev](https://v8.dev/blog/maglev) | CPython's proposal updates instruction confidence on successes and misses. Maglev uses feedback from less optimized execution to choose specialized nodes. | Keep feedback local. V16 has no equivalent record of every successful native use. Do not infer hit rates from exits. |
+| [.NET guarded devirtualization](https://raw.githubusercontent.com/dotnet/runtime/main/docs/design/features/DynamicPgo.md), [SpiderMonkey](https://source.firefox.dev/docs/js/cacheir.html) | A common call target can get a guarded arm. A site that resists specialization can switch to more general code. | First keep the generic operation in the compiled caller and share its successor. A frequent dynamic call need not invoke the full stepper at all. |
+| [YJIT](https://github.com/ruby/ruby/blob/e9b6f047c9f111596daeb2f4ce7302473327ee51/yjit/src/core.rs#L2295-L2333) | A block reaching its version limit can use a generic context with compatible stack shape. | Relax the failing input before duplicating a region. Retain independently proven facts. |
+| [PyPy](https://github.com/pypy/pypy/blob/c53aca87b2766b669699f8504dcd46e0e5c2ae40/rpython/jit/metainterp/compile.py#L701-L784), [LuaJIT](https://github.com/LuaJIT/LuaJIT/blob/b82d612fe6d4d9901e63cb9fb9d7ddd201b03180/src/lj_trace.c#L803-L816) | Hot guard failures or side exits can lead to compiled bridges or side traces. | Record the reason and destination at the cold boundary. Share existing block entries before considering any new recording infrastructure. |
+| [JavaScriptCore](https://webkit.org/blog/10308/speculation-in-javascriptcore/), [HotSpot](https://github.com/openjdk/jdk/blob/becba0eebd0fffbbc80c0cdd853e27622929cd8b/src/hotspot/share/opto/graphKit.cpp#L2498-L2518) | Repeated recompiles can raise thresholds or suppress further speculative recompilation. | Respect the existing retry budget. Limit compilation work without delaying a valid transfer into already published code. |
+
+An execution alternating short native fragments and Python actions can lose to stock CPython. Compare three plans for the same source path. Keep a generic operation inside the generated caller, exit and immediately re-enter, or stay boxed across the short intervening work and enter the next substantial region. Charge each transition once. Re-entering is worthwhile only if the work saved before the next boundary exceeds transfer and downstream costs relative to the alternative. Even a winning local decision can lose to stock over the whole invocation. [D13](observability-and-debugging.md#what-exit-feedback-can-tell-us) separates nomination from measurement.
+
 ## Spend the compilation budget on residual work
 
-[HotSpot](https://github.com/openjdk/jdk/blob/becba0eebd0fffbbc80c0cdd853e27622929cd8b/src/hotspot/share/opto/graphKit.cpp#L2498-L2518) suppresses repeated recompiles, [CPython](https://github.com/python/cpython/blob/5e58eaad7c58df58dfa8ea549c87996e01dd1077/Python/optimizer.c#L750-L768) recognizes traces liable to exit immediately, and [RyuJIT](https://github.com/dotnet/runtime/blob/acc36b69ac22b48b2f004810b8a231e83dd3568c/src/coreclr/jit/inlinepolicy.cpp#L386-L411) charges inlining to a shared budget. In the [ECOOP 2026 study of Ř](https://drops.dagstuhl.de/storage/00lipics/lipics-vol372-ecoop2026/html/LIPIcs.ECOOP.2026.16/LIPIcs.ECOOP.2026.16.html), at least 59% of populated feedback slots went unused by the compiler. That fraction describes those R workloads only. Before adding a counter, identify the specific allowed decision it can change.
+[CPython](https://github.com/python/cpython/blob/5e58eaad7c58df58dfa8ea549c87996e01dd1077/Python/optimizer.c#L750-L768) recognizes traces liable to exit immediately, and [RyuJIT](https://github.com/dotnet/runtime/blob/acc36b69ac22b48b2f004810b8a231e83dd3568c/src/coreclr/jit/inlinepolicy.cpp#L386-L411) charges inlining to a shared budget. In the [ECOOP 2026 study of Ř](https://drops.dagstuhl.de/storage/00lipics/lipics-vol372-ecoop2026/html/LIPIcs.ECOOP.2026.16/LIPIcs.ECOOP.2026.16.html), at least 59% of populated feedback slots went unused by the compiler. That fraction describes those R workloads only. Before adding a counter, identify the specific allowed decision it can change.
 
 Use the [D13 intervals](observability-and-debugging.md#which-exits-can-be-avoided) to select offline variants. Include an unavoidable stop one operation after a cheap local repair. Even excellent coverage can lose to the host when a transfer spills a large live set or repeated failures dominate a short loop.
 
@@ -155,7 +187,7 @@ A separate, deliberately narrow check matched linked bytes in all seven extensio
 ## What to implement first
 
 1. **Make the existing paths sound.** Close enrollment and call-result gaps, remove the redundant warmup entry, and run the [stock witness and forced outcomes](verification-and-benchmarks.md#15-specialization-and-recovery). If a capability is missing, preserve stock execution and record the uncovered path.
-2. **Close the loop.** Replace scattered pass-specific permissions with the operation query. Derive a single incoming contract. First demonstrate re-entry after an unsupported value with unchanged live inputs. Exercise a branch with two legal destinations and a host call followed by an independently profitable region. Then require [post-write recovery](verification-and-benchmarks.md#13-continuation-acceptance), handler cleanup, changed locals and an explained refusal under invalidation. Compare against a disabled return edge. Only then rank additional arms, alternate carry representations and strip schedules by residual work.
+2. **Prove re-entry without a loop first.** Keep the active caller across an opaque call. Require a normal tail, a raised error through cleanup and a declined first entry followed by an eligible one. Then exercise the same incoming rule on nested loops, [post-write recovery](verification-and-benchmarks.md#13-continuation-acceptance), changed locals and an explained refusal under invalidation. Compare against a disabled return edge and stock execution. Rank additional arms and strip schedules by residual work.
 3. **Reduce the cost of recovery.** Start with allocated edge checking. [Rideau and Leroy](https://xavierleroy.org/publi/validation-regalloc.pdf) and [regalloc2](https://github.com/bytecodealliance/regalloc2/blob/6da53c91a259fd4a9ef55c1459f2818a3cb4bdde/src/checker.rs#L1-L85) motivate validating the output of allocation. Try the cold inverse only where an actual backup disappears. Compare against an existing spare copy and a spill.
 4. **Require independent evidence.** [Alive2](https://web.ist.utl.pt/nuno.lopes/pubs/alive2-pldi21.pdf) makes explicit how bounds restrict validation. [Sourir](https://arxiv.org/pdf/1711.03050), [CoreJIT](https://janvitek.org/pubs/popl21.pdf) and [FM-JIT](https://arxiv.org/pdf/2212.03129) inform the simulation between levels. [Jitterbug](https://www.usenix.org/system/files/osdi20-nelson.pdf) and [SafeJIT](https://microsoft.github.io/SafeJIT/) motivate checking generated machine behavior. Link those checks through [D20](semantic-verification.md#checking-allocated-edges) to the actual artifact and the Python observation. One theorem cannot stand in for the other.
 

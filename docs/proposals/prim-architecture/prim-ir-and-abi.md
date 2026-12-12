@@ -179,6 +179,8 @@ Use `#26 call` for an ordinary source call. Its descriptor records the already e
 
 Likewise, preserve the source operator and object operands on a dynamic lookup, comparison or arithmetic operation. A generic comparison can produce an object. Its truth test is a separate operation with its own failure site. The optimized graph may use a Boolean comparison only where the demanded result permits it. Keep the source descriptor in the existing side tables. Do not reverse-engineer Python semantics from a machine predicate or invent a helper with unspecified effects. If the source action cannot be represented, decline before effects.
 
+A source operation can also **stay in native control flow with a generic implementation**. Use its existing versioned host action, original effect set, actual result convention and both outgoing edges. Publish observable caller state before entry and kill affected facts on return. Join compatible results through the ordinary block arguments. Invoke [D5](runtime-and-deopt.md#repeated-transitions) only where the continuation needs it. A local dispatch miss alone requires neither a whole-frame spill nor another attempt at the call.
+
 ### Effects of one operation
 
 Use the existing `ops.def` and the resolved descriptor of each access or call to answer one compile-time query. The substrate describes abstract resources. The lifter and host provide the versioned behavior of Python operations, helpers and local events. Keep these answers out of `prim_node`.

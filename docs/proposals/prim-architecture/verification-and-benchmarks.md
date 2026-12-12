@@ -23,6 +23,18 @@ This specification owns V16's six global architectural invariants, crown-path co
 
 ### 1.3 Continuation acceptance
 
+**Begin with a function without a loop.** Fix the required regions independently of code generation. Observe the original effects and which source operations actually execute natively in each activation. Use [D5's control boundaries](runtime-and-deopt.md#who-controls-the-next-transition) to distinguish a continued activation from a fresh call.
+
+| Path | Required evidence |
+|---|---|
+| Boxed prefix, native A, host action, native B, native C | Enter A from generic arguments. Deny B's representation and require C at its first independent occurrence. Then supply B's inputs and require both B and C. No second call or back edge. |
+| Nested calls of the same code, with a descriptor and a C callback | Check the caller chain during the effect. Force a miss in the inner call. Require the inner tail and then the outer continuation. Lose the inner tail in a control while retaining the outer one. |
+| Raise before assignment, suppress or replace the error, then clean up | Check old and new bindings, pending stack values, cleanup order and the appropriate handler or tail. An escaping error cannot reach that tail. A return from cleanup overrides the pending outcome. |
+| Suspend, edit a local, then send or throw | Require fresh admission at an actual host entry or report the missing capability. Preserve the original frame and delegation chain. A helper's entry cannot satisfy this case. |
+| Repeated transitions | Match two workloads with equal exit counts and very different intervening work. Compare sparse, alternating, clustered and all-miss inputs, then switch back to stable inputs. Compare stock, direct host action, repeated transfer and a coarser region. Include a long independent tail in each. Report time and coverage separately. |
+
+Disable re-entry while preserving all source effects. Require the same values and a failing native coverage check. Include both a true terminal path and a deliberately omitted eligible entry. The same rule applies to loops below.
+
 Run the [stock Python example](continuation_example.py) from the repository root.
 
 ```sh
@@ -206,7 +218,7 @@ The registry names the intended workloads. Treat the gates below as obligations 
 |:-:|---|---|---|---|
 | 42 | `deopt_exceptions/strip_midlane_buffer_raii/pr_core@serial` | Steady: custom PEP 3118 exporter overflows `int64` at index 131 -> `prim::resume_boxed` | `0..130` zero replay; underlying buffer blocks `resize` mid-continuation; **`bf_getbuffer_count == bf_releasebuffer_count`** | `v16`, `cpython` |
 | 43 | `deopt_exceptions/widened_cutpoint_steady_post_widen/pr_core@serial` | **Steady**: `prepare()` clones fresh function and warms `widened_cutpoint_mask` to `recompile_epoch == 1`; `run_batch()` measures widened steady state | `[Metrics]` `recompile_epoch == 1`; timed batch **`Δcutpoint_hits == 0 && Δresume_steps == 0`** (mean undefined) | `v16`, `cpython` |
-| 44 | `deopt_exceptions/thrash_demote_stop_loss/pr_core@serial` | Steady: `prepare()` feeds irreducibly heterogeneous stream past `recompile_epoch == 2` into `CLEARED_DEMOTED` | `[Meta]` state is `CLEARED_DEMOTED`; timed `Δresume_steps == 0` (`interp_vectorcall` baseline) | `v16`, `cpython` |
+| 44 | `deopt_exceptions/thrash_demote_stop_loss/pr_core@serial` | Supply a plan with [evidence of loss](observability-and-debugging.md#what-exit-feedback-can-tell-us) across viable regions. Pair with equal exit counts and a profitable independent tail. | Require `CLEARED_DEMOTED` and timed `Δresume_steps == 0` on the loss case. Preserve the tail in the control. Heterogeneity and exhausted compilation attempts alone cannot require demotion. | `v16`, `cpython` |
 | 45 | `deopt_exceptions/intra_fn_try_except_finally/pr_core@serial` | Steady loop with caught zero division and `finally`. Use the [placement controls](#13-continuation-acceptance) in untimed conformance and paired diagnostic runs | Verify committed stores, handler, traceback and [subsequent native coverage](#13-continuation-acceptance). No widening from zero division | `v16`, `cpython` |
 | 46 | `deopt_exceptions/uncaught_tb_plain_closure/pr_core@serial` | Steady: caller catches uncaught exceptions escaping `co_nfreevars == 0` functions and `> 0` closures (pre-side-effect compiled + post-side-effect interpreter-preserved) | `tb_frame.f_code is fn.__code__`, exact `exc.args`, and full live `tb_frame.f_locals` (including captured freevars); `Δcandidates == 0` | `v16`, `cpython` |
 
