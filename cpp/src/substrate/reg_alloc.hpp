@@ -209,7 +209,7 @@ std::string hex_enc(const uint8_t* p, size_t n);
 
 bool verify_mach_program(const MachProgram& prog, TargetArch arch, CompileOptions opts,
                          const char*& err) noexcept;
-void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec,
+void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, CompileOptions opts,
                         AllocPlan& plan) noexcept;
 
 struct Arm64Emitter {

@@ -11,8 +11,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
+
+#include "substrate/abi.hpp"
+#include "substrate/debug.hpp"
 
 namespace v16::substrate {
+
+using stream_view = ::v16_stream_view;
+using strip_mode  = ::v16_strip_mode;
 
 inline constexpr size_t kL1TileElems = 1024; // 1024 * 8B = 8 KiB per L1D tile
 
@@ -31,5 +38,12 @@ struct TileKernelTable {
 };
 
 [[nodiscard]] const TileKernelTable& tile_kernels() noexcept;
+
+// Classifies 1..V16_MAX_STREAMS 1D buffer views for `stream_kernel` entry routing (D7 / D20).
+// Normalizes per-view routing flags (`V16_STREAM_CONTIGUOUS`, `V16_STREAM_EXACT_INPLACE_ALIAS`,
+// `V16_STREAM_STRIDED_GATHER_SAFE`, `V16_STREAM_SHIFTED_HAZARD_OVERLAP`) in place and routes any
+// shifted/write-write/cross-width overlap, negative or non-integral byte stride, non-unit write
+// stride, misaligned base, or gather-range overflow to `V16_STRIP_MODE_HAZARD_SCALAR`.
+[[nodiscard]] strip_mode classify_stream_views(std::span<stream_view> views) noexcept;
 
 } // namespace v16::substrate
