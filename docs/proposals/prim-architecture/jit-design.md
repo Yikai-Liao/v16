@@ -6,7 +6,7 @@ Research notes for the [architecture proposal](README.md), 2026-12-12. The first
 
 ## Start from the next Python observation
 
-Start with a function with **no loop**.
+Start with a function with **no loop**. This is a forced correctness case. [Production selection](region-selection.md#production-selection) may leave the final lookup with the host.
 
 ```python
 def apply(plugin, row, key, previous, audit):
@@ -189,7 +189,7 @@ A separate, deliberately narrow check matched linked bytes in all seven extensio
 ## What to implement first
 
 1. **Make the existing paths sound.** Close enrollment and call-result gaps, remove the redundant warmup entry, and run the [stock witness and forced outcomes](verification-and-benchmarks.md#15-specialization-and-recovery). If a capability is missing, preserve stock execution and record the uncovered path.
-2. **Prove re-entry without a loop first.** Keep the active caller across an opaque call. Require a normal tail, a raised error through cleanup and a declined first entry followed by an eligible one. Then exercise the same incoming rule on nested loops, [post-write recovery](verification-and-benchmarks.md#13-continuation-acceptance), changed locals and an explained refusal under invalidation. Compare against a disabled return edge and stock execution. Rank additional arms and strip schedules by residual work.
+2. **Separate the two implementation gates.** First force no-loop transfers with no observable frame actions in the substrate. Then qualify real activation and callback support on the host before running the example above. Follow the [activation gates](runtime-and-deopt.md#qualify-a-continuing-activation) and [coverage cases](verification-and-benchmarks.md#13-continuation-acceptance). Compare production selection with a disabled entrance and stock execution. Rank additional arms and strip schedules by residual work.
 3. **Reduce the cost of recovery.** Start with allocated edge checking. [Rideau and Leroy](https://xavierleroy.org/publi/validation-regalloc.pdf) and [regalloc2](https://github.com/bytecodealliance/regalloc2/blob/6da53c91a259fd4a9ef55c1459f2818a3cb4bdde/src/checker.rs#L1-L85) motivate validating the output of allocation. Try the cold inverse only where an actual backup disappears. Compare against an existing spare copy and a spill.
 4. **Require independent evidence.** [Alive2](https://web.ist.utl.pt/nuno.lopes/pubs/alive2-pldi21.pdf) makes explicit how bounds restrict validation. [Sourir](https://arxiv.org/pdf/1711.03050), [CoreJIT](https://janvitek.org/pubs/popl21.pdf) and [FM-JIT](https://arxiv.org/pdf/2212.03129) inform the simulation between levels. [Jitterbug](https://www.usenix.org/system/files/osdi20-nelson.pdf) and [SafeJIT](https://microsoft.github.io/SafeJIT/) motivate checking generated machine behavior. Link those checks through [D20](semantic-verification.md#checking-allocated-edges) to the actual artifact and the Python observation. One theorem cannot stand in for the other.
 

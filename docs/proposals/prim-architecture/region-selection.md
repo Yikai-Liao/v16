@@ -10,6 +10,14 @@ An offline proof for [D13](observability-and-debugging.md#what-exit-feedback-can
 
 **Lowest cost in a specified family.** Freeze the legal decisions, what each can observe, source scenarios, weights, cost terms and code budget before selecting. Minimize the weighted cost of **one executable policy** across the scenarios. Taking a different minimum inside each scenario uses information the policy may lack. The following certificate proves this third claim for binary region placement, including branches, cycles and exceptional edges.
 
+## Production selection
+
+At compile time price a **plan** against the best simpler legal alternative under consideration. For a boxed start include genuine stock from the original call. For an entrance inside a committed activation compare with the same legal continuation without that entrance. Stock restart after an effect is not a competitor. Also compare the complete invocation with stock before admitting it. Price interacting entries together when one changes another's traffic or liveness.
+
+For a fixed workload mix, let `S` be the saving in work actually replaced and `H` the extra cost over the comparison plan, in the same units over the same horizon. Include the probability of reaching the entrance **and** of passing it. Charge boxed prefix and refused checks even on paths that never enter, plus synchronization, spills, reloads, later exits, compile and retirement costs, and lost CPython specialization. Count each difference once. Use offline calibration by target, build and workload class. Use a conservative lower estimate of `S - H` over the declared uncertainty set. Require it to exceed the predeclared margin (at least zero) and respect code and metadata budgets. With independent bounds a sufficient test is `S_low > H_high + margin`. An unknown sign keeps the simpler route. This is a selection rule, not a theorem about the next invocation. No runtime flow solver.
+
+For example, suppose each attempted boxed start costs 6 extra units and a successful entrance costs 4 more but saves 24 units of work. With success fraction `p` the net is `20p - 6`. A strict zero-margin test requires `p > 0.30`, even if each *successful* transfer looks excellent. A loop reached only one time in ten loses here. A straight-line block reached half the time wins. These are invented units. Check both choices against matched runs, including never-reached, refused, alternating and stable cases. A trampoline's encoded byte size gives neither the bytes spilled per event nor the transfer latency.
+
 ## Build the cost model
 
 Use one bit per independently selectable region. `N` keeps native control. It may perform a [generic host call](prim-ir-and-abi.md#the-source-operation-survives-specialization) if the operation permits it. `B` uses the existing boxed graph. A host call inside `N` still pays for the call. It need not pay for leaving and re-entering the region.

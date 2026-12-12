@@ -23,7 +23,7 @@ This specification owns V16's six global architectural invariants, crown-path co
 
 ### 1.3 Continuation acceptance
 
-**Begin with a function without a loop.** Fix the required regions independently of code generation. Observe the original effects and which source operations actually execute natively in each activation. Use [D5's control boundaries](runtime-and-deopt.md#who-controls-the-next-transition) to distinguish a continued activation from a fresh call.
+**Begin with a function without a loop.** Separate forced legal transfers from [production selection](region-selection.md#production-selection). Fix the required regions independently of code generation. Observe the original effects and which source operations actually execute natively in each activation. Use [D5's control boundaries](runtime-and-deopt.md#who-controls-the-next-transition) to distinguish a continued activation from a fresh call.
 
 | Path | Required evidence |
 |---|---|
@@ -32,6 +32,10 @@ This specification owns V16's six global architectural invariants, crown-path co
 | Raise before assignment, suppress or replace the error, then clean up | Check old and new bindings, pending stack values, cleanup order and the appropriate handler or tail. An escaping error cannot reach that tail. A return from cleanup overrides the pending outcome. |
 | Suspend, edit a local, then send or throw | Require fresh admission at an actual host entry or report the missing capability. Preserve the original frame and delegation chain. A helper's entry cannot satisfy this case. |
 | Repeated transitions | Match two workloads with equal exit counts and very different intervening work. Compare sparse, alternating, clustered and all-miss inputs, then switch back to stable inputs. Compare stock, direct host action, repeated transfer and a coarser region. Include a long independent tail in each. Report time and coverage separately. |
+
+In production mode feed a signature miss to a dependent-only tail, an independent but losing tail and a qualified profitable region. For the first two, when the generic entry has no other native work, require the original stock entry with zero prefix events in D5. For the third test both a taken path and a path that terminates before the region. Force an early refusal followed by an eligible later region. Compare each plan with its simpler alternative including all unsuccessful attempts. A forced entry proves no production benefit.
+
+Apply the [activation gates](runtime-and-deopt.md#qualify-a-continuing-activation) independently on each build. At two callbacks in one activation compare `sys._getframe`, `PyEval_GetFrame`, caller links, current offsets and locals with stock, including frame identity across callbacks, an escaped traceback, a locals edit, a nested call and a raising destructor. Repeat with tracing and concurrent inspection where supported. Remove one required capability and require rejection before the first visible effect. Test exhaustion of the stack and frame allocation separately from a type miss.
 
 Compare a pre-call miss with a completed boxed return to an eligible successor. Require exactly one call in both executions and zero additional boxed operations before entering the latter successor. Disable re-entry while preserving all source effects. Require unchanged values. Missing an eligible destination must fail coverage. A true terminal path must retain the same empty suffix in both runs. The same rule applies to loops below.
 
