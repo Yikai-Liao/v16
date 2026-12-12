@@ -1508,5 +1508,38 @@ def annotated_target(x: _mut_hint()) -> int:
         self.assertEqual(got_empty_dot, 0)
 
 
+
+class TestPrimMixedCompareZ3(unittest.TestCase):
+    def test_z3_mixed_i64_binary64_compare_and_mutations(self) -> None:
+        import importlib.util
+        import pathlib
+
+        root = pathlib.Path(__file__).resolve().parents[1]
+        script = root / "docs/proposals/prim-architecture/prove_mixed_compare.py"
+        spec = importlib.util.spec_from_file_location("prove_mixed_compare", script)
+        self.assertIsNotNone(spec)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.main()
+
+    def test_cpython_hypot_host_witnesses(self) -> None:
+        self.assertEqual(
+            _f64_bits(math.hypot(float.fromhex("0x1.5bfc6d19e19c8p-854"), float.fromhex("-0x1.57cddbb8543d7p-854"))),
+            struct.pack("!Q", 0x0A9E92DAF98BD1C1),
+        )
+        self.assertEqual(
+            _f64_bits(math.hypot(float.fromhex("-0x1.bc6a004c00000p+19"), float.fromhex("-0x1.a79fffe800000p+19"))),
+            struct.pack("!Q", 0x41332FC74C931B7B),
+        )
+        self.assertEqual(
+            _f64_bits(math.hypot(float.fromhex("0x1.c0daac37a5c39p+86"), float.fromhex("0x1.52fa971244850p+60"))),
+            struct.pack("!Q", 0x455C0DAAC37A5C39),
+        )
+        self.assertEqual(
+            _f64_bits(math.hypot(float.fromhex("0x1.5158105667dc1p-127"), float.fromhex("0x1.25deee9d227a3p-153"))),
+            struct.pack("!Q", 0x3805158105667DC2),
+        )
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

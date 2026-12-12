@@ -708,6 +708,52 @@ void test_scalar_and_mixed_cmp_d20() {
     CHECK(!eval_mixed_cmp(eq, (int64_t{1} << 53) + 1, 9007199254740992.0));
     CHECK(eval_mixed_cmp(gt, (int64_t{1} << 53) + 1, 9007199254740992.0));
 
+    // D20 compile-time active-union gate across all 21 pure constexpr scalar_op cases:
+    constexpr v16_val_slot poison_f64{.f64 = -3.75};
+    constexpr v16_val_slot poison_i64{.i64 = -99};
+    constexpr v16_val_slot poison_limbs{
+        .exact_limbs = {1ULL, 2ULL, 3ULL, 4ULL, 5ULL, 6ULL, 7ULL, 8ULL}};
+    static_assert(eval_scalar_prim(i64_add, {.i64 = 19}, {.i64 = 23}).val.i64 == 42);
+    static_assert(eval_scalar_prim(i64_sub, {.i64 = 50}, {.i64 = 8}).val.i64 == 42);
+    static_assert(eval_scalar_prim(i64_mul, {.i64 = -6}, {.i64 = -7}).val.i64 == 42);
+    static_assert(eval_scalar_prim(i64_neg, {.i64 = -42}, poison_f64).val.i64 == 42);
+    static_assert(eval_scalar_prim(i64_abs, {.i64 = -42}, poison_limbs).val.i64 == 42);
+    static_assert(eval_scalar_prim(i64_floordiv, {.i64 = -7}, {.i64 = 3}).val.i64 == -3);
+    static_assert(eval_scalar_prim(i64_mod, {.i64 = -7}, {.i64 = 3}).val.i64 == 2);
+    static_assert(eval_scalar_prim(i64_lshift, {.i64 = 3}, {.i64 = 4}).val.i64 == 48);
+    static_assert(eval_scalar_prim(i64_rshift, {.i64 = -8}, {.i64 = 2}).val.i64 == -2);
+    static_assert(eval_scalar_prim(i64_bit_and, {.i64 = 12}, {.i64 = 10}).val.i64 == 8);
+    static_assert(eval_scalar_prim(i64_bit_or, {.i64 = 12}, {.i64 = 10}).val.i64 == 14);
+    static_assert(eval_scalar_prim(i64_bit_xor, {.i64 = 12}, {.i64 = 10}).val.i64 == 6);
+    static_assert(eval_scalar_prim(i64_bit_not, {.i64 = 0}, poison_f64).val.i64 == -1);
+    static_assert(eval_scalar_prim(int_to_f64_ieee, {.i64 = 9}, poison_f64).val.f64 == 9.0);
+    static_assert(eval_scalar_prim(i64_to_f64_exact, {.i64 = 17}, poison_f64).val.f64 == 17.0);
+    static_assert(eval_scalar_prim(f64_add, {.f64 = 1.25}, {.f64 = 2.75}).val.f64 == 4.0);
+    static_assert(eval_scalar_prim(f64_sub, {.f64 = 5.5}, {.f64 = 1.5}).val.f64 == 4.0);
+    static_assert(eval_scalar_prim(f64_mul, {.f64 = 2.5}, {.f64 = 4.0}).val.f64 == 10.0);
+    static_assert(eval_scalar_prim(f64_truediv, {.f64 = 9.0}, {.f64 = 2.0}).val.f64 == 4.5);
+    static_assert(eval_scalar_prim(f64_truediv, {.f64 = 1.0}, {.f64 = -0.0}).status == zero_div);
+    static_assert(eval_scalar_prim(f64_neg, {.f64 = -3.5}, poison_i64).val.f64 == 3.5);
+    static_assert(eval_scalar_prim(f64_abs, {.f64 = -0.0}, poison_limbs).val.f64 == 0.0);
+
+    CHECK(eval_f64_libm(f64_add, 3.75, 1.25).status == domain_err);
+    v16_val_slot tmp_out{};
+    prim_node    cast_n{};
+    cast_n.op  = static_cast<uint8_t>(v16::prim::prim_op::cast);
+    cast_n.rep = v16::prim::val_rep::f64;
+    CHECK(!eval_prim_scalar_node(cast_n, {.i64 = 7}, poison_limbs, tmp_out, true));
+    prim_node sqrt_n{};
+    sqrt_n.op    = static_cast<uint8_t>(v16::prim::prim_op::unary);
+    sqrt_n.rep   = v16::prim::val_rep::f64;
+    sqrt_n.subop = static_cast<uint8_t>(v16::prim::unary_kind::sqrt);
+    const double neg_qnan = std::bit_cast<double>(0xfff8000000000000ULL);
+    CHECK(eval_prim_scalar_node(sqrt_n, {.f64 = neg_qnan}, poison_i64, tmp_out, true) &&
+          std::isnan(tmp_out.f64));
+    sqrt_n.rep = v16::prim::val_rep::f32;
+    const v16_val_slot neg_qnan32{.u64 = 0xffc00000ULL};
+    CHECK(eval_prim_scalar_node(sqrt_n, neg_qnan32, poison_f64, tmp_out, true) &&
+          std::isnan(std::bit_cast<float>(static_cast<uint32_t>(tmp_out.u64))));
+
     static_assert(floordiv_i64_nonzero(-7, 3) == -3);
     static_assert(mod_i64_nonzero(-7, 3) == 2);
     static_assert(floordiv_i64_nonzero(7, -3) == -3);
@@ -717,6 +763,37 @@ void test_scalar_and_mixed_cmp_d20() {
     CHECK(std::signbit(floordiv_f64_nonzero(0.0, -3.0)));
     CHECK(std::signbit(mod_f64_nonzero(-0.0, -3.0)));
     CHECK(!std::signbit(mod_f64_nonzero(-0.0, 3.0)));
+
+    // CPython Modules/mathmodule.c _vector_norm (csum = 1.0 Fast2Sum) 0-ULP reference oracle.
+    auto ref_cpython_vnorm2 = [](double x, double y) noexcept -> double {
+        const double ax = std::fabs(x), ay = std::fabs(y);
+        if (std::isinf(ax) || std::isinf(ay)) return 1.0 / 0.0;
+        if (std::isnan(ax) || std::isnan(ay)) return std::numeric_limits<double>::quiet_NaN();
+        double hi = ax > ay ? ax : ay, lo = ax > ay ? ay : ax, pfx = 1.0;
+        if (hi == 0.0) return 0.0;
+        int e = 0;
+        (void)std::frexp(hi, &e);
+        if (e < -1023) {
+            hi *= 0x1p+1022;
+            lo *= 0x1p+1022;
+            pfx = 0x1p-1022;
+            (void)std::frexp(hi, &e);
+        }
+        const double sc = std::ldexp(1.0, -e);
+        double       cs = 1.0, f1 = 0.0, f2 = 0.0;
+        for (const double v : {hi, lo}) {
+            const double u = v * sc, p = u * u, pe = std::fma(u, u, -p);
+            const double old = cs;
+            cs               = old + p;
+            f1 += pe;
+            f2 += p + (old - cs);
+        }
+        const double h  = std::sqrt((f2 + f1) + (cs - 1.0));
+        const double sq = -(h * h), sqe = -std::fma(h, h, sq);
+        const double nc = cs + sq, nse = sq + (cs - nc);
+        return pfx * ((h + ((nc - 1.0) + ((f1 + sqe) + (f2 + nse))) / (h + h)) / sc);
+    };
+
     CHECK(cpython_hypot(3.0, 4.0) == 5.0);
     CHECK(cpython_hypot(5.0, 12.0) == 13.0);
     CHECK(cpython_hypot(pos_inf, qnan) == pos_inf);
@@ -725,17 +802,29 @@ void test_scalar_and_mixed_cmp_d20() {
     const double hz = cpython_hypot(-0.0, -0.0);
     CHECK(hz == 0.0 && !std::signbit(hz));
     CHECK(cpython_hypot(0x1p-1074, 0.0) == 0x1p-1074);
-    CHECK(cpython_hypot(0x1p-1050, 0x1p-1050) == std::hypot(0x1p-1050, 0x1p-1050));
+    CHECK(cpython_hypot(0x1p-1050, 0x1p-1050) == ref_cpython_vnorm2(0x1p-1050, 0x1p-1050));
     CHECK(cpython_hypot(0x1p+1023, 0x1p+1023) == std::sqrt(2.0) * 0x1p+1023);
     CHECK(std::isinf(cpython_hypot(0x1.8p+1023, 0x1.8p+1023)));
+    CHECK(std::bit_cast<uint64_t>(cpython_hypot(0x1.5bfc6d19e19c8p-854, -0x1.57cddbb8543d7p-854)) ==
+          0x0a9e92daf98bd1c1ULL);
+    CHECK(std::bit_cast<uint64_t>(cpython_hypot(0x1.c0daac37a5c39p+86, 0x1.52fa971244850p+60)) ==
+          0x455c0daac37a5c39ULL);
+    CHECK(std::bit_cast<uint64_t>(cpython_hypot(0x1.5158105667dc1p-127, 0x1.25deee9d227a3p-153)) ==
+          0x3805158105667dc2ULL);
+    CHECK(std::bit_cast<uint64_t>(cpython_hypot(0x1.530fbfe5fbaf8p-174, 0x1.269e336ec8890p-200)) ==
+          0x351530fbfe5fbaf8ULL);
     uint64_t hrng = 0x61b0c9e5ULL;
-    for (uint32_t i = 0; i < 512u; ++i) {
-        const double x  = static_cast<double>(static_cast<int32_t>(splitmix64(hrng))) * 0x1p-11;
-        const double y  = static_cast<double>(static_cast<int32_t>(splitmix64(hrng))) * 0x1p-11;
-        const double h1 = cpython_hypot(x, y), h2 = cpython_hypot(y, x), hr = std::hypot(x, y);
+    for (uint32_t i = 0; i < 4096u; ++i) {
+        const uint64_t m0 = (1023ULL << 52) | (splitmix64(hrng) & ((1ULL << 52) - 1ULL));
+        const uint64_t m1 = (1023ULL << 52) | (splitmix64(hrng) & ((1ULL << 52) - 1ULL));
+        const int      ex = static_cast<int>(i % 19u) * 105 - 980;
+        const int      ey = ex - static_cast<int>((i % 4u == 0u) ? 26u : (i % 29u));
+        const double   x  = std::ldexp(std::bit_cast<double>(m0), ex);
+        const double   y  = std::ldexp(std::bit_cast<double>(m1), ey);
+        const double   h1 = cpython_hypot(x, y), h2 = cpython_hypot(y, x);
+        const double   hr = ref_cpython_vnorm2(x, y);
         CHECK(std::bit_cast<uint64_t>(h1) == std::bit_cast<uint64_t>(h2));
-        const auto u1 = std::bit_cast<uint64_t>(h1), ur = std::bit_cast<uint64_t>(hr);
-        CHECK((u1 > ur ? (u1 - ur) : (ur - u1)) <= 1u);
+        CHECK(std::bit_cast<uint64_t>(h1) == std::bit_cast<uint64_t>(hr));
     }
 }
 

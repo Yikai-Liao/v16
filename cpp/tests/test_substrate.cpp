@@ -2,6 +2,8 @@
 #include "mach_oracle.hpp"
 #include "substrate/runtime/arena.hpp"
 #include "substrate/substrate.hpp"
+#include "substrate/prim/ir.hpp"
+#include "substrate/prim/scalar_eval.hpp"
 
 #if defined(__APPLE__) || defined(__linux__)
 #include <signal.h>
@@ -3644,6 +3646,36 @@ int main() {
         }
         std::printf(
             "  [OK] ExternalSpanView 8B-slot + disconnected-cold param liveness passed!\n");
+    }
+
+    {
+        using enum v16::prim::scalar_op;
+        using enum v16::prim::scalar_status;
+        using v16::prim::cpython_hypot;
+        using v16::prim::eval_f64_libm;
+        using v16::prim::eval_prim_scalar_node;
+        using v16::prim::eval_scalar_prim;
+        constexpr v16_val_slot pf{.f64 = -2.25}, pi{.i64 = -13};
+        static_assert(eval_scalar_prim(i64_neg, {.i64 = -42}, pf).val.i64 == 42);
+        static_assert(eval_scalar_prim(i64_sub, {.i64 = 50}, {.i64 = 8}).val.i64 == 42);
+        static_assert(eval_scalar_prim(i64_lshift, {.i64 = 3}, {.i64 = 4}).val.i64 == 48);
+        static_assert(eval_scalar_prim(f64_neg, {.f64 = -3.5}, pi).val.f64 == 3.5);
+        static_assert(eval_scalar_prim(f64_abs, {.f64 = -0.0}, pi).val.f64 == 0.0);
+        V16_CHECK(eval_f64_libm(f64_add, 1.0, 2.0).status == domain_err);
+        V16_CHECK(std::bit_cast<uint64_t>(
+                      cpython_hypot(0x1.c0daac37a5c39p+86, 0x1.52fa971244850p+60)) ==
+                  0x455c0daac37a5c39ULL);
+        V16_CHECK(std::bit_cast<uint64_t>(
+                      cpython_hypot(0x1.5158105667dc1p-127, 0x1.25deee9d227a3p-153)) ==
+                  0x3805158105667dc2ULL);
+        v16_val_slot out{};
+        v16::prim::prim_node sn{};
+        sn.op    = static_cast<uint8_t>(v16::prim::prim_op::unary);
+        sn.rep   = v16::prim::val_rep::f64;
+        sn.subop = static_cast<uint8_t>(v16::prim::unary_kind::sqrt);
+        V16_CHECK(eval_prim_scalar_node(
+                      sn, {.f64 = std::bit_cast<double>(0xfff8000000000000ULL)}, pi, out, true) &&
+                  std::isnan(out.f64));
     }
 
     std::printf("[test_substrate] ALL PASSED!\n");

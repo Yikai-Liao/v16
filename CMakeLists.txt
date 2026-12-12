@@ -259,6 +259,10 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/substrate/emit_vec_x86_64.cpp")
 endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/substrate/prim/scalar_eval.cpp")
     list(APPEND V16_SUBSTRATE_SOURCES cpp/src/substrate/prim/scalar_eval.cpp)
+    if(NOT MSVC)
+        set_source_files_properties(cpp/src/substrate/prim/scalar_eval.cpp
+            PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    endif()
 endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/substrate/prim/edge_ownership.cpp")
     list(APPEND V16_SUBSTRATE_SOURCES cpp/src/substrate/prim/edge_ownership.cpp)
@@ -456,6 +460,13 @@ if(V16_BUILD_PYEXT)
             COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_offline_exporters.py"
         )
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/prove_mixed_compare.py")
+        add_test(
+            NAME prim_mixed_compare_z3
+            COMMAND "${Python_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/prove_mixed_compare.py"
+        )
+    endif()
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_py_manifest.cpp")
         Python_add_library(py_manifest_probe MODULE WITH_SOABI
@@ -471,5 +482,23 @@ if(V16_BUILD_PYEXT)
             "import py_manifest_probe; py_manifest_probe.run_all_tests()")
         set_tests_properties(py_manifest_tests PROPERTIES
             ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python")
+    endif()
+endif()
+
+if(NOT V16_BUILD_PYEXT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/prove_mixed_compare.py")
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        execute_process(
+            COMMAND "${Python3_EXECUTABLE}" -c "import z3"
+            RESULT_VARIABLE _v16_standalone_z3
+            OUTPUT_QUIET ERROR_QUIET
+        )
+        if(_v16_standalone_z3 EQUAL 0)
+            add_test(
+                NAME prim_mixed_compare_z3
+                COMMAND "${Python3_EXECUTABLE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/prove_mixed_compare.py"
+            )
+        endif()
     endif()
 endif()
