@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <span>
 #include <utility>
-#include "substrate/runtime/arena.hpp"
+#include "substrate/prim/ir.hpp"
 
 namespace v16::prim {
 
@@ -18,7 +18,9 @@ struct bitword_view {
     uint32_t            bit_cap = 0;
 
     constexpr void clear() noexcept { for (uint64_t& w : words) w = 0u; }
-    constexpr void set(uint32_t i) noexcept { if (i < bit_cap) words[i >> 6] |= 1ULL << (i & 63); }
+    constexpr void set(uint32_t i) noexcept {
+        if (i < bit_cap) words[i >> 6] |= 1ULL << (i & 63);
+    }
     constexpr void reset(uint32_t i) noexcept {
         if (i < bit_cap) words[i >> 6] &= ~(1ULL << (i & 63));
     }
@@ -85,6 +87,83 @@ struct payload_subst_table {
     }
 };
 
+template <typename Fn>
+void remap_node_operands(prim_graph& g, prim_node& n, Fn&& fn) noexcept {
+    auto visit = [&](uint32_t& s) noexcept { if (s != UINT32_MAX) fn(s); };
+    auto pool = [&](uint32_t off, uint16_t cnt) noexcept {
+        if (static_cast<size_t>(off) + cnt <= g.arg_pool.size())
+            for (uint16_t k = 0; k < cnt; ++k) visit(g.arg_pool[off + k]);
+    };
+    switch (static_cast<prim_op>(n.op)) {
+        case prim_op::constant:
+        case prim_op::depend_watch:
+        case prim_op::safepoint_poll:
+        case prim_op::deopt_continue:
+        case prim_op::region_jump: break;
+        case prim_op::unary:
+        case prim_op::cast:
+        case prim_op::unbox:
+        case prim_op::box:
+        case prim_op::guard_pred:
+        case prim_op::guard_epoch:
+        case prim_op::retain_ref:
+        case prim_op::release_ref:
+        case prim_op::critical_exit:
+        case prim_op::region_branch:
+        case prim_op::span_acquire:
+        case prim_op::span_release: visit(n.lhs); break;
+        case prim_op::binary:
+        case prim_op::divmod_floor:
+        case prim_op::compare:
+        case prim_op::load_field:
+        case prim_op::borrow_pin:
+        case prim_op::critical_enter:
+            visit(n.lhs);
+            visit(n.rhs);
+            break;
+        case prim_op::select: {
+            uint32_t c = unpack_node_aux_u32(n);
+            visit(c);
+            pack_node_aux_u32(n, c);
+            visit(n.lhs);
+            visit(n.rhs);
+            break;
+        }
+        case prim_op::store_field:
+        case prim_op::load_indexed:
+            visit(n.lhs);
+            if (n.extra_u16 == 0u) visit(n.rhs);
+            else pool(n.rhs, n.extra_u16);
+            break;
+        case prim_op::store_indexed:
+        case prim_op::commit_virt:
+            visit(n.lhs);
+            pool(n.rhs, n.extra_u16);
+            break;
+        case prim_op::alloc_virt: pool(n.lhs, n.extra_u16); break;
+        case prim_op::call_direct:
+        case prim_op::call_frame_pure: pool(n.rhs, n.extra_u16); break;
+        case prim_op::stream_kernel:
+            pool(n.lhs, n.extra_u16);
+            visit(n.rhs);
+            break;
+    }
+}
+
+template <typename Fn>
+void for_each_node_use(const prim_graph& g, const prim_node& n, Fn&& fn) noexcept {
+    prim_node copy = n;
+    remap_node_operands(
+        const_cast<prim_graph&>(g), copy, [&](uint32_t& s) noexcept { fn(uint32_t{s}); });
+}
+
+[[nodiscard]] inline bool node_mentions_val(const prim_graph& g, const prim_node& n,
+                                            uint32_t target_id) noexcept {
+    bool hit = false;
+    for_each_node_use(g, n, [&](uint32_t u) noexcept { hit = hit || (u == target_id); });
+    return hit;
+}
+
 struct demand_edge_desc {
     uint32_t                  target_bb = 0;
     std::span<const uint32_t> actual_args{}, edge_uses{};
@@ -94,6 +173,9 @@ struct demand_block_desc {
     std::span<const demand_edge_desc> out_edges{};
 };
 
+[[nodiscard]] bool accum_demand_out_edges(std::span<const demand_block_desc> blocks,
+    std::span<const bitword_view> demand_in, std::span<const demand_edge_desc> out_edges,
+    bitword_view dst, bitword_view scratch) noexcept;
 [[nodiscard]] bool propagate_edge_demand(std::span<const demand_block_desc> blocks,
     std::span<bitword_view> demand_in, bitword_view scratch_a, bitword_view scratch_b) noexcept;
 

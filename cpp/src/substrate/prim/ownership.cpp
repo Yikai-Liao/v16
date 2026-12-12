@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "substrate/prim/stepper.hpp"
+#include "substrate/prim/edge_ownership.hpp"
 
 namespace v16::prim {
 
@@ -274,10 +275,6 @@ struct obj_facts {
     }
 }
 
-} // namespace
-
-namespace {
-
 [[nodiscard]] uint32_t emit_retain_protected(prim_graph& g,
                                              uint32_t bb_id,
                                              uint32_t val_id,
@@ -308,137 +305,6 @@ namespace {
         }
     }
     return g.insert_before_term(bb_id, rn, loc);
-}
-
-void replace_val_in_inst(prim_graph& g,
-                         prim_node& n,
-                         uint32_t target_id,
-                         uint32_t new_id) noexcept {
-    auto swap_if = [&](uint32_t& slot) noexcept {
-        if (slot == target_id) slot = new_id;
-    };
-    switch (static_cast<prim_op>(n.op)) {
-        case prim_op::unary:
-        case prim_op::cast:
-        case prim_op::unbox:
-        case prim_op::box:
-        case prim_op::guard_pred:
-        case prim_op::guard_epoch:
-        case prim_op::retain_ref:
-        case prim_op::release_ref:
-        case prim_op::critical_exit:
-        case prim_op::region_branch:
-        case prim_op::span_acquire:
-        case prim_op::span_release:
-            swap_if(n.lhs);
-            break;
-        case prim_op::binary:
-        case prim_op::divmod_floor:
-        case prim_op::compare:
-        case prim_op::load_field:
-        case prim_op::borrow_pin:
-        case prim_op::critical_enter:
-            swap_if(n.lhs);
-            swap_if(n.rhs);
-            break;
-        case prim_op::select: {
-            uint32_t c = unpack_node_aux_u32(n);
-            swap_if(c);
-            pack_node_aux_u32(n, c);
-            swap_if(n.lhs);
-            swap_if(n.rhs);
-            break;
-        }
-        case prim_op::store_field:
-        case prim_op::load_indexed:
-            swap_if(n.lhs);
-            if (n.extra_u16 == 0u) {
-                swap_if(n.rhs);
-            } else {
-                for (uint16_t k = 0; k < n.extra_u16; k += 1u) {
-                    swap_if(g.arg_pool[n.rhs + k]);
-                }
-            }
-            break;
-        case prim_op::store_indexed:
-        case prim_op::commit_virt:
-            swap_if(n.lhs);
-            for (uint16_t k = 0; k < n.extra_u16; k += 1u) {
-                swap_if(g.arg_pool[n.rhs + k]);
-            }
-            break;
-        case prim_op::alloc_virt:
-            for (uint16_t k = 0; k < n.extra_u16; k += 1u) {
-                swap_if(g.arg_pool[n.lhs + k]);
-            }
-            break;
-        case prim_op::call_direct:
-        case prim_op::call_frame_pure:
-            for (uint16_t k = 0; k < n.extra_u16; k += 1u) {
-                swap_if(g.arg_pool[n.rhs + k]);
-            }
-            break;
-        default:
-            break;
-    }
-}
-
-[[nodiscard]] bool inst_mentions_val(const prim_graph& g,
-                                     const prim_node& n,
-                                     uint32_t target_id) noexcept {
-    switch (static_cast<prim_op>(n.op)) {
-        case prim_op::unary:
-        case prim_op::cast:
-        case prim_op::unbox:
-        case prim_op::box:
-        case prim_op::guard_pred:
-        case prim_op::guard_epoch:
-        case prim_op::retain_ref:
-        case prim_op::release_ref:
-        case prim_op::critical_exit:
-        case prim_op::region_branch:
-        case prim_op::span_acquire:
-        case prim_op::span_release:
-            return n.lhs == target_id;
-        case prim_op::binary:
-        case prim_op::divmod_floor:
-        case prim_op::compare:
-        case prim_op::load_field:
-        case prim_op::borrow_pin:
-        case prim_op::critical_enter:
-            return n.lhs == target_id || n.rhs == target_id;
-        case prim_op::select:
-            return unpack_node_aux_u32(n) == target_id ||
-                   n.lhs == target_id || n.rhs == target_id;
-        case prim_op::store_field:
-        case prim_op::load_indexed:
-            if (n.lhs == target_id) return true;
-            if (n.extra_u16 == 0u) return n.rhs == target_id;
-            for (uint32_t a : g.node_args(n.rhs, n.extra_u16)) {
-                if (a == target_id) return true;
-            }
-            return false;
-        case prim_op::store_indexed:
-        case prim_op::commit_virt:
-            if (n.lhs == target_id) return true;
-            for (uint32_t a : g.node_args(n.rhs, n.extra_u16)) {
-                if (a == target_id) return true;
-            }
-            return false;
-        case prim_op::alloc_virt:
-            for (uint32_t a : g.node_args(n.lhs, n.extra_u16)) {
-                if (a == target_id) return true;
-            }
-            return false;
-        case prim_op::call_direct:
-        case prim_op::call_frame_pure:
-            for (uint32_t a : g.node_args(n.rhs, n.extra_u16)) {
-                if (a == target_id) return true;
-            }
-            return false;
-        default:
-            return false;
-    }
 }
 
 } // namespace
@@ -476,7 +342,7 @@ bool materialize_ownership(prim_graph& opt_g,
             bool used_after_clobber = false;
             for (uint32_t j = i + 1u; j < bb.insts.size; j += 1u) {
                 const auto& later = opt_g.nodes[bb.insts.data[j]];
-                if (clobbered && inst_mentions_val(opt_g, later, id)) {
+                if (clobbered && node_mentions_val(opt_g, later, id)) {
                     used_after_clobber = true;
                     break;
                 }
@@ -507,7 +373,10 @@ bool materialize_ownership(prim_graph& opt_g,
             }
             bb.insts.data[i + 1u] = ret_id;
             for (uint32_t j = i + 2u; j < bb.insts.size; j += 1u) {
-                replace_val_in_inst(opt_g, opt_g.nodes[bb.insts.data[j]], id, ret_id);
+                remap_node_operands(
+                    opt_g, opt_g.nodes[bb.insts.data[j]], [&](uint32_t& s) noexcept {
+                        if (s == id) s = ret_id;
+                    });
             }
             for (uint8_t arm = 0; arm < 2u; arm += 1u) {
                 for (uint32_t e = 0; e < bb.edge_args[arm].size; e += 1u) {
@@ -550,101 +419,65 @@ bool materialize_ownership(prim_graph& opt_g,
     if (!compute_obj_facts(opt_g, facts)) return false;
 
     // Step 3: Backward edge-demand liveness with parallel parameter substitution.
-    const size_t ncount = opt_g.nodes.size();
-    const size_t words = (ncount + 63u) / 64u;
+    const auto   ncount = static_cast<uint32_t>(opt_g.nodes.size());
     const size_t bcount = opt_g.blocks.size();
-    substrate::arena_vec<uint64_t> live_in(*arena);
-    substrate::arena_vec<uint64_t> live_out(*arena);
-    if (words > 0u &&
-        (!live_in.resize(bcount * words, 0ULL) || !live_out.resize(bcount * words, 0ULL))) {
-        return false;
-    }
-    auto set_bit = [&](uint64_t* row, uint32_t id) noexcept {
-        if (id < ncount) row[id >> 6u] |= (1ULL << (id & 63u));
-    };
-    auto clr_bit = [&](uint64_t* row, uint32_t id) noexcept {
-        if (id < ncount) row[id >> 6u] &= ~(1ULL << (id & 63u));
-    };
-    auto tst_bit = [&](const uint64_t* row, uint32_t id) noexcept -> bool {
-        return id < ncount && ((row[id >> 6u] >> (id & 63u)) & 1ULL) != 0ULL;
-    };
-
-    bool changed = true;
-    while (changed && words > 0u) {
-        changed = false;
-        size_t bi = bcount;
-        while (bi > 0u) {
-            bi -= 1u;
-            const auto& bb = opt_g.blocks[bi];
-            uint64_t* out_row = live_out.data() + bi * words;
-            for (size_t w = 0; w < words; w += 1u) out_row[w] = 0ULL;
-
-            if (!bb.insts.empty()) {
-                const auto& term = opt_g.nodes[bb.insts.data[bb.insts.size - 1u]];
-                const auto top = static_cast<prim_op>(term.op);
-                auto accum_edge = [&](uint32_t succ_bb, uint8_t arm) noexcept {
-                    if (succ_bb == PRIM_RETURN_BB) {
-                        for (uint32_t a : bb.edge_args[0].span()) set_bit(out_row, a);
-                        return;
-                    }
-                    if (succ_bb >= bcount) return;
-                    const auto& sbb = opt_g.blocks[succ_bb];
-                    const uint64_t* s_in = live_in.data() + succ_bb * words;
-                    for (size_t w = 0; w < words; w += 1u) out_row[w] |= s_in[w];
-                    for (uint32_t p : sbb.params.span()) clr_bit(out_row, p);
-                    for (uint32_t p = 0; p < sbb.params.size; p += 1u) {
-                        if (tst_bit(s_in, sbb.params.data[p]) &&
-                            p < bb.edge_args[arm].size) {
-                            set_bit(out_row, bb.edge_args[arm].data[p]);
-                        }
-                    }
-                };
-                if (top == prim_op::region_jump) {
-                    accum_edge(term.aux_id, 0u);
-                } else if (top == prim_op::region_branch) {
-                    accum_edge(term.aux_id, 0u);
-                    accum_edge(term.extra_u16, 1u);
-                }
-            }
-
-            auto tmp_row = arena->alloc_array<uint64_t>(words);
-            if (tmp_row.empty()) return false;
-            for (size_t w = 0; w < words; w += 1u) tmp_row[w] = out_row[w];
-
-            uint32_t ii = bb.insts.size;
-            while (ii > 0u) {
-                ii -= 1u;
-                const uint32_t id = bb.insts.data[ii];
-                clr_bit(tmp_row.data(), id);
-                const auto& n = opt_g.nodes[id];
-                for (uint32_t u = 0; u < static_cast<uint32_t>(ncount); u += 1u) {
-                    if (inst_mentions_val(opt_g, n, u)) set_bit(tmp_row.data(), u);
-                }
-                uint16_t cp_id = 0u;
-                if (node_has_cutpoint(n, cp_id) && cp_id < opt_g.cutpoints.size()) {
-                    const auto& cp = opt_g.cutpoints[cp_id];
-                    if (cp.slot_count > 0u) {
-                        auto sb = arena->alloc_array<slot_binding>(cp.slot_count);
-                        if (!sb.empty() &&
-                            decode_slot_map(
-                                {opt_g.slot_map_bytes.data(), opt_g.slot_map_bytes.size()},
-                                cp.slot_map_offset,
-                                cp.slot_count,
-                                sb)) {
-                            for (const auto& item : sb) set_bit(tmp_row.data(), item.ssa_val_id);
-                        }
-                    }
-                }
-            }
-
-            uint64_t* in_row = live_in.data() + bi * words;
-            for (size_t w = 0; w < words; w += 1u) {
-                if (in_row[w] != tmp_row[w]) {
-                    in_row[w] = tmp_row[w];
-                    changed = true;
+    auto blks = arena->alloc_array<demand_block_desc>(bcount);
+    auto din  = arena->alloc_array<bitword_view>(bcount);
+    auto dout = arena->alloc_array<bitword_view>(bcount);
+    auto sa   = alloc_bitwords(*arena, ncount);
+    auto sb   = alloc_bitwords(*arena, ncount);
+    if (opt_g.oom()) return false;
+    for (size_t b = 0; b < bcount; ++b) {
+        const auto& bb = opt_g.blocks[b];
+        din[b]  = alloc_bitwords(*arena, ncount);
+        dout[b] = alloc_bitwords(*arena, ncount);
+        auto edges = arena->alloc_array<demand_edge_desc>(2);
+        if (opt_g.oom()) return false;
+        substrate::arena_vec<uint32_t> nuses(*arena), ruses(*arena);
+        for (uint32_t id : bb.insts.span()) {
+            const auto& n = opt_g.nodes[id];
+            for_each_node_use(opt_g, n, [&](uint32_t u) noexcept { (void)nuses.push_back(u); });
+            uint16_t cp_id = 0u;
+            if (node_has_cutpoint(n, cp_id) && cp_id < opt_g.cutpoints.size() &&
+                opt_g.cutpoints[cp_id].slot_count > 0u) {
+                const auto& cp = opt_g.cutpoints[cp_id];
+                auto binds = arena->alloc_array<slot_binding>(cp.slot_count);
+                if (!binds.empty() &&
+                    decode_slot_map({opt_g.slot_map_bytes.data(), opt_g.slot_map_bytes.size()},
+                                    cp.slot_map_offset, cp.slot_count, binds)) {
+                    for (const auto& it : binds) (void)ruses.push_back(it.ssa_val_id);
                 }
             }
         }
+        size_t ecnt = 0;
+        if (!bb.insts.empty()) {
+            const auto& term = opt_g.nodes[bb.insts.data[bb.insts.size - 1u]];
+            const auto  top  = static_cast<prim_op>(term.op);
+            auto add_e = [&](uint32_t sbb, uint8_t arm) noexcept {
+                if (sbb == PRIM_RETURN_BB) {
+                    for (uint32_t a : bb.edge_args[arm].span()) {
+                        (void)nuses.push_back(a);
+                        dout[b].set(a);
+                    }
+                } else if (sbb < bcount &&
+                           bb.edge_args[arm].size == opt_g.blocks[sbb].params.size) {
+                    edges[ecnt++] = {sbb, bb.edge_args[arm].span(), {}};
+                }
+            };
+            if (top == prim_op::region_jump) add_e(term.aux_id, 0u);
+            else if (top == prim_op::region_branch) {
+                add_e(term.aux_id, 0u);
+                add_e(term.extra_u16, 1u);
+            }
+        }
+        blks[b] = {bb.params.span(), bb.insts.span(),
+                   {nuses.data(), nuses.size()}, {ruses.data(), ruses.size()},
+                   edges.first(ecnt)};
+    }
+    if (opt_g.oom() || !propagate_edge_demand(blks, din, sa, sb)) return false;
+    for (size_t b = 0; b < bcount; ++b) {
+        if (!accum_demand_out_edges(blks, {din.data(), bcount}, blks[b].out_edges, dout[b], sa))
+            return false;
     }
 
     // Step 4: Multi-destination owning transfers (return / S(x, x) / steals) and Edge-Kill release.
@@ -718,7 +551,7 @@ bool materialize_ownership(prim_graph& opt_g,
                 }
                 const bool need_dup = (facts.bkind[aid] != borrow_kind::none) ||
                     (own_uses[aid] > 1u) ||
-                    (words > 0u && tst_bit(live_out.data() + b * words, aid));
+                    dout[b].test(aid);
                 if (facts.bkind[aid] == borrow_kind::none && own_uses[aid] > 0u) {
                     own_uses[aid] = static_cast<uint16_t>(own_uses[aid] - 1u);
                 }
@@ -926,14 +759,14 @@ verify_report verify_graph(const prim_graph& opt_g,
                 const auto op = static_cast<prim_op>(n.op);
 
                 // Check surviving locked_scope borrows on all operands consumed by this node.
-                for (uint32_t u = 0; u < static_cast<uint32_t>(ncount); u += 1u) {
-                    if (facts.bkind[u] == borrow_kind::locked_scope &&
-                        opt_g.nodes[u].rep == val_rep::obj_ref &&
-                        inst_mentions_val(opt_g, n, u) &&
-                        locked_valid[u] == 0u) {
-                        return {verify_err::cs_unbalanced_or_escaped, b, id};
+                bool bad_locked = false;
+                for_each_node_use(opt_g, n, [&](uint32_t u) noexcept {
+                    if (u < ncount && facts.bkind[u] == borrow_kind::locked_scope &&
+                        opt_g.nodes[u].rep == val_rep::obj_ref && locked_valid[u] == 0u) {
+                        bad_locked = true;
                     }
-                }
+                });
+                if (bad_locked) return {verify_err::cs_unbalanced_or_escaped, b, id};
 
                 // Non-null dominating proof before dereferencing obj_ref bases.
                 if (op == prim_op::unbox || op == prim_op::load_field ||
