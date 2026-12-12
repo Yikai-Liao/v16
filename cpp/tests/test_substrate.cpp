@@ -1,8 +1,14 @@
 #include "../src/substrate/reg_alloc.hpp"
 #include "mach_oracle.hpp"
 #include "substrate/compile_arena.hpp"
-#include "substrate/diag_ledger.hpp"
-#include "substrate/executable_pool.hpp"
+#include "substrate/substrate.hpp"
+
+#if defined(__APPLE__) || defined(__linux__)
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <unwind.h>
+#endif
 #include "substrate/external_span_view.hpp"
 #include "substrate/mach_ir.hpp"
 #include "substrate/simd_witness.hpp"
@@ -2876,6 +2882,262 @@ void test_structural_encodings_regalloc_and_subpages() {
         "  [OK] Structural VEX-128, ParallelMoveResolver, TPDE remat, subpages passed!\n");
 }
 
+#if defined(__APPLE__) || defined(__linux__)
+struct UnwindCapture {
+    uintptr_t jit_lo{0};
+    uintptr_t jit_hi{0};
+    size_t    frames{0};
+    bool      saw_jit_frame{false};
+    bool      saw_above_jit{false};
+};
+
+_Unwind_Reason_Code unwind_visit_cb(struct _Unwind_Context* ctx, void* arg) noexcept {
+    auto* cap = static_cast<UnwindCapture*>(arg);
+    const uintptr_t ip = static_cast<uintptr_t>(_Unwind_GetIP(ctx));
+    ++cap->frames;
+    if (ip >= cap->jit_lo && ip < cap->jit_hi) {
+        cap->saw_jit_frame = true;
+    } else if (cap->saw_jit_frame && ip != 0u) {
+        cap->saw_above_jit = true;
+    }
+    return (cap->frames >= 32u) ? _URC_END_OF_STACK : _URC_NO_REASON;
+}
+
+extern "C" int64_t unwind_probe_helper(int64_t cap_addr, int64_t bias) noexcept {
+    auto* cap = reinterpret_cast<UnwindCapture*>(static_cast<uintptr_t>(cap_addr));
+    (void)_Unwind_Backtrace(&unwind_visit_cb, cap);
+    return bias + static_cast<int64_t>(cap->frames);
+}
+#endif
+
+struct ReclaimCountCtx {
+    std::atomic<uint32_t>* count{nullptr};
+};
+
+void on_test_unit_reclaim(void* raw) noexcept {
+    auto* ctx = static_cast<ReclaimCountCtx*>(raw);
+    if (ctx && ctx->count) ctx->count->fetch_add(1u, std::memory_order_relaxed);
+}
+
+void test_code_pool_sym_arena_and_unwind() {
+    // 1. Canonical STL snake_case compile_arena, arena_vec, arena_hash_map, arena_hash_set
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        arena_vec<uint32_t> vec(arena);
+        for (uint32_t i = 0; i < 64u; ++i) V16_CHECK(vec.push_back(i * 3u));
+        V16_CHECK(vec.size() == 64u && vec[21] == 63u && vec.back() == 189u);
+        const uint32_t extra[2] = {777u, 888u};
+        V16_CHECK(vec.insert_at(2u, std::span<const uint32_t>(extra, 2u)));
+        V16_CHECK(vec.size() == 66u && vec[2] == 777u && vec[3] == 888u && vec[4] == 6u);
+
+        arena_hash_map<uint64_t, uint32_t> map(arena);
+        for (uint32_t i = 0; i < 48u; ++i) V16_CHECK(map.insert(uint64_t{1000u + i}, i * 5u));
+        V16_CHECK(map.size() == 48u && map.contains(1024u) && !map.contains(9999u));
+        const uint32_t* found = map.find(1024u);
+        V16_CHECK(found != nullptr && *found == 120u);
+
+        arena_hash_set<std::string_view> set(arena);
+        V16_CHECK(set.insert("prim::guard_type") && set.insert("prim::add_i64"));
+        V16_CHECK(set.contains("prim::guard_type") && !set.contains("prim::missing"));
+        V16_CHECK(!arena.oom());
+    }
+
+    // 2. Slab offset-0 256 B spill trampoline + sym_arena persistence across retirement
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        MachProgram p(arena);
+        p.num_params = 1;
+        const uint16_t v0 = p.new_vreg(VRegBank::Gpr64);
+        p.emit(MachInst{.op = MachOp::RetI64, .lhs = p.add_imm(v0, 19)});
+        const CompiledArtifact art = compile_mach_program(p, host_arch(), nullptr);
+        V16_CHECK(art.ok());
+
+        const v16::prim::pc_loc pcl[1] = {{.code_offset = 0u, .prim_idx = 0u}};
+        const v16::prim::prim_loc prl[1] = {{.bc_offset = 4u, .py_lineno = 12}};
+        code_entry_spec spec{};
+        spec.artifact       = &art;
+        spec.symbol_name    = "v16::test::tramp_and_sym";
+        spec.filename       = "test_substrate.py";
+        spec.pc_locs        = pcl;
+        spec.prim_locs      = prl;
+        spec.prologue_bytes = 8u;
+        spec.epilogue_bytes = 8u;
+        spec.epilogue_offset =
+            static_cast<uint32_t>(art.code_size() >= 8u ? art.code_size() - 8u : 0u);
+
+        std::atomic<uint32_t> reclaims{0};
+        ReclaimCountCtx rctx{&reclaims};
+        compiled_unit* u = acquire_compiled_unit(std::span<const code_entry_spec>(&spec, 1u));
+        V16_CHECK(u != nullptr && u->slab_idx != 0u && u->sym_record_id != 0u);
+        u->reclaim_ctx = &rctx;
+        u->on_reclaim  = &on_test_unit_reclaim;
+
+        uint8_t* tramp_pc = slab_trampoline_pc(u);
+        V16_CHECK(tramp_pc != nullptr);
+        const auto entry_addr = reinterpret_cast<uintptr_t>(u->entry_ptrs[0]);
+        const auto tramp_addr = reinterpret_cast<uintptr_t>(tramp_pc);
+        V16_CHECK(entry_addr >= tramp_addr + SLAB_TRAMPOLINE_BYTES);
+        V16_CHECK(entry_addr < tramp_addr + CODE_SLAB_BYTES);
+
+        MachProgram tp(arena);
+        tp.emit(MachInst{.op = MachOp::RetI64, .lhs = tp.imm_i64(4242)});
+        const CompiledArtifact tart = compile_mach_program(tp, host_arch(), nullptr);
+        V16_CHECK(tart.ok() && tart.raw_buffer.size() <= SLAB_TRAMPOLINE_BYTES);
+        V16_CHECK(install_slab_trampoline(u->slab_idx, tart.raw_buffer));
+        auto tramp_fn = reinterpret_cast<int64_t (*)()>(tramp_pc + tart.entry_offset);
+        V16_CHECK(tramp_fn() == 4242);
+
+        const uint32_t sid = u->sym_record_id;
+        std::vector<v16_sym_record> recs(sid + 4u);
+        const size_t n_live = v16_copy_sym_records(recs.data(), recs.size());
+        V16_CHECK(n_live >= sid);
+        const v16_sym_record live_rec = recs[sid - 1u];
+        V16_CHECK(live_rec.start_pc == static_cast<uint64_t>(entry_addr));
+        V16_CHECK(live_rec.load_mono_ns > 0u && live_rec.unload_mono_ns == 0u);
+        V16_CHECK(std::string_view(live_rec.qualname) == "v16::test::tramp_and_sym");
+        V16_CHECK(live_rec.pc_loc_count == 1u && live_rec.prim_loc_count == 1u);
+
+        release_unit_pin(u);
+        V16_CHECK(reclaims.load(std::memory_order_relaxed) == 1u);
+
+        const size_t n_ret = v16_copy_sym_records(recs.data(), recs.size());
+        V16_CHECK(n_ret >= sid);
+        const v16_sym_record ret_rec = recs[sid - 1u];
+        V16_CHECK(ret_rec.unload_mono_ns >= ret_rec.load_mono_ns);
+        V16_CHECK(std::string_view(ret_rec.qualname) == "v16::test::tramp_and_sym");
+        V16_CHECK(tramp_fn() == 4242);
+    }
+#if defined(__APPLE__) || defined(__linux__)
+    // 3. Per-slab 64B .eh_frame DWARF FDE stack unwinding across native JIT frame
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        MachProgram p(arena);
+        p.num_params = 2;
+        const uint16_t p_cap  = p.new_vreg(VRegBank::Gpr64);
+        const uint16_t p_bias = p.new_vreg(VRegBank::Gpr64);
+        const uint16_t c_fn = p.add_const_u64(
+            reinterpret_cast<uint64_t>(&unwind_probe_helper), "unwind_hlp");
+        const uint16_t call_r = p.new_vreg(VRegBank::Gpr64);
+        p.emit(MachInst{.op            = MachOp::CallConstPtrI64,
+                        .num_call_args = 2,
+                        .dst           = call_r,
+                        .const_idx     = c_fn,
+                        .call_arg_off  = p.push_call_args({p_cap, p_bias})});
+        p.emit(MachInst{.op = MachOp::RetI64, .lhs = call_r});
+
+        const CompiledArtifact art = compile_mach_program(p, host_arch(), nullptr);
+        V16_CHECK(art.ok());
+        ExecutableCode code = mat1(art, "v16::test::unwind_bridge");
+        V16_CHECK(code.valid());
+
+        UnwindCapture cap{};
+        cap.jit_lo = reinterpret_cast<uintptr_t>(code.entry_as<void*>());
+        cap.jit_hi = cap.jit_lo + code.code_bytes();
+        using UnwindEntryFn = int64_t (*)(int64_t, int64_t);
+        const int64_t rv = code.entry_as<UnwindEntryFn>()(
+            static_cast<int64_t>(reinterpret_cast<uintptr_t>(&cap)), 100);
+        V16_CHECK(rv > 102);
+        V16_CHECK(cap.saw_jit_frame && cap.saw_above_jit);
+    }
+#endif
+
+    // 4. Multithreaded try_pin_unit / release_unit_pin lock-free epoch safety + profile quarantine
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        MachProgram p(arena);
+        p.num_params = 1;
+        const uint16_t v0 = p.new_vreg(VRegBank::Gpr64);
+        p.emit(MachInst{.op = MachOp::RetI64, .lhs = p.add_imm(v0, 77)});
+        const CompiledArtifact art = compile_mach_program(p, host_arch(), nullptr);
+        V16_CHECK(art.ok());
+        const code_entry_spec spec{&art, "v16::test::mt_pin"};
+
+        set_profile_quarantine(true);
+        V16_CHECK(profile_quarantine_active());
+
+        std::atomic<compiled_unit*> slot{
+            acquire_compiled_unit(std::span<const code_entry_spec>(&spec, 1u))};
+        V16_CHECK(slot.load() != nullptr);
+
+        std::atomic<bool> stop{false};
+        std::vector<std::thread> readers;
+        for (int t = 0; t < 4; ++t) {
+            readers.emplace_back([&]() {
+                while (!stop.load(std::memory_order_acquire)) {
+                    if (compiled_unit* u = try_pin_unit(slot)) {
+                        auto fn = reinterpret_cast<int64_t (*)(int64_t)>(u->entry_ptrs[0]);
+                        V16_CHECK(fn(23) == 100);
+                        release_unit_pin(u);
+                    }
+                }
+            });
+        }
+        for (int iter = 0; iter < 96; ++iter) {
+            compiled_unit* fresh =
+                acquire_compiled_unit(std::span<const code_entry_spec>(&spec, 1u));
+            V16_CHECK(fresh != nullptr);
+            compiled_unit* old = slot.exchange(fresh, std::memory_order_acq_rel);
+            if (old) {
+                old->detached.store(1u, std::memory_order_release);
+                release_unit_pin(old);
+            }
+        }
+        stop.store(true, std::memory_order_release);
+        for (auto& th : readers) th.join();
+        if (compiled_unit* rem = slot.exchange(nullptr, std::memory_order_acq_rel)) {
+            rem->detached.store(1u, std::memory_order_release);
+            release_unit_pin(rem);
+        }
+
+        const code_pool_stats st_q = get_code_pool_stats();
+        V16_CHECK(st_q.quarantined_subpages >= 1u);
+        V16_CHECK(st_q.unit_allocs == st_q.unit_reclaims + st_q.live_units);
+
+        set_profile_quarantine(false);
+        V16_CHECK(!profile_quarantine_active());
+        const code_pool_stats st_d = get_code_pool_stats();
+        V16_CHECK(st_d.quarantined_subpages == 0u);
+    }
+
+#if defined(__APPLE__) || defined(__linux__)
+    // 5. Forked quarantine_poison deterministic trap verification
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        MachProgram p(arena);
+        p.emit(MachInst{.op = MachOp::RetI64, .lhs = p.imm_i64(9)});
+        const CompiledArtifact art = compile_mach_program(p, host_arch(), nullptr);
+        V16_CHECK(art.ok());
+        const code_entry_spec spec{&art, "v16::test::poison"};
+
+        const pid_t pid = ::fork();
+        V16_CHECK(pid >= 0);
+        if (pid == 0) {
+            set_alloc_mode(alloc_mode::quarantine_poison);
+            compiled_unit* u =
+                acquire_compiled_unit(std::span<const code_entry_spec>(&spec, 1u));
+            if (!u) _exit(2);
+            auto stale_fn = reinterpret_cast<int64_t (*)()>(u->entry_ptrs[0]);
+            if (stale_fn() != 9) _exit(3);
+            release_unit_pin(u);
+            volatile int64_t dead = stale_fn();
+            (void)dead;
+            _exit(0);
+        }
+        int status = 0;
+        V16_CHECK(::waitpid(pid, &status, 0) == pid);
+        V16_CHECK(WIFSIGNALED(status));
+        const int sig = WTERMSIG(status);
+        V16_CHECK(sig == SIGILL || sig == SIGSEGV || sig == SIGBUS);
+    }
+#endif
+
+    std::printf("  [OK] code_pool, sym_arena, .eh_frame unwind, and quarantine passed!\n");
+}
 } // namespace
 
 int main() {
@@ -3017,6 +3279,7 @@ int main() {
     test_bundle_contracts();
     test_tile_kernels();
     test_multithread_wx();
+    test_code_pool_sym_arena_and_unwind();
 
     // Verify direct DCT8 lexical_arena scratch integration + Highway f64 dot
     {
