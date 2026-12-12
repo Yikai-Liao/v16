@@ -599,6 +599,223 @@ void test_verify_graph_negative_controls() {
     }
 }
 
+struct mock_host_state {
+    uint16_t unlocked_cs[8]{};
+    uint32_t unlocked_cnt = 0u;
+    uint32_t span_rel_cnt[4]{};
+    uint32_t virt_mat_cnt = 0u;
+    uint32_t callee_runs  = 0u;
+    uint32_t unhandled_bc = UINT32_MAX;
+    uint32_t line_events  = 0u;
+    uint32_t abort_after  = UINT32_MAX;
+};
+
+int mock_unlock_cs(void* ctx, uint16_t slot, step_cursor*) {
+    auto* st = static_cast<mock_host_state*>(ctx);
+    if (st->unlocked_cnt < 8u) {
+        st->unlocked_cs[st->unlocked_cnt] = slot;
+        st->unlocked_cnt += 1u;
+    }
+    return 0;
+}
+
+void mock_release_span(void* ctx, uint8_t slot, step_cursor*) {
+    auto* st = static_cast<mock_host_state*>(ctx);
+    if (slot < 4u) st->span_rel_cnt[slot] += 1u;
+}
+
+int mock_mat_virt(void* ctx, const virt_obj_plan& p, const val_slot*, uint64_t* out_obj) {
+    auto* st = static_cast<mock_host_state*>(ctx);
+    st->virt_mat_cnt += 1u;
+    *out_obj = 0xABC000ULL + p.virt_obj_id;
+    return 0;
+}
+
+int mock_host_prim(void* ctx,
+                   uint32_t node_id,
+                   const prim_node& n,
+                   std::span<const uint32_t>,
+                   val_slot* ssa_vals,
+                   step_cursor*) {
+    auto* st = static_cast<mock_host_state*>(ctx);
+    if (static_cast<prim_op>(n.op) == prim_op::call_direct) {
+        st->callee_runs += 1u;
+        return -1;
+    }
+    ssa_vals[node_id].u64 = 777ULL;
+    return 0;
+}
+
+int mock_unhandled(void* ctx, uint32_t bc_off) {
+    auto* st = static_cast<mock_host_state*>(ctx);
+    st->unhandled_bc = bc_off;
+    return 0;
+}
+
+step_verdict mock_step_obs(void* ctx, uint32_t, uint8_t, prim_loc, const step_cursor*) {
+    auto* st = static_cast<mock_host_state*>(ctx);
+    st->line_events += 1u;
+    if (st->line_events >= st->abort_after) return V16_STEP_ABORT;
+    return V16_STEP_CONTINUE;
+}
+
+void test_resume_boxed_lifo_cs_span_guard_and_swap_loop() {
+    dct8::lexical_scope scope;
+    compile_arena arena(scope);
+    prim_graph g(arena, 0u);
+    graph_builder b(g);
+
+    // bb0: span_release(sp0), then jump to single-line swap loop bb1(a=10, b=20, k=3).
+    b.set_block(0u);
+    b.set_loc(0u, 50);
+    const auto dummy_owner = b.constant<obj_ref>(obj_ref{0x900ULL}, borrow_kind::pinned_const);
+    const auto sp0 = b.span_acquire(dummy_owner, 0u, 8u, 0u);
+    const auto vobj = b.alloc_virt(1u, {});
+    const auto v_alias = b.borrow_pin(vobj);
+    const auto same_id = b.compare<obj_ref>(cmp_pred::eq, vobj, v_alias);
+    b.guard_pred(same_id, 0u);
+    b.span_release(sp0);
+    const auto a0 = b.constant<int64_t>(10);
+    const auto b0 = b.constant<int64_t>(20);
+    const auto k0 = b.constant<int64_t>(3);
+    const val<any_rep> init_args[3] = {a0, b0, k0};
+    b.region_jump(1u, init_args);
+
+    // bb1: single-line loop (line 60) swapping (a, b) = (b, a) for k trips!
+    assert(g.ensure_block(1u));
+    auto mk_p = [&](uint16_t idx) -> val<int64_t> {
+        prim_node pn{};
+        pn.op = static_cast<uint8_t>(prim_op::constant);
+        pn.rep = val_rep::i64;
+        pn.subop = static_cast<uint8_t>(const_kind::block_param);
+        pn.aux_id = 1u;
+        pn.extra_u16 = idx;
+        const uint32_t id = g.add_node(pn, {4u, 60});
+        (void)g.blocks[1u].params.push(arena, id);
+        return {id};
+    };
+    const auto pa = mk_p(0u);
+    const auto pb = mk_p(1u);
+    const auto pk = mk_p(2u);
+
+    b.set_block(1u);
+    b.set_loc(4u, 60);
+    const auto zero = b.constant<int64_t>(0);
+    const auto one  = b.constant<int64_t>(1);
+    const auto kn   = b.binary<int64_t>(binary_kind::sub, pk, one);
+    const auto more = b.compare<int64_t>(cmp_pred::gt, kn, zero);
+    const val<any_rep> back_args[3] = {pb, pa, kn};
+    const val<any_rep> exit_args[1] = {pb};
+    assert(g.ensure_block(2u));
+    prim_node p_out_n{};
+    p_out_n.op = static_cast<uint8_t>(prim_op::constant);
+    p_out_n.rep = val_rep::i64;
+    p_out_n.subop = static_cast<uint8_t>(const_kind::block_param);
+    p_out_n.aux_id = 2u;
+    const uint32_t p_out = g.add_node(p_out_n, {12u, 61});
+    (void)g.blocks[2u].params.push(arena, p_out);
+    b.region_branch(more, 1u, 2u, back_args, exit_args);
+
+    b.set_block(2u);
+    b.set_loc(12u, 61);
+    const val<any_rep> rvals[1] = {val<any_rep>{p_out}};
+    b.emit_return(rvals);
+
+    // Resume right at guard_pred(same_id) (after span_acquire & alloc_virt ran natively).
+    const slot_binding sb[1] = {{sp0.id, 0u, val_rep::span_view}};
+    const uint32_t sm_off = encode_slot_map(g, sb);
+    const virt_obj_plan vp[2] = {{0u, 1u, 0u, 0u}, {0u, 1u, 0u, 0u}};
+    cutpoint_desc cp{};
+    cp.cutpoint_id = 0u;
+    cp.resume_prim_pc = same_id.id;
+    cp.active_cs_mask = (1u << 1u) | (1u << 4u);
+    cp.active_span_mask = (1u << 0u) | (1u << 2u);
+    cp.slot_map_offset = sm_off;
+    cp.slot_count = 1u;
+    cp.virt_obj_count = 2u;
+    cp.virt_plans = vp;
+
+    step_cursor cur{};
+    cur.slots[0].u64 = 0ULL; // sp0 holds stream slot 0
+
+    mock_host_state st{};
+    resume_host host{};
+    host.ctx = &st;
+    host.on_unlock_cs = mock_unlock_cs;
+    host.on_release_span = mock_release_span;
+    host.on_materialize_virt = mock_mat_virt;
+    host.on_host_prim = mock_host_prim;
+    host.on_unhandled_exc = mock_unhandled;
+
+    step_observer obs{};
+    obs.ctx = &st;
+    obs.granularity = V16_STEP_LINE_CHANGE;
+    obs.on_step = mock_step_obs;
+
+    const resume_result rr = resume_boxed(g, cur, cp, host, &obs);
+    assert(rr.status == resume_status::returned);
+    // 3 swap trips starting (a=10, b=20):
+    // trip 1 (k=2): (20, 10); trip 2 (k=1): (10, 20); trip 3 (k=0) exits with pb of trip 3 = 20!
+    assert(rr.obj_ref == 20ULL);
+    // Critical sections unlocked in LIFO order: slot 4 first, then slot 1!
+    assert(st.unlocked_cnt == 2u && st.unlocked_cs[0] == 4u && st.unlocked_cs[1] == 1u);
+    // Stream 0 released once by span_release; stream 2 released once by ~span_guard!
+    assert(st.span_rel_cnt[0] == 1u && st.span_rel_cnt[2] == 1u);
+    // Duplicate virt_obj_id 0 plan materialized strictly once!
+    assert(st.virt_mat_cnt == 1u);
+    // Line observer fired on line 50, each of 3 single-line loop iterations on line 60, and 61!
+    assert(st.line_events == 5u);
+}
+
+void test_resume_boxed_exc_range_and_callee_exc() {
+    dct8::lexical_scope scope;
+    compile_arena arena(scope);
+    prim_graph g(arena, 1u);
+    slot_ssa_builder ssa(g, 1u);
+
+    // bb0 (bc 10..20): call_direct at bc 14 covered by exc_range [10, 20) -> handler bb1!
+    ssa.begin_block(0u);
+    ssa.set_loc(14u, 70);
+    const auto call_res = ssa.emit().call_direct<int64_t>(0u, {}, 0u);
+    const val<any_rep> r0[1] = {call_res};
+    ssa.emit_return(r0);
+
+    // Handler bb1 returns recovery sentinel 999.
+    ssa.begin_block(1u);
+    ssa.seal_block(1u);
+    ssa.set_loc(24u, 72);
+    const auto rec = ssa.emit().constant<int64_t>(999);
+    const val<any_rep> r1[1] = {rec};
+    ssa.emit_return(r1);
+    assert(ssa.finalize());
+
+    exc_range er{};
+    er.start_bc_offset = 10u;
+    er.end_bc_offset = 20u;
+    er.handler_bb_id = 1u;
+    (void)g.exc_ranges.push_back(er);
+
+    cutpoint_desc cp{};
+    cp.resume_prim_pc = call_res.id;
+    cp.bc_offset = 14u;
+    cp.active_span_mask = (1u << 1u);
+
+    step_cursor cur{};
+    cur.fault_kind = V16_FAULT_CALLEE_EXC;
+
+    mock_host_state st{};
+    resume_host host{};
+    host.ctx = &st;
+    host.on_release_span = mock_release_span;
+    host.on_host_prim = mock_host_prim;
+
+    const resume_result rr = resume_boxed(g, cur, cp, host, nullptr);
+    assert(rr.status == resume_status::returned && rr.obj_ref == 999ULL);
+    // Callee MUST NOT be re-invoked on V16_FAULT_CALLEE_EXC!
+    assert(st.callee_runs == 0u);
+    assert(st.span_rel_cnt[1] == 1u);
+}
+
 } // namespace
 
 int main() {
@@ -613,6 +830,8 @@ int main() {
     test_sroa_virtual_aggregate_alias_and_elision();
     test_ownership_join_aliasing_store_and_multi_return();
     test_verify_graph_negative_controls();
+    test_resume_boxed_lifo_cs_span_guard_and_swap_loop();
+    test_resume_boxed_exc_range_and_callee_exc();
     std::puts("prim_ir_unit_tests: ALL PASSED");
     return 0;
 }
