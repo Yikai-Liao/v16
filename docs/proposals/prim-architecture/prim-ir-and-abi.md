@@ -69,7 +69,7 @@ enum class ovf_policy : uint8_t {
 enum class borrow_kind : uint8_t {
     none         = 0, // Must hold an explicit owned reference
     call_arg     = 1, // Anchored on caller vectorcall stack args[0..nargs)
-    pinned_const = 2, // Immortal co_consts or compiled_unit::pinned_consts[] strong reference
+    pinned_const = 2, // Proven immortal for the entire unit lifetime (D3)
     locked_scope = 3, // Uninterrupted val<locked_tok> critical section or thread-exclusive domain
 };
 
