@@ -105,7 +105,7 @@ cpp/
         ├── module.cpp               # _v16 module bindings (enable/disable/inspect/stats/debug) & os.register_at_fork
         ├── cpython_core_island.cpp  # Sole Py_BUILD_CORE file permitted by policy.toml (v16::py::island; enabled on 3.14 ~ 3.16)
         ├── runtime/
-        │   ├── compat.hpp           # 3.12 ~ 3.17+ shims (py::mutex, read_unicode_cached_hash, 3.12 PyDict_GetItemWithError+Py_XNewRef & PyFrame_LocalsToFast, V16_RACE_PAUSE)
+        │   ├── compat.hpp           # 3.12 ~ 3.17+ shims (py::mutex, read_unicode_cached_hash, 3.12 PyDict_GetItemWithError+Py_XNewRef, V16_RACE_PAUSE)
         │   ├── manifest.cpp         # Startup offsetof & frame_f_lineno_offset validation, incref_pmost / decref_pmost / decref_cabi binding, _PyLong_NON_SIZE_BITS == 3 check
         │   ├── registry.hpp         # 16-shard stria::flat_map<uintptr_t, fn_meta*>, type-stable unit_header_pool, compiled_unit, cold_reject_buckets[16]
         │   ├── registry.cpp         # Passive watchers, pre-import scan, pending_overflow drain, dep_snapshot locked strong refs, pin_count cascade reclaim

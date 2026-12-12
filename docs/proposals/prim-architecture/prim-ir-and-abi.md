@@ -113,15 +113,35 @@ struct rep_pair {
 };
 static_assert(sizeof(rep_pair) == 8, "rep_pair must remain 8 bytes");
 
+enum class local_op : uint8_t {
+    load  = 0, // Bind ssa_val_id from live named local slot_idx (UnboundLocalError if unbound)
+    store = 1, // Write ssa_val_id into live named local slot_idx
+    del   = 2, // Unbind live named local slot_idx (UnboundLocalError if already unbound)
+};
+
+// Cold per-block named-local event record for prim::resume_boxed (0 native machine instructions).
+struct local_event {
+    uint32_t at_prim_pc; // Execute in resume_graph immediately before node at_prim_pc
+    uint32_t ssa_val_id; // Loaded projection node ID (load) or source value ID (store; UINT32_MAX for del)
+    uint32_t bc_offset;  // Bytecode byte offset for line-step observer & UnboundLocalError traceback
+    int32_t  py_lineno;  // Python source line (V16_NO_LINE = -1 for synthetic events)
+    uint16_t slot_idx;   // Named Python fast-local index [0, co_nlocals)
+    local_op op;
+    uint8_t  pad_u8;
+};
+static_assert(sizeof(local_event) == 20, "local_event must remain 20 bytes");
+
 // Braun et al. (CC 2013) single-pass on-the-fly block-argument SSA builder (~220 SLOC).
 class slot_ssa_builder {
 public:
     explicit slot_ssa_builder(prim_graph& graph, uint16_t local_count) noexcept;
 
+    void          set_loc(uint32_t bc_offset, int32_t py_lineno) noexcept;
     void          begin_block(uint32_t bb_id) noexcept;
     void          seal_block(uint32_t bb_id) noexcept;
     val<any_rep>  read_local(uint32_t bb_id, uint16_t slot_idx, val_rep rep) noexcept;
     void          write_local(uint32_t bb_id, uint16_t slot_idx, val<any_rep> v) noexcept;
+    void          delete_local(uint32_t bb_id, uint16_t slot_idx) noexcept;
     void          push_eval(uint32_t bb_id, val<any_rep> v) noexcept;
     val<any_rep>  pop_eval(uint32_t bb_id) noexcept;
     void          emit_branch(val<bool> cond, uint32_t t_bb, uint32_t f_bb) noexcept;
@@ -135,7 +155,7 @@ public:
 
 1. **Template Instantiation Firewall**: Only four value-algebra components instantiate `<T>` templates (`graph_builder`, constant/range folding with `if constexpr (std::floating_point<T>)` banning IEEE-754 reassociation, `NaN` self-equality, and `-0.0` sign erasure, Highway strip kernels dispatched once outside the strip loop via `visit_scalar_rep`, and `manifest.codec<T>()`). Dominator trees, DCE, GVN, LICM, refcount elision, cutpoint liveness, linear-scan register allocation, and `prim::resume_boxed` operate exclusively on type-erased `val<>` / `prim_node` and a 1-bit register-bank tag (`gpr` vs `fp_vec`).
 2. **Two-Phase `Unified64 + reg_alloc` & Flat Tagged Storage (Explicit Pareto Rejections)**: V16 retains its two-phase `Unified64` linear-scan allocator (`768` nodes compiled in `16.2 µs`) rather than TPDE-style single-pass greedy register allocation (which regresses steady-state code under `> 14` live GPRs by `+14%–17.7%` and inflates code size by `+20.7%`), and retains flat tagged contiguous buffers with branchless `csel`/`fcsel` rather than PyPy 4-array `Type-Based Stores` (`2.26x–3.29x` slower). Helper calls carry a compile-time `sync_mask`: `V16_SYNC_NONE` elides `step_cursor` memory stores strictly around C leaves guaranteed never to re-enter Python (`incref_pmost` and `decref_pmost` returning `0u`). Because CPython's free-threaded `_Py_DecRefShared` (`Objects/object.c:374-420`, `Python/brc.c:62-76,118-131`) can drain a detached owner thread's BRC queue and run **unrelated pending finalizers** when releasing an unmerged foreign-thread object (`ob_tid != 0 && ob_tid != _Py_ThreadId()`), `decref_pmost(obj_ref) -> uint32_t` executes **only** queue-free, non-final decrements — returning `0u` on immortals, stock GIL `ob_refcnt > 1` (`--ob_refcnt`), free-threaded owner-thread `ob_tid == _Py_ThreadId() && ob_ref_local > 1` (`--ob_ref_local`), or free-threaded already-merged `ob_tid == 0` (`_Py_REF_MERGED` CAS `shared_count > 1 -> shared_count - 1`) — and on **all other states leaves the reference count untouched and returns `1u`** in `w0`/`eax` so the caller branches (`cbnz w0` / `test eax, eax; jnz`) to a `V16_SYNC_FULL_CURSOR` `decref_cabi(obj_ref)` stub (where post-effect releases are additionally restricted by Theorem 2 to queue-free atomic leaves `{immortal, ob_tid == self, or ob_tid == 0}`). `V16_PRESERVE_MOST` is never applied to FP/SIMD helpers, and `reg_alloc.cpp` explicitly marks Clang's `preserve_most` vector clobbers (`x86_64`: all `xmm0..xmm15`; `arm64`: `v0..v7`, `v16..v31`, and upper 64 bits `v8..v15[127:64]`).
-3. **On-the-Fly Block-Argument SSA Sealing (`prim::slot_ssa_builder`)**: Based on Braun et al. (CC 2013), `<substrate/prim/ssa_builder.hpp>` exposes `begin_block`, `seal_block`, `read_local`, `write_local`, `push_eval`, `pop_eval`, `emit_branch`, and `emit_jump`, keeping each version-specific `src/v16/lift/py3XX.cpp` under `~170` lines of single-sweep bytecode translation.
+3. **On-the-Fly Block-Argument SSA Sealing & Canonical `local_event` Tape (`prim::slot_ssa_builder`)**: Based on Braun et al. (CC 2013), `<substrate/prim/ssa_builder.hpp>` exposes `set_loc`, `begin_block`, `seal_block`, `read_local`, `write_local`, `delete_local`, `push_eval`, `pop_eval`, `emit_branch`, and `emit_jump`, keeping each version-specific `src/v16/lift/py3XX.cpp` under `~170` lines of single-sweep bytecode translation into the canonical `resume_graph` (`16 B` `prim_node`s + per-block `20 B` `local_event` slices `[ev_begin, ev_end)`). Each `read_local` (`LOAD_FAST*`) emits a distinct local-load projection `prim_node` (`#21 borrow_pin` identity projection of the current Braun SSA def, giving every `LOAD_FAST` its own `ssa_val_id` so an operand evaluated onto the virtual stack before a call or trace callback is never overwritten by a later `LOAD_FAST` of the same local) and appends `local_op::load`, while `write_local` (`STORE_FAST*`) and `delete_local` (`DELETE_FAST`) update Braun SSA defs and append `local_op::store` / `local_op::del`. Optimization passes (`simplify.cpp`, `container.cpp`, `ownership.cpp`, `verify_graph`, and `lower_prim.cpp`) transform a transient working clone `opt_graph` in `compile_arena` — folding `borrow_pin` projections to their underlying SSA defs and running full constant/range folding, GVN, LICM, SROA, unboxing, and `stream_kernel` vectorization while `replace_all_uses_with` updates each `cutpoint_desc`'s `FrameState` operand list for every `resume_graph` SSA value and named local live at `(resume_bb_id, resume_prim_pc, resume_ev_idx)` (hoisted preheader guards bind the preheader's `FrameState`; mid-strip `stream_kernel` lane-`k` faults relay `(idx = k, acc_slots)` to `bb_scalar_hdr`) — while `compiled_unit` retains the unfolded `resume_graph` + `local_events[]` (`~1 KiB`, using the identical 32 `prim_op`s) for `prim::resume_boxed` (`0` native local-slot instructions, exact post-edit local reloads).
 4. **In-Place Representation Duality (`rep_pair_table`)**: An 8-byte side array `struct rep_pair { uint32_t boxed_id; uint32_t unboxed_id; }` binds `u = unbox<T>(obj, cutpoint_id)` and `obj` across dominated regions, reusing `obj` at escape/cutpoint boundaries (**0 heap allocations, preserving `is` identity**) and eliminating redundant `box <-> unbox` round-trips.
 5. **Two-Tier Borrowing-Compatible Container Algebra**:
    - **Tier 1 (Non-Escaping Comprehension Deforestation, `40N B -> O(1)`)**: Python 3.12+ PEP 709 inlined comprehensions (`BUILD_LIST 0` + `LIST_APPEND`) and single-consumer generator expressions fed into `sum / min / max / any / all / for` fold directly into `step_cursor` scalar/accumulator slots; prefix elements materialize lazily only if a mid-loop cutpoint fires while the hidden list slot remains live in `co_exceptiontable`.
