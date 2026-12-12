@@ -708,6 +708,15 @@ void test_scalar_and_mixed_cmp_d20() {
     CHECK(!eval_mixed_cmp(eq, (int64_t{1} << 53) + 1, 9007199254740992.0));
     CHECK(eval_mixed_cmp(gt, (int64_t{1} << 53) + 1, 9007199254740992.0));
 
+    static_assert(floordiv_i64_nonzero(-7, 3) == -3);
+    static_assert(mod_i64_nonzero(-7, 3) == 2);
+    static_assert(floordiv_i64_nonzero(7, -3) == -3);
+    static_assert(mod_i64_nonzero(7, -3) == -2);
+    static_assert(mod_i64_nonzero(INT64_MIN, -1) == 0);
+    CHECK(floordiv_f64_nonzero(1.0, 0.1) == 9.0);
+    CHECK(std::signbit(floordiv_f64_nonzero(0.0, -3.0)));
+    CHECK(std::signbit(mod_f64_nonzero(-0.0, -3.0)));
+    CHECK(!std::signbit(mod_f64_nonzero(-0.0, 3.0)));
     CHECK(cpython_hypot(3.0, 4.0) == 5.0);
     CHECK(cpython_hypot(5.0, 12.0) == 13.0);
     CHECK(cpython_hypot(pos_inf, qnan) == pos_inf);

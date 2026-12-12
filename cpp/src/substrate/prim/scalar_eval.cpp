@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 #include "substrate/prim/scalar_eval.hpp"
-#include <cmath>
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #endif
@@ -11,9 +10,15 @@ namespace {
 inline constexpr double  MIN_I64_F64 = -9223372036854775808.0, TOP_I64_F64 = 9223372036854775808.0;
 inline constexpr uint8_t ORD_PRED_MASK[6] = {2u, 5u, 1u, 3u, 4u, 6u};
 
-constexpr scalar_eval_res ok_i64(int64_t v) noexcept { return {scalar_status::ok, {.i64 = v}}; }
-constexpr scalar_eval_res ok_f64(double v) noexcept { return {scalar_status::ok, {.f64 = v}}; }
-constexpr scalar_eval_res fail(scalar_status s) noexcept { return {s, {}}; }
+constexpr scalar_eval_res ok_i64(int64_t v) noexcept {
+    return {scalar_status::ok, {.i64 = v}};
+}
+constexpr scalar_eval_res ok_f64(double v) noexcept {
+    return {scalar_status::ok, {.f64 = v}};
+}
+constexpr scalar_eval_res fail(scalar_status s) noexcept {
+    return {s, {}};
+}
 
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -31,6 +36,9 @@ double borges_hypot(double x, double y, double p0, double p1, double s) noexcept
 #endif
 }
 
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((noinline))
+#endif
 double hypot_scaled(double x, double y) noexcept {
     const double ax = std::fabs(x), ay = std::fabs(y);
     double       hi = ax > ay ? ax : ay, lo = ax > ay ? ay : ax, prefix = 1.0;
@@ -39,7 +47,12 @@ double hypot_scaled(double x, double y) noexcept {
     if (hi == 0.0) return 0.0;
     int e = 0;
     (void)std::frexp(hi, &e);
-    if (e < -1023) hi /= 0x1p-1022, lo /= 0x1p-1022, prefix = 0x1p-1022, (void)std::frexp(hi, &e);
+    if (e < -1023) {
+        hi /= 0x1p-1022;
+        lo /= 0x1p-1022;
+        prefix = 0x1p-1022;
+        (void)std::frexp(hi, &e);
+    }
     const double sc = std::ldexp(1.0, -e), u0 = hi * sc, u1 = lo * sc;
     return prefix * (borges_hypot(u0, u1, u0 * u0, u1 * u1, u0 * u0 + u1 * u1) / sc);
 }
@@ -48,7 +61,8 @@ double hypot_scaled(double x, double y) noexcept {
 
 double cpython_hypot(double x, double y) noexcept {
     const double p0 = x * x, p1 = y * y, s = p0 + p1;
-    return (s >= 0x1p-500 && s <= 0x1p+500) ? borges_hypot(x, y, p0, p1, s) : hypot_scaled(x, y);
+    if (!(s >= 0x1p-500 && s <= 0x1p+500)) [[unlikely]] return hypot_scaled(x, y);
+    return borges_hypot(x, y, p0, p1, s);
 }
 
 scalar_eval_res eval_scalar_prim(scalar_op op, v16_val_slot lhs, v16_val_slot rhs) noexcept {
@@ -64,13 +78,10 @@ scalar_eval_res eval_scalar_prim(scalar_op op, v16_val_slot lhs, v16_val_slot rh
         case i64_neg: return a == INT64_MIN ? fail(overflow) : ok_i64(-a);
         case i64_abs: return a == INT64_MIN ? fail(overflow) : ok_i64(a < 0 ? -a : a);
         case i64_floordiv:
-        case i64_mod: {
-            if (b == 0) return fail(zero_div);
-            if (b == -1 && op == i64_mod) return ok_i64(0);
-            if (b == -1) return a == INT64_MIN ? fail(overflow) : ok_i64(-a);
-            const int64_t rem = a % b, adj = (rem != 0 && ((rem < 0) != (b < 0)));
-            return ok_i64(op == i64_mod ? (rem + (adj ? b : 0)) : (a / b - adj));
-        }
+            return b == 0 ? fail(zero_div)
+                          : ((a == INT64_MIN && b == -1) ? fail(overflow)
+                                                         : ok_i64(floordiv_i64_nonzero(a, b)));
+        case i64_mod: return b == 0 ? fail(zero_div) : ok_i64(mod_i64_nonzero(a, b));
         case i64_lshift: {
             if (b < 0) return fail(domain_err);
             if (b >= 64) return a == 0 ? ok_i64(0) : fail(overflow);
@@ -89,17 +100,8 @@ scalar_eval_res eval_scalar_prim(scalar_op op, v16_val_slot lhs, v16_val_slot rh
         case f64_mul:     return ok_f64(fa * fb);
         case f64_truediv: return fb == 0.0 ? fail(zero_div) : ok_f64(fa / fb);
         case f64_floordiv:
-        case f64_mod: {
-            if (fb == 0.0) return fail(zero_div);
-            if (std::isnan(fa) || std::isnan(fb)) return ok_f64(fa + fb);
-            double mod = std::fmod(fa, fb), div = (fa - mod) / fb;
-            if (mod == 0.0) mod = std::copysign(0.0, fb);
-            else if (!std::isnan(mod) && ((fb < 0.0) != (mod < 0.0))) mod += fb, div -= 1.0;
-            if (op == f64_mod) return ok_f64(mod);
-            const double fd = std::floor(div);
-            return ok_f64(div == 0.0 ? std::copysign(0.0, fa / fb)
-                                     : (div - fd > 0.5 ? fd + 1.0 : fd));
-        }
+            return fb == 0.0 ? fail(zero_div) : ok_f64(floordiv_f64_nonzero(fa, fb));
+        case f64_mod:          return fb == 0.0 ? fail(zero_div) : ok_f64(mod_f64_nonzero(fa, fb));
         case f64_neg:          return ok_f64(-fa);
         case f64_abs:          return ok_f64(std::fabs(fa));
         case f64_sqrt:         return fa < 0.0 ? fail(domain_err) : ok_f64(std::sqrt(fa));
