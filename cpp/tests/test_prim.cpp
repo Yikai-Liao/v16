@@ -355,6 +355,250 @@ void test_mixed_rep_join_coerces_scalar_edge() {
     assert(static_cast<prim_op>(g.nodes[bb1_insts.back()].op) == prim_op::region_jump);
 }
 
+void test_varint_slot_map_and_immutable_clone() {
+    dct8::lexical_scope scope;
+    compile_arena arena(scope);
+    prim_graph src(arena, 2u);
+    graph_builder b(src);
+    b.set_block(0u);
+    const auto c1 = b.constant<int64_t>(21);
+    const auto c2 = b.constant<int64_t>(21);
+    const auto s  = b.binary<int64_t>(binary_kind::add, c1, c2);
+    const val<any_rep> ret[1] = {s};
+    b.emit_return(ret);
+
+    const slot_binding bindings[2] = {
+        {20000u, 3u, val_rep::i64},
+        {s.id, 15u, val_rep::obj_ref},
+    };
+    const uint32_t off = encode_slot_map(src, bindings);
+    slot_binding decoded[2]{};
+    assert(decode_slot_map(
+        {src.slot_map_bytes.data(), src.slot_map_bytes.size()}, off, 2u, decoded));
+    assert(decoded[0].ssa_val_id == 20000u && decoded[0].slot_idx == 3u);
+    assert(decoded[1].ssa_val_id == s.id && decoded[1].rep == val_rep::obj_ref);
+
+    const size_t orig_inst_cnt = src.blocks[0u].insts.size;
+    prim_graph* opt = clone_opt_graph(src);
+    assert(opt != nullptr);
+    compile_metrics m{};
+    assert(simplify_graph(*opt, &m));
+    // Source resume_graph must stay untouched while opt_graph folds 21 + 21 -> 42.
+    assert(src.blocks[0u].insts.size == orig_inst_cnt);
+    assert(opt->blocks[0u].insts.size < orig_inst_cnt);
+}
+
+void test_simplify_ieee754_ovf_gvn_and_licm() {
+    dct8::lexical_scope scope;
+    compile_arena arena(scope);
+    prim_graph g(arena, 3u);
+    slot_ssa_builder ssa(g, 3u);
+
+    ssa.begin_block(0u);
+    const auto p_int = ssa.bind_entry_param(0u, val_rep::i64);
+    const auto p_flt = ssa.bind_entry_param(1u, val_rep::f64);
+    const auto p_obj = ssa.bind_entry_param(2u, val_rep::obj_ref);
+
+    // Python floor division -7 // 2 == -4 folds; INT64_MIN // -1 and x // 0 must NOT fold!
+    const auto m7 = ssa.emit().constant<int64_t>(-7);
+    const auto c2 = ssa.emit().constant<int64_t>(2);
+    const auto q_ok = ssa.emit().divmod_floor<int64_t>(divmod_kind::floor_div, m7, c2, 1u);
+    const auto imin = ssa.emit().constant<int64_t>(INT64_MIN);
+    const auto m1   = ssa.emit().constant<int64_t>(-1);
+    const auto q_ov = ssa.emit().divmod_floor<int64_t>(divmod_kind::floor_div, imin, m1, 2u);
+
+    // IEEE-754: p_flt + 0.0 and p_flt == p_flt must NOT fold; p_int + 0 and unbox(box(p_flt)) DO!
+    const auto fz   = ssa.emit().constant<double>(0.0);
+    const auto fadd = ssa.emit().binary<double>(
+        binary_kind::add, val<double>{p_flt.id}, fz);
+    const auto feq  = ssa.emit().compare<double>(
+        cmp_pred::eq, val<double>{p_flt.id}, val<double>{p_flt.id});
+    const auto iz   = ssa.emit().constant<int64_t>(0);
+    const auto iadd = ssa.emit().binary<int64_t>(
+        binary_kind::add, val<int64_t>{p_int.id}, iz, ovf_policy::deopt_on_ovf, 3u);
+    const auto bxd  = ssa.emit().box<double>(fadd);
+    const auto ubxd = ssa.emit().unbox<double>(bxd, 4u);
+
+    // Duplicate guard_pred in bb0 -> GVN keeps only 1.
+    ssa.emit().guard_pred(feq, 5u);
+    ssa.emit().guard_pred(feq, 5u);
+    ssa.emit_jump(1u);
+
+    // Loop header bb1 with loop-invariant guard_epoch(p_obj) -> hoisted to preheader bb0!
+    ssa.begin_block(1u);
+    ssa.emit().guard_epoch(val<obj_ref>{p_obj.id}, 2u, 99u, 6u);
+    const auto lcond = ssa.emit().compare<int64_t>(cmp_pred::lt, iadd, q_ok);
+    ssa.emit_branch(lcond, 1u, 2u);
+    ssa.seal_block(1u);
+
+    ssa.begin_block(2u);
+    ssa.seal_block(2u);
+    const val<any_rep> outs[3] = {q_ov, iadd, ubxd};
+    ssa.emit_return(outs);
+    assert(ssa.finalize());
+
+    compile_metrics m{};
+    assert(simplify_graph(g, &m));
+    assert(m.guards_hoisted_licm == 1u);
+    // Out slot 1 (iadd) simplified to p_int; out slot 2 (ubxd) simplified to fadd (not p_flt!).
+    assert(g.edge_args(2u, 0u)[0] == q_ov.id);
+    assert(g.edge_args(2u, 0u)[1] == p_int.id);
+    assert(g.edge_args(2u, 0u)[2] == fadd.id);
+}
+
+void test_sroa_virtual_aggregate_alias_and_elision() {
+    dct8::lexical_scope scope;
+    compile_arena arena(scope);
+    prim_graph g(arena, 0u);
+    graph_builder b(g);
+    b.set_block(0u);
+
+    const auto x0 = b.constant<int64_t>(10);
+    const auto y0 = b.constant<int64_t>(20);
+    const val<any_rep> init_fields[2] = {x0, y0};
+    const auto pt = b.alloc_virt(1u, init_fields);
+    const auto alias = b.borrow_pin(pt);
+    const auto x1 = b.constant<int64_t>(99);
+    b.store_field<int64_t>(alias, 0u, x1);
+    const auto rx = b.load_field<int64_t>(pt, 0u);
+    const auto ry = b.load_field<int64_t>(pt, 1u);
+    const auto sum = b.binary<int64_t>(binary_kind::add, rx, ry);
+    const val<any_rep> ret[1] = {sum};
+    b.emit_return(ret);
+
+    compile_metrics m{};
+    assert(sroa_containers(g, &m));
+    assert(m.virt_allocs_elided == 1u);
+    assert(m.virt_commits_emitted == 0u);
+    assert(g.nodes[sum.id].lhs == x1.id);
+    assert(g.nodes[sum.id].rhs == y0.id);
+}
+
+void test_ownership_join_aliasing_store_and_multi_return() {
+    dct8::lexical_scope scope;
+    compile_arena arena(scope);
+    prim_graph g(arena, 4u);
+    slot_ssa_builder ssa(g, 4u);
+
+    // Mirrors ownership_example.py:
+    // saved = left[0] if use_slot else repl; right[0] = repl; return (saved, saved)
+    ssa.begin_block(0u);
+    const auto left     = ssa.bind_entry_param(0u, val_rep::obj_ref);
+    const auto right    = ssa.bind_entry_param(1u, val_rep::obj_ref);
+    const auto repl     = ssa.bind_entry_param(2u, val_rep::obj_ref);
+    const auto use_slot = ssa.bind_entry_param(3u, val_rep::bool_);
+    g.nodes[repl.id].policy |= MEM_PROVEN_ATOMIC_LEAF;
+    ssa.emit_branch(val<bool>{use_slot.id}, 1u, 2u);
+
+    // bb1: critical section around left[0] load, then unlock before jumping to join bb3.
+    ssa.begin_block(1u);
+    ssa.seal_block(1u);
+    const auto cs1  = ssa.emit().critical_enter(val<obj_ref>{left.id}, {}, 0u);
+    const auto idx0 = ssa.emit().constant<int64_t>(0);
+    const auto elem = ssa.emit().load_indexed<obj_ref>(
+        left, idx0, 1u, mem_order::volatile_locked, cs1);
+    g.nodes[elem.id].policy |= MEM_PROVEN_ATOMIC_LEAF;
+    ssa.emit().critical_exit(cs1);
+    ssa.push_eval(1u, elem);
+    ssa.emit_jump(3u);
+
+    // bb2: selects repl (call_arg).
+    ssa.begin_block(2u);
+    ssa.seal_block(2u);
+    ssa.push_eval(2u, repl);
+    ssa.emit_jump(3u);
+
+    // bb3: joins saved, overwrites right[0] = repl under critical section, returns (saved, saved).
+    ssa.begin_block(3u);
+    ssa.seal_block(3u);
+    const auto saved = ssa.pop_eval(3u);
+    const auto cs3   = ssa.emit().critical_enter(val<obj_ref>{right.id}, {}, 0u);
+    ssa.emit().store_indexed<obj_ref>(
+        right, idx0, 1u, val<obj_ref>{repl.id}, mem_order::volatile_locked, cs3);
+    // Mark pre-checked atomic-leaf slot overwrite per Theorem 2.
+    g.nodes[g.blocks[3u].insts.data[g.blocks[3u].insts.size - 1u]].policy |=
+        MEM_PROVEN_ATOMIC_LEAF;
+    ssa.emit().critical_exit(cs3);
+    const val<any_rep> pair_ret[2] = {saved, saved};
+    ssa.emit_return(pair_ret);
+    assert(ssa.finalize());
+
+    // Unmaterialized graph MUST fail verify_graph (locked_scope escape & double-move).
+    const verify_report bad_rep = verify_graph(g, nullptr, true);
+    assert(!bad_rep.ok());
+
+    compile_metrics m{};
+    assert(materialize_ownership(g, true, &m));
+    // Verify retain_ref in bb1 was placed BEFORE critical_exit (under lock protection)!
+    const auto bb1_ops = g.blocks[1u].insts.span();
+    uint32_t ret_pos = UINT32_MAX;
+    uint32_t exit_pos = UINT32_MAX;
+    for (uint32_t i = 0; i < bb1_ops.size(); i += 1u) {
+        const auto op = static_cast<prim_op>(g.nodes[bb1_ops[i]].op);
+        if (op == prim_op::retain_ref) ret_pos = i;
+        if (op == prim_op::critical_exit) exit_pos = i;
+    }
+    assert(ret_pos < exit_pos);
+    // Verify return (saved, saved) now carries two distinct +1 handles and passes verify_graph!
+    assert(g.edge_args(3u, 0u)[0] != g.edge_args(3u, 0u)[1]);
+    const verify_report ok_rep = verify_graph(g, nullptr, true);
+    assert(ok_rep.ok());
+}
+
+void test_verify_graph_negative_controls() {
+    // 1. Post-effect non-leaf release_ref -> post_effect_may_run_py.
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 2u);
+        slot_ssa_builder ssa(g, 2u);
+        ssa.begin_block(0u);
+        const auto obj = ssa.bind_entry_param(0u, val_rep::obj_ref);
+        const auto unk = ssa.bind_entry_param(1u, val_rep::obj_ref);
+        const auto v1  = ssa.emit().constant<int64_t>(5);
+        ssa.emit().store_field<int64_t>(val<obj_ref>{obj.id}, 0u, v1);
+        ssa.emit().release_ref(val<obj_ref>{unk.id});
+        ssa.emit_return();
+        assert(ssa.finalize());
+        assert(verify_graph(g).err == verify_err::post_effect_may_run_py);
+    }
+    // 2. Non-monotone post-effect cutpoint & split DEFER_RELEASE -> exit_coords_non_monotone.
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 2u);
+        slot_ssa_builder ssa(g, 2u);
+        ssa.begin_block(0u);
+        const auto obj = ssa.bind_entry_param(0u, val_rep::obj_ref);
+        ssa.write_local(0u, 1u, obj, LOCAL_EV_DEFER_RELEASE);
+        const auto ld = ssa.read_local(0u, 1u, val_rep::obj_ref);
+        cutpoint_desc cp{};
+        cp.cutpoint_id = 0u;
+        cp.resume_prim_pc = ld.id;
+        cp.resume_ev_idx = 1u; // Splits store(DEFER_RELEASE) at ev 0 and load at ev 1!
+        (void)g.cutpoints.push_back(cp);
+        const auto ctrue = ssa.emit().constant<bool>(true);
+        ssa.emit().guard_pred(ctrue, 0u);
+        ssa.emit_return();
+        assert(ssa.finalize());
+        assert(verify_graph(g, &g).err == verify_err::exit_coords_non_monotone);
+    }
+    // 3. Dereferencing nullable load_and_clear local -> unproved_null_deref.
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 1u);
+        slot_ssa_builder ssa(g, 1u);
+        ssa.begin_block(0u);
+        const auto maybe_null = ssa.load_and_clear_local(0u, 0u);
+        const auto bad = ssa.emit().unbox<int64_t>(maybe_null, 0u);
+        const val<any_rep> ret[1] = {bad};
+        ssa.emit_return(ret);
+        assert(ssa.finalize());
+        assert(verify_graph(g).err == verify_err::unproved_null_deref);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -364,6 +608,11 @@ int main() {
     test_nested_unsealed_loops_and_cascade_pruning();
     test_local_events_defer_release_and_eval_stack();
     test_mixed_rep_join_coerces_scalar_edge();
+    test_varint_slot_map_and_immutable_clone();
+    test_simplify_ieee754_ovf_gvn_and_licm();
+    test_sroa_virtual_aggregate_alias_and_elision();
+    test_ownership_join_aliasing_store_and_multi_return();
+    test_verify_graph_negative_controls();
     std::puts("prim_ir_unit_tests: ALL PASSED");
     return 0;
 }
