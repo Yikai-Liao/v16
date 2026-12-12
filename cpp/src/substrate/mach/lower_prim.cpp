@@ -948,8 +948,16 @@ struct lower_ctx {
                 const uint16_t cur_ep = emit_typed_load(
                     vregs[n.lhs], fd.byte_offset, val_rep::u64, fd.byte_width, ln, sid);
                 if (err != nullptr) return false;
-                const uint16_t exp_v = p.imm_i64(
-                    static_cast<int64_t>(static_cast<uint64_t>(n.rhs)), ln, sid);
+                uint16_t exp_v = kInvalidVReg;
+                if (guard_epoch_has_ssa_rhs(n)) {
+                    if (n.rhs >= vregs.size() || vregs[n.rhs] == kInvalidVReg) {
+                        return fail("GUARD_EPOCH_RHS_UNDEF");
+                    }
+                    exp_v = vregs[n.rhs];
+                } else {
+                    exp_v = p.imm_i64(
+                        static_cast<int64_t>(static_cast<uint64_t>(n.rhs)), ln, sid);
+                }
                 p.br_cmp(CondCode::Ne, cur_ep, exp_v, request_deopt(bb_id, n.aux_id), ln, sid);
                 return true;
             }

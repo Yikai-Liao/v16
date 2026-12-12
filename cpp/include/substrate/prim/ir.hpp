@@ -159,6 +159,7 @@ inline constexpr uint16_t PRIM_RETURN_BB = UINT16_MAX;
 enum class const_kind : uint8_t {
     literal     = 0,
     block_param = 1,
+    unbound     = 2,
 };
 
 enum class unary_kind : uint8_t {
@@ -224,6 +225,8 @@ enum class borrow_subop : uint8_t {
     nullable_local = 2,
 };
 
+inline constexpr uint8_t BORROW_KIND_MASK = 0x3u;
+
 enum class mem_order : uint8_t {
     plain           = 0,
     acquire         = 1,
@@ -231,10 +234,17 @@ enum class mem_order : uint8_t {
     volatile_locked = 3,
 };
 
+inline constexpr uint8_t MEM_ORDER_MASK = 0x3u;
+
 enum class pure_call_eff : uint8_t {
     pure_total     = 0,
     pure_may_deopt = 1,
     frame_effect   = 2,
+};
+
+enum class epoch_rhs_kind : uint8_t {
+    imm_u32 = 0,
+    ssa_u64 = 1,
 };
 
 // Fixed 16-byte SSA node: 4 nodes pack into one 64-byte cache line.
@@ -257,6 +267,24 @@ static_assert(sizeof(prim_node) == 16, "prim_node must remain 16 bytes");
 constexpr void pack_node_aux_u32(prim_node& n, uint32_t v) noexcept {
     n.aux_id = static_cast<uint16_t>(v & 0xFFFFu);
     n.extra_u16 = static_cast<uint16_t>(v >> 16u);
+}
+
+[[nodiscard]] constexpr borrow_kind node_borrow_kind(const prim_node& n) noexcept {
+    return static_cast<borrow_kind>(n.policy & BORROW_KIND_MASK);
+}
+
+[[nodiscard]] constexpr mem_order node_mem_order(const prim_node& n) noexcept {
+    return static_cast<mem_order>(n.policy & MEM_ORDER_MASK);
+}
+
+[[nodiscard]] constexpr bool is_passthrough_borrow_pin(const prim_node& n) noexcept {
+    return static_cast<prim_op>(n.op) == prim_op::borrow_pin &&
+           node_borrow_kind(n) == borrow_kind::none;
+}
+
+[[nodiscard]] constexpr bool guard_epoch_has_ssa_rhs(const prim_node& n) noexcept {
+    return static_cast<prim_op>(n.op) == prim_op::guard_epoch &&
+           static_cast<epoch_rhs_kind>(n.subop) == epoch_rhs_kind::ssa_u64;
 }
 
 // 8-byte representation duality projection (Cranelift aegraphs-inspired, zero node bloat).
@@ -463,6 +491,51 @@ struct prim_graph {
         const auto idx = static_cast<uint32_t>(consts.size());
         if (!consts.push_back(slot) || !const_reps.push_back(rep)) return 0u;
         return idx;
+    }
+
+    [[nodiscard]] uint32_t split_branch_edge(uint32_t pred_bb,
+                                             uint8_t arm,
+                                             uint32_t succ_bb) noexcept {
+        if (oom() || pred_bb >= blocks.size() || arm > 1u || blocks[pred_bb].insts.empty()) {
+            return UINT32_MAX;
+        }
+        const uint32_t term_id = blocks[pred_bb].insts.data[blocks[pred_bb].insts.size - 1u];
+        if (static_cast<prim_op>(nodes[term_id].op) != prim_op::region_branch) return pred_bb;
+        const prim_loc term_loc = locs[term_id];
+        const auto tramp_bb = static_cast<uint32_t>(blocks.size());
+        if (tramp_bb >= PRIM_RETURN_BB || !ensure_block(tramp_bb)) {
+            if (arena != nullptr) arena->mark_oom();
+            return UINT32_MAX;
+        }
+        const auto orig_ea = blocks[pred_bb].edge_args[arm];
+        blocks[tramp_bb].ev_begin = blocks[tramp_bb].ev_end =
+            static_cast<uint32_t>(local_events.size());
+        if (!blocks[tramp_bb].in_edges.push(*arena, cfg_edge{pred_bb, arm})) return UINT32_MAX;
+        prim_node rj{};
+        rj.op = static_cast<uint8_t>(prim_op::region_jump);
+        rj.rep = val_rep::void_;
+        rj.aux_id = static_cast<uint16_t>(succ_bb);
+        rj.extra_u16 = static_cast<uint16_t>(orig_ea.size);
+        rj.rhs = tramp_bb;
+        if (emit_inst(tramp_bb, rj, term_loc) == UINT32_MAX) {
+            blocks[tramp_bb].in_edges = {};
+            return UINT32_MAX;
+        }
+        auto& tramp = blocks[tramp_bb];
+        tramp.flags = PRIM_BB_SEALED;
+        tramp.edge_args[0] = blocks[pred_bb].edge_args[arm];
+        blocks[pred_bb].edge_args[arm] = {};
+        if (arm == 0u) nodes[term_id].aux_id = static_cast<uint16_t>(tramp_bb);
+        else nodes[term_id].extra_u16 = static_cast<uint16_t>(tramp_bb);
+        if (succ_bb != PRIM_RETURN_BB && succ_bb < blocks.size()) {
+            for (cfg_edge& ie : blocks[succ_bb].in_edges.span()) {
+                if (ie.pred_bb == pred_bb && ie.branch_arm == arm) {
+                    ie = cfg_edge{tramp_bb, 0u};
+                    break;
+                }
+            }
+        }
+        return tramp_bb;
     }
 };
 

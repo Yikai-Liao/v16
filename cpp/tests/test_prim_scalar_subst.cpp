@@ -5,6 +5,8 @@
 
 #include "substrate/prim/edge_ownership.hpp"
 #include "substrate/prim/scalar_eval.hpp"
+#include "substrate/prim/ssa_builder.hpp"
+#include "substrate/prim/stepper.hpp"
 
 #include <array>
 #include <bit>
@@ -828,6 +830,345 @@ void test_scalar_and_mixed_cmp_d20() {
     }
 }
 
+consteval bool verify_bitword_union_and_intersect_constexpr() {
+    uint64_t wa[2]{0x1ULL, 0x0ULL};
+    uint64_t wb[2]{0x3ULL, 0x8000000000000000ULL};
+    uint64_t wc[2]{0x2ULL, 0x8000000000000000ULL};
+    bitword_view a{{wa, 2}, 128u};
+    bitword_view b{{wb, 2}, 128u};
+    bitword_view c{{wc, 2}, 128u};
+    if (!a.union_with(b)) return false;
+    if (a.union_with(b)) return false;
+    if (!a.test(0u) || !a.test(1u) || !a.test(127u)) return false;
+    if (!a.and_with(c)) return false;
+    if (a.and_with(c)) return false;
+    return !a.test(0u) && a.test(1u) && a.test(127u);
+}
+static_assert(verify_bitword_union_and_intersect_constexpr());
+
+struct rc_sim_outcome {
+    bool     negative_control_detected = false;
+    uint32_t total_allocs              = 0;
+};
+
+void simulate_prim_rc_path(const prim_graph& g,
+                           bool cond0,
+                           int64_t trips,
+                           bool allow_imbalance = false,
+                           bool* out_imbalanced = nullptr) {
+    std::vector<int32_t> obj_rc;
+    auto alloc_obj = [&](int32_t init_rc) -> int32_t {
+        obj_rc.push_back(init_rc);
+        return static_cast<int32_t>(obj_rc.size() - 1u);
+    };
+    const int32_t anch_oid = alloc_obj(1);
+    std::vector<int32_t> ssa_oid(g.nodes.size(), -1);
+    std::vector<int64_t> ssa_i64(g.nodes.size(), 0);
+
+    for (size_t i = 0; i < g.nodes.size(); i += 1u) {
+        const auto& n = g.nodes[i];
+        if (static_cast<prim_op>(n.op) == prim_op::constant &&
+            static_cast<const_kind>(n.subop) == const_kind::literal &&
+            n.lhs < g.consts.size()) {
+            if (n.rep == val_rep::obj_ref) {
+                ssa_oid[i] = g.consts[n.lhs].obj_ref == 0ULL ? -1 : anch_oid;
+            } else {
+                ssa_i64[i] = g.consts[n.lhs].i64;
+            }
+        }
+    }
+
+    const auto entry_p = g.blocks[0u].params.span();
+    CHECK(entry_p.size() == 3u);
+    ssa_i64[entry_p[0]] = cond0 ? 1 : 0;
+    ssa_i64[entry_p[1]] = trips;
+    ssa_oid[entry_p[2]] = anch_oid;
+
+    bool bad_rc = false;
+    uint32_t cur_bb = 0u;
+    uint32_t steps = 0u;
+    while (steps < 256u) {
+        steps += 1u;
+        CHECK(cur_bb < g.blocks.size());
+        const auto& bb = g.blocks[cur_bb];
+        CHECK(!bb.insts.empty());
+        bool jumped = false;
+        for (uint32_t id : bb.insts.span()) {
+            const auto& n = g.nodes[id];
+            const auto op = static_cast<prim_op>(n.op);
+            switch (op) {
+                case prim_op::constant:
+                    if (static_cast<const_kind>(n.subop) == const_kind::literal &&
+                        n.lhs < g.consts.size()) {
+                        if (n.rep == val_rep::obj_ref) {
+                            ssa_oid[id] = g.consts[n.lhs].obj_ref == 0ULL ? -1 : anch_oid;
+                        } else {
+                            ssa_i64[id] = g.consts[n.lhs].i64;
+                        }
+                    }
+                    break;
+                case prim_op::unary:
+                    if (static_cast<unary_kind>(n.subop) == unary_kind::bit_not) {
+                        ssa_i64[id] = (ssa_i64[n.lhs] & 1) ^ 1;
+                    }
+                    break;
+                case prim_op::binary:
+                    ssa_i64[id] = ssa_i64[n.lhs] + ssa_i64[n.rhs];
+                    break;
+                case prim_op::compare:
+                    ssa_i64[id] = (ssa_i64[n.lhs] < ssa_i64[n.rhs]) ? 1 : 0;
+                    break;
+                case prim_op::box:
+                    ssa_oid[id] = alloc_obj(1);
+                    break;
+                case prim_op::borrow_pin:
+                    if (n.rep == val_rep::obj_ref) ssa_oid[id] = ssa_oid[n.lhs];
+                    else ssa_i64[id] = ssa_i64[n.lhs];
+                    break;
+                case prim_op::retain_ref: {
+                    const int32_t oid = ssa_oid[n.lhs];
+                    if (oid >= 0) {
+                        if (obj_rc[static_cast<size_t>(oid)] <= 0) bad_rc = true;
+                        else obj_rc[static_cast<size_t>(oid)] += 1;
+                    }
+                    ssa_oid[id] = oid;
+                    break;
+                }
+                case prim_op::release_ref: {
+                    const int32_t oid = ssa_oid[n.lhs];
+                    if (oid >= 0) {
+                        if (obj_rc[static_cast<size_t>(oid)] <= 0) bad_rc = true;
+                        else obj_rc[static_cast<size_t>(oid)] -= 1;
+                    }
+                    break;
+                }
+                case prim_op::call_frame_pure: {
+                    if ((n.policy & CALL_STEALS_ARG_REFS) != 0u) {
+                        for (uint32_t a : g.node_args(n.rhs, n.extra_u16)) {
+                            const int32_t oid = ssa_oid[a];
+                            if (oid >= 0) {
+                                if (obj_rc[static_cast<size_t>(oid)] <= 0) bad_rc = true;
+                                else obj_rc[static_cast<size_t>(oid)] -= 1;
+                            }
+                        }
+                    }
+                    break;
+                }
+                case prim_op::region_jump:
+                case prim_op::region_branch: {
+                    uint32_t target_bb = n.aux_id;
+                    uint8_t arm = 0u;
+                    if (op == prim_op::region_branch && (ssa_i64[n.lhs] & 1) == 0) {
+                        target_bb = n.extra_u16;
+                        arm = 1u;
+                    }
+                    const auto ea = bb.edge_args[arm].span();
+                    if (target_bb == PRIM_RETURN_BB) {
+                        for (uint32_t a : ea) {
+                            if (g.nodes[a].rep == val_rep::obj_ref) {
+                                const int32_t oid = ssa_oid[a];
+                                if (oid >= 0) {
+                                    if (obj_rc[static_cast<size_t>(oid)] <= 0) bad_rc = true;
+                                    else obj_rc[static_cast<size_t>(oid)] -= 1;
+                                }
+                            }
+                        }
+                        if (obj_rc[static_cast<size_t>(anch_oid)] != 1) bad_rc = true;
+                        for (size_t oi = 1u; oi < obj_rc.size(); oi += 1u) {
+                            if (obj_rc[oi] != 0) bad_rc = true;
+                        }
+                        if (allow_imbalance) {
+                            if (out_imbalanced != nullptr) *out_imbalanced = bad_rc;
+                            return;
+                        }
+                        CHECK(!bad_rc);
+                        return;
+                    }
+                    const auto sp = g.blocks[target_bb].params.span();
+                    CHECK(ea.size() == sp.size());
+                    std::vector<int32_t> next_oid(sp.size(), -1);
+                    std::vector<int64_t> next_i64(sp.size(), 0);
+                    for (size_t p = 0; p < sp.size(); p += 1u) {
+                        next_oid[p] = ssa_oid[ea[p]];
+                        next_i64[p] = ssa_i64[ea[p]];
+                    }
+                    for (size_t p = 0; p < sp.size(); p += 1u) {
+                        ssa_oid[sp[p]] = next_oid[p];
+                        ssa_i64[sp[p]] = next_i64[p];
+                    }
+                    cur_bb = target_bb;
+                    jumped = true;
+                    break;
+                }
+                default:
+                    break;
+            }
+            if (jumped) break;
+        }
+        CHECK(jumped);
+    }
+    CHECK(false);
+}
+
+uint32_t test_materialize_ownership_e2e_10000() {
+    uint32_t verified = 0u;
+    uint32_t mutation_controls = 0u;
+
+    for (uint64_t seed = 0; seed < 10000u; seed += 1u) {
+        uint64_t rng = seed + 0x51a7e2eULL;
+        auto pick = [&](uint32_t mod) -> uint32_t {
+            return static_cast<uint32_t>(splitmix64(rng) % mod);
+        };
+
+        const bool dom_live_end = (pick(2u) == 1u);
+        const bool pin_dom      = (pick(2u) == 1u);
+        const bool steal_in_bb0 = (pick(3u) == 0u);
+        const uint32_t steal_choice = pick(4u);
+        const uint32_t e01_sel[2]  = {pick(4u), pick(4u)};
+        const uint32_t e03_sel[2]  = {pick(4u), pick(4u)};
+        const uint32_t back_sel[2] = {pick(6u), pick(6u)};
+        const uint32_t e23_sel[2]  = {pick(6u), pick(6u)};
+        const uint32_t ret_mode    = pick(3u);
+
+        auto build_one = [&](prim_graph& g, bool swap_arms) -> compile_metrics {
+            graph_builder b(g);
+            auto add_param = [&](uint32_t bb_id, val_rep rep, borrow_kind bk) -> uint32_t {
+                CHECK(g.ensure_block(bb_id));
+                prim_node pn{};
+                pn.op = static_cast<uint8_t>(prim_op::constant);
+                pn.rep = rep;
+                pn.subop = static_cast<uint8_t>(const_kind::block_param);
+                pn.policy = static_cast<uint8_t>(bk) |
+                    (rep == val_rep::obj_ref ? MEM_PROVEN_ATOMIC_LEAF : 0u);
+                pn.aux_id = static_cast<uint16_t>(bb_id);
+                pn.extra_u16 = static_cast<uint16_t>(g.blocks[bb_id].params.size);
+                const uint32_t id = g.add_node(pn, {0u, 10});
+                CHECK(g.blocks[bb_id].params.push(*g.arena, id));
+                return id;
+            };
+
+            const val<bool>    p_c0{add_param(0u, val_rep::bool_, borrow_kind::none)};
+            const val<int64_t> p_tr{add_param(0u, val_rep::i64, borrow_kind::none)};
+            const val<obj_ref> p_an{add_param(0u, val_rep::obj_ref, borrow_kind::call_arg)};
+
+            const val<obj_ref> lp0{add_param(1u, val_rep::obj_ref, borrow_kind::none)};
+            const val<obj_ref> lp1{add_param(1u, val_rep::obj_ref, borrow_kind::none)};
+            const val<int64_t> li{add_param(1u, val_rep::i64, borrow_kind::none)};
+
+            CHECK(g.ensure_block(2u));
+            const val<obj_ref> jp0{add_param(3u, val_rep::obj_ref, borrow_kind::none)};
+            const val<obj_ref> jp1{add_param(3u, val_rep::obj_ref, borrow_kind::none)};
+
+            b.set_block(0u);
+            const auto v_null = b.constant<obj_ref>(obj_ref{0ULL}, borrow_kind::pinned_const);
+            const auto c0     = b.constant<int64_t>(0);
+            const auto c1     = b.constant<int64_t>(1);
+            const auto v_dom0 = b.box<int64_t>(c0);
+            const auto v_dom  = pin_dom
+                ? b.borrow_pin(v_dom0, {}, borrow_subop::checked_local, borrow_kind::none)
+                : v_dom0;
+            const auto v_br   = b.box<int64_t>(c1);
+
+            const val<obj_ref> pool0[4] = {v_null, p_an, v_dom, v_br};
+            if (steal_in_bb0) {
+                const val<any_rep> sarg[1] = {pool0[steal_choice]};
+                const auto cid = b.call_frame_pure<int64_t>(0x1000ULL, pure_call_eff::pure_total,
+                                                            sarg);
+                g.nodes[cid.id].policy |= CALL_STEALS_ARG_REFS;
+            }
+            const val<any_rep> a01[3] = {pool0[e01_sel[0]], pool0[e01_sel[1]], c0};
+            const val<any_rep> a03[2] = {pool0[e03_sel[0]], pool0[e03_sel[1]]};
+            if (!swap_arms) {
+                b.region_branch(p_c0, 1u, 3u, a01, a03);
+            } else {
+                const auto not_c0 = b.unary<bool>(unary_kind::bit_not, p_c0);
+                b.region_branch(not_c0, 3u, 1u, a03, a01);
+            }
+
+            b.set_block(1u);
+            const auto v_it  = b.box<int64_t>(li);
+            const auto lp0_p = b.borrow_pin(lp0, {}, borrow_subop::checked_local,
+                                            borrow_kind::none);
+            const auto ni    = b.binary<int64_t>(binary_kind::add, li, c1);
+            const auto more  = b.compare<int64_t>(cmp_pred::lt, ni, p_tr);
+            const val<obj_ref> pool1[6] = {v_null, p_an, v_dom, lp0_p, lp1, v_it};
+            const val<any_rep> aback[3] = {pool1[back_sel[0]], pool1[back_sel[1]], ni};
+            if (!swap_arms) {
+                b.region_branch(more, 1u, 2u, aback, {});
+            } else {
+                const auto done = b.unary<bool>(unary_kind::bit_not, more);
+                b.region_branch(done, 2u, 1u, {}, aback);
+            }
+
+            b.set_block(2u);
+            const val<any_rep> a23[2] = {pool1[e23_sel[0]], pool1[e23_sel[1]]};
+            b.region_jump(3u, a23);
+
+            b.set_block(3u);
+            const auto jp0_p = b.borrow_pin(jp0, {}, borrow_subop::checked_local,
+                                            borrow_kind::none);
+            val<any_rep> rets[3] = {
+                jp0_p,
+                ret_mode == 1u ? jp0 : jp1,
+                v_dom,
+            };
+            b.emit_return({rets, dom_live_end ? 3u : 2u});
+
+            compile_metrics m{};
+            CHECK(materialize_ownership(g, true, &m));
+            CHECK(verify_graph(g, nullptr, true).ok());
+            return m;
+        };
+
+        dct8::lexical_scope scope;
+        v16::substrate::compile_arena arena(scope);
+        prim_graph g_norm(arena, 0u);
+        prim_graph g_swap(arena, 0u);
+        const compile_metrics m_norm = build_one(g_norm, false);
+        const compile_metrics m_swap = build_one(g_swap, true);
+        CHECK(m_norm.rc_ops_survived == m_swap.rc_ops_survived);
+
+        for (const prim_graph* gp : {&g_norm, &g_swap}) {
+            simulate_prim_rc_path(*gp, false, 0);
+            simulate_prim_rc_path(*gp, true, 1);
+            simulate_prim_rc_path(*gp, true, 3);
+        }
+
+        // D20 negative control on first 128 seeds with emitted RC ops:
+        // deleting any emitted release_ref or retain_ref must fail verify_graph or leak/UAF!
+        if (mutation_controls < 128u) {
+            prim_graph g_mut(arena, 0u);
+            (void)build_one(g_mut, false);
+            bool mutated = false;
+            for (size_t bi = 0; bi < g_mut.blocks.size() && !mutated; bi += 1u) {
+                auto& insts = g_mut.blocks[bi].insts;
+                for (uint32_t k = 0; k < insts.size; k += 1u) {
+                    const auto op = static_cast<prim_op>(g_mut.nodes[insts.data[k]].op);
+                    if (op == prim_op::release_ref) {
+                        insts.erase_at(k);
+                        mutated = true;
+                        break;
+                    }
+                }
+            }
+            if (mutated) {
+                bool bad = !verify_graph(g_mut, nullptr, true).ok();
+                for (int mode = 0; !bad && mode < 3; mode += 1) {
+                    bool imb = false;
+                    simulate_prim_rc_path(
+                        g_mut, mode > 0, mode == 2 ? 3 : 1, true, &imb);
+                    bad = bad || imb;
+                }
+                CHECK(bad);
+                mutation_controls += 1u;
+            }
+        }
+        verified += 1u;
+    }
+    CHECK(verified == 10000u && mutation_controls == 128u);
+    return verified;
+}
+
 } // namespace
 
 int main() {
@@ -835,9 +1176,11 @@ int main() {
     const uint32_t n_loops = test_loop_demand_64();
     const uint32_t n_xfers = test_edge_transfers_175();
     const uint32_t n_seeds = test_cfg_conservation_10000();
+    const uint32_t n_e2e   = test_materialize_ownership_e2e_10000();
     test_scalar_and_mixed_cmp_d20();
     std::printf(
-        "test_prim_scalar_subst: subst=%u/1951 loops=%u/64 transfers=%u/175 seeds=%u/10000 ok\n",
-        n_subst, n_loops, n_xfers, n_seeds);
+        "test_prim_scalar_subst: subst=%u/1951 loops=%u/64 transfers=%u/175 seeds=%u/10000 "
+        "e2e=%u/10000 ok\n",
+        n_subst, n_loops, n_xfers, n_seeds, n_e2e);
     return 0;
 }

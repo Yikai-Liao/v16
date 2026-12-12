@@ -199,15 +199,31 @@ public:
 
     void guard_epoch(val<obj_ref> base,
                      uint16_t desc_id,
-                     uint32_t exp_val_or_const,
+                     uint32_t exp_epoch_const,
                      uint16_t cp_id) noexcept {
         prim_node n{};
         n.op = static_cast<uint8_t>(prim_op::guard_epoch);
         n.rep = val_rep::void_;
+        n.subop = static_cast<uint8_t>(epoch_rhs_kind::imm_u32);
         n.aux_id = cp_id;
         n.extra_u16 = desc_id;
         n.lhs = base.id;
-        n.rhs = exp_val_or_const;
+        n.rhs = exp_epoch_const;
+        (void)graph_->emit_inst(active_bb_, n, loc_);
+    }
+
+    void guard_epoch(val<obj_ref> base,
+                     uint16_t desc_id,
+                     val<uint64_t> exp_epoch,
+                     uint16_t cp_id) noexcept {
+        prim_node n{};
+        n.op = static_cast<uint8_t>(prim_op::guard_epoch);
+        n.rep = val_rep::void_;
+        n.subop = static_cast<uint8_t>(epoch_rhs_kind::ssa_u64);
+        n.aux_id = cp_id;
+        n.extra_u16 = desc_id;
+        n.lhs = base.id;
+        n.rhs = exp_epoch.id;
         (void)graph_->emit_inst(active_bb_, n, loc_);
     }
 
@@ -505,7 +521,8 @@ private:
     [[nodiscard]] uint32_t make_block_param(uint32_t bb_id,
                                             val_rep rep,
                                             borrow_kind bk = borrow_kind::none) noexcept;
-    [[nodiscard]] uint32_t coerce_edge_val(uint32_t pred_bb,
+    [[nodiscard]] uint32_t coerce_edge_val(uint32_t succ_bb,
+                                           uint32_t in_edge_idx,
                                            uint32_t val_id,
                                            val_rep target_rep) noexcept;
     [[nodiscard]] uint32_t lookup_slot(uint32_t bb_id,
@@ -532,7 +549,8 @@ private:
     uint16_t                               eval_cap_       = 0;
     uint32_t                               total_slots_    = 0;
     uint32_t                               tracked_blocks_ = 0;
-    uint32_t                               unbound_obj_id_ = UINT32_MAX;
+    uint32_t                               unbound_ids_[V16_REP_COUNT]{};
+    bool                                   stack_mismatch_ = false;
     substrate::arena_vec<uint32_t>         defs_;
     substrate::arena_vec<incomplete_param> incomplete_;
     substrate::arena_vec<uint16_t>         eval_depth_;

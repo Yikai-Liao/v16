@@ -467,6 +467,13 @@ if(V16_BUILD_PYEXT)
                     "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/prove_mixed_compare.py"
         )
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/ownership_example.py")
+        add_test(
+            NAME prim_ownership_oracle
+            COMMAND "${Python_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/ownership_example.py"
+        )
+    endif()
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_py_manifest.cpp")
         Python_add_library(py_manifest_probe MODULE WITH_SOABI
@@ -485,20 +492,29 @@ if(V16_BUILD_PYEXT)
     endif()
 endif()
 
-if(NOT V16_BUILD_PYEXT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/prove_mixed_compare.py")
+if(NOT V16_BUILD_PYEXT)
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
-        execute_process(
-            COMMAND "${Python3_EXECUTABLE}" -c "import z3"
-            RESULT_VARIABLE _v16_standalone_z3
-            OUTPUT_QUIET ERROR_QUIET
-        )
-        if(_v16_standalone_z3 EQUAL 0)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/ownership_example.py")
             add_test(
-                NAME prim_mixed_compare_z3
+                NAME prim_ownership_oracle
                 COMMAND "${Python3_EXECUTABLE}"
-                        "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/prove_mixed_compare.py"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/ownership_example.py"
             )
+        endif()
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/prove_mixed_compare.py")
+            execute_process(
+                COMMAND "${Python3_EXECUTABLE}" -c "import z3"
+                RESULT_VARIABLE _v16_standalone_z3
+                OUTPUT_QUIET ERROR_QUIET
+            )
+            if(_v16_standalone_z3 EQUAL 0)
+                add_test(
+                    NAME prim_mixed_compare_z3
+                    COMMAND "${Python3_EXECUTABLE}"
+                            "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/prove_mixed_compare.py"
+                )
+            endif()
         endif()
     endif()
 endif()
