@@ -236,6 +236,7 @@ foreach(_v16_sub_opt
     cpp/src/substrate/prim/container.cpp
     cpp/src/substrate/prim/ownership.cpp
     cpp/src/substrate/prim/resume_boxed.cpp
+    cpp/src/substrate/mach/lower_prim.cpp
 )
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_v16_sub_opt}")
         list(APPEND V16_SUBSTRATE_SOURCES "${_v16_sub_opt}")
