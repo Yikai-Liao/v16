@@ -474,6 +474,32 @@ struct prim_graph {
         return {arg_pool.data() + start, count};
     }
 
+    [[nodiscard]] std::span<const uint32_t> extra_args_of(
+        const prim_node& n, bool* out_valid = nullptr) const noexcept {
+        const auto op = static_cast<prim_op>(n.op);
+        const bool lhs_p = (op == prim_op::alloc_virt || op == prim_op::stream_kernel);
+        const bool rhs_p = (op == prim_op::store_indexed || op == prim_op::commit_virt ||
+            op == prim_op::call_direct || op == prim_op::call_frame_pure ||
+            op == prim_op::store_field || op == prim_op::load_indexed);
+        if (!lhs_p && !rhs_p) {
+            if (out_valid != nullptr) *out_valid = true;
+            return {};
+        }
+        const bool min_ok = (op != prim_op::store_indexed || n.extra_u16 >= 2u);
+        const auto sp = (n.extra_u16 == 0u) ? std::span<const uint32_t>{}
+                                            : node_args(lhs_p ? n.lhs : n.rhs, n.extra_u16);
+        if (out_valid != nullptr) *out_valid = min_ok && (sp.size() == n.extra_u16);
+        return min_ok ? sp : std::span<const uint32_t>{};
+    }
+
+    [[nodiscard]] uint32_t stored_val_id(const prim_node& n) const noexcept {
+        const auto op = static_cast<prim_op>(n.op);
+        const auto sp = extra_args_of(n);
+        if (op == prim_op::store_field)
+            return (n.extra_u16 == 0u) ? n.rhs : (!sp.empty() ? sp[0] : UINT32_MAX);
+        return (op == prim_op::store_indexed && sp.size() >= 2u) ? sp[1] : UINT32_MAX;
+    }
+
     [[nodiscard]] std::span<const uint32_t> edge_args(uint32_t bb_id,
                                                       uint8_t arm = 0) const noexcept {
         if (bb_id >= blocks.size() || arm > 1u) return {};

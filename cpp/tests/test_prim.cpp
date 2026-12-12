@@ -7,6 +7,7 @@
 
 #include <dct8/lexical_arena.hpp>
 
+#include "../src/substrate/reg_alloc.hpp"
 #include "substrate/substrate.hpp"
 
 namespace {
@@ -553,7 +554,7 @@ void test_verify_graph_negative_controls() {
         prim_graph g(arena, 2u);
         slot_ssa_builder ssa(g, 2u);
         ssa.begin_block(0u);
-        const auto obj = ssa.bind_entry_param(0u, val_rep::obj_ref);
+        const val<obj_ref> obj{ssa.bind_entry_param(0u, val_rep::obj_ref).id};
         const auto unk = ssa.bind_entry_param(1u, val_rep::obj_ref);
         const auto v1  = ssa.emit().constant<int64_t>(5);
         ssa.emit().store_field<int64_t>(val<obj_ref>{obj.id}, 0u, v1);
@@ -1776,6 +1777,796 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
     }
 }
 
+uint64_t dummy_cabi_helper_i64(uint64_t a, uint64_t b) noexcept { return a + b; }
+uint64_t V16_PRESERVE_MOST dummy_pmost_helper_i64(uint64_t a, uint64_t b) noexcept {
+    return a ^ b;
+}
+
+void test_fix3_recovery_stepping_lifo_and_spill_validator() {
+    static_assert(V16_ABI_VERSION == 1902u);
+    static_assert(V16_STATUS_BOXED == 4u);
+    static_assert(sizeof(compile_metrics) == 36u);
+
+    // Suite A: Multi-trip native <-> resume_boxed with live span_guard disarm across at_block,
+    // persistent virt_handles[64] (no double materialization + dynamic alloc_virt refresh),
+    // ext_locals virt field base, observer handoff suppression, and outer exc_range fallback.
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 24u);
+
+        // bb0: two alloc_virt aliases (id=3) -> jump bb1
+        // bb1: dynamic alloc_virt (id=5) + deopt_continue (bc=12, covered by inner & outer)
+        // bb2 (inner handler): return 111
+        // bb3 (outer handler): return v0 == v1 && v5 != 0 ? 777 : 0
+        const uint32_t bb0 = 0u, bb1 = 1u, bb2 = 2u, bb3 = 3u;
+        assert(g.ensure_block(bb3));
+
+        const uint32_t av0 = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::alloc_virt), val_rep::obj_ref,
+                      0u, 0u, 0u, 0u, 0u, 3u},
+            {4u, 10});
+        const uint32_t av1 = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::alloc_virt), val_rep::obj_ref,
+                      0u, 0u, 0u, 0u, 0u, 3u},
+            {6u, 10});
+        const uint32_t j01 = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::region_jump), val_rep::void_,
+                      0u, 0u, static_cast<uint16_t>(bb1), 0u, 0u, 0u},
+            {8u, 11});
+        assert(g.blocks[bb0].insts.push(arena, av0));
+        assert(g.blocks[bb0].insts.push(arena, av1));
+        assert(g.blocks[bb0].insts.push(arena, j01));
+
+        const uint32_t av5 = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::alloc_virt), val_rep::obj_ref,
+                      0u, 0u, 0u, 0u, 0u, 5u},
+            {10u, 12});
+        const uint32_t dc1 = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::deopt_continue), val_rep::void_,
+                      static_cast<uint8_t>(V16_FAULT_CALLEE_EXC), 0u, 0u, 0u, 0u, 0u},
+            {12u, 13});
+        assert(g.blocks[bb1].insts.push(arena, av5));
+        assert(g.blocks[bb1].insts.push(arena, dc1));
+
+        val_slot c111{};
+        c111.u64 = 111ULL;
+        const uint32_t n111 = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::u64,
+                      static_cast<uint8_t>(const_kind::literal), 0u, 0u, 0u,
+                      g.intern_const(c111, val_rep::u64), 0u},
+            {20u, 20});
+        const uint32_t r2 = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::region_jump), val_rep::void_,
+                      0u, 0u, PRIM_RETURN_BB, 0u, 0u, 0u},
+            {22u, 20});
+        assert(g.blocks[bb2].insts.push(arena, n111));
+        assert(g.blocks[bb2].insts.push(arena, r2));
+        assert(g.blocks[bb2].edge_args[0].push(arena, n111));
+
+        const uint32_t r3 = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::region_jump), val_rep::void_,
+                      0u, 0u, PRIM_RETURN_BB, 0u, 0u, 0u},
+            {30u, 30});
+        assert(g.blocks[bb3].insts.push(arena, r3));
+        assert(g.blocks[bb3].edge_args[0].push(arena, av0));
+        assert(g.blocks[bb3].edge_args[0].push(arena, av1));
+        assert(g.blocks[bb3].edge_args[0].push(arena, av5));
+
+        // Disjoint CPython 3.11+ try/except/finally table: er_out covers bb2's handler range
+        // [20, 28) rather than bb1's try body [10, 16), proving failed handler entry (-1) chains
+        // to the enclosing finally handler bb3 via bb2's head bc_offset!
+        exc_range er_in{};
+        er_in.start_bc_offset = 10u;
+        er_in.end_bc_offset = 16u;
+        er_in.handler_bb_id = bb2;
+        exc_range er_out{};
+        er_out.start_bc_offset = 20u;
+        er_out.end_bc_offset = 28u;
+        er_out.handler_bb_id = bb3;
+        assert(g.exc_ranges.push_back(er_in));
+        assert(g.exc_ranges.push_back(er_out));
+
+        struct HostCtx {
+            uint32_t mat_calls = 0u;
+            uint32_t span_rel_mask = 0u;
+            int bb1_verdict = 1;
+            int bb2_verdict = -1;
+            int bb3_verdict = 0;
+            uint64_t seen_ext0 = 0ULL;
+            uint64_t seen_ext1 = 0ULL;
+        } hctx{};
+
+        uint64_t vhandles[64]{};
+        val_slot ext_slots[8]{};
+        uint8_t ext_assigned[8]{};
+        ext_slots[4].u64 = 0x1111ULL;
+        ext_slots[5].u64 = 0x2222ULL;
+        ext_assigned[4] = 1u;
+        ext_assigned[5] = 1u;
+
+        step_cursor cur{};
+        cur.ext_locals = ext_slots;
+        cur.ext_assigned = ext_assigned;
+        cur.ext_locals_count = 8u;
+
+        virt_obj_plan vplan{};
+        vplan.virt_obj_id = 3u;
+        vplan.field_start = V16_HOT_SLOTS + 4u; // slot 20 -> ext_locals[4..5]
+        vplan.field_count = 2u;
+
+        cutpoint_desc cp0{};
+        cp0.resume_prim_pc = j01;
+        cp0.bc_offset = 8u;
+        cp0.active_span_mask = 0x3u;
+        cp0.virt_obj_count = 1u;
+        cp0.virt_plans = &vplan;
+
+        resume_host host{};
+        host.ctx = &hctx;
+        host.virt_handles = vhandles;
+        host.on_materialize_virt = [](void* raw, const virt_obj_plan& pl,
+                                      const val_slot* fields, uint64_t* out_h) noexcept -> int {
+            auto* c = static_cast<HostCtx*>(raw);
+            c->mat_calls += 1u;
+            if (fields == nullptr || pl.virt_obj_id != 3u) return -1;
+            c->seen_ext0 = fields[0].u64;
+            c->seen_ext1 = fields[1].u64;
+            *out_h = 0xABC00003ULL;
+            return 0;
+        };
+        host.on_release_span = [](void* raw, uint8_t s, step_cursor*) noexcept {
+            static_cast<HostCtx*>(raw)->span_rel_mask |= (1u << s);
+        };
+        host.on_host_prim = [](void*, uint32_t nid, const prim_node& n,
+                               std::span<const uint32_t>, val_slot* sv,
+                               step_cursor*) noexcept -> int {
+            if (static_cast<prim_op>(n.op) == prim_op::alloc_virt && n.rhs == 5u) {
+                sv[nid].obj_ref = 0xDEF00005ULL;
+                return 0;
+            }
+            return -1;
+        };
+        host.on_try_enter_block = [](void* raw, uint32_t bb_id,
+                                     const val_slot*, step_cursor*) noexcept -> int {
+            const auto* c = static_cast<const HostCtx*>(raw);
+            if (bb_id == 1u) return c->bb1_verdict;
+            if (bb_id == 2u) return c->bb2_verdict;
+            if (bb_id == 3u) return c->bb3_verdict;
+            return 0;
+        };
+        host.on_return = [](void*, std::span<const val_slot> rv,
+                            std::span<const val_rep>, uint64_t* out) noexcept -> int {
+            if (rv.size() == 3u && rv[0].obj_ref == 0xABC00003ULL &&
+                rv[1].obj_ref == 0xABC00003ULL && rv[2].obj_ref == 0xDEF00005ULL) {
+                *out = 777ULL;
+                return 0;
+            }
+            *out = rv.empty() ? 0ULL : rv[0].u64;
+            return 0;
+        };
+
+        // Observer active -> on_try_enter_block MUST be suppressed (`can_handoff == false`).
+        step_observer obs{};
+        obs.granularity = V16_STEP_LINE_CHANGE;
+        obs.on_step = [](void*, uint32_t, uint8_t, prim_loc, const step_cursor*) noexcept {
+            return V16_STEP_CONTINUE;
+        };
+        {
+            step_cursor obs_cur = cur;
+            uint64_t obs_vh[64]{};
+            resume_host obs_host = host;
+            HostCtx obs_hctx{};
+            obs_hctx.bb1_verdict = 1;
+            obs_host.ctx = &obs_hctx;
+            obs_host.virt_handles = obs_vh;
+            const auto obs_res = resume_boxed(g, obs_cur, cp0, obs_host, &obs);
+            assert(obs_res.status == resume_status::returned && obs_res.obj_ref == 111ULL);
+            assert(obs_hctx.span_rel_mask == 0x3u);
+        }
+
+        // Trip 1 (no observer): handoff at bb1 -> span_guard disarmed, virt_obj 3 materialized.
+        const auto r_trip1 = resume_boxed(g, cur, cp0, host, nullptr);
+        assert(r_trip1.status == resume_status::at_block && r_trip1.bb_id == bb1);
+        assert(hctx.mat_calls == 1u);
+        assert(hctx.seen_ext0 == 0x1111ULL && hctx.seen_ext1 == 0x2222ULL);
+        assert(hctx.span_rel_mask == 0u);
+        assert(cur.active_span_mask == 0x3u);
+        assert(cur.virt_materialized_mask == (1ULL << 3u));
+        assert(vhandles[3] == 0xABC00003ULL);
+
+        // Negative control A1: re-entering with virt_materialized_mask != 0 and null virt_handles
+        // fails closed and releases active spans.
+        cutpoint_desc cp1 = cp0;
+        cp1.resume_prim_pc = av5;
+        cp1.bc_offset = 10u;
+        {
+            step_cursor bad_cur = cur;
+            HostCtx bad_hctx{};
+            resume_host bad_host = host;
+            bad_host.ctx = &bad_hctx;
+            bad_host.virt_handles = nullptr;
+            const auto bad_res = resume_boxed(g, bad_cur, cp1, bad_host, nullptr);
+            assert(bad_res.status == resume_status::raised);
+            assert(bad_hctx.span_rel_mask == 0x3u);
+            assert(bad_cur.active_span_mask == 0u);
+        }
+
+        // Negative control A2: boundary-straddling virt_obj_plan field span fails closed before
+        // invoking on_materialize_virt with a null fields pointer.
+        {
+            virt_obj_plan bad_plan = vplan;
+            bad_plan.field_start = V16_HOT_SLOTS - 1u;
+            bad_plan.field_count = 2u;
+            cutpoint_desc bad_cp = cp0;
+            bad_cp.virt_plans = &bad_plan;
+            step_cursor bad_cur = cur;
+            bad_cur.virt_materialized_mask = 0ULL;
+            uint64_t bad_vh[64]{};
+            HostCtx bad_hctx{};
+            resume_host bad_host = host;
+            bad_host.ctx = &bad_hctx;
+            bad_host.virt_handles = bad_vh;
+            const auto bad_res = resume_boxed(g, bad_cur, bad_cp, bad_host, nullptr);
+            assert(bad_res.status == resume_status::raised);
+            assert(bad_hctx.mat_calls == 0u);
+            assert(bad_hctx.span_rel_mask == 0x3u);
+        }
+
+        // Negative control A3 (ephemeral_vm): when virt_handles == nullptr and dynamic alloc_virt
+        // runs inside resume_boxed, try_handoff refuses native handoff at bb2 (stays boxed -> 111)
+        // and span_guard clears virt_materialized_mask on terminal exit.
+        {
+            cutpoint_desc eph_cp{};
+            eph_cp.resume_prim_pc = av5;
+            eph_cp.bc_offset = 10u;
+            eph_cp.active_span_mask = 0x1u;
+            step_cursor eph_cur{};
+            HostCtx eph_hctx{};
+            eph_hctx.bb1_verdict = 0;
+            eph_hctx.bb2_verdict = 1; // Requests at_block, MUST be blocked by dynamic alloc_virt!
+            resume_host eph_host = host;
+            eph_host.ctx = &eph_hctx;
+            eph_host.virt_handles = nullptr;
+            const auto eph_res = resume_boxed(g, eph_cur, eph_cp, eph_host, nullptr);
+            assert(eph_res.status == resume_status::returned && eph_res.obj_ref == 111ULL);
+            assert(eph_cur.virt_materialized_mask == 0ULL);
+            assert(eph_hctx.span_rel_mask == 0x1u);
+        }
+
+        // Trip 2: re-enter at bb1 head with entry_is_post_call=true, bb1 stays boxed (0),
+        // dynamic alloc_virt(5) populates vhandles[5], deopt_continue unwinds: bb2 refuses (-1) ->
+        // chains via disjoint range [20, 28) to outer handler bb3 (0), and releases spans!
+        hctx.bb1_verdict = 0;
+        hctx.bb2_verdict = -1;
+        hctx.bb3_verdict = 0;
+        host.entry_is_post_call = true;
+        const auto r_trip2 = resume_boxed(g, cur, cp1, host, nullptr);
+        assert(r_trip2.status == resume_status::returned && r_trip2.obj_ref == 777ULL);
+        assert(hctx.mat_calls == 1u);
+        assert(vhandles[5] == 0xDEF00005ULL);
+        assert((cur.virt_materialized_mask & (1ULL << 5u)) != 0ULL);
+        assert(hctx.span_rel_mask == 0x3u);
+        assert(cur.active_span_mask == 0u);
+    }
+
+    // Suite B: >32 block params (40 params) x 50,000 backedge trips with 0 resume_g.arena growth.
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 0u);
+        const uint32_t bb_loop = 1u;
+        assert(g.ensure_block(bb_loop));
+
+        val_slot c0{}, c1{}, clim{};
+        c0.i64 = 0;
+        c1.i64 = 1;
+        clim.i64 = 50000;
+        const uint32_t n0 = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
+                      static_cast<uint8_t>(const_kind::literal), 0u, 0u, 0u,
+                      g.intern_const(c0, val_rep::i64), 0u}, {0u, 1});
+        const uint32_t n1 = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
+                      static_cast<uint8_t>(const_kind::literal), 0u, 0u, 0u,
+                      g.intern_const(c1, val_rep::i64), 0u}, {0u, 1});
+        const uint32_t nlim = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
+                      static_cast<uint8_t>(const_kind::literal), 0u, 0u, 0u,
+                      g.intern_const(clim, val_rep::i64), 0u}, {0u, 1});
+        assert(g.blocks[0].insts.push(arena, n0));
+        assert(g.blocks[0].insts.push(arena, n1));
+        assert(g.blocks[0].insts.push(arena, nlim));
+
+        uint32_t params[40]{};
+        for (uint16_t k = 0; k < 40u; ++k) {
+            val_slot ck{};
+            ck.i64 = static_cast<int64_t>(k);
+            const uint32_t nk = g.add_node(
+                prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
+                          static_cast<uint8_t>(const_kind::literal), 0u, 0u, 0u,
+                          g.intern_const(ck, val_rep::i64), 0u}, {0u, 1});
+            assert(g.blocks[0].insts.push(arena, nk));
+            assert(g.blocks[0].edge_args[0].push(arena, nk));
+            params[k] = g.add_node(
+                prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
+                          static_cast<uint8_t>(const_kind::block_param), 0u,
+                          static_cast<uint16_t>(bb_loop), k, 0u, 0u}, {2u, V16_NO_LINE});
+            assert(g.blocks[bb_loop].params.push(arena, params[k]));
+        }
+        const uint32_t j_entry = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::region_jump), val_rep::void_,
+                      0u, 0u, static_cast<uint16_t>(bb_loop), 0u, 0u, 0u}, {0u, 1});
+        assert(g.blocks[0].insts.push(arena, j_entry));
+
+        // params[0] is trip counter; params[1..39] rotate each iteration!
+        const uint32_t next_cnt = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::binary), val_rep::i64,
+                      static_cast<uint8_t>(binary_kind::add),
+                      static_cast<uint8_t>(ovf_policy::wrap), 0u, 0u, params[0], n1}, {4u, 2});
+        const uint32_t keep_going = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::compare), val_rep::bool_,
+                      static_cast<uint8_t>(cmp_pred::lt),
+                      static_cast<uint8_t>(val_rep::i64), 0u, 0u, next_cnt, nlim}, {6u, 2});
+        const uint32_t br = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::region_branch), val_rep::void_,
+                      0u, 0u, static_cast<uint16_t>(bb_loop), static_cast<uint16_t>(PRIM_RETURN_BB),
+                      keep_going, 0u}, {8u, 2});
+        assert(g.blocks[bb_loop].insts.push(arena, next_cnt));
+        assert(g.blocks[bb_loop].insts.push(arena, keep_going));
+        assert(g.blocks[bb_loop].insts.push(arena, br));
+
+        assert(g.blocks[bb_loop].edge_args[0].push(arena, next_cnt));
+        for (uint16_t k = 1; k < 39u; ++k)
+            assert(g.blocks[bb_loop].edge_args[0].push(arena, params[k + 1u]));
+        assert(g.blocks[bb_loop].edge_args[0].push(arena, params[1]));
+        assert(g.blocks[bb_loop].edge_args[1].push(arena, params[1]));
+
+        cutpoint_desc cp{};
+        cp.resume_prim_pc = n0;
+        step_cursor cur{};
+        resume_host host{};
+        const size_t arena_before = arena.bytes_used();
+        const auto res = resume_boxed(g, cur, cp, host, nullptr);
+        assert(arena.bytes_used() == arena_before);
+        assert(res.status == resume_status::returned);
+        // 39-element ring [1..39] rotated left 49,999 times: 49999 % 39 = 1 -> slot 1 holds 2.
+        assert(res.obj_ref == 2ULL);
+    }
+
+    // Suite C: #75 executed-edge line events invariant under block-ID renumbering, trampolines,
+    // and acyclic equal-bc_offset forward block splits.
+    auto run_stepping_graph = [](bool invert_block_ids) -> uint32_t {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 0u);
+        // Under invert_block_ids=true, latch < loop_hdr (backedge target_bb > cur_bb) and
+        // split_b < pre_a (acyclic forward equal-bc_offset edge target_bb < cur_bb).
+        const uint32_t b1 = 1u, b2 = 2u, b3 = 3u, b4 = 4u;
+        assert(g.ensure_block(b4));
+        const uint32_t pre_a   = invert_block_ids ? b2 : b1;
+        const uint32_t split_b = invert_block_ids ? b1 : b2;
+        const uint32_t hdr_c   = invert_block_ids ? b4 : b3;
+        const uint32_t tramp_d = b3 == hdr_c ? b4 : b3;
+
+        val_slot c0{}, c1{}, c3{};
+        c0.i64 = 0;
+        c1.i64 = 1;
+        c3.i64 = 3;
+        const uint32_t k0 = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
+                      static_cast<uint8_t>(const_kind::literal), 0u, 0u, 0u,
+                      g.intern_const(c0, val_rep::i64), 0u}, {2u, 10});
+        const uint32_t k1 = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
+                      static_cast<uint8_t>(const_kind::literal), 0u, 0u, 0u,
+                      g.intern_const(c1, val_rep::i64), 0u}, {2u, 10});
+        const uint32_t k3 = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
+                      static_cast<uint8_t>(const_kind::literal), 0u, 0u, 0u,
+                      g.intern_const(c3, val_rep::i64), 0u}, {2u, 10});
+        const uint32_t j0 = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::region_jump), val_rep::void_,
+                      0u, 0u, static_cast<uint16_t>(pre_a), 0u, 0u, 0u}, {2u, 10});
+        assert(g.blocks[0].insts.push(arena, k0));
+        assert(g.blocks[0].insts.push(arena, k1));
+        assert(g.blocks[0].insts.push(arena, k3));
+        assert(g.blocks[0].insts.push(arena, j0));
+
+        // pre_a (bc=10, line=20) -> split_b (bc=10, line=20): acyclic split must not re-fire 20!
+        const uint32_t nop_a = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::binary), val_rep::i64,
+                      static_cast<uint8_t>(binary_kind::add),
+                      static_cast<uint8_t>(ovf_policy::wrap), 0u, 0u, k0, k1}, {10u, 20});
+        const uint32_t ja = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::region_jump), val_rep::void_,
+                      0u, 0u, static_cast<uint16_t>(split_b), 0u, 0u, 0u}, {10u, 20});
+        assert(g.blocks[pre_a].insts.push(arena, nop_a));
+        assert(g.blocks[pre_a].insts.push(arena, ja));
+
+        const uint32_t nop_b = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::binary), val_rep::i64,
+                      static_cast<uint8_t>(binary_kind::add),
+                      static_cast<uint8_t>(ovf_policy::wrap), 0u, 0u, nop_a, k1}, {10u, 20});
+        const uint32_t jb = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::region_jump), val_rep::void_,
+                      0u, 0u, static_cast<uint16_t>(hdr_c), 0u, 0u, 0u}, {12u, 20});
+        assert(g.blocks[split_b].insts.push(arena, nop_b));
+        assert(g.blocks[split_b].insts.push(arena, jb));
+        assert(g.blocks[split_b].edge_args[0].push(arena, k0));
+
+        // Single-line loop on line 30: hdr_c (bc=20) -> tramp_d (pure jump, bc=24) -> hdr_c.
+        const uint32_t p_i = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
+                      static_cast<uint8_t>(const_kind::block_param), 0u,
+                      static_cast<uint16_t>(hdr_c), 0u, 0u, 0u}, {20u, V16_NO_LINE});
+        assert(g.blocks[hdr_c].params.push(arena, p_i));
+        const uint32_t inc = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::binary), val_rep::i64,
+                      static_cast<uint8_t>(binary_kind::add),
+                      static_cast<uint8_t>(ovf_policy::wrap), 0u, 0u, p_i, k1}, {20u, 30});
+        const uint32_t cmp = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::compare), val_rep::bool_,
+                      static_cast<uint8_t>(cmp_pred::lt),
+                      static_cast<uint8_t>(val_rep::i64), 0u, 0u, inc, k3}, {22u, 30});
+        const uint32_t br = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::region_branch), val_rep::void_,
+                      0u, 0u, static_cast<uint16_t>(tramp_d), static_cast<uint16_t>(PRIM_RETURN_BB),
+                      cmp, 0u}, {24u, 30});
+        assert(g.blocks[hdr_c].insts.push(arena, inc));
+        assert(g.blocks[hdr_c].insts.push(arena, cmp));
+        assert(g.blocks[hdr_c].insts.push(arena, br));
+        assert(g.blocks[hdr_c].edge_args[0].push(arena, inc));
+        assert(g.blocks[hdr_c].edge_args[1].push(arena, inc));
+
+        const uint32_t p_tr = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
+                      static_cast<uint8_t>(const_kind::block_param), 0u,
+                      static_cast<uint16_t>(tramp_d), 0u, 0u, 0u}, {24u, V16_NO_LINE});
+        assert(g.blocks[tramp_d].params.push(arena, p_tr));
+        // Synthetic ownership release_ref on split backedge trampoline must NOT emit a duplicate
+        // V16_STEP_LINE_CHANGE stop on line 30.
+        const uint32_t null_obj = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::obj_ref,
+                      static_cast<uint8_t>(const_kind::literal), 0u, 0u, 0u,
+                      g.intern_const(c0, val_rep::obj_ref), 0u}, {2u, V16_NO_LINE});
+        const uint32_t tr_rel = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::release_ref), val_rep::void_,
+                      0u, 0u, 0u, 0u, null_obj, 0u}, {24u, 30});
+        const uint32_t j_back = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::region_jump), val_rep::void_,
+                      0u, 0u, static_cast<uint16_t>(hdr_c), 0u, 0u, 0u}, {24u, 30});
+        assert(g.blocks[tramp_d].insts.push(arena, tr_rel));
+        assert(g.blocks[tramp_d].insts.push(arena, j_back));
+        assert(g.blocks[tramp_d].edge_args[0].push(arena, p_tr));
+
+        uint32_t line_events = 0u;
+        int32_t seq[8]{};
+        struct ObsState { uint32_t* cnt; int32_t* arr; } st{&line_events, seq};
+        step_observer obs{};
+        obs.ctx = &st;
+        obs.granularity = V16_STEP_LINE_CHANGE;
+        obs.on_step = [](void* raw, uint32_t, uint8_t, prim_loc l, const step_cursor*) noexcept {
+            auto* s = static_cast<ObsState*>(raw);
+            if (*s->cnt < 8u) s->arr[*s->cnt] = l.py_lineno;
+            *s->cnt += 1u;
+            return V16_STEP_CONTINUE;
+        };
+        cutpoint_desc cp{};
+        cp.resume_prim_pc = k0;
+        step_cursor cur{};
+        resume_host host{};
+        host.on_host_prim = [](void*, uint32_t, const prim_node& n, std::span<const uint32_t>,
+                               val_slot*, step_cursor*) noexcept -> int {
+            return static_cast<prim_op>(n.op) == prim_op::release_ref ? 0 : -1;
+        };
+        const auto res = resume_boxed(g, cur, cp, host, &obs);
+        assert(res.status == resume_status::returned && res.obj_ref == 3ULL);
+        // Exact expected line stops: line 10 (once), line 20 (once, NOT twice across split_b!),
+        // line 30 (3 times, once per loop iteration across pure jump trampoline!).
+        assert(line_events == 5u);
+        assert(seq[0] == 10 && seq[1] == 20 && seq[2] == 30 && seq[3] == 30 && seq[4] == 30);
+        return line_events;
+    };
+    assert(run_stepping_graph(false) == run_stepping_graph(true));
+
+    // Suite D: verify_graph monotonic LIFO critical-section order & stale-token spoofing controls.
+    auto check_cs_order = [](uint16_t first_slot, uint16_t second_slot,
+                             bool cross_exit, bool spoof_stale_tok) -> verify_err {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 2u);
+        slot_ssa_builder ssa(g, 2u);
+        ssa.begin_block(0u);
+        const val<obj_ref> obj{ssa.bind_entry_param(0u, val_rep::obj_ref).id};
+        if (!spoof_stale_tok) {
+            const auto t0 = ssa.emit().critical_enter(obj, val<obj_ref>{UINT32_MAX}, first_slot);
+            const auto t1 = ssa.emit().critical_enter(obj, val<obj_ref>{UINT32_MAX}, second_slot);
+            if (cross_exit) {
+                ssa.emit().critical_exit(t0);
+                ssa.emit().critical_exit(t1);
+            } else {
+                ssa.emit().critical_exit(t1);
+                ssa.emit().critical_exit(t0);
+            }
+        } else {
+            const auto t_old = ssa.emit().critical_enter(obj, val<obj_ref>{UINT32_MAX}, 0u);
+            ssa.emit().critical_exit(t_old);
+            const auto t_new = ssa.emit().critical_enter(obj, val<obj_ref>{UINT32_MAX}, 0u);
+            (void)t_new;
+            ssa.emit().critical_exit(t_old); // Stale token from already-closed critical section!
+        }
+        ssa.emit_return();
+        assert(ssa.finalize());
+        return verify_graph(g, nullptr, true).err;
+    };
+    assert(check_cs_order(0u, 1u, false, false) == verify_err::ok);
+    assert(check_cs_order(0u, 1u, true, false) == verify_err::cs_unbalanced_or_escaped);
+    assert(check_cs_order(1u, 0u, false, false) == verify_err::cs_unbalanced_or_escaped);
+    assert(check_cs_order(0u, 0u, false, true) == verify_err::cs_unbalanced_or_escaped);
+
+    // Negative controls D2–D4: truncated extra_args span, GIL-mode volatile_locked invalid token,
+    // and open critical_enter escaping across cutpoint-less deopt_continue.
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 1u);
+        slot_ssa_builder ssa(g, 1u);
+        ssa.begin_block(0u);
+        const val<obj_ref> obj{ssa.bind_entry_param(0u, val_rep::obj_ref).id};
+        // Truncated arg_pool on store_indexed (extra_u16 = 2, rhs = 999 > arg_pool.size()).
+        (void)g.emit_inst(0u, prim_node{static_cast<uint8_t>(prim_op::store_indexed),
+                                        val_rep::void_, 0u, 0u, 0u, 2u, obj.id, 999u}, {0u, 1});
+        ssa.emit_return();
+        assert(ssa.finalize());
+        assert(verify_graph(g, nullptr, false).err == verify_err::oom_or_corrupt_id);
+    }
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 1u);
+        slot_ssa_builder ssa(g, 1u);
+        ssa.begin_block(0u);
+        const val<obj_ref> obj{ssa.bind_entry_param(0u, val_rep::obj_ref).id};
+        (void)ssa.emit().load_field<int64_t>(
+            obj, 0u, mem_order::volatile_locked, val<locked_tok>{0u});
+        ssa.emit_return();
+        assert(ssa.finalize());
+        assert(verify_graph(g, nullptr, false).err == verify_err::cs_unbalanced_or_escaped);
+    }
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 1u);
+        slot_ssa_builder ssa(g, 1u);
+        ssa.begin_block(0u);
+        const val<obj_ref> obj{ssa.bind_entry_param(0u, val_rep::obj_ref).id};
+        (void)ssa.emit().critical_enter(obj, val<obj_ref>{UINT32_MAX}, 0u);
+        ssa.emit().deopt_continue(0u, V16_FAULT_CALLEE_EXC); // Missing cutpoint while CS open!
+        assert(ssa.finalize());
+        assert(verify_graph(g, nullptr, true).err == verify_err::cs_unbalanced_or_escaped);
+    }
+
+    // Suite E: Rideau-Leroy post-regalloc symbolic location-map validator + 5 negative controls
+    // across both TargetArch::ARM64 and TargetArch::X86_64.
+    for (auto arch : {v16::substrate::TargetArch::ARM64, v16::substrate::TargetArch::X86_64}) {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        v16::substrate::MachProgram p(arena);
+        p.num_params = 2u;
+        const uint16_t p0 = p.new_vreg(false);
+        const uint16_t p1 = p.new_vreg(false);
+
+        // Force real GPR spills (>16 simultaneously live non-remat GPRs), remat constants,
+        // variable shift, C-ABI call, and preserve_most call.
+        uint16_t live_g[22]{};
+        for (int i = 0; i < 22; ++i) live_g[i] = p.add_imm(p0, (i + 1) * 7);
+        const uint16_t rem_c = p.imm_i64(12345);
+        const uint16_t sh_v = p.bin_i64(v16::substrate::MachOp::ShlI64, live_g[0], p1);
+
+        const uint16_t fn_cabi = p.add_const_u64(
+            reinterpret_cast<uint64_t>(&dummy_cabi_helper_i64), "cabi");
+        const uint16_t cargs[2] = {sh_v, rem_c};
+        const uint16_t c_ret = p.new_vreg(false);
+        p.emit(v16::substrate::MachInst{
+            .op = v16::substrate::MachOp::CallConstPtrI64,
+            .num_call_args = 2u,
+            .dst = c_ret,
+            .const_idx = fn_cabi,
+            .call_arg_off = p.push_call_args(cargs),
+        });
+        const size_t call_inst_idx = p.insts.size() - 1u;
+
+        const uint16_t fn_pm = p.add_const_u64(
+            reinterpret_cast<uint64_t>(&dummy_pmost_helper_i64), "pmost");
+        const uint16_t pm_ret = p.new_vreg(false);
+        p.emit(v16::substrate::MachInst{
+            .op = v16::substrate::MachOp::CallConstPtrI64,
+            .is_pmost_call = 1u,
+            .num_call_args = 2u,
+            .dst = pm_ret,
+            .const_idx = fn_pm,
+            .call_arg_off = p.push_call_args(cargs),
+        });
+
+        uint16_t acc = p.bin_i64(v16::substrate::MachOp::AddI64, c_ret, pm_ret);
+        for (int i = 0; i < 22; ++i)
+            acc = p.bin_i64(v16::substrate::MachOp::AddI64, acc, live_g[i]);
+        acc = p.bin_i64(v16::substrate::MachOp::AddI64, acc, rem_c);
+        p.emit(v16::substrate::MachInst{.op = v16::substrate::MachOp::RetI64, .lhs = acc});
+
+        const auto spec = v16::substrate::get_arch_spec(arch);
+        v16::substrate::CompileOptions opts{
+            .simd_mode = v16::substrate::default_simd_mode(arch),
+            .allow_pmost_abi = true,
+        };
+        const char* verr = nullptr;
+        assert(v16::substrate::detail::verify_mach_program(p, arch, opts, verr));
+
+        v16::substrate::detail::AllocPlan base_plan(arena);
+        v16::substrate::detail::allocate_registers(p, spec, opts, base_plan);
+        assert(!arena.oom());
+        assert(base_plan.num_spill_slots >= 2u);
+        assert(v16::substrate::detail::validate_allocated_program(
+            p, spec, opts, base_plan, verr));
+
+        auto clone_plan = [&](v16::substrate::detail::AllocPlan& dst) {
+            assert(dst.vregs.append({base_plan.vregs.data(), base_plan.vregs.size()}));
+            assert(dst.remat_def.append({base_plan.remat_def.data(), base_plan.remat_def.size()}));
+            assert(dst.call_saves.append({base_plan.call_saves.data(),
+                                          base_plan.call_saves.size()}));
+            assert(dst.layout.append({base_plan.layout.data(), base_plan.layout.size()}));
+            dst.num_spill_slots = base_plan.num_spill_slots;
+            dst.max_call_save_slots = base_plan.max_call_save_slots;
+            dst.max_out_stack_args = base_plan.max_out_stack_args;
+            dst.used_callee_gpr = base_plan.used_callee_gpr;
+            dst.used_callee_fpr = base_plan.used_callee_fpr;
+        };
+
+        // Mutation E1: Force two simultaneously live spilled GPRs onto the same spill_offset.
+        {
+            v16::substrate::detail::AllocPlan bad(arena);
+            clone_plan(bad);
+            int first_sp = -1, second_sp = -1;
+            for (int i = 0; i < 22; ++i) {
+                const uint16_t v = live_g[i];
+                if (bad.vregs[v].spilled && !bad.is_remat(v)) {
+                    if (first_sp < 0) first_sp = v;
+                    else { second_sp = v; break; }
+                }
+            }
+            assert(first_sp >= 0 && second_sp >= 0);
+            bad.vregs[static_cast<uint16_t>(second_sp)].spill_offset =
+                bad.vregs[static_cast<uint16_t>(first_sp)].spill_offset;
+            const char* e = nullptr;
+            assert(!v16::substrate::detail::validate_allocated_program(p, spec, opts, bad, e));
+            assert(e != nullptr);
+        }
+
+        // Mutation E2: Place a call-live vreg into caller-clobbered arg_gpr[0] and zero call_saves.
+        {
+            v16::substrate::detail::AllocPlan bad(arena);
+            clone_plan(bad);
+            bad.vregs[live_g[1]].spilled = false;
+            bad.vregs[live_g[1]].phys_reg = spec.arg_gprs[0];
+            bad.call_saves[call_inst_idx] = {0u, 0u};
+            const char* e = nullptr;
+            assert(!v16::substrate::detail::validate_allocated_program(p, spec, opts, bad, e));
+            assert(e != nullptr);
+        }
+
+        // Mutation E3 (X86_64): Place vreg live across ShlI64 into GPR[1] (rcx).
+        if (arch == v16::substrate::TargetArch::X86_64) {
+            v16::substrate::detail::AllocPlan bad(arena);
+            clone_plan(bad);
+            uint16_t victim = v16::substrate::kInvalidVReg;
+            for (int i = 1; i < 22; ++i) {
+                if (bad.vregs[live_g[i]].spilled && !bad.is_remat(live_g[i])) {
+                    victim = live_g[i];
+                    break;
+                }
+            }
+            assert(victim != v16::substrate::kInvalidVReg);
+            bad.vregs[victim].spilled = false;
+            bad.vregs[victim].phys_reg = 1u; // rcx clobbered by ShlI64!
+            bad.call_saves[call_inst_idx].gpr |= (1u << 1u);
+            bad.max_call_save_slots += 2u;
+            const char* e = nullptr;
+            assert(!v16::substrate::detail::validate_allocated_program(p, spec, opts, bad, e));
+            assert(e != nullptr);
+        }
+
+        // Mutation E4: Strip used_callee_gpr bit while a callee-saved GPR is allocated.
+        {
+            v16::substrate::detail::AllocPlan bad(arena);
+            clone_plan(bad);
+            assert(bad.used_callee_gpr != 0u);
+            bad.used_callee_gpr = 0u;
+            const char* e = nullptr;
+            assert(!v16::substrate::detail::validate_allocated_program(p, spec, opts, bad, e));
+            assert(e != nullptr && std::strcmp(e, "REGALLOC_CALLEE_SAVE_MISSING") == 0);
+        }
+
+        // Mutation E5: Forge remat_def on entry parameter p0.
+        {
+            v16::substrate::detail::AllocPlan bad(arena);
+            clone_plan(bad);
+            bad.vregs[p0].spilled = true;
+            bad.remat_def[p0] = 0u;
+            const char* e = nullptr;
+            assert(!v16::substrate::detail::validate_allocated_program(p, spec, opts, bad, e));
+            assert(e != nullptr && std::strcmp(e, "REGALLOC_REMAT_INVALID") == 0);
+        }
+
+        // Mutation E6: Drop trailing instruction from plan.layout -> REGALLOC_LAYOUT_INVALID.
+        {
+            v16::substrate::detail::AllocPlan bad(arena);
+            clone_plan(bad);
+            assert(bad.layout.back().end > bad.layout.back().start);
+            bad.layout.back().end -= 1u;
+            const char* e = nullptr;
+            assert(!v16::substrate::detail::validate_allocated_program(p, spec, opts, bad, e));
+            assert(e != nullptr && std::strcmp(e, "REGALLOC_LAYOUT_INVALID") == 0);
+        }
+
+        // Mutation E7: Poison call_saves with non-allocatable scratch GPR or c_ret's phys_reg.
+        {
+            v16::substrate::detail::AllocPlan bad(arena);
+            clone_plan(bad);
+            bad.call_saves[call_inst_idx].gpr |= (1u << spec.scratch0_gpr);
+            bad.max_call_save_slots += 2u;
+            const char* e = nullptr;
+            assert(!v16::substrate::detail::validate_allocated_program(p, spec, opts, bad, e));
+            assert(e != nullptr && std::strcmp(e, "REGALLOC_CALL_SAVE_INVALID") == 0);
+        }
+        if (!base_plan.vregs[c_ret].spilled) {
+            v16::substrate::detail::AllocPlan bad(arena);
+            clone_plan(bad);
+            bad.call_saves[call_inst_idx].gpr |= (1u << base_plan.vregs[c_ret].phys_reg);
+            bad.max_call_save_slots += 2u;
+            const char* e = nullptr;
+            assert(!v16::substrate::detail::validate_allocated_program(p, spec, opts, bad, e));
+            assert(e != nullptr && std::strcmp(e, "REGALLOC_CALL_SAVE_INVALID") == 0);
+        }
+    }
+
+    // Suite F: compile_metrics::spilled_vregs and frame_bytes exclude 0-stack-byte TPDE remat defs.
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 1u);
+        slot_ssa_builder ssa(g, 1u);
+        ssa.begin_block(0u);
+        val<int64_t> acc{ssa.bind_entry_param(0u, val_rep::i64).id};
+        // >16 distinct immediate constants under live pressure trigger TPDE rematerialization
+        // without allocating stack spill slots for the rematerialized constants.
+        val<int64_t> k[20]{};
+        for (int i = 0; i < 20; ++i) k[i] = ssa.emit().constant<int64_t>((i + 1) * 101);
+        for (int i = 0; i < 20; ++i)
+            acc = ssa.emit().binary(binary_kind::add, acc, k[i], ovf_policy::wrap);
+        const val<any_rep> ret[1] = {acc};
+        ssa.emit_return(ret);
+        assert(ssa.finalize());
+
+        lower_env env{};
+        lower_config cfg{};
+        cfg.abi = entry_abi::c_scalar;
+        compile_metrics cm{};
+        v16::substrate::InspectArtifact insp{};
+        auto* unit = compile_prim_unit(g, env, cfg, v16::substrate::host_arch(),
+                                       nullptr, &cm, &insp);
+        assert(unit != nullptr);
+        uint32_t real_spills = 0u, remats = 0u;
+        for (const auto& vi : insp.reg_alloc) {
+            if (vi.spilled && vi.spill_offset >= 0) ++real_spills;
+            else if (vi.spilled && vi.spill_offset < 0) ++remats;
+        }
+        assert(remats > 0u);
+        assert(cm.spilled_vregs == real_spills);
+        v16::substrate::release_unit_pin(unit);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1796,6 +2587,7 @@ int main() {
     test_lower_prim_unbox_2limb_rc_pmost_and_status_out_tuple();
     test_lower_prim_callee_exc_and_cross_isa_x86_64();
     test_fix2_ownership_and_ssa_builder_regressions();
+    test_fix3_recovery_stepping_lifo_and_spill_validator();
     std::puts("prim_ir_unit_tests: ALL PASSED");
     return 0;
 }

@@ -4,31 +4,11 @@ This specification owns decisions **D8–D13**: signed `prim_loc`/`pc_loc` side 
 
 ## 1. Zero-Leak Diagnostics ABI (`cpp/include/substrate/debug.hpp`) (D8, D12, D13)
 
-[`debug.hpp`](../../../cpp/include/substrate/debug.hpp) owns the diagnostic layout and observer declarations. Preserve the C11 and C++20 interface without CPython or OS headers. A signed `py_lineno` represents synthetic PEP 626 locations with `V16_NO_LINE`. In line mode stop on line changes and executed backward edges, skipping synthetic locations.
-
-The [proposed internal ABI](prim-ir-and-abi.md#4-dual-language-standard-layout-binary-abi-cppincludesubstrateabihpp) changes only these diagnostic fields and their layout check.
-
-```diff
---- a/cpp/include/substrate/debug.hpp
-+++ b/cpp/include/substrate/debug.hpp
-@@ -66,0 +67 @@
-+    uint32_t frame_bytes;
-@@ -77 +77,0 @@
--    uint16_t frame_bytes;
-@@ -79 +79,2 @@
--    uint8_t  spilled_vregs;
-+    uint16_t spilled_vregs;
-+    uint16_t cutpoint_count;
-@@ -81 +81,0 @@
--    uint8_t  cutpoint_count;
-@@ -84 +84 @@
--V16_STATIC_ASSERT(sizeof(v16_compile_metrics) == 32, "v16_compile_metrics must be 32 bytes");
-+V16_STATIC_ASSERT(sizeof(v16_compile_metrics) == 36, "v16_compile_metrics must be 36 bytes");
-```
+[`debug.hpp`](../../../cpp/include/substrate/debug.hpp) owns the diagnostic layout and observer declarations, including the 36-byte `v16_compile_metrics` record (`uint32_t frame_bytes`, `uint16_t spilled_vregs`, `uint16_t cutpoint_count`) under [internal ABI 1902](prim-ir-and-abi.md#4-dual-language-standard-layout-binary-abi-cppincludesubstrateabihpp). Preserve the C11 and C++20 interface without CPython or OS headers. A signed `py_lineno` represents synthetic PEP 626 locations with `V16_NO_LINE`. In line mode stop on line changes and executed backward edges, skipping synthetic locations.
 
 ## 2. C++20 Graph Verifier and Stepper Contract (`cpp/include/substrate/prim/stepper.hpp`) (D10)
 
-Use the [stepper header](https://github.com/Yikai-Liao/v16/blob/e2343cbc40a13ee2544f18f867a128b70a7bec10/cpp/include/substrate/prim/stepper.hpp#L77-L131) as the declaration authority. Verify the optimized graph against its immutable source and the selected runtime's threading contract. Reject an invalid graph before emission. Start recovery from the explicit cutpoint, cursor and invocation context. The host owns the activation, live bindings and exception state. Keep CPython layouts out of the substrate.
+Use [`stepper.hpp`](../../../cpp/include/substrate/prim/stepper.hpp) as the declaration authority. Verify the optimized graph against its immutable source and the selected runtime's threading contract. Reject an invalid graph before emission. Start recovery from the explicit cutpoint, cursor and invocation context. The host owns the activation, live bindings and exception state. Keep CPython layouts out of the substrate.
 
 | Result | Obligation at the cold caller |
 |---|---|

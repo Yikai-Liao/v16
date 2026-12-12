@@ -2977,9 +2977,9 @@ void test_structural_encodings_regalloc_and_subpages() {
             MachProgram bp(big_arena);
             bp.num_params = 1;
             const uint16_t p0 = bp.new_vreg(VRegBank::Gpr64);
+            const uint16_t acc = bp.imm_i64(1);
             const uint16_t l_far = bp.new_label();
             bp.emit(MachInst{.op = MachOp::BranchZero, .lhs = p0, .target_label = l_far});
-            const uint16_t acc = bp.imm_i64(1);
             for (int k = 0; k < 270000; ++k) {
                 bp.emit(MachInst{.op = MachOp::AddImmI64, .dst = acc, .lhs = acc, .imm32 = 1});
             }

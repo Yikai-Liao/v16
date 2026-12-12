@@ -64,6 +64,7 @@ typedef enum v16_strip_mode {
 
 typedef struct v16_compile_metrics {
     uint32_t compile_ns;
+    uint32_t frame_bytes;
     uint16_t prim_nodes_initial;
     uint16_t prim_nodes_final;
     uint16_t rc_ops_elided;
@@ -74,14 +75,19 @@ typedef struct v16_compile_metrics {
     uint16_t guards_in_loop;
     uint16_t hot_code_bytes;
     uint16_t cold_code_bytes;
-    uint16_t frame_bytes;
     uint16_t pc_loc_count;
-    uint8_t  spilled_vregs;
+    uint16_t spilled_vregs;
+    uint16_t cutpoint_count;
     uint8_t  strip_mode;
-    uint8_t  cutpoint_count;
     uint8_t  recompile_epoch;
 } v16_compile_metrics;
-V16_STATIC_ASSERT(sizeof(v16_compile_metrics) == 32, "v16_compile_metrics must be 32 bytes");
+V16_STATIC_ASSERT(offsetof(v16_compile_metrics, frame_bytes) == 4,
+                  "frame_bytes must sit at byte 4");
+V16_STATIC_ASSERT(offsetof(v16_compile_metrics, spilled_vregs) == 30,
+                  "spilled_vregs must sit at byte 30");
+V16_STATIC_ASSERT(offsetof(v16_compile_metrics, cutpoint_count) == 32,
+                  "cutpoint_count must sit at byte 32");
+V16_STATIC_ASSERT(sizeof(v16_compile_metrics) == 36, "v16_compile_metrics must be 36 bytes");
 
 typedef enum v16_step_verdict {
     V16_STEP_CONTINUE = 0,
