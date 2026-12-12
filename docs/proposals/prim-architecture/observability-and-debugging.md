@@ -160,11 +160,20 @@ struct verify_diag {
 [[nodiscard]] bool verify_graph(const prim_graph& graph,
                                 verify_diag* out_diag) noexcept;
 
-// Single-pass boxed continuation stepper; observer == nullptr incurs zero per-prim branch tax.
-uint64_t resume_boxed(step_cursor* cursor,
-                      const void* host_ctx,
-                      const step_observer* observer = nullptr,
-                      uint64_t* out_steps = nullptr) noexcept;
+// The host owns the activation, live bindings and error state. No layout crosses this boundary.
+struct resume_host;
+enum class resume_status : uint8_t { returned, raised, aborted };
+struct resume_result {
+    resume_status status;
+    uint64_t obj_ref; // Owned on return, zero on error or observer abort
+};
+
+// Continue from the first uncommitted event or dispatch an existing fault.
+[[nodiscard]] resume_result resume_boxed(
+    step_cursor* cursor,
+    resume_host& host,
+    const step_observer* observer = nullptr,
+    uint64_t* out_steps = nullptr) noexcept;
 
 } // namespace v16::prim
 ```
@@ -175,8 +184,8 @@ uint64_t resume_boxed(step_cursor* cursor,
    - `jit_vectorcall` checks `ts->tracing > 0 || ts->c_tracefunc != NULL || ts->c_profilefunc != NULL || monitoring_active(interp, code)` and tail-calls `interp_vectorcall`. CPython allocates a genuine `_PyInterpreterFrame`, preserving `LINE`/`INSTRUCTION` events, `frame.f_locals` write-back, and `frame.f_lineno` jumps; clearing breakpoints restores native execution on the very next call.
 2. **Mid-Loop Dynamic Attach (PEP 768 `sys.remote_exec`, `set_local_events`, `3.15t` cross-thread attach)**:
    - Because `sys.monitoring.set_local_events` updates `code->_co_monitoring` without modifying `tstate->eval_breaker`, `safepoint_poll` checks both `eval_breaker != clean_eval_breaker` and local `_co_monitoring` bits (re-checking after `_Py_HandlePending`). When armed, it cuts out to `prim::resume_boxed` with `step_observer{.granularity = V16_STEP_LINE_CHANGE}`, which fires `on_step` *before* executing each `local_event` (`ev.py_lineno`) or `prim_node` (`loc.py_lineno`) whenever `py_lineno != V16_NO_LINE` **and** either `py_lineno != prev_lineno` **or** execution traverses a backward CFG/bytecode jump (`target_bb <= current_bb` / `bc_offset <= prev_bc_offset`), matching `Python/legacy_tracing.c:367-409` (`sys_trace_jump_func`) on single-line loops and ensuring `PyTrace_LINE` `frame.f_locals` edits take effect before that line's `local_op::load` runs while operands already evaluated before the callback keep their earlier `ssa_vals[]` values.
-   - **Frameless PEP 669 `LINE` tools (`ts->c_tracefunc == NULL`)**: Invokes `(orig_code, loc.py_lineno)` directly for `loc.py_lineno >= 0` (`0` `PyFrameObject` allocations, skipping `V16_NO_LINE == -1`).
-   - **Legacy `sys.settrace` (`ts->c_tracefunc != NULL`)**: Never calls `_PyMonitoring_FireLineEvent` without a live `_PyInterpreterFrame` (which triggers `assert(args[0] == _PyFrame_GetCode(frame->f_frame))` `SIGABRT` in `Python/legacy_tracing.c:357-363` under `Py_DEBUG`). Instead, at `_v16` module startup, `manifest.cpp` resolves and self-tests `(frame_f_lineno_offset, frame_localsplus_offset, frame_unbound_raw, frame_imm_tag)` on a scratch `PyFrame_New` object using only public C-API (`-UPy_BUILD_CORE`, zero `internal/pycore_frame.h` / `internal/pycore_stackref.h` / `_PyInterpreterFrame`; failing closed on unknown future ABIs). For non-closures (`co_nfreevars == 0 && co_ncellvars == 0`) under `tls_suppress_fn_watcher = 1 .. 0`, `deopt_bridge.cpp` lazily allocates the invocation's single shared `activation_frame` via `PyFrame_New(ts, orig_code, orig_globals, NULL)`, transfers named locals to `fast_slots[0 .. co_nlocals)` at `frame_localsplus_offset` as the sole live storage authority for `local_op::{load, store, del}` without `PyFrameLocalsProxy` retention ([fast-slot protocol owner](runtime-and-deopt.md#4-primresume_boxed-continuation-span_guard-raii-and-exc_range-d5)), and around each callback writes `loc.py_lineno` into `*frame_f_lineno_ptr(frame)` *before* invoking `ts->c_tracefunc(ts->c_traceobj, frame, what, arg)` and resets `*frame_f_lineno_ptr(frame) = 0` on return (`Python/legacy_tracing.c:230-245, 331-336`) **without** calling `PyFrame_LocalsToFast` itself: on `3.13+`, `PyFrameLocalsProxy` writes during or outside trace callbacks update `fast_slots[slot_idx]` directly; on `3.12`, Python's `sys.settrace` `trace_trampoline` (`Python/sysmodule.c:959-979`) performs its own `PyFrame_LocalsToFast` write-back while a raw C hook registered via `PyEval_SetTrace` retains stock control over whether `PyFrame_GetLocals` dict edits stay in the dict or write back to `fast_slots`. It emits `PyTrace_CALL` once on first synthetic frame creation to initialize `frame->f_trace` (`Python/sysmodule.c:1106`), emits `PyTrace_LINE` on every line change or same-line backward loop edge, and emits `PyTrace_RETURN` / `PyTrace_EXCEPTION` on exit (`+ PyTrace_C_CALL` / `PyTrace_C_RETURN` if `c_profilefunc` attached mid-loop). Compiled pre-`has_side_effect` closures delegate mid-loop `c_tracefunc` attach cleanly to `interp_vectorcall`.
+   - **Python callbacks** use the [D5 activation contract](runtime-and-deopt.md#one-activation-per-invocation). Even a PEP 669 `LINE` callback receiving only code and line can inspect its caller. Preserve CPython event order and callback errors. An attach must not fabricate an earlier call event. Test the callback transcript against the same CPython build, including writes, jumps, detach and re-entry.
+   - **IR-only observation** can stay frameless when no Python callback can run. Do not use this mode to emulate `sys.settrace`, `sys.setprofile` or `sys.monitoring`. Apply D5 admission before native effects if later attach could require an unsupported activation.
 
 ## 4. Full-Stack Frame Pointers, Prologue/Epilogue-Exact Unwinding, and `sym_arena` Bridge (D11, D12)
 
@@ -267,15 +276,17 @@ def set_allocator_mode(mode: Literal["normal", "quarantine_poison"]) -> None: ..
 def race_pause_scope(*, pause_us: int = 50, site_mask: int = -1) -> ContextManager[None]: ...
 ```
 
+`verify` and `force_cutpoint_sweep` follow the [same input and coverage rules](verification-and-benchmarks.md#13-continuation-acceptance). A comparison result alone cannot certify a native exit.
+
 CLI entry points expose `uv run v16 [--warmup=8] [--profile[=~/.cache/v16/profiles]] [-m mod | script.py]` and `uv run python -m v16.debug {profile, pprof, jitdump, trace-prim, snapshot, bisect} ...`.
 
 ## 6. Zero-Heap `cold_reject_buckets[16]` and Tail-Amplification Attribution (D13)
 
-Hot native code emits **`0` counter instructions**, and cold-rejected functions allocate **`0 B` of `fn_meta`** (incrementing per-interpreter `std::atomic<uint32_t> cold_reject_buckets[16]`):
+Hot native code emits **`0` counter instructions**. Cold rejections increment per-interpreter `cold_reject_buckets[16]` without allocating `fn_meta`. At each cold exit attribute work to the unit generation, cutpoint and cause. For one measurement window report both `Δcutpoint_hits` and `Δresume_steps`. Their ratio `tail_amplification = Δresume_steps / Δcutpoint_hits` is mean boxed steps per exit, undefined with zero hits. A single 64-step tail and 64 one-step tails have the same total cost in steps and different means.
 
 | Observed Signal | Underlying Mechanism Bottleneck | Architectural Action |
 |---|---|---|
-| `cutpoint_resume_steps[cp_id] > 48` (high `tail_amplification = resume_steps / cutpoint_hits`) | Guard exit ran significant work inside `prim::resume_boxed` (single long tail or repeated short loops) | Automatically sets `widened_cutpoint_mask` bit (`i64 -> exact_acc`) for next-call recompilation, or demotes after `recompile_epoch == 2` |
+| Large cumulative boxed work | A costly suffix or frequent exits. Use the cause and mean to distinguish them | Apply [D3's eligibility rule](runtime-and-deopt.md#22-sharded-fn_meta-immutable-dep_snapshot-4-slot-sig_table-and-tuple_ret_abi) before recompiling |
 | `rc_ops_survived / max(1, prim_nodes_final) > 0.15` | `borrow_kind` pin truncated across `safepoint_poll` or suspending call | Hoist loop-invariant attribute load to preheader as unboxed `val_rep` or guard uniquely-referenced private object (`ob_tid == self && ob_ref_local == 1 && ob_ref_shared == 0`) |
 | `virt_commits_emitted > 0 && virt_allocs_elided == 0` | `alloc_virt` escaped on a non-cold edge | Sink `commit_virt` along dominator cold cutpoint edges |
 | `strip_mode == V16_STRIP_MODE_HAZARD_SCALAR` | Non-integral byte stride (`stride % elem_size != 0`), unaligned base, shifted/mixed-width write overlap, `stride < 0` (`mv[::-1]`), non-unit write stride, or gather-index overflow routed at `stream_kernel` entry to byte-accurate `bb_scalar_hdr(0)` | Align buffer strides to integral `elem_size` multiples and separate aliased input/output spans to promote back to `FULL_SIMD` / `STRIDED_GATHER` |
