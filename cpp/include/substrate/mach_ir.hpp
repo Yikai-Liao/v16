@@ -45,6 +45,7 @@ struct CompileOptions {
     SimdMode simd_mode = SimdMode::None;
     bool allow_fma = false;
     bool allow_fp_reassoc = false;
+    bool allow_pmost_abi = host_supports_pmost();
 };
 
 enum class MachOp : uint8_t {
@@ -112,7 +113,8 @@ struct MachInst {
     uint8_t is_cold_call : 1 = 0;
     uint8_t aux : 3 = 0;            // ShiftKind or RetKind
     uint8_t is_cold_label : 1 = 0;  // Marks a cold Label for Hot/Cold 2-pass layout
-    uint8_t pad_ : 3 = 0;
+    uint8_t is_pmost_call : 1 = 0;  // Clang preserve_most C leaf (CallConstPtrI64, GPR args only)
+    uint8_t pad_ : 2 = 0;
     uint8_t num_call_args = 0;
     uint16_t dst = kInvalidVReg;
     uint16_t lhs = kInvalidVReg;

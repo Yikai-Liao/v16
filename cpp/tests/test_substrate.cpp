@@ -657,6 +657,275 @@ void test_compile_arena_contracts() {
     std::printf("  [OK] compile_arena / arena_vec / arena_hash_map / ExecutableCode passed!\n");
 }
 
+extern "C" V16_PRESERVE_MOST uint64_t pmost_vector_clobber_leaf(uint64_t x, uint64_t y) noexcept {
+    volatile double trash[16];
+    for (int i = 0; i < 16; ++i) {
+        trash[i] = static_cast<double>(x + static_cast<uint64_t>(i) * 131ULL) * 1.125 + 0.75;
+    }
+    double acc0 = trash[0] + trash[1], acc1 = trash[2] + trash[3];
+    double acc2 = trash[4] + trash[5], acc3 = trash[6] + trash[7];
+    double acc4 = trash[8] + trash[9], acc5 = trash[10] + trash[11];
+    double acc6 = trash[12] + trash[13], acc7 = trash[14] + trash[15];
+    volatile double sink = (acc0 * acc1) + (acc2 * acc3) + (acc4 * acc5) + (acc6 * acc7);
+    (void)sink;
+    return (x ^ 0x5A5AU) + y * 3ULL;
+}
+
+extern "C" uint64_t cabi_identity_leaf(uint64_t x) noexcept { return x + 11ULL; }
+
+void test_pmost_call_abi() {
+    for (TargetArch arch : {TargetArch::ARM64, TargetArch::X86_64}) {
+        {
+            dct8::lexical_scope scope;
+            compile_arena arena(scope);
+            MachProgram p(arena);
+            p.ret_kind = RetKind::F64;
+            const uint16_t ci = p.add_const_u64(0x1000u, "bad_pmost_f64");
+            const uint16_t r = p.new_vreg(true);
+            p.emit(MachInst{.op = MachOp::CallConstPtrF64,
+                            .is_pmost_call = 1,
+                            .dst = r,
+                            .const_idx = ci});
+            p.emit(MachInst{.op = MachOp::RetF64, .lhs = r});
+            const CompiledArtifact art = compile_mach_program(p, arch, nullptr);
+            V16_CHECK(!art.ok() && std::string_view(art.error).starts_with("VERIFY_PMOST_CALL_OP"));
+        }
+        {
+            dct8::lexical_scope scope;
+            compile_arena arena(scope);
+            MachProgram p(arena);
+            const uint16_t ci = p.add_const_u64(0x1000u, "bad_pmost_fpr_arg");
+            const uint16_t fa = p.imm_f64(2.5);
+            const uint16_t r = p.new_vreg(false);
+            p.emit(MachInst{.op = MachOp::CallConstPtrI64,
+                            .is_pmost_call = 1,
+                            .num_call_args = 1,
+                            .dst = r,
+                            .const_idx = ci,
+                            .call_arg_off = p.push_call_args({fa})});
+            p.emit(MachInst{.op = MachOp::RetI64, .lhs = r});
+            const CompiledArtifact art = compile_mach_program(p, arch, nullptr);
+            V16_CHECK(!art.ok() && std::string_view(art.error).starts_with("VERIFY_PMOST_FPR_ARG"));
+        }
+        {
+            dct8::lexical_scope scope;
+            compile_arena arena(scope);
+            MachProgram p(arena);
+            const uint16_t ci = p.add_const_u64(0x1000u, "bad_pmost_arity");
+            const uint16_t a0 = p.imm_i64(1);
+            const std::array<uint16_t, 9> args = {a0, a0, a0, a0, a0, a0, a0, a0, a0};
+            const uint16_t r = p.new_vreg(false);
+            p.emit(MachInst{.op = MachOp::CallConstPtrI64,
+                            .is_pmost_call = 1,
+                            .num_call_args = 9,
+                            .dst = r,
+                            .const_idx = ci,
+                            .call_arg_off = p.push_call_args(args)});
+            p.emit(MachInst{.op = MachOp::RetI64, .lhs = r});
+            const CompiledArtifact art = compile_mach_program(p, arch, nullptr);
+            V16_CHECK(!art.ok() &&
+                      std::string_view(art.error).starts_with("VERIFY_PMOST_ARITY_OOB"));
+        }
+    }
+
+    auto build_pmost_stress = [](compile_arena& arena) {
+        MachProgram p(arena);
+        p.num_params = 2;
+        const uint16_t p0 = p.new_vreg(false);
+        const uint16_t p1 = p.new_vreg(false);
+        const uint16_t fn_cabi =
+            p.add_const_u64(reinterpret_cast<uint64_t>(&cabi_identity_leaf), "cabi_id");
+        const uint16_t fn_pmost =
+            p.add_const_u64(reinterpret_cast<uint64_t>(&pmost_vector_clobber_leaf), "pmost_leaf");
+
+        std::array<uint16_t, 12> fv{};
+        for (size_t k = 0; k < fv.size(); ++k) {
+            const uint16_t base_f = p.imm_f64(static_cast<double>(k + 1) * 1.25);
+            const uint16_t pf = p.new_vreg(true);
+            p.emit(MachInst{.op = MachOp::CvtI64ToF64, .dst = pf, .lhs = p0});
+            fv[k] = p.bin_f64(MachOp::AddF64, base_f, pf);
+        }
+
+        const uint16_t cabi_res = p.new_vreg(false);
+        p.emit(MachInst{.op = MachOp::CallConstPtrI64,
+                        .num_call_args = 1,
+                        .dst = cabi_res,
+                        .const_idx = fn_cabi,
+                        .call_arg_off = p.push_call_args({p0})});
+
+        std::array<uint16_t, 6> gv{};
+        for (size_t k = 0; k < gv.size(); ++k) {
+            gv[k] = p.add_imm(cabi_res, static_cast<int32_t>((k + 1) * 17));
+        }
+
+        const uint16_t pmost_res = p.new_vreg(false);
+        p.emit(MachInst{.op = MachOp::CallConstPtrI64,
+                        .is_pmost_call = 1,
+                        .num_call_args = 2,
+                        .dst = pmost_res,
+                        .const_idx = fn_pmost,
+                        .call_arg_off = p.push_call_args({gv[0], p1})});
+
+        uint16_t g_acc = pmost_res;
+        for (uint16_t g : gv) g_acc = p.bin_i64(MachOp::AddI64, g_acc, g);
+
+        uint16_t f_acc = p.bin_f64(MachOp::AddF64, fv[0], fv[0]);
+        for (size_t k = 1; k < fv.size(); ++k) f_acc = p.bin_f64(MachOp::AddF64, f_acc, fv[k]);
+        const uint16_t f_bits = p.new_vreg(false);
+        p.emit(MachInst{.op = MachOp::BitcastF64ToI64, .dst = f_bits, .lhs = f_acc});
+        const uint16_t out_v = p.bin_i64(MachOp::XorI64, g_acc, f_bits);
+        p.emit(MachInst{.op = MachOp::RetI64, .lhs = out_v});
+        return p;
+    };
+
+    for (TargetArch arch : {TargetArch::ARM64, TargetArch::X86_64}) {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        MachProgram p = build_pmost_stress(arena);
+        uint32_t pmost_idx = 0;
+        for (uint32_t i = 0; i < p.insts.size(); ++i) {
+            if (p.insts[i].is_pmost_call != 0u) pmost_idx = i;
+        }
+        V16_CHECK(pmost_idx > 0u);
+
+        const RuntimeArchSpec spec = get_arch_spec(arch);
+        CompileOptions opts_on{.simd_mode = default_simd_mode(arch), .allow_pmost_abi = true};
+        detail::AllocPlan plan_on(arena);
+        detail::allocate_registers(p, spec, opts_on, plan_on);
+
+        const auto sv_on = plan_on.call_saves[pmost_idx];
+        if (arch == TargetArch::ARM64) {
+            V16_CHECK((sv_on.fpr64 & 0x0000FF00u) != 0u);
+            V16_CHECK(std::popcount(plan_on.used_callee_gpr) == 2);
+        } else {
+            V16_CHECK(sv_on.fpr64 != 0u);
+        }
+        V16_CHECK(sv_on.gpr == 0u);
+
+        CompileOptions opts_off{.simd_mode = default_simd_mode(arch), .allow_pmost_abi = false};
+        detail::AllocPlan plan_off(arena);
+        detail::allocate_registers(p, spec, opts_off, plan_off);
+        V16_CHECK(std::popcount(plan_off.used_callee_gpr) > std::popcount(plan_on.used_callee_gpr) ||
+                  plan_off.call_saves[pmost_idx].gpr != 0u);
+
+        p.insts[pmost_idx].is_cold_call = 1;
+        detail::AllocPlan cold_on(arena), cold_off(arena);
+        detail::allocate_registers(p, spec, opts_on, cold_on);
+        detail::allocate_registers(p, spec, opts_off, cold_off);
+        V16_CHECK(cold_off.call_saves[pmost_idx].gpr > cold_on.call_saves[pmost_idx].gpr);
+
+        if (arch == TargetArch::X86_64) {
+            dct8::lexical_scope s2;
+            compile_arena a2(s2);
+            MachProgram px(a2);
+            px.num_params = 2;
+            const uint16_t x0 = px.new_vreg(false);
+            const uint16_t x1 = px.new_vreg(false);
+            const uint16_t fn_pm =
+                px.add_const_u64(reinterpret_cast<uint64_t>(&pmost_vector_clobber_leaf), "pm");
+            std::array<uint16_t, 11> many{};
+            for (size_t k = 0; k < many.size(); ++k) {
+                many[k] = px.add_imm(x0, static_cast<int32_t>(k * 13 + 3));
+            }
+            const uint16_t cr = px.new_vreg(false);
+            const uint32_t c_idx = static_cast<uint32_t>(px.insts.size());
+            px.emit(MachInst{.op = MachOp::CallConstPtrI64,
+                             .is_pmost_call = 1,
+                             .num_call_args = 2,
+                             .dst = cr,
+                             .const_idx = fn_pm,
+                             .call_arg_off = px.push_call_args({x0, x1})});
+            uint16_t acc = cr;
+            for (uint16_t mv : many) acc = px.bin_i64(MachOp::AddI64, acc, mv);
+            px.emit(MachInst{.op = MachOp::RetI64, .lhs = acc});
+
+            detail::AllocPlan px_plan(a2);
+            detail::allocate_registers(px, spec, opts_on, px_plan);
+            const uint32_t x64_clob = (1u << 0) | (1u << 7) | (1u << 6);
+            V16_CHECK((px_plan.call_saves[c_idx].gpr & x64_clob) != 0u);
+        }
+    }
+
+    for (bool allow_pm : {host_supports_pmost(), false}) {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        MachProgram p = build_pmost_stress(arena);
+        CompileOptions opts{.simd_mode = default_simd_mode(host_arch()),
+                            .allow_pmost_abi = allow_pm};
+        ExecutableCode ec = mat1(compile_mach_program(p, host_arch(), opts, nullptr), "pmost_exec");
+        V16_CHECK(ec.valid());
+        auto fn = ec.entry_as<uint64_t (*)(uint64_t, uint64_t)>();
+
+        const uint64_t in0 = 29ULL, in1 = 7ULL;
+        const uint64_t c_res = cabi_identity_leaf(in0);
+        const uint64_t gv0 = c_res + 17ULL;
+        uint64_t g_acc = pmost_vector_clobber_leaf(gv0, in1);
+        for (size_t k = 0; k < 6; ++k) g_acc += c_res + static_cast<uint64_t>((k + 1) * 17);
+        double f_acc = 2.0 * (1.25 + static_cast<double>(in0));
+        for (size_t k = 1; k < 12; ++k) {
+            f_acc += (static_cast<double>(k + 1) * 1.25 + static_cast<double>(in0));
+        }
+        const uint64_t expected = g_acc ^ std::bit_cast<uint64_t>(f_acc);
+        V16_CHECK(fn(in0, in1) == expected);
+    }
+    std::printf("  [OK] preserve_most call ABI passed!\n");
+}
+
+
+void test_classify_stream_views() {
+    V16_CHECK(classify_stream_views({}) == V16_STRIP_MODE_NONE);
+    alignas(64) uint8_t ba[512]{}, bb[512]{}, bc[512]{};
+    auto rw = [](uint8_t* x, ptrdiff_t st, size_t n, uint8_t es) noexcept {
+        return stream_view{nullptr, x, st, n, 0, es, 0, 0, 0};
+    };
+    auto ro = [](const uint8_t* x, ptrdiff_t st, size_t n, uint8_t es) noexcept {
+        return stream_view{x, nullptr, st, n, 0, es, V16_STREAM_READONLY, 0, 0};
+    };
+    stream_view five[5] = {ro(ba,8,8,8), ro(ba,8,8,8), ro(ba,8,8,8), ro(ba,8,8,8), ro(ba,8,8,8)};
+    V16_CHECK(classify_stream_views(five) == V16_STRIP_MODE_HAZARD_SCALAR);
+    stream_view fv[3] = {rw(ba,8,32,8), ro(bb,8,32,8), ro(bc,0,32,8)};
+    V16_CHECK(classify_stream_views(fv) == V16_STRIP_MODE_FULL_SIMD);
+    V16_CHECK((fv[0].stream_flags & V16_STREAM_CONTIGUOUS) != 0u);
+    V16_CHECK((fv[1].stream_flags & V16_STREAM_CONTIGUOUS) != 0u);
+    V16_CHECK((fv[2].stream_flags & V16_STREAM_READONLY) != 0u);
+    stream_view iv[2] = {rw(ba,8,32,8), ro(ba,8,32,8)};
+    V16_CHECK(classify_stream_views(iv) == V16_STRIP_MODE_INPLACE_SIMD);
+    V16_CHECK((iv[0].stream_flags & V16_STREAM_EXACT_INPLACE_ALIAS) != 0u);
+    V16_CHECK((iv[1].stream_flags & V16_STREAM_EXACT_INPLACE_ALIAS) != 0u);
+    stream_view sf[2] = {rw(ba + 8, 8, 16, 8), ro(ba, 8, 16, 8)};
+    V16_CHECK(classify_stream_views(sf) == V16_STRIP_MODE_HAZARD_SCALAR);
+    V16_CHECK((sf[0].stream_flags & V16_STREAM_SHIFTED_HAZARD_OVERLAP) != 0u);
+    stream_view sb[2] = {rw(ba, 8, 16, 8), ro(ba + 8, 8, 16, 8)};
+    V16_CHECK(classify_stream_views(sb) == V16_STRIP_MODE_HAZARD_SCALAR);
+    stream_view ww[2] = {rw(ba, 8, 16, 8), rw(ba, 8, 16, 8)};
+    V16_CHECK(classify_stream_views(ww) == V16_STRIP_MODE_HAZARD_SCALAR);
+    stream_view cw[2] = {rw(ba, 8, 16, 8), ro(ba, 4, 16, 4)};
+    V16_CHECK(classify_stream_views(cw) == V16_STRIP_MODE_HAZARD_SCALAR);
+    stream_view sp[2] = {rw(ba, 8, 16, 8), ro(ba + 24, 0, 16, 8)};
+    V16_CHECK(classify_stream_views(sp) == V16_STRIP_MODE_HAZARD_SCALAR);
+    stream_view sg64[2] = {rw(ba, 8, 16, 8), ro(bb, 16, 16, 8)};
+    V16_CHECK(classify_stream_views(sg64) == V16_STRIP_MODE_STRIDED_GATHER);
+    V16_CHECK((sg64[1].stream_flags & V16_STREAM_STRIDED_GATHER_SAFE) != 0u);
+    stream_view sg32[2] = {rw(ba, 4, 16, 4), ro(bb, 12, 16, 4)};
+    V16_CHECK(classify_stream_views(sg32) == V16_STRIP_MODE_STRIDED_GATHER);
+    stream_view ni[2] = {rw(ba, 8, 8, 8), ro(bb, 9, 8, 8)};
+    V16_CHECK(classify_stream_views(ni) == V16_STRIP_MODE_HAZARD_SCALAR);
+    stream_view ng[2] = {rw(ba, 8, 8, 8), ro(bb + 128, -8, 8, 8)};
+    V16_CHECK(classify_stream_views(ng) == V16_STRIP_MODE_HAZARD_SCALAR);
+    stream_view sw[2] = {rw(ba, 16, 8, 8), ro(bb, 8, 8, 8)};
+    V16_CHECK(classify_stream_views(sw) == V16_STRIP_MODE_HAZARD_SCALAR);
+    stream_view ma[2] = {rw(ba, 8, 8, 8), ro(bb + 1, 8, 8, 8)};
+    V16_CHECK(classify_stream_views(ma) == V16_STRIP_MODE_HAZARD_SCALAR);
+    stream_view ss[2] = {rw(ba, 8, 8, 8), ro(ba, 16, 8, 8)};
+    V16_CHECK(classify_stream_views(ss) == V16_STRIP_MODE_HAZARD_SCALAR);
+    stream_view s2[2] = {rw(ba, 2, 8, 2), ro(bb, 4, 8, 2)};
+    V16_CHECK(classify_stream_views(s2) == V16_STRIP_MODE_HAZARD_SCALAR);
+    const size_t big_n = (static_cast<size_t>(1) << 30) + 4u;
+    stream_view ov[1] = {ro(bb, 16, big_n, 4)};
+    V16_CHECK(classify_stream_views(ov) == V16_STRIP_MODE_HAZARD_SCALAR);
+    std::printf("  [OK] classify_stream_views routing passed!\n");
+}
+
 void test_deterministic_oom_sweep() {
     size_t oom_hits = 0;
     size_t ok_hits = 0;
@@ -3280,6 +3549,8 @@ int main() {
     test_tile_kernels();
     test_multithread_wx();
     test_code_pool_sym_arena_and_unwind();
+    test_pmost_call_abi();
+    test_classify_stream_views();
 
     // Verify direct DCT8 lexical_arena scratch integration + Highway f64 dot
     {

@@ -306,16 +306,31 @@ bool verify_mach_program(const MachProgram& prog, TargetArch arch, CompileOption
             !chk_v(read_aux_vreg(ins), desc.aux_bank, i)) {
             return false;
         }
+        if (ins.is_pmost_call != 0u && ins.op != MachOp::CallConstPtrI64) {
+            err = fmt_verify_err(arena, "VERIFY_PMOST_CALL_OP", "VERIFY_PMOST_CALL_OP_AT_%u", i);
+            return false;
+        }
         if (is_call_with_args(ins.op)) {
             const size_t end_off = static_cast<size_t>(ins.call_arg_off) + ins.num_call_args;
             if (ins.num_call_args > kMaxCallArgs || end_off > prog.call_arg_pool.size()) {
                 err = "VERIFY_CALL_ARITY_OOB";
                 return false;
             }
+            if (ins.is_pmost_call != 0u &&
+                ins.num_call_args > get_arch_spec(arch).num_arg_gprs) {
+                err = fmt_verify_err(arena, "VERIFY_PMOST_ARITY_OOB",
+                                     "VERIFY_PMOST_ARITY_OOB_AT_%u", i);
+                return false;
+            }
             for (uint16_t av : prog.call_args_of(ins)) {
                 if (av == kInvalidVReg || av >= prog.num_vregs) {
                     err = fmt_verify_err(arena, "VERIFY_CALL_ARG_OOB",
                                          "VERIFY_CALL_ARG_OOB_AT_%u", i);
+                    return false;
+                }
+                if (ins.is_pmost_call != 0u && prog.vreg_bank(av) != VRegBank::Gpr64) {
+                    err = fmt_verify_err(arena, "VERIFY_PMOST_FPR_ARG",
+                                         "VERIFY_PMOST_FPR_ARG_AT_%u", i);
                     return false;
                 }
             }
@@ -335,7 +350,7 @@ bool verify_mach_program(const MachProgram& prog, TargetArch arch, CompileOption
     return true;
 }
 
-void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec,
+void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, CompileOptions opts,
                         AllocPlan& plan) noexcept {
     compile_arena& arena = prog.arena();
     const uint16_t nv = prog.num_vregs;
@@ -549,7 +564,8 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec,
     // 4. Single backward pass per BB: exact intervals (EarlyUse=2*i, LateDef=2*i+1),
     //    MIR spill weights, TPDE remat candidates, call-live bitsets, and coalesce hints.
     arena_vec<uint32_t> ev_start(arena), ev_end(arena), spill_weight(arena);
-    arena_vec<uint32_t> hot_xcalls(arena), forbidden_gpr(arena);
+    arena_vec<uint32_t> hot_xcalls(arena), hot_pmost_xcalls(arena), pmost_clobber_gpr(arena);
+    arena_vec<uint32_t> forbidden_gpr(arena);
     arena_vec<uint32_t> def_count(arena), single_def_idx(arena);
     arena_vec<int8_t> pref_reg(arena);
     arena_vec<uint16_t> coalesce_src(arena), coalesce_peer(arena), order(arena);
@@ -563,6 +579,7 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec,
     }
     if (!ev_start.resize(nv, max_ev) || !ev_end.resize_zeroed(nv) ||
         !spill_weight.resize_zeroed(nv) || !hot_xcalls.resize_zeroed(nv) ||
+        !hot_pmost_xcalls.resize_zeroed(nv) || !pmost_clobber_gpr.resize_zeroed(nv) ||
         !forbidden_gpr.resize(nv, prog.needs_tls ? (1u << spec.tls_gpr) : 0u) ||
         !def_count.resize_zeroed(nv) || !single_def_idx.resize(nv, K_NO_REMAT) ||
         !pref_reg.resize(nv, int8_t(-1)) || !coalesce_src.resize(nv, kInvalidVReg) ||
@@ -616,12 +633,31 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec,
             // Live across returning call site = cur_live \ {dst}.
             if (is_returning_call(ins.op)) {
                 const bool is_cold = (ins.is_cold_call != 0) || bb.is_cold;
+                const bool eff_pmost = opts.allow_pmost_abi && (ins.is_pmost_call != 0u);
                 uint64_t* cl_row = &call_live[static_cast<size_t>(inst_to_call_slot[i]) * words];
                 std::memcpy(cl_row, cur_live.data(), words * sizeof(uint64_t));
                 clr_bit(cl_row, ins.dst);
                 if (!is_cold) {
-                    for_each_live_vreg(cl_row, words, nv, kInvalidVReg,
-                                       [&](uint16_t v) { ++hot_xcalls[v]; });
+                    if (!eff_pmost) {
+                        for_each_live_vreg(cl_row, words, nv, kInvalidVReg,
+                                           [&](uint16_t v) { ++hot_xcalls[v]; });
+                    } else {
+                        uint32_t arg_mask = 0u;
+                        uint8_t gi = 0u;
+                        for (uint16_t av : prog.call_args_of(ins)) {
+                            if (prog.vreg_bank(av) != VRegBank::Fpr64 && gi < spec.num_arg_gprs) {
+                                arg_mask |= (1u << spec.arg_gprs[gi + 0u]);
+                                gi = static_cast<uint8_t>(gi + 1u);
+                            }
+                        }
+                        const uint32_t clob_gpr = ~(spec.pmost_saved_gpr_mask & ~arg_mask);
+                        for_each_live_vreg(cl_row, words, nv, kInvalidVReg, [&](uint16_t v) {
+                            if (prog.vreg_bank(v) == VRegBank::Gpr64) {
+                                ++hot_pmost_xcalls[v];
+                                pmost_clobber_gpr[v] |= clob_gpr;
+                            }
+                        });
+                    }
                 }
             }
 
@@ -755,7 +791,8 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec,
     std::sort(order.begin(), order.end(), [&](uint16_t a, uint16_t b) {
         const uint32_t pa = eff_prio(a), pb = eff_prio(b);
         if (pa != pb) return pa > pb;
-        const bool xa = hot_xcalls[a] > 0, xb = hot_xcalls[b] > 0;
+        const bool xa = (hot_xcalls[a] + hot_pmost_xcalls[a]) > 0u;
+        const bool xb = (hot_xcalls[b] + hot_pmost_xcalls[b]) > 0u;
         if (xa != xb) return xa > xb;
         if (ev_start[a] != ev_start[b]) return ev_start[a] < ev_start[b];
         return a < b;
@@ -811,6 +848,9 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec,
             if (!in_pool(vi.bank)) continue;
 
             const uint32_t hc = hot_xcalls[v];
+            const uint32_t hp = fp_pool ? 0u : hot_pmost_xcalls[v];
+            const uint32_t pmost_clob = fp_pool ? ~0u : pmost_clobber_gpr[v];
+            const uint32_t pmost_safe_caller = ~cmask & ~pmost_clob;
             const uint32_t forb = (vi.bank == VRegBank::Gpr64) ? forbidden_gpr[v] : 0u;
             const uint32_t s = ev_start[v];
             const uint32_t e = ev_end[v];
@@ -830,12 +870,19 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec,
 
             if (hint >= 0) {
                 const bool hint_callee = ((cmask >> hint) & 1u) != 0u;
-                const bool ok_for_calls = (hc == 0u) ? !hint_callee : (hint_callee || cmask == 0u);
+                const bool ok_for_calls =
+                    (hc > 0u)  ? (hint_callee || cmask == 0u) :
+                    (hp > 0u)  ? (!hint_callee && (((pmost_safe_caller >> hint) & 1u) != 0u)) :
+                                 !hint_callee;
                 if (ok_for_calls && can_use(uint8_t(hint), s, e, forb)) ch = hint;
             }
 
-            // 2. Hot-call scalar -> callee-saved; 3. caller-saved; 4. fallback callee-saved.
+            // 2. Hot C-ABI call: callee-saved; hot pmost-only GPR: pmost-preserved caller GPR.
             if (ch < 0 && hc > 0u) ch = pick_reg(cmask, s, e, forb);
+            if (ch < 0 && hc == 0u && hp > 0u) {
+                ch = pick_reg(pmost_safe_caller, s, e, forb);
+                if (ch < 0) ch = pick_reg(cmask & ~pmost_clob, s, e, forb);
+            }
             if (ch < 0 && (hc == 0u || spill_weight[v] > hc * 2u))
                 ch = pick_reg(~cmask, s, e, forb);
             if (ch < 0) ch = pick_reg(cmask, s, e, forb);
@@ -880,19 +927,33 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec,
         vi.spill_offset = static_cast<int32_t>((plan.num_spill_slots++) * 8u);
     }
 
-    // Compute exact per-call `CallSaveMasks{gpr, fpr64}`.
+    // Compute exact per-call `CallSaveMasks{gpr, fpr64}` (including Clang preserve_most FPR
+    // clobbers across all d0..d31 / xmm0..xmm15 and outgoing argument GPR writes).
     for (uint32_t ci = 0; ci < all_calls.size(); ++ci) {
         const uint32_t cp = all_calls[ci];
+        const auto& call_ins = prog.insts[cp];
+        const bool eff_pmost = opts.allow_pmost_abi && (call_ins.is_pmost_call != 0u);
+        uint32_t saved_gpr = spec.callee_saved_gpr_mask;
+        uint32_t saved_fpr = spec.callee_saved_fpr_mask;
+        if (eff_pmost) {
+            uint32_t arg_mask = 0u;
+            uint8_t gi = 0u;
+            for (uint16_t av : prog.call_args_of(call_ins)) {
+                if (prog.vreg_bank(av) != VRegBank::Fpr64 && gi < spec.num_arg_gprs) {
+                    arg_mask |= (1u << spec.arg_gprs[gi++]);
+                }
+            }
+            saved_gpr = spec.pmost_saved_gpr_mask & ~arg_mask;
+            saved_fpr = 0u;
+        }
         const uint64_t* cl_row = &call_live[size_t(ci) * words];
         uint32_t gm = 0, fm = 0;
         for (const auto& vi : plan.vregs) {
             if (vi.spilled || vi.phys_reg == 0xFF) continue;
             if (((cl_row[vi.vreg >> 6] >> (vi.vreg & 63)) & 1ULL) == 0ULL) continue;
-            if (vi.bank == VRegBank::Gpr64 &&
-                !((spec.callee_saved_gpr_mask >> vi.phys_reg) & 1u)) {
+            if (vi.bank == VRegBank::Gpr64 && !((saved_gpr >> vi.phys_reg) & 1u)) {
                 gm |= (1u << vi.phys_reg);
-            } else if (vi.bank == VRegBank::Fpr64 &&
-                       !((spec.callee_saved_fpr_mask >> vi.phys_reg) & 1u)) {
+            } else if (vi.bank == VRegBank::Fpr64 && !((saved_fpr >> vi.phys_reg) & 1u)) {
                 fm |= (1u << vi.phys_reg);
             }
         }
@@ -918,7 +979,7 @@ CompiledArtifact compile_mach_program(
 
     const RuntimeArchSpec spec = get_arch_spec(arch);
     detail::AllocPlan plan(arena);
-    detail::allocate_registers(prog, spec, plan);
+    detail::allocate_registers(prog, spec, opts, plan);
     if (arena.oom()) {
         out.error = "COMPILE_ARENA_OOM";
         return out;
