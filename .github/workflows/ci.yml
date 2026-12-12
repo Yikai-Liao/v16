@@ -4,20 +4,24 @@ name: CI
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
   push:
     branches: [main]
 
 permissions:
-  contents: write
-  checks: write
-  pull-requests: write
+  contents: read
 
 jobs:
   governance:
+    permissions:
+      contents: read
     uses: Yikai-Liao/foundry/.github/workflows/governance.yml@main
 
   scope:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       run_tests: ${{ steps.classify.outputs.run_tests }}
       run_engine: ${{ steps.classify.outputs.run_engine }}
@@ -26,17 +30,21 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Classify changed paths & enforce D18 mixed-PR governance veto
         id: classify
         env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          FALLBACK_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
           set -euo pipefail
           has_dual="false"
-          if [ -f bench/py315/catalog.toml ] && [ -f bench/py315t/catalog.toml ]; then
+          if git cat-file -e "${HEAD_SHA}:bench/py315/catalog.toml" 2>/dev/null &&              git cat-file -e "${HEAD_SHA}:bench/py315t/catalog.toml" 2>/dev/null &&              git cat-file -e "${HEAD_SHA}:bench/plans/continuous.toml" 2>/dev/null &&              git cat-file -e "${HEAD_SHA}:bench/plans/continuous_315t.toml" 2>/dev/null; then
             has_dual="true"
           fi
           echo "has_dual_abi=$has_dual" >> "$GITHUB_OUTPUT"
@@ -47,43 +55,83 @@ jobs:
             exit 0
           fi
 
+          LIVE_LABELS_JSON=""
+          if LIVE_LABELS_JSON="$(gh api "repos/${REPO}/issues/${PR_NUMBER}/labels" 2>/dev/null)"; then
+            export LIVE_LABELS_JSON
+          fi
+
           python3 - << 'PY' >> "$GITHUB_OUTPUT"
-          import json, os, re, subprocess, sys
+          import json, os, subprocess, sys
 
           base = os.environ["BASE_SHA"]
           head = os.environ["HEAD_SHA"]
-          labels = set(json.loads(os.environ.get("PR_LABELS_JSON") or "[]"))
-          diff = subprocess.check_output(["git", "diff", "--name-only", f"{base}...{head}"], text=True)
-          paths = [p.strip() for p in diff.splitlines() if p.strip()]
+          live_raw = os.environ.get("LIVE_LABELS_JSON", "").strip()
+          if live_raw:
+              parsed = json.loads(live_raw)
+              labels = {item["name"] for item in parsed if isinstance(item, dict) and "name" in item}
+          else:
+              labels = set(json.loads(os.environ.get("FALLBACK_LABELS_JSON") or "[]"))
 
-          touches_cpp_or_py = any(p.startswith(("cpp/", "python/")) for p in paths)
-          touches_trusted = any(
-              p.startswith(("bench/", ".github/workflows/", "conformance/")) or p == "policy.toml"
-              for p in paths
+          raw = subprocess.check_output(
+              ["git", "diff", "--name-status", "-z", "-M", f"{base}...{head}"]
           )
-          if touches_cpp_or_py and touches_trusted and "trusted-bench-governance" not in labels:
-              sys.stderr.write(
-                  "ERROR [D18]: Mixed engine (cpp/** or python/**) and trusted governance/benchmark "
-                  "paths require the 'trusted-bench-governance' label or separate PRs.\n"
-              )
-              sys.exit(1)
+          tokens = raw.split(b"\x00")
+          if tokens and tokens[-1] == b"":
+              tokens.pop()
 
-          only_docs = bool(paths) and all(
-              p.startswith("docs/") or p in ("README.md", "ROADMAP.md") for p in paths
-          )
-          run_tests = not only_docs
-          run_engine = any(
+          paths = []
+          idx = 0
+          n = len(tokens)
+          while idx < n:
+              status = tokens[idx].decode("utf-8", "surrogateescape")
+              idx += 1
+              if status.startswith(("R", "C")):
+                  if idx + 1 >= n:
+                      raise RuntimeError(f"Truncated rename/copy diff record for {status}")
+                  paths.append(tokens[idx].decode("utf-8", "surrogateescape"))
+                  paths.append(tokens[idx + 1].decode("utf-8", "surrogateescape"))
+                  idx += 2
+              elif status:
+                  if idx >= n:
+                      raise RuntimeError(f"Truncated diff record for {status}")
+                  paths.append(tokens[idx].decode("utf-8", "surrogateescape"))
+                  idx += 1
+
+          touches_engine = any(
               p.startswith(("cpp/", "python/"))
               or p in ("CMakeLists.txt", "pyproject.toml", "uv.lock")
               for p in paths
           )
+          touches_trusted = any(
+              p.startswith(("bench/", ".github/", "conformance/"))
+              or p in ("policy.toml", "package.json")
+              for p in paths
+          )
+          if touches_engine and touches_trusted and "trusted-bench-governance" not in labels:
+              sys.stderr.write(
+                  "ERROR [D18]: Mixed engine (cpp/, python/, build manifests) and trusted "
+                  "governance/benchmark paths require the 'trusted-bench-governance' label or separate PRs.\n"
+              )
+              sys.exit(1)
+
+          def is_doc_only(path: str) -> bool:
+              if path.startswith("docs/"):
+                  return True
+              if "/" not in path and path.endswith(".md") and path not in ("AGENTS.md", "CLAUDE.md", ".agentic-review.md"):
+                  return True
+              return False
+
+          only_docs = bool(paths) and all(is_doc_only(p) for p in paths)
+          run_tests = not only_docs
           print(f"run_tests={'true' if run_tests else 'false'}")
-          print(f"run_engine={'true' if run_engine else 'false'}")
+          print(f"run_engine={'true' if touches_engine else 'false'}")
           PY
 
   test:
     needs: [scope]
     if: needs.scope.outputs.run_tests == 'true'
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -96,6 +144,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
@@ -148,24 +198,64 @@ jobs:
           ./build/test_substrate
           uv run --no-sync python tests/test_v16.py
           uv run --no-sync python tests/test_wheel_compat.py
-          if [ -f tests/test_external_span_oracle.py ]; then
-            uv run --no-sync python tests/test_external_span_oracle.py
-          fi
-          if [ -f tests/test_315t_reclaim_stress.py ]; then
-            uv run --no-sync python tests/test_315t_reclaim_stress.py
-          fi
-          if [ -f tests/test_formal_soundness.py ]; then
-            uv run --no-sync python tests/test_formal_soundness.py
-          fi
-          if [ -f tests/test_swar_oracle.py ]; then
-            uv run --no-sync python tests/test_swar_oracle.py
-          fi
+          uv run --no-sync python tests/test_external_span_oracle.py
+          uv run --no-sync python tests/test_315t_reclaim_stress.py
+          uv run --no-sync python tests/test_formal_soundness.py
+          uv run --no-sync python tests/test_swar_oracle.py
           uv run --no-sync python bench/python/worker.py
+          uv run --no-sync python - << 'PY'
+          import json, subprocess, sys
+
+          proc = subprocess.Popen(
+              [sys.executable, "bench/python/worker.py", "--worker"],
+              stdin=subprocess.PIPE,
+              stdout=subprocess.PIPE,
+              text=True,
+          )
+          assert proc.stdin is not None and proc.stdout is not None
+
+          def rpc(payload: dict) -> dict:
+              proc.stdin.write(json.dumps(payload) + "\n")
+              proc.stdin.flush()
+              line = proc.stdout.readline()
+              if not line:
+                  raise RuntimeError(f"Worker exited prematurely on {payload}")
+              resp = json.loads(line)
+              if "error" in resp:
+                  raise RuntimeError(f"Worker error on {payload}: {resp['error']}")
+              return resp
+
+          try:
+              cases = rpc({"action": "list"})["cases"]
+              assert cases, "Worker listed zero benchmark cases"
+              seed_sensitive = 0
+              checked = 0
+              for case in cases:
+                  cid = case["id"]
+                  if not cid.endswith("@serial"):
+                      continue
+                  col = case["columns"][0]
+                  rpc({"action": "prepare", "case_id": cid, "column": col, "seed": 1})
+                  r1 = rpc({"action": "batch", "case_id": cid, "batch": 1})
+                  rpc({"action": "prepare", "case_id": cid, "column": col, "seed": 99991})
+                  r2 = rpc({"action": "batch", "case_id": cid, "batch": 1})
+                  assert r1.get("verified") is True and r2.get("verified") is True, cid
+                  if r1["digest"] != r2["digest"]:
+                      seed_sensitive += 1
+                  checked += 1
+              assert checked > 0 and seed_sensitive > 0, (checked, seed_sensitive)
+              print(f"Canary seed=99991 verified across {checked} serial cases ({seed_sensitive} seed-sensitive)")
+          finally:
+              proc.stdin.close()
+              proc.wait(timeout=10)
+          PY
 
   ci-ok:
     if: always()
     needs: [governance, scope, test]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Verify required CI lanes succeeded
         env:
@@ -186,6 +276,10 @@ jobs:
   pr-benchmarks-legacy:
     if: github.event_name == 'pull_request' && needs.scope.outputs.run_engine == 'true' && needs.scope.outputs.has_dual_abi != 'true'
     needs: [governance, scope]
+    permissions:
+      contents: write
+      checks: write
+      pull-requests: write
     uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@main
     with:
       runner: ubuntu-24.04-arm
@@ -194,17 +288,26 @@ jobs:
   pr-benchmarks-py315:
     if: github.event_name == 'pull_request' && needs.scope.outputs.run_engine == 'true' && needs.scope.outputs.has_dual_abi == 'true'
     needs: [governance, scope]
+    permissions:
+      contents: write
+      checks: write
+      pull-requests: write
     uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@main
     with:
       runner: ubuntu-24.04-arm
       language: py315
       apt-packages: libhwy-dev
 
-  pr-benchmarks-py315t:
+  pr-benchmarks-py315t-measure:
     if: github.event_name == 'pull_request' && needs.scope.outputs.run_engine == 'true' && needs.scope.outputs.has_dual_abi == 'true'
     needs: [governance, scope]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 25
+    permissions:
+      contents: read
+    outputs:
+      kind: ${{ steps.prep.outputs.kind }}
+      project: ${{ steps.prep.outputs.project }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -214,7 +317,15 @@ jobs:
       - name: Install native packages
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang pkg-config ccache libhwy-dev
+          sudo apt-get install -y -qq clang pkg-config ccache libhwy-dev util-linux
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+        with:
+          variant: ccache
+          max-size: 1G
+          key: bench-ccache-ubuntu-24.04-arm-py315t-${{ github.repository }}
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
@@ -224,51 +335,124 @@ jobs:
         with:
           foundry-ref: main
           with-bun: "false"
-      - name: Prepare and run single-shard free-threaded paired gate
+      - name: Prepare and measure single-shard free-threaded paired gate (read-only)
+        id: prep
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          GITHUB_TOKEN: ${{ github.token }}
           CC: clang
           CXX: clang++
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+          CCACHE_NOHASHDIR: "true"
+          CCACHE_SLOPPINESS: "pch_defines,time_macros,locale"
+          TMPDIR: ${{ runner.temp }}
         run: |
           set -euo pipefail
+          runner_work="$(dirname "$RUNNER_TEMP")"
+          case "$GITHUB_WORKSPACE" in
+            "$runner_work"/*) export CCACHE_BASEDIR="$runner_work" ;;
+            *) export CCACHE_BASEDIR="$GITHUB_WORKSPACE" ;;
+          esac
           baseline=$(git merge-base "$BASE_SHA" HEAD)
           out=$(foundry continuous prepare "$baseline" --lang py315t --plan continuous_315t --out bench/results/prepared-315t)
           kind=$(node -e 'console.log(JSON.parse(process.argv[1]).result.kind)' "$out")
           project=$(node -e 'console.log(JSON.parse(process.argv[1]).result.project)' "$out")
-          if [ "$kind" = "no-baseline" ]; then
-            foundry continuous publish-pr --no-baseline --project "$project" --out "${RUNNER_TEMP}/report-315t" --pr "$PR_NUMBER" --sha "$HEAD_SHA" --publish
-          else
+          echo "kind=$kind" >> "$GITHUB_OUTPUT"
+          echo "project=$project" >> "$GITHUB_OUTPUT"
+          if [ "$kind" = "ready" ]; then
             chmod +x bench/results/prepared-315t/bin/baseline/worker bench/results/prepared-315t/bin/current/worker
-            mkdir -p "${RUNNER_TEMP}/shards-315t"
-            foundry continuous measure bench/results/prepared-315t --shard "1/1" --require-aslr-off --out "${RUNNER_TEMP}/shards-315t/paired-shard-1"
-            foundry continuous publish-pr --prepared bench/results/prepared-315t --shards "${RUNNER_TEMP}/shards-315t" --out "${RUNNER_TEMP}/report-315t" --pr "$PR_NUMBER" --sha "$HEAD_SHA" --publish
+            foundry continuous measure bench/results/prepared-315t --shard "1/1" --require-aslr-off --out bench/results/paired-shard-1
+            rm -rf bench/results/prepared-315t/bin
+          fi
+      - uses: actions/upload-artifact@v4
+        if: steps.prep.outputs.kind == 'ready'
+        with:
+          name: py315t-prepared-${{ github.run_attempt }}
+          path: |
+            bench/results/prepared-315t/
+            !bench/results/prepared-315t/bin/**
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: steps.prep.outputs.kind == 'ready'
+        with:
+          name: py315t-shards-${{ github.run_attempt }}
+          path: |
+            bench/results/paired-shard-1/
+            !bench/results/paired-shard-1/bin/**
+          retention-days: 14
+
+  pr-benchmarks-py315t-report:
+    needs: [pr-benchmarks-py315t-measure]
+    if: always() && !cancelled() && needs.pr-benchmarks-py315t-measure.result != 'skipped'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      checks: write
+      pull-requests: write
+    steps:
+      - uses: Yikai-Liao/foundry/.github/actions/setup-foundry@main
+        with:
+          foundry-ref: main
+          with-bun: "false"
+      - uses: actions/download-artifact@v4
+        if: needs.pr-benchmarks-py315t-measure.outputs.kind == 'ready' && needs.pr-benchmarks-py315t-measure.result == 'success'
+        with:
+          name: py315t-prepared-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/prepared-315t
+      - uses: actions/download-artifact@v4
+        if: needs.pr-benchmarks-py315t-measure.outputs.kind == 'ready' && needs.pr-benchmarks-py315t-measure.result == 'success'
+        with:
+          name: py315t-shards-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shards-315t
+      - name: Publish 3.15t Check Run, SVGs & PR report
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PREP_KIND: ${{ needs.pr-benchmarks-py315t-measure.outputs.kind }}
+          PROJECT_ID: ${{ needs.pr-benchmarks-py315t-measure.outputs.project }}
+          MEASURE_RES: ${{ needs.pr-benchmarks-py315t-measure.result }}
+        run: |
+          set -euo pipefail
+          if [ "$PREP_KIND" = "no-baseline" ]; then
+            foundry continuous publish-pr               --no-baseline               --project "$PROJECT_ID"               --out "${RUNNER_TEMP}/report-315t"               --pr "$PR_NUMBER"               --sha "$HEAD_SHA"               --publish
+          elif [ "$MEASURE_RES" != "success" ]; then
+            echo "3.15t prepare or measure failed (kind=${PREP_KIND}, result=${MEASURE_RES})." >&2
+            exit 1
+          else
+            foundry continuous publish-pr               --prepared "${RUNNER_TEMP}/prepared-315t"               --shards "${RUNNER_TEMP}/shards-315t"               --out "${RUNNER_TEMP}/report-315t"               --pr "$PR_NUMBER"               --sha "$HEAD_SHA"               --publish
           fi
 
   main-benchmarks-legacy:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.scope.outputs.has_dual_abi != 'true'
     needs: [governance, scope]
+    permissions:
+      contents: write
     uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@main
     with:
       runner: ubuntu-24.04-arm
       apt-packages: libhwy-dev
 
-  main-benchmarks-py315:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.scope.outputs.has_dual_abi == 'true'
-    needs: [governance, scope]
-    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@main
-    with:
-      runner: ubuntu-24.04-arm
-      language: py315
-      apt-packages: libhwy-dev
-
-  main-benchmarks-py315t:
+  main-benchmarks-dual:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.scope.outputs.has_dual_abi == 'true'
     needs: [governance, scope]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lang: py315
+            python: "3.15"
+            plan: continuous
+          - lang: py315t
+            python: "3.15t"
+            plan: continuous_315t
+    name: Main Anchor Tracking (${{ matrix.lang }})
     steps:
       - uses: actions/checkout@v4
         with:
@@ -277,24 +461,83 @@ jobs:
       - name: Install native packages
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang pkg-config ccache libhwy-dev
+          sudo apt-get install -y -qq clang pkg-config ccache libhwy-dev util-linux
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+        with:
+          variant: ccache
+          max-size: 1G
+          key: bench-ccache-ubuntu-24.04-arm-${{ matrix.lang }}-${{ github.repository }}
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-      - name: Provision Python 3.15t via uv
-        run: uv python install 3.15t
+      - name: Provision Python ${{ matrix.python }} via uv
+        run: uv python install "${{ matrix.python }}"
       - uses: Yikai-Liao/foundry/.github/actions/setup-foundry@main
         with:
           foundry-ref: main
           with-bun: "false"
-      - name: Measure shuffled blocks on CPython 3.15t (continuous_315t)
+      - name: Measure shuffled blocks on ${{ matrix.lang }} (${{ matrix.plan }})
         env:
           CC: clang
           CXX: clang++
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+          CCACHE_NOHASHDIR: "true"
+          CCACHE_SLOPPINESS: "pch_defines,time_macros,locale"
+          TMPDIR: ${{ runner.temp }}
         run: |
-          foundry compare peers --lang py315t --plan continuous_315t --blocks 9 --out bench/results/main-peers-315t
-      - name: Publish 3.15t anchor history to benchmark-data
-        uses: Yikai-Liao/foundry/.github/actions/push-benchmark-data@main
-        with:
-          bundle-dir: bench/results/main-peers-315t
-          summary: main 3.15t anchor tracking
+          set -euo pipefail
+          runner_work="$(dirname "$RUNNER_TEMP")"
+          case "$GITHUB_WORKSPACE" in
+            "$runner_work"/*) export CCACHE_BASEDIR="$runner_work" ;;
+            *) export CCACHE_BASEDIR="$GITHUB_WORKSPACE" ;;
+          esac
+          foundry compare peers --lang "${{ matrix.lang }}" --plan "${{ matrix.plan }}" --blocks 9 --out "bench/results/main-peers-${{ matrix.lang }}"
+      - name: Publish ${{ matrix.lang }} history to isolated benchmark-data/${{ matrix.lang }} namespace
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LANE: ${{ matrix.lang }}
+          BUNDLE_DIR: bench/results/main-peers-${{ matrix.lang }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          hist_dir="${RUNNER_TEMP}/benchmark-data-${LANE}"
+          bundle_abs="$(cd "$BUNDLE_DIR" && pwd)"
+          for attempt in 1 2 3; do
+            rm -rf "$hist_dir"
+            git init -q "$hist_dir"
+            cd "$hist_dir"
+            git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+            status=0
+            git ls-remote --exit-code --heads origin benchmark-data >/dev/null 2>&1 || status=$?
+            if [ "$status" -eq 0 ]; then
+              git fetch --depth=1 origin benchmark-data
+              git checkout -f -B benchmark-data FETCH_HEAD
+              git clean -fdq
+            elif [ "$status" -eq 2 ]; then
+              git checkout --orphan benchmark-data
+              git rm -rf --quiet --ignore-unmatch .
+              git clean -fdq
+            else
+              exit 1
+            fi
+
+            mkdir -p "${hist_dir}/${LANE}"
+            foundry continuous publish-history "$bundle_abs" "${hist_dir}/${LANE}"
+            git add -A
+            if git diff --cached --quiet; then
+              break
+            fi
+            git commit -s -m "chore(bench): record main ${LANE} anchor tracking (${GITHUB_SHA:0:7})"
+            if git push origin HEAD:refs/heads/benchmark-data; then
+              break
+            fi
+            [ "$attempt" != 3 ] || exit 1
+          done
