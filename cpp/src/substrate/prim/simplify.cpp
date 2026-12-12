@@ -79,7 +79,7 @@ template <typename T>
     const auto op = static_cast<prim_op>(n.op);
     if (is_terminator_op(op) || op_default_has_effect(op)) return false;
     switch (op) {
-        case prim_op::constant: return static_cast<const_kind>(n.subop) == const_kind::literal;
+        case prim_op::constant: return static_cast<const_kind>(n.subop) != const_kind::block_param;
         case prim_op::unary:
         case prim_op::binary: return static_cast<ovf_policy>(n.policy) == ovf_policy::wrap;
         case prim_op::compare:
@@ -238,18 +238,7 @@ bool simplify_graph(prim_graph& opt_g, compile_metrics* metrics) noexcept {
             prim_node      n  = opt_g.nodes[id];
             const auto     op = static_cast<prim_op>(n.op);
 
-            if (op == prim_op::unary || op == prim_op::cast || op == prim_op::unbox ||
-                op == prim_op::box || op == prim_op::guard_pred || op == prim_op::guard_epoch) {
-                n.lhs = subst.lookup(n.lhs);
-            } else if (op == prim_op::binary || op == prim_op::divmod_floor ||
-                       op == prim_op::compare) {
-                n.lhs = subst.lookup(n.lhs);
-                n.rhs = subst.lookup(n.rhs);
-            } else if (op == prim_op::select) {
-                pack_node_aux_u32(n, subst.lookup(unpack_node_aux_u32(n)));
-                n.lhs = subst.lookup(n.lhs);
-                n.rhs = subst.lookup(n.rhs);
-            }
+            remap_node_operands(opt_g, n, [&](uint32_t& v) noexcept { v = subst.lookup(v); });
             opt_g.nodes[id] = n;
 
             val_slot folded_slot{};
@@ -338,7 +327,8 @@ bool simplify_graph(prim_graph& opt_g, compile_metrics* metrics) noexcept {
                     const auto& prev = opt_g.nodes[gid];
                     if (prev.op == n.op && prev.lhs == n.lhs &&
                         (op == prim_op::guard_pred ||
-                         (prev.extra_u16 == n.extra_u16 && prev.rhs == n.rhs))) {
+                         (prev.subop == n.subop && prev.extra_u16 == n.extra_u16 &&
+                          prev.rhs == n.rhs))) {
                         dup = true;
                         break;
                     }
@@ -389,7 +379,9 @@ bool simplify_graph(prim_graph& opt_g, compile_metrics* metrics) noexcept {
                 break;
             }
             if (!hdr_effect_seen && op == prim_op::guard_epoch &&
-                n.lhs < def_bb.size() && def_bb[n.lhs] <= pre_bb) {
+                n.lhs < def_bb.size() && def_bb[n.lhs] <= pre_bb &&
+                (!guard_epoch_has_ssa_rhs(n) ||
+                 (n.rhs < def_bb.size() && def_bb[n.rhs] <= pre_bb))) {
                 const uint32_t term_id              = pre.insts.data[pre.insts.size - 1u];
                 pre.insts.data[pre.insts.size - 1u] = id;
                 if (!pre.insts.push(*arena, term_id) || !mark_killed(id)) return false;

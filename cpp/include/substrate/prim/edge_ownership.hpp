@@ -29,8 +29,23 @@ struct bitword_view {
     }
     constexpr bool union_with(bitword_view r) noexcept {
         uint64_t d = 0u;
-        for (size_t i = 0; i < words.size() && i < r.words.size(); ++i)
-            d |= std::exchange(words[i], words[i] | r.words[i]) ^ words[i];
+        for (size_t i = 0; i < words.size() && i < r.words.size(); ++i) {
+            const uint64_t old = words[i], nw = old | r.words[i];
+            words[i] = nw;
+            d |= old ^ nw;
+        }
+        return d != 0u;
+    }
+    constexpr void copy_from(bitword_view r) noexcept {
+        for (size_t i = 0; i < words.size(); ++i) words[i] = i < r.words.size() ? r.words[i] : 0u;
+    }
+    constexpr bool and_with(bitword_view r) noexcept {
+        uint64_t d = 0u;
+        for (size_t i = 0; i < words.size(); ++i) {
+            const uint64_t old = words[i], nw = old & (i < r.words.size() ? r.words[i] : 0u);
+            words[i] = nw;
+            d |= old ^ nw;
+        }
         return d != 0u;
     }
     constexpr void and_not(bitword_view m) noexcept {
@@ -105,13 +120,16 @@ void remap_node_operands(prim_graph& g, prim_node& n, Fn&& fn) noexcept {
         case prim_op::unbox:
         case prim_op::box:
         case prim_op::guard_pred:
-        case prim_op::guard_epoch:
         case prim_op::retain_ref:
         case prim_op::release_ref:
         case prim_op::critical_exit:
         case prim_op::region_branch:
         case prim_op::span_acquire:
         case prim_op::span_release: visit(n.lhs); break;
+        case prim_op::guard_epoch:
+            visit(n.lhs);
+            if (guard_epoch_has_ssa_rhs(n)) visit(n.rhs);
+            break;
         case prim_op::binary:
         case prim_op::divmod_floor:
         case prim_op::compare:

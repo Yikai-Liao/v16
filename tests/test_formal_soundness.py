@@ -1541,5 +1541,16 @@ class TestPrimMixedCompareZ3(unittest.TestCase):
             struct.pack("!Q", 0x3805158105667DC2),
         )
 
+    def test_ownership_join_oracle_and_negative_control(self) -> None:
+        import inspect
+        import pathlib
+        import subprocess
+
+        src = inspect.getsourcefile(TestPrimMixedCompareZ3)
+        assert src is not None
+        script = pathlib.Path(src).resolve().parents[1] / "docs/proposals/prim-architecture/ownership_example.py"
+        proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

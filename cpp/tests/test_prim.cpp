@@ -1282,6 +1282,500 @@ void test_lower_prim_callee_exc_and_cross_isa_x86_64() {
     v16::substrate::release_unit_pin(unit);
 }
 
+struct mock_epoch_box {
+    uint64_t epoch   = 0;
+    int64_t  payload = 0;
+};
+
+void test_fix2_ownership_and_ssa_builder_regressions() {
+    // 1. Mutually-exclusive region_branch arms owning the same box(7) must emit 0 retain_ref.
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 1u);
+        graph_builder b(g);
+        assert(g.ensure_block(2u));
+        prim_node p0{};
+        p0.op = static_cast<uint8_t>(prim_op::constant);
+        p0.rep = val_rep::bool_;
+        p0.subop = static_cast<uint8_t>(const_kind::block_param);
+        const uint32_t flag_id = g.add_node(p0, {0u, 1});
+        assert(g.blocks[0u].params.push(arena, flag_id));
+
+        prim_node p2{};
+        p2.op = static_cast<uint8_t>(prim_op::constant);
+        p2.rep = val_rep::obj_ref;
+        p2.subop = static_cast<uint8_t>(const_kind::block_param);
+        p2.aux_id = 2u;
+        const uint32_t jp_id = g.add_node(p2, {0u, 1});
+        assert(g.blocks[2u].params.push(arena, jp_id));
+
+        b.set_block(0u);
+        const auto c7 = b.constant<int64_t>(7);
+        const auto bx = b.box<int64_t>(c7);
+        const val<any_rep> a2[1] = {bx};
+        b.region_branch({flag_id}, 1u, 2u, {}, a2);
+
+        b.set_block(1u);
+        const val<any_rep> r1[1] = {bx};
+        b.emit_return(r1);
+
+        b.set_block(2u);
+        const val<any_rep> r2[1] = {val<obj_ref>{jp_id}};
+        b.emit_return(r2);
+
+        compile_metrics m{};
+        assert(materialize_ownership(g, true, &m));
+        assert(m.rc_ops_survived == 0u);
+        assert(verify_graph(g, nullptr, true).ok());
+    }
+
+    // 2. Branch arm trampoline isolation (retain_ref + Edge-Kill release_ref) & Theorem 2 guard.
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 2u);
+        slot_ssa_builder ssa(g, 2u);
+        ssa.begin_block(0u);
+        const auto flag = ssa.bind_entry_param(0u, val_rep::bool_);
+        const auto arg  = ssa.bind_entry_param(1u, val_rep::obj_ref);
+        g.nodes[arg.id].policy |= MEM_PROVEN_ATOMIC_LEAF;
+        const auto c7 = ssa.emit().constant<int64_t>(7);
+        const auto bx = ssa.emit().box<int64_t>(c7);
+        ssa.emit_branch({flag.id}, 1u, 2u);
+
+        ssa.begin_block(1u);
+        ssa.seal_block(1u);
+        ssa.push_eval(1u, bx);
+        ssa.emit_jump(3u);
+
+        ssa.begin_block(2u);
+        ssa.seal_block(2u);
+        ssa.push_eval(2u, arg);
+        ssa.emit_jump(3u);
+
+        ssa.begin_block(3u);
+        ssa.seal_block(3u);
+        const auto res = ssa.pop_eval(3u);
+        const val<any_rep> ret[1] = {res};
+        ssa.emit_return(ret);
+        assert(ssa.finalize());
+
+        compile_metrics m{};
+        assert(materialize_ownership(g, true, &m));
+        assert(m.rc_ops_survived == 1u);
+        assert(verify_graph(g, nullptr, true).ok());
+        // Entry block bb0 must have 0 retain_ref and 0 release_ref before region_branch!
+        for (uint32_t id : g.blocks[0u].insts.span()) {
+            const auto op = static_cast<prim_op>(g.nodes[id].op);
+            assert(op != prim_op::retain_ref && op != prim_op::release_ref);
+        }
+        // False path must release dead bx; true path must have 0 release_ref!
+        uint32_t rel_cnt = 0u;
+        for (const auto& bb : g.blocks) {
+            for (uint32_t id : bb.insts.span()) {
+                if (static_cast<prim_op>(g.nodes[id].op) == prim_op::release_ref) rel_cnt += 1u;
+            }
+        }
+        assert(rel_cnt == 1u);
+    }
+    // Theorem 2 negative control: dead non-leaf call_direct result after side effect -> rejected!
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 1u);
+        slot_ssa_builder ssa(g, 1u);
+        ssa.begin_block(0u);
+        const auto obj = ssa.bind_entry_param(0u, val_rep::obj_ref);
+        const auto v1  = ssa.emit().constant<int64_t>(1);
+        ssa.emit().store_field<int64_t>({obj.id}, 0u, v1);
+        (void)ssa.emit().call_direct<obj_ref>(5u, {}, 0u); // Non-leaf owned result goes unused!
+        ssa.emit_return();
+        assert(ssa.finalize());
+        assert(materialize_ownership(g, false, nullptr));
+        assert(verify_graph(g).err == verify_err::post_effect_may_run_py);
+    }
+
+    // 3. Two read_local borrow_pin projections of the same owned box share owner_root.
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 1u);
+        slot_ssa_builder ssa(g, 1u);
+        ssa.begin_block(0u);
+        const auto c42 = ssa.emit().constant<int64_t>(42);
+        const auto bx  = ssa.emit().box<int64_t>(c42);
+        ssa.write_local(0u, 0u, bx);
+        const auto p1 = ssa.read_local(0u, 0u, val_rep::obj_ref);
+        const auto p2 = ssa.read_local(0u, 0u, val_rep::obj_ref);
+        assert(p1.id != p2.id);
+        const val<any_rep> rets[2] = {p1, p2};
+        ssa.emit_return(rets);
+        assert(ssa.finalize());
+        assert(verify_graph(g).err == verify_err::missing_owner_or_anchor);
+        compile_metrics m{};
+        assert(materialize_ownership(g, false, &m));
+        assert(m.rc_ops_survived == 1u);
+        assert(verify_graph(g).ok());
+    }
+
+    // 4. const_kind::unbound must not collapse with literal 0 on `if flag: x = 0`.
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 2u);
+        slot_ssa_builder ssa(g, 2u);
+        ssa.begin_block(0u);
+        const auto flag = ssa.bind_entry_param(0u, val_rep::bool_);
+        ssa.emit_branch({flag.id}, 1u, 2u);
+
+        ssa.begin_block(1u);
+        ssa.seal_block(1u);
+        const auto z0 = ssa.emit().constant<int64_t>(0);
+        ssa.write_local(1u, 1u, z0);
+        ssa.emit_jump(3u);
+
+        ssa.begin_block(2u);
+        ssa.seal_block(2u);
+        ssa.emit_jump(3u);
+
+        ssa.begin_block(3u);
+        ssa.seal_block(3u);
+        const auto rd   = ssa.read_local(3u, 1u, val_rep::i64);
+        const auto c1   = ssa.emit().constant<int64_t>(1);
+        const auto plus = ssa.emit().binary<int64_t>(binary_kind::add, {rd.id}, c1);
+        const val<any_rep> ret[1] = {plus};
+        ssa.emit_return(ret);
+        assert(ssa.finalize());
+
+        assert(g.blocks[3u].params.size == 1u);
+        const uint32_t arm1_val = g.edge_args(1u, 0u)[0];
+        const uint32_t arm2_val = g.edge_args(2u, 0u)[0];
+        assert(static_cast<const_kind>(g.nodes[arm1_val].subop) == const_kind::literal);
+        assert(static_cast<const_kind>(g.nodes[arm2_val].subop) == const_kind::unbound);
+        assert(simplify_graph(g, nullptr));
+        const uint32_t ret_val = g.edge_args(3u, 0u)[0];
+        assert(static_cast<prim_op>(g.nodes[ret_val].op) == prim_op::binary);
+    }
+
+    // 5. coerce_edge_val on region_branch splits critical edge instead of boxing in pred_bb.
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 3u);
+        slot_ssa_builder ssa(g, 3u);
+        ssa.begin_block(0u);
+        const auto flag = ssa.bind_entry_param(0u, val_rep::bool_);
+        const auto obj0 = ssa.bind_entry_param(1u, val_rep::obj_ref);
+        g.nodes[obj0.id].policy |= MEM_PROVEN_ATOMIC_LEAF;
+        const auto i99 = ssa.emit().constant<int64_t>(99);
+        ssa.write_local(0u, 2u, i99);
+        ssa.emit_branch({flag.id}, 1u, 2u);
+
+        ssa.begin_block(1u);
+        ssa.seal_block(1u);
+        ssa.write_local(1u, 2u, obj0);
+        ssa.emit_jump(2u);
+
+        ssa.begin_block(2u);
+        ssa.seal_block(2u);
+        const auto merged = ssa.read_local(2u, 2u, val_rep::obj_ref);
+        const val<any_rep> ret[1] = {merged};
+        ssa.emit_return(ret);
+        assert(ssa.finalize());
+
+        for (uint32_t id : g.blocks[0u].insts.span()) {
+            assert(static_cast<prim_op>(g.nodes[id].op) != prim_op::box);
+        }
+        assert(g.blocks.size() == 4u);
+        assert(materialize_ownership(g, true, nullptr));
+        assert(verify_graph(g, nullptr, true).ok());
+    }
+
+    // 6. Eval stack depth mismatch across incoming edges or set_entry_eval_depth fails finalize().
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 1u);
+        slot_ssa_builder ssa(g, 1u);
+        ssa.begin_block(0u);
+        const auto flag = ssa.bind_entry_param(0u, val_rep::bool_);
+        ssa.emit_branch({flag.id}, 1u, 2u);
+
+        ssa.begin_block(1u);
+        ssa.seal_block(1u);
+        const auto c1 = ssa.emit().constant<int64_t>(1);
+        ssa.push_eval(1u, c1);
+        ssa.emit_jump(3u);
+
+        ssa.begin_block(2u);
+        ssa.seal_block(2u);
+        ssa.push_eval(2u, c1);
+        ssa.push_eval(2u, c1);
+        ssa.emit_jump(3u);
+
+        ssa.begin_block(3u);
+        ssa.seal_block(3u);
+        ssa.emit_return();
+        assert(!ssa.finalize());
+    }
+
+    // 7. Typed SSA guard_epoch: LICM hoists invariant SSA RHS only, plus native lowering & deopt.
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 3u);
+        slot_ssa_builder ssa(g, 3u);
+        ssa.begin_block(0u);
+        const auto p_obj = ssa.bind_entry_param(0u, val_rep::obj_ref);
+        const auto p_ep  = ssa.bind_entry_param(1u, val_rep::u64);
+        const auto c0    = ssa.emit().constant<uint64_t>(0u);
+        const auto c1    = ssa.emit().constant<uint64_t>(1u);
+        const auto c10   = ssa.emit().constant<uint64_t>(10u);
+        ssa.write_local(0u, 2u, c0);
+        ssa.emit_jump(1u);
+
+        ssa.begin_block(1u);
+        const auto cur_k = ssa.read_local(1u, 2u, val_rep::u64);
+        ssa.emit().guard_epoch({p_obj.id}, 0u, val<uint64_t>{p_ep.id}, 0u);  // Loop-invariant!
+        ssa.emit().guard_epoch({p_obj.id}, 0u, val<uint64_t>{cur_k.id}, 1u); // Loop-varying!
+        const auto nxt_k = ssa.emit().binary<uint64_t>(binary_kind::add, {cur_k.id}, c1);
+        ssa.write_local(1u, 2u, nxt_k);
+        const auto more = ssa.emit().compare<uint64_t>(cmp_pred::lt, nxt_k, c10);
+        ssa.emit_branch(more, 1u, 2u);
+        ssa.seal_block(1u);
+
+        ssa.begin_block(2u);
+        ssa.seal_block(2u);
+        ssa.emit_return();
+        assert(ssa.finalize());
+
+        compile_metrics m{};
+        assert(simplify_graph(g, &m));
+        assert(m.guards_hoisted_licm == 1u);
+    }
+    // Native execution of SSA guard_epoch(base, 0, exp_epoch_val, 0).
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 2u);
+        slot_ssa_builder ssa(g, 2u);
+        ssa.begin_block(0u);
+        const auto p_obj = ssa.bind_entry_param(0u, val_rep::obj_ref);
+        const auto p_exp = ssa.bind_entry_param(1u, val_rep::u64);
+        ssa.emit().guard_epoch({p_obj.id}, 0u, val<uint64_t>{p_exp.id}, 0u);
+        const auto pay = ssa.emit().load_field<int64_t>({p_obj.id}, 1u);
+        const val<any_rep> ret[1] = {pay};
+        ssa.emit_return(ret);
+        assert(ssa.finalize());
+
+        cutpoint_desc cp0{};
+        cp0.cutpoint_id = 0u;
+        assert(g.cutpoints.push_back(cp0));
+        assert(verify_graph(g).ok());
+
+        const field_desc fds[2] = {
+            {static_cast<int32_t>(offsetof(mock_epoch_box, epoch)), 8u, 0u, 0u, 0u},
+            {static_cast<int32_t>(offsetof(mock_epoch_box, payload)), 8u, 0u, 0u, 0u},
+        };
+        lower_env env{};
+        env.fields = fds;
+        lower_config cfg{};
+        cfg.abi = entry_abi::prim_status_out;
+        cfg.qualname = "prim_test_ssa_guard_epoch";
+
+        lower_result x64_res{};
+        auto* x64_u = compile_prim_unit(g, env, cfg, v16::substrate::TargetArch::X86_64, &x64_res);
+        assert(x64_res.ok());
+        if (x64_u != nullptr) v16::substrate::release_unit_pin(x64_u);
+
+        lower_result hres{};
+        auto* unit = compile_prim_unit(g, env, cfg, v16::substrate::host_arch(), &hres);
+        assert(hres.ok() && unit != nullptr);
+        using fn_t = uint32_t (*)(uint64_t, uint64_t, prim_call_out*);
+        const auto fn = reinterpret_cast<fn_t>(unit->entry_ptrs[0]);
+
+        mock_epoch_box box_inst{0x123456789ABCDEF0ULL, 4242};
+        prim_call_out ok_out{};
+        assert(fn(reinterpret_cast<uint64_t>(&box_inst), 0x123456789ABCDEF0ULL, &ok_out) ==
+               V16_STATUS_OK);
+        assert(ok_out.rets[0].i64 == 4242);
+
+        prim_call_out bad_out{};
+        assert(fn(reinterpret_cast<uint64_t>(&box_inst), 0x123456789ABCDEF1ULL, &bad_out) ==
+               V16_STATUS_EXC);
+        assert(bad_out.cutpoint_id == 0u && bad_out.fault_kind == V16_FAULT_NONE);
+        v16::substrate::release_unit_pin(unit);
+    }
+
+    // 8. Unreachable single-entry loop (`return; while cond: pass; return x`) terminates cleanly.
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 2u);
+        slot_ssa_builder ssa(g, 2u);
+        ssa.begin_block(0u);
+        const auto cond = ssa.bind_entry_param(1u, val_rep::bool_);
+        ssa.emit_return();
+
+        ssa.begin_block(1u);
+        ssa.emit_branch({cond.id}, 1u, 2u);
+        ssa.seal_block(1u);
+
+        ssa.begin_block(2u);
+        ssa.seal_block(2u);
+        const auto dead_v = ssa.read_local(2u, 0u, val_rep::i64);
+        assert(dead_v.id < g.nodes.size());
+        assert(static_cast<prim_op>(g.nodes[dead_v.id].op) == prim_op::borrow_pin);
+        const uint32_t dead_src = g.nodes[dead_v.id].lhs;
+        assert(static_cast<prim_op>(g.nodes[dead_src].op) == prim_op::constant);
+        assert(static_cast<const_kind>(g.nodes[dead_src].subop) == const_kind::unbound);
+        const val<any_rep> ret[1] = {dead_v};
+        ssa.emit_return(ret);
+        assert(ssa.finalize());
+    }
+
+    // 9. Scalar unbound sentinel joined into obj_ref block param stays unbound(obj_ref), never box.
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 2u);
+        slot_ssa_builder ssa(g, 2u);
+
+        ssa.begin_block(0u);
+        const auto flag = ssa.bind_entry_param(0u, val_rep::bool_);
+        const auto pre_unb = ssa.read_local(0u, 1u, val_rep::i64);
+        assert(static_cast<const_kind>(g.nodes[g.nodes[pre_unb.id].lhs].subop) ==
+               const_kind::unbound);
+        ssa.emit_branch({flag.id}, 1u, 2u);
+
+        ssa.begin_block(1u);
+        ssa.seal_block(1u);
+        const auto c42 = ssa.emit().constant<int64_t>(42);
+        const auto b42 = ssa.emit().box<int64_t>(c42);
+        ssa.write_local(1u, 1u, b42);
+        ssa.emit_jump(2u);
+
+        ssa.begin_block(2u);
+        ssa.seal_block(2u);
+        const auto joined = ssa.read_local(2u, 1u, val_rep::obj_ref);
+        const val<any_rep> ret[1] = {joined};
+        ssa.emit_return(ret);
+        assert(ssa.finalize());
+
+        uint32_t box_cnt = 0u;
+        for (const auto& blk : g.blocks) {
+            for (uint32_t id : blk.insts.span()) {
+                if (static_cast<prim_op>(g.nodes[id].op) == prim_op::box) box_cnt += 1u;
+            }
+        }
+        assert(box_cnt == 1u);
+        const cfg_edge false_edge = g.blocks[2u].in_edges.data[0];
+        const uint32_t false_arg =
+            g.blocks[false_edge.pred_bb].edge_args[false_edge.branch_arm].data[0];
+        assert(g.nodes[false_arg].rep == val_rep::obj_ref);
+        assert(static_cast<const_kind>(g.nodes[false_arg].subop) == const_kind::unbound);
+    }
+
+    // 10. Dead block param retains across stealing call; pre-released owned arg is rejected.
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 1u);
+        slot_ssa_builder ssa(g, 1u);
+        ssa.begin_block(0u);
+        const auto c7 = ssa.emit().constant<int64_t>(7);
+        const auto owned = ssa.emit().box<int64_t>(c7);
+        const val<any_rep> cargs[1] = {{owned.id}};
+        const auto cid =
+            ssa.emit().call_frame_pure<int64_t>(0u, pure_call_eff::pure_total, cargs);
+        g.nodes[cid.id].policy |= CALL_STEALS_ARG_REFS;
+        ssa.write_local(0u, 0u, owned);
+        ssa.emit_jump(1u);
+
+        ssa.begin_block(1u);
+        const uint32_t dead_pid = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::obj_ref,
+                      static_cast<uint8_t>(const_kind::block_param), 0u, 1u, 0u, 0u, 0u},
+            {0u, V16_NO_LINE});
+        assert(g.blocks[1u].params.push(arena, dead_pid));
+        assert(g.blocks[0u].edge_args[0].push(arena, owned.id));
+        auto& jn = g.nodes[g.blocks[0u].insts.data[g.blocks[0u].insts.size - 1u]];
+        jn.extra_u16 = 1u;
+        ssa.seal_block(1u);
+        ssa.emit_return();
+        assert(ssa.finalize());
+        assert(materialize_ownership(g));
+        assert(verify_graph(g).ok());
+    }
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 0u);
+        slot_ssa_builder ssa(g, 0u);
+        ssa.begin_block(0u);
+        const auto c7 = ssa.emit().constant<int64_t>(7);
+        const auto owned = ssa.emit().box<int64_t>(c7);
+        ssa.emit().release_ref(owned);
+        const val<any_rep> ret[1] = {{owned.id}};
+        ssa.emit_return(ret);
+        assert(ssa.finalize());
+        assert(!materialize_ownership(g));
+    }
+
+    // 11. OOM-safe split_branch_edge leaves edge_args intact; verify_graph checks guard_epoch u64.
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 1u);
+        slot_ssa_builder ssa(g, 1u);
+        ssa.begin_block(0u);
+        const auto cond = ssa.bind_entry_param(0u, val_rep::bool_);
+        ssa.emit_branch({cond.id}, 1u, 2u);
+        ssa.begin_block(1u);
+        const uint32_t p1 = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
+                      static_cast<uint8_t>(const_kind::block_param), 0u, 1u, 0u, 0u, 0u},
+            {0u, V16_NO_LINE});
+        assert(g.blocks[1u].params.push(arena, p1));
+        const auto c1 = ssa.emit().constant<int64_t>(1);
+        assert(g.blocks[0u].edge_args[0].push(arena, c1.id));
+        ssa.seal_block(1u);
+        ssa.emit_return();
+        ssa.begin_block(2u);
+        ssa.seal_block(2u);
+        ssa.emit_return();
+        assert(ssa.finalize());
+
+        const auto* orig_ptr = g.blocks[0u].edge_args[0].data;
+        arena.mark_oom();
+        assert(g.split_branch_edge(0u, 0u, 1u) == UINT32_MAX);
+        assert(g.blocks[0u].edge_args[0].data == orig_ptr);
+        assert(g.blocks[0u].edge_args[0].size == 1u);
+    }
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 2u);
+        slot_ssa_builder ssa(g, 2u);
+        ssa.begin_block(0u);
+        const auto p_obj = ssa.bind_entry_param(0u, val_rep::obj_ref);
+        const auto p_i32 = ssa.bind_entry_param(1u, val_rep::i32);
+        ssa.emit().guard_epoch({p_obj.id}, 0u, 1u, 0u);
+        ssa.emit_return();
+        assert(ssa.finalize());
+        cutpoint_desc cp0{};
+        assert(g.cutpoints.push_back(cp0));
+        for (uint32_t id : g.blocks[0u].insts.span()) {
+            if (static_cast<prim_op>(g.nodes[id].op) == prim_op::guard_epoch) {
+                g.nodes[id].subop = static_cast<uint8_t>(epoch_rhs_kind::ssa_u64);
+                g.nodes[id].rhs = p_i32.id;
+            }
+        }
+        assert(verify_graph(g).err == verify_err::edge_arity_or_rep_mismatch);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1301,6 +1795,7 @@ int main() {
     test_lower_prim_native_loop_ovf_deopt_to_resume_boxed();
     test_lower_prim_unbox_2limb_rc_pmost_and_status_out_tuple();
     test_lower_prim_callee_exc_and_cross_isa_x86_64();
+    test_fix2_ownership_and_ssa_builder_regressions();
     std::puts("prim_ir_unit_tests: ALL PASSED");
     return 0;
 }

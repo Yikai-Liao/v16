@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "substrate/prim/stepper.hpp"
+#include "substrate/prim/edge_ownership.hpp"
 
 namespace v16::prim {
 
@@ -120,52 +121,7 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
         }
         for (uint32_t id : opt_g.blocks[b].insts.span()) {
             if (dead[id] != 0u) continue;
-            auto& n = opt_g.nodes[id];
-            switch (static_cast<prim_op>(n.op)) {
-                case prim_op::unary:
-                case prim_op::cast:
-                case prim_op::unbox:
-                case prim_op::box:
-                case prim_op::guard_pred:
-                case prim_op::guard_epoch:
-                case prim_op::commit_virt:
-                case prim_op::retain_ref:
-                case prim_op::release_ref:
-                case prim_op::critical_exit:
-                case prim_op::region_branch:
-                case prim_op::span_acquire:
-                case prim_op::span_release:
-                case prim_op::store_indexed:
-                    remap(n.lhs);
-                    break;
-                case prim_op::binary:
-                case prim_op::divmod_floor:
-                case prim_op::compare:
-                case prim_op::load_field:
-                case prim_op::borrow_pin:
-                case prim_op::critical_enter:
-                    remap(n.lhs);
-                    remap(n.rhs);
-                    break;
-                case prim_op::select: {
-                    uint32_t c = unpack_node_aux_u32(n);
-                    remap(c);
-                    pack_node_aux_u32(n, c);
-                    remap(n.lhs);
-                    remap(n.rhs);
-                    break;
-                }
-                case prim_op::store_field:
-                case prim_op::load_indexed:
-                    remap(n.lhs);
-                    if (n.extra_u16 == 0u) remap(n.rhs);
-                    break;
-                case prim_op::stream_kernel:
-                    remap(n.rhs);
-                    break;
-                default:
-                    break;
-            }
+            remap_node_operands(opt_g, opt_g.nodes[id], remap);
         }
     }
 
@@ -192,76 +148,11 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
                 mark_esc(val_id);
                 continue;
             }
-            if (op == prim_op::load_field) {
-                mark_esc(n.lhs);
-                continue;
+            if (op == prim_op::commit_virt && metrics != nullptr) {
+                metrics->virt_commits_emitted = static_cast<uint16_t>(
+                    metrics->virt_commits_emitted + 1u);
             }
-            if (op == prim_op::commit_virt) {
-                mark_esc(n.lhs);
-                for (uint32_t f : opt_g.node_args(n.rhs, n.extra_u16)) mark_esc(f);
-                if (metrics != nullptr) {
-                    metrics->virt_commits_emitted = static_cast<uint16_t>(
-                        metrics->virt_commits_emitted + 1u);
-                }
-                continue;
-            }
-            if (op == prim_op::call_direct || op == prim_op::call_frame_pure) {
-                for (uint32_t a : opt_g.node_args(n.rhs, n.extra_u16)) mark_esc(a);
-                continue;
-            }
-            if (op == prim_op::store_indexed) {
-                mark_esc(n.lhs);
-                for (uint32_t a : opt_g.node_args(n.rhs, n.extra_u16)) mark_esc(a);
-                continue;
-            }
-            switch (op) {
-                case prim_op::constant:
-                case prim_op::depend_watch:
-                case prim_op::safepoint_poll:
-                case prim_op::deopt_continue:
-                case prim_op::region_jump:
-                    break;
-                case prim_op::unary:
-                case prim_op::cast:
-                case prim_op::unbox:
-                case prim_op::box:
-                case prim_op::guard_pred:
-                case prim_op::guard_epoch:
-                case prim_op::retain_ref:
-                case prim_op::release_ref:
-                case prim_op::critical_exit:
-                case prim_op::region_branch:
-                case prim_op::span_acquire:
-                case prim_op::span_release:
-                    mark_esc(n.lhs);
-                    break;
-                case prim_op::binary:
-                case prim_op::divmod_floor:
-                case prim_op::compare:
-                case prim_op::critical_enter:
-                    mark_esc(n.lhs);
-                    mark_esc(n.rhs);
-                    break;
-                case prim_op::select:
-                    mark_esc(unpack_node_aux_u32(n));
-                    mark_esc(n.lhs);
-                    mark_esc(n.rhs);
-                    break;
-                case prim_op::load_indexed:
-                    mark_esc(n.lhs);
-                    if (n.extra_u16 == 0u) {
-                        mark_esc(n.rhs);
-                    } else {
-                        for (uint32_t a : opt_g.node_args(n.rhs, n.extra_u16)) mark_esc(a);
-                    }
-                    break;
-                case prim_op::stream_kernel:
-                    for (uint32_t a : opt_g.node_args(n.lhs, n.extra_u16)) mark_esc(a);
-                    mark_esc(n.rhs);
-                    break;
-                default:
-                    break;
-            }
+            for_each_node_use(opt_g, n, mark_esc);
         }
     }
     for (const auto& cp : opt_g.cutpoints) {

@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include "substrate/prim/ssa_builder.hpp"
+#include "substrate/prim/edge_ownership.hpp"
 
 namespace v16::prim {
 
 namespace {
+
+inline constexpr uint32_t K_LOOKUP_ACTIVE = UINT32_MAX - 1u;
 
 [[nodiscard]] uint32_t append_val_span(prim_graph& g,
                                        std::span<const val<any_rep>> vals) noexcept {
@@ -187,6 +190,7 @@ slot_ssa_builder::slot_ssa_builder(prim_graph& graph,
       eval_seeded_(*graph.arena),
       alias_next_(*graph.arena),
       alias_retired_(*graph.arena) {
+    for (uint32_t& id : unbound_ids_) id = UINT32_MAX;
     graph_->local_count = local_count;
     if (ensure_block_state(0u)) {
         graph_->blocks[0u].flags |= PRIM_BB_SEALED;
@@ -228,20 +232,19 @@ bool slot_ssa_builder::record_alias(uint32_t old_id, uint32_t new_id) noexcept {
 }
 
 uint32_t slot_ssa_builder::unbound_sentinel(val_rep rep) noexcept {
-    if (rep == val_rep::obj_ref && unbound_obj_id_ != UINT32_MAX) {
-        return unbound_obj_id_;
+    const auto ridx = static_cast<uint8_t>(rep);
+    if (ridx < V16_REP_COUNT && unbound_ids_[ridx] != UINT32_MAX) {
+        return unbound_ids_[ridx];
     }
     val_slot zero_slot{};
     const uint32_t cidx = graph_->intern_const(zero_slot, rep);
     prim_node n{};
     n.op = static_cast<uint8_t>(prim_op::constant);
     n.rep = rep;
-    n.subop = static_cast<uint8_t>(const_kind::literal);
+    n.subop = static_cast<uint8_t>(const_kind::unbound);
     n.lhs = cidx;
     const uint32_t id = graph_->insert_before_term(0u, n, {0u, V16_NO_LINE});
-    if (rep == val_rep::obj_ref) {
-        unbound_obj_id_ = id;
-    }
+    if (ridx < V16_REP_COUNT) unbound_ids_[ridx] = id;
     return id;
 }
 
@@ -271,21 +274,45 @@ uint32_t slot_ssa_builder::make_block_param(uint32_t bb_id,
     return id;
 }
 
-uint32_t slot_ssa_builder::coerce_edge_val(uint32_t pred_bb,
+uint32_t slot_ssa_builder::coerce_edge_val(uint32_t succ_bb,
+                                           uint32_t in_edge_idx,
                                            uint32_t val_id,
                                            val_rep target_rep) noexcept {
     const uint32_t resolved = resolve_alias(val_id);
-    if (resolved >= graph_->nodes.size()) return resolved;
-    const val_rep src_rep = graph_->nodes[resolved].rep;
+    if (resolved == UINT32_MAX) return UINT32_MAX;
+    if (resolved >= graph_->nodes.size() || succ_bb >= graph_->blocks.size() ||
+        in_edge_idx >= graph_->blocks[succ_bb].in_edges.size) {
+        return resolved;
+    }
+    const auto& rn = graph_->nodes[resolved];
+    if (static_cast<prim_op>(rn.op) == prim_op::constant &&
+        static_cast<const_kind>(rn.subop) == const_kind::unbound) {
+        return rn.rep == target_rep ? resolved : unbound_sentinel(target_rep);
+    }
+    const val_rep src_rep = rn.rep;
     if (src_rep == target_rep) return resolved;
     if (target_rep == val_rep::obj_ref &&
         (is_scalar_rep(src_rep) || src_rep == val_rep::exact_acc)) {
+        const cfg_edge edge = graph_->blocks[succ_bb].in_edges.data[in_edge_idx];
+        const uint32_t emit_bb =
+            graph_->split_branch_edge(edge.pred_bb, edge.branch_arm, succ_bb);
+        if (emit_bb == UINT32_MAX || !ensure_block_state(emit_bb)) return UINT32_MAX;
+        if (emit_bb != edge.pred_bb) {
+            const size_t dst_off = static_cast<size_t>(emit_bb) * total_slots_;
+            const size_t src_off = static_cast<size_t>(edge.pred_bb) * total_slots_;
+            for (uint32_t s = 0; s < total_slots_; s += 1u) {
+                const uint32_t dv = defs_[src_off + s];
+                defs_[dst_off + s] = (dv == K_LOOKUP_ACTIVE) ? UINT32_MAX : dv;
+            }
+            eval_depth_[emit_bb] = eval_depth_[edge.pred_bb];
+            eval_seeded_[emit_bb] = eval_seeded_[edge.pred_bb];
+        }
         prim_node box_node{};
         box_node.op = static_cast<uint8_t>(prim_op::box);
         box_node.rep = val_rep::obj_ref;
         box_node.policy = static_cast<uint8_t>(src_rep);
         box_node.lhs = resolved;
-        return graph_->insert_before_term(pred_bb, box_node, graph_->locs[resolved]);
+        return graph_->insert_before_term(emit_bb, box_node, graph_->locs[resolved]);
     }
     return resolved;
 }
@@ -309,6 +336,10 @@ void slot_ssa_builder::set_entry_eval_depth(uint32_t bb_id, uint16_t depth) noex
     if (!ensure_block_state(bb_id)) return;
     if (depth > eval_cap_) {
         graph_->arena->mark_oom();
+        return;
+    }
+    if (eval_seeded_[bb_id] != 0u && eval_depth_[bb_id] != depth) {
+        stack_mismatch_ = true;
         return;
     }
     eval_depth_[bb_id] = depth;
@@ -352,6 +383,7 @@ uint32_t slot_ssa_builder::lookup_slot(uint32_t bb_id,
                                        val_rep rep) noexcept {
     if (!ensure_block_state(bb_id) || slot_idx >= total_slots_) return UINT32_MAX;
     const size_t cell = static_cast<size_t>(bb_id) * total_slots_ + slot_idx;
+    if (defs_[cell] == K_LOOKUP_ACTIVE) return unbound_sentinel(rep);
     if (defs_[cell] != UINT32_MAX) {
         return resolve_alias(defs_[cell]);
     }
@@ -376,9 +408,14 @@ uint32_t slot_ssa_builder::lookup_via_preds(uint32_t bb_id,
         return sentinel;
     }
     if (edge_cnt == 1u) {
+        defs_[cell] = K_LOOKUP_ACTIVE;
         const uint32_t pred = graph_->blocks[bb_id].in_edges.data[0].pred_bb;
         const uint32_t raw = lookup_slot(pred, slot_idx, rep);
-        const uint32_t v = coerce_edge_val(pred, raw, rep);
+        if (raw == UINT32_MAX) {
+            defs_[cell] = UINT32_MAX;
+            return UINT32_MAX;
+        }
+        const uint32_t v = coerce_edge_val(bb_id, 0u, raw, rep);
         defs_[cell] = v;
         return v;
     }
@@ -395,12 +432,16 @@ uint32_t slot_ssa_builder::fill_param_operands(uint32_t bb_id,
     const val_rep rep = graph_->nodes[param_id].rep;
     const uint32_t edge_cnt = graph_->blocks[bb_id].in_edges.size;
     for (uint32_t e = 0; e < edge_cnt; e += 1u) {
-        const cfg_edge edge = graph_->blocks[bb_id].in_edges.data[e];
-        const uint32_t raw = lookup_slot(edge.pred_bb, slot_idx, rep);
-        const uint32_t arg_id = coerce_edge_val(edge.pred_bb, raw, rep);
+        const uint32_t pred = graph_->blocks[bb_id].in_edges.data[e].pred_bb;
+        const uint32_t raw = lookup_slot(pred, slot_idx, rep);
+        if (raw == UINT32_MAX) return UINT32_MAX;
+        const uint32_t arg_id = coerce_edge_val(bb_id, e, raw, rep);
+        if (arg_id == UINT32_MAX) return UINT32_MAX;
+        const cfg_edge cur_edge = graph_->blocks[bb_id].in_edges.data[e];
         const int32_t pidx = find_param_index(graph_->blocks[bb_id], param_id);
-        if (pidx >= 0) {
-            graph_->blocks[edge.pred_bb].edge_args[edge.branch_arm].data[pidx] = arg_id;
+        auto& eargs = graph_->blocks[cur_edge.pred_bb].edge_args[cur_edge.branch_arm];
+        if (pidx >= 0 && static_cast<uint32_t>(pidx) < eargs.size) {
+            eargs.data[pidx] = arg_id;
         }
     }
     return try_remove_trivial_param(bb_id, param_id);
@@ -588,7 +629,7 @@ val<any_rep> slot_ssa_builder::pop_eval(uint32_t bb_id) noexcept {
     eval_depth_[bb_id] = d;
     const auto slot = static_cast<uint16_t>(local_count_ + d);
     const size_t cell = static_cast<size_t>(bb_id) * total_slots_ + slot;
-    if (defs_[cell] != UINT32_MAX) {
+    if (defs_[cell] < K_LOOKUP_ACTIVE) {
         return {resolve_alias(defs_[cell])};
     }
     val_rep guessed_rep = val_rep::obj_ref;
@@ -597,7 +638,7 @@ val<any_rep> slot_ssa_builder::pop_eval(uint32_t bb_id) noexcept {
         const uint32_t pred = bb.in_edges.data[e].pred_bb;
         if (pred < tracked_blocks_) {
             const uint32_t pval = defs_[static_cast<size_t>(pred) * total_slots_ + slot];
-            if (pval != UINT32_MAX) {
+            if (pval < K_LOOKUP_ACTIVE) {
                 const uint32_t res = resolve_alias(pval);
                 if (res < graph_->nodes.size()) {
                     guessed_rep = graph_->nodes[res].rep;
@@ -619,6 +660,8 @@ void slot_ssa_builder::propagate_eval_stack(uint32_t target_bb, uint16_t depth) 
     if (eval_seeded_[target_bb] == 0u) {
         eval_depth_[target_bb] = depth;
         eval_seeded_[target_bb] = 1u;
+    } else if (eval_depth_[target_bb] != depth) {
+        stack_mismatch_ = true;
     }
 }
 
@@ -647,121 +690,41 @@ bool slot_ssa_builder::finalize() noexcept {
             seal_block(b);
         }
     }
-    if (graph_->oom()) return false;
+    if (stack_mismatch_ || graph_->oom()) return false;
 
     if (!alias_retired_.empty()) {
-        size_t idx = alias_retired_.size();
-        while (idx > 0u) {
-            idx -= 1u;
-            const uint32_t u = alias_retired_[idx];
-            const uint32_t mid = alias_next_[u];
-            if (mid < alias_next_.size()) {
-                alias_next_[u] = alias_next_[mid];
-            }
-        }
-        auto map_id = [&](uint32_t& v) noexcept {
-            if (v < alias_next_.size()) {
-                v = alias_next_[v];
-            }
+        payload_subst_table subst{
+            {alias_next_.data(), alias_next_.size()},
+            {alias_retired_.data(), alias_retired_.size()},
+            static_cast<uint32_t>(alias_retired_.size()),
+            false,
         };
-
-        for (size_t i = 0; i < graph_->arg_pool.size(); i += 1u) {
-            map_id(graph_->arg_pool[i]);
-        }
-        for (size_t b = 0; b < graph_->blocks.size(); b += 1u) {
-            for (uint8_t arm = 0; arm < 2u; arm += 1u) {
-                auto& eargs = graph_->blocks[b].edge_args[arm];
-                for (uint32_t k = 0; k < eargs.size; k += 1u) {
-                    map_id(eargs.data[k]);
-                }
-            }
-            auto& bb = graph_->blocks[b];
+        subst.compress();
+        subst.resolve_payload_slots({graph_->arg_pool.data(), graph_->arg_pool.size()});
+        for (auto& bb : graph_->blocks) {
+            subst.resolve_payload_slots(bb.edge_args[0].span());
+            subst.resolve_payload_slots(bb.edge_args[1].span());
             if (!bb.insts.empty()) {
-                const uint32_t last_id = bb.insts.data[bb.insts.size - 1u];
-                auto& term = graph_->nodes[last_id];
+                auto& term = graph_->nodes[bb.insts.data[bb.insts.size - 1u]];
                 if (static_cast<prim_op>(term.op) == prim_op::region_jump) {
                     term.extra_u16 = static_cast<uint16_t>(bb.edge_args[0].size);
                 }
             }
         }
-        for (size_t i = 0; i < graph_->nodes.size(); i += 1u) {
-            auto& n = graph_->nodes[i];
-            const auto op = static_cast<prim_op>(n.op);
-            switch (op) {
-                case prim_op::constant:
-                case prim_op::depend_watch:
-                case prim_op::safepoint_poll:
-                case prim_op::deopt_continue:
-                    break;
-                case prim_op::unary:
-                case prim_op::cast:
-                case prim_op::unbox:
-                case prim_op::box:
-                case prim_op::guard_pred:
-                case prim_op::commit_virt:
-                case prim_op::retain_ref:
-                case prim_op::release_ref:
-                case prim_op::critical_exit:
-                case prim_op::region_branch:
-                case prim_op::span_acquire:
-                case prim_op::span_release:
-                    map_id(n.lhs);
-                    break;
-                case prim_op::binary:
-                case prim_op::divmod_floor:
-                case prim_op::compare:
-                case prim_op::load_field:
-                case prim_op::borrow_pin:
-                case prim_op::critical_enter:
-                    map_id(n.lhs);
-                    map_id(n.rhs);
-                    break;
-                case prim_op::select: {
-                    uint32_t cond_id = unpack_node_aux_u32(n);
-                    map_id(cond_id);
-                    pack_node_aux_u32(n, cond_id);
-                    map_id(n.lhs);
-                    map_id(n.rhs);
-                    break;
-                }
-                case prim_op::guard_epoch:
-                    map_id(n.lhs);
-                    break;
-                case prim_op::store_field:
-                case prim_op::load_indexed:
-                    map_id(n.lhs);
-                    if (n.extra_u16 == 0u) {
-                        map_id(n.rhs);
-                    }
-                    break;
-                case prim_op::store_indexed:
-                    map_id(n.lhs);
-                    break;
-                case prim_op::alloc_virt:
-                case prim_op::region_jump:
-                case prim_op::call_direct:
-                case prim_op::call_frame_pure:
-                    break;
-                case prim_op::stream_kernel:
-                    map_id(n.rhs);
-                    break;
-            }
+        for (auto& n : graph_->nodes) {
+            remap_node_operands(*graph_, n, [&](uint32_t& v) noexcept { v = subst.lookup(v); });
         }
-        for (size_t i = 0; i < graph_->rep_pairs.size(); i += 1u) {
-            map_id(graph_->rep_pairs[i].boxed_id);
-            map_id(graph_->rep_pairs[i].unboxed_id);
+        for (auto& rp : graph_->rep_pairs) {
+            rp.boxed_id = subst.lookup(rp.boxed_id);
+            rp.unboxed_id = subst.lookup(rp.unboxed_id);
         }
-        for (size_t i = 0; i < graph_->local_events.size(); i += 1u) {
-            if (graph_->local_events[i].ssa_val_id != UINT32_MAX) {
-                map_id(graph_->local_events[i].ssa_val_id);
-            }
+        for (auto& ev : graph_->local_events) {
+            if (ev.ssa_val_id != UINT32_MAX) ev.ssa_val_id = subst.lookup(ev.ssa_val_id);
         }
     }
 
-    for (size_t i = 0; i < graph_->local_events.size(); i += 1u) {
-        if (graph_->local_events[i].at_prim_pc == UINT32_MAX) {
-            return false;
-        }
+    for (const auto& ev : graph_->local_events) {
+        if (ev.at_prim_pc == UINT32_MAX) return false;
     }
     return !graph_->oom();
 }
