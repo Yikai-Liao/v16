@@ -1,0 +1,496 @@
+{
+  "schema": "benchkit.index.v1",
+  "project": {
+    "id": "v16-py315",
+    "title": "V16 CPython 3.15 JIT",
+    "repo": "Yikai-Liao/v16",
+    "primary": "v16"
+  },
+  "uarch": "arm64-neoverse-n2",
+  "months": [
+    "2026-12"
+  ],
+  "cases": [
+    {
+      "id": "zero_tax_lifecycle/uncompiled_leaf_exact/pr_core@serial",
+      "operation": "zero_tax_lifecycle",
+      "axes": {
+        "workload": "uncompiled_leaf_exact",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "zero_tax_lifecycle/uncompiled_kw_defaults/pr_core@serial",
+      "operation": "zero_tax_lifecycle",
+      "axes": {
+        "workload": "uncompiled_kw_defaults",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "zero_tax_lifecycle/rejected_generator_coro/pr_core@serial",
+      "operation": "zero_tax_lifecycle",
+      "axes": {
+        "workload": "rejected_generator_coro",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "zero_tax_lifecycle/monitoring_and_trace_recovery/pr_core@serial",
+      "operation": "zero_tax_lifecycle",
+      "axes": {
+        "workload": "monitoring_and_trace_recovery",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "zero_tax_lifecycle/sync_compile_latency/pr_core@serial",
+      "operation": "zero_tax_lifecycle",
+      "axes": {
+        "workload": "sync_compile_latency",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "zero_tax_lifecycle/subpage_reclaim_churn/pr_core@serial",
+      "operation": "zero_tax_lifecycle",
+      "axes": {
+        "workload": "subpage_reclaim_churn",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "scalar_algebra/int64_multiword_mix/pr_core@serial",
+      "operation": "scalar_algebra",
+      "axes": {
+        "workload": "int64_multiword_mix",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "scalar_algebra/floor_divmod_int_and_f64/pr_core@serial",
+      "operation": "scalar_algebra",
+      "axes": {
+        "workload": "floor_divmod_int_and_f64",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "scalar_algebra/f64_ieee_signed_zero_nan/pr_core@serial",
+      "operation": "scalar_algebra",
+      "axes": {
+        "workload": "f64_ieee_signed_zero_nan",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "scalar_algebra/cast_2p53_and_u64_narrow/pr_core@serial",
+      "operation": "scalar_algebra",
+      "axes": {
+        "workload": "cast_2p53_and_u64_narrow",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "scalar_algebra/branch_join_rep_duality/pr_core@serial",
+      "operation": "scalar_algebra",
+      "axes": {
+        "workload": "branch_join_rep_duality",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "scalar_algebra/ext_locals_128/pr_core@serial",
+      "operation": "scalar_algebra",
+      "axes": {
+        "workload": "ext_locals_128",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "scalar_algebra/libm_frame_pure/pr_core@serial",
+      "operation": "scalar_algebra",
+      "axes": {
+        "workload": "libm_frame_pure",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "callable_dispatch/sig_table_tuple_ret/pr_core@serial",
+      "operation": "callable_dispatch",
+      "axes": {
+        "workload": "sig_table_tuple_ret",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "callable_dispatch/sig_table_12arg_slot4_generic/pr_core@serial",
+      "operation": "callable_dispatch",
+      "axes": {
+        "workload": "sig_table_12arg_slot4_generic",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "callable_dispatch/sig_table_mutual_recursion/pr_core@serial",
+      "operation": "callable_dispatch",
+      "axes": {
+        "workload": "sig_table_mutual_recursion",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "callable_dispatch/staticmethod_classmethod_closure/pr_core@serial",
+      "operation": "callable_dispatch",
+      "axes": {
+        "workload": "staticmethod_classmethod_closure",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "callable_dispatch/inherited_method_dedup/pr_core@serial",
+      "operation": "callable_dispatch",
+      "axes": {
+        "workload": "inherited_method_dedup",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "callable_dispatch/pic_non_self_2_4_8way/pr_core@serial",
+      "operation": "callable_dispatch",
+      "axes": {
+        "workload": "pic_non_self_2_4_8way",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "object_layout_sroa/plain_split_dict_chain/pr_core@serial",
+      "operation": "object_layout_sroa",
+      "axes": {
+        "workload": "plain_split_dict_chain",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "object_layout_sroa/slotted_dataclass/pr_core@serial",
+      "operation": "object_layout_sroa",
+      "axes": {
+        "workload": "slotted_dataclass",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "object_layout_sroa/optional_none_narrow/pr_core@serial",
+      "operation": "object_layout_sroa",
+      "axes": {
+        "workload": "optional_none_narrow",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "object_layout_sroa/property_descriptor/pr_core@serial",
+      "operation": "object_layout_sroa",
+      "axes": {
+        "workload": "property_descriptor",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "object_layout_sroa/virtual_obj_zero_escape/pr_core@serial",
+      "operation": "object_layout_sroa",
+      "axes": {
+        "workload": "virtual_obj_zero_escape",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "object_layout_sroa/virtual_obj_cold_escape_alias/pr_core@serial",
+      "operation": "object_layout_sroa",
+      "axes": {
+        "workload": "virtual_obj_cold_escape_alias",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "object_layout_sroa/comprehension_2level_deforest/pr_core@serial",
+      "operation": "object_layout_sroa",
+      "axes": {
+        "workload": "comprehension_2level_deforest",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "container_bytes_str/list_indexed_stack/pr_core@serial",
+      "operation": "container_bytes_str",
+      "axes": {
+        "workload": "list_indexed_stack",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "container_bytes_str/tuple_unpack_records/pr_core@serial",
+      "operation": "container_bytes_str",
+      "axes": {
+        "workload": "tuple_unpack_records",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "container_bytes_str/dict_watched_and_churn/pr_core@serial",
+      "operation": "container_bytes_str",
+      "axes": {
+        "workload": "dict_watched_and_churn",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "container_bytes_str/combinator_enumerate_zip/pr_core@serial",
+      "operation": "container_bytes_str",
+      "axes": {
+        "workload": "combinator_enumerate_zip",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "container_bytes_str/bytes_bytearray_bitstream/pr_core@serial",
+      "operation": "container_bytes_str",
+      "axes": {
+        "workload": "bytes_bytearray_bitstream",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "container_bytes_str/unicode_ascii_utf8/pr_core@serial",
+      "operation": "container_bytes_str",
+      "axes": {
+        "workload": "unicode_ascii_utf8",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "strip_simd/pep3118_f64/short_64@serial",
+      "operation": "strip_simd",
+      "axes": {
+        "workload": "pep3118_f64",
+        "regime": "short_64"
+      }
+    },
+    {
+      "id": "strip_simd/pep3118_f64/strip_256k@serial",
+      "operation": "strip_simd",
+      "axes": {
+        "workload": "pep3118_f64",
+        "regime": "strip_256k"
+      }
+    },
+    {
+      "id": "strip_simd/pep3118_f32/pr_core@serial",
+      "operation": "strip_simd",
+      "axes": {
+        "workload": "pep3118_f32",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "strip_simd/pep3118_narrow_ints_bitmap/pr_core@serial",
+      "operation": "strip_simd",
+      "axes": {
+        "workload": "pep3118_narrow_ints_bitmap",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "strip_simd/pep3118_f64/inplace_alias@serial",
+      "operation": "strip_simd",
+      "axes": {
+        "workload": "pep3118_f64",
+        "regime": "inplace_alias"
+      }
+    },
+    {
+      "id": "strip_simd/pep3118_f64/hazard_overlap@serial",
+      "operation": "strip_simd",
+      "axes": {
+        "workload": "pep3118_f64",
+        "regime": "hazard_overlap"
+      }
+    },
+    {
+      "id": "strip_simd/pep3118_f64/strided_2d@serial",
+      "operation": "strip_simd",
+      "axes": {
+        "workload": "pep3118_f64",
+        "regime": "strided_2d"
+      }
+    },
+    {
+      "id": "strip_simd/pylist_int_exact_acc/pr_core@serial",
+      "operation": "strip_simd",
+      "axes": {
+        "workload": "pylist_int_exact_acc",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "strip_simd/pylist_f64_map_seq_sum/pr_core@serial",
+      "operation": "strip_simd",
+      "axes": {
+        "workload": "pylist_f64_map_seq_sum",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "deopt_exceptions/strip_midlane_buffer_raii/pr_core@serial",
+      "operation": "deopt_exceptions",
+      "axes": {
+        "workload": "strip_midlane_buffer_raii",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "deopt_exceptions/widened_cutpoint_steady_post_widen/pr_core@serial",
+      "operation": "deopt_exceptions",
+      "axes": {
+        "workload": "widened_cutpoint_steady_post_widen",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "deopt_exceptions/thrash_demote_stop_loss/pr_core@serial",
+      "operation": "deopt_exceptions",
+      "axes": {
+        "workload": "thrash_demote_stop_loss",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "deopt_exceptions/intra_fn_try_except_finally/pr_core@serial",
+      "operation": "deopt_exceptions",
+      "axes": {
+        "workload": "intra_fn_try_except_finally",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "deopt_exceptions/uncaught_tb_plain_closure/pr_core@serial",
+      "operation": "deopt_exceptions",
+      "axes": {
+        "workload": "uncaught_tb_plain_closure",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "canonical_suites/awfy_deltablue/pr_core@serial",
+      "operation": "canonical_suites",
+      "axes": {
+        "workload": "awfy_deltablue",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "canonical_suites/awfy_bounce/pr_core@serial",
+      "operation": "canonical_suites",
+      "axes": {
+        "workload": "awfy_bounce",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "canonical_suites/awfy_towers/pr_core@serial",
+      "operation": "canonical_suites",
+      "axes": {
+        "workload": "awfy_towers",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "canonical_suites/awfy_mandelbrot/pr_core@serial",
+      "operation": "canonical_suites",
+      "axes": {
+        "workload": "awfy_mandelbrot",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "canonical_suites/clbg_nbody/pr_core@serial",
+      "operation": "canonical_suites",
+      "axes": {
+        "workload": "clbg_nbody",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "canonical_suites/clbg_spectral_norm/pr_core@serial",
+      "operation": "canonical_suites",
+      "axes": {
+        "workload": "clbg_spectral_norm",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "canonical_suites/clbg_binarytrees/pr_core@serial",
+      "operation": "canonical_suites",
+      "axes": {
+        "workload": "clbg_binarytrees",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "canonical_suites/clbg_fannkuch/pr_core@serial",
+      "operation": "canonical_suites",
+      "axes": {
+        "workload": "clbg_fannkuch",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "canonical_suites/polybench_jacobi2d/pr_core@serial",
+      "operation": "canonical_suites",
+      "axes": {
+        "workload": "polybench_jacobi2d",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "realworld_composites/crown_v7_pipeline/pr_core@serial",
+      "operation": "realworld_composites",
+      "axes": {
+        "workload": "crown_v7_pipeline",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "realworld_composites/json_recursive_parser/pr_core@serial",
+      "operation": "realworld_composites",
+      "axes": {
+        "workload": "json_recursive_parser",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "realworld_composites/tessera_keyed_sort/pr_core@serial",
+      "operation": "realworld_composites",
+      "axes": {
+        "workload": "tessera_keyed_sort",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "realworld_composites/binary_vlq_smf_codec/pr_core@serial",
+      "operation": "realworld_composites",
+      "axes": {
+        "workload": "binary_vlq_smf_codec",
+        "regime": "pr_core"
+      }
+    },
+    {
+      "id": "realworld_composites/csr_graph_dijkstra/pr_core@serial",
+      "operation": "realworld_composites",
+      "axes": {
+        "workload": "csr_graph_dijkstra",
+        "regime": "pr_core"
+      }
+    }
+  ],
+  "updated_at": "2026-12-12T07:29:18.506Z"
+}
