@@ -28,46 +28,16 @@ The [proposed internal ABI](prim-ir-and-abi.md#4-dual-language-standard-layout-b
 
 ## 2. C++20 Graph Verifier and Stepper Contract (`cpp/include/substrate/prim/stepper.hpp`) (D10)
 
-```cpp
-// SPDX-License-Identifier: MIT
-#pragma once
+Use the [stepper header](https://github.com/Yikai-Liao/v16/blob/e2343cbc40a13ee2544f18f867a128b70a7bec10/cpp/include/substrate/prim/stepper.hpp#L77-L131) as the declaration authority. Verify the optimized graph against its immutable source and the selected runtime's threading contract. Reject an invalid graph before emission. Start recovery from the explicit cutpoint, cursor and invocation context. The host owns the activation, live bindings and exception state. Keep CPython layouts out of the substrate.
 
-#include <cstdint>
-#include "substrate/abi.hpp"
-#include "substrate/debug.hpp"
+| Result | Obligation at the cold caller |
+|---|---|
+| `returned` | Consume one owned host result. |
+| `raised` | Propagate the actual pending exception. Never replay the operation. |
+| `aborted` | Terminate the diagnostic run and clean up its live state. |
+| `at_block` | Accept the prepared unit-local block transfer and its resources. |
 
-namespace v16::prim {
-
-struct prim_graph;
-
-struct verify_diag {
-    uint32_t bad_node_id;
-    uint16_t rule_code;
-    uint16_t aux;
-};
-
-// Check emitted transfers, effect order and exits before code generation.
-[[nodiscard]] bool verify_graph(const prim_graph& graph,
-                                verify_diag* out_diag) noexcept;
-
-// The host owns the activation, live bindings and error state. No layout crosses this boundary.
-struct resume_host;
-enum class resume_status : uint8_t { returned = 0, raised = 1, aborted = 2, at_block = 3 };
-struct resume_result {
-    resume_status status;
-    uint32_t bb_id;   // Unit-local destination only for at_block, zero otherwise
-    uint64_t obj_ref; // Owned only for returned, zero otherwise
-};
-
-// Continue from the first uncommitted event or dispatch an existing fault.
-[[nodiscard]] resume_result resume_boxed(
-    step_cursor* cursor,
-    resume_host& host,
-    const step_observer* observer = nullptr,
-    uint64_t* out_steps = nullptr) noexcept;
-
-} // namespace v16::prim
-```
+Only `returned` carries an object. Only `at_block` carries a destination. Zero unused result fields and check the tag before interpreting either field. Block zero is a valid ID.
 
 Only [D5](runtime-and-deopt.md#return-to-a-native-block) may return `at_block`. The invocation context binds the allowed destinations. Check offsets and calling convention on each ABI. The private stepper result is distinct from a compiled function result. An IR-only stepping session continues in the stepper and cannot transfer to unobserved code.
 
