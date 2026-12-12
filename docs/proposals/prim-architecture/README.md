@@ -124,13 +124,9 @@ cpp/
         │   ├── registry.cpp         # Passive watchers, pre-import scan, pending_overflow drain, dep_snapshot locked strong refs, pin_count cascade reclaim
         │   ├── dispatch.cpp         # jit_vectorcall, 4-slot sig_table, tuple_ret_abi, compiling_latch, safepoint_poll dep_epoch re-check
         │   └── deopt_bridge.cpp     # resume_host activation, span_guard, exception dispatch and Python callbacks
-        └── lift/                    # Single active per-wheel minor-version lifter (zero cross-version #ifdef tangles)
-            ├── lift_common.hpp      # co_exceptiontable -> exc_range parser and PEP 659 / PEP 709 pattern helpers
-            ├── py312.cpp            # CPython 3.12 single-pass bytecode lifter (~170 lines)
-            ├── py313.cpp            # CPython 3.13 / 3.13t single-pass bytecode lifter (~170 lines)
-            ├── py314.cpp            # CPython 3.14 / 3.14t single-pass bytecode lifter (~170 lines)
-            ├── py315.cpp            # CPython 3.15 / 3.15t single-pass bytecode lifter (~170 lines)
-            └── py316.cpp            # CPython 3.16 / 3.16t single-pass bytecode lifter (~170 lines)
+        └── lift/                    # One shared lifter, one version adapter selected at build time
+            ├── lift_common.hpp      # Ordered builder actions, stack, control flow and recovery events
+            └── py312..316.cpp       # Per-minor decode, host semantics and capability differences
 
 python/v16/                          # Zero Core C++ SLOC thin user wrapper and offline symbol/diagnostic layer
 ├── __init__.py                      # Top-level 7-function API: enable, disable, is_enabled, disabled, inspect, stats, verify
@@ -142,13 +138,16 @@ python/v16/                          # Zero Core C++ SLOC thin user wrapper and 
 
 **Retired Legacy Monoliths and Dead Subsystems**: Replaces and retires `flat_ssa/*` (`flat_ssa.{hpp,cpp}`), `py_runtime.hpp`, `swar_object.{hpp,cpp}`, `watcher_graph*.{hpp,cpp}`, `entry_stub_table.{hpp,cpp}`, `ic_recipe.{hpp,cpp}`, `jit_dispatch.cpp`, `inline_cache.cpp`, `abi_layout.hpp`, `mixed_compiler.hpp`, `tiled_loops.hpp`, `unboxed_recursion.hpp`, `vec_loop_pass.hpp`, `parallel_exec.{hpp,cpp}` (`unipar`), and `diag_ledger.{hpp,cpp}`.
 
-## 5. Full-Stack Core SLOC and Boundary Budget (vs `origin/main` @ `ff7c82a`)
+## 5. Full-Stack Core SLOC and Boundary Budget
 
-| Layer / Subsystem | Modules Included | `ff7c82a` AST Core SLOC | Target AST Core SLOC | Target Physical Lines | Compiler & Boundary Redlines |
-|---|---|---:|---:|---:|---|
-| **`v16_substrate` (`v16::prim` + `v16::substrate`)** | `abi.hpp`, `debug.hpp`, `prim/*` (`ops.def`, `slot_ssa_builder`, `rep_pair_table`, GVN/LICM/SROA, `borrow_kind`, `verify_graph`, `resume_boxed`), `mach/*` (`Unified64`, `reg_alloc`, ARM64/x86-64 scalar & SIMD), `simd/*` (Highway 1.4.0), `runtime/{code_pool, sym_table}` | `4,786` (`policy.toml` cap `7,500`) | `~6,400–6,900` | `~9,720` | `-UPy_BUILD_CORE`, zero `<Python.h>`, `nm -u` enforces **`0` `Py*` / `_Py*` symbols** |
-| **`v16` Public Host Runtime (`v16::py`)** | `module.cpp`, `runtime/{compat.hpp, manifest.cpp, registry.hpp, registry.cpp, dispatch.cpp, deopt_bridge.cpp}` | *(part of `16,641`)* | `~620–720` | `~740` | `-UPy_BUILD_CORE -Wall -Wextra -Werror -pedantic-errors`; `stria::flat_map` only |
-| **`v16` Per-Minor Bytecode Lifters** | `lift/lift_common.hpp` + `lift/py312..316.cpp` (`~170` lines × 5 minor versions; 1 compiled per wheel) | *(part of `16,641`)* | `~850–980` (all 5) | `~850` (`~170` active/wheel) | `-UPy_BUILD_CORE -Wall -Wextra -Werror -pedantic-errors`; zero cross-version `#ifdef` |
-| **`v16` Optional Core Island** | `cpython_core_island.cpp` (`3.14 ~ 3.16`: `PyDictValues` descriptor, `_Py_TryIncrefCompare`, `active_monitors` 16B bitmap, `_Py_HandlePending`, `_PyEval_AddPendingCall`; 15-line stub otherwise) | *(part of `16,641`)* | `~130–180` | `~150` | Sole `Py_BUILD_CORE` `SOLE_CORE_ISLAND`; sole owner of any audited private frame operations |
-| **`python/v16/` Offline Tooling** | `__init__.py`, `_options.py`, `cli.py`, `debug.py` (`pprof`/`JITDUMP`/`trace_prim`), `_lldb.py` | `0` Core C++ | **`0` Core C++** | `~280` Python | Zero hot-path residency; writes profiles to `~/.cache/v16/profiles/` |
-| **Total Core Engine (`cpp/`)** | **Full method JIT + 4-slot `sig_table` + strip-SIMD + `prim::resume_boxed` + zero-tax observability** | **`21,427`** (`policy.toml` cap `27,500`) | **`~8,000–8,800`** | **`~11,460` full-tree `cpp/`** (`~10,780` active/wheel) | **`> 58%` net AST Core SLOC reduction; zero runtime LLVM, zero `unipar`, zero background threads** |
+Measure all versions in the repository with `bun run --silent tools code origin/main --text` under [the current counting rules](../../../policy.toml). At [`1317809`](https://github.com/Yikai-Liao/v16/tree/1317809226218cccedd336d790f9aa12aa8f3b2d) the 22,688 Core lines comprise 5,726 substrate and 16,962 V16 lines including the retiring compiler. The ranges below are planning targets. The policy defines the counted paths and boundaries.
+
+| Owner | Target Core SLOC | Included work |
+|---|---:|---|
+| Language-neutral substrate | 6,400–6,900 | Graph, optimizer, ownership, verifier, stepper, both machine backends, Highway, code and symbol lifetime. No Python headers or symbols. |
+| Public host | 620–720 | Module, compatibility and helper contracts, registry, dispatch, activation and exception bridge |
+| [Lifter and version adapters](prim-ir-and-abi.md#one-lifter-for-different-hosts) | 850–980 | Shared source actions plus **all** minor-specific files even when only one is built |
+| D6 island | 130–180 | Only owner of private frame and stack operations. Include unavailable-build paths. |
+| Total | 8,000–8,780 | Sum of the four ranges. Report Python tooling, generated code and proof artifacts separately. |
+
+Keeping every substrate line would leave **674–1,174** net additions there. No evidence yet establishes that the complete design fits. At each implementation step show retained, removed and new code by layer, including coexistence during migration. Price the working subset before expanding it. Share lowering and recovery rules first. Drop unprofitable optional variants before relaxing any compatibility or verification obligation. Moving logic to generated files or Python does not remove its maintenance cost.
