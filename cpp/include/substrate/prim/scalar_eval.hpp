@@ -4,6 +4,7 @@
 // Single pure scalar evaluation authority for v16::prim constant folding and resume_boxed (D1/D20).
 // Leaks zero Python, Highway, or OS headers.
 
+#include <cmath>
 #include <cstdint>
 #include "substrate/abi.hpp"
 
@@ -23,6 +24,34 @@ struct scalar_eval_res {
     v16_val_slot  val{};
 };
 
+[[nodiscard]] constexpr int64_t floordiv_i64_nonzero(int64_t a, int64_t b) noexcept {
+    if (b == -1) return (a == INT64_MIN) ? 0 : -a;
+    int64_t       q = a / b;
+    const int64_t r = a % b;
+    if (r != 0 && ((r ^ b) < 0)) --q;
+    return q;
+}
+[[nodiscard]] constexpr int64_t mod_i64_nonzero(int64_t a, int64_t b) noexcept {
+    if (b == -1) return 0;
+    int64_t r = a % b;
+    if (r != 0 && ((r ^ b) < 0)) r += b;
+    return r;
+}
+[[nodiscard]] inline double floordiv_f64_nonzero(double a, double b) noexcept {
+    if (std::isnan(a) || std::isnan(b)) [[unlikely]] return a + b;
+    const double mod = std::fmod(a, b);
+    double       div = (a - mod) / b;
+    if (mod != 0.0 && ((b < 0.0) != (mod < 0.0))) div -= 1.0;
+    if (div == 0.0) return std::copysign(0.0, a / b);
+    const double fd = std::floor(div);
+    return (div - fd > 0.5) ? (fd + 1.0) : fd;
+}
+[[nodiscard]] inline double mod_f64_nonzero(double a, double b) noexcept {
+    if (std::isnan(a) || std::isnan(b)) [[unlikely]] return a + b;
+    const double mod = std::fmod(a, b);
+    if (mod == 0.0) return std::copysign(0.0, b);
+    return (!std::isnan(mod) && ((b < 0.0) != (mod < 0.0))) ? (mod + b) : mod;
+}
 [[nodiscard]] double cpython_hypot(double x, double y) noexcept;
 [[nodiscard]] constexpr bool try_i64_to_f64_exact(int64_t x, double& f) noexcept {
     return x >= -MAX_EXACT_F64_INT && x <= MAX_EXACT_F64_INT && (f = static_cast<double>(x), true);

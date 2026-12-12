@@ -601,16 +601,13 @@ inline PyObject* v16_rt_incref(PyObject* o) noexcept { Py_XINCREF(o); return o; 
 inline int64_t   v16_rt_decref(PyObject* o) noexcept { Py_XDECREF(o); return 0; }
 
 inline int64_t v16_rt_floordiv_i64(int64_t a, int64_t b) noexcept {
-    using namespace v16::prim;
-    return eval_scalar_prim(scalar_op::i64_floordiv, {.i64 = a}, {.i64 = b}).val.i64;
+    return v16::prim::floordiv_i64_nonzero(a, b);
 }
 inline int64_t v16_rt_mod_i64(int64_t a, int64_t b) noexcept {
-    using namespace v16::prim;
-    return eval_scalar_prim(scalar_op::i64_mod, {.i64 = a}, {.i64 = b}).val.i64;
+    return v16::prim::mod_i64_nonzero(a, b);
 }
 inline double v16_rt_float_floordiv(double a, double b) noexcept {
-    using namespace v16::prim;
-    return eval_scalar_prim(scalar_op::f64_floordiv, {.f64 = a}, {.f64 = b}).val.f64;
+    return v16::prim::floordiv_f64_nonzero(a, b);
 }
 inline double v16_rt_pow_f64(double a, double b, int64_t* status_out) noexcept {
     if (b == 0.0) { *status_out = 0; return 1.0; }
