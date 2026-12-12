@@ -1,0 +1,96 @@
+{
+  "schema": "benchkit.index.v1",
+  "project": {
+    "id": "v16-py315t",
+    "title": "V16 CPython 3.15t JIT",
+    "repo": "Yikai-Liao/v16",
+    "primary": "v16"
+  },
+  "uarch": "arm64-unknown",
+  "months": [
+    "2026-12"
+  ],
+  "cases": [
+    {
+      "id": "free_threading_315t/ft_thread_owned_elision/ft_core@t4",
+      "operation": "free_threading_315t",
+      "axes": {
+        "workload": "ft_thread_owned_elision",
+        "regime": "ft_core"
+      }
+    },
+    {
+      "id": "free_threading_315t/ft_thread_owned_elision/ft_core@serial",
+      "operation": "free_threading_315t",
+      "axes": {
+        "workload": "ft_thread_owned_elision",
+        "regime": "ft_core"
+      }
+    },
+    {
+      "id": "free_threading_315t/ft_shared_readonly_ic/ft_core@t4",
+      "operation": "free_threading_315t",
+      "axes": {
+        "workload": "ft_shared_readonly_ic",
+        "regime": "ft_core"
+      }
+    },
+    {
+      "id": "free_threading_315t/ft_shared_readonly_ic/ft_core@serial",
+      "operation": "free_threading_315t",
+      "axes": {
+        "workload": "ft_shared_readonly_ic",
+        "regime": "ft_core"
+      }
+    },
+    {
+      "id": "free_threading_315t/ft_shared_critical_suspend/ft_core@t4",
+      "operation": "free_threading_315t",
+      "axes": {
+        "workload": "ft_shared_critical_suspend",
+        "regime": "ft_core"
+      }
+    },
+    {
+      "id": "free_threading_315t/ft_shared_critical_suspend/ft_core@serial",
+      "operation": "free_threading_315t",
+      "axes": {
+        "workload": "ft_shared_critical_suspend",
+        "regime": "ft_core"
+      }
+    },
+    {
+      "id": "free_threading_315t/ft_c_ext_boundary_mix/ft_core@t4",
+      "operation": "free_threading_315t",
+      "axes": {
+        "workload": "ft_c_ext_boundary_mix",
+        "regime": "ft_core"
+      }
+    },
+    {
+      "id": "free_threading_315t/ft_c_ext_boundary_mix/ft_core@serial",
+      "operation": "free_threading_315t",
+      "axes": {
+        "workload": "ft_c_ext_boundary_mix",
+        "regime": "ft_core"
+      }
+    },
+    {
+      "id": "free_threading_315t/ft_compile_pinned_callee_stw/ft_core@t4",
+      "operation": "free_threading_315t",
+      "axes": {
+        "workload": "ft_compile_pinned_callee_stw",
+        "regime": "ft_core"
+      }
+    },
+    {
+      "id": "free_threading_315t/ft_compile_pinned_callee_stw/ft_core@serial",
+      "operation": "free_threading_315t",
+      "axes": {
+        "workload": "ft_compile_pinned_callee_stw",
+        "regime": "ft_core"
+      }
+    }
+  ],
+  "updated_at": "2026-12-12T11:40:00.118Z"
+}
