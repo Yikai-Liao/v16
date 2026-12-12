@@ -180,8 +180,8 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         code_obj->co_localsplusnames && PyTuple_GET_SIZE(code_obj->co_localsplusnames) > 0 &&
         rt::py_unicode_sv(PyTuple_GET_ITEM(code_obj->co_localsplusnames, 0)) == "self";
     dct8::lexical_scope outer_scope;
-    CompileArena outer_arena(outer_scope);
-    ArenaVec<int32_t> attr_nidxs(outer_arena);
+    compile_arena outer_arena(outer_scope);
+    arena_vec<int32_t> attr_nidxs(outer_arena);
     uint64_t pre_defs = 0, must_pyslot_mask = 0, root_join_live = 0;
     bool has_br = false, mut = false;
     const Py_ssize_t n_nm = code_obj->co_names ? PyTuple_GET_SIZE(code_obj->co_names) : 0;
@@ -222,8 +222,8 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         }
     }
 
-    ArenaHashSet<std::string_view> mut_attrs(outer_arena);
-    ArenaVec<uint8_t> mut_params(outer_arena);
+    arena_hash_set<std::string_view> mut_attrs(outer_arena);
+    arena_vec<uint8_t> mut_params(outer_arena);
     if (!mut_params.resize_zeroed(static_cast<size_t>(nargs))) {
         unit->error = "ARENA_OOM";
         return unit;
@@ -256,7 +256,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
     for (int attempt = 0; attempt < 7; ++attempt) {
         if (attempt > 0) unit->reset_for_retry();
         dct8::lexical_scope attempt_scope;
-        CompileArena attempt_arena(attempt_scope);
+        compile_arena attempt_arena(attempt_scope);
 
         ScopedMixedCompiler comp_holder(
             attempt_arena, func_obj, code_obj, *unit, box_joins, en_sroa, inspect_mode);
@@ -338,7 +338,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
             comp.mp.br_cmp_imm(CondCode::Le, comp.v_depth_rem, 0, lbl_rec_err, comp.cur_line);
         }
 
-        ArenaVec<BVal> init_args(attempt_arena);
+        arena_vec<BVal> init_args(attempt_arena);
         if (!init_args.resize(static_cast<size_t>(nargs))) {
             unit->error = "ARENA_OOM";
             return unit;
@@ -678,7 +678,7 @@ std::shared_ptr<CompiledPyUnit> compile_python_function(
         const bool need_py_frame = comp.num_pyslots > 0;
         if (need_py_frame) {
             const uint32_t fln = uint32_t(code_obj->co_firstlineno);
-            ArenaVec<MachInst> pro(attempt_arena);
+            arena_vec<MachInst> pro(attempt_arena);
             uint16_t z = comp.mp.new_vreg(false), sa = comp.mp.new_vreg(false);
             if (!pro.push_back(MachInst{.op = MachOp::MovImm64, .dst = z,
                                         .imm64 = 0, .py_line = fln}) ||

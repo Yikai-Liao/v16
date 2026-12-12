@@ -5,7 +5,7 @@
 // ============================================================================
 
 #include "py_runtime.hpp"
-#include "substrate/compile_arena.hpp"
+#include "substrate/runtime/arena.hpp"
 #include "v16/watcher_graph.hpp"
 
 #include <cstdio>
@@ -275,9 +275,9 @@ inline bool is_inlineable_callee_shape(PyFunctionObject* fn, PyCodeObject* co, i
 }
 
 inline void scan_mutations(
-    v16::substrate::CompileArena& arena,
-    PyFunctionObject* fn, int depth, v16::substrate::ArenaHashSet<std::string_view>& mut_attrs,
-    v16::substrate::ArenaVec<uint8_t>& mut_params, bool& has_self_rec,
+    v16::substrate::compile_arena& arena,
+    PyFunctionObject* fn, int depth, v16::substrate::arena_hash_set<std::string_view>& mut_attrs,
+    v16::substrate::arena_vec<uint8_t>& mut_params, bool& has_self_rec,
     PyTypeObject* self_tp = nullptr, bool* out_has_external_call = nullptr) noexcept {
     if (!fn || depth > 3) {
         if (out_has_external_call) *out_has_external_call = true;
@@ -378,12 +378,12 @@ inline void scan_mutations(
     });
 }
 
-inline v16::substrate::ArenaVec<uint8_t> prescan_float_accumulators(
-    v16::substrate::CompileArena& arena, PyCodeObject* co) noexcept {
+inline v16::substrate::arena_vec<uint8_t> prescan_float_accumulators(
+    v16::substrate::compile_arena& arena, PyCodeObject* co) noexcept {
     const int nloc = co->co_nlocalsplus;
-    v16::substrate::ArenaVec<uint8_t> out(arena);
+    v16::substrate::arena_vec<uint8_t> out(arena);
     if (nloc <= 0 || !out.resize_zeroed(size_t(nloc))) return out;
-    v16::substrate::ArenaVec<uint8_t> int_st(arena), flt_op(arena), int_only(arena);
+    v16::substrate::arena_vec<uint8_t> int_st(arena), flt_op(arena), int_only(arena);
     if (!int_st.resize_zeroed(size_t(nloc)) || !flt_op.resize_zeroed(size_t(nloc)) || !int_only.resize_zeroed(size_t(nloc))) {
         return out;
     }

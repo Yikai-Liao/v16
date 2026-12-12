@@ -1,6 +1,6 @@
 #include "../src/substrate/reg_alloc.hpp"
 #include "mach_oracle.hpp"
-#include "substrate/compile_arena.hpp"
+#include "substrate/runtime/arena.hpp"
 #include "substrate/substrate.hpp"
 
 #if defined(__APPLE__) || defined(__linux__)
@@ -311,7 +311,7 @@ void check_no_nops(const CompiledArtifact& art, const InspectArtifact& ins) {
     }
 }
 
-MachProgram build_loop_sum_program(CompileArena& arena) {
+MachProgram build_loop_sum_program(compile_arena& arena) {
     MachProgram p(arena);
     p.num_params = 1;
     const uint16_t v_n = p.new_vreg(false);
@@ -341,7 +341,7 @@ MachProgram build_loop_sum_program(CompileArena& arena) {
     return p;
 }
 
-MachProgram build_full_fp_cold_and_6arg_program(CompileArena& arena) {
+MachProgram build_full_fp_cold_and_6arg_program(compile_arena& arena) {
     MachProgram p(arena);
     p.num_params = 2; // (double* ptr, int64_t n)
     const FrameSlot slot_pair = p.alloc_slot(16);
@@ -422,7 +422,7 @@ MachProgram build_full_fp_cold_and_6arg_program(CompileArena& arena) {
     return p;
 }
 
-MachProgram build_recursive_fib_program(CompileArena& arena) {
+MachProgram build_recursive_fib_program(compile_arena& arena) {
     MachProgram p(arena);
     p.num_params = 1;
     const uint16_t v_n = p.new_vreg(false);
@@ -446,7 +446,7 @@ MachProgram build_recursive_fib_program(CompileArena& arena) {
 
 // Exercises unsigned CondCode, ShiftImmI64 (Shl/ShrU/Sar), AndImmI64 (-4194304 chunk mask),
 // LoadU16, StoreU8, and pinned R_TLS (`rbx` on x86_64, `x19` on ARM64).
-MachProgram build_v2_extensions_program(CompileArena& arena) {
+MachProgram build_v2_extensions_program(compile_arena& arena) {
     MachProgram p(arena);
     p.num_params = 4; // (uint8_t* card_buf, uint16_t* u16_ptr, int64_t* slot_buf, uint64_t val)
     const uint16_t v_cards = p.new_vreg(false);
@@ -514,7 +514,7 @@ MachProgram build_v2_extensions_program(CompileArena& arena) {
     return p;
 }
 
-MachProgram build_twelve_arg_caller(CompileArena& arena) {
+MachProgram build_twelve_arg_caller(compile_arena& arena) {
     MachProgram p(arena);
     p.num_params = 0;
     const uint16_t c12 =
@@ -534,8 +534,8 @@ MachProgram build_twelve_arg_caller(CompileArena& arena) {
 }
 
 void test_compile_arena_contracts() {
-    static_assert(std::is_trivially_destructible_v<CompileArena>,
-                  "CompileArena must be trivially destructible");
+    static_assert(std::is_trivially_destructible_v<compile_arena>,
+                  "compile_arena must be trivially destructible");
     static_assert(std::is_trivially_destructible_v<MachProgram>,
                   "MachProgram must be trivially destructible");
     static_assert(!std::is_copy_constructible_v<ExecutableCode>,
@@ -547,7 +547,7 @@ void test_compile_arena_contracts() {
 
     {
         dct8::lexical_scope scope;
-        CompileArena arena(scope, 256);
+        compile_arena arena(scope, 256);
         V16_CHECK(!arena.oom());
         V16_CHECK(arena.alloc_bytes(0, 64) == nullptr);
         V16_CHECK(!arena.oom());
@@ -562,24 +562,24 @@ void test_compile_arena_contracts() {
     }
     {
         dct8::lexical_scope scope;
-        CompileArena arena(scope, 1024);
+        compile_arena arena(scope, 1024);
         V16_CHECK(arena.alloc_bytes(16, 0) == nullptr && arena.oom());
     }
     {
         dct8::lexical_scope scope;
-        CompileArena arena(scope, 1024);
+        compile_arena arena(scope, 1024);
         V16_CHECK(arena.alloc_bytes(16, 3) == nullptr && arena.oom());
     }
     {
         dct8::lexical_scope scope;
-        CompileArena arena(scope, 64);
+        compile_arena arena(scope, 64);
         V16_CHECK(arena.alloc_bytes(64, 128) == nullptr && arena.oom());
     }
 
     {
         dct8::lexical_scope scope;
-        CompileArena arena(scope, 4096);
-        ArenaVec<int32_t> v(arena);
+        compile_arena arena(scope, 4096);
+        arena_vec<int32_t> v(arena);
         for (int32_t i = 0; i < 20; ++i) V16_CHECK(v.push_back(i));
         V16_CHECK(v.size() == 20);
         const size_t used_before = arena.bytes_used();
@@ -597,8 +597,8 @@ void test_compile_arena_contracts() {
 
     {
         dct8::lexical_scope scope;
-        CompileArena arena(scope, 8192);
-        ArenaHashMap<std::string_view, int> sm(arena);
+        compile_arena arena(scope, 8192);
+        arena_hash_map<std::string_view, int> sm(arena);
         V16_CHECK(sm.insert("alpha", 1));
         V16_CHECK(sm.insert("beta", 2));
         V16_CHECK(sm.insert("alpha", 42));
@@ -607,7 +607,7 @@ void test_compile_arena_contracts() {
         V16_CHECK(sm.find("beta") && *sm.find("beta") == 2);
         V16_CHECK(sm.find("gamma") == nullptr);
 
-        ArenaHashMap<uint64_t, uint64_t> im(arena);
+        arena_hash_map<uint64_t, uint64_t> im(arena);
         for (uint64_t k = 0; k < 40; ++k) V16_CHECK(im.insert(k * 13u + 7u, k * k));
         V16_CHECK(im.size() == 40);
         uint64_t sum_v = 0;
@@ -617,7 +617,7 @@ void test_compile_arena_contracts() {
         });
         V16_CHECK(sum_v == 20540u);
 
-        ArenaHashSet<void*> ps(arena);
+        arena_hash_set<void*> ps(arena);
         int a = 0;
         int b = 0;
         V16_CHECK(ps.insert(&a) && ps.insert(&b) && ps.insert(&a));
@@ -626,7 +626,7 @@ void test_compile_arena_contracts() {
 
     {
         dct8::lexical_scope scope;
-        CompileArena tiny(scope, 0);
+        compile_arena tiny(scope, 0);
         MachProgram mp(tiny);
         V16_CHECK(mp.new_vreg(false) == kInvalidVReg);
         V16_CHECK(mp.num_vregs == 0 && tiny.oom());
@@ -638,7 +638,7 @@ void test_compile_arena_contracts() {
 
     {
         dct8::lexical_scope scope;
-        CompileArena arena(scope);
+        compile_arena arena(scope);
         MachProgram lp = build_loop_sum_program(arena);
         CompiledArtifact art = compile_mach_program(lp, host_arch(), nullptr);
         ExecutableCode e1 = mat1(art, "move_test");
@@ -654,7 +654,7 @@ void test_compile_arena_contracts() {
         V16_CHECK(e3.valid() && e3.entry_as<int64_t (*)(int64_t)>()(10) == ref);
     }
 
-    std::printf("  [OK] CompileArena / ArenaVec / ArenaHashMap / ExecutableCode passed!\n");
+    std::printf("  [OK] compile_arena / arena_vec / arena_hash_map / ExecutableCode passed!\n");
 }
 
 void test_deterministic_oom_sweep() {
@@ -664,7 +664,7 @@ void test_deterministic_oom_sweep() {
         for (TargetArch arch : {TargetArch::ARM64, TargetArch::X86_64}) {
             auto run_one = [&](auto builder) {
                 dct8::lexical_scope scope;
-                CompileArena arena(scope, budget);
+                compile_arena arena(scope, budget);
                 MachProgram prog = builder(arena);
                 CompiledArtifact art = compile_mach_program(prog, arch, nullptr);
                 if (art.ok()) {
@@ -692,7 +692,7 @@ void test_deterministic_oom_sweep() {
 void test_production_zero_malloc() {
     {
         dct8::lexical_scope warm_scope;
-        CompileArena warm_arena(warm_scope);
+        compile_arena warm_arena(warm_scope);
         MachProgram wp = build_loop_sum_program(warm_arena);
         CompiledArtifact wart = compile_mach_program(wp, host_arch(), nullptr);
         ExecutableCode we = mat1(wart, "warm_slab");
@@ -750,7 +750,7 @@ void test_production_zero_malloc() {
 #endif
         {
             dct8::lexical_scope scope;
-            CompileArena arena(scope);
+            compile_arena arena(scope);
 
             MachProgram lp = build_loop_sum_program(arena);
             MachProgram fp = build_full_fp_cold_and_6arg_program(arena);
@@ -826,7 +826,7 @@ void test_bundle_contracts() {
     static_assert(ExecutableCode::kMaxEntries == 4u,
                   "ExecutableCode::kMaxEntries must stay fixed at 4 inline entries");
     dct8::lexical_scope scope;
-    CompileArena arena(scope);
+    compile_arena arena(scope);
 
     // Entry 1 (Void): writes (a + b) to *out_ptr and returns 0 via RetI64
     MachProgram p_void(arena);
@@ -1021,7 +1021,7 @@ void test_tile_kernels() {
 
 void test_multithread_wx() {
     dct8::lexical_scope scope;
-    CompileArena arena(scope);
+    compile_arena arena(scope);
     MachProgram prog = build_loop_sum_program(arena);
     const CompiledArtifact art = compile_mach_program(prog, host_arch(), nullptr);
     V16_CHECK(art.ok());
@@ -1097,7 +1097,7 @@ void test_mach_ops_def_and_vreg_bank_contracts() {
                   (mach_op_flags::CALL | mach_op_flags::CALL_WITH_ARGS));
 
     dct8::lexical_scope scope;
-    CompileArena arena(scope);
+    compile_arena arena(scope);
 
     // 1. VRegBank allocation + MachProgram move rebinds `vreg_is_float` compatibility shim cleanly.
     {
@@ -1252,7 +1252,7 @@ void test_mach_differential_oracle() {
     // 0. Oracle parity on hand-written substrate programs.
     {
         dct8::lexical_scope scope;
-        CompileArena arena(scope);
+        compile_arena arena(scope);
 
         MachProgram loop_p = build_loop_sum_program(arena);
         verify_dual_isa_zero_nop(loop_p);
@@ -1344,7 +1344,7 @@ void test_mach_differential_oracle() {
         constexpr size_t kBufBytes = 256;
         for (size_t tc = 0; tc < kCatA; ++tc) {
             dct8::lexical_scope scope;
-            CompileArena arena(scope);
+            compile_arena arena(scope);
             MachProgram p(arena);
             p.num_params = 5; // (uint8_t* buf, int64_t a, int64_t b, double x, double y)
             const uint16_t v_buf = p.new_vreg(VRegBank::Gpr64);
@@ -1598,7 +1598,7 @@ void test_mach_differential_oracle() {
         constexpr size_t kCatB = 35;
         for (size_t tc = 0; tc < kCatB; ++tc) {
             dct8::lexical_scope scope;
-            CompileArena arena(scope);
+            compile_arena arena(scope);
             MachProgram p(arena);
             p.num_params = 4; // (int64_t* out, int64_t n, int64_t step, double init_f)
             const uint16_t v_out = p.new_vreg(VRegBank::Gpr64);
@@ -1691,7 +1691,7 @@ void test_mach_differential_oracle() {
         constexpr size_t kNfpr = 28;
         for (size_t tc = 0; tc < kCatC; ++tc) {
             dct8::lexical_scope scope;
-            CompileArena arena(scope);
+            compile_arena arena(scope);
             MachProgram p(arena);
             p.num_params = 2;
             const uint16_t v_si = p.new_vreg(VRegBank::Gpr64);
@@ -1762,7 +1762,7 @@ void test_mach_differential_oracle() {
         constexpr size_t kCatD = 30;
         for (size_t tc = 0; tc < kCatD; ++tc) {
             dct8::lexical_scope scope;
-            CompileArena arena(scope);
+            compile_arena arena(scope);
             MachProgram p(arena);
             p.num_params = 2;
             const uint16_t v_gi = p.new_vreg(VRegBank::Gpr64);
@@ -1856,7 +1856,7 @@ void test_mach_differential_oracle() {
 
         for (size_t tc = 0; tc < kCatE; ++tc) {
             dct8::lexical_scope scope;
-            CompileArena arena(scope);
+            compile_arena arena(scope);
             MachProgram p(arena);
             p.ret_kind = RetKind::F64;
             p.num_params = 4;
@@ -1932,7 +1932,7 @@ void test_mach_differential_oracle() {
         };
         for (size_t tc = 0; tc < kCatF; ++tc) {
             dct8::lexical_scope scope;
-            CompileArena arena(scope);
+            compile_arena arena(scope);
             MachProgram p(arena);
             p.num_params = 2;
             const uint16_t va = p.new_vreg(VRegBank::Fpr64);
@@ -2030,7 +2030,7 @@ void test_mach_differential_oracle() {
         };
         for (size_t tc = 0; tc < kCatG; ++tc) {
             dct8::lexical_scope scope;
-            CompileArena arena(scope);
+            compile_arena arena(scope);
             MachProgram p(arena);
             p.num_params = 2;
             const uint16_t va = p.new_vreg(VRegBank::Gpr64);
@@ -2093,7 +2093,7 @@ void test_mach_differential_oracle() {
         constexpr size_t kCatH = 20;
         for (size_t tc = 0; tc < kCatH; ++tc) {
             dct8::lexical_scope scope;
-            CompileArena arena(scope);
+            compile_arena arena(scope);
 
             // Entry 1: CallSelfF64 recursive float decay f(n, x)
             MachProgram p_recf(arena);
@@ -2208,7 +2208,7 @@ void test_mach_differential_oracle() {
         // N1: `LoadS8`, `LoadS16`, `StoreI16` (-128/-1/127, -32768/32767, neg/unaligned offsets)
         {
             dct8::lexical_scope scope;
-            CompileArena arena(scope);
+            compile_arena arena(scope);
             MachProgram p(arena);
             p.num_params = 3; // (uint8_t* mid, int64_t v_neg_unaligned, int64_t v_pos_aligned)
             const uint16_t v_mid = p.new_vreg(VRegBank::Gpr64);
@@ -2339,7 +2339,7 @@ void test_mach_differential_oracle() {
         // non-destructive Fpr64 `rhs`, SSE vs VEX-128 x86_64 & ARM64 encodings)
         {
             dct8::lexical_scope scope;
-            CompileArena arena(scope);
+            compile_arena arena(scope);
             MachProgram pf(arena);
             pf.ret_kind = RetKind::F64;
             pf.num_params = 2; // (uint8_t* mid, double v_src)
@@ -2464,7 +2464,7 @@ void test_mach_differential_oracle() {
         // N3: Spilled GPR (>20) + FPR (>28) pressure across all 5 narrow scalar ops
         {
             dct8::lexical_scope scope;
-            CompileArena arena(scope);
+            compile_arena arena(scope);
             MachProgram ps(arena);
             ps.num_params = 3; // (uint8_t* mid, int64_t s_i, double s_f)
             const uint16_t p_mid = ps.new_vreg(VRegBank::Gpr64);
@@ -2543,7 +2543,7 @@ void test_structural_encodings_regalloc_and_subpages() {
     // 1. Structural VEX-128 scalar FP encoding check under `SimdMode::Avx2_256`
     {
         dct8::lexical_scope scope;
-        CompileArena arena(scope);
+        compile_arena arena(scope);
 
         MachProgram sc_p(arena);
         sc_p.ret_kind = RetKind::F64;
@@ -2643,7 +2643,7 @@ void test_structural_encodings_regalloc_and_subpages() {
     // 3. TPDE `ra_remat` + MIR loop-depth weights + Maglev BB-liveness across loop back-edges
     {
         dct8::lexical_scope scope;
-        CompileArena arena(scope);
+        compile_arena arena(scope);
         MachProgram p(arena);
         p.num_params = 2;
         const uint16_t vn = p.new_vreg(VRegBank::Gpr64);
@@ -2698,11 +2698,11 @@ void test_structural_encodings_regalloc_and_subpages() {
     // 4. Formal-Verification Fixes (ARM64 >1 MiB cond branch, callee R_TLS save/restore, -0.0)
     {
         dct8::lexical_scope scope;
-        CompileArena arena(scope);
+        compile_arena arena(scope);
 
         {
             dct8::lexical_scope big_scope;
-            CompileArena big_arena(big_scope, 64ULL << 20);
+            compile_arena big_arena(big_scope, 64ULL << 20);
             MachProgram bp(big_arena);
             bp.num_params = 1;
             const uint16_t p0 = bp.new_vreg(VRegBank::Gpr64);
@@ -2768,7 +2768,7 @@ void test_structural_encodings_regalloc_and_subpages() {
     // 5. 64 KiB Recyclable Code Sub-Pages test
     {
         dct8::lexical_scope scope;
-        CompileArena arena(scope);
+        compile_arena arena(scope);
         MachProgram p_hot = build_loop_sum_program(arena);
         const CompiledArtifact art_hot = compile_mach_program(p_hot, host_arch(), nullptr);
         ExecutableCode pinned = mat1(art_hot, "pinned_hot");
@@ -2814,7 +2814,7 @@ void test_structural_encodings_regalloc_and_subpages() {
         // `SelectI64` with TPDE-rematerialized `MovImm64(0)` preserves `ZF` on x86_64!
         {
             dct8::lexical_scope scope;
-            CompileArena arena(scope);
+            compile_arena arena(scope);
             MachProgram p(arena);
             p.num_params = 2;
             const uint16_t p_cond = p.new_vreg(VRegBank::Gpr64);
@@ -3152,7 +3152,7 @@ int main() {
 
     {
         dct8::lexical_scope scope;
-        CompileArena arena(scope);
+        compile_arena arena(scope);
         MachProgram loop_prog = build_loop_sum_program(arena);
         MachProgram fp_prog = build_full_fp_cold_and_6arg_program(arena);
         MachProgram fib_prog = build_recursive_fib_program(arena);
@@ -3350,7 +3350,7 @@ int main() {
 
         for (TargetArch arch : {TargetArch::ARM64, TargetArch::X86_64}) {
             dct8::lexical_scope scope;
-            CompileArena arena(scope);
+            compile_arena arena(scope);
             MachProgram p(arena);
             p.num_params = 3;
             const uint16_t v_hot = p.new_vreg(false);

@@ -15,7 +15,7 @@
 //   3. `resolve_parallel_moves`: QBE cycle-breaking parallel move resolver
 //      eliminating `stage_base` stack round-trips on entry and calls.
 //
-// All scratch structures are arena-backed via `CompileArena` (zero heap allocs
+// All scratch structures are arena-backed via `compile_arena` (zero heap allocs
 // in Production).
 // ============================================================================
 
@@ -55,17 +55,17 @@ static_assert(std::is_trivially_copyable_v<LayoutBlock> &&
               std::is_trivially_destructible_v<LayoutBlock>);
 
 struct AllocPlan {
-    ArenaVec<VRegAllocationInfo> vregs;
-    ArenaVec<uint32_t> remat_def; // Defining inst index for TPDE `ra_remat`, else `K_NO_REMAT`.
-    ArenaVec<CallSaveMasks> call_saves;
-    ArenaVec<LayoutBlock> layout;
+    arena_vec<VRegAllocationInfo> vregs;
+    arena_vec<uint32_t> remat_def; // Defining inst index for TPDE `ra_remat`, else `K_NO_REMAT`.
+    arena_vec<CallSaveMasks> call_saves;
+    arena_vec<LayoutBlock> layout;
     uint32_t num_spill_slots = 0;
     uint32_t max_call_save_slots = 0;
     uint32_t max_out_stack_args = 0;
     uint32_t used_callee_gpr = 0;
     uint32_t used_callee_fpr = 0;
 
-    explicit AllocPlan(CompileArena& arena) noexcept
+    explicit AllocPlan(compile_arena& arena) noexcept
         : vregs(arena), remat_def(arena), call_saves(arena), layout(arena) {}
 
     [[nodiscard]] bool is_remat(uint16_t v) const noexcept {
@@ -218,8 +218,8 @@ struct Arm64Emitter {
     const AllocPlan& plan;
     CompiledArtifact& out;
     InspectArtifact* inspect_out;
-    ArenaVec<uint8_t>& raw;
-    ArenaVec<Fixup>& fxs;
+    arena_vec<uint8_t>& raw;
+    arena_vec<Fixup>& fxs;
     uint32_t cp_bytes = 0;
     uint32_t hdr = 0;
     uint32_t scratch_off = 0;
@@ -252,8 +252,8 @@ struct X64Emitter {
     const AllocPlan& plan;
     CompiledArtifact& out;
     InspectArtifact* inspect_out;
-    ArenaVec<uint8_t>& raw;
-    ArenaVec<Fixup>& fxs;
+    arena_vec<uint8_t>& raw;
+    arena_vec<Fixup>& fxs;
     bool use_vex = false;
     uint32_t cp_bytes = 0;
     int32_t spill_base = 0;

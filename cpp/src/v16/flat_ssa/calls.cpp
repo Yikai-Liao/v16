@@ -30,11 +30,11 @@ uint16_t MixedSsaCompiler::emit_pic_vcmethod_call(uint16_t mpic_v, uint16_t self
 
 BVal MixedSsaCompiler::eval_call(const BVal& fn_val, const BVal& self_val,
                                  std::span<const BVal> pos_args, PyObject* kwnames,
-                                 const ArenaHashSet<std::string_view>& mut_attrs, int depth,
+                                 const arena_hash_set<std::string_view>& mut_attrs, int depth,
                                  bool discard_result, int dest_pyslot) {
     (void)mut_attrs;
     const bool has_self = (self_val.kind != BKind::NullMarker);
-    ArenaVec<BVal> full_args(arena);
+    arena_vec<BVal> full_args(arena);
     if (!full_args.reserve(pos_args.size() + 1)) return BVal::make_pad();
     if (has_self && !full_args.push_back(self_val)) return BVal::make_pad();
     for (const auto& a : pos_args) if (!full_args.push_back(a)) return BVal::make_pad();

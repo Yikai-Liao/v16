@@ -8,7 +8,7 @@ namespace v16::detail {
 
 bool MixedSsaCompiler::compile_frame(
     PyFunctionObject* fn, PyCodeObject* co, std::span<const BVal> init_args,
-    std::span<const LocalHome> root_homes, const ArenaHashSet<std::string_view>& mut_attrs,
+    std::span<const LocalHome> root_homes, const arena_hash_set<std::string_view>& mut_attrs,
     int depth, BVal& out_inline_ret, const BytecodeCfg* precomputed_cfg) {
     if (depth > 0) {
         if (!WatcherGraph::instance().watch_before_read_func(fn)) return false;
@@ -26,7 +26,7 @@ bool MixedSsaCompiler::compile_frame(
     FrameEnv f(arena, fn, co, init_args, cfg);
     if (!init_frame_homes(f, root_homes, depth)) return false;
     if (!f.dec_code.reserve(size_t(f.code_len))) return false;
-    ArenaHashSet<PyObject*> mutated_globals(arena);
+    arena_hash_set<PyObject*> mutated_globals(arena);
     if (!f.local_def_count.resize_zeroed(size_t(f.nlocals))) return false;
     auto bump_def = [&](int s) noexcept {
         if (s >= 0 && s < f.nlocals && f.local_def_count[size_t(s)] < 0xFFFFu) ++f.local_def_count[size_t(s)];
@@ -332,7 +332,7 @@ bool MixedSsaCompiler::compile_frame(
                     kwn = kwv.known_const;
                 }
                 if (int(f.stk.size()) < a + 2) return false;
-                ArenaVec<BVal> pargs(arena);
+                arena_vec<BVal> pargs(arena);
                 if (!pargs.resize(static_cast<size_t>(a))) return false;
                 for (int i = a - 1; i >= 0; --i) pargs[size_t(i)] = f.pop1();
                 BVal self_v = f.pop1(), fn_v = f.pop1();
@@ -473,7 +473,7 @@ bool MixedSsaCompiler::compile_frame(
 }
 
 MixedSsaState* init_mixed_compiler(
-    void* buf, CompileArena& ar, PyFunctionObject* fn, PyCodeObject* co,
+    void* buf, compile_arena& ar, PyFunctionObject* fn, PyCodeObject* co,
     CompiledPyUnit& u, bool box_joins, bool en_sroa, bool inspect) {
     return ::new (buf) MixedSsaCompiler(ar, fn, co, u, box_joins, en_sroa, inspect);
 }
@@ -484,10 +484,10 @@ void destroy_mixed_compiler(MixedSsaState* st) noexcept {
 
 bool compile_root_frame(MixedSsaState& st, PyFunctionObject* fn, PyCodeObject* co,
     std::span<const BVal> init_args, uint64_t root_join_live,
-    uint64_t must_pyslot_mask, const ArenaHashSet<std::string_view>& mut_attrs,
+    uint64_t must_pyslot_mask, const arena_hash_set<std::string_view>& mut_attrs,
     const BytecodeCfg& root_cfg) {
     auto& comp = static_cast<MixedSsaCompiler&>(st);
-    ArenaVec<LocalHome> root_homes(comp.arena);
+    arena_vec<LocalHome> root_homes(comp.arena);
     if (!root_homes.resize(init_args.size())) return false;
     for (size_t i = 0; i < init_args.size(); ++i) {
         if (!((root_join_live >> i) & 1ULL)) continue;

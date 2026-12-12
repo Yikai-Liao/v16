@@ -295,7 +295,7 @@ bool MixedSsaCompiler::init_frame_homes(FrameEnv& f, std::span<const LocalHome> 
         }
     };
     auto build_attr_sc_map = [&](bool with_hoisted) {
-        ArenaHashMap<std::string_view, ValType> m(arena);
+        arena_hash_map<std::string_view, ValType> m(arena);
         promoted_self_map.for_each([&](const std::string_view& k, const size_t& idx) {
             (void)m.insert(k, promoted_self_fields[idx].vt);
         });
@@ -313,14 +313,14 @@ bool MixedSsaCompiler::init_frame_homes(FrameEnv& f, std::span<const LocalHome> 
             f.homes[i] = root_homes[i];
         }
         auto attr_sc_map = build_attr_sc_map(true);
-        const ArenaVec<LocalHome> inf_h = infer_all_local_homes(
+        const arena_vec<LocalHome> inf_h = infer_all_local_homes(
             arena, f.fn, f.co, root_homes, &attr_sc_map, &hoisted_self_attrs);
         if (arena.oom() || inf_h.size() < size_t(f.nlocals)) return false;
         for (int k = int(root_homes.size()); k < f.nlocals; ++k) {
             if ((any_join_live >> k) & 1ULL) init_join_home(f.homes[size_t(k)], inf_h[size_t(k)]);
         }
     } else {
-        ArenaVec<LocalHome> inf_cached(arena);
+        arena_vec<LocalHome> inf_cached(arena);
         bool inf_computed = false;
         for (int k = 0; k < f.nlocals; ++k) {
             if (!((any_join_live >> k) & 1ULL)) continue;
@@ -344,7 +344,7 @@ bool MixedSsaCompiler::init_frame_homes(FrameEnv& f, std::span<const LocalHome> 
             LocalHome lh{};
             if (!force_box_joins) {
                 if (!inf_computed) {
-                    ArenaVec<LocalHome> arg_h(arena);
+                    arena_vec<LocalHome> arg_h(arena);
                     if (!arg_h.resize(f.init_args.size())) return false;
                     for (size_t j = 0; j < f.init_args.size(); ++j) {
                         const auto& ia = f.init_args[j];

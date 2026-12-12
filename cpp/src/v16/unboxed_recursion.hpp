@@ -13,7 +13,7 @@
 namespace v16::detail {
 
 inline bool try_compile_unboxed_recursion(
-    CompileArena& arena,
+    compile_arena& arena,
     PyFunctionObject* fn, PyCodeObject* co, const ParamHints& hints,
     PyObject* const* sample_args, Py_ssize_t nargs, TargetArch arch,
     bool materialize_exec, bool inspect_mode, CompiledPyUnit& unit) {
@@ -40,7 +40,7 @@ inline bool try_compile_unboxed_recursion(
 
     MachProgram imp(arena);
     imp.num_params = uint8_t(nargs + 1); // scalar params + `int64_t* err_out`
-    ArenaVec<uint16_t> loc_v(arena);
+    arena_vec<uint16_t> loc_v(arena);
     if (!loc_v.resize(size_t(co->co_nlocalsplus), kInvalidVReg)) return false;
     for (Py_ssize_t i = 0; i < nargs; ++i) loc_v[size_t(i)] = imp.new_vreg(is_f64);
     uint16_t v_err = imp.new_vreg(false);
@@ -55,8 +55,8 @@ inline bool try_compile_unboxed_recursion(
     };
     for (int i = int(nargs); i < co->co_nlocalsplus; ++i) loc_v[size_t(i)] = new_zero_vreg();
     const int max_stk = std::max<int>(co->co_stacksize + 4, 8);
-    ArenaVec<uint16_t> stk_v(arena);
-    ArenaVec<uint8_t> stk_is_fn(arena);
+    arena_vec<uint16_t> stk_v(arena);
+    arena_vec<uint8_t> stk_is_fn(arena);
     if (!stk_v.resize(size_t(max_stk), kInvalidVReg) || !stk_is_fn.resize_zeroed(size_t(max_stk))) return false;
     for (int i = 0; i < max_stk; ++i) stk_v[size_t(i)] = new_zero_vreg();
 
@@ -66,8 +66,8 @@ inline bool try_compile_unboxed_recursion(
     imp.emit({.op = MachOp::BranchZero, .lhs = ok_d, .target_label = depth_fail, .py_line = fln});
 
     const Py_ssize_t code_len = Py_SIZE(co);
-    ArenaVec<uint16_t> pc_lbl(arena);
-    ArenaVec<int32_t> pc_sp(arena);
+    arena_vec<uint16_t> pc_lbl(arena);
+    arena_vec<int32_t> pc_sp(arena);
     if (!pc_lbl.resize(size_t(code_len + 1), uint16_t(0xFFFF)) || !pc_sp.resize(size_t(code_len + 1), int32_t(-1))) {
         return false;
     }

@@ -45,7 +45,7 @@ bool MixedSsaCompiler::can_inline_callee(PyFunctionObject* fn, PyCodeObject* co,
 }
 
 bool MixedSsaCompiler::resolve_inline_args(PyFunctionObject* fn, PyCodeObject* co,
-                                           ArenaVec<BVal>& args) {
+                                           arena_vec<BVal>& args) {
     if (arena.oom() || !WatcherGraph::instance().watch_before_read_func(fn)) return false;
     record_watched_func(fn);
     const int exp = co->co_argcount;
@@ -68,7 +68,7 @@ bool MixedSsaCompiler::run_inlined_callee(PyFunctionObject* fn, PyCodeObject* co
                                           int depth, BVal& out_ret) {
     const auto* cur_mut = active_mut_attrs;
     if (!cur_mut || arena.oom()) return false;
-    ArenaVec<BVal> iargs(arena);
+    arena_vec<BVal> iargs(arena);
     if (!iargs.reserve(args.size() + (prefix_self ? 1u : 0u))) return false;
     if (prefix_self && !iargs.push_back(*prefix_self)) return false;
     for (const auto& a : args) if (!iargs.push_back(a)) return false;
@@ -136,12 +136,12 @@ bool MixedSsaCompiler::try_inline_method_call(const BVal& fn_val, const BVal& se
             uint16_t saved_root_self = v_root_self;
             auto saved_pmap = std::move(promoted_self_map);
             auto saved_pfields = std::move(promoted_self_fields);
-            promoted_self_map = ArenaHashMap<std::string_view, size_t>(arena);
-            promoted_self_fields = ArenaVec<PromotedSelfField>(arena);
+            promoted_self_map = arena_hash_map<std::string_view, size_t>(arena);
+            promoted_self_fields = arena_vec<PromotedSelfField>(arena);
             bool did_prom = false, has_mut_prom = false;
             if (guard_cls && (guard_cls->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
-                ArenaHashSet<std::string_view> m_mut(arena);
-                ArenaVec<uint8_t> m_mp(arena);
+                arena_hash_set<std::string_view> m_mut(arena);
+                arena_vec<uint8_t> m_mp(arena);
                 if (m_mp.resize_zeroed(size_t(mco->co_argcount))) {
                     bool m_rec = false, m_ext = false;
                     scan_mutations(arena, mfn, 0, m_mut, m_mp, m_rec, guard_cls, &m_ext);
@@ -154,7 +154,7 @@ bool MixedSsaCompiler::try_inline_method_call(const BVal& fn_val, const BVal& se
                         if (guard_cls->tp_flags & Py_TPFLAGS_INLINE_VALUES) {
                             emit_inline_values_guard(self_o, otp, guard_cls, slow_m);
                         }
-                        ArenaHashSet<std::string_view> seen_m(arena);
+                        arena_hash_set<std::string_view> seen_m(arena);
                         rt::for_each_bytecode<false>(mco, [&](const rt::DecodedBc& ins) {
                             if (arena.oom()) return false;
                             const bool ld = (ins.base_op == LOAD_ATTR && !(ins.arg & 1));
