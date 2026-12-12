@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "substrate/prim/scalar_eval.hpp"
+#include <bit>
 #include <limits>
 #include "substrate/prim/ir.hpp"
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
 
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -39,7 +43,10 @@ template <scalar_val T>
 
 } // namespace
 
-double cpython_hypot(double x, double y) noexcept {
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static double hypot_vnorm_exact(double x, double y) noexcept {
     const double ax = std::fabs(x), ay = std::fabs(y);
     if (std::isinf(ax) || std::isinf(ay)) return 1.0 / 0.0;
     if (std::isnan(ax) || std::isnan(ay)) return std::numeric_limits<double>::quiet_NaN();
@@ -58,11 +65,26 @@ double cpython_hypot(double x, double y) noexcept {
     const double p1  = u1 * u1, pe1 = std::fma(u1, u1, -p1);
     const double cs1 = 1.0 + p0, se0 = p0 + (1.0 - cs1);
     const double cs2 = cs1 + p1, se1 = p1 + (cs1 - cs2);
-    double       f1  = pe0 + pe1, f2 = se0 + se1;
+    const double f1  = pe0 + pe1, f2 = se0 + se1;
     const double h   = std::sqrt((f2 + f1) + (cs2 - 1.0));
     const double sq  = -(h * h), sqe = -std::fma(h, h, sq);
     const double nc  = cs2 + sq, nse = sq + (cs2 - nc);
     return pfx * ((h + ((nc - 1.0) + ((f1 + sqe) + (f2 + nse))) / (h + h)) / sc);
+}
+
+double cpython_hypot(double x, double y) noexcept {
+    const double p0 = x * x, p1 = y * y, s = p0 + p1;
+    if (!(s >= 0x1p-500 && s <= 0x1p+500)) [[unlikely]] return hypot_vnorm_exact(x, y);
+    const double h  = std::sqrt(s), hi = p0 >= p1 ? p0 : p1, lo = p0 >= p1 ? p1 : p0;
+    const double rm = std::fma(-h, h, s) +
+                      (((hi - s) + lo) + (std::fma(x, x, -p0) + std::fma(y, y, -p1)));
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    const double r = vrsqrted_f64(s), d = rm * (r * vrsqrtsd_f64(s * r, r));
+#else
+    const double d = rm / h;
+#endif
+    const double y0 = std::fma(d, 0.5 - 0x1p-13, h), y1 = std::fma(d, 0.5 + 0x1p-13, h);
+    return (y0 == y1) ? y0 : hypot_vnorm_exact(x, y);
 }
 
 scalar_eval_res eval_f64_libm(scalar_op op, double a, double b) noexcept {
