@@ -7,7 +7,11 @@
 #include "unboxed_recursion.hpp"
 
 #include <cmath>
+#include <cstdint>
 #include <limits>
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
 
 namespace v16::detail {
 
@@ -153,12 +157,31 @@ struct VirtualObjState {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
-inline double cpython_hypot(double x, double y) noexcept {
-    double vec[2] = {std::fabs(x), std::fabs(y)};
-    const bool found_nan = std::isnan(vec[0]) || std::isnan(vec[1]);
-    double max_v = 0.0;
-    if (vec[0] > max_v) max_v = vec[0];
-    if (vec[1] > max_v) max_v = vec[1];
+inline double cpython_hypot_unit(double u0, double u1) noexcept {
+    const double p0_hi = u0 * u0;
+    const double p1_hi = u1 * u1;
+    const double s_hi = p0_hi + p1_hi;
+    const double h = std::sqrt(s_hi);
+    const double p0_lo = std::fma(u0, u0, -p0_hi);
+    const double p1_lo = std::fma(u1, u1, -p1_hi);
+    const double s_lo = ((p0_hi - s_hi) + p1_hi) + (p0_lo + p1_lo);
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    double r = vrsqrted_f64(s_hi);
+    r *= vrsqrtsd_f64(s_hi * r, r);
+    const double rem = std::fma(-h, h, s_hi) + s_lo;
+    return std::fma(rem, 0.5 * r, h);
+#else
+    const double rem = std::fma(-h, h, s_hi) + s_lo;
+    return h + rem / (2.0 * h);
+#endif
+}
+
+inline double cpython_hypot_slow(double x, double y) noexcept {
+    double ax = std::fabs(x);
+    double ay = std::fabs(y);
+    const bool found_nan = std::isnan(ax) || std::isnan(ay);
+    double max_v = ax > ay ? ax : ay;
+    double min_v = ax > ay ? ay : ax;
     if (std::isinf(max_v)) return max_v;
     if (found_nan) return std::numeric_limits<double>::quiet_NaN();
     if (max_v == 0.0) return 0.0;
@@ -167,37 +190,37 @@ inline double cpython_hypot(double x, double y) noexcept {
     double prefix = 1.0;
     if (max_e < -1023) {
         constexpr double K_DBL_MIN = std::numeric_limits<double>::min();
-        vec[0] /= K_DBL_MIN;
-        vec[1] /= K_DBL_MIN;
         max_v /= K_DBL_MIN;
+        min_v /= K_DBL_MIN;
         std::frexp(max_v, &max_e);
         prefix = K_DBL_MIN;
     }
     const double scale = std::ldexp(1.0, -max_e);
-    double csum = 1.0;
-    double frac1 = 0.0;
-    double frac2 = 0.0;
-    for (int i = 0; i < 2; ++i) {
-        const double u = vec[i] * scale;
-        const double p_hi = u * u;
-        const double p_lo = std::fma(u, u, -p_hi);
-        const double s_hi = csum + p_hi;
-        const double s_lo = (csum - s_hi) + p_hi;
-        csum = s_hi;
-        frac1 += p_lo;
-        frac2 += s_lo;
+    return prefix * (cpython_hypot_unit(max_v * scale, min_v * scale) / scale);
+}
+
+inline double cpython_hypot(double x, double y) noexcept {
+    const double p0_hi = x * x;
+    const double p1_hi = y * y;
+    const double s_hi = p0_hi + p1_hi;
+    if (!(s_hi >= 0x1p-500 && s_hi <= 0x1p+500)) [[unlikely]] {
+        return cpython_hypot_slow(x, y);
     }
-    double h = std::sqrt(csum - 1.0 + (frac1 + frac2));
-    const double p_hi = (-h) * h;
-    const double p_lo = std::fma(-h, h, -p_hi);
-    const double s_hi = csum + p_hi;
-    const double s_lo = (csum - s_hi) + p_hi;
-    csum = s_hi;
-    frac1 += p_lo;
-    frac2 += s_lo;
-    const double rem = csum - 1.0 + (frac1 + frac2);
-    h += rem / (2.0 * h);
-    return prefix * (h / scale);
+    const double h = std::sqrt(s_hi);
+    const double p0_lo = std::fma(x, x, -p0_hi);
+    const double p1_lo = std::fma(y, y, -p1_hi);
+    const double dmax = p0_hi >= p1_hi ? p0_hi : p1_hi;
+    const double dmin = p0_hi >= p1_hi ? p1_hi : p0_hi;
+    const double s_lo = ((dmax - s_hi) + dmin) + (p0_lo + p1_lo);
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    double r = vrsqrted_f64(s_hi);
+    r *= vrsqrtsd_f64(s_hi * r, r);
+    const double rem = std::fma(-h, h, s_hi) + s_lo;
+    return std::fma(rem, 0.5 * r, h);
+#else
+    const double rem = std::fma(-h, h, s_hi) + s_lo;
+    return h + rem / (2.0 * h);
+#endif
 }
 
 inline void* libm_fn_ptr(LibmId id) noexcept {
