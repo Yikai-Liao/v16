@@ -13,6 +13,11 @@ endif()
 
 option(V16_WARNINGS_AS_ERRORS "Treat compiler warnings as errors on V16 targets" OFF)
 
+if(NOT MSVC)
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag("-mno-omit-leaf-frame-pointer" V16_HAS_NO_OMIT_LEAF_FP)
+endif()
+
 function(v16_apply_warnings target)
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4 /utf-8 /permissive-)
@@ -20,7 +25,11 @@ function(v16_apply_warnings target)
             target_compile_options(${target} PRIVATE /WX)
         endif()
     else()
-        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Werror=switch)
+        target_compile_options(${target} PRIVATE
+            -Wall -Wextra -Wpedantic -Werror=switch -fno-omit-frame-pointer)
+        if(V16_HAS_NO_OMIT_LEAF_FP)
+            target_compile_options(${target} PRIVATE -mno-omit-leaf-frame-pointer)
+        endif()
         if(V16_WARNINGS_AS_ERRORS)
             target_compile_options(${target} PRIVATE -Werror)
         endif()
@@ -213,12 +222,20 @@ endif()
 
 set(V16_SUBSTRATE_SOURCES
     cpp/src/substrate/arch_traits.cpp
-    cpp/src/substrate/diag_ledger.cpp
-    cpp/src/substrate/executable_pool.cpp
     cpp/src/substrate/tile_kernels.cpp
     cpp/src/substrate/emit_arm64.cpp
     cpp/src/substrate/emit_x86_64.cpp
 )
+foreach(_v16_sub_opt
+    cpp/src/substrate/diag_ledger.cpp
+    cpp/src/substrate/executable_pool.cpp
+    cpp/src/substrate/runtime/code_pool.cpp
+    cpp/src/substrate/runtime/sym_table.cpp
+)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_v16_sub_opt}")
+        list(APPEND V16_SUBSTRATE_SOURCES "${_v16_sub_opt}")
+    endif()
+endforeach()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/substrate/hwy_splice.cpp")
     list(APPEND V16_SUBSTRATE_SOURCES cpp/src/substrate/hwy_splice.cpp)
 endif()
@@ -263,6 +280,22 @@ target_link_libraries(test_substrate PRIVATE v16_substrate)
 v16_apply_warnings(test_substrate)
 target_compile_options(test_substrate PRIVATE -UNDEBUG)
 add_test(NAME substrate_unit_tests COMMAND test_substrate)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_abi_c11.c")
+    add_executable(test_abi_c11 cpp/tests/test_abi_c11.c)
+    set_target_properties(test_abi_c11 PROPERTIES
+        C_STANDARD 11
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+    target_link_libraries(test_abi_c11 PRIVATE v16_substrate)
+    v16_apply_warnings(test_abi_c11)
+    target_compile_options(test_abi_c11 PRIVATE -UNDEBUG)
+    if(NOT MSVC)
+        target_compile_options(test_abi_c11 PRIVATE -pedantic-errors)
+    endif()
+    add_test(NAME substrate_c11_abi_tests COMMAND test_abi_c11)
+endif()
 
 option(V16_BUILD_PYEXT "Build Python 3.15+ _v16 C extension and nanobind _bench_ref" ON)
 if(V16_BUILD_PYEXT)
