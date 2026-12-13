@@ -438,10 +438,11 @@ void allocate_registers_with_cfg(const MachProgram& prog, const RuntimeArchSpec&
         const VRegBank bank = prog.vreg_bank(v);
         plan.vregs[v] = {v, bank, bank == VRegBank::Fpr64, false, 0xFF, 0, ninst, 0};
     }
-    if (ninst == 0 || nv == 0) return;
+    if (ninst == 0) return;
+    plan.max_out_stack_args = pre.max_out_stack_args;
+    if (nv == 0) return;
 
     const size_t words = (size_t(nv) + 63u) / 64u;
-    plan.max_out_stack_args = pre.max_out_stack_args;
     const auto bbs = pre.bbs;
     const auto all_calls = pre.all_calls;
     const uint32_t nb = uint32_t(bbs.size());
@@ -806,8 +807,7 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
     arena_vec<CfgBlock> bbs(arena);
     arena_vec<uint32_t> label_to_bb(arena), all_calls(arena);
     PrebuiltCfg pre{};
-    if (prog.insts.empty() || prog.num_vregs == 0u ||
-        build_mach_cfg(prog, spec, bbs, label_to_bb, &all_calls, pre))
+    if (prog.insts.empty() || build_mach_cfg(prog, spec, bbs, label_to_bb, &all_calls, pre))
         allocate_registers_with_cfg(prog, spec, opts, pre, plan);
 }
 
@@ -841,8 +841,14 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
         if (vi.vreg != v || vi.bank != prog.vreg_bank(v))
             return fail("REGALLOC_VREG_META_MISMATCH");
         if (prog.needs_tls && v == prog.tls_vreg) {
-            if (vi.spilled || plan.is_remat(v) || vi.phys_reg != spec.tls_gpr)
+            if (vi.bank != VRegBank::Gpr64 || vi.spilled || plan.is_remat(v) ||
+                vi.phys_reg != spec.tls_gpr)
                 return fail("REGALLOC_TLS_PIN_VIOLATION");
+            continue;
+        }
+        if (vi.live_start > vi.live_end) {
+            if (vi.spilled || plan.is_remat(v) || vi.phys_reg != 0xFFu)
+                return fail("REGALLOC_DEAD_VREG_ASSIGNED");
             continue;
         }
         if (plan.is_remat(v)) {
@@ -874,7 +880,7 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
     if ((plan.used_callee_gpr & req_callee_gpr) != req_callee_gpr ||
         (plan.used_callee_fpr & req_callee_fpr) != req_callee_fpr)
         return fail("REGALLOC_CALLEE_SAVE_MISSING");
-    if (ninst == 0u || nv == 0u) return true;
+    if (ninst == 0u) return true;
 
     const size_t cwords = (size_t(ninst) + 63u) / 64u;
     uint64_t cov_stk[16]{};
@@ -902,11 +908,28 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
             cov[k >> 6u] |= bit;
             seen_body = seen_body || (prog.insts[k].op != MachOp::Label);
         }
+        bool elided_jmp = false;
         if (blk.end < ninst && prog.insts[blk.end].op == MachOp::Jump &&
             p + 1u < plan.layout.size() &&
             block_heads_label(prog, plan.layout[p + 1u].start, plan.layout[p + 1u].end,
-                              prog.insts[blk.end].target_label))
+                              prog.insts[blk.end].target_label)) {
+            if (blk.fallthrough_lbl != 0xFFFFu) return fail("REGALLOC_LAYOUT_INVALID");
             cov[blk.end >> 6u] |= (1ULL << (blk.end & 63u));
+            elided_jmp = true;
+        }
+        if (!elided_jmp) {
+            const bool ends_uncond =
+                (blk.end > blk.start) && is_uncond_term(prog.insts[blk.end - 1u].op);
+            if (ends_uncond) {
+                if (blk.fallthrough_lbl != 0xFFFFu) return fail("REGALLOC_LAYOUT_INVALID");
+            } else if (blk.fallthrough_lbl == 0xFFFFu) {
+                if (p + 1u >= plan.layout.size() || plan.layout[p + 1u].start != blk.end)
+                    return fail("REGALLOC_LAYOUT_INVALID");
+            } else if (blk.end >= ninst ||
+                       !block_heads_label(prog, blk.end, ninst, blk.fallthrough_lbl)) {
+                return fail("REGALLOC_LAYOUT_INVALID");
+            }
+        }
     }
     for (size_t w = 0u; w + 1u < cwords; ++w)
         if (cov[w] != ~uint64_t{0}) return fail("REGALLOC_LAYOUT_INVALID");
@@ -917,7 +940,7 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
     arena_vec<CfgBlock> local_bbs(arena);
     arena_vec<uint32_t> local_l2b(arena);
     PrebuiltCfg local_cfg{};
-    if (pre_cfg == nullptr) {
+    if (pre_cfg == nullptr || pre_cfg->bbs.empty()) {
         if (!build_mach_cfg(prog, spec, local_bbs, local_l2b, nullptr, local_cfg))
             return fail("COMPILE_ARENA_OOM");
         pre_cfg = &local_cfg;
@@ -946,6 +969,7 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
     const auto bbs = pre_cfg->bbs;
     const uint32_t nb = uint32_t(bbs.size()), nspills = plan.num_spill_slots;
     if (nb == 0u) return fail("REGALLOC_LAYOUT_INVALID");
+    if (nv == 0u) return true;
     const size_t rwords = (size_t(nv) + 63u) / 64u;
     if (size_t(nb) > (std::numeric_limits<size_t>::max() - size_t(nspills)) /
                          (64u + size_t(nspills)) ||
@@ -1174,7 +1198,7 @@ CompiledArtifact compile_mach_program(
     arena_vec<detail::CfgBlock> bbs(arena);
     arena_vec<uint32_t> label_to_bb(arena), all_calls(arena);
     detail::PrebuiltCfg pre{};
-    if (!prog.insts.empty() && prog.num_vregs > 0u &&
+    if (!prog.insts.empty() &&
         !detail::build_mach_cfg(prog, spec, bbs, label_to_bb, &all_calls, pre)) {
         out.error = "COMPILE_ARENA_OOM";
         return out;
@@ -1183,6 +1207,8 @@ CompiledArtifact compile_mach_program(
     detail::allocate_registers_with_cfg(prog, spec, opts, pre, plan);
     if (arena.oom()) { out.error = "COMPILE_ARENA_OOM"; return out; }
     if (!detail::validate_allocated_with_cfg(prog, spec, opts, plan, &pre, out.error)) return out;
+    out.spill_bytes = plan.num_spill_slots * 8u;
+    out.spilled_vregs = static_cast<uint16_t>(std::min<uint32_t>(plan.num_spill_slots, UINT16_MAX));
 
     if (inspect_out) [[unlikely]] {
         try {

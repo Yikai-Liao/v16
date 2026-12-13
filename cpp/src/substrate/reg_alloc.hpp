@@ -204,6 +204,7 @@ struct Arm64Emitter {
     InspectArtifact* inspect_out;
     arena_vec<uint8_t>& raw;
     arena_vec<Fixup>& fxs;
+    arena_vec<mach_pc_mark>& pc_marks;
     uint32_t cp_bytes = 0, hdr = 0, scratch_off = 0, save_off = 0, ssa = 0, line = 0;
 
     [[nodiscard]] uint32_t code_pos() const noexcept { return uint32_t(raw.size() - cp_bytes); }
@@ -233,6 +234,7 @@ struct X64Emitter {
     InspectArtifact* inspect_out;
     arena_vec<uint8_t>& raw;
     arena_vec<Fixup>& fxs;
+    arena_vec<mach_pc_mark>& pc_marks;
     bool use_vex = false;
     uint32_t cp_bytes = 0;
     int32_t spill_base = 0, scratch_low = 0, save_base = 0;

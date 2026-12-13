@@ -47,6 +47,7 @@ uint32_t Arm64Emitter::emit32(uint32_t w, const char* m) noexcept {
     const uint32_t off = code_pos();
     const uint8_t b[4] = {uint8_t(w), uint8_t(w >> 8), uint8_t(w >> 16), uint8_t(w >> 24)};
     (void)raw.append(b, 4);
+    (void)pc_marks.push_back({off, ssa});
     if (inspect_out) [[unlikely]] push_disasm(off, b, std::string(m));
     return off;
 }
@@ -188,8 +189,10 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
     arena_vec<Fixup> fxs(arena);
     arena_vec<uint32_t> loff(arena);
     arena_vec<BundleReloc> relocs(arena);
+    arena_vec<mach_pc_mark> pc_marks(arena);
     const size_t est_bytes = size_t(cp_bytes) + prog.insts.size() * 8u + 96u;
     if (!raw.reserve(est_bytes) || !raw.resize_uninit(cp_bytes) ||
+        !pc_marks.reserve(prog.insts.size() * 2u + 16u) ||
         !loff.resize(prog.num_labels, 0xFFFFFFFFu)) {
         out.error = "COMPILE_ARENA_OOM";
         return;
@@ -217,7 +220,7 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
     const uint32_t body_bytes = (save_off + plan.max_call_save_slots * 8u + 15u) & ~15u;
     const uint32_t fb = out_arg_bytes + body_bytes;
 
-    Arm64Emitter e{prog, spec, plan, out, inspect_out, raw, fxs,
+    Arm64Emitter e{prog, spec, plan, out, inspect_out, raw, fxs, pc_marks,
                    cp_bytes, hdr, scratch_off, save_off, 0, 0};
 
     auto emit_add_sp = [&](bool sub, uint32_t bytes) noexcept {
@@ -731,6 +734,7 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
     }
     out.raw_buffer = raw.span();
     out.bundle_relocs = relocs.span();
+    out.pc_marks = pc_marks.span();
 }
 
 } // namespace v16::substrate::detail

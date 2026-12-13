@@ -2632,6 +2632,16 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
         }
         assert(remats > 0u);
         assert(cm.spilled_vregs == real_spills);
+
+        compile_metrics cm_no_insp{};
+        auto* unit_no_insp = compile_prim_unit(g, env, cfg, v16::substrate::host_arch(),
+                                               nullptr, &cm_no_insp, nullptr);
+        assert(unit_no_insp != nullptr);
+        assert(cm_no_insp.spilled_vregs == cm.spilled_vregs);
+        assert(cm_no_insp.frame_bytes == cm.frame_bytes);
+        assert(cm_no_insp.pc_loc_count == cm.pc_loc_count);
+        assert(cm_no_insp.hot_code_bytes == cm.hot_code_bytes);
+        v16::substrate::release_unit_pin(unit_no_insp);
         v16::substrate::release_unit_pin(unit);
     }
 }

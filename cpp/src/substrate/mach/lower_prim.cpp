@@ -1338,12 +1338,12 @@ substrate::compiled_unit* compile_prim_unit(const prim_graph& opt_g, const lower
         .simd_mode = substrate::default_simd_mode(arch),
         .allow_pmost_abi = cfg.allow_pmost_abi && substrate::host_supports_pmost(),
     };
-    InspectArtifact local_inspect{};
-    InspectArtifact* insp = (out_inspect != nullptr) ? out_inspect : &local_inspect;
-    insp->reg_alloc.clear();
-    insp->disasm.clear();
+    if (out_inspect != nullptr) [[unlikely]] {
+        out_inspect->reg_alloc.clear();
+        out_inspect->disasm.clear();
+    }
 
-    const CompiledArtifact art = substrate::compile_mach_program(prog, arch, copts, insp);
+    const CompiledArtifact art = substrate::compile_mach_program(prog, arch, copts, out_inspect);
     if (!art.ok()) {
         local_res.error = art.error ? art.error : "MACH_COMPILE_FAILED";
         return flush_err();
@@ -1355,8 +1355,8 @@ substrate::compiled_unit* compile_prim_unit(const prim_graph& opt_g, const lower
     uint32_t first_body_off = csz, prev_off = UINT32_MAX, prev_prim = UINT32_MAX;
     size_t last_body_idx = SIZE_MAX;
 
-    for (size_t i = 0; i < insp->disasm.size(); ++i) {
-        const auto& rec = insp->disasm[i];
+    for (size_t i = 0; i < art.pc_marks.size(); ++i) {
+        const auto& rec = art.pc_marks[i];
         if (rec.ssa_id == 0u || rec.code_offset >= csz) continue;
         const uint32_t prim_idx = rec.ssa_id - 1u;
         if (prim_idx >= opt_g.locs.size()) continue;
@@ -1373,21 +1373,13 @@ substrate::compiled_unit* compile_prim_unit(const prim_graph& opt_g, const lower
     uint32_t epilogue_offset = csz;
     if (last_body_idx != SIZE_MAX) {
         prologue_bytes = static_cast<uint16_t>(std::min<uint32_t>(first_body_off, UINT16_MAX));
-        if (last_body_idx + 1u < insp->disasm.size()) {
-            const uint32_t next_off = insp->disasm[last_body_idx + 1u].code_offset;
+        if (last_body_idx + 1u < art.pc_marks.size()) {
+            const uint32_t next_off = art.pc_marks[last_body_idx + 1u].code_offset;
             if (next_off >= prologue_bytes && next_off <= csz) epilogue_offset = next_off;
         }
         if (art.hot_code_bytes > epilogue_offset && epilogue_offset <= csz) {
             const uint32_t hot_tail = std::min<uint32_t>(art.hot_code_bytes, csz) - epilogue_offset;
             epilogue_bytes = static_cast<uint16_t>(std::min<uint32_t>(hot_tail, UINT16_MAX));
-        }
-    }
-
-    uint32_t spilled_cnt = 0u, spill_bytes = 0u;
-    for (const auto& vi : insp->reg_alloc) {
-        if (vi.spilled && vi.spill_offset >= 0) {
-            spilled_cnt += 1u;
-            spill_bytes = std::max(spill_bytes, static_cast<uint32_t>(vi.spill_offset) + 8u);
         }
     }
 
@@ -1403,15 +1395,15 @@ substrate::compiled_unit* compile_prim_unit(const prim_graph& opt_g, const lower
     const uint32_t hot_b = std::min<uint32_t>(art.hot_code_bytes, csz);
     m.hot_code_bytes = static_cast<uint16_t>(std::min<uint32_t>(hot_b, UINT16_MAX));
     m.cold_code_bytes = static_cast<uint16_t>(std::min<uint32_t>(csz - hot_b, UINT16_MAX));
-    m.frame_bytes = prog.scratch_bytes() + spill_bytes;
+    m.frame_bytes = prog.scratch_bytes() + art.spill_bytes;
     m.pc_loc_count = static_cast<uint16_t>(std::min<size_t>(pc_locs.size(), UINT16_MAX));
-    m.spilled_vregs = static_cast<uint16_t>(std::min<uint32_t>(spilled_cnt, UINT16_MAX));
+    m.spilled_vregs = art.spilled_vregs;
     m.cutpoint_count = static_cast<uint16_t>(std::min<size_t>(opt_g.cutpoints.size(), UINT16_MAX));
     if (out_metrics != nullptr) *out_metrics = m;
     if (arch != substrate::host_arch()) return nullptr;
 
     substrate::code_entry_spec spec{
-        .artifact = &art, .symbol_name = cfg.qualname, .inspect = insp,
+        .artifact = &art, .symbol_name = cfg.qualname, .inspect = out_inspect,
         .filename = cfg.filename, .pc_locs = pc_locs.span(), .prim_locs = opt_g.locs.span(),
         .epilogue_offset = epilogue_offset,
         .prologue_bytes = prologue_bytes, .epilogue_bytes = epilogue_bytes,

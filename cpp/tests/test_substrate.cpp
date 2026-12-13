@@ -3678,6 +3678,143 @@ int main() {
                   std::isnan(out.f64));
     }
 
+    // Rideau-Leroy post-regalloc negative controls (zero-vreg layout, hot/cold fallthrough,
+    // FPR TLS pin, dead-marked assigned vreg) + try_pin_unit detached bounded termination.
+    {
+        for (TargetArch arch : {TargetArch::ARM64, TargetArch::X86_64}) {
+            const RuntimeArchSpec spec = get_arch_spec(arch);
+            const CompileOptions copts{.simd_mode = default_simd_mode(arch)};
+
+            // 1. nv == 0 && ninst > 0 must still validate layout fallthrough bounds.
+            {
+                dct8::lexical_scope scope;
+                compile_arena arena(scope);
+                MachProgram prog(arena);
+                const uint16_t l0 = prog.new_label();
+                prog.mark(l0);
+                prog.jmp(l0);
+                detail::AllocPlan plan(arena);
+                (void)plan.call_saves.resize(prog.insts.size(), {});
+                (void)plan.layout.push_back(
+                    {0u, static_cast<uint32_t>(prog.insts.size()), 99u, false});
+                const char* err = nullptr;
+                V16_CHECK(!detail::validate_allocated_program(prog, spec, copts, plan, err));
+                V16_CHECK(err != nullptr &&
+                          std::string_view(err) == "REGALLOC_LAYOUT_INVALID");
+            }
+
+            // 2. Hot/Cold split fallthrough mismatch (missing or misdirected fallthrough_lbl).
+            {
+                dct8::lexical_scope scope;
+                compile_arena arena(scope);
+                MachProgram prog(arena);
+                const uint16_t v0 = prog.new_vreg(false);
+                const uint16_t l_cold = prog.new_label();
+                const uint16_t l_hot2 = prog.new_label();
+                prog.num_params = 1u;
+                prog.emit({.op = MachOp::BranchZero, .lhs = v0, .target_label = l_hot2});
+                prog.mark_cold(l_cold);
+                prog.emit({.op = MachOp::RetI64, .lhs = v0});
+                prog.mark(l_hot2);
+                prog.emit({.op = MachOp::RetI64, .lhs = v0});
+
+                detail::AllocPlan plan(arena);
+                detail::allocate_registers(prog, spec, copts, plan);
+                const char* ok_err = nullptr;
+                V16_CHECK(detail::validate_allocated_program(prog, spec, copts, plan, ok_err));
+
+                const uint16_t saved_ft = plan.layout[0].fallthrough_lbl;
+                plan.layout[0].fallthrough_lbl = 0xFFFFu;
+                const char* ft_err = nullptr;
+                V16_CHECK(!detail::validate_allocated_program(prog, spec, copts, plan, ft_err));
+                V16_CHECK(ft_err != nullptr &&
+                          std::string_view(ft_err) == "REGALLOC_LAYOUT_INVALID");
+
+                plan.layout[0].fallthrough_lbl = l_hot2;
+                const char* bad_lbl_err = nullptr;
+                V16_CHECK(
+                    !detail::validate_allocated_program(prog, spec, copts, plan, bad_lbl_err));
+                V16_CHECK(bad_lbl_err != nullptr &&
+                          std::string_view(bad_lbl_err) == "REGALLOC_LAYOUT_INVALID");
+                plan.layout[0].fallthrough_lbl = saved_ft;
+            }
+
+            // 3. Fpr64 tls_vreg must be rejected.
+            {
+                dct8::lexical_scope scope;
+                compile_arena arena(scope);
+                MachProgram prog(arena);
+                const uint16_t vf = prog.new_vreg(true);
+                prog.needs_tls = true;
+                prog.tls_vreg = vf;
+                const uint16_t vr = prog.imm_i64(0);
+                prog.emit({.op = MachOp::RetI64, .lhs = vr});
+
+                detail::AllocPlan plan(arena);
+                (void)plan.vregs.push_back(
+                    {0u, VRegBank::Fpr64, true, false, spec.tls_gpr, 0, 0u, 1u});
+                (void)plan.vregs.push_back(
+                    {1u, VRegBank::Gpr64, false, false, spec.alloc_gprs[0], 0, 0u, 1u});
+                (void)plan.remat_def.resize(2u, detail::K_NO_REMAT);
+                (void)plan.call_saves.resize(prog.insts.size(), {});
+                (void)plan.layout.push_back(
+                    {0u, static_cast<uint32_t>(prog.insts.size()), 0xFFFFu, false});
+                plan.used_callee_gpr =
+                    (1u << spec.tls_gpr) |
+                    (spec.uses_pinned_const_reg && !prog.const_pool.empty()
+                         ? (1u << spec.const_pool_gpr)
+                         : 0u) |
+                    (spec.callee_saved_gpr_mask & (1u << spec.alloc_gprs[0]));
+                const char* err = nullptr;
+                V16_CHECK(!detail::validate_allocated_program(prog, spec, copts, plan, err));
+                V16_CHECK(err != nullptr &&
+                          std::string_view(err) == "REGALLOC_TLS_PIN_VIOLATION");
+            }
+
+            // 4. Dead-marked (live_start > live_end) vreg carrying a physical reg must fail.
+            {
+                dct8::lexical_scope scope;
+                compile_arena arena(scope);
+                MachProgram prog(arena);
+                (void)prog.new_vreg(false);
+                prog.num_params = 1u;
+                const uint16_t vr = prog.imm_i64(7);
+                prog.emit({.op = MachOp::RetI64, .lhs = vr});
+
+                detail::AllocPlan plan(arena);
+                detail::allocate_registers(prog, spec, copts, plan);
+                plan.vregs[0].live_start = 5u;
+                plan.vregs[0].live_end = 0u;
+                plan.vregs[0].spilled = false;
+                plan.vregs[0].phys_reg = spec.alloc_gprs[0];
+                const char* err = nullptr;
+                V16_CHECK(!detail::validate_allocated_program(prog, spec, copts, plan, err));
+                V16_CHECK(err != nullptr &&
+                          std::string_view(err) == "REGALLOC_DEAD_VREG_ASSIGNED");
+            }
+        }
+
+        // 5. try_pin_unit terminates without spinning when slot still points to a detached unit.
+        {
+            dct8::lexical_scope scope;
+            compile_arena arena(scope);
+            MachProgram prog(arena);
+            prog.emit({.op = MachOp::RetI64, .lhs = prog.imm_i64(11)});
+            const CompiledArtifact art = compile_mach_program(prog, host_arch(), nullptr);
+            V16_CHECK(art.ok());
+            const code_entry_spec spec{.artifact = &art, .symbol_name = "v16::test::detached_pin"};
+            compiled_unit* u = acquire_compiled_unit(std::span<const code_entry_spec>(&spec, 1u));
+            V16_CHECK(u != nullptr);
+            u->pin_count.fetch_add(1u, std::memory_order_relaxed);
+            u->detached.store(1u, std::memory_order_release);
+            std::atomic<compiled_unit*> slot{u};
+            V16_CHECK(try_pin_unit(slot) == nullptr);
+            release_unit_pin(u);
+            release_unit_pin(u);
+        }
+        std::printf("  [OK] Regalloc negative controls & detached try_pin_unit passed!\n");
+    }
+
     std::printf("[test_substrate] ALL PASSED!\n");
     return 0;
 }

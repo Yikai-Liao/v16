@@ -601,6 +601,9 @@ void release_subpage_locked(pool_state& p, code_slab& slab, uint32_t sp_idx,
 } // namespace
 
 void set_alloc_mode(alloc_mode mode) noexcept {
+#if defined(__APPLE__) || defined(__linux__)
+    ensure_fork_guards();
+#endif
     auto& p = get_pool();
     std::lock_guard<std::mutex> lk(p.mu);
     p.mode.store(mode, std::memory_order_release);
@@ -612,6 +615,9 @@ alloc_mode get_alloc_mode() noexcept {
 }
 
 void set_profile_quarantine(bool active) noexcept {
+#if defined(__APPLE__) || defined(__linux__)
+    ensure_fork_guards();
+#endif
     auto& p = get_pool();
     code_slab* retired_list = nullptr;
     {
@@ -656,6 +662,9 @@ uint8_t* slab_trampoline_pc(const compiled_unit* u) noexcept {
 
 bool install_slab_trampoline(uint16_t slab_idx, std::span<const uint8_t> code) noexcept {
     if (slab_idx == 0u || code.empty() || code.size() > SLAB_TRAMPOLINE_BYTES) return false;
+#if defined(__APPLE__) || defined(__linux__)
+    ensure_fork_guards();
+#endif
     auto& p = get_pool();
     std::lock_guard<std::mutex> lk(p.mu);
     code_slab* slab = p.find_slab_by_idx_locked(slab_idx);
@@ -667,6 +676,9 @@ bool install_slab_trampoline(uint16_t slab_idx, std::span<const uint8_t> code) n
 }
 
 code_pool_stats get_code_pool_stats() noexcept {
+#if defined(__APPLE__) || defined(__linux__)
+    ensure_fork_guards();
+#endif
     auto& p = get_pool();
     std::lock_guard<std::mutex> lk(p.mu);
     if (p.pool_pid != 0 && p.pool_pid != ::getpid()) {
