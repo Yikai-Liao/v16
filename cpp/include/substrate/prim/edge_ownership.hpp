@@ -154,17 +154,11 @@ void remap_node_operands(prim_graph& g, prim_node& n, Fn&& fn) noexcept {
             else pool(n.rhs, n.extra_u16);
             break;
         case prim_op::store_indexed:
-        case prim_op::commit_virt:
-            visit(n.lhs);
-            pool(n.rhs, n.extra_u16);
-            break;
-        case prim_op::alloc_virt: pool(n.lhs, n.extra_u16); break;
+        case prim_op::commit_virt: visit(n.lhs); [[fallthrough]];
         case prim_op::call_direct:
         case prim_op::call_frame_pure: pool(n.rhs, n.extra_u16); break;
-        case prim_op::stream_kernel:
-            pool(n.lhs, n.extra_u16);
-            visit(n.rhs);
-            break;
+        case prim_op::stream_kernel: visit(n.rhs); [[fallthrough]];
+        case prim_op::alloc_virt: pool(n.lhs, n.extra_u16); break;
     }
 }
 

@@ -95,7 +95,12 @@ struct resume_result {
 };
 
 struct resume_host {
-    void* ctx = nullptr;
+    void*     ctx                = nullptr;
+    // Caller-owned uint64_t[64] handle table; when nullptr (ephemeral_vm), materialized handles
+    // stay invocation-local, virt_materialized_mask clears on exit, and at_block handoff is
+    // refused whenever virt_materialized_mask != 0.
+    uint64_t* virt_handles       = nullptr;
+    bool      entry_is_post_call = false;   // True iff entry_cp continues a completed native call.
     int (*on_local_event)(void* ctx,
                           const local_event& ev,
                           val_slot* ssa_vals,
@@ -117,6 +122,12 @@ struct resume_host {
                                 uint32_t bb_id,
                                 val_slot* ssa_vals,
                                 uint32_t* next_bb_out) = nullptr;
+    // Checked block-entry native handoff (>0: accept at_block & disarm span_guard; 0: stay boxed;
+    // <0: unwind error). ssa_vals borrows invocation-local scratch and is post-param-binding.
+    int (*on_try_enter_block)(void* ctx,
+                              uint32_t bb_id,
+                              const val_slot* ssa_vals,
+                              step_cursor* cur) = nullptr;
     int (*on_return)(void* ctx,
                      std::span<const val_slot> ret_vals,
                      std::span<const val_rep> ret_reps,

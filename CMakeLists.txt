@@ -474,6 +474,13 @@ if(V16_BUILD_PYEXT)
                     "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/ownership_example.py"
         )
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/continuation_example.py")
+        add_test(
+            NAME prim_continuation_oracle
+            COMMAND "${Python_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/continuation_example.py"
+        )
+    endif()
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_py_manifest.cpp")
         Python_add_library(py_manifest_probe MODULE WITH_SOABI
@@ -500,6 +507,13 @@ if(NOT V16_BUILD_PYEXT)
                 NAME prim_ownership_oracle
                 COMMAND "${Python3_EXECUTABLE}"
                         "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/ownership_example.py"
+            )
+        endif()
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/continuation_example.py")
+            add_test(
+                NAME prim_continuation_oracle
+                COMMAND "${Python3_EXECUTABLE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/continuation_example.py"
             )
         endif()
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/prove_mixed_compare.py")

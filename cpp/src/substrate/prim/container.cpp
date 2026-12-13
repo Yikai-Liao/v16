@@ -73,20 +73,16 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
             const auto op = static_cast<prim_op>(n.op);
             if (op == prim_op::alloc_virt && n.rhs < vcount) {
                 const auto vid = static_cast<uint16_t>(n.rhs);
-                const auto args = opt_g.node_args(n.lhs, n.extra_u16);
-                for (uint16_t f = 0; f < args.size(); f += 1u) {
+                const auto args = opt_g.extra_args_of(n);
+                for (uint16_t f = 0; f < args.size(); f += 1u)
                     cur_fields[static_cast<size_t>(vid) * stride + f] = resolve(args[f]);
-                }
                 committed_handle[vid] = UINT32_MAX;
             } else if (op == prim_op::store_field && n.lhs < ncount &&
                        virt_of[n.lhs] != UINT16_MAX) {
                 const uint16_t vid = virt_of[n.lhs];
-                const uint32_t val_id = (n.extra_u16 == 0u)
-                    ? resolve(n.rhs)
-                    : resolve(opt_g.node_args(n.rhs, n.extra_u16)[0]);
-                if (n.aux_id < field_cnt[vid]) {
+                const uint32_t val_id = resolve(opt_g.stored_val_id(n));
+                if (n.aux_id < field_cnt[vid])
                     cur_fields[static_cast<size_t>(vid) * stride + n.aux_id] = val_id;
-                }
                 committed_handle[vid] = UINT32_MAX;
             } else if (op == prim_op::load_field && n.lhs < ncount &&
                        virt_of[n.lhs] != UINT16_MAX) {
@@ -142,16 +138,12 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
             const auto op = static_cast<prim_op>(n.op);
             if (op == prim_op::alloc_virt || op == prim_op::borrow_pin) continue;
             if (op == prim_op::store_field) {
-                const uint32_t val_id = (n.extra_u16 == 0u)
-                    ? n.rhs
-                    : opt_g.node_args(n.rhs, n.extra_u16)[0];
-                mark_esc(val_id);
+                mark_esc(opt_g.stored_val_id(n));
                 continue;
             }
-            if (op == prim_op::commit_virt && metrics != nullptr) {
+            if (op == prim_op::commit_virt && metrics != nullptr)
                 metrics->virt_commits_emitted = static_cast<uint16_t>(
                     metrics->virt_commits_emitted + 1u);
-            }
             for_each_node_use(opt_g, n, mark_esc);
         }
     }
@@ -174,12 +166,9 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
         }
     }
 
-    for (uint16_t v = 0; v < vcount; v += 1u) {
-        if (escaped[v] == 0u && metrics != nullptr) {
-            metrics->virt_allocs_elided = static_cast<uint16_t>(
-                metrics->virt_allocs_elided + 1u);
-        }
-    }
+    for (uint16_t v = 0; v < vcount; v += 1u)
+        if (escaped[v] == 0u && metrics != nullptr)
+            metrics->virt_allocs_elided = static_cast<uint16_t>(metrics->virt_allocs_elided + 1u);
 
     size_t surviving = 0;
     for (size_t b = 0; b < opt_g.blocks.size(); b += 1u) {
@@ -191,15 +180,12 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
             const auto& n = opt_g.nodes[id];
             const auto op = static_cast<prim_op>(n.op);
             if ((op == prim_op::alloc_virt || op == prim_op::borrow_pin) &&
-                virt_of[id] != UINT16_MAX && escaped[virt_of[id]] == 0u) {
+                virt_of[id] != UINT16_MAX && escaped[virt_of[id]] == 0u)
                 continue;
-            }
             if (op == prim_op::store_field && n.lhs < ncount &&
-                virt_of[n.lhs] != UINT16_MAX && escaped[virt_of[n.lhs]] == 0u) {
+                virt_of[n.lhs] != UINT16_MAX && escaped[virt_of[n.lhs]] == 0u)
                 continue;
-            }
-            insts.data[w] = id;
-            w += 1u;
+            insts.data[w++] = id;
         }
         insts.size = w;
         surviving += w;

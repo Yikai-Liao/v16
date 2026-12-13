@@ -108,27 +108,16 @@ template <typename EmitFn>
 void resolve_parallel_moves(std::span<ParallelMove> moves, uint8_t scratch_reg,
                             EmitFn&& emit_one) noexcept {
     size_t n = 0;
-    for (size_t i = 0; i < moves.size(); ++i) {
-        if (!(moves[i].dst == moves[i].src)) {
-            moves[n++] = moves[i];
-        }
-    }
+    for (const auto& mv : moves)
+        if (!(mv.dst == mv.src)) moves[n++] = mv;
     const MoveLoc tmp{MoveLoc::Kind::Reg, scratch_reg, 0, 0};
 
     while (n > 0u) {
         size_t ready = n;
         for (size_t i = 0; i < n; ++i) {
-            bool read_by_other = false;
-            for (size_t j = 0; j < n; ++j) {
-                if (moves[j].src == moves[i].dst) {
-                    read_by_other = true;
-                    break;
-                }
-            }
-            if (!read_by_other) {
-                ready = i;
-                break;
-            }
+            bool busy = false;
+            for (size_t j = 0; j < n && !busy; ++j) busy = (moves[j].src == moves[i].dst);
+            if (!busy) { ready = i; break; }
         }
         if (ready < n) {
             const ParallelMove m = moves[ready];
@@ -139,22 +128,14 @@ void resolve_parallel_moves(std::span<ParallelMove> moves, uint8_t scratch_reg,
         // Every remaining pending move lies in a pure disjoint permutation cycle.
         const MoveLoc start = moves[0].dst;
         emit_one(tmp, start);
-        MoveLoc cur = start;
-        while (n > 0u) {
+        for (MoveLoc cur = start; n > 0u;) {
             size_t found = n;
-            for (size_t k = 0; k < n; ++k) {
-                if (moves[k].dst == cur) {
-                    found = k;
-                    break;
-                }
-            }
+            for (size_t k = 0; k < n; ++k)
+                if (moves[k].dst == cur) { found = k; break; }
             if (found == n) break;
             const MoveLoc nxt = moves[found].src;
             moves[found] = moves[--n];
-            if (nxt == start) {
-                emit_one(cur, tmp);
-                break;
-            }
+            if (nxt == start) { emit_one(cur, tmp); break; }
             emit_one(cur, nxt);
             cur = nxt;
         }
@@ -211,6 +192,9 @@ bool verify_mach_program(const MachProgram& prog, TargetArch arch, CompileOption
                          const char*& err) noexcept;
 void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, CompileOptions opts,
                         AllocPlan& plan) noexcept;
+bool validate_allocated_program(const MachProgram& prog, const RuntimeArchSpec& spec,
+                                CompileOptions opts, const AllocPlan& plan,
+                                const char*& err) noexcept;
 
 struct Arm64Emitter {
     const MachProgram& prog;
@@ -220,12 +204,7 @@ struct Arm64Emitter {
     InspectArtifact* inspect_out;
     arena_vec<uint8_t>& raw;
     arena_vec<Fixup>& fxs;
-    uint32_t cp_bytes = 0;
-    uint32_t hdr = 0;
-    uint32_t scratch_off = 0;
-    uint32_t save_off = 0;
-    uint32_t ssa = 0;
-    uint32_t line = 0;
+    uint32_t cp_bytes = 0, hdr = 0, scratch_off = 0, save_off = 0, ssa = 0, line = 0;
 
     [[nodiscard]] uint32_t code_pos() const noexcept { return uint32_t(raw.size() - cp_bytes); }
     void push_disasm(uint32_t off, const uint8_t b[4], std::string m) noexcept;
@@ -256,11 +235,8 @@ struct X64Emitter {
     arena_vec<Fixup>& fxs;
     bool use_vex = false;
     uint32_t cp_bytes = 0;
-    int32_t spill_base = 0;
-    int32_t scratch_low = 0;
-    int32_t save_base = 0;
-    uint32_t ssa = 0;
-    uint32_t line = 0;
+    int32_t spill_base = 0, scratch_low = 0, save_base = 0;
+    uint32_t ssa = 0, line = 0;
 
     [[nodiscard]] uint32_t code_pos() const noexcept { return uint32_t(raw.size() - cp_bytes); }
     [[nodiscard]] static constexpr uint8_t rex(bool w, uint8_t r, uint8_t b,

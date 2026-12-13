@@ -22,7 +22,7 @@ extern "C" {
 #  define V16_PRESERVE_MOST
 #endif
 
-#define V16_ABI_VERSION UINT32_C(1901)
+#define V16_ABI_VERSION UINT32_C(1902)
 #define V16_REP_COUNT   16U
 #define V16_MAX_STREAMS 4U
 #define V16_HOT_SLOTS   16U
@@ -32,7 +32,8 @@ enum {
     V16_STATUS_OK        = 0u,
     V16_STATUS_EXC       = 1u,
     V16_STATUS_DETACHED  = 2u,
-    V16_STATUS_SUSPENDED = 3u
+    V16_STATUS_SUSPENDED = 3u,
+    V16_STATUS_BOXED     = 4u
 };
 
 enum {
