@@ -19,12 +19,8 @@ struct obj_facts {
 
 struct cs_state {
     uint32_t                 mask = 0u;
-    std::array<uint32_t, 16> tok{
-        UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
-        UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
-        UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
-        UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
-
+    std::array<uint32_t, 16> tok{};
+    constexpr cs_state() noexcept { tok.fill(UINT32_MAX); }
     [[nodiscard]] bool operator==(const cs_state&) const noexcept = default;
 };
 static_assert(std::is_trivially_copyable_v<cs_state> && std::is_trivially_destructible_v<cs_state>);
@@ -876,19 +872,16 @@ verify_report verify_graph(const prim_graph& opt_g, const prim_graph* resume_g,
                     in_locked[succ_bb].copy_from(locked_valid);
                     changed = true;
                 } else {
-                    if (!(in_cs[succ_bb] == cs)) {
-                        edge_err = verify_err::cs_unbalanced_or_escaped;
-                        return false;
-                    }
-                    if (in_span[succ_bb] != span_mask) {
-                        edge_err = verify_err::span_mask_inconsistent;
+                    if (!(in_cs[succ_bb] == cs) || in_span[succ_bb] != span_mask) {
+                        edge_err = !(in_cs[succ_bb] == cs)
+                            ? verify_err::cs_unbalanced_or_escaped
+                            : verify_err::span_mask_inconsistent;
                         return false;
                     }
                     if (in_locked[succ_bb].and_with(locked_valid)) changed = true;
-                    const uint8_t neff =
-                        static_cast<uint8_t>(in_eff[succ_bb] | (has_eff ? 1u : 0u));
-                    const uint32_t npc = min_pc > in_pc[succ_bb] ? min_pc : in_pc[succ_bb];
-                    const uint32_t nev = min_ev > in_ev[succ_bb] ? min_ev : in_ev[succ_bb];
+                    const uint8_t neff = static_cast<uint8_t>(in_eff[succ_bb] | uint8_t{has_eff});
+                    const uint32_t npc = std::max(min_pc, in_pc[succ_bb]);
+                    const uint32_t nev = std::max(min_ev, in_ev[succ_bb]);
                     if (neff != in_eff[succ_bb] || npc != in_pc[succ_bb] || nev != in_ev[succ_bb]) {
                         in_eff[succ_bb] = neff;
                         in_pc[succ_bb]  = npc;

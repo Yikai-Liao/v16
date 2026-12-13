@@ -317,6 +317,16 @@ resume_result resume_boxed(const prim_graph& resume_g, step_cursor& cursor,
         return hrc;
     };
 
+    auto try_enter_bb = [&](uint32_t dst_bb) noexcept -> int {
+        cur_bb        = dst_bb;
+        inst_pos      = 0u;
+        ev_cur        = resume_g.blocks[cur_bb].ev_begin;
+        at_block_head = true;
+        const int hrc = try_handoff(cur_bb);
+        if (hrc > 0) exit_res = {resume_status::at_block, cur_bb, 0ULL};
+        return hrc;
+    };
+
     auto unwind_or_exit = [&](uint32_t bc_off) noexcept -> bool {
         edge_pending = false;
         std::memset(reach_vis.data(), 0, bcount);
@@ -327,17 +337,9 @@ resume_result resume_boxed(const prim_graph& resume_g, step_cursor& cursor,
                     r.handler_bb_id >= bcount || reach_vis[r.handler_bb_id] != 0u)
                     continue;
                 reach_vis[r.handler_bb_id] = 1u;
-                matched       = true;
-                cur_bb        = r.handler_bb_id;
-                inst_pos      = 0u;
-                ev_cur        = resume_g.blocks[cur_bb].ev_begin;
-                at_block_head = true;
-                const int hrc = try_handoff(cur_bb);
-                if (hrc > 0) {
-                    exit_res = {resume_status::at_block, cur_bb, 0ULL};
-                    return true;
-                }
-                if (hrc == 0) return false;
+                matched = true;
+                const int hrc = try_enter_bb(r.handler_bb_id);
+                if (hrc >= 0) return hrc > 0;
                 bc_off = block_head_bc(resume_g, cur_bb, bc_off);
                 break;
             }
@@ -349,15 +351,8 @@ resume_result resume_boxed(const prim_graph& resume_g, step_cursor& cursor,
     };
 
     auto enter_or_exit = [&](uint32_t dst_bb, uint32_t fallback_bc) noexcept -> bool {
-        cur_bb        = dst_bb;
-        inst_pos      = 0u;
-        ev_cur        = resume_g.blocks[cur_bb].ev_begin;
-        at_block_head = true;
-        const int hrc = try_handoff(cur_bb);
-        if (hrc > 0) {
-            exit_res = {resume_status::at_block, cur_bb, 0ULL};
-            return true;
-        }
+        const int hrc = try_enter_bb(dst_bb);
+        if (hrc > 0) return true;
         return (hrc < 0) ? unwind_or_exit(block_head_bc(resume_g, cur_bb, fallback_bc)) : false;
     };
 
@@ -431,8 +426,8 @@ resume_result resume_boxed(const prim_graph& resume_g, step_cursor& cursor,
         }
         if (op == prim_op::unary || op == prim_op::binary || op == prim_op::divmod_floor) {
             const val_slot lv = (n.lhs < ncount) ? ssa_vals[n.lhs] : val_slot{};
-            const val_slot rv = (op != prim_op::unary && n.rhs < ncount) ? ssa_vals[n.rhs]
-                                                                         : val_slot{};
+            const val_slot rv = (op != prim_op::unary && n.rhs < ncount)
+                ? ssa_vals[n.rhs] : val_slot{};
             if (eval_prim_scalar_node(n, lv, rv, ssa_vals[node_id], true)) {
                 inst_pos += 1u;
                 continue;
@@ -441,46 +436,40 @@ resume_result resume_boxed(const prim_graph& resume_g, step_cursor& cursor,
                 if (unwind_or_exit(loc.bc_offset)) return exit_res;
                 continue;
             }
-        } else if (op == prim_op::compare) {
-            const val_slot lv = (n.lhs < ncount) ? ssa_vals[n.lhs] : val_slot{};
-            const val_slot rv = (n.rhs < ncount) ? ssa_vals[n.rhs] : val_slot{};
-            if (eval_prim_scalar_cmp(n, lv, rv, ssa_vals[node_id], true)) {
-                inst_pos += 1u;
-                continue;
-            }
-        } else if (op == prim_op::select) {
-            const uint32_t cid = unpack_node_aux_u32(n);
-            ssa_vals[node_id]  = ((ssa_vals[cid].u64 & 1ULL) != 0ULL) ? ssa_vals[n.lhs]
-                                                                      : ssa_vals[n.rhs];
+        } else if (op == prim_op::compare &&
+                   eval_prim_scalar_cmp(n, (n.lhs < ncount) ? ssa_vals[n.lhs] : val_slot{},
+                                        (n.rhs < ncount) ? ssa_vals[n.rhs] : val_slot{},
+                                        ssa_vals[node_id], true)) {
             inst_pos += 1u;
             continue;
-        } else if (op == prim_op::borrow_pin) {
-            ssa_vals[node_id] = ssa_vals[n.lhs];
-            inst_pos += 1u;
-            continue;
-        } else if (op == prim_op::depend_watch || op == prim_op::guard_pred ||
-                   op == prim_op::guard_epoch) {
-            inst_pos += 1u;
-            continue;
-        } else if (op == prim_op::critical_enter) {
-            if (n.aux_id < 16u) cursor.active_cs_mask |= static_cast<uint16_t>(1u << n.aux_id);
-            ssa_vals[node_id].u64 = n.aux_id;
-            inst_pos += 1u;
-            continue;
-        } else if (op == prim_op::critical_exit) {
-            const auto s = static_cast<uint16_t>(ssa_vals[n.lhs].u64);
-            if (s < 16u && (cursor.active_cs_mask & (1u << s)) != 0u) {
-                cursor.active_cs_mask = static_cast<uint16_t>(cursor.active_cs_mask & ~(1u << s));
-                if (host.on_unlock_cs != nullptr) (void)host.on_unlock_cs(host.ctx, s, &cursor);
-            }
-            inst_pos += 1u;
-            continue;
-        } else if (op == prim_op::span_release) {
-            const auto s = static_cast<uint8_t>(ssa_vals[n.lhs].u64);
-            if (s < V16_MAX_STREAMS && (cursor.active_span_mask & (1u << s)) != 0u) {
-                cursor.active_span_mask =
-                    static_cast<uint16_t>(cursor.active_span_mask & ~(1u << s));
-                if (host.on_release_span != nullptr) host.on_release_span(host.ctx, s, &cursor);
+        } else if (op == prim_op::select || op == prim_op::borrow_pin ||
+                   op == prim_op::depend_watch || op == prim_op::guard_pred ||
+                   op == prim_op::guard_epoch || op == prim_op::critical_enter ||
+                   op == prim_op::critical_exit || op == prim_op::span_release) {
+            if (op == prim_op::select) {
+                const uint32_t cid = unpack_node_aux_u32(n);
+                ssa_vals[node_id]  = ((ssa_vals[cid].u64 & 1ULL) != 0ULL)
+                    ? ssa_vals[n.lhs] : ssa_vals[n.rhs];
+            } else if (op == prim_op::borrow_pin) {
+                ssa_vals[node_id] = ssa_vals[n.lhs];
+            } else if (op == prim_op::critical_enter) {
+                if (n.aux_id < 16u) cursor.active_cs_mask |= static_cast<uint16_t>(1u << n.aux_id);
+                ssa_vals[node_id].u64 = n.aux_id;
+            } else if (op == prim_op::critical_exit) {
+                const auto s = static_cast<uint16_t>(ssa_vals[n.lhs].u64);
+                if (s < 16u && (cursor.active_cs_mask & (1u << s)) != 0u) {
+                    cursor.active_cs_mask =
+                        static_cast<uint16_t>(cursor.active_cs_mask & ~(1u << s));
+                    if (host.on_unlock_cs != nullptr) (void)host.on_unlock_cs(host.ctx, s, &cursor);
+                }
+            } else if (op == prim_op::span_release) {
+                const auto s = static_cast<uint8_t>(ssa_vals[n.lhs].u64);
+                if (s < V16_MAX_STREAMS && (cursor.active_span_mask & (1u << s)) != 0u) {
+                    cursor.active_span_mask =
+                        static_cast<uint16_t>(cursor.active_span_mask & ~(1u << s));
+                    if (host.on_release_span != nullptr)
+                        host.on_release_span(host.ctx, s, &cursor);
+                }
             }
             inst_pos += 1u;
             continue;

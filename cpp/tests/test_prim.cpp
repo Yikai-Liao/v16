@@ -2528,6 +2528,75 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
             assert(!v16::substrate::detail::validate_allocated_program(p, spec, opts, bad, e));
             assert(e != nullptr && std::strcmp(e, "REGALLOC_CALL_SAVE_INVALID") == 0);
         }
+
+        // Mutation E8 (X86_64): Assign ShlI64 dst (`sh_v`) to GPR[1] (rcx) -> REGALLOC_ILLEGAL_GPR.
+        if (arch == v16::substrate::TargetArch::X86_64) {
+            v16::substrate::detail::AllocPlan bad(arena);
+            clone_plan(bad);
+            bad.vregs[sh_v].spilled = false;
+            bad.vregs[sh_v].phys_reg = 1u;
+            const char* e = nullptr;
+            assert(!v16::substrate::detail::validate_allocated_program(p, spec, opts, bad, e));
+            assert(e != nullptr && std::strcmp(e, "REGALLOC_ILLEGAL_GPR") == 0);
+        }
+
+        // Mutation E9: Cyclic loop backedge clobbering a loop-live caller-saved GPR
+        // (survives Pass 1 from entry edge, caught only after backedge join + redirty pass).
+        {
+            dct8::lexical_scope lscope;
+            compile_arena larena(lscope);
+            v16::substrate::MachProgram lp(larena);
+            lp.num_params = 2u;
+            const uint16_t inv = lp.new_vreg(false);
+            const uint16_t cnt = lp.new_vreg(false);
+            const uint16_t loop_lbl = lp.new_label(), exit_lbl = lp.new_label();
+            lp.mark(loop_lbl);
+            // Use `inv` at loop head BEFORE the call inside the loop body!
+            const uint16_t step_v = lp.bin_i64(v16::substrate::MachOp::AddI64, inv, cnt);
+            const uint16_t lfn = lp.add_const_u64(
+                reinterpret_cast<uint64_t>(&dummy_cabi_helper_i64), "cabi");
+            const uint16_t largs[2] = {step_v, cnt};
+            const uint16_t lret = lp.new_vreg(false);
+            lp.emit(v16::substrate::MachInst{
+                .op = v16::substrate::MachOp::CallConstPtrI64,
+                .num_call_args = 2u,
+                .dst = lret,
+                .const_idx = lfn,
+                .call_arg_off = lp.push_call_args(largs),
+            });
+            const size_t lcall_idx = lp.insts.size() - 1u;
+            lp.emit(v16::substrate::MachInst{
+                .op = v16::substrate::MachOp::MovReg, .dst = cnt, .lhs = lret});
+            lp.br_cmp_imm(v16::substrate::CondCode::Gt, cnt, 0, loop_lbl);
+            lp.mark(exit_lbl);
+            lp.emit(v16::substrate::MachInst{.op = v16::substrate::MachOp::RetI64, .lhs = cnt});
+
+            const char* le = nullptr;
+            assert(v16::substrate::detail::verify_mach_program(lp, arch, opts, le));
+            v16::substrate::detail::AllocPlan lplan(larena);
+            v16::substrate::detail::allocate_registers(lp, spec, opts, lplan);
+            assert(v16::substrate::detail::validate_allocated_program(lp, spec, opts, lplan, le));
+
+            // Move loop-invariant `inv` into an unused caller-clobbered allocatable GPR
+            // with zero call_saves so Pass 1 succeeds and backedge + redirty catches the clobber.
+            uint8_t caller_gpr = 0xFFu;
+            for (uint8_t k = 0u; k < spec.num_alloc_gprs; ++k) {
+                const uint8_t r = spec.alloc_gprs[k];
+                if (((spec.callee_saved_gpr_mask >> r) & 1u) == 0u &&
+                    r != lplan.vregs[cnt].phys_reg && r != lplan.vregs[step_v].phys_reg &&
+                    r != lplan.vregs[lret].phys_reg) {
+                    caller_gpr = r;
+                    break;
+                }
+            }
+            assert(caller_gpr != 0xFFu);
+            lplan.vregs[inv].spilled = false;
+            lplan.vregs[inv].phys_reg = caller_gpr;
+            lplan.call_saves[lcall_idx] = {0u, 0u};
+            le = nullptr;
+            assert(!v16::substrate::detail::validate_allocated_program(lp, spec, opts, lplan, le));
+            assert(le != nullptr && std::strncmp(le, "REGALLOC_USE_CLOBBERED", 22) == 0);
+        }
     }
 
     // Suite F: compile_metrics::spilled_vregs and frame_bytes exclude 0-stack-byte TPDE remat defs.
