@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "substrate/prim/lower.hpp"
 
+#include "substrate/prim/edge_ownership.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -88,8 +90,8 @@ struct lower_ctx {
     MachProgram&                           p;
     substrate::compile_arena&              arena;
     substrate::arena_vec<uint16_t>         vregs, bb_lbls;
-    substrate::arena_vec<uint8_t>          reachable;
-    substrate::arena_vec<uint32_t>         rpo, rpo_idx, idom, def_bb, def_step;
+    cfg_dom_tree                           dom;
+    substrate::arena_vec<uint32_t>         def_bb, def_step;
     substrate::arena_vec<deopt_site>       deopt_sites;
     substrate::arena_vec<cold_decref_site> decref_sites;
     substrate::arena_vec<hot_edge_move>    edge_moves;
@@ -102,8 +104,8 @@ struct lower_ctx {
     lower_ctx(const prim_graph& graph, const lower_env& e, const lower_config& c,
               MachProgram& prog) noexcept
         : g(graph), env(e), cfg(c), p(prog), arena(prog.arena()),
-          vregs(arena), bb_lbls(arena), reachable(arena), rpo(arena), rpo_idx(arena),
-          idom(arena), def_bb(arena), def_step(arena), deopt_sites(arena),
+          vregs(arena), bb_lbls(arena), dom(arena),
+          def_bb(arena), def_step(arena), deopt_sites(arena),
           decref_sites(arena), edge_moves(arena),
           use_pmost(c.allow_pmost_abi && substrate::host_supports_pmost()) {}
 
@@ -183,88 +185,10 @@ struct lower_ctx {
     }
 
     [[nodiscard]] bool dominates(uint32_t a, uint32_t b) const noexcept {
-        if (a == b) return true;
-        if (a >= reachable.size() || b >= reachable.size() ||
-            reachable[a] == 0u || reachable[b] == 0u)
-            return false;
-        for (uint32_t cur = b; cur != 0u;) {
-            const uint32_t next = idom[cur];
-            if (next == a) return true;
-            if (next == cur || next == UINT32_MAX) break;
-            cur = next;
-        }
-        return a == 0u;
+        return dom.dominates(a, b);
     }
 
-    [[nodiscard]] bool compute_cfg_dominators() noexcept {
-        const auto nb = static_cast<uint32_t>(g.blocks.size());
-        if (!reachable.resize(nb, 0u) || !rpo_idx.resize(nb, UINT32_MAX) ||
-            !idom.resize(nb, UINT32_MAX))
-            return fail("COMPILE_ARENA_OOM");
-
-        struct dfs_frame { uint32_t bb = 0; uint8_t stage = 0; };
-        substrate::arena_vec<dfs_frame> stk(arena);
-        substrate::arena_vec<uint32_t> post(arena);
-        if (!stk.push_back({0u, 0u})) return fail("COMPILE_ARENA_OOM");
-        reachable[0u] = 1u;
-
-        while (!stk.empty()) {
-            dfs_frame& top = stk[stk.size() - 1u];
-            const auto& bb = g.blocks[top.bb];
-            if (bb.insts.empty()) return fail("EMPTY_PRIM_BLOCK");
-            const auto& term = g.nodes[bb.insts.data[bb.insts.size - 1u]];
-            const auto op = static_cast<prim_op>(term.op);
-
-            const uint32_t succs[2] = {term.aux_id, term.extra_u16};
-            const uint32_t nsucc = (op == prim_op::region_branch) ? 2u
-                : ((op == prim_op::region_jump && term.aux_id != PRIM_RETURN_BB) ? 1u : 0u);
-            if (top.stage < nsucc) {
-                const uint32_t s = succs[top.stage++];
-                if (s >= nb) return fail("CFG_TARGET_OOB");
-                if (reachable[s] == 0u) {
-                    reachable[s] = 1u;
-                    if (!stk.push_back({s, 0u})) return fail("COMPILE_ARENA_OOM");
-                }
-            } else {
-                const uint32_t finished = top.bb;
-                stk.pop_back();
-                if (!post.push_back(finished)) return fail("COMPILE_ARENA_OOM");
-            }
-        }
-
-        if (!rpo.reserve(post.size())) return fail("COMPILE_ARENA_OOM");
-        for (size_t rev = post.size(); rev-- > 0u;) {
-            rpo_idx[post[rev]] = static_cast<uint32_t>(rpo.size());
-            (void)rpo.push_back(post[rev]);
-        }
-
-        idom[0u] = 0u;
-        auto meet_dom = [&](uint32_t b1, uint32_t b2) noexcept -> uint32_t {
-            while (b1 != b2) {
-                while (rpo_idx[b1] > rpo_idx[b2]) b1 = idom[b1];
-                while (rpo_idx[b2] > rpo_idx[b1]) b2 = idom[b2];
-            }
-            return b1;
-        };
-        for (bool changed = true; changed;) {
-            changed = false;
-            for (size_t i = 1u; i < rpo.size(); ++i) {
-                const uint32_t b = rpo[i];
-                uint32_t nd = UINT32_MAX;
-                for (const cfg_edge& e : g.blocks[b].in_edges.span()) {
-                    if (e.pred_bb >= nb || reachable[e.pred_bb] == 0u ||
-                        idom[e.pred_bb] == UINT32_MAX)
-                        continue;
-                    nd = (nd == UINT32_MAX) ? e.pred_bb : meet_dom(e.pred_bb, nd);
-                }
-                if (nd != UINT32_MAX && idom[b] != nd) {
-                    idom[b] = nd;
-                    changed = true;
-                }
-            }
-        }
-        return true;
-    }
+    [[nodiscard]] bool compute_cfg_dominators() noexcept { return dom.build(g, &err); }
 
     void emit_store_val_slot(uint16_t base_ptr, int32_t off, uint16_t vr, val_rep rep) noexcept {
         if (rep == val_rep::f32) p.st_i64(base_ptr, off, p.imm_i64(0));
@@ -1279,7 +1203,7 @@ lower_result lower_prim_to_mach(const prim_graph& opt_g, const lower_env& env,
     if (cfg.abi == entry_abi::prim_status_out) ctx.out_ptr_vreg = out_prog.new_vreg(false);
 
     out_prog.ret_kind = RetKind::I64;
-    for (uint32_t b : ctx.rpo) {
+    for (uint32_t b : ctx.dom.rpo) {
         ctx.bb_lbls[b] = out_prog.new_label();
         if (b != 0u) {
             for (uint32_t pid : opt_g.blocks[b].params.span()) {
@@ -1305,7 +1229,7 @@ lower_result lower_prim_to_mach(const prim_graph& opt_g, const lower_env& env,
     if (ctx.max_helper_args > 0u)
         ctx.helper_args_slot = out_prog.alloc_slot(ctx.max_helper_args * 8u, 8u);
 
-    for (uint32_t b : ctx.rpo) {
+    for (uint32_t b : ctx.dom.rpo) {
         out_prog.mark(ctx.bb_lbls[b]);
         if (b == 0u && env.detached_flag_addr != nullptr) {
             ctx.detached_lbl = out_prog.new_label();

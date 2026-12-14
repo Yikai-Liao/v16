@@ -54,6 +54,13 @@ struct slot_binding {
                                    uint16_t count,
                                    std::span<slot_binding> out) noexcept;
 
+// Projects a selected-block subset (or all reachable blocks when selected_blocks is empty) of
+// resume_g into a fresh opt_graph in compile_arena, synthesizing boundary deopt_continue blocks
+// and writing back their boundary cutpoint descriptors into resume_g.
+[[nodiscard]] prim_graph* project_opt_graph(
+    prim_graph& resume_g,
+    std::span<const uint8_t> selected_blocks = {}) noexcept;
+
 // Clones an immutable resume_graph inside its compile_arena so optimization passes never
 // mutate or alias source recovery coordinates.
 [[nodiscard]] prim_graph* clone_opt_graph(const prim_graph& resume_g) noexcept;
@@ -111,6 +118,11 @@ struct resume_host {
                         std::span<const uint32_t> extra_args,
                         val_slot* ssa_vals,
                         step_cursor* cur) = nullptr;
+    int (*on_lock_cs)(void* ctx,
+                      uint16_t cs_slot,
+                      uint64_t lhs_obj,
+                      uint64_t rhs_obj,
+                      step_cursor* cur) = nullptr;
     int (*on_unlock_cs)(void* ctx, uint16_t cs_slot, step_cursor* cur) = nullptr;
     void (*on_release_span)(void* ctx, uint8_t stream_slot, step_cursor* cur) = nullptr;
     int (*on_materialize_virt)(void* ctx,

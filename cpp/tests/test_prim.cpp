@@ -2910,6 +2910,832 @@ void test_pr87_trampoline_spills_region_branch_and_invalid_vreg() {
     }
 }
 
+
+struct pr88_cs_state {
+    uint16_t locked_slots[8]{};
+    uint64_t locked_lhs[8]{};
+    uint64_t locked_rhs[8]{};
+    uint16_t unlocked_slots[8]{};
+    uint32_t lock_cnt     = 0u;
+    uint32_t unlock_cnt   = 0u;
+    int      fail_slot    = -1;
+    uint32_t fail_prim_pc = UINT32_MAX;
+    uint64_t ret_val      = 0ULL;
+};
+
+int pr88_on_lock_cs(void* ctx, uint16_t slot, uint64_t lhs, uint64_t rhs, step_cursor*) noexcept {
+    auto* st = static_cast<pr88_cs_state*>(ctx);
+    if (static_cast<int>(slot) == st->fail_slot) return -1;
+    if (st->lock_cnt < 8u) {
+        st->locked_slots[st->lock_cnt] = slot;
+        st->locked_lhs[st->lock_cnt]   = lhs;
+        st->locked_rhs[st->lock_cnt]   = rhs;
+        st->lock_cnt += 1u;
+    }
+    return 0;
+}
+
+int pr88_on_unlock_cs(void* ctx, uint16_t slot, step_cursor*) noexcept {
+    auto* st = static_cast<pr88_cs_state*>(ctx);
+    if (st->unlock_cnt < 8u) st->unlocked_slots[st->unlock_cnt++] = slot;
+    return 0;
+}
+
+int pr88_host_prim(void* ctx, uint32_t node_id, const prim_node& n,
+                   std::span<const uint32_t>, val_slot* ssa_vals, step_cursor*) noexcept {
+    auto* st = static_cast<pr88_cs_state*>(ctx);
+    if (node_id == st->fail_prim_pc) return -1;
+    if (static_cast<prim_op>(n.op) == prim_op::binary &&
+        static_cast<binary_kind>(n.subop) == binary_kind::add) {
+        ssa_vals[node_id].u64 = ssa_vals[n.lhs].u64 + ssa_vals[n.rhs].u64;
+        return 0;
+    }
+    return -1;
+}
+
+int pr88_on_return(void* ctx, std::span<const val_slot> rvals, std::span<const val_rep>,
+                   uint64_t* out_obj) noexcept {
+    auto* st = static_cast<pr88_cs_state*>(ctx);
+    st->ret_val = rvals.empty() ? 0ULL : rvals[0].u64;
+    *out_obj    = st->ret_val;
+    return 0;
+}
+
+struct pr88_boundary_ctx {
+    const prim_graph* resume_g    = nullptr;
+    uint32_t          deopt_calls = 0u;
+    uint32_t          last_cp     = UINT32_MAX;
+    uint64_t          resumed_ret = 0ULL;
+    uint32_t          mat_cnt     = 0u;
+    int64_t           mat_sum     = 0;
+};
+
+int pr88_mat_virt(void* raw, const virt_obj_plan& p, const val_slot* fields,
+                  uint64_t* out_obj) noexcept {
+    auto* c = static_cast<pr88_boundary_ctx*>(raw);
+    c->mat_cnt += 1u;
+    int64_t acc = 0;
+    for (uint16_t i = 0; i < p.field_count && fields != nullptr; ++i) acc += fields[i].i64;
+    c->mat_sum = acc;
+    *out_obj   = 0x550000ULL + static_cast<uint64_t>(acc);
+    return 0;
+}
+
+int32_t pr88_on_boundary_spill(uint32_t cp_id, uint32_t fault_kind, const val_slot* live_slots,
+                               uint32_t slot_count, void* raw_ctx) noexcept {
+    auto* c = static_cast<pr88_boundary_ctx*>(raw_ctx);
+    c->deopt_calls += 1u;
+    c->last_cp = cp_id;
+    assert(c->resume_g != nullptr && cp_id < c->resume_g->cutpoints.size());
+
+    val_slot ext_slots[32]{};
+    uint8_t  ext_bound[32]{};
+    step_cursor cur{};
+    cur.fault_kind       = static_cast<uint16_t>(fault_kind);
+    cur.ext_locals       = ext_slots;
+    cur.ext_assigned     = ext_bound;
+    cur.ext_locals_count = 32u;
+    for (uint32_t i = 0; i < slot_count && live_slots != nullptr; ++i) {
+        if (i < V16_HOT_SLOTS) {
+            cur.slots[i] = live_slots[i];
+            cur.assigned_mask_lo |= (1u << i);
+        } else if (i - V16_HOT_SLOTS < 32u) {
+            ext_slots[i - V16_HOT_SLOTS] = live_slots[i];
+            ext_bound[i - V16_HOT_SLOTS] = 1u;
+        }
+    }
+
+    resume_host rhost{};
+    rhost.ctx                 = c;
+    rhost.on_materialize_virt = pr88_mat_virt;
+    rhost.on_return = [](void* rctx, std::span<const val_slot> rv, std::span<const val_rep>,
+                         uint64_t* out) noexcept -> int {
+        auto* bc       = static_cast<pr88_boundary_ctx*>(rctx);
+        bc->resumed_ret = rv.empty() ? 0ULL : rv[0].u64;
+        *out            = bc->resumed_ret;
+        return 0;
+    };
+    const resume_result rr =
+        resume_boxed(*c->resume_g, cur, c->resume_g->cutpoints[cp_id], rhost, nullptr);
+    assert(rr.status == resume_status::returned);
+    return 0;
+}
+
+int64_t  g_pr88_heap[16][4]{};
+uint32_t g_pr88_heap_next = 0u;
+uint32_t g_pr88_last_ctor = 0u;
+
+void pr88_noop_rc(uint64_t) noexcept {}
+
+int64_t pr88_mock_commit_helper(uint32_t helper_id, const uint64_t* args, uint32_t argc,
+                                int32_t* err) {
+    if (err != nullptr) *err = 0;
+    g_pr88_last_ctor = helper_id & 0xFFFFu;
+    const uint32_t idx = (g_pr88_heap_next++) & 15u;
+    for (uint32_t i = 0; i < 4u; ++i) {
+        g_pr88_heap[idx][i] = (i < argc) ? static_cast<int64_t>(args[i]) : 0;
+    }
+    return reinterpret_cast<int64_t>(&g_pr88_heap[idx][0]);
+}
+
+void test_pr88_projection_sroa_verify_and_resume_boxed() {
+    // 1. ownership.cpp:829 opt_to_resume_pc monotonicity + succ_bb <= b backedge truncation.
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph resume_g(arena, 2u);
+        graph_builder b(resume_g);
+
+        // bb0 (selected): branches to cold bb1 (unselected, shifts opt_g node IDs!) or hot bb2.
+        b.set_block(0u);
+        assert(resume_g.ensure_block(3u));
+        auto add_entry_p = [&](uint16_t idx, val_rep rep) -> uint32_t {
+            prim_node pn{};
+            pn.op        = static_cast<uint8_t>(prim_op::constant);
+            pn.rep       = rep;
+            pn.subop     = static_cast<uint8_t>(const_kind::block_param);
+            pn.aux_id    = 0u;
+            pn.extra_u16 = idx;
+            const uint32_t id = resume_g.add_node(pn, {0u, 1});
+            assert(resume_g.blocks[0u].params.push(arena, id));
+            return id;
+        };
+        const val<obj_ref> p_obj{add_entry_p(0u, val_rep::obj_ref)};
+        const val<int64_t> p_lim{add_entry_p(1u, val_rep::i64)};
+        const auto c0 = b.constant<int64_t>(0);
+        const auto c1 = b.constant<int64_t>(1);
+        const auto pos = b.compare<int64_t>(cmp_pred::gt, p_lim, c0);
+        const val<any_rep> init_i[1] = {c0};
+        prim_node p_loop{};
+        p_loop.op    = static_cast<uint8_t>(prim_op::constant);
+        p_loop.rep   = val_rep::i64;
+        p_loop.subop = static_cast<uint8_t>(const_kind::block_param);
+        p_loop.aux_id = 2u;
+        const uint32_t p_i_id = resume_g.add_node(p_loop, {8u, 3});
+        assert(resume_g.blocks[2u].params.push(arena, p_i_id));
+        b.region_branch(pos, 2u, 1u, init_i, {});
+        assert(resume_g.blocks[1u].in_edges.push(arena, cfg_edge{0u, 1u}));
+        assert(resume_g.blocks[2u].in_edges.push(arena, cfg_edge{0u, 0u}));
+
+        // Cold bb1 (unselected): pads resume_g node IDs so opt_id != resume_prim_pc in bb2!
+        b.set_block(1u);
+        auto acc_pad = c0;
+        for (int k = 0; k < 12; ++k) acc_pad = b.binary<int64_t>(binary_kind::add, acc_pad, c1);
+        const val<any_rep> r1[1] = {acc_pad};
+        b.emit_return(r1);
+
+        // Hot loop bb2 (selected): guard BEFORE store_field, then loop backedge 2 -> 2!
+        b.set_block(2u);
+        const val<int64_t> p_i{p_i_id};
+        const auto in_b = b.compare<int64_t>(cmp_pred::lt, p_i, p_lim);
+        b.guard_pred(in_b, 0u); // cp 0 sits BEFORE store_field in bb2
+        b.store_field<int64_t>(p_obj, 0u, p_i);
+        const auto next_i = b.binary<int64_t>(binary_kind::add, p_i, c1);
+        const auto more   = b.compare<int64_t>(cmp_pred::lt, next_i, p_lim);
+        const val<any_rep> back_i[1] = {next_i};
+        b.region_branch(more, 2u, 3u, back_i, {});
+        assert(resume_g.blocks[2u].in_edges.push(arena, cfg_edge{2u, 0u}));
+        assert(resume_g.blocks[3u].in_edges.push(arena, cfg_edge{2u, 1u}));
+
+        // Exit bb3 (selected): post-effect guard cp 1.
+        b.set_block(3u);
+        const auto t_const = b.constant<bool>(true);
+        const uint32_t post_guard_pc = t_const.id;
+        b.guard_pred(t_const, 1u);
+        const val<any_rep> r3[1] = {p_lim};
+        b.emit_return(r3);
+
+        cutpoint_desc cp0{};
+        cp0.cutpoint_id    = 0u;
+        cp0.resume_prim_pc = in_b.id;
+        cutpoint_desc cp1{};
+        cp1.cutpoint_id    = 1u;
+        cp1.resume_prim_pc = post_guard_pc;
+        assert(resume_g.cutpoints.push_back(cp0) && resume_g.cutpoints.push_back(cp1));
+
+        const uint8_t sel[4] = {1u, 0u, 1u, 1u};
+        prim_graph* opt_ok = project_opt_graph(resume_g, sel);
+        assert(opt_ok != nullptr);
+        // Valid side-effecting loop + monotone exit guard MUST pass verify_graph!
+        assert(verify_graph(*opt_ok, &resume_g).ok());
+
+        // Falsifying negative control: set cp1.resume_prim_pc BEFORE bb2's store_field in resume_g
+        // (still > opt_g's store_field node index because bb1's 14 nodes were skipped!).
+        opt_ok->cutpoints[1u].resume_prim_pc = in_b.id;
+        assert(in_b.id > opt_ok->blocks[1u].insts.data[0]);
+        const verify_report bad_mon = verify_graph(*opt_ok, &resume_g);
+        assert(bad_mon.err == verify_err::exit_coords_non_monotone);
+    }
+
+    // 2. container.cpp:65 dominator SROA, escape invalidation, and cutpoint slot_map rewrite.
+    {
+        // 2a. Diamond sibling isolation + unchanged field survival across join.
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 0u);
+        graph_builder b(g);
+        assert(g.ensure_block(3u));
+
+        b.set_block(0u);
+        prim_node cp_n{};
+        cp_n.op    = static_cast<uint8_t>(prim_op::constant);
+        cp_n.rep   = val_rep::bool_;
+        cp_n.subop = static_cast<uint8_t>(const_kind::block_param);
+        const val<bool> cond{g.add_node(cp_n, {0u, 1})};
+        assert(g.blocks[0u].params.push(arena, cond.id));
+
+        const auto x0 = b.constant<int64_t>(10);
+        const auto y0 = b.constant<int64_t>(20);
+        const val<any_rep> f_init[2] = {x0, y0};
+        const auto pt = b.alloc_virt(1u, f_init);
+        b.region_branch(cond, 1u, 2u);
+        assert(g.blocks[1u].in_edges.push(arena, cfg_edge{0u, 0u}));
+        assert(g.blocks[2u].in_edges.push(arena, cfg_edge{0u, 1u}));
+
+        b.set_block(1u); // Single-pred then-branch mutates field 0 to 99!
+        const auto x99 = b.constant<int64_t>(99);
+        b.store_field<int64_t>(pt, 0u, x99);
+        b.region_jump(3u);
+        assert(g.blocks[3u].in_edges.push(arena, cfg_edge{1u, 0u}));
+
+        b.set_block(2u); // Single-pred else-branch MUST read x0 (10), NEVER sibling x99!
+        const auto rx_else = b.load_field<int64_t>(pt, 0u);
+        const auto keep_else = b.binary<int64_t>(binary_kind::add, rx_else, y0);
+        // Cutpoint in bb2 references forwarded rx_else -> slot_map_bytes MUST rewrite to x0!
+        const slot_binding sb2[1] = {{rx_else.id, 0u, val_rep::i64}};
+        cutpoint_desc cp2{};
+        cp2.cutpoint_id    = 0u;
+        cp2.resume_prim_pc = keep_else.id;
+        cp2.slot_map_offset = encode_slot_map(g, sb2);
+        cp2.slot_count     = 1u;
+        assert(g.cutpoints.push_back(cp2));
+        const auto chk_else = b.binary<int64_t>(
+            binary_kind::add, keep_else, y0, ovf_policy::deopt_on_ovf, 0u);
+        b.region_jump(3u);
+        assert(g.blocks[3u].in_edges.push(arena, cfg_edge{2u, 0u}));
+
+        b.set_block(3u); // Join block: field 1 (y0=20) is unchanged on both arms -> forwards!
+        const auto ry_join = b.load_field<int64_t>(pt, 1u);
+        const val<any_rep> ret[1] = {ry_join};
+        b.emit_return(ret);
+
+        compile_metrics m{};
+        assert(sroa_containers(g, &m));
+        assert(m.virt_allocs_elided == 1u);
+        assert(g.nodes[keep_else.id].lhs == x0.id);
+        assert(g.edge_args(3u, 0u)[0] == y0.id);
+        (void)chk_else;
+
+        slot_binding dec[1]{};
+        assert(decode_slot_map({g.slot_map_bytes.data(), g.slot_map_bytes.size()},
+                               g.cutpoints[0u].slot_map_offset, 1u, dec));
+        assert(dec[0].ssa_val_id == x0.id);
+    }
+    {
+        // 2b. Pre-commit store_field sync, ctor-aware commit_virt dedup, post-commit receiver
+        // rewrite from pt (0x0) to h1, and native JIT execution without null-deref SIGSEGV!
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 0u);
+        graph_builder b(g);
+        b.set_block(0u);
+        const auto x0    = b.constant<int64_t>(10);
+        const auto y0    = b.constant<int64_t>(55);
+        const auto x_pre = b.constant<int64_t>(42);
+        const val<any_rep> f_init[2] = {x0, y0};
+        const auto pt  = b.alloc_virt(1u, f_init);
+        const auto pt2 = b.alloc_virt(1u, f_init);
+        b.store_field<int64_t>(pt, 0u, x_pre);          // Pre-commit virtual mutation -> syncs!
+        const auto h1 = b.commit_virt(pt, 1u, f_init);  // Receives {42, 55}
+        const auto h2 = b.commit_virt(pt, 1u, f_init);  // Same ctor + args -> deduplicates to h1!
+        const auto c1 = b.commit_virt(pt2, 1u, f_init); // ctor 1 on pt2
+        const auto c2 = b.commit_virt(pt2, 2u, f_init); // Distinct ctor 2 != 1 -> NOT deduped!
+        for (uint32_t cid : {h1.id, h2.id, c1.id, c2.id})
+            g.nodes[cid].policy |= MEM_PROVEN_ATOMIC_LEAF;
+        const auto r_pre = b.load_field<int64_t>(h1, 0u);
+        const auto x_mut = b.constant<int64_t>(777);
+        b.store_field<int64_t>(h1, 0u, x_mut);          // Clobbers committed heap handle!
+        const auto rx_after = b.load_field<int64_t>(pt, 0u); // Rewrites pt -> h1 (reads 777)!
+        const auto ry_after = b.load_field<int64_t>(c2, 1u); // Reads 55 from distinct c2
+        const auto same_h   = b.compare<obj_ref>(cmp_pred::eq, h1, h2);
+        const auto diff_h   = b.compare<obj_ref>(cmp_pred::ne, c1, c2);
+        b.guard_pred(same_h, 0u);
+        b.guard_pred(diff_h, 1u);
+        const auto s1  = b.binary<int64_t>(binary_kind::add, r_pre, rx_after);
+        const auto tot = b.binary<int64_t>(binary_kind::add, s1, ry_after);
+        const val<any_rep> ret[1] = {tot};
+        b.emit_return(ret);
+
+        cutpoint_desc cp0{}, cp1{};
+        cp0.cutpoint_id = 0u, cp0.resume_prim_pc = same_h.id;
+        cp1.cutpoint_id = 1u, cp1.resume_prim_pc = diff_h.id;
+        assert(g.cutpoints.push_back(cp0) && g.cutpoints.push_back(cp1));
+
+        compile_metrics m{};
+        assert(sroa_containers(g, &m));
+        assert(m.virt_commits_emitted == 3u);
+        assert(g.nodes[same_h.id].lhs == h1.id && g.nodes[same_h.id].rhs == h1.id);
+        assert(g.nodes[rx_after.id].lhs == h1.id);
+        assert(materialize_ownership(g, false, &m));
+        assert(verify_graph(g).ok());
+
+        const field_desc fds[2] = {{0, 8u, 0u, 0u, 0u}, {8, 8u, 0u, 0u, 0u}};
+        lower_env env{};
+        env.fields             = fds;
+        env.direct_call_i64_fn = pr88_mock_commit_helper;
+        env.rc.incref_cabi     = pr88_noop_rc;
+        env.rc.decref_cabi     = pr88_noop_rc;
+        lower_config cfg{};
+        cfg.abi      = entry_abi::c_scalar;
+        cfg.qualname = "prim_test_pr88_sroa_commit_native";
+        cfg.filename = "test_prim.py";
+        lower_result lr{};
+        auto* unit = compile_prim_unit(g, env, cfg, v16::substrate::host_arch(), &lr);
+        assert(lr.ok() && unit != nullptr);
+        const auto fn = reinterpret_cast<int64_t (*)()>(unit->entry_ptrs[0]);
+        assert(fn() == 42 + 777 + 55);
+        v16::substrate::release_unit_pin(unit);
+    }
+
+    // 3. resume_boxed.cpp:449-458 host.on_lock_cs lifecycle + borrow_pin zero-clobber protection.
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 1u);
+        slot_ssa_builder ssa(g, 1u);
+
+        // bb0: write_local(0, 10) -> jump bb1 -> read_local(0) + critical_enter(2, 5) + fault
+        ssa.begin_block(0u);
+        ssa.set_loc(0u, 1);
+        const auto obj_a =
+            ssa.emit().constant<obj_ref>(obj_ref{0xA1ULL}, borrow_kind::pinned_const);
+        const auto obj_b =
+            ssa.emit().constant<obj_ref>(obj_ref{0xB2ULL}, borrow_kind::pinned_const);
+        const auto c10   = ssa.emit().constant<int64_t>(10);
+        ssa.write_local(0u, 0u, c10);
+        ssa.emit_jump(1u);
+
+        ssa.begin_block(1u);
+        ssa.seal_block(1u);
+        ssa.set_loc(10u, 2);
+        const auto ld_x = ssa.read_local(1u, 0u, val_rep::i64); // borrow_pin(checked_local)
+        const auto tok2 = ssa.emit().critical_enter(obj_a, obj_b, 2u);
+        const auto tok5 = ssa.emit().critical_enter(obj_b, {}, 5u);
+        // Host-evaluated u64 add (rep i64 ovf_on_deopt -> goes to on_host_prim on overflow!)
+        const auto big  = ssa.emit().constant<int64_t>(INT64_MAX);
+        const auto boom = ssa.emit().binary<int64_t>(
+            binary_kind::add, {ld_x.id}, big, ovf_policy::deopt_on_ovf, 0u);
+        ssa.emit().critical_exit(tok5);
+        ssa.emit().critical_exit(tok2);
+        const val<any_rep> r1[1] = {boom};
+        ssa.emit_return(r1);
+
+        ssa.begin_block(2u);
+        ssa.seal_block(2u);
+        ssa.set_loc(30u, 5);
+        // Handler bb2 reads local 0 again (must still be 55 from cur.slots[0], NOT clobbered to 0!)
+        const auto h_x = ssa.read_local(2u, 0u, val_rep::i64);
+        const val<any_rep> r2[1] = {h_x};
+        ssa.emit_return(r2);
+        assert(ssa.finalize());
+        assert(g.exc_ranges.push_back(exc_range{8u, 20u, 2u, 0u, 0u, 0u}));
+
+        // Resume directly at bb1 head (c10 in bb0 was NOT in slot_map, so ssa_vals[ld_x.lhs] == 0,
+        // while cur.slots[0] holds live local 55!).
+        cutpoint_desc cp{};
+        cp.cutpoint_id    = 0u;
+        cp.resume_prim_pc = ld_x.id;
+        cp.resume_ev_idx  = g.blocks[1u].ev_begin;
+        cp.bc_offset      = 10u;
+
+        step_cursor cur{};
+        cur.slots[0].i64     = 55;
+        cur.assigned_mask_lo = 1u;
+
+        pr88_cs_state st{};
+        st.fail_prim_pc = boom.id; // Trigger unwind while CS 2 and CS 5 are open!
+        resume_host host{};
+        host.ctx          = &st;
+        host.on_lock_cs   = pr88_on_lock_cs;
+        host.on_unlock_cs = pr88_on_unlock_cs;
+        host.on_host_prim = pr88_host_prim;
+        host.on_return    = pr88_on_return;
+
+        const resume_result rr = resume_boxed(g, cur, cp, host, nullptr);
+        assert(rr.status == resume_status::returned && rr.obj_ref == 55ULL);
+        assert(st.lock_cnt == 2u && st.locked_slots[0] == 2u && st.locked_slots[1] == 5u);
+        assert(st.locked_lhs[0] == 0xA1ULL && st.locked_rhs[0] == 0xB2ULL);
+        assert(st.locked_lhs[1] == 0xB2ULL && st.locked_rhs[1] == 0ULL);
+        // Unwound into handler bb2 -> CS unlocked in strict LIFO order (5 then 2)!
+        assert(st.unlock_cnt == 2u && st.unlocked_slots[0] == 5u && st.unlocked_slots[1] == 2u);
+        assert(cur.active_cs_mask == 0u);
+
+        // 3b. on_lock_cs failure (< 0) does NOT set active_cs_mask or unlock the failed CS slot.
+        {
+            step_cursor cur2{};
+            cur2.slots[0].i64     = 55;
+            cur2.assigned_mask_lo = 1u;
+            pr88_cs_state st2{};
+            st2.fail_slot = 5; // CS 2 succeeds, CS 5 fails (< 0) -> unwinds to handler bb2!
+            resume_host host2 = host;
+            host2.ctx         = &st2;
+            const resume_result rr2 = resume_boxed(g, cur2, cp, host2, nullptr);
+            assert(rr2.status == resume_status::returned && rr2.obj_ref == 55ULL);
+            assert(st2.lock_cnt == 1u && st2.locked_slots[0] == 2u);
+            assert(st2.unlock_cnt == 1u && st2.unlocked_slots[0] == 2u);
+            assert(cur2.active_cs_mask == 0u);
+        }
+
+        // 3c. Direct slot_map-bound borrow_pin preserves non-zero value when lhs is unmapped,
+        //     while loop-defined anchor borrow_pin legitimately updates from non-zero to 0!
+        {
+            dct8::lexical_scope s3;
+            compile_arena a3(s3);
+            prim_graph g3(a3, 0u);
+            graph_builder b3(g3);
+            assert(g3.ensure_block(2u));
+
+            b3.set_block(0u);
+            prim_node unm{};
+            unm.op    = static_cast<uint8_t>(prim_op::constant);
+            unm.rep   = val_rep::i64;
+            unm.subop = static_cast<uint8_t>(const_kind::block_param);
+            const val<int64_t> unmapped_lhs{g3.add_node(unm, {0u, 1})};
+            prim_node bp0{};
+            bp0.op  = static_cast<uint8_t>(prim_op::borrow_pin);
+            bp0.rep = val_rep::i64;
+            bp0.lhs = unmapped_lhs.id;
+            bp0.rhs = UINT32_MAX;
+            const val<int64_t> prebound_pin{g3.emit_inst(0u, bp0, {0u, 1})};
+            const auto c1 = b3.constant<int64_t>(1);
+            const val<any_rep> j0[2] = {c1, prebound_pin};
+
+            auto mk_lp = [&](uint16_t idx) -> val<int64_t> {
+                prim_node pn{};
+                pn.op        = static_cast<uint8_t>(prim_op::constant);
+                pn.rep       = val_rep::i64;
+                pn.subop     = static_cast<uint8_t>(const_kind::block_param);
+                pn.aux_id    = 1u;
+                pn.extra_u16 = idx;
+                const uint32_t id = g3.add_node(pn, {4u, 2});
+                assert(g3.blocks[1u].params.push(a3, id));
+                return {id};
+            };
+            const auto p_cnt = mk_lp(0u);
+            const auto p_acc = mk_lp(1u);
+            b3.region_jump(1u, j0);
+
+            b3.set_block(1u);
+            prim_node bp_l{};
+            bp_l.op  = static_cast<uint8_t>(prim_op::borrow_pin);
+            bp_l.rep = val_rep::i64;
+            bp_l.lhs = p_cnt.id;
+            bp_l.rhs = UINT32_MAX;
+            const val<int64_t> pin_loop{g3.emit_inst(1u, bp_l, {4u, 2})};
+            const auto n_acc = b3.binary<int64_t>(binary_kind::add, p_acc, pin_loop);
+            const auto c0    = b3.constant<int64_t>(0);
+            const auto more  = b3.compare<int64_t>(cmp_pred::gt, pin_loop, c0);
+            const auto n_cnt = b3.binary<int64_t>(binary_kind::sub, pin_loop, c1);
+            const val<any_rep> back_a[2] = {n_cnt, n_acc};
+            const val<any_rep> exit_a[1] = {n_acc};
+
+            prim_node p_out_n{};
+            p_out_n.op     = static_cast<uint8_t>(prim_op::constant);
+            p_out_n.rep    = val_rep::i64;
+            p_out_n.subop  = static_cast<uint8_t>(const_kind::block_param);
+            p_out_n.aux_id = 2u;
+            const val<int64_t> p_out{g3.add_node(p_out_n, {8u, 3})};
+            assert(g3.blocks[2u].params.push(a3, p_out.id));
+            b3.region_branch(more, 1u, 2u, back_a, exit_a);
+
+            b3.set_block(2u);
+            const val<any_rep> r_out[1] = {p_out};
+            b3.emit_return(r_out);
+
+            const slot_binding sb3[1] = {{prebound_pin.id, 0u, val_rep::i64}};
+            cutpoint_desc cp3{};
+            cp3.resume_prim_pc  = prebound_pin.id;
+            cp3.slot_map_offset = encode_slot_map(g3, sb3);
+            cp3.slot_count      = 1u;
+            step_cursor cur3{};
+            cur3.slots[0].i64 = 77;
+            pr88_cs_state st3{};
+            resume_host h3{};
+            h3.ctx       = &st3;
+            h3.on_return = pr88_on_return;
+            const resume_result rr3 = resume_boxed(g3, cur3, cp3, h3, nullptr);
+            assert(rr3.status == resume_status::returned && rr3.obj_ref == 78ULL);
+        }
+    }
+
+    // 4. simplify.cpp sparse project_opt_graph + boundary cutpoint writeback + native JIT deopt!
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph resume_g(arena, 2u);
+        resume_g.virt_count = 1u;
+        graph_builder b(resume_g);
+        assert(resume_g.ensure_block(2u));
+
+        // bb0 (selected): f(x: i64, y: i64):
+        //   pt = alloc_virt(vid=0, {x, y})
+        //   sum = x + y
+        //   if x >= 0: jump bb1 (selected hot return: sum * 2)
+        //   else:      jump bb2 (UNSELECTED cold fallback: materializes pt, returns sum + 1000)
+        b.set_block(0u);
+        auto mk_ep = [&](uint16_t idx) -> val<int64_t> {
+            prim_node pn{};
+            pn.op        = static_cast<uint8_t>(prim_op::constant);
+            pn.rep       = val_rep::i64;
+            pn.subop     = static_cast<uint8_t>(const_kind::block_param);
+            pn.aux_id    = 0u;
+            pn.extra_u16 = idx;
+            const uint32_t id = resume_g.add_node(pn, {0u, 10});
+            assert(resume_g.blocks[0u].params.push(arena, id));
+            return {id};
+        };
+        const auto px = mk_ep(0u);
+        const auto py = mk_ep(1u);
+        const val<any_rep> vfields[2] = {px, py};
+        const auto pt  = b.alloc_virt(7u, vfields);
+        const auto sum = b.binary<int64_t>(binary_kind::add, px, py);
+        const auto c0  = b.constant<int64_t>(0);
+        const auto ok  = b.compare<int64_t>(cmp_pred::ge, px, c0);
+
+        prim_node p2_n{};
+        p2_n.op    = static_cast<uint8_t>(prim_op::constant);
+        p2_n.rep   = val_rep::i64;
+        p2_n.subop = static_cast<uint8_t>(const_kind::block_param);
+        p2_n.aux_id = 2u;
+        const val<int64_t> p_cold{resume_g.add_node(p2_n, {12u, 20})};
+        assert(resume_g.blocks[2u].params.push(arena, p_cold.id));
+
+        const val<any_rep> cold_args[1] = {sum};
+        b.region_branch(ok, 1u, 2u, {}, cold_args);
+        assert(resume_g.blocks[1u].in_edges.push(arena, cfg_edge{0u, 0u}));
+        assert(resume_g.blocks[2u].in_edges.push(arena, cfg_edge{0u, 1u}));
+
+        b.set_block(1u); // Hot selected block
+        const auto hot_res = b.binary<int64_t>(binary_kind::add, sum, sum);
+        const val<any_rep> hot_ret[1] = {hot_res};
+        b.emit_return(hot_ret);
+
+        b.set_block(2u); // Cold unselected block: uses block param p_cold, dominating py, AND pt!
+        const auto pt_ok = b.compare<obj_ref>(
+            cmp_pred::ne, pt, b.constant<obj_ref>(obj_ref{0ULL}, borrow_kind::pinned_const));
+        b.guard_pred(pt_ok, 0u);
+        const auto c1000    = b.constant<int64_t>(1000);
+        const auto cold_tmp = b.binary<int64_t>(binary_kind::add, p_cold, py);
+        const auto cold_res = b.binary<int64_t>(binary_kind::add, cold_tmp, c1000);
+        const val<any_rep> cold_ret[1] = {cold_res};
+        b.emit_return(cold_ret);
+
+        const size_t orig_nodes  = resume_g.nodes.size();
+        const size_t orig_blocks = resume_g.blocks.size();
+        const uint8_t sel_mask[3] = {1u, 1u, 0u};
+        prim_graph* opt_g = project_opt_graph(resume_g, sel_mask);
+        assert(opt_g != nullptr);
+        // Source nodes and blocks stay 100% immutable while boundary cutpoint 0 is written back!
+        assert(resume_g.nodes.size() == orig_nodes && resume_g.blocks.size() == orig_blocks);
+        assert(resume_g.cutpoints.size() == 1u && opt_g->cutpoints.size() == 1u);
+        assert(resume_g.cutpoints[0u].virt_obj_count == 1u);
+        assert(opt_g->nodes.size() < resume_g.nodes.size());
+
+        compile_metrics metrics{};
+        assert(simplify_graph(*opt_g, &metrics));
+        assert(sroa_containers(*opt_g, &metrics));
+        assert(materialize_ownership(*opt_g, false, &metrics));
+        assert(verify_graph(*opt_g, &resume_g).ok());
+
+        pr88_boundary_ctx bctx{};
+        bctx.resume_g = &resume_g;
+        lower_env env{};
+        env.direct_call_i64_fn = pr88_mock_commit_helper;
+        env.on_deopt_spill     = pr88_on_boundary_spill;
+        env.deopt_ctx          = &bctx;
+        env.deopt_sentinel_i64 = -999999LL;
+
+        lower_config cfg{};
+        cfg.abi      = entry_abi::c_scalar;
+        cfg.resume_g = &resume_g;
+        cfg.qualname = "prim_test_pr88_sparse_boundary";
+        cfg.filename = "test_prim.py";
+
+        // Dual-ISA verification: ARM64 dry-run + host native execution!
+        for (auto arch : {v16::substrate::TargetArch::ARM64, v16::substrate::TargetArch::X86_64}) {
+            lower_result lr{};
+            auto* u = compile_prim_unit(*opt_g, env, cfg, arch, &lr);
+            assert(lr.ok());
+            if (u != nullptr) v16::substrate::release_unit_pin(u);
+        }
+
+        lower_result host_lr{};
+        auto* unit = compile_prim_unit(
+            *opt_g, env, cfg, v16::substrate::host_arch(), &host_lr, &metrics);
+        assert(host_lr.ok() && unit != nullptr && unit->entry_ptrs[0] != nullptr);
+
+        using fn_t = int64_t (*)(int64_t, int64_t);
+        const auto fn = reinterpret_cast<fn_t>(unit->entry_ptrs[0]);
+
+        // Hot path (x = 12 >= 0, y = 30): runs 100% natively -> (12 + 30) * 2 = 84, 0 deopts!
+        assert(fn(12, 30) == 84);
+        assert(bctx.deopt_calls == 0u && bctx.mat_cnt == 0u);
+
+        // Cold boundary path (x = -5 < 0, y = 30): native exits via synthesized boundary cutpoint 0
+        // -> spills p_cold=(x+y)=25, dominating py=30, and virtual pt fields (-5, 30) ->
+        // resume_boxed materializes pt (mat_sum = 25) and returns 25 + 30 + 1000 = 1055!
+        assert(fn(-5, 30) == -999999LL);
+        assert(bctx.deopt_calls == 1u && bctx.last_cp == 0u);
+        assert(bctx.mat_cnt == 1u && bctx.mat_sum == 25);
+        assert(bctx.resumed_ret == 1055ULL);
+
+        v16::substrate::release_unit_pin(unit);
+
+        const size_t cp_cnt_after = resume_g.cutpoints.size();
+        const size_t sm_sz_after  = resume_g.slot_map_bytes.size();
+        const uint8_t bad_sel0[3] = {0u, 1u, 1u};
+        assert(project_opt_graph(resume_g, bad_sel0) == nullptr);
+        assert(resume_g.cutpoints.size() == cp_cnt_after &&
+               resume_g.slot_map_bytes.size() == sm_sz_after);
+    }
+
+    // 5. Blind-review P0/P1 regressions:
+    //    5a. split_branch_edge forward trampoline (0 -> 3 -> 1, 1 < 3) preserves min_pc, while
+    //        boundary deopt_continue to an earlier cold block (2 -> 1) passes unless forged!
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 0u);
+        graph_builder b(g);
+        assert(g.ensure_block(2u));
+        b.set_block(0u);
+        prim_node p0_n{};
+        p0_n.op    = static_cast<uint8_t>(prim_op::constant);
+        p0_n.rep   = val_rep::obj_ref;
+        p0_n.subop = static_cast<uint8_t>(const_kind::block_param);
+        const val<obj_ref> p_obj{g.add_node(p0_n, {0u, 1})};
+        assert(g.blocks[0u].params.push(arena, p_obj.id));
+        const auto c1   = b.constant<int64_t>(1);
+        const auto t_c  = b.constant<bool>(true);
+        const auto pre_pc = c1.id;
+        b.store_field<int64_t>(p_obj, 0u, c1); // Side effect in bb0!
+        b.region_branch(t_c, 1u, 2u);
+        assert(g.blocks[1u].in_edges.push(arena, cfg_edge{0u, 0u}));
+        assert(g.blocks[2u].in_edges.push(arena, cfg_edge{0u, 1u}));
+
+        b.set_block(1u);
+        const auto ok1 = b.constant<bool>(true);
+        b.guard_pred(ok1, 0u);
+        const val<any_rep> r1[1] = {c1};
+        b.emit_return(r1);
+
+        b.set_block(2u);
+        const val<any_rep> r2[1] = {c1};
+        b.emit_return(r2);
+
+        // Split forward edge 0 -> 1 through newly allocated bb3 (so edge 3 -> 1 has 1 < 3!).
+        const uint32_t tramp_bb = g.split_branch_edge(0u, 0u, 1u);
+        assert(tramp_bb == 3u);
+
+        cutpoint_desc cp0{};
+        cp0.cutpoint_id    = 0u;
+        cp0.resume_prim_pc = ok1.id;
+        assert(g.cutpoints.push_back(cp0));
+        assert(verify_graph(g).ok());
+
+        // Non-monotone resume_prim_pc across forward trampoline 3 -> 1 MUST be rejected!
+        g.cutpoints[0u].resume_prim_pc = pre_pc;
+        assert(verify_graph(g).err == verify_err::exit_coords_non_monotone);
+
+        // Project keeping {0, 2, 3} with bb1 unselected (boundary deopt to earlier bb1 < bb3):
+        g.cutpoints[0u].resume_prim_pc = ok1.id;
+        const uint8_t sel_tramp[4] = {1u, 0u, 1u, 1u};
+        prim_graph* proj = project_opt_graph(g, sel_tramp);
+        assert(proj != nullptr);
+        assert(verify_graph(*proj, &g).ok());
+        // Forging the synthesized boundary cutpoint resume_prim_pc MUST fail verify_graph!
+        proj->cutpoints[1u].resume_prim_pc = pre_pc;
+        assert(verify_graph(*proj, &g).err == verify_err::exit_coords_non_monotone);
+    }
+    //    5b. borrow_pin-aliased alloc_virt + hot store_field(alias) + V16_HOT_SLOTS=16 alignment
+    //        + diamond join out_locals recovery across native JIT & resume_boxed!
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        // local_count = 15 -> next_slot starts at 15, so 2-field virt_obj_plan MUST align to 16!
+        prim_graph resume_g(arena, 15u);
+        resume_g.virt_count = 1u;
+        slot_ssa_builder ssa(resume_g, 15u, 4u);
+
+        ssa.begin_block(0u);
+        ssa.set_loc(0u, 1);
+        const auto px = ssa.bind_entry_param(0u, val_rep::i64);
+        const auto py = ssa.bind_entry_param(1u, val_rep::i64);
+        const val<any_rep> vf0[2] = {px, py};
+        const auto pt    = ssa.emit().alloc_virt(9u, vf0);
+        const auto alias = ssa.emit().borrow_pin(pt);
+        const auto c100  = ssa.emit().constant<int64_t>(100);
+        const auto x_upd = ssa.emit().binary<int64_t>(binary_kind::add, {px.id}, c100);
+        // Mutate virtual field 0 through borrow_pin alias on hot path!
+        ssa.emit().store_field<int64_t>(alias, 0u, x_upd);
+        const auto c0   = ssa.emit().constant<int64_t>(0);
+        const auto pos  = ssa.emit().compare<int64_t>(cmp_pred::ge, {py.id}, c0);
+        ssa.emit_branch(pos, 1u, 2u);
+
+        // Hot diamond arms bb1 & bb2 write distinct values to local slot 2 -> joins at bb3!
+        ssa.begin_block(1u);
+        ssa.seal_block(1u);
+        const auto c10 = ssa.emit().constant<int64_t>(10);
+        ssa.write_local(1u, 2u, c10);
+        ssa.emit_jump(3u);
+
+        ssa.begin_block(2u);
+        ssa.seal_block(2u);
+        const auto c20 = ssa.emit().constant<int64_t>(20);
+        ssa.write_local(2u, 2u, c20);
+        ssa.emit_jump(3u);
+
+        // Hot join bb3: branches to hot return bb4 (x >= 0) or unselected cold bb5 (x < 0).
+        ssa.begin_block(3u);
+        ssa.seal_block(3u);
+        const auto hot_ok = ssa.emit().compare<int64_t>(cmp_pred::ge, {px.id}, c0);
+        ssa.emit_branch(hot_ok, 4u, 5u);
+
+        ssa.begin_block(4u);
+        ssa.seal_block(4u);
+        const auto jloc_hot = ssa.read_local(4u, 2u, val_rep::i64);
+        const auto hot_sum  = ssa.emit().binary<int64_t>(binary_kind::add, {px.id}, {jloc_hot.id});
+        const val<any_rep> hret[1] = {hot_sum};
+        ssa.emit_return(hret);
+
+        // Cold unselected bb5: uses borrow_pin alias (NOT pt directly!) AND reads joined local 2!
+        ssa.begin_block(5u);
+        ssa.seal_block(5u);
+        const auto null_ref =
+            ssa.emit().constant<obj_ref>(obj_ref{0ULL}, borrow_kind::pinned_const);
+        const auto alias_ok = ssa.emit().compare<obj_ref>(cmp_pred::ne, alias, null_ref);
+        ssa.emit().guard_pred(alias_ok, 0u);
+        const auto jloc_cold = ssa.read_local(5u, 2u, val_rep::i64);
+        const auto c500      = ssa.emit().constant<int64_t>(500);
+        const auto cres      = ssa.emit().binary<int64_t>(binary_kind::add, {jloc_cold.id}, c500);
+        const val<any_rep> cret[1] = {cres};
+        ssa.emit_return(cret);
+        assert(ssa.finalize());
+
+        cutpoint_desc cp0{};
+        cp0.cutpoint_id    = 0u;
+        cp0.resume_prim_pc = alias_ok.id;
+        assert(resume_g.cutpoints.push_back(cp0));
+
+        const uint8_t sel_mask[6] = {1u, 1u, 1u, 1u, 1u, 0u};
+        prim_graph* opt_g = project_opt_graph(resume_g, sel_mask);
+        assert(opt_g != nullptr);
+        assert(resume_g.cutpoints.size() == 2u);
+        const auto& bcp = resume_g.cutpoints[1u];
+        assert(bcp.virt_obj_count == 1u && bcp.virt_plans[0].field_start >= V16_HOT_SLOTS);
+
+        compile_metrics metrics{};
+        assert(simplify_graph(*opt_g, &metrics));
+        assert(sroa_containers(*opt_g, &metrics));
+        // Virtual pt + hot store_field(alias) MUST be completely elided on hot path!
+        assert(metrics.virt_allocs_elided == 1u && metrics.virt_commits_emitted == 0u);
+        assert(materialize_ownership(*opt_g, false, &metrics));
+        assert(verify_graph(*opt_g, &resume_g).ok());
+
+        pr88_boundary_ctx bctx{};
+        bctx.resume_g = &resume_g;
+        const field_desc fds[2] = {{0, 8u, 0u, 0u, 0u}, {8, 8u, 0u, 0u, 0u}};
+        lower_env env{};
+        env.fields             = fds;
+        env.on_deopt_spill     = pr88_on_boundary_spill;
+        env.deopt_ctx          = &bctx;
+        env.deopt_sentinel_i64 = -888888LL;
+        lower_config cfg{};
+        cfg.abi      = entry_abi::c_scalar;
+        cfg.resume_g = &resume_g;
+        cfg.qualname = "prim_test_pr88_alias_align_join";
+        cfg.filename = "test_prim.py";
+
+        lower_result hlr{};
+        auto* unit = compile_prim_unit(*opt_g, env, cfg, v16::substrate::host_arch(), &hlr);
+        assert(hlr.ok() && unit != nullptr);
+        const auto fn = reinterpret_cast<int64_t (*)(int64_t, int64_t)>(unit->entry_ptrs[0]);
+
+        // Hot path (x = 7 >= 0, y = -3 < 0 -> bb2 sets slot 2 = 20): returns 7 + 20 = 27!
+        assert(fn(7, -3) == 27);
+        assert(bctx.deopt_calls == 0u);
+
+        // Cold exit (x = -4 < 0, y = 5 >= 0 -> bb1 sets slot 2 = 10):
+        // x_upd = -4 + 100 = 96, y = 5 -> mat_sum = 101 (aligned at ext_locals slot 16!),
+        // and cold read_local(slot 2) recovers joined value 10 -> returns 10 + 500 = 510!
+        assert(fn(-4, 5) == -888888LL);
+        assert(bctx.deopt_calls == 1u && bctx.mat_cnt == 1u && bctx.mat_sum == 101);
+        assert(bctx.resumed_ret == 510ULL);
+
+        v16::substrate::release_unit_pin(unit);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2932,6 +3758,7 @@ int main() {
     test_fix2_ownership_and_ssa_builder_regressions();
     test_fix3_recovery_stepping_lifo_and_spill_validator();
     test_pr87_trampoline_spills_region_branch_and_invalid_vreg();
+    test_pr88_projection_sroa_verify_and_resume_boxed();
     std::puts("prim_ir_unit_tests: ALL PASSED");
     return 0;
 }

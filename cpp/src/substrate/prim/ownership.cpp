@@ -43,18 +43,6 @@ static_assert(std::is_trivially_copyable_v<cs_state> && std::is_trivially_destru
     return id;
 }
 
-template <typename Fn>
-bool for_each_term_edge(const prim_graph& g, uint32_t b, Fn&& fn) noexcept {
-    const auto& bb = g.blocks[b];
-    if (bb.insts.empty()) return true;
-    const auto& term = g.nodes[bb.insts.data[bb.insts.size - 1u]];
-    const auto top = static_cast<prim_op>(term.op);
-    if (top == prim_op::region_jump) return fn(uint32_t{term.aux_id}, uint8_t{0u});
-    if (top == prim_op::region_branch)
-        return fn(uint32_t{term.aux_id}, uint8_t{0u}) && fn(uint32_t{term.extra_u16}, uint8_t{1u});
-    return true;
-}
-
 [[nodiscard]] bool compute_reachable(const prim_graph& g,
                                      substrate::arena_vec<uint8_t>& reach) noexcept {
     const size_t bcount = g.blocks.size();
@@ -215,26 +203,6 @@ bool for_each_term_edge(const prim_graph& g, uint32_t b, Fn&& fn) noexcept {
         case prim_op::call_frame_pure:
             return static_cast<pure_call_eff>(n.subop) == pure_call_eff::frame_effect ||
                    (n.policy & CALL_STEALS_ARG_REFS) != 0u;
-        default: return false;
-    }
-}
-
-[[nodiscard]] bool node_has_cutpoint(const prim_node& n, uint16_t& cp_out) noexcept {
-    cp_out = n.aux_id;
-    switch (static_cast<prim_op>(n.op)) {
-        case prim_op::divmod_floor:
-        case prim_op::unbox:
-        case prim_op::guard_pred:
-        case prim_op::guard_epoch:
-        case prim_op::safepoint_poll:
-        case prim_op::deopt_continue:
-        case prim_op::span_acquire:
-        case prim_op::call_direct: return true;
-        case prim_op::unary:
-        case prim_op::binary: return static_cast<ovf_policy>(n.policy) != ovf_policy::wrap;
-        case prim_op::cast: return static_cast<cast_kind>(n.subop) == cast_kind::narrow_checked;
-        case prim_op::call_frame_pure:
-            return static_cast<pure_call_eff>(n.subop) != pure_call_eff::pure_total;
         default: return false;
     }
 }
@@ -665,8 +633,10 @@ verify_report verify_graph(const prim_graph& opt_g, const prim_graph* resume_g,
         if (!edges_ok) return {verify_err::edge_arity_or_rep_mismatch, b, last_id};
     }
 
+    cfg_dom_tree dom(*arena);
     obj_facts facts(*arena);
-    if (!compute_obj_facts(opt_g, facts)) return {verify_err::oom_or_corrupt_id, 0u, UINT32_MAX};
+    if (!dom.build(opt_g) || !compute_obj_facts(opt_g, facts))
+        return {verify_err::oom_or_corrupt_id, 0u, UINT32_MAX};
 
     substrate::arena_vec<uint8_t>  visited(*arena), in_eff(*arena);
     substrate::arena_vec<cs_state> in_cs(*arena);
@@ -766,14 +736,40 @@ verify_report verify_graph(const prim_graph& opt_g, const prim_graph* resume_g,
                             return {verify_err::cs_unbalanced_or_escaped, b, id};
                         if (cp.active_span_mask != span_mask)
                             return {verify_err::span_mask_inconsistent, b, id};
-                        if (has_eff && (cp.resume_prim_pc < min_pc ||
-                                        (cp.resume_prim_pc == min_pc && cp.resume_ev_idx < min_ev)))
+                        bool verified_boundary = false;
+                        if (op == prim_op::deopt_continue && id < opt_g.opt_to_resume_pc.size()) {
+                            const uint32_t stid = opt_g.opt_to_resume_pc[id];
+                            if (stid < src_g->nodes.size()) {
+                                const auto& stn = src_g->nodes[stid];
+                                const auto stop = static_cast<prim_op>(stn.op);
+                                auto match_succ = [&](uint32_t sb_id) noexcept {
+                                    if (sb_id == PRIM_RETURN_BB || sb_id >= src_g->blocks.size())
+                                        return false;
+                                    const auto& ubb = src_g->blocks[sb_id];
+                                    return !ubb.insts.empty() &&
+                                           cp.resume_prim_pc == ubb.insts.data[0] &&
+                                           cp.resume_ev_idx == ubb.ev_begin;
+                                };
+                                verified_boundary =
+                                    (stop == prim_op::region_jump && match_succ(stn.aux_id)) ||
+                                    (stop == prim_op::region_branch &&
+                                     (match_succ(stn.aux_id) || match_succ(stn.extra_u16)));
+                            }
+                        }
+                        if (has_eff && !verified_boundary &&
+                            (cp.resume_prim_pc < min_pc ||
+                             (cp.resume_prim_pc == min_pc && cp.resume_ev_idx < min_ev)))
                             return {verify_err::exit_coords_non_monotone, b, id};
                         if (cp.resume_ev_idx > 0u &&
                             cp.resume_ev_idx <= src_g->local_events.size() &&
                             (src_g->local_events[cp.resume_ev_idx - 1u].flags &
-                             LOCAL_EV_DEFER_RELEASE) != 0u)
-                            return {verify_err::exit_coords_non_monotone, b, id};
+                             LOCAL_EV_DEFER_RELEASE) != 0u) {
+                            for (const auto& sbb : src_g->blocks) {
+                                if (cp.resume_ev_idx > sbb.ev_begin &&
+                                    cp.resume_ev_idx < sbb.ev_end)
+                                    return {verify_err::exit_coords_non_monotone, b, id};
+                            }
+                        }
                         if (!visit_node_cutpoint(opt_g, n, [](uint32_t) noexcept {}))
                             return {verify_err::oom_or_corrupt_id, b, id};
                     }
@@ -828,7 +824,13 @@ verify_report verify_graph(const prim_graph& opt_g, const prim_graph* resume_g,
                     locked_valid.set(id);
                 if (node_causes_side_effect(n)) {
                     has_eff = true;
-                    if (resume_g == nullptr && id + 1u > min_pc) min_pc = id + 1u;
+                    uint32_t src_pc = UINT32_MAX;
+                    if (id < opt_g.opt_to_resume_pc.size()) {
+                        src_pc = opt_g.opt_to_resume_pc[id];
+                    } else if (resume_g == nullptr || resume_g == &opt_g) {
+                        src_pc = id;
+                    }
+                    if (src_pc != UINT32_MAX && src_pc + 1u > min_pc) min_pc = src_pc + 1u;
                 }
             }
 
@@ -862,13 +864,16 @@ verify_report verify_graph(const prim_graph& opt_g, const prim_graph* resume_g,
                     return false;
                 }
 
+                const bool is_backedge = dom.dominates(succ_bb, b);
+                const uint32_t edge_pc = is_backedge ? 0u : min_pc;
+                const uint32_t edge_ev = is_backedge ? 0u : min_ev;
                 if (visited[succ_bb] == 0u) {
                     visited[succ_bb] = 1u;
                     in_cs[succ_bb]   = cs;
                     in_span[succ_bb] = span_mask;
                     in_eff[succ_bb]  = has_eff ? 1u : 0u;
-                    in_pc[succ_bb]   = min_pc;
-                    in_ev[succ_bb]   = min_ev;
+                    in_pc[succ_bb]   = edge_pc;
+                    in_ev[succ_bb]   = edge_ev;
                     in_locked[succ_bb].copy_from(locked_valid);
                     changed = true;
                 } else {
@@ -880,8 +885,8 @@ verify_report verify_graph(const prim_graph& opt_g, const prim_graph* resume_g,
                     }
                     if (in_locked[succ_bb].and_with(locked_valid)) changed = true;
                     const uint8_t neff = static_cast<uint8_t>(in_eff[succ_bb] | uint8_t{has_eff});
-                    const uint32_t npc = std::max(min_pc, in_pc[succ_bb]);
-                    const uint32_t nev = std::max(min_ev, in_ev[succ_bb]);
+                    const uint32_t npc = std::max(edge_pc, in_pc[succ_bb]);
+                    const uint32_t nev = std::max(edge_ev, in_ev[succ_bb]);
                     if (neff != in_eff[succ_bb] || npc != in_pc[succ_bb] || nev != in_ev[succ_bb]) {
                         in_eff[succ_bb] = neff;
                         in_pc[succ_bb]  = npc;
