@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +14,8 @@
 #include <sys/mman.h>
 #include <type_traits>
 #include <unistd.h>
+
+#include "substrate/prim/ir.hpp"
 
 #if defined(__APPLE__)
 #include <libkern/OSCacheControl.h>
@@ -157,6 +160,8 @@ struct code_slab {
     int             memfd{-1};
     uint16_t        slab_idx{0};
     bool            eh_registered{false};
+    bool            custom_trampoline{false};
+    uint32_t        trampoline_live_units{0};
     uint32_t        total_live_allocs{0};
     uint32_t        quarantined_subpages{0};
     std::mutex      rw_mu;
@@ -172,6 +177,7 @@ struct unit_slot {
     uint32_t      subpage_idx{INVALID_SUBPAGE};
     uint32_t      alloc_offset{0};
     uint32_t      alloc_bytes{0};
+    bool          uses_slab_trampoline{false};
     uint32_t      extra_sym_ids[MAX_UNIT_ENTRIES - 1u]{};
     void*         dedicated_rx{nullptr};
     size_t        dedicated_cap{0};
@@ -179,6 +185,96 @@ struct unit_slot {
 };
 static_assert(std::is_standard_layout_v<compiled_unit>, "compiled_unit must be standard-layout");
 static_assert(std::is_standard_layout_v<unit_slot>, "unit_slot must be standard-layout");
+
+extern "C" void v16_run_deopt_spill_trampoline(const uint8_t* meta_ptr,
+                                                uint32_t plan_idx,
+                                                const uint64_t* reg_dump,
+                                                const uint8_t* frame_base) noexcept {
+    if (!meta_ptr || !reg_dump || !frame_base) return;
+    deopt_meta_header hdr{};
+    std::memcpy(&hdr, meta_ptr, sizeof(hdr));
+    if (hdr.spill_fn_addr == 0ULL || plan_idx >= hdr.site_count) return;
+
+    const uint8_t* site_base = meta_ptr + sizeof(deopt_meta_header);
+    deopt_meta_site site{};
+    std::memcpy(&site, site_base + static_cast<size_t>(plan_idx) * sizeof(deopt_meta_site),
+                sizeof(site));
+
+    const uint8_t* bind_base =
+        site_base + static_cast<size_t>(hdr.site_count) * sizeof(deopt_meta_site);
+
+    constexpr uint32_t STACK_DEOPT_SLOTS = 64u;
+    v16_val_slot inline_slots[STACK_DEOPT_SLOTS];
+    size_t mapped_bytes = 0u;
+    v16_val_slot* live_slots = nullptr;
+    if (site.spill_len > 0u) {
+        if (site.spill_len <= STACK_DEOPT_SLOTS) {
+            std::memset(inline_slots, 0,
+                        static_cast<size_t>(site.spill_len) * sizeof(v16_val_slot));
+            live_slots = inline_slots;
+        } else {
+            mapped_bytes = align_up(static_cast<size_t>(site.spill_len) * sizeof(v16_val_slot),
+                                    host_page_size());
+            void* mem = ::mmap(nullptr, mapped_bytes, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mem == MAP_FAILED) return;
+            live_slots = static_cast<v16_val_slot*>(mem);
+        }
+    }
+    struct mmap_slot_guard {
+        v16_val_slot* ptr;
+        size_t        bytes;
+        ~mmap_slot_guard() noexcept {
+            if (bytes > 0u && ptr != nullptr) (void)::munmap(ptr, bytes);
+        }
+    } slot_guard{live_slots, mapped_bytes};
+
+    const bool is_x64 = (hdr.is_x86_64 != 0u);
+    const size_t fpr_base = is_x64 ? 16u : 32u;
+    for (uint16_t i = 0u; i < site.binding_count; ++i) {
+        deopt_meta_binding mb{};
+        std::memcpy(&mb,
+                    bind_base + (static_cast<size_t>(site.binding_offset) + i) *
+                                    sizeof(deopt_meta_binding),
+                    sizeof(mb));
+        if (!live_slots || mb.slot_idx >= site.spill_len) continue;
+        uint64_t raw_bits = 0ULL;
+        switch (static_cast<deopt_loc_kind>(mb.loc_kind)) {
+            case deopt_loc_kind::gpr:
+                raw_bits = reg_dump[static_cast<uint32_t>(mb.byte_off) & 31u];
+                break;
+            case deopt_loc_kind::fpr:
+                raw_bits = reg_dump[fpr_base + (static_cast<uint32_t>(mb.byte_off) & 31u)];
+                break;
+            case deopt_loc_kind::spill_slot: {
+                const uint8_t* sp_addr = is_x64
+                    ? (frame_base - (hdr.spill_bias + mb.byte_off))
+                    : (frame_base + (hdr.spill_bias + mb.byte_off));
+                std::memcpy(&raw_bits, sp_addr, sizeof(raw_bits));
+                break;
+            }
+            case deopt_loc_kind::const_bits:
+                raw_bits = mb.imm_bits;
+                break;
+            case deopt_loc_kind::frame_addr:
+                raw_bits = static_cast<uint64_t>(
+                    reinterpret_cast<uintptr_t>(frame_base + mb.byte_off));
+                break;
+        }
+        const auto rep = static_cast<prim::val_rep>(mb.rep_tag);
+        if (rep == prim::val_rep::f32) {
+            const float fv = static_cast<float>(std::bit_cast<double>(raw_bits));
+            live_slots[mb.slot_idx].u64 = std::bit_cast<uint32_t>(fv);
+        } else {
+            live_slots[mb.slot_idx].u64 = raw_bits;
+        }
+    }
+
+    using spill_cb_t = int32_t (*)(uint32_t, uint32_t, const v16_val_slot*, uint32_t, void*);
+    const auto fn = reinterpret_cast<spill_cb_t>(static_cast<uintptr_t>(hdr.spill_fn_addr));
+    auto* ctx = reinterpret_cast<void*>(static_cast<uintptr_t>(hdr.spill_ctx_addr));
+    (void)fn(site.cp_id, site.fault_kind, live_slots, site.spill_len, ctx);
+}
 
 void fill_trap_bytes(uint8_t* dst, size_t bytes) noexcept {
 #if defined(__aarch64__)
@@ -482,10 +578,10 @@ code_slab* allocate_slab(pid_t pid, uint16_t slab_idx) noexcept {
         slab->subpages[i].used  = subpage_base_used(i);
     }
 
-    // Seed offset-0 256 B spill trampoline slot with safe trap instructions until installed.
+    // Seed offset-0 256 B shared deopt spill trampoline.
     alignas(64) uint8_t tramp_init[SLAB_TRAMPOLINE_BYTES];
-    fill_trap_bytes(tramp_init, sizeof(tramp_init));
-    if (!write_slab_bytes(*slab, 0u, tramp_init, sizeof(tramp_init))) {
+    if (build_deopt_slab_trampoline(host_arch(), tramp_init) == 0u ||
+        !write_slab_bytes(*slab, 0u, tramp_init, sizeof(tramp_init))) {
         destroy_slab(slab);
         return nullptr;
     }
@@ -501,6 +597,7 @@ code_slab* allocate_slab(pid_t pid, uint16_t slab_idx) noexcept {
 struct bundle_layout {
     size_t total_bytes{0};
     size_t total_code_bytes{0};
+    bool   needs_slab_trampoline{false};
     size_t buf_off[MAX_UNIT_ENTRIES]{};
     size_t entry_off[MAX_UNIT_ENTRIES]{};
 };
@@ -526,10 +623,15 @@ bool validate_and_plan_bundle(std::span<const code_entry_spec> entries,
     for (size_t i = 0; i < entries.size(); ++i) {
         const CompiledArtifact& art = *entries[i].artifact;
         for (const auto& rel : art.bundle_relocs) {
-            if (rel.target_idx >= entries.size()) return false;
-            if (size_t(art.entry_offset) + size_t(rel.code_offset) + 4u > art.raw_buffer.size()) {
+            if (static_cast<size_t>(art.entry_offset) +
+                static_cast<size_t>(rel.code_offset) + 4u > art.raw_buffer.size()) {
                 return false;
             }
+            if (rel.target_idx == SLAB_TRAMPOLINE_TARGET) {
+                out.needs_slab_trampoline = true;
+                continue;
+            }
+            if (rel.target_idx >= entries.size()) return false;
             const intptr_t patch_off = static_cast<intptr_t>(out.entry_off[i] + rel.code_offset);
             const intptr_t tgt_off = static_cast<intptr_t>(out.entry_off[rel.target_idx]);
             if (rel.kind == BundleRelocKind::Arm64Branch26) {
@@ -546,8 +648,8 @@ bool validate_and_plan_bundle(std::span<const code_entry_spec> entries,
     return true;
 }
 
-void write_and_relocate_bundle(uint8_t* rw_dst, std::span<const code_entry_spec> entries,
-                               const bundle_layout& layout) noexcept {
+bool write_and_relocate_bundle(uint8_t* rw_dst, std::span<const code_entry_spec> entries,
+                               const bundle_layout& layout, size_t off_in_slab) noexcept {
     for (size_t i = 0; i < entries.size(); ++i) {
         const CompiledArtifact& art = *entries[i].artifact;
         std::memcpy(rw_dst + layout.buf_off[i], art.raw_buffer.data(), art.raw_buffer.size());
@@ -556,21 +658,29 @@ void write_and_relocate_bundle(uint8_t* rw_dst, std::span<const code_entry_spec>
         const CompiledArtifact& art = *entries[i].artifact;
         for (const auto& rel : art.bundle_relocs) {
             const size_t patch_off = layout.entry_off[i] + rel.code_offset;
-            const size_t tgt_off = layout.entry_off[rel.target_idx];
+            const intptr_t patch_in_slab = static_cast<intptr_t>(off_in_slab + patch_off);
+            const intptr_t tgt_in_slab = (rel.target_idx == SLAB_TRAMPOLINE_TARGET)
+                ? intptr_t{0}
+                : static_cast<intptr_t>(off_in_slab + layout.entry_off[rel.target_idx]);
             if (rel.kind == BundleRelocKind::Arm64Branch26) {
-                const int32_t dw = static_cast<int32_t>(
-                    (static_cast<intptr_t>(tgt_off) - static_cast<intptr_t>(patch_off)) / 4);
+                const intptr_t delta = tgt_in_slab - patch_in_slab;
+                if ((delta & 3) != 0) return false;
+                const intptr_t dw_wide = delta / 4;
+                if (dw_wide < -(1 << 25) || dw_wide >= (1 << 25)) return false;
+                const auto dw = static_cast<int32_t>(dw_wide);
                 uint32_t w = 0;
                 std::memcpy(&w, rw_dst + patch_off, 4);
                 w = (w & 0xFC000000u) | (static_cast<uint32_t>(dw) & 0x03FFFFFFu);
                 std::memcpy(rw_dst + patch_off, &w, 4);
             } else {
-                const int32_t disp = static_cast<int32_t>(
-                    static_cast<intptr_t>(tgt_off) - static_cast<intptr_t>(patch_off + 4u));
+                const intptr_t delta = tgt_in_slab - (patch_in_slab + 4);
+                if (delta < INT32_MIN || delta > INT32_MAX) return false;
+                const auto disp = static_cast<int32_t>(delta);
                 std::memcpy(rw_dst + patch_off, &disp, 4);
             }
         }
     }
+    return true;
 }
 
 void release_subpage_locked(pool_state& p, code_slab& slab, uint32_t sp_idx,
@@ -660,6 +770,98 @@ uint8_t* slab_trampoline_pc(const compiled_unit* u) noexcept {
     return slot->slab ? slot->slab->rx_base : nullptr;
 }
 
+size_t build_deopt_slab_trampoline(
+    TargetArch arch, std::span<uint8_t, SLAB_TRAMPOLINE_BYTES> out_buf) noexcept {
+    fill_trap_bytes(out_buf.data(), out_buf.size());
+    const auto helper_addr =
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&v16_run_deopt_spill_trampoline));
+    uint8_t* p = out_buf.data();
+    size_t pos = 0;
+
+    if (arch == TargetArch::X86_64) {
+        auto put = [&](std::initializer_list<uint8_t> bs) noexcept {
+            for (uint8_t b : bs) p[pos++] = b;
+        };
+        put({0x55});                                     // push rbp
+        put({0x48, 0x89, 0xE5});                         // mov rbp, rsp
+        put({0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00}); // sub rsp, 128 ([rbp-128..rbp) = FPRs)
+        for (uint8_t x = 0; x <= 7; ++x) {
+            const auto disp8 = static_cast<uint8_t>(static_cast<int8_t>(-128 + x * 8));
+            put({0xF2, 0x0F, 0x11, static_cast<uint8_t>(0x45u | (x << 3)), disp8});
+        }
+        for (uint8_t x = 8; x <= 13; ++x) {
+            const auto disp8 = static_cast<uint8_t>(static_cast<int8_t>(-128 + x * 8));
+            put({0xF2, 0x44, 0x0F, 0x11, static_cast<uint8_t>(0x45u | ((x & 7u) << 3)), disp8});
+        }
+        for (int r = 15; r >= 8; --r) {
+            put({0x41, static_cast<uint8_t>(0x50 + (r & 7))}); // push r15..r8
+        }
+        for (int r = 7; r >= 0; --r) {
+            put({static_cast<uint8_t>(0x50 + r)});             // push rdi..rax -> rsp = rbp - 256
+        }
+        put({0x4C, 0x89, 0xDF});                         // mov rdi, r11
+        put({0x44, 0x89, 0xD6});                         // mov esi, r10d
+        put({0x48, 0x89, 0xE2});                         // mov rdx, rsp (reg_dump[0..31])
+        put({0x48, 0x8B, 0x4D, 0x00});                   // mov rcx, [rbp] (unit_rbp)
+        put({0x48, 0xB8});                               // movabs rax, helper_addr
+        std::memcpy(p + pos, &helper_addr, 8);
+        pos += 8;
+        put({0xFF, 0xD0});                               // call rax
+        put({0x58, 0x59, 0x5A});                         // pop rax; pop rcx; pop rdx
+        put({0x48, 0x83, 0xC4, 0x18});                   // add rsp, 24 (skip rbx, rsp, rbp)
+        put({0x5E, 0x5F});                               // pop rsi; pop rdi
+        put({0x41, 0x58, 0x41, 0x59});                   // pop r8; pop r9
+        for (uint8_t x = 0; x <= 7; ++x) {
+            const auto disp8 = static_cast<uint8_t>(static_cast<int8_t>(-128 + x * 8));
+            put({0xF2, 0x0F, 0x10, static_cast<uint8_t>(0x45u | (x << 3)), disp8});
+        }
+        for (uint8_t x = 8; x <= 13; ++x) {
+            const auto disp8 = static_cast<uint8_t>(static_cast<int8_t>(-128 + x * 8));
+            put({0xF2, 0x44, 0x0F, 0x10, static_cast<uint8_t>(0x45u | ((x & 7u) << 3)), disp8});
+        }
+        put({0xC9, 0xC3});                               // leave; ret
+        return (pos <= SLAB_TRAMPOLINE_BYTES) ? pos : 0u;
+    }
+
+    auto put32 = [&](uint32_t w) noexcept {
+        const uint8_t b[4] = {static_cast<uint8_t>(w), static_cast<uint8_t>(w >> 8),
+                              static_cast<uint8_t>(w >> 16), static_cast<uint8_t>(w >> 24)};
+        std::memcpy(p + pos, b, 4);
+        pos += 4;
+    };
+    put32(0xA9BF7BFDu); // stp x29, x30, [sp, #-16]!
+    put32(0x910003FDu); // mov x29, sp
+    put32(0xD10803FFu); // sub sp, sp, #512
+    for (uint32_t k = 0; k < 15u; ++k) {
+        put32(0xA90003E0u | ((2u * k) << 15) | ((2u * k + 1u) << 10) | (2u * k));
+    }
+    for (uint32_t k = 0; k < 16u; ++k) {
+        put32(0x6D0003E0u | ((32u + 2u * k) << 15) | ((2u * k + 1u) << 10) | (2u * k));
+    }
+    put32(0xAA1103E0u); // mov x0, x17
+    put32(0x2A1003E1u); // mov w1, w16
+    put32(0x910003E2u); // mov x2, sp
+    put32(0x910043A3u); // add x3, x29, #16 (unit_sp)
+    put32(0xD2800010u | (static_cast<uint32_t>(helper_addr & 0xFFFFu) << 5));
+    for (uint32_t hw = 1; hw < 4u; ++hw) {
+        const auto chunk = static_cast<uint16_t>((helper_addr >> (hw * 16u)) & 0xFFFFu);
+        if (chunk != 0u) {
+            put32(0xF2800010u | (hw << 21) | (static_cast<uint32_t>(chunk) << 5));
+        }
+    }
+    put32(0xD63F0200u); // blr x16
+    for (uint32_t k = 0; k < 8u; ++k) {
+        put32(0xA94003E0u | ((2u * k) << 15) | ((2u * k + 1u) << 10) | (2u * k));
+    }
+    for (uint32_t k : {0u, 1u, 2u, 3u, 9u, 10u, 11u, 12u}) {
+        put32(0x6D4003E0u | ((32u + 2u * k) << 15) | ((2u * k + 1u) << 10) | (2u * k));
+    }
+    put32(0x910003BFu); // mov sp, x29
+    put32(0xA8C17BFDu); // ldp x29, x30, [sp], #16
+    put32(0xD65F03C0u); // ret
+    return (pos <= SLAB_TRAMPOLINE_BYTES) ? pos : 0u;
+}
+
 bool install_slab_trampoline(uint16_t slab_idx, std::span<const uint8_t> code) noexcept {
     if (slab_idx == 0u || code.empty() || code.size() > SLAB_TRAMPOLINE_BYTES) return false;
 #if defined(__APPLE__) || defined(__linux__)
@@ -668,11 +870,15 @@ bool install_slab_trampoline(uint16_t slab_idx, std::span<const uint8_t> code) n
     auto& p = get_pool();
     std::lock_guard<std::mutex> lk(p.mu);
     code_slab* slab = p.find_slab_by_idx_locked(slab_idx);
-    if (!slab || slab->owner_pid != ::getpid()) return false;
+    if (!slab || slab->owner_pid != ::getpid() || slab->trampoline_live_units > 0u) {
+        return false;
+    }
     alignas(64) uint8_t buf[SLAB_TRAMPOLINE_BYTES];
     fill_trap_bytes(buf, sizeof(buf));
     std::memcpy(buf, code.data(), code.size());
-    return write_slab_bytes(*slab, 0u, buf, sizeof(buf));
+    if (!write_slab_bytes(*slab, 0u, buf, sizeof(buf))) return false;
+    slab->custom_trampoline = true;
+    return true;
 }
 
 code_pool_stats get_code_pool_stats() noexcept {
@@ -737,8 +943,12 @@ void release_unit_pin(compiled_unit* u) noexcept {
         if (p.destroyed.load(std::memory_order_relaxed)) return;
         if (slot->slab && slot->slab->owner_pid == ::getpid() &&
             slot->subpage_idx < SUBPAGES_PER_SLAB) {
+            if (slot->uses_slab_trampoline && slot->slab->trampoline_live_units > 0u) {
+                --slot->slab->trampoline_live_units;
+            }
             release_subpage_locked(p, *slot->slab, slot->subpage_idx, retired_slab);
         }
+        slot->uses_slab_trampoline = false;
         slot->slab = nullptr;
         slot->subpage_idx = INVALID_SUBPAGE;
         slot->alloc_offset = 0;
@@ -768,18 +978,20 @@ compiled_unit* acquire_compiled_unit(std::span<const code_entry_spec> entries) n
 #endif
     const pid_t cur_pid = ::getpid();
 
+    const size_t ded_prefix = layout.needs_slab_trampoline ? SLAB_TRAMPOLINE_BYTES : 0u;
+    const size_t max_stage_bytes = ded_prefix + layout.total_bytes;
     constexpr size_t STACK_STAGE_BYTES = 4096u;
     alignas(64) uint8_t stack_stage[STACK_STAGE_BYTES];
     uint8_t* stage_ptr = stack_stage;
     size_t stage_map_bytes = 0;
-    if (layout.total_bytes > STACK_STAGE_BYTES) {
-        stage_map_bytes = align_up(layout.total_bytes, host_page_size());
+    if (max_stage_bytes > STACK_STAGE_BYTES) {
+        stage_map_bytes = align_up(max_stage_bytes, host_page_size());
         void* mem = ::mmap(nullptr, stage_map_bytes, PROT_READ | PROT_WRITE,
                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mem == MAP_FAILED) return nullptr;
         stage_ptr = static_cast<uint8_t*>(mem);
     } else {
-        std::memset(stack_stage, 0, layout.total_bytes);
+        std::memset(stack_stage, 0, max_stage_bytes);
     }
     struct stage_guard {
         uint8_t* ptr;
@@ -788,8 +1000,6 @@ compiled_unit* acquire_compiled_unit(std::span<const code_entry_spec> entries) n
             if (map_bytes > 0) (void)::munmap(ptr, map_bytes);
         }
     } sg{stage_ptr, stage_map_bytes};
-
-    write_and_relocate_bundle(stage_ptr, entries, layout);
 
     size_t reserve_bytes = layout.total_bytes;
 #if defined(__APPLE__) && !defined(__aarch64__)
@@ -803,6 +1013,7 @@ compiled_unit* acquire_compiled_unit(std::span<const code_entry_spec> entries) n
     size_t off_in_slab = 0;
     uint8_t* rx_dst = nullptr;
     bool first_slab_warm = false;
+    bool restore_tramp = false;
 
     {
         std::lock_guard<std::mutex> lk(p.mu);
@@ -822,12 +1033,18 @@ compiled_unit* acquire_compiled_unit(std::span<const code_entry_spec> entries) n
         const bool exclusive_subpage =
             (p.mode.load(std::memory_order_acquire) == alloc_mode::quarantine_poison);
         if (reserve_bytes <= CODE_SUBPAGE_BYTES) {
+            auto sp_compatible = [&](const code_subpage* cand) noexcept {
+                return cand != nullptr &&
+                       static_cast<size_t>(cand->used) + reserve_bytes <= CODE_SUBPAGE_BYTES &&
+                       (!layout.needs_slab_trampoline || !cand->owner->custom_trampoline ||
+                        cand->owner->total_live_allocs == 0u);
+            };
             code_subpage* sp = exclusive_subpage ? nullptr : p.cur_subpage;
-            if (!sp || size_t(sp->used) + reserve_bytes > CODE_SUBPAGE_BYTES) {
+            if (!sp_compatible(sp)) {
                 sp = nullptr;
                 code_subpage** fp = &p.free_head;
                 while (*fp) {
-                    if (size_t((*fp)->used) + reserve_bytes <= CODE_SUBPAGE_BYTES) {
+                    if (sp_compatible(*fp)) {
                         sp = *fp;
                         *fp = sp->next_link;
                         sp->next_link = nullptr;
@@ -851,7 +1068,7 @@ compiled_unit* acquire_compiled_unit(std::span<const code_entry_spec> entries) n
                             p.push_free(fresh->subpages[i]);
                         }
                         sp = &fresh->subpages[1];
-                        if (size_t(sp->used) + reserve_bytes > CODE_SUBPAGE_BYTES) {
+                        if (static_cast<size_t>(sp->used) + reserve_bytes > CODE_SUBPAGE_BYTES) {
                             p.push_free(*sp);
                             sp = nullptr;
                         }
@@ -863,6 +1080,14 @@ compiled_unit* acquire_compiled_unit(std::span<const code_entry_spec> entries) n
             if (sp) {
                 slab = sp->owner;
                 sp_idx = sp->idx;
+                if (layout.needs_slab_trampoline) {
+                    slot->uses_slab_trampoline = true;
+                    ++slab->trampoline_live_units;
+                    if (slab->custom_trampoline) {
+                        slab->custom_trampoline = false;
+                        restore_tramp = true;
+                    }
+                }
                 off_in_slab = static_cast<size_t>(sp->idx) * CODE_SUBPAGE_BYTES +
                               static_cast<size_t>(sp->used);
                 sp->used += static_cast<uint32_t>(reserve_bytes);
@@ -876,10 +1101,20 @@ compiled_unit* acquire_compiled_unit(std::span<const code_entry_spec> entries) n
     if (first_slab_warm) warm_sym_arena();
 
     if (rx_dst && slab) {
-        if (!write_slab_bytes(*slab, off_in_slab, stage_ptr, layout.total_bytes)) {
+        alignas(64) uint8_t tramp_init[SLAB_TRAMPOLINE_BYTES];
+        const bool tramp_ok = !restore_tramp ||
+            (build_deopt_slab_trampoline(host_arch(), tramp_init) > 0u &&
+             write_slab_bytes(*slab, 0u, tramp_init, sizeof(tramp_init)));
+        if (!tramp_ok ||
+            !write_and_relocate_bundle(stage_ptr, entries, layout, off_in_slab) ||
+            !write_slab_bytes(*slab, off_in_slab, stage_ptr, layout.total_bytes)) {
             code_slab* retired = nullptr;
             {
                 std::lock_guard<std::mutex> lk(p.mu);
+                if (slot->uses_slab_trampoline && slab->trampoline_live_units > 0u) {
+                    --slab->trampoline_live_units;
+                }
+                slot->uses_slab_trampoline = false;
                 release_subpage_locked(p, *slab, sp_idx, retired);
                 slot->next_free = p.unit_free_head;
                 p.unit_free_head = slot;
@@ -889,7 +1124,24 @@ compiled_unit* acquire_compiled_unit(std::span<const code_entry_spec> entries) n
         }
     } else {
         // Dedicated oversized (> 64 KiB) W^X mapping fallback.
-        const size_t cap = align_up(layout.total_bytes, host_page_size());
+        off_in_slab = ded_prefix;
+        if (ded_prefix > 0u) {
+            std::span<uint8_t, SLAB_TRAMPOLINE_BYTES> hdr_span(stage_ptr, SLAB_TRAMPOLINE_BYTES);
+            if (build_deopt_slab_trampoline(host_arch(), hdr_span) == 0u) {
+                std::lock_guard<std::mutex> lk(p.mu);
+                slot->next_free = p.unit_free_head;
+                p.unit_free_head = slot;
+                return nullptr;
+            }
+        }
+        if (!write_and_relocate_bundle(stage_ptr + ded_prefix, entries, layout, off_in_slab)) {
+            std::lock_guard<std::mutex> lk(p.mu);
+            slot->next_free = p.unit_free_head;
+            p.unit_free_head = slot;
+            return nullptr;
+        }
+        const size_t total_ded_bytes = ded_prefix + layout.total_bytes;
+        const size_t cap = align_up(total_ded_bytes, host_page_size());
         void* mem = MAP_FAILED;
         int memfd = -1;
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -898,16 +1150,16 @@ compiled_unit* acquire_compiled_unit(std::span<const code_entry_spec> entries) n
         if (mem != MAP_FAILED) {
             {
                 jit_write_guard guard;
-                std::memcpy(mem, stage_ptr, layout.total_bytes);
+                std::memcpy(mem, stage_ptr, total_ded_bytes);
             }
-            flush_icache(mem, layout.total_bytes);
+            flush_icache(mem, total_ded_bytes);
         }
 #elif defined(__linux__) && defined(SYS_memfd_create)
         memfd = static_cast<int>(::syscall(SYS_memfd_create, "v16_oversized_unit", MFD_CLOEXEC));
         if (memfd >= 0 && ::ftruncate(memfd, static_cast<off_t>(cap)) == 0 &&
-            pwrite_all(memfd, stage_ptr, layout.total_bytes, 0u)) {
+            pwrite_all(memfd, stage_ptr, total_ded_bytes, 0u)) {
             mem = ::mmap(nullptr, cap, PROT_READ | PROT_EXEC, MAP_SHARED, memfd, 0);
-            if (mem != MAP_FAILED) flush_icache(mem, layout.total_bytes);
+            if (mem != MAP_FAILED) flush_icache(mem, total_ded_bytes);
         }
         if (mem == MAP_FAILED && memfd >= 0) {
             (void)::close(memfd);
@@ -916,12 +1168,12 @@ compiled_unit* acquire_compiled_unit(std::span<const code_entry_spec> entries) n
 #else
         mem = ::mmap(nullptr, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mem != MAP_FAILED) {
-            std::memcpy(mem, stage_ptr, layout.total_bytes);
+            std::memcpy(mem, stage_ptr, total_ded_bytes);
             if (::mprotect(mem, cap, PROT_READ | PROT_EXEC) != 0) {
                 (void)::munmap(mem, cap);
                 mem = MAP_FAILED;
             } else {
-                flush_icache(mem, layout.total_bytes);
+                flush_icache(mem, total_ded_bytes);
             }
         }
 #endif
@@ -931,7 +1183,7 @@ compiled_unit* acquire_compiled_unit(std::span<const code_entry_spec> entries) n
             p.unit_free_head = slot;
             return nullptr;
         }
-        rx_dst = static_cast<uint8_t*>(mem);
+        rx_dst = static_cast<uint8_t*>(mem) + ded_prefix;
         slot->dedicated_rx    = mem;
         slot->dedicated_cap   = cap;
         slot->dedicated_memfd = memfd;

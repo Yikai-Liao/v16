@@ -2646,6 +2646,270 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
     }
 }
 
+void test_pr87_trampoline_spills_region_branch_and_invalid_vreg() {
+    struct SpillCapture {
+        uint32_t     calls = 0;
+        uint32_t     cp_id = 0;
+        uint32_t     len = 0;
+        v16_val_slot slots[24]{};
+    };
+    auto cap_cb = +[](uint32_t cp, uint32_t, const v16_val_slot* sl, uint32_t n,
+                      void* raw) -> int32_t {
+        auto* c = static_cast<SpillCapture*>(raw);
+        ++c->calls;
+        c->cp_id = cp;
+        c->len = n;
+        std::memset(c->slots, 0xCC, sizeof(c->slots));
+        if (sl != nullptr && n <= 24u) {
+            std::memcpy(c->slots, sl, static_cast<size_t>(n) * sizeof(v16_val_slot));
+        }
+        return 0;
+    };
+
+    // 1. Heavy GPR/FPR spill pressure + sparse unbound slots [0..24) + zero hot-frame inflation.
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 2u);
+        slot_ssa_builder ssa(g, 2u, 24u);
+        ssa.begin_block(0u);
+        const val<int64_t> p_i{ssa.bind_entry_param(0u, val_rep::i64).id};
+        const val<double> p_f{ssa.bind_entry_param(1u, val_rep::f64).id};
+        val<int64_t> iv[18]{};
+        val<double> fv[18]{};
+        for (int k = 0; k < 18; ++k) {
+            const auto ci = ssa.emit().constant<int64_t>(k * 11 + 3);
+            const auto cf = ssa.emit().constant<double>(static_cast<double>(k) * 0.5);
+            iv[k] = ssa.emit().binary<int64_t>(binary_kind::add, p_i, ci, ovf_policy::wrap);
+            fv[k] = ssa.emit().binary<double>(binary_kind::add, p_f, cf);
+        }
+        const auto c_f32 = ssa.emit().constant<float>(3.25f);
+        const auto ovf_add = ssa.emit().binary<int64_t>(
+            binary_kind::add, iv[17], p_i, ovf_policy::deopt_on_ovf, 0u);
+        val<int64_t> isum = ovf_add;
+        for (int k = 0; k < 17; ++k) {
+            isum = ssa.emit().binary<int64_t>(binary_kind::add, isum, iv[k], ovf_policy::wrap);
+        }
+        val<double> fsum = fv[0];
+        for (int k = 1; k < 18; ++k) {
+            fsum = ssa.emit().binary<double>(binary_kind::add, fsum, fv[k]);
+        }
+        const auto fcmp = ssa.emit().compare<double>(cmp_pred::gt, fsum, p_f);
+        const val<any_rep> ret[1] = {ssa.emit().select<int64_t>(fcmp, isum, p_i)};
+        ssa.emit_return(ret);
+        assert(ssa.finalize());
+
+        slot_binding bnd[20]{};
+        for (uint16_t k = 0; k < 9u; ++k) {
+            bnd[k] = {iv[k * 2u].id, static_cast<uint16_t>(k * 2u), val_rep::i64};
+            bnd[9u + k] = {fv[k * 2u].id, static_cast<uint16_t>(k * 2u + 1u), val_rep::f64};
+        }
+        bnd[18] = {c_f32.id, 19u, val_rep::f32};
+        bnd[19] = {iv[17].id, 23u, val_rep::i64}; // slots 18, 20, 21, 22 unbound!
+        cutpoint_desc cp{};
+        cp.cutpoint_id = 0u;
+        cp.resume_prim_pc = ovf_add.id;
+        cp.slot_map_offset = encode_slot_map(g, bnd);
+        cp.slot_count = 20u;
+        assert(g.cutpoints.push_back(cp));
+
+        SpillCapture cap{};
+        lower_env env{};
+        env.on_deopt_spill = cap_cb;
+        env.deopt_ctx = &cap;
+        env.deopt_sentinel_i64 = -55555LL;
+        lower_config cfg{};
+        cfg.abi = entry_abi::c_scalar;
+        cfg.resume_g = &g;
+
+        for (auto arch : {v16::substrate::TargetArch::ARM64, v16::substrate::TargetArch::X86_64}) {
+            lower_result lr{};
+            compile_metrics cm{};
+            auto* u = compile_prim_unit(g, env, cfg, arch, &lr, &cm, nullptr);
+            assert(lr.ok());
+            if (arch == v16::substrate::host_arch()) {
+                assert(u != nullptr && cm.spilled_vregs > 0u);
+                assert(cm.frame_bytes < 768u);
+                auto fn = reinterpret_cast<int64_t (*)(int64_t, double)>(u->entry_ptrs[0]);
+                const int64_t base_i = INT64_MAX - 500;
+                assert(fn(base_i, 1.25) == -55555LL);
+                assert(cap.calls == 1u && cap.len == 24u);
+                for (uint16_t k = 0; k < 9u; ++k) {
+                    const int64_t exp_i = base_i + (static_cast<int64_t>(k) * 22 + 3);
+                    const double exp_f = 1.25 + static_cast<double>(k * 2) * 0.5;
+                    assert(cap.slots[k * 2u].i64 == exp_i);
+                    assert(cap.slots[k * 2u + 1u].f64 == exp_f);
+                }
+                assert(std::bit_cast<float>(static_cast<uint32_t>(cap.slots[19].u64)) == 3.25f);
+                assert(cap.slots[23].i64 == base_i + (17 * 11 + 3));
+                const v16_val_slot z{};
+                for (uint32_t u_idx : {18u, 20u, 21u, 22u}) {
+                    assert(std::memcmp(&cap.slots[u_idx], &z, sizeof(z)) == 0);
+                }
+                v16::substrate::release_unit_pin(u);
+            }
+        }
+    }
+
+    // 2. region_branch arm-0 & arm-1 block_param resolution + ambiguous dual-arm rejection.
+    for (int mode = 0; mode < 3; ++mode) {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 2u);
+        const uint32_t bb0 = 0u, bb1 = 1u, bb2 = 2u;
+        assert(g.ensure_block(bb2));
+        auto mk_bp = [&](uint16_t b, uint16_t idx) {
+            const uint32_t id = g.add_node(
+                prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
+                          static_cast<uint8_t>(const_kind::block_param), 0u, b, idx, 0u, 0u},
+                {0u, V16_NO_LINE});
+            assert(g.blocks[b].params.push(arena, id));
+            return id;
+        };
+        const uint32_t p0 = mk_bp(0u, 0u), p1 = mk_bp(0u, 1u);
+        const uint32_t bp1 = mk_bp(1u, 0u), bp2 = mk_bp(2u, 0u);
+
+        const uint32_t cond = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::compare), val_rep::bool_,
+                      static_cast<uint8_t>(cmp_pred::gt), static_cast<uint8_t>(val_rep::i64),
+                      0u, 0u, p0, p1},
+            {2u, 1});
+        const uint32_t ovf = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::binary), val_rep::i64,
+                      static_cast<uint8_t>(binary_kind::add),
+                      static_cast<uint8_t>(ovf_policy::deopt_on_ovf), 0u, 0u, p0, p1},
+            {4u, 1});
+        const uint16_t f_bb = static_cast<uint16_t>((mode == 2) ? bb1 : bb2);
+        const uint32_t br = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::region_branch), val_rep::void_, 0u, 0u,
+                      static_cast<uint16_t>(bb1), f_bb, cond, 0u},
+            {6u, 1});
+        assert(g.blocks[bb0].insts.push(arena, cond));
+        assert(g.blocks[bb0].insts.push(arena, ovf));
+        assert(g.blocks[bb0].insts.push(arena, br));
+        assert(g.blocks[bb0].edge_args[0].push(arena, p0));
+        assert(g.blocks[bb0].edge_args[1].push(arena, p1));
+
+        for (uint32_t b : {bb1, bb2}) {
+            assert(g.blocks[b].edge_args[0].push(arena, (b == bb1) ? bp1 : bp2));
+            const uint32_t rj = g.add_node(
+                prim_node{static_cast<uint8_t>(prim_op::region_jump), val_rep::void_, 0u, 0u,
+                          PRIM_RETURN_BB, 0u, 0u, 0u},
+                {8u, 1});
+            assert(g.blocks[b].insts.push(arena, rj));
+        }
+
+        const slot_binding sb[1] = {{(mode == 1) ? bp2 : bp1, 0u, val_rep::i64}};
+        cutpoint_desc cp{};
+        cp.cutpoint_id = 0u;
+        cp.resume_prim_pc = ovf;
+        cp.slot_map_offset = encode_slot_map(g, sb);
+        cp.slot_count = 1u;
+        assert(g.cutpoints.push_back(cp));
+
+        SpillCapture cap{};
+        lower_env env{};
+        env.on_deopt_spill = cap_cb;
+        env.deopt_ctx = &cap;
+        env.deopt_sentinel_i64 = -77LL;
+        lower_config cfg{};
+        cfg.abi = entry_abi::c_scalar;
+        cfg.run_verifier = false;
+        cfg.resume_g = &g;
+
+        lower_result lr{};
+        auto* u = compile_prim_unit(g, env, cfg, v16::substrate::host_arch(), &lr);
+        if (mode == 2) {
+            assert(!lr.ok() && u == nullptr);
+            assert(lr.error != nullptr &&
+                   std::strcmp(lr.error, "UNRESOLVED_DEOPT_LIVE_VALUE") == 0);
+        } else {
+            assert(lr.ok() && u != nullptr);
+            auto fn = reinterpret_cast<int64_t (*)(int64_t, int64_t)>(u->entry_ptrs[0]);
+            assert(fn(INT64_MAX, 5) == -77LL);
+            assert(cap.calls == 1u && cap.slots[0].i64 == ((mode == 0) ? INT64_MAX : 5));
+            v16::substrate::release_unit_pin(u);
+        }
+    }
+
+    // 3. Non-dominating kInvalidVReg in cutpoint slot_map hard-fails on ARM64 & X86_64.
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        prim_graph g(arena, 2u);
+        const uint32_t bb0 = 0u, bb1 = 1u, bb2 = 2u;
+        assert(g.ensure_block(bb2));
+        const uint32_t p0 = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
+                      static_cast<uint8_t>(const_kind::block_param), 0u, 0u, 0u, 0u, 0u},
+            {0u, V16_NO_LINE});
+        const uint32_t p1 = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
+                      static_cast<uint8_t>(const_kind::block_param), 0u, 0u, 1u, 0u, 0u},
+            {0u, V16_NO_LINE});
+        assert(g.blocks[bb0].params.push(arena, p0));
+        assert(g.blocks[bb0].params.push(arena, p1));
+
+        const uint32_t cond = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::compare), val_rep::bool_,
+                      static_cast<uint8_t>(cmp_pred::gt), static_cast<uint8_t>(val_rep::i64),
+                      0u, 0u, p0, p1},
+            {2u, 1});
+        const uint32_t br = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::region_branch), val_rep::void_, 0u, 0u,
+                      static_cast<uint16_t>(bb1), static_cast<uint16_t>(bb2), cond, 0u},
+            {4u, 1});
+        assert(g.blocks[bb0].insts.push(arena, cond));
+        assert(g.blocks[bb0].insts.push(arena, br));
+
+        const uint32_t sib_def = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::binary), val_rep::i64,
+                      static_cast<uint8_t>(binary_kind::add),
+                      static_cast<uint8_t>(ovf_policy::wrap), 0u, 0u, p0, p1},
+            {6u, 1});
+        assert(g.blocks[bb1].insts.push(arena, sib_def));
+        assert(g.blocks[bb1].edge_args[0].push(arena, sib_def));
+        assert(g.blocks[bb1].insts.push(
+            arena, g.add_node(prim_node{static_cast<uint8_t>(prim_op::region_jump), val_rep::void_,
+                                        0u, 0u, PRIM_RETURN_BB, 0u, 0u, 0u},
+                              {8u, 1})));
+
+        // bb2 cutpoint illegally references sib_def from non-dominating sibling bb1!
+        const uint32_t ovf2 = g.add_node(
+            prim_node{static_cast<uint8_t>(prim_op::binary), val_rep::i64,
+                      static_cast<uint8_t>(binary_kind::add),
+                      static_cast<uint8_t>(ovf_policy::deopt_on_ovf), 0u, 0u, p0, p0},
+            {10u, 1});
+        assert(g.blocks[bb2].insts.push(arena, ovf2));
+        assert(g.blocks[bb2].edge_args[0].push(arena, ovf2));
+        assert(g.blocks[bb2].insts.push(
+            arena, g.add_node(prim_node{static_cast<uint8_t>(prim_op::region_jump), val_rep::void_,
+                                        0u, 0u, PRIM_RETURN_BB, 0u, 0u, 0u},
+                              {12u, 1})));
+
+        const slot_binding bad_sb[1] = {{sib_def, 0u, val_rep::i64}};
+        cutpoint_desc cp{};
+        cp.cutpoint_id = 0u;
+        cp.resume_prim_pc = ovf2;
+        cp.slot_map_offset = encode_slot_map(g, bad_sb);
+        cp.slot_count = 1u;
+        assert(g.cutpoints.push_back(cp));
+
+        lower_env env{};
+        env.on_deopt_spill = cap_cb;
+        lower_config cfg{};
+        cfg.abi = entry_abi::c_scalar;
+        cfg.run_verifier = false;
+        cfg.resume_g = &g;
+        for (auto arch : {v16::substrate::TargetArch::ARM64, v16::substrate::TargetArch::X86_64}) {
+            lower_result lr{};
+            auto* u = compile_prim_unit(g, env, cfg, arch, &lr);
+            assert(u == nullptr && !lr.ok() && lr.error != nullptr &&
+                   std::strcmp(lr.error, "UNRESOLVED_DEOPT_LIVE_VALUE") == 0);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2667,6 +2931,7 @@ int main() {
     test_lower_prim_callee_exc_and_cross_isa_x86_64();
     test_fix2_ownership_and_ssa_builder_regressions();
     test_fix3_recovery_stepping_lifo_and_spill_validator();
+    test_pr87_trampoline_spills_region_branch_and_invalid_vreg();
     std::puts("prim_ir_unit_tests: ALL PASSED");
     return 0;
 }

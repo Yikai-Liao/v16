@@ -195,6 +195,8 @@ void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, Co
 bool validate_allocated_program(const MachProgram& prog, const RuntimeArchSpec& spec,
                                 CompileOptions opts, const AllocPlan& plan,
                                 const char*& err) noexcept;
+void serialize_deopt_meta(const MachProgram& prog, const AllocPlan& plan, bool is_x86_64,
+                          int32_t spill_bias, int32_t scratch_bias, uint8_t* raw_cp_base) noexcept;
 
 struct Arm64Emitter {
     const MachProgram& prog;
@@ -205,7 +207,7 @@ struct Arm64Emitter {
     arena_vec<uint8_t>& raw;
     arena_vec<Fixup>& fxs;
     arena_vec<mach_pc_mark>& pc_marks;
-    uint32_t cp_bytes = 0, hdr = 0, scratch_off = 0, save_off = 0, ssa = 0, line = 0;
+    uint32_t cp_bytes = 0, spill_off = 0, scratch_off = 0, save_off = 0, ssa = 0, line = 0;
 
     [[nodiscard]] uint32_t code_pos() const noexcept { return uint32_t(raw.size() - cp_bytes); }
     void push_disasm(uint32_t off, const uint8_t b[4], std::string m) noexcept;
@@ -217,6 +219,7 @@ struct Arm64Emitter {
                   int32_t off, const char* nm) noexcept;
     void mov_r(uint8_t d, uint8_t s) noexcept;
     void mov_f(uint8_t d, uint8_t s) noexcept;
+    void emit_slot_addr(uint8_t d, int32_t sym_off) noexcept;
     void emit_remat_g(uint16_t v, uint8_t d) noexcept;
     void emit_remat_f(uint16_t v, uint8_t d) noexcept;
     uint8_t ld_g(uint16_t v, uint8_t sc) noexcept;

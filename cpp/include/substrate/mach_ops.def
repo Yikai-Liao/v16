@@ -82,5 +82,6 @@ MACH_OP(CallConstPtrBoxF64,  Gpr64,   None,    None,    None,  CALL | CALL_WITH_
 MACH_OP(CallSelfI64,         Gpr64,   None,    None,    None,  CALL | CALL_WITH_ARGS)
 MACH_OP(CallSelfF64,         Fpr64,   None,    None,    None,  CALL | CALL_WITH_ARGS)
 MACH_OP(CallBundleEntry,     Dynamic, None,    None,    None,  CALL | CALL_WITH_ARGS)
+MACH_OP(DeoptSpill,          None,    None,    None,    None,  NONE)
 MACH_OP(RetI64,              None,    Gpr64,   None,    None,  UNCOND_TERM)
 MACH_OP(RetF64,              None,    Fpr64,   None,    None,  UNCOND_TERM)

@@ -135,6 +135,8 @@ struct code_pool_stats {
 [[nodiscard]] uint8_t* slab_trampoline_pc(const compiled_unit* u) noexcept;
 [[nodiscard]] bool install_slab_trampoline(
     uint16_t slab_idx, std::span<const uint8_t> code) noexcept;
+[[nodiscard]] size_t build_deopt_slab_trampoline(
+    TargetArch arch, std::span<uint8_t, SLAB_TRAMPOLINE_BYTES> out_buf) noexcept;
 [[nodiscard]] code_pool_stats get_code_pool_stats() noexcept;
 
 // Transitional RAII bundle adapter over compiled_unit until flat_ssa retires in PR 4/5.
