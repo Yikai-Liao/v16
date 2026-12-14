@@ -63,6 +63,12 @@ void release_unit_pin(compiled_unit* u) noexcept;
     const std::atomic<compiled_unit*>& slot) noexcept {
     compiled_unit* u = slot.load(std::memory_order_acquire);
     while (u != nullptr) {
+        if (u->detached.load(std::memory_order_acquire) != 0u) {
+            compiled_unit* next = slot.load(std::memory_order_acquire);
+            if (next == u) return nullptr;
+            u = next;
+            continue;
+        }
         const uint32_t epoch = u->unit_epoch.load(std::memory_order_acquire);
         uint32_t count = u->pin_count.load(std::memory_order_relaxed);
         while (count != 0u) {
@@ -78,7 +84,9 @@ void release_unit_pin(compiled_unit* u) noexcept;
                 break;
             }
         }
-        u = slot.load(std::memory_order_acquire);
+        compiled_unit* next = slot.load(std::memory_order_acquire);
+        if (next == u) return nullptr;
+        u = next;
     }
     return nullptr;
 }

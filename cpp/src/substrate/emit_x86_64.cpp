@@ -36,6 +36,7 @@ void X64Emitter::push_disasm(uint32_t off, const uint8_t* p, size_t n, std::stri
 uint32_t X64Emitter::emit_v(const uint8_t* p, size_t n, const char* m) noexcept {
     const uint32_t off = code_pos();
     (void)raw.append(p, n);
+    (void)pc_marks.push_back({off, ssa});
     if (inspect_out) [[unlikely]] push_disasm(off, p, n, std::string(m));
     return off;
 }
@@ -47,6 +48,7 @@ uint32_t X64Emitter::emit_b(std::initializer_list<uint8_t> bs, const char* m) no
 uint32_t X64Emitter::emit_b_lbl(std::initializer_list<uint8_t> bs, const char* nm, uint16_t lbl) noexcept {
     const uint32_t off = code_pos();
     (void)raw.append(bs.begin(), bs.size());
+    (void)pc_marks.push_back({off, ssa});
     if (inspect_out) [[unlikely]] {
         char mbuf[48];
         std::snprintf(mbuf, sizeof(mbuf), "%s L%u", nm, unsigned(lbl));
@@ -58,6 +60,7 @@ uint32_t X64Emitter::emit_b_lbl(std::initializer_list<uint8_t> bs, const char* n
 uint32_t X64Emitter::emit_b_bundle(std::initializer_list<uint8_t> bs, const char* pfx, uint16_t tgt) noexcept {
     const uint32_t off = code_pos();
     (void)raw.append(bs.begin(), bs.size());
+    (void)pc_marks.push_back({off, ssa});
     if (inspect_out) [[unlikely]] {
         char mbuf[48];
         std::snprintf(mbuf, sizeof(mbuf), "%s bundle#%u", pfx, unsigned(tgt));
@@ -257,8 +260,10 @@ void compile_x86_64(const MachProgram& prog, const RuntimeArchSpec& spec, const 
     arena_vec<Fixup> fxs(arena);
     arena_vec<uint32_t> loff(arena);
     arena_vec<BundleReloc> relocs(arena);
+    arena_vec<mach_pc_mark> pc_marks(arena);
     const size_t est_bytes = size_t(cp_bytes) + prog.insts.size() * 8u + 96u;
     if (!raw.reserve(est_bytes) || !raw.resize_uninit(cp_bytes) ||
+        !pc_marks.reserve(prog.insts.size() * 2u + 16u) ||
         !loff.resize(prog.num_labels, 0xFFFFFFFFu)) {
         out.error = "COMPILE_ARENA_OOM";
         return;
@@ -291,7 +296,7 @@ void compile_x86_64(const MachProgram& prog, const RuntimeArchSpec& spec, const 
     // Under `Avx2_256`, emit VEX-128 scalar FP to eliminate AVX/SSE transition stalls!
     const bool use_vex = (opts.simd_mode == SimdMode::Avx2_256);
 
-    X64Emitter e{prog, spec, plan, out, inspect_out, raw, fxs, use_vex,
+    X64Emitter e{prog, spec, plan, out, inspect_out, raw, fxs, pc_marks, use_vex,
                  cp_bytes, spill_base, scratch_low, save_base, 0, 0};
 
     auto emit_alu_imm = [&](uint8_t ext, uint8_t reg, int32_t imm, const char* m) noexcept {
@@ -828,6 +833,7 @@ void compile_x86_64(const MachProgram& prog, const RuntimeArchSpec& spec, const 
     }
     out.raw_buffer = raw.span();
     out.bundle_relocs = relocs.span();
+    out.pc_marks = pc_marks.span();
 }
 
 } // namespace v16::substrate::detail

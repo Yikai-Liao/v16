@@ -603,13 +603,24 @@ struct InspectArtifact {
     std::vector<AsmLineRecord> disasm;
 };
 
+struct mach_pc_mark {
+    uint32_t code_offset = 0;
+    uint32_t ssa_id      = 0;
+};
+static_assert(std::is_trivially_copyable_v<mach_pc_mark> &&
+              std::is_trivially_destructible_v<mach_pc_mark>);
+
 struct CompiledArtifact {
     TargetArch arch = TargetArch::ARM64;
     uint32_t const_pool_bytes = 0;
     uint32_t entry_offset = 0;
     uint32_t hot_code_bytes = 0;
+    uint32_t spill_bytes = 0;
+    uint16_t spilled_vregs = 0;
+    uint16_t pad_u16 = 0;
     std::span<const uint8_t> raw_buffer;
     std::span<const BundleReloc> bundle_relocs;
+    std::span<const mach_pc_mark> pc_marks;
     const char* error = nullptr;
 
     [[nodiscard]] bool ok() const noexcept { return error == nullptr || error[0] == '\0'; }
