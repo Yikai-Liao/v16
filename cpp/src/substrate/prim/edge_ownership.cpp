@@ -3,6 +3,128 @@
 
 namespace v16::prim {
 
+bool cfg_dom_tree::dominates(uint32_t a, uint32_t b) const noexcept {
+    if (a == b) return a < reachable.size() && reachable[a] != 0u;
+    if (a >= reachable.size() || b >= reachable.size() ||
+        reachable[a] == 0u || reachable[b] == 0u) {
+        return false;
+    }
+    for (uint32_t cur = b; cur != 0u;) {
+        const uint32_t next = idom[cur];
+        if (next == a) return true;
+        if (next == cur || next == UINT32_MAX) break;
+        cur = next;
+    }
+    return a == 0u;
+}
+
+bool cfg_dom_tree::build(const prim_graph& g, const char** out_err) noexcept {
+    auto fail = [&](const char* msg) noexcept {
+        if (out_err != nullptr && *out_err == nullptr) *out_err = msg;
+        return false;
+    };
+    if (g.oom() || g.arena == nullptr || g.blocks.empty()) return fail("INVALID_PRIM_GRAPH");
+    auto& arena = *g.arena;
+    const auto nb = static_cast<uint32_t>(g.blocks.size());
+    rpo.clear();
+    if (!reachable.resize(nb, 0u) || !rpo_idx.resize(nb, UINT32_MAX) ||
+        !idom.resize(nb, UINT32_MAX) || !pred_off.resize(nb + 1u, 0u)) {
+        return fail("COMPILE_ARENA_OOM");
+    }
+    for (uint32_t i = 0; i < nb; ++i) {
+        reachable[i] = 0u;
+        rpo_idx[i] = UINT32_MAX;
+        idom[i] = UINT32_MAX;
+        pred_off[i] = 0u;
+    }
+    pred_off[nb] = 0u;
+
+    struct dfs_frame {
+        uint32_t bb    = 0;
+        uint8_t  stage = 0;
+    };
+    substrate::arena_vec<dfs_frame> stk(arena);
+    substrate::arena_vec<uint32_t>  post(arena);
+    if (!stk.push_back({0u, 0u})) return fail("COMPILE_ARENA_OOM");
+    reachable[0u] = 1u;
+
+    while (!stk.empty()) {
+        dfs_frame& top = stk[stk.size() - 1u];
+        const auto& bb = g.blocks[top.bb];
+        if (bb.insts.empty()) return fail("EMPTY_PRIM_BLOCK");
+        const uint32_t tid = bb.insts.data[bb.insts.size - 1u];
+        if (tid >= g.nodes.size()) return fail("INVALID_PRIM_GRAPH");
+        const auto& term = g.nodes[tid];
+        const auto op = static_cast<prim_op>(term.op);
+        const uint32_t succs[2] = {term.aux_id, term.extra_u16};
+        const uint32_t nsucc = (op == prim_op::region_branch) ? 2u
+            : ((op == prim_op::region_jump && term.aux_id != PRIM_RETURN_BB) ? 1u : 0u);
+        if (top.stage < nsucc) {
+            const uint32_t s = succs[top.stage++];
+            if (s == PRIM_RETURN_BB) continue;
+            if (s >= nb) return fail("CFG_TARGET_OOB");
+            if (reachable[s] == 0u) {
+                reachable[s] = 1u;
+                if (!stk.push_back({s, 0u})) return fail("COMPILE_ARENA_OOM");
+            }
+        } else {
+            const uint32_t fin = top.bb;
+            stk.pop_back();
+            if (!post.push_back(fin)) return fail("COMPILE_ARENA_OOM");
+        }
+    }
+
+    if (!rpo.reserve(post.size())) return fail("COMPILE_ARENA_OOM");
+    for (size_t rev = post.size(); rev-- > 0u;) {
+        rpo_idx[post[rev]] = static_cast<uint32_t>(rpo.size());
+        (void)rpo.push_back(post[rev]);
+    }
+
+    uint32_t total_preds = 0u;
+    for (uint32_t p : rpo) {
+        (void)for_each_term_edge(g, p, [&](uint32_t s, uint8_t) noexcept {
+            if (s != PRIM_RETURN_BB && s < nb) {
+                pred_off[s + 1u] += 1u;
+                total_preds += 1u;
+            }
+            return true;
+        });
+    }
+    for (uint32_t b = 1u; b <= nb; ++b) pred_off[b] += pred_off[b - 1u];
+    substrate::arena_vec<uint32_t> cur_off(arena);
+    if (!pred_list.resize(total_preds, cfg_edge{}) || !cur_off.resize(nb, 0u))
+        return fail("COMPILE_ARENA_OOM");
+    for (uint32_t b = 0; b < nb; ++b) cur_off[b] = pred_off[b];
+    for (uint32_t p : rpo) {
+        (void)for_each_term_edge(g, p, [&](uint32_t s, uint8_t arm) noexcept {
+            if (s != PRIM_RETURN_BB && s < nb) pred_list[cur_off[s]++] = cfg_edge{p, arm};
+            return true;
+        });
+    }
+
+    idom[0u] = 0u;
+    auto meet_dom = [&](uint32_t b1, uint32_t b2) noexcept -> uint32_t {
+        while (b1 != b2) {
+            while (rpo_idx[b1] > rpo_idx[b2]) b1 = idom[b1];
+            while (rpo_idx[b2] > rpo_idx[b1]) b2 = idom[b2];
+        }
+        return b1;
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t i = 1u; i < rpo.size(); ++i) {
+            const uint32_t b = rpo[i];
+            uint32_t nd = UINT32_MAX;
+            for (const cfg_edge& e : preds_of(b)) {
+                if (idom[e.pred_bb] != UINT32_MAX)
+                    nd = (nd == UINT32_MAX) ? e.pred_bb : meet_dom(e.pred_bb, nd);
+            }
+            if (nd != UINT32_MAX && idom[b] != nd) idom[b] = nd, changed = true;
+        }
+    }
+    return true;
+}
+
 bool accum_demand_out_edges(std::span<const demand_block_desc> blocks,
     std::span<const bitword_view> demand_in, std::span<const demand_edge_desc> out_edges,
     bitword_view dst, bitword_view scratch) noexcept {

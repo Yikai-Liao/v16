@@ -388,6 +388,7 @@ struct prim_graph {
     substrate::arena_vec<cutpoint_desc>   cutpoints;
     substrate::arena_vec<uint8_t>         slot_map_bytes;
     substrate::arena_vec<exc_range>       exc_ranges;
+    substrate::arena_vec<uint32_t>        opt_to_resume_pc;
     uint16_t                              local_count = 0;
     uint16_t                              virt_count  = 0;
 
@@ -404,6 +405,7 @@ struct prim_graph {
           cutpoints(a),
           slot_map_bytes(a),
           exc_ranges(a),
+          opt_to_resume_pc(a),
           local_count(locals) {}
 
     [[nodiscard]] bool oom() const noexcept { return arena == nullptr || arena->oom(); }
@@ -425,7 +427,10 @@ struct prim_graph {
             return UINT32_MAX;
         }
         const auto id = static_cast<uint32_t>(nodes.size());
-        if (!nodes.push_back(n) || !locs.push_back(loc)) return UINT32_MAX;
+        if (!nodes.push_back(n) || !locs.push_back(loc) ||
+            (!opt_to_resume_pc.empty() && !opt_to_resume_pc.push_back(UINT32_MAX))) {
+            return UINT32_MAX;
+        }
         return id;
     }
 

@@ -176,6 +176,80 @@ void for_each_node_use(const prim_graph& g, const prim_node& n, Fn&& fn) noexcep
     return hit;
 }
 
+inline constexpr uint32_t K_LATTICE_TOP = UINT32_MAX - 1u;
+inline constexpr uint32_t K_LATTICE_BOT = UINT32_MAX;
+
+[[nodiscard]] constexpr uint32_t meet_lattice_val(uint32_t a, uint32_t b) noexcept {
+    return (a == K_LATTICE_TOP) ? b : ((b == K_LATTICE_TOP || a == b) ? a : K_LATTICE_BOT);
+}
+
+[[nodiscard]] constexpr bool node_has_cutpoint(const prim_node& n, uint16_t& cp_out) noexcept {
+    cp_out = n.aux_id;
+    switch (static_cast<prim_op>(n.op)) {
+        case prim_op::divmod_floor:
+        case prim_op::unbox:
+        case prim_op::guard_pred:
+        case prim_op::guard_epoch:
+        case prim_op::safepoint_poll:
+        case prim_op::deopt_continue:
+        case prim_op::span_acquire:
+        case prim_op::call_direct: return true;
+        case prim_op::unary:
+        case prim_op::binary: return static_cast<ovf_policy>(n.policy) != ovf_policy::wrap;
+        case prim_op::cast: return static_cast<cast_kind>(n.subop) == cast_kind::narrow_checked;
+        case prim_op::call_frame_pure:
+            return static_cast<pure_call_eff>(n.subop) != pure_call_eff::pure_total;
+        default: return false;
+    }
+}
+
+template <typename Fn>
+bool for_each_term_edge(const prim_graph& g, uint32_t b, Fn&& fn) noexcept {
+    const auto& bb = g.blocks[b];
+    if (bb.insts.empty()) return true;
+    const auto& term = g.nodes[bb.insts.data[bb.insts.size - 1u]];
+    const auto top = static_cast<prim_op>(term.op);
+    if (top == prim_op::region_jump) return fn(uint32_t{term.aux_id}, uint8_t{0u});
+    if (top == prim_op::region_branch)
+        return fn(uint32_t{term.aux_id}, uint8_t{0u}) && fn(uint32_t{term.extra_u16}, uint8_t{1u});
+    return true;
+}
+
+struct cfg_dom_tree {
+    substrate::arena_vec<uint8_t>  reachable;
+    substrate::arena_vec<uint32_t> rpo;
+    substrate::arena_vec<uint32_t> rpo_idx;
+    substrate::arena_vec<uint32_t> idom;
+    substrate::arena_vec<uint32_t> pred_off;
+    substrate::arena_vec<cfg_edge> pred_list;
+
+    explicit cfg_dom_tree(substrate::compile_arena& a) noexcept
+        : reachable(a), rpo(a), rpo_idx(a), idom(a), pred_off(a), pred_list(a) {}
+
+    [[nodiscard]] bool build(const prim_graph& g, const char** out_err = nullptr) noexcept;
+    [[nodiscard]] bool dominates(uint32_t a, uint32_t b) const noexcept;
+    [[nodiscard]] std::span<const cfg_edge> preds_of(uint32_t b) const noexcept {
+        if (b + 1u >= pred_off.size()) return {};
+        return {pred_list.data() + pred_off[b], pred_off[b + 1u] - pred_off[b]};
+    }
+};
+
+template <typename DropFn>
+void compact_block_insts(prim_graph& g, prim_block& bb, DropFn&& should_drop) noexcept {
+    uint32_t ev_i = bb.ev_begin, pending_ev = bb.ev_begin, w = 0u;
+    for (uint32_t r = 0u; r < bb.insts.size; ++r) {
+        const uint32_t id = bb.insts.data[r];
+        while (ev_i < bb.ev_end && ev_i < g.local_events.size() &&
+               g.local_events[ev_i].at_prim_pc == id) {
+            ++ev_i;
+        }
+        if (should_drop(id)) continue;
+        while (pending_ev < ev_i) g.local_events[pending_ev++].at_prim_pc = id;
+        bb.insts.data[w++] = id;
+    }
+    bb.insts.size = w;
+}
+
 struct demand_edge_desc {
     uint32_t                  target_bb = 0;
     std::span<const uint32_t> actual_args{}, edge_uses{};
