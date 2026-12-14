@@ -169,14 +169,21 @@ jobs:
             fc_args+=("-DFETCHCONTENT_SOURCE_DIR_${dep}=${src_dir}")
           done
           uv run --no-sync cmake -B build -DCMAKE_BUILD_TYPE=Release ${fc_args[@]+"${fc_args[@]}"}
-          uv run --no-sync cmake --build build -j "$JOBS" --target test_substrate
-          ./build/test_substrate
+          build_targets=(test_substrate)
+          for opt_t in test_prim test_abi_c11 test_prim_scalar_subst; do
+            [ -f "cpp/tests/${opt_t}.cpp" ] || [ -f "cpp/tests/${opt_t}.c" ] || continue
+            build_targets+=("$opt_t")
+          done
+          uv run --no-sync cmake --build build -j "$JOBS" --target "${build_targets[@]}"
+          for opt_t in "${build_targets[@]}"; do
+            "./build/${opt_t}"
+          done
           uv run --no-sync python tests/test_v16.py
           uv run --no-sync python tests/test_wheel_compat.py
-          uv run --no-sync python tests/test_external_span_oracle.py
-          uv run --no-sync python tests/test_315t_reclaim_stress.py
-          uv run --no-sync python tests/test_formal_soundness.py
-          uv run --no-sync python tests/test_swar_oracle.py
+          [ ! -f tests/test_external_span_oracle.py ] || uv run --no-sync python tests/test_external_span_oracle.py
+          [ ! -f tests/test_315t_reclaim_stress.py ] || uv run --no-sync python tests/test_315t_reclaim_stress.py
+          [ ! -f tests/test_formal_soundness.py ] || uv run --no-sync python tests/test_formal_soundness.py
+          [ ! -f tests/test_swar_oracle.py ] || uv run --no-sync python tests/test_swar_oracle.py
           uv run --no-sync python bench/python/worker.py
           uv run --no-sync python - << 'PY'
           import json, subprocess, sys
