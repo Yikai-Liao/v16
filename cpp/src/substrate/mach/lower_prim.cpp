@@ -94,8 +94,8 @@ struct lower_ctx {
     substrate::arena_vec<cold_decref_site> decref_sites;
     substrate::arena_vec<hot_edge_move>    edge_moves;
     uint16_t  out_ptr_vreg = kInvalidVReg, detached_lbl = 0xFFFFu, oom_abort_lbl = 0xFFFFu;
-    uint32_t  cur_step = 0, max_deopt_slots = 0, max_helper_args = 0;
-    FrameSlot scratch_8b{}, err_i32_slot{}, helper_args_slot{}, deopt_slots_frame{};
+    uint32_t  cur_step = 0, max_helper_args = 0;
+    FrameSlot scratch_8b{}, err_i32_slot{}, helper_args_slot{};
     bool      use_pmost = false;
     const char* err = nullptr;
 
@@ -475,20 +475,23 @@ struct lower_ctx {
         return true;
     }
 
-    [[nodiscard]] std::span<slot_binding> decode_cp_bindings(uint16_t cp_id,
-                                                             uint32_t& max_slot) noexcept {
+    [[nodiscard]] bool decode_cp_bindings(uint16_t cp_id,
+                                          uint32_t& max_slot,
+                                          std::span<slot_binding>& out_bindings) noexcept {
         max_slot = 0u;
-        if (cp_id >= g.cutpoints.size()) return {};
+        out_bindings = {};
+        if (cp_id >= g.cutpoints.size()) return true;
         const cutpoint_desc& cp = g.cutpoints[cp_id];
-        if (cp.slot_count == 0u) return {};
+        if (cp.slot_count == 0u) return true;
         auto bindings = arena.alloc_array<slot_binding>(cp.slot_count);
         if (bindings.empty() ||
             !decode_slot_map({g.slot_map_bytes.data(), g.slot_map_bytes.size()},
                              cp.slot_map_offset, cp.slot_count, bindings))
-            return {};
+            return fail("INVALID_CUTPOINT_SLOT_MAP");
         for (const auto& b : bindings)
             max_slot = std::max<uint32_t>(max_slot, static_cast<uint32_t>(b.slot_idx) + 1u);
-        return bindings;
+        out_bindings = bindings;
+        return true;
     }
 
     [[nodiscard]] uint16_t scale_index_addr(uint16_t base, uint16_t idx, uint8_t elem_bytes,
@@ -1158,13 +1161,30 @@ struct lower_ctx {
         const auto& cur_blk = g.blocks[site.bb_id];
         if (cur_blk.insts.empty()) return kInvalidVReg;
         const auto& term = g.nodes[cur_blk.insts.data[cur_blk.insts.size - 1u]];
-        if (static_cast<prim_op>(term.op) == prim_op::region_jump &&
+        const auto top = static_cast<prim_op>(term.op);
+        if (top == prim_op::region_jump &&
             term.aux_id == sn.aux_id && sn.extra_u16 < cur_blk.edge_args[0].size)
             return vreg_dominates_site(site, cur_blk.edge_args[0].data[sn.extra_u16]);
+        if (top == prim_op::region_branch) {
+            const bool m0 = (term.aux_id == sn.aux_id && sn.extra_u16 < cur_blk.edge_args[0].size);
+            const bool m1 =
+                (term.extra_u16 == sn.aux_id && sn.extra_u16 < cur_blk.edge_args[1].size);
+            if (m0 && !m1) {
+                return vreg_dominates_site(site, cur_blk.edge_args[0].data[sn.extra_u16]);
+            }
+            if (m1 && !m0) {
+                return vreg_dominates_site(site, cur_blk.edge_args[1].data[sn.extra_u16]);
+            }
+            if (m0 && m1 &&
+                cur_blk.edge_args[0].data[sn.extra_u16] ==
+                    cur_blk.edge_args[1].data[sn.extra_u16]) {
+                return vreg_dominates_site(site, cur_blk.edge_args[0].data[sn.extra_u16]);
+            }
+        }
         return kInvalidVReg;
     }
 
-    void emit_cold_sections() noexcept {
+    [[nodiscard]] bool emit_cold_sections() noexcept {
         if (detached_lbl != 0xFFFFu) {
             p.mark_cold(detached_lbl);
             if (cfg.abi == entry_abi::prim_status_out) {
@@ -1183,31 +1203,42 @@ struct lower_ctx {
                             {ds.obj_vreg}, false, true, false);
             p.jmp(ds.done_lbl);
         }
+        if (env.on_deopt_spill != nullptr && !deopt_sites.empty()) {
+            p.deopt_spill_fn_addr =
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(env.on_deopt_spill));
+            p.deopt_spill_ctx_addr =
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(env.deopt_ctx));
+        }
         for (const auto& site : deopt_sites) {
+            uint32_t spill_len = 0u;
+            std::span<slot_binding> bindings{};
+            if (!decode_cp_bindings(site.cp_id, spill_len, bindings)) return false;
+            substrate::arena_vec<deopt_slot_spec> specs(arena);
+            if (!bindings.empty() && !specs.reserve(bindings.size())) {
+                return fail("COMPILE_ARENA_OOM");
+            }
+            for (const auto& b : bindings) {
+                const uint16_t vr = resolve_live_deopt_vreg(site, b.ssa_val_id);
+                if (vr == kInvalidVReg) return fail("UNRESOLVED_DEOPT_LIVE_VALUE");
+                if (!specs.push_back(deopt_slot_spec{
+                        .vreg = vr,
+                        .slot_idx = b.slot_idx,
+                        .rep_tag = static_cast<uint8_t>(b.rep),
+                    })) {
+                    return fail("COMPILE_ARENA_OOM");
+                }
+            }
             p.mark_cold(site.lbl);
             if (env.on_deopt_spill != nullptr) {
-                uint32_t spill_len = 0u;
-                uint16_t base_ptr = kInvalidVReg;
-                const auto bindings = decode_cp_bindings(site.cp_id, spill_len);
-                if (spill_len > 0u && deopt_slots_frame.valid()) {
-                    base_ptr = p.slot_addr(deopt_slots_frame);
-                    const uint16_t z = p.imm_i64(0);
-                    for (const auto& b : bindings) {
-                        const auto off = int32_t(uint32_t(b.slot_idx) * sizeof(val_slot));
-                        const uint16_t vr = resolve_live_deopt_vreg(site, b.ssa_val_id);
-                        if (vr != kInvalidVReg) emit_store_val_slot(base_ptr, off, vr, b.rep);
-                        else p.st_i64(base_ptr, off, z);
-                    }
-                }
-                if (base_ptr == kInvalidVReg) base_ptr = p.imm_i64(0);
-                emit_c_call_i64(reinterpret_cast<uint64_t>(env.on_deopt_spill),
-                                {p.imm_i64(site.cp_id), p.imm_i64(site.fault_kind), base_ptr,
-                                 p.imm_i64(int64_t(spill_len)),
-                                 p.imm_i64(int64_t(reinterpret_cast<uintptr_t>(env.deopt_ctx)))},
-                                false, true, false);
+                const uint32_t pidx =
+                    p.add_deopt_plan(site.cp_id, site.fault_kind, spill_len, specs.span());
+                if (pidx == UINT32_MAX) return fail("COMPILE_ARENA_OOM");
+                p.emit_deopt_spill(pidx);
             }
             emit_deopt_return_tail(site.cp_id, site.fault_kind);
         }
+        if (!p.finalize_deopt_meta()) return fail("COMPILE_ARENA_OOM");
+        return true;
     }
 };
 
@@ -1273,16 +1304,6 @@ lower_result lower_prim_to_mach(const prim_graph& opt_g, const lower_env& env,
     }
     if (ctx.max_helper_args > 0u)
         ctx.helper_args_slot = out_prog.alloc_slot(ctx.max_helper_args * 8u, 8u);
-    if (env.on_deopt_spill != nullptr) {
-        for (uint16_t c = 0u; c < opt_g.cutpoints.size(); ++c) {
-            uint32_t cp_max = 0u;
-            (void)ctx.decode_cp_bindings(c, cp_max);
-            ctx.max_deopt_slots = std::max(ctx.max_deopt_slots, cp_max);
-        }
-        if (ctx.max_deopt_slots > 0u)
-            ctx.deopt_slots_frame = out_prog.alloc_slot(
-                ctx.max_deopt_slots * static_cast<uint32_t>(sizeof(val_slot)), 8u);
-    }
 
     for (uint32_t b : ctx.rpo) {
         out_prog.mark(ctx.bb_lbls[b]);
@@ -1309,7 +1330,9 @@ lower_result lower_prim_to_mach(const prim_graph& opt_g, const lower_env& env,
         ctx.emit_parallel_edge_copies(em.pred_bb, em.target_bb, em.arm, em.line, em.sid);
         out_prog.jmp(em.dst_lbl, em.line, em.sid);
     }
-    ctx.emit_cold_sections();
+    if (!ctx.emit_cold_sections()) {
+        return fail_res(ctx.err ? ctx.err : "PRIM_LOWER_COLD_FAILED");
+    }
     if (out_prog.oom()) res.error = "COMPILE_ARENA_OOM";
     return res;
 }

@@ -261,10 +261,11 @@ void compile_x86_64(const MachProgram& prog, const RuntimeArchSpec& spec, const 
     arena_vec<uint32_t> loff(arena);
     arena_vec<BundleReloc> relocs(arena);
     arena_vec<mach_pc_mark> pc_marks(arena);
-    const size_t est_bytes = size_t(cp_bytes) + prog.insts.size() * 8u + 96u;
+    const uint16_t deopt_bridge_lbl = prog.num_labels;
+    const size_t est_bytes = size_t(cp_bytes) + prog.insts.size() * 8u + 128u;
     if (!raw.reserve(est_bytes) || !raw.resize_uninit(cp_bytes) ||
         !pc_marks.reserve(prog.insts.size() * 2u + 16u) ||
-        !loff.resize(prog.num_labels, 0xFFFFFFFFu)) {
+        !loff.resize(static_cast<size_t>(prog.num_labels) + 1u, 0xFFFFFFFFu)) {
         out.error = "COMPILE_ARENA_OOM";
         return;
     }
@@ -292,6 +293,8 @@ void compile_x86_64(const MachProgram& prog, const RuntimeArchSpec& spec, const 
         ~15u;
     const uint32_t out_arg_bytes = ((plan.max_out_stack_args * 8u) + 15u) & ~15u;
     const uint32_t fb = (rbp_zone + out_arg_bytes + 15u) & ~15u;
+
+    serialize_deopt_meta(prog, plan, true, spill_base, -scratch_low, raw.data());
 
     // Under `Avx2_256`, emit VEX-128 scalar FP to eliminate AVX/SSE transition stalls!
     const bool use_vex = (opts.simd_mode == SimdMode::Avx2_256);
@@ -785,6 +788,19 @@ void compile_x86_64(const MachProgram& prog, const RuntimeArchSpec& spec, const 
                     }
                     break;
                 }
+                case MachOp::DeoptSpill: {
+                    const auto pid = static_cast<uint32_t>(ins.imm32);
+                    e.emit_b({0x41, 0xBA, static_cast<uint8_t>(pid),
+                              static_cast<uint8_t>(pid >> 8), static_cast<uint8_t>(pid >> 16),
+                              static_cast<uint8_t>(pid >> 24)},
+                             "mov r10d, plan_idx");
+                    const uint32_t di =
+                        inspect_out ? static_cast<uint32_t>(inspect_out->disasm.size()) : 0u;
+                    const uint32_t coff =
+                        e.emit_b_lbl({0xE8, 0, 0, 0, 0}, "call", deopt_bridge_lbl);
+                    (void)fxs.push_back({coff, di, deopt_bridge_lbl, 0});
+                    break;
+                }
                 case MachOp::RetI64: {
                     if (ins.lhs != kInvalidVReg) {
                         const uint8_t r = e.ld_g(ins.lhs, 10);
@@ -805,6 +821,23 @@ void compile_x86_64(const MachProgram& prog, const RuntimeArchSpec& spec, const 
             }
         }
         if (blk.fallthrough_lbl != 0xFFFF) emit_jmp(blk.fallthrough_lbl);
+    }
+    if (!prog.deopt_plans.empty()) {
+        if (!recorded_hot_end) {
+            out.hot_code_bytes = e.code_pos();
+            recorded_hot_end = true;
+        }
+        e.ssa = 0;
+        e.line = 0;
+        loff[deopt_bridge_lbl] = e.code_pos();
+        const int32_t disp = static_cast<int32_t>(prog.deopt_meta_cp_start * 8u) -
+                             static_cast<int32_t>(raw.size() + 7u);
+        const auto du = static_cast<uint32_t>(disp);
+        e.emit_b({0x4C, 0x8D, 0x1D, static_cast<uint8_t>(du), static_cast<uint8_t>(du >> 8),
+                  static_cast<uint8_t>(du >> 16), static_cast<uint8_t>(du >> 24)},
+                 "lea r11, [rip+meta]");
+        const uint32_t joff = e.emit_b({0xE9, 0, 0, 0, 0}, "jmp slab_trampoline");
+        (void)relocs.push_back({joff + 1u, SLAB_TRAMPOLINE_TARGET, BundleRelocKind::X64Rel32});
     }
     if (arena.oom()) { out.error = "COMPILE_ARENA_OOM"; return; }
     if (!recorded_hot_end) out.hot_code_bytes = e.code_pos();

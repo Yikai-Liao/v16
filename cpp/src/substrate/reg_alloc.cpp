@@ -80,6 +80,9 @@ void for_each_use(const MachProgram& prog, const MachInst& ins, Fn&& fn) noexcep
     if (ins.rhs != kInvalidVReg) fn(ins.rhs);
     if (const uint16_t aux = read_aux_vreg(ins); aux != kInvalidVReg) fn(aux);
     for (uint16_t av : prog.call_args_of(ins)) fn(av);
+    if (ins.op == MachOp::DeoptSpill) {
+        for (const auto& sp : prog.deopt_specs_of(ins)) fn(sp.vreg);
+    }
 }
 
 [[nodiscard]] constexpr bool inst_marks_cold(const MachInst& ins) noexcept {
@@ -394,6 +397,24 @@ bool verify_mach_program(const MachProgram& prog, TargetArch arch, CompileOption
                 return failf("VERIFY_BUNDLE_CALL_INVALID", "VERIFY_BUNDLE_CALL_INVALID_AT_%u", i);
             if (static_cast<RetKind>(ins.aux) == RetKind::Void && ins.dst != kInvalidVReg)
                 return failf("VERIFY_VOID_CALL_DST", "VERIFY_VOID_CALL_DST_AT_%u", i);
+        }
+        if (ins.op == MachOp::DeoptSpill) {
+            const size_t req_words =
+                (sizeof(deopt_meta_header) + prog.deopt_plans.size() * sizeof(deopt_meta_site) +
+                 prog.deopt_bindings.size() * sizeof(deopt_meta_binding)) /
+                sizeof(uint64_t);
+            if (ins.imm32 < 0 || static_cast<size_t>(ins.imm32) >= prog.deopt_plans.size() ||
+                prog.deopt_spill_fn_addr == 0ULL || prog.deopt_meta_cp_start == 0xFFFFu ||
+                prog.deopt_meta_cp_words < req_words ||
+                static_cast<size_t>(prog.deopt_meta_cp_start) + prog.deopt_meta_cp_words >
+                    prog.const_pool.size()) {
+                return failf("VERIFY_DEOPT_PLAN_INVALID", "VERIFY_DEOPT_PLAN_INVALID_AT_%u", i);
+            }
+            for (const auto& sp : prog.deopt_specs_of(ins)) {
+                if (sp.vreg >= prog.num_vregs) {
+                    return failf("VERIFY_DEOPT_VREG_OOB", "VERIFY_DEOPT_VREG_OOB_AT_%u", i);
+                }
+            }
         }
         if (!chk_v(ins.dst, mach_op_dst_bank(ins), i) || !chk_v(ins.lhs, desc.lhs_bank, i) ||
             !chk_v(ins.rhs, desc.rhs_bank, i) || !chk_v(read_aux_vreg(ins), desc.aux_bank, i))
@@ -1183,6 +1204,72 @@ bool validate_allocated_program(const MachProgram& prog, const RuntimeArchSpec& 
     return validate_allocated_with_cfg(prog, spec, opts, plan, nullptr, err);
 }
 
+void serialize_deopt_meta(const MachProgram& prog, const AllocPlan& plan, bool is_x86_64,
+                          int32_t spill_bias, int32_t scratch_bias, uint8_t* raw_cp_base) noexcept {
+    const size_t req_words =
+        (sizeof(deopt_meta_header) + prog.deopt_plans.size() * sizeof(deopt_meta_site) +
+         prog.deopt_bindings.size() * sizeof(deopt_meta_binding)) /
+        sizeof(uint64_t);
+    if (prog.deopt_plans.empty() || prog.deopt_meta_cp_start == 0xFFFFu ||
+        prog.deopt_meta_cp_words < req_words ||
+        static_cast<size_t>(prog.deopt_meta_cp_start) + req_words > prog.const_pool.size()) {
+        return;
+    }
+    uint8_t* dst = raw_cp_base + static_cast<size_t>(prog.deopt_meta_cp_start) * sizeof(uint64_t);
+    deopt_meta_header hdr{
+        .spill_fn_addr = prog.deopt_spill_fn_addr,
+        .spill_ctx_addr = prog.deopt_spill_ctx_addr,
+        .spill_bias = spill_bias,
+        .site_count = static_cast<uint16_t>(prog.deopt_plans.size()),
+        .is_x86_64 = static_cast<uint8_t>(is_x86_64 ? 1u : 0u),
+    };
+    std::memcpy(dst, &hdr, sizeof(hdr));
+    dst += sizeof(hdr);
+
+    for (const auto& pl : prog.deopt_plans) {
+        deopt_meta_site ms{
+            .spill_len = pl.spill_len,
+            .binding_offset = pl.binding_start,
+            .binding_count = pl.binding_count,
+            .cp_id = pl.cp_id,
+            .fault_kind = pl.fault_kind,
+        };
+        std::memcpy(dst, &ms, sizeof(ms));
+        dst += sizeof(ms);
+    }
+
+    for (const auto& sp : prog.deopt_bindings) {
+        deopt_meta_binding mb{};
+        mb.slot_idx = sp.slot_idx;
+        mb.rep_tag = sp.rep_tag;
+        const auto& vi = plan.vregs[sp.vreg];
+        if (plan.is_remat(sp.vreg)) {
+            const auto& def = prog.insts[plan.remat_def[sp.vreg]];
+            if (def.op == MachOp::MovImm64) {
+                mb.loc_kind = static_cast<uint8_t>(deopt_loc_kind::const_bits);
+                mb.imm_bits = static_cast<uint64_t>(static_cast<int64_t>(def.imm64));
+            } else if (def.op == MachOp::LoadConstPool || def.op == MachOp::LoadConstF64) {
+                mb.loc_kind = static_cast<uint8_t>(deopt_loc_kind::const_bits);
+                mb.imm_bits = prog.const_pool[def.const_idx].raw_bits;
+            } else {
+                mb.loc_kind = static_cast<uint8_t>(deopt_loc_kind::frame_addr);
+                mb.byte_off = scratch_bias + prog.resolve_slot_offset(def.imm32);
+            }
+        } else if (vi.spilled) {
+            mb.loc_kind = static_cast<uint8_t>(deopt_loc_kind::spill_slot);
+            mb.byte_off = vi.spill_offset;
+        } else if (vi.bank == VRegBank::Fpr64) {
+            mb.loc_kind = static_cast<uint8_t>(deopt_loc_kind::fpr);
+            mb.byte_off = static_cast<int32_t>(vi.phys_reg);
+        } else {
+            mb.loc_kind = static_cast<uint8_t>(deopt_loc_kind::gpr);
+            mb.byte_off = static_cast<int32_t>(vi.phys_reg);
+        }
+        std::memcpy(dst, &mb, sizeof(mb));
+        dst += sizeof(mb);
+    }
+}
+
 } // namespace detail
 
 CompiledArtifact compile_mach_program(
@@ -1226,7 +1313,12 @@ CompiledArtifact compile_mach_program(
         detail::compile_arm64(prog, spec, plan, out, inspect_out);
 
     if (arena.oom() && out.ok()) out.error = "COMPILE_ARENA_OOM";
-    if (!out.ok()) out = CompiledArtifact{.arch = arch, .error = out.error};
+    if (!out.ok()) {
+        const char* err_msg = out.error;
+        out = CompiledArtifact{};
+        out.arch = arch;
+        out.error = err_msg;
+    }
     return out;
 }
 

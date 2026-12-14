@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "substrate/mach_ir.hpp"
+#include "substrate/prim/ir.hpp"
 
 namespace v16::substrate::test_oracle {
 
@@ -632,6 +633,34 @@ inline bool exec_mach_op<MachOp::CallBundleEntry>(OracleFrame& f, const MachInst
         *f.opts, f.depth + 1u, *f.total_steps);
     if (!sub.ok) return f.fail(sub.error ? sub.error : "ORACLE_BUNDLE_CALL_FAILED");
     if (ins.dst != kInvalidVReg) f.wr(ins.dst, sub.val0);
+    return true;
+}
+
+template <>
+inline bool exec_mach_op<MachOp::DeoptSpill>(OracleFrame& f, const MachInst& ins) noexcept {
+    if (ins.imm32 < 0 || static_cast<size_t>(ins.imm32) >= f.prog->deopt_plans.size()) {
+        return f.fail("ORACLE_DEOPT_PLAN_OOB");
+    }
+    const auto& pl = f.prog->deopt_plans[static_cast<size_t>(ins.imm32)];
+    std::vector<v16_val_slot> slots(pl.spill_len, v16_val_slot{});
+    for (const auto& sp : f.prog->deopt_specs_of(ins)) {
+        if (sp.slot_idx >= pl.spill_len) continue;
+        const uint64_t raw = f.rd(sp.vreg);
+        if (static_cast<v16::prim::val_rep>(sp.rep_tag) == v16::prim::val_rep::f32) {
+            const float fv = static_cast<float>(std::bit_cast<double>(raw));
+            slots[sp.slot_idx].u64 = std::bit_cast<uint32_t>(fv);
+        } else {
+            slots[sp.slot_idx].u64 = raw;
+        }
+    }
+    if (f.prog->deopt_spill_fn_addr != 0ULL) {
+        using spill_cb_t = int32_t (*)(uint32_t, uint32_t, const v16_val_slot*, uint32_t, void*);
+        const auto fn =
+            reinterpret_cast<spill_cb_t>(static_cast<uintptr_t>(f.prog->deopt_spill_fn_addr));
+        auto* ctx = reinterpret_cast<void*>(static_cast<uintptr_t>(f.prog->deopt_spill_ctx_addr));
+        (void)fn(pl.cp_id, pl.fault_kind, slots.empty() ? nullptr : slots.data(),
+                 pl.spill_len, ctx);
+    }
     return true;
 }
 

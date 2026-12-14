@@ -106,6 +106,7 @@ enum class BundleRelocKind : uint8_t { Arm64Branch26 = 0, X64Rel32 = 1 };
 constexpr uint16_t kInvalidVReg = 0xFFFF;
 constexpr uint8_t kMaxCallArgs = 16;
 constexpr uint8_t kMaxBundleEntries = 4;
+inline constexpr uint8_t SLAB_TRAMPOLINE_TARGET = 0xFFu;
 
 struct MachInst {
     MachOp op = MachOp::MovImm64;
@@ -169,6 +170,59 @@ struct FrameSlot {
     constexpr uint32_t count_qwords() const noexcept { return bytes / 8u; }
 };
 
+enum class deopt_loc_kind : uint8_t {
+    gpr        = 0,
+    fpr        = 1,
+    spill_slot = 2,
+    const_bits = 3,
+    frame_addr = 4,
+};
+
+struct alignas(8) deopt_meta_header {
+    uint64_t spill_fn_addr  = 0;
+    uint64_t spill_ctx_addr = 0;
+    int32_t  spill_bias     = 0;
+    uint16_t site_count     = 0;
+    uint8_t  is_x86_64      = 0;
+    uint8_t  reserved_u8    = 0;
+};
+static_assert(sizeof(deopt_meta_header) == 24);
+
+struct alignas(8) deopt_meta_site {
+    uint32_t spill_len      = 0;
+    uint32_t binding_offset = 0;
+    uint16_t binding_count  = 0;
+    uint16_t cp_id          = 0;
+    uint16_t fault_kind     = 0;
+    uint16_t reserved_u16   = 0;
+};
+static_assert(sizeof(deopt_meta_site) == 16);
+
+struct alignas(8) deopt_meta_binding {
+    uint64_t imm_bits = 0;
+    int32_t  byte_off = 0;
+    uint16_t slot_idx = 0;
+    uint8_t  rep_tag  = 0;
+    uint8_t  loc_kind = 0;
+};
+static_assert(sizeof(deopt_meta_binding) == 16);
+
+struct deopt_slot_spec {
+    uint16_t vreg     = kInvalidVReg;
+    uint16_t slot_idx = 0;
+    uint8_t  rep_tag  = 0;
+    uint8_t  pad[3]   = {0, 0, 0};
+};
+
+struct deopt_site_plan {
+    uint32_t spill_len     = 0;
+    uint32_t binding_start = 0;
+    uint16_t binding_count = 0;
+    uint16_t cp_id         = 0;
+    uint16_t fault_kind    = 0;
+    uint16_t reserved_u16  = 0;
+};
+
 struct MachProgramData {
     RetKind ret_kind = RetKind::I64;
     bool needs_tls = false;
@@ -176,13 +230,24 @@ struct MachProgramData {
     uint16_t num_vregs = 0;
     uint16_t num_labels = 0;
     uint16_t tls_vreg = kInvalidVReg;
+    uint16_t deopt_meta_cp_start = 0xFFFFu;
+    uint16_t deopt_meta_cp_words = 0;
+    uint64_t deopt_spill_fn_addr = 0;
+    uint64_t deopt_spill_ctx_addr = 0;
     arena_vec<VRegBank> vreg_banks;
     arena_vec<ConstPoolEntry> const_pool;
     arena_vec<uint16_t> call_arg_pool;
+    arena_vec<deopt_slot_spec> deopt_bindings;
+    arena_vec<deopt_site_plan> deopt_plans;
     arena_vec<MachInst> insts;
 
     explicit MachProgramData(compile_arena& arena) noexcept
-        : vreg_banks(arena), const_pool(arena), call_arg_pool(arena), insts(arena) {}
+        : vreg_banks(arena),
+          const_pool(arena),
+          call_arg_pool(arena),
+          deopt_bindings(arena),
+          deopt_plans(arena),
+          insts(arena) {}
 };
 
 class MachProgram : public MachProgramData {
@@ -327,6 +392,79 @@ public:
         const size_t end = static_cast<size_t>(ins.call_arg_off) + ins.num_call_args;
         if (end > call_arg_pool.size()) return {};
         return {call_arg_pool.data() + ins.call_arg_off, ins.num_call_args};
+    }
+
+    [[nodiscard]] uint16_t reserve_const_words(uint16_t word_count,
+                                               const char* label = "deopt_meta") noexcept {
+        if (word_count == 0u) return 0xFFFFu;
+        if (const_pool.size() > 0xFFFFu - word_count) {
+            arena_->mark_oom();
+            return 0xFFFFu;
+        }
+        const auto start = static_cast<uint16_t>(const_pool.size());
+        for (uint16_t i = 0u; i < word_count; ++i) {
+            if (!const_pool.push_back(ConstPoolEntry{0ULL, label ? label : ""})) return 0xFFFFu;
+        }
+        return start;
+    }
+
+    [[nodiscard]] uint32_t add_deopt_plan(uint16_t cp_id,
+                                          uint16_t fault_kind,
+                                          uint32_t spill_len,
+                                          std::span<const deopt_slot_spec> specs) noexcept {
+        if (specs.size() > UINT16_MAX || deopt_plans.size() >= UINT16_MAX ||
+            deopt_bindings.size() > UINT32_MAX - specs.size()) {
+            arena_->mark_oom();
+            return UINT32_MAX;
+        }
+        const auto b_start = static_cast<uint32_t>(deopt_bindings.size());
+        if (!specs.empty() && !deopt_bindings.append(specs)) return UINT32_MAX;
+        const auto pidx = static_cast<uint32_t>(deopt_plans.size());
+        if (!deopt_plans.push_back(deopt_site_plan{
+                .spill_len = spill_len,
+                .binding_start = b_start,
+                .binding_count = static_cast<uint16_t>(specs.size()),
+                .cp_id = cp_id,
+                .fault_kind = fault_kind,
+            })) {
+            return UINT32_MAX;
+        }
+        return pidx;
+    }
+
+    [[nodiscard]] std::span<const deopt_slot_spec> deopt_specs_of(
+        const MachInst& ins) const noexcept {
+        if (ins.op != MachOp::DeoptSpill || ins.imm32 < 0) return {};
+        const auto pidx = static_cast<size_t>(ins.imm32);
+        if (pidx >= deopt_plans.size()) return {};
+        const auto& pl = deopt_plans[pidx];
+        if (static_cast<size_t>(pl.binding_start) + pl.binding_count > deopt_bindings.size()) {
+            return {};
+        }
+        return {deopt_bindings.data() + pl.binding_start, pl.binding_count};
+    }
+
+    [[nodiscard]] bool finalize_deopt_meta() noexcept {
+        if (deopt_plans.empty()) return true;
+        const size_t total_bytes = sizeof(deopt_meta_header) +
+                                   deopt_plans.size() * sizeof(deopt_meta_site) +
+                                   deopt_bindings.size() * sizeof(deopt_meta_binding);
+        const size_t words = total_bytes / sizeof(uint64_t);
+        if (words > UINT16_MAX) {
+            arena_->mark_oom();
+            return false;
+        }
+        deopt_meta_cp_words = static_cast<uint16_t>(words);
+        deopt_meta_cp_start = reserve_const_words(deopt_meta_cp_words);
+        return deopt_meta_cp_start != 0xFFFFu;
+    }
+
+    void emit_deopt_spill(uint32_t plan_idx) noexcept {
+        emit(MachInst{
+            .op = MachOp::DeoptSpill,
+            .is_cold_call = 1,
+            .imm32 = static_cast<int32_t>(plan_idx),
+        });
     }
 
     void emit(MachInst mi) noexcept { [[maybe_unused]] const bool ok = insts.push_back(mi); }

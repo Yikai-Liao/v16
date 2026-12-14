@@ -123,7 +123,10 @@ void* realloc(void* p, size_t sz) noexcept {
 }
 int posix_memalign(void** memptr, size_t alignment, size_t size) noexcept {
     if (g_track_heap_allocs) ++g_heap_alloc_count;
-    if (!memptr || alignment < sizeof(void*) || (alignment & (alignment - 1u)) != 0) return EINVAL;
+    const auto mp_addr = reinterpret_cast<uintptr_t>(memptr);
+    if (mp_addr == 0u || alignment < sizeof(void*) || (alignment & (alignment - 1u)) != 0) {
+        return EINVAL;
+    }
     void* p = __libc_memalign(alignment, size ? size : 1u);
     if (!p) return ENOMEM;
     *memptr = p;
@@ -1336,10 +1339,11 @@ struct SplitMix64 {
 };
 
 void test_mach_ops_def_and_vreg_bank_contracts() {
-    static_assert(K_MACH_OP_COUNT == 64u,
-                  "Expected 64 pure-bank scalar MachOps in mach_ops.def");
+    static_assert(K_MACH_OP_COUNT == 65u,
+                  "Expected 65 pure-bank scalar MachOps in mach_ops.def");
     static_assert(mach_op_name(MachOp::MovImm64) == "MovImm64");
     static_assert(mach_op_name(MachOp::CallBundleEntry) == "CallBundleEntry");
+    static_assert(mach_op_name(MachOp::DeoptSpill) == "DeoptSpill");
     static_assert(mach_op_name(MachOp::LoadS8) == "LoadS8");
     static_assert(mach_op_name(MachOp::LoadS16) == "LoadS16");
     static_assert(mach_op_name(MachOp::StoreI16) == "StoreI16");
@@ -2787,9 +2791,127 @@ void test_mach_differential_oracle() {
             ++total_runs;
             ++total_progs;
         }
+
+        // orc_n4: MachOp::DeoptSpill under GPR/FPR spill pressure, remat consts, f32 narrow,
+        // FrameSlot addr, and sparse unbound zeroed slots vs reference oracle!
+        {
+            struct DeoptSnap {
+                uint32_t     calls = 0;
+                uint32_t     cp = 0;
+                uint32_t     fault = 0;
+                uint32_t     len = 0;
+                int64_t      frame_word = 0;
+                v16_val_slot slots[12]{};
+            };
+            auto snap_cb = +[](uint32_t cp, uint32_t fk, const v16_val_slot* sl, uint32_t n,
+                               void* raw) -> int32_t {
+                auto* dst = static_cast<DeoptSnap*>(raw);
+                ++dst->calls;
+                dst->cp = cp;
+                dst->fault = fk;
+                dst->len = n;
+                volatile double fpr_clobber = static_cast<double>(cp + 3u) * 1.61803398875;
+                (void)fpr_clobber;
+                std::memset(dst->slots, 0xA5, sizeof(dst->slots));
+                if (sl != nullptr && n <= 12u) {
+                    std::memcpy(dst->slots, sl, static_cast<size_t>(n) * sizeof(v16_val_slot));
+                    if (n > 11u && sl[11].u64 >= 4096ULL) {
+                        const auto* wp =
+                            reinterpret_cast<const void*>(static_cast<uintptr_t>(sl[11].u64));
+                        std::memcpy(&dst->frame_word, wp, sizeof(int64_t));
+                    }
+                }
+                return 0;
+            };
+            DeoptSnap snap{};
+            dct8::lexical_scope scope;
+            compile_arena arena(scope);
+            MachProgram pd(arena);
+            pd.num_params = 2;
+            const uint16_t p_xi = pd.new_vreg(VRegBank::Gpr64);
+            const uint16_t p_xf = pd.new_vreg(VRegBank::Fpr64);
+            const FrameSlot fslot = pd.alloc_slot(16, 8);
+            const uint16_t s_addr = pd.slot_addr(fslot, 1u);
+            pd.st_i64(s_addr, 0, p_xi);
+
+            uint16_t gv[20]{};
+            uint16_t fv[24]{};
+            for (int k = 0; k < 20; ++k) gv[k] = pd.add_imm(p_xi, k * 13 + 5);
+            for (int k = 0; k < 24; ++k) {
+                const uint16_t cf = pd.imm_f64(static_cast<double>(k) * 0.25);
+                fv[k] = pd.bin_f64(MachOp::AddF64, p_xf, cf);
+            }
+            const uint16_t rem_i = pd.imm_i64(1234);
+            const uint16_t rem_c = pd.imm_i64(0x123456789ABCDEF0LL);
+            const uint16_t cold_lbl = pd.new_label();
+            pd.br_cmp_imm(CondCode::Lt, p_xi, 0, cold_lbl);
+
+            uint16_t gacc = rem_i;
+            for (int k = 0; k < 20; ++k) gacc = pd.bin_i64(MachOp::AddI64, gacc, gv[k]);
+            uint16_t facc = fv[0];
+            for (int k = 1; k < 24; ++k) facc = pd.bin_f64(MachOp::AddF64, facc, fv[k]);
+            const uint16_t fbits = pd.new_vreg(VRegBank::Gpr64);
+            pd.emit(MachInst{.op = MachOp::BitcastF64ToI64, .dst = fbits, .lhs = facc});
+            const uint16_t xret = pd.bin_i64(MachOp::XorI64, gacc, fbits);
+            pd.emit(MachInst{.op = MachOp::RetI64, .lhs = xret});
+
+            pd.mark_cold(cold_lbl);
+            const auto rep_i64 = static_cast<uint8_t>(v16::prim::val_rep::i64);
+            const auto rep_f64 = static_cast<uint8_t>(v16::prim::val_rep::f64);
+            const auto rep_f32 = static_cast<uint8_t>(v16::prim::val_rep::f32);
+            const deopt_slot_spec specs[7] = {
+                {.vreg = gv[0], .slot_idx = 0u, .rep_tag = rep_i64},
+                {.vreg = gv[19], .slot_idx = 2u, .rep_tag = rep_i64},
+                {.vreg = fv[0], .slot_idx = 4u, .rep_tag = rep_f64},
+                {.vreg = fv[23], .slot_idx = 5u, .rep_tag = rep_f32},
+                {.vreg = rem_i, .slot_idx = 7u, .rep_tag = rep_i64},
+                {.vreg = rem_c, .slot_idx = 9u, .rep_tag = rep_i64},
+                {.vreg = s_addr, .slot_idx = 11u, .rep_tag = rep_i64},
+            };
+            pd.deopt_spill_fn_addr = reinterpret_cast<uintptr_t>(snap_cb);
+            pd.deopt_spill_ctx_addr = reinterpret_cast<uintptr_t>(&snap);
+            const uint32_t pidx = pd.add_deopt_plan(7u, 1u, 12u, specs);
+            V16_CHECK(pidx != UINT32_MAX && pd.finalize_deopt_meta());
+            pd.emit_deopt_spill(pidx);
+            const uint16_t post_fb = pd.new_vreg(VRegBank::Gpr64);
+            pd.emit(MachInst{.op = MachOp::BitcastF64ToI64, .dst = post_fb, .lhs = fv[0]});
+            pd.emit(MachInst{.op = MachOp::RetI64,
+                             .lhs = pd.bin_i64(MachOp::XorI64, gv[0], post_fb)});
+
+            bool g_sp = false, f_sp = false;
+            verify_dual_isa_zero_nop(pd, &g_sp, &f_sp);
+            V16_CHECK(g_sp && f_sp);
+
+            ExecutableCode code = mat1(compile_mach_program(pd, host_arch(), nullptr), "orc_n4");
+            V16_CHECK(code.valid());
+            using N4Fn = int64_t (*)(int64_t, double);
+            const uint64_t oargs_hot[2] = {10ULL, std::bit_cast<uint64_t>(1.5)};
+            const OracleResult orc_hot = eval_mach_program_oracle(pd, oargs_hot, opts);
+            V16_CHECK(orc_hot.ok && snap.calls == 0u);
+            assert_bits_eq(static_cast<uint64_t>(code.entry_as<N4Fn>()(10, 1.5)), orc_hot.val0);
+            V16_CHECK(snap.calls == 0u);
+
+            const uint64_t oargs_cold[2] = {static_cast<uint64_t>(-7LL),
+                                            std::bit_cast<uint64_t>(2.25)};
+            const OracleResult orc_cold = eval_mach_program_oracle(pd, oargs_cold, opts);
+            V16_CHECK(orc_cold.ok && snap.calls == 1u && snap.cp == 7u && snap.len == 12u);
+            const DeoptSnap orc_snap = snap;
+            snap = DeoptSnap{};
+            const uint64_t jit_cold = static_cast<uint64_t>(code.entry_as<N4Fn>()(-7, 2.25));
+            assert_bits_eq(jit_cold, orc_cold.val0);
+            V16_CHECK(snap.calls == 1u && snap.cp == 7u && snap.fault == 1u && snap.len == 12u);
+            V16_CHECK(std::memcmp(snap.slots, orc_snap.slots, 11u * sizeof(v16_val_slot)) == 0);
+            const v16_val_slot zero_slot{};
+            for (uint32_t u : {1u, 3u, 6u, 8u, 10u}) {
+                V16_CHECK(std::memcmp(&snap.slots[u], &zero_slot, sizeof(v16_val_slot)) == 0);
+            }
+            V16_CHECK(snap.slots[11].u64 != 0ULL && snap.frame_word == -7LL);
+            total_runs += 2u;
+            ++total_progs;
+        }
     }
 
-    // Verify 100% opcode coverage across ALL 64 MachOps in `mach_ops.def`!
+    // Verify 100% opcode coverage across ALL 65 MachOps in `mach_ops.def`!
     size_t covered_ops = 0;
     for (size_t i = 0; i < K_MACH_OP_COUNT; ++i) {
         if (op_hits[i] == 0u) {
@@ -3813,6 +3935,144 @@ int main() {
             release_unit_pin(u);
         }
         std::printf("  [OK] Regalloc negative controls & detached try_pin_unit passed!\n");
+    }
+
+    // ARM64 top-of-frame .eh_frame alignment (CFA = x29 + 16), [sp, #+off] positive scaled
+    // addressing across 16B / >512B / >4096B frames, and 256B slab deopt trampoline isolation.
+    {
+        auto rd32 = [](std::span<const uint8_t> buf, size_t off) noexcept {
+            uint32_t w = 0;
+            std::memcpy(&w, buf.data() + off, 4u);
+            return w;
+        };
+        alignas(64) uint8_t tramp_a64[SLAB_TRAMPOLINE_BYTES]{};
+        alignas(64) uint8_t tramp_x64[SLAB_TRAMPOLINE_BYTES]{};
+        const size_t sz_a64 = build_deopt_slab_trampoline(TargetArch::ARM64, tramp_a64);
+        const size_t sz_x64 = build_deopt_slab_trampoline(TargetArch::X86_64, tramp_x64);
+        V16_CHECK(sz_a64 > 0u && sz_a64 <= SLAB_TRAMPOLINE_BYTES && (sz_a64 % 4u) == 0u);
+        V16_CHECK(sz_x64 > 0u && sz_x64 <= SLAB_TRAMPOLINE_BYTES);
+        uint32_t ta0 = 0, ta1 = 0, ta_end1 = 0, ta_end0 = 0;
+        std::memcpy(&ta0, tramp_a64 + 0u, 4u);
+        std::memcpy(&ta1, tramp_a64 + 4u, 4u);
+        std::memcpy(&ta_end1, tramp_a64 + sz_a64 - 8u, 4u);
+        std::memcpy(&ta_end0, tramp_a64 + sz_a64 - 4u, 4u);
+        V16_CHECK(ta0 == 0xA9BF7BFDu && ta1 == 0x910003FDu);
+        V16_CHECK(ta_end1 == 0xA8C17BFDu && ta_end0 == 0xD65F03C0u);
+        V16_CHECK(tramp_x64[0] == 0x55u && tramp_x64[sz_x64 - 2u] == 0xC9u &&
+                  tramp_x64[sz_x64 - 1u] == 0xC3u);
+
+        // 1. Minimal 16B leaf frame: 8B prologue (no sub sp,#0 nop) and 8B epilogue.
+        {
+            dct8::lexical_scope scope;
+            compile_arena arena(scope);
+            MachProgram p(arena);
+            p.num_params = 1;
+            const uint16_t v0 = p.new_vreg(VRegBank::Gpr64);
+            p.emit({.op = MachOp::RetI64, .lhs = v0});
+            InspectArtifact ins{};
+            const CompiledArtifact art = compile_mach_program(p, TargetArch::ARM64, &ins);
+            check_no_nops(art, ins);
+            V16_CHECK(art.spill_bytes == 0u && p.scratch_bytes() == 0u);
+            V16_CHECK(rd32(art.raw_buffer, art.entry_offset) == 0xA9BF7BFDu);
+            V16_CHECK(rd32(art.raw_buffer, art.entry_offset + 4u) == 0x910003FDu);
+            V16_CHECK((rd32(art.raw_buffer, art.entry_offset + 8u) & 0xFF8003FFu) != 0xD10003FFu);
+            V16_CHECK(rd32(art.raw_buffer, art.raw_buffer.size() - 8u) == 0xA8C17BFDu);
+            V16_CHECK(rd32(art.raw_buffer, art.raw_buffer.size() - 4u) == 0xD65F03C0u);
+        }
+
+        // 2. >512B frame + 10 incoming args: [sp, #+off] spills & [x29, #(16+off)] stack args.
+        {
+            dct8::lexical_scope scope;
+            compile_arena arena(scope);
+            MachProgram p(arena);
+            p.num_params = 10;
+            uint16_t args[10]{};
+            for (int i = 0; i < 10; ++i) args[i] = p.new_vreg(VRegBank::Gpr64);
+            (void)p.alloc_slot(560, 8);
+            uint16_t live[24]{};
+            for (int i = 0; i < 24; ++i) live[i] = p.add_imm(args[i % 10], i * 3 + 1);
+            uint16_t acc = live[0];
+            for (int i = 1; i < 24; ++i) acc = p.bin_i64(MachOp::AddI64, acc, live[i]);
+            p.emit({.op = MachOp::RetI64, .lhs = acc});
+            InspectArtifact ins{};
+            const CompiledArtifact art = compile_mach_program(p, TargetArch::ARM64, &ins);
+            check_no_nops(art, ins);
+            V16_CHECK(art.spill_bytes > 0u && p.scratch_bytes() + art.spill_bytes > 512u);
+            V16_CHECK(rd32(art.raw_buffer, art.entry_offset) == 0xA9BF7BFDu);
+            V16_CHECK(rd32(art.raw_buffer, art.entry_offset + 4u) == 0x910003FDu);
+            // Third word encodes sub sp, sp, #(fb - 16) (Rn=31, Rd=31).
+            const uint32_t w_sub = rd32(art.raw_buffer, art.entry_offset + 8u);
+            V16_CHECK((w_sub & 0xFF8003FFu) == 0xD10003FFu);
+            bool saw_fp_arg8 = false, saw_fp_arg9 = false, saw_sp_spill = false;
+            for (size_t off = art.entry_offset; off + 4u <= art.raw_buffer.size(); off += 4u) {
+                const uint32_t w = rd32(art.raw_buffer, off);
+                if ((w & 0xFFFFFFE0u) == (0xF94003A0u | (2u << 10))) saw_fp_arg8 = true;
+                if ((w & 0xFFFFFFE0u) == (0xF94003A0u | (3u << 10))) saw_fp_arg9 = true;
+                if ((w & 0xFFC003E0u) == 0xF90003E0u) saw_sp_spill = true;
+            }
+            V16_CHECK(saw_fp_arg8 && saw_fp_arg9 && saw_sp_spill);
+        }
+
+        // 3. >4096B scratch slot address uses extended-register ADD Xd, SP, Xd, UXTX #0.
+        {
+            dct8::lexical_scope scope;
+            compile_arena arena(scope);
+            MachProgram p(arena);
+            (void)p.alloc_slot(4160, 8);
+            const FrameSlot hi = p.alloc_slot(16, 8);
+            const uint16_t ptr = p.slot_addr(hi, 1u);
+            p.emit({.op = MachOp::RetI64, .lhs = ptr});
+            InspectArtifact ins{};
+            const CompiledArtifact art = compile_mach_program(p, TargetArch::ARM64, &ins);
+            check_no_nops(art, ins);
+            V16_CHECK(p.scratch_bytes() + art.spill_bytes >= 4176u);
+            bool saw_uxtx_sp_add = false;
+            for (size_t off = art.entry_offset; off + 4u <= art.raw_buffer.size(); off += 4u) {
+                if ((rd32(art.raw_buffer, off) & 0xFFE0FFE0u) == 0x8B2063E0u) {
+                    saw_uxtx_sp_add = true;
+                }
+            }
+            V16_CHECK(saw_uxtx_sp_add);
+        }
+
+        // 4. Custom-trampoline slab isolation & lazy default-trampoline restoration.
+        {
+            dct8::lexical_scope scope;
+            compile_arena arena(scope);
+            MachProgram tp(arena);
+            tp.emit({.op = MachOp::RetI64, .lhs = tp.imm_i64(7788)});
+            const CompiledArtifact tart = compile_mach_program(tp, host_arch(), nullptr);
+            V16_CHECK(tart.ok());
+
+            MachProgram dp(arena);
+            const deopt_slot_spec sp0[1] = {
+                {.vreg = dp.imm_i64(42),
+                 .slot_idx = 0u,
+                 .rep_tag = static_cast<uint8_t>(v16::prim::val_rep::i64)}};
+            uint32_t hits = 0;
+            auto hit_cb = +[](uint32_t, uint32_t, const v16_val_slot* sl, uint32_t n,
+                              void* raw) -> int32_t {
+                if (sl && n == 1u && sl[0].i64 == 42) ++(*static_cast<uint32_t*>(raw));
+                return 0;
+            };
+            dp.deopt_spill_fn_addr = reinterpret_cast<uintptr_t>(hit_cb);
+            dp.deopt_spill_ctx_addr = reinterpret_cast<uintptr_t>(&hits);
+            const uint32_t pidx = dp.add_deopt_plan(1u, 0u, 1u, sp0);
+            V16_CHECK(pidx != UINT32_MAX && dp.finalize_deopt_meta());
+            dp.emit_deopt_spill(pidx);
+            dp.emit({.op = MachOp::RetI64, .lhs = dp.imm_i64(99)});
+            const CompiledArtifact dart = compile_mach_program(dp, host_arch(), nullptr);
+            V16_CHECK(dart.ok());
+
+            const code_entry_spec dspec{.artifact = &dart, .symbol_name = "v16::test::deopt_iso"};
+            compiled_unit* ud = acquire_compiled_unit(std::span<const code_entry_spec>(&dspec, 1u));
+            V16_CHECK(ud != nullptr);
+            V16_CHECK(!install_slab_trampoline(ud->slab_idx, tart.raw_buffer));
+            auto dfn = reinterpret_cast<int64_t (*)()>(ud->entry_ptrs[0]);
+            V16_CHECK(dfn() == 99 && hits == 1u);
+            release_unit_pin(ud);
+        }
+        std::printf("  [OK] ARM64 top-of-frame .eh_frame & slab trampoline isolation passed!\n");
     }
 
     std::printf("[test_substrate] ALL PASSED!\n");
