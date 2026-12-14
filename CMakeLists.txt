@@ -483,8 +483,12 @@ if(V16_BUILD_PYEXT)
     endif()
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_py_manifest.cpp")
-        Python_add_library(py_manifest_probe MODULE WITH_SOABI
+        set(_v16_manifest_probe_srcs
             cpp/src/v16/runtime/manifest.cpp cpp/tests/test_py_manifest.cpp)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/v16/runtime/island.hpp")
+            list(APPEND _v16_manifest_probe_srcs cpp/src/v16/cpython_core_island.cpp)
+        endif()
+        Python_add_library(py_manifest_probe MODULE WITH_SOABI ${_v16_manifest_probe_srcs})
         v16_apply_warnings(py_manifest_probe)
         target_include_directories(py_manifest_probe PRIVATE cpp/include cpp/src/v16)
         target_link_libraries(py_manifest_probe PRIVATE Threads::Threads)
@@ -496,6 +500,23 @@ if(V16_BUILD_PYEXT)
             "import py_manifest_probe; py_manifest_probe.run_all_tests()")
         set_tests_properties(py_manifest_tests PROPERTIES
             ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/v16/runtime/island.hpp")
+            Python_add_library(py_manifest_fallback_probe MODULE WITH_SOABI
+                ${_v16_manifest_probe_srcs})
+            v16_apply_warnings(py_manifest_fallback_probe)
+            target_include_directories(py_manifest_fallback_probe PRIVATE cpp/include cpp/src/v16)
+            target_link_libraries(py_manifest_fallback_probe PRIVATE Threads::Threads)
+            target_compile_definitions(py_manifest_fallback_probe PRIVATE
+                V16_PURE_PUBLIC_FALLBACK=1 V16_MANIFEST_FALLBACK_PROBE=1)
+            target_compile_options(py_manifest_fallback_probe PRIVATE -UPy_BUILD_CORE)
+            set_target_properties(py_manifest_fallback_probe PROPERTIES
+                LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python"
+            )
+            add_test(NAME py_manifest_fallback_tests COMMAND "${Python_EXECUTABLE}" -c
+                "import py_manifest_fallback_probe; py_manifest_fallback_probe.run_all_tests()")
+            set_tests_properties(py_manifest_fallback_tests PROPERTIES
+                ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python")
+        endif()
     endif()
 endif()
 

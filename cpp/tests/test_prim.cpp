@@ -3736,6 +3736,214 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
     }
 }
 
+struct pr90_call_ctx {
+    uint8_t  callee_detached = 0u;
+    uint32_t relay_calls     = 0u;
+    uint32_t span_acq_calls  = 0u;
+    uint32_t span_rel_calls  = 0u;
+    uint16_t active_spans    = 0u;
+    uint32_t deopt_calls     = 0u;
+    uint32_t last_fault      = 0u;
+    int64_t  force_relay_mode = 0; // 0 => rejoin OK, 1 => BOXED, 2 => EXC
+};
+
+/// Cold 4-status direct-call relay callback for PR #90 tests.
+uint32_t pr90_direct_relay(uint32_t call_id, const uint64_t* args, uint32_t argc,
+                           prim_call_out* out, void* raw_ctx) noexcept {
+    auto* ctx = static_cast<pr90_call_ctx*>(raw_ctx);
+    ctx->relay_calls += 1u;
+    assert((call_id & 0x80000000u) != 0u && argc == 1u && out != nullptr);
+    const auto x = static_cast<int64_t>(args[0]);
+    if (ctx->force_relay_mode == 2) {
+        out->status = V16_STATUS_EXC;
+        return V16_STATUS_EXC;
+    }
+    if (ctx->force_relay_mode == 1) {
+        out->status          = V16_STATUS_BOXED;
+        out->rets[0].obj_ref = 0xBEEF0000ULL + static_cast<uint64_t>(x);
+        return V16_STATUS_BOXED;
+    }
+    out->status      = V16_STATUS_OK;
+    out->rets[0].i64 = x + 1;
+    out->rets[1].i64 = x * 2;
+    out->rets[2].i64 = x - 3;
+    return V16_STATUS_OK;
+}
+
+/// Mock PEP 3118 span acquisition callback for PR #90 tests.
+int32_t pr90_span_acq(uint64_t obj, uint32_t slot, uint32_t, void* raw_ctx) noexcept {
+    auto* ctx = static_cast<pr90_call_ctx*>(raw_ctx);
+    if (obj == 0xBADULL) return -1;
+    ctx->span_acq_calls += 1u;
+    ctx->active_spans |= static_cast<uint16_t>(1u << slot);
+    return 0;
+}
+
+/// Mock PEP 3118 span release callback for PR #90 tests.
+void pr90_span_rel(uint32_t slot, void* raw_ctx) noexcept {
+    auto* ctx = static_cast<pr90_call_ctx*>(raw_ctx);
+    ctx->span_rel_calls += 1u;
+    ctx->active_spans = static_cast<uint16_t>(ctx->active_spans & ~(1u << slot));
+}
+
+/// Deopt spill recorder for PR #90 tests.
+int32_t pr90_on_deopt(uint32_t, uint32_t fault_kind, const val_slot*, uint32_t,
+                      void* raw_ctx) noexcept {
+    auto* ctx = static_cast<pr90_call_ctx*>(raw_ctx);
+    ctx->deopt_calls += 1u;
+    ctx->last_fault   = fault_kind;
+    return 0;
+}
+
+/// Verify 4-status multi-return direct calls, span hooks, and dual-ISA memory barriers.
+void test_pr90_4status_direct_calls_spans_and_mem_barriers() {
+    dct8::lexical_scope scope;
+    compile_arena arena(scope);
+    pr90_call_ctx ctx{};
+
+    // 1. Compile 3-tuple prim_status_out callee: triple(x) -> (x + 1, x * 2, x - 3)
+    prim_graph callee_g(arena, 1u);
+    graph_builder cb(callee_g);
+    cb.set_block(0u);
+    prim_node p_x_n{};
+    p_x_n.op    = static_cast<uint8_t>(prim_op::constant);
+    p_x_n.rep   = val_rep::i64;
+    p_x_n.subop = static_cast<uint8_t>(const_kind::block_param);
+    const val<int64_t> px{callee_g.add_node(p_x_n, {0u, 1})};
+    assert(callee_g.blocks[0u].params.push(arena, px.id));
+    const auto r0 = cb.binary<int64_t>(binary_kind::add, px, cb.constant<int64_t>(1));
+    const auto r1 = cb.binary<int64_t>(binary_kind::mul, px, cb.constant<int64_t>(2));
+    const auto r2 = cb.binary<int64_t>(binary_kind::sub, px, cb.constant<int64_t>(3));
+    const val<any_rep> crets[3] = {r0, r1, r2};
+    cb.emit_return(crets);
+
+    lower_env cenv{};
+    cenv.detached_flag_addr = &ctx.callee_detached;
+    lower_config ccfg{};
+    ccfg.abi      = entry_abi::prim_status_out;
+    ccfg.qualname = "pr90_triple_callee";
+    lower_result clr{};
+    auto* callee_unit = compile_prim_unit(
+        callee_g, cenv, ccfg, v16::substrate::host_arch(), &clr);
+    assert(clr.ok() && callee_unit != nullptr);
+
+    // 2. Compile caller invoking triple(x) via direct_callees[0], unpacking 3 tuple slots with
+    //    acquire loads, release-storing sum, acquiring/releasing span slot 2, and returning sum.
+    prim_graph caller_g(arena, 2u);
+    graph_builder b(caller_g);
+    b.set_block(0u);
+    auto add_ep = [&](uint16_t idx, val_rep rep) -> uint32_t {
+        prim_node pn{};
+        pn.op        = static_cast<uint8_t>(prim_op::constant);
+        pn.rep       = rep;
+        pn.subop     = static_cast<uint8_t>(const_kind::block_param);
+        pn.aux_id    = 0u;
+        pn.extra_u16 = idx;
+        const uint32_t id = caller_g.add_node(pn, {0u, 10});
+        assert(caller_g.blocks[0u].params.push(arena, id));
+        return id;
+    };
+    const val<obj_ref> p_buf{add_ep(0u, val_rep::obj_ref)};
+    const val<int64_t> p_in{add_ep(1u, val_rep::i64)};
+
+    const auto sp_tok = b.span_acquire(p_buf, 2u, 0u, 0u);
+    const val<any_rep> call_args[1] = {p_in};
+    const auto tup = b.call_direct<obj_ref>(0u, call_args, 1u);
+    caller_g.nodes[tup.id].policy |= MEM_PROVEN_ATOMIC_LEAF;
+    const auto a0  = b.load_field<int64_t>(tup, 0u, mem_order::acquire);
+    const auto a1  = b.load_field<int64_t>(tup, 1u, mem_order::acquire);
+    const auto a2  = b.load_field<int64_t>(tup, 2u, mem_order::acquire);
+    const auto s01 = b.binary<int64_t>(binary_kind::add, a0, a1);
+    const auto tot = b.binary<int64_t>(binary_kind::add, s01, a2);
+    b.store_field<int64_t>(p_buf, 0u, tot, mem_order::release);
+    b.span_release(sp_tok);
+    const val<any_rep> hrets[1] = {tot};
+    b.emit_return(hrets);
+
+    cutpoint_desc cp0{}, cp1{};
+    cp0.cutpoint_id = 0u, cp0.resume_prim_pc = sp_tok.id;
+    cp1.cutpoint_id = 1u, cp1.resume_prim_pc = tup.id, cp1.active_span_mask = (1u << 2u);
+    assert(caller_g.cutpoints.push_back(cp0) && caller_g.cutpoints.push_back(cp1));
+    assert(verify_graph(caller_g).ok());
+
+    const field_desc fds[3] = {
+        {0, 8u, 0u, 0u, 0u},
+        {static_cast<int32_t>(sizeof(val_slot)), 8u, 0u, 0u, 0u},
+        {static_cast<int32_t>(2u * sizeof(val_slot)), 8u, 0u, 0u, 0u},
+    };
+    const direct_callee_desc dcs[1] = {
+        {reinterpret_cast<uint64_t>(callee_unit->entry_ptrs[0]), 1u, 3u},
+    };
+    lower_env env{};
+    env.fields             = fds;
+    env.direct_callees     = dcs;
+    env.direct_call_fn     = pr90_direct_relay;
+    env.span_acquire_fn    = pr90_span_acq;
+    env.span_release_fn    = pr90_span_rel;
+    env.on_deopt_spill     = pr90_on_deopt;
+    env.deopt_ctx          = &ctx;
+    env.deopt_sentinel_i64 = -555555LL;
+
+    lower_config cfg{};
+    cfg.abi      = entry_abi::c_scalar;
+    cfg.qualname = "pr90_tuple_caller";
+
+    // Cross-ISA ARM64 dry-run verifies "dmb ish" emission & zero nops; x86_64 verifies zero nops.
+    for (auto arch : {v16::substrate::TargetArch::ARM64, v16::substrate::TargetArch::X86_64}) {
+        lower_result dlr{};
+        v16::substrate::InspectArtifact insp{};
+        auto* du = compile_prim_unit(caller_g, env, cfg, arch, &dlr, nullptr, &insp);
+        assert(dlr.ok());
+        bool saw_dmb = false;
+        for (const auto& ins : insp.disasm) {
+            assert(ins.mnemonic.find("nop") == std::string::npos);
+            if (ins.mnemonic == "dmb ish") saw_dmb = true;
+        }
+        if (arch == v16::substrate::TargetArch::ARM64) assert(saw_dmb);
+        if (du != nullptr) v16::substrate::release_unit_pin(du);
+    }
+
+    lower_result hlr{};
+    auto* caller_unit = compile_prim_unit(
+        caller_g, env, cfg, v16::substrate::host_arch(), &hlr);
+    assert(hlr.ok() && caller_unit != nullptr);
+    using caller_fn_t = int64_t (*)(uint64_t, int64_t);
+    const auto caller_fn = reinterpret_cast<caller_fn_t>(caller_unit->entry_ptrs[0]);
+
+    int64_t out_box = 0;
+    const auto buf_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&out_box));
+
+    // A. Direct native 3-tuple execution: (10+1) + (10*2) + (10-3) = 38, 0 relay calls, 0 deopts!
+    assert(caller_fn(buf_ptr, 10) == 38 && out_box == 38);
+    assert(ctx.relay_calls == 0u && ctx.deopt_calls == 0u);
+    assert(ctx.span_acq_calls == 1u && ctx.span_rel_calls == 1u && ctx.active_spans == 0u);
+
+    // B. Detached callee -> cold relay re-invokes once and rejoins hot ok_lbl with 0 deopts!
+    ctx.callee_detached  = 1u;
+    ctx.force_relay_mode = 0;
+    assert(caller_fn(buf_ptr, 20) == 78 && out_box == 78);
+    assert(ctx.relay_calls == 1u && ctx.deopt_calls == 0u && ctx.active_spans == 0u);
+
+    // C. Detached/overflowed BOXED return -> routes to boxed_lbl with V16_FAULT_NONE!
+    ctx.force_relay_mode = 1;
+    assert(caller_fn(buf_ptr, 20) == -555555LL);
+    assert(ctx.relay_calls == 2u && ctx.deopt_calls == 1u && ctx.last_fault == V16_FAULT_NONE);
+    ctx.active_spans = 0u;
+
+    // D. Callee exception -> routes to exc_lbl with V16_FAULT_CALLEE_EXC!
+    ctx.force_relay_mode = 2;
+    assert(caller_fn(buf_ptr, 20) == -555555LL);
+    assert(ctx.relay_calls == 3u && ctx.deopt_calls == 2u &&
+           ctx.last_fault == V16_FAULT_CALLEE_EXC);
+
+    // E. span_acquire failure (0xBADULL) -> routes to cp0 with V16_FAULT_CALLEE_EXC!
+    assert(caller_fn(0xBADULL, 10) == -555555LL);
+    assert(ctx.deopt_calls == 3u && ctx.last_fault == V16_FAULT_CALLEE_EXC);
+
+    v16::substrate::release_unit_pin(caller_unit);
+    v16::substrate::release_unit_pin(callee_unit);
+}
+
 } // namespace
 
 int main() {
@@ -3759,6 +3967,7 @@ int main() {
     test_fix3_recovery_stepping_lifo_and_spill_validator();
     test_pr87_trampoline_spills_region_branch_and_invalid_vreg();
     test_pr88_projection_sroa_verify_and_resume_boxed();
+    test_pr90_4status_direct_calls_spans_and_mem_barriers();
     std::puts("prim_ir_unit_tests: ALL PASSED");
     return 0;
 }
