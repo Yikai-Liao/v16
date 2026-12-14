@@ -788,6 +788,12 @@ void compile_x86_64(const MachProgram& prog, const RuntimeArchSpec& spec, const 
                     }
                     break;
                 }
+                case MachOp::MemBarrier: {
+                    if (ins.aux == 0u || ins.aux >= 3u) {
+                        e.emit_b({0x0F, 0xAE, 0xF0}, "mfence");
+                    }
+                    break;
+                }
                 case MachOp::DeoptSpill: {
                     const auto pid = static_cast<uint32_t>(ins.imm32);
                     e.emit_b({0x41, 0xBA, static_cast<uint8_t>(pid),

@@ -75,6 +75,18 @@ struct deopt_site {
     uint16_t cp_id = 0;
 };
 struct cold_decref_site { uint16_t cold_lbl = 0, done_lbl = 0, obj_vreg = kInvalidVReg; };
+struct cold_call_site {
+    uint16_t cold_lbl  = 0;
+    uint16_t ok_lbl    = 0;
+    uint16_t boxed_lbl = 0;
+    uint16_t exc_lbl   = 0;
+    uint16_t st_vreg   = kInvalidVReg;
+    uint16_t out_ptr   = kInvalidVReg;
+    uint32_t call_id   = 0;
+    uint32_t arg_off   = 0;
+    uint16_t arg_cnt   = 0;
+    bool     relay_fn  = false;
+};
 struct hot_edge_move {
     uint16_t edge_lbl = 0, dst_lbl = 0;
     uint32_t pred_bb = 0, target_bb = 0;
@@ -94,10 +106,11 @@ struct lower_ctx {
     substrate::arena_vec<uint32_t>         def_bb, def_step;
     substrate::arena_vec<deopt_site>       deopt_sites;
     substrate::arena_vec<cold_decref_site> decref_sites;
+    substrate::arena_vec<cold_call_site>   call_sites;
     substrate::arena_vec<hot_edge_move>    edge_moves;
     uint16_t  out_ptr_vreg = kInvalidVReg, detached_lbl = 0xFFFFu, oom_abort_lbl = 0xFFFFu;
     uint32_t  cur_step = 0, max_helper_args = 0;
-    FrameSlot scratch_8b{}, err_i32_slot{}, helper_args_slot{};
+    FrameSlot scratch_8b{}, err_i32_slot{}, helper_args_slot{}, call_out_slot{};
     bool      use_pmost = false;
     const char* err = nullptr;
 
@@ -106,7 +119,7 @@ struct lower_ctx {
         : g(graph), env(e), cfg(c), p(prog), arena(prog.arena()),
           vregs(arena), bb_lbls(arena), dom(arena),
           def_bb(arena), def_step(arena), deopt_sites(arena),
-          decref_sites(arena), edge_moves(arena),
+          decref_sites(arena), call_sites(arena), edge_moves(arena),
           use_pmost(c.allow_pmost_abi && substrate::host_supports_pmost()) {}
 
     [[nodiscard]] bool fail(const char* msg) noexcept { return err ? false : (err = msg, false); }
@@ -166,6 +179,34 @@ struct lower_ctx {
     [[nodiscard]] FrameSlot ensure_slot(FrameSlot& s) noexcept {
         if (!s.valid()) s = p.alloc_slot(8u, 8u);
         return s;
+    }
+    /// Allocate or return the shared stack slot for 4-status prim_call_out tuple returns.
+    [[nodiscard]] FrameSlot ensure_call_out_slot() noexcept {
+        if (!call_out_slot.valid()) {
+            call_out_slot = p.alloc_slot(static_cast<uint32_t>(sizeof(prim_call_out)), 8u);
+        }
+        return call_out_slot;
+    }
+    /// Emit pre-store release fence on ARM64 (zero-byte TSO on x86_64) when required.
+    void emit_store_pre_barrier(const prim_node& n, uint32_t ln, uint16_t sid) noexcept {
+        const mem_order mo = node_mem_order(n);
+        if (mo == mem_order::release || mo == mem_order::volatile_locked) {
+            p.emit({.op = MachOp::MemBarrier,
+                    .aux = static_cast<uint8_t>(mem_order::release),
+                    .ssa_id = sid,
+                    .py_line = ln});
+        }
+    }
+    /// Emit post-load acquire/seq_cst fence or post-store seq_cst fence when required.
+    void emit_post_mem_barrier(const prim_node& n, bool is_load,
+                               uint32_t ln, uint16_t sid) noexcept {
+        const mem_order mo = node_mem_order(n);
+        if (mo == mem_order::volatile_locked || (is_load && mo == mem_order::acquire)) {
+            p.emit({.op = MachOp::MemBarrier,
+                    .aux = static_cast<uint8_t>(mo),
+                    .ssa_id = sid,
+                    .py_line = ln});
+        }
     }
     [[nodiscard]] uint16_t ensure_oom_abort_lbl() noexcept {
         if (oom_abort_lbl == 0xFFFFu) oom_abort_lbl = p.new_label();
@@ -857,6 +898,7 @@ struct lower_ctx {
                 const uint16_t vr = emit_typed_load(
                     vregs[n.lhs], fd->byte_offset, n.rep, fd->byte_width, ln, sid);
                 if (err != nullptr) return false;
+                emit_post_mem_barrier(n, true, ln, sid);
                 record_def(id, bb_id, vr);
                 return true;
             }
@@ -866,8 +908,12 @@ struct lower_ctx {
                 uint32_t val_id = 0u;
                 if (fd == nullptr || !unpack_single_extra(n, "STORE_FIELD_ARGS_OOB", val_id))
                     return false;
-                return emit_typed_store(vregs[n.lhs], fd->byte_offset, vregs[val_id],
-                                        g.nodes[val_id].rep, fd->byte_width, ln, sid);
+                emit_store_pre_barrier(n, ln, sid);
+                if (!emit_typed_store(vregs[n.lhs], fd->byte_offset, vregs[val_id],
+                                      g.nodes[val_id].rep, fd->byte_width, ln, sid))
+                    return false;
+                emit_post_mem_barrier(n, false, ln, sid);
+                return true;
             }
 
             case prim_op::load_indexed: {
@@ -877,6 +923,7 @@ struct lower_ctx {
                 if (!ia.ok) return false;
                 const uint16_t vr = emit_typed_load(ia.addr, ia.off, n.rep, ia.ew, ln, sid);
                 if (err != nullptr) return false;
+                emit_post_mem_barrier(n, true, ln, sid);
                 record_def(id, bb_id, vr);
                 return true;
             }
@@ -886,8 +933,12 @@ struct lower_ctx {
                 if (extra.size() < 2u) return fail("STORE_INDEXED_ARGS_OOB");
                 const val_rep vrep = g.nodes[extra[1]].rep;
                 const auto ia = resolve_indexed_field(n, extra[0], vrep, ln, sid);
-                return ia.ok &&
-                       emit_typed_store(ia.addr, ia.off, vregs[extra[1]], vrep, ia.ew, ln, sid);
+                if (!ia.ok) return false;
+                emit_store_pre_barrier(n, ln, sid);
+                if (!emit_typed_store(ia.addr, ia.off, vregs[extra[1]], vrep, ia.ew, ln, sid))
+                    return false;
+                emit_post_mem_barrier(n, false, ln, sid);
+                return true;
             }
 
             case prim_op::alloc_virt:
@@ -978,10 +1029,66 @@ struct lower_ctx {
             }
 
             case prim_op::call_direct: {
+                const auto args = g.extra_args_of(n);
+                const bool has_direct = n.lhs < env.direct_callees.size() &&
+                                        env.direct_callees[n.lhs].entry_pc != 0ULL;
+                if (has_direct || env.direct_call_fn != nullptr) {
+                    const uint16_t out_ptr = p.slot_addr(ensure_call_out_slot(), 0u, ln, sid);
+                    const uint16_t boxed_lbl = request_deopt(bb_id, n.aux_id, V16_FAULT_NONE);
+                    const uint16_t exc_lbl   = request_deopt(bb_id, n.aux_id, V16_FAULT_CALLEE_EXC);
+                    const uint16_t cold_lbl  = p.new_label();
+                    const uint16_t ok_lbl    = p.new_label();
+                    uint16_t st_vr  = kInvalidVReg;
+                    uint8_t  ret_n  = 1u;
+                    bool     relay  = false;
+                    if (has_direct) {
+                        const auto& dc = env.direct_callees[n.lhs];
+                        if (args.size() != dc.arity || args.size() + 1u > kMaxCallArgs)
+                            return fail("DIRECT_CALLEE_ARITY_MISMATCH");
+                        uint16_t cargs[kMaxCallArgs]{};
+                        for (size_t i = 0; i < args.size(); ++i) cargs[i] = vregs[args[i]];
+                        cargs[args.size()] = out_ptr;
+                        st_vr = emit_const_call(
+                            MachOp::CallConstPtrI64, dc.entry_pc, "direct_callee",
+                            {cargs, args.size() + 1u}, true, false, false, ln, sid);
+                        ret_n = dc.ret_count;
+                        relay = (env.direct_call_fn != nullptr);
+                    } else {
+                        const uint16_t args_ptr = spill_arg_ids(args, ln, sid);
+                        const uint16_t ctx_v = p.imm_i64(
+                            static_cast<int64_t>(reinterpret_cast<uintptr_t>(env.deopt_ctx)),
+                            ln, sid);
+                        st_vr = emit_c_call_i64(
+                            reinterpret_cast<uint64_t>(env.direct_call_fn),
+                            {p.imm_i64(static_cast<int64_t>(n.lhs), ln, sid), args_ptr,
+                             p.imm_i64(static_cast<int64_t>(args.size()), ln, sid),
+                             out_ptr, ctx_v},
+                            false, false, true, ln, sid);
+                    }
+                    if (!call_sites.push_back(cold_call_site{
+                            cold_lbl, ok_lbl, boxed_lbl, exc_lbl, st_vr, out_ptr,
+                            n.lhs, n.rhs, n.extra_u16, relay})) {
+                        return fail("COMPILE_ARENA_OOM");
+                    }
+                    br_nz(st_vr, cold_lbl, ln, sid);
+                    p.mark(ok_lbl, ln);
+                    constexpr auto rets_off = static_cast<int32_t>(offsetof(prim_call_out, rets));
+                    if (n.rep != val_rep::void_) {
+                        if (ret_n > 1u && n.rep == val_rep::obj_ref) {
+                            record_def(id, bb_id, p.add_imm(out_ptr, rets_off, ln, sid));
+                        } else {
+                            const uint16_t rv = emit_typed_load(
+                                out_ptr, rets_off, n.rep, rep_byte_width(n.rep), ln, sid);
+                            if (err != nullptr) return false;
+                            record_def(id, bb_id, rv);
+                        }
+                    }
+                    return true;
+                }
                 if (env.direct_call_i64_fn == nullptr) return fail("MISSING_DIRECT_CALL_FN");
                 const uint16_t deopt_lbl = request_deopt(bb_id, n.aux_id, V16_FAULT_CALLEE_EXC);
                 const uint16_t raw_ret = emit_direct_helper_call(
-                    static_cast<uint64_t>(n.lhs), g.extra_args_of(n), deopt_lbl, ln, sid);
+                    static_cast<uint64_t>(n.lhs), args, deopt_lbl, ln, sid);
                 record_raw_i64_ret(id, bb_id, n.rep, raw_ret, ln, sid);
                 return true;
             }
@@ -1024,13 +1131,36 @@ struct lower_ctx {
                 p.jmp(request_deopt(bb_id, n.aux_id, n.subop), ln, sid);
                 return true;
 
-            case prim_op::span_acquire:
+            case prim_op::span_acquire: {
+                if (env.span_acquire_fn != nullptr) {
+                    const uint16_t deopt_lbl = request_deopt(bb_id, n.aux_id, V16_FAULT_CALLEE_EXC);
+                    br_z(vregs[n.lhs], deopt_lbl, ln, sid);
+                    const uint16_t ctx_v = p.imm_i64(
+                        static_cast<int64_t>(reinterpret_cast<uintptr_t>(env.deopt_ctx)), ln, sid);
+                    const uint16_t rc_v = emit_c_call_i64(
+                        reinterpret_cast<uint64_t>(env.span_acquire_fn),
+                        {vregs[n.lhs], p.imm_i64(static_cast<int64_t>(n.subop), ln, sid),
+                         p.imm_i64(static_cast<int64_t>(n.policy), ln, sid), ctx_v},
+                        false, false, true, ln, sid);
+                    p.br_cmp_imm(CondCode::Lt, canon_int(rc_v, val_rep::i32, ln, sid),
+                                 0, deopt_lbl, ln, sid);
+                    record_def(id, bb_id, p.imm_i64(static_cast<int64_t>(n.subop), ln, sid));
+                    return true;
+                }
                 br_z(vregs[n.lhs], request_deopt(bb_id, n.aux_id), ln, sid);
                 record_def(id, bb_id, vregs[n.lhs]);
                 return true;
+            }
 
-            case prim_op::span_release:
+            case prim_op::span_release: {
+                if (env.span_release_fn != nullptr) {
+                    const uint16_t ctx_v = p.imm_i64(
+                        static_cast<int64_t>(reinterpret_cast<uintptr_t>(env.deopt_ctx)), ln, sid);
+                    emit_c_call_i64(reinterpret_cast<uint64_t>(env.span_release_fn),
+                                    {vregs[n.lhs], ctx_v}, false, false, false, ln, sid);
+                }
                 return true;
+            }
 
             case prim_op::stream_kernel: {
                 if (env.stream_exec_fn == nullptr) return fail("MISSING_STREAM_EXEC_FN");
@@ -1126,6 +1256,26 @@ struct lower_ctx {
             emit_c_call_i64(reinterpret_cast<uint64_t>(env.rc.decref_cabi),
                             {ds.obj_vreg}, false, true, false);
             p.jmp(ds.done_lbl);
+        }
+        for (const auto& cs : call_sites) {
+            p.mark_cold(cs.cold_lbl);
+            uint16_t st_check = cs.st_vreg;
+            if (cs.relay_fn && env.direct_call_fn != nullptr) {
+                p.st_i64(cs.out_ptr, 0, cs.st_vreg);
+                const auto cargs = g.node_args(cs.arg_off, cs.arg_cnt);
+                const uint16_t args_ptr = spill_arg_ids(cargs, 0u, 0u);
+                const uint16_t ctx_v = p.imm_i64(
+                    static_cast<int64_t>(reinterpret_cast<uintptr_t>(env.deopt_ctx)));
+                st_check = emit_c_call_i64(
+                    reinterpret_cast<uint64_t>(env.direct_call_fn),
+                    {p.imm_i64(static_cast<int64_t>(0x80000000ULL | cs.call_id)),
+                     args_ptr, p.imm_i64(static_cast<int64_t>(cargs.size())),
+                     cs.out_ptr, ctx_v},
+                    false, true, true);
+                br_z(st_check, cs.ok_lbl);
+            }
+            p.br_cmp_imm(CondCode::Eq, st_check, V16_STATUS_EXC, cs.exc_lbl);
+            p.jmp(cs.boxed_lbl);
         }
         if (env.on_deopt_spill != nullptr && !deopt_sites.empty()) {
             p.deopt_spill_fn_addr =

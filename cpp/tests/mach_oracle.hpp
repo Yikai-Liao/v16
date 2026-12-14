@@ -11,6 +11,7 @@
 // ============================================================================
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -633,6 +634,13 @@ inline bool exec_mach_op<MachOp::CallBundleEntry>(OracleFrame& f, const MachInst
         *f.opts, f.depth + 1u, *f.total_steps);
     if (!sub.ok) return f.fail(sub.error ? sub.error : "ORACLE_BUNDLE_CALL_FAILED");
     if (ins.dst != kInvalidVReg) f.wr(ins.dst, sub.val0);
+    return true;
+}
+
+/// Execute a hardware memory fence inside the reference MachProgram oracle.
+template <>
+inline bool exec_mach_op<MachOp::MemBarrier>(OracleFrame&, const MachInst&) noexcept {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     return true;
 }
 

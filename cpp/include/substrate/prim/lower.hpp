@@ -34,6 +34,18 @@ struct prim_call_out {
     val_slot rets[4]{};
 };
 
+struct direct_callee_desc {
+    uint64_t entry_pc  = 0;
+    uint8_t  arity     = 0;
+    uint8_t  ret_count = 1;
+};
+
+using direct_call_status_fn = uint32_t (*)(uint32_t call_id,
+                                           const uint64_t* args,
+                                           uint32_t argc,
+                                           prim_call_out* out,
+                                           void* ctx);
+
 using deopt_spill_fn = int32_t (*)(uint32_t cutpoint_id,
                                    uint32_t fault_kind,
                                    const val_slot* live_slots,
@@ -41,23 +53,27 @@ using deopt_spill_fn = int32_t (*)(uint32_t cutpoint_id,
                                    void* deopt_ctx);
 
 struct lower_env {
-    rc_contract                 rc{};
-    int_layout_desc             int_layout{};
-    std::span<const field_desc> fields{};
-    const uint8_t*              detached_flag_addr = nullptr;
-    const uintptr_t*            eval_breaker_addr  = nullptr;
-    uintptr_t                   clean_eval_breaker = 0;
-    uint64_t (*box_int_fn)(int64_t)                = nullptr;
-    uint64_t (*box_f64_fn)(double)                 = nullptr;
-    int64_t  (*unbox_int_fn)(uint64_t, int32_t*)   = nullptr;
-    double   (*unbox_f64_fn)(uint64_t, int32_t*)   = nullptr;
+    rc_contract                         rc{};
+    int_layout_desc                     int_layout{};
+    std::span<const field_desc>         fields{};
+    std::span<const direct_callee_desc> direct_callees{};
+    const uint8_t*                      detached_flag_addr = nullptr;
+    const uintptr_t*                    eval_breaker_addr  = nullptr;
+    uintptr_t                           clean_eval_breaker = 0;
+    uint64_t (*box_int_fn)(int64_t)                        = nullptr;
+    uint64_t (*box_f64_fn)(double)                         = nullptr;
+    int64_t  (*unbox_int_fn)(uint64_t, int32_t*)           = nullptr;
+    double   (*unbox_f64_fn)(uint64_t, int32_t*)           = nullptr;
+    direct_call_status_fn               direct_call_fn     = nullptr;
     int64_t  (*direct_call_i64_fn)(uint32_t, const uint64_t*, uint32_t, int32_t*) = nullptr;
+    int32_t  (*span_acquire_fn)(uint64_t, uint32_t, uint32_t, void*)              = nullptr;
+    void     (*span_release_fn)(uint32_t, void*)                                  = nullptr;
     int64_t  (*stream_exec_fn)(uint32_t, const uint64_t*, uint32_t, uint64_t)     = nullptr;
     void     (*cs_enter_fn)(uint64_t, uint64_t, uint32_t)                         = nullptr;
     void     (*cs_exit_fn)(uint32_t)                                              = nullptr;
-    deopt_spill_fn              on_deopt_spill     = nullptr;
-    void*                       deopt_ctx          = nullptr;
-    int64_t                     deopt_sentinel_i64 = -1;
+    deopt_spill_fn                      on_deopt_spill     = nullptr;
+    void*                               deopt_ctx          = nullptr;
+    int64_t                             deopt_sentinel_i64 = -1;
 };
 
 struct lower_config {

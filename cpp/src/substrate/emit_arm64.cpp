@@ -674,6 +674,14 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
                     }
                     break;
                 }
+                case MachOp::MemBarrier: {
+                    if (ins.aux == 1u) {
+                        e.emit32(0xD50339BFu, "dmb ishld");
+                    } else {
+                        e.emit32(0xD5033BBFu, "dmb ish");
+                    }
+                    break;
+                }
                 case MachOp::DeoptSpill: {
                     e.mov_imm(16, ins.imm32);
                     const uint32_t di =

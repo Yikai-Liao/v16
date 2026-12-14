@@ -1339,10 +1339,11 @@ struct SplitMix64 {
 };
 
 void test_mach_ops_def_and_vreg_bank_contracts() {
-    static_assert(K_MACH_OP_COUNT == 65u,
-                  "Expected 65 pure-bank scalar MachOps in mach_ops.def");
+    static_assert(K_MACH_OP_COUNT == 66u,
+                  "Expected 66 pure-bank scalar MachOps in mach_ops.def");
     static_assert(mach_op_name(MachOp::MovImm64) == "MovImm64");
     static_assert(mach_op_name(MachOp::CallBundleEntry) == "CallBundleEntry");
+    static_assert(mach_op_name(MachOp::MemBarrier) == "MemBarrier");
     static_assert(mach_op_name(MachOp::DeoptSpill) == "DeoptSpill");
     static_assert(mach_op_name(MachOp::LoadS8) == "LoadS8");
     static_assert(mach_op_name(MachOp::LoadS16) == "LoadS16");
@@ -2911,7 +2912,36 @@ void test_mach_differential_oracle() {
         }
     }
 
-    // Verify 100% opcode coverage across ALL 65 MachOps in `mach_ops.def`!
+    // Exercise MemBarrier (acquire, release, and seq_cst) across Dual-ISA + Oracle.
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        MachProgram mb_p(arena);
+        mb_p.num_params = 1;
+        const uint16_t ptr_v = mb_p.new_vreg(VRegBank::Gpr64);
+        const uint16_t val_v = mb_p.ld_i64(ptr_v, 0);
+        mb_p.emit(MachInst{.op = MachOp::MemBarrier, .aux = 1u});
+        const uint16_t out_v = mb_p.add_imm(val_v, 5);
+        mb_p.emit(MachInst{.op = MachOp::MemBarrier, .aux = 2u});
+        mb_p.st_i64(ptr_v, 0, out_v);
+        mb_p.emit(MachInst{.op = MachOp::MemBarrier, .aux = 3u});
+        mb_p.emit(MachInst{.op = MachOp::RetI64, .lhs = out_v});
+        verify_dual_isa_zero_nop(mb_p);
+
+        ExecutableCode mb_code = mat1(compile_mach_program(mb_p, host_arch(), nullptr), "orc_mb");
+        V16_CHECK(mb_code.valid());
+        int64_t cell_orc = 37, cell_jit = 37;
+        const uint64_t oa[1] = {static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&cell_orc))};
+        const OracleResult orc_mb = eval_mach_program_oracle(mb_p, oa, opts);
+        V16_CHECK(orc_mb.ok && cell_orc == 42);
+        using MbFn = int64_t (*)(int64_t*);
+        assert_bits_eq(static_cast<uint64_t>(mb_code.entry_as<MbFn>()(&cell_jit)), orc_mb.val0);
+        V16_CHECK(cell_jit == 42);
+        ++total_runs;
+        ++total_progs;
+    }
+
+    // Verify 100% opcode coverage across ALL 66 MachOps in `mach_ops.def`!
     size_t covered_ops = 0;
     for (size_t i = 0; i < K_MACH_OP_COUNT; ++i) {
         if (op_hits[i] == 0u) {
