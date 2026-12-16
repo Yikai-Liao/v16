@@ -3,7 +3,7 @@
 
 // Compile-time zero-malloc linear arena and flat containers backed by dct8::lexical_scope.
 // Hides overflow-safe alignment budget accounting, sticky OOM latching, contiguous growth
-// buffers (arena_vec<T>), and arena-backed hash tables (arena_hash_map / arena_hash_set).
+// buffers (arena_vec<T>).
 
 #include <cstddef>
 #include <cstdint>
@@ -20,11 +20,16 @@ namespace v16::substrate {
 
 class compile_arena {
 public:
+    using custom_alloc_fn = void* (*)(void* ctx, size_t bytes, size_t align) noexcept;
     static constexpr size_t DEFAULT_MAX_BYTES = 64ULL << 20;
 
     explicit compile_arena(dct8::lexical_scope& scope,
                            size_t max_bytes = DEFAULT_MAX_BYTES) noexcept
         : scope_(&scope), max_bytes_(max_bytes) {}
+
+    compile_arena(custom_alloc_fn alloc_fn, void* alloc_ctx,
+                  size_t max_bytes = DEFAULT_MAX_BYTES) noexcept
+        : alloc_fn_(alloc_fn), alloc_ctx_(alloc_ctx), max_bytes_(max_bytes) {}
 
     compile_arena(const compile_arena&) = delete;
     compile_arena& operator=(const compile_arena&) = delete;
@@ -59,7 +64,9 @@ public:
             oom_ = true;
             return nullptr;
         }
-        void* p = scope_->alloc(bytes, align);
+        void* p = (scope_ != nullptr)
+            ? scope_->alloc(bytes, align)
+            : (alloc_fn_ != nullptr ? alloc_fn_(alloc_ctx_, bytes, align) : nullptr);
         if (!p) {
             oom_ = true;
             return nullptr;
@@ -96,7 +103,9 @@ public:
     }
 
 private:
-    dct8::lexical_scope* scope_;
+    dct8::lexical_scope* scope_ = nullptr;
+    custom_alloc_fn alloc_fn_ = nullptr;
+    void* alloc_ctx_ = nullptr;
     size_t used_bytes_ = 0;
     size_t max_bytes_ = DEFAULT_MAX_BYTES;
     bool oom_ = false;
@@ -167,7 +176,11 @@ public:
             return true;
         }
         if (n > cap_ && !grow_to(n)) return false;
-        std::memset(data_ + size_, 0, (n - size_) * sizeof(T));
+        if constexpr (std::is_trivially_copyable_v<T>) {
+            for (size_t i = size_; i < n; ++i) data_[i] = T{};
+        } else {
+            for (size_t i = size_; i < n; ++i) data_[i] = T{};
+        }
         size_ = n;
         return true;
     }
@@ -268,187 +281,6 @@ private:
     T* data_ = nullptr;
     size_t size_ = 0;
     size_t cap_ = 0;
-};
-
-namespace detail {
-
-[[nodiscard]] inline uint64_t arena_mix64(uint64_t x) noexcept {
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdULL;
-    x ^= x >> 33;
-    x *= 0xc4ceb9fe1a85ec53ULL;
-    x ^= x >> 33;
-    return x;
-}
-
-template <typename K>
-struct arena_key_hash {
-    [[nodiscard]] uint64_t operator()(const K& k) const noexcept {
-        if constexpr (std::is_same_v<K, std::string_view>) {
-            uint64_t h = 14695981039346656037ULL;
-            for (unsigned char c : k) h = (h ^ c) * 1099511628211ULL;
-            return arena_mix64(h);
-        } else if constexpr (std::is_pointer_v<K>) {
-            return arena_mix64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(k)));
-        } else if constexpr (std::is_integral_v<K>) {
-            return arena_mix64(static_cast<uint64_t>(k));
-        } else {
-            static_assert(!sizeof(K), "Provide custom Hash functor for arena_hash_map key type");
-            return 0;
-        }
-    }
-};
-
-struct empty_val {};
-
-template <typename K, typename V>
-struct arena_slot {
-    K key;
-    V val;
-    uint8_t occupied;
-};
-
-template <typename K>
-struct arena_slot<K, empty_val> {
-    K key;
-    uint8_t occupied;
-};
-
-} // namespace detail
-
-template <typename K, typename V, typename Hash = detail::arena_key_hash<K>>
-class arena_hash_map {
-    static_assert(std::is_trivially_copyable_v<K> && std::is_trivially_destructible_v<K>,
-                  "arena_hash_map key must be trivially copyable and destructible");
-    static_assert(std::is_trivially_copyable_v<V> && std::is_trivially_destructible_v<V>,
-                  "arena_hash_map val must be trivially copyable and destructible");
-    using slot_type = detail::arena_slot<K, V>;
-
-public:
-    arena_hash_map() noexcept = default;
-    explicit arena_hash_map(compile_arena& arena) noexcept : arena_(&arena) {}
-
-    arena_hash_map(const arena_hash_map&) = delete;
-    arena_hash_map& operator=(const arena_hash_map&) = delete;
-
-    arena_hash_map(arena_hash_map&& other) noexcept
-        : arena_(other.arena_),
-          slots_(std::exchange(other.slots_, nullptr)),
-          size_(std::exchange(other.size_, 0)),
-          cap_(std::exchange(other.cap_, 0)) {}
-
-    arena_hash_map& operator=(arena_hash_map&& other) noexcept {
-        if (this != &other) {
-            arena_ = other.arena_;
-            slots_ = std::exchange(other.slots_, nullptr);
-            size_ = std::exchange(other.size_, 0);
-            cap_ = std::exchange(other.cap_, 0);
-        }
-        return *this;
-    }
-
-    ~arena_hash_map() = default;
-
-    [[nodiscard]] size_t size() const noexcept { return size_; }
-    [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
-
-    [[nodiscard]] V* find(const K& key) noexcept
-        requires(!std::is_same_v<V, detail::empty_val>)
-    {
-        slot_type* s = find_slot(key);
-        return s ? &s->val : nullptr;
-    }
-
-    [[nodiscard]] const V* find(const K& key) const noexcept
-        requires(!std::is_same_v<V, detail::empty_val>)
-    {
-        const slot_type* s = find_slot(key);
-        return s ? &s->val : nullptr;
-    }
-
-    [[nodiscard]] bool contains(const K& key) const noexcept { return find_slot(key) != nullptr; }
-
-    [[nodiscard]] bool insert(const K& key, [[maybe_unused]] const V& val) noexcept {
-        slot_type* dst = find_slot(key);
-        if (!dst) {
-            if (cap_ == 0 || (size_ + 1u) > (cap_ >> 1u)) {
-                if (cap_ > (std::numeric_limits<size_t>::max() >> 1u)) {
-                    if (arena_) arena_->mark_oom();
-                    return false;
-                }
-                if (!rehash(cap_ == 0 ? 16u : (cap_ << 1u))) return false;
-            }
-            dst = probe(slots_, cap_, key);
-            dst->key = key;
-            dst->occupied = 1u;
-            ++size_;
-        }
-        if constexpr (!std::is_same_v<V, detail::empty_val>) dst->val = val;
-        return true;
-    }
-
-    template <typename Fn>
-    void for_each(Fn&& fn) const
-        requires(!std::is_same_v<V, detail::empty_val>)
-    {
-        for (size_t i = 0; i < cap_; ++i) {
-            if (slots_[i].occupied) fn(slots_[i].key, slots_[i].val);
-        }
-    }
-
-private:
-    template <typename SlotT>
-    [[nodiscard]] static SlotT* probe(SlotT* base, size_t cap, const K& key) noexcept {
-        const size_t mask = cap - 1u;
-        size_t idx = static_cast<size_t>(Hash{}(key)) & mask;
-        while (base[idx].occupied && !(base[idx].key == key)) idx = (idx + 1u) & mask;
-        return &base[idx];
-    }
-
-    [[nodiscard]] slot_type* find_slot(const K& key) noexcept {
-        if (size_ == 0 || cap_ == 0) return nullptr;
-        slot_type* s = probe(slots_, cap_, key);
-        return s->occupied ? s : nullptr;
-    }
-
-    [[nodiscard]] const slot_type* find_slot(const K& key) const noexcept {
-        if (size_ == 0 || cap_ == 0) return nullptr;
-        const slot_type* s = probe(static_cast<const slot_type*>(slots_), cap_, key);
-        return s->occupied ? s : nullptr;
-    }
-
-    [[nodiscard]] bool rehash(size_t new_cap) noexcept {
-        if (!arena_) return false;
-        auto sp = arena_->alloc_array<slot_type>(new_cap);
-        if (sp.empty()) return false;
-        std::memset(sp.data(), 0, sp.size_bytes());
-        for (size_t i = 0; i < cap_; ++i) {
-            if (slots_[i].occupied) *probe(sp.data(), new_cap, slots_[i].key) = slots_[i];
-        }
-        slots_ = sp.data();
-        cap_ = new_cap;
-        return true;
-    }
-
-    compile_arena* arena_ = nullptr;
-    slot_type* slots_ = nullptr;
-    size_t size_ = 0;
-    size_t cap_ = 0;
-};
-
-template <typename K, typename Hash = detail::arena_key_hash<K>>
-class arena_hash_set {
-public:
-    arena_hash_set() noexcept = default;
-    explicit arena_hash_set(compile_arena& arena) noexcept : map_(arena) {}
-
-    [[nodiscard]] bool insert(const K& key) noexcept { return map_.insert(key, {}); }
-    [[nodiscard]] bool contains(const K& key) const noexcept { return map_.contains(key); }
-    [[nodiscard]] size_t size() const noexcept { return map_.size(); }
-    [[nodiscard]] bool empty() const noexcept { return map_.empty(); }
-
-private:
-    arena_hash_map<K, detail::empty_val, Hash> map_;
 };
 
 } // namespace v16::substrate

@@ -88,6 +88,11 @@ struct slot_binding {
                                          const prim_graph* resume_g = nullptr,
                                          bool is_free_threaded = false) noexcept;
 
+// Resolves canonical ownership root and returns true through out_owned when val_id carries an
+// owned (+1) object reference in opt_g according to substrate's single ownership authority.
+[[nodiscard]] uint32_t resolve_owned_root(const prim_graph& opt_g, uint32_t val_id,
+                                          bool& out_owned) noexcept;
+
 enum class resume_status : uint8_t {
     returned = 0,
     raised   = 1,

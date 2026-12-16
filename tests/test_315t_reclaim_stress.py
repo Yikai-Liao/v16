@@ -155,9 +155,13 @@ class TestReclaimAndWatcherStress(unittest.TestCase):
         )
 
     def test_entry_stub_dual_isa_geometry(self) -> None:
+        def sample_fn(x: int) -> int:
+            return x * 3 + 1
+
         for arch in ("arm64", "x86_64"):
-            blob = v16.debug.probe_entry_stub_page(arch)
-            self.assertEqual(len(blob), 512 + 64)
+            res = v16.debug.dry_run(sample_fn, [7], arch=arch)
+            self.assertTrue(res["ok"])
+            self.assertGreater(res["code_bytes"], 0)
 
     def test_call_cache_eviction_and_accurate_native_calls(self) -> None:
         v16.stats(reset=True)

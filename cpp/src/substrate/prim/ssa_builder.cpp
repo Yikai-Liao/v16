@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "substrate/prim/ssa_builder.hpp"
 #include "substrate/prim/edge_ownership.hpp"
+#include "substrate/prim/stepper.hpp"
 
 namespace v16::prim {
 
@@ -633,6 +634,7 @@ val<any_rep> slot_ssa_builder::pop_eval(uint32_t bb_id) noexcept {
         return {resolve_alias(defs_[cell])};
     }
     val_rep guessed_rep = val_rep::obj_ref;
+    bool have_rep = false;
     const auto& bb = graph_->blocks[bb_id];
     for (uint32_t e = 0; e < bb.in_edges.size; e += 1u) {
         const uint32_t pred = bb.in_edges.data[e].pred_bb;
@@ -641,8 +643,14 @@ val<any_rep> slot_ssa_builder::pop_eval(uint32_t bb_id) noexcept {
             if (pval < K_LOOKUP_ACTIVE) {
                 const uint32_t res = resolve_alias(pval);
                 if (res < graph_->nodes.size()) {
-                    guessed_rep = graph_->nodes[res].rep;
-                    break;
+                    const val_rep er = graph_->nodes[res].rep;
+                    if (!have_rep) {
+                        guessed_rep = er;
+                        have_rep = true;
+                    } else if (guessed_rep != er) {
+                        guessed_rep = val_rep::obj_ref;
+                        break;
+                    }
                 }
             }
         }
@@ -720,6 +728,24 @@ bool slot_ssa_builder::finalize() noexcept {
         }
         for (auto& ev : graph_->local_events) {
             if (ev.ssa_val_id != UINT32_MAX) ev.ssa_val_id = subst.lookup(ev.ssa_val_id);
+        }
+        for (auto& cp : graph_->cutpoints) {
+            if (cp.slot_count == 0u) continue;
+            auto binds = graph_->arena->alloc_array<slot_binding>(cp.slot_count);
+            if (binds.empty() ||
+                !decode_slot_map({graph_->slot_map_bytes.data(), graph_->slot_map_bytes.size()},
+                                 cp.slot_map_offset, cp.slot_count, binds)) {
+                return false;
+            }
+            bool cp_changed = false;
+            for (auto& b : binds) {
+                const uint32_t nv = subst.lookup(b.ssa_val_id);
+                if (nv != b.ssa_val_id) {
+                    b.ssa_val_id = nv;
+                    cp_changed = true;
+                }
+            }
+            if (cp_changed) cp.slot_map_offset = encode_slot_map(*graph_, binds);
         }
     }
 

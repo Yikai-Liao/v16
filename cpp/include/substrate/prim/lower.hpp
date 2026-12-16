@@ -77,12 +77,13 @@ struct lower_env {
 };
 
 struct lower_config {
-    entry_abi       abi             = entry_abi::c_scalar;
-    bool            allow_pmost_abi = true;
-    bool            run_verifier    = true;
-    const prim_graph* resume_g      = nullptr;
-    std::string_view qualname       = "v16_prim_unit";
-    std::string_view filename       = "<prim>";
+    entry_abi         abi             = entry_abi::c_scalar;
+    bool              allow_pmost_abi = true;
+    bool              run_verifier    = true;
+    bool              install_exec    = true;
+    const prim_graph* resume_g        = nullptr;
+    std::string_view  qualname        = "v16_prim_unit";
+    std::string_view  filename        = "<prim>";
 };
 
 struct lower_result {

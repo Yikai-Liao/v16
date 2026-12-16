@@ -211,4 +211,50 @@ transfer_plan_res plan_edge_transfers(std::span<const edge_src_desc> sources,
     return (res.action_count > out_actions.size()) ? transfer_plan_res{out_of_space} : res;
 }
 
+void propagate_virt_origins(const prim_graph& g, const cfg_dom_tree& dom,
+                            std::span<uint16_t> virt_of) noexcept {
+    const size_t ncount = g.nodes.size();
+    for (bool chg = true; chg;) {
+        chg = false;
+        for (uint32_t b : dom.rpo) {
+            const auto& bb    = g.blocks[b];
+            const auto  preds = dom.preds_of(b);
+            for (uint32_t p = 0; b > 0u && !preds.empty() && p < bb.params.size; ++p) {
+                const uint32_t pid = bb.params.data[p];
+                if (pid >= ncount) continue;
+                uint16_t common = UINT16_MAX;
+                bool     first  = true, bad = false;
+                for (const cfg_edge& e : preds) {
+                    const auto& ea = g.blocks[e.pred_bb].edge_args[e.branch_arm];
+                    if (p >= ea.size || ea.data[p] >= ncount) { bad = true; break; }
+                    const uint32_t aid = ea.data[p];
+                    if (aid == pid) continue;
+                    if (virt_of[aid] == UINT16_MAX || (!first && virt_of[aid] != common)) {
+                        bad = true;
+                        break;
+                    }
+                    common = virt_of[aid], first = false;
+                }
+                const uint16_t nv = (!bad && !first) ? common : UINT16_MAX;
+                if (virt_of[pid] != nv) virt_of[pid] = nv, chg = true;
+            }
+            for (uint32_t id : bb.insts.span()) {
+                const auto& n  = g.nodes[id];
+                const auto  op = static_cast<prim_op>(n.op);
+                uint16_t    nv = virt_of[id];
+                if (op == prim_op::borrow_pin && n.lhs < ncount && virt_of[n.lhs] != UINT16_MAX &&
+                    (n.rhs == UINT32_MAX || (n.rhs < ncount && virt_of[n.rhs] == virt_of[n.lhs])))
+                    nv = virt_of[n.lhs];
+                else if (op == prim_op::retain_ref && n.lhs < ncount &&
+                         virt_of[n.lhs] != UINT16_MAX)
+                    nv = virt_of[n.lhs];
+                else if (op == prim_op::select && n.lhs < ncount && n.rhs < ncount &&
+                         virt_of[n.lhs] != UINT16_MAX && virt_of[n.lhs] == virt_of[n.rhs])
+                    nv = virt_of[n.lhs];
+                if (virt_of[id] != nv) virt_of[id] = nv, chg = true;
+            }
+        }
+    }
+}
+
 } // namespace v16::prim

@@ -701,6 +701,11 @@ verify_report verify_graph(const prim_graph& opt_g, const prim_graph* resume_g,
                     owner_root(opt_g, n.lhs) != owner_root(opt_g, n.rhs))
                     return {verify_err::missing_owner_or_anchor, b, id};
 
+                if (op == prim_op::commit_virt &&
+                    (n.lhs >= ncount ||
+                     static_cast<prim_op>(opt_g.nodes[n.lhs].op) != prim_op::alloc_virt ||
+                     n.aux_id == UINT16_MAX))
+                    return {verify_err::oom_or_corrupt_id, b, id};
                 if (op == prim_op::unbox || op == prim_op::load_field ||
                     op == prim_op::store_field || op == prim_op::load_indexed ||
                     op == prim_op::store_indexed || op == prim_op::span_acquire ||
@@ -900,6 +905,19 @@ verify_report verify_graph(const prim_graph& opt_g, const prim_graph* resume_g,
         }
     }
     return {};
+}
+
+uint32_t resolve_owned_root(const prim_graph& opt_g, uint32_t val_id, bool& out_owned) noexcept {
+    out_owned = false;
+    if (opt_g.arena == nullptr || val_id >= opt_g.nodes.size() ||
+        opt_g.nodes[val_id].rep != val_rep::obj_ref) {
+        return val_id;
+    }
+    obj_facts facts(*opt_g.arena);
+    if (!compute_obj_facts(opt_g, facts)) return val_id;
+    const uint32_t rt = owner_root(opt_g, val_id);
+    out_owned = (rt < facts.bkind.size() && facts.bkind[rt] == borrow_kind::none);
+    return rt;
 }
 
 } // namespace v16::prim

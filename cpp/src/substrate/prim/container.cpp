@@ -60,47 +60,7 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
         }
     }
 
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (uint32_t b : dom.rpo) {
-            const auto& bb    = opt_g.blocks[b];
-            const auto  preds = dom.preds_of(b);
-            for (uint32_t p = 0; b > 0u && !preds.empty() && p < bb.params.size; ++p) {
-                const uint32_t pid = bb.params.data[p];
-                if (pid >= ncount) continue;
-                uint16_t common = UINT16_MAX;
-                bool     first  = true, bad = false;
-                for (const cfg_edge& e : preds) {
-                    const auto& ea = opt_g.blocks[e.pred_bb].edge_args[e.branch_arm];
-                    if (p >= ea.size || ea.data[p] >= ncount) { bad = true; break; }
-                    const uint32_t aid = ea.data[p];
-                    if (aid == pid) continue;
-                    if (virt_of[aid] == UINT16_MAX || (!first && virt_of[aid] != common)) {
-                        bad = true;
-                        break;
-                    }
-                    common = virt_of[aid], first = false;
-                }
-                const uint16_t nv = (!bad && !first) ? common : UINT16_MAX;
-                if (virt_of[pid] != nv) virt_of[pid] = nv, changed = true;
-            }
-            for (uint32_t id : bb.insts.span()) {
-                const auto& n  = opt_g.nodes[id];
-                const auto  op = static_cast<prim_op>(n.op);
-                uint16_t    nv = virt_of[id];
-                if (op == prim_op::borrow_pin && n.lhs < ncount && virt_of[n.lhs] != UINT16_MAX &&
-                    (n.rhs == UINT32_MAX || (n.rhs < ncount && virt_of[n.rhs] == virt_of[n.lhs])))
-                    nv = virt_of[n.lhs];
-                else if (op == prim_op::retain_ref && n.lhs < ncount &&
-                         virt_of[n.lhs] != UINT16_MAX)
-                    nv = virt_of[n.lhs];
-                else if (op == prim_op::select && n.lhs < ncount && n.rhs < ncount &&
-                         virt_of[n.lhs] != UINT16_MAX && virt_of[n.lhs] == virt_of[n.rhs])
-                    nv = virt_of[n.lhs];
-                if (virt_of[id] != nv) virt_of[id] = nv, changed = true;
-            }
-        }
-    }
+    propagate_virt_origins(opt_g, dom, {virt_of.data(), virt_of.size()});
 
     substrate::arena_vec<uint32_t> repl(*arena);
     substrate::arena_vec<uint8_t>  dead(*arena);
@@ -403,7 +363,7 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
     }
 
     for (uint16_t v = 0; v < vcount; ++v)
-        if (has_alloc[v] != 0u && escaped[v] == 0u && metrics != nullptr)
+        if (has_alloc[v] != 0u && raw_escaped[v] == 0u && metrics != nullptr)
             metrics->virt_allocs_elided = static_cast<uint16_t>(metrics->virt_allocs_elided + 1u);
 
     size_t surviving = 0;

@@ -11,9 +11,7 @@
 #include <unistd.h>
 #include <unwind.h>
 #endif
-#include "substrate/external_span_view.hpp"
 #include "substrate/mach_ir.hpp"
-#include "substrate/simd_witness.hpp"
 #include "substrate/tile_kernels.hpp"
 
 #include <dct8/lexical_arena.hpp>
@@ -165,14 +163,22 @@ void* operator new[](size_t sz, std::align_val_t al, const std::nothrow_t&) noex
     void* p = nullptr;
     return (posix_memalign(&p, eff_align, sz ? sz : eff_align) == 0) ? p : nullptr;
 }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p, size_t) noexcept { std::free(p); }
-void operator delete[](void* p, size_t) noexcept { std::free(p); }
-void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
-void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
-void operator delete(void* p, size_t, std::align_val_t) noexcept { std::free(p); }
-void operator delete[](void* p, size_t, std::align_val_t) noexcept { std::free(p); }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+// Global test allocator pairs posix_memalign in operator new with std::free in operator delete.
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#endif
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete[](void* p) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete(void* p, size_t) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete[](void* p, size_t) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete(void* p, size_t, std::align_val_t) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete[](void* p, size_t, std::align_val_t) noexcept { std::free(p); }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 #endif
 
 #define V16_CHECK(expr)                                                                     \
@@ -186,6 +192,55 @@ void operator delete[](void* p, size_t, std::align_val_t) noexcept { std::free(p
 using namespace v16::substrate;
 
 namespace {
+
+using CodeEntrySpec = code_entry_spec;
+using ExecutablePoolStats = code_pool_stats;
+inline constexpr size_t K_CODE_SUBPAGE_BYTES = CODE_SUBPAGE_BYTES;
+
+class ExecutableCode {
+public:
+    static constexpr uint8_t kMaxEntries = MAX_UNIT_ENTRIES;
+    ExecutableCode() noexcept = default;
+    explicit ExecutableCode(compiled_unit* u) noexcept : unit_(u) {}
+    ExecutableCode(const ExecutableCode&) = delete;
+    ExecutableCode& operator=(const ExecutableCode&) = delete;
+    ExecutableCode(ExecutableCode&& o) noexcept : unit_(std::exchange(o.unit_, nullptr)) {}
+    ExecutableCode& operator=(ExecutableCode&& o) noexcept {
+        if (this != &o) {
+            reset();
+            unit_ = std::exchange(o.unit_, nullptr);
+        }
+        return *this;
+    }
+    ~ExecutableCode() noexcept { reset(); }
+
+    void reset() noexcept {
+        if (unit_ != nullptr) {
+            unit_->detached.store(1u, std::memory_order_release);
+            release_unit_pin(std::exchange(unit_, nullptr));
+        }
+    }
+    [[nodiscard]] bool valid() const noexcept { return unit_ != nullptr; }
+    [[nodiscard]] uint8_t entry_count() const noexcept { return unit_ ? unit_->entry_count : 0u; }
+    [[nodiscard]] uint32_t code_bytes() const noexcept { return unit_ ? unit_->code_bytes : 0u; }
+
+    template <typename Fn>
+    [[nodiscard]] Fn entry_as(uint8_t idx = 0) const noexcept {
+        if (!unit_ || idx >= unit_->entry_count) return nullptr;
+        return reinterpret_cast<Fn>(unit_->entry_ptrs[idx]);
+    }
+
+private:
+    compiled_unit* unit_{nullptr};
+};
+
+[[nodiscard]] ExecutableCode materialize(std::span<const CodeEntrySpec> entries) noexcept {
+    return ExecutableCode{acquire_compiled_unit(entries)};
+}
+
+[[nodiscard]] ExecutablePoolStats executable_pool_stats() noexcept {
+    return get_code_pool_stats();
+}
 
 ExecutableCode mat1(const CompiledArtifact& art, std::string_view sym) {
     const CodeEntrySpec spec{&art, sym};
@@ -602,35 +657,6 @@ void test_compile_arena_contracts() {
 
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope, 8192);
-        arena_hash_map<std::string_view, int> sm(arena);
-        V16_CHECK(sm.insert("alpha", 1));
-        V16_CHECK(sm.insert("beta", 2));
-        V16_CHECK(sm.insert("alpha", 42));
-        V16_CHECK(sm.size() == 2);
-        V16_CHECK(sm.find("alpha") && *sm.find("alpha") == 42);
-        V16_CHECK(sm.find("beta") && *sm.find("beta") == 2);
-        V16_CHECK(sm.find("gamma") == nullptr);
-
-        arena_hash_map<uint64_t, uint64_t> im(arena);
-        for (uint64_t k = 0; k < 40; ++k) V16_CHECK(im.insert(k * 13u + 7u, k * k));
-        V16_CHECK(im.size() == 40);
-        uint64_t sum_v = 0;
-        im.for_each([&](const uint64_t& k, const uint64_t& val) {
-            V16_CHECK(im.find(k) && *im.find(k) == val);
-            sum_v += val;
-        });
-        V16_CHECK(sum_v == 20540u);
-
-        arena_hash_set<void*> ps(arena);
-        int a = 0;
-        int b = 0;
-        V16_CHECK(ps.insert(&a) && ps.insert(&b) && ps.insert(&a));
-        V16_CHECK(ps.size() == 2 && ps.contains(&a) && ps.contains(&b));
-    }
-
-    {
-        dct8::lexical_scope scope;
         compile_arena tiny(scope, 0);
         MachProgram mp(tiny);
         V16_CHECK(mp.new_vreg(false) == kInvalidVReg);
@@ -659,7 +685,7 @@ void test_compile_arena_contracts() {
         V16_CHECK(e3.valid() && e3.entry_as<int64_t (*)(int64_t)>()(10) == ref);
     }
 
-    std::printf("  [OK] compile_arena / arena_vec / arena_hash_map / ExecutableCode passed!\n");
+    std::printf("  [OK] compile_arena / arena_vec / ExecutableCode passed!\n");
 }
 
 extern "C" V16_PRESERVE_MOST uint64_t pmost_vector_clobber_leaf(uint64_t x, uint64_t y) noexcept {
@@ -1221,76 +1247,22 @@ void test_bundle_contracts() {
 
 void test_tile_kernels() {
     const auto& tk = tile_kernels();
-    V16_CHECK(tk.gather_typed_f64 != nullptr);
     V16_CHECK(tk.scale_bias_f64 != nullptr);
-    V16_CHECK(tk.sum_f64 != nullptr);
-    V16_CHECK(tk.dot_f64 != nullptr);
     std::printf("  [OK] Highway TileKernelTable active SIMD target: %s\n", tk.target_name);
 
     const std::vector<size_t> lens = {0, 1, 3, 7, 16, 33, 1024, 1025, 2500};
     for (size_t n : lens) {
         std::vector<double> a(n);
-        std::vector<double> b(n);
         std::vector<double> sb(n);
-        double ref_sum = 0.0;
-        double ref_dot = 0.0;
         for (size_t i = 0; i < n; ++i) {
             a[i] = static_cast<double>(static_cast<int64_t>(i % 97u) - 48) * 0.25;
-            b[i] = static_cast<double>(static_cast<int64_t>((i * 7u) % 83u) - 41) * 0.5;
-            ref_sum += a[i];
-            ref_dot += a[i] * b[i];
         }
         tk.scale_bias_f64(sb.data(), a.data(), 1.5, -0.75, n);
         for (size_t i = 0; i < n; ++i) {
             V16_CHECK(std::abs(sb[i] - (a[i] * 1.5 - 0.75)) < 1e-12);
         }
-        V16_CHECK(std::abs(tk.sum_f64(a.data(), n) - ref_sum) <=
-                  1e-9 * static_cast<double>(n + 1u));
-        V16_CHECK(std::abs(tk.dot_f64(a.data(), b.data(), n) - ref_dot) <=
-                  1e-8 * static_cast<double>(n + 1u));
     }
-
-    // Language-neutral gather_typed_f64 across GIL-like (8, 16) and 3.15t-like (24, 32) layouts!
-    {
-        struct FakeGilFloat {
-            uint64_t rc;
-            uintptr_t tp;
-            double val;
-        };
-        struct FakeFtFloat {
-            uint64_t pad[3];
-            uintptr_t tp;
-            double val;
-        };
-        constexpr uintptr_t kTypeTag = 0xDEADBEEF1234ULL;
-        constexpr size_t kCount = 17;
-        FakeGilFloat g_objs[kCount];
-        FakeFtFloat ft_objs[kCount];
-        void* g_ptrs[kCount];
-        void* ft_ptrs[kCount];
-        double dst[kCount]{};
-        for (size_t i = 0; i < kCount; ++i) {
-            g_objs[i] = {1, kTypeTag, static_cast<double>(i) * 1.25 - 3.0};
-            ft_objs[i] = {{0, 0, 0}, kTypeTag, static_cast<double>(i) * -2.5 + 7.0};
-            g_ptrs[i] = &g_objs[i];
-            ft_ptrs[i] = &ft_objs[i];
-        }
-        V16_CHECK(tk.gather_typed_f64(g_ptrs,
-                                      offsetof(FakeGilFloat, tp),
-                                      kTypeTag,
-                                      offsetof(FakeGilFloat, val),
-                                      dst,
-                                      kCount));
-        for (size_t i = 0; i < kCount; ++i) V16_CHECK(dst[i] == g_objs[i].val);
-        V16_CHECK(tk.gather_typed_f64(
-            ft_ptrs, offsetof(FakeFtFloat, tp), kTypeTag, offsetof(FakeFtFloat, val), dst, kCount));
-        for (size_t i = 0; i < kCount; ++i) V16_CHECK(dst[i] == ft_objs[i].val);
-        ft_objs[11].tp = kTypeTag + 1;
-        V16_CHECK(!tk.gather_typed_f64(
-            ft_ptrs, offsetof(FakeFtFloat, tp), kTypeTag, offsetof(FakeFtFloat, val), dst, kCount));
-    }
-    std::printf(
-        "  [OK] TileKernelTable (sum_f64, dot_f64, scale_bias_f64, gather_typed_f64) passed!\n");
+    std::printf("  [OK] TileKernelTable (scale_bias_f64) passed!\n");
 }
 
 void test_multithread_wx() {
@@ -1375,7 +1347,7 @@ void test_mach_ops_def_and_vreg_bank_contracts() {
     dct8::lexical_scope scope;
     compile_arena arena(scope);
 
-    // 1. VRegBank allocation + MachProgram move rebinds `vreg_is_float` compatibility shim cleanly.
+    // 1. VRegBank allocation + MachProgram move semantics.
     {
         MachProgram p1(arena);
         const uint16_t g = p1.new_vreg(VRegBank::Gpr64);
@@ -1386,16 +1358,11 @@ void test_mach_ops_def_and_vreg_bank_contracts() {
         V16_CHECK(p1.vreg_bank(b0) == VRegBank::Gpr64 && p1.vreg_bank(b1) == VRegBank::Fpr64);
 
         MachProgram p2(std::move(p1));
-        V16_CHECK(p2.vreg_banks.size() == 4u);
-        V16_CHECK(p2.vreg_is_float.resize(2u));
-        p2.num_vregs = 2u;
-        V16_CHECK(p2.vreg_banks.size() == 2u && p2.vreg_bank(1u) == VRegBank::Fpr64);
+        V16_CHECK(p2.vreg_banks.size() == 4u && p2.vreg_bank(1u) == VRegBank::Fpr64);
 
         MachProgram p3(arena);
         p3 = std::move(p2);
-        V16_CHECK(p3.vreg_is_float.resize(1u));
-        p3.num_vregs = 1u;
-        V16_CHECK(p3.vreg_banks.size() == 1u && p3.vreg_bank(0u) == VRegBank::Gpr64);
+        V16_CHECK(p3.vreg_banks.size() == 4u && p3.vreg_bank(0u) == VRegBank::Gpr64);
     }
 
     // 2. Deterministic verifier rejections for bank misuse, OOB MachOp, and SimdMode mismatch.
@@ -3343,7 +3310,7 @@ void on_test_unit_reclaim(void* raw) noexcept {
 }
 
 void test_code_pool_sym_arena_and_unwind() {
-    // 1. Canonical STL snake_case compile_arena, arena_vec, arena_hash_map, arena_hash_set
+    // 1. Canonical STL snake_case compile_arena and arena_vec
     {
         dct8::lexical_scope scope;
         compile_arena arena(scope);
@@ -3353,16 +3320,6 @@ void test_code_pool_sym_arena_and_unwind() {
         const uint32_t extra[2] = {777u, 888u};
         V16_CHECK(vec.insert_at(2u, std::span<const uint32_t>(extra, 2u)));
         V16_CHECK(vec.size() == 66u && vec[2] == 777u && vec[3] == 888u && vec[4] == 6u);
-
-        arena_hash_map<uint64_t, uint32_t> map(arena);
-        for (uint32_t i = 0; i < 48u; ++i) V16_CHECK(map.insert(uint64_t{1000u + i}, i * 5u));
-        V16_CHECK(map.size() == 48u && map.contains(1024u) && !map.contains(9999u));
-        const uint32_t* found = map.find(1024u);
-        V16_CHECK(found != nullptr && *found == 120u);
-
-        arena_hash_set<std::string_view> set(arena);
-        V16_CHECK(set.insert("prim::guard_type") && set.insert("prim::add_i64"));
-        V16_CHECK(set.contains("prim::guard_type") && !set.contains("prim::missing"));
         V16_CHECK(!arena.oom());
     }
 
@@ -3706,73 +3663,22 @@ int main() {
     test_pmost_call_abi();
     test_classify_stream_views();
 
-    // Verify direct DCT8 lexical_arena scratch integration + Highway f64 dot
+    // Verify direct DCT8 lexical_arena scratch integration + Highway scale_bias_f64
     {
         const auto& tk = tile_kernels();
         std::vector<double> a(kL1TileElems);
-        std::vector<double> b(kL1TileElems);
         std::vector<double> c(kL1TileElems);
-        for (size_t i = 0; i < kL1TileElems; ++i) {
-            a[i] = static_cast<double>(i) * 0.5;
-            b[i] = 2.0;
-        }
+        for (size_t i = 0; i < kL1TileElems; ++i) a[i] = static_cast<double>(i) * 0.5;
         tk.scale_bias_f64(c.data(), a.data(), 3.0, 1.0, kL1TileElems);
-        const double s = tk.dot_f64(c.data(), b.data(), kL1TileElems);
-        double ref = 0.0;
         for (size_t i = 0; i < kL1TileElems; ++i) {
-            ref += (static_cast<double>(i) * 0.5 * 3.0 + 1.0) * 2.0;
+            V16_CHECK(std::abs(c[i] - (static_cast<double>(i) * 0.5 * 3.0 + 1.0)) < 1e-11);
         }
-        V16_CHECK(std::abs(s - ref) < 1e-7);
         V16_CHECK(dct8::lexical_arena::cage_base() != 0 ||
                   !dct8::lexical_arena::in_cage(a.data()));
     }
 
-    // Verify HostSimdWitness capability token & reduction kernel table
+    // Disconnected-cold param liveness
     {
-        const auto& hw = host_simd_witness();
-        V16_CHECK(hw.arch == host_arch());
-        V16_CHECK(hw.lanes_f64 >= 1 && hw.unroll_factor >= 1);
-        V16_CHECK(hw.step_f64() ==
-                  static_cast<size_t>(hw.lanes_f64) * static_cast<size_t>(hw.unroll_factor));
-        V16_CHECK(hw.primary_reduction_kernels != nullptr &&
-                  hw.large_reduction_kernels != nullptr);
-        V16_CHECK(hw.select_reduction_kernels().target_name != nullptr);
-        std::printf("  [OK] HostSimdWitness (%s, lanes=%u, unroll=%u, step=%zu) passed!\n",
-                    simd_tier_name(hw.tier).data(),
-                    hw.lanes_f64,
-                    hw.unroll_factor,
-                    hw.step_f64());
-    }
-
-    // Pure-substrate ExternalSpanView 64B / 8B-aligned slot POD contract (zero <Python.h>)
-    {
-        static_assert(
-            sizeof(ExternalSpanView) == 64 && alignof(ExternalSpanView) == 8,
-            "ExternalSpanView must keep 8B alignment for 8B-aligned MachProgram FrameSlots");
-        alignas(16) uint8_t raw_buf[80]{};
-        auto* odd8_slot = reinterpret_cast<ExternalSpanView*>(raw_buf + 8);
-        V16_CHECK((reinterpret_cast<uintptr_t>(odd8_slot) & 15u) == 8u);
-        auto populate_view = [](ExternalSpanView* out, const uint8_t* valid_ptr) noexcept {
-            ExternalSpanView tmp{};
-            tmp.dtype = SpanDType::F64;
-            tmp.len = 4;
-            tmp.byte_stride = 8;
-            tmp.validity_bits = valid_ptr;
-            tmp.flags = SPAN_FLAG_WRITABLE | SPAN_FLAG_ARROW | SPAN_FLAG_CONTIGUOUS;
-            *out = tmp;
-        };
-        uint8_t fake_valid = 0xFFu;
-        populate_view(odd8_slot, &fake_valid);
-        ExternalSpanView v = *odd8_slot;
-        ExternalSpanView empty_v{};
-        V16_CHECK(!empty_v.ok() && !empty_v.has_nulls() && !empty_v.is_writable());
-        V16_CHECK(v.ok() && v.is_writable() && v.has_nulls());
-        V16_CHECK(span_dtype_elem_bytes(SpanDType::F64) == 8);
-        V16_CHECK(span_dtype_elem_bytes(SpanDType::U8) == 1);
-        V16_CHECK(span_dtype_elem_bytes(SpanDType::Utf8Arrow32) == 4);
-        V16_CHECK(span_dtype_elem_bytes(SpanDType::Utf8Arrow64) == 8);
-        V16_CHECK(span_dtype_elem_bytes(SpanDType::BoolBitArrow) == 0);
-
         for (TargetArch arch : {TargetArch::ARM64, TargetArch::X86_64}) {
             dct8::lexical_scope scope;
             compile_arena arena(scope);
@@ -3796,8 +3702,7 @@ int main() {
             V16_CHECK(ra_cold.spilled || ra_cold.phys_reg != 0xFF);
             V16_CHECK(ra_cold.live_start == 0u && ra_cold.live_end > 0u);
         }
-        std::printf(
-            "  [OK] ExternalSpanView 8B-slot + disconnected-cold param liveness passed!\n");
+        std::printf("  [OK] Disconnected-cold param liveness passed!\n");
     }
 
     {

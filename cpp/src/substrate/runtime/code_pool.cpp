@@ -179,9 +179,6 @@ struct unit_slot {
     uint32_t      alloc_bytes{0};
     bool          uses_slab_trampoline{false};
     uint32_t      extra_sym_ids[MAX_UNIT_ENTRIES - 1u]{};
-    void*         dedicated_rx{nullptr};
-    size_t        dedicated_cap{0};
-    int           dedicated_memfd{-1};
 };
 static_assert(std::is_standard_layout_v<compiled_unit>, "compiled_unit must be standard-layout");
 static_assert(std::is_standard_layout_v<unit_slot>, "unit_slot must be standard-layout");
@@ -930,13 +927,6 @@ void release_unit_pin(compiled_unit* u) noexcept {
     auto& p = get_pool();
     if (p.destroyed.load(std::memory_order_acquire)) return;
 
-    void* ded_rx = slot->dedicated_rx;
-    size_t ded_cap = slot->dedicated_cap;
-    int ded_fd = slot->dedicated_memfd;
-    slot->dedicated_rx = nullptr;
-    slot->dedicated_cap = 0;
-    slot->dedicated_memfd = -1;
-
     code_slab* retired_slab = nullptr;
     {
         std::lock_guard<std::mutex> lk(p.mu);
@@ -965,8 +955,6 @@ void release_unit_pin(compiled_unit* u) noexcept {
     }
 
     if (retired_slab) destroy_slab(retired_slab);
-    if (ded_rx && ded_cap) (void)::munmap(ded_rx, ded_cap);
-    if (ded_fd >= 0) (void)::close(ded_fd);
 }
 
 compiled_unit* acquire_compiled_unit(std::span<const code_entry_spec> entries) noexcept {
@@ -978,8 +966,8 @@ compiled_unit* acquire_compiled_unit(std::span<const code_entry_spec> entries) n
 #endif
     const pid_t cur_pid = ::getpid();
 
-    const size_t ded_prefix = layout.needs_slab_trampoline ? SLAB_TRAMPOLINE_BYTES : 0u;
-    const size_t max_stage_bytes = ded_prefix + layout.total_bytes;
+    if (layout.total_bytes > CODE_SUBPAGE_BYTES) return nullptr;
+    const size_t max_stage_bytes = layout.total_bytes;
     constexpr size_t STACK_STAGE_BYTES = 4096u;
     alignas(64) uint8_t stack_stage[STACK_STAGE_BYTES];
     uint8_t* stage_ptr = stack_stage;
@@ -1123,70 +1111,10 @@ compiled_unit* acquire_compiled_unit(std::span<const code_entry_spec> entries) n
             return nullptr;
         }
     } else {
-        // Dedicated oversized (> 64 KiB) W^X mapping fallback.
-        off_in_slab = ded_prefix;
-        if (ded_prefix > 0u) {
-            std::span<uint8_t, SLAB_TRAMPOLINE_BYTES> hdr_span(stage_ptr, SLAB_TRAMPOLINE_BYTES);
-            if (build_deopt_slab_trampoline(host_arch(), hdr_span) == 0u) {
-                std::lock_guard<std::mutex> lk(p.mu);
-                slot->next_free = p.unit_free_head;
-                p.unit_free_head = slot;
-                return nullptr;
-            }
-        }
-        if (!write_and_relocate_bundle(stage_ptr + ded_prefix, entries, layout, off_in_slab)) {
-            std::lock_guard<std::mutex> lk(p.mu);
-            slot->next_free = p.unit_free_head;
-            p.unit_free_head = slot;
-            return nullptr;
-        }
-        const size_t total_ded_bytes = ded_prefix + layout.total_bytes;
-        const size_t cap = align_up(total_ded_bytes, host_page_size());
-        void* mem = MAP_FAILED;
-        int memfd = -1;
-#if defined(__APPLE__) && defined(__aarch64__)
-        mem = ::mmap(nullptr, cap, PROT_READ | PROT_WRITE | PROT_EXEC,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
-        if (mem != MAP_FAILED) {
-            {
-                jit_write_guard guard;
-                std::memcpy(mem, stage_ptr, total_ded_bytes);
-            }
-            flush_icache(mem, total_ded_bytes);
-        }
-#elif defined(__linux__) && defined(SYS_memfd_create)
-        memfd = static_cast<int>(::syscall(SYS_memfd_create, "v16_oversized_unit", MFD_CLOEXEC));
-        if (memfd >= 0 && ::ftruncate(memfd, static_cast<off_t>(cap)) == 0 &&
-            pwrite_all(memfd, stage_ptr, total_ded_bytes, 0u)) {
-            mem = ::mmap(nullptr, cap, PROT_READ | PROT_EXEC, MAP_SHARED, memfd, 0);
-            if (mem != MAP_FAILED) flush_icache(mem, total_ded_bytes);
-        }
-        if (mem == MAP_FAILED && memfd >= 0) {
-            (void)::close(memfd);
-            memfd = -1;
-        }
-#else
-        mem = ::mmap(nullptr, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (mem != MAP_FAILED) {
-            std::memcpy(mem, stage_ptr, total_ded_bytes);
-            if (::mprotect(mem, cap, PROT_READ | PROT_EXEC) != 0) {
-                (void)::munmap(mem, cap);
-                mem = MAP_FAILED;
-            } else {
-                flush_icache(mem, total_ded_bytes);
-            }
-        }
-#endif
-        if (mem == MAP_FAILED) {
-            std::lock_guard<std::mutex> lk(p.mu);
-            slot->next_free = p.unit_free_head;
-            p.unit_free_head = slot;
-            return nullptr;
-        }
-        rx_dst = static_cast<uint8_t*>(mem) + ded_prefix;
-        slot->dedicated_rx    = mem;
-        slot->dedicated_cap   = cap;
-        slot->dedicated_memfd = memfd;
+        std::lock_guard<std::mutex> lk(p.mu);
+        slot->next_free = p.unit_free_head;
+        p.unit_free_head = slot;
+        return nullptr;
     }
 
     compiled_unit& u = slot->unit;

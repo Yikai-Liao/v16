@@ -364,50 +364,7 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
                     if (n.extra_u16 > vmax_f) vmax_f = n.extra_u16;
                 }
             }
-            for (bool chg = true; chg;) {
-                chg = false;
-                for (uint32_t b : src_dom.rpo) {
-                    const auto& bb    = src_g.blocks[b];
-                    const auto  preds = src_dom.preds_of(b);
-                    for (uint32_t p = 0; b > 0u && !preds.empty() && p < bb.params.size; ++p) {
-                        const uint32_t pid = bb.params.data[p];
-                        uint16_t common = UINT16_MAX;
-                        bool     first  = true, bad = false;
-                        for (const cfg_edge& e : preds) {
-                            const auto& ea = src_g.blocks[e.pred_bb].edge_args[e.branch_arm];
-                            if (p >= ea.size || ea.data[p] >= src_ncount) { bad = true; break; }
-                            const uint32_t aid = ea.data[p];
-                            if (aid == pid) continue;
-                            if (src_virt_of[aid] == UINT16_MAX ||
-                                (!first && src_virt_of[aid] != common)) {
-                                bad = true;
-                                break;
-                            }
-                            common = src_virt_of[aid], first = false;
-                        }
-                        const uint16_t nv = (!bad && !first) ? common : UINT16_MAX;
-                        if (src_virt_of[pid] != nv) src_virt_of[pid] = nv, chg = true;
-                    }
-                    for (uint32_t id : bb.insts.span()) {
-                        const auto& n  = src_g.nodes[id];
-                        const auto  op = static_cast<prim_op>(n.op);
-                        uint16_t    nv = src_virt_of[id];
-                        if (op == prim_op::borrow_pin && n.lhs < src_ncount &&
-                            src_virt_of[n.lhs] != UINT16_MAX &&
-                            (n.rhs == UINT32_MAX ||
-                             (n.rhs < src_ncount && src_virt_of[n.rhs] == src_virt_of[n.lhs])))
-                            nv = src_virt_of[n.lhs];
-                        else if (op == prim_op::retain_ref && n.lhs < src_ncount &&
-                                 src_virt_of[n.lhs] != UINT16_MAX)
-                            nv = src_virt_of[n.lhs];
-                        else if (op == prim_op::select && n.lhs < src_ncount &&
-                                 n.rhs < src_ncount && src_virt_of[n.lhs] != UINT16_MAX &&
-                                 src_virt_of[n.lhs] == src_virt_of[n.rhs])
-                            nv = src_virt_of[n.lhs];
-                        if (src_virt_of[id] != nv) src_virt_of[id] = nv, chg = true;
-                    }
-                }
-            }
+            propagate_virt_origins(src_g, src_dom, {src_virt_of.data(), src_virt_of.size()});
         }
 
         for (uint32_t b = 0; lcnt > 0u && b < src_bcount; ++b) {
@@ -1221,9 +1178,30 @@ bool simplify_graph(prim_graph& opt_g, compile_metrics* metrics) noexcept {
         final_insts += insts.size;
     }
 
-    if (metrics != nullptr)
+    if (metrics != nullptr) {
         metrics->prim_nodes_final =
             static_cast<uint16_t>(final_insts > UINT16_MAX ? UINT16_MAX : final_insts);
+        const auto nb = static_cast<uint32_t>(opt_g.blocks.size());
+        substrate::arena_vec<uint8_t> in_loop(*arena);
+        if (in_loop.resize(nb, 0u)) {
+            for (uint32_t b = 0; b < nb; ++b) {
+                (void)for_each_term_edge(opt_g, b, [&](uint32_t hdr, uint8_t) noexcept {
+                    if (hdr != PRIM_RETURN_BB && hdr <= b)
+                        for (uint32_t k = hdr; k <= b; ++k) in_loop[k] = 1u;
+                    return true;
+                });
+            }
+            uint32_t gcnt = 0u;
+            for (uint32_t b = 0; b < nb; ++b) {
+                if (in_loop[b] == 0u) continue;
+                for (uint32_t id : opt_g.blocks[b].insts.span()) {
+                    const auto op = static_cast<prim_op>(opt_g.nodes[id].op);
+                    if (op == prim_op::guard_pred || op == prim_op::guard_epoch) ++gcnt;
+                }
+            }
+            metrics->guards_in_loop = static_cast<uint16_t>(gcnt > UINT16_MAX ? UINT16_MAX : gcnt);
+        }
+    }
     return !opt_g.oom();
 }
 

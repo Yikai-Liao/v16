@@ -265,6 +265,9 @@ struct demand_block_desc {
 [[nodiscard]] bool propagate_edge_demand(std::span<const demand_block_desc> blocks,
     std::span<bitword_view> demand_in, bitword_view scratch_a, bitword_view scratch_b) noexcept;
 
+void propagate_virt_origins(const prim_graph& g, const cfg_dom_tree& dom,
+                            std::span<uint16_t> virt_of) noexcept;
+
 enum class edge_src_kind : uint8_t {
     null_sentinel = 0, unanchored_borrow = 1, anchored_borrow = 2, owned = 3,
 };

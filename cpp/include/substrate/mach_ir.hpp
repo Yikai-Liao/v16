@@ -256,33 +256,8 @@ class MachProgram : public MachProgramData {
     uint32_t array_qwords_ = 0;
 
 public:
-    // Compatibility shim solely for `cpp/src/v16/flat_ssa.cpp` checkpoint rollback until retired.
-    struct LegacyVRegFloatResizeShim {
-        arena_vec<VRegBank>* banks_ = nullptr;
-        [[nodiscard]] bool resize(size_t n) noexcept { return banks_->resize(n); }
-    } vreg_is_float;
-
     explicit MachProgram(compile_arena& arena) noexcept
-        : MachProgramData(arena), arena_(&arena), vreg_is_float{&vreg_banks} {}
-
-    MachProgram(const MachProgram&) = delete;
-    MachProgram& operator=(const MachProgram&) = delete;
-    MachProgram(MachProgram&& other) noexcept
-        : MachProgramData(std::move(other)),
-          arena_(other.arena_),
-          fixed_bytes_(other.fixed_bytes_),
-          array_qwords_(other.array_qwords_),
-          vreg_is_float{&vreg_banks} {}
-    MachProgram& operator=(MachProgram&& other) noexcept {
-        if (this != &other) {
-            MachProgramData::operator=(std::move(other));
-            arena_ = other.arena_;
-            fixed_bytes_ = other.fixed_bytes_;
-            array_qwords_ = other.array_qwords_;
-            vreg_is_float.banks_ = &vreg_banks;
-        }
-        return *this;
-    }
+        : MachProgramData(arena), arena_(&arena) {}
 
     [[nodiscard]] compile_arena& arena() const noexcept { return *arena_; }
     [[nodiscard]] bool oom() const noexcept { return arena_->oom(); }
@@ -469,42 +444,37 @@ public:
 
     void emit(MachInst mi) noexcept { [[maybe_unused]] const bool ok = insts.push_back(mi); }
 
-    uint16_t imm_i64(int64_t v, uint32_t line = 0, uint32_t sid = 0) noexcept {
-        const uint16_t r = new_vreg(false);
-        if (v >= -65536 && v <= 65535) {
-            emit(MachInst{.op = MachOp::MovImm64,
-                          .dst = r,
-                          .ssa_id = static_cast<uint16_t>(sid),
-                          .imm64 = static_cast<int32_t>(v),
-                          .py_line = line});
-        } else {
-            const uint16_t ci = add_const_u64(static_cast<uint64_t>(v), "imm64");
-            emit(MachInst{.op = MachOp::LoadConstPool,
-                          .dst = r,
-                          .const_idx = ci,
-                          .ssa_id = static_cast<uint16_t>(sid),
-                          .py_line = line});
-        }
+    uint16_t emit_def(bool flt, MachOp op, uint16_t lhs = kInvalidVReg,
+                      uint16_t rhs = kInvalidVReg, int32_t imm = 0, uint32_t line = 0,
+                      uint32_t sid = 0, uint8_t aux = 0) noexcept {
+        const uint16_t r = new_vreg(flt);
+        emit(MachInst{.op = op, .aux = aux, .dst = r, .lhs = lhs, .rhs = rhs,
+                      .ssa_id = static_cast<uint16_t>(sid), .imm32 = imm, .py_line = line});
         return r;
+    }
+
+    uint16_t imm_i64(int64_t v, uint32_t line = 0, uint32_t sid = 0) noexcept {
+        if (v >= -65536 && v <= 65535) {
+            const uint16_t r = new_vreg(false);
+            emit(MachInst{.op = MachOp::MovImm64, .dst = r, .ssa_id = static_cast<uint16_t>(sid),
+                          .imm64 = static_cast<int32_t>(v), .py_line = line});
+            return r;
+        }
+        return ld_cp(add_const_u64(static_cast<uint64_t>(v), "imm64"), line, sid);
     }
 
     uint16_t imm_f64(double v, uint32_t line = 0, uint32_t sid = 0) noexcept {
         const uint16_t r = new_vreg(true);
-        emit(MachInst{.op = MachOp::LoadConstF64,
-                      .dst = r,
+        emit(MachInst{.op = MachOp::LoadConstF64, .dst = r,
                       .const_idx = add_const_u64(std::bit_cast<uint64_t>(v), "f64"),
-                      .ssa_id = static_cast<uint16_t>(sid),
-                      .py_line = line});
+                      .ssa_id = static_cast<uint16_t>(sid), .py_line = line});
         return r;
     }
 
     uint16_t ld_cp(uint16_t ci, uint32_t line = 0, uint32_t sid = 0) noexcept {
         const uint16_t r = new_vreg(false);
-        emit(MachInst{.op = MachOp::LoadConstPool,
-                      .dst = r,
-                      .const_idx = ci,
-                      .ssa_id = static_cast<uint16_t>(sid),
-                      .py_line = line});
+        emit(MachInst{.op = MachOp::LoadConstPool, .dst = r, .const_idx = ci,
+                      .ssa_id = static_cast<uint16_t>(sid), .py_line = line});
         return r;
     }
 
@@ -516,11 +486,8 @@ public:
         } else if (s.offset == FrameSlot::kGrowableArray && elem_idx < array_qwords_) {
             off = FrameSlot::kGrowableArray - static_cast<int32_t>(elem_idx);
         }
-        return MachInst{.op = MachOp::StackSlotAddr,
-                        .dst = dst,
-                        .ssa_id = static_cast<uint16_t>(sid),
-                        .imm32 = off,
-                        .py_line = line};
+        return MachInst{.op = MachOp::StackSlotAddr, .dst = dst,
+                        .ssa_id = static_cast<uint16_t>(sid), .imm32 = off, .py_line = line};
     }
 
     uint16_t slot_addr(FrameSlot s, uint32_t elem_idx = 0, uint32_t line = 0,
@@ -542,146 +509,55 @@ public:
     }
 
     uint16_t ld_i64(uint16_t b, int32_t off, uint32_t line = 0, uint32_t sid = 0) noexcept {
-        const uint16_t r = new_vreg(false);
-        emit(MachInst{.op = MachOp::LoadI64,
-                      .dst = r,
-                      .lhs = b,
-                      .ssa_id = static_cast<uint16_t>(sid),
-                      .imm32 = off,
-                      .py_line = line});
-        return r;
+        return emit_def(false, MachOp::LoadI64, b, kInvalidVReg, off, line, sid);
     }
-
     uint16_t ld_u16(uint16_t b, int32_t off, uint32_t line = 0, uint32_t sid = 0) noexcept {
-        const uint16_t r = new_vreg(false);
-        emit(MachInst{.op = MachOp::LoadU16,
-                      .dst = r,
-                      .lhs = b,
-                      .ssa_id = static_cast<uint16_t>(sid),
-                      .imm32 = off,
-                      .py_line = line});
-        return r;
+        return emit_def(false, MachOp::LoadU16, b, kInvalidVReg, off, line, sid);
     }
-
     uint16_t ld_f64(uint16_t b, int32_t off, uint32_t line = 0, uint32_t sid = 0) noexcept {
-        const uint16_t r = new_vreg(true);
-        emit(MachInst{.op = MachOp::LoadF64,
-                      .dst = r,
-                      .lhs = b,
-                      .ssa_id = static_cast<uint16_t>(sid),
-                      .imm32 = off,
-                      .py_line = line});
-        return r;
+        return emit_def(true, MachOp::LoadF64, b, kInvalidVReg, off, line, sid);
     }
-
     void st_i64(uint16_t b, int32_t off, uint16_t v, uint32_t line = 0, uint32_t sid = 0) noexcept {
-        emit(MachInst{.op = MachOp::StoreI64,
-                      .lhs = b,
-                      .rhs = v,
-                      .ssa_id = static_cast<uint16_t>(sid),
-                      .imm32 = off,
-                      .py_line = line});
+        emit(MachInst{.op = MachOp::StoreI64, .lhs = b, .rhs = v,
+                      .ssa_id = static_cast<uint16_t>(sid), .imm32 = off, .py_line = line});
     }
-
     void st_f64(uint16_t b, int32_t off, uint16_t v, uint32_t line = 0, uint32_t sid = 0) noexcept {
-        emit(MachInst{.op = MachOp::StoreF64,
-                      .lhs = b,
-                      .rhs = v,
-                      .ssa_id = static_cast<uint16_t>(sid),
-                      .imm32 = off,
-                      .py_line = line});
+        emit(MachInst{.op = MachOp::StoreF64, .lhs = b, .rhs = v,
+                      .ssa_id = static_cast<uint16_t>(sid), .imm32 = off, .py_line = line});
     }
-
     uint16_t bin_i64(MachOp op, uint16_t a, uint16_t b, uint32_t line = 0,
                      uint32_t sid = 0) noexcept {
-        const uint16_t r = new_vreg(false);
-        emit(MachInst{.op = op,
-                      .dst = r,
-                      .lhs = a,
-                      .rhs = b,
-                      .ssa_id = static_cast<uint16_t>(sid),
-                      .py_line = line});
-        return r;
+        return emit_def(false, op, a, b, 0, line, sid);
     }
-
     uint16_t add_imm(uint16_t a, int32_t imm, uint32_t line = 0, uint32_t sid = 0) noexcept {
-        const uint16_t r = new_vreg(false);
-        emit(MachInst{.op = MachOp::AddImmI64,
-                      .dst = r,
-                      .lhs = a,
-                      .ssa_id = static_cast<uint16_t>(sid),
-                      .imm32 = imm,
-                      .py_line = line});
-        return r;
+        return emit_def(false, MachOp::AddImmI64, a, kInvalidVReg, imm, line, sid);
     }
-
     uint16_t and_imm(uint16_t a, int32_t mask, uint32_t line = 0, uint32_t sid = 0) noexcept {
-        const uint16_t r = new_vreg(false);
-        emit(MachInst{.op = MachOp::AndImmI64,
-                      .dst = r,
-                      .lhs = a,
-                      .ssa_id = static_cast<uint16_t>(sid),
-                      .imm32 = mask,
-                      .py_line = line});
-        return r;
+        return emit_def(false, MachOp::AndImmI64, a, kInvalidVReg, mask, line, sid);
     }
-
     uint16_t sh_imm(ShiftKind sk, uint16_t a, int32_t sh, uint32_t line = 0,
                     uint32_t sid = 0) noexcept {
-        const uint16_t r = new_vreg(false);
-        emit(MachInst{.op = MachOp::ShiftImmI64,
-                      .aux = static_cast<uint8_t>(sk),
-                      .dst = r,
-                      .lhs = a,
-                      .ssa_id = static_cast<uint16_t>(sid),
-                      .imm32 = sh,
-                      .py_line = line});
-        return r;
+        return emit_def(false, MachOp::ShiftImmI64, a, kInvalidVReg, sh, line, sid,
+                        static_cast<uint8_t>(sk));
     }
-
     uint16_t bin_f64(MachOp op, uint16_t a, uint16_t b, uint32_t line = 0,
                      uint32_t sid = 0) noexcept {
-        const uint16_t r = new_vreg(true);
-        emit(MachInst{.op = op,
-                      .dst = r,
-                      .lhs = a,
-                      .rhs = b,
-                      .ssa_id = static_cast<uint16_t>(sid),
-                      .py_line = line});
-        return r;
+        return emit_def(true, op, a, b, 0, line, sid);
     }
-
     void br_cmp(CondCode cc, uint16_t a, uint16_t b, uint16_t lbl, uint32_t line = 0,
                 uint32_t sid = 0) noexcept {
-        emit(MachInst{.op = MachOp::BranchCmpI64,
-                      .cond = cc,
-                      .lhs = a,
-                      .rhs = b,
-                      .target_label = lbl,
-                      .ssa_id = static_cast<uint16_t>(sid),
-                      .py_line = line});
+        emit(MachInst{.op = MachOp::BranchCmpI64, .cond = cc, .lhs = a, .rhs = b,
+                      .target_label = lbl, .ssa_id = static_cast<uint16_t>(sid), .py_line = line});
     }
-
     void br_cmp_imm(CondCode cc, uint16_t a, int32_t imm, uint16_t lbl, uint32_t line = 0,
                     uint32_t sid = 0) noexcept {
-        emit(MachInst{.op = MachOp::BranchCmpImmI64,
-                      .cond = cc,
-                      .lhs = a,
-                      .target_label = lbl,
-                      .ssa_id = static_cast<uint16_t>(sid),
-                      .imm32 = imm,
-                      .py_line = line});
+        emit(MachInst{.op = MachOp::BranchCmpImmI64, .cond = cc, .lhs = a, .target_label = lbl,
+                      .ssa_id = static_cast<uint16_t>(sid), .imm32 = imm, .py_line = line});
     }
-
     void br_fcmp(CondCode cc, uint16_t a, uint16_t b, uint16_t lbl, uint32_t line = 0,
                  uint32_t sid = 0) noexcept {
-        emit(MachInst{.op = MachOp::BranchCmpF64,
-                      .cond = cc,
-                      .lhs = a,
-                      .rhs = b,
-                      .target_label = lbl,
-                      .ssa_id = static_cast<uint16_t>(sid),
-                      .py_line = line});
+        emit(MachInst{.op = MachOp::BranchCmpF64, .cond = cc, .lhs = a, .rhs = b,
+                      .target_label = lbl, .ssa_id = static_cast<uint16_t>(sid), .py_line = line});
     }
 
     void emit_call_bundle(uint8_t target_idx, RetKind rk, uint16_t dst,

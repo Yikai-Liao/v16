@@ -11,18 +11,18 @@
 #include <string>
 #include <string_view>
 
-#include "substrate/simd_witness.hpp"
+#include <hwy/targets.h>
 
 namespace v16::substrate {
 
 SimdMode default_simd_mode(TargetArch arch) noexcept {
     if (arch == TargetArch::ARM64) return SimdMode::Neon128;
-    if (host_arch() == TargetArch::X86_64) {
-        const SimdTier tier = host_simd_witness().tier;
-        return (tier == SimdTier::Avx2 || tier == SimdTier::Avx512)
-            ? SimdMode::Avx2_256 : SimdMode::Sse2_128;
-    }
+#if defined(__x86_64__) || defined(_M_X64)
+    const int64_t mask = hwy::SupportedTargets();
+    return ((mask & ((HWY_AVX2 << 1) - 1)) != 0) ? SimdMode::Avx2_256 : SimdMode::Sse2_128;
+#else
     return SimdMode::Avx2_256;
+#endif
 }
 
 namespace detail {

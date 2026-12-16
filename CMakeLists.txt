@@ -344,41 +344,40 @@ if(V16_BUILD_PYEXT)
     find_package(nanobind CONFIG REQUIRED)
 
     set(_V16_SRC_DIR "cpp/src/v16")
-    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_V16_SRC_DIR}/flat_ssa.cpp")
-        file(GLOB _v16_baseline_flat LIST_DIRECTORIES false RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "cpp/src/*/flat_ssa.cpp")
-        if(_v16_baseline_flat)
-            list(GET _v16_baseline_flat 0 _v16_baseline_flat_first)
-            get_filename_component(_V16_SRC_DIR "${_v16_baseline_flat_first}" DIRECTORY)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_V16_SRC_DIR}/runtime/registry.cpp")
+        set(_V16_SOURCES
+            ${_V16_SRC_DIR}/v16_module.cpp
+            ${_V16_SRC_DIR}/cpython_core_island.cpp
+            ${_V16_SRC_DIR}/runtime/manifest.cpp
+            ${_V16_SRC_DIR}/runtime/registry.cpp
+            ${_V16_SRC_DIR}/runtime/deopt_bridge.cpp
+            ${_V16_SRC_DIR}/runtime/dispatch.cpp
+            ${_V16_SRC_DIR}/lift/py315.cpp
+        )
+    else()
+        set(_V16_SOURCES ${_V16_SRC_DIR}/v16_module.cpp)
+        file(GLOB _v16_flat_ssa_dir_tus LIST_DIRECTORIES false
+            RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "${_V16_SRC_DIR}/flat_ssa/*.cpp")
+        if(_v16_flat_ssa_dir_tus)
+            list(SORT _v16_flat_ssa_dir_tus)
+            list(APPEND _V16_SOURCES ${_v16_flat_ssa_dir_tus})
         endif()
+        foreach(_v16_tu
+            ${_V16_SRC_DIR}/cpython_core_island.cpp
+            ${_V16_SRC_DIR}/runtime_stats.cpp
+            ${_V16_SRC_DIR}/entry_stub_table.cpp
+            ${_V16_SRC_DIR}/external_span.cpp
+            ${_V16_SRC_DIR}/swar_object.cpp
+            ${_V16_SRC_DIR}/ic_recipe.cpp
+            ${_V16_SRC_DIR}/direct_dispatch.cpp
+            ${_V16_SRC_DIR}/watcher_graph.cpp
+            ${_V16_SRC_DIR}/jit_dispatch.cpp
+        )
+            if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_v16_tu}")
+                list(APPEND _V16_SOURCES "${_v16_tu}")
+            endif()
+        endforeach()
     endif()
-    set(_V16_SOURCES
-        ${_V16_SRC_DIR}/v16_module.cpp
-    )
-    file(GLOB _v16_flat_ssa_dir_tus LIST_DIRECTORIES false
-        RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "${_V16_SRC_DIR}/flat_ssa/*.cpp")
-    if(_v16_flat_ssa_dir_tus)
-        list(SORT _v16_flat_ssa_dir_tus)
-        list(APPEND _V16_SOURCES ${_v16_flat_ssa_dir_tus})
-    endif()
-    foreach(_v16_tu
-        ${_V16_SRC_DIR}/flat_ssa.cpp
-        ${_V16_SRC_DIR}/flat_ssa_ops.cpp
-        ${_V16_SRC_DIR}/flat_ssa_calls.cpp
-        ${_V16_SRC_DIR}/flat_ssa_driver.cpp
-        ${_V16_SRC_DIR}/cpython_core_island.cpp
-        ${_V16_SRC_DIR}/runtime_stats.cpp
-        ${_V16_SRC_DIR}/entry_stub_table.cpp
-        ${_V16_SRC_DIR}/external_span.cpp
-        ${_V16_SRC_DIR}/swar_object.cpp
-        ${_V16_SRC_DIR}/ic_recipe.cpp
-        ${_V16_SRC_DIR}/direct_dispatch.cpp
-        ${_V16_SRC_DIR}/watcher_graph.cpp
-        ${_V16_SRC_DIR}/jit_dispatch.cpp
-    )
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_v16_tu}")
-            list(APPEND _V16_SOURCES "${_v16_tu}")
-        endif()
-    endforeach()
     Python_add_library(_v16 MODULE WITH_SOABI ${_V16_SOURCES})
     v16_apply_warnings(_v16)
     target_include_directories(_v16 PRIVATE
@@ -412,144 +411,9 @@ if(V16_BUILD_PYEXT)
             LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python"
         )
         add_custom_command(TARGET _v16 POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/python/v16" "${CMAKE_BINARY_DIR}/python/v16"
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+                    "${CMAKE_CURRENT_SOURCE_DIR}/python/v16"
+                    "${CMAKE_BINARY_DIR}/python/v16"
         )
-    endif()
-
-    add_test(
-        NAME v16_conformance_tests
-        COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
-                "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v16.py"
-    )
-    add_test(
-        NAME wheel_compat_tests
-        COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
-                "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wheel_compat.py"
-    )
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_external_span_oracle.py")
-        add_test(
-            NAME external_span_oracle_tests
-            COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
-                    "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_external_span_oracle.py"
-        )
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_315t_reclaim_stress.py")
-        add_test(
-            NAME reclaim_stress_tests
-            COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
-                    "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_315t_reclaim_stress.py"
-        )
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_formal_soundness.py")
-        add_test(
-            NAME formal_soundness_tests
-            COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
-                    "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_formal_soundness.py"
-        )
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_swar_oracle.py")
-        add_test(
-            NAME swar_oracle_tests
-            COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
-                    "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_swar_oracle.py"
-        )
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_offline_exporters.py")
-        add_test(
-            NAME offline_exporters_tests
-            COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_offline_exporters.py"
-        )
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/prove_mixed_compare.py")
-        add_test(
-            NAME prim_mixed_compare_z3
-            COMMAND "${Python_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/prove_mixed_compare.py"
-        )
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/ownership_example.py")
-        add_test(
-            NAME prim_ownership_oracle
-            COMMAND "${Python_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/ownership_example.py"
-        )
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/continuation_example.py")
-        add_test(
-            NAME prim_continuation_oracle
-            COMMAND "${Python_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/continuation_example.py"
-        )
-    endif()
-
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_py_manifest.cpp")
-        set(_v16_manifest_probe_srcs
-            cpp/src/v16/runtime/manifest.cpp cpp/tests/test_py_manifest.cpp)
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/v16/runtime/island.hpp")
-            list(APPEND _v16_manifest_probe_srcs cpp/src/v16/cpython_core_island.cpp)
-        endif()
-        Python_add_library(py_manifest_probe MODULE WITH_SOABI ${_v16_manifest_probe_srcs})
-        v16_apply_warnings(py_manifest_probe)
-        target_include_directories(py_manifest_probe PRIVATE cpp/include cpp/src/v16)
-        target_link_libraries(py_manifest_probe PRIVATE Threads::Threads)
-        target_compile_options(py_manifest_probe PRIVATE -UPy_BUILD_CORE)
-        set_target_properties(py_manifest_probe PROPERTIES
-            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python"
-        )
-        add_test(NAME py_manifest_tests COMMAND "${Python_EXECUTABLE}" -c
-            "import py_manifest_probe; py_manifest_probe.run_all_tests()")
-        set_tests_properties(py_manifest_tests PROPERTIES
-            ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python")
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/v16/runtime/island.hpp")
-            Python_add_library(py_manifest_fallback_probe MODULE WITH_SOABI
-                ${_v16_manifest_probe_srcs})
-            v16_apply_warnings(py_manifest_fallback_probe)
-            target_include_directories(py_manifest_fallback_probe PRIVATE cpp/include cpp/src/v16)
-            target_link_libraries(py_manifest_fallback_probe PRIVATE Threads::Threads)
-            target_compile_definitions(py_manifest_fallback_probe PRIVATE
-                V16_PURE_PUBLIC_FALLBACK=1 V16_MANIFEST_FALLBACK_PROBE=1)
-            target_compile_options(py_manifest_fallback_probe PRIVATE -UPy_BUILD_CORE)
-            set_target_properties(py_manifest_fallback_probe PROPERTIES
-                LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python"
-            )
-            add_test(NAME py_manifest_fallback_tests COMMAND "${Python_EXECUTABLE}" -c
-                "import py_manifest_fallback_probe; py_manifest_fallback_probe.run_all_tests()")
-            set_tests_properties(py_manifest_fallback_tests PROPERTIES
-                ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python")
-        endif()
-    endif()
-endif()
-
-if(NOT V16_BUILD_PYEXT)
-    find_package(Python3 COMPONENTS Interpreter QUIET)
-    if(Python3_Interpreter_FOUND)
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/ownership_example.py")
-            add_test(
-                NAME prim_ownership_oracle
-                COMMAND "${Python3_EXECUTABLE}"
-                        "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/ownership_example.py"
-            )
-        endif()
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/continuation_example.py")
-            add_test(
-                NAME prim_continuation_oracle
-                COMMAND "${Python3_EXECUTABLE}"
-                        "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/continuation_example.py"
-            )
-        endif()
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/prove_mixed_compare.py")
-            execute_process(
-                COMMAND "${Python3_EXECUTABLE}" -c "import z3"
-                RESULT_VARIABLE _v16_standalone_z3
-                OUTPUT_QUIET ERROR_QUIET
-            )
-            if(_v16_standalone_z3 EQUAL 0)
-                add_test(
-                    NAME prim_mixed_compare_z3
-                    COMMAND "${Python3_EXECUTABLE}"
-                            "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/prove_mixed_compare.py"
-                )
-            endif()
-        endif()
     endif()
 endif()

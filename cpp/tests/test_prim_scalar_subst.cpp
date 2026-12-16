@@ -41,7 +41,7 @@ void verify_subst_sequence(std::span<const std::pair<uint32_t, uint32_t>> ops) {
     tbl.init(nb, rb);
 
     std::array<uint32_t, 8> eager{0, 1, 2, 3, 4, 5, 6, 7};
-    for (const auto [u, v] : ops) {
+    for (const auto& [u, v] : ops) {
         CHECK(tbl.record_redirect(u, v));
         const uint32_t target = eager[v];
         for (uint32_t& slot : eager) {

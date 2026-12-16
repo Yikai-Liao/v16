@@ -412,9 +412,11 @@ struct lower_ctx {
             p.st_i64(obj_v, env.rc.refcnt_offset,
                      p.add_imm(rc64, is_retain ? 1 : -1, ln, sid), ln, sid);
         } else if (is_retain) {
-            const auto fn = (use_pmost && env.rc.incref_pmost != nullptr)
-                ? reinterpret_cast<uint64_t>(env.rc.incref_pmost)
-                : reinterpret_cast<uint64_t>(env.rc.incref_cabi);
+            const bool pmost_fn = (use_pmost || (!substrate::host_supports_pmost() &&
+                                                 env.rc.incref_cabi == nullptr)) &&
+                                  env.rc.incref_pmost != nullptr;
+            const auto fn = pmost_fn ? reinterpret_cast<uint64_t>(env.rc.incref_pmost)
+                                     : reinterpret_cast<uint64_t>(env.rc.incref_cabi);
             if (fn == 0ULL) return fail("MISSING_RC_INCREF_FN");
             emit_c_call_i64(fn, {obj_v}, use_pmost && env.rc.incref_pmost != nullptr,
                             false, false, ln, sid);
@@ -1074,7 +1076,7 @@ struct lower_ctx {
                     p.mark(ok_lbl, ln);
                     constexpr auto rets_off = static_cast<int32_t>(offsetof(prim_call_out, rets));
                     if (n.rep != val_rep::void_) {
-                        if (ret_n > 1u && n.rep == val_rep::obj_ref) {
+                        if (ret_n > 1u && (n.rep == val_rep::obj_ref || n.rep == val_rep::u64)) {
                             record_def(id, bb_id, p.add_imm(out_ptr, rets_off, ln, sid));
                         } else {
                             const uint16_t rv = emit_typed_load(
@@ -1497,7 +1499,7 @@ substrate::compiled_unit* compile_prim_unit(const prim_graph& opt_g, const lower
     m.spilled_vregs = art.spilled_vregs;
     m.cutpoint_count = static_cast<uint16_t>(std::min<size_t>(opt_g.cutpoints.size(), UINT16_MAX));
     if (out_metrics != nullptr) *out_metrics = m;
-    if (arch != substrate::host_arch()) return nullptr;
+    if (!cfg.install_exec || arch != substrate::host_arch()) return nullptr;
 
     substrate::code_entry_spec spec{
         .artifact = &art, .symbol_name = cfg.qualname, .inspect = out_inspect,
