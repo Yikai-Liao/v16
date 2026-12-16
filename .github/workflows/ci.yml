@@ -169,22 +169,35 @@ jobs:
             fc_args+=("-DFETCHCONTENT_SOURCE_DIR_${dep}=${src_dir}")
           done
           uv run --no-sync cmake -B build -DCMAKE_BUILD_TYPE=Release ${fc_args[@]+"${fc_args[@]}"}
-          build_targets=(test_substrate)
-          for opt_t in test_prim test_abi_c11 test_prim_scalar_subst; do
-            [ -f "cpp/tests/${opt_t}.cpp" ] || [ -f "cpp/tests/${opt_t}.c" ] || continue
-            build_targets+=("$opt_t")
+          build_targets=(test_substrate test_prim test_abi_c11 test_prim_scalar_subst)
+          for req_t in "${build_targets[@]}"; do
+            if [ ! -f "cpp/tests/${req_t}.cpp" ] && [ ! -f "cpp/tests/${req_t}.c" ]; then
+              echo "ERROR: mandatory C/C++ test suite cpp/tests/${req_t} is missing" >&2
+              exit 1
+            fi
           done
           uv run --no-sync cmake --build build -j "$JOBS" --target "${build_targets[@]}"
-          for opt_t in "${build_targets[@]}"; do
-            "./build/${opt_t}"
+          for req_t in "${build_targets[@]}"; do
+            "./build/${req_t}"
           done
-          uv run --no-sync python tests/test_v16.py
-          uv run --no-sync python tests/test_wheel_compat.py
-          [ ! -f tests/test_external_span_oracle.py ] || uv run --no-sync python tests/test_external_span_oracle.py
-          [ ! -f tests/test_315t_reclaim_stress.py ] || uv run --no-sync python tests/test_315t_reclaim_stress.py
-          [ ! -f tests/test_formal_soundness.py ] || uv run --no-sync python tests/test_formal_soundness.py
-          [ ! -f tests/test_swar_oracle.py ] || uv run --no-sync python tests/test_swar_oracle.py
+          for req_py in \
+            tests/test_v16.py \
+            tests/test_wheel_compat.py \
+            tests/test_315t_reclaim_stress.py \
+            tests/test_formal_soundness.py \
+            tests/test_offline_exporters.py; do
+            test -f "$req_py"
+            uv run --no-sync python "$req_py"
+          done
+          if [ -f cpp/src/v16/flat_ssa/driver.cpp ]; then
+            [ ! -f tests/test_external_span_oracle.py ] || uv run --no-sync python tests/test_external_span_oracle.py
+            [ ! -f tests/test_swar_oracle.py ] || uv run --no-sync python tests/test_swar_oracle.py
+          fi
           uv run --no-sync python bench/python/worker.py
+          uv run --no-sync python bench/tools/adversarial_canary.py
+          if [ ! -f cpp/src/v16/flat_ssa/driver.cpp ]; then
+            uv run --no-sync python bench/tools/audit_conformance.py --prim-spec docs/proposals/prim-architecture/prim-ir-and-abi.md --lane py315
+          fi
           uv run --no-sync python - << 'PY'
           import json, subprocess, sys
 
@@ -240,25 +253,39 @@ jobs:
 
   ci-ok:
     if: always()
-    needs: [governance, scope, test]
+    needs: [governance, scope, test, pr-benchmarks-legacy, pr-benchmarks-py315, pr-benchmarks-py315t]
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - name: Verify required CI lanes succeeded
+      - name: Verify required CI lanes and PR benchmark gates succeeded
         env:
+          EVENT_NAME: ${{ github.event_name }}
           GOV_RESULT: ${{ needs.governance.result }}
           SCOPE_RESULT: ${{ needs.scope.result }}
           RUN_TESTS: ${{ needs.scope.outputs.run_tests }}
+          RUN_ENGINE: ${{ needs.scope.outputs.run_engine }}
+          HAS_DUAL: ${{ needs.scope.outputs.has_dual_abi }}
           TEST_RESULT: ${{ needs.test.result }}
+          BENCH_LEG: ${{ needs.pr-benchmarks-legacy.result }}
+          BENCH_315: ${{ needs.pr-benchmarks-py315.result }}
+          BENCH_315T: ${{ needs.pr-benchmarks-py315t.result }}
         run: |
-          echo "governance=$GOV_RESULT scope=$SCOPE_RESULT run_tests=$RUN_TESTS test=$TEST_RESULT"
+          echo "governance=$GOV_RESULT scope=$SCOPE_RESULT run_tests=$RUN_TESTS run_engine=$RUN_ENGINE dual=$HAS_DUAL test=$TEST_RESULT bench315=$BENCH_315 bench315t=$BENCH_315T"
           test "$GOV_RESULT" = "success"
           test "$SCOPE_RESULT" = "success"
           if [ "$RUN_TESTS" = "true" ]; then
             test "$TEST_RESULT" = "success"
           else
             test "$TEST_RESULT" = "skipped"
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$RUN_ENGINE" = "true" ]; then
+            if [ "$HAS_DUAL" = "true" ]; then
+              test "$BENCH_315" = "success"
+              test "$BENCH_315T" = "success"
+            else
+              test "$BENCH_LEG" = "success"
+            fi
           fi
 
   pr-benchmarks-legacy:

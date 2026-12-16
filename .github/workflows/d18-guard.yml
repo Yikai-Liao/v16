@@ -75,7 +75,32 @@ jobs:
           if tokens and tokens[-1] == b"":
               tokens.pop()
 
+          import re
+
+          RETIRED_AUDIT_ORACLES = {
+              "tests/test_swar_oracle.py",
+              "tests/test_external_span_oracle.py",
+          }
+
+          def is_protected_test(path: str) -> bool:
+              if path in RETIRED_AUDIT_ORACLES:
+                  return False
+              return (
+                  (path.startswith("tests/test_") and path.endswith(".py"))
+                  or (path.startswith("cpp/tests/test_") and path.endswith((".cpp", ".c")))
+              )
+
+          def count_test_fns(rev: str, path: str) -> int:
+              blob = subprocess.check_output(["git", "-C", bare, "show", f"{rev}:{path}"]).decode(
+                  "utf-8", "replace"
+              )
+              if path.endswith(".py"):
+                  return len(re.findall(r"^\s*def\s+test_[A-Za-z0-9_]*\s*\(", blob, re.MULTILINE))
+              return len(re.findall(r"\b(?:void|static\s+void)\s+test_[A-Za-z0-9_]*\s*\(", blob))
+
           paths = []
+          deleted_tests = []
+          modified_tests = []
           idx = 0
           n = len(tokens)
           while idx < n:
@@ -84,14 +109,31 @@ jobs:
               if status.startswith(("R", "C")):
                   if idx + 1 >= n:
                       raise RuntimeError(f"Truncated rename/copy diff record for {status}")
-                  paths.append(tokens[idx].decode("utf-8", "surrogateescape"))
-                  paths.append(tokens[idx + 1].decode("utf-8", "surrogateescape"))
+                  old_p = tokens[idx].decode("utf-8", "surrogateescape")
+                  new_p = tokens[idx + 1].decode("utf-8", "surrogateescape")
+                  paths.extend((old_p, new_p))
+                  if status.startswith("R") and is_protected_test(old_p) and not is_protected_test(new_p):
+                      deleted_tests.append(old_p)
+                  elif is_protected_test(new_p):
+                      modified_tests.append((old_p, new_p))
                   idx += 2
               elif status:
                   if idx >= n:
                       raise RuntimeError(f"Truncated diff record for {status}")
-                  paths.append(tokens[idx].decode("utf-8", "surrogateescape"))
+                  cur_p = tokens[idx].decode("utf-8", "surrogateescape")
+                  paths.append(cur_p)
+                  if status == "D" and is_protected_test(cur_p):
+                      deleted_tests.append(cur_p)
+                  elif status == "M" and is_protected_test(cur_p):
+                      modified_tests.append((cur_p, cur_p))
                   idx += 1
+
+          shrunk_tests = []
+          for old_p, new_p in modified_tests:
+              base_n = count_test_fns(base, old_p)
+              head_n = count_test_fns(head_sha, new_p)
+              if head_n < base_n:
+                  shrunk_tests.append(f"{new_p} ({base_n} -> {head_n})")
 
           engine_paths = sorted({
               p for p in paths
@@ -102,16 +144,24 @@ jobs:
               if p.startswith(("bench/", ".github/", "conformance/")) or p in ("policy.toml", "package.json")
           })
           approved = "trusted-bench-governance" in labels
-          violated = bool(engine_paths and trusted_paths and not approved)
+          mixed_violated = bool(engine_paths and trusted_paths and not approved)
+          test_violated = bool((deleted_tests or shrunk_tests) and not approved)
+          violated = mixed_violated or test_violated
 
           conclusion = "failure" if violated else "success"
           if violated:
-              title = "D18 veto: mixed engine and trusted benchmark/governance changes"
+              title = (
+                  "D18 veto: protected test deletion/shrinking without governance approval"
+                  if test_violated and not mixed_violated
+                  else "D18 veto: mixed engine and trusted benchmark/governance changes"
+              )
               summary = (
-                  "Unlabelled PR modifies both engine paths and trusted governance/benchmark paths.\n\n"
+                  "Unlabelled PR violates D18 separation or deletes/shrinks protected verification suites.\n\n"
                   f"- Engine paths ({len(engine_paths)}): `{', '.join(engine_paths[:10])}`\n"
                   f"- Trusted paths ({len(trusted_paths)}): `{', '.join(trusted_paths[:10])}`\n"
-                  "- Resolution: split into separate PRs or apply the `trusted-bench-governance` label."
+                  f"- Deleted protected tests ({len(deleted_tests)}): `{', '.join(deleted_tests[:10])}`\n"
+                  f"- Shrunk protected tests ({len(shrunk_tests)}): `{', '.join(shrunk_tests[:10])}`\n"
+                  "- Resolution: restore full test suites and split trusted governance changes into a separate PR, or apply the `trusted-bench-governance` label."
               )
           else:
               title = "D18 separation verified"

@@ -3,6 +3,8 @@ import array
 import sys
 import types
 
+from suites._registry import IS_PRIM_ENGINE
+
 
 def overflow(seed):
     data = bytearray(256)
@@ -59,7 +61,7 @@ def make_failure(seed):
 
 def traceback_case(seed):
     import v16
-    strict_tb = ('guards_in_loop' in v16.stats()) or not v16.is_enabled()
+    strict_tb = IS_PRIM_ENGINE or ('guards_in_loop' in v16.stats()) or not v16.is_enabled()
     results = []
     closure = make_failure(seed)
     for fn, args in ((plain_failure, (seed,)), (closure, ())):
@@ -136,7 +138,7 @@ def f32_overflow_vs_val_err(seed):
 
 def midloop_pep669(seed):
     import v16
-    strict_mid = ('guards_in_loop' in v16.stats()) or not v16.is_enabled()
+    strict_mid = IS_PRIM_ENGINE or ('guards_in_loop' in v16.stats()) or not v16.is_enabled()
     tool = sys.monitoring.DEBUGGER_ID
     lines = []
     sys.monitoring.use_tool_id(tool, 'v16-midloop')
@@ -173,7 +175,7 @@ def midloop_pep669(seed):
 
 def midloop_bdb_quit(seed):
     import v16
-    strict_mid = ('guards_in_loop' in v16.stats()) or not v16.is_enabled()
+    strict_mid = IS_PRIM_ENGINE or ('guards_in_loop' in v16.stats()) or not v16.is_enabled()
     line_hits = 0
     def tracer(frame, event, arg):
         nonlocal line_hits
