@@ -198,4 +198,4 @@ def verify(case, before, after, capabilities):
     if case.number == 5:
         assert after['compiled_fns'] - before['compiled_fns'] >= 1
     if case.number == 6:
-        assert after['unit_allocs'] == after['unit_reclaims']
+        assert after['unit_allocs'] - before['unit_allocs'] == after['unit_reclaims'] - before['unit_reclaims']
