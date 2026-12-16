@@ -622,35 +622,59 @@ void slot_ssa_builder::push_eval(uint32_t bb_id, val<any_rep> v) noexcept {
 }
 
 val<any_rep> slot_ssa_builder::pop_eval(uint32_t bb_id) noexcept {
-    if (!ensure_block_state(bb_id) || eval_depth_[bb_id] == 0u) {
+    if (bb_id >= eval_depth_.size() || eval_depth_[bb_id] == 0u) {
         graph_->arena->mark_oom();
         return {};
     }
     const auto d = static_cast<uint16_t>(eval_depth_[bb_id] - 1u);
     eval_depth_[bb_id] = d;
+    if (!ensure_block_state(bb_id)) return {};
     const auto slot = static_cast<uint16_t>(local_count_ + d);
     const size_t cell = static_cast<size_t>(bb_id) * total_slots_ + slot;
     if (defs_[cell] < K_LOOKUP_ACTIVE) {
         return {resolve_alias(defs_[cell])};
     }
     val_rep guessed_rep = val_rep::obj_ref;
-    bool have_rep = false;
-    const auto& bb = graph_->blocks[bb_id];
-    for (uint32_t e = 0; e < bb.in_edges.size; e += 1u) {
-        const uint32_t pred = bb.in_edges.data[e].pred_bb;
-        if (pred < tracked_blocks_) {
+    bool have_rep = false, conflict = false;
+    substrate::arena_vec<uint8_t> vis(*graph_->arena);
+    substrate::arena_vec<uint32_t> q(*graph_->arena);
+    if (tracked_blocks_ > 0u && vis.resize(tracked_blocks_, 0u)) {
+        if (bb_id < tracked_blocks_) vis[bb_id] = 1u;
+        const auto& bb0 = graph_->blocks[bb_id];
+        for (uint32_t e = 0; e < bb0.in_edges.size; e += 1u) {
+            const uint32_t p = bb0.in_edges.data[e].pred_bb;
+            if (p < tracked_blocks_ && vis[p] == 0u) {
+                vis[p] = 1u;
+                (void)q.push_back(p);
+            }
+        }
+        for (size_t qi = 0; qi < q.size() && !conflict; qi += 1u) {
+            const uint32_t pred = q[qi];
             const uint32_t pval = defs_[static_cast<size_t>(pred) * total_slots_ + slot];
             if (pval < K_LOOKUP_ACTIVE) {
                 const uint32_t res = resolve_alias(pval);
                 if (res < graph_->nodes.size()) {
-                    const val_rep er = graph_->nodes[res].rep;
-                    if (!have_rep) {
-                        guessed_rep = er;
-                        have_rep = true;
-                    } else if (guessed_rep != er) {
-                        guessed_rep = val_rep::obj_ref;
-                        break;
+                    const auto& rn = graph_->nodes[res];
+                    if (static_cast<prim_op>(rn.op) == prim_op::constant &&
+                        static_cast<const_kind>(rn.subop) == const_kind::unbound) {
+                        continue;
                     }
+                    if (!have_rep) {
+                        guessed_rep = rn.rep;
+                        have_rep = true;
+                    } else if (guessed_rep != rn.rep) {
+                        guessed_rep = val_rep::obj_ref;
+                        conflict = true;
+                    }
+                }
+                continue;
+            }
+            const auto& pbb = graph_->blocks[pred];
+            for (uint32_t e = 0; e < pbb.in_edges.size; e += 1u) {
+                const uint32_t gp = pbb.in_edges.data[e].pred_bb;
+                if (gp < tracked_blocks_ && vis[gp] == 0u) {
+                    vis[gp] = 1u;
+                    (void)q.push_back(gp);
                 }
             }
         }

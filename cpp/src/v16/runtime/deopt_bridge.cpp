@@ -106,15 +106,15 @@ PyObject* invoke_py_vectorcall(PyObject* fn, PyObject* self_obj, PyObject* const
     if (fn == nullptr) return PyErr_SetString(PyExc_SystemError, "null callable"), nullptr;
     const size_t n_kw = (kwnames != nullptr && PyTuple_Check(kwnames))
         ? static_cast<size_t>(PyTuple_GET_SIZE(kwnames)) : 0u;
-    PyObject* buf[26]{};
+    PyObject* buf[28]{};
     std::vector<PyObject*> heap_buf;
-    PyObject** dst = (n_pos + 2u <= 26u) ? buf : (heap_buf.resize(n_pos + 2u), heap_buf.data());
-    dst[0] = self_obj;
-    for (size_t i = 0; i < n_pos; ++i) dst[1u + i] = pos_args[i];
+    PyObject** dst = (n_pos + 3u <= 28u) ? buf : (heap_buf.resize(n_pos + 3u), heap_buf.data());
+    dst[1] = self_obj;
+    for (size_t i = 0; i < n_pos; ++i) dst[2u + i] = pos_args[i];
     if (self_obj != nullptr)
-        return PyObject_Vectorcall(fn, dst, (n_pos + 1u - n_kw) | PY_VECTORCALL_ARGUMENTS_OFFSET,
-                                   kwnames);
-    return PyObject_Vectorcall(fn, dst + 1u, (n_pos - n_kw) | PY_VECTORCALL_ARGUMENTS_OFFSET,
+        return PyObject_Vectorcall(fn, dst + 1u,
+                                   (n_pos + 1u - n_kw) | PY_VECTORCALL_ARGUMENTS_OFFSET, kwnames);
+    return PyObject_Vectorcall(fn, dst + 2u, (n_pos - n_kw) | PY_VECTORCALL_ARGUMENTS_OFFSET,
                                kwnames);
 }
 
@@ -527,25 +527,40 @@ int exec_py_capi(ActiveActivation& act, const HostOpDesc& ho, const uint64_t* ar
         }
 
         case HostOpKind::Exc: {
-            if (ho.imm0 == EXC_PUSH) {
+            if (ho.imm0 == EXC_FETCH) {
                 PyObject* active = act.cur_exc ? std::exchange(act.cur_exc, nullptr)
                                                : PyErr_GetRaisedException();
                 if (active == nullptr) {
+                    PyErr_SetString(PyExc_SystemError, "exception handler entered without active exception");
+                    return -1;
+                }
+                return store_obj(active);
+            }
+            if (ho.imm0 == EXC_ZERO_DIV) {
+                PyErr_SetString(PyExc_ZeroDivisionError, "integer division or modulo by zero");
+                return -1;
+            }
+            if (ho.imm0 == EXC_SAVE_SLOT) {
+                if (ho.imm1 >= 0 && ho.imm1 < 64) act.cold_stk_shadow[ho.imm1] = obj(0);
+                return 0;
+            }
+            if (ho.imm0 == EXC_UNWIND_SLOT) {
+                PyObject* s = (ho.imm1 >= 0 && ho.imm1 < 64 && act.cold_stk_shadow[ho.imm1] != nullptr)
+                    ? act.cold_stk_shadow[ho.imm1] : Py_None;
+                return store_obj(Py_NewRef(s));
+            }
+            if (ho.imm0 == EXC_PUSH) {
+                if (obj(0) == nullptr) {
                     PyErr_SetString(PyExc_SystemError, "PUSH_EXC_INFO without active exception");
                     return -1;
                 }
-                act.exc_stack.push_back(PyErr_GetHandledException());
-                PyErr_SetHandledException(active);
-                return store_obj(active);
+                PyObject* prev = PyErr_GetHandledException();
+                if (prev == nullptr) prev = Py_NewRef(Py_None);
+                PyErr_SetHandledException(obj(0));
+                return store_obj(prev);
             }
             if (ho.imm0 == EXC_POP) {
-                PyObject* prev = nullptr;
-                if (!act.exc_stack.empty()) {
-                    prev = act.exc_stack.back();
-                    act.exc_stack.pop_back();
-                }
-                PyErr_SetHandledException(prev);
-                Py_XDECREF(prev);
+                PyErr_SetHandledException((obj(0) == nullptr || obj(0) == Py_None) ? nullptr : obj(0));
                 return 0;
             }
             if (ho.imm0 == EXC_MATCH) {
@@ -713,8 +728,21 @@ uint32_t direct_call_impl(ActiveActivation* act, UnitRuntimeData* ud, uint32_t c
             return V16_STATUS_EXC;
         }
         const HostOpDesc& ho = ud->host_ops[hid];
-        return exec_py_capi(*act, ho, args, argc, ho.out_rep, out->rets[0]) < 0
-            ? V16_STATUS_EXC : V16_STATUS_OK;
+        const prim::val_rep exec_rep = (ho.catch_mode == 2u) ? prim::val_rep::void_
+            : ((ho.catch_mode == 3u) ? prim::val_rep::bool_ : ho.out_rep);
+        const int rc = exec_py_capi(*act, ho, args, argc, exec_rep, out->rets[0]);
+        if (ho.catch_mode == 0u) return rc < 0 ? V16_STATUS_EXC : V16_STATUS_OK;
+        if (rc < 0) {
+            if (!(ho.kind == HostOpKind::Exc && ho.imm0 == host_sub::EXC_RERAISE))
+                (void)island::attach_frame_traceback(act->fn, static_cast<int>(ho.bc_off), nullptr, 0);
+            Py_XSETREF(act->cur_exc, PyErr_GetRaisedException());
+            if (ho.catch_mode == 3u) out->rets[0].i64 = -1;
+            else                     out->rets[0].u64 = 0ULL;
+            return V16_STATUS_OK;
+        }
+        if (ho.catch_mode == 2u)      out->rets[0].u64 = 1ULL;
+        else if (ho.catch_mode == 3u) out->rets[0].i64 = (out->rets[0].u64 != 0ULL) ? 1 : 0;
+        return V16_STATUS_OK;
     }
     if (ud == nullptr || id >= ud->callee_slots.size()) {
         PyErr_SetString(PyExc_SystemError, "invalid direct_callee slot");
@@ -1335,6 +1363,8 @@ int32_t on_deopt_spill_helper(uint32_t cp_id, uint32_t fault_kind,
             dst->obj_ref = reinterpret_cast<uint64_t>(b);
             set_cursor_local_bound(cur, static_cast<uint16_t>(s), true);
         }
+        if (s >= total_locals && (s - total_locals) < 64u)
+            act->cold_stk_shadow[s - total_locals] = reinterpret_cast<PyObject*>(dst->obj_ref);
     }
 
     if (!box_failed && cp_id < ud->cp_range_info.size() &&

@@ -40,10 +40,12 @@ struct BcBlock {
     uint32_t              first_inst     = 0;
     uint32_t              end_inst       = 0;
     int32_t               entry_depth    = -1;
+    int32_t               exc_keep_depth = 0;
     bool                  is_exc         = false;
     bool                  exc_push_lasti = false;
     bool                  in_exc_subcfg  = false;
     bool                  is_loop_hdr    = false;
+    bool                  defer_seal     = false;
     std::vector<uint32_t> succs;
 };
 
@@ -345,6 +347,7 @@ bool build_bc_cfg(PyCodeObject* co, const std::vector<BcInst>& insts,
             blk.start_bc    = insts[i].byte_off;
             blk.first_inst  = i;
             blk.is_loop_hdr = (is_hdr[i] != 0u);
+            blk.defer_seal  = blk.is_loop_hdr;
             out_blocks.push_back(std::move(blk));
         }
         inst_to_bb[i] = static_cast<uint32_t>(out_blocks.size() - 1u);
@@ -373,6 +376,8 @@ bool build_bc_cfg(PyCodeObject* co, const std::vector<BcInst>& insts,
         er.handler_bb_id = hb;
         out_blocks[hb].is_exc = true;
         out_blocks[hb].exc_push_lasti = (er.push_lasti != 0u);
+        out_blocks[hb].exc_keep_depth = static_cast<int32_t>(er.stack_depth);
+        if (er.end_bc_offset > out_blocks[hb].start_bc) out_blocks[hb].defer_seal = true;
         const int32_t hd = static_cast<int32_t>(er.stack_depth) + (er.push_lasti ? 2 : 1);
         if (out_blocks[hb].entry_depth >= 0 && out_blocks[hb].entry_depth != hd) return false;
         out_blocks[hb].entry_depth = hd;
@@ -527,18 +532,22 @@ bool analyze_simple_ctor(PyTypeObject* tp, CtorShapeInfo& out) noexcept {
 uint32_t add_host_op(UnitRuntimeData& ud, HostOpKind kind, prim::val_rep out_rep,
                      int32_t imm0 = 0, int32_t imm1 = 0,
                      PyObject* obj0 = nullptr, PyObject* obj1 = nullptr,
-                     bool steals_refs = false, uint32_t obj_mask = 0xFFFFFFFFu) {
+                     bool steals_refs = false, uint32_t obj_mask = 0xFFFFFFFFu,
+                     uint8_t catch_mode = 0u, uint32_t bc_off = 0u) {
     if (obj0 != nullptr) ud.pin_object(obj0);
     if (obj1 != nullptr) ud.pin_object(obj1);
-    ud.host_ops.push_back(HostOpDesc{kind, out_rep, steals_refs, obj_mask, imm0, imm1, obj0, obj1});
+    ud.host_ops.push_back(HostOpDesc{
+        kind, out_rep, steals_refs, catch_mode, bc_off, obj_mask, imm0, imm1, obj0, obj1});
     return K_HOST_OP_BASE + static_cast<uint32_t>(ud.host_ops.size() - 1u);
 }
 
 prim::val<prim::obj_ref> emit_py_const(prim::graph_builder& gb, UnitRuntimeData& ud,
                                        PyObject* obj) {
     ud.pin_object(obj);
+    const auto bk = (obj == nullptr || _Py_IsImmortal(obj))
+        ? prim::borrow_kind::pinned_const : prim::borrow_kind::call_arg;
     const auto v = gb.constant<prim::obj_ref>(
-        prim::obj_ref{reinterpret_cast<uint64_t>(obj)}, prim::borrow_kind::pinned_const);
+        prim::obj_ref{reinterpret_cast<uint64_t>(obj)}, bk);
     if (v.id < gb.graph().nodes.size() && is_atomic_const_obj(obj))
         gb.graph().nodes[v.id].policy |= prim::MEM_PROVEN_ATOMIC_LEAF;
     return v;
@@ -562,14 +571,11 @@ void compute_steal_plan(const prim::prim_graph& g, bool want_steal, HostOpKind k
         if (id >= g.nodes.size() || g.nodes[id].rep != prim::val_rep::obj_ref) continue;
         const auto& n = g.nodes[id];
         const bool is_c = static_cast<prim::prim_op>(n.op) == prim::prim_op::constant;
-        const bool is_pin = is_c &&
-            static_cast<prim::const_kind>(n.subop) == prim::const_kind::literal &&
-            prim::node_borrow_kind(n) == prim::borrow_kind::pinned_const;
-        const bool is_arg0 = is_c &&
-            static_cast<prim::const_kind>(n.subop) == prim::const_kind::block_param &&
-            n.aux_id == 0u;
-        if (!is_pin) out_mask |= (1u << i);
-        if (!is_pin && !is_arg0) any_owned = true;
+        const bool is_borrowed = is_c && prim::node_borrow_kind(n) != prim::borrow_kind::none;
+        if (!is_borrowed) {
+            out_mask |= (1u << i);
+            any_owned = true;
+        }
     }
     out_steal = any_owned;
 }
@@ -634,26 +640,44 @@ bool emit_boxed_nonterm_inst(const BcInst& ins, Hooks& h) {
     auto null_c = [&]() {
         return gb.template constant<prim::obj_ref>(prim::obj_ref{0ULL}, prim::borrow_kind::pinned_const);
     };
-    auto call_obj = [&](HostOpKind k, int32_t i0, int32_t i1, PyObject* o0, PyObject* o1,
-                        std::initializer_list<prim::val<prim::any_rep>> as) {
-        std::span<const prim::val<prim::any_rep>> sp{as.begin(), as.size()};
+    auto call_obj_sp = [&](HostOpKind k, int32_t i0, int32_t i1, PyObject* o0, PyObject* o1,
+                           std::span<const prim::val<prim::any_rep>> sp,
+                           bool can_catch = true, bool allow_steal = true) {
         bool st = false; uint32_t msk = 0u;
-        compute_steal_plan(gb.graph(), h.steals_refs, k, sp, st, msk);
+        compute_steal_plan(gb.graph(), allow_steal && h.steals_refs, k, sp, st, msk);
+        const bool ct = can_catch && h.has_exc_handler();
         const uint16_t cp = h.next_cp();
-        const uint32_t hid = add_host_op(ud, k, prim::val_rep::obj_ref, i0, i1, o0, o1, st, msk);
+        const uint32_t hid = add_host_op(
+            ud, k, prim::val_rep::obj_ref, i0, i1, o0, o1, st, msk, ct ? 1u : 0u, ins.byte_off);
         const auto r = gb.template call_direct<prim::obj_ref>(hid, sp, cp);
         mark_steal(r.id, st);
+        if (ct) h.branch_on_exc(gb.compare(prim::cmp_pred::ne, r, null_c()), r.id);
         return r;
     };
+    auto call_obj = [&](HostOpKind k, int32_t i0, int32_t i1, PyObject* o0, PyObject* o1,
+                        std::initializer_list<prim::val<prim::any_rep>> as,
+                        bool can_catch = true, bool allow_steal = true) {
+        return call_obj_sp(k, i0, i1, o0, o1, {as.begin(), as.size()}, can_catch, allow_steal);
+    };
     auto call_void = [&](HostOpKind k, int32_t i0, int32_t i1, PyObject* o0, PyObject* o1,
-                         std::initializer_list<prim::val<prim::any_rep>> as) {
+                         std::initializer_list<prim::val<prim::any_rep>> as,
+                         bool can_catch = true) {
         std::span<const prim::val<prim::any_rep>> sp{as.begin(), as.size()};
         bool st = false; uint32_t msk = 0u;
         compute_steal_plan(gb.graph(), h.steals_refs, k, sp, st, msk);
+        const bool ct = can_catch && h.has_exc_handler();
         const uint16_t cp = h.next_cp();
-        const uint32_t hid = add_host_op(ud, k, prim::val_rep::void_, i0, i1, o0, o1, st, msk);
-        const auto r = gb.template call_direct<void>(hid, sp, cp);
-        mark_steal(r.id, st);
+        if (ct) {
+            const uint32_t hid = add_host_op(
+                ud, k, prim::val_rep::bool_, i0, i1, o0, o1, st, msk, 2u, ins.byte_off);
+            const auto r = gb.template call_direct<bool>(hid, sp, cp);
+            mark_steal(r.id, st);
+            h.branch_on_exc(r);
+        } else {
+            const uint32_t hid = add_host_op(ud, k, prim::val_rep::void_, i0, i1, o0, o1, st, msk);
+            const auto r = gb.template call_direct<void>(hid, sp, cp);
+            mark_steal(r.id, st);
+        }
     };
     auto call_bool = [&](HostOpKind k, int32_t i0, int32_t i1, PyObject* o0, PyObject* o1,
                          std::initializer_list<prim::val<prim::any_rep>> as) {
@@ -661,6 +685,14 @@ bool emit_boxed_nonterm_inst(const BcInst& ins, Hooks& h) {
         bool st = false; uint32_t msk = 0u;
         compute_steal_plan(gb.graph(), h.steals_refs, k, sp, st, msk);
         const uint16_t cp = h.next_cp();
+        if (h.has_exc_handler()) {
+            const uint32_t hid = add_host_op(
+                ud, k, prim::val_rep::i64, i0, i1, o0, o1, st, msk, 3u, ins.byte_off);
+            const auto r = gb.template call_direct<int64_t>(hid, sp, cp);
+            mark_steal(r.id, st);
+            h.branch_on_exc(gb.compare(prim::cmp_pred::ge, r, gb.template constant<int64_t>(0)));
+            return gb.compare(prim::cmp_pred::ne, r, gb.template constant<int64_t>(0));
+        }
         const uint32_t hid = add_host_op(ud, k, prim::val_rep::bool_, i0, i1, o0, o1, st, msk);
         const auto r = gb.template call_direct<bool>(hid, sp, cp);
         mark_steal(r.id, st);
@@ -891,14 +923,8 @@ bool emit_boxed_nonterm_inst(const BcInst& ins, Hooks& h) {
             cargs[0] = {f_v.id};
             cargs[1] = {s_v.id};
             if (op == CALL_KW) cargs.back() = {kw_v.id};
-            bool st = false; uint32_t msk = 0u;
-            compute_steal_plan(gb.graph(), h.steals_refs, HostOpKind::Call, cargs, st, msk);
-            const uint16_t cp = h.next_cp();
-            const uint32_t hid = add_host_op(ud, HostOpKind::Call, prim::val_rep::obj_ref,
-                                             op == CALL_KW ? CL_KW : CL_POS, 0, nullptr, nullptr, st, msk);
-            const auto r = gb.template call_direct<prim::obj_ref>(hid, cargs, cp);
-            mark_steal(r.id, st);
-            h.push_obj(r);
+            h.push_obj(call_obj_sp(HostOpKind::Call, op == CALL_KW ? CL_KW : CL_POS, 0,
+                                   nullptr, nullptr, cargs));
             return true;
         }
         case CALL_FUNCTION_EX: {
@@ -918,13 +944,7 @@ bool emit_boxed_nonterm_inst(const BcInst& ins, Hooks& h) {
             const int32_t sub = (op == BUILD_TUPLE) ? BLD_TUPLE : (op == BUILD_LIST ? BLD_LIST :
                                 (op == BUILD_SET ? BLD_SET : (op == BUILD_MAP ? BLD_MAP :
                                 (op == BUILD_SLICE ? BLD_SLICE : BLD_STR))));
-            bool st = false; uint32_t msk = 0u;
-            compute_steal_plan(gb.graph(), h.steals_refs, HostOpKind::Build, items, st, msk);
-            const uint16_t cp = h.next_cp();
-            const uint32_t hid = add_host_op(ud, HostOpKind::Build, prim::val_rep::obj_ref, sub, 0, nullptr, nullptr, st, msk);
-            const auto r = gb.template call_direct<prim::obj_ref>(hid, items, cp);
-            mark_steal(r.id, st);
-            h.push_obj(r);
+            h.push_obj(call_obj_sp(HostOpKind::Build, sub, 0, nullptr, nullptr, items));
             return true;
         }
         case FORMAT_SIMPLE: {
@@ -967,27 +987,26 @@ bool emit_boxed_nonterm_inst(const BcInst& ins, Hooks& h) {
             const auto seq = h.pop_obj();
             call_void(HostOpKind::Unpack, UNPACK_INIT, static_cast<int32_t>(arg), nullptr, nullptr, {{seq.id}});
             for (int32_t k = static_cast<int32_t>(arg) - 1; k >= 0; --k)
-                h.push_obj(call_obj(HostOpKind::Unpack, UNPACK_TAKE, k, nullptr, nullptr, {}));
+                h.push_obj(call_obj(HostOpKind::Unpack, UNPACK_TAKE, k, nullptr, nullptr, {}, false));
             return true;
         }
         case GET_ITER: {
             const auto src = h.pop_obj();
             const auto it = call_obj(HostOpKind::Iter, ITER_GET, 0, nullptr, nullptr, {{src.id}});
-            if (inst_stack_effect(ins, false) == 1) h.push_obj(emit_py_const(gb, ud, Py_None));
             h.push_obj(it);
+            if (inst_stack_effect(ins, false) == 1) h.push_obj(null_c());
             return true;
         }
         case PUSH_EXC_INFO: {
             const auto top = h.pop_obj();
-            const auto act = call_obj(HostOpKind::Exc, EXC_PUSH, 0, nullptr, nullptr, {});
+            const auto prev = call_obj(HostOpKind::Exc, EXC_PUSH, 0, nullptr, nullptr, {{top.id}}, false, false);
+            h.push_obj(prev);
             h.push_obj(top);
-            h.push_obj(act);
             return true;
         }
         case POP_EXCEPT: {
             const auto p = h.pop_obj();
-            call_void(HostOpKind::DropRef, 0, 0, nullptr, nullptr, {{p.id}});
-            call_void(HostOpKind::Exc, EXC_POP, 0, nullptr, nullptr, {});
+            call_void(HostOpKind::Exc, EXC_POP, 0, nullptr, nullptr, {{p.id}}, false);
             return true;
         }
         case CHECK_EXC_MATCH: {
@@ -1020,10 +1039,11 @@ bool emit_boxed_nonterm_inst(const BcInst& ins, Hooks& h) {
             return true;
         }
         case IMPORT_NAME: {
-            if (static_cast<Py_ssize_t>(arg) >= PyTuple_GET_SIZE(co->co_names)) return false;
+            const auto ni = static_cast<Py_ssize_t>(arg >> 2u);
+            if (ni >= PyTuple_GET_SIZE(co->co_names)) return false;
             const auto fl = h.pop_obj();
             const auto lv = h.pop_obj();
-            h.push_obj(call_obj(HostOpKind::Meta, META_IMPORT_NAME, 0, PyTuple_GET_ITEM(co->co_names, arg), nullptr, {{lv.id}, {fl.id}}));
+            h.push_obj(call_obj(HostOpKind::Meta, META_IMPORT_NAME, 0, PyTuple_GET_ITEM(co->co_names, ni), nullptr, {{lv.id}, {fl.id}}));
             return true;
         }
         case IMPORT_FROM: {
@@ -1072,11 +1092,23 @@ void infer_local_reps(PyFunctionObject* fn, PyCodeObject* co, const std::vector<
 
     returns_none = true;
     bool saw_ret = false;
+    auto join_rep = [](prim::val_rep a, prim::val_rep b_r) noexcept -> prim::val_rep {
+        if (a == prim::val_rep::void_) return b_r;
+        if (b_r == prim::val_rep::void_ || a == b_r) return a;
+        if ((a == prim::val_rep::i64 && b_r == prim::val_rep::f64) ||
+            (a == prim::val_rep::f64 && b_r == prim::val_rep::i64))
+            return prim::val_rep::f64;
+        return prim::val_rep::obj_ref;
+    };
     for (size_t pass = 0; pass < 3u; ++pass) {
+        std::vector<std::vector<prim::val_rep>> in_stk(blocks.size());
+        for (size_t b = 0; b < blocks.size(); ++b)
+            in_stk[b].assign(static_cast<size_t>(std::max(0, blocks[b].entry_depth)),
+                             prim::val_rep::void_);
         for (size_t b = 0; b < blocks.size(); ++b) {
             if (b >= reach.size() || reach[b] == 0u || blocks[b].in_exc_subcfg) continue;
-            std::vector<prim::val_rep> stk(
-                static_cast<size_t>(std::max(0, blocks[b].entry_depth)), prim::val_rep::obj_ref);
+            std::vector<prim::val_rep> stk = in_stk[b];
+            for (auto& r : stk) if (r == prim::val_rep::void_) r = prim::val_rep::obj_ref;
             std::vector<uint8_t> stk_none(stk.size(), 0u);
             auto pop_r = [&]() {
                 if (stk.empty()) return prim::val_rep::obj_ref;
@@ -1100,7 +1132,9 @@ void infer_local_reps(PyFunctionObject* fn, PyCodeObject* co, const std::vector<
                     if (c == Py_None) push_r(prim::val_rep::obj_ref, 1u);
                     else if (PyBool_Check(c)) push_r(prim::val_rep::bool_);
                     else if (PyFloat_CheckExact(c)) push_r(prim::val_rep::f64);
-                    else if (try_extract_exact_i64(c, iv)) push_r(prim::val_rep::i64);
+                    else if (try_extract_exact_i64(c, iv) ||
+                             (PyLong_CheckExact(c) && !PyBool_Check(c) && b > 0u))
+                        push_r(prim::val_rep::i64);
                     else push_r(prim::val_rep::obj_ref);
                 } else if (op == LOAD_COMMON_CONSTANT) {
                     const auto cr = (ins.arg == 9u || ins.arg == 10u) ? prim::val_rep::bool_
@@ -1152,6 +1186,27 @@ void infer_local_reps(PyFunctionObject* fn, PyCodeObject* co, const std::vector<
                     (void)pop_r();
                     push_r((op != COMPARE_OP || (ins.arg & 16u) != 0u) ? prim::val_rep::bool_
                                                                        : prim::val_rep::obj_ref);
+                } else if (op == COPY && ins.arg >= 1u && stk.size() >= ins.arg) {
+                    const size_t idx = stk.size() - ins.arg;
+                    push_r(stk[idx], stk_none[idx]);
+                } else if (op == SWAP && ins.arg >= 2u && stk.size() >= ins.arg) {
+                    const size_t idx = stk.size() - ins.arg;
+                    std::swap(stk.back(), stk[idx]);
+                    std::swap(stk_none.back(), stk_none[idx]);
+                } else if (op == LOAD_GLOBAL &&
+                           static_cast<Py_ssize_t>(ins.arg >> 1u) < PyTuple_GET_SIZE(co->co_names)) {
+                    PyObject* gv = resolve_watched_global(
+                        fn, PyTuple_GET_ITEM(co->co_names, ins.arg >> 1u), nullptr);
+                    int64_t iv = 0;
+                    prim::val_rep gr = prim::val_rep::obj_ref;
+                    if (gv != nullptr) {
+                        if (PyBool_Check(gv)) gr = prim::val_rep::bool_;
+                        else if (PyFloat_CheckExact(gv)) gr = prim::val_rep::f64;
+                        else if (try_extract_exact_i64(gv, iv)) gr = prim::val_rep::i64;
+                        Py_DECREF(gv);
+                    }
+                    push_r(gr);
+                    if ((ins.arg & 1u) != 0u) push_r(prim::val_rep::obj_ref);
                 } else if (op == RETURN_VALUE && pass == 2u) {
                     const uint8_t is_n = stk_none.empty() ? 0u : stk_none.back();
                     const auto rr = pop_r();
@@ -1164,12 +1219,46 @@ void infer_local_reps(PyFunctionObject* fn, PyCodeObject* co, const std::vector<
                     }
                 } else {
                     const int32_t d = inst_stack_effect(ins, false);
-                    if (d < 0) {
-                        for (int32_t k = 0; k < -d; ++k) (void)pop_r();
-                    } else if (d > 0) {
-                        for (int32_t k = 0; k < d; ++k) push_r(prim::val_rep::obj_ref);
+                    int32_t pushes = 1;
+                    switch (op) {
+                        case RESUME: case NOP: case NOT_TAKEN: case MAKE_CELL: case COPY_FREE_VARS:
+                        case POP_TOP: case END_FOR: case POP_ITER: case DELETE_FAST:
+                        case STORE_GLOBAL: case DELETE_GLOBAL: case STORE_DEREF: case DELETE_DEREF:
+                        case STORE_ATTR: case DELETE_ATTR: case STORE_SUBSCR: case DELETE_SUBSCR:
+                        case STORE_SLICE: case LIST_APPEND: case LIST_EXTEND: case SET_ADD:
+                        case SET_UPDATE: case MAP_ADD: case DICT_UPDATE: case DICT_MERGE:
+                        case POP_EXCEPT: case RAISE_VARARGS: case RERAISE: case RETURN_VALUE:
+                        case JUMP_FORWARD: case JUMP_BACKWARD: case JUMP_BACKWARD_NO_INTERRUPT:
+                        case POP_JUMP_IF_FALSE: case POP_JUMP_IF_TRUE:
+                        case POP_JUMP_IF_NONE: case POP_JUMP_IF_NOT_NONE:
+                            pushes = 0;
+                            break;
+                        case GET_ITER:
+                            pushes = (d == 1) ? 2 : 1;
+                            break;
+                        case LOAD_ATTR: case LOAD_SUPER_ATTR:
+                            pushes = ((ins.arg & 1u) != 0u) ? 2 : 1;
+                            break;
+                        case LOAD_SPECIAL: case PUSH_EXC_INFO:
+                            pushes = 2;
+                            break;
+                        case UNPACK_SEQUENCE:
+                            pushes = static_cast<int32_t>(ins.arg);
+                            break;
+                        default:
+                            pushes = 1;
+                            break;
                     }
+                    const int32_t pops = pushes - d;
+                    for (int32_t k = 0; k < pops; ++k) (void)pop_r();
+                    for (int32_t k = 0; k < pushes; ++k) push_r(prim::val_rep::obj_ref);
                 }
+            }
+            for (uint32_t sb_id : blocks[b].succs) {
+                if (sb_id >= blocks.size() || blocks[sb_id].is_exc) continue;
+                const size_t n_m = std::min(in_stk[sb_id].size(), stk.size());
+                for (size_t k = 0; k < n_m; ++k)
+                    in_stk[sb_id][k] = join_rep(in_stk[sb_id][k], stk[k]);
             }
         }
     }
@@ -1260,6 +1349,7 @@ void finalize_unit_inspection(UnitRuntimeData& ud, const prim::prim_graph& ir_g)
         }
     }
     ud.cp_owned_slots.assign(ir_g.cutpoints.size(), {});
+    ud.cp_slot_reps.assign(ir_g.cutpoints.size(), {});
     for (size_t ci = 0; ci < ir_g.cutpoints.size(); ++ci) {
         const auto& cp = ir_g.cutpoints[ci];
         if (cp.slot_count == 0u) continue;
@@ -1269,13 +1359,41 @@ void finalize_unit_inspection(UnitRuntimeData& ud, const prim::prim_graph& ir_g)
                 cp.slot_map_offset, cp.slot_count, binds)) {
             continue;
         }
+        uint16_t max_sl = 0u;
+        for (const auto& sb : binds) max_sl = std::max<uint16_t>(max_sl, sb.slot_idx + 1u);
+        ud.cp_slot_reps[ci].assign(max_sl, prim::val_rep::void_);
+        std::vector<uint32_t> seen_roots;
         for (const auto& sb : binds) {
+            ud.cp_slot_reps[ci][sb.slot_idx] = sb.rep;
             if (sb.rep != prim::val_rep::obj_ref) continue;
             bool is_owned = false;
-            if (prim::resolve_owned_root(ir_g, sb.ssa_val_id, is_owned) != UINT32_MAX &&
-                is_owned) {
+            const uint32_t rt = prim::resolve_owned_root(ir_g, sb.ssa_val_id, is_owned);
+            if (rt != UINT32_MAX && is_owned &&
+                std::find(seen_roots.begin(), seen_roots.end(), rt) == seen_roots.end()) {
+                seen_roots.push_back(rt);
                 ud.cp_owned_slots[ci].push_back(sb.slot_idx);
             }
+        }
+    }
+    for (const auto& blk : ir_g.blocks) {
+        for (uint32_t id : blk.insts.span()) {
+            const auto& n = ir_g.nodes[id];
+            if (static_cast<prim::prim_op>(n.op) != prim::prim_op::call_direct ||
+                (n.policy & prim::CALL_STEALS_ARG_REFS) == 0u || n.lhs < K_HOST_OP_BASE) {
+                continue;
+            }
+            const uint32_t hid = n.lhs - K_HOST_OP_BASE;
+            if (hid >= ud.host_ops.size()) continue;
+            uint32_t exact_mask = 0u;
+            for (uint16_t k = 0; k < n.extra_u16 && k < 32u; ++k) {
+                const uint32_t aid = ir_g.arg_pool[n.rhs + k];
+                bool is_owned = false;
+                if (aid < ir_g.nodes.size() && ir_g.nodes[aid].rep == prim::val_rep::obj_ref &&
+                    prim::resolve_owned_root(ir_g, aid, is_owned) != UINT32_MAX && is_owned) {
+                    exact_mask |= (1u << k);
+                }
+            }
+            ud.host_ops[hid].obj_mask = exact_mask;
         }
     }
 }
@@ -1373,11 +1491,16 @@ CompileOutcome compile_py315_function(const CompileRequest& req) noexcept {
     }
     out.dep_epoch = req.meta ? req.meta->dep_epoch.load(std::memory_order_acquire) : 0u;
 
+    uint64_t cell_local_mask = 0ULL;
+    for (const auto& ins : insts)
+        if (ins.base_op == MAKE_CELL && ins.arg < 64u) cell_local_mask |= (1ULL << ins.arg);
+    const uint64_t eff_widened = req.widened_mask | cell_local_mask;
+
     const bool spec = !req.force_generic && ud->arg_count <= 5u;
     out.is_generic = !spec;
     for (uint8_t i = 0; i < ud->arg_count; ++i) {
         ud->arg_reps[i] = prim::val_rep::obj_ref;
-        if (!spec || ((req.widened_mask >> i) & 1ULL) != 0ULL) continue;
+        if (!spec || ((eff_widened >> i) & 1ULL) != 0ULL) continue;
         if (req.explicit_reps != nullptr) {
             ud->arg_reps[i] = req.explicit_reps[i];
         } else if (has_hint[i]) {
@@ -1446,13 +1569,23 @@ CompileOutcome compile_py315_function(const CompileRequest& req) noexcept {
                 rq.push_back(sb);
             }
         }
+        for (uint32_t ii = blocks[b].first_inst; ii < blocks[b].end_inst; ++ii) {
+            const uint32_t bo = insts[ii].byte_off;
+            for (const auto& er : exc_ranges) {
+                if (er.start_bc_offset <= bo && bo < er.end_bc_offset &&
+                    er.handler_bb_id < blocks.size() && !hot_reach[er.handler_bb_id]) {
+                    hot_reach[er.handler_bb_id] = 1u;
+                    rq.push_back(er.handler_bb_id);
+                }
+            }
+        }
     }
 
     const auto nloc = static_cast<uint16_t>(co->co_nlocalsplus);
     std::vector<prim::val_rep> local_reps(nloc, prim::val_rep::obj_ref);
     for (uint8_t i = 0; i < ud->arg_count; ++i) local_reps[i] = ud->arg_reps[i];
     std::vector<prim::val_rep> ret_reps;
-    infer_local_reps(req.fn, co, insts, blocks, hot_reach, req.widened_mask,
+    infer_local_reps(req.fn, co, insts, blocks, hot_reach, eff_widened,
                      local_reps, ret_reps, ud->returns_none);
     ud->ret_count = 1u;
     ud->ret_reps[0] = ud->returns_none ? prim::val_rep::i64 : ret_reps[0];
@@ -1508,30 +1641,33 @@ CompileOutcome compile_py315_function(const CompileRequest& req) noexcept {
     };
     std::vector<PendingCp> pending_cps;
 
-    auto make_cp = [&](uint32_t b, uint32_t inst_idx, uint32_t bc_off,
+    auto find_exc_range = [&](uint32_t bc_off) -> const prim::exc_range* {
+        for (const auto& er : exc_ranges)
+            if (er.start_bc_offset <= bc_off && bc_off < er.end_bc_offset) return &er;
+        return nullptr;
+    };
+
+    auto make_cp = [&](uint32_t cur_b, uint32_t src_b, uint32_t inst_idx, uint32_t bc_off,
                        uint16_t widen_sl = UINT16_MAX) -> uint16_t {
         std::vector<prim::slot_binding> binds;
-        std::vector<prim::val_rep> sreps(nloc + 32u, prim::val_rep::void_);
         for (uint16_t s = 0; s < nloc; ++s) {
-            const uint32_t vid = sb.lookup_slot(b, s, local_reps[s]);
+            const uint32_t vid = sb.lookup_slot(cur_b, s, local_reps[s]);
             if (vid == UINT32_MAX || vid >= g.nodes.size()) continue;
             const auto& n = g.nodes[vid];
             if (static_cast<prim::prim_op>(n.op) == prim::prim_op::constant &&
                 static_cast<prim::const_kind>(n.subop) == prim::const_kind::unbound)
                 continue;
             binds.push_back(prim::slot_binding{vid, s, n.rep});
-            sreps[s] = n.rep;
         }
-        const uint16_t d = sb.eval_depth(b);
+        const uint16_t d = sb.eval_depth(cur_b);
         std::vector<prim::val<prim::any_rep>> saved(d);
-        for (uint16_t k = d; k-- > 0u;) saved[k] = sb.pop_eval(b);
+        for (uint16_t k = d; k-- > 0u;) saved[k] = sb.pop_eval(cur_b);
         for (uint16_t k = 0; k < d; ++k) {
-            sb.push_eval(b, saved[k]);
+            sb.push_eval(cur_b, saved[k]);
             if (saved[k].id < g.nodes.size()) {
                 const auto r = g.nodes[saved[k].id].rep;
                 binds.push_back(
                     prim::slot_binding{saved[k].id, static_cast<uint16_t>(nloc + k), r});
-                if (nloc + k < sreps.size()) sreps[nloc + k] = r;
             }
         }
         prim::cutpoint_desc cp{};
@@ -1540,24 +1676,75 @@ CompileOutcome compile_py315_function(const CompileRequest& req) noexcept {
         cp.slot_count = static_cast<uint16_t>(binds.size());
         const auto id = static_cast<uint16_t>(g.cutpoints.size());
         (void)g.cutpoints.push_back(cp);
-        pending_cps.push_back(PendingCp{inst_idx, b});
+        pending_cps.push_back(PendingCp{inst_idx, src_b});
         ud->cp_widen_local.push_back(widen_sl);
         ud->cp_range_info.push_back({});
-        ud->cp_slot_reps.push_back(std::move(sreps));
         ud->cp_virt_locals.emplace_back();
         return id;
+    };
+
+    auto root_of = [&](uint32_t id) -> uint32_t {
+        while (id < g.nodes.size() &&
+               static_cast<prim::prim_op>(g.nodes[id].op) == prim::prim_op::borrow_pin &&
+               g.nodes[id].lhs < g.nodes.size()) {
+            id = g.nodes[id].lhs;
+        }
+        return id;
+    };
+    auto drop_if_owned_obj = [&](uint32_t emit_b, uint32_t src_b, uint32_t val_id,
+                                 uint32_t inst_idx, uint32_t bc_off) {
+        const uint32_t rt = root_of(val_id);
+        if (rt >= g.nodes.size() || g.nodes[rt].rep != prim::val_rep::obj_ref) return;
+        const auto& dn = g.nodes[rt];
+        const auto dop = static_cast<prim::prim_op>(dn.op);
+        if (dop == prim::prim_op::constant) {
+            const auto ck = static_cast<prim::const_kind>(dn.subop);
+            if (ck != prim::const_kind::block_param ||
+                prim::node_borrow_kind(dn) != prim::borrow_kind::none)
+                return;
+        }
+        if ((dn.policy & prim::MEM_PROVEN_ATOMIC_LEAF) != 0u || dop == prim::prim_op::box)
+            return;
+        const uint16_t cp = make_cp(emit_b, src_b, inst_idx, bc_off);
+        const uint32_t hid = add_host_op(*ud, HostOpKind::DropRef, prim::val_rep::void_,
+                                         0, 0, nullptr, nullptr, true);
+        prim::val<prim::any_rep> da[1] = {{val_id}};
+        const auto dr = gb.call_direct<void>(hid, da, cp);
+        if (dr.id < g.nodes.size()) g.nodes[dr.id].policy |= prim::CALL_STEALS_ARG_REFS;
+    };
+    auto emit_hot_unwind = [&](uint32_t unw_bb, uint32_t src_b, uint32_t inst_idx,
+                               uint32_t bc_off, const prim::exc_range& er) {
+        while (sb.eval_depth(unw_bb) > er.stack_depth) {
+            const auto sv = sb.pop_eval(unw_bb);
+            drop_if_owned_obj(unw_bb, src_b, sv.id, inst_idx, bc_off);
+        }
+        while (sb.eval_depth(unw_bb) < er.stack_depth)
+            sb.push_eval(unw_bb, {emit_py_const(gb, *ud, Py_None).id});
+        if (er.push_lasti != 0u) {
+            PyObject* lo = PyLong_FromUnsignedLong(bc_off / 2u);
+            sb.push_eval(unw_bb, {emit_py_const(gb, *ud, lo).id});
+            Py_DECREF(lo);
+        }
+        const uint16_t cp = make_cp(unw_bb, src_b, inst_idx, bc_off);
+        const uint32_t fid = add_host_op(
+            *ud, HostOpKind::Exc, prim::val_rep::obj_ref, host_sub::EXC_FETCH, 0);
+        sb.push_eval(unw_bb, {gb.call_direct<prim::obj_ref>(fid, {}, cp).id});
+        sb.emit_jump(er.handler_bb_id);
     };
 
     PyThreadState* ts = PyThreadState_GetUnchecked();
     uintptr_t clean_eb = 0;
     const uintptr_t* eb_addr = island::eval_breaker_address(ts, clean_eb);
+    uint32_t next_synth_bb = static_cast<uint32_t>(blocks.size());
 
     for (uint32_t b = 0; b < blocks.size(); ++b) {
         if (!hot_reach[b]) continue;
         sb.begin_block(b);
+        if (!blocks[b].defer_seal) sb.seal_block(b);
+        uint32_t cur_bb = b;
         const uint32_t fi = blocks[b].first_inst;
         if (b == 0u && ud->bool_const_mask != 0u) {
-            const uint16_t cp0 = make_cp(0u, fi, blocks[0].start_bc);
+            const uint16_t cp0 = make_cp(0u, 0u, fi, blocks[0].start_bc);
             for (uint8_t i = 0; i < ud->arg_count; ++i) {
                 if (((ud->bool_const_mask >> i) & 1u) == 0u) continue;
                 const auto pv = prim::val<bool>{sb.lookup_slot(0u, i, prim::val_rep::bool_)};
@@ -1568,35 +1755,8 @@ CompileOutcome compile_py315_function(const CompileRequest& req) noexcept {
         }
         if (blocks[b].is_loop_hdr) {
             gb.set_loc(blocks[b].start_bc, insts[fi].lineno);
-            gb.safepoint_poll(make_cp(b, fi, blocks[b].start_bc));
+            gb.safepoint_poll(make_cp(cur_bb, b, fi, blocks[b].start_bc));
         }
-
-        auto root_of = [&](uint32_t id) -> uint32_t {
-            while (id < g.nodes.size() &&
-                   static_cast<prim::prim_op>(g.nodes[id].op) == prim::prim_op::borrow_pin &&
-                   g.nodes[id].lhs < g.nodes.size()) {
-                id = g.nodes[id].lhs;
-            }
-            return id;
-        };
-        auto drop_if_owned_obj = [&](uint32_t val_id, uint32_t inst_idx, uint32_t bc_off) {
-            const uint32_t rt = root_of(val_id);
-            if (rt >= g.nodes.size() || g.nodes[rt].rep != prim::val_rep::obj_ref) return;
-            const auto& dn = g.nodes[rt];
-            const auto dop = static_cast<prim::prim_op>(dn.op);
-            if (dop == prim::prim_op::constant) {
-                const auto ck = static_cast<prim::const_kind>(dn.subop);
-                if (ck != prim::const_kind::block_param || dn.aux_id == 0u) return;
-            }
-            if ((dn.policy & prim::MEM_PROVEN_ATOMIC_LEAF) != 0u || dop == prim::prim_op::box)
-                return;
-            const uint16_t cp = make_cp(b, inst_idx, bc_off);
-            const uint32_t hid = add_host_op(*ud, HostOpKind::DropRef, prim::val_rep::void_,
-                                             0, 0, nullptr, nullptr, true);
-            prim::val<prim::any_rep> da[1] = {{val_id}};
-            const auto dr = gb.call_direct<void>(hid, da, cp);
-            if (dr.id < g.nodes.size()) g.nodes[dr.id].policy |= prim::CALL_STEALS_ARG_REFS;
-        };
 
         struct HotHooks {
             prim::graph_builder* gb;
@@ -1608,45 +1768,64 @@ CompileOutcome compile_py315_function(const CompileRequest& req) noexcept {
             decltype(unbox_to)* unbox_fn;
             decltype(make_cp)* mk_cp;
             decltype(drop_if_owned_obj)* drop_fn;
-            uint32_t bb;
+            decltype(emit_hot_unwind)* unw_fn;
+            uint32_t* bb_ptr;
+            uint32_t* synth_ptr;
+            uint32_t src_b;
             uint32_t inst_idx;
             uint32_t bc_off;
+            const prim::exc_range* er;
             bool steals_refs = true;
+            bool has_exc_handler() const noexcept { return er != nullptr; }
+            void branch_on_exc(prim::val<bool> is_ok, uint32_t failed_obj_id = UINT32_MAX) {
+                if (er == nullptr) return;
+                const uint32_t ok_bb = (*synth_ptr)++;
+                const uint32_t unw_bb = (*synth_ptr)++;
+                hsb->emit_branch(is_ok, ok_bb, unw_bb);
+                hsb->begin_block(unw_bb);
+                hsb->seal_block(unw_bb);
+                if (failed_obj_id != UINT32_MAX)
+                    (*drop_fn)(unw_bb, src_b, failed_obj_id, inst_idx, bc_off);
+                (*unw_fn)(unw_bb, src_b, inst_idx, bc_off, *er);
+                hsb->begin_block(ok_bb);
+                hsb->seal_block(ok_bb);
+                *bb_ptr = ok_bb;
+            }
             uint16_t next_cp(uint16_t widen = UINT16_MAX) {
-                return (*mk_cp)(bb, inst_idx, bc_off, widen);
+                return (*mk_cp)(*bb_ptr, src_b, inst_idx, bc_off, widen);
             }
             prim::val<prim::obj_ref> pop_obj() {
-                const auto v = hsb->pop_eval(bb);
+                const auto v = hsb->pop_eval(*bb_ptr);
                 const auto r = v.id < gb->graph().nodes.size()
                     ? gb->graph().nodes[v.id].rep : prim::val_rep::obj_ref;
                 return (*box_fn)(v, r);
             }
             prim::val<prim::obj_ref> peek_obj(size_t d) {
                 std::vector<prim::val<prim::any_rep>> tmp(d + 1u);
-                for (size_t i = 0; i <= d; ++i) tmp[i] = hsb->pop_eval(bb);
+                for (size_t i = 0; i <= d; ++i) tmp[i] = hsb->pop_eval(*bb_ptr);
                 const auto r = tmp[d].id < gb->graph().nodes.size()
                     ? gb->graph().nodes[tmp[d].id].rep : prim::val_rep::obj_ref;
                 const auto res = (*box_fn)(tmp[d], r);
                 tmp[d] = {res.id};
-                for (size_t i = d + 1u; i-- > 0u;) hsb->push_eval(bb, tmp[i]);
+                for (size_t i = d + 1u; i-- > 0u;) hsb->push_eval(*bb_ptr, tmp[i]);
                 return res;
             }
             void discard_top() {
-                const auto v = hsb->pop_eval(bb);
-                (*drop_fn)(v.id, inst_idx, bc_off);
+                const auto v = hsb->pop_eval(*bb_ptr);
+                (*drop_fn)(*bb_ptr, src_b, v.id, inst_idx, bc_off);
             }
             void swap_top(size_t n) {
                 std::vector<prim::val<prim::any_rep>> tmp(n);
-                for (size_t i = 0; i < n; ++i) tmp[i] = hsb->pop_eval(bb);
+                for (size_t i = 0; i < n; ++i) tmp[i] = hsb->pop_eval(*bb_ptr);
                 std::swap(tmp[0], tmp[n - 1u]);
-                for (size_t i = n; i-- > 0u;) hsb->push_eval(bb, tmp[i]);
+                for (size_t i = n; i-- > 0u;) hsb->push_eval(*bb_ptr, tmp[i]);
             }
-            void push_obj(prim::val<prim::obj_ref> v) { hsb->push_eval(bb, {v.id}); }
-            void push_bool(prim::val<bool> v) { hsb->push_eval(bb, {v.id}); }
+            void push_obj(prim::val<prim::obj_ref> v) { hsb->push_eval(*bb_ptr, {v.id}); }
+            void push_bool(prim::val<bool> v) { hsb->push_eval(*bb_ptr, {v.id}); }
             prim::val<prim::obj_ref> load_local(uint16_t sl, bool chk, bool clr) {
-                if (clr) return hsb->load_and_clear_local(bb, sl);
+                if (clr) return hsb->load_and_clear_local(*bb_ptr, sl);
                 const auto lr = (*lreps)[sl];
-                const auto v = hsb->read_local(bb, sl, lr);
+                const auto v = hsb->read_local(*bb_ptr, sl, lr);
                 if (chk && lr == prim::val_rep::obj_ref) {
                     const auto z = gb->constant<prim::obj_ref>(
                         prim::obj_ref{0ULL}, prim::borrow_kind::pinned_const);
@@ -1658,31 +1837,32 @@ CompileOutcome compile_py315_function(const CompileRequest& req) noexcept {
             void store_local(uint16_t sl, prim::val<prim::obj_ref> v) {
                 const auto lr = (*lreps)[sl];
                 const uint32_t old_id = (lr == prim::val_rep::obj_ref)
-                    ? hsb->lookup_slot(bb, sl, lr) : UINT32_MAX;
+                    ? hsb->lookup_slot(*bb_ptr, sl, lr) : UINT32_MAX;
                 const uint32_t uv = (*unbox_fn)(v, lr, lr == prim::val_rep::obj_ref ? 0u : next_cp(sl));
-                hsb->write_local(bb, sl, {uv});
-                if (lr != prim::val_rep::obj_ref) (*drop_fn)(v.id, inst_idx, bc_off);
-                else if (old_id != uv) (*drop_fn)(old_id, inst_idx, bc_off);
+                hsb->write_local(*bb_ptr, sl, {uv});
+                if (lr != prim::val_rep::obj_ref) (*drop_fn)(*bb_ptr, src_b, v.id, inst_idx, bc_off);
+                else if (old_id != uv) (*drop_fn)(*bb_ptr, src_b, old_id, inst_idx, bc_off);
             }
             void del_local(uint16_t sl) {
                 const uint32_t old_id = ((*lreps)[sl] == prim::val_rep::obj_ref)
-                    ? hsb->lookup_slot(bb, sl, prim::val_rep::obj_ref) : UINT32_MAX;
-                hsb->delete_local(bb, sl);
-                (*drop_fn)(old_id, inst_idx, bc_off);
+                    ? hsb->lookup_slot(*bb_ptr, sl, prim::val_rep::obj_ref) : UINT32_MAX;
+                hsb->delete_local(*bb_ptr, sl);
+                (*drop_fn)(*bb_ptr, src_b, old_id, inst_idx, bc_off);
             }
         };
 
         auto emit_hot_inst = [&](uint32_t i) -> bool {
             const BcInst& ins = insts[i];
             gb.set_loc(ins.byte_off, ins.lineno);
+            const prim::exc_range* er = find_exc_range(ins.byte_off);
             const uint8_t op = ins.base_op;
             if (op == LOAD_SMALL_INT) {
-                sb.push_eval(b, {gb.constant<int64_t>(static_cast<int64_t>(ins.arg)).id});
+                sb.push_eval(cur_bb, {gb.constant<int64_t>(static_cast<int64_t>(ins.arg)).id});
                 return true;
             }
             if (op == LOAD_COMMON_CONSTANT && ins.arg >= 9u && ins.arg <= 11u) {
-                if (ins.arg == 11u) sb.push_eval(b, {gb.constant<int64_t>(-1).id});
-                else sb.push_eval(b, {gb.constant<bool>(ins.arg == 9u).id});
+                if (ins.arg == 11u) sb.push_eval(cur_bb, {gb.constant<int64_t>(-1).id});
+                else sb.push_eval(cur_bb, {gb.constant<bool>(ins.arg == 9u).id});
                 return true;
             }
             if (op == LOAD_CONST &&
@@ -1690,13 +1870,13 @@ CompileOutcome compile_py315_function(const CompileRequest& req) noexcept {
                 PyObject* c = PyTuple_GET_ITEM(co->co_consts, ins.arg);
                 int64_t iv = 0;
                 if (PyBool_Check(c))
-                    sb.push_eval(b, {gb.constant<bool>(c == Py_True).id});
+                    sb.push_eval(cur_bb, {gb.constant<bool>(c == Py_True).id});
                 else if (PyFloat_CheckExact(c))
-                    sb.push_eval(b, {gb.constant<double>(PyFloat_AS_DOUBLE(c)).id});
+                    sb.push_eval(cur_bb, {gb.constant<double>(PyFloat_AS_DOUBLE(c)).id});
                 else if (try_extract_exact_i64(c, iv))
-                    sb.push_eval(b, {gb.constant<int64_t>(iv).id});
+                    sb.push_eval(cur_bb, {gb.constant<int64_t>(iv).id});
                 else
-                    sb.push_eval(b, {emit_py_const(gb, *ud, c).id});
+                    sb.push_eval(cur_bb, {emit_py_const(gb, *ud, c).id});
                 return true;
             }
             if (op == LOAD_GLOBAL) {
@@ -1708,18 +1888,18 @@ CompileOutcome compile_py315_function(const CompileRequest& req) noexcept {
                         gb.depend_watch(tok);
                         int64_t iv = 0;
                         if (PyBool_Check(gv))
-                            sb.push_eval(b, {gb.constant<bool>(gv == Py_True).id});
+                            sb.push_eval(cur_bb, {gb.constant<bool>(gv == Py_True).id});
                         else if (PyFloat_CheckExact(gv))
-                            sb.push_eval(b, {gb.constant<double>(PyFloat_AS_DOUBLE(gv)).id});
+                            sb.push_eval(cur_bb, {gb.constant<double>(PyFloat_AS_DOUBLE(gv)).id});
                         else if (try_extract_exact_i64(gv, iv))
-                            sb.push_eval(b, {gb.constant<int64_t>(iv).id});
+                            sb.push_eval(cur_bb, {gb.constant<int64_t>(iv).id});
                         else {
                             if (PyFunction_Check(gv))
                                 ud->extra_fn_deps.push_back(reinterpret_cast<PyFunctionObject*>(gv));
-                            sb.push_eval(b, {emit_py_const(gb, *ud, gv).id});
+                            sb.push_eval(cur_bb, {emit_py_const(gb, *ud, gv).id});
                         }
                         if ((ins.arg & 1u) != 0u)
-                            sb.push_eval(b, {gb.constant<prim::obj_ref>(
+                            sb.push_eval(cur_bb, {gb.constant<prim::obj_ref>(
                                 prim::obj_ref{0ULL}, prim::borrow_kind::pinned_const).id});
                         Py_DECREF(gv);
                         return true;
@@ -1728,81 +1908,104 @@ CompileOutcome compile_py315_function(const CompileRequest& req) noexcept {
             }
             if (op == LOAD_FAST || op == LOAD_FAST_BORROW) {
                 const auto sl = static_cast<uint16_t>(ins.arg);
-                sb.push_eval(b, sb.read_local(b, sl, local_reps[sl]));
+                sb.push_eval(cur_bb, sb.read_local(cur_bb, sl, local_reps[sl]));
                 return true;
             }
             if (op == LOAD_FAST_LOAD_FAST || op == LOAD_FAST_BORROW_LOAD_FAST_BORROW) {
                 const auto s0 = static_cast<uint16_t>(ins.arg >> 4u);
                 const auto s1 = static_cast<uint16_t>(ins.arg & 15u);
-                sb.push_eval(b, sb.read_local(b, s0, local_reps[s0]));
-                sb.push_eval(b, sb.read_local(b, s1, local_reps[s1]));
+                sb.push_eval(cur_bb, sb.read_local(cur_bb, s0, local_reps[s0]));
+                sb.push_eval(cur_bb, sb.read_local(cur_bb, s1, local_reps[s1]));
                 return true;
             }
             if (op == STORE_FAST) {
                 const auto sl = static_cast<uint16_t>(ins.arg);
                 const auto lr = local_reps[sl];
                 const uint32_t old_id = (lr == prim::val_rep::obj_ref)
-                    ? sb.lookup_slot(b, sl, lr) : UINT32_MAX;
-                const auto v = sb.pop_eval(b);
+                    ? sb.lookup_slot(cur_bb, sl, lr) : UINT32_MAX;
+                const auto v = sb.pop_eval(cur_bb);
                 const auto vr = v.id < g.nodes.size() ? g.nodes[v.id].rep : prim::val_rep::obj_ref;
                 if (vr == lr) {
-                    sb.write_local(b, sl, v);
+                    sb.write_local(cur_bb, sl, v);
                     if (lr == prim::val_rep::obj_ref && old_id != v.id)
-                        drop_if_owned_obj(old_id, i, ins.byte_off);
+                        drop_if_owned_obj(cur_bb, b, old_id, i, ins.byte_off);
                 } else if (lr == prim::val_rep::f64 && vr == prim::val_rep::i64) {
-                    sb.write_local(b, sl, {gb.cast<double, int64_t>(
+                    sb.write_local(cur_bb, sl, {gb.cast<double, int64_t>(
                         prim::cast_kind::int_to_float_ieee, {v.id}).id});
                 } else if (lr == prim::val_rep::obj_ref) {
-                    sb.write_local(b, sl, {box_any(v, vr).id});
-                    drop_if_owned_obj(old_id, i, ins.byte_off);
+                    sb.write_local(cur_bb, sl, {box_any(v, vr).id});
+                    drop_if_owned_obj(cur_bb, b, old_id, i, ins.byte_off);
                 } else {
                     const auto bv = box_any(v, vr);
-                    const uint32_t uv = unbox_to(bv, lr, make_cp(b, i, ins.byte_off, sl));
-                    sb.write_local(b, sl, {uv});
-                    drop_if_owned_obj(bv.id, i, ins.byte_off);
+                    const uint32_t uv = unbox_to(bv, lr, make_cp(cur_bb, b, i, ins.byte_off, sl));
+                    sb.write_local(cur_bb, sl, {uv});
+                    drop_if_owned_obj(cur_bb, b, bv.id, i, ins.byte_off);
                 }
                 return true;
             }
-            if (op == BINARY_OP && ins.arg != 26u && sb.eval_depth(b) >= 2u) {
-                const auto rv = sb.pop_eval(b);
-                const auto lv = sb.pop_eval(b);
+            if (op == BINARY_OP && ins.arg != 26u && sb.eval_depth(cur_bb) >= 2u) {
+                const auto rv = sb.pop_eval(cur_bb);
+                const auto lv = sb.pop_eval(cur_bb);
                 const auto rr = rv.id < g.nodes.size() ? g.nodes[rv.id].rep : prim::val_rep::obj_ref;
                 const auto lr = lv.id < g.nodes.size() ? g.nodes[lv.id].rep : prim::val_rep::obj_ref;
                 const uint32_t bop = ins.arg >= 13u ? (ins.arg - 13u) : ins.arg;
                 if (lr == prim::val_rep::i64 && rr == prim::val_rep::i64 &&
                     (bop == 0u || bop == 5u || bop == 10u || bop == 1u || bop == 7u ||
                      bop == 12u || bop == 2u || bop == 6u)) {
-                    sb.push_eval(b, lv);
-                    sb.push_eval(b, rv);
-                    const uint16_t cp = make_cp(b, i, ins.byte_off);
-                    (void)sb.pop_eval(b);
-                    (void)sb.pop_eval(b);
+                    uint16_t wsl = UINT16_MAX;
+                    if ((bop == 0u || bop == 5u || bop == 10u) &&
+                        i + 1u < blocks[b].end_inst && insts[i + 1u].base_op == STORE_FAST &&
+                        insts[i + 1u].arg < 64u) {
+                        wsl = static_cast<uint16_t>(insts[i + 1u].arg);
+                    }
+                    sb.push_eval(cur_bb, lv);
+                    sb.push_eval(cur_bb, rv);
+                    const uint16_t cp = make_cp(cur_bb, b, i, ins.byte_off, wsl);
+                    (void)sb.pop_eval(cur_bb);
+                    (void)sb.pop_eval(cur_bb);
                     prim::val<int64_t> a{lv.id}, c{rv.id}, res{};
+                    if ((bop == 2u || bop == 6u) && er != nullptr) {
+                        const auto nz = gb.compare(prim::cmp_pred::ne, c, gb.constant<int64_t>(0));
+                        const uint32_t ok_bb = next_synth_bb++;
+                        const uint32_t zd_bb = next_synth_bb++;
+                        sb.emit_branch(nz, ok_bb, zd_bb);
+                        sb.begin_block(zd_bb);
+                        sb.seal_block(zd_bb);
+                        const uint32_t zhid = add_host_op(
+                            *ud, HostOpKind::Exc, prim::val_rep::bool_, host_sub::EXC_ZERO_DIV, 0,
+                            nullptr, nullptr, false, 0u, 2u, ins.byte_off);
+                        (void)gb.call_direct<bool>(zhid, {}, make_cp(zd_bb, b, i, ins.byte_off));
+                        emit_hot_unwind(zd_bb, b, i, ins.byte_off, *er);
+                        sb.begin_block(ok_bb);
+                        sb.seal_block(ok_bb);
+                        cur_bb = ok_bb;
+                    }
+                    const uint16_t op_cp = (cur_bb == b) ? cp : make_cp(cur_bb, b, i, ins.byte_off, wsl);
                     if (bop == 0u)
-                        res = gb.binary(prim::binary_kind::add, a, c, prim::ovf_policy::deopt_on_ovf, cp);
+                        res = gb.binary(prim::binary_kind::add, a, c, prim::ovf_policy::deopt_on_ovf, op_cp);
                     else if (bop == 10u)
-                        res = gb.binary(prim::binary_kind::sub, a, c, prim::ovf_policy::deopt_on_ovf, cp);
+                        res = gb.binary(prim::binary_kind::sub, a, c, prim::ovf_policy::deopt_on_ovf, op_cp);
                     else if (bop == 5u)
-                        res = gb.binary(prim::binary_kind::mul, a, c, prim::ovf_policy::deopt_on_ovf, cp);
+                        res = gb.binary(prim::binary_kind::mul, a, c, prim::ovf_policy::deopt_on_ovf, op_cp);
                     else if (bop == 2u)
-                        res = gb.divmod_floor(prim::divmod_kind::floor_div, a, c, cp);
+                        res = gb.divmod_floor(prim::divmod_kind::floor_div, a, c, op_cp);
                     else if (bop == 6u)
-                        res = gb.divmod_floor(prim::divmod_kind::floor_mod, a, c, cp);
+                        res = gb.divmod_floor(prim::divmod_kind::floor_mod, a, c, op_cp);
                     else if (bop == 1u) res = gb.binary(prim::binary_kind::bit_and, a, c);
                     else if (bop == 7u) res = gb.binary(prim::binary_kind::bit_or, a, c);
                     else res = gb.binary(prim::binary_kind::bit_xor, a, c);
-                    sb.push_eval(b, {res.id});
+                    sb.push_eval(cur_bb, {res.id});
                     return true;
                 }
                 if ((lr == prim::val_rep::f64 || rr == prim::val_rep::f64 || bop == 11u) &&
                     (lr == prim::val_rep::i64 || lr == prim::val_rep::f64) &&
                     (rr == prim::val_rep::i64 || rr == prim::val_rep::f64) &&
                     (bop == 0u || bop == 5u || bop == 10u || bop == 11u)) {
-                    sb.push_eval(b, lv);
-                    sb.push_eval(b, rv);
-                    const uint16_t cp = (bop == 11u) ? make_cp(b, i, ins.byte_off) : 0u;
-                    (void)sb.pop_eval(b);
-                    (void)sb.pop_eval(b);
+                    sb.push_eval(cur_bb, lv);
+                    sb.push_eval(cur_bb, rv);
+                    const uint16_t cp = (bop == 11u) ? make_cp(cur_bb, b, i, ins.byte_off) : 0u;
+                    (void)sb.pop_eval(cur_bb);
+                    (void)sb.pop_eval(cur_bb);
                     const auto fa = lr == prim::val_rep::f64
                         ? prim::val<double>{lv.id}
                         : gb.cast<double, int64_t>(prim::cast_kind::int_to_float_ieee, {lv.id});
@@ -1810,24 +2013,41 @@ CompileOutcome compile_py315_function(const CompileRequest& req) noexcept {
                         ? prim::val<double>{rv.id}
                         : gb.cast<double, int64_t>(prim::cast_kind::int_to_float_ieee, {rv.id});
                     if (bop == 11u) {
-                        gb.guard_pred(
-                            gb.compare(prim::cmp_pred::ne, fb, gb.constant<double>(0.0)), cp);
-                        sb.push_eval(b, {gb.binary(prim::binary_kind::div_ieee, fa, fb).id});
+                        if (er != nullptr) {
+                            const auto nz = gb.compare(prim::cmp_pred::ne, fb, gb.constant<double>(0.0));
+                            const uint32_t ok_bb = next_synth_bb++;
+                            const uint32_t zd_bb = next_synth_bb++;
+                            sb.emit_branch(nz, ok_bb, zd_bb);
+                            sb.begin_block(zd_bb);
+                            sb.seal_block(zd_bb);
+                            const uint32_t zhid = add_host_op(
+                                *ud, HostOpKind::Exc, prim::val_rep::bool_, host_sub::EXC_ZERO_DIV, 0,
+                                nullptr, nullptr, false, 0u, 2u, ins.byte_off);
+                            (void)gb.call_direct<bool>(zhid, {}, make_cp(zd_bb, b, i, ins.byte_off));
+                            emit_hot_unwind(zd_bb, b, i, ins.byte_off, *er);
+                            sb.begin_block(ok_bb);
+                            sb.seal_block(ok_bb);
+                            cur_bb = ok_bb;
+                        } else {
+                            gb.guard_pred(
+                                gb.compare(prim::cmp_pred::ne, fb, gb.constant<double>(0.0)), cp);
+                        }
+                        sb.push_eval(cur_bb, {gb.binary(prim::binary_kind::div_ieee, fa, fb).id});
                     } else if (bop == 0u) {
-                        sb.push_eval(b, {gb.binary(prim::binary_kind::add, fa, fb).id});
+                        sb.push_eval(cur_bb, {gb.binary(prim::binary_kind::add, fa, fb).id});
                     } else if (bop == 10u) {
-                        sb.push_eval(b, {gb.binary(prim::binary_kind::sub, fa, fb).id});
+                        sb.push_eval(cur_bb, {gb.binary(prim::binary_kind::sub, fa, fb).id});
                     } else {
-                        sb.push_eval(b, {gb.binary(prim::binary_kind::mul, fa, fb).id});
+                        sb.push_eval(cur_bb, {gb.binary(prim::binary_kind::mul, fa, fb).id});
                     }
                     return true;
                 }
-                sb.push_eval(b, lv);
-                sb.push_eval(b, rv);
+                sb.push_eval(cur_bb, lv);
+                sb.push_eval(cur_bb, rv);
             }
-            if (op == COMPARE_OP && sb.eval_depth(b) >= 2u) {
-                const auto rv = sb.pop_eval(b);
-                const auto lv = sb.pop_eval(b);
+            if (op == COMPARE_OP && sb.eval_depth(cur_bb) >= 2u) {
+                const auto rv = sb.pop_eval(cur_bb);
+                const auto lv = sb.pop_eval(cur_bb);
                 const auto rr = rv.id < g.nodes.size() ? g.nodes[rv.id].rep : prim::val_rep::obj_ref;
                 const auto lr = lv.id < g.nodes.size() ? g.nodes[lv.id].rep : prim::val_rep::obj_ref;
                 const uint32_t cop = ins.arg >> 5u;
@@ -1837,7 +2057,7 @@ CompileOutcome compile_py315_function(const CompileRequest& req) noexcept {
                 if (lr == prim::val_rep::i64 && rr == prim::val_rep::i64 && cop <= 5u) {
                     const auto cv = gb.compare(PREDS[cop], prim::val<int64_t>{lv.id},
                                                prim::val<int64_t>{rv.id});
-                    sb.push_eval(b, {(ins.arg & 16u) != 0u ? cv.id : box_bool_immortal(cv).id});
+                    sb.push_eval(cur_bb, {(ins.arg & 16u) != 0u ? cv.id : box_bool_immortal(cv).id});
                     return true;
                 }
                 if ((lr == prim::val_rep::f64 || rr == prim::val_rep::f64) &&
@@ -1850,35 +2070,37 @@ CompileOutcome compile_py315_function(const CompileRequest& req) noexcept {
                         ? prim::val<double>{rv.id}
                         : gb.cast<double, int64_t>(prim::cast_kind::int_to_float_ieee, {rv.id});
                     const auto cv = gb.compare(PREDS[cop], fa, fb);
-                    sb.push_eval(b, {(ins.arg & 16u) != 0u ? cv.id : box_bool_immortal(cv).id});
+                    sb.push_eval(cur_bb, {(ins.arg & 16u) != 0u ? cv.id : box_bool_immortal(cv).id});
                     return true;
                 }
-                sb.push_eval(b, lv);
-                sb.push_eval(b, rv);
+                sb.push_eval(cur_bb, lv);
+                sb.push_eval(cur_bb, rv);
             }
             HotHooks hh{&gb, ud.get(), co, &sb, &local_reps, &box_any, &unbox_to,
-                        &make_cp, &drop_if_owned_obj, b, i, ins.byte_off, true};
+                        &make_cp, &drop_if_owned_obj, &emit_hot_unwind, &cur_bb, &next_synth_bb,
+                        b, i, ins.byte_off, er, true};
             return emit_boxed_nonterm_inst(ins, hh);
         };
 
         for (uint32_t i = fi; i + 1u < blocks[b].end_inst; ++i) {
-            if (!emit_hot_inst(i)) {
-                out.error = "HOT_EMIT_FAILED";
+            if (!emit_hot_inst(i) || g.oom()) {
+                out.error = g.oom() ? "COMPILE_ARENA_OOM" : "HOT_EMIT_FAILED";
                 return out;
             }
         }
         const uint32_t li = blocks[b].end_inst - 1u;
         const BcInst& last = insts[li];
+        const prim::exc_range* last_er = find_exc_range(last.byte_off);
         gb.set_loc(last.byte_off, last.lineno);
         uint32_t toff = 0u;
         bool unc = false;
         if (last.base_op == RETURN_VALUE) {
-            const uint16_t rcp = make_cp(b, li, last.byte_off);
-            const auto rv = sb.pop_eval(b);
+            const uint16_t rcp = make_cp(cur_bb, b, li, last.byte_off);
+            const auto rv = sb.pop_eval(cur_bb);
             const auto rr = rv.id < g.nodes.size() ? g.nodes[rv.id].rep : prim::val_rep::obj_ref;
             uint32_t out_id = rv.id;
             if (ud->returns_none) {
-                drop_if_owned_obj(rv.id, li, last.byte_off);
+                drop_if_owned_obj(cur_bb, b, rv.id, li, last.byte_off);
                 out_id = gb.constant<int64_t>(0).id;
             } else if (rr != ud->ret_reps[0]) {
                 if (ud->ret_reps[0] == prim::val_rep::obj_ref) out_id = box_any(rv, rr).id;
@@ -1888,45 +2110,79 @@ CompileOutcome compile_py315_function(const CompileRequest& req) noexcept {
                 else {
                     const auto bv = box_any(rv, rr);
                     out_id = unbox_to(bv, ud->ret_reps[0], rcp);
-                    drop_if_owned_obj(bv.id, li, last.byte_off);
+                    drop_if_owned_obj(cur_bb, b, bv.id, li, last.byte_off);
                 }
             }
             const uint32_t ret_rt = (ud->ret_reps[0] == prim::val_rep::obj_ref && !ud->returns_none)
                 ? root_of(out_id) : UINT32_MAX;
-            while (sb.eval_depth(b) > 0u) {
-                const auto sv = sb.pop_eval(b);
-                if (root_of(sv.id) != ret_rt) drop_if_owned_obj(sv.id, li, last.byte_off);
+            while (sb.eval_depth(cur_bb) > 0u) {
+                const auto sv = sb.pop_eval(cur_bb);
+                if (root_of(sv.id) != ret_rt) drop_if_owned_obj(cur_bb, b, sv.id, li, last.byte_off);
             }
-            sb.push_eval(b, {out_id});
+            sb.push_eval(cur_bb, {out_id});
             for (uint16_t s = 0; s < nloc; ++s) {
                 if (local_reps[s] != prim::val_rep::obj_ref) continue;
-                const uint32_t lid = sb.lookup_slot(b, s, prim::val_rep::obj_ref);
-                sb.delete_local(b, s);
-                if (root_of(lid) != ret_rt) drop_if_owned_obj(lid, li, last.byte_off);
+                const uint32_t lid = sb.lookup_slot(cur_bb, s, prim::val_rep::obj_ref);
+                sb.delete_local(cur_bb, s);
+                if (root_of(lid) != ret_rt) drop_if_owned_obj(cur_bb, b, lid, li, last.byte_off);
             }
-            const auto final_out = sb.pop_eval(b);
+            const auto final_out = sb.pop_eval(cur_bb);
             prim::val<prim::any_rep> rets[1] = {final_out};
             sb.emit_return(rets);
         } else if (last.base_op == RAISE_VARARGS || last.base_op == RERAISE) {
-            gb.deopt_continue(make_cp(b, li, last.byte_off));
+            if (last_er != nullptr) {
+                HotHooks hh{&gb, ud.get(), co, &sb, &local_reps, &box_any, &unbox_to,
+                            &make_cp, &drop_if_owned_obj, &emit_hot_unwind, &cur_bb, &next_synth_bb,
+                            b, li, last.byte_off, last_er, true};
+                std::vector<prim::val<prim::any_rep>> rargs;
+                const uint32_t cnt = (last.base_op == RERAISE) ? 1u : last.arg;
+                for (uint32_t k = 0; k < cnt; ++k) rargs.push_back({hh.pop_obj().id});
+                if (cnt == 2u) std::swap(rargs[0], rargs[1]);
+                bool st = false; uint32_t msk = 0u;
+                compute_steal_plan(g, true, HostOpKind::Exc, rargs, st, msk);
+                const uint32_t hid = add_host_op(
+                    *ud, HostOpKind::Exc, prim::val_rep::bool_,
+                    last.base_op == RERAISE ? host_sub::EXC_RERAISE : host_sub::EXC_RAISE, 0,
+                    nullptr, nullptr, st, msk, 2u, last.byte_off);
+                const auto rc = gb.call_direct<bool>(hid, rargs, make_cp(cur_bb, b, li, last.byte_off));
+                if (st && rc.id < g.nodes.size()) g.nodes[rc.id].policy |= prim::CALL_STEALS_ARG_REFS;
+                emit_hot_unwind(cur_bb, b, li, last.byte_off, *last_er);
+            } else {
+                gb.deopt_continue(make_cp(cur_bb, b, li, last.byte_off));
+            }
         } else if (last.base_op == FOR_ITER && opcode_jump_target(last, toff, unc)) {
-            const uint16_t cp = make_cp(b, li, last.byte_off);
             HotHooks hh{&gb, ud.get(), co, &sb, &local_reps, &box_any, &unbox_to,
-                        &make_cp, &drop_if_owned_obj, b, li, last.byte_off, true};
-            const auto it_v = hh.peek_obj(0u);
-            const uint32_t nid = add_host_op(
-                *ud, HostOpKind::Iter, prim::val_rep::bool_, host_sub::ITER_NEXT, 0);
+                        &make_cp, &drop_if_owned_obj, &emit_hot_unwind, &cur_bb, &next_synth_bb,
+                        b, li, last.byte_off, last_er, true};
+            const auto it_v = hh.peek_obj(1u);
             prim::val<prim::any_rep> ia[1] = {{it_v.id}};
-            const auto has_n = gb.call_direct<bool>(nid, ia, cp);
-            const auto nxt_bb = static_cast<uint32_t>(g.blocks.size());
-            const auto exh_bb = nxt_bb + 1u;
+            prim::val<bool> has_n{};
+            if (last_er != nullptr) {
+                const uint16_t cp = make_cp(cur_bb, b, li, last.byte_off);
+                const uint32_t nid = add_host_op(
+                    *ud, HostOpKind::Iter, prim::val_rep::i64, host_sub::ITER_NEXT, 0,
+                    nullptr, nullptr, false, 0u, 3u, last.byte_off);
+                const auto tri = gb.call_direct<int64_t>(nid, ia, cp);
+                hh.branch_on_exc(gb.compare(prim::cmp_pred::ge, tri, gb.constant<int64_t>(0)));
+                has_n = gb.compare(prim::cmp_pred::ne, tri, gb.constant<int64_t>(0));
+            } else {
+                const uint16_t cp = make_cp(cur_bb, b, li, last.byte_off);
+                const uint32_t nid = add_host_op(
+                    *ud, HostOpKind::Iter, prim::val_rep::bool_, host_sub::ITER_NEXT, 0);
+                has_n = gb.call_direct<bool>(nid, ia, cp);
+            }
+            const uint16_t tcp = make_cp(cur_bb, b, li, last.byte_off);
+            const uint32_t nxt_bb = next_synth_bb++;
+            const uint32_t exh_bb = next_synth_bb++;
             sb.emit_branch(has_n, nxt_bb, exh_bb);
             sb.begin_block(nxt_bb);
+            sb.seal_block(nxt_bb);
             const uint32_t tid = add_host_op(
                 *ud, HostOpKind::Iter, prim::val_rep::obj_ref, host_sub::ITER_TAKE, 0);
-            sb.push_eval(nxt_bb, {gb.call_direct<prim::obj_ref>(tid, {}, cp).id});
+            sb.push_eval(nxt_bb, {gb.call_direct<prim::obj_ref>(tid, {}, tcp).id});
             sb.emit_jump(b + 1u);
             sb.begin_block(exh_bb);
+            sb.seal_block(exh_bb);
             if (inst_stack_effect(last, true) > 0)
                 sb.push_eval(exh_bb, {emit_py_const(gb, *ud, Py_None).id});
             sb.emit_jump(off_to_bb[toff]);
@@ -1935,11 +2191,11 @@ CompileOutcome compile_py315_function(const CompileRequest& req) noexcept {
             if (unc) {
                 sb.emit_jump(tbb);
             } else if (!hot_reach[tbb] || !hot_reach[b + 1u]) {
-                (void)sb.pop_eval(b);
+                (void)sb.pop_eval(cur_bb);
                 sb.emit_jump(hot_reach[tbb] ? tbb : (b + 1u));
             } else {
-                const uint16_t cp = make_cp(b, li, last.byte_off);
-                const auto raw_v = sb.pop_eval(b);
+                const uint16_t cp = make_cp(cur_bb, b, li, last.byte_off);
+                const auto raw_v = sb.pop_eval(cur_bb);
                 const auto rr = raw_v.id < g.nodes.size()
                     ? g.nodes[raw_v.id].rep : prim::val_rep::obj_ref;
                 prim::val<bool> cond{};
@@ -1960,13 +2216,29 @@ CompileOutcome compile_py315_function(const CompileRequest& req) noexcept {
                 } else if (rr == prim::val_rep::f64) {
                     cond = gb.compare(prim::cmp_pred::ne, prim::val<double>{raw_v.id},
                                       gb.constant<double>(0.0));
+                } else if (last_er != nullptr) {
+                    HotHooks hh{&gb, ud.get(), co, &sb, &local_reps, &box_any, &unbox_to,
+                                &make_cp, &drop_if_owned_obj, &emit_hot_unwind, &cur_bb,
+                                &next_synth_bb, b, li, last.byte_off, last_er, true};
+                    prim::val<prim::any_rep> ca[1] = {{raw_v.id}};
+                    bool st = false; uint32_t msk = 0u;
+                    compute_steal_plan(g, true, HostOpKind::Number, ca, st, msk);
+                    const uint32_t hid = add_host_op(
+                        *ud, HostOpKind::Number, prim::val_rep::i64, host_sub::NUM_BOOL, 0,
+                        nullptr, nullptr, st, msk, 3u, last.byte_off);
+                    const auto tri = gb.call_direct<int64_t>(hid, ca, cp);
+                    if (st && tri.id < g.nodes.size()) g.nodes[tri.id].policy |= prim::CALL_STEALS_ARG_REFS;
+                    hh.branch_on_exc(gb.compare(prim::cmp_pred::ge, tri, gb.constant<int64_t>(0)));
+                    cond = gb.compare(prim::cmp_pred::ne, tri, gb.constant<int64_t>(0));
                 } else {
+                    prim::val<prim::any_rep> ca[1] = {{raw_v.id}};
+                    bool st = false; uint32_t msk = 0u;
+                    compute_steal_plan(g, true, HostOpKind::Number, ca, st, msk);
                     const uint32_t hid = add_host_op(
                         *ud, HostOpKind::Number, prim::val_rep::bool_, host_sub::NUM_BOOL, 0,
-                        nullptr, nullptr, true);
-                    prim::val<prim::any_rep> ca[1] = {{raw_v.id}};
+                        nullptr, nullptr, st, msk);
                     cond = gb.call_direct<bool>(hid, ca, cp);
-                    if (cond.id < g.nodes.size()) g.nodes[cond.id].policy |= prim::CALL_STEALS_ARG_REFS;
+                    if (st && cond.id < g.nodes.size()) g.nodes[cond.id].policy |= prim::CALL_STEALS_ARG_REFS;
                 }
                 if (last.base_op == POP_JUMP_IF_FALSE) sb.emit_branch(cond, b + 1u, tbb);
                 else sb.emit_branch(cond, tbb, b + 1u);
@@ -1980,11 +2252,16 @@ CompileOutcome compile_py315_function(const CompileRequest& req) noexcept {
         }
     }
 
+    const auto pre_seal_hot = static_cast<uint32_t>(g.blocks.size());
+    for (uint32_t hb = 0; hb < pre_seal_hot; ++hb) {
+        if (hb >= blocks.size() || hot_reach[hb]) sb.seal_block(hb);
+    }
     const auto hot_block_limit = static_cast<uint32_t>(g.blocks.size());
     const auto cold_base = hot_block_limit;
     for (uint32_t b = 0; b < blocks.size(); ++b) {
         sb.set_entry_eval_depth(
-            cold_base + b, static_cast<uint16_t>(std::max(0, blocks[b].entry_depth)));
+            cold_base + b,
+            blocks[b].is_exc ? 0u : static_cast<uint16_t>(std::max(0, blocks[b].entry_depth)));
     }
     std::vector<uint32_t> cold_inst_pc(insts.size(), UINT32_MAX);
     std::vector<uint32_t> cold_inst_ev(insts.size(), 0u);
@@ -2006,24 +2283,34 @@ CompileOutcome compile_py315_function(const CompileRequest& req) noexcept {
     for (uint32_t b = 0; b < blocks.size(); ++b) {
         const uint32_t cb = cold_base + b;
         sb.begin_block(cb);
+        if (!blocks[b].defer_seal) sb.seal_block(cb);
         if (blocks[b].is_exc) {
             gb.set_loc(blocks[b].start_bc, insts[blocks[b].first_inst].lineno);
-            for (int32_t k = 0; k < blocks[b].entry_depth; ++k) {
+            for (int32_t k = 0; k < blocks[b].exc_keep_depth; ++k) {
                 const uint32_t hid = add_host_op(
-                    *ud, HostOpKind::Exc, prim::val_rep::obj_ref, host_sub::EXC_PUSH, 0);
-                if (k + 1 == blocks[b].entry_depth)
-                    sb.push_eval(cb, {gb.call_direct<prim::obj_ref>(hid, {}, 0u).id});
-                else
-                    sb.push_eval(cb, {emit_py_const(gb, *ud, Py_None).id});
+                    *ud, HostOpKind::Exc, prim::val_rep::obj_ref, host_sub::EXC_UNWIND_SLOT, k);
+                sb.push_eval(cb, {gb.call_direct<prim::obj_ref>(hid, {}, 0u).id});
             }
+            if (blocks[b].exc_push_lasti) {
+                PyObject* z = PyLong_FromLong(0);
+                sb.push_eval(cb, {emit_py_const(gb, *ud, z).id});
+                Py_DECREF(z);
+            }
+            const uint32_t hid = add_host_op(
+                *ud, HostOpKind::Exc, prim::val_rep::obj_ref, host_sub::EXC_FETCH, 0);
+            sb.push_eval(cb, {gb.call_direct<prim::obj_ref>(hid, {}, 0u).id});
         }
+        const bool in_exc_cov = !exc_ranges.empty();
         struct ColdHooks {
             prim::graph_builder* gb;
             UnitRuntimeData* ud;
             PyCodeObject* co;
             prim::slot_ssa_builder* csb;
             uint32_t bb;
+            bool save_exc_stk = false;
             bool steals_refs = false;
+            bool has_exc_handler() const noexcept { return false; }
+            void branch_on_exc(prim::val<bool>, uint32_t = UINT32_MAX) noexcept {}
             uint16_t next_cp(uint16_t = UINT16_MAX) { return 0u; }
             prim::val<prim::obj_ref> pop_obj() {
                 const auto v = csb->pop_eval(bb);
@@ -2046,7 +2333,16 @@ CompileOutcome compile_py315_function(const CompileRequest& req) noexcept {
                 std::swap(tmp[0], tmp[n - 1u]);
                 for (size_t i = n; i-- > 0u;) csb->push_eval(bb, {tmp[i].id});
             }
-            void push_obj(prim::val<prim::obj_ref> v) { csb->push_eval(bb, {v.id}); }
+            void push_obj(prim::val<prim::obj_ref> v) {
+                const uint16_t d = csb->eval_depth(bb);
+                if (save_exc_stk && d < 32u) {
+                    const uint32_t hid = add_host_op(
+                        *ud, HostOpKind::Exc, prim::val_rep::void_, host_sub::EXC_SAVE_SLOT, d);
+                    prim::val<prim::any_rep> sa[1] = {{v.id}};
+                    (void)gb->call_direct<void>(hid, sa, 0u);
+                }
+                csb->push_eval(bb, {v.id});
+            }
             void push_bool(prim::val<bool> v) { csb->push_eval(bb, {v.id}); }
             prim::val<prim::obj_ref> load_local(uint16_t sl, bool, bool clr) {
                 return clr ? csb->load_and_clear_local(bb, sl)
@@ -2057,7 +2353,7 @@ CompileOutcome compile_py315_function(const CompileRequest& req) noexcept {
                 csb->write_local(bb, sl, {v.id});
             }
             void del_local(uint16_t sl) { csb->delete_local(bb, sl); }
-        } ch{&gb, ud.get(), co, &sb, cb, false};
+        } ch{&gb, ud.get(), co, &sb, cb, in_exc_cov, false};
 
         for (uint32_t i = blocks[b].first_inst; i + 1u < blocks[b].end_inst; ++i) {
             gb.set_loc(insts[i].byte_off, insts[i].lineno);
@@ -2091,7 +2387,7 @@ CompileOutcome compile_py315_function(const CompileRequest& req) noexcept {
             prim::val<prim::any_rep> z[1] = {{emit_py_const(gb, *ud, Py_None).id}};
             sb.emit_return(z);
         } else if (last.base_op == FOR_ITER && opcode_jump_target(last, toff, unc)) {
-            const auto it_v = ch.peek_obj(0u);
+            const auto it_v = ch.peek_obj(1u);
             const uint32_t nid = add_host_op(
                 *ud, HostOpKind::Iter, prim::val_rep::bool_, host_sub::ITER_NEXT, 0);
             prim::val<prim::any_rep> ia[1] = {{it_v.id}};

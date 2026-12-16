@@ -61,7 +61,8 @@ inline constexpr int32_t MUT_LIST_APPEND = 0, MUT_LIST_EXTEND = 1, MUT_SET_ADD =
 inline constexpr int32_t UNPACK_INIT = 0, UNPACK_TAKE = 1;
 inline constexpr int32_t ITER_GET = 0, ITER_NEXT = 1, ITER_TAKE = 2;
 inline constexpr int32_t EXC_PUSH = 0, EXC_POP = 1, EXC_MATCH = 2, EXC_RAISE = 3,
-                         EXC_RERAISE = 4, EXC_WITH_START = 5, EXC_SPECIAL_BASE = 10;
+                         EXC_RERAISE = 4, EXC_WITH_START = 5, EXC_FETCH = 6, EXC_ZERO_DIV = 7,
+                         EXC_SAVE_SLOT = 8, EXC_UNWIND_SLOT = 9, EXC_SPECIAL_BASE = 10;
 inline constexpr int32_t META_MAKE_FN = 0, META_IMPORT_NAME = 2, META_IMPORT_FROM = 3,
                          META_INTRINSIC_1 = 4, META_INTRINSIC_2 = 5, META_SET_FN_BASE = 10;
 } // namespace host_sub
@@ -70,6 +71,8 @@ struct HostOpDesc {
     HostOpKind    kind        = HostOpKind::DropRef;
     prim::val_rep out_rep     = prim::val_rep::void_;
     bool          steals_refs = false;
+    uint8_t       catch_mode  = 0;
+    uint32_t      bc_off      = 0;
     uint32_t      obj_mask    = 0xFFFFFFFFu;
     int32_t       imm0        = 0;
     int32_t       imm1        = 0;

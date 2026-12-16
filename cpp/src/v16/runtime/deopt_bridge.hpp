@@ -30,6 +30,7 @@ struct ActiveActivation {
     PyCriticalSection2     cs2[16]{};
     uint8_t                cs_arity[16]{};
 #endif
+    PyObject*              cold_stk_shadow[64]{};
     PyObject*              iter_val      = nullptr;
     PyObject*              cur_exc       = nullptr;
     std::vector<PyObject*> exc_stack;
