@@ -553,6 +553,24 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/v16/runtime_bridge.cpp" AND
         ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python")
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/v16/vectorcall_dispatch.cpp" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_py_vectorcall_dispatch.cpp")
+    Python_add_library(py_vectorcall_dispatch_probe MODULE WITH_SOABI
+        cpp/src/v16/registry.cpp cpp/src/v16/runtime_bridge.cpp
+        cpp/src/v16/vectorcall_dispatch.cpp cpp/tests/test_py_vectorcall_dispatch.cpp)
+    v16_apply_warnings(py_vectorcall_dispatch_probe)
+    target_include_directories(py_vectorcall_dispatch_probe PRIVATE cpp/include cpp/src/v16)
+    target_link_libraries(py_vectorcall_dispatch_probe PRIVATE
+        v16_substrate stria::stria dct8::dct8 Threads::Threads)
+    target_compile_options(py_vectorcall_dispatch_probe PRIVATE -UPy_BUILD_CORE)
+    set_target_properties(py_vectorcall_dispatch_probe PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python")
+    add_test(NAME py_vectorcall_dispatch_tests COMMAND "${Python_EXECUTABLE}" -c
+        "import py_vectorcall_dispatch_probe; py_vectorcall_dispatch_probe.run_all_tests()")
+    set_tests_properties(py_vectorcall_dispatch_tests PROPERTIES
+        ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python")
+endif()
+
 if(NOT V16_BUILD_PYEXT)
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
