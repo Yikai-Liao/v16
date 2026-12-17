@@ -61,10 +61,6 @@ struct slot_binding {
     prim_graph& resume_g,
     std::span<const uint8_t> selected_blocks = {}) noexcept;
 
-// Clones an immutable resume_graph inside its compile_arena so optimization passes never
-// mutate or alias source recovery coordinates.
-[[nodiscard]] prim_graph* clone_opt_graph(const prim_graph& resume_g) noexcept;
-
 // Template-firewall constant folding, D1 reverse-order deferred val_subst, identity-safe
 // rep_pair lookup, GVN, and single-preheader guard_epoch LICM.
 [[nodiscard]] bool simplify_graph(prim_graph& opt_g,

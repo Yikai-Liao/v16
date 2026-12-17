@@ -447,7 +447,7 @@ void test_varint_slot_map_and_immutable_clone() {
     assert(decoded[1].ssa_val_id == s.id && decoded[1].rep == val_rep::obj_ref);
 
     const size_t orig_inst_cnt = src.blocks[0u].insts.size;
-    prim_graph* opt = clone_opt_graph(src);
+    prim_graph*  opt           = project_opt_graph(src);
     assert(opt != nullptr);
     compile_metrics m{};
     assert(simplify_graph(*opt, &m));
@@ -1116,7 +1116,7 @@ void test_lower_prim_native_loop_ovf_deopt_to_resume_boxed() {
     cp0.slot_count = 4u;
     assert(resume_g.cutpoints.push_back(cp0));
 
-    prim_graph* opt_g = clone_opt_graph(resume_g);
+    prim_graph* opt_g = project_opt_graph(resume_g);
     assert(opt_g != nullptr);
     compile_metrics metrics{};
     assert(simplify_graph(*opt_g, &metrics));

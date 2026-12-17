@@ -951,10 +951,6 @@ prim_graph* project_opt_graph(prim_graph& resume_g,
     return project_graph_impl(resume_g, &resume_g, selected_blocks);
 }
 
-prim_graph* clone_opt_graph(const prim_graph& resume_g) noexcept {
-    return project_graph_impl(resume_g, nullptr, {});
-}
-
 bool simplify_graph(prim_graph& opt_g, compile_metrics* metrics) noexcept {
     if (opt_g.oom()) return false;
     auto*  arena         = opt_g.arena;
