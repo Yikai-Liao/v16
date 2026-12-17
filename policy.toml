@@ -114,3 +114,58 @@ files = [
 ]
 forbid_patterns = ["^\\s*#\\s*define\\s+Py_BUILD_CORE\\b(?!\\s*//\\s*SOLE_CORE_ISLAND\\s*$)"]
 reason = "Py_BUILD_CORE is exclusively permitted in cpp/src/v16/cpython_core_island.cpp."
+
+[[boundaries]]
+name = "no-shadow-capi-interpreter"
+files = [
+  "cpp/include/**/*.hpp",
+  "cpp/src/**/*.cpp",
+  "cpp/src/**/*.hpp",
+]
+forbid_patterns = [
+  "\\bHostOpKind\\b",
+  "\\bHostOpDesc\\b",
+  "\\bK_HOST_OP_BASE\\b",
+  "\\bexec_py_capi\\b",
+  "\\bemit_boxed_nonterm_inst\\b",
+  "\\bsafepoint_trip\\b",
+  "\\bbool_const_mask\\b",
+  "\\bbool_const_vals\\b",
+  "\\bSTREAM_DAG_",
+]
+reason = "V16 must lower Python 3.15 semantics directly to the 32 verified primitives without smuggling a shadow C-API opcode interpreter, fake safepoint flags, or warmup boolean constant baking."
+
+[[boundaries]]
+name = "lift-zero-name-heuristics"
+files = [
+  "cpp/src/v16/lift/**/*.cpp",
+  "cpp/src/v16/lift/**/*.hpp",
+]
+forbid_patterns = [
+  "\\bPyUnicode_Compare",
+  "\\bPyUnicode_AsUTF8",
+  "\\bstrcmp\\b",
+  "\\bstrncmp\\b",
+  "\\bstrstr\\b",
+  "\\bmemcmp\\b",
+]
+reason = "Bytecode-to-PrimIR lifting must operate purely on CPython opcodes, watcher tokens, and object/type layouts without string-matching function, variable, class, or attribute names."
+
+[[boundaries]]
+name = "no-benchmark-name-special-casing"
+files = [
+  "cpp/include/**/*.hpp",
+  "cpp/src/**/*.cpp",
+  "cpp/src/**/*.hpp",
+]
+forbid_patterns = [
+  "awfy_",
+  "clbg_",
+  "polybench_",
+  "tessera_",
+  "crown_v7",
+  "smf_codec",
+  "canary_local_",
+  "CanarySibling",
+]
+reason = "Core compiler and runtime code must never reference benchmark suite names or adversarial canary identifiers."

@@ -6,10 +6,51 @@ import os
 import struct
 import sys
 import sysconfig
+import types
 from contextlib import nullcontext
 from dataclasses import dataclass
+from pathlib import Path
 
 import benchkit
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+IS_PRIM_ENGINE = not (REPO_ROOT / "cpp/src/v16/flat_ssa/driver.cpp").exists()
+
+COMPILE_METRIC_KEYS = (
+    "compile_ns",
+    "frame_bytes",
+    "prim_nodes_initial",
+    "prim_nodes_final",
+    "rc_ops_elided",
+    "rc_ops_survived",
+    "virt_allocs_elided",
+    "virt_commits_emitted",
+    "guards_hoisted_licm",
+    "guards_in_loop",
+    "hot_code_bytes",
+    "cold_code_bytes",
+    "pc_loc_count",
+    "spilled_vregs",
+    "cutpoint_count",
+    "strip_mode",
+    "recompile_epoch",
+)
+
+
+def extract_target_functions(callable_obj):
+    """Extract underlying Python functions referenced by a benchmark kernel callable."""
+    found = []
+    if isinstance(callable_obj, types.FunctionType):
+        found.append(callable_obj)
+    for cell in getattr(callable_obj, "__closure__", None) or ():
+        try:
+            item = cell.cell_contents
+        except ValueError:
+            continue
+        if isinstance(item, types.FunctionType) and item.__name__ != "<lambda>":
+            found.append(item)
+    return found
+
 
 @dataclass(frozen=True)
 class BuildCapabilityContext:
@@ -20,10 +61,14 @@ class BuildCapabilityContext:
 
     @classmethod
     def detect(cls, runtime):
+        """Detect build ABI and require compile_metrics unconditionally on 32-primitive builds."""
         metrics = runtime.stats()
+        if IS_PRIM_ENGINE:
+            assert "guards_in_loop" in metrics, "32-primitive engine cannot omit compile_metrics"
+        has_prim = IS_PRIM_ENGINE or ("guards_in_loop" in metrics or "prim" in metrics)
         return cls("ft" if sysconfig.get_config_var("Py_GIL_DISABLED") else "gil",
                    bool(metrics.get("core_island", False)), hasattr(runtime, "debug"),
-                   "guards_in_loop" in metrics or "prim" in metrics)
+                   has_prim)
 
 @dataclass(frozen=True)
 class BenchCase:
@@ -103,10 +148,20 @@ class Kernel:
             from v16 import _bench_ref
             self.target = module.prepare_cpp(case, seed, _bench_ref)
         self.cursor = 1
+        self.compile_stats = {}
         with self.context():
             for seq in (-2, -1):
                 self.target(seq)
             self.canary = canonical(self.target(0))
+            if self.mode == "v16":
+                snap = dict(self.runtime.stats())
+                for fn in extract_target_functions(self.python):
+                    info = self.runtime.inspect(fn)
+                    if info.get("compiled") and isinstance(info.get("compile_metrics"), dict):
+                        snap.update(info["compile_metrics"])
+                        if "recompile_epoch" in info:
+                            snap["recompile_epoch"] = info["recompile_epoch"]
+                self.compile_stats = {k: snap[k] for k in COMPILE_METRIC_KEYS if k in snap}
         self.digest = hashlib.sha256(self.canary).hexdigest()
 
     def context(self):
@@ -132,7 +187,17 @@ class Kernel:
                 expected = self.python(self.base + idx)
                 if canonical(expected) != canonical(self.outputs[idx]):
                     return benchkit.VerifyResult(False, "", error=f"{self.case.id}: seq={self.base + idx}")
-        after = self.runtime.stats()
+        after = dict(self.runtime.stats())
+        if self.mode == "v16":
+            if after.get("compiled_fns") == self.before.get("compiled_fns"):
+                for k, v in self.compile_stats.items():
+                    after[k] = v
+            for fn in extract_target_functions(self.python):
+                info = self.runtime.inspect(fn)
+                if info.get("compiled") and isinstance(info.get("compile_metrics"), dict):
+                    after.update(info["compile_metrics"])
+                    if "recompile_epoch" in info:
+                        after["recompile_epoch"] = info["recompile_epoch"]
         if self.mode == "v16" and self.capabilities.prim_metrics:
             self.module.verify(self.case, self.before, after, self.capabilities)
         if self.case.lane == "py315t":
