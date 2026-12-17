@@ -9,6 +9,12 @@
 #include <cmath>
 #include <cstring>
 
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize ("fp-contract=off")
+#endif
+
 #if defined(__APPLE__)
 #ifndef ACCELERATE_NEW_LAPACK
 #define ACCELERATE_NEW_LAPACK 1
@@ -60,9 +66,9 @@ HWY_ATTR void scale_bias_f64_impl(double* HWY_RESTRICT dst, const double* x, dou
     const auto vs = hn::Set(d, scale), vb = hn::Set(d, bias);
     size_t i = 0;
     for (; i + L <= n; i += L) {
-        hn::StoreU(hn::MulAdd(hn::LoadU(d, x + i), vs, vb), d, dst + i);
+        hn::StoreU(hn::Add(hn::Mul(hn::LoadU(d, x + i), vs), vb), d, dst + i);
     }
-    for (; i < n; ++i) dst[i] = std::fma(x[i], scale, bias);
+    for (; i < n; ++i) dst[i] = x[i] * scale + bias;
 }
 HWY_ATTR double sum_f64_impl(const double* HWY_RESTRICT a, size_t n) noexcept {
     const hn::ScalableTag<double> d; const size_t L = hn::Lanes(d), s4 = L * 4;
@@ -86,15 +92,15 @@ HWY_ATTR double dot_f64_impl(const double* HWY_RESTRICT a, const double* HWY_RES
     const hn::ScalableTag<double> d; const size_t L = hn::Lanes(d), s4 = L * 4;
     auto v0 = hn::Zero(d), v1 = hn::Zero(d), v2 = hn::Zero(d), v3 = hn::Zero(d); size_t i = 0;
     for (; i + s4 <= n; i += s4) {
-        v0 = hn::MulAdd(hn::LoadU(d, a + i), hn::LoadU(d, b + i), v0);
-        v1 = hn::MulAdd(hn::LoadU(d, a + i + L), hn::LoadU(d, b + i + L), v1);
-        v2 = hn::MulAdd(hn::LoadU(d, a + i + L * 2), hn::LoadU(d, b + i + L * 2), v2);
-        v3 = hn::MulAdd(hn::LoadU(d, a + i + L * 3), hn::LoadU(d, b + i + L * 3), v3);
+        v0 = hn::Add(v0, hn::Mul(hn::LoadU(d, a + i), hn::LoadU(d, b + i)));
+        v1 = hn::Add(v1, hn::Mul(hn::LoadU(d, a + i + L), hn::LoadU(d, b + i + L)));
+        v2 = hn::Add(v2, hn::Mul(hn::LoadU(d, a + i + L * 2), hn::LoadU(d, b + i + L * 2)));
+        v3 = hn::Add(v3, hn::Mul(hn::LoadU(d, a + i + L * 3), hn::LoadU(d, b + i + L * 3)));
     }
     v0 = hn::Add(hn::Add(v0, v1), hn::Add(v2, v3));
-    for (; i + L <= n; i += L) v0 = hn::MulAdd(hn::LoadU(d, a + i), hn::LoadU(d, b + i), v0);
+    for (; i + L <= n; i += L) v0 = hn::Add(v0, hn::Mul(hn::LoadU(d, a + i), hn::LoadU(d, b + i)));
     double s = hn::ReduceSum(d, v0);
-    for (; i < n; ++i) s = std::fma(a[i], b[i], s);
+    for (; i < n; ++i) s = s + a[i] * b[i];
     return s;
 }
 

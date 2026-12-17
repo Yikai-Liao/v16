@@ -7,6 +7,7 @@
 #include "substrate/prim/scalar_eval.hpp"
 #include "substrate/prim/ssa_builder.hpp"
 #include "substrate/prim/stepper.hpp"
+#include "substrate/tile_kernels.hpp"
 
 #include <array>
 #include <bit>
@@ -1171,7 +1172,23 @@ uint32_t test_materialize_ownership_e2e_10000() {
 
 } // namespace
 
+void test_tile_kernels_ieee754() {
+    const double x = 1.0 + std::ldexp(1.0, -27);
+    CHECK(x * x + (-1.0) != std::fma(x, x, -1.0));
+    constexpr size_t       n = 19;
+    std::array<double, 19> input{}, output{}, ones{};
+    input.fill(x);
+    ones.fill(x);
+    const auto& kernels = v16::substrate::tile_kernels();
+    kernels.scale_bias_f64(output.data(), input.data(), x, -1.0, n);
+    const double expected = x * x + (-1.0);
+    for (double value : output) CHECK(std::bit_cast<uint64_t>(value) == std::bit_cast<uint64_t>(expected));
+    CHECK(std::bit_cast<uint64_t>(kernels.dot_f64(input.data(), ones.data(), n)) ==
+          std::bit_cast<uint64_t>([&] { double s = 0; for (size_t i = 0; i < n; ++i) s += x * x; return s; }()));
+}
+
 int main() {
+    test_tile_kernels_ieee754();
     const uint32_t n_subst = test_payload_subst_1951();
     const uint32_t n_loops = test_loop_demand_64();
     const uint32_t n_xfers = test_edge_transfers_175();
