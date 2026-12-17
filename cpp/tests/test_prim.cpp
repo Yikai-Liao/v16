@@ -4242,6 +4242,105 @@ void test_direct_call_three_modes_and_sig_check() {
     v16::substrate::release_unit_pin(self_unit);
 }
 
+struct frame_slot_test_ctx {
+    using fn_t  = int64_t (*)(int64_t);
+    fn_t     fn = nullptr;
+    void*    cs_slots[2]{};
+    void*    span_slot = nullptr;
+    uint64_t magic[2]{};
+    int      level = 0;
+};
+
+frame_slot_test_ctx* active_frame_slot_test = nullptr;
+
+void frame_slot_cs_enter(void* slot, uint64_t, uint64_t, uint32_t) {
+    auto&      ctx   = *active_frame_slot_test;
+    const auto level = static_cast<size_t>(ctx.level);
+    assert(level < 2u);
+    ctx.cs_slots[level] = slot;
+    ctx.magic[level]    = 0xC5A7000000000000ULL | level;
+    std::memcpy(slot, &ctx.magic[level], sizeof(uint64_t));
+    if (ctx.level == 0) {
+        ++ctx.level;
+        assert(ctx.fn(1) == 1);
+        --ctx.level;
+    }
+}
+
+void frame_slot_cs_exit(void* slot) {
+    uint64_t magic = 0;
+    std::memcpy(&magic, slot, sizeof(magic));
+    auto&        ctx   = *active_frame_slot_test;
+    const size_t level = (slot == ctx.cs_slots[0]) ? 0u : 1u;
+    assert(magic == ctx.magic[level]);
+}
+
+int32_t frame_slot_span_acquire(void* slot, uint64_t, uint32_t, uint32_t, void*) {
+    auto& ctx     = *active_frame_slot_test;
+    ctx.span_slot = slot;
+    assert(
+        slot
+        == static_cast<void*>(
+            static_cast<std::byte*>(ctx.cs_slots[static_cast<size_t>(ctx.level)]) + 32
+        )
+    );
+    return 0;
+}
+
+void frame_slot_span_release(void* slot, void*) {
+    assert(slot == active_frame_slot_test->span_slot);
+}
+
+void test_frame_owned_host_resource_slots() {
+    dct8::lexical_scope scope;
+    compile_arena       arena(scope);
+    prim_graph          graph(arena, 1u);
+    graph_builder       b(graph);
+    b.set_block(0u);
+    prim_node depth_node{};
+    depth_node.op    = static_cast<uint8_t>(prim_op::constant);
+    depth_node.rep   = val_rep::i64;
+    depth_node.subop = static_cast<uint8_t>(const_kind::block_param);
+    const auto depth = graph.add_node(depth_node, {0u, 1});
+    assert(graph.blocks[0u].params.push(arena, depth));
+    const auto owner = b.constant<obj_ref>(obj_ref{reinterpret_cast<uintptr_t>(&graph)});
+    const auto token = b.critical_enter(owner, {}, 0u);
+    b.critical_exit(token);
+    const auto span = b.span_acquire(owner, 0u, 0u, 0u);
+    b.span_release(span);
+    const val<any_rep> ret[1] = {val<any_rep>{depth}};
+    b.emit_return(ret);
+    assert(verify_graph(graph).ok());
+
+    frame_slot_test_ctx ctx{};
+    active_frame_slot_test = &ctx;
+    lower_env env{};
+    env.cs_slot_bytes        = 32u;
+    env.span_slot_bytes      = 128u;
+    env.cs_enter_slot_fn     = frame_slot_cs_enter;
+    env.cs_exit_slot_fn      = frame_slot_cs_exit;
+    env.span_acquire_slot_fn = frame_slot_span_acquire;
+    env.span_release_slot_fn = frame_slot_span_release;
+    lower_config cfg{};
+    cfg.abi      = entry_abi::c_scalar;
+    cfg.qualname = "frame_owned_host_resource_slots";
+    lower_result result{};
+    auto*        unit = compile_prim_unit(graph, env, cfg, v16::substrate::host_arch(), &result);
+    assert(result.ok() && unit != nullptr);
+    ctx.fn = reinterpret_cast<frame_slot_test_ctx::fn_t>(unit->entry_ptrs[0]);
+    assert(ctx.fn(0) == 0);
+    assert(ctx.cs_slots[0] != nullptr && ctx.cs_slots[1] != nullptr);
+    const auto distance = (ctx.cs_slots[0] > ctx.cs_slots[1]) ?
+                              (reinterpret_cast<uintptr_t>(ctx.cs_slots[0])
+                               - reinterpret_cast<uintptr_t>(ctx.cs_slots[1])) :
+                              (reinterpret_cast<uintptr_t>(ctx.cs_slots[1])
+                               - reinterpret_cast<uintptr_t>(ctx.cs_slots[0]));
+    assert(distance >= 160u);
+    assert(ctx.span_slot != nullptr);
+    v16::substrate::release_unit_pin(unit);
+    active_frame_slot_test = nullptr;
+}
+
 } // namespace
 
 int main() {
@@ -4270,6 +4369,7 @@ int main() {
     test_pr88_projection_sroa_verify_and_resume_boxed();
     test_pr90_4status_direct_calls_spans_and_mem_barriers();
     test_direct_call_three_modes_and_sig_check();
+    test_frame_owned_host_resource_slots();
     std::puts("prim_ir_unit_tests: ALL PASSED");
     return 0;
 }
