@@ -382,6 +382,10 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
                 virt_of[id] != UINT16_MAX) {
                 continue;
             }
+            if (op == prim_op::critical_enter && n.lhs < ncount && virt_of[n.lhs] != UINT16_MAX
+                && escaped[virt_of[n.lhs]] == 0u) {
+                continue;
+            }
             if (op == prim_op::release_ref && n.lhs < ncount && virt_of[n.lhs] != UINT16_MAX)
                 continue;
             if (op == prim_op::load_field && n.lhs < ncount && virt_of[n.lhs] != UINT16_MAX)
@@ -416,6 +420,15 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
                  op == prim_op::retain_ref) &&
                 virt_of[id] != UINT16_MAX && escaped[virt_of[id]] == 0u)
                 return true;
+            if (op == prim_op::critical_enter && n.lhs < ncount && virt_of[n.lhs] != UINT16_MAX
+                && escaped[virt_of[n.lhs]] == 0u)
+                return true;
+            if (op == prim_op::critical_exit && n.lhs < ncount) {
+                const auto& enter = opt_g.nodes[n.lhs];
+                if (static_cast<prim_op>(enter.op) == prim_op::critical_enter && enter.lhs < ncount
+                    && virt_of[enter.lhs] != UINT16_MAX && escaped[virt_of[enter.lhs]] == 0u)
+                    return true;
+            }
             if (op == prim_op::release_ref && n.lhs < ncount &&
                 virt_of[n.lhs] != UINT16_MAX && escaped[virt_of[n.lhs]] == 0u)
                 return true;
