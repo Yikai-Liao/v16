@@ -487,6 +487,14 @@ PyObject* load_common_constant_public(uint32_t idx) noexcept {
 
 bool is_active() noexcept { return true; }
 
+bool is_gil_enabled_runtime() noexcept {
+#ifdef Py_GIL_DISABLED
+    return _PyEval_IsGILEnabled(PyThreadState_GET()) != 0;
+#else
+    return true;
+#endif
+}
+
 uint8_t deinstrument_opcode(uint8_t op) noexcept { return _PyCode_Deinstrument(op); }
 
 uint8_t base_opcode(uint8_t op) noexcept {
@@ -640,6 +648,27 @@ bool attach_frame_traceback(PyFunctionObject* func, int lasti_bytes,
 #else // V16_PURE_PUBLIC_FALLBACK
 
 bool is_active() noexcept { return false; }
+
+bool is_gil_enabled_runtime() noexcept {
+#ifdef Py_GIL_DISABLED
+    PyObject* gil_enabled = PySys_GetObject("_is_gil_enabled");
+    if (gil_enabled == nullptr) return true;
+    PyObject* result = PyObject_CallNoArgs(gil_enabled);
+    if (result == nullptr) {
+        PyErr_Clear();
+        return true;
+    }
+    const int enabled = PyObject_IsTrue(result);
+    Py_DECREF(result);
+    if (enabled < 0) {
+        PyErr_Clear();
+        return true;
+    }
+    return enabled != 0;
+#else
+    return true;
+#endif
+}
 
 uint8_t deinstrument_opcode(uint8_t op) noexcept { return op; }
 

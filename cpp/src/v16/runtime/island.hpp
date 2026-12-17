@@ -14,6 +14,9 @@ namespace v16::py::island {
 /// Return true when audited Py_BUILD_CORE capabilities are compiled in.
 [[nodiscard]] bool is_active() noexcept;
 
+/// Return whether the current interpreter has the GIL enabled at runtime.
+[[nodiscard]] bool is_gil_enabled_runtime() noexcept;
+
 /// Strip PEP 669 INSTRUMENTED_* wrappers to the underlying opcode byte.
 [[nodiscard]] uint8_t deinstrument_opcode(uint8_t op) noexcept;
 
