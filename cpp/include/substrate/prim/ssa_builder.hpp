@@ -58,18 +58,6 @@ public:
         return {graph_->emit_inst(active_bb_, n, loc_)};
     }
 
-    [[nodiscard]] val<exact_acc> constant_exact(const uint64_t limbs[8]) noexcept {
-        val_slot slot{};
-        std::memcpy(slot.exact_limbs, limbs, sizeof(slot.exact_limbs));
-        const uint32_t cidx = graph_->intern_const(slot, val_rep::exact_acc);
-        prim_node n{};
-        n.op = static_cast<uint8_t>(prim_op::constant);
-        n.rep = val_rep::exact_acc;
-        n.subop = static_cast<uint8_t>(const_kind::literal);
-        n.lhs = cidx;
-        return {graph_->emit_inst(active_bb_, n, loc_)};
-    }
-
     template <scalar_val T>
     [[nodiscard]] val<T> unary(unary_kind kind,
                                val<T> x,

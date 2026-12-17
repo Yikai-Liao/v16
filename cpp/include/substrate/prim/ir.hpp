@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-// v16::prim 32-primitive SSA middle-end representation, typed handles, and arena graph (D1).
+// v16::prim 32-primitive SSA middle-end representation, typed handles, and arena graph.
 // Leaks zero <Python.h>, zero <hwy/highway.h>, and zero OS headers.
 
 #include <bit>

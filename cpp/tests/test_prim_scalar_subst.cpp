@@ -714,13 +714,11 @@ void test_scalar_and_mixed_cmp_d20() {
     // D20 compile-time active-union gate across all 21 pure constexpr scalar_op cases:
     constexpr v16_val_slot poison_f64{.f64 = -3.75};
     constexpr v16_val_slot poison_i64{.i64 = -99};
-    constexpr v16_val_slot poison_limbs{
-        .exact_limbs = {1ULL, 2ULL, 3ULL, 4ULL, 5ULL, 6ULL, 7ULL, 8ULL}};
     static_assert(eval_scalar_prim(i64_add, {.i64 = 19}, {.i64 = 23}).val.i64 == 42);
     static_assert(eval_scalar_prim(i64_sub, {.i64 = 50}, {.i64 = 8}).val.i64 == 42);
     static_assert(eval_scalar_prim(i64_mul, {.i64 = -6}, {.i64 = -7}).val.i64 == 42);
     static_assert(eval_scalar_prim(i64_neg, {.i64 = -42}, poison_f64).val.i64 == 42);
-    static_assert(eval_scalar_prim(i64_abs, {.i64 = -42}, poison_limbs).val.i64 == 42);
+    static_assert(eval_scalar_prim(i64_abs, {.i64 = -42}, poison_i64).val.i64 == 42);
     static_assert(eval_scalar_prim(i64_floordiv, {.i64 = -7}, {.i64 = 3}).val.i64 == -3);
     static_assert(eval_scalar_prim(i64_mod, {.i64 = -7}, {.i64 = 3}).val.i64 == 2);
     static_assert(eval_scalar_prim(i64_lshift, {.i64 = 3}, {.i64 = 4}).val.i64 == 48);
@@ -737,14 +735,14 @@ void test_scalar_and_mixed_cmp_d20() {
     static_assert(eval_scalar_prim(f64_truediv, {.f64 = 9.0}, {.f64 = 2.0}).val.f64 == 4.5);
     static_assert(eval_scalar_prim(f64_truediv, {.f64 = 1.0}, {.f64 = -0.0}).status == zero_div);
     static_assert(eval_scalar_prim(f64_neg, {.f64 = -3.5}, poison_i64).val.f64 == 3.5);
-    static_assert(eval_scalar_prim(f64_abs, {.f64 = -0.0}, poison_limbs).val.f64 == 0.0);
+    static_assert(eval_scalar_prim(f64_abs, {.f64 = -0.0}, poison_i64).val.f64 == 0.0);
 
     CHECK(eval_f64_libm(f64_add, 3.75, 1.25).status == domain_err);
     v16_val_slot tmp_out{};
     prim_node    cast_n{};
     cast_n.op  = static_cast<uint8_t>(v16::prim::prim_op::cast);
     cast_n.rep = v16::prim::val_rep::f64;
-    CHECK(!eval_prim_scalar_node(cast_n, {.i64 = 7}, poison_limbs, tmp_out, true));
+    CHECK(!eval_prim_scalar_node(cast_n, {.i64 = 7}, poison_i64, tmp_out, true));
     prim_node sqrt_n{};
     sqrt_n.op    = static_cast<uint8_t>(v16::prim::prim_op::unary);
     sqrt_n.rep   = v16::prim::val_rep::f64;

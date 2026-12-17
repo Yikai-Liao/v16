@@ -35,18 +35,19 @@ struct cs_guard {
     step_cursor*       cur   = nullptr;
     const resume_host* host  = nullptr;
     bool               armed = true;
+    uint8_t            order[16]{};
+    uint8_t            depth = 0;
 
     void disarm() noexcept { armed = false; }
 
     void unlock_lifo() noexcept {
-        if (cur == nullptr || cur->active_cs_mask == 0u) return;
-        for (int s = 15; s >= 0; --s) {
-            const uint16_t bit = static_cast<uint16_t>(1u << static_cast<unsigned>(s));
-            if ((cur->active_cs_mask & bit) != 0u) {
-                cur->active_cs_mask = static_cast<uint16_t>(cur->active_cs_mask & ~bit);
-                if (host != nullptr && host->on_unlock_cs != nullptr)
-                    (void)host->on_unlock_cs(host->ctx, static_cast<uint16_t>(s), cur);
-            }
+        while (cur != nullptr && depth != 0u) {
+            const uint8_t  s   = order[--depth];
+            const uint16_t bit = static_cast<uint16_t>(1u << s);
+            if ((cur->active_cs_mask & bit) == 0u) continue;
+            cur->active_cs_mask = static_cast<uint16_t>(cur->active_cs_mask & ~bit);
+            if (host != nullptr && host->on_unlock_cs != nullptr)
+                (void)host->on_unlock_cs(host->ctx, s, cur);
         }
     }
     ~cs_guard() noexcept {
@@ -170,6 +171,9 @@ resume_result resume_boxed(const prim_graph& resume_g, step_cursor& cursor,
 
     span_guard sg{&cursor, &host, true, host.virt_handles == nullptr};
     cs_guard   cg{&cursor, &host};
+    for (uint8_t s = 0; s < 16u; ++s) {
+        if ((cursor.active_cs_mask & (1u << s)) != 0u) cg.order[cg.depth++] = s;
+    }
     cg.unlock_lifo();
 
     if (resume_g.oom() || resume_g.blocks.empty() || resume_g.nodes.empty()) return K_RAISED;
@@ -501,8 +505,17 @@ resume_result resume_boxed(const prim_graph& resume_g, step_cursor& cursor,
                     ssa_vals[node_id] = ssa_vals[n.lhs];
                     val_defined.set(node_id);
                 }
+            } else if (op == prim_op::guard_pred) {
+                if (n.lhs < ncount && val_defined.test(n.lhs)) {
+                    const bool pass = ((ssa_vals[n.lhs].u64 & 1ULL) != 0ULL) ^ (n.subop != 0u);
+                    if (!pass) {
+                        if (unwind_or_exit(loc.bc_offset)) return exit_res;
+                        continue;
+                    }
+                }
             } else if (op == prim_op::critical_enter) {
-                if (n.aux_id >= 16u || (cursor.active_cs_mask >> n.aux_id) != 0u)
+                if (n.aux_id >= 16u || cg.depth >= 16u
+                    || (cursor.active_cs_mask & (1u << n.aux_id)) != 0u)
                     return K_RAISED;
                 const uint64_t lhs_obj = (n.lhs < ncount) ? ssa_vals[n.lhs].obj_ref : 0ULL;
                 const uint64_t rhs_obj = (n.rhs < ncount) ? ssa_vals[n.rhs].obj_ref : 0ULL;
@@ -512,15 +525,15 @@ resume_result resume_boxed(const prim_graph& resume_g, step_cursor& cursor,
                     continue;
                 }
                 cursor.active_cs_mask |= static_cast<uint16_t>(1u << n.aux_id);
+                cg.order[cg.depth++]  = static_cast<uint8_t>(n.aux_id);
                 ssa_vals[node_id].u64 = n.aux_id;
                 val_defined.set(node_id);
             } else if (op == prim_op::critical_exit) {
                 const auto s = static_cast<uint16_t>(ssa_vals[n.lhs].u64);
-                if (s < 16u && (cursor.active_cs_mask & (1u << s)) != 0u) {
-                    cursor.active_cs_mask =
-                        static_cast<uint16_t>(cursor.active_cs_mask & ~(1u << s));
-                    if (host.on_unlock_cs != nullptr) (void)host.on_unlock_cs(host.ctx, s, &cursor);
-                }
+                if (cg.depth == 0u || cg.order[cg.depth - 1u] != s) return K_RAISED;
+                --cg.depth;
+                cursor.active_cs_mask = static_cast<uint16_t>(cursor.active_cs_mask & ~(1u << s));
+                if (host.on_unlock_cs != nullptr) (void)host.on_unlock_cs(host.ctx, s, &cursor);
             } else if (op == prim_op::span_release) {
                 const auto s = static_cast<uint8_t>(ssa_vals[n.lhs].u64);
                 if (s < V16_MAX_STREAMS && (cursor.active_span_mask & (1u << s)) != 0u) {
