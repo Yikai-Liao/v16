@@ -15,6 +15,7 @@
 namespace v16::substrate {
 enum class TargetArch : uint8_t;
 class MachProgram;
+struct deopt_spill_frame;
 struct CompileOptions;
 struct InspectArtifact;
 struct compiled_unit;
@@ -112,6 +113,8 @@ using deopt_spill_fn = int32_t (*)(uint32_t cutpoint_id,
                                    const val_slot* live_slots,
                                    uint32_t slot_count,
                                    void* deopt_ctx);
+using deopt_frame_spill_fn
+    = uint32_t (*)(const substrate::deopt_spill_frame* frame, void* deopt_ctx);
 
 struct lower_env {
     rc_contract                         rc{};
@@ -139,6 +142,7 @@ struct lower_env {
     span_acquire_slot_fn                span_acquire_slot_fn                      = nullptr;
     span_release_slot_fn                span_release_slot_fn                      = nullptr;
     deopt_spill_fn                      on_deopt_spill     = nullptr;
+    deopt_frame_spill_fn                on_deopt_spill_frame                      = nullptr;
     void*                               deopt_ctx          = nullptr;
     int64_t                             deopt_sentinel_i64 = -1;
 };
