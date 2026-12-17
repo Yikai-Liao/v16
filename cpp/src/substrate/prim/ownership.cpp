@@ -43,6 +43,14 @@ static_assert(std::is_trivially_copyable_v<cs_state> && std::is_trivially_destru
     return id;
 }
 
+[[nodiscard]] bool op_may_suspend_cs(const prim_node& n) noexcept {
+    const auto op = static_cast<prim_op>(n.op);
+    return op == prim_op::call_direct || op == prim_op::safepoint_poll || op == prim_op::commit_virt
+           || op == prim_op::box || op == prim_op::span_acquire || op == prim_op::span_release
+           || (op == prim_op::call_frame_pure && n.subop != 0u)
+           || (op == prim_op::release_ref && (n.policy & MEM_PROVEN_ATOMIC_LEAF) == 0u);
+}
+
 [[nodiscard]] bool compute_reachable(const prim_graph& g,
                                      substrate::arena_vec<uint8_t>& reach) noexcept {
     const size_t bcount = g.blocks.size();
@@ -62,6 +70,13 @@ static_assert(std::is_trivially_copyable_v<cs_state> && std::is_trivially_destru
             return true;
         });
         if (!ok) return false;
+        for (const auto& er : g.exc_ranges) {
+            const uint32_t h = er.handler_bb_id;
+            if (h < bcount && reach[h] == 0u) {
+                reach[h] = 1u;
+                if (!stk.push_back(h)) return false;
+            }
+        }
     }
     return true;
 }
@@ -278,7 +293,6 @@ template <typename IsOwningSlotFn>
 
 bool materialize_ownership(prim_graph& opt_g, bool is_free_threaded,
                            compile_metrics* metrics) noexcept {
-    (void)is_free_threaded;
     if (opt_g.oom()) return false;
     auto* arena = opt_g.arena;
 
@@ -308,7 +322,7 @@ bool materialize_ownership(prim_graph& opt_g, bool is_free_threaded,
         for (uint32_t j = next_idx; j < bb.insts.size && !used_after; ++j) {
             const auto& later = opt_g.nodes[bb.insts.data[j]];
             if (clobbered && mentions_root(later, id)) used_after = true;
-            if (node_clobbers_slot_or_cs(later)) {
+            if (node_clobbers_slot_or_cs(later) || (is_free_threaded && op_may_suspend_cs(later))) {
                 clobbered = true;
                 if (cp_mentions_root(later, id)) used_after = true;
             }
@@ -686,6 +700,7 @@ verify_report verify_graph(const prim_graph& opt_g, const prim_graph* resume_g,
                 const auto op = static_cast<prim_op>(n.op);
                 bool args_ok = true, bad_locked = false, bad_use = false;
                 (void)opt_g.extra_args_of(n, &args_ok);
+                if (is_free_threaded && op_may_suspend_cs(n)) locked_valid.clear();
                 if (!args_ok) return {verify_err::oom_or_corrupt_id, b, id};
                 for_each_node_use(opt_g, n, [&](uint32_t u) noexcept {
                     if (u >= ncount) { bad_use = true; return; }
@@ -715,10 +730,9 @@ verify_report verify_graph(const prim_graph& opt_g, const prim_graph* resume_g,
                       (n.rhs >= ncount || opt_g.nodes[n.rhs].rep != val_rep::u64))))
                     return {verify_err::edge_arity_or_rep_mismatch, b, id};
 
-                (void)is_free_threaded;
-                if ((op == prim_op::load_field || op == prim_op::store_field ||
-                     op == prim_op::load_indexed || op == prim_op::store_indexed) &&
-                    node_mem_order(n) == mem_order::volatile_locked) {
+                if ((op == prim_op::load_field || op == prim_op::store_field
+                     || op == prim_op::load_indexed || op == prim_op::store_indexed)
+                    && node_mem_order(n) == mem_order::volatile_locked) {
                     const uint32_t tok = locked_mem_token(opt_g, n);
                     if (tok >= ncount || tok_cs_slot[tok] >= 16u ||
                         cs.tok[tok_cs_slot[tok]] != tok)

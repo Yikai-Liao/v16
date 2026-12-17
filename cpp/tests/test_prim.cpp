@@ -16,6 +16,7 @@ using namespace v16::prim;
 using v16::substrate::compile_arena;
 
 void test_layouts_and_op_table() {
+    static_assert(sizeof(v16_val_slot) == 8);
     static_assert(sizeof(prim_node) == 16);
     static_assert(alignof(prim_node) == 16);
     static_assert(sizeof(rep_pair) == 8);
@@ -69,10 +70,6 @@ void test_all_32_primitives_and_ieee_const_dedup() {
     const auto neg_zero  = b.constant<double>(-0.0);
     assert(g.nodes[pos_zero1.id].lhs == g.nodes[pos_zero2.id].lhs);
     assert(g.nodes[pos_zero1.id].lhs != g.nodes[neg_zero.id].lhs);
-
-    const uint64_t limbs[8] = {7ULL, 0, 0, 0, 0, 0, 0, 0};
-    const auto acc_c = b.constant_exact(limbs);
-    assert(g.nodes[acc_c.id].rep == val_rep::exact_acc);
 
     const auto c10 = b.constant<int64_t>(10);
     const auto c3  = b.constant<int64_t>(3);
@@ -826,6 +823,50 @@ void test_resume_boxed_lifo_cs_span_guard_and_swap_loop() {
     assert(st.virt_mat_cnt == 1u);
     // Line observer fired on line 50, each of 3 single-line loop iterations on line 60, and 61!
     assert(st.line_events == 5u);
+}
+
+void test_cs_out_of_order_lifo_and_ft_suspend() {
+    {
+        dct8::lexical_scope scope;
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 0u);
+        graph_builder       b(g);
+        b.set_block(0u);
+        const auto obj = b.constant<obj_ref>(obj_ref{0x900ULL}, borrow_kind::pinned_const);
+        (void)b.critical_enter(obj, {}, 2u);
+        (void)b.critical_enter(obj, {}, 1u);
+        const auto no = b.constant<bool>(false);
+        b.guard_pred(no, 0u);
+        b.emit_return();
+        cutpoint_desc cp{};
+        cp.resume_prim_pc = obj.id;
+        cp.active_cs_mask = 0u;
+        assert(g.cutpoints.push_back(cp));
+        mock_host_state st{};
+        resume_host     host{};
+        host.ctx          = &st;
+        host.on_unlock_cs = mock_unlock_cs;
+        step_cursor cur{};
+        (void)resume_boxed(g, cur, cp, host, nullptr);
+        assert(st.unlocked_cnt == 2u && st.unlocked_cs[0] == 1u && st.unlocked_cs[1] == 2u);
+    }
+    {
+        dct8::lexical_scope scope;
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 1u);
+        slot_ssa_builder    ssa(g, 1u);
+        ssa.begin_block(0u);
+        const val<obj_ref> obj{ssa.bind_entry_param(0u, val_rep::obj_ref).id};
+        const auto         cs = ssa.emit().critical_enter(obj, {}, 0u);
+        const auto         locked
+            = ssa.emit().borrow_pin(obj, {}, borrow_subop::anchor, borrow_kind::locked_scope);
+        ssa.emit().release_ref(obj);
+        (void)ssa.emit().compare<obj_ref>(cmp_pred::eq, locked, obj);
+        ssa.emit().critical_exit(cs);
+        ssa.emit_return();
+        assert(ssa.finalize());
+        assert(verify_graph(g, nullptr, true).err != verify_err::ok);
+    }
 }
 
 void test_resume_boxed_exc_range_and_callee_exc() {
@@ -1843,7 +1884,7 @@ uint64_t V16_PRESERVE_MOST dummy_pmost_helper_i64(uint64_t a, uint64_t b) noexce
 }
 
 void test_fix3_recovery_stepping_lifo_and_spill_validator() {
-    static_assert(V16_ABI_VERSION == 1902u);
+    static_assert(V16_ABI_VERSION == 1903u);
     static_assert(V16_STATUS_BOXED == 4u);
     static_assert(sizeof(compile_metrics) == 36u);
 
@@ -4020,6 +4061,7 @@ int main() {
     test_ownership_join_aliasing_store_and_multi_return();
     test_verify_graph_negative_controls();
     test_resume_boxed_lifo_cs_span_guard_and_swap_loop();
+    test_cs_out_of_order_lifo_and_ft_suspend();
     test_resume_boxed_exc_range_and_callee_exc();
     test_lower_prim_native_loop_ovf_deopt_to_resume_boxed();
     test_lower_prim_unbox_2limb_rc_pmost_and_status_out_tuple();

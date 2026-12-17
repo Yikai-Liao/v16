@@ -7,11 +7,11 @@
 #include "substrate/debug.hpp"
 
 int main(void) {
-    if (V16_ABI_VERSION != UINT32_C(1902)) return 1;
+    if (V16_ABI_VERSION != UINT32_C(1903)) return 1;
     if (V16_NO_LINE != -1) return 2;
-    if (sizeof(v16_val_slot) != 64u) return 3;
+    if (sizeof(v16_val_slot) != 8u) return 3;
     if (sizeof(v16_stream_view) != 40u) return 4;
-    if (sizeof(v16_step_cursor) != 1280u) return 5;
+    if (sizeof(v16_step_cursor) != 384u) return 5;
     if (_Alignof(v16_step_cursor) != 64u) return 6;
     if (offsetof(v16_step_cursor, ext_locals) != 64u) return 7;
     if (offsetof(v16_step_cursor, slots) != 240u) return 8;

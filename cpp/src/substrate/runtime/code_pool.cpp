@@ -203,7 +203,7 @@ extern "C" void v16_run_deopt_spill_trampoline(const uint8_t* meta_ptr,
     const uint8_t* bind_base =
         site_base + static_cast<size_t>(hdr.site_count) * sizeof(deopt_meta_site);
 
-    constexpr uint32_t STACK_DEOPT_SLOTS = 64u;
+    constexpr uint32_t STACK_DEOPT_SLOTS = 256u;
     v16_val_slot inline_slots[STACK_DEOPT_SLOTS];
     size_t mapped_bytes = 0u;
     v16_val_slot* live_slots = nullptr;

@@ -22,7 +22,7 @@ extern "C" {
 #  define V16_PRESERVE_MOST
 #endif
 
-#define V16_ABI_VERSION UINT32_C(1902)
+#define V16_ABI_VERSION UINT32_C(1903)
 #define V16_REP_COUNT   16U
 #define V16_MAX_STREAMS 4U
 #define V16_HOT_SLOTS   16U
@@ -62,9 +62,8 @@ typedef union v16_val_slot {
     uint64_t u64;
     double   f64;
     uint64_t obj_ref;
-    uint64_t exact_limbs[8];
 } v16_val_slot;
-V16_STATIC_ASSERT(sizeof(v16_val_slot) == 64, "v16_val_slot must be 64 bytes");
+V16_STATIC_ASSERT(sizeof(v16_val_slot) == 8, "v16_val_slot must be 8 bytes");
 
 enum {
     V16_STREAM_CONTIGUOUS             = 1u << 0,
@@ -114,8 +113,9 @@ V16_STATIC_ASSERT(V16_ALIGNOF(v16_step_cursor) == 64, "v16_step_cursor must have
 V16_STATIC_ASSERT(offsetof(v16_step_cursor, ext_locals) == 64,
                   "ext_locals must stay at offset 64");
 V16_STATIC_ASSERT(offsetof(v16_step_cursor, slots) == 240, "slots must stay at offset 240");
-V16_STATIC_ASSERT(sizeof(v16_step_cursor) == 1280,
-                  "v16_step_cursor must have deterministic 1280B size");
+V16_STATIC_ASSERT(
+    sizeof(v16_step_cursor) == 384, "v16_step_cursor must have deterministic 384B size"
+);
 
 typedef struct v16_virt_obj_plan {
     uint16_t virt_obj_id;
