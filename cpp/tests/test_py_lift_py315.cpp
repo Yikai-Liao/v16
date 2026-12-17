@@ -69,7 +69,9 @@ void run_all_tests() {
         "def f_gen(x):\n"
         "    yield x\n"
         "def f_br(x):\n"
-        "    return 1 if x else 2\n",
+        "    return 1 if x else 2\n"
+        "def f_list(x):\n"
+        "    return [x, x]\n",
         Py_file_input,
         dict,
         dict
@@ -284,8 +286,26 @@ void run_all_tests() {
         auto out = v16::py::lift_py315_to_prim(
             reinterpret_cast<PyFunctionObject*>(fn), reps, IS_FREE_THREADED, arena
         );
-        V16_CHECK(out.status == LiftStatus::UnsupportedOpcode);
+        V16_CHECK(out.status == LiftStatus::Ok && out.opt_g != nullptr);
+        prim::lower_result lres{};
+        prim::lower_config cfg{};
+        auto* unit = prim::compile_prim_unit(*out.opt_g, {}, cfg, substrate::host_arch(), &lres);
+        V16_CHECK(lres.ok() && unit != nullptr);
+        auto native = reinterpret_cast<int64_t (*)(int64_t)>(unit->entry_ptrs[0]);
+        for (int64_t x : {0, 1, -9}) {
+            PyObject* expected = PyObject_CallFunction(fn, "L", static_cast<long long>(x));
+            V16_CHECK(expected != nullptr && native(x) == PyLong_AsLongLong(expected));
+            Py_DECREF(expected);
+        }
+        substrate::release_unit_pin(unit);
         prim::free_frozen_prim_graph(const_cast<prim::prim_graph*>(out.frozen_resume_g));
+
+        fn = PyDict_GetItemString(dict, "f_list");
+        V16_CHECK(fn != nullptr && PyFunction_Check(fn));
+        auto unsupported = v16::py::lift_py315_to_prim(
+            reinterpret_cast<PyFunctionObject*>(fn), reps, IS_FREE_THREADED, arena
+        );
+        V16_CHECK(unsupported.status == LiftStatus::UnsupportedOpcode);
     }
     Py_DECREF(cases);
 }

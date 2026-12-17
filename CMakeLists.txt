@@ -541,7 +541,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/v16/lift_py315.cpp" AND
    EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_py_lift_py315.cpp")
     Python_add_library(py_lift_probe MODULE WITH_SOABI
         cpp/src/v16/lift_py315.cpp cpp/src/v16/cpython_core_island.cpp
-        cpp/tests/test_py_lift_py315.cpp)
+        cpp/src/v16/runtime_bridge.cpp cpp/tests/test_py_lift_py315.cpp)
     v16_apply_warnings(py_lift_probe)
     target_include_directories(py_lift_probe PRIVATE cpp/include cpp/src/v16)
     target_link_libraries(py_lift_probe PRIVATE v16_substrate dct8::dct8 Threads::Threads)

@@ -2,9 +2,10 @@
 #include "lift_py315.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cstdint>
 #include <limits>
+#include <queue>
+#include <vector>
 
 #include "cpython_core_island.hpp"
 #include <opcode_ids.h>
@@ -12,11 +13,199 @@
 namespace v16::py {
 namespace {
 
-uint8_t base_op(uint8_t op, const uint8_t* deopt) noexcept { return deopt[op]; }
+struct StackVal {
+    prim::val<prim::any_rep> v;
+    prim::val_rep            rep;
+};
+
+struct decoded {
+    uint32_t pc   = 0;
+    uint32_t next = 0;
+    uint32_t arg  = 0;
+    uint8_t  raw  = 0;
+    uint8_t  op   = 0;
+};
+
+struct block_state {
+    bool                       reachable = false;
+    bool                       seeded    = false;
+    std::vector<prim::val_rep> locals;
+    std::vector<uint8_t>       bound;
+    std::vector<prim::val_rep> stack;
+};
+
+bool is_conditional(uint8_t op) noexcept {
+    return op == POP_JUMP_IF_FALSE || op == POP_JUMP_IF_TRUE;
+}
+bool binary_kind_for(uint32_t arg, prim::binary_kind& kind) noexcept {
+    if (arg == 0 || arg == 13)
+        kind = prim::binary_kind::add;
+    else if (arg == 10 || arg == 23)
+        kind = prim::binary_kind::sub;
+    else if (arg == 5 || arg == 18)
+        kind = prim::binary_kind::mul;
+    else if (arg == 1 || arg == 14)
+        kind = prim::binary_kind::bit_and;
+    else if (arg == 7 || arg == 20)
+        kind = prim::binary_kind::bit_or;
+    else if (arg == 12 || arg == 25)
+        kind = prim::binary_kind::bit_xor;
+    else if (arg == 3 || arg == 16)
+        kind = prim::binary_kind::shl;
+    else if (arg == 9 || arg == 22)
+        kind = prim::binary_kind::shr;
+    else if (arg == 11 || arg == 24)
+        kind = prim::binary_kind::div_ieee;
+    else
+        return false;
+    return true;
+}
+
+bool transfer_one(
+    const decoded&              ins,
+    std::vector<prim::val_rep>& locals,
+    std::vector<uint8_t>&       bound,
+    std::vector<prim::val_rep>& stack
+) noexcept {
+    const auto pop = [&]() {
+        if (stack.empty()) return prim::val_rep::obj_ref;
+        const auto r = stack.back();
+        stack.pop_back();
+        return r;
+    };
+    const auto     push = [&](prim::val_rep r) { stack.push_back(r); };
+    const uint32_t a    = ins.arg;
+    switch (ins.op) {
+    case RESUME:
+    case NOP:
+    case NOT_TAKEN:
+    case EXTENDED_ARG: return true;
+#ifdef LOAD_SMALL_INT
+    case LOAD_SMALL_INT: push(prim::val_rep::i64); return true;
+#endif
+    case LOAD_CONST:
+        return true;   // The concrete constant representation is checked by the caller.
+    case LOAD_FAST:
+    case LOAD_FAST_CHECK:
+#ifdef LOAD_FAST_BORROW
+    case LOAD_FAST_BORROW:
+#endif
+        if (a >= locals.size() || !bound[a]) return false;
+        push(locals[a]);
+        return true;
+#ifdef LOAD_FAST_BORROW_LOAD_FAST_BORROW
+    case LOAD_FAST_BORROW_LOAD_FAST_BORROW:
+#endif
+    case LOAD_FAST_LOAD_FAST: {
+        const uint32_t x = (a >> 4) & 15, y = a & 15;
+        if (x >= locals.size() || y >= locals.size() || !bound[x] || !bound[y]) return false;
+        push(locals[x]);
+        push(locals[y]);
+        return true;
+    }
+    case STORE_FAST:
+        if (a >= locals.size() || stack.empty()) return false;
+        locals[a] = pop();
+        bound[a]  = 1;
+        return true;
+    case STORE_FAST_STORE_FAST: {
+        const uint32_t x = (a >> 4) & 15, y = a & 15;
+        if (x >= locals.size() || y >= locals.size() || stack.size() < 2) return false;
+        const auto vy = pop(), vx = pop();
+        locals[x] = vx;
+        bound[x]  = 1;
+        locals[y] = vy;
+        bound[y]  = 1;
+        return true;
+    }
+    case STORE_FAST_LOAD_FAST: {
+        const uint32_t store_slot = (a >> 4) & 15, load_slot = a & 15;
+        if (store_slot >= locals.size() || stack.empty()) return false;
+        locals[store_slot] = pop();
+        bound[store_slot]  = 1;
+        if (load_slot >= locals.size() || !bound[load_slot]) return false;
+        push(locals[load_slot]);
+        return true;
+    }
+    case POP_TOP:
+        if (stack.empty()) return false;
+        pop();
+        return true;
+    case COPY:
+        if (a == 0 || a > stack.size()) return false;
+        push(stack[stack.size() - a]);
+        return true;
+    case SWAP:
+        if (a < 2 || a > stack.size()) return false;
+        std::swap(stack.back(), stack[stack.size() - a]);
+        return true;
+    case UNARY_NEGATIVE: {
+        if (stack.empty()) return false;
+        const auto r = pop();
+        if (r != prim::val_rep::i64 && r != prim::val_rep::f64) return false;
+        push(r);
+        return true;
+    }
+    case UNARY_INVERT:
+        if (stack.empty() || pop() != prim::val_rep::i64) return false;
+        push(prim::val_rep::i64);
+        return true;
+    case TO_BOOL:
+        if (stack.empty()) return false;
+        {
+            const auto r = pop();
+            if (r != prim::val_rep::i64 && r != prim::val_rep::f64 && r != prim::val_rep::bool_)
+                return false;
+            push(prim::val_rep::bool_);
+        }
+        return true;
+    case UNARY_NOT:
+        if (stack.empty() || pop() != prim::val_rep::bool_) return false;
+        push(prim::val_rep::bool_);
+        return true;
+    case COMPARE_OP:
+        if (stack.size() < 2 || (a >> 5) > 5) return false;
+        {
+            const auto rhs = pop(), lhs = pop();
+            if (lhs != rhs
+                || (lhs != prim::val_rep::i64 && lhs != prim::val_rep::f64
+                    && lhs != prim::val_rep::bool_))
+                return false;
+            if (lhs == prim::val_rep::bool_ && (a >> 5) != 2 && (a >> 5) != 3) return false;
+            push(prim::val_rep::bool_);
+        }
+        return true;
+    case BINARY_OP: {
+        if (stack.size() < 2) return false;
+        const auto        rhs = pop(), lhs = pop();
+        prim::binary_kind k{};
+        const bool        divmod = a == 2 || a == 15 || a == 6 || a == 19;
+        if (lhs != rhs || (!divmod && !binary_kind_for(a, k))) return false;
+        const bool true_div = a == 11 || a == 24;
+        const bool bitwise  = k == prim::binary_kind::bit_and || k == prim::binary_kind::bit_or
+                              || k == prim::binary_kind::bit_xor || k == prim::binary_kind::shl
+                              || k == prim::binary_kind::shr;
+        if ((lhs == prim::val_rep::i64 && true_div)
+            || (lhs == prim::val_rep::f64 && (divmod || bitwise)))
+            return false;
+        push(lhs);
+        return true;
+    }
+    case POP_JUMP_IF_FALSE:
+    case POP_JUMP_IF_TRUE: return !stack.empty() && pop() == prim::val_rep::bool_;
+    case JUMP_FORWARD:
+    case JUMP_BACKWARD:
+    case JUMP_BACKWARD_NO_INTERRUPT: return true;
+    case RETURN_VALUE: return stack.size() == 1;
+#ifdef RETURN_CONST
+    case RETURN_CONST: return stack.empty();
+#endif
+    default: return false;
+    }
+}
 
 }   // namespace
 
-/// Lift straight-line scalar CPython 3.15 wordcode into primitive SSA.
 LiftOutput lift_py315_to_prim(
     PyFunctionObject*              fn,
     std::span<const prim::val_rep> param_reps,
@@ -42,326 +231,629 @@ LiftOutput lift_py315_to_prim(
         out.status = LiftStatus::UnsupportedCodeFlags;
         return out;
     }
-    const auto             nlocals = static_cast<uint16_t>(co->co_nlocals);
-    prim::prim_graph       resume_g(arena, nlocals);
-    prim::slot_ssa_builder ssa(resume_g, nlocals, static_cast<uint16_t>(co->co_stacksize + 8));
-    substrate::arena_vec<prim::val_rep> local_reps(arena);
-    substrate::arena_vec<uint8_t>       local_bound(arena);
-    substrate::arena_vec<prim::val_rep> stack_reps(arena);
-    if (!local_reps.resize(nlocals, prim::val_rep::obj_ref) || !local_bound.resize(nlocals, 0u)
-        || !stack_reps.resize(static_cast<size_t>(co->co_stacksize) + 16, prim::val_rep::obj_ref)) {
-        out.status = LiftStatus::ArenaOom;
-        return out;
-    }
-    for (Py_ssize_t i = 0; i < co->co_argcount; ++i) {
-        local_reps[static_cast<size_t>(i)]  = param_reps[static_cast<size_t>(i)];
-        local_bound[static_cast<size_t>(i)] = 1u;
-        (void)ssa.bind_entry_param(static_cast<uint16_t>(i), param_reps[static_cast<size_t>(i)]);
-    }
-    ssa.begin_block(0u);
 
     Py_ssize_t  code_len = 0;
     const auto* units    = core::code_units(co, code_len);
     const auto* deopt    = core::opcode_deopt_table();
     const auto* caches   = core::opcode_caches_table();
-    if (units == nullptr || deopt == nullptr || caches == nullptr || code_len <= 0) {
+    if (!units || !deopt || !caches || code_len <= 0) {
         out.status = LiftStatus::UnsupportedCodeFlags;
         return out;
     }
+
+    std::vector<decoded>  code;
+    std::vector<uint8_t>  starts(static_cast<size_t>(code_len), 0);
+    std::vector<uint32_t> leaders{0};
+    for (Py_ssize_t pc = 0; pc < code_len;) {
+        const uint32_t cur = static_cast<uint32_t>(pc);
+        uint32_t       ext = 0;
+        while (pc < code_len && deopt[units[pc].code] == EXTENDED_ARG) {
+            ext = (ext << 8) | units[pc].arg;
+            ++pc;
+        }
+        if (pc >= code_len) {
+            out.status = LiftStatus::UnsupportedOpcode;
+            return out;
+        }
+        const uint8_t  real_raw = units[pc].code;
+        const uint8_t  real_op  = deopt[real_raw];
+        const uint32_t arg      = (ext << 8) | units[pc].arg;
+        const uint32_t next
+            = static_cast<uint32_t>(pc + 1 + std::max(caches[real_raw], caches[real_op]));
+        starts[static_cast<size_t>(cur)] = 1;
+        starts[static_cast<size_t>(pc)]  = 1;
+        code.push_back({cur, next, arg, real_raw, real_op});
+        uint32_t target     = 0;
+        bool     has_target = false;
+        if (real_op == JUMP_FORWARD || real_op == POP_JUMP_IF_FALSE
+            || real_op == POP_JUMP_IF_TRUE) {
+            target     = next + arg;
+            has_target = true;
+        } else if (real_op == JUMP_BACKWARD || real_op == JUMP_BACKWARD_NO_INTERRUPT) {
+            if (arg > next) {
+                out.status = LiftStatus::UnsupportedOpcode;
+                return out;
+            }
+            target     = next - arg;
+            has_target = true;
+        }
+        if (has_target) {
+            if (target >= static_cast<uint32_t>(code_len)) {
+                out.status = LiftStatus::UnsupportedOpcode;
+                return out;
+            }
+            leaders.push_back(target);
+            if (next < static_cast<uint32_t>(code_len)) leaders.push_back(next);
+        } else if (
+            (
+                real_op == RETURN_VALUE
+#ifdef RETURN_CONST
+                || real_op == RETURN_CONST
+#endif
+            )
+            && next < static_cast<uint32_t>(code_len)
+        ) {
+            leaders.push_back(next);
+        }
+        pc = next;
+    }
+    std::sort(leaders.begin(), leaders.end());
+    leaders.erase(std::unique(leaders.begin(), leaders.end()), leaders.end());
+    for (uint32_t p : leaders) {
+        if (p >= static_cast<uint32_t>(code_len) || !starts[p]) {
+            out.status = LiftStatus::UnsupportedOpcode;
+            return out;
+        }
+    }
+    const size_t         bcount = leaders.size();
+    std::vector<int32_t> pc_to_bb(static_cast<size_t>(code_len), -1);
+    for (size_t b = 0; b < bcount; ++b) pc_to_bb[leaders[b]] = static_cast<int32_t>(b);
+    std::vector<size_t> code_block(code.size());
+    for (size_t i = 0; i < code.size(); ++i) {
+        auto it       = std::upper_bound(leaders.begin(), leaders.end(), code[i].pc);
+        code_block[i] = static_cast<size_t>(std::distance(leaders.begin(), it) - 1);
+    }
+    std::vector<std::vector<const decoded*>> blocks(bcount);
+    for (const auto& ins : code) blocks[code_block[&ins - code.data()]].push_back(&ins);
+
+    const uint16_t           nlocals = static_cast<uint16_t>(co->co_nlocals);
+    std::vector<block_state> states(bcount);
+    for (auto& s : states) {
+        s.locals.resize(nlocals, prim::val_rep::obj_ref);
+        s.bound.resize(nlocals, 0);
+    }
+    states[0].reachable = states[0].seeded = true;
+    for (Py_ssize_t i = 0; i < co->co_argcount; ++i) {
+        states[0].locals[static_cast<size_t>(i)] = param_reps[static_cast<size_t>(i)];
+        states[0].bound[static_cast<size_t>(i)]  = 1;
+    }
+
+    auto merge = [&](size_t dst, const block_state& src) {
+        auto& d       = states[dst];
+        bool  changed = !d.reachable || !d.seeded;
+        if (!d.seeded) {
+            d.locals = src.locals;
+            d.bound  = src.bound;
+            d.stack  = src.stack;
+            d.seeded = true;
+        } else {
+            if (d.stack != src.stack) {
+                out.status = LiftStatus::StackMismatch;
+                return false;
+            }
+            for (size_t i = 0; i < nlocals; ++i) {
+                if (d.bound[i] && src.bound[i] && d.locals[i] != src.locals[i]) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    return false;
+                }
+                const bool same = d.bound[i] && src.bound[i] && d.locals[i] == src.locals[i];
+                if (d.bound[i] != static_cast<uint8_t>(same)) {
+                    d.bound[i] = same;
+                    changed    = true;
+                }
+            }
+        }
+        if (!d.reachable) {
+            d.reachable = true;
+            changed     = true;
+        }
+        return changed;
+    };
+
+    std::queue<size_t> work;
+    work.push(0);
+    while (!work.empty() && out.status == LiftStatus::Ok) {
+        const size_t b = work.front();
+        work.pop();
+        block_state cur = states[b];
+        bool        bad = false;
+        for (const decoded* ins : blocks[b]) {
+            if (ins->op == LOAD_CONST) {
+                if (ins->arg >= static_cast<uint32_t>(PyTuple_GET_SIZE(co->co_consts))) {
+                    bad = true;
+                    break;
+                }
+                PyObject* c = PyTuple_GET_ITEM(co->co_consts, ins->arg);
+                if (PyLong_CheckExact(c) && !PyBool_Check(c))
+                    cur.stack.push_back(prim::val_rep::i64);
+                else if (PyFloat_CheckExact(c))
+                    cur.stack.push_back(prim::val_rep::f64);
+                else {
+                    bad = true;
+                    break;
+                }
+            } else if (ins->op == LOAD_SMALL_INT) {
+                cur.stack.push_back(prim::val_rep::i64);
+            } else if (!transfer_one(*ins, cur.locals, cur.bound, cur.stack)) {
+                bad = true;
+                break;
+            }
+        }
+        if (bad) {
+            out.status = LiftStatus::UnsupportedOpcode;
+            return out;
+        }
+        const decoded* last = blocks[b].empty() ? nullptr : blocks[b].back();
+        if (!last) continue;
+        std::vector<size_t> succ;
+        if (is_conditional(last->op)) {
+            const size_t taken = static_cast<size_t>(pc_to_bb[last->next + last->arg]);
+            const size_t fall  = static_cast<size_t>(pc_to_bb[last->next]);
+            succ               = {taken, fall};
+        } else if (last->op == JUMP_FORWARD) {
+            succ = {static_cast<size_t>(pc_to_bb[last->next + last->arg])};
+        } else if (last->op == JUMP_BACKWARD || last->op == JUMP_BACKWARD_NO_INTERRUPT) {
+            succ = {static_cast<size_t>(pc_to_bb[last->next - last->arg])};
+        } else if (last->op != RETURN_VALUE && b + 1 < bcount) {
+            succ = {b + 1};
+        }
+        for (size_t s : succ)
+            if (s < bcount && merge(s, cur)) work.push(s);
+    }
+    if (out.status != LiftStatus::Ok) return out;
+
+    prim::prim_graph       resume_g(arena, nlocals);
+    prim::slot_ssa_builder ssa(resume_g, nlocals, static_cast<uint16_t>(co->co_stacksize + 16));
+    for (Py_ssize_t i = 0; i < co->co_argcount; ++i)
+        (void)ssa.bind_entry_param(static_cast<uint16_t>(i), param_reps[static_cast<size_t>(i)]);
     core::CoreLineCursor line_cursor{};
     core::line_cursor_init(co, line_cursor);
-    uint32_t ext      = 0;
-    uint32_t sp       = 0;
-    bool     returned = false;
-    auto     pop      = [&]() {
-        if (sp == 0) return prim::val<prim::any_rep>{};
-        return prim::val<prim::any_rep>{--sp};
-    };
-    (void)pop;
-    for (Py_ssize_t pc = 0; pc < code_len;) {
-        const uint32_t off  = static_cast<uint32_t>(pc * 2);
-        const uint8_t  raw  = units[pc].code;
-        const uint8_t  op   = base_op(raw, deopt);
-        const uint32_t arg  = (ext << 8) | units[pc].arg;
-        const uint32_t next = static_cast<uint32_t>(pc + 1 + caches[raw]);
-        const int32_t  line = static_cast<int32_t>(
-            core::line_cursor_advance(line_cursor, static_cast<int32_t>(off), co->co_firstlineno)
-        );
-        ssa.set_loc(off, line);
-        ssa.emit().set_loc(off, line);
-        auto push = [&](prim::val<prim::any_rep> v, prim::val_rep rep) {
-            ssa.push_eval(0, v);
-            if (sp < stack_reps.size()) stack_reps[sp++] = rep;
-        };
-        auto read_local = [&](uint32_t slot) {
-            return ssa.read_local(0, static_cast<uint16_t>(slot), local_reps[slot]);
-        };
-        auto add_cutpoint = [&](uint16_t cp_id) {
-            prim::cutpoint_desc cp{};
-            cp.cutpoint_id = cp_id;
-            cp.bc_offset   = off;
-            substrate::arena_vec<prim::slot_binding> bindings(arena);
-            for (uint16_t slot = 0; slot < nlocals; ++slot) {
-                if (local_bound[slot]) {
-                    const auto value = read_local(slot);
-                    (void)bindings.push_back({value.id, slot, local_reps[slot]});
-                }
-            }
-            cp.resume_ev_idx   = static_cast<uint32_t>(resume_g.local_events.size());
-            cp.resume_prim_pc  = static_cast<uint32_t>(resume_g.nodes.size());
-            cp.slot_count      = static_cast<uint16_t>(bindings.size());
-            cp.slot_map_offset = prim::encode_slot_map(resume_g, bindings);
-            (void)resume_g.cutpoints.push_back(cp);
-        };
-        if (op == EXTENDED_ARG) {
-            ext = arg;
-            pc++;
-            continue;
+    std::vector<int32_t> dense_bb(bcount, -1);
+    std::vector<size_t>  reachable_blocks;
+    for (size_t old = 0; old < bcount; ++old) {
+        if (states[old].reachable) {
+            dense_bb[old] = static_cast<int32_t>(reachable_blocks.size());
+            reachable_blocks.push_back(old);
         }
-        ext = 0;
-        if (op == RESUME || op == NOP) {
-        }
-#ifdef LOAD_SMALL_INT
-        else if (op == LOAD_SMALL_INT) {
-            auto v = ssa.emit().constant<int64_t>(static_cast<int64_t>(arg));
-            push(v, prim::val_rep::i64);
-        }
-#endif
-        else if (op == LOAD_CONST) {
-            if (arg >= static_cast<uint32_t>(PyTuple_GET_SIZE(co->co_consts))) goto unsupported;
-            PyObject* c = PyTuple_GET_ITEM(co->co_consts, arg);
-            if (PyBool_Check(c)) goto unsupported;
-            if (PyLong_CheckExact(c)) {
-                int             overflow = 0;
-                const long long value    = PyLong_AsLongLongAndOverflow(c, &overflow);
-                if (overflow != 0 || PyErr_Occurred()) {
-                    PyErr_Clear();
-                    goto unsupported;
-                }
-                auto v = ssa.emit().constant<int64_t>(value);
-                push(v, prim::val_rep::i64);
-            } else if (PyFloat_CheckExact(c)) {
-                auto v = ssa.emit().constant<double>(PyFloat_AS_DOUBLE(c));
-                push(v, prim::val_rep::f64);
-            } else
-                goto unsupported;
-        } else if (
-            op == LOAD_FAST || op == LOAD_FAST_CHECK
-#ifdef LOAD_FAST_BORROW
-            || op == LOAD_FAST_BORROW
-#endif
-        ) {
-            if (arg >= nlocals || !local_bound[arg]) goto unsupported;
-            push(read_local(arg), local_reps[arg]);
-        } else if (
-            op == LOAD_FAST_LOAD_FAST
-#ifdef LOAD_FAST_BORROW_LOAD_FAST_BORROW
-            || op == LOAD_FAST_BORROW_LOAD_FAST_BORROW
-#endif
-        ) {
-            const uint32_t a = (arg >> 4) & 15, b = arg & 15;
-            if (a >= nlocals || b >= nlocals || !local_bound[a] || !local_bound[b])
-                goto unsupported;
-            push(read_local(a), local_reps[a]);
-            push(read_local(b), local_reps[b]);
-        } else if (op == STORE_FAST) {
-            if (arg >= nlocals || sp == 0) goto unsupported;
-            auto v = ssa.pop_eval(0);
-            --sp;
-            local_reps[arg]  = stack_reps[sp];
-            local_bound[arg] = 1u;
-            ssa.write_local(0, static_cast<uint16_t>(arg), v);
-        } else if (op == STORE_FAST_STORE_FAST) {
-            const uint32_t a = (arg >> 4) & 15, b = arg & 15;
-            if (a >= nlocals || b >= nlocals || sp < 2) goto unsupported;
-            auto vb = ssa.pop_eval(0);
-            --sp;
-            auto va = ssa.pop_eval(0);
-            --sp;
-            local_reps[a]  = stack_reps[sp];
-            local_bound[a] = 1u;
-            ssa.write_local(0, static_cast<uint16_t>(a), va);
-            local_reps[b]  = stack_reps[sp + 1];
-            local_bound[b] = 1u;
-            ssa.write_local(0, static_cast<uint16_t>(b), vb);
-        } else if (op == STORE_FAST_LOAD_FAST) {
-            const uint32_t a = (arg >> 4) & 15, b = arg & 15;
-            if (a >= nlocals || b >= nlocals || sp == 0) goto unsupported;
-            auto v = ssa.pop_eval(0);
-            --sp;
-            local_reps[a]  = stack_reps[sp];
-            local_bound[a] = 1u;
-            if (!local_bound[b]) goto unsupported;
-            ssa.write_local(0, static_cast<uint16_t>(a), v);
-            push(read_local(b), local_reps[b]);
-        } else if (op == UNARY_NEGATIVE) {
-            if (sp == 0) goto unsupported;
-            const auto rep = stack_reps[sp - 1];
-            auto       x   = ssa.pop_eval(0);
-            --sp;
-            if (rep == prim::val_rep::f64) {
-                push(ssa.emit().unary<double>(prim::unary_kind::neg, {x.id}), rep);
-            } else if (rep == prim::val_rep::i64) {
-                const uint16_t cp_id = static_cast<uint16_t>(resume_g.cutpoints.size());
-                add_cutpoint(cp_id);
-                push(
-                    ssa.emit().unary<int64_t>(
-                        prim::unary_kind::neg, {x.id}, prim::ovf_policy::deopt_on_ovf, cp_id
-                    ),
-                    rep
-                );
-            } else {
-                goto unsupported;
-            }
-        } else if (op == BINARY_OP) {
-            if (sp < 2) goto unsupported;
-            auto rhs = ssa.pop_eval(0);
-            --sp;
-            auto lhs = ssa.pop_eval(0);
-            --sp;
-            const auto lhs_rep = stack_reps[sp];
-            const auto rhs_rep = stack_reps[sp + 1];
-            if (lhs_rep != rhs_rep) goto unsupported;
-            const auto rep      = lhs_rep;
-            const bool divmod   = arg == 2 || arg == 15 || arg == 6 || arg == 19;
-            const bool bitwise  = arg == 1 || arg == 14 || arg == 7 || arg == 20 || arg == 12
-                                  || arg == 25 || arg == 3 || arg == 16 || arg == 9 || arg == 22;
-            const bool true_div = arg == 11 || arg == 24;
-            if ((rep == prim::val_rep::i64 && true_div)
-                || (rep == prim::val_rep::f64 && (divmod || bitwise)))
-                goto unsupported;
-            const uint16_t cp_id = static_cast<uint16_t>(resume_g.cutpoints.size());
-            if (arg == 0 || arg == 13 || arg == 10 || arg == 23 || arg == 5 || arg == 18 || arg == 1
-                || arg == 14 || arg == 7 || arg == 20 || arg == 12 || arg == 25 || arg == 3
-                || arg == 16 || arg == 9 || arg == 22 || arg == 11 || arg == 24 || divmod) {
-                prim::binary_kind kind{};
-                if (arg == 0 || arg == 13)
-                    kind = prim::binary_kind::add;
-                else if (arg == 10 || arg == 23)
-                    kind = prim::binary_kind::sub;
-                else if (arg == 5 || arg == 18)
-                    kind = prim::binary_kind::mul;
-                else if (arg == 1 || arg == 14)
-                    kind = prim::binary_kind::bit_and;
-                else if (arg == 7 || arg == 20)
-                    kind = prim::binary_kind::bit_or;
-                else if (arg == 12 || arg == 25)
-                    kind = prim::binary_kind::bit_xor;
-                else if (arg == 3 || arg == 16)
-                    kind = prim::binary_kind::shl;
-                else if (arg == 9 || arg == 22)
-                    kind = prim::binary_kind::shr;
-                else if (arg == 11 || arg == 24)
-                    kind = prim::binary_kind::div_ieee;
-                if (rep == prim::val_rep::i64 && kind != prim::binary_kind::bit_and
-                    && kind != prim::binary_kind::bit_or && kind != prim::binary_kind::bit_xor) {
-                    add_cutpoint(cp_id);
-                }
-                if (divmod) {
-                    auto v = ssa.emit().divmod_floor<int64_t>(
-                        (arg == 2 || arg == 15) ? prim::divmod_kind::floor_div :
-                                                  prim::divmod_kind::floor_mod,
-                        {lhs.id},
-                        {rhs.id},
-                        cp_id
-                    );
-                    push(v, prim::val_rep::i64);
-                } else if (rep == prim::val_rep::f64) {
-                    if (kind == prim::binary_kind::div_ieee) {
-                        add_cutpoint(cp_id);
-                        push(
-                            ssa.emit().binary<double>(
-                                kind,
-                                {lhs.id},
-                                {rhs.id},
-                                prim::ovf_policy::deopt_on_zero_or_neg,
-                                cp_id
-                            ),
-                            rep
-                        );
-                    } else {
-                        push(ssa.emit().binary<double>(kind, {lhs.id}, {rhs.id}), rep);
-                    }
-                } else {
-                    const bool non_trapping_bitwise = kind == prim::binary_kind::bit_and
-                                                      || kind == prim::binary_kind::bit_or
-                                                      || kind == prim::binary_kind::bit_xor;
-                    push(
-                        ssa.emit().binary<int64_t>(
-                            kind,
-                            {lhs.id},
-                            {rhs.id},
-                            non_trapping_bitwise ? prim::ovf_policy::wrap :
-                                                   prim::ovf_policy::deopt_on_ovf,
-                            non_trapping_bitwise ? 0u : cp_id
-                        ),
-                        rep
-                    );
-                }
-            } else
-                goto unsupported;
-        } else if (op == RETURN_VALUE) {
-            if (sp == 0) goto unsupported;
-            auto value = ssa.pop_eval(0);
-            --sp;
-            ssa.emit_return(std::span<const prim::val<prim::any_rep>>(&value, 1));
-            returned = true;
-            break;
-#ifdef RETURN_CONST
-        } else if (op == RETURN_CONST) {
-            if (arg >= static_cast<uint32_t>(PyTuple_GET_SIZE(co->co_consts))) goto unsupported;
-            PyObject* c = PyTuple_GET_ITEM(co->co_consts, arg);
-            if (PyBool_Check(c)) goto unsupported;
-            prim::val<prim::any_rep> value{};
-            if (PyLong_CheckExact(c)) {
-                int             overflow = 0;
-                const long long integer  = PyLong_AsLongLongAndOverflow(c, &overflow);
-                if (overflow != 0 || PyErr_Occurred()) {
-                    PyErr_Clear();
-                    goto unsupported;
-                }
-                value = ssa.emit().constant<int64_t>(integer);
-            } else if (PyFloat_CheckExact(c)) {
-                value = ssa.emit().constant<double>(PyFloat_AS_DOUBLE(c));
-            } else {
-                goto unsupported;
-            }
-            ssa.emit_return(std::span<const prim::val<prim::any_rep>>(&value, 1));
-            returned = true;
-            break;
-#endif
-        } else
-            goto unsupported;
-        pc = next;
-        continue;
-    unsupported:
-        out.status              = LiftStatus::UnsupportedOpcode;
-        out.offending_opcode    = op;
-        out.offending_bc_offset = off;
-        break;
     }
-    if (out.status == LiftStatus::Ok && !returned) {
-        out.status = LiftStatus::UnsupportedOpcode;
+    for (size_t current = 0; current < reachable_blocks.size(); ++current) {
+        const size_t b = reachable_blocks[current];
+        ssa.set_entry_eval_depth(
+            static_cast<uint32_t>(current), static_cast<uint16_t>(states[b].stack.size())
+        );
+        ssa.begin_block(static_cast<uint32_t>(current));
+        std::vector<prim::val_rep> reps       = states[b].stack;
+        bool                       terminated = false;
+        for (const decoded* ins : blocks[b]) {
+            const uint32_t off  = ins->pc * 2;
+            const int32_t  line = static_cast<int32_t>(core::line_cursor_advance(
+                line_cursor, static_cast<int32_t>(off), co->co_firstlineno
+            ));
+            ssa.set_loc(off, line);
+            ssa.emit().set_loc(off, line);
+            auto push = [&](prim::val<prim::any_rep> v, prim::val_rep r) {
+                ssa.push_eval(static_cast<uint32_t>(current), v);
+                reps.push_back(r);
+            };
+            auto pop = [&]() -> StackVal {
+                if (reps.empty()) return {};
+                const auto r = reps.back();
+                reps.pop_back();
+                return {ssa.pop_eval(static_cast<uint32_t>(current)), r};
+            };
+            auto read_local = [&](uint32_t slot) {
+                return ssa.read_local(
+                    static_cast<uint32_t>(current),
+                    static_cast<uint16_t>(slot),
+                    states[b].locals[slot]
+                );
+            };
+            auto add_cutpoint
+                = [&](uint32_t off, uint16_t cp_id, std::span<const StackVal> extra_vals) -> bool {
+                prim::cutpoint_desc cp{};
+                cp.cutpoint_id = cp_id;
+                cp.bc_offset   = off;
+                substrate::arena_vec<prim::slot_binding> bindings(arena);
+                for (uint16_t slot = 0; slot < nlocals; ++slot)
+                    if (states[b].bound[slot]) {
+                        auto v = read_local(slot);
+                        (void)bindings.push_back({v.id, slot, states[b].locals[slot]});
+                    }
+                uint32_t              temp_slot = nlocals;
+                std::vector<StackVal> live;
+                live.reserve(reps.size());
+                for (size_t i = 0; i < reps.size(); ++i) live.push_back(pop());
+                for (auto it = live.rbegin(); it != live.rend(); ++it) push(it->v, it->rep);
+                auto bind_temp = [&](const StackVal& item) {
+                    for (const auto& binding : bindings)
+                        if (binding.ssa_val_id == item.v.id) return true;
+                    if (temp_slot >= V16_MAX_LOCALS) return false;
+                    (void)bindings.push_back(
+                        {item.v.id, static_cast<uint16_t>(temp_slot++), item.rep}
+                    );
+                    return true;
+                };
+                for (const auto& item : live)
+                    if (!bind_temp(item)) {
+                        out.status = LiftStatus::UnsupportedOpcode;
+                        return false;
+                    }
+                for (const auto& item : extra_vals)
+                    if (!bind_temp(item)) {
+                        out.status = LiftStatus::UnsupportedOpcode;
+                        return false;
+                    }
+                cp.resume_ev_idx   = static_cast<uint32_t>(resume_g.local_events.size());
+                cp.resume_prim_pc  = static_cast<uint32_t>(resume_g.nodes.size());
+                cp.slot_count      = static_cast<uint16_t>(bindings.size());
+                cp.slot_map_offset = prim::encode_slot_map(resume_g, bindings);
+                (void)resume_g.cutpoints.push_back(cp);
+                return true;
+            };
+            const uint32_t a = ins->arg;
+            if (ins->op == RESUME || ins->op == NOP || ins->op == NOT_TAKEN) continue;
+            if (ins->op == LOAD_CONST) {
+                if (a >= static_cast<uint32_t>(PyTuple_GET_SIZE(co->co_consts))) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                PyObject* c = PyTuple_GET_ITEM(co->co_consts, a);
+                if (PyLong_CheckExact(c) && !PyBool_Check(c)) {
+                    auto v = ssa.emit().constant<int64_t>(PyLong_AsLongLong(c));
+                    push(v, prim::val_rep::i64);
+                } else if (PyFloat_CheckExact(c)) {
+                    auto v = ssa.emit().constant<double>(PyFloat_AS_DOUBLE(c));
+                    push(v, prim::val_rep::f64);
+                } else {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+            } else if (ins->op == LOAD_SMALL_INT) {
+                auto v = ssa.emit().constant<int64_t>(static_cast<int64_t>(a));
+                push(v, prim::val_rep::i64);
+            } else if (
+                ins->op == LOAD_FAST || ins->op == LOAD_FAST_CHECK
+#ifdef LOAD_FAST_BORROW
+                || ins->op == LOAD_FAST_BORROW
+#endif
+            ) {
+                if (a >= nlocals || !states[b].bound[a]) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                push(read_local(a), states[b].locals[a]);
+            } else if (
+                ins->op == LOAD_FAST_LOAD_FAST
+#ifdef LOAD_FAST_BORROW_LOAD_FAST_BORROW
+                || ins->op == LOAD_FAST_BORROW_LOAD_FAST_BORROW
+#endif
+            ) {
+                const uint32_t x = (a >> 4) & 15, y = a & 15;
+                if (x >= nlocals || y >= nlocals || !states[b].bound[x] || !states[b].bound[y]) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                push(read_local(x), states[b].locals[x]);
+                push(read_local(y), states[b].locals[y]);
+            } else if (ins->op == STORE_FAST) {
+                if (a >= nlocals || reps.empty()) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                auto v              = pop();
+                states[b].locals[a] = v.rep;
+                states[b].bound[a]  = 1;
+                ssa.write_local(static_cast<uint32_t>(current), a, v.v);
+            } else if (ins->op == STORE_FAST_STORE_FAST) {
+                const uint32_t x = (a >> 4) & 15, y = a & 15;
+                if (x >= nlocals || y >= nlocals || reps.size() < 2) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                auto vy = pop(), vx = pop();
+                states[b].locals[x] = vx.rep;
+                states[b].bound[x]  = 1;
+                ssa.write_local(static_cast<uint32_t>(current), x, vx.v);
+                states[b].locals[y] = vy.rep;
+                states[b].bound[y]  = 1;
+                ssa.write_local(static_cast<uint32_t>(current), y, vy.v);
+            } else if (ins->op == STORE_FAST_LOAD_FAST) {
+                const uint32_t store_slot = (a >> 4) & 15, load_slot = a & 15;
+                if (store_slot >= nlocals || reps.empty()) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                auto v                       = pop();
+                states[b].locals[store_slot] = v.rep;
+                states[b].bound[store_slot]  = 1;
+                ssa.write_local(static_cast<uint32_t>(current), store_slot, v.v);
+                if (load_slot >= nlocals || !states[b].bound[load_slot]) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                push(read_local(load_slot), states[b].locals[load_slot]);
+            } else if (ins->op == POP_TOP) {
+                if (reps.empty()) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                (void)pop();
+            } else if (ins->op == COPY || ins->op == SWAP) {
+                if (a == 0 || a > reps.size() || (ins->op == SWAP && a < 2)) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                std::vector<StackVal> saved;
+                saved.reserve(a);
+                for (uint32_t i = 0; i < a; ++i) saved.push_back(pop());
+                if (ins->op == COPY)
+                    saved.push_back(saved.back());
+                else
+                    std::swap(saved.front(), saved.back());
+                for (auto it = saved.rbegin(); it != saved.rend(); ++it) push(it->v, it->rep);
+            } else if (
+                ins->op == UNARY_NEGATIVE || ins->op == UNARY_INVERT || ins->op == TO_BOOL
+                || ins->op == UNARY_NOT
+            ) {
+                if (reps.empty()) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                const auto               r = reps.back();
+                auto                     x = pop();
+                prim::val<prim::any_rep> v{};
+                if (ins->op == UNARY_NEGATIVE) {
+                    if (r == prim::val_rep::i64) {
+                        const auto cp = static_cast<uint16_t>(resume_g.cutpoints.size());
+                        add_cutpoint(off, cp, {});
+                        v = ssa.emit().unary<int64_t>(
+                            prim::unary_kind::neg, {x.v.id}, prim::ovf_policy::deopt_on_ovf, cp
+                        );
+                    } else if (r == prim::val_rep::f64)
+                        v = ssa.emit().unary<double>(prim::unary_kind::neg, {x.v.id});
+                    else {
+                        out.status = LiftStatus::UnsupportedOpcode;
+                        break;
+                    }
+                    push(v, r);
+                } else if (ins->op == UNARY_INVERT) {
+                    if (r != prim::val_rep::i64) {
+                        out.status = LiftStatus::UnsupportedOpcode;
+                        break;
+                    }
+                    v = ssa.emit().unary<int64_t>(prim::unary_kind::bit_not, {x.v.id});
+                    push(v, r);
+                } else if (ins->op == TO_BOOL) {
+                    if (r == prim::val_rep::bool_)
+                        v = x.v;
+                    else if (r == prim::val_rep::i64)
+                        v = ssa.emit().compare<int64_t>(
+                            prim::cmp_pred::ne, {x.v.id}, ssa.emit().constant<int64_t>(0)
+                        );
+                    else if (r == prim::val_rep::f64)
+                        v = ssa.emit().compare<double>(
+                            prim::cmp_pred::ne, {x.v.id}, ssa.emit().constant<double>(0.0)
+                        );
+                    else {
+                        out.status = LiftStatus::UnsupportedOpcode;
+                        break;
+                    }
+                    push(v, prim::val_rep::bool_);
+                } else {
+                    if (r != prim::val_rep::bool_) {
+                        out.status = LiftStatus::UnsupportedOpcode;
+                        break;
+                    }
+                    v = ssa.emit().compare<bool>(
+                        prim::cmp_pred::eq, {x.v.id}, ssa.emit().constant<bool>(false)
+                    );
+                    push(v, prim::val_rep::bool_);
+                }
+            } else if (ins->op == COMPARE_OP) {
+                if (reps.size() < 2 || (a >> 5) > 5) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                auto       rhs = pop(), lhs = pop();
+                const auto rr = rhs.rep, lr = lhs.rep;
+                if (lr != rr
+                    || (lr != prim::val_rep::i64 && lr != prim::val_rep::f64
+                        && lr != prim::val_rep::bool_)
+                    || (lr == prim::val_rep::bool_ && (a >> 5) != 2 && (a >> 5) != 3)) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                const prim::cmp_pred pred[6]
+                    = {prim::cmp_pred::lt,
+                       prim::cmp_pred::le,
+                       prim::cmp_pred::eq,
+                       prim::cmp_pred::ne,
+                       prim::cmp_pred::gt,
+                       prim::cmp_pred::ge};
+                prim::val<prim::any_rep> v{};
+                if (lr == prim::val_rep::i64)
+                    v = ssa.emit().compare<int64_t>(pred[a >> 5], {lhs.v.id}, {rhs.v.id});
+                else if (lr == prim::val_rep::f64)
+                    v = ssa.emit().compare<double>(pred[a >> 5], {lhs.v.id}, {rhs.v.id});
+                else
+                    v = ssa.emit().compare<bool>(pred[a >> 5], {lhs.v.id}, {rhs.v.id});
+                push(v, prim::val_rep::bool_);
+            } else if (ins->op == BINARY_OP) {
+                if (reps.size() < 2) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                auto              rhs = pop(), lhs = pop();
+                const auto        rr = rhs.rep, lr = lhs.rep;
+                prim::binary_kind k{};
+                const bool        divmod = a == 2 || a == 15 || a == 6 || a == 19;
+                if (lr != rr || (!divmod && !binary_kind_for(a, k))) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                const bool true_div = a == 11 || a == 24;
+                if ((lr == prim::val_rep::i64 && true_div)
+                    || (lr == prim::val_rep::f64
+                        && (divmod || k == prim::binary_kind::bit_and
+                            || k == prim::binary_kind::bit_or || k == prim::binary_kind::bit_xor
+                            || k == prim::binary_kind::shl || k == prim::binary_kind::shr))) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                const auto               cp = static_cast<uint16_t>(resume_g.cutpoints.size());
+                prim::val<prim::any_rep> v{};
+                const bool               nontrapping = k == prim::binary_kind::bit_and
+                                                       || k == prim::binary_kind::bit_or
+                                                       || k == prim::binary_kind::bit_xor;
+                if (divmod || (lr == prim::val_rep::f64 && k == prim::binary_kind::div_ieee)
+                    || (lr == prim::val_rep::i64 && !nontrapping))
+                    add_cutpoint(off, cp, {});
+                if (divmod)
+                    v = ssa.emit().divmod_floor<int64_t>(
+                        (a == 2 || a == 15) ? prim::divmod_kind::floor_div :
+                                              prim::divmod_kind::floor_mod,
+                        {lhs.v.id},
+                        {rhs.v.id},
+                        cp
+                    );
+                else if (lr == prim::val_rep::f64)
+                    v = ssa.emit().binary<double>(
+                        k,
+                        {lhs.v.id},
+                        {rhs.v.id},
+                        k == prim::binary_kind::div_ieee ? prim::ovf_policy::deopt_on_zero_or_neg :
+                                                           prim::ovf_policy::wrap,
+                        k == prim::binary_kind::div_ieee ? cp : 0
+                    );
+                else {
+                    const bool bw = k == prim::binary_kind::bit_and
+                                    || k == prim::binary_kind::bit_or
+                                    || k == prim::binary_kind::bit_xor;
+                    v             = ssa.emit().binary<int64_t>(
+                        k,
+                        {lhs.v.id},
+                        {rhs.v.id},
+                        bw ? prim::ovf_policy::wrap : prim::ovf_policy::deopt_on_ovf,
+                        bw ? 0 : cp
+                    );
+                }
+                push(v, lr);
+            }
+#ifdef RETURN_CONST
+            else if (ins->op == RETURN_CONST) {
+                if (!reps.empty() || a >= static_cast<uint32_t>(PyTuple_GET_SIZE(co->co_consts))) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                PyObject*                c = PyTuple_GET_ITEM(co->co_consts, a);
+                prim::val<prim::any_rep> value{};
+                if (PyLong_CheckExact(c) && !PyBool_Check(c)) {
+                    int             overflow = 0;
+                    const long long integer  = PyLong_AsLongLongAndOverflow(c, &overflow);
+                    if (overflow != 0 || PyErr_Occurred()) {
+                        PyErr_Clear();
+                        out.status = LiftStatus::UnsupportedOpcode;
+                        break;
+                    }
+                    value = ssa.emit().constant<int64_t>(static_cast<int64_t>(integer));
+                } else if (PyFloat_CheckExact(c)) {
+                    value = ssa.emit().constant<double>(PyFloat_AS_DOUBLE(c));
+                } else {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                ssa.emit_return(std::span<const prim::val<prim::any_rep>>(&value, 1));
+                terminated = true;
+                break;
+            }
+#endif
+            else if (ins->op == RETURN_VALUE) {
+                if (reps.size() != 1) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                auto v = pop();
+                ssa.emit_return(std::span<const prim::val<prim::any_rep>>(&v.v, 1));
+                terminated = true;
+                break;
+            } else if (
+                ins->op == JUMP_FORWARD || ins->op == JUMP_BACKWARD
+                || ins->op == JUMP_BACKWARD_NO_INTERRUPT
+            ) {
+                const auto target = static_cast<uint32_t>(
+                    pc_to_bb[ins->op == JUMP_FORWARD ? ins->next + a : ins->next - a]
+                );
+                if (ins->op == JUMP_BACKWARD) {
+                    const auto cp = static_cast<uint16_t>(resume_g.cutpoints.size());
+                    add_cutpoint(off, cp, {});
+                    ssa.emit().safepoint_poll(cp);
+                }
+                ssa.emit_jump(static_cast<uint32_t>(dense_bb[target]));
+                terminated = true;
+                break;
+            } else if (is_conditional(ins->op)) {
+                if (reps.empty() || reps.back() != prim::val_rep::bool_) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                auto       cond = pop();
+                const auto t    = static_cast<uint32_t>(pc_to_bb[ins->next + a]),
+                           f    = static_cast<uint32_t>(pc_to_bb[ins->next]);
+                if (ins->op == POP_JUMP_IF_FALSE)
+                    ssa.emit_branch(
+                        {cond.v.id},
+                        static_cast<uint32_t>(dense_bb[f]),
+                        static_cast<uint32_t>(dense_bb[t])
+                    );
+                else
+                    ssa.emit_branch(
+                        {cond.v.id},
+                        static_cast<uint32_t>(dense_bb[t]),
+                        static_cast<uint32_t>(dense_bb[f])
+                    );
+                terminated = true;
+                break;
+            } else {
+                out.status = LiftStatus::UnsupportedOpcode;
+                break;
+            }
+        }
+        if (out.status != LiftStatus::Ok) break;
+        if (!terminated) {
+            if (b + 1 < bcount && dense_bb[b + 1] >= 0)
+                ssa.emit_jump(static_cast<uint32_t>(dense_bb[b + 1]));
+            else
+                out.status = LiftStatus::UnsupportedOpcode;
+        }
+    }
+    if (out.status != LiftStatus::Ok) return out;
+    if (!ssa.finalize()) {
+        out.status = LiftStatus::StackMismatch;
         return out;
     }
-    if (out.status == LiftStatus::Ok) {
-        if (!ssa.finalize())
-            out.status = LiftStatus::StackMismatch;
-        else {
-            out.opt_g = prim::project_opt_graph(resume_g);
-            if (out.opt_g == nullptr || !prim::simplify_graph(*out.opt_g, &out.metrics)
-                || !prim::sroa_containers(*out.opt_g, &out.metrics)
-                || !prim::materialize_ownership(*out.opt_g, is_free_threaded, &out.metrics)) {
-                out.status = LiftStatus::ArenaOom;
-            } else {
-                out.verify = prim::verify_graph(*out.opt_g, &resume_g, is_free_threaded);
-                if (!out.verify.ok())
-                    out.status = LiftStatus::VerifyFailed;
-                else
-                    out.frozen_resume_g = prim::freeze_prim_graph(resume_g);
-            }
-        }
+    out.opt_g = prim::project_opt_graph(resume_g);
+    if (!out.opt_g || !prim::simplify_graph(*out.opt_g, &out.metrics)
+        || !prim::sroa_containers(*out.opt_g, &out.metrics)
+        || !prim::materialize_ownership(*out.opt_g, is_free_threaded, &out.metrics)) {
+        out.status = LiftStatus::ArenaOom;
+        return out;
     }
+    out.verify = prim::verify_graph(*out.opt_g, &resume_g, is_free_threaded);
+    if (!out.verify.ok()) {
+        out.status = LiftStatus::VerifyFailed;
+        return out;
+    }
+    out.frozen_resume_g = prim::freeze_prim_graph(resume_g);
     return out;
 }
 }   // namespace v16::py
