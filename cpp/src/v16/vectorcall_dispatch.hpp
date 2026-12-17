@@ -31,6 +31,16 @@ namespace v16::py {
 ) noexcept;
 /// Unpack the return representation encoded in a packed SigSlot key.
 [[nodiscard]] prim::val_rep unpack_sig_slot_ret_rep(uint64_t key_bits) noexcept;
+using WarmupCompileHook = bool (*)(FnMeta*, std::span<const prim::val_rep>) noexcept;
+
+/// Configure the optional function warmup compiler callback.
+void set_warmup_compile_hook(WarmupCompileHook hook) noexcept;
+
+/// Metadata-specialized PEP 590 vectorcall entry.
+PyObject* jit_vectorcall_meta(
+    PyObject* callable, PyObject* const* args, size_t nargsf, PyObject* kwnames, FnMeta* meta
+) noexcept;
+
 /// Lock-free PEP 590 vectorcall trampoline.
 PyObject* py_vectorcall_trampoline(
     PyObject* callable, PyObject* const* args, size_t nargsf, PyObject* kwnames

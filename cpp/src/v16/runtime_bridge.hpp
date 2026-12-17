@@ -46,6 +46,9 @@ enum class PyStreamOp : uint32_t {
     ScaleBiasF64 = 2,
 };
 
+/// Initialize the cache of immortal small integers.
+void init_small_int_cache() noexcept;
+
 /// Box a 64-bit signed integer into a new Python int reference (0 on OOM).
 [[nodiscard]] uint64_t py_box_i64(int64_t v) noexcept;
 

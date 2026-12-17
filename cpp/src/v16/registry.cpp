@@ -1,9 +1,21 @@
 // SPDX-License-Identifier: MIT
 #include "registry.hpp"
 
+#include "runtime_bridge.hpp"
+
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <new>
+#include <mutex>
+#include <thread>
+
+#if defined(__linux__)
+#include <linux/membarrier.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace v16::py {
 namespace {
@@ -34,10 +46,17 @@ void delete_watch_nodes(WatchSubNode* nodes) noexcept {
         nodes = next;
     }
 }
-Shard shards[16];
-int   dict_watcher     = -1;
-int   type_watcher     = -1;
-int   function_watcher = -1;
+Shard                    shards[16];
+std::mutex               stub_mu;
+std::mutex               call_slots_mu;
+ThreadCallSlot*          call_slots = nullptr;
+std::atomic<uint32_t>    next_stripe{0};
+__thread ThreadCallSlot* g_fast_tls_slot __attribute__((tls_model("initial-exec"))) = nullptr;
+bool                     membarrier_enabled                                         = false;
+int                      dict_watcher                                               = -1;
+int                      type_watcher                                               = -1;
+int                      function_watcher                                           = -1;
+bool                     shards_reserved                                            = false;
 
 /// Publishes a vectorcall target using the appropriate CPython ABI path.
 void publish_vectorcall_impl(PyFunctionObject* fn, vectorcallfunc target) noexcept {
@@ -170,15 +189,82 @@ int function_changed(PyFunction_WatchEvent event, PyFunctionObject* fn, PyObject
         DeferredReleaseBatch batch;
         detach_meta_into_batch(meta, batch);
         drain_deferred_releases(batch);
-    } else if (event == PyFunction_EVENT_MODIFY_CODE || event == PyFunction_EVENT_MODIFY_DEFAULTS
-               || event == PyFunction_EVENT_MODIFY_KWDEFAULTS) {
+    } else if (
+        event == PyFunction_EVENT_MODIFY_CODE || event == PyFunction_EVENT_MODIFY_DEFAULTS
+        || event == PyFunction_EVENT_MODIFY_KWDEFAULTS
+    ) {
         meta = lookup_fn_meta(fn);
         if (meta) invalidate_fn_meta(meta, false);
     }
     return 0;
 }
 
+#if defined(__x86_64__) && defined(__linux__)
+vectorcallfunc make_meta_stub(FnMeta* meta, MetaVectorcallFn target) noexcept {
+    constexpr size_t page_size = 64u * 1024u;
+    std::lock_guard  lock(stub_mu);
+    void*            page
+        = mmap(nullptr, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) return nullptr;
+    auto* code               = static_cast<uint8_t*>(page);
+    code[0]                  = 0x49;
+    code[1]                  = 0xB8;
+    const uint64_t meta_bits = reinterpret_cast<uint64_t>(meta);
+    std::memcpy(code + 2, &meta_bits, sizeof(meta_bits));
+    code[10]                   = 0x48;
+    code[11]                   = 0xB8;
+    const uint64_t target_bits = reinterpret_cast<uint64_t>(target);
+    std::memcpy(code + 12, &target_bits, sizeof(target_bits));
+    code[20] = 0xFF;
+    code[21] = 0xE0;
+    if (mprotect(page, page_size, PROT_READ | PROT_EXEC) != 0) {
+        munmap(page, page_size);
+        return nullptr;
+    }
+    __builtin___clear_cache(reinterpret_cast<char*>(page), reinterpret_cast<char*>(page) + 22);
+    return reinterpret_cast<vectorcallfunc>(page);
+}
+#else
+vectorcallfunc make_meta_stub(FnMeta*, MetaVectorcallFn) noexcept { return nullptr; }
+#endif
+
+struct ThreadSlotRegistration {
+    ThreadCallSlot slot;
+    ThreadSlotRegistration() noexcept {
+        const uint32_t thread_id = next_stripe.fetch_add(1, std::memory_order_relaxed);
+        slot.exclusive_stripe    = thread_id < 64;
+        slot.stripe_idx          = thread_id % 64u;
+        std::lock_guard lock(call_slots_mu);
+        slot.next  = call_slots;
+        call_slots = &slot;
+    }
+    ~ThreadSlotRegistration() {
+        std::lock_guard lock(call_slots_mu);
+        auto**          link = &call_slots;
+        while (*link != nullptr && *link != &slot) link = &(*link)->next;
+        if (*link == &slot) *link = slot.next;
+    }
+};
+
 }   // namespace
+
+/// Sum legacy and striped native-call counters.
+uint64_t FnMeta::total_native_calls() const noexcept {
+    uint64_t total = native_calls.load(std::memory_order_relaxed);
+    for (const auto& stripe : native_stripes) total += stripe.count.load(std::memory_order_relaxed);
+    return total;
+}
+
+/// Return the current thread's registered native-call slot.
+ThreadCallSlot& current_thread_call_slot() noexcept {
+    if (g_fast_tls_slot != nullptr) return *g_fast_tls_slot;
+    thread_local ThreadSlotRegistration registration;
+    g_fast_tls_slot = &registration.slot;
+    return registration.slot;
+}
+
+/// Return whether expedited membarrier registration succeeded.
+bool membarrier_fast_path_enabled() noexcept { return membarrier_enabled; }
 
 /// Publishes a vectorcall target using the appropriate CPython ABI path.
 void publish_vectorcall(PyFunctionObject* fn, vectorcallfunc target) noexcept {
@@ -187,7 +273,32 @@ void publish_vectorcall(PyFunctionObject* fn, vectorcallfunc target) noexcept {
 
 /// Releases deferred units and object references outside registry locks.
 void drain_deferred_releases(DeferredReleaseBatch& batch) noexcept {
-    for (size_t i = 0; i < batch.unit_count; ++i) substrate::release_unit_pin(batch.units[i]);
+    if (batch.unit_count != 0) {
+        if (membarrier_enabled) {
+#if defined(__linux__) && defined(SYS_membarrier)
+            (void)syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0);
+#endif
+        } else {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
+        for (size_t i = 0; i < batch.unit_count; ++i) {
+            for (;;) {
+                bool active = false;
+                {
+                    std::lock_guard lock(call_slots_mu);
+                    for (auto* slot = call_slots; slot != nullptr; slot = slot->next) {
+                        if (slot->active_unit.load(std::memory_order_acquire) == batch.units[i]) {
+                            active = true;
+                            break;
+                        }
+                    }
+                }
+                if (!active) break;
+                std::this_thread::yield();
+            }
+            substrate::release_unit_pin(batch.units[i]);
+        }
+    }
     for (size_t i = 0; i < batch.object_count; ++i) Py_DECREF(batch.objects[i]);
     batch.unit_count   = 0;
     batch.object_count = 0;
@@ -195,10 +306,18 @@ void drain_deferred_releases(DeferredReleaseBatch& batch) noexcept {
 
 /// Registers the CPython watcher callbacks.
 void init_registry_watchers() {
-    for (auto& shard : shards) shard.entries.reserve(4096);
-    dict_watcher     = PyDict_AddWatcher(dict_changed);
-    type_watcher     = PyType_AddWatcher(type_changed);
-    function_watcher = PyFunction_AddWatcher(function_changed);
+    init_small_int_cache();
+#if defined(__linux__) && defined(SYS_membarrier)
+    membarrier_enabled
+        = syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0;
+#endif
+    if (!shards_reserved) {
+        for (auto& shard : shards) shard.entries.reserve(4096);
+        shards_reserved = true;
+    }
+    if (dict_watcher < 0) dict_watcher = PyDict_AddWatcher(dict_changed);
+    if (type_watcher < 0) type_watcher = PyType_AddWatcher(type_changed);
+    if (function_watcher < 0) function_watcher = PyFunction_AddWatcher(function_changed);
 }
 
 /// Clears watchers and detaches all registered compiled units.
@@ -251,6 +370,41 @@ FnMeta* lookup_fn_meta(PyFunctionObject* fn) noexcept {
     FnMeta* result = it == shard.entries.end() ? nullptr : it->second;
     PyMutex_Unlock(&shard.mu);
     return result;
+}
+
+/// Register metadata and publish a metadata-specialized RX vectorcall stub.
+FnMeta* ensure_fn_meta_fast(
+    PyFunctionObject* fn, MetaVectorcallFn meta_target, vectorcallfunc fallback_trampoline
+) noexcept {
+    if (fn == nullptr || meta_target == nullptr) return nullptr;
+    if (auto* found = lookup_fn_meta(fn)) {
+        if (found->stub_vectorcall == nullptr) {
+            found->stub_vectorcall = make_meta_stub(found, meta_target);
+            if (found->stub_vectorcall != nullptr) publish_vectorcall(fn, found->stub_vectorcall);
+        }
+        return found;
+    }
+    auto* candidate = new (std::nothrow) FnMeta;
+    if (candidate == nullptr) return nullptr;
+    candidate->fn               = fn;
+    candidate->watched_code     = reinterpret_cast<PyCodeObject*>(fn->func_code);
+    candidate->stock_vectorcall = fn->vectorcall;
+    candidate->stub_vectorcall  = make_meta_stub(candidate, meta_target);
+    if (candidate->stub_vectorcall == nullptr) {
+        delete candidate;
+        return ensure_fn_meta(fn, fallback_trampoline);
+    }
+    auto& shard = shards[(reinterpret_cast<uintptr_t>(fn) >> 4) & 15];
+    PyMutex_Lock(&shard.mu);
+    auto [it, inserted] = shard.entries.try_emplace(fn, candidate);
+    FnMeta* result      = it->second;
+    PyMutex_Unlock(&shard.mu);
+    if (!inserted) {
+        delete candidate;
+        return result;
+    }
+    publish_vectorcall(fn, candidate->stub_vectorcall);
+    return candidate;
 }
 
 /// Looks up or inserts function metadata and publishes its trampoline.

@@ -9,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <vector>
 
 
 namespace v16::py {
@@ -16,6 +17,8 @@ namespace v16::py {
 static_assert(sizeof(PyCriticalSection2) <= sizeof(FrameCsSlot::cs_buf));
 #endif
 namespace {
+
+PyObject* small_ints[262]{};
 
 /// Return the span slot encoded in a stream argument.
 FrameSpanSlot* span_slot(uint64_t raw) noexcept {
@@ -25,8 +28,25 @@ FrameSpanSlot* span_slot(uint64_t raw) noexcept {
 
 }   // namespace
 
+/// Initialize the cache of immortal small integers.
+void init_small_int_cache() noexcept {
+    if (small_ints[0] != nullptr) return;
+    for (int value = -5; value <= 256; ++value) {
+        small_ints[value + 5] = PyLong_FromLong(value);
+        if (small_ints[value + 5] == nullptr) {
+            for (int i = 0; i < value + 5; ++i) {
+                Py_DECREF(small_ints[i]);
+                small_ints[i] = nullptr;
+            }
+            return;
+        }
+    }
+}
+
 /// Box a signed integer.
 uint64_t py_box_i64(int64_t v) noexcept {
+    if (v >= -5 && v <= 256 && small_ints[0] != nullptr)
+        return reinterpret_cast<uint64_t>(Py_NewRef(small_ints[static_cast<size_t>(v + 5)]));
     return reinterpret_cast<uint64_t>(PyLong_FromLongLong(v));
 }
 
@@ -239,22 +259,45 @@ int64_t py_stream_exec(
 namespace {
 
 struct DeoptRuntimeState {
-    std::array<PyObject*, V16_MAX_LOCALS> owned{};
-    size_t                                owned_count = 0;
+    std::vector<PyObject*> owned;
 
-    bool keep(PyObject* obj) noexcept {
+    bool keep(PyObject* obj, const prim::val_slot* live_vals, size_t ncount) noexcept {
         if (obj == nullptr) return false;
-        if (owned_count >= owned.size()) {
+        if (std::find(owned.begin(), owned.end(), obj) != owned.end()) {
             Py_DECREF(obj);
-            PyErr_SetString(PyExc_RuntimeError, "too many boxed deoptimization temporaries");
+            return true;
+        }
+        if (owned.size() >= 128 && live_vals != nullptr) {
+            auto out = owned.begin();
+            for (auto* current : owned) {
+                const uint64_t address = reinterpret_cast<uint64_t>(current);
+                bool           live    = false;
+                for (size_t i = 0; i < ncount; ++i) {
+                    if (live_vals[i].u64 == address) {
+                        live = true;
+                        break;
+                    }
+                }
+                if (live)
+                    *out++ = current;
+                else
+                    Py_DECREF(current);
+            }
+            owned.erase(out, owned.end());
+        }
+        try {
+            owned.push_back(obj);
+            return true;
+        } catch (...) {
+            Py_DECREF(obj);
+            PyErr_NoMemory();
             return false;
         }
-        owned[owned_count++] = obj;
-        return true;
     }
 
     void release() noexcept {
-        while (owned_count != 0u) Py_DECREF(owned[--owned_count]);
+        for (auto* obj : owned) Py_DECREF(obj);
+        owned.clear();
     }
 };
 struct DeoptInvocation {
@@ -280,12 +323,17 @@ PyObject* boxed_slot(prim::val_slot slot, prim::val_rep rep) noexcept {
 }
 
 bool assign_host_result(
-    prim::val_slot& out, prim::val_rep rep, PyObject* result, DeoptRuntimeState& state
+    prim::val_slot&       out,
+    prim::val_rep         rep,
+    PyObject*             result,
+    DeoptRuntimeState&    state,
+    const prim::val_slot* live_vals,
+    size_t                ncount
 ) noexcept {
     if (result == nullptr) return false;
     if (rep == prim::val_rep::obj_ref) {
         out.obj_ref = reinterpret_cast<uint64_t>(result);
-        return state.keep(result);
+        return state.keep(result, live_vals, ncount);
     }
     int32_t error = 0;
     if (rep == prim::val_rep::i64) {
@@ -323,8 +371,9 @@ int py_on_host_prim(
         PyErr_SetString(PyExc_RuntimeError, "missing deoptimization temporary state");
         return -1;
     }
-    const auto op     = static_cast<prim::prim_op>(node.op);
-    auto       rep_of = [&](uint32_t id, uint8_t flag) {
+    const auto op = static_cast<prim::prim_op>(node.op);
+    if (op == prim::prim_op::safepoint_poll) { return PyErr_CheckSignals() == 0 ? 0 : -1; }
+    auto rep_of = [&](uint32_t id, uint8_t flag) {
         return (node.policy & flag) != 0u ? prim::val_rep::obj_ref :
                                             invocation->ctx->frozen_resume_g->nodes[id].rep;
     };
@@ -335,7 +384,7 @@ int py_on_host_prim(
             return -1;
         }
         values[node_id].obj_ref = reinterpret_cast<uint64_t>(result);
-        return state->keep(result) ? 0 : -1;
+        return state->keep(result, values, invocation->ctx->frozen_resume_g->nodes.size()) ? 0 : -1;
     }
     if (op == prim::prim_op::unbox) {
         PyObject* obj
@@ -385,7 +434,17 @@ int py_on_host_prim(
             if (rhs) result = PyNumber_Remainder(lhs, rhs);
             break;
         }
-        return result && assign_host_result(values[node_id], node.rep, result, *state) ? 0 : -1;
+        return result
+                       && assign_host_result(
+                           values[node_id],
+                           node.rep,
+                           result,
+                           *state,
+                           values,
+                           invocation->ctx->frozen_resume_g->nodes.size()
+                       ) ?
+                   0 :
+                   -1;
     }
     const bool single_arg = op == prim::prim_op::unary || op == prim::prim_op::cast;
     if ((op != prim::prim_op::unary && op != prim::prim_op::cast && op != prim::prim_op::binary
@@ -474,12 +533,22 @@ int py_on_host_prim(
         int overflow = 0;
         (void)PyLong_AsLongLongAndOverflow(result, &overflow);
         if (overflow != 0) {
-            if (!state->keep(result)) return -1;
+            if (!state->keep(result, values, invocation->ctx->frozen_resume_g->nodes.size()))
+                return -1;
             values[node_id].obj_ref = reinterpret_cast<uint64_t>(result);
             return 1;
         }
     }
-    return assign_host_result(values[node_id], node.rep, result, *state) ? 0 : -1;
+    return assign_host_result(
+               values[node_id],
+               node.rep,
+               result,
+               *state,
+               values,
+               invocation->ctx->frozen_resume_g->nodes.size()
+           ) ?
+               0 :
+               -1;
 }
 
 int py_on_return(

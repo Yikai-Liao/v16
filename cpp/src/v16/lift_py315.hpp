@@ -29,6 +29,7 @@ enum class LiftStatus : uint8_t {
 /// Output bundle from lift_py315_to_prim holding arena-allocated opt_g and frozen resume graph.
 struct LiftOutput {
     LiftStatus              status{LiftStatus::Ok};
+    bool                    watched_builtins{false};
     uint8_t                 offending_opcode{0};
     uint32_t                offending_bc_offset{0};
     prim::prim_graph*       opt_g{nullptr};

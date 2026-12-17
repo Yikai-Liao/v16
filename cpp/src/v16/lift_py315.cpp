@@ -7,7 +7,7 @@
 #include <queue>
 #include <vector>
 
-#include "cpython_core_island.hpp"
+#include "runtime/island.hpp"
 #include <opcode_ids.h>
 
 namespace v16::py {
@@ -25,6 +25,11 @@ struct decoded {
     uint8_t  raw  = 0;
     uint8_t  op   = 0;
 };
+
+constexpr uint8_t LIFT_RANGE_CALL       = 240;
+constexpr uint8_t LIFT_RANGE_FOR_ITER   = 241;
+constexpr uint8_t LIFT_RANGE_STORE_LOAD = 242;
+constexpr uint8_t LIFT_RANGE_STORE      = 243;
 
 struct block_state {
     bool                       reachable = false;
@@ -196,6 +201,42 @@ bool transfer_one(
     case JUMP_FORWARD:
     case JUMP_BACKWARD:
     case JUMP_BACKWARD_NO_INTERRUPT: return true;
+    case LIFT_RANGE_CALL: {
+        if ((a != 1 && a != 2) || stack.size() < a) return false;
+        for (uint32_t i = 0; i < a; ++i)
+            if (pop() != prim::val_rep::i64) return false;
+        push(prim::val_rep::i64);
+        push(prim::val_rep::i64);
+        return true;
+    }
+    case LIFT_RANGE_FOR_ITER:
+        return stack.size() >= 2 && stack[stack.size() - 1] == prim::val_rep::i64
+               && stack[stack.size() - 2] == prim::val_rep::i64;
+    case LIFT_RANGE_STORE: {
+        if (a >= locals.size() || stack.size() < 2 || stack.back() != prim::val_rep::i64
+            || stack[stack.size() - 2] != prim::val_rep::i64)
+            return false;
+        locals[a] = prim::val_rep::i64;
+        bound[a]  = 1;
+        return true;
+    }
+    case LIFT_RANGE_STORE_LOAD: {
+        const uint32_t store_slot = (a >> 4) & 15, load_slot = a & 15;
+        if (store_slot >= locals.size() || load_slot >= locals.size() || stack.size() < 2
+            || !bound[load_slot] || stack.back() != prim::val_rep::i64
+            || stack[stack.size() - 2] != prim::val_rep::i64)
+            return false;
+        locals[store_slot] = prim::val_rep::i64;
+        bound[store_slot]  = 1;
+        push(locals[load_slot]);
+        return true;
+    }
+    case END_FOR: return true;
+    case POP_ITER:
+        if (stack.size() < 2) return false;
+        pop();
+        pop();
+        return true;
     case RETURN_VALUE: return stack.size() == 1;
 #ifdef RETURN_CONST
     case RETURN_CONST: return stack.empty();
@@ -231,12 +272,17 @@ LiftOutput lift_py315_to_prim(
         out.status = LiftStatus::UnsupportedCodeFlags;
         return out;
     }
+    for (const auto rep : param_reps) {
+        if (rep != prim::val_rep::i64 && rep != prim::val_rep::f64 && rep != prim::val_rep::bool_
+            && rep != prim::val_rep::obj_ref) {
+            out.status = LiftStatus::UnsupportedCodeFlags;
+            return out;
+        }
+    }
 
     Py_ssize_t  code_len = 0;
-    const auto* units    = core::code_units(co, code_len);
-    const auto* deopt    = core::opcode_deopt_table();
-    const auto* caches   = core::opcode_caches_table();
-    if (!units || !deopt || !caches || code_len <= 0) {
+    const auto* units    = island::direct_code_units(co, code_len);
+    if (!units || code_len <= 0) {
         out.status = LiftStatus::UnsupportedCodeFlags;
         return out;
     }
@@ -247,26 +293,26 @@ LiftOutput lift_py315_to_prim(
     for (Py_ssize_t pc = 0; pc < code_len;) {
         const uint32_t cur = static_cast<uint32_t>(pc);
         uint32_t       ext = 0;
-        while (pc < code_len && deopt[units[pc].code] == EXTENDED_ARG) {
-            ext = (ext << 8) | units[pc].arg;
+        while (pc < code_len
+               && island::base_opcode(static_cast<uint8_t>(units[pc] & 0xffu)) == EXTENDED_ARG) {
+            ext = (ext << 8) | static_cast<uint8_t>(units[pc] >> 8);
             ++pc;
         }
         if (pc >= code_len) {
             out.status = LiftStatus::UnsupportedOpcode;
             return out;
         }
-        const uint8_t  real_raw = units[pc].code;
-        const uint8_t  real_op  = deopt[real_raw];
-        const uint32_t arg      = (ext << 8) | units[pc].arg;
-        const uint32_t next
-            = static_cast<uint32_t>(pc + 1 + std::max(caches[real_raw], caches[real_op]));
+        const uint8_t  real_raw = static_cast<uint8_t>(units[pc] & 0xffu);
+        const uint8_t  real_op  = island::base_opcode(real_raw);
+        const uint32_t arg      = (ext << 8) | static_cast<uint8_t>(units[pc] >> 8);
+        const uint32_t next = static_cast<uint32_t>(pc + 1 + island::inline_cache_units(real_raw));
         starts[static_cast<size_t>(cur)] = 1;
         starts[static_cast<size_t>(pc)]  = 1;
         code.push_back({cur, next, arg, real_raw, real_op});
         uint32_t target     = 0;
         bool     has_target = false;
-        if (real_op == JUMP_FORWARD || real_op == POP_JUMP_IF_FALSE
-            || real_op == POP_JUMP_IF_TRUE) {
+        if (real_op == JUMP_FORWARD || real_op == POP_JUMP_IF_FALSE || real_op == POP_JUMP_IF_TRUE
+            || real_op == FOR_ITER) {
             target     = next + arg;
             has_target = true;
         } else if (real_op == JUMP_BACKWARD || real_op == JUMP_BACKWARD_NO_INTERRUPT) {
@@ -297,6 +343,81 @@ LiftOutput lift_py315_to_prim(
         }
         pc = next;
     }
+    // Recognize canonical range loops before CFG construction. The builtin identity is
+    // guarded by the caller's watched-builtins dependency; the loop itself stays unboxed.
+    struct range_loop_info {
+        uint32_t back_pc;
+    };
+    std::vector<range_loop_info> range_loops;
+    auto                         is_int_input = [](const decoded& ins) {
+        return ins.op == LOAD_SMALL_INT || ins.op == LOAD_FAST || ins.op == LOAD_FAST_CHECK
+#ifdef LOAD_FAST_BORROW
+               || ins.op == LOAD_FAST_BORROW
+#endif
+            ;
+    };
+    PyObject* range_name = PyUnicode_InternFromString("range");
+    if (range_name == nullptr) { PyErr_Clear(); }
+    for (size_t i = 0; range_name != nullptr && i < code.size(); ++i) {
+        if (code[i].op != FOR_ITER || i < 3 || code[i - 1].op != GET_ITER || code[i - 2].op != CALL
+            || (code[i - 2].arg != 1 && code[i - 2].arg != 2))
+            continue;
+        const uint32_t nargs             = code[i - 2].arg;
+        const bool     packed_range_args = nargs == 2
+#ifdef LOAD_FAST_BORROW_LOAD_FAST_BORROW
+                                       && code[i - 3].op == LOAD_FAST_BORROW_LOAD_FAST_BORROW
+#else
+                                       && code[i - 3].op == LOAD_FAST_LOAD_FAST
+#endif
+            ;
+        const size_t prefix = packed_range_args ? 4 : static_cast<size_t>(nargs + 3);
+        if (i < prefix) continue;
+        const size_t global_index = i - prefix;
+        if (global_index >= code.size() || code[global_index].op != LOAD_GLOBAL
+            || (code[global_index].arg >> 1)
+                   >= static_cast<uint32_t>(PyTuple_GET_SIZE(co->co_names)))
+            continue;
+        PyObject* name = PyTuple_GET_ITEM(co->co_names, code[global_index].arg >> 1);
+        if (PyUnicode_Compare(name, range_name) != 0) continue;
+        bool valid_args = packed_range_args;
+        if (!packed_range_args) {
+            valid_args = true;
+            for (uint32_t j = 0; j < nargs; ++j)
+                valid_args = valid_args && is_int_input(code[global_index + 1 + j]);
+        }
+        if (!valid_args || fn->func_globals == nullptr || !PyDict_CheckExact(fn->func_globals)
+            || fn->func_builtins == nullptr || !PyDict_CheckExact(fn->func_builtins))
+            continue;
+        PyObject* global_value = PyDict_GetItemWithError(fn->func_globals, range_name);
+        if (global_value != nullptr || PyErr_Occurred()) {
+            PyErr_Clear();
+            continue;
+        }
+        PyObject* builtin_value = PyDict_GetItemWithError(fn->func_builtins, range_name);
+        if (builtin_value != reinterpret_cast<PyObject*>(&PyRange_Type)) continue;
+        if (i + 1 >= code.size()
+            || (code[i + 1].op != STORE_FAST_LOAD_FAST && code[i + 1].op != STORE_FAST))
+            continue;
+        const bool     combined_store_load = code[i + 1].op == STORE_FAST_LOAD_FAST;
+        const uint32_t target_pc           = code[i].next + code[i].arg;
+        uint32_t       back_pc             = 0;
+        for (size_t j = i + 1; j < code.size(); ++j) {
+            if ((code[j].op == JUMP_BACKWARD || code[j].op == JUMP_BACKWARD_NO_INTERRUPT)
+                && code[j].next >= code[j].arg && code[j].next - code[j].arg == code[i].pc) {
+                back_pc = code[j].pc;
+                break;
+            }
+        }
+        if (back_pc == 0 || target_pc >= static_cast<uint32_t>(code_len)) continue;
+        range_loops.push_back({back_pc});
+        code[global_index].op = NOP;
+        code[i - 2].op        = LIFT_RANGE_CALL;
+        code[i - 1].op        = NOP;
+        code[i].op            = LIFT_RANGE_FOR_ITER;
+        code[i + 1].op        = combined_store_load ? LIFT_RANGE_STORE_LOAD : LIFT_RANGE_STORE;
+        out.watched_builtins  = true;
+    }
+    Py_XDECREF(range_name);
     std::sort(leaders.begin(), leaders.end());
     leaders.erase(std::unique(leaders.begin(), leaders.end()), leaders.end());
     for (uint32_t p : leaders) {
@@ -378,6 +499,8 @@ LiftOutput lift_py315_to_prim(
                     cur.stack.push_back(prim::val_rep::i64);
                 else if (PyFloat_CheckExact(c))
                     cur.stack.push_back(prim::val_rep::f64);
+                else if (PyBool_Check(c))
+                    cur.stack.push_back(prim::val_rep::bool_);
                 else {
                     bad = true;
                     break;
@@ -390,7 +513,9 @@ LiftOutput lift_py315_to_prim(
             }
         }
         if (bad) {
-            out.status = LiftStatus::UnsupportedOpcode;
+            out.status              = LiftStatus::UnsupportedOpcode;
+            out.offending_opcode    = blocks[b].empty() ? 0 : blocks[b].back()->op;
+            out.offending_bc_offset = blocks[b].empty() ? 0 : blocks[b].back()->pc * 2;
             return out;
         }
         const decoded* last = blocks[b].empty() ? nullptr : blocks[b].back();
@@ -400,6 +525,10 @@ LiftOutput lift_py315_to_prim(
             const size_t taken = static_cast<size_t>(pc_to_bb[last->next + last->arg]);
             const size_t fall  = static_cast<size_t>(pc_to_bb[last->next]);
             succ               = {taken, fall};
+        } else if (last->op == LIFT_RANGE_FOR_ITER) {
+            succ
+                = {static_cast<size_t>(pc_to_bb[last->next]),
+                   static_cast<size_t>(pc_to_bb[last->next + last->arg])};
         } else if (last->op == JUMP_FORWARD) {
             succ = {static_cast<size_t>(pc_to_bb[last->next + last->arg])};
         } else if (last->op == JUMP_BACKWARD || last->op == JUMP_BACKWARD_NO_INTERRUPT) {
@@ -424,6 +553,9 @@ LiftOutput lift_py315_to_prim(
             reachable_blocks.push_back(old);
         }
     }
+    // Trapping scalar work in a recognized pure loop deopts to function entry, not a
+    // synthetic range iterator stack that CPython cannot resume.
+    uint16_t range_entry_cp = UINT16_MAX;
     for (size_t current = 0; current < reachable_blocks.size(); ++current) {
         const size_t b = reachable_blocks[current];
         ssa.set_entry_eval_depth(
@@ -496,6 +628,10 @@ LiftOutput lift_py315_to_prim(
                 (void)resume_g.cutpoints.push_back(cp);
                 return true;
             };
+            if (current == 0 && !range_loops.empty() && range_entry_cp == UINT16_MAX) {
+                range_entry_cp = static_cast<uint16_t>(resume_g.cutpoints.size());
+                if (!add_cutpoint(0, range_entry_cp, {})) break;
+            }
             const uint32_t a = ins->arg;
             if (ins->op == RESUME || ins->op == NOP || ins->op == NOT_TAKEN) continue;
             if (ins->op == LOAD_CONST) {
@@ -510,6 +646,9 @@ LiftOutput lift_py315_to_prim(
                 } else if (PyFloat_CheckExact(c)) {
                     auto v = ssa.emit().constant<double>(PyFloat_AS_DOUBLE(c));
                     push(v, prim::val_rep::f64);
+                } else if (PyBool_Check(c)) {
+                    auto v = ssa.emit().constant<bool>(c == Py_True);
+                    push(v, prim::val_rep::bool_);
                 } else {
                     out.status = LiftStatus::UnsupportedOpcode;
                     break;
@@ -517,6 +656,82 @@ LiftOutput lift_py315_to_prim(
             } else if (ins->op == LOAD_SMALL_INT) {
                 auto v = ssa.emit().constant<int64_t>(static_cast<int64_t>(a));
                 push(v, prim::val_rep::i64);
+            } else if (ins->op == LIFT_RANGE_CALL) {
+                if ((a != 1 && a != 2) || reps.size() < a) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                StackVal start{};
+                StackVal stop{};
+                if (a == 1) {
+                    stop  = pop();
+                    start = {ssa.emit().constant<int64_t>(0), prim::val_rep::i64};
+                } else {
+                    stop  = pop();
+                    start = pop();
+                }
+                if (start.rep != prim::val_rep::i64 || stop.rep != prim::val_rep::i64) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                push(start.v, prim::val_rep::i64);
+                push(stop.v, prim::val_rep::i64);
+            } else if (ins->op == LIFT_RANGE_FOR_ITER) {
+                if (reps.size() < 2 || reps.back() != prim::val_rep::i64
+                    || reps[reps.size() - 2] != prim::val_rep::i64) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                auto stop    = pop();
+                auto current = pop();
+                auto condition
+                    = ssa.emit().compare<int64_t>(prim::cmp_pred::lt, {current.v.id}, {stop.v.id});
+                push(current.v, prim::val_rep::i64);
+                push(stop.v, prim::val_rep::i64);
+                const auto fall = static_cast<uint32_t>(pc_to_bb[ins->next]);
+                const auto exit = static_cast<uint32_t>(pc_to_bb[ins->next + a]);
+                ssa.emit_branch(
+                    {condition.id},
+                    static_cast<uint32_t>(dense_bb[fall]),
+                    static_cast<uint32_t>(dense_bb[exit])
+                );
+                terminated = true;
+                break;
+            } else if (ins->op == LIFT_RANGE_STORE) {
+                const uint32_t store_slot = a;
+                if (reps.size() < 2 || store_slot >= nlocals) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                auto stop      = pop();
+                auto induction = pop();
+                push(induction.v, prim::val_rep::i64);
+                push(stop.v, prim::val_rep::i64);
+                states[b].locals[store_slot] = prim::val_rep::i64;
+                states[b].bound[store_slot]  = 1;
+                ssa.write_local(
+                    static_cast<uint32_t>(current), static_cast<uint16_t>(store_slot), induction.v
+                );
+            } else if (ins->op == LIFT_RANGE_STORE_LOAD) {
+                const uint32_t store_slot = (a >> 4) & 15u, load_slot = a & 15u;
+                if (reps.size() < 2 || store_slot >= nlocals || load_slot >= nlocals) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                auto stop      = pop();
+                auto induction = pop();
+                push(induction.v, prim::val_rep::i64);
+                push(stop.v, prim::val_rep::i64);
+                states[b].locals[store_slot] = prim::val_rep::i64;
+                states[b].bound[store_slot]  = 1;
+                ssa.write_local(
+                    static_cast<uint32_t>(current), static_cast<uint16_t>(store_slot), induction.v
+                );
+                if (!states[b].bound[load_slot]) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                push(read_local(load_slot), states[b].locals[load_slot]);
             } else if (
                 ins->op == LOAD_FAST || ins->op == LOAD_FAST_CHECK
 #ifdef LOAD_FAST_BORROW
@@ -578,6 +793,15 @@ LiftOutput lift_py315_to_prim(
                     break;
                 }
                 push(read_local(load_slot), states[b].locals[load_slot]);
+            } else if (ins->op == END_FOR) {
+                continue;
+            } else if (ins->op == POP_ITER) {
+                if (reps.size() < 2) {
+                    out.status = LiftStatus::UnsupportedOpcode;
+                    break;
+                }
+                (void)pop();
+                (void)pop();
             } else if (ins->op == POP_TOP) {
                 if (reps.empty()) {
                     out.status = LiftStatus::UnsupportedOpcode;
@@ -610,8 +834,11 @@ LiftOutput lift_py315_to_prim(
                 prim::val<prim::any_rep> v{};
                 if (ins->op == UNARY_NEGATIVE) {
                     if (r == prim::val_rep::i64) {
-                        const auto cp = static_cast<uint16_t>(resume_g.cutpoints.size());
-                        add_cutpoint(off, cp, {});
+                        const auto cp = !range_loops.empty() ?
+                                            range_entry_cp :
+                                            static_cast<uint16_t>(resume_g.cutpoints.size());
+                        if (range_loops.empty())
+                            add_cutpoint(off, cp, std::span<const StackVal>(&x, 1));
                         v = ssa.emit().unary<int64_t>(
                             prim::unary_kind::neg, {x.v.id}, prim::ovf_policy::deopt_on_ovf, cp
                         );
@@ -706,14 +933,19 @@ LiftOutput lift_py315_to_prim(
                     out.status = LiftStatus::UnsupportedOpcode;
                     break;
                 }
-                const auto               cp = static_cast<uint16_t>(resume_g.cutpoints.size());
+                const bool range_deopt = !range_loops.empty();
+                const auto cp = range_deopt ? range_entry_cp :
+                                              static_cast<uint16_t>(resume_g.cutpoints.size());
                 prim::val<prim::any_rep> v{};
                 const bool               nontrapping = k == prim::binary_kind::bit_and
                                                        || k == prim::binary_kind::bit_or
                                                        || k == prim::binary_kind::bit_xor;
-                if (divmod || (lr == prim::val_rep::f64 && k == prim::binary_kind::div_ieee)
-                    || (lr == prim::val_rep::i64 && !nontrapping))
-                    add_cutpoint(off, cp, {});
+                if (!range_deopt
+                    && (divmod || (lr == prim::val_rep::f64 && k == prim::binary_kind::div_ieee)
+                        || (lr == prim::val_rep::i64 && !nontrapping))) {
+                    const StackVal ops[2] = {lhs, rhs};
+                    add_cutpoint(off, cp, ops);
+                }
                 if (divmod)
                     v = ssa.emit().divmod_floor<int64_t>(
                         (a == 2 || a == 15) ? prim::divmod_kind::floor_div :
@@ -764,6 +996,8 @@ LiftOutput lift_py315_to_prim(
                     value = ssa.emit().constant<int64_t>(static_cast<int64_t>(integer));
                 } else if (PyFloat_CheckExact(c)) {
                     value = ssa.emit().constant<double>(PyFloat_AS_DOUBLE(c));
+                } else if (PyBool_Check(c)) {
+                    value = ssa.emit().constant<bool>(c == Py_True);
                 } else {
                     out.status = LiftStatus::UnsupportedOpcode;
                     break;
@@ -779,6 +1013,7 @@ LiftOutput lift_py315_to_prim(
                     break;
                 }
                 auto v = pop();
+                if (v.rep == prim::val_rep::obj_ref) v.v = ssa.emit().retain_ref({v.v.id});
                 ssa.emit_return(std::span<const prim::val<prim::any_rep>>(&v.v, 1));
                 terminated = true;
                 break;
@@ -789,7 +1024,26 @@ LiftOutput lift_py315_to_prim(
                 const auto target = static_cast<uint32_t>(
                     pc_to_bb[ins->op == JUMP_FORWARD ? ins->next + a : ins->next - a]
                 );
-                if (ins->op == JUMP_BACKWARD) {
+                const auto range_loop = std::find_if(
+                    range_loops.begin(), range_loops.end(), [&](const range_loop_info& loop) {
+                        return loop.back_pc == ins->pc;
+                    }
+                );
+                if (range_loop != range_loops.end()) {
+                    if (reps.size() < 2 || reps.back() != prim::val_rep::i64
+                        || reps[reps.size() - 2] != prim::val_rep::i64) {
+                        out.status = LiftStatus::UnsupportedOpcode;
+                        break;
+                    }
+                    auto stop      = pop();
+                    auto induction = pop();
+                    auto one       = ssa.emit().constant<int64_t>(1);
+                    auto next      = ssa.emit().binary<int64_t>(
+                        prim::binary_kind::add, {induction.v.id}, {one.id}
+                    );
+                    push(next, prim::val_rep::i64);
+                    push(stop.v, prim::val_rep::i64);
+                } else if (ins->op == JUMP_BACKWARD) {
                     const auto cp = static_cast<uint16_t>(resume_g.cutpoints.size());
                     add_cutpoint(off, cp, {});
                     ssa.emit().safepoint_poll(cp);

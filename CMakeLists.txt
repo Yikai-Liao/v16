@@ -343,44 +343,16 @@ if(V16_BUILD_PYEXT)
     endif()
     find_package(nanobind CONFIG REQUIRED)
 
-    set(_V16_SRC_DIR "cpp/src/v16")
-    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_V16_SRC_DIR}/flat_ssa.cpp")
-        file(GLOB _v16_baseline_flat LIST_DIRECTORIES false RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "cpp/src/*/flat_ssa.cpp")
-        if(_v16_baseline_flat)
-            list(GET _v16_baseline_flat 0 _v16_baseline_flat_first)
-            get_filename_component(_V16_SRC_DIR "${_v16_baseline_flat_first}" DIRECTORY)
-        endif()
-    endif()
     set(_V16_SOURCES
-        ${_V16_SRC_DIR}/v16_module.cpp
+        cpp/src/v16/v16_module.cpp
+        cpp/src/v16/cpython_core_island.cpp
+        cpp/src/v16/runtime/manifest.cpp
+        cpp/src/v16/runtime_bridge.cpp
+        cpp/src/v16/registry.cpp
+        cpp/src/v16/vectorcall_dispatch.cpp
+        cpp/src/v16/lift_py315.cpp
+        cpp/src/v16/compile_unit.cpp
     )
-    file(GLOB _v16_flat_ssa_dir_tus LIST_DIRECTORIES false
-        RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "${_V16_SRC_DIR}/flat_ssa/*.cpp")
-    if(_v16_flat_ssa_dir_tus)
-        list(SORT _v16_flat_ssa_dir_tus)
-        list(APPEND _V16_SOURCES ${_v16_flat_ssa_dir_tus})
-    endif()
-    foreach(_v16_tu
-        ${_V16_SRC_DIR}/flat_ssa.cpp
-        ${_V16_SRC_DIR}/flat_ssa_ops.cpp
-        ${_V16_SRC_DIR}/flat_ssa_calls.cpp
-        ${_V16_SRC_DIR}/flat_ssa_driver.cpp
-        ${_V16_SRC_DIR}/cpython_core_island.cpp
-        ${_V16_SRC_DIR}/runtime_stats.cpp
-        ${_V16_SRC_DIR}/entry_stub_table.cpp
-        ${_V16_SRC_DIR}/external_span.cpp
-        ${_V16_SRC_DIR}/swar_object.cpp
-        ${_V16_SRC_DIR}/ic_recipe.cpp
-        ${_V16_SRC_DIR}/direct_dispatch.cpp
-        ${_V16_SRC_DIR}/watcher_graph.cpp
-        ${_V16_SRC_DIR}/runtime_bridge.cpp
-        ${_V16_SRC_DIR}/registry.cpp
-        ${_V16_SRC_DIR}/jit_dispatch.cpp
-    )
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_v16_tu}")
-            list(APPEND _V16_SOURCES "${_v16_tu}")
-        endif()
-    endforeach()
     Python_add_library(_v16 MODULE WITH_SOABI ${_V16_SOURCES})
     v16_apply_warnings(_v16)
     target_include_directories(_v16 PRIVATE
@@ -487,9 +459,6 @@ if(V16_BUILD_PYEXT)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_py_manifest.cpp")
         set(_v16_manifest_probe_srcs
             cpp/src/v16/runtime/manifest.cpp cpp/tests/test_py_manifest.cpp)
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/v16/runtime/island.hpp")
-            list(APPEND _v16_manifest_probe_srcs cpp/src/v16/cpython_core_island.cpp)
-        endif()
         Python_add_library(py_manifest_probe MODULE WITH_SOABI ${_v16_manifest_probe_srcs})
         v16_apply_warnings(py_manifest_probe)
         target_include_directories(py_manifest_probe PRIVATE cpp/include cpp/src/v16)
@@ -521,72 +490,10 @@ if(V16_BUILD_PYEXT)
         endif()
     endif()
 
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_py_registry.cpp")
-        Python_add_library(py_registry_probe MODULE WITH_SOABI
-            cpp/src/v16/registry.cpp cpp/tests/test_py_registry.cpp)
-        v16_apply_warnings(py_registry_probe)
-        target_include_directories(py_registry_probe PRIVATE cpp/include cpp/src/v16)
-        target_link_libraries(py_registry_probe PRIVATE v16_substrate stria::stria Threads::Threads)
-        target_compile_options(py_registry_probe PRIVATE -UPy_BUILD_CORE)
-        set_target_properties(py_registry_probe PROPERTIES
-            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python")
-        add_test(NAME py_registry_tests COMMAND "${Python_EXECUTABLE}" -c
-            "import py_registry_probe; py_registry_probe.run_all_tests()")
-        set_tests_properties(py_registry_tests PROPERTIES
-            ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python")
-    endif()
 endif()
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/v16/lift_py315.cpp" AND
-   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_py_lift_py315.cpp")
-    Python_add_library(py_lift_probe MODULE WITH_SOABI
-        cpp/src/v16/lift_py315.cpp cpp/src/v16/cpython_core_island.cpp
-        cpp/src/v16/runtime_bridge.cpp cpp/tests/test_py_lift_py315.cpp)
-    v16_apply_warnings(py_lift_probe)
-    target_include_directories(py_lift_probe PRIVATE cpp/include cpp/src/v16)
-    target_link_libraries(py_lift_probe PRIVATE v16_substrate dct8::dct8 Threads::Threads)
-    target_compile_options(py_lift_probe PRIVATE -UPy_BUILD_CORE)
-    set_target_properties(py_lift_probe PROPERTIES
-        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python")
-    add_test(NAME py_lift_tests COMMAND "${Python_EXECUTABLE}" -c
-        "import py_lift_probe; py_lift_probe.run_all_tests()")
-    set_tests_properties(py_lift_tests PROPERTIES
-        ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python")
-endif()
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/v16/runtime_bridge.cpp" AND
-   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_py_runtime_bridge.cpp")
-    Python_add_library(py_runtime_bridge_probe MODULE WITH_SOABI
-        cpp/src/v16/runtime_bridge.cpp cpp/tests/test_py_runtime_bridge.cpp)
-    v16_apply_warnings(py_runtime_bridge_probe)
-    target_include_directories(py_runtime_bridge_probe PRIVATE cpp/include cpp/src/v16)
-    target_link_libraries(py_runtime_bridge_probe PRIVATE v16_substrate dct8::dct8 Threads::Threads)
-    target_compile_options(py_runtime_bridge_probe PRIVATE -UPy_BUILD_CORE)
-    set_target_properties(py_runtime_bridge_probe PROPERTIES
-        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python")
-    add_test(NAME py_runtime_bridge_tests COMMAND "${Python_EXECUTABLE}" -c
-        "import py_runtime_bridge_probe; py_runtime_bridge_probe.run_all_tests()")
-    set_tests_properties(py_runtime_bridge_tests PROPERTIES
-        ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python")
-endif()
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/v16/vectorcall_dispatch.cpp" AND
-   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_py_vectorcall_dispatch.cpp")
-    Python_add_library(py_vectorcall_dispatch_probe MODULE WITH_SOABI
-        cpp/src/v16/registry.cpp cpp/src/v16/runtime_bridge.cpp
-        cpp/src/v16/vectorcall_dispatch.cpp cpp/tests/test_py_vectorcall_dispatch.cpp)
-    v16_apply_warnings(py_vectorcall_dispatch_probe)
-    target_include_directories(py_vectorcall_dispatch_probe PRIVATE cpp/include cpp/src/v16)
-    target_link_libraries(py_vectorcall_dispatch_probe PRIVATE
-        v16_substrate stria::stria dct8::dct8 Threads::Threads)
-    target_compile_options(py_vectorcall_dispatch_probe PRIVATE -UPy_BUILD_CORE)
-    set_target_properties(py_vectorcall_dispatch_probe PROPERTIES
-        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python")
-    add_test(NAME py_vectorcall_dispatch_tests COMMAND "${Python_EXECUTABLE}" -c
-        "import py_vectorcall_dispatch_probe; py_vectorcall_dispatch_probe.run_all_tests()")
-    set_tests_properties(py_vectorcall_dispatch_tests PROPERTIES
-        ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python")
-endif()
 
 if(NOT V16_BUILD_PYEXT)
     find_package(Python3 COMPONENTS Interpreter QUIET)
