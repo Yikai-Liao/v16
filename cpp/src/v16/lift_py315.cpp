@@ -416,8 +416,6 @@ LiftOutput lift_py315_to_prim(
     prim::slot_ssa_builder ssa(resume_g, nlocals, static_cast<uint16_t>(co->co_stacksize + 16));
     for (Py_ssize_t i = 0; i < co->co_argcount; ++i)
         (void)ssa.bind_entry_param(static_cast<uint16_t>(i), param_reps[static_cast<size_t>(i)]);
-    core::CoreLineCursor line_cursor{};
-    core::line_cursor_init(co, line_cursor);
     std::vector<int32_t> dense_bb(bcount, -1);
     std::vector<size_t>  reachable_blocks;
     for (size_t old = 0; old < bcount; ++old) {
@@ -436,9 +434,7 @@ LiftOutput lift_py315_to_prim(
         bool                       terminated = false;
         for (const decoded* ins : blocks[b]) {
             const uint32_t off  = ins->pc * 2;
-            const int32_t  line = static_cast<int32_t>(core::line_cursor_advance(
-                line_cursor, static_cast<int32_t>(off), co->co_firstlineno
-            ));
+            const int32_t  line = PyCode_Addr2Line(co, static_cast<int>(off));
             ssa.set_loc(off, line);
             ssa.emit().set_loc(off, line);
             auto push = [&](prim::val<prim::any_rep> v, prim::val_rep r) {
