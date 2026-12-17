@@ -113,6 +113,13 @@ class arena_vec {
 
 public:
     arena_vec() noexcept = default;
+    [[nodiscard]] static arena_vec from_frozen_span(T* ptr, size_t count) noexcept {
+        arena_vec out;
+        out.data_ = ptr;
+        out.size_ = count;
+        out.cap_  = count;
+        return out;
+    }
     explicit arena_vec(compile_arena& arena) noexcept : arena_(&arena) {}
 
     arena_vec(const arena_vec&) = delete;

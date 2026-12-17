@@ -2,11 +2,115 @@
 #include "substrate/prim/stepper.hpp"
 
 #include <cstring>
+#include <new>
+#include <limits>
 
 #include "substrate/prim/edge_ownership.hpp"
 #include "substrate/prim/scalar_eval.hpp"
 
 namespace v16::prim {
+namespace {
+struct slab_layout {
+    size_t offset = sizeof(prim_graph);
+    bool   add(size_t count, size_t elem, size_t alignment = 8u) noexcept {
+        const size_t mask = alignment - 1u;
+        if (offset > SIZE_MAX - mask) return false;
+        offset = (offset + mask) & ~mask;
+        if (count > (SIZE_MAX - offset) / elem) return false;
+        offset += count * elem;
+        return true;
+    }
+    template<class T>
+    T* take(void*& base, size_t count) noexcept {
+        constexpr uintptr_t mask = alignof(T) - 1u;
+        uintptr_t           p    = (reinterpret_cast<uintptr_t>(base) + mask) & ~mask;
+        T*                  out  = reinterpret_cast<T*>(p);
+        base                     = reinterpret_cast<void*>(p + count * sizeof(T));
+        return out;
+    }
+};
+template<class T>
+bool account(slab_layout& l, const substrate::arena_vec<T>& v) noexcept {
+    return l.add(v.size(), sizeof(T), alignof(T));
+}
+}   // namespace
+
+const prim_graph* freeze_prim_graph(const prim_graph& src) noexcept {
+    slab_layout l;
+    if (!account(l, src.nodes) || !account(l, src.locs) || !account(l, src.consts)
+        || !account(l, src.const_reps) || !account(l, src.blocks) || !account(l, src.arg_pool)
+        || !account(l, src.rep_pairs) || !account(l, src.local_events) || !account(l, src.cutpoints)
+        || !account(l, src.slot_map_bytes) || !account(l, src.exc_ranges)
+        || !account(l, src.opt_to_resume_pc))
+        return nullptr;
+    for (const auto& b : src.blocks)
+        if (!l.add(b.params.size, sizeof(uint32_t)) || !l.add(b.insts.size, sizeof(uint32_t))
+            || !l.add(b.in_edges.size, sizeof(cfg_edge))
+            || !l.add(b.edge_args[0].size, sizeof(uint32_t))
+            || !l.add(b.edge_args[1].size, sizeof(uint32_t)))
+            return nullptr;
+    for (const auto& cp : src.cutpoints)
+        if (cp.virt_obj_count && !l.add(cp.virt_obj_count, sizeof(v16_virt_obj_plan)))
+            return nullptr;
+    void* mem = ::operator new(l.offset, std::align_val_t{64}, std::nothrow);
+    if (!mem) return nullptr;
+    auto* dst = new (mem) prim_graph();
+    void* cur = static_cast<char*>(mem) + sizeof(prim_graph);
+#define FREEZE_VEC(name, type)                                                                \
+    do {                                                                                      \
+        auto* p = l.take<type>(cur, src.name.size());                                         \
+        if (src.name.size()) std::memcpy(p, src.name.data(), src.name.size() * sizeof(type)); \
+        dst->name = substrate::arena_vec<type>::from_frozen_span(p, src.name.size());         \
+    } while (false)
+    FREEZE_VEC(nodes, prim_node);
+    FREEZE_VEC(locs, prim_loc);
+    FREEZE_VEC(consts, val_slot);
+    FREEZE_VEC(const_reps, val_rep);
+    FREEZE_VEC(blocks, prim_block);
+    FREEZE_VEC(arg_pool, uint32_t);
+    FREEZE_VEC(rep_pairs, rep_pair);
+    FREEZE_VEC(local_events, local_event);
+    FREEZE_VEC(cutpoints, cutpoint_desc);
+    FREEZE_VEC(slot_map_bytes, uint8_t);
+    FREEZE_VEC(exc_ranges, exc_range);
+    FREEZE_VEC(opt_to_resume_pc, uint32_t);
+#undef FREEZE_VEC
+    for (size_t i = 0; i < src.blocks.size(); ++i) {
+        const auto& a = src.blocks[i];
+        auto&       b = dst->blocks[i];
+#define COPY_LIST(field, type)                                                       \
+    do {                                                                             \
+        auto* p = l.take<type>(cur, a.field.size);                                   \
+        if (a.field.size) std::memcpy(p, a.field.data, a.field.size * sizeof(type)); \
+        b.field = {p, a.field.size, a.field.size};                                   \
+    } while (false)
+        COPY_LIST(params, uint32_t);
+        COPY_LIST(insts, uint32_t);
+        COPY_LIST(in_edges, cfg_edge);
+        COPY_LIST(edge_args[0], uint32_t);
+        COPY_LIST(edge_args[1], uint32_t);
+#undef COPY_LIST
+    }
+    for (size_t i = 0; i < src.cutpoints.size(); ++i)
+        if (src.cutpoints[i].virt_obj_count && src.cutpoints[i].virt_plans) {
+            auto* p = l.take<v16_virt_obj_plan>(cur, src.cutpoints[i].virt_obj_count);
+            std::memcpy(
+                p, src.cutpoints[i].virt_plans, src.cutpoints[i].virt_obj_count * sizeof(*p)
+            );
+            dst->cutpoints[i].virt_plans = p;
+        }
+    dst->arena       = nullptr;
+    dst->is_frozen   = true;
+    dst->local_count = src.local_count;
+    dst->virt_count  = src.virt_count;
+    return dst;
+}
+void free_frozen_prim_graph(void* ctx) noexcept {
+    if (ctx) {
+        static_cast<prim_graph*>(ctx)->~prim_graph();
+        ::operator delete(ctx, std::align_val_t{64});
+    }
+}
 namespace {
 
 struct span_guard {
@@ -160,7 +264,7 @@ struct cs_guard {
         ? g.locs[bb.insts.data[0]].bc_offset : fallback;
 }
 
-} // namespace
+}   // namespace
 
 resume_result resume_boxed(const prim_graph& resume_g, step_cursor& cursor,
                            const cutpoint_desc& entry_cp, const resume_host& host,

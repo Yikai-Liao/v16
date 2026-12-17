@@ -147,6 +147,11 @@ struct resume_host {
     int (*on_unhandled_exc)(void* ctx, uint32_t bc_offset) = nullptr;
 };
 
+// Freeze a resume graph into one aligned allocation independent of its compile arena.
+[[nodiscard]] const prim_graph* freeze_prim_graph(const prim_graph& src) noexcept;
+// Release a graph returned by freeze_prim_graph.
+void free_frozen_prim_graph(void* frozen_graph_ctx) noexcept;
+
 [[nodiscard]] resume_result resume_boxed(const prim_graph& resume_g,
                                          step_cursor& cursor,
                                          const cutpoint_desc& entry_cp,

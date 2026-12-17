@@ -15,6 +15,76 @@ namespace {
 using namespace v16::prim;
 using v16::substrate::compile_arena;
 
+void test_freeze_prim_graph_single_slab_zero_copy() {
+    struct HostState {
+        uint32_t materialized = 0;
+    } state;
+    static_assert(std::is_same_v<
+                  decltype(freeze_prim_graph(std::declval<const prim_graph&>())),
+                  const prim_graph*>);
+    const prim_graph* frozen = nullptr;
+    {
+        dct8::lexical_scope scope;
+        compile_arena       arena(scope);
+        prim_graph          graph(arena, 3u);
+        graph_builder       builder(graph);
+        builder.set_block(0u);
+        const auto         answer = builder.constant<int64_t>(42);
+        const val<any_rep> ret[1] = {answer};
+        builder.emit_return(ret);
+        assert(graph.ensure_block(1u));
+        prim_node param{};
+        param.op                = static_cast<uint8_t>(prim_op::constant);
+        param.rep               = val_rep::i64;
+        param.subop             = static_cast<uint8_t>(const_kind::block_param);
+        const uint32_t param_id = graph.add_node(param, {});
+        assert(param_id != UINT32_MAX);
+        assert(graph.blocks[1u].params.push(arena, param_id));
+        assert(graph.rep_pairs.push_back(rep_pair{param_id, answer.id}));
+        assert(graph.local_events.push_back(
+            local_event{UINT32_MAX, param_id, 0u, 0, 0u, local_op::load, 0u}
+        ));
+        assert(graph.slot_map_bytes.push_back(0u));
+        const virt_obj_plan plan{7u, 0u, 0u, 0u};
+        cutpoint_desc       cp{};
+        cp.resume_prim_pc = 0u;
+        cp.virt_obj_count = 1u;
+        cp.virt_plans     = &plan;
+        assert(graph.cutpoints.push_back(cp));
+        assert(graph.exc_ranges.push_back(exc_range{0u, 1u, 1u, 0u, 0u, 0u}));
+        frozen = freeze_prim_graph(graph);
+        assert(frozen != nullptr);
+    }
+    assert(reinterpret_cast<uintptr_t>(frozen) % 64u == 0u);
+    assert(frozen->is_frozen && !frozen->oom());
+    assert(frozen->blocks[1u].params.size == 1u);
+    assert(frozen->cutpoints[0].virt_plans[0].virt_obj_id == 7u);
+    assert(frozen->nodes.size() > 0u);
+
+    step_cursor cursor{};
+    resume_host host{};
+    host.ctx = &state;
+    host.on_materialize_virt
+        = [](void* ctx, const virt_obj_plan& plan, const val_slot*, uint64_t* out) noexcept -> int {
+        assert(plan.virt_obj_id == 7u);
+        ++static_cast<HostState*>(ctx)->materialized;
+        *out = 700u;
+        return 0;
+    };
+    host.on_return
+        = [](void*, std::span<const val_slot> values, std::span<const val_rep>, uint64_t* out
+          ) noexcept -> int {
+        assert(values.size() == 1u);
+        *out = static_cast<uint64_t>(values[0].i64);
+        return 0;
+    };
+    const resume_result result = resume_boxed(*frozen, cursor, frozen->cutpoints[0], host);
+    assert(result.status == resume_status::returned);
+    assert(result.obj_ref == 42u);
+    assert(state.materialized == 1u);
+    free_frozen_prim_graph(const_cast<prim_graph*>(frozen));
+}
+
 void test_layouts_and_op_table() {
     static_assert(sizeof(v16_val_slot) == 8);
     static_assert(sizeof(prim_node) == 16);
@@ -4048,6 +4118,7 @@ void test_pr90_4status_direct_calls_spans_and_mem_barriers() {
 } // namespace
 
 int main() {
+    test_freeze_prim_graph_single_slab_zero_copy();
     test_layouts_and_op_table();
     test_all_32_primitives_and_ieee_const_dedup();
     test_diamond_join_and_trivial_pruning();
