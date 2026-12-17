@@ -41,6 +41,7 @@ struct alignas(64) FnMeta {
     std::atomic<bool>     compiling{false};
     std::atomic<bool>     demoted{false};
     std::atomic<bool>     destroyed{false};
+    FnMeta*               next_retired{nullptr};
     SigSlot               sig_table[4]{};
 };
 static_assert(alignof(FnMeta) == 64);

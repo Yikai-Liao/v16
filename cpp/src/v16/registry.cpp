@@ -12,6 +12,7 @@ namespace {
 struct alignas(64) Shard {
     PyMutex                                     mu{};
     stria::flat_map<PyFunctionObject*, FnMeta*> entries;
+    FnMeta*                                     retired_head{};
 };
 
 /// Intrusive subscription nodes are allocated before acquiring watch_mu.
@@ -149,17 +150,30 @@ int type_changed(PyTypeObject* tp) {
 
 /// Handles CPython function watcher events.
 int function_changed(PyFunction_WatchEvent event, PyFunctionObject* fn, PyObject*) {
-    auto* meta = lookup_fn_meta(fn);
-    if (!meta) return 0;
+    FnMeta* meta = nullptr;
     if (event == PyFunction_EVENT_DESTROY) {
-        meta->destroyed.store(true, std::memory_order_release);
+        auto& shard = shards[(reinterpret_cast<uintptr_t>(fn) >> 4) & 15];
+        PyMutex_Lock(&shard.mu);
+        auto it = shard.entries.find(fn);
+        if (it != shard.entries.end()) {
+            meta = it->second;
+            shard.entries.erase(it);
+            meta->destroyed.store(true, std::memory_order_release);
+            meta->fn           = nullptr;
+            meta->watched_code = nullptr;
+            meta->next_retired = shard.retired_head;
+            shard.retired_head = meta;
+        }
+        PyMutex_Unlock(&shard.mu);
+        if (!meta) return 0;
         scrub_subscriptions(meta);
         DeferredReleaseBatch batch;
         detach_meta_into_batch(meta, batch);
         drain_deferred_releases(batch);
     } else if (event == PyFunction_EVENT_MODIFY_CODE || event == PyFunction_EVENT_MODIFY_DEFAULTS
                || event == PyFunction_EVENT_MODIFY_KWDEFAULTS) {
-        invalidate_fn_meta(meta, false);
+        meta = lookup_fn_meta(fn);
+        if (meta) invalidate_fn_meta(meta, false);
     }
     return 0;
 }
@@ -201,6 +215,17 @@ void shutdown_registry_watchers() {
             PyMutex_Unlock(&shard.mu);
             drain_deferred_releases(batch);
         } while (more);
+    }
+    for (auto& shard : shards) {
+        PyMutex_Lock(&shard.mu);
+        auto* retired      = shard.retired_head;
+        shard.retired_head = nullptr;
+        PyMutex_Unlock(&shard.mu);
+        while (retired) {
+            auto* next = retired->next_retired;
+            delete retired;
+            retired = next;
+        }
     }
     if (dict_watcher >= 0) PyDict_ClearWatcher(dict_watcher);
     if (type_watcher >= 0) PyType_ClearWatcher(type_watcher);

@@ -153,22 +153,63 @@ PyObject* run_all_tests(PyObject*, PyObject*) {
         unit = make_dummy_unit();
         require_test(
             unit != nullptr && py::install_sig_slot(meta, 0x2002u, unit, 0u, 1u),
-            "dict mutation reinstall failed"
+            "dict ADDED unit installation failed"
         );
         const auto modified_before = substrate::get_code_pool_stats().unit_reclaims;
         PyObject*  changed_value   = PyLong_FromLong(1);
         require_test(
             changed_value != nullptr && PyDict_SetItemString(dict, "changed", changed_value) == 0,
-            "dict mutation failed"
+            "dict ADDED mutation failed"
         );
         Py_DECREF(changed_value);
         require_test(
             meta->sig_table[0].entry_pc.load(std::memory_order_acquire) == 0,
-            "dict mutation did not detach the unit"
+            "dict ADDED did not detach the unit"
         );
         require_test(
             substrate::get_code_pool_stats().unit_reclaims > modified_before,
             "dict mutation did not reclaim the unit"
+        );
+        auto install_dict_unit = [&](uint64_t key, const char* message) {
+            auto* next = make_dummy_unit();
+            require_test(next != nullptr && py::install_sig_slot(meta, key, next, 0u, 1u), message);
+        };
+        install_dict_unit(0x2010u, "dict modified unit installation failed");
+        changed_value = PyLong_FromLong(2);
+        require_test(
+            changed_value != nullptr && PyDict_SetItemString(dict, "changed", changed_value) == 0,
+            "dict modification failed"
+        );
+        Py_DECREF(changed_value);
+        require_test(
+            meta->sig_table[0].entry_pc.load(std::memory_order_acquire) == 0,
+            "dict MODIFIED did not detach the unit"
+        );
+
+        install_dict_unit(0x2011u, "dict deleted unit installation failed");
+        require_test(PyDict_DelItemString(dict, "changed") == 0, "dict deletion failed");
+        require_test(
+            meta->sig_table[0].entry_pc.load(std::memory_order_acquire) == 0,
+            "dict DELETED did not detach the unit"
+        );
+
+        install_dict_unit(0x2012u, "dict cleared unit installation failed");
+        PyDict_Clear(dict);
+        require_test(
+            meta->sig_table[0].entry_pc.load(std::memory_order_acquire) == 0,
+            "dict CLEARED did not detach the unit"
+        );
+
+        PyObject* dying_dict = PyDict_New();
+        require_test(
+            dying_dict != nullptr && py::subscribe_dict_watch(dying_dict, meta),
+            "deallocated dict subscription failed"
+        );
+        install_dict_unit(0x2013u, "dict deallocated unit installation failed");
+        Py_DECREF(dying_dict);
+        require_test(
+            meta->sig_table[0].entry_pc.load(std::memory_order_acquire) == 0,
+            "dict DEALLOCATED did not detach the unit"
         );
 
         require_test(py::subscribe_type_watch(type, meta), "type subscription failed");
@@ -194,6 +235,18 @@ PyObject* run_all_tests(PyObject*, PyObject*) {
             substrate::get_code_pool_stats().unit_reclaims > type_before,
             "type mutation did not reclaim the unit"
         );
+        install_dict_unit(0x2014u, "function defaults unit installation failed");
+        PyObject* defaults = PyTuple_New(0);
+        require_test(
+            defaults != nullptr
+                && PyFunction_SetDefaults(reinterpret_cast<PyObject*>(fn), defaults) == 0,
+            "function defaults mutation failed"
+        );
+        Py_DECREF(defaults);
+        require_test(
+            meta->sig_table[0].entry_pc.load(std::memory_order_acquire) == 0,
+            "function MODIFY_DEFAULTS did not detach the unit"
+        );
 
         auto* destroy_fn
             = reinterpret_cast<PyFunctionObject*>(PyDict_GetItemString(globals, "destroy_fn"));
@@ -213,6 +266,14 @@ PyObject* run_all_tests(PyObject*, PyObject*) {
         require_test(
             destroy_meta->destroyed.load(std::memory_order_acquire),
             "function destroy watcher did not run"
+        );
+        require_test(
+            py::lookup_fn_meta(destroy_fn) == nullptr,
+            "destroyed function remained in the shard registry"
+        );
+        require_test(
+            destroy_meta->sig_table[0].entry_pc.load(std::memory_order_acquire) == 0,
+            "function destroy did not detach the unit"
         );
 
         PyObject* stress = execute_script(
@@ -244,7 +305,21 @@ PyObject* run_all_tests(PyObject*, PyObject*) {
         require_test(stress != nullptr, "thread stress script failed");
         Py_DECREF(stress);
 
+        meta->compiling.store(true, std::memory_order_release);
         py::reinit_registry_after_fork_child();
+        require_test(
+            !meta->compiling.load(std::memory_order_acquire),
+            "fork-child reinitialization did not clear compiling state"
+        );
+        install_dict_unit(0x2015u, "post-fork watcher unit installation failed");
+        require_test(
+            PyDict_SetItemString(dict, "after_fork", Py_None) == 0,
+            "post-fork watched dict mutation failed"
+        );
+        require_test(
+            meta->sig_table[0].entry_pc.load(std::memory_order_acquire) == 0,
+            "watchers were inactive after fork-child reinitialization"
+        );
         Py_DECREF(dict);
         Py_DECREF(globals);
         Py_RETURN_NONE;
