@@ -389,8 +389,11 @@ struct prim_graph {
     substrate::arena_vec<uint8_t>         slot_map_bytes;
     substrate::arena_vec<exc_range>       exc_ranges;
     substrate::arena_vec<uint32_t>        opt_to_resume_pc;
+    bool                                  is_frozen   = false;
     uint16_t                              local_count = 0;
     uint16_t                              virt_count  = 0;
+
+    prim_graph() noexcept = default;
 
     explicit prim_graph(substrate::compile_arena& a, uint16_t locals = 0) noexcept
         : arena(&a),
@@ -408,10 +411,12 @@ struct prim_graph {
           opt_to_resume_pc(a),
           local_count(locals) {}
 
-    [[nodiscard]] bool oom() const noexcept { return arena == nullptr || arena->oom(); }
+    [[nodiscard]] bool oom() const noexcept {
+        return !is_frozen && (arena == nullptr || arena->oom());
+    }
 
     [[nodiscard]] bool ensure_block(uint32_t bb_id) noexcept {
-        if (oom()) return false;
+        if (is_frozen || oom()) return false;
         if (bb_id < blocks.size()) return true;
         if (bb_id >= UINT16_MAX) {
             arena->mark_oom();
@@ -421,7 +426,7 @@ struct prim_graph {
     }
 
     [[nodiscard]] uint32_t add_node(const prim_node& n, prim_loc loc) noexcept {
-        if (oom()) return UINT32_MAX;
+        if (is_frozen || oom()) return UINT32_MAX;
         if (nodes.size() >= UINT32_MAX - 1u) {
             arena->mark_oom();
             return UINT32_MAX;
@@ -435,7 +440,7 @@ struct prim_graph {
     }
 
     [[nodiscard]] uint32_t emit_inst(uint32_t bb_id, const prim_node& n, prim_loc loc) noexcept {
-        if (!ensure_block(bb_id)) return UINT32_MAX;
+        if (is_frozen || !ensure_block(bb_id)) return UINT32_MAX;
         const uint32_t id = add_node(n, loc);
         if (id == UINT32_MAX) return UINT32_MAX;
         auto& bb = blocks[bb_id];
@@ -451,7 +456,7 @@ struct prim_graph {
     [[nodiscard]] uint32_t insert_before_term(uint32_t bb_id,
                                               const prim_node& n,
                                               prim_loc loc) noexcept {
-        if (!ensure_block(bb_id)) return UINT32_MAX;
+        if (is_frozen || !ensure_block(bb_id)) return UINT32_MAX;
         const uint32_t id = add_node(n, loc);
         if (id == UINT32_MAX) return UINT32_MAX;
         auto& insts = blocks[bb_id].insts;
@@ -467,7 +472,7 @@ struct prim_graph {
     }
 
     [[nodiscard]] uint32_t append_args(std::span<const uint32_t> ids) noexcept {
-        if (oom()) return 0u;
+        if (is_frozen || oom()) return 0u;
         const auto start = static_cast<uint32_t>(arg_pool.size());
         if (!ids.empty() && !arg_pool.append(ids.data(), ids.size())) return 0u;
         return start;
@@ -512,7 +517,7 @@ struct prim_graph {
     }
 
     [[nodiscard]] uint32_t intern_const(const val_slot& slot, val_rep rep) noexcept {
-        if (oom()) return 0u;
+        if (is_frozen || oom()) return 0u;
         for (size_t i = 0; i < consts.size(); i += 1u) {
             if (const_reps[i] == rep &&
                 std::memcmp(&consts[i], &slot, sizeof(val_slot)) == 0) {
@@ -527,7 +532,8 @@ struct prim_graph {
     [[nodiscard]] uint32_t split_branch_edge(uint32_t pred_bb,
                                              uint8_t arm,
                                              uint32_t succ_bb) noexcept {
-        if (oom() || pred_bb >= blocks.size() || arm > 1u || blocks[pred_bb].insts.empty()) {
+        if (is_frozen || oom() || pred_bb >= blocks.size() || arm > 1u
+            || blocks[pred_bb].insts.empty()) {
             return UINT32_MAX;
         }
         const uint32_t term_id = blocks[pred_bb].insts.data[blocks[pred_bb].insts.size - 1u];
