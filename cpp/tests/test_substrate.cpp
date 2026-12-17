@@ -1339,8 +1339,7 @@ struct SplitMix64 {
 };
 
 void test_mach_ops_def_and_vreg_bank_contracts() {
-    static_assert(K_MACH_OP_COUNT == 66u,
-                  "Expected 66 pure-bank scalar MachOps in mach_ops.def");
+    static_assert(K_MACH_OP_COUNT == 67u, "Expected 67 pure-bank scalar MachOps in mach_ops.def");
     static_assert(mach_op_name(MachOp::MovImm64) == "MovImm64");
     static_assert(mach_op_name(MachOp::CallBundleEntry) == "CallBundleEntry");
     static_assert(mach_op_name(MachOp::MemBarrier) == "MemBarrier");
@@ -1524,6 +1523,37 @@ void test_mach_differential_oracle() {
     auto assert_bits_eq = [](uint64_t jit_bits, uint64_t orc_bits) {
         V16_CHECK(std::memcmp(&jit_bits, &orc_bits, sizeof(uint64_t)) == 0);
     };
+
+    // Verify indirect native calls on both target emitters and the host oracle.
+    {
+        dct8::lexical_scope scope;
+        compile_arena       arena(scope);
+        MachProgram         p(arena);
+        p.num_params          = 3;
+        const uint16_t target = p.new_vreg(VRegBank::Gpr64);
+        const uint16_t lhs    = p.new_vreg(VRegBank::Gpr64);
+        const uint16_t rhs    = p.new_vreg(VRegBank::Gpr64);
+        const uint16_t result = p.new_vreg(VRegBank::Gpr64);
+        const uint16_t args[] = {lhs, rhs};
+        p.emit(MachInst{
+            .op            = MachOp::CallIndirectI64,
+            .num_call_args = 2,
+            .dst           = result,
+            .lhs           = target,
+            .call_arg_off  = p.push_call_args(args)
+        });
+        p.emit(MachInst{.op = MachOp::RetI64, .lhs = result});
+        verify_dual_isa_zero_nop(p);
+        ExecutableCode code = mat1(compile_mach_program(p, host_arch(), nullptr), "indirect_call");
+        V16_CHECK(code.valid());
+        const uint64_t     call_args[] = {reinterpret_cast<uintptr_t>(&dummy_cold_helper), 7u, 9u};
+        const OracleResult oracle      = eval_mach_program_oracle(p, call_args, opts);
+        V16_CHECK(oracle.ok && oracle.val0 == 79u);
+        using IndirectFn = int64_t (*)(uint64_t, int64_t, int64_t);
+        V16_CHECK(code.entry_as<IndirectFn>()(call_args[0], 7, 9) == 79);
+        ++total_runs;
+        ++total_progs;
+    }
 
     // 0. Oracle parity on hand-written substrate programs.
     {
@@ -3527,7 +3557,33 @@ void test_code_pool_sym_arena_and_unwind() {
     }
 
 #if defined(__APPLE__) || defined(__linux__)
-    // 5. Forked quarantine_poison deterministic trap verification
+    // 5. Dependency pins retain a detached callee subpage until caller retirement.
+    {
+        dct8::lexical_scope scope;
+        compile_arena arena(scope);
+        MachProgram p(arena);
+        p.emit(MachInst{.op = MachOp::RetI64, .lhs = p.imm_i64(9)});
+        const CompiledArtifact art = compile_mach_program(p, host_arch(), nullptr);
+        V16_CHECK(art.ok());
+        const code_entry_spec spec{&art, "v16::test::dependency_pin"};
+        set_alloc_mode(alloc_mode::quarantine_poison);
+        compiled_unit* callee = acquire_compiled_unit(std::span<const code_entry_spec>(&spec, 1u));
+        compiled_unit* caller = acquire_compiled_unit(std::span<const code_entry_spec>(&spec, 1u));
+        V16_CHECK(callee && caller);
+        uint8_t* const rx = callee->subpage_base;
+        compiled_unit* deps[] = {callee, callee};
+        V16_CHECK(attach_callee_dependencies(caller, deps));
+        V16_CHECK(callee->pin_count.load() == 2u);
+        callee->detached.store(1u, std::memory_order_release);
+        V16_CHECK(!callees_still_attached(caller));
+        release_unit_pin(callee);
+        V16_CHECK(callee->pin_count.load() == 1u && callee->subpage_base == rx);
+        release_unit_pin(caller);
+        V16_CHECK(callee->pin_count.load() == 0u && callee->subpage_base == nullptr);
+        set_alloc_mode(alloc_mode::normal);
+    }
+
+    // 6. Forked quarantine_poison deterministic trap verification
     {
         dct8::lexical_scope scope;
         compile_arena arena(scope);

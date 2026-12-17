@@ -633,6 +633,7 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
                 case MachOp::CallConstPtrI64:
                 case MachOp::CallConstPtrF64:
                 case MachOp::CallConstPtrBoxF64:
+                case MachOp::CallIndirectI64:
                 case MachOp::CallSelfI64:
                 case MachOp::CallSelfF64:
                 case MachOp::CallBundleEntry: {
@@ -641,9 +642,16 @@ void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const A
                     const bool ret_flt = mach_op_dst_bank(ins) == OpBank::Fpr64;
 
                     xfer_call_saves(false, sv);
+                    const uint8_t indirect_source
+                        = (ins.op == MachOp::CallIndirectI64) ? e.ld_g(ins.lhs, 17) : 17u;
+                    if (ins.op == MachOp::CallIndirectI64 && indirect_source != 17u) {
+                        e.mov_r(17u, indirect_source);
+                    }
                     emit_abi_moves(AbiMoveDir::CallArgs, e, args, 16u, 16u, emit_pmove);
 
-                    if (ins.op == MachOp::CallSelfI64 || ins.op == MachOp::CallSelfF64) {
+                    if (ins.op == MachOp::CallIndirectI64) {
+                        e.emit32(0xD63F0220u, "blr x17");
+                    } else if (ins.op == MachOp::CallSelfI64 || ins.op == MachOp::CallSelfF64) {
                         const int64_t dw = -static_cast<int64_t>(e.code_pos() / 4u);
                         if (dw < -(1LL << 25) || dw >= (1LL << 25)) {
                             out.error = "BRANCH_DISP_OVERFLOW_ARM64";

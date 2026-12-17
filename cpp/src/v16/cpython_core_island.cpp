@@ -38,6 +38,38 @@
 
 namespace v16::core {
 
+bool append_compiled_traceback(PyCodeObject* co, PyObject* globals,
+                               int lasti_byte_offset, int lineno) noexcept {
+    if (!co || !globals || PyErr_Occurred() == nullptr) return false;
+    PyThreadState* ts = PyThreadState_GetUnchecked();
+    if (!ts) return false;
+    PyObject* active_exc = PyErr_GetRaisedException();
+    if (!active_exc) return false;
+    PyFrameObject* frame = PyFrame_New(ts, co, globals, nullptr);
+    if (!frame) { PyErr_Clear(); PyErr_SetRaisedException(active_exc); return false; }
+    _PyInterpreterFrame* iframe = frame->f_frame;
+    const Py_ssize_t n = Py_SIZE(co);
+    int offset = lasti_byte_offset;
+    if (lineno > 0 && n > 0) {
+        CoreLineCursor cursor{};
+        line_cursor_init(co, cursor);
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            const int byte_offset = static_cast<int>(i * sizeof(_Py_CODEUNIT));
+            if (line_cursor_advance(cursor, byte_offset, 0) == static_cast<uint32_t>(lineno)) {
+                offset = byte_offset;
+                break;
+            }
+        }
+    }
+    Py_ssize_t idx = offset >= 0 ? offset / static_cast<int>(sizeof(_Py_CODEUNIT)) : 0;
+    if (n > 0 && idx >= n) idx = n - 1;
+    iframe->instr_ptr = _PyCode_CODE(co) + idx;
+    PyErr_SetRaisedException(active_exc);
+    const int rc = PyTraceBack_Here(frame);
+    Py_DECREF(frame);
+    return rc == 0;
+}
+
 static_assert(sizeof(_Py_CODEUNIT) == sizeof(CoreCodeUnit), "_Py_CODEUNIT size drift");
 static_assert(offsetof(_Py_CODEUNIT, op.code) == offsetof(CoreCodeUnit, code), "_Py_CODEUNIT::code drift");
 static_assert(offsetof(_Py_CODEUNIT, op.arg) == offsetof(CoreCodeUnit, arg), "_Py_CODEUNIT::arg drift");
