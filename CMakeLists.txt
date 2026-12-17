@@ -537,6 +537,23 @@ if(V16_BUILD_PYEXT)
     endif()
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/v16/lift_py315.cpp" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_py_lift_py315.cpp")
+    Python_add_library(py_lift_probe MODULE WITH_SOABI
+        cpp/src/v16/lift_py315.cpp cpp/src/v16/cpython_core_island.cpp
+        cpp/tests/test_py_lift_py315.cpp)
+    v16_apply_warnings(py_lift_probe)
+    target_include_directories(py_lift_probe PRIVATE cpp/include cpp/src/v16)
+    target_link_libraries(py_lift_probe PRIVATE v16_substrate dct8::dct8 Threads::Threads)
+    target_compile_options(py_lift_probe PRIVATE -UPy_BUILD_CORE)
+    set_target_properties(py_lift_probe PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python")
+    add_test(NAME py_lift_tests COMMAND "${Python_EXECUTABLE}" -c
+        "import py_lift_probe; py_lift_probe.run_all_tests()")
+    set_tests_properties(py_lift_tests PROPERTIES
+        ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python")
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/v16/runtime_bridge.cpp" AND
    EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_py_runtime_bridge.cpp")
     Python_add_library(py_runtime_bridge_probe MODULE WITH_SOABI
