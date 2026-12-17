@@ -4045,6 +4045,133 @@ void test_pr90_4status_direct_calls_spans_and_mem_barriers() {
     v16::substrate::release_unit_pin(callee_unit);
 }
 
+void test_direct_call_three_modes_and_sig_check() {
+    dct8::lexical_scope scope;
+    compile_arena       arena(scope);
+    prim_graph          graph(arena, 1u);
+    graph_builder       b(graph);
+    b.set_block(0u);
+    prim_node param{};
+    param.op           = static_cast<uint8_t>(prim_op::constant);
+    param.rep          = val_rep::i64;
+    param.subop        = static_cast<uint8_t>(const_kind::block_param);
+    const uint32_t arg = graph.add_node(param, {0u, 1});
+    assert(graph.blocks[0u].params.push(arena, arg));
+    const val<any_rep> args[1] = {val<int64_t>{arg}};
+    const auto         result  = b.call_direct<int64_t>(0u, args, 0u);
+    const val<any_rep> rets[1] = {result};
+    b.emit_return(rets);
+    direct_callee_desc dc{};
+    dc.entry_pc      = 1u;
+    dc.arity         = 1u;
+    dc.check_sig     = true;
+    dc.param_reps[0] = val_rep::f64;
+    dc.expected_sig  = compute_sig_key({dc.param_reps, dc.arity});
+    dc.ret_reps[0]   = val_rep::i64;
+    const lower_env             env{.direct_callees = {&dc, 1u}};
+    lower_config                cfg{};
+    v16::substrate::MachProgram program{arena};
+    const auto                  lowered = lower_prim_to_mach(graph, env, cfg, program);
+    assert(!lowered.ok());
+    assert(std::string_view(lowered.error) == "DIRECT_CALLEE_SIG_MISMATCH");
+
+    // Compile sum_down(n): n + sum_down(n - 1), with zero as the base case.
+    prim_graph    recursive_g(arena, 3u);
+    graph_builder rb(recursive_g);
+    auto          add_param = [&](uint32_t block, uint16_t index) {
+        prim_node pn{};
+        pn.op             = static_cast<uint8_t>(prim_op::constant);
+        pn.rep            = val_rep::i64;
+        pn.subop          = static_cast<uint8_t>(const_kind::block_param);
+        pn.aux_id         = block;
+        pn.extra_u16      = index;
+        const uint32_t id = recursive_g.add_node(pn, {0u, 1});
+        assert(recursive_g.blocks[block].params.push(arena, id));
+        return val<int64_t>{id};
+    };
+    rb.set_block(0u);
+    const auto n        = add_param(0u, 0u);
+    const auto zero     = rb.constant<int64_t>(0);
+    const auto positive = rb.compare<int64_t>(cmp_pred::gt, n, zero);
+    assert(recursive_g.ensure_block(1u) && recursive_g.ensure_block(2u));
+    rb.region_branch(positive, 1u, 2u);
+    rb.set_block(1u);
+    const auto         one           = rb.constant<int64_t>(1);
+    const auto         prev          = rb.binary<int64_t>(binary_kind::sub, n, one);
+    const val<any_rep> recur_args[1] = {prev};
+    const auto         rec           = rb.call_direct<int64_t>(0u, recur_args, 1u);
+    const auto         sum           = rb.binary<int64_t>(binary_kind::add, n, rec);
+    const val<any_rep> sum_ret[1]    = {sum};
+    rb.emit_return(sum_ret);
+    rb.set_block(2u);
+    const auto         base        = rb.constant<int64_t>(0);
+    const val<any_rep> base_ret[1] = {base};
+    rb.emit_return(base_ret);
+
+    direct_callee_desc self_dc{};
+    self_dc.arity = 1u;
+    self_dc.kind  = direct_callee_kind::self_recurse;
+    lower_env    self_env{.direct_callees = {&self_dc, 1u}};
+    lower_config status_cfg{};
+    status_cfg.abi      = entry_abi::prim_status_out;
+    status_cfg.qualname = "direct_call_sum_down";
+    lower_result self_lr{};
+    auto*        self_unit = compile_prim_unit(
+        recursive_g, self_env, status_cfg, v16::substrate::host_arch(), &self_lr
+    );
+    assert(self_lr.ok() && self_unit != nullptr);
+    using status_fn_t     = uint32_t (*)(uint64_t, prim_call_out*);
+    auto          self_fn = reinterpret_cast<status_fn_t>(self_unit->entry_ptrs[0]);
+    prim_call_out self_out{};
+    assert(self_fn(5u, &self_out) == V16_STATUS_OK);
+    assert(self_out.rets[0].i64 == 15);
+
+    // Indirect signature-slot call: watcher detachment clears the slot and cold-relays.
+    pr90_call_ctx relay_ctx{};
+    uint64_t      sig_slot_pc = reinterpret_cast<uint64_t>(self_unit->entry_ptrs[0]);
+    prim_graph    relay_g(arena, 1u);
+    graph_builder ib(relay_g);
+    ib.set_block(0u);
+    prim_node ip{};
+    ip.op              = static_cast<uint8_t>(prim_op::constant);
+    ip.rep             = val_rep::i64;
+    ip.subop           = static_cast<uint8_t>(const_kind::block_param);
+    const uint32_t iid = relay_g.add_node(ip, {0u, 1});
+    assert(relay_g.blocks[0u].params.push(arena, iid));
+    const val<int64_t> iv{iid};
+    const val<any_rep> iargs[1] = {iv};
+    const auto         iresult  = ib.call_direct<int64_t>(0u, iargs, 2u);
+    const val<any_rep> iret[1]  = {iresult};
+    ib.emit_return(iret);
+    direct_callee_desc indirect{};
+    indirect.entry_pc      = reinterpret_cast<uint64_t>(&sig_slot_pc);
+    indirect.arity         = 1u;
+    indirect.kind          = direct_callee_kind::indirect_sig_slot;
+    indirect.check_sig     = true;
+    indirect.param_reps[0] = val_rep::i64;
+    indirect.expected_sig  = compute_sig_key({indirect.param_reps, indirect.arity});
+    indirect.ret_reps[0]   = val_rep::i64;
+    lower_env indirect_env{};
+    indirect_env.direct_callees = {&indirect, 1u};
+    indirect_env.direct_call_fn = pr90_direct_relay;
+    indirect_env.deopt_ctx      = &relay_ctx;
+    lower_result indirect_lr{};
+    auto*        indirect_unit = compile_prim_unit(
+        relay_g, indirect_env, status_cfg, v16::substrate::host_arch(), &indirect_lr
+    );
+    assert(indirect_lr.ok() && indirect_unit != nullptr);
+    auto          indirect_fn = reinterpret_cast<status_fn_t>(indirect_unit->entry_ptrs[0]);
+    prim_call_out indirect_out{};
+    assert(indirect_fn(5u, &indirect_out) == V16_STATUS_OK);
+    assert(indirect_out.rets[0].i64 == 15 && relay_ctx.relay_calls == 0u);
+    sig_slot_pc  = 0ULL;
+    indirect_out = {};
+    assert(indirect_fn(5u, &indirect_out) == V16_STATUS_OK);
+    assert(indirect_out.rets[0].i64 == 6 && relay_ctx.relay_calls == 1u);
+    v16::substrate::release_unit_pin(indirect_unit);
+    v16::substrate::release_unit_pin(self_unit);
+}
+
 } // namespace
 
 int main() {
@@ -4071,6 +4198,7 @@ int main() {
     test_pr87_trampoline_spills_region_branch_and_invalid_vreg();
     test_pr88_projection_sroa_verify_and_resume_boxed();
     test_pr90_4status_direct_calls_spans_and_mem_barriers();
+    test_direct_call_three_modes_and_sig_check();
     std::puts("prim_ir_unit_tests: ALL PASSED");
     return 0;
 }

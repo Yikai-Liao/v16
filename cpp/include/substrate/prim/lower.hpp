@@ -34,17 +34,46 @@ struct prim_call_out {
     val_slot rets[4]{};
 };
 
-struct direct_callee_desc {
-    uint64_t entry_pc  = 0;
-    uint8_t  arity     = 0;
-    uint8_t  ret_count = 1;
+constexpr uint8_t K_MAX_DIRECT_ARITY = 15u;
+constexpr uint8_t K_MAX_DIRECT_RETS  = 4u;
+
+constexpr v16_sig_key compute_sig_key(
+    std::span<const val_rep> param_reps, uint8_t call_flags = 0
+) noexcept {
+    v16_sig_key key{};
+    key.arity      = static_cast<uint8_t>(param_reps.size());
+    key.call_flags = call_flags;
+    for (size_t i = 0; i < param_reps.size(); ++i) {
+        const uint8_t rep = static_cast<uint8_t>(param_reps[i]);
+        if (i < 8u)
+            key.first8_reps |= static_cast<uint32_t>(rep) << (i * 4u);
+        else
+            key.overflow_hash = static_cast<uint16_t>(key.overflow_hash * 33u + rep);
+    }
+    return key;
+}
+
+enum class direct_callee_kind : uint8_t {
+    direct_entry      = 0,
+    self_recurse      = 1,
+    indirect_sig_slot = 2
 };
 
-using direct_call_status_fn = uint32_t (*)(uint32_t call_id,
-                                           const uint64_t* args,
-                                           uint32_t argc,
-                                           prim_call_out* out,
-                                           void* ctx);
+struct direct_callee_desc {
+    uint64_t           entry_pc   = 0;
+    uint8_t            arity      = 0;
+    uint8_t            ret_count  = 1;
+    direct_callee_kind kind       = direct_callee_kind::direct_entry;
+    bool               check_sig  = false;
+    uint8_t            call_flags = 0;
+    v16_sig_key        expected_sig{};
+    val_rep            param_reps[K_MAX_DIRECT_ARITY]{};
+    val_rep            ret_reps[K_MAX_DIRECT_RETS]{};
+};
+
+using direct_call_status_fn = uint32_t (*)(
+    uint32_t call_id, const uint64_t* args, uint32_t argc, prim_call_out* out, void* ctx
+);
 
 using deopt_spill_fn = int32_t (*)(uint32_t cutpoint_id,
                                    uint32_t fault_kind,
