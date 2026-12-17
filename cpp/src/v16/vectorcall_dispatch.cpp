@@ -34,7 +34,7 @@ auto pick_arg(const int64_t* ints, const double* fps) noexcept {
     if constexpr (((Mask >> I) & 1u) != 0u)
         return fps[I];
     else
-        return ints[I];
+        return static_cast<uint64_t>(ints[I]);
 }
 
 /// Invoke a native primitive entry point with arguments selected by its floating-point mask.
@@ -47,7 +47,7 @@ uint32_t invoke_impl(
     std::index_sequence<I...>
 ) noexcept {
     using Fn = uint32_t (*)(
-        std::conditional_t<((Mask >> I) & 1u) != 0u, double, int64_t>..., prim::prim_call_out*
+        std::conditional_t<((Mask >> I) & 1u) != 0u, double, uint64_t>..., prim::prim_call_out*
     );
     return reinterpret_cast<Fn>(pc)(pick_arg<Mask, I>(ints, fps)..., out);
 }
@@ -94,10 +94,6 @@ uint32_t dispatch_native(
     case 2: return select_mask<2>(mask, pc, ints, fps, out, std::make_index_sequence<4>{});
     case 3: return select_mask<3>(mask, pc, ints, fps, out, std::make_index_sequence<8>{});
     case 4: return select_mask<4>(mask, pc, ints, fps, out, std::make_index_sequence<16>{});
-    case 5: return select_mask<5>(mask, pc, ints, fps, out, std::make_index_sequence<32>{});
-    case 6: return select_mask<6>(mask, pc, ints, fps, out, std::make_index_sequence<64>{});
-    case 7: return select_mask<7>(mask, pc, ints, fps, out, std::make_index_sequence<128>{});
-    case 8: return select_mask<8>(mask, pc, ints, fps, out, std::make_index_sequence<256>{});
     default: return V16_STATUS_EXC;
     }
 }
@@ -169,12 +165,15 @@ PyObject* jit_vectorcall_meta(
     }
     const size_t nargs = PyVectorcall_NARGS(nargsf);
     auto fallback      = [&]() { return meta->stock_vectorcall(callable, args, nargsf, kwnames); };
-    if (kwnames != nullptr || nargs > 8 || meta->demoted.load(std::memory_order_relaxed))
+    if (!process_jit_enabled()
+        && !(meta->verifying.load(std::memory_order_acquire) && process_verification_allowed()))
+        return fallback();
+    if (kwnames != nullptr || nargs > 4 || meta->demoted.load(std::memory_order_relaxed))
         return fallback();
 
-    std::array<prim::val_rep, 8> reps{};
-    std::array<int64_t, 8>       ints{};
-    std::array<double, 8>        fps{};
+    std::array<prim::val_rep, 4> reps{};
+    std::array<int64_t, 4>       ints{};
+    std::array<double, 4>        fps{};
     if (!classify_and_unbox_args(args, nargs, reps, ints, fps)) return fallback();
     uint64_t first8 = 0;
     for (size_t i = 0; i < nargs; ++i)

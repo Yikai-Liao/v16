@@ -67,7 +67,7 @@ class TestFormalSoundness(unittest.TestCase):
                 self.x = x
                 self.n = n
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def exercise_abi(
             bs: bytes,
             ba: bytearray,
@@ -136,26 +136,26 @@ class TestFormalSoundness(unittest.TestCase):
     # F-02: Removing unsound VirtList1 preserves mutations & aliasing
     # ------------------------------------------------------------------
     def test_f02_build_list_1_mutation_and_aliasing(self):
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def append_single_int(x: int):
             a = [x]
             a.append(99)
             return a
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def alias_single_float(x: float):
             a = [x]
             b = a
             b.append(99.5)
             return a, b, (a is b)
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def mutate_single_index(x: int):
             a = [x]
             a[0] = x + 5
             return a
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def repeat_single_elem(x: int, n: int):
             a = [x] * n
             a[0] = x + 1
@@ -175,7 +175,7 @@ class TestFormalSoundness(unittest.TestCase):
     # F-03: Exact `is` / `is not` semantics & official [-5, 256] small ints
     # ------------------------------------------------------------------
     def test_f03_is_op_identity_and_small_int_pool_contract(self):
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def add_i64(a: int, b: int) -> int:
             return a + b
 
@@ -203,33 +203,33 @@ class TestFormalSoundness(unittest.TestCase):
 
         # `is` on unboxed float / int / virtual tuple MUST enter the compiler (via arithmetic work)
         # and cleanly refuse unsound re-boxing so identity matches Stock CPython.
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def float_is_self(x: float):
             y = x + 0.0
             return (x is x, y is y)
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def float_is_elem(x: float, xs: list):
             _ = x + 0.0
             return x is xs[0]
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def int_is_elem(x: int, xs: list):
             _ = x + 0
             return x is xs[0]
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def tuple_is_self(a: int, b: int):
             t = (a + 0, b + 0)
             return t is t
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def none_and_bool_is(x: float, y: int, z: bool):
             x2 = x + 0.0
             y2 = y + 0
             return (x2 is None, x2 is not None, y2 is None, y2 is not None, z is True, z is False)
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def canonical_obj_is(a, b):
             same = (a == a)
             return (a is b, a is not b, same)
@@ -280,15 +280,15 @@ class TestFormalSoundness(unittest.TestCase):
                     return lambda x: x * 1000 + 7
                 return super().__getattribute__(name)
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def call_inline(w, x: int):
             return w.run(x)
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def call_pic(w, n: int):
             return w.run_loop(n)
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def call_flag(w):
             return w.flag()
 
@@ -339,7 +339,7 @@ class TestFormalSoundness(unittest.TestCase):
             def __init__(self, k: int):
                 self.k = k
 
-            @v16.jit(warmup=1)
+            v16.enable(warmup=1)
             def down(self, n: int) -> int:
                 if n <= 0:
                     return self.k
@@ -355,11 +355,11 @@ class TestFormalSoundness(unittest.TestCase):
     # F-05: Inlined PyFunctionObject reverse invalidation + dunder type watch
     # ------------------------------------------------------------------
     def test_f05_inlined_func_and_dunder_invalidation(self):
-        # Case A: global JIT disabled; only caller is @v16.jit (leaf is NOT in funcs_!)
+        # Case A: global JIT disabled; only caller is v16.enable (leaf is NOT in funcs_!)
         def leaf(x: int, k: int = 10) -> int:
             return x + k
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def caller(x: int) -> int:
             return leaf(x)
 
@@ -392,12 +392,12 @@ class TestFormalSoundness(unittest.TestCase):
             def __setitem__(self, idx: int, val: int):
                 self.x = val + idx
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def use_vec(a: Vec, b: Vec, i: int):
             a[i] = a[i] + 1
             return a + b
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def make_vec_default():
             return Vec().x
 
@@ -427,7 +427,7 @@ class TestFormalSoundness(unittest.TestCase):
     # F-06: Spliced vec-loop signed bounds overflow & RangeIter step overflow
     # ------------------------------------------------------------------
     def test_f06_vec_loop_bounds_and_range_step_overflow(self):
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def vec_copy_offset(a: list[float], b: list[float], base: int, n: int):
             for i in range(n):
                 a[base + i] = b[i] + 1.0
@@ -446,14 +446,14 @@ class TestFormalSoundness(unittest.TestCase):
             self.assertEqual(a, a_snap, f"heap list mutated on bad_base={bad_base}")
 
         # RangeIter positive & negative step overflow MUST terminate (never infinite-loop!)
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def collect_range_pos2(start: int, stop: int):
             out = []
             for i in range(start, stop, 2):
                 out.append(i)
             return out
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def collect_range_neg2(start: int, stop: int):
             out = []
             for i in range(start, stop, -2):
@@ -486,7 +486,7 @@ class TestFormalSoundness(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_f07_ieee754_floordiv_pow_minmax_and_strict_defaults(self):
         # 1. Float //
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def f_fdiv(a: float, b: float) -> float:
             return a // b
 
@@ -507,24 +507,24 @@ class TestFormalSoundness(unittest.TestCase):
             f_fdiv(1.0, 0.0)
 
         # 2. Float ** (before & after side effect, complex, OverflowError, ±0.0, ±inf)
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def f_pow_const_m05(x: float):
             return x ** -0.5
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def f_pow_se_m05(log: list, x: float):
             log.append(1)
             return x ** -0.5
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def f_pow_sq(x: float) -> float:
             return x ** 2.0
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def f_pow_half(x: float):
             return x ** 0.5
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def f_pow_gen(a: float, b: float):
             return a ** b
 
@@ -564,7 +564,7 @@ class TestFormalSoundness(unittest.TestCase):
             f_pow_const_m05(0.0)
 
         # 3. Builtin min / max NaN stickiness & ±0.0 sign preservation
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def f_minmax(a: float, b: float):
             return min(a, b), max(a, b)
 
@@ -578,7 +578,7 @@ class TestFormalSoundness(unittest.TestCase):
         ):
             _assert_ieee_equal(self, f_minmax(a, b), (min(a, b), max(a, b)), f"minmax({a!r}, {b!r})")
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def f_min_mixed(a: int, b: float):
             return min(a, b)
 
@@ -598,12 +598,12 @@ class TestFormalSoundness(unittest.TestCase):
         out_add = [0.0] * n
         out_sub = [0.0] * n
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def vec_mul_add(out: list[float], a: list[float], b: list[float], c: list[float], n: int):
             for i in range(n):
                 out[i] = b[i] * c[i] + a[i]
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def vec_mul_sub(out: list[float], a: list[float], b: list[float], c: list[float], n: int):
             for i in range(n):
                 out[i] = (-a[i]) - b[i] * c[i]
@@ -615,11 +615,11 @@ class TestFormalSoundness(unittest.TestCase):
         _assert_ieee_equal(self, out_sub, [(-a_val) - b_val * c_val] * n, "vec_mul_sub no-FNMA")
 
         # L1-tiled comprehension scale+bias MUST also avoid FMA & preserve -0.0 on pure scale
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def tiled_fma_trip(xs: list[float]) -> list[float]:
             return [x * (1.0 - 2.0**-27) + (-1.0) for x in xs]
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def tiled_neg_zero(xs: list[float]) -> list[float]:
             return [x * 2.0 for x in xs]
 
@@ -630,14 +630,14 @@ class TestFormalSoundness(unittest.TestCase):
             _assert_ieee_equal(self, tiled_neg_zero(xs_nz), [x * 2.0 for x in xs_nz])
 
         # 5. Strict IEEE-754 default: NO cross-lane FP reassociation in reductions!
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def sum_strict(xs: list[float]) -> float:
             s = 0.0
             for x in xs:
                 s += x
             return s
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def dot_strict(a: list[float], b: list[float], n: int) -> float:
             s = 0.0
             for i in range(n):
@@ -657,32 +657,32 @@ class TestFormalSoundness(unittest.TestCase):
     # F-08: Zero post-side-effect bailout replay + exception writeback
     # ------------------------------------------------------------------
     def test_f08_post_side_effect_no_replay_and_exc_writeback(self):
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def se_add(log: list, x: int, y: int):
             log.append("add")
             return x + y
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def se_sub(log: list, x: int, y: int):
             log.append("sub")
             return x - y
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def se_mul(log: list, x: int, y: int):
             log.append("mul")
             return x * y
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def se_lshift(log: list, x: int, y: int):
             log.append("shl")
             return x << y
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def se_neg_abs(log: list, x: int):
             log.append("na")
             return -x, abs(x)
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def se_loop_ovf(log: list, xs: list):
             s = 0
             for x in xs:
@@ -726,7 +726,7 @@ class TestFormalSoundness(unittest.TestCase):
         self.assertEqual(log, big_xs)
 
         # Deep self-recursion past native limit (900) with side effects: zero replay!
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def deep_rec(log: list, n: int) -> int:
             log.append(n)
             if n <= 0:
@@ -745,7 +745,7 @@ class TestFormalSoundness(unittest.TestCase):
             sys.setrecursionlimit(old_lim)
 
         # Self-recursion with overflow at base case after caller logged
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def rec_ovf_base(log: list, n: int, x: int):
             if n <= 0:
                 return x + x
@@ -764,7 +764,7 @@ class TestFormalSoundness(unittest.TestCase):
                 self.count = count
                 self.total = total
 
-            @v16.jit(warmup=1)
+            v16.enable(warmup=1)
             def bump_and_div(self, denom: int) -> float:
                 self.count = self.count + 1
                 self.total = self.total + 2.5
@@ -775,7 +775,7 @@ class TestFormalSoundness(unittest.TestCase):
                 self.total = self.total + 3.5
                 return 10.0 / float(denom)
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def call_inner_bump(c: Counter, denom: int):
             return c.inner_bump_and_div(denom)
 
@@ -798,7 +798,7 @@ class TestFormalSoundness(unittest.TestCase):
         self.assertEqual(c.total, 5.5, "inlined promoted float field dropped on exception unwind!")
 
         # Exception unwind MUST flush dirty ArenaTensorSlot back to caller list!
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def mutate_tensor_then_oob(xs: list[float], idx: int) -> float:
             for i in range(len(xs)):
                 xs[i] = xs[i] + 1.0
@@ -819,7 +819,7 @@ class TestFormalSoundness(unittest.TestCase):
         class Token:
             pass
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def repeat_tok(tok, n: int):
             return [tok] * n
 
@@ -839,7 +839,7 @@ class TestFormalSoundness(unittest.TestCase):
                 self.a = a
                 self.b = b
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def make_pair_and_read_arr(a: int, arr) -> float:
             p = Pair(a, arr[0])
             return float(p.a) + p.b
@@ -868,7 +868,7 @@ class TestFormalSoundness(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_addendum2_bug1_pic_vcmethod_bailout_no_double_exec(self):
         class Callee:
-            @v16.jit(warmup=1)
+            v16.enable(warmup=1)
             def work(self, log: list, x: int):
                 log.append(x)
                 s = 0
@@ -876,7 +876,7 @@ class TestFormalSoundness(unittest.TestCase):
                     s += x
                 return s
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def driver(obj, log: list, x):
             return obj.work(log, x)
 
@@ -909,7 +909,7 @@ class TestFormalSoundness(unittest.TestCase):
         p0.x = 2
         self.assertEqual((p0.x, p0.y), (2, 1))
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def make_pt(x: int, y: int):
             return Pt(x, y)
 
@@ -921,7 +921,7 @@ class TestFormalSoundness(unittest.TestCase):
     def test_addendum2_bug3_pep649_annotate_mutating_globals_during_compile(self):
         ns: dict = {"v16": v16, "G_OTHER": 10, "G_SELF": 10, "ran": 0}
         src = """
-@v16.jit(warmup=1)
+v16.enable(warmup=1)
 def other(x: int) -> int:
     return x + G_OTHER
 
@@ -932,7 +932,7 @@ def _mut_hint():
     G_SELF = 777
     return int
 
-@v16.jit(warmup=1)
+v16.enable(warmup=1)
 def annotated_target(x: _mut_hint()) -> int:
     return x + G_SELF
 """
@@ -956,20 +956,20 @@ def annotated_target(x: _mut_hint()) -> int:
     def test_addendum2_bug4_int64_min_floordiv_and_mod_minus_one(self):
         INT64_MIN = -(1 << 63)
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def div_i64(a: int, b: int):
             return a // b
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def mod_i64(a: int, b: int):
             return a % b
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def se_div_i64(log: list, a: int, b: int):
             log.append(1)
             return a // b
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def rec_div(n: int, a: int, b: int) -> int:
             if n <= 0:
                 return a // b
@@ -991,7 +991,7 @@ def annotated_target(x: _mut_hint()) -> int:
         self.assertEqual(rec_div(2, INT64_MIN, -1), 1 << 63)
 
     def test_addendum2_bug5_released_and_0d_memoryview(self):
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def tiled_scale(xs: memoryview) -> list[float]:
             return [x * 2.0 + 1.0 for x in xs]
 
@@ -1047,7 +1047,7 @@ def annotated_target(x: _mut_hint()) -> int:
             v16.disable()
 
     def test_addendum2_bug10_arena_tensor_aliased_and_huge_dims(self):
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def bump_2d(mat: list, rows: int, cols: int):
             for r in range(rows):
                 for c in range(cols):
@@ -1084,7 +1084,7 @@ def annotated_target(x: _mut_hint()) -> int:
                 self._first_idx += 1
                 return self._storage[self._first_idx - 1]
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def drain_vec(vec):
             out = []
             while not vec.is_empty():
@@ -1102,7 +1102,7 @@ def annotated_target(x: _mut_hint()) -> int:
             def __init__(self):
                 self.count = 0
 
-            @v16.jit(warmup=1)
+            v16.enable(warmup=1)
             def bump_after_side_effect(self, log: list):
                 self.count += 1
                 log.append(self.count)
@@ -1122,7 +1122,7 @@ def annotated_target(x: _mut_hint()) -> int:
             def __init__(self, x):
                 self.x = x
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def check_attr_is_none(b):
             v = b.x
             return v is None
@@ -1133,7 +1133,7 @@ def annotated_target(x: _mut_hint()) -> int:
         b_list.x = None
         self.assertTrue(check_attr_is_none(b_list))
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def check_arr_is_none(b):
             v = b.x
             return v is None
@@ -1152,7 +1152,7 @@ def annotated_target(x: _mut_hint()) -> int:
             def __mul__(self, _n):
                 return None
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def check_mul_is_none(h, n: int):
             return (h.items * n) is None
 
@@ -1171,7 +1171,7 @@ def annotated_target(x: _mut_hint()) -> int:
 
         ns = {"bump": bump, "v16": v16}
         exec(
-            "@v16.jit(warmup=1)\n"
+            "v16.enable(warmup=1)\n"
             "def caller(x: int):\n"
             "    y = bump(x)\n"
             "    return x + x + y\n",
@@ -1194,7 +1194,7 @@ def annotated_target(x: _mut_hint()) -> int:
                 log_m.append(x)
                 return 0.0
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def loop_fake_math(xs, m):
             s = 0
             for x in xs:
@@ -1220,7 +1220,7 @@ def annotated_target(x: _mut_hint()) -> int:
 
         ns = {"len": shadowed_len, "v16": v16}
         exec(
-            "@v16.jit(warmup=1)\n"
+            "v16.enable(warmup=1)\n"
             "def loop_shadowed_len(xs):\n"
             "    s = 0\n"
             "    for x in xs:\n"
@@ -1247,7 +1247,7 @@ def annotated_target(x: _mut_hint()) -> int:
             def __len__(self):
                 return 1 << 62
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def double_len(h, log):
             log.append(1)
             n = len(h.items)
@@ -1263,7 +1263,7 @@ def annotated_target(x: _mut_hint()) -> int:
         self.assertEqual(log, [1])
 
     def test_review_p1_pow_zero_neg_inf_and_neg_zero_tiled_sum(self):
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def fpow(a: float, b: float) -> float:
             return a ** b
 
@@ -1274,7 +1274,7 @@ def annotated_target(x: _mut_hint()) -> int:
             self.assertTrue(math.isinf(got) and got > 0.0)
             self.assertEqual(struct.pack("!d", got), struct.pack("!d", z ** float("-inf")))
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def sum_from_neg_zero(xs: list[float]) -> float:
             s = -0.0
             for x in xs:
@@ -1290,7 +1290,7 @@ def annotated_target(x: _mut_hint()) -> int:
             got = sum_from_neg_zero(empty_or_neg0)
             self.assertEqual(struct.pack("!d", got), struct.pack("!d", expected))
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def strict_dot_ieee(a, b):
             s = 0.0
             for i in range(len(a)):
@@ -1318,7 +1318,7 @@ def annotated_target(x: _mut_hint()) -> int:
             ij = i + j
             return 1.0 / (ij * (ij + 1) * 0.5 + i + 1.0)
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def kernel_list_f64(u: list[float], out: list[float], n: int) -> None:
             for i in range(n):
                 s = 0.0
@@ -1357,7 +1357,7 @@ def annotated_target(x: _mut_hint()) -> int:
                 rec_hits.append(1)
                 return 7
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def rec_tree_sum(node):
             item, left, right = node
             if left is None:
@@ -1381,7 +1381,7 @@ def annotated_target(x: _mut_hint()) -> int:
                 loop_hits.append(1)
                 return self
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def loop_backedge_se(x, big: int) -> int:
             acc = 0
             for i in range(2):
@@ -1396,7 +1396,7 @@ def annotated_target(x: _mut_hint()) -> int:
         self.assertEqual(loop_backedge_se(EvilAddLoop(), 1 << 62), 1 << 63)
         self.assertEqual(loop_hits, [1, 1])
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def loop_backedge_se_obj(x, big: int) -> int:
             acc = 0
             for i in range(2):
@@ -1413,7 +1413,7 @@ def annotated_target(x: _mut_hint()) -> int:
 
     def test_review2_p0_inplace_list_f64_bool_replay_and_int0_tiled_sum(self):
         # 1. P0 (#245): in-place `+=` on aliased `list[float]` must invalidate proven_all_f64 (no OOB read of None)
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def oob_read_none_indexed(a: list[float], n: int) -> float:
             b = a
             b += (None,)
@@ -1422,7 +1422,7 @@ def annotated_target(x: _mut_hint()) -> int:
                 s += a[i]
             return s
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def oob_read_none_iter(a: list[float]) -> float:
             b = a
             b += (None,)
@@ -1458,7 +1458,7 @@ def annotated_target(x: _mut_hint()) -> int:
             def __init__(self, items):
                 self.items = items
 
-            @v16.jit(warmup=1)
+            v16.enable(warmup=1)
             def run(self, n: int) -> int:
                 acc = 1
                 for item in self.items:
@@ -1474,14 +1474,14 @@ def annotated_target(x: _mut_hint()) -> int:
         self.assertEqual(bool_hits, [1, 1, 1])
 
         # 3. P1 (#245): `s = 0` (int) accumulator must return exact `int 0` on empty seqs and exact `int` on int lists
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def sum_int0(xs: list[float]):
             s = 0
             for x in xs:
                 s += x
             return s
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def dot_int0(a, b):
             s = 0
             for i in range(len(a)):

@@ -49,6 +49,7 @@ struct alignas(64) FnMeta {
     std::atomic<uint64_t> deopt_count{0};
     std::atomic<bool>     compiling{false};
     std::atomic<bool>     demoted{false};
+    std::atomic<bool>     verifying{false};
     std::atomic<bool>     destroyed{false};
     FnMeta*               next_retired{nullptr};
     SigSlot               sig_table[4]{};
@@ -87,6 +88,20 @@ void drain_deferred_releases(DeferredReleaseBatch& batch) noexcept;
 
 /// Publish a vectorcall entry point without triggering free-threaded stop-the-world.
 void publish_vectorcall(PyFunctionObject* fn, vectorcallfunc target) noexcept;
+
+/// Return whether process-wide JIT calls are currently enabled.
+[[nodiscard]] bool process_jit_enabled() noexcept;
+
+/// Return whether verification may execute while global JIT is disabled.
+[[nodiscard]] bool process_verification_allowed() noexcept;
+
+/// Publish the process-wide JIT enabled state.
+void set_process_jit_enabled(
+    bool enabled, int32_t warmup = -1, bool verification_allowed = true
+) noexcept;
+
+/// Attach one function to the process-wide vectorcall registry.
+[[nodiscard]] FnMeta* register_process_function(PyFunctionObject* fn) noexcept;
 
 /// Register CPython dict, type, and function watchers for the 16-shard registry.
 void init_registry_watchers();

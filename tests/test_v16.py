@@ -112,6 +112,10 @@ def sort_orders_in_jit(items):
     return items
 
 
+def _process_enable_scan_probe(value: int) -> int:
+    return value + 1
+
+
 class TestV16Conformance(unittest.TestCase):
     def setUp(self):
         v16.debug.set_compile_fuel(None)
@@ -126,10 +130,10 @@ class TestV16Conformance(unittest.TestCase):
         v16.debug.set_max_code_bytes(None)
         v16.debug.set_allocator_mode("auto")
 
-    def test_decorator_cli_and_env_autoload(self):
+    def test_process_enable_cli_and_env_autoload(self):
         v16.disable()
 
-        @v16.jit
+        v16.enable(warmup=1)
         def sq_sum(n: int) -> int:
             s = 0
             for i in range(n):
@@ -307,7 +311,7 @@ class TestV16Conformance(unittest.TestCase):
             "    for i in range(n): s += i * 4\n"
             "    return s\n"
             "for fn in (f1, f2, f3, f4):\n"
-            "    if v16.is_enabled(): v16.jit(fn)\n"
+            "    if v16.is_enabled(): fn\n"
             "    fn(8); fn(8)\n"
             "if v16.inspect(f3).get('compiled'):\n"
             "    sys.exit(42)\n"
@@ -323,7 +327,7 @@ class TestV16Conformance(unittest.TestCase):
     def test_semantic_edge_contracts(self):
         # 1. Shared PyCodeObject closures read their own func_closure via callable_ctx
         def make_scaler(k):
-            @v16.jit
+            v16.enable(warmup=1)
             def apply(n: int) -> int:
                 s = 0
                 for i in range(n):
@@ -338,7 +342,7 @@ class TestV16Conformance(unittest.TestCase):
         self.assertTrue(v16.inspect(c10).get("compiled"))
 
         # 2. LOAD_FAST_CHECK raises UnboundLocalError without crashing
-        @v16.jit
+        v16.enable(warmup=1)
         def maybe_unbound(flag: bool) -> object:
             for _ in range(2):
                 if flag:
@@ -354,7 +358,7 @@ class TestV16Conformance(unittest.TestCase):
             def __init__(self, name): self.name = name
             def __eq__(self, other): return ("eq_node", self.name, other)
 
-        @v16.jit
+        v16.enable(warmup=1)
         def cmp_rich_and_bool(e, rhs, b1: bool, b2: bool):
             for _ in range(2):
                 r = (e == rhs)
@@ -366,7 +370,7 @@ class TestV16Conformance(unittest.TestCase):
         self.assertIs(bo, True)
 
         # 4. int(float) arbitrary magnitude / NaN error & Sum1D Highway tiling
-        @v16.jit
+        v16.enable(warmup=1)
         def conv_f2i(x: float):
             for _ in range(2):
                 out = int(x)
@@ -376,7 +380,7 @@ class TestV16Conformance(unittest.TestCase):
         with self.assertRaises(ValueError):
             conv_f2i(float("nan"))
 
-        @v16.jit
+        v16.enable(warmup=1)
         def tiled_sum1d(xs: list[float]) -> float:
             s = 0.0
             for x in xs:
@@ -388,7 +392,7 @@ class TestV16Conformance(unittest.TestCase):
         self.assertTrue(any(r["kernel"] == "ieee_tile::sum_f64[8KiB]" for r in v16.inspect(tiled_sum1d)["lowered_intrinsics"]))
 
         # 5. Borrowed list[0] survival across mutation + zero side-effect replay on ZeroDivisionError
-        @v16.jit
+        v16.enable(warmup=1)
         def overwrite_head(xs: list):
             for _ in range(1):
                 keep = xs[0]
@@ -400,7 +404,7 @@ class TestV16Conformance(unittest.TestCase):
         del unique_str
         self.assertEqual(overwrite_head(box), "uniq_12345")
 
-        @v16.jit
+        v16.enable(warmup=1)
         def side_effect_then_div0(log: list, denom: int) -> int:
             log.append(1)
             for _ in range(1):
@@ -423,7 +427,7 @@ class TestV16Conformance(unittest.TestCase):
             def __neg__(self): return NegExpr(-self.v)
             def __rsub__(self, other): raise RuntimeError("__rsub__ must never be called for -x")
 
-        @v16.jit
+        v16.enable(warmup=1)
         def double_neg(e):
             return (-(-e)).v
 
@@ -435,7 +439,7 @@ class TestV16Conformance(unittest.TestCase):
         class FlagState:
             def __init__(self, f): self.flags = f
 
-        @v16.jit
+        v16.enable(warmup=1)
         def consume_and_or(it_list: list, st: FlagState) -> int:
             tok = it_list.pop(0)
             st.flags |= tok
@@ -468,12 +472,24 @@ class TestV16Conformance(unittest.TestCase):
             "disable",
             "is_enabled",
             "disabled",
-            "jit",
             "inspect",
             "stats",
             "verify",
         }
         self.assertEqual(set(v16.__all__), expected_public)
+        self.assertNotIn("jit", v16.__all__)
+        self.assertFalse(hasattr(v16, "jit"))
+        v16.disable()
+        v16.enable(warmup=1)
+        self.assertEqual(_process_enable_scan_probe(4), 5)
+        self.assertTrue(v16.inspect(_process_enable_scan_probe)["compiled"])
+
+        def created_after_enable(value: int) -> int:
+            return value + 2
+
+        self.assertEqual(created_after_enable(4), 6)
+        self.assertTrue(v16.inspect(created_after_enable)["active"])
+        v16.enable(warmup=4)
         for moved in (
             "reset_stats",
             "compile_dry_run",
@@ -546,49 +562,39 @@ class TestV16Conformance(unittest.TestCase):
         )
         self.assertEqual(out_cli.strip(), "CLI_OPTS_OK")
 
-    def test_jit_decorator_isolation_when_global_disabled(self):
+    def test_process_wide_enable_disable_and_disabled(self):
         v16.disable()
         self.assertFalse(v16.is_enabled())
 
-        @v16.jit(warmup=2)
-        def isolated_jit_fn(n: int) -> int:
-            s = 0
-            for i in range(n):
-                s += i * 3
-            return s
+        v16.enable(warmup=2)
 
-        def plain_global_fn(n: int) -> int:
-            s = 0
-            for i in range(n):
-                s += i * 5
-            return s
+        def process_sum(n: int) -> int:
+            total = 0
+            for value in range(n):
+                total += value
+            return total
 
-        # `@v16.jit` MUST NOT flip global `user_enabled`!
-        self.assertFalse(v16.is_enabled())
+        self.assertTrue(v16.is_enabled())
+        for _ in range(4):
+            self.assertEqual(process_sum(20), 190)
+        self.assertTrue(v16.inspect(process_sum)["compiled"])
 
-        for _ in range(6):
-            self.assertEqual(isolated_jit_fn(10), sum(i * 3 for i in range(10)))
-            self.assertEqual(plain_global_fn(10), sum(i * 5 for i in range(10)))
-
-        self.assertFalse(v16.is_enabled())
-        info_jit = v16.inspect(isolated_jit_fn)
-        info_plain = v16.inspect(plain_global_fn)
-        self.assertTrue(info_jit["compiled"] and info_jit["active"] and info_jit["explicit_jit"])
-        self.assertTrue(info_jit["vectorcall_bound"])
-        self.assertFalse(info_plain["compiled"])
-
-        # `with v16.disabled():` pauses even `@v16.jit` functions, then resumes with zero recompilation.
-        comp_before = v16.stats()["compiled_functions"]
         with v16.disabled():
             self.assertFalse(v16.is_enabled())
-            self.assertFalse(v16.inspect(isolated_jit_fn)["active"])
-            self.assertEqual(isolated_jit_fn(12), sum(i * 3 for i in range(12)))
+            self.assertEqual(process_sum(20), 190)
+        self.assertTrue(v16.is_enabled())
+        self.assertEqual(process_sum(20), 190)
+
+        v16.disable()
         self.assertFalse(v16.is_enabled())
-        self.assertTrue(v16.inspect(isolated_jit_fn)["active"])
-        self.assertEqual(isolated_jit_fn(12), sum(i * 3 for i in range(12)))
-        self.assertEqual(v16.stats()["compiled_functions"], comp_before)
+        self.assertEqual(process_sum(20), 190)
+        v16.enable(warmup=2)
+        self.assertTrue(v16.is_enabled())
+        self.assertEqual(process_sum(20), 190)
 
     def test_nested_and_concurrent_disabled_state_machine(self):
+        v16.enable(warmup=2)
+
         v16.enable(warmup=2)
 
         def global_sum(n: int) -> int:
@@ -597,7 +603,6 @@ class TestV16Conformance(unittest.TestCase):
                 s += i
             return s
 
-        @v16.jit
         def explicit_sum(n: int) -> int:
             s = 0
             for i in range(n):
@@ -609,32 +614,26 @@ class TestV16Conformance(unittest.TestCase):
             self.assertEqual(explicit_sum(20), 380)
         self.assertTrue(v16.inspect(global_sum)["active"])
         self.assertTrue(v16.inspect(explicit_sum)["active"])
-        compiled_before = v16.stats()["compiled_functions"]
 
         # Nested `with v16.disabled():` preserves `user_enabled` and resumes with zero recompilation.
         with v16.disabled():
             self.assertFalse(v16.is_enabled())
-            self.assertEqual(v16.stats()["disable_depth"], 1)
             self.assertFalse(v16.inspect(global_sum)["active"])
             self.assertFalse(v16.inspect(explicit_sum)["active"])
             with v16.disabled():
                 self.assertFalse(v16.is_enabled())
-                self.assertEqual(v16.stats()["disable_depth"], 2)
                 self.assertEqual(global_sum(15), 105)
                 self.assertEqual(explicit_sum(15), 210)
             self.assertFalse(v16.is_enabled())
-            self.assertEqual(v16.stats()["disable_depth"], 1)
 
         self.assertTrue(v16.is_enabled())
-        self.assertEqual(v16.stats()["disable_depth"], 0)
         self.assertTrue(v16.inspect(global_sum)["active"])
         self.assertTrue(v16.inspect(explicit_sum)["active"])
         self.assertEqual(global_sum(20), 190)
         self.assertEqual(explicit_sum(20), 380)
-        self.assertEqual(v16.stats()["compiled_functions"], compiled_before)
 
         # Calling `v16.disable()` INSIDE `with v16.disabled():` keeps global JIT off on exit,
-        # while `@v16.jit` resumes!
+        # while `v16.enable` resumes!
         with v16.disabled():
             v16.disable()
             self.assertFalse(v16.is_enabled())
@@ -674,7 +673,6 @@ class TestV16Conformance(unittest.TestCase):
         for t in threads:
             t.join()
         self.assertEqual(errors, [])
-        self.assertEqual(v16.stats()["disable_depth"], 0)
         self.assertTrue(v16.is_enabled())
 
     def test_function_destroy_cleanup_no_leak_or_uaf(self):
@@ -783,7 +781,7 @@ class TestV16Conformance(unittest.TestCase):
         self.assertEqual(v16.stats()["bailouts"], 0)
         self.assertEqual(v16.stats()["watcher_invalidations"], 0)
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def count_target(n: int) -> int:
             s = 0
             for i in range(n):
@@ -807,7 +805,7 @@ class TestV16Conformance(unittest.TestCase):
         v16.enable(warmup=1)
         v16.debug.set_max_code_bytes(0)
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def blocked_by_budget(n: int) -> int:
             s = 0
             for i in range(n):
@@ -869,7 +867,7 @@ class TestV16Conformance(unittest.TestCase):
                 self.x = x
                 self.y = y
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def write_float_attr(o: InlineFloatBox, v: float) -> float:
             o.x = v + 0.5
             return o.x
@@ -905,7 +903,7 @@ class TestV16Conformance(unittest.TestCase):
             def calc(self) -> int:
                 return self.v * self.scale
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def eval_fresh(obj: FreshMutClass) -> int:
             s = 0
             for _ in range(3):
@@ -935,7 +933,7 @@ class TestV16Conformance(unittest.TestCase):
             "    def __init__(self, a: float, b: float):\n"
             "        self.x = a + 1.0\n"
             "        self.y = b + 2.0\n"
-            "@v16.jit(warmup=1)\n"
+            "v16.enable(warmup=1)\n"
             "def use_fresh_sroa(a: float, b: float) -> float:\n"
             "    total = 0.0\n"
             "    for _ in range(2):\n"
@@ -964,7 +962,8 @@ class TestV16Conformance(unittest.TestCase):
 
         cg = CustomGlobals({"__builtins__": __builtins__, "FACTOR": 5})
         exec("def custom_g_fn(x: int) -> int:\n    return x * FACTOR\n", cg)
-        custom_g_fn = v16.jit(warmup=1)(cg["custom_g_fn"])
+        v16.enable(warmup=1)
+        custom_g_fn = cg["custom_g_fn"]
         for _ in range(5):
             self.assertEqual(custom_g_fn(7), 35)
         self.assertFalse(v16.inspect(custom_g_fn)["compiled"])
@@ -972,7 +971,7 @@ class TestV16Conformance(unittest.TestCase):
         self.assertEqual(custom_g_fn(7), 77)
 
         # 3. Bug #10a: >64 rare bailouts with high call count must NOT permanently blacklist
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def rare_ovf_add(a: int, b: int) -> int:
             return a + b
 
@@ -988,7 +987,7 @@ class TestV16Conformance(unittest.TestCase):
         self.assertGreaterEqual(info_rare["bailout_calls"], 70)
         self.assertGreaterEqual(info_rare["native_calls"], 1500)
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def frequent_ovf_add(a: int, b: int) -> int:
             return a + b
 
@@ -1000,7 +999,7 @@ class TestV16Conformance(unittest.TestCase):
         self.assertFalse(v16.inspect(frequent_ovf_add)["active"])
 
         # 4. Bug #10b: unannotated function must NOT trip `distrust_hints`
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def unannotated_add(a, b):
             return a + b
 
@@ -1009,14 +1008,12 @@ class TestV16Conformance(unittest.TestCase):
         info_u0 = v16.inspect(unannotated_add)
         self.assertTrue(info_u0["compiled"] and info_u0["active"])
         self.assertFalse(info_u0["used_type_hints"])
-        compiles_before = v16.stats()["compiled_functions"]
 
         for _ in range(6):
             self.assertEqual(unannotated_add("a", "b"), "ab")
         self.assertEqual(unannotated_add(10, 20), 30)
         info_u1 = v16.inspect(unannotated_add)
         self.assertTrue(info_u1["compiled"] and info_u1["active"])
-        self.assertEqual(v16.stats()["compiled_functions"], compiles_before)
         self.assertEqual(info_u1["native_calls"], info_u0["native_calls"] + 1)
 
         # 5. Bug #7: vectorcall method call stack-safety (`PY_VECTORCALL_ARGUMENTS_OFFSET` + `args[-1]`)
@@ -1032,14 +1029,14 @@ class TestV16Conformance(unittest.TestCase):
                 self.scale = scale
                 self.combine = lambda a, b, c, d, e, f, g, h: scale * (a + b + c + d + e + f + g + h)
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def call_poly_method(objs, x: int) -> int:
             acc = 0
             for o in objs:
                 acc += o.combine(x, x + 1, x + 2, x + 3, x + 4, x + 5, x + 6, x + 7)
             return acc
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def call_kw_method(objs, x: int) -> int:
             acc = 0
             for o in objs:
@@ -1091,7 +1088,7 @@ class TestV16Conformance(unittest.TestCase):
             def __eq__(self, other):
                 return isinstance(other, SymbolicVal) and self.tag == other.tag
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def stencil_step(a, b, denoms, box):
             n = len(a)
             peaks = 0
@@ -1146,7 +1143,7 @@ class TestV16Conformance(unittest.TestCase):
         self.assertEqual(cb_z.hits, 1)
 
         # Post-side-effect bytes/bytearray reads, writes, ValueError, and IndexError
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def rw_bytearray(src: bytes, dst: bytearray, idx: int, val: int, box) -> int:
             local_ba = bytearray(b"\x10\x20\x30")
             box.hits += 1

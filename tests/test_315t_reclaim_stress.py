@@ -325,7 +325,7 @@ class TestReclaimAndWatcherStress(unittest.TestCase):
     def test_exact_multithread_native_calls_across_thread_exit(self) -> None:
         v16.disable()
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def isolated_counter(n: int) -> int:
             s = 0
             for i in range(n):
@@ -358,14 +358,14 @@ class TestReclaimAndWatcherStress(unittest.TestCase):
 
     def test_inlined_callee_func_subscribers_invalidation(self) -> None:
         """F-05: mutating inlined callee __defaults__ or __code__ invalidates caller."""
-        # Case 1: standalone @v16.jit (callee NOT tracked in funcs_!)
+        # Case 1: standalone v16.enable (callee NOT tracked in funcs_!)
         v16.disable()
         ns: dict[str, object] = {}
         exec(
             "import v16\n"
             "def leaf(x, k=10):\n"
             "    return x + k\n"
-            "@v16.jit(warmup=1)\n"
+            "v16.enable(warmup=1)\n"
             "def entry(n):\n"
             "    s = 0\n"
             "    for i in range(n):\n"
@@ -480,9 +480,11 @@ class TestReclaimAndWatcherStress(unittest.TestCase):
             "    return s\n",
             shared_g,
         )
-        fn_alt = v16.jit(warmup=1)(shared_g["use_abs"])
+        v16.enable(warmup=1)
+        fn_alt = shared_g["use_abs"]
         shared_g["__builtins__"] = stock_builtins
-        fn_stock = v16.jit(warmup=1)(types.FunctionType(fn_alt.__code__, shared_g))
+        v16.enable(warmup=1)
+        fn_stock = types.FunctionType(fn_alt.__code__, shared_g)
         self.assertIs(fn_stock.__globals__, fn_alt.__globals__)
         self.assertIsNot(fn_stock.__builtins__, fn_alt.__builtins__)
         self.assertEqual(fn_stock(4), 4)
@@ -575,7 +577,7 @@ class TestReclaimAndWatcherStress(unittest.TestCase):
 
         # 1. Direct stale-stub call: invoke fn2's active EntryStub[S] passing fn1 (same globals,
         # same builtins, same arity=1, DIFFERENT func_code) — both untracked & compiled fn1!
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def fn2(n: int) -> int:
             s = 0
             for i in range(n):
@@ -588,7 +590,7 @@ class TestReclaimAndWatcherStress(unittest.TestCase):
                 s += i + 1
             return s
 
-        @v16.jit(warmup=1)
+        v16.enable(warmup=1)
         def fn1_compiled(n: int) -> int:
             s = 0
             for i in range(n):
@@ -632,7 +634,8 @@ class TestReclaimAndWatcherStress(unittest.TestCase):
                 ns_shared,
                 ns_tmp,
             )
-            f = v16.jit(warmup=1)(ns_tmp[f"ephem_{k}"])
+            v16.enable(warmup=1)
+            f = ns_tmp[f"ephem_{k}"]
             self.assertEqual(f(4), sum(i + 5000 + k for i in range(4)))
             self.assertEqual(f(4), sum(i + 5000 + k for i in range(4)))
             captured_stubs.add(cwheel_probe.capture_vectorcall(f))
@@ -656,7 +659,8 @@ class TestReclaimAndWatcherStress(unittest.TestCase):
                 ns_shared,
                 ns_tmp2,
             )
-            f2 = v16.jit(warmup=1)(ns_tmp2[f"reused_{k}"])
+            v16.enable(warmup=1)
+            f2 = ns_tmp2[f"reused_{k}"]
             self.assertEqual(f2(4), sum(i + 9000 + k for i in range(4)))
             self.assertEqual(f2(4), sum(i + 9000 + k for i in range(4)))
             vc2 = cwheel_probe.capture_vectorcall(f2)
@@ -696,7 +700,8 @@ class TestReclaimAndWatcherStress(unittest.TestCase):
                 f"    return s\n",
                 ns,
             )
-            f = v16.jit(warmup=1)(ns[f"cc_unit_{k}"])
+            v16.enable(warmup=1)
+            f = ns[f"cc_unit_{k}"]
             self.assertEqual(f(5), sum(i + k for i in range(5)))
             self.assertTrue(v16.inspect(f)["active"])
             fns.append((k, f))

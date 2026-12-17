@@ -5,7 +5,7 @@ Interface contract:
     compilation, push-invalidated `WatcherGraph`, sharded execution counters, and epoch
     reclamation.
   - Caller contract: `enable()`, `disable()`, and `disabled()` are process-wide (thread-safe
-    on CPython 3.15t); `@jit` is strictly function-scoped and never mutates global state.
+    on CPython 3.15t).
   - Failure semantics: unsupported functions execute identically in stock CPython; `verify()`
     raises `AssertionError` on any backend asymmetry, `nop` emission, semantic divergence, or
     refcount drift without mutating global JIT configuration.
@@ -29,7 +29,6 @@ from ._options import (
     parse_env_options as _parse_env_options,
     validate_bool as _validate_bool,
     validate_enable_options as _validate_enable_options,
-    validate_warmup as _validate_warmup,
 )
 from ._v16 import (
     _begin_verify,
@@ -40,7 +39,6 @@ from ._v16 import (
     disable as _disable,
     enable as _enable,
     inspect as _inspect,
-    instrument as _instrument,
     is_enabled as _is_enabled,
     stats as _stats,
 )
@@ -51,7 +49,6 @@ __all__ = [
     "disable",
     "is_enabled",
     "disabled",
-    "jit",
     "inspect",
     "stats",
     "verify",
@@ -68,11 +65,16 @@ def enable(
     opts = _validate_enable_options(
         warmup=warmup, type_hints=type_hints, parallel_loops=parallel_loops
     )
-    _enable(warmup=opts.warmup, type_hints=opts.type_hints, parallel_loops=opts.parallel_loops)
+    _enable(
+        warmup=opts.warmup,
+        type_hints=opts.type_hints,
+        parallel_loops=opts.parallel_loops,
+        caller_globals=sys._getframe(1).f_globals,
+    )
 
 
 def disable() -> None:
-    """Disable process-wide V16 native JIT (function-scoped `@v16.jit` stays active)."""
+    """Disable process-wide V16 native JIT."""
     _disable()
 
 
@@ -89,27 +91,6 @@ def disabled() -> Iterator[None]:
         yield
     finally:
         _exit_disabled()
-
-
-def jit(
-    fn: Any = None,
-    *,
-    warmup: int | None = None,
-    type_hints: bool | None = None,
-) -> Any:
-    """Function-scoped decorator marking one Python function for V16 compilation.
-
-    Never mutates global `enable()` / `disable()` state or global thresholds.
-    """
-    w = _validate_warmup(warmup, allow_none=True)
-    th = _validate_bool(type_hints, "type_hints", allow_none=True)
-    w_arg = -1 if w is None else w
-    th_arg = -1 if th is None else (1 if th else 0)
-
-    def _wrap(f: Any) -> Any:
-        return _instrument(f, warmup=w_arg, type_hints=th_arg)
-
-    return _wrap(fn) if fn is not None else _wrap
 
 
 def inspect(fn: Any) -> dict[str, Any]:
@@ -154,7 +135,7 @@ def verify(
 
     1. Cross-compiles `fn` to both `arm64` and `x86_64`, verifying IR parity and zero `nop`s.
     2. Runs stock CPython oracle under `with v16.disabled():`.
-    3. Instruments `fn` strictly function-scoped, runs `runs` invocations, and verifies
+    3. Verifies `fn` under process-wide JIT policy, runs `runs` invocations, and checks
        result equivalence and `sys.getrefcount` invariance before restoring `fn`'s binding.
     4. When `thorough=True`, also cross-verifies `type_hints=False`, checks mutated container
        argument parity, and verifies `with v16.disabled():` toggle invariance.

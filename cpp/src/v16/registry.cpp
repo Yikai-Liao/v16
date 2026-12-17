@@ -2,6 +2,7 @@
 #include "registry.hpp"
 
 #include "runtime_bridge.hpp"
+#include "vectorcall_dispatch.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -57,6 +58,9 @@ int                      dict_watcher                                           
 int                      type_watcher                                               = -1;
 int                      function_watcher                                           = -1;
 bool                     shards_reserved                                            = false;
+std::atomic<bool>        process_enabled{false};
+std::atomic<int32_t>     process_warmup{-1};
+std::atomic<bool>        verification_allowed{true};
 
 /// Publishes a vectorcall target using the appropriate CPython ABI path.
 void publish_vectorcall_impl(PyFunctionObject* fn, vectorcallfunc target) noexcept {
@@ -189,6 +193,8 @@ int function_changed(PyFunction_WatchEvent event, PyFunctionObject* fn, PyObject
         DeferredReleaseBatch batch;
         detach_meta_into_batch(meta, batch);
         drain_deferred_releases(batch);
+    } else if (event == PyFunction_EVENT_CREATE && process_jit_enabled()) {
+        (void)register_process_function(fn);
     } else if (
         event == PyFunction_EVENT_MODIFY_CODE || event == PyFunction_EVENT_MODIFY_DEFAULTS
         || event == PyFunction_EVENT_MODIFY_KWDEFAULTS
@@ -247,6 +253,27 @@ struct ThreadSlotRegistration {
 };
 
 }   // namespace
+
+bool process_jit_enabled() noexcept { return process_enabled.load(std::memory_order_acquire); }
+
+bool process_verification_allowed() noexcept {
+    return verification_allowed.load(std::memory_order_acquire);
+}
+
+void set_process_jit_enabled(bool enabled, int32_t warmup, bool allow_verification) noexcept {
+    if (warmup >= 0) process_warmup.store(warmup, std::memory_order_relaxed);
+    verification_allowed.store(allow_verification, std::memory_order_release);
+    process_enabled.store(enabled, std::memory_order_release);
+}
+
+FnMeta* register_process_function(PyFunctionObject* fn) noexcept {
+    auto* meta = ensure_fn_meta_fast(fn, &jit_vectorcall_meta, &py_vectorcall_trampoline);
+    if (meta != nullptr) {
+        const int32_t warmup = process_warmup.load(std::memory_order_relaxed);
+        if (warmup >= 0) meta->warmup_override.store(warmup, std::memory_order_relaxed);
+    }
+    return meta;
+}
 
 /// Sum legacy and striped native-call counters.
 uint64_t FnMeta::total_native_calls() const noexcept {

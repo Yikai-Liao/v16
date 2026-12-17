@@ -27,6 +27,38 @@ std::atomic<int64_t>  compile_fuel{-1};
 std::atomic<int64_t>  max_code_bytes{-1};
 std::atomic<int>      allocator_mode{0};
 
+void sync_process_state() {
+    const bool no_disabled_scope = disabled_depth.load() == 0;
+    set_process_jit_enabled(enabled.load() && no_disabled_scope, -1, no_disabled_scope);
+}
+
+void register_dict_functions(PyObject* dict, int32_t warmup) {
+    if (!PyDict_Check(dict)) return;
+    PyObject * key, *value;
+    Py_ssize_t pos = 0;
+    while (PyDict_Next(dict, &pos, &key, &value)) {
+        if (!PyFunction_Check(value)) continue;
+        auto* meta = register_process_function(reinterpret_cast<PyFunctionObject*>(value));
+        if (meta != nullptr && warmup >= 0)
+            meta->warmup_override.store(warmup, std::memory_order_relaxed);
+    }
+}
+
+void register_imported_functions(int32_t warmup, PyObject* caller_globals) {
+    PyObject*  modules = PyImport_GetModuleDict();
+    PyObject * key, *module;
+    Py_ssize_t pos = 0;
+    while (PyDict_Next(modules, &pos, &key, &module)) {
+        if (!PyModule_Check(module)) continue;
+        PyObject* dict = PyModule_GetDict(module);
+        if (dict != nullptr) register_dict_functions(dict, warmup);
+    }
+    PyObject* globals = PyEval_GetGlobals();
+    if (globals != nullptr) register_dict_functions(globals, warmup);
+    if (caller_globals != nullptr && caller_globals != globals)
+        register_dict_functions(caller_globals, warmup);
+}
+
 /// Return process-wide JIT state.
 PyObject* is_enabled(PyObject*, PyObject*) {
     return PyBool_FromLong(enabled.load() && disabled_depth.load() == 0);
@@ -34,30 +66,44 @@ PyObject* is_enabled(PyObject*, PyObject*) {
 
 /// Enable process-wide JIT policy.
 PyObject* enable(PyObject*, PyObject* args, PyObject* kwargs) {
-    static const char* keys[]         = {"warmup", "type_hints", "parallel_loops", nullptr};
+    static const char* keys[]
+        = {"warmup", "type_hints", "parallel_loops", "caller_globals", nullptr};
     unsigned long long warmup         = 8;
     int                type_hints     = 1;
     int                parallel_loops = 0;
+    PyObject*          caller_globals = nullptr;
     if (!PyArg_ParseTupleAndKeywords(
-            args, kwargs, "|Kpp", const_cast<char**>(keys), &warmup, &type_hints, &parallel_loops
+            args,
+            kwargs,
+            "|KppO",
+            const_cast<char**>(keys),
+            &warmup,
+            &type_hints,
+            &parallel_loops,
+            &caller_globals
         ))
         return nullptr;
     (void)warmup;
     (void)type_hints;
     (void)parallel_loops;
     enabled.store(true);
+    set_process_jit_enabled(true, static_cast<int32_t>(warmup));
+    sync_process_state();
+    register_imported_functions(static_cast<int32_t>(warmup), caller_globals);
     Py_RETURN_NONE;
 }
 
 /// Disable process-wide JIT policy.
 PyObject* disable(PyObject*, PyObject*) {
     enabled.store(false);
+    sync_process_state();
     Py_RETURN_NONE;
 }
 
 /// Enter the re-entrant disabled context.
 PyObject* enter_disabled(PyObject*, PyObject*) {
     disabled_depth.fetch_add(1);
+    sync_process_state();
     Py_RETURN_NONE;
 }
 
@@ -68,27 +114,8 @@ PyObject* exit_disabled(PyObject*, PyObject*) {
         return nullptr;
     }
     disabled_depth.fetch_sub(1);
+    sync_process_state();
     Py_RETURN_NONE;
-}
-
-/// Instrument a Python function for scalar PrimIR compilation.
-PyObject* instrument(PyObject*, PyObject* args, PyObject* kwargs) {
-    static const char* keys[] = {"fn", "warmup", "type_hints", nullptr};
-    PyObject*          fn     = nullptr;
-    int                warmup = -1;
-    int                hints  = -1;
-    if (!PyArg_ParseTupleAndKeywords(
-            args, kwargs, "O|ii", const_cast<char**>(keys), &fn, &warmup, &hints
-        ))
-        return nullptr;
-    (void)hints;
-    if (!PyFunction_Check(fn)) {
-        PyErr_SetString(PyExc_TypeError, "instrument expects a Python function");
-        return nullptr;
-    }
-    if (instrument_function(reinterpret_cast<PyFunctionObject*>(fn), warmup) == nullptr)
-        return PyErr_NoMemory();
-    return Py_NewRef(fn);
 }
 
 /// Begin verify-mode instrumentation and return a restoration token.
@@ -97,11 +124,23 @@ PyObject* begin_verify(PyObject*, PyObject* fn) {
         PyErr_SetString(PyExc_TypeError, "expected a Python function");
         return nullptr;
     }
+    auto* meta = register_process_function(reinterpret_cast<PyFunctionObject*>(fn));
+    if (meta == nullptr) return PyErr_NoMemory();
+    meta->verifying.store(true, std::memory_order_release);
     return Py_BuildValue("(iiiiL)", 0, 0, -1, -1, 0LL);
 }
 
 /// End verify-mode instrumentation.
-PyObject* end_verify(PyObject*, PyObject*) { Py_RETURN_NONE; }
+PyObject* end_verify(PyObject*, PyObject* args) {
+    PyObject *fn, *token;
+    if (!PyArg_ParseTuple(args, "OO", &fn, &token)) return nullptr;
+    (void)token;
+    if (PyFunction_Check(fn)) {
+        auto* meta = lookup_fn_meta(reinterpret_cast<PyFunctionObject*>(fn));
+        if (meta != nullptr) meta->verifying.store(false, std::memory_order_release);
+    }
+    Py_RETURN_NONE;
+}
 
 /// Return the requested function's current registry state.
 PyObject* inspect(PyObject*, PyObject* fn) {
@@ -125,7 +164,7 @@ PyObject* inspect(PyObject*, PyObject* fn) {
             )
         )
     );
-    PyDict_SetItemString(out, "active", PyBool_FromLong(meta != nullptr));
+    PyDict_SetItemString(out, "active", PyBool_FromLong(meta != nullptr && process_jit_enabled()));
     PyDict_SetItemString(out, "explicit_jit", PyBool_FromLong(meta != nullptr));
     PyDict_SetItemString(out, "vectorcall_bound", PyBool_FromLong(meta != nullptr));
     PyDict_SetItemString(
@@ -312,10 +351,6 @@ PyMethodDef methods[]
        {"is_enabled", is_enabled, METH_NOARGS, "Return JIT policy state."},
        {"_enter_disabled", enter_disabled, METH_NOARGS, "Suspend JIT policy."},
        {"_exit_disabled", exit_disabled, METH_NOARGS, "Resume JIT policy."},
-       {"instrument",
-        _PyCFunction_CAST(instrument),
-        METH_VARARGS | METH_KEYWORDS,
-        "Instrument function."},
        {"_begin_verify", begin_verify, METH_O, "Begin verification."},
        {"_end_verify", end_verify, METH_VARARGS, "End verification."},
        {"inspect", inspect, METH_O, "Inspect function."},
@@ -356,7 +391,10 @@ PyMODINIT_FUNC PyInit__v16() {
         return nullptr;
     }
 #endif
-    if (module != nullptr) v16::py::init_registry_watchers();
+    if (module != nullptr) {
+        v16::py::init_registry_watchers();
+        v16::py::set_warmup_compile_hook(&v16::py::try_compile_and_install_sig);
+    }
     return module;
 }
 

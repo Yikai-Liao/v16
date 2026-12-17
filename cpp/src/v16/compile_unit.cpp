@@ -10,10 +10,10 @@
 
 #include "lift_py315.hpp"
 #include "runtime_bridge.hpp"
+#include "vectorcall_dispatch.hpp"
 #include "substrate/arch_traits.hpp"
 #include "substrate/prim/lower.hpp"
 #include "substrate/runtime/arena.hpp"
-#include "vectorcall_dispatch.hpp"
 
 namespace v16::py {
 namespace {
@@ -184,15 +184,6 @@ bool compile_signature(
 }
 
 }   // namespace
-
-/// Register a Python function and configure its optional warmup override.
-FnMeta* instrument_function(PyFunctionObject* fn, int32_t warmup_override) noexcept {
-    auto* meta = ensure_fn_meta_fast(fn, &jit_vectorcall_meta, &py_vectorcall_trampoline);
-    if (meta != nullptr && warmup_override >= 0)
-        meta->warmup_override.store(warmup_override, std::memory_order_relaxed);
-    set_warmup_compile_hook(&try_compile_and_install_sig);
-    return meta;
-}
 
 /// Compile and install a signature, suppressing duplicate concurrent attempts.
 bool try_compile_and_install_sig(FnMeta* meta, std::span<const prim::val_rep> param_reps) noexcept {

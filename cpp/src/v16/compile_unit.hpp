@@ -14,11 +14,6 @@
 
 namespace v16::py {
 
-/// Register a Python function with the native warmup dispatcher after init_registry_watchers.
-[[nodiscard]] FnMeta* instrument_function(
-    PyFunctionObject* fn, int32_t warmup_override = -1
-) noexcept;
-
 /// Compile the requested scalar signature and install it in a free SigSlot.
 [[nodiscard]] bool try_compile_and_install_sig(
     FnMeta* meta, std::span<const prim::val_rep> param_reps
