@@ -1217,11 +1217,20 @@ void serialize_deopt_meta(const MachProgram& prog, const AllocPlan& plan, bool i
     }
     uint8_t* dst = raw_cp_base + static_cast<size_t>(prog.deopt_meta_cp_start) * sizeof(uint64_t);
     deopt_meta_header hdr{
-        .spill_fn_addr = prog.deopt_spill_fn_addr,
+        .spill_fn_addr  = prog.deopt_spill_fn_addr,
         .spill_ctx_addr = prog.deopt_spill_ctx_addr,
-        .spill_bias = spill_bias,
-        .site_count = static_cast<uint16_t>(prog.deopt_plans.size()),
-        .is_x86_64 = static_cast<uint8_t>(is_x86_64 ? 1u : 0u),
+        .spill_bias     = spill_bias,
+        .host_res_off
+        = (prog.deopt_frame_flags & DEOPT_FRAME_HAS_HOST_RES) ?
+              (scratch_bias + prog.resolve_slot_offset(prog.deopt_host_res_slot_off)) :
+              0,
+        .out_ptr_home_off
+        = (prog.deopt_frame_flags & DEOPT_FRAME_HAS_OUT_PTR) ?
+              (scratch_bias + prog.resolve_slot_offset(prog.deopt_out_ptr_slot_off)) :
+              0,
+        .site_count  = static_cast<uint16_t>(prog.deopt_plans.size()),
+        .is_x86_64   = static_cast<uint8_t>(is_x86_64 ? 1u : 0u),
+        .frame_flags = prog.deopt_frame_flags,
     };
     std::memcpy(dst, &hdr, sizeof(hdr));
     dst += sizeof(hdr);

@@ -2942,6 +2942,62 @@ void test_mach_differential_oracle() {
         }
     }
 
+    // Verify live host-resume storage and caller output pointers during frame spill.
+    {
+        struct Output {
+            uint64_t value = 0;
+        };
+        struct SpillContext {
+            uint64_t observed = 0;
+        };
+        auto spill = +[](const deopt_spill_frame* frame, void* raw) -> uint32_t {
+            auto* ctx = static_cast<SpillContext*>(raw);
+            std::memcpy(&ctx->observed, frame->host_res_base, sizeof(ctx->observed));
+            static_cast<Output*>(frame->call_out)->value = ctx->observed + 1u;
+            return 0;
+        };
+        dct8::lexical_scope scope;
+        compile_arena       arena(scope);
+        MachProgram         p(arena);
+        p.num_params              = 1;
+        const uint16_t  out_arg   = p.new_vreg(VRegBank::Gpr64);
+        const FrameSlot host_res  = p.alloc_slot(64);
+        const FrameSlot out_home  = p.alloc_slot(8);
+        const uint16_t  host_addr = p.slot_addr(host_res);
+        const uint16_t  value     = p.imm_i64(0x123456789abcdef0LL);
+        p.st_i64(host_addr, 0, value);
+        const uint16_t out_addr = p.slot_addr(out_home);
+        p.st_i64(out_addr, 0, out_arg);
+        p.deopt_host_res_slot_off = host_res.offset;
+        p.deopt_out_ptr_slot_off  = out_home.offset;
+        p.deopt_frame_flags
+            = DEOPT_FRAME_SPILL_V2 | DEOPT_FRAME_HAS_HOST_RES | DEOPT_FRAME_HAS_OUT_PTR;
+        SpillContext context{};
+        p.deopt_spill_fn_addr  = reinterpret_cast<uintptr_t>(spill);
+        p.deopt_spill_ctx_addr = reinterpret_cast<uintptr_t>(&context);
+        const uint32_t plan    = p.add_deopt_plan(4u, 2u, 0u, {});
+        V16_CHECK(plan != UINT32_MAX && p.finalize_deopt_meta());
+        p.emit_deopt_spill(plan);
+        p.emit(MachInst{.op = MachOp::RetI64, .lhs = value});
+        verify_dual_isa_zero_nop(p);
+        ExecutableCode code = mat1(compile_mach_program(p, host_arch(), nullptr), "live_spill");
+        V16_CHECK(code.valid());
+        Output             oracle_out{};
+        const uint64_t     args[] = {reinterpret_cast<uintptr_t>(&oracle_out)};
+        const OracleResult oracle = eval_mach_program_oracle(p, args, opts);
+        V16_CHECK(oracle.ok && context.observed == 0x123456789abcdef0ULL);
+        V16_CHECK(oracle_out.value == context.observed + 1u);
+        context = SpillContext{};
+        Output jit_out{};
+        using SpillFn        = int64_t (*)(Output*);
+        const int64_t result = code.entry_as<SpillFn>()(&jit_out);
+        V16_CHECK(result == static_cast<int64_t>(0x123456789abcdef0ULL));
+        V16_CHECK(context.observed == 0x123456789abcdef0ULL);
+        V16_CHECK(jit_out.value == context.observed + 1u);
+        ++total_runs;
+        ++total_progs;
+    }
+
     // Exercise MemBarrier (acquire, release, and seq_cst) across Dual-ISA + Oracle.
     {
         dct8::lexical_scope scope;
