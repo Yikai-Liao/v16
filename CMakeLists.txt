@@ -501,18 +501,6 @@ if(V16_BUILD_PYEXT)
             "import py_manifest_probe; py_manifest_probe.run_all_tests()")
         set_tests_properties(py_manifest_tests PROPERTIES
             ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python")
-        Python_add_library(py_runtime_bridge_probe MODULE WITH_SOABI
-            cpp/src/v16/runtime_bridge.cpp cpp/tests/test_py_runtime_bridge.cpp)
-        v16_apply_warnings(py_runtime_bridge_probe)
-        target_include_directories(py_runtime_bridge_probe PRIVATE cpp/include cpp/src/v16)
-        target_link_libraries(py_runtime_bridge_probe PRIVATE v16_substrate dct8::dct8 Threads::Threads)
-        target_compile_options(py_runtime_bridge_probe PRIVATE -UPy_BUILD_CORE)
-        set_target_properties(py_runtime_bridge_probe PROPERTIES
-            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python")
-        add_test(NAME py_runtime_bridge_tests COMMAND "${Python_EXECUTABLE}" -c
-            "import py_runtime_bridge_probe; py_runtime_bridge_probe.run_all_tests()")
-        set_tests_properties(py_runtime_bridge_tests PROPERTIES
-            ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python")
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/v16/runtime/island.hpp")
             Python_add_library(py_manifest_fallback_probe MODULE WITH_SOABI
                 ${_v16_manifest_probe_srcs})
@@ -531,6 +519,22 @@ if(V16_BUILD_PYEXT)
                 ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python")
         endif()
     endif()
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/v16/runtime_bridge.cpp" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_py_runtime_bridge.cpp")
+    Python_add_library(py_runtime_bridge_probe MODULE WITH_SOABI
+        cpp/src/v16/runtime_bridge.cpp cpp/tests/test_py_runtime_bridge.cpp)
+    v16_apply_warnings(py_runtime_bridge_probe)
+    target_include_directories(py_runtime_bridge_probe PRIVATE cpp/include cpp/src/v16)
+    target_link_libraries(py_runtime_bridge_probe PRIVATE v16_substrate dct8::dct8 Threads::Threads)
+    target_compile_options(py_runtime_bridge_probe PRIVATE -UPy_BUILD_CORE)
+    set_target_properties(py_runtime_bridge_probe PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python")
+    add_test(NAME py_runtime_bridge_tests COMMAND "${Python_EXECUTABLE}" -c
+        "import py_runtime_bridge_probe; py_runtime_bridge_probe.run_all_tests()")
+    set_tests_properties(py_runtime_bridge_tests PROPERTIES
+        ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python")
 endif()
 
 if(NOT V16_BUILD_PYEXT)

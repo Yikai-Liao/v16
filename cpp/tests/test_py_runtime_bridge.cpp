@@ -197,5 +197,13 @@ static PyMethodDef methods[]
        {"_cs_worker", cs_worker, METH_VARARGS, "Exercise critical sections on a Python thread."},
        {nullptr, nullptr, 0, nullptr}};
 static PyModuleDef module
-    = {PyModuleDef_HEAD_INIT, "py_runtime_bridge_probe", nullptr, -1, methods};
+    = {PyModuleDef_HEAD_INIT,
+       "py_runtime_bridge_probe",
+       nullptr,
+       -1,
+       methods,
+       nullptr,
+       nullptr,
+       nullptr,
+       nullptr};
 PyMODINIT_FUNC PyInit_py_runtime_bridge_probe() { return PyModule_Create(&module); }
