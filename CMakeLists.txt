@@ -374,6 +374,7 @@ if(V16_BUILD_PYEXT)
         ${_V16_SRC_DIR}/direct_dispatch.cpp
         ${_V16_SRC_DIR}/watcher_graph.cpp
         ${_V16_SRC_DIR}/runtime_bridge.cpp
+        ${_V16_SRC_DIR}/registry.cpp
         ${_V16_SRC_DIR}/jit_dispatch.cpp
     )
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_v16_tu}")
@@ -518,6 +519,21 @@ if(V16_BUILD_PYEXT)
             set_tests_properties(py_manifest_fallback_tests PROPERTIES
                 ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python")
         endif()
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_py_registry.cpp")
+        Python_add_library(py_registry_probe MODULE WITH_SOABI
+            cpp/src/v16/registry.cpp cpp/tests/test_py_registry.cpp)
+        v16_apply_warnings(py_registry_probe)
+        target_include_directories(py_registry_probe PRIVATE cpp/include cpp/src/v16)
+        target_link_libraries(py_registry_probe PRIVATE v16_substrate stria::stria Threads::Threads)
+        target_compile_options(py_registry_probe PRIVATE -UPy_BUILD_CORE)
+        set_target_properties(py_registry_probe PROPERTIES
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python")
+        add_test(NAME py_registry_tests COMMAND "${Python_EXECUTABLE}" -c
+            "import py_registry_probe; py_registry_probe.run_all_tests()")
+        set_tests_properties(py_registry_tests PROPERTIES
+            ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python")
     endif()
 endif()
 
