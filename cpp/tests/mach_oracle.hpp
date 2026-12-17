@@ -667,12 +667,45 @@ inline bool exec_mach_op<MachOp::DeoptSpill>(OracleFrame& f, const MachInst& ins
         }
     }
     if (f.prog->deopt_spill_fn_addr != 0ULL) {
-        using spill_cb_t = int32_t (*)(uint32_t, uint32_t, const v16_val_slot*, uint32_t, void*);
-        const auto fn =
-            reinterpret_cast<spill_cb_t>(static_cast<uintptr_t>(f.prog->deopt_spill_fn_addr));
         auto* ctx = reinterpret_cast<void*>(static_cast<uintptr_t>(f.prog->deopt_spill_ctx_addr));
-        (void)fn(pl.cp_id, pl.fault_kind, slots.empty() ? nullptr : slots.data(),
-                 pl.spill_len, ctx);
+        if ((f.prog->deopt_frame_flags & DEOPT_FRAME_SPILL_V2) != 0u) {
+            const auto* frame_base = reinterpret_cast<const uint8_t*>(f.stack_words.data());
+            void*       host_res
+                = (f.prog->deopt_frame_flags & DEOPT_FRAME_HAS_HOST_RES) ?
+                      const_cast<uint8_t*>(
+                          frame_base + f.prog->resolve_slot_offset(f.prog->deopt_host_res_slot_off)
+                      ) :
+                      nullptr;
+            void* call_out = nullptr;
+            if (f.prog->deopt_frame_flags & DEOPT_FRAME_HAS_OUT_PTR) {
+                std::memcpy(
+                    &call_out,
+                    frame_base + f.prog->resolve_slot_offset(f.prog->deopt_out_ptr_slot_off),
+                    sizeof(call_out)
+                );
+            }
+            deopt_spill_frame frame{
+                slots.empty() ? nullptr : slots.data(),
+                frame_base,
+                host_res,
+                call_out,
+                pl.cp_id,
+                pl.fault_kind,
+                pl.spill_len,
+                0u
+            };
+            auto fn = reinterpret_cast<deopt_frame_spill_cb_t>(
+                static_cast<uintptr_t>(f.prog->deopt_spill_fn_addr)
+            );
+            (void)fn(&frame, ctx);
+        } else {
+            using spill_cb_t
+                = int32_t (*)(uint32_t, uint32_t, const v16_val_slot*, uint32_t, void*);
+            auto fn
+                = reinterpret_cast<spill_cb_t>(static_cast<uintptr_t>(f.prog->deopt_spill_fn_addr));
+            (void
+            )fn(pl.cp_id, pl.fault_kind, slots.empty() ? nullptr : slots.data(), pl.spill_len, ctx);
+        }
     }
     return true;
 }

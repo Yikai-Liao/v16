@@ -270,10 +270,33 @@ extern "C" void v16_run_deopt_spill_trampoline(const uint8_t* meta_ptr,
         }
     }
 
-    using spill_cb_t = int32_t (*)(uint32_t, uint32_t, const v16_val_slot*, uint32_t, void*);
-    const auto fn = reinterpret_cast<spill_cb_t>(static_cast<uintptr_t>(hdr.spill_fn_addr));
     auto* ctx = reinterpret_cast<void*>(static_cast<uintptr_t>(hdr.spill_ctx_addr));
-    (void)fn(site.cp_id, site.fault_kind, live_slots, site.spill_len, ctx);
+    if ((hdr.frame_flags & DEOPT_FRAME_SPILL_V2) != 0u) {
+        void* host_res = (hdr.frame_flags & DEOPT_FRAME_HAS_HOST_RES) ?
+                             const_cast<uint8_t*>(frame_base + hdr.host_res_off) :
+                             nullptr;
+        void* call_out = nullptr;
+        if (hdr.frame_flags & DEOPT_FRAME_HAS_OUT_PTR) {
+            std::memcpy(&call_out, frame_base + hdr.out_ptr_home_off, sizeof(call_out));
+        }
+        deopt_spill_frame frame{
+            live_slots,
+            frame_base,
+            host_res,
+            call_out,
+            site.cp_id,
+            site.fault_kind,
+            site.spill_len,
+            0u
+        };
+        auto fn
+            = reinterpret_cast<deopt_frame_spill_cb_t>(static_cast<uintptr_t>(hdr.spill_fn_addr));
+        (void)fn(&frame, ctx);
+    } else {
+        using spill_cb_t = int32_t (*)(uint32_t, uint32_t, const v16_val_slot*, uint32_t, void*);
+        auto fn          = reinterpret_cast<spill_cb_t>(static_cast<uintptr_t>(hdr.spill_fn_addr));
+        (void)fn(site.cp_id, site.fault_kind, live_slots, site.spill_len, ctx);
+    }
 }
 
 void fill_trap_bytes(uint8_t* dst, size_t bytes) noexcept {

@@ -30,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include "substrate/abi.hpp"
 #include "substrate/arch_traits.hpp"
 #include "substrate/runtime/arena.hpp"
 
@@ -178,15 +179,34 @@ enum class deopt_loc_kind : uint8_t {
     frame_addr = 4,
 };
 
+inline constexpr uint8_t DEOPT_FRAME_HAS_HOST_RES = 1u << 0;
+inline constexpr uint8_t DEOPT_FRAME_HAS_OUT_PTR  = 1u << 1;
+inline constexpr uint8_t DEOPT_FRAME_SPILL_V2     = 1u << 2;
+
 struct alignas(8) deopt_meta_header {
-    uint64_t spill_fn_addr  = 0;
+    uint64_t spill_fn_addr    = 0;
     uint64_t spill_ctx_addr = 0;
-    int32_t  spill_bias     = 0;
-    uint16_t site_count     = 0;
-    uint8_t  is_x86_64      = 0;
-    uint8_t  reserved_u8    = 0;
+    int32_t  spill_bias       = 0;
+    int32_t  host_res_off     = 0;
+    int32_t  out_ptr_home_off = 0;
+    uint16_t site_count       = 0;
+    uint8_t  is_x86_64        = 0;
+    uint8_t  frame_flags      = 0;
 };
-static_assert(sizeof(deopt_meta_header) == 24);
+static_assert(sizeof(deopt_meta_header) == 32);
+
+struct deopt_spill_frame {
+    const v16_val_slot* live_slots    = nullptr;
+    const uint8_t*      frame_base    = nullptr;
+    void*               host_res_base = nullptr;
+    void*               call_out      = nullptr;
+    uint32_t            cutpoint_id   = 0;
+    uint32_t            fault_kind    = 0;
+    uint32_t            slot_count    = 0;
+    uint32_t            reserved_u32  = 0;
+};
+static_assert(sizeof(deopt_spill_frame) == 48);
+using deopt_frame_spill_cb_t = uint32_t (*)(const deopt_spill_frame* frame, void* ctx);
 
 struct alignas(8) deopt_meta_site {
     uint32_t spill_len      = 0;
@@ -234,6 +254,9 @@ struct MachProgramData {
     uint16_t deopt_meta_cp_words = 0;
     uint64_t deopt_spill_fn_addr = 0;
     uint64_t deopt_spill_ctx_addr = 0;
+    int32_t                    deopt_host_res_slot_off = -1;
+    int32_t                    deopt_out_ptr_slot_off  = -1;
+    uint8_t                    deopt_frame_flags       = 0;
     arena_vec<VRegBank> vreg_banks;
     arena_vec<ConstPoolEntry> const_pool;
     arena_vec<uint16_t> call_arg_pool;
