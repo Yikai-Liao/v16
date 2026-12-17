@@ -11,13 +11,13 @@ namespace {
 /// Return true if executing node n can observe or mutate an escaped virtual container.
 [[nodiscard]] bool node_clobbers_exposed_virt(const prim_node& n) noexcept {
     const auto op = static_cast<prim_op>(n.op);
-    return op == prim_op::call_direct || op == prim_op::store_indexed ||
-           op == prim_op::stream_kernel ||
-           (op == prim_op::call_frame_pure &&
-            static_cast<pure_call_eff>(n.subop) == pure_call_eff::frame_effect);
+    return op == prim_op::call_direct || op == prim_op::store_indexed
+           || op == prim_op::stream_kernel
+           || (op == prim_op::call_frame_pure
+               && static_cast<pure_call_eff>(n.subop) == pure_call_eff::frame_effect);
 }
 
-} // namespace
+}   // namespace
 
 bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
     if (opt_g.oom()) return false;
@@ -34,9 +34,9 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
     substrate::arena_vec<uint32_t> def_bb(*arena), def_ord(*arena);
     substrate::arena_vec<uint16_t> virt_of(*arena), field_cnt(*arena);
     substrate::arena_vec<uint8_t>  has_alloc(*arena);
-    if (!def_bb.resize(ncount, UINT32_MAX) || !def_ord.resize(ncount, 0u) ||
-        !virt_of.resize(ncount, UINT16_MAX) || !field_cnt.resize(vcount, 0u) ||
-        !has_alloc.resize(vcount, 0u)) {
+    if (!def_bb.resize(ncount, UINT32_MAX) || !def_ord.resize(ncount, 0u)
+        || !virt_of.resize(ncount, UINT16_MAX) || !field_cnt.resize(vcount, 0u)
+        || !has_alloc.resize(vcount, 0u)) {
         return false;
     }
 
@@ -69,10 +69,13 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
                 const uint32_t pid = bb.params.data[p];
                 if (pid >= ncount) continue;
                 uint16_t common = UINT16_MAX;
-                bool     first  = true, bad = false;
+                bool     first = true, bad = false;
                 for (const cfg_edge& e : preds) {
                     const auto& ea = opt_g.blocks[e.pred_bb].edge_args[e.branch_arm];
-                    if (p >= ea.size || ea.data[p] >= ncount) { bad = true; break; }
+                    if (p >= ea.size || ea.data[p] >= ncount) {
+                        bad = true;
+                        break;
+                    }
                     const uint32_t aid = ea.data[p];
                     if (aid == pid) continue;
                     if (virt_of[aid] == UINT16_MAX || (!first && virt_of[aid] != common)) {
@@ -88,14 +91,18 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
                 const auto& n  = opt_g.nodes[id];
                 const auto  op = static_cast<prim_op>(n.op);
                 uint16_t    nv = virt_of[id];
-                if (op == prim_op::borrow_pin && n.lhs < ncount && virt_of[n.lhs] != UINT16_MAX &&
-                    (n.rhs == UINT32_MAX || (n.rhs < ncount && virt_of[n.rhs] == virt_of[n.lhs])))
+                if (op == prim_op::borrow_pin && n.lhs < ncount && virt_of[n.lhs] != UINT16_MAX
+                    && (n.rhs == UINT32_MAX
+                        || (n.rhs < ncount && virt_of[n.rhs] == virt_of[n.lhs])))
                     nv = virt_of[n.lhs];
-                else if (op == prim_op::retain_ref && n.lhs < ncount &&
-                         virt_of[n.lhs] != UINT16_MAX)
+                else if (
+                    op == prim_op::retain_ref && n.lhs < ncount && virt_of[n.lhs] != UINT16_MAX
+                )
                     nv = virt_of[n.lhs];
-                else if (op == prim_op::select && n.lhs < ncount && n.rhs < ncount &&
-                         virt_of[n.lhs] != UINT16_MAX && virt_of[n.lhs] == virt_of[n.rhs])
+                else if (
+                    op == prim_op::select && n.lhs < ncount && n.rhs < ncount
+                    && virt_of[n.lhs] != UINT16_MAX && virt_of[n.lhs] == virt_of[n.rhs]
+                )
                     nv = virt_of[n.lhs];
                 if (virt_of[id] != nv) virt_of[id] = nv, changed = true;
             }
@@ -111,33 +118,33 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
         return id;
     };
 
-    const size_t stride  = max_fields > 0u ? max_fields : 1u;
-    const size_t vstride = static_cast<size_t>(vcount) * stride;
+    const size_t                   stride  = max_fields > 0u ? max_fields : 1u;
+    const size_t                   vstride = static_cast<size_t>(vcount) * stride;
     substrate::arena_vec<uint32_t> out_fields(*arena), cur_fields(*arena);
     substrate::arena_vec<uint32_t> out_commit(*arena), cur_commit(*arena);
     substrate::arena_vec<uint32_t> out_heap(*arena), cur_heap(*arena);
     substrate::arena_vec<uint8_t>  out_exposed(*arena), cur_exposed(*arena);
     substrate::arena_vec<uint8_t>  out_dirty(*arena), cur_dirty(*arena);
-    if (!out_fields.resize(static_cast<size_t>(bcount) * vstride, K_LATTICE_TOP) ||
-        !cur_fields.resize(vstride, K_LATTICE_BOT) ||
-        !out_commit.resize(static_cast<size_t>(bcount) * vcount, K_LATTICE_TOP) ||
-        !cur_commit.resize(vcount, K_LATTICE_BOT) ||
-        !out_heap.resize(static_cast<size_t>(bcount) * vcount, K_LATTICE_TOP) ||
-        !cur_heap.resize(vcount, K_LATTICE_BOT) ||
-        !out_exposed.resize(static_cast<size_t>(bcount) * vcount, 0u) ||
-        !cur_exposed.resize(vcount, 0u) ||
-        !out_dirty.resize(static_cast<size_t>(bcount) * vcount, 0u) ||
-        !cur_dirty.resize(vcount, 0u)) {
+    if (!out_fields.resize(static_cast<size_t>(bcount) * vstride, K_LATTICE_TOP)
+        || !cur_fields.resize(vstride, K_LATTICE_BOT)
+        || !out_commit.resize(static_cast<size_t>(bcount) * vcount, K_LATTICE_TOP)
+        || !cur_commit.resize(vcount, K_LATTICE_BOT)
+        || !out_heap.resize(static_cast<size_t>(bcount) * vcount, K_LATTICE_TOP)
+        || !cur_heap.resize(vcount, K_LATTICE_BOT)
+        || !out_exposed.resize(static_cast<size_t>(bcount) * vcount, 0u)
+        || !cur_exposed.resize(vcount, 0u)
+        || !out_dirty.resize(static_cast<size_t>(bcount) * vcount, 0u)
+        || !cur_dirty.resize(vcount, 0u)) {
         return false;
     }
 
     auto val_dominates_inst = [&](uint32_t val_id, uint32_t use_bb, uint32_t use_ord) noexcept {
         if (val_id >= ncount || def_bb[val_id] == UINT32_MAX) return false;
-        return (def_bb[val_id] == use_bb)
-            ? (def_ord[val_id] < use_ord) : dom.dominates(def_bb[val_id], use_bb);
+        return (def_bb[val_id] == use_bb) ? (def_ord[val_id] < use_ord) :
+                                            dom.dominates(def_bb[val_id], use_bb);
     };
 
-    bool sroa_err = false;
+    bool sroa_err   = false;
     auto eval_block = [&](uint32_t b, bool apply_rewrites) noexcept -> bool {
         const auto&    bb       = opt_g.blocks[b];
         const uint32_t init_lat = (b == 0u) ? K_LATTICE_BOT : K_LATTICE_TOP;
@@ -162,8 +169,8 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
                 const auto& ea = opt_g.blocks[e.pred_bb].edge_args[e.branch_arm];
                 for (uint32_t p = 0; p < ea.size && p < bb.params.size; ++p) {
                     const uint32_t aid = ea.data[p];
-                    if (aid < ncount && virt_of[aid] != UINT16_MAX &&
-                        virt_of[bb.params.data[p]] != virt_of[aid])
+                    if (aid < ncount && virt_of[aid] != UINT16_MAX
+                        && virt_of[bb.params.data[p]] != virt_of[aid])
                         cur_exposed[virt_of[aid]] = 1u;
                 }
             }
@@ -177,8 +184,9 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
         auto clobber_exposed = [&]() noexcept {
             for (uint16_t v = 0; v < vcount; ++v) {
                 if (cur_exposed[v] == 0u) continue;
-                std::fill_n(cur_fields.data() + static_cast<size_t>(v) * stride,
-                            stride, K_LATTICE_BOT);
+                std::fill_n(
+                    cur_fields.data() + static_cast<size_t>(v) * stride, stride, K_LATTICE_BOT
+                );
                 cur_commit[v] = K_LATTICE_BOT;
             }
         };
@@ -211,14 +219,14 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
                         const size_t   foff = static_cast<size_t>(vid) * stride + n.aux_id;
                         const uint32_t rf   = cur_fields[foff];
                         const uint32_t fval = (rf < ncount) ? resolve(rf) : K_LATTICE_BOT;
-                        if (fval < ncount && opt_g.nodes[fval].rep == n.rep &&
-                            val_dominates_inst(fval, b, def_ord[id])) {
+                        if (fval < ncount && opt_g.nodes[fval].rep == n.rep
+                            && val_dominates_inst(fval, b, def_ord[id])) {
                             repl[id] = fval, dead[id] = 1u, forwarded = true;
                         }
                     }
                     if (!forwarded) {
-                        const uint32_t hh =
-                            (cur_heap[vid] < ncount) ? resolve(cur_heap[vid]) : K_LATTICE_BOT;
+                        const uint32_t hh
+                            = (cur_heap[vid] < ncount) ? resolve(cur_heap[vid]) : K_LATTICE_BOT;
                         if (hh < ncount && val_dominates_inst(hh, b, def_ord[id])) n.lhs = hh;
                     }
                 }
@@ -233,8 +241,8 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
                     if (n.aux_id < field_cnt[vid])
                         cur_fields[static_cast<size_t>(vid) * stride + n.aux_id] = val_id;
                     cur_commit[vid] = K_LATTICE_BOT;
-                    const uint32_t hh =
-                        (cur_heap[vid] < ncount) ? resolve(cur_heap[vid]) : K_LATTICE_BOT;
+                    const uint32_t hh
+                        = (cur_heap[vid] < ncount) ? resolve(cur_heap[vid]) : K_LATTICE_BOT;
                     if (hh < ncount && val_dominates_inst(hh, b, def_ord[id])) {
                         if (apply_rewrites) n.lhs = hh;
                     } else {
@@ -246,15 +254,16 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
                 continue;
             }
             if (op == prim_op::commit_virt && n.lhs < ncount && virt_of[n.lhs] != UINT16_MAX) {
-                const uint16_t vid   = virt_of[n.lhs];
-                const auto     cargs = opt_g.extra_args_of(n);
-                auto eff_arg = [&](size_t f) noexcept -> uint32_t {
-                    if (cur_dirty[vid] != 0u && cargs.size() == field_cnt[vid] &&
-                        f < field_cnt[vid]) {
+                const uint16_t vid     = virt_of[n.lhs];
+                const auto     cargs   = opt_g.extra_args_of(n);
+                auto           eff_arg = [&](size_t f) noexcept -> uint32_t {
+                    if (cur_dirty[vid] != 0u && cargs.size() == field_cnt[vid]
+                        && f < field_cnt[vid]) {
                         const uint32_t rf = cur_fields[static_cast<size_t>(vid) * stride + f];
                         const uint32_t fv = (rf < ncount) ? resolve(rf) : K_LATTICE_BOT;
-                        return (fv < ncount && val_dominates_inst(fv, b, def_ord[id]))
-                            ? fv : K_LATTICE_BOT;
+                        return (fv < ncount && val_dominates_inst(fv, b, def_ord[id])) ?
+                                   fv :
+                                   K_LATTICE_BOT;
                     }
                     return resolve(cargs[f]);
                 };
@@ -264,8 +273,10 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
                     } else {
                         for (size_t f = 0; f < cargs.size(); ++f) {
                             const uint32_t fv = eff_arg(f);
-                            if (fv >= ncount) sroa_err = true;
-                            else opt_g.arg_pool[n.rhs + f] = fv;
+                            if (fv >= ncount)
+                                sroa_err = true;
+                            else
+                                opt_g.arg_pool[n.rhs + f] = fv;
                         }
                     }
                 }
@@ -273,11 +284,11 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
                     const uint32_t ra = eff_arg(f);
                     if (ra < ncount && virt_of[ra] != UINT16_MAX) cur_exposed[virt_of[ra]] = 1u;
                 }
-                const uint32_t hval =
-                    (cur_commit[vid] < ncount) ? resolve(cur_commit[vid]) : K_LATTICE_BOT;
-                bool can_dedup = hval < ncount && val_dominates_inst(hval, b, def_ord[id]) &&
-                                 opt_g.nodes[hval].aux_id == n.aux_id &&
-                                 opt_g.nodes[hval].extra_u16 == n.extra_u16;
+                const uint32_t hval
+                    = (cur_commit[vid] < ncount) ? resolve(cur_commit[vid]) : K_LATTICE_BOT;
+                bool can_dedup = hval < ncount && val_dominates_inst(hval, b, def_ord[id])
+                                 && opt_g.nodes[hval].aux_id == n.aux_id
+                                 && opt_g.nodes[hval].extra_u16 == n.extra_u16;
                 if (can_dedup) {
                     const auto pargs = opt_g.extra_args_of(opt_g.nodes[hval]);
                     for (size_t f = 0; f < cargs.size(); ++f) {
@@ -297,9 +308,9 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
                 cur_exposed[vid] = 1u;
                 continue;
             }
-            if (((op == prim_op::borrow_pin || op == prim_op::retain_ref ||
-                  op == prim_op::select) && virt_of[id] != UINT16_MAX) ||
-                op == prim_op::release_ref) {
+            if (((op == prim_op::borrow_pin || op == prim_op::retain_ref || op == prim_op::select)
+                 && virt_of[id] != UINT16_MAX)
+                || op == prim_op::release_ref) {
                 continue;
             }
             for_each_node_use(opt_g, n, [&](uint32_t u) noexcept {
@@ -310,7 +321,7 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
         }
 
         if (apply_rewrites) return false;
-        bool chg = false;
+        bool         chg = false;
         const size_t bf = static_cast<size_t>(b) * vstride, bv = static_cast<size_t>(b) * vcount;
         for (size_t k = 0; k < vstride; ++k)
             if (out_fields[bf + k] != cur_fields[k]) out_fields[bf + k] = cur_fields[k], chg = true;
@@ -351,9 +362,13 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
     for (auto& cp : opt_g.cutpoints) {
         if (cp.slot_count == 0u) continue;
         auto tmp = arena->alloc_array<slot_binding>(cp.slot_count);
-        if (tmp.empty() ||
-            !decode_slot_map({opt_g.slot_map_bytes.data(), opt_g.slot_map_bytes.size()},
-                             cp.slot_map_offset, cp.slot_count, tmp))
+        if (tmp.empty()
+            || !decode_slot_map(
+                {opt_g.slot_map_bytes.data(), opt_g.slot_map_bytes.size()},
+                cp.slot_map_offset,
+                cp.slot_count,
+                tmp
+            ))
             return false;
         bool changed = false;
         for (auto& sb : tmp) {
@@ -378,8 +393,8 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
                 for (uint32_t a : opt_g.extra_args_of(n)) mark_esc(a, true);
                 continue;
             }
-            if ((op == prim_op::borrow_pin || op == prim_op::retain_ref) &&
-                virt_of[id] != UINT16_MAX) {
+            if ((op == prim_op::borrow_pin || op == prim_op::retain_ref)
+                && virt_of[id] != UINT16_MAX) {
                 continue;
             }
             if (op == prim_op::critical_enter && n.lhs < ncount && virt_of[n.lhs] != UINT16_MAX
@@ -396,8 +411,8 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
             }
             if (op == prim_op::commit_virt && n.lhs < ncount && virt_of[n.lhs] != UINT16_MAX) {
                 if (metrics != nullptr)
-                    metrics->virt_commits_emitted =
-                        static_cast<uint16_t>(metrics->virt_commits_emitted + 1u);
+                    metrics->virt_commits_emitted
+                        = static_cast<uint16_t>(metrics->virt_commits_emitted + 1u);
                 mark_esc(n.lhs, false);
                 for (uint32_t a : opt_g.extra_args_of(n)) mark_esc(a, true);
                 continue;
@@ -416,9 +431,9 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
             if (dead[id] != 0u) return true;
             const auto& n  = opt_g.nodes[id];
             const auto  op = static_cast<prim_op>(n.op);
-            if ((op == prim_op::alloc_virt || op == prim_op::borrow_pin ||
-                 op == prim_op::retain_ref) &&
-                virt_of[id] != UINT16_MAX && escaped[virt_of[id]] == 0u)
+            if ((op == prim_op::alloc_virt || op == prim_op::borrow_pin
+                 || op == prim_op::retain_ref)
+                && virt_of[id] != UINT16_MAX && escaped[virt_of[id]] == 0u)
                 return true;
             if (op == prim_op::critical_enter && n.lhs < ncount && virt_of[n.lhs] != UINT16_MAX
                 && escaped[virt_of[n.lhs]] == 0u)
@@ -429,8 +444,8 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
                     && virt_of[enter.lhs] != UINT16_MAX && escaped[virt_of[enter.lhs]] == 0u)
                     return true;
             }
-            if (op == prim_op::release_ref && n.lhs < ncount &&
-                virt_of[n.lhs] != UINT16_MAX && escaped[virt_of[n.lhs]] == 0u)
+            if (op == prim_op::release_ref && n.lhs < ncount && virt_of[n.lhs] != UINT16_MAX
+                && escaped[virt_of[n.lhs]] == 0u)
                 return true;
             if (op == prim_op::store_field && n.lhs < ncount && virt_of[n.lhs] != UINT16_MAX) {
                 if (raw_escaped[virt_of[n.lhs]] != 0u) sroa_err = true;
@@ -442,9 +457,9 @@ bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics) noexcept {
     }
     if (sroa_err) return false;
     if (metrics != nullptr)
-        metrics->prim_nodes_final =
-            static_cast<uint16_t>(surviving > UINT16_MAX ? UINT16_MAX : surviving);
+        metrics->prim_nodes_final
+            = static_cast<uint16_t>(surviving > UINT16_MAX ? UINT16_MAX : surviving);
     return !opt_g.oom();
 }
 
-} // namespace v16::prim
+}   // namespace v16::prim

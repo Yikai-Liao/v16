@@ -33,6 +33,20 @@ template<class T>
 bool account(slab_layout& l, const substrate::arena_vec<T>& v) noexcept {
     return l.add(v.size(), sizeof(T), alignof(T));
 }
+template<class T>
+void copy_frozen_vec(
+    slab_layout& l, void*& cur, const substrate::arena_vec<T>& src, substrate::arena_vec<T>& dst
+) noexcept {
+    auto* p = l.take<T>(cur, src.size());
+    if (src.size()) std::memcpy(p, src.data(), src.size() * sizeof(T));
+    dst = substrate::arena_vec<T>::from_frozen_span(p, src.size());
+}
+template<class T, class List>
+void copy_frozen_list(slab_layout& l, void*& cur, const List& src, List& dst) noexcept {
+    auto* p = l.take<T>(cur, src.size);
+    if (src.size) std::memcpy(p, src.data, src.size * sizeof(T));
+    dst = {p, src.size, src.size};
+}
 }   // namespace
 
 const prim_graph* freeze_prim_graph(const prim_graph& src) noexcept {
@@ -56,40 +70,26 @@ const prim_graph* freeze_prim_graph(const prim_graph& src) noexcept {
     if (!mem) return nullptr;
     auto* dst = new (mem) prim_graph();
     void* cur = static_cast<char*>(mem) + sizeof(prim_graph);
-#define FREEZE_VEC(name, type)                                                                \
-    do {                                                                                      \
-        auto* p = l.take<type>(cur, src.name.size());                                         \
-        if (src.name.size()) std::memcpy(p, src.name.data(), src.name.size() * sizeof(type)); \
-        dst->name = substrate::arena_vec<type>::from_frozen_span(p, src.name.size());         \
-    } while (false)
-    FREEZE_VEC(nodes, prim_node);
-    FREEZE_VEC(locs, prim_loc);
-    FREEZE_VEC(consts, val_slot);
-    FREEZE_VEC(const_reps, val_rep);
-    FREEZE_VEC(blocks, prim_block);
-    FREEZE_VEC(arg_pool, uint32_t);
-    FREEZE_VEC(rep_pairs, rep_pair);
-    FREEZE_VEC(local_events, local_event);
-    FREEZE_VEC(cutpoints, cutpoint_desc);
-    FREEZE_VEC(slot_map_bytes, uint8_t);
-    FREEZE_VEC(exc_ranges, exc_range);
-    FREEZE_VEC(opt_to_resume_pc, uint32_t);
-#undef FREEZE_VEC
+    copy_frozen_vec(l, cur, src.nodes, dst->nodes);
+    copy_frozen_vec(l, cur, src.locs, dst->locs);
+    copy_frozen_vec(l, cur, src.consts, dst->consts);
+    copy_frozen_vec(l, cur, src.const_reps, dst->const_reps);
+    copy_frozen_vec(l, cur, src.blocks, dst->blocks);
+    copy_frozen_vec(l, cur, src.arg_pool, dst->arg_pool);
+    copy_frozen_vec(l, cur, src.rep_pairs, dst->rep_pairs);
+    copy_frozen_vec(l, cur, src.local_events, dst->local_events);
+    copy_frozen_vec(l, cur, src.cutpoints, dst->cutpoints);
+    copy_frozen_vec(l, cur, src.slot_map_bytes, dst->slot_map_bytes);
+    copy_frozen_vec(l, cur, src.exc_ranges, dst->exc_ranges);
+    copy_frozen_vec(l, cur, src.opt_to_resume_pc, dst->opt_to_resume_pc);
     for (size_t i = 0; i < src.blocks.size(); ++i) {
         const auto& a = src.blocks[i];
         auto&       b = dst->blocks[i];
-#define COPY_LIST(field, type)                                                       \
-    do {                                                                             \
-        auto* p = l.take<type>(cur, a.field.size);                                   \
-        if (a.field.size) std::memcpy(p, a.field.data, a.field.size * sizeof(type)); \
-        b.field = {p, a.field.size, a.field.size};                                   \
-    } while (false)
-        COPY_LIST(params, uint32_t);
-        COPY_LIST(insts, uint32_t);
-        COPY_LIST(in_edges, cfg_edge);
-        COPY_LIST(edge_args[0], uint32_t);
-        COPY_LIST(edge_args[1], uint32_t);
-#undef COPY_LIST
+        copy_frozen_list<uint32_t>(l, cur, a.params, b.params);
+        copy_frozen_list<uint32_t>(l, cur, a.insts, b.insts);
+        copy_frozen_list<cfg_edge>(l, cur, a.in_edges, b.in_edges);
+        copy_frozen_list<uint32_t>(l, cur, a.edge_args[0], b.edge_args[0]);
+        copy_frozen_list<uint32_t>(l, cur, a.edge_args[1], b.edge_args[1]);
     }
     for (size_t i = 0; i < src.cutpoints.size(); ++i)
         if (src.cutpoints[i].virt_obj_count && src.cutpoints[i].virt_plans) {

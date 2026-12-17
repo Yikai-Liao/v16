@@ -29,10 +29,10 @@ typedef struct v16_sym_record {
     uint64_t            end_pc;
     uint64_t            load_mono_ns;
     uint64_t            unload_mono_ns;
-    const char         *qualname;
-    const char         *filename;
-    const v16_pc_loc   *pc_locs;
-    const v16_prim_loc *prim_locs;
+    const char*         qualname;
+    const char*         filename;
+    const v16_pc_loc*   pc_locs;
+    const v16_prim_loc* prim_locs;
     uint32_t            pc_loc_count;
     uint32_t            prim_loc_count;
     uint32_t            epilogue_offset;
@@ -55,10 +55,10 @@ typedef enum v16_reject_reason {
 } v16_reject_reason;
 
 typedef enum v16_strip_mode {
-    V16_STRIP_MODE_NONE          = 0,
-    V16_STRIP_MODE_FULL_SIMD     = 1,
-    V16_STRIP_MODE_INPLACE_SIMD  = 2,
-    V16_STRIP_MODE_HAZARD_SCALAR = 3,
+    V16_STRIP_MODE_NONE           = 0,
+    V16_STRIP_MODE_FULL_SIMD      = 1,
+    V16_STRIP_MODE_INPLACE_SIMD   = 2,
+    V16_STRIP_MODE_HAZARD_SCALAR  = 3,
     V16_STRIP_MODE_STRIDED_GATHER = 4
 } v16_strip_mode;
 
@@ -81,18 +81,18 @@ typedef struct v16_compile_metrics {
     uint8_t  strip_mode;
     uint8_t  recompile_epoch;
 } v16_compile_metrics;
-V16_STATIC_ASSERT(offsetof(v16_compile_metrics, frame_bytes) == 4,
-                  "frame_bytes must sit at byte 4");
-V16_STATIC_ASSERT(offsetof(v16_compile_metrics, spilled_vregs) == 30,
-                  "spilled_vregs must sit at byte 30");
-V16_STATIC_ASSERT(offsetof(v16_compile_metrics, cutpoint_count) == 32,
-                  "cutpoint_count must sit at byte 32");
+V16_STATIC_ASSERT(
+    offsetof(v16_compile_metrics, frame_bytes) == 4, "frame_bytes must sit at byte 4"
+);
+V16_STATIC_ASSERT(
+    offsetof(v16_compile_metrics, spilled_vregs) == 30, "spilled_vregs must sit at byte 30"
+);
+V16_STATIC_ASSERT(
+    offsetof(v16_compile_metrics, cutpoint_count) == 32, "cutpoint_count must sit at byte 32"
+);
 V16_STATIC_ASSERT(sizeof(v16_compile_metrics) == 36, "v16_compile_metrics must be 36 bytes");
 
-typedef enum v16_step_verdict {
-    V16_STEP_CONTINUE = 0,
-    V16_STEP_ABORT    = 1
-} v16_step_verdict;
+typedef enum v16_step_verdict { V16_STEP_CONTINUE = 0, V16_STEP_ABORT = 1 } v16_step_verdict;
 
 typedef enum v16_step_granularity {
     V16_STEP_LINE_CHANGE = 0,
@@ -100,20 +100,22 @@ typedef enum v16_step_granularity {
 } v16_step_granularity;
 
 typedef struct v16_step_observer {
-    void              *ctx;
-    uint8_t            granularity;
-    uint8_t            pad_u8[7];
-    v16_step_verdict (*on_step)(void *ctx,
-                                uint32_t prim_pc,
-                                uint8_t prim_op,
-                                v16_prim_loc loc,
-                                const v16_step_cursor *cursor);
+    void*   ctx;
+    uint8_t granularity;
+    uint8_t pad_u8[7];
+    v16_step_verdict (*on_step)(
+        void*                  ctx,
+        uint32_t               prim_pc,
+        uint8_t                prim_op,
+        v16_prim_loc           loc,
+        const v16_step_cursor* cursor
+    );
 } v16_step_observer;
 
-size_t v16_copy_sym_records(v16_sym_record *out_buf, size_t max_count);
+size_t v16_copy_sym_records(v16_sym_record* out_buf, size_t max_count);
 
 #ifdef __cplusplus
-} // extern "C"
+}   // extern "C"
 
 namespace v16::prim {
 using prim_loc         = ::v16_prim_loc;
@@ -124,14 +126,14 @@ using compile_metrics  = ::v16_compile_metrics;
 using step_verdict     = ::v16_step_verdict;
 using step_granularity = ::v16_step_granularity;
 using step_observer    = ::v16_step_observer;
-} // namespace v16::prim
+}   // namespace v16::prim
 
 namespace v16::substrate {
 using sym_record = ::v16_sym_record;
 
-inline size_t copy_sym_records(sym_record *out_buf, size_t max_count) noexcept {
+inline size_t copy_sym_records(sym_record* out_buf, size_t max_count) noexcept {
     return ::v16_copy_sym_records(out_buf, max_count);
 }
-} // namespace v16::substrate
+}   // namespace v16::substrate
 #endif
-#endif // V16_SUBSTRATE_DEBUG_H
+#endif   // V16_SUBSTRATE_DEBUG_H

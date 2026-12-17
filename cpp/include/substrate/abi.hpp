@@ -6,27 +6,27 @@
 #include <stdint.h>
 
 #ifdef __cplusplus
-#  define V16_ALIGNAS(N)          alignas(N)
-#  define V16_ALIGNOF(T)          alignof(T)
-#  define V16_STATIC_ASSERT(C, M) static_assert(C, M)
+#define V16_ALIGNAS(N) alignas(N)
+#define V16_ALIGNOF(T) alignof(T)
+#define V16_STATIC_ASSERT(C, M) static_assert(C, M)
 extern "C" {
 #else
-#  define V16_ALIGNAS(N)          _Alignas(N)
-#  define V16_ALIGNOF(T)          _Alignof(T)
-#  define V16_STATIC_ASSERT(C, M) _Static_assert(C, M)
+#define V16_ALIGNAS(N) _Alignas(N)
+#define V16_ALIGNOF(T) _Alignof(T)
+#define V16_STATIC_ASSERT(C, M) _Static_assert(C, M)
 #endif
 
 #if defined(__clang__) && (defined(__aarch64__) || defined(__x86_64__))
-#  define V16_PRESERVE_MOST __attribute__((preserve_most))
+#define V16_PRESERVE_MOST __attribute__((preserve_most))
 #else
-#  define V16_PRESERVE_MOST
+#define V16_PRESERVE_MOST
 #endif
 
 #define V16_ABI_VERSION UINT32_C(1903)
-#define V16_REP_COUNT   16U
+#define V16_REP_COUNT 16U
 #define V16_MAX_STREAMS 4U
-#define V16_HOT_SLOTS   16U
-#define V16_MAX_LOCALS  1024U
+#define V16_HOT_SLOTS 16U
+#define V16_MAX_LOCALS 1024U
 
 enum {
     V16_STATUS_OK        = 0u,
@@ -36,26 +36,13 @@ enum {
     V16_STATUS_BOXED     = 4u
 };
 
-enum {
-    V16_EXIT_NONE      = 0u,
-    V16_EXIT_DEOPT     = 1u,
-    V16_EXIT_SAFEPOINT = 2u,
-    V16_EXIT_SUSPENDED = 3u
-};
+enum { V16_EXIT_NONE = 0u, V16_EXIT_DEOPT = 1u, V16_EXIT_SAFEPOINT = 2u, V16_EXIT_SUSPENDED = 3u };
 
-enum {
-    V16_FAULT_NONE       = 0u,
-    V16_FAULT_CALLEE_EXC = 1u
-};
+enum { V16_FAULT_NONE = 0u, V16_FAULT_CALLEE_EXC = 1u };
 
-enum {
-    V16_CURSOR_THROW_PENDING = 1u << 0
-};
+enum { V16_CURSOR_THROW_PENDING = 1u << 0 };
 
-enum {
-    V16_SYNC_NONE        = 0u,
-    V16_SYNC_FULL_CURSOR = 1u
-};
+enum { V16_SYNC_NONE = 0u, V16_SYNC_FULL_CURSOR = 1u };
 
 typedef union v16_val_slot {
     int64_t  i64;
@@ -74,8 +61,8 @@ enum {
 };
 
 typedef struct v16_stream_view {
-    const uint8_t *ro_base;
-    uint8_t       *rw_base;
+    const uint8_t* ro_base;
+    uint8_t*       rw_base;
     ptrdiff_t      stride;
     size_t         elem_count;
     uint8_t        elem_kind;
@@ -88,30 +75,29 @@ V16_STATIC_ASSERT(sizeof(v16_stream_view) == 40, "v16_stream_view must remain 40
 
 typedef struct v16_step_cursor {
     V16_ALIGNAS(64) uint32_t prim_pc;
-    uint16_t         exit_kind;
-    uint16_t         fault_kind;
-    size_t           committed_idx;
-    size_t           total_count;
-    size_t           strip_quantum;
-    uint64_t         wide_slot_mask;
-    uint32_t         assigned_mask_lo;
-    uint32_t         ext_locals_count;
-    uint8_t          cursor_flags;
-    uint8_t          stream_count;
-    uint16_t         active_cutpoint_id;
-    uint16_t         active_cs_mask;
-    uint16_t         active_span_mask;
-    double           fault_f64;
-    v16_val_slot    *ext_locals;
-    uint8_t         *ext_assigned;
-    v16_stream_view  streams[V16_MAX_STREAMS];
-    v16_val_slot     slots[V16_HOT_SLOTS];
-    void            *host_res_base;
-    uint64_t         virt_materialized_mask;
+    uint16_t        exit_kind;
+    uint16_t        fault_kind;
+    size_t          committed_idx;
+    size_t          total_count;
+    size_t          strip_quantum;
+    uint64_t        wide_slot_mask;
+    uint32_t        assigned_mask_lo;
+    uint32_t        ext_locals_count;
+    uint8_t         cursor_flags;
+    uint8_t         stream_count;
+    uint16_t        active_cutpoint_id;
+    uint16_t        active_cs_mask;
+    uint16_t        active_span_mask;
+    double          fault_f64;
+    v16_val_slot*   ext_locals;
+    uint8_t*        ext_assigned;
+    v16_stream_view streams[V16_MAX_STREAMS];
+    v16_val_slot    slots[V16_HOT_SLOTS];
+    void*           host_res_base;
+    uint64_t        virt_materialized_mask;
 } v16_step_cursor;
 V16_STATIC_ASSERT(V16_ALIGNOF(v16_step_cursor) == 64, "v16_step_cursor must have 64B alignment");
-V16_STATIC_ASSERT(offsetof(v16_step_cursor, ext_locals) == 64,
-                  "ext_locals must stay at offset 64");
+V16_STATIC_ASSERT(offsetof(v16_step_cursor, ext_locals) == 64, "ext_locals must stay at offset 64");
 V16_STATIC_ASSERT(offsetof(v16_step_cursor, slots) == 240, "slots must stay at offset 240");
 V16_STATIC_ASSERT(
     sizeof(v16_step_cursor) == 384, "v16_step_cursor must have deterministic 384B size"
@@ -126,16 +112,16 @@ typedef struct v16_virt_obj_plan {
 V16_STATIC_ASSERT(sizeof(v16_virt_obj_plan) == 8, "v16_virt_obj_plan must remain 8 bytes");
 
 typedef struct v16_cutpoint_desc {
-    uint32_t cutpoint_id;
-    uint32_t resume_prim_pc;
-    uint32_t resume_ev_idx;
-    uint32_t bc_offset;
-    uint32_t active_cs_mask;
-    uint32_t active_span_mask;
-    uint32_t slot_map_offset;
-    uint16_t virt_obj_count;
-    uint16_t slot_count;
-    const v16_virt_obj_plan *virt_plans;
+    uint32_t                 cutpoint_id;
+    uint32_t                 resume_prim_pc;
+    uint32_t                 resume_ev_idx;
+    uint32_t                 bc_offset;
+    uint32_t                 active_cs_mask;
+    uint32_t                 active_span_mask;
+    uint32_t                 slot_map_offset;
+    uint16_t                 virt_obj_count;
+    uint16_t                 slot_count;
+    const v16_virt_obj_plan* virt_plans;
 } v16_cutpoint_desc;
 V16_STATIC_ASSERT(sizeof(v16_cutpoint_desc) == 40, "v16_cutpoint_desc must remain 40 bytes");
 
@@ -164,27 +150,27 @@ typedef enum v16_binding_kind {
 } v16_binding_kind;
 
 typedef struct v16_field_desc {
-    int32_t  byte_offset;
-    uint8_t  byte_width;
-    uint8_t  alias_domain;
-    uint8_t  mutability;
-    uint8_t  mem_order;
+    int32_t byte_offset;
+    uint8_t byte_width;
+    uint8_t alias_domain;
+    uint8_t mutability;
+    uint8_t mem_order;
 } v16_field_desc;
 V16_STATIC_ASSERT(sizeof(v16_field_desc) == 8, "v16_field_desc must remain 8 bytes");
 
 typedef struct v16_int_layout_desc {
-    int16_t  lv_tag_offset;
-    int16_t  ob_digit0_offset;
-    uint8_t  non_size_bits;
-    uint8_t  sign_mask;
-    uint8_t  digit_shift;
-    uint8_t  enabled;
+    int16_t lv_tag_offset;
+    int16_t ob_digit0_offset;
+    uint8_t non_size_bits;
+    uint8_t sign_mask;
+    uint8_t digit_shift;
+    uint8_t enabled;
 } v16_int_layout_desc;
 V16_STATIC_ASSERT(sizeof(v16_int_layout_desc) == 8, "v16_int_layout_desc must remain 8 bytes");
 
-typedef void     (*v16_pmost_unary_fn)(uint64_t obj_ref) V16_PRESERVE_MOST;
+typedef void (*v16_pmost_unary_fn)(uint64_t obj_ref) V16_PRESERVE_MOST;
 typedef uint32_t (*v16_pmost_decref_fn)(uint64_t obj_ref) V16_PRESERVE_MOST;
-typedef void     (*v16_cabi_unary_fn)(uint64_t obj_ref);
+typedef void (*v16_cabi_unary_fn)(uint64_t obj_ref);
 
 typedef struct v16_rc_contract {
     uint8_t             is_free_threaded;
@@ -200,7 +186,7 @@ typedef struct v16_rc_contract {
 } v16_rc_contract;
 
 #ifdef __cplusplus
-} // extern "C"
+}   // extern "C"
 
 namespace v16::prim {
 using val_slot        = ::v16_val_slot;
@@ -217,6 +203,6 @@ using pmost_unary_fn  = ::v16_pmost_unary_fn;
 using pmost_decref_fn = ::v16_pmost_decref_fn;
 using cabi_unary_fn   = ::v16_cabi_unary_fn;
 using rc_contract     = ::v16_rc_contract;
-} // namespace v16::prim
+}   // namespace v16::prim
 #endif
-#endif // V16_SUBSTRATE_ABI_H
+#endif   // V16_SUBSTRATE_ABI_H

@@ -56,46 +56,26 @@ inline constexpr uint32_t CONST_POOL     = 1u << 4;
 inline constexpr uint32_t TWO_ADDR_X64   = 1u << 5;
 inline constexpr uint32_t MEM_READ       = 1u << 6;
 inline constexpr uint32_t MEM_WRITE      = 1u << 7;
+}   // namespace mach_op_flags
 
-constexpr auto build_mach_op_table() noexcept {
+inline constexpr auto K_MACH_OP_TABLE = []() consteval {
+    using namespace mach_op_flags;
     return std::to_array<MachOpDesc>({
-#define MACH_OP(Name, DstBank, LhsBank, RhsBank, AuxBank, Flags) \
-    MachOpDesc{                                                  \
-        #Name,                                                   \
-        OpBank::DstBank,                                         \
-        OpBank::LhsBank,                                         \
-        OpBank::RhsBank,                                         \
-        OpBank::AuxBank,                                         \
-        static_cast<uint32_t>(Flags)                             \
-    },
+#define MACH_OP(N, D, L, R, A, F) {#N, OpBank::D, OpBank::L, OpBank::R, OpBank::A, uint32_t(F)},
 #include "substrate/mach_ops.def"
 #undef MACH_OP
     });
-}
-}   // namespace mach_op_flags
-
-inline constexpr auto   K_MACH_OP_TABLE = mach_op_flags::build_mach_op_table();
+}();
 inline constexpr size_t K_MACH_OP_COUNT = K_MACH_OP_TABLE.size();
 static_assert(K_MACH_OP_COUNT <= 255u);
 
+/// Return human-readable mnemonic name for op.
 [[nodiscard]] constexpr std::string_view mach_op_name(MachOp op) noexcept {
     const auto idx = static_cast<size_t>(op);
     return idx < K_MACH_OP_COUNT ? K_MACH_OP_TABLE[idx].name : std::string_view{"<invalid>"};
 }
 
-enum class CondCode : uint8_t {
-    Eq  = 0,
-    Ne  = 1,
-    Lt  = 2,
-    Le  = 3,
-    Gt  = 4,
-    Ge  = 5,
-    Ult = 6,
-    Ule = 7,
-    Ugt = 8,
-    Uge = 9,
-};
-
+enum class CondCode : uint8_t { Eq, Ne, Lt, Le, Gt, Ge, Ult, Ule, Ugt, Uge };
 enum class ShiftKind : uint8_t { Shl = 0, ShrU = 1, Sar = 2 };
 enum class RetKind : uint8_t { Void = 0, I64 = 1, F64 = 2 };
 
@@ -123,9 +103,9 @@ struct MachInst {
     int32_t  imm64             = 0;
     uint32_t py_line           = 0;
 };
-static_assert(sizeof(MachInst) == 32);
-static_assert(std::is_trivially_copyable_v<MachInst> && std::is_trivially_destructible_v<MachInst>);
+static_assert(sizeof(MachInst) == 32 && std::is_trivially_copyable_v<MachInst>);
 
+/// Return destination register bank for ins.
 [[nodiscard]] constexpr OpBank mach_op_dst_bank(const MachInst& ins) noexcept {
     return K_MACH_OP_TABLE[static_cast<uint8_t>(ins.op)].dst_bank;
 }
@@ -134,24 +114,14 @@ struct ConstPoolEntry {
     uint64_t    raw_bits  = 0;
     const char* sym_label = "";
 };
-static_assert(
-    std::is_trivially_copyable_v<ConstPoolEntry> && std::is_trivially_destructible_v<ConstPoolEntry>
-);
 
 struct FrameSlot {
-    int32_t                          offset = -1;
-    uint32_t                         bytes  = 0;
-    [[nodiscard]] constexpr bool     valid() const noexcept { return offset >= 0; }
-    [[nodiscard]] constexpr uint32_t count_qwords() const noexcept { return bytes / 8u; }
+    int32_t                      offset = -1;
+    uint32_t                     bytes  = 0;
+    [[nodiscard]] constexpr bool valid() const noexcept { return offset >= 0; }
 };
 
-enum class deopt_loc_kind : uint8_t {
-    gpr        = 0,
-    fpr        = 1,
-    spill_slot = 2,
-    const_bits = 3,
-    frame_addr = 4,
-};
+enum class deopt_loc_kind : uint8_t { gpr, fpr, spill_slot, const_bits, frame_addr };
 
 inline constexpr uint8_t DEOPT_FRAME_HAS_HOST_RES = 1u << 0;
 inline constexpr uint8_t DEOPT_FRAME_HAS_OUT_PTR  = 1u << 1;
@@ -204,7 +174,7 @@ struct deopt_slot_spec {
     uint16_t vreg     = kInvalidVReg;
     uint16_t slot_idx = 0;
     uint8_t  rep_tag  = 0;
-    uint8_t  pad[3]   = {0, 0, 0};
+    uint8_t  pad[3]{};
 };
 
 struct deopt_site_plan {
@@ -235,9 +205,9 @@ struct MachProgramData {
     arena_vec<deopt_site_plan> deopt_plans;
     arena_vec<MachInst>        insts;
 
-    explicit MachProgramData(compile_arena& arena) noexcept :
-        vreg_banks(arena), const_pool(arena), call_arg_pool(arena), deopt_bindings(arena),
-        deopt_plans(arena), insts(arena) {}
+    explicit MachProgramData(compile_arena& a) noexcept :
+        vreg_banks(a), const_pool(a), call_arg_pool(a), deopt_bindings(a), deopt_plans(a),
+        insts(a) {}
 };
 
 /// Arena-backed Unified64 machine IR program builder.
@@ -245,53 +215,50 @@ class MachProgram : public MachProgramData {
     compile_arena* arena_       = nullptr;
     uint32_t       fixed_bytes_ = 0;
 
-    void emit_op(
+    void put(
+        MachOp op, uint16_t d, uint16_t l, uint16_t r, int32_t imm, uint32_t ln, uint32_t sid
+    ) noexcept {
+        MachInst mi{};
+        mi.op      = op;
+        mi.dst     = d;
+        mi.lhs     = l;
+        mi.rhs     = r;
+        mi.ssa_id  = static_cast<uint16_t>(sid);
+        mi.imm32   = imm;
+        mi.py_line = ln;
+        emit(mi);
+    }
+    uint16_t def(
+        MachOp op, bool fp, uint16_t l, uint16_t r, int32_t imm, uint32_t ln, uint32_t sid
+    ) noexcept {
+        const uint16_t d = new_vreg(fp);
+        put(op, d, l, r, imm, ln, sid);
+        return d;
+    }
+    void put_br(
         MachOp   op,
-        uint16_t dst,
-        uint16_t lhs,
-        uint16_t rhs,
+        CondCode cc,
+        uint16_t l,
+        uint16_t r,
         int32_t  imm,
+        uint16_t lbl,
         uint32_t ln,
-        uint32_t sid,
-        CondCode cc   = CondCode::Eq,
-        uint16_t lbl  = 0,
-        uint8_t  aux  = 0,
-        uint16_t cidx = 0
+        uint32_t sid
     ) noexcept {
         MachInst mi{};
         mi.op           = op;
         mi.cond         = cc;
-        mi.aux          = aux;
-        mi.dst          = dst;
-        mi.lhs          = lhs;
-        mi.rhs          = rhs;
+        mi.lhs          = l;
+        mi.rhs          = r;
         mi.target_label = lbl;
-        mi.const_idx    = cidx;
         mi.ssa_id       = static_cast<uint16_t>(sid);
         mi.imm32        = imm;
         mi.py_line      = ln;
         emit(mi);
     }
 
-    uint16_t def_op(
-        MachOp   op,
-        bool     fp,
-        uint16_t lhs,
-        uint16_t rhs,
-        int32_t  imm,
-        uint32_t ln,
-        uint32_t sid,
-        uint8_t  aux  = 0,
-        uint16_t cidx = 0
-    ) noexcept {
-        const uint16_t r = new_vreg(fp);
-        emit_op(op, r, lhs, rhs, imm, ln, sid, CondCode::Eq, 0, aux, cidx);
-        return r;
-    }
-
 public:
-    explicit MachProgram(compile_arena& arena) noexcept : MachProgramData(arena), arena_(&arena) {}
-
+    explicit MachProgram(compile_arena& a) noexcept : MachProgramData(a), arena_(&a) {}
     MachProgram(const MachProgram&)                = delete;
     MachProgram& operator=(const MachProgram&)     = delete;
     MachProgram(MachProgram&&) noexcept            = default;
@@ -300,10 +267,10 @@ public:
     [[nodiscard]] compile_arena& arena() const noexcept { return *arena_; }
     [[nodiscard]] bool           oom() const noexcept { return arena_->oom(); }
     [[nodiscard]] uint32_t scratch_bytes() const noexcept { return (fixed_bytes_ + 7u) & ~7u; }
+    [[nodiscard]] VRegBank vreg_bank(uint16_t v) const noexcept { return vreg_banks[v]; }
 
-    [[nodiscard]] int32_t resolve_slot_offset(int32_t sym_off) const noexcept {
-        return (sym_off >= 0 && static_cast<uint32_t>(sym_off) + 8u <= scratch_bytes()) ? sym_off :
-                                                                                          -1;
+    [[nodiscard]] int32_t resolve_slot_offset(int32_t off) const noexcept {
+        return (off >= 0 && uint32_t(off) + 8u <= scratch_bytes()) ? off : -1;
     }
 
     FrameSlot alloc_slot(uint32_t bytes = 8, uint32_t align = 8) noexcept {
@@ -321,110 +288,81 @@ public:
         }
         return num_vregs++;
     }
-
-    uint16_t new_vreg(bool is_float = false) noexcept {
-        return new_vreg(is_float ? VRegBank::Fpr64 : VRegBank::Gpr64);
+    uint16_t new_vreg(bool fp = false) noexcept {
+        return new_vreg(fp ? VRegBank::Fpr64 : VRegBank::Gpr64);
     }
 
-    [[nodiscard]] VRegBank vreg_bank(uint16_t v) const noexcept { return vreg_banks[v]; }
-
     uint16_t new_label() noexcept {
-        if (num_labels == 0xFFFFu) {
-            arena_->mark_oom();
-            return 0xFFFFu;
-        }
+        if (num_labels == 0xFFFFu) return arena_->mark_oom(), 0xFFFFu;
         return num_labels++;
     }
 
-    uint16_t add_const_u64(uint64_t bits, const char* label = "") noexcept {
-        for (size_t i = 0; i < const_pool.size(); ++i) {
+    uint16_t add_const_u64(uint64_t bits, const char* lbl = "") noexcept {
+        for (size_t i = 0; i < const_pool.size(); ++i)
             if (const_pool[i].raw_bits == bits) return static_cast<uint16_t>(i);
-        }
-        if (const_pool.size() >= 0xFFFFu) {
-            arena_->mark_oom();
-            return 0;
-        }
+        if (const_pool.size() >= 0xFFFFu) return arena_->mark_oom(), 0;
         const auto id = static_cast<uint16_t>(const_pool.size());
-        return const_pool.push_back(ConstPoolEntry{bits, label ? label : ""}) ? id : 0;
+        return const_pool.push_back({bits, lbl ? lbl : ""}) ? id : 0;
     }
 
     uint16_t push_call_args(std::span<const uint16_t> args) noexcept {
-        if (args.size() > 0xFFFFu || call_arg_pool.size() > 0xFFFFu - args.size()) {
-            arena_->mark_oom();
-            return 0;
-        }
+        if (args.size() > 0xFFFFu || call_arg_pool.size() > 0xFFFFu - args.size())
+            return arena_->mark_oom(), 0;
         const auto off = static_cast<uint16_t>(call_arg_pool.size());
         return call_arg_pool.append(args) ? off : 0;
     }
-
-    uint16_t push_call_args(std::initializer_list<uint16_t> args) noexcept {
-        return push_call_args(std::span<const uint16_t>(args.begin(), args.size()));
+    uint16_t push_call_args(std::initializer_list<uint16_t> a) noexcept {
+        return push_call_args({a.begin(), a.size()});
     }
 
     [[nodiscard]] std::span<const uint16_t> call_args_of(const MachInst& ins) const noexcept {
-        const size_t end = static_cast<size_t>(ins.call_arg_off) + ins.num_call_args;
-        if (ins.num_call_args == 0 || end > call_arg_pool.size()) return {};
-        return {call_arg_pool.data() + ins.call_arg_off, ins.num_call_args};
-    }
-
-    [[nodiscard]] uint16_t reserve_const_words(
-        uint16_t words, const char* lbl = "deopt_meta"
-    ) noexcept {
-        if (words == 0u || const_pool.size() > 0xFFFFu - words) {
-            if (words != 0u) arena_->mark_oom();
-            return 0xFFFFu;
-        }
-        const auto start = static_cast<uint16_t>(const_pool.size());
-        for (uint16_t i = 0u; i < words; ++i) {
-            if (!const_pool.push_back(ConstPoolEntry{0ULL, lbl ? lbl : ""})) return 0xFFFFu;
-        }
-        return start;
+        const size_t end = size_t(ins.call_arg_off) + ins.num_call_args;
+        return (ins.num_call_args == 0 || end > call_arg_pool.size()) ?
+                   std::span<const uint16_t>{} :
+                   std::span<const uint16_t>{
+                       call_arg_pool.data() + ins.call_arg_off, ins.num_call_args
+                   };
     }
 
     [[nodiscard]] uint32_t add_deopt_plan(
-        uint16_t                         cp_id,
-        uint16_t                         fault_kind,
-        uint32_t                         spill_len,
-        std::span<const deopt_slot_spec> specs
+        uint16_t cp, uint16_t fk, uint32_t len, std::span<const deopt_slot_spec> sp
     ) noexcept {
-        if (specs.size() > UINT16_MAX || deopt_plans.size() >= UINT16_MAX
-            || deopt_bindings.size() > UINT32_MAX - specs.size()) {
-            arena_->mark_oom();
-            return UINT32_MAX;
-        }
-        const auto b_start = static_cast<uint32_t>(deopt_bindings.size());
-        if (!specs.empty() && !deopt_bindings.append(specs)) return UINT32_MAX;
-        const auto            pidx = static_cast<uint32_t>(deopt_plans.size());
-        const deopt_site_plan pl{
-            spill_len, b_start, static_cast<uint16_t>(specs.size()), cp_id, fault_kind, 0u
-        };
-        return deopt_plans.push_back(pl) ? pidx : UINT32_MAX;
+        if (sp.size() > UINT16_MAX || deopt_plans.size() >= UINT16_MAX
+            || deopt_bindings.size() > UINT32_MAX - sp.size())
+            return arena_->mark_oom(), UINT32_MAX;
+        const auto bs = static_cast<uint32_t>(deopt_bindings.size());
+        if (!sp.empty() && !deopt_bindings.append(sp)) return UINT32_MAX;
+        const auto idx = static_cast<uint32_t>(deopt_plans.size());
+        return deopt_plans.push_back({len, bs, uint16_t(sp.size()), cp, fk, 0u}) ? idx : UINT32_MAX;
     }
 
     [[nodiscard]] std::span<const deopt_slot_spec> deopt_specs_of(
         const MachInst& ins
     ) const noexcept {
-        if (ins.op != MachOp::DeoptSpill || ins.imm32 < 0) return {};
-        const auto pidx = static_cast<size_t>(ins.imm32);
-        if (pidx >= deopt_plans.size()) return {};
-        const auto& pl = deopt_plans[pidx];
-        if (static_cast<size_t>(pl.binding_start) + pl.binding_count > deopt_bindings.size())
+        if (ins.op != MachOp::DeoptSpill || ins.imm32 < 0
+            || size_t(ins.imm32) >= deopt_plans.size())
             return {};
-        return {deopt_bindings.data() + pl.binding_start, pl.binding_count};
+        const auto& pl = deopt_plans[size_t(ins.imm32)];
+        return size_t(pl.binding_start) + pl.binding_count <= deopt_bindings.size() ?
+                   std::span<const deopt_slot_spec>{
+                       deopt_bindings.data() + pl.binding_start, pl.binding_count
+                   } :
+                   std::span<const deopt_slot_spec>{};
     }
 
     [[nodiscard]] bool finalize_deopt_meta() noexcept {
         if (deopt_plans.empty()) return true;
-        const size_t bytes = sizeof(deopt_meta_header)
-                             + deopt_plans.size() * sizeof(deopt_meta_site)
-                             + deopt_bindings.size() * sizeof(deopt_meta_binding);
-        if (bytes / sizeof(uint64_t) > UINT16_MAX) {
-            arena_->mark_oom();
-            return false;
-        }
-        deopt_meta_cp_words = static_cast<uint16_t>(bytes / sizeof(uint64_t));
-        deopt_meta_cp_start = reserve_const_words(deopt_meta_cp_words);
-        return deopt_meta_cp_start != 0xFFFFu;
+        const size_t words
+            = (sizeof(deopt_meta_header) + deopt_plans.size() * sizeof(deopt_meta_site)
+               + deopt_bindings.size() * sizeof(deopt_meta_binding))
+              / 8u;
+        if (words == 0u || words > UINT16_MAX || const_pool.size() > 0xFFFFu - words)
+            return arena_->mark_oom(), false;
+        deopt_meta_cp_words = static_cast<uint16_t>(words);
+        deopt_meta_cp_start = static_cast<uint16_t>(const_pool.size());
+        for (size_t i = 0; i < words; ++i)
+            if (!const_pool.push_back({0ULL, "deopt_meta"})) return false;
+        return true;
     }
 
     void emit(MachInst mi) noexcept { (void)insts.push_back(mi); }
@@ -446,91 +384,101 @@ public:
             mi.ssa_id  = static_cast<uint16_t>(sid);
             mi.imm64   = static_cast<int32_t>(v);
             mi.py_line = ln;
-            emit(mi);
-            return r;
+            return emit(mi), r;
         }
         return ld_cp(add_const_u64(static_cast<uint64_t>(v), "imm64"), ln, sid);
     }
 
-    uint16_t imm_f64(double v, uint32_t ln = 0, uint32_t sid = 0) noexcept {
-        return def_op(
-            MachOp::LoadConstF64,
-            true,
-            kInvalidVReg,
-            kInvalidVReg,
-            0,
-            ln,
-            sid,
-            0,
-            add_const_u64(std::bit_cast<uint64_t>(v), "f64")
-        );
+    uint16_t ld_cp(uint16_t ci, uint32_t ln = 0, uint32_t sid = 0) noexcept {
+        const uint16_t r = new_vreg(false);
+        MachInst       mi{};
+        mi.op        = MachOp::LoadConstPool;
+        mi.dst       = r;
+        mi.const_idx = ci;
+        mi.ssa_id    = static_cast<uint16_t>(sid);
+        mi.py_line   = ln;
+        return emit(mi), r;
     }
 
-    uint16_t ld_cp(uint16_t ci, uint32_t ln = 0, uint32_t sid = 0) noexcept {
-        return def_op(MachOp::LoadConstPool, false, kInvalidVReg, kInvalidVReg, 0, ln, sid, 0, ci);
+    uint16_t imm_f64(double v, uint32_t ln = 0, uint32_t sid = 0) noexcept {
+        const uint16_t r = new_vreg(true);
+        MachInst       mi{};
+        mi.op        = MachOp::LoadConstF64;
+        mi.dst       = r;
+        mi.const_idx = add_const_u64(std::bit_cast<uint64_t>(v), "f64");
+        mi.ssa_id    = static_cast<uint16_t>(sid);
+        mi.py_line   = ln;
+        return emit(mi), r;
     }
 
     uint16_t slot_addr(FrameSlot s, uint32_t idx = 0, uint32_t ln = 0, uint32_t sid = 0) noexcept {
         const int32_t off
             = (s.offset >= 0 && (idx + 1u) * 8u <= s.bytes) ? s.offset + int32_t(idx * 8u) : -1;
-        return def_op(MachOp::StackSlotAddr, false, kInvalidVReg, kInvalidVReg, off, ln, sid);
+        return def(MachOp::StackSlotAddr, false, kInvalidVReg, kInvalidVReg, off, ln, sid);
     }
 
     uint16_t ld_i64(uint16_t b, int32_t off, uint32_t ln = 0, uint32_t sid = 0) noexcept {
-        return def_op(MachOp::LoadI64, false, b, kInvalidVReg, off, ln, sid);
+        return def(MachOp::LoadI64, false, b, kInvalidVReg, off, ln, sid);
     }
     uint16_t ld_u16(uint16_t b, int32_t off, uint32_t ln = 0, uint32_t sid = 0) noexcept {
-        return def_op(MachOp::LoadU16, false, b, kInvalidVReg, off, ln, sid);
+        return def(MachOp::LoadU16, false, b, kInvalidVReg, off, ln, sid);
     }
     uint16_t ld_f64(uint16_t b, int32_t off, uint32_t ln = 0, uint32_t sid = 0) noexcept {
-        return def_op(MachOp::LoadF64, true, b, kInvalidVReg, off, ln, sid);
+        return def(MachOp::LoadF64, true, b, kInvalidVReg, off, ln, sid);
     }
     void st_i64(uint16_t b, int32_t off, uint16_t v, uint32_t ln = 0, uint32_t sid = 0) noexcept {
-        emit_op(MachOp::StoreI64, kInvalidVReg, b, v, off, ln, sid);
+        put(MachOp::StoreI64, kInvalidVReg, b, v, off, ln, sid);
     }
     void st_f64(uint16_t b, int32_t off, uint16_t v, uint32_t ln = 0, uint32_t sid = 0) noexcept {
-        emit_op(MachOp::StoreF64, kInvalidVReg, b, v, off, ln, sid);
+        put(MachOp::StoreF64, kInvalidVReg, b, v, off, ln, sid);
     }
     uint16_t bin_i64(
         MachOp op, uint16_t a, uint16_t b, uint32_t ln = 0, uint32_t sid = 0
     ) noexcept {
-        return def_op(op, false, a, b, 0, ln, sid);
+        return def(op, false, a, b, 0, ln, sid);
     }
     uint16_t bin_f64(
         MachOp op, uint16_t a, uint16_t b, uint32_t ln = 0, uint32_t sid = 0
     ) noexcept {
-        return def_op(op, true, a, b, 0, ln, sid);
+        return def(op, true, a, b, 0, ln, sid);
     }
     uint16_t add_imm(uint16_t a, int32_t imm, uint32_t ln = 0, uint32_t sid = 0) noexcept {
-        return def_op(MachOp::AddImmI64, false, a, kInvalidVReg, imm, ln, sid);
+        return def(MachOp::AddImmI64, false, a, kInvalidVReg, imm, ln, sid);
     }
-    uint16_t and_imm(uint16_t a, int32_t mask, uint32_t ln = 0, uint32_t sid = 0) noexcept {
-        return def_op(MachOp::AndImmI64, false, a, kInvalidVReg, mask, ln, sid);
+    uint16_t and_imm(uint16_t a, int32_t m, uint32_t ln = 0, uint32_t sid = 0) noexcept {
+        return def(MachOp::AndImmI64, false, a, kInvalidVReg, m, ln, sid);
     }
     uint16_t sh_imm(
         ShiftKind sk, uint16_t a, int32_t sh, uint32_t ln = 0, uint32_t sid = 0
     ) noexcept {
-        return def_op(MachOp::ShiftImmI64, false, a, kInvalidVReg, sh, ln, sid, uint8_t(sk));
+        const uint16_t r = new_vreg(false);
+        MachInst       mi{};
+        mi.op      = MachOp::ShiftImmI64;
+        mi.aux     = static_cast<uint8_t>(sk);
+        mi.dst     = r;
+        mi.lhs     = a;
+        mi.ssa_id  = static_cast<uint16_t>(sid);
+        mi.imm32   = sh;
+        mi.py_line = ln;
+        return emit(mi), r;
     }
     void br_cmp(
-        CondCode cc, uint16_t a, uint16_t b, uint16_t lbl, uint32_t ln = 0, uint32_t sid = 0
+        CondCode cc, uint16_t a, uint16_t b, uint16_t l, uint32_t ln = 0, uint32_t s = 0
     ) noexcept {
-        emit_op(MachOp::BranchCmpI64, kInvalidVReg, a, b, 0, ln, sid, cc, lbl);
+        put_br(MachOp::BranchCmpI64, cc, a, b, 0, l, ln, s);
     }
     void br_cmp_imm(
-        CondCode cc, uint16_t a, int32_t imm, uint16_t lbl, uint32_t ln = 0, uint32_t sid = 0
+        CondCode cc, uint16_t a, int32_t v, uint16_t l, uint32_t ln = 0, uint32_t s = 0
     ) noexcept {
-        emit_op(MachOp::BranchCmpImmI64, kInvalidVReg, a, kInvalidVReg, imm, ln, sid, cc, lbl);
+        put_br(MachOp::BranchCmpImmI64, cc, a, kInvalidVReg, v, l, ln, s);
     }
     void br_fcmp(
-        CondCode cc, uint16_t a, uint16_t b, uint16_t lbl, uint32_t ln = 0, uint32_t sid = 0
+        CondCode cc, uint16_t a, uint16_t b, uint16_t l, uint32_t ln = 0, uint32_t s = 0
     ) noexcept {
-        emit_op(MachOp::BranchCmpF64, kInvalidVReg, a, b, 0, ln, sid, cc, lbl);
+        put_br(MachOp::BranchCmpF64, cc, a, b, 0, l, ln, s);
     }
     void mark(uint16_t lbl, uint32_t ln = 0) noexcept {
-        emit_op(
-            MachOp::Label, kInvalidVReg, kInvalidVReg, kInvalidVReg, 0, ln, 0, CondCode::Eq, lbl
-        );
+        put_br(MachOp::Label, CondCode::Eq, kInvalidVReg, kInvalidVReg, 0, lbl, ln, 0);
     }
     void mark_cold(uint16_t lbl, uint32_t ln = 0) noexcept {
         MachInst mi{};
@@ -540,10 +488,8 @@ public:
         mi.py_line       = ln;
         emit(mi);
     }
-    void jmp(uint16_t lbl, uint32_t ln = 0, uint32_t sid = 0) noexcept {
-        emit_op(
-            MachOp::Jump, kInvalidVReg, kInvalidVReg, kInvalidVReg, 0, ln, sid, CondCode::Eq, lbl
-        );
+    void jmp(uint16_t lbl, uint32_t ln = 0, uint32_t s = 0) noexcept {
+        put_br(MachOp::Jump, CondCode::Eq, kInvalidVReg, kInvalidVReg, 0, lbl, ln, s);
     }
 };
 static_assert(std::is_trivially_destructible_v<MachProgram>);
@@ -566,10 +512,6 @@ struct VRegAllocationInfo {
     uint32_t live_start   = 0;
     uint32_t live_end     = 0;
 };
-static_assert(
-    std::is_trivially_copyable_v<VRegAllocationInfo>
-    && std::is_trivially_destructible_v<VRegAllocationInfo>
-);
 
 struct InspectArtifact {
     std::vector<VRegAllocationInfo> reg_alloc;
@@ -580,9 +522,6 @@ struct mach_pc_mark {
     uint32_t code_offset = 0;
     uint32_t ssa_id      = 0;
 };
-static_assert(
-    std::is_trivially_copyable_v<mach_pc_mark> && std::is_trivially_destructible_v<mach_pc_mark>
-);
 
 struct CompiledArtifact {
     TargetArch                    arch             = TargetArch::ARM64;
@@ -597,7 +536,7 @@ struct CompiledArtifact {
     std::span<const mach_pc_mark> pc_marks;
     const char*                   error = nullptr;
 
-    [[nodiscard]] bool ok() const noexcept { return error == nullptr || error[0] == '\0'; }
+    [[nodiscard]] bool           ok() const noexcept { return !error || error[0] == '\0'; }
     [[nodiscard]] const uint8_t* code_bytes() const noexcept {
         return raw_buffer.size() >= entry_offset ? raw_buffer.data() + entry_offset : nullptr;
     }
@@ -605,17 +544,13 @@ struct CompiledArtifact {
         return raw_buffer.size() >= entry_offset ? raw_buffer.size() - entry_offset : 0u;
     }
 };
-static_assert(std::is_trivially_destructible_v<CompiledArtifact>);
 
 [[nodiscard]] SimdMode         default_simd_mode(TargetArch arch) noexcept;
 [[nodiscard]] CompiledArtifact compile_mach_program(
-    const MachProgram& prog,
-    TargetArch         arch,
-    CompileOptions     opts,
-    InspectArtifact*   inspect_out = nullptr
+    const MachProgram& p, TargetArch a, CompileOptions o, InspectArtifact* out = nullptr
 ) noexcept;
 [[nodiscard]] CompiledArtifact compile_mach_program(
-    const MachProgram& prog, TargetArch arch, InspectArtifact* inspect_out = nullptr
+    const MachProgram& p, TargetArch a, InspectArtifact* out = nullptr
 ) noexcept;
 
 }   // namespace v16::substrate

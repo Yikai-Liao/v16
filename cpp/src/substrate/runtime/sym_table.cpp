@@ -12,13 +12,12 @@
 #endif
 
 namespace v16::substrate {
-
 namespace {
 
-inline constexpr size_t SYM_ARENA_CHUNK_BYTES = 256u << 10;
-inline constexpr size_t MAX_SYM_ARENA_BYTES   = 16u << 20;
-inline constexpr size_t INITIAL_SYM_CAP       = 4096u;
-inline constexpr size_t MAX_SYM_RECORDS       = 65536u;
+inline constexpr size_t SYM_CHUNK_BYTES = 256u << 10;
+inline constexpr size_t MAX_SYM_BYTES   = 16u << 20;
+inline constexpr size_t INIT_SYM_CAP    = 4096u;
+inline constexpr size_t MAX_SYM_RECS    = 65536u;
 
 struct sym_chunk {
     sym_chunk* next{nullptr};
@@ -37,199 +36,176 @@ struct sym_state {
     size_t          cap{0};
     size_t          mapped_bytes{0};
 
-    void recycle_unloaded_locked() noexcept {
+    void recycle() noexcept {
         if (live_count != 0u || profile_quarantine_active()) return;
         while (head && head->next) {
-            sym_chunk* victim = head;
-            head = victim->next;
-            if (mapped_bytes >= victim->map_bytes) mapped_bytes -= victim->map_bytes;
-            (void)::munmap(victim, victim->map_bytes);
+            sym_chunk* v = head;
+            head         = v->next;
+            if (mapped_bytes >= v->map_bytes) mapped_bytes -= v->map_bytes;
+            (void)::munmap(v, v->map_bytes);
         }
         if (head) head->used = 0u;
         count = 0u;
     }
 
-    void* alloc_bytes_locked(size_t bytes, size_t align) noexcept {
-        if (bytes == 0) return nullptr;
-        if (head) {
-            const size_t aligned = (head->used + align - 1u) & ~(align - 1u);
-            if (aligned <= head->cap && bytes <= head->cap - aligned) {
-                head->used = aligned + bytes;
-                return head->base + aligned;
-            }
+    void* alloc(size_t bytes, size_t align) noexcept {
+        if (bytes == 0u) return nullptr;
+        auto try_head = [&]() noexcept -> void* {
+            if (!head) return nullptr;
+            const size_t a = (head->used + align - 1u) & ~(align - 1u);
+            if (a > head->cap || bytes > head->cap - a) return nullptr;
+            head->used = a + bytes;
+            return head->base + a;
+        };
+        if (void* p = try_head()) return p;
+        const size_t mbytes = std::max<size_t>(SYM_CHUNK_BYTES, sizeof(sym_chunk) + align + bytes);
+        if (mapped_bytes + mbytes > MAX_SYM_BYTES) {
+            recycle();
+            if (void* p = try_head()) return p;
+            if (mapped_bytes + mbytes > MAX_SYM_BYTES) return nullptr;
         }
-        const size_t map_bytes =
-            std::max<size_t>(SYM_ARENA_CHUNK_BYTES, sizeof(sym_chunk) + align + bytes);
-        if (mapped_bytes + map_bytes > MAX_SYM_ARENA_BYTES) {
-            recycle_unloaded_locked();
-            if (head) {
-                const size_t aligned = (head->used + align - 1u) & ~(align - 1u);
-                if (aligned <= head->cap && bytes <= head->cap - aligned) {
-                    head->used = aligned + bytes;
-                    return head->base + aligned;
-                }
-            }
-            if (mapped_bytes + map_bytes > MAX_SYM_ARENA_BYTES) return nullptr;
-        }
-        void* mem = ::mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE,
-                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* mem
+            = ::mmap(nullptr, mbytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mem == MAP_FAILED) return nullptr;
-        mapped_bytes += map_bytes;
-        auto* chunk     = static_cast<sym_chunk*>(mem);
-        chunk->next     = head;
-        chunk->base     = static_cast<uint8_t*>(mem) + sizeof(sym_chunk);
-        chunk->cap      = map_bytes - sizeof(sym_chunk);
-        chunk->map_bytes = map_bytes;
-        const uintptr_t raw = reinterpret_cast<uintptr_t>(chunk->base);
+        mapped_bytes += mbytes;
+        auto* c          = static_cast<sym_chunk*>(mem);
+        c->next          = head;
+        c->base          = static_cast<uint8_t*>(mem) + sizeof(sym_chunk);
+        c->cap           = mbytes - sizeof(sym_chunk);
+        c->map_bytes     = mbytes;
+        const auto   raw = reinterpret_cast<uintptr_t>(c->base);
         const size_t pad = ((raw + align - 1u) & ~(align - 1u)) - raw;
-        chunk->used = pad + bytes;
-        head = chunk;
-        return chunk->base + pad;
+        c->used          = pad + bytes;
+        head             = c;
+        return c->base + pad;
     }
 
-    const char* intern_cstr_locked(std::string_view sv) noexcept {
-        char* dst = static_cast<char*>(alloc_bytes_locked(sv.size() + 1u, 1u));
+    const char* intern(std::string_view sv) noexcept {
+        auto* dst = static_cast<char*>(alloc(sv.size() + 1u, 1u));
         if (!dst) return "";
         if (!sv.empty()) std::memcpy(dst, sv.data(), sv.size());
         dst[sv.size()] = '\0';
         return dst;
     }
 
-    bool ensure_record_cap_locked() noexcept {
-        if (count >= MAX_SYM_RECORDS) {
-            recycle_unloaded_locked();
-            if (count >= MAX_SYM_RECORDS) return false;
+    template<typename T>
+    T* dup_span(std::span<const T> sp) noexcept {
+        if (sp.empty()) return nullptr;
+        auto* dst = static_cast<T*>(alloc(sp.size_bytes(), alignof(T)));
+        if (dst) std::memcpy(dst, sp.data(), sp.size_bytes());
+        return dst;
+    }
+
+    bool ensure_cap() noexcept {
+        if (count >= MAX_SYM_RECS) {
+            recycle();
+            if (count >= MAX_SYM_RECS) return false;
         }
         if (count < cap) return true;
-        const size_t next_cap =
-            std::min<size_t>((cap == 0) ? INITIAL_SYM_CAP : (cap * 2u), MAX_SYM_RECORDS);
-        if (next_cap <= cap) return false;
-        const size_t map_bytes = next_cap * sizeof(v16_sym_record);
-        void* mem = ::mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE,
-                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        const size_t ncap = std::min<size_t>(cap == 0u ? INIT_SYM_CAP : cap * 2u, MAX_SYM_RECS);
+        if (ncap <= cap) return false;
+        void* mem = ::mmap(
+            nullptr,
+            ncap * sizeof(v16_sym_record),
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0
+        );
         if (mem == MAP_FAILED) return false;
-        auto* next_buf = static_cast<v16_sym_record*>(mem);
-        if (records && count > 0) {
-            std::memcpy(next_buf, records, count * sizeof(v16_sym_record));
-            (void)::munmap(records, cap * sizeof(v16_sym_record));
-        } else if (records && cap > 0) {
-            (void)::munmap(records, cap * sizeof(v16_sym_record));
-        }
-        records = next_buf;
-        cap = next_cap;
+        auto* nbuf = static_cast<v16_sym_record*>(mem);
+        if (records && count > 0u) std::memcpy(nbuf, records, count * sizeof(v16_sym_record));
+        if (records && cap > 0u) (void)::munmap(records, cap * sizeof(v16_sym_record));
+        records = nbuf;
+        cap     = ncap;
         return true;
     }
 };
 
-sym_state& get_sym_state() noexcept {
+sym_state& get_sym() noexcept {
     static sym_state st;
     return st;
 }
 
+void ensure_fork() noexcept {
 #if defined(__APPLE__) || defined(__linux__)
-void ensure_sym_fork_guards() noexcept {
     static std::once_flag once;
-    std::call_once(once, []() {
-        (void)get_sym_state();
+    std::call_once(once, [] {
+        (void)get_sym();
         ::pthread_atfork(
-            +[]() { get_sym_state().mu.lock(); },
-            +[]() { get_sym_state().mu.unlock(); },
-            +[]() { get_sym_state().mu.unlock(); });
+            +[] { get_sym().mu.lock(); },
+            +[] { get_sym().mu.unlock(); },
+            +[] { get_sym().mu.unlock(); }
+        );
     });
-}
 #endif
+}
 
-} // namespace
+}   // namespace
 
 uint64_t clock_monotonic_ns() noexcept {
     struct timespec ts{};
-    if (::clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
-           static_cast<uint64_t>(ts.tv_nsec);
+    return ::clock_gettime(CLOCK_MONOTONIC, &ts) == 0 ?
+               uint64_t(ts.tv_sec) * 1000000000ULL + uint64_t(ts.tv_nsec) :
+               0ULL;
 }
 
 void warm_sym_arena() noexcept {
-#if defined(__APPLE__) || defined(__linux__)
-    ensure_sym_fork_guards();
-#endif
-    auto& st = get_sym_state();
+    ensure_fork();
+    auto&                       st = get_sym();
     std::lock_guard<std::mutex> lk(st.mu);
-    (void)st.ensure_record_cap_locked();
-    (void)st.alloc_bytes_locked(64u, 8u);
+    (void)st.ensure_cap();
+    (void)st.alloc(64u, 8u);
 }
 
-uint32_t register_sym_record(const sym_reg_desc& desc) noexcept {
-    if (desc.start_pc == 0 || desc.end_pc <= desc.start_pc) return 0;
-#if defined(__APPLE__) || defined(__linux__)
-    ensure_sym_fork_guards();
-#endif
-    auto& st = get_sym_state();
+uint32_t register_sym_record(const sym_reg_desc& d) noexcept {
+    if (d.start_pc == 0 || d.end_pc <= d.start_pc) return 0;
+    ensure_fork();
+    auto&                       st = get_sym();
     std::lock_guard<std::mutex> lk(st.mu);
-    if (!st.ensure_record_cap_locked()) return 0;
-
-    v16_pc_loc* pc_copy = nullptr;
-    if (!desc.pc_locs.empty()) {
-        const size_t bytes = desc.pc_locs.size() * sizeof(v16_pc_loc);
-        pc_copy = static_cast<v16_pc_loc*>(st.alloc_bytes_locked(bytes, alignof(v16_pc_loc)));
-        if (!pc_copy) return 0;
-        std::memcpy(pc_copy, desc.pc_locs.data(), bytes);
-    }
-
-    v16_prim_loc* prim_copy = nullptr;
-    if (!desc.prim_locs.empty()) {
-        const size_t bytes = desc.prim_locs.size() * sizeof(v16_prim_loc);
-        prim_copy =
-            static_cast<v16_prim_loc*>(st.alloc_bytes_locked(bytes, alignof(v16_prim_loc)));
-        if (!prim_copy) return 0;
-        std::memcpy(prim_copy, desc.prim_locs.data(), bytes);
-    }
-
-    v16_sym_record rec{};
-    rec.start_pc        = desc.start_pc;
-    rec.end_pc          = desc.end_pc;
-    rec.load_mono_ns    = clock_monotonic_ns();
-    rec.unload_mono_ns  = 0;
-    rec.qualname        = st.intern_cstr_locked(desc.qualname);
-    rec.filename        = st.intern_cstr_locked(desc.filename);
-    rec.pc_locs         = pc_copy;
-    rec.prim_locs       = prim_copy;
-    rec.pc_loc_count    = pc_copy ? static_cast<uint32_t>(desc.pc_locs.size()) : 0u;
-    rec.prim_loc_count  = prim_copy ? static_cast<uint32_t>(desc.prim_locs.size()) : 0u;
-    rec.epilogue_offset = desc.epilogue_offset;
-    rec.prologue_bytes  = desc.prologue_bytes;
-    rec.epilogue_bytes  = desc.epilogue_bytes;
-
-    st.records[st.count] = rec;
-    ++st.count;
+    if (!st.ensure_cap()) return 0;
+    auto* pcl = st.dup_span<v16_pc_loc>(d.pc_locs);
+    if (!d.pc_locs.empty() && !pcl) return 0;
+    auto* prl = st.dup_span<v16_prim_loc>(d.prim_locs);
+    if (!d.prim_locs.empty() && !prl) return 0;
+    st.records[st.count++]
+        = {d.start_pc,
+           d.end_pc,
+           clock_monotonic_ns(),
+           0,
+           st.intern(d.qualname),
+           st.intern(d.filename),
+           pcl,
+           prl,
+           pcl ? uint32_t(d.pc_locs.size()) : 0u,
+           prl ? uint32_t(d.prim_locs.size()) : 0u,
+           d.epilogue_offset,
+           d.prologue_bytes,
+           d.epilogue_bytes};
     ++st.live_count;
-    return static_cast<uint32_t>(st.count); // 1-based sym_record_id (0 = unregistered)
+    return static_cast<uint32_t>(st.count);
 }
 
-void mark_sym_unloaded(uint32_t sym_record_id) noexcept {
-    if (sym_record_id == 0) return;
-#if defined(__APPLE__) || defined(__linux__)
-    ensure_sym_fork_guards();
-#endif
-    auto& st = get_sym_state();
+void mark_sym_unloaded(uint32_t id) noexcept {
+    if (id == 0u) return;
+    ensure_fork();
+    auto&                       st = get_sym();
     std::lock_guard<std::mutex> lk(st.mu);
-    const size_t idx = static_cast<size_t>(sym_record_id - 1u);
-    if (idx < st.count && st.records[idx].unload_mono_ns == 0) {
-        const uint64_t ts = clock_monotonic_ns();
-        st.records[idx].unload_mono_ns = (ts != 0u) ? ts : 1u;
+    if (const size_t i = id - 1u; i < st.count && st.records[i].unload_mono_ns == 0) {
+        const uint64_t ts            = clock_monotonic_ns();
+        st.records[i].unload_mono_ns = ts ? ts : 1u;
         if (st.live_count > 0u) --st.live_count;
     }
 }
 
-} // namespace v16::substrate
+}   // namespace v16::substrate
 
 extern "C" size_t v16_copy_sym_records(v16_sym_record* out_buf, size_t max_count) {
-#if defined(__APPLE__) || defined(__linux__)
-    v16::substrate::ensure_sym_fork_guards();
-#endif
-    auto& st = v16::substrate::get_sym_state();
+    v16::substrate::ensure_fork();
+    auto&                       st = v16::substrate::get_sym();
     std::lock_guard<std::mutex> lk(st.mu);
-    if (!out_buf || max_count == 0) return st.count;
+    if (!out_buf || max_count == 0u) return st.count;
     const size_t n = std::min<size_t>(st.count, max_count);
-    if (n > 0) std::memcpy(out_buf, st.records, n * sizeof(v16_sym_record));
+    if (n > 0u) std::memcpy(out_buf, st.records, n * sizeof(v16_sym_record));
     return n;
 }

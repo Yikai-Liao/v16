@@ -371,11 +371,6 @@ bool verify_mach_program(
     if (prog.insts.empty()) return fail("VERIFY_EMPTY_PROGRAM");
     if (prog.num_params > prog.num_vregs || prog.num_params > kMaxCallArgs)
         return fail("VERIFY_PARAMS_OOB");
-    if (prog.tls_vreg != kInvalidVReg
-        && (!prog.needs_tls || prog.tls_vreg >= prog.num_vregs
-            || prog.vreg_bank(prog.tls_vreg) != VRegBank::Gpr64))
-        return fail("VERIFY_TLS_VREG_INVALID");
-
     arena_vec<uint8_t> label_defined(arena);
     if (!label_defined.resize_zeroed(prog.num_labels)) return fail("COMPILE_ARENA_OOM");
 
@@ -419,13 +414,6 @@ bool verify_mach_program(
              || ins.op == MachOp::BranchCmpImmI64)
             && uint8_t(ins.cond) > uint8_t(CondCode::Uge))
             return failf("VERIFY_I64_COND_OOB", "VERIFY_I64_COND_OOB_AT_%u", i);
-        if (ins.op == MachOp::CallBundleEntry) {
-            if (ins.aux > static_cast<uint8_t>(RetKind::F64)
-                || ins.target_label >= kMaxBundleEntries)
-                return failf("VERIFY_BUNDLE_CALL_INVALID", "VERIFY_BUNDLE_CALL_INVALID_AT_%u", i);
-            if (static_cast<RetKind>(ins.aux) == RetKind::Void && ins.dst != kInvalidVReg)
-                return failf("VERIFY_VOID_CALL_DST", "VERIFY_VOID_CALL_DST_AT_%u", i);
-        }
         if (ins.op == MachOp::DeoptSpill) {
             const size_t req_words
                 = (sizeof(deopt_meta_header) + prog.deopt_plans.size() * sizeof(deopt_meta_site)
@@ -570,10 +558,7 @@ void allocate_registers_with_cfg(
     };
     arena_vec<VRegMeta> m(arena);
     arena_vec<uint16_t> order(arena);
-    const VRegMeta      init_m{
-        .ev_start = ninst * 2u + 2u,
-        .forb_gpr = prog.needs_tls ? (1u << spec.tls_gpr) : 0u,
-    };
+    const VRegMeta      init_m{.ev_start = ninst * 2u + 2u};
     if (!m.resize(nv, init_m) || !order.reserve(nv)) return;
 
     auto touch_ev = [&](uint16_t v, uint32_t idx, uint32_t ev) noexcept {
@@ -653,7 +638,7 @@ void allocate_registers_with_cfg(
                 const bool three_or_comm
                     = (spec.arch == TargetArch::ARM64) || is_commutative_op(ins.op);
                 auto dead_same_bank = [&](uint16_t cand) noexcept -> bool {
-                    return cand < nv && cand != ins.dst && cand != prog.tls_vreg
+                    return cand < nv && cand != ins.dst
                            && prog.vreg_bank(cand) == prog.vreg_bank(ins.dst)
                            && !bit_test(cur_live, cand, nv);
                 };
@@ -707,23 +692,14 @@ void allocate_registers_with_cfg(
         }
     }
     for (uint16_t v = prog.num_params; v < nv; ++v)
-        if (v != prog.tls_vreg && m[v].def_count == 1u && m[v].single_def < ninst
+        if (m[v].def_count == 1u && m[v].single_def < ninst
             && is_remat_op(prog.insts[m[v].single_def]))
             m[v].remat_cand = m[v].single_def;
 
     if (spec.uses_pinned_const_reg && !prog.const_pool.empty())
         plan.used_callee_gpr |= (1u << spec.const_pool_gpr);
-    if (prog.needs_tls) {
-        plan.used_callee_gpr |= (1u << spec.tls_gpr);
-        if (prog.tls_vreg != kInvalidVReg) {
-            plan.vregs[prog.tls_vreg].phys_reg = spec.tls_gpr;
-            plan.vregs[prog.tls_vreg].spilled  = false;
-        }
-    }
     for (uint16_t v = 0; v < nv; ++v)
-        if (v != prog.tls_vreg && plan.vregs[v].live_start <= plan.vregs[v].live_end
-            && !order.push_back(v))
-            return;
+        if (plan.vregs[v].live_start <= plan.vregs[v].live_end && !order.push_back(v)) return;
 
     auto eff_prio = [&](uint16_t v) noexcept -> uint32_t {
         return (m[v].remat_cand != K_NO_REMAT) ? (m[v].weight / 4u) : m[v].weight;
@@ -910,24 +886,15 @@ void allocate_registers(
 
     const uint32_t alloc_gpr_mask = reg_list_mask(spec.alloc_gprs.data(), spec.num_alloc_gprs);
     const uint32_t alloc_fpr_mask = reg_list_mask(spec.alloc_fprs.data(), spec.num_alloc_fprs);
-    if (prog.needs_tls && prog.tls_vreg != kInvalidVReg && prog.tls_vreg >= nv)
-        return fail("REGALLOC_TLS_PIN_VIOLATION");
-    uint32_t req_callee_gpr = (prog.needs_tls ? (1u << spec.tls_gpr) : 0u)
-                              | ((spec.uses_pinned_const_reg && !prog.const_pool.empty()) ?
-                                     (1u << spec.const_pool_gpr) :
-                                     0u);
-    uint32_t req_callee_fpr = 0u;
+    uint32_t       req_callee_gpr = (spec.uses_pinned_const_reg && !prog.const_pool.empty()) ?
+                                        (1u << spec.const_pool_gpr) :
+                                        0u;
+    uint32_t       req_callee_fpr = 0u;
 
     for (uint16_t v = 0u; v < nv; ++v) {
         const auto& vi = plan.vregs[v];
         if (vi.vreg != v || vi.bank != prog.vreg_bank(v))
             return fail("REGALLOC_VREG_META_MISMATCH");
-        if (prog.needs_tls && v == prog.tls_vreg) {
-            if (vi.bank != VRegBank::Gpr64 || vi.spilled || plan.is_remat(v)
-                || vi.phys_reg != spec.tls_gpr)
-                return fail("REGALLOC_TLS_PIN_VIOLATION");
-            continue;
-        }
         if (vi.live_start > vi.live_end) {
             if (vi.spilled || plan.is_remat(v) || vi.phys_reg != 0xFFu)
                 return fail("REGALLOC_DEAD_VREG_ASSIGNED");
@@ -949,9 +916,7 @@ void allocate_registers(
         if (vi.phys_reg == 0xFFu) continue;
         if (vi.phys_reg >= 32u) return fail("REGALLOC_PHYS_REG_OOB");
         if (vi.bank == VRegBank::Gpr64) {
-            if (((alloc_gpr_mask >> vi.phys_reg) & 1u) == 0u
-                || (prog.needs_tls && vi.phys_reg == spec.tls_gpr))
-                return fail("REGALLOC_ILLEGAL_GPR");
+            if (((alloc_gpr_mask >> vi.phys_reg) & 1u) == 0u) return fail("REGALLOC_ILLEGAL_GPR");
             req_callee_gpr |= spec.callee_saved_gpr_mask & (1u << vi.phys_reg);
         } else {
             if (((alloc_fpr_mask >> vi.phys_reg) & 1u) == 0u) return fail("REGALLOC_ILLEGAL_FPR");

@@ -31,15 +31,17 @@ void write_varint(substrate::arena_vec<uint8_t>& out, uint32_t v) noexcept {
 }
 
 /// Copy all elements of src into dst inside the compile arena.
-template <typename T>
-[[nodiscard]] bool clone_vec(const substrate::arena_vec<T>& src,
-                             substrate::arena_vec<T>& dst) noexcept {
+template<typename T>
+[[nodiscard]] bool clone_vec(
+    const substrate::arena_vec<T>& src, substrate::arena_vec<T>& dst
+) noexcept {
     return src.empty() || dst.append(src.data(), src.size());
 }
 
 /// Emit a literal constant node before bb_id's terminator and return its node ID.
-[[nodiscard]] uint32_t emit_const_replacement(prim_graph& g, uint32_t bb_id, val_rep rep,
-                                              const val_slot& slot, prim_loc loc) noexcept {
+[[nodiscard]] uint32_t emit_const_replacement(
+    prim_graph& g, uint32_t bb_id, val_rep rep, const val_slot& slot, prim_loc loc
+) noexcept {
     prim_node cn{};
     cn.op    = static_cast<uint8_t>(prim_op::constant);
     cn.rep   = rep;
@@ -49,13 +51,17 @@ template <typename T>
 }
 
 /// Fold a scalar unary, binary, divmod, or compare node when all inputs are literals.
-[[nodiscard]] bool try_eval_scalar(const prim_graph& g, const prim_node& n,
-                                   const substrate::arena_vec<uint32_t>& lit_const,
-                                   val_slot& out_slot, val_rep& out_rep) noexcept {
+[[nodiscard]] bool try_eval_scalar(
+    const prim_graph&                     g,
+    const prim_node&                      n,
+    const substrate::arena_vec<uint32_t>& lit_const,
+    val_slot&                             out_slot,
+    val_rep&                              out_rep
+) noexcept {
     auto cst = [&](uint32_t id) noexcept -> const val_slot* {
-        return (id < lit_const.size() && lit_const[id] < g.consts.size())
-            ? &g.consts[lit_const[id]]
-            : nullptr;
+        return (id < lit_const.size() && lit_const[id] < g.consts.size()) ?
+                   &g.consts[lit_const[id]] :
+                   nullptr;
     };
     const auto  op = static_cast<prim_op>(n.op);
     const auto* ls = cst(n.lhs);
@@ -65,10 +71,10 @@ template <typename T>
     const auto* rs = cst(n.rhs);
     if (rs == nullptr) return false;
     if (op == prim_op::compare)
-        return eval_prim_scalar_cmp(n, *ls, *rs, out_slot, false) &&
-               (out_rep = val_rep::bool_, true);
-    return (op == prim_op::binary || op == prim_op::divmod_floor) &&
-           eval_prim_scalar_node(n, *ls, *rs, out_slot, false) && (out_rep = n.rep, true);
+        return eval_prim_scalar_cmp(n, *ls, *rs, out_slot, false)
+               && (out_rep = val_rep::bool_, true);
+    return (op == prim_op::binary || op == prim_op::divmod_floor)
+           && eval_prim_scalar_node(n, *ls, *rs, out_slot, false) && (out_rep = n.rep, true);
 }
 
 /// Return true if a zero-use node has no observable control, fault, or memory effect.
@@ -76,18 +82,18 @@ template <typename T>
     const auto op = static_cast<prim_op>(n.op);
     if (is_terminator_op(op) || op_default_has_effect(op)) return false;
     switch (op) {
-        case prim_op::constant: return static_cast<const_kind>(n.subop) != const_kind::block_param;
-        case prim_op::unary:
-        case prim_op::binary: return static_cast<ovf_policy>(n.policy) == ovf_policy::wrap;
-        case prim_op::compare:
-        case prim_op::select:
-        case prim_op::box:
-        case prim_op::borrow_pin: return true;
-        case prim_op::cast: return static_cast<cast_kind>(n.subop) != cast_kind::narrow_checked;
-        case prim_op::call_frame_pure:
-            return static_cast<pure_call_eff>(n.subop) == pure_call_eff::pure_total &&
-                   (n.policy & CALL_STEALS_ARG_REFS) == 0u;
-        default: return false;
+    case prim_op::constant: return static_cast<const_kind>(n.subop) != const_kind::block_param;
+    case prim_op::unary:
+    case prim_op::binary: return static_cast<ovf_policy>(n.policy) == ovf_policy::wrap;
+    case prim_op::compare:
+    case prim_op::select:
+    case prim_op::box:
+    case prim_op::borrow_pin: return true;
+    case prim_op::cast: return static_cast<cast_kind>(n.subop) != cast_kind::narrow_checked;
+    case prim_op::call_frame_pure:
+        return static_cast<pure_call_eff>(n.subop) == pure_call_eff::pure_total
+               && (n.policy & CALL_STEALS_ARG_REFS) == 0u;
+    default: return false;
     }
 }
 
@@ -109,17 +115,22 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
     for (auto& cp : g.cutpoints) {
         if (cp.slot_count == 0u) continue;
         auto tmp = g.arena->alloc_array<slot_binding>(cp.slot_count);
-        if (tmp.empty() ||
-            !decode_slot_map({g.slot_map_bytes.data(), g.slot_map_bytes.size()},
-                             cp.slot_map_offset, cp.slot_count, tmp)) continue;
+        if (tmp.empty()
+            || !decode_slot_map(
+                {g.slot_map_bytes.data(), g.slot_map_bytes.size()},
+                cp.slot_map_offset,
+                cp.slot_count,
+                tmp
+            ))
+            continue;
         bool changed = false;
         for (uint16_t s = 0; s < cp.slot_count; ++s) {
             if (tmp[s].rep == val_rep::obj_ref) continue;
             const uint32_t mapped = subst.lookup(tmp[s].ssa_val_id);
-            if (mapped != tmp[s].ssa_val_id && mapped < g.nodes.size() &&
-                g.nodes[mapped].rep == tmp[s].rep) {
+            if (mapped != tmp[s].ssa_val_id && mapped < g.nodes.size()
+                && g.nodes[mapped].rep == tmp[s].rep) {
                 tmp[s].ssa_val_id = mapped;
-                changed = true;
+                changed           = true;
             }
         }
         if (changed) cp.slot_map_offset = encode_slot_map(g, tmp);
@@ -127,21 +138,21 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
 }
 
 /// Project selected blocks of src_g into a compact target graph and write back boundary cutpoints.
-[[nodiscard]] prim_graph* project_graph_impl(const prim_graph& src_g,
-                                             prim_graph* wb_g,
-                                             std::span<const uint8_t> selected_blocks) noexcept {
+[[nodiscard]] prim_graph* project_graph_impl(
+    const prim_graph& src_g, prim_graph* wb_g, std::span<const uint8_t> selected_blocks
+) noexcept {
     if (src_g.oom() || src_g.blocks.empty() || src_g.arena == nullptr) return nullptr;
     auto*      a          = src_g.arena;
     const auto src_bcount = static_cast<uint32_t>(src_g.blocks.size());
     const auto src_ncount = static_cast<uint32_t>(src_g.nodes.size());
-    auto is_sel = [&](uint32_t b) noexcept -> bool {
+    auto       is_sel     = [&](uint32_t b) noexcept -> bool {
         return selected_blocks.empty() || (b < selected_blocks.size() && selected_blocks[b] != 0u);
     };
     if (!is_sel(0u)) return nullptr;
 
     const size_t orig_wb_cps = (wb_g != nullptr) ? wb_g->cutpoints.size() : 0u;
     const size_t orig_wb_sm  = (wb_g != nullptr) ? wb_g->slot_map_bytes.size() : 0u;
-    auto rollback = [&]() noexcept -> prim_graph* {
+    auto         rollback    = [&]() noexcept -> prim_graph* {
         if (wb_g != nullptr) {
             (void)wb_g->cutpoints.resize(orig_wb_cps);
             (void)wb_g->slot_map_bytes.resize(orig_wb_sm);
@@ -191,14 +202,14 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
     if (mem == nullptr) return nullptr;
     auto* dst       = new (mem) prim_graph(*a, src_g.local_count);
     dst->virt_count = src_g.virt_count;
-    if (!clone_vec(src_g.consts, dst->consts) || !clone_vec(src_g.const_reps, dst->const_reps) ||
-        !clone_vec(src_g.local_events, dst->local_events) ||
-        !dst->blocks.resize(hot_bcount, prim_block{})) {
+    if (!clone_vec(src_g.consts, dst->consts) || !clone_vec(src_g.const_reps, dst->const_reps)
+        || !clone_vec(src_g.local_events, dst->local_events)
+        || !dst->blocks.resize(hot_bcount, prim_block{})) {
         return nullptr;
     }
     for (const exc_range& er : src_g.exc_ranges) {
         if (er.handler_bb_id < src_bcount && keep_bb[er.handler_bb_id] != 0u) {
-            exc_range mapped_er    = er;
+            exc_range mapped_er     = er;
             mapped_er.handler_bb_id = src_to_dst_bb[er.handler_bb_id];
             if (!dst->exc_ranges.push_back(mapped_er)) return nullptr;
         }
@@ -206,14 +217,13 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
 
     substrate::arena_vec<uint32_t> src_to_dst(*a), hoisted_b0(*a);
     substrate::arena_vec<uint8_t>  used_cp(*a);
-    if (!src_to_dst.resize(src_ncount, UINT32_MAX) ||
-        !used_cp.resize(src_g.cutpoints.size(), 0u)) {
+    if (!src_to_dst.resize(src_ncount, UINT32_MAX) || !used_cp.resize(src_g.cutpoints.size(), 0u)) {
         return nullptr;
     }
 
     auto record_resume_pc = [&](uint32_t did, uint32_t src_pc) noexcept -> bool {
-        if (dst->opt_to_resume_pc.size() < dst->nodes.size() &&
-            !dst->opt_to_resume_pc.resize(dst->nodes.size(), UINT32_MAX)) {
+        if (dst->opt_to_resume_pc.size() < dst->nodes.size()
+            && !dst->opt_to_resume_pc.resize(dst->nodes.size(), UINT32_MAX)) {
             return false;
         }
         dst->opt_to_resume_pc[did] = src_pc;
@@ -229,8 +239,8 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
         if (u >= src_ncount) return UINT32_MAX;
         if (src_to_dst[u] != UINT32_MAX) return src_to_dst[u];
         const auto& sn = src_g.nodes[u];
-        if (static_cast<prim_op>(sn.op) != prim_op::constant ||
-            static_cast<const_kind>(sn.subop) == const_kind::block_param) {
+        if (static_cast<prim_op>(sn.op) != prim_op::constant
+            || static_cast<const_kind>(sn.subop) == const_kind::block_param) {
             return UINT32_MAX;
         }
         const uint32_t did = emit_mapped(u, sn, src_g.locs[u]);
@@ -269,16 +279,18 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
             if (!extra.empty()) {
                 const uint32_t pool_off = dst->append_args(extra);
                 if (dst->oom()) return nullptr;
-                if (op == prim_op::alloc_virt || op == prim_op::stream_kernel) dn.lhs = pool_off;
-                else dn.rhs = pool_off;
+                if (op == prim_op::alloc_virt || op == prim_op::stream_kernel)
+                    dn.lhs = pool_off;
+                else
+                    dn.rhs = pool_off;
             }
             uint16_t cp_id = 0u;
             if (node_has_cutpoint(dn, cp_id) && cp_id < used_cp.size()) used_cp[cp_id] = 1u;
             const uint32_t did = emit_mapped(src_id, dn, src_g.locs[src_id]);
             if (did == UINT32_MAX || !dbb.insts.push(*a, did)) return nullptr;
         }
-        for (uint32_t ev_i = sbb.ev_begin;
-             ev_i < sbb.ev_end && ev_i < dst->local_events.size(); ++ev_i) {
+        for (uint32_t ev_i = sbb.ev_begin; ev_i < sbb.ev_end && ev_i < dst->local_events.size();
+             ++ev_i) {
             auto& ev = dst->local_events[ev_i];
             if (ev.at_prim_pc < src_ncount && src_to_dst[ev.at_prim_pc] != UINT32_MAX)
                 ev.at_prim_pc = src_to_dst[ev.at_prim_pc];
@@ -290,10 +302,12 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
     }
 
     bool remap_bad = false;
-    auto map_req = [&](uint32_t& v) noexcept {
+    auto map_req   = [&](uint32_t& v) noexcept {
         const uint32_t mv = map_or_hoist(v);
-        if (mv == UINT32_MAX) remap_bad = true;
-        else v = mv;
+        if (mv == UINT32_MAX)
+            remap_bad = true;
+        else
+            v = mv;
     };
     for (uint32_t db = 0; db < hot_bcount; ++db) {
         for (uint32_t did : dst->blocks[db].insts.span())
@@ -302,10 +316,9 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
     if (remap_bad) return nullptr;
 
     for (const auto& rp : src_g.rep_pairs) {
-        if (rp.boxed_id < src_ncount && rp.unboxed_id < src_ncount &&
-            src_to_dst[rp.boxed_id] != UINT32_MAX && src_to_dst[rp.unboxed_id] != UINT32_MAX) {
-            if (!dst->rep_pairs.push_back(
-                    {src_to_dst[rp.boxed_id], src_to_dst[rp.unboxed_id]})) {
+        if (rp.boxed_id < src_ncount && rp.unboxed_id < src_ncount
+            && src_to_dst[rp.boxed_id] != UINT32_MAX && src_to_dst[rp.unboxed_id] != UINT32_MAX) {
+            if (!dst->rep_pairs.push_back({src_to_dst[rp.boxed_id], src_to_dst[rp.unboxed_id]})) {
                 return nullptr;
             }
         }
@@ -323,9 +336,13 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
         }
         if (cp.slot_count == 0u) continue;
         auto binds = a->alloc_array<slot_binding>(cp.slot_count);
-        if (binds.empty() ||
-            !decode_slot_map({src_g.slot_map_bytes.data(), src_g.slot_map_bytes.size()},
-                             cp.slot_map_offset, cp.slot_count, binds)) {
+        if (binds.empty()
+            || !decode_slot_map(
+                {src_g.slot_map_bytes.data(), src_g.slot_map_bytes.size()},
+                cp.slot_map_offset,
+                cp.slot_count,
+                binds
+            )) {
             return nullptr;
         }
         for (auto& b : binds) {
@@ -337,19 +354,19 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
         if (dst->oom()) return nullptr;
     }
 
-    cfg_dom_tree src_dom(*a);
+    cfg_dom_tree                   src_dom(*a);
     substrate::arena_vec<uint32_t> out_cs(*a), out_span(*a);
     substrate::arena_vec<uint16_t> src_virt_of(*a), vctor(*a), vfcnt(*a);
     substrate::arena_vec<uint32_t> out_locals(*a), out_vfields(*a);
     substrate::arena_vec<uint8_t>  cold_reads_slot(*a);
-    auto src_din = a->alloc_array<bitword_view>(has_boundary ? src_bcount : 0u);
+    auto           src_din = a->alloc_array<bitword_view>(has_boundary ? src_bcount : 0u);
     const uint16_t lcnt = src_g.local_count, vcnt = src_g.virt_count;
-    uint16_t vmax_f = 1u;
+    uint16_t       vmax_f = 1u;
 
     if (has_boundary) {
-        if (!src_dom.build(src_g) || !out_cs.resize(src_bcount, 0u) ||
-            !out_span.resize(src_bcount, 0u) || !src_virt_of.resize(src_ncount, UINT16_MAX) ||
-            (lcnt > 0u && !cold_reads_slot.resize(lcnt, 0u))) {
+        if (!src_dom.build(src_g) || !out_cs.resize(src_bcount, 0u)
+            || !out_span.resize(src_bcount, 0u) || !src_virt_of.resize(src_ncount, UINT16_MAX)
+            || (lcnt > 0u && !cold_reads_slot.resize(lcnt, 0u))) {
             return nullptr;
         }
         if (vcnt > 0u) {
@@ -370,16 +387,19 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
                     const auto& bb    = src_g.blocks[b];
                     const auto  preds = src_dom.preds_of(b);
                     for (uint32_t p = 0; b > 0u && !preds.empty() && p < bb.params.size; ++p) {
-                        const uint32_t pid = bb.params.data[p];
-                        uint16_t common = UINT16_MAX;
-                        bool     first  = true, bad = false;
+                        const uint32_t pid    = bb.params.data[p];
+                        uint16_t       common = UINT16_MAX;
+                        bool           first = true, bad = false;
                         for (const cfg_edge& e : preds) {
                             const auto& ea = src_g.blocks[e.pred_bb].edge_args[e.branch_arm];
-                            if (p >= ea.size || ea.data[p] >= src_ncount) { bad = true; break; }
+                            if (p >= ea.size || ea.data[p] >= src_ncount) {
+                                bad = true;
+                                break;
+                            }
                             const uint32_t aid = ea.data[p];
                             if (aid == pid) continue;
-                            if (src_virt_of[aid] == UINT16_MAX ||
-                                (!first && src_virt_of[aid] != common)) {
+                            if (src_virt_of[aid] == UINT16_MAX
+                                || (!first && src_virt_of[aid] != common)) {
                                 bad = true;
                                 break;
                             }
@@ -392,17 +412,22 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
                         const auto& n  = src_g.nodes[id];
                         const auto  op = static_cast<prim_op>(n.op);
                         uint16_t    nv = src_virt_of[id];
-                        if (op == prim_op::borrow_pin && n.lhs < src_ncount &&
-                            src_virt_of[n.lhs] != UINT16_MAX &&
-                            (n.rhs == UINT32_MAX ||
-                             (n.rhs < src_ncount && src_virt_of[n.rhs] == src_virt_of[n.lhs])))
+                        if (op == prim_op::borrow_pin && n.lhs < src_ncount
+                            && src_virt_of[n.lhs] != UINT16_MAX
+                            && (n.rhs == UINT32_MAX
+                                || (n.rhs < src_ncount
+                                    && src_virt_of[n.rhs] == src_virt_of[n.lhs])))
                             nv = src_virt_of[n.lhs];
-                        else if (op == prim_op::retain_ref && n.lhs < src_ncount &&
-                                 src_virt_of[n.lhs] != UINT16_MAX)
+                        else if (
+                            op == prim_op::retain_ref && n.lhs < src_ncount
+                            && src_virt_of[n.lhs] != UINT16_MAX
+                        )
                             nv = src_virt_of[n.lhs];
-                        else if (op == prim_op::select && n.lhs < src_ncount &&
-                                 n.rhs < src_ncount && src_virt_of[n.lhs] != UINT16_MAX &&
-                                 src_virt_of[n.lhs] == src_virt_of[n.rhs])
+                        else if (
+                            op == prim_op::select && n.lhs < src_ncount && n.rhs < src_ncount
+                            && src_virt_of[n.lhs] != UINT16_MAX
+                            && src_virt_of[n.lhs] == src_virt_of[n.rhs]
+                        )
                             nv = src_virt_of[n.lhs];
                         if (src_virt_of[id] != nv) src_virt_of[id] = nv, chg = true;
                     }
@@ -413,8 +438,8 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
         for (uint32_t b = 0; lcnt > 0u && b < src_bcount; ++b) {
             if (keep_bb[b] != 0u) continue;
             const auto& bb = src_g.blocks[b];
-            for (uint32_t ei = bb.ev_begin;
-                 ei < bb.ev_end && ei < src_g.local_events.size(); ++ei) {
+            for (uint32_t ei = bb.ev_begin; ei < bb.ev_end && ei < src_g.local_events.size();
+                 ++ei) {
                 const auto& ev = src_g.local_events[ei];
                 if (ev.slot_idx < lcnt && ev.op != local_op::store)
                     cold_reads_slot[ev.slot_idx] = 1u;
@@ -423,13 +448,14 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
 
         substrate::arena_vec<uint8_t>  vis(*a), tok_cs(*a), tok_sp(*a);
         substrate::arena_vec<uint32_t> in_cs(*a), in_span(*a);
-        if (!vis.resize(src_bcount, 0u) || !in_cs.resize(src_bcount, 0u) ||
-            !in_span.resize(src_bcount, 0u) || !tok_cs.resize(src_ncount, UINT8_MAX) ||
-            !tok_sp.resize(src_ncount, UINT8_MAX)) {
+        if (!vis.resize(src_bcount, 0u) || !in_cs.resize(src_bcount, 0u)
+            || !in_span.resize(src_bcount, 0u) || !tok_cs.resize(src_ncount, UINT8_MAX)
+            || !tok_sp.resize(src_ncount, UINT8_MAX)) {
             return nullptr;
         }
-        auto meet_tok = [&](const substrate::arena_vec<uint8_t>& tok, uint32_t b,
-                            uint32_t p) noexcept -> uint8_t {
+        auto meet_tok = [&](const substrate::arena_vec<uint8_t>& tok,
+                            uint32_t                             b,
+                            uint32_t                             p) noexcept -> uint8_t {
             uint8_t common = UINT8_MAX;
             bool    first  = true;
             for (const cfg_edge& e : src_dom.preds_of(b)) {
@@ -442,7 +468,7 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
             }
             return first ? UINT8_MAX : common;
         };
-        vis[0u] = 1u;
+        vis[0u]            = 1u;
         bool mask_conflict = false;
         for (bool chg = true; chg && !mask_conflict;) {
             chg = false;
@@ -463,14 +489,17 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
                     if (op == prim_op::critical_enter && n.aux_id < 16u) {
                         cm |= (1u << n.aux_id);
                         tok_cs[id] = static_cast<uint8_t>(n.aux_id);
-                    } else if (op == prim_op::critical_exit && n.lhs < src_ncount &&
-                               tok_cs[n.lhs] < 16u) {
+                    } else if (
+                        op == prim_op::critical_exit && n.lhs < src_ncount && tok_cs[n.lhs] < 16u
+                    ) {
                         cm &= ~(1u << tok_cs[n.lhs]);
                     } else if (op == prim_op::span_acquire && n.subop < V16_MAX_STREAMS) {
                         sm |= (1u << n.subop);
                         tok_sp[id] = n.subop;
-                    } else if (op == prim_op::span_release && n.lhs < src_ncount &&
-                               tok_sp[n.lhs] < V16_MAX_STREAMS) {
+                    } else if (
+                        op == prim_op::span_release && n.lhs < src_ncount
+                        && tok_sp[n.lhs] < V16_MAX_STREAMS
+                    ) {
                         sm &= ~(1u << tok_sp[n.lhs]);
                     } else if (op == prim_op::borrow_pin && n.lhs < src_ncount) {
                         tok_cs[id] = tok_cs[n.lhs];
@@ -504,35 +533,40 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
         auto sb_scratch = alloc_bitwords(*a, src_ncount);
         if (src_g.oom()) return nullptr;
         for (uint32_t b = 0; b < src_bcount; ++b) {
-            src_din[b]     = alloc_bitwords(*a, src_ncount);
-            const auto& bb = src_g.blocks[b];
+            src_din[b]                                = alloc_bitwords(*a, src_ncount);
+            const auto&                            bb = src_g.blocks[b];
             substrate::arena_vec<uint32_t>         nuses(*a), ruses(*a);
             substrate::arena_vec<demand_edge_desc> dedges(*a);
             for (uint32_t id : bb.insts.span()) {
-                for_each_node_use(src_g, src_g.nodes[id],
-                                  [&](uint32_t u) noexcept { (void)nuses.push_back(u); });
+                for_each_node_use(src_g, src_g.nodes[id], [&](uint32_t u) noexcept {
+                    (void)nuses.push_back(u);
+                });
                 uint16_t cp_id = 0u;
-                if (node_has_cutpoint(src_g.nodes[id], cp_id) &&
-                    cp_id < src_g.cutpoints.size() && src_g.cutpoints[cp_id].slot_count > 0u) {
-                    const auto& cp = src_g.cutpoints[cp_id];
-                    auto tmp = a->alloc_array<slot_binding>(cp.slot_count);
-                    if (!tmp.empty() &&
-                        decode_slot_map({src_g.slot_map_bytes.data(), src_g.slot_map_bytes.size()},
-                                        cp.slot_map_offset, cp.slot_count, tmp)) {
+                if (node_has_cutpoint(src_g.nodes[id], cp_id) && cp_id < src_g.cutpoints.size()
+                    && src_g.cutpoints[cp_id].slot_count > 0u) {
+                    const auto& cp  = src_g.cutpoints[cp_id];
+                    auto        tmp = a->alloc_array<slot_binding>(cp.slot_count);
+                    if (!tmp.empty()
+                        && decode_slot_map(
+                            {src_g.slot_map_bytes.data(), src_g.slot_map_bytes.size()},
+                            cp.slot_map_offset,
+                            cp.slot_count,
+                            tmp
+                        )) {
                         for (const auto& it : tmp) (void)ruses.push_back(it.ssa_val_id);
                     }
                 }
                 const uint32_t bc = src_g.locs[id].bc_offset;
                 for (const exc_range& er : src_g.exc_ranges) {
-                    if (er.start_bc_offset <= bc && bc < er.end_bc_offset &&
-                        er.handler_bb_id < src_bcount) {
+                    if (er.start_bc_offset <= bc && bc < er.end_bc_offset
+                        && er.handler_bb_id < src_bcount) {
                         if (!src_g.blocks[er.handler_bb_id].params.empty()) return nullptr;
                         (void)dedges.push_back({er.handler_bb_id, {}, {}});
                     }
                 }
             }
-            for (uint32_t ei = bb.ev_begin;
-                 ei < bb.ev_end && ei < src_g.local_events.size(); ++ei) {
+            for (uint32_t ei = bb.ev_begin; ei < bb.ev_end && ei < src_g.local_events.size();
+                 ++ei) {
                 const auto& ev = src_g.local_events[ei];
                 if (ev.op == local_op::store && ev.ssa_val_id < src_ncount)
                     (void)ruses.push_back(ev.ssa_val_id);
@@ -540,8 +574,9 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
             (void)for_each_term_edge(src_g, b, [&](uint32_t s, uint8_t arm) noexcept {
                 if (s == PRIM_RETURN_BB) {
                     for (uint32_t u : bb.edge_args[arm].span()) (void)nuses.push_back(u);
-                } else if (s < src_bcount &&
-                           bb.edge_args[arm].size == src_g.blocks[s].params.size) {
+                } else if (
+                    s < src_bcount && bb.edge_args[arm].size == src_g.blocks[s].params.size
+                ) {
                     (void)dedges.push_back({s, bb.edge_args[arm].span(), {}});
                 }
                 return true;
@@ -552,29 +587,31 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
                 if (!buf.empty()) std::memcpy(buf.data(), vec.data(), vec.size() * sizeof(Elem));
                 return std::span<const Elem>{buf.data(), buf.size()};
             };
-            dblocks[b] = {bb.params.span(), bb.insts.span(), dup_sp(nuses), dup_sp(ruses),
-                          dup_sp(dedges)};
+            dblocks[b]
+                = {bb.params.span(), bb.insts.span(), dup_sp(nuses), dup_sp(ruses), dup_sp(dedges)};
         }
         if (a->oom() || !propagate_edge_demand(dblocks, src_din, sa, sb_scratch)) return nullptr;
 
-        const size_t ltotal  = static_cast<size_t>(src_bcount) * lcnt;
-        const size_t vstride = static_cast<size_t>(vcnt) * vmax_f;
-        const size_t vtotal  = static_cast<size_t>(src_bcount) * vstride;
+        const size_t                   ltotal  = static_cast<size_t>(src_bcount) * lcnt;
+        const size_t                   vstride = static_cast<size_t>(vcnt) * vmax_f;
+        const size_t                   vtotal  = static_cast<size_t>(src_bcount) * vstride;
         substrate::arena_vec<uint32_t> entry_loc(*a), cur_loc(*a), cur_vf(*a);
-        if ((lcnt > 0u && (!entry_loc.resize(lcnt, K_LATTICE_BOT) ||
-                           !out_locals.resize(ltotal, K_LATTICE_TOP) ||
-                           !cur_loc.resize(lcnt, K_LATTICE_BOT))) ||
-            (vcnt > 0u && (!out_vfields.resize(vtotal, K_LATTICE_TOP) ||
-                           !cur_vf.resize(vstride, K_LATTICE_BOT)))) {
+        if ((lcnt > 0u
+             && (!entry_loc.resize(lcnt, K_LATTICE_BOT) || !out_locals.resize(ltotal, K_LATTICE_TOP)
+                 || !cur_loc.resize(lcnt, K_LATTICE_BOT)))
+            || (vcnt > 0u
+                && (!out_vfields.resize(vtotal, K_LATTICE_TOP)
+                    || !cur_vf.resize(vstride, K_LATTICE_BOT)))) {
             return nullptr;
         }
         if (lcnt > 0u) {
-            const auto& bb0 = src_g.blocks[0u];
+            const auto&                   bb0 = src_g.blocks[0u];
             substrate::arena_vec<uint8_t> p_claimed(*a);
             if (!p_claimed.resize(bb0.params.size, 0u)) return nullptr;
             for (const auto& ev : src_g.local_events) {
-                if ((ev.op != local_op::load && ev.op != local_op::load_and_clear) ||
-                    ev.slot_idx >= lcnt || ev.ssa_val_id >= src_ncount) continue;
+                if ((ev.op != local_op::load && ev.op != local_op::load_and_clear)
+                    || ev.slot_idx >= lcnt || ev.ssa_val_id >= src_ncount)
+                    continue;
                 const uint32_t lhs = src_g.nodes[ev.ssa_val_id].lhs;
                 for (uint32_t p = 0; p < bb0.params.size; ++p) {
                     if (bb0.params.data[p] == lhs && entry_loc[ev.slot_idx] == K_LATTICE_BOT) {
@@ -601,10 +638,12 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
                 for (const cfg_edge& e : (b > 0u ? preds : std::span<const cfg_edge>{})) {
                     for (uint16_t k = 0; k < lcnt; ++k)
                         cur_loc[k] = meet_lattice_val(
-                            cur_loc[k], out_locals[static_cast<size_t>(e.pred_bb) * lcnt + k]);
+                            cur_loc[k], out_locals[static_cast<size_t>(e.pred_bb) * lcnt + k]
+                        );
                     for (size_t k = 0; k < vstride; ++k)
                         cur_vf[k] = meet_lattice_val(
-                            cur_vf[k], out_vfields[static_cast<size_t>(e.pred_bb) * vstride + k]);
+                            cur_vf[k], out_vfields[static_cast<size_t>(e.pred_bb) * vstride + k]
+                        );
                 }
                 if (b > 0u && !preds.empty()) {
                     for (uint16_t k = 0; k < lcnt; ++k) {
@@ -613,8 +652,8 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
                             const uint32_t pid   = bb.params.data[p];
                             bool           match = true, seen = false;
                             for (const cfg_edge& e : preds) {
-                                const uint32_t pv =
-                                    out_locals[static_cast<size_t>(e.pred_bb) * lcnt + k];
+                                const uint32_t pv
+                                    = out_locals[static_cast<size_t>(e.pred_bb) * lcnt + k];
                                 if (pv == K_LATTICE_TOP) continue;
                                 const auto& ea = src_g.blocks[e.pred_bb].edge_args[e.branch_arm];
                                 if (p >= ea.size || (ea.data[p] != pv && ea.data[p] != pid)) {
@@ -631,15 +670,18 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
                     }
                 }
                 for (uint32_t ei = bb.ev_begin;
-                     lcnt > 0u && ei < bb.ev_end && ei < src_g.local_events.size(); ++ei) {
+                     lcnt > 0u && ei < bb.ev_end && ei < src_g.local_events.size();
+                     ++ei) {
                     const auto& ev = src_g.local_events[ei];
                     if (ev.slot_idx >= lcnt) continue;
-                    if (ev.op == local_op::store) cur_loc[ev.slot_idx] = ev.ssa_val_id;
+                    if (ev.op == local_op::store)
+                        cur_loc[ev.slot_idx] = ev.ssa_val_id;
                     else if (ev.op == local_op::del || ev.op == local_op::load_and_clear)
                         cur_loc[ev.slot_idx] = K_LATTICE_BOT;
-                    else if (ev.op == local_op::load && cur_loc[ev.slot_idx] >= src_ncount &&
-                             ev.ssa_val_id < src_ncount &&
-                             src_g.nodes[ev.ssa_val_id].lhs < src_ncount)
+                    else if (
+                        ev.op == local_op::load && cur_loc[ev.slot_idx] >= src_ncount
+                        && ev.ssa_val_id < src_ncount && src_g.nodes[ev.ssa_val_id].lhs < src_ncount
+                    )
                         cur_loc[ev.slot_idx] = src_g.nodes[ev.ssa_val_id].lhs;
                 }
                 for (uint32_t id : (vcnt > 0u ? bb.insts.span() : std::span<const uint32_t>{})) {
@@ -648,14 +690,16 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
                     if (op == prim_op::alloc_virt && n.rhs < vcnt) {
                         const auto args = src_g.extra_args_of(n);
                         for (uint16_t f = 0; f < vmax_f; ++f)
-                            cur_vf[static_cast<size_t>(n.rhs) * vmax_f + f] =
-                                (f < args.size()) ? args[f] : K_LATTICE_BOT;
-                    } else if (op == prim_op::store_field && n.lhs < src_ncount &&
-                               src_virt_of[n.lhs] != UINT16_MAX) {
+                            cur_vf[static_cast<size_t>(n.rhs) * vmax_f + f]
+                                = (f < args.size()) ? args[f] : K_LATTICE_BOT;
+                    } else if (
+                        op == prim_op::store_field && n.lhs < src_ncount
+                        && src_virt_of[n.lhs] != UINT16_MAX
+                    ) {
                         const uint16_t vid = src_virt_of[n.lhs];
                         if (n.aux_id < vfcnt[vid])
-                            cur_vf[static_cast<size_t>(vid) * vmax_f + n.aux_id] =
-                                src_g.stored_val_id(n);
+                            cur_vf[static_cast<size_t>(vid) * vmax_f + n.aux_id]
+                                = src_g.stored_val_id(n);
                     }
                 }
                 for (uint16_t k = 0; k < lcnt; ++k) {
@@ -675,8 +719,8 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
         const uint32_t dst_b       = src_to_dst_bb[sb];
         const auto&    sbb         = src_g.blocks[sb];
         const uint32_t src_term_id = sbb.insts.data[sbb.insts.size - 1u];
-        const uint32_t dst_term_id =
-            dst->blocks[dst_b].insts.data[dst->blocks[dst_b].insts.size - 1u];
+        const uint32_t dst_term_id
+            = dst->blocks[dst_b].insts.data[dst->blocks[dst_b].insts.size - 1u];
         const auto top = static_cast<prim_op>(dst->nodes[dst_term_id].op);
 
         auto copy_hot_eargs = [&](uint8_t arm) noexcept -> bool {
@@ -697,8 +741,8 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
             if (src_succ >= src_bcount) return false;
             if (keep_bb[src_succ] != 0u) {
                 const uint32_t dst_succ = src_to_dst_bb[src_succ];
-                if (!copy_hot_eargs(arm) ||
-                    !dst->blocks[dst_succ].in_edges.push(*a, cfg_edge{dst_b, arm})) {
+                if (!copy_hot_eargs(arm)
+                    || !dst->blocks[dst_succ].in_edges.push(*a, cfg_edge{dst_b, arm})) {
                     return false;
                 }
                 out_dst_bb = static_cast<uint16_t>(dst_succ);
@@ -706,9 +750,9 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
             }
 
             const auto& ubb = src_g.blocks[src_succ];
-            if (ubb.insts.empty() || wb_g == nullptr ||
-                dst->cutpoints.size() != wb_g->cutpoints.size() ||
-                dst->cutpoints.size() >= UINT16_MAX) {
+            if (ubb.insts.empty() || wb_g == nullptr
+                || dst->cutpoints.size() != wb_g->cutpoints.size()
+                || dst->cutpoints.size() >= UINT16_MAX) {
                 return false;
             }
             const auto eargs   = sbb.edge_args[arm].span();
@@ -717,18 +761,19 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
 
             substrate::arena_vec<slot_binding>  dst_binds(*a), wb_binds(*a);
             substrate::arena_vec<virt_obj_plan> vplans(*a);
-            uint32_t next_slot     = lcnt;
-            uint64_t planned_vmask = 0ULL;
+            uint32_t                            next_slot     = lcnt;
+            uint64_t                            planned_vmask = 0ULL;
 
             for (uint16_t k = 0; k < lcnt; ++k) {
                 uint32_t slv = out_locals[static_cast<size_t>(sb) * lcnt + k];
                 if (slv >= src_ncount) {
                     for (uint32_t ei = ubb.ev_begin;
-                         ei < ubb.ev_end && ei < src_g.local_events.size(); ++ei) {
+                         ei < ubb.ev_end && ei < src_g.local_events.size();
+                         ++ei) {
                         const auto& ev = src_g.local_events[ei];
                         if (ev.slot_idx != k) continue;
-                        if ((ev.op == local_op::load || ev.op == local_op::load_and_clear) &&
-                            ev.ssa_val_id < src_ncount) {
+                        if ((ev.op == local_op::load || ev.op == local_op::load_and_clear)
+                            && ev.ssa_val_id < src_ncount) {
                             const uint32_t lhs = src_g.nodes[ev.ssa_val_id].lhs;
                             for (size_t p = 0; p < tparams.size(); ++p)
                                 if (tparams[p] == lhs) slv = eargs[p];
@@ -739,8 +784,8 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
                 }
                 if (slv >= src_ncount) continue;
                 const auto& ln = src_g.nodes[slv];
-                if (static_cast<prim_op>(ln.op) == prim_op::constant &&
-                    static_cast<const_kind>(ln.subop) == const_kind::unbound) {
+                if (static_cast<prim_op>(ln.op) == prim_op::constant
+                    && static_cast<const_kind>(ln.subop) == const_kind::unbound) {
                     continue;
                 }
                 if (src_virt_of[slv] != UINT16_MAX) {
@@ -749,24 +794,24 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
                 }
                 const uint32_t dst_slv = map_or_hoist(slv);
                 if (dst_slv == UINT32_MAX || ln.rep == val_rep::exact_acc) continue;
-                if (!dst_binds.push_back({dst_slv, k, ln.rep}) ||
-                    !wb_binds.push_back({slv, k, ln.rep})) {
+                if (!dst_binds.push_back({dst_slv, k, ln.rep})
+                    || !wb_binds.push_back({slv, k, ln.rep})) {
                     return false;
                 }
             }
 
             for (size_t p = 0; p < tparams.size(); ++p) {
                 const uint32_t spid = tparams[p], said = eargs[p];
-                if (spid >= src_ncount || said >= src_ncount || src_virt_of[said] != UINT16_MAX ||
-                    src_g.nodes[spid].rep == val_rep::exact_acc || next_slot >= V16_MAX_LOCALS) {
+                if (spid >= src_ncount || said >= src_ncount || src_virt_of[said] != UINT16_MAX
+                    || src_g.nodes[spid].rep == val_rep::exact_acc || next_slot >= V16_MAX_LOCALS) {
                     return false;
                 }
                 const uint32_t dst_aid = map_or_hoist(said);
                 if (dst_aid == UINT32_MAX) return false;
                 const auto    sidx = static_cast<uint16_t>(next_slot++);
                 const val_rep rep  = src_g.nodes[spid].rep;
-                if (!dst_binds.push_back({dst_aid, sidx, rep}) ||
-                    !wb_binds.push_back({spid, sidx, rep})) {
+                if (!dst_binds.push_back({dst_aid, sidx, rep})
+                    || !wb_binds.push_back({spid, sidx, rep})) {
                     return false;
                 }
             }
@@ -779,8 +824,8 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
                 }
                 const auto& sn  = src_g.nodes[sv];
                 const auto  sop = static_cast<prim_op>(sn.op);
-                if (sop == prim_op::constant &&
-                    static_cast<const_kind>(sn.subop) != const_kind::block_param) {
+                if (sop == prim_op::constant
+                    && static_cast<const_kind>(sn.subop) != const_kind::block_param) {
                     return;
                 }
                 if (src_virt_of[sv] != UINT16_MAX) {
@@ -789,15 +834,21 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
                         return;
                     }
                     const uint16_t vid = src_virt_of[sv];
-                    if (vid >= vcnt || vid >= 64u) { live_ok = false; return; }
+                    if (vid >= vcnt || vid >= 64u) {
+                        live_ok = false;
+                        return;
+                    }
                     if ((planned_vmask & (1ULL << vid)) != 0ULL) return;
                     planned_vmask |= (1ULL << vid);
                     const uint16_t fcnt = vfcnt[vid];
-                    if (fcnt > 0u && next_slot < V16_HOT_SLOTS &&
-                        next_slot + fcnt > V16_HOT_SLOTS) {
+                    if (fcnt > 0u && next_slot < V16_HOT_SLOTS
+                        && next_slot + fcnt > V16_HOT_SLOTS) {
                         next_slot = V16_HOT_SLOTS;
                     }
-                    if (next_slot + fcnt > V16_MAX_LOCALS) { live_ok = false; return; }
+                    if (next_slot + fcnt > V16_MAX_LOCALS) {
+                        live_ok = false;
+                        return;
+                    }
                     const auto fstart = static_cast<uint16_t>(next_slot);
                     next_slot += fcnt;
                     const size_t base_vf = (static_cast<size_t>(sb) * vcnt + vid) * vmax_f;
@@ -808,11 +859,14 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
                             return;
                         }
                         const uint32_t dst_fv = map_or_hoist(sfv);
-                        if (dst_fv == UINT32_MAX) { live_ok = false; return; }
+                        if (dst_fv == UINT32_MAX) {
+                            live_ok = false;
+                            return;
+                        }
                         const auto    fs   = static_cast<uint16_t>(fstart + f);
                         const val_rep frep = src_g.nodes[sfv].rep;
-                        if (!dst_binds.push_back({dst_fv, fs, frep}) ||
-                            !wb_binds.push_back({sfv, fs, frep})) {
+                        if (!dst_binds.push_back({dst_fv, fs, frep})
+                            || !wb_binds.push_back({sfv, fs, frep})) {
                             live_ok = false;
                             return;
                         }
@@ -821,14 +875,14 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
                     return;
                 }
                 const uint32_t dst_sv = map_or_hoist(sv);
-                if (dst_sv == UINT32_MAX || sn.rep == val_rep::exact_acc ||
-                    next_slot >= V16_MAX_LOCALS) {
+                if (dst_sv == UINT32_MAX || sn.rep == val_rep::exact_acc
+                    || next_slot >= V16_MAX_LOCALS) {
                     live_ok = false;
                     return;
                 }
                 const auto sidx = static_cast<uint16_t>(next_slot++);
-                if (!dst_binds.push_back({dst_sv, sidx, sn.rep}) ||
-                    !wb_binds.push_back({sv, sidx, sn.rep})) {
+                if (!dst_binds.push_back({dst_sv, sidx, sn.rep})
+                    || !wb_binds.push_back({sv, sidx, sn.rep})) {
                     live_ok = false;
                 }
             });
@@ -844,8 +898,8 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
 
             const auto     new_cp_id = static_cast<uint16_t>(dst->cutpoints.size());
             const uint32_t resume_pc = ubb.insts.data[0];
-            const prim_loc rloc      = (resume_pc < src_g.locs.size())
-                ? src_g.locs[resume_pc] : prim_loc{0u, V16_NO_LINE};
+            const prim_loc rloc      = (resume_pc < src_g.locs.size()) ? src_g.locs[resume_pc] :
+                                                                         prim_loc{0u, V16_NO_LINE};
 
             cutpoint_desc base_cp{};
             base_cp.cutpoint_id      = new_cp_id;
@@ -858,14 +912,16 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
             base_cp.slot_count       = static_cast<uint16_t>(dst_binds.size());
             base_cp.virt_plans       = vp_ptr;
 
-            cutpoint_desc dst_cp   = base_cp;
-            cutpoint_desc wb_cp    = base_cp;
-            dst_cp.slot_map_offset = dst_binds.empty()
-                ? 0u : encode_slot_map(*dst, {dst_binds.data(), dst_binds.size()});
-            wb_cp.slot_map_offset  = wb_binds.empty()
-                ? 0u : encode_slot_map(*wb_g, {wb_binds.data(), wb_binds.size()});
-            if (dst->oom() || wb_g->oom() ||
-                !dst->cutpoints.push_back(dst_cp) || !wb_g->cutpoints.push_back(wb_cp)) {
+            cutpoint_desc dst_cp = base_cp;
+            cutpoint_desc wb_cp  = base_cp;
+            dst_cp.slot_map_offset
+                = dst_binds.empty() ? 0u :
+                                      encode_slot_map(*dst, {dst_binds.data(), dst_binds.size()});
+            wb_cp.slot_map_offset = wb_binds.empty() ?
+                                        0u :
+                                        encode_slot_map(*wb_g, {wb_binds.data(), wb_binds.size()});
+            if (dst->oom() || wb_g->oom() || !dst->cutpoints.push_back(dst_cp)
+                || !wb_g->cutpoints.push_back(wb_cp)) {
                 return false;
             }
 
@@ -877,10 +933,10 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
             if (!dblk.in_edges.push(*a, cfg_edge{dst_b, arm})) return false;
 
             prim_node dcn{};
-            dcn.op     = static_cast<uint8_t>(prim_op::deopt_continue);
-            dcn.rep    = val_rep::void_;
-            dcn.subop  = V16_FAULT_NONE;
-            dcn.aux_id = new_cp_id;
+            dcn.op                = static_cast<uint8_t>(prim_op::deopt_continue);
+            dcn.rep               = val_rep::void_;
+            dcn.subop             = V16_FAULT_NONE;
+            dcn.aux_id            = new_cp_id;
             const uint32_t dcn_id = dst->emit_inst(deopt_bb, dcn, rloc);
             if (dcn_id == UINT32_MAX || !record_resume_pc(dcn_id, src_term_id)) return false;
             out_dst_bb = static_cast<uint16_t>(deopt_bb);
@@ -893,7 +949,7 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
             dst->nodes[dst_term_id].aux_id = d0;
         } else if (top == prim_op::region_branch) {
             const auto& sterm = src_g.nodes[src_term_id];
-            uint16_t    d0    = 0u, d1 = 0u;
+            uint16_t    d0 = 0u, d1 = 0u;
             if (!wire_arm(0u, sterm.aux_id, d0) || !wire_arm(1u, sterm.extra_u16, d1))
                 return rollback();
             dst->nodes[dst_term_id].aux_id    = d0;
@@ -911,15 +967,13 @@ void apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
         for (uint32_t i = orig_n; i > 0u; --i) {
             b0_insts.data[i - 1u + hoist_n] = b0_insts.data[i - 1u];
         }
-        for (uint32_t i = 0; i < hoist_n; ++i) {
-            b0_insts.data[i] = hoisted_b0[i];
-        }
+        for (uint32_t i = 0; i < hoist_n; ++i) { b0_insts.data[i] = hoisted_b0[i]; }
     }
 
     return dst->oom() ? rollback() : dst;
 }
 
-} // namespace
+}   // namespace
 
 uint32_t encode_slot_map(prim_graph& g, std::span<const slot_binding> bindings) noexcept {
     if (g.oom()) return 0u;
@@ -932,22 +986,25 @@ uint32_t encode_slot_map(prim_graph& g, std::span<const slot_binding> bindings) 
     return start;
 }
 
-bool decode_slot_map(std::span<const uint8_t> stream, uint32_t offset, uint16_t count,
-                     std::span<slot_binding> out) noexcept {
+bool decode_slot_map(
+    std::span<const uint8_t> stream, uint32_t offset, uint16_t count, std::span<slot_binding> out
+) noexcept {
     if (out.size() < count || offset > stream.size()) return false;
     size_t pos = offset;
     for (uint16_t i = 0; i < count; ++i) {
         uint32_t vid = 0u, sidx = 0u, rtag = 0u;
-        if (!read_varint(stream, pos, vid) || !read_varint(stream, pos, sidx) ||
-            !read_varint(stream, pos, rtag)) return false;
+        if (!read_varint(stream, pos, vid) || !read_varint(stream, pos, sidx)
+            || !read_varint(stream, pos, rtag))
+            return false;
         if (sidx > UINT16_MAX || rtag >= V16_REP_COUNT) return false;
         out[i] = {vid, static_cast<uint16_t>(sidx), static_cast<val_rep>(rtag)};
     }
     return true;
 }
 
-prim_graph* project_opt_graph(prim_graph& resume_g,
-                              std::span<const uint8_t> selected_blocks) noexcept {
+prim_graph* project_opt_graph(
+    prim_graph& resume_g, std::span<const uint8_t> selected_blocks
+) noexcept {
     return project_graph_impl(resume_g, &resume_g, selected_blocks);
 }
 
@@ -957,8 +1014,8 @@ bool simplify_graph(prim_graph& opt_g, compile_metrics* metrics) noexcept {
     size_t initial_insts = 0;
     for (const auto& bb : opt_g.blocks) initial_insts += bb.insts.size;
     if (metrics != nullptr)
-        metrics->prim_nodes_initial =
-            static_cast<uint16_t>(initial_insts > UINT16_MAX ? UINT16_MAX : initial_insts);
+        metrics->prim_nodes_initial
+            = static_cast<uint16_t>(initial_insts > UINT16_MAX ? UINT16_MAX : initial_insts);
 
     const auto subst_cap = static_cast<uint32_t>(opt_g.nodes.size() + initial_insts + 16u);
     auto       subst     = payload_subst_table::create(*arena, subst_cap);
@@ -992,14 +1049,14 @@ bool simplify_graph(prim_graph& opt_g, compile_metrics* metrics) noexcept {
 
     for (size_t i = 0; i < opt_g.nodes.size(); ++i) {
         const auto& n = opt_g.nodes[i];
-        if (static_cast<prim_op>(n.op) == prim_op::constant &&
-            static_cast<const_kind>(n.subop) == const_kind::literal)
+        if (static_cast<prim_op>(n.op) == prim_op::constant
+            && static_cast<const_kind>(n.subop) == const_kind::literal)
             if (!record_const(static_cast<uint32_t>(i), n.lhs)) return false;
     }
 
     for (uint32_t b = 0; b < static_cast<uint32_t>(opt_g.blocks.size()); ++b) {
         substrate::arena_vec<uint32_t> seen_guards(*arena);
-        const uint32_t inst_cnt = opt_g.blocks[b].insts.size;
+        const uint32_t                 inst_cnt = opt_g.blocks[b].insts.size;
         for (uint32_t ii = 0; ii < inst_cnt; ++ii) {
             const uint32_t id = opt_g.blocks[b].insts.data[ii];
             prim_node      n  = opt_g.nodes[id];
@@ -1011,10 +1068,11 @@ bool simplify_graph(prim_graph& opt_g, compile_metrics* metrics) noexcept {
             val_slot folded_slot{};
             val_rep  folded_rep = val_rep::void_;
             if (try_eval_scalar(opt_g, n, lit_const, folded_slot, folded_rep)) {
-                const uint32_t cid =
-                    emit_const_replacement(opt_g, 0u, folded_rep, folded_slot, opt_g.locs[id]);
-                if (cid == UINT32_MAX || !record_const(cid, opt_g.nodes[cid].lhs) ||
-                    !link_subst(id, cid) || !mark_killed(id)) return false;
+                const uint32_t cid
+                    = emit_const_replacement(opt_g, 0u, folded_rep, folded_slot, opt_g.locs[id]);
+                if (cid == UINT32_MAX || !record_const(cid, opt_g.nodes[cid].lhs)
+                    || !link_subst(id, cid) || !mark_killed(id))
+                    return false;
                 continue;
             }
 
@@ -1022,14 +1080,19 @@ bool simplify_graph(prim_graph& opt_g, compile_metrics* metrics) noexcept {
                 const auto k    = static_cast<binary_kind>(n.subop);
                 uint32_t   repl = UINT32_MAX;
                 if (k == binary_kind::add) {
-                    if (is_int_const_val(n.rhs, 0)) repl = n.lhs;
-                    else if (is_int_const_val(n.lhs, 0)) repl = n.rhs;
-                } else if (k == binary_kind::sub || k == binary_kind::bit_or ||
-                           k == binary_kind::bit_xor) {
+                    if (is_int_const_val(n.rhs, 0))
+                        repl = n.lhs;
+                    else if (is_int_const_val(n.lhs, 0))
+                        repl = n.rhs;
+                } else if (
+                    k == binary_kind::sub || k == binary_kind::bit_or || k == binary_kind::bit_xor
+                ) {
                     if (is_int_const_val(n.rhs, 0)) repl = n.lhs;
                 } else if (k == binary_kind::mul) {
-                    if (is_int_const_val(n.rhs, 1)) repl = n.lhs;
-                    else if (is_int_const_val(n.lhs, 1)) repl = n.rhs;
+                    if (is_int_const_val(n.rhs, 1))
+                        repl = n.lhs;
+                    else if (is_int_const_val(n.lhs, 1))
+                        repl = n.rhs;
                 }
                 if (repl != UINT32_MAX) {
                     if (!link_subst(id, repl) || !mark_killed(id)) return false;
@@ -1041,19 +1104,21 @@ bool simplify_graph(prim_graph& opt_g, compile_metrics* metrics) noexcept {
                 const auto in_rep = static_cast<val_rep>(n.policy);
                 if (is_scalar_rep(in_rep) && !is_fp_rep(in_rep) && n.lhs == n.rhs) {
                     const auto p = static_cast<cmp_pred>(n.subop);
-                    const bool refl = (p == cmp_pred::eq || p == cmp_pred::le ||
-                                       p == cmp_pred::ge || p == cmp_pred::ule ||
-                                       p == cmp_pred::uge);
-                    const bool irrefl = (p == cmp_pred::ne || p == cmp_pred::lt ||
-                                         p == cmp_pred::gt || p == cmp_pred::ult ||
-                                         p == cmp_pred::ugt);
+                    const bool refl
+                        = (p == cmp_pred::eq || p == cmp_pred::le || p == cmp_pred::ge
+                           || p == cmp_pred::ule || p == cmp_pred::uge);
+                    const bool irrefl
+                        = (p == cmp_pred::ne || p == cmp_pred::lt || p == cmp_pred::gt
+                           || p == cmp_pred::ult || p == cmp_pred::ugt);
                     if (refl || irrefl) {
                         val_slot bslot{};
-                        bslot.u64 = refl ? 1ULL : 0ULL;
+                        bslot.u64          = refl ? 1ULL : 0ULL;
                         const uint32_t cid = emit_const_replacement(
-                            opt_g, 0u, val_rep::bool_, bslot, opt_g.locs[id]);
-                        if (cid == UINT32_MAX || !record_const(cid, opt_g.nodes[cid].lhs) ||
-                            !link_subst(id, cid) || !mark_killed(id)) return false;
+                            opt_g, 0u, val_rep::bool_, bslot, opt_g.locs[id]
+                        );
+                        if (cid == UINT32_MAX || !record_const(cid, opt_g.nodes[cid].lhs)
+                            || !link_subst(id, cid) || !mark_killed(id))
+                            return false;
                         continue;
                     }
                 }
@@ -1074,8 +1139,8 @@ bool simplify_graph(prim_graph& opt_g, compile_metrics* metrics) noexcept {
 
             if (op == prim_op::unbox && n.lhs < opt_g.nodes.size()) {
                 const auto& src = opt_g.nodes[n.lhs];
-                if (static_cast<prim_op>(src.op) == prim_op::box &&
-                    static_cast<val_rep>(src.policy) == n.rep) {
+                if (static_cast<prim_op>(src.op) == prim_op::box
+                    && static_cast<val_rep>(src.policy) == n.rep) {
                     if (!link_subst(id, subst.lookup(src.lhs)) || !mark_killed(id)) return false;
                     continue;
                 }
@@ -1092,10 +1157,10 @@ bool simplify_graph(prim_graph& opt_g, compile_metrics* metrics) noexcept {
                 bool dup = false;
                 for (const uint32_t gid : seen_guards) {
                     const auto& prev = opt_g.nodes[gid];
-                    if (prev.op == n.op && prev.lhs == n.lhs &&
-                        (op == prim_op::guard_pred ||
-                         (prev.subop == n.subop && prev.extra_u16 == n.extra_u16 &&
-                          prev.rhs == n.rhs))) {
+                    if (prev.op == n.op && prev.lhs == n.lhs
+                        && (op == prim_op::guard_pred
+                            || (prev.subop == n.subop && prev.extra_u16 == n.extra_u16
+                                && prev.rhs == n.rhs))) {
                         dup = true;
                         break;
                     }
@@ -1114,8 +1179,10 @@ bool simplify_graph(prim_graph& opt_g, compile_metrics* metrics) noexcept {
     substrate::arena_vec<uint32_t> def_bb(*arena);
     if (!def_bb.resize(opt_g.nodes.size(), 0u)) return false;
     for (uint32_t b = 0; b < static_cast<uint32_t>(opt_g.blocks.size()); ++b) {
-        for (uint32_t p : opt_g.blocks[b].params.span()) if (p < def_bb.size()) def_bb[p] = b;
-        for (uint32_t id : opt_g.blocks[b].insts.span()) if (id < def_bb.size()) def_bb[id] = b;
+        for (uint32_t p : opt_g.blocks[b].params.span())
+            if (p < def_bb.size()) def_bb[p] = b;
+        for (uint32_t id : opt_g.blocks[b].insts.span())
+            if (id < def_bb.size()) def_bb[id] = b;
     }
 
     for (uint32_t b = 1u; b < static_cast<uint32_t>(opt_g.blocks.size()); ++b) {
@@ -1145,18 +1212,18 @@ bool simplify_graph(prim_graph& opt_g, compile_metrics* metrics) noexcept {
                 hdr_effect_seen = true;
                 break;
             }
-            if (!hdr_effect_seen && op == prim_op::guard_epoch &&
-                n.lhs < def_bb.size() && def_bb[n.lhs] <= pre_bb &&
-                (!guard_epoch_has_ssa_rhs(n) ||
-                 (n.rhs < def_bb.size() && def_bb[n.rhs] <= pre_bb))) {
+            if (!hdr_effect_seen && op == prim_op::guard_epoch && n.lhs < def_bb.size()
+                && def_bb[n.lhs] <= pre_bb
+                && (!guard_epoch_has_ssa_rhs(n)
+                    || (n.rhs < def_bb.size() && def_bb[n.rhs] <= pre_bb))) {
                 const uint32_t term_id              = pre.insts.data[pre.insts.size - 1u];
                 pre.insts.data[pre.insts.size - 1u] = id;
                 if (!pre.insts.push(*arena, term_id) || !mark_killed(id)) return false;
                 def_bb[id]    = pre_bb;
                 kill_inst[id] = 2u;
                 if (metrics != nullptr)
-                    metrics->guards_hoisted_licm =
-                        static_cast<uint16_t>(metrics->guards_hoisted_licm + 1u);
+                    metrics->guards_hoisted_licm
+                        = static_cast<uint16_t>(metrics->guards_hoisted_licm + 1u);
             }
         }
         compact_block_insts(opt_g, hdr, [&](uint32_t id) noexcept {
@@ -1176,7 +1243,9 @@ bool simplify_graph(prim_graph& opt_g, compile_metrics* metrics) noexcept {
 
     substrate::arena_vec<uint32_t> uses(*arena);
     if (!uses.resize(opt_g.nodes.size(), 0u)) return false;
-    auto bump = [&](uint32_t u) noexcept { if (u < uses.size()) ++uses[u]; };
+    auto bump = [&](uint32_t u) noexcept {
+        if (u < uses.size()) ++uses[u];
+    };
     for (const auto& bb : opt_g.blocks) {
         for (uint32_t id : bb.insts.span()) for_each_node_use(opt_g, opt_g.nodes[id], bump);
         for (uint8_t arm = 0; arm < 2u; ++arm)
@@ -1188,9 +1257,13 @@ bool simplify_graph(prim_graph& opt_g, compile_metrics* metrics) noexcept {
     for (const auto& cp : opt_g.cutpoints) {
         if (cp.slot_count == 0u) continue;
         auto tmp = arena->alloc_array<slot_binding>(cp.slot_count);
-        if (!tmp.empty() &&
-            decode_slot_map({opt_g.slot_map_bytes.data(), opt_g.slot_map_bytes.size()},
-                            cp.slot_map_offset, cp.slot_count, tmp))
+        if (!tmp.empty()
+            && decode_slot_map(
+                {opt_g.slot_map_bytes.data(), opt_g.slot_map_bytes.size()},
+                cp.slot_map_offset,
+                cp.slot_count,
+                tmp
+            ))
             for (const auto& sb : tmp) bump(sb.ssa_val_id);
     }
 
@@ -1207,7 +1280,8 @@ bool simplify_graph(prim_graph& opt_g, compile_metrics* metrics) noexcept {
                 insts.erase_at(r);
                 if (r < insts.size) {
                     for (uint32_t ei = bb.ev_begin;
-                         ei < bb.ev_end && ei < opt_g.local_events.size(); ++ei) {
+                         ei < bb.ev_end && ei < opt_g.local_events.size();
+                         ++ei) {
                         if (opt_g.local_events[ei].at_prim_pc == id)
                             opt_g.local_events[ei].at_prim_pc = insts.data[r];
                     }
@@ -1218,9 +1292,9 @@ bool simplify_graph(prim_graph& opt_g, compile_metrics* metrics) noexcept {
     }
 
     if (metrics != nullptr)
-        metrics->prim_nodes_final =
-            static_cast<uint16_t>(final_insts > UINT16_MAX ? UINT16_MAX : final_insts);
+        metrics->prim_nodes_final
+            = static_cast<uint16_t>(final_insts > UINT16_MAX ? UINT16_MAX : final_insts);
     return !opt_g.oom();
 }
 
-} // namespace v16::prim
+}   // namespace v16::prim
