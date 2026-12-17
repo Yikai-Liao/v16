@@ -43,6 +43,9 @@ struct compiled_unit {
     std::atomic<uint32_t> unit_epoch{0};
     uint32_t              expected_dep_epoch{0};
     std::atomic<uint8_t>  detached{0};
+    compiled_unit*         callees[8]{};
+    uint32_t               callee_epochs[8]{};
+    uint8_t                callee_count{0};
     uint8_t               subpage_count{1};
     uint16_t              slab_idx{0};
     uint8_t*              subpage_base{nullptr};
@@ -57,6 +60,9 @@ struct compiled_unit {
 };
 
 void release_unit_pin(compiled_unit* u) noexcept;
+[[nodiscard]] bool attach_callee_dependencies(compiled_unit* caller,
+    std::span<compiled_unit* const> callees) noexcept;
+[[nodiscard]] bool callees_still_attached(const compiled_unit* caller) noexcept;
 
 // Lock-free pin protocol over type-stable headers (zero UAF across concurrent retirement).
 [[nodiscard]] inline compiled_unit* try_pin_unit(

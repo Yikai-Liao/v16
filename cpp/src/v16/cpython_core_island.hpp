@@ -76,6 +76,10 @@ struct CoreInlineShadowGuard {
     int64_t nentries = 0;
 };
 
+/** Append a traceback entry for a compiled frame when an exception is active. */
+[[nodiscard]] bool append_compiled_traceback(PyCodeObject* co, PyObject* globals,
+    int lasti_byte_offset, int lineno) noexcept;
+
 /** Return raw wordcode array and element count for `co`. */
 [[nodiscard]] const CoreCodeUnit* code_units(PyCodeObject* co, Py_ssize_t& out_len) noexcept;
 

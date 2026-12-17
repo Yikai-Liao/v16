@@ -901,6 +901,46 @@ code_pool_stats get_code_pool_stats() noexcept {
     return st;
 }
 
+bool attach_callee_dependencies(compiled_unit* caller,
+    std::span<compiled_unit* const> callees) noexcept {
+    if (!caller || caller->callee_count != 0u || callees.size() > 8u) return false;
+    compiled_unit* held[8]{};
+    uint32_t epochs[8]{};
+    uint8_t count = 0;
+    for (compiled_unit* callee : callees) {
+        if (!callee || callee == caller) continue;
+        bool duplicate = false;
+        for (uint8_t i = 0; i < count; ++i) duplicate |= held[i] == callee;
+        if (duplicate) continue;
+        if (callee->detached.load(std::memory_order_acquire) != 0u) goto rollback;
+        uint32_t pins = callee->pin_count.load(std::memory_order_relaxed);
+        while (pins != 0u && !callee->pin_count.compare_exchange_weak(
+                pins, pins + 1u, std::memory_order_acquire, std::memory_order_relaxed)) {}
+        if (pins == 0u || callee->detached.load(std::memory_order_acquire) != 0u) {
+            if (pins != 0u) release_unit_pin(callee);
+            goto rollback;
+        }
+        held[count] = callee;
+        epochs[count++] = callee->unit_epoch.load(std::memory_order_acquire);
+    }
+    for (uint8_t i = 0; i < count; ++i) { caller->callees[i] = held[i]; caller->callee_epochs[i] = epochs[i]; }
+    caller->callee_count = count;
+    return true;
+rollback:
+    while (count) release_unit_pin(held[--count]);
+    return false;
+}
+
+bool callees_still_attached(const compiled_unit* caller) noexcept {
+    if (!caller) return false;
+    for (uint8_t i = 0; i < caller->callee_count; ++i) {
+        auto* callee = caller->callees[i];
+        if (!callee || callee->detached.load(std::memory_order_acquire) ||
+            callee->unit_epoch.load(std::memory_order_acquire) != caller->callee_epochs[i]) return false;
+    }
+    return true;
+}
+
 void release_unit_pin(compiled_unit* u) noexcept {
     if (!u) return;
     const uint32_t prev = u->pin_count.fetch_sub(1u, std::memory_order_acq_rel);
@@ -929,6 +969,12 @@ void release_unit_pin(compiled_unit* u) noexcept {
 
     auto& p = get_pool();
     if (p.destroyed.load(std::memory_order_acquire)) return;
+    compiled_unit* callees[8]{};
+    const uint8_t callee_count = u->callee_count;
+    for (uint8_t i = 0; i < callee_count; ++i) callees[i] = u->callees[i];
+    u->callee_count = 0;
+    for (uint8_t i = 0; i < callee_count; ++i) { u->callees[i] = nullptr; u->callee_epochs[i] = 0; }
+    for (uint8_t i = 0; i < callee_count; ++i) release_unit_pin(callees[i]);
 
     void* ded_rx = slot->dedicated_rx;
     size_t ded_cap = slot->dedicated_cap;

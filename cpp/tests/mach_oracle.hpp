@@ -586,6 +586,11 @@ inline bool exec_mach_op<MachOp::CallConstPtrI64>(OracleFrame& f, const MachInst
     return f.invoke_ext_call(ins, f.prog->const_pool[ins.const_idx].raw_bits, false);
 }
 
+template<>
+inline bool exec_mach_op<MachOp::CallIndirectI64>(OracleFrame& f, const MachInst& ins) noexcept {
+    return f.invoke_ext_call(ins, f.rd(ins.lhs), false);
+}
+
 template <>
 inline bool exec_mach_op<MachOp::CallConstPtrF64>(OracleFrame& f, const MachInst& ins) noexcept {
     if (ins.const_idx >= f.prog->const_pool.size()) return f.fail("ORACLE_CONST_IDX_OOB");
