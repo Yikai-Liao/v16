@@ -475,6 +475,66 @@ void test_sroa_virtual_aggregate_alias_and_elision() {
     assert(g.nodes[sum.id].rhs == y0.id);
 }
 
+void test_sroa_critical_section_elision() {
+    {
+        dct8::lexical_scope scope;
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 0u);
+        graph_builder       b(g);
+        b.set_block(0u);
+        const auto         init      = b.constant<int64_t>(1);
+        const val<any_rep> fields[1] = {init};
+        const auto         obj       = b.alloc_virt(1u, fields);
+        const auto         cs        = b.critical_enter(obj, {}, 0u);
+        const auto locked = b.borrow_pin(obj, {}, borrow_subop::anchor, borrow_kind::locked_scope);
+        const auto value  = b.constant<int64_t>(2);
+        b.store_field<int64_t>(locked, 0u, value);
+        const auto loaded = b.load_field<int64_t>(locked, 0u);
+        b.critical_exit(cs);
+        const val<any_rep> ret[1] = {loaded};
+        b.emit_return(ret);
+
+        assert(sroa_containers(g, nullptr));
+        for (const auto& bb : g.blocks)
+            for (uint32_t id : bb.insts.span()) {
+                const auto op = static_cast<prim_op>(g.nodes[id].op);
+                assert(
+                    op != prim_op::alloc_virt && op != prim_op::load_field
+                    && op != prim_op::store_field && op != prim_op::critical_enter
+                    && op != prim_op::critical_exit && op != prim_op::borrow_pin
+                );
+            }
+        assert(materialize_ownership(g, true, nullptr));
+        assert(verify_graph(g, nullptr, true).ok());
+    }
+    {
+        dct8::lexical_scope scope;
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 0u);
+        graph_builder       b(g);
+        b.set_block(0u);
+        const auto         init      = b.constant<int64_t>(1);
+        const val<any_rep> fields[1] = {init};
+        const auto         obj       = b.alloc_virt(1u, fields);
+        const auto         committed = b.commit_virt(obj, 1u, fields);
+        const auto         cs        = b.critical_enter(committed, {}, 1u);
+        b.critical_exit(cs);
+        const val<any_rep> ret[1] = {committed};
+        b.emit_return(ret);
+        assert(sroa_containers(g, nullptr));
+        bool enter = false, exit = false;
+        for (const auto& bb : g.blocks)
+            for (uint32_t id : bb.insts.span()) {
+                const auto op = static_cast<prim_op>(g.nodes[id].op);
+                enter |= op == prim_op::critical_enter;
+                exit |= op == prim_op::critical_exit;
+            }
+        assert(enter && exit);
+        assert(materialize_ownership(g, true, nullptr));
+        assert(verify_graph(g, nullptr, true).ok());
+    }
+}
+
 void test_ownership_join_aliasing_store_and_multi_return() {
     dct8::lexical_scope scope;
     compile_arena arena(scope);
@@ -3956,6 +4016,7 @@ int main() {
     test_varint_slot_map_and_immutable_clone();
     test_simplify_ieee754_ovf_gvn_and_licm();
     test_sroa_virtual_aggregate_alias_and_elision();
+    test_sroa_critical_section_elision();
     test_ownership_join_aliasing_store_and_multi_return();
     test_verify_graph_negative_controls();
     test_resume_boxed_lifo_cs_span_guard_and_swap_loop();
