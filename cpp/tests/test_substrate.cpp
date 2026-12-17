@@ -185,6 +185,51 @@ using namespace v16::substrate;
 
 namespace {
 
+inline constexpr size_t K_CODE_SUBPAGE_BYTES = CODE_SUBPAGE_BYTES;
+using CodeEntrySpec                          = code_entry_spec;
+using ExecutablePoolStats                    = code_pool_stats;
+
+class ExecutableCode {
+public:
+    static constexpr uint8_t kMaxEntries = MAX_UNIT_ENTRIES;
+    ExecutableCode() noexcept            = default;
+    explicit ExecutableCode(compiled_unit* u) noexcept : unit_(u) {}
+    ExecutableCode(const ExecutableCode&)            = delete;
+    ExecutableCode& operator=(const ExecutableCode&) = delete;
+    ExecutableCode(ExecutableCode&& o) noexcept : unit_(std::exchange(o.unit_, nullptr)) {}
+    ExecutableCode& operator=(ExecutableCode&& o) noexcept {
+        if (this != &o) {
+            release();
+            unit_ = std::exchange(o.unit_, nullptr);
+        }
+        return *this;
+    }
+    ~ExecutableCode() noexcept { release(); }
+    [[nodiscard]] bool valid() const noexcept {
+        return unit_ != nullptr && unit_->entry_count > 0 && unit_->entry_ptrs[0] != nullptr;
+    }
+    [[nodiscard]] size_t  code_bytes() const noexcept { return unit_ ? unit_->code_bytes : 0u; }
+    [[nodiscard]] uint8_t entry_count() const noexcept { return unit_ ? unit_->entry_count : 0u; }
+    template<typename FnPtr>
+    [[nodiscard]] FnPtr entry_as(uint8_t idx = 0) const noexcept {
+        if (!unit_ || idx >= unit_->entry_count) return static_cast<FnPtr>(nullptr);
+        return reinterpret_cast<FnPtr>(unit_->entry_ptrs[idx]);
+    }
+    void release() noexcept {
+        if (compiled_unit* u = std::exchange(unit_, nullptr)) release_unit_pin(u);
+    }
+
+private:
+    compiled_unit* unit_{nullptr};
+};
+
+[[nodiscard]] inline ExecutableCode materialize(std::span<const code_entry_spec> entries) noexcept {
+    return ExecutableCode(acquire_compiled_unit(entries));
+}
+[[nodiscard]] inline code_pool_stats executable_pool_stats() noexcept {
+    return get_code_pool_stats();
+}
+
 ExecutableCode mat1(const CompiledArtifact& art, std::string_view sym) {
     const CodeEntrySpec spec{&art, sym};
     return materialize(std::span<const CodeEntrySpec>{&spec, 1});
@@ -573,7 +618,7 @@ MachProgram build_v2_extensions_program(compile_arena& arena) {
     const uint16_t v_u16p  = p.new_vreg(false);
     const uint16_t v_slot  = p.new_vreg(false);
     const uint16_t v_val   = p.new_vreg(false);
-    const uint16_t v_tls   = p.pin_tls_vreg();   // rbx(3) on x86_64, x19(19) on ARM64
+    const uint16_t v_tls   = p.new_vreg(false);
 
     p.emit(MachInst{.op = MachOp::MovReg, .dst = v_tls, .lhs = v_slot});
     const uint16_t v_tls_val = p.ld_i64(v_tls, 64);
@@ -744,34 +789,6 @@ void test_compile_arena_contracts() {
         V16_CHECK(!v.reserve(std::numeric_limits<size_t>::max()) && arena.oom());
     }
 
-    {
-        dct8::lexical_scope                   scope;
-        compile_arena                         arena(scope, 8192);
-        arena_hash_map<std::string_view, int> sm(arena);
-        V16_CHECK(sm.insert("alpha", 1));
-        V16_CHECK(sm.insert("beta", 2));
-        V16_CHECK(sm.insert("alpha", 42));
-        V16_CHECK(sm.size() == 2);
-        V16_CHECK(sm.find("alpha") && *sm.find("alpha") == 42);
-        V16_CHECK(sm.find("beta") && *sm.find("beta") == 2);
-        V16_CHECK(sm.find("gamma") == nullptr);
-
-        arena_hash_map<uint64_t, uint64_t> im(arena);
-        for (uint64_t k = 0; k < 40; ++k) V16_CHECK(im.insert(k * 13u + 7u, k * k));
-        V16_CHECK(im.size() == 40);
-        uint64_t sum_v = 0;
-        im.for_each([&](const uint64_t& k, const uint64_t& val) {
-            V16_CHECK(im.find(k) && *im.find(k) == val);
-            sum_v += val;
-        });
-        V16_CHECK(sum_v == 20540u);
-
-        arena_hash_set<void*> ps(arena);
-        int                   a = 0;
-        int                   b = 0;
-        V16_CHECK(ps.insert(&a) && ps.insert(&b) && ps.insert(&a));
-        V16_CHECK(ps.size() == 2 && ps.contains(&a) && ps.contains(&b));
-    }
 
     {
         dct8::lexical_scope scope;
@@ -1211,45 +1228,14 @@ void test_production_zero_malloc() {
                 V16_CHECK(compile_mach_program(a12, arch, nullptr).ok());
             }
 
-            // 4-entry bundle materialized into warm slab with 0 heap allocs!
-            MachProgram b3(arena);
-            b3.num_params     = 1;
-            const uint16_t p3 = b3.new_vreg(false);
-            b3.emit(MachInst{.op = MachOp::RetI64, .lhs = b3.add_imm(p3, 5)});
-
-            MachProgram b2(arena);
-            b2.num_params            = 1;
-            const uint16_t p2        = b2.new_vreg(false);
-            const uint16_t r3        = b2.new_vreg(false);
-            const uint16_t a3_arr[1] = {p2};
-            b2.emit_call_bundle(3, RetKind::I64, r3, a3_arr);
-            b2.emit(MachInst{.op = MachOp::RetI64, .lhs = b2.add_imm(r3, 10)});
-
-            MachProgram b1(arena);
-            b1.num_params            = 1;
-            const uint16_t p1        = b1.new_vreg(false);
-            const uint16_t r2        = b1.new_vreg(false);
-            const uint16_t a2_arr[1] = {p1};
-            b1.emit_call_bundle(2, RetKind::I64, r2, a2_arr);
-            b1.emit(MachInst{.op = MachOp::RetI64, .lhs = b1.add_imm(r2, 20)});
-
             MachProgram b0(arena);
-            b0.num_params            = 1;
-            const uint16_t p0        = b0.new_vreg(false);
-            const uint16_t r1        = b0.new_vreg(false);
-            const uint16_t a1_arr[1] = {p0};
-            b0.emit_call_bundle(1, RetKind::I64, r1, a1_arr);
-            b0.emit(MachInst{.op = MachOp::RetI64, .lhs = b0.add_imm(r1, 30)});
-
-            const CompiledArtifact art0 = compile_mach_program(b0, host_arch(), nullptr);
-            const CompiledArtifact art1 = compile_mach_program(b1, host_arch(), nullptr);
-            const CompiledArtifact art2 = compile_mach_program(b2, host_arch(), nullptr);
-            const CompiledArtifact art3 = compile_mach_program(b3, host_arch(), nullptr);
-            const CodeEntrySpec    specs[4]
-                = {{&art0, "z0"}, {&art1, "z1"}, {&art2, "z2"}, {&art3, "z3"}};
-            ExecutableCode bundle = materialize(specs);
-            V16_CHECK(bundle.valid() && bundle.entry_count() == 4);
-            bundle_res = bundle.entry_as<int64_t (*)(int64_t)>(0)(7);
+            b0.num_params     = 1;
+            const uint16_t p0 = b0.new_vreg(false);
+            b0.emit(MachInst{.op = MachOp::RetI64, .lhs = b0.add_imm(p0, 65)});
+            const CompiledArtifact art0   = compile_mach_program(b0, host_arch(), nullptr);
+            ExecutableCode         single = mat1(art0, "z0");
+            V16_CHECK(single.valid() && single.entry_count() == 1);
+            bundle_res = single.entry_as<int64_t (*)(int64_t)>(0)(7);
         }
 #if !defined(V16_TEST_HAS_ASAN)
         allocs = g_heap_alloc_count;
@@ -1269,24 +1255,10 @@ void test_production_zero_malloc() {
 }
 
 void test_bundle_contracts() {
-    static_assert(
-        ExecutableCode::kMaxEntries == 4u,
-        "ExecutableCode::kMaxEntries must stay fixed at 4 inline entries"
-    );
+    static_assert(ExecutableCode::kMaxEntries == 1u);
     dct8::lexical_scope scope;
     compile_arena       arena(scope);
 
-    // Entry 1 (Void): writes (a + b) to *out_ptr and returns 0 via RetI64
-    MachProgram p_void(arena);
-    p_void.ret_kind       = RetKind::Void;
-    p_void.num_params     = 3;   // (int64_t* out_ptr, int64_t a, int64_t b)
-    const uint16_t vp_out = p_void.new_vreg(false);
-    const uint16_t vp_a   = p_void.new_vreg(false);
-    const uint16_t vp_b   = p_void.new_vreg(false);
-    p_void.st_i64(vp_out, 0, p_void.bin_i64(MachOp::AddI64, vp_a, vp_b));
-    p_void.emit(MachInst{.op = MachOp::RetI64, .lhs = p_void.imm_i64(0)});
-
-    // Entry 2 (F64): returns x * 2.5 + 1.25
     MachProgram p_f64(arena);
     p_f64.ret_kind        = RetKind::F64;
     p_f64.num_params      = 1;
@@ -1296,110 +1268,37 @@ void test_bundle_contracts() {
     );
     p_f64.emit(MachInst{.op = MachOp::RetF64, .lhs = fx_res});
 
-    // Entry 3 (I64): 10-param sum (exercises incoming stack params on both ARM64 and x86_64!)
     MachProgram p_ten(arena);
     p_ten.num_params = 10;
     std::array<uint16_t, 10> t_params{};
     for (size_t k = 0; k < 10; ++k) t_params[k] = p_ten.new_vreg(false);
     uint16_t t_acc = t_params[0];
-    for (size_t k = 1; k < 10; ++k) { t_acc = p_ten.bin_i64(MachOp::AddI64, t_acc, t_params[k]); }
+    for (size_t k = 1; k < 10; ++k) t_acc = p_ten.bin_i64(MachOp::AddI64, t_acc, t_params[k]);
     p_ten.emit(MachInst{.op = MachOp::RetI64, .lhs = t_acc});
 
-    // Entry 0: calls Entry 1 (Void), Entry 2 (F64), and Entry 3 (I64, 10 args)
-    MachProgram p_entry(arena);
-    p_entry.num_params                 = 3;   // (int64_t a, int64_t b, double x)
-    const FrameSlot               slot = p_entry.alloc_slot(8);
-    const uint16_t                ea   = p_entry.new_vreg(false);
-    const uint16_t                eb   = p_entry.new_vreg(false);
-    const uint16_t                ex   = p_entry.new_vreg(true);
-    const uint16_t                sp   = p_entry.slot_addr(slot, 0);
-    const std::array<uint16_t, 3> a1   = {sp, ea, eb};
-    p_entry.emit_call_bundle(1, RetKind::Void, kInvalidVReg, a1);
-    const uint16_t r_sum = p_entry.ld_i64(sp, 0);
-
-    const uint16_t                r_fval = p_entry.new_vreg(true);
-    const std::array<uint16_t, 1> a2     = {ex};
-    p_entry.emit_call_bundle(2, RetKind::F64, r_fval, a2);
-
-    const uint16_t                 r_ten = p_entry.new_vreg(false);
-    const std::array<uint16_t, 10> a3
-        = {p_entry.imm_i64(1),
-           p_entry.imm_i64(2),
-           p_entry.imm_i64(3),
-           p_entry.imm_i64(4),
-           p_entry.imm_i64(5),
-           p_entry.imm_i64(6),
-           p_entry.imm_i64(7),
-           p_entry.imm_i64(8),
-           p_entry.imm_i64(9),
-           p_entry.imm_i64(10)};
-    p_entry.emit_call_bundle(3, RetKind::I64, r_ten, a3);
-
-    const uint16_t fbits = p_entry.new_vreg(false);
-    p_entry.emit(MachInst{.op = MachOp::BitcastF64ToI64, .dst = fbits, .lhs = r_fval});
-    const uint16_t tot
-        = p_entry.bin_i64(MachOp::XorI64, p_entry.bin_i64(MachOp::AddI64, r_sum, r_ten), fbits);
-    p_entry.emit(MachInst{.op = MachOp::RetI64, .lhs = tot});
-
     for (TargetArch arch : {TargetArch::ARM64, TargetArch::X86_64}) {
-        for (const MachProgram* mp : {&p_entry, &p_void, &p_f64, &p_ten}) {
+        for (const MachProgram* mp : {&p_f64, &p_ten}) {
             InspectArtifact  ins;
             CompiledArtifact a = compile_mach_program(*mp, arch, &ins);
             check_no_nops(a, ins);
         }
     }
 
-    const CompiledArtifact art0 = compile_mach_program(p_entry, host_arch(), nullptr);
-    const CompiledArtifact art1 = compile_mach_program(p_void, host_arch(), nullptr);
-    const CompiledArtifact art2 = compile_mach_program(p_f64, host_arch(), nullptr);
-    const CompiledArtifact art3 = compile_mach_program(p_ten, host_arch(), nullptr);
+    const CompiledArtifact art_f64 = compile_mach_program(p_f64, host_arch(), nullptr);
+    const CompiledArtifact art_ten = compile_mach_program(p_ten, host_arch(), nullptr);
+    V16_CHECK(!materialize(std::span<const CodeEntrySpec>{}).valid());
+    const CodeEntrySpec two_specs[2] = {{&art_f64, "e0"}, {&art_ten, "e1"}};
+    V16_CHECK(!materialize(two_specs).valid());
 
-    // Reject verifier target_idx >= kMaxBundleEntries, empty span, OOB target_idx, and >4 entries!
-    {
-        MachProgram    p_bad_idx(arena);
-        const uint16_t r_bad = p_bad_idx.new_vreg(false);
-        p_bad_idx.emit_call_bundle(kMaxBundleEntries, RetKind::I64, r_bad, {});
-        p_bad_idx.emit(MachInst{.op = MachOp::RetI64, .lhs = r_bad});
-        const CompiledArtifact bad_ver = compile_mach_program(p_bad_idx, host_arch(), nullptr);
-        V16_CHECK(
-            !bad_ver.ok()
-            && std::string_view(bad_ver.error).find("VERIFY_BUNDLE_CALL_INVALID")
-                   != std::string_view::npos
-        );
-
-        V16_CHECK(!materialize(std::span<const CodeEntrySpec>{}).valid());
-        const CodeEntrySpec oob_specs[2] = {{&art0, "entry0"}, {&art1, "entry1"}};
-        ExecutableCode      bad_oob      = materialize(oob_specs);
-        V16_CHECK(!bad_oob.valid() && bad_oob.entry_count() == 0);
-
-        const CodeEntrySpec too_many[5]
-            = {{&art3, "e0"}, {&art3, "e1"}, {&art3, "e2"}, {&art3, "e3"}, {&art3, "e4"}};
-        ExecutableCode bad_5 = materialize(too_many);
-        V16_CHECK(!bad_5.valid() && bad_5.entry_count() == 0);
-    }
-
-    const CodeEntrySpec specs[4] = {
-        {&art0, "bundle_entry"},
-        {&art1, "bundle_void"},
-        {&art2, "bundle_f64"},
-        {&art3, "bundle_ten"},
-    };
-    ExecutableCode code = materialize(specs);
-    V16_CHECK(code.valid());
-    V16_CHECK(code.entry_count() == 4);
-    V16_CHECK(code.entry_as<void*>(4) == nullptr);
-    for (uint8_t i = 0; i < 4; ++i) {
-        V16_CHECK((reinterpret_cast<uintptr_t>(code.entry_as<void*>(i)) & 63u) == 0);
-    }
-
-    using Entry0Fn    = int64_t (*)(int64_t, int64_t, double);
-    const int64_t exp = static_cast<int64_t>(
-        static_cast<uint64_t>((30 + 12) + 55) ^ std::bit_cast<uint64_t>(4.0 * 2.5 + 1.25)
+    ExecutableCode c_f64 = mat1(art_f64, "unit_f64");
+    ExecutableCode c_ten = mat1(art_ten, "unit_ten");
+    V16_CHECK(c_f64.valid() && c_ten.valid());
+    V16_CHECK((reinterpret_cast<uintptr_t>(c_ten.entry_as<void*>(0)) & 63u) == 0);
+    V16_CHECK(c_f64.entry_as<double (*)(double)>(0)(4.0) == 11.25);
+    using TenFn = int64_t (*)(
+        int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t
     );
-    V16_CHECK(code.entry_as<Entry0Fn>(0)(30, 12, 4.0) == exp);
-    std::printf(
-        "  [OK] ExecutableCode bundle (kMaxEntries=4, 64B-aligned, OOB/>4 reject) passed!\n"
-    );
+    V16_CHECK(c_ten.entry_as<TenFn>(0)(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) == 55);
 }
 
 void test_tile_kernels() {
@@ -1523,9 +1422,8 @@ struct SplitMix64 {
 };
 
 void test_mach_ops_def_and_vreg_bank_contracts() {
-    static_assert(K_MACH_OP_COUNT == 67u, "Expected 67 pure-bank scalar MachOps in mach_ops.def");
+    static_assert(K_MACH_OP_COUNT == 65u, "Expected 65 pure-bank scalar MachOps in mach_ops.def");
     static_assert(mach_op_name(MachOp::MovImm64) == "MovImm64");
-    static_assert(mach_op_name(MachOp::CallBundleEntry) == "CallBundleEntry");
     static_assert(mach_op_name(MachOp::MemBarrier) == "MemBarrier");
     static_assert(mach_op_name(MachOp::DeoptSpill) == "DeoptSpill");
     static_assert(mach_op_name(MachOp::LoadS8) == "LoadS8");
@@ -1561,10 +1459,6 @@ void test_mach_ops_def_and_vreg_bank_contracts() {
     static_assert(
         K_MACH_OP_TABLE[static_cast<uint8_t>(MachOp::SelectF64)].aux_bank == OpBank::Gpr64
     );
-    static_assert(
-        K_MACH_OP_TABLE[static_cast<uint8_t>(MachOp::CallBundleEntry)].flags
-        == (mach_op_flags::CALL | mach_op_flags::CALL_WITH_ARGS)
-    );
 
     dct8::lexical_scope scope;
     compile_arena       arena(scope);
@@ -1581,13 +1475,13 @@ void test_mach_ops_def_and_vreg_bank_contracts() {
 
         MachProgram p2(std::move(p1));
         V16_CHECK(p2.vreg_banks.size() == 4u);
-        V16_CHECK(p2.vreg_is_float.resize(2u));
+        V16_CHECK(p2.vreg_banks.resize(2u));
         p2.num_vregs = 2u;
         V16_CHECK(p2.vreg_banks.size() == 2u && p2.vreg_bank(1u) == VRegBank::Fpr64);
 
         MachProgram p3(arena);
         p3 = std::move(p2);
-        V16_CHECK(p3.vreg_is_float.resize(1u));
+        V16_CHECK(p3.vreg_banks.resize(1u));
         p3.num_vregs = 1u;
         V16_CHECK(p3.vreg_banks.size() == 1u && p3.vreg_bank(0u) == VRegBank::Gpr64);
     }
@@ -1876,10 +1770,8 @@ void test_mach_differential_oracle() {
             const uint16_t v_x   = p.new_vreg(VRegBank::Fpr64);
             const uint16_t v_y   = p.new_vreg(VRegBank::Fpr64);
 
-            const FrameSlot                 fslot    = p.alloc_slot(32);
-            FrameSlot                       arr_slot = p.begin_slot_array();
-            [[maybe_unused]] const uint32_t s_i0     = p.push_slot_array(arr_slot);
-            [[maybe_unused]] const uint32_t s_i1     = p.push_slot_array(arr_slot);
+            const FrameSlot fslot    = p.alloc_slot(32);
+            const FrameSlot arr_slot = p.alloc_slot(16);
 
             std::vector<uint16_t> gpool = {
                 v_a,
@@ -2717,50 +2609,12 @@ void test_mach_differential_oracle() {
         }
     }
 
-    // Category H (20 seeded 4-entry bundles): CallBundleEntry (Void/I64/F64), CallSelfF64, 10-FPR
+    // Category H (20 seeded 10-FPR stack-param units)
     {
-        constexpr size_t kCatH = 20;
-        for (size_t tc = 0; tc < kCatH; ++tc) {
+        for (size_t tc = 0; tc < 20; ++tc) {
             dct8::lexical_scope scope;
             compile_arena       arena(scope);
-
-            // Entry 1: CallSelfF64 recursive float decay f(n, x)
-            MachProgram p_recf(arena);
-            p_recf.ret_kind       = RetKind::F64;
-            p_recf.num_params     = 2;
-            const uint16_t rn     = p_recf.new_vreg(VRegBank::Gpr64);
-            const uint16_t rx     = p_recf.new_vreg(VRegBank::Fpr64);
-            const uint16_t l_step = p_recf.new_label();
-            p_recf.br_cmp_imm(CondCode::Gt, rn, 0, l_step);
-            p_recf.emit(MachInst{.op = MachOp::RetF64, .lhs = rx});
-            p_recf.mark(l_step);
-            const uint16_t nx = p_recf.bin_f64(
-                MachOp::AddF64,
-                p_recf.bin_f64(MachOp::MulF64, rx, p_recf.imm_f64(0.5)),
-                p_recf.imm_f64(1.0)
-            );
-            const uint16_t rres = p_recf.new_vreg(VRegBank::Fpr64);
-            p_recf.emit(
-                MachInst{
-                    .op            = MachOp::CallSelfF64,
-                    .num_call_args = 2,
-                    .dst           = rres,
-                    .call_arg_off  = p_recf.push_call_args({p_recf.add_imm(rn, -1), nx})
-                }
-            );
-            p_recf.emit(MachInst{.op = MachOp::RetF64, .lhs = rres});
-
-            // Entry 2: Void side-effecting store into caller FrameSlot
-            MachProgram p_void(arena);
-            p_void.ret_kind       = RetKind::Void;
-            p_void.num_params     = 2;
-            const uint16_t vp_ptr = p_void.new_vreg(VRegBank::Gpr64);
-            const uint16_t vp_n   = p_void.new_vreg(VRegBank::Gpr64);
-            p_void.st_i64(vp_ptr, 0, p_void.add_imm(vp_n, static_cast<int32_t>(100 + tc)));
-            p_void.emit(MachInst{.op = MachOp::RetI64, .lhs = p_void.imm_i64(0)});
-
-            // Entry 3: 10-FPR incoming stack-param bundle callee
-            MachProgram p_f10(arena);
+            MachProgram         p_f10(arena);
             p_f10.ret_kind   = RetKind::F64;
             p_f10.num_params = 10;
             std::array<uint16_t, 10> fp10{};
@@ -2768,72 +2622,23 @@ void test_mach_differential_oracle() {
             uint16_t fsum = fp10[0];
             for (size_t k = 1; k < 10; ++k) fsum = p_f10.bin_f64(MachOp::AddF64, fsum, fp10[k]);
             p_f10.emit(MachInst{.op = MachOp::RetF64, .lhs = fsum});
-
-            // Entry 0: calls Entry 1, Entry 2 (Void), and Entry 3 (10 FPR stack args)
-            MachProgram p_root(arena);
-            p_root.num_params    = 3;   // (int64_t n, double x, double y)
-            const FrameSlot slot = p_root.alloc_slot(8);
-            const uint16_t  en   = p_root.new_vreg(VRegBank::Gpr64);
-            const uint16_t  ex   = p_root.new_vreg(VRegBank::Fpr64);
-            const uint16_t  ey   = p_root.new_vreg(VRegBank::Fpr64);
-
-            const uint16_t r_rec    = p_root.new_vreg(VRegBank::Fpr64);
-            const uint16_t a_rec[2] = {en, ex};
-            p_root.emit_call_bundle(1, RetKind::F64, r_rec, a_rec);
-
-            const uint16_t sp        = p_root.slot_addr(slot, 0);
-            const uint16_t a_void[2] = {sp, en};
-            p_root.emit_call_bundle(2, RetKind::Void, kInvalidVReg, a_void);
-            const uint16_t r_st = p_root.ld_i64(sp, 0);
-
-            std::array<uint16_t, 10> a_f10{};
+            verify_dual_isa_zero_nop(p_f10);
+            ExecutableCode code = mat1(compile_mach_program(p_f10, host_arch(), nullptr), "hb_f10");
+            V16_CHECK(code.valid());
+            double   d[10]{};
+            uint64_t oargs[10]{};
             for (size_t k = 0; k < 10; ++k) {
-                a_f10[k] = p_root.bin_f64(
-                    MachOp::AddF64,
-                    (k & 1u) ? r_rec : ey,
-                    p_root.imm_f64(static_cast<double>(k) * 0.25)
-                );
+                d[k]     = static_cast<double>(rng.signed_range(-40, 40)) * 0.25;
+                oargs[k] = std::bit_cast<uint64_t>(d[k]);
             }
-            const uint16_t r_f10 = p_root.new_vreg(VRegBank::Fpr64);
-            p_root.emit_call_bundle(3, RetKind::F64, r_f10, a_f10);
-
-            const uint16_t fb = p_root.new_vreg(VRegBank::Gpr64);
-            p_root.emit(MachInst{.op = MachOp::BitcastF64ToI64, .dst = fb, .lhs = r_f10});
-            const uint16_t mix
-                = p_root.bin_i64(MachOp::XorI64, fb, p_root.bin_i64(MachOp::AddI64, en, r_st));
-            p_root.emit(MachInst{.op = MachOp::RetI64, .lhs = mix});
-
-            const std::array<const MachProgram*, 4> bundle_progs
-                = {&p_root, &p_recf, &p_void, &p_f10};
-            for (const MachProgram* bp : bundle_progs) verify_dual_isa_zero_nop(*bp);
-
-            const CompiledArtifact arts[4] = {
-                compile_mach_program(p_root, host_arch(), nullptr),
-                compile_mach_program(p_recf, host_arch(), nullptr),
-                compile_mach_program(p_void, host_arch(), nullptr),
-                compile_mach_program(p_f10, host_arch(), nullptr),
-            };
-            const CodeEntrySpec specs[4] = {
-                {&arts[0], "hb_root"},
-                {&arts[1], "hb_recf"},
-                {&arts[2], "hb_void"},
-                {&arts[3], "hb_f10"},
-            };
-            ExecutableCode code = materialize(specs);
-            V16_CHECK(code.valid() && code.entry_count() == 4);
-
-            const auto     n        = static_cast<int64_t>(tc % 7u);
-            const double   x        = static_cast<double>(rng.signed_range(-40, 40)) * 0.25;
-            const double   y        = static_cast<double>(rng.signed_range(-40, 40)) * 0.25;
-            const uint64_t oargs[3] = {
-                static_cast<uint64_t>(n), std::bit_cast<uint64_t>(x), std::bit_cast<uint64_t>(y)
-            };
-            const OracleResult orc = eval_mach_bundle_oracle(bundle_progs, 0u, oargs, opts);
+            const OracleResult orc = eval_mach_program_oracle(p_f10, oargs, opts);
             V16_CHECK(orc.ok);
-            const uint64_t jit = static_cast<uint64_t>(
-                code.entry_as<int64_t (*)(int64_t, double, double)>(0)(n, x, y)
+            using F10 = double (*)(
+                double, double, double, double, double, double, double, double, double, double
             );
-            assert_bits_eq(jit, orc.val0);
+            const double jres
+                = code.entry_as<F10>(0)(d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9]);
+            assert_bits_eq(std::bit_cast<uint64_t>(jres), orc.val0);
             ++total_progs;
             ++total_runs;
         }
@@ -3177,11 +2982,10 @@ void test_mach_differential_oracle() {
                 int64_t      frame_word = 0;
                 v16_val_slot slots[12]{};
             };
-            auto snap_cb
-                = +[](
-                       uint32_t cp, uint32_t fk, const v16_val_slot* sl, uint32_t n, void* raw
-                   ) -> int32_t {
-                auto* dst = static_cast<DeoptSnap*>(raw);
+            auto snap_cb = +[](const deopt_spill_frame* f, void* raw) -> uint32_t {
+                const uint32_t      cp = f->cutpoint_id, fk = f->fault_kind, n = f->slot_count;
+                const v16_val_slot* sl  = f->live_slots;
+                auto*               dst = static_cast<DeoptSnap*>(raw);
                 ++dst->calls;
                 dst->cp                     = cp;
                 dst->fault                  = fk;
@@ -3316,8 +3120,7 @@ void test_mach_differential_oracle() {
         p.st_i64(out_addr, 0, out_arg);
         p.deopt_host_res_slot_off = host_res.offset;
         p.deopt_out_ptr_slot_off  = out_home.offset;
-        p.deopt_frame_flags
-            = DEOPT_FRAME_SPILL_V2 | DEOPT_FRAME_HAS_HOST_RES | DEOPT_FRAME_HAS_OUT_PTR;
+        p.deopt_frame_flags       = DEOPT_FRAME_HAS_HOST_RES | DEOPT_FRAME_HAS_OUT_PTR;
         SpillContext context{};
         p.deopt_spill_fn_addr  = reinterpret_cast<uintptr_t>(spill);
         p.deopt_spill_ctx_addr = reinterpret_cast<uintptr_t>(&context);
@@ -3586,51 +3389,6 @@ void test_structural_encodings_regalloc_and_subpages() {
                        != std::string_view::npos
             );
         }
-
-        // Bundle callee with `needs_tls = true` MUST save/restore `tls_gpr` (`x19`/`rbx`)!
-        {
-            MachProgram callee(arena);
-            callee.num_params    = 1;
-            const uint16_t cp    = callee.new_vreg(VRegBank::Gpr64);
-            const uint16_t c_tls = callee.pin_tls_vreg();
-            callee.emit(MachInst{.op = MachOp::MovImm64, .dst = c_tls, .imm64 = 0x1234});
-            callee.emit(
-                MachInst{.op = MachOp::RetI64, .lhs = callee.bin_i64(MachOp::AddI64, cp, c_tls)}
-            );
-
-            MachProgram caller(arena);
-            caller.num_params = 1;
-            const uint16_t p0 = caller.new_vreg(VRegBank::Gpr64);
-            uint16_t       keep[12]{};
-            for (int k = 0; k < 12; ++k) keep[k] = caller.add_imm(p0, (k + 1) * 11);
-            const uint16_t r_call = caller.new_vreg(VRegBank::Gpr64);
-            const uint16_t ca[1]  = {p0};
-            caller.emit_call_bundle(1, RetKind::I64, r_call, ca);
-            uint16_t sum = r_call;
-            for (int k = 0; k < 12; ++k) sum = caller.bin_i64(MachOp::AddI64, sum, keep[k]);
-            caller.emit(MachInst{.op = MachOp::RetI64, .lhs = sum});
-
-            for (TargetArch arch : {TargetArch::ARM64, TargetArch::X86_64}) {
-                InspectArtifact        ins;
-                const CompiledArtifact art = compile_mach_program(callee, arch, &ins);
-                check_no_nops(art, ins);
-                bool saved_callee = false;
-                for (const auto& d : ins.disasm) {
-                    if (d.mnemonic == "str callee_x" || d.mnemonic == "save callee") {
-                        saved_callee = true;
-                    }
-                }
-                V16_CHECK(saved_callee);
-            }
-            const CompiledArtifact a0       = compile_mach_program(caller, host_arch(), nullptr);
-            const CompiledArtifact a1       = compile_mach_program(callee, host_arch(), nullptr);
-            const CodeEntrySpec    specs[2] = {{&a0, "f10_caller"}, {&a1, "f10_callee"}};
-            ExecutableCode         code     = materialize(specs);
-            V16_CHECK(code.valid());
-            int64_t exp = 7 + 0x1234;
-            for (int k = 0; k < 12; ++k) exp += 7 + (k + 1) * 11;
-            V16_CHECK(code.entry_as<int64_t (*)(int64_t)>(0)(7) == exp);
-        }
     }
 
     // 5. 64 KiB Recyclable Code Sub-Pages test
@@ -3810,15 +3568,6 @@ void test_code_pool_sym_arena_and_unwind() {
         V16_CHECK(vec.insert_at(2u, std::span<const uint32_t>(extra, 2u)));
         V16_CHECK(vec.size() == 66u && vec[2] == 777u && vec[3] == 888u && vec[4] == 6u);
 
-        arena_hash_map<uint64_t, uint32_t> map(arena);
-        for (uint32_t i = 0; i < 48u; ++i) V16_CHECK(map.insert(uint64_t{1000u + i}, i * 5u));
-        V16_CHECK(map.size() == 48u && map.contains(1024u) && !map.contains(9999u));
-        const uint32_t* found = map.find(1024u);
-        V16_CHECK(found != nullptr && *found == 120u);
-
-        arena_hash_set<std::string_view> set(arena);
-        V16_CHECK(set.insert("prim::guard_type") && set.insert("prim::add_i64"));
-        V16_CHECK(set.contains("prim::guard_type") && !set.contains("prim::missing"));
         V16_CHECK(!arena.oom());
     }
 
@@ -4083,27 +3832,9 @@ int main() {
             InspectArtifact  v2_ins;
             CompiledArtifact v2_art = compile_mach_program(v2_prog, arch, &v2_ins);
             V16_CHECK(v2_art.ok());
-            const uint8_t expected_tls = (arch == TargetArch::X86_64) ? 3u : 19u;
-            V16_CHECK(v2_ins.reg_alloc[v2_prog.tls_vreg].phys_reg == expected_tls);
-            V16_CHECK(!v2_ins.reg_alloc[v2_prog.tls_vreg].spilled);
-            for (const auto& va : v2_ins.reg_alloc) {
-                if (va.vreg != v2_prog.tls_vreg && !va.is_float && !va.spilled) {
-                    V16_CHECK(va.phys_reg != expected_tls);
-                }
-            }
-            if (arch == TargetArch::X86_64) {
-                bool saw_compact_rbx = false;
-                for (const auto& d : v2_ins.disasm) {
-                    if (d.mnemonic == "mov r64,[m]" && d.hex_bytes.size() == 8) {
-                        saw_compact_rbx = true;
-                    }
-                }
-                V16_CHECK(saw_compact_rbx);
-            }
+            check_no_nops(v2_art, v2_ins);
             std::printf(
-                "  [OK] Symmetric %s backend verified (0 nop, Hot/Cold, R_TLS=%s)\n",
-                arch_name(arch).data(),
-                gpr_name(arch, expected_tls).data()
+                "  [OK] Symmetric %s backend verified (0 nop, Hot/Cold)\n", arch_name(arch).data()
             );
         }
 
@@ -4324,38 +4055,6 @@ int main() {
                 plan.layout[0].fallthrough_lbl = saved_ft;
             }
 
-            // 3. Fpr64 tls_vreg must be rejected.
-            {
-                dct8::lexical_scope scope;
-                compile_arena       arena(scope);
-                MachProgram         prog(arena);
-                const uint16_t      vf = prog.new_vreg(true);
-                prog.needs_tls         = true;
-                prog.tls_vreg          = vf;
-                const uint16_t vr      = prog.imm_i64(0);
-                prog.emit({.op = MachOp::RetI64, .lhs = vr});
-
-                detail::AllocPlan plan(arena);
-                (void)plan.vregs.push_back(
-                    {0u, VRegBank::Fpr64, true, false, spec.tls_gpr, 0, 0u, 1u}
-                );
-                (void)plan.vregs.push_back(
-                    {1u, VRegBank::Gpr64, false, false, spec.alloc_gprs[0], 0, 0u, 1u}
-                );
-                (void)plan.remat_def.resize(2u, detail::K_NO_REMAT);
-                (void)plan.call_saves.resize(prog.insts.size(), {});
-                (void)plan.layout.push_back(
-                    {0u, static_cast<uint32_t>(prog.insts.size()), 0xFFFFu, false}
-                );
-                plan.used_callee_gpr = (1u << spec.tls_gpr)
-                                       | (spec.uses_pinned_const_reg && !prog.const_pool.empty() ?
-                                              (1u << spec.const_pool_gpr) :
-                                              0u)
-                                       | (spec.callee_saved_gpr_mask & (1u << spec.alloc_gprs[0]));
-                const char* err      = nullptr;
-                V16_CHECK(!detail::validate_allocated_program(prog, spec, copts, plan, err));
-                V16_CHECK(err != nullptr && std::string_view(err) == "REGALLOC_TLS_PIN_VIOLATION");
-            }
 
             // 4. Dead-marked (live_start > live_end) vreg carrying a physical reg must fail.
             {
@@ -4515,9 +4214,9 @@ int main() {
                     .slot_idx = 0u,
                     .rep_tag  = static_cast<uint8_t>(v16::prim::val_rep::i64)}};
             uint32_t hits   = 0;
-            auto     hit_cb = +[](
-                                   uint32_t, uint32_t, const v16_val_slot* sl, uint32_t n, void* raw
-                               ) -> int32_t {
+            auto     hit_cb = +[](const deopt_spill_frame* f, void* raw) -> uint32_t {
+                const v16_val_slot* sl = f->live_slots;
+                const uint32_t      n  = f->slot_count;
                 if (sl && n == 1u && sl[0].i64 == 42) ++(*static_cast<uint32_t*>(raw));
                 return 0;
             };
