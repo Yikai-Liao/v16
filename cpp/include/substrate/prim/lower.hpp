@@ -75,6 +75,38 @@ using direct_call_status_fn = uint32_t (*)(
     uint32_t call_id, const uint64_t* args, uint32_t argc, prim_call_out* out, void* ctx
 );
 
+using cs_enter_slot_fn     = void (*)(void*, uint64_t, uint64_t, uint32_t);
+using cs_exit_slot_fn      = void (*)(void*);
+using span_acquire_slot_fn = int32_t (*)(void*, uint64_t, uint32_t, uint32_t, void*);
+using span_release_slot_fn = void (*)(void*, void*);
+
+struct host_res_layout {
+    uint16_t                         cs_slot_bytes   = 0;
+    uint16_t                         span_slot_bytes = 0;
+    uint8_t                          cs_slot_count   = 0;
+    uint8_t                          span_slot_count = 0;
+    uint16_t                         reserved_u16    = 0;
+    [[nodiscard]] constexpr uint32_t total_bytes() const noexcept {
+        return static_cast<uint32_t>(cs_slot_bytes) * cs_slot_count
+               + static_cast<uint32_t>(span_slot_bytes) * span_slot_count;
+    }
+    [[nodiscard]] void* cs_slot_ptr(void* base, uint16_t slot) const noexcept {
+        return base != nullptr && slot < cs_slot_count ?
+                   static_cast<void*>(static_cast<std::byte*>(base) + slot * cs_slot_bytes) :
+                   nullptr;
+    }
+    [[nodiscard]] void* span_slot_ptr(void* base, uint8_t slot) const noexcept {
+        return base != nullptr && slot < span_slot_count ?
+                   static_cast<void*>(
+                       static_cast<std::byte*>(base)
+                       + static_cast<uint32_t>(cs_slot_bytes) * cs_slot_count
+                       + slot * span_slot_bytes
+                   ) :
+                   nullptr;
+    }
+};
+static_assert(sizeof(host_res_layout) == 8);
+
 using deopt_spill_fn = int32_t (*)(uint32_t cutpoint_id,
                                    uint32_t fault_kind,
                                    const val_slot* live_slots,
@@ -100,6 +132,12 @@ struct lower_env {
     int64_t  (*stream_exec_fn)(uint32_t, const uint64_t*, uint32_t, uint64_t)     = nullptr;
     void     (*cs_enter_fn)(uint64_t, uint64_t, uint32_t)                         = nullptr;
     void     (*cs_exit_fn)(uint32_t)                                              = nullptr;
+    uint16_t                            cs_slot_bytes                             = 0;
+    uint16_t                            span_slot_bytes                           = 0;
+    cs_enter_slot_fn                    cs_enter_slot_fn                          = nullptr;
+    cs_exit_slot_fn                     cs_exit_slot_fn                           = nullptr;
+    span_acquire_slot_fn                span_acquire_slot_fn                      = nullptr;
+    span_release_slot_fn                span_release_slot_fn                      = nullptr;
     deopt_spill_fn                      on_deopt_spill     = nullptr;
     void*                               deopt_ctx          = nullptr;
     int64_t                             deopt_sentinel_i64 = -1;
@@ -117,6 +155,7 @@ struct lower_config {
 struct lower_result {
     verify_report    verify{};
     const char*      error = nullptr;
+    host_res_layout  res_layout{};
 
     [[nodiscard]] constexpr bool ok() const noexcept {
         return verify.ok() && (error == nullptr || error[0] == '\0');

@@ -110,7 +110,8 @@ struct lower_ctx {
     substrate::arena_vec<hot_edge_move>    edge_moves;
     uint16_t  out_ptr_vreg = kInvalidVReg, detached_lbl = 0xFFFFu, oom_abort_lbl = 0xFFFFu;
     uint32_t  cur_step = 0, max_helper_args = 0;
-    FrameSlot scratch_8b{}, err_i32_slot{}, helper_args_slot{}, call_out_slot{};
+    FrameSlot scratch_8b{}, err_i32_slot{}, helper_args_slot{}, call_out_slot{}, host_res_slot{};
+    host_res_layout res_layout{};
     bool      use_pmost = false;
     const char* err = nullptr;
 
@@ -968,6 +969,28 @@ struct lower_ctx {
                 return true;
 
             case prim_op::critical_enter: {
+                if (env.cs_enter_slot_fn != nullptr && env.cs_slot_bytes > 0u) {
+                    const uint32_t qword_idx
+                        = (static_cast<uint32_t>(n.aux_id) * env.cs_slot_bytes) / 8u;
+                    const uint16_t slot_mem = p.slot_addr(host_res_slot, qword_idx, ln, sid);
+                    const uint16_t bv = (n.rhs < vregs.size() && vregs[n.rhs] != kInvalidVReg) ?
+                                            vregs[n.rhs] :
+                                            p.imm_i64(0, ln, sid);
+                    emit_c_call_i64(
+                        reinterpret_cast<uint64_t>(env.cs_enter_slot_fn),
+                        {slot_mem,
+                         vregs[n.lhs],
+                         bv,
+                         p.imm_i64(static_cast<int64_t>(n.aux_id), ln, sid)},
+                        false,
+                        false,
+                        false,
+                        ln,
+                        sid
+                    );
+                    record_def(id, bb_id, slot_mem);
+                    return true;
+                }
                 if (env.cs_enter_fn != nullptr) {
                     const uint16_t bv = (n.rhs < vregs.size() && vregs[n.rhs] != kInvalidVReg)
                         ? vregs[n.rhs] : p.imm_i64(0, ln, sid);
@@ -981,7 +1004,17 @@ struct lower_ctx {
             }
 
             case prim_op::critical_exit:
-                if (env.cs_exit_fn != nullptr)
+                if (env.cs_exit_slot_fn != nullptr && env.cs_slot_bytes > 0u)
+                    emit_c_call_i64(
+                        reinterpret_cast<uint64_t>(env.cs_exit_slot_fn),
+                        {vregs[n.lhs]},
+                        false,
+                        false,
+                        false,
+                        ln,
+                        sid
+                    );
+                else if (env.cs_exit_fn != nullptr)
                     emit_c_call_i64(reinterpret_cast<uint64_t>(env.cs_exit_fn),
                                     {vregs[n.lhs]}, false, false, false, ln, sid);
                 return true;
@@ -1199,6 +1232,35 @@ struct lower_ctx {
                 return true;
 
             case prim_op::span_acquire: {
+                if (env.span_acquire_slot_fn != nullptr && env.span_slot_bytes > 0u) {
+                    const uint16_t deopt_lbl = request_deopt(bb_id, n.aux_id, V16_FAULT_CALLEE_EXC);
+                    br_z(vregs[n.lhs], deopt_lbl, ln, sid);
+                    const uint32_t byte_off
+                        = static_cast<uint32_t>(env.cs_slot_bytes) * res_layout.cs_slot_count
+                          + static_cast<uint32_t>(n.subop) * env.span_slot_bytes;
+                    const uint16_t slot_mem = p.slot_addr(host_res_slot, byte_off / 8u, ln, sid);
+                    const uint16_t ctx_v    = p.imm_i64(
+                        static_cast<int64_t>(reinterpret_cast<uintptr_t>(env.deopt_ctx)), ln, sid
+                    );
+                    const uint16_t rc_v = emit_c_call_i64(
+                        reinterpret_cast<uint64_t>(env.span_acquire_slot_fn),
+                        {slot_mem,
+                         vregs[n.lhs],
+                         p.imm_i64(static_cast<int64_t>(n.subop), ln, sid),
+                         p.imm_i64(static_cast<int64_t>(n.policy), ln, sid),
+                         ctx_v},
+                        false,
+                        false,
+                        true,
+                        ln,
+                        sid
+                    );
+                    p.br_cmp_imm(
+                        CondCode::Lt, canon_int(rc_v, val_rep::i32, ln, sid), 0, deopt_lbl, ln, sid
+                    );
+                    record_def(id, bb_id, slot_mem);
+                    return true;
+                }
                 if (env.span_acquire_fn != nullptr) {
                     const uint16_t deopt_lbl = request_deopt(bb_id, n.aux_id, V16_FAULT_CALLEE_EXC);
                     br_z(vregs[n.lhs], deopt_lbl, ln, sid);
@@ -1220,6 +1282,21 @@ struct lower_ctx {
             }
 
             case prim_op::span_release: {
+                if (env.span_release_slot_fn != nullptr && env.span_slot_bytes > 0u) {
+                    const uint16_t ctx_v = p.imm_i64(
+                        static_cast<int64_t>(reinterpret_cast<uintptr_t>(env.deopt_ctx)), ln, sid
+                    );
+                    emit_c_call_i64(
+                        reinterpret_cast<uint64_t>(env.span_release_slot_fn),
+                        {vregs[n.lhs], ctx_v},
+                        false,
+                        false,
+                        false,
+                        ln,
+                        sid
+                    );
+                    return true;
+                }
                 if (env.span_release_fn != nullptr) {
                     const uint16_t ctx_v = p.imm_i64(
                         static_cast<int64_t>(reinterpret_cast<uintptr_t>(env.deopt_ctx)), ln, sid);
@@ -1399,6 +1476,37 @@ lower_result lower_prim_to_mach(const prim_graph& opt_g, const lower_env& env,
     }
 
     lower_ctx ctx(opt_g, env, cfg, out_prog);
+    const bool use_cs_slots   = (env.cs_slot_bytes > 0u && env.cs_enter_slot_fn != nullptr);
+    const bool use_span_slots = (env.span_slot_bytes > 0u && env.span_acquire_slot_fn != nullptr);
+    if ((use_cs_slots && (env.cs_slot_bytes & 7u) != 0u)
+        || (use_span_slots && (env.span_slot_bytes & 7u) != 0u)) {
+        return fail_res("UNALIGNED_HOST_RES_SLOT");
+    }
+    if (use_cs_slots || use_span_slots) {
+        ctx.res_layout.cs_slot_bytes   = use_cs_slots ? env.cs_slot_bytes : 0u;
+        ctx.res_layout.span_slot_bytes = use_span_slots ? env.span_slot_bytes : 0u;
+        for (const auto& n : opt_g.nodes) {
+            const auto op = static_cast<prim_op>(n.op);
+            if (op == prim_op::critical_enter && use_cs_slots) {
+                if (n.aux_id >= 255u) return fail_res("HOST_RES_SLOT_OVERFLOW");
+                ctx.res_layout.cs_slot_count = std::max<uint8_t>(
+                    ctx.res_layout.cs_slot_count, static_cast<uint8_t>(n.aux_id + 1u)
+                );
+            } else if (op == prim_op::span_acquire && use_span_slots) {
+                if (n.subop >= 255u) return fail_res("HOST_RES_SLOT_OVERFLOW");
+                ctx.res_layout.span_slot_count = std::max<uint8_t>(
+                    ctx.res_layout.span_slot_count, static_cast<uint8_t>(n.subop + 1u)
+                );
+            }
+        }
+        res.res_layout = ctx.res_layout;
+        if (ctx.res_layout.total_bytes() > 0u) {
+            ctx.host_res_slot
+                = out_prog.alloc_slot((ctx.res_layout.total_bytes() + 15u) & ~15u, 16u);
+            out_prog.deopt_host_res_slot_off = ctx.host_res_slot.offset;
+            out_prog.deopt_frame_flags |= substrate::DEOPT_FRAME_HAS_HOST_RES;
+        }
+    }
     if (!ctx.compute_cfg_dominators())
         return fail_res(ctx.err ? ctx.err : "CFG_DOM_FAILED");
 
