@@ -1,302 +1,72 @@
 // SPDX-License-Identifier: MIT
 #include "runtime_bridge.hpp"
-
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <span>
-#include <cmath>
 #include <cstring>
-#include <limits>
 #include <new>
+#include <span>
 #include <vector>
-
+#include "substrate/prim/scalar_eval.hpp"
 
 namespace v16::py {
 #ifdef Py_GIL_DISABLED
 static_assert(sizeof(PyCriticalSection2) <= sizeof(FrameCsSlot::cs_buf));
 #endif
 namespace {
-
-PyObject* small_ints[262]{};
-
-/// Return the span slot encoded in a stream argument.
-FrameSpanSlot* span_slot(uint64_t raw) noexcept {
-    return reinterpret_cast<FrameSpanSlot*>(static_cast<uintptr_t>(raw));
+PyObject*      small_ints[262]{};
+FrameSpanSlot* span_slot(uint64_t x) noexcept {
+    return reinterpret_cast<FrameSpanSlot*>(static_cast<uintptr_t>(x));
 }
-
-
-}   // namespace
-
-/// Initialize the cache of immortal small integers.
-void init_small_int_cache() noexcept {
-    if (small_ints[0] != nullptr) return;
-    for (int value = -5; value <= 256; ++value) {
-        small_ints[value + 5] = PyLong_FromLong(value);
-        if (small_ints[value + 5] == nullptr) {
-            for (int i = 0; i < value + 5; ++i) {
-                Py_DECREF(small_ints[i]);
-                small_ints[i] = nullptr;
-            }
-            return;
-        }
-    }
-}
-
-/// Box a signed integer.
-uint64_t py_box_i64(int64_t v) noexcept {
-    if (v >= -5 && v <= 256 && small_ints[0] != nullptr)
-        return reinterpret_cast<uint64_t>(Py_NewRef(small_ints[static_cast<size_t>(v + 5)]));
-    return reinterpret_cast<uint64_t>(PyLong_FromLongLong(v));
-}
-
-/// Box a double.
-uint64_t py_box_f64(double v) noexcept { return reinterpret_cast<uint64_t>(PyFloat_FromDouble(v)); }
-
-/// Unbox an exact non-boolean integer.
-int64_t py_unbox_i64(uint64_t raw_obj, int32_t* err_out) noexcept {
-    auto* obj      = reinterpret_cast<PyObject*>(static_cast<uintptr_t>(raw_obj));
-    int   overflow = 0;
-    if (obj == nullptr || PyBool_Check(obj) || !PyLong_CheckExact(obj)) {
-        if (err_out) *err_out = 1;
-        return 0;
-    }
-    const long long value = PyLong_AsLongLongAndOverflow(obj, &overflow);
-    if (overflow || PyErr_Occurred()) {
-        PyErr_Clear();
-        if (err_out) *err_out = 1;
-        return 0;
-    }
-    if (err_out) *err_out = 0;
-    return static_cast<int64_t>(value);
-}
-
-/// Unbox an exact float.
-double py_unbox_f64(uint64_t raw_obj, int32_t* err_out) noexcept {
-    auto* obj = reinterpret_cast<PyObject*>(static_cast<uintptr_t>(raw_obj));
-    if (obj == nullptr || !PyFloat_CheckExact(obj)) {
-        if (err_out) *err_out = 1;
-        return 0.0;
-    }
-    if (err_out) *err_out = 0;
-    return PyFloat_AS_DOUBLE(obj);
-}
-
-/// Enter a frame-resident critical section.
-void py_cs_enter_slot(void* slot_mem, uint64_t lhs_obj, uint64_t rhs_obj, uint32_t) noexcept {
-#ifdef Py_GIL_DISABLED
-    if (slot_mem == nullptr) return;
-    auto* slot   = static_cast<FrameCsSlot*>(slot_mem);
-    slot->active = 0;
-    slot->kind   = 0;
-    if (rhs_obj == 0) {
-        auto* cs   = new (slot->cs_buf) PyCriticalSection{};
-        slot->kind = 1;
-        PyCriticalSection_Begin(cs, reinterpret_cast<PyObject*>(static_cast<uintptr_t>(lhs_obj)));
-    } else {
-        auto* cs   = new (slot->cs_buf) PyCriticalSection2{};
-        slot->kind = 2;
-        PyCriticalSection2_Begin(
-            cs,
-            reinterpret_cast<PyObject*>(static_cast<uintptr_t>(lhs_obj)),
-            reinterpret_cast<PyObject*>(static_cast<uintptr_t>(rhs_obj))
-        );
-    }
-    slot->active = 1;
-#else
-    (void)slot_mem;
-    (void)lhs_obj;
-    (void)rhs_obj;
-#endif
-}
-
-/// Exit a frame-resident critical section.
-void py_cs_exit_slot(void* slot_mem) noexcept {
-#ifdef Py_GIL_DISABLED
-    if (slot_mem == nullptr) return;
-    auto* slot = static_cast<FrameCsSlot*>(slot_mem);
-    if (!slot->active) return;
-    if (slot->kind == 1) PyCriticalSection_End(reinterpret_cast<PyCriticalSection*>(slot->cs_buf));
-    if (slot->kind == 2)
-        PyCriticalSection2_End(reinterpret_cast<PyCriticalSection2*>(slot->cs_buf));
-    slot->active = 0;
-    slot->kind   = 0;
-#else
-    (void)slot_mem;
-#endif
-}
-
-/// Acquire and validate a one-dimensional numeric buffer.
-int32_t py_span_acquire_slot(
-    void* slot_mem, uint64_t owner_obj, uint32_t, uint32_t req_flags, void*
-) noexcept {
-    if (slot_mem == nullptr) return -1;
-    auto* slot   = static_cast<FrameSpanSlot*>(slot_mem);
-    slot->active = 0;
-    int flags    = PyBUF_STRIDES | PyBUF_FORMAT;
-    if ((req_flags & V16_STREAM_READONLY) == 0) flags |= PyBUF_WRITABLE;
-    if (PyObject_GetBuffer(
-            reinterpret_cast<PyObject*>(static_cast<uintptr_t>(owner_obj)), &slot->pybuf, flags
-        )
-        < 0) {
-        PyErr_Clear();
-        return -1;
-    }
-    const char* fmt       = slot->pybuf.format;
-    size_t      elem_size = 0;
-    if (fmt != nullptr && (fmt[0] == 'd' || fmt[0] == 'f' || fmt[0] == 'q' || fmt[0] == 'l')
-        && fmt[1] == '\0') {
-        elem_size = fmt[0] == 'd' ? 8u : fmt[0] == 'f' ? 4u : sizeof(long);
-        if (fmt[0] == 'q') elem_size = 8u;
-    }
-    if (slot->pybuf.ndim != 1 || elem_size == 0 || slot->pybuf.itemsize != (Py_ssize_t)elem_size
-        || slot->pybuf.len < 0 || slot->pybuf.strides == nullptr) {
-        PyBuffer_Release(&slot->pybuf);
-        PyErr_Clear();
-        return -1;
-    }
-    slot->view         = {};
-    slot->view.ro_base = static_cast<const uint8_t*>(slot->pybuf.buf);
-    if ((req_flags & V16_STREAM_READONLY) == 0)
-        slot->view.rw_base = static_cast<uint8_t*>(slot->pybuf.buf);
-    slot->view.stride     = slot->pybuf.strides[0];
-    slot->view.elem_count = slot->pybuf.shape == nullptr ? slot->pybuf.len / slot->pybuf.itemsize :
-                                                           slot->pybuf.shape[0];
-    slot->view.elem_size  = static_cast<uint32_t>(elem_size);
-    slot->view.stream_flags = req_flags;
-    slot->active            = 1;
-    return 0;
-}
-
-/// Release an acquired buffer.
-void py_span_release_slot(void* slot_mem, void*) noexcept {
-    if (slot_mem == nullptr) return;
-    auto* slot = static_cast<FrameSpanSlot*>(slot_mem);
-    if (slot->active) {
-        PyBuffer_Release(&slot->pybuf);
-        slot->active = 0;
-    }
-}
-
-/// Execute a stream kernel using Highway for contiguous views and strict non-FMA scalar arithmetic
-/// otherwise.
-int64_t py_stream_exec(
-    uint32_t kernel_id, const uint64_t* args, uint32_t argc, uint64_t out_raw
-) noexcept {
-    const auto op = static_cast<PyStreamOp>(kernel_id);
-    if (args == nullptr) return 0;
-    if (op == PyStreamOp::ScaleBiasF64) {
-        if (argc != 3) return 0;
-        auto* src = span_slot(args[0]);
-        auto* dst = span_slot(out_raw);
-        if (!src || !dst || !src->active || !dst->active || !dst->view.rw_base
-            || src->view.elem_size != sizeof(double) || dst->view.elem_size != sizeof(double)
-            || src->view.elem_count != dst->view.elem_count)
-            return 0;
-        const double scale = std::bit_cast<double>(args[1]);
-        const double bias  = std::bit_cast<double>(args[2]);
-        const size_t n     = static_cast<size_t>(src->view.elem_count);
-        if (src->view.stride == 8 && dst->view.stride == 8) {
-            substrate::tile_kernels().scale_bias_f64(
-                reinterpret_cast<double*>(dst->view.rw_base),
-                reinterpret_cast<const double*>(src->view.ro_base),
-                scale,
-                bias,
-                n
-            );
-        } else {
-            for (size_t i = 0; i < n; ++i) {
-                double x;
-                std::memcpy(&x, src->view.ro_base + i * src->view.stride, sizeof(x));
-                volatile double product = x * scale;
-                volatile double result  = product + bias;
-                std::memcpy(
-                    dst->view.rw_base + i * dst->view.stride,
-                    const_cast<const double*>(&result),
-                    sizeof(result)
-                );
-            }
-        }
-        return static_cast<int64_t>(n);
-    }
-    if ((op != PyStreamOp::SumF64 && op != PyStreamOp::DotF64)
-        || argc != (op == PyStreamOp::SumF64 ? 1u : 2u))
-        return 0;
-    FrameSpanSlot* slots[2]
-        = {span_slot(args[0]), op == PyStreamOp::DotF64 ? span_slot(args[1]) : nullptr};
-    if (!slots[0] || !slots[0]->active
-        || (op == PyStreamOp::DotF64 && (!slots[1] || !slots[1]->active)))
-        return 0;
-    auto         a      = slots[0]->view;
-    auto         b      = slots[1] ? slots[1]->view : v16_stream_view{};
-    double       result = 0.0;
-    const size_t n      = static_cast<size_t>(a.elem_count);
-    if (a.elem_size != 8 || (slots[1] && (b.elem_size != 8 || b.elem_count != a.elem_count)))
-        return 0;
-    if (a.stride == 8 && (!slots[1] || b.stride == 8)) {
-        const auto* ap = reinterpret_cast<const double*>(a.ro_base);
-        result = op == PyStreamOp::SumF64 ? substrate::tile_kernels().sum_f64(ap, n) :
-                                            substrate::tile_kernels().dot_f64(
-                                                ap, reinterpret_cast<const double*>(b.ro_base), n
-                                            );
-    } else {
-        for (size_t i = 0; i < n; ++i) {
-            double x;
-            std::memcpy(&x, a.ro_base + i * a.stride, 8);
-            if (op == PyStreamOp::SumF64)
-                result = result + x;
-            else {
-                double y;
-                std::memcpy(&y, b.ro_base + i * b.stride, 8);
-                volatile double product = x * y;
-                result                  = result + product;
-            }
-        }
-    }
-    return std::bit_cast<int64_t>(result);
-}
-
-namespace {
+using BFn = PyObject* (*)(PyObject*, PyObject*);
+using UFn = PyObject* (*)(PyObject*);
+constexpr BFn binary[]
+    = {PyNumber_Add,
+       PyNumber_Subtract,
+       PyNumber_Multiply,
+       PyNumber_TrueDivide,
+       PyNumber_And,
+       PyNumber_Or,
+       PyNumber_Xor,
+       PyNumber_Lshift,
+       PyNumber_Rshift};
+constexpr UFn unary[] = {PyNumber_Negative, PyNumber_Invert, PyNumber_Absolute};
 
 struct DeoptRuntimeState {
     std::vector<PyObject*> owned;
-
-    bool keep(PyObject* obj, const prim::val_slot* live_vals, size_t ncount) noexcept {
-        if (obj == nullptr) return false;
-        if (std::find(owned.begin(), owned.end(), obj) != owned.end()) {
-            Py_DECREF(obj);
+    bool                   keep(PyObject* x, const prim::val_slot* live, size_t n) noexcept {
+        if (!x) return false;
+        if (std::find(owned.begin(), owned.end(), x) != owned.end()) {
+            Py_DECREF(x);
             return true;
         }
-        if (owned.size() >= 128 && live_vals != nullptr) {
+        if (owned.size() >= 128 && live) {
             auto out = owned.begin();
-            for (auto* current : owned) {
-                const uint64_t address = reinterpret_cast<uint64_t>(current);
-                bool           live    = false;
-                for (size_t i = 0; i < ncount; ++i) {
-                    if (live_vals[i].u64 == address) {
-                        live = true;
+            for (auto* p : owned) {
+                bool found = false;
+                for (size_t i = 0; i < n; ++i)
+                    if (live[i].u64 == reinterpret_cast<uint64_t>(p)) {
+                        found = true;
                         break;
                     }
-                }
-                if (live)
-                    *out++ = current;
+                if (found)
+                    *out++ = p;
                 else
-                    Py_DECREF(current);
+                    Py_DECREF(p);
             }
             owned.erase(out, owned.end());
         }
         try {
-            owned.push_back(obj);
+            owned.push_back(x);
             return true;
         } catch (...) {
-            Py_DECREF(obj);
+            Py_DECREF(x);
             PyErr_NoMemory();
             return false;
         }
     }
-
     void release() noexcept {
-        for (auto* obj : owned) Py_DECREF(obj);
+        for (auto* p : owned) Py_DECREF(p);
         owned.clear();
     }
 };
@@ -304,365 +74,518 @@ struct DeoptInvocation {
     const PyDeoptContext* ctx;
     DeoptRuntimeState     state;
 };
-
-void set_deopt_error(const char* message) noexcept {
-    if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, message);
+void set_deopt_error(const char* s) noexcept {
+    if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, s);
+}
+int fail(const char* s) noexcept {
+    PyErr_SetString(PyExc_RuntimeError, s);
+    return -1;
+}
+int fail_type(const char* s) noexcept {
+    PyErr_SetString(PyExc_TypeError, s);
+    return -1;
 }
 
-PyObject* boxed_slot(prim::val_slot slot, prim::val_rep rep) noexcept {
-    switch (rep) {
-    case prim::val_rep::i64:
-        return reinterpret_cast<PyObject*>(static_cast<uintptr_t>(py_box_i64(slot.i64)));
-    case prim::val_rep::f64:
-        return reinterpret_cast<PyObject*>(static_cast<uintptr_t>(py_box_f64(slot.f64)));
-    case prim::val_rep::bool_: return Py_NewRef(slot.u64 != 0u ? Py_True : Py_False);
-    case prim::val_rep::obj_ref:
-        return reinterpret_cast<PyObject*>(static_cast<uintptr_t>(slot.obj_ref));
+PyObject* boxed(prim::val_slot x, prim::val_rep r) noexcept {
+    switch (r) {
+    case prim::val_rep::i64: return reinterpret_cast<PyObject*>(py_box_i64(x.i64));
+    case prim::val_rep::f64: return reinterpret_cast<PyObject*>(py_box_f64(x.f64));
+    case prim::val_rep::bool_: return Py_NewRef(x.u64 ? Py_True : Py_False);
+    case prim::val_rep::obj_ref: return reinterpret_cast<PyObject*>(x.obj_ref);
     default: return nullptr;
     }
 }
-
-bool assign_host_result(
+void drop(PyObject* x, prim::val_rep r) noexcept {
+    if (x && r != prim::val_rep::obj_ref) Py_DECREF(x);
+}
+void drop_pair(PyObject* a, prim::val_rep ar, PyObject* b, prim::val_rep br) noexcept {
+    drop(a, ar);
+    drop(b, br);
+}
+bool assign(
     prim::val_slot&       out,
-    prim::val_rep         rep,
-    PyObject*             result,
+    prim::val_rep         r,
+    PyObject*             x,
     DeoptRuntimeState&    state,
-    const prim::val_slot* live_vals,
-    size_t                ncount
+    const prim::val_slot* live,
+    size_t                n
 ) noexcept {
-    if (result == nullptr) return false;
-    if (rep == prim::val_rep::obj_ref) {
-        out.obj_ref = reinterpret_cast<uint64_t>(result);
-        return state.keep(result, live_vals, ncount);
+    if (!x) return false;
+    if (r == prim::val_rep::obj_ref) {
+        out.obj_ref = reinterpret_cast<uint64_t>(x);
+        return state.keep(x, live, n);
     }
     int32_t error = 0;
-    if (rep == prim::val_rep::i64) {
-        out.i64 = py_unbox_i64(reinterpret_cast<uint64_t>(result), &error);
-    } else if (rep == prim::val_rep::f64) {
-        out.f64 = py_unbox_f64(reinterpret_cast<uint64_t>(result), &error);
-    } else if (rep == prim::val_rep::bool_) {
-        if (result == Py_True || result == Py_False)
-            out.u64 = result == Py_True;
-        else
-            error = 1;
-    } else {
+    if (r == prim::val_rep::i64)
+        out.i64 = py_unbox_i64(reinterpret_cast<uint64_t>(x), &error);
+    else if (r == prim::val_rep::f64)
+        out.f64 = py_unbox_f64(reinterpret_cast<uint64_t>(x), &error);
+    else if (r == prim::val_rep::bool_ && (x == Py_True || x == Py_False))
+        out.u64 = x == Py_True;
+    else
         error = 1;
-    }
-    Py_DECREF(result);
-    if (error != 0) {
+    Py_DECREF(x);
+    if (error) {
         if (!PyErr_Occurred())
             PyErr_SetString(PyExc_TypeError, "boxed continuation result has wrong type");
         return false;
     }
     return true;
 }
+PyObject* direct_call(PyHostCallOp op, PyObject* a, PyObject* b) noexcept {
+    using F = PyObject* (*)(PyObject*, PyObject*);
+    static constexpr F f[]
+        = {PyNumber_Add,
+           PyNumber_Subtract,
+           PyNumber_Multiply,
+           nullptr,
+           PyNumber_FloorDivide,
+           PyNumber_Remainder};
+    if (op == PyHostCallOp::Neg) return PyNumber_Negative(a);
+    const auto i = static_cast<unsigned>(op);
+    return b && i < std::size(f) && f[i] ? f[i](a, b) : nullptr;
+}
+PyObject* primitive_call(prim::prim_op op, unsigned sub, PyObject* a, PyObject* b) noexcept {
+    if (op == prim::prim_op::cast) {
+        static constexpr UFn cast[] = {PyNumber_Index, PyNumber_Float, nullptr, nullptr};
+        return sub < std::size(cast) && cast[sub] ? cast[sub](a) : nullptr;
+    }
+    if (op == prim::prim_op::unary)
+        return sub < std::size(unary) && unary[sub] ? unary[sub](a) : nullptr;
+    if (op == prim::prim_op::binary) return sub < std::size(binary) ? binary[sub](a, b) : nullptr;
+    return static_cast<prim::divmod_kind>(sub) == prim::divmod_kind::floor_div ?
+               PyNumber_FloorDivide(a, b) :
+               PyNumber_Remainder(a, b);
+}
 
 int py_on_host_prim(
-    void*                     raw_ctx,
-    uint32_t                  node_id,
+    void*                     raw,
+    uint32_t                  id,
     const prim::prim_node&    node,
-    std::span<const uint32_t> extra_args,
+    std::span<const uint32_t> extra,
     prim::val_slot*           values,
     prim::step_cursor*
 ) noexcept {
-    auto* invocation = static_cast<DeoptInvocation*>(raw_ctx);
-    auto* state      = &invocation->state;
-    if (state == nullptr) {
-        PyErr_SetString(PyExc_RuntimeError, "missing deoptimization temporary state");
-        return -1;
-    }
-    const auto op = static_cast<prim::prim_op>(node.op);
-    if (op == prim::prim_op::safepoint_poll) { return PyErr_CheckSignals() == 0 ? 0 : -1; }
-    auto rep_of = [&](uint32_t id, uint8_t flag) {
-        return (node.policy & flag) != 0u ? prim::val_rep::obj_ref :
-                                            invocation->ctx->frozen_resume_g->nodes[id].rep;
+    auto* inv = static_cast<DeoptInvocation*>(raw);
+    if (!inv || !inv->ctx) return fail("missing deoptimization temporary state");
+    auto*        state = &inv->state;
+    const auto   op    = static_cast<prim::prim_op>(node.op);
+    const size_t n     = inv->ctx->frozen_resume_g->nodes.size();
+    if (op == prim::prim_op::safepoint_poll) return PyErr_CheckSignals() ? -1 : 0;
+    auto rep_of = [&](uint32_t i, uint8_t bit) {
+        return node.policy & bit ? prim::val_rep::obj_ref : inv->ctx->frozen_resume_g->nodes[i].rep;
     };
     if (op == prim::prim_op::box) {
-        PyObject* result = boxed_slot(values[node.lhs], static_cast<prim::val_rep>(node.policy));
-        if (result == nullptr) {
-            PyErr_SetString(PyExc_TypeError, "unsupported boxed continuation input");
-            return -1;
-        }
-        values[node_id].obj_ref = reinterpret_cast<uint64_t>(result);
-        return state->keep(result, values, invocation->ctx->frozen_resume_g->nodes.size()) ? 0 : -1;
+        auto* x = boxed(values[node.lhs], static_cast<prim::val_rep>(node.policy));
+        if (!x) return fail("unsupported boxed continuation input");
+        values[id].obj_ref = reinterpret_cast<uint64_t>(x);
+        return state->keep(x, values, n) ? 0 : -1;
     }
     if (op == prim::prim_op::unbox) {
-        PyObject* obj
-            = reinterpret_cast<PyObject*>(static_cast<uintptr_t>(values[node.lhs].obj_ref));
+        auto*   x     = reinterpret_cast<PyObject*>(values[node.lhs].obj_ref);
         int32_t error = 0;
         if (node.rep == prim::val_rep::i64)
-            values[node_id].i64 = py_unbox_i64(reinterpret_cast<uint64_t>(obj), &error);
+            values[id].i64 = py_unbox_i64(reinterpret_cast<uint64_t>(x), &error);
         else if (node.rep == prim::val_rep::f64)
-            values[node_id].f64 = py_unbox_f64(reinterpret_cast<uint64_t>(obj), &error);
+            values[id].f64 = py_unbox_f64(reinterpret_cast<uint64_t>(x), &error);
         else
             error = 1;
-        if (error != 0) {
-            if (!PyErr_Occurred())
-                PyErr_SetString(PyExc_TypeError, "cannot unbox continuation value");
-            return -1;
-        }
+        if (error) return fail("cannot unbox continuation value");
         return 0;
     }
     if (op == prim::prim_op::call_direct) {
-        if (node.rep != prim::val_rep::obj_ref || extra_args.empty() || extra_args.size() > 2) {
-            PyErr_SetString(PyExc_RuntimeError, "invalid boxed host call");
-            return -1;
-        }
-        auto* lhs
-            = reinterpret_cast<PyObject*>(static_cast<uintptr_t>(values[extra_args[0]].obj_ref));
-        PyObject* rhs    = extra_args.size() == 2 ?
-                               reinterpret_cast<PyObject*>(
-                                   static_cast<uintptr_t>(values[extra_args[1]].obj_ref)
-                               ) :
-                               nullptr;
-        PyObject* result = nullptr;
-        switch (static_cast<PyHostCallOp>(node.aux_id)) {
-        case PyHostCallOp::Add:
-            if (rhs) result = PyNumber_Add(lhs, rhs);
-            break;
-        case PyHostCallOp::Sub:
-            if (rhs) result = PyNumber_Subtract(lhs, rhs);
-            break;
-        case PyHostCallOp::Mul:
-            if (rhs) result = PyNumber_Multiply(lhs, rhs);
-            break;
-        case PyHostCallOp::Neg: result = PyNumber_Negative(lhs); break;
-        case PyHostCallOp::FloorDiv:
-            if (rhs) result = PyNumber_FloorDivide(lhs, rhs);
-            break;
-        case PyHostCallOp::Mod:
-            if (rhs) result = PyNumber_Remainder(lhs, rhs);
-            break;
-        }
-        return result
-                       && assign_host_result(
-                           values[node_id],
-                           node.rep,
-                           result,
-                           *state,
-                           values,
-                           invocation->ctx->frozen_resume_g->nodes.size()
-                       ) ?
+        if (node.rep != prim::val_rep::obj_ref || extra.empty() || extra.size() > 2)
+            return fail("invalid boxed host call");
+        auto* a = reinterpret_cast<PyObject*>(values[extra[0]].obj_ref);
+        auto* b
+            = extra.size() == 2 ? reinterpret_cast<PyObject*>(values[extra[1]].obj_ref) : nullptr;
+        return assign(
+                   values[id],
+                   node.rep,
+                   direct_call(static_cast<PyHostCallOp>(node.aux_id), a, b),
+                   *state,
+                   values,
+                   n
+               ) ?
                    0 :
                    -1;
     }
-    const bool single_arg = op == prim::prim_op::unary || op == prim::prim_op::cast;
-    if ((op != prim::prim_op::unary && op != prim::prim_op::cast && op != prim::prim_op::binary
-         && op != prim::prim_op::divmod_floor && op != prim::prim_op::compare)
-        || node.lhs == UINT32_MAX || (!single_arg && node.rhs == UINT32_MAX)) {
-        PyErr_SetString(PyExc_RuntimeError, "unsupported boxed continuation primitive");
-        return -1;
-    }
-    const prim::val_rep input_rep = op == prim::prim_op::cast ?
-                                        ((node.policy & prim::HOST_PRIM_LHS_PROMOTED) != 0u ?
-                                             prim::val_rep::obj_ref :
-                                             static_cast<prim::val_rep>(node.policy & 0x3Fu)) :
-                                        rep_of(node.lhs, prim::HOST_PRIM_LHS_PROMOTED);
-    const prim::val_rep rhs_rep
-        = single_arg ? input_rep : rep_of(node.rhs, prim::HOST_PRIM_RHS_PROMOTED);
-    PyObject* lhs = boxed_slot(values[node.lhs], input_rep);
-    PyObject* rhs = single_arg ? nullptr : boxed_slot(values[node.rhs], rhs_rep);
-    if (lhs == nullptr || (!single_arg && rhs == nullptr)) {
-        PyErr_SetString(PyExc_TypeError, "unsupported boxed arithmetic operand");
-        if (lhs != nullptr && input_rep != prim::val_rep::obj_ref) Py_DECREF(lhs);
-        if (rhs != nullptr && rhs_rep != prim::val_rep::obj_ref) Py_DECREF(rhs);
-        return -1;
-    }
-    PyObject* result = nullptr;
-    if (op == prim::prim_op::compare) {
-        int rich_op = -1;
-        switch (static_cast<prim::cmp_pred>(node.subop)) {
-        case prim::cmp_pred::lt: rich_op = Py_LT; break;
-        case prim::cmp_pred::le: rich_op = Py_LE; break;
-        case prim::cmp_pred::eq: rich_op = Py_EQ; break;
-        case prim::cmp_pred::ne: rich_op = Py_NE; break;
-        case prim::cmp_pred::gt: rich_op = Py_GT; break;
-        case prim::cmp_pred::ge: rich_op = Py_GE; break;
-        default:
-            if (input_rep != prim::val_rep::obj_ref) Py_DECREF(lhs);
-            if (rhs_rep != prim::val_rep::obj_ref) Py_DECREF(rhs);
-            PyErr_SetString(PyExc_RuntimeError, "unsupported boxed comparison predicate");
-            return -1;
-        }
-        const int cmp = PyObject_RichCompareBool(lhs, rhs, rich_op);
-        if (input_rep != prim::val_rep::obj_ref) Py_DECREF(lhs);
-        if (rhs_rep != prim::val_rep::obj_ref) Py_DECREF(rhs);
-        if (cmp < 0) return -1;
-        values[node_id].u64 = static_cast<uint64_t>(cmp);
+    const bool one  = op == prim::prim_op::unary || op == prim::prim_op::cast;
+    const bool many = op == prim::prim_op::binary || op == prim::prim_op::divmod_floor;
+    if ((!one && !many && op != prim::prim_op::compare) || node.lhs == UINT32_MAX
+        || (!one && node.rhs == UINT32_MAX))
+        return fail("unsupported boxed continuation primitive");
+    const bool lp = node.policy & prim::HOST_PRIM_LHS_PROMOTED;
+    const bool rp = node.policy & prim::HOST_PRIM_RHS_PROMOTED;
+    const auto lr
+        = op == prim::prim_op::cast ?
+              (lp ? prim::val_rep::obj_ref : static_cast<prim::val_rep>(node.policy & 0x3Fu)) :
+              rep_of(node.lhs, prim::HOST_PRIM_LHS_PROMOTED);
+    const auto rr = one ? lr : rep_of(node.rhs, prim::HOST_PRIM_RHS_PROMOTED);
+    const auto lv = values[node.lhs];
+    const auto rv = one ? prim::val_slot{} : values[node.rhs];
+    if (!lp && !rp && op == prim::prim_op::compare
+        && prim::eval_prim_scalar_cmp(node, lv, rv, values[id], true))
         return 0;
-    } else if (op == prim::prim_op::cast) {
-        switch (static_cast<prim::cast_kind>(node.subop)) {
-        case prim::cast_kind::int_to_float_ieee: result = PyNumber_Float(lhs); break;
-        case prim::cast_kind::widen_exact: result = PyNumber_Index(lhs); break;
-        default: break;
-        }
-    } else if (op == prim::prim_op::unary) {
-        switch (static_cast<prim::unary_kind>(node.subop)) {
-        case prim::unary_kind::neg: result = PyNumber_Negative(lhs); break;
-        case prim::unary_kind::abs: result = PyNumber_Absolute(lhs); break;
-        case prim::unary_kind::bit_not: result = PyNumber_Invert(lhs); break;
-        default: break;
-        }
-    } else if (op == prim::prim_op::binary) {
-        switch (static_cast<prim::binary_kind>(node.subop)) {
-        case prim::binary_kind::add: result = PyNumber_Add(lhs, rhs); break;
-        case prim::binary_kind::sub: result = PyNumber_Subtract(lhs, rhs); break;
-        case prim::binary_kind::mul: result = PyNumber_Multiply(lhs, rhs); break;
-        case prim::binary_kind::div_ieee: result = PyNumber_TrueDivide(lhs, rhs); break;
-        case prim::binary_kind::bit_and: result = PyNumber_And(lhs, rhs); break;
-        case prim::binary_kind::bit_or: result = PyNumber_Or(lhs, rhs); break;
-        case prim::binary_kind::bit_xor: result = PyNumber_Xor(lhs, rhs); break;
-        case prim::binary_kind::shl: result = PyNumber_Lshift(lhs, rhs); break;
-        case prim::binary_kind::shr: result = PyNumber_Rshift(lhs, rhs); break;
-        default: break;
-        }
-    } else if (op == prim::prim_op::divmod_floor) {
-        if (static_cast<prim::divmod_kind>(node.subop) == prim::divmod_kind::floor_div)
-            result = PyNumber_FloorDivide(lhs, rhs);
-        else
-            result = PyNumber_Remainder(lhs, rhs);
+    if (!lp && !rp && many && prim::eval_prim_scalar_node(node, lv, rv, values[id], true)) return 0;
+    if (!lp && one && op == prim::prim_op::unary
+        && prim::eval_prim_scalar_node(node, lv, rv, values[id], true))
+        return 0;
+    auto* a = boxed(lv, lr);
+    auto* b = one ? nullptr : boxed(rv, rr);
+    if (!a || (!one && !b)) {
+        drop_pair(a, lr, b, rr);
+        return fail_type("unsupported boxed arithmetic operand");
     }
-    if (!single_arg && rhs != nullptr && rhs_rep != prim::val_rep::obj_ref) Py_DECREF(rhs);
-    if (input_rep != prim::val_rep::obj_ref) Py_DECREF(lhs);
-    if (result == nullptr) {
-        if (!PyErr_Occurred())
-            PyErr_SetString(PyExc_RuntimeError, "unsupported boxed continuation subop");
-        return -1;
+    if (op == prim::prim_op::compare) {
+        static constexpr int cmp[] = {Py_EQ, Py_NE, Py_LT, Py_LE, Py_GT, Py_GE};
+        const auto           p     = static_cast<unsigned>(node.subop);
+        if (p >= std::size(cmp)) {
+            drop_pair(a, lr, b, rr);
+            return fail("unsupported boxed comparison predicate");
+        }
+        const int result = PyObject_RichCompareBool(a, b, cmp[p]);
+        drop(a, lr);
+        drop(b, rr);
+        if (result < 0) return -1;
+        values[id].u64 = static_cast<uint64_t>(result);
+        return 0;
     }
+    auto* result = primitive_call(op, node.subop, a, b);
+    drop(a, lr);
+    drop(b, rr);
+    if (!result) return fail("unsupported boxed continuation subop");
     if (node.rep == prim::val_rep::i64 && PyLong_CheckExact(result)) {
         int overflow = 0;
         (void)PyLong_AsLongLongAndOverflow(result, &overflow);
-        if (overflow != 0) {
-            if (!state->keep(result, values, invocation->ctx->frozen_resume_g->nodes.size()))
-                return -1;
-            values[node_id].obj_ref = reinterpret_cast<uint64_t>(result);
+        if (overflow) {
+            if (!state->keep(result, values, n)) return -1;
+            values[id].obj_ref = reinterpret_cast<uint64_t>(result);
             return 1;
         }
     }
-    return assign_host_result(
-               values[node_id],
-               node.rep,
-               result,
-               *state,
-               values,
-               invocation->ctx->frozen_resume_g->nodes.size()
-           ) ?
-               0 :
-               -1;
+    return assign(values[id], node.rep, result, *state, values, n) ? 0 : -1;
 }
-
 int py_on_return(
     void*,
     std::span<const prim::val_slot> values,
     std::span<const prim::val_rep>  reps,
-    uint64_t*                       out_obj
+    uint64_t*                       out
 ) noexcept {
     if (PyErr_Occurred()) PyErr_Clear();
     if (values.empty() || reps.empty()) {
-        *out_obj = 0;
+        *out = 0;
         return 0;
     }
-    const prim::val_slot value = values[0];
     switch (reps[0]) {
-    case prim::val_rep::i64: *out_obj = py_box_i64(value.i64); break;
-    case prim::val_rep::f64: *out_obj = py_box_f64(value.f64); break;
+    case prim::val_rep::i64: *out = py_box_i64(values[0].i64); break;
+    case prim::val_rep::f64: *out = py_box_f64(values[0].f64); break;
     case prim::val_rep::bool_:
-        *out_obj = reinterpret_cast<uint64_t>(Py_NewRef(value.u64 != 0u ? Py_True : Py_False));
+        *out = reinterpret_cast<uint64_t>(Py_NewRef(values[0].u64 ? Py_True : Py_False));
         break;
     case prim::val_rep::obj_ref:
-        *out_obj = reinterpret_cast<uint64_t>(
-            Py_XNewRef(reinterpret_cast<PyObject*>(static_cast<uintptr_t>(value.obj_ref)))
+        *out = reinterpret_cast<uint64_t>(
+            Py_XNewRef(reinterpret_cast<PyObject*>(values[0].obj_ref))
         );
         break;
     default:
-        *out_obj = 0;
+        *out = 0;
         PyErr_SetString(PyExc_TypeError, "unsupported continuation return representation");
         return -1;
     }
-    if (*out_obj == 0 && !PyErr_Occurred()) PyErr_NoMemory();
-    return *out_obj != 0 ? 0 : -1;
+    if (!*out && !PyErr_Occurred()) PyErr_NoMemory();
+    return *out ? 0 : -1;
 }
-
 int py_on_lock_cs(
-    void* raw_ctx, uint16_t slot, uint64_t lhs, uint64_t rhs, prim::step_cursor* cur
+    void* raw, uint16_t slot, uint64_t a, uint64_t b, prim::step_cursor* cur
 ) noexcept {
-    auto* ctx = const_cast<PyDeoptContext*>(static_cast<DeoptInvocation*>(raw_ctx)->ctx);
-    void* mem = ctx->res_layout.cs_slot_ptr(cur->host_res_base, slot);
-    if (mem == nullptr) return -1;
-    py_cs_enter_slot(mem, lhs, rhs, slot);
+    auto* ctx = const_cast<PyDeoptContext*>(static_cast<DeoptInvocation*>(raw)->ctx);
+    auto* mem = ctx->res_layout.cs_slot_ptr(cur->host_res_base, slot);
+    if (!mem) return -1;
+    py_cs_enter_slot(mem, a, b, slot);
     return 0;
 }
-
-int py_on_unlock_cs(void* raw_ctx, uint16_t slot, prim::step_cursor* cur) noexcept {
-    auto* ctx = const_cast<PyDeoptContext*>(static_cast<DeoptInvocation*>(raw_ctx)->ctx);
-    void* mem = ctx->res_layout.cs_slot_ptr(cur->host_res_base, slot);
-    if (mem == nullptr) return -1;
+int py_on_unlock_cs(void* raw, uint16_t slot, prim::step_cursor* cur) noexcept {
+    auto* ctx = const_cast<PyDeoptContext*>(static_cast<DeoptInvocation*>(raw)->ctx);
+    auto* mem = ctx->res_layout.cs_slot_ptr(cur->host_res_base, slot);
+    if (!mem) return -1;
     py_cs_exit_slot(mem);
     return 0;
 }
-
-void py_on_release_span(void* raw_ctx, uint8_t slot, prim::step_cursor* cur) noexcept {
-    auto* ctx = const_cast<PyDeoptContext*>(static_cast<DeoptInvocation*>(raw_ctx)->ctx);
+void py_on_release_span(void* raw, uint8_t slot, prim::step_cursor* cur) noexcept {
+    auto* ctx = const_cast<PyDeoptContext*>(static_cast<DeoptInvocation*>(raw)->ctx);
     py_span_release_slot(ctx->res_layout.span_slot_ptr(cur->host_res_base, slot), nullptr);
 }
-
 }   // namespace
 
-uint32_t py_on_deopt_spill_frame(
-    const substrate::deopt_spill_frame* frame, void* deopt_ctx
-) noexcept {
-    auto* call_out
-        = frame == nullptr ? nullptr : static_cast<prim::prim_call_out*>(frame->call_out);
-    auto* ctx = static_cast<PyDeoptContext*>(deopt_ctx);
-    if (frame == nullptr || call_out == nullptr || deopt_ctx == nullptr
-        || ctx->frozen_resume_g == nullptr
-        || frame->cutpoint_id >= ctx->frozen_resume_g->cutpoints.size()
-        || (frame->slot_count != 0u && frame->live_slots == nullptr)) {
-        set_deopt_error("invalid live-frame deoptimization metadata");
-        if (call_out != nullptr) call_out->status = V16_STATUS_EXC;
-        return V16_STATUS_EXC;
-    }
-    prim::step_cursor cursor{};
-    cursor.fault_kind     = static_cast<uint16_t>(frame->fault_kind);
-    cursor.host_res_base  = frame->host_res_base;
-    const uint32_t copy_n = std::min(frame->slot_count, V16_HOT_SLOTS);
-    for (uint32_t i = 0; i < copy_n; ++i) {
-        cursor.slots[i] = frame->live_slots[i];
-        cursor.assigned_mask_lo |= 1u << i;
-    }
-    std::array<prim::val_slot, V16_MAX_LOCALS - V16_HOT_SLOTS> ext_locals{};
-    std::array<uint8_t, V16_MAX_LOCALS - V16_HOT_SLOTS>        ext_assigned{};
-    if (frame->slot_count > V16_HOT_SLOTS) {
-        const uint32_t ext_n    = std::min(frame->slot_count, V16_MAX_LOCALS) - V16_HOT_SLOTS;
-        cursor.ext_locals       = ext_locals.data();
-        cursor.ext_assigned     = ext_assigned.data();
-        cursor.ext_locals_count = ext_n;
-        for (uint32_t i = 0; i < ext_n; ++i) {
-            cursor.ext_locals[i]   = frame->live_slots[V16_HOT_SLOTS + i];
-            cursor.ext_assigned[i] = 1u;
+void init_small_int_cache() noexcept {
+    if (small_ints[0]) return;
+    for (int v = -5; v <= 256; ++v) {
+        small_ints[v + 5] = PyLong_FromLong(v);
+        if (!small_ints[v + 5]) {
+            for (int i = 0; i < v + 5; ++i) {
+                Py_DECREF(small_ints[i]);
+                small_ints[i] = nullptr;
+            }
+            return;
         }
     }
-    DeoptInvocation   invocation{ctx, {}};
-    prim::resume_host host{};
-    host.ctx                         = &invocation;
-    host.entry_is_post_call          = ctx->entry_is_post_call;
-    host.on_lock_cs                  = py_on_lock_cs;
-    host.on_unlock_cs                = py_on_unlock_cs;
-    host.on_release_span             = py_on_release_span;
-    host.on_host_prim                = py_on_host_prim;
-    host.on_return                   = py_on_return;
-    const prim::resume_result result = prim::resume_boxed(
-        *ctx->frozen_resume_g, cursor, ctx->frozen_resume_g->cutpoints[frame->cutpoint_id], host
+}
+uint64_t py_box_i64(int64_t v) noexcept {
+    if (v >= -5 && v <= 256 && small_ints[0])
+        return reinterpret_cast<uint64_t>(Py_NewRef(small_ints[v + 5]));
+    return reinterpret_cast<uint64_t>(PyLong_FromLongLong(v));
+}
+uint64_t py_box_f64(double v) noexcept { return reinterpret_cast<uint64_t>(PyFloat_FromDouble(v)); }
+int64_t  py_unbox_i64(uint64_t raw, int32_t* error) noexcept {
+    auto* x        = reinterpret_cast<PyObject*>(static_cast<uintptr_t>(raw));
+    int   overflow = 0;
+    if (!x || PyBool_Check(x) || !PyLong_CheckExact(x)) {
+        if (error) *error = 1;
+        return 0;
+    }
+    const auto v = PyLong_AsLongLongAndOverflow(x, &overflow);
+    if (overflow || PyErr_Occurred()) {
+        PyErr_Clear();
+        if (error) *error = 1;
+        return 0;
+    }
+    if (error) *error = 0;
+    return static_cast<int64_t>(v);
+}
+double py_unbox_f64(uint64_t raw, int32_t* error) noexcept {
+    auto* x = reinterpret_cast<PyObject*>(static_cast<uintptr_t>(raw));
+    if (!x || !PyFloat_CheckExact(x)) {
+        if (error) *error = 1;
+        return 0.0;
+    }
+    if (error) *error = 0;
+    return PyFloat_AS_DOUBLE(x);
+}
+#ifdef Py_GIL_DISABLED
+void cs_begin(FrameCsSlot* s, uint64_t a, uint64_t b) noexcept {
+    s->active = 0;
+    s->kind   = 0;
+    if (!b) {
+        auto* cs = new (s->cs_buf) PyCriticalSection{};
+        s->kind  = 1;
+        PyCriticalSection_Begin(cs, reinterpret_cast<PyObject*>(static_cast<uintptr_t>(a)));
+    } else {
+        auto* cs = new (s->cs_buf) PyCriticalSection2{};
+        s->kind  = 2;
+        PyCriticalSection2_Begin(
+            cs,
+            reinterpret_cast<PyObject*>(static_cast<uintptr_t>(a)),
+            reinterpret_cast<PyObject*>(static_cast<uintptr_t>(b))
+        );
+    }
+    s->active = 1;
+}
+void cs_end(FrameCsSlot* s) noexcept {
+    if (!s->active) return;
+    if (s->kind == 1)
+        PyCriticalSection_End(reinterpret_cast<PyCriticalSection*>(s->cs_buf));
+    else if (s->kind == 2)
+        PyCriticalSection2_End(reinterpret_cast<PyCriticalSection2*>(s->cs_buf));
+    s->active = 0;
+    s->kind   = 0;
+}
+#endif
+void py_cs_enter_slot(void* mem, uint64_t a, uint64_t b, uint32_t) noexcept {
+#ifdef Py_GIL_DISABLED
+    if (mem) cs_begin(static_cast<FrameCsSlot*>(mem), a, b);
+#else
+    (void)mem;
+    (void)a;
+    (void)b;
+#endif
+}
+void py_cs_exit_slot(void* mem) noexcept {
+#ifdef Py_GIL_DISABLED
+    if (mem) cs_end(static_cast<FrameCsSlot*>(mem));
+#else
+    (void)mem;
+#endif
+}
+int32_t py_span_acquire_slot(void* mem, uint64_t owner, uint32_t, uint32_t req, void*) noexcept {
+    if (!mem) return -1;
+    auto* s   = static_cast<FrameSpanSlot*>(mem);
+    s->active = 0;
+    const int flags
+        = PyBUF_STRIDES | PyBUF_FORMAT | ((req & V16_STREAM_READONLY) ? 0 : PyBUF_WRITABLE);
+    if (PyObject_GetBuffer(
+            reinterpret_cast<PyObject*>(static_cast<uintptr_t>(owner)), &s->pybuf, flags
+        )
+        < 0) {
+        PyErr_Clear();
+        return -1;
+    }
+    const char*  f = s->pybuf.format;
+    const size_t size
+        = f && f[1] == '\0' && (f[0] == 'd' || f[0] == 'f' || f[0] == 'q' || f[0] == 'l') ?
+              (f[0] == 'd' || f[0] == 'q' ? 8u :
+               f[0] == 'f'                ? 4u :
+                                            sizeof(long)) :
+              0;
+    if (s->pybuf.ndim != 1 || !size || s->pybuf.itemsize != static_cast<Py_ssize_t>(size)
+        || s->pybuf.len < 0 || !s->pybuf.strides) {
+        PyBuffer_Release(&s->pybuf);
+        PyErr_Clear();
+        return -1;
+    }
+    const auto* base  = static_cast<const uint8_t*>(s->pybuf.buf);
+    const auto  count = s->pybuf.shape ? s->pybuf.shape[0] : s->pybuf.len / s->pybuf.itemsize;
+    s->view
+        = {base,
+           req & V16_STREAM_READONLY ? nullptr : const_cast<uint8_t*>(base),
+           s->pybuf.strides[0],
+           static_cast<size_t>(count),
+           0,
+           static_cast<uint8_t>(size),
+           static_cast<uint8_t>(req),
+           0,
+           0};
+    s->active = 1;
+    return 0;
+}
+void py_span_release_slot(void* mem, void*) noexcept {
+    if (!mem) return;
+    auto* s = static_cast<FrameSpanSlot*>(mem);
+    if (s->active) {
+        PyBuffer_Release(&s->pybuf);
+        s->active = 0;
+    }
+}
+double stream_load(const v16_stream_view& v, size_t i) noexcept {
+    double x;
+    std::memcpy(&x, v.ro_base + i * v.stride, 8);
+    return x;
+}
+void stream_store(v16_stream_view& v, size_t i, double x) noexcept {
+    std::memcpy(v.rw_base + i * v.stride, &x, 8);
+}
+double stream_muladd(double a, double b, double c) noexcept {
+    volatile double product = a * b;
+    volatile double result  = product + c;
+    return result;
+}
+int64_t stream_kernel(
+    PyStreamOp op, FrameSpanSlot* a, FrameSpanSlot* b, FrameSpanSlot* out, double x, double y
+) noexcept {
+    const bool scale = op == PyStreamOp::ScaleBiasF64;
+    if (!a || !a->active || (scale ? !out || !out->active || !out->view.rw_base : b && !b->active))
+        return 0;
+    auto& av = a->view;
+    auto& bv = b ? b->view : a->view;
+    if (av.elem_size != 8 || (!scale && b && (bv.elem_size != 8 || bv.elem_count != av.elem_count)))
+        return 0;
+    if (scale && (out->view.elem_size != 8 || out->view.elem_count != av.elem_count)) return 0;
+    const size_t n = static_cast<size_t>(av.elem_count);
+    if (scale) {
+        if (av.stride == 8 && out->view.stride == 8)
+            substrate::tile_kernels().scale_bias_f64(
+                reinterpret_cast<double*>(out->view.rw_base),
+                reinterpret_cast<const double*>(av.ro_base),
+                x,
+                y,
+                n
+            );
+        else
+            for (size_t i = 0; i < n; ++i)
+                stream_store(out->view, i, stream_muladd(stream_load(av, i), x, y));
+        return static_cast<int64_t>(n);
+    }
+    double result = 0.0;
+    if (av.stride == 8 && (!b || bv.stride == 8)) {
+        const auto* ap = reinterpret_cast<const double*>(av.ro_base);
+        result = op == PyStreamOp::SumF64 ? substrate::tile_kernels().sum_f64(ap, n) :
+                                            substrate::tile_kernels().dot_f64(
+                                                ap, reinterpret_cast<const double*>(bv.ro_base), n
+                                            );
+    } else
+        for (size_t i = 0; i < n; ++i)
+            result += b ? stream_muladd(stream_load(av, i), stream_load(bv, i), 0.0) :
+                          stream_load(av, i);
+    return std::bit_cast<int64_t>(result);
+}
+int64_t py_stream_exec(
+    uint32_t id, const uint64_t* args, uint32_t argc, uint64_t out_raw
+) noexcept {
+    if (!args) return 0;
+    const auto op = static_cast<PyStreamOp>(id);
+    if (op == PyStreamOp::ScaleBiasF64) {
+        if (argc != 3) return 0;
+        return stream_kernel(
+            op,
+            span_slot(args[0]),
+            nullptr,
+            span_slot(out_raw),
+            std::bit_cast<double>(args[1]),
+            std::bit_cast<double>(args[2])
+        );
+    }
+    if ((op != PyStreamOp::SumF64 && op != PyStreamOp::DotF64)
+        || argc != (op == PyStreamOp::SumF64 ? 1u : 2u))
+        return 0;
+    return stream_kernel(
+        op,
+        span_slot(args[0]),
+        op == PyStreamOp::DotF64 ? span_slot(args[1]) : nullptr,
+        nullptr,
+        0.0,
+        0.0
     );
-    invocation.state.release();
+}
+uint32_t py_on_deopt_spill_frame(const substrate::deopt_spill_frame* frame, void* raw) noexcept {
+    auto* out = frame ? static_cast<prim::prim_call_out*>(frame->call_out) : nullptr;
+    auto* ctx = static_cast<PyDeoptContext*>(raw);
+    if (!frame || !out || !ctx || !ctx->frozen_resume_g
+        || frame->cutpoint_id >= ctx->frozen_resume_g->cutpoints.size()
+        || (frame->slot_count && !frame->live_slots)) {
+        set_deopt_error("invalid live-frame deoptimization metadata");
+        if (out) out->status = V16_STATUS_EXC;
+        return V16_STATUS_EXC;
+    }
+    prim::step_cursor cur{};
+    cur.fault_kind     = static_cast<uint16_t>(frame->fault_kind);
+    cur.host_res_base  = frame->host_res_base;
+    const uint32_t hot = std::min(frame->slot_count, V16_HOT_SLOTS);
+    for (uint32_t i = 0; i < hot; ++i) {
+        cur.slots[i] = frame->live_slots[i];
+        cur.assigned_mask_lo |= 1u << i;
+    }
+    std::array<prim::val_slot, V16_MAX_LOCALS - V16_HOT_SLOTS> ext{};
+    std::array<uint8_t, V16_MAX_LOCALS - V16_HOT_SLOTS>        assigned{};
+    if (frame->slot_count > V16_HOT_SLOTS) {
+        const uint32_t n     = std::min(frame->slot_count, V16_MAX_LOCALS) - V16_HOT_SLOTS;
+        cur.ext_locals       = ext.data();
+        cur.ext_assigned     = assigned.data();
+        cur.ext_locals_count = n;
+        for (uint32_t i = 0; i < n; ++i) {
+            cur.ext_locals[i]   = frame->live_slots[V16_HOT_SLOTS + i];
+            cur.ext_assigned[i] = 1;
+        }
+    }
+    DeoptInvocation   inv{ctx, {}};
+    prim::resume_host host{};
+    host.ctx                = &inv;
+    host.entry_is_post_call = ctx->entry_is_post_call;
+    host.on_lock_cs         = py_on_lock_cs;
+    host.on_unlock_cs       = py_on_unlock_cs;
+    host.on_release_span    = py_on_release_span;
+    host.on_host_prim       = py_on_host_prim;
+    host.on_return          = py_on_return;
+    const auto result       = prim::resume_boxed(
+        *ctx->frozen_resume_g, cur, ctx->frozen_resume_g->cutpoints[frame->cutpoint_id], host
+    );
+    inv.state.release();
     if (result.status == prim::resume_status::returned) {
-        call_out->status          = V16_STATUS_BOXED;
-        call_out->rets[0].obj_ref = result.obj_ref;
+        out->status          = V16_STATUS_BOXED;
+        out->rets[0].obj_ref = result.obj_ref;
         return V16_STATUS_BOXED;
     }
     set_deopt_error("boxed continuation failed");
-    call_out->status = V16_STATUS_EXC;
+    out->status = V16_STATUS_EXC;
     return V16_STATUS_EXC;
 }
-
 }   // namespace v16::py
