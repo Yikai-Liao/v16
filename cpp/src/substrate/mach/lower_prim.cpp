@@ -1030,27 +1030,94 @@ struct lower_ctx {
 
             case prim_op::call_direct: {
                 const auto args = g.extra_args_of(n);
-                const bool has_direct = n.lhs < env.direct_callees.size() &&
-                                        env.direct_callees[n.lhs].entry_pc != 0ULL;
+                const bool has_direct
+                    = n.lhs < env.direct_callees.size()
+                      && (env.direct_callees[n.lhs].kind == direct_callee_kind::self_recurse
+                          || env.direct_callees[n.lhs].entry_pc != 0ULL);
                 if (has_direct || env.direct_call_fn != nullptr) {
-                    const uint16_t out_ptr = p.slot_addr(ensure_call_out_slot(), 0u, ln, sid);
+                    const uint16_t out_ptr   = p.slot_addr(ensure_call_out_slot(), 0u, ln, sid);
                     const uint16_t boxed_lbl = request_deopt(bb_id, n.aux_id, V16_FAULT_NONE);
                     const uint16_t exc_lbl   = request_deopt(bb_id, n.aux_id, V16_FAULT_CALLEE_EXC);
                     const uint16_t cold_lbl  = p.new_label();
                     const uint16_t ok_lbl    = p.new_label();
                     uint16_t st_vr  = kInvalidVReg;
                     uint8_t  ret_n  = 1u;
-                    bool     relay  = false;
+                    bool           relay     = false;
                     if (has_direct) {
                         const auto& dc = env.direct_callees[n.lhs];
+                        if (dc.check_sig) {
+                            bool mismatch = dc.arity > K_MAX_DIRECT_ARITY
+                                            || dc.ret_count > K_MAX_DIRECT_RETS
+                                            || args.size() != dc.arity;
+                            if (!mismatch) {
+                                for (size_t i = 0; i < args.size(); ++i) {
+                                    const val_rep rep = g.nodes[args[i]].rep;
+                                    mismatch |= rep != dc.param_reps[i] || rep == val_rep::void_
+                                                || rep == val_rep::exact_acc;
+                                }
+                                const auto sig
+                                    = compute_sig_key({dc.param_reps, dc.arity}, dc.call_flags);
+                                mismatch |= sig.arity != dc.expected_sig.arity
+                                            || sig.call_flags != dc.expected_sig.call_flags
+                                            || sig.overflow_hash != dc.expected_sig.overflow_hash
+                                            || sig.first8_reps != dc.expected_sig.first8_reps;
+                                const val_rep result_rep = dc.ret_count > 1u || dc.ret_count == 0u ?
+                                                               val_rep::obj_ref :
+                                                               dc.ret_reps[0];
+                                mismatch |= n.rep != result_rep;
+                            }
+                            if (mismatch) return fail("DIRECT_CALLEE_SIG_MISMATCH");
+                        }
                         if (args.size() != dc.arity || args.size() + 1u > kMaxCallArgs)
                             return fail("DIRECT_CALLEE_ARITY_MISMATCH");
                         uint16_t cargs[kMaxCallArgs]{};
                         for (size_t i = 0; i < args.size(); ++i) cargs[i] = vregs[args[i]];
                         cargs[args.size()] = out_ptr;
-                        st_vr = emit_const_call(
-                            MachOp::CallConstPtrI64, dc.entry_pc, "direct_callee",
-                            {cargs, args.size() + 1u}, true, false, false, ln, sid);
+                        if (dc.kind == direct_callee_kind::direct_entry) {
+                            st_vr = emit_const_call(
+                                MachOp::CallConstPtrI64,
+                                dc.entry_pc,
+                                "direct_callee",
+                                {cargs, args.size() + 1u},
+                                true,
+                                false,
+                                false,
+                                ln,
+                                sid
+                            );
+                        } else if (dc.kind == direct_callee_kind::self_recurse) {
+                            st_vr = p.new_vreg(false);
+                            p.emit(MachInst{
+                                .op            = MachOp::CallSelfI64,
+                                .num_call_args = static_cast<uint8_t>(args.size() + 1u),
+                                .dst           = st_vr,
+                                .call_arg_off  = p.push_call_args({cargs, args.size() + 1u}),
+                                .ssa_id        = sid,
+                                .py_line       = ln
+                            });
+                        } else {
+                            const uint16_t slot_addr
+                                = p.ld_cp(p.add_const_u64(dc.entry_pc, "direct_sig_slot"), ln, sid);
+                            const uint16_t fn_pc = p.ld_i64(slot_addr, 0, ln, sid);
+                            p.emit(MachInst{
+                                .op = MachOp::MemBarrier, .aux = 1u, .ssa_id = sid, .py_line = ln
+                            });
+                            st_vr = p.new_vreg(false);
+                            mov_v(false, st_vr, p.imm_i64(V16_STATUS_DETACHED, ln, sid), ln, sid);
+                            br_z(fn_pc, cold_lbl, ln, sid);
+                            const uint16_t call_st = p.new_vreg(false);
+                            p.emit(MachInst{
+                                .op            = MachOp::CallIndirectI64,
+                                .num_call_args = static_cast<uint8_t>(args.size() + 1u),
+                                .dst           = call_st,
+                                .lhs           = fn_pc,
+                                .call_arg_off  = p.push_call_args({cargs, args.size() + 1u}),
+                                .ssa_id        = sid,
+                                .py_line       = ln
+                            });
+                            mov_v(false, st_vr, call_st, ln, sid);
+                            br_nz(st_vr, cold_lbl, ln, sid);
+                        }
                         ret_n = dc.ret_count;
                         relay = (env.direct_call_fn != nullptr);
                     } else {
