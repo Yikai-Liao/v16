@@ -4341,6 +4341,91 @@ void test_frame_owned_host_resource_slots() {
     active_frame_slot_test = nullptr;
 }
 
+struct live_deopt_test_ctx {
+    void*    slot  = nullptr;
+    uint32_t exits = 0;
+};
+
+live_deopt_test_ctx* active_live_deopt_test = nullptr;
+
+void live_deopt_cs_enter(void* slot, uint64_t, uint64_t, uint32_t) {
+    active_live_deopt_test->slot = slot;
+    constexpr uint64_t magic     = 0xD30F7A6E5A11ULL;
+    std::memcpy(slot, &magic, sizeof(magic));
+}
+
+void live_deopt_cs_exit(void* slot) {
+    uint64_t value = 1;
+    std::memcpy(&value, slot, sizeof(value));
+    assert(value == 0 || value == 0xD30F7A6E5A11ULL);
+    ++active_live_deopt_test->exits;
+}
+
+uint32_t live_deopt_spill(const v16::substrate::deopt_spill_frame* frame, void*) {
+    assert(frame != nullptr && frame->host_res_base != nullptr);
+    assert(frame->call_out != nullptr);
+    uint64_t magic = 0;
+    std::memcpy(&magic, frame->host_res_base, sizeof(magic));
+    assert(magic == 0xD30F7A6E5A11ULL);
+    std::memset(frame->host_res_base, 0, 32);
+    live_deopt_cs_exit(frame->host_res_base);
+    auto* out        = static_cast<prim_call_out*>(frame->call_out);
+    out->status      = V16_STATUS_BOXED;
+    out->rets[0].i64 = 919;
+    return V16_STATUS_BOXED;
+}
+
+void test_lower_live_frame_deopt_spill_cb() {
+    dct8::lexical_scope scope;
+    compile_arena       arena(scope);
+    prim_graph          graph(arena, 1u);
+    slot_ssa_builder    ssa(graph, 1u);
+    graph_builder&      b = ssa.emit();
+    b.set_block(0u);
+    const val<int64_t> flag{ssa.bind_entry_param(0u, val_rep::i64).id};
+    const auto         owner = b.constant<obj_ref>(obj_ref{reinterpret_cast<uintptr_t>(&graph)});
+    const auto         token = b.critical_enter(owner, {}, 0u);
+    const auto    ok_cond    = b.compare(cmp_pred::ne, val<int64_t>{flag}, b.constant<int64_t>(0));
+    cutpoint_desc cp0{};
+    cp0.cutpoint_id    = 0u;
+    cp0.active_cs_mask = 1u;
+    assert(graph.cutpoints.push_back(cp0));
+    b.guard_pred(ok_cond, 0u);
+    b.critical_exit(token);
+    const val<any_rep> ret[1] = {val<any_rep>{b.constant<int64_t>(0).id}};
+    b.emit_return(ret);
+    assert(ssa.finalize());
+    assert(verify_graph(graph).ok());
+
+    live_deopt_test_ctx ctx{};
+    active_live_deopt_test = &ctx;
+    lower_env env{};
+    env.cs_slot_bytes        = 32u;
+    env.cs_enter_slot_fn     = live_deopt_cs_enter;
+    env.cs_exit_slot_fn      = live_deopt_cs_exit;
+    env.on_deopt_spill_frame = live_deopt_spill;
+    lower_config cfg{};
+    cfg.abi      = entry_abi::prim_status_out;
+    cfg.qualname = "lower_live_frame_deopt_spill_cb";
+    lower_result lres{};
+    auto*        unit = compile_prim_unit(graph, env, cfg, v16::substrate::host_arch(), &lres);
+    assert(lres.ok() && unit != nullptr);
+    using fn_t = uint32_t (*)(uint64_t, prim_call_out*);
+    prim_call_out out{};
+    auto          status = reinterpret_cast<fn_t>(unit->entry_ptrs[0])(0u, &out);
+    assert(status == V16_STATUS_BOXED);
+    assert(out.status == V16_STATUS_BOXED);
+    assert(out.rets[0].i64 == 919);
+    assert(ctx.exits == 1u);
+    out    = {};
+    status = reinterpret_cast<fn_t>(unit->entry_ptrs[0])(1u, &out);
+    assert(status == V16_STATUS_OK);
+    assert(out.status == V16_STATUS_OK);
+    assert(ctx.exits == 2u);
+    v16::substrate::release_unit_pin(unit);
+    active_live_deopt_test = nullptr;
+}
+
 } // namespace
 
 int main() {
@@ -4370,6 +4455,7 @@ int main() {
     test_pr90_4status_direct_calls_spans_and_mem_barriers();
     test_direct_call_three_modes_and_sig_check();
     test_frame_owned_host_resource_slots();
+    test_lower_live_frame_deopt_spill_cb();
     std::puts("prim_ir_unit_tests: ALL PASSED");
     return 0;
 }

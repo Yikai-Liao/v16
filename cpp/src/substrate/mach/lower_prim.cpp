@@ -111,6 +111,7 @@ struct lower_ctx {
     uint16_t  out_ptr_vreg = kInvalidVReg, detached_lbl = 0xFFFFu, oom_abort_lbl = 0xFFFFu;
     uint32_t  cur_step = 0, max_helper_args = 0;
     FrameSlot scratch_8b{}, err_i32_slot{}, helper_args_slot{}, call_out_slot{}, host_res_slot{};
+    FrameSlot       out_ptr_home_slot{};
     host_res_layout res_layout{};
     bool      use_pmost = false;
     const char* err = nullptr;
@@ -1325,7 +1326,12 @@ struct lower_ctx {
     }
 
     void emit_deopt_return_tail(uint16_t cp_id, uint16_t fault_kind) noexcept {
-        if (cfg.abi == entry_abi::prim_status_out) {
+        if (cfg.abi == entry_abi::prim_status_out && env.on_deopt_spill_frame != nullptr
+            && cp_id != 0xFFFFu) {
+            const uint16_t st
+                = p.bin_i64(MachOp::AndI64, p.ld_i64(out_ptr_vreg, 0), p.imm_i64(0xFFFFFFFFLL));
+            p.emit({.op = MachOp::RetI64, .lhs = st});
+        } else if (cfg.abi == entry_abi::prim_status_out) {
             const uint64_t packed = uint64_t{V16_STATUS_EXC} |
                 (uint64_t{cp_id} << 32u) | (uint64_t{fault_kind} << 48u);
             p.st_i64(out_ptr_vreg, 0, p.imm_i64(static_cast<int64_t>(packed)));
@@ -1421,9 +1427,13 @@ struct lower_ctx {
             p.br_cmp_imm(CondCode::Eq, st_check, V16_STATUS_EXC, cs.exc_lbl);
             p.jmp(cs.boxed_lbl);
         }
-        if (env.on_deopt_spill != nullptr && !deopt_sites.empty()) {
-            p.deopt_spill_fn_addr =
-                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(env.on_deopt_spill));
+        if ((env.on_deopt_spill_frame != nullptr || env.on_deopt_spill != nullptr)
+            && !deopt_sites.empty()) {
+            p.deopt_spill_fn_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+                env.on_deopt_spill_frame != nullptr ?
+                    reinterpret_cast<void*>(env.on_deopt_spill_frame) :
+                    reinterpret_cast<void*>(env.on_deopt_spill)
+            ));
             p.deopt_spill_ctx_addr =
                 static_cast<uint64_t>(reinterpret_cast<uintptr_t>(env.deopt_ctx));
         }
@@ -1447,7 +1457,7 @@ struct lower_ctx {
                 }
             }
             p.mark_cold(site.lbl);
-            if (env.on_deopt_spill != nullptr) {
+            if (env.on_deopt_spill_frame != nullptr || env.on_deopt_spill != nullptr) {
                 const uint32_t pidx =
                     p.add_deopt_plan(site.cp_id, site.fault_kind, spill_len, specs.span());
                 if (pidx == UINT32_MAX) return fail("COMPILE_ARENA_OOM");
@@ -1526,6 +1536,14 @@ lower_result lower_prim_to_mach(const prim_graph& opt_g, const lower_env& env,
         ctx.record_def(pid, 0u, out_prog.new_vreg(is_fp_rep(opt_g.nodes[pid].rep)));
     }
     if (cfg.abi == entry_abi::prim_status_out) ctx.out_ptr_vreg = out_prog.new_vreg(false);
+    if (env.on_deopt_spill_frame != nullptr) {
+        out_prog.deopt_frame_flags |= substrate::DEOPT_FRAME_SPILL_V2;
+        if (cfg.abi == entry_abi::prim_status_out) {
+            ctx.out_ptr_home_slot           = out_prog.alloc_slot(8u, 8u);
+            out_prog.deopt_out_ptr_slot_off = ctx.out_ptr_home_slot.offset;
+            out_prog.deopt_frame_flags |= substrate::DEOPT_FRAME_HAS_OUT_PTR;
+        }
+    }
 
     out_prog.ret_kind = RetKind::I64;
     for (uint32_t b : ctx.dom.rpo) {
@@ -1556,6 +1574,11 @@ lower_result lower_prim_to_mach(const prim_graph& opt_g, const lower_env& env,
 
     for (uint32_t b : ctx.dom.rpo) {
         out_prog.mark(ctx.bb_lbls[b]);
+        if (b == 0u && cfg.abi == entry_abi::prim_status_out
+            && env.on_deopt_spill_frame != nullptr) {
+            const uint16_t home_addr = out_prog.slot_addr(ctx.out_ptr_home_slot, 0u);
+            out_prog.st_i64(home_addr, 0, ctx.out_ptr_vreg);
+        }
         if (b == 0u && env.detached_flag_addr != nullptr) {
             ctx.detached_lbl = out_prog.new_label();
             const uint16_t ci = out_prog.add_const_u64(
