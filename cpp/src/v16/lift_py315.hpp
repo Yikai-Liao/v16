@@ -38,12 +38,11 @@ struct LiftOutput {
     prim::compile_metrics   metrics{};
 };
 
-/// Lift CPython 3.15 2-byte wordcode directly into slot_ssa_builder, optimize, verify, and freeze.
+using RepSpan = std::span<const prim::val_rep>;
+
+/// Lift CPython 3.15 wordcode into slot_ssa_builder, optimize, verify, and freeze resume_g.
 [[nodiscard]] LiftOutput lift_py315_to_prim(
-    PyFunctionObject*              fn,
-    std::span<const prim::val_rep> param_reps,
-    bool                           is_free_threaded,
-    substrate::compile_arena&      arena
+    PyFunctionObject* fn, RepSpan param_reps, bool is_free_threaded, substrate::compile_arena& arena
 ) noexcept;
 
 }   // namespace v16::py

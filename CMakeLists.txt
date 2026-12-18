@@ -350,7 +350,6 @@ if(V16_BUILD_PYEXT)
         cpp/src/v16/registry.cpp
         cpp/src/v16/vectorcall_dispatch.cpp
         cpp/src/v16/lift_py315.cpp
-        cpp/src/v16/compile_unit.cpp
     )
     Python_add_library(_v16 MODULE WITH_SOABI ${_V16_SOURCES})
     v16_apply_warnings(_v16)

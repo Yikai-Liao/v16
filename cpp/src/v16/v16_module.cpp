@@ -7,14 +7,13 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
-#include <span>
 #include <string_view>
 
 #include <dct8/lexical_arena.hpp>
 
-#include "compile_unit.hpp"
 #include "lift_py315.hpp"
 #include "registry.hpp"
+#include "runtime_bridge.hpp"
 #include "substrate/runtime/arena.hpp"
 #include "vectorcall_dispatch.hpp"
 
@@ -23,30 +22,26 @@ namespace {
 
 std::atomic<bool>     enabled{false};
 std::atomic<uint32_t> disabled_depth{0};
-std::atomic<int64_t>  compile_fuel{-1};
-std::atomic<int64_t>  max_code_bytes{-1};
-std::atomic<int>      allocator_mode{0};
 
-void sync_process_state() noexcept {
+void sync_state() noexcept {
     const bool ok = disabled_depth.load() == 0;
     set_process_jit_enabled(enabled.load() && ok, -1, ok);
 }
 
-bool dict_put(PyObject* d, const char* k, PyObject* own) noexcept {
+bool dput(PyObject* d, const char* k, PyObject* own) noexcept {
     if (!own) return false;
     const int rc = PyDict_SetItemString(d, k, own);
-    Py_DECREF(own);
-    return rc == 0;
+    return Py_DECREF(own), rc == 0;
 }
 
-void register_dict_fns(PyObject* dict, int32_t warmup) noexcept {
+void reg_dict(PyObject* dict, int32_t warmup) noexcept {
     if (!dict || !PyDict_Check(dict)) return;
     PyObject * k, *v;
     Py_ssize_t pos = 0;
     while (PyDict_Next(dict, &pos, &k, &v)) {
         if (!PyFunction_Check(v)) continue;
-        auto* meta = register_process_function(reinterpret_cast<PyFunctionObject*>(v));
-        if (meta && warmup >= 0) meta->warmup_override.store(warmup, std::memory_order_relaxed);
+        auto* m = register_process_function(reinterpret_cast<PyFunctionObject*>(v));
+        if (m && warmup >= 0) m->warmup_override.store(warmup, std::memory_order_relaxed);
     }
 }
 
@@ -59,55 +54,44 @@ PyObject* enable(PyObject*, PyObject* args, PyObject* kwargs) {
         = {"warmup", "type_hints", "parallel_loops", "caller_globals", nullptr};
     unsigned long long warmup = 8;
     int                hints = 1, par = 0;
-    PyObject*          cglob = nullptr;
+    PyObject*          cg = nullptr;
     if (!PyArg_ParseTupleAndKeywords(
-            args, kwargs, "|KppO", const_cast<char**>(keys), &warmup, &hints, &par, &cglob
+            args, kwargs, "|KppO", const_cast<char**>(keys), &warmup, &hints, &par, &cg
         ))
         return nullptr;
     const auto w = int32_t(warmup);
     enabled.store(true);
     set_process_jit_enabled(true, w);
-    sync_process_state();
+    sync_state();
     PyObject * k, *mod;
     Py_ssize_t pos = 0;
     while (PyDict_Next(PyImport_GetModuleDict(), &pos, &k, &mod))
-        if (PyModule_Check(mod)) register_dict_fns(PyModule_GetDict(mod), w);
+        if (PyModule_Check(mod)) reg_dict(PyModule_GetDict(mod), w);
     PyObject* g = PyEval_GetGlobals();
-    register_dict_fns(g, w);
-    if (cglob != g) register_dict_fns(cglob, w);
+    reg_dict(g, w);
+    if (cg != g) reg_dict(cg, w);
     Py_RETURN_NONE;
 }
 
 PyObject* disable(PyObject*, PyObject*) {
-    enabled.store(false);
-    sync_process_state();
-    Py_RETURN_NONE;
+    return enabled.store(false), sync_state(), Py_NewRef(Py_None);
 }
-
 PyObject* enter_disabled(PyObject*, PyObject*) {
-    disabled_depth.fetch_add(1);
-    sync_process_state();
-    Py_RETURN_NONE;
+    return disabled_depth.fetch_add(1), sync_state(), Py_NewRef(Py_None);
 }
 
 PyObject* exit_disabled(PyObject*, PyObject*) {
-    if (disabled_depth.load() == 0) {
-        PyErr_SetString(PyExc_RuntimeError, "unbalanced disabled context");
-        return nullptr;
-    }
-    disabled_depth.fetch_sub(1);
-    sync_process_state();
-    Py_RETURN_NONE;
+    if (!disabled_depth.load())
+        return PyErr_SetString(PyExc_RuntimeError, "unbalanced disabled context"), nullptr;
+    return disabled_depth.fetch_sub(1), sync_state(), Py_NewRef(Py_None);
 }
 
 PyObject* begin_verify(PyObject*, PyObject* fn) {
-    if (!PyFunction_Check(fn)) {
-        PyErr_SetString(PyExc_TypeError, "expected a Python function");
-        return nullptr;
-    }
-    auto* meta = register_process_function(reinterpret_cast<PyFunctionObject*>(fn));
-    if (!meta) return PyErr_NoMemory();
-    meta->verifying.store(true, std::memory_order_release);
+    if (!PyFunction_Check(fn))
+        return PyErr_SetString(PyExc_TypeError, "expected a Python function"), nullptr;
+    auto* m = register_process_function(reinterpret_cast<PyFunctionObject*>(fn));
+    if (!m) return PyErr_NoMemory();
+    m->verifying.store(true, std::memory_order_release);
     return Py_BuildValue("(iiiiL)", 0, 0, -1, -1, 0LL);
 }
 
@@ -121,30 +105,32 @@ PyObject* end_verify(PyObject*, PyObject* args) {
 }
 
 PyObject* inspect(PyObject*, PyObject* fn) {
-    if (!PyFunction_Check(fn)) {
-        PyErr_SetString(PyExc_TypeError, "inspect expects a Python function");
-        return nullptr;
-    }
+    if (!PyFunction_Check(fn))
+        return PyErr_SetString(PyExc_TypeError, "inspect expects a Python function"), nullptr;
     auto*      m = lookup_fn_meta(reinterpret_cast<PyFunctionObject*>(fn));
     const bool cmp
         = m && std::any_of(std::begin(m->sig_table), std::end(m->sig_table), [](const auto& s) {
               return s.unit.load(std::memory_order_acquire) != nullptr;
           });
-    PyObject* out = PyDict_New();
-    if (!out) return nullptr;
-    (void)dict_put(out, "schema", PyUnicode_FromString("v16.inspect.v2"));
-    (void)dict_put(out, "compiled", PyBool_FromLong(cmp));
-    (void)dict_put(out, "active", PyBool_FromLong(m != nullptr && process_jit_enabled()));
-    (void)dict_put(out, "explicit_jit", PyBool_FromLong(m != nullptr));
-    (void)dict_put(out, "vectorcall_bound", PyBool_FromLong(m != nullptr));
-    (void)dict_put(
-        out, "native_calls", PyLong_FromUnsignedLongLong(m ? m->total_native_calls() : 0)
+    return Py_BuildValue(
+        "{s:s,s:O,s:O,s:O,s:O,s:K,s:K,s:N}",
+        "schema",
+        "v16.inspect.v2",
+        "compiled",
+        cmp ? Py_True : Py_False,
+        "active",
+        (m && process_jit_enabled()) ? Py_True : Py_False,
+        "explicit_jit",
+        m ? Py_True : Py_False,
+        "vectorcall_bound",
+        m ? Py_True : Py_False,
+        "native_calls",
+        static_cast<unsigned long long>(m ? m->total_native_calls() : 0),
+        "bailout_calls",
+        static_cast<unsigned long long>(m ? m->bailout_calls.load() : 0),
+        "prim_ir",
+        PyList_New(0)
     );
-    (void)dict_put(
-        out, "bailout_calls", PyLong_FromUnsignedLongLong(m ? m->bailout_calls.load() : 0)
-    );
-    (void)dict_put(out, "prim_ir", PyList_New(0));
-    return out;
 }
 
 PyObject* dry_run(PyObject*, PyObject* args, PyObject* kwargs) {
@@ -157,24 +143,19 @@ PyObject* dry_run(PyObject*, PyObject* args, PyObject* kwargs) {
         ))
         return nullptr;
     if (!PyFunction_Check(fn)
-        || (std::string_view(arch) != "arm64" && std::string_view(arch) != "x86_64")) {
-        PyErr_SetString(PyExc_ValueError, "invalid function or target");
-        return nullptr;
-    }
+        || (std::string_view(arch) != "arm64" && std::string_view(arch) != "x86_64"))
+        return PyErr_SetString(PyExc_ValueError, "invalid function or target"), nullptr;
     const Py_ssize_t n = vals && PyTuple_Check(vals) ? PyTuple_GET_SIZE(vals) : 0;
-    if (n > 8) {
-        PyErr_SetString(PyExc_TypeError, "at most eight scalar arguments are supported");
-        return nullptr;
-    }
+    if (n > 8)
+        return PyErr_SetString(PyExc_TypeError, "at most eight scalar arguments are supported"),
+               nullptr;
     std::array<PyObject*, 8>     items{};
     std::array<prim::val_rep, 8> reps{};
     std::array<int64_t, 8>       ints{};
     std::array<double, 8>        fps{};
     for (Py_ssize_t i = 0; i < n; ++i) items[size_t(i)] = PyTuple_GET_ITEM(vals, i);
-    if (!classify_and_unbox_args(items.data(), size_t(n), reps, ints, fps)) {
-        PyErr_SetString(PyExc_TypeError, "dry-run arguments must be scalar integers or floats");
-        return nullptr;
-    }
+    if (!classify_and_unbox_args(items.data(), size_t(n), reps, ints, fps))
+        return PyErr_SetString(PyExc_TypeError, "dry-run arguments must be scalar"), nullptr;
     dct8::lexical_scope      scope;
     substrate::compile_arena arena(scope);
 #ifdef Py_GIL_DISABLED
@@ -205,76 +186,61 @@ PyObject* stats(PyObject*, PyObject* args, PyObject* kwargs) {
     int                reset  = 0;
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|p", const_cast<char**>(keys), &reset))
         return nullptr;
-    PyObject* out = PyDict_New();
-    if (!out) return nullptr;
-    (void)dict_put(out, "enabled", is_enabled(nullptr, nullptr));
-    (void)dict_put(out, "gil_enabled", Py_NewRef(Py_True));
-    (void)dict_put(out, "compiled_functions", PyLong_FromSize_t(registry_compiled_fn_count()));
-    (void)dict_put(out, "native_calls", PyLong_FromLong(0));
-    (void)dict_put(out, "bailout_calls", PyLong_FromLong(0));
-    return out;
+    return Py_BuildValue(
+        "{s:N,s:O,s:n,s:i,s:i}",
+        "enabled",
+        is_enabled(nullptr, nullptr),
+        "gil_enabled",
+        Py_True,
+        "compiled_functions",
+        Py_ssize_t(registry_compiled_fn_count()),
+        "native_calls",
+        0,
+        "bailout_calls",
+        0
+    );
 }
 
 PyObject* empty_list(PyObject*, PyObject*) { return PyList_New(0); }
-
+PyObject* noop_none(PyObject*, PyObject*) { Py_RETURN_NONE; }
 PyObject* memory_report(PyObject*, PyObject*) {
-    PyObject* out = PyDict_New();
-    if (out)
-        (void)dict_put(out, "compiled_functions", PyLong_FromSize_t(registry_compiled_fn_count()));
-    return out;
+    return Py_BuildValue("{s:n}", "compiled_functions", Py_ssize_t(registry_compiled_fn_count()));
 }
 
-PyObject* store_budget(std::atomic<int64_t>& dst, PyObject* val) {
-    if (val == Py_None) {
-        dst.store(-1);
-        Py_RETURN_NONE;
-    }
-    const long long n = PyLong_AsLongLong(val);
-    if (n == -1 && PyErr_Occurred()) return nullptr;
-    dst.store(n);
+PyObject* set_budget(PyObject*, PyObject* val) {
+    if (val != Py_None && PyLong_AsLongLong(val) == -1 && PyErr_Occurred()) return nullptr;
     Py_RETURN_NONE;
 }
-PyObject* set_compile_fuel(PyObject*, PyObject* v) { return store_budget(compile_fuel, v); }
-PyObject* set_max_code_bytes(PyObject*, PyObject* v) { return store_budget(max_code_bytes, v); }
 
 PyObject* set_allocator_mode(PyObject*, PyObject* val) {
     long mode = -1;
     if (PyUnicode_Check(val)) {
         const char* s = PyUnicode_AsUTF8(val);
         if (!s) return nullptr;
-        mode = std::strcmp(s, "auto") == 0 ?
+        mode = !std::strcmp(s, "auto") ?
                    0 :
-                   (std::strcmp(s, "stock") == 0 ? 1 : (std::strcmp(s, "manual") == 0 ? 2 : -1));
+                   (!std::strcmp(s, "stock") ? 1 : (!std::strcmp(s, "manual") ? 2 : -1));
     } else {
         mode = PyLong_AsLong(val);
         if (mode == -1 && PyErr_Occurred()) return nullptr;
     }
-    if (mode < 0 || mode > 2) {
-        PyErr_SetString(PyExc_ValueError, "allocator mode must be auto, stock, or manual");
-        return nullptr;
-    }
-    allocator_mode.store(int(mode));
+    if (mode < 0 || mode > 2)
+        return PyErr_SetString(PyExc_ValueError, "invalid allocator mode"), nullptr;
     Py_RETURN_NONE;
 }
-
-PyObject* noop_none(PyObject*, PyObject*) { Py_RETURN_NONE; }
 
 PyObject* abi_layout(PyObject*, PyObject*) {
     PyObject* d = PyDict_New();
     if (!d) return nullptr;
-    const bool ok
-        = dict_put(d, "swar_prefix_bytes", PyLong_FromSsize_t(48))
-          && dict_put(d, "preheader_bytes", PyLong_FromSsize_t(48 - Py_ssize_t(sizeof(PyObject))))
-          && dict_put(d, "pyobject_size", PyLong_FromSsize_t(sizeof(PyObject)))
-          && dict_put(d, "pydictv_valid_off", PyLong_FromSsize_t(3))
-          && dict_put(d, "pydictv_values_off", PyLong_FromSsize_t(8))
-          && dict_put(d, "pyfloat_fval_off", PyLong_FromSsize_t(offsetof(PyFloatObject, ob_fval)))
-          && dict_put(d, "pyobject_type_off", PyLong_FromSsize_t(offsetof(PyObject, ob_type)));
-    if (!ok) {
-        Py_DECREF(d);
-        return nullptr;
-    }
-    return d;
+    if (dput(d, "swar_prefix_bytes", PyLong_FromSsize_t(48))
+        && dput(d, "preheader_bytes", PyLong_FromSsize_t(48 - Py_ssize_t(sizeof(PyObject))))
+        && dput(d, "pyobject_size", PyLong_FromSsize_t(sizeof(PyObject)))
+        && dput(d, "pydictv_valid_off", PyLong_FromSsize_t(3))
+        && dput(d, "pydictv_values_off", PyLong_FromSsize_t(8))
+        && dput(d, "pyfloat_fval_off", PyLong_FromSsize_t(offsetof(PyFloatObject, ob_fval)))
+        && dput(d, "pyobject_type_off", PyLong_FromSsize_t(offsetof(PyObject, ob_type))))
+        return d;
+    return Py_DECREF(d), nullptr;
 }
 
 PyMethodDef methods[] = {
@@ -291,8 +257,8 @@ PyMethodDef methods[] = {
     {"top_bailouts", empty_list, METH_NOARGS, "Return bailouts."},
     {"compiled_units", empty_list, METH_NOARGS, "Return units."},
     {"memory_report", memory_report, METH_NOARGS, "Return memory."},
-    {"set_compile_fuel", set_compile_fuel, METH_O, "Set fuel."},
-    {"set_max_code_bytes", set_max_code_bytes, METH_O, "Set code budget."},
+    {"set_compile_fuel", set_budget, METH_O, "Set fuel."},
+    {"set_max_code_bytes", set_budget, METH_O, "Set code budget."},
     {"set_allocator_mode", set_allocator_mode, METH_O, "Set allocator mode."},
     {"enable_crash_diagnostics", noop_none, METH_NOARGS, "Enable diagnostics."},
     {"_abi_layout", abi_layout, METH_NOARGS, "Return ABI layout."},
@@ -316,10 +282,7 @@ PyModuleDef definition
 PyMODINIT_FUNC PyInit__v16() {
     PyObject* m = PyModule_Create(&v16::py::definition);
 #ifdef Py_GIL_DISABLED
-    if (m && PyUnstable_Module_SetGIL(m, Py_MOD_GIL_NOT_USED) < 0) {
-        Py_DECREF(m);
-        return nullptr;
-    }
+    if (m && PyUnstable_Module_SetGIL(m, Py_MOD_GIL_NOT_USED) < 0) return Py_DECREF(m), nullptr;
 #endif
     if (m) {
         v16::py::init_registry_watchers();
