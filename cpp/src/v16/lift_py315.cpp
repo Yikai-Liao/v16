@@ -6,27 +6,30 @@
 #include <queue>
 #include <vector>
 
-#include <opcode_ids.h>
-
+#include "registry.hpp"
 #include "runtime/island.hpp"
+
+#include <opcode_ids.h>
 
 namespace v16::py {
 namespace {
 
 using AnyVal = prim::val<prim::any_rep>;
+using R      = prim::val_rep;
+using B      = prim::binary_kind;
+using P      = prim::ovf_policy;
 
 struct StackVal {
-    AnyVal        v{};
-    prim::val_rep rep = prim::val_rep::obj_ref;
+    AnyVal v{};
+    R      rep = R::obj_ref;
 };
 struct Decoded {
     uint32_t pc = 0, next = 0, arg = 0;
     uint8_t  op = 0;
 };
 struct BlockState {
-    bool                       reachable = false, seeded = false;
-    std::vector<prim::val_rep> locals, stack;
-    std::vector<uint8_t>       bound;
+    bool           seeded = false;
+    std::vector<R> locals, stack;
 };
 
 constexpr uint8_t OP_RANGE_CALL = 240, OP_RANGE_FOR_ITER = 241;
@@ -36,63 +39,22 @@ bool is_cjump(uint8_t op) noexcept { return op == POP_JUMP_IF_FALSE || op == POP
 bool is_bjump(uint8_t op) noexcept {
     return op == JUMP_BACKWARD || op == JUMP_BACKWARD_NO_INTERRUPT;
 }
-bool is_ret_op(uint8_t op) noexcept {
-#ifdef RETURN_CONST
-    if (op == RETURN_CONST) return true;
-#endif
-    return op == RETURN_VALUE;
-}
+bool is_ret_op(uint8_t op) noexcept { return op == RETURN_VALUE; }
 bool is_ld_fast(uint8_t op) noexcept {
-    return op == LOAD_FAST || op == LOAD_FAST_CHECK
-#ifdef LOAD_FAST_BORROW
-           || op == LOAD_FAST_BORROW
-#endif
-        ;
+    return op == LOAD_FAST || op == LOAD_FAST_CHECK || op == LOAD_FAST_BORROW;
 }
 bool is_ld_fast2(uint8_t op) noexcept {
-    return op == LOAD_FAST_LOAD_FAST
-#ifdef LOAD_FAST_BORROW_LOAD_FAST_BORROW
-           || op == LOAD_FAST_BORROW_LOAD_FAST_BORROW
-#endif
-        ;
+    return op == LOAD_FAST_LOAD_FAST || op == LOAD_FAST_BORROW_LOAD_FAST_BORROW;
 }
 
-bool bin_kind_for(uint32_t arg, prim::binary_kind& k) noexcept {
-    switch (arg) {
-    case 0:
-    case 13: return k = prim::binary_kind::add, true;
-    case 1:
-    case 14: return k = prim::binary_kind::bit_and, true;
-    case 3:
-    case 16: return k = prim::binary_kind::shl, true;
-    case 5:
-    case 18: return k = prim::binary_kind::mul, true;
-    case 7:
-    case 20: return k = prim::binary_kind::bit_or, true;
-    case 9:
-    case 22: return k = prim::binary_kind::shr, true;
-    case 10:
-    case 23: return k = prim::binary_kind::sub, true;
-    case 11:
-    case 24: return k = prim::binary_kind::div_ieee, true;
-    case 12:
-    case 25: return k = prim::binary_kind::bit_xor, true;
-    default: return false;
-    }
-}
-
-bool check_binop(
-    uint32_t a, prim::val_rep lr, prim::val_rep rr, prim::binary_kind& k, bool& dm
-) noexcept {
-    dm = a == 2 || a == 15 || a == 6 || a == 19;
-    if (lr != rr || (lr != prim::val_rep::i64 && lr != prim::val_rep::f64)) return false;
-    if (!dm && !bin_kind_for(a, k)) return false;
-    const bool tdiv = a == 11 || a == 24;
-    const bool bitw = !dm
-                      && (k == prim::binary_kind::bit_and || k == prim::binary_kind::bit_or
-                          || k == prim::binary_kind::bit_xor || k == prim::binary_kind::shl
-                          || k == prim::binary_kind::shr);
-    return !(lr == prim::val_rep::i64 && tdiv) && !(lr == prim::val_rep::f64 && (dm || bitw));
+bool bin_kind_for(uint32_t arg, B& k) noexcept {
+    using enum B;
+    constexpr B kinds[]
+        = {add, bit_and, add, shl, add, mul, add, bit_or, add, shr, sub, div_ieee, bit_xor};
+    const auto op = arg % 13u;
+    if (arg >= 26 || op == 2 || op == 4 || op == 6 || op == 8) return false;
+    k = kinds[op];
+    return true;
 }
 
 bool rewrite_range_loops(
@@ -125,14 +87,22 @@ bool rewrite_range_loops(
         if (!ok || !fn->func_globals || !PyDict_CheckExact(fn->func_globals) || !fn->func_builtins
             || !PyDict_CheckExact(fn->func_builtins))
             continue;
+        // Subscribe before either binding read, including on free-threaded CPython.
+        auto* meta = lookup_fn_meta(fn);
+        if (meta
+            && (!subscribe_dict_watch(fn->func_globals, meta, rname)
+                || !subscribe_dict_watch(fn->func_builtins, meta, rname)))
+            continue;
         PyObject *gv = nullptr, *bv = nullptr;
         if (PyDict_GetItemRef(fn->func_globals, rname, &gv) != 0) {
-            Py_XDECREF(gv), PyErr_Clear();
+            Py_XDECREF(gv);
+            PyErr_Clear();
             continue;
         }
         const int  brc = PyDict_GetItemRef(fn->func_builtins, rname, &bv);
         const bool bok = brc == 1 && bv == reinterpret_cast<PyObject*>(&PyRange_Type);
-        Py_XDECREF(bv), PyErr_Clear();
+        Py_XDECREF(bv);
+        PyErr_Clear();
         if (!bok) continue;
         if (code[i + 1].op != STORE_FAST_LOAD_FAST && code[i + 1].op != STORE_FAST) continue;
         uint32_t back = 0;
@@ -145,7 +115,8 @@ bool rewrite_range_loops(
         if (!back || code[i].next + code[i].arg >= clen) continue;
         backs.push_back(back);
         code[i - pfx].op = code[i - 1].op = NOP;
-        code[i - 2].op = OP_RANGE_CALL, code[i].op = OP_RANGE_FOR_ITER;
+        code[i - 2].op                    = OP_RANGE_CALL;
+        code[i].op                        = OP_RANGE_FOR_ITER;
         code[i + 1].op
             = code[i + 1].op == STORE_FAST_LOAD_FAST ? OP_RANGE_STORE_LOAD : OP_RANGE_STORE;
         watched = true;
@@ -168,9 +139,10 @@ struct Lifter {
 
     prim::graph_builder& gb() noexcept { return ssa.emit(); }
     uint32_t bb_at(uint32_t pc) const noexcept { return uint32_t(dense_bb[size_t(pc_to_bb[pc])]); }
-    void     push(BlockState& st, AnyVal v, prim::val_rep r) {
+    bool     push(BlockState& st, AnyVal v, R r) {
         if (emit) ssa.push_eval(bb32, v);
         st.stack.push_back(r);
+        return true;
     }
     StackVal pop(BlockState& st) {
         const auto r = st.stack.back();
@@ -180,29 +152,34 @@ struct Lifter {
     AnyVal rd_loc(const BlockState& st, uint32_t sl) {
         return emit ? ssa.read_local(bb32, uint16_t(sl), st.locals[sl]) : AnyVal{};
     }
-    void wr_loc(BlockState& st, uint32_t sl, StackVal v) {
-        st.locals[sl] = v.rep, st.bound[sl] = 1;
+    bool wr_loc(BlockState& st, uint32_t sl, StackVal v) {
+        st.locals[sl] = v.rep;
         if (emit) ssa.write_local(bb32, uint16_t(sl), v.v);
+        return true;
     }
     bool push_loc(BlockState& st, uint32_t sl) {
-        return sl < nlocals && st.bound[sl] && (push(st, rd_loc(st, sl), st.locals[sl]), true);
+        return sl < nlocals && st.locals[sl] != R::void_ && push(st, rd_loc(st, sl), st.locals[sl]);
     }
 
     bool load_const(uint32_t idx, StackVal& out) {
         if (idx >= uint32_t(PyTuple_GET_SIZE(co->co_consts))) return false;
         PyObject*  c = PyTuple_GET_ITEM(co->co_consts, idx);
-        const auto r = PyBool_Check(c)       ? prim::val_rep::bool_ :
-                       PyLong_CheckExact(c)  ? prim::val_rep::i64 :
-                       PyFloat_CheckExact(c) ? prim::val_rep::f64 :
-                                               prim::val_rep::void_;
-        if (r == prim::val_rep::void_) return false;
-        if (!emit) return out = {{}, r}, true;
-        if (r == prim::val_rep::i64) {
+        const auto r = PyBool_Check(c)       ? R::bool_ :
+                       PyLong_CheckExact(c)  ? R::i64 :
+                       PyFloat_CheckExact(c) ? R::f64 :
+                                               R::void_;
+        if (r == R::void_) return false;
+        out = {{}, r};
+        if (!emit) return true;
+        if (r == R::i64) {
             int             ovf = 0;
             const long long iv  = PyLong_AsLongLongAndOverflow(c, &ovf);
-            if (ovf || PyErr_Occurred()) return PyErr_Clear(), false;
+            if (ovf || PyErr_Occurred()) {
+                PyErr_Clear();
+                return false;
+            }
             out = {gb().constant<int64_t>(int64_t(iv)), r};
-        } else if (r == prim::val_rep::f64) {
+        } else if (r == R::f64) {
             out = {gb().constant<double>(PyFloat_AS_DOUBLE(c)), r};
         } else {
             out = {gb().constant<bool>(c == Py_True), r};
@@ -213,7 +190,8 @@ struct Lifter {
     bool add_cp(BlockState& st, uint32_t off, uint16_t cp_id, std::span<const StackVal> extra) {
         substrate::arena_vec<prim::slot_binding> binds(arena);
         for (uint16_t sl = 0; sl < nlocals; ++sl)
-            if (st.bound[sl] && !binds.push_back({rd_loc(st, sl).id, sl, st.locals[sl]}))
+            if (st.locals[sl] != R::void_
+                && !binds.push_back({rd_loc(st, sl).id, sl, st.locals[sl]}))
                 return false;
         std::vector<StackVal> live(st.stack.size());
         for (size_t i = live.size(); i-- > 0;) live[i] = pop(st);
@@ -239,49 +217,91 @@ struct Lifter {
     }
 
     bool alloc_cp(BlockState& st, uint32_t off, std::span<const StackVal> extra, uint16_t& out) {
-        if (!range_backs.empty()) return out = range_cp, true;
-        out = uint16_t(resume_g.cutpoints.size());
+        out = range_backs.empty() ? uint16_t(resume_g.cutpoints.size()) : range_cp;
+        if (!range_backs.empty()) return true;
         return add_cp(st, off, out, extra);
     }
 
-    bool step_binop(uint32_t a, uint32_t off, BlockState& st) {
-        if (st.stack.size() < 2u) return false;
-        const auto        rhs = pop(st), lhs = pop(st);
-        prim::binary_kind k{};
-        bool              dm = false;
-        if (!check_binop(a, lhs.rep, rhs.rep, k, dm)) return false;
+    /// One transfer function validates scalar opcodes and emits their common PrimIR form.
+    bool scalar(const Decoded& ins, BlockState& st) {
+        using enum prim::prim_op;
+        using enum R;
+        using enum prim::cmp_pred;
+        struct Rule {
+            uint8_t       op;
+            prim::prim_op prim;
+            uint8_t       sub;
+            uint8_t       count;
+        };
+        constexpr Rule rules[]
+            = {{UNARY_NEGATIVE, unary, uint8_t(prim::unary_kind::neg), 1},
+               {UNARY_INVERT, unary, uint8_t(prim::unary_kind::bit_not), 1},
+               {UNARY_NOT, compare, uint8_t(prim::cmp_pred::eq), 1},
+               {TO_BOOL, compare, uint8_t(prim::cmp_pred::ne), 1},
+               {COMPARE_OP, compare, 0, 2},
+               {BINARY_OP, binary, 0, 2}};
+        const auto* rule = std::find_if(std::begin(rules), std::end(rules), [&](const Rule& r) {
+            return r.op == ins.op;
+        });
+        if (rule == std::end(rules) || st.stack.size() < rule->count) return false;
+        const StackVal rhs = rule->count == 2 ? pop(st) : StackVal{};
+        const StackVal lhs = pop(st);
+        const auto     r   = lhs.rep;
+        if (r != i64 && r != f64 && r != bool_) return false;
+        if (rule->count == 2 && r != rhs.rep) return false;
+        prim::prim_node nd{uint8_t(rule->prim), r, rule->sub, 0, 0, 0, lhs.v.id, rhs.v.id};
+        bool            trap = ins.op == UNARY_NEGATIVE && r == i64;
+        if (ins.op == BINARY_OP) {
+            B          k{};
+            const auto a  = ins.arg;
+            const bool dm = a == 2 || a == 15 || a == 6 || a == 19;
+            if (r == bool_ || (!dm && !bin_kind_for(a, k))) return false;
+            const bool bits = !dm && k >= B::bit_and;
+            if ((r == f64 && (dm || bits)) || (r == i64 && !dm && k == B::div_ieee)) return false;
+            nd.op    = uint8_t(dm ? divmod_floor : binary);
+            nd.subop = dm ? uint8_t((a % 13) == 2 ? 0 : 1) : uint8_t(k);
+            trap     = dm || (r == f64 && k == B::div_ieee) || (r == i64 && (!bits || k >= B::shl));
+            nd.policy = uint8_t(dm || r == f64 ? P::deopt_on_zero_or_neg : P::deopt_on_ovf);
+        } else if (ins.op == COMPARE_OP) {
+            constexpr prim::cmp_pred preds[] = {lt, le, eq, ne, gt, ge};
+            if ((ins.arg >> 5) >= std::size(preds)) return false;
+            nd.subop = uint8_t(preds[ins.arg >> 5]);
+            if (r == bool_ && nd.subop > uint8_t(prim::cmp_pred::ne)) return false;
+        } else if (
+            (ins.op == UNARY_NOT && r != bool_) || (ins.op == UNARY_INVERT && r != i64)
+            || (ins.op == UNARY_NEGATIVE && r == bool_)
+        ) {
+            return false;
+        }
+        nd.rep = rule->prim == compare ? bool_ : r;
         AnyVal v{};
         if (emit) {
-            const bool bw   = !dm
-                              && (k == prim::binary_kind::bit_and || k == prim::binary_kind::bit_or
-                                  || k == prim::binary_kind::bit_xor);
-            const bool trap = dm
-                              || (lhs.rep == prim::val_rep::f64 && k == prim::binary_kind::div_ieee)
-                              || (lhs.rep == prim::val_rep::i64 && !bw);
-            uint16_t   cp   = 0;
-            const StackVal ops[2] = {lhs, rhs};
-            if (trap && !alloc_cp(st, off, ops, cp)) return false;
-            if (dm) {
-                const auto dk = (a == 2u || a == 15u) ? prim::divmod_kind::floor_div :
-                                                        prim::divmod_kind::floor_mod;
-                v             = gb().divmod_floor<int64_t>(dk, {lhs.v.id}, {rhs.v.id}, cp);
-            } else if (lhs.rep == prim::val_rep::f64) {
-                const auto pol
-                    = trap ? prim::ovf_policy::deopt_on_zero_or_neg : prim::ovf_policy::wrap;
-                v = gb().binary<double>(k, {lhs.v.id}, {rhs.v.id}, pol, trap ? cp : 0);
+            if (rule->prim == compare) {
+                nd.policy = uint8_t(r);
+                if (rule->count == 1) {
+                    const AnyVal z = prim::visit_scalar_rep(r, [&](auto t) -> AnyVal {
+                        return gb().constant<typename decltype(t)::type>(0);
+                    });
+                    nd.rhs         = z.id;
+                }
+            } else if (trap) {
+                const StackVal ops[] = {lhs, rhs};
+                if (!alloc_cp(st, ins.pc * 2u, {ops, rule->count}, nd.aux_id)) return false;
+                if (ins.op == UNARY_NEGATIVE) nd.policy = uint8_t(P::deopt_on_ovf);
             } else {
-                const auto pol = bw ? prim::ovf_policy::wrap : prim::ovf_policy::deopt_on_ovf;
-                v              = gb().binary<int64_t>(k, {lhs.v.id}, {rhs.v.id}, pol, bw ? 0 : cp);
+                nd.policy = uint8_t(P::wrap);
             }
+            v.id = resume_g.emit_inst(bb32, nd, gb().loc());
         }
-        return push(st, v, lhs.rep), true;
+        return push(st, v, nd.rep);
     }
 
     bool step(const Decoded& ins, BlockState& st) {
         const uint32_t a = ins.arg, off = ins.pc * 2u;
         if (emit) {
             const int32_t ln = PyCode_Addr2Line(co, int(off));
-            ssa.set_loc(off, ln), gb().set_loc(off, ln);
+            ssa.set_loc(off, ln);
+            gb().set_loc(off, ln);
             if (bb32 == 0u && !range_backs.empty() && range_cp == UINT16_MAX) {
                 range_cp = uint16_t(resume_g.cutpoints.size());
                 if (!add_cp(st, 0u, range_cp, {})) return false;
@@ -298,36 +318,34 @@ struct Lifter {
         case END_FOR: return true;
         case LOAD_SMALL_INT: {
             const AnyVal v = emit ? AnyVal{gb().constant<int64_t>(int64_t(a)).id} : AnyVal{};
-            return push(st, v, prim::val_rep::i64), true;
+            return push(st, v, R::i64);
         }
         case LOAD_CONST: {
             StackVal sv{};
-            return load_const(a, sv) && (push(st, sv.v, sv.rep), true);
+            return load_const(a, sv) && push(st, sv.v, sv.rep);
         }
-        case STORE_FAST: return a < nlocals && !st.stack.empty() && (wr_loc(st, a, pop(st)), true);
+        case STORE_FAST: return a < nlocals && !st.stack.empty() && wr_loc(st, a, pop(st));
         case STORE_FAST_STORE_FAST: {
             const uint32_t x = (a >> 4) & 15u, y = a & 15u;
             if (x >= nlocals || y >= nlocals || st.stack.size() < 2u) return false;
             const auto vy = pop(st), vx = pop(st);
-            return wr_loc(st, x, vx), wr_loc(st, y, vy), true;
+            return wr_loc(st, x, vx) && wr_loc(st, y, vy);
         }
         case STORE_FAST_LOAD_FAST: {
             const uint32_t s = (a >> 4) & 15u, l = a & 15u;
             if (s >= nlocals || st.stack.empty()) return false;
-            return wr_loc(st, s, pop(st)), push_loc(st, l);
+            return wr_loc(st, s, pop(st)) && push_loc(st, l);
         }
-        case POP_TOP: return !st.stack.empty() && (pop(st), true);
-        case POP_ITER: return st.stack.size() >= 2u && (pop(st), pop(st), true);
+        case POP_TOP:
+        case POP_ITER: {
+            const size_t n = ins.op == POP_TOP ? 1 : 2;
+            if (st.stack.size() < n) return false;
+            for (size_t i = 0; i < n; ++i) (void)pop(st);
+            return true;
+        }
         case COPY:
         case SWAP: {
             if (a == 0u || a > st.stack.size() || (ins.op == SWAP && a < 2u)) return false;
-            if (!emit) {
-                if (ins.op == COPY)
-                    st.stack.push_back(st.stack[st.stack.size() - a]);
-                else
-                    std::swap(st.stack.back(), st.stack[st.stack.size() - a]);
-                return true;
-            }
             std::vector<StackVal> sv(a);
             for (uint32_t i = 0; i < a; ++i) sv[i] = pop(st);
             if (ins.op == SWAP) std::swap(sv.front(), sv.back());
@@ -339,20 +357,18 @@ struct Lifter {
             if ((a != 1u && a != 2u) || st.stack.size() < a) return false;
             const auto   stop  = pop(st);
             const AnyVal z     = emit ? AnyVal{gb().constant<int64_t>(0).id} : AnyVal{};
-            const auto   start = a == 2u ? pop(st) : StackVal{z, prim::val_rep::i64};
-            if (start.rep != prim::val_rep::i64 || stop.rep != prim::val_rep::i64) return false;
-            return push(st, start.v, prim::val_rep::i64), push(st, stop.v, prim::val_rep::i64),
-                   true;
+            const auto   start = a == 2u ? pop(st) : StackVal{z, R::i64};
+            if (start.rep != R::i64 || stop.rep != R::i64) return false;
+            return push(st, start.v, R::i64) && push(st, stop.v, R::i64);
         }
         case OP_RANGE_FOR_ITER: {
             const size_t n = st.stack.size();
-            if (n < 2u || st.stack[n - 1] != prim::val_rep::i64
-                || st.stack[n - 2] != prim::val_rep::i64)
-                return false;
+            if (n < 2u || st.stack[n - 1] != R::i64 || st.stack[n - 2] != R::i64) return false;
             if (emit) {
                 const auto stop = pop(st), cur = pop(st);
                 const auto c = gb().compare<int64_t>(prim::cmp_pred::lt, {cur.v.id}, {stop.v.id});
-                push(st, cur.v, prim::val_rep::i64), push(st, stop.v, prim::val_rep::i64);
+                push(st, cur.v, R::i64);
+                push(st, stop.v, R::i64);
                 ssa.emit_branch(c, bb_at(ins.next), bb_at(ins.next + a));
                 term = true;
             }
@@ -362,108 +378,27 @@ struct Lifter {
         case OP_RANGE_STORE_LOAD: {
             const uint32_t s = ins.op == OP_RANGE_STORE ? a : ((a >> 4) & 15u), l = a & 15u;
             const size_t   n = st.stack.size();
-            if (s >= nlocals || n < 2u || st.stack[n - 1] != prim::val_rep::i64
-                || st.stack[n - 2] != prim::val_rep::i64)
+            if (s >= nlocals || n < 2u || st.stack[n - 1] != R::i64 || st.stack[n - 2] != R::i64)
                 return false;
             const auto stop = pop(st), ind = pop(st);
-            push(st, ind.v, prim::val_rep::i64), push(st, stop.v, prim::val_rep::i64);
+            push(st, ind.v, R::i64);
+            push(st, stop.v, R::i64);
             wr_loc(st, s, ind);
             return ins.op != OP_RANGE_STORE_LOAD || push_loc(st, l);
         }
-        case UNARY_NEGATIVE: {
-            if (st.stack.empty()) return false;
-            const auto x = pop(st);
-            if (x.rep != prim::val_rep::i64 && x.rep != prim::val_rep::f64) return false;
-            AnyVal v{};
-            if (emit) {
-                if (x.rep == prim::val_rep::i64) {
-                    uint16_t cp = 0;
-                    if (!alloc_cp(st, off, {&x, 1u}, cp)) return false;
-                    const auto pol = prim::ovf_policy::deopt_on_ovf;
-                    v              = gb().unary<int64_t>(prim::unary_kind::neg, {x.v.id}, pol, cp);
-                } else {
-                    v = gb().unary<double>(prim::unary_kind::neg, {x.v.id});
-                }
-            }
-            return push(st, v, x.rep), true;
-        }
-        case UNARY_INVERT: {
-            if (st.stack.empty()) return false;
-            const auto x = pop(st);
-            if (x.rep != prim::val_rep::i64) return false;
-            const AnyVal v
-                = emit ? AnyVal{gb().unary<int64_t>(prim::unary_kind::bit_not, {x.v.id}).id} :
-                         AnyVal{};
-            return push(st, v, x.rep), true;
-        }
+        case UNARY_NEGATIVE:
+        case UNARY_INVERT:
+        case UNARY_NOT:
         case TO_BOOL:
-        case UNARY_NOT: {
-            if (st.stack.empty()) return false;
-            const auto x = pop(st);
-            if (ins.op == UNARY_NOT && x.rep != prim::val_rep::bool_) return false;
-            if (x.rep != prim::val_rep::i64 && x.rep != prim::val_rep::f64
-                && x.rep != prim::val_rep::bool_)
-                return false;
-            auto v = x.v;
-            if (emit) {
-                if (ins.op == UNARY_NOT)
-                    v = gb().compare<bool>(
-                        prim::cmp_pred::eq, {x.v.id}, gb().constant<bool>(false)
-                    );
-                else if (x.rep == prim::val_rep::i64)
-                    v = gb().compare<int64_t>(
-                        prim::cmp_pred::ne, {x.v.id}, gb().constant<int64_t>(0)
-                    );
-                else if (x.rep == prim::val_rep::f64)
-                    v = gb().compare<double>(
-                        prim::cmp_pred::ne, {x.v.id}, gb().constant<double>(0.0)
-                    );
-            }
-            return push(st, v, prim::val_rep::bool_), true;
-        }
-        case COMPARE_OP: {
-            if (st.stack.size() < 2u || (a >> 5) > 5u) return false;
-            const auto rhs = pop(st), lhs = pop(st);
-            if (lhs.rep != rhs.rep) return false;
-            if (lhs.rep != prim::val_rep::i64 && lhs.rep != prim::val_rep::f64
-                && lhs.rep != prim::val_rep::bool_)
-                return false;
-            if (lhs.rep == prim::val_rep::bool_ && (a >> 5) != 2u && (a >> 5) != 3u) return false;
-            AnyVal v{};
-            if (emit) {
-                static constexpr prim::cmp_pred kP[6]
-                    = {prim::cmp_pred::lt,
-                       prim::cmp_pred::le,
-                       prim::cmp_pred::eq,
-                       prim::cmp_pred::ne,
-                       prim::cmp_pred::gt,
-                       prim::cmp_pred::ge};
-                const auto pr = kP[a >> 5];
-                if (lhs.rep == prim::val_rep::i64)
-                    v = gb().compare<int64_t>(pr, {lhs.v.id}, {rhs.v.id});
-                else if (lhs.rep == prim::val_rep::f64)
-                    v = gb().compare<double>(pr, {lhs.v.id}, {rhs.v.id});
-                else
-                    v = gb().compare<bool>(pr, {lhs.v.id}, {rhs.v.id});
-            }
-            return push(st, v, prim::val_rep::bool_), true;
-        }
-        case BINARY_OP: return step_binop(a, off, st);
-#ifdef RETURN_CONST
-        case RETURN_CONST: {
-            if (!st.stack.empty()) return false;
-            StackVal sv{};
-            if (!load_const(a, sv)) return false;
-            if (emit) ssa.emit_return({&sv.v, 1u}), term = true;
-            return true;
-        }
-#endif
+        case COMPARE_OP:
+        case BINARY_OP: return scalar(ins, st);
         case RETURN_VALUE: {
             if (st.stack.size() != 1u) return false;
             auto v = pop(st);
             if (emit) {
-                if (v.rep == prim::val_rep::obj_ref) v.v = gb().retain_ref({v.v.id});
-                ssa.emit_return({&v.v, 1u}), term = true;
+                if (v.rep == R::obj_ref) v.v = gb().retain_ref({v.v.id});
+                ssa.emit_return({&v.v, 1u});
+                term = true;
             }
             return true;
         }
@@ -474,22 +409,24 @@ struct Lifter {
             const uint32_t tgt = ins.op == JUMP_FORWARD ? (ins.next + a) : (ins.next - a);
             if (std::find(range_backs.begin(), range_backs.end(), ins.pc) != range_backs.end()) {
                 const auto stop = pop(st), ind = pop(st);
-                const auto nxt = gb().binary<int64_t>(
-                    prim::binary_kind::add, {ind.v.id}, gb().constant<int64_t>(1)
-                );
-                push(st, nxt, prim::val_rep::i64), push(st, stop.v, prim::val_rep::i64);
+                const auto nxt
+                    = gb().binary<int64_t>(B::add, {ind.v.id}, gb().constant<int64_t>(1));
+                push(st, nxt, R::i64);
+                push(st, stop.v, R::i64);
             } else if (ins.op == JUMP_BACKWARD) {
                 const auto cp = uint16_t(resume_g.cutpoints.size());
                 if (!add_cp(st, off, cp, {})) return false;
                 gb().safepoint_poll(cp);
             }
-            return ssa.emit_jump(bb_at(tgt)), term = true;
+            ssa.emit_jump(bb_at(tgt));
+            term = true;
+            return true;
         }
         case POP_JUMP_IF_FALSE:
         case POP_JUMP_IF_TRUE: {
             if (st.stack.empty()) return false;
             const auto cond = pop(st);
-            if (cond.rep != prim::val_rep::bool_) return false;
+            if (cond.rep != R::bool_) return false;
             if (emit) {
                 const uint32_t t = bb_at(ins.next + a), f = bb_at(ins.next);
                 const bool     jf = ins.op == POP_JUMP_IF_FALSE;
@@ -509,7 +446,10 @@ LiftOutput lift_py315_to_prim(
     PyFunctionObject* fn, RepSpan param_reps, bool is_free_threaded, substrate::compile_arena& arena
 ) noexcept {
     LiftOutput out{};
-    auto       fail = [&](LiftStatus s) noexcept { return out.status = s, out; };
+    auto       fail = [&](LiftStatus s) noexcept {
+        out.status = s;
+        return out;
+    };
     if (!fn || !PyFunction_Check(reinterpret_cast<PyObject*>(fn)))
         return fail(LiftStatus::UnsupportedCodeFlags);
     PyObject* cobj = PyFunction_GetCode(reinterpret_cast<PyObject*>(fn));
@@ -521,8 +461,7 @@ LiftOutput lift_py315_to_prim(
         || param_reps.size() != size_t(co->co_argcount))
         return fail(LiftStatus::UnsupportedCodeFlags);
     for (auto r : param_reps)
-        if (r != prim::val_rep::i64 && r != prim::val_rep::f64 && r != prim::val_rep::bool_
-            && r != prim::val_rep::obj_ref)
+        if (r != R::i64 && r != R::f64 && r != R::bool_ && r != R::obj_ref)
             return fail(LiftStatus::UnsupportedCodeFlags);
 
     Py_ssize_t  clen  = 0;
@@ -576,11 +515,10 @@ LiftOutput lift_py315_to_prim(
 
     const auto              nlocals = uint16_t(co->co_nlocals);
     std::vector<BlockState> states(bcount);
-    for (auto& s : states)
-        s.locals.assign(nlocals, prim::val_rep::obj_ref), s.bound.assign(nlocals, 0);
-    states[0].reachable = states[0].seeded = true;
+    for (auto& s : states) s.locals.assign(nlocals, R::void_);
+    states[0].seeded = true;
     for (Py_ssize_t i = 0; i < co->co_argcount; ++i)
-        states[0].locals[size_t(i)] = param_reps[size_t(i)], states[0].bound[size_t(i)] = 1;
+        states[0].locals[size_t(i)] = param_reps[size_t(i)];
 
     prim::prim_graph       resume_g(arena, nlocals);
     prim::slot_ssa_builder ssa(resume_g, nlocals, uint16_t(co->co_stacksize + 16));
@@ -588,16 +526,26 @@ LiftOutput lift_py315_to_prim(
 
     auto merge = [&](size_t dst, const BlockState& src) {
         auto& d = states[dst];
-        if (!d.seeded) return d = src, d.seeded = d.reachable = true;
-        if (d.stack != src.stack) return out.status = LiftStatus::StackMismatch, false;
-        bool chg = !d.reachable;
-        for (size_t i = 0; i < nlocals; ++i) {
-            if (d.bound[i] && src.bound[i] && d.locals[i] != src.locals[i])
-                return out.status = LiftStatus::UnsupportedOpcode, false;
-            const uint8_t same = (d.bound[i] && src.bound[i]) ? 1u : 0u;
-            if (d.bound[i] != same) d.bound[i] = same, chg = true;
+        if (!d.seeded) {
+            d        = src;
+            d.seeded = true;
+            return true;
         }
-        return d.reachable = true, chg;
+        if (d.stack != src.stack) {
+            out.status = LiftStatus::StackMismatch;
+            return false;
+        }
+        bool chg = false;
+        for (size_t i = 0; i < nlocals; ++i) {
+            if (d.locals[i] == src.locals[i]) continue;
+            if (d.locals[i] != R::void_ && src.locals[i] != R::void_) {
+                out.status = LiftStatus::UnsupportedOpcode;
+                return false;
+            }
+            chg |= d.locals[i] != R::void_;
+            d.locals[i] = R::void_;
+        }
+        return chg;
     };
 
     std::queue<size_t> work;
@@ -608,7 +556,8 @@ LiftOutput lift_py315_to_prim(
         BlockState cur = states[b];
         for (const Decoded* ins : blocks[b])
             if (!lf.step(*ins, cur)) {
-                out.offending_opcode = ins->op, out.offending_bc_offset = ins->pc * 2u;
+                out.offending_opcode    = ins->op;
+                out.offending_bc_offset = ins->pc * 2u;
                 return fail(LiftStatus::UnsupportedOpcode);
             }
         if (blocks[b].empty()) continue;
@@ -634,12 +583,16 @@ LiftOutput lift_py315_to_prim(
 
     std::vector<size_t> reach;
     for (size_t b = 0; b < bcount; ++b)
-        if (states[b].reachable) dense_bb[b] = int32_t(reach.size()), reach.push_back(b);
+        if (states[b].seeded) {
+            dense_bb[b] = int32_t(reach.size());
+            reach.push_back(b);
+        }
 
     lf.emit = true;
     for (size_t cb = 0; cb < reach.size(); ++cb) {
         const size_t b = reach[cb];
-        lf.bb32 = uint32_t(cb), lf.term = false;
+        lf.bb32        = uint32_t(cb);
+        lf.term        = false;
         ssa.set_entry_eval_depth(lf.bb32, uint16_t(states[b].stack.size()));
         ssa.begin_block(lf.bb32);
         for (const Decoded* ins : blocks[b]) {

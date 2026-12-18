@@ -6,6 +6,9 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <concepts>
+#include <initializer_list>
+#include <type_traits>
 #include <cstring>
 #include <string_view>
 
@@ -34,30 +37,37 @@ PyObject* py_err(PyObject* exc, const char* msg) noexcept {
     return nullptr;
 }
 
-bool dput(PyObject* d, const char* k, PyObject* own) noexcept {
-    if (!own) return false;
-    const int rc = PyDict_SetItemString(d, k, own);
-    Py_DECREF(own);
-    return rc == 0;
+PyObject* py_value(PyObject* own) noexcept { return own; }
+PyObject* py_value(bool v) noexcept { return PyBool_FromLong(v); }
+PyObject* py_value(const char* s) noexcept {
+    return s ? PyUnicode_FromString(s) : Py_NewRef(Py_None);
 }
-bool dput_b(PyObject* d, const char* k, bool v) noexcept { return dput(d, k, PyBool_FromLong(v)); }
-bool dput_n(PyObject* d, const char* k, Py_ssize_t v) noexcept {
-    return dput(d, k, PyLong_FromSsize_t(v));
+template<std::integral T>
+PyObject* py_value(T v) noexcept {
+    return std::is_signed_v<T> ? PyLong_FromLongLong(v) : PyLong_FromUnsignedLongLong(v);
 }
-bool dput_u(PyObject* d, const char* k, uint64_t v) noexcept {
-    return dput(d, k, PyLong_FromUnsignedLongLong(v));
-}
-bool dput_s(PyObject* d, const char* k, const char* s) noexcept {
-    return dput(d, k, s ? PyUnicode_FromString(s) : Py_NewRef(Py_None));
+struct Field {
+    const char* key;
+    PyObject*   value;
+    template<typename T>
+    Field(const char* k, T v) : key(k), value(py_value(v)) {}
+};
+/// Consume every field, including after allocation or insertion failure.
+PyObject* dict(std::initializer_list<Field> fields) noexcept {
+    PyObject* d = PyDict_New();
+    for (const auto& f : fields) {
+        if (!f.value || (d && PyDict_SetItemString(d, f.key, f.value) < 0)) Py_CLEAR(d);
+        Py_XDECREF(f.value);
+    }
+    return d;
 }
 
-void reg_dict(PyObject* dict, int32_t warmup) noexcept {
+void reg_dict(PyObject* dict) noexcept {
     if (!dict || !PyDict_Check(dict)) return;
     PyObject *k = nullptr, *v = nullptr;
     for (Py_ssize_t pos = 0; PyDict_Next(dict, &pos, &k, &v);) {
         if (!PyFunction_Check(v)) continue;
-        auto* m = register_process_function(reinterpret_cast<PyFunctionObject*>(v));
-        if (m && warmup >= 0) m->warmup_override.store(warmup, std::memory_order_relaxed);
+        (void)register_process_function(reinterpret_cast<PyFunctionObject*>(v));
     }
 }
 
@@ -83,10 +93,10 @@ PyObject* enable(PyObject*, PyObject* args, PyObject* kwargs) {
     sync_state();
     PyObject *k = nullptr, *mod = nullptr;
     for (Py_ssize_t pos = 0; PyDict_Next(PyImport_GetModuleDict(), &pos, &k, &mod);)
-        if (PyModule_Check(mod)) reg_dict(PyModule_GetDict(mod), w);
+        if (PyModule_Check(mod)) reg_dict(PyModule_GetDict(mod));
     PyObject* g = PyEval_GetGlobals();
-    reg_dict(g, w);
-    if (cg != g) reg_dict(cg, w);
+    reg_dict(g);
+    if (cg != g) reg_dict(cg);
     Py_RETURN_NONE;
 }
 
@@ -134,22 +144,20 @@ PyObject* end_verify(PyObject*, PyObject* args) {
 /// Inspect per-function native compilation and dispatch counters.
 PyObject* inspect(PyObject*, PyObject* fn) {
     if (!PyFunction_Check(fn)) return py_err(PyExc_TypeError, "inspect expects a Python function");
-    auto*      m = lookup_fn_meta(reinterpret_cast<PyFunctionObject*>(fn));
-    const bool cmp
-        = m && std::any_of(std::begin(m->sig_table), std::end(m->sig_table), [](const auto& s) {
-              return s.unit.load(std::memory_order_acquire) != nullptr;
-          });
-    PyObject* d = PyDict_New();
-    if (!d) return nullptr;
-    if (dput_s(d, "schema", "v16.inspect.v2") && dput_b(d, "compiled", cmp)
-        && dput_b(d, "active", m && process_jit_enabled())
-        && dput_b(d, "explicit_jit", m != nullptr) && dput_b(d, "vectorcall_bound", m != nullptr)
-        && dput_u(d, "native_calls", m ? m->total_native_calls() : 0)
-        && dput_u(d, "bailout_calls", m ? m->bailout_calls.load() : 0)
-        && dput(d, "prim_ir", PyList_New(0)))
-        return d;
-    Py_DECREF(d);
-    return nullptr;
+    auto*      m   = lookup_fn_meta(reinterpret_cast<PyFunctionObject*>(fn));
+    const bool cmp = m && std::ranges::any_of(m->sig_table, [](const auto& s) {
+                         return s.unit.load(std::memory_order_acquire) != nullptr;
+                     });
+    return dict(
+        {{"schema", "v16.inspect.v2"},
+         {"compiled", cmp},
+         {"active", m && process_jit_enabled()},
+         {"explicit_jit", m != nullptr},
+         {"vectorcall_bound", m != nullptr},
+         {"native_calls", m ? m->total_native_calls() : 0},
+         {"bailout_calls", m ? m->bailout_calls.load() : 0},
+         {"prim_ir", PyList_New(0)}}
+    );
 }
 
 /// Run full PrimIR lift, lowering, and dual-ISA machine compilation without installing the unit.
@@ -177,13 +185,12 @@ PyObject* dry_run(PyObject*, PyObject* args, PyObject* kwargs) {
 
     dct8::lexical_scope      scope;
     substrate::compile_arena arena(scope);
-#ifdef Py_GIL_DISABLED
-    constexpr bool ft = true;
-#else
-    constexpr bool ft = false;
-#endif
-    const auto res = lift_py315_to_prim(
-        reinterpret_cast<PyFunctionObject*>(fn), {reps.data(), size_t(n)}, ft, arena
+    auto                     env = make_py_lower_env(nullptr);
+    const auto               res = lift_py315_to_prim(
+        reinterpret_cast<PyFunctionObject*>(fn),
+        {reps.data(), size_t(n)},
+        env.rc.is_free_threaded,
+        arena
     );
     prim::val_rep              ret_rep = prim::val_rep::void_;
     bool                       ok = res.status == LiftStatus::Ok && res.opt_g && res.frozen_resume_g
@@ -192,8 +199,8 @@ PyObject* dry_run(PyObject*, PyObject* args, PyObject* kwargs) {
     size_t                     code_bytes = 0;
     substrate::InspectArtifact insp{};
     if (ok) {
-        PyDeoptContext     dctx{res.frozen_resume_g, ret_rep};
-        prim::lower_env    env = make_py_lower_env(&dctx);
+        PyDeoptContext dctx{res.frozen_resume_g, ret_rep};
+        env.deopt_ctx = &dctx;
         prim::lower_config cfg{
             .abi = prim::entry_abi::prim_status_out, .resume_g = res.frozen_resume_g
         };
@@ -216,24 +223,27 @@ PyObject* dry_run(PyObject*, PyObject* args, PyObject* kwargs) {
     if (!amap) return nullptr;
     for (size_t i = 0; ok && i < insp.disasm.size(); ++i) {
         const auto& r = insp.disasm[i];
-        PyObject*   e = PyDict_New();
-        if (!e || !dput_u(e, "offset", r.code_offset) || !dput_u(e, "ssa_id", r.ssa_id)
-            || !dput_u(e, "line", r.py_line) || !dput_s(e, "hex", r.hex_bytes.c_str())
-            || !dput_s(e, "asm", r.mnemonic.c_str())) {
-            Py_XDECREF(e);
+        PyObject*   e = dict(
+            {{"offset", r.code_offset},
+             {"ssa_id", r.ssa_id},
+             {"line", r.py_line},
+             {"hex", r.hex_bytes.c_str()},
+             {"asm", r.mnemonic.c_str()}}
+        );
+        if (!e) {
             Py_DECREF(amap);
             return nullptr;
         }
         PyList_SET_ITEM(amap, Py_ssize_t(i), e);
     }
-    PyObject* d = PyDict_New();
-    if (d && dput_b(d, "ok", ok) && dput_s(d, "arch", arch) && dput_b(d, "type_hints", hints != 0)
-        && dput_n(d, "code_bytes", Py_ssize_t(code_bytes)) && dput(d, "ir_asm_map", amap)
-        && dput_s(d, "error", err))
-        return d;
-    if (!d) Py_DECREF(amap);
-    Py_XDECREF(d);
-    return nullptr;
+    return dict(
+        {{"ok", ok},
+         {"arch", arch},
+         {"type_hints", hints != 0},
+         {"code_bytes", code_bytes},
+         {"ir_asm_map", amap},
+         {"error", err}}
+    );
 }
 
 /// Return process-wide runtime statistics and live GIL status.
@@ -251,24 +261,19 @@ PyObject* stats(PyObject*, PyObject* args, PyObject* kwargs) {
     }
     PyErr_Clear();
     const auto st = registry_collect_stats(reset != 0);
-    PyObject*  d  = PyDict_New();
-    if (d && dput(d, "enabled", is_enabled(nullptr, nullptr)) && dput_b(d, "gil_enabled", gil)
-        && dput_n(d, "compiled_functions", Py_ssize_t(st.compiled_fns))
-        && dput_u(d, "native_calls", st.native_calls)
-        && dput_u(d, "bailout_calls", st.bailout_calls))
-        return d;
-    Py_XDECREF(d);
-    return nullptr;
+    return dict(
+        {{"enabled", is_enabled(nullptr, nullptr)},
+         {"gil_enabled", gil},
+         {"compiled_functions", st.compiled_fns},
+         {"native_calls", st.native_calls},
+         {"bailout_calls", st.bailout_calls}}
+    );
 }
 
 PyObject* empty_list(PyObject*, PyObject*) { return PyList_New(0); }
 PyObject* noop_none(PyObject*, PyObject*) { Py_RETURN_NONE; }
 PyObject* memory_report(PyObject*, PyObject*) {
-    PyObject* d = PyDict_New();
-    if (d && dput_n(d, "compiled_functions", Py_ssize_t(registry_collect_stats().compiled_fns)))
-        return d;
-    Py_XDECREF(d);
-    return nullptr;
+    return dict({{"compiled_functions", registry_collect_stats().compiled_fns}});
 }
 
 PyObject* set_budget(PyObject*, PyObject* val) {
@@ -281,9 +286,9 @@ PyObject* set_allocator_mode(PyObject*, PyObject* val) {
     if (PyUnicode_Check(val)) {
         const char* s = PyUnicode_AsUTF8(val);
         if (!s) return nullptr;
-        m = !std::strcmp(s, "auto") ?
-                0 :
-                (!std::strcmp(s, "stock") ? 1 : (!std::strcmp(s, "manual") ? 2 : -1));
+        constexpr std::string_view modes[] = {"auto", "stock", "manual"};
+        const auto                 it      = std::find(std::begin(modes), std::end(modes), s);
+        m                                  = it == std::end(modes) ? -1 : it - std::begin(modes);
     } else {
         m = PyLong_AsLong(val);
         if (m == -1 && PyErr_Occurred()) return nullptr;
@@ -293,16 +298,15 @@ PyObject* set_allocator_mode(PyObject*, PyObject* val) {
 }
 
 PyObject* abi_layout(PyObject*, PyObject*) {
-    PyObject* d = PyDict_New();
-    if (d && dput_n(d, "swar_prefix_bytes", 48)
-        && dput_n(d, "preheader_bytes", 48 - Py_ssize_t(sizeof(PyObject)))
-        && dput_n(d, "pyobject_size", sizeof(PyObject)) && dput_n(d, "pydictv_valid_off", 3)
-        && dput_n(d, "pydictv_values_off", 8)
-        && dput_n(d, "pyfloat_fval_off", offsetof(PyFloatObject, ob_fval))
-        && dput_n(d, "pyobject_type_off", offsetof(PyObject, ob_type)))
-        return d;
-    Py_XDECREF(d);
-    return nullptr;
+    return dict(
+        {{"swar_prefix_bytes", 48},
+         {"preheader_bytes", 48 - sizeof(PyObject)},
+         {"pyobject_size", sizeof(PyObject)},
+         {"pydictv_valid_off", 3},
+         {"pydictv_values_off", 8},
+         {"pyfloat_fval_off", offsetof(PyFloatObject, ob_fval)},
+         {"pyobject_type_off", offsetof(PyObject, ob_type)}}
+    );
 }
 
 PyMethodDef methods[] = {

@@ -20,7 +20,6 @@ namespace v16::py {
 struct alignas(32) SigSlot {
     std::atomic<uint64_t>                  key_bits{0}, entry_pc{0};
     std::atomic<substrate::compiled_unit*> unit{nullptr};
-    uint8_t                                arity{0}, ret_count{1}, padding[6]{};
 };
 static_assert(sizeof(SigSlot) == 32);
 
@@ -77,16 +76,23 @@ void                  init_registry_watchers();
     PyFunctionObject* fn, MetaVectorcallFn meta_target, vectorcallfunc fallback
 ) noexcept;
 [[nodiscard]] FnMeta* lookup_fn_meta(PyFunctionObject* fn) noexcept;
-[[nodiscard]] bool    install_sig_slot(
+struct DictBinding {
+    PyObject* key{};
+    PyObject* value{};
+};
+/// Publish only if the dependency epoch and optional builtin binding still match.
+[[nodiscard]] bool install_sig_slot(
     FnMeta*                   meta,
     uint64_t                  key,
     substrate::compiled_unit* u,
-    uint8_t                   arity,
-    uint8_t                   rets,
-    uint64_t                  expected_epoch
+    uint64_t                  expected_epoch,
+    DictBinding               builtin = {}
 ) noexcept;
-void                        invalidate_fn_meta(FnMeta* meta, bool demote = false) noexcept;
-[[nodiscard]] bool          subscribe_dict_watch(PyObject* dict_obj, FnMeta* meta) noexcept;
+void invalidate_fn_meta(FnMeta* meta, bool demote = false) noexcept;
+/// Retain an optional dependency key until invalidation or function destruction.
+[[nodiscard]] bool subscribe_dict_watch(
+    PyObject* dict_obj, FnMeta* meta, PyObject* key = nullptr
+) noexcept;
 [[nodiscard]] RegistryStats registry_collect_stats(bool reset = false) noexcept;
 
 }   // namespace v16::py

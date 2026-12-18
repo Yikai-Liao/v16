@@ -14,6 +14,8 @@
 namespace v16::py {
 namespace {
 
+using R = prim::val_rep;
+
 std::atomic<WarmupCompileHook> warmup_compile_hook{nullptr};
 
 template<size_t M, size_t... I>
@@ -44,31 +46,27 @@ uint32_t select_mask(
 uint32_t dispatch_native(
     size_t arity, size_t mask, void* pc, const int64_t* iv, const double* fv, prim::prim_call_out* o
 ) noexcept {
-    switch (arity) {
-    case 0: return select_mask<0>(mask, pc, iv, fv, o);
-    case 1: return select_mask<1>(mask, pc, iv, fv, o);
-    case 2: return select_mask<2>(mask, pc, iv, fv, o);
-    case 3: return select_mask<3>(mask, pc, iv, fv, o);
-    case 4: return select_mask<4>(mask, pc, iv, fv, o);
-    default: return V16_STATUS_EXC;
-    }
+    constexpr auto dispatch = std::array{
+        select_mask<0>, select_mask<1>, select_mask<2>, select_mask<3>, select_mask<4>
+    };
+    return arity < dispatch.size() ? dispatch[arity](mask, pc, iv, fv, o) : V16_STATUS_EXC;
 }
 
-PyObject* box_native_ret(prim::val_rep ret, prim::val_slot s) noexcept {
-    if (ret == prim::val_rep::i64) return reinterpret_cast<PyObject*>(uintptr_t(py_box_i64(s.i64)));
-    if (ret == prim::val_rep::f64) return reinterpret_cast<PyObject*>(uintptr_t(py_box_f64(s.f64)));
-    if (ret == prim::val_rep::bool_) return Py_NewRef(s.u64 ? Py_True : Py_False);
-    if (ret == prim::val_rep::obj_ref) return reinterpret_cast<PyObject*>(s.obj_ref);
+PyObject* box_native_ret(R ret, prim::val_slot s) noexcept {
+    if (ret == R::i64) return reinterpret_cast<PyObject*>(uintptr_t(py_box_i64(s.i64)));
+    if (ret == R::f64) return reinterpret_cast<PyObject*>(uintptr_t(py_box_f64(s.f64)));
+    if (ret == R::bool_) return Py_NewRef(s.u64 ? Py_True : Py_False);
+    if (ret == R::obj_ref) return reinterpret_cast<PyObject*>(s.obj_ref);
     PyErr_SetString(PyExc_RuntimeError, "unsupported native return representation");
     return nullptr;
 }
 
 struct UnboxedCall {
-    size_t                       n   = 0;
-    uint64_t                     pfx = 0;
-    std::array<prim::val_rep, 4> reps{};
-    std::array<int64_t, 4>       ints{};
-    std::array<double, 4>        fps{};
+    size_t                 n   = 0;
+    uint64_t               pfx = 0;
+    std::array<R, 4>       reps{};
+    std::array<int64_t, 4> ints{};
+    std::array<double, 4>  fps{};
 };
 
 PyObject* try_run_slots(
@@ -133,54 +131,48 @@ PyObject* try_run_slots(
 
 /// Classify and unbox up to 8 positional Python arguments into PrimIR scalar/object slots.
 bool classify_and_unbox_args(
-    PyObject* const*         args,
-    size_t                   n,
-    std::span<prim::val_rep> reps,
-    std::span<int64_t>       i64,
-    std::span<double>        f64
+    PyObject* const*   args,
+    size_t             n,
+    std::span<R>       reps,
+    std::span<int64_t> i64,
+    std::span<double>  f64
 ) noexcept {
     if (n > 8 || n > reps.size() || n > i64.size() || n > f64.size()) return false;
     for (size_t i = 0; i < n; ++i) {
         PyObject* a = args[i];
-        reps[i]     = prim::val_rep::obj_ref;
+        reps[i]     = R::obj_ref;
         i64[i]      = reinterpret_cast<int64_t>(a);
         if (PyFloat_CheckExact(a)) {
-            reps[i] = prim::val_rep::f64;
+            reps[i] = R::f64;
             f64[i]  = PyFloat_AS_DOUBLE(a);
         } else if (PyBool_Check(a)) {
-            reps[i] = prim::val_rep::bool_;
+            reps[i] = R::bool_;
             i64[i]  = (a == Py_True) ? 1 : 0;
         } else if (PyLong_CheckExact(a)) {
-            const auto* lo = reinterpret_cast<const PyLongObject*>(a);
-            if (PyUnstable_Long_IsCompact(lo)) {
-                reps[i] = prim::val_rep::i64;
-                i64[i]  = int64_t(PyUnstable_Long_CompactValue(lo));
-            } else {
-                int             ovf = 0;
-                const long long v   = PyLong_AsLongLongAndOverflow(a, &ovf);
-                if (ovf == 0 && !(v == -1 && PyErr_Occurred())) {
-                    reps[i] = prim::val_rep::i64;
-                    i64[i]  = int64_t(v);
-                } else {
-                    PyErr_Clear();
-                }
+            const auto* lo  = reinterpret_cast<const PyLongObject*>(a);
+            int         ovf = 0;
+            const auto  v   = PyUnstable_Long_IsCompact(lo) ? PyUnstable_Long_CompactValue(lo) :
+                                                              PyLong_AsLongLongAndOverflow(a, &ovf);
+            if (ovf || PyErr_Occurred()) {
+                PyErr_Clear();
+                continue;
             }
+            reps[i] = R::i64;
+            i64[i]  = int64_t(v);
         }
     }
     return true;
 }
 
 /// Pack parameter representation tuple and return representation into a 64-bit signature slot key.
-uint64_t pack_sig_slot_key(std::span<const prim::val_rep> reps, prim::val_rep ret) noexcept {
+uint64_t pack_sig_slot_key(std::span<const R> reps, R ret) noexcept {
     const auto s = prim::compute_sig_key(reps, uint8_t(ret) | 0x80u);
     return (UINT64_C(1) << 63) | uint64_t(s.arity) | (uint64_t(s.call_flags) << 8)
            | (uint64_t(s.first8_reps) << 16) | (uint64_t(s.overflow_hash) << 48);
 }
 
 /// Extract the return representation tag from a packed 64-bit signature slot key.
-prim::val_rep unpack_sig_slot_ret_rep(uint64_t key) noexcept {
-    return static_cast<prim::val_rep>((key >> 8) & 0x7fu);
-}
+R unpack_sig_slot_ret_rep(uint64_t key) noexcept { return static_cast<R>((key >> 8) & 0x7fu); }
 
 /// Register the lazy warmup compilation callback invoked on signature cache misses.
 void set_warmup_compile_hook(WarmupCompileHook hook) noexcept {
@@ -205,9 +197,7 @@ PyObject* jit_vectorcall_meta(
 
     UnboxedCall c{.n = nargs};
     if (!classify_and_unbox_args(args, nargs, c.reps, c.ints, c.fps)) return fb();
-    uint64_t f8 = 0;
-    for (size_t i = 0; i < nargs; ++i) f8 |= (uint64_t(c.reps[i]) & 0xFu) << (4u * i);
-    c.pfx = (UINT64_C(1) << 63) | uint64_t(nargs) | (UINT64_C(0x80) << 8) | (f8 << 16);
+    c.pfx = pack_sig_slot_key({c.reps.data(), nargs}, R::void_);
 
     bool att = false, det = false;
     if (PyObject* r = try_run_slots(meta, c, att, det)) return r;
