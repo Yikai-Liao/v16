@@ -59,6 +59,11 @@ struct DeferredReleaseBatch {
     size_t                    unit_count{0};
 };
 
+struct RegistryStats {
+    size_t   compiled_fns{0};
+    uint64_t native_calls{0}, bailout_calls{0};
+};
+
 [[nodiscard]] ThreadCallSlot& current_thread_call_slot() noexcept;
 [[nodiscard]] bool            membarrier_fast_path_enabled() noexcept;
 void                          drain_deferred_releases(DeferredReleaseBatch& batch) noexcept;
@@ -73,10 +78,15 @@ void                  init_registry_watchers();
 ) noexcept;
 [[nodiscard]] FnMeta* lookup_fn_meta(PyFunctionObject* fn) noexcept;
 [[nodiscard]] bool    install_sig_slot(
-    FnMeta* meta, uint64_t key, substrate::compiled_unit* u, uint8_t arity, uint8_t rets
+    FnMeta*                   meta,
+    uint64_t                  key,
+    substrate::compiled_unit* u,
+    uint8_t                   arity,
+    uint8_t                   rets,
+    uint64_t                  expected_epoch
 ) noexcept;
-void                 invalidate_fn_meta(FnMeta* meta, bool demote = false) noexcept;
-[[nodiscard]] bool   subscribe_dict_watch(PyObject* dict_obj, FnMeta* meta) noexcept;
-[[nodiscard]] size_t registry_compiled_fn_count() noexcept;
+void                        invalidate_fn_meta(FnMeta* meta, bool demote = false) noexcept;
+[[nodiscard]] bool          subscribe_dict_watch(PyObject* dict_obj, FnMeta* meta) noexcept;
+[[nodiscard]] RegistryStats registry_collect_stats(bool reset = false) noexcept;
 
 }   // namespace v16::py

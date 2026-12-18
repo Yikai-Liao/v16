@@ -20,7 +20,6 @@ namespace v16::py {
 namespace {
 
 PyObject* small_ints[262]{};
-
 using BFn = PyObject* (*)(PyObject*, PyObject*);
 using UFn = PyObject* (*)(PyObject*);
 constexpr BFn kBin[]
@@ -34,6 +33,13 @@ constexpr BFn kBin[]
        PyNumber_Lshift,
        PyNumber_Rshift};
 constexpr UFn kUna[] = {PyNumber_Negative, PyNumber_Invert, PyNumber_Absolute};
+
+void py_incref_cabi(uint64_t raw) {
+    if (auto* o = reinterpret_cast<PyObject*>(uintptr_t(raw))) Py_INCREF(o);
+}
+void py_decref_cabi(uint64_t raw) {
+    if (auto* o = reinterpret_cast<PyObject*>(uintptr_t(raw))) Py_DECREF(o);
+}
 
 struct DeoptState {
     const PyDeoptContext*  ctx;
@@ -57,10 +63,7 @@ struct DeoptState {
         }
         try {
             return owned.push_back(x), true;
-        } catch (...) {
-            Py_DECREF(x);
-            return PyErr_NoMemory(), false;
-        }
+        } catch (...) { return Py_DECREF(x), PyErr_NoMemory(), false; }
     }
     ~DeoptState() {
         for (auto* p : owned) Py_DECREF(p);
@@ -156,9 +159,9 @@ int py_on_host_prim(
 
     const bool lp = (nd.policy & prim::HOST_PRIM_LHS_PROMOTED) != 0;
     const bool rp = (nd.policy & prim::HOST_PRIM_RHS_PROMOTED) != 0;
-    const auto lr = op == prim::prim_op::cast ?
-                        (lp ? prim::val_rep::obj_ref : prim::val_rep(nd.policy & 0x3Fu)) :
-                        (lp ? prim::val_rep::obj_ref : rg.nodes[nd.lhs].rep);
+    const auto lr = lp ? prim::val_rep::obj_ref :
+                         (op == prim::prim_op::cast ? prim::val_rep(nd.policy & 0x3Fu) :
+                                                      rg.nodes[nd.lhs].rep);
     const auto rr = one ? lr : (rp ? prim::val_rep::obj_ref : rg.nodes[nd.rhs].rep);
     const auto lv = vals[nd.lhs], rv = one ? prim::val_slot{} : vals[nd.rhs];
     if (!lp && !rp && op == prim::prim_op::compare
@@ -206,12 +209,28 @@ int py_on_return(
     return *out ? 0 : -1;
 }
 
+bool range_binding_valid(PyFunctionObject* fn) noexcept {
+    if (!fn->func_globals || !PyDict_CheckExact(fn->func_globals) || !fn->func_builtins
+        || !PyDict_CheckExact(fn->func_builtins))
+        return false;
+    PyObject* rn = PyUnicode_InternFromString("range");
+    if (!rn) return PyErr_Clear(), false;
+    PyObject * gv = nullptr, *bv = nullptr;
+    const int  grc = PyDict_GetItemRef(fn->func_globals, rn, &gv);
+    const int  brc = PyDict_GetItemRef(fn->func_builtins, rn, &bv);
+    const bool ok  = grc == 0 && brc == 1 && bv == reinterpret_cast<PyObject*>(&PyRange_Type);
+    Py_XDECREF(gv), Py_XDECREF(bv), Py_DECREF(rn), PyErr_Clear();
+    return ok;
+}
+
 void reclaim_deopt_ctx(void* raw) noexcept {
     if (auto* ow = static_cast<PyDeoptContext*>(raw)) {
         prim::free_frozen_prim_graph(const_cast<prim::prim_graph*>(ow->frozen_resume_g));
         delete ow;
     }
 }
+
+}   // namespace
 
 bool find_return_rep(const prim::prim_graph& g, prim::val_rep& out) noexcept {
     bool found = false;
@@ -235,9 +254,22 @@ bool find_return_rep(const prim::prim_graph& g, prim::val_rep& out) noexcept {
     return found;
 }
 
-}   // namespace
+prim::lower_env make_py_lower_env(PyDeoptContext* ow) noexcept {
+    prim::lower_env env{};
+#ifdef Py_GIL_DISABLED
+    env.rc.is_free_threaded = 1u;
+#endif
+    env.rc.incref_cabi       = &py_incref_cabi;
+    env.rc.decref_cabi       = &py_decref_cabi;
+    env.box_int_fn           = py_box_i64;
+    env.box_f64_fn           = py_box_f64;
+    env.unbox_int_fn         = py_unbox_i64;
+    env.unbox_f64_fn         = py_unbox_f64;
+    env.on_deopt_spill_frame = py_on_deopt_spill_frame;
+    env.deopt_ctx            = ow;
+    return env;
+}
 
-/// Pre-populate immortal small integer cache [-5, 256].
 void init_small_int_cache() noexcept {
     if (small_ints[0]) return;
     for (int v = -5; v <= 256; ++v)
@@ -271,7 +303,6 @@ double py_unbox_f64(uint64_t raw, int32_t* err) noexcept {
     return PyFloat_AS_DOUBLE(x);
 }
 
-/// Handle live-frame native deoptimization synchronously while activation slots remain on stack.
 uint32_t py_on_deopt_spill_frame(const substrate::deopt_spill_frame* frame, void* raw) noexcept {
     auto* out = frame ? static_cast<prim::prim_call_out*>(frame->call_out) : nullptr;
     auto* ctx = static_cast<PyDeoptContext*>(raw);
@@ -297,19 +328,15 @@ uint32_t py_on_deopt_spill_frame(const substrate::deopt_spill_frame* frame, void
     }
     DeoptState        inv{ctx, {}};
     prim::resume_host host{};
-    host.ctx          = &inv;
-    host.on_host_prim = py_on_host_prim;
-    host.on_return    = py_on_return;
-    const auto res    = prim::resume_boxed(
-        *ctx->frozen_resume_g, cur, ctx->frozen_resume_g->cutpoints[frame->cutpoint_id], host
-    );
+    host.ctx = &inv, host.on_host_prim = py_on_host_prim, host.on_return = py_on_return;
+    const auto& cp  = ctx->frozen_resume_g->cutpoints[frame->cutpoint_id];
+    const auto  res = prim::resume_boxed(*ctx->frozen_resume_g, cur, cp, host);
     if (res.status == prim::resume_status::returned)
         return out->rets[0].obj_ref = res.obj_ref, out->status = V16_STATUS_BOXED;
     (void)fail_err(PyExc_RuntimeError, "boxed continuation failed");
     return out->status = V16_STATUS_EXC;
 }
 
-/// Compile and install a scalar signature onto meta, suppressing duplicate concurrent attempts.
 bool try_compile_and_install_sig(FnMeta* meta, std::span<const prim::val_rep> param_reps) noexcept {
     if (!meta || !meta->fn || param_reps.size() > 8u) return false;
     const uint64_t pkey   = pack_sig_slot_key(param_reps, prim::val_rep::void_);
@@ -332,6 +359,15 @@ bool try_compile_and_install_sig(FnMeta* meta, std::span<const prim::val_rep> pa
             && s.unit.load(std::memory_order_acquire))
             return true;
     }
+
+    PyObject* gdict  = PyFunction_GetGlobals(reinterpret_cast<PyObject*>(meta->fn));
+    PyObject* bdict  = meta->fn->func_builtins;
+    PyObject* ebuilt = PyEval_GetBuiltins();
+    if ((gdict && PyDict_CheckExact(gdict) && !subscribe_dict_watch(gdict, meta))
+        || (bdict && PyDict_CheckExact(bdict) && !subscribe_dict_watch(bdict, meta))
+        || (ebuilt && ebuilt != bdict && PyDict_CheckExact(ebuilt)
+            && !subscribe_dict_watch(ebuilt, meta)))
+        return false;
 
     const uint64_t           epoch = meta->dep_epoch.load(std::memory_order_acquire);
     dct8::lexical_scope      scope;
@@ -363,14 +399,7 @@ bool try_compile_and_install_sig(FnMeta* meta, std::span<const prim::val_rep> pa
 
     auto* ow = new (std::nothrow) PyDeoptContext{out.frozen_resume_g, ret_rep};
     if (!ow) return reject();
-    prim::lower_env env{};
-    env.box_int_fn           = py_box_i64;
-    env.box_f64_fn           = py_box_f64;
-    env.unbox_int_fn         = py_unbox_i64;
-    env.unbox_f64_fn         = py_unbox_f64;
-    env.on_deopt_spill_frame = py_on_deopt_spill_frame;
-    env.deopt_ctx            = ow;
-
+    prim::lower_env    env = make_py_lower_env(ow);
     prim::lower_config cfg{};
     cfg.abi      = prim::entry_abi::prim_status_out;
     cfg.resume_g = out.frozen_resume_g;
@@ -378,17 +407,23 @@ bool try_compile_and_install_sig(FnMeta* meta, std::span<const prim::val_rep> pa
     auto* unit = prim::compile_prim_unit(*out.opt_g, env, cfg, substrate::host_arch(), &lr);
     if (!lr.ok() || !unit) {
         if (unit) substrate::release_unit_pin(unit);
-        delete ow;
-        return reject();
+        return delete ow, reject();
     }
     unit->expected_dep_epoch = uint32_t(epoch);
     unit->reclaim_ctx        = ow;
     unit->on_reclaim         = &reclaim_deopt_ctx;
-    PyObject*      gdict     = PyFunction_GetGlobals(reinterpret_cast<PyObject*>(meta->fn));
     const uint64_t skey      = pack_sig_slot_key(param_reps, ret_rep);
-    if (!subscribe_dict_watch(gdict, meta)
-        || (out.watched_builtins && !subscribe_dict_watch(PyEval_GetBuiltins(), meta))
-        || !install_sig_slot(meta, skey, unit, uint8_t(param_reps.size()), 1u)) {
+    bool           ok        = true;
+    if (gdict && bdict) {
+        Py_BEGIN_CRITICAL_SECTION2(gdict, bdict);
+        if (out.watched_builtins && !range_binding_valid(meta->fn)) ok = false;
+        if (ok) ok = install_sig_slot(meta, skey, unit, uint8_t(param_reps.size()), 1u, epoch);
+        Py_END_CRITICAL_SECTION2();
+    } else {
+        ok = (!out.watched_builtins || range_binding_valid(meta->fn))
+             && install_sig_slot(meta, skey, unit, uint8_t(param_reps.size()), 1u, epoch);
+    }
+    if (!ok) {
         substrate::release_unit_pin(unit);
         return false;
     }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "substrate/prim/ssa_builder.hpp"
 #include "substrate/prim/edge_ownership.hpp"
+#include "substrate/prim/stepper.hpp"
 
 namespace v16::prim {
 
@@ -659,27 +660,12 @@ bool slot_ssa_builder::finalize() noexcept {
             static_cast<uint32_t>(alias_retired_.size()),
             false,
         };
-        subst.compress();
-        subst.resolve_payload_slots({graph_->arg_pool.data(), graph_->arg_pool.size()});
+        if (!apply_subst_to_graph(*graph_, subst)) return false;
         for (auto& bb : graph_->blocks) {
-            subst.resolve_payload_slots(bb.edge_args[0].span());
-            subst.resolve_payload_slots(bb.edge_args[1].span());
-            if (!bb.insts.empty()) {
-                auto& term = graph_->nodes[bb.insts.data[bb.insts.size - 1u]];
-                if (static_cast<prim_op>(term.op) == prim_op::region_jump) {
-                    term.extra_u16 = static_cast<uint16_t>(bb.edge_args[0].size);
-                }
-            }
-        }
-        for (auto& n : graph_->nodes) {
-            remap_node_operands(*graph_, n, [&](uint32_t& v) noexcept { v = subst.lookup(v); });
-        }
-        for (auto& rp : graph_->rep_pairs) {
-            rp.boxed_id   = subst.lookup(rp.boxed_id);
-            rp.unboxed_id = subst.lookup(rp.unboxed_id);
-        }
-        for (auto& ev : graph_->local_events) {
-            if (ev.ssa_val_id != UINT32_MAX) ev.ssa_val_id = subst.lookup(ev.ssa_val_id);
+            if (bb.insts.empty()) continue;
+            auto& term = graph_->nodes[bb.insts.data[bb.insts.size - 1u]];
+            if (static_cast<prim_op>(term.op) == prim_op::region_jump)
+                term.extra_u16 = static_cast<uint16_t>(bb.edge_args[0].size);
         }
     }
 

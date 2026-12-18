@@ -343,58 +343,9 @@ template<typename T>
                     if (n.extra_u16 > vmax_f) vmax_f = n.extra_u16;
                 }
             }
-            for (bool chg = true; chg;) {
-                chg = false;
-                for (uint32_t b : src_dom.rpo) {
-                    const auto& bb    = src_g.blocks[b];
-                    const auto  preds = src_dom.preds_of(b);
-                    for (uint32_t p = 0; b > 0u && !preds.empty() && p < bb.params.size; ++p) {
-                        const uint32_t pid    = bb.params.data[p];
-                        uint16_t       common = UINT16_MAX;
-                        bool           first = true, bad = false;
-                        for (const cfg_edge& e : preds) {
-                            const auto& ea = src_g.blocks[e.pred_bb].edge_args[e.branch_arm];
-                            if (p >= ea.size || ea.data[p] >= src_ncount) {
-                                bad = true;
-                                break;
-                            }
-                            const uint32_t aid = ea.data[p];
-                            if (aid == pid) continue;
-                            if (src_virt_of[aid] == UINT16_MAX
-                                || (!first && src_virt_of[aid] != common)) {
-                                bad = true;
-                                break;
-                            }
-                            common = src_virt_of[aid], first = false;
-                        }
-                        const uint16_t nv = (!bad && !first) ? common : UINT16_MAX;
-                        if (src_virt_of[pid] != nv) src_virt_of[pid] = nv, chg = true;
-                    }
-                    for (uint32_t id : bb.insts.span()) {
-                        const auto& n  = src_g.nodes[id];
-                        const auto  op = static_cast<prim_op>(n.op);
-                        uint16_t    nv = src_virt_of[id];
-                        if (op == prim_op::borrow_pin && n.lhs < src_ncount
-                            && src_virt_of[n.lhs] != UINT16_MAX
-                            && (n.rhs == UINT32_MAX
-                                || (n.rhs < src_ncount
-                                    && src_virt_of[n.rhs] == src_virt_of[n.lhs])))
-                            nv = src_virt_of[n.lhs];
-                        else if (
-                            op == prim_op::retain_ref && n.lhs < src_ncount
-                            && src_virt_of[n.lhs] != UINT16_MAX
-                        )
-                            nv = src_virt_of[n.lhs];
-                        else if (
-                            op == prim_op::select && n.lhs < src_ncount && n.rhs < src_ncount
-                            && src_virt_of[n.lhs] != UINT16_MAX
-                            && src_virt_of[n.lhs] == src_virt_of[n.rhs]
-                        )
-                            nv = src_virt_of[n.lhs];
-                        if (src_virt_of[id] != nv) src_virt_of[id] = nv, chg = true;
-                    }
-                }
-            }
+            propagate_virt_origins_fixpoint(
+                src_g, src_dom.rpo.span(), src_dom.reachable.span(), src_virt_of.span()
+            );
         }
 
         for (uint32_t b = 0; lcnt > 0u && b < src_bcount; ++b) {

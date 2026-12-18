@@ -29,10 +29,8 @@ struct BlockState {
     std::vector<uint8_t>       bound;
 };
 
-constexpr uint8_t OP_RANGE_CALL       = 240;
-constexpr uint8_t OP_RANGE_FOR_ITER   = 241;
-constexpr uint8_t OP_RANGE_STORE_LOAD = 242;
-constexpr uint8_t OP_RANGE_STORE      = 243;
+constexpr uint8_t OP_RANGE_CALL = 240, OP_RANGE_FOR_ITER = 241;
+constexpr uint8_t OP_RANGE_STORE_LOAD = 242, OP_RANGE_STORE = 243;
 
 bool is_cjump(uint8_t op) noexcept { return op == POP_JUMP_IF_FALSE || op == POP_JUMP_IF_TRUE; }
 bool is_bjump(uint8_t op) noexcept {
@@ -127,13 +125,15 @@ bool rewrite_range_loops(
         if (!ok || !fn->func_globals || !PyDict_CheckExact(fn->func_globals) || !fn->func_builtins
             || !PyDict_CheckExact(fn->func_builtins))
             continue;
-        if (PyDict_GetItemWithError(fn->func_globals, rname) || PyErr_Occurred()) {
-            PyErr_Clear();
+        PyObject *gv = nullptr, *bv = nullptr;
+        if (PyDict_GetItemRef(fn->func_globals, rname, &gv) != 0) {
+            Py_XDECREF(gv), PyErr_Clear();
             continue;
         }
-        if (PyDict_GetItemWithError(fn->func_builtins, rname)
-            != reinterpret_cast<PyObject*>(&PyRange_Type))
-            continue;
+        const int  brc = PyDict_GetItemRef(fn->func_builtins, rname, &bv);
+        const bool bok = brc == 1 && bv == reinterpret_cast<PyObject*>(&PyRange_Type);
+        Py_XDECREF(bv), PyErr_Clear();
+        if (!bok) continue;
         if (code[i + 1].op != STORE_FAST_LOAD_FAST && code[i + 1].op != STORE_FAST) continue;
         uint32_t back = 0;
         for (size_t j = i + 1; j < code.size(); ++j)
@@ -145,8 +145,7 @@ bool rewrite_range_loops(
         if (!back || code[i].next + code[i].arg >= clen) continue;
         backs.push_back(back);
         code[i - pfx].op = code[i - 1].op = NOP;
-        code[i - 2].op                    = OP_RANGE_CALL;
-        code[i].op                        = OP_RANGE_FOR_ITER;
+        code[i - 2].op = OP_RANGE_CALL, code[i].op = OP_RANGE_FOR_ITER;
         code[i + 1].op
             = code[i + 1].op == STORE_FAST_LOAD_FAST ? OP_RANGE_STORE_LOAD : OP_RANGE_STORE;
         watched = true;
@@ -186,8 +185,7 @@ struct Lifter {
         if (emit) ssa.write_local(bb32, uint16_t(sl), v.v);
     }
     bool push_loc(BlockState& st, uint32_t sl) {
-        if (sl >= nlocals || !st.bound[sl]) return false;
-        return push(st, rd_loc(st, sl), st.locals[sl]), true;
+        return sl < nlocals && st.bound[sl] && (push(st, rd_loc(st, sl), st.locals[sl]), true);
     }
 
     bool load_const(uint32_t idx, StackVal& out) {
@@ -279,7 +277,6 @@ struct Lifter {
         return push(st, v, lhs.rep), true;
     }
 
-    /// Execute abstract type transfer (emit=false) or SSA IR emission (emit=true) for ins.
     bool step(const Decoded& ins, BlockState& st) {
         const uint32_t a = ins.arg, off = ins.pc * 2u;
         if (emit) {
@@ -299,20 +296,15 @@ struct Lifter {
         case NOT_TAKEN:
         case EXTENDED_ARG:
         case END_FOR: return true;
-        case LOAD_SMALL_INT:
-            push(
-                st,
-                emit ? AnyVal{gb().constant<int64_t>(int64_t(a)).id} : AnyVal{},
-                prim::val_rep::i64
-            );
-            return true;
+        case LOAD_SMALL_INT: {
+            const AnyVal v = emit ? AnyVal{gb().constant<int64_t>(int64_t(a)).id} : AnyVal{};
+            return push(st, v, prim::val_rep::i64), true;
+        }
         case LOAD_CONST: {
             StackVal sv{};
             return load_const(a, sv) && (push(st, sv.v, sv.rep), true);
         }
-        case STORE_FAST:
-            if (a >= nlocals || st.stack.empty()) return false;
-            return wr_loc(st, a, pop(st)), true;
+        case STORE_FAST: return a < nlocals && !st.stack.empty() && (wr_loc(st, a, pop(st)), true);
         case STORE_FAST_STORE_FAST: {
             const uint32_t x = (a >> 4) & 15u, y = a & 15u;
             if (x >= nlocals || y >= nlocals || st.stack.size() < 2u) return false;
@@ -322,8 +314,7 @@ struct Lifter {
         case STORE_FAST_LOAD_FAST: {
             const uint32_t s = (a >> 4) & 15u, l = a & 15u;
             if (s >= nlocals || st.stack.empty()) return false;
-            wr_loc(st, s, pop(st));
-            return push_loc(st, l);
+            return wr_loc(st, s, pop(st)), push_loc(st, l);
         }
         case POP_TOP: return !st.stack.empty() && (pop(st), true);
         case POP_ITER: return st.stack.size() >= 2u && (pop(st), pop(st), true);
@@ -339,21 +330,16 @@ struct Lifter {
             }
             std::vector<StackVal> sv(a);
             for (uint32_t i = 0; i < a; ++i) sv[i] = pop(st);
-            if (ins.op == COPY)
-                sv.push_back(sv.back());
-            else
-                std::swap(sv.front(), sv.back());
+            if (ins.op == SWAP) std::swap(sv.front(), sv.back());
             for (auto it = sv.rbegin(); it != sv.rend(); ++it) push(st, it->v, it->rep);
+            if (ins.op == COPY) push(st, sv.back().v, sv.back().rep);
             return true;
         }
         case OP_RANGE_CALL: {
             if ((a != 1u && a != 2u) || st.stack.size() < a) return false;
-            const auto stop  = pop(st);
-            const auto start = a == 2u ? pop(st) :
-                                         StackVal{
-                                             emit ? AnyVal{gb().constant<int64_t>(0).id} : AnyVal{},
-                                             prim::val_rep::i64
-                                         };
+            const auto   stop  = pop(st);
+            const AnyVal z     = emit ? AnyVal{gb().constant<int64_t>(0).id} : AnyVal{};
+            const auto   start = a == 2u ? pop(st) : StackVal{z, prim::val_rep::i64};
             if (start.rep != prim::val_rep::i64 || stop.rep != prim::val_rep::i64) return false;
             return push(st, start.v, prim::val_rep::i64), push(st, stop.v, prim::val_rep::i64),
                    true;
@@ -393,9 +379,8 @@ struct Lifter {
                 if (x.rep == prim::val_rep::i64) {
                     uint16_t cp = 0;
                     if (!alloc_cp(st, off, {&x, 1u}, cp)) return false;
-                    v = gb().unary<int64_t>(
-                        prim::unary_kind::neg, {x.v.id}, prim::ovf_policy::deopt_on_ovf, cp
-                    );
+                    const auto pol = prim::ovf_policy::deopt_on_ovf;
+                    v              = gb().unary<int64_t>(prim::unary_kind::neg, {x.v.id}, pol, cp);
                 } else {
                     v = gb().unary<double>(prim::unary_kind::neg, {x.v.id});
                 }
@@ -406,13 +391,10 @@ struct Lifter {
             if (st.stack.empty()) return false;
             const auto x = pop(st);
             if (x.rep != prim::val_rep::i64) return false;
-            push(
-                st,
-                emit ? AnyVal{gb().unary<int64_t>(prim::unary_kind::bit_not, {x.v.id}).id} :
-                       AnyVal{},
-                x.rep
-            );
-            return true;
+            const AnyVal v
+                = emit ? AnyVal{gb().unary<int64_t>(prim::unary_kind::bit_not, {x.v.id}).id} :
+                         AnyVal{};
+            return push(st, v, x.rep), true;
         }
         case TO_BOOL:
         case UNARY_NOT: {
@@ -457,11 +439,12 @@ struct Lifter {
                        prim::cmp_pred::gt,
                        prim::cmp_pred::ge};
                 const auto pr = kP[a >> 5];
-                v             = lhs.rep == prim::val_rep::i64 ?
-                                    AnyVal{gb().compare<int64_t>(pr, {lhs.v.id}, {rhs.v.id}).id} :
-                                lhs.rep == prim::val_rep::f64 ?
-                                    AnyVal{gb().compare<double>(pr, {lhs.v.id}, {rhs.v.id}).id} :
-                                    AnyVal{gb().compare<bool>(pr, {lhs.v.id}, {rhs.v.id}).id};
+                if (lhs.rep == prim::val_rep::i64)
+                    v = gb().compare<int64_t>(pr, {lhs.v.id}, {rhs.v.id});
+                else if (lhs.rep == prim::val_rep::f64)
+                    v = gb().compare<double>(pr, {lhs.v.id}, {rhs.v.id});
+                else
+                    v = gb().compare<bool>(pr, {lhs.v.id}, {rhs.v.id});
             }
             return push(st, v, prim::val_rep::bool_), true;
         }
@@ -509,11 +492,8 @@ struct Lifter {
             if (cond.rep != prim::val_rep::bool_) return false;
             if (emit) {
                 const uint32_t t = bb_at(ins.next + a), f = bb_at(ins.next);
-                ssa.emit_branch(
-                    {cond.v.id},
-                    ins.op == POP_JUMP_IF_FALSE ? f : t,
-                    ins.op == POP_JUMP_IF_FALSE ? t : f
-                );
+                const bool     jf = ins.op == POP_JUMP_IF_FALSE;
+                ssa.emit_branch({cond.v.id}, jf ? f : t, jf ? t : f);
                 term = true;
             }
             return true;
@@ -525,7 +505,6 @@ struct Lifter {
 
 }   // namespace
 
-/// Lift supported CPython 3.15 scalar/branch/loop wordcode into verified PrimIR graphs.
 LiftOutput lift_py315_to_prim(
     PyFunctionObject* fn, RepSpan param_reps, bool is_free_threaded, substrate::compile_arena& arena
 ) noexcept {
@@ -588,11 +567,12 @@ LiftOutput lift_py315_to_prim(
     std::vector<int32_t> pc_to_bb(size_t(clen), -1), dense_bb(bcount, -1);
     for (size_t b = 0; b < bcount; ++b) pc_to_bb[leaders[b]] = int32_t(b);
     std::vector<std::vector<const Decoded*>> blocks(bcount);
-    for (const auto& ins : code)
-        blocks[size_t(
-                   std::upper_bound(leaders.begin(), leaders.end(), ins.pc) - leaders.begin() - 1
-               )]
-            .push_back(&ins);
+    for (const auto& ins : code) {
+        const auto bi = size_t(
+            std::upper_bound(leaders.begin(), leaders.end(), ins.pc) - leaders.begin() - 1
+        );
+        blocks[bi].push_back(&ins);
+    }
 
     const auto              nlocals = uint16_t(co->co_nlocals);
     std::vector<BlockState> states(bcount);
