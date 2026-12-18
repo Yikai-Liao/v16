@@ -53,6 +53,9 @@ struct alignas(64) ThreadCallSlot {
     ThreadCallSlot*                        next{nullptr};
 };
 
+extern __thread ThreadCallSlot*      g_tls_slot __attribute__((tls_model("initial-exec")));
+[[nodiscard]] inline ThreadCallSlot* cached_thread_call_slot() noexcept { return g_tls_slot; }
+
 struct DeferredReleaseBatch {
     substrate::compiled_unit* units[64]{};
     size_t                    unit_count{0};
@@ -64,11 +67,17 @@ struct RegistryStats {
 };
 
 [[nodiscard]] ThreadCallSlot& current_thread_call_slot() noexcept;
-[[nodiscard]] bool            membarrier_fast_path_enabled() noexcept;
-void                          drain_deferred_releases(DeferredReleaseBatch& batch) noexcept;
-void                          publish_vectorcall(PyFunctionObject* fn, vectorcallfunc dst) noexcept;
-[[nodiscard]] bool            process_jit_enabled() noexcept;
-[[nodiscard]] bool            process_verification_allowed() noexcept;
+extern bool                   g_membarrier_ok;
+extern std::atomic<bool>      process_enabled, verify_allowed;
+[[nodiscard]] inline bool     membarrier_fast_path_enabled() noexcept { return g_membarrier_ok; }
+[[nodiscard]] inline bool     process_jit_enabled() noexcept {
+    return process_enabled.load(std::memory_order_acquire);
+}
+[[nodiscard]] inline bool process_verification_allowed() noexcept {
+    return verify_allowed.load(std::memory_order_acquire);
+}
+void drain_deferred_releases(DeferredReleaseBatch& batch) noexcept;
+void publish_vectorcall(PyFunctionObject* fn, vectorcallfunc dst) noexcept;
 void set_process_jit_enabled(bool on, int32_t warmup = -1, bool allow_verify = true) noexcept;
 [[nodiscard]] FnMeta* register_process_function(PyFunctionObject* fn) noexcept;
 void                  init_registry_watchers();

@@ -19,6 +19,11 @@
 #endif
 
 namespace v16::py {
+
+__thread ThreadCallSlot* g_tls_slot __attribute__((tls_model("initial-exec"))) = nullptr;
+bool                     g_membarrier_ok                                       = false;
+std::atomic<bool>        process_enabled{false}, verify_allowed{true};
+
 namespace {
 
 constexpr auto acq = std::memory_order_acquire, rel = std::memory_order_release;
@@ -41,18 +46,15 @@ struct WatchSubNode {
     WatchSubNode* next{};
 };
 
-Shard                    shards[16];
-PyMutex                  watch_mu{};
-WatchSubNode*            dict_subs[256]{};
-std::mutex               stub_mu, call_slots_mu;
-FnMeta*                  retired_meta_head = nullptr;
-ThreadCallSlot*          call_slots        = nullptr;
-std::atomic<uint32_t>    next_stripe{0};
-__thread ThreadCallSlot* g_tls_slot __attribute__((tls_model("initial-exec"))) = nullptr;
-bool                     membarrier_ok                                         = false;
-int                      dict_watcher = -1, func_watcher = -1;
-std::atomic<bool>        process_enabled{false}, verify_allowed{true};
-std::atomic<int32_t>     process_warmup{-1};
+Shard                 shards[16];
+PyMutex               watch_mu{};
+WatchSubNode*         dict_subs[256]{};
+std::mutex            stub_mu, call_slots_mu;
+FnMeta*               retired_meta_head = nullptr;
+ThreadCallSlot*       call_slots        = nullptr;
+std::atomic<uint32_t> next_stripe{0};
+int                   dict_watcher = -1, func_watcher = -1;
+std::atomic<int32_t>  process_warmup{-1};
 
 Shard& shard_of(PyFunctionObject* fn) noexcept {
     return shards[(reinterpret_cast<uintptr_t>(fn) >> 4) & 15u];
@@ -266,9 +268,6 @@ struct ThreadSlotReg {
 
 }   // namespace
 
-bool process_jit_enabled() noexcept { return process_enabled.load(acq); }
-bool process_verification_allowed() noexcept { return verify_allowed.load(acq); }
-
 void set_process_jit_enabled(bool on, int32_t warmup, bool allow_verify) noexcept {
     if (warmup >= 0) process_warmup.store(warmup, rlx);
     verify_allowed.store(allow_verify, rel);
@@ -294,8 +293,6 @@ ThreadCallSlot& current_thread_call_slot() noexcept {
     return *(g_tls_slot = &reg.slot);
 }
 
-bool membarrier_fast_path_enabled() noexcept { return membarrier_ok; }
-
 void publish_vectorcall(PyFunctionObject* fn, vectorcallfunc dst) noexcept {
     if (!fn) return;
 #ifdef Py_GIL_DISABLED
@@ -308,7 +305,7 @@ void publish_vectorcall(PyFunctionObject* fn, vectorcallfunc dst) noexcept {
 void drain_deferred_releases(DeferredReleaseBatch& batch) noexcept {
     if (batch.unit_count == 0) return;
 #if defined(__linux__) && defined(SYS_membarrier)
-    if (membarrier_ok)
+    if (g_membarrier_ok)
         (void)syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0);
     else
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -333,7 +330,7 @@ void drain_deferred_releases(DeferredReleaseBatch& batch) noexcept {
 void init_registry_watchers() {
     init_small_int_cache();
 #if defined(__linux__) && defined(SYS_membarrier)
-    membarrier_ok = syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0;
+    g_membarrier_ok = syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0;
 #endif
     for (auto& sh : shards)
         if (sh.entries.bucket_count() == 0) sh.entries.reserve(4096);
