@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -39,9 +40,7 @@ inline constexpr size_t   UNIT_BATCH        = 256u;
 inline constexpr uint32_t INVALID_SUBPAGE   = 0xFFFFFFFFu;
 
 constexpr size_t   align_up(size_t v, size_t a) noexcept { return (v + a - 1u) & ~(a - 1u); }
-constexpr uint32_t base_used(uint32_t idx) noexcept {
-    return idx == 0u ? SLAB_TRAMPOLINE_BYTES : 0u;
-}
+constexpr uint32_t base_used(uint32_t idx) noexcept { return idx ? 0u : SLAB_TRAMPOLINE_BYTES; }
 
 size_t host_page_size() noexcept {
 #if defined(__APPLE__) || defined(__linux__)
@@ -55,6 +54,11 @@ size_t host_page_size() noexcept {
 #endif
 }
 
+void* mmap_anon(size_t bytes, int prot = PROT_READ | PROT_WRITE, int extra = 0) noexcept {
+    void* p = ::mmap(nullptr, bytes, prot, MAP_PRIVATE | MAP_ANONYMOUS | extra, -1, 0);
+    return p == MAP_FAILED ? nullptr : p;
+}
+
 void flush_icache(void* addr, size_t bytes) noexcept {
     if (!bytes) return;
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -66,10 +70,13 @@ void flush_icache(void* addr, size_t bytes) noexcept {
 }
 
 struct alignas(8) eh_frame_record {
-    uint32_t cie_len{20}, cie_id{0};
+    uint32_t cie_len{20};
+    uint32_t cie_id{0};
     uint8_t  cie_body[16]{};
-    uint32_t fde_len{28}, cie_ptr{28};
-    uint64_t pc_begin{0}, pc_range{0};
+    uint32_t fde_len{28};
+    uint32_t cie_ptr{28};
+    uint64_t pc_begin{0};
+    uint64_t pc_range{0};
     uint8_t  fde_tail[8]{};
     uint32_t terminator{0};
 };
@@ -79,8 +86,12 @@ struct code_slab;
 struct code_subpage {
     code_slab*    owner{nullptr};
     code_subpage* next_link{nullptr};
-    uint32_t      idx{0}, used{0}, live_allocs{0};
-    bool          in_freelist{false}, in_prof_quarantine{false}, poisoned{false};
+    uint32_t      idx{0};
+    uint32_t      used{0};
+    uint32_t      live_allocs{0};
+    bool          in_freelist{false};
+    bool          in_prof_quarantine{false};
+    bool          poisoned{false};
 };
 
 struct code_slab {
@@ -90,8 +101,11 @@ struct code_slab {
     pid_t           owner_pid{0};
     int             memfd{-1};
     uint16_t        slab_idx{0};
-    bool            eh_registered{false}, custom_trampoline{false};
-    uint32_t        total_live_allocs{0}, trampoline_live_units{0}, quarantined_subpages{0};
+    bool            eh_registered{false};
+    bool            custom_trampoline{false};
+    uint32_t        total_live_allocs{0};
+    uint32_t        trampoline_live_units{0};
+    uint32_t        quarantined_subpages{0};
     std::mutex      rw_mu{};
     code_slab*      next_slab{nullptr};
     code_subpage    subpages[SUBPAGES_PER_SLAB]{};
@@ -101,11 +115,22 @@ struct unit_slot {
     compiled_unit unit{};
     unit_slot*    next_free{nullptr};
     code_slab*    slab{nullptr};
-    uint32_t      subpage_idx{INVALID_SUBPAGE}, alloc_offset{0}, alloc_bytes{0};
+    uint32_t      subpage_idx{INVALID_SUBPAGE};
+    uint32_t      alloc_offset{0};
+    uint32_t      alloc_bytes{0};
     bool          uses_slab_trampoline{false};
+
+    void clear_alloc() noexcept {
+        uses_slab_trampoline = false;
+        slab                 = nullptr;
+        subpage_idx          = INVALID_SUBPAGE;
+        alloc_offset         = 0u;
+        alloc_bytes          = 0u;
+    }
 };
 static_assert(std::is_standard_layout_v<compiled_unit> && std::is_standard_layout_v<unit_slot>);
 
+/// Reconstruct deopt spill frame from saved register dump and invoke host spill callback.
 extern "C" void v16_run_deopt_spill_trampoline(
     const uint8_t* meta_ptr, uint32_t plan_idx, const uint64_t* reg_dump, const uint8_t* frame_base
 ) noexcept {
@@ -119,16 +144,14 @@ extern "C" void v16_run_deopt_spill_trampoline(
     std::memcpy(&site, sbase + size_t(plan_idx) * sizeof(site), sizeof(site));
     const uint8_t* bbase = sbase + size_t(hdr.site_count) * sizeof(deopt_meta_site);
 
-    v16_val_slot  stk_slots[256]{};
-    size_t        mapped = 0u;
-    v16_val_slot* live   = site.spill_len <= 256u ? stk_slots : nullptr;
-    if (site.spill_len > 256u) {
-        mapped = align_up(size_t(site.spill_len) * sizeof(v16_val_slot), host_page_size());
-        void* mem
-            = ::mmap(nullptr, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (mem == MAP_FAILED) return;
-        live = static_cast<v16_val_slot*>(mem);
-    }
+    v16_val_slot stk_slots[256]{};
+    const size_t mapped
+        = site.spill_len > 256u ?
+              align_up(size_t(site.spill_len) * sizeof(v16_val_slot), host_page_size()) :
+              0u;
+    v16_val_slot* live = mapped ? static_cast<v16_val_slot*>(mmap_anon(mapped)) : stk_slots;
+    if (!live) return;
+
     const bool   x64  = hdr.is_x86_64 != 0u;
     const size_t foff = x64 ? 16u : 32u;
     for (uint16_t i = 0u; i < site.binding_count; ++i) {
@@ -187,7 +210,8 @@ bool write_slab(code_slab& slab, size_t off, const uint8_t* src, size_t bytes) n
     ::pthread_jit_write_protect_np(0);
     std::memcpy(rx, src, bytes);
     ::pthread_jit_write_protect_np(1);
-    return flush_icache(rx, bytes), true;
+    flush_icache(rx, bytes);
+    return true;
 #elif defined(__linux__)
     if (slab.memfd >= 0) {
         for (size_t done = 0; done < bytes;) {
@@ -197,11 +221,13 @@ bool write_slab(code_slab& slab, size_t off, const uint8_t* src, size_t bytes) n
             else if (n >= 0 || errno != EINTR)
                 return false;
         }
-        return flush_icache(rx, bytes), true;
+        flush_icache(rx, bytes);
+        return true;
     }
 #endif
-    const size_t    pg = host_page_size(), st = off & ~(pg - 1u),
-                    len = align_up((off - st) + bytes, pg);
+    const size_t    pg  = host_page_size();
+    const size_t    st  = off & ~(pg - 1u);
+    const size_t    len = align_up((off - st) + bytes, pg);
     std::lock_guard lk(slab.rw_mu);
     if (::mprotect(slab.rx_base + st, len, PROT_READ | PROT_WRITE) != 0) return false;
     std::memcpy(rx, src, bytes);
@@ -223,33 +249,45 @@ void destroy_slab(code_slab* slab) noexcept {
 struct pool_state {
     std::mutex              mu{};
     std::atomic<alloc_mode> mode{alloc_mode::normal};
-    std::atomic<bool>       prof_quarantine{false}, destroyed{false};
+    std::atomic<bool>       prof_quarantine{false};
+    std::atomic<bool>       destroyed{false};
     code_slab*              slab_head{nullptr};
-    code_subpage *          cur_subpage{nullptr}, *free_head{nullptr}, *prof_head{nullptr};
+    code_subpage*           cur_subpage{nullptr};
+    code_subpage*           free_head{nullptr};
+    code_subpage*           prof_head{nullptr};
     unit_slot*              unit_free{nullptr};
-    size_t                  active_slabs{0}, recycled_subpages{0}, quarantined_subpages{0};
-    uint64_t                unit_allocs{0}, unit_reclaims{0};
+    size_t                  active_slabs{0};
+    size_t                  recycled_subpages{0};
+    size_t                  quarantined_subpages{0};
+    uint64_t                unit_allocs{0};
+    uint64_t                unit_reclaims{0};
     uint16_t                next_slab_idx{1};
     pid_t                   pool_pid{0};
 
     void push_free(code_subpage& sp) noexcept {
-        sp.next_link = free_head, sp.in_freelist = true, free_head = &sp;
+        sp.next_link   = std::exchange(free_head, &sp);
+        sp.in_freelist = true;
+    }
+
+    void recycle_sp(code_subpage& sp) noexcept {
+        sp.used = base_used(sp.idx);
+        ++recycled_subpages;
+        if (!sp.in_freelist) push_free(sp);
     }
 
     unit_slot* alloc_slot() noexcept {
         if (!unit_free) {
-            const size_t nb = align_up(UNIT_BATCH * sizeof(unit_slot), host_page_size());
-            void*        mem
-                = ::mmap(nullptr, nb, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (mem == MAP_FAILED) return nullptr;
-            auto* arr = static_cast<unit_slot*>(mem);
+            const size_t nb  = align_up(UNIT_BATCH * sizeof(unit_slot), host_page_size());
+            auto*        arr = static_cast<unit_slot*>(mmap_anon(nb));
+            if (!arr) return nullptr;
             for (size_t i = nb / sizeof(unit_slot); i-- > 0;) {
                 new (&arr[i]) unit_slot();
                 arr[i].next_free = std::exchange(unit_free, &arr[i]);
             }
         }
-        unit_slot* s        = std::exchange(unit_free, unit_free->next_free);
-        return s->next_free = nullptr, s;
+        unit_slot* s = std::exchange(unit_free, unit_free->next_free);
+        s->next_free = nullptr;
+        return s;
     }
 
     code_slab* find_slab(uint16_t idx) const noexcept {
@@ -265,7 +303,8 @@ struct pool_state {
         for (code_subpage** fp = &free_head; *fp;) {
             if ((*fp)->owner == cand) {
                 code_subpage* r = std::exchange(*fp, (*fp)->next_link);
-                r->next_link = nullptr, r->in_freelist = false;
+                r->next_link    = nullptr;
+                r->in_freelist  = false;
             } else {
                 fp = &(*fp)->next_link;
             }
@@ -273,7 +312,8 @@ struct pool_state {
         for (code_slab** sp = &slab_head; *sp; sp = &(*sp)->next_slab) {
             if (*sp == cand) {
                 *sp = std::exchange(cand->next_slab, nullptr);
-                return --active_slabs, cand;
+                --active_slabs;
+                return cand;
             }
         }
         return nullptr;
@@ -282,7 +322,9 @@ struct pool_state {
     ~pool_state() {
         destroyed.store(true, std::memory_order_release);
         std::lock_guard lk(mu);
-        cur_subpage = free_head = prof_head = nullptr;
+        cur_subpage = nullptr;
+        free_head   = nullptr;
+        prof_head   = nullptr;
         while (slab_head) destroy_slab(std::exchange(slab_head, slab_head->next_slab));
         active_slabs = 0;
     }
@@ -296,42 +338,37 @@ pool_state& get_pool() noexcept {
 void ensure_fork() noexcept {
 #if defined(__APPLE__) || defined(__linux__)
     static std::once_flag once;
-    std::call_once(once, [] {
-        ::pthread_atfork(
-            +[] { get_pool().mu.lock(); },
-            +[] { get_pool().mu.unlock(); },
-            +[] { get_pool().mu.unlock(); }
-        );
-    });
+    auto                  lk = +[] { get_pool().mu.lock(); };
+    auto                  ul = +[] { get_pool().mu.unlock(); };
+    std::call_once(once, [&] { ::pthread_atfork(lk, ul, ul); });
 #endif
 }
 
 code_slab* allocate_slab(pid_t pid, uint16_t slab_idx) noexcept {
-    const size_t mb = align_up(sizeof(code_slab), host_page_size());
-    void* meta = ::mmap(nullptr, mb, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (meta == MAP_FAILED) return nullptr;
-    void* rx    = MAP_FAILED;
+    const size_t mb   = align_up(sizeof(code_slab), host_page_size());
+    void*        meta = mmap_anon(mb);
+    if (!meta) return nullptr;
+    void* rx    = nullptr;
     int   memfd = -1;
 #if defined(__APPLE__) && defined(__aarch64__)
-    rx = ::mmap(
-        nullptr,
-        CODE_SLAB_BYTES,
-        PROT_READ | PROT_WRITE | PROT_EXEC,
-        MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT,
-        -1,
-        0
-    );
+    rx = mmap_anon(CODE_SLAB_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_JIT);
 #elif defined(__linux__) && defined(SYS_memfd_create)
     memfd = int(::syscall(SYS_memfd_create, "v16_code_slab", MFD_CLOEXEC));
-    if (memfd >= 0 && ::ftruncate(memfd, off_t(CODE_SLAB_BYTES)) == 0)
-        rx = ::mmap(nullptr, CODE_SLAB_BYTES, PROT_READ | PROT_EXEC, MAP_SHARED, memfd, 0);
-    if (rx == MAP_FAILED && memfd >= 0) (void)::close(memfd), memfd = -1;
+    if (memfd >= 0 && ::ftruncate(memfd, off_t(CODE_SLAB_BYTES)) == 0) {
+        void* m = ::mmap(nullptr, CODE_SLAB_BYTES, PROT_READ | PROT_EXEC, MAP_SHARED, memfd, 0);
+        if (m != MAP_FAILED) rx = m;
+    }
+    if (!rx && memfd >= 0) {
+        (void)::close(memfd);
+        memfd = -1;
+    }
 #else
-    rx = ::mmap(
-        nullptr, CODE_SLAB_BYTES, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0
-    );
+    rx = mmap_anon(CODE_SLAB_BYTES, PROT_READ | PROT_EXEC);
 #endif
-    if (rx == MAP_FAILED) return (void)::munmap(meta, mb), nullptr;
+    if (!rx) {
+        (void)::munmap(meta, mb);
+        return nullptr;
+    }
     auto* slab      = new (meta) code_slab();
     slab->rx_base   = static_cast<uint8_t*>(rx);
     slab->cap       = CODE_SLAB_BYTES;
@@ -342,14 +379,16 @@ code_slab* allocate_slab(pid_t pid, uint16_t slab_idx) noexcept {
         slab->subpages[i] = {slab, nullptr, i, base_used(i), 0, false, false, false};
     alignas(64) uint8_t tramp[SLAB_TRAMPOLINE_BYTES];
     if (!build_deopt_slab_trampoline(host_arch(), tramp)
-        || !write_slab(*slab, 0u, tramp, sizeof(tramp)))
-        return destroy_slab(slab), nullptr;
+        || !write_slab(*slab, 0u, tramp, sizeof(tramp))) {
+        destroy_slab(slab);
+        return nullptr;
+    }
 #if defined(__aarch64__)
     static constexpr uint8_t kCie[16]
-        = {1, 'z', 'R', 0, 4, 0x78, 30, 1, 0, 0x0c, 29, 16, 0x9d, 2, 0x9e, 1};
+        = {1, 'z', 'R', 0, 4, 120, 30, 1, 0, 12, 29, 16, 157, 2, 158, 1};
 #else
     static constexpr uint8_t kCie[16]
-        = {1, 'z', 'R', 0, 1, 0x78, 16, 1, 0, 0x0c, 6, 16, 0x86, 2, 0x90, 1};
+        = {1, 'z', 'R', 0, 1, 120, 16, 1, 0, 12, 6, 16, 134, 2, 144, 1};
 #endif
     std::memcpy(slab->eh_frame.cie_body, kCie, 16);
     slab->eh_frame.pc_begin = reinterpret_cast<uintptr_t>(slab->rx_base);
@@ -370,9 +409,8 @@ void release_subpage(pool_state& p, code_slab& slab, uint32_t idx, code_slab*& r
     if (p.mode.load(std::memory_order_acquire) == alloc_mode::quarantine_poison) {
 #if !defined(__aarch64__) || !defined(__APPLE__)
         if (sp.idx > 0u) {
-            (void)::mprotect(
-                slab.rx_base + size_t(sp.idx) * CODE_SUBPAGE_BYTES, CODE_SUBPAGE_BYTES, PROT_NONE
-            );
+            uint8_t* base = slab.rx_base + size_t(sp.idx) * CODE_SUBPAGE_BYTES;
+            (void)::mprotect(base, CODE_SUBPAGE_BYTES, PROT_NONE);
             sp.poisoned = true;
             return;
         }
@@ -390,13 +428,12 @@ void release_subpage(pool_state& p, code_slab& slab, uint32_t idx, code_slab*& r
         if (!sp.in_prof_quarantine) {
             sp.next_link          = std::exchange(p.prof_head, &sp);
             sp.in_prof_quarantine = true;
-            ++p.quarantined_subpages, ++slab.quarantined_subpages;
+            ++p.quarantined_subpages;
+            ++slab.quarantined_subpages;
         }
         return;
     }
-    sp.used = base_used(sp.idx);
-    ++p.recycled_subpages;
-    if (!sp.in_freelist) p.push_free(sp);
+    p.recycle_sp(sp);
     retired = p.extract_idle(&slab);
 }
 
@@ -420,25 +457,24 @@ void set_profile_quarantine(bool active) noexcept {
         std::lock_guard lk(p.mu);
         p.prof_quarantine.store(active, std::memory_order_release);
         while (!active && p.prof_head) {
-            code_subpage* sp = std::exchange(p.prof_head, p.prof_head->next_link);
-            sp->next_link = nullptr, sp->in_prof_quarantine = false;
+            code_subpage* sp       = std::exchange(p.prof_head, p.prof_head->next_link);
+            sp->next_link          = nullptr;
+            sp->in_prof_quarantine = false;
             if (p.quarantined_subpages) --p.quarantined_subpages;
             if (sp->owner->quarantined_subpages) --sp->owner->quarantined_subpages;
-            if (!sp->poisoned && !sp->live_allocs) {
-                sp->used = base_used(sp->idx);
-                ++p.recycled_subpages;
-                if (!sp->in_freelist) p.push_free(*sp);
-            }
+            if (!sp->poisoned && !sp->live_allocs) p.recycle_sp(*sp);
             if (code_slab* r = p.extract_idle(sp->owner)) r->next_slab = std::exchange(retired, r);
         }
     }
     while (retired) destroy_slab(std::exchange(retired, retired->next_slab));
 }
 
+/// Return true when profiler subpage quarantine is currently enabled.
 bool profile_quarantine_active() noexcept {
     return get_pool().prof_quarantine.load(std::memory_order_acquire);
 }
 
+/// Return offset-0 deopt trampoline RX address for unit u's owning slab.
 uint8_t* slab_trampoline_pc(const compiled_unit* u) noexcept {
     if (!u || !u->slab_idx) return nullptr;
     auto&           p = get_pool();
@@ -448,59 +484,73 @@ uint8_t* slab_trampoline_pc(const compiled_unit* u) noexcept {
 }
 
 /// Emit the per-slab deopt register-save trampoline for arch into out_buf.
-size_t build_deopt_slab_trampoline(
-    TargetArch arch, std::span<uint8_t, SLAB_TRAMPOLINE_BYTES> out_buf
-) noexcept {
+size_t build_deopt_slab_trampoline(TargetArch arch, tramp_sp out_buf) noexcept {
     fill_trap(out_buf.data(), out_buf.size());
     const auto helper = uint64_t(reinterpret_cast<uintptr_t>(&v16_run_deopt_spill_trampoline));
     uint8_t*   p      = out_buf.data();
     size_t     pos    = 0;
+    auto       put    = [&](const void* s, size_t n) noexcept {
+        std::memcpy(p + pos, s, n);
+        pos += n;
+    };
     if (arch == TargetArch::X86_64) {
-        auto put
-            = [&](const uint8_t* s, size_t n) noexcept { std::memcpy(p + pos, s, n), pos += n; };
         auto il  = [&](std::initializer_list<uint8_t> b) noexcept { put(b.begin(), b.size()); };
         auto xmm = [&](uint8_t opc) noexcept {
             for (uint8_t x = 0; x < 16; ++x) {
-                const auto d8 = uint8_t(int8_t(-128 + x * 8)),
-                           mr = uint8_t(0x45u | ((x & 7u) << 3));
-                if (x < 8)
-                    il({0xF2, 0x0F, opc, mr, d8});
-                else
-                    il({0xF2, 0x44, 0x0F, opc, mr, d8});
+                il({0xF2});
+                if (x >= 8) il({0x44});
+                il({0x0F, opc, uint8_t(0x45u | ((x & 7u) << 3)), uint8_t(int8_t(-128 + x * 8))});
             }
         };
-        static constexpr uint8_t kEntry[]
-            = {0x55, 0x48, 0x89, 0xE5, 0x48, 0x81, 0xEC, 0x80, 0, 0, 0};
-        static constexpr uint8_t kArgs[] = {
-            0x4C, 0x89, 0xDF, 0x44, 0x89, 0xD6, 0x48, 0x89, 0xE2, 0x48, 0x8B, 0x4D, 0x00, 0x48, 0xB8
-        };
-        static constexpr uint8_t kPost[] = {
-            0xFF, 0xD0, 0x58, 0x59, 0x5A, 0x48, 0x83, 0xC4, 0x18, 0x5E, 0x5F, 0x41, 0x58, 0x41, 0x59
-        };
-        put(kEntry, sizeof(kEntry));
+        il({0x55, 0x48, 0x89, 0xE5, 0x48, 0x81, 0xEC, 0x80, 0, 0, 0});
         xmm(0x11u);
-        for (int r = 15; r >= 8; --r) il({0x41, uint8_t(0x50 + (r & 7))});
-        for (int r = 7; r >= 0; --r) il({uint8_t(0x50 + r)});
-        put(kArgs, sizeof(kArgs));
-        put(reinterpret_cast<const uint8_t*>(&helper), 8);
-        put(kPost, sizeof(kPost));
+        for (int r = 15; r >= 0; --r) {
+            if (r >= 8) il({0x41});
+            il({uint8_t(0x50 + (r & 7))});
+        }
+        il({0x4C,
+            0x89,
+            0xDF,
+            0x44,
+            0x89,
+            0xD6,
+            0x48,
+            0x89,
+            0xE2,
+            0x48,
+            0x8B,
+            0x4D,
+            0x00,
+            0x48,
+            0xB8});
+        put(&helper, 8);
+        il({0xFF,
+            0xD0,
+            0x58,
+            0x59,
+            0x5A,
+            0x48,
+            0x83,
+            0xC4,
+            0x18,
+            0x5E,
+            0x5F,
+            0x41,
+            0x58,
+            0x41,
+            0x59});
         xmm(0x10u);
         il({0xC9, 0xC3});
         return pos <= SLAB_TRAMPOLINE_BYTES ? pos : 0u;
     }
-    auto put32 = [&](uint32_t w) noexcept { std::memcpy(p + pos, &w, 4), pos += 4; };
+    auto put32 = [&](uint32_t w) noexcept { put(&w, 4); };
     for (uint32_t w : {0xA9BF7BFDu, 0x910003FDu, 0xD10803FFu}) put32(w);
     for (uint32_t k = 0; k < 15u; ++k)
         put32(0xA90003E0u | ((2u * k) << 15) | ((2u * k + 1u) << 10) | (2u * k));
     for (uint32_t k = 0; k < 16u; ++k)
         put32(0x6D0003E0u | ((32u + 2u * k) << 15) | ((2u * k + 1u) << 10) | (2u * k));
-    for (uint32_t w :
-         {0xAA1103E0u,
-          0x2A1003E1u,
-          0x910003E2u,
-          0x910043A3u,
-          0xD2800010u | (uint32_t(helper & 0xFFFFu) << 5)})
-        put32(w);
+    for (uint32_t w : {0xAA1103E0u, 0x2A1003E1u, 0x910003E2u, 0x910043A3u}) put32(w);
+    put32(0xD2800010u | (uint32_t(helper & 0xFFFFu) << 5));
     for (uint32_t hw = 1; hw < 4u; ++hw)
         if (const auto c = uint16_t((helper >> (hw * 16u)) & 0xFFFFu))
             put32(0xF2800010u | (hw << 21) | (uint32_t(c) << 5));
@@ -513,6 +563,7 @@ size_t build_deopt_slab_trampoline(
     return pos <= SLAB_TRAMPOLINE_BYTES ? pos : 0u;
 }
 
+/// Replace offset-0 trampoline bytes on an idle slab for custom testing.
 bool install_slab_trampoline(uint16_t slab_idx, std::span<const uint8_t> code) noexcept {
     if (!slab_idx || code.empty() || code.size() > SLAB_TRAMPOLINE_BYTES) return false;
     ensure_fork();
@@ -526,6 +577,7 @@ bool install_slab_trampoline(uint16_t slab_idx, std::span<const uint8_t> code) n
     return write_slab(*slab, 0u, buf, sizeof(buf)) && (slab->custom_trampoline = true);
 }
 
+/// Snapshot current code pool slab, subpage, and live unit counters.
 code_pool_stats get_code_pool_stats() noexcept {
     ensure_fork();
     auto&           p = get_pool();
@@ -543,40 +595,39 @@ code_pool_stats get_code_pool_stats() noexcept {
     };
 }
 
-bool attach_callee_dependencies(
-    compiled_unit* caller, std::span<compiled_unit* const> callees
-) noexcept {
+/// Pin and attach up to 8 direct callee compiled_unit dependencies to caller.
+bool attach_callee_dependencies(compiled_unit* caller, unit_sp callees) noexcept {
     if (!caller || caller->callee_count || callees.size() > 8u) return false;
+    constexpr auto acq = std::memory_order_acquire;
+    constexpr auto rlx = std::memory_order_relaxed;
     compiled_unit* held[8]{};
     uint32_t       epochs[8]{};
     uint8_t        n = 0;
     for (compiled_unit* c : callees) {
         if (!c || c == caller || std::find(held, held + n, c) != held + n) continue;
-        uint32_t pins = c->detached.load(std::memory_order_acquire) ?
-                            0u :
-                            c->pin_count.load(std::memory_order_relaxed);
-        while (pins
-               && !c->pin_count.compare_exchange_weak(
-                   pins, pins + 1u, std::memory_order_acquire, std::memory_order_relaxed
-               )) {}
-        if (!pins || c->detached.load(std::memory_order_acquire)) {
+        uint32_t pins = c->detached.load(acq) ? 0u : c->pin_count.load(rlx);
+        while (pins && !c->pin_count.compare_exchange_weak(pins, pins + 1u, acq, rlx)) {}
+        if (!pins || c->detached.load(acq)) {
             if (pins) release_unit_pin(c);
             for (uint8_t i = 0; i < n; ++i) release_unit_pin(held[i]);
             return false;
         }
-        held[n] = c, epochs[n++] = c->unit_epoch.load(std::memory_order_acquire);
+        held[n]     = c;
+        epochs[n++] = c->unit_epoch.load(acq);
     }
     std::memcpy(caller->callees, held, n * sizeof(compiled_unit*));
     std::memcpy(caller->callee_epochs, epochs, n * sizeof(uint32_t));
-    return caller->callee_count = n, true;
+    caller->callee_count = n;
+    return true;
 }
 
+/// Return true if all direct callee units attached to caller remain live at matching epochs.
 bool callees_still_attached(const compiled_unit* caller) noexcept {
     if (!caller) return false;
+    constexpr auto acq = std::memory_order_acquire;
     for (uint8_t i = 0; i < caller->callee_count; ++i) {
         const auto* c = caller->callees[i];
-        if (!c || c->detached.load(std::memory_order_acquire)
-            || c->unit_epoch.load(std::memory_order_acquire) != caller->callee_epochs[i])
+        if (!c || c->detached.load(acq) || c->unit_epoch.load(acq) != caller->callee_epochs[i])
             return false;
     }
     return true;
@@ -593,8 +644,10 @@ void release_unit_pin(compiled_unit* u) noexcept {
     if (p.destroyed.load(std::memory_order_acquire)) return;
     compiled_unit* deps[8]{};
     const uint8_t  dep_n = std::exchange(u->callee_count, 0u);
-    for (uint8_t i = 0; i < dep_n; ++i)
-        deps[i] = std::exchange(u->callees[i], nullptr), u->callee_epochs[i] = 0;
+    for (uint8_t i = 0; i < dep_n; ++i) {
+        deps[i]             = std::exchange(u->callees[i], nullptr);
+        u->callee_epochs[i] = 0u;
+    }
     for (uint8_t i = 0; i < dep_n; ++i) release_unit_pin(deps[i]);
 
     code_slab* retired = nullptr;
@@ -607,10 +660,10 @@ void release_unit_pin(compiled_unit* u) noexcept {
                 --slot->slab->trampoline_live_units;
             release_subpage(p, *slot->slab, slot->subpage_idx, retired);
         }
-        slot->uses_slab_trampoline = false, slot->slab = nullptr,
-        slot->subpage_idx  = INVALID_SUBPAGE;
-        slot->alloc_offset = slot->alloc_bytes = 0;
-        u->subpage_base = nullptr, u->entry_count = 0, u->entry_ptrs[0] = nullptr;
+        slot->clear_alloc();
+        u->subpage_base  = nullptr;
+        u->entry_count   = 0u;
+        u->entry_ptrs[0] = nullptr;
         if (p.pool_pid == ::getpid()) ++p.unit_reclaims;
         slot->next_free = std::exchange(p.unit_free, slot);
     }
@@ -618,14 +671,15 @@ void release_unit_pin(compiled_unit* u) noexcept {
 }
 
 /// Materialize one CompiledArtifact into a W^X slab subpage with 64B-aligned entry point.
-compiled_unit* acquire_compiled_unit(std::span<const code_entry_spec> entries) noexcept {
+compiled_unit* acquire_compiled_unit(entry_sp entries) noexcept {
     if (entries.size() != 1u) return nullptr;
     const code_entry_spec&  spec = entries[0];
     const CompiledArtifact* art  = spec.artifact;
     if (!art || !art->ok() || art->arch != host_arch() || art->raw_buffer.empty()
         || art->entry_offset > art->raw_buffer.size())
         return nullptr;
-    const size_t pad = (64u - (art->entry_offset & 63u)) & 63u, entry_off = pad + art->entry_offset;
+    const size_t pad         = (64u - (art->entry_offset & 63u)) & 63u;
+    const size_t entry_off   = pad + art->entry_offset;
     const size_t alloc_bytes = align_up(pad + art->raw_buffer.size(), 64u);
     if (alloc_bytes > CODE_SUBPAGE_BYTES - SLAB_TRAMPOLINE_BYTES) return nullptr;
     for (uint32_t rel : art->tramp_relocs)
@@ -634,20 +688,29 @@ compiled_unit* acquire_compiled_unit(std::span<const code_entry_spec> entries) n
             return nullptr;
 
     ensure_fork();
-    const pid_t   pid  = ::getpid();
-    auto&         p    = get_pool();
-    unit_slot*    slot = nullptr;
-    code_slab*    slab = nullptr;
-    code_subpage* sp   = nullptr;
-    bool          warm = false, restore_tramp = false;
-    size_t        off = 0u;
+    const pid_t   pid           = ::getpid();
+    auto&         p             = get_pool();
+    unit_slot*    slot          = nullptr;
+    code_slab*    slab          = nullptr;
+    code_subpage* sp            = nullptr;
+    bool          warm          = false;
+    bool          restore_tramp = false;
+    size_t        off           = 0u;
     {
         std::lock_guard lk(p.mu);
         if (p.pool_pid && p.pool_pid != pid) {
-            p.cur_subpage = p.free_head = p.prof_head = nullptr;
-            p.slab_head = nullptr, p.active_slabs = p.quarantined_subpages = 0, p.pool_pid = pid;
+            p.cur_subpage          = nullptr;
+            p.free_head            = nullptr;
+            p.prof_head            = nullptr;
+            p.slab_head            = nullptr;
+            p.active_slabs         = 0u;
+            p.quarantined_subpages = 0u;
+            p.pool_pid             = pid;
         }
-        if (!p.pool_pid) p.pool_pid = pid, warm = true;
+        if (!p.pool_pid) {
+            p.pool_pid = pid;
+            warm       = true;
+        }
         if (!(slot = p.alloc_slot())) return nullptr;
         const bool excl   = p.mode.load(std::memory_order_acquire) == alloc_mode::quarantine_poison;
         auto       compat = [&](code_subpage* c) noexcept {
@@ -658,8 +721,9 @@ compiled_unit* acquire_compiled_unit(std::span<const code_entry_spec> entries) n
         sp = (!excl && compat(p.cur_subpage)) ? p.cur_subpage : nullptr;
         for (code_subpage** fp = &p.free_head; !sp && *fp; fp = &(*fp)->next_link) {
             if (compat(*fp)) {
-                sp            = std::exchange(*fp, (*fp)->next_link);
-                sp->next_link = nullptr, sp->in_freelist = false;
+                sp              = std::exchange(*fp, (*fp)->next_link);
+                sp->next_link   = nullptr;
+                sp->in_freelist = false;
             }
         }
         if (!sp) {
@@ -684,7 +748,8 @@ compiled_unit* acquire_compiled_unit(std::span<const code_entry_spec> entries) n
         }
         off = size_t(sp->idx) * CODE_SUBPAGE_BYTES + sp->used;
         sp->used += uint32_t(alloc_bytes);
-        ++sp->live_allocs, ++slab->total_live_allocs;
+        ++sp->live_allocs;
+        ++slab->total_live_allocs;
     }
     if (warm) warm_sym_arena();
 
@@ -727,7 +792,7 @@ compiled_unit* acquire_compiled_unit(std::span<const code_entry_spec> entries) n
             std::lock_guard lk(p.mu);
             if (slot->uses_slab_trampoline && slab->trampoline_live_units)
                 --slab->trampoline_live_units;
-            slot->uses_slab_trampoline = false;
+            slot->clear_alloc();
             release_subpage(p, *slab, sp->idx, retired);
             slot->next_free = std::exchange(p.unit_free, slot);
         }
@@ -738,8 +803,10 @@ compiled_unit* acquire_compiled_unit(std::span<const code_entry_spec> entries) n
     compiled_unit& u  = slot->unit;
     uint32_t       ep = u.unit_epoch.load(std::memory_order_relaxed) + 1u;
     if (!ep) ep = 1u;
-    slot->slab = slab, slot->subpage_idx = sp->idx;
-    slot->alloc_offset = uint32_t(off), slot->alloc_bytes = uint32_t(alloc_bytes);
+    slot->slab           = slab;
+    slot->subpage_idx    = sp->idx;
+    slot->alloc_offset   = uint32_t(off);
+    slot->alloc_bytes    = uint32_t(alloc_bytes);
     u.expected_dep_epoch = 0u;
     u.detached.store(0u, std::memory_order_relaxed);
     u.subpage_count          = 1u;
@@ -753,17 +820,7 @@ compiled_unit* acquire_compiled_unit(std::span<const code_entry_spec> entries) n
     u.reclaim_ctx            = nullptr;
     u.on_reclaim             = nullptr;
     const auto pc0           = reinterpret_cast<uintptr_t>(u.entry_ptrs[0]);
-    u.sym_record_id          = register_sym_record(
-        {pc0,
-         pc0 + art->code_size(),
-         spec.symbol_name,
-         spec.filename,
-         spec.pc_locs,
-         spec.prim_locs,
-         spec.epilogue_offset,
-         spec.prologue_bytes,
-         spec.epilogue_bytes}
-    );
+    u.sym_record_id          = register_sym_record(pc0, pc0 + art->code_size(), spec);
     {
         std::lock_guard lk(p.mu);
         ++p.unit_allocs;

@@ -16,8 +16,9 @@
 
 namespace v16::substrate {
 
-inline constexpr int32_t  UNIT_FRAME_OFFSET = 16;
-inline constexpr uint32_t CODE_SLAB_BYTES = 2u << 20, CODE_SUBPAGE_BYTES = 64u << 10;
+inline constexpr int32_t  UNIT_FRAME_OFFSET     = 16;
+inline constexpr uint32_t CODE_SLAB_BYTES       = 2u << 20;
+inline constexpr uint32_t CODE_SUBPAGE_BYTES    = 64u << 10;
 inline constexpr uint32_t SLAB_TRAMPOLINE_BYTES = 256u;
 inline constexpr uint8_t  MAX_UNIT_ENTRIES      = 1u;
 
@@ -31,38 +32,43 @@ using unit_reclaim_fn = void (*)(void* ctx) noexcept;
 
 /// Process-lifetime type-stable unit header; only subpage_base recycles on retirement.
 struct compiled_unit {
-    std::atomic<uint32_t> pin_count{0}, unit_epoch{0};
+    std::atomic<uint32_t> pin_count{0};
+    std::atomic<uint32_t> unit_epoch{0};
     uint32_t              expected_dep_epoch{0};
     std::atomic<uint8_t>  detached{0};
     compiled_unit*        callees[8]{};
     uint32_t              callee_epochs[8]{};
-    uint8_t               callee_count{0}, subpage_count{1};
+    uint8_t               callee_count{0};
+    uint8_t               subpage_count{1};
     uint16_t              slab_idx{0};
     uint8_t*              subpage_base{nullptr};
-    uint32_t              sym_record_id{0}, code_bytes{0};
+    uint32_t              sym_record_id{0};
+    uint32_t              code_bytes{0};
     prim::compile_metrics metrics{};
     void*                 entry_ptrs[MAX_UNIT_ENTRIES]{};
-    uint8_t               entry_count{0}, pad_u8[3]{};
+    uint8_t               entry_count{0};
+    uint8_t               pad_u8[3]{};
     void*                 reclaim_ctx{nullptr};
     unit_reclaim_fn       on_reclaim{nullptr};
 };
 
+using unit_sp = std::span<compiled_unit* const>;
+
 void               release_unit_pin(compiled_unit* u) noexcept;
-[[nodiscard]] bool attach_callee_dependencies(
-    compiled_unit* caller, std::span<compiled_unit* const> callees
-) noexcept;
+[[nodiscard]] bool attach_callee_dependencies(compiled_unit* caller, unit_sp callees) noexcept;
 [[nodiscard]] bool callees_still_attached(const compiled_unit* caller) noexcept;
 
 /// Lock-free pin acquisition over type-stable unit headers across concurrent retirement.
 [[nodiscard]] inline compiled_unit* try_pin_unit(const std::atomic<compiled_unit*>& slot) noexcept {
-    constexpr auto acq = std::memory_order_acquire, rlx = std::memory_order_relaxed;
-    for (compiled_unit* u = slot.load(acq); u != nullptr;) {
-        if (u->detached.load(acq) == 0u) {
-            const uint32_t epoch = u->unit_epoch.load(acq);
-            for (uint32_t c = u->pin_count.load(rlx); c != 0u;) {
+    constexpr auto acq = std::memory_order_acquire;
+    constexpr auto rlx = std::memory_order_relaxed;
+    for (compiled_unit* u = slot.load(acq); u;) {
+        if (!u->detached.load(acq)) {
+            const uint32_t ep = u->unit_epoch.load(acq);
+            for (uint32_t c = u->pin_count.load(rlx); c;) {
                 if (u->pin_count.compare_exchange_weak(c, c + 1u, acq, rlx)) {
-                    if (slot.load(acq) == u && u->unit_epoch.load(acq) == epoch
-                        && u->detached.load(acq) == 0u)
+                    if (slot.load(acq) == u && u->unit_epoch.load(acq) == ep
+                        && !u->detached.load(acq))
                         return u;
                     release_unit_pin(u);
                     break;
@@ -76,20 +82,6 @@ void               release_unit_pin(compiled_unit* u) noexcept;
     return nullptr;
 }
 
-struct sym_reg_desc {
-    uint64_t                        start_pc{0}, end_pc{0};
-    std::string_view                qualname{}, filename{};
-    std::span<const prim::pc_loc>   pc_locs{};
-    std::span<const prim::prim_loc> prim_locs{};
-    uint32_t                        epilogue_offset{0};
-    uint16_t                        prologue_bytes{0}, epilogue_bytes{0};
-};
-
-[[nodiscard]] uint64_t clock_monotonic_ns() noexcept;
-void                   warm_sym_arena() noexcept;
-[[nodiscard]] uint32_t register_sym_record(const sym_reg_desc& desc) noexcept;
-void                   mark_sym_unloaded(uint32_t sym_record_id) noexcept;
-
 struct code_entry_spec {
     const CompiledArtifact*         artifact{nullptr};
     std::string_view                symbol_name{};
@@ -98,25 +90,34 @@ struct code_entry_spec {
     std::span<const prim::pc_loc>   pc_locs{};
     std::span<const prim::prim_loc> prim_locs{};
     uint32_t                        epilogue_offset{0};
-    uint16_t                        prologue_bytes{0}, epilogue_bytes{0};
+    uint16_t                        prologue_bytes{0};
+    uint16_t                        epilogue_bytes{0};
 };
+
+[[nodiscard]] uint64_t clock_monotonic_ns() noexcept;
+void                   warm_sym_arena() noexcept;
+[[nodiscard]] uint32_t register_sym_record(
+    uint64_t s, uint64_t e, const code_entry_spec& d
+) noexcept;
+void mark_sym_unloaded(uint32_t sym_record_id) noexcept;
 
 struct code_pool_stats {
-    size_t   subpage_bytes{CODE_SUBPAGE_BYTES}, active_slabs{0};
-    size_t   recycled_subpages{0}, quarantined_subpages{0};
-    uint64_t unit_allocs{0}, unit_reclaims{0}, live_units{0};
+    size_t   subpage_bytes{CODE_SUBPAGE_BYTES};
+    size_t   active_slabs{0};
+    size_t   recycled_subpages{0};
+    size_t   quarantined_subpages{0};
+    uint64_t unit_allocs{0};
+    uint64_t unit_reclaims{0};
+    uint64_t live_units{0};
 };
 
-[[nodiscard]] compiled_unit* acquire_compiled_unit(
-    std::span<const code_entry_spec> entries
-) noexcept;
-[[nodiscard]] uint8_t* slab_trampoline_pc(const compiled_unit* u) noexcept;
-[[nodiscard]] bool     install_slab_trampoline(
-    uint16_t slab_idx, std::span<const uint8_t> code
-) noexcept;
-[[nodiscard]] size_t build_deopt_slab_trampoline(
-    TargetArch arch, std::span<uint8_t, SLAB_TRAMPOLINE_BYTES> out_buf
-) noexcept;
+using entry_sp = std::span<const code_entry_spec>;
+using tramp_sp = std::span<uint8_t, SLAB_TRAMPOLINE_BYTES>;
+
+[[nodiscard]] compiled_unit* acquire_compiled_unit(entry_sp entries) noexcept;
+[[nodiscard]] uint8_t*       slab_trampoline_pc(const compiled_unit* u) noexcept;
+[[nodiscard]] bool   install_slab_trampoline(uint16_t idx, std::span<const uint8_t> c) noexcept;
+[[nodiscard]] size_t build_deopt_slab_trampoline(TargetArch arch, tramp_sp out_buf) noexcept;
 [[nodiscard]] code_pool_stats get_code_pool_stats() noexcept;
 
 }   // namespace v16::substrate

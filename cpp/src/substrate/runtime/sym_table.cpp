@@ -22,29 +22,38 @@ struct sym_state {
     std::mutex      mu;
     uint8_t*        arena{nullptr};
     v16_sym_record* records{nullptr};
-    size_t          used{0}, count{0}, live_count{0};
+    size_t          used{0};
+    size_t          count{0};
+    size_t          live_count{0};
 
     bool ensure_mapped() noexcept {
         if (arena) return true;
-        constexpr int kFl = MAP_PRIVATE | MAP_ANONYMOUS;
-        void* mem = ::mmap(nullptr, MAX_SYM_BYTES + REC_BYTES, PROT_READ | PROT_WRITE, kFl, -1, 0);
-        if (mem == MAP_FAILED) return false;
-        records = static_cast<v16_sym_record*>(mem);
-        arena   = static_cast<uint8_t*>(mem) + REC_BYTES;
+        constexpr int fl = MAP_PRIVATE | MAP_ANONYMOUS;
+        void* m = ::mmap(nullptr, MAX_SYM_BYTES + REC_BYTES, PROT_READ | PROT_WRITE, fl, -1, 0);
+        if (m == MAP_FAILED) return false;
+        records = static_cast<v16_sym_record*>(m);
+        arena   = static_cast<uint8_t*>(m) + REC_BYTES;
         return true;
     }
 
     void recycle() noexcept {
-        if (!live_count && !profile_quarantine_active()) used = count = 0u;
+        if (!live_count && !profile_quarantine_active()) {
+            used  = 0u;
+            count = 0u;
+        }
     }
 
     void* alloc(size_t bytes, size_t align) noexcept {
         if (!bytes || !ensure_mapped()) return nullptr;
-        size_t off = (used + align - 1u) & ~(align - 1u);
-        if (off > MAX_SYM_BYTES || bytes > MAX_SYM_BYTES - off) {
+        auto fit = [&]() noexcept {
+            const size_t off = (used + align - 1u) & ~(align - 1u);
+            return (off <= MAX_SYM_BYTES && bytes <= MAX_SYM_BYTES - off) ? off : SIZE_MAX;
+        };
+        size_t off = fit();
+        if (off == SIZE_MAX) {
             recycle();
-            off = (used + align - 1u) & ~(align - 1u);
-            if (off > MAX_SYM_BYTES || bytes > MAX_SYM_BYTES - off) return nullptr;
+            off = fit();
+            if (off == SIZE_MAX) return nullptr;
         }
         used = off + bytes;
         return arena + off;
@@ -59,7 +68,7 @@ struct sym_state {
     }
 
     template<typename T>
-    T* dup_span(std::span<const T> sp) noexcept {
+    T* dup(std::span<const T> sp) noexcept {
         if (sp.empty()) return nullptr;
         auto* dst = static_cast<T*>(alloc(sp.size_bytes(), alignof(T)));
         if (dst) std::memcpy(dst, sp.data(), sp.size_bytes());
@@ -89,8 +98,9 @@ void ensure_fork() noexcept {
 /// Read process monotonic clock in nanoseconds.
 uint64_t clock_monotonic_ns() noexcept {
     struct timespec ts{};
-    if (::clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
-    return uint64_t(ts.tv_sec) * 1000000000ULL + uint64_t(ts.tv_nsec);
+    return ::clock_gettime(CLOCK_MONOTONIC, &ts) == 0 ?
+               uint64_t(ts.tv_sec) * 1000000000ULL + uint64_t(ts.tv_nsec) :
+               0ULL;
 }
 
 /// Pre-map symbol record table and string arena for zero-malloc compilation paths.
@@ -102,25 +112,24 @@ void warm_sym_arena() noexcept {
 }
 
 /// Register one JIT code symbol record and return its 1-based handle.
-uint32_t register_sym_record(const sym_reg_desc& d) noexcept {
-    if (!d.start_pc || d.end_pc <= d.start_pc) return 0u;
+uint32_t register_sym_record(uint64_t s_pc, uint64_t e_pc, const code_entry_spec& d) noexcept {
+    if (!s_pc || e_pc <= s_pc) return 0u;
     ensure_fork();
     auto&           st = get_sym();
     std::lock_guard lk(st.mu);
     if (!st.ensure_mapped()) return 0u;
-    if (st.count >= MAX_SYM_RECS) {
-        st.recycle();
-        if (st.count >= MAX_SYM_RECS) return 0u;
-    }
-    auto* pcl = st.dup_span<v16_pc_loc>(d.pc_locs);
-    auto* prl = st.dup_span<v16_prim_loc>(d.prim_locs);
+    if (st.count >= MAX_SYM_RECS) st.recycle();
+    if (st.count >= MAX_SYM_RECS) return 0u;
+    auto* pcl = st.dup<v16_pc_loc>(d.pc_locs);
+    auto* prl = st.dup<v16_prim_loc>(d.prim_locs);
     if ((!d.pc_locs.empty() && !pcl) || (!d.prim_locs.empty() && !prl)) return 0u;
+    const char*    qn  = st.intern(d.symbol_name);
+    const char*    fn  = st.intern(d.filename);
     const uint32_t npc = pcl ? uint32_t(d.pc_locs.size()) : 0u;
     const uint32_t npr = prl ? uint32_t(d.prim_locs.size()) : 0u;
-    const char *   qn = st.intern(d.qualname), *fn = st.intern(d.filename);
     st.records[st.count++]
-        = {d.start_pc,
-           d.end_pc,
+        = {s_pc,
+           e_pc,
            clock_monotonic_ns(),
            0,
            qn,
