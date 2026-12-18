@@ -40,10 +40,8 @@ struct slot_binding {
     val_rep  rep        = val_rep::void_;
 };
 
-[[nodiscard]] uint32_t encode_slot_map(
-    prim_graph& g, std::span<const slot_binding> bindings
-) noexcept;
-[[nodiscard]] bool decode_slot_map(
+[[nodiscard]] uint32_t encode_slot_map(prim_graph& g, std::span<const slot_binding> b) noexcept;
+[[nodiscard]] bool     decode_slot_map(
     std::span<const uint8_t> stream, uint32_t offset, uint16_t count, std::span<slot_binding> out
 ) noexcept;
 
@@ -51,7 +49,10 @@ struct slot_binding {
 [[nodiscard]] inline bool decode_cp_slots(
     const prim_graph& g, const cutpoint_desc& cp, substrate::arena_vec<slot_binding>& sb
 ) noexcept {
-    if (cp.slot_count == 0u) return sb.clear(), true;
+    if (cp.slot_count == 0u) {
+        sb.clear();
+        return true;
+    }
     return sb.resize_uninit(cp.slot_count)
            && decode_slot_map(
                g.slot_map_bytes.span(), cp.slot_map_offset, cp.slot_count, sb.span()
@@ -118,22 +119,22 @@ struct resume_result {
 };
 
 struct resume_host {
-    void*     ctx                                                             = nullptr;
-    uint64_t* virt_handles                                                    = nullptr;
-    bool      entry_is_post_call                                              = false;
+    using node_sp                = std::span<const uint32_t>;
+    using slot_sp                = std::span<const val_slot>;
+    using rep_sp                 = std::span<const val_rep>;
+    void*     ctx                = nullptr;
+    uint64_t* virt_handles       = nullptr;
+    bool      entry_is_post_call = false;
     int (*on_local_event)(void*, const local_event&, val_slot*, step_cursor*) = nullptr;
-    int (*on_host_prim)(
-        void*, uint32_t, const prim_node&, std::span<const uint32_t>, val_slot*, step_cursor*
-    )                                                                                   = nullptr;
+    int (*on_host_prim)(void*, uint32_t, const prim_node&, node_sp, val_slot*, step_cursor*)
+        = nullptr;
     int (*on_lock_cs)(void*, uint16_t, uint64_t, uint64_t, step_cursor*)                = nullptr;
     int (*on_unlock_cs)(void*, uint16_t, step_cursor*)                                  = nullptr;
     void (*on_release_span)(void*, uint8_t, step_cursor*)                               = nullptr;
     int (*on_materialize_virt)(void*, const virt_obj_plan&, const val_slot*, uint64_t*) = nullptr;
-    int (*on_host_block_action)(void*, uint16_t, uint32_t, val_slot*, uint32_t*)        = nullptr;
     int (*on_try_enter_block)(void*, uint32_t, const val_slot*, step_cursor*)           = nullptr;
-    int (*on_return)(void*, std::span<const val_slot>, std::span<const val_rep>, uint64_t*)
-        = nullptr;
-    int (*on_unhandled_exc)(void*, uint32_t) = nullptr;
+    int (*on_return)(void*, slot_sp, rep_sp, uint64_t*)                                 = nullptr;
+    int (*on_unhandled_exc)(void*, uint32_t)                                            = nullptr;
 };
 
 [[nodiscard]] const prim_graph* freeze_prim_graph(const prim_graph& src) noexcept;

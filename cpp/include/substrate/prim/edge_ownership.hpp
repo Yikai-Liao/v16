@@ -67,7 +67,8 @@ struct bitword_view {
 [[nodiscard]] inline bitword_view alloc_bitwords(substrate::compile_arena& a, uint32_t n) noexcept {
     auto         b = a.alloc_array<uint64_t>((size_t(n) + 63u) >> 6u);
     bitword_view v{b, b.empty() ? 0u : n};
-    return v.clear(), v;
+    v.clear();
+    return v;
 }
 
 struct payload_subst_table {
@@ -84,7 +85,8 @@ struct payload_subst_table {
         substrate::compile_arena& a, uint32_t n
     ) noexcept {
         payload_subst_table t{};
-        return t.init(a.alloc_array<uint32_t>(n), a.alloc_array<uint32_t>(n)), t;
+        t.init(a.alloc_array<uint32_t>(n), a.alloc_array<uint32_t>(n));
+        return t;
     }
     [[nodiscard]] uint32_t lookup(uint32_t id) const noexcept {
         if (id >= next.size()) return id;
@@ -96,7 +98,10 @@ struct payload_subst_table {
         if (from_id >= next.size() || to_id >= next.size() || next[from_id] != from_id
             || rep == from_id || retired_count >= retired.size())
             return false;
-        return next[from_id] = rep, retired[retired_count++] = from_id, compressed = false, true;
+        next[from_id]            = rep;
+        retired[retired_count++] = from_id;
+        compressed               = false;
+        return true;
     }
     void compress() noexcept {
         for (uint32_t i = retired_count; i > 0; --i)
@@ -112,6 +117,7 @@ struct payload_subst_table {
 /// Visit every mutable SSA operand reference inside n.
 template<typename Fn>
 void remap_node_operands(prim_graph& g, prim_node& n, Fn&& fn) noexcept {
+    using enum prim_op;
     auto v = [&](uint32_t& s) noexcept {
         if (s != UINT32_MAX) fn(s);
     };
@@ -120,36 +126,36 @@ void remap_node_operands(prim_graph& g, prim_node& n, Fn&& fn) noexcept {
             for (uint16_t k = 0; k < cnt; ++k) v(g.arg_pool[off + k]);
     };
     switch (prim_op(n.op)) {
-    case prim_op::constant:
-    case prim_op::depend_watch:
-    case prim_op::safepoint_poll:
-    case prim_op::deopt_continue:
-    case prim_op::region_jump: break;
-    case prim_op::unary:
-    case prim_op::cast:
-    case prim_op::unbox:
-    case prim_op::box:
-    case prim_op::guard_pred:
-    case prim_op::retain_ref:
-    case prim_op::release_ref:
-    case prim_op::critical_exit:
-    case prim_op::region_branch:
-    case prim_op::span_acquire:
-    case prim_op::span_release: v(n.lhs); break;
-    case prim_op::guard_epoch:
+    case constant:
+    case depend_watch:
+    case safepoint_poll:
+    case deopt_continue:
+    case region_jump: break;
+    case unary:
+    case cast:
+    case unbox:
+    case box:
+    case guard_pred:
+    case retain_ref:
+    case release_ref:
+    case critical_exit:
+    case region_branch:
+    case span_acquire:
+    case span_release: v(n.lhs); break;
+    case guard_epoch:
         v(n.lhs);
         if (guard_epoch_has_ssa_rhs(n)) v(n.rhs);
         break;
-    case prim_op::binary:
-    case prim_op::divmod_floor:
-    case prim_op::compare:
-    case prim_op::load_field:
-    case prim_op::borrow_pin:
-    case prim_op::critical_enter:
+    case binary:
+    case divmod_floor:
+    case compare:
+    case load_field:
+    case borrow_pin:
+    case critical_enter:
         v(n.lhs);
         v(n.rhs);
         break;
-    case prim_op::select: {
+    case select: {
         uint32_t c = unpack_node_aux_u32(n);
         v(c);
         pack_node_aux_u32(n, c);
@@ -157,20 +163,20 @@ void remap_node_operands(prim_graph& g, prim_node& n, Fn&& fn) noexcept {
         v(n.rhs);
         break;
     }
-    case prim_op::store_field:
-    case prim_op::load_indexed:
+    case store_field:
+    case load_indexed:
         v(n.lhs);
         if (n.extra_u16 == 0u)
             v(n.rhs);
         else
             pool(n.rhs, n.extra_u16);
         break;
-    case prim_op::store_indexed:
-    case prim_op::commit_virt: v(n.lhs); [[fallthrough]];
-    case prim_op::call_direct:
-    case prim_op::call_frame_pure: pool(n.rhs, n.extra_u16); break;
-    case prim_op::stream_kernel: v(n.rhs); [[fallthrough]];
-    case prim_op::alloc_virt: pool(n.lhs, n.extra_u16); break;
+    case store_indexed:
+    case commit_virt: v(n.lhs); [[fallthrough]];
+    case call_direct:
+    case call_frame_pure: pool(n.rhs, n.extra_u16); break;
+    case stream_kernel: v(n.rhs); [[fallthrough]];
+    case alloc_virt: pool(n.lhs, n.extra_u16); break;
     }
 }
 
@@ -192,20 +198,21 @@ inline constexpr uint32_t K_LATTICE_TOP = UINT32_MAX - 1u, K_LATTICE_BOT = UINT3
 
 /// Return true and populate cp_out when node n carries a cutpoint descriptor index.
 [[nodiscard]] constexpr bool node_has_cutpoint(const prim_node& n, uint16_t& cp_out) noexcept {
+    using enum prim_op;
     cp_out = n.aux_id;
     switch (prim_op(n.op)) {
-    case prim_op::divmod_floor:
-    case prim_op::unbox:
-    case prim_op::guard_pred:
-    case prim_op::guard_epoch:
-    case prim_op::safepoint_poll:
-    case prim_op::deopt_continue:
-    case prim_op::span_acquire:
-    case prim_op::call_direct: return true;
-    case prim_op::unary:
-    case prim_op::binary: return ovf_policy(n.policy) != ovf_policy::wrap;
-    case prim_op::cast: return cast_kind(n.subop) == cast_kind::narrow_checked;
-    case prim_op::call_frame_pure: return pure_call_eff(n.subop) != pure_call_eff::pure_total;
+    case divmod_floor:
+    case unbox:
+    case guard_pred:
+    case guard_epoch:
+    case safepoint_poll:
+    case deopt_continue:
+    case span_acquire:
+    case call_direct: return true;
+    case unary:
+    case binary: return ovf_policy(n.policy) != ovf_policy::wrap;
+    case cast: return cast_kind(n.subop) == cast_kind::narrow_checked;
+    case call_frame_pure: return pure_call_eff(n.subop) != pure_call_eff::pure_total;
     default: return false;
     }
 }
@@ -247,7 +254,13 @@ inline void propagate_virt_origins_fixpoint(
     std::span<uint16_t>       virt_of
 ) noexcept {
     const auto ncount = uint32_t(virt_of.size());
-    for (bool chg = true; chg;) {
+    bool       chg    = true;
+    auto       set_v  = [&](uint32_t id, uint16_t nv) noexcept {
+        if (virt_of[id] == nv) return;
+        virt_of[id] = nv;
+        chg         = true;
+    };
+    while (chg) {
         chg = false;
         for (const uint32_t b : rpo) {
             const auto& bb = g.blocks[b];
@@ -267,8 +280,7 @@ inline void propagate_virt_origins_fixpoint(
                     common = virt_of[ea[p]];
                     first  = false;
                 }
-                const uint16_t nv = (!first && ok) ? common : UINT16_MAX;
-                if (virt_of[pid] != nv) virt_of[pid] = nv, chg = true;
+                set_v(pid, (!first && ok) ? common : UINT16_MAX);
             }
             for (const uint32_t id : bb.insts.span()) {
                 if (id >= ncount) continue;
@@ -288,7 +300,7 @@ inline void propagate_virt_origins_fixpoint(
                     && virt_of[n.lhs] != UINT16_MAX && virt_of[n.lhs] == virt_of[n.rhs]
                 )
                     nv = virt_of[n.lhs];
-                if (virt_of[id] != nv) virt_of[id] = nv, chg = true;
+                set_v(id, nv);
             }
         }
     }

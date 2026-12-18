@@ -225,14 +225,15 @@ struct pod_list {
     [[nodiscard]] bool push(substrate::compile_arena& arena, const T& v) noexcept {
         if (size == cap) {
             const uint32_t next = cap == 0u ? 4u : cap * 2u;
-            if (next <= cap) return arena.mark_oom(), false;
+            if (next <= cap) return arena.fail_oom();
             auto buf = arena.alloc_array<T>(next);
             if (buf.empty()) return false;
             if (size > 0u) std::memcpy(buf.data(), data, size * sizeof(T));
             data = buf.data();
             cap  = next;
         }
-        return data[size++] = v, true;
+        data[size++] = v;
+        return true;
     }
     void erase_at(uint32_t idx) noexcept {
         if (idx >= size) return;
@@ -247,7 +248,7 @@ struct prim_block {
     pod_list<uint32_t> params{}, insts{}, edge_args[2]{};
     pod_list<cfg_edge> in_edges{};
     uint32_t           ev_begin = 0, ev_end = 0;
-    uint16_t           flags = 0, host_act_id = UINT16_MAX;
+    uint16_t           flags = 0, pad_u16 = 0;
 };
 static_assert(std::is_trivially_copyable_v<prim_block>);
 
@@ -278,7 +279,7 @@ struct prim_graph {
     [[nodiscard]] bool ensure_block(uint32_t bb) noexcept {
         if (is_frozen || oom()) return false;
         if (bb < blocks.size()) return true;
-        return bb < UINT16_MAX ? blocks.resize(size_t(bb) + 1u, {}) : (arena->mark_oom(), false);
+        return bb < UINT16_MAX ? blocks.resize(size_t(bb) + 1u, {}) : arena->fail_oom();
     }
     [[nodiscard]] uint32_t add_node(const prim_node& n, prim_loc loc) noexcept {
         if (is_frozen || oom() || nodes.size() >= UINT32_MAX - 1u) {
@@ -329,8 +330,10 @@ struct prim_graph {
         const bool rp = op == prim_op::store_indexed || op == prim_op::commit_virt
                         || op == prim_op::call_direct || op == prim_op::call_frame_pure
                         || op == prim_op::store_field || op == prim_op::load_indexed;
-        if (!lp && !rp)
-            return ok ? (*ok = true, std::span<const uint32_t>{}) : std::span<const uint32_t>{};
+        if (!lp && !rp) {
+            if (ok) *ok = true;
+            return {};
+        }
         const bool min_ok = op != prim_op::store_indexed || n.extra_u16 >= 2u;
         const auto sp     = n.extra_u16 ? node_args(lp ? n.lhs : n.rhs, n.extra_u16) :
                                           std::span<const uint32_t>{};
@@ -345,8 +348,8 @@ struct prim_graph {
         return (op == prim_op::store_indexed && sp.size() >= 2u) ? sp[1] : UINT32_MAX;
     }
     [[nodiscard]] std::span<const uint32_t> edge_args(uint32_t bb, uint8_t arm = 0) const noexcept {
-        return (bb < blocks.size() && arm <= 1u) ? blocks[bb].edge_args[arm].span() :
-                                                   std::span<const uint32_t>{};
+        if (bb >= blocks.size() || arm > 1u) return {};
+        return blocks[bb].edge_args[arm].span();
     }
     [[nodiscard]] uint32_t intern_const(const val_slot& slot, val_rep rep) noexcept {
         if (is_frozen || oom()) return 0u;
@@ -379,7 +382,10 @@ struct prim_graph {
             0,
             tb
         };
-        if (emit_inst(tb, rj, locs[tid]) == UINT32_MAX) return blocks[tb].in_edges = {}, UINT32_MAX;
+        if (emit_inst(tb, rj, locs[tid]) == UINT32_MAX) {
+            blocks[tb].in_edges = {};
+            return UINT32_MAX;
+        }
         blocks[tb].flags                                       = PRIM_BB_SEALED;
         blocks[tb].edge_args[0]                                = ea;
         blocks[pred].edge_args[arm]                            = {};

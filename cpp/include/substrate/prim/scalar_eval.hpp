@@ -86,14 +86,14 @@ template<typename F>
     if (m == F{0}) return std::copysign(F{0}, b);
     return (!std::isnan(m) && ((b < F{0}) != (m < F{0}))) ? (m + b) : m;
 }
-[[nodiscard]] inline double floordiv_f64_nonzero(double a, double b) noexcept {
+[[nodiscard]] inline double floordiv_f64_nonzero(double a, double b) {
     return floordiv_fp_nonzero(a, b);
 }
-[[nodiscard]] inline double mod_f64_nonzero(double a, double b) noexcept {
-    return mod_fp_nonzero(a, b);
-}
+[[nodiscard]] inline double  mod_f64_nonzero(double a, double b) { return mod_fp_nonzero(a, b); }
 [[nodiscard]] constexpr bool try_i64_to_f64_exact(int64_t x, double& f) noexcept {
-    return x >= -MAX_EXACT_F64_INT && x <= MAX_EXACT_F64_INT && (f = static_cast<double>(x), true);
+    if (x < -MAX_EXACT_F64_INT || x > MAX_EXACT_F64_INT) return false;
+    f = static_cast<double>(x);
+    return true;
 }
 
 /// Evaluate one pure scalar primitive without Python runtime state.
@@ -150,10 +150,10 @@ template<typename F>
     return err(domain_err);
 }
 
-[[nodiscard]] inline scalar_eval_res floor_f64_to_i64(double x) noexcept {
+[[nodiscard]] inline scalar_eval_res floor_f64_to_i64(double x) {
     return eval_scalar_prim(scalar_op::floor_f64_to_i64, {.f64 = x});
 }
-[[nodiscard]] inline scalar_eval_res ceil_f64_to_i64(double x) noexcept {
+[[nodiscard]] inline scalar_eval_res ceil_f64_to_i64(double x) {
     return eval_scalar_prim(scalar_op::ceil_f64_to_i64, {.f64 = x});
 }
 [[nodiscard]] bool        eval_mixed_cmp(scalar_cmp pred, int64_t lhs_i64, double rhs_f64) noexcept;

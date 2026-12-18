@@ -26,14 +26,8 @@ struct sym_state {
 
     bool ensure_mapped() noexcept {
         if (arena) return true;
-        void* mem = ::mmap(
-            nullptr,
-            MAX_SYM_BYTES + REC_BYTES,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS,
-            -1,
-            0
-        );
+        constexpr int kFl = MAP_PRIVATE | MAP_ANONYMOUS;
+        void* mem = ::mmap(nullptr, MAX_SYM_BYTES + REC_BYTES, PROT_READ | PROT_WRITE, kFl, -1, 0);
         if (mem == MAP_FAILED) return false;
         records = static_cast<v16_sym_record*>(mem);
         arena   = static_cast<uint8_t*>(mem) + REC_BYTES;
@@ -52,14 +46,16 @@ struct sym_state {
             off = (used + align - 1u) & ~(align - 1u);
             if (off > MAX_SYM_BYTES || bytes > MAX_SYM_BYTES - off) return nullptr;
         }
-        return used = off + bytes, arena + off;
+        used = off + bytes;
+        return arena + off;
     }
 
     const char* intern(std::string_view sv) noexcept {
         auto* dst = static_cast<char*>(alloc(sv.size() + 1u, 1u));
         if (!dst) return "";
         if (!sv.empty()) std::memcpy(dst, sv.data(), sv.size());
-        return dst[sv.size()] = '\0', dst;
+        dst[sv.size()] = '\0';
+        return dst;
     }
 
     template<typename T>
@@ -79,13 +75,11 @@ sym_state& get_sym() noexcept {
 void ensure_fork() noexcept {
 #if defined(__APPLE__) || defined(__linux__)
     static std::once_flag once;
-    std::call_once(once, [] {
+    auto                  lk = +[] { get_sym().mu.lock(); };
+    auto                  ul = +[] { get_sym().mu.unlock(); };
+    std::call_once(once, [&] {
         (void)get_sym();
-        ::pthread_atfork(
-            +[] { get_sym().mu.lock(); },
-            +[] { get_sym().mu.unlock(); },
-            +[] { get_sym().mu.unlock(); }
-        );
+        ::pthread_atfork(lk, ul, ul);
     });
 #endif
 }
@@ -95,9 +89,8 @@ void ensure_fork() noexcept {
 /// Read process monotonic clock in nanoseconds.
 uint64_t clock_monotonic_ns() noexcept {
     struct timespec ts{};
-    return ::clock_gettime(CLOCK_MONOTONIC, &ts) == 0 ?
-               uint64_t(ts.tv_sec) * 1000000000ULL + uint64_t(ts.tv_nsec) :
-               0ULL;
+    if (::clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
+    return uint64_t(ts.tv_sec) * 1000000000ULL + uint64_t(ts.tv_nsec);
 }
 
 /// Pre-map symbol record table and string arena for zero-malloc compilation paths.
@@ -124,13 +117,14 @@ uint32_t register_sym_record(const sym_reg_desc& d) noexcept {
     if ((!d.pc_locs.empty() && !pcl) || (!d.prim_locs.empty() && !prl)) return 0u;
     const uint32_t npc = pcl ? uint32_t(d.pc_locs.size()) : 0u;
     const uint32_t npr = prl ? uint32_t(d.prim_locs.size()) : 0u;
+    const char *   qn = st.intern(d.qualname), *fn = st.intern(d.filename);
     st.records[st.count++]
         = {d.start_pc,
            d.end_pc,
            clock_monotonic_ns(),
            0,
-           st.intern(d.qualname),
-           st.intern(d.filename),
+           qn,
+           fn,
            pcl,
            prl,
            npc,
@@ -138,7 +132,8 @@ uint32_t register_sym_record(const sym_reg_desc& d) noexcept {
            d.epilogue_offset,
            d.prologue_bytes,
            d.epilogue_bytes};
-    return ++st.live_count, uint32_t(st.count);
+    ++st.live_count;
+    return uint32_t(st.count);
 }
 
 /// Stamp unload timestamp onto a 1-based symbol record when its unit retires.

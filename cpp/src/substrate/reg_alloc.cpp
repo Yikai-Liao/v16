@@ -109,6 +109,15 @@ const char* fmt_err(compile_arena& a, const char* fb, const char* fmt, Args... a
     return s ? s : fb;
 }
 
+bool fail_at(const char*& err, compile_arena& a, const char* code, uint32_t i) noexcept {
+    return err = fmt_err(a, code, "%s_AT_%u", code, i), false;
+}
+bool fail_vat(
+    const char*& err, compile_arena& a, const char* code, uint16_t v, uint32_t i
+) noexcept {
+    return err = fmt_err(a, code, "%s_V%u_AT_%u", code, v, i), false;
+}
+
 bool heads_lbl(const MachProgram& p, uint32_t s, uint32_t e, uint16_t lbl) noexcept {
     const uint32_t lim = std::min(e, uint32_t(p.insts.size()));
     for (uint32_t k = s; k < lim && p.insts[k].op == MachOp::Label; ++k)
@@ -116,8 +125,9 @@ bool heads_lbl(const MachProgram& p, uint32_t s, uint32_t e, uint16_t lbl) noexc
     return false;
 }
 
+/// Partition basic blocks into hot-first, cold-tail order with fallthrough jump elision.
 void build_layout(const MachProgram& p, arena_vec<LayoutBlock>& out) noexcept {
-    const uint32_t ninst = uint32_t(p.insts.size());
+    const auto ninst = uint32_t(p.insts.size());
     if (!ninst) return;
     struct Raw {
         uint32_t s, e;
@@ -126,9 +136,8 @@ void build_layout(const MachProgram& p, arena_vec<LayoutBlock>& out) noexcept {
     };
     arena_vec<Raw> raw(p.arena());
     auto           push = [&](uint32_t s, uint32_t e) noexcept {
-        const uint16_t l
-            = p.insts[s].op == MachOp::Label ? p.insts[s].target_label : uint16_t{0xFFFFu};
-        bool c = false;
+        const uint16_t l = p.insts[s].op == MachOp::Label ? p.insts[s].target_label : 0xFFFFu;
+        bool           c = false;
         for (uint32_t k = s; !raw.empty() && k < e && !c; ++k) c = marks_cold(p.insts[k]);
         return raw.push_back({s, e, l, c, is_uncond(p.insts[e - 1u].op)});
     };
@@ -147,16 +156,14 @@ void build_layout(const MachProgram& p, arena_vec<LayoutBlock>& out) noexcept {
             if (raw[b].cold == (pass == 1) && !ord.push_back(b)) return;
 
     for (size_t i = 0; i < ord.size(); ++i) {
-        const size_t b = ord[i];
-        uint32_t     e = raw[b].e;
-        uint16_t     f = 0xFFFFu;
-        if (raw[b].uncond && e > raw[b].s && p.insts[e - 1u].op == MachOp::Jump
-            && i + 1u < ord.size()
+        const size_t b    = ord[i];
+        uint32_t     e    = raw[b].e;
+        uint16_t     f    = 0xFFFFu;
+        const bool   next = i + 1u < ord.size();
+        if (raw[b].uncond && e > raw[b].s && p.insts[e - 1u].op == MachOp::Jump && next
             && heads_lbl(p, raw[ord[i + 1u]].s, raw[ord[i + 1u]].e, p.insts[e - 1u].target_label))
             --e;
-        else if (
-            !raw[b].uncond && b + 1u < raw.size() && !(i + 1u < ord.size() && ord[i + 1u] == b + 1u)
-        )
+        else if (!raw[b].uncond && b + 1u < raw.size() && !(next && ord[i + 1u] == b + 1u))
             f = raw[b + 1u].lbl;
         if (!out.push_back({raw[b].s, e, f, raw[b].cold})) return;
     }
@@ -184,7 +191,7 @@ struct VRegMeta {
 };
 
 CallSaveMasks abi_saved(
-    const MachProgram& p, const RuntimeArchSpec& sp, CompileOptions o, const MachInst& ins
+    const MachProgram& p, const ArchSpec& sp, CompileOptions o, const MachInst& ins
 ) noexcept {
     if (!(o.allow_pmost_abi && ins.is_pmost_call))
         return {sp.callee_saved_gpr_mask, sp.callee_saved_fpr_mask};
@@ -196,16 +203,17 @@ CallSaveMasks abi_saved(
     return {sp.pmost_saved_gpr_mask & ~am, 0u};
 }
 
+/// Construct basic blocks, call-instruction table, and natural loop nesting weights.
 bool build_cfg(
-    const MachProgram&     p,
-    const RuntimeArchSpec& sp,
-    arena_vec<CfgBlock>&   bbs,
-    arena_vec<uint32_t>&   l2b,
-    arena_vec<uint32_t>*   calls,
-    PreCfg&                out
+    const MachProgram&   p,
+    const ArchSpec&      sp,
+    arena_vec<CfgBlock>& bbs,
+    arena_vec<uint32_t>& l2b,
+    arena_vec<uint32_t>* calls,
+    PreCfg&              out
 ) noexcept {
-    const uint32_t ninst = uint32_t(p.insts.size());
-    out                  = {};
+    const auto ninst = uint32_t(p.insts.size());
+    out              = {};
     if (!l2b.resize(p.num_labels, INVALID_BB)) return false;
     uint32_t bs = 0u;
     for (uint32_t i = 0u; i < ninst; ++i) {
@@ -219,9 +227,9 @@ bool build_cfg(
             uint32_t cg = 0u, cf = 0u;
             for (uint16_t av : p.call_args_of(ins))
                 p.vreg_bank(av) == VRegBank::Fpr64 ? ++cf : ++cg;
-            const uint32_t sa = (cg > sp.num_arg_gprs ? cg - sp.num_arg_gprs : 0u)
-                                + (cf > sp.num_arg_fprs ? cf - sp.num_arg_fprs : 0u);
-            out.max_out_args  = std::max(out.max_out_args, sa);
+            const uint32_t eg = cg > sp.num_arg_gprs ? cg - sp.num_arg_gprs : 0u;
+            const uint32_t ef = cf > sp.num_arg_fprs ? cf - sp.num_arg_fprs : 0u;
+            out.max_out_args  = std::max(out.max_out_args, eg + ef);
         }
         if (is_branch(ins.op) || is_uncond(ins.op)) {
             if (!bbs.push_back({bs, i + 1u})) return false;
@@ -230,7 +238,7 @@ bool build_cfg(
     }
     if (bs < ninst && !bbs.push_back({bs, ninst})) return false;
 
-    const uint32_t nb = uint32_t(bbs.size());
+    const auto nb = uint32_t(bbs.size());
     for (uint32_t b = 0u; b < nb; ++b)
         for (uint32_t k = bbs[b].start; k < bbs[b].end; ++k) {
             const auto& ins = p.insts[k];
@@ -247,31 +255,32 @@ bool build_cfg(
             if (tb != INVALID_BB)
                 (bb.succ0 == INVALID_BB ? bb.succ0 : (bb.succ0 != tb ? bb.succ1 : bb.succ0)) = tb;
         }
-        if (calls) {
+        if (calls)
             for (uint32_t s : {bb.succ0, bb.succ1})
                 if (s <= b)
                     for (uint32_t k = s; k <= b; ++k)
                         if (bbs[k].loop_depth < 4u) ++bbs[k].loop_depth;
-        }
     }
     out.bbs = bbs.span();
     if (calls) out.calls = calls->span();
     return true;
 }
 
+/// Assign physical registers for one bank (GPR or FPR) in priority order.
 void alloc_bank(
-    bool                      fp_pool,
-    const uint8_t*            regs,
-    uint8_t                   nregs,
-    uint32_t                  cmask,
-    uint32_t&                 used_c,
+    bool                      fp,
+    const ArchSpec&           sp,
     std::span<const uint16_t> order,
     std::span<const VRegMeta> m,
     arena_vec<OccNode>&       occ,
     AllocPlan&                plan
 ) noexcept {
-    const uint32_t pmask = reg_mask(regs, nregs);
-    const VRegBank want  = fp_pool ? VRegBank::Fpr64 : VRegBank::Gpr64;
+    const uint8_t* regs   = fp ? sp.alloc_fprs.data() : sp.alloc_gprs.data();
+    const uint8_t  nregs  = fp ? sp.num_alloc_fprs : sp.num_alloc_gprs;
+    const uint32_t cmask  = fp ? sp.callee_saved_fpr_mask : sp.callee_saved_gpr_mask;
+    uint32_t&      used_c = fp ? plan.used_callee_fpr : plan.used_callee_gpr;
+    const uint32_t pmask  = reg_mask(regs, nregs);
+    const VRegBank want   = fp ? VRegBank::Fpr64 : VRegBank::Gpr64;
     int32_t        head[32];
     std::fill_n(head, 32, -1);
     occ.clear();
@@ -283,8 +292,9 @@ void alloc_bank(
         return true;
     };
     auto commit = [&](uint16_t v, uint8_t ch) noexcept {
-        plan.vregs[v].phys_reg = ch, plan.vregs[v].spilled = false;
-        const auto nid = int32_t(occ.size());
+        plan.vregs[v].phys_reg = ch;
+        plan.vregs[v].spilled  = false;
+        const auto nid         = int32_t(occ.size());
         if (!occ.push_back({m[v].ev_s, m[v].ev_e, head[ch]})) return false;
         head[ch] = nid;
         if ((cmask >> ch) & 1u) used_c |= 1u << ch;
@@ -302,9 +312,9 @@ void alloc_bank(
         auto& vi = plan.vregs[v];
         if (vi.bank != want) continue;
         const auto&    mv = m[v];
-        const uint32_t hc = mv.hot_xc, hp = fp_pool ? 0u : mv.hot_pm;
-        const uint32_t clob = fp_pool ? ~0u : mv.pm_clob, safe = ~cmask & ~clob;
-        const uint32_t forb = fp_pool ? 0u : mv.forb;
+        const uint32_t hc = mv.hot_xc, hp = fp ? 0u : mv.hot_pm;
+        const uint32_t clob = fp ? ~0u : mv.pm_clob, safe = ~cmask & ~clob;
+        const uint32_t forb = fp ? 0u : mv.forb;
         int            ch = -1, hint = -1;
         for (uint16_t p : {mv.csrc, mv.cpeer})
             if (hint < 0 && p != kInvalidVReg && !plan.vregs[p].spilled
@@ -312,9 +322,8 @@ void alloc_bank(
                 hint = plan.vregs[p].phys_reg;
         if (hint < 0 && mv.pref >= 0) hint = mv.pref;
         if (hint >= 0) {
-            const bool hc_reg = ((cmask >> hint) & 1u) != 0u;
-            const bool ok
-                = hc ? (hc_reg || !cmask) : (hp ? (!hc_reg && ((safe >> hint) & 1u)) : !hc_reg);
+            const bool hcr = ((cmask >> hint) & 1u) != 0u;
+            const bool ok  = hc ? (hcr || !cmask) : (hp ? (!hcr && ((safe >> hint) & 1u)) : !hcr);
             if (ok && can_use(uint8_t(hint), mv.ev_s, mv.ev_e, forb)) ch = hint;
         }
         if (ch < 0 && hc) ch = pick(cmask, mv.ev_s, mv.ev_e, forb);
@@ -326,20 +335,20 @@ void alloc_bank(
         if (ch < 0) ch = pick(cmask, mv.ev_s, mv.ev_e, forb);
         if (ch >= 0) {
             if (!commit(v, uint8_t(ch))) return;
-        } else {
-            vi.spilled = true;
-            if (mv.remat != K_NO_REMAT)
-                plan.remat_def[v] = mv.remat, vi.spill_offset = -1;
-            else
-                spilled_real = true;
+            continue;
         }
+        vi.spilled = true;
+        if (mv.remat != K_NO_REMAT)
+            plan.remat_def[v] = mv.remat, vi.spill_offset = -1;
+        else
+            spilled_real = true;
     }
     if (!spilled_real) return;
     for (uint16_t v : order) {
         auto& vi = plan.vregs[v];
         if (vi.bank != want || !vi.spilled || plan.is_remat(v)) continue;
         const auto&    mv   = m[v];
-        const uint32_t forb = fp_pool ? 0u : mv.forb;
+        const uint32_t forb = fp ? 0u : mv.forb;
         int            ch   = pick(used_c, mv.ev_s, mv.ev_e, forb);
         if (ch < 0 && (!mv.hot_xc || mv.weight > mv.hot_xc * 2u))
             ch = pick(~cmask, mv.ev_s, mv.ev_e, forb);
@@ -347,16 +356,13 @@ void alloc_bank(
     }
 }
 
+/// Compute backward liveness, coalescing hints, remat defs, register assignment, and call saves.
 void alloc_with_cfg(
-    const MachProgram&     p,
-    const RuntimeArchSpec& sp,
-    CompileOptions         o,
-    const PreCfg&          pre,
-    AllocPlan&             plan
+    const MachProgram& p, const ArchSpec& sp, CompileOptions o, const PreCfg& pre, AllocPlan& plan
 ) noexcept {
     compile_arena& a     = p.arena();
     const uint16_t nv    = p.num_vregs;
-    const uint32_t ninst = uint32_t(p.insts.size());
+    const auto     ninst = uint32_t(p.insts.size());
     if (!plan.vregs.resize_uninit(nv) || !plan.remat_def.resize(nv, K_NO_REMAT)
         || !plan.call_saves.resize_zeroed(ninst))
         return;
@@ -370,21 +376,18 @@ void alloc_with_cfg(
     plan.max_out_stack_args = pre.max_out_args;
     if (!nv) return;
 
-    const size_t   words = (size_t(nv) + 63u) / 64u, ncalls = pre.calls.size();
-    const auto     bbs = pre.bbs;
-    const uint32_t nb  = uint32_t(bbs.size());
+    const size_t words = (size_t(nv) + 63u) / 64u, ncalls = pre.calls.size();
+    const auto   bbs = pre.bbs;
+    const auto   nb  = uint32_t(bbs.size());
     if (size_t(nb) > (MAX_SZ - 1u - ncalls) / 3u
         || (3u * size_t(nb) + 1u + ncalls) > MAX_SZ / words)
         return a.mark_oom();
     auto buf = a.alloc_array<uint64_t>((3u * size_t(nb) + 1u + ncalls) * words);
     if (buf.empty()) return;
     std::memset(buf.data(), 0, buf.size_bytes());
-    const size_t    grid  = size_t(nb) * words;
-    uint64_t* const buse  = buf.data();
-    uint64_t* const bkill = buse + grid;
-    uint64_t* const bin   = bkill + grid;
-    uint64_t* const cur   = bin + grid;
-    uint64_t* const clive = cur + words;
+    const size_t grid = size_t(nb) * words;
+    uint64_t *   buse = buf.data(), *bkill = buse + grid, *bin = bkill + grid;
+    uint64_t *   cur = bin + grid, *clive = cur + words;
 
     for (uint32_t b = 0; b < nb; ++b) {
         uint64_t *ur = &buse[size_t(b) * words], *kr = &bkill[size_t(b) * words];
@@ -418,16 +421,15 @@ void alloc_with_cfg(
     arena_vec<uint16_t> order(a);
     if (!m.resize(nv, VRegMeta{ninst * 2u + 2u}) || !order.reserve(nv)) return;
     auto touch = [&](uint16_t v, uint32_t i, uint32_t ev) noexcept {
-        if (v < nv) {
-            plan.vregs[v].live_start = std::min(plan.vregs[v].live_start, i);
-            plan.vregs[v].live_end   = std::max(plan.vregs[v].live_end, i);
-            m[v].ev_s                = std::min(m[v].ev_s, ev);
-            m[v].ev_e                = std::max(m[v].ev_e, ev);
-        }
+        if (v >= nv) return;
+        plan.vregs[v].live_start = std::min(plan.vregs[v].live_start, i);
+        plan.vregs[v].live_end   = std::max(plan.vregs[v].live_end, i);
+        m[v].ev_s                = std::min(m[v].ev_s, ev);
+        m[v].ev_e                = std::max(m[v].ev_e, ev);
     };
     auto add_w = [&](uint16_t v, uint32_t w) noexcept {
         if (v < nv && w)
-            m[v].weight = std::min<uint64_t>(uint64_t(m[v].weight) + w, UINT32_MAX / 2u);
+            m[v].weight = uint32_t(std::min<uint64_t>(uint64_t(m[v].weight) + w, UINT32_MAX / 2u));
     };
     for (uint8_t k = 0; k < p.num_params && k < nv; ++k) {
         ++m[k].defs, add_w(k, 1u);
@@ -443,12 +445,10 @@ void alloc_with_cfg(
         const uint32_t wb = bb.is_cold ? 0u : LOOP_WT[bb.loop_depth];
         cbase             = ce;
         fill_out(b);
-        each_live(&bin[size_t(b) * words], words, nv, kInvalidVReg, [&](uint16_t v) {
-            touch(v, bb.start, bb.start * 2u);
-        });
-        each_live(cur, words, nv, kInvalidVReg, [&](uint16_t v) {
-            touch(v, bb.end - 1u, (bb.end - 1u) * 2u + 1u);
-        });
+        auto t_in  = [&](uint16_t v) { touch(v, bb.start, bb.start * 2u); };
+        auto t_out = [&](uint16_t v) { touch(v, bb.end - 1u, (bb.end - 1u) * 2u + 1u); };
+        each_live(&bin[size_t(b) * words], words, nv, kInvalidVReg, t_in);
+        each_live(cur, words, nv, kInvalidVReg, t_out);
 
         for (uint32_t i = bb.end; i-- > bb.start;) {
             const auto& ins = p.insts[i];
@@ -494,7 +494,8 @@ void alloc_with_cfg(
             if (ins.dst < nv) {
                 touch(ins.dst, i, i * 2u + 1u);
                 add_w(ins.dst, wb);
-                ++m[ins.dst].defs, m[ins.dst].sdef = i;
+                ++m[ins.dst].defs;
+                m[ins.dst].sdef = i;
                 bclr(cur, ins.dst, nv);
             }
             each_use(p, ins, [&](uint16_t u) {
@@ -538,35 +539,14 @@ void alloc_with_cfg(
         const uint32_t pb = m[b].remat != K_NO_REMAT ? m[b].weight / 4u : m[b].weight;
         if (pa != pb) return pa > pb;
         const bool xa = (m[a].hot_xc + m[a].hot_pm) > 0u, xb = (m[b].hot_xc + m[b].hot_pm) > 0u;
-        if (xa != xb) return xa > xb;
-        return m[a].ev_s != m[b].ev_s ? m[a].ev_s < m[b].ev_s : a < b;
+        return xa != xb ? xa > xb : (m[a].ev_s != m[b].ev_s ? m[a].ev_s < m[b].ev_s : a < b);
     });
 
     arena_vec<OccNode> occ(a);
     if (!occ.reserve(nv)) return;
-    alloc_bank(
-        false,
-        sp.alloc_gprs.data(),
-        sp.num_alloc_gprs,
-        sp.callee_saved_gpr_mask,
-        plan.used_callee_gpr,
-        order.span(),
-        m.span(),
-        occ,
-        plan
-    );
+    alloc_bank(false, sp, order.span(), m.span(), occ, plan);
     if (a.oom()) return;
-    alloc_bank(
-        true,
-        sp.alloc_fprs.data(),
-        sp.num_alloc_fprs,
-        sp.callee_saved_fpr_mask,
-        plan.used_callee_fpr,
-        order.span(),
-        m.span(),
-        occ,
-        plan
-    );
+    alloc_bank(true, sp, order.span(), m.span(), occ, plan);
     if (a.oom()) return;
 
     for (uint16_t v = 0; v < nv; ++v)
@@ -584,81 +564,79 @@ void alloc_with_cfg(
             if (vi.bank == VRegBank::Fpr64 && !((sv.fpr64 >> vi.phys_reg) & 1u))
                 fm |= 1u << vi.phys_reg;
         }
-        plan.call_saves[cp] = {gm, fm};
-        plan.max_call_save_slots
-            = std::max(plan.max_call_save_slots, uint32_t(std::popcount(gm) + std::popcount(fm)));
+        plan.call_saves[cp]      = {gm, fm};
+        const auto slots         = uint32_t(std::popcount(gm) + std::popcount(fm));
+        plan.max_call_save_slots = std::max(plan.max_call_save_slots, slots);
     }
 }
 
+/// Verify hot/cold layout partition, label placement, and 100% instruction coverage.
 bool validate_layout(const MachProgram& p, const AllocPlan& plan, const char*& err) noexcept {
-    const uint32_t ninst  = uint32_t(p.insts.size());
-    const size_t   cwords = (size_t(ninst) + 63u) / 64u;
-    auto           cov    = p.arena().alloc_array<uint64_t>(cwords);
-    if (cov.empty()) return err = "COMPILE_ARENA_OOM", false;
+    auto       fail   = [&](const char* m = "REGALLOC_LAYOUT_INVALID") { return err = m, false; };
+    const auto ninst  = uint32_t(p.insts.size());
+    const auto cwords = (size_t(ninst) + 63u) / 64u;
+    auto       cov    = p.arena().alloc_array<uint64_t>(cwords);
+    if (cov.empty()) return fail("COMPILE_ARENA_OOM");
     std::memset(cov.data(), 0, cov.size_bytes());
-    if (plan.layout[0].start != 0u || plan.layout[0].is_cold)
-        return err = "REGALLOC_LAYOUT_INVALID", false;
+    if (plan.layout[0].start != 0u || plan.layout[0].is_cold) return fail();
 
     bool cold = false;
     for (size_t i = 0u; i < plan.layout.size(); ++i) {
         const auto& blk = plan.layout[i];
         if ((cold && !blk.is_cold) || blk.start > blk.end || blk.end > ninst
             || (blk.fallthrough_lbl != 0xFFFFu && blk.fallthrough_lbl >= p.num_labels))
-            return err = "REGALLOC_LAYOUT_INVALID", false;
+            return fail();
         cold      = blk.is_cold;
         bool body = false;
         for (uint32_t k = blk.start; k < blk.end; ++k) {
             const uint64_t bit = 1ULL << (k & 63u);
-            if ((cov[k >> 6u] & bit) || (p.insts[k].op == MachOp::Label && body))
-                return err = "REGALLOC_LAYOUT_INVALID", false;
+            if ((cov[k >> 6u] & bit) || (p.insts[k].op == MachOp::Label && body)) return fail();
             cov[k >> 6u] |= bit;
             body = body || p.insts[k].op != MachOp::Label;
         }
-        if (blk.end < ninst && p.insts[blk.end].op == MachOp::Jump && i + 1u < plan.layout.size()
+        const bool next = i + 1u < plan.layout.size();
+        if (blk.end < ninst && p.insts[blk.end].op == MachOp::Jump && next
             && heads_lbl(
                 p, plan.layout[i + 1u].start, plan.layout[i + 1u].end, p.insts[blk.end].target_label
             )) {
-            if (blk.fallthrough_lbl != 0xFFFFu) return err = "REGALLOC_LAYOUT_INVALID", false;
+            if (blk.fallthrough_lbl != 0xFFFFu) return fail();
             cov[blk.end >> 6u] |= 1ULL << (blk.end & 63u);
         } else if (blk.end > blk.start && is_uncond(p.insts[blk.end - 1u].op)) {
-            if (blk.fallthrough_lbl != 0xFFFFu) return err = "REGALLOC_LAYOUT_INVALID", false;
+            if (blk.fallthrough_lbl != 0xFFFFu) return fail();
         } else if (blk.fallthrough_lbl == 0xFFFFu) {
-            if (i + 1u >= plan.layout.size() || plan.layout[i + 1u].start != blk.end)
-                return err = "REGALLOC_LAYOUT_INVALID", false;
+            if (!next || plan.layout[i + 1u].start != blk.end) return fail();
         } else if (blk.end >= ninst || !heads_lbl(p, blk.end, ninst, blk.fallthrough_lbl)) {
-            return err = "REGALLOC_LAYOUT_INVALID", false;
+            return fail();
         }
     }
     for (size_t w = 0u; w + 1u < cwords; ++w)
-        if (cov[w] != ~uint64_t{0}) return err = "REGALLOC_LAYOUT_INVALID", false;
+        if (cov[w] != ~uint64_t{0}) return fail();
     const uint32_t rem = ninst & 63u;
-    if (cov[cwords - 1u] != (rem == 0u ? ~uint64_t{0} : ((1ULL << rem) - 1ULL)))
-        return err = "REGALLOC_LAYOUT_INVALID", false;
-    return true;
+    return cov[cwords - 1u] == (rem == 0u ? ~uint64_t{0} : ((1ULL << rem) - 1ULL)) || fail();
 }
 
+/// Run Rideau-Leroy symbolic location equation checking across registers, spills, and remats.
 bool validate_with_cfg(
-    const MachProgram&     p,
-    const RuntimeArchSpec& sp,
-    CompileOptions         o,
-    const AllocPlan&       plan,
-    const PreCfg*          pre,
-    const char*&           err
+    const MachProgram& p,
+    const ArchSpec&    sp,
+    CompileOptions     o,
+    const AllocPlan&   plan,
+    const PreCfg*      pre,
+    const char*&       err
 ) noexcept {
     compile_arena& a    = p.arena();
     auto           fail = [&](const char* msg) noexcept { return err = msg, false; };
     if (p.oom() || a.oom()) return fail("COMPILE_ARENA_OOM");
     const uint16_t nv    = p.num_vregs;
-    const uint32_t ninst = uint32_t(p.insts.size());
+    const auto     ninst = uint32_t(p.insts.size());
     if (plan.vregs.size() != nv || plan.remat_def.size() != nv || plan.call_saves.size() != ninst
         || (ninst > 0u && plan.layout.empty()))
         return fail("REGALLOC_PLAN_SIZE_MISMATCH");
 
-    const uint32_t gm = reg_mask(sp.alloc_gprs.data(), sp.num_alloc_gprs);
-    const uint32_t fm = reg_mask(sp.alloc_fprs.data(), sp.num_alloc_fprs);
-    uint32_t       cg
-        = (sp.uses_pinned_const_reg && !p.const_pool.empty()) ? (1u << sp.const_pool_gpr) : 0u;
-    uint32_t cf = 0u;
+    const uint32_t gm  = reg_mask(sp.alloc_gprs.data(), sp.num_alloc_gprs);
+    const uint32_t fm  = reg_mask(sp.alloc_fprs.data(), sp.num_alloc_fprs);
+    const bool     pin = sp.uses_pinned_const_reg && !p.const_pool.empty();
+    uint32_t       cg = pin ? (1u << sp.const_pool_gpr) : 0u, cf = 0u;
     for (uint16_t v = 0u; v < nv; ++v) {
         const auto& vi = plan.vregs[v];
         if (vi.vreg != v || vi.bank != p.vreg_bank(v)) return fail("REGALLOC_VREG_META_MISMATCH");
@@ -711,8 +689,8 @@ bool validate_with_cfg(
             if (sv.gpr || sv.fpr64) return fail("REGALLOC_CALL_SAVE_INVALID");
             continue;
         }
-        if ((sv.gpr & ~gm) || (sv.fpr64 & ~fm)
-            || uint32_t(std::popcount(sv.gpr) + std::popcount(sv.fpr64)) > plan.max_call_save_slots)
+        const auto saved_n = uint32_t(std::popcount(sv.gpr) + std::popcount(sv.fpr64));
+        if ((sv.gpr & ~gm) || (sv.fpr64 & ~fm) || saved_n > plan.max_call_save_slots)
             return fail("REGALLOC_CALL_SAVE_INVALID");
         if (ins.dst < nv && !plan.vregs[ins.dst].spilled) {
             const auto&    dvi = plan.vregs[ins.dst];
@@ -722,8 +700,8 @@ bool validate_with_cfg(
         }
     }
 
-    const auto     bbs = pre->bbs;
-    const uint32_t nb = uint32_t(bbs.size()), nsp = plan.num_spill_slots;
+    const auto bbs = pre->bbs;
+    const auto nb = uint32_t(bbs.size()), nsp = plan.num_spill_slots;
     if (!nb) return fail("REGALLOC_LAYOUT_INVALID");
     if (!nv) return true;
     const size_t rw = (size_t(nv) + 63u) / 64u;
@@ -740,8 +718,8 @@ bool validate_with_cfg(
     std::memset(b8.data(), 0, b8.size_bytes());
     uint64_t *in_occ = b64.data(), *in_rem = in_occ + nb, *cur_rem = in_rem + size_t(nb) * rw;
     uint16_t *in_regs = b16.data(), *cur_regs = in_regs + size_t(nb) * 64u;
-    uint16_t *in_sp  = nsp ? cur_regs + 64u : nullptr,
-             *cur_sp = nsp ? in_sp + size_t(nb) * nsp : nullptr;
+    uint16_t* in_sp  = nsp ? cur_regs + 64u : nullptr;
+    uint16_t* cur_sp = nsp ? in_sp + size_t(nb) * nsp : nullptr;
     if (nsp) std::fill_n(in_sp, sp_len, kInvalidVReg);
     uint8_t *vis = b8.data(), *dirty = vis + nb;
 
@@ -786,31 +764,18 @@ bool validate_with_cfg(
                     if (!ok) return;
                     if (u >= nv) {
                         ok = fail("REGALLOC_VREG_OOB");
-                        return;
-                    }
-                    if (plan.is_remat(u)) {
+                    } else if (plan.is_remat(u)) {
                         if (!btst(cur_rem, u, nv))
-                            err = fmt_err(
-                                a,
-                                "REGALLOC_REMAT_NOT_DOM",
-                                "REGALLOC_REMAT_NOT_DOM_V%u_AT_%u",
-                                u,
-                                i
-                            ),
-                            ok = false;
-                        return;
+                            ok = fail_vat(err, a, "REGALLOC_REMAT_NOT_DOM", u, i);
+                    } else {
+                        const auto&    uvi = plan.vregs[u];
+                        const uint32_t r   = ridx(uvi);
+                        const auto     sl  = uint32_t(uvi.spill_offset >> 3);
+                        const bool     lv  = uvi.spilled ? (sl < nsp && cur_sp[sl] == u) :
+                                                           (r < 64u && ((cur_occ >> r) & 1ULL)
+                                                            && cur_regs[r] == u);
+                        if (!lv) ok = fail_vat(err, a, "REGALLOC_USE_CLOBBERED", u, i);
                     }
-                    const auto&    uvi = plan.vregs[u];
-                    const uint32_t r   = ridx(uvi);
-                    const bool live = uvi.spilled ?
-                                          (uint32_t(uvi.spill_offset >> 3) < nsp
-                                           && cur_sp[uvi.spill_offset >> 3] == u) :
-                                          (r < 64u && ((cur_occ >> r) & 1ULL) && cur_regs[r] == u);
-                    if (!live)
-                        err = fmt_err(
-                            a, "REGALLOC_USE_CLOBBERED", "REGALLOC_USE_CLOBBERED_V%u_AT_%u", u, i
-                        ),
-                        ok = false;
                 });
                 if (!ok) return false;
             }
@@ -834,27 +799,11 @@ bool validate_with_cfg(
                     bset(cur_rem, ins.dst, nv);
                 } else if (plan.vregs[ins.dst].spilled) {
                     const auto sl = uint32_t(plan.vregs[ins.dst].spill_offset >> 3);
-                    if (sl >= nsp)
-                        return err = fmt_err(
-                                   a,
-                                   "REGALLOC_UNASSIGNED_DST",
-                                   "REGALLOC_UNASSIGNED_DST_V%u_AT_%u",
-                                   ins.dst,
-                                   i
-                               ),
-                               false;
+                    if (sl >= nsp) return fail_vat(err, a, "REGALLOC_UNASSIGNED_DST", ins.dst, i);
                     cur_sp[sl] = ins.dst;
                 } else {
                     const uint32_t r = ridx(plan.vregs[ins.dst]);
-                    if (r >= 64u)
-                        return err = fmt_err(
-                                   a,
-                                   "REGALLOC_UNASSIGNED_DST",
-                                   "REGALLOC_UNASSIGNED_DST_V%u_AT_%u",
-                                   ins.dst,
-                                   i
-                               ),
-                               false;
+                    if (r >= 64u) return fail_vat(err, a, "REGALLOC_UNASSIGNED_DST", ins.dst, i);
                     cur_occ |= 1ULL << r, cur_regs[r] = ins.dst;
                 }
             }
@@ -915,9 +864,9 @@ bool verify_mach_program(
     compile_arena& a    = p.arena();
     auto           fail = [&](const char* msg) noexcept { return err = msg, false; };
     if (p.oom()) return fail("COMPILE_ARENA_OOM");
+    const bool bad_x64 = o.simd_mode == SimdMode::Sse2_128 || o.simd_mode == SimdMode::Avx2_256;
     if ((o.simd_mode == SimdMode::Neon128 && arch != TargetArch::ARM64)
-        || ((o.simd_mode == SimdMode::Sse2_128 || o.simd_mode == SimdMode::Avx2_256)
-            && arch != TargetArch::X86_64))
+        || (bad_x64 && arch != TargetArch::X86_64))
         return fail("VERIFY_SIMD_MODE_ARCH_MISMATCH");
     if (p.vreg_banks.size() != p.num_vregs) return fail("VERIFY_VREG_TABLE_MISMATCH");
     if (p.insts.empty()) return fail("VERIFY_EMPTY_PROGRAM");
@@ -927,18 +876,13 @@ bool verify_mach_program(
 
     auto chk_v = [&](uint16_t v, OpBank want, uint32_t i) noexcept {
         if (v == kInvalidVReg) return true;
-        if (v >= p.num_vregs)
-            return err = fmt_err(a, "VERIFY_VREG_OOB", "VERIFY_VREG_OOB_AT_%u", i), false;
-        if (!bank_ok(p.vreg_bank(v), want))
-            return err = fmt_err(a, "VERIFY_BANK_MISMATCH", "VERIFY_BANK_MISMATCH_V%u_AT_%u", v, i),
-                   false;
-        return true;
+        if (v >= p.num_vregs) return fail_at(err, a, "VERIFY_VREG_OOB", i);
+        return bank_ok(p.vreg_bank(v), want) || fail_vat(err, a, "VERIFY_BANK_MISMATCH", v, i);
     };
 
     for (uint32_t i = 0; i < p.insts.size(); ++i) {
         const auto& ins = p.insts[i];
-        if (size_t(ins.op) >= K_MACH_OP_COUNT)
-            return err = fmt_err(a, "VERIFY_OP_OOB", "VERIFY_OP_OOB_AT_%u", i), false;
+        if (size_t(ins.op) >= K_MACH_OP_COUNT) return fail_at(err, a, "VERIFY_OP_OOB", i);
         const auto& d = K_MACH_OP_TABLE[uint8_t(ins.op)];
         if (ins.op == MachOp::Label) {
             if (ins.target_label >= p.num_labels) return fail("VERIFY_LABEL_DEF_OOB");
@@ -946,36 +890,29 @@ bool verify_mach_program(
             continue;
         }
         if (is_branch(ins.op) && ins.target_label >= p.num_labels)
-            return err
-                   = fmt_err(a, "VERIFY_BRANCH_TARGET_OOB", "VERIFY_BRANCH_TARGET_OOB_AT_%u", i),
-                   false;
+            return fail_at(err, a, "VERIFY_BRANCH_TARGET_OOB", i);
         if ((d.flags & mach_op_flags::CONST_POOL) && ins.const_idx >= p.const_pool.size())
-            return err = fmt_err(a, "VERIFY_CONST_IDX_OOB", "VERIFY_CONST_IDX_OOB_AT_%u", i), false;
+            return fail_at(err, a, "VERIFY_CONST_IDX_OOB", i);
         if (ins.op == MachOp::StackSlotAddr) {
             const uint32_t cap = p.scratch_bytes();
             const int32_t  ro  = p.resolve_slot_offset(ins.imm32);
-            if (ro < 0 || uint32_t(ro) + 8u > cap)
-                return err = fmt_err(
-                           a,
-                           "VERIFY_STACK_SLOT_OOB",
-                           "VERIFY_STACK_SLOT_OOB_%d_CAP_%u",
-                           ins.imm32,
-                           cap
-                       ),
-                       false;
+            if (ro < 0 || uint32_t(ro) + 8u > cap) {
+                err = fmt_err(
+                    a, "VERIFY_STACK_SLOT_OOB", "VERIFY_STACK_SLOT_OOB_%d_CAP_%u", ins.imm32, cap
+                );
+                return false;
+            }
         }
         if (ins.op == MachOp::ShiftImmI64
             && (ins.aux > uint8_t(ShiftKind::Sar) || ins.imm32 < 0 || ins.imm32 > 63))
-            return err = fmt_err(a, "VERIFY_SHIFT_IMM_OOB", "VERIFY_SHIFT_IMM_OOB_AT_%u", i), false;
+            return fail_at(err, a, "VERIFY_SHIFT_IMM_OOB", i);
         if ((ins.op == MachOp::CmpF64 || ins.op == MachOp::BranchCmpF64)
             && uint8_t(ins.cond) > uint8_t(CondCode::Ge))
-            return err
-                   = fmt_err(a, "VERIFY_F64_UNSIGNED_COND", "VERIFY_F64_UNSIGNED_COND_AT_%u", i),
-                   false;
-        if ((ins.op == MachOp::CmpI64 || ins.op == MachOp::BranchCmpI64
-             || ins.op == MachOp::BranchCmpImmI64)
-            && uint8_t(ins.cond) > uint8_t(CondCode::Uge))
-            return err = fmt_err(a, "VERIFY_I64_COND_OOB", "VERIFY_I64_COND_OOB_AT_%u", i), false;
+            return fail_at(err, a, "VERIFY_F64_UNSIGNED_COND", i);
+        const bool icmp = ins.op == MachOp::CmpI64 || ins.op == MachOp::BranchCmpI64
+                          || ins.op == MachOp::BranchCmpImmI64;
+        if (icmp && uint8_t(ins.cond) > uint8_t(CondCode::Uge))
+            return fail_at(err, a, "VERIFY_I64_COND_OOB", i);
         if (ins.op == MachOp::DeoptSpill) {
             const size_t rw
                 = (sizeof(deopt_meta_header) + p.deopt_plans.size() * sizeof(deopt_meta_site)
@@ -984,52 +921,40 @@ bool verify_mach_program(
             if (ins.imm32 < 0 || size_t(ins.imm32) >= p.deopt_plans.size() || !p.deopt_spill_fn_addr
                 || p.deopt_meta_cp_start == 0xFFFFu || p.deopt_meta_cp_words < rw
                 || size_t(p.deopt_meta_cp_start) + p.deopt_meta_cp_words > p.const_pool.size())
-                return err = fmt_err(
-                           a, "VERIFY_DEOPT_PLAN_INVALID", "VERIFY_DEOPT_PLAN_INVALID_AT_%u", i
-                       ),
-                       false;
+                return fail_at(err, a, "VERIFY_DEOPT_PLAN_INVALID", i);
             for (const auto& sp : p.deopt_specs_of(ins))
-                if (sp.vreg >= p.num_vregs)
-                    return err
-                           = fmt_err(a, "VERIFY_DEOPT_VREG_OOB", "VERIFY_DEOPT_VREG_OOB_AT_%u", i),
-                           false;
+                if (sp.vreg >= p.num_vregs) return fail_at(err, a, "VERIFY_DEOPT_VREG_OOB", i);
         }
         if (!chk_v(ins.dst, mach_op_dst_bank(ins), i) || !chk_v(ins.lhs, d.lhs_bank, i)
             || !chk_v(ins.rhs, d.rhs_bank, i) || !chk_v(aux_vreg(ins), d.aux_bank, i))
             return false;
         if (ins.is_pmost_call && ins.op != MachOp::CallConstPtrI64)
-            return err = fmt_err(a, "VERIFY_PMOST_CALL_OP", "VERIFY_PMOST_CALL_OP_AT_%u", i), false;
+            return fail_at(err, a, "VERIFY_PMOST_CALL_OP", i);
         if (is_call_args(ins.op)) {
             if (ins.num_call_args > kMaxCallArgs
                 || size_t(ins.call_arg_off) + ins.num_call_args > p.call_arg_pool.size())
                 return fail("VERIFY_CALL_ARITY_OOB");
             if (ins.is_pmost_call && ins.num_call_args > get_arch_spec(arch).num_arg_gprs)
-                return err
-                       = fmt_err(a, "VERIFY_PMOST_ARITY_OOB", "VERIFY_PMOST_ARITY_OOB_AT_%u", i),
-                       false;
+                return fail_at(err, a, "VERIFY_PMOST_ARITY_OOB", i);
             for (uint16_t av : p.call_args_of(ins)) {
                 if (av == kInvalidVReg || av >= p.num_vregs)
-                    return err = fmt_err(a, "VERIFY_CALL_ARG_OOB", "VERIFY_CALL_ARG_OOB_AT_%u", i),
-                           false;
+                    return fail_at(err, a, "VERIFY_CALL_ARG_OOB", i);
                 if (ins.is_pmost_call && p.vreg_bank(av) != VRegBank::Gpr64)
-                    return err
-                           = fmt_err(a, "VERIFY_PMOST_FPR_ARG", "VERIFY_PMOST_FPR_ARG_AT_%u", i),
-                           false;
+                    return fail_at(err, a, "VERIFY_PMOST_FPR_ARG", i);
             }
         }
     }
     for (const auto& ins : p.insts)
-        if (is_branch(ins.op) && !ldef[ins.target_label])
-            return err = fmt_err(
-                       a, "VERIFY_UNBOUND_LABEL", "VERIFY_UNBOUND_LABEL_L%u", ins.target_label
-                   ),
-                   false;
+        if (is_branch(ins.op) && !ldef[ins.target_label]) {
+            err = fmt_err(a, "VERIFY_UNBOUND_LABEL", "VERIFY_UNBOUND_LABEL_L%u", ins.target_label);
+            return false;
+        }
     return is_uncond(p.insts.back().op) || fail("VERIFY_MISSING_FINAL_TERM");
 }
 
 /// Run linear-scan register allocation with coalescing and rematerialization.
 void allocate_registers(
-    const MachProgram& p, const RuntimeArchSpec& sp, CompileOptions o, AllocPlan& plan
+    const MachProgram& p, const ArchSpec& sp, CompileOptions o, AllocPlan& plan
 ) noexcept {
     arena_vec<CfgBlock> bbs(p.arena());
     arena_vec<uint32_t> l2b(p.arena()), calls(p.arena());
@@ -1040,11 +965,11 @@ void allocate_registers(
 
 /// Validate register, spill-slot, layout, and call-save liveness invariants on plan.
 bool validate_allocated_program(
-    const MachProgram&     p,
-    const RuntimeArchSpec& sp,
-    CompileOptions         o,
-    const AllocPlan&       plan,
-    const char*&           err
+    const MachProgram& p,
+    const ArchSpec&    sp,
+    CompileOptions     o,
+    const AllocPlan&   plan,
+    const char*&       err
 ) noexcept {
     return validate_with_cfg(p, sp, o, plan, nullptr, err);
 }
@@ -1064,13 +989,11 @@ void serialize_deopt_meta(
     if (p.deopt_plans.empty() || p.deopt_meta_cp_start == 0xFFFFu || p.deopt_meta_cp_words < rw
         || size_t(p.deopt_meta_cp_start) + rw > p.const_pool.size())
         return;
-    uint8_t*                dst  = cp_base + size_t(p.deopt_meta_cp_start) * 8u;
-    const int32_t           hoff = (p.deopt_frame_flags & DEOPT_FRAME_HAS_HOST_RES) ?
-                                       scbias + p.resolve_slot_offset(p.deopt_host_res_slot_off) :
-                                       0;
-    const int32_t           ooff = (p.deopt_frame_flags & DEOPT_FRAME_HAS_OUT_PTR) ?
-                                       scbias + p.resolve_slot_offset(p.deopt_out_ptr_slot_off) :
-                                       0;
+    uint8_t*   dst  = cp_base + size_t(p.deopt_meta_cp_start) * 8u;
+    const bool hres = (p.deopt_frame_flags & DEOPT_FRAME_HAS_HOST_RES) != 0u;
+    const bool optr = (p.deopt_frame_flags & DEOPT_FRAME_HAS_OUT_PTR) != 0u;
+    const auto hoff = hres ? scbias + p.resolve_slot_offset(p.deopt_host_res_slot_off) : 0;
+    const auto ooff = optr ? scbias + p.resolve_slot_offset(p.deopt_out_ptr_slot_off) : 0;
     const deopt_meta_header hdr{
         p.deopt_spill_fn_addr,
         p.deopt_spill_ctx_addr,
@@ -1078,7 +1001,7 @@ void serialize_deopt_meta(
         hoff,
         ooff,
         uint16_t(p.deopt_plans.size()),
-        uint8_t(is_x64 ? 1u : 0u),
+        uint8_t{is_x64},
         p.deopt_frame_flags
     };
     std::memcpy(dst, &hdr, sizeof(hdr)), dst += sizeof(hdr);
@@ -1153,7 +1076,7 @@ CompiledArtifact compile_mach_program(
     if (arena.oom() && out.ok()) out.error = "COMPILE_ARENA_OOM";
     if (!out.ok()) {
         const char* msg = out.error;
-        out             = CompiledArtifact{};
+        out             = {};
         out.arch = arch, out.error = msg;
     }
     return out;
@@ -1163,9 +1086,7 @@ CompiledArtifact compile_mach_program(
 CompiledArtifact compile_mach_program(
     const MachProgram& prog, TargetArch arch, InspectArtifact* inspect_out
 ) noexcept {
-    CompileOptions o{};
-    o.simd_mode = default_simd_mode(arch);
-    return compile_mach_program(prog, arch, o, inspect_out);
+    return compile_mach_program(prog, arch, {default_simd_mode(arch)}, inspect_out);
 }
 
 }   // namespace v16::substrate

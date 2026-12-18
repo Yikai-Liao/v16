@@ -32,16 +32,14 @@ struct prim_call_out {
 constexpr uint8_t K_MAX_DIRECT_ARITY = 15u, K_MAX_DIRECT_RETS = 4u;
 
 /// Compute the 64-bit signature guard key for a direct parameter representation tuple.
-constexpr v16_sig_key compute_sig_key(
-    std::span<const val_rep> param_reps, uint8_t call_flags = 0
-) noexcept {
-    v16_sig_key key{uint8_t(param_reps.size()), call_flags, 0, 0};
-    for (size_t i = 0; i < param_reps.size(); ++i) {
-        const auto rep = static_cast<uint8_t>(param_reps[i]);
+constexpr v16_sig_key compute_sig_key(std::span<const val_rep> reps, uint8_t flags = 0) noexcept {
+    v16_sig_key key{uint8_t(reps.size()), flags, 0, 0};
+    for (size_t i = 0; i < reps.size(); ++i) {
+        const auto r = static_cast<uint8_t>(reps[i]);
         if (i < 8u)
-            key.first8_reps |= static_cast<uint32_t>(rep) << (i * 4u);
+            key.first8_reps |= static_cast<uint32_t>(r) << (i * 4u);
         else
-            key.overflow_hash = static_cast<uint16_t>(key.overflow_hash * 33u + rep);
+            key.overflow_hash = static_cast<uint16_t>(key.overflow_hash * 33u + r);
     }
     return key;
 }
@@ -78,15 +76,6 @@ struct host_res_layout {
     [[nodiscard]] constexpr uint32_t total_bytes() const noexcept {
         return uint32_t(cs_slot_bytes) * cs_slot_count
                + uint32_t(span_slot_bytes) * span_slot_count;
-    }
-    [[nodiscard]] void* cs_slot_ptr(void* base, uint16_t slot) const noexcept {
-        return base && slot < cs_slot_count ? static_cast<std::byte*>(base) + slot * cs_slot_bytes :
-                                              nullptr;
-    }
-    [[nodiscard]] void* span_slot_ptr(void* base, uint8_t slot) const noexcept {
-        if (!base || slot >= span_slot_count) return nullptr;
-        return static_cast<std::byte*>(base) + uint32_t(cs_slot_bytes) * cs_slot_count
-               + slot * span_slot_bytes;
     }
 };
 static_assert(sizeof(host_res_layout) == 8);
