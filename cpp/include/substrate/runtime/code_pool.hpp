@@ -24,10 +24,9 @@ inline constexpr uint8_t  MAX_UNIT_ENTRIES      = 1u;
 
 enum class alloc_mode : uint8_t { normal = 0, quarantine_poison = 1 };
 
-void                     set_alloc_mode(alloc_mode mode) noexcept;
-[[nodiscard]] alloc_mode get_alloc_mode() noexcept;
-void                     set_profile_quarantine(bool active) noexcept;
-[[nodiscard]] bool       profile_quarantine_active() noexcept;
+void               set_alloc_mode(alloc_mode mode) noexcept;
+void               set_profile_quarantine(bool active) noexcept;
+[[nodiscard]] bool profile_quarantine_active() noexcept;
 
 using unit_reclaim_fn = void (*)(void* ctx) noexcept;
 
