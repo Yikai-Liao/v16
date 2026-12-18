@@ -67,7 +67,6 @@ public:
     ) noexcept {
         return {put(prim_op::unary, rep_of<T>(), x.id, 0, uint8_t(k), uint8_t(p), cp)};
     }
-
     template<typename T>
         requires(scalar_val<T> || std::same_as<T, exact_acc>)
     [[nodiscard]] val<T> binary(
@@ -75,13 +74,11 @@ public:
     ) noexcept {
         return {put(prim_op::binary, rep_of<T>(), l.id, r.id, uint8_t(k), uint8_t(p), cp)};
     }
-
     template<scalar_val T>
     [[nodiscard]] val<T> divmod_floor(divmod_kind k, val<T> l, val<T> r, uint16_t cp) noexcept {
         const auto pol = uint8_t(ovf_policy::deopt_on_zero_or_neg);
         return {put(prim_op::divmod_floor, rep_of<T>(), l.id, r.id, uint8_t(k), pol, cp)};
     }
-
     template<typename T>
         requires(scalar_val<T> || std::same_as<T, obj_ref>)
     [[nodiscard]] val<bool> compare(cmp_pred pr, val<T> l, val<T> r) noexcept {
@@ -89,26 +86,22 @@ public:
             put(prim_op::compare, val_rep::bool_, l.id, r.id, uint8_t(pr), uint8_t(rep_of<T>()))
         };
     }
-
     template<prim_val T>
     [[nodiscard]] val<T> select(val<bool> c, val<T> t, val<T> f) noexcept {
         return {put(
             prim_op::select, rep_of<T>(), t.id, f.id, 0, 0, uint16_t(c.id), uint16_t(c.id >> 16u)
         )};
     }
-
     template<prim_val Dst, prim_val Src>
     [[nodiscard]] val<Dst> cast(cast_kind k, val<Src> x, uint16_t cp = 0) noexcept {
         return {put(prim_op::cast, rep_of<Dst>(), x.id, 0, uint8_t(k), uint8_t(rep_of<Src>()), cp)};
     }
-
     template<scalar_val T>
     [[nodiscard]] val<T> unbox(val<obj_ref> obj, uint16_t cp) noexcept {
         const uint32_t id = put(prim_op::unbox, rep_of<T>(), obj.id, 0, 0, 0, cp);
         if (id != UINT32_MAX) (void)graph_->rep_pairs.push_back({obj.id, id});
         return {id};
     }
-
     template<typename T>
         requires(scalar_val<T> || std::same_as<T, exact_acc>)
     [[nodiscard]] val<obj_ref> box(val<T> v) noexcept {
@@ -152,7 +145,6 @@ public:
     ) noexcept {
         return {put(prim_op::load_field, rep_of<T>(), b.id, t.id, 0, uint8_t(o), d)};
     }
-
     template<prim_val T>
     void store_field(
         val<obj_ref> b, uint16_t d, val<T> v, mem_order o = mem_order::plain, val<locked_tok> t = {}
@@ -163,7 +155,6 @@ public:
             prim_op::store_field, val_rep::void_, b.id, rhs, 0, uint8_t(o), d, t.valid() ? 2u : 0u
         );
     }
-
     template<prim_val T>
     [[nodiscard]] val<T> load_indexed(
         val<any_rep>    b,
@@ -178,7 +169,6 @@ public:
             prim_op::load_indexed, rep_of<T>(), b.id, rhs, 0, uint8_t(o), d, t.valid() ? 2u : 0u
         )};
     }
-
     template<prim_val T>
     void store_indexed(
         val<any_rep>    b,
@@ -208,14 +198,12 @@ public:
     [[nodiscard]] val<obj_ref> commit_virt(
         val<obj_ref> vref, uint16_t ctor_id, std::span<const val<any_rep>> fields
     ) noexcept;
-
     [[nodiscard]] val<obj_ref> retain_ref(val<obj_ref> v) noexcept {
         return {put(prim_op::retain_ref, val_rep::obj_ref, v.id)};
     }
     void release_ref(val<obj_ref> v) noexcept {
         (void)put(prim_op::release_ref, val_rep::void_, v.id);
     }
-
     [[nodiscard]] val<obj_ref> borrow_pin(
         val<obj_ref> v,
         val<obj_ref> ow = {},
@@ -224,7 +212,6 @@ public:
     ) noexcept {
         return {put(prim_op::borrow_pin, val_rep::obj_ref, v.id, ow.id, uint8_t(s), uint8_t(k))};
     }
-
     [[nodiscard]] val<locked_tok> critical_enter(
         val<obj_ref> a, val<obj_ref> b, uint16_t s
     ) noexcept {
@@ -253,7 +240,6 @@ public:
     ) noexcept {
         return {emit_call_raw(prim_op::call_direct, rep_of<T>(), 0u, tgt, args, cp)};
     }
-
     template<typename T>
         requires(std::same_as<T, void> || prim_val<T>)
     [[nodiscard]] val<T> call_frame_pure(
@@ -269,7 +255,6 @@ public:
     void deopt_continue(uint16_t cp, uint8_t fk = V16_FAULT_NONE) noexcept {
         (void)put(prim_op::deopt_continue, val_rep::void_, 0, 0, fk, 0, cp);
     }
-
     [[nodiscard]] val<span_view> span_acquire(
         val<obj_ref> ow, uint8_t sl, uint16_t sp, uint16_t cp
     ) noexcept {
@@ -290,14 +275,14 @@ public:
 private:
     [[nodiscard]] uint32_t emit_call_raw(
         prim_op                       op,
-        val_rep                       rep,
+        val_rep                       r,
         uint8_t                       sub,
         uint32_t                      tgt,
         std::span<const val<any_rep>> args,
         uint16_t                      cp
     ) noexcept;
     [[nodiscard]] uint32_t emit_stream_raw(
-        val_rep rep, uint16_t dag_id, std::span<const val<any_rep>> ins, uint32_t out_id
+        val_rep r, uint16_t dag, std::span<const val<any_rep>> ins, uint32_t out_id
     ) noexcept;
 
     prim_graph* graph_     = nullptr;
@@ -339,8 +324,7 @@ public:
 private:
     struct incomplete_param {
         uint32_t bb_id    = 0;
-        uint16_t slot_idx = 0;
-        uint16_t pad      = 0;
+        uint16_t slot_idx = 0, pad = 0;
         uint32_t param_id = UINT32_MAX;
     };
 
@@ -349,7 +333,7 @@ private:
     [[nodiscard]] bool     record_alias(uint32_t old_id, uint32_t new_id) noexcept;
     [[nodiscard]] uint32_t unbound_sentinel(val_rep rep) noexcept;
     [[nodiscard]] uint32_t make_block_param(
-        uint32_t bb_id, val_rep rep, borrow_kind bk = borrow_kind::none
+        uint32_t bb, val_rep r, borrow_kind bk = borrow_kind::none
     ) noexcept;
     [[nodiscard]] uint32_t coerce_edge_val(
         uint32_t succ, uint32_t eidx, uint32_t vid, val_rep rep
@@ -361,24 +345,6 @@ private:
     ) noexcept;
     [[nodiscard]] uint32_t try_remove_trivial_param(uint32_t bb_id, uint32_t pid) noexcept;
     void                   append_local_event(
-        uint32_t bb, uint16_t s, local_op op, uint32_t v, uint8_t fl, uint32_t pc = UINT32_MAX
+        uint32_t bb, uint16_t s, local_op op, uint32_t v, uint8_t fl, uint32_t pc = ~0u
     ) noexcept;
     void propagate_eval_stack(uint32_t target_bb, uint16_t depth) noexcept;
-
-    prim_graph*                            graph_ = nullptr;
-    graph_builder                          builder_;
-    uint16_t                               local_count_    = 0;
-    uint16_t                               eval_cap_       = 0;
-    uint32_t                               total_slots_    = 0;
-    uint32_t                               tracked_blocks_ = 0;
-    uint32_t                               unbound_ids_[V16_REP_COUNT]{};
-    bool                                   stack_mismatch_ = false;
-    substrate::arena_vec<uint32_t>         defs_;
-    substrate::arena_vec<incomplete_param> incomplete_;
-    substrate::arena_vec<uint16_t>         eval_depth_;
-    substrate::arena_vec<uint8_t>          eval_seeded_;
-    substrate::arena_vec<uint32_t>         alias_next_;
-    substrate::arena_vec<uint32_t>         alias_retired_;
-};
-
-}   // namespace v16::prim

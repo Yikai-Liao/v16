@@ -21,35 +21,27 @@ struct compiled_unit;
 
 namespace v16::prim {
 
-enum class entry_abi : uint8_t {
-    c_scalar        = 0,
-    prim_status_out = 1,
-};
+enum class entry_abi : uint8_t { c_scalar = 0, prim_status_out = 1 };
 
 struct prim_call_out {
     uint32_t status      = V16_STATUS_OK;
-    uint16_t cutpoint_id = 0;
-    uint16_t fault_kind  = V16_FAULT_NONE;
+    uint16_t cutpoint_id = 0, fault_kind = V16_FAULT_NONE;
     val_slot rets[4]{};
 };
 
-constexpr uint8_t K_MAX_DIRECT_ARITY = 15u;
-constexpr uint8_t K_MAX_DIRECT_RETS  = 4u;
+constexpr uint8_t K_MAX_DIRECT_ARITY = 15u, K_MAX_DIRECT_RETS = 4u;
 
 /// Compute the 64-bit signature guard key for a direct parameter representation tuple.
 constexpr v16_sig_key compute_sig_key(
     std::span<const val_rep> param_reps, uint8_t call_flags = 0
 ) noexcept {
-    v16_sig_key key{};
-    key.arity      = static_cast<uint8_t>(param_reps.size());
-    key.call_flags = call_flags;
+    v16_sig_key key{uint8_t(param_reps.size()), call_flags, 0, 0};
     for (size_t i = 0; i < param_reps.size(); ++i) {
         const auto rep = static_cast<uint8_t>(param_reps[i]);
-        if (i < 8u) {
+        if (i < 8u)
             key.first8_reps |= static_cast<uint32_t>(rep) << (i * 4u);
-        } else {
+        else
             key.overflow_hash = static_cast<uint16_t>(key.overflow_hash * 33u + rep);
-        }
     }
     return key;
 }
@@ -57,36 +49,31 @@ constexpr v16_sig_key compute_sig_key(
 enum class direct_callee_kind : uint8_t {
     direct_entry      = 0,
     self_recurse      = 1,
-    indirect_sig_slot = 2,
+    indirect_sig_slot = 2
 };
 
 struct direct_callee_desc {
-    uint64_t           entry_pc   = 0;
-    uint8_t            arity      = 0;
-    uint8_t            ret_count  = 1;
+    uint64_t           entry_pc = 0;
+    uint8_t            arity = 0, ret_count = 1;
     direct_callee_kind kind       = direct_callee_kind::direct_entry;
     bool               check_sig  = false;
     uint8_t            call_flags = 0;
     v16_sig_key        expected_sig{};
-    val_rep            param_reps[K_MAX_DIRECT_ARITY]{};
-    val_rep            ret_reps[K_MAX_DIRECT_RETS]{};
+    val_rep            param_reps[K_MAX_DIRECT_ARITY]{}, ret_reps[K_MAX_DIRECT_RETS]{};
 };
 
-using direct_call_status_fn = uint32_t (*)(
-    uint32_t call_id, const uint64_t* args, uint32_t argc, prim_call_out* out, void* ctx
-);
+using direct_call_status_fn
+    = uint32_t (*)(uint32_t, const uint64_t*, uint32_t, prim_call_out*, void*);
 using cs_enter_slot_fn     = void (*)(void*, uint64_t, uint64_t, uint32_t);
 using cs_exit_slot_fn      = void (*)(void*);
 using span_acquire_slot_fn = int32_t (*)(void*, uint64_t, uint32_t, uint32_t, void*);
 using span_release_slot_fn = void (*)(void*, void*);
-using deopt_frame_spill_fn = uint32_t (*)(const substrate::deopt_spill_frame* frame, void* ctx);
+using deopt_frame_spill_fn = uint32_t (*)(const substrate::deopt_spill_frame*, void*);
 
 struct host_res_layout {
-    uint16_t cs_slot_bytes   = 0;
-    uint16_t span_slot_bytes = 0;
-    uint8_t  cs_slot_count   = 0;
-    uint8_t  span_slot_count = 0;
-    uint16_t reserved_u16    = 0;
+    uint16_t cs_slot_bytes = 0, span_slot_bytes = 0;
+    uint8_t  cs_slot_count = 0, span_slot_count = 0;
+    uint16_t reserved_u16 = 0;
 
     [[nodiscard]] constexpr uint32_t total_bytes() const noexcept {
         return uint32_t(cs_slot_bytes) * cs_slot_count
@@ -97,10 +84,9 @@ struct host_res_layout {
                                               nullptr;
     }
     [[nodiscard]] void* span_slot_ptr(void* base, uint8_t slot) const noexcept {
-        return base && slot < span_slot_count ?
-                   static_cast<std::byte*>(base) + uint32_t(cs_slot_bytes) * cs_slot_count
-                       + slot * span_slot_bytes :
-                   nullptr;
+        if (!base || slot >= span_slot_count) return nullptr;
+        return static_cast<std::byte*>(base) + uint32_t(cs_slot_bytes) * cs_slot_count
+               + slot * span_slot_bytes;
     }
 };
 static_assert(sizeof(host_res_layout) == 8);
@@ -119,33 +105,29 @@ struct lower_env {
     double (*unbox_f64_fn)(uint64_t, int32_t*)                               = nullptr;
     direct_call_status_fn direct_call_fn                                     = nullptr;
     int64_t (*stream_exec_fn)(uint32_t, const uint64_t*, uint32_t, uint64_t) = nullptr;
-    uint16_t             cs_slot_bytes                                       = 0;
-    uint16_t             span_slot_bytes                                     = 0;
-    cs_enter_slot_fn     cs_enter_slot_fn                                    = nullptr;
-    cs_exit_slot_fn      cs_exit_slot_fn                                     = nullptr;
-    span_acquire_slot_fn span_acquire_slot_fn                                = nullptr;
-    span_release_slot_fn span_release_slot_fn                                = nullptr;
-    deopt_frame_spill_fn on_deopt_spill_frame                                = nullptr;
-    void*                deopt_ctx                                           = nullptr;
-    int64_t              deopt_sentinel_i64                                  = -1;
+    uint16_t             cs_slot_bytes = 0, span_slot_bytes = 0;
+    cs_enter_slot_fn     cs_enter_slot_fn     = nullptr;
+    cs_exit_slot_fn      cs_exit_slot_fn      = nullptr;
+    span_acquire_slot_fn span_acquire_slot_fn = nullptr;
+    span_release_slot_fn span_release_slot_fn = nullptr;
+    deopt_frame_spill_fn on_deopt_spill_frame = nullptr;
+    void*                deopt_ctx            = nullptr;
+    int64_t              deopt_sentinel_i64   = -1;
 };
 
 struct lower_config {
     entry_abi         abi             = entry_abi::c_scalar;
-    bool              allow_pmost_abi = true;
-    bool              run_verifier    = true;
-    const prim_graph* resume_g        = nullptr;
-    std::string_view  qualname        = "v16_prim_unit";
-    std::string_view  filename        = "<prim>";
+    bool              allow_pmost_abi = true, run_verifier = true;
+    const prim_graph* resume_g = nullptr;
+    std::string_view  qualname = "v16_prim_unit", filename = "<prim>";
 };
 
 struct lower_result {
-    verify_report   verify{};
-    const char*     error = nullptr;
-    host_res_layout res_layout{};
-
+    verify_report                verify{};
+    const char*                  error = nullptr;
+    host_res_layout              res_layout{};
     [[nodiscard]] constexpr bool ok() const noexcept {
-        return verify.ok() && (error == nullptr || error[0] == '\0');
+        return verify.ok() && (!error || !error[0]);
     }
 };
 

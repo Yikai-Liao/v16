@@ -16,22 +16,19 @@ namespace v16::substrate::detail {
 inline constexpr uint32_t K_NO_REMAT = 0xFFFFFFFFu;
 
 struct CallSaveMasks {
-    uint32_t gpr   = 0;
-    uint32_t fpr64 = 0;
+    uint32_t gpr = 0, fpr64 = 0;
 };
 static_assert(std::is_trivially_copyable_v<CallSaveMasks>);
 
 struct Fixup {
-    uint32_t off  = 0;
-    uint32_t di   = 0;
+    uint32_t off = 0, di = 0;
     uint16_t lbl  = 0;
     uint8_t  kind = 0;
 };
 static_assert(std::is_trivially_copyable_v<Fixup>);
 
 struct LayoutBlock {
-    uint32_t start           = 0;
-    uint32_t end             = 0;
+    uint32_t start = 0, end = 0;
     uint16_t fallthrough_lbl = 0xFFFF;
     bool     is_cold         = false;
 };
@@ -42,11 +39,8 @@ struct AllocPlan {
     arena_vec<uint32_t>           remat_def;
     arena_vec<CallSaveMasks>      call_saves;
     arena_vec<LayoutBlock>        layout;
-    uint32_t                      num_spill_slots     = 0;
-    uint32_t                      max_call_save_slots = 0;
-    uint32_t                      max_out_stack_args  = 0;
-    uint32_t                      used_callee_gpr     = 0;
-    uint32_t                      used_callee_fpr     = 0;
+    uint32_t num_spill_slots = 0, max_call_save_slots = 0, max_out_stack_args = 0;
+    uint32_t used_callee_gpr = 0, used_callee_fpr = 0;
 
     explicit AllocPlan(compile_arena& arena) noexcept :
         vregs(arena), remat_def(arena), call_saves(arena), layout(arena) {}
@@ -73,8 +67,7 @@ struct MoveLoc {
 };
 
 struct ParallelMove {
-    MoveLoc dst;
-    MoveLoc src;
+    MoveLoc dst, src;
 };
 
 /// Resolve parallel register/memory moves into an ordered sequential schedule using scratch_reg.
@@ -83,9 +76,8 @@ void resolve_parallel_moves(
     std::span<ParallelMove> moves, uint8_t scratch_reg, EmitFn&& emit_one
 ) noexcept {
     size_t n = 0;
-    for (const auto& mv : moves) {
+    for (const auto& mv : moves)
         if (!(mv.dst == mv.src)) moves[n++] = mv;
-    }
     const MoveLoc tmp{MoveLoc::Kind::Reg, scratch_reg, 0, 0};
     while (n > 0u) {
         size_t ready = n;
@@ -133,13 +125,9 @@ void emit_abi_moves(
     uint8_t                   fpr_sc,
     EmitFn&&                  emit_pmove
 ) noexcept {
-    ParallelMove gm[kMaxCallArgs]{};
-    ParallelMove fm[kMaxCallArgs]{};
-    size_t       ng = 0;
-    size_t       nf = 0;
-    uint8_t      gi = 0;
-    uint8_t      fi = 0;
-    uint8_t      si = 0;
+    ParallelMove gm[kMaxCallArgs]{}, fm[kMaxCallArgs]{};
+    size_t       ng = 0, nf = 0;
+    uint8_t      gi = 0, fi = 0, si = 0;
     const bool   in = (dir == AbiMoveDir::Params);
     const size_t n
         = in ? (e.prog.num_params < e.prog.num_vregs ? e.prog.num_params : e.prog.num_vregs) :

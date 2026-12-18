@@ -63,6 +63,7 @@ struct bitword_view {
     }
 };
 
+/// Allocate a zeroed bitword_view of capacity n in arena a.
 [[nodiscard]] inline bitword_view alloc_bitwords(substrate::compile_arena& a, uint32_t n) noexcept {
     auto         b = a.alloc_array<uint64_t>((size_t(n) + 63u) >> 6u);
     bitword_view v{b, b.empty() ? 0u : n};
@@ -70,8 +71,7 @@ struct bitword_view {
 }
 
 struct payload_subst_table {
-    std::span<uint32_t> next{};
-    std::span<uint32_t> retired{};
+    std::span<uint32_t> next{}, retired{};
     uint32_t            retired_count = 0;
     bool                compressed    = true;
 
@@ -174,6 +174,7 @@ void remap_node_operands(prim_graph& g, prim_node& n, Fn&& fn) noexcept {
     }
 }
 
+/// Visit every SSA value read directly by node n.
 template<typename Fn>
 void for_each_node_use(const prim_graph& g, const prim_node& n, Fn&& fn) noexcept {
     prim_node c = n;
@@ -182,13 +183,14 @@ void for_each_node_use(const prim_graph& g, const prim_node& n, Fn&& fn) noexcep
     });
 }
 
-inline constexpr uint32_t K_LATTICE_TOP = UINT32_MAX - 1u;
-inline constexpr uint32_t K_LATTICE_BOT = UINT32_MAX;
+inline constexpr uint32_t K_LATTICE_TOP = UINT32_MAX - 1u, K_LATTICE_BOT = UINT32_MAX;
 
+/// Compute flat two-level lattice meet of a and b.
 [[nodiscard]] constexpr uint32_t meet_lattice_val(uint32_t a, uint32_t b) noexcept {
     return (a == K_LATTICE_TOP) ? b : ((b == K_LATTICE_TOP || a == b) ? a : K_LATTICE_BOT);
 }
 
+/// Return true and populate cp_out when node n carries a cutpoint descriptor index.
 [[nodiscard]] constexpr bool node_has_cutpoint(const prim_node& n, uint16_t& cp_out) noexcept {
     cp_out = n.aux_id;
     switch (prim_op(n.op)) {
@@ -208,6 +210,7 @@ inline constexpr uint32_t K_LATTICE_BOT = UINT32_MAX;
     }
 }
 
+/// Visit outgoing CFG terminator edges (target_bb, arm) of block b.
 template<typename Fn>
 bool for_each_term_edge(const prim_graph& g, uint32_t b, Fn&& fn) noexcept {
     const auto& bb = g.blocks[b];
@@ -222,10 +225,7 @@ bool for_each_term_edge(const prim_graph& g, uint32_t b, Fn&& fn) noexcept {
 
 struct cfg_dom_tree {
     substrate::arena_vec<uint8_t>  reachable;
-    substrate::arena_vec<uint32_t> rpo;
-    substrate::arena_vec<uint32_t> rpo_idx;
-    substrate::arena_vec<uint32_t> idom;
-    substrate::arena_vec<uint32_t> pred_off;
+    substrate::arena_vec<uint32_t> rpo, rpo_idx, idom, pred_off;
     substrate::arena_vec<cfg_edge> pred_list;
 
     explicit cfg_dom_tree(substrate::compile_arena& a) noexcept :
@@ -234,14 +234,67 @@ struct cfg_dom_tree {
     [[nodiscard]] bool build(const prim_graph& g, const char** err = nullptr) noexcept;
     [[nodiscard]] bool dominates(uint32_t a, uint32_t b) const noexcept;
     [[nodiscard]] std::span<const cfg_edge> preds_of(uint32_t b) const noexcept {
-        return b + 1u < pred_off.size() ?
-                   std::span<const cfg_edge>{
-                       pred_list.data() + pred_off[b], pred_off[b + 1u] - pred_off[b]
-                   } :
-                   std::span<const cfg_edge>{};
+        if (b + 1u >= pred_off.size()) return {};
+        return {pred_list.data() + pred_off[b], pred_off[b + 1u] - pred_off[b]};
     }
 };
 
+/// Propagate unique alloc_virt origin IDs across block params, borrow_pin, retain_ref, and select.
+inline void propagate_virt_origins_fixpoint(
+    const prim_graph&         g,
+    std::span<const uint32_t> rpo,
+    std::span<const uint8_t>  reach,
+    std::span<uint16_t>       virt_of
+) noexcept {
+    const auto ncount = uint32_t(virt_of.size());
+    for (bool chg = true; chg;) {
+        chg = false;
+        for (const uint32_t b : rpo) {
+            const auto& bb = g.blocks[b];
+            for (uint32_t p = 0; p < bb.params.size; ++p) {
+                const uint32_t pid = bb.params.data[p];
+                if (pid >= ncount || g.nodes[pid].rep != val_rep::obj_ref) continue;
+                uint16_t common = UINT16_MAX;
+                bool     first = true, ok = true;
+                for (const auto& ie : bb.in_edges.span()) {
+                    if (ie.pred_bb >= reach.size() || !reach[ie.pred_bb]) continue;
+                    const auto ea = g.edge_args(ie.pred_bb, ie.branch_arm);
+                    if (p >= ea.size() || ea[p] >= ncount || virt_of[ea[p]] == UINT16_MAX
+                        || (!first && virt_of[ea[p]] != common)) {
+                        ok = false;
+                        break;
+                    }
+                    common = virt_of[ea[p]];
+                    first  = false;
+                }
+                const uint16_t nv = (!first && ok) ? common : UINT16_MAX;
+                if (virt_of[pid] != nv) virt_of[pid] = nv, chg = true;
+            }
+            for (const uint32_t id : bb.insts.span()) {
+                if (id >= ncount) continue;
+                const auto& n  = g.nodes[id];
+                const auto  op = prim_op(n.op);
+                uint16_t    nv = virt_of[id];
+                if (op == prim_op::borrow_pin && n.lhs < ncount && virt_of[n.lhs] != UINT16_MAX
+                    && (n.rhs == UINT32_MAX
+                        || (n.rhs < ncount && virt_of[n.rhs] == virt_of[n.lhs])))
+                    nv = virt_of[n.lhs];
+                else if (
+                    op == prim_op::retain_ref && n.lhs < ncount && virt_of[n.lhs] != UINT16_MAX
+                )
+                    nv = virt_of[n.lhs];
+                else if (
+                    op == prim_op::select && n.lhs < ncount && n.rhs < ncount
+                    && virt_of[n.lhs] != UINT16_MAX && virt_of[n.lhs] == virt_of[n.rhs]
+                )
+                    nv = virt_of[n.lhs];
+                if (virt_of[id] != nv) virt_of[id] = nv, chg = true;
+            }
+        }
+    }
+}
+
+/// Remove dropped instructions from bb while sliding attached local_event anchors forward.
 template<typename DropFn>
 void compact_block_insts(prim_graph& g, prim_block& bb, DropFn&& drop) noexcept {
     uint32_t ev = bb.ev_begin, pend = bb.ev_begin, w = 0u;
@@ -258,14 +311,10 @@ void compact_block_insts(prim_graph& g, prim_block& bb, DropFn&& drop) noexcept 
 
 struct demand_edge_desc {
     uint32_t                  target_bb = 0;
-    std::span<const uint32_t> actual_args{};
-    std::span<const uint32_t> edge_uses{};
+    std::span<const uint32_t> actual_args{}, edge_uses{};
 };
 struct demand_block_desc {
-    std::span<const uint32_t>         params{};
-    std::span<const uint32_t>         inst_defs{};
-    std::span<const uint32_t>         normal_uses{};
-    std::span<const uint32_t>         recovery_uses{};
+    std::span<const uint32_t>         params{}, inst_defs{}, normal_uses{}, recovery_uses{};
     std::span<const demand_edge_desc> out_edges{};
 };
 
@@ -305,11 +354,8 @@ struct transfer_action {
     uint32_t    src_val_id    = UINT32_MAX;
 };
 struct transfer_plan_res {
-    transfer_status status        = transfer_status::ok;
-    uint32_t        action_count  = 0;
-    uint32_t        retain_count  = 0;
-    uint32_t        move_count    = 0;
-    uint32_t        release_count = 0;
+    transfer_status status       = transfer_status::ok;
+    uint32_t        action_count = 0, retain_count = 0, move_count = 0, release_count = 0;
 };
 
 [[nodiscard]] transfer_plan_res plan_edge_transfers(

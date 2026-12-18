@@ -60,8 +60,7 @@ struct scalar_eval_res {
 
 [[nodiscard]] constexpr int64_t floordiv_i64_nonzero(int64_t a, int64_t b) noexcept {
     if (b == -1) return (a == INT64_MIN) ? 0 : -a;
-    int64_t       q = a / b;
-    const int64_t r = a % b;
+    const int64_t q = a / b, r = a % b;
     return (r != 0 && ((r ^ b) < 0)) ? (q - 1) : q;
 }
 [[nodiscard]] constexpr int64_t mod_i64_nonzero(int64_t a, int64_t b) noexcept {
@@ -93,7 +92,6 @@ template<typename F>
 [[nodiscard]] inline double mod_f64_nonzero(double a, double b) noexcept {
     return mod_fp_nonzero(a, b);
 }
-
 [[nodiscard]] constexpr bool try_i64_to_f64_exact(int64_t x, double& f) noexcept {
     return x >= -MAX_EXACT_F64_INT && x <= MAX_EXACT_F64_INT && (f = static_cast<double>(x), true);
 }
