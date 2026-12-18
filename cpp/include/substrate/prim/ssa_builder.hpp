@@ -348,3 +348,17 @@ private:
         uint32_t bb, uint16_t s, local_op op, uint32_t v, uint8_t fl, uint32_t pc = ~0u
     ) noexcept;
     void propagate_eval_stack(uint32_t target_bb, uint16_t depth) noexcept;
+
+    prim_graph*   graph_ = nullptr;
+    graph_builder builder_;
+    uint16_t      local_count_ = 0, eval_cap_ = 0;
+    uint32_t      total_slots_ = 0, tracked_blocks_ = 0, unbound_ids_[V16_REP_COUNT]{};
+    bool          stack_mismatch_ = false;
+    substrate::arena_vec<uint32_t>         defs_;
+    substrate::arena_vec<incomplete_param> incomplete_;
+    substrate::arena_vec<uint16_t>         eval_depth_;
+    substrate::arena_vec<uint8_t>          eval_seeded_;
+    substrate::arena_vec<uint32_t>         alias_next_, alias_retired_;
+};
+
+}   // namespace v16::prim
