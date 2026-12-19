@@ -343,14 +343,40 @@ if(V16_BUILD_PYEXT)
     endif()
     find_package(nanobind CONFIG REQUIRED)
 
-    set(_V16_SOURCES
-        cpp/src/v16/v16_module.cpp
-        cpp/src/v16/cpython_core_island.cpp
-        cpp/src/v16/runtime_bridge.cpp
-        cpp/src/v16/registry.cpp
-        cpp/src/v16/vectorcall_dispatch.cpp
-        cpp/src/v16/lift_py315.cpp
-    )
+    set(_V16_SRC_DIR "cpp/src/v16")
+    file(GLOB _v16_flat_ssa_dir_tus LIST_DIRECTORIES false
+        RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "${_V16_SRC_DIR}/flat_ssa/*.cpp")
+    if(_v16_flat_ssa_dir_tus)
+        # Paired-benchmark baseline overlay (pre-PrimIR V1 tree).
+        list(SORT _v16_flat_ssa_dir_tus)
+        set(_V16_SOURCES ${_V16_SRC_DIR}/v16_module.cpp ${_v16_flat_ssa_dir_tus})
+        foreach(_v16_tu
+            ${_V16_SRC_DIR}/cpython_core_island.cpp
+            ${_V16_SRC_DIR}/runtime_stats.cpp
+            ${_V16_SRC_DIR}/entry_stub_table.cpp
+            ${_V16_SRC_DIR}/external_span.cpp
+            ${_V16_SRC_DIR}/swar_object.cpp
+            ${_V16_SRC_DIR}/ic_recipe.cpp
+            ${_V16_SRC_DIR}/direct_dispatch.cpp
+            ${_V16_SRC_DIR}/watcher_graph.cpp
+            ${_V16_SRC_DIR}/runtime_bridge.cpp
+            ${_V16_SRC_DIR}/registry.cpp
+            ${_V16_SRC_DIR}/jit_dispatch.cpp
+        )
+            if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_v16_tu}")
+                list(APPEND _V16_SOURCES "${_v16_tu}")
+            endif()
+        endforeach()
+    else()
+        set(_V16_SOURCES
+            ${_V16_SRC_DIR}/v16_module.cpp
+            ${_V16_SRC_DIR}/cpython_core_island.cpp
+            ${_V16_SRC_DIR}/runtime_bridge.cpp
+            ${_V16_SRC_DIR}/registry.cpp
+            ${_V16_SRC_DIR}/vectorcall_dispatch.cpp
+            ${_V16_SRC_DIR}/lift_py315.cpp
+        )
+    endif()
     Python_add_library(_v16 MODULE WITH_SOABI ${_V16_SOURCES})
     v16_apply_warnings(_v16)
     target_include_directories(_v16 PRIVATE

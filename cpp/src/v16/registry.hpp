@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include <stria/flat_map.hpp>
 
@@ -28,16 +29,17 @@ struct alignas(64) CounterStripe {
 };
 
 struct alignas(64) FnMeta {
-    PyFunctionObject*     fn{};
-    vectorcallfunc        stock_vectorcall{}, stub_vectorcall{nullptr};
-    std::atomic<int32_t>  warmup_override{-1};
-    std::atomic<uint64_t> rejected_param_keys[4]{};
-    CounterStripe         native_stripes[64]{};
-    std::atomic<uint64_t> warmup_calls{0}, native_calls{0}, bailout_calls{0};
-    std::atomic<uint64_t> dep_epoch{1}, deopt_count{0};
-    std::atomic<bool>     compiling{false}, demoted{false}, verifying{false};
-    FnMeta*               next_retired{nullptr};
-    SigSlot               sig_table[4]{};
+    std::atomic<PyFunctionObject*> fn{nullptr};
+    vectorcallfunc                 stock_vectorcall{}, stub_vectorcall{nullptr};
+    std::atomic<int32_t>           warmup_override{-1};
+    std::atomic<uint64_t>          rejected_param_keys[4]{};
+    CounterStripe                  native_stripes[64]{};
+    std::atomic<uint64_t>          warmup_calls{0}, native_calls{0}, bailout_calls{0};
+    std::atomic<uint64_t>          dep_epoch{1}, deopt_count{0};
+    std::atomic<bool> compiling{false}, demoted{false}, verifying{false}, untracked{false};
+    FnMeta*           next_retired{nullptr};
+    SigSlot           sig_table[4]{};
+    char              name[96]{};
 
     [[nodiscard]] uint64_t total_native_calls() const noexcept;
 };
@@ -53,7 +55,7 @@ struct alignas(64) ThreadCallSlot {
     ThreadCallSlot*                        next{nullptr};
 };
 
-extern __thread ThreadCallSlot*      g_tls_slot __attribute__((tls_model("initial-exec")));
+extern __thread ThreadCallSlot*      g_tls_slot;
 [[nodiscard]] inline ThreadCallSlot* cached_thread_call_slot() noexcept { return g_tls_slot; }
 
 struct DeferredReleaseBatch {
@@ -61,9 +63,42 @@ struct DeferredReleaseBatch {
     size_t                    unit_count{0};
 };
 
+struct AggregatedMetrics {
+    uint64_t compile_ns{0};
+    uint64_t frame_bytes{0};
+    uint64_t prim_nodes_initial{0};
+    uint64_t prim_nodes_final{0};
+    uint64_t rc_ops_elided{0};
+    uint64_t rc_ops_survived{0};
+    uint64_t virt_allocs_elided{0};
+    uint64_t virt_commits_emitted{0};
+    uint64_t guards_hoisted_licm{0};
+    uint64_t guards_in_loop{0};
+    uint64_t hot_code_bytes{0};
+    uint64_t cold_code_bytes{0};
+    uint64_t pc_loc_count{0};
+    uint64_t spilled_vregs{0};
+    uint64_t cutpoint_count{0};
+    uint8_t  strip_mode{0};
+    uint8_t  recompile_epoch{0};
+};
+
+struct CompiledUnitInfo {
+    char     name[96]{};
+    size_t   code_bytes{0};
+    uint64_t native_calls{0};
+    uint64_t bailout_calls{0};
+    uint64_t deopt_count{0};
+};
+
 struct RegistryStats {
-    size_t   compiled_fns{0};
-    uint64_t native_calls{0}, bailout_calls{0};
+    size_t            compiled_fns{0};
+    size_t            tracked_fns{0};
+    size_t            retired_units_pending{0};
+    uint64_t          native_calls{0}, bailout_calls{0}, watcher_invalidations{0};
+    uint64_t          fn_meta_allocs{0}, unit_allocs{0}, unit_reclaims{0};
+    uint64_t          cutpoint_hits{0}, resume_steps{0};
+    AggregatedMetrics metrics{};
 };
 
 [[nodiscard]] ThreadCallSlot& current_thread_call_slot() noexcept;
@@ -98,10 +133,18 @@ struct DictBinding {
     DictBinding               builtin = {}
 ) noexcept;
 void invalidate_fn_meta(FnMeta* meta, bool demote = false) noexcept;
+void detach_fn_meta_for_verify(PyFunctionObject* fn) noexcept;
+void set_max_code_bytes_limit(int64_t limit) noexcept;
+void set_compile_fuel_limit(int64_t fuel) noexcept;
+void record_deopt_resume(uint64_t steps) noexcept;
 /// Retain an optional dependency key until invalidation or function destruction.
 [[nodiscard]] bool subscribe_dict_watch(
     PyObject* dict_obj, FnMeta* meta, PyObject* key = nullptr
 ) noexcept;
+[[nodiscard]] bool          is_vectorcall_bound(PyFunctionObject* fn, const FnMeta* meta) noexcept;
 [[nodiscard]] RegistryStats registry_collect_stats(bool reset = false) noexcept;
+AggregatedMetrics           registry_collect_fn_metrics(const FnMeta* meta) noexcept;
+[[nodiscard]] std::vector<CompiledUnitInfo> registry_list_compiled_units();
+[[nodiscard]] std::vector<CompiledUnitInfo> registry_top_bailouts();
 
 }   // namespace v16::py

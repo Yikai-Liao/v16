@@ -179,9 +179,9 @@ class Kernel:
         self.base = self.cursor
         self.cursor += batch
         self.outputs = [None] * batch
-        self.before = self.runtime.stats()
         if hasattr(self.target, "restore"):
             self.target.restore(batch)
+        self.before = self.runtime.stats()
 
     def run_batch(self, batch):
         with self.context():

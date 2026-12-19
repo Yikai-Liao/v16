@@ -324,7 +324,8 @@ uint32_t py_on_deopt_spill_frame(const substrate::deopt_spill_frame* frame, void
 }
 
 bool try_compile_and_install_sig(FnMeta* meta, std::span<const R> param_reps) noexcept {
-    if (!meta || !meta->fn || param_reps.size() > 8u) return false;
+    auto* fn = meta ? meta->fn.load(std::memory_order_acquire) : nullptr;
+    if (!fn || param_reps.size() > 8u) return false;
     const uint64_t pkey   = pack_sig_slot_key(param_reps, R::void_);
     auto           is_rej = [&]() noexcept {
         return std::ranges::any_of(meta->rejected_param_keys, [&](const auto& s) {
@@ -348,7 +349,7 @@ bool try_compile_and_install_sig(FnMeta* meta, std::span<const R> param_reps) no
     dct8::lexical_scope      scope;
     substrate::compile_arena arena(scope);
     auto                     env = make_py_lower_env(nullptr);
-    LiftOutput out    = lift_py315_to_prim(meta->fn, param_reps, env.rc.is_free_threaded, arena);
+    LiftOutput out    = lift_py315_to_prim(fn, param_reps, env.rc.is_free_threaded, arena);
     auto       reject = [&]() {
         prim::free_frozen_prim_graph(const_cast<prim::prim_graph*>(out.frozen_resume_g));
         for (auto& s : meta->rejected_param_keys) {
@@ -373,12 +374,16 @@ bool try_compile_and_install_sig(FnMeta* meta, std::span<const R> param_reps) no
     cfg.abi      = prim::entry_abi::prim_status_out;
     cfg.resume_g = out.frozen_resume_g;
     prim::lower_result lr{};
-    auto* unit = prim::compile_prim_unit(*out.opt_g, env, cfg, substrate::host_arch(), &lr);
+    auto*              unit
+        = prim::compile_prim_unit(*out.opt_g, env, cfg, substrate::host_arch(), &lr, &out.metrics);
     if (!lr.ok() || !unit) {
         if (unit) substrate::release_unit_pin(unit);
         delete ow;
         return reject();
     }
+    unit->metrics = out.metrics;
+    if (unit->metrics.hot_code_bytes == 0 && unit->code_bytes > 0)
+        unit->metrics.hot_code_bytes = uint16_t(std::min<uint32_t>(unit->code_bytes, 65535u));
     unit->expected_dep_epoch = uint32_t(epoch);
     unit->reclaim_ctx        = ow;
     unit->on_reclaim         = &reclaim_deopt_ctx;

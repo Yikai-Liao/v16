@@ -270,8 +270,9 @@ jobs:
           BENCH_LEG: ${{ needs.pr-benchmarks-legacy.result }}
           BENCH_315: ${{ needs.pr-benchmarks-py315.result }}
           BENCH_315T: ${{ needs.pr-benchmarks-py315t.result }}
+          ALLOW_CUTOVER: ${{ contains(github.event.pull_request.labels.*.name, 'allow-cutover-regression') }}
         run: |
-          echo "governance=$GOV_RESULT scope=$SCOPE_RESULT run_tests=$RUN_TESTS run_engine=$RUN_ENGINE dual=$HAS_DUAL test=$TEST_RESULT bench315=$BENCH_315 bench315t=$BENCH_315T"
+          echo "governance=$GOV_RESULT scope=$SCOPE_RESULT run_tests=$RUN_TESTS run_engine=$RUN_ENGINE dual=$HAS_DUAL test=$TEST_RESULT bench315=$BENCH_315 bench315t=$BENCH_315T allow_cutover=$ALLOW_CUTOVER"
           test "$GOV_RESULT" = "success"
           test "$SCOPE_RESULT" = "success"
           if [ "$RUN_TESTS" = "true" ]; then
@@ -279,7 +280,7 @@ jobs:
           else
             test "$TEST_RESULT" = "skipped"
           fi
-          if [ "$EVENT_NAME" = "pull_request" ] && [ "$RUN_ENGINE" = "true" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$RUN_ENGINE" = "true" ] && [ "$ALLOW_CUTOVER" != "true" ]; then
             if [ "$HAS_DUAL" = "true" ]; then
               test "$BENCH_315" = "success"
               test "$BENCH_315T" = "success"

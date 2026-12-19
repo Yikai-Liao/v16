@@ -20,8 +20,8 @@
 
 namespace v16::py {
 
-__thread ThreadCallSlot* g_tls_slot __attribute__((tls_model("initial-exec"))) = nullptr;
-bool                     g_membarrier_ok                                       = false;
+__thread ThreadCallSlot* g_tls_slot      = nullptr;
+bool                     g_membarrier_ok = false;
 std::atomic<bool>        process_enabled{false}, verify_allowed{true};
 
 namespace {
@@ -55,6 +55,12 @@ ThreadCallSlot*       call_slots        = nullptr;
 std::atomic<uint32_t> next_stripe{0};
 int                   dict_watcher = -1, func_watcher = -1;
 std::atomic<int32_t>  process_warmup{-1};
+int64_t               max_code_bytes_limit = -1, compile_fuel_limit = -1;
+size_t                installed_code_bytes = 0;
+std::atomic<size_t>   retired_pending{0};
+std::atomic<uint64_t> watcher_invalidation_count{0};
+std::atomic<uint64_t> fn_meta_alloc_count{0}, unit_alloc_count{0}, unit_reclaim_count{0};
+std::atomic<uint64_t> cutpoint_hit_count{0}, resume_step_count{0};
 
 Shard& shard_of(PyFunctionObject* fn) noexcept {
     return shards[(reinterpret_cast<uintptr_t>(fn) >> 4) & 15u];
@@ -87,7 +93,8 @@ void reset_meta_counters(FnMeta* m) noexcept {
 void recycle_fn_meta(FnMeta* m) noexcept {
     if (!m) return;
     std::lock_guard lk(stub_mu);
-    m->fn             = nullptr;
+    m->fn.store(nullptr, rel);
+    m->untracked.store(false, rel);
     m->next_retired   = retired_meta_head;
     retired_meta_head = m;
 }
@@ -147,6 +154,9 @@ bool detach_into_batch(FnMeta* meta, DeferredReleaseBatch& batch) noexcept {
         s.key_bits.store(0, rel);
         if (auto* u = s.unit.exchange(nullptr, ar)) {
             u->detached.store(1, rel);
+            if (u->code_bytes > 0 && installed_code_bytes >= u->code_bytes)
+                installed_code_bytes -= u->code_bytes;
+            retired_pending.fetch_add(1, rlx);
             batch.units[batch.unit_count++] = u;
         }
     }
@@ -196,6 +206,7 @@ int dict_changed(PyDict_WatchEvent ev, PyObject* dict, PyObject* key, PyObject*)
                 more = true;
                 break;
             }
+            watcher_invalidation_count.fetch_add(1, rlx);
             *link   = n->next;
             n->next = dead;
             dead    = n;
@@ -215,15 +226,18 @@ int function_changed(PyFunction_WatchEvent ev, PyFunctionObject* fn, PyObject*) 
         {
             Lock lock(sh.mu);
             if (auto it = sh.entries.find(fn); it != sh.entries.end()) {
-                meta     = it->second;
-                meta->fn = nullptr;
+                meta = it->second;
+                meta->fn.store(nullptr, rel);
                 sh.entries.erase(it);
             }
         }
         if (meta) {
             scrub_dict_subs(meta);
             DeferredReleaseBatch batch{};
-            detach_into_batch(meta, batch);
+            {
+                Lock lock(watch_mu);
+                (void)detach_into_batch(meta, batch);
+            }
             drain_deferred_releases(batch);
             recycle_fn_meta(meta);
         }
@@ -234,15 +248,18 @@ int function_changed(PyFunction_WatchEvent ev, PyFunctionObject* fn, PyObject*) 
         || ev == PyFunction_EVENT_MODIFY_KWDEFAULTS
     ) {
         if (auto* m = lookup_fn_meta(fn)) {
+            watcher_invalidation_count.fetch_add(1, rlx);
             invalidate_fn_meta(m, false);
             scrub_dict_subs(m);
             reset_compile_state(m);
-            const vectorcallfunc cur = fn->vectorcall;
-            if (cur && cur != m->stub_vectorcall && cur != &py_vectorcall_trampoline)
-                m->stock_vectorcall = cur;
-            publish_vectorcall(
-                fn, m->stub_vectorcall ? m->stub_vectorcall : &py_vectorcall_trampoline
-            );
+            if (!m->untracked.load(acq)) {
+                const vectorcallfunc cur = fn->vectorcall;
+                if (cur && cur != m->stub_vectorcall && cur != &py_vectorcall_trampoline)
+                    m->stock_vectorcall = cur;
+                publish_vectorcall(
+                    fn, m->stub_vectorcall ? m->stub_vectorcall : &py_vectorcall_trampoline
+                );
+            }
         }
     }
     return 0;
@@ -323,6 +340,8 @@ void drain_deferred_releases(DeferredReleaseBatch& batch) noexcept {
             if (busy) std::this_thread::yield();
         }
         substrate::release_unit_pin(batch.units[i]);
+        retired_pending.fetch_sub(1, rlx);
+        unit_reclaim_count.fetch_add(1, rlx);
     }
     batch.unit_count = 0;
 }
@@ -350,16 +369,46 @@ FnMeta* ensure_fn_meta_fast(
     PyFunctionObject* fn, MetaVectorcallFn meta_target, vectorcallfunc fallback
 ) noexcept {
     if (!fn || !meta_target) return nullptr;
-    if (auto* found = lookup_fn_meta(fn)) return found;
+    if (auto* found = lookup_fn_meta(fn)) {
+        if (found->untracked.exchange(false, ar))
+            publish_vectorcall(fn, found->stub_vectorcall ? found->stub_vectorcall : fallback);
+        return found;
+    }
     FnMeta* cand = acquire_fn_meta(meta_target);
     if (!cand) return nullptr;
     if (!cand->stub_vectorcall && !fallback) {
         recycle_fn_meta(cand);
         return nullptr;
     }
-    cand->fn               = fn;
+    cand->fn.store(fn, rel);
+    cand->untracked.store(false, rel);
     cand->stock_vectorcall = fn->vectorcall;
-    auto& sh               = shard_of(fn);
+    PyObject* name_obj     = nullptr;
+    Py_BEGIN_CRITICAL_SECTION(reinterpret_cast<PyObject*>(fn));
+    if (fn->func_qualname && PyUnicode_Check(fn->func_qualname))
+        name_obj = Py_NewRef(fn->func_qualname);
+    else if (fn->func_name && PyUnicode_Check(fn->func_name))
+        name_obj = Py_NewRef(fn->func_name);
+    Py_END_CRITICAL_SECTION();
+    Py_ssize_t  qlen = 0;
+    const char* qn   = nullptr;
+    if (name_obj) {
+        qn = PyUnicode_AsUTF8AndSize(name_obj, &qlen);
+        if (!qn) PyErr_Clear();
+    }
+    if (!qn || qlen <= 0) {
+        std::memcpy(cand->name, "<fn>", 5);
+    } else {
+        size_t n = size_t(qlen);
+        if (n > sizeof(cand->name) - 1) {
+            n = sizeof(cand->name) - 1;
+            while (n > 0 && (static_cast<unsigned char>(qn[n]) & 0xC0u) == 0x80u) --n;
+        }
+        std::memcpy(cand->name, qn, n);
+        cand->name[n] = '\0';
+    }
+    Py_XDECREF(name_obj);
+    auto& sh = shard_of(fn);
     Lock  lock(sh.mu);
     auto [it, ok] = sh.entries.try_emplace(fn, cand);
     FnMeta* res   = it->second;
@@ -367,6 +416,7 @@ FnMeta* ensure_fn_meta_fast(
         recycle_fn_meta(cand);
         return res;
     }
+    fn_meta_alloc_count.fetch_add(1, rlx);
     publish_vectorcall(fn, cand->stub_vectorcall ? cand->stub_vectorcall : fallback);
     return cand;
 }
@@ -382,6 +432,11 @@ bool install_sig_slot(
     bool installed = false;
     auto install   = [&] {
         Lock lock(watch_mu);
+        if (meta->untracked.load(acq)) return;
+        if (max_code_bytes_limit >= 0
+            && (installed_code_bytes + u->code_bytes > size_t(max_code_bytes_limit)))
+            return;
+        if (compile_fuel_limit == 0) return;
         if (meta->dep_epoch.load(acq) == expected_epoch) {
             for (auto& s : meta->sig_table) {
                 uint64_t zero = 0;
@@ -389,6 +444,9 @@ bool install_sig_slot(
                     s.unit.store(u, rel);
                     const auto pc = reinterpret_cast<uint64_t>(u->entry_ptrs[0]);
                     s.entry_pc.store(pc, rel);
+                    installed_code_bytes += u->code_bytes;
+                    unit_alloc_count.fetch_add(1, rlx);
+                    if (compile_fuel_limit > 0) --compile_fuel_limit;
                     installed = true;
                     break;
                 }
@@ -396,7 +454,8 @@ bool install_sig_slot(
         }
     };
     if (builtin.key) {
-        auto* fn = meta->fn;
+        auto* fn = meta->fn.load(acq);
+        if (!fn) return false;
         Py_BEGIN_CRITICAL_SECTION2(fn->func_globals, fn->func_builtins);
         const bool valid
             = !PyDict_GetItemWithError(fn->func_globals, builtin.key)
@@ -409,6 +468,36 @@ bool install_sig_slot(
     return installed;
 }
 
+void set_max_code_bytes_limit(int64_t limit) noexcept {
+    Lock lock(watch_mu);
+    max_code_bytes_limit = limit;
+}
+
+void record_deopt_resume(uint64_t steps) noexcept {
+    cutpoint_hit_count.fetch_add(1, rlx);
+    resume_step_count.fetch_add(steps, rlx);
+}
+
+void set_compile_fuel_limit(int64_t fuel) noexcept {
+    Lock lock(watch_mu);
+    compile_fuel_limit = fuel;
+}
+
+void detach_fn_meta_for_verify(PyFunctionObject* fn) noexcept {
+    if (!fn) return;
+    FnMeta* meta = lookup_fn_meta(fn);
+    if (!meta) return;
+    meta->untracked.store(true, rel);
+    publish_vectorcall(fn, meta->stock_vectorcall);
+    scrub_dict_subs(meta);
+    DeferredReleaseBatch batch{};
+    {
+        Lock lock(watch_mu);
+        (void)detach_into_batch(meta, batch);
+    }
+    drain_deferred_releases(batch);
+}
+
 void invalidate_fn_meta(FnMeta* meta, bool demote) noexcept {
     if (!meta) return;
     DeferredReleaseBatch batch{};
@@ -418,7 +507,7 @@ void invalidate_fn_meta(FnMeta* meta, bool demote) noexcept {
     drain_deferred_releases(batch);
     if (demote) {
         meta->demoted.store(true, rel);
-        publish_vectorcall(meta->fn, meta->stock_vectorcall);
+        if (auto* fn = meta->fn.load(acq)) publish_vectorcall(fn, meta->stock_vectorcall);
     }
 }
 
@@ -440,15 +529,117 @@ bool subscribe_dict_watch(PyObject* dict_obj, FnMeta* meta, PyObject* key) noexc
     return true;
 }
 
-RegistryStats registry_collect_stats(bool reset) noexcept {
-    RegistryStats out{};
+void accumulate_metrics(AggregatedMetrics& dst, const prim::compile_metrics& src) noexcept {
+    dst.compile_ns += src.compile_ns;
+    dst.frame_bytes += src.frame_bytes;
+    dst.prim_nodes_initial += src.prim_nodes_initial;
+    dst.prim_nodes_final += src.prim_nodes_final;
+    dst.rc_ops_elided += src.rc_ops_elided;
+    dst.rc_ops_survived += src.rc_ops_survived;
+    dst.virt_allocs_elided += src.virt_allocs_elided;
+    dst.virt_commits_emitted += src.virt_commits_emitted;
+    dst.guards_hoisted_licm += src.guards_hoisted_licm;
+    dst.guards_in_loop += src.guards_in_loop;
+    dst.hot_code_bytes += src.hot_code_bytes;
+    dst.cold_code_bytes += src.cold_code_bytes;
+    dst.pc_loc_count += src.pc_loc_count;
+    dst.spilled_vregs += src.spilled_vregs;
+    dst.cutpoint_count += src.cutpoint_count;
+    dst.strip_mode      = std::max(dst.strip_mode, src.strip_mode);
+    dst.recompile_epoch = std::max(dst.recompile_epoch, src.recompile_epoch);
+}
+
+bool is_vectorcall_bound(PyFunctionObject* fn, const FnMeta* meta) noexcept {
+    if (!fn || !meta || meta->untracked.load(acq)) return false;
+#ifdef Py_GIL_DISABLED
+    const vectorcallfunc cur = std::atomic_ref<vectorcallfunc>(fn->vectorcall).load(acq);
+#else
+    const vectorcallfunc cur = fn->vectorcall;
+#endif
+    const vectorcallfunc expected
+        = meta->stub_vectorcall ? meta->stub_vectorcall : &py_vectorcall_trampoline;
+    return cur == expected;
+}
+
+AggregatedMetrics registry_collect_fn_metrics(const FnMeta* meta) noexcept {
+    AggregatedMetrics out{};
+    if (!meta) return out;
+    Lock lock(watch_mu);
+    for (const auto& s : meta->sig_table)
+        if (auto* u = s.unit.load(acq)) accumulate_metrics(out, u->metrics);
+    return out;
+}
+
+std::vector<CompiledUnitInfo> registry_list_compiled_units() {
+    std::vector<CompiledUnitInfo> out;
+    Lock                          wlock(watch_mu);
     for (auto& sh : shards) {
         Lock lock(sh.mu);
         sh.entries.for_each([&](const auto&, FnMeta* m) {
-            out.compiled_fns
-                += std::any_of(std::begin(m->sig_table), std::end(m->sig_table), [](const auto& s) {
-                       return s.unit.load(acq) != nullptr;
-                   });
+            if (m->untracked.load(acq)) return;
+            for (const auto& s : m->sig_table) {
+                if (auto* u = s.unit.load(acq)) {
+                    CompiledUnitInfo info{};
+                    std::memcpy(info.name, m->name, sizeof(info.name));
+                    info.code_bytes    = u->code_bytes;
+                    info.native_calls  = m->total_native_calls();
+                    info.bailout_calls = m->bailout_calls.load(rlx);
+                    info.deopt_count   = m->deopt_count.load(rlx);
+                    out.push_back(info);
+                }
+            }
+        });
+    }
+    return out;
+}
+
+std::vector<CompiledUnitInfo> registry_top_bailouts() {
+    std::vector<CompiledUnitInfo> out;
+    Lock                          wlock(watch_mu);
+    for (auto& sh : shards) {
+        Lock lock(sh.mu);
+        sh.entries.for_each([&](const auto&, FnMeta* m) {
+            if (m->untracked.load(acq)) return;
+            const uint64_t bailouts = m->bailout_calls.load(rlx);
+            const uint64_t deopts   = m->deopt_count.load(rlx);
+            if (bailouts == 0 && deopts == 0) return;
+            CompiledUnitInfo info{};
+            std::memcpy(info.name, m->name, sizeof(info.name));
+            info.native_calls  = m->total_native_calls();
+            info.bailout_calls = bailouts;
+            info.deopt_count   = deopts;
+            out.push_back(info);
+        });
+    }
+    std::ranges::sort(out, [](const CompiledUnitInfo& a, const CompiledUnitInfo& b) {
+        return (a.bailout_calls + a.deopt_count) > (b.bailout_calls + b.deopt_count);
+    });
+    return out;
+}
+
+RegistryStats registry_collect_stats(bool reset) noexcept {
+    RegistryStats out{};
+    out.retired_units_pending = retired_pending.load(acq);
+    out.watcher_invalidations
+        = reset ? watcher_invalidation_count.exchange(0, ar) : watcher_invalidation_count.load(acq);
+    out.fn_meta_allocs = fn_meta_alloc_count.load(acq);
+    out.unit_allocs    = unit_alloc_count.load(acq);
+    out.unit_reclaims  = unit_reclaim_count.load(acq);
+    out.cutpoint_hits  = reset ? cutpoint_hit_count.exchange(0, ar) : cutpoint_hit_count.load(acq);
+    out.resume_steps   = reset ? resume_step_count.exchange(0, ar) : resume_step_count.load(acq);
+    Lock wlock(watch_mu);
+    for (auto& sh : shards) {
+        Lock lock(sh.mu);
+        sh.entries.for_each([&](const auto&, FnMeta* m) {
+            if (!m->untracked.load(acq)) out.tracked_fns += 1;
+            bool has_unit = false;
+            for (const auto& s : m->sig_table) {
+                if (auto* u = s.unit.load(acq)) {
+                    has_unit = true;
+                    accumulate_metrics(out.metrics, u->metrics);
+                }
+            }
+            out.compiled_fns += size_t(has_unit);
             out.native_calls += m->total_native_calls();
             out.bailout_calls += m->bailout_calls.load(rlx);
             if (reset) {

@@ -82,6 +82,14 @@ struct alignas(8) eh_frame_record {
 };
 static_assert(sizeof(eh_frame_record) == 64);
 
+const void* eh_register_handle(const eh_frame_record& rec) noexcept {
+#if defined(__APPLE__)
+    return &rec.fde_len;
+#else
+    return &rec.cie_len;
+#endif
+}
+
 struct code_slab;
 struct code_subpage {
     code_slab*    owner{nullptr};
@@ -206,11 +214,13 @@ bool write_slab(code_slab& slab, size_t off, const uint8_t* src, size_t bytes) n
     if (!bytes) return true;
     uint8_t* rx = slab.rx_base + off;
 #if defined(__APPLE__) && defined(__aarch64__)
-    std::lock_guard lk(slab.rw_mu);
-    ::pthread_jit_write_protect_np(0);
-    std::memcpy(rx, src, bytes);
-    ::pthread_jit_write_protect_np(1);
-    flush_icache(rx, bytes);
+    {
+        std::lock_guard lk(slab.rw_mu);
+        ::pthread_jit_write_protect_np(0);
+        std::memcpy(rx, src, bytes);
+        ::pthread_jit_write_protect_np(1);
+        flush_icache(rx, bytes);
+    }
     return true;
 #elif defined(__linux__)
     if (slab.memfd >= 0) {
@@ -238,7 +248,8 @@ bool write_slab(code_slab& slab, size_t off, const uint8_t* src, size_t bytes) n
 void destroy_slab(code_slab* slab) noexcept {
     if (!slab) return;
 #if defined(__APPLE__) || defined(__linux__)
-    if (slab->eh_registered && slab->owner_pid == ::getpid()) __deregister_frame(&slab->eh_frame);
+    if (slab->eh_registered && slab->owner_pid == ::getpid())
+        __deregister_frame(eh_register_handle(slab->eh_frame));
 #endif
     if (slab->rx_base && slab->cap) (void)::munmap(slab->rx_base, slab->cap);
     if (slab->memfd >= 0) (void)::close(slab->memfd);
@@ -394,7 +405,7 @@ code_slab* allocate_slab(pid_t pid, uint16_t slab_idx) noexcept {
     slab->eh_frame.pc_begin = reinterpret_cast<uintptr_t>(slab->rx_base);
     slab->eh_frame.pc_range = CODE_SLAB_BYTES;
 #if defined(__APPLE__) || defined(__linux__)
-    __register_frame(&slab->eh_frame);
+    __register_frame(eh_register_handle(slab->eh_frame));
     slab->eh_registered = true;
 #endif
     return slab;

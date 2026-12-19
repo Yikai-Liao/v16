@@ -508,6 +508,9 @@ void set_warmup_compile_hook(WarmupCompileHook hook) noexcept {
 PyObject* jit_vectorcall_meta(
     PyObject* callable, PyObject* const* args, size_t nargsf, PyObject* kwnames, FnMeta* meta
 ) noexcept {
+    // Guard against stale EntryStub invocation after FnMeta slot recycling (ABA).
+    if (reinterpret_cast<PyFunctionObject*>(callable) != meta->fn.load(std::memory_order_acquire))
+        return PyObject_Vectorcall(callable, args, nargsf, kwnames);
     // Stub and trampoline publication guarantees initialized metadata.
     const size_t nargs = PyVectorcall_NARGS(nargsf);
     const bool   allow
