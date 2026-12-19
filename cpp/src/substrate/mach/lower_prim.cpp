@@ -1,18 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include "substrate/prim/lower.hpp"
 
-#include "substrate/prim/edge_ownership.hpp"
-
 #include <algorithm>
 #include <bit>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <limits>
 #include <span>
 
 #include "substrate/mach_ir.hpp"
+#include "substrate/prim/edge_ownership.hpp"
 #include "substrate/prim/scalar_eval.hpp"
 #include "substrate/runtime/code_pool.hpp"
 
@@ -27,46 +23,43 @@ namespace {
 using namespace substrate;
 
 uint64_t V16_PRESERVE_MOST shr_u64_leaf(uint64_t a, uint64_t b) noexcept {
-    return (b < 64u) ? (a >> b) : 0ULL;
+    return b < 64u ? (a >> b) : 0ULL;
 }
 int64_t V16_PRESERVE_MOST floor_div_i64_leaf(int64_t a, int64_t b) noexcept {
-    return (b != 0) ? floordiv_i64_nonzero(a, b) : 0;
+    return b ? floordiv_i64_nonzero(a, b) : 0;
 }
 int64_t V16_PRESERVE_MOST floor_mod_i64_leaf(int64_t a, int64_t b) noexcept {
-    return (b != 0) ? mod_i64_nonzero(a, b) : 0;
+    return b ? mod_i64_nonzero(a, b) : 0;
 }
 uint64_t V16_PRESERVE_MOST div_u64_leaf(uint64_t a, uint64_t b) noexcept { return b ? a / b : 0; }
 uint64_t V16_PRESERVE_MOST mod_u64_leaf(uint64_t a, uint64_t b) noexcept { return b ? a % b : 0; }
-double floor_div_f64_leaf(double vx, double wx) noexcept { return floordiv_f64_nonzero(vx, wx); }
-double floor_mod_f64_leaf(double vx, double wx) noexcept { return mod_f64_nonzero(vx, wx); }
+double floor_div_f64_leaf(double x, double y) noexcept { return floordiv_f64_nonzero(x, y); }
+double floor_mod_f64_leaf(double x, double y) noexcept { return mod_f64_nonzero(x, y); }
 double cvt_u64_to_f64_leaf(uint64_t x) noexcept { return static_cast<double>(x); }
 
-[[nodiscard]] constexpr bool is_unsigned_int_rep(val_rep r) noexcept {
-    return r == val_rep::bool_ || r == val_rep::u8 || r == val_rep::u16 ||
-           r == val_rep::u32 || r == val_rep::u64;
+[[nodiscard]] constexpr bool is_uint_rep(val_rep r) noexcept {
+    return r == val_rep::bool_ || r == val_rep::u8 || r == val_rep::u16 || r == val_rep::u32
+           || r == val_rep::u64;
 }
 [[nodiscard]] constexpr bool is_int_or_bool_rep(val_rep r) noexcept {
-    return is_signed_int_rep(r) || is_unsigned_int_rep(r);
+    return is_signed_int_rep(r) || is_uint_rep(r);
 }
-[[nodiscard]] constexpr uint8_t rep_byte_width(val_rep r) noexcept {
+[[nodiscard]] constexpr uint8_t rep_bytes(val_rep r) noexcept {
     if (r == val_rep::bool_ || r == val_rep::i8 || r == val_rep::u8) return 1u;
     if (r == val_rep::i16 || r == val_rep::u16) return 2u;
     return (r == val_rep::i32 || r == val_rep::u32 || r == val_rep::f32) ? 4u : 8u;
 }
-[[nodiscard]] constexpr uint32_t rep_bit_width(val_rep r) noexcept {
-    return (r == val_rep::bool_) ? 1u : static_cast<uint32_t>(rep_byte_width(r)) * 8u;
+[[nodiscard]] constexpr uint32_t rep_bits(val_rep r) noexcept {
+    return r == val_rep::bool_ ? 1u : uint32_t(rep_bytes(r)) * 8u;
 }
 [[nodiscard]] constexpr int64_t signed_rep_min(val_rep r) noexcept {
-    return (r == val_rep::i8)  ? INT8_MIN
-         : (r == val_rep::i16) ? INT16_MIN
-         : (r == val_rep::i32) ? INT32_MIN
-                               : INT64_MIN;
+    return r == val_rep::i8 ?
+               INT8_MIN :
+               (r == val_rep::i16 ? INT16_MIN : (r == val_rep::i32 ? INT32_MIN : INT64_MIN));
 }
-[[nodiscard]] constexpr uint16_t encode_sid(uint32_t id) noexcept {
-    return (id < 0xFFFEu) ? static_cast<uint16_t>(id + 1u) : 0xFFFFu;
-}
-[[nodiscard]] constexpr uint32_t encode_line(prim_loc loc) noexcept {
-    return (loc.py_lineno >= 0) ? static_cast<uint32_t>(loc.py_lineno) : 0u;
+template<typename Fn>
+[[nodiscard]] uint64_t fn_u64(Fn* fn) noexcept {
+    return reinterpret_cast<uint64_t>(fn);
 }
 
 struct deopt_site {
@@ -74,1409 +67,985 @@ struct deopt_site {
     uint32_t bb_id = 0, step = 0;
     uint16_t cp_id = 0;
 };
-struct cold_decref_site { uint16_t cold_lbl = 0, done_lbl = 0, obj_vreg = kInvalidVReg; };
+struct cold_decref_site {
+    uint16_t cold_lbl = 0, done_lbl = 0, obj_vreg = kInvalidVReg;
+};
 struct cold_call_site {
-    uint16_t cold_lbl  = 0;
-    uint16_t ok_lbl    = 0;
-    uint16_t boxed_lbl = 0;
-    uint16_t exc_lbl   = 0;
-    uint16_t st_vreg   = kInvalidVReg;
-    uint16_t out_ptr   = kInvalidVReg;
-    uint32_t call_id   = 0;
-    uint32_t arg_off   = 0;
-    uint16_t arg_cnt   = 0;
-    bool     relay_fn  = false;
+    uint16_t cold_lbl = 0, ok_lbl = 0, boxed_lbl = 0, exc_lbl = 0;
+    uint16_t st_vreg = kInvalidVReg, out_ptr = kInvalidVReg;
+    uint32_t call_id = 0, arg_off = 0;
+    uint16_t arg_cnt  = 0;
+    bool     relay_fn = false;
 };
 struct hot_edge_move {
     uint16_t edge_lbl = 0, dst_lbl = 0;
     uint32_t pred_bb = 0, target_bb = 0;
-    uint8_t arm = 0;
-    uint16_t sid = 0;
+    uint8_t  arm  = 0;
+    uint16_t sid  = 0;
     uint32_t line = 0;
+};
+struct idx_addr {
+    uint16_t addr = kInvalidVReg;
+    int32_t  off  = 0;
+    uint8_t  ew   = 0;
+    bool     ok   = false;
 };
 
 struct lower_ctx {
-    const prim_graph&                      g;
-    const lower_env&                       env;
-    const lower_config&                    cfg;
-    MachProgram&                           p;
-    substrate::compile_arena&              arena;
-    substrate::arena_vec<uint16_t>         vregs, bb_lbls;
-    cfg_dom_tree                           dom;
-    substrate::arena_vec<uint32_t>         def_bb, def_step;
-    substrate::arena_vec<deopt_site>       deopt_sites;
-    substrate::arena_vec<cold_decref_site> decref_sites;
-    substrate::arena_vec<cold_call_site>   call_sites;
-    substrate::arena_vec<hot_edge_move>    edge_moves;
-    uint16_t  out_ptr_vreg = kInvalidVReg, detached_lbl = 0xFFFFu, oom_abort_lbl = 0xFFFFu;
-    uint32_t  cur_step = 0, max_helper_args = 0;
-    FrameSlot scratch_8b{}, err_i32_slot{}, helper_args_slot{}, call_out_slot{}, host_res_slot{};
-    FrameSlot       out_ptr_home_slot{};
+    using u16_list = std::initializer_list<uint16_t>;
+    const prim_graph&           g;
+    const lower_env&            env;
+    const lower_config&         cfg;
+    MachProgram&                p;
+    compile_arena&              arena;
+    arena_vec<uint16_t>         vregs, bb_lbls;
+    cfg_dom_tree                dom;
+    arena_vec<uint32_t>         def_bb, def_step;
+    arena_vec<deopt_site>       deopt_sites;
+    arena_vec<cold_decref_site> decref_sites;
+    arena_vec<cold_call_site>   call_sites;
+    arena_vec<hot_edge_move>    edge_moves;
+    uint16_t        out_ptr_vreg = kInvalidVReg, detached_lbl = 0xFFFFu, oom_abort_lbl = 0xFFFFu;
+    uint32_t        cur_step = 0, max_args = 0, cur_bb = 0;
+    FrameSlot       scratch_8b{}, err_i32_slot{}, helper_args_slot{}, call_out_slot{};
+    FrameSlot       host_res_slot{}, out_ptr_home_slot{};
     host_res_layout res_layout{};
-    bool      use_pmost = false;
-    const char* err = nullptr;
+    bool            use_pmost = false;
+    const char*     err       = nullptr;
 
-    lower_ctx(const prim_graph& graph, const lower_env& e, const lower_config& c,
-              MachProgram& prog) noexcept
-        : g(graph), env(e), cfg(c), p(prog), arena(prog.arena()),
-          vregs(arena), bb_lbls(arena), dom(arena),
-          def_bb(arena), def_step(arena), deopt_sites(arena),
-          decref_sites(arena), call_sites(arena), edge_moves(arena),
-          use_pmost(c.allow_pmost_abi && substrate::host_supports_pmost()) {}
+    lower_ctx(
+        const prim_graph& gr, const lower_env& e, const lower_config& c, MachProgram& prog
+    ) noexcept :
+        g(gr), env(e), cfg(c), p(prog), arena(prog.arena()), vregs(arena), bb_lbls(arena),
+        dom(arena), def_bb(arena), def_step(arena), deopt_sites(arena), decref_sites(arena),
+        call_sites(arena), edge_moves(arena),
+        use_pmost(c.allow_pmost_abi && host_supports_pmost()) {}
 
     [[nodiscard]] bool fail(const char* msg) noexcept { return err ? false : (err = msg, false); }
-
-    void br_z(uint16_t v, uint16_t lbl, uint32_t ln = 0, uint16_t sid = 0) noexcept {
-        p.emit({.op = MachOp::BranchZero, .lhs = v, .target_label = lbl,
-                .ssa_id = sid, .py_line = ln});
+    [[nodiscard]] int64_t ctx_i64() const noexcept {
+        return int64_t(reinterpret_cast<uintptr_t>(env.deopt_ctx));
     }
-    void br_nz(uint16_t v, uint16_t lbl, uint32_t ln = 0, uint16_t sid = 0) noexcept {
-        p.emit({.op = MachOp::BranchNonZero, .lhs = v, .target_label = lbl,
-                .ssa_id = sid, .py_line = ln});
-    }
-    void mov_v(bool flt, uint16_t dst, uint16_t src, uint32_t ln = 0, uint16_t sid = 0) noexcept {
-        p.emit({.op = flt ? MachOp::MovF64 : MachOp::MovReg, .dst = dst, .lhs = src,
-                .ssa_id = sid, .py_line = ln});
-    }
-    [[nodiscard]] uint16_t emit_un(MachOp op, bool flt, uint16_t lhs,
-                                   uint32_t ln, uint16_t sid) noexcept {
-        const uint16_t dst = p.new_vreg(flt);
-        p.emit({.op = op, .dst = dst, .lhs = lhs, .ssa_id = sid, .py_line = ln});
-        return dst;
-    }
-    [[nodiscard]] uint16_t emit_cmp(bool flt, CondCode cc, uint16_t a, uint16_t b,
-                                    uint32_t ln, uint16_t sid) noexcept {
-        const uint16_t dst = p.new_vreg(false);
-        p.emit({.op = flt ? MachOp::CmpF64 : MachOp::CmpI64, .cond = cc,
-                .dst = dst, .lhs = a, .rhs = b, .ssa_id = sid, .py_line = ln});
-        return dst;
-    }
-    [[nodiscard]] uint16_t emit_sel(bool flt, uint16_t tv, uint16_t fv, uint16_t cv,
-                                    uint32_t ln, uint16_t sid) noexcept {
-        const uint16_t dst = p.new_vreg(flt);
-        p.emit({.op = flt ? MachOp::SelectF64 : MachOp::SelectI64, .dst = dst,
-                .lhs = tv, .rhs = fv, .fn_vreg = cv, .ssa_id = sid, .py_line = ln});
-        return dst;
+    uint16_t cond_neg(uint16_t v, uint16_t c) noexcept {
+        return p.emit_sel(false, p.def_mi(MachOp::NegI64, false, v), v, c);
     }
 
-    [[nodiscard]] uint16_t canon_int(uint16_t v, val_rep r, uint32_t ln, uint16_t sid) noexcept {
+    uint16_t canon_int(uint16_t v, val_rep r) noexcept {
         switch (r) {
-            case val_rep::bool_: return p.and_imm(v, 1, ln, sid);
-            case val_rep::u8:    return p.and_imm(v, 0xFF, ln, sid);
-            case val_rep::u16:   return p.and_imm(v, 0xFFFF, ln, sid);
-            case val_rep::u32:
-                return p.sh_imm(ShiftKind::ShrU, p.sh_imm(ShiftKind::Shl, v, 32, ln, sid),
-                                32, ln, sid);
-            case val_rep::i8:
-            case val_rep::i16:
-            case val_rep::i32: {
-                const auto sh = static_cast<int32_t>(64u - rep_bit_width(r));
-                return p.sh_imm(ShiftKind::Sar, p.sh_imm(ShiftKind::Shl, v, sh, ln, sid),
-                                sh, ln, sid);
-            }
-            default: return v;
+        case val_rep::bool_: return p.and_imm(v, 1);
+        case val_rep::u8: return p.and_imm(v, 0xFF);
+        case val_rep::u16: return p.and_imm(v, 0xFFFF);
+        case val_rep::u32: return p.sh_imm(ShiftKind::ShrU, p.sh_imm(ShiftKind::Shl, v, 32), 32);
+        case val_rep::i8:
+        case val_rep::i16:
+        case val_rep::i32: {
+            const auto sh = static_cast<int32_t>(64u - rep_bits(r));
+            return p.sh_imm(ShiftKind::Sar, p.sh_imm(ShiftKind::Shl, v, sh), sh);
+        }
+        default: return v;
         }
     }
 
-    [[nodiscard]] FrameSlot ensure_slot(FrameSlot& s) noexcept {
-        if (!s.valid()) s = p.alloc_slot(8u, 8u);
+    FrameSlot ensure_slot(FrameSlot& s, uint32_t bytes = 8u) noexcept {
+        if (!s.valid()) s = p.alloc_slot(bytes, 8u);
         return s;
     }
-    /// Allocate or return the shared stack slot for 4-status prim_call_out tuple returns.
-    [[nodiscard]] FrameSlot ensure_call_out_slot() noexcept {
-        if (!call_out_slot.valid()) {
-            call_out_slot = p.alloc_slot(static_cast<uint32_t>(sizeof(prim_call_out)), 8u);
-        }
-        return call_out_slot;
+    FrameSlot ensure_call_out() noexcept {
+        return ensure_slot(call_out_slot, uint32_t(sizeof(prim_call_out)));
     }
-    /// Emit pre-store release fence on ARM64 (zero-byte TSO on x86_64) when required.
-    void emit_store_pre_barrier(const prim_node& n, uint32_t ln, uint16_t sid) noexcept {
-        const mem_order mo = node_mem_order(n);
-        if (mo == mem_order::release || mo == mem_order::volatile_locked) {
-            p.emit({.op = MachOp::MemBarrier,
-                    .aux = static_cast<uint8_t>(mem_order::release),
-                    .ssa_id = sid,
-                    .py_line = ln});
-        }
-    }
-    /// Emit post-load acquire/seq_cst fence or post-store seq_cst fence when required.
-    void emit_post_mem_barrier(const prim_node& n, bool is_load,
-                               uint32_t ln, uint16_t sid) noexcept {
-        const mem_order mo = node_mem_order(n);
-        if (mo == mem_order::volatile_locked || (is_load && mo == mem_order::acquire)) {
-            p.emit({.op = MachOp::MemBarrier,
-                    .aux = static_cast<uint8_t>(mo),
-                    .ssa_id = sid,
-                    .py_line = ln});
-        }
-    }
-    [[nodiscard]] uint16_t ensure_oom_abort_lbl() noexcept {
+    uint16_t ensure_oom_lbl() noexcept {
         if (oom_abort_lbl == 0xFFFFu) oom_abort_lbl = p.new_label();
         return oom_abort_lbl;
     }
-    [[nodiscard]] uint16_t request_deopt(uint32_t bb_id, uint16_t cp_id,
-                                         uint16_t fault = V16_FAULT_NONE) noexcept {
+    uint16_t req_deopt(uint16_t cp_id, uint16_t fault = V16_FAULT_NONE) noexcept {
         const uint16_t lbl = p.new_label();
-        (void)deopt_sites.push_back(deopt_site{lbl, fault, bb_id, cur_step, cp_id});
-        return lbl;
+        return (void)deopt_sites.push_back({lbl, fault, cur_bb, cur_step, cp_id}), lbl;
+    }
+    void record_def(uint32_t id, uint16_t vr) noexcept {
+        vregs[id] = vr, def_bb[id] = cur_bb, def_step[id] = ++cur_step;
+    }
+    void pre_store_fence(const prim_node& n) noexcept {
+        const mem_order mo = node_mem_order(n);
+        if (mo == mem_order::release || mo == mem_order::volatile_locked)
+            p.emit_fence(uint8_t(mem_order::release));
+    }
+    void post_mem_fence(const prim_node& n, bool is_load) noexcept {
+        const mem_order mo = node_mem_order(n);
+        if (mo == mem_order::volatile_locked || (is_load && mo == mem_order::acquire))
+            p.emit_fence(uint8_t(mo));
     }
 
-    void record_def(uint32_t node_id, uint32_t bb_id, uint16_t vr) noexcept {
-        vregs[node_id]    = vr;
-        def_bb[node_id]   = bb_id;
-        def_step[node_id] = ++cur_step;
+    uint16_t emit_const_call(
+        MachOp                    op,
+        uint64_t                  fn,
+        const char*               sym,
+        std::span<const uint16_t> args,
+        bool                      has_dst,
+        bool                      pmost = false,
+        bool                      cold  = false
+    ) noexcept {
+        const uint16_t d = has_dst ? p.new_vreg(op == MachOp::CallConstPtrF64) : kInvalidVReg;
+        MachInst       mi{};
+        mi.op = op, mi.is_cold_call = uint8_t{cold}, mi.is_pmost_call = uint8_t{pmost};
+        mi.num_call_args = uint8_t(args.size()), mi.dst = d,
+        mi.const_idx    = p.add_const_u64(fn, sym);
+        mi.call_arg_off = args.empty() ? uint16_t{0} : p.push_call_args(args);
+        mi.ssa_id = p.cur_sid(), mi.py_line = p.cur_line();
+        return p.emit(mi), d;
     }
-
-    [[nodiscard]] bool dominates(uint32_t a, uint32_t b) const noexcept {
-        return dom.dominates(a, b);
+    uint16_t call_i_raw(
+        uint64_t fn, u16_list a, bool dst = true, bool pm = false, bool cd = false
+    ) noexcept {
+        return emit_const_call(
+            MachOp::CallConstPtrI64, fn, "fn_i64", {a.begin(), a.size()}, dst, pm, cd
+        );
     }
-
-    [[nodiscard]] bool compute_cfg_dominators() noexcept { return dom.build(g, &err); }
-
-    void emit_store_val_slot(uint16_t base_ptr, int32_t off, uint16_t vr, val_rep rep) noexcept {
-        if (rep == val_rep::f32) p.st_i64(base_ptr, off, p.imm_i64(0));
-        (void)emit_typed_store(base_ptr, off, vr, rep, 8u, 0u, 0u);
+    template<typename Fn>
+    uint16_t call_i(Fn* fn, u16_list a, bool pm = false, bool cd = false) noexcept {
+        return call_i_raw(fn_u64(fn), a, true, pm, cd);
     }
-
-    [[nodiscard]] uint16_t emit_const_call(MachOp op, uint64_t fn_addr, const char* sym,
-                                           std::span<const uint16_t> args, bool has_dst,
-                                           bool pmost, bool cold,
-                                           uint32_t ln, uint16_t sid) noexcept {
-        const uint16_t dst = has_dst ? p.new_vreg(op == MachOp::CallConstPtrF64) : kInvalidVReg;
-        p.emit({.op = op, .is_cold_call = uint8_t{cold}, .is_pmost_call = uint8_t{pmost},
-                .num_call_args = static_cast<uint8_t>(args.size()), .dst = dst,
-                .const_idx = p.add_const_u64(fn_addr, sym),
-                .call_arg_off = args.empty() ? uint16_t{0u} : p.push_call_args(args),
-                .ssa_id = sid, .py_line = ln});
-        return dst;
+    template<typename Fn>
+    void call_v(Fn* fn, u16_list a, bool pm = false, bool cd = false) noexcept {
+        (void)call_i_raw(fn_u64(fn), a, false, pm, cd);
     }
-
-    uint16_t emit_c_call_i64(uint64_t fn_addr, std::initializer_list<uint16_t> args,
-                             bool pmost, bool cold, bool has_dst,
-                             uint32_t ln = 0u, uint16_t sid = 0u) noexcept {
-        return emit_const_call(MachOp::CallConstPtrI64, fn_addr, "fn_i64",
-                               {args.begin(), args.size()}, has_dst, pmost, cold, ln, sid);
-    }
-
-    [[nodiscard]] uint16_t emit_c_call_f64(uint64_t fn_addr, std::initializer_list<uint16_t> args,
-                                           bool cold, uint32_t ln, uint16_t sid) noexcept {
-        return emit_const_call(MachOp::CallConstPtrF64, fn_addr, "fn_f64",
-                               {args.begin(), args.size()}, true, false, cold, ln, sid);
-    }
-
-    [[nodiscard]] uint16_t emit_cond_neg_i64(uint16_t v, uint16_t cond,
-                                             uint32_t ln, uint16_t sid) noexcept {
-        return emit_sel(false, emit_un(MachOp::NegI64, false, v, ln, sid), v, cond, ln, sid);
+    uint16_t call_f_raw(uint64_t fn, u16_list a, bool cd = false) noexcept {
+        return emit_const_call(
+            MachOp::CallConstPtrF64, fn, "fn_f64", {a.begin(), a.size()}, true, false, cd
+        );
     }
 
     [[nodiscard]] const field_desc* lookup_field(uint16_t idx) noexcept {
-        return (idx < env.fields.size())
-            ? &env.fields[idx] : (void(fail("FIELD_DESC_OOB")), nullptr);
+        return idx < env.fields.size() ? &env.fields[idx] : (void(fail("FIELD_DESC_OOB")), nullptr);
     }
 
-    [[nodiscard]] uint16_t emit_typed_load(uint16_t addr, int32_t off, val_rep rep,
-                                           uint8_t byte_width, uint32_t ln, uint16_t sid) noexcept {
-        if (rep == val_rep::f64) return p.ld_f64(addr, off, ln, sid);
-        if (rep == val_rep::f32) {
-            const uint16_t dst = p.new_vreg(true);
-            p.emit({.op = MachOp::LoadF32AsF64, .dst = dst, .lhs = addr,
-                    .ssa_id = sid, .imm32 = off, .py_line = ln});
-            return dst;
-        }
-        const uint8_t w = byte_width ? byte_width : rep_byte_width(rep);
-        if (w != 1u && w != 2u && w != 4u && w != 8u)
+    uint16_t typed_load(uint16_t addr, int32_t off, val_rep rep, uint8_t bw = 0) noexcept {
+        if (rep == val_rep::f64) return p.ld_f64(addr, off);
+        if (rep == val_rep::f32)
+            return p.def_mi(MachOp::LoadF32AsF64, true, addr, kInvalidVReg, off);
+        const uint8_t w  = bw ? bw : rep_bytes(rep);
+        const bool    sg = is_signed_int_rep(rep);
+        MachOp        op = MachOp::LoadI64;
+        if (w == 1)
+            op = sg ? MachOp::LoadS8 : MachOp::LoadU8;
+        else if (w == 2)
+            op = sg ? MachOp::LoadS16 : MachOp::LoadU16;
+        else if (w == 4)
+            op = sg ? MachOp::LoadS32 : MachOp::LoadU32;
+        else if (w != 8)
             return void(fail("INVALID_FIELD_BYTE_WIDTH")), kInvalidVReg;
-        const bool s = is_signed_int_rep(rep);
-        const MachOp op = (w == 1u) ? (s ? MachOp::LoadS8  : MachOp::LoadU8)
-                        : (w == 2u) ? (s ? MachOp::LoadS16 : MachOp::LoadU16)
-                        : (w == 4u) ? (s ? MachOp::LoadS32 : MachOp::LoadU32)
-                                    : MachOp::LoadI64;
-        const uint16_t dst = p.new_vreg(false);
-        p.emit({.op = op, .dst = dst, .lhs = addr, .ssa_id = sid, .imm32 = off, .py_line = ln});
-        return (rep == val_rep::bool_) ? p.and_imm(dst, 1, ln, sid) : dst;
+        const uint16_t d = p.def_mi(op, false, addr, kInvalidVReg, off);
+        return rep == val_rep::bool_ ? p.and_imm(d, 1) : d;
     }
 
-    [[nodiscard]] bool emit_typed_store(uint16_t addr, int32_t off, uint16_t val_vr, val_rep rep,
-                                        uint8_t byte_width, uint32_t ln, uint16_t sid) noexcept {
-        if (rep == val_rep::f64) return p.st_f64(addr, off, val_vr, ln, sid), true;
-        if (rep == val_rep::f32) {
-            p.emit({.op = MachOp::StoreF64AsF32, .lhs = addr, .rhs = val_vr,
-                    .ssa_id = sid, .imm32 = off, .py_line = ln});
-            return true;
+    bool typed_store(
+        uint16_t addr, int32_t off, uint16_t vr, val_rep rep, uint8_t bw = 0
+    ) noexcept {
+        if (rep == val_rep::f64) return p.st_f64(addr, off, vr), true;
+        if (rep == val_rep::f32)
+            return p.emit_mi(MachOp::StoreF64AsF32, kInvalidVReg, addr, vr, off), true;
+        const uint8_t w  = bw ? bw : rep_bytes(rep);
+        MachOp        op = MachOp::StoreI64;
+        if (w == 1)
+            op = MachOp::StoreU8;
+        else if (w == 2)
+            op = MachOp::StoreI16;
+        else if (w == 4)
+            op = MachOp::StoreI32;
+        else if (w != 8)
+            return fail("INVALID_FIELD_BYTE_WIDTH");
+        return p.emit_mi(op, kInvalidVReg, addr, vr, off), true;
+    }
+
+    uint16_t scratch_cast(uint16_t sv, val_rep sr, val_rep lr, uint8_t bw) noexcept {
+        const uint16_t sp = p.slot_addr(ensure_slot(scratch_8b));
+        return (void)typed_store(sp, 0, sv, sr, bw), typed_load(sp, 0, lr, bw);
+    }
+    uint16_t checked_narrow(uint16_t sv, bool non_neg, val_rep dr, uint16_t cold) noexcept {
+        if (non_neg) p.br_cmp_imm(CondCode::Lt, sv, 0, cold);
+        const uint16_t nv = canon_int(sv, dr);
+        return p.br_cmp(CondCode::Ne, sv, nv, cold), nv;
+    }
+    void record_raw_ret(uint32_t id, val_rep rep, uint16_t raw) noexcept {
+        if (rep == val_rep::void_) return;
+        if (!is_fp_rep(rep)) return record_def(id, canon_int(raw, rep));
+        const uint16_t sp = p.slot_addr(ensure_slot(scratch_8b));
+        p.st_i64(sp, 0, raw), record_def(id, p.ld_f64(sp, 0));
+    }
+    void trap_min(uint16_t v, val_rep r, uint16_t cold) noexcept {
+        p.br_cmp(CondCode::Eq, v, p.imm_i64(signed_rep_min(r)), cold);
+    }
+    uint16_t scale_idx(uint16_t base, uint16_t idx, uint8_t ew) noexcept {
+        if (ew != 1u && ew != 2u && ew != 4u && ew != 8u)
+            return void(fail("INVALID_INDEX_ELEM_WIDTH")), kInvalidVReg;
+        const auto sh = static_cast<int32_t>(std::countr_zero(ew));
+        return p.bin_i64(MachOp::AddI64, base, sh > 0 ? p.sh_imm(ShiftKind::Shl, idx, sh) : idx);
+    }
+    idx_addr resolve_idx(const prim_node& n, uint32_t idx_id, val_rep rep) noexcept {
+        const field_desc* fd = lookup_field(n.aux_id);
+        if (!fd) return {};
+        const uint8_t ew = fd->byte_width ? fd->byte_width : rep_bytes(rep);
+        return {scale_idx(vregs[n.lhs], vregs[idx_id], ew), fd->byte_offset, ew, err == nullptr};
+    }
+    uint16_t spill_args(std::span<const uint32_t> ids) noexcept {
+        if (ids.empty()) return p.imm_i64(0);
+        const uint16_t ptr = p.slot_addr(helper_args_slot);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const uint32_t aid = ids[i];
+            if (is_fp_rep(g.nodes[aid].rep))
+                p.st_f64(ptr, int32_t(i * 8u), vregs[aid]);
+            else
+                p.st_i64(ptr, int32_t(i * 8u), vregs[aid]);
         }
-        const uint8_t w = byte_width ? byte_width : rep_byte_width(rep);
-        if (w != 1u && w != 2u && w != 4u && w != 8u) return fail("INVALID_FIELD_BYTE_WIDTH");
-        const MachOp op = (w == 1u) ? MachOp::StoreU8
-                        : (w == 2u) ? MachOp::StoreI16
-                        : (w == 4u) ? MachOp::StoreI32
-                                    : MachOp::StoreI64;
-        p.emit({.op = op, .lhs = addr, .rhs = val_vr, .ssa_id = sid, .imm32 = off, .py_line = ln});
-        return true;
-    }
-
-    [[nodiscard]] uint16_t roundtrip_scratch_cast(uint16_t sv, val_rep st_rep, val_rep ld_rep,
-                                                  uint8_t bw, uint32_t ln, uint16_t sid) noexcept {
-        const uint16_t sp = p.slot_addr(ensure_slot(scratch_8b), 0u, ln, sid);
-        (void)emit_typed_store(sp, 0, sv, st_rep, bw, ln, sid);
-        return emit_typed_load(sp, 0, ld_rep, bw, ln, sid);
-    }
-
-    [[nodiscard]] uint16_t alloc_zeroed_err_ptr(uint32_t ln, uint16_t sid) noexcept {
-        const uint16_t ptr = p.slot_addr(ensure_slot(err_i32_slot), 0u, ln, sid);
-        (void)emit_typed_store(ptr, 0, p.imm_i64(0, ln, sid), val_rep::i32, 4u, ln, sid);
         return ptr;
     }
 
-    [[nodiscard]] uint16_t emit_checked_narrow(uint16_t sv, bool check_non_neg, val_rep dst_rep,
-                                               uint16_t cold_lbl,
-                                               uint32_t ln, uint16_t sid) noexcept {
-        if (check_non_neg) p.br_cmp_imm(CondCode::Lt, sv, 0, cold_lbl, ln, sid);
-        const uint16_t narrow = canon_int(sv, dst_rep, ln, sid);
-        p.br_cmp(CondCode::Ne, sv, narrow, cold_lbl, ln, sid);
-        return narrow;
-    }
-
-    void record_raw_i64_ret(uint32_t id, uint32_t bb_id, val_rep rep, uint16_t raw_ret,
-                            uint32_t ln, uint16_t sid) noexcept {
-        if (rep == val_rep::void_) return;
-        if (is_fp_rep(rep)) {
-            const uint16_t sp = p.slot_addr(ensure_slot(scratch_8b), 0u, ln, sid);
-            p.st_i64(sp, 0, raw_ret, ln, sid);
-            record_def(id, bb_id, p.ld_f64(sp, 0, ln, sid));
+    bool emit_rc_op(bool retain, uint16_t obj_v) noexcept {
+        const uint16_t done = p.new_label();
+        p.br_z(obj_v, done);
+        const bool gil_fast = env.rc.is_free_threaded == 0u
+                              && env.rc.inline_binding == V16_BIND_INLINE_OFFSET
+                              && env.rc.refcnt_width == 8u && env.rc.immortal_bit_check != 0u;
+        if (gil_fast && (retain || env.rc.decref_cabi)) {
+            const uint16_t lo   = typed_load(obj_v, env.rc.refcnt_offset, val_rep::u32, 4u);
+            const uint16_t mask = p.imm_i64(int64_t(uint64_t(env.rc.immortal_bit_check)));
+            p.br_nz(p.bin_i64(MachOp::AndI64, lo, mask), done);
+            const uint16_t rc = p.ld_i64(obj_v, env.rc.refcnt_offset);
+            if (!retain) {
+                const uint16_t cold = p.new_label();
+                (void)decref_sites.push_back({cold, done, obj_v});
+                p.br_cmp_imm(CondCode::Le, rc, 1, cold);
+            }
+            p.st_i64(obj_v, env.rc.refcnt_offset, p.add_imm(rc, retain ? 1 : -1));
+        } else if (retain) {
+            const bool pm = use_pmost && env.rc.incref_pmost != nullptr;
+            const auto fn = pm ? fn_u64(env.rc.incref_pmost) : fn_u64(env.rc.incref_cabi);
+            if (!fn) return fail("MISSING_RC_INCREF_FN");
+            (void)call_i_raw(fn, {obj_v}, false, pm, false);
+        } else if (use_pmost && env.rc.decref_pmost && env.rc.decref_cabi) {
+            const uint16_t cold = p.new_label();
+            (void)decref_sites.push_back({cold, done, obj_v});
+            p.br_nz(call_i(env.rc.decref_pmost, {obj_v}, true), cold);
+        } else if (env.rc.decref_cabi) {
+            call_v(env.rc.decref_cabi, {obj_v});
         } else {
-            record_def(id, bb_id, canon_int(raw_ret, rep, ln, sid));
+            return fail("MISSING_RC_DECREF_FN");
         }
+        return p.mark(done), true;
     }
 
-    [[nodiscard]] uint16_t emit_direct_helper_call(uint64_t tag, std::span<const uint32_t> arg_ids,
-                                                   uint16_t err_lbl, uint32_t ln,
-                                                   uint16_t sid) noexcept {
-        const uint16_t args_ptr = spill_arg_ids(arg_ids, ln, sid);
-        const uint16_t err_ptr = alloc_zeroed_err_ptr(ln, sid);
-        const uint16_t ret = emit_c_call_i64(
-            reinterpret_cast<uint64_t>(env.direct_call_i64_fn),
-            {p.imm_i64(static_cast<int64_t>(tag), ln, sid), args_ptr,
-             p.imm_i64(static_cast<int64_t>(arg_ids.size()), ln, sid), err_ptr},
-            false, false, true, ln, sid);
-        br_nz(emit_typed_load(err_ptr, 0, val_rep::i32, 4u, ln, sid), err_lbl, ln, sid);
-        return ret;
-    }
-
-    [[nodiscard]] bool can_inline_gil_rc() const noexcept {
-        return env.rc.is_free_threaded == 0u && env.rc.inline_binding == V16_BIND_INLINE_OFFSET &&
-               env.rc.refcnt_width == 8u && env.rc.immortal_bit_check != 0u;
-    }
-
-    void emit_gil_immortal_skip(uint16_t obj_v, uint16_t skip_lbl,
-                                uint32_t ln, uint16_t sid) noexcept {
-        const uint16_t rc_lo = emit_typed_load(
-            obj_v, env.rc.refcnt_offset, val_rep::u32, 4u, ln, sid);
-        const uint16_t mask = p.imm_i64(
-            static_cast<int64_t>(static_cast<uint64_t>(env.rc.immortal_bit_check)), ln, sid);
-        br_nz(p.bin_i64(MachOp::AndI64, rc_lo, mask, ln, sid), skip_lbl, ln, sid);
-    }
-
-    [[nodiscard]] uint16_t make_cold_decref_lbl(uint16_t done_lbl, uint16_t obj_v) noexcept {
-        const uint16_t cold_lbl = p.new_label();
-        (void)decref_sites.push_back({cold_lbl, done_lbl, obj_v});
-        return cold_lbl;
-    }
-
-    void trap_signed_min(uint16_t v, val_rep r, uint16_t cold_lbl,
-                         uint32_t ln, uint16_t sid) noexcept {
-        p.br_cmp(CondCode::Eq, v, p.imm_i64(signed_rep_min(r), ln, sid), cold_lbl, ln, sid);
-    }
-
-    struct idx_addr {
-        uint16_t addr = kInvalidVReg;
-        int32_t off = 0;
-        uint8_t ew = 0;
-        bool ok = false;
-    };
-    [[nodiscard]] idx_addr resolve_indexed_field(const prim_node& n, uint32_t idx_id, val_rep rep,
-                                                 uint32_t ln, uint16_t sid) noexcept {
-        const field_desc* fd = lookup_field(n.aux_id);
-        if (fd == nullptr) return {};
-        const uint8_t ew = (fd->byte_width != 0u) ? fd->byte_width : rep_byte_width(rep);
-        return {scale_index_addr(vregs[n.lhs], vregs[idx_id], ew, ln, sid),
-                fd->byte_offset, ew, err == nullptr};
-    }
-
-    [[nodiscard]] bool emit_rc_op(bool is_retain, uint16_t obj_v,
-                                  uint32_t ln, uint16_t sid) noexcept {
-        const uint16_t done_lbl = p.new_label();
-        br_z(obj_v, done_lbl, ln, sid);
-        if (can_inline_gil_rc() && (is_retain || env.rc.decref_cabi != nullptr)) {
-            emit_gil_immortal_skip(obj_v, done_lbl, ln, sid);
-            const uint16_t rc64 = p.ld_i64(obj_v, env.rc.refcnt_offset, ln, sid);
-            if (!is_retain)
-                p.br_cmp_imm(CondCode::Le, rc64, 1, make_cold_decref_lbl(done_lbl, obj_v), ln, sid);
-            p.st_i64(obj_v, env.rc.refcnt_offset,
-                     p.add_imm(rc64, is_retain ? 1 : -1, ln, sid), ln, sid);
-        } else if (is_retain) {
-            const auto fn = (use_pmost && env.rc.incref_pmost != nullptr)
-                ? reinterpret_cast<uint64_t>(env.rc.incref_pmost)
-                : reinterpret_cast<uint64_t>(env.rc.incref_cabi);
-            if (fn == 0ULL) return fail("MISSING_RC_INCREF_FN");
-            emit_c_call_i64(fn, {obj_v}, use_pmost && env.rc.incref_pmost != nullptr,
-                            false, false, ln, sid);
-        } else if (use_pmost && env.rc.decref_pmost != nullptr && env.rc.decref_cabi != nullptr) {
-            br_nz(emit_c_call_i64(reinterpret_cast<uint64_t>(env.rc.decref_pmost),
-                                  {obj_v}, true, false, true, ln, sid),
-                  make_cold_decref_lbl(done_lbl, obj_v), ln, sid);
-        } else if (env.rc.decref_cabi != nullptr) {
-            emit_c_call_i64(reinterpret_cast<uint64_t>(env.rc.decref_cabi),
-                            {obj_v}, false, false, false, ln, sid);
-        } else return fail("MISSING_RC_DECREF_FN");
-        p.mark(done_lbl, ln);
-        return true;
-    }
-
-    [[nodiscard]] bool unpack_single_extra(const prim_node& n, const char* err_msg,
-                                           uint32_t& out_id) noexcept {
+    bool unpack_extra1(const prim_node& n, const char* msg, uint32_t& out_id) noexcept {
         out_id = n.rhs;
         if (n.extra_u16 == 0u) return true;
-        const auto extra = g.extra_args_of(n);
-        if (extra.empty()) return fail(err_msg);
-        out_id = extra[0];
-        return true;
+        const auto ex = g.extra_args_of(n);
+        return !ex.empty() ? (out_id = ex[0], true) : fail(msg);
     }
 
-    [[nodiscard]] bool decode_cp_bindings(uint16_t cp_id,
-                                          uint32_t& max_slot,
-                                          std::span<slot_binding>& out_bindings) noexcept {
-        max_slot = 0u;
-        out_bindings = {};
-        if (cp_id >= g.cutpoints.size()) return true;
-        const cutpoint_desc& cp = g.cutpoints[cp_id];
-        if (cp.slot_count == 0u) return true;
-        auto bindings = arena.alloc_array<slot_binding>(cp.slot_count);
-        if (bindings.empty() ||
-            !decode_slot_map({g.slot_map_bytes.data(), g.slot_map_bytes.size()},
-                             cp.slot_map_offset, cp.slot_count, bindings))
-            return fail("INVALID_CUTPOINT_SLOT_MAP");
-        for (const auto& b : bindings)
-            max_slot = std::max<uint32_t>(max_slot, static_cast<uint32_t>(b.slot_idx) + 1u);
-        out_bindings = bindings;
-        return true;
-    }
-
-    [[nodiscard]] uint16_t scale_index_addr(uint16_t base, uint16_t idx, uint8_t elem_bytes,
-                                            uint32_t ln, uint16_t sid) noexcept {
-        if (elem_bytes != 1u && elem_bytes != 2u && elem_bytes != 4u && elem_bytes != 8u)
-            return void(fail("INVALID_INDEX_ELEM_WIDTH")), kInvalidVReg;
-        const auto shift = static_cast<int32_t>(std::countr_zero(elem_bytes));
-        const uint16_t off_v = (shift > 0) ? p.sh_imm(ShiftKind::Shl, idx, shift, ln, sid) : idx;
-        return p.bin_i64(MachOp::AddI64, base, off_v, ln, sid);
-    }
-
-    [[nodiscard]] uint16_t spill_arg_ids(std::span<const uint32_t> ids,
-                                         uint32_t ln, uint16_t sid) noexcept {
-        if (ids.empty()) return p.imm_i64(0, ln, sid);
-        const uint16_t args_ptr = p.slot_addr(helper_args_slot, 0u, ln, sid);
-        for (size_t i = 0; i < ids.size(); ++i) {
-            const uint32_t aid = ids[i];
-            const auto off = static_cast<int32_t>(i * 8u);
-            if (is_fp_rep(g.nodes[aid].rep)) p.st_f64(args_ptr, off, vregs[aid], ln, sid);
-            else p.st_i64(args_ptr, off, vregs[aid], ln, sid);
-        }
-        return args_ptr;
-    }
-
-    void emit_parallel_edge_copies(uint32_t pred_bb, uint32_t target_bb, uint8_t arm,
-                                   uint32_t ln, uint16_t sid) noexcept {
-        const auto params = g.blocks[target_bb].params.span();
-        const auto args = g.edge_args(pred_bb, arm);
+    void emit_edge_copies(uint32_t pred, uint32_t dst_bb, uint8_t arm) noexcept {
+        const auto   params = g.blocks[dst_bb].params.span(), args = g.edge_args(pred, arm);
         const size_t n = std::min(params.size(), args.size());
         if (n == 0u) return;
-
-        uint16_t stack_tmps[32];
-        uint16_t* tmps = stack_tmps;
+        uint16_t stk[32], *tmps = stk;
         if (n > 32u) {
             auto buf = arena.alloc_array<uint16_t>(n);
             if (buf.empty()) return;
             tmps = buf.data();
         }
         for (size_t i = 0; i < n; ++i) {
-            const uint16_t src = vregs[args[i]], dst = vregs[params[i]];
-            if (src == dst || src == kInvalidVReg || dst == kInvalidVReg) {
+            const uint16_t s = vregs[args[i]], d = vregs[params[i]];
+            if (s == d || s == kInvalidVReg || d == kInvalidVReg) {
                 tmps[i] = kInvalidVReg;
                 continue;
             }
-            const bool flt = (p.vreg_bank(dst) == VRegBank::Fpr64);
-            tmps[i] = p.new_vreg(flt);
-            mov_v(flt, tmps[i], src, ln, sid);
+            const bool fp = p.vreg_bank(d) == VRegBank::Fpr64;
+            p.mov_v(fp, tmps[i] = p.new_vreg(fp), s);
         }
-        for (size_t i = 0; i < n; ++i) {
-            if (tmps[i] == kInvalidVReg) continue;
-            const uint16_t dst = vregs[params[i]];
-            mov_v(p.vreg_bank(dst) == VRegBank::Fpr64, dst, tmps[i], ln, sid);
-        }
+        for (size_t i = 0; i < n; ++i)
+            if (tmps[i] != kInvalidVReg)
+                p.mov_v(
+                    p.vreg_bank(vregs[params[i]]) == VRegBank::Fpr64, vregs[params[i]], tmps[i]
+                );
     }
 
-    [[nodiscard]] uint16_t call_checked_unbox(bool flt, uint64_t fn, uint16_t obj_v,
-                                              uint16_t cold_lbl, uint32_t ln,
-                                              uint16_t sid) noexcept {
-        const uint16_t ok_ptr = alloc_zeroed_err_ptr(ln, sid);
-        const uint16_t v = flt ? emit_c_call_f64(fn, {obj_v, ok_ptr}, false, ln, sid)
-                               : emit_c_call_i64(fn, {obj_v, ok_ptr}, false, false, true, ln, sid);
-        br_z(emit_typed_load(ok_ptr, 0, val_rep::i32, 4u, ln, sid), cold_lbl, ln, sid);
-        return v;
+    uint16_t checked_unbox_call(bool fp, uint64_t fn, uint16_t obj_v, uint16_t cold) noexcept {
+        const uint16_t ok_ptr = p.slot_addr(ensure_slot(err_i32_slot));
+        (void)typed_store(ok_ptr, 0, p.imm_i64(0), val_rep::i32, 4u);
+        const uint16_t v = fp ? call_f_raw(fn, {obj_v, ok_ptr}) : call_i_raw(fn, {obj_v, ok_ptr});
+        return p.br_z(typed_load(ok_ptr, 0, val_rep::i32, 4u), cold), v;
     }
 
-    [[nodiscard]] bool lower_unbox_node(uint32_t bb_id, uint32_t node_id, const prim_node& n,
-                                        uint32_t ln, uint16_t sid) noexcept {
-        const uint16_t obj_v = vregs[n.lhs];
-        const uint16_t cold_lbl = request_deopt(bb_id, n.aux_id);
-        br_z(obj_v, cold_lbl, ln, sid);
-
+    bool lower_unbox(uint32_t id, const prim_node& n) noexcept {
+        const uint16_t obj_v = vregs[n.lhs], cold = req_deopt(n.aux_id);
+        p.br_z(obj_v, cold);
         if (is_fp_rep(n.rep)) {
-            if (env.unbox_f64_fn == nullptr) return fail("MISSING_UNBOX_F64_FN");
-            record_def(node_id, bb_id,
-                       call_checked_unbox(true, reinterpret_cast<uint64_t>(env.unbox_f64_fn),
-                                          obj_v, cold_lbl, ln, sid));
-            return true;
+            if (!env.unbox_f64_fn) return fail("MISSING_UNBOX_F64_FN");
+            return record_def(id, checked_unbox_call(true, fn_u64(env.unbox_f64_fn), obj_v, cold)),
+                   true;
         }
         if (!is_int_or_bool_rep(n.rep)) return fail("UNSUPPORTED_UNBOX_REP");
-        if (env.int_layout.enabled == 0u && env.unbox_int_fn == nullptr)
-            return fail("MISSING_UNBOX_INT_FN");
+        if (!env.int_layout.enabled && !env.unbox_int_fn) return fail("MISSING_UNBOX_INT_FN");
 
-        uint16_t res_v = p.new_vreg(false);
-        const uint16_t done_lbl = p.new_label();
-        const uint16_t slow_lbl = (env.unbox_int_fn != nullptr) ? p.new_label() : cold_lbl;
-
-        if (env.int_layout.enabled != 0u) {
-            const auto& il = env.int_layout;
-            const uint16_t zero_lbl = p.new_label(), sign_lbl = p.new_label();
-            const uint16_t tag = p.ld_i64(obj_v, il.lv_tag_offset, ln, sid);
-            const uint16_t cnt = p.sh_imm(ShiftKind::ShrU, tag, il.non_size_bits, ln, sid);
-            br_z(cnt, zero_lbl, ln, sid);
-            p.br_cmp_imm(CondCode::Ugt, cnt, 2, slow_lbl, ln, sid);
+        uint16_t       res  = p.new_vreg(false);
+        const uint16_t done = p.new_label(), slow = env.unbox_int_fn ? p.new_label() : cold;
+        if (env.int_layout.enabled) {
+            const auto&    il   = env.int_layout;
+            const uint16_t zlbl = p.new_label(), slbl = p.new_label();
+            const uint16_t tag = p.ld_i64(obj_v, il.lv_tag_offset);
+            const uint16_t cnt = p.sh_imm(ShiftKind::ShrU, tag, il.non_size_bits);
+            p.br_z(cnt, zlbl), p.br_cmp_imm(CondCode::Ugt, cnt, 2, slow);
 
             const uint16_t mag = p.new_vreg(false);
-            const uint16_t d0 = emit_typed_load(obj_v, il.ob_digit0_offset, val_rep::u32,
-                                                4u, ln, sid);
-            mov_v(false, mag, d0, ln, sid);
-            p.br_cmp_imm(CondCode::Eq, cnt, 1, sign_lbl, ln, sid);
+            const uint16_t d0  = typed_load(obj_v, il.ob_digit0_offset, val_rep::u32, 4u);
+            p.mov_v(false, mag, d0), p.br_cmp_imm(CondCode::Eq, cnt, 1, slbl);
+            const uint16_t d1 = typed_load(obj_v, il.ob_digit0_offset + 4, val_rep::u32, 4u);
+            p.mov_v(
+                false,
+                mag,
+                p.bin_i64(MachOp::OrI64, d0, p.sh_imm(ShiftKind::Shl, d1, il.digit_shift))
+            );
 
-            const auto d1_off = static_cast<int32_t>(il.ob_digit0_offset) + 4;
-            const uint16_t d1 = emit_typed_load(obj_v, d1_off, val_rep::u32, 4u, ln, sid);
-            const uint16_t d1_sh = p.sh_imm(ShiftKind::Shl, d1, il.digit_shift, ln, sid);
-            mov_v(false, mag, p.bin_i64(MachOp::OrI64, d0, d1_sh, ln, sid), ln, sid);
+            p.mark(slbl);
+            const uint16_t sign = p.and_imm(tag, il.sign_mask);
+            if (is_uint_rep(n.rep))
+                p.br_cmp_imm(CondCode::Eq, sign, 2, cold), p.mov_v(false, res, mag);
+            else
+                p.mov_v(
+                    false, res, cond_neg(mag, p.emit_cmp(false, CondCode::Eq, sign, p.imm_i64(2)))
+                );
+            p.jmp(done), p.mark(zlbl), p.mov_v(false, res, p.imm_i64(0)), p.jmp(done);
+        }
+        if (env.unbox_int_fn) {
+            p.mark(slow);
+            const uint16_t hv = checked_unbox_call(false, fn_u64(env.unbox_int_fn), obj_v, cold);
+            if (n.rep == val_rep::u64) p.br_cmp_imm(CondCode::Lt, hv, 0, cold);
+            p.mov_v(false, res, hv), p.jmp(done);
+        }
+        p.mark(done);
+        if (rep_bits(n.rep) < 64u) res = checked_narrow(res, is_uint_rep(n.rep), n.rep, cold);
+        return record_def(id, res), true;
+    }
 
-            p.mark(sign_lbl, ln);
-            const uint16_t sign = p.and_imm(tag, il.sign_mask, ln, sid);
-            if (is_unsigned_int_rep(n.rep)) {
-                p.br_cmp_imm(CondCode::Eq, sign, 2, cold_lbl, ln, sid);
-                mov_v(false, res_v, mag, ln, sid);
-            } else {
-                const uint16_t is_neg = emit_cmp(false, CondCode::Eq, sign,
-                                                 p.imm_i64(2, ln, sid), ln, sid);
-                mov_v(false, res_v, emit_cond_neg_i64(mag, is_neg, ln, sid), ln, sid);
+    bool lower_unary(uint32_t id, const prim_node& n) noexcept {
+        const auto     k   = static_cast<unary_kind>(n.subop);
+        const auto     pol = static_cast<ovf_policy>(n.policy);
+        const uint16_t xv  = vregs[n.lhs];
+        if (is_fp_rep(n.rep)) {
+            MachOp mop = MachOp::NegF64;
+            if (k == unary_kind::abs)
+                mop = MachOp::AbsF64;
+            else if (k == unary_kind::sqrt) {
+                if (pol != ovf_policy::wrap)
+                    p.br_fcmp(CondCode::Lt, xv, p.imm_f64(0.0), req_deopt(n.aux_id));
+                mop = MachOp::SqrtF64;
+            } else if (k != unary_kind::neg)
+                return fail("INVALID_FP_UNARY");
+            return record_def(id, p.def_mi(mop, true, xv)), true;
+        }
+        if (k == unary_kind::neg) {
+            if (pol == ovf_policy::deopt_on_ovf && is_signed_int_rep(n.rep)) {
+                const uint16_t cold = req_deopt(n.aux_id);
+                if (n.rep == val_rep::i64)
+                    return record_def(id, p.def_ovf(MachOp::SubI64Ovf, p.imm_i64(0), xv, cold)),
+                           true;
+                trap_min(xv, n.rep, cold);
             }
-            p.jmp(done_lbl, ln, sid);
+            return record_def(id, canon_int(p.def_mi(MachOp::NegI64, false, xv), n.rep)), true;
+        }
+        if (k == unary_kind::bit_not) {
+            const uint16_t mask = p.imm_i64(n.rep == val_rep::bool_ ? 1 : -1);
+            return record_def(id, canon_int(p.bin_i64(MachOp::XorI64, xv, mask), n.rep)), true;
+        }
+        if (k == unary_kind::abs) {
+            if (is_uint_rep(n.rep)) return record_def(id, xv), true;
+            if (pol == ovf_policy::deopt_on_ovf) trap_min(xv, n.rep, req_deopt(n.aux_id));
+            return record_def(
+                       id,
+                       canon_int(
+                           cond_neg(xv, p.emit_cmp(false, CondCode::Lt, xv, p.imm_i64(0))), n.rep
+                       )
+                   ),
+                   true;
+        }
+        return fail("INVALID_INT_UNARY");
+    }
 
-            p.mark(zero_lbl, ln);
-            mov_v(false, res_v, p.imm_i64(0, ln, sid), ln, sid);
-            p.jmp(done_lbl, ln, sid);
+    bool lower_binary(uint32_t id, const prim_node& n) noexcept {
+        const auto     k   = static_cast<binary_kind>(n.subop);
+        const auto     pol = static_cast<ovf_policy>(n.policy);
+        const uint16_t lv = vregs[n.lhs], rv = vregs[n.rhs];
+        if (is_fp_rep(n.rep)) {
+            MachOp mop = MachOp::AddF64;
+            if (k == binary_kind::sub)
+                mop = MachOp::SubF64;
+            else if (k == binary_kind::mul)
+                mop = MachOp::MulF64;
+            else if (k == binary_kind::div_ieee) {
+                if (pol != ovf_policy::wrap)
+                    p.br_fcmp(CondCode::Eq, rv, p.imm_f64(0.0), req_deopt(n.aux_id));
+                mop = MachOp::DivF64;
+            } else if (k != binary_kind::add)
+                return fail("INVALID_FP_BINARY");
+            return record_def(id, p.bin_f64(mop, lv, rv)), true;
+        }
+        switch (k) {
+        case binary_kind::add:
+        case binary_kind::sub:
+        case binary_kind::mul:
+        case binary_kind::bit_and:
+        case binary_kind::bit_or:
+        case binary_kind::bit_xor: {
+            const bool arith
+                = k == binary_kind::add || k == binary_kind::sub || k == binary_kind::mul;
+            const bool trap = arith && pol == ovf_policy::deopt_on_ovf && is_signed_int_rep(n.rep);
+            if (trap && n.rep == val_rep::i64) {
+                const MachOp mop
+                    = k == binary_kind::add ?
+                          MachOp::AddI64Ovf :
+                          (k == binary_kind::sub ? MachOp::SubI64Ovf : MachOp::MulI64Ovf);
+                return record_def(id, p.def_ovf(mop, lv, rv, req_deopt(n.aux_id))), true;
+            }
+            const MachOp   mop = k == binary_kind::add     ? MachOp::AddI64 :
+                                 k == binary_kind::sub     ? MachOp::SubI64 :
+                                 k == binary_kind::mul     ? MachOp::MulI64 :
+                                 k == binary_kind::bit_and ? MachOp::AndI64 :
+                                 k == binary_kind::bit_or  ? MachOp::OrI64 :
+                                                             MachOp::XorI64;
+            const uint16_t w = p.bin_i64(mop, lv, rv), nr = canon_int(w, n.rep);
+            if (trap) p.br_cmp(CondCode::Ne, w, nr, req_deopt(n.aux_id));
+            return record_def(id, nr), true;
+        }
+        case binary_kind::shl: {
+            const uint16_t cold = pol != ovf_policy::wrap ? req_deopt(n.aux_id) : 0xFFFFu;
+            if (pol != ovf_policy::wrap)
+                p.br_cmp_imm(CondCode::Uge, rv, int32_t(rep_bits(n.rep)), cold);
+            const uint16_t nr = canon_int(p.bin_i64(MachOp::ShlI64, lv, rv), n.rep);
+            if (pol == ovf_policy::deopt_on_ovf && is_signed_int_rep(n.rep))
+                p.br_cmp(CondCode::Ne, p.bin_i64(MachOp::SarI64, nr, rv), lv, cold);
+            return record_def(id, nr), true;
+        }
+        case binary_kind::shr:
+            if (pol != ovf_policy::wrap)
+                p.br_cmp_imm(CondCode::Uge, rv, int32_t(rep_bits(n.rep)), req_deopt(n.aux_id));
+            if (n.rep == val_rep::u64)
+                return record_def(id, call_i(&shr_u64_leaf, {lv, rv}, use_pmost)), true;
+            return record_def(id, canon_int(p.bin_i64(MachOp::SarI64, lv, rv), n.rep)), true;
+        default: return fail("INVALID_INT_BINARY");
+        }
+    }
+
+    bool lower_cast(uint32_t id, const prim_node& n) noexcept {
+        const auto     k  = static_cast<cast_kind>(n.subop);
+        const auto     sr = static_cast<val_rep>(n.policy);
+        const uint16_t sv = vregs[n.lhs];
+        uint16_t       vr = kInvalidVReg;
+        switch (k) {
+        case cast_kind::widen_exact:
+            vr = is_fp_rep(n.rep) ? (is_fp_rep(sr) ? sv : p.def_mi(MachOp::CvtI64ToF64, true, sv)) :
+                                    canon_int(sv, n.rep);
+            break;
+        case cast_kind::int_to_float_ieee:
+            if (!is_fp_rep(n.rep)) return fail("INVALID_INT_TO_FLOAT_DST");
+            vr = sr == val_rep::u64 ? call_f_raw(fn_u64(&cvt_u64_to_f64_leaf), {sv}) :
+                                      p.def_mi(MachOp::CvtI64ToF64, true, sv);
+            break;
+        case cast_kind::narrow_checked:
+            if (is_fp_rep(n.rep) && is_fp_rep(sr))
+                vr = scratch_cast(sv, val_rep::f32, val_rep::f32, 4u);
+            else {
+                const bool chk = (is_signed_int_rep(sr) && is_uint_rep(n.rep))
+                                 || (sr == val_rep::u64 && is_signed_int_rep(n.rep));
+                vr             = checked_narrow(sv, chk, n.rep, req_deopt(n.aux_id));
+            }
+            break;
+        case cast_kind::bitcast:
+            if (is_fp_rep(sr) && !is_fp_rep(n.rep))
+                vr = sr == val_rep::f64 ?
+                         canon_int(p.def_mi(MachOp::BitcastF64ToI64, false, sv), n.rep) :
+                         scratch_cast(sv, val_rep::f32, n.rep, 4u);
+            else if (!is_fp_rep(sr) && is_fp_rep(n.rep))
+                vr = scratch_cast(sv, sr, n.rep, n.rep == val_rep::f32 ? 4u : 8u);
+            else
+                vr = is_fp_rep(n.rep) ? sv : canon_int(sv, n.rep);
+            break;
+        default: return fail("INVALID_CAST_KIND");
+        }
+        return record_def(id, vr), true;
+    }
+
+    bool lower_call_direct(uint32_t id, const prim_node& n) noexcept {
+        const auto args = g.extra_args_of(n);
+        const bool has_direct
+            = n.lhs < env.direct_callees.size()
+              && (env.direct_callees[n.lhs].kind == direct_callee_kind::self_recurse
+                  || env.direct_callees[n.lhs].entry_pc != 0ULL);
+        if (!has_direct && !env.direct_call_fn) return fail("MISSING_DIRECT_CALL_FN");
+
+        const uint16_t out_ptr = p.slot_addr(ensure_call_out());
+        const uint16_t b_lbl   = req_deopt(n.aux_id, V16_FAULT_NONE);
+        const uint16_t e_lbl   = req_deopt(n.aux_id, V16_FAULT_CALLEE_EXC);
+        const uint16_t c_lbl = p.new_label(), ok_lbl = p.new_label();
+        uint16_t       st_vr = kInvalidVReg;
+        uint8_t        ret_n = 1u;
+        bool           relay = false;
+
+        if (has_direct) {
+            const auto& dc = env.direct_callees[n.lhs];
+            if (dc.check_sig) {
+                bool bad = dc.arity > K_MAX_DIRECT_ARITY || dc.ret_count > K_MAX_DIRECT_RETS
+                           || args.size() != dc.arity;
+                if (!bad) {
+                    for (size_t i = 0; i < args.size(); ++i) {
+                        const val_rep r = g.nodes[args[i]].rep;
+                        bad |= r != dc.param_reps[i] || r == val_rep::void_
+                               || r == val_rep::exact_acc;
+                    }
+                    const auto sig = compute_sig_key({dc.param_reps, dc.arity}, dc.call_flags);
+                    bad |= sig.arity != dc.expected_sig.arity
+                           || sig.call_flags != dc.expected_sig.call_flags
+                           || sig.overflow_hash != dc.expected_sig.overflow_hash
+                           || sig.first8_reps != dc.expected_sig.first8_reps;
+                    const val_rep rr = (dc.ret_count > 1u || dc.ret_count == 0u) ?
+                                           val_rep::obj_ref :
+                                           dc.ret_reps[0];
+                    bad |= n.rep != rr;
+                }
+                if (bad) return fail("DIRECT_CALLEE_SIG_MISMATCH");
+            }
+            if (args.size() != dc.arity || args.size() + 1u > kMaxCallArgs)
+                return fail("DIRECT_CALLEE_ARITY_MISMATCH");
+            uint16_t cargs[kMaxCallArgs]{};
+            for (size_t i = 0; i < args.size(); ++i) cargs[i] = vregs[args[i]];
+            cargs[args.size()] = out_ptr;
+            const std::span<const uint16_t> sp{cargs, args.size() + 1u};
+
+            if (dc.kind == direct_callee_kind::direct_entry) {
+                st_vr = emit_const_call(
+                    MachOp::CallConstPtrI64, dc.entry_pc, "direct_callee", sp, true
+                );
+            } else if (dc.kind == direct_callee_kind::self_recurse) {
+                st_vr = p.new_vreg(false);
+                MachInst mi{};
+                mi.op = MachOp::CallSelfI64, mi.num_call_args = uint8_t(sp.size()), mi.dst = st_vr;
+                mi.call_arg_off = p.push_call_args(sp), mi.ssa_id = p.cur_sid(),
+                mi.py_line = p.cur_line();
+                p.emit(mi);
+            } else {
+                const uint16_t fn_pc
+                    = p.ld_i64(p.ld_cp(p.add_const_u64(dc.entry_pc, "direct_sig_slot")), 0);
+                p.emit_fence(1u);
+                st_vr = p.new_vreg(false);
+                p.mov_v(false, st_vr, p.imm_i64(V16_STATUS_DETACHED)), p.br_z(fn_pc, c_lbl);
+                const uint16_t cst = p.new_vreg(false);
+                MachInst       mi{};
+                mi.op = MachOp::CallIndirectI64, mi.num_call_args = uint8_t(sp.size());
+                mi.dst = cst, mi.lhs = fn_pc, mi.call_arg_off = p.push_call_args(sp);
+                mi.ssa_id = p.cur_sid(), mi.py_line = p.cur_line();
+                p.emit(mi), p.mov_v(false, st_vr, cst), p.br_nz(st_vr, c_lbl);
+            }
+            ret_n = dc.ret_count, relay = env.direct_call_fn != nullptr;
+        } else {
+            const uint16_t ap = spill_args(args), cid = p.imm_i64(int64_t(n.lhs));
+            const uint16_t ac = p.imm_i64(int64_t(args.size())), cv = p.imm_i64(ctx_i64());
+            st_vr = call_i(env.direct_call_fn, {cid, ap, ac, out_ptr, cv});
         }
 
-        if (env.unbox_int_fn != nullptr) {
-            p.mark(slow_lbl, ln);
-            const uint16_t hv = call_checked_unbox(
-                false, reinterpret_cast<uint64_t>(env.unbox_int_fn), obj_v, cold_lbl, ln, sid);
-            if (n.rep == val_rep::u64) p.br_cmp_imm(CondCode::Lt, hv, 0, cold_lbl, ln, sid);
-            mov_v(false, res_v, hv, ln, sid);
-            p.jmp(done_lbl, ln, sid);
+        const cold_call_site cs{
+            c_lbl, ok_lbl, b_lbl, e_lbl, st_vr, out_ptr, n.lhs, n.rhs, n.extra_u16, relay
+        };
+        if (!call_sites.push_back(cs)) return fail("COMPILE_ARENA_OOM");
+        p.br_nz(st_vr, c_lbl), p.mark(ok_lbl);
+        constexpr auto roff = int32_t(offsetof(prim_call_out, rets));
+        if (n.rep != val_rep::void_) {
+            if (ret_n > 1u && n.rep == val_rep::obj_ref)
+                record_def(id, p.add_imm(out_ptr, roff));
+            else {
+                const uint16_t rv = typed_load(out_ptr, roff, n.rep, rep_bytes(n.rep));
+                if (err) return false;
+                record_def(id, rv);
+            }
         }
-
-        p.mark(done_lbl, ln);
-        if (rep_bit_width(n.rep) < 64u)
-            res_v = emit_checked_narrow(res_v, is_unsigned_int_rep(n.rep), n.rep,
-                                        cold_lbl, ln, sid);
-        record_def(node_id, bb_id, res_v);
         return true;
     }
 
-    [[nodiscard]] bool lower_node(uint32_t bb_id, uint32_t id) noexcept {
+    bool lower_node(uint32_t bb_id, uint32_t id) noexcept {
         const prim_node& n = g.nodes[id];
-        const auto op = static_cast<prim_op>(n.op);
-        const uint16_t sid = encode_sid(id);
-        const uint32_t ln = (id < g.locs.size()) ? encode_line(g.locs[id]) : 0u;
+        cur_bb             = bb_id;
+        const uint16_t sid = id < 0xFFFEu ? uint16_t(id + 1u) : 0xFFFFu;
+        const uint32_t ln  = (id < g.locs.size() && g.locs[id].py_lineno >= 0) ?
+                                 uint32_t(g.locs[id].py_lineno) :
+                                 0u;
+        p.set_loc(ln, sid);
         if (n.rep == val_rep::exact_acc) return fail("UNSUPPORTED_EXACT_ACC_IN_MACH");
 
-        switch (op) {
-            case prim_op::constant: {
-                if (static_cast<const_kind>(n.subop) == const_kind::block_param) return true;
-                if (n.lhs >= g.consts.size()) return fail("CONST_INDEX_OOB");
-                const val_slot& s = g.consts[n.lhs];
-                uint16_t vr = kInvalidVReg;
-                if (n.rep == val_rep::f64) vr = p.imm_f64(s.f64, ln, sid);
-                else if (n.rep == val_rep::f32)
-                    vr = p.imm_f64(std::bit_cast<float>(static_cast<uint32_t>(s.u64)), ln, sid);
-                else if (n.rep == val_rep::bool_)
-                    vr = p.imm_i64((s.u64 & 1ULL) != 0ULL ? 1 : 0, ln, sid);
-                else
-                    vr = canon_int(p.imm_i64(is_signed_int_rep(n.rep)
-                                                 ? s.i64 : static_cast<int64_t>(s.u64), ln, sid),
-                                   n.rep, ln, sid);
-                record_def(id, bb_id, vr);
-                return true;
+        switch (static_cast<prim_op>(n.op)) {
+        case prim_op::constant: {
+            if (const_kind(n.subop) == const_kind::block_param) return true;
+            if (n.lhs >= g.consts.size()) return fail("CONST_INDEX_OOB");
+            const val_slot& s  = g.consts[n.lhs];
+            uint16_t        vr = 0;
+            if (n.rep == val_rep::f64)
+                vr = p.imm_f64(s.f64);
+            else if (n.rep == val_rep::f32)
+                vr = p.imm_f64(std::bit_cast<float>(uint32_t(s.u64)));
+            else if (n.rep == val_rep::bool_)
+                vr = p.imm_i64((s.u64 & 1ULL) ? 1 : 0);
+            else
+                vr = canon_int(p.imm_i64(is_signed_int_rep(n.rep) ? s.i64 : int64_t(s.u64)), n.rep);
+            return record_def(id, vr), true;
+        }
+        case prim_op::unary: return lower_unary(id, n);
+        case prim_op::binary: return lower_binary(id, n);
+        case prim_op::divmod_floor: {
+            const bool     div = divmod_kind(n.subop) == divmod_kind::floor_div;
+            const uint16_t lv = vregs[n.lhs], rv = vregs[n.rhs], cold = req_deopt(n.aux_id);
+            if (is_fp_rep(n.rep)) {
+                p.br_fcmp(CondCode::Eq, rv, p.imm_f64(0.0), cold);
+                const uint64_t fn = div ? fn_u64(&floor_div_f64_leaf) : fn_u64(&floor_mod_f64_leaf);
+                return record_def(id, call_f_raw(fn, {lv, rv})), true;
             }
-
-            case prim_op::unary: {
-                const auto k = static_cast<unary_kind>(n.subop);
-                const auto pol = static_cast<ovf_policy>(n.policy);
-                const uint16_t xv = vregs[n.lhs];
-                if (is_fp_rep(n.rep)) {
-                    MachOp mop = MachOp::NegF64;
-                    if (k == unary_kind::abs) mop = MachOp::AbsF64;
-                    else if (k == unary_kind::sqrt) {
-                        if (pol != ovf_policy::wrap)
-                            p.br_fcmp(CondCode::Lt, xv, p.imm_f64(0.0, ln, sid),
-                                      request_deopt(bb_id, n.aux_id), ln, sid);
-                        mop = MachOp::SqrtF64;
-                    } else if (k != unary_kind::neg) return fail("INVALID_FP_UNARY");
-                    record_def(id, bb_id, emit_un(mop, true, xv, ln, sid));
-                    return true;
+            p.br_z(rv, cold);
+            uint64_t fn = div ? fn_u64(&div_u64_leaf) : fn_u64(&mod_u64_leaf);
+            if (is_signed_int_rep(n.rep)) {
+                const uint16_t ok = p.new_label();
+                p.br_cmp_imm(CondCode::Ne, rv, -1, ok), trap_min(lv, n.rep, cold), p.mark(ok);
+                fn = div ? fn_u64(&floor_div_i64_leaf) : fn_u64(&floor_mod_i64_leaf);
+            }
+            return record_def(id, canon_int(call_i_raw(fn, {lv, rv}, true, use_pmost), n.rep)),
+                   true;
+        }
+        case prim_op::compare: {
+            const auto pred = static_cast<CondCode>(n.subop);
+            const bool flt  = is_fp_rep(val_rep(n.policy));
+            if (flt && uint8_t(pred) > uint8_t(CondCode::Ge)) return fail("INVALID_FP_CMP_PRED");
+            return record_def(id, p.emit_cmp(flt, pred, vregs[n.lhs], vregs[n.rhs])), true;
+        }
+        case prim_op::select: {
+            const uint32_t cid = unpack_node_aux_u32(n);
+            if (cid >= vregs.size()) return fail("SELECT_COND_OOB");
+            return record_def(
+                       id, p.emit_sel(is_fp_rep(n.rep), vregs[n.lhs], vregs[n.rhs], vregs[cid])
+                   ),
+                   true;
+        }
+        case prim_op::cast: return lower_cast(id, n);
+        case prim_op::unbox: return lower_unbox(id, n);
+        case prim_op::box: {
+            const bool     fp = is_fp_rep(val_rep(n.policy));
+            const uint64_t fn = fp ? fn_u64(env.box_f64_fn) : fn_u64(env.box_int_fn);
+            if (!fn) return fail(fp ? "MISSING_BOX_F64_FN" : "MISSING_BOX_INT_FN");
+            const uint16_t a[1] = {vregs[n.lhs]};
+            const MachOp   cop  = fp ? MachOp::CallConstPtrBoxF64 : MachOp::CallConstPtrI64;
+            const uint16_t dst  = emit_const_call(cop, fn, "box", a, true);
+            return p.br_z(dst, ensure_oom_lbl()), record_def(id, dst), true;
+        }
+        case prim_op::depend_watch: return true;
+        case prim_op::guard_pred: return p.br_z(vregs[n.lhs], req_deopt(n.aux_id)), true;
+        case prim_op::guard_epoch: {
+            const field_desc* fd = lookup_field(n.extra_u16);
+            if (!fd) return false;
+            const uint16_t cur_ep
+                = typed_load(vregs[n.lhs], fd->byte_offset, val_rep::u64, fd->byte_width);
+            if (err) return false;
+            uint16_t exp_v = kInvalidVReg;
+            if (guard_epoch_has_ssa_rhs(n)) {
+                if (n.rhs >= vregs.size() || vregs[n.rhs] == kInvalidVReg)
+                    return fail("GUARD_EPOCH_RHS_UNDEF");
+                exp_v = vregs[n.rhs];
+            } else
+                exp_v = p.imm_i64(int64_t(uint64_t(n.rhs)));
+            return p.br_cmp(CondCode::Ne, cur_ep, exp_v, req_deopt(n.aux_id)), true;
+        }
+        case prim_op::load_field: {
+            const field_desc* fd = lookup_field(n.aux_id);
+            if (!fd) return false;
+            const uint16_t vr = typed_load(vregs[n.lhs], fd->byte_offset, n.rep, fd->byte_width);
+            return err ? false : (post_mem_fence(n, true), record_def(id, vr), true);
+        }
+        case prim_op::store_field: {
+            const field_desc* fd  = lookup_field(n.aux_id);
+            uint32_t          vid = 0u;
+            if (!fd || !unpack_extra1(n, "STORE_FIELD_ARGS_OOB", vid)) return false;
+            pre_store_fence(n);
+            if (!typed_store(
+                    vregs[n.lhs], fd->byte_offset, vregs[vid], g.nodes[vid].rep, fd->byte_width
+                ))
+                return false;
+            return post_mem_fence(n, false), true;
+        }
+        case prim_op::load_indexed: {
+            uint32_t idx_id = 0u;
+            if (!unpack_extra1(n, "LOAD_INDEXED_ARGS_OOB", idx_id)) return false;
+            const auto ia = resolve_idx(n, idx_id, n.rep);
+            if (!ia.ok) return false;
+            const uint16_t vr = typed_load(ia.addr, ia.off, n.rep, ia.ew);
+            return err ? false : (post_mem_fence(n, true), record_def(id, vr), true);
+        }
+        case prim_op::store_indexed: {
+            const auto ex = g.extra_args_of(n);
+            if (ex.size() < 2u) return fail("STORE_INDEXED_ARGS_OOB");
+            const val_rep vr = g.nodes[ex[1]].rep;
+            const auto    ia = resolve_idx(n, ex[0], vr);
+            if (!ia.ok) return false;
+            pre_store_fence(n);
+            return typed_store(ia.addr, ia.off, vregs[ex[1]], vr, ia.ew)
+                   && (post_mem_fence(n, false), true);
+        }
+        case prim_op::alloc_virt: return record_def(id, p.imm_i64(0)), true;
+        case prim_op::commit_virt: {
+            if (!env.direct_call_fn) return fail("UNLOWERED_VIRTUAL_OBJECT");
+            const auto     args = g.extra_args_of(n);
+            const uint16_t ap = spill_args(args), op = p.slot_addr(ensure_call_out());
+            const uint16_t cid = p.imm_i64(int64_t(0x80000000u | n.aux_id));
+            const uint16_t st  = call_i(
+                env.direct_call_fn,
+                {cid, ap, p.imm_i64(int64_t(args.size())), op, p.imm_i64(ctx_i64())}
+            );
+            p.br_cmp_imm(CondCode::Ne, st, V16_STATUS_OK, ensure_oom_lbl());
+            return record_def(id, p.ld_i64(op, int32_t(offsetof(prim_call_out, rets)))), true;
+        }
+        case prim_op::retain_ref:
+            return emit_rc_op(true, vregs[n.lhs]) && (record_def(id, vregs[n.lhs]), true);
+        case prim_op::release_ref: return emit_rc_op(false, vregs[n.lhs]);
+        case prim_op::borrow_pin: return record_def(id, vregs[n.lhs]), true;
+        case prim_op::critical_enter:
+            if (env.cs_enter_slot_fn && env.cs_slot_bytes > 0u) {
+                const uint16_t sm
+                    = p.slot_addr(host_res_slot, (uint32_t(n.aux_id) * env.cs_slot_bytes) / 8u);
+                const uint16_t bv = (n.rhs < vregs.size() && vregs[n.rhs] != kInvalidVReg) ?
+                                        vregs[n.rhs] :
+                                        p.imm_i64(0);
+                call_v(env.cs_enter_slot_fn, {sm, vregs[n.lhs], bv, p.imm_i64(int64_t(n.aux_id))});
+                return record_def(id, sm), true;
+            }
+            return record_def(id, p.imm_i64(int64_t(n.aux_id))), true;
+        case prim_op::critical_exit:
+            if (env.cs_exit_slot_fn && env.cs_slot_bytes > 0u)
+                call_v(env.cs_exit_slot_fn, {vregs[n.lhs]});
+            return true;
+        case prim_op::region_branch: {
+            const uint32_t t_bb = n.aux_id, f_bb = n.extra_u16;
+            uint16_t       t_lbl = bb_lbls[t_bb];
+            if (!g.blocks[t_bb].params.empty()) {
+                t_lbl = p.new_label();
+                (void)edge_moves.push_back({t_lbl, bb_lbls[t_bb], bb_id, t_bb, 0u, sid, ln});
+            }
+            p.br_nz(vregs[n.lhs], t_lbl), emit_edge_copies(bb_id, f_bb, 1u);
+            return p.jmp(bb_lbls[f_bb]), true;
+        }
+        case prim_op::region_jump:
+            if (n.aux_id == PRIM_RETURN_BB) {
+                const auto rets = g.edge_args(bb_id, 0u);
+                if (cfg.abi == entry_abi::c_scalar) {
+                    if (rets.size() > 1u) return fail("MULTI_RETURN_REQUIRES_STATUS_OUT");
+                    const uint16_t rv  = rets.empty() ? p.imm_i64(0) : vregs[rets[0]];
+                    const MachOp   rop = (!rets.empty() && p.ret_kind == RetKind::F64) ?
+                                             MachOp::RetF64 :
+                                             MachOp::RetI64;
+                    return p.emit_ret(rop, rv), true;
                 }
-                if (k == unary_kind::neg) {
-                    if (pol == ovf_policy::deopt_on_ovf && is_signed_int_rep(n.rep)) {
-                        const uint16_t cold_lbl = request_deopt(bb_id, n.aux_id);
-                        if (n.rep == val_rep::i64) {
-                            const uint16_t dst = p.new_vreg(false);
-                            p.emit(MachInst{.op = MachOp::SubI64Ovf, .dst = dst,
-                                            .lhs = p.imm_i64(0, ln, sid), .rhs = xv,
-                                            .target_label = cold_lbl, .ssa_id = sid,
-                                            .py_line = ln});
-                            record_def(id, bb_id, dst);
-                            return true;
-                        }
-                        trap_signed_min(xv, n.rep, cold_lbl, ln, sid);
-                    }
-                    record_def(id, bb_id,
-                               canon_int(emit_un(MachOp::NegI64, false, xv, ln, sid),
-                                         n.rep, ln, sid));
-                    return true;
+                if (rets.size() > 4u) return fail("TUPLE_RETURN_ARITY_EXCEEDED");
+                const uint16_t z = p.imm_i64(0);
+                p.st_i64(out_ptr_vreg, 0, z), p.set_loc(0, 0);
+                for (size_t j = 0; j < rets.size(); ++j) {
+                    const uint32_t rid = rets[j];
+                    const auto off = int32_t(offsetof(prim_call_out, rets) + j * sizeof(val_slot));
+                    if (g.nodes[rid].rep == val_rep::f32) p.st_i64(out_ptr_vreg, off, p.imm_i64(0));
+                    (void)typed_store(out_ptr_vreg, off, vregs[rid], g.nodes[rid].rep, 8u);
                 }
-                if (k == unary_kind::bit_not) {
-                    const uint16_t mask = p.imm_i64(n.rep == val_rep::bool_ ? 1 : -1, ln, sid);
-                    record_def(id, bb_id,
-                               canon_int(p.bin_i64(MachOp::XorI64, xv, mask, ln, sid),
-                                         n.rep, ln, sid));
-                    return true;
-                }
-                if (k == unary_kind::abs) {
-                    if (is_unsigned_int_rep(n.rep)) {
-                        record_def(id, bb_id, xv);
-                        return true;
-                    }
-                    if (pol == ovf_policy::deopt_on_ovf)
-                        trap_signed_min(xv, n.rep, request_deopt(bb_id, n.aux_id), ln, sid);
-                    const uint16_t is_neg = emit_cmp(false, CondCode::Lt, xv,
-                                                     p.imm_i64(0, ln, sid), ln, sid);
-                    record_def(id, bb_id,
-                               canon_int(emit_cond_neg_i64(xv, is_neg, ln, sid), n.rep, ln, sid));
-                    return true;
-                }
-                return fail("INVALID_INT_UNARY");
+                return p.emit_ret(MachOp::RetI64, z), true;
             }
-
-            case prim_op::binary: {
-                const auto k = static_cast<binary_kind>(n.subop);
-                const auto pol = static_cast<ovf_policy>(n.policy);
-                const uint16_t lv = vregs[n.lhs], rv = vregs[n.rhs];
-                if (is_fp_rep(n.rep)) {
-                    MachOp mop = MachOp::AddF64;
-                    if (k == binary_kind::sub) mop = MachOp::SubF64;
-                    else if (k == binary_kind::mul) mop = MachOp::MulF64;
-                    else if (k == binary_kind::div_ieee) {
-                        if (pol != ovf_policy::wrap)
-                            p.br_fcmp(CondCode::Eq, rv, p.imm_f64(0.0, ln, sid),
-                                      request_deopt(bb_id, n.aux_id), ln, sid);
-                        mop = MachOp::DivF64;
-                    } else if (k != binary_kind::add) return fail("INVALID_FP_BINARY");
-                    record_def(id, bb_id, p.bin_f64(mop, lv, rv, ln, sid));
-                    return true;
-                }
-                if (k == binary_kind::add || k == binary_kind::sub || k == binary_kind::mul ||
-                    k == binary_kind::bit_and || k == binary_kind::bit_or ||
-                    k == binary_kind::bit_xor) {
-                    const bool arith = (k == binary_kind::add || k == binary_kind::sub ||
-                                        k == binary_kind::mul);
-                    const bool trap = arith && pol == ovf_policy::deopt_on_ovf &&
-                                      is_signed_int_rep(n.rep);
-                    if (trap && n.rep == val_rep::i64) {
-                        const MachOp mop = (k == binary_kind::add) ? MachOp::AddI64Ovf
-                                         : (k == binary_kind::sub) ? MachOp::SubI64Ovf
-                                                                   : MachOp::MulI64Ovf;
-                        const uint16_t dst = p.new_vreg(false);
-                        p.emit(MachInst{.op = mop, .dst = dst, .lhs = lv, .rhs = rv,
-                                        .target_label = request_deopt(bb_id, n.aux_id),
-                                        .ssa_id = sid, .py_line = ln});
-                        record_def(id, bb_id, dst);
-                        return true;
-                    }
-                    const MachOp mop = (k == binary_kind::add)     ? MachOp::AddI64
-                                     : (k == binary_kind::sub)     ? MachOp::SubI64
-                                     : (k == binary_kind::mul)     ? MachOp::MulI64
-                                     : (k == binary_kind::bit_and) ? MachOp::AndI64
-                                     : (k == binary_kind::bit_or)  ? MachOp::OrI64
-                                                                   : MachOp::XorI64;
-                    const uint16_t wide = p.bin_i64(mop, lv, rv, ln, sid);
-                    const uint16_t narrow = canon_int(wide, n.rep, ln, sid);
-                    if (trap) p.br_cmp(CondCode::Ne, wide, narrow,
-                                       request_deopt(bb_id, n.aux_id), ln, sid);
-                    record_def(id, bb_id, narrow);
-                    return true;
-                }
-                if (k == binary_kind::shl) {
-                    const uint16_t cold_lbl = (pol != ovf_policy::wrap)
-                        ? request_deopt(bb_id, n.aux_id) : 0xFFFFu;
-                    if (pol != ovf_policy::wrap)
-                        p.br_cmp_imm(CondCode::Uge, rv, static_cast<int32_t>(rep_bit_width(n.rep)),
-                                     cold_lbl, ln, sid);
-                    const uint16_t narrow = canon_int(
-                        p.bin_i64(MachOp::ShlI64, lv, rv, ln, sid), n.rep, ln, sid);
-                    if (pol == ovf_policy::deopt_on_ovf && is_signed_int_rep(n.rep))
-                        p.br_cmp(CondCode::Ne, p.bin_i64(MachOp::SarI64, narrow, rv, ln, sid),
-                                 lv, cold_lbl, ln, sid);
-                    record_def(id, bb_id, narrow);
-                    return true;
-                }
-                if (k == binary_kind::shr) {
-                    if (pol != ovf_policy::wrap)
-                        p.br_cmp_imm(CondCode::Uge, rv, static_cast<int32_t>(rep_bit_width(n.rep)),
-                                     request_deopt(bb_id, n.aux_id), ln, sid);
-                    if (n.rep == val_rep::u64) {
-                        record_def(id, bb_id, emit_c_call_i64(
-                            reinterpret_cast<uint64_t>(&shr_u64_leaf),
-                            {lv, rv}, use_pmost, false, true, ln, sid));
-                        return true;
-                    }
-                    record_def(id, bb_id,
-                               canon_int(p.bin_i64(MachOp::SarI64, lv, rv, ln, sid),
-                                         n.rep, ln, sid));
-                    return true;
-                }
-                return fail("INVALID_INT_BINARY");
+            return emit_edge_copies(bb_id, n.aux_id, 0u), p.jmp(bb_lbls[n.aux_id]), true;
+        case prim_op::call_direct: return lower_call_direct(id, n);
+        case prim_op::call_frame_pure: {
+            if (n.lhs >= g.consts.size()) return fail("PURE_CALL_CONST_OOB");
+            const uint64_t fn = g.consts[n.lhs].u64;
+            if (!fn) return fail("PURE_CALL_NULL_FN");
+            const auto args = g.extra_args_of(n);
+            if (args.size() > kMaxCallArgs) return fail("PURE_CALL_ARITY_OOB");
+            uint16_t cargs[kMaxCallArgs]{};
+            for (size_t i = 0; i < args.size(); ++i) cargs[i] = vregs[args[i]];
+            const MachOp cop = is_fp_rep(n.rep) ? MachOp::CallConstPtrF64 : MachOp::CallConstPtrI64;
+            uint16_t     dst = emit_const_call(
+                cop, fn, "fn_pure", {cargs, args.size()}, n.rep != val_rep::void_
+            );
+            if (!is_fp_rep(n.rep) && n.rep != val_rep::void_) dst = canon_int(dst, n.rep);
+            if (pure_call_eff(n.subop) != pure_call_eff::pure_total && n.rep == val_rep::obj_ref)
+                p.br_z(dst, req_deopt(n.aux_id, V16_FAULT_CALLEE_EXC));
+            if (n.rep != val_rep::void_) record_def(id, dst);
+            return true;
+        }
+        case prim_op::safepoint_poll: {
+            if (!env.eval_breaker_addr) return true;
+            const uint16_t ci  = p.add_const_u64(fn_u64(env.eval_breaker_addr), "eval_breaker");
+            const uint16_t cur = p.ld_i64(p.ld_cp(ci), 0), cold = req_deopt(n.aux_id);
+            if (env.clean_eval_breaker == 0u)
+                p.br_nz(cur, cold);
+            else
+                p.br_cmp(CondCode::Ne, cur, p.imm_i64(int64_t(env.clean_eval_breaker)), cold);
+            return true;
+        }
+        case prim_op::deopt_continue: return p.jmp(req_deopt(n.aux_id, n.subop)), true;
+        case prim_op::span_acquire:
+            if (env.span_acquire_slot_fn && env.span_slot_bytes > 0u) {
+                const uint16_t cold = req_deopt(n.aux_id, V16_FAULT_CALLEE_EXC);
+                p.br_z(vregs[n.lhs], cold);
+                const uint32_t boff = uint32_t(env.cs_slot_bytes) * res_layout.cs_slot_count
+                                      + uint32_t(n.subop) * env.span_slot_bytes;
+                const uint16_t sm   = p.slot_addr(host_res_slot, boff / 8u);
+                const uint16_t sl = p.imm_i64(int64_t(n.subop)), pl = p.imm_i64(int64_t(n.policy));
+                const uint16_t rc = call_i(
+                    env.span_acquire_slot_fn, {sm, vregs[n.lhs], sl, pl, p.imm_i64(ctx_i64())}
+                );
+                p.br_cmp_imm(CondCode::Lt, canon_int(rc, val_rep::i32), 0, cold);
+                return record_def(id, sm), true;
             }
-
-            case prim_op::divmod_floor: {
-                const bool is_div = (static_cast<divmod_kind>(n.subop) == divmod_kind::floor_div);
-                const uint16_t lv = vregs[n.lhs], rv = vregs[n.rhs];
-                const uint16_t cold_lbl = request_deopt(bb_id, n.aux_id);
-                if (is_fp_rep(n.rep)) {
-                    p.br_fcmp(CondCode::Eq, rv, p.imm_f64(0.0, ln, sid), cold_lbl, ln, sid);
-                    const uint64_t fn = is_div ? reinterpret_cast<uint64_t>(&floor_div_f64_leaf)
-                                               : reinterpret_cast<uint64_t>(&floor_mod_f64_leaf);
-                    record_def(id, bb_id, emit_c_call_f64(fn, {lv, rv}, false, ln, sid));
-                    return true;
-                }
-                br_z(rv, cold_lbl, ln, sid);
-                uint64_t fn = is_div ? reinterpret_cast<uint64_t>(&div_u64_leaf)
-                                     : reinterpret_cast<uint64_t>(&mod_u64_leaf);
-                if (is_signed_int_rep(n.rep)) {
-                    const uint16_t ok_lbl = p.new_label();
-                    p.br_cmp_imm(CondCode::Ne, rv, -1, ok_lbl, ln, sid);
-                    trap_signed_min(lv, n.rep, cold_lbl, ln, sid);
-                    p.mark(ok_lbl, ln);
-                    fn = is_div ? reinterpret_cast<uint64_t>(&floor_div_i64_leaf)
-                                : reinterpret_cast<uint64_t>(&floor_mod_i64_leaf);
-                }
-                const uint16_t dst = emit_c_call_i64(fn, {lv, rv}, use_pmost, false, true, ln, sid);
-                record_def(id, bb_id, canon_int(dst, n.rep, ln, sid));
-                return true;
-            }
-
-            case prim_op::compare: {
-                const auto pred = static_cast<CondCode>(n.subop);
-                const bool flt = is_fp_rep(static_cast<val_rep>(n.policy));
-                if (flt && static_cast<uint8_t>(pred) > static_cast<uint8_t>(CondCode::Ge))
-                    return fail("INVALID_FP_CMP_PRED");
-                record_def(id, bb_id, emit_cmp(flt, pred, vregs[n.lhs], vregs[n.rhs], ln, sid));
-                return true;
-            }
-
-            case prim_op::select: {
-                const uint32_t cond_id = unpack_node_aux_u32(n);
-                if (cond_id >= vregs.size()) return fail("SELECT_COND_OOB");
-                record_def(id, bb_id, emit_sel(is_fp_rep(n.rep), vregs[n.lhs], vregs[n.rhs],
-                                               vregs[cond_id], ln, sid));
-                return true;
-            }
-
-            case prim_op::cast: {
-                const auto k = static_cast<cast_kind>(n.subop);
-                const auto src_rep = static_cast<val_rep>(n.policy);
-                const uint16_t sv = vregs[n.lhs];
-                uint16_t vr = kInvalidVReg;
-                if (k == cast_kind::widen_exact) {
-                    if (is_fp_rep(n.rep))
-                        vr = is_fp_rep(src_rep) ? sv
-                                                : emit_un(MachOp::CvtI64ToF64, true, sv, ln, sid);
-                    else
-                        vr = canon_int(sv, n.rep, ln, sid);
-                } else if (k == cast_kind::int_to_float_ieee) {
-                    if (!is_fp_rep(n.rep)) return fail("INVALID_INT_TO_FLOAT_DST");
-                    vr = (src_rep == val_rep::u64)
-                        ? emit_c_call_f64(reinterpret_cast<uint64_t>(&cvt_u64_to_f64_leaf),
-                                          {sv}, false, ln, sid)
-                        : emit_un(MachOp::CvtI64ToF64, true, sv, ln, sid);
-                } else if (k == cast_kind::narrow_checked) {
-                    if (is_fp_rep(n.rep) && is_fp_rep(src_rep)) {
-                        vr = roundtrip_scratch_cast(sv, val_rep::f32, val_rep::f32, 4u, ln, sid);
-                    } else {
-                        const bool chk_neg = (is_signed_int_rep(src_rep) &&
-                                              is_unsigned_int_rep(n.rep)) ||
-                                             (src_rep == val_rep::u64 && is_signed_int_rep(n.rep));
-                        vr = emit_checked_narrow(sv, chk_neg, n.rep,
-                                                 request_deopt(bb_id, n.aux_id), ln, sid);
-                    }
-                } else if (k == cast_kind::bitcast) {
-                    if (is_fp_rep(src_rep) && !is_fp_rep(n.rep)) {
-                        vr = (src_rep == val_rep::f64)
-                            ? canon_int(emit_un(MachOp::BitcastF64ToI64, false, sv, ln, sid),
-                                        n.rep, ln, sid)
-                            : roundtrip_scratch_cast(sv, val_rep::f32, n.rep, 4u, ln, sid);
-                    } else if (!is_fp_rep(src_rep) && is_fp_rep(n.rep)) {
-                        vr = roundtrip_scratch_cast(
-                            sv, src_rep, n.rep, (n.rep == val_rep::f32) ? 4u : 8u, ln, sid);
-                    } else {
-                        vr = is_fp_rep(n.rep) ? sv : canon_int(sv, n.rep, ln, sid);
-                    }
-                } else return fail("INVALID_CAST_KIND");
-                record_def(id, bb_id, vr);
-                return true;
-            }
-
-            case prim_op::unbox:
-                return lower_unbox_node(bb_id, id, n, ln, sid);
-
-            case prim_op::box: {
-                const auto src_rep = static_cast<val_rep>(n.policy);
-                const bool fp_src = is_fp_rep(src_rep);
-                const uint64_t fn = fp_src ? reinterpret_cast<uint64_t>(env.box_f64_fn)
-                                           : reinterpret_cast<uint64_t>(env.box_int_fn);
-                if (fn == 0ULL)
-                    return fail(fp_src ? "MISSING_BOX_F64_FN" : "MISSING_BOX_INT_FN");
-                const uint16_t args[1] = {vregs[n.lhs]};
-                const uint16_t dst = emit_const_call(
-                    fp_src ? MachOp::CallConstPtrBoxF64 : MachOp::CallConstPtrI64,
-                    fn, "box", args, true, false, false, ln, sid);
-                br_z(dst, ensure_oom_abort_lbl(), ln, sid);
-                record_def(id, bb_id, dst);
-                return true;
-            }
-
-            case prim_op::depend_watch:
-                return true;
-
-            case prim_op::guard_pred:
-                br_z(vregs[n.lhs], request_deopt(bb_id, n.aux_id), ln, sid);
-                return true;
-
-            case prim_op::guard_epoch: {
-                const field_desc* fd = lookup_field(n.extra_u16);
-                if (fd == nullptr) return false;
-                const uint16_t cur_ep = emit_typed_load(
-                    vregs[n.lhs], fd->byte_offset, val_rep::u64, fd->byte_width, ln, sid);
-                if (err != nullptr) return false;
-                uint16_t exp_v = kInvalidVReg;
-                if (guard_epoch_has_ssa_rhs(n)) {
-                    if (n.rhs >= vregs.size() || vregs[n.rhs] == kInvalidVReg)
-                        return fail("GUARD_EPOCH_RHS_UNDEF");
-                    exp_v = vregs[n.rhs];
-                } else {
-                    exp_v = p.imm_i64(static_cast<int64_t>(static_cast<uint64_t>(n.rhs)), ln, sid);
-                }
-                p.br_cmp(CondCode::Ne, cur_ep, exp_v, request_deopt(bb_id, n.aux_id), ln, sid);
-                return true;
-            }
-
-            case prim_op::load_field: {
-                const field_desc* fd = lookup_field(n.aux_id);
-                if (fd == nullptr) return false;
-                const uint16_t vr = emit_typed_load(
-                    vregs[n.lhs], fd->byte_offset, n.rep, fd->byte_width, ln, sid);
-                if (err != nullptr) return false;
-                emit_post_mem_barrier(n, true, ln, sid);
-                record_def(id, bb_id, vr);
-                return true;
-            }
-
-            case prim_op::store_field: {
-                const field_desc* fd = lookup_field(n.aux_id);
-                uint32_t val_id = 0u;
-                if (fd == nullptr || !unpack_single_extra(n, "STORE_FIELD_ARGS_OOB", val_id))
-                    return false;
-                emit_store_pre_barrier(n, ln, sid);
-                if (!emit_typed_store(vregs[n.lhs], fd->byte_offset, vregs[val_id],
-                                      g.nodes[val_id].rep, fd->byte_width, ln, sid))
-                    return false;
-                emit_post_mem_barrier(n, false, ln, sid);
-                return true;
-            }
-
-            case prim_op::load_indexed: {
-                uint32_t idx_id = 0u;
-                if (!unpack_single_extra(n, "LOAD_INDEXED_ARGS_OOB", idx_id)) return false;
-                const auto ia = resolve_indexed_field(n, idx_id, n.rep, ln, sid);
-                if (!ia.ok) return false;
-                const uint16_t vr = emit_typed_load(ia.addr, ia.off, n.rep, ia.ew, ln, sid);
-                if (err != nullptr) return false;
-                emit_post_mem_barrier(n, true, ln, sid);
-                record_def(id, bb_id, vr);
-                return true;
-            }
-
-            case prim_op::store_indexed: {
-                const auto extra = g.extra_args_of(n);
-                if (extra.size() < 2u) return fail("STORE_INDEXED_ARGS_OOB");
-                const val_rep vrep = g.nodes[extra[1]].rep;
-                const auto ia = resolve_indexed_field(n, extra[0], vrep, ln, sid);
-                if (!ia.ok) return false;
-                emit_store_pre_barrier(n, ln, sid);
-                if (!emit_typed_store(ia.addr, ia.off, vregs[extra[1]], vrep, ia.ew, ln, sid))
-                    return false;
-                emit_post_mem_barrier(n, false, ln, sid);
-                return true;
-            }
-
-            case prim_op::alloc_virt:
-                record_def(id, bb_id, p.imm_i64(0, ln, sid));
-                return true;
-
-            case prim_op::commit_virt: {
-                if (env.direct_call_i64_fn == nullptr) return fail("UNLOWERED_VIRTUAL_OBJECT");
-                const uint16_t oom_lbl = ensure_oom_abort_lbl();
-                const uint16_t dst = emit_direct_helper_call(
-                    0x80000000ULL | n.aux_id, g.extra_args_of(n), oom_lbl, ln, sid);
-                br_z(dst, oom_lbl, ln, sid);
-                record_def(id, bb_id, dst);
-                return true;
-            }
-
-            case prim_op::retain_ref:
-                if (!emit_rc_op(true, vregs[n.lhs], ln, sid)) return false;
-                record_def(id, bb_id, vregs[n.lhs]);
-                return true;
-
-            case prim_op::release_ref:
-                return emit_rc_op(false, vregs[n.lhs], ln, sid);
-
-            case prim_op::borrow_pin:
-                record_def(id, bb_id, vregs[n.lhs]);
-                return true;
-
-            case prim_op::critical_enter: {
-                if (env.cs_enter_slot_fn != nullptr && env.cs_slot_bytes > 0u) {
-                    const uint32_t qword_idx
-                        = (static_cast<uint32_t>(n.aux_id) * env.cs_slot_bytes) / 8u;
-                    const uint16_t slot_mem = p.slot_addr(host_res_slot, qword_idx, ln, sid);
-                    const uint16_t bv = (n.rhs < vregs.size() && vregs[n.rhs] != kInvalidVReg) ?
-                                            vregs[n.rhs] :
-                                            p.imm_i64(0, ln, sid);
-                    emit_c_call_i64(
-                        reinterpret_cast<uint64_t>(env.cs_enter_slot_fn),
-                        {slot_mem,
-                         vregs[n.lhs],
-                         bv,
-                         p.imm_i64(static_cast<int64_t>(n.aux_id), ln, sid)},
-                        false,
-                        false,
-                        false,
-                        ln,
-                        sid
-                    );
-                    record_def(id, bb_id, slot_mem);
-                    return true;
-                }
-                if (env.cs_enter_fn != nullptr) {
-                    const uint16_t bv = (n.rhs < vregs.size() && vregs[n.rhs] != kInvalidVReg)
-                        ? vregs[n.rhs] : p.imm_i64(0, ln, sid);
-                    emit_c_call_i64(reinterpret_cast<uint64_t>(env.cs_enter_fn),
-                                    {vregs[n.lhs], bv,
-                                     p.imm_i64(static_cast<int64_t>(n.aux_id), ln, sid)},
-                                    false, false, false, ln, sid);
-                }
-                record_def(id, bb_id, p.imm_i64(static_cast<int64_t>(n.aux_id), ln, sid));
-                return true;
-            }
-
-            case prim_op::critical_exit:
-                if (env.cs_exit_slot_fn != nullptr && env.cs_slot_bytes > 0u)
-                    emit_c_call_i64(
-                        reinterpret_cast<uint64_t>(env.cs_exit_slot_fn),
-                        {vregs[n.lhs]},
-                        false,
-                        false,
-                        false,
-                        ln,
-                        sid
-                    );
-                else if (env.cs_exit_fn != nullptr)
-                    emit_c_call_i64(reinterpret_cast<uint64_t>(env.cs_exit_fn),
-                                    {vregs[n.lhs]}, false, false, false, ln, sid);
-                return true;
-
-            case prim_op::region_branch: {
-                const uint32_t t_bb = n.aux_id, f_bb = n.extra_u16;
-                uint16_t t_lbl = bb_lbls[t_bb];
-                if (!g.blocks[t_bb].params.empty()) {
-                    t_lbl = p.new_label();
-                    (void)edge_moves.push_back(
-                        hot_edge_move{t_lbl, bb_lbls[t_bb], bb_id, t_bb, 0u, sid, ln});
-                }
-                br_nz(vregs[n.lhs], t_lbl, ln, sid);
-                emit_parallel_edge_copies(bb_id, f_bb, 1u, ln, sid);
-                p.jmp(bb_lbls[f_bb], ln, sid);
-                return true;
-            }
-
-            case prim_op::region_jump: {
-                if (n.aux_id == PRIM_RETURN_BB) {
-                    const auto rets = g.edge_args(bb_id, 0u);
-                    if (cfg.abi == entry_abi::c_scalar) {
-                        if (rets.size() > 1u) return fail("MULTI_RETURN_REQUIRES_STATUS_OUT");
-                        const uint16_t rv = rets.empty() ? p.imm_i64(0, ln, sid) : vregs[rets[0]];
-                        const MachOp rop = (!rets.empty() && p.ret_kind == RetKind::F64)
-                            ? MachOp::RetF64 : MachOp::RetI64;
-                        p.emit(MachInst{.op = rop, .lhs = rv});
-                        return true;
-                    }
-                    if (rets.size() > 4u) return fail("TUPLE_RETURN_ARITY_EXCEEDED");
-                    const uint16_t z = p.imm_i64(0, ln, sid);
-                    p.st_i64(out_ptr_vreg, 0, z, ln, sid);
-                    for (size_t j = 0; j < rets.size(); ++j) {
-                        const uint32_t rid = rets[j];
-                        const auto off = static_cast<int32_t>(
-                            offsetof(prim_call_out, rets) + j * sizeof(val_slot));
-                        emit_store_val_slot(out_ptr_vreg, off, vregs[rid], g.nodes[rid].rep);
-                    }
-                    p.emit(MachInst{.op = MachOp::RetI64, .lhs = z});
-                    return true;
-                }
-                emit_parallel_edge_copies(bb_id, n.aux_id, 0u, ln, sid);
-                p.jmp(bb_lbls[n.aux_id], ln, sid);
-                return true;
-            }
-
-            case prim_op::call_direct: {
-                const auto args = g.extra_args_of(n);
-                const bool has_direct
-                    = n.lhs < env.direct_callees.size()
-                      && (env.direct_callees[n.lhs].kind == direct_callee_kind::self_recurse
-                          || env.direct_callees[n.lhs].entry_pc != 0ULL);
-                if (has_direct || env.direct_call_fn != nullptr) {
-                    const uint16_t out_ptr   = p.slot_addr(ensure_call_out_slot(), 0u, ln, sid);
-                    const uint16_t boxed_lbl = request_deopt(bb_id, n.aux_id, V16_FAULT_NONE);
-                    const uint16_t exc_lbl   = request_deopt(bb_id, n.aux_id, V16_FAULT_CALLEE_EXC);
-                    const uint16_t cold_lbl  = p.new_label();
-                    const uint16_t ok_lbl    = p.new_label();
-                    uint16_t st_vr  = kInvalidVReg;
-                    uint8_t  ret_n  = 1u;
-                    bool           relay     = false;
-                    if (has_direct) {
-                        const auto& dc = env.direct_callees[n.lhs];
-                        if (dc.check_sig) {
-                            bool mismatch = dc.arity > K_MAX_DIRECT_ARITY
-                                            || dc.ret_count > K_MAX_DIRECT_RETS
-                                            || args.size() != dc.arity;
-                            if (!mismatch) {
-                                for (size_t i = 0; i < args.size(); ++i) {
-                                    const val_rep rep = g.nodes[args[i]].rep;
-                                    mismatch |= rep != dc.param_reps[i] || rep == val_rep::void_
-                                                || rep == val_rep::exact_acc;
-                                }
-                                const auto sig
-                                    = compute_sig_key({dc.param_reps, dc.arity}, dc.call_flags);
-                                mismatch |= sig.arity != dc.expected_sig.arity
-                                            || sig.call_flags != dc.expected_sig.call_flags
-                                            || sig.overflow_hash != dc.expected_sig.overflow_hash
-                                            || sig.first8_reps != dc.expected_sig.first8_reps;
-                                const val_rep result_rep = dc.ret_count > 1u || dc.ret_count == 0u ?
-                                                               val_rep::obj_ref :
-                                                               dc.ret_reps[0];
-                                mismatch |= n.rep != result_rep;
-                            }
-                            if (mismatch) return fail("DIRECT_CALLEE_SIG_MISMATCH");
-                        }
-                        if (args.size() != dc.arity || args.size() + 1u > kMaxCallArgs)
-                            return fail("DIRECT_CALLEE_ARITY_MISMATCH");
-                        uint16_t cargs[kMaxCallArgs]{};
-                        for (size_t i = 0; i < args.size(); ++i) cargs[i] = vregs[args[i]];
-                        cargs[args.size()] = out_ptr;
-                        if (dc.kind == direct_callee_kind::direct_entry) {
-                            st_vr = emit_const_call(
-                                MachOp::CallConstPtrI64,
-                                dc.entry_pc,
-                                "direct_callee",
-                                {cargs, args.size() + 1u},
-                                true,
-                                false,
-                                false,
-                                ln,
-                                sid
-                            );
-                        } else if (dc.kind == direct_callee_kind::self_recurse) {
-                            st_vr = p.new_vreg(false);
-                            p.emit(MachInst{
-                                .op            = MachOp::CallSelfI64,
-                                .num_call_args = static_cast<uint8_t>(args.size() + 1u),
-                                .dst           = st_vr,
-                                .call_arg_off  = p.push_call_args({cargs, args.size() + 1u}),
-                                .ssa_id        = sid,
-                                .py_line       = ln
-                            });
-                        } else {
-                            const uint16_t slot_addr
-                                = p.ld_cp(p.add_const_u64(dc.entry_pc, "direct_sig_slot"), ln, sid);
-                            const uint16_t fn_pc = p.ld_i64(slot_addr, 0, ln, sid);
-                            p.emit(MachInst{
-                                .op = MachOp::MemBarrier, .aux = 1u, .ssa_id = sid, .py_line = ln
-                            });
-                            st_vr = p.new_vreg(false);
-                            mov_v(false, st_vr, p.imm_i64(V16_STATUS_DETACHED, ln, sid), ln, sid);
-                            br_z(fn_pc, cold_lbl, ln, sid);
-                            const uint16_t call_st = p.new_vreg(false);
-                            p.emit(MachInst{
-                                .op            = MachOp::CallIndirectI64,
-                                .num_call_args = static_cast<uint8_t>(args.size() + 1u),
-                                .dst           = call_st,
-                                .lhs           = fn_pc,
-                                .call_arg_off  = p.push_call_args({cargs, args.size() + 1u}),
-                                .ssa_id        = sid,
-                                .py_line       = ln
-                            });
-                            mov_v(false, st_vr, call_st, ln, sid);
-                            br_nz(st_vr, cold_lbl, ln, sid);
-                        }
-                        ret_n = dc.ret_count;
-                        relay = (env.direct_call_fn != nullptr);
-                    } else {
-                        const uint16_t args_ptr = spill_arg_ids(args, ln, sid);
-                        const uint16_t ctx_v = p.imm_i64(
-                            static_cast<int64_t>(reinterpret_cast<uintptr_t>(env.deopt_ctx)),
-                            ln, sid);
-                        st_vr = emit_c_call_i64(
-                            reinterpret_cast<uint64_t>(env.direct_call_fn),
-                            {p.imm_i64(static_cast<int64_t>(n.lhs), ln, sid), args_ptr,
-                             p.imm_i64(static_cast<int64_t>(args.size()), ln, sid),
-                             out_ptr, ctx_v},
-                            false, false, true, ln, sid);
-                    }
-                    if (!call_sites.push_back(cold_call_site{
-                            cold_lbl, ok_lbl, boxed_lbl, exc_lbl, st_vr, out_ptr,
-                            n.lhs, n.rhs, n.extra_u16, relay})) {
-                        return fail("COMPILE_ARENA_OOM");
-                    }
-                    br_nz(st_vr, cold_lbl, ln, sid);
-                    p.mark(ok_lbl, ln);
-                    constexpr auto rets_off = static_cast<int32_t>(offsetof(prim_call_out, rets));
-                    if (n.rep != val_rep::void_) {
-                        if (ret_n > 1u && n.rep == val_rep::obj_ref) {
-                            record_def(id, bb_id, p.add_imm(out_ptr, rets_off, ln, sid));
-                        } else {
-                            const uint16_t rv = emit_typed_load(
-                                out_ptr, rets_off, n.rep, rep_byte_width(n.rep), ln, sid);
-                            if (err != nullptr) return false;
-                            record_def(id, bb_id, rv);
-                        }
-                    }
-                    return true;
-                }
-                if (env.direct_call_i64_fn == nullptr) return fail("MISSING_DIRECT_CALL_FN");
-                const uint16_t deopt_lbl = request_deopt(bb_id, n.aux_id, V16_FAULT_CALLEE_EXC);
-                const uint16_t raw_ret = emit_direct_helper_call(
-                    static_cast<uint64_t>(n.lhs), args, deopt_lbl, ln, sid);
-                record_raw_i64_ret(id, bb_id, n.rep, raw_ret, ln, sid);
-                return true;
-            }
-
-            case prim_op::call_frame_pure: {
-                if (n.lhs >= g.consts.size()) return fail("PURE_CALL_CONST_OOB");
-                const uint64_t fn_addr = g.consts[n.lhs].u64;
-                if (fn_addr == 0ULL) return fail("PURE_CALL_NULL_FN");
-                const auto args = g.extra_args_of(n);
-                if (args.size() > kMaxCallArgs) return fail("PURE_CALL_ARITY_OOB");
-                uint16_t cargs[kMaxCallArgs]{};
-                for (size_t i = 0; i < args.size(); ++i) cargs[i] = vregs[args[i]];
-                uint16_t dst = emit_const_call(
-                    is_fp_rep(n.rep) ? MachOp::CallConstPtrF64 : MachOp::CallConstPtrI64,
-                    fn_addr, "fn_pure", {cargs, args.size()},
-                    n.rep != val_rep::void_, false, false, ln, sid);
-                if (!is_fp_rep(n.rep) && n.rep != val_rep::void_)
-                    dst = canon_int(dst, n.rep, ln, sid);
-                if (static_cast<pure_call_eff>(n.subop) != pure_call_eff::pure_total &&
-                    n.rep == val_rep::obj_ref)
-                    br_z(dst, request_deopt(bb_id, n.aux_id, V16_FAULT_CALLEE_EXC), ln, sid);
-                if (n.rep != val_rep::void_) record_def(id, bb_id, dst);
-                return true;
-            }
-
-            case prim_op::safepoint_poll: {
-                if (env.eval_breaker_addr == nullptr) return true;
-                const uint16_t ptr_ci = p.add_const_u64(
-                    reinterpret_cast<uint64_t>(env.eval_breaker_addr), "eval_breaker");
-                const uint16_t cur_eb = p.ld_i64(p.ld_cp(ptr_ci, ln, sid), 0, ln, sid);
-                const uint16_t cold_lbl = request_deopt(bb_id, n.aux_id);
-                if (env.clean_eval_breaker == 0u) br_nz(cur_eb, cold_lbl, ln, sid);
-                else p.br_cmp(CondCode::Ne, cur_eb,
-                              p.imm_i64(int64_t(env.clean_eval_breaker), ln, sid),
-                              cold_lbl, ln, sid);
-                return true;
-            }
-
-            case prim_op::deopt_continue:
-                p.jmp(request_deopt(bb_id, n.aux_id, n.subop), ln, sid);
-                return true;
-
-            case prim_op::span_acquire: {
-                if (env.span_acquire_slot_fn != nullptr && env.span_slot_bytes > 0u) {
-                    const uint16_t deopt_lbl = request_deopt(bb_id, n.aux_id, V16_FAULT_CALLEE_EXC);
-                    br_z(vregs[n.lhs], deopt_lbl, ln, sid);
-                    const uint32_t byte_off
-                        = static_cast<uint32_t>(env.cs_slot_bytes) * res_layout.cs_slot_count
-                          + static_cast<uint32_t>(n.subop) * env.span_slot_bytes;
-                    const uint16_t slot_mem = p.slot_addr(host_res_slot, byte_off / 8u, ln, sid);
-                    const uint16_t ctx_v    = p.imm_i64(
-                        static_cast<int64_t>(reinterpret_cast<uintptr_t>(env.deopt_ctx)), ln, sid
-                    );
-                    const uint16_t rc_v = emit_c_call_i64(
-                        reinterpret_cast<uint64_t>(env.span_acquire_slot_fn),
-                        {slot_mem,
-                         vregs[n.lhs],
-                         p.imm_i64(static_cast<int64_t>(n.subop), ln, sid),
-                         p.imm_i64(static_cast<int64_t>(n.policy), ln, sid),
-                         ctx_v},
-                        false,
-                        false,
-                        true,
-                        ln,
-                        sid
-                    );
-                    p.br_cmp_imm(
-                        CondCode::Lt, canon_int(rc_v, val_rep::i32, ln, sid), 0, deopt_lbl, ln, sid
-                    );
-                    record_def(id, bb_id, slot_mem);
-                    return true;
-                }
-                if (env.span_acquire_fn != nullptr) {
-                    const uint16_t deopt_lbl = request_deopt(bb_id, n.aux_id, V16_FAULT_CALLEE_EXC);
-                    br_z(vregs[n.lhs], deopt_lbl, ln, sid);
-                    const uint16_t ctx_v = p.imm_i64(
-                        static_cast<int64_t>(reinterpret_cast<uintptr_t>(env.deopt_ctx)), ln, sid);
-                    const uint16_t rc_v = emit_c_call_i64(
-                        reinterpret_cast<uint64_t>(env.span_acquire_fn),
-                        {vregs[n.lhs], p.imm_i64(static_cast<int64_t>(n.subop), ln, sid),
-                         p.imm_i64(static_cast<int64_t>(n.policy), ln, sid), ctx_v},
-                        false, false, true, ln, sid);
-                    p.br_cmp_imm(CondCode::Lt, canon_int(rc_v, val_rep::i32, ln, sid),
-                                 0, deopt_lbl, ln, sid);
-                    record_def(id, bb_id, p.imm_i64(static_cast<int64_t>(n.subop), ln, sid));
-                    return true;
-                }
-                br_z(vregs[n.lhs], request_deopt(bb_id, n.aux_id), ln, sid);
-                record_def(id, bb_id, vregs[n.lhs]);
-                return true;
-            }
-
-            case prim_op::span_release: {
-                if (env.span_release_slot_fn != nullptr && env.span_slot_bytes > 0u) {
-                    const uint16_t ctx_v = p.imm_i64(
-                        static_cast<int64_t>(reinterpret_cast<uintptr_t>(env.deopt_ctx)), ln, sid
-                    );
-                    emit_c_call_i64(
-                        reinterpret_cast<uint64_t>(env.span_release_slot_fn),
-                        {vregs[n.lhs], ctx_v},
-                        false,
-                        false,
-                        false,
-                        ln,
-                        sid
-                    );
-                    return true;
-                }
-                if (env.span_release_fn != nullptr) {
-                    const uint16_t ctx_v = p.imm_i64(
-                        static_cast<int64_t>(reinterpret_cast<uintptr_t>(env.deopt_ctx)), ln, sid);
-                    emit_c_call_i64(reinterpret_cast<uint64_t>(env.span_release_fn),
-                                    {vregs[n.lhs], ctx_v}, false, false, false, ln, sid);
-                }
-                return true;
-            }
-
-            case prim_op::stream_kernel: {
-                if (env.stream_exec_fn == nullptr) return fail("MISSING_STREAM_EXEC_FN");
-                const auto ins = g.node_args(n.lhs, n.extra_u16);
-                const uint16_t args_ptr = spill_arg_ids(ins, ln, sid);
-                const uint16_t out_v = (n.rhs < vregs.size() && vregs[n.rhs] != kInvalidVReg)
-                    ? vregs[n.rhs] : p.imm_i64(0, ln, sid);
-                const uint16_t raw_ret = emit_c_call_i64(
-                    reinterpret_cast<uint64_t>(env.stream_exec_fn),
-                    {p.imm_i64(static_cast<int64_t>(n.aux_id), ln, sid), args_ptr,
-                     p.imm_i64(static_cast<int64_t>(ins.size()), ln, sid), out_v},
-                    false, false, n.rep != val_rep::void_, ln, sid);
-                record_raw_i64_ret(id, bb_id, n.rep, raw_ret, ln, sid);
-                return true;
-            }
+            return p.br_z(vregs[n.lhs], req_deopt(n.aux_id)), record_def(id, vregs[n.lhs]), true;
+        case prim_op::span_release:
+            if (env.span_release_slot_fn && env.span_slot_bytes > 0u)
+                call_v(env.span_release_slot_fn, {vregs[n.lhs], p.imm_i64(ctx_i64())});
+            return true;
+        case prim_op::stream_kernel: {
+            if (!env.stream_exec_fn) return fail("MISSING_STREAM_EXEC_FN");
+            const auto     ins = g.node_args(n.lhs, n.extra_u16);
+            const uint16_t ap = spill_args(ins), did = p.imm_i64(int64_t(n.aux_id));
+            const uint16_t ov  = (n.rhs < vregs.size() && vregs[n.rhs] != kInvalidVReg) ?
+                                     vregs[n.rhs] :
+                                     p.imm_i64(0);
+            const uint16_t ret = call_i_raw(
+                fn_u64(env.stream_exec_fn),
+                {did, ap, p.imm_i64(int64_t(ins.size())), ov},
+                n.rep != val_rep::void_
+            );
+            return record_raw_ret(id, n.rep, ret), true;
+        }
         }
         return fail("UNKNOWN_PRIM_OP");
     }
 
-    void emit_deopt_return_tail(uint16_t cp_id, uint16_t fault_kind) noexcept {
-        if (cfg.abi == entry_abi::prim_status_out && env.on_deopt_spill_frame != nullptr
-            && cp_id != 0xFFFFu) {
-            const uint16_t st
-                = p.bin_i64(MachOp::AndI64, p.ld_i64(out_ptr_vreg, 0), p.imm_i64(0xFFFFFFFFLL));
-            p.emit({.op = MachOp::RetI64, .lhs = st});
+    void emit_deopt_tail(uint16_t cp_id, uint16_t fk) noexcept {
+        if (cfg.abi == entry_abi::prim_status_out && env.on_deopt_spill_frame && cp_id != 0xFFFFu) {
+            p.emit_ret(
+                MachOp::RetI64,
+                p.bin_i64(MachOp::AndI64, p.ld_i64(out_ptr_vreg, 0), p.imm_i64(0xFFFFFFFFLL))
+            );
         } else if (cfg.abi == entry_abi::prim_status_out) {
-            const uint64_t packed = uint64_t{V16_STATUS_EXC} |
-                (uint64_t{cp_id} << 32u) | (uint64_t{fault_kind} << 48u);
-            p.st_i64(out_ptr_vreg, 0, p.imm_i64(static_cast<int64_t>(packed)));
-            p.emit({.op = MachOp::RetI64, .lhs = p.imm_i64(V16_STATUS_EXC)});
-        } else if (const uint16_t sv = p.imm_i64(env.deopt_sentinel_i64);
-                   p.ret_kind == RetKind::F64) {
-            p.emit({.op = MachOp::RetF64, .lhs = emit_un(MachOp::CvtI64ToF64, true, sv, 0, 0)});
+            const uint64_t pk
+                = uint64_t{V16_STATUS_EXC} | (uint64_t{cp_id} << 32u) | (uint64_t{fk} << 48u);
+            p.st_i64(out_ptr_vreg, 0, p.imm_i64(int64_t(pk)));
+            p.emit_ret(MachOp::RetI64, p.imm_i64(V16_STATUS_EXC));
         } else {
-            p.emit({.op = MachOp::RetI64, .lhs = sv});
+            const uint16_t sv  = p.imm_i64(env.deopt_sentinel_i64);
+            const bool     f64 = p.ret_kind == RetKind::F64;
+            p.emit_ret(
+                f64 ? MachOp::RetF64 : MachOp::RetI64,
+                f64 ? p.def_mi(MachOp::CvtI64ToF64, true, sv) : sv
+            );
         }
     }
 
-    [[nodiscard]] uint16_t vreg_dominates_site(const deopt_site& site,
-                                               uint32_t ssa_id) const noexcept {
-        if (ssa_id >= vregs.size() || vregs[ssa_id] == kInvalidVReg) return kInvalidVReg;
-        const uint32_t dbb = def_bb[ssa_id];
-        if ((dbb == site.bb_id && def_step[ssa_id] <= site.step) ||
-            (dbb != site.bb_id && dbb != UINT32_MAX && dominates(dbb, site.bb_id)))
-            return vregs[ssa_id];
-        return kInvalidVReg;
+    [[nodiscard]] uint16_t vreg_dom_site(const deopt_site& s, uint32_t id) const noexcept {
+        if (id >= vregs.size() || vregs[id] == kInvalidVReg) return kInvalidVReg;
+        const uint32_t dbb = def_bb[id];
+        const bool     ok = (dbb == s.bb_id && def_step[id] <= s.step)
+                            || (dbb != s.bb_id && dbb != UINT32_MAX && dom.dominates(dbb, s.bb_id));
+        return ok ? vregs[id] : kInvalidVReg;
     }
 
-    [[nodiscard]] uint16_t resolve_live_deopt_vreg(const deopt_site& site,
-                                                   uint32_t ssa_id) const noexcept {
-        if (ssa_id >= vregs.size()) return kInvalidVReg;
-        if (const uint16_t vr = vreg_dominates_site(site, ssa_id); vr != kInvalidVReg) return vr;
-        const prim_node& sn = g.nodes[ssa_id];
-        if (static_cast<prim_op>(sn.op) != prim_op::constant ||
-            static_cast<const_kind>(sn.subop) != const_kind::block_param)
+    [[nodiscard]] uint16_t resolve_deopt_vreg(const deopt_site& s, uint32_t id) const noexcept {
+        if (id >= vregs.size()) return kInvalidVReg;
+        if (const uint16_t vr = vreg_dom_site(s, id); vr != kInvalidVReg) return vr;
+        const prim_node& sn = g.nodes[id];
+        if (prim_op(sn.op) != prim_op::constant || const_kind(sn.subop) != const_kind::block_param)
             return kInvalidVReg;
-        const auto& cur_blk = g.blocks[site.bb_id];
-        if (cur_blk.insts.empty()) return kInvalidVReg;
-        const auto& term = g.nodes[cur_blk.insts.data[cur_blk.insts.size - 1u]];
-        const auto top = static_cast<prim_op>(term.op);
-        if (top == prim_op::region_jump &&
-            term.aux_id == sn.aux_id && sn.extra_u16 < cur_blk.edge_args[0].size)
-            return vreg_dominates_site(site, cur_blk.edge_args[0].data[sn.extra_u16]);
+        const auto& cb = g.blocks[s.bb_id];
+        if (cb.insts.empty()) return kInvalidVReg;
+        const auto& t   = g.nodes[cb.insts.data[cb.insts.size - 1u]];
+        const auto  top = prim_op(t.op);
+        if (top == prim_op::region_jump && t.aux_id == sn.aux_id
+            && sn.extra_u16 < cb.edge_args[0].size)
+            return vreg_dom_site(s, cb.edge_args[0].data[sn.extra_u16]);
         if (top == prim_op::region_branch) {
-            const bool m0 = (term.aux_id == sn.aux_id && sn.extra_u16 < cur_blk.edge_args[0].size);
-            const bool m1 =
-                (term.extra_u16 == sn.aux_id && sn.extra_u16 < cur_blk.edge_args[1].size);
-            if (m0 && !m1) {
-                return vreg_dominates_site(site, cur_blk.edge_args[0].data[sn.extra_u16]);
-            }
-            if (m1 && !m0) {
-                return vreg_dominates_site(site, cur_blk.edge_args[1].data[sn.extra_u16]);
-            }
-            if (m0 && m1 &&
-                cur_blk.edge_args[0].data[sn.extra_u16] ==
-                    cur_blk.edge_args[1].data[sn.extra_u16]) {
-                return vreg_dominates_site(site, cur_blk.edge_args[0].data[sn.extra_u16]);
-            }
+            const bool m0 = t.aux_id == sn.aux_id && sn.extra_u16 < cb.edge_args[0].size;
+            const bool m1 = t.extra_u16 == sn.aux_id && sn.extra_u16 < cb.edge_args[1].size;
+            if (m0
+                && (!m1
+                    || cb.edge_args[0].data[sn.extra_u16] == cb.edge_args[1].data[sn.extra_u16]))
+                return vreg_dom_site(s, cb.edge_args[0].data[sn.extra_u16]);
+            if (m1 && !m0) return vreg_dom_site(s, cb.edge_args[1].data[sn.extra_u16]);
         }
         return kInvalidVReg;
     }
 
-    [[nodiscard]] bool emit_cold_sections() noexcept {
+    bool emit_cold_sections() noexcept {
+        p.set_loc(0, 0);
         if (detached_lbl != 0xFFFFu) {
             p.mark_cold(detached_lbl);
             if (cfg.abi == entry_abi::prim_status_out) {
                 const uint16_t st = p.imm_i64(V16_STATUS_DETACHED);
-                p.st_i64(out_ptr_vreg, 0, st);
-                p.emit({.op = MachOp::RetI64, .lhs = st});
-            } else emit_deopt_return_tail(0xFFFFu, V16_FAULT_NONE);
+                p.st_i64(out_ptr_vreg, 0, st), p.emit_ret(MachOp::RetI64, st);
+            } else
+                emit_deopt_tail(0xFFFFu, V16_FAULT_NONE);
         }
         if (oom_abort_lbl != 0xFFFFu) {
-            p.mark_cold(oom_abort_lbl);
-            emit_deopt_return_tail(0xFFFFu, V16_FAULT_CALLEE_EXC);
+            p.mark_cold(oom_abort_lbl), emit_deopt_tail(0xFFFFu, V16_FAULT_CALLEE_EXC);
         }
         for (const auto& ds : decref_sites) {
             p.mark_cold(ds.cold_lbl);
-            emit_c_call_i64(reinterpret_cast<uint64_t>(env.rc.decref_cabi),
-                            {ds.obj_vreg}, false, true, false);
+            call_v(env.rc.decref_cabi, {ds.obj_vreg}, false, true);
             p.jmp(ds.done_lbl);
         }
         for (const auto& cs : call_sites) {
             p.mark_cold(cs.cold_lbl);
-            uint16_t st_check = cs.st_vreg;
-            if (cs.relay_fn && env.direct_call_fn != nullptr) {
+            uint16_t st = cs.st_vreg;
+            if (cs.relay_fn && env.direct_call_fn) {
                 p.st_i64(cs.out_ptr, 0, cs.st_vreg);
-                const auto cargs = g.node_args(cs.arg_off, cs.arg_cnt);
-                const uint16_t args_ptr = spill_arg_ids(cargs, 0u, 0u);
-                const uint16_t ctx_v = p.imm_i64(
-                    static_cast<int64_t>(reinterpret_cast<uintptr_t>(env.deopt_ctx)));
-                st_check = emit_c_call_i64(
-                    reinterpret_cast<uint64_t>(env.direct_call_fn),
-                    {p.imm_i64(static_cast<int64_t>(0x80000000ULL | cs.call_id)),
-                     args_ptr, p.imm_i64(static_cast<int64_t>(cargs.size())),
-                     cs.out_ptr, ctx_v},
-                    false, true, true);
-                br_z(st_check, cs.ok_lbl);
+                const auto     ca  = g.node_args(cs.arg_off, cs.arg_cnt);
+                const uint16_t ap  = spill_args(ca),
+                               cid = p.imm_i64(int64_t(0x80000000ULL | cs.call_id));
+                const uint16_t ac = p.imm_i64(int64_t(ca.size())), cv = p.imm_i64(ctx_i64());
+                st = call_i(env.direct_call_fn, {cid, ap, ac, cs.out_ptr, cv}, false, true);
+                p.br_z(st, cs.ok_lbl);
             }
-            p.br_cmp_imm(CondCode::Eq, st_check, V16_STATUS_EXC, cs.exc_lbl);
+            p.br_cmp_imm(CondCode::Eq, st, V16_STATUS_EXC, cs.exc_lbl);
             p.jmp(cs.boxed_lbl);
         }
-        if ((env.on_deopt_spill_frame != nullptr || env.on_deopt_spill != nullptr)
-            && !deopt_sites.empty()) {
-            p.deopt_spill_fn_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
-                env.on_deopt_spill_frame != nullptr ?
-                    reinterpret_cast<void*>(env.on_deopt_spill_frame) :
-                    reinterpret_cast<void*>(env.on_deopt_spill)
-            ));
-            p.deopt_spill_ctx_addr =
-                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(env.deopt_ctx));
-        }
+        arena_vec<slot_binding> binds(arena);
         for (const auto& site : deopt_sites) {
             uint32_t spill_len = 0u;
-            std::span<slot_binding> bindings{};
-            if (!decode_cp_bindings(site.cp_id, spill_len, bindings)) return false;
-            substrate::arena_vec<deopt_slot_spec> specs(arena);
-            if (!bindings.empty() && !specs.reserve(bindings.size())) {
-                return fail("COMPILE_ARENA_OOM");
+            binds.clear();
+            if (site.cp_id < g.cutpoints.size() && g.cutpoints[site.cp_id].slot_count > 0u) {
+                if (!decode_cp_slots(g, g.cutpoints[site.cp_id], binds))
+                    return fail("INVALID_CUTPOINT_SLOT_MAP");
+                for (const auto& it : binds)
+                    spill_len = std::max<uint32_t>(spill_len, uint32_t(it.slot_idx) + 1u);
             }
-            for (const auto& b : bindings) {
-                const uint16_t vr = resolve_live_deopt_vreg(site, b.ssa_val_id);
+            arena_vec<deopt_slot_spec> specs(arena);
+            if (!binds.empty() && !specs.reserve(binds.size())) return fail("COMPILE_ARENA_OOM");
+            for (const auto& b : binds) {
+                const uint16_t vr = resolve_deopt_vreg(site, b.ssa_val_id);
                 if (vr == kInvalidVReg) return fail("UNRESOLVED_DEOPT_LIVE_VALUE");
-                if (!specs.push_back(deopt_slot_spec{
-                        .vreg = vr,
-                        .slot_idx = b.slot_idx,
-                        .rep_tag = static_cast<uint8_t>(b.rep),
-                    })) {
+                if (!specs.push_back({vr, b.slot_idx, uint8_t(b.rep), {}}))
                     return fail("COMPILE_ARENA_OOM");
-                }
             }
             p.mark_cold(site.lbl);
-            if (env.on_deopt_spill_frame != nullptr || env.on_deopt_spill != nullptr) {
-                const uint32_t pidx =
-                    p.add_deopt_plan(site.cp_id, site.fault_kind, spill_len, specs.span());
+            if (env.on_deopt_spill_frame) {
+                const uint32_t pidx
+                    = p.add_deopt_plan(site.cp_id, site.fault_kind, spill_len, specs.span());
                 if (pidx == UINT32_MAX) return fail("COMPILE_ARENA_OOM");
                 p.emit_deopt_spill(pidx);
             }
-            emit_deopt_return_tail(site.cp_id, site.fault_kind);
+            emit_deopt_tail(site.cp_id, site.fault_kind);
         }
-        if (!p.finalize_deopt_meta()) return fail("COMPILE_ARENA_OOM");
-        return true;
+        return p.finalize_deopt_meta() || fail("COMPILE_ARENA_OOM");
     }
 };
 
-} // namespace
+}   // namespace
 
-lower_result lower_prim_to_mach(const prim_graph& opt_g, const lower_env& env,
-                                const lower_config& cfg, MachProgram& out_prog) noexcept {
+lower_result lower_prim_to_mach(
+    const prim_graph& opt_g, const lower_env& env, const lower_config& cfg, MachProgram& out_prog
+) noexcept {
     lower_result res{};
-    auto fail_res = [&](const char* msg) noexcept { res.error = msg; return res; };
-    if (opt_g.oom() || opt_g.blocks.empty() || opt_g.arena == nullptr || out_prog.oom()) {
+    auto         fail_res = [&](const char* msg) noexcept { return res.error = msg, res; };
+    if (opt_g.oom() || opt_g.blocks.empty() || !opt_g.arena || out_prog.oom()) {
         res.verify.err = verify_err::oom_or_corrupt_id;
         return fail_res("INVALID_PRIM_GRAPH");
     }
@@ -1485,28 +1054,23 @@ lower_result lower_prim_to_mach(const prim_graph& opt_g, const lower_env& env,
         if (!res.verify.ok()) return fail_res("PRIM_VERIFY_FAILED");
     }
 
-    lower_ctx ctx(opt_g, env, cfg, out_prog);
-    const bool use_cs_slots   = (env.cs_slot_bytes > 0u && env.cs_enter_slot_fn != nullptr);
-    const bool use_span_slots = (env.span_slot_bytes > 0u && env.span_acquire_slot_fn != nullptr);
-    if ((use_cs_slots && (env.cs_slot_bytes & 7u) != 0u)
-        || (use_span_slots && (env.span_slot_bytes & 7u) != 0u)) {
+    lower_ctx  ctx(opt_g, env, cfg, out_prog);
+    const bool use_cs   = env.cs_slot_bytes > 0u && env.cs_enter_slot_fn != nullptr;
+    const bool use_span = env.span_slot_bytes > 0u && env.span_acquire_slot_fn != nullptr;
+    if ((use_cs && (env.cs_slot_bytes & 7u)) || (use_span && (env.span_slot_bytes & 7u)))
         return fail_res("UNALIGNED_HOST_RES_SLOT");
-    }
-    if (use_cs_slots || use_span_slots) {
-        ctx.res_layout.cs_slot_bytes   = use_cs_slots ? env.cs_slot_bytes : 0u;
-        ctx.res_layout.span_slot_bytes = use_span_slots ? env.span_slot_bytes : 0u;
+    if (use_cs || use_span) {
+        ctx.res_layout.cs_slot_bytes   = use_cs ? env.cs_slot_bytes : 0u;
+        ctx.res_layout.span_slot_bytes = use_span ? env.span_slot_bytes : 0u;
         for (const auto& n : opt_g.nodes) {
-            const auto op = static_cast<prim_op>(n.op);
-            if (op == prim_op::critical_enter && use_cs_slots) {
+            if (prim_op(n.op) == prim_op::critical_enter && use_cs) {
                 if (n.aux_id >= 255u) return fail_res("HOST_RES_SLOT_OVERFLOW");
-                ctx.res_layout.cs_slot_count = std::max<uint8_t>(
-                    ctx.res_layout.cs_slot_count, static_cast<uint8_t>(n.aux_id + 1u)
-                );
-            } else if (op == prim_op::span_acquire && use_span_slots) {
+                ctx.res_layout.cs_slot_count
+                    = std::max<uint8_t>(ctx.res_layout.cs_slot_count, uint8_t(n.aux_id + 1u));
+            } else if (prim_op(n.op) == prim_op::span_acquire && use_span) {
                 if (n.subop >= 255u) return fail_res("HOST_RES_SLOT_OVERFLOW");
-                ctx.res_layout.span_slot_count = std::max<uint8_t>(
-                    ctx.res_layout.span_slot_count, static_cast<uint8_t>(n.subop + 1u)
-                );
+                ctx.res_layout.span_slot_count
+                    = std::max<uint8_t>(ctx.res_layout.span_slot_count, uint8_t(n.subop + 1u));
             }
         }
         res.res_layout = ctx.res_layout;
@@ -1514,34 +1078,33 @@ lower_result lower_prim_to_mach(const prim_graph& opt_g, const lower_env& env,
             ctx.host_res_slot
                 = out_prog.alloc_slot((ctx.res_layout.total_bytes() + 15u) & ~15u, 16u);
             out_prog.deopt_host_res_slot_off = ctx.host_res_slot.offset;
-            out_prog.deopt_frame_flags |= substrate::DEOPT_FRAME_HAS_HOST_RES;
+            out_prog.deopt_frame_flags |= DEOPT_FRAME_HAS_HOST_RES;
         }
     }
-    if (!ctx.compute_cfg_dominators())
-        return fail_res(ctx.err ? ctx.err : "CFG_DOM_FAILED");
+    if (!ctx.dom.build(opt_g, &ctx.err)) return fail_res(ctx.err ? ctx.err : "CFG_DOM_FAILED");
 
-    const size_t ncount = opt_g.nodes.size(), bcount = opt_g.blocks.size();
-    if (!ctx.vregs.resize(ncount, kInvalidVReg) || !ctx.bb_lbls.resize(bcount, 0xFFFFu) ||
-        !ctx.def_bb.resize(ncount, UINT32_MAX) || !ctx.def_step.resize(ncount, 0u))
+    const size_t ncnt = opt_g.nodes.size(), bcnt = opt_g.blocks.size();
+    if (!ctx.vregs.resize(ncnt, kInvalidVReg) || !ctx.bb_lbls.resize(bcnt, 0xFFFFu)
+        || !ctx.def_bb.resize(ncnt, UINT32_MAX) || !ctx.def_step.resize(ncnt, 0u))
         return fail_res("COMPILE_ARENA_OOM");
 
-    const auto entry_params = opt_g.blocks[0].params.span();
-    const size_t total_abi_params = entry_params.size() +
-        (cfg.abi == entry_abi::prim_status_out ? 1u : 0u);
-    if (total_abi_params > kMaxCallArgs) return fail_res("ENTRY_PARAM_ARITY_EXCEEDED");
-    out_prog.num_params = static_cast<uint8_t>(total_abi_params);
-    for (uint32_t pid : entry_params) {
-        if (pid >= ncount || opt_g.nodes[pid].rep == val_rep::exact_acc)
+    const auto   eparams = opt_g.blocks[0].params.span();
+    const size_t nabi    = eparams.size() + (cfg.abi == entry_abi::prim_status_out ? 1u : 0u);
+    if (nabi > kMaxCallArgs) return fail_res("ENTRY_PARAM_ARITY_EXCEEDED");
+    out_prog.num_params = uint8_t(nabi);
+    for (uint32_t pid : eparams) {
+        if (pid >= ncnt || opt_g.nodes[pid].rep == val_rep::exact_acc)
             return fail_res("INVALID_ENTRY_PARAM");
-        ctx.record_def(pid, 0u, out_prog.new_vreg(is_fp_rep(opt_g.nodes[pid].rep)));
+        ctx.record_def(pid, out_prog.new_vreg(is_fp_rep(opt_g.nodes[pid].rep)));
     }
     if (cfg.abi == entry_abi::prim_status_out) ctx.out_ptr_vreg = out_prog.new_vreg(false);
-    if (env.on_deopt_spill_frame != nullptr) {
-        out_prog.deopt_frame_flags |= substrate::DEOPT_FRAME_SPILL_V2;
+    if (env.on_deopt_spill_frame) {
+        out_prog.deopt_spill_fn_addr  = fn_u64(env.on_deopt_spill_frame);
+        out_prog.deopt_spill_ctx_addr = reinterpret_cast<uint64_t>(env.deopt_ctx);
         if (cfg.abi == entry_abi::prim_status_out) {
             ctx.out_ptr_home_slot           = out_prog.alloc_slot(8u, 8u);
             out_prog.deopt_out_ptr_slot_off = ctx.out_ptr_home_slot.offset;
-            out_prog.deopt_frame_flags |= substrate::DEOPT_FRAME_HAS_OUT_PTR;
+            out_prog.deopt_frame_flags |= DEOPT_FRAME_HAS_OUT_PTR;
         }
     }
 
@@ -1556,157 +1119,146 @@ lower_result lower_prim_to_mach(const prim_graph& opt_g, const lower_env& env,
             }
         }
         for (uint32_t id : opt_g.blocks[b].insts.span()) {
-            const prim_node& n = opt_g.nodes[id];
-            const auto op = static_cast<prim_op>(n.op);
-            if ((op == prim_op::call_direct || op == prim_op::commit_virt ||
-                 op == prim_op::stream_kernel) && n.extra_u16 > ctx.max_helper_args)
-                ctx.max_helper_args = n.extra_u16;
-            if (op == prim_op::region_jump && n.aux_id == PRIM_RETURN_BB &&
-                cfg.abi == entry_abi::c_scalar) {
+            const prim_node& n         = opt_g.nodes[id];
+            const auto       op        = prim_op(n.op);
+            const bool       has_extra = op == prim_op::call_direct || op == prim_op::commit_virt
+                                         || op == prim_op::stream_kernel;
+            if (has_extra && n.extra_u16 > ctx.max_args) ctx.max_args = n.extra_u16;
+            if (op == prim_op::region_jump && n.aux_id == PRIM_RETURN_BB
+                && cfg.abi == entry_abi::c_scalar) {
                 const auto rets = opt_g.edge_args(b, 0u);
                 if (rets.size() == 1u && is_fp_rep(opt_g.nodes[rets[0]].rep))
                     out_prog.ret_kind = RetKind::F64;
             }
         }
     }
-    if (ctx.max_helper_args > 0u)
-        ctx.helper_args_slot = out_prog.alloc_slot(ctx.max_helper_args * 8u, 8u);
+    if (ctx.max_args > 0u) ctx.helper_args_slot = out_prog.alloc_slot(ctx.max_args * 8u, 8u);
 
     for (uint32_t b : ctx.dom.rpo) {
-        out_prog.mark(ctx.bb_lbls[b]);
-        if (b == 0u && cfg.abi == entry_abi::prim_status_out
-            && env.on_deopt_spill_frame != nullptr) {
-            const uint16_t home_addr = out_prog.slot_addr(ctx.out_ptr_home_slot, 0u);
-            out_prog.st_i64(home_addr, 0, ctx.out_ptr_vreg);
-        }
-        if (b == 0u && env.detached_flag_addr != nullptr) {
+        out_prog.set_loc(0, 0), out_prog.mark(ctx.bb_lbls[b], 0);
+        if (b == 0u && cfg.abi == entry_abi::prim_status_out && env.on_deopt_spill_frame)
+            out_prog.st_i64(out_prog.slot_addr(ctx.out_ptr_home_slot, 0u), 0, ctx.out_ptr_vreg);
+        if (b == 0u && env.detached_flag_addr) {
             ctx.detached_lbl = out_prog.new_label();
-            const uint16_t ci = out_prog.add_const_u64(
-                reinterpret_cast<uint64_t>(env.detached_flag_addr), "detached_flag");
-            ctx.br_nz(ctx.emit_typed_load(out_prog.ld_cp(ci), 0, val_rep::u8, 1u, 0u, 0u),
-                      ctx.detached_lbl);
+            const uint16_t ci
+                = out_prog.add_const_u64(fn_u64(env.detached_flag_addr), "detached_flag");
+            out_prog.br_nz(
+                ctx.typed_load(out_prog.ld_cp(ci), 0, val_rep::u8, 1u), ctx.detached_lbl
+            );
         }
-        if (b != 0u) {
-            for (uint32_t pid : opt_g.blocks[b].params.span()) {
-                ctx.def_bb[pid]   = b;
-                ctx.def_step[pid] = ++ctx.cur_step;
-            }
-        }
+        if (b != 0u)
+            for (uint32_t pid : opt_g.blocks[b].params.span())
+                ctx.def_bb[pid] = b, ctx.def_step[pid] = ++ctx.cur_step;
         for (uint32_t id : opt_g.blocks[b].insts.span())
             if (!ctx.lower_node(b, id))
                 return fail_res(ctx.err ? ctx.err : "PRIM_LOWER_NODE_FAILED");
     }
 
     for (const auto& em : ctx.edge_moves) {
-        out_prog.mark(em.edge_lbl, em.line);
-        ctx.emit_parallel_edge_copies(em.pred_bb, em.target_bb, em.arm, em.line, em.sid);
-        out_prog.jmp(em.dst_lbl, em.line, em.sid);
+        out_prog.set_loc(em.line, em.sid), out_prog.mark(em.edge_lbl, em.line);
+        ctx.emit_edge_copies(em.pred_bb, em.target_bb, em.arm);
+        out_prog.jmp(em.dst_lbl);
     }
-    if (!ctx.emit_cold_sections()) {
-        return fail_res(ctx.err ? ctx.err : "PRIM_LOWER_COLD_FAILED");
-    }
+    if (!ctx.emit_cold_sections()) return fail_res(ctx.err ? ctx.err : "PRIM_LOWER_COLD_FAILED");
     if (out_prog.oom()) res.error = "COMPILE_ARENA_OOM";
     return res;
 }
 
-substrate::compiled_unit* compile_prim_unit(const prim_graph& opt_g, const lower_env& env,
-                                            const lower_config& cfg, TargetArch arch,
-                                            lower_result* out_res, compile_metrics* out_metrics,
-                                            InspectArtifact* out_inspect) noexcept {
-    const uint64_t t0 = substrate::clock_monotonic_ns();
-    lower_result local_res{};
-    auto flush_err = [&]() noexcept -> substrate::compiled_unit* {
-        if (out_res != nullptr) *out_res = local_res;
-        return nullptr;
+compiled_unit* compile_prim_unit(
+    const prim_graph&   opt_g,
+    const lower_env&    env,
+    const lower_config& cfg,
+    TargetArch          arch,
+    lower_result*       out_res,
+    compile_metrics*    out_metrics,
+    InspectArtifact*    out_inspect
+) noexcept {
+    const uint64_t t0 = clock_monotonic_ns();
+    lower_result   lres{};
+    auto           flush = [&]() noexcept -> compiled_unit* {
+        return out_res ? (*out_res = lres, nullptr) : nullptr;
     };
-    if (opt_g.arena == nullptr || opt_g.oom()) {
-        local_res.verify.err = verify_err::oom_or_corrupt_id;
-        local_res.error = "INVALID_PRIM_GRAPH";
-        return flush_err();
+    if (!opt_g.arena || opt_g.oom()) {
+        lres.verify.err   = verify_err::oom_or_corrupt_id;
+        return lres.error = "INVALID_PRIM_GRAPH", flush();
     }
 
     MachProgram prog(*opt_g.arena);
-    local_res = lower_prim_to_mach(opt_g, env, cfg, prog);
-    if (!local_res.ok()) return flush_err();
+    lres = lower_prim_to_mach(opt_g, env, cfg, prog);
+    if (!lres.ok()) return flush();
 
     CompileOptions copts{
-        .simd_mode = substrate::default_simd_mode(arch),
-        .allow_pmost_abi = cfg.allow_pmost_abi && substrate::host_supports_pmost(),
+        default_simd_mode(arch), false, false, cfg.allow_pmost_abi && host_supports_pmost()
     };
-    if (out_inspect != nullptr) [[unlikely]] {
-        out_inspect->reg_alloc.clear();
-        out_inspect->disasm.clear();
-    }
+    if (out_inspect) out_inspect->reg_alloc.clear(), out_inspect->disasm.clear();
 
-    const CompiledArtifact art = substrate::compile_mach_program(prog, arch, copts, out_inspect);
-    if (!art.ok()) {
-        local_res.error = art.error ? art.error : "MACH_COMPILE_FAILED";
-        return flush_err();
-    }
-    if (out_res != nullptr) *out_res = local_res;
+    const CompiledArtifact art = compile_mach_program(prog, arch, copts, out_inspect);
+    if (!art.ok()) return lres.error = art.error ? art.error : "MACH_COMPILE_FAILED", flush();
+    if (out_res) *out_res = lres;
 
-    const auto csz = static_cast<uint32_t>(art.code_size());
-    substrate::arena_vec<pc_loc> pc_locs(*opt_g.arena);
-    uint32_t first_body_off = csz, prev_off = UINT32_MAX, prev_prim = UINT32_MAX;
-    size_t last_body_idx = SIZE_MAX;
+    const auto        csz = uint32_t(art.code_size());
+    arena_vec<pc_loc> pc_locs(*opt_g.arena);
+    uint32_t          first_off = csz, prev_off = UINT32_MAX, prev_prim = UINT32_MAX;
+    size_t            last_idx = SIZE_MAX;
 
     for (size_t i = 0; i < art.pc_marks.size(); ++i) {
         const auto& rec = art.pc_marks[i];
         if (rec.ssa_id == 0u || rec.code_offset >= csz) continue;
-        const uint32_t prim_idx = rec.ssa_id - 1u;
-        if (prim_idx >= opt_g.locs.size()) continue;
-        if (first_body_off == csz) first_body_off = rec.code_offset;
-        last_body_idx = i;
-        if ((prev_off == UINT32_MAX || rec.code_offset > prev_off) && prim_idx != prev_prim) {
-            (void)pc_locs.push_back(pc_loc{rec.code_offset, prim_idx});
-            prev_off = rec.code_offset;
-            prev_prim = prim_idx;
+        const uint32_t pidx = rec.ssa_id - 1u;
+        if (pidx >= opt_g.locs.size()) continue;
+        if (first_off == csz) first_off = rec.code_offset;
+        last_idx = i;
+        if ((prev_off == UINT32_MAX || rec.code_offset > prev_off) && pidx != prev_prim) {
+            (void)pc_locs.push_back({rec.code_offset, pidx});
+            prev_off = rec.code_offset, prev_prim = pidx;
         }
     }
 
-    uint16_t prologue_bytes = 0u, epilogue_bytes = 0u;
-    uint32_t epilogue_offset = csz;
-    if (last_body_idx != SIZE_MAX) {
-        prologue_bytes = static_cast<uint16_t>(std::min<uint32_t>(first_body_off, UINT16_MAX));
-        if (last_body_idx + 1u < art.pc_marks.size()) {
-            const uint32_t next_off = art.pc_marks[last_body_idx + 1u].code_offset;
-            if (next_off >= prologue_bytes && next_off <= csz) epilogue_offset = next_off;
+    uint16_t prol_b = 0u, epil_b = 0u;
+    uint32_t epil_off = csz;
+    if (last_idx != SIZE_MAX) {
+        prol_b = uint16_t(std::min<uint32_t>(first_off, UINT16_MAX));
+        if (last_idx + 1u < art.pc_marks.size()) {
+            const uint32_t noff = art.pc_marks[last_idx + 1u].code_offset;
+            if (noff >= prol_b && noff <= csz) epil_off = noff;
         }
-        if (art.hot_code_bytes > epilogue_offset && epilogue_offset <= csz) {
-            const uint32_t hot_tail = std::min<uint32_t>(art.hot_code_bytes, csz) - epilogue_offset;
-            epilogue_bytes = static_cast<uint16_t>(std::min<uint32_t>(hot_tail, UINT16_MAX));
+        if (art.hot_code_bytes > epil_off && epil_off <= csz) {
+            const uint32_t tail = std::min<uint32_t>(art.hot_code_bytes, csz) - epil_off;
+            epil_b              = uint16_t(std::min<uint32_t>(tail, UINT16_MAX));
         }
     }
 
-    compile_metrics m{};
-    if (out_metrics != nullptr) m = *out_metrics;
-    const uint64_t dt = substrate::clock_monotonic_ns() - t0;
-    m.compile_ns = static_cast<uint32_t>(std::min<uint64_t>(dt, UINT32_MAX));
+    compile_metrics m = out_metrics ? *out_metrics : compile_metrics{};
+    m.compile_ns      = uint32_t(std::min<uint64_t>(clock_monotonic_ns() - t0, UINT32_MAX));
     if (m.prim_nodes_final == 0u) {
-        size_t inst_sum = 0u;
-        for (const auto& blk : opt_g.blocks) inst_sum += blk.insts.size;
-        m.prim_nodes_final = static_cast<uint16_t>(std::min<size_t>(inst_sum, UINT16_MAX));
+        size_t sum = 0u;
+        for (const auto& blk : opt_g.blocks) sum += blk.insts.size;
+        m.prim_nodes_final = uint16_t(std::min<size_t>(sum, UINT16_MAX));
     }
     const uint32_t hot_b = std::min<uint32_t>(art.hot_code_bytes, csz);
-    m.hot_code_bytes = static_cast<uint16_t>(std::min<uint32_t>(hot_b, UINT16_MAX));
-    m.cold_code_bytes = static_cast<uint16_t>(std::min<uint32_t>(csz - hot_b, UINT16_MAX));
-    m.frame_bytes = prog.scratch_bytes() + art.spill_bytes;
-    m.pc_loc_count = static_cast<uint16_t>(std::min<size_t>(pc_locs.size(), UINT16_MAX));
-    m.spilled_vregs = art.spilled_vregs;
-    m.cutpoint_count = static_cast<uint16_t>(std::min<size_t>(opt_g.cutpoints.size(), UINT16_MAX));
-    if (out_metrics != nullptr) *out_metrics = m;
-    if (arch != substrate::host_arch()) return nullptr;
+    m.hot_code_bytes     = uint16_t(std::min<uint32_t>(hot_b, UINT16_MAX));
+    m.cold_code_bytes    = uint16_t(std::min<uint32_t>(csz - hot_b, UINT16_MAX));
+    m.frame_bytes        = prog.scratch_bytes() + art.spill_bytes;
+    m.pc_loc_count       = uint16_t(std::min<size_t>(pc_locs.size(), UINT16_MAX));
+    m.spilled_vregs      = art.spilled_vregs;
+    m.cutpoint_count     = uint16_t(std::min<size_t>(opt_g.cutpoints.size(), UINT16_MAX));
+    if (out_metrics) *out_metrics = m;
+    if (arch != host_arch()) return nullptr;
 
-    substrate::code_entry_spec spec{
-        .artifact = &art, .symbol_name = cfg.qualname, .inspect = out_inspect,
-        .filename = cfg.filename, .pc_locs = pc_locs.span(), .prim_locs = opt_g.locs.span(),
-        .epilogue_offset = epilogue_offset,
-        .prologue_bytes = prologue_bytes, .epilogue_bytes = epilogue_bytes,
+    const code_entry_spec spec{
+        &art,
+        cfg.qualname,
+        out_inspect,
+        cfg.filename,
+        pc_locs.span(),
+        opt_g.locs.span(),
+        epil_off,
+        prol_b,
+        epil_b
     };
-    substrate::compiled_unit* unit = substrate::acquire_compiled_unit(
-        std::span<const substrate::code_entry_spec>(&spec, 1u));
-    if (unit != nullptr) unit->metrics = m;
+    compiled_unit* unit = acquire_compiled_unit(std::span<const code_entry_spec>(&spec, 1u));
+    if (unit) unit->metrics = m;
     return unit;
 }
 
-} // namespace v16::prim
+}   // namespace v16::prim

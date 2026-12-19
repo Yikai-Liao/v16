@@ -14,217 +14,528 @@
 namespace v16::py {
 namespace {
 
-std::atomic<vectorcallfunc> g_stock_fn_vectorcall{nullptr};
+using R = prim::val_rep;
 
-class UnitPin {
-public:
-    explicit UnitPin(substrate::compiled_unit* unit) noexcept : unit_(unit) {}
-    ~UnitPin() {
-        if (unit_) substrate::release_unit_pin(unit_);
-    }
-    UnitPin(const UnitPin&)            = delete;
-    UnitPin& operator=(const UnitPin&) = delete;
+std::atomic<WarmupCompileHook> warmup_compile_hook{nullptr};
 
-private:
-    substrate::compiled_unit* unit_;
-};
-
-/// Compute the packed lookup key for one parameter and return signature.
-uint64_t key_for(std::span<const prim::val_rep> reps, prim::val_rep ret) noexcept {
-    const auto sig    = prim::compute_sig_key(reps, static_cast<uint8_t>(ret) | 0x80u);
-    uint64_t   packed = UINT64_C(1) << 63;
-    packed |= static_cast<uint64_t>(sig.arity);
-    packed |= static_cast<uint64_t>(sig.call_flags) << 8;
-    packed |= static_cast<uint64_t>(sig.first8_reps) << 16;
-    packed |= static_cast<uint64_t>(sig.overflow_hash) << 48;
-    return packed;
-}
-
-
-/// Select one argument from its typed storage without converting integers through floating point.
-template<size_t Mask, size_t I>
-auto pick_arg(const int64_t* ints, const double* fps) noexcept {
-    if constexpr (((Mask >> I) & 1u) != 0u)
-        return fps[I];
-    else
-        return ints[I];
-}
-
-/// Invoke a native primitive entry point with arguments selected by its floating-point mask.
-template<size_t Arity, size_t Mask, size_t... I>
-uint32_t invoke_impl(
-    void*                pc,
-    const int64_t*       ints,
-    const double*        fps,
-    prim::prim_call_out* out,
-    std::index_sequence<I...>
+template<size_t M, size_t... I>
+uint32_t invoke_mask(
+    void* pc, const int64_t* iv, const double* fv, prim::prim_call_out* o, std::index_sequence<I...>
 ) noexcept {
+    auto pick = [&]<size_t K>() noexcept {
+        if constexpr (((M >> K) & 1u) != 0u)
+            return fv[K];
+        else
+            return uint64_t(iv[K]);
+    };
     using Fn = uint32_t (*)(
-        std::conditional_t<((Mask >> I) & 1u) != 0u, double, int64_t>..., prim::prim_call_out*
+        std::conditional_t<((M >> I) & 1u) != 0u, double, uint64_t>..., prim::prim_call_out*
     );
-    return reinterpret_cast<Fn>(pc)(pick_arg<Mask, I>(ints, fps)..., out);
+    return reinterpret_cast<Fn>(pc)(pick.template operator()<I>()..., o);
 }
 
-/// Invoke one arity/mask specialization using the primitive status-out ABI.
-template<size_t Arity, size_t Mask>
-uint32_t invoke_prim_status_out(
-    void* pc, const int64_t* ints, const double* fps, prim::prim_call_out* out
+template<size_t A>
+uint32_t dispatch_mask(
+    size_t mask, void* pc, const int64_t* iv, const double* fv, prim::prim_call_out* o
 ) noexcept {
-    return invoke_impl<Arity, Mask>(pc, ints, fps, out, std::make_index_sequence<Arity>{});
+    switch (mask) {
+    case 0: return invoke_mask<0>(pc, iv, fv, o, std::make_index_sequence<A>{});
+    case 1:
+        if constexpr (A >= 1) return invoke_mask<1>(pc, iv, fv, o, std::make_index_sequence<A>{});
+        break;
+    case 2:
+        if constexpr (A >= 2) return invoke_mask<2>(pc, iv, fv, o, std::make_index_sequence<A>{});
+        break;
+    case 3:
+        if constexpr (A >= 2) return invoke_mask<3>(pc, iv, fv, o, std::make_index_sequence<A>{});
+        break;
+    case 4:
+        if constexpr (A >= 3) return invoke_mask<4>(pc, iv, fv, o, std::make_index_sequence<A>{});
+        break;
+    case 5:
+        if constexpr (A >= 3) return invoke_mask<5>(pc, iv, fv, o, std::make_index_sequence<A>{});
+        break;
+    case 6:
+        if constexpr (A >= 3) return invoke_mask<6>(pc, iv, fv, o, std::make_index_sequence<A>{});
+        break;
+    case 7:
+        if constexpr (A >= 3) return invoke_mask<7>(pc, iv, fv, o, std::make_index_sequence<A>{});
+        break;
+    case 8:
+        if constexpr (A >= 4) return invoke_mask<8>(pc, iv, fv, o, std::make_index_sequence<A>{});
+        break;
+    case 9:
+        if constexpr (A >= 4) return invoke_mask<9>(pc, iv, fv, o, std::make_index_sequence<A>{});
+        break;
+    case 10:
+        if constexpr (A >= 4) return invoke_mask<10>(pc, iv, fv, o, std::make_index_sequence<A>{});
+        break;
+    case 11:
+        if constexpr (A >= 4) return invoke_mask<11>(pc, iv, fv, o, std::make_index_sequence<A>{});
+        break;
+    case 12:
+        if constexpr (A >= 4) return invoke_mask<12>(pc, iv, fv, o, std::make_index_sequence<A>{});
+        break;
+    case 13:
+        if constexpr (A >= 4) return invoke_mask<13>(pc, iv, fv, o, std::make_index_sequence<A>{});
+        break;
+    case 14:
+        if constexpr (A >= 4) return invoke_mask<14>(pc, iv, fv, o, std::make_index_sequence<A>{});
+        break;
+    case 15:
+        if constexpr (A >= 4) return invoke_mask<15>(pc, iv, fv, o, std::make_index_sequence<A>{});
+        break;
+    }
+    return V16_STATUS_EXC;
 }
 
-/// Dispatch to the compile-time mask specialization matching the runtime mask.
-template<size_t Arity, size_t... Masks>
-uint32_t select_mask(
-    size_t               mask,
-    void*                pc,
-    const int64_t*       ints,
-    const double*        fps,
-    prim::prim_call_out* out,
-    std::index_sequence<Masks...>
-) noexcept {
-    uint32_t   result = V16_STATUS_EXC;
-    const bool found
-        = ((mask == Masks ?
-                (result = invoke_prim_status_out<Arity, Masks>(pc, ints, fps, out), true) :
-                false)
-           || ...);
-    return found ? result : V16_STATUS_EXC;
-}
-
-/// Dispatch a native primitive entry point for supported arities.
 uint32_t dispatch_native(
-    size_t               arity,
-    size_t               mask,
-    void*                pc,
-    const int64_t*       ints,
-    const double*        fps,
-    prim::prim_call_out* out
+    size_t arity, size_t mask, void* pc, const int64_t* iv, const double* fv, prim::prim_call_out* o
 ) noexcept {
     switch (arity) {
-    case 0: return select_mask<0>(mask, pc, ints, fps, out, std::make_index_sequence<1>{});
-    case 1: return select_mask<1>(mask, pc, ints, fps, out, std::make_index_sequence<2>{});
-    case 2: return select_mask<2>(mask, pc, ints, fps, out, std::make_index_sequence<4>{});
-    case 3: return select_mask<3>(mask, pc, ints, fps, out, std::make_index_sequence<8>{});
-    case 4: return select_mask<4>(mask, pc, ints, fps, out, std::make_index_sequence<16>{});
+    case 0: return dispatch_mask<0>(mask, pc, iv, fv, o);
+    case 1: return dispatch_mask<1>(mask, pc, iv, fv, o);
+    case 2: return dispatch_mask<2>(mask, pc, iv, fv, o);
+    case 3: return dispatch_mask<3>(mask, pc, iv, fv, o);
+    case 4: return dispatch_mask<4>(mask, pc, iv, fv, o);
     default: return V16_STATUS_EXC;
     }
 }
+
+PyObject* box_native_ret(R ret, prim::val_slot s) noexcept {
+    if (ret == R::i64) return PyLong_FromLongLong(s.i64);
+    if (ret == R::f64) return PyFloat_FromDouble(s.f64);
+    if (ret == R::bool_) return Py_NewRef(s.u64 ? Py_True : Py_False);
+    if (ret == R::obj_ref) return reinterpret_cast<PyObject*>(uintptr_t(s.obj_ref));
+    PyErr_SetString(PyExc_RuntimeError, "unsupported native return representation");
+    return nullptr;
+}
+
+bool unbox_exact_i64(PyObject* arg, int64_t& value) noexcept {
+    if (!PyLong_CheckExact(arg)) return false;
+    const auto* lo  = reinterpret_cast<const PyLongObject*>(arg);
+    int         ovf = 0;
+    const auto  v   = PyUnstable_Long_IsCompact(lo) ? PyUnstable_Long_CompactValue(lo) :
+                                                      PyLong_AsLongLongAndOverflow(arg, &ovf);
+    if (ovf || PyErr_Occurred()) {
+        PyErr_Clear();
+        return false;
+    }
+    value = static_cast<int64_t>(v);
+    return true;
+}
+
+bool unbox_object_ref(PyObject* arg, int64_t& value) noexcept {
+    const PyTypeObject* type = Py_TYPE(arg);
+    if (type == &PyFloat_Type || type == &PyBool_Type) return false;
+    if (type == &PyLong_Type) {
+        int64_t integer = 0;
+        if (unbox_exact_i64(arg, integer)) return false;
+    }
+    value = reinterpret_cast<int64_t>(arg);
+    return true;
+}
+
+bool unbox_fast_arg(
+    PyObject* arg, uint8_t rep, size_t index, int64_t* ints, double* fps, size_t& fp_mask
+) noexcept {
+    switch (static_cast<R>(rep)) {
+    case R::i64: return unbox_exact_i64(arg, ints[index]);
+    case R::f64:
+        if (!PyFloat_CheckExact(arg)) return false;
+        fps[index] = PyFloat_AS_DOUBLE(arg);
+        fp_mask |= size_t{1} << index;
+        return true;
+    case R::bool_:
+        if (!PyBool_Check(arg)) return false;
+        ints[index] = arg == Py_True ? 1 : 0;
+        return true;
+    case R::obj_ref: return unbox_object_ref(arg, ints[index]);
+    default: return false;
+    }
+}
+
+struct UnboxedCall {
+    size_t                 n   = 0;
+    uint64_t               pfx = 0;
+    std::array<R, 4>       reps{};
+    std::array<int64_t, 4> ints{};
+    std::array<double, 4>  fps{};
+};
+
+template<int Arity = -1, int Mask = -1>
+[[gnu::always_inline]] inline PyObject* run_sig_slot(
+    FnMeta*        meta,
+    SigSlot&       slot,
+    uint64_t       key,
+    size_t         arity,
+    size_t         fp_mask,
+    const int64_t* ints,
+    const double*  fps,
+    bool&          attempted,
+    bool&          detached
+) noexcept {
+    constexpr auto acq = std::memory_order_acquire, rlx = std::memory_order_relaxed;
+    auto*          unit = slot.unit.load(acq);
+    if (!unit) return nullptr;
+
+    ThreadCallSlot* cached = cached_thread_call_slot();
+    ThreadCallSlot& rd     = cached ? *cached : current_thread_call_slot();
+    if (membarrier_fast_path_enabled()) {
+        rd.active_unit.store(unit, rlx);
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+    } else {
+        rd.active_unit.store(unit, std::memory_order_seq_cst);
+    }
+    const auto ep = uint32_t(meta->dep_epoch.load(acq));
+    void*      pc = reinterpret_cast<void*>(uintptr_t(slot.entry_pc.load(acq)));
+    if (!pc) pc = unit->entry_ptrs[0];
+    if (!pc || slot.unit.load(acq) != unit || unit->detached.load(acq) != 0
+        || unit->expected_dep_epoch != ep) {
+        rd.active_unit.store(nullptr, rlx);
+        return nullptr;
+    }
+
+    prim::prim_call_out out{};
+    attempted = true;
+    uint32_t status;
+    if constexpr (Arity >= 0 && Mask >= 0) {
+        status = invoke_mask<size_t(Mask)>(
+            pc, ints, fps, &out, std::make_index_sequence<size_t(Arity)>{}
+        );
+    } else if constexpr (Arity >= 0) {
+        status = dispatch_mask<size_t(Arity)>(fp_mask, pc, ints, fps, &out);
+    } else {
+        status = dispatch_native(arity, fp_mask, pc, ints, fps, &out);
+    }
+    rd.active_unit.store(nullptr, rlx);
+    if (status == V16_STATUS_OK) {
+        auto& cnt = meta->native_stripes[rd.stripe_idx].count;
+        if (rd.exclusive_stripe)
+            cnt.store(cnt.load(rlx) + 1, rlx);
+        else
+            cnt.fetch_add(1, rlx);
+        return box_native_ret(unpack_sig_slot_ret_rep(key), out.rets[0]);
+    }
+    if (status == V16_STATUS_BOXED) {
+        if (meta->deopt_count.fetch_add(1, rlx) + 1 >= 2) invalidate_fn_meta(meta, true);
+        return reinterpret_cast<PyObject*>(uintptr_t(out.rets[0].obj_ref));
+    }
+    if (status == V16_STATUS_DETACHED) {
+        meta->bailout_calls.fetch_add(1, rlx);
+        detached = true;
+        return nullptr;
+    }
+    meta->deopt_count.fetch_add(1, rlx);
+    if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "native dispatch failed");
+    return nullptr;
+}
+
+template<size_t... I>
+bool unbox_all_i64(PyObject* const* args, int64_t* ints, std::index_sequence<I...>) noexcept {
+    return (unbox_exact_i64(args[I], ints[I]) && ...);
+}
+
+template<size_t... I>
+bool unbox_all_f64(PyObject* const* args, double* fps, std::index_sequence<I...>) noexcept {
+    return (
+        (PyFloat_CheckExact(args[I]) ? (fps[I] = PyFloat_AS_DOUBLE(args[I]), true) : false) && ...
+    );
+}
+
+template<size_t A>
+PyObject* run_monomorphic_i64(
+    FnMeta*          meta,
+    SigSlot&         slot,
+    uint64_t         key,
+    PyObject* const* args,
+    bool&            attempted,
+    bool&            detached
+) noexcept {
+    int64_t ints[4];
+    double  fps[4];
+    if (!unbox_all_i64(args, ints, std::make_index_sequence<A>{})) return nullptr;
+    return run_sig_slot<int(A), 0>(meta, slot, key, A, 0, ints, fps, attempted, detached);
+}
+
+template<size_t ObjectIndex, size_t... I>
+bool unbox_object_i64_args(
+    PyObject* const* args, int64_t* ints, std::index_sequence<I...>
+) noexcept {
+    auto unbox = [&]<size_t Index>() noexcept {
+        if constexpr (Index == ObjectIndex)
+            return unbox_object_ref(args[Index], ints[Index]);
+        else
+            return unbox_exact_i64(args[Index], ints[Index]);
+    };
+    return (unbox.template operator()<I>() && ...);
+}
+
+template<size_t A, size_t ObjectIndex>
+constexpr uint64_t object_i64_param_bits() noexcept {
+    uint64_t bits = 0;
+    for (size_t i = 0; i < A; ++i) {
+        const R rep = i == ObjectIndex ? R::obj_ref : R::i64;
+        bits |= uint64_t(rep) << (i * 4u);
+    }
+    return bits;
+}
+
+template<size_t A, size_t ObjectIndex>
+PyObject* run_monomorphic_object_i64(
+    FnMeta*          meta,
+    SigSlot&         slot,
+    uint64_t         key,
+    PyObject* const* args,
+    bool&            attempted,
+    bool&            detached
+) noexcept {
+    int64_t ints[4];
+    double  fps[4];
+    if (!unbox_object_i64_args<ObjectIndex>(args, ints, std::make_index_sequence<A>{}))
+        return nullptr;
+    return run_sig_slot<int(A), 0>(meta, slot, key, A, 0, ints, fps, attempted, detached);
+}
+
+template<size_t A>
+PyObject* run_monomorphic_f64(
+    FnMeta*          meta,
+    SigSlot&         slot,
+    uint64_t         key,
+    PyObject* const* args,
+    bool&            attempted,
+    bool&            detached
+) noexcept {
+    int64_t ints[4];
+    double  fps[4];
+    if (!unbox_all_f64(args, fps, std::make_index_sequence<A>{})) return nullptr;
+    constexpr size_t fp_mask = (size_t{1} << A) - 1u;
+    return run_sig_slot<int(A), int(fp_mask)>(
+        meta, slot, key, A, fp_mask, ints, fps, attempted, detached
+    );
+}
+
+template<size_t A>
+PyObject* run_monomorphic_mixed(
+    FnMeta*          meta,
+    SigSlot&         slot,
+    uint64_t         key,
+    PyObject* const* args,
+    bool&            attempted,
+    bool&            detached
+) noexcept {
+    int64_t ints[4];
+    double  fps[4];
+    size_t  fp_mask = 0;
+    for (size_t i = 0; i < A; ++i) {
+        const auto rep = static_cast<uint8_t>((key >> (16u + i * 4u)) & 0x0fu);
+        if (!unbox_fast_arg(args[i], rep, i, ints, fps, fp_mask)) return nullptr;
+    }
+    if (fp_mask == 0)
+        return run_sig_slot<int(A), 0>(meta, slot, key, A, 0, ints, fps, attempted, detached);
+    return run_sig_slot<int(A)>(meta, slot, key, A, fp_mask, ints, fps, attempted, detached);
+}
+
+PyObject* try_run_monomorphic(
+    FnMeta* meta, PyObject* const* args, size_t nargs, bool& attempted, bool& detached
+) noexcept {
+    if (nargs > 4) return nullptr;
+    SigSlot&       slot = meta->sig_table[0];
+    const uint64_t key  = slot.key_bits.load(std::memory_order_acquire);
+    if ((key & (UINT64_C(1) << 63)) == 0 || (key & UINT64_C(0xff)) != nargs) return nullptr;
+
+    const uint64_t param_bits = (key >> 16) & 0xffffu;
+    const uint64_t param_mask = nargs == 4 ? 0xffffu : (UINT64_C(1) << (nargs * 4u)) - 1u;
+    const uint64_t i64_bits   = (uint64_t(R::i64) * 0x1111u) & param_mask;
+    const uint64_t f64_bits   = (uint64_t(R::f64) * 0x1111u) & param_mask;
+    if (param_bits == i64_bits) {
+        switch (nargs) {
+        case 0: return run_monomorphic_i64<0>(meta, slot, key, args, attempted, detached);
+        case 1: return run_monomorphic_i64<1>(meta, slot, key, args, attempted, detached);
+        case 2: return run_monomorphic_i64<2>(meta, slot, key, args, attempted, detached);
+        case 3: return run_monomorphic_i64<3>(meta, slot, key, args, attempted, detached);
+        case 4: return run_monomorphic_i64<4>(meta, slot, key, args, attempted, detached);
+        }
+    } else if (nargs != 0 && param_bits == f64_bits) {
+        switch (nargs) {
+        case 1: return run_monomorphic_f64<1>(meta, slot, key, args, attempted, detached);
+        case 2: return run_monomorphic_f64<2>(meta, slot, key, args, attempted, detached);
+        case 3: return run_monomorphic_f64<3>(meta, slot, key, args, attempted, detached);
+        case 4: return run_monomorphic_f64<4>(meta, slot, key, args, attempted, detached);
+        }
+    }
+
+    switch (nargs) {
+    case 0: return run_monomorphic_mixed<0>(meta, slot, key, args, attempted, detached);
+    case 1:
+        if (param_bits == object_i64_param_bits<1, 0>())
+            return run_monomorphic_object_i64<1, 0>(meta, slot, key, args, attempted, detached);
+        return run_monomorphic_mixed<1>(meta, slot, key, args, attempted, detached);
+    case 2:
+        if (param_bits == object_i64_param_bits<2, 0>())
+            return run_monomorphic_object_i64<2, 0>(meta, slot, key, args, attempted, detached);
+        if (param_bits == object_i64_param_bits<2, 1>())
+            return run_monomorphic_object_i64<2, 1>(meta, slot, key, args, attempted, detached);
+        return run_monomorphic_mixed<2>(meta, slot, key, args, attempted, detached);
+    case 3:
+        if (param_bits == object_i64_param_bits<3, 0>())
+            return run_monomorphic_object_i64<3, 0>(meta, slot, key, args, attempted, detached);
+        if (param_bits == object_i64_param_bits<3, 1>())
+            return run_monomorphic_object_i64<3, 1>(meta, slot, key, args, attempted, detached);
+        if (param_bits == object_i64_param_bits<3, 2>())
+            return run_monomorphic_object_i64<3, 2>(meta, slot, key, args, attempted, detached);
+        return run_monomorphic_mixed<3>(meta, slot, key, args, attempted, detached);
+    case 4:
+        if (param_bits == object_i64_param_bits<4, 0>())
+            return run_monomorphic_object_i64<4, 0>(meta, slot, key, args, attempted, detached);
+        if (param_bits == object_i64_param_bits<4, 1>())
+            return run_monomorphic_object_i64<4, 1>(meta, slot, key, args, attempted, detached);
+        if (param_bits == object_i64_param_bits<4, 2>())
+            return run_monomorphic_object_i64<4, 2>(meta, slot, key, args, attempted, detached);
+        if (param_bits == object_i64_param_bits<4, 3>())
+            return run_monomorphic_object_i64<4, 3>(meta, slot, key, args, attempted, detached);
+        return run_monomorphic_mixed<4>(meta, slot, key, args, attempted, detached);
+    default: return nullptr;
+    }
+}
+
+PyObject* try_run_slots(
+    FnMeta* meta, const UnboxedCall& c, bool& attempted, bool& detached
+) noexcept {
+    constexpr uint64_t kRetMask = UINT64_C(0x7f) << 8;
+    constexpr auto     acq      = std::memory_order_acquire;
+    size_t             fp_mask  = 0;
+    for (size_t i = 0; i < c.n; ++i)
+        if (prim::is_fp_rep(c.reps[i])) fp_mask |= size_t{1} << i;
+
+    for (SigSlot& slot : meta->sig_table) {
+        const uint64_t key = slot.key_bits.load(acq);
+        if (key == 0 || (key & ~kRetMask) != c.pfx) continue;
+        if (PyObject* result = run_sig_slot(
+                meta, slot, key, c.n, fp_mask, c.ints.data(), c.fps.data(), attempted, detached
+            ))
+            return result;
+        if (attempted || detached) return nullptr;
+    }
+    return nullptr;
+}
+
+[[gnu::noinline]] PyObject* jit_vectorcall_slow_path(
+    PyObject*        callable,
+    PyObject* const* args,
+    size_t           nargsf,
+    PyObject*        kwnames,
+    FnMeta*          meta,
+    size_t           nargs
+) noexcept {
+    auto fallback  = [&]() { return meta->stock_vectorcall(callable, args, nargsf, kwnames); };
+    bool attempted = false;
+    bool detached  = false;
+
+    UnboxedCall call{.n = nargs};
+    if (!classify_and_unbox_args(args, nargs, call.reps, call.ints, call.fps)) return fallback();
+    call.pfx = pack_sig_slot_key({call.reps.data(), nargs}, R::void_);
+
+    if (PyObject* result = try_run_slots(meta, call, attempted, detached)) return result;
+    if (detached) return fallback();
+    if (attempted) return nullptr;
+
+    const uint64_t calls    = meta->warmup_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    const int32_t  override = meta->warmup_override.load(std::memory_order_relaxed);
+    auto           hook     = warmup_compile_hook.load(std::memory_order_acquire);
+    if (hook && calls >= (override >= 0 ? uint64_t(override) : 2u)) {
+        (void)hook(meta, {call.reps.data(), nargs});
+        if (PyObject* result = try_run_slots(meta, call, attempted, detached)) return result;
+        if (detached) return fallback();
+        if (attempted) return nullptr;
+    }
+    return fallback();
+}
+
 }   // namespace
 
-/// Classify exact Python scalar arguments and copy their unboxed payloads.
+/// Classify and unbox up to 8 positional Python arguments into PrimIR scalar/object slots.
 bool classify_and_unbox_args(
-    PyObject* const*         args,
-    size_t                   nargs,
-    std::span<prim::val_rep> reps,
-    std::span<int64_t>       i64,
-    std::span<double>        f64
+    PyObject* const*   args,
+    size_t             n,
+    std::span<R>       reps,
+    std::span<int64_t> i64,
+    std::span<double>  f64
 ) noexcept {
-    if (nargs > reps.size() || nargs > i64.size() || nargs > f64.size()) return false;
-    for (size_t n = 0; n < nargs; ++n) {
-        if (PyFloat_CheckExact(args[n])) {
-            reps[n] = prim::val_rep::f64;
-            f64[n]  = PyFloat_AS_DOUBLE(args[n]);
-        } else if (PyLong_CheckExact(args[n]) && !PyBool_Check(args[n])) {
-            const long long v = PyLong_AsLongLong(args[n]);
-            if (v == -1 && PyErr_Occurred()) {
+    if (n > 8 || n > reps.size() || n > i64.size() || n > f64.size()) return false;
+    for (size_t i = 0; i < n; ++i) {
+        PyObject* a = args[i];
+        reps[i]     = R::obj_ref;
+        i64[i]      = reinterpret_cast<int64_t>(a);
+        if (PyFloat_CheckExact(a)) {
+            reps[i] = R::f64;
+            f64[i]  = PyFloat_AS_DOUBLE(a);
+        } else if (PyBool_Check(a)) {
+            reps[i] = R::bool_;
+            i64[i]  = (a == Py_True) ? 1 : 0;
+        } else if (PyLong_CheckExact(a)) {
+            const auto* lo  = reinterpret_cast<const PyLongObject*>(a);
+            int         ovf = 0;
+            const auto  v   = PyUnstable_Long_IsCompact(lo) ? PyUnstable_Long_CompactValue(lo) :
+                                                              PyLong_AsLongLongAndOverflow(a, &ovf);
+            if (ovf || PyErr_Occurred()) {
                 PyErr_Clear();
-                return false;
+                continue;
             }
-            reps[n] = prim::val_rep::i64;
-            i64[n]  = static_cast<int64_t>(v);
-        } else
-            return false;
+            reps[i] = R::i64;
+            i64[i]  = int64_t(v);
+        }
     }
     return true;
 }
 
-/// Pack the parameter and return representations into a SigSlot key.
-uint64_t pack_sig_slot_key(std::span<const prim::val_rep> reps, prim::val_rep ret) noexcept {
-    return key_for(reps, ret);
+/// Pack parameter representation tuple and return representation into a 64-bit signature slot key.
+uint64_t pack_sig_slot_key(std::span<const R> reps, R ret) noexcept {
+    const auto s = prim::compute_sig_key(reps, uint8_t(ret) | 0x80u);
+    return (UINT64_C(1) << 63) | uint64_t(s.arity) | (uint64_t(s.call_flags) << 8)
+           | (uint64_t(s.first8_reps) << 16) | (uint64_t(s.overflow_hash) << 48);
 }
 
-/// Extract the return representation encoded in a SigSlot key.
-prim::val_rep unpack_sig_slot_ret_rep(uint64_t key) noexcept {
-    return static_cast<prim::val_rep>((key >> 8) & 0x7fu);
+/// Extract the return representation tag from a packed 64-bit signature slot key.
+R unpack_sig_slot_ret_rep(uint64_t key) noexcept { return static_cast<R>((key >> 8) & 0x7fu); }
+
+/// Register the lazy warmup compilation callback invoked on signature cache misses.
+void set_warmup_compile_hook(WarmupCompileHook hook) noexcept {
+    warmup_compile_hook.store(hook, std::memory_order_release);
 }
 
-/// Dispatch supported calls natively and preserve CPython fallback semantics otherwise.
+/// PEP 590 vectorcall entry point dispatching warmed signatures to native PrimIR units.
+PyObject* jit_vectorcall_meta(
+    PyObject* callable, PyObject* const* args, size_t nargsf, PyObject* kwnames, FnMeta* meta
+) noexcept {
+    // Guard against stale EntryStub invocation after FnMeta slot recycling (ABA).
+    if (reinterpret_cast<PyFunctionObject*>(callable) != meta->fn.load(std::memory_order_acquire))
+        return PyObject_Vectorcall(callable, args, nargsf, kwnames);
+    // Stub and trampoline publication guarantees initialized metadata.
+    const size_t nargs = PyVectorcall_NARGS(nargsf);
+    const bool   allow
+        = process_jit_enabled()
+          || (meta->verifying.load(std::memory_order_acquire) && process_verification_allowed());
+    if (!allow || kwnames || nargs > 4 || meta->demoted.load(std::memory_order_relaxed))
+        return meta->stock_vectorcall(callable, args, nargsf, kwnames);
+
+    bool attempted = false;
+    bool detached  = false;
+    if (PyObject* result = try_run_monomorphic(meta, args, nargs, attempted, detached))
+        return result;
+    if (detached) return meta->stock_vectorcall(callable, args, nargsf, kwnames);
+    if (attempted) return nullptr;
+
+    return jit_vectorcall_slow_path(callable, args, nargsf, kwnames, meta, nargs);
+}
+
+/// Fallback vectorcall trampoline resolving FnMeta via registry lookup when no RX stub is bound.
 PyObject* py_vectorcall_trampoline(
     PyObject* callable, PyObject* const* args, size_t nargsf, PyObject* kwnames
 ) noexcept {
-    auto*   fn   = reinterpret_cast<PyFunctionObject*>(callable);
-    FnMeta* meta = lookup_fn_meta(fn);
-    if (!meta) {
-        vectorcallfunc stock = g_stock_fn_vectorcall.load(std::memory_order_relaxed);
-        return stock ? stock(callable, args, nargsf, kwnames) :
-                       PyObject_Vectorcall(callable, args, nargsf, kwnames);
-    }
-    if (meta->stock_vectorcall != nullptr && meta->stock_vectorcall != &py_vectorcall_trampoline)
-        g_stock_fn_vectorcall.store(meta->stock_vectorcall, std::memory_order_relaxed);
-    const size_t nargs = PyVectorcall_NARGS(nargsf);
-    auto fallback      = [&]() { return meta->stock_vectorcall(callable, args, nargsf, kwnames); };
-    if (kwnames || meta->demoted.load(std::memory_order_relaxed) || nargs > 4) {
-        meta->bailout_calls.fetch_add(1, std::memory_order_relaxed);
-        return fallback();
-    }
-    std::array<prim::val_rep, 4> reps{};
-    std::array<int64_t, 4>       ints{};
-    std::array<double, 4>        fps{};
-    if (!classify_and_unbox_args(args, nargs, reps, ints, fps)) return fallback();
-    // The current vertical slice supports scalar signature lookup; unsupported signatures stay on
-    // CPython.
-    for (SigSlot& slot : meta->sig_table) {
-        const uint64_t key = slot.key_bits.load(std::memory_order_acquire);
-        if (!key || (key & 0xffu) != nargs) continue;
-        const prim::val_rep ret = unpack_sig_slot_ret_rep(key);
-        const uint64_t expected = key_for(std::span<const prim::val_rep>(reps.data(), nargs), ret);
-        if (key != expected) continue;
-        substrate::compiled_unit* unit = substrate::try_pin_unit(slot.unit);
-        UnitPin                   pin(unit);
-        if (!unit || slot.key_bits.load(std::memory_order_acquire) != expected) continue;
-        void* pc = reinterpret_cast<void*>(
-            static_cast<uintptr_t>(slot.entry_pc.load(std::memory_order_acquire))
-        );
-        if (pc == nullptr) pc = unit->entry_ptrs[0];
-        if (pc == nullptr) break;
-        size_t fp_mask = 0;
-        for (size_t i = 0; i < nargs; ++i)
-            if (prim::is_fp_rep(reps[i])) fp_mask |= size_t{1} << i;
-        prim::prim_call_out out{};
-        const uint32_t status = dispatch_native(nargs, fp_mask, pc, ints.data(), fps.data(), &out);
-        switch (status) {
-        case V16_STATUS_OK:
-            meta->native_calls.fetch_add(1, std::memory_order_relaxed);
-            if (ret == prim::val_rep::i64)
-                return reinterpret_cast<PyObject*>(
-                    static_cast<uintptr_t>(py_box_i64(out.rets[0].i64))
-                );
-            if (ret == prim::val_rep::f64)
-                return reinterpret_cast<PyObject*>(
-                    static_cast<uintptr_t>(py_box_f64(out.rets[0].f64))
-                );
-            if (ret == prim::val_rep::bool_) return Py_NewRef(out.rets[0].u64 ? Py_True : Py_False);
-            if (ret == prim::val_rep::obj_ref)
-                return reinterpret_cast<PyObject*>(out.rets[0].obj_ref);
-            PyErr_SetString(PyExc_RuntimeError, "unsupported native return representation");
-            return nullptr;
-        case V16_STATUS_BOXED:
-            meta->deopt_count.fetch_add(1, std::memory_order_relaxed);
-            return reinterpret_cast<PyObject*>(static_cast<uintptr_t>(out.rets[0].obj_ref));
-        case V16_STATUS_DETACHED:
-            meta->bailout_calls.fetch_add(1, std::memory_order_relaxed);
-            return fallback();
-        case V16_STATUS_EXC:
-            meta->deopt_count.fetch_add(1, std::memory_order_relaxed);
-            if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "native dispatch failed");
-            return nullptr;
-        default:
-            if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "invalid native status");
-            return nullptr;
-        }
-    }
-    meta->warmup_calls.fetch_add(1, std::memory_order_relaxed);
-    return fallback();
+    FnMeta* m = lookup_fn_meta(reinterpret_cast<PyFunctionObject*>(callable));
+    return m ? jit_vectorcall_meta(callable, args, nargsf, kwnames, m) :
+               PyObject_Vectorcall(callable, args, nargsf, kwnames);
 }
+
 }   // namespace v16::py

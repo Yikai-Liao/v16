@@ -101,25 +101,24 @@ Inside `mid_loop_ver`, V16 runs a single forward pass over `Interval128`, `Affin
 
 ## 4. Layer 3: Public Python API (`python/v16/`)
 
-`python/v16/` exposes eight orthogonal public primitives and consolidates internal diagnostics and CI hooks into `v16.debug`.
+`python/v16/` exposes seven orthogonal public primitives and consolidates internal diagnostics and CI hooks into `v16.debug`.
 
 ```python
 # Interface Contract (python/v16/__init__.py):
 # - Hides: CPython 3.15/3.15t vectorcall patching, MidSsa/Highway compilation, WatcherGraph invalidation, and DCT8 arenas.
-# - Caller contract: enable()/disable()/disabled() are process-wide (thread-safe on 3.15t); @jit is strictly function-scoped.
+# - Caller contract: enable()/disable()/disabled() control process-wide JIT registration (thread-safe on 3.15t).
 # - Failure semantics: unsupported functions execute identically in stock CPython; verify() raises AssertionError on divergence.
 
 def enable(*, warmup: int = 8, type_hints: bool = True, parallel_loops: bool = False) -> None: ...
 def disable() -> None: ...
 def is_enabled() -> bool: ...
 @contextmanager def disabled() -> Iterator[None]: ... # Process-wide disable_depth under WatcherGraph::mu_
-def jit(fn=None, *, warmup: int | None = None, type_hints: bool | None = None): ...
 def inspect(fn) -> dict[str, Any]: ...                # Schema v2: entries, fast_sig, shapes, deps, mid_ssa, asm
 def stats(*, reset: bool = False) -> dict[str, Any]: ... # Thread-local shards + active thread heaps + orphaned MANUAL stats
 def verify(fn, sample_args=(), *, runs: int = 6, thorough: bool = False) -> dict[str, Any]: ...
 ```
 
-- **Exact 2-variable state machine (`user_enabled × disable_depth`):** Maintained under `WatcherGraph::mu_` to eliminate 3.15t and nested `with v16.disabled():` races. `enable()`/`disable()` mutate only `user_enabled`; `disabled()` mutates only `disable_depth`. Derived truth: global JIT is active iff `user_enabled && disable_depth == 0`; `@v16.jit` functions are active iff `disable_depth == 0`. Registered `fn->vectorcall` pointers and `valid_flag` bits flip atomically only on derived-state transitions.
+- **Exact 2-variable state machine (`user_enabled × disable_depth`):** Maintained under `WatcherGraph::mu_` to eliminate 3.15t and nested `with v16.disabled():` races. `enable()`/`disable()` mutate only `user_enabled`; `disabled()` mutates only `disable_depth`. Derived truth: global JIT is active iff `user_enabled && disable_depth == 0`; registered functions are active iff `user_enabled && disable_depth == 0`. Registered `fn->vectorcall` pointers and `valid_flag` bits flip atomically only on derived-state transitions.
 - **Single option parser:** `cli.py`, environment variables, and `v16.enable(...)` share one authoritative option parser.
 - **`v16.debug` submodule:** Centralizes internal and CI controls: `snapshot`, `dry_run`, `bisect_command`, `set_compile_fuel`, `set_max_code_bytes`, `set_allocator_mode("auto" | "stock" | "manual")`, `compiled_units`, `top_bailouts`, `enable_crash_diagnostics`, and `memory_report`.
 - **Free-threaded module declaration:** `PyInit__v16` explicitly declares `PyUnstable_Module_SetGIL(m, Py_MOD_GIL_NOT_USED)`.

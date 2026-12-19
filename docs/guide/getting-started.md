@@ -65,7 +65,7 @@ Alternatively, set the `V16` environment variable (`V16=1` or an integer warmup 
 | `v16.enable(*, warmup=8, type_hints=True, parallel_loops=False)` | Enable process-wide direct-vectorcall JIT compilation |
 | `v16.disable()` / `v16.is_enabled()` | Disable global JIT or query derived active status (`user_enabled and disable_depth == 0`) |
 | `with v16.disabled():` | Re-entrant, thread-safe context manager pausing all JIT execution without recompilation |
-| `@v16.jit` / `@v16.jit(warmup=N, type_hints=...)` | Strictly function-scoped decorator; never mutates global JIT state |
+| `v16.enable(warmup=N, type_hints=..., parallel_loops=...)` | Enables process-wide JIT registration |
 | `v16.inspect(fn)` | Inspect Schema v2 compilation metadata, vectorcall status, deps, SSA, and assembly |
 | `v16.stats(*, reset=False)` | Read aggregated sharded runtime counters (`free_threaded`, `gil_enabled`, `watcher_invalidations`, `native_calls`, `bailouts`) |
 | `v16.verify(fn, sample_args=..., runs=6, thorough=False)` | Cross-compile to `arm64` + `x86_64`, assert zero `nop`s, compare against stock CPython under `with v16.disabled():`, and verify `sys.getrefcount` invariance without mutating global config |

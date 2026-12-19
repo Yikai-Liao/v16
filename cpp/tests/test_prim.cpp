@@ -72,7 +72,8 @@ void test_freeze_prim_graph_single_slab_zero_copy() {
         return 0;
     };
     host.on_return
-        = [](void*, std::span<const val_slot> values, std::span<const val_rep>, uint64_t* out
+        = [](
+              void*, std::span<const val_slot> values, std::span<const val_rep>, uint64_t* out
           ) noexcept -> int {
         assert(values.size() == 1u);
         *out = static_cast<uint64_t>(values[0].i64);
@@ -95,31 +96,35 @@ void test_layouts_and_op_table() {
 
     uint32_t term_mask = 0u;
     for (uint8_t code = 0; code < PRIM_OP_COUNT; code += 1u) {
-        const auto op = static_cast<prim_op>(code);
+        const auto  op   = static_cast<prim_op>(code);
         const char* name = prim_op_name(op);
         assert(name != nullptr && name[0] != '\0');
         assert(std::strcmp(name, "invalid_prim_op") != 0);
-        if (is_terminator_op(op)) {
-            term_mask |= (1u << code);
-        }
+        if (is_terminator_op(op)) { term_mask |= (1u << code); }
     }
-    const uint32_t expected_terms =
-        (1u << static_cast<uint8_t>(prim_op::region_branch)) |
-        (1u << static_cast<uint8_t>(prim_op::region_jump)) |
-        (1u << static_cast<uint8_t>(prim_op::deopt_continue));
+    const uint32_t expected_terms = (1u << static_cast<uint8_t>(prim_op::region_branch))
+                                    | (1u << static_cast<uint8_t>(prim_op::region_jump))
+                                    | (1u << static_cast<uint8_t>(prim_op::deopt_continue));
     assert(term_mask == expected_terms);
 
-    size_t visited_bytes = 0;
+    size_t        visited_bytes   = 0;
     const val_rep scalar_reps[11] = {
-        val_rep::bool_, val_rep::i8,  val_rep::u8,  val_rep::i16,
-        val_rep::u16,   val_rep::i32, val_rep::u32, val_rep::i64,
-        val_rep::u64,   val_rep::f32, val_rep::f64,
+        val_rep::bool_,
+        val_rep::i8,
+        val_rep::u8,
+        val_rep::i16,
+        val_rep::u16,
+        val_rep::i32,
+        val_rep::u32,
+        val_rep::i64,
+        val_rep::u64,
+        val_rep::f32,
+        val_rep::f64,
     };
     for (val_rep r : scalar_reps) {
         assert(is_scalar_rep(r));
-        visited_bytes += visit_scalar_rep(r, []<typename T>(std::type_identity<T>) {
-            return sizeof(T);
-        });
+        visited_bytes
+            += visit_scalar_rep(r, []<typename T>(std::type_identity<T>) { return sizeof(T); });
     }
     assert(visited_bytes == (1u + 1u + 1u + 2u + 2u + 4u + 4u + 8u + 8u + 4u + 8u));
     assert(!is_scalar_rep(val_rep::void_));
@@ -128,9 +133,9 @@ void test_layouts_and_op_table() {
 
 void test_all_32_primitives_and_ieee_const_dedup() {
     dct8::lexical_scope scope;
-    compile_arena arena(scope);
-    prim_graph g(arena, 4u);
-    graph_builder b(g);
+    compile_arena       arena(scope);
+    prim_graph          g(arena, 4u);
+    graph_builder       b(g);
     b.set_block(0u);
     b.set_loc(12u, 42);
 
@@ -154,8 +159,8 @@ void test_all_32_primitives_and_ieee_const_dedup() {
     pack_node_aux_u32(wide_cond, 0x00123456u);
     assert(unpack_node_aux_u32(wide_cond) == 0x00123456u);
 
-    const auto fval = b.cast<double, int64_t>(cast_kind::int_to_float_ieee, sel);
-    const auto boxed = b.box<double>(fval);
+    const auto fval    = b.cast<double, int64_t>(cast_kind::int_to_float_ieee, sel);
+    const auto boxed   = b.box<double>(fval);
     const auto unboxed = b.unbox<double>(boxed, 4u);
     assert(g.rep_pairs.size() == 1u);
     assert(g.rep_pairs[0].boxed_id == boxed.id);
@@ -165,7 +170,7 @@ void test_all_32_primitives_and_ieee_const_dedup() {
     b.guard_pred(cmp, 5u);
     b.guard_epoch(boxed, 2u, 77u, 6u);
 
-    const auto cs = b.critical_enter(boxed, {}, 0u);
+    const auto cs  = b.critical_enter(boxed, {}, 0u);
     const auto fld = b.load_field<obj_ref>(boxed, 1u, mem_order::volatile_locked, cs);
     b.store_field<obj_ref>(boxed, 1u, fld, mem_order::volatile_locked, cs);
     const auto elem = b.load_indexed<obj_ref>(boxed, c3, 2u, mem_order::volatile_locked, cs);
@@ -173,20 +178,20 @@ void test_all_32_primitives_and_ieee_const_dedup() {
     b.critical_exit(cs);
 
     const val<any_rep> vslots[2] = {boxed, elem};
-    const auto vobj = b.alloc_virt(3u, vslots);
-    const auto mat  = b.commit_virt(vobj, 4u, vslots);
-    const auto retd = b.retain_ref(mat);
-    const auto pin  = b.borrow_pin(retd, boxed);
+    const auto         vobj      = b.alloc_virt(3u, vslots);
+    const auto         mat       = b.commit_virt(vobj, 4u, vslots);
+    const auto         retd      = b.retain_ref(mat);
+    const auto         pin       = b.borrow_pin(retd, boxed);
     b.release_ref(pin);
 
-    const auto dcall = b.call_direct<int64_t>(11u, vslots, 7u);
+    const auto         dcall    = b.call_direct<int64_t>(11u, vslots, 7u);
     const val<any_rep> cargs[1] = {dcall};
     const auto pcall = b.call_frame_pure<double>(0xDEADBEEFULL, pure_call_eff::pure_total, cargs);
     b.safepoint_poll(8u);
 
-    const auto sp = b.span_acquire(boxed, 0u, 8u, 9u);
+    const auto         sp      = b.span_acquire(boxed, 0u, 8u, 9u);
     const val<any_rep> sins[1] = {sp};
-    const auto sk = b.stream_kernel<double>(1u, sins, sp);
+    const auto         sk      = b.stream_kernel<double>(1u, sins, sp);
     b.span_release(sp);
 
     // 2-value tuple_ret_abi return via region_jump(PRIM_RETURN_BB).
@@ -204,9 +209,9 @@ void test_all_32_primitives_and_ieee_const_dedup() {
 
 void test_diamond_join_and_trivial_pruning() {
     dct8::lexical_scope scope;
-    compile_arena arena(scope);
-    prim_graph g(arena, 3u);
-    slot_ssa_builder ssa(g, 3u);
+    compile_arena       arena(scope);
+    prim_graph          g(arena, 3u);
+    slot_ssa_builder    ssa(g, 3u);
 
     // Entry binds slot 0 (cond_src), slot 1 (x), slot 2 (invariant y).
     ssa.begin_block(0u);
@@ -243,7 +248,8 @@ void test_diamond_join_and_trivial_pruning() {
     const auto x_join = ssa.read_local(3u, 1u, val_rep::i64);
     const auto y_join = ssa.read_local(3u, 2u, val_rep::i64);
     const auto res    = ssa.emit().binary<int64_t>(
-        binary_kind::add, val<int64_t>{x_join.id}, val<int64_t>{y_join.id});
+        binary_kind::add, val<int64_t>{x_join.id}, val<int64_t>{y_join.id}
+    );
     const val<any_rep> ret[1] = {res};
     ssa.emit_return(ret);
 
@@ -260,9 +266,9 @@ void test_diamond_join_and_trivial_pruning() {
 
 void test_nested_unsealed_loops_and_cascade_pruning() {
     dct8::lexical_scope scope;
-    compile_arena arena(scope);
-    prim_graph g(arena, 3u);
-    slot_ssa_builder ssa(g, 3u);
+    compile_arena       arena(scope);
+    prim_graph          g(arena, 3u);
+    slot_ssa_builder    ssa(g, 3u);
 
     // Slot 0: outer counter i; Slot 1: inner counter j; Slot 2: outer invariant inv.
     ssa.begin_block(0u);
@@ -286,7 +292,8 @@ void test_nested_unsealed_loops_and_cascade_pruning() {
     const auto j_hdr    = ssa.read_local(2u, 1u, val_rep::i64);
     const auto inv_read = ssa.read_local(2u, 2u, val_rep::i64);
     const auto j_next   = ssa.emit().binary<int64_t>(
-        binary_kind::add, val<int64_t>{j_hdr.id}, val<int64_t>{inv_read.id});
+        binary_kind::add, val<int64_t>{j_hdr.id}, val<int64_t>{inv_read.id}
+    );
     ssa.write_local(2u, 1u, j_next);
     const auto i_cond = ssa.emit().compare<int64_t>(cmp_pred::lt, j_next, lim);
     ssa.emit_branch(i_cond, 2u, 3u);
@@ -308,7 +315,7 @@ void test_nested_unsealed_loops_and_cascade_pruning() {
     ssa.begin_block(4u);
     ssa.seal_block(4u);
     ssa.set_loc(16u, 24);
-    const auto j_out = ssa.read_local(4u, 1u, val_rep::i64);
+    const auto         j_out  = ssa.read_local(4u, 1u, val_rep::i64);
     const val<any_rep> ret[1] = {j_out};
     ssa.emit_return(ret);
 
@@ -324,9 +331,9 @@ void test_nested_unsealed_loops_and_cascade_pruning() {
 
 void test_local_events_defer_release_and_eval_stack() {
     dct8::lexical_scope scope;
-    compile_arena arena(scope);
-    prim_graph g(arena, 4u);
-    slot_ssa_builder ssa(g, 4u);
+    compile_arena       arena(scope);
+    prim_graph          g(arena, 4u);
+    slot_ssa_builder    ssa(g, 4u);
 
     // Slots: 0 = arg a (obj_ref), 1 = flag (bool), 2 = cond local, 3 = comp var.
     ssa.begin_block(0u);
@@ -340,8 +347,8 @@ void test_local_events_defer_release_and_eval_stack() {
 
     // Python 3.14+ fused STORE_FAST_LOAD_FAST(slot 0, slot 0) with LOCAL_EV_DEFER_RELEASE.
     ssa.set_loc(6u, 31);
-    const auto fresh_obj =
-        ssa.emit().constant<obj_ref>(obj_ref{0x12340ULL}, borrow_kind::pinned_const);
+    const auto fresh_obj
+        = ssa.emit().constant<obj_ref>(obj_ref{0x12340ULL}, borrow_kind::pinned_const);
     ssa.write_local(0u, 0u, fresh_obj, LOCAL_EV_DEFER_RELEASE);
     const auto reloaded_a = ssa.read_local(0u, 0u, val_rep::obj_ref);
 
@@ -387,9 +394,9 @@ void test_local_events_defer_release_and_eval_stack() {
 
 void test_mixed_rep_join_coerces_scalar_edge() {
     dct8::lexical_scope scope;
-    compile_arena arena(scope);
-    prim_graph g(arena, 2u);
-    slot_ssa_builder ssa(g, 2u);
+    compile_arena       arena(scope);
+    prim_graph          g(arena, 2u);
+    slot_ssa_builder    ssa(g, 2u);
 
     ssa.begin_block(0u);
     const auto cond = ssa.bind_entry_param(0u, val_rep::bool_);
@@ -409,7 +416,7 @@ void test_mixed_rep_join_coerces_scalar_edge() {
 
     ssa.begin_block(3u);
     ssa.seal_block(3u);
-    const auto merged = ssa.read_local(3u, 1u, val_rep::obj_ref);
+    const auto         merged = ssa.read_local(3u, 1u, val_rep::obj_ref);
     const val<any_rep> ret[1] = {merged};
     ssa.emit_return(ret);
 
@@ -425,13 +432,13 @@ void test_mixed_rep_join_coerces_scalar_edge() {
 
 void test_varint_slot_map_and_immutable_clone() {
     dct8::lexical_scope scope;
-    compile_arena arena(scope);
-    prim_graph src(arena, 2u);
-    graph_builder b(src);
+    compile_arena       arena(scope);
+    prim_graph          src(arena, 2u);
+    graph_builder       b(src);
     b.set_block(0u);
-    const auto c1 = b.constant<int64_t>(21);
-    const auto c2 = b.constant<int64_t>(21);
-    const auto s  = b.binary<int64_t>(binary_kind::add, c1, c2);
+    const auto         c1     = b.constant<int64_t>(21);
+    const auto         c2     = b.constant<int64_t>(21);
+    const auto         s      = b.binary<int64_t>(binary_kind::add, c1, c2);
     const val<any_rep> ret[1] = {s};
     b.emit_return(ret);
 
@@ -440,9 +447,10 @@ void test_varint_slot_map_and_immutable_clone() {
         {s.id, 15u, val_rep::obj_ref},
     };
     const uint32_t off = encode_slot_map(src, bindings);
-    slot_binding decoded[2]{};
-    assert(decode_slot_map(
-        {src.slot_map_bytes.data(), src.slot_map_bytes.size()}, off, 2u, decoded));
+    slot_binding   decoded[2]{};
+    assert(
+        decode_slot_map({src.slot_map_bytes.data(), src.slot_map_bytes.size()}, off, 2u, decoded)
+    );
     assert(decoded[0].ssa_val_id == 20000u && decoded[0].slot_idx == 3u);
     assert(decoded[1].ssa_val_id == s.id && decoded[1].rep == val_rep::obj_ref);
 
@@ -458,9 +466,9 @@ void test_varint_slot_map_and_immutable_clone() {
 
 void test_simplify_ieee754_ovf_gvn_and_licm() {
     dct8::lexical_scope scope;
-    compile_arena arena(scope);
-    prim_graph g(arena, 3u);
-    slot_ssa_builder ssa(g, 3u);
+    compile_arena       arena(scope);
+    prim_graph          g(arena, 3u);
+    slot_ssa_builder    ssa(g, 3u);
 
     ssa.begin_block(0u);
     const auto p_int = ssa.bind_entry_param(0u, val_rep::i64);
@@ -468,8 +476,8 @@ void test_simplify_ieee754_ovf_gvn_and_licm() {
     const auto p_obj = ssa.bind_entry_param(2u, val_rep::obj_ref);
 
     // Python floor division -7 // 2 == -4 folds; INT64_MIN // -1 and x // 0 must NOT fold!
-    const auto m7 = ssa.emit().constant<int64_t>(-7);
-    const auto c2 = ssa.emit().constant<int64_t>(2);
+    const auto m7   = ssa.emit().constant<int64_t>(-7);
+    const auto c2   = ssa.emit().constant<int64_t>(2);
     const auto q_ok = ssa.emit().divmod_floor<int64_t>(divmod_kind::floor_div, m7, c2, 1u);
     const auto imin = ssa.emit().constant<int64_t>(INT64_MIN);
     const auto m1   = ssa.emit().constant<int64_t>(-1);
@@ -477,13 +485,13 @@ void test_simplify_ieee754_ovf_gvn_and_licm() {
 
     // IEEE-754: p_flt + 0.0 and p_flt == p_flt must NOT fold; p_int + 0 and unbox(box(p_flt)) DO!
     const auto fz   = ssa.emit().constant<double>(0.0);
-    const auto fadd = ssa.emit().binary<double>(
-        binary_kind::add, val<double>{p_flt.id}, fz);
-    const auto feq  = ssa.emit().compare<double>(
-        cmp_pred::eq, val<double>{p_flt.id}, val<double>{p_flt.id});
+    const auto fadd = ssa.emit().binary<double>(binary_kind::add, val<double>{p_flt.id}, fz);
+    const auto feq
+        = ssa.emit().compare<double>(cmp_pred::eq, val<double>{p_flt.id}, val<double>{p_flt.id});
     const auto iz   = ssa.emit().constant<int64_t>(0);
     const auto iadd = ssa.emit().binary<int64_t>(
-        binary_kind::add, val<int64_t>{p_int.id}, iz, ovf_policy::deopt_on_ovf, 3u);
+        binary_kind::add, val<int64_t>{p_int.id}, iz, ovf_policy::deopt_on_ovf, 3u
+    );
     const auto bxd  = ssa.emit().box<double>(fadd);
     const auto ubxd = ssa.emit().unbox<double>(bxd, 4u);
 
@@ -516,21 +524,21 @@ void test_simplify_ieee754_ovf_gvn_and_licm() {
 
 void test_sroa_virtual_aggregate_alias_and_elision() {
     dct8::lexical_scope scope;
-    compile_arena arena(scope);
-    prim_graph g(arena, 0u);
-    graph_builder b(g);
+    compile_arena       arena(scope);
+    prim_graph          g(arena, 0u);
+    graph_builder       b(g);
     b.set_block(0u);
 
-    const auto x0 = b.constant<int64_t>(10);
-    const auto y0 = b.constant<int64_t>(20);
+    const auto         x0             = b.constant<int64_t>(10);
+    const auto         y0             = b.constant<int64_t>(20);
     const val<any_rep> init_fields[2] = {x0, y0};
-    const auto pt = b.alloc_virt(1u, init_fields);
-    const auto alias = b.borrow_pin(pt);
-    const auto x1 = b.constant<int64_t>(99);
+    const auto         pt             = b.alloc_virt(1u, init_fields);
+    const auto         alias          = b.borrow_pin(pt);
+    const auto         x1             = b.constant<int64_t>(99);
     b.store_field<int64_t>(alias, 0u, x1);
-    const auto rx = b.load_field<int64_t>(pt, 0u);
-    const auto ry = b.load_field<int64_t>(pt, 1u);
-    const auto sum = b.binary<int64_t>(binary_kind::add, rx, ry);
+    const auto         rx     = b.load_field<int64_t>(pt, 0u);
+    const auto         ry     = b.load_field<int64_t>(pt, 1u);
+    const auto         sum    = b.binary<int64_t>(binary_kind::add, rx, ry);
     const val<any_rep> ret[1] = {sum};
     b.emit_return(ret);
 
@@ -604,9 +612,9 @@ void test_sroa_critical_section_elision() {
 
 void test_ownership_join_aliasing_store_and_multi_return() {
     dct8::lexical_scope scope;
-    compile_arena arena(scope);
-    prim_graph g(arena, 4u);
-    slot_ssa_builder ssa(g, 4u);
+    compile_arena       arena(scope);
+    prim_graph          g(arena, 4u);
+    slot_ssa_builder    ssa(g, 4u);
 
     // Mirrors ownership_example.py:
     // saved = left[0] if use_slot else repl; right[0] = repl; return (saved, saved)
@@ -623,8 +631,8 @@ void test_ownership_join_aliasing_store_and_multi_return() {
     ssa.seal_block(1u);
     const auto cs1  = ssa.emit().critical_enter(val<obj_ref>{left.id}, {}, 0u);
     const auto idx0 = ssa.emit().constant<int64_t>(0);
-    const auto elem = ssa.emit().load_indexed<obj_ref>(
-        left, idx0, 1u, mem_order::volatile_locked, cs1);
+    const auto elem
+        = ssa.emit().load_indexed<obj_ref>(left, idx0, 1u, mem_order::volatile_locked, cs1);
     g.nodes[elem.id].policy |= MEM_PROVEN_ATOMIC_LEAF;
     ssa.emit().critical_exit(cs1);
     ssa.push_eval(1u, elem);
@@ -642,10 +650,10 @@ void test_ownership_join_aliasing_store_and_multi_return() {
     const auto saved = ssa.pop_eval(3u);
     const auto cs3   = ssa.emit().critical_enter(val<obj_ref>{right.id}, {}, 0u);
     ssa.emit().store_indexed<obj_ref>(
-        right, idx0, 1u, val<obj_ref>{repl.id}, mem_order::volatile_locked, cs3);
+        right, idx0, 1u, val<obj_ref>{repl.id}, mem_order::volatile_locked, cs3
+    );
     // Mark pre-checked atomic-leaf slot overwrite per Theorem 2.
-    g.nodes[g.blocks[3u].insts.data[g.blocks[3u].insts.size - 1u]].policy |=
-        MEM_PROVEN_ATOMIC_LEAF;
+    g.nodes[g.blocks[3u].insts.data[g.blocks[3u].insts.size - 1u]].policy |= MEM_PROVEN_ATOMIC_LEAF;
     ssa.emit().critical_exit(cs3);
     const val<any_rep> pair_ret[2] = {saved, saved};
     ssa.emit_return(pair_ret);
@@ -658,9 +666,9 @@ void test_ownership_join_aliasing_store_and_multi_return() {
     compile_metrics m{};
     assert(materialize_ownership(g, true, &m));
     // Verify retain_ref in bb1 was placed BEFORE critical_exit (under lock protection)!
-    const auto bb1_ops = g.blocks[1u].insts.span();
-    uint32_t ret_pos = UINT32_MAX;
-    uint32_t exit_pos = UINT32_MAX;
+    const auto bb1_ops  = g.blocks[1u].insts.span();
+    uint32_t   ret_pos  = UINT32_MAX;
+    uint32_t   exit_pos = UINT32_MAX;
     for (uint32_t i = 0; i < bb1_ops.size(); i += 1u) {
         const auto op = static_cast<prim_op>(g.nodes[bb1_ops[i]].op);
         if (op == prim_op::retain_ref) ret_pos = i;
@@ -677,13 +685,13 @@ void test_verify_graph_negative_controls() {
     // 1. Post-effect non-leaf release_ref -> post_effect_may_run_py.
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 2u);
-        slot_ssa_builder ssa(g, 2u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 2u);
+        slot_ssa_builder    ssa(g, 2u);
         ssa.begin_block(0u);
         const val<obj_ref> obj{ssa.bind_entry_param(0u, val_rep::obj_ref).id};
-        const auto unk = ssa.bind_entry_param(1u, val_rep::obj_ref);
-        const auto v1  = ssa.emit().constant<int64_t>(5);
+        const auto         unk = ssa.bind_entry_param(1u, val_rep::obj_ref);
+        const auto         v1  = ssa.emit().constant<int64_t>(5);
         ssa.emit().store_field<int64_t>(val<obj_ref>{obj.id}, 0u, v1);
         ssa.emit().release_ref(val<obj_ref>{unk.id});
         ssa.emit_return();
@@ -693,17 +701,17 @@ void test_verify_graph_negative_controls() {
     // 2. Non-monotone post-effect cutpoint & split DEFER_RELEASE -> exit_coords_non_monotone.
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 2u);
-        slot_ssa_builder ssa(g, 2u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 2u);
+        slot_ssa_builder    ssa(g, 2u);
         ssa.begin_block(0u);
         const auto obj = ssa.bind_entry_param(0u, val_rep::obj_ref);
         ssa.write_local(0u, 1u, obj, LOCAL_EV_DEFER_RELEASE);
-        const auto ld = ssa.read_local(0u, 1u, val_rep::obj_ref);
+        const auto    ld = ssa.read_local(0u, 1u, val_rep::obj_ref);
         cutpoint_desc cp{};
-        cp.cutpoint_id = 0u;
+        cp.cutpoint_id    = 0u;
         cp.resume_prim_pc = ld.id;
-        cp.resume_ev_idx = 1u; // Splits store(DEFER_RELEASE) at ev 0 and load at ev 1!
+        cp.resume_ev_idx  = 1u;   // Splits store(DEFER_RELEASE) at ev 0 and load at ev 1!
         (void)g.cutpoints.push_back(cp);
         const auto ctrue = ssa.emit().constant<bool>(true);
         ssa.emit().guard_pred(ctrue, 0u);
@@ -714,13 +722,13 @@ void test_verify_graph_negative_controls() {
     // 3. Dereferencing nullable load_and_clear local -> unproved_null_deref.
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 1u);
-        slot_ssa_builder ssa(g, 1u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 1u);
+        slot_ssa_builder    ssa(g, 1u);
         ssa.begin_block(0u);
-        const auto maybe_null = ssa.load_and_clear_local(0u, 0u);
-        const auto bad = ssa.emit().unbox<int64_t>(maybe_null, 0u);
-        const val<any_rep> ret[1] = {bad};
+        const auto         maybe_null = ssa.load_and_clear_local(0u, 0u);
+        const auto         bad        = ssa.emit().unbox<int64_t>(maybe_null, 0u);
+        const val<any_rep> ret[1]     = {bad};
         ssa.emit_return(ret);
         assert(ssa.finalize());
         assert(verify_graph(g).err == verify_err::unproved_null_deref);
@@ -759,12 +767,14 @@ int mock_mat_virt(void* ctx, const virt_obj_plan& p, const val_slot*, uint64_t* 
     return 0;
 }
 
-int mock_host_prim(void* ctx,
-                   uint32_t node_id,
-                   const prim_node& n,
-                   std::span<const uint32_t>,
-                   val_slot* ssa_vals,
-                   step_cursor*) {
+int mock_host_prim(
+    void*            ctx,
+    uint32_t         node_id,
+    const prim_node& n,
+    std::span<const uint32_t>,
+    val_slot* ssa_vals,
+    step_cursor*
+) {
     auto* st = static_cast<mock_host_state*>(ctx);
     if (static_cast<prim_op>(n.op) == prim_op::call_direct) {
         st->callee_runs += 1u;
@@ -775,7 +785,7 @@ int mock_host_prim(void* ctx,
 }
 
 int mock_unhandled(void* ctx, uint32_t bc_off) {
-    auto* st = static_cast<mock_host_state*>(ctx);
+    auto* st         = static_cast<mock_host_state*>(ctx);
     st->unhandled_bc = bc_off;
     return 0;
 }
@@ -789,23 +799,23 @@ step_verdict mock_step_obs(void* ctx, uint32_t, uint8_t, prim_loc, const step_cu
 
 void test_resume_boxed_lifo_cs_span_guard_and_swap_loop() {
     dct8::lexical_scope scope;
-    compile_arena arena(scope);
-    prim_graph g(arena, 0u);
-    graph_builder b(g);
+    compile_arena       arena(scope);
+    prim_graph          g(arena, 0u);
+    graph_builder       b(g);
 
     // bb0: span_release(sp0), then jump to single-line swap loop bb1(a=10, b=20, k=3).
     b.set_block(0u);
     b.set_loc(0u, 50);
     const auto dummy_owner = b.constant<obj_ref>(obj_ref{0x900ULL}, borrow_kind::pinned_const);
-    const auto sp0 = b.span_acquire(dummy_owner, 0u, 8u, 0u);
-    const auto vobj = b.alloc_virt(1u, {});
-    const auto v_alias = b.borrow_pin(vobj);
-    const auto same_id = b.compare<obj_ref>(cmp_pred::eq, vobj, v_alias);
+    const auto sp0         = b.span_acquire(dummy_owner, 0u, 8u, 0u);
+    const auto vobj        = b.alloc_virt(1u, {});
+    const auto v_alias     = b.borrow_pin(vobj);
+    const auto same_id     = b.compare<obj_ref>(cmp_pred::eq, vobj, v_alias);
     b.guard_pred(same_id, 0u);
     b.span_release(sp0);
-    const auto a0 = b.constant<int64_t>(10);
-    const auto b0 = b.constant<int64_t>(20);
-    const auto k0 = b.constant<int64_t>(3);
+    const auto         a0           = b.constant<int64_t>(10);
+    const auto         b0           = b.constant<int64_t>(20);
+    const auto         k0           = b.constant<int64_t>(3);
     const val<any_rep> init_args[3] = {a0, b0, k0};
     b.region_jump(1u, init_args);
 
@@ -813,11 +823,11 @@ void test_resume_boxed_lifo_cs_span_guard_and_swap_loop() {
     assert(g.ensure_block(1u));
     auto mk_p = [&](uint16_t idx) -> val<int64_t> {
         prim_node pn{};
-        pn.op = static_cast<uint8_t>(prim_op::constant);
-        pn.rep = val_rep::i64;
-        pn.subop = static_cast<uint8_t>(const_kind::block_param);
-        pn.aux_id = 1u;
-        pn.extra_u16 = idx;
+        pn.op             = static_cast<uint8_t>(prim_op::constant);
+        pn.rep            = val_rep::i64;
+        pn.subop          = static_cast<uint8_t>(const_kind::block_param);
+        pn.aux_id         = 1u;
+        pn.extra_u16      = idx;
         const uint32_t id = g.add_node(pn, {4u, 60});
         (void)g.blocks[1u].params.push(arena, id);
         return {id};
@@ -828,18 +838,18 @@ void test_resume_boxed_lifo_cs_span_guard_and_swap_loop() {
 
     b.set_block(1u);
     b.set_loc(4u, 60);
-    const auto zero = b.constant<int64_t>(0);
-    const auto one  = b.constant<int64_t>(1);
-    const auto kn   = b.binary<int64_t>(binary_kind::sub, pk, one);
-    const auto more = b.compare<int64_t>(cmp_pred::gt, kn, zero);
+    const auto         zero         = b.constant<int64_t>(0);
+    const auto         one          = b.constant<int64_t>(1);
+    const auto         kn           = b.binary<int64_t>(binary_kind::sub, pk, one);
+    const auto         more         = b.compare<int64_t>(cmp_pred::gt, kn, zero);
     const val<any_rep> back_args[3] = {pb, pa, kn};
     const val<any_rep> exit_args[1] = {pb};
     assert(g.ensure_block(2u));
     prim_node p_out_n{};
-    p_out_n.op = static_cast<uint8_t>(prim_op::constant);
-    p_out_n.rep = val_rep::i64;
-    p_out_n.subop = static_cast<uint8_t>(const_kind::block_param);
-    p_out_n.aux_id = 2u;
+    p_out_n.op           = static_cast<uint8_t>(prim_op::constant);
+    p_out_n.rep          = val_rep::i64;
+    p_out_n.subop        = static_cast<uint8_t>(const_kind::block_param);
+    p_out_n.aux_id       = 2u;
     const uint32_t p_out = g.add_node(p_out_n, {12u, 61});
     (void)g.blocks[2u].params.push(arena, p_out);
     b.region_branch(more, 1u, 2u, back_args, exit_args);
@@ -850,35 +860,35 @@ void test_resume_boxed_lifo_cs_span_guard_and_swap_loop() {
     b.emit_return(rvals);
 
     // Resume right at guard_pred(same_id) (after span_acquire & alloc_virt ran natively).
-    const slot_binding sb[1] = {{sp0.id, 0u, val_rep::span_view}};
-    const uint32_t sm_off = encode_slot_map(g, sb);
-    const virt_obj_plan vp[2] = {{0u, 1u, 0u, 0u}, {0u, 1u, 0u, 0u}};
-    cutpoint_desc cp{};
-    cp.cutpoint_id = 0u;
-    cp.resume_prim_pc = same_id.id;
-    cp.active_cs_mask = (1u << 1u) | (1u << 4u);
+    const slot_binding  sb[1]  = {{sp0.id, 0u, val_rep::span_view}};
+    const uint32_t      sm_off = encode_slot_map(g, sb);
+    const virt_obj_plan vp[2]  = {{0u, 1u, 0u, 0u}, {0u, 1u, 0u, 0u}};
+    cutpoint_desc       cp{};
+    cp.cutpoint_id      = 0u;
+    cp.resume_prim_pc   = same_id.id;
+    cp.active_cs_mask   = (1u << 1u) | (1u << 4u);
     cp.active_span_mask = (1u << 0u) | (1u << 2u);
-    cp.slot_map_offset = sm_off;
-    cp.slot_count = 1u;
-    cp.virt_obj_count = 2u;
-    cp.virt_plans = vp;
+    cp.slot_map_offset  = sm_off;
+    cp.slot_count       = 1u;
+    cp.virt_obj_count   = 2u;
+    cp.virt_plans       = vp;
 
     step_cursor cur{};
-    cur.slots[0].u64 = 0ULL; // sp0 holds stream slot 0
+    cur.slots[0].u64 = 0ULL;   // sp0 holds stream slot 0
 
     mock_host_state st{};
-    resume_host host{};
-    host.ctx = &st;
-    host.on_unlock_cs = mock_unlock_cs;
-    host.on_release_span = mock_release_span;
+    resume_host     host{};
+    host.ctx                 = &st;
+    host.on_unlock_cs        = mock_unlock_cs;
+    host.on_release_span     = mock_release_span;
     host.on_materialize_virt = mock_mat_virt;
-    host.on_host_prim = mock_host_prim;
-    host.on_unhandled_exc = mock_unhandled;
+    host.on_host_prim        = mock_host_prim;
+    host.on_unhandled_exc    = mock_unhandled;
 
     step_observer obs{};
-    obs.ctx = &st;
+    obs.ctx         = &st;
     obs.granularity = V16_STEP_LINE_CHANGE;
-    obs.on_step = mock_step_obs;
+    obs.on_step     = mock_step_obs;
 
     const resume_result rr = resume_boxed(g, cur, cp, host, &obs);
     assert(rr.status == resume_status::returned);
@@ -941,45 +951,45 @@ void test_cs_out_of_order_lifo_and_ft_suspend() {
 
 void test_resume_boxed_exc_range_and_callee_exc() {
     dct8::lexical_scope scope;
-    compile_arena arena(scope);
-    prim_graph g(arena, 1u);
-    slot_ssa_builder ssa(g, 1u);
+    compile_arena       arena(scope);
+    prim_graph          g(arena, 1u);
+    slot_ssa_builder    ssa(g, 1u);
 
     // bb0 (bc 10..20): call_direct at bc 14 covered by exc_range [10, 20) -> handler bb1!
     ssa.begin_block(0u);
     ssa.set_loc(14u, 70);
-    const auto call_res = ssa.emit().call_direct<int64_t>(0u, {}, 0u);
-    const val<any_rep> r0[1] = {call_res};
+    const auto         call_res = ssa.emit().call_direct<int64_t>(0u, {}, 0u);
+    const val<any_rep> r0[1]    = {call_res};
     ssa.emit_return(r0);
 
     // Handler bb1 returns recovery sentinel 999.
     ssa.begin_block(1u);
     ssa.seal_block(1u);
     ssa.set_loc(24u, 72);
-    const auto rec = ssa.emit().constant<int64_t>(999);
+    const auto         rec   = ssa.emit().constant<int64_t>(999);
     const val<any_rep> r1[1] = {rec};
     ssa.emit_return(r1);
     assert(ssa.finalize());
 
     exc_range er{};
     er.start_bc_offset = 10u;
-    er.end_bc_offset = 20u;
-    er.handler_bb_id = 1u;
+    er.end_bc_offset   = 20u;
+    er.handler_bb_id   = 1u;
     (void)g.exc_ranges.push_back(er);
 
     cutpoint_desc cp{};
-    cp.resume_prim_pc = call_res.id;
-    cp.bc_offset = 14u;
+    cp.resume_prim_pc   = call_res.id;
+    cp.bc_offset        = 14u;
     cp.active_span_mask = (1u << 1u);
 
     step_cursor cur{};
     cur.fault_kind = V16_FAULT_CALLEE_EXC;
 
     mock_host_state st{};
-    resume_host host{};
-    host.ctx = &st;
+    resume_host     host{};
+    host.ctx             = &st;
     host.on_release_span = mock_release_span;
-    host.on_host_prim = mock_host_prim;
+    host.on_host_prim    = mock_host_prim;
 
     const resume_result rr = resume_boxed(g, cur, cp, host, nullptr);
     assert(rr.status == resume_status::returned && rr.obj_ref == 999ULL);
@@ -995,15 +1005,17 @@ struct ovf_deopt_ctx {
     uint64_t          resumed_u64 = 0;
 };
 
-int ovf_host_prim_cb(void* raw_ctx,
-                     uint32_t node_id,
-                     const prim_node& node,
-                     std::span<const uint32_t>,
-                     val_slot* ssa_vals,
-                     step_cursor*) noexcept {
+int ovf_host_prim_cb(
+    void*            raw_ctx,
+    uint32_t         node_id,
+    const prim_node& node,
+    std::span<const uint32_t>,
+    val_slot* ssa_vals,
+    step_cursor*
+) noexcept {
     (void)raw_ctx;
-    if (static_cast<prim_op>(node.op) == prim_op::binary &&
-        static_cast<binary_kind>(node.subop) == binary_kind::add) {
+    if (static_cast<prim_op>(node.op) == prim_op::binary
+        && static_cast<binary_kind>(node.subop) == binary_kind::add) {
         const uint64_t ua = static_cast<uint64_t>(ssa_vals[node.lhs].i64);
         const uint64_t ub = static_cast<uint64_t>(ssa_vals[node.rhs].i64);
         // Wrap or widen into unsigned 64-bit space to simulate big-int promotion in stepper.
@@ -1013,39 +1025,36 @@ int ovf_host_prim_cb(void* raw_ctx,
     return -1;
 }
 
-int ovf_return_cb(void*,
-                  std::span<const val_slot> ret_vals,
-                  std::span<const val_rep>,
-                  uint64_t* out_obj) noexcept {
+int ovf_return_cb(
+    void*, std::span<const val_slot> ret_vals, std::span<const val_rep>, uint64_t* out_obj
+) noexcept {
     assert(ret_vals.size() == 1u);
     *out_obj = ret_vals[0].u64;
     return 0;
 }
 
-int32_t on_loop_ovf_spill(uint32_t cp_id,
-                          uint32_t fault_kind,
-                          const val_slot* live_slots,
-                          uint32_t slot_count,
-                          void* raw_ctx) noexcept {
-    auto* dctx = static_cast<ovf_deopt_ctx*>(raw_ctx);
+uint32_t on_loop_ovf_spill(const v16::substrate::deopt_spill_frame* f, void* raw_ctx) noexcept {
+    const uint32_t  cp_id = f->cutpoint_id, fault_kind = f->fault_kind, slot_count = f->slot_count;
+    const val_slot* live_slots = f->live_slots;
+    auto*           dctx       = static_cast<ovf_deopt_ctx*>(raw_ctx);
     dctx->deopt_calls += 1u;
-    dctx->last_cp = cp_id;
+    dctx->last_cp    = cp_id;
     dctx->last_fault = fault_kind;
     assert(dctx->resume_g != nullptr && cp_id < dctx->resume_g->cutpoints.size());
 
     step_cursor cur{};
-    cur.fault_kind = static_cast<uint16_t>(fault_kind);
+    cur.fault_kind        = static_cast<uint16_t>(fault_kind);
     const uint32_t copy_n = slot_count < V16_HOT_SLOTS ? slot_count : V16_HOT_SLOTS;
     if (copy_n > 0u && live_slots != nullptr) {
         std::memcpy(cur.slots, live_slots, copy_n * sizeof(val_slot));
     }
 
     resume_host host{};
-    host.ctx = dctx;
+    host.ctx          = dctx;
     host.on_host_prim = ovf_host_prim_cb;
-    host.on_return = ovf_return_cb;
-    const resume_result rr = resume_boxed(
-        *dctx->resume_g, cur, dctx->resume_g->cutpoints[cp_id], host, nullptr);
+    host.on_return    = ovf_return_cb;
+    const resume_result rr
+        = resume_boxed(*dctx->resume_g, cur, dctx->resume_g->cutpoints[cp_id], host, nullptr);
     assert(rr.status == resume_status::returned);
     dctx->resumed_u64 = rr.obj_ref;
     return 0;
@@ -1053,9 +1062,9 @@ int32_t on_loop_ovf_spill(uint32_t cp_id,
 
 void test_lower_prim_native_loop_ovf_deopt_to_resume_boxed() {
     dct8::lexical_scope scope;
-    compile_arena arena(scope);
-    prim_graph resume_g(arena, 4u);
-    slot_ssa_builder ssa(resume_g, 4u, 8u);
+    compile_arena       arena(scope);
+    prim_graph          resume_g(arena, 4u);
+    slot_ssa_builder    ssa(resume_g, 4u, 8u);
 
     // Function: acc_loop(acc0: i64, step: i64, n: i64) -> i64
     //   i = 0
@@ -1067,28 +1076,28 @@ void test_lower_prim_native_loop_ovf_deopt_to_resume_boxed() {
     ssa.set_loc(0u, 10);
     (void)ssa.bind_entry_param(0u, val_rep::i64);
     const auto p_step = ssa.bind_entry_param(1u, val_rep::i64);
-    const auto p_n = ssa.bind_entry_param(2u, val_rep::i64);
-    const auto c0 = ssa.emit().constant<int64_t>(0);
-    const auto c1 = ssa.emit().constant<int64_t>(1);
+    const auto p_n    = ssa.bind_entry_param(2u, val_rep::i64);
+    const auto c0     = ssa.emit().constant<int64_t>(0);
+    const auto c1     = ssa.emit().constant<int64_t>(1);
     ssa.write_local(0u, 3u, c0);
     ssa.emit_jump(1u);
 
     ssa.begin_block(1u);
     ssa.set_loc(8u, 11);
     const auto cur_acc = ssa.read_local(1u, 0u, val_rep::i64);
-    const auto cur_i = ssa.read_local(1u, 3u, val_rep::i64);
-    const auto cmp = ssa.emit().compare<int64_t>(
-        cmp_pred::lt, {cur_i.id}, {p_n.id});
+    const auto cur_i   = ssa.read_local(1u, 3u, val_rep::i64);
+    const auto cmp     = ssa.emit().compare<int64_t>(cmp_pred::lt, {cur_i.id}, {p_n.id});
     ssa.emit_branch(cmp, 2u, 3u);
 
     ssa.begin_block(2u);
     ssa.seal_block(2u);
     ssa.set_loc(16u, 12);
     const auto next_acc = ssa.emit().binary<int64_t>(
-        binary_kind::add, {cur_acc.id}, {p_step.id}, ovf_policy::deopt_on_ovf, 0u);
+        binary_kind::add, {cur_acc.id}, {p_step.id}, ovf_policy::deopt_on_ovf, 0u
+    );
     ssa.write_local(2u, 0u, next_acc);
-    const auto next_i = ssa.emit().binary<int64_t>(
-        binary_kind::add, {cur_i.id}, c1, ovf_policy::wrap);
+    const auto next_i
+        = ssa.emit().binary<int64_t>(binary_kind::add, {cur_i.id}, c1, ovf_policy::wrap);
     ssa.write_local(2u, 3u, next_i);
     ssa.emit_jump(1u);
 
@@ -1103,17 +1112,17 @@ void test_lower_prim_native_loop_ovf_deopt_to_resume_boxed() {
 
     const slot_binding cp0_slots[4] = {
         {cur_acc.id, 0u, val_rep::i64},
-        {p_step.id,  1u, val_rep::i64},
-        {p_n.id,     2u, val_rep::i64},
-        {cur_i.id,   3u, val_rep::i64},
+        {p_step.id, 1u, val_rep::i64},
+        {p_n.id, 2u, val_rep::i64},
+        {cur_i.id, 3u, val_rep::i64},
     };
     cutpoint_desc cp0{};
-    cp0.cutpoint_id = 0u;
-    cp0.resume_prim_pc = next_acc.id;
-    cp0.resume_ev_idx = resume_g.blocks[2u].ev_begin;
-    cp0.bc_offset = 16u;
+    cp0.cutpoint_id     = 0u;
+    cp0.resume_prim_pc  = next_acc.id;
+    cp0.resume_ev_idx   = resume_g.blocks[2u].ev_begin;
+    cp0.bc_offset       = 16u;
     cp0.slot_map_offset = encode_slot_map(resume_g, cp0_slots);
-    cp0.slot_count = 4u;
+    cp0.slot_count      = 4u;
     assert(resume_g.cutpoints.push_back(cp0));
 
     prim_graph* opt_g = project_opt_graph(resume_g);
@@ -1127,26 +1136,27 @@ void test_lower_prim_native_loop_ovf_deopt_to_resume_boxed() {
     dctx.resume_g = &resume_g;
 
     lower_env env{};
-    env.on_deopt_spill = on_loop_ovf_spill;
-    env.deopt_ctx = &dctx;
-    env.deopt_sentinel_i64 = -777777LL;
+    env.on_deopt_spill_frame = on_loop_ovf_spill;
+    env.deopt_ctx            = &dctx;
+    env.deopt_sentinel_i64   = -777777LL;
 
     lower_config cfg{};
-    cfg.abi = entry_abi::c_scalar;
+    cfg.abi      = entry_abi::c_scalar;
     cfg.resume_g = &resume_g;
     cfg.qualname = "prim_test_ovf_loop";
     cfg.filename = "test_prim.py";
 
-    lower_result lres{};
+    lower_result                    lres{};
     v16::substrate::InspectArtifact inspect{};
-    auto* unit = compile_prim_unit(
-        *opt_g, env, cfg, v16::substrate::host_arch(), &lres, &metrics, &inspect);
+    auto*                           unit = compile_prim_unit(
+        *opt_g, env, cfg, v16::substrate::host_arch(), &lres, &metrics, &inspect
+    );
     assert(lres.ok() && unit != nullptr && unit->entry_ptrs[0] != nullptr);
     assert(metrics.hot_code_bytes > 0u && metrics.cold_code_bytes > 0u);
     assert(metrics.pc_loc_count > 0u && metrics.cutpoint_count == 1u);
 
     using loop_fn_t = int64_t (*)(int64_t, int64_t, int64_t);
-    const auto fn = reinterpret_cast<loop_fn_t>(unit->entry_ptrs[0]);
+    const auto fn   = reinterpret_cast<loop_fn_t>(unit->entry_ptrs[0]);
 
     // 1. In-range execution runs 100% natively in JIT loop with 0 deopts.
     assert(fn(100, 7, 10) == 170);
@@ -1163,12 +1173,12 @@ void test_lower_prim_native_loop_ovf_deopt_to_resume_boxed() {
 
     // 3. Verify sym_arena registration satisfies offline exporter bounds.
     v16::substrate::sym_record recs[16]{};
-    const size_t nrecs = v16::substrate::copy_sym_records(recs, 16u);
-    bool found_sym = false;
+    const size_t               nrecs     = v16::substrate::copy_sym_records(recs, 16u);
+    bool                       found_sym = false;
     for (size_t i = 0; i < nrecs; i += 1u) {
-        if (recs[i].qualname != nullptr &&
-            std::strcmp(recs[i].qualname, "prim_test_ovf_loop") == 0) {
-            found_sym = true;
+        if (recs[i].qualname != nullptr
+            && std::strcmp(recs[i].qualname, "prim_test_ovf_loop") == 0) {
+            found_sym         = true;
             const uint64_t sz = recs[i].end_pc - recs[i].start_pc;
             assert(sz > 0u);
             assert(recs[i].prologue_bytes <= recs[i].epilogue_offset);
@@ -1196,9 +1206,9 @@ mock_boxed_int make_mock_int(int64_t v, int64_t rc = 2) noexcept {
         return m;
     }
     const unsigned sign = (v < 0) ? 2u : 0u;
-    const uint64_t uv = (v < 0) ? (0ULL - static_cast<uint64_t>(v)) : static_cast<uint64_t>(v);
-    uint64_t rem = uv;
-    uintptr_t cnt = 0u;
+    const uint64_t uv   = (v < 0) ? (0ULL - static_cast<uint64_t>(v)) : static_cast<uint64_t>(v);
+    uint64_t       rem  = uv;
+    uintptr_t      cnt  = 0u;
     while (rem != 0ULL && cnt < 4u) {
         m.digits[cnt] = static_cast<uint32_t>(rem & ((1ULL << 30u) - 1ULL));
         rem >>= 30u;
@@ -1209,14 +1219,14 @@ mock_boxed_int make_mock_int(int64_t v, int64_t rc = 2) noexcept {
 }
 
 int64_t mock_unbox_3limb_slow(uint64_t raw_ptr, int32_t* ok_out) noexcept {
-    const auto* m = reinterpret_cast<const mock_boxed_int*>(raw_ptr);
+    const auto*     m   = reinterpret_cast<const mock_boxed_int*>(raw_ptr);
     const uintptr_t cnt = m->lv_tag >> 3u;
     if (cnt == 3u) {
-        const uint64_t mag = static_cast<uint64_t>(m->digits[0]) |
-            (static_cast<uint64_t>(m->digits[1]) << 30u) |
-            (static_cast<uint64_t>(m->digits[2]) << 60u);
+        const uint64_t mag = static_cast<uint64_t>(m->digits[0])
+                             | (static_cast<uint64_t>(m->digits[1]) << 30u)
+                             | (static_cast<uint64_t>(m->digits[2]) << 60u);
         if (mag <= static_cast<uint64_t>(INT64_MAX)) {
-            *ok_out = 1;
+            *ok_out        = 1;
             const bool neg = (m->lv_tag & 3u) == 2u;
             return neg ? -static_cast<int64_t>(mag) : static_cast<int64_t>(mag);
         }
@@ -1225,7 +1235,7 @@ int64_t mock_unbox_3limb_slow(uint64_t raw_ptr, int32_t* ok_out) noexcept {
     return 0;
 }
 
-uint32_t g_mock_dtor_calls = 0;
+uint32_t g_mock_dtor_calls      = 0;
 uint32_t g_mock_pmost_inc_calls = 0;
 uint32_t g_mock_pmost_dec_calls = 0;
 
@@ -1251,9 +1261,9 @@ uint32_t V16_PRESERVE_MOST mock_pmost_decref(uint64_t raw_ptr) noexcept {
 
 void test_lower_prim_unbox_2limb_rc_pmost_and_status_out_tuple() {
     dct8::lexical_scope scope;
-    compile_arena arena(scope);
-    prim_graph g(arena, 2u);
-    slot_ssa_builder ssa(g, 2u, 4u);
+    compile_arena       arena(scope);
+    prim_graph          g(arena, 2u);
+    slot_ssa_builder    ssa(g, 2u, 4u);
 
     // Function: pair_unbox_rc(a_obj: obj_ref, b_obj: obj_ref) -> (a + b: i64, a - b: i64)
     // Also exercises retain_ref + release_ref on a_obj and b_obj.
@@ -1266,7 +1276,7 @@ void test_lower_prim_unbox_2limb_rc_pmost_and_status_out_tuple() {
     const auto ub = ssa.emit().unbox<int64_t>({pb.id}, 0u);
     ssa.emit().release_ref(ra);
     ssa.emit().release_ref({pb.id});
-    const auto sum = ssa.emit().binary<int64_t>(binary_kind::add, ua, ub, ovf_policy::wrap);
+    const auto sum  = ssa.emit().binary<int64_t>(binary_kind::add, ua, ub, ovf_policy::wrap);
     const auto diff = ssa.emit().binary<int64_t>(binary_kind::sub, ua, ub, ovf_policy::wrap);
     const val<any_rep> rets[2] = {sum, diff};
     ssa.emit_return(rets);
@@ -1275,36 +1285,36 @@ void test_lower_prim_unbox_2limb_rc_pmost_and_status_out_tuple() {
     cutpoint_desc cp0{};
     assert(g.cutpoints.push_back(cp0));
 
-    uint8_t detached_flag = 0u;
+    uint8_t   detached_flag = 0u;
     lower_env env{};
-    env.int_layout.lv_tag_offset = static_cast<int16_t>(offsetof(mock_boxed_int, lv_tag));
+    env.int_layout.lv_tag_offset    = static_cast<int16_t>(offsetof(mock_boxed_int, lv_tag));
     env.int_layout.ob_digit0_offset = static_cast<int16_t>(offsetof(mock_boxed_int, digits));
-    env.int_layout.non_size_bits = 3u;
-    env.int_layout.sign_mask = 3u;
-    env.int_layout.digit_shift = 30u;
-    env.int_layout.enabled = 1u;
-    env.unbox_int_fn = mock_unbox_3limb_slow;
-    env.detached_flag_addr = &detached_flag;
+    env.int_layout.non_size_bits    = 3u;
+    env.int_layout.sign_mask        = 3u;
+    env.int_layout.digit_shift      = 30u;
+    env.int_layout.enabled          = 1u;
+    env.unbox_int_fn                = mock_unbox_3limb_slow;
+    env.detached_flag_addr          = &detached_flag;
 
     // Mode A: Free-threaded preserve_most RC contract + prim_status_out 2-tuple return.
     env.rc.is_free_threaded = 1u;
-    env.rc.incref_pmost = mock_pmost_incref;
-    env.rc.decref_pmost = mock_pmost_decref;
-    env.rc.decref_cabi = mock_cabi_decref;
+    env.rc.incref_pmost     = mock_pmost_incref;
+    env.rc.decref_pmost     = mock_pmost_decref;
+    env.rc.decref_cabi      = mock_cabi_decref;
 
     lower_config cfg{};
-    cfg.abi = entry_abi::prim_status_out;
+    cfg.abi          = entry_abi::prim_status_out;
     cfg.run_verifier = false;
-    cfg.qualname = "prim_test_unbox_tuple";
+    cfg.qualname     = "prim_test_unbox_tuple";
 
     lower_result lres{};
-    auto* unit = compile_prim_unit(g, env, cfg, v16::substrate::host_arch(), &lres);
+    auto*        unit = compile_prim_unit(g, env, cfg, v16::substrate::host_arch(), &lres);
     assert(lres.ok() && unit != nullptr);
 
     using status_fn_t = uint32_t (*)(uint64_t, uint64_t, prim_call_out*);
-    const auto fn = reinterpret_cast<status_fn_t>(unit->entry_ptrs[0]);
+    const auto fn     = reinterpret_cast<status_fn_t>(unit->entry_ptrs[0]);
 
-    g_mock_dtor_calls = 0u;
+    g_mock_dtor_calls      = 0u;
     g_mock_pmost_inc_calls = 0u;
     g_mock_pmost_dec_calls = 0u;
 
@@ -1318,9 +1328,9 @@ void test_lower_prim_unbox_2limb_rc_pmost_and_status_out_tuple() {
     for (const auto& pair : cases) {
         mock_boxed_int ma = make_mock_int(pair[0], 2);
         mock_boxed_int mb = make_mock_int(pair[1], 1);
-        prim_call_out out{};
-        const uint32_t st = fn(
-            reinterpret_cast<uint64_t>(&ma), reinterpret_cast<uint64_t>(&mb), &out);
+        prim_call_out  out{};
+        const uint32_t st
+            = fn(reinterpret_cast<uint64_t>(&ma), reinterpret_cast<uint64_t>(&mb), &out);
         assert(st == V16_STATUS_OK && out.status == V16_STATUS_OK);
         assert(out.rets[0].i64 == pair[0] + pair[1]);
         assert(out.rets[1].i64 == pair[0] - pair[1]);
@@ -1334,44 +1344,44 @@ void test_lower_prim_unbox_2limb_rc_pmost_and_status_out_tuple() {
     }
 
     // Detached unit flag triggers fast entry bailout with V16_STATUS_DETACHED.
-    detached_flag = 1u;
+    detached_flag     = 1u;
     mock_boxed_int m0 = make_mock_int(42, 2);
     mock_boxed_int m1 = make_mock_int(10, 2);
-    prim_call_out det_out{};
-    const uint32_t dst = fn(
-        reinterpret_cast<uint64_t>(&m0), reinterpret_cast<uint64_t>(&m1), &det_out);
+    prim_call_out  det_out{};
+    const uint32_t dst
+        = fn(reinterpret_cast<uint64_t>(&m0), reinterpret_cast<uint64_t>(&m1), &det_out);
     assert(dst == V16_STATUS_DETACHED && det_out.status == V16_STATUS_DETACHED);
     assert(m0.refcnt == 2 && m1.refcnt == 2);
 
     v16::substrate::release_unit_pin(unit);
 }
 
-int64_t mock_failing_direct_call(uint32_t target_id,
-                                 const uint64_t* args,
-                                 uint32_t argc,
-                                 int32_t* err_out) noexcept {
+uint32_t mock_failing_direct_call(
+    uint32_t target_id, const uint64_t* args, uint32_t argc, prim_call_out* out, void*
+) noexcept {
     assert(target_id == 77u && argc == 1u);
-    if (args[0] < 0ULL + 1ULL) {
-        *err_out = 1;
-        return 0;
+    if (args[0] < 1ULL) {
+        out->status = V16_STATUS_EXC;
+        return V16_STATUS_EXC;
     }
-    *err_out = 0;
-    return static_cast<int64_t>(args[0] * 3ULL);
+    out->status      = V16_STATUS_OK;
+    out->rets[0].i64 = static_cast<int64_t>(args[0] * 3ULL);
+    return V16_STATUS_OK;
 }
 
 void test_lower_prim_callee_exc_and_cross_isa_x86_64() {
     dct8::lexical_scope scope;
-    compile_arena arena(scope);
-    prim_graph g(arena, 2u);
-    slot_ssa_builder ssa(g, 2u, 4u);
+    compile_arena       arena(scope);
+    prim_graph          g(arena, 2u);
+    slot_ssa_builder    ssa(g, 2u, 4u);
 
     ssa.begin_block(0u);
     ssa.set_loc(4u, 30);
-    const auto p_owner = ssa.bind_entry_param(0u, val_rep::obj_ref);
-    const auto p_val = ssa.bind_entry_param(1u, val_rep::u64);
-    const auto sp = ssa.emit().span_acquire({p_owner.id}, 0u, 8u, 0u);
+    const auto         p_owner  = ssa.bind_entry_param(0u, val_rep::obj_ref);
+    const auto         p_val    = ssa.bind_entry_param(1u, val_rep::u64);
+    const auto         sp       = ssa.emit().span_acquire({p_owner.id}, 0u, 8u, 0u);
     const val<any_rep> cargs[1] = {p_val};
-    const auto res = ssa.emit().call_direct<int64_t>(77u, cargs, 0u);
+    const auto         res      = ssa.emit().call_direct<int64_t>(77u, cargs, 0u);
     ssa.emit().span_release(sp);
     const val<any_rep> rets[1] = {res};
     ssa.emit_return(rets);
@@ -1380,38 +1390,39 @@ void test_lower_prim_callee_exc_and_cross_isa_x86_64() {
     ssa.begin_block(1u);
     ssa.seal_block(1u);
     ssa.set_loc(20u, 33);
-    const auto c_handler = ssa.emit().constant<int64_t>(555);
-    const val<any_rep> hrets[1] = {c_handler};
+    const auto         c_handler = ssa.emit().constant<int64_t>(555);
+    const val<any_rep> hrets[1]  = {c_handler};
     ssa.emit_return(hrets);
     assert(ssa.finalize());
 
     cutpoint_desc cp0{};
-    cp0.cutpoint_id = 0u;
-    cp0.resume_prim_pc = res.id;
-    cp0.bc_offset = 4u;
+    cp0.cutpoint_id      = 0u;
+    cp0.resume_prim_pc   = res.id;
+    cp0.bc_offset        = 4u;
     cp0.active_span_mask = 1u;
     assert(g.cutpoints.push_back(cp0));
 
     exc_range er{};
     er.start_bc_offset = 0u;
-    er.end_bc_offset = 16u;
-    er.handler_bb_id = 1u;
+    er.end_bc_offset   = 16u;
+    er.handler_bb_id   = 1u;
     assert(g.exc_ranges.push_back(er));
 
     lower_env env{};
-    env.direct_call_i64_fn = mock_failing_direct_call;
+    env.direct_call_fn = mock_failing_direct_call;
 
     lower_config cfg{};
-    cfg.abi = entry_abi::prim_status_out;
+    cfg.abi          = entry_abi::prim_status_out;
     cfg.run_verifier = false;
-    cfg.qualname = "prim_test_callee_exc";
+    cfg.qualname     = "prim_test_callee_exc";
 
     // Cross-ISA X86_64 verification on ARM64 host.
-    lower_result x64_res{};
-    compile_metrics x64_metrics{};
+    lower_result                    x64_res{};
+    compile_metrics                 x64_metrics{};
     v16::substrate::InspectArtifact x64_insp{};
-    auto* x64_unit = compile_prim_unit(
-        g, env, cfg, v16::substrate::TargetArch::X86_64, &x64_res, &x64_metrics, &x64_insp);
+    auto*                           x64_unit = compile_prim_unit(
+        g, env, cfg, v16::substrate::TargetArch::X86_64, &x64_res, &x64_metrics, &x64_insp
+    );
     assert(x64_res.ok());
     assert(x64_metrics.hot_code_bytes > 0u && x64_metrics.cold_code_bytes > 0u);
     assert(!x64_insp.disasm.empty());
@@ -1423,10 +1434,10 @@ void test_lower_prim_callee_exc_and_cross_isa_x86_64() {
 
     // Native host execution: success path vs V16_FAULT_CALLEE_EXC unwind into resume_boxed.
     lower_result hres{};
-    auto* unit = compile_prim_unit(g, env, cfg, v16::substrate::host_arch(), &hres);
+    auto*        unit = compile_prim_unit(g, env, cfg, v16::substrate::host_arch(), &hres);
     assert(hres.ok() && unit != nullptr);
 
-    using fn_t = uint32_t (*)(uint64_t, uint64_t, prim_call_out*);
+    using fn_t    = uint32_t (*)(uint64_t, uint64_t, prim_call_out*);
     const auto fn = reinterpret_cast<fn_t>(unit->entry_ptrs[0]);
 
     prim_call_out ok_out{};
@@ -1442,11 +1453,11 @@ void test_lower_prim_callee_exc_and_cross_isa_x86_64() {
     step_cursor cur{};
     cur.fault_kind = exc_out.fault_kind;
     mock_host_state st{};
-    resume_host host{};
-    host.ctx = &st;
-    host.on_release_span = mock_release_span;
-    host.on_host_prim = mock_host_prim;
-    host.on_return = ovf_return_cb;
+    resume_host     host{};
+    host.ctx               = &st;
+    host.on_release_span   = mock_release_span;
+    host.on_host_prim      = mock_host_prim;
+    host.on_return         = ovf_return_cb;
     const resume_result rr = resume_boxed(g, cur, g.cutpoints[exc_out.cutpoint_id], host, nullptr);
     assert(rr.status == resume_status::returned && rr.obj_ref == 555ULL);
     assert(st.callee_runs == 0u && st.span_rel_cnt[0] == 1u);
@@ -1463,28 +1474,28 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
     // 1. Mutually-exclusive region_branch arms owning the same box(7) must emit 0 retain_ref.
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 1u);
-        graph_builder b(g);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 1u);
+        graph_builder       b(g);
         assert(g.ensure_block(2u));
         prim_node p0{};
-        p0.op = static_cast<uint8_t>(prim_op::constant);
-        p0.rep = val_rep::bool_;
-        p0.subop = static_cast<uint8_t>(const_kind::block_param);
+        p0.op                  = static_cast<uint8_t>(prim_op::constant);
+        p0.rep                 = val_rep::bool_;
+        p0.subop               = static_cast<uint8_t>(const_kind::block_param);
         const uint32_t flag_id = g.add_node(p0, {0u, 1});
         assert(g.blocks[0u].params.push(arena, flag_id));
 
         prim_node p2{};
-        p2.op = static_cast<uint8_t>(prim_op::constant);
-        p2.rep = val_rep::obj_ref;
-        p2.subop = static_cast<uint8_t>(const_kind::block_param);
-        p2.aux_id = 2u;
+        p2.op                = static_cast<uint8_t>(prim_op::constant);
+        p2.rep               = val_rep::obj_ref;
+        p2.subop             = static_cast<uint8_t>(const_kind::block_param);
+        p2.aux_id            = 2u;
         const uint32_t jp_id = g.add_node(p2, {0u, 1});
         assert(g.blocks[2u].params.push(arena, jp_id));
 
         b.set_block(0u);
-        const auto c7 = b.constant<int64_t>(7);
-        const auto bx = b.box<int64_t>(c7);
+        const auto         c7    = b.constant<int64_t>(7);
+        const auto         bx    = b.box<int64_t>(c7);
         const val<any_rep> a2[1] = {bx};
         b.region_branch({flag_id}, 1u, 2u, {}, a2);
 
@@ -1505,9 +1516,9 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
     // 2. Branch arm trampoline isolation (retain_ref + Edge-Kill release_ref) & Theorem 2 guard.
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 2u);
-        slot_ssa_builder ssa(g, 2u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 2u);
+        slot_ssa_builder    ssa(g, 2u);
         ssa.begin_block(0u);
         const auto flag = ssa.bind_entry_param(0u, val_rep::bool_);
         const auto arg  = ssa.bind_entry_param(1u, val_rep::obj_ref);
@@ -1528,7 +1539,7 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
 
         ssa.begin_block(3u);
         ssa.seal_block(3u);
-        const auto res = ssa.pop_eval(3u);
+        const auto         res    = ssa.pop_eval(3u);
         const val<any_rep> ret[1] = {res};
         ssa.emit_return(ret);
         assert(ssa.finalize());
@@ -1554,14 +1565,14 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
     // Theorem 2 negative control: dead non-leaf call_direct result after side effect -> rejected!
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 1u);
-        slot_ssa_builder ssa(g, 1u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 1u);
+        slot_ssa_builder    ssa(g, 1u);
         ssa.begin_block(0u);
         const auto obj = ssa.bind_entry_param(0u, val_rep::obj_ref);
         const auto v1  = ssa.emit().constant<int64_t>(1);
         ssa.emit().store_field<int64_t>({obj.id}, 0u, v1);
-        (void)ssa.emit().call_direct<obj_ref>(5u, {}, 0u); // Non-leaf owned result goes unused!
+        (void)ssa.emit().call_direct<obj_ref>(5u, {}, 0u);   // Non-leaf owned result goes unused!
         ssa.emit_return();
         assert(ssa.finalize());
         assert(materialize_ownership(g, false, nullptr));
@@ -1571,9 +1582,9 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
     // 3. Two read_local borrow_pin projections of the same owned box share owner_root.
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 1u);
-        slot_ssa_builder ssa(g, 1u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 1u);
+        slot_ssa_builder    ssa(g, 1u);
         ssa.begin_block(0u);
         const auto c42 = ssa.emit().constant<int64_t>(42);
         const auto bx  = ssa.emit().box<int64_t>(c42);
@@ -1594,9 +1605,9 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
     // 4. const_kind::unbound must not collapse with literal 0 on `if flag: x = 0`.
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 2u);
-        slot_ssa_builder ssa(g, 2u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 2u);
+        slot_ssa_builder    ssa(g, 2u);
         ssa.begin_block(0u);
         const auto flag = ssa.bind_entry_param(0u, val_rep::bool_);
         ssa.emit_branch({flag.id}, 1u, 2u);
@@ -1613,9 +1624,9 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
 
         ssa.begin_block(3u);
         ssa.seal_block(3u);
-        const auto rd   = ssa.read_local(3u, 1u, val_rep::i64);
-        const auto c1   = ssa.emit().constant<int64_t>(1);
-        const auto plus = ssa.emit().binary<int64_t>(binary_kind::add, {rd.id}, c1);
+        const auto         rd     = ssa.read_local(3u, 1u, val_rep::i64);
+        const auto         c1     = ssa.emit().constant<int64_t>(1);
+        const auto         plus   = ssa.emit().binary<int64_t>(binary_kind::add, {rd.id}, c1);
         const val<any_rep> ret[1] = {plus};
         ssa.emit_return(ret);
         assert(ssa.finalize());
@@ -1633,9 +1644,9 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
     // 5. coerce_edge_val on region_branch splits critical edge instead of boxing in pred_bb.
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 3u);
-        slot_ssa_builder ssa(g, 3u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 3u);
+        slot_ssa_builder    ssa(g, 3u);
         ssa.begin_block(0u);
         const auto flag = ssa.bind_entry_param(0u, val_rep::bool_);
         const auto obj0 = ssa.bind_entry_param(1u, val_rep::obj_ref);
@@ -1651,7 +1662,7 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
 
         ssa.begin_block(2u);
         ssa.seal_block(2u);
-        const auto merged = ssa.read_local(2u, 2u, val_rep::obj_ref);
+        const auto         merged = ssa.read_local(2u, 2u, val_rep::obj_ref);
         const val<any_rep> ret[1] = {merged};
         ssa.emit_return(ret);
         assert(ssa.finalize());
@@ -1667,9 +1678,9 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
     // 6. Eval stack depth mismatch across incoming edges or set_entry_eval_depth fails finalize().
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 1u);
-        slot_ssa_builder ssa(g, 1u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 1u);
+        slot_ssa_builder    ssa(g, 1u);
         ssa.begin_block(0u);
         const auto flag = ssa.bind_entry_param(0u, val_rep::bool_);
         ssa.emit_branch({flag.id}, 1u, 2u);
@@ -1695,9 +1706,9 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
     // 7. Typed SSA guard_epoch: LICM hoists invariant SSA RHS only, plus native lowering & deopt.
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 3u);
-        slot_ssa_builder ssa(g, 3u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 3u);
+        slot_ssa_builder    ssa(g, 3u);
         ssa.begin_block(0u);
         const auto p_obj = ssa.bind_entry_param(0u, val_rep::obj_ref);
         const auto p_ep  = ssa.bind_entry_param(1u, val_rep::u64);
@@ -1709,8 +1720,8 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
 
         ssa.begin_block(1u);
         const auto cur_k = ssa.read_local(1u, 2u, val_rep::u64);
-        ssa.emit().guard_epoch({p_obj.id}, 0u, val<uint64_t>{p_ep.id}, 0u);  // Loop-invariant!
-        ssa.emit().guard_epoch({p_obj.id}, 0u, val<uint64_t>{cur_k.id}, 1u); // Loop-varying!
+        ssa.emit().guard_epoch({p_obj.id}, 0u, val<uint64_t>{p_ep.id}, 0u);    // Loop-invariant!
+        ssa.emit().guard_epoch({p_obj.id}, 0u, val<uint64_t>{cur_k.id}, 1u);   // Loop-varying!
         const auto nxt_k = ssa.emit().binary<uint64_t>(binary_kind::add, {cur_k.id}, c1);
         ssa.write_local(1u, 2u, nxt_k);
         const auto more = ssa.emit().compare<uint64_t>(cmp_pred::lt, nxt_k, c10);
@@ -1729,14 +1740,14 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
     // Native execution of SSA guard_epoch(base, 0, exp_epoch_val, 0).
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 2u);
-        slot_ssa_builder ssa(g, 2u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 2u);
+        slot_ssa_builder    ssa(g, 2u);
         ssa.begin_block(0u);
         const auto p_obj = ssa.bind_entry_param(0u, val_rep::obj_ref);
         const auto p_exp = ssa.bind_entry_param(1u, val_rep::u64);
         ssa.emit().guard_epoch({p_obj.id}, 0u, val<uint64_t>{p_exp.id}, 0u);
-        const auto pay = ssa.emit().load_field<int64_t>({p_obj.id}, 1u);
+        const auto         pay    = ssa.emit().load_field<int64_t>({p_obj.id}, 1u);
         const val<any_rep> ret[1] = {pay};
         ssa.emit_return(ret);
         assert(ssa.finalize());
@@ -1753,7 +1764,7 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
         lower_env env{};
         env.fields = fds;
         lower_config cfg{};
-        cfg.abi = entry_abi::prim_status_out;
+        cfg.abi      = entry_abi::prim_status_out;
         cfg.qualname = "prim_test_ssa_guard_epoch";
 
         lower_result x64_res{};
@@ -1762,20 +1773,24 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
         if (x64_u != nullptr) v16::substrate::release_unit_pin(x64_u);
 
         lower_result hres{};
-        auto* unit = compile_prim_unit(g, env, cfg, v16::substrate::host_arch(), &hres);
+        auto*        unit = compile_prim_unit(g, env, cfg, v16::substrate::host_arch(), &hres);
         assert(hres.ok() && unit != nullptr);
-        using fn_t = uint32_t (*)(uint64_t, uint64_t, prim_call_out*);
+        using fn_t    = uint32_t (*)(uint64_t, uint64_t, prim_call_out*);
         const auto fn = reinterpret_cast<fn_t>(unit->entry_ptrs[0]);
 
         mock_epoch_box box_inst{0x123456789ABCDEF0ULL, 4242};
-        prim_call_out ok_out{};
-        assert(fn(reinterpret_cast<uint64_t>(&box_inst), 0x123456789ABCDEF0ULL, &ok_out) ==
-               V16_STATUS_OK);
+        prim_call_out  ok_out{};
+        assert(
+            fn(reinterpret_cast<uint64_t>(&box_inst), 0x123456789ABCDEF0ULL, &ok_out)
+            == V16_STATUS_OK
+        );
         assert(ok_out.rets[0].i64 == 4242);
 
         prim_call_out bad_out{};
-        assert(fn(reinterpret_cast<uint64_t>(&box_inst), 0x123456789ABCDEF1ULL, &bad_out) ==
-               V16_STATUS_EXC);
+        assert(
+            fn(reinterpret_cast<uint64_t>(&box_inst), 0x123456789ABCDEF1ULL, &bad_out)
+            == V16_STATUS_EXC
+        );
         assert(bad_out.cutpoint_id == 0u && bad_out.fault_kind == V16_FAULT_NONE);
         v16::substrate::release_unit_pin(unit);
     }
@@ -1783,9 +1798,9 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
     // 8. Unreachable single-entry loop (`return; while cond: pass; return x`) terminates cleanly.
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 2u);
-        slot_ssa_builder ssa(g, 2u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 2u);
+        slot_ssa_builder    ssa(g, 2u);
         ssa.begin_block(0u);
         const auto cond = ssa.bind_entry_param(1u, val_rep::bool_);
         ssa.emit_return();
@@ -1810,15 +1825,16 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
     // 9. Scalar unbound sentinel joined into obj_ref block param stays unbound(obj_ref), never box.
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 2u);
-        slot_ssa_builder ssa(g, 2u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 2u);
+        slot_ssa_builder    ssa(g, 2u);
 
         ssa.begin_block(0u);
-        const auto flag = ssa.bind_entry_param(0u, val_rep::bool_);
+        const auto flag    = ssa.bind_entry_param(0u, val_rep::bool_);
         const auto pre_unb = ssa.read_local(0u, 1u, val_rep::i64);
-        assert(static_cast<const_kind>(g.nodes[g.nodes[pre_unb.id].lhs].subop) ==
-               const_kind::unbound);
+        assert(
+            static_cast<const_kind>(g.nodes[g.nodes[pre_unb.id].lhs].subop) == const_kind::unbound
+        );
         ssa.emit_branch({flag.id}, 1u, 2u);
 
         ssa.begin_block(1u);
@@ -1830,7 +1846,7 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
 
         ssa.begin_block(2u);
         ssa.seal_block(2u);
-        const auto joined = ssa.read_local(2u, 1u, val_rep::obj_ref);
+        const auto         joined = ssa.read_local(2u, 1u, val_rep::obj_ref);
         const val<any_rep> ret[1] = {joined};
         ssa.emit_return(ret);
         assert(ssa.finalize());
@@ -1843,8 +1859,8 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
         }
         assert(box_cnt == 1u);
         const cfg_edge false_edge = g.blocks[2u].in_edges.data[0];
-        const uint32_t false_arg =
-            g.blocks[false_edge.pred_bb].edge_args[false_edge.branch_arm].data[0];
+        const uint32_t false_arg
+            = g.blocks[false_edge.pred_bb].edge_args[false_edge.branch_arm].data[0];
         assert(g.nodes[false_arg].rep == val_rep::obj_ref);
         assert(static_cast<const_kind>(g.nodes[false_arg].subop) == const_kind::unbound);
     }
@@ -1852,27 +1868,35 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
     // 10. Dead block param retains across stealing call; pre-released owned arg is rejected.
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 1u);
-        slot_ssa_builder ssa(g, 1u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 1u);
+        slot_ssa_builder    ssa(g, 1u);
         ssa.begin_block(0u);
-        const auto c7 = ssa.emit().constant<int64_t>(7);
-        const auto owned = ssa.emit().box<int64_t>(c7);
+        const auto         c7       = ssa.emit().constant<int64_t>(7);
+        const auto         owned    = ssa.emit().box<int64_t>(c7);
         const val<any_rep> cargs[1] = {{owned.id}};
-        const auto cid =
-            ssa.emit().call_frame_pure<int64_t>(0u, pure_call_eff::pure_total, cargs);
+        const auto cid = ssa.emit().call_frame_pure<int64_t>(0u, pure_call_eff::pure_total, cargs);
         g.nodes[cid.id].policy |= CALL_STEALS_ARG_REFS;
         ssa.write_local(0u, 0u, owned);
         ssa.emit_jump(1u);
 
         ssa.begin_block(1u);
         const uint32_t dead_pid = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::obj_ref,
-                      static_cast<uint8_t>(const_kind::block_param), 0u, 1u, 0u, 0u, 0u},
-            {0u, V16_NO_LINE});
+            prim_node{
+                static_cast<uint8_t>(prim_op::constant),
+                val_rep::obj_ref,
+                static_cast<uint8_t>(const_kind::block_param),
+                0u,
+                1u,
+                0u,
+                0u,
+                0u
+            },
+            {0u, V16_NO_LINE}
+        );
         assert(g.blocks[1u].params.push(arena, dead_pid));
         assert(g.blocks[0u].edge_args[0].push(arena, owned.id));
-        auto& jn = g.nodes[g.blocks[0u].insts.data[g.blocks[0u].insts.size - 1u]];
+        auto& jn     = g.nodes[g.blocks[0u].insts.data[g.blocks[0u].insts.size - 1u]];
         jn.extra_u16 = 1u;
         ssa.seal_block(1u);
         ssa.emit_return();
@@ -1882,11 +1906,11 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
     }
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 0u);
-        slot_ssa_builder ssa(g, 0u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 0u);
+        slot_ssa_builder    ssa(g, 0u);
         ssa.begin_block(0u);
-        const auto c7 = ssa.emit().constant<int64_t>(7);
+        const auto c7    = ssa.emit().constant<int64_t>(7);
         const auto owned = ssa.emit().box<int64_t>(c7);
         ssa.emit().release_ref(owned);
         const val<any_rep> ret[1] = {{owned.id}};
@@ -1898,17 +1922,26 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
     // 11. OOM-safe split_branch_edge leaves edge_args intact; verify_graph checks guard_epoch u64.
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 1u);
-        slot_ssa_builder ssa(g, 1u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 1u);
+        slot_ssa_builder    ssa(g, 1u);
         ssa.begin_block(0u);
         const auto cond = ssa.bind_entry_param(0u, val_rep::bool_);
         ssa.emit_branch({cond.id}, 1u, 2u);
         ssa.begin_block(1u);
         const uint32_t p1 = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
-                      static_cast<uint8_t>(const_kind::block_param), 0u, 1u, 0u, 0u, 0u},
-            {0u, V16_NO_LINE});
+            prim_node{
+                static_cast<uint8_t>(prim_op::constant),
+                val_rep::i64,
+                static_cast<uint8_t>(const_kind::block_param),
+                0u,
+                1u,
+                0u,
+                0u,
+                0u
+            },
+            {0u, V16_NO_LINE}
+        );
         assert(g.blocks[1u].params.push(arena, p1));
         const auto c1 = ssa.emit().constant<int64_t>(1);
         assert(g.blocks[0u].edge_args[0].push(arena, c1.id));
@@ -1927,9 +1960,9 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
     }
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 2u);
-        slot_ssa_builder ssa(g, 2u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 2u);
+        slot_ssa_builder    ssa(g, 2u);
         ssa.begin_block(0u);
         const auto p_obj = ssa.bind_entry_param(0u, val_rep::obj_ref);
         const auto p_i32 = ssa.bind_entry_param(1u, val_rep::i32);
@@ -1941,17 +1974,15 @@ void test_fix2_ownership_and_ssa_builder_regressions() {
         for (uint32_t id : g.blocks[0u].insts.span()) {
             if (static_cast<prim_op>(g.nodes[id].op) == prim_op::guard_epoch) {
                 g.nodes[id].subop = static_cast<uint8_t>(epoch_rhs_kind::ssa_u64);
-                g.nodes[id].rhs = p_i32.id;
+                g.nodes[id].rhs   = p_i32.id;
             }
         }
         assert(verify_graph(g).err == verify_err::edge_arity_or_rep_mismatch);
     }
 }
 
-uint64_t dummy_cabi_helper_i64(uint64_t a, uint64_t b) noexcept { return a + b; }
-uint64_t V16_PRESERVE_MOST dummy_pmost_helper_i64(uint64_t a, uint64_t b) noexcept {
-    return a ^ b;
-}
+uint64_t                   dummy_cabi_helper_i64(uint64_t a, uint64_t b) noexcept { return a + b; }
+uint64_t V16_PRESERVE_MOST dummy_pmost_helper_i64(uint64_t a, uint64_t b) noexcept { return a ^ b; }
 
 void test_fix3_recovery_stepping_lifo_and_spill_validator() {
     static_assert(V16_ABI_VERSION == 1903u);
@@ -1963,8 +1994,8 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
     // ext_locals virt field base, observer handoff suppression, and outer exc_range fallback.
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 24u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 24u);
 
         // bb0: two alloc_virt aliases (id=3) -> jump bb1
         // bb1: dynamic alloc_virt (id=5) + deopt_continue (bc=12, covered by inner & outer)
@@ -1974,51 +2005,101 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
         assert(g.ensure_block(bb3));
 
         const uint32_t av0 = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::alloc_virt), val_rep::obj_ref,
-                      0u, 0u, 0u, 0u, 0u, 3u},
-            {4u, 10});
+            prim_node{
+                static_cast<uint8_t>(prim_op::alloc_virt), val_rep::obj_ref, 0u, 0u, 0u, 0u, 0u, 3u
+            },
+            {4u, 10}
+        );
         const uint32_t av1 = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::alloc_virt), val_rep::obj_ref,
-                      0u, 0u, 0u, 0u, 0u, 3u},
-            {6u, 10});
+            prim_node{
+                static_cast<uint8_t>(prim_op::alloc_virt), val_rep::obj_ref, 0u, 0u, 0u, 0u, 0u, 3u
+            },
+            {6u, 10}
+        );
         const uint32_t j01 = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::region_jump), val_rep::void_,
-                      0u, 0u, static_cast<uint16_t>(bb1), 0u, 0u, 0u},
-            {8u, 11});
+            prim_node{
+                static_cast<uint8_t>(prim_op::region_jump),
+                val_rep::void_,
+                0u,
+                0u,
+                static_cast<uint16_t>(bb1),
+                0u,
+                0u,
+                0u
+            },
+            {8u, 11}
+        );
         assert(g.blocks[bb0].insts.push(arena, av0));
         assert(g.blocks[bb0].insts.push(arena, av1));
         assert(g.blocks[bb0].insts.push(arena, j01));
 
         const uint32_t av5 = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::alloc_virt), val_rep::obj_ref,
-                      0u, 0u, 0u, 0u, 0u, 5u},
-            {10u, 12});
+            prim_node{
+                static_cast<uint8_t>(prim_op::alloc_virt), val_rep::obj_ref, 0u, 0u, 0u, 0u, 0u, 5u
+            },
+            {10u, 12}
+        );
         const uint32_t dc1 = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::deopt_continue), val_rep::void_,
-                      static_cast<uint8_t>(V16_FAULT_CALLEE_EXC), 0u, 0u, 0u, 0u, 0u},
-            {12u, 13});
+            prim_node{
+                static_cast<uint8_t>(prim_op::deopt_continue),
+                val_rep::void_,
+                static_cast<uint8_t>(V16_FAULT_CALLEE_EXC),
+                0u,
+                0u,
+                0u,
+                0u,
+                0u
+            },
+            {12u, 13}
+        );
         assert(g.blocks[bb1].insts.push(arena, av5));
         assert(g.blocks[bb1].insts.push(arena, dc1));
 
         val_slot c111{};
-        c111.u64 = 111ULL;
+        c111.u64            = 111ULL;
         const uint32_t n111 = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::u64,
-                      static_cast<uint8_t>(const_kind::literal), 0u, 0u, 0u,
-                      g.intern_const(c111, val_rep::u64), 0u},
-            {20u, 20});
+            prim_node{
+                static_cast<uint8_t>(prim_op::constant),
+                val_rep::u64,
+                static_cast<uint8_t>(const_kind::literal),
+                0u,
+                0u,
+                0u,
+                g.intern_const(c111, val_rep::u64),
+                0u
+            },
+            {20u, 20}
+        );
         const uint32_t r2 = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::region_jump), val_rep::void_,
-                      0u, 0u, PRIM_RETURN_BB, 0u, 0u, 0u},
-            {22u, 20});
+            prim_node{
+                static_cast<uint8_t>(prim_op::region_jump),
+                val_rep::void_,
+                0u,
+                0u,
+                PRIM_RETURN_BB,
+                0u,
+                0u,
+                0u
+            },
+            {22u, 20}
+        );
         assert(g.blocks[bb2].insts.push(arena, n111));
         assert(g.blocks[bb2].insts.push(arena, r2));
         assert(g.blocks[bb2].edge_args[0].push(arena, n111));
 
         const uint32_t r3 = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::region_jump), val_rep::void_,
-                      0u, 0u, PRIM_RETURN_BB, 0u, 0u, 0u},
-            {30u, 30});
+            prim_node{
+                static_cast<uint8_t>(prim_op::region_jump),
+                val_rep::void_,
+                0u,
+                0u,
+                PRIM_RETURN_BB,
+                0u,
+                0u,
+                0u
+            },
+            {30u, 30}
+        );
         assert(g.blocks[bb3].insts.push(arena, r3));
         assert(g.blocks[bb3].edge_args[0].push(arena, av0));
         assert(g.blocks[bb3].edge_args[0].push(arena, av1));
@@ -2029,68 +2110,73 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
         // to the enclosing finally handler bb3 via bb2's head bc_offset!
         exc_range er_in{};
         er_in.start_bc_offset = 10u;
-        er_in.end_bc_offset = 16u;
-        er_in.handler_bb_id = bb2;
+        er_in.end_bc_offset   = 16u;
+        er_in.handler_bb_id   = bb2;
         exc_range er_out{};
         er_out.start_bc_offset = 20u;
-        er_out.end_bc_offset = 28u;
-        er_out.handler_bb_id = bb3;
+        er_out.end_bc_offset   = 28u;
+        er_out.handler_bb_id   = bb3;
         assert(g.exc_ranges.push_back(er_in));
         assert(g.exc_ranges.push_back(er_out));
 
         struct HostCtx {
-            uint32_t mat_calls = 0u;
+            uint32_t mat_calls     = 0u;
             uint32_t span_rel_mask = 0u;
-            int bb1_verdict = 1;
-            int bb2_verdict = -1;
-            int bb3_verdict = 0;
-            uint64_t seen_ext0 = 0ULL;
-            uint64_t seen_ext1 = 0ULL;
+            int      bb1_verdict   = 1;
+            int      bb2_verdict   = -1;
+            int      bb3_verdict   = 0;
+            uint64_t seen_ext0     = 0ULL;
+            uint64_t seen_ext1     = 0ULL;
         } hctx{};
 
         uint64_t vhandles[64]{};
         val_slot ext_slots[8]{};
-        uint8_t ext_assigned[8]{};
+        uint8_t  ext_assigned[8]{};
         ext_slots[4].u64 = 0x1111ULL;
         ext_slots[5].u64 = 0x2222ULL;
-        ext_assigned[4] = 1u;
-        ext_assigned[5] = 1u;
+        ext_assigned[4]  = 1u;
+        ext_assigned[5]  = 1u;
 
         step_cursor cur{};
-        cur.ext_locals = ext_slots;
-        cur.ext_assigned = ext_assigned;
+        cur.ext_locals       = ext_slots;
+        cur.ext_assigned     = ext_assigned;
         cur.ext_locals_count = 8u;
 
         virt_obj_plan vplan{};
         vplan.virt_obj_id = 3u;
-        vplan.field_start = V16_HOT_SLOTS + 4u; // slot 20 -> ext_locals[4..5]
+        vplan.field_start = V16_HOT_SLOTS + 4u;   // slot 20 -> ext_locals[4..5]
         vplan.field_count = 2u;
 
         cutpoint_desc cp0{};
-        cp0.resume_prim_pc = j01;
-        cp0.bc_offset = 8u;
+        cp0.resume_prim_pc   = j01;
+        cp0.bc_offset        = 8u;
         cp0.active_span_mask = 0x3u;
-        cp0.virt_obj_count = 1u;
-        cp0.virt_plans = &vplan;
+        cp0.virt_obj_count   = 1u;
+        cp0.virt_plans       = &vplan;
 
         resume_host host{};
-        host.ctx = &hctx;
+        host.ctx          = &hctx;
         host.virt_handles = vhandles;
-        host.on_materialize_virt = [](void* raw, const virt_obj_plan& pl,
-                                      const val_slot* fields, uint64_t* out_h) noexcept -> int {
+        host.on_materialize_virt
+            = [](
+                  void* raw, const virt_obj_plan& pl, const val_slot* fields, uint64_t* out_h
+              ) noexcept -> int {
             auto* c = static_cast<HostCtx*>(raw);
             c->mat_calls += 1u;
             if (fields == nullptr || pl.virt_obj_id != 3u) return -1;
             c->seen_ext0 = fields[0].u64;
             c->seen_ext1 = fields[1].u64;
-            *out_h = 0xABC00003ULL;
+            *out_h       = 0xABC00003ULL;
             return 0;
         };
         host.on_release_span = [](void* raw, uint8_t s, step_cursor*) noexcept {
             static_cast<HostCtx*>(raw)->span_rel_mask |= (1u << s);
         };
-        host.on_host_prim = [](void*, uint32_t nid, const prim_node& n,
-                               std::span<const uint32_t>, val_slot* sv,
+        host.on_host_prim = [](void*,
+                               uint32_t         nid,
+                               const prim_node& n,
+                               std::span<const uint32_t>,
+                               val_slot* sv,
                                step_cursor*) noexcept -> int {
             if (static_cast<prim_op>(n.op) == prim_op::alloc_virt && n.rhs == 5u) {
                 sv[nid].obj_ref = 0xDEF00005ULL;
@@ -2098,18 +2184,20 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
             }
             return -1;
         };
-        host.on_try_enter_block = [](void* raw, uint32_t bb_id,
-                                     const val_slot*, step_cursor*) noexcept -> int {
+        host.on_try_enter_block
+            = [](void* raw, uint32_t bb_id, const val_slot*, step_cursor*) noexcept -> int {
             const auto* c = static_cast<const HostCtx*>(raw);
             if (bb_id == 1u) return c->bb1_verdict;
             if (bb_id == 2u) return c->bb2_verdict;
             if (bb_id == 3u) return c->bb3_verdict;
             return 0;
         };
-        host.on_return = [](void*, std::span<const val_slot> rv,
-                            std::span<const val_rep>, uint64_t* out) noexcept -> int {
-            if (rv.size() == 3u && rv[0].obj_ref == 0xABC00003ULL &&
-                rv[1].obj_ref == 0xABC00003ULL && rv[2].obj_ref == 0xDEF00005ULL) {
+        host.on_return
+            = [](
+                  void*, std::span<const val_slot> rv, std::span<const val_rep>, uint64_t* out
+              ) noexcept -> int {
+            if (rv.size() == 3u && rv[0].obj_ref == 0xABC00003ULL && rv[1].obj_ref == 0xABC00003ULL
+                && rv[2].obj_ref == 0xDEF00005ULL) {
                 *out = 777ULL;
                 return 0;
             }
@@ -2120,18 +2208,18 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
         // Observer active -> on_try_enter_block MUST be suppressed (`can_handoff == false`).
         step_observer obs{};
         obs.granularity = V16_STEP_LINE_CHANGE;
-        obs.on_step = [](void*, uint32_t, uint8_t, prim_loc, const step_cursor*) noexcept {
+        obs.on_step     = [](void*, uint32_t, uint8_t, prim_loc, const step_cursor*) noexcept {
             return V16_STEP_CONTINUE;
         };
         {
             step_cursor obs_cur = cur;
-            uint64_t obs_vh[64]{};
+            uint64_t    obs_vh[64]{};
             resume_host obs_host = host;
-            HostCtx obs_hctx{};
-            obs_hctx.bb1_verdict = 1;
-            obs_host.ctx = &obs_hctx;
+            HostCtx     obs_hctx{};
+            obs_hctx.bb1_verdict  = 1;
+            obs_host.ctx          = &obs_hctx;
             obs_host.virt_handles = obs_vh;
-            const auto obs_res = resume_boxed(g, obs_cur, cp0, obs_host, &obs);
+            const auto obs_res    = resume_boxed(g, obs_cur, cp0, obs_host, &obs);
             assert(obs_res.status == resume_status::returned && obs_res.obj_ref == 111ULL);
             assert(obs_hctx.span_rel_mask == 0x3u);
         }
@@ -2148,16 +2236,16 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
 
         // Negative control A1: re-entering with virt_materialized_mask != 0 and null virt_handles
         // fails closed and releases active spans.
-        cutpoint_desc cp1 = cp0;
+        cutpoint_desc cp1  = cp0;
         cp1.resume_prim_pc = av5;
-        cp1.bc_offset = 10u;
+        cp1.bc_offset      = 10u;
         {
             step_cursor bad_cur = cur;
-            HostCtx bad_hctx{};
-            resume_host bad_host = host;
-            bad_host.ctx = &bad_hctx;
+            HostCtx     bad_hctx{};
+            resume_host bad_host  = host;
+            bad_host.ctx          = &bad_hctx;
             bad_host.virt_handles = nullptr;
-            const auto bad_res = resume_boxed(g, bad_cur, cp1, bad_host, nullptr);
+            const auto bad_res    = resume_boxed(g, bad_cur, cp1, bad_host, nullptr);
             assert(bad_res.status == resume_status::raised);
             assert(bad_hctx.span_rel_mask == 0x3u);
             assert(bad_cur.active_span_mask == 0u);
@@ -2166,19 +2254,19 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
         // Negative control A2: boundary-straddling virt_obj_plan field span fails closed before
         // invoking on_materialize_virt with a null fields pointer.
         {
-            virt_obj_plan bad_plan = vplan;
-            bad_plan.field_start = V16_HOT_SLOTS - 1u;
-            bad_plan.field_count = 2u;
-            cutpoint_desc bad_cp = cp0;
-            bad_cp.virt_plans = &bad_plan;
-            step_cursor bad_cur = cur;
+            virt_obj_plan bad_plan         = vplan;
+            bad_plan.field_start           = V16_HOT_SLOTS - 1u;
+            bad_plan.field_count           = 2u;
+            cutpoint_desc bad_cp           = cp0;
+            bad_cp.virt_plans              = &bad_plan;
+            step_cursor bad_cur            = cur;
             bad_cur.virt_materialized_mask = 0ULL;
-            uint64_t bad_vh[64]{};
-            HostCtx bad_hctx{};
-            resume_host bad_host = host;
-            bad_host.ctx = &bad_hctx;
+            uint64_t    bad_vh[64]{};
+            HostCtx     bad_hctx{};
+            resume_host bad_host  = host;
+            bad_host.ctx          = &bad_hctx;
             bad_host.virt_handles = bad_vh;
-            const auto bad_res = resume_boxed(g, bad_cur, bad_cp, bad_host, nullptr);
+            const auto bad_res    = resume_boxed(g, bad_cur, bad_cp, bad_host, nullptr);
             assert(bad_res.status == resume_status::raised);
             assert(bad_hctx.mat_calls == 0u);
             assert(bad_hctx.span_rel_mask == 0x3u);
@@ -2189,17 +2277,17 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
         // and span_guard clears virt_materialized_mask on terminal exit.
         {
             cutpoint_desc eph_cp{};
-            eph_cp.resume_prim_pc = av5;
-            eph_cp.bc_offset = 10u;
+            eph_cp.resume_prim_pc   = av5;
+            eph_cp.bc_offset        = 10u;
             eph_cp.active_span_mask = 0x1u;
             step_cursor eph_cur{};
-            HostCtx eph_hctx{};
+            HostCtx     eph_hctx{};
             eph_hctx.bb1_verdict = 0;
-            eph_hctx.bb2_verdict = 1; // Requests at_block, MUST be blocked by dynamic alloc_virt!
+            eph_hctx.bb2_verdict = 1;   // Requests at_block, MUST be blocked by dynamic alloc_virt!
             resume_host eph_host = host;
-            eph_host.ctx = &eph_hctx;
+            eph_host.ctx         = &eph_hctx;
             eph_host.virt_handles = nullptr;
-            const auto eph_res = resume_boxed(g, eph_cur, eph_cp, eph_host, nullptr);
+            const auto eph_res    = resume_boxed(g, eph_cur, eph_cp, eph_host, nullptr);
             assert(eph_res.status == resume_status::returned && eph_res.obj_ref == 111ULL);
             assert(eph_cur.virt_materialized_mask == 0ULL);
             assert(eph_hctx.span_rel_mask == 0x1u);
@@ -2208,11 +2296,11 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
         // Trip 2: re-enter at bb1 head with entry_is_post_call=true, bb1 stays boxed (0),
         // dynamic alloc_virt(5) populates vhandles[5], deopt_continue unwinds: bb2 refuses (-1) ->
         // chains via disjoint range [20, 28) to outer handler bb3 (0), and releases spans!
-        hctx.bb1_verdict = 0;
-        hctx.bb2_verdict = -1;
-        hctx.bb3_verdict = 0;
+        hctx.bb1_verdict        = 0;
+        hctx.bb2_verdict        = -1;
+        hctx.bb3_verdict        = 0;
         host.entry_is_post_call = true;
-        const auto r_trip2 = resume_boxed(g, cur, cp1, host, nullptr);
+        const auto r_trip2      = resume_boxed(g, cur, cp1, host, nullptr);
         assert(r_trip2.status == resume_status::returned && r_trip2.obj_ref == 777ULL);
         assert(hctx.mat_calls == 1u);
         assert(vhandles[5] == 0xDEF00005ULL);
@@ -2224,27 +2312,54 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
     // Suite B: >32 block params (40 params) x 50,000 backedge trips with 0 resume_g.arena growth.
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 0u);
-        const uint32_t bb_loop = 1u;
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 0u);
+        const uint32_t      bb_loop = 1u;
         assert(g.ensure_block(bb_loop));
 
         val_slot c0{}, c1{}, clim{};
-        c0.i64 = 0;
-        c1.i64 = 1;
-        clim.i64 = 50000;
+        c0.i64            = 0;
+        c1.i64            = 1;
+        clim.i64          = 50000;
         const uint32_t n0 = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
-                      static_cast<uint8_t>(const_kind::literal), 0u, 0u, 0u,
-                      g.intern_const(c0, val_rep::i64), 0u}, {0u, 1});
+            prim_node{
+                static_cast<uint8_t>(prim_op::constant),
+                val_rep::i64,
+                static_cast<uint8_t>(const_kind::literal),
+                0u,
+                0u,
+                0u,
+                g.intern_const(c0, val_rep::i64),
+                0u
+            },
+            {0u, 1}
+        );
         const uint32_t n1 = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
-                      static_cast<uint8_t>(const_kind::literal), 0u, 0u, 0u,
-                      g.intern_const(c1, val_rep::i64), 0u}, {0u, 1});
+            prim_node{
+                static_cast<uint8_t>(prim_op::constant),
+                val_rep::i64,
+                static_cast<uint8_t>(const_kind::literal),
+                0u,
+                0u,
+                0u,
+                g.intern_const(c1, val_rep::i64),
+                0u
+            },
+            {0u, 1}
+        );
         const uint32_t nlim = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
-                      static_cast<uint8_t>(const_kind::literal), 0u, 0u, 0u,
-                      g.intern_const(clim, val_rep::i64), 0u}, {0u, 1});
+            prim_node{
+                static_cast<uint8_t>(prim_op::constant),
+                val_rep::i64,
+                static_cast<uint8_t>(const_kind::literal),
+                0u,
+                0u,
+                0u,
+                g.intern_const(clim, val_rep::i64),
+                0u
+            },
+            {0u, 1}
+        );
         assert(g.blocks[0].insts.push(arena, n0));
         assert(g.blocks[0].insts.push(arena, n1));
         assert(g.blocks[0].insts.push(arena, nlim));
@@ -2252,37 +2367,92 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
         uint32_t params[40]{};
         for (uint16_t k = 0; k < 40u; ++k) {
             val_slot ck{};
-            ck.i64 = static_cast<int64_t>(k);
+            ck.i64            = static_cast<int64_t>(k);
             const uint32_t nk = g.add_node(
-                prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
-                          static_cast<uint8_t>(const_kind::literal), 0u, 0u, 0u,
-                          g.intern_const(ck, val_rep::i64), 0u}, {0u, 1});
+                prim_node{
+                    static_cast<uint8_t>(prim_op::constant),
+                    val_rep::i64,
+                    static_cast<uint8_t>(const_kind::literal),
+                    0u,
+                    0u,
+                    0u,
+                    g.intern_const(ck, val_rep::i64),
+                    0u
+                },
+                {0u, 1}
+            );
             assert(g.blocks[0].insts.push(arena, nk));
             assert(g.blocks[0].edge_args[0].push(arena, nk));
             params[k] = g.add_node(
-                prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
-                          static_cast<uint8_t>(const_kind::block_param), 0u,
-                          static_cast<uint16_t>(bb_loop), k, 0u, 0u}, {2u, V16_NO_LINE});
+                prim_node{
+                    static_cast<uint8_t>(prim_op::constant),
+                    val_rep::i64,
+                    static_cast<uint8_t>(const_kind::block_param),
+                    0u,
+                    static_cast<uint16_t>(bb_loop),
+                    k,
+                    0u,
+                    0u
+                },
+                {2u, V16_NO_LINE}
+            );
             assert(g.blocks[bb_loop].params.push(arena, params[k]));
         }
         const uint32_t j_entry = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::region_jump), val_rep::void_,
-                      0u, 0u, static_cast<uint16_t>(bb_loop), 0u, 0u, 0u}, {0u, 1});
+            prim_node{
+                static_cast<uint8_t>(prim_op::region_jump),
+                val_rep::void_,
+                0u,
+                0u,
+                static_cast<uint16_t>(bb_loop),
+                0u,
+                0u,
+                0u
+            },
+            {0u, 1}
+        );
         assert(g.blocks[0].insts.push(arena, j_entry));
 
         // params[0] is trip counter; params[1..39] rotate each iteration!
         const uint32_t next_cnt = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::binary), val_rep::i64,
-                      static_cast<uint8_t>(binary_kind::add),
-                      static_cast<uint8_t>(ovf_policy::wrap), 0u, 0u, params[0], n1}, {4u, 2});
+            prim_node{
+                static_cast<uint8_t>(prim_op::binary),
+                val_rep::i64,
+                static_cast<uint8_t>(binary_kind::add),
+                static_cast<uint8_t>(ovf_policy::wrap),
+                0u,
+                0u,
+                params[0],
+                n1
+            },
+            {4u, 2}
+        );
         const uint32_t keep_going = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::compare), val_rep::bool_,
-                      static_cast<uint8_t>(cmp_pred::lt),
-                      static_cast<uint8_t>(val_rep::i64), 0u, 0u, next_cnt, nlim}, {6u, 2});
+            prim_node{
+                static_cast<uint8_t>(prim_op::compare),
+                val_rep::bool_,
+                static_cast<uint8_t>(cmp_pred::lt),
+                static_cast<uint8_t>(val_rep::i64),
+                0u,
+                0u,
+                next_cnt,
+                nlim
+            },
+            {6u, 2}
+        );
         const uint32_t br = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::region_branch), val_rep::void_,
-                      0u, 0u, static_cast<uint16_t>(bb_loop), static_cast<uint16_t>(PRIM_RETURN_BB),
-                      keep_going, 0u}, {8u, 2});
+            prim_node{
+                static_cast<uint8_t>(prim_op::region_branch),
+                val_rep::void_,
+                0u,
+                0u,
+                static_cast<uint16_t>(bb_loop),
+                static_cast<uint16_t>(PRIM_RETURN_BB),
+                keep_going,
+                0u
+            },
+            {8u, 2}
+        );
         assert(g.blocks[bb_loop].insts.push(arena, next_cnt));
         assert(g.blocks[bb_loop].insts.push(arena, keep_going));
         assert(g.blocks[bb_loop].insts.push(arena, br));
@@ -2295,10 +2465,10 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
 
         cutpoint_desc cp{};
         cp.resume_prim_pc = n0;
-        step_cursor cur{};
-        resume_host host{};
+        step_cursor  cur{};
+        resume_host  host{};
         const size_t arena_before = arena.bytes_used();
-        const auto res = resume_boxed(g, cur, cp, host, nullptr);
+        const auto   res          = resume_boxed(g, cur, cp, host, nullptr);
         assert(arena.bytes_used() == arena_before);
         assert(res.status == resume_status::returned);
         // 39-element ring [1..39] rotated left 49,999 times: 49999 % 39 = 1 -> slot 1 holds 2.
@@ -2309,8 +2479,8 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
     // and acyclic equal-bc_offset forward block splits.
     auto run_stepping_graph = [](bool invert_block_ids) -> uint32_t {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 0u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 0u);
         // Under invert_block_ids=true, latch < loop_hdr (backedge target_bb > cur_bb) and
         // split_b < pre_a (acyclic forward equal-bc_offset edge target_bb < cur_bb).
         const uint32_t b1 = 1u, b2 = 2u, b3 = 3u, b4 = 4u;
@@ -2321,24 +2491,61 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
         const uint32_t tramp_d = b3 == hdr_c ? b4 : b3;
 
         val_slot c0{}, c1{}, c3{};
-        c0.i64 = 0;
-        c1.i64 = 1;
-        c3.i64 = 3;
+        c0.i64            = 0;
+        c1.i64            = 1;
+        c3.i64            = 3;
         const uint32_t k0 = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
-                      static_cast<uint8_t>(const_kind::literal), 0u, 0u, 0u,
-                      g.intern_const(c0, val_rep::i64), 0u}, {2u, 10});
+            prim_node{
+                static_cast<uint8_t>(prim_op::constant),
+                val_rep::i64,
+                static_cast<uint8_t>(const_kind::literal),
+                0u,
+                0u,
+                0u,
+                g.intern_const(c0, val_rep::i64),
+                0u
+            },
+            {2u, 10}
+        );
         const uint32_t k1 = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
-                      static_cast<uint8_t>(const_kind::literal), 0u, 0u, 0u,
-                      g.intern_const(c1, val_rep::i64), 0u}, {2u, 10});
+            prim_node{
+                static_cast<uint8_t>(prim_op::constant),
+                val_rep::i64,
+                static_cast<uint8_t>(const_kind::literal),
+                0u,
+                0u,
+                0u,
+                g.intern_const(c1, val_rep::i64),
+                0u
+            },
+            {2u, 10}
+        );
         const uint32_t k3 = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
-                      static_cast<uint8_t>(const_kind::literal), 0u, 0u, 0u,
-                      g.intern_const(c3, val_rep::i64), 0u}, {2u, 10});
+            prim_node{
+                static_cast<uint8_t>(prim_op::constant),
+                val_rep::i64,
+                static_cast<uint8_t>(const_kind::literal),
+                0u,
+                0u,
+                0u,
+                g.intern_const(c3, val_rep::i64),
+                0u
+            },
+            {2u, 10}
+        );
         const uint32_t j0 = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::region_jump), val_rep::void_,
-                      0u, 0u, static_cast<uint16_t>(pre_a), 0u, 0u, 0u}, {2u, 10});
+            prim_node{
+                static_cast<uint8_t>(prim_op::region_jump),
+                val_rep::void_,
+                0u,
+                0u,
+                static_cast<uint16_t>(pre_a),
+                0u,
+                0u,
+                0u
+            },
+            {2u, 10}
+        );
         assert(g.blocks[0].insts.push(arena, k0));
         assert(g.blocks[0].insts.push(arena, k1));
         assert(g.blocks[0].insts.push(arena, k3));
@@ -2346,44 +2553,118 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
 
         // pre_a (bc=10, line=20) -> split_b (bc=10, line=20): acyclic split must not re-fire 20!
         const uint32_t nop_a = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::binary), val_rep::i64,
-                      static_cast<uint8_t>(binary_kind::add),
-                      static_cast<uint8_t>(ovf_policy::wrap), 0u, 0u, k0, k1}, {10u, 20});
+            prim_node{
+                static_cast<uint8_t>(prim_op::binary),
+                val_rep::i64,
+                static_cast<uint8_t>(binary_kind::add),
+                static_cast<uint8_t>(ovf_policy::wrap),
+                0u,
+                0u,
+                k0,
+                k1
+            },
+            {10u, 20}
+        );
         const uint32_t ja = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::region_jump), val_rep::void_,
-                      0u, 0u, static_cast<uint16_t>(split_b), 0u, 0u, 0u}, {10u, 20});
+            prim_node{
+                static_cast<uint8_t>(prim_op::region_jump),
+                val_rep::void_,
+                0u,
+                0u,
+                static_cast<uint16_t>(split_b),
+                0u,
+                0u,
+                0u
+            },
+            {10u, 20}
+        );
         assert(g.blocks[pre_a].insts.push(arena, nop_a));
         assert(g.blocks[pre_a].insts.push(arena, ja));
 
         const uint32_t nop_b = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::binary), val_rep::i64,
-                      static_cast<uint8_t>(binary_kind::add),
-                      static_cast<uint8_t>(ovf_policy::wrap), 0u, 0u, nop_a, k1}, {10u, 20});
+            prim_node{
+                static_cast<uint8_t>(prim_op::binary),
+                val_rep::i64,
+                static_cast<uint8_t>(binary_kind::add),
+                static_cast<uint8_t>(ovf_policy::wrap),
+                0u,
+                0u,
+                nop_a,
+                k1
+            },
+            {10u, 20}
+        );
         const uint32_t jb = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::region_jump), val_rep::void_,
-                      0u, 0u, static_cast<uint16_t>(hdr_c), 0u, 0u, 0u}, {12u, 20});
+            prim_node{
+                static_cast<uint8_t>(prim_op::region_jump),
+                val_rep::void_,
+                0u,
+                0u,
+                static_cast<uint16_t>(hdr_c),
+                0u,
+                0u,
+                0u
+            },
+            {12u, 20}
+        );
         assert(g.blocks[split_b].insts.push(arena, nop_b));
         assert(g.blocks[split_b].insts.push(arena, jb));
         assert(g.blocks[split_b].edge_args[0].push(arena, k0));
 
         // Single-line loop on line 30: hdr_c (bc=20) -> tramp_d (pure jump, bc=24) -> hdr_c.
         const uint32_t p_i = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
-                      static_cast<uint8_t>(const_kind::block_param), 0u,
-                      static_cast<uint16_t>(hdr_c), 0u, 0u, 0u}, {20u, V16_NO_LINE});
+            prim_node{
+                static_cast<uint8_t>(prim_op::constant),
+                val_rep::i64,
+                static_cast<uint8_t>(const_kind::block_param),
+                0u,
+                static_cast<uint16_t>(hdr_c),
+                0u,
+                0u,
+                0u
+            },
+            {20u, V16_NO_LINE}
+        );
         assert(g.blocks[hdr_c].params.push(arena, p_i));
         const uint32_t inc = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::binary), val_rep::i64,
-                      static_cast<uint8_t>(binary_kind::add),
-                      static_cast<uint8_t>(ovf_policy::wrap), 0u, 0u, p_i, k1}, {20u, 30});
+            prim_node{
+                static_cast<uint8_t>(prim_op::binary),
+                val_rep::i64,
+                static_cast<uint8_t>(binary_kind::add),
+                static_cast<uint8_t>(ovf_policy::wrap),
+                0u,
+                0u,
+                p_i,
+                k1
+            },
+            {20u, 30}
+        );
         const uint32_t cmp = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::compare), val_rep::bool_,
-                      static_cast<uint8_t>(cmp_pred::lt),
-                      static_cast<uint8_t>(val_rep::i64), 0u, 0u, inc, k3}, {22u, 30});
+            prim_node{
+                static_cast<uint8_t>(prim_op::compare),
+                val_rep::bool_,
+                static_cast<uint8_t>(cmp_pred::lt),
+                static_cast<uint8_t>(val_rep::i64),
+                0u,
+                0u,
+                inc,
+                k3
+            },
+            {22u, 30}
+        );
         const uint32_t br = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::region_branch), val_rep::void_,
-                      0u, 0u, static_cast<uint16_t>(tramp_d), static_cast<uint16_t>(PRIM_RETURN_BB),
-                      cmp, 0u}, {24u, 30});
+            prim_node{
+                static_cast<uint8_t>(prim_op::region_branch),
+                val_rep::void_,
+                0u,
+                0u,
+                static_cast<uint16_t>(tramp_d),
+                static_cast<uint16_t>(PRIM_RETURN_BB),
+                cmp,
+                0u
+            },
+            {24u, 30}
+        );
         assert(g.blocks[hdr_c].insts.push(arena, inc));
         assert(g.blocks[hdr_c].insts.push(arena, cmp));
         assert(g.blocks[hdr_c].insts.push(arena, br));
@@ -2391,31 +2672,72 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
         assert(g.blocks[hdr_c].edge_args[1].push(arena, inc));
 
         const uint32_t p_tr = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
-                      static_cast<uint8_t>(const_kind::block_param), 0u,
-                      static_cast<uint16_t>(tramp_d), 0u, 0u, 0u}, {24u, V16_NO_LINE});
+            prim_node{
+                static_cast<uint8_t>(prim_op::constant),
+                val_rep::i64,
+                static_cast<uint8_t>(const_kind::block_param),
+                0u,
+                static_cast<uint16_t>(tramp_d),
+                0u,
+                0u,
+                0u
+            },
+            {24u, V16_NO_LINE}
+        );
         assert(g.blocks[tramp_d].params.push(arena, p_tr));
         // Synthetic ownership release_ref on split backedge trampoline must NOT emit a duplicate
         // V16_STEP_LINE_CHANGE stop on line 30.
         const uint32_t null_obj = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::obj_ref,
-                      static_cast<uint8_t>(const_kind::literal), 0u, 0u, 0u,
-                      g.intern_const(c0, val_rep::obj_ref), 0u}, {2u, V16_NO_LINE});
+            prim_node{
+                static_cast<uint8_t>(prim_op::constant),
+                val_rep::obj_ref,
+                static_cast<uint8_t>(const_kind::literal),
+                0u,
+                0u,
+                0u,
+                g.intern_const(c0, val_rep::obj_ref),
+                0u
+            },
+            {2u, V16_NO_LINE}
+        );
         const uint32_t tr_rel = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::release_ref), val_rep::void_,
-                      0u, 0u, 0u, 0u, null_obj, 0u}, {24u, 30});
+            prim_node{
+                static_cast<uint8_t>(prim_op::release_ref),
+                val_rep::void_,
+                0u,
+                0u,
+                0u,
+                0u,
+                null_obj,
+                0u
+            },
+            {24u, 30}
+        );
         const uint32_t j_back = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::region_jump), val_rep::void_,
-                      0u, 0u, static_cast<uint16_t>(hdr_c), 0u, 0u, 0u}, {24u, 30});
+            prim_node{
+                static_cast<uint8_t>(prim_op::region_jump),
+                val_rep::void_,
+                0u,
+                0u,
+                static_cast<uint16_t>(hdr_c),
+                0u,
+                0u,
+                0u
+            },
+            {24u, 30}
+        );
         assert(g.blocks[tramp_d].insts.push(arena, tr_rel));
         assert(g.blocks[tramp_d].insts.push(arena, j_back));
         assert(g.blocks[tramp_d].edge_args[0].push(arena, p_tr));
 
         uint32_t line_events = 0u;
-        int32_t seq[8]{};
-        struct ObsState { uint32_t* cnt; int32_t* arr; } st{&line_events, seq};
+        int32_t  seq[8]{};
+        struct ObsState {
+            uint32_t* cnt;
+            int32_t*  arr;
+        } st{&line_events, seq};
         step_observer obs{};
-        obs.ctx = &st;
+        obs.ctx         = &st;
         obs.granularity = V16_STEP_LINE_CHANGE;
         obs.on_step = [](void* raw, uint32_t, uint8_t, prim_loc l, const step_cursor*) noexcept {
             auto* s = static_cast<ObsState*>(raw);
@@ -2427,8 +2749,12 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
         cp.resume_prim_pc = k0;
         step_cursor cur{};
         resume_host host{};
-        host.on_host_prim = [](void*, uint32_t, const prim_node& n, std::span<const uint32_t>,
-                               val_slot*, step_cursor*) noexcept -> int {
+        host.on_host_prim = [](void*,
+                               uint32_t,
+                               const prim_node& n,
+                               std::span<const uint32_t>,
+                               val_slot*,
+                               step_cursor*) noexcept -> int {
             return static_cast<prim_op>(n.op) == prim_op::release_ref ? 0 : -1;
         };
         const auto res = resume_boxed(g, cur, cp, host, &obs);
@@ -2442,12 +2768,14 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
     assert(run_stepping_graph(false) == run_stepping_graph(true));
 
     // Suite D: verify_graph monotonic LIFO critical-section order & stale-token spoofing controls.
-    auto check_cs_order = [](uint16_t first_slot, uint16_t second_slot,
-                             bool cross_exit, bool spoof_stale_tok) -> verify_err {
+    auto check_cs_order
+        = [](
+              uint16_t first_slot, uint16_t second_slot, bool cross_exit, bool spoof_stale_tok
+          ) -> verify_err {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 2u);
-        slot_ssa_builder ssa(g, 2u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 2u);
+        slot_ssa_builder    ssa(g, 2u);
         ssa.begin_block(0u);
         const val<obj_ref> obj{ssa.bind_entry_param(0u, val_rep::obj_ref).id};
         if (!spoof_stale_tok) {
@@ -2465,7 +2793,7 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
             ssa.emit().critical_exit(t_old);
             const auto t_new = ssa.emit().critical_enter(obj, val<obj_ref>{UINT32_MAX}, 0u);
             (void)t_new;
-            ssa.emit().critical_exit(t_old); // Stale token from already-closed critical section!
+            ssa.emit().critical_exit(t_old);   // Stale token from already-closed critical section!
         }
         ssa.emit_return();
         assert(ssa.finalize());
@@ -2480,40 +2808,53 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
     // and open critical_enter escaping across cutpoint-less deopt_continue.
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 1u);
-        slot_ssa_builder ssa(g, 1u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 1u);
+        slot_ssa_builder    ssa(g, 1u);
         ssa.begin_block(0u);
         const val<obj_ref> obj{ssa.bind_entry_param(0u, val_rep::obj_ref).id};
         // Truncated arg_pool on store_indexed (extra_u16 = 2, rhs = 999 > arg_pool.size()).
-        (void)g.emit_inst(0u, prim_node{static_cast<uint8_t>(prim_op::store_indexed),
-                                        val_rep::void_, 0u, 0u, 0u, 2u, obj.id, 999u}, {0u, 1});
+        (void)g.emit_inst(
+            0u,
+            prim_node{
+                static_cast<uint8_t>(prim_op::store_indexed),
+                val_rep::void_,
+                0u,
+                0u,
+                0u,
+                2u,
+                obj.id,
+                999u
+            },
+            {0u, 1}
+        );
         ssa.emit_return();
         assert(ssa.finalize());
         assert(verify_graph(g, nullptr, false).err == verify_err::oom_or_corrupt_id);
     }
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 1u);
-        slot_ssa_builder ssa(g, 1u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 1u);
+        slot_ssa_builder    ssa(g, 1u);
         ssa.begin_block(0u);
         const val<obj_ref> obj{ssa.bind_entry_param(0u, val_rep::obj_ref).id};
         (void)ssa.emit().load_field<int64_t>(
-            obj, 0u, mem_order::volatile_locked, val<locked_tok>{0u});
+            obj, 0u, mem_order::volatile_locked, val<locked_tok>{0u}
+        );
         ssa.emit_return();
         assert(ssa.finalize());
         assert(verify_graph(g, nullptr, false).err == verify_err::cs_unbalanced_or_escaped);
     }
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 1u);
-        slot_ssa_builder ssa(g, 1u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 1u);
+        slot_ssa_builder    ssa(g, 1u);
         ssa.begin_block(0u);
         const val<obj_ref> obj{ssa.bind_entry_param(0u, val_rep::obj_ref).id};
         (void)ssa.emit().critical_enter(obj, val<obj_ref>{UINT32_MAX}, 0u);
-        ssa.emit().deopt_continue(0u, V16_FAULT_CALLEE_EXC); // Missing cutpoint while CS open!
+        ssa.emit().deopt_continue(0u, V16_FAULT_CALLEE_EXC);   // Missing cutpoint while CS open!
         assert(ssa.finalize());
         assert(verify_graph(g, nullptr, true).err == verify_err::cs_unbalanced_or_escaped);
     }
@@ -2521,10 +2862,10 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
     // Suite E: Rideau-Leroy post-regalloc symbolic location-map validator + 5 negative controls
     // across both TargetArch::ARM64 and TargetArch::X86_64.
     for (auto arch : {v16::substrate::TargetArch::ARM64, v16::substrate::TargetArch::X86_64}) {
-        dct8::lexical_scope scope;
-        compile_arena arena(scope);
+        dct8::lexical_scope         scope;
+        compile_arena               arena(scope);
         v16::substrate::MachProgram p(arena);
-        p.num_params = 2u;
+        p.num_params      = 2u;
         const uint16_t p0 = p.new_vreg(false);
         const uint16_t p1 = p.new_vreg(false);
 
@@ -2533,32 +2874,36 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
         uint16_t live_g[22]{};
         for (int i = 0; i < 22; ++i) live_g[i] = p.add_imm(p0, (i + 1) * 7);
         const uint16_t rem_c = p.imm_i64(12345);
-        const uint16_t sh_v = p.bin_i64(v16::substrate::MachOp::ShlI64, live_g[0], p1);
+        const uint16_t sh_v  = p.bin_i64(v16::substrate::MachOp::ShlI64, live_g[0], p1);
 
-        const uint16_t fn_cabi = p.add_const_u64(
-            reinterpret_cast<uint64_t>(&dummy_cabi_helper_i64), "cabi");
+        const uint16_t fn_cabi
+            = p.add_const_u64(reinterpret_cast<uint64_t>(&dummy_cabi_helper_i64), "cabi");
         const uint16_t cargs[2] = {sh_v, rem_c};
-        const uint16_t c_ret = p.new_vreg(false);
-        p.emit(v16::substrate::MachInst{
-            .op = v16::substrate::MachOp::CallConstPtrI64,
-            .num_call_args = 2u,
-            .dst = c_ret,
-            .const_idx = fn_cabi,
-            .call_arg_off = p.push_call_args(cargs),
-        });
+        const uint16_t c_ret    = p.new_vreg(false);
+        p.emit(
+            v16::substrate::MachInst{
+                .op            = v16::substrate::MachOp::CallConstPtrI64,
+                .num_call_args = 2u,
+                .dst           = c_ret,
+                .const_idx     = fn_cabi,
+                .call_arg_off  = p.push_call_args(cargs),
+            }
+        );
         const size_t call_inst_idx = p.insts.size() - 1u;
 
-        const uint16_t fn_pm = p.add_const_u64(
-            reinterpret_cast<uint64_t>(&dummy_pmost_helper_i64), "pmost");
+        const uint16_t fn_pm
+            = p.add_const_u64(reinterpret_cast<uint64_t>(&dummy_pmost_helper_i64), "pmost");
         const uint16_t pm_ret = p.new_vreg(false);
-        p.emit(v16::substrate::MachInst{
-            .op = v16::substrate::MachOp::CallConstPtrI64,
-            .is_pmost_call = 1u,
-            .num_call_args = 2u,
-            .dst = pm_ret,
-            .const_idx = fn_pm,
-            .call_arg_off = p.push_call_args(cargs),
-        });
+        p.emit(
+            v16::substrate::MachInst{
+                .op            = v16::substrate::MachOp::CallConstPtrI64,
+                .is_pmost_call = 1u,
+                .num_call_args = 2u,
+                .dst           = pm_ret,
+                .const_idx     = fn_pm,
+                .call_arg_off  = p.push_call_args(cargs),
+            }
+        );
 
         uint16_t acc = p.bin_i64(v16::substrate::MachOp::AddI64, c_ret, pm_ret);
         for (int i = 0; i < 22; ++i)
@@ -2566,9 +2911,9 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
         acc = p.bin_i64(v16::substrate::MachOp::AddI64, acc, rem_c);
         p.emit(v16::substrate::MachInst{.op = v16::substrate::MachOp::RetI64, .lhs = acc});
 
-        const auto spec = v16::substrate::get_arch_spec(arch);
+        const auto                     spec = v16::substrate::get_arch_spec(arch);
         v16::substrate::CompileOptions opts{
-            .simd_mode = v16::substrate::default_simd_mode(arch),
+            .simd_mode       = v16::substrate::default_simd_mode(arch),
             .allow_pmost_abi = true,
         };
         const char* verr = nullptr;
@@ -2578,20 +2923,20 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
         v16::substrate::detail::allocate_registers(p, spec, opts, base_plan);
         assert(!arena.oom());
         assert(base_plan.num_spill_slots >= 2u);
-        assert(v16::substrate::detail::validate_allocated_program(
-            p, spec, opts, base_plan, verr));
+        assert(v16::substrate::detail::validate_allocated_program(p, spec, opts, base_plan, verr));
 
         auto clone_plan = [&](v16::substrate::detail::AllocPlan& dst) {
             assert(dst.vregs.append({base_plan.vregs.data(), base_plan.vregs.size()}));
             assert(dst.remat_def.append({base_plan.remat_def.data(), base_plan.remat_def.size()}));
-            assert(dst.call_saves.append({base_plan.call_saves.data(),
-                                          base_plan.call_saves.size()}));
+            assert(
+                dst.call_saves.append({base_plan.call_saves.data(), base_plan.call_saves.size()})
+            );
             assert(dst.layout.append({base_plan.layout.data(), base_plan.layout.size()}));
-            dst.num_spill_slots = base_plan.num_spill_slots;
+            dst.num_spill_slots     = base_plan.num_spill_slots;
             dst.max_call_save_slots = base_plan.max_call_save_slots;
-            dst.max_out_stack_args = base_plan.max_out_stack_args;
-            dst.used_callee_gpr = base_plan.used_callee_gpr;
-            dst.used_callee_fpr = base_plan.used_callee_fpr;
+            dst.max_out_stack_args  = base_plan.max_out_stack_args;
+            dst.used_callee_gpr     = base_plan.used_callee_gpr;
+            dst.used_callee_fpr     = base_plan.used_callee_fpr;
         };
 
         // Mutation E1: Force two simultaneously live spilled GPRs onto the same spill_offset.
@@ -2602,13 +2947,17 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
             for (int i = 0; i < 22; ++i) {
                 const uint16_t v = live_g[i];
                 if (bad.vregs[v].spilled && !bad.is_remat(v)) {
-                    if (first_sp < 0) first_sp = v;
-                    else { second_sp = v; break; }
+                    if (first_sp < 0)
+                        first_sp = v;
+                    else {
+                        second_sp = v;
+                        break;
+                    }
                 }
             }
             assert(first_sp >= 0 && second_sp >= 0);
-            bad.vregs[static_cast<uint16_t>(second_sp)].spill_offset =
-                bad.vregs[static_cast<uint16_t>(first_sp)].spill_offset;
+            bad.vregs[static_cast<uint16_t>(second_sp)].spill_offset
+                = bad.vregs[static_cast<uint16_t>(first_sp)].spill_offset;
             const char* e = nullptr;
             assert(!v16::substrate::detail::validate_allocated_program(p, spec, opts, bad, e));
             assert(e != nullptr);
@@ -2618,10 +2967,10 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
         {
             v16::substrate::detail::AllocPlan bad(arena);
             clone_plan(bad);
-            bad.vregs[live_g[1]].spilled = false;
+            bad.vregs[live_g[1]].spilled  = false;
             bad.vregs[live_g[1]].phys_reg = spec.arg_gprs[0];
             bad.call_saves[call_inst_idx] = {0u, 0u};
-            const char* e = nullptr;
+            const char* e                 = nullptr;
             assert(!v16::substrate::detail::validate_allocated_program(p, spec, opts, bad, e));
             assert(e != nullptr);
         }
@@ -2638,8 +2987,8 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
                 }
             }
             assert(victim != v16::substrate::kInvalidVReg);
-            bad.vregs[victim].spilled = false;
-            bad.vregs[victim].phys_reg = 1u; // rcx clobbered by ShlI64!
+            bad.vregs[victim].spilled  = false;
+            bad.vregs[victim].phys_reg = 1u;   // rcx clobbered by ShlI64!
             bad.call_saves[call_inst_idx].gpr |= (1u << 1u);
             bad.max_call_save_slots += 2u;
             const char* e = nullptr;
@@ -2653,7 +3002,7 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
             clone_plan(bad);
             assert(bad.used_callee_gpr != 0u);
             bad.used_callee_gpr = 0u;
-            const char* e = nullptr;
+            const char* e       = nullptr;
             assert(!v16::substrate::detail::validate_allocated_program(p, spec, opts, bad, e));
             assert(e != nullptr && std::strcmp(e, "REGALLOC_CALLEE_SAVE_MISSING") == 0);
         }
@@ -2663,8 +3012,8 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
             v16::substrate::detail::AllocPlan bad(arena);
             clone_plan(bad);
             bad.vregs[p0].spilled = true;
-            bad.remat_def[p0] = 0u;
-            const char* e = nullptr;
+            bad.remat_def[p0]     = 0u;
+            const char* e         = nullptr;
             assert(!v16::substrate::detail::validate_allocated_program(p, spec, opts, bad, e));
             assert(e != nullptr && std::strcmp(e, "REGALLOC_REMAT_INVALID") == 0);
         }
@@ -2704,9 +3053,9 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
         if (arch == v16::substrate::TargetArch::X86_64) {
             v16::substrate::detail::AllocPlan bad(arena);
             clone_plan(bad);
-            bad.vregs[sh_v].spilled = false;
+            bad.vregs[sh_v].spilled  = false;
             bad.vregs[sh_v].phys_reg = 1u;
-            const char* e = nullptr;
+            const char* e            = nullptr;
             assert(!v16::substrate::detail::validate_allocated_program(p, spec, opts, bad, e));
             assert(e != nullptr && std::strcmp(e, "REGALLOC_ILLEGAL_GPR") == 0);
         }
@@ -2714,30 +3063,35 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
         // Mutation E9: Cyclic loop backedge clobbering a loop-live caller-saved GPR
         // (survives Pass 1 from entry edge, caught only after backedge join + redirty pass).
         {
-            dct8::lexical_scope lscope;
-            compile_arena larena(lscope);
+            dct8::lexical_scope         lscope;
+            compile_arena               larena(lscope);
             v16::substrate::MachProgram lp(larena);
-            lp.num_params = 2u;
-            const uint16_t inv = lp.new_vreg(false);
-            const uint16_t cnt = lp.new_vreg(false);
+            lp.num_params           = 2u;
+            const uint16_t inv      = lp.new_vreg(false);
+            const uint16_t cnt      = lp.new_vreg(false);
             const uint16_t loop_lbl = lp.new_label(), exit_lbl = lp.new_label();
             lp.mark(loop_lbl);
             // Use `inv` at loop head BEFORE the call inside the loop body!
             const uint16_t step_v = lp.bin_i64(v16::substrate::MachOp::AddI64, inv, cnt);
-            const uint16_t lfn = lp.add_const_u64(
-                reinterpret_cast<uint64_t>(&dummy_cabi_helper_i64), "cabi");
+            const uint16_t lfn
+                = lp.add_const_u64(reinterpret_cast<uint64_t>(&dummy_cabi_helper_i64), "cabi");
             const uint16_t largs[2] = {step_v, cnt};
-            const uint16_t lret = lp.new_vreg(false);
-            lp.emit(v16::substrate::MachInst{
-                .op = v16::substrate::MachOp::CallConstPtrI64,
-                .num_call_args = 2u,
-                .dst = lret,
-                .const_idx = lfn,
-                .call_arg_off = lp.push_call_args(largs),
-            });
+            const uint16_t lret     = lp.new_vreg(false);
+            lp.emit(
+                v16::substrate::MachInst{
+                    .op            = v16::substrate::MachOp::CallConstPtrI64,
+                    .num_call_args = 2u,
+                    .dst           = lret,
+                    .const_idx     = lfn,
+                    .call_arg_off  = lp.push_call_args(largs),
+                }
+            );
             const size_t lcall_idx = lp.insts.size() - 1u;
-            lp.emit(v16::substrate::MachInst{
-                .op = v16::substrate::MachOp::MovReg, .dst = cnt, .lhs = lret});
+            lp.emit(
+                v16::substrate::MachInst{
+                    .op = v16::substrate::MachOp::MovReg, .dst = cnt, .lhs = lret
+                }
+            );
             lp.br_cmp_imm(v16::substrate::CondCode::Gt, cnt, 0, loop_lbl);
             lp.mark(exit_lbl);
             lp.emit(v16::substrate::MachInst{.op = v16::substrate::MachOp::RetI64, .lhs = cnt});
@@ -2753,18 +3107,17 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
             uint8_t caller_gpr = 0xFFu;
             for (uint8_t k = 0u; k < spec.num_alloc_gprs; ++k) {
                 const uint8_t r = spec.alloc_gprs[k];
-                if (((spec.callee_saved_gpr_mask >> r) & 1u) == 0u &&
-                    r != lplan.vregs[cnt].phys_reg && r != lplan.vregs[step_v].phys_reg &&
-                    r != lplan.vregs[lret].phys_reg) {
+                if (((spec.callee_saved_gpr_mask >> r) & 1u) == 0u && r != lplan.vregs[cnt].phys_reg
+                    && r != lplan.vregs[step_v].phys_reg && r != lplan.vregs[lret].phys_reg) {
                     caller_gpr = r;
                     break;
                 }
             }
             assert(caller_gpr != 0xFFu);
-            lplan.vregs[inv].spilled = false;
-            lplan.vregs[inv].phys_reg = caller_gpr;
+            lplan.vregs[inv].spilled    = false;
+            lplan.vregs[inv].phys_reg   = caller_gpr;
             lplan.call_saves[lcall_idx] = {0u, 0u};
-            le = nullptr;
+            le                          = nullptr;
             assert(!v16::substrate::detail::validate_allocated_program(lp, spec, opts, lplan, le));
             assert(le != nullptr && std::strncmp(le, "REGALLOC_USE_CLOBBERED", 22) == 0);
         }
@@ -2773,9 +3126,9 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
     // Suite F: compile_metrics::spilled_vregs and frame_bytes exclude 0-stack-byte TPDE remat defs.
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 1u);
-        slot_ssa_builder ssa(g, 1u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 1u);
+        slot_ssa_builder    ssa(g, 1u);
         ssa.begin_block(0u);
         val<int64_t> acc{ssa.bind_entry_param(0u, val_rep::i64).id};
         // >16 distinct immediate constants under live pressure trigger TPDE rematerialization
@@ -2788,25 +3141,28 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
         ssa.emit_return(ret);
         assert(ssa.finalize());
 
-        lower_env env{};
+        lower_env    env{};
         lower_config cfg{};
         cfg.abi = entry_abi::c_scalar;
-        compile_metrics cm{};
+        compile_metrics                 cm{};
         v16::substrate::InspectArtifact insp{};
-        auto* unit = compile_prim_unit(g, env, cfg, v16::substrate::host_arch(),
-                                       nullptr, &cm, &insp);
+        auto*                           unit
+            = compile_prim_unit(g, env, cfg, v16::substrate::host_arch(), nullptr, &cm, &insp);
         assert(unit != nullptr);
         uint32_t real_spills = 0u, remats = 0u;
         for (const auto& vi : insp.reg_alloc) {
-            if (vi.spilled && vi.spill_offset >= 0) ++real_spills;
-            else if (vi.spilled && vi.spill_offset < 0) ++remats;
+            if (vi.spilled && vi.spill_offset >= 0)
+                ++real_spills;
+            else if (vi.spilled && vi.spill_offset < 0)
+                ++remats;
         }
         assert(remats > 0u);
         assert(cm.spilled_vregs == real_spills);
 
         compile_metrics cm_no_insp{};
-        auto* unit_no_insp = compile_prim_unit(g, env, cfg, v16::substrate::host_arch(),
-                                               nullptr, &cm_no_insp, nullptr);
+        auto*           unit_no_insp = compile_prim_unit(
+            g, env, cfg, v16::substrate::host_arch(), nullptr, &cm_no_insp, nullptr
+        );
         assert(unit_no_insp != nullptr);
         assert(cm_no_insp.spilled_vregs == cm.spilled_vregs);
         assert(cm_no_insp.frame_bytes == cm.frame_bytes);
@@ -2821,15 +3177,16 @@ void test_pr87_trampoline_spills_region_branch_and_invalid_vreg() {
     struct SpillCapture {
         uint32_t     calls = 0;
         uint32_t     cp_id = 0;
-        uint32_t     len = 0;
+        uint32_t     len   = 0;
         v16_val_slot slots[24]{};
     };
-    auto cap_cb = +[](uint32_t cp, uint32_t, const v16_val_slot* sl, uint32_t n,
-                      void* raw) -> int32_t {
-        auto* c = static_cast<SpillCapture*>(raw);
+    auto cap_cb = +[](const v16::substrate::deopt_spill_frame* f, void* raw) -> uint32_t {
+        const uint32_t      cp = f->cutpoint_id, n = f->slot_count;
+        const v16_val_slot* sl = f->live_slots;
+        auto*               c  = static_cast<SpillCapture*>(raw);
         ++c->calls;
         c->cp_id = cp;
-        c->len = n;
+        c->len   = n;
         std::memset(c->slots, 0xCC, sizeof(c->slots));
         if (sl != nullptr && n <= 24u) {
             std::memcpy(c->slots, sl, static_cast<size_t>(n) * sizeof(v16_val_slot));
@@ -2840,23 +3197,24 @@ void test_pr87_trampoline_spills_region_branch_and_invalid_vreg() {
     // 1. Heavy GPR/FPR spill pressure + sparse unbound slots [0..24) + zero hot-frame inflation.
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 2u);
-        slot_ssa_builder ssa(g, 2u, 24u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 2u);
+        slot_ssa_builder    ssa(g, 2u, 24u);
         ssa.begin_block(0u);
         const val<int64_t> p_i{ssa.bind_entry_param(0u, val_rep::i64).id};
-        const val<double> p_f{ssa.bind_entry_param(1u, val_rep::f64).id};
-        val<int64_t> iv[18]{};
-        val<double> fv[18]{};
+        const val<double>  p_f{ssa.bind_entry_param(1u, val_rep::f64).id};
+        val<int64_t>       iv[18]{};
+        val<double>        fv[18]{};
         for (int k = 0; k < 18; ++k) {
             const auto ci = ssa.emit().constant<int64_t>(k * 11 + 3);
             const auto cf = ssa.emit().constant<double>(static_cast<double>(k) * 0.5);
-            iv[k] = ssa.emit().binary<int64_t>(binary_kind::add, p_i, ci, ovf_policy::wrap);
-            fv[k] = ssa.emit().binary<double>(binary_kind::add, p_f, cf);
+            iv[k]         = ssa.emit().binary<int64_t>(binary_kind::add, p_i, ci, ovf_policy::wrap);
+            fv[k]         = ssa.emit().binary<double>(binary_kind::add, p_f, cf);
         }
-        const auto c_f32 = ssa.emit().constant<float>(3.25f);
+        const auto c_f32   = ssa.emit().constant<float>(3.25f);
         const auto ovf_add = ssa.emit().binary<int64_t>(
-            binary_kind::add, iv[17], p_i, ovf_policy::deopt_on_ovf, 0u);
+            binary_kind::add, iv[17], p_i, ovf_policy::deopt_on_ovf, 0u
+        );
         val<int64_t> isum = ovf_add;
         for (int k = 0; k < 17; ++k) {
             isum = ssa.emit().binary<int64_t>(binary_kind::add, isum, iv[k], ovf_policy::wrap);
@@ -2865,49 +3223,49 @@ void test_pr87_trampoline_spills_region_branch_and_invalid_vreg() {
         for (int k = 1; k < 18; ++k) {
             fsum = ssa.emit().binary<double>(binary_kind::add, fsum, fv[k]);
         }
-        const auto fcmp = ssa.emit().compare<double>(cmp_pred::gt, fsum, p_f);
+        const auto         fcmp   = ssa.emit().compare<double>(cmp_pred::gt, fsum, p_f);
         const val<any_rep> ret[1] = {ssa.emit().select<int64_t>(fcmp, isum, p_i)};
         ssa.emit_return(ret);
         assert(ssa.finalize());
 
         slot_binding bnd[20]{};
         for (uint16_t k = 0; k < 9u; ++k) {
-            bnd[k] = {iv[k * 2u].id, static_cast<uint16_t>(k * 2u), val_rep::i64};
+            bnd[k]      = {iv[k * 2u].id, static_cast<uint16_t>(k * 2u), val_rep::i64};
             bnd[9u + k] = {fv[k * 2u].id, static_cast<uint16_t>(k * 2u + 1u), val_rep::f64};
         }
         bnd[18] = {c_f32.id, 19u, val_rep::f32};
-        bnd[19] = {iv[17].id, 23u, val_rep::i64}; // slots 18, 20, 21, 22 unbound!
+        bnd[19] = {iv[17].id, 23u, val_rep::i64};   // slots 18, 20, 21, 22 unbound!
         cutpoint_desc cp{};
-        cp.cutpoint_id = 0u;
-        cp.resume_prim_pc = ovf_add.id;
+        cp.cutpoint_id     = 0u;
+        cp.resume_prim_pc  = ovf_add.id;
         cp.slot_map_offset = encode_slot_map(g, bnd);
-        cp.slot_count = 20u;
+        cp.slot_count      = 20u;
         assert(g.cutpoints.push_back(cp));
 
         SpillCapture cap{};
-        lower_env env{};
-        env.on_deopt_spill = cap_cb;
-        env.deopt_ctx = &cap;
-        env.deopt_sentinel_i64 = -55555LL;
+        lower_env    env{};
+        env.on_deopt_spill_frame = cap_cb;
+        env.deopt_ctx            = &cap;
+        env.deopt_sentinel_i64   = -55555LL;
         lower_config cfg{};
-        cfg.abi = entry_abi::c_scalar;
+        cfg.abi      = entry_abi::c_scalar;
         cfg.resume_g = &g;
 
         for (auto arch : {v16::substrate::TargetArch::ARM64, v16::substrate::TargetArch::X86_64}) {
-            lower_result lr{};
+            lower_result    lr{};
             compile_metrics cm{};
-            auto* u = compile_prim_unit(g, env, cfg, arch, &lr, &cm, nullptr);
+            auto*           u = compile_prim_unit(g, env, cfg, arch, &lr, &cm, nullptr);
             assert(lr.ok());
             if (arch == v16::substrate::host_arch()) {
                 assert(u != nullptr && cm.spilled_vregs > 0u);
                 assert(cm.frame_bytes < 768u);
-                auto fn = reinterpret_cast<int64_t (*)(int64_t, double)>(u->entry_ptrs[0]);
+                auto          fn = reinterpret_cast<int64_t (*)(int64_t, double)>(u->entry_ptrs[0]);
                 const int64_t base_i = INT64_MAX - 500;
                 assert(fn(base_i, 1.25) == -55555LL);
                 assert(cap.calls == 1u && cap.len == 24u);
                 for (uint16_t k = 0; k < 9u; ++k) {
                     const int64_t exp_i = base_i + (static_cast<int64_t>(k) * 22 + 3);
-                    const double exp_f = 1.25 + static_cast<double>(k * 2) * 0.5;
+                    const double  exp_f = 1.25 + static_cast<double>(k * 2) * 0.5;
                     assert(cap.slots[k * 2u].i64 == exp_i);
                     assert(cap.slots[k * 2u + 1u].f64 == exp_f);
                 }
@@ -2925,15 +3283,24 @@ void test_pr87_trampoline_spills_region_branch_and_invalid_vreg() {
     // 2. region_branch arm-0 & arm-1 block_param resolution + ambiguous dual-arm rejection.
     for (int mode = 0; mode < 3; ++mode) {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 2u);
-        const uint32_t bb0 = 0u, bb1 = 1u, bb2 = 2u;
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 2u);
+        const uint32_t      bb0 = 0u, bb1 = 1u, bb2 = 2u;
         assert(g.ensure_block(bb2));
         auto mk_bp = [&](uint16_t b, uint16_t idx) {
             const uint32_t id = g.add_node(
-                prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
-                          static_cast<uint8_t>(const_kind::block_param), 0u, b, idx, 0u, 0u},
-                {0u, V16_NO_LINE});
+                prim_node{
+                    static_cast<uint8_t>(prim_op::constant),
+                    val_rep::i64,
+                    static_cast<uint8_t>(const_kind::block_param),
+                    0u,
+                    b,
+                    idx,
+                    0u,
+                    0u
+                },
+                {0u, V16_NO_LINE}
+            );
             assert(g.blocks[b].params.push(arena, id));
             return id;
         };
@@ -2941,20 +3308,45 @@ void test_pr87_trampoline_spills_region_branch_and_invalid_vreg() {
         const uint32_t bp1 = mk_bp(1u, 0u), bp2 = mk_bp(2u, 0u);
 
         const uint32_t cond = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::compare), val_rep::bool_,
-                      static_cast<uint8_t>(cmp_pred::gt), static_cast<uint8_t>(val_rep::i64),
-                      0u, 0u, p0, p1},
-            {2u, 1});
+            prim_node{
+                static_cast<uint8_t>(prim_op::compare),
+                val_rep::bool_,
+                static_cast<uint8_t>(cmp_pred::gt),
+                static_cast<uint8_t>(val_rep::i64),
+                0u,
+                0u,
+                p0,
+                p1
+            },
+            {2u, 1}
+        );
         const uint32_t ovf = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::binary), val_rep::i64,
-                      static_cast<uint8_t>(binary_kind::add),
-                      static_cast<uint8_t>(ovf_policy::deopt_on_ovf), 0u, 0u, p0, p1},
-            {4u, 1});
+            prim_node{
+                static_cast<uint8_t>(prim_op::binary),
+                val_rep::i64,
+                static_cast<uint8_t>(binary_kind::add),
+                static_cast<uint8_t>(ovf_policy::deopt_on_ovf),
+                0u,
+                0u,
+                p0,
+                p1
+            },
+            {4u, 1}
+        );
         const uint16_t f_bb = static_cast<uint16_t>((mode == 2) ? bb1 : bb2);
-        const uint32_t br = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::region_branch), val_rep::void_, 0u, 0u,
-                      static_cast<uint16_t>(bb1), f_bb, cond, 0u},
-            {6u, 1});
+        const uint32_t br   = g.add_node(
+            prim_node{
+                static_cast<uint8_t>(prim_op::region_branch),
+                val_rep::void_,
+                0u,
+                0u,
+                static_cast<uint16_t>(bb1),
+                f_bb,
+                cond,
+                0u
+            },
+            {6u, 1}
+        );
         assert(g.blocks[bb0].insts.push(arena, cond));
         assert(g.blocks[bb0].insts.push(arena, ovf));
         assert(g.blocks[bb0].insts.push(arena, br));
@@ -2964,36 +3356,46 @@ void test_pr87_trampoline_spills_region_branch_and_invalid_vreg() {
         for (uint32_t b : {bb1, bb2}) {
             assert(g.blocks[b].edge_args[0].push(arena, (b == bb1) ? bp1 : bp2));
             const uint32_t rj = g.add_node(
-                prim_node{static_cast<uint8_t>(prim_op::region_jump), val_rep::void_, 0u, 0u,
-                          PRIM_RETURN_BB, 0u, 0u, 0u},
-                {8u, 1});
+                prim_node{
+                    static_cast<uint8_t>(prim_op::region_jump),
+                    val_rep::void_,
+                    0u,
+                    0u,
+                    PRIM_RETURN_BB,
+                    0u,
+                    0u,
+                    0u
+                },
+                {8u, 1}
+            );
             assert(g.blocks[b].insts.push(arena, rj));
         }
 
         const slot_binding sb[1] = {{(mode == 1) ? bp2 : bp1, 0u, val_rep::i64}};
-        cutpoint_desc cp{};
-        cp.cutpoint_id = 0u;
-        cp.resume_prim_pc = ovf;
+        cutpoint_desc      cp{};
+        cp.cutpoint_id     = 0u;
+        cp.resume_prim_pc  = ovf;
         cp.slot_map_offset = encode_slot_map(g, sb);
-        cp.slot_count = 1u;
+        cp.slot_count      = 1u;
         assert(g.cutpoints.push_back(cp));
 
         SpillCapture cap{};
-        lower_env env{};
-        env.on_deopt_spill = cap_cb;
-        env.deopt_ctx = &cap;
-        env.deopt_sentinel_i64 = -77LL;
+        lower_env    env{};
+        env.on_deopt_spill_frame = cap_cb;
+        env.deopt_ctx            = &cap;
+        env.deopt_sentinel_i64   = -77LL;
         lower_config cfg{};
-        cfg.abi = entry_abi::c_scalar;
+        cfg.abi          = entry_abi::c_scalar;
         cfg.run_verifier = false;
-        cfg.resume_g = &g;
+        cfg.resume_g     = &g;
 
         lower_result lr{};
-        auto* u = compile_prim_unit(g, env, cfg, v16::substrate::host_arch(), &lr);
+        auto*        u = compile_prim_unit(g, env, cfg, v16::substrate::host_arch(), &lr);
         if (mode == 2) {
             assert(!lr.ok() && u == nullptr);
-            assert(lr.error != nullptr &&
-                   std::strcmp(lr.error, "UNRESOLVED_DEOPT_LIVE_VALUE") == 0);
+            assert(
+                lr.error != nullptr && std::strcmp(lr.error, "UNRESOLVED_DEOPT_LIVE_VALUE") == 0
+            );
         } else {
             assert(lr.ok() && u != nullptr);
             auto fn = reinterpret_cast<int64_t (*)(int64_t, int64_t)>(u->entry_ptrs[0]);
@@ -3006,77 +3408,154 @@ void test_pr87_trampoline_spills_region_branch_and_invalid_vreg() {
     // 3. Non-dominating kInvalidVReg in cutpoint slot_map hard-fails on ARM64 & X86_64.
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 2u);
-        const uint32_t bb0 = 0u, bb1 = 1u, bb2 = 2u;
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 2u);
+        const uint32_t      bb0 = 0u, bb1 = 1u, bb2 = 2u;
         assert(g.ensure_block(bb2));
         const uint32_t p0 = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
-                      static_cast<uint8_t>(const_kind::block_param), 0u, 0u, 0u, 0u, 0u},
-            {0u, V16_NO_LINE});
+            prim_node{
+                static_cast<uint8_t>(prim_op::constant),
+                val_rep::i64,
+                static_cast<uint8_t>(const_kind::block_param),
+                0u,
+                0u,
+                0u,
+                0u,
+                0u
+            },
+            {0u, V16_NO_LINE}
+        );
         const uint32_t p1 = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::constant), val_rep::i64,
-                      static_cast<uint8_t>(const_kind::block_param), 0u, 0u, 1u, 0u, 0u},
-            {0u, V16_NO_LINE});
+            prim_node{
+                static_cast<uint8_t>(prim_op::constant),
+                val_rep::i64,
+                static_cast<uint8_t>(const_kind::block_param),
+                0u,
+                0u,
+                1u,
+                0u,
+                0u
+            },
+            {0u, V16_NO_LINE}
+        );
         assert(g.blocks[bb0].params.push(arena, p0));
         assert(g.blocks[bb0].params.push(arena, p1));
 
         const uint32_t cond = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::compare), val_rep::bool_,
-                      static_cast<uint8_t>(cmp_pred::gt), static_cast<uint8_t>(val_rep::i64),
-                      0u, 0u, p0, p1},
-            {2u, 1});
+            prim_node{
+                static_cast<uint8_t>(prim_op::compare),
+                val_rep::bool_,
+                static_cast<uint8_t>(cmp_pred::gt),
+                static_cast<uint8_t>(val_rep::i64),
+                0u,
+                0u,
+                p0,
+                p1
+            },
+            {2u, 1}
+        );
         const uint32_t br = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::region_branch), val_rep::void_, 0u, 0u,
-                      static_cast<uint16_t>(bb1), static_cast<uint16_t>(bb2), cond, 0u},
-            {4u, 1});
+            prim_node{
+                static_cast<uint8_t>(prim_op::region_branch),
+                val_rep::void_,
+                0u,
+                0u,
+                static_cast<uint16_t>(bb1),
+                static_cast<uint16_t>(bb2),
+                cond,
+                0u
+            },
+            {4u, 1}
+        );
         assert(g.blocks[bb0].insts.push(arena, cond));
         assert(g.blocks[bb0].insts.push(arena, br));
 
         const uint32_t sib_def = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::binary), val_rep::i64,
-                      static_cast<uint8_t>(binary_kind::add),
-                      static_cast<uint8_t>(ovf_policy::wrap), 0u, 0u, p0, p1},
-            {6u, 1});
+            prim_node{
+                static_cast<uint8_t>(prim_op::binary),
+                val_rep::i64,
+                static_cast<uint8_t>(binary_kind::add),
+                static_cast<uint8_t>(ovf_policy::wrap),
+                0u,
+                0u,
+                p0,
+                p1
+            },
+            {6u, 1}
+        );
         assert(g.blocks[bb1].insts.push(arena, sib_def));
         assert(g.blocks[bb1].edge_args[0].push(arena, sib_def));
         assert(g.blocks[bb1].insts.push(
-            arena, g.add_node(prim_node{static_cast<uint8_t>(prim_op::region_jump), val_rep::void_,
-                                        0u, 0u, PRIM_RETURN_BB, 0u, 0u, 0u},
-                              {8u, 1})));
+            arena,
+            g.add_node(
+                prim_node{
+                    static_cast<uint8_t>(prim_op::region_jump),
+                    val_rep::void_,
+                    0u,
+                    0u,
+                    PRIM_RETURN_BB,
+                    0u,
+                    0u,
+                    0u
+                },
+                {8u, 1}
+            )
+        ));
 
         // bb2 cutpoint illegally references sib_def from non-dominating sibling bb1!
         const uint32_t ovf2 = g.add_node(
-            prim_node{static_cast<uint8_t>(prim_op::binary), val_rep::i64,
-                      static_cast<uint8_t>(binary_kind::add),
-                      static_cast<uint8_t>(ovf_policy::deopt_on_ovf), 0u, 0u, p0, p0},
-            {10u, 1});
+            prim_node{
+                static_cast<uint8_t>(prim_op::binary),
+                val_rep::i64,
+                static_cast<uint8_t>(binary_kind::add),
+                static_cast<uint8_t>(ovf_policy::deopt_on_ovf),
+                0u,
+                0u,
+                p0,
+                p0
+            },
+            {10u, 1}
+        );
         assert(g.blocks[bb2].insts.push(arena, ovf2));
         assert(g.blocks[bb2].edge_args[0].push(arena, ovf2));
         assert(g.blocks[bb2].insts.push(
-            arena, g.add_node(prim_node{static_cast<uint8_t>(prim_op::region_jump), val_rep::void_,
-                                        0u, 0u, PRIM_RETURN_BB, 0u, 0u, 0u},
-                              {12u, 1})));
+            arena,
+            g.add_node(
+                prim_node{
+                    static_cast<uint8_t>(prim_op::region_jump),
+                    val_rep::void_,
+                    0u,
+                    0u,
+                    PRIM_RETURN_BB,
+                    0u,
+                    0u,
+                    0u
+                },
+                {12u, 1}
+            )
+        ));
 
         const slot_binding bad_sb[1] = {{sib_def, 0u, val_rep::i64}};
-        cutpoint_desc cp{};
-        cp.cutpoint_id = 0u;
-        cp.resume_prim_pc = ovf2;
+        cutpoint_desc      cp{};
+        cp.cutpoint_id     = 0u;
+        cp.resume_prim_pc  = ovf2;
         cp.slot_map_offset = encode_slot_map(g, bad_sb);
-        cp.slot_count = 1u;
+        cp.slot_count      = 1u;
         assert(g.cutpoints.push_back(cp));
 
         lower_env env{};
-        env.on_deopt_spill = cap_cb;
+        env.on_deopt_spill_frame = cap_cb;
         lower_config cfg{};
-        cfg.abi = entry_abi::c_scalar;
+        cfg.abi          = entry_abi::c_scalar;
         cfg.run_verifier = false;
-        cfg.resume_g = &g;
+        cfg.resume_g     = &g;
         for (auto arch : {v16::substrate::TargetArch::ARM64, v16::substrate::TargetArch::X86_64}) {
             lower_result lr{};
-            auto* u = compile_prim_unit(g, env, cfg, arch, &lr);
-            assert(u == nullptr && !lr.ok() && lr.error != nullptr &&
-                   std::strcmp(lr.error, "UNRESOLVED_DEOPT_LIVE_VALUE") == 0);
+            auto*        u = compile_prim_unit(g, env, cfg, arch, &lr);
+            assert(
+                u == nullptr && !lr.ok() && lr.error != nullptr
+                && std::strcmp(lr.error, "UNRESOLVED_DEOPT_LIVE_VALUE") == 0
+            );
         }
     }
 }
@@ -3112,21 +3591,28 @@ int pr88_on_unlock_cs(void* ctx, uint16_t slot, step_cursor*) noexcept {
     return 0;
 }
 
-int pr88_host_prim(void* ctx, uint32_t node_id, const prim_node& n,
-                   std::span<const uint32_t>, val_slot* ssa_vals, step_cursor*) noexcept {
+int pr88_host_prim(
+    void*            ctx,
+    uint32_t         node_id,
+    const prim_node& n,
+    std::span<const uint32_t>,
+    val_slot* ssa_vals,
+    step_cursor*
+) noexcept {
     auto* st = static_cast<pr88_cs_state*>(ctx);
     if (node_id == st->fail_prim_pc) return -1;
-    if (static_cast<prim_op>(n.op) == prim_op::binary &&
-        static_cast<binary_kind>(n.subop) == binary_kind::add) {
+    if (static_cast<prim_op>(n.op) == prim_op::binary
+        && static_cast<binary_kind>(n.subop) == binary_kind::add) {
         ssa_vals[node_id].u64 = ssa_vals[n.lhs].u64 + ssa_vals[n.rhs].u64;
         return 0;
     }
     return -1;
 }
 
-int pr88_on_return(void* ctx, std::span<const val_slot> rvals, std::span<const val_rep>,
-                   uint64_t* out_obj) noexcept {
-    auto* st = static_cast<pr88_cs_state*>(ctx);
+int pr88_on_return(
+    void* ctx, std::span<const val_slot> rvals, std::span<const val_rep>, uint64_t* out_obj
+) noexcept {
+    auto* st    = static_cast<pr88_cs_state*>(ctx);
     st->ret_val = rvals.empty() ? 0ULL : rvals[0].u64;
     *out_obj    = st->ret_val;
     return 0;
@@ -3141,8 +3627,9 @@ struct pr88_boundary_ctx {
     int64_t           mat_sum     = 0;
 };
 
-int pr88_mat_virt(void* raw, const virt_obj_plan& p, const val_slot* fields,
-                  uint64_t* out_obj) noexcept {
+int pr88_mat_virt(
+    void* raw, const virt_obj_plan& p, const val_slot* fields, uint64_t* out_obj
+) noexcept {
     auto* c = static_cast<pr88_boundary_ctx*>(raw);
     c->mat_cnt += 1u;
     int64_t acc = 0;
@@ -3152,15 +3639,18 @@ int pr88_mat_virt(void* raw, const virt_obj_plan& p, const val_slot* fields,
     return 0;
 }
 
-int32_t pr88_on_boundary_spill(uint32_t cp_id, uint32_t fault_kind, const val_slot* live_slots,
-                               uint32_t slot_count, void* raw_ctx) noexcept {
-    auto* c = static_cast<pr88_boundary_ctx*>(raw_ctx);
+uint32_t pr88_on_boundary_spill(
+    const v16::substrate::deopt_spill_frame* f, void* raw_ctx
+) noexcept {
+    const uint32_t  cp_id = f->cutpoint_id, fault_kind = f->fault_kind, slot_count = f->slot_count;
+    const val_slot* live_slots = f->live_slots;
+    auto*           c          = static_cast<pr88_boundary_ctx*>(raw_ctx);
     c->deopt_calls += 1u;
     c->last_cp = cp_id;
     assert(c->resume_g != nullptr && cp_id < c->resume_g->cutpoints.size());
 
-    val_slot ext_slots[32]{};
-    uint8_t  ext_bound[32]{};
+    val_slot    ext_slots[32]{};
+    uint8_t     ext_bound[32]{};
     step_cursor cur{};
     cur.fault_kind       = static_cast<uint16_t>(fault_kind);
     cur.ext_locals       = ext_slots;
@@ -3179,69 +3669,73 @@ int32_t pr88_on_boundary_spill(uint32_t cp_id, uint32_t fault_kind, const val_sl
     resume_host rhost{};
     rhost.ctx                 = c;
     rhost.on_materialize_virt = pr88_mat_virt;
-    rhost.on_return = [](void* rctx, std::span<const val_slot> rv, std::span<const val_rep>,
-                         uint64_t* out) noexcept -> int {
-        auto* bc       = static_cast<pr88_boundary_ctx*>(rctx);
+    rhost.on_return
+        = [](
+              void* rctx, std::span<const val_slot> rv, std::span<const val_rep>, uint64_t* out
+          ) noexcept -> int {
+        auto* bc        = static_cast<pr88_boundary_ctx*>(rctx);
         bc->resumed_ret = rv.empty() ? 0ULL : rv[0].u64;
         *out            = bc->resumed_ret;
         return 0;
     };
-    const resume_result rr =
-        resume_boxed(*c->resume_g, cur, c->resume_g->cutpoints[cp_id], rhost, nullptr);
+    const resume_result rr
+        = resume_boxed(*c->resume_g, cur, c->resume_g->cutpoints[cp_id], rhost, nullptr);
     assert(rr.status == resume_status::returned);
     return 0;
 }
 
-int64_t  g_pr88_heap[16][4]{};
-uint32_t g_pr88_heap_next = 0u;
-uint32_t g_pr88_last_ctor = 0u;
+int64_t                   g_pr88_heap[16][4]{};
+uint32_t                  g_pr88_heap_next = 0u;
+[[maybe_unused]] uint32_t g_pr88_last_ctor = 0u;
 
 void pr88_noop_rc(uint64_t) noexcept {}
 
-int64_t pr88_mock_commit_helper(uint32_t helper_id, const uint64_t* args, uint32_t argc,
-                                int32_t* err) {
-    if (err != nullptr) *err = 0;
-    g_pr88_last_ctor = helper_id & 0xFFFFu;
+uint32_t pr88_mock_commit_helper(
+    uint32_t helper_id, const uint64_t* args, uint32_t argc, prim_call_out* out, void*
+) {
+    g_pr88_last_ctor   = helper_id & 0xFFFFu;
     const uint32_t idx = (g_pr88_heap_next++) & 15u;
     for (uint32_t i = 0; i < 4u; ++i) {
         g_pr88_heap[idx][i] = (i < argc) ? static_cast<int64_t>(args[i]) : 0;
     }
-    return reinterpret_cast<int64_t>(&g_pr88_heap[idx][0]);
+    out->status      = V16_STATUS_OK;
+    out->rets[0].u64 = reinterpret_cast<uint64_t>(&g_pr88_heap[idx][0]);
+    return V16_STATUS_OK;
 }
 
 void test_pr88_projection_sroa_verify_and_resume_boxed() {
     // 1. ownership.cpp:829 opt_to_resume_pc monotonicity + succ_bb <= b backedge truncation.
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph resume_g(arena, 2u);
-        graph_builder b(resume_g);
+        compile_arena       arena(scope);
+        prim_graph          resume_g(arena, 2u);
+        graph_builder       b(resume_g);
 
         // bb0 (selected): branches to cold bb1 (unselected, shifts opt_g node IDs!) or hot bb2.
         b.set_block(0u);
         assert(resume_g.ensure_block(3u));
         auto add_entry_p = [&](uint16_t idx, val_rep rep) -> uint32_t {
             prim_node pn{};
-            pn.op        = static_cast<uint8_t>(prim_op::constant);
-            pn.rep       = rep;
-            pn.subop     = static_cast<uint8_t>(const_kind::block_param);
-            pn.aux_id    = 0u;
-            pn.extra_u16 = idx;
+            pn.op             = static_cast<uint8_t>(prim_op::constant);
+            pn.rep            = rep;
+            pn.subop          = static_cast<uint8_t>(const_kind::block_param);
+            pn.aux_id         = 0u;
+            pn.extra_u16      = idx;
             const uint32_t id = resume_g.add_node(pn, {0u, 1});
             assert(resume_g.blocks[0u].params.push(arena, id));
             return id;
         };
         const val<obj_ref> p_obj{add_entry_p(0u, val_rep::obj_ref)};
         const val<int64_t> p_lim{add_entry_p(1u, val_rep::i64)};
-        const auto c0 = b.constant<int64_t>(0);
-        const auto c1 = b.constant<int64_t>(1);
-        const auto pos = b.compare<int64_t>(cmp_pred::gt, p_lim, c0);
+        const auto         c0        = b.constant<int64_t>(0);
+        const auto         c1        = b.constant<int64_t>(1);
+        const auto         pos       = b.compare<int64_t>(cmp_pred::gt, p_lim, c0);
         const val<any_rep> init_i[1] = {c0};
-        prim_node p_loop{};
-        p_loop.op    = static_cast<uint8_t>(prim_op::constant);
-        p_loop.rep   = val_rep::i64;
-        p_loop.subop = static_cast<uint8_t>(const_kind::block_param);
-        p_loop.aux_id = 2u;
+        prim_node          p_loop{};
+        p_loop.op             = static_cast<uint8_t>(prim_op::constant);
+        p_loop.rep            = val_rep::i64;
+        p_loop.subop          = static_cast<uint8_t>(const_kind::block_param);
+        p_loop.aux_id         = 2u;
         const uint32_t p_i_id = resume_g.add_node(p_loop, {8u, 3});
         assert(resume_g.blocks[2u].params.push(arena, p_i_id));
         b.region_branch(pos, 2u, 1u, init_i, {});
@@ -3258,11 +3752,11 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
         // Hot loop bb2 (selected): guard BEFORE store_field, then loop backedge 2 -> 2!
         b.set_block(2u);
         const val<int64_t> p_i{p_i_id};
-        const auto in_b = b.compare<int64_t>(cmp_pred::lt, p_i, p_lim);
-        b.guard_pred(in_b, 0u); // cp 0 sits BEFORE store_field in bb2
+        const auto         in_b = b.compare<int64_t>(cmp_pred::lt, p_i, p_lim);
+        b.guard_pred(in_b, 0u);   // cp 0 sits BEFORE store_field in bb2
         b.store_field<int64_t>(p_obj, 0u, p_i);
-        const auto next_i = b.binary<int64_t>(binary_kind::add, p_i, c1);
-        const auto more   = b.compare<int64_t>(cmp_pred::lt, next_i, p_lim);
+        const auto         next_i    = b.binary<int64_t>(binary_kind::add, p_i, c1);
+        const auto         more      = b.compare<int64_t>(cmp_pred::lt, next_i, p_lim);
         const val<any_rep> back_i[1] = {next_i};
         b.region_branch(more, 2u, 3u, back_i, {});
         assert(resume_g.blocks[2u].in_edges.push(arena, cfg_edge{2u, 0u}));
@@ -3270,7 +3764,7 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
 
         // Exit bb3 (selected): post-effect guard cp 1.
         b.set_block(3u);
-        const auto t_const = b.constant<bool>(true);
+        const auto     t_const       = b.constant<bool>(true);
         const uint32_t post_guard_pc = t_const.id;
         b.guard_pred(t_const, 1u);
         const val<any_rep> r3[1] = {p_lim};
@@ -3285,7 +3779,7 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
         assert(resume_g.cutpoints.push_back(cp0) && resume_g.cutpoints.push_back(cp1));
 
         const uint8_t sel[4] = {1u, 0u, 1u, 1u};
-        prim_graph* opt_ok = project_opt_graph(resume_g, sel);
+        prim_graph*   opt_ok = project_opt_graph(resume_g, sel);
         assert(opt_ok != nullptr);
         // Valid side-effecting loop + monotone exit guard MUST pass verify_graph!
         assert(verify_graph(*opt_ok, &resume_g).ok());
@@ -3302,9 +3796,9 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
     {
         // 2a. Diamond sibling isolation + unchanged field survival across join.
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 0u);
-        graph_builder b(g);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 0u);
+        graph_builder       b(g);
         assert(g.ensure_block(3u));
 
         b.set_block(0u);
@@ -3315,39 +3809,39 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
         const val<bool> cond{g.add_node(cp_n, {0u, 1})};
         assert(g.blocks[0u].params.push(arena, cond.id));
 
-        const auto x0 = b.constant<int64_t>(10);
-        const auto y0 = b.constant<int64_t>(20);
+        const auto         x0        = b.constant<int64_t>(10);
+        const auto         y0        = b.constant<int64_t>(20);
         const val<any_rep> f_init[2] = {x0, y0};
-        const auto pt = b.alloc_virt(1u, f_init);
+        const auto         pt        = b.alloc_virt(1u, f_init);
         b.region_branch(cond, 1u, 2u);
         assert(g.blocks[1u].in_edges.push(arena, cfg_edge{0u, 0u}));
         assert(g.blocks[2u].in_edges.push(arena, cfg_edge{0u, 1u}));
 
-        b.set_block(1u); // Single-pred then-branch mutates field 0 to 99!
+        b.set_block(1u);   // Single-pred then-branch mutates field 0 to 99!
         const auto x99 = b.constant<int64_t>(99);
         b.store_field<int64_t>(pt, 0u, x99);
         b.region_jump(3u);
         assert(g.blocks[3u].in_edges.push(arena, cfg_edge{1u, 0u}));
 
-        b.set_block(2u); // Single-pred else-branch MUST read x0 (10), NEVER sibling x99!
-        const auto rx_else = b.load_field<int64_t>(pt, 0u);
+        b.set_block(2u);   // Single-pred else-branch MUST read x0 (10), NEVER sibling x99!
+        const auto rx_else   = b.load_field<int64_t>(pt, 0u);
         const auto keep_else = b.binary<int64_t>(binary_kind::add, rx_else, y0);
         // Cutpoint in bb2 references forwarded rx_else -> slot_map_bytes MUST rewrite to x0!
         const slot_binding sb2[1] = {{rx_else.id, 0u, val_rep::i64}};
-        cutpoint_desc cp2{};
-        cp2.cutpoint_id    = 0u;
-        cp2.resume_prim_pc = keep_else.id;
+        cutpoint_desc      cp2{};
+        cp2.cutpoint_id     = 0u;
+        cp2.resume_prim_pc  = keep_else.id;
         cp2.slot_map_offset = encode_slot_map(g, sb2);
-        cp2.slot_count     = 1u;
+        cp2.slot_count      = 1u;
         assert(g.cutpoints.push_back(cp2));
-        const auto chk_else = b.binary<int64_t>(
-            binary_kind::add, keep_else, y0, ovf_policy::deopt_on_ovf, 0u);
+        const auto chk_else
+            = b.binary<int64_t>(binary_kind::add, keep_else, y0, ovf_policy::deopt_on_ovf, 0u);
         b.region_jump(3u);
         assert(g.blocks[3u].in_edges.push(arena, cfg_edge{2u, 0u}));
 
-        b.set_block(3u); // Join block: field 1 (y0=20) is unchanged on both arms -> forwards!
-        const auto ry_join = b.load_field<int64_t>(pt, 1u);
-        const val<any_rep> ret[1] = {ry_join};
+        b.set_block(3u);   // Join block: field 1 (y0=20) is unchanged on both arms -> forwards!
+        const auto         ry_join = b.load_field<int64_t>(pt, 1u);
+        const val<any_rep> ret[1]  = {ry_join};
         b.emit_return(ret);
 
         compile_metrics m{};
@@ -3358,42 +3852,46 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
         (void)chk_else;
 
         slot_binding dec[1]{};
-        assert(decode_slot_map({g.slot_map_bytes.data(), g.slot_map_bytes.size()},
-                               g.cutpoints[0u].slot_map_offset, 1u, dec));
+        assert(decode_slot_map(
+            {g.slot_map_bytes.data(), g.slot_map_bytes.size()},
+            g.cutpoints[0u].slot_map_offset,
+            1u,
+            dec
+        ));
         assert(dec[0].ssa_val_id == x0.id);
     }
     {
         // 2b. Pre-commit store_field sync, ctor-aware commit_virt dedup, post-commit receiver
         // rewrite from pt (0x0) to h1, and native JIT execution without null-deref SIGSEGV!
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 0u);
-        graph_builder b(g);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 0u);
+        graph_builder       b(g);
         b.set_block(0u);
-        const auto x0    = b.constant<int64_t>(10);
-        const auto y0    = b.constant<int64_t>(55);
-        const auto x_pre = b.constant<int64_t>(42);
+        const auto         x0        = b.constant<int64_t>(10);
+        const auto         y0        = b.constant<int64_t>(55);
+        const auto         x_pre     = b.constant<int64_t>(42);
         const val<any_rep> f_init[2] = {x0, y0};
-        const auto pt  = b.alloc_virt(1u, f_init);
-        const auto pt2 = b.alloc_virt(1u, f_init);
-        b.store_field<int64_t>(pt, 0u, x_pre);          // Pre-commit virtual mutation -> syncs!
-        const auto h1 = b.commit_virt(pt, 1u, f_init);  // Receives {42, 55}
-        const auto h2 = b.commit_virt(pt, 1u, f_init);  // Same ctor + args -> deduplicates to h1!
-        const auto c1 = b.commit_virt(pt2, 1u, f_init); // ctor 1 on pt2
-        const auto c2 = b.commit_virt(pt2, 2u, f_init); // Distinct ctor 2 != 1 -> NOT deduped!
+        const auto         pt        = b.alloc_virt(1u, f_init);
+        const auto         pt2       = b.alloc_virt(1u, f_init);
+        b.store_field<int64_t>(pt, 0u, x_pre);            // Pre-commit virtual mutation -> syncs!
+        const auto h1 = b.commit_virt(pt, 1u, f_init);    // Receives {42, 55}
+        const auto h2 = b.commit_virt(pt, 1u, f_init);    // Same ctor + args -> deduplicates to h1!
+        const auto c1 = b.commit_virt(pt2, 1u, f_init);   // ctor 1 on pt2
+        const auto c2 = b.commit_virt(pt2, 2u, f_init);   // Distinct ctor 2 != 1 -> NOT deduped!
         for (uint32_t cid : {h1.id, h2.id, c1.id, c2.id})
             g.nodes[cid].policy |= MEM_PROVEN_ATOMIC_LEAF;
         const auto r_pre = b.load_field<int64_t>(h1, 0u);
         const auto x_mut = b.constant<int64_t>(777);
-        b.store_field<int64_t>(h1, 0u, x_mut);          // Clobbers committed heap handle!
-        const auto rx_after = b.load_field<int64_t>(pt, 0u); // Rewrites pt -> h1 (reads 777)!
-        const auto ry_after = b.load_field<int64_t>(c2, 1u); // Reads 55 from distinct c2
+        b.store_field<int64_t>(h1, 0u, x_mut);                 // Clobbers committed heap handle!
+        const auto rx_after = b.load_field<int64_t>(pt, 0u);   // Rewrites pt -> h1 (reads 777)!
+        const auto ry_after = b.load_field<int64_t>(c2, 1u);   // Reads 55 from distinct c2
         const auto same_h   = b.compare<obj_ref>(cmp_pred::eq, h1, h2);
         const auto diff_h   = b.compare<obj_ref>(cmp_pred::ne, c1, c2);
         b.guard_pred(same_h, 0u);
         b.guard_pred(diff_h, 1u);
-        const auto s1  = b.binary<int64_t>(binary_kind::add, r_pre, rx_after);
-        const auto tot = b.binary<int64_t>(binary_kind::add, s1, ry_after);
+        const auto         s1     = b.binary<int64_t>(binary_kind::add, r_pre, rx_after);
+        const auto         tot    = b.binary<int64_t>(binary_kind::add, s1, ry_after);
         const val<any_rep> ret[1] = {tot};
         b.emit_return(ret);
 
@@ -3411,17 +3909,17 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
         assert(verify_graph(g).ok());
 
         const field_desc fds[2] = {{0, 8u, 0u, 0u, 0u}, {8, 8u, 0u, 0u, 0u}};
-        lower_env env{};
-        env.fields             = fds;
-        env.direct_call_i64_fn = pr88_mock_commit_helper;
-        env.rc.incref_cabi     = pr88_noop_rc;
-        env.rc.decref_cabi     = pr88_noop_rc;
+        lower_env        env{};
+        env.fields         = fds;
+        env.direct_call_fn = pr88_mock_commit_helper;
+        env.rc.incref_cabi = pr88_noop_rc;
+        env.rc.decref_cabi = pr88_noop_rc;
         lower_config cfg{};
         cfg.abi      = entry_abi::c_scalar;
         cfg.qualname = "prim_test_pr88_sroa_commit_native";
         cfg.filename = "test_prim.py";
         lower_result lr{};
-        auto* unit = compile_prim_unit(g, env, cfg, v16::substrate::host_arch(), &lr);
+        auto*        unit = compile_prim_unit(g, env, cfg, v16::substrate::host_arch(), &lr);
         assert(lr.ok() && unit != nullptr);
         const auto fn = reinterpret_cast<int64_t (*)()>(unit->entry_ptrs[0]);
         assert(fn() == 42 + 777 + 55);
@@ -3431,31 +3929,32 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
     // 3. resume_boxed.cpp:449-458 host.on_lock_cs lifecycle + borrow_pin zero-clobber protection.
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 1u);
-        slot_ssa_builder ssa(g, 1u);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 1u);
+        slot_ssa_builder    ssa(g, 1u);
 
         // bb0: write_local(0, 10) -> jump bb1 -> read_local(0) + critical_enter(2, 5) + fault
         ssa.begin_block(0u);
         ssa.set_loc(0u, 1);
-        const auto obj_a =
-            ssa.emit().constant<obj_ref>(obj_ref{0xA1ULL}, borrow_kind::pinned_const);
-        const auto obj_b =
-            ssa.emit().constant<obj_ref>(obj_ref{0xB2ULL}, borrow_kind::pinned_const);
-        const auto c10   = ssa.emit().constant<int64_t>(10);
+        const auto obj_a
+            = ssa.emit().constant<obj_ref>(obj_ref{0xA1ULL}, borrow_kind::pinned_const);
+        const auto obj_b
+            = ssa.emit().constant<obj_ref>(obj_ref{0xB2ULL}, borrow_kind::pinned_const);
+        const auto c10 = ssa.emit().constant<int64_t>(10);
         ssa.write_local(0u, 0u, c10);
         ssa.emit_jump(1u);
 
         ssa.begin_block(1u);
         ssa.seal_block(1u);
         ssa.set_loc(10u, 2);
-        const auto ld_x = ssa.read_local(1u, 0u, val_rep::i64); // borrow_pin(checked_local)
+        const auto ld_x = ssa.read_local(1u, 0u, val_rep::i64);   // borrow_pin(checked_local)
         const auto tok2 = ssa.emit().critical_enter(obj_a, obj_b, 2u);
         const auto tok5 = ssa.emit().critical_enter(obj_b, {}, 5u);
         // Host-evaluated u64 add (rep i64 ovf_on_deopt -> goes to on_host_prim on overflow!)
         const auto big  = ssa.emit().constant<int64_t>(INT64_MAX);
         const auto boom = ssa.emit().binary<int64_t>(
-            binary_kind::add, {ld_x.id}, big, ovf_policy::deopt_on_ovf, 0u);
+            binary_kind::add, {ld_x.id}, big, ovf_policy::deopt_on_ovf, 0u
+        );
         ssa.emit().critical_exit(tok5);
         ssa.emit().critical_exit(tok2);
         const val<any_rep> r1[1] = {boom};
@@ -3465,7 +3964,7 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
         ssa.seal_block(2u);
         ssa.set_loc(30u, 5);
         // Handler bb2 reads local 0 again (must still be 55 from cur.slots[0], NOT clobbered to 0!)
-        const auto h_x = ssa.read_local(2u, 0u, val_rep::i64);
+        const auto         h_x   = ssa.read_local(2u, 0u, val_rep::i64);
         const val<any_rep> r2[1] = {h_x};
         ssa.emit_return(r2);
         assert(ssa.finalize());
@@ -3484,7 +3983,7 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
         cur.assigned_mask_lo = 1u;
 
         pr88_cs_state st{};
-        st.fail_prim_pc = boom.id; // Trigger unwind while CS 2 and CS 5 are open!
+        st.fail_prim_pc = boom.id;   // Trigger unwind while CS 2 and CS 5 are open!
         resume_host host{};
         host.ctx          = &st;
         host.on_lock_cs   = pr88_on_lock_cs;
@@ -3507,7 +4006,7 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
             cur2.slots[0].i64     = 55;
             cur2.assigned_mask_lo = 1u;
             pr88_cs_state st2{};
-            st2.fail_slot = 5; // CS 2 succeeds, CS 5 fails (< 0) -> unwinds to handler bb2!
+            st2.fail_slot     = 5;   // CS 2 succeeds, CS 5 fails (< 0) -> unwinds to handler bb2!
             resume_host host2 = host;
             host2.ctx         = &st2;
             const resume_result rr2 = resume_boxed(g, cur2, cp, host2, nullptr);
@@ -3521,9 +4020,9 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
         //     while loop-defined anchor borrow_pin legitimately updates from non-zero to 0!
         {
             dct8::lexical_scope s3;
-            compile_arena a3(s3);
-            prim_graph g3(a3, 0u);
-            graph_builder b3(g3);
+            compile_arena       a3(s3);
+            prim_graph          g3(a3, 0u);
+            graph_builder       b3(g3);
             assert(g3.ensure_block(2u));
 
             b3.set_block(0u);
@@ -3532,22 +4031,22 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
             unm.rep   = val_rep::i64;
             unm.subop = static_cast<uint8_t>(const_kind::block_param);
             const val<int64_t> unmapped_lhs{g3.add_node(unm, {0u, 1})};
-            prim_node bp0{};
+            prim_node          bp0{};
             bp0.op  = static_cast<uint8_t>(prim_op::borrow_pin);
             bp0.rep = val_rep::i64;
             bp0.lhs = unmapped_lhs.id;
             bp0.rhs = UINT32_MAX;
             const val<int64_t> prebound_pin{g3.emit_inst(0u, bp0, {0u, 1})};
-            const auto c1 = b3.constant<int64_t>(1);
+            const auto         c1    = b3.constant<int64_t>(1);
             const val<any_rep> j0[2] = {c1, prebound_pin};
 
             auto mk_lp = [&](uint16_t idx) -> val<int64_t> {
                 prim_node pn{};
-                pn.op        = static_cast<uint8_t>(prim_op::constant);
-                pn.rep       = val_rep::i64;
-                pn.subop     = static_cast<uint8_t>(const_kind::block_param);
-                pn.aux_id    = 1u;
-                pn.extra_u16 = idx;
+                pn.op             = static_cast<uint8_t>(prim_op::constant);
+                pn.rep            = val_rep::i64;
+                pn.subop          = static_cast<uint8_t>(const_kind::block_param);
+                pn.aux_id         = 1u;
+                pn.extra_u16      = idx;
                 const uint32_t id = g3.add_node(pn, {4u, 2});
                 assert(g3.blocks[1u].params.push(a3, id));
                 return {id};
@@ -3563,10 +4062,10 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
             bp_l.lhs = p_cnt.id;
             bp_l.rhs = UINT32_MAX;
             const val<int64_t> pin_loop{g3.emit_inst(1u, bp_l, {4u, 2})};
-            const auto n_acc = b3.binary<int64_t>(binary_kind::add, p_acc, pin_loop);
-            const auto c0    = b3.constant<int64_t>(0);
-            const auto more  = b3.compare<int64_t>(cmp_pred::gt, pin_loop, c0);
-            const auto n_cnt = b3.binary<int64_t>(binary_kind::sub, pin_loop, c1);
+            const auto         n_acc     = b3.binary<int64_t>(binary_kind::add, p_acc, pin_loop);
+            const auto         c0        = b3.constant<int64_t>(0);
+            const auto         more      = b3.compare<int64_t>(cmp_pred::gt, pin_loop, c0);
+            const auto         n_cnt     = b3.binary<int64_t>(binary_kind::sub, pin_loop, c1);
             const val<any_rep> back_a[2] = {n_cnt, n_acc};
             const val<any_rep> exit_a[1] = {n_acc};
 
@@ -3584,16 +4083,16 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
             b3.emit_return(r_out);
 
             const slot_binding sb3[1] = {{prebound_pin.id, 0u, val_rep::i64}};
-            cutpoint_desc cp3{};
+            cutpoint_desc      cp3{};
             cp3.resume_prim_pc  = prebound_pin.id;
             cp3.slot_map_offset = encode_slot_map(g3, sb3);
             cp3.slot_count      = 1u;
             step_cursor cur3{};
             cur3.slots[0].i64 = 77;
             pr88_cs_state st3{};
-            resume_host h3{};
-            h3.ctx       = &st3;
-            h3.on_return = pr88_on_return;
+            resume_host   h3{};
+            h3.ctx                  = &st3;
+            h3.on_return            = pr88_on_return;
             const resume_result rr3 = resume_boxed(g3, cur3, cp3, h3, nullptr);
             assert(rr3.status == resume_status::returned && rr3.obj_ref == 78ULL);
         }
@@ -3602,8 +4101,8 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
     // 4. simplify.cpp sparse project_opt_graph + boundary cutpoint writeback + native JIT deopt!
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph resume_g(arena, 2u);
+        compile_arena       arena(scope);
+        prim_graph          resume_g(arena, 2u);
         resume_g.virt_count = 1u;
         graph_builder b(resume_g);
         assert(resume_g.ensure_block(2u));
@@ -3616,27 +4115,27 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
         b.set_block(0u);
         auto mk_ep = [&](uint16_t idx) -> val<int64_t> {
             prim_node pn{};
-            pn.op        = static_cast<uint8_t>(prim_op::constant);
-            pn.rep       = val_rep::i64;
-            pn.subop     = static_cast<uint8_t>(const_kind::block_param);
-            pn.aux_id    = 0u;
-            pn.extra_u16 = idx;
+            pn.op             = static_cast<uint8_t>(prim_op::constant);
+            pn.rep            = val_rep::i64;
+            pn.subop          = static_cast<uint8_t>(const_kind::block_param);
+            pn.aux_id         = 0u;
+            pn.extra_u16      = idx;
             const uint32_t id = resume_g.add_node(pn, {0u, 10});
             assert(resume_g.blocks[0u].params.push(arena, id));
             return {id};
         };
-        const auto px = mk_ep(0u);
-        const auto py = mk_ep(1u);
+        const auto         px         = mk_ep(0u);
+        const auto         py         = mk_ep(1u);
         const val<any_rep> vfields[2] = {px, py};
-        const auto pt  = b.alloc_virt(7u, vfields);
-        const auto sum = b.binary<int64_t>(binary_kind::add, px, py);
-        const auto c0  = b.constant<int64_t>(0);
-        const auto ok  = b.compare<int64_t>(cmp_pred::ge, px, c0);
+        const auto         pt         = b.alloc_virt(7u, vfields);
+        const auto         sum        = b.binary<int64_t>(binary_kind::add, px, py);
+        const auto         c0         = b.constant<int64_t>(0);
+        const auto         ok         = b.compare<int64_t>(cmp_pred::ge, px, c0);
 
         prim_node p2_n{};
-        p2_n.op    = static_cast<uint8_t>(prim_op::constant);
-        p2_n.rep   = val_rep::i64;
-        p2_n.subop = static_cast<uint8_t>(const_kind::block_param);
+        p2_n.op     = static_cast<uint8_t>(prim_op::constant);
+        p2_n.rep    = val_rep::i64;
+        p2_n.subop  = static_cast<uint8_t>(const_kind::block_param);
         p2_n.aux_id = 2u;
         const val<int64_t> p_cold{resume_g.add_node(p2_n, {12u, 20})};
         assert(resume_g.blocks[2u].params.push(arena, p_cold.id));
@@ -3646,25 +4145,26 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
         assert(resume_g.blocks[1u].in_edges.push(arena, cfg_edge{0u, 0u}));
         assert(resume_g.blocks[2u].in_edges.push(arena, cfg_edge{0u, 1u}));
 
-        b.set_block(1u); // Hot selected block
-        const auto hot_res = b.binary<int64_t>(binary_kind::add, sum, sum);
+        b.set_block(1u);   // Hot selected block
+        const auto         hot_res    = b.binary<int64_t>(binary_kind::add, sum, sum);
         const val<any_rep> hot_ret[1] = {hot_res};
         b.emit_return(hot_ret);
 
-        b.set_block(2u); // Cold unselected block: uses block param p_cold, dominating py, AND pt!
+        b.set_block(2u);   // Cold unselected block: uses block param p_cold, dominating py, AND pt!
         const auto pt_ok = b.compare<obj_ref>(
-            cmp_pred::ne, pt, b.constant<obj_ref>(obj_ref{0ULL}, borrow_kind::pinned_const));
+            cmp_pred::ne, pt, b.constant<obj_ref>(obj_ref{0ULL}, borrow_kind::pinned_const)
+        );
         b.guard_pred(pt_ok, 0u);
-        const auto c1000    = b.constant<int64_t>(1000);
-        const auto cold_tmp = b.binary<int64_t>(binary_kind::add, p_cold, py);
-        const auto cold_res = b.binary<int64_t>(binary_kind::add, cold_tmp, c1000);
+        const auto         c1000       = b.constant<int64_t>(1000);
+        const auto         cold_tmp    = b.binary<int64_t>(binary_kind::add, p_cold, py);
+        const auto         cold_res    = b.binary<int64_t>(binary_kind::add, cold_tmp, c1000);
         const val<any_rep> cold_ret[1] = {cold_res};
         b.emit_return(cold_ret);
 
-        const size_t orig_nodes  = resume_g.nodes.size();
-        const size_t orig_blocks = resume_g.blocks.size();
+        const size_t  orig_nodes  = resume_g.nodes.size();
+        const size_t  orig_blocks = resume_g.blocks.size();
         const uint8_t sel_mask[3] = {1u, 1u, 0u};
-        prim_graph* opt_g = project_opt_graph(resume_g, sel_mask);
+        prim_graph*   opt_g       = project_opt_graph(resume_g, sel_mask);
         assert(opt_g != nullptr);
         // Source nodes and blocks stay 100% immutable while boundary cutpoint 0 is written back!
         assert(resume_g.nodes.size() == orig_nodes && resume_g.blocks.size() == orig_blocks);
@@ -3681,10 +4181,10 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
         pr88_boundary_ctx bctx{};
         bctx.resume_g = &resume_g;
         lower_env env{};
-        env.direct_call_i64_fn = pr88_mock_commit_helper;
-        env.on_deopt_spill     = pr88_on_boundary_spill;
-        env.deopt_ctx          = &bctx;
-        env.deopt_sentinel_i64 = -999999LL;
+        env.direct_call_fn       = pr88_mock_commit_helper;
+        env.on_deopt_spill_frame = pr88_on_boundary_spill;
+        env.deopt_ctx            = &bctx;
+        env.deopt_sentinel_i64   = -999999LL;
 
         lower_config cfg{};
         cfg.abi      = entry_abi::c_scalar;
@@ -3695,17 +4195,17 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
         // Dual-ISA verification: ARM64 dry-run + host native execution!
         for (auto arch : {v16::substrate::TargetArch::ARM64, v16::substrate::TargetArch::X86_64}) {
             lower_result lr{};
-            auto* u = compile_prim_unit(*opt_g, env, cfg, arch, &lr);
+            auto*        u = compile_prim_unit(*opt_g, env, cfg, arch, &lr);
             assert(lr.ok());
             if (u != nullptr) v16::substrate::release_unit_pin(u);
         }
 
         lower_result host_lr{};
-        auto* unit = compile_prim_unit(
-            *opt_g, env, cfg, v16::substrate::host_arch(), &host_lr, &metrics);
+        auto*        unit
+            = compile_prim_unit(*opt_g, env, cfg, v16::substrate::host_arch(), &host_lr, &metrics);
         assert(host_lr.ok() && unit != nullptr && unit->entry_ptrs[0] != nullptr);
 
-        using fn_t = int64_t (*)(int64_t, int64_t);
+        using fn_t    = int64_t (*)(int64_t, int64_t);
         const auto fn = reinterpret_cast<fn_t>(unit->entry_ptrs[0]);
 
         // Hot path (x = 12 >= 0, y = 30): runs 100% natively -> (12 + 30) * 2 = 84, 0 deopts!
@@ -3722,12 +4222,14 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
 
         v16::substrate::release_unit_pin(unit);
 
-        const size_t cp_cnt_after = resume_g.cutpoints.size();
-        const size_t sm_sz_after  = resume_g.slot_map_bytes.size();
-        const uint8_t bad_sel0[3] = {0u, 1u, 1u};
+        const size_t  cp_cnt_after = resume_g.cutpoints.size();
+        const size_t  sm_sz_after  = resume_g.slot_map_bytes.size();
+        const uint8_t bad_sel0[3]  = {0u, 1u, 1u};
         assert(project_opt_graph(resume_g, bad_sel0) == nullptr);
-        assert(resume_g.cutpoints.size() == cp_cnt_after &&
-               resume_g.slot_map_bytes.size() == sm_sz_after);
+        assert(
+            resume_g.cutpoints.size() == cp_cnt_after
+            && resume_g.slot_map_bytes.size() == sm_sz_after
+        );
     }
 
     // 5. Blind-review P0/P1 regressions:
@@ -3735,9 +4237,9 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
     //        boundary deopt_continue to an earlier cold block (2 -> 1) passes unless forged!
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
-        prim_graph g(arena, 0u);
-        graph_builder b(g);
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 0u);
+        graph_builder       b(g);
         assert(g.ensure_block(2u));
         b.set_block(0u);
         prim_node p0_n{};
@@ -3746,10 +4248,10 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
         p0_n.subop = static_cast<uint8_t>(const_kind::block_param);
         const val<obj_ref> p_obj{g.add_node(p0_n, {0u, 1})};
         assert(g.blocks[0u].params.push(arena, p_obj.id));
-        const auto c1   = b.constant<int64_t>(1);
-        const auto t_c  = b.constant<bool>(true);
+        const auto c1     = b.constant<int64_t>(1);
+        const auto t_c    = b.constant<bool>(true);
         const auto pre_pc = c1.id;
-        b.store_field<int64_t>(p_obj, 0u, c1); // Side effect in bb0!
+        b.store_field<int64_t>(p_obj, 0u, c1);   // Side effect in bb0!
         b.region_branch(t_c, 1u, 2u);
         assert(g.blocks[1u].in_edges.push(arena, cfg_edge{0u, 0u}));
         assert(g.blocks[2u].in_edges.push(arena, cfg_edge{0u, 1u}));
@@ -3780,8 +4282,8 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
 
         // Project keeping {0, 2, 3} with bb1 unselected (boundary deopt to earlier bb1 < bb3):
         g.cutpoints[0u].resume_prim_pc = ok1.id;
-        const uint8_t sel_tramp[4] = {1u, 0u, 1u, 1u};
-        prim_graph* proj = project_opt_graph(g, sel_tramp);
+        const uint8_t sel_tramp[4]     = {1u, 0u, 1u, 1u};
+        prim_graph*   proj             = project_opt_graph(g, sel_tramp);
         assert(proj != nullptr);
         assert(verify_graph(*proj, &g).ok());
         // Forging the synthesized boundary cutpoint resume_prim_pc MUST fail verify_graph!
@@ -3792,7 +4294,7 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
     //        + diamond join out_locals recovery across native JIT & resume_boxed!
     {
         dct8::lexical_scope scope;
-        compile_arena arena(scope);
+        compile_arena       arena(scope);
         // local_count = 15 -> next_slot starts at 15, so 2-field virt_obj_plan MUST align to 16!
         prim_graph resume_g(arena, 15u);
         resume_g.virt_count = 1u;
@@ -3800,17 +4302,17 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
 
         ssa.begin_block(0u);
         ssa.set_loc(0u, 1);
-        const auto px = ssa.bind_entry_param(0u, val_rep::i64);
-        const auto py = ssa.bind_entry_param(1u, val_rep::i64);
+        const auto         px     = ssa.bind_entry_param(0u, val_rep::i64);
+        const auto         py     = ssa.bind_entry_param(1u, val_rep::i64);
         const val<any_rep> vf0[2] = {px, py};
-        const auto pt    = ssa.emit().alloc_virt(9u, vf0);
-        const auto alias = ssa.emit().borrow_pin(pt);
-        const auto c100  = ssa.emit().constant<int64_t>(100);
-        const auto x_upd = ssa.emit().binary<int64_t>(binary_kind::add, {px.id}, c100);
+        const auto         pt     = ssa.emit().alloc_virt(9u, vf0);
+        const auto         alias  = ssa.emit().borrow_pin(pt);
+        const auto         c100   = ssa.emit().constant<int64_t>(100);
+        const auto         x_upd  = ssa.emit().binary<int64_t>(binary_kind::add, {px.id}, c100);
         // Mutate virtual field 0 through borrow_pin alias on hot path!
         ssa.emit().store_field<int64_t>(alias, 0u, x_upd);
-        const auto c0   = ssa.emit().constant<int64_t>(0);
-        const auto pos  = ssa.emit().compare<int64_t>(cmp_pred::ge, {py.id}, c0);
+        const auto c0  = ssa.emit().constant<int64_t>(0);
+        const auto pos = ssa.emit().compare<int64_t>(cmp_pred::ge, {py.id}, c0);
         ssa.emit_branch(pos, 1u, 2u);
 
         // Hot diamond arms bb1 & bb2 write distinct values to local slot 2 -> joins at bb3!
@@ -3842,8 +4344,8 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
         // Cold unselected bb5: uses borrow_pin alias (NOT pt directly!) AND reads joined local 2!
         ssa.begin_block(5u);
         ssa.seal_block(5u);
-        const auto null_ref =
-            ssa.emit().constant<obj_ref>(obj_ref{0ULL}, borrow_kind::pinned_const);
+        const auto null_ref
+            = ssa.emit().constant<obj_ref>(obj_ref{0ULL}, borrow_kind::pinned_const);
         const auto alias_ok = ssa.emit().compare<obj_ref>(cmp_pred::ne, alias, null_ref);
         ssa.emit().guard_pred(alias_ok, 0u);
         const auto jloc_cold = ssa.read_local(5u, 2u, val_rep::i64);
@@ -3859,7 +4361,7 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
         assert(resume_g.cutpoints.push_back(cp0));
 
         const uint8_t sel_mask[6] = {1u, 1u, 1u, 1u, 1u, 0u};
-        prim_graph* opt_g = project_opt_graph(resume_g, sel_mask);
+        prim_graph*   opt_g       = project_opt_graph(resume_g, sel_mask);
         assert(opt_g != nullptr);
         assert(resume_g.cutpoints.size() == 2u);
         const auto& bcp = resume_g.cutpoints[1u];
@@ -3874,13 +4376,13 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
         assert(verify_graph(*opt_g, &resume_g).ok());
 
         pr88_boundary_ctx bctx{};
-        bctx.resume_g = &resume_g;
+        bctx.resume_g           = &resume_g;
         const field_desc fds[2] = {{0, 8u, 0u, 0u, 0u}, {8, 8u, 0u, 0u, 0u}};
-        lower_env env{};
-        env.fields             = fds;
-        env.on_deopt_spill     = pr88_on_boundary_spill;
-        env.deopt_ctx          = &bctx;
-        env.deopt_sentinel_i64 = -888888LL;
+        lower_env        env{};
+        env.fields               = fds;
+        env.on_deopt_spill_frame = pr88_on_boundary_spill;
+        env.deopt_ctx            = &bctx;
+        env.deopt_sentinel_i64   = -888888LL;
         lower_config cfg{};
         cfg.abi      = entry_abi::c_scalar;
         cfg.resume_g = &resume_g;
@@ -3888,7 +4390,7 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
         cfg.filename = "test_prim.py";
 
         lower_result hlr{};
-        auto* unit = compile_prim_unit(*opt_g, env, cfg, v16::substrate::host_arch(), &hlr);
+        auto*        unit = compile_prim_unit(*opt_g, env, cfg, v16::substrate::host_arch(), &hlr);
         assert(hlr.ok() && unit != nullptr);
         const auto fn = reinterpret_cast<int64_t (*)(int64_t, int64_t)>(unit->entry_ptrs[0]);
 
@@ -3908,19 +4410,20 @@ void test_pr88_projection_sroa_verify_and_resume_boxed() {
 }
 
 struct pr90_call_ctx {
-    uint8_t  callee_detached = 0u;
-    uint32_t relay_calls     = 0u;
-    uint32_t span_acq_calls  = 0u;
-    uint32_t span_rel_calls  = 0u;
-    uint16_t active_spans    = 0u;
-    uint32_t deopt_calls     = 0u;
-    uint32_t last_fault      = 0u;
-    int64_t  force_relay_mode = 0; // 0 => rejoin OK, 1 => BOXED, 2 => EXC
+    uint8_t  callee_detached  = 0u;
+    uint32_t relay_calls      = 0u;
+    uint32_t span_acq_calls   = 0u;
+    uint32_t span_rel_calls   = 0u;
+    uint16_t active_spans     = 0u;
+    uint32_t deopt_calls      = 0u;
+    uint32_t last_fault       = 0u;
+    int64_t  force_relay_mode = 0;   // 0 => rejoin OK, 1 => BOXED, 2 => EXC
 };
 
 /// Cold 4-status direct-call relay callback for PR #90 tests.
-uint32_t pr90_direct_relay(uint32_t call_id, const uint64_t* args, uint32_t argc,
-                           prim_call_out* out, void* raw_ctx) noexcept {
+uint32_t pr90_direct_relay(
+    uint32_t call_id, const uint64_t* args, uint32_t argc, prim_call_out* out, void* raw_ctx
+) noexcept {
     auto* ctx = static_cast<pr90_call_ctx*>(raw_ctx);
     ctx->relay_calls += 1u;
     assert((call_id & 0x80000000u) != 0u && argc == 1u && out != nullptr);
@@ -3942,38 +4445,39 @@ uint32_t pr90_direct_relay(uint32_t call_id, const uint64_t* args, uint32_t argc
 }
 
 /// Mock PEP 3118 span acquisition callback for PR #90 tests.
-int32_t pr90_span_acq(uint64_t obj, uint32_t slot, uint32_t, void* raw_ctx) noexcept {
+int32_t pr90_span_acq(
+    void* slot_mem, uint64_t obj, uint32_t slot, uint32_t, void* raw_ctx
+) noexcept {
     auto* ctx = static_cast<pr90_call_ctx*>(raw_ctx);
     if (obj == 0xBADULL) return -1;
+    if (slot_mem) *static_cast<uint32_t*>(slot_mem) = slot;
     ctx->span_acq_calls += 1u;
     ctx->active_spans |= static_cast<uint16_t>(1u << slot);
     return 0;
 }
 
-/// Mock PEP 3118 span release callback for PR #90 tests.
-void pr90_span_rel(uint32_t slot, void* raw_ctx) noexcept {
-    auto* ctx = static_cast<pr90_call_ctx*>(raw_ctx);
+void pr90_span_rel(void* slot_mem, void* raw_ctx) noexcept {
+    auto*          ctx  = static_cast<pr90_call_ctx*>(raw_ctx);
+    const uint32_t slot = slot_mem ? *static_cast<const uint32_t*>(slot_mem) : 0u;
     ctx->span_rel_calls += 1u;
     ctx->active_spans = static_cast<uint16_t>(ctx->active_spans & ~(1u << slot));
 }
 
-/// Deopt spill recorder for PR #90 tests.
-int32_t pr90_on_deopt(uint32_t, uint32_t fault_kind, const val_slot*, uint32_t,
-                      void* raw_ctx) noexcept {
+uint32_t pr90_on_deopt(const v16::substrate::deopt_spill_frame* f, void* raw_ctx) noexcept {
     auto* ctx = static_cast<pr90_call_ctx*>(raw_ctx);
     ctx->deopt_calls += 1u;
-    ctx->last_fault   = fault_kind;
+    ctx->last_fault = f->fault_kind;
     return 0;
 }
 
 /// Verify 4-status multi-return direct calls, span hooks, and dual-ISA memory barriers.
 void test_pr90_4status_direct_calls_spans_and_mem_barriers() {
     dct8::lexical_scope scope;
-    compile_arena arena(scope);
-    pr90_call_ctx ctx{};
+    compile_arena       arena(scope);
+    pr90_call_ctx       ctx{};
 
     // 1. Compile 3-tuple prim_status_out callee: triple(x) -> (x + 1, x * 2, x - 3)
-    prim_graph callee_g(arena, 1u);
+    prim_graph    callee_g(arena, 1u);
     graph_builder cb(callee_g);
     cb.set_block(0u);
     prim_node p_x_n{};
@@ -3982,9 +4486,9 @@ void test_pr90_4status_direct_calls_spans_and_mem_barriers() {
     p_x_n.subop = static_cast<uint8_t>(const_kind::block_param);
     const val<int64_t> px{callee_g.add_node(p_x_n, {0u, 1})};
     assert(callee_g.blocks[0u].params.push(arena, px.id));
-    const auto r0 = cb.binary<int64_t>(binary_kind::add, px, cb.constant<int64_t>(1));
-    const auto r1 = cb.binary<int64_t>(binary_kind::mul, px, cb.constant<int64_t>(2));
-    const auto r2 = cb.binary<int64_t>(binary_kind::sub, px, cb.constant<int64_t>(3));
+    const auto         r0       = cb.binary<int64_t>(binary_kind::add, px, cb.constant<int64_t>(1));
+    const auto         r1       = cb.binary<int64_t>(binary_kind::mul, px, cb.constant<int64_t>(2));
+    const auto         r2       = cb.binary<int64_t>(binary_kind::sub, px, cb.constant<int64_t>(3));
     const val<any_rep> crets[3] = {r0, r1, r2};
     cb.emit_return(crets);
 
@@ -3994,22 +4498,21 @@ void test_pr90_4status_direct_calls_spans_and_mem_barriers() {
     ccfg.abi      = entry_abi::prim_status_out;
     ccfg.qualname = "pr90_triple_callee";
     lower_result clr{};
-    auto* callee_unit = compile_prim_unit(
-        callee_g, cenv, ccfg, v16::substrate::host_arch(), &clr);
+    auto* callee_unit = compile_prim_unit(callee_g, cenv, ccfg, v16::substrate::host_arch(), &clr);
     assert(clr.ok() && callee_unit != nullptr);
 
     // 2. Compile caller invoking triple(x) via direct_callees[0], unpacking 3 tuple slots with
     //    acquire loads, release-storing sum, acquiring/releasing span slot 2, and returning sum.
-    prim_graph caller_g(arena, 2u);
+    prim_graph    caller_g(arena, 2u);
     graph_builder b(caller_g);
     b.set_block(0u);
     auto add_ep = [&](uint16_t idx, val_rep rep) -> uint32_t {
         prim_node pn{};
-        pn.op        = static_cast<uint8_t>(prim_op::constant);
-        pn.rep       = rep;
-        pn.subop     = static_cast<uint8_t>(const_kind::block_param);
-        pn.aux_id    = 0u;
-        pn.extra_u16 = idx;
+        pn.op             = static_cast<uint8_t>(prim_op::constant);
+        pn.rep            = rep;
+        pn.subop          = static_cast<uint8_t>(const_kind::block_param);
+        pn.aux_id         = 0u;
+        pn.extra_u16      = idx;
         const uint32_t id = caller_g.add_node(pn, {0u, 10});
         assert(caller_g.blocks[0u].params.push(arena, id));
         return id;
@@ -4017,9 +4520,9 @@ void test_pr90_4status_direct_calls_spans_and_mem_barriers() {
     const val<obj_ref> p_buf{add_ep(0u, val_rep::obj_ref)};
     const val<int64_t> p_in{add_ep(1u, val_rep::i64)};
 
-    const auto sp_tok = b.span_acquire(p_buf, 2u, 0u, 0u);
+    const auto         sp_tok       = b.span_acquire(p_buf, 2u, 0u, 0u);
     const val<any_rep> call_args[1] = {p_in};
-    const auto tup = b.call_direct<obj_ref>(0u, call_args, 1u);
+    const auto         tup          = b.call_direct<obj_ref>(0u, call_args, 1u);
     caller_g.nodes[tup.id].policy |= MEM_PROVEN_ATOMIC_LEAF;
     const auto a0  = b.load_field<int64_t>(tup, 0u, mem_order::acquire);
     const auto a1  = b.load_field<int64_t>(tup, 1u, mem_order::acquire);
@@ -4046,14 +4549,15 @@ void test_pr90_4status_direct_calls_spans_and_mem_barriers() {
         {reinterpret_cast<uint64_t>(callee_unit->entry_ptrs[0]), 1u, 3u},
     };
     lower_env env{};
-    env.fields             = fds;
-    env.direct_callees     = dcs;
-    env.direct_call_fn     = pr90_direct_relay;
-    env.span_acquire_fn    = pr90_span_acq;
-    env.span_release_fn    = pr90_span_rel;
-    env.on_deopt_spill     = pr90_on_deopt;
-    env.deopt_ctx          = &ctx;
-    env.deopt_sentinel_i64 = -555555LL;
+    env.fields               = fds;
+    env.direct_callees       = dcs;
+    env.direct_call_fn       = pr90_direct_relay;
+    env.span_slot_bytes      = 8u;
+    env.span_acquire_slot_fn = pr90_span_acq;
+    env.span_release_slot_fn = pr90_span_rel;
+    env.on_deopt_spill_frame = pr90_on_deopt;
+    env.deopt_ctx            = &ctx;
+    env.deopt_sentinel_i64   = -555555LL;
 
     lower_config cfg{};
     cfg.abi      = entry_abi::c_scalar;
@@ -4061,7 +4565,7 @@ void test_pr90_4status_direct_calls_spans_and_mem_barriers() {
 
     // Cross-ISA ARM64 dry-run verifies "dmb ish" emission & zero nops; x86_64 verifies zero nops.
     for (auto arch : {v16::substrate::TargetArch::ARM64, v16::substrate::TargetArch::X86_64}) {
-        lower_result dlr{};
+        lower_result                    dlr{};
         v16::substrate::InspectArtifact insp{};
         auto* du = compile_prim_unit(caller_g, env, cfg, arch, &dlr, nullptr, &insp);
         assert(dlr.ok());
@@ -4075,13 +4579,12 @@ void test_pr90_4status_direct_calls_spans_and_mem_barriers() {
     }
 
     lower_result hlr{};
-    auto* caller_unit = compile_prim_unit(
-        caller_g, env, cfg, v16::substrate::host_arch(), &hlr);
+    auto* caller_unit = compile_prim_unit(caller_g, env, cfg, v16::substrate::host_arch(), &hlr);
     assert(hlr.ok() && caller_unit != nullptr);
-    using caller_fn_t = int64_t (*)(uint64_t, int64_t);
+    using caller_fn_t    = int64_t (*)(uint64_t, int64_t);
     const auto caller_fn = reinterpret_cast<caller_fn_t>(caller_unit->entry_ptrs[0]);
 
-    int64_t out_box = 0;
+    int64_t    out_box = 0;
     const auto buf_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&out_box));
 
     // A. Direct native 3-tuple execution: (10+1) + (10*2) + (10-3) = 38, 0 relay calls, 0 deopts!
@@ -4104,8 +4607,9 @@ void test_pr90_4status_direct_calls_spans_and_mem_barriers() {
     // D. Callee exception -> routes to exc_lbl with V16_FAULT_CALLEE_EXC!
     ctx.force_relay_mode = 2;
     assert(caller_fn(buf_ptr, 20) == -555555LL);
-    assert(ctx.relay_calls == 3u && ctx.deopt_calls == 2u &&
-           ctx.last_fault == V16_FAULT_CALLEE_EXC);
+    assert(
+        ctx.relay_calls == 3u && ctx.deopt_calls == 2u && ctx.last_fault == V16_FAULT_CALLEE_EXC
+    );
 
     // E. span_acquire failure (0xBADULL) -> routes to cp0 with V16_FAULT_CALLEE_EXC!
     assert(caller_fn(0xBADULL, 10) == -555555LL);
@@ -4426,7 +4930,7 @@ void test_lower_live_frame_deopt_spill_cb() {
     active_live_deopt_test = nullptr;
 }
 
-} // namespace
+}   // namespace
 
 int main() {
     test_freeze_prim_graph_single_slab_zero_copy();

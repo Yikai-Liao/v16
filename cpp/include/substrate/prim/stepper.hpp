@@ -1,26 +1,19 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-// Middle-end optimization pipeline, pre-codegen theorem verifier (D1, D7, D20),
-// varint slot_map codec, and language-neutral prim::resume_boxed continuation ABI (D5, D10).
+// Middle-end optimization pipeline, pre-codegen theorem verifier,
+// varint slot_map codec, and language-neutral prim::resume_boxed continuation ABI.
 
 #include <cstdint>
 #include <span>
 
+#include "substrate/prim/edge_ownership.hpp"
 #include "substrate/prim/ssa_builder.hpp"
 
 namespace v16::prim {
 
-inline constexpr uint8_t HOST_PRIM_LHS_PROMOTED = 1u << 6;
-inline constexpr uint8_t HOST_PRIM_RHS_PROMOTED = 1u << 7;
-
-// Provenance modifier bit in prim_node::policy: marks a pre-effect proven BRC-queue-free,
-// container-free atomic leaf (NULL, immortal, None, bool, exact int/float/str/bytes).
-inline constexpr uint8_t MEM_PROVEN_ATOMIC_LEAF = 1u << 7;
-
-// Modifier bit on call_direct / call_frame_pure policy: callee steals +1 reference on all
-// outcomes (including error exits, matching PyList_SetItem failure semantics).
-inline constexpr uint8_t CALL_STEALS_ARG_REFS = 1u << 6;
+inline constexpr uint8_t HOST_PRIM_LHS_PROMOTED = 1u << 6, HOST_PRIM_RHS_PROMOTED = 1u << 7;
+inline constexpr uint8_t MEM_PROVEN_ATOMIC_LEAF = 1u << 7, CALL_STEALS_ARG_REFS = 1u << 6;
 
 enum class verify_err : uint8_t {
     ok                         = 0,
@@ -36,10 +29,8 @@ enum class verify_err : uint8_t {
 };
 
 struct verify_report {
-    verify_err err     = verify_err::ok;
-    uint32_t   bb_id   = 0;
-    uint32_t   node_id = UINT32_MAX;
-
+    verify_err                   err   = verify_err::ok;
+    uint32_t                     bb_id = 0, node_id = UINT32_MAX;
     [[nodiscard]] constexpr bool ok() const noexcept { return err == verify_err::ok; }
 };
 
@@ -49,48 +40,77 @@ struct slot_binding {
     val_rep  rep        = val_rep::void_;
 };
 
-[[nodiscard]] uint32_t encode_slot_map(
-    prim_graph& g, std::span<const slot_binding> bindings
-) noexcept;
-
-[[nodiscard]] bool decode_slot_map(
+[[nodiscard]] uint32_t encode_slot_map(prim_graph& g, std::span<const slot_binding> b) noexcept;
+[[nodiscard]] bool     decode_slot_map(
     std::span<const uint8_t> stream, uint32_t offset, uint16_t count, std::span<slot_binding> out
 ) noexcept;
 
-// Projects a selected-block subset (or all reachable blocks when selected_blocks is empty) of
-// resume_g into a fresh opt_graph in compile_arena, synthesizing boundary deopt_continue blocks
-// and writing back their boundary cutpoint descriptors into resume_g.
+/// Decode cutpoint cp's slot bindings into reusable buffer sb.
+[[nodiscard]] inline bool decode_cp_slots(
+    const prim_graph& g, const cutpoint_desc& cp, substrate::arena_vec<slot_binding>& sb
+) noexcept {
+    if (cp.slot_count == 0u) {
+        sb.clear();
+        return true;
+    }
+    return sb.resize_uninit(cp.slot_count)
+           && decode_slot_map(
+               g.slot_map_bytes.span(), cp.slot_map_offset, cp.slot_count, sb.span()
+           );
+}
+
+/// Remap cutpoint cp's slot bindings in-place through fn and re-encode into g.
+template<typename Fn>
+[[nodiscard]] bool remap_cp_slots(
+    prim_graph& g, cutpoint_desc& cp, substrate::arena_vec<slot_binding>& sb, Fn&& fn
+) noexcept {
+    if (cp.slot_count == 0u) return true;
+    if (!decode_cp_slots(g, cp, sb)) return false;
+    for (auto& b : sb) b.ssa_val_id = fn(b.ssa_val_id);
+    cp.slot_map_offset = encode_slot_map(g, sb.span());
+    return !g.oom();
+}
+
+/// Apply compressed payload substitution across all graph operands, events, rep_pairs, and
+/// cutpoints.
+[[nodiscard]] inline bool apply_subst_to_graph(prim_graph& g, payload_subst_table& subst) noexcept {
+    if (subst.retired_count == 0u) return true;
+    subst.compress();
+    subst.resolve_payload_slots({g.arg_pool.data(), g.arg_pool.size()});
+    for (auto& bb : g.blocks) {
+        subst.resolve_payload_slots(bb.edge_args[0].span());
+        subst.resolve_payload_slots(bb.edge_args[1].span());
+    }
+    for (auto& n : g.nodes)
+        remap_node_operands(g, n, [&](uint32_t& v) noexcept { v = subst.lookup(v); });
+    for (auto& ev : g.local_events)
+        if (ev.ssa_val_id != UINT32_MAX) ev.ssa_val_id = subst.lookup(ev.ssa_val_id);
+    for (auto& rp : g.rep_pairs) {
+        rp.boxed_id   = subst.lookup(rp.boxed_id);
+        rp.unboxed_id = subst.lookup(rp.unboxed_id);
+    }
+    if (!g.cutpoints.empty() && g.arena) {
+        substrate::arena_vec<slot_binding> sb(*g.arena);
+        for (auto& cp : g.cutpoints)
+            if (!remap_cp_slots(g, cp, sb, [&](uint32_t id) { return subst.lookup(id); }))
+                return false;
+    }
+    return !g.oom();
+}
+
 [[nodiscard]] prim_graph* project_opt_graph(
     prim_graph& resume_g, std::span<const uint8_t> selected_blocks = {}
 ) noexcept;
-
-// Template-firewall constant folding, D1 reverse-order deferred val_subst, identity-safe
-// rep_pair lookup, GVN, and single-preheader guard_epoch LICM.
 [[nodiscard]] bool simplify_graph(prim_graph& opt_g, compile_metrics* metrics = nullptr) noexcept;
-
-// Non-escaping alloc_virt field forwarding, dead virtual-object SROA, and dominated
-// singleton commit_virt deduplication.
 [[nodiscard]] bool sroa_containers(prim_graph& opt_g, compile_metrics* metrics = nullptr) noexcept;
-
-// Backward edge-demand liveness, aliasing-store survival protection, three-domain
-// borrow_join promotion, and Edge-Kill retain_ref / release_ref insertion.
 [[nodiscard]] bool materialize_ownership(
     prim_graph& opt_g, bool is_free_threaded = false, compile_metrics* metrics = nullptr
 ) noexcept;
-
-// O(N) pre-codegen theorem verifier enforcing critical-section / locked_scope lifetimes,
-// post-effect atomic-leaf restriction, bit-exact resource masks, exit_ok coordinate
-// monotonicity, unsplittable LOCAL_EV_DEFER_RELEASE pairs, and non_null dereferences.
 [[nodiscard]] verify_report verify_graph(
     const prim_graph& opt_g, const prim_graph* resume_g = nullptr, bool is_free_threaded = false
 ) noexcept;
 
-enum class resume_status : uint8_t {
-    returned = 0,
-    raised   = 1,
-    aborted  = 2,
-    at_block = 3,
-};
+enum class resume_status : uint8_t { returned = 0, raised = 1, aborted = 2, at_block = 3 };
 
 struct resume_result {
     resume_status status  = resume_status::returned;
@@ -99,54 +119,27 @@ struct resume_result {
 };
 
 struct resume_host {
-    void* ctx = nullptr;
-    // Caller-owned uint64_t[64] handle table; when nullptr (ephemeral_vm), materialized handles
-    // stay invocation-local, virt_materialized_mask clears on exit, and at_block handoff is
-    // refused whenever virt_materialized_mask != 0.
+    using node_sp                = std::span<const uint32_t>;
+    using slot_sp                = std::span<const val_slot>;
+    using rep_sp                 = std::span<const val_rep>;
+    void*     ctx                = nullptr;
     uint64_t* virt_handles       = nullptr;
-    bool      entry_is_post_call = false;   // True iff entry_cp continues a completed native call.
-    int (*on_local_event)(void* ctx, const local_event& ev, val_slot* ssa_vals, step_cursor* cur)
+    bool      entry_is_post_call = false;
+    int (*on_local_event)(void*, const local_event&, val_slot*, step_cursor*) = nullptr;
+    int (*on_host_prim)(void*, uint32_t, const prim_node&, node_sp, val_slot*, step_cursor*)
         = nullptr;
-    // Return 0 when the result is stored in node.rep, 1 when a scalar result is promoted in-place
-    // to val_rep::obj_ref in ssa_vals[node_id].obj_ref, and <0 on error/unwind.
-    int (*on_host_prim)(
-        void*                     ctx,
-        uint32_t                  node_id,
-        const prim_node&          node,
-        std::span<const uint32_t> extra_args,
-        val_slot*                 ssa_vals,
-        step_cursor*              cur
-    ) = nullptr;
-    int (*on_lock_cs)(
-        void* ctx, uint16_t cs_slot, uint64_t lhs_obj, uint64_t rhs_obj, step_cursor* cur
-    )                                                                         = nullptr;
-    int (*on_unlock_cs)(void* ctx, uint16_t cs_slot, step_cursor* cur)        = nullptr;
-    void (*on_release_span)(void* ctx, uint8_t stream_slot, step_cursor* cur) = nullptr;
-    int (*on_materialize_virt)(
-        void* ctx, const virt_obj_plan& plan, const val_slot* fields, uint64_t* out_obj
-    ) = nullptr;
-    int (*on_host_block_action)(
-        void* ctx, uint16_t act_id, uint32_t bb_id, val_slot* ssa_vals, uint32_t* next_bb_out
-    ) = nullptr;
-    // Checked block-entry native handoff (>0: accept at_block & disarm span_guard; 0: stay boxed;
-    // <0: unwind error). ssa_vals borrows invocation-local scratch and is post-param-binding.
-    int (*on_try_enter_block)(void* ctx, uint32_t bb_id, const val_slot* ssa_vals, step_cursor* cur)
-        = nullptr;
-    int (*on_return)(
-        void*                     ctx,
-        std::span<const val_slot> ret_vals,
-        std::span<const val_rep>  ret_reps,
-        uint64_t*                 out_obj
-    )                                                      = nullptr;
-    int (*on_unhandled_exc)(void* ctx, uint32_t bc_offset) = nullptr;
+    int (*on_lock_cs)(void*, uint16_t, uint64_t, uint64_t, step_cursor*)                = nullptr;
+    int (*on_unlock_cs)(void*, uint16_t, step_cursor*)                                  = nullptr;
+    void (*on_release_span)(void*, uint8_t, step_cursor*)                               = nullptr;
+    int (*on_materialize_virt)(void*, const virt_obj_plan&, const val_slot*, uint64_t*) = nullptr;
+    int (*on_try_enter_block)(void*, uint32_t, const val_slot*, step_cursor*)           = nullptr;
+    int (*on_return)(void*, slot_sp, rep_sp, uint64_t*)                                 = nullptr;
+    int (*on_unhandled_exc)(void*, uint32_t)                                            = nullptr;
 };
 
-// Freeze a resume graph into one aligned allocation independent of its compile arena.
 [[nodiscard]] const prim_graph* freeze_prim_graph(const prim_graph& src) noexcept;
-// Release a graph returned by freeze_prim_graph.
-void free_frozen_prim_graph(void* frozen_graph_ctx) noexcept;
-
-[[nodiscard]] resume_result resume_boxed(
+void                            free_frozen_prim_graph(void* frozen_graph_ctx) noexcept;
+[[nodiscard]] resume_result     resume_boxed(
     const prim_graph&    resume_g,
     step_cursor&         cursor,
     const cutpoint_desc& entry_cp,

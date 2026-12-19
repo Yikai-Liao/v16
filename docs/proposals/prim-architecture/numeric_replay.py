@@ -94,7 +94,7 @@ def replay():
     if stock.pop(0) != repr(runtime()) or runtime()[1]:
         raise RuntimeError("require matching GIL modes and disabled CPython JIT")
     for fn, args in cases():
-        v16.jit(fn, warmup=1)
+        v16.enable(warmup=1)
         for _ in range(4):
             observe(fn, (1.5,) if fn in (exponential, sine) else args)
     actual = []

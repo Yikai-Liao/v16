@@ -1,29 +1,14 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-// ============================================================================
-// Unified64 IR Verifier, Hot/Cold Layout, BB Liveness, RegAlloc & Emitters
-// ----------------------------------------------------------------------------
-// Thin internal header declaring the separately compiled `reg_alloc.cpp`,
-// `emit_arm64.cpp`, and `emit_x86_64.cpp` TUs:
-//   1. `verify_mach_program`: bank typing, SimdMode/arch compatibility,
-//      vreg/label/const_pool/call_arg_pool, and scratch-frame validation.
-//   2. `allocate_registers`: Maglev BB-granularity CFG liveness, MIR loop-depth
-//      spill weights (10^depth, cold=0), JSC EarlyUse/LateDef + FixObviousSpills,
-//      TPDE trivially-recomputable rematerialization (`ra_remat`), and exact
-//      per-call `CallSaveMasks{gpr, fpr64}`.
-//   3. `resolve_parallel_moves`: QBE cycle-breaking parallel move resolver
-//      eliminating `stage_base` stack round-trips on entry and calls.
-//
-// All scratch structures are arena-backed via `compile_arena` (zero heap allocs
-// in Production).
-// ============================================================================
+// Internal Unified64 IR verifier, register allocator, parallel move resolver, and emitters.
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <string>
-#include <type_traits>
+#include <string_view>
 
 #include "substrate/mach_ir.hpp"
 
@@ -32,42 +17,29 @@ namespace v16::substrate::detail {
 inline constexpr uint32_t K_NO_REMAT = 0xFFFFFFFFu;
 
 struct CallSaveMasks {
-    uint32_t gpr = 0;
-    uint32_t fpr64 = 0;
+    uint32_t gpr = 0, fpr64 = 0;
 };
-static_assert(std::is_trivially_copyable_v<CallSaveMasks> &&
-              std::is_trivially_destructible_v<CallSaveMasks>);
-
 struct Fixup {
     uint32_t off = 0, di = 0;
-    uint16_t lbl = 0;
-    uint8_t kind = 0;
+    uint16_t lbl  = 0;
+    uint8_t  kind = 0;
 };
-static_assert(std::is_trivially_copyable_v<Fixup> && std::is_trivially_destructible_v<Fixup>);
-
 struct LayoutBlock {
-    uint32_t start = 0;
-    uint32_t end = 0;
+    uint32_t start = 0, end = 0;
     uint16_t fallthrough_lbl = 0xFFFF;
-    bool is_cold = false;
+    bool     is_cold         = false;
 };
-static_assert(std::is_trivially_copyable_v<LayoutBlock> &&
-              std::is_trivially_destructible_v<LayoutBlock>);
 
 struct AllocPlan {
     arena_vec<VRegAllocationInfo> vregs;
-    arena_vec<uint32_t> remat_def; // Defining inst index for TPDE `ra_remat`, else `K_NO_REMAT`.
-    arena_vec<CallSaveMasks> call_saves;
-    arena_vec<LayoutBlock> layout;
-    uint32_t num_spill_slots = 0;
-    uint32_t max_call_save_slots = 0;
-    uint32_t max_out_stack_args = 0;
-    uint32_t used_callee_gpr = 0;
-    uint32_t used_callee_fpr = 0;
+    arena_vec<uint32_t>           remat_def;
+    arena_vec<CallSaveMasks>      call_saves;
+    arena_vec<LayoutBlock>        layout;
+    uint32_t num_spill_slots = 0, max_call_save_slots = 0, max_out_stack_args = 0;
+    uint32_t used_callee_gpr = 0, used_callee_fpr = 0;
 
-    explicit AllocPlan(compile_arena& arena) noexcept
-        : vregs(arena), remat_def(arena), call_saves(arena), layout(arena) {}
-
+    explicit AllocPlan(compile_arena& a) noexcept :
+        vregs(a), remat_def(a), call_saves(a), layout(a) {}
     [[nodiscard]] bool is_remat(uint16_t v) const noexcept {
         return v < remat_def.size() && remat_def[v] != K_NO_REMAT;
     }
@@ -78,64 +50,56 @@ struct AllocPlan {
 
 struct MoveLoc {
     enum class Kind : uint8_t { Reg = 0, Mem = 1, Remat = 2 };
-    Kind kind = Kind::Reg;
-    uint8_t reg = 0;
+    Kind    kind   = Kind::Reg;
+    uint8_t reg    = 0;
     int32_t offset = 0;
-    uint8_t tag = 0;
+    uint8_t tag    = 0;
 
     [[nodiscard]] constexpr bool operator==(const MoveLoc& o) const noexcept {
         if (kind != o.kind) return false;
-        return (kind == Kind::Reg) ? (reg == o.reg) : (offset == o.offset && tag == o.tag);
+        return kind == Kind::Reg ? reg == o.reg : (offset == o.offset && tag == o.tag);
     }
 };
-static_assert(std::is_trivially_copyable_v<MoveLoc> && std::is_trivially_destructible_v<MoveLoc>);
 
 struct ParallelMove {
-    MoveLoc dst;
-    MoveLoc src;
+    MoveLoc dst, src;
 };
-static_assert(std::is_trivially_copyable_v<ParallelMove> &&
-              std::is_trivially_destructible_v<ParallelMove>);
 
-/**
- * QBE-style cycle-breaking parallel move resolver.
- *
- * Emits an equivalent sequential move list for parallel assignments `moves`
- * (with distinct `dst` locations) using `scratch_reg` solely to break pure
- * register permutation cycles, avoiding stack staging round-trips.
- */
-template <typename EmitFn>
-void resolve_parallel_moves(std::span<ParallelMove> moves, uint8_t scratch_reg,
-                            EmitFn&& emit_one) noexcept {
+/// Resolve parallel register/memory moves into a sequential schedule using scratch register sc.
+template<typename EmitFn>
+void resolve_parallel_moves(std::span<ParallelMove> mvs, uint8_t sc, EmitFn&& emit_one) noexcept {
     size_t n = 0;
-    for (const auto& mv : moves)
-        if (!(mv.dst == mv.src)) moves[n++] = mv;
-    const MoveLoc tmp{MoveLoc::Kind::Reg, scratch_reg, 0, 0};
-
+    for (const auto& mv : mvs)
+        if (!(mv.dst == mv.src)) mvs[n++] = mv;
+    const MoveLoc tmp{MoveLoc::Kind::Reg, sc, 0, 0};
     while (n > 0u) {
-        size_t ready = n;
+        size_t rdy = n;
         for (size_t i = 0; i < n; ++i) {
             bool busy = false;
-            for (size_t j = 0; j < n && !busy; ++j) busy = (moves[j].src == moves[i].dst);
-            if (!busy) { ready = i; break; }
+            for (size_t j = 0; j < n && !busy; ++j) busy = (mvs[j].src == mvs[i].dst);
+            if (!busy) {
+                rdy = i;
+                break;
+            }
         }
-        if (ready < n) {
-            const ParallelMove m = moves[ready];
-            moves[ready] = moves[--n];
+        if (rdy < n) {
+            const auto m = mvs[rdy];
+            mvs[rdy]     = mvs[--n];
             emit_one(m.dst, m.src);
             continue;
         }
-        // Every remaining pending move lies in a pure disjoint permutation cycle.
-        const MoveLoc start = moves[0].dst;
-        emit_one(tmp, start);
-        for (MoveLoc cur = start; n > 0u;) {
-            size_t found = n;
-            for (size_t k = 0; k < n; ++k)
-                if (moves[k].dst == cur) { found = k; break; }
-            if (found == n) break;
-            const MoveLoc nxt = moves[found].src;
-            moves[found] = moves[--n];
-            if (nxt == start) { emit_one(cur, tmp); break; }
+        const MoveLoc st = mvs[0].dst;
+        emit_one(tmp, st);
+        for (MoveLoc cur = st; n > 0u;) {
+            size_t k = 0;
+            while (k < n && !(mvs[k].dst == cur)) ++k;
+            if (k == n) break;
+            const MoveLoc nxt = mvs[k].src;
+            mvs[k]            = mvs[--n];
+            if (nxt == st) {
+                emit_one(cur, tmp);
+                break;
+            }
             emit_one(cur, nxt);
             cur = nxt;
         }
@@ -144,149 +108,150 @@ void resolve_parallel_moves(std::span<ParallelMove> moves, uint8_t scratch_reg,
 
 enum class AbiMoveDir : uint8_t { Params = 0, CallArgs = 1 };
 
-template<typename Emitter, typename EmitFn>
+/// Emit ABI parameter entry or outgoing call argument moves across GPR and FPR banks.
+template<typename Emitter>
 void emit_abi_moves(
-    AbiMoveDir                dir,
-    const Emitter&            e,
-    std::span<const uint16_t> args,
-    uint8_t                   gpr_sc,
-    uint8_t                   fpr_sc,
-    EmitFn&&                  emit_pmove
+    AbiMoveDir dir, Emitter& e, std::span<const uint16_t> args, uint8_t gsc, uint8_t fsc
 ) noexcept {
     ParallelMove gm[kMaxCallArgs]{}, fm[kMaxCallArgs]{};
     size_t       ng = 0, nf = 0;
     uint8_t      gi = 0, fi = 0, si = 0;
-    const bool   incoming = (dir == AbiMoveDir::Params);
-    const size_t n
-        = incoming ? (e.prog.num_params < e.prog.num_vregs ? e.prog.num_params : e.prog.num_vregs) :
-                     args.size();
-    auto reg_loc = [](uint8_t r) noexcept { return MoveLoc{MoveLoc::Kind::Reg, r, 0, 0}; };
-    auto mem_loc
-        = [](int32_t o, uint8_t t) noexcept { return MoveLoc{MoveLoc::Kind::Mem, 0, o, t}; };
+    const bool   in = dir == AbiMoveDir::Params;
+    const size_t np = e.prog.num_params < e.prog.num_vregs ? e.prog.num_params : e.prog.num_vregs;
+    const size_t n  = in ? np : args.size();
     for (size_t i = 0; i < n; ++i) {
-        const uint16_t v      = incoming ? static_cast<uint16_t>(i) : args[i];
-        const bool     flt    = e.prog.vreg_bank(v) == VRegBank::Fpr64;
-        const bool     in_reg = flt ? (fi < e.spec.num_arg_fprs) : (gi < e.spec.num_arg_gprs);
-        const uint8_t  ar     = in_reg ? (flt ? e.spec.arg_fprs[fi++] : e.spec.arg_gprs[gi++]) : 0u;
-        const int32_t  so     = in_reg ? 0 : static_cast<int32_t>(si++) * 8;
-        const MoveLoc  abi    = in_reg ? reg_loc(ar) : mem_loc(so, incoming ? 1u : 2u);
-        const auto&    vi     = e.plan.vregs[v];
-        if (incoming && vi.live_start > vi.live_end) continue;
-        MoveLoc vloc = vi.spilled ? mem_loc(vi.spill_offset, 0u) : reg_loc(vi.phys_reg);
-        if (!incoming && e.plan.is_remat(v)) {
-            vloc = {MoveLoc::Kind::Remat, 0, static_cast<int32_t>(v), 0};
-        }
-        (flt ? fm[nf++] : gm[ng++]) = incoming ? ParallelMove{vloc, abi} : ParallelMove{abi, vloc};
+        const uint16_t v   = in ? uint16_t(i) : args[i];
+        const bool     flt = e.prog.vreg_bank(v) == VRegBank::Fpr64;
+        const bool     reg = flt ? (fi < e.spec.num_arg_fprs) : (gi < e.spec.num_arg_gprs);
+        const uint8_t  ar  = reg ? (flt ? e.spec.arg_fprs[fi++] : e.spec.arg_gprs[gi++]) : 0u;
+        const uint8_t  tag = in ? 1u : 2u;
+        const MoveLoc  abi = reg ? MoveLoc{MoveLoc::Kind::Reg, ar, 0, 0} :
+                                   MoveLoc{MoveLoc::Kind::Mem, 0, int32_t(si++) * 8, tag};
+        const auto&    vi  = e.plan.vregs[v];
+        if (in && vi.live_start > vi.live_end) continue;
+        MoveLoc vl = vi.spilled ? MoveLoc{MoveLoc::Kind::Mem, 0, vi.spill_offset, 0u} :
+                                  MoveLoc{MoveLoc::Kind::Reg, vi.phys_reg, 0, 0};
+        if (!in && e.plan.is_remat(v)) vl = {MoveLoc::Kind::Remat, 0, int32_t(v), 0};
+        (flt ? fm[nf++] : gm[ng++]) = in ? ParallelMove{vl, abi} : ParallelMove{abi, vl};
     }
-    resolve_parallel_moves({gm, ng}, gpr_sc, [&](const MoveLoc& d, const MoveLoc& s) {
-        emit_pmove(false, d, s);
-    });
-    resolve_parallel_moves({fm, nf}, fpr_sc, [&](const MoveLoc& d, const MoveLoc& s) {
-        emit_pmove(true, d, s);
-    });
+    auto eg = [&](const MoveLoc& d, const MoveLoc& s) { e.pmove(false, d, s); };
+    auto ef = [&](const MoveLoc& d, const MoveLoc& s) { e.pmove(true, d, s); };
+    resolve_parallel_moves({gm, ng}, gsc, eg);
+    resolve_parallel_moves({fm, nf}, fsc, ef);
 }
 
 std::string hex_enc(const uint8_t* p, size_t n);
 
-bool verify_mach_program(const MachProgram& prog, TargetArch arch, CompileOptions opts,
-                         const char*& err) noexcept;
-void allocate_registers(const MachProgram& prog, const RuntimeArchSpec& spec, CompileOptions opts,
-                        AllocPlan& plan) noexcept;
-bool validate_allocated_program(const MachProgram& prog, const RuntimeArchSpec& spec,
-                                CompileOptions opts, const AllocPlan& plan,
-                                const char*& err) noexcept;
-void serialize_deopt_meta(const MachProgram& prog, const AllocPlan& plan, bool is_x86_64,
-                          int32_t spill_bias, int32_t scratch_bias, uint8_t* raw_cp_base) noexcept;
+/// Shared machine-code buffer, constant-pool initializer, and hot/cold block layout driver.
+struct EmitBuf {
+    const MachProgram&      prog;
+    const RuntimeArchSpec&  spec;
+    const AllocPlan&        plan;
+    CompiledArtifact&       out;
+    InspectArtifact*        insp;
+    arena_vec<uint8_t>      raw;
+    arena_vec<Fixup>        fxs;
+    arena_vec<uint32_t>     loff, trelocs;
+    arena_vec<mach_pc_mark> marks;
+    uint32_t                cp_bytes, ssa = 0, line = 0;
+    uint16_t                deopt_lbl;
+    bool                    hot_done = false;
 
-struct Arm64Emitter {
-    const MachProgram& prog;
-    const RuntimeArchSpec& spec;
-    const AllocPlan& plan;
-    CompiledArtifact& out;
-    InspectArtifact* inspect_out;
-    arena_vec<uint8_t>& raw;
-    arena_vec<Fixup>& fxs;
-    arena_vec<mach_pc_mark>& pc_marks;
-    uint32_t cp_bytes = 0, spill_off = 0, scratch_off = 0, save_off = 0, ssa = 0, line = 0;
-
-    [[nodiscard]] uint32_t code_pos() const noexcept { return uint32_t(raw.size() - cp_bytes); }
-    void push_disasm(uint32_t off, const uint8_t b[4], std::string m) noexcept;
-    uint32_t emit32(uint32_t w, const char* m) noexcept;
-    uint32_t emit32_reg(uint32_t w, const char* pfx, uint8_t d, bool flt, int s = -1) noexcept;
-    uint32_t emit32_lbl(uint32_t w, const char* nm, uint16_t lbl, bool bundle = false) noexcept;
-    void mov_imm(uint8_t d, int64_t val) noexcept;
-    void emit_mem(uint32_t opc_sc, uint32_t opc_unsc, uint8_t sh, uint8_t rt, uint8_t rn,
-                  int32_t off, const char* nm) noexcept;
-    void mov_r(uint8_t d, uint8_t s) noexcept;
-    void mov_f(uint8_t d, uint8_t s) noexcept;
-    void emit_slot_addr(uint8_t d, int32_t sym_off) noexcept;
-    void emit_remat_g(uint16_t v, uint8_t d) noexcept;
-    void emit_remat_f(uint16_t v, uint8_t d) noexcept;
-    uint8_t ld_g(uint16_t v, uint8_t sc) noexcept;
-    void st_g(uint16_t v, uint8_t s) noexcept;
-    uint8_t ld_f(uint16_t v, uint8_t sc) noexcept;
-    void st_f(uint16_t v, uint8_t s) noexcept;
-    void bcond(uint8_t cc, uint16_t lbl, const char* nm) noexcept;
-};
-
-struct X64Emitter {
-    const MachProgram& prog;
-    const RuntimeArchSpec& spec;
-    const AllocPlan& plan;
-    CompiledArtifact& out;
-    InspectArtifact* inspect_out;
-    arena_vec<uint8_t>& raw;
-    arena_vec<Fixup>& fxs;
-    arena_vec<mach_pc_mark>& pc_marks;
-    bool use_vex = false;
-    uint32_t cp_bytes = 0;
-    int32_t spill_base = 0, scratch_low = 0, save_base = 0;
-    uint32_t ssa = 0, line = 0;
+    EmitBuf(
+        const MachProgram&     p,
+        const RuntimeArchSpec& s,
+        const AllocPlan&       pl,
+        CompiledArtifact&      o,
+        InspectArtifact*       io
+    ) noexcept :
+        prog(p), spec(s), plan(pl), out(o), insp(io), raw(p.arena()), fxs(p.arena()),
+        loff(p.arena()), trelocs(p.arena()), marks(p.arena()),
+        cp_bytes(uint32_t(p.const_pool.size() * 8u)), deopt_lbl(p.num_labels) {}
 
     [[nodiscard]] uint32_t code_pos() const noexcept { return uint32_t(raw.size() - cp_bytes); }
-    [[nodiscard]] static constexpr uint8_t rex(bool w, uint8_t r, uint8_t b,
-                                               uint8_t x = 0) noexcept {
-        return uint8_t(0x40u | (w ? 8u : 0u) | (((r >> 3) & 1u) << 2) | (((x >> 3) & 1u) << 1) |
-                       ((b >> 3) & 1u));
+    [[nodiscard]] bool     fail_err(const char* e) noexcept {
+        out.error = e;
+        return false;
     }
-    static size_t encode_vex_hdr(uint8_t* buf, bool l256, uint8_t pp, uint8_t mm, bool w,
-                                 uint8_t r, uint8_t vvvv, uint8_t b, uint8_t x = 0) noexcept;
 
-    void push_disasm(uint32_t off, const uint8_t* p, size_t n, std::string m) noexcept;
-    uint32_t emit_v(const uint8_t* p, size_t n, const char* m) noexcept;
-    uint32_t emit_b(std::initializer_list<uint8_t> bs, const char* m) noexcept;
-    uint32_t emit_b_lbl(std::initializer_list<uint8_t> bs, const char* nm, uint16_t lbl) noexcept;
-    uint32_t emit_b_bundle(std::initializer_list<uint8_t> bs, const char* pfx,
-                           uint16_t tgt) noexcept;
+    [[nodiscard]] bool init_cp() noexcept {
+        out.const_pool_bytes = out.entry_offset = cp_bytes;
+        if (!raw.reserve(size_t(cp_bytes) + prog.insts.size() * 8u + 128u)
+            || !raw.resize_uninit(cp_bytes) || !marks.reserve(prog.insts.size() * 2u + 16u)
+            || !loff.resize(size_t(prog.num_labels) + 1u, 0xFFFFFFFFu))
+            return fail_err("COMPILE_ARENA_OOM");
+        for (size_t i = 0; i < prog.const_pool.size(); ++i)
+            std::memcpy(raw.data() + i * 8u, &prog.const_pool[i].raw_bits, 8u);
+        return true;
+    }
 
-    void rex_rr(uint8_t op, uint8_t rf, uint8_t rmf, const char* m) noexcept;
-    void sse_rr(uint8_t pfx, bool w, uint8_t op, uint8_t rf, uint8_t rmf, const char* m) noexcept;
-    void vex_rr(bool l256, uint8_t pp, uint8_t mm, bool w, uint8_t op, uint8_t r, uint8_t vvvv,
-                uint8_t rm, const char* m) noexcept;
-    void emit_mem(uint8_t pfx, bool w, bool force_rex, uint8_t op1, uint8_t op2, bool two_op,
-                  uint8_t rf, uint8_t base, int32_t disp, const char* m) noexcept;
-    void vex_mem(bool l256, uint8_t pp, uint8_t mm, bool w, uint8_t op, uint8_t rf, uint8_t vvvv,
-                 uint8_t base, int32_t disp, const char* m) noexcept;
-    void emit_mov_imm64(uint8_t d, int32_t imm64, bool preserve_flags = false) noexcept;
-    void emit_load_const_pool(uint8_t d, uint16_t const_idx) noexcept;
-    void emit_load_const_f64(uint8_t d, uint16_t const_idx) noexcept;
-    void emit_slot_addr(uint8_t d, int32_t sym_off) noexcept;
-    void mov_f(uint8_t d, uint8_t s) noexcept;
-    void load_f_mem(uint8_t d, uint8_t base, int32_t disp, const char* m) noexcept;
-    void store_f_mem(uint8_t v, uint8_t base, int32_t disp, const char* m) noexcept;
-    void emit_remat_g(uint16_t v, uint8_t d, bool preserve_flags = false) noexcept;
-    void emit_remat_f(uint16_t v, uint8_t d) noexcept;
-    uint8_t ld_g(uint16_t v, uint8_t sc, bool preserve_flags = false) noexcept;
-    void st_g(uint16_t v, uint8_t s) noexcept;
-    uint8_t ld_f(uint16_t v, uint8_t sc) noexcept;
-    void st_f(uint16_t v, uint8_t s) noexcept;
-    void jcc32(uint8_t cc2, uint16_t lbl, const char* nm) noexcept;
+    void push_disasm(uint32_t off, const uint8_t* p, size_t n, std::string_view m) noexcept {
+        if (!insp) return;
+        try {
+            insp->disasm.push_back({off, ssa, line, hex_enc(p, n), std::string(m)});
+        } catch (...) { out.error = "INSPECT_ALLOC_FAILED"; }
+    }
+
+    void close_hot() noexcept {
+        if (hot_done) return;
+        out.hot_code_bytes = code_pos();
+        hot_done           = true;
+    }
+
+    template<typename Self>
+    [[nodiscard]] bool run_layout(Self& self) noexcept {
+        for (const auto& blk : plan.layout) {
+            if (blk.is_cold) close_hot();
+            for (uint32_t idx = blk.start; idx < blk.end; ++idx) {
+                if (prog.arena().oom()) return fail_err("COMPILE_ARENA_OOM");
+                if (!self.emit_inst(prog.insts[idx], idx)) return false;
+            }
+            if (blk.fallthrough_lbl != 0xFFFF) self.jmp(blk.fallthrough_lbl);
+        }
+        return true;
+    }
+
+    void begin_deopt_stub() noexcept {
+        close_hot();
+        ssa = line      = 0;
+        loff[deopt_lbl] = code_pos();
+    }
+
+    void finish_spans() noexcept {
+        if (!hot_done) out.hot_code_bytes = code_pos();
+        out.raw_buffer   = raw.span();
+        out.tramp_relocs = trelocs.span();
+        out.pc_marks     = marks.span();
+    }
 };
 
-void compile_arm64(const MachProgram& prog, const RuntimeArchSpec& spec, const AllocPlan& plan,
-                   CompiledArtifact& out, InspectArtifact* inspect_out) noexcept;
-void compile_x86_64(const MachProgram& prog, const RuntimeArchSpec& spec, const AllocPlan& plan,
-                    CompileOptions opts, CompiledArtifact& out,
-                    InspectArtifact* inspect_out) noexcept;
+using ArchSpec = RuntimeArchSpec;
+bool verify_mach_program(
+    const MachProgram& p, TargetArch a, CompileOptions o, const char*& e
+) noexcept;
+void allocate_registers(
+    const MachProgram& p, const ArchSpec& s, CompileOptions o, AllocPlan& pl
+) noexcept;
+bool validate_allocated_program(
+    const MachProgram& p, const ArchSpec& s, CompileOptions o, const AllocPlan& pl, const char*& e
+) noexcept;
+void serialize_deopt_meta(
+    const MachProgram& p, const AllocPlan& pl, bool x64, int32_t sb, int32_t scb, uint8_t* base
+) noexcept;
+void compile_arm64(
+    const MachProgram& p,
+    const ArchSpec&    s,
+    const AllocPlan&   pl,
+    CompiledArtifact&  o,
+    InspectArtifact*   io
+) noexcept;
+void compile_x86_64(
+    const MachProgram& p,
+    const ArchSpec&    s,
+    const AllocPlan&   pl,
+    CompileOptions     opt,
+    CompiledArtifact&  o,
+    InspectArtifact*   io
+) noexcept;
 
-} // namespace v16::substrate::detail
+}   // namespace v16::substrate::detail
