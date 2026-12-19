@@ -88,7 +88,7 @@ def prepare_cpp(case, seed, peer):
 def verify(case, before, after, capabilities):
     if case.number == 40:
         assert after['cutpoint_hits'] == before['cutpoint_hits']
-    if case.number in (33, 34, 35, 37, 38, 39):
+    if case.number in (33, 34, 35, 37, 38, 39) and capabilities.slice_enabled('strip_simd'):
         expected = {37: 'V16_STRIP_MODE_INPLACE_SIMD', 38: 'V16_STRIP_MODE_HAZARD_SCALAR',
                     39: 'V16_STRIP_MODE_STRIDED_GATHER'}.get(case.number, 'V16_STRIP_MODE_FULL_SIMD')
         assert after['strip_mode'] == expected

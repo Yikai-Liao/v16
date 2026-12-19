@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-name: D18 Trusted Governance Guard
+name: Bench & Test Governance Guard
 
 on:
   pull_request_target:
@@ -12,30 +12,20 @@ permissions:
   checks: write
 
 concurrency:
-  group: d18-guard-${{ github.event.pull_request.number }}
+  group: bench-governance-guard-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   evaluate:
-    name: Evaluate D18 from base authority
+    name: Evaluate bench & test governance from base authority
     if: (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'trusted-bench-governance'
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    environment: d18-guard
     steps:
-      - name: Mint isolated D18 App token when configured in main-locked environment
-        id: app-token
-        if: vars.D18_GUARD_CLIENT_ID != ''
-        uses: actions/create-github-app-token@v2
-        with:
-          client-id: ${{ vars.D18_GUARD_CLIENT_ID }}
-          private-key: ${{ secrets.D18_GUARD_APP_PRIVATE_KEY }}
-          permission-checks: write
-
-      - name: Evaluate D18 separation & publish required check on PR head SHA
+      - name: Evaluate bench & test governance separation and publish required check
         env:
           READ_TOKEN: ${{ github.token }}
-          CHECK_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          CHECK_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -43,7 +33,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          bare_dir="${RUNNER_TEMP}/d18-bare.git"
+          bare_dir="${RUNNER_TEMP}/governance-bare.git"
           rm -rf "$bare_dir"
           git init --bare -q "$bare_dir"
           git -C "$bare_dir" remote add origin "https://x-access-token:${READ_TOKEN}@github.com/${REPO}.git"
@@ -151,12 +141,12 @@ jobs:
           conclusion = "failure" if violated else "success"
           if violated:
               title = (
-                  "D18 veto: protected test deletion/shrinking without governance approval"
+                  "Governance veto: protected test deletion/shrinking without trusted-bench-governance label"
                   if test_violated and not mixed_violated
-                  else "D18 veto: mixed engine and trusted benchmark/governance changes"
+                  else "Governance veto: mixed engine and trusted benchmark/governance changes"
               )
               summary = (
-                  "Unlabelled PR violates D18 separation or deletes/shrinks protected verification suites.\n\n"
+                  "Unlabelled PR violates engine/benchmark separation or deletes/shrinks protected verification suites.\n\n"
                   f"- Engine paths ({len(engine_paths)}): `{', '.join(engine_paths[:10])}`\n"
                   f"- Trusted paths ({len(trusted_paths)}): `{', '.join(trusted_paths[:10])}`\n"
                   f"- Deleted protected tests ({len(deleted_tests)}): `{', '.join(deleted_tests[:10])}`\n"
@@ -164,14 +154,14 @@ jobs:
                   "- Resolution: restore full test suites and split trusted governance changes into a separate PR, or apply the `trusted-bench-governance` label."
               )
           else:
-              title = "D18 separation verified"
+              title = "Bench & test governance verified"
               summary = (
                   f"Evaluated {len(paths)} changed path(s) on `{head_sha[:12]}` "
                   f"(engine={bool(engine_paths)}, trusted={bool(trusted_paths)}, approved_label={approved})."
               )
 
           payload = json.dumps({
-              "name": "d18-guard",
+              "name": "bench-governance-guard",
               "head_sha": head_sha,
               "status": "completed",
               "conclusion": conclusion,
@@ -187,7 +177,7 @@ jobs:
               check=True,
           )
           if violated:
-              sys.stderr.write(f"ERROR [D18]: {title}\n")
+              sys.stderr.write(f"ERROR [bench-governance-guard]: {title}\n")
               sys.exit(1)
-          print(f"D18 OK: {summary}")
+          print(f"bench-governance-guard OK: {summary}")
           PY

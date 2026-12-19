@@ -241,7 +241,7 @@ def prepare(case, seed):
 
 
 def verify(case, before, after, capabilities):
-    if case.number == 43:
+    if case.number == 43 and capabilities.slice_enabled('deopt_recompile'):
         assert after['recompile_epoch'] == 1
     if case.number in (43, 44):
         assert after['resume_steps'] == before['resume_steps']

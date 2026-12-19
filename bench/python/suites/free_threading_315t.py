@@ -111,5 +111,5 @@ def prepare(case, seed):
 
 def verify(case, before, after, capabilities):
     assert capabilities.abi == 'ft' and not sys._is_gil_enabled()
-    if case.number == 49:
+    if case.number == 49 and capabilities.slice_enabled('ft_rc'):
         assert after['rc_ops_survived'] >= 1

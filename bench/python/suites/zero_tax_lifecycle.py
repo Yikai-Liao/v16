@@ -196,6 +196,9 @@ def verify(case, before, after, capabilities):
     if case.number == 4:
         assert after['resume_steps'] == before['resume_steps']
     if case.number == 5:
-        assert after['compiled_fns'] - before['compiled_fns'] >= 1
+        if capabilities.prim_metrics:
+            assert after['unit_allocs'] - before['unit_allocs'] >= 1
+        else:
+            assert after['compiled_fns'] - before['compiled_fns'] >= 1
     if case.number == 6:
         assert after['unit_allocs'] - before['unit_allocs'] == after['unit_reclaims'] - before['unit_reclaims']

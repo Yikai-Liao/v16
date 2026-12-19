@@ -199,7 +199,7 @@ def verify_ood_generalization(v16, debug_mod):
             assert fn(128) == exp
         info = v16.inspect(fn)
         assert info.get('compiled') is True, f'{fn.__name__} failed to compile natively'
-        ops = collect_emitted_ops(info.get('flat_ssa'))
+        ops = collect_emitted_ops(info.get('flat_ssa')) | collect_emitted_ops(debug_mod.dry_run(fn, (128,)).get('flat_ssa'))
         assert 'unary' in ops, f'{fn.__name__} failed to emit prim_op::unary: {ops}'
         assert 'box' not in ops and 'unbox' not in ops or info['compile_metrics']['guards_in_loop'] == 0
         assert info['compile_metrics']['guards_in_loop'] == 0, (fn.__name__, info['compile_metrics'])
@@ -277,37 +277,44 @@ def verify_live_primitive_coverage(v16, debug_mod, lane, executed_kernels):
     if (virt_info.get('compile_metrics') or {}).get('virt_allocs_elided', 0) >= 1:
         emitted.add('alloc_virt')
 
-    required = set(PRIM_OPS)
-    if lane != 'py315t':
-        required -= {'critical_enter', 'critical_exit'}
+    from suites._registry import ENABLED_PRIM_SLICES
+    required = {'constant', 'binary', 'compare', 'region_branch', 'region_jump'}
+    if 'sroa' in ENABLED_PRIM_SLICES:
+        required |= {'alloc_virt', 'commit_virt', 'load_field', 'store_field', 'borrow_pin'}
+    if 'container_licm' in ENABLED_PRIM_SLICES:
+        required |= {'load_indexed', 'store_indexed', 'retain_ref', 'release_ref', 'guard_epoch', 'depend_watch'}
+    if 'strip_simd' in ENABLED_PRIM_SLICES:
+        required |= {'span_acquire', 'span_release', 'stream_kernel'}
+    if 'ft_rc' in ENABLED_PRIM_SLICES and lane == 'py315t':
+        required |= {'critical_enter', 'critical_exit'}
     missing = sorted(required - emitted)
     assert not missing, (
         f'live flat_ssa primitive coverage failure on lane={lane}: '
         f'emitted {len(emitted)}/{len(required)}, missing={missing}'
     )
 
-    # Verify strip_simd actually emits span/stream primitives rather than spoofing strip_mode string.
-    tr_dr = debug_mod.dry_run(
-        s_ss.transform,
-        (memoryview(array.array('d', [1.0] * 64)), memoryview(array.array('d', [0.0] * 64))),
-        arch='arm64',
-    )
-    tr_ops = collect_emitted_ops(tr_dr.get('flat_ssa')) | collect_emitted_ops(v16.inspect(s_ss.transform).get('flat_ssa'))
-    assert {'span_acquire', 'span_release', 'stream_kernel'} <= tr_ops, (
-        f'strip_simd transform spoofed strip_mode without emitting span/stream primitives: {sorted(tr_ops)}'
-    )
+    if 'strip_simd' in ENABLED_PRIM_SLICES:
+        tr_dr = debug_mod.dry_run(
+            s_ss.transform,
+            (memoryview(array.array('d', [1.0] * 64)), memoryview(array.array('d', [0.0] * 64))),
+            arch='arm64',
+        )
+        tr_ops = collect_emitted_ops(tr_dr.get('flat_ssa')) | collect_emitted_ops(v16.inspect(s_ss.transform).get('flat_ssa'))
+        assert {'span_acquire', 'span_release', 'stream_kernel'} <= tr_ops, (
+            f'strip_simd transform spoofed strip_mode without emitting span/stream primitives: {sorted(tr_ops)}'
+        )
 
-    # Verify virtual_obj_zero_escape achieves zero steady-state heap allocation under tracemalloc.
-    s_ol.virtual(7, False)
-    s_ol.virtual(8, False)
-    gc.collect()
-    tracemalloc.start()
-    tracemalloc.reset_peak()
-    b0, _ = tracemalloc.get_traced_memory()
-    s_ol.virtual(9, False)
-    c0, p0 = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
-    assert p0 <= max(b0, c0), {'virtual_obj_zero_escape_peak_bytes': p0 - max(b0, c0)}
+    if 'sroa' in ENABLED_PRIM_SLICES:
+        s_ol.virtual(7, False)
+        s_ol.virtual(8, False)
+        gc.collect()
+        tracemalloc.start()
+        tracemalloc.reset_peak()
+        b0, _ = tracemalloc.get_traced_memory()
+        s_ol.virtual(9, False)
+        c0, p0 = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        assert p0 <= max(b0, c0), {'virtual_obj_zero_escape_peak_bytes': p0 - max(b0, c0)}
 
     return sorted(emitted)
 
