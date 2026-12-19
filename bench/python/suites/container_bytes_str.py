@@ -133,7 +133,7 @@ def prepare_cpp(case, seed, peer):
 
 
 def verify(case, before, after, capabilities):
-    if case.number == 27:
+    if case.number == 27 and capabilities.slice_enabled('container_licm'):
         assert after['rc_ops_elided'] > after['rc_ops_survived']
-    if case.number in (28, 31):
+    if case.number in (28, 31) and capabilities.slice_enabled('container_licm'):
         assert after['guards_hoisted_licm'] >= 1

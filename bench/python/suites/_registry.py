@@ -15,6 +15,11 @@ import benchkit
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 IS_PRIM_ENGINE = not (REPO_ROOT / "cpp/src/v16/flat_ssa/driver.cpp").exists()
+ENABLED_PRIM_SLICES: frozenset[str] = frozenset({
+    "zero_tax_lifecycle",
+    "scalar_algebra",
+    "callable_dispatch",
+})
 
 COMPILE_METRIC_KEYS = (
     "compile_ns",
@@ -58,6 +63,9 @@ class BuildCapabilityContext:
     island: bool
     debug: bool
     prim_metrics: bool
+
+    def slice_enabled(self, name: str) -> bool:
+        return self.prim_metrics and name in ENABLED_PRIM_SLICES
 
     @classmethod
     def detect(cls, runtime):

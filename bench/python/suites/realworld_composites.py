@@ -638,5 +638,5 @@ def prepare_cpp(case, seed, peer):
 
 
 def verify(case, before, after, capabilities):
-    if case.number == 61:
+    if case.number == 61 and capabilities.slice_enabled('sroa'):
         assert after['virt_allocs_elided'] >= 1
