@@ -224,11 +224,11 @@ PyObject* dry_run(PyObject*, PyObject* args, PyObject* kwargs) {
     if (!PyFunction_Check(fn) || (av != "arm64" && av != "x86_64"))
         return py_err(PyExc_ValueError, "invalid function or target");
     const Py_ssize_t n = vals && PyTuple_Check(vals) ? PyTuple_GET_SIZE(vals) : 0;
-    if (n > 8) return py_err(PyExc_TypeError, "at most eight arguments supported");
-    std::array<PyObject*, 8>     items{};
-    std::array<prim::val_rep, 8> reps{};
-    std::array<int64_t, 8>       ints{};
-    std::array<double, 8>        fps{};
+    if (n >= substrate::kMaxCallArgs) return py_err(PyExc_TypeError, "too many arguments");
+    std::array<PyObject*, substrate::kMaxCallArgs>     items{};
+    std::array<prim::val_rep, substrate::kMaxCallArgs> reps{};
+    std::array<int64_t, substrate::kMaxCallArgs>       ints{};
+    std::array<double, substrate::kMaxCallArgs>        fps{};
     for (Py_ssize_t i = 0; i < n; ++i) items[size_t(i)] = PyTuple_GET_ITEM(vals, i);
     if (!classify_and_unbox_args(items.data(), size_t(n), reps, ints, fps))
         return py_err(PyExc_TypeError, "invalid dry-run arguments");
@@ -236,12 +236,13 @@ PyObject* dry_run(PyObject*, PyObject* args, PyObject* kwargs) {
     dct8::lexical_scope      scope;
     substrate::compile_arena arena(scope);
     auto                     env = make_py_lower_env(nullptr);
-    const auto               res = lift_py315_to_prim(
+    auto                     res = lift_py315_to_prim(
         reinterpret_cast<PyFunctionObject*>(fn),
         {reps.data(), size_t(n)},
         env.rc.is_free_threaded,
         arena
     );
+    Py_CLEAR(res.pinned_const);
     prim::val_rep              ret_rep = prim::val_rep::void_;
     bool                       ok = res.status == LiftStatus::Ok && res.opt_g && res.frozen_resume_g
                                     && find_return_rep(*res.opt_g, ret_rep);
