@@ -295,6 +295,362 @@ class TestV16Conformance(unittest.TestCase):
             hits = forbidden.findall(text)
             self.assertEqual(hits, [], f"Shadow-interpreter escape hatch found in {rel}: {hits}")
 
+    def test_scalar_cfg_division_and_wide_dispatch(self):
+        def joined(x):
+            if x > 0:
+                y = x + 1
+            elif x == 0:
+                y = 7
+            else:
+                y = x - 1
+            return y
+
+        def divide(a, b):
+            return a / b
+
+        def truth(x):
+            if x:
+                return 1
+            return 0
+
+        def loop(n, x):
+            while n > 0:
+                x = x * x + 0.125
+                n -= 1
+            return x
+
+        namespace = {}
+        exec("def wide(" + ",".join(f"a{i}" for i in range(12)) + "):\n"
+             "    return " + "+".join(f"a{i}" for i in range(12)), namespace)
+        wide = namespace["wide"]
+        cases = [(joined, (2,)), (divide, (7, 2)), (truth, (0.5,)),
+                 (loop, (3, 0.25)), (wide, tuple(range(12)))]
+        for fn, args in cases:
+            with v16.disabled():
+                expected = fn(*args)
+            for arch in ("arm64", "x86_64"):
+                self.assertTrue(v16.debug.dry_run(fn, args, arch=arch)["ok"])
+            v16.enable(warmup=1)
+            for _ in range(4):
+                self.assertEqual(fn(*args), expected)
+            self.assertTrue(v16.inspect(fn)["compiled"])
+            self.assertGreater(v16.inspect(fn)["native_calls"], 0)
+        with self.assertRaises(ZeroDivisionError):
+            divide(7, 0)
+        # Exact Python rounding for large int true division (> 2**53).
+        big_a, big_b = -1427512363003067526, -6355281454798040183
+        with v16.disabled():
+            expected_big = divide(big_a, big_b)
+        self.assertEqual(divide(big_a, big_b).hex(), expected_big.hex())
+        self.assertEqual(joined(-2), -3)
+        self.assertEqual(joined(0), 7)
+        self.assertEqual(truth(float("nan")), 1)
+        # Mixed float+int >4-arg calls and mismatched tuple return shapes stay exact.
+        def wide_mix(a0, a1, a2, a3, a4):
+            return a0 + a1 + a2 + a3 + a4
+
+        def bad_tuple_arity(flag, x):
+            if flag:
+                return (x, x + 1)
+            return (x, x + 1, x + 2)
+
+        def bad_tuple_reps(flag, x):
+            if flag:
+                return (x, 1)
+            return (x, 1.5)
+
+        v16.enable(warmup=1)
+        for _ in range(4):
+            self.assertEqual(wide_mix(1, 2.5, 3, 4, 5), 15.5)
+            self.assertEqual(wide_mix(1, 2, 3, 4, 5.5), 15.5)
+            self.assertEqual(bad_tuple_arity(True, 3), (3, 4))
+            self.assertEqual(bad_tuple_arity(False, 3), (3, 4, 5))
+            self.assertEqual(bad_tuple_reps(True, 3), (3, 1))
+            self.assertEqual(bad_tuple_reps(False, 3), (3, 1.5))
+
+        # Tuple returns taking overflow deopt into resume_boxed must preserve full arity/reps.
+        def pair_ovf(x):
+            return x + 1, x
+
+        def triple_ovf(x):
+            return x, x - 1, True
+
+        def quad_ovf(x):
+            return x + 1, 2.5, x - 1, False
+
+        for _ in range(4):
+            self.assertEqual(pair_ovf(5), (6, 5))
+            self.assertEqual(triple_ovf(5), (5, 4, True))
+            self.assertEqual(quad_ovf(5), (6, 2.5, 4, False))
+        self.assertTrue(v16.inspect(pair_ovf)["compiled"])
+        self.assertTrue(v16.inspect(triple_ovf)["compiled"])
+        self.assertTrue(v16.inspect(quad_ovf)["compiled"])
+        hi = (1 << 63) - 1
+        lo = -(1 << 63)
+        res2 = pair_ovf(hi)
+        self.assertEqual(res2, (1 << 63, hi))
+        self.assertEqual(sys.getrefcount(res2[0]), 2)
+        self.assertEqual(triple_ovf(lo), (lo, lo - 1, True))
+        self.assertEqual(quad_ovf(hi), (1 << 63, 2.5, hi - 1, False))
+
+        # Wide 14-arg signatures with identical 16-bit multiply-by-33 overflow_hash must not collide.
+        marker_a = object()
+        marker_b = object()
+        args_a = (1, 2, 3, 4, 5, 6, 7, 8, 9, True, False, True, marker_a, False)
+        args_b = (1, 2, 3, 4, 5, 6, 7, 8, True, False, True, 9, True, marker_b)
+        rc_a0, rc_b0 = sys.getrefcount(marker_a), sys.getrefcount(marker_b)
+
+        def col12_ab(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13):
+            return a12
+
+        def col12_ba(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13):
+            return a12
+
+        def col13_ba(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13):
+            return a13
+
+        for _ in range(3):
+            self.assertIs(col12_ab(*args_a), marker_a)
+        self.assertTrue(v16.inspect(col12_ab)["compiled"])
+        for _ in range(3):
+            got_b = col12_ab(*args_b)
+            self.assertIs(got_b, True)
+            self.assertIs(type(got_b), bool)
+            self.assertIs(col12_ab(*args_a), marker_a)
+
+        for _ in range(3):
+            got_b0 = col12_ba(*args_b)
+            self.assertIs(got_b0, True)
+            self.assertIs(type(got_b0), bool)
+            self.assertIs(col13_ba(*args_b), marker_b)
+        self.assertTrue(v16.inspect(col12_ba)["compiled"])
+        self.assertTrue(v16.inspect(col13_ba)["compiled"])
+        for _ in range(3):
+            self.assertIs(col12_ba(*args_a), marker_a)
+            got_a13 = col13_ba(*args_a)
+            self.assertIs(got_a13, False)
+            self.assertIs(type(got_a13), bool)
+            self.assertIs(col13_ba(*args_b), marker_b)
+        for extra in (
+            (1, 2, 3, 4, 5, 6, 7, 8, True, True, False, 9, marker_a, True),
+            (1, 2, 3, 4, 5, 6, 7, 8, False, True, True, 9, True, marker_b),
+            (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, True, False, marker_a, marker_b),
+        ):
+            for _ in range(3):
+                self.assertIs(col12_ab(*extra), extra[12])
+        del extra
+        self.assertEqual(sys.getrefcount(marker_a), rc_a0)
+        self.assertEqual(sys.getrefcount(marker_b), rc_b0)
+
+        # Concurrent 3.15t tuple/scalar return boxing racing against subscribed watcher invalidation.
+        import time
+        gate_ns = {}
+        exec(
+            "def race_tuple(x):\n"
+            "    return (abs(x) + 1, x * 2, x - 3) if x > 0 else (abs(x) - 1, x * 2, x + 3)\n",
+            gate_ns,
+        )
+        race_fn = gate_ns["race_tuple"]
+        for _ in range(3):
+            self.assertEqual(race_fn(7), (8, 14, 4))
+            self.assertEqual(race_fn(-3), (2, -6, 0))
+        info0 = v16.inspect(race_fn)
+        self.assertTrue(info0["compiled"])
+        self.assertGreater(info0["native_calls"], 0)
+        st0 = v16.stats()
+        start_bar = threading.Barrier(5)
+        stop_ev = threading.Event()
+        errs = []
+
+        def caller():
+            try:
+                start_bar.wait()
+                while not stop_ev.is_set():
+                    if race_fn(7) != (8, 14, 4) or race_fn(-3) != (2, -6, 0):
+                        errs.append("mismatch")
+                        break
+            except Exception as exc:
+                errs.append(repr(exc))
+
+        workers = [threading.Thread(target=caller) for _ in range(4)]
+        for th in workers:
+            th.start()
+        start_bar.wait()
+        for step in range(32):
+            if step % 2 == 0:
+                gate_ns["abs"] = abs
+            else:
+                gate_ns.pop("abs", None)
+            for _ in range(200):
+                if v16.inspect(race_fn)["compiled"]:
+                    break
+                time.sleep(0.0005)
+        stop_ev.set()
+        for th in workers:
+            th.join()
+        self.assertEqual(errs, [])
+        st1 = v16.stats()
+        self.assertGreaterEqual(st1["watcher_invalidations"] - st0["watcher_invalidations"], 16)
+        self.assertGreaterEqual(st1["unit_reclaims"] - st0["unit_reclaims"], 16)
+        self.assertGreater(v16.inspect(race_fn)["native_calls"], info0["native_calls"] + 32)
+
+    def test_watched_libm_domain_and_invalidation(self):
+        def sqrt_probe(x):
+            return math.sqrt(x)
+
+        v16.enable(warmup=1)
+        for _ in range(5):
+            self.assertEqual(sqrt_probe(9.0), 3.0)
+        self.assertTrue(v16.inspect(sqrt_probe)["compiled"])
+        with self.assertRaises(ValueError):
+            sqrt_probe(-1.0)
+        original = math.sqrt
+        try:
+            math.sqrt = lambda value: value + 20.0
+            self.assertEqual(sqrt_probe(9.0), 29.0)
+        finally:
+            math.sqrt = original
+        # sin/cos/tan domain errors on +-inf while NaN returns NaN.
+        def trig_probe(x):
+            return math.sin(x) + math.cos(x) + math.tan(x)
+
+        v16.enable(warmup=1)
+        for _ in range(4):
+            self.assertAlmostEqual(trig_probe(0.5), math.sin(0.5) + math.cos(0.5) + math.tan(0.5))
+        for bad in (float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                trig_probe(bad)
+        self.assertTrue(math.isnan(trig_probe(float("nan"))))
+        # Spoofed ModuleType("math") must not be specialized to real stdlib math.
+        fake_math = types.ModuleType("math")
+        fake_math.sin = lambda v: v + 100.0
+        ns = {"math": fake_math}
+        exec("def spoofed(x): return math.sin(x)", ns)
+        v16.enable(warmup=1)
+        for _ in range(4):
+            self.assertEqual(ns["spoofed"](1.0), 101.0)
+        # Reassigning math.__class__ to a subclass overriding __getattribute__ must not be bypassed.
+        class MathSub(types.ModuleType):
+            def __getattribute__(self, name):
+                if name == "sqrt":
+                    return lambda v: 123.0
+                return super().__getattribute__(name)
+
+        def sub_probe(x):
+            return math.sqrt(x)
+
+        def loop_probe(n):
+            acc = 0.0
+            for i in range(n):
+                acc += math.sqrt(i + 1.0) + math.hypot(i, 0.5)
+            return acc
+
+        v16.enable(warmup=1)
+        for _ in range(4):
+            self.assertEqual(sub_probe(9.0), 3.0)
+            self.assertAlmostEqual(
+                loop_probe(8),
+                sum(math.sqrt(i + 1.0) + math.hypot(i, 0.5) for i in range(8)),
+            )
+        self.assertTrue(v16.inspect(sub_probe)["compiled"])
+        self.assertTrue(v16.inspect(loop_probe)["compiled"])
+        rc_before = sys.getrefcount(math)
+        for _ in range(200):
+            self.assertEqual(sub_probe(9.0), 3.0)
+            loop_probe(4)
+        self.assertEqual(sys.getrefcount(math), rc_before)
+        orig_cls = math.__class__
+        try:
+            math.__class__ = MathSub
+            self.assertEqual(sub_probe(9.0), 123.0)
+            self.assertAlmostEqual(
+                loop_probe(4),
+                sum(123.0 + math.hypot(i, 0.5) for i in range(4)),
+            )
+        finally:
+            math.__class__ = orig_cls
+
+        # Direct global function alias from math ignores math.__class__ attribute hook, matching CPython.
+        from math import sqrt as direct_sqrt
+        d_ns = {"direct_sqrt": direct_sqrt}
+        exec("def direct_probe(x): return direct_sqrt(x)", d_ns)
+        direct_probe = d_ns["direct_probe"]
+
+        for _ in range(4):
+            self.assertEqual(direct_probe(16.0), 4.0)
+        self.assertTrue(v16.inspect(direct_probe)["compiled"])
+        try:
+            math.__class__ = MathSub
+            self.assertEqual(direct_probe(16.0), 4.0)
+        finally:
+            math.__class__ = orig_cls
+
+        # Replacing sys.modules["math"] with cmath must not mis-lower cmath C functions to real libm.
+        import cmath
+        saved_sys_math = sys.modules["math"]
+        try:
+            sys.modules["math"] = cmath
+            c_ns = {"math": cmath, "csin": cmath.sin}
+            exec("def cmath_attr(x): return math.sin(x)\ndef cmath_alias(x): return csin(x)", c_ns)
+            for _ in range(4):
+                r_attr = c_ns["cmath_attr"](1.0)
+                r_alias = c_ns["cmath_alias"](1.0)
+                self.assertIs(type(r_attr), complex)
+                self.assertIs(type(r_alias), complex)
+                self.assertEqual(r_attr, cmath.sin(1.0))
+                self.assertEqual(r_alias, cmath.sin(1.0))
+        finally:
+            sys.modules["math"] = saved_sys_math
+
+        # Bit-exact 0-ULP CPython math.hypot parity on 1-ULP libm discriminating inputs.
+        def hypot_probe(x, y):
+            return math.hypot(x, y)
+
+        for hx, hy in (
+            ("0x1.c0daac37a5c39p+86", "0x1.52fa971244850p+60"),
+            ("0x1.530fbfe5fbaf8p-174", "0x1.269e336ec8890p-200"),
+            ("0x1.5158105667dc1p-127", "0x1.25deee9d227a3p-153"),
+        ):
+            fx, fy = float.fromhex(hx), float.fromhex(hy)
+            for _ in range(4):
+                got = hypot_probe(fx, fy)
+                self.assertEqual(got.hex(), math.hypot(fx, fy).hex())
+        self.assertTrue(v16.inspect(hypot_probe)["compiled"])
+
+        # Pre-import builtins.abs rebinding must not poison abs/round or mutate builtins.abs.
+        pre_import_out = subprocess.check_output(
+            [
+                sys.executable,
+                "-c",
+                "import builtins\n"
+                "orig_abs = builtins.abs\n"
+                "builtins.abs = builtins.round\n"
+                "import v16\n"
+                "assert builtins.abs is builtins.round\n"
+                "v16.enable(warmup=1)\n"
+                "def f(x): return abs(x)\n"
+                "for _ in range(4):\n"
+                "    r = f(1.5)\n"
+                "    assert r == 2 and type(r) is int, (r, type(r))\n"
+                "r_alias = orig_abs if False else builtins.round\n"
+                "def g(x): return r_alias(x)\n"
+                "for _ in range(4):\n"
+                "    rg = g(1.5)\n"
+                "    assert rg == 2 and type(rg) is int, (rg, type(rg))\n"
+                "builtins.abs = orig_abs\n"
+                "def h(x): return abs(x)\n"
+                "for _ in range(4):\n"
+                "    ra = f(-3.5)\n"
+                "    rh = h(-3.5)\n"
+                "    assert ra == 3.5 and type(ra) is float, (ra, type(ra))\n"
+                "    assert rh == 3.5 and type(rh) is float, (rh, type(rh))\n"
+                "assert v16.inspect(h)['compiled']\n"
+                "print('PRE_IMPORT_ABS_OK')\n",
+            ],
+            text=True,
+        )
+        self.assertEqual(pre_import_out.strip(), "PRE_IMPORT_ABS_OK")
+
     def test_ic_contract_and_agent_debug_surface(self):
         import v16.debug as fdbg
 
