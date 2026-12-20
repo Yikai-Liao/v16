@@ -437,7 +437,7 @@ void slot_ssa_builder::push_eval(u32 bb, val<any_rep> v) noexcept {
     eval_depth_[bb]                                     = u16(d + 1u);
 }
 
-val<any_rep> slot_ssa_builder::pop_eval(u32 bb_id) noexcept {
+val<any_rep> slot_ssa_builder::pop_eval(u32 bb_id, val_rep rep) noexcept {
     if (!ensure_block_state(bb_id) || eval_depth_[bb_id] == 0u) {
         graph_->arena->mark_oom();
         return {};
@@ -445,7 +445,8 @@ val<any_rep> slot_ssa_builder::pop_eval(u32 bb_id) noexcept {
     const auto   d = u16(--eval_depth_[bb_id]), slot = u16(local_count_ + d);
     const size_t cell = size_t(bb_id) * total_slots_ + slot;
     if (defs_[cell] < K_ACTIVE) return {resolve_alias(defs_[cell])};
-    val_rep rep = val_rep::obj_ref;
+    if (rep != val_rep::void_) return {lookup_slot(bb_id, slot, rep)};
+    rep = val_rep::obj_ref;
     for (const cfg_edge e : graph_->blocks[bb_id].in_edges.span()) {
         if (e.pred_bb >= tracked_blocks_) continue;
         const u32 pv = defs_[size_t(e.pred_bb) * total_slots_ + slot];

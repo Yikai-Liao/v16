@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "vectorcall_dispatch.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -34,59 +35,22 @@ uint32_t invoke_mask(
     return reinterpret_cast<Fn>(pc)(pick.template operator()<I>()..., o);
 }
 
-template<size_t A>
+template<size_t A, size_t M = 0, size_t K = 0>
 uint32_t dispatch_mask(
     size_t mask, void* pc, const int64_t* iv, const double* fv, prim::prim_call_out* o
 ) noexcept {
-    switch (mask) {
-    case 0: return invoke_mask<0>(pc, iv, fv, o, std::make_index_sequence<A>{});
-    case 1:
-        if constexpr (A >= 1) return invoke_mask<1>(pc, iv, fv, o, std::make_index_sequence<A>{});
-        break;
-    case 2:
-        if constexpr (A >= 2) return invoke_mask<2>(pc, iv, fv, o, std::make_index_sequence<A>{});
-        break;
-    case 3:
-        if constexpr (A >= 2) return invoke_mask<3>(pc, iv, fv, o, std::make_index_sequence<A>{});
-        break;
-    case 4:
-        if constexpr (A >= 3) return invoke_mask<4>(pc, iv, fv, o, std::make_index_sequence<A>{});
-        break;
-    case 5:
-        if constexpr (A >= 3) return invoke_mask<5>(pc, iv, fv, o, std::make_index_sequence<A>{});
-        break;
-    case 6:
-        if constexpr (A >= 3) return invoke_mask<6>(pc, iv, fv, o, std::make_index_sequence<A>{});
-        break;
-    case 7:
-        if constexpr (A >= 3) return invoke_mask<7>(pc, iv, fv, o, std::make_index_sequence<A>{});
-        break;
-    case 8:
-        if constexpr (A >= 4) return invoke_mask<8>(pc, iv, fv, o, std::make_index_sequence<A>{});
-        break;
-    case 9:
-        if constexpr (A >= 4) return invoke_mask<9>(pc, iv, fv, o, std::make_index_sequence<A>{});
-        break;
-    case 10:
-        if constexpr (A >= 4) return invoke_mask<10>(pc, iv, fv, o, std::make_index_sequence<A>{});
-        break;
-    case 11:
-        if constexpr (A >= 4) return invoke_mask<11>(pc, iv, fv, o, std::make_index_sequence<A>{});
-        break;
-    case 12:
-        if constexpr (A >= 4) return invoke_mask<12>(pc, iv, fv, o, std::make_index_sequence<A>{});
-        break;
-    case 13:
-        if constexpr (A >= 4) return invoke_mask<13>(pc, iv, fv, o, std::make_index_sequence<A>{});
-        break;
-    case 14:
-        if constexpr (A >= 4) return invoke_mask<14>(pc, iv, fv, o, std::make_index_sequence<A>{});
-        break;
-    case 15:
-        if constexpr (A >= 4) return invoke_mask<15>(pc, iv, fv, o, std::make_index_sequence<A>{});
-        break;
+    if constexpr (K == 0) {
+        if (mask == 0) return invoke_mask<0>(pc, iv, fv, o, std::make_index_sequence<A>{});
+        if (mask == (size_t{1} << A) - 1)
+            return invoke_mask<(size_t{1} << A) - 1>(pc, iv, fv, o, std::make_index_sequence<A>{});
+        if constexpr (A > 4) return V16_STATUS_EXC;
     }
-    return V16_STATUS_EXC;
+    if constexpr (K < A && K < 4)
+        return mask & (size_t{1} << K) ?
+                   dispatch_mask<A, M | (size_t{1} << K), K + 1>(mask, pc, iv, fv, o) :
+                   dispatch_mask<A, M, K + 1>(mask, pc, iv, fv, o);
+    else
+        return invoke_mask<M>(pc, iv, fv, o, std::make_index_sequence<A>{});
 }
 
 uint32_t dispatch_native(
@@ -98,6 +62,17 @@ uint32_t dispatch_native(
     case 2: return dispatch_mask<2>(mask, pc, iv, fv, o);
     case 3: return dispatch_mask<3>(mask, pc, iv, fv, o);
     case 4: return dispatch_mask<4>(mask, pc, iv, fv, o);
+    case 5: return dispatch_mask<5>(mask, pc, iv, fv, o);
+    case 6: return dispatch_mask<6>(mask, pc, iv, fv, o);
+    case 7: return dispatch_mask<7>(mask, pc, iv, fv, o);
+    case 8: return dispatch_mask<8>(mask, pc, iv, fv, o);
+    case 9: return dispatch_mask<9>(mask, pc, iv, fv, o);
+    case 10: return dispatch_mask<10>(mask, pc, iv, fv, o);
+    case 11: return dispatch_mask<11>(mask, pc, iv, fv, o);
+    case 12: return dispatch_mask<12>(mask, pc, iv, fv, o);
+    case 13: return dispatch_mask<13>(mask, pc, iv, fv, o);
+    case 14: return dispatch_mask<14>(mask, pc, iv, fv, o);
+    case 15: return dispatch_mask<15>(mask, pc, iv, fv, o);
     default: return V16_STATUS_EXC;
     }
 }
@@ -109,6 +84,23 @@ PyObject* box_native_ret(R ret, prim::val_slot s) noexcept {
     if (ret == R::obj_ref) return reinterpret_cast<PyObject*>(uintptr_t(s.obj_ref));
     PyErr_SetString(PyExc_RuntimeError, "unsupported native return representation");
     return nullptr;
+}
+
+PyObject* box_native_result(
+    uint8_t ret_arity, const std::array<R, 4>& ret_reps, const prim::prim_call_out& out
+) noexcept {
+    if (ret_arity <= 1u) return box_native_ret(ret_reps[0], out.rets[0]);
+    PyObject* tuple = PyTuple_New(Py_ssize_t(ret_arity));
+    if (!tuple) return nullptr;
+    for (size_t i = 0; i < ret_arity; ++i) {
+        PyObject* item = box_native_ret(ret_reps[i], out.rets[i]);
+        if (!item) {
+            Py_DECREF(tuple);
+            return nullptr;
+        }
+        PyTuple_SET_ITEM(tuple, Py_ssize_t(i), item);
+    }
+    return tuple;
 }
 
 bool unbox_exact_i64(PyObject* arg, int64_t& value) noexcept {
@@ -156,11 +148,11 @@ bool unbox_fast_arg(
 }
 
 struct UnboxedCall {
-    size_t                 n   = 0;
-    uint64_t               pfx = 0;
-    std::array<R, 4>       reps{};
-    std::array<int64_t, 4> ints{};
-    std::array<double, 4>  fps{};
+    size_t                                       n   = 0;
+    uint64_t                                     pfx = 0;
+    std::array<R, substrate::kMaxCallArgs>       reps{};
+    std::array<int64_t, substrate::kMaxCallArgs> ints{};
+    std::array<double, substrate::kMaxCallArgs>  fps{};
 };
 
 template<int Arity = -1, int Mask = -1>
@@ -173,7 +165,8 @@ template<int Arity = -1, int Mask = -1>
     const int64_t* ints,
     const double*  fps,
     bool&          attempted,
-    bool&          detached
+    bool&          detached,
+    const R*       call_reps = nullptr
 ) noexcept {
     constexpr auto acq = std::memory_order_acquire, rlx = std::memory_order_relaxed;
     auto*          unit = slot.unit.load(acq);
@@ -195,6 +188,15 @@ template<int Arity = -1, int Mask = -1>
         rd.active_unit.store(nullptr, rlx);
         return nullptr;
     }
+    if constexpr (Arity < 0) {
+        const auto* ctx = static_cast<const PyDeoptContext*>(unit->reclaim_ctx);
+        if (arity > 8u
+            && (!call_reps || !ctx || ctx->param_arity != arity
+                || !std::equal(call_reps, call_reps + arity, ctx->param_reps.data()))) {
+            rd.active_unit.store(nullptr, rlx);
+            return nullptr;
+        }
+    }
 
     prim::prim_call_out out{};
     attempted = true;
@@ -208,15 +210,20 @@ template<int Arity = -1, int Mask = -1>
     } else {
         status = dispatch_native(arity, fp_mask, pc, ints, fps, &out);
     }
-    rd.active_unit.store(nullptr, rlx);
     if (status == V16_STATUS_OK) {
+        const auto*            ctx   = static_cast<const PyDeoptContext*>(unit->reclaim_ctx);
+        const uint8_t          ret_n = ctx ? ctx->ret_arity : 1u;
+        const std::array<R, 4> ret_rs
+            = ctx ? ctx->ret_reps : std::array<R, 4>{unpack_sig_slot_ret_rep(key)};
+        rd.active_unit.store(nullptr, std::memory_order_release);
         auto& cnt = meta->native_stripes[rd.stripe_idx].count;
         if (rd.exclusive_stripe)
             cnt.store(cnt.load(rlx) + 1, rlx);
         else
             cnt.fetch_add(1, rlx);
-        return box_native_ret(unpack_sig_slot_ret_rep(key), out.rets[0]);
+        return box_native_result(ret_n, ret_rs, out);
     }
+    rd.active_unit.store(nullptr, std::memory_order_release);
     if (status == V16_STATUS_BOXED) {
         if (meta->deopt_count.fetch_add(1, rlx) + 1 >= 2) invalidate_fn_meta(meta, true);
         return reinterpret_cast<PyObject*>(uintptr_t(out.rets[0].obj_ref));
@@ -412,7 +419,16 @@ PyObject* try_run_slots(
         const uint64_t key = slot.key_bits.load(acq);
         if (key == 0 || (key & ~kRetMask) != c.pfx) continue;
         if (PyObject* result = run_sig_slot(
-                meta, slot, key, c.n, fp_mask, c.ints.data(), c.fps.data(), attempted, detached
+                meta,
+                slot,
+                key,
+                c.n,
+                fp_mask,
+                c.ints.data(),
+                c.fps.data(),
+                attempted,
+                detached,
+                c.reps.data()
             ))
             return result;
         if (attempted || detached) return nullptr;
@@ -434,6 +450,12 @@ PyObject* try_run_slots(
 
     UnboxedCall call{.n = nargs};
     if (!classify_and_unbox_args(args, nargs, call.reps, call.ints, call.fps)) return fallback();
+    if (nargs > 4) {
+        size_t mask = 0;
+        for (size_t i = 0; i < nargs; ++i)
+            if (call.reps[i] == R::f64) mask |= size_t{1} << i;
+        if (mask != 0 && mask != (size_t{1} << nargs) - 1) return fallback();
+    }
     call.pfx = pack_sig_slot_key({call.reps.data(), nargs}, R::void_);
 
     if (PyObject* result = try_run_slots(meta, call, attempted, detached)) return result;
@@ -454,7 +476,7 @@ PyObject* try_run_slots(
 
 }   // namespace
 
-/// Classify and unbox up to 8 positional Python arguments into PrimIR scalar/object slots.
+/// Classify positional Python arguments into PrimIR scalar/object slots.
 bool classify_and_unbox_args(
     PyObject* const*   args,
     size_t             n,
@@ -462,7 +484,8 @@ bool classify_and_unbox_args(
     std::span<int64_t> i64,
     std::span<double>  f64
 ) noexcept {
-    if (n > 8 || n > reps.size() || n > i64.size() || n > f64.size()) return false;
+    if (n >= substrate::kMaxCallArgs || n > reps.size() || n > i64.size() || n > f64.size())
+        return false;
     for (size_t i = 0; i < n; ++i) {
         PyObject* a = args[i];
         reps[i]     = R::obj_ref;
@@ -491,9 +514,27 @@ bool classify_and_unbox_args(
 
 /// Pack parameter representation tuple and return representation into a 64-bit signature slot key.
 uint64_t pack_sig_slot_key(std::span<const R> reps, R ret) noexcept {
-    const auto s = prim::compute_sig_key(reps, uint8_t(ret) | 0x80u);
+    uint64_t hi    = 0;
+    bool     exact = reps.size() < substrate::kMaxCallArgs;
+    for (size_t i = 8; exact && i < reps.size(); ++i) {
+        uint64_t tag = 0;
+        if (reps[i] == R::i64)
+            tag = 0;
+        else if (reps[i] == R::f64)
+            tag = 1;
+        else if (reps[i] == R::bool_)
+            tag = 2;
+        else if (reps[i] == R::obj_ref)
+            tag = 3;
+        else
+            exact = false;
+        hi |= tag << ((i - 8u) * 2u);
+    }
+    const auto     s = prim::compute_sig_key(reps, uint8_t(ret) | 0x80u);
+    const uint64_t tail
+        = exact ? ((UINT64_C(1) << 14) | hi) : (uint64_t(s.overflow_hash) & 0x3fffu);
     return (UINT64_C(1) << 63) | uint64_t(s.arity) | (uint64_t(s.call_flags) << 8)
-           | (uint64_t(s.first8_reps) << 16) | (uint64_t(s.overflow_hash) << 48);
+           | (uint64_t(s.first8_reps) << 16) | (tail << 48);
 }
 
 /// Extract the return representation tag from a packed 64-bit signature slot key.
@@ -516,7 +557,8 @@ PyObject* jit_vectorcall_meta(
     const bool   allow
         = process_jit_enabled()
           || (meta->verifying.load(std::memory_order_acquire) && process_verification_allowed());
-    if (!allow || kwnames || nargs > 4 || meta->demoted.load(std::memory_order_relaxed))
+    if (!allow || kwnames || nargs >= substrate::kMaxCallArgs
+        || meta->demoted.load(std::memory_order_relaxed))
         return meta->stock_vectorcall(callable, args, nargsf, kwnames);
 
     bool attempted = false;

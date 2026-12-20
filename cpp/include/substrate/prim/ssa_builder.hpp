@@ -202,6 +202,21 @@ public:
         return {emit_call_raw(prim_op::call_frame_pure, rep_of<T>(), u8(eff), ci, args, cp)};
     }
 
+    [[nodiscard]] val<double> call_libm1(double (*fn)(double), val<double> x) {
+        const any_v args[] = {x};
+        return call_frame_pure<double>(
+            reinterpret_cast<uint64_t>(fn), pure_call_eff::pure_total, args
+        );
+    }
+    [[nodiscard]] val<double> call_libm2(
+        double (*fn)(double, double), val<double> x, val<double> y
+    ) {
+        const any_v args[] = {x, y};
+        return call_frame_pure<double>(
+            reinterpret_cast<uint64_t>(fn), pure_call_eff::pure_total, args
+        );
+    }
+
     void safepoint_poll(u16 cp) {
         (void)put(prim_op::safepoint_poll, val_rep::void_, 0, 0, 0, 0, cp);
     }
@@ -256,7 +271,7 @@ public:
     void delete_local(u32 bb_id, u16 slot) noexcept;
 
     void              push_eval(u32 bb_id, val<any_rep> v) noexcept;
-    val<any_rep>      pop_eval(u32 bb_id) noexcept;
+    val<any_rep>      pop_eval(u32 bb_id, val_rep rep = val_rep::void_) noexcept;
     [[nodiscard]] u16 eval_depth(u32 bb_id) const noexcept;
 
     void               emit_branch(val<bool> cond, u32 t_bb, u32 f_bb) noexcept;

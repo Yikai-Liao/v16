@@ -30,6 +30,7 @@ enum class LiftStatus : uint8_t {
 struct LiftOutput {
     LiftStatus              status{LiftStatus::Ok};
     bool                    watched_builtins{false};
+    PyObject*               pinned_const{nullptr};
     uint8_t                 offending_opcode{0};
     uint32_t                offending_bc_offset{0};
     prim::prim_graph*       opt_g{nullptr};
@@ -39,6 +40,9 @@ struct LiftOutput {
 };
 
 using RepSpan = std::span<const prim::val_rep>;
+
+/// Eagerly cache true stdlib math and builtin method identities before user sys.modules mutations.
+void init_stdlib_intrinsics() noexcept;
 
 /// Lift CPython 3.15 wordcode into slot_ssa_builder, optimize, verify, and freeze resume_g.
 [[nodiscard]] LiftOutput lift_py315_to_prim(

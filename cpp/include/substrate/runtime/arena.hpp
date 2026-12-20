@@ -26,7 +26,7 @@ class compile_arena {
     }
 
 public:
-    static constexpr size_t DEFAULT_MAX_BYTES = 64ULL << 20;
+    static constexpr size_t DEFAULT_MAX_BYTES = 256ULL << 20;
 
     explicit compile_arena(dct8::lexical_scope& s, size_t max_b = DEFAULT_MAX_BYTES) noexcept :
         scope_(&s), max_bytes_(max_b) {}
