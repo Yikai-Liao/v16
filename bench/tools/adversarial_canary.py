@@ -70,7 +70,7 @@ class Perturb(ast.NodeTransformer):
 
 
 def applicable_modes(module, fn):
-    """Return all D19 AST perturbation modes applicable to (module, fn)."""
+    """Return all AST perturbation modes applicable to (module, fn)."""
     has_classes = any(isinstance(cls, type) and cls.__module__ == module.__name__
                       for cls in module.__dict__.values())
     modes = ['strip_annotations', 'rename_locals', 'pad_loop_locals']
@@ -189,8 +189,8 @@ def check_target(v16, mod_name, fn_name):
 
 
 def main():
-    """Run D19 multi-suite AST perturbation and anti-baking specialization canaries."""
-    parser = argparse.ArgumentParser(description='D19 semantic-preserving AST perturbations and specialization invariance')
+    """Run multi-suite AST perturbation and anti-baking specialization canaries."""
+    parser = argparse.ArgumentParser(description='Semantic-preserving AST perturbations and specialization invariance')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--module')
     parser.add_argument('--function')

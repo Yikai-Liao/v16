@@ -1,6 +1,6 @@
 # V16 v2 Architecture, CPython 3.15/3.15t SWAR ABI Bridge, and Interface Specification
 
-This historical plan has been superseded by the [unified `v16::prim` proposal](../proposals/prim-architecture/README.md). For the current 0.x implementation see [the engine reference](engine.md) and [shared semantics](../../conformance/semantics.md).
+This historical plan has been superseded by the [PrimIR and ABI contract](../proposals/prim-architecture/prim-ir-and-abi.md). For the current implementation see the [engine reference](engine.md) and [shared semantics](../../conformance/semantics.md).
 
 ## 1. North-Star Strategy and Five Hard Engineering Rules
 

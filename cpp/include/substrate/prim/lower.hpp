@@ -62,10 +62,10 @@ struct direct_callee_desc {
 
 using direct_call_status_fn
     = uint32_t (*)(uint32_t, const uint64_t*, uint32_t, prim_call_out*, void*);
-using cs_enter_slot_fn     = void (*)(void*, uint64_t, uint64_t, uint32_t);
-using cs_exit_slot_fn      = void (*)(void*);
-using span_acquire_slot_fn = int32_t (*)(void*, uint64_t, uint32_t, uint32_t, void*);
-using span_release_slot_fn = void (*)(void*, void*);
+using cs_enter_slot_callback     = void (*)(void*, uint64_t, uint64_t, uint32_t);
+using cs_exit_slot_callback      = void (*)(void*);
+using span_acquire_slot_callback = int32_t (*)(void*, uint64_t, uint32_t, uint32_t, void*);
+using span_release_slot_callback = void (*)(void*, void*);
 using deopt_frame_spill_fn = uint32_t (*)(const substrate::deopt_spill_frame*, void*);
 
 struct host_res_layout {
@@ -95,10 +95,10 @@ struct lower_env {
     direct_call_status_fn direct_call_fn                                     = nullptr;
     int64_t (*stream_exec_fn)(uint32_t, const uint64_t*, uint32_t, uint64_t) = nullptr;
     uint16_t             cs_slot_bytes = 0, span_slot_bytes = 0;
-    cs_enter_slot_fn     cs_enter_slot_fn     = nullptr;
-    cs_exit_slot_fn      cs_exit_slot_fn      = nullptr;
-    span_acquire_slot_fn span_acquire_slot_fn = nullptr;
-    span_release_slot_fn span_release_slot_fn = nullptr;
+    cs_enter_slot_callback     cs_enter_slot_fn     = nullptr;
+    cs_exit_slot_callback      cs_exit_slot_fn      = nullptr;
+    span_acquire_slot_callback span_acquire_slot_fn = nullptr;
+    span_release_slot_callback span_release_slot_fn = nullptr;
     deopt_frame_spill_fn on_deopt_spill_frame = nullptr;
     void*                deopt_ctx            = nullptr;
     int64_t              deopt_sentinel_i64   = -1;

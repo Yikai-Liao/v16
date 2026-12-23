@@ -185,7 +185,7 @@ invalid = [code.replace(co_exceptiontable=t) for t in (
     return true;
 }
 
-/// Verify D6 island and pure public C-API fallback capabilities.
+/// Verify the core island and pure public C-API fallback capabilities.
 bool test_island() {
     PyObject* gil_enabled = PySys_GetObject("_is_gil_enabled");
     V16_CHECK(gil_enabled != nullptr);

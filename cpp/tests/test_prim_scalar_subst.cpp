@@ -711,7 +711,7 @@ void test_scalar_and_mixed_cmp_d20() {
     CHECK(!eval_mixed_cmp(eq, (int64_t{1} << 53) + 1, 9007199254740992.0));
     CHECK(eval_mixed_cmp(gt, (int64_t{1} << 53) + 1, 9007199254740992.0));
 
-    // D20 compile-time active-union gate across all 21 pure constexpr scalar_op cases:
+    // Compile-time active-union gate across all 21 pure constexpr scalar_op cases:
     constexpr v16_val_slot poison_f64{.f64 = -3.75};
     constexpr v16_val_slot poison_i64{.i64 = -99};
     static_assert(eval_scalar_prim(i64_add, {.i64 = 19}, {.i64 = 23}).val.i64 == 42);
@@ -1133,7 +1133,7 @@ uint32_t test_materialize_ownership_e2e_10000() {
             simulate_prim_rc_path(*gp, true, 3);
         }
 
-        // D20 negative control on first 128 seeds with emitted RC ops:
+        // Negative control on the first 128 seeds with emitted RC ops:
         // deleting any emitted release_ref or retain_ref must fail verify_graph or leak/UAF!
         if (mutation_controls < 128u) {
             prim_graph g_mut(arena, 0u);

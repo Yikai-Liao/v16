@@ -2,9 +2,8 @@
 #include "lift_py315.hpp"
 
 #include <algorithm>
-#include <cstdint>
 #include <cmath>
-#include <cstring>
+#include <cstdint>
 #include <queue>
 #include <vector>
 
@@ -18,9 +17,10 @@ namespace v16::py {
 namespace {
 
 struct StdlibIntrinsics {
-    PyModuleDef* math_def{nullptr};
-    PyModuleDef* builtins_def{nullptr};
-    PyCFunction  meths[12]{};
+    PyObject*   math_module{nullptr};
+    PyObject*   builtins_module{nullptr};
+    PyCFunction builtin_abs{nullptr};
+    PyObject*   functions[12]{};
 };
 
 const StdlibIntrinsics& stdlib_intrinsics() noexcept {
@@ -29,87 +29,49 @@ const StdlibIntrinsics& stdlib_intrinsics() noexcept {
     static StdlibIntrinsics tbl{};
     PyMutex_Lock(&mu);
     if (!ready) {
-        constexpr const char* kNames[12]
-            = {"abs",
-               "sqrt",
-               "sin",
-               "cos",
-               "tan",
-               "exp",
-               "log",
-               "fabs",
-               "floor",
-               "ceil",
-               "hypot",
-               "copysign"};
-        auto grab = [](PyObject* d, const char* s) noexcept -> PyObject* {
-            PyObject* o = nullptr;
-            if (d) (void)PyDict_GetItemStringRef(d, s, &o);
-            return o;
-        };
-        auto def_meth = [](const PyModuleDef* md, const char* s) noexcept -> PyCFunction {
-            for (const PyMethodDef* m = md ? md->m_methods : nullptr; m && m->ml_name; ++m)
-                if (std::strcmp(m->ml_name, s) == 0) return m->ml_meth;
-            return nullptr;
-        };
-        auto dict_meth = [&](PyObject* d, const char* s) noexcept -> PyCFunction {
-            PyObject*   f  = grab(d, s);
-            const auto* ml = (f && Py_IS_TYPE(f, &PyCFunction_Type)) ?
-                                 reinterpret_cast<PyCFunctionObject*>(f)->m_ml :
-                                 nullptr;
-            PyCFunction m
-                = (ml && ml->ml_name && std::strcmp(ml->ml_name, s) == 0) ? ml->ml_meth : nullptr;
-            Py_XDECREF(f);
-            return m;
-        };
-        if (PyObject* bd = PyEval_GetBuiltins(); bd && PyDict_Check(bd)) {
-            Py_ssize_t pos = 0;
-            PyObject * k = nullptr, *v = nullptr;
-            while (!tbl.meths[0] && PyDict_Next(bd, &pos, &k, &v)) {
-                PyObject* self
-                    = Py_IS_TYPE(v, &PyCFunction_Type) ? PyCFunction_GET_SELF(v) : nullptr;
-                auto* md = (self && PyModule_CheckExact(self)) ? PyModule_GetDef(self) : nullptr;
-                if (md && md->m_name && std::strcmp(md->m_name, "builtins") == 0) {
-                    if (PyCFunction m = def_meth(md, kNames[0])) {
-                        tbl.builtins_def = md;
-                        tbl.meths[0]     = m;
-                    }
-                }
-            }
+        tbl.builtin_abs     = nullptr;
+        tbl.builtins_module = PyImport_ImportModule("builtins");
+        if (PyObject* builtins = PyEval_GetBuiltins(); builtins && PyDict_CheckExact(builtins)) {
+            PyObject* candidate = nullptr;
+            if (PyDict_GetItemStringRef(builtins, "abs", &candidate) == 1
+                && Py_IS_TYPE(candidate, &PyCFunction_Type)
+                && PyCFunction_GET_FLAGS(candidate) == METH_O
+                && PyCFunction_GET_SELF(candidate) == tbl.builtins_module)
+                tbl.builtin_abs = PyCFunction_GET_FUNCTION(candidate);
+            Py_XDECREF(candidate);
         }
-        PyObject *mach = PyImport_ImportModule("importlib.machinery"),
-                 *util = PyImport_ImportModule("importlib.util");
-        PyObject *bi   = mach ? grab(PyModule_GetDict(mach), "BuiltinImporter") : nullptr,
-                 *pf   = mach ? grab(PyModule_GetDict(mach), "PathFinder") : nullptr,
-                 *mfs  = util ? grab(PyModule_GetDict(util), "module_from_spec") : nullptr;
-        PyObject* spec = bi ? PyObject_CallMethod(bi, "find_spec", "s", "math") : nullptr;
-        if (!spec || spec == Py_None) {
-            Py_XDECREF(spec);
-            spec = pf ? PyObject_CallMethod(pf, "find_spec", "s", "math") : nullptr;
-        }
-        PyObject* mod = (spec && spec != Py_None && mfs) ? PyObject_CallOneArg(mfs, spec) : nullptr;
-        PyObject* sd  = spec ? PyObject_GenericGetDict(spec, nullptr) : nullptr;
-        PyObject* ldr = grab(sd, "loader");
-        PyObject* ex  = (mod && ldr) ? PyObject_CallMethod(ldr, "exec_module", "O", mod) : nullptr;
-        if (ex && PyModule_CheckExact(mod)) {
-            tbl.math_def = PyModule_GetDef(mod);
+        PyObject* math = PyImport_ImportModule("math");
+        if (math && PyModule_CheckExact(math)) {
+            static constexpr const char* names[]
+                = {"sqrt",
+                   "sin",
+                   "cos",
+                   "tan",
+                   "exp",
+                   "log",
+                   "fabs",
+                   "floor",
+                   "ceil",
+                   "hypot",
+                   "copysign"};
+            tbl.math_module = math;
             for (unsigned i = 1; i < 12u; ++i) {
-                tbl.meths[i] = def_meth(tbl.math_def, kNames[i]);
-                if (!tbl.meths[i]) tbl.meths[i] = dict_meth(PyModule_GetDict(mod), kNames[i]);
+                tbl.functions[i] = PyObject_GetAttrString(math, names[i - 1]);
+                if (!tbl.functions[i]) PyErr_Clear();
             }
+        } else {
+            Py_XDECREF(math);
         }
-        for (PyObject* p : {ex, ldr, sd, mod, spec, mfs, pf, bi, util, mach}) Py_XDECREF(p);
         PyErr_Clear();
-        ready = tbl.builtins_def != nullptr && tbl.math_def != nullptr && tbl.meths[0] != nullptr
-                && tbl.meths[1] != nullptr;
+        ready = tbl.math_module != nullptr && tbl.builtins_module != nullptr
+                && tbl.functions[1] != nullptr;
     }
     PyMutex_Unlock(&mu);
     return tbl;
 }
 
 bool is_stdlib_math(PyObject* obj, const StdlibIntrinsics& intr) noexcept {
-    return obj && intr.math_def && PyModule_CheckExact(obj)
-           && PyModule_GetDef(obj) == intr.math_def;
+    return obj != nullptr && obj == intr.math_module;
 }
 
 using AnyVal = prim::val<prim::any_rep>;
@@ -162,10 +124,9 @@ bool rewrite_range_loops(
     std::vector<Decoded>&  code,
     std::vector<uint32_t>& backs
 ) noexcept {
-    bool      watched = false;
-    PyObject* rname   = PyUnicode_InternFromString("range");
-    if (!rname) PyErr_Clear();
-    for (size_t i = 3; rname && i + 1 < code.size(); ++i) {
+    bool      watched   = false;
+    PyObject* range_obj = Py_NewRef(reinterpret_cast<PyObject*>(&PyRange_Type));
+    for (size_t i = 3; i + 1 < code.size(); ++i) {
         const uint32_t na = code[i - 2].arg;
         if (code[i].op != FOR_ITER || code[i - 1].op != GET_ITER || code[i - 2].op != CALL
             || (na != 1 && na != 2))
@@ -174,9 +135,14 @@ bool rewrite_range_loops(
         const size_t pfx = pk ? 4 : size_t(na + 3);
         if (i < pfx || code[i - pfx].op != LOAD_GLOBAL) continue;
         const uint32_t nidx = code[i - pfx].arg >> 1;
-        if (nidx >= uint32_t(PyTuple_GET_SIZE(co->co_names))
-            || PyUnicode_Compare(PyTuple_GET_ITEM(co->co_names, nidx), rname) != 0)
-            continue;
+        if (nidx >= uint32_t(PyTuple_GET_SIZE(co->co_names))) continue;
+        PyObject* key = PyTuple_GET_ITEM(co->co_names, nidx);
+        if (!fn->func_builtins || !PyDict_CheckExact(fn->func_builtins)) continue;
+        PyObject*  bound       = nullptr;
+        const int  found       = PyDict_GetItemRef(fn->func_builtins, key, &bound);
+        const bool exact_range = found == 1 && bound == range_obj;
+        Py_XDECREF(bound);
+        if (!exact_range) continue;
         bool ok = pk;
         for (uint32_t j = 0; !pk && j < na; ++j) {
             const uint8_t aop = code[i - pfx + 1 + j].op;
@@ -187,17 +153,15 @@ bool rewrite_range_loops(
             continue;
         // Subscribe before either binding read, including on free-threaded CPython.
         auto* meta = lookup_fn_meta(fn);
-        if (meta
-            && (!subscribe_dict_watch(fn->func_globals, meta, rname)
-                || !subscribe_dict_watch(fn->func_builtins, meta, rname)))
-            continue;
+        if (meta && !subscribe_dict_watch(fn->func_globals, meta, key)) continue;
+        if (meta && !subscribe_dict_watch(fn->func_builtins, meta, key)) continue;
         PyObject *gv = nullptr, *bv = nullptr;
-        if (PyDict_GetItemRef(fn->func_globals, rname, &gv) != 0) {
+        if (PyDict_GetItemRef(fn->func_globals, key, &gv) != 0) {
             Py_XDECREF(gv);
             PyErr_Clear();
             continue;
         }
-        const int  brc = PyDict_GetItemRef(fn->func_builtins, rname, &bv);
+        const int  brc = PyDict_GetItemRef(fn->func_builtins, key, &bv);
         const bool bok = brc == 1 && bv == reinterpret_cast<PyObject*>(&PyRange_Type);
         Py_XDECREF(bv);
         PyErr_Clear();
@@ -219,7 +183,7 @@ bool rewrite_range_loops(
             = code[i + 1].op == STORE_FAST_LOAD_FAST ? OP_RANGE_STORE_LOAD : OP_RANGE_STORE;
         watched = true;
     }
-    Py_XDECREF(rname);
+    Py_DECREF(range_obj);
     return watched;
 }
 
@@ -286,21 +250,19 @@ struct Lifter {
         else if (value == reinterpret_cast<PyObject*>(&PyLong_Type))
             tag = 2;
         else if (is_stdlib_math(value, intr)) {
-            if (pinned_const && pinned_const != value) {
-                Py_DECREF(value);
-                return false;
-            }
+            if (pinned_const && pinned_const != value) return false;
             if (!pinned_const) pinned_const = Py_NewRef(value);
             tag = 31;
         } else if (value && Py_IS_TYPE(value, &PyCFunction_Type)) {
-            auto*       cf   = reinterpret_cast<PyCFunctionObject*>(value);
-            PyCFunction meth = cf->m_ml ? cf->m_ml->ml_meth : nullptr;
-            PyObject*   self = PyCFunction_GET_SELF(value);
-            const bool  math = is_stdlib_math(self, intr);
-            const bool  bltn = self && intr.builtins_def && PyModule_CheckExact(self)
-                               && PyModule_GetDef(self) == intr.builtins_def;
-            for (unsigned i = 0; meth && i < 12u; ++i)
-                if (meth == intr.meths[i] && (i == 0u ? bltn : math)) tag = i + 3u;
+            PyObject* self         = PyCFunction_GET_SELF(value);
+            auto&     mutable_intr = const_cast<StdlibIntrinsics&>(intr);
+            if (mutable_intr.builtin_abs == nullptr && PyCFunction_GET_FLAGS(value) == METH_O
+                && self == intr.builtins_module)
+                mutable_intr.builtin_abs = PyCFunction_GET_FUNCTION(value);
+            for (unsigned i = 1; i < 12u; ++i)
+                if (value == intr.functions[i] && is_stdlib_math(self, intr)) tag = i + 3u;
+            if (PyCFunction_GET_FUNCTION(value) == intr.builtin_abs && intr.builtin_abs != nullptr)
+                tag = 3u;
         }
         return tag != 0u && push(st, {}, R(128u + tag));
     }

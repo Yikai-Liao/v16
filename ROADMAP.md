@@ -1,14 +1,14 @@
 # Roadmap
 
-The [unified `v16::prim` proposal](docs/proposals/prim-architecture/README.md) directs new compiler work. Current 0.x guarantees live in [shared semantics](conformance/semantics.md) and [the engine reference](docs/design/engine.md).
+The [PrimIR and ABI contract](docs/proposals/prim-architecture/prim-ir-and-abi.md) defines the active middle end. Current guarantees live in [shared semantics](conformance/semantics.md) and the [engine reference](docs/design/engine.md).
 
 ## Compiler verification and continuation acceptance
 
-- Map each supported contract to [D20’s proof obligations and release criteria](docs/proposals/prim-architecture/semantic-verification.md#adoption-and-release-decisions). Check the expected theorem independently of the proof producer.
+- Map each supported contract to the active PrimIR proof obligations and release criteria. Check the expected theorem independently of the proof producer.
 - Preserve aliases in differential runs and distinguish native coverage from fallback.
-- Demonstrate [recovery after a visible store](docs/proposals/prim-architecture/verification-and-benchmarks.md#13-continuation-acceptance) on a scalar path before applying the same test to strip execution.
+- Demonstrate recovery after a visible store on a scalar path before applying the same test to strip execution.
 - Qualify frame support separately for each ABI and report the effect of first-exit position on paired timings.
-- Evaluate [entry into a running coroutine and elimination of immediate awaits](docs/proposals/prim-architecture/async-continuations.md#one-region-in-the-caller) together. Demonstrate a profitable transfer on an unchanged application and a correct miss when a child becomes observable or blocks.
+- Evaluate entry into a running coroutine and immediate await handling together, with a correct miss when a child becomes observable or blocks.
 
 ---
 

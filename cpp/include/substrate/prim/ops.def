@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Six-category 32 untyped orthogonal primitives truth table (D1).
+// Six-category 32 untyped orthogonal primitives truth table.
 // Invokes V16_PRIM_OP(name, code, category, is_terminator, default_has_effect).
 
 #ifndef V16_PRIM_OP
