@@ -1,4 +1,5 @@
 import array
+import contextlib
 import gc
 import json
 import math
@@ -9,9 +10,13 @@ import sys
 import threading
 import types
 import unittest
+from pathlib import Path
 
 import v16
 import v16.debug
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench" / "python"))
+import suites._registry as suite_registry
 
 
 class SlottedOrder:
@@ -114,6 +119,56 @@ def sort_orders_in_jit(items):
 
 def _process_enable_scan_probe(value: int) -> int:
     return value + 1
+
+
+class TestKernelCohortTelemetry(unittest.TestCase):
+    def test_native_calls_gate_active_cohort_telemetry(self):
+        def target(value):
+            return value * 2
+
+        class Runtime:
+            def __init__(self, stats):
+                self._stats = stats
+
+            def stats(self):
+                return self._stats
+
+            def inspect(self, fn):
+                return {"compiled": True}
+
+            def disabled(self):
+                return contextlib.nullcontext()
+
+        def verify(native_calls_after):
+            kernel = suite_registry.Kernel.__new__(suite_registry.Kernel)
+            kernel.runtime = Runtime({
+                "compiled_functions": 1,
+                "native_calls": native_calls_after,
+                "unit_allocs": 14,
+            })
+            kernel.case = types.SimpleNamespace(lane="py315", id="telemetry/probe/pr_core@serial")
+            kernel.mode = "v16"
+            kernel.compile_stats = {}
+            kernel.capabilities = types.SimpleNamespace(prim_metrics=False)
+            kernel.before = {"compiled_functions": 0, "native_calls": 40, "unit_allocs": 10}
+            kernel.python = target
+            kernel.base = 5
+            kernel.outputs = [target(5), target(6), target(7)]
+            kernel.digest = "probe"
+            return kernel.verify(3).aux
+
+        inactive = verify(40)
+        self.assertEqual(inactive["compiled_functions"], 1.0)
+        self.assertEqual(inactive["native_calls"], 0.0)
+        self.assertEqual(inactive["execution_tier"], 0.0)
+        self.assertEqual(inactive["fallback"], 1.0)
+        self.assertEqual(inactive["unit_allocs"], 4.0)
+
+        active = verify(43)
+        self.assertEqual(active["compiled_functions"], 1.0)
+        self.assertEqual(active["native_calls"], 3.0)
+        self.assertEqual(active["execution_tier"], 1.0)
+        self.assertEqual(active["fallback"], 0.0)
 
 
 class TestV16Conformance(unittest.TestCase):

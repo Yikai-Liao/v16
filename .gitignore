@@ -6,6 +6,7 @@ bench/results/
 __pycache__/
 *.pyc
 .venv/
+.venv-ft/
 dist/
 *.egg-info/
 .DS_Store

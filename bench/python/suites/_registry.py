@@ -189,13 +189,13 @@ class Kernel:
                 self.outputs[idx] = self.target(self.base + idx)
 
     def verify(self, batch):
+        after = dict(self.runtime.stats())
         indices = {0, batch - 1, int.from_bytes(os.urandom(4), "little") % batch}
         with self.runtime.disabled():
             for idx in indices:
                 expected = self.python(self.base + idx)
                 if canonical(expected) != canonical(self.outputs[idx]):
                     return benchkit.VerifyResult(False, "", error=f"{self.case.id}: seq={self.base + idx}")
-        after = dict(self.runtime.stats())
         if self.mode == "v16":
             if after.get("compiled_fns") == self.before.get("compiled_fns"):
                 for k, v in self.compile_stats.items():
@@ -218,9 +218,16 @@ class Kernel:
             if not targets:
                 compiled = max(0, int(after.get("compiled_functions", 0) -
                                       self.before.get("compiled_functions", 0)))
+            native_calls_delta = max(0, int(after.get("native_calls", 0) -
+                                            self.before.get("native_calls", 0)))
+            unit_allocs_delta = max(0, int(after.get("unit_allocs", 0) -
+                                           self.before.get("unit_allocs", 0)))
+            is_active = compiled > 0 and native_calls_delta > 0
             aux["compiled_functions"] = float(compiled)
-            for key in ("native_calls", "unit_allocs"):
-                aux[key] = max(0.0, float(after.get(key, 0) - self.before.get(key, 0)))
+            aux["native_calls"] = float(native_calls_delta)
+            aux["unit_allocs"] = float(unit_allocs_delta)
+            aux["execution_tier"] = 1.0 if is_active else 0.0
+            aux["fallback"] = 0.0 if is_active else 1.0
         return benchkit.VerifyResult(True, self.digest, aux=aux)
 
     def close(self):
