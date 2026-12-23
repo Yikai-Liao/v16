@@ -34,18 +34,22 @@ StdlibIntrinsics stdlib_intrinsics() noexcept {
     if (!ready) {
         PyObject* builtins = PyImport_ImportModule("builtins");
         if (builtins && PyModule_CheckExact(builtins)) {
-            tbl.builtins_def    = PyModule_GetDef(builtins);
-            PyObject* candidate = PyObject_GetAttrString(builtins, "abs");
-            if (candidate && Py_IS_TYPE(candidate, &PyCFunction_Type)) {
-                auto* ml = reinterpret_cast<PyCFunctionObject*>(candidate)->m_ml;
-                if (ml && ml->ml_name && std::string_view(ml->ml_name) == "abs"
-                    && PyCFunction_GET_FLAGS(candidate) == METH_O
-                    && PyCFunction_GET_SELF(candidate) == builtins) {
-                    tbl.builtin_abs_ml = ml;
-                    tbl.builtin_abs    = PyCFunction_GET_FUNCTION(candidate);
+            const PyModuleDef* bdef = PyModule_GetDef(builtins);
+            if (bdef != nullptr && bdef->m_name != nullptr
+                && std::string_view(bdef->m_name) == "builtins") {
+                tbl.builtins_def    = bdef;
+                PyObject* candidate = PyObject_GetAttrString(builtins, "abs");
+                if (candidate && Py_IS_TYPE(candidate, &PyCFunction_Type)) {
+                    auto* ml = reinterpret_cast<PyCFunctionObject*>(candidate)->m_ml;
+                    if (ml && ml->ml_name && std::string_view(ml->ml_name) == "abs"
+                        && PyCFunction_GET_FLAGS(candidate) == METH_O
+                        && PyCFunction_GET_SELF(candidate) == builtins) {
+                        tbl.builtin_abs_ml = ml;
+                        tbl.builtin_abs    = PyCFunction_GET_FUNCTION(candidate);
+                    }
                 }
+                Py_XDECREF(candidate);
             }
-            Py_XDECREF(candidate);
         }
         Py_XDECREF(builtins);
         PyErr_Clear();
@@ -63,21 +67,25 @@ StdlibIntrinsics stdlib_intrinsics() noexcept {
                    "ceil",
                    "hypot",
                    "copysign"};
-            tbl.math_def = PyModule_GetDef(math);
-            for (unsigned i = 1; i < 12u; ++i) {
-                PyObject* candidate = PyObject_GetAttrString(math, names[i - 1]);
-                const int flags     = i == 6 || i >= 10 ? METH_FASTCALL : METH_O;
-                if (candidate && Py_IS_TYPE(candidate, &PyCFunction_Type)) {
-                    auto* ml = reinterpret_cast<PyCFunctionObject*>(candidate)->m_ml;
-                    if (ml && ml->ml_name && std::string_view(ml->ml_name) == names[i - 1]
-                        && PyCFunction_GET_SELF(candidate) == math
-                        && PyCFunction_GET_FLAGS(candidate) == flags) {
-                        tbl.method_defs[i] = ml;
-                        tbl.functions[i]   = PyCFunction_GET_FUNCTION(candidate);
+            const PyModuleDef* mdef = PyModule_GetDef(math);
+            if (mdef != nullptr && mdef->m_name != nullptr
+                && std::string_view(mdef->m_name) == "math") {
+                tbl.math_def = mdef;
+                for (unsigned i = 1; i < 12u; ++i) {
+                    PyObject* candidate = PyObject_GetAttrString(math, names[i - 1]);
+                    const int flags     = i == 6 || i >= 10 ? METH_FASTCALL : METH_O;
+                    if (candidate && Py_IS_TYPE(candidate, &PyCFunction_Type)) {
+                        auto* ml = reinterpret_cast<PyCFunctionObject*>(candidate)->m_ml;
+                        if (ml && ml->ml_name && std::string_view(ml->ml_name) == names[i - 1]
+                            && PyCFunction_GET_SELF(candidate) == math
+                            && PyCFunction_GET_FLAGS(candidate) == flags) {
+                            tbl.method_defs[i] = ml;
+                            tbl.functions[i]   = PyCFunction_GET_FUNCTION(candidate);
+                        }
                     }
+                    Py_XDECREF(candidate);
+                    PyErr_Clear();
                 }
-                Py_XDECREF(candidate);
-                PyErr_Clear();
             }
         }
         Py_XDECREF(math);

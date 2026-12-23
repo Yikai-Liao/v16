@@ -684,18 +684,39 @@ class TestV16Conformance(unittest.TestCase):
                 "import math\n"
                 "math.sin = math.cos\n"
                 "expected = math.cos(0.0)\n"
+                "expected_cos = math.cos(0.5)\n"
                 "import v16\n"
                 "v16.enable(warmup=1)\n"
                 "def f(x): return math.sin(x)\n"
                 "for _ in range(4):\n"
                 "    result = f(0.0)\n"
                 "    assert result == expected == 1.0 and type(result) is float, result\n"
+                "    result = f(0.5)\n"
+                "    assert result == expected_cos and type(result) is float, result\n"
                 "assert math.sin is math.cos\n"
                 "print('PRE_IMPORT_MATH_SIN_COS_OK')\n",
             ],
             text=True,
         )
         self.assertEqual(sin_out.strip(), "PRE_IMPORT_MATH_SIN_COS_OK")
+
+        cmath_out = subprocess.check_output(
+            child_args
+            + [
+                "-c",
+                "import cmath, sys\n"
+                "sys.modules['math'] = cmath\n"
+                "import v16\n"
+                "v16.enable(warmup=1)\n"
+                "def f(x): return cmath.sin(x)\n"
+                "for _ in range(4):\n"
+                "    r = f(1.0)\n"
+                "    assert type(r) is complex and r == cmath.sin(1.0), (r, type(r))\n"
+                "print('PRE_IMPORT_CMATH_SHADOW_OK')\n",
+            ],
+            text=True,
+        )
+        self.assertEqual(cmath_out.strip(), "PRE_IMPORT_CMATH_SHADOW_OK")
 
     def test_ic_contract_and_agent_debug_surface(self):
         import v16.debug as fdbg
