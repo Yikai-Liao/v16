@@ -617,6 +617,7 @@ class TestV16Conformance(unittest.TestCase):
                 self.assertEqual(got.hex(), math.hypot(fx, fy).hex())
         self.assertTrue(v16.inspect(hypot_probe)["compiled"])
 
+        # A rejected pre-import abs binding remains on the CPython fallback after restoration.
         # Pre-import builtins.abs rebinding must not poison abs/round or mutate builtins.abs.
         pre_import_out = subprocess.check_output(
             [
@@ -644,12 +645,57 @@ class TestV16Conformance(unittest.TestCase):
                 "    rh = h(-3.5)\n"
                 "    assert ra == 3.5 and type(ra) is float, (ra, type(ra))\n"
                 "    assert rh == 3.5 and type(rh) is float, (rh, type(rh))\n"
-                "assert v16.inspect(h)['compiled']\n"
+                "assert not v16.inspect(h)['compiled']\n"
                 "print('PRE_IMPORT_ABS_OK')\n",
             ],
             text=True,
         )
         self.assertEqual(pre_import_out.strip(), "PRE_IMPORT_ABS_OK")
+
+    def test_pre_import_stdlib_intrinsic_rebinding(self):
+        child_args = [sys.executable]
+        if sys._xoptions.get("gil") == "0":
+            child_args.extend(["-X", "gil=0"])
+
+        abs_out = subprocess.check_output(
+            child_args
+            + [
+                "-c",
+                "import builtins\n"
+                "builtins.abs = builtins.hash\n"
+                "expected = builtins.hash(1.5)\n"
+                "import v16\n"
+                "v16.enable(warmup=1)\n"
+                "def f(x): return abs(x)\n"
+                "for _ in range(4):\n"
+                "    result = f(1.5)\n"
+                "    assert result == expected and type(result) is int, (result, type(result))\n"
+                "assert builtins.abs is builtins.hash\n"
+                "print('PRE_IMPORT_ABS_HASH_OK')\n",
+            ],
+            text=True,
+        )
+        self.assertEqual(abs_out.strip(), "PRE_IMPORT_ABS_HASH_OK")
+
+        sin_out = subprocess.check_output(
+            child_args
+            + [
+                "-c",
+                "import math\n"
+                "math.sin = math.cos\n"
+                "expected = math.cos(0.0)\n"
+                "import v16\n"
+                "v16.enable(warmup=1)\n"
+                "def f(x): return math.sin(x)\n"
+                "for _ in range(4):\n"
+                "    result = f(0.0)\n"
+                "    assert result == expected == 1.0 and type(result) is float, result\n"
+                "assert math.sin is math.cos\n"
+                "print('PRE_IMPORT_MATH_SIN_COS_OK')\n",
+            ],
+            text=True,
+        )
+        self.assertEqual(sin_out.strip(), "PRE_IMPORT_MATH_SIN_COS_OK")
 
     def test_ic_contract_and_agent_debug_surface(self):
         import v16.debug as fdbg

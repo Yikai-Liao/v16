@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <queue>
 #include <vector>
 
@@ -20,7 +21,9 @@ struct StdlibIntrinsics {
     const PyModuleDef* math_def{nullptr};
     const PyModuleDef* builtins_def{nullptr};
     PyCFunction        builtin_abs{nullptr};
+    const PyMethodDef* builtin_abs_ml{nullptr};
     PyCFunction        functions[12]{};
+    const PyMethodDef* method_defs[12]{};
 };
 
 StdlibIntrinsics stdlib_intrinsics() noexcept {
@@ -33,10 +36,15 @@ StdlibIntrinsics stdlib_intrinsics() noexcept {
         if (builtins && PyModule_CheckExact(builtins)) {
             tbl.builtins_def    = PyModule_GetDef(builtins);
             PyObject* candidate = PyObject_GetAttrString(builtins, "abs");
-            if (candidate && Py_IS_TYPE(candidate, &PyCFunction_Type)
-                && PyCFunction_GET_FLAGS(candidate) == METH_O
-                && PyCFunction_GET_SELF(candidate) == builtins)
-                tbl.builtin_abs = PyCFunction_GET_FUNCTION(candidate);
+            if (candidate && Py_IS_TYPE(candidate, &PyCFunction_Type)) {
+                auto* ml = reinterpret_cast<PyCFunctionObject*>(candidate)->m_ml;
+                if (ml && ml->ml_name && std::strcmp(ml->ml_name, "abs") == 0
+                    && PyCFunction_GET_FLAGS(candidate) == METH_O
+                    && PyCFunction_GET_SELF(candidate) == builtins) {
+                    tbl.builtin_abs_ml = ml;
+                    tbl.builtin_abs    = PyCFunction_GET_FUNCTION(candidate);
+                }
+            }
             Py_XDECREF(candidate);
         }
         Py_XDECREF(builtins);
@@ -59,18 +67,22 @@ StdlibIntrinsics stdlib_intrinsics() noexcept {
             for (unsigned i = 1; i < 12u; ++i) {
                 PyObject* candidate = PyObject_GetAttrString(math, names[i - 1]);
                 const int flags     = i == 6 || i >= 10 ? METH_FASTCALL : METH_O;
-                if (candidate && Py_IS_TYPE(candidate, &PyCFunction_Type)
-                    && PyCFunction_GET_SELF(candidate) == math
-                    && PyCFunction_GET_FLAGS(candidate) == flags)
-                    tbl.functions[i] = PyCFunction_GET_FUNCTION(candidate);
+                if (candidate && Py_IS_TYPE(candidate, &PyCFunction_Type)) {
+                    auto* ml = reinterpret_cast<PyCFunctionObject*>(candidate)->m_ml;
+                    if (ml && ml->ml_name && std::strcmp(ml->ml_name, names[i - 1]) == 0
+                        && PyCFunction_GET_SELF(candidate) == math
+                        && PyCFunction_GET_FLAGS(candidate) == flags) {
+                        tbl.method_defs[i] = ml;
+                        tbl.functions[i]   = PyCFunction_GET_FUNCTION(candidate);
+                    }
+                }
                 Py_XDECREF(candidate);
                 PyErr_Clear();
             }
         }
         Py_XDECREF(math);
         PyErr_Clear();
-        ready = tbl.math_def != nullptr && tbl.builtins_def != nullptr && tbl.builtin_abs != nullptr
-                && tbl.functions[1] != nullptr;
+        ready = true;
     }
     // Copy while locked so a retry cannot race with a reader of partial initialization.
     const auto result = tbl;
@@ -266,11 +278,15 @@ struct Lifter {
             PyObject* self = PyCFunction_GET_SELF(value);
             for (unsigned i = 1; i < 12u; ++i)
                 if (PyCFunction_GET_FUNCTION(value) == intr.functions[i]
+                    && reinterpret_cast<PyCFunctionObject*>(value)->m_ml == intr.method_defs[i]
+                    && intr.method_defs[i] != nullptr
                     && PyCFunction_GET_FLAGS(value) == (i == 6 || i >= 10 ? METH_FASTCALL : METH_O)
                     && is_stdlib_math(self, intr))
                     tag = i + 3u;
-            if (PyCFunction_GET_FUNCTION(value) == intr.builtin_abs && intr.builtin_abs != nullptr
-                && self && PyModule_CheckExact(self) && PyModule_GetDef(self) == intr.builtins_def
+            if (PyCFunction_GET_FUNCTION(value) == intr.builtin_abs
+                && reinterpret_cast<PyCFunctionObject*>(value)->m_ml == intr.builtin_abs_ml
+                && intr.builtin_abs_ml != nullptr && self && PyModule_CheckExact(self)
+                && PyModule_GetDef(self) == intr.builtins_def
                 && PyCFunction_GET_FLAGS(value) == METH_O)
                 tag = 3u;
         }
