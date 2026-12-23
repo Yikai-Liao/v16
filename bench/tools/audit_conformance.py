@@ -10,6 +10,7 @@ import threading
 import time
 import tracemalloc
 from pathlib import Path
+from types import FunctionType
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'python'))
 from suites._registry import (
@@ -377,27 +378,45 @@ def audit(lane):
         for kernel in kernels:
             kernel.close()
     assert not events, events
-    snapshot = verify_dual_isa_zero_nop(debug, loop, (64, 7))
-    assert snapshot['flat_ssa'], 'missing SSA snapshot'
-    assert all(row.get('op') not in ('box', 'unbox') for row in snapshot['flat_ssa']), 'loop box/unbox'
-    verify_hot_loop_zero_c_calls(snapshot, 'zero_tax_lifecycle.loop')
-    assert capabilities.prim_metrics, 'compile_metrics unavailable in this engine build'
-    metrics = v16.inspect(loop)['compile_metrics']
-    assert metrics['guards_in_loop'] == metrics['rc_ops_survived'] == 0
-    loop(64, 7)
-    gc.collect()
-    tracemalloc.start()
-    tracemalloc.reset_peak()
-    before, _ = tracemalloc.get_traced_memory()
-    loop(64, 7)
-    current, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
-    assert peak <= max(before, current), {'temporary_peak_bytes': peak - max(before, current)}
-    verify_ood_generalization(v16, debug)
-    verify_live_safepoint_poll(v16, debug)
-    fork_recovery(v16)
+    # Tracing cases can blacklist the shared code object; use a fresh native witness.
+    hot_loop = FunctionType(loop.__code__.replace(), loop.__globals__, 'loop')
+    v16.enable(warmup=2)
+    try:
+        for _ in range(3):
+            assert hot_loop(64, 7) == 6055
+        info = v16.inspect(hot_loop)
+        assert info.get('compiled') is True, info
+        assert capabilities.prim_metrics, 'compile_metrics unavailable in this engine build'
+        metrics = info['compile_metrics']
+        assert metrics['compile_ns'] > 0, metrics
+        assert metrics['guards_in_loop'] == metrics['rc_ops_survived'] == 0, metrics
+        snapshot = verify_dual_isa_zero_nop(debug, hot_loop, (64, 7))
+        assert snapshot['flat_ssa'], 'missing SSA snapshot'
+        assert all(row.get('op') not in ('box', 'unbox') for row in snapshot['flat_ssa']), 'loop box/unbox'
+        verify_hot_loop_zero_c_calls(snapshot, 'zero_tax_lifecycle.loop')
+        assert hot_loop(64, 7) == 6055
+        gc.collect()
+        tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            before, _ = tracemalloc.get_traced_memory()
+            hot_loop(64, 7)
+            current, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak <= max(before, current), {'temporary_peak_bytes': peak - max(before, current)}
+        assert v16.inspect(hot_loop)['compiled'] is True
+        verify_ood_generalization(v16, debug)
+        verify_live_safepoint_poll(v16, debug)
+        fork_recovery(v16)
+    finally:
+        v16.disable()
     return {'ok': True, 'abi': capabilities.abi, 'island': capabilities.island,
             'audit_events': events, 'cases': checked, 'emitted_prim_ops': len(emitted_ops),
+            'hot_loop': {'compiled': info['compiled'], 'compile_ns': metrics['compile_ns'],
+                         'guards_in_loop': metrics['guards_in_loop'],
+                         'rc_ops_survived': metrics['rc_ops_survived'],
+                         'temporary_peak_bytes': peak - max(before, current)},
             'snapshot_digest': canonical(snapshot).hex()}
 
 
