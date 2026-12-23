@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
+#include <string_view>
 #include <queue>
 #include <vector>
 
@@ -38,7 +38,7 @@ StdlibIntrinsics stdlib_intrinsics() noexcept {
             PyObject* candidate = PyObject_GetAttrString(builtins, "abs");
             if (candidate && Py_IS_TYPE(candidate, &PyCFunction_Type)) {
                 auto* ml = reinterpret_cast<PyCFunctionObject*>(candidate)->m_ml;
-                if (ml && ml->ml_name && std::strcmp(ml->ml_name, "abs") == 0
+                if (ml && ml->ml_name && std::string_view(ml->ml_name) == "abs"
                     && PyCFunction_GET_FLAGS(candidate) == METH_O
                     && PyCFunction_GET_SELF(candidate) == builtins) {
                     tbl.builtin_abs_ml = ml;
@@ -69,7 +69,7 @@ StdlibIntrinsics stdlib_intrinsics() noexcept {
                 const int flags     = i == 6 || i >= 10 ? METH_FASTCALL : METH_O;
                 if (candidate && Py_IS_TYPE(candidate, &PyCFunction_Type)) {
                     auto* ml = reinterpret_cast<PyCFunctionObject*>(candidate)->m_ml;
-                    if (ml && ml->ml_name && std::strcmp(ml->ml_name, names[i - 1]) == 0
+                    if (ml && ml->ml_name && std::string_view(ml->ml_name) == names[i - 1]
                         && PyCFunction_GET_SELF(candidate) == math
                         && PyCFunction_GET_FLAGS(candidate) == flags) {
                         tbl.method_defs[i] = ml;
