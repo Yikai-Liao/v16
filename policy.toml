@@ -45,8 +45,11 @@ core = [
 ]
 exclude = [
   "cpp/include/substrate/hwy_stencils_gen.hpp",
-  "cpp/**",
 ]
+
+[code.subsystems]
+substrate = ["cpp/include/substrate/**", "cpp/src/substrate/**"]
+v16 = ["cpp/include/v16/**", "cpp/src/v16/**"]
 
 [code.anti_specialization]
 forbid_bench_identifiers = true

@@ -212,6 +212,15 @@ class Kernel:
             assert not sys._is_gil_enabled()
         aux = {key: float(value) for key, value in after.items()
                if isinstance(value, (int, float)) and math.isfinite(value)}
+        if self.mode == "v16":
+            targets = extract_target_functions(self.python)
+            compiled = sum(bool(self.runtime.inspect(fn).get("compiled")) for fn in targets)
+            if not targets:
+                compiled = max(0, int(after.get("compiled_functions", 0) -
+                                      self.before.get("compiled_functions", 0)))
+            aux["compiled_functions"] = float(compiled)
+            for key in ("native_calls", "unit_allocs"):
+                aux[key] = max(0.0, float(after.get(key, 0) - self.before.get(key, 0)))
         return benchkit.VerifyResult(True, self.digest, aux=aux)
 
     def close(self):
