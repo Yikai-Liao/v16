@@ -2,6 +2,38 @@
 
 This file is the machine readable contract for `bench/tools/audit_conformance.py`. It defines 32 untyped operations and 16 value representations. The substrate remains language neutral: CPython knowledge belongs in `cpp/src/v16`, and unsupported source operations stay on the stock interpreter path.
 
+## Compute and proof boundary
+
+The `leanker_v16_compute_prove` contract separates execution from proof admission.
+The compute zone in `v16::prim` supports IEEE-754 `f32` and `f64`, boxed
+`obj_ref` values, and `any_rep` as an erased IR view of typed values. Erasure
+preserves representation tags and unboxed-versus-boxed distinctions.
+
+The leanker specification zone uses Zero-`Any` nominal carriers, exact
+`leanker.Rat` rational values, and a float-free deterministic Python surface.
+A rational carrier does not by itself model IEEE-754 rounding, NaNs, infinities,
+or signed zero. Verification conditions must be extracted from production
+PrimIR and host AST semantics without hand-maintained shadow models.
+
+Declarations enter the minimalist kernel through `add_decl_checked`.
+Guard elision requires admitted preconditions and an audited `ClaimSet` with
+pinned inductives, tied to the relevant graph, dependencies, and recovery edges.
+An exported graph or a passing host witness alone grants no guard-elision
+authority. Unsupported or unproved obligations retain runtime guards and the
+CPython fallback. Changes to leanker's deterministic AST grammar or nominal
+carrier layout, free-threaded FFI refcount or epoch assumptions, and introduction
+of shadow models require a contract decision gate.
+
+### PrimIR export
+
+`v16.debug.dry_run` exposes optimized PrimIR through the legacy `flat_ssa` key.
+Its current rows contain a graph-local integer `id` and an `op` name from the
+32-operation table below. This is an operation inventory projection, and does
+not yet export `rep` or full operands. Consumers must obtain representation
+semantics from the 16-value `val_rep` inventory and the production graph.
+Any representation-bearing export must use that inventory. The projection is
+insufficient on its own for proof admission or guard removal.
+
 ## Value representations
 
 ```cpp

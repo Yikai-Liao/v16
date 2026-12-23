@@ -17,29 +17,30 @@ namespace v16::py {
 namespace {
 
 struct StdlibIntrinsics {
-    PyObject*   math_module{nullptr};
-    PyObject*   builtins_module{nullptr};
-    PyCFunction builtin_abs{nullptr};
-    PyObject*   functions[12]{};
+    const PyModuleDef* math_def{nullptr};
+    const PyModuleDef* builtins_def{nullptr};
+    PyCFunction        builtin_abs{nullptr};
+    PyCFunction        functions[12]{};
 };
 
-const StdlibIntrinsics& stdlib_intrinsics() noexcept {
+StdlibIntrinsics stdlib_intrinsics() noexcept {
     static PyMutex          mu{};
     static bool             ready = false;
     static StdlibIntrinsics tbl{};
     PyMutex_Lock(&mu);
     if (!ready) {
-        tbl.builtin_abs     = nullptr;
-        tbl.builtins_module = PyImport_ImportModule("builtins");
-        if (PyObject* builtins = PyEval_GetBuiltins(); builtins && PyDict_CheckExact(builtins)) {
-            PyObject* candidate = nullptr;
-            if (PyDict_GetItemStringRef(builtins, "abs", &candidate) == 1
-                && Py_IS_TYPE(candidate, &PyCFunction_Type)
+        PyObject* builtins = PyImport_ImportModule("builtins");
+        if (builtins && PyModule_CheckExact(builtins)) {
+            tbl.builtins_def    = PyModule_GetDef(builtins);
+            PyObject* candidate = PyObject_GetAttrString(builtins, "abs");
+            if (candidate && Py_IS_TYPE(candidate, &PyCFunction_Type)
                 && PyCFunction_GET_FLAGS(candidate) == METH_O
-                && PyCFunction_GET_SELF(candidate) == tbl.builtins_module)
+                && PyCFunction_GET_SELF(candidate) == builtins)
                 tbl.builtin_abs = PyCFunction_GET_FUNCTION(candidate);
             Py_XDECREF(candidate);
         }
+        Py_XDECREF(builtins);
+        PyErr_Clear();
         PyObject* math = PyImport_ImportModule("math");
         if (math && PyModule_CheckExact(math)) {
             static constexpr const char* names[]
@@ -54,24 +55,32 @@ const StdlibIntrinsics& stdlib_intrinsics() noexcept {
                    "ceil",
                    "hypot",
                    "copysign"};
-            tbl.math_module = math;
+            tbl.math_def = PyModule_GetDef(math);
             for (unsigned i = 1; i < 12u; ++i) {
-                tbl.functions[i] = PyObject_GetAttrString(math, names[i - 1]);
-                if (!tbl.functions[i]) PyErr_Clear();
+                PyObject* candidate = PyObject_GetAttrString(math, names[i - 1]);
+                const int flags     = i == 6 || i >= 10 ? METH_FASTCALL : METH_O;
+                if (candidate && Py_IS_TYPE(candidate, &PyCFunction_Type)
+                    && PyCFunction_GET_SELF(candidate) == math
+                    && PyCFunction_GET_FLAGS(candidate) == flags)
+                    tbl.functions[i] = PyCFunction_GET_FUNCTION(candidate);
+                Py_XDECREF(candidate);
+                PyErr_Clear();
             }
-        } else {
-            Py_XDECREF(math);
         }
+        Py_XDECREF(math);
         PyErr_Clear();
-        ready = tbl.math_module != nullptr && tbl.builtins_module != nullptr
+        ready = tbl.math_def != nullptr && tbl.builtins_def != nullptr && tbl.builtin_abs != nullptr
                 && tbl.functions[1] != nullptr;
     }
+    // Copy while locked so a retry cannot race with a reader of partial initialization.
+    const auto result = tbl;
     PyMutex_Unlock(&mu);
-    return tbl;
+    return result;
 }
 
 bool is_stdlib_math(PyObject* obj, const StdlibIntrinsics& intr) noexcept {
-    return obj != nullptr && obj == intr.math_module;
+    return obj != nullptr && PyModule_CheckExact(obj) && intr.math_def != nullptr
+           && PyModule_GetDef(obj) == intr.math_def;
 }
 
 using AnyVal = prim::val<prim::any_rep>;
@@ -254,14 +263,15 @@ struct Lifter {
             if (!pinned_const) pinned_const = Py_NewRef(value);
             tag = 31;
         } else if (value && Py_IS_TYPE(value, &PyCFunction_Type)) {
-            PyObject* self         = PyCFunction_GET_SELF(value);
-            auto&     mutable_intr = const_cast<StdlibIntrinsics&>(intr);
-            if (mutable_intr.builtin_abs == nullptr && PyCFunction_GET_FLAGS(value) == METH_O
-                && self == intr.builtins_module)
-                mutable_intr.builtin_abs = PyCFunction_GET_FUNCTION(value);
+            PyObject* self = PyCFunction_GET_SELF(value);
             for (unsigned i = 1; i < 12u; ++i)
-                if (value == intr.functions[i] && is_stdlib_math(self, intr)) tag = i + 3u;
-            if (PyCFunction_GET_FUNCTION(value) == intr.builtin_abs && intr.builtin_abs != nullptr)
+                if (PyCFunction_GET_FUNCTION(value) == intr.functions[i]
+                    && PyCFunction_GET_FLAGS(value) == (i == 6 || i >= 10 ? METH_FASTCALL : METH_O)
+                    && is_stdlib_math(self, intr))
+                    tag = i + 3u;
+            if (PyCFunction_GET_FUNCTION(value) == intr.builtin_abs && intr.builtin_abs != nullptr
+                && self && PyModule_CheckExact(self) && PyModule_GetDef(self) == intr.builtins_def
+                && PyCFunction_GET_FLAGS(value) == METH_O)
                 tag = 3u;
         }
         return tag != 0u && push(st, {}, R(128u + tag));
