@@ -134,7 +134,7 @@ class TestKernelCohortTelemetry(unittest.TestCase):
                 return self._stats
 
             def inspect(self, fn):
-                return {"compiled": True}
+                return {"compiled": self._stats.get("inspect_compiled", True)}
 
             def disabled(self):
                 return contextlib.nullcontext()
@@ -144,6 +144,7 @@ class TestKernelCohortTelemetry(unittest.TestCase):
             kernel.runtime = Runtime({
                 "compiled_functions": 1,
                 "native_calls": native_calls_after,
+                "inspect_compiled": True,
                 "unit_allocs": 14,
             })
             kernel.case = types.SimpleNamespace(lane="py315", id="telemetry/probe/pr_core@serial")
@@ -169,6 +170,29 @@ class TestKernelCohortTelemetry(unittest.TestCase):
         self.assertEqual(active["native_calls"], 3.0)
         self.assertEqual(active["execution_tier"], 1.0)
         self.assertEqual(active["fallback"], 0.0)
+
+        # The outer target can remain uncompiled while a compiled inner callee executes.
+        kernel = suite_registry.Kernel.__new__(suite_registry.Kernel)
+        kernel.runtime = Runtime({
+            "compiled_functions": 2,
+            "native_calls": 43,
+            "unit_allocs": 14,
+            "inspect_compiled": False,
+        })
+        kernel.case = types.SimpleNamespace(lane="py315", id="telemetry/inner/pr_core@serial")
+        kernel.mode = "v16"
+        kernel.compile_stats = {}
+        kernel.capabilities = types.SimpleNamespace(prim_metrics=False)
+        kernel.before = {"compiled_functions": 1, "native_calls": 40, "unit_allocs": 10}
+        kernel.python = target
+        kernel.base = 5
+        kernel.outputs = [target(5), target(6), target(7)]
+        kernel.digest = "inner"
+        inner = kernel.verify(3).aux
+        self.assertEqual(inner["compiled_functions"], 2.0)
+        self.assertEqual(inner["native_calls"], 3.0)
+        self.assertEqual(inner["execution_tier"], 1.0)
+        self.assertEqual(inner["fallback"], 0.0)
 
 
 class TestV16Conformance(unittest.TestCase):

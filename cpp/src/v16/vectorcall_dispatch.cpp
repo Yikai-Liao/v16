@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "vectorcall_dispatch.hpp"
 
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -87,7 +86,7 @@ PyObject* box_native_ret(R ret, prim::val_slot s) noexcept {
 }
 
 PyObject* box_native_result(
-    uint8_t ret_arity, const std::array<R, 4>& ret_reps, const prim::prim_call_out& out
+    uint8_t ret_arity, const R* ret_reps, const prim::prim_call_out& out
 ) noexcept {
     if (ret_arity <= 1u) return box_native_ret(ret_reps[0], out.rets[0]);
     PyObject* tuple = PyTuple_New(Py_ssize_t(ret_arity));
@@ -148,11 +147,12 @@ bool unbox_fast_arg(
 }
 
 struct UnboxedCall {
-    size_t                                       n   = 0;
-    uint64_t                                     pfx = 0;
-    std::array<R, substrate::kMaxCallArgs>       reps{};
-    std::array<int64_t, substrate::kMaxCallArgs> ints{};
-    std::array<double, substrate::kMaxCallArgs>  fps{};
+    size_t                                       n;
+    uint64_t                                     pfx;
+    size_t                                       fp_mask;
+    std::array<R, substrate::kMaxCallArgs>       reps;
+    std::array<int64_t, substrate::kMaxCallArgs> ints;
+    std::array<double, substrate::kMaxCallArgs>  fps;
 };
 
 template<int Arity = -1, int Mask = -1>
@@ -165,8 +165,7 @@ template<int Arity = -1, int Mask = -1>
     const int64_t* ints,
     const double*  fps,
     bool&          attempted,
-    bool&          detached,
-    const R*       call_reps = nullptr
+    bool&          detached
 ) noexcept {
     constexpr auto acq = std::memory_order_acquire, rlx = std::memory_order_relaxed;
     auto*          unit = slot.unit.load(acq);
@@ -188,15 +187,6 @@ template<int Arity = -1, int Mask = -1>
         rd.active_unit.store(nullptr, rlx);
         return nullptr;
     }
-    if constexpr (Arity < 0) {
-        const auto* ctx = static_cast<const PyDeoptContext*>(unit->reclaim_ctx);
-        if (arity > 8u
-            && (!call_reps || !ctx || ctx->param_arity != arity
-                || !std::equal(call_reps, call_reps + arity, ctx->param_reps.data()))) {
-            rd.active_unit.store(nullptr, rlx);
-            return nullptr;
-        }
-    }
 
     prim::prim_call_out out{};
     attempted = true;
@@ -211,17 +201,17 @@ template<int Arity = -1, int Mask = -1>
         status = dispatch_native(arity, fp_mask, pc, ints, fps, &out);
     }
     if (status == V16_STATUS_OK) {
-        const auto*            ctx   = static_cast<const PyDeoptContext*>(unit->reclaim_ctx);
-        const uint8_t          ret_n = ctx ? ctx->ret_arity : 1u;
-        const std::array<R, 4> ret_rs
-            = ctx ? ctx->ret_reps : std::array<R, 4>{unpack_sig_slot_ret_rep(key)};
+        const auto* ctx = static_cast<const PyDeoptContext*>(unit->reclaim_ctx);
+        const uint8_t ret_n = ctx ? ctx->ret_arity : 1u;
+        const R* ret_rs = ctx ? ctx->ret_reps.data() : nullptr;
+        const R ret_rep = unpack_sig_slot_ret_rep(key);
         rd.active_unit.store(nullptr, std::memory_order_release);
         auto& cnt = meta->native_stripes[rd.stripe_idx].count;
         if (rd.exclusive_stripe)
             cnt.store(cnt.load(rlx) + 1, rlx);
         else
             cnt.fetch_add(1, rlx);
-        return box_native_result(ret_n, ret_rs, out);
+        return box_native_result(ret_n, ret_rs ? ret_rs : &ret_rep, out);
     }
     rd.active_unit.store(nullptr, std::memory_order_release);
     if (status == V16_STATUS_BOXED) {
@@ -411,9 +401,7 @@ PyObject* try_run_slots(
 ) noexcept {
     constexpr uint64_t kRetMask = UINT64_C(0x7f) << 8;
     constexpr auto     acq      = std::memory_order_acquire;
-    size_t             fp_mask  = 0;
-    for (size_t i = 0; i < c.n; ++i)
-        if (prim::is_fp_rep(c.reps[i])) fp_mask |= size_t{1} << i;
+    const size_t fp_mask = c.fp_mask;
 
     for (SigSlot& slot : meta->sig_table) {
         const uint64_t key = slot.key_bits.load(acq);
@@ -427,8 +415,7 @@ PyObject* try_run_slots(
                 c.ints.data(),
                 c.fps.data(),
                 attempted,
-                detached,
-                c.reps.data()
+                detached
             ))
             return result;
         if (attempted || detached) return nullptr;
@@ -448,14 +435,14 @@ PyObject* try_run_slots(
     bool attempted = false;
     bool detached  = false;
 
-    UnboxedCall call{.n = nargs};
-    if (!classify_and_unbox_args(args, nargs, call.reps, call.ints, call.fps)) return fallback();
-    if (nargs > 4) {
-        size_t mask = 0;
-        for (size_t i = 0; i < nargs; ++i)
-            if (call.reps[i] == R::f64) mask |= size_t{1} << i;
-        if (mask != 0 && mask != (size_t{1} << nargs) - 1) return fallback();
-    }
+    UnboxedCall call;
+    call.n = nargs;
+    if (!classify_and_unbox_args(
+            args, nargs, call.reps, call.ints, call.fps, &call.fp_mask
+        ))
+        return fallback();
+    if (nargs > 4 && call.fp_mask != 0 && call.fp_mask != (size_t{1} << nargs) - 1)
+        return fallback();
     call.pfx = pack_sig_slot_key({call.reps.data(), nargs}, R::void_);
 
     if (PyObject* result = try_run_slots(meta, call, attempted, detached)) return result;
@@ -482,10 +469,12 @@ bool classify_and_unbox_args(
     size_t             n,
     std::span<R>       reps,
     std::span<int64_t> i64,
-    std::span<double>  f64
+    std::span<double>  f64,
+    size_t*            fp_mask_out
 ) noexcept {
     if (n >= substrate::kMaxCallArgs || n > reps.size() || n > i64.size() || n > f64.size())
         return false;
+    size_t fp_mask = 0;
     for (size_t i = 0; i < n; ++i) {
         PyObject* a = args[i];
         reps[i]     = R::obj_ref;
@@ -493,6 +482,7 @@ bool classify_and_unbox_args(
         if (PyFloat_CheckExact(a)) {
             reps[i] = R::f64;
             f64[i]  = PyFloat_AS_DOUBLE(a);
+            fp_mask |= size_t{1} << i;
         } else if (PyBool_Check(a)) {
             reps[i] = R::bool_;
             i64[i]  = (a == Py_True) ? 1 : 0;
@@ -509,6 +499,7 @@ bool classify_and_unbox_args(
             i64[i]  = int64_t(v);
         }
     }
+    if (fp_mask_out) *fp_mask_out = fp_mask;
     return true;
 }
 

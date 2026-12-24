@@ -214,10 +214,11 @@ class Kernel:
                if isinstance(value, (int, float)) and math.isfinite(value)}
         if self.mode == "v16":
             targets = extract_target_functions(self.python)
-            compiled = sum(bool(self.runtime.inspect(fn).get("compiled")) for fn in targets)
-            if not targets:
-                compiled = max(0, int(after.get("compiled_functions", 0) -
-                                      self.before.get("compiled_functions", 0)))
+            compiled_targets = sum(bool(self.runtime.inspect(fn).get("compiled")) for fn in targets)
+            compiled_total = max(0, int(after.get("compiled_functions", 0)))
+            compiled_delta = max(0, compiled_total -
+                                    int(self.before.get("compiled_functions", 0)))
+            compiled = max(compiled_targets, compiled_total, compiled_delta)
             native_calls_delta = max(0, int(after.get("native_calls", 0) -
                                             self.before.get("native_calls", 0)))
             unit_allocs_delta = max(0, int(after.get("unit_allocs", 0) -

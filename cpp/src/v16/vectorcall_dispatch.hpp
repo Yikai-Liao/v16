@@ -19,7 +19,8 @@ namespace v16::py {
     size_t                   nargs,
     std::span<prim::val_rep> out_reps,
     std::span<int64_t>       out_i64,
-    std::span<double>        out_f64
+    std::span<double>        out_f64,
+    size_t*                  out_fp_mask = nullptr
 ) noexcept;
 [[nodiscard]] uint64_t pack_sig_slot_key(
     std::span<const prim::val_rep> param_reps, prim::val_rep ret_rep
