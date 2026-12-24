@@ -50,9 +50,6 @@ Shard                 shards[16];
 PyMutex               watch_mu{};
 WatchSubNode*         dict_subs[256]{};
 std::mutex            stub_mu, call_slots_mu;
-struct FunctionSub { PyFunctionObject* callee{}; FnMeta* caller{}; };
-std::mutex            function_sub_mu;
-std::vector<FunctionSub> function_subs;
 FnMeta*               retired_meta_head = nullptr;
 ThreadCallSlot*       call_slots        = nullptr;
 std::atomic<uint32_t> next_stripe{0};
@@ -221,23 +218,6 @@ int dict_changed(PyDict_WatchEvent ev, PyObject* dict, PyObject* key, PyObject*)
     return 0;
 }
 
-void invalidate_function_dependents(PyFunctionObject* callee) noexcept {
-    std::vector<FnMeta*> callers;
-    {
-        std::lock_guard lock(function_sub_mu);
-        for (auto it = function_subs.begin(); it != function_subs.end();) {
-            if (it->callee == callee) { callers.push_back(it->caller); it = function_subs.erase(it); }
-            else ++it;
-        }
-    }
-    for (auto* caller : callers) {
-        DeferredReleaseBatch batch{};
-        invalidate_fn_meta(caller, false);
-        watcher_invalidation_count.fetch_add(1, rlx);
-        drain_deferred_releases(batch);
-    }
-}
-
 /// Handle function creation, code/default mutation, and destruction callbacks.
 int function_changed(PyFunction_WatchEvent ev, PyFunctionObject* fn, PyObject*) {
     if (ev == PyFunction_EVENT_DESTROY) {
@@ -251,12 +231,7 @@ int function_changed(PyFunction_WatchEvent ev, PyFunctionObject* fn, PyObject*) 
                 sh.entries.erase(it);
             }
         }
-        invalidate_function_dependents(fn);
         if (meta) {
-            {
-                std::lock_guard lock(function_sub_mu);
-                std::erase_if(function_subs, [meta](const FunctionSub& sub) { return sub.caller == meta; });
-            }
             scrub_dict_subs(meta);
             DeferredReleaseBatch batch{};
             {
@@ -272,7 +247,6 @@ int function_changed(PyFunction_WatchEvent ev, PyFunctionObject* fn, PyObject*) 
         ev == PyFunction_EVENT_MODIFY_CODE || ev == PyFunction_EVENT_MODIFY_DEFAULTS
         || ev == PyFunction_EVENT_MODIFY_KWDEFAULTS
     ) {
-        invalidate_function_dependents(fn);
         if (auto* m = lookup_fn_meta(fn)) {
             watcher_invalidation_count.fetch_add(1, rlx);
             invalidate_fn_meta(m, false);
@@ -552,16 +526,6 @@ bool subscribe_dict_watch(PyObject* dict_obj, FnMeta* meta, PyObject* key) noexc
     }
     PyMutex_Unlock(&watch_mu);
     if (found) free_watch_list(cand);
-    return true;
-}
-
-bool subscribe_function_watch(PyFunctionObject* callee, FnMeta* caller) noexcept {
-    if (!callee || !caller) return false;
-    std::lock_guard lock(function_sub_mu);
-    for (const auto& sub : function_subs)
-        if (sub.callee == callee && sub.caller == caller) return true;
-    try { function_subs.push_back({callee, caller}); }
-    catch (...) { return false; }
     return true;
 }
 

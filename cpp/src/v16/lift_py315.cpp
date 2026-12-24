@@ -229,13 +229,6 @@ struct Lifter {
     uint16_t                     nlocals = 0, range_cp = UINT16_MAX;
     uint32_t                     bb32 = 0;
     bool                         emit = false, term = false;
-    bool                         inline_mode = false;
-    uint16_t                     inline_cp = 0;
-    std::vector<PyFunctionObject*> watched_callees;
-    std::vector<PyCodeObject*> active_inline_codes;
-    struct InlineTuple { uint8_t count{}; StackVal vals[4]{}; };
-    std::vector<InlineTuple> inline_tuples;
-    ~Lifter() { for (auto* f : watched_callees) Py_DECREF(f); }
 
     prim::graph_builder& gb() noexcept { return ssa.emit(); }
     uint32_t bb_at(uint32_t pc) const noexcept { return uint32_t(dense_bb[size_t(pc_to_bb[pc])]); }
@@ -317,25 +310,6 @@ struct Lifter {
         const bool ok = classify_watched_val(st, value);
         Py_XDECREF(value);
         return ok;
-    }
-
-    bool inline_call(const Decoded& ins, BlockState& st, size_t pos) {
-        if (pos >= st.stack.size() || watched_callees.empty() || active_inline_codes.size() >= 3) return false;
-        auto* callee = watched_callees[0];
-        auto* cco = reinterpret_cast<PyCodeObject*>(PyFunction_GetCode(reinterpret_cast<PyObject*>(callee)));
-        if (!cco || cco == co || std::find(active_inline_codes.begin(), active_inline_codes.end(), cco) != active_inline_codes.end()) return false;
-        if (ins.arg != uint32_t(cco->co_argcount) || cco->co_argcount < 1 || cco->co_argcount > 4 || cco->co_kwonlyargcount) return false;
-        StackVal args[4]{}; for (size_t i=ins.arg;i-- > 0;) args[i]=pop(st); (void)pop(st); if (pos && unsigned(st.stack.back())==160) (void)pop(st);
-        if (emit && !add_cp(st, ins.pc*2u, uint16_t(resume_g.cutpoints.size()), {})) return false;
-        inline_cp = emit ? uint16_t(resume_g.cutpoints.size()-1) : 0;
-        Py_ssize_t n=0; auto* units=island::direct_code_units(cco,n); if (!units) return false;
-        BlockState cs; cs.locals.assign(size_t(cco->co_nlocals), R::void_); std::vector<AnyVal> vals(size_t(cco->co_nlocals));
-        for(size_t i=0;i<ins.arg;i++){cs.locals[i]=args[i].rep;vals[i]=args[i].v;}
-        active_inline_codes.push_back(cco); auto* oldco=co; auto oldn=nlocals; auto oldm=inline_mode; co=cco;nlocals=uint16_t(cco->co_nlocals);inline_mode=true;
-        bool ok=true, ret=false; StackVal result{}; InlineTuple tuple{};
-        for(Py_ssize_t pc=0;ok&&pc<n;){ uint8_t raw=uint8_t(units[pc]&255u),op=island::base_opcode(raw); uint32_t a=uint32_t(units[pc]>>8),next=uint32_t(pc+1+island::inline_cache_units(raw)); Decoded d{uint32_t(pc),next,a,op};
-            if(op==RESUME||op==NOP||op==CACHE){pc=next;continue;} else if(is_ld_fast(op)){ok=a<cs.locals.size()&&cs.locals[a]!=R::void_&&push(cs,vals[a],cs.locals[a]);} else if(op==STORE_FAST){if(a>=cs.locals.size()||cs.stack.empty())ok=false;else{auto v=pop(cs);cs.locals[a]=v.rep;vals[a]=v.v;}} else if(op==LOAD_CONST||op==LOAD_SMALL_INT){StackVal v{};ok=op==LOAD_CONST?load_const(a,v):(v={emit?AnyVal{gb().constant<int64_t>(int64_t(a)).id}:AnyVal{},R::i64},true);if(ok)ok=push(cs,v.v,v.rep);} else if(op==BINARY_OP||op==UNARY_NEGATIVE||op==UNARY_INVERT||op==UNARY_NOT||op==TO_BOOL||op==COMPARE_OP)ok=scalar(d,cs); else if(op==BUILD_TUPLE&&a>=2&&a<=4){if(cs.stack.size()!=a)ok=false;else{tuple.count=uint8_t(a);for(size_t j=a;j-- >0;)tuple.vals[j]=pop(cs);push(cs,{},R(162));}} else if(op==RETURN_VALUE){if(cs.stack.size()!=1)ok=false;else{result=pop(cs);ret=true;}} else ok=false; pc=next; if(ret)break; }
-        co=oldco;nlocals=oldn;inline_mode=oldm;active_inline_codes.pop_back(); if(!ok||!ret)return false; if(tuple.count){inline_tuples.push_back(tuple);return push(st,{},R(162));} return push(st,result.v,result.rep);
     }
 
     bool numeric_call(const Decoded& ins, BlockState& st) {
@@ -495,7 +469,6 @@ struct Lifter {
     }
 
     bool alloc_cp(BlockState& st, uint32_t off, std::span<const StackVal> extra, uint16_t& out) {
-        if (inline_mode) { out = inline_cp; return true; }
         out = range_backs.empty() ? uint16_t(resume_g.cutpoints.size()) : range_cp;
         if (!range_backs.empty()) return true;
         return add_cp(st, off, out, extra);
@@ -644,14 +617,9 @@ struct Lifter {
                 Py_XDECREF(value);
                 return false;
             }
-            if ((a & 1u) && !push(st, {}, R(160))) { Py_DECREF(value); return false; }
-            if (classify_watched_val(st, value)) { Py_DECREF(value); return true; }
-            auto* callee = PyFunction_Check(value) ? reinterpret_cast<PyFunctionObject*>(value) : nullptr;
-            auto* cco = callee ? reinterpret_cast<PyCodeObject*>(PyFunction_GetCode(value)) : nullptr;
-            constexpr int bad = CO_VARARGS|CO_VARKEYWORDS|CO_GENERATOR|CO_COROUTINE|CO_ASYNC_GENERATOR|CO_ITERABLE_COROUTINE;
-            const bool eligible = callee && PyFunction_GetClosure(value)==nullptr && PyFunction_GetDefaults(value)==nullptr && PyFunction_GetKwDefaults(value)==nullptr && cco && !(cco->co_flags&bad) && cco->co_kwonlyargcount==0 && cco->co_argcount>=1 && cco->co_argcount<=4;
-            if (eligible && (!meta || subscribe_function_watch(callee, meta))) { watched_callees.push_back(reinterpret_cast<PyFunctionObject*>(Py_NewRef(value))); Py_DECREF(value); return push(st, {}, R(161)); }
-            Py_DECREF(value); return false;
+            const bool ok = (!(a & 1u) || push(st, {}, R(160))) && classify_watched_val(st, value);
+            Py_DECREF(value);
+            return ok && !((a & 1u) && unsigned(st.stack.back()) == 159u);
         }
         case LOAD_ATTR: {
             if ((a & 1u) || st.stack.empty() || unsigned(st.stack.back()) != 159u || !pinned_const
@@ -682,8 +650,7 @@ struct Lifter {
             );
         }
         case PUSH_NULL: return push(st, {}, R(160));
-        case CALL: { if (a==0 || st.stack.size()<a+1) return false; size_t p=st.stack.size()-a-1; if(unsigned(st.stack[p])==160){if(!p)return false;--p;} return unsigned(st.stack[p])==161 ? inline_call(ins,st,p) : numeric_call(ins,st); }
-        case UNPACK_SEQUENCE: { if(a<2||a>4||st.stack.empty()||unsigned(st.stack.back())!=162)return false;(void)pop(st);auto t=inline_tuples.back();inline_tuples.pop_back();if(t.count!=a)return false;for(size_t i=a;i-- >0;)push(st,t.vals[i].v,t.vals[i].rep);return true; }
+        case CALL: return numeric_call(ins, st);
         case LOAD_COMMON_CONSTANT: {
             if (a != 9u && a != 10u && a != 11u) return false;
             if (a == 11u)
