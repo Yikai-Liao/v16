@@ -521,18 +521,20 @@ class TestV16Conformance(unittest.TestCase):
         self.assertEqual(sys.getrefcount(marker_a), rc_a0)
         self.assertEqual(sys.getrefcount(marker_b), rc_b0)
 
-        # Concurrent 3.15t tuple/scalar return boxing racing against subscribed watcher invalidation.
+        # Box a mixed-representation tuple while watcher invalidation reclaims units.
         import time
         gate_ns = {}
         exec(
             "def race_tuple(x):\n"
-            "    return (abs(x) + 1, x * 2, x - 3) if x > 0 else (abs(x) - 1, x * 2, x + 3)\n",
+            "    return (abs(x) + 1, 2.5, x * 2, True) if x > 0 else (abs(x) - 1, 2.5, x * 2, False)\n",
             gate_ns,
         )
         race_fn = gate_ns["race_tuple"]
+        expected_pos = (8, 2.5, 14, True)
+        expected_neg = (2, 2.5, -6, False)
         for _ in range(3):
-            self.assertEqual(race_fn(7), (8, 14, 4))
-            self.assertEqual(race_fn(-3), (2, -6, 0))
+            self.assertEqual(race_fn(7), expected_pos)
+            self.assertEqual(race_fn(-3), expected_neg)
         info0 = v16.inspect(race_fn)
         self.assertTrue(info0["compiled"])
         self.assertGreater(info0["native_calls"], 0)
@@ -545,7 +547,7 @@ class TestV16Conformance(unittest.TestCase):
             try:
                 start_bar.wait()
                 while not stop_ev.is_set():
-                    if race_fn(7) != (8, 14, 4) or race_fn(-3) != (2, -6, 0):
+                    if race_fn(7) != expected_pos or race_fn(-3) != expected_neg:
                         errs.append("mismatch")
                         break
             except Exception as exc:

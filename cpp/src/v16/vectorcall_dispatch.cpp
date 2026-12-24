@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "vectorcall_dispatch.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -165,7 +166,8 @@ template<int Arity = -1, int Mask = -1>
     const int64_t* ints,
     const double*  fps,
     bool&          attempted,
-    bool&          detached
+    bool&          detached,
+    const R*       call_reps = nullptr
 ) noexcept {
     constexpr auto acq = std::memory_order_acquire, rlx = std::memory_order_relaxed;
     auto*          unit = slot.unit.load(acq);
@@ -188,6 +190,17 @@ template<int Arity = -1, int Mask = -1>
         return nullptr;
     }
 
+    const auto* ctx = static_cast<const PyDeoptContext*>(unit->reclaim_ctx);
+    if constexpr (Arity < 0) {
+        // A hashed tail is only a candidate match.
+        if ((key & (UINT64_C(1) << 62)) == 0
+            && (!ctx || ctx->param_arity != arity
+                || !std::equal(call_reps, call_reps + arity, ctx->param_reps.data()))) {
+            rd.active_unit.store(nullptr, std::memory_order_release);
+            return nullptr;
+        }
+    }
+
     prim::prim_call_out out{};
     attempted = true;
     uint32_t status;
@@ -201,17 +214,17 @@ template<int Arity = -1, int Mask = -1>
         status = dispatch_native(arity, fp_mask, pc, ints, fps, &out);
     }
     if (status == V16_STATUS_OK) {
-        const auto* ctx = static_cast<const PyDeoptContext*>(unit->reclaim_ctx);
-        const uint8_t ret_n = ctx ? ctx->ret_arity : 1u;
-        const R* ret_rs = ctx ? ctx->ret_reps.data() : nullptr;
-        const R ret_rep = unpack_sig_slot_ret_rep(key);
+        // The context can be reclaimed as soon as the hazard is cleared.
+        const uint8_t          ret_n = ctx ? ctx->ret_arity : 1u;
+        const std::array<R, 4> ret_rs
+            = ctx ? ctx->ret_reps : std::array<R, 4>{unpack_sig_slot_ret_rep(key)};
         rd.active_unit.store(nullptr, std::memory_order_release);
         auto& cnt = meta->native_stripes[rd.stripe_idx].count;
         if (rd.exclusive_stripe)
             cnt.store(cnt.load(rlx) + 1, rlx);
         else
             cnt.fetch_add(1, rlx);
-        return box_native_result(ret_n, ret_rs ? ret_rs : &ret_rep, out);
+        return box_native_result(ret_n, ret_rs.data(), out);
     }
     rd.active_unit.store(nullptr, std::memory_order_release);
     if (status == V16_STATUS_BOXED) {
@@ -415,7 +428,8 @@ PyObject* try_run_slots(
                 c.ints.data(),
                 c.fps.data(),
                 attempted,
-                detached
+                detached,
+                c.reps.data()
             ))
             return result;
         if (attempted || detached) return nullptr;
@@ -502,6 +516,10 @@ bool classify_and_unbox_args(
     if (fp_mask_out) *fp_mask_out = fp_mask;
     return true;
 }
+
+static_assert(
+    substrate::kMaxCallArgs <= 16, "pack_sig_slot_key exact tail encodes indices 8..14 in 14 bits"
+);
 
 /// Pack parameter representation tuple and return representation into a 64-bit signature slot key.
 uint64_t pack_sig_slot_key(std::span<const R> reps, R ret) noexcept {
