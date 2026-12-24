@@ -153,6 +153,9 @@ bool rewrite_range_loops(
     std::vector<Decoded>&  code,
     std::vector<uint32_t>& backs
 ) noexcept {
+    if (!co->co_exceptiontable || !PyBytes_Check(co->co_exceptiontable)
+        || PyBytes_GET_SIZE(co->co_exceptiontable) != 0)
+        return false;
     bool      watched   = false;
     PyObject* range_obj = Py_NewRef(reinterpret_cast<PyObject*>(&PyRange_Type));
     for (size_t i = 3; i + 1 < code.size(); ++i) {
@@ -174,8 +177,23 @@ bool rewrite_range_loops(
         if (!exact_range) continue;
         bool ok = pk;
         for (uint32_t j = 0; !pk && j < na; ++j) {
-            const uint8_t aop = code[i - pfx + 1 + j].op;
-            ok                = (j == 0 ? true : ok) && (aop == LOAD_SMALL_INT || is_ld_fast(aop));
+            const auto& arg = code[i - pfx + 1 + j];
+            if (j != 0 && !ok) break;
+            if (arg.op == LOAD_SMALL_INT || is_ld_fast(arg.op)) {
+                ok = true;
+            } else if (arg.op == LOAD_CONST && arg.arg < uint32_t(PyTuple_GET_SIZE(co->co_consts))) {
+                PyObject* constant = PyTuple_GET_ITEM(co->co_consts, arg.arg);
+                int overflow = 0;
+                if (!PyLong_CheckExact(constant) || PyBool_Check(constant)) {
+                    ok = false;
+                } else {
+                    (void)PyLong_AsLongLongAndOverflow(constant, &overflow);
+                    ok = overflow == 0 && !PyErr_Occurred();
+                    PyErr_Clear();
+                }
+            } else {
+                ok = false;
+            }
         }
         if (!ok || !fn->func_globals || !PyDict_CheckExact(fn->func_globals) || !fn->func_builtins
             || !PyDict_CheckExact(fn->func_builtins))

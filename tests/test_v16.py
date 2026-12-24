@@ -196,6 +196,101 @@ class TestKernelCohortTelemetry(unittest.TestCase):
 
 
 class TestV16Conformance(unittest.TestCase):
+    def test_range_load_const_bounds_and_exception_handlers(self):
+        def sum_const_stop():
+            total = 0
+            for i in range(256):
+                total += i
+            return total
+
+        def sum_large_const_stop():
+            total = 0
+            for i in range(1000):
+                total += i
+            return total
+
+        def sum_const_start_stop():
+            total = 0
+            for i in range(10, 500):
+                total += i
+            return total
+
+        def sum_negative_start():
+            total = 0
+            for i in range(-5, 300):
+                total += i
+            return total
+
+        def sum_mixed_start(stop):
+            total = 0
+            for i in range(stop, 500):
+                total += i
+            return total
+
+        def sum_mixed_stop(start):
+            total = 0
+            for i in range(start, 500):
+                total += i
+            return total
+
+        def empty_zero():
+            total = 0
+            for i in range(0):
+                total += i
+            return total
+
+        def empty_negative():
+            total = 0
+            for i in range(-10):
+                total += i
+            return total
+
+        def caught_inside_loop():
+            total = 0
+            for i in range(400):
+                try:
+                    total += 100 // (i - 200)
+                except ZeroDivisionError:
+                    total += 7
+            return total
+
+        cases = [
+            (sum_const_stop, (), sum(range(256))),
+            (sum_large_const_stop, (), sum(range(1000))),
+            (sum_const_start_stop, (), sum(range(10, 500))),
+            (sum_negative_start, (), sum(range(-5, 300))),
+            (sum_mixed_start, (10,), sum(range(10, 500))),
+            (sum_mixed_stop, (-5,), sum(range(-5, 500))),
+            (empty_zero, (), 0),
+            (empty_negative, (), 0),
+            (caught_inside_loop, (), sum(7 if i == 200 else 100 // (i - 200) for i in range(400))),
+        ]
+        for function, args, expected in cases:
+            with self.subTest(function=function.__name__):
+                self.assertEqual(function(*args), expected)
+
+        def float_bound():
+            for i in range(1.5):
+                return i
+            return 0
+
+        def bool_bound():
+            total = 0
+            for i in range(True):
+                total += i + 1
+            return total
+
+        def overflow_bound():
+            total = 0
+            for i in range(1267650600228229401496703205376, 1267650600228229401496703205376):
+                total += i
+            return total
+
+        with self.assertRaises(TypeError):
+            float_bound()
+        self.assertEqual(bool_bound(), 1)
+        self.assertEqual(overflow_bound(), 0)
+
     def setUp(self):
         v16.debug.set_compile_fuel(None)
         v16.debug.set_max_code_bytes(None)
