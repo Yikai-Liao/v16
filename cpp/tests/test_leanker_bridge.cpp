@@ -61,12 +61,17 @@ void replace(std::string& s, std::string_view from, std::string_view to) {
     assert(pos != std::string::npos);
     s.replace(pos, from.size(), to);
 }
-resume_result execute(fixture& f, uint64_t x) {
+resume_result execute(fixture& f, uint64_t x, std::vector<uint32_t>* events = nullptr) {
     // Entry parameter slots are supplied through the cursor's existing scalar ABI.
     step_cursor cursor{};
     cursor.slots[0].u64 = x;
     resume_host host{};
-    host.ctx = &x;
+    host.ctx = events;
+    if (events)
+        host.on_local_event = [](void* ctx, const local_event& ev, val_slot*, step_cursor*) -> int {
+            static_cast<std::vector<uint32_t>*>(ctx)->push_back(ev.bc_offset);
+            return 0;
+        };
     host.on_return
         = [](
               void*, std::span<const val_slot> values, std::span<const val_rep>, uint64_t* out
@@ -77,8 +82,78 @@ resume_result execute(fixture& f, uint64_t x) {
     auto result = resume_boxed(f.graph, cursor, f.graph.cutpoints[0], host);
     return result;
 }
+void test_guard_elision_local_events() {
+    for (bool adjacent : {false, true}) {
+        fixture  f;
+        auto&    block        = f.graph.blocks[0];
+        uint32_t second_guard = UINT32_MAX;
+        if (adjacent) {
+            --block.insts.size;
+            second_guard = uint32_t(f.graph.nodes.size());
+            f.builder.guard_pred(val<bool>{5}, 0);
+            const val<any_rep> returns[]{val<uint64_t>{0}};
+            f.builder.emit_return(returns);
+        }
+        const uint32_t next_id = block.insts.data[block.insts.size - 1];
+        auto           event   = [&](uint32_t pc, uint32_t marker) {
+            assert(f.graph.local_events.push_back(
+                local_event{pc, 0, marker, 1, 0, local_op::store, LOCAL_EV_NONE}
+            ));
+            ++block.ev_end;
+        };
+        event(f.internal_guard, 10);
+        event(f.internal_guard, 20);
+        if (adjacent) event(second_guard, 30);
+        event(next_id, 40);
+        const std::vector<uint32_t> expected
+            = adjacent ? std::vector<uint32_t>{10, 20, 30, 40} : std::vector<uint32_t>{10, 20, 40};
+        std::vector<uint32_t> before, after;
+        const auto            original = execute(f, 5, &before);
+        assert(original.status == resume_status::returned && original.obj_ref == 5);
+        assert(before == expected);
+        std::vector<guard_request> requests{{f.internal_guard, guard_kind::internal, true}};
+        if (adjacent) requests.push_back({second_guard, guard_kind::internal, true});
+        compile_artifact artifact(f.graph, "test-build", "source", requests);
+        auto             wire = receipt(artifact);
+        if (adjacent) replace(wire, "[6]", "[6," + std::to_string(second_guard) + "]");
+        const auto decision = validate_guard_receipt(artifact, wire);
+        assert(decision.claimset_verified());
+        const auto     event_count = f.graph.local_events.size();
+        const uint32_t removed     = apply_verified_guard_elisions(f.graph, artifact, decision);
+        assert(removed >= 1 && removed == (adjacent ? 2u : 1u));
+        assert(f.graph.local_events.size() == event_count);
+        for (const auto& ev : f.graph.local_events) assert(ev.at_prim_pc == next_id);
+        const auto optimized = execute(f, 5, &after);
+        assert(optimized.status == original.status && optimized.obj_ref == original.obj_ref);
+        assert(after == before && after.size() == event_count);
+    }
+    {
+        fixture f;
+        assert(f.graph.local_events.push_back(
+            local_event{
+                f.internal_guard, f.internal_guard, 10, 1, 0, local_op::store, LOCAL_EV_NONE
+            }
+        ));
+        f.graph.blocks[0].ev_end = 1;
+        auto artifact            = f.artifact();
+        auto decision            = validate_guard_receipt(artifact, receipt(artifact));
+        assert(apply_verified_guard_elisions(f.graph, artifact, decision) == 0);
+        assert(f.graph.local_events[0].at_prim_pc == f.internal_guard);
+        assert(f.graph.blocks[0].insts.size == 7);
+    }
+    {
+        fixture f;
+        --f.graph.blocks[0].insts.size;
+        auto artifact = f.artifact();
+        auto decision = validate_guard_receipt(artifact, receipt(artifact));
+        assert(apply_verified_guard_elisions(f.graph, artifact, decision) == 0);
+        assert(f.graph.blocks[0].insts.data[5] == f.internal_guard);
+    }
+    std::puts("local-event continuation count/order and adjacent guard migration tests passed");
+}
 }   // namespace
 int main() {
+    test_guard_elision_local_events();
     fixture f;
     auto    a = f.artifact();
     assert(a.canonical_payload() == f.artifact().canonical_payload());

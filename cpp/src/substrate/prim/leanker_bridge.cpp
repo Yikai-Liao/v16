@@ -468,13 +468,32 @@ uint32_t apply_verified_guard_elisions(
         return 0;
     for (const auto& cp : g.cutpoints)
         if (std::find(d.ids_.begin(), d.ids_.end(), cp.resume_prim_pc) != d.ids_.end()) return 0;
+    uint32_t removed = 0;
     for (auto& b : g.blocks) {
-        uint32_t write = 0;
-        for (auto id : b.insts.span())
-            if (std::find(d.ids_.begin(), d.ids_.end(), id) == d.ids_.end())
+        if (b.ev_begin > b.ev_end || b.ev_end > g.local_events.size()) continue;
+        auto     events = g.local_events.span().subspan(b.ev_begin, b.ev_end - b.ev_begin);
+        uint32_t write  = 0;
+        for (uint32_t pos = 0; pos < b.insts.size; ++pos) {
+            const uint32_t id = b.insts.data[pos];
+            const bool     removable
+                = std::find(d.ids_.begin(), d.ids_.end(), id) != d.ids_.end()
+                  && pos + 1 < b.insts.size
+                  && std::none_of(events.begin(), events.end(), [id](const local_event& ev) {
+                         return ev.ssa_val_id == id;
+                     });
+            if (removable) {
+                const uint32_t next_id = b.insts.data[pos + 1];
+                // Keep event indices ordered. Forward traversal also migrates through
+                // adjacent elided guards to the first surviving instruction.
+                for (auto& ev : events)
+                    if (ev.at_prim_pc == id) ev.at_prim_pc = next_id;
+                ++removed;
+            } else {
                 b.insts.data[write++] = id;
+            }
+        }
         b.insts.size = write;
     }
-    return static_cast<uint32_t>(d.ids_.size());
+    return removed;
 }
 }   // namespace v16::prim
