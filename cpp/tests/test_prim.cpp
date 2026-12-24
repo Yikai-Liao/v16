@@ -616,7 +616,7 @@ void test_ownership_join_aliasing_store_and_multi_return() {
     prim_graph          g(arena, 4u);
     slot_ssa_builder    ssa(g, 4u);
 
-    // Mirrors ownership_example.py:
+    // Mirrors the ownership join oracle:
     // saved = left[0] if use_slot else repl; right[0] = repl; return (saved, saved)
     ssa.begin_block(0u);
     const auto left     = ssa.bind_entry_param(0u, val_rep::obj_ref);
@@ -2804,7 +2804,7 @@ void test_fix3_recovery_stepping_lifo_and_spill_validator() {
     assert(check_cs_order(1u, 0u, false, false) == verify_err::cs_unbalanced_or_escaped);
     assert(check_cs_order(0u, 0u, false, true) == verify_err::cs_unbalanced_or_escaped);
 
-    // Negative controls D2–D4: truncated extra_args span, GIL-mode volatile_locked invalid token,
+    // Negative controls: truncated extra_args span, GIL-mode volatile_locked invalid token,
     // and open critical_enter escaping across cutpoint-less deopt_continue.
     {
         dct8::lexical_scope scope;

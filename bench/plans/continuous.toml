@@ -2,7 +2,6 @@
 schema = 1
 name = "continuous"
 executions = ["serial"]
-shards = 2
 pairs = 16
 warm_ms = 25
 window_ms = 90

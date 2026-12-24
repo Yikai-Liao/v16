@@ -167,7 +167,7 @@ int py_on_host_prim(
     const bool many = op == Op::binary || op == Op::divmod_floor;
     if ((!one && !many && op != Op::compare) || nd.lhs == UINT32_MAX
         || (!one && nd.rhs == UINT32_MAX))
-        return fail_err(PyExc_RuntimeError, "unsupported boxed continuation primitive");
+        return -1;
 
     const bool lp = (nd.policy & prim::HOST_PRIM_LHS_PROMOTED) != 0;
     const bool rp = (nd.policy & prim::HOST_PRIM_RHS_PROMOTED) != 0;
@@ -199,21 +199,41 @@ int py_on_host_prim(
     return assign(vals[id], nd.rep, res, *inv, vals, n) ? 0 : -1;
 }
 
+PyObject* box_return_slot(prim::val_slot v, R r) noexcept {
+    PyObject* b
+        = r == R::obj_ref ? Py_XNewRef(reinterpret_cast<PyObject*>(v.obj_ref)) : boxed(v, r);
+    if (!b && !PyErr_Occurred()) PyErr_NoMemory();
+    return b;
+}
+
 int py_on_return(
     void*, std::span<const prim::val_slot> vals, std::span<const R> reps, uint64_t* out
 ) noexcept {
     if (PyErr_Occurred()) return -1;
-    *out = 0;
-    if (vals.empty() || reps.empty()) return 0;
-    PyObject* b = reps[0] == R::obj_ref ? Py_XNewRef(reinterpret_cast<PyObject*>(vals[0].obj_ref)) :
-                                          boxed(vals[0], reps[0]);
-    *out        = reinterpret_cast<uint64_t>(b);
-    if (!*out && !PyErr_Occurred()) PyErr_NoMemory();
-    return *out ? 0 : -1;
+    *out           = 0;
+    const size_t n = std::min(vals.size(), reps.size());
+    if (n == 0u) return 0;
+    if (n == 1u) {
+        *out = reinterpret_cast<uint64_t>(box_return_slot(vals[0], reps[0]));
+        return *out ? 0 : -1;
+    }
+    PyObject* tuple = PyTuple_New(Py_ssize_t(n));
+    if (!tuple) return -1;
+    for (size_t i = 0; i < n; ++i) {
+        PyObject* item = box_return_slot(vals[i], reps[i]);
+        if (!item) {
+            Py_DECREF(tuple);
+            return -1;
+        }
+        PyTuple_SET_ITEM(tuple, Py_ssize_t(i), item);
+    }
+    *out = reinterpret_cast<uint64_t>(tuple);
+    return 0;
 }
 
 void reclaim_deopt_ctx(void* raw) noexcept {
     if (auto* ow = static_cast<PyDeoptContext*>(raw)) {
+        if (ow->pinned_const && Py_IsInitialized()) Py_DECREF(ow->pinned_const);
         prim::free_frozen_prim_graph(const_cast<prim::prim_graph*>(ow->frozen_resume_g));
         delete ow;
     }
@@ -221,8 +241,10 @@ void reclaim_deopt_ctx(void* raw) noexcept {
 
 }   // namespace
 
-bool find_return_rep(const prim::prim_graph& g, R& out) noexcept {
-    bool found = false;
+bool find_return_rep(const prim::prim_graph& g, R& out, uint8_t* arity_out, R* reps_out) noexcept {
+    bool             found = false;
+    size_t           arity = 0;
+    std::array<R, 4> reps{};
     for (const auto& bb : g.blocks) {
         if (bb.insts.empty()) continue;
         const auto& t  = g.nodes[bb.insts.data[bb.insts.size - 1u]];
@@ -230,20 +252,40 @@ bool find_return_rep(const prim::prim_graph& g, R& out) noexcept {
         if (op != Op::region_jump && op != Op::region_branch) continue;
         for (unsigned a = 0; a < (op == Op::region_branch ? 2u : 1u); ++a) {
             if ((a == 0u ? t.aux_id : t.extra_u16) != prim::PRIM_RETURN_BB) continue;
-            if (bb.edge_args[a].size != 1u || bb.edge_args[a].data[0] >= g.nodes.size())
-                return false;
-            const auto r = g.nodes[bb.edge_args[a].data[0]].rep;
-            if (r != R::i64 && r != R::f64 && r != R::bool_ && r != R::obj_ref) return false;
-            if (found && out != r) return false;
-            out   = r;
-            found = true;
+            const size_t n = bb.edge_args[a].size;
+            if (n == 0u || n > 4u) return false;
+            std::array<R, 4> cur{};
+            for (size_t i = 0; i < n; ++i) {
+                const uint32_t id = bb.edge_args[a].data[i];
+                if (id >= g.nodes.size()) return false;
+                const R r = g.nodes[id].rep;
+                if (r != R::i64 && r != R::f64 && r != R::bool_ && !(n == 1u && r == R::obj_ref))
+                    return false;
+                cur[i] = r;
+            }
+            if (found) {
+                if (n != arity || cur != reps) return false;
+            } else {
+                arity = n;
+                reps  = cur;
+                out   = n > 1u ? R::obj_ref : cur[0];
+                found = true;
+            }
         }
+    }
+    if (found) {
+        if (arity_out) *arity_out = uint8_t(arity);
+        if (reps_out) std::copy_n(reps.data(), 4u, reps_out);
     }
     return found;
 }
 
 prim::lower_env make_py_lower_env(PyDeoptContext* ow) noexcept {
+    static constexpr prim::field_desc kPyFields[] = {
+        {int32_t(offsetof(PyObject, ob_type)), uint8_t(sizeof(void*)), 0, 1, 0},
+    };
     prim::lower_env env{};
+    env.fields = kPyFields;
 #ifdef Py_GIL_DISABLED
     env.rc.is_free_threaded = 1u;
 #endif
@@ -258,8 +300,8 @@ prim::lower_env make_py_lower_env(PyDeoptContext* ow) noexcept {
     return env;
 }
 
-// CPython owns and caches its immortal small integers.
-void     init_small_int_cache() noexcept {}
+// CPython owns and caches its immortal small integers; prime stdlib intrinsic identities early.
+void     init_small_int_cache() noexcept { init_stdlib_intrinsics(); }
 uint64_t py_box_i64(int64_t v) noexcept {
     return reinterpret_cast<uint64_t>(PyLong_FromLongLong(v));
 }
@@ -319,13 +361,13 @@ uint32_t py_on_deopt_spill_frame(const substrate::deopt_spill_frame* frame, void
         out->rets[0].obj_ref = res.obj_ref;
         return out->status   = V16_STATUS_BOXED;
     }
-    (void)fail_err(PyExc_RuntimeError, "boxed continuation failed");
+    if (!PyErr_Occurred()) return out->status = V16_STATUS_DETACHED;
     return out->status = V16_STATUS_EXC;
 }
 
 bool try_compile_and_install_sig(FnMeta* meta, std::span<const R> param_reps) noexcept {
     auto* fn = meta ? meta->fn.load(std::memory_order_acquire) : nullptr;
-    if (!fn || param_reps.size() > 8u) return false;
+    if (!fn || param_reps.size() >= substrate::kMaxCallArgs) return false;
     const uint64_t pkey   = pack_sig_slot_key(param_reps, R::void_);
     auto           is_rej = [&]() noexcept {
         return std::ranges::any_of(meta->rejected_param_keys, [&](const auto& s) {
@@ -338,9 +380,11 @@ bool try_compile_and_install_sig(FnMeta* meta, std::span<const R> param_reps) no
         ~Latch() { m->compiling.store(false, std::memory_order_release); }
     } latch{meta};
     if (is_rej()) return false;
+    constexpr uint64_t kExactSigBit = UINT64_C(1) << 62;
     for (const auto& s : meta->sig_table) {
         const uint64_t k = s.key_bits.load(std::memory_order_acquire);
-        if (k && pack_sig_slot_key(param_reps, unpack_sig_slot_ret_rep(k)) == k
+        if (k && (k & kExactSigBit) != 0
+            && pack_sig_slot_key(param_reps, unpack_sig_slot_ret_rep(k)) == k
             && s.unit.load(std::memory_order_acquire))
             return true;
     }
@@ -351,10 +395,15 @@ bool try_compile_and_install_sig(FnMeta* meta, std::span<const R> param_reps) no
     auto                     env = make_py_lower_env(nullptr);
     LiftOutput out    = lift_py315_to_prim(fn, param_reps, env.rc.is_free_threaded, arena);
     auto       reject = [&]() {
+        Py_CLEAR(out.pinned_const);
         prim::free_frozen_prim_graph(const_cast<prim::prim_graph*>(out.frozen_resume_g));
-        for (auto& s : meta->rejected_param_keys) {
-            uint64_t z = 0;
-            if (s.compare_exchange_strong(z, pkey, std::memory_order_release) || z == pkey) break;
+        if (meta->dep_epoch.load(std::memory_order_acquire) != epoch) return false;
+        if ((pkey & kExactSigBit) != 0) {
+            for (auto& s : meta->rejected_param_keys) {
+                uint64_t z = 0;
+                if (s.compare_exchange_strong(z, pkey, std::memory_order_release) || z == pkey)
+                    break;
+            }
         }
         const bool live = std::ranges::any_of(meta->sig_table, [](const auto& s) {
             return s.unit.load(std::memory_order_acquire) != nullptr;
@@ -362,14 +411,24 @@ bool try_compile_and_install_sig(FnMeta* meta, std::span<const R> param_reps) no
         if (!live) invalidate_fn_meta(meta, true);
         return false;
     };
-    R ret_rep = R::void_;
+    R                ret_rep   = R::void_;
+    uint8_t          ret_arity = 1u;
+    std::array<R, 4> ret_reps{};
     if (out.status != LiftStatus::Ok || !out.opt_g || !out.frozen_resume_g
-        || !find_return_rep(*out.opt_g, ret_rep))
+        || !find_return_rep(*out.opt_g, ret_rep, &ret_arity, ret_reps.data()))
         return reject();
 
-    auto* ow = new (std::nothrow) PyDeoptContext{out.frozen_resume_g, ret_rep};
+    auto* ow = new (std::nothrow) PyDeoptContext{};
     if (!ow) return reject();
-    env.deopt_ctx = ow;
+    ow->frozen_resume_g = out.frozen_resume_g;
+    ow->ret_rep         = ret_rep;
+    ow->ret_arity       = ret_arity;
+    ow->param_arity     = uint8_t(param_reps.size());
+    ow->ret_reps        = ret_reps;
+    std::copy_n(param_reps.data(), param_reps.size(), ow->param_reps.data());
+    ow->pinned_const = out.pinned_const;
+    out.pinned_const = nullptr;
+    env.deopt_ctx    = ow;
     prim::lower_config cfg{};
     cfg.abi      = prim::entry_abi::prim_status_out;
     cfg.resume_g = out.frozen_resume_g;
@@ -378,6 +437,7 @@ bool try_compile_and_install_sig(FnMeta* meta, std::span<const R> param_reps) no
         = prim::compile_prim_unit(*out.opt_g, env, cfg, substrate::host_arch(), &lr, &out.metrics);
     if (!lr.ok() || !unit) {
         if (unit) substrate::release_unit_pin(unit);
+        Py_XDECREF(ow->pinned_const);
         delete ow;
         return reject();
     }

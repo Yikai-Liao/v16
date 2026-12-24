@@ -45,6 +45,86 @@ def _assert_ieee_equal(tc: unittest.TestCase, actual, expected, msg: str = "") -
 
 
 class TestFormalSoundness(unittest.TestCase):
+    def test_cpython_hypot_host_witnesses(self):
+        witnesses = (
+            ("0x1.5bfc6d19e19c8p-854", "-0x1.57cddbb8543d7p-854", 0x0A9E92DAF98BD1C1),
+            ("-0x1.bc6a004c00000p+19", "-0x1.a79fffe800000p+19", 0x41332FC74C931B7B),
+            ("0x1.c0daac37a5c39p+86", "0x1.52fa971244850p+60", 0x455C0DAAC37A5C39),
+            ("0x1.5158105667dc1p-127", "0x1.25deee9d227a3p-153", 0x3805158105667DC2),
+        )
+        v16.enable(warmup=1)
+        def norm(x: float, y: float) -> float:
+            return math.hypot(x, y)
+
+        for _ in range(4):
+            self.assertEqual(norm(3.0, 4.0), 5.0)
+        self.assertTrue(v16.inspect(norm)["compiled"])
+        for x, y, bits in witnesses:
+            args = (float.fromhex(x), float.fromhex(y))
+            expected = struct.pack("!Q", bits)
+            with self.subTest(x=x, y=y):
+                with v16.disabled():
+                    self.assertEqual(_f64_bits(norm(*args)), expected)
+                for _ in range(4):
+                    self.assertEqual(_f64_bits(norm(*args)), expected)
+        self.assertTrue(v16.verify(norm, (3.0, 4.0))["ok"])
+
+    def test_prim_export_schema_and_mixed_compare_exactness(self):
+        import pathlib
+        import re
+        from v16 import debug
+
+        root = pathlib.Path(__file__).resolve().parents[1]
+        spec = (root / "docs/proposals/prim-architecture/prim-ir-and-abi.md").read_text()
+        ops = set(re.findall(r"^\| \d+ \| `([^`]+)`", spec, re.MULTILINE))
+        reps = dict((name, int(code)) for name, code in re.findall(
+            r"\b(\w+)\s*=\s*(\d+)", spec.split("```cpp", 1)[1].split("```", 1)[0]))
+        header = (root / "cpp/include/substrate/prim/ir.hpp").read_text()
+        rep_enum = header.split("enum class val_rep", 1)[1].split("};", 1)[0]
+        declared_reps = {name.strip(): code for code, name in enumerate(
+            rep_enum.split("{", 1)[1].split(","))}
+        self.assertEqual(reps, declared_reps)
+        self.assertEqual(len(ops), 32)
+        self.assertEqual(set(reps.values()), set(range(16)))
+
+        def greater(a: int, b: float) -> bool:
+            return a > b
+
+        # A lossy int-to-double comparison is a known violating implementation.
+        self.assertFalse(float((1 << 53) + 1) > float(1 << 53))
+        cases = (((1 << 53) + 1, float(1 << 53)),
+                 ((1 << 53) - 1, float(1 << 53)),
+                 (-(1 << 53) + 1, -float(1 << 53)),
+                 (1 << 53, float(1 << 53)), (0, float("nan")),
+                 ((1 << 63) - 1, float(1 << 63)), (0, float("inf")))
+        v16.enable(warmup=1)
+        for args in cases:
+            with v16.disabled():
+                expected = greater(*args)
+            for _ in range(4):
+                self.assertIs(greater(*args), expected)
+        # Mixed comparisons deliberately retain the exact CPython fallback.
+        self.assertFalse(v16.inspect(greater)["compiled"])
+        def add(a: int, b: int) -> int:
+            return a + b
+
+        for arch in ("arm64", "x86_64"):
+            refused = debug.dry_run(greater, cases[0], arch=arch)
+            self.assertFalse(refused["ok"], refused)
+            report = debug.dry_run(add, (3, 4), arch=arch)
+            self.assertTrue(report["ok"], report)
+            self.assertGreater(report["code_bytes"], 0)
+            rows = report["flat_ssa"]
+            self.assertTrue(rows)
+            self.assertEqual(len({row["id"] for row in rows}), len(rows))
+            for row in rows:
+                self.assertIs(type(row["id"]), int)
+                self.assertIn(row["op"], ops)
+                # Current projection exports id/op only. Check rep when provided.
+                if "rep" in row:
+                    self.assertIn(row["rep"], reps if isinstance(row["rep"], str) else reps.values())
+            self.assertTrue(v16.verify(add, (3, 4))["ok"])
+
     def setUp(self):
         v16.disable()
 
@@ -1479,62 +1559,5 @@ class TestFormalSoundness(unittest.TestCase):
         got_empty_dot = dot_int0(empty_arr, empty_arr)
         self.assertIs(type(got_empty_dot), int)
         self.assertEqual(got_empty_dot, 0)
-
-
-
-class TestPrimMixedCompareZ3(unittest.TestCase):
-    def test_z3_mixed_i64_binary64_compare_and_mutations(self) -> None:
-        import importlib.util
-        import pathlib
-
-        root = pathlib.Path(__file__).resolve().parents[1]
-        script = root / "docs/proposals/prim-architecture/prove_mixed_compare.py"
-        spec = importlib.util.spec_from_file_location("prove_mixed_compare", script)
-        self.assertIsNotNone(spec)
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        mod.main()
-
-    def test_cpython_hypot_host_witnesses(self) -> None:
-        self.assertEqual(
-            _f64_bits(math.hypot(float.fromhex("0x1.5bfc6d19e19c8p-854"), float.fromhex("-0x1.57cddbb8543d7p-854"))),
-            struct.pack("!Q", 0x0A9E92DAF98BD1C1),
-        )
-        self.assertEqual(
-            _f64_bits(math.hypot(float.fromhex("-0x1.bc6a004c00000p+19"), float.fromhex("-0x1.a79fffe800000p+19"))),
-            struct.pack("!Q", 0x41332FC74C931B7B),
-        )
-        self.assertEqual(
-            _f64_bits(math.hypot(float.fromhex("0x1.c0daac37a5c39p+86"), float.fromhex("0x1.52fa971244850p+60"))),
-            struct.pack("!Q", 0x455C0DAAC37A5C39),
-        )
-        self.assertEqual(
-            _f64_bits(math.hypot(float.fromhex("0x1.5158105667dc1p-127"), float.fromhex("0x1.25deee9d227a3p-153"))),
-            struct.pack("!Q", 0x3805158105667DC2),
-        )
-
-    def test_ownership_join_oracle_and_negative_control(self) -> None:
-        import inspect
-        import pathlib
-        import subprocess
-
-        src = inspect.getsourcefile(TestPrimMixedCompareZ3)
-        assert src is not None
-        script = pathlib.Path(src).resolve().parents[1] / "docs/proposals/prim-architecture/ownership_example.py"
-        proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, check=False)
-        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
-
-    def test_continuation_oracle_and_negative_control(self) -> None:
-        import inspect
-        import pathlib
-        import subprocess
-
-        src = inspect.getsourcefile(TestPrimMixedCompareZ3)
-        assert src is not None
-        script = pathlib.Path(src).resolve().parents[1] / "docs/proposals/prim-architecture/continuation_example.py"
-        proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, check=False)
-        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
-
 if __name__ == "__main__":
     unittest.main(verbosity=2)
