@@ -169,7 +169,7 @@ jobs:
             fc_args+=("-DFETCHCONTENT_SOURCE_DIR_${dep}=${src_dir}")
           done
           uv run --no-sync cmake -B build -DCMAKE_BUILD_TYPE=Release ${fc_args[@]+"${fc_args[@]}"}
-          build_targets=(test_substrate test_prim test_abi_c11 test_prim_scalar_subst)
+          build_targets=(test_substrate test_prim test_abi_c11 test_prim_scalar_subst test_leanker_bridge)
           for req_t in "${build_targets[@]}"; do
             if [ ! -f "cpp/tests/${req_t}.cpp" ] && [ ! -f "cpp/tests/${req_t}.c" ]; then
               echo "ERROR: mandatory C/C++ test suite cpp/tests/${req_t} is missing" >&2

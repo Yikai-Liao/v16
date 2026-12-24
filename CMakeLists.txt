@@ -227,6 +227,7 @@ set(V16_SUBSTRATE_SOURCES
     cpp/src/substrate/emit_x86_64.cpp
 )
 foreach(_v16_sub_opt
+    cpp/src/substrate/prim/leanker_bridge.cpp
     cpp/src/substrate/diag_ledger.cpp
     cpp/src/substrate/executable_pool.cpp
     cpp/src/substrate/runtime/code_pool.cpp
@@ -285,12 +286,27 @@ if(TARGET unipar::unipar)
     target_link_libraries(v16_substrate PUBLIC unipar::unipar)
     target_compile_definitions(v16_substrate PUBLIC V16_HAS_UNIPAR=1)
 endif()
-target_link_libraries(v16_substrate PUBLIC Threads::Threads)
+target_link_libraries(v16_substrate PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 if(APPLE)
     target_link_libraries(v16_substrate PUBLIC "-framework Accelerate")
 endif()
 
 enable_testing()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_leanker_bridge.cpp")
+    add_library(leanker_ffi_mock SHARED EXCLUDE_FROM_ALL cpp/tests/leanker_ffi_mock.cpp)
+    add_library(leanker_ffi_mock_missing SHARED EXCLUDE_FROM_ALL cpp/tests/leanker_ffi_mock.cpp)
+    target_compile_definitions(leanker_ffi_mock_missing PRIVATE V16_MOCK_MISSING_FREE=1)
+    add_executable(test_leanker_bridge cpp/tests/test_leanker_bridge.cpp)
+    target_link_libraries(test_leanker_bridge PRIVATE v16_substrate)
+    target_compile_definitions(test_leanker_bridge PRIVATE
+        V16_LEANKER_MOCK_PATH="$<TARGET_FILE:leanker_ffi_mock>"
+        V16_LEANKER_MISSING_PATH="$<TARGET_FILE:leanker_ffi_mock_missing>")
+    add_dependencies(test_leanker_bridge leanker_ffi_mock leanker_ffi_mock_missing)
+    v16_apply_warnings(test_leanker_bridge)
+    target_compile_options(test_leanker_bridge PRIVATE -UNDEBUG)
+    add_test(NAME leanker_bridge_tests COMMAND test_leanker_bridge)
+endif()
+
 add_executable(test_substrate cpp/tests/test_substrate.cpp)
 target_link_libraries(test_substrate PRIVATE v16_substrate)
 v16_apply_warnings(test_substrate)
