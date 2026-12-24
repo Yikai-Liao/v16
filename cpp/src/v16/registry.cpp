@@ -164,7 +164,7 @@ bool detach_into_batch(FnMeta* meta, DeferredReleaseBatch& batch) noexcept {
 }
 
 /// Unlink all dict watcher subscriptions pointing to meta.
-void scrub_dict_subs(FnMeta* meta) noexcept {
+void scrub_dict_subs_impl(FnMeta* meta) noexcept {
     WatchSubNode* dead = nullptr;
     PyMutex_Lock(&watch_mu);
     for (auto*& bucket : dict_subs) {
@@ -232,7 +232,7 @@ int function_changed(PyFunction_WatchEvent ev, PyFunctionObject* fn, PyObject*) 
             }
         }
         if (meta) {
-            scrub_dict_subs(meta);
+            scrub_dict_subs_impl(meta);
             DeferredReleaseBatch batch{};
             {
                 Lock lock(watch_mu);
@@ -250,7 +250,7 @@ int function_changed(PyFunction_WatchEvent ev, PyFunctionObject* fn, PyObject*) 
         if (auto* m = lookup_fn_meta(fn)) {
             watcher_invalidation_count.fetch_add(1, rlx);
             invalidate_fn_meta(m, false);
-            scrub_dict_subs(m);
+            scrub_dict_subs_impl(m);
             reset_compile_state(m);
             if (!m->untracked.load(acq)) {
                 const vectorcallfunc cur = fn->vectorcall;
@@ -284,6 +284,8 @@ struct ThreadSlotReg {
 };
 
 }   // namespace
+
+void scrub_fn_dict_subs(FnMeta* meta) noexcept { scrub_dict_subs_impl(meta); }
 
 void set_process_jit_enabled(bool on, int32_t warmup, bool allow_verify) noexcept {
     if (warmup >= 0) process_warmup.store(warmup, rlx);
@@ -489,7 +491,7 @@ void detach_fn_meta_for_verify(PyFunctionObject* fn) noexcept {
     if (!meta) return;
     meta->untracked.store(true, rel);
     publish_vectorcall(fn, meta->stock_vectorcall);
-    scrub_dict_subs(meta);
+    scrub_dict_subs_impl(meta);
     DeferredReleaseBatch batch{};
     {
         Lock lock(watch_mu);

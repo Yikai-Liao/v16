@@ -151,7 +151,8 @@ bool rewrite_range_loops(
     PyCodeObject*          co,
     uint32_t               clen,
     std::vector<Decoded>&  code,
-    std::vector<uint32_t>& backs
+    std::vector<uint32_t>& backs,
+    std::vector<PyObject*>& pending_range_keys
 ) noexcept {
     if (!co->co_exceptiontable || !PyBytes_Check(co->co_exceptiontable)
         || PyBytes_GET_SIZE(co->co_exceptiontable) != 0)
@@ -198,21 +199,18 @@ bool rewrite_range_loops(
         if (!ok || !fn->func_globals || !PyDict_CheckExact(fn->func_globals) || !fn->func_builtins
             || !PyDict_CheckExact(fn->func_builtins))
             continue;
-        // Subscribe before either binding read, including on free-threaded CPython.
-        auto* meta = lookup_fn_meta(fn);
-        if (meta && !subscribe_dict_watch(fn->func_globals, meta, key)) continue;
-        if (meta && !subscribe_dict_watch(fn->func_builtins, meta, key)) continue;
-        PyObject *gv = nullptr, *bv = nullptr;
-        if (PyDict_GetItemRef(fn->func_globals, key, &gv) != 0) {
-            Py_XDECREF(gv);
-            PyErr_Clear();
-            continue;
-        }
-        const int  brc = PyDict_GetItemRef(fn->func_builtins, key, &bv);
-        const bool bok = brc == 1 && bv == reinterpret_cast<PyObject*>(&PyRange_Type);
-        Py_XDECREF(bv);
+        PyObject* global_value = nullptr;
+        const int global_found = PyDict_GetItemRef(fn->func_globals, key, &global_value);
+        const bool global_absent = global_found == 0;
+        Py_XDECREF(global_value);
         PyErr_Clear();
-        if (!bok) continue;
+        PyObject* builtin_value = nullptr;
+        const int builtin_found = PyDict_GetItemRef(fn->func_builtins, key, &builtin_value);
+        const bool builtin_is_range
+            = builtin_found == 1 && builtin_value == reinterpret_cast<PyObject*>(&PyRange_Type);
+        Py_XDECREF(builtin_value);
+        PyErr_Clear();
+        if (!global_absent || !builtin_is_range) continue;
         if (code[i + 1].op != STORE_FAST_LOAD_FAST && code[i + 1].op != STORE_FAST) continue;
         uint32_t back = 0;
         for (size_t j = i + 1; j < code.size(); ++j)
@@ -222,6 +220,9 @@ bool rewrite_range_loops(
                 break;
             }
         if (!back || code[i].next + code[i].arg >= clen) continue;
+        if (std::find(pending_range_keys.begin(), pending_range_keys.end(), key)
+            == pending_range_keys.end())
+            pending_range_keys.push_back(key);
         backs.push_back(back);
         code[i - pfx].op = code[i - 1].op = NOP;
         code[i - 2].op                    = OP_RANGE_CALL;
@@ -322,7 +323,7 @@ struct Lifter {
     bool watched_load(BlockState& st, PyObject* dict, PyObject* key) {
         if (!dict || !PyDict_CheckExact(dict)) return false;
         auto* meta = lookup_fn_meta(fn);
-        if (meta && !subscribe_dict_watch(dict, meta, key)) return false;
+        if (emit && meta && !subscribe_dict_watch(dict, meta, key)) return false;
         PyObject* value = nullptr;
         if (PyDict_GetItemRef(dict, key, &value) < 0) return false;
         const bool ok = classify_watched_val(st, value);
@@ -624,7 +625,7 @@ struct Lifter {
             if (!PyDict_CheckExact(fn->func_globals) || !PyDict_CheckExact(fn->func_builtins))
                 return false;
             auto* meta = lookup_fn_meta(fn);
-            if (meta
+            if (emit && meta
                 && (!subscribe_dict_watch(fn->func_globals, meta, key)
                     || !subscribe_dict_watch(fn->func_builtins, meta, key)))
                 return false;
@@ -810,7 +811,10 @@ LiftOutput lift_py315_to_prim(
     PyFunctionObject* fn, RepSpan param_reps, bool is_free_threaded, substrate::compile_arena& arena
 ) noexcept {
     LiftOutput out{};
+    bool       emit_started = false;
     auto       fail = [&](LiftStatus s) noexcept {
+        if (emit_started)
+            if (auto* meta = lookup_fn_meta(fn)) scrub_fn_dict_subs(meta);
         Py_CLEAR(out.pinned_const);
         out.status = s;
         return out;
@@ -868,7 +872,9 @@ LiftOutput lift_py315_to_prim(
         }
 
     std::vector<uint32_t> range_backs;
-    out.watched_builtins = rewrite_range_loops(fn, co, uint32_t(clen), code, range_backs);
+    std::vector<PyObject*> pending_range_keys;
+    out.watched_builtins
+        = rewrite_range_loops(fn, co, uint32_t(clen), code, range_backs, pending_range_keys);
 
     std::sort(leaders.begin(), leaders.end());
     leaders.erase(std::unique(leaders.begin(), leaders.end()), leaders.end());
@@ -963,7 +969,8 @@ LiftOutput lift_py315_to_prim(
             reach.push_back(b);
         }
 
-    lf.emit = true;
+    emit_started = true;
+    lf.emit       = true;
     for (size_t cb = 0; cb < reach.size(); ++cb) {
         const size_t b = reach[cb];
         lf.bb32        = uint32_t(cb);
@@ -990,6 +997,27 @@ LiftOutput lift_py315_to_prim(
     out.verify = prim::verify_graph(*out.opt_g, &resume_g, is_free_threaded);
     if (!out.verify.ok()) return fail(LiftStatus::VerifyFailed);
     out.frozen_resume_g = prim::freeze_prim_graph(resume_g);
+    if (auto* meta = lookup_fn_meta(fn)) {
+        for (PyObject* key : pending_range_keys) {
+            if (!subscribe_dict_watch(fn->func_globals, meta, key)
+                || !subscribe_dict_watch(fn->func_builtins, meta, key)) {
+                scrub_fn_dict_subs(meta);
+                return fail(LiftStatus::UnsupportedCodeFlags);
+            }
+            PyObject *global_value = nullptr, *builtin_value = nullptr;
+            const int global_found = PyDict_GetItemRef(fn->func_globals, key, &global_value);
+            const int builtin_found = PyDict_GetItemRef(fn->func_builtins, key, &builtin_value);
+            const bool unchanged = global_found == 0 && builtin_found == 1
+                                   && builtin_value == reinterpret_cast<PyObject*>(&PyRange_Type);
+            Py_XDECREF(global_value);
+            Py_XDECREF(builtin_value);
+            PyErr_Clear();
+            if (!unchanged) {
+                scrub_fn_dict_subs(meta);
+                return fail(LiftStatus::UnsupportedCodeFlags);
+            }
+        }
+    }
     return out;
 }
 

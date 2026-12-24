@@ -196,26 +196,66 @@ class TestKernelCohortTelemetry(unittest.TestCase):
 
 
 class TestV16Conformance(unittest.TestCase):
+    def test_failed_range_lift_does_not_subscribe_global_watchers(self):
+        v16.enable(warmup=1)
+        fallback_globals = globals()
+        exec(
+            "def fallback():\n"
+            "    values = {}\n"
+            "    for i in range(400):\n"
+            "        values[str(i)] = i\n"
+            "    return len(values)",
+            fallback_globals,
+        )
+        fallback = fallback_globals["fallback"]
+        for _ in range(20):
+            self.assertEqual(fallback(), 400)
+        self.assertFalse(v16.inspect(fallback)["compiled"])
+        before = v16.stats()["watcher_invalidations"]
+        fallback_globals["range"] = lambda stop: ()
+        self.assertEqual(fallback(), 0)
+        self.assertEqual(v16.stats()["watcher_invalidations"] - before, 0)
+        del fallback_globals["range"]
+
+        compiled_globals = globals()
+        exec(
+            "def compiled(bias):\n"
+            "    total = bias - bias\n"
+            "    for i in range(400):\n"
+            "        total += i\n"
+            "    return total",
+            compiled_globals,
+        )
+        compiled = compiled_globals["compiled"]
+        for _ in range(20):
+            self.assertEqual(compiled(1), sum(range(400)))
+        self.assertTrue(v16.inspect(compiled)["compiled"])
+        before = v16.stats()["watcher_invalidations"]
+        compiled_globals["range"] = lambda stop: ()
+        self.assertEqual(compiled(1), 0)
+        self.assertGreater(v16.stats()["watcher_invalidations"] - before, 0)
+        del compiled_globals["range"]
+
     def test_range_load_const_bounds_and_exception_handlers(self):
-        def sum_const_stop():
+        def sum_const_stop(bias):
             total = 0
             for i in range(256):
                 total += i
             return total
 
-        def sum_large_const_stop():
+        def sum_large_const_stop(bias):
             total = 0
             for i in range(1000):
                 total += i
             return total
 
-        def sum_const_start_stop():
+        def sum_const_start_stop(bias):
             total = 0
             for i in range(10, 500):
                 total += i
             return total
 
-        def sum_negative_start():
+        def sum_negative_start(bias):
             total = 0
             for i in range(-5, 300):
                 total += i
@@ -233,13 +273,13 @@ class TestV16Conformance(unittest.TestCase):
                 total += i
             return total
 
-        def empty_zero():
+        def empty_zero(bias):
             total = 0
             for i in range(0):
                 total += i
             return total
 
-        def empty_negative():
+        def empty_negative(bias):
             total = 0
             for i in range(-10):
                 total += i
@@ -255,19 +295,31 @@ class TestV16Conformance(unittest.TestCase):
             return total
 
         cases = [
-            (sum_const_stop, (), sum(range(256))),
-            (sum_large_const_stop, (), sum(range(1000))),
-            (sum_const_start_stop, (), sum(range(10, 500))),
-            (sum_negative_start, (), sum(range(-5, 300))),
+            (sum_const_stop, (1,), sum(range(256))),
+            (sum_large_const_stop, (1,), sum(range(1000))),
+            (sum_const_start_stop, (1,), sum(range(10, 500))),
+            (sum_negative_start, (1,), sum(range(-5, 300))),
             (sum_mixed_start, (10,), sum(range(10, 500))),
             (sum_mixed_stop, (-5,), sum(range(-5, 500))),
-            (empty_zero, (), 0),
-            (empty_negative, (), 0),
+            (empty_zero, (1,), 0),
+            (empty_negative, (1,), 0),
             (caught_inside_loop, (), sum(7 if i == 200 else 100 // (i - 200) for i in range(400))),
         ]
         for function, args, expected in cases:
             with self.subTest(function=function.__name__):
-                self.assertEqual(function(*args), expected)
+                for _ in range(20):
+                    self.assertEqual(function(*args), expected)
+                should_compile = function in (
+                    sum_const_stop,
+                    sum_large_const_stop,
+                    sum_const_start_stop,
+                    sum_negative_start,
+                    sum_mixed_start,
+                    sum_mixed_stop,
+                    empty_zero,
+                    empty_negative,
+                )
+                self.assertIs(v16.inspect(function)["compiled"], should_compile)
 
         def float_bound():
             for i in range(1.5):
@@ -290,6 +342,13 @@ class TestV16Conformance(unittest.TestCase):
             float_bound()
         self.assertEqual(bool_bound(), 1)
         self.assertEqual(overflow_bound(), 0)
+        for function in (float_bound, bool_bound, overflow_bound):
+            for _ in range(20):
+                try:
+                    function()
+                except TypeError:
+                    pass
+            self.assertFalse(v16.inspect(function)["compiled"])
 
     def setUp(self):
         v16.debug.set_compile_fuel(None)
