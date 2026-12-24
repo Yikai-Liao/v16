@@ -45,17 +45,14 @@ struct WatchSubNode {
     FnMeta*       meta{};
     WatchSubNode* next{};
 };
-struct FunctionSubNode {
-    PyFunctionObject* callee{};
-    FnMeta*           caller{};
-    FunctionSubNode*  next{};
-};
 
 Shard                 shards[16];
 PyMutex               watch_mu{};
 WatchSubNode*         dict_subs[256]{};
-FunctionSubNode*      function_subs[256]{};
 std::mutex            stub_mu, call_slots_mu;
+struct FunctionSub { PyFunctionObject* callee{}; FnMeta* caller{}; };
+std::mutex            function_sub_mu;
+std::vector<FunctionSub> function_subs;
 FnMeta*               retired_meta_head = nullptr;
 ThreadCallSlot*       call_slots        = nullptr;
 std::atomic<uint32_t> next_stripe{0};
@@ -77,13 +74,6 @@ void free_watch_list(WatchSubNode* n) noexcept {
     while (n) {
         auto* next = n->next;
         Py_XDECREF(n->key_obj);
-        delete n;
-        n = next;
-    }
-}
-void free_function_watch_list(FunctionSubNode* n) noexcept {
-    while (n) {
-        auto* next = n->next;
         delete n;
         n = next;
     }
@@ -176,26 +166,6 @@ bool detach_into_batch(FnMeta* meta, DeferredReleaseBatch& batch) noexcept {
     return true;
 }
 
-/// Unlink all function dependency subscriptions owned by a caller.
-void scrub_function_subs(FnMeta* caller) noexcept {
-    FunctionSubNode* dead = nullptr;
-    PyMutex_Lock(&watch_mu);
-    for (auto*& bucket : function_subs) {
-        for (auto** link = &bucket; *link;) {
-            if ((*link)->caller == caller) {
-                auto* n = *link;
-                *link   = n->next;
-                n->next = dead;
-                dead    = n;
-            } else {
-                link = &(*link)->next;
-            }
-        }
-    }
-    PyMutex_Unlock(&watch_mu);
-    free_function_watch_list(dead);
-}
-
 /// Unlink all dict watcher subscriptions pointing to meta.
 void scrub_dict_subs(FnMeta* meta) noexcept {
     WatchSubNode* dead = nullptr;
@@ -251,6 +221,23 @@ int dict_changed(PyDict_WatchEvent ev, PyObject* dict, PyObject* key, PyObject*)
     return 0;
 }
 
+void invalidate_function_dependents(PyFunctionObject* callee) noexcept {
+    std::vector<FnMeta*> callers;
+    {
+        std::lock_guard lock(function_sub_mu);
+        for (auto it = function_subs.begin(); it != function_subs.end();) {
+            if (it->callee == callee) { callers.push_back(it->caller); it = function_subs.erase(it); }
+            else ++it;
+        }
+    }
+    for (auto* caller : callers) {
+        DeferredReleaseBatch batch{};
+        invalidate_fn_meta(caller, false);
+        watcher_invalidation_count.fetch_add(1, rlx);
+        drain_deferred_releases(batch);
+    }
+}
+
 /// Handle function creation, code/default mutation, and destruction callbacks.
 int function_changed(PyFunction_WatchEvent ev, PyFunctionObject* fn, PyObject*) {
     if (ev == PyFunction_EVENT_DESTROY) {
@@ -264,9 +251,13 @@ int function_changed(PyFunction_WatchEvent ev, PyFunctionObject* fn, PyObject*) 
                 sh.entries.erase(it);
             }
         }
+        invalidate_function_dependents(fn);
         if (meta) {
+            {
+                std::lock_guard lock(function_sub_mu);
+                std::erase_if(function_subs, [meta](const FunctionSub& sub) { return sub.caller == meta; });
+            }
             scrub_dict_subs(meta);
-            scrub_function_subs(meta);
             DeferredReleaseBatch batch{};
             {
                 Lock lock(watch_mu);
@@ -281,18 +272,11 @@ int function_changed(PyFunction_WatchEvent ev, PyFunctionObject* fn, PyObject*) 
         ev == PyFunction_EVENT_MODIFY_CODE || ev == PyFunction_EVENT_MODIFY_DEFAULTS
         || ev == PyFunction_EVENT_MODIFY_KWDEFAULTS
     ) {
-        DeferredReleaseBatch deps{};
-        PyMutex_Lock(&watch_mu);
-        for (auto* n = function_subs[watch_bucket(fn)]; n; n = n->next) {
-            if (n->callee == fn) (void)detach_into_batch(n->caller, deps);
-        }
-        PyMutex_Unlock(&watch_mu);
-        drain_deferred_releases(deps);
+        invalidate_function_dependents(fn);
         if (auto* m = lookup_fn_meta(fn)) {
             watcher_invalidation_count.fetch_add(1, rlx);
             invalidate_fn_meta(m, false);
             scrub_dict_subs(m);
-            scrub_function_subs(m);
             reset_compile_state(m);
             if (!m->untracked.load(acq)) {
                 const vectorcallfunc cur = fn->vectorcall;
@@ -553,24 +537,6 @@ void invalidate_fn_meta(FnMeta* meta, bool demote) noexcept {
     }
 }
 
-bool subscribe_function_watch(PyFunctionObject* callee, FnMeta* caller) noexcept {
-    if (!callee || !caller || func_watcher < 0) return false;
-    auto* cand = new (std::nothrow) FunctionSubNode{callee, caller, nullptr};
-    if (!cand) return false;
-    auto& head = function_subs[watch_bucket(callee)];
-    PyMutex_Lock(&watch_mu);
-    bool found = false;
-    for (auto* n = head; n && !found; n = n->next)
-        found = n->callee == callee && n->caller == caller;
-    if (!found) {
-        cand->next = head;
-        head       = cand;
-    }
-    PyMutex_Unlock(&watch_mu);
-    if (found) delete cand;
-    return true;
-}
-
 bool subscribe_dict_watch(PyObject* dict_obj, FnMeta* meta, PyObject* key) noexcept {
     if (!dict_obj || dict_watcher < 0 || PyDict_Watch(dict_watcher, dict_obj) < 0) return false;
     auto* cand = new (std::nothrow) WatchSubNode{dict_obj, Py_XNewRef(key), meta, nullptr};
@@ -586,6 +552,16 @@ bool subscribe_dict_watch(PyObject* dict_obj, FnMeta* meta, PyObject* key) noexc
     }
     PyMutex_Unlock(&watch_mu);
     if (found) free_watch_list(cand);
+    return true;
+}
+
+bool subscribe_function_watch(PyFunctionObject* callee, FnMeta* caller) noexcept {
+    if (!callee || !caller) return false;
+    std::lock_guard lock(function_sub_mu);
+    for (const auto& sub : function_subs)
+        if (sub.callee == callee && sub.caller == caller) return true;
+    try { function_subs.push_back({callee, caller}); }
+    catch (...) { return false; }
     return true;
 }
 

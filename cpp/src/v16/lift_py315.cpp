@@ -113,7 +113,7 @@ struct StackVal {
     R      rep = R::obj_ref;
 };
 struct Decoded {
-    uint32_t pc = 0, next = 0, arg = 0, origin = UINT32_MAX, source_next = 0;
+    uint32_t pc = 0, next = 0, arg = 0;
     uint8_t  op = 0;
 };
 struct BlockState {
@@ -134,134 +134,6 @@ bool is_ld_fast(uint8_t op) noexcept {
 }
 bool is_ld_fast2(uint8_t op) noexcept {
     return op == LOAD_FAST_LOAD_FAST || op == LOAD_FAST_BORROW_LOAD_FAST_BORROW;
-}
-
-bool inline_pure_global_calls(
-    PyFunctionObject* fn, PyCodeObject* co, std::vector<Decoded>& code
-) noexcept {
-    auto* caller_meta = lookup_fn_meta(fn);
-    if (!caller_meta) return false;
-    bool changed = false;
-    for (size_t i = 0; i < code.size(); ++i) {
-        if (code[i].op != CALL || code[i].arg == 0 || code[i].arg > 4) continue;
-        const size_t argc = code[i].arg;
-        if (i < argc + 1u) continue;
-        size_t     callee_pos = i - argc - 1u;
-        const bool has_null   = callee_pos > 0 && code[callee_pos - 1u].op == PUSH_NULL;
-        if (has_null) --callee_pos;
-        if (code[callee_pos].op != LOAD_GLOBAL) continue;
-        const auto name_idx = code[callee_pos].arg >> 1;
-        if (name_idx >= uint32_t(PyTuple_GET_SIZE(co->co_names))) continue;
-        if (callee_pos + argc >= i) continue;
-        PyObject* key        = PyTuple_GET_ITEM(co->co_names, name_idx);
-        PyObject* callee_obj = nullptr;
-        if (!fn->func_globals || !PyDict_CheckExact(fn->func_globals)
-            || PyDict_GetItemRef(fn->func_globals, key, &callee_obj) != 1 || !callee_obj
-            || !PyFunction_Check(callee_obj)) {
-            Py_XDECREF(callee_obj);
-            continue;
-        }
-        auto*     callee = reinterpret_cast<PyFunctionObject*>(callee_obj);
-        PyObject* cobj   = PyFunction_GetCode(reinterpret_cast<PyObject*>(callee));
-        auto* cco = cobj && PyCode_Check(cobj) ? reinterpret_cast<PyCodeObject*>(cobj) : nullptr;
-        constexpr int kBad = CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR
-                             | CO_ITERABLE_COROUTINE | CO_VARARGS | CO_VARKEYWORDS;
-        const bool    structural
-            = callee != fn && callee->func_closure == nullptr && callee->func_defaults == nullptr
-              && callee->func_kwdefaults == nullptr && cco != nullptr && (cco->co_flags & kBad) == 0
-              && cco->co_kwonlyargcount == 0 && cco->co_argcount == Py_ssize_t(argc);
-        if (!structural || !subscribe_function_watch(callee, caller_meta)) {
-            Py_DECREF(cobj);
-            Py_DECREF(callee_obj);
-            continue;
-        }
-        Py_ssize_t           c_len = 0;
-        const auto*          units = island::direct_code_units(cco, c_len);
-        std::vector<Decoded> body;
-        bool                 valid = units != nullptr;
-        for (Py_ssize_t pc = 0; valid && pc < c_len;) {
-            const uint32_t start = uint32_t(pc);
-            uint32_t       ext   = 0;
-            while (pc < c_len && island::base_opcode(uint8_t(units[pc] & 0xffu)) == EXTENDED_ARG)
-                ext = (ext << 8) | uint8_t(units[pc++] >> 8);
-            if (pc >= c_len) {
-                valid = false;
-                break;
-            }
-            const uint8_t  raw = uint8_t(units[pc] & 0xffu), op = island::base_opcode(raw);
-            const uint32_t arg  = (ext << 8) | uint8_t(units[pc] >> 8);
-            const uint32_t next = uint32_t(pc + 1 + island::inline_cache_units(raw));
-            body.push_back({start, next, arg, UINT32_MAX, next, op});
-            pc = next;
-            if (body.size() > 64u) valid = false;
-        }
-        if (!valid || body.empty() || body.back().op != RETURN_VALUE) {
-            Py_DECREF(cobj);
-            Py_DECREF(callee_obj);
-            continue;
-        }
-        for (const auto& b : body) {
-            const bool allowed
-                = b.op == RESUME || b.op == NOP || b.op == LOAD_FAST || b.op == LOAD_FAST_CHECK
-                  || b.op == LOAD_FAST_BORROW || b.op == LOAD_CONST || b.op == LOAD_SMALL_INT
-                  || b.op == BINARY_OP || b.op == UNARY_NEGATIVE || b.op == UNARY_INVERT
-                  || b.op == UNARY_NOT || b.op == TO_BOOL || b.op == COMPARE_OP
-                  || b.op == BUILD_TUPLE || b.op == RETURN_VALUE;
-            if (!allowed || (is_ld_fast(b.op) && b.arg >= argc)) valid = false;
-        }
-        size_t tuple_k = 0;
-        if (body.size() >= 2u && body[body.size() - 2u].op == BUILD_TUPLE) {
-            tuple_k = body[body.size() - 2u].arg;
-            if (tuple_k < 2u || tuple_k > 4u || i + 1u >= code.size()
-                || code[i + 1u].op != UNPACK_SEQUENCE || code[i + 1u].arg != tuple_k)
-                valid = false;
-        }
-        if (!valid) {
-            Py_DECREF(cobj);
-            Py_DECREF(callee_obj);
-            continue;
-        }
-        std::vector<Decoded> replacement;
-        for (const auto& b : body) {
-            if (b.op == RESUME || b.op == NOP || b.op == RETURN_VALUE) continue;
-            if (b.op == BUILD_TUPLE) continue;
-            if (is_ld_fast(b.op))
-                replacement.push_back(code[callee_pos + 1u + b.arg]);
-            else
-                replacement.push_back(b);
-        }
-        if (tuple_k) {
-            for (size_t n = 2; n <= tuple_k; ++n)
-                for (size_t j = n; j-- > 1;) replacement.push_back({0, 0, 2, UINT32_MAX, 0, SWAP});
-        }
-        const size_t erase_end = tuple_k ? i + 2u : i + 1u;
-        code.erase(code.begin() + ptrdiff_t(callee_pos), code.begin() + ptrdiff_t(erase_end));
-        code.insert(code.begin() + ptrdiff_t(callee_pos), replacement.begin(), replacement.end());
-        changed = true;
-        i       = callee_pos + replacement.size();
-        Py_DECREF(cobj);
-        Py_DECREF(callee_obj);
-    }
-    if (!changed) return false;
-    stria::flat_map<uint32_t, uint32_t> pc_map;
-    uint32_t                            new_pc = 0;
-    for (auto& ins : code) {
-        if (ins.origin != UINT32_MAX) pc_map.insert_or_assign(ins.origin, new_pc);
-        ins.pc   = new_pc;
-        ins.next = new_pc + 1u + island::inline_cache_units(ins.op);
-        new_pc   = ins.next;
-    }
-    for (auto& ins : code) {
-        if (ins.origin == UINT32_MAX) continue;
-        if (ins.op == JUMP_FORWARD || is_cjump(ins.op) || ins.op == FOR_ITER || is_bjump(ins.op)) {
-            const uint32_t old_next = ins.source_next;
-            const uint32_t target   = is_bjump(ins.op) ? old_next - ins.arg : old_next + ins.arg;
-            const auto     it       = pc_map.find(target);
-            if (it == pc_map.end()) return false;
-            ins.arg = is_bjump(ins.op) ? ins.next - it->second : it->second - ins.next;
-        }
-    }
-    return true;
 }
 
 bool bin_kind_for(uint32_t arg, B& k) noexcept {
@@ -357,6 +229,13 @@ struct Lifter {
     uint16_t                     nlocals = 0, range_cp = UINT16_MAX;
     uint32_t                     bb32 = 0;
     bool                         emit = false, term = false;
+    bool                         inline_mode = false;
+    uint16_t                     inline_cp = 0;
+    std::vector<PyFunctionObject*> watched_callees;
+    std::vector<PyCodeObject*> active_inline_codes;
+    struct InlineTuple { uint8_t count{}; StackVal vals[4]{}; };
+    std::vector<InlineTuple> inline_tuples;
+    ~Lifter() { for (auto* f : watched_callees) Py_DECREF(f); }
 
     prim::graph_builder& gb() noexcept { return ssa.emit(); }
     uint32_t bb_at(uint32_t pc) const noexcept { return uint32_t(dense_bb[size_t(pc_to_bb[pc])]); }
@@ -438,6 +317,25 @@ struct Lifter {
         const bool ok = classify_watched_val(st, value);
         Py_XDECREF(value);
         return ok;
+    }
+
+    bool inline_call(const Decoded& ins, BlockState& st, size_t pos) {
+        if (pos >= st.stack.size() || watched_callees.empty() || active_inline_codes.size() >= 3) return false;
+        auto* callee = watched_callees[0];
+        auto* cco = reinterpret_cast<PyCodeObject*>(PyFunction_GetCode(reinterpret_cast<PyObject*>(callee)));
+        if (!cco || cco == co || std::find(active_inline_codes.begin(), active_inline_codes.end(), cco) != active_inline_codes.end()) return false;
+        if (ins.arg != uint32_t(cco->co_argcount) || cco->co_argcount < 1 || cco->co_argcount > 4 || cco->co_kwonlyargcount) return false;
+        StackVal args[4]{}; for (size_t i=ins.arg;i-- > 0;) args[i]=pop(st); (void)pop(st); if (pos && unsigned(st.stack.back())==160) (void)pop(st);
+        if (emit && !add_cp(st, ins.pc*2u, uint16_t(resume_g.cutpoints.size()), {})) return false;
+        inline_cp = emit ? uint16_t(resume_g.cutpoints.size()-1) : 0;
+        Py_ssize_t n=0; auto* units=island::direct_code_units(cco,n); if (!units) return false;
+        BlockState cs; cs.locals.assign(size_t(cco->co_nlocals), R::void_); std::vector<AnyVal> vals(size_t(cco->co_nlocals));
+        for(size_t i=0;i<ins.arg;i++){cs.locals[i]=args[i].rep;vals[i]=args[i].v;}
+        active_inline_codes.push_back(cco); auto* oldco=co; auto oldn=nlocals; auto oldm=inline_mode; co=cco;nlocals=uint16_t(cco->co_nlocals);inline_mode=true;
+        bool ok=true, ret=false; StackVal result{}; InlineTuple tuple{};
+        for(Py_ssize_t pc=0;ok&&pc<n;){ uint8_t raw=uint8_t(units[pc]&255u),op=island::base_opcode(raw); uint32_t a=uint32_t(units[pc]>>8),next=uint32_t(pc+1+island::inline_cache_units(raw)); Decoded d{uint32_t(pc),next,a,op};
+            if(op==RESUME||op==NOP||op==CACHE){pc=next;continue;} else if(is_ld_fast(op)){ok=a<cs.locals.size()&&cs.locals[a]!=R::void_&&push(cs,vals[a],cs.locals[a]);} else if(op==STORE_FAST){if(a>=cs.locals.size()||cs.stack.empty())ok=false;else{auto v=pop(cs);cs.locals[a]=v.rep;vals[a]=v.v;}} else if(op==LOAD_CONST||op==LOAD_SMALL_INT){StackVal v{};ok=op==LOAD_CONST?load_const(a,v):(v={emit?AnyVal{gb().constant<int64_t>(int64_t(a)).id}:AnyVal{},R::i64},true);if(ok)ok=push(cs,v.v,v.rep);} else if(op==BINARY_OP||op==UNARY_NEGATIVE||op==UNARY_INVERT||op==UNARY_NOT||op==TO_BOOL||op==COMPARE_OP)ok=scalar(d,cs); else if(op==BUILD_TUPLE&&a>=2&&a<=4){if(cs.stack.size()!=a)ok=false;else{tuple.count=uint8_t(a);for(size_t j=a;j-- >0;)tuple.vals[j]=pop(cs);push(cs,{},R(162));}} else if(op==RETURN_VALUE){if(cs.stack.size()!=1)ok=false;else{result=pop(cs);ret=true;}} else ok=false; pc=next; if(ret)break; }
+        co=oldco;nlocals=oldn;inline_mode=oldm;active_inline_codes.pop_back(); if(!ok||!ret)return false; if(tuple.count){inline_tuples.push_back(tuple);return push(st,{},R(162));} return push(st,result.v,result.rep);
     }
 
     bool numeric_call(const Decoded& ins, BlockState& st) {
@@ -597,6 +495,7 @@ struct Lifter {
     }
 
     bool alloc_cp(BlockState& st, uint32_t off, std::span<const StackVal> extra, uint16_t& out) {
+        if (inline_mode) { out = inline_cp; return true; }
         out = range_backs.empty() ? uint16_t(resume_g.cutpoints.size()) : range_cp;
         if (!range_backs.empty()) return true;
         return add_cp(st, off, out, extra);
@@ -745,9 +644,14 @@ struct Lifter {
                 Py_XDECREF(value);
                 return false;
             }
-            const bool ok = (!(a & 1u) || push(st, {}, R(160))) && classify_watched_val(st, value);
-            Py_DECREF(value);
-            return ok && !((a & 1u) && unsigned(st.stack.back()) == 159u);
+            if ((a & 1u) && !push(st, {}, R(160))) { Py_DECREF(value); return false; }
+            if (classify_watched_val(st, value)) { Py_DECREF(value); return true; }
+            auto* callee = PyFunction_Check(value) ? reinterpret_cast<PyFunctionObject*>(value) : nullptr;
+            auto* cco = callee ? reinterpret_cast<PyCodeObject*>(PyFunction_GetCode(value)) : nullptr;
+            constexpr int bad = CO_VARARGS|CO_VARKEYWORDS|CO_GENERATOR|CO_COROUTINE|CO_ASYNC_GENERATOR|CO_ITERABLE_COROUTINE;
+            const bool eligible = callee && PyFunction_GetClosure(value)==nullptr && PyFunction_GetDefaults(value)==nullptr && PyFunction_GetKwDefaults(value)==nullptr && cco && !(cco->co_flags&bad) && cco->co_kwonlyargcount==0 && cco->co_argcount>=1 && cco->co_argcount<=4;
+            if (eligible && (!meta || subscribe_function_watch(callee, meta))) { watched_callees.push_back(reinterpret_cast<PyFunctionObject*>(Py_NewRef(value))); Py_DECREF(value); return push(st, {}, R(161)); }
+            Py_DECREF(value); return false;
         }
         case LOAD_ATTR: {
             if ((a & 1u) || st.stack.empty() || unsigned(st.stack.back()) != 159u || !pinned_const
@@ -778,7 +682,8 @@ struct Lifter {
             );
         }
         case PUSH_NULL: return push(st, {}, R(160));
-        case CALL: return numeric_call(ins, st);
+        case CALL: { if (a==0 || st.stack.size()<a+1) return false; size_t p=st.stack.size()-a-1; if(unsigned(st.stack[p])==160){if(!p)return false;--p;} return unsigned(st.stack[p])==161 ? inline_call(ins,st,p) : numeric_call(ins,st); }
+        case UNPACK_SEQUENCE: { if(a<2||a>4||st.stack.empty()||unsigned(st.stack.back())!=162)return false;(void)pop(st);auto t=inline_tuples.back();inline_tuples.pop_back();if(t.count!=a)return false;for(size_t i=a;i-- >0;)push(st,t.vals[i].v,t.vals[i].rep);return true; }
         case LOAD_COMMON_CONSTANT: {
             if (a != 9u && a != 10u && a != 11u) return false;
             if (a == 11u)
@@ -956,7 +861,7 @@ LiftOutput lift_py315_to_prim(
         const uint32_t arg  = (ext << 8) | uint8_t(units[pc] >> 8);
         const uint32_t next = uint32_t(pc + 1 + island::inline_cache_units(raw));
         starts[cur] = starts[size_t(pc)] = 1;
-        code.push_back({cur, next, arg, cur, next, op});
+        code.push_back({cur, next, arg, op});
         if (op == JUMP_FORWARD || is_cjump(op) || op == FOR_ITER || is_bjump(op)) {
             const uint32_t tgt = is_bjump(op) ? next - arg : next + arg;
             if ((is_bjump(op) && arg > next) || tgt >= uint32_t(clen))
@@ -977,13 +882,6 @@ LiftOutput lift_py315_to_prim(
             code[i].op      = NOP;
         }
 
-    const bool inlined = inline_pure_global_calls(fn, co, code);
-    if (inlined) {
-        clen = Py_ssize_t(code.empty() ? 0u : code.back().next);
-        if (clen <= 0) return fail(LiftStatus::UnsupportedOpcode);
-        starts.assign(size_t(clen), 0);
-        for (const auto& ins : code) starts[ins.pc] = 1;
-    }
     std::vector<uint32_t> range_backs;
     out.watched_builtins = rewrite_range_loops(fn, co, uint32_t(clen), code, range_backs);
 
