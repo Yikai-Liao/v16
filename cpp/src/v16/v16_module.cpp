@@ -240,7 +240,8 @@ PyObject* dry_run(PyObject*, PyObject* args, PyObject* kwargs) {
         reinterpret_cast<PyFunctionObject*>(fn),
         {reps.data(), size_t(n)},
         env.rc.is_free_threaded,
-        arena
+        arena,
+        false
     );
     Py_CLEAR(res.pinned_const);
     prim::val_rep              ret_rep = prim::val_rep::void_;

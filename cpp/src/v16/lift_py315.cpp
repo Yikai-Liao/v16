@@ -247,7 +247,8 @@ struct Lifter {
     PyObject*&                   pinned_const;
     uint16_t                     nlocals = 0, range_cp = UINT16_MAX;
     uint32_t                     bb32 = 0;
-    bool                         emit = false, term = false;
+    bool                         emit = false, term = false, install_watchers = true;
+    LiftOutput*                  output = nullptr;
 
     prim::graph_builder& gb() noexcept { return ssa.emit(); }
     uint32_t bb_at(uint32_t pc) const noexcept { return uint32_t(dense_bb[size_t(pc_to_bb[pc])]); }
@@ -320,10 +321,22 @@ struct Lifter {
         return tag != 0u && push(st, {}, R(128u + tag));
     }
 
+    bool record_watch(PyObject* dict, PyObject* key) {
+        if (!install_watchers) return true;
+        auto* meta = lookup_fn_meta(fn);
+        if (!meta || !subscribe_dict_watch(dict, meta, key)) return !meta;
+        try {
+            output->acquired_watches.push_back({Py_XNewRef(dict), Py_XNewRef(key)});
+        } catch (...) {
+            unsubscribe_dict_watch(dict, meta, key);
+            return false;
+        }
+        return true;
+    }
+
     bool watched_load(BlockState& st, PyObject* dict, PyObject* key) {
         if (!dict || !PyDict_CheckExact(dict)) return false;
-        auto* meta = lookup_fn_meta(fn);
-        if (emit && meta && !subscribe_dict_watch(dict, meta, key)) return false;
+        if (emit && !record_watch(dict, key)) return false;
         PyObject* value = nullptr;
         if (PyDict_GetItemRef(dict, key, &value) < 0) return false;
         const bool ok = classify_watched_val(st, value);
@@ -624,10 +637,7 @@ struct Lifter {
             PyObject* key = PyTuple_GET_ITEM(co->co_names, idx);
             if (!PyDict_CheckExact(fn->func_globals) || !PyDict_CheckExact(fn->func_builtins))
                 return false;
-            auto* meta = lookup_fn_meta(fn);
-            if (emit && meta
-                && (!subscribe_dict_watch(fn->func_globals, meta, key)
-                    || !subscribe_dict_watch(fn->func_builtins, meta, key)))
+            if (emit && (!record_watch(fn->func_globals, key) || !record_watch(fn->func_builtins, key)))
                 return false;
             PyObject* value = nullptr;
             int       found = PyDict_GetItemRef(fn->func_globals, key, &value);
@@ -807,14 +817,29 @@ struct Lifter {
 
 void init_stdlib_intrinsics() noexcept { (void)stdlib_intrinsics(); }
 
+void release_acquired_watches(LiftOutput& out) noexcept {
+    for (auto& watch : out.acquired_watches) {
+        Py_XDECREF(watch.dict);
+        Py_XDECREF(watch.key);
+    }
+    out.acquired_watches.clear();
+}
+
+void rollback_acquired_watches(FnMeta* meta, LiftOutput& out) noexcept {
+    if (meta) {
+        for (auto& watch : out.acquired_watches)
+            unsubscribe_dict_watch(watch.dict, meta, watch.key);
+    }
+    release_acquired_watches(out);
+}
+
 LiftOutput lift_py315_to_prim(
-    PyFunctionObject* fn, RepSpan param_reps, bool is_free_threaded, substrate::compile_arena& arena
+    PyFunctionObject* fn, RepSpan param_reps, bool is_free_threaded, substrate::compile_arena& arena,
+    bool install_watchers
 ) noexcept {
     LiftOutput out{};
-    bool       emit_started = false;
     auto       fail = [&](LiftStatus s) noexcept {
-        if (emit_started)
-            if (auto* meta = lookup_fn_meta(fn)) scrub_fn_dict_subs(meta);
+        rollback_acquired_watches(lookup_fn_meta(fn), out);
         Py_CLEAR(out.pinned_const);
         out.status = s;
         return out;
@@ -904,6 +929,8 @@ LiftOutput lift_py315_to_prim(
     Lifter                 lf{
         fn, co, arena, resume_g, ssa, pc_to_bb, dense_bb, range_backs, out.pinned_const, nlocals
     };
+    lf.output = &out;
+    lf.install_watchers = install_watchers;
 
     auto merge = [&](size_t dst, const BlockState& src) {
         auto& d = states[dst];
@@ -969,7 +996,6 @@ LiftOutput lift_py315_to_prim(
             reach.push_back(b);
         }
 
-    emit_started = true;
     lf.emit       = true;
     for (size_t cb = 0; cb < reach.size(); ++cb) {
         const size_t b = reach[cb];
@@ -999,10 +1025,23 @@ LiftOutput lift_py315_to_prim(
     out.frozen_resume_g = prim::freeze_prim_graph(resume_g);
     if (auto* meta = lookup_fn_meta(fn)) {
         for (PyObject* key : pending_range_keys) {
-            if (!subscribe_dict_watch(fn->func_globals, meta, key)
-                || !subscribe_dict_watch(fn->func_builtins, meta, key)) {
-                scrub_fn_dict_subs(meta);
-                return fail(LiftStatus::UnsupportedCodeFlags);
+            if (install_watchers) {
+                if (!subscribe_dict_watch(fn->func_globals, meta, key))
+                    return fail(LiftStatus::UnsupportedCodeFlags);
+                try {
+                    out.acquired_watches.push_back({Py_XNewRef(fn->func_globals), Py_XNewRef(key)});
+                } catch (...) {
+                    unsubscribe_dict_watch(fn->func_globals, meta, key);
+                    return fail(LiftStatus::ArenaOom);
+                }
+                if (!subscribe_dict_watch(fn->func_builtins, meta, key))
+                    return fail(LiftStatus::UnsupportedCodeFlags);
+                try {
+                    out.acquired_watches.push_back({Py_XNewRef(fn->func_builtins), Py_XNewRef(key)});
+                } catch (...) {
+                    unsubscribe_dict_watch(fn->func_builtins, meta, key);
+                    return fail(LiftStatus::ArenaOom);
+                }
             }
             PyObject *global_value = nullptr, *builtin_value = nullptr;
             const int global_found = PyDict_GetItemRef(fn->func_globals, key, &global_value);
@@ -1012,10 +1051,7 @@ LiftOutput lift_py315_to_prim(
             Py_XDECREF(global_value);
             Py_XDECREF(builtin_value);
             PyErr_Clear();
-            if (!unchanged) {
-                scrub_fn_dict_subs(meta);
-                return fail(LiftStatus::UnsupportedCodeFlags);
-            }
+            if (!unchanged) return fail(LiftStatus::UnsupportedCodeFlags);
         }
     }
     return out;

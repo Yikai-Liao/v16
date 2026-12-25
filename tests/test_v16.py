@@ -398,6 +398,30 @@ class TestV16Conformance(unittest.TestCase):
         self.assertFalse(v16.inspect(general_list_mutations)["compiled"])
         self.assertFalse(v16.inspect(aos_sroa_pipeline)["compiled"])
 
+    def test_dict_watch_rollback_after_dry_run_multi_signature(self):
+        ns = {"g": float}
+        locals_src = "\n".join(f"    local_{i} = {i}" for i in range(1024))
+        exec(f"def fn(x):\n{locals_src}\n    return g(x + 1)\n", ns)
+        fn = ns["fn"]
+        for _ in range(4):
+            self.assertEqual(fn(2.0), 3.0)
+        self.assertTrue(v16.inspect(fn)["compiled"])
+        self.assertFalse(v16.debug.dry_run(fn, [1])["ok"])
+        ns["g"] = lambda value: 99.0
+        self.assertEqual(fn(2.0), 99.0)
+
+    def test_dict_watch_rollback_after_second_signature_multi_signature(self):
+        ns = {"g": float}
+        locals_src = "\n".join(f"    local_{i} = {i}" for i in range(1024))
+        exec(f"def fn(x):\n{locals_src}\n    return g(x + 1)\n", ns)
+        fn = ns["fn"]
+        for _ in range(4):
+            self.assertEqual(fn(2.0), 3.0)
+        self.assertTrue(v16.inspect(fn)["compiled"])
+        self.assertEqual(fn(1), 2.0)
+        ns["g"] = lambda value: 99.0
+        self.assertEqual(fn(2.0), 99.0)
+
     def test_overflow_floordiv_and_watcher_invalidation(self):
         def mul_add(a: int, b: int, c: int) -> int:
             return a * b + c
