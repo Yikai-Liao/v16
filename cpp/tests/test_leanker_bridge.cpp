@@ -149,6 +149,24 @@ void test_guard_elision_local_events() {
         assert(apply_verified_guard_elisions(f.graph, artifact, decision) == 0);
         assert(f.graph.blocks[0].insts.data[5] == f.internal_guard);
     }
+    {
+        fixture f;
+        f.builder.set_block(1);
+        const val<any_rep> returns[]{val<uint64_t>{0}};
+        f.builder.emit_return(returns);
+        assert(f.graph.local_events.push_back(
+            local_event{
+                f.internal_guard, f.internal_guard, 99, 1, 0, local_op::store, LOCAL_EV_NONE
+            }
+        ));
+        f.graph.blocks[1].ev_begin = 0;
+        f.graph.blocks[1].ev_end = 1;
+        auto artifact = f.artifact();
+        auto decision = validate_guard_receipt(artifact, receipt(artifact));
+        assert(apply_verified_guard_elisions(f.graph, artifact, decision) == 0);
+        assert(f.graph.blocks[0].insts.size == 7);
+        assert(f.graph.local_events[0].ssa_val_id == f.internal_guard);
+    }
     std::puts("local-event continuation count/order and adjacent guard migration tests passed");
 }
 }   // namespace

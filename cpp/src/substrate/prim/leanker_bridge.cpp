@@ -475,12 +475,13 @@ uint32_t apply_verified_guard_elisions(
         uint32_t write  = 0;
         for (uint32_t pos = 0; pos < b.insts.size; ++pos) {
             const uint32_t id = b.insts.data[pos];
-            const bool     removable
-                = std::find(d.ids_.begin(), d.ids_.end(), id) != d.ids_.end()
-                  && pos + 1 < b.insts.size
-                  && std::none_of(events.begin(), events.end(), [id](const local_event& ev) {
-                         return ev.ssa_val_id == id;
-                     });
+            const bool has_ssa_event = std::any_of(
+                g.local_events.begin(), g.local_events.end(), [id](const local_event& ev) {
+                    return ev.ssa_val_id == id;
+                }
+            );
+            const bool removable = std::find(d.ids_.begin(), d.ids_.end(), id) != d.ids_.end()
+                                   && pos + 1 < b.insts.size && !has_ssa_event;
             if (removable) {
                 const uint32_t next_id = b.insts.data[pos + 1];
                 // Keep event indices ordered. Forward traversal also migrates through

@@ -395,6 +395,7 @@ bool try_compile_and_install_sig(FnMeta* meta, std::span<const R> param_reps) no
     auto                     env = make_py_lower_env(nullptr);
     LiftOutput out    = lift_py315_to_prim(fn, param_reps, env.rc.is_free_threaded, arena);
     auto       reject = [&]() {
+        rollback_acquired_watches(meta, out);
         Py_CLEAR(out.pinned_const);
         prim::free_frozen_prim_graph(const_cast<prim::prim_graph*>(out.frozen_resume_g));
         if (meta->dep_epoch.load(std::memory_order_acquire) != epoch) return false;
@@ -455,8 +456,10 @@ bool try_compile_and_install_sig(FnMeta* meta, std::span<const R> param_reps) no
     Py_XDECREF(key);
     if (!ok) {
         substrate::release_unit_pin(unit);
+        rollback_acquired_watches(meta, out);
         return false;
     }
+    release_acquired_watches(out);
     return true;
 }
 

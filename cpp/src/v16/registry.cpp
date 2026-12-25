@@ -43,6 +43,7 @@ struct WatchSubNode {
     PyObject*     dict_obj{};
     PyObject*     key_obj{};
     FnMeta*       meta{};
+    uint32_t      refs{1};
     WatchSubNode* next{};
 };
 
@@ -164,7 +165,7 @@ bool detach_into_batch(FnMeta* meta, DeferredReleaseBatch& batch) noexcept {
 }
 
 /// Unlink all dict watcher subscriptions pointing to meta.
-void scrub_dict_subs(FnMeta* meta) noexcept {
+void scrub_dict_subs_impl(FnMeta* meta) noexcept {
     WatchSubNode* dead = nullptr;
     PyMutex_Lock(&watch_mu);
     for (auto*& bucket : dict_subs) {
@@ -232,7 +233,7 @@ int function_changed(PyFunction_WatchEvent ev, PyFunctionObject* fn, PyObject*) 
             }
         }
         if (meta) {
-            scrub_dict_subs(meta);
+            scrub_dict_subs_impl(meta);
             DeferredReleaseBatch batch{};
             {
                 Lock lock(watch_mu);
@@ -250,7 +251,7 @@ int function_changed(PyFunction_WatchEvent ev, PyFunctionObject* fn, PyObject*) 
         if (auto* m = lookup_fn_meta(fn)) {
             watcher_invalidation_count.fetch_add(1, rlx);
             invalidate_fn_meta(m, false);
-            scrub_dict_subs(m);
+            scrub_dict_subs_impl(m);
             reset_compile_state(m);
             if (!m->untracked.load(acq)) {
                 const vectorcallfunc cur = fn->vectorcall;
@@ -489,7 +490,7 @@ void detach_fn_meta_for_verify(PyFunctionObject* fn) noexcept {
     if (!meta) return;
     meta->untracked.store(true, rel);
     publish_vectorcall(fn, meta->stock_vectorcall);
-    scrub_dict_subs(meta);
+    scrub_dict_subs_impl(meta);
     DeferredReleaseBatch batch{};
     {
         Lock lock(watch_mu);
@@ -512,21 +513,50 @@ void invalidate_fn_meta(FnMeta* meta, bool demote) noexcept {
 }
 
 bool subscribe_dict_watch(PyObject* dict_obj, FnMeta* meta, PyObject* key) noexcept {
-    if (!dict_obj || dict_watcher < 0 || PyDict_Watch(dict_watcher, dict_obj) < 0) return false;
-    auto* cand = new (std::nothrow) WatchSubNode{dict_obj, Py_XNewRef(key), meta, nullptr};
+    if (!dict_obj || !meta || dict_watcher < 0 || PyDict_Watch(dict_watcher, dict_obj) < 0)
+        return false;
+    auto& head = dict_subs[watch_bucket(dict_obj)];
+    auto* cand = new (std::nothrow) WatchSubNode{dict_obj, Py_XNewRef(key), meta, 1, nullptr};
     if (!cand) return false;
+    PyMutex_Lock(&watch_mu);
+    for (auto* n = head; n; n = n->next) {
+        if (n->dict_obj == dict_obj && n->meta == meta && n->key_obj == key) {
+            if (n->refs == UINT32_MAX) {
+                PyMutex_Unlock(&watch_mu);
+                free_watch_list(cand);
+                return false;
+            }
+            ++n->refs;
+            PyMutex_Unlock(&watch_mu);
+            free_watch_list(cand);
+            return true;
+        }
+    }
+    cand->next = head;
+    head = cand;
+    PyMutex_Unlock(&watch_mu);
+    return true;
+}
+
+void unsubscribe_dict_watch(PyObject* dict_obj, FnMeta* meta, PyObject* key) noexcept {
+    if (!dict_obj || !meta) return;
+    WatchSubNode* dead = nullptr;
     auto& head = dict_subs[watch_bucket(dict_obj)];
     PyMutex_Lock(&watch_mu);
-    bool found = false;
-    for (auto* n = head; n && !found; n = n->next)
-        found = n->dict_obj == dict_obj && n->meta == meta && n->key_obj == key;
-    if (!found) {
-        cand->next = head;
-        head       = cand;
+    for (auto** link = &head; *link; link = &(*link)->next) {
+        auto* n = *link;
+        if (n->dict_obj == dict_obj && n->meta == meta && n->key_obj == key) {
+            if (n->refs > 0) --n->refs;
+            if (n->refs == 0) {
+                *link = n->next;
+                n->next = nullptr;
+                dead = n;
+            }
+            break;
+        }
     }
     PyMutex_Unlock(&watch_mu);
-    if (found) free_watch_list(cand);
-    return true;
+    free_watch_list(dead);
 }
 
 void accumulate_metrics(AggregatedMetrics& dst, const prim::compile_metrics& src) noexcept {

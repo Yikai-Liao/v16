@@ -196,6 +196,160 @@ class TestKernelCohortTelemetry(unittest.TestCase):
 
 
 class TestV16Conformance(unittest.TestCase):
+    def test_failed_range_lift_does_not_subscribe_global_watchers(self):
+        v16.enable(warmup=1)
+        fallback_globals = globals()
+        exec(
+            "def fallback():\n"
+            "    values = {}\n"
+            "    for i in range(400):\n"
+            "        values[str(i)] = i\n"
+            "    return len(values)",
+            fallback_globals,
+        )
+        fallback = fallback_globals["fallback"]
+        for _ in range(20):
+            self.assertEqual(fallback(), 400)
+        self.assertFalse(v16.inspect(fallback)["compiled"])
+        before = v16.stats()["watcher_invalidations"]
+        fallback_globals["range"] = lambda stop: ()
+        self.assertEqual(fallback(), 0)
+        self.assertEqual(v16.stats()["watcher_invalidations"] - before, 0)
+        del fallback_globals["range"]
+
+        compiled_globals = globals()
+        exec(
+            "def compiled(bias):\n"
+            "    total = bias - bias\n"
+            "    for i in range(400):\n"
+            "        total += i\n"
+            "    return total",
+            compiled_globals,
+        )
+        compiled = compiled_globals["compiled"]
+        for _ in range(20):
+            self.assertEqual(compiled(1), sum(range(400)))
+        self.assertTrue(v16.inspect(compiled)["compiled"])
+        before = v16.stats()["watcher_invalidations"]
+        compiled_globals["range"] = lambda stop: ()
+        self.assertEqual(compiled(1), 0)
+        self.assertGreater(v16.stats()["watcher_invalidations"] - before, 0)
+        del compiled_globals["range"]
+
+    def test_range_load_const_bounds_and_exception_handlers(self):
+        def sum_const_stop(bias):
+            total = 0
+            for i in range(256):
+                total += i
+            return total
+
+        def sum_large_const_stop(bias):
+            total = 0
+            for i in range(1000):
+                total += i
+            return total
+
+        def sum_const_start_stop(bias):
+            total = 0
+            for i in range(10, 500):
+                total += i
+            return total
+
+        def sum_negative_start(bias):
+            total = 0
+            for i in range(-5, 300):
+                total += i
+            return total
+
+        def sum_mixed_start(stop):
+            total = 0
+            for i in range(stop, 500):
+                total += i
+            return total
+
+        def sum_mixed_stop(start):
+            total = 0
+            for i in range(start, 500):
+                total += i
+            return total
+
+        def empty_zero(bias):
+            total = 0
+            for i in range(0):
+                total += i
+            return total
+
+        def empty_negative(bias):
+            total = 0
+            for i in range(-10):
+                total += i
+            return total
+
+        def caught_inside_loop():
+            total = 0
+            for i in range(400):
+                try:
+                    total += 100 // (i - 200)
+                except ZeroDivisionError:
+                    total += 7
+            return total
+
+        cases = [
+            (sum_const_stop, (1,), sum(range(256))),
+            (sum_large_const_stop, (1,), sum(range(1000))),
+            (sum_const_start_stop, (1,), sum(range(10, 500))),
+            (sum_negative_start, (1,), sum(range(-5, 300))),
+            (sum_mixed_start, (10,), sum(range(10, 500))),
+            (sum_mixed_stop, (-5,), sum(range(-5, 500))),
+            (empty_zero, (1,), 0),
+            (empty_negative, (1,), 0),
+            (caught_inside_loop, (), sum(7 if i == 200 else 100 // (i - 200) for i in range(400))),
+        ]
+        for function, args, expected in cases:
+            with self.subTest(function=function.__name__):
+                for _ in range(20):
+                    self.assertEqual(function(*args), expected)
+                should_compile = function in (
+                    sum_const_stop,
+                    sum_large_const_stop,
+                    sum_const_start_stop,
+                    sum_negative_start,
+                    sum_mixed_start,
+                    sum_mixed_stop,
+                    empty_zero,
+                    empty_negative,
+                )
+                self.assertIs(v16.inspect(function)["compiled"], should_compile)
+
+        def float_bound():
+            for i in range(1.5):
+                return i
+            return 0
+
+        def bool_bound():
+            total = 0
+            for i in range(True):
+                total += i + 1
+            return total
+
+        def overflow_bound():
+            total = 0
+            for i in range(1267650600228229401496703205376, 1267650600228229401496703205376):
+                total += i
+            return total
+
+        with self.assertRaises(TypeError):
+            float_bound()
+        self.assertEqual(bool_bound(), 1)
+        self.assertEqual(overflow_bound(), 0)
+        for function in (float_bound, bool_bound, overflow_bound):
+            for _ in range(20):
+                try:
+                    function()
+                except TypeError:
+                    pass
+            self.assertFalse(v16.inspect(function)["compiled"])
+
     def setUp(self):
         v16.debug.set_compile_fuel(None)
         v16.debug.set_max_code_bytes(None)
@@ -243,6 +397,30 @@ class TestV16Conformance(unittest.TestCase):
         # List/slice/SROA PrimIR slices are not yet lowered; functions must run cleanly via stock CPython.
         self.assertFalse(v16.inspect(general_list_mutations)["compiled"])
         self.assertFalse(v16.inspect(aos_sroa_pipeline)["compiled"])
+
+    def test_dict_watch_rollback_after_dry_run_multi_signature(self):
+        ns = {"g": float}
+        locals_src = "\n".join(f"    local_{i} = {i}" for i in range(1024))
+        exec(f"def fn(x):\n{locals_src}\n    return g(x + 1)\n", ns)
+        fn = ns["fn"]
+        for _ in range(4):
+            self.assertEqual(fn(2.0), 3.0)
+        self.assertTrue(v16.inspect(fn)["compiled"])
+        self.assertFalse(v16.debug.dry_run(fn, [1])["ok"])
+        ns["g"] = lambda value: 99.0
+        self.assertEqual(fn(2.0), 99.0)
+
+    def test_dict_watch_rollback_after_second_signature_multi_signature(self):
+        ns = {"g": float}
+        locals_src = "\n".join(f"    local_{i} = {i}" for i in range(1024))
+        exec(f"def fn(x):\n{locals_src}\n    return g(x + 1)\n", ns)
+        fn = ns["fn"]
+        for _ in range(4):
+            self.assertEqual(fn(2.0), 3.0)
+        self.assertTrue(v16.inspect(fn)["compiled"])
+        self.assertEqual(fn(1), 2.0)
+        ns["g"] = lambda value: 99.0
+        self.assertEqual(fn(2.0), 99.0)
 
     def test_overflow_floordiv_and_watcher_invalidation(self):
         def mul_add(a: int, b: int, c: int) -> int:

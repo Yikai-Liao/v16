@@ -141,6 +141,7 @@ void record_deopt_resume(uint64_t steps) noexcept;
 [[nodiscard]] bool subscribe_dict_watch(
     PyObject* dict_obj, FnMeta* meta, PyObject* key = nullptr
 ) noexcept;
+void unsubscribe_dict_watch(PyObject* dict_obj, FnMeta* meta, PyObject* key) noexcept;
 [[nodiscard]] bool          is_vectorcall_bound(PyFunctionObject* fn, const FnMeta* meta) noexcept;
 [[nodiscard]] RegistryStats registry_collect_stats(bool reset = false) noexcept;
 AggregatedMetrics           registry_collect_fn_metrics(const FnMeta* meta) noexcept;
