@@ -550,8 +550,9 @@ class TestContractHonesty(unittest.TestCase):
 
         with _V16.disabled():
             exp_sl = store_load_loop(7, 3)
+            exp_sl2 = store_load_loop(12, -4)
         self.assertEqual(store_load_loop(7, 3), exp_sl)
-        self.assertEqual(store_load_loop(12, -4), store_load_loop(12, -4))
+        self.assertEqual(store_load_loop(12, -4), exp_sl2)
         sl_info = _V16.inspect(store_load_loop)
         assert_native_witness(self, sl_info, min_calls=2, label="store_load_loop")
         self.assertEqual(sl_info["op_names"].count("SafepointPoll"), 1, sl_info["op_names"])

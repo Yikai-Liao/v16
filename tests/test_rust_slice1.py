@@ -652,6 +652,84 @@ class TestRustSlice1B(unittest.TestCase):
             self.assertEqual(info["op_names"].count("SafepointPoll"), exp_sp, info["op_names"])
         self.assertEqual(_v16.inspect(nested_invariants)["compile_metrics"]["spilled_vregs"], 0)
 
+    def test_nested_header_live_break_continue_and_range_edges(self) -> None:
+        # Blind-review P1 regression: outer header reads x untouched by inner loop.
+        def nested_header_live(n: int, m: int, seed: int) -> int:
+            x = seed
+            i = 0
+            while x > 0 and i < n:
+                j = 0
+                while j < m:
+                    j += 1
+                i += 1
+            return i
+
+        # Nested loop with break/continue + outer-live local + kill.
+        def nested_break_cont(n: int, m: int, seed: int) -> int:
+            x = seed
+            i = 0
+            acc = 0
+            while x > 0 and i < n:
+                j = 0
+                while j < m:
+                    j += 1
+                    if j == 2:
+                        continue
+                    if j == 4:
+                        break
+                    acc += j
+                if i == 3:
+                    x = 0
+                i += 1
+            return acc + i
+
+        # Constant-step range overflow deopt + bool bounds + dynamic zero step.
+        def range_const_ovf() -> int:
+            s = 0
+            for i in range((1 << 63) - 2, (1 << 63) - 1, 5):
+                s += i
+            return s
+
+        def range_bool_bounds(flag: bool) -> int:
+            s = 0
+            for i in range(flag, 5):
+                s += i
+            return s
+
+        def range_bool_step(flag: bool) -> int:
+            s = 0
+            for i in range(flag, 10, flag):
+                s += i
+            return s
+
+        for fn, arg_list, exp_sp in (
+            (nested_header_live, [(5, 3, 1), (5, 3, 0), (5, 3, -1), (0, 3, 1), (4, 0, 2)], 2),
+            (nested_break_cont, [(6, 6, 1), (2, 1, 1), (5, 5, 0), (1, 5, 3)], 2),
+            (range_bool_bounds, [(True,), (False,)], 1),
+        ):
+            for args in arg_list:
+                _v16.disable()
+                expected = fn(*args)  # type: ignore[operator]
+                _v16.enable(warmup=1)
+                self.assertEqual(fn(*args), expected, f"{fn.__name__}{args}")  # type: ignore[operator]
+            info = _v16.inspect(fn)
+            assert_native_witness(self, info, min_calls=len(arg_list), label=fn.__name__)
+            self.assertEqual(info["op_names"].count("SafepointPoll"), exp_sp, info["op_names"])
+
+        self.assertEqual(range_const_ovf(), (1 << 63) - 2)
+        self.assertEqual(range_bool_step(True), sum(range(1, 10, 1)))
+        with self.assertRaises(ValueError):
+            range_bool_step(False)
+
+        def range_const_zero() -> int:
+            s = 0
+            for i in range(0, 5, 0):
+                s += i
+            return s
+
+        with self.assertRaises(ValueError):
+            range_const_zero()
+
 
 if __name__ == "__main__":
     unittest.main()
