@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 
 use pyo3::ffi;
 use pyo3::types::{PyDict, PyDictMethods, PyList};
-use pyo3::{Bound, PyAny, PyResult, Python};
+use pyo3::{Bound, PyAny, PyErr, PyResult, Python};
 use v16_codegen::{JitRuntime, LibmTable, MathStatus};
 use v16_ir::{BinaryOp, CmpPred, Math1};
 
@@ -55,6 +55,56 @@ macro_rules! abi_struct {
             }
         }
     };
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DeoptSlot {
+    pub tag: u8,
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+}
+
+unsafe extern "C" {
+    fn v16_resume_frame(
+        func: *mut PyObj,
+        code_obj: *mut PyObj,
+        pc_codeunits: u32,
+        locals: *const DeoptSlot,
+        n_locals: u32,
+        stack: *const DeoptSlot,
+        n_stack: u32,
+    ) -> *mut PyObj;
+}
+
+pub fn resume_frame<'py>(
+    py: Python<'py>,
+    func: &Bound<'py, PyAny>,
+    code: &Bound<'py, PyAny>,
+    pc_codeunits: u32,
+    locals: &[DeoptSlot],
+    stack: &[DeoptSlot],
+) -> PyResult<Bound<'py, PyAny>> {
+    assert_unlocked();
+    // SAFETY: Inputs are live Python objects and the C function consumes only their pointers synchronously.
+    let ptr = unsafe {
+        v16_resume_frame(
+            func.as_ptr(),
+            code.as_ptr(),
+            pc_codeunits,
+            locals.as_ptr(),
+            locals.len() as u32,
+            stack.as_ptr(),
+            stack.len() as u32,
+        )
+    };
+    if ptr.is_null() {
+        Err(PyErr::fetch(py))
+    } else {
+        // SAFETY: A non-null result from v16_resume_frame is a new owned Python reference.
+        Ok(unsafe { Bound::from_owned_ptr(py, ptr) })
+    }
 }
 
 abi_struct! {

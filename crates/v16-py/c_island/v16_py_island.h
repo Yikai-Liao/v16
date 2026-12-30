@@ -60,11 +60,16 @@ typedef struct V16CodeMeta {
     PyObject       *consts, *names;
 } V16CodeMeta;
 
+typedef enum V16DeoptTag { V16_DEOPT_NULL=0u, V16_DEOPT_I64=1u, V16_DEOPT_F64=2u, V16_DEOPT_BOOL=3u, V16_DEOPT_BORROWED_OBJ=4u, V16_DEOPT_RANGE_ITER=5u } V16DeoptTag;
+typedef struct V16DeoptSlot { uint8_t tag; uint64_t a, b, c; } V16DeoptSlot;
+PyObject *v16_resume_frame(PyObject *func, PyObject *code_obj, uint32_t pc_codeunits, const V16DeoptSlot *locals, uint32_t n_locals, const V16DeoptSlot *stack, uint32_t n_stack);
+
 typedef struct V16FnInfo {
     PyObject *code, *globals, *builtins;
     int32_t   is_plain;
     uint8_t   has_exception_table;
 } V16FnInfo;
+
 
 typedef struct V16JitRuntime {
     const uintptr_t *eval_breaker_ptr;

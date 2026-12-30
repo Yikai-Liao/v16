@@ -16,8 +16,9 @@
 #include <internal/pycore_ceval.h>
 #include <internal/pycore_code.h>
 #include <internal/pycore_dict.h>
-#include <internal/pycore_instruments.h>
 #include <internal/pycore_interp_structs.h>
+#include <internal/pycore_interpframe.h>
+#include <internal/pycore_stackref.h>
 #include <internal/pycore_long.h>
 #include <internal/pycore_opcode_metadata.h>
 #include <internal/pycore_opcode_utils.h>
@@ -774,4 +775,146 @@ PyObject *v16_collect_live_functions(PyObject *caller_globals) {
     }
     Py_XDECREF(mods);
     return out;
+}
+
+static PyObject *box_deopt_slot(const V16DeoptSlot *s) {
+    switch (s->tag) {
+        case V16_DEOPT_NULL:
+            return NULL;
+        case V16_DEOPT_I64:
+            return PyLong_FromLongLong((long long)s->a);
+        case V16_DEOPT_F64: {
+            double d;
+            memcpy(&d, &s->a, sizeof(d));
+            return PyFloat_FromDouble(d);
+        }
+        case V16_DEOPT_BOOL:
+            return Py_NewRef(s->a ? Py_True : Py_False);
+        case V16_DEOPT_BORROWED_OBJ:
+            if (s->a == 0u) {
+                PyErr_SetString(PyExc_ValueError, "null borrowed deopt object");
+                return NULL;
+            }
+            return Py_NewRef((PyObject *)(uintptr_t)s->a);
+        case V16_DEOPT_RANGE_ITER: {
+            PyObject *r = PyObject_CallFunction(
+                (PyObject *)&PyRange_Type, "LLL", (long long)s->a, (long long)s->b,
+                (long long)s->c
+            );
+            if (r == NULL) return NULL;
+            PyObject *it = PyObject_GetIter(r);
+            Py_DECREF(r);
+            return it;
+        }
+        default:
+            PyErr_SetString(PyExc_ValueError, "invalid deopt slot tag");
+            return NULL;
+    }
+}
+
+PyObject *v16_resume_frame(
+    PyObject *func, PyObject *code_obj, uint32_t pc_codeunits, const V16DeoptSlot *locals,
+    uint32_t n_locals, const V16DeoptSlot *stack, uint32_t n_stack
+) {
+    PyThreadState *ts = current_tstate();
+    if (ts == NULL || ts->interp == NULL || ts->interp->eval_frame != NULL ||
+        !PyFunction_Check(func) || !PyCode_Check(code_obj)) {
+        PyErr_SetString(PyExc_ValueError, "invalid deopt frame context");
+        return NULL;
+    }
+    PyCodeObject *code = (PyCodeObject *)code_obj;
+    if (code->co_ncellvars != 0 || pc_codeunits >= (uint32_t)Py_SIZE(code) || n_locals > (uint32_t)code->co_nlocals) {
+        PyErr_SetString(PyExc_ValueError, "invalid deopt frame dimensions");
+        return NULL;
+    }
+    uint32_t total_stack_slots = 0u;
+    for (uint32_t k = 0u; k < n_stack; ++k) {
+        const uint32_t add = stack[k].tag == V16_DEOPT_RANGE_ITER ? 2u : 1u;
+        if (total_stack_slots > UINT32_MAX - add) {
+            PyErr_SetString(PyExc_ValueError, "deopt stack size overflow");
+            return NULL;
+        }
+        total_stack_slots += add;
+    }
+    if (total_stack_slots > (uint32_t)code->co_stacksize) {
+        PyErr_SetString(PyExc_ValueError, "deopt stack exceeds code capacity");
+        return NULL;
+    }
+#ifdef Py_GIL_DISABLED
+    _Py_CODEUNIT *bc = _PyCode_GetTLBC(code);
+    if (bc == NULL) return NULL;
+    int32_t tlbc_idx = ((_PyThreadStateImpl *)ts)->tlbc_index;
+#else
+    _Py_CODEUNIT *bc = _PyCode_CODE(code);
+#endif
+    PyObject **bl = n_locals ? calloc(n_locals, sizeof(PyObject *)) : NULL;
+    PyObject **bs = n_stack ? calloc(n_stack, sizeof(PyObject *)) : NULL;
+    PyObject **bc_cells = code->co_nfreevars
+        ? calloc((size_t)code->co_nfreevars, sizeof(PyObject *))
+        : NULL;
+    if ((n_locals && bl == NULL) || (n_stack && bs == NULL) ||
+        (code->co_nfreevars && bc_cells == NULL)) {
+        PyErr_NoMemory();
+        goto fail;
+    }
+    for (uint32_t i = 0u; i < n_locals; ++i) {
+        bl[i] = box_deopt_slot(&locals[i]);
+        if (bl[i] == NULL && locals[i].tag != V16_DEOPT_NULL) goto fail;
+    }
+    for (uint32_t k = 0u; k < n_stack; ++k) {
+        bs[k] = box_deopt_slot(&stack[k]);
+        if (bs[k] == NULL && stack[k].tag != V16_DEOPT_NULL) goto fail;
+    }
+    if (code->co_nfreevars > 0) {
+        PyObject *closure;
+#ifdef Py_GIL_DISABLED
+        Py_BEGIN_CRITICAL_SECTION(func);
+#endif
+        closure = Py_XNewRef(((PyFunctionObject *)func)->func_closure);
+#ifdef Py_GIL_DISABLED
+        Py_END_CRITICAL_SECTION();
+#endif
+        if (closure == NULL || !PyTuple_CheckExact(closure) ||
+            PyTuple_GET_SIZE(closure) != code->co_nfreevars) {
+            Py_XDECREF(closure);
+            PyErr_SetString(PyExc_ValueError, "invalid function closure for deopt frame");
+            goto fail;
+        }
+        for (Py_ssize_t j = 0; j < code->co_nfreevars; ++j)
+            bc_cells[j] = Py_NewRef(PyTuple_GET_ITEM(closure, j));
+        Py_DECREF(closure);
+    }
+    _PyInterpreterFrame *frame = _PyThreadState_PushFrame(ts, (size_t)code->co_framesize);
+    if (frame == NULL) goto fail;
+    _PyFrame_Initialize(ts, frame, PyStackRef_FromPyObjectNew(func), NULL, code, 0, NULL);
+    for (uint32_t i = 0u; i < n_locals; ++i)
+        frame->localsplus[i] = bl[i] ? PyStackRef_FromPyObjectSteal(bl[i]) : PyStackRef_NULL;
+    for (Py_ssize_t j = 0; j < code->co_nfreevars; ++j)
+        frame->localsplus[code->co_nlocals + j] = PyStackRef_FromPyObjectSteal(bc_cells[j]);
+    _PyStackRef *sp = frame->localsplus + code->co_nlocalsplus;
+    for (uint32_t k = 0u; k < n_stack; ++k) {
+        *sp++ = bs[k] ? PyStackRef_FromPyObjectSteal(bs[k]) : PyStackRef_NULL;
+        if (stack[k].tag == V16_DEOPT_RANGE_ITER) *sp++ = PyStackRef_NULL;
+    }
+    frame->stackpointer = sp;
+    frame->instr_ptr = bc + pc_codeunits;
+#ifdef Py_GIL_DISABLED
+    frame->tlbc_index = tlbc_idx;
+#endif
+    free(bl);
+    free(bs);
+    free(bc_cells);
+    return _PyEval_EvalFrameDefault(ts, frame, 0);
+
+fail:
+    if (bl != NULL)
+        for (uint32_t i = 0u; i < n_locals; ++i) Py_XDECREF(bl[i]);
+    if (bs != NULL)
+        for (uint32_t k = 0u; k < n_stack; ++k) Py_XDECREF(bs[k]);
+    if (bc_cells != NULL)
+        for (Py_ssize_t j = 0; j < code->co_nfreevars; ++j) Py_XDECREF(bc_cells[j]);
+    free(bl);
+    free(bs);
+    free(bc_cells);
+    return NULL;
 }
