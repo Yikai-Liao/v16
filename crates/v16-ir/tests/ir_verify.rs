@@ -277,3 +277,26 @@ fn exp_copysign_purity_eval_and_tuple_verifier() {
         EvalVal::Single(_) => panic!("expected tuple"),
     }
 }
+
+#[test]
+fn py_hypot_matches_cpython_315_bits() {
+    let cases = [
+        (667.0 * 0.0001, 0.5, 0x3fe02448db0ef503),
+        (1112.0 * 0.0001, 0.5, 0x3fe064133cc56f89),
+        (5e-324, 0.5, 0x3fe0000000000000),
+        (f64::MAX, 0.0, 0x7fefffffffffffff),
+        (0.6, 0.8, 1.0f64.to_bits()),
+        (
+            1.0 + f64::EPSILON,
+            f64::from_bits((1023u64 - 26) << 52),
+            0x3ff0000000000001,
+        ),
+        (0.0109, 0.5, 0x3fe000f9220e75bb),
+    ];
+    for (x, y, expected) in cases {
+        assert_eq!(v16_ir::py_hypot_f64(x, y).to_bits(), expected);
+    }
+    assert_eq!(v16_ir::py_hypot_f64(-0.0, -0.0).to_bits(), 0.0f64.to_bits());
+    assert_eq!(v16_ir::py_hypot_f64(f64::INFINITY, f64::NAN), f64::INFINITY);
+    assert!(v16_ir::py_hypot_f64(f64::NAN, 1.0).is_nan());
+}
