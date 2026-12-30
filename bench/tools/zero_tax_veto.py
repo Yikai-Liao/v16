@@ -46,6 +46,7 @@ def measure(workload, enabled, batch, cpu):
     if cpu is not None:
         os.sched_setaffinity(0, {cpu})
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'python'))
+    import types
     import v16
     from suites.zero_tax_lifecycle import kw_chain, short_chain
     fn = {'uncompiled_leaf_exact': short_chain, 'uncompiled_kw_defaults': kw_chain}[workload]
@@ -53,20 +54,44 @@ def measure(workload, enabled, batch, cpu):
         v16.enable(warmup=2)
     else:
         v16.disable()
+    if enabled:
+        # Gate (a): a genuinely cold single-call function (calls < warmup) must incur zero compilation from call #0.
+        cold_fn = types.FunctionType((lambda x: x + 1).__code__.replace(), {})
+        cold_before = v16.stats()
+        assert cold_fn(41) == 42
+        cold_after = v16.stats()
+        for key in REQUIRED_ZERO_TAX_KEYS:
+            if key not in cold_before:
+                raise KeyError(f'zero_tax_veto missing required pre-call stats key: {key!r}')
+            if key not in cold_after:
+                raise KeyError(f'zero_tax_veto missing required post-call stats key: {key!r}')
+            assert cold_after[key] == cold_before[key], ('cold_single_call', key, cold_before[key], cold_after[key])
+        cold_info = v16.inspect(cold_fn)
+        assert cold_info['compiled'] is False and cold_info['native_ok_returns'] == 0, cold_info
+        assert cold_info['stock_fallbacks'] == 0, cold_info
     before = v16.stats()
     fn(1)
+    after_warm = v16.stats()
     start = time.perf_counter_ns()
     for i in range(batch):
         result = fn(i + 1)
     elapsed = time.perf_counter_ns() - start
     after = v16.stats()
     if enabled:
+        info = v16.inspect(fn)
+        assert info['compiled'] is False and info['native_ok_returns'] == 0, (workload, info)
+        assert info['vectorcall_bound'] is False, (workload, info)
+        # Gate (b): kw_chain forbids any compilation from call #0; short_chain legitimately warms inner LEAVES
+        # during fn(1), so enforce zero compilation across the entire timed batch and zero target compilation.
+        check_before = before if workload == 'uncompiled_kw_defaults' else after_warm
         for key in REQUIRED_ZERO_TAX_KEYS:
-            if key not in before:
+            if key not in check_before:
                 raise KeyError(f'zero_tax_veto missing required pre-call stats key: {key!r}')
             if key not in after:
                 raise KeyError(f'zero_tax_veto missing required post-call stats key: {key!r}')
-            assert after[key] == before[key], (key, before[key], after[key])
+            assert after[key] == check_before[key], (workload, key, check_before[key], after[key])
+        # Verify zero repeated stock_fallbacks after the single rejected warmup attempt.
+        assert info['stock_fallbacks'] <= 1, (workload, info)
     return {'ns': elapsed / batch, 'result': result}
 
 

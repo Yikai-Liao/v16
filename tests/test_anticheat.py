@@ -350,7 +350,20 @@ class TestAntiCheatGates(unittest.TestCase):
                 if isinstance(row, dict) and row.get("op"):
                     emitted.add(row["op"])
 
-        required_live = {"constant", "unary", "binary", "compare", "region_branch", "region_jump", "safepoint_poll", "deopt_continue"}
+        # deopt_continue is synthesized only when project_opt_graph receives a cold-block mask
+        # (verified in test_prim.cpp); lift_py315 currently emits implicit deopt guards + live overflow proof below.
+        required_live = {
+            "constant",
+            "unary",
+            "binary",
+            "divmod_floor",
+            "compare",
+            "guard_pred",
+            "call_frame_pure",
+            "region_branch",
+            "region_jump",
+            "safepoint_poll",
+        }
         missing = sorted(required_live - emitted)
         self.assertFalse(missing, f"missing live emitted ops {missing}; emitted={sorted(emitted)}")
 

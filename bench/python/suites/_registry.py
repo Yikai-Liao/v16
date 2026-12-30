@@ -203,6 +203,44 @@ def verification_indices(batch: int) -> list[int]:
     return sorted({0, batch - 1, *interior})
 
 
+_SUMMED_COMPILE_METRIC_KEYS = frozenset({
+    "rc_ops_elided",
+    "rc_ops_survived",
+    "virt_allocs_elided",
+    "virt_commits_emitted",
+    "guards_hoisted_licm",
+    "guards_in_loop",
+    "cutpoint_count",
+    "cutpoint_hits",
+    "resume_steps",
+})
+
+
+def _overlay_target_metrics(stats: dict, target_snaps: list[dict]) -> dict:
+    """Overlay per-target compile_metrics onto stats consistently across before/after snapshots."""
+    compiled = [
+        snap for snap in target_snaps
+        if snap["compiled"] and isinstance(snap["compile_metrics"], dict)
+    ]
+    if not compiled:
+        return stats
+    merged = dict(stats)
+    summed: dict[str, int] = {}
+    max_epoch = None
+    for snap in compiled:
+        metrics = snap["compile_metrics"]
+        merged.update(metrics)
+        for key in _SUMMED_COMPILE_METRIC_KEYS:
+            if key in metrics:
+                summed[key] = summed.get(key, 0) + metrics[key]
+        if snap["recompile_epoch"] is not None:
+            max_epoch = snap["recompile_epoch"] if max_epoch is None else max(max_epoch, snap["recompile_epoch"])
+    merged.update(summed)
+    if max_epoch is not None:
+        merged["recompile_epoch"] = max_epoch
+    return merged
+
+
 def _read_target_snapshot(runtime, targets) -> list[dict]:
     snaps = []
     for fn in targets:
@@ -354,10 +392,13 @@ class Kernel:
         if hasattr(self.target, "restore"):
             self.target.restore(batch)
         self.before = self.runtime.stats()
+        targets = getattr(self, "hot_targets", None) or ()
         self.before_targets = (
-            _read_target_snapshot(self.runtime, self.hot_targets)
+            _read_target_snapshot(self.runtime, targets)
             if self.mode == "v16" else []
         )
+        if self.mode == "v16":
+            self.before = _overlay_target_metrics(self.before, self.before_targets)
 
     def run_batch(self, batch):
         with self.context():
@@ -372,14 +413,12 @@ class Kernel:
                 expected = self.python(self.base + idx)
                 if canonical(expected) != canonical(self.outputs[idx]):
                     return benchkit.VerifyResult(False, "", error=f"{self.case.id}: seq={self.base + idx}")
+        targets = getattr(self, "hot_targets", None) or ()
+        before_targets = getattr(self, "before_targets", None) or ()
         after_targets = []
         if self.mode == "v16":
-            after_targets = _read_target_snapshot(self.runtime, self.hot_targets)
-            for snap in after_targets:
-                if snap["compiled"] and isinstance(snap["compile_metrics"], dict):
-                    after.update(snap["compile_metrics"])
-                    if snap["recompile_epoch"] is not None:
-                        after["recompile_epoch"] = snap["recompile_epoch"]
+            after_targets = _read_target_snapshot(self.runtime, targets)
+            after = _overlay_target_metrics(after, after_targets)
         if self.mode == "v16" and self.capabilities.prim_metrics:
             self.module.verify(self.case, self.before, after, self.capabilities)
         if self.case.lane == "py315t":
@@ -390,19 +429,19 @@ class Kernel:
             compiled_targets = sum(1 for snap in after_targets if snap["compiled"])
             target_native_ok_delta = sum(
                 max(0, aft["native_ok_returns"] - bef["native_ok_returns"])
-                for bef, aft in zip(self.before_targets, after_targets)
+                for bef, aft in zip(before_targets, after_targets)
             )
             target_native_calls_delta = sum(
                 max(0, aft["native_calls"] - bef["native_calls"])
-                for bef, aft in zip(self.before_targets, after_targets)
+                for bef, aft in zip(before_targets, after_targets)
             )
             target_stock_fallbacks_delta = sum(
                 max(0, aft["stock_fallbacks"] - bef["stock_fallbacks"])
-                for bef, aft in zip(self.before_targets, after_targets)
+                for bef, aft in zip(before_targets, after_targets)
             )
             target_deopt_exits_delta = sum(
                 max(0, aft["deopt_exits"] - bef["deopt_exits"])
-                for bef, aft in zip(self.before_targets, after_targets)
+                for bef, aft in zip(before_targets, after_targets)
             )
             unit_allocs_delta = max(0, int(after.get("unit_allocs", 0) -
                                            self.before.get("unit_allocs", 0)))

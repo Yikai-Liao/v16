@@ -87,6 +87,7 @@ struct lower_env {
     std::span<const direct_callee_desc> direct_callees{};
     const uint8_t*                      detached_flag_addr                   = nullptr;
     const uintptr_t*                    eval_breaker_addr                    = nullptr;
+    const uintptr_t*                    clean_eval_breaker_addr              = nullptr;
     uintptr_t                           clean_eval_breaker                   = 0;
     uint64_t (*box_int_fn)(int64_t)                                          = nullptr;
     uint64_t (*box_f64_fn)(double)                                           = nullptr;

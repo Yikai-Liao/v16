@@ -23,6 +23,22 @@ namespace v16::py::island {
 namespace {
 
 std::atomic<const uintptr_t*> g_primary_eval_breaker{nullptr};
+alignas(64) std::atomic<uintptr_t> g_clean_eval_breaker{0};
+static_assert(
+    std::atomic<uintptr_t>::is_always_lock_free && sizeof(std::atomic<uintptr_t>) == sizeof(uintptr_t)
+);
+
+bool has_active_or_registered_monitoring(PyThreadState* ts) noexcept {
+    if (!ts) return false;
+    if (ts->c_tracefunc != nullptr || ts->c_profilefunc != nullptr) return true;
+    if (!ts->interp) return false;
+    if (ts->interp->sys_tracing_threads != 0 || ts->interp->sys_profiling_threads != 0) return true;
+    for (size_t i = 0; i < _PY_MONITORING_UNGROUPED_EVENTS; ++i)
+        if (ts->interp->monitors.tools[i] != 0u) return true;
+    for (int tid = 0; tid < PY_MONITORING_TOOL_IDS; ++tid)
+        if (ts->interp->monitoring_tool_names[tid] != nullptr) return true;
+    return false;
+}
 
 PyObject* monitoring_disable_sentinel() noexcept {
     static PyMutex   mu{};
@@ -78,9 +94,13 @@ void init_eval_breaker_anchor() noexcept {
     );
 }
 
-const uintptr_t* eval_breaker_address(uintptr_t& out_clean) noexcept {
-    PyThreadState*   ts   = PyThreadState_GetUnchecked();
-    const uintptr_t* addr = g_primary_eval_breaker.load(std::memory_order_acquire);
+const uintptr_t* eval_breaker_address(
+    uintptr_t& out_clean, const uintptr_t** out_clean_addr
+) noexcept {
+    if (out_clean_addr) *out_clean_addr = nullptr;
+    PyThreadState*   ts      = PyThreadState_GetUnchecked();
+    const uintptr_t* primary = g_primary_eval_breaker.load(std::memory_order_acquire);
+    const uintptr_t* addr    = primary;
     if (!addr && ts) {
         // Fallback to interpreter-lifetime instrumentation_version so worker exit never dangles.
         addr = ts->interp ? &ts->interp->ceval.instrumentation_version : &ts->eval_breaker;
@@ -91,7 +111,26 @@ const uintptr_t* eval_breaker_address(uintptr_t& out_clean) noexcept {
     }
     const uintptr_t cur = _Py_atomic_load_uintptr_relaxed(const_cast<uintptr_t*>(addr));
     out_clean           = cur & ~static_cast<uintptr_t>(_PY_EVAL_EVENTS_MASK);
+    if (out_clean_addr && primary && addr == primary) {
+        sync_clean_eval_breaker();
+        if (!has_active_or_registered_monitoring(ts)
+            && g_clean_eval_breaker.load(std::memory_order_acquire) == out_clean)
+            *out_clean_addr = reinterpret_cast<const uintptr_t*>(&g_clean_eval_breaker);
+    }
     return addr;
+}
+
+void sync_clean_eval_breaker() noexcept {
+    const uintptr_t* addr = g_primary_eval_breaker.load(std::memory_order_acquire);
+    if (!addr) return;
+    const uintptr_t cur = _Py_atomic_load_uintptr_relaxed(const_cast<uintptr_t*>(addr));
+    if (cur == g_clean_eval_breaker.load(std::memory_order_relaxed)) return;
+    if ((cur & static_cast<uintptr_t>(_PY_EVAL_EVENTS_MASK)) != 0u) return;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    PyThreadState* ts = PyThreadState_GetUnchecked();
+    if (!ts || !ts->interp || has_active_or_registered_monitoring(ts)) return;
+    if (_Py_atomic_load_uintptr_relaxed(const_cast<uintptr_t*>(addr)) != cur) return;
+    g_clean_eval_breaker.store(cur, std::memory_order_release);
 }
 
 int handle_pending_eval() noexcept {

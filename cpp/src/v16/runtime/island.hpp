@@ -23,8 +23,13 @@ namespace v16::py::island {
 /// Anchor the interpreter's main-thread eval_breaker pointer so worker-thread compiles never dangle.
 void init_eval_breaker_anchor() noexcept;
 
-/// Return a lifetime-safe eval_breaker address and its masked clean baseline value.
-[[nodiscard]] const uintptr_t* eval_breaker_address(uintptr_t& out_clean) noexcept;
+/// Return a lifetime-safe eval_breaker address, its masked clean baseline, and optional dynamic baseline pointer.
+[[nodiscard]] const uintptr_t* eval_breaker_address(
+    uintptr_t& out_clean, const uintptr_t** out_clean_addr = nullptr
+) noexcept;
+
+/// Advance the shared clean eval_breaker baseline after monitoring detaches completely.
+void sync_clean_eval_breaker() noexcept;
 
 /// Run CPython pending signals, GC, GIL drop, and async exception checks on the current thread.
 [[nodiscard]] int handle_pending_eval() noexcept;

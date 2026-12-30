@@ -324,7 +324,8 @@ prim::lower_env make_py_lower_env(PyDeoptContext* ow) noexcept {
     env.unbox_f64_fn         = py_unbox_f64;
     env.on_deopt_spill_frame = py_on_deopt_spill_frame;
     env.deopt_ctx            = ow;
-    env.eval_breaker_addr    = island::eval_breaker_address(env.clean_eval_breaker);
+    env.eval_breaker_addr
+        = island::eval_breaker_address(env.clean_eval_breaker, &env.clean_eval_breaker_addr);
     return env;
 }
 

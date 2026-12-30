@@ -875,10 +875,16 @@ struct lower_ctx {
             if (!env.eval_breaker_addr) return fail("MISSING_EVAL_BREAKER");
             const uint16_t ci  = p.add_const_u64(fn_u64(env.eval_breaker_addr), "eval_breaker");
             const uint16_t cur = p.ld_i64(p.ld_cp(ci), 0), cold = req_deopt(n.aux_id);
-            if (env.clean_eval_breaker == 0u)
+            if (env.clean_eval_breaker_addr) {
+                const uint16_t bi = p.add_const_u64(
+                    fn_u64(env.clean_eval_breaker_addr), "clean_eval_breaker"
+                );
+                p.br_cmp(CondCode::Ne, cur, p.ld_i64(p.ld_cp(bi), 0), cold);
+            } else if (env.clean_eval_breaker == 0u) {
                 p.br_nz(cur, cold);
-            else
+            } else {
                 p.br_cmp(CondCode::Ne, cur, p.imm_i64(int64_t(env.clean_eval_breaker)), cold);
+            }
             return true;
         }
         case prim_op::deopt_continue: return p.jmp(req_deopt(n.aux_id, n.subop)), true;

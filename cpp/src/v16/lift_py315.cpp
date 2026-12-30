@@ -356,9 +356,10 @@ struct Lifter {
         if (tag < 1 || tag > 14 || count != (tag >= 13 ? 2u : 1u)) return false;
         StackVal args[2]{};
         for (size_t i = count; i-- > 0;) args[i] = pop(st);
-        if (!st.stack.empty() && unsigned(st.stack.back()) == 160) (void)pop(st);
+        const bool method_null = !st.stack.empty() && unsigned(st.stack.back()) == 160;
+        if (method_null) (void)pop(st);
         (void)pop(st);
-        if (!st.stack.empty() && unsigned(st.stack.back()) == 160) (void)pop(st);
+        if (!method_null && !st.stack.empty() && unsigned(st.stack.back()) == 160) (void)pop(st);
         for (unsigned i = 0; i < count; ++i)
             if (args[i].rep != R::i64 && args[i].rep != R::f64 && args[i].rep != R::bool_)
                 return false;
@@ -649,7 +650,8 @@ struct Lifter {
             return ok && !((a & 1u) && unsigned(st.stack.back()) == 159u);
         }
         case LOAD_ATTR: {
-            if ((a & 1u) || st.stack.empty() || unsigned(st.stack.back()) != 159u || !pinned_const
+            const bool method_form = (a & 1u) != 0u;
+            if (st.stack.empty() || unsigned(st.stack.back()) != 159u || !pinned_const
                 || !PyModule_CheckExact(pinned_const))
                 return false;
             (void)pop(st);
@@ -672,9 +674,16 @@ struct Lifter {
                     cp
                 );
             }
-            return watched_load(
-                st, PyModule_GetDict(pinned_const), PyTuple_GET_ITEM(co->co_names, idx)
-            );
+            if (!watched_load(
+                    st, PyModule_GetDict(pinned_const), PyTuple_GET_ITEM(co->co_names, idx)
+                ))
+                return false;
+            if (method_form) {
+                const auto cr = unsigned(st.stack.back());
+                if (cr < 132u || cr > 142u) return false;
+                return push(st, {}, R(160));
+            }
+            return true;
         }
         case PUSH_NULL: return push(st, {}, R(160));
         case CALL: return numeric_call(ins, st);

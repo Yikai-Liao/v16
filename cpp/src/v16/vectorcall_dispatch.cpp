@@ -8,6 +8,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "runtime/island.hpp"
 #include "runtime_bridge.hpp"
 #include "substrate/abi.hpp"
 #include "substrate/prim/lower.hpp"
@@ -582,6 +583,7 @@ PyObject* jit_vectorcall_meta(
 
     bool attempted = false;
     bool detached  = false;
+    island::sync_clean_eval_breaker();
     if (PyObject* result = try_run_monomorphic(meta, args, nargs, attempted, detached))
         return result;
     if (detached) return meta->stock_vectorcall(callable, args, nargsf, kwnames);

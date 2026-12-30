@@ -127,31 +127,49 @@ class TestKernelCohortTelemetry(unittest.TestCase):
         def target(value):
             return value * 2
 
+        def inner_a(value):
+            return value + 1
+
+        def inner_b(value):
+            return value + 2
+
         class Runtime:
-            def __init__(self, stats):
+            def __init__(self, stats, per_fn):
                 self._stats = stats
+                self._per_fn = per_fn
 
             def stats(self):
                 return self._stats
 
             def inspect(self, fn):
-                return {"compiled": self._stats.get("inspect_compiled", True)}
+                return self._per_fn[fn]
 
             def disabled(self):
                 return contextlib.nullcontext()
 
+        def snap(compiled, calls):
+            return {
+                "compiled": compiled,
+                "native_calls": calls,
+                "native_ok_returns": calls,
+                "deopt_exits": 0,
+                "stock_fallbacks": 0,
+                "compile_metrics": None,
+                "recompile_epoch": None,
+            }
+
         def verify(native_calls_after):
             kernel = suite_registry.Kernel.__new__(suite_registry.Kernel)
-            kernel.runtime = Runtime({
-                "compiled_functions": 1,
-                "native_calls": native_calls_after,
-                "inspect_compiled": True,
-                "unit_allocs": 14,
-            })
+            kernel.runtime = Runtime(
+                {"compiled_functions": 1, "native_calls": native_calls_after, "unit_allocs": 14},
+                {target: snap(True, native_calls_after)},
+            )
             kernel.case = types.SimpleNamespace(lane="py315", id="telemetry/probe/pr_core@serial")
             kernel.mode = "v16"
             kernel.compile_stats = {}
             kernel.capabilities = types.SimpleNamespace(prim_metrics=False)
+            kernel.hot_targets = [target]
+            kernel.before_targets = [snap(True, 40)]
             kernel.before = {"compiled_functions": 0, "native_calls": 40, "unit_allocs": 10}
             kernel.python = target
             kernel.base = 5
@@ -172,18 +190,41 @@ class TestKernelCohortTelemetry(unittest.TestCase):
         self.assertEqual(active["execution_tier"], 1.0)
         self.assertEqual(active["fallback"], 0.0)
 
-        # The outer target can remain uncompiled while a compiled inner callee executes.
+        # Uncompiled outer target without compiled inner targets must stay honest (fallback=1).
         kernel = suite_registry.Kernel.__new__(suite_registry.Kernel)
-        kernel.runtime = Runtime({
-            "compiled_functions": 2,
-            "native_calls": 43,
-            "unit_allocs": 14,
-            "inspect_compiled": False,
-        })
+        kernel.runtime = Runtime(
+            {"compiled_functions": 2, "native_calls": 43, "unit_allocs": 14},
+            {target: snap(False, 0)},
+        )
+        kernel.case = types.SimpleNamespace(lane="py315", id="telemetry/uncompiled/pr_core@serial")
+        kernel.mode = "v16"
+        kernel.compile_stats = {}
+        kernel.capabilities = types.SimpleNamespace(prim_metrics=False)
+        kernel.hot_targets = [target]
+        kernel.before_targets = [snap(False, 0)]
+        kernel.before = {"compiled_functions": 1, "native_calls": 40, "unit_allocs": 10}
+        kernel.python = target
+        kernel.base = 5
+        kernel.outputs = [target(5), target(6), target(7)]
+        kernel.digest = "uncompiled"
+        uncompiled = kernel.verify(3).aux
+        self.assertEqual(uncompiled["compiled_functions"], 0.0)
+        self.assertEqual(uncompiled["native_calls"], 0.0)
+        self.assertEqual(uncompiled["execution_tier"], 0.0)
+        self.assertEqual(uncompiled["fallback"], 1.0)
+
+        # The outer target can remain uncompiled while tracked compiled inner callees execute.
+        kernel = suite_registry.Kernel.__new__(suite_registry.Kernel)
+        kernel.runtime = Runtime(
+            {"compiled_functions": 2, "native_calls": 43, "unit_allocs": 14},
+            {target: snap(False, 0), inner_a: snap(True, 22), inner_b: snap(True, 21)},
+        )
         kernel.case = types.SimpleNamespace(lane="py315", id="telemetry/inner/pr_core@serial")
         kernel.mode = "v16"
         kernel.compile_stats = {}
         kernel.capabilities = types.SimpleNamespace(prim_metrics=False)
+        kernel.hot_targets = [target, inner_a, inner_b]
+        kernel.before_targets = [snap(False, 0), snap(True, 20), snap(True, 20)]
         kernel.before = {"compiled_functions": 1, "native_calls": 40, "unit_allocs": 10}
         kernel.python = target
         kernel.base = 5
@@ -2046,6 +2087,74 @@ class TestV16Conformance(unittest.TestCase):
             sys.monitoring.free_tool_id(tool)
         self.assertEqual(err, [])
         self.assertGreater(len(hits), 0)
+
+    def test_load_attr_method_form_math_libm_parity(self):
+        v16.enable(warmup=2)
+
+        def def_sqrt(x):
+            return math.sqrt(x)
+
+        def def_nested(x):
+            return float(math.sin(math.sqrt(x)))
+
+        ns = {"math": math}
+        exec("def exec_sqrt(x):\n    return math.sqrt(x)\n", ns)
+        exec("def exec_nested(x):\n    return float(math.sin(math.sqrt(x)))\n", ns)
+        for fn in (def_sqrt, ns["exec_sqrt"], def_nested, ns["exec_nested"]):
+            for _ in range(4):
+                got = fn(2.25)
+            with v16.disabled():
+                exp = fn(2.25)
+            self.assertEqual(got, exp)
+            info = v16.inspect(fn)
+            self.assertTrue(info["compiled"], fn.__name__)
+            self.assertGreater(info["native_ok_returns"], 0, fn.__name__)
+            for arch in ("arm64", "x86_64"):
+                dr = v16.debug.dry_run(fn, (2.25,), arch=arch)
+                self.assertTrue(dr["ok"], (fn.__name__, arch, dr.get("error")))
+                self.assertTrue(
+                    all(row.get("asm") != "nop" for row in dr["ir_asm_map"]),
+                    (fn.__name__, arch),
+                )
+
+    def test_monitoring_detach_preserves_compiled_loops(self):
+        v16.enable(warmup=2)
+
+        def hot_sum(n):
+            acc = 0
+            for i in range(n):
+                acc += (i * 3) ^ (i >> 1)
+            return acc
+
+        for _ in range(4):
+            hot_sum(64)
+        pre = v16.inspect(hot_sum)
+        self.assertTrue(pre["compiled"])
+        self.assertEqual(pre["deopt_exits"], 0)
+        self.assertEqual(pre["compile_metrics"]["cutpoint_hits"], 0)
+
+        tool = sys.monitoring.PROFILER_ID
+        sys.monitoring.use_tool_id(tool, "v16-detach-test")
+        try:
+            sys.monitoring.register_callback(tool, sys.monitoring.events.LINE, lambda *a: sys.monitoring.DISABLE)
+            sys.monitoring.set_local_events(tool, hot_sum.__code__, sys.monitoring.events.LINE)
+            hot_sum(16)
+        finally:
+            sys.monitoring.set_local_events(tool, hot_sum.__code__, 0)
+            sys.monitoring.register_callback(tool, sys.monitoring.events.LINE, None)
+            sys.monitoring.free_tool_id(tool)
+
+        mid = v16.inspect(hot_sum)
+        deopt_mid = mid["deopt_exits"]
+        cp_mid = mid["compile_metrics"]["cutpoint_hits"]
+        ok_mid = mid["native_ok_returns"]
+        for _ in range(4):
+            hot_sum(64)
+        post = v16.inspect(hot_sum)
+        self.assertTrue(post["compiled"])
+        self.assertEqual(post["deopt_exits"], deopt_mid)
+        self.assertEqual(post["compile_metrics"]["cutpoint_hits"], cp_mid)
+        self.assertGreaterEqual(post["native_ok_returns"], ok_mid + 4)
 
 
 if __name__ == "__main__":
