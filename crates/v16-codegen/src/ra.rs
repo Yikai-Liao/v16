@@ -2,14 +2,15 @@
 //! Architecture-independent `regalloc2` adapter, critical-edge splitting, and checker.
 
 use regalloc2::{
-    Allocation, Block, Edit, Function, Inst, InstRange, Operand, Output, PReg, PRegSet, RegClass,
+    Block, Edit, Function, Inst, InstRange, Operand, Output, PReg, PRegSet, RegClass,
     RegallocOptions, VReg,
 };
-use v16_ir::{BlockId, EntityRef, PrimGraph, PrimOp, Terminator, UnaryOp, ValType, ValueId};
+use v16_ir::{BlockId, EntityRef, PrimGraph, PrimOp, Terminator, ValType, ValueId};
 
 use crate::isa::{CodegenError, TargetIsa};
 
 /// Register-allocated instruction paired with the operand representation type needed by emitters.
+#[derive(Clone, Copy)]
 pub enum RaInst {
     Op { op: PrimOp, op_ty: ValType },
     Jump(usize),
@@ -52,14 +53,16 @@ pub(crate) fn preg_set(class: RegClass, regs: &[u8]) -> PRegSet {
     set
 }
 
+pub(crate) fn preg_sets(ints: &[u8], floats: &[u8]) -> PRegSet {
+    let mut set = preg_set(RegClass::Int, ints);
+    set.union_from(preg_set(RegClass::Float, floats));
+    set
+}
+
 fn op_operand_type(graph: &PrimGraph, op: PrimOp, res: Option<(ValueId, ValType)>) -> ValType {
-    match op {
-        PrimOp::Param { .. } => res.expect("param result").1,
-        PrimOp::Constant { val } => val.ty(),
-        PrimOp::Unary { val, .. } | PrimOp::Cast { val, .. } => graph.value_types[val],
-        PrimOp::Binary { lhs, .. } | PrimOp::Compare { lhs, .. } => graph.value_types[lhs],
-        PrimOp::SafepointPoll {} => ValType::I64,
-    }
+    op.uses()[0]
+        .map(|u| graph.value_types[u])
+        .unwrap_or_else(|| res.map_or(ValType::I64, |(_, ty)| ty))
 }
 
 impl RaFunc {
@@ -71,21 +74,12 @@ impl RaFunc {
 
         let mut raw_preds = vec![0usize; nb];
         for blk in graph.blocks.values() {
-            match &blk.term {
-                Terminator::Jump { target, .. } => raw_preds[target.index()] += 1,
-                Terminator::BranchIf {
-                    then_bb, else_bb, ..
-                } => {
-                    raw_preds[then_bb.index()] += 1;
-                    raw_preds[else_bb.index()] += 1;
-                }
-                Terminator::Return(_) | Terminator::ReturnPair(..) | Terminator::Deopt { .. } => {}
+            for (tgt, _) in blk.term.succs().into_iter().flatten() {
+                raw_preds[tgt.index()] += 1;
             }
         }
 
-        let mut insts = Vec::new();
-        let mut operands = Vec::new();
-        let mut clobbers = Vec::new();
+        let (mut insts, mut operands, mut clobbers) = (Vec::new(), Vec::new(), Vec::new());
         let mut blocks: Vec<RaBlock> = (0..nb)
             .map(|i| RaBlock {
                 range: InstRange::new(Inst::new(0), Inst::new(0)),
@@ -100,6 +94,12 @@ impl RaFunc {
             })
             .collect();
         let mut trampolines: Vec<(usize, Vec<VReg>)> = Vec::new();
+        let mut push_inst =
+            |insts: &mut Vec<RaInst>, ri: RaInst, ops: Vec<Operand>, clob: PRegSet| {
+                insts.push(ri);
+                operands.push(ops);
+                clobbers.push(clob);
+            };
 
         for (bid, blk) in graph.blocks.iter() {
             let bi = bid.index();
@@ -107,67 +107,41 @@ impl RaFunc {
             for &iid in &blk.insts {
                 let inst = &graph.insts[iid];
                 let op = inst.op;
-                let res = inst.result;
-                let op_ty = op_operand_type(graph, op, res);
-                let mut ops = Vec::new();
-                let mut clob = PRegSet::empty();
-                match op {
-                    PrimOp::Param { .. } | PrimOp::Constant { .. } | PrimOp::SafepointPoll {} => {
-                        if let Some((dst, _)) = res {
-                            ops.push(Operand::reg_def(vr(dst)));
-                        }
-                    }
-                    PrimOp::Unary {
-                        op: UnaryOp::Math(_),
-                        val,
-                    } => {
-                        let (dst, _) = res.expect("math unary result");
-                        ops.push(Operand::reg_fixed_def(vr(dst), fp0));
-                        ops.push(Operand::reg_fixed_use(vr(val), fp0));
-                        clob = call_clobbers;
-                    }
-                    PrimOp::Unary {
-                        op: UnaryOp::Neg | UnaryOp::Abs | UnaryOp::BitNot,
-                        val,
-                    }
-                    | PrimOp::Cast { val, .. } => {
-                        let (dst, _) = res.expect("unary/cast result");
-                        ops.push(Operand::reg_def(vr(dst)));
-                        ops.push(Operand::reg_use(vr(val)));
-                    }
-                    PrimOp::Binary { lhs, rhs, .. } => {
-                        let (dst, _) = res.expect("binary result");
-                        if I::calls_runtime(op, op_ty) {
-                            ops.push(Operand::reg_fixed_def(vr(dst), fp0));
-                            ops.push(Operand::reg_fixed_use(vr(lhs), fp0));
-                            ops.push(Operand::reg_fixed_use(vr(rhs), fp1));
-                            clob = call_clobbers;
-                        } else {
-                            ops.push(Operand::reg_def(vr(dst)));
-                            ops.push(Operand::reg_use(vr(lhs)));
-                            ops.push(Operand::reg_use(vr(rhs)));
-                        }
-                    }
-                    PrimOp::Compare { lhs, rhs, .. } => {
-                        let (dst, _) = res.expect("compare result");
-                        ops.push(Operand::reg_def(vr(dst)));
-                        ops.push(Operand::reg_use(vr(lhs)));
-                        ops.push(Operand::reg_use(vr(rhs)));
-                    }
+                let op_ty = op_operand_type(graph, op, inst.result);
+                let calls = I::calls_runtime(op, op_ty);
+                let mut ops = Vec::with_capacity(3);
+                if let Some((dst, _)) = inst.result {
+                    ops.push(if calls {
+                        Operand::reg_fixed_def(vr(dst), fp0)
+                    } else {
+                        Operand::reg_def(vr(dst))
+                    });
                 }
-                insts.push(RaInst::Op { op, op_ty });
-                operands.push(ops);
-                clobbers.push(clob);
+                for (idx, u) in op.uses().into_iter().flatten().enumerate() {
+                    ops.push(if calls {
+                        Operand::reg_fixed_use(vr(u), if idx == 0 { fp0 } else { fp1 })
+                    } else {
+                        Operand::reg_use(vr(u))
+                    });
+                }
+                push_inst(
+                    &mut insts,
+                    RaInst::Op { op, op_ty },
+                    ops,
+                    if calls {
+                        call_clobbers
+                    } else {
+                        PRegSet::empty()
+                    },
+                );
             }
-            match &blk.term {
+            let (term_inst, term_ops) = match &blk.term {
                 Terminator::Jump { target, args } => {
                     blocks[bi].succs.push(Block::new(target.index()));
                     blocks[bi]
                         .edge_args
                         .push(args.iter().copied().map(vr).collect());
-                    insts.push(RaInst::Jump(target.index()));
-                    operands.push(Vec::new());
-                    clobbers.push(PRegSet::empty());
+                    (RaInst::Jump(target.index()), Vec::new())
                 }
                 Terminator::BranchIf {
                     cond,
@@ -193,37 +167,33 @@ impl RaFunc {
                         .succs
                         .extend([Block::new(t_id), Block::new(e_id)]);
                     blocks[bi].edge_args.extend([t_args, e_args]);
-                    insts.push(RaInst::BranchIf {
-                        then_bb: t_id,
-                        else_bb: e_id,
-                    });
-                    operands.push(vec![Operand::reg_use(vr(*cond))]);
-                    clobbers.push(PRegSet::empty());
+                    (
+                        RaInst::BranchIf {
+                            then_bb: t_id,
+                            else_bb: e_id,
+                        },
+                        vec![Operand::reg_use(vr(*cond))],
+                    )
                 }
-                Terminator::Return(v) => {
-                    insts.push(RaInst::Return);
-                    operands.push(vec![Operand::reg_use(vr(*v))]);
-                    clobbers.push(PRegSet::empty());
-                }
-                Terminator::ReturnPair(a, b) => {
-                    insts.push(RaInst::ReturnPair);
-                    operands.push(vec![Operand::reg_use(vr(*a)), Operand::reg_use(vr(*b))]);
-                    clobbers.push(PRegSet::empty());
-                }
-                Terminator::Deopt { .. } => {
-                    insts.push(RaInst::Deopt);
-                    operands.push(Vec::new());
-                    clobbers.push(PRegSet::empty());
-                }
-            }
+                Terminator::Return(v) => (RaInst::Return, vec![Operand::reg_use(vr(*v))]),
+                Terminator::ReturnPair(a, b) => (
+                    RaInst::ReturnPair,
+                    vec![Operand::reg_use(vr(*a)), Operand::reg_use(vr(*b))],
+                ),
+                Terminator::Deopt { .. } => (RaInst::Deopt, Vec::new()),
+            };
+            push_inst(&mut insts, term_inst, term_ops, PRegSet::empty());
             blocks[bi].range = InstRange::new(Inst::new(start), Inst::new(insts.len()));
         }
 
         for (target, args) in trampolines {
             let start = insts.len();
-            insts.push(RaInst::Jump(target));
-            operands.push(Vec::new());
-            clobbers.push(PRegSet::empty());
+            push_inst(
+                &mut insts,
+                RaInst::Jump(target),
+                Vec::new(),
+                PRegSet::empty(),
+            );
             blocks.push(RaBlock {
                 range: InstRange::new(Inst::new(start), Inst::new(insts.len())),
                 succs: vec![Block::new(target)],
@@ -302,7 +272,11 @@ impl Function for RaFunc {
 
 pub(crate) fn used_callee_saves(out: &Output, ids: &[u8]) -> Vec<u8> {
     let mut used = Vec::new();
-    let mut mark = |a: Allocation| {
+    let edit_allocs = out
+        .edits
+        .iter()
+        .flat_map(|(_, Edit::Move { from, to })| [*from, *to]);
+    for a in out.allocs.iter().copied().chain(edit_allocs) {
         if let Some(p) = a.as_reg()
             && p.class() == RegClass::Int
         {
@@ -311,13 +285,6 @@ pub(crate) fn used_callee_saves(out: &Output, ids: &[u8]) -> Vec<u8> {
                 used.push(hw);
             }
         }
-    };
-    for &a in &out.allocs {
-        mark(a);
-    }
-    for (_, Edit::Move { from, to }) in &out.edits {
-        mark(*from);
-        mark(*to);
     }
     used.sort_unstable();
     used

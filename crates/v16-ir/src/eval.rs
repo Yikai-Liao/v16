@@ -53,14 +53,18 @@ pub fn eval_reference_checked(
     let mut vals = vec![None::<Val>; graph.value_types.len()];
     let (mut cur, mut steps) = (graph.entry, 0usize);
     let get = |vals: &[Option<Val>], v: ValueId| vals[v.index()].expect("defined value");
+    let mut tick = || {
+        if steps >= step_limit {
+            return Err(EvalExit::StepLimit);
+        }
+        steps += 1;
+        Ok(())
+    };
 
     loop {
         let blk = &graph.blocks[cur];
         for &iid in &blk.insts {
-            if steps >= step_limit {
-                return Err(EvalExit::StepLimit);
-            }
-            steps += 1;
+            tick()?;
             let inst = &graph.insts[iid];
             let res = match inst.op {
                 PrimOp::Param { index } => Some(args[usize::from(index)]),
@@ -92,10 +96,7 @@ pub fn eval_reference_checked(
                 vals[v.index()] = Some(r);
             }
         }
-        if steps >= step_limit {
-            return Err(EvalExit::StepLimit);
-        }
-        steps += 1;
+        tick()?;
         let (next, out_args): (BlockId, &[ValueId]) = match &blk.term {
             Terminator::Jump { target, args } => (*target, args),
             Terminator::BranchIf {

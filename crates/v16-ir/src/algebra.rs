@@ -63,8 +63,7 @@ impl UnaryOp {
     /// Single-authority typing rule for unary operators.
     pub const fn result_type(self, operand: ValType) -> Result<ValType, &'static str> {
         match (self, operand) {
-            (Self::Neg | Self::Abs, ValType::I64) => Ok(ValType::I64),
-            (Self::Neg | Self::Abs, ValType::F64) => Ok(ValType::F64),
+            (Self::Neg | Self::Abs, ValType::I64 | ValType::F64) => Ok(operand),
             (Self::BitNot, ValType::I64) => Ok(ValType::I64),
             (Self::Math(_), ValType::F64) => Ok(ValType::F64),
             (Self::Neg | Self::Abs, ValType::Bool) => Err("neg/abs expects i64 or f64"),
@@ -111,22 +110,14 @@ impl BinaryOp {
 
     /// Single-authority typing rule for binary operators.
     pub const fn result_type(self, lhs: ValType, rhs: ValType) -> Result<ValType, &'static str> {
-        let same = matches!(
-            (lhs, rhs),
-            (ValType::I64, ValType::I64)
-                | (ValType::F64, ValType::F64)
-                | (ValType::Bool, ValType::Bool)
-        );
-        if !same {
+        if lhs as u8 != rhs as u8 {
             return Err("binary op requires matching operand types");
         }
         match (self, lhs) {
-            (Self::Add | Self::Sub | Self::Mul | Self::FloorDiv | Self::Mod, ValType::I64) => {
-                Ok(ValType::I64)
-            }
-            (Self::Add | Self::Sub | Self::Mul | Self::FloorDiv | Self::Mod, ValType::F64) => {
-                Ok(ValType::F64)
-            }
+            (
+                Self::Add | Self::Sub | Self::Mul | Self::FloorDiv | Self::Mod,
+                ValType::I64 | ValType::F64,
+            ) => Ok(lhs),
             (Self::Div | Self::Math(_), ValType::F64) => Ok(ValType::F64),
             (Self::BitAnd | Self::BitOr | Self::BitXor | Self::Shl | Self::Shr, ValType::I64) => {
                 Ok(ValType::I64)
@@ -202,9 +193,7 @@ impl CmpPred {
 /// Single-authority typing rule for `PrimOp::Cast`.
 pub const fn cast_result_type(from: ValType, to: ValType) -> Result<ValType, &'static str> {
     match (from, to) {
-        (ValType::I64, ValType::F64) => Ok(ValType::F64),
-        (ValType::F64, ValType::I64) => Ok(ValType::I64),
-        (ValType::Bool, ValType::I64) => Ok(ValType::I64),
+        (ValType::I64, ValType::F64) | (ValType::F64 | ValType::Bool, ValType::I64) => Ok(to),
         _ => Err("unsupported cast pair"),
     }
 }

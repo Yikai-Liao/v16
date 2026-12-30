@@ -4,7 +4,7 @@
 use cranelift_entity::PrimaryMap;
 
 use crate::algebra::{BinaryOp, CmpPred, UnaryOp, cast_result_type};
-use crate::op::{PrimOp, PrimVisitor};
+use crate::op::PrimOp;
 use crate::rep::{BlockId, ConstVal, InstId, ValType, ValueId};
 
 /// SSA instruction pairing an orthogonal operation with its optional result value.
@@ -35,12 +35,59 @@ pub enum Terminator {
     },
 }
 
+impl Terminator {
+    /// Return successor `(target, edge_args)` pairs without heap allocation.
+    pub fn succs(&self) -> [Option<(BlockId, &[ValueId])>; 2] {
+        match self {
+            Self::Jump { target, args } => [Some((*target, args)), None],
+            Self::BranchIf {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            } => [Some((*then_bb, then_args)), Some((*else_bb, else_args))],
+            Self::Return(_) | Self::ReturnPair(..) | Self::Deopt { .. } => [None, None],
+        }
+    }
+
+    /// Return non-edge scalar values read directly by this terminator (`cond` or return values).
+    pub const fn direct_uses(&self) -> [Option<ValueId>; 2] {
+        match *self {
+            Self::BranchIf { cond, .. } | Self::Return(cond) => [Some(cond), None],
+            Self::ReturnPair(a, b) => [Some(a), Some(b)],
+            Self::Jump { .. } | Self::Deopt { .. } => [None, None],
+        }
+    }
+
+    /// Canonical terminator kind name used by `PrimGraph::op_names`.
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Jump { .. } => "Jump",
+            Self::BranchIf { .. } => "BranchIf",
+            Self::Return(_) => "Return",
+            Self::ReturnPair(..) => "ReturnPair",
+            Self::Deopt { .. } => "Deopt",
+        }
+    }
+}
+
 /// Basic block with SSA block parameters, sequential instructions, and terminator.
 #[derive(Debug, Clone)]
 pub struct Block {
     pub params: Vec<(ValueId, ValType)>,
     pub insts: Vec<InstId>,
     pub term: Terminator,
+}
+
+impl Block {
+    fn empty() -> Self {
+        Self {
+            params: Vec::new(),
+            insts: Vec::new(),
+            term: Terminator::Deopt { reason: 0 },
+        }
+    }
 }
 
 /// Multi-block SSA CFG primitive graph.
@@ -56,11 +103,7 @@ pub struct PrimGraph {
 impl PrimGraph {
     pub fn new(param_types: Vec<ValType>) -> Self {
         let mut blocks = PrimaryMap::new();
-        let entry = blocks.push(Block {
-            params: Vec::new(),
-            insts: Vec::new(),
-            term: Terminator::Deopt { reason: 0 },
-        });
+        let entry = blocks.push(Block::empty());
         Self {
             param_types,
             value_types: PrimaryMap::new(),
@@ -75,11 +118,7 @@ impl PrimGraph {
     }
 
     pub fn add_block(&mut self) -> BlockId {
-        self.blocks.push(Block {
-            params: Vec::new(),
-            insts: Vec::new(),
-            term: Terminator::Deopt { reason: 0 },
-        })
+        self.blocks.push(Block::empty())
     }
 
     pub fn add_block_param(&mut self, bb: BlockId, ty: ValType) -> ValueId {
@@ -90,6 +129,7 @@ impl PrimGraph {
 
     /// Infer and validate `op`'s result type via the single authority in `algebra.rs`.
     pub fn op_result_type(&self, op: &PrimOp) -> Result<Option<ValType>, &'static str> {
+        let ty = |v, msg| self.value_types.get(v).copied().ok_or(msg);
         match *op {
             PrimOp::Param { index } => self
                 .param_types
@@ -99,46 +139,22 @@ impl PrimGraph {
                 .ok_or("param index out of bounds"),
             PrimOp::Constant { val } => Ok(Some(val.ty())),
             PrimOp::Unary { op, val } => {
-                let vt = self
-                    .value_types
-                    .get(val)
-                    .copied()
-                    .ok_or("unknown unary operand")?;
-                op.result_type(vt).map(Some)
+                op.result_type(ty(val, "unknown unary operand")?).map(Some)
             }
-            PrimOp::Binary { op, lhs, rhs } => {
-                let lt = self
-                    .value_types
-                    .get(lhs)
-                    .copied()
-                    .ok_or("unknown binary lhs")?;
-                let rt = self
-                    .value_types
-                    .get(rhs)
-                    .copied()
-                    .ok_or("unknown binary rhs")?;
-                op.result_type(lt, rt).map(Some)
-            }
-            PrimOp::Compare { pred, lhs, rhs } => {
-                let lt = self
-                    .value_types
-                    .get(lhs)
-                    .copied()
-                    .ok_or("unknown compare lhs")?;
-                let rt = self
-                    .value_types
-                    .get(rhs)
-                    .copied()
-                    .ok_or("unknown compare rhs")?;
-                pred.validate(lt, rt).map(Some)
-            }
+            PrimOp::Binary { op, lhs, rhs } => op
+                .result_type(
+                    ty(lhs, "unknown binary lhs")?,
+                    ty(rhs, "unknown binary rhs")?,
+                )
+                .map(Some),
+            PrimOp::Compare { pred, lhs, rhs } => pred
+                .validate(
+                    ty(lhs, "unknown compare lhs")?,
+                    ty(rhs, "unknown compare rhs")?,
+                )
+                .map(Some),
             PrimOp::Cast { to, val } => {
-                let vt = self
-                    .value_types
-                    .get(val)
-                    .copied()
-                    .ok_or("unknown cast operand")?;
-                cast_result_type(vt, to).map(Some)
+                cast_result_type(ty(val, "unknown cast operand")?, to).map(Some)
             }
             PrimOp::SafepointPoll {} => Ok(None),
         }
@@ -169,31 +185,20 @@ impl PrimGraph {
         self.push(bb, PrimOp::Param { index })
     }
 
+    fn constant(&mut self, bb: BlockId, val: ConstVal) -> ValueId {
+        self.push(bb, PrimOp::Constant { val })
+    }
+
     pub fn const_i64(&mut self, bb: BlockId, value: i64) -> ValueId {
-        self.push(
-            bb,
-            PrimOp::Constant {
-                val: ConstVal::I64(value),
-            },
-        )
+        self.constant(bb, ConstVal::I64(value))
     }
 
     pub fn const_f64(&mut self, bb: BlockId, value: f64) -> ValueId {
-        self.push(
-            bb,
-            PrimOp::Constant {
-                val: ConstVal::f64(value),
-            },
-        )
+        self.constant(bb, ConstVal::f64(value))
     }
 
     pub fn const_bool(&mut self, bb: BlockId, value: bool) -> ValueId {
-        self.push(
-            bb,
-            PrimOp::Constant {
-                val: ConstVal::Bool(value),
-            },
-        )
+        self.constant(bb, ConstVal::Bool(value))
     }
 
     pub fn unary(&mut self, bb: BlockId, op: UnaryOp, val: ValueId) -> ValueId {
@@ -224,18 +229,19 @@ impl PrimGraph {
         self.insts
             .values()
             .map(|i| i.op.name())
-            .chain(self.blocks.values().map(|b| match b.term {
-                Terminator::Jump { .. } => "Jump",
-                Terminator::BranchIf { .. } => "BranchIf",
-                Terminator::Return(_) => "Return",
-                Terminator::ReturnPair(..) => "ReturnPair",
-                Terminator::Deopt { .. } => "Deopt",
-            }))
+            .chain(self.blocks.values().map(|b| b.term.name()))
             .collect()
     }
 
     pub fn format_ir(&self) -> Vec<String> {
         let mut lines = Vec::new();
+        let ty = |v: ValueId| self.value_types[v].name();
+        let fmt_args = |xs: &[ValueId]| {
+            xs.iter()
+                .map(|v| format!("v{}", v.as_u32()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         for (bid, blk) in self.blocks.iter() {
             let ps: Vec<String> = blk
                 .params
@@ -245,20 +251,37 @@ impl PrimGraph {
             lines.push(format!("bb{}({}):", bid.as_u32(), ps.join(", ")));
             for &iid in &blk.insts {
                 let inst = &self.insts[iid];
-                let mut fmt = IrFmt {
-                    types: &self.value_types,
-                    dst: inst.result.map(|(v, _)| v.as_u32()),
-                    out: String::new(),
-                };
-                inst.op.accept(&mut fmt);
-                lines.push(format!("  {}", fmt.out));
+                let d = inst.result.map_or(0, |(v, _)| v.as_u32());
+                lines.push(match inst.op {
+                    PrimOp::Param { index } => format!("  v{d} = param {index}"),
+                    PrimOp::Constant { val } => match val {
+                        ConstVal::I64(v) => format!("  v{d} = const.i64 {v}"),
+                        ConstVal::F64(b) => format!("  v{d} = const.f64 {}", f64::from_bits(b)),
+                        ConstVal::Bool(b) => format!("  v{d} = const.bool {b}"),
+                    },
+                    PrimOp::Unary { op, val } => {
+                        format!("  v{d} = unary.{}.{} v{}", op.name(), ty(val), val.as_u32())
+                    }
+                    PrimOp::Binary { op, lhs, rhs } => format!(
+                        "  v{d} = binary.{}.{} v{}, v{}",
+                        op.name(),
+                        ty(lhs),
+                        lhs.as_u32(),
+                        rhs.as_u32()
+                    ),
+                    PrimOp::Compare { pred, lhs, rhs } => format!(
+                        "  v{d} = cmp.{}.{} v{}, v{}",
+                        pred.name(),
+                        ty(lhs),
+                        lhs.as_u32(),
+                        rhs.as_u32()
+                    ),
+                    PrimOp::Cast { to, val } => {
+                        format!("  v{d} = cast.{}.{} v{}", ty(val), to.name(), val.as_u32())
+                    }
+                    PrimOp::SafepointPoll {} => "  safepoint_poll".into(),
+                });
             }
-            let fmt_args = |xs: &[ValueId]| {
-                xs.iter()
-                    .map(|v| format!("v{}", v.as_u32()))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
             lines.push(match &blk.term {
                 Terminator::Jump { target, args } => {
                     format!("  jump bb{}({})", target.as_u32(), fmt_args(args))
@@ -285,78 +308,5 @@ impl PrimGraph {
             });
         }
         lines
-    }
-}
-
-struct IrFmt<'a> {
-    types: &'a PrimaryMap<ValueId, ValType>,
-    dst: Option<u32>,
-    out: String,
-}
-
-impl IrFmt<'_> {
-    fn ty_name(&self, v: ValueId) -> &'static str {
-        self.types[v].name()
-    }
-}
-
-impl PrimVisitor for IrFmt<'_> {
-    fn visit_param(&mut self, index: u16) {
-        self.out = format!("v{} = param {index}", self.dst.unwrap_or(0));
-    }
-
-    fn visit_constant(&mut self, val: ConstVal) {
-        let dst = self.dst.unwrap_or(0);
-        self.out = match val {
-            ConstVal::I64(v) => format!("v{dst} = const.i64 {v}"),
-            ConstVal::F64(bits) => format!("v{dst} = const.f64 {}", f64::from_bits(bits)),
-            ConstVal::Bool(b) => format!("v{dst} = const.bool {b}"),
-        };
-    }
-
-    fn visit_unary(&mut self, op: UnaryOp, val: ValueId) {
-        self.out = format!(
-            "v{} = unary.{}.{} v{}",
-            self.dst.unwrap_or(0),
-            op.name(),
-            self.ty_name(val),
-            val.as_u32()
-        );
-    }
-
-    fn visit_binary(&mut self, op: BinaryOp, lhs: ValueId, rhs: ValueId) {
-        self.out = format!(
-            "v{} = binary.{}.{} v{}, v{}",
-            self.dst.unwrap_or(0),
-            op.name(),
-            self.ty_name(lhs),
-            lhs.as_u32(),
-            rhs.as_u32()
-        );
-    }
-
-    fn visit_compare(&mut self, pred: CmpPred, lhs: ValueId, rhs: ValueId) {
-        self.out = format!(
-            "v{} = cmp.{}.{} v{}, v{}",
-            self.dst.unwrap_or(0),
-            pred.name(),
-            self.ty_name(lhs),
-            lhs.as_u32(),
-            rhs.as_u32()
-        );
-    }
-
-    fn visit_cast(&mut self, to: ValType, val: ValueId) {
-        self.out = format!(
-            "v{} = cast.{}.{} v{}",
-            self.dst.unwrap_or(0),
-            self.ty_name(val),
-            to.name(),
-            val.as_u32()
-        );
-    }
-
-    fn visit_safepoint_poll(&mut self) {
-        self.out = "safepoint_poll".into();
     }
 }

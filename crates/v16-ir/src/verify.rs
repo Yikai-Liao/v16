@@ -29,25 +29,6 @@ pub enum VerifyErr {
     ReturnTypeMismatch,
 }
 
-fn term_succs(term: &Terminator) -> Vec<(BlockId, &[ValueId])> {
-    match term {
-        Terminator::Jump { target, args } => vec![(*target, args.as_slice())],
-        Terminator::BranchIf {
-            then_bb,
-            then_args,
-            else_bb,
-            else_args,
-            ..
-        } => {
-            vec![
-                (*then_bb, then_args.as_slice()),
-                (*else_bb, else_args.as_slice()),
-            ]
-        }
-        Terminator::Return(_) | Terminator::ReturnPair(..) | Terminator::Deopt { .. } => vec![],
-    }
-}
-
 /// Verify CFG structure, block-param arity/types, SSA uniqueness, dominance, and algebra types.
 pub fn verify_graph(graph: &PrimGraph) -> Result<(), VerifyErr> {
     let nb = graph.blocks.len();
@@ -62,25 +43,33 @@ pub fn verify_graph(graph: &PrimGraph) -> Result<(), VerifyErr> {
     let mut def_site = BTreeMap::<ValueId, (BlockId, usize)>::new();
     let mut ret_ty: Option<(ValType, Option<ValType>)> = None;
 
-    let chk_val = |v: ValueId, exp: ValType| -> Result<(), VerifyErr> {
-        let got = graph
+    let ty_of = |v: ValueId| {
+        graph
             .value_types
             .get(v)
             .copied()
-            .ok_or(VerifyErr::BadValue(v))?;
-        if got != exp {
-            return Err(VerifyErr::TypeMismatch { expected: exp, got });
+            .ok_or(VerifyErr::BadValue(v))
+    };
+    let chk_val = |v: ValueId, expected: ValType| -> Result<(), VerifyErr> {
+        let got = ty_of(v)?;
+        if got != expected {
+            return Err(VerifyErr::TypeMismatch { expected, got });
         }
         Ok(())
     };
-    let mut record_def =
-        |v: ValueId, ty: ValType, bb: BlockId, pos: usize| -> Result<(), VerifyErr> {
-            chk_val(v, ty)?;
-            if def_site.insert(v, (bb, pos)).is_some() {
-                return Err(VerifyErr::DuplicateDef(v));
-            }
-            Ok(())
-        };
+    let mut record_def = |v: ValueId, ty: ValType, bb: BlockId, pos: usize| {
+        chk_val(v, ty)?;
+        if def_site.insert(v, (bb, pos)).is_some() {
+            return Err(VerifyErr::DuplicateDef(v));
+        }
+        Ok(())
+    };
+    let mut chk_ret = |sig: (ValType, Option<ValType>)| {
+        if ret_ty.replace(sig).is_some_and(|prev| prev != sig) {
+            return Err(VerifyErr::ReturnTypeMismatch);
+        }
+        Ok(())
+    };
 
     for (bb, blk) in graph.blocks.iter() {
         for &(v, ty) in &blk.params {
@@ -93,9 +82,7 @@ pub fn verify_graph(graph: &PrimGraph) -> Result<(), VerifyErr> {
             }
             debug_assert!(!inst.op.may_run_python());
             for v in inst.op.uses().into_iter().flatten() {
-                if graph.value_types.get(v).is_none() {
-                    return Err(VerifyErr::BadValue(v));
-                }
+                ty_of(v)?;
             }
             if let PrimOp::Param { index } = inst.op
                 && usize::from(index) >= graph.param_types.len()
@@ -112,7 +99,7 @@ pub fn verify_graph(graph: &PrimGraph) -> Result<(), VerifyErr> {
                 _ => return Err(VerifyErr::BadInst(iid)),
             }
         }
-        for (to, args) in term_succs(&blk.term) {
+        for (to, args) in blk.term.succs().into_iter().flatten() {
             if to.index() >= nb {
                 return Err(VerifyErr::BadBlock(to));
             }
@@ -128,44 +115,14 @@ pub fn verify_graph(graph: &PrimGraph) -> Result<(), VerifyErr> {
             }
             preds[to.index()].push(bb.index());
         }
-        match &blk.term {
-            Terminator::BranchIf { cond, .. } => chk_val(*cond, ValType::Bool)?,
-            Terminator::Return(v) => {
-                let t = graph
-                    .value_types
-                    .get(*v)
-                    .copied()
-                    .ok_or(VerifyErr::BadValue(*v))?;
-                if ret_ty
-                    .replace((t, None))
-                    .is_some_and(|prev| prev != (t, None))
-                {
-                    return Err(VerifyErr::ReturnTypeMismatch);
-                }
-            }
-            Terminator::ReturnPair(a, b) => {
-                let ta = graph
-                    .value_types
-                    .get(*a)
-                    .copied()
-                    .ok_or(VerifyErr::BadValue(*a))?;
-                let tb = graph
-                    .value_types
-                    .get(*b)
-                    .copied()
-                    .ok_or(VerifyErr::BadValue(*b))?;
-                if ret_ty
-                    .replace((ta, Some(tb)))
-                    .is_some_and(|prev| prev != (ta, Some(tb)))
-                {
-                    return Err(VerifyErr::ReturnTypeMismatch);
-                }
-            }
+        match blk.term {
+            Terminator::BranchIf { cond, .. } => chk_val(cond, ValType::Bool)?,
+            Terminator::Return(v) => chk_ret((ty_of(v)?, None))?,
+            Terminator::ReturnPair(a, b) => chk_ret((ty_of(a)?, Some(ty_of(b)?)))?,
             Terminator::Jump { .. } | Terminator::Deopt { .. } => {}
         }
     }
 
-    // Reachability DFS + reverse post-order for Cooper-Harvey-Kennedy dominators.
     let idom = compute_idom(graph, &preds)?;
     let chk_dom = |use_bb: BlockId, use_pos: usize, val: ValueId| -> Result<(), VerifyErr> {
         let &(def_bb, def_pos) = def_site.get(&val).ok_or(VerifyErr::BadValue(val))?;
@@ -174,11 +131,8 @@ pub fn verify_graph(graph: &PrimGraph) -> Result<(), VerifyErr> {
         } else {
             strictly_dom(&idom, def_bb.index(), use_bb.index())
         };
-        if ok {
-            Ok(())
-        } else {
-            Err(VerifyErr::NotDominated { use_bb, val })
-        }
+        ok.then_some(())
+            .ok_or(VerifyErr::NotDominated { use_bb, val })
     };
     for (bb, blk) in graph.blocks.iter() {
         for (idx, &iid) in blk.insts.iter().enumerate() {
@@ -187,29 +141,13 @@ pub fn verify_graph(graph: &PrimGraph) -> Result<(), VerifyErr> {
             }
         }
         let end = blk.insts.len() + 1;
-        match &blk.term {
-            Terminator::Jump { args, .. } => {
-                for &a in args {
-                    chk_dom(bb, end, a)?;
-                }
+        for v in blk.term.direct_uses().into_iter().flatten() {
+            chk_dom(bb, end, v)?;
+        }
+        for (_, args) in blk.term.succs().into_iter().flatten() {
+            for &a in args {
+                chk_dom(bb, end, a)?;
             }
-            Terminator::BranchIf {
-                cond,
-                then_args,
-                else_args,
-                ..
-            } => {
-                chk_dom(bb, end, *cond)?;
-                for &a in then_args.iter().chain(else_args) {
-                    chk_dom(bb, end, a)?;
-                }
-            }
-            Terminator::Return(v) => chk_dom(bb, end, *v)?,
-            Terminator::ReturnPair(a, b) => {
-                chk_dom(bb, end, *a)?;
-                chk_dom(bb, end, *b)?;
-            }
-            Terminator::Deopt { .. } => {}
         }
     }
     Ok(())
@@ -223,16 +161,14 @@ fn compute_idom(graph: &PrimGraph, preds: &[Vec<usize>]) -> Result<Vec<usize>, V
             return;
         }
         vis[b] = true;
-        for (s, _) in term_succs(&g.blocks[BlockId::new(b)].term) {
+        for (s, _) in g.blocks[BlockId::new(b)].term.succs().into_iter().flatten() {
             dfs(s.index(), g, vis, post);
         }
         post.push(b);
     }
     dfs(graph.entry.index(), graph, &mut visited, &mut post);
-    for (b, &vis) in visited.iter().enumerate() {
-        if !vis {
-            return Err(VerifyErr::UnreachableBlock(BlockId::new(b)));
-        }
+    if let Some(b) = visited.iter().position(|&vis| !vis) {
+        return Err(VerifyErr::UnreachableBlock(BlockId::new(b)));
     }
     post.reverse();
     let mut rpo_idx = vec![0usize; nb];
@@ -256,17 +192,13 @@ fn compute_idom(graph: &PrimGraph, preds: &[Vec<usize>]) -> Result<Vec<usize>, V
     while changed {
         changed = false;
         for &b in &post[1..] {
-            let mut new_idom = usize::MAX;
-            for &p in &preds[b] {
-                if idom[p] != usize::MAX {
-                    new_idom = if new_idom == usize::MAX {
-                        p
-                    } else {
-                        intersect(p, new_idom, &idom)
-                    };
-                }
-            }
-            if new_idom != usize::MAX && idom[b] != new_idom {
+            if let Some(new_idom) = preds[b]
+                .iter()
+                .copied()
+                .filter(|&p| idom[p] != usize::MAX)
+                .reduce(|acc, p| intersect(p, acc, &idom))
+                && idom[b] != new_idom
+            {
                 idom[b] = new_idom;
                 changed = true;
             }
@@ -292,7 +224,7 @@ pub fn guards_in_loops(graph: &PrimGraph) -> u64 {
     let nb = graph.blocks.len();
     let mut preds = vec![Vec::new(); nb];
     for (bb, blk) in graph.blocks.iter() {
-        for (to, _) in term_succs(&blk.term) {
+        for (to, _) in blk.term.succs().into_iter().flatten() {
             preds[to.index()].push(bb.index());
         }
     }
@@ -302,7 +234,7 @@ pub fn guards_in_loops(graph: &PrimGraph) -> u64 {
     let mut in_loop = vec![false; nb];
     for (bb, blk) in graph.blocks.iter() {
         let u = bb.index();
-        for (to, _) in term_succs(&blk.term) {
+        for (to, _) in blk.term.succs().into_iter().flatten() {
             let h = to.index();
             if h == u || strictly_dom(&idom, h, u) {
                 let mut vis = vec![false; nb];

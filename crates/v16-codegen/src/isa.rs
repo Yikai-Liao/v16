@@ -4,8 +4,9 @@
 use std::fmt;
 
 use regalloc2::{MachineEnv, Output, PReg, PRegSet};
-use v16_ir::{BinaryOp, PrimOp, PrologueCfi, UnaryOp, ValType};
+use v16_ir::{PrimOp, PrologueCfi, UnaryOp, ValType};
 
+use crate::abi::{F64Bin, classify_f64_bin};
 use crate::ra::RaFunc;
 
 /// Supported emission target architectures.
@@ -68,8 +69,7 @@ pub trait TargetIsa {
                 ..
             } => op_ty == ValType::F64,
             PrimOp::Binary { op: bop, .. } => {
-                op_ty == ValType::F64
-                    && matches!(bop, BinaryOp::Math(_) | BinaryOp::FloorDiv | BinaryOp::Mod)
+                op_ty == ValType::F64 && matches!(classify_f64_bin(bop), Some(F64Bin::Libm(..)))
             }
             PrimOp::Param { .. }
             | PrimOp::Constant { .. }
