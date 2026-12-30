@@ -11,8 +11,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 [[package]]
 name = "asmkit-rs"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b275d31dce122a368c237eb83baa0db2a913785be6a687892ff31d2551d15ef4"
+source = "git+https://github.com/Yikai-Liao/asmkit.git?rev=cdf4511886083da15eba88b5da9d7a69a0a5bc4e#cdf4511886083da15eba88b5da9d7a69a0a5bc4e"
 dependencies = [
  "bitflags",
  "num-traits",

@@ -129,43 +129,9 @@ impl<'a> A64Emit<'a> {
         self.asm.bind_label(done);
     }
 
-    /// Exact 64-bit immediate materializer bypassing `asmkit-rs 0.9.0`'s broken `mov(Gp, Imm)`
-    /// (whose `encode_mov_sequence64` emits 0 bytes for `u64::MAX` / `-1`).
+    /// 64-bit immediate materializer backed by `Yikai-Liao/asmkit` (`cdf4511` fixed encoder).
     fn mov_imm64(&mut self, dst: Gp, val: u64) {
-        if val == 0 {
-            self.asm.movz(dst, imm(0));
-            return;
-        }
-        if val == u64::MAX {
-            self.asm.movn(dst, imm(0));
-            return;
-        }
-        let zhw = (0..4)
-            .filter(|&i| ((val >> (i * 16)) & 0xFFFF) == 0)
-            .count();
-        let ohw = (0..4)
-            .filter(|&i| ((val >> (i * 16)) & 0xFFFF) == 0xFFFF)
-            .count();
-        let use_neg = ohw > zhw;
-        let skip = if use_neg { 0xFFFFu64 } else { 0u64 };
-        let mut first = true;
-        for shift in [0i64, 16, 32, 48] {
-            let chunk = (val >> shift) & 0xFFFF;
-            if chunk == skip {
-                continue;
-            }
-            if first {
-                let payload = if use_neg { !chunk & 0xFFFF } else { chunk } as i64;
-                if use_neg {
-                    self.asm.movn_3(dst, imm(payload), imm(shift));
-                } else {
-                    self.asm.movz_3(dst, imm(payload), imm(shift));
-                }
-                first = false;
-            } else {
-                self.asm.movk_3(dst, imm(chunk as i64), imm(shift));
-            }
-        }
+        self.asm.mov(dst, imm(val as i64));
     }
 
     fn sp_adjust(&mut self, add: bool, bytes: usize) {

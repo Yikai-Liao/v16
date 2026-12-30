@@ -1393,9 +1393,11 @@ fn aarch64_immediate_materialization_exhaustive_disasm_oracle() {
                 continue;
             };
             let ops: Vec<&str> = ops_raw.split(',').map(str::trim).collect();
-            if ops.first().copied() != Some("x16") {
+            let dst = ops.first().copied();
+            if !matches!(dst, Some("x16" | "w16")) {
                 continue;
             }
+            let is_w = dst == Some("w16");
             if ops.get(1).is_some_and(|s| s.starts_with('#')) {
                 let imm_v = parse_a64_u64(ops[1]);
                 let shift = ops
@@ -1404,19 +1406,22 @@ fn aarch64_immediate_materialization_exhaustive_disasm_oracle() {
                     .map_or(0u32, |s| parse_a64_u64(s) as u32);
                 match mnem {
                     "mov" => {
-                        reg_x16 = imm_v;
+                        reg_x16 = if is_w { imm_v & 0xFFFF_FFFF } else { imm_v };
                         saw_x16_imm = true;
                     }
                     "movz" => {
-                        reg_x16 = imm_v << shift;
+                        let raw = imm_v << shift;
+                        reg_x16 = if is_w { raw & 0xFFFF_FFFF } else { raw };
                         saw_x16_imm = true;
                     }
                     "movn" => {
-                        reg_x16 = !(imm_v << shift);
+                        let raw = !(imm_v << shift);
+                        reg_x16 = if is_w { raw & 0xFFFF_FFFF } else { raw };
                         saw_x16_imm = true;
                     }
                     "movk" => {
-                        reg_x16 = (reg_x16 & !(0xFFFFu64 << shift)) | ((imm_v & 0xFFFF) << shift);
+                        let raw = (reg_x16 & !(0xFFFFu64 << shift)) | ((imm_v & 0xFFFF) << shift);
+                        reg_x16 = if is_w { raw & 0xFFFF_FFFF } else { raw };
                         saw_x16_imm = true;
                     }
                     _ => {}
