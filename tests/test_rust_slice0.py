@@ -10,6 +10,8 @@ import unittest
 
 from v16 import _v16
 
+from _witness import assert_native_witness
+
 
 def _add(a, b):
     return a + b
@@ -32,14 +34,6 @@ def _is_nop_line(line: str) -> bool:
     return head in ("nop", "fnop")
 
 
-def assert_native_witness(tc: unittest.TestCase, info: dict[str, object], label: str = "") -> None:
-    prefix = f"{label}: " if label else ""
-    tc.assertIs(info["compiled"], True, f"{prefix}not compiled")
-    tc.assertGreater(int(info["native_ok_returns"]), 0, f"{prefix}native_ok_returns == 0")  # type: ignore[arg-type]
-    tc.assertEqual(info["stock_fallbacks"], 0, f"{prefix}unexpected stock_fallbacks={info['stock_fallbacks']}")
-    tc.assertEqual(info["deopt_exits"], 0, f"{prefix}unexpected deopt_exits={info['deopt_exits']}")
-
-
 class TestRustSlice0(unittest.TestCase):
     def test_scalar_arithmetic_native_execution(self) -> None:
         self.assertTrue(_v16.compile(_add))
@@ -54,7 +48,7 @@ class TestRustSlice0(unittest.TestCase):
 
         for fn in (_add, _sub, _mul, _poly):
             info = _v16.inspect(fn)
-            assert_native_witness(self, info, fn.__name__)
+            assert_native_witness(self, info, label=fn.__name__)
             self.assertTrue(info["prim_ir"], f"{fn.__name__} missing prim_ir")
             self.assertIn("Return", info["supported_ops"])
 

@@ -175,6 +175,7 @@ fn seal_platform(bytes: &[u8], map_len: usize) -> Result<WxMapping, PoolError> {
     // we map the sealed `fd.0` as immutable RX sized `map_len`, wrapped immediately in `MappedRegion`.
     let (seal_rc, rx_raw) = unsafe {
         let rc = libc::fcntl(fd.0, libc::F_ADD_SEALS, seals);
+        #[allow(clippy::disallowed_methods, reason = "sole Linux sealed-memfd RX mapping site")]
         let raw = if rc == 0 {
             libc::mmap(
                 ptr::null_mut(),
@@ -227,6 +228,7 @@ impl Drop for JitWriteGuard {
 #[cfg(target_os = "macos")]
 fn seal_platform(bytes: &[u8], map_len: usize) -> Result<WxMapping, PoolError> {
     // SAFETY: Allocates an anonymous MAP_JIT region sized `map_len` on Darwin.
+    #[allow(clippy::disallowed_methods, reason = "sole macOS MAP_JIT W^X mapping site")]
     let raw = unsafe {
         libc::mmap(
             ptr::null_mut(),

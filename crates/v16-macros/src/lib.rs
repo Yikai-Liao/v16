@@ -3,11 +3,24 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
+
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::{Ident, Result, Token, Type, braced, parse_macro_input};
+
+const MAX_PRIM_OPS: usize = 32;
+const VALID_CATEGORIES: &[&str] = &[
+    "ScalarAlgebra",
+    "Speculation",
+    "Memory",
+    "Ownership",
+    "Control",
+    "Stream",
+];
+const VALID_EFFECTS: &[&str] = &["Pure", "MayDeopt", "MayRunPython", "MemWrite"];
 
 struct OpField {
     name: Ident,
@@ -31,13 +44,20 @@ impl Parse for OpField {
     }
 }
 
-fn parse_named_ident(input: ParseStream<'_>, expected: &str) -> Result<Ident> {
+fn parse_named_ident(input: ParseStream<'_>, expected: &str, allowed: &[&str]) -> Result<Ident> {
     let kw: Ident = input.parse()?;
     if kw != expected {
         return Err(syn::Error::new(kw.span(), format!("expected `{expected}`")));
     }
     input.parse::<Token![:]>()?;
-    input.parse()
+    let val: Ident = input.parse()?;
+    if !allowed.iter().any(|&a| val == a) {
+        return Err(syn::Error::new(
+            val.span(),
+            format!("invalid {expected} `{val}`; expected one of: {}", allowed.join(", ")),
+        ));
+    }
+    Ok(val)
 }
 
 impl Parse for OpSpec {
@@ -49,9 +69,9 @@ impl Parse for OpSpec {
             .into_iter()
             .collect();
         input.parse::<Token![,]>()?;
-        let category = parse_named_ident(input, "category")?;
+        let category = parse_named_ident(input, "category", VALID_CATEGORIES)?;
         input.parse::<Token![,]>()?;
-        let effect = parse_named_ident(input, "effect")?;
+        let effect = parse_named_ident(input, "effect", VALID_EFFECTS)?;
         input.parse::<Token![;]>()?;
         Ok(Self { name, fields, category, effect })
     }
@@ -60,8 +80,31 @@ impl Parse for OpSpec {
 impl Parse for OpTable {
     fn parse(input: ParseStream<'_>) -> Result<Self> {
         let mut ops = Vec::new();
+        let mut seen = BTreeSet::new();
         while !input.is_empty() {
-            ops.push(input.parse()?);
+            let spec: OpSpec = input.parse()?;
+            if !seen.insert(spec.name.to_string()) {
+                return Err(syn::Error::new(
+                    spec.name.span(),
+                    format!("duplicate PrimOp `{}` in define_ops!", spec.name),
+                ));
+            }
+            ops.push(spec);
+        }
+        if ops.is_empty() {
+            return Err(syn::Error::new(
+                proc_macro2::Span::call_site(),
+                "define_ops! requires between 1 and 32 operations, got 0",
+            ));
+        }
+        if ops.len() > MAX_PRIM_OPS {
+            return Err(syn::Error::new(
+                ops[MAX_PRIM_OPS].name.span(),
+                format!(
+                    "define_ops! requires between 1 and {MAX_PRIM_OPS} orthogonal operations, got {}",
+                    ops.len()
+                ),
+            ));
         }
         Ok(Self(ops))
     }
@@ -84,38 +127,25 @@ fn to_snake_case(s: &str) -> String {
     out
 }
 
-/// Defines `OpCategory`, `OpEffect`, `PrimOp`, `PrimOpKind`, `PRIM_OP_NAMES`,
+/// Defines `OpCategory`, `OpEffect`, `PrimOp`, `PrimOpKind`, `PRIM_OP_COUNT`, `PRIM_OP_NAMES`,
 /// metadata helpers (`kind`, `name`, `category`, `effect`, `is_pure`, `may_run_python`),
-/// and exhaustive `PrimVisitor` from one declarative table.
+/// and exhaustive `PrimVisitor` from one declarative 1..=32 table.
 #[proc_macro]
 pub fn define_ops(input: TokenStream) -> TokenStream {
     let OpTable(ops) = parse_macro_input!(input as OpTable);
-    let (
-        mut variants,
-        mut kinds,
-        mut names,
-        mut kind_arms,
-        mut name_arms,
-        mut cat_arms,
-        mut eff_arms,
-        mut methods,
-        mut visit_arms,
-    ) = (
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-    );
+    let op_count = ops.len();
+    let mut variants = Vec::with_capacity(op_count);
+    let mut kinds = Vec::with_capacity(op_count);
+    let mut names = Vec::with_capacity(op_count);
+    let mut kind_arms = Vec::with_capacity(op_count);
+    let mut name_arms = Vec::with_capacity(op_count);
+    let mut cat_arms = Vec::with_capacity(op_count);
+    let mut eff_arms = Vec::with_capacity(op_count);
+    let mut methods = Vec::with_capacity(op_count);
+    let mut visit_arms = Vec::with_capacity(op_count);
     for op in &ops {
-        let id = &op.name;
+        let (id, cat, eff) = (&op.name, &op.category, &op.effect);
         let name = id.to_string();
-        let cat = &op.category;
-        let eff = &op.effect;
         let fns: Vec<&Ident> = op.fields.iter().map(|f| &f.name).collect();
         let ftys: Vec<&Type> = op.fields.iter().map(|f| &f.ty).collect();
         let m = format_ident!("visit_{}", to_snake_case(&name));
@@ -156,7 +186,9 @@ pub fn define_ops(input: TokenStream) -> TokenStream {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum PrimOp { #( #variants, )* }
 
+        pub const PRIM_OP_COUNT: usize = #op_count;
         pub const PRIM_OP_NAMES: &[&str] = &[ #( #names, )* ];
+        const _: () = assert!(PRIM_OP_NAMES.len() == PRIM_OP_COUNT);
 
         impl PrimOp {
             pub const fn kind(&self) -> PrimOpKind { match self { #( #kind_arms, )* } }

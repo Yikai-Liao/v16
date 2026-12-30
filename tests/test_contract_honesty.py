@@ -10,6 +10,8 @@ import os
 import unittest
 from typing import Any
 
+from _witness import assert_counter_deltas, assert_native_witness
+
 
 def _load_v16() -> Any:
     name = os.environ.get("V16_MODULE", "").strip()
@@ -19,19 +21,6 @@ def _load_v16() -> Any:
 
 
 _V16 = _load_v16()
-
-
-def assert_native_witness(
-    tc: unittest.TestCase,
-    info: dict[str, Any],
-    *,
-    label: str = "",
-) -> None:
-    prefix = f"{label}: " if label else ""
-    tc.assertIs(info.get("compiled"), True, f"{prefix}not compiled: {info}")
-    tc.assertGreater(info.get("native_ok_returns", 0), 0, f"{prefix}zero native_ok_returns: {info}")
-    tc.assertEqual(info.get("stock_fallbacks", -1), 0, f"{prefix}nonzero stock_fallbacks: {info}")
-    tc.assertEqual(info.get("deopt_exits", -1), 0, f"{prefix}nonzero deopt_exits: {info}")
 
 
 class TestContractHonesty(unittest.TestCase):
@@ -156,11 +145,41 @@ class TestContractHonesty(unittest.TestCase):
                 acc += step / (i + 1)
             return acc
 
+        def guard_free_loop(n: int) -> int:
+            acc = 0
+            for i in range(n):
+                acc ^= i
+            return acc
+
         self.assertAlmostEqual(guarded_loop(10, 3), sum(3 / (i + 1) for i in range(10)))
         self.assertAlmostEqual(guarded_loop(12, 2), sum(2 / (i + 1) for i in range(12)))
-        info = _V16.inspect(guarded_loop)
-        assert_native_witness(self, info, label="guarded_loop")
-        self.assertGreater(info["guards_in_loop"], 0, f"expected guards_in_loop > 0: {info}")
+        guarded_info = _V16.inspect(guarded_loop)
+        assert_native_witness(self, guarded_info, min_calls=2, label="guarded_loop")
+        self.assertGreater(
+            guarded_info["guards_in_loop"],
+            0,
+            f"expected guarded loop guards_in_loop > 0: {guarded_info}",
+        )
+        self.assertGreater(
+            guarded_info["compile_metrics"]["guards_in_loop"],
+            0,
+            f"expected guarded loop compile_metrics.guards_in_loop > 0: {guarded_info}",
+        )
+
+        self.assertEqual(guard_free_loop(10), 0 ^ 1 ^ 2 ^ 3 ^ 4 ^ 5 ^ 6 ^ 7 ^ 8 ^ 9)
+        self.assertEqual(guard_free_loop(16), 0)
+        free_info = _V16.inspect(guard_free_loop)
+        assert_native_witness(self, free_info, min_calls=2, label="guard_free_loop")
+        self.assertEqual(
+            free_info["guards_in_loop"],
+            0,
+            f"expected guard-free loop guards_in_loop == 0: {free_info}",
+        )
+        self.assertEqual(
+            free_info["compile_metrics"]["guards_in_loop"],
+            0,
+            f"expected guard-free loop compile_metrics.guards_in_loop == 0: {free_info}",
+        )
 
     def test_non_ascii_global_mutation_invalidates(self) -> None:
         ns: dict[str, Any] = {"é": 2}
@@ -206,24 +225,36 @@ class TestContractHonesty(unittest.TestCase):
         info0 = _V16.inspect(ovf_add)
         assert_native_witness(self, info0, label="ovf_add_warm")
         self.assertTrue(info0["vectorcall_bound"], f"ovf_add must be hooked under enable(): {info0}")
-        d0 = info0["deopt_exits"]
-        sf0 = info0["stock_fallbacks"]
 
         # Single overflow call under enable(warmup=1) must increment deopt_exits by exactly 1.
         res_ovf = call_fn(ovf_add, 2**62, 2**62)
         self.assertEqual(res_ovf, 2**63)
         self.assertIs(type(res_ovf), int)
         info1 = _V16.inspect(ovf_add)
-        self.assertEqual(info1["deopt_exits"] - d0, 1, f"double deopt telemetry: {info1}")
-        self.assertEqual(info1["stock_fallbacks"] - sf0, 0, f"unexpected fallback on deopt: {info1}")
+        assert_counter_deltas(
+            self,
+            info0,
+            info1,
+            native_ok_returns=0,
+            deopt_exits=1,
+            stock_fallbacks=0,
+            label="single overflow deopt",
+        )
 
         # Single bool fallback call under enable(warmup=1) must increment stock_fallbacks by exactly 1.
         res_bool = call_fn(ovf_add, True, False)
         self.assertEqual(res_bool, 1)
         self.assertIs(type(res_bool), int)
         info2 = _V16.inspect(ovf_add)
-        self.assertEqual(info2["stock_fallbacks"] - sf0, 1, f"double fallback telemetry: {info2}")
-        self.assertEqual(info2["deopt_exits"] - d0, 1, f"unexpected deopt on bool fallback: {info2}")
+        assert_counter_deltas(
+            self,
+            info1,
+            info2,
+            native_ok_returns=0,
+            deopt_exits=0,
+            stock_fallbacks=1,
+            label="single bool fallback",
+        )
 
 
 if __name__ == "__main__":

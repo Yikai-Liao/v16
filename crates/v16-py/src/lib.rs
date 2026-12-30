@@ -28,7 +28,7 @@ fn require_py_func(obj: &Bound<'_, PyAny>) -> PyResult<*mut ffi::PyObject> {
 
 fn parse_target_arch(arch: Option<&str>) -> PyResult<TargetArch> {
     match arch {
-        None => dispatch::host_arch().map_err(|e| PyValueError::new_err(e.to_string())),
+        None => TargetArch::host().map_err(|e| PyValueError::new_err(e.to_string())),
         Some("x86_64" | "x64") => Ok(TargetArch::X86_64),
         Some("arm64" | "aarch64") => Ok(TargetArch::AArch64),
         Some(other) => Err(PyValueError::new_err(format!("unsupported arch {other}"))),

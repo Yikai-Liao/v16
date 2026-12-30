@@ -24,25 +24,6 @@ const PY_VECTORCALL_ARGUMENTS_OFFSET: usize = 1usize << (usize::BITS - 1);
 const MAX_SPECS_PER_FN: usize = 4;
 const MAX_RECOMPILES_PER_FN: u32 = 8;
 
-/// Error returned when compiling on an unsupported target architecture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnsupportedArch;
-
-impl std::fmt::Display for UnsupportedArch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("unsupported target architecture (V16 requires 64-bit x86_64 or aarch64)")
-    }
-}
-
-pub fn host_arch() -> Result<TargetArch, UnsupportedArch> {
-    #[cfg(target_arch = "x86_64")]
-    { Ok(TargetArch::X86_64) }
-    #[cfg(target_arch = "aarch64")]
-    { Ok(TargetArch::AArch64) }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    { Err(UnsupportedArch) }
-}
-
 pub struct CompiledFn {
     pub unit: Arc<CodeUnit>,
     pub param_types: Vec<ValType>,
@@ -438,7 +419,7 @@ pub fn compile_func_with_types(
         return Err(LiftErr::BudgetExhausted("compile fuel exhausted"));
     }
     let t0 = Instant::now();
-    let arch = host_arch().map_err(|e| LiftErr::Structural(e.to_string()))?;
+    let arch = TargetArch::host().map_err(|e| LiftErr::Structural(e.to_string()))?;
     let fi = island::fn_info(py, func);
     if !fi.is_plain {
         return Err(LiftErr::Structural("non-plain function".into()));

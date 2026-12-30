@@ -1092,7 +1092,7 @@ pub fn is_scalar_candidate(meta: &CodeMeta<'_>) -> bool {
 }
 
 /// Lift a plain Python function specialized for `arg_types` into a verified [`PrimGraph`].
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "explicit FFI hook injection keeps lifter pure")]
 pub fn lift_function<'py>(
     py: Python<'py>,
     meta: &CodeMeta<'py>,

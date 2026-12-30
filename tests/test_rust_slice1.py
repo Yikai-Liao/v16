@@ -14,17 +14,11 @@ import unittest
 
 from v16 import _v16
 
+from _witness import assert_native_witness
+
 
 def _fhex(x: float) -> str:
     return "nan" if math.isnan(x) else struct.pack("!d", x).hex()
-
-
-def assert_native_witness(tc: unittest.TestCase, info: dict[str, object], label: str = "") -> None:
-    prefix = f"{label}: " if label else ""
-    tc.assertIs(info["compiled"], True, f"{prefix}not compiled")
-    tc.assertGreater(int(info["native_ok_returns"]), 0, f"{prefix}native_ok_returns == 0")  # type: ignore[arg-type]
-    tc.assertEqual(info["stock_fallbacks"], 0, f"{prefix}unexpected stock_fallbacks={info['stock_fallbacks']}")
-    tc.assertEqual(info["deopt_exits"], 0, f"{prefix}unexpected deopt_exits={info['deopt_exits']}")
 
 
 class _MyInt(int):
@@ -93,7 +87,7 @@ class TestRustSlice1B(unittest.TestCase):
 
         for fn in (branch_chain, for_break_continue, for_range_3arg, while_loop):
             info = _v16.inspect(fn)
-            assert_native_witness(self, info, fn.__name__)
+            assert_native_witness(self, info, label=fn.__name__)
             self.assertEqual(info["guards_in_loop"], 0)
 
     def test_store_fast_store_fast_and_pair_return_order(self) -> None:
@@ -107,7 +101,7 @@ class TestRustSlice1B(unittest.TestCase):
         self.assertEqual(res[1], 7)
         self.assertIs(type(res[0]), float)
         self.assertIs(type(res[1]), int)
-        assert_native_witness(self, _v16.inspect(swap_pair), "swap_pair")
+        assert_native_witness(self, _v16.inspect(swap_pair), label="swap_pair")
 
     def test_f64_libm_and_domain_deopts(self) -> None:
         def math_kernel(a: float, b: float) -> tuple[float, int]:
@@ -128,7 +122,7 @@ class TestRustSlice1B(unittest.TestCase):
             return math.sin(x)
 
         self.assertEqual(_fhex(sin_fn(0.5)), _fhex(math.sin(0.5)))
-        assert_native_witness(self, _v16.inspect(sin_fn), "sin_fn")
+        assert_native_witness(self, _v16.inspect(sin_fn), label="sin_fn")
         with self.assertRaises(ValueError):
             sin_fn(float("inf"))
 
@@ -136,11 +130,11 @@ class TestRustSlice1B(unittest.TestCase):
             return math.sqrt(x)
 
         self.assertEqual(_fhex(sqrt_fn(-0.0)), _fhex(-0.0))
-        assert_native_witness(self, _v16.inspect(sqrt_fn), "sqrt_fn")
+        assert_native_witness(self, _v16.inspect(sqrt_fn), label="sqrt_fn")
         with self.assertRaises(ValueError):
             sqrt_fn(-1.0)
 
-        assert_native_witness(self, _v16.inspect(math_kernel), "math_kernel")
+        assert_native_witness(self, _v16.inspect(math_kernel), label="math_kernel")
 
     def test_global_builtin_and_math_shadow_invalidation(self) -> None:
         ns: dict[str, object] = {"math": math}
@@ -161,7 +155,7 @@ class TestRustSlice1B(unittest.TestCase):
         self.assertEqual(f_abs(-3), 4)  # type: ignore[operator]
         self.assertEqual(f_math(9.0), 3.0)  # type: ignore[operator]
         for name, fn in (("f_range", f_range), ("f_abs", f_abs), ("f_math", f_math)):
-            assert_native_witness(self, _v16.inspect(fn), name)
+            assert_native_witness(self, _v16.inspect(fn), label=name)
         inv0 = _v16.stats()["watcher_invalidations"]
 
         ns["range"] = lambda n: [i + 1 for i in range(n)]
@@ -178,7 +172,7 @@ class TestRustSlice1B(unittest.TestCase):
             return a + b
 
         self.assertEqual(f_def(5, 1), 6)
-        assert_native_witness(self, _v16.inspect(f_def), "f_def")
+        assert_native_witness(self, _v16.inspect(f_def), label="f_def")
         inv0 = _v16.stats()["watcher_invalidations"]
         f_def.__defaults__ = (100,)
         self.assertEqual(f_def(5), 105)
@@ -197,7 +191,7 @@ class TestRustSlice1B(unittest.TestCase):
             return a * b
 
         self.assertEqual(f_code(3, 4), 7)
-        assert_native_witness(self, _v16.inspect(f_code), "f_code")
+        assert_native_witness(self, _v16.inspect(f_code), label="f_code")
         f_code.__code__ = f_alt.__code__
         self.assertEqual(f_code(3, 4), 12)
         # INTENTIONALLY_UNCOMPILABLE: invalidated after __code__ replacement
@@ -220,7 +214,7 @@ class TestRustSlice1B(unittest.TestCase):
         t.start()
         t.join()
         self.assertEqual(results, [4950] * 10)
-        assert_native_witness(self, _v16.inspect(hot_sum), "hot_sum")
+        assert_native_witness(self, _v16.inspect(hot_sum), label="hot_sum")
 
         seen_lines: list[int] = []
         tid = sys.monitoring.DEBUGGER_ID
@@ -304,8 +298,8 @@ class TestRustSlice1B(unittest.TestCase):
         self.assertEqual(cl(neg_big), neg_big)
         self.assertIs(type(fl(big)), int)
         self.assertIs(type(cl(big)), int)
-        assert_native_witness(self, _v16.inspect(fl), "fl")
-        assert_native_witness(self, _v16.inspect(cl), "cl")
+        assert_native_witness(self, _v16.inspect(fl), label="fl")
+        assert_native_witness(self, _v16.inspect(cl), label="cl")
 
     def test_delete_math_module_lifecycle_no_uaf(self) -> None:
         orig_math = sys.modules["math"]
@@ -314,7 +308,7 @@ class TestRustSlice1B(unittest.TestCase):
                 return math.sqrt(x)
 
             self.assertEqual(use_sqrt(16.0), 4.0)
-            assert_native_witness(self, _v16.inspect(use_sqrt), "use_sqrt")
+            assert_native_witness(self, _v16.inspect(use_sqrt), label="use_sqrt")
             arg = 25.0
             rc0 = sys.getrefcount(arg)
             del sys.modules["math"]
@@ -323,7 +317,7 @@ class TestRustSlice1B(unittest.TestCase):
             for _ in range(10):
                 self.assertEqual(use_sqrt(arg), 5.0)
             self.assertEqual(sys.getrefcount(arg), rc0)
-            assert_native_witness(self, _v16.inspect(use_sqrt), "use_sqrt_after_del")
+            assert_native_witness(self, _v16.inspect(use_sqrt), label="use_sqrt_after_del")
         finally:
             sys.modules["math"] = orig_math
 
@@ -333,7 +327,7 @@ class TestRustSlice1B(unittest.TestCase):
 
         self.assertEqual(add_rehook(3, 4), 7)
         info0 = _v16.inspect(add_rehook)
-        assert_native_witness(self, info0, "add_rehook_before")
+        assert_native_witness(self, info0, label="add_rehook_before")
         n0 = info0["native_ok_returns"]
 
         _v16.disable()
@@ -343,7 +337,7 @@ class TestRustSlice1B(unittest.TestCase):
         _v16.enable(warmup=1)
         self.assertEqual(add_rehook(7, 8), 15)
         info1 = _v16.inspect(add_rehook)
-        assert_native_witness(self, info1, "add_rehook_after")
+        assert_native_witness(self, info1, label="add_rehook_after")
         self.assertGreater(info1["native_ok_returns"], n0)
 
     def test_unrelated_global_mutation_does_not_invalidate(self) -> None:
@@ -356,7 +350,7 @@ class TestRustSlice1B(unittest.TestCase):
         hot_fn = ns["hot_fn"]
         self.assertEqual(hot_fn(-5), 6)  # type: ignore[operator]
         info0 = _v16.inspect(hot_fn)
-        assert_native_witness(self, info0, "hot_fn_init")
+        assert_native_witness(self, info0, label="hot_fn_init")
         inv0 = _v16.stats()["watcher_invalidations"]
         n0 = info0["native_ok_returns"]
 
@@ -364,7 +358,7 @@ class TestRustSlice1B(unittest.TestCase):
         ns["res"] = hot_fn(-9)  # type: ignore[operator]
         self.assertEqual(ns["res"], 10)
         info1 = _v16.inspect(hot_fn)
-        assert_native_witness(self, info1, "hot_fn_after_unrelated")
+        assert_native_witness(self, info1, label="hot_fn_after_unrelated")
         self.assertGreater(info1["native_ok_returns"], n0)
         self.assertEqual(_v16.stats()["watcher_invalidations"], inv0)
 
@@ -374,17 +368,17 @@ class TestRustSlice1B(unittest.TestCase):
 
         self.assertEqual(poly_add(2, 3), 5)
         info0 = _v16.inspect(poly_add)
-        assert_native_witness(self, info0, "poly_add_int")
+        assert_native_witness(self, info0, label="poly_add_int")
         n0 = info0["native_ok_returns"]
 
         self.assertEqual(poly_add(1.5, 2.5), 4.0)
         info1 = _v16.inspect(poly_add)
-        assert_native_witness(self, info1, "poly_add_float")
+        assert_native_witness(self, info1, label="poly_add_float")
         self.assertGreater(info1["native_ok_returns"], n0)
 
         self.assertEqual(poly_add(4, 6), 10)
         info2 = _v16.inspect(poly_add)
-        assert_native_witness(self, info2, "poly_add_int_again")
+        assert_native_witness(self, info2, label="poly_add_int_again")
         self.assertGreater(info2["native_ok_returns"], info1["native_ok_returns"])
 
     def test_global_mutation_fallback_restore_respecializes(self) -> None:
@@ -396,7 +390,7 @@ class TestRustSlice1B(unittest.TestCase):
         )
         fn = ns["f_abs_restore"]
         self.assertEqual(fn(-3), 4)  # type: ignore[operator]
-        assert_native_witness(self, _v16.inspect(fn), "f_abs_restore_init")
+        assert_native_witness(self, _v16.inspect(fn), label="f_abs_restore_init")
 
         ns["abs"] = lambda x: x * 10
         self.assertEqual(fn(2), 21)  # type: ignore[operator]
@@ -423,7 +417,7 @@ class TestRustSlice1B(unittest.TestCase):
         fn = ns["g_abs_explicit"]
         self.assertTrue(_v16.compile(fn))
         self.assertEqual(_v16.call(fn, -4), 5)
-        assert_native_witness(self, _v16.inspect(fn), "g_abs_explicit_init")
+        assert_native_witness(self, _v16.inspect(fn), label="g_abs_explicit_init")
 
         ns["abs"] = lambda x: x * 100
         self.assertEqual(_v16.call(fn, 2), 201)
@@ -446,7 +440,7 @@ class TestRustSlice1B(unittest.TestCase):
         self.assertAlmostEqual(loop_div(4, 7, 2), 14.0)
         for name, fn in (("loop_sin", loop_sin), ("loop_div", loop_div)):
             info = _v16.inspect(fn)
-            assert_native_witness(self, info, name)
+            assert_native_witness(self, info, label=name)
             self.assertGreater(info["guards_in_loop"], 0, f"{name} expected guards_in_loop > 0")
 
 

@@ -39,9 +39,12 @@ dead_code = "deny"
 unused_variables = "deny"
 unused_imports = "deny"
 unreachable_patterns = "deny"
-unsafe_op_in_unsafe_fn = "deny"
+unsafe_op_in_unsafe_fn = "forbid"
+static_mut_refs = "forbid"
 
 [workspace.lints.clippy]
 wildcard_enum_match_arm = "deny"
 undocumented_unsafe_blocks = "deny"
 disallowed_types = "deny"
+disallowed_methods = "deny"
+allow_attributes_without_reason = "deny"

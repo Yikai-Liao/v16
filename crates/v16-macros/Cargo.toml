@@ -14,5 +14,8 @@ proc-macro2.workspace = true
 quote.workspace = true
 syn.workspace = true
 
+[dev-dependencies]
+syn = { workspace = true, features = ["full", "visit"] }
+
 [lints]
 workspace = true

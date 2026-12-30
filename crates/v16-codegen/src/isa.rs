@@ -22,6 +22,15 @@ impl TargetArch {
             Self::AArch64 => "arm64",
         }
     }
+
+    pub fn host() -> Result<Self, CodegenError> {
+        #[cfg(target_arch = "x86_64")]
+        { Ok(Self::X86_64) }
+        #[cfg(target_arch = "aarch64")]
+        { Ok(Self::AArch64) }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        { Err(CodegenError("unsupported target architecture (V16 requires 64-bit x86_64 or aarch64)".into())) }
+    }
 }
 
 /// Error returned when verification, register allocation, assembly, or decode sealing fails.
