@@ -84,14 +84,14 @@ fn orthogonal_basis_metadata_and_decoded_cmp_pred_mnemonics() {
     assert_eq!(PrimOp::SafepointPoll {}.effect(), OpEffect::MayDeopt);
 
     let i_cases = [
-        (CmpPred::Eq, "sete", "b.eq"),
-        (CmpPred::Ne, "setne", "b.ne"),
-        (CmpPred::Lt, "setl", "b.lt"),
-        (CmpPred::Le, "setle", "b.le"),
-        (CmpPred::Gt, "setg", "b.gt"),
-        (CmpPred::Ge, "setge", "b.ge"),
+        (CmpPred::Eq, "sete", "eq", "b.ne"),
+        (CmpPred::Ne, "setne", "ne", "b.eq"),
+        (CmpPred::Lt, "setl", "lt", "b.ge"),
+        (CmpPred::Le, "setle", "le", "b.gt"),
+        (CmpPred::Gt, "setg", "gt", "b.le"),
+        (CmpPred::Ge, "setge", "ge", "b.lt"),
     ];
-    for (pred, x86_mnem, a64_mnem) in i_cases {
+    for (pred, x86_mnem, a64_cond, a64_br) in i_cases {
         let mut g = PrimGraph::new_i64(2);
         let e = g.entry;
         let a = g.param(e, 0);
@@ -105,24 +105,64 @@ fn orthogonal_basis_metadata_and_decoded_cmp_pred_mnemonics() {
             xa.disasm()
         );
         let aa = compile_graph(&g, TargetArch::AArch64).expect("aarch64 cmp");
+        let want = format!(", {a64_cond}");
         assert!(
-            aa.disasm().iter().any(|l| l.starts_with(a64_mnem)),
-            "missing {a64_mnem} in {:?}",
             aa.disasm()
+                .iter()
+                .any(|l| l.starts_with("cset") && l.ends_with(&want)),
+            "missing cset {a64_cond} in {:?}",
+            aa.disasm()
+        );
+        // Single-use Compare feeding BranchIf must fuse into direct cmp + b.cc (no cset/setcc).
+        let mut gf = PrimGraph::new_i64(2);
+        let fe = gf.entry;
+        let fa = gf.param(fe, 0);
+        let fb = gf.param(fe, 1);
+        let fc = gf.compare(fe, pred, fa, fb);
+        let tb = gf.add_block();
+        let eb = gf.add_block();
+        gf.set_term(
+            fe,
+            Terminator::BranchIf {
+                cond: fc,
+                then_bb: tb,
+                then_args: vec![],
+                else_bb: eb,
+                else_args: vec![],
+            },
+        );
+        gf.set_term(tb, Terminator::Return(fa));
+        gf.set_term(eb, Terminator::Return(fb));
+        let xaf = compile_graph(&gf, TargetArch::X86_64).expect("x86_64 fused cmp");
+        assert!(
+            !xaf.disasm().iter().any(|l| l.starts_with("set")),
+            "x86_64 failed to fuse Compare+BranchIf: {:?}",
+            xaf.disasm()
+        );
+        let aaf = compile_graph(&gf, TargetArch::AArch64).expect("aarch64 fused cmp");
+        assert!(
+            !aaf.disasm().iter().any(|l| l.starts_with("cset")),
+            "aarch64 failed to fuse Compare+BranchIf: {:?}",
+            aaf.disasm()
+        );
+        assert!(
+            aaf.disasm().iter().any(|l| l.starts_with(a64_br)),
+            "missing fused {a64_br} in {:?}",
+            aaf.disasm()
         );
     }
 
     // Verify ARM64 FP `fcmp` predicates emit IEEE-754 NaN-safe condition codes
     // (unordered NZCV=0011 -> only NE is true; EQ/MI/LS/GT/GE are all false).
     let f_cases = [
-        (CmpPred::Eq, "b.eq"),
-        (CmpPred::Ne, "b.ne"),
-        (CmpPred::Lt, "b.mi"),
-        (CmpPred::Le, "b.ls"),
-        (CmpPred::Gt, "b.gt"),
-        (CmpPred::Ge, "b.ge"),
+        (CmpPred::Eq, "eq"),
+        (CmpPred::Ne, "ne"),
+        (CmpPred::Lt, "mi"),
+        (CmpPred::Le, "ls"),
+        (CmpPred::Gt, "gt"),
+        (CmpPred::Ge, "ge"),
     ];
-    for (pred, a64_mnem) in f_cases {
+    for (pred, a64_cond) in f_cases {
         let mut g = PrimGraph::new(vec![ValType::F64, ValType::F64]);
         let e = g.entry;
         let a = g.param(e, 0);
@@ -130,14 +170,17 @@ fn orthogonal_basis_metadata_and_decoded_cmp_pred_mnemonics() {
         let c = g.compare(e, pred, a, b);
         g.set_term(e, Terminator::Return(c));
         let aa = compile_graph(&g, TargetArch::AArch64).expect("aarch64 fcmp");
+        let want = format!(", {a64_cond}");
         assert!(
             aa.disasm().iter().any(|l| l.starts_with("fcmp")),
             "missing fcmp for {pred:?} in {:?}",
             aa.disasm()
         );
         assert!(
-            aa.disasm().iter().any(|l| l.starts_with(a64_mnem)),
-            "missing {a64_mnem} for f64 {pred:?} in {:?}",
+            aa.disasm()
+                .iter()
+                .any(|l| l.starts_with("cset") && l.ends_with(&want)),
+            "missing cset {a64_cond} for f64 {pred:?} in {:?}",
             aa.disasm()
         );
     }
@@ -453,6 +496,18 @@ fn exhaustive_f64_libm_and_conv_edge_cases() {
     }
     chk(&mk_f1(UnaryOp::Neg), &singles);
     chk(&mk_f1(UnaryOp::Abs), &singles);
+    let neg_x86 = compile_graph(&mk_f1(UnaryOp::Neg), TargetArch::X86_64).expect("x86 fneg");
+    assert!(
+        neg_x86.disasm().iter().any(|l| l.starts_with("xorpd")),
+        "x86_64 f64 neg must stay in XMM domain: {:?}",
+        neg_x86.disasm()
+    );
+    let abs_x86 = compile_graph(&mk_f1(UnaryOp::Abs), TargetArch::X86_64).expect("x86 fabs");
+    assert!(
+        abs_x86.disasm().iter().any(|l| l.starts_with("andpd")),
+        "x86_64 f64 abs must stay in XMM domain: {:?}",
+        abs_x86.disasm()
+    );
     let mut f2i = PrimGraph::new(vec![ValType::F64]);
     let fe = f2i.entry;
     let fp = f2i.param(fe, 0);
@@ -702,16 +757,42 @@ fn multi_block_cfg_fib_gcd_nested_if_and_loop_swap_cycle() {
     );
     frot.set_term(exit, Terminator::Return(fs[0]));
     let a64_frot = compile_graph(&frot, TargetArch::AArch64).expect("a64 frot");
-    for line in a64_frot.disasm() {
-        for r in 8..=15 {
+    let a64_cfi = a64_frot.prologue_cfi().expect("a64 frot cfi");
+    for r in 8u16..=15 {
+        let d_pat = format!("d{r}");
+        let used = a64_frot.disasm().iter().any(|line| {
+            line.contains(&format!("{d_pat},"))
+                || line.ends_with(&format!(" {d_pat}"))
+                || line.contains(&format!("v{r}."))
+        });
+        if used {
             assert!(
-                !line.contains(&format!("d{r},"))
-                    && !line.contains(&format!(" d{r}"))
-                    && !line.contains(&format!("v{r}.")),
-                "aarch64 touched callee-saved FP reg d{r}/v{r}: {line}"
+                a64_cfi.saved_regs.iter().any(|s| s.dwarf_reg == 64 + r),
+                "aarch64 used callee-saved d{r} without DWARF SavedReg {} in {:?}",
+                64 + r,
+                a64_cfi.saved_regs
+            );
+            assert!(
+                a64_frot
+                    .disasm()
+                    .iter()
+                    .any(|l| l.starts_with("str") && l.contains(&format!("\t{d_pat},"))),
+                "aarch64 missing prologue save str for {d_pat}"
+            );
+            assert!(
+                a64_frot
+                    .disasm()
+                    .iter()
+                    .any(|l| l.starts_with("ldr") && l.contains(&format!("\t{d_pat},"))),
+                "aarch64 missing epilogue restore ldr for {d_pat}"
             );
         }
     }
+    assert!(
+        a64_cfi.saved_regs.iter().any(|s| s.dwarf_reg == 28),
+        "aarch64 libm loop must pin and save rt in x28: {:?}",
+        a64_cfi.saved_regs
+    );
     assert_matches_ref(&frot, &[Val::I64(7)], 10_000);
 }
 
@@ -874,7 +955,46 @@ fn callee_saved_poison_canary_and_libm_loop_sp_alignment() {
     g.set_term(exit, Terminator::Return(acc));
 
     let art = compile_graph(&g, TargetArch::X86_64).expect("x86_64 compile");
-    let _a64 = compile_graph(&g, TargetArch::AArch64).expect("aarch64 compile");
+    let a64 = compile_graph(&g, TargetArch::AArch64).expect("aarch64 compile");
+    let a64_cfi = a64.prologue_cfi().expect("a64 cfi");
+    assert!(
+        a64_cfi.saved_regs.iter().any(|s| s.dwarf_reg == 28),
+        "aarch64 libm loop must pin rt in x28: {:?}",
+        a64_cfi.saved_regs
+    );
+    for r in 19u16..=28 {
+        let used = a64
+            .disasm()
+            .iter()
+            .any(|l| l.contains(&format!("x{r},")) || l.ends_with(&format!(" x{r}")));
+        if used {
+            assert!(
+                a64_cfi.saved_regs.iter().any(|s| s.dwarf_reg == r),
+                "aarch64 used x{r} without SavedReg entry: {:?}",
+                a64_cfi.saved_regs
+            );
+        }
+    }
+    for r in 8u16..=15 {
+        let used = a64
+            .disasm()
+            .iter()
+            .any(|l| l.contains(&format!("d{r},")) || l.ends_with(&format!(" d{r}")));
+        if used {
+            assert!(
+                a64_cfi.saved_regs.iter().any(|s| s.dwarf_reg == 64 + r),
+                "aarch64 used d{r} without SavedReg {}: {:?}",
+                64 + r,
+                a64_cfi.saved_regs
+            );
+        }
+    }
+    let x86_cfi = art.prologue_cfi().expect("x86 cfi");
+    assert!(
+        x86_cfi.saved_regs.iter().any(|s| s.dwarf_reg == 15),
+        "x86_64 libm loop must pin rt in r15: {:?}",
+        x86_cfi.saved_regs
+    );
     let pool = CodePool::new();
     let jit = pool
         .allocate(art.code(), art.prologue_cfi().cloned(), None)
@@ -1075,7 +1195,7 @@ fn arb_cfg_graph() -> impl Strategy<Value = (PrimGraph, [Val; 4])> {
 
 #[cfg(target_arch = "x86_64")]
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(100))]
+    #![proptest_config(ProptestConfig::with_cases(250))]
     #[test]
     fn random_multi_block_cfg_differential_dual_isa((graph, args) in arb_cfg_graph()) {
         verify_graph(&graph).expect("verify_graph");
@@ -1120,20 +1240,20 @@ fn compiled_artifact_telemetry_dual_isa() {
     let sum = leaf.binary(e, BinaryOp::Add, a, b);
     leaf.set_term(e, Terminator::Return(sum));
 
-    // High-register-pressure multi-block loop (16 live i64 values > x86_64/aarch64 GPRs).
+    // High-register-pressure multi-block loop (24 live i64 values > x86_64/aarch64 GPRs).
     let mut heavy = PrimGraph::new_i64(1);
     let he = heavy.entry;
     let steps = heavy.param(he, 0);
     let zero = heavy.const_i64(he, 0);
     let one = heavy.const_i64(he, 1);
-    let init: Vec<_> = (0..16i64)
+    let init: Vec<_> = (0..24i64)
         .map(|k| heavy.const_i64(he, (k + 1) * 7))
         .collect();
     let hdr = heavy.add_block();
     let body = heavy.add_block();
     let exit = heavy.add_block();
     let cnt = heavy.add_block_param(hdr, ValType::I64);
-    let state: Vec<_> = (0..16)
+    let state: Vec<_> = (0..24)
         .map(|_| heavy.add_block_param(hdr, ValType::I64))
         .collect();
     let mut e_args = vec![zero];
@@ -1158,8 +1278,8 @@ fn compiled_artifact_telemetry_dual_isa() {
     );
     let next_cnt = heavy.binary(body, BinaryOp::Add, cnt, one);
     let mut b_args = vec![next_cnt];
-    for i in 0..16 {
-        let mixed = heavy.binary(body, BinaryOp::Add, state[i], state[(i + 1) % 16]);
+    for i in 0..24 {
+        let mixed = heavy.binary(body, BinaryOp::Add, state[i], state[(i + 1) % 24]);
         b_args.push(mixed);
     }
     heavy.set_term(
@@ -1176,15 +1296,15 @@ fn compiled_artifact_telemetry_dual_isa() {
         .unwrap();
     heavy.set_term(exit, Terminator::Return(acc));
 
-    // Two sequential non-overlapping 14-live waves reusing the same spill slots.
+    // Two sequential non-overlapping 24-live waves reusing the same spill slots.
     let build_waves = |waves: usize| {
         let mut g = PrimGraph::new_i64(2);
         let e = g.entry;
         let mut acc = g.param(e, 0);
         let step = g.param(e, 1);
         for w in 0..waves {
-            let mut live = Vec::with_capacity(14);
-            for k in 0..14i64 {
+            let mut live = Vec::with_capacity(24);
+            for k in 0..24i64 {
                 let c = g.const_i64(e, (w as i64) * 31 + k + 1);
                 let v = g.binary(e, BinaryOp::Add, acc, c);
                 live.push(g.binary(e, BinaryOp::BitXor, v, step));
@@ -1224,7 +1344,12 @@ fn compiled_artifact_telemetry_dual_isa() {
         }
         let locs = art.pc_locs();
         assert!(!locs.is_empty(), "{arch:?} pc_locs must be non-empty");
-        assert_eq!(locs.len(), g.insts.len(), "{arch:?} one pc_loc per PrimOp");
+        assert!(
+            locs.len() <= g.insts.len(),
+            "{arch:?} pc_locs {} exceeds PrimOp count {}",
+            locs.len(),
+            g.insts.len()
+        );
         let prolog_end = cfi.prolog_end_offset;
         let code_len = art.code().len() as u32;
         for w in locs.windows(2) {
@@ -1274,6 +1399,11 @@ fn compiled_artifact_telemetry_dual_isa() {
     for arch in [TargetArch::X86_64, TargetArch::AArch64] {
         let leaf_art = compile_graph(&leaf, arch).expect("compile leaf");
         check_locs(arch, &leaf, &leaf_art);
+        assert_eq!(
+            leaf_art.pc_locs().len(),
+            leaf.insts.len(),
+            "{arch:?} leaf has no foldable constants so one pc_loc per PrimOp"
+        );
         let expected_leaf_frame = match arch {
             TargetArch::X86_64 => 40,
             TargetArch::AArch64 => 48,
@@ -1385,18 +1515,29 @@ fn aarch64_immediate_materialization_exhaustive_disasm_oracle() {
         let c = g.const_i64(g.entry, expected as i64);
         g.set_term(g.entry, Terminator::Return(c));
         let art = compile_graph(&g, TargetArch::AArch64).expect("compile aarch64 const");
-        let mut reg_x16 = 0xDEAD_BEEF_CAFE_BABEu64;
-        let mut saw_x16_imm = false;
+        let mut target_reg: Option<String> = None;
+        let mut mat_val = 0xDEAD_BEEF_CAFE_BABEu64;
+        let mut saw_imm = false;
+        let mut stored_reg = false;
         for line in art.disasm() {
             let trimmed = line.trim();
             let Some((mnem, ops_raw)) = trimmed.split_once(char::is_whitespace) else {
                 continue;
             };
             let ops: Vec<&str> = ops_raw.split(',').map(str::trim).collect();
-            if ops.first().copied() != Some("x16") {
-                continue;
+            if mnem == "str"
+                && let Some(ref reg) = target_reg
+                && ops.first().copied() == Some(reg.as_str())
+                && ops.get(1).copied() == Some("[x17]")
+            {
+                stored_reg = true;
+                break;
             }
-            if ops.get(1).is_some_and(|s| s.starts_with('#')) {
+            if matches!(mnem, "mov" | "movz" | "movn" | "movk")
+                && let Some(dst) = ops.first().copied()
+                && dst.starts_with('x')
+                && ops.get(1).is_some_and(|s| s.starts_with('#'))
+            {
                 let imm_v = parse_a64_u64(ops[1]);
                 let shift = ops
                     .get(2)
@@ -1404,34 +1545,37 @@ fn aarch64_immediate_materialization_exhaustive_disasm_oracle() {
                     .map_or(0u32, |s| parse_a64_u64(s) as u32);
                 match mnem {
                     "mov" => {
-                        reg_x16 = imm_v;
-                        saw_x16_imm = true;
+                        target_reg = Some(dst.to_owned());
+                        mat_val = imm_v;
+                        saw_imm = true;
                     }
                     "movz" => {
-                        reg_x16 = imm_v << shift;
-                        saw_x16_imm = true;
+                        target_reg = Some(dst.to_owned());
+                        mat_val = imm_v << shift;
+                        saw_imm = true;
                     }
                     "movn" => {
-                        reg_x16 = !(imm_v << shift);
-                        saw_x16_imm = true;
+                        target_reg = Some(dst.to_owned());
+                        mat_val = !(imm_v << shift);
+                        saw_imm = true;
                     }
-                    "movk" => {
-                        reg_x16 = (reg_x16 & !(0xFFFFu64 << shift)) | ((imm_v & 0xFFFF) << shift);
-                        saw_x16_imm = true;
+                    "movk" if target_reg.as_deref() == Some(dst) => {
+                        mat_val = (mat_val & !(0xFFFFu64 << shift)) | ((imm_v & 0xFFFF) << shift);
+                        saw_imm = true;
                     }
                     _ => {}
                 }
             }
         }
         assert!(
-            saw_x16_imm,
-            "AArch64 emitted ZERO immediate-load instructions for {expected:#018x}: {:?}",
+            saw_imm && stored_reg,
+            "AArch64 immediate load/store missing for {expected:#018x}: {:?}",
             art.disasm()
         );
         assert_eq!(
-            reg_x16,
+            mat_val,
             expected,
-            "AArch64 materialized {reg_x16:#018x} instead of {expected:#018x}: {:?}",
+            "AArch64 materialized {mat_val:#018x} instead of {expected:#018x}: {:?}",
             art.disasm()
         );
     }

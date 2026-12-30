@@ -1,13 +1,25 @@
 // SPDX-License-Identifier: MIT
-//! Architecture-independent `regalloc2` adapter, critical-edge splitting, and checker.
+//! Architecture-independent `regalloc2` adapter, fusion, layout, and checker.
 
 use regalloc2::{
-    Block, Edit, Function, Inst, InstRange, Operand, Output, PReg, PRegSet, RegClass,
+    Block, Edit, Function, Inst, InstOrEdit, InstRange, Operand, Output, PReg, PRegSet, RegClass,
     RegallocOptions, VReg,
 };
-use v16_ir::{BlockId, EntityRef, PrimGraph, PrimOp, Terminator, ValType, ValueId};
+use v16_ir::{
+    BinaryOp, BlockId, CmpPred, ConstVal, EntityRef, PrimGraph, PrimOp, Terminator, ValType,
+    ValueId,
+};
 
 use crate::isa::{CodegenError, TargetIsa};
+
+/// Fused compare metadata attached to [`RaInst::Branch`].
+#[derive(Clone, Copy)]
+pub struct BranchCmp {
+    pub pred: CmpPred,
+    pub op_ty: ValType,
+    pub node: u32,
+    pub imm: Option<i64>,
+}
 
 /// Register-allocated instruction paired with the operand representation type needed by emitters.
 #[derive(Clone, Copy)]
@@ -16,15 +28,30 @@ pub enum RaInst {
         op: PrimOp,
         op_ty: ValType,
         node: u32,
+        imm: Option<i64>,
     },
     Jump(usize),
-    BranchIf {
+    Branch {
+        cmp: Option<BranchCmp>,
         then_bb: usize,
         else_bb: usize,
     },
     Return,
     ReturnPair,
     Deopt,
+}
+
+/// Fallthrough-aware branch emission plan shared by all backends.
+pub(crate) enum BranchPlan {
+    Fallthrough,
+    Jump(usize),
+    Then {
+        target: usize,
+        fallback: Option<usize>,
+    },
+    Else {
+        target: usize,
+    },
 }
 
 struct RaBlock {
@@ -38,6 +65,7 @@ struct RaBlock {
 /// Architecture-independent `regalloc2::Function` lowered from a verified [`PrimGraph`].
 pub struct RaFunc {
     pub(crate) insts: Vec<RaInst>,
+    pub(crate) needs_rt: bool,
     operands: Vec<Vec<Operand>>,
     clobbers: Vec<PRegSet>,
     blocks: Vec<RaBlock>,
@@ -67,23 +95,139 @@ pub(crate) fn preg_sets(ints: &[u8], floats: &[u8]) -> PRegSet {
     set
 }
 
+pub(crate) fn flip_pred(pred: CmpPred) -> CmpPred {
+    match pred {
+        CmpPred::Eq => CmpPred::Eq,
+        CmpPred::Ne => CmpPred::Ne,
+        CmpPred::Lt => CmpPred::Gt,
+        CmpPred::Le => CmpPred::Ge,
+        CmpPred::Gt => CmpPred::Lt,
+        CmpPred::Ge => CmpPred::Le,
+    }
+}
+
+pub(crate) fn invert_pred(pred: CmpPred) -> CmpPred {
+    match pred {
+        CmpPred::Eq => CmpPred::Ne,
+        CmpPred::Ne => CmpPred::Eq,
+        CmpPred::Lt => CmpPred::Ge,
+        CmpPred::Le => CmpPred::Gt,
+        CmpPred::Gt => CmpPred::Le,
+        CmpPred::Ge => CmpPred::Lt,
+    }
+}
+
+pub(crate) fn branch_plan(
+    redir: &[usize],
+    then_bb: usize,
+    else_bb: usize,
+    next_bb: Option<usize>,
+) -> BranchPlan {
+    let (t, e) = (redir[then_bb], redir[else_bb]);
+    if t == e {
+        return if Some(t) == next_bb {
+            BranchPlan::Fallthrough
+        } else {
+            BranchPlan::Jump(t)
+        };
+    }
+    if Some(t) == next_bb {
+        BranchPlan::Else { target: e }
+    } else {
+        BranchPlan::Then {
+            target: t,
+            fallback: (Some(e) != next_bb).then_some(e),
+        }
+    }
+}
+
 fn op_operand_type(graph: &PrimGraph, op: PrimOp, res: Option<(ValueId, ValType)>) -> ValType {
     op.uses()[0]
         .map(|u| graph.value_types[u])
         .unwrap_or_else(|| res.map_or(ValType::I64, |(_, ty)| ty))
 }
 
+fn fold_i64_imm<I: TargetIsa>(
+    op: PrimOp,
+    op_ty: ValType,
+    consts: &[Option<i64>],
+) -> (Option<ValueId>, Option<ValueId>, Option<i64>, bool) {
+    let [u0, u1] = op.uses();
+    let comm = match (op_ty, op) {
+        (
+            ValType::I64,
+            PrimOp::Binary {
+                op: BinaryOp::Add, ..
+            },
+        ) => true,
+        (
+            ValType::I64,
+            PrimOp::Binary {
+                op: BinaryOp::Sub, ..
+            },
+        ) => false,
+        (ValType::I64, PrimOp::Compare { .. }) => true,
+        _ => return (u0, u1, None, false),
+    };
+    let fit = |v: Option<ValueId>| {
+        v.and_then(|x| consts[x.index()])
+            .filter(|&c| I::fits_alu_imm(c))
+    };
+    if let Some(c) = fit(u1) {
+        return (u0, None, Some(c), false);
+    }
+    if comm && let Some(c) = fit(u0) {
+        return (u1, None, Some(c), true);
+    }
+    (u0, u1, None, false)
+}
+
 impl RaFunc {
     fn from_graph<I: TargetIsa>(graph: &PrimGraph) -> Self {
-        let nb = graph.blocks.len();
+        let (nb, nv) = (graph.blocks.len(), graph.value_types.len());
         let vr = |v: ValueId| VReg::new(v.index(), reg_class(graph.value_types[v]));
         let (fp0, fp1) = I::fp_call_regs();
         let call_clobbers = I::call_clobbers();
 
-        let mut raw_preds = vec![0usize; nb];
+        let (mut consts, mut uses, mut raw_preds) =
+            (vec![None; nv], vec![0usize; nv], vec![0usize; nb]);
+        let mut needs_rt = false;
+        for inst in graph.insts.values() {
+            if let (
+                PrimOp::Constant {
+                    val: ConstVal::I64(c),
+                },
+                Some((dst, _)),
+            ) = (inst.op, inst.result)
+            {
+                consts[dst.index()] = Some(c);
+            }
+            for u in inst.op.uses().into_iter().flatten() {
+                uses[u.index()] += 1;
+            }
+            let op_ty = op_operand_type(graph, inst.op, inst.result);
+            needs_rt |=
+                matches!(inst.op, PrimOp::SafepointPoll {}) || I::calls_runtime(inst.op, op_ty);
+        }
         for blk in graph.blocks.values() {
-            for (tgt, _) in blk.term.succs().into_iter().flatten() {
+            for u in blk.term.direct_uses().into_iter().flatten() {
+                uses[u.index()] += 1;
+            }
+            for (tgt, args) in blk.term.succs().into_iter().flatten() {
                 raw_preds[tgt.index()] += 1;
+                for &a in args {
+                    uses[a.index()] += 1;
+                }
+            }
+        }
+        let mut rem_uses = uses.clone();
+        for inst in graph.insts.values() {
+            let op_ty = op_operand_type(graph, inst.op, inst.result);
+            let (_, _, imm, flipped) = fold_i64_imm::<I>(inst.op, op_ty, &consts);
+            if imm.is_some()
+                && let Some(d) = inst.op.uses()[usize::from(!flipped)]
+            {
+                rem_uses[d.index()] -= 1;
             }
         }
 
@@ -102,49 +246,79 @@ impl RaFunc {
             })
             .collect();
         let mut trampolines: Vec<(usize, Vec<VReg>)> = Vec::new();
-        let mut push_inst =
-            |insts: &mut Vec<RaInst>, ri: RaInst, ops: Vec<Operand>, clob: PRegSet| {
-                insts.push(ri);
-                operands.push(ops);
-                clobbers.push(clob);
-            };
+        let mut push = |insts: &mut Vec<RaInst>, ri: RaInst, ops: Vec<Operand>, clob: PRegSet| {
+            insts.push(ri);
+            operands.push(ops);
+            clobbers.push(clob);
+        };
 
         for (bid, blk) in graph.blocks.iter() {
-            let bi = bid.index();
-            let start = insts.len();
-            for &iid in &blk.insts {
+            let (bi, start) = (bid.index(), insts.len());
+            let fused_cmp = match (&blk.term, blk.insts.last()) {
+                (Terminator::BranchIf { cond, .. }, Some(&iid)) => {
+                    let ci = &graph.insts[iid];
+                    matches!(ci.op, PrimOp::Compare { .. })
+                        && ci.result == Some((*cond, ValType::Bool))
+                        && uses[cond.index()] == 1
+                }
+                _ => false,
+            };
+            for &iid in &blk.insts[..blk.insts.len() - usize::from(fused_cmp)] {
                 let inst = &graph.insts[iid];
                 let op = inst.op;
+                if matches!(op, PrimOp::Constant { .. })
+                    && inst.result.is_some_and(|(d, _)| rem_uses[d.index()] == 0)
+                {
+                    continue;
+                }
                 let op_ty = op_operand_type(graph, op, inst.result);
                 let calls = I::calls_runtime(op, op_ty);
+                let [r0, r1] = op.uses();
+                let (u0, u1, imm, _) = if calls {
+                    (r0, r1, None, false)
+                } else {
+                    fold_i64_imm::<I>(op, op_ty, &consts)
+                };
+                let (f_def, f_uses, op_clob) = if calls {
+                    (Some(fp0), [Some(fp0), Some(fp1)], call_clobbers)
+                } else {
+                    I::fixed_op_regs(op, op_ty)
+                };
+                let pure = op.is_pure_for_operands(op_ty);
                 let mut ops = Vec::with_capacity(3);
-                if let Some((dst, _)) = inst.result {
-                    ops.push(if calls {
-                        Operand::reg_fixed_def(vr(dst), fp0)
+                if let Some((dst, dst_ty)) = inst.result {
+                    // Soundness: MayDeopt ops without a fixed def use Early defs so trapping ALU
+                    // never overwrites an input register needed on deopt edges.
+                    let reuse = !I::THREE_ADDR
+                        && pure
+                        && f_def.is_none()
+                        && u0.is_some_and(|u| reg_class(graph.value_types[u]) == reg_class(dst_ty));
+                    ops.push(if let Some(p) = f_def {
+                        Operand::reg_fixed_def(vr(dst), p)
+                    } else if !pure {
+                        Operand::reg_def_at_start(vr(dst))
+                    } else if reuse {
+                        Operand::reg_reuse_def(vr(dst), 1)
                     } else {
                         Operand::reg_def(vr(dst))
                     });
                 }
-                for (idx, u) in op.uses().into_iter().flatten().enumerate() {
-                    ops.push(if calls {
-                        Operand::reg_fixed_use(vr(u), if idx == 0 { fp0 } else { fp1 })
-                    } else {
-                        Operand::reg_use(vr(u))
-                    });
+                for (idx, u) in [u0, u1].into_iter().flatten().enumerate() {
+                    ops.push(f_uses[idx].map_or_else(
+                        || Operand::reg_use(vr(u)),
+                        |p| Operand::reg_fixed_use(vr(u), p),
+                    ));
                 }
-                push_inst(
+                push(
                     &mut insts,
                     RaInst::Op {
                         op,
                         op_ty,
                         node: iid.as_u32(),
+                        imm,
                     },
                     ops,
-                    if calls {
-                        call_clobbers
-                    } else {
-                        PRegSet::empty()
-                    },
+                    op_clob,
                 );
             }
             let (term_inst, term_ops) = match &blk.term {
@@ -179,12 +353,38 @@ impl RaFunc {
                         .succs
                         .extend([Block::new(t_id), Block::new(e_id)]);
                     blocks[bi].edge_args.extend([t_args, e_args]);
+                    let (cmp, ops) = if fused_cmp
+                        && let Some(&cmp_iid) = blk.insts.last()
+                        && let PrimOp::Compare { pred, .. } = graph.insts[cmp_iid].op
+                    {
+                        let ci = &graph.insts[cmp_iid];
+                        let op_ty = op_operand_type(graph, ci.op, ci.result);
+                        let (u0, u1, imm, flipped) = fold_i64_imm::<I>(ci.op, op_ty, &consts);
+                        let pred = if flipped { flip_pred(pred) } else { pred };
+                        let ops = [u0, u1]
+                            .into_iter()
+                            .flatten()
+                            .map(|u| Operand::reg_use(vr(u)))
+                            .collect();
+                        (
+                            Some(BranchCmp {
+                                pred,
+                                op_ty,
+                                node: cmp_iid.as_u32(),
+                                imm,
+                            }),
+                            ops,
+                        )
+                    } else {
+                        (None, vec![Operand::reg_use(vr(*cond))])
+                    };
                     (
-                        RaInst::BranchIf {
+                        RaInst::Branch {
+                            cmp,
                             then_bb: t_id,
                             else_bb: e_id,
                         },
-                        vec![Operand::reg_use(vr(*cond))],
+                        ops,
                     )
                 }
                 Terminator::Return(v) => (RaInst::Return, vec![Operand::reg_use(vr(*v))]),
@@ -194,13 +394,13 @@ impl RaFunc {
                 ),
                 Terminator::Deopt { .. } => (RaInst::Deopt, Vec::new()),
             };
-            push_inst(&mut insts, term_inst, term_ops, PRegSet::empty());
+            push(&mut insts, term_inst, term_ops, PRegSet::empty());
             blocks[bi].range = InstRange::new(Inst::new(start), Inst::new(insts.len()));
         }
 
         for (target, args) in trampolines {
             let start = insts.len();
-            push_inst(
+            push(
                 &mut insts,
                 RaInst::Jump(target),
                 Vec::new(),
@@ -215,30 +415,26 @@ impl RaFunc {
             });
         }
         for b in 0..blocks.len() {
-            let succs = blocks[b].succs.clone();
-            for s in succs {
+            for s in blocks[b].succs.clone() {
                 blocks[s.index()].preds.push(Block::new(b));
             }
         }
         let end_inst = Inst::new(insts.len());
-        let debug_labels = (0..graph.value_types.len())
+        let debug_labels = (0..nv)
             .map(|i| {
-                (
-                    VReg::new(i, reg_class(graph.value_types[ValueId::new(i)])),
-                    Inst::new(0),
-                    end_inst,
-                    i as u32,
-                )
+                let vr_i = VReg::new(i, reg_class(graph.value_types[ValueId::new(i)]));
+                (vr_i, Inst::new(0), end_inst, i as u32)
             })
             .collect();
         Self {
             insts,
+            needs_rt,
             operands,
             clobbers,
             blocks,
             debug_labels,
             entry: Block::new(graph.entry.index()),
-            num_vregs: graph.value_types.len(),
+            num_vregs: nv,
         }
     }
 }
@@ -274,7 +470,7 @@ impl Function for RaFunc {
     fn is_branch(&self, i: Inst) -> bool {
         matches!(
             self.insts[i.index()],
-            RaInst::Jump(_) | RaInst::BranchIf { .. }
+            RaInst::Jump(_) | RaInst::Branch { .. }
         )
     }
     fn branch_blockparams(&self, b: Block, _: Inst, succ_idx: usize) -> &[VReg] {
@@ -297,10 +493,42 @@ impl Function for RaFunc {
     }
 }
 
+/// Skip 0-edit jump-only blocks (except entry and cycles) and return `(redirect, next_emitted)`.
+pub(crate) fn compute_layout(func: &RaFunc, out: &Output) -> (Vec<usize>, Vec<Option<usize>>) {
+    let nb = func.num_blocks();
+    let mut redir: Vec<usize> = (0..nb).collect();
+    for bi in (0..nb).filter(|&b| b != func.entry.index()) {
+        let mut it = out.block_insts_and_edits(func, Block::new(bi));
+        if let (Some(InstOrEdit::Inst(i)), None) = (it.next(), it.next())
+            && let RaInst::Jump(tgt) = func.insts[i.index()]
+            && tgt != bi
+        {
+            redir[bi] = tgt;
+        }
+    }
+    for bi in 0..nb {
+        let mut cur = redir[bi];
+        for _ in 0..nb {
+            if cur == bi || cur == redir[cur] {
+                break;
+            }
+            cur = redir[cur];
+        }
+        redir[bi] = if cur == bi { bi } else { cur };
+    }
+    let (mut next_bb, mut cur) = (vec![None; nb], None);
+    for bi in (0..nb).rev() {
+        next_bb[bi] = cur;
+        if redir[bi] == bi {
+            cur = Some(bi);
+        }
+    }
+    (redir, next_bb)
+}
+
 /// Count distinct virtual registers assigned any stack [`regalloc2::SpillSlot`] across their live ranges.
 pub(crate) fn count_spilled_vregs(out: &Output) -> u32 {
-    let mut count = 0u32;
-    let mut last: Option<u32> = None;
+    let (mut count, mut last) = (0u32, None);
     for &(label, _, _, alloc) in &out.debug_locations {
         if alloc.is_stack() && last != Some(label) {
             last = Some(label);
@@ -310,15 +538,20 @@ pub(crate) fn count_spilled_vregs(out: &Output) -> u32 {
     count
 }
 
-pub(crate) fn used_callee_saves(out: &Output, ids: &[u8]) -> Vec<u8> {
-    let mut used = Vec::new();
-    let edit_allocs = out
+pub(crate) fn used_callee_saves(
+    out: &Output,
+    class: RegClass,
+    ids: &[u8],
+    pin: Option<u8>,
+) -> Vec<u8> {
+    let mut used: Vec<u8> = pin.into_iter().collect();
+    let edits = out
         .edits
         .iter()
         .flat_map(|(_, Edit::Move { from, to })| [*from, *to]);
-    for a in out.allocs.iter().copied().chain(edit_allocs) {
+    for a in out.allocs.iter().copied().chain(edits) {
         if let Some(p) = a.as_reg()
-            && p.class() == RegClass::Int
+            && p.class() == class
         {
             let hw = p.hw_enc() as u8;
             if ids.contains(&hw) && !used.contains(&hw) {
@@ -335,7 +568,12 @@ pub(crate) fn allocate_and_verify<I: TargetIsa>(
     graph: &PrimGraph,
 ) -> Result<(RaFunc, Output), CodegenError> {
     let func = RaFunc::from_graph::<I>(graph);
-    let env = I::machine_env();
+    let mut env = I::machine_env();
+    if func.needs_rt
+        && let Some(rt_hw) = I::pinned_rt_reg()
+    {
+        env.non_preferred_regs_by_class[0].remove(PReg::new(usize::from(rt_hw), RegClass::Int));
+    }
     let out = regalloc2::run(&func, &env, &RegallocOptions::default())
         .map_err(|e| CodegenError(format!("regalloc2 failed: {e:?}")))?;
     #[cfg(any(debug_assertions, test))]

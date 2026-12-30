@@ -85,10 +85,24 @@ pub(crate) fn finish_emit(
 /// Architecture backend contract isolating register environments, emission, and decode checks.
 pub trait TargetIsa {
     const ARCH: TargetArch;
+    /// Whether this target has native 3-address ALU instructions (`dst` may differ from `lhs`).
+    const THREE_ADDR: bool;
     fn machine_env() -> MachineEnv;
     fn call_clobbers() -> PRegSet;
     /// Fixed floating-point argument/return registers `(fp_arg0, fp_arg1)` for runtime calls.
     fn fp_call_regs() -> (PReg, PReg);
+    /// Optional fixed-register constraints `(fixed_def, [use0, use1], clobbers)` for non-call ops.
+    fn fixed_op_regs(_op: PrimOp, _op_ty: ValType) -> (Option<PReg>, [Option<PReg>; 2], PRegSet) {
+        (None, [None, None], PRegSet::empty())
+    }
+    /// Dedicated callee-saved GPR holding `rt: *const JitRuntime` when a function uses runtime state.
+    fn pinned_rt_reg() -> Option<u8> {
+        None
+    }
+    /// Whether signed integer immediate `imm` folds directly into `add`/`sub`/`cmp` encodings.
+    fn fits_alu_imm(_imm: i64) -> bool {
+        false
+    }
     /// Whether `op` with operand type `op_ty` lowers to a runtime library call.
     fn calls_runtime(op: PrimOp, op_ty: ValType) -> bool {
         match op {
