@@ -39,7 +39,6 @@ pub enum RaInst {
         else_bb: usize,
     },
     Return,
-    ReturnTuple,
     Deopt,
 }
 
@@ -167,21 +166,23 @@ fn fold_i64_imm<I: TargetIsa>(
     consts: &[Option<i64>],
 ) -> (Option<ValueId>, Option<ValueId>, Option<i64>, bool) {
     let [u0, u1] = op.uses();
-    let comm = match (op_ty, op) {
-        (
-            ValType::I64,
-            PrimOp::Binary {
-                op: BinaryOp::Add, ..
-            },
-        ) => true,
-        (
-            ValType::I64,
-            PrimOp::Binary {
-                op: BinaryOp::Sub, ..
-            },
-        ) => false,
-        (ValType::I64, PrimOp::Compare { .. }) => true,
-        _ => return (u0, u1, None, false),
+    if op_ty != ValType::I64 {
+        return (u0, u1, None, false);
+    }
+    let comm = match op {
+        PrimOp::Binary {
+            op: BinaryOp::Add, ..
+        } => true,
+        PrimOp::Binary {
+            op: BinaryOp::Sub, ..
+        } => false,
+        PrimOp::Compare { .. } => true,
+        PrimOp::Binary { .. }
+        | PrimOp::Param { .. }
+        | PrimOp::Constant { .. }
+        | PrimOp::Unary { .. }
+        | PrimOp::Cast { .. }
+        | PrimOp::SafepointPoll { .. } => return (u0, u1, None, false),
     };
     let fit = |v: Option<ValueId>| {
         v.and_then(|x| consts[x.index()])
@@ -412,7 +413,7 @@ impl RaFunc {
                 }
                 Terminator::Return(v) => (RaInst::Return, vec![Operand::reg_use(vr(*v))]),
                 Terminator::ReturnTuple(vs) => (
-                    RaInst::ReturnTuple,
+                    RaInst::Return,
                     vs.iter().map(|&v| Operand::any_use(vr(v))).collect(),
                 ),
                 Terminator::Deopt { .. } => (RaInst::Deopt, Vec::new()),
@@ -531,10 +532,7 @@ impl Function for RaFunc {
         &self.blocks[b.index()].params
     }
     fn is_ret(&self, i: Inst) -> bool {
-        matches!(
-            self.insts[i.index()],
-            RaInst::Return | RaInst::ReturnTuple | RaInst::Deopt
-        )
+        matches!(self.insts[i.index()], RaInst::Return | RaInst::Deopt)
     }
     fn is_branch(&self, i: Inst) -> bool {
         matches!(

@@ -5,11 +5,54 @@ use std::fmt;
 use std::sync::OnceLock;
 
 use asmkit::{CodeBuffer, Label};
-use regalloc2::{MachineEnv, Output, PReg, PRegSet};
+use regalloc2::{MachineEnv, Output, PReg, PRegSet, RegClass};
 use v16_ir::{PrimOp, PrologueCfi, UnaryOp, ValType};
 
 use crate::abi::{F64Bin, classify_f64_bin};
 use crate::ra::RaFunc;
+
+pub(crate) fn int_cond(pred: v16_ir::CmpPred) -> asmkit::CondCode {
+    use asmkit::CondCode;
+    use v16_ir::CmpPred;
+    match pred {
+        CmpPred::Eq => CondCode::EQ,
+        CmpPred::Ne => CondCode::NE,
+        CmpPred::Lt => CondCode::LT,
+        CmpPred::Le => CondCode::LE,
+        CmpPred::Gt => CondCode::GT,
+        CmpPred::Ge => CondCode::GE,
+    }
+}
+
+macro_rules! emit_blocks {
+    ($em:ident, $func:ident, $out:ident, $next_bb:ident $(, $try:tt)?) => {{
+        let mut loc_labels = Vec::new();
+        for bi in 0..$func.num_blocks() {
+            if $em.redir[bi] != bi {
+                continue;
+            }
+            $em.asm.bind_label($em.labels[bi]);
+            for item in $out.block_insts_and_edits($func, regalloc2::Block::new(bi)) {
+                match item {
+                    regalloc2::InstOrEdit::Edit(&regalloc2::Edit::Move { from, to }) => {
+                        $em.emit_move(from, to)
+                    }
+                    regalloc2::InstOrEdit::Inst(inst) => {
+                        let ri = $func.insts[inst.index()];
+                        if let Some(node) = ri.node() {
+                            let lbl = $em.asm.get_label();
+                            $em.asm.bind_label(lbl);
+                            loc_labels.push((lbl, node));
+                        }
+                        $em.emit_inst(ri, $out.inst_allocs(inst), $next_bb[bi]) $( $try )?;
+                    }
+                }
+            }
+        }
+        loc_labels
+    }};
+}
+pub(crate) use emit_blocks;
 
 /// Supported emission target architectures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +133,9 @@ pub trait TargetIsa {
     fn machine_env() -> MachineEnv;
     fn call_clobbers() -> PRegSet;
     /// Fixed floating-point argument/return registers `(fp_arg0, fp_arg1)` for runtime calls.
-    fn fp_call_regs() -> (PReg, PReg);
+    fn fp_call_regs() -> (PReg, PReg) {
+        (PReg::new(0, RegClass::Float), PReg::new(1, RegClass::Float))
+    }
     /// Optional fixed-register constraints `(fixed_def, [use0, use1], clobbers)` for non-call ops.
     fn fixed_op_regs(_op: PrimOp, _op_ty: ValType) -> (Option<PReg>, [Option<PReg>; 2], PRegSet) {
         (None, [None, None], PRegSet::empty())
@@ -188,6 +233,14 @@ impl CompiledArtifact {
                 res.expect("sealed artifact already passed decode_verify")
             })
             .as_slice()
+    }
+
+    pub fn disasm_with_offsets(&self) -> Vec<(u32, String)> {
+        let res = match self.arch {
+            TargetArch::X86_64 => crate::x86::disassemble_offsets(&self.code),
+            TargetArch::AArch64 => crate::a64::disassemble_offsets(&self.code),
+        };
+        res.expect("sealed artifact already passed decode_verify")
     }
 
     pub fn frame_bytes(&self) -> u32 {
