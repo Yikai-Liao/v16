@@ -1,7 +1,6 @@
 [build-system]
-requires = []
-build-backend = "pep517_backend"
-backend-path = ["tools"]
+requires = ["maturin>=1.8,<2.0"]
+build-backend = "maturin"
 
 [project]
 name = "v16"
@@ -25,3 +24,10 @@ dev = [
 
 [project.scripts]
 v16 = "v16.cli:main"
+
+[tool.maturin]
+manifest-path = "crates/v16-py/Cargo.toml"
+python-source = "python"
+module-name = "v16._v16"
+bindings = "pyo3"
+locked = true

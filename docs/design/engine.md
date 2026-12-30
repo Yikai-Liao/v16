@@ -1,6 +1,6 @@
 # Engine architecture
 
-V16 is a pure-Rust workspace plus a thin C11 CPython island, with `python/v16/` as the package shell and `tools/pep517_backend.py` as the zero-dependency PEP 517/660 build backend. Boundaries and ceilings are enforced by [`policy.toml`](../../policy.toml), [`clippy.toml`](../../clippy.toml), and `tools/repo_guard.py`.
+V16 is a pure-Rust workspace plus a thin C11 CPython island, with `python/v16/` as the package shell and `maturin` as the PEP 517/660 build backend. Boundaries and ceilings are enforced by [`policy.toml`](../../policy.toml), [`clippy.toml`](../../clippy.toml), and `tools/repo_guard.py`.
 
 ## Rust 5-crate DAG & `unsafe` fence
 
