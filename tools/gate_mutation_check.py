@@ -33,6 +33,7 @@ exclude = []
 
 [code]
 core = ["crates/*/src/**/*.rs"]
+stdlib = ["crates/*/src/stdlib/**/*.rs", "crates/*/src/stdlib_*.rs"]
 exclude = []
 """
 
@@ -40,6 +41,7 @@ CLEAN_RATCHET = {
     "max_unsafe_codepool": 10,
     "max_unsafe_py": 20,
     "max_core_sloc": 1000,
+    "max_stdlib_sloc": 500,
     "max_bare_assert_false_compiled": 5,
     "max_except_import_error_pass": 2,
     "grandfathered_dead_env_vars": ["V16_DEBUG"],
@@ -153,6 +155,10 @@ class TestProtocolParity(unittest.TestCase):
     def test_active_native_probe_self_test(self):
         info = {"compiled": True, "native_ok_returns": 1, "stock_fallbacks": 0, "deopt_exits": 0}
         self.assertTrue(_is_truly_native(info))
+
+    def test_grandfathered_partial_is_immutable(self):
+        with self.assertRaises(TypeError):
+            GRANDFATHERED_PARTIAL["NEW_KEY"] = 1
 
     def test_math_f64(self):
         assert_family_closure("MATH_F64", 7, 31)
@@ -277,9 +283,9 @@ def _check_static_mutations(tmp: Path) -> int:
     passed = 0
     base = tmp / "static_base"
     _write_tree(base, CLEAN_FILES)
-    rc, rep = _run_guard_root(base)
-    if rc != 0 or not rep.get("ok"):
-        raise AssertionError(f"clean baseline failed: {rep}")
+    rc, base_rep = _run_guard_root(base)
+    if rc != 0 or not base_rep.get("ok"):
+        raise AssertionError(f"clean baseline failed: {base_rep}")
     print("PASS [baseline] -> clean synthetic tree ok=True (cranelift-entity & string ';' allowed)")
     passed += 1
 
@@ -293,6 +299,17 @@ def _check_static_mutations(tmp: Path) -> int:
     if rc != 0 or not rep.get("ok") or not any("arch-review-trigger[file-size]" in w for w in warns):
         raise AssertionError(f"oversized non-blocking trigger failed: rc={rc} rep={rep}")
     print("PASS [arch-review-trigger] -> non-blocking WARN emitted with rc=0")
+    passed += 1
+
+    # Positive: stdlib_sloc stays excluded from core_sloc (no double-counting)
+    std_ok = tmp / "static_stdlib_ok"
+    std_files = dict(CLEAN_FILES)
+    std_files["crates/v16-ir/src/stdlib_math.rs"] = "// SPDX-License-Identifier: MIT\n" + "pub const X: u32 = 1;\n" * 10
+    _write_tree(std_ok, std_files)
+    rc, std_rep = _run_guard_root(std_ok)
+    if rc != 0 or std_rep["sloc"]["stdlib_sloc"]["code"] != 10 or std_rep["sloc"]["total"]["code"] != base_rep["sloc"]["total"]["code"]:
+        raise AssertionError(f"stdlib_sloc bucket accounting wrong: rc={rc} std={std_rep['sloc']} base={base_rep['sloc']}")
+    print("PASS [stdlib-sloc-disjoint] -> stdlib_sloc=10 excluded from core_sloc")
     passed += 1
 
     # Positive & negative partial-family-cherry-pick probe against real tests/test_protocol_parity.py
@@ -378,6 +395,11 @@ def _check_static_mutations(tmp: Path) -> int:
             "orphaned-test-file",
             "test-wiring[orphaned-test]",
             {"tests/test_orphan_probe.py": CLEAN_TEST},
+        ),
+        (
+            "stdlib-sloc-exceeds-cap",
+            "anti-magic[stdlib-sloc]",
+            {"crates/v16-ir/src/stdlib_math.rs": "// SPDX-License-Identifier: MIT\n" + "pub const X: u32 = 1;\n" * 510},
         ),
     ]
     for name, expected, overrides in static_cases:
@@ -554,6 +576,40 @@ def _check_diff_mutations(tmp: Path) -> int:
         },
         expect_ok=False,
         expect_tag="[protocol-parity]",
+    )
+    run_branch(
+        "bare-mutate-grandfathered-partial",
+        {
+            "tests/test_protocol_parity.py": CLEAN_PROTOCOL_PARITY
+            + '\nGRANDFATHERED_PARTIAL["NEW_KEY"] = 1\n'
+        },
+        expect_ok=False,
+        expect_tag="[protocol-parity]",
+    )
+    run_branch(
+        "operator-setitem-grandfathered",
+        {
+            "tests/test_protocol_parity.py": CLEAN_PROTOCOL_PARITY
+            + '\nimport operator\noperator.setitem(GRANDFATHERED_PARTIAL, "X", 1)\n'
+        },
+        expect_ok=False,
+        expect_tag="[protocol-parity]",
+    )
+    run_branch(
+        "setattr-grandfathered",
+        {
+            "tests/test_protocol_parity.py": CLEAN_PROTOCOL_PARITY
+            + '\nsetattr(object, "GRANDFATHERED_PARTIAL", {})\n'
+        },
+        expect_ok=False,
+        expect_tag="[protocol-parity]",
+    )
+    bad_std_ratchet = dict(CLEAN_RATCHET, max_stdlib_sloc=600)
+    run_branch(
+        "raise-ratchet-stdlib-sloc",
+        {"bench/ratchet.json": json.dumps(bad_std_ratchet, indent=2) + "\n"},
+        expect_ok=False,
+        expect_tag="[ratchet]",
     )
     run_branch(
         "downgrade-grandfathered-mutable",

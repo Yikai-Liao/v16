@@ -968,6 +968,23 @@ fn crate_key_for_rel(rel: &str) -> &str {
     }
 }
 
+fn file_mod_path_for_rel(rel: &str) -> Vec<String> {
+    let inner = rel.split_once("/src/").map(|(_, rest)| rest).unwrap_or(rel);
+    let stripped = inner.strip_suffix(".rs").unwrap_or(inner);
+    let mut segs: Vec<String> = stripped
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if segs
+        .last()
+        .is_some_and(|s| matches!(s.as_str(), "lib" | "main" | "mod"))
+    {
+        segs.pop();
+    }
+    segs
+}
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct QualKey {
     rel: String,
@@ -1121,11 +1138,15 @@ fn resolve_qual_key(
             return Some(cand);
         }
         let ckey = origin.crate_key();
-        return enums
+        let exact: Vec<&QualKey> = enums
             .keys()
             .chain(aliases.keys())
-            .find(|k| k.crate_key() == ckey && k.name == name && k.mod_path.ends_with(&mp))
-            .cloned();
+            .filter(|k| k.crate_key() == ckey && k.name == name && k.mod_path == mp)
+            .collect();
+        if exact.len() == 1 {
+            return Some(exact[0].clone());
+        }
+        return None;
     }
     // 1. Same file + same/ancestor module + explicit prefix.
     for depth in (0..=origin.mod_path.len()).rev() {
@@ -1158,7 +1179,7 @@ fn audit_orthogonality_types(files: &[(&str, &str)]) -> (bool, bool, Vec<String>
 
     for &(rel, src) in files {
         let file = syn::parse_file(src).unwrap_or_else(|e| panic!("syn parse {rel}: {e}"));
-        let mut mod_path = Vec::new();
+        let mut mod_path = file_mod_path_for_rel(rel);
         collect_ortho_items(
             rel,
             &mut mod_path,
@@ -1611,5 +1632,38 @@ fn adversarial_catches_valtype_bloat_and_format_cross_products() {
         errs.len(),
         2,
         "expected 2 define_ops! cross-product errors: {errs:?}"
+    );
+
+    // (e) cross-file `crate::types::ArgKind` resolution with canonical file mod paths
+    let lib_rs = concat!(
+        "pub enum ValType { I64, F64, Bool, PyObj }\n",
+        "pub struct SigKey { pub a: crate::types::ArgKind }\n",
+    );
+    let types_rs = "pub enum ArgKind { V1, V2, V3, V4, V5, V6, V7, V8, V9 }\n";
+    let (_, _, errs) = audit_orthogonality_types(&[
+        ("crates/v16-py/src/lib.rs", lib_rs),
+        ("crates/v16-py/src/types.rs", types_rs),
+    ]);
+    assert!(
+        errs.iter().any(|e| e.contains("[basis-cap]")
+            && e.contains("types::ArgKind")
+            && e.contains("9 variants > 8")),
+        "expected cross-file crate::types::ArgKind basis-cap error: {errs:?}"
+    );
+
+    let foo_bar_rs = "pub enum SubKind { MvF64 }\n";
+    let foo_mod_rs = "pub struct SigKey { pub s: self::bar::SubKind }\n";
+    let (_, _, errs) = audit_orthogonality_types(&[
+        (
+            "crates/v16-ir/src/rep.rs",
+            "pub enum ValType { I64, F64, Bool }\n",
+        ),
+        ("crates/v16-py/src/foo/mod.rs", foo_mod_rs),
+        ("crates/v16-py/src/foo/bar.rs", foo_bar_rs),
+    ]);
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("[cross-product]") && e.contains("foo::bar::SubKind::MvF64")),
+        "expected self::bar::SubKind cross-product error: {errs:?}"
     );
 }

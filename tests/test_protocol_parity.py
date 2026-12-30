@@ -7,7 +7,6 @@ import array
 import importlib
 import math
 import os
-import random
 import struct
 import sys
 import types
@@ -67,7 +66,9 @@ MATH_F64_BINARY: tuple[str, ...] = ("hypot", "atan2", "copysign", "pow")
 MATH_PRED_OPS: tuple[str, ...] = ("isnan", "isinf", "isfinite")
 MATH_INT_UNARY: tuple[str, ...] = ("isqrt",)
 MATH_INT_BINARY: tuple[str, ...] = ("gcd", "lcm")
-TUPLE_RETURN_ARITIES: tuple[int, ...] = (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+TUPLE_RETURN_ARITIES: frozenset[int] = frozenset(
+    {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20}
+)
 PEP3118_NUMERIC_FORMATS: tuple[str, ...] = (
     "b",
     "B",
@@ -185,18 +186,24 @@ def _diff_calls(
     jit_ns = dict(base_ns or {})
     code = compile(src, f"<protocol_parity:{fn_name}>", "exec")
     ref_calls = make_calls()
+    exp_outcomes: list[tuple[str, Any]] = []
+    exp_states: list[list[Any]] = []
     with _V16.disabled():
         exec(code, ref_ns)
         ref_fn = ref_ns[fn_name]
-        exp_outcomes = [_call_outcome(ref_fn, args) for args in ref_calls]
-    exp_states = [[_snapshot_obj(a) for a in args] for args in ref_calls]
+        for args in ref_calls:
+            exp_outcomes.append(_call_outcome(ref_fn, args))
+            exp_states.append([_snapshot_obj(a) for a in args])
 
     jit_calls = make_calls()
+    got_outcomes: list[tuple[str, Any]] = []
+    got_states: list[list[Any]] = []
     _V16.enable(warmup=1)
     exec(code, jit_ns)
     jit_fn = jit_ns[fn_name]
-    got_outcomes = [_call_outcome(jit_fn, args) for args in jit_calls]
-    got_states = [[_snapshot_obj(a) for a in args] for args in jit_calls]
+    for args in jit_calls:
+        got_outcomes.append(_call_outcome(jit_fn, args))
+        got_states.append([_snapshot_obj(a) for a in args])
 
     tag = label or fn_name
     case.assertEqual(len(exp_outcomes), len(got_outcomes), f"{tag}: call count mismatch")
@@ -231,6 +238,9 @@ class TestProtocolParity(unittest.TestCase):
             {"compiled": True, "native_ok_returns": 5, "stock_fallbacks": 0, "deopt_exits": 1},
         ):
             self.assertFalse(_is_truly_native(bad), f"_is_truly_native accepted bad info: {bad}")
+
+    def test_grandfathered_partial_is_immutable(self) -> None:
+        self.assertIsInstance(GRANDFATHERED_PARTIAL, types.MappingProxyType)
         with self.assertRaises(TypeError):
             GRANDFATHERED_PARTIAL["NEW_KEY"] = 1  # type: ignore[index]
 
@@ -413,9 +423,7 @@ class TestProtocolParity(unittest.TestCase):
         assert_family_closure("MATH_INT", int_native, len(MATH_INT_UNARY) + len(MATH_INT_BINARY))
 
     def test_tuple_return_family_closure_and_refcounts(self) -> None:
-        seed = int(os.environ.get("V16_PARITY_SEED", "20261231"))
-        dyn_arity = random.Random(seed).randint(13, 20)
-        arities = (*TUPLE_RETURN_ARITIES, dyn_arity)
+        arities = sorted(TUPLE_RETURN_ARITIES)
         native_count = 0
         for arity in arities:
             params = ", ".join(f"a{i}" for i in range(arity))
