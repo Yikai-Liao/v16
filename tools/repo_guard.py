@@ -43,6 +43,7 @@ PROTECTED = {
     ".rustfmt.toml": "[rustfmt]",
     "policy.toml": "[trusted-files]",
     "tests/_witness.py": "[witness]",
+    "tests/test_protocol_parity.py": "[trusted-files]",
     "crates/v16-macros/tests/governance.rs": "[governance]",
     "tools/repo_guard.py": "[governance]",
     "bench/ratchet.json": "[ratchet]",
@@ -853,6 +854,80 @@ def _load_base_trusted_globs(git_dir: str, base: str) -> tuple[tuple[str, ...], 
     return tuple(globs), []
 
 
+def _extract_protocol_parity_state(src: str) -> tuple[dict[str, int] | None, object | None, dict[str, int], int]:
+    import ast
+    tree = ast.parse(src)
+    gf: dict[str, int] | None = None
+    closure_fn: ast.FunctionDef | None = None
+    consts: dict[str, int] = {}
+    for node in tree.body:
+        name = None
+        val = None
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            name, val = node.target.id, node.value
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name, val = node.targets[0].id, node.value
+        elif isinstance(node, ast.FunctionDef) and node.name == "assert_family_closure":
+            closure_fn = node
+        if name == "GRANDFATHERED_PARTIAL" and val is not None:
+            lit = ast.literal_eval(val)
+            if not isinstance(lit, dict) or not all(
+                isinstance(k, str) and type(x) is int and x >= 0 for k, x in lit.items()
+            ):
+                raise ValueError("GRANDFATHERED_PARTIAL must be dict[str, int >= 0]")
+            gf = lit
+        elif name and val is not None and isinstance(val, (ast.Tuple, ast.List, ast.Set)):
+            consts[name] = len(val.elts)
+        elif name and val is not None and isinstance(val, ast.Dict):
+            consts[name] = len(val.keys)
+    calls = sum(
+        1
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "assert_family_closure"
+    )
+    return gf, closure_fn, consts, calls
+
+
+def _audit_protocol_parity_diff(base_src: str, head_src: str) -> list[str]:
+    import ast
+    errs: list[str] = []
+    try:
+        bgf, bfn, bconsts, bcalls = _extract_protocol_parity_state(base_src)
+    except (SyntaxError, ValueError) as exc:
+        return [f"[protocol-parity] failed to parse base tests/test_protocol_parity.py: {exc}"]
+    try:
+        hgf, hfn, hconsts, hcalls = _extract_protocol_parity_state(head_src)
+    except (SyntaxError, ValueError) as exc:
+        return [f"[protocol-parity] invalid tests/test_protocol_parity.py: {exc}"]
+    if hgf is None:
+        errs.append("[protocol-parity] removed GRANDFATHERED_PARTIAL")
+    elif bgf is not None:
+        if added := sorted(set(hgf) - set(bgf)):
+            errs.append(f"[protocol-parity] added GRANDFATHERED_PARTIAL key(s): {added}")
+        for k, bv in bgf.items():
+            if k in hgf and hgf[k] > bv:
+                errs.append(f"[protocol-parity] raised GRANDFATHERED_PARTIAL[{k!r}]: {bv}->{hgf[k]}")
+    if hfn is None or _is_gutted_guard_fn(hfn):
+        errs.append("[protocol-parity] removed/gutted assert_family_closure")
+    else:
+        names = {n.id for n in ast.walk(hfn) if isinstance(n, ast.Name)}
+        if "GRANDFATHERED_PARTIAL" not in names or not (
+            "AssertionError" in names or any(isinstance(n, ast.Assert) for n in ast.walk(hfn))
+        ):
+            errs.append("[protocol-parity] weakened assert_family_closure contract")
+        if bfn is not None:
+            b_raises = sum(1 for n in ast.walk(bfn) if isinstance(n, (ast.Raise, ast.Assert)))
+            h_raises = sum(1 for n in ast.walk(hfn) if isinstance(n, (ast.Raise, ast.Assert)))
+            if h_raises < b_raises:
+                errs.append(f"[protocol-parity] shrunk assert_family_closure checks: {b_raises}->{h_raises}")
+    for cname, blen in bconsts.items():
+        if hconsts.get(cname, -1) < blen:
+            errs.append(f"[protocol-parity] shrunk family constant {cname}: {blen}->{hconsts.get(cname)}")
+    if hcalls < bcalls:
+        errs.append(f"[protocol-parity] removed assert_family_closure call site(s): {bcalls}->{hcalls}")
+    return errs
+
+
 def check_diff(git_dir: str, base: str, head: str) -> dict:
     """Zero-human-burden monotonic anti-weakening + policy trusted_files diff audit over merge-base..head."""
     import ast
@@ -992,6 +1067,8 @@ def check_diff(git_dir: str, base: str, head: str) -> dict:
                     )
                     if base_wfn is not None and _count_fn_asserts(wfn) < _count_fn_asserts(base_wfn):
                         v.append("[witness] shrunk assertions in assert_native_witness")
+        if "tests/test_protocol_parity.py" in (op, np) and is_mod:
+            v.extend(_audit_protocol_parity_diff(show(mb, op), show(head, np)))
         if "crates/v16-macros/tests/governance.rs" in (op, np) and is_mod:
             bt, bi = _rust_test_map(show(mb, op))
             hm, hi = _rust_test_map(show(head, np))
@@ -1031,21 +1108,33 @@ def check_diff(git_dir: str, base: str, head: str) -> dict:
                     set(nj.get("grandfathered_dead_env_vars", ())) - set(oj.get("grandfathered_dead_env_vars", ()))
                 ):
                     v.append(f"[ratchet] added grandfathered_dead_env_vars: {add_e}")
+                new_tiers = nj.get("tiers", {})
+                if not isinstance(new_tiers, dict):
+                    new_tiers = {}
+                old_tiers = oj.get("tiers", {})
+                if isinstance(old_tiers, dict):
+                    for t in sorted(set(old_tiers) - set(new_tiers)):
+                        v.append(f"[ratchet] dropped tier {t} from bench/ratchet.json")
+                all_secs = [("overall", oj.get("overall", {}), nj.get("overall", {}))]
+                if isinstance(old_tiers, dict):
+                    all_secs.extend(
+                        (f"tiers.{t}", tv, new_tiers.get(t, {}))
+                        for t, tv in old_tiers.items()
+                        if t in new_tiers
+                    )
+                for sec, os_, ns_ in all_secs:
+                    if isinstance(os_, dict) and "total_cases" in os_:
+                        ot = os_["total_cases"]
+                        nt = ns_.get("total_cases") if isinstance(ns_, dict) else None
+                        if type(nt) is not int or nt < ot:
+                            v.append(f"[ratchet] lowered/removed {sec}.total_cases: {ot}->{nt}")
                 is_refactor = (
                     nj.get("ratchet_mode") == "refactor"
                     and isinstance(nj.get("phase"), str)
                     and bool(nj["phase"].strip())
                 )
                 if not is_refactor:
-                    new_tiers = nj.get("tiers", {})
-                    if not isinstance(new_tiers, dict):
-                        new_tiers = {}
-                    secs = [("overall", oj.get("overall", {}), nj.get("overall", {}))]
-                    secs.extend(
-                        (f"tiers.{t}", tv, new_tiers.get(t, {}))
-                        for t, tv in oj.get("tiers", {}).items()
-                    )
-                    for sec, os_, ns_ in secs:
+                    for sec, os_, ns_ in all_secs:
                         if not isinstance(ns_, dict):
                             ns_ = {}
                         for fk in ("min_geomean_speedup", "min_native_count"):

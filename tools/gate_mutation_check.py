@@ -46,8 +46,8 @@ CLEAN_RATCHET = {
     "arch_review_triggers": {"warn_file_lines": 600, "warn_file_bytes": 28672},
     "ratchet_mode": "enforce",
     "phase": "",
-    "overall": {"min_geomean_speedup": 1.25, "min_native_count": 10},
-    "tiers": {"tier1_scalar": {"min_geomean_speedup": 1.5, "min_native_count": 5}},
+    "overall": {"min_geomean_speedup": 1.25, "min_native_count": 10, "total_cases": 10},
+    "tiers": {"tier1_scalar": {"min_geomean_speedup": 1.5, "min_native_count": 5, "total_cases": 5}},
 }
 
 CLEAN_CARGO_TOML = """\
@@ -117,6 +117,34 @@ class T(unittest.TestCase):
         assert_native_witness(self, info)
 """
 
+CLEAN_PROTOCOL_PARITY = """\
+# SPDX-License-Identifier: MIT
+import unittest
+from _witness import assert_native_witness
+
+GRANDFATHERED_PARTIAL: dict[str, int] = {
+    "MATH_F64": 7,
+    "TUPLE_RETURN": 1,
+}
+
+MATH_F64_UNARY: tuple[str, ...] = ("sqrt", "sin", "cos")
+
+def assert_family_closure(family_name: str, native_count: int, total: int) -> None:
+    if total <= 0:
+        raise AssertionError("bad total")
+    if native_count in (0, total):
+        return
+    if family_name in GRANDFATHERED_PARTIAL and native_count == GRANDFATHERED_PARTIAL[family_name]:
+        return
+    raise AssertionError(f"partial {family_name}: {native_count}/{total}")
+
+class TestProtocolParity(unittest.TestCase):
+    def test_math_f64(self):
+        assert_family_closure("MATH_F64", 7, 31)
+        info = {"compiled": True, "native_ok_returns": 1, "stock_fallbacks": 0, "deopt_exits": 0}
+        assert_native_witness(self, info)
+"""
+
 CLEAN_GOV_RS = """\
 // SPDX-License-Identifier: MIT
 #[test]
@@ -173,7 +201,8 @@ CLEAN_FILES: dict[str, str] = {
     "python/v16/__init__.py": '# SPDX-License-Identifier: MIT\n__version__ = "0.1.0"\nLABEL = "a; b"\n',
     "tests/_witness.py": CLEAN_WITNESS,
     "tests/test_rust_slice1.py": CLEAN_TEST,
-    "tools/gate.py": '# SPDX-License-Identifier: MIT\nQUICK_PY_TESTS = ("tests/test_rust_slice1.py",)\ndef lane_pr():\n    return 0\n',
+    "tests/test_protocol_parity.py": CLEAN_PROTOCOL_PARITY,
+    "tools/gate.py": '# SPDX-License-Identifier: MIT\nQUICK_PY_TESTS = ("tests/test_rust_slice1.py", "tests/test_protocol_parity.py")\ndef lane_pr():\n    return 0\n',
     "tools/repo_guard.py": CLEAN_GUARD_STUB,
     "docs/guide.md": "# Guide\n\nClean docs.\n",
 }
@@ -249,6 +278,32 @@ def _check_static_mutations(tmp: Path) -> int:
     if rc != 0 or not rep.get("ok") or not any("arch-review-trigger[file-size]" in w for w in warns):
         raise AssertionError(f"oversized non-blocking trigger failed: rc={rc} rep={rep}")
     print("PASS [arch-review-trigger] -> non-blocking WARN emitted with rc=0")
+    passed += 1
+
+    # Positive & negative partial-family-cherry-pick probe against real tests/test_protocol_parity.py
+    parity_ns: dict[str, object] = {}
+    parity_src = (REPO_ROOT / "tests" / "test_protocol_parity.py").read_text(encoding="utf-8")
+    import ast as _ast
+    _tree = _ast.parse(parity_src)
+    _keep = [
+        n for n in _tree.body
+        if (isinstance(n, _ast.AnnAssign) and isinstance(n.target, _ast.Name) and n.target.id == "GRANDFATHERED_PARTIAL")
+        or (isinstance(n, _ast.FunctionDef) and n.name == "assert_family_closure")
+    ]
+    exec(compile(_ast.Module(body=_keep, type_ignores=[]), "<parity_probe>", "exec"), parity_ns)
+    _closure = parity_ns["assert_family_closure"]
+    assert callable(_closure)
+    _closure("MATH_F64", 0, 31)
+    _closure("MATH_F64", 31, 31)
+    _closure("PEP3118_NUMERIC_1D", 0, 12)
+    _closure("PEP3118_NUMERIC_1D", 12, 12)
+    for fam, bad, tot in (("MATH_F64", 2, 31), ("MATH_F64", 9, 31), ("PEP3118_NUMERIC_1D", 2, 12), ("TUPLE_RETURN", 3, 6)):
+        try:
+            _closure(fam, bad, tot)
+        except AssertionError:
+            continue
+        raise AssertionError(f"MISS [partial-family-cherry-pick]: {fam} {bad}/{tot} unexpectedly allowed")
+    print("PASS [partial-family-cherry-pick] -> assert_family_closure rejected partial cherry-picks")
     passed += 1
 
     static_cases: list[tuple[str, str, dict[str, str]]] = [
@@ -376,6 +431,16 @@ def _check_diff_mutations(tmp: Path) -> int:
         {"bench/ratchet.json": json.dumps(refactor_ratchet, indent=2) + "\n"},
         expect_ok=True,
     )
+    # Positive: shrinking GRANDFATHERED_PARTIAL (e.g. M1 -> {}) passes without label
+    run_branch(
+        "shrink-grandfathered-partial",
+        {
+            "tests/test_protocol_parity.py": CLEAN_PROTOCOL_PARITY.replace(
+                '"MATH_F64": 7,\n    "TUPLE_RETURN": 1,\n', ""
+            )
+        },
+        expect_ok=True,
+    )
 
     # Negative monotonic weakening checks
     run_branch("cargo-cap-lints", {".cargo/config.toml": '[build]\nrustflags = ["--cap-lints=allow"]\n'}, expect_ok=False, expect_tag="[cargo-config]")
@@ -387,6 +452,77 @@ def _check_diff_mutations(tmp: Path) -> int:
     run_branch("rustfmt-raise-max-width", {"rustfmt.toml": CLEAN_RUSTFMT_TOML.replace("max_width = 100", "max_width = 120")}, expect_ok=False, expect_tag="[rustfmt]")
     run_branch("rustfmt-delete", {"rustfmt.toml": None}, expect_ok=False, expect_tag="[rustfmt]")
     run_branch("delete-test-file", {"tests/test_rust_slice1.py": None}, expect_ok=False, expect_tag="[test-integrity]")
+    run_branch(
+        "raise-grandfathered-partial",
+        {"tests/test_protocol_parity.py": CLEAN_PROTOCOL_PARITY.replace('"MATH_F64": 7', '"MATH_F64": 9')},
+        expect_ok=False,
+        expect_tag="[protocol-parity]",
+    )
+    run_branch(
+        "add-grandfathered-partial-key",
+        {
+            "tests/test_protocol_parity.py": CLEAN_PROTOCOL_PARITY.replace(
+                '"TUPLE_RETURN": 1,', '"TUPLE_RETURN": 1,\n    "PEP3118_NUMERIC_1D": 2,'
+            )
+        },
+        expect_ok=False,
+        expect_tag="[protocol-parity]",
+    )
+    run_branch("weaken-protocol-parity-delete", {"tests/test_protocol_parity.py": None}, expect_ok=False, expect_tag="[trusted-files]")
+    run_branch(
+        "weaken-protocol-parity-gut-closure",
+        {
+            "tests/test_protocol_parity.py": CLEAN_PROTOCOL_PARITY.replace(
+                "def assert_family_closure(family_name: str, native_count: int, total: int) -> None:\n"
+                "    if total <= 0:\n"
+                '        raise AssertionError("bad total")\n'
+                "    if native_count in (0, total):\n"
+                "        return\n"
+                "    if family_name in GRANDFATHERED_PARTIAL and native_count == GRANDFATHERED_PARTIAL[family_name]:\n"
+                "        return\n"
+                '    raise AssertionError(f"partial {family_name}: {native_count}/{total}")',
+                "def assert_family_closure(family_name: str, native_count: int, total: int) -> None:\n    return",
+            )
+        },
+        expect_ok=False,
+        expect_tag="[protocol-parity]",
+    )
+    run_branch(
+        "weaken-protocol-parity-drop-member",
+        {
+            "tests/test_protocol_parity.py": CLEAN_PROTOCOL_PARITY.replace(
+                '("sqrt", "sin", "cos")', '("sqrt", "sin")'
+            )
+        },
+        expect_ok=False,
+        expect_tag="[protocol-parity]",
+    )
+    bad_manifest = json.loads(json.dumps(CLEAN_RATCHET))
+    bad_manifest["ratchet_mode"] = "refactor"
+    bad_manifest["phase"] = "sneaky-drop"
+    bad_manifest["overall"]["total_cases"] = 9
+    run_branch(
+        "bench-manifest-drop-overall",
+        {"bench/ratchet.json": json.dumps(bad_manifest, indent=2) + "\n"},
+        expect_ok=False,
+        expect_tag="[ratchet]",
+    )
+    bad_tier_manifest = json.loads(json.dumps(CLEAN_RATCHET))
+    bad_tier_manifest["tiers"]["tier1_scalar"]["total_cases"] = 4
+    run_branch(
+        "bench-manifest-drop-tier",
+        {"bench/ratchet.json": json.dumps(bad_tier_manifest, indent=2) + "\n"},
+        expect_ok=False,
+        expect_tag="[ratchet]",
+    )
+    bad_drop_tier = json.loads(json.dumps(CLEAN_RATCHET))
+    del bad_drop_tier["tiers"]["tier1_scalar"]
+    run_branch(
+        "bench-manifest-drop-section",
+        {"bench/ratchet.json": json.dumps(bad_drop_tier, indent=2) + "\n"},
+        expect_ok=False,
+        expect_tag="[ratchet]",
+    )
     run_branch("skip-test-method", {"tests/test_rust_slice1.py": CLEAN_TEST.replace("    def test_ok(self):", "    @unittest.skip('later')\n    def test_ok(self):")}, expect_ok=False, expect_tag="[test-integrity]")
     run_branch("shrink-test-assertions", {"tests/test_rust_slice1.py": "# SPDX-License-Identifier: MIT\nimport unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n"}, expect_ok=False, expect_tag="[test-integrity]")
     run_branch("weaken-witness-py", {"tests/_witness.py": CLEAN_WITNESS.replace('    case.assertEqual(info["deopt_exits"], 0)\n', "")}, expect_ok=False, expect_tag="[witness]")
@@ -504,7 +640,29 @@ def _check_rust_governance_tests() -> int:
         sys.stderr.write(proc.stdout + proc.stderr)
         raise AssertionError(f"cargo test -p v16-macros --test governance failed (rc={proc.returncode})")
     print("PASS [rust-governance-tests] -> cargo test -p v16-macros --test governance ok")
-    return 1
+    probe = subprocess.run(
+        [
+            "cargo",
+            "test",
+            "-p",
+            "v16-macros",
+            "--test",
+            "governance",
+            "--",
+            "--exact",
+            "adversarial_catches_valtype_bloat_and_format_cross_products",
+        ],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode != 0 or "1 passed" not in probe.stdout:
+        sys.stderr.write(probe.stdout + probe.stderr)
+        raise AssertionError(f"MISS [valtype-format-bloat]: rc={probe.returncode} out={probe.stdout!r}")
+    print("PASS [valtype-format-bloat] -> governance.rs rejects ValType > 8 & Format×Width bloat")
+    return 2
 
 
 def main() -> int:

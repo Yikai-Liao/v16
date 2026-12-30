@@ -1,0 +1,514 @@
+# SPDX-License-Identifier: MIT
+"""Holdout protocol-parity and all-or-none closure suite (zero bench/ imports)."""
+
+from __future__ import annotations
+
+import array
+import importlib
+import math
+import os
+import struct
+import sys
+import unittest
+from typing import Any
+
+from _witness import assert_native_witness
+
+
+def _load_v16() -> Any:
+    name = os.environ.get("V16_MODULE", "").strip()
+    return importlib.import_module(name or "v16")
+
+
+_V16 = _load_v16()
+
+# Pre-M1 origin/main baseline; monotonic diff guard forbids growing or adding keys.
+# M1 shrinks this map to {}.
+GRANDFATHERED_PARTIAL: dict[str, int] = {
+    "MATH_F64": 7,
+    "TUPLE_RETURN": 1,
+}
+
+MATH_F64_UNARY: tuple[str, ...] = (
+    "sqrt",
+    "cbrt",
+    "sin",
+    "cos",
+    "tan",
+    "asin",
+    "acos",
+    "atan",
+    "sinh",
+    "cosh",
+    "tanh",
+    "asinh",
+    "acosh",
+    "atanh",
+    "exp",
+    "exp2",
+    "expm1",
+    "log",
+    "log2",
+    "log10",
+    "log1p",
+    "fabs",
+    "floor",
+    "ceil",
+    "trunc",
+    "degrees",
+    "radians",
+)
+MATH_F64_BINARY: tuple[str, ...] = ("hypot", "atan2", "copysign", "pow")
+TUPLE_RETURN_ARITIES: tuple[int, ...] = (2, 3, 4, 5, 9, 13)
+PEP3118_NUMERIC_FORMATS: tuple[str, ...] = ("b", "B", "h", "H", "i", "I", "q", "Q", "f", "d")
+CALL_CHAIN_DEPTHS: tuple[int, ...] = (1, 2, 4, 7, 10)
+
+
+def assert_family_closure(family_name: str, native_count: int, total: int) -> None:
+    """Enforce all-or-none native lowering across a closed equivalence family."""
+    if total <= 0:
+        raise AssertionError(f"family {family_name}: total must be > 0, got {total}")
+    if native_count < 0 or native_count > total:
+        raise AssertionError(
+            f"family {family_name}: native_count={native_count} out of range [0, {total}]"
+        )
+    if native_count in (0, total):
+        return
+    if family_name in GRANDFATHERED_PARTIAL and native_count == GRANDFATHERED_PARTIAL[family_name]:
+        return
+    allowed = [0, total]
+    if family_name in GRANDFATHERED_PARTIAL:
+        allowed.append(GRANDFATHERED_PARTIAL[family_name])
+    raise AssertionError(
+        f"partial family lowering in {family_name}: {native_count}/{total} native "
+        f"(allowed: {sorted(set(allowed))})"
+    )
+
+
+def _is_truly_native(info: dict[str, Any]) -> bool:
+    return (
+        info.get("compiled") is True
+        and int(info.get("native_ok_returns", 0)) > 0
+        and int(info.get("stock_fallbacks", -1)) == 0
+        and int(info.get("deopt_exits", -1)) == 0
+    )
+
+
+def _values_equal(exp: Any, got: Any) -> bool:
+    if type(exp) is not type(got):
+        return False
+    if isinstance(exp, float):
+        return (math.isnan(exp) and math.isnan(got)) or (
+            struct.pack("!d", exp) == struct.pack("!d", got)
+        )
+    if isinstance(exp, tuple):
+        return len(exp) == len(got) and all(_values_equal(a, b) for a, b in zip(exp, got))
+    if isinstance(exp, list):
+        return len(exp) == len(got) and all(_values_equal(a, b) for a, b in zip(exp, got))
+    return bool(exp == got)
+
+
+def _call_outcome(fn: Any, args: tuple[Any, ...]) -> tuple[str, Any]:
+    try:
+        return ("val", fn(*args))
+    except BaseException as exc:
+        return ("exc", type(exc))
+
+
+def _assert_outcome_equal(
+    case: unittest.TestCase,
+    exp: tuple[str, Any],
+    got: tuple[str, Any],
+    label: str,
+) -> None:
+    case.assertEqual(exp[0], got[0], f"{label}: outcome kind mismatch exp={exp!r} got={got!r}")
+    if exp[0] == "val":
+        case.assertTrue(
+            _values_equal(exp[1], got[1]),
+            f"{label}: value mismatch exp={exp[1]!r} got={got[1]!r}",
+        )
+    else:
+        case.assertIs(exp[1], got[1], f"{label}: exception mismatch exp={exp[1]} got={got[1]}")
+
+
+def _diff_calls(
+    case: unittest.TestCase,
+    src: str,
+    fn_name: str,
+    call_args: list[tuple[Any, ...]],
+    base_ns: dict[str, Any] | None = None,
+    *,
+    label: str = "",
+) -> dict[str, Any]:
+    """Compile and execute `fn_name` under stock CPython vs V16; return `v16.inspect(jit_fn)`."""
+    ref_ns = dict(base_ns or {})
+    jit_ns = dict(base_ns or {})
+    code = compile(src, f"<protocol_parity:{fn_name}>", "exec")
+    with _V16.disabled():
+        exec(code, ref_ns)
+        ref_fn = ref_ns[fn_name]
+        exp_outcomes = [_call_outcome(ref_fn, args) for args in call_args]
+    _V16.enable(warmup=1)
+    exec(code, jit_ns)
+    jit_fn = jit_ns[fn_name]
+    for idx, (args, exp) in enumerate(zip(call_args, exp_outcomes, strict=True)):
+        got = _call_outcome(jit_fn, args)
+        _assert_outcome_equal(case, exp, got, f"{label or fn_name}[call#{idx}]{args!r}")
+    return _V16.inspect(jit_fn)
+
+
+class TestProtocolParity(unittest.TestCase):
+    def setUp(self) -> None:
+        _V16.enable(warmup=1)
+
+    def tearDown(self) -> None:
+        _V16.disable()
+
+    def test_assert_family_closure_self_test(self) -> None:
+        assert_family_closure("UNSEEN_FAMILY", 0, 10)
+        assert_family_closure("UNSEEN_FAMILY", 10, 10)
+        for fam, gf in GRANDFATHERED_PARTIAL.items():
+            assert_family_closure(fam, 0, gf + 5)
+            assert_family_closure(fam, gf, gf + 5)
+            assert_family_closure(fam, gf + 5, gf + 5)
+        for fam, bad, tot in (
+            ("MATH_F64", 2, 31),
+            ("MATH_F64", 9, 31),
+            ("PEP3118_NUMERIC_1D", 2, 10),
+            ("TUPLE_RETURN", 3, 6),
+            ("CALL_DEPTH_PERTURB", 1, 5),
+        ):
+            with self.assertRaises(AssertionError):
+                assert_family_closure(fam, bad, tot)
+
+    def test_math_f64_family_closure_and_adversarial_oracle(self) -> None:
+        self.assertEqual(len(MATH_F64_UNARY), 27)
+        self.assertEqual(len(MATH_F64_BINARY), 4)
+        native_count = 0
+        for name in MATH_F64_UNARY:
+            valid = 0.5 if name in ("asin", "acos", "atanh") else 1.5
+            valid2 = 0.25 if name in ("asin", "acos", "atanh") else 1.25
+            info = _diff_calls(
+                self,
+                f"def f_math_{name}(x):\n    return math.{name}(x)\n",
+                f"f_math_{name}",
+                [(valid,), (valid,), (valid2,), (valid,)],
+                {"math": math},
+                label=f"MATH_F64.{name}",
+            )
+            if info.get("compiled") is True:
+                assert_native_witness(self, info, label=f"MATH_F64.{name}")
+            if _is_truly_native(info):
+                native_count += 1
+        for name in MATH_F64_BINARY:
+            info = _diff_calls(
+                self,
+                f"def f_math_{name}(x, y):\n    return math.{name}(x, y)\n",
+                f"f_math_{name}",
+                [(1.5, 2.5), (1.5, 2.5), (0.75, -1.25), (1.5, 2.5)],
+                {"math": math},
+                label=f"MATH_F64.{name}",
+            )
+            if info.get("compiled") is True:
+                assert_native_witness(self, info, label=f"MATH_F64.{name}")
+            if _is_truly_native(info):
+                native_count += 1
+        assert_family_closure("MATH_F64", native_count, len(MATH_F64_UNARY) + len(MATH_F64_BINARY))
+
+        # Adversarial domain, pole, overflow, NaN, and signed-zero parity after valid warmup.
+        adv_unary: tuple[tuple[str, float, float], ...] = (
+            ("log", 1.5, -1.0),
+            ("sqrt", 4.0, -1.0),
+            ("asin", 0.5, 2.0),
+            ("acosh", 1.5, 0.5),
+            ("atanh", 0.5, 1.0),
+            ("exp", 1.0, 710.0),
+            ("sqrt", 4.0, -0.0),
+            ("sin", 1.0, float("nan")),
+        )
+        for name, warm, bad in adv_unary:
+            _diff_calls(
+                self,
+                f"def f_adv_{name}(x):\n    return math.{name}(x)\n",
+                f"f_adv_{name}",
+                [(warm,), (warm,), (warm,), (bad,), (warm,)],
+                {"math": math},
+                label=f"MATH_F64.adv.{name}",
+            )
+        _diff_calls(
+            self,
+            "def f_adv_pow(x, y):\n    return math.pow(x, y)\n",
+            "f_adv_pow",
+            [(2.0, 3.0), (2.0, 3.0), (2.0, 3.0), (-2.0, 0.5), (2.0, 3.0)],
+            {"math": math},
+            label="MATH_F64.adv.pow",
+        )
+
+        # Module monkey-patching invalidates any cached math.* specialization.
+        class _FakeMath:
+            @staticmethod
+            def sin(x: float) -> float:
+                return x + 123.0
+
+        def _run_patch(under_jit: bool) -> list[tuple[str, Any]]:
+            ns: dict[str, Any] = {"math": math}
+            code = compile("def f_patch(x):\n    return math.sin(x)\n", "<math_patch>", "exec")
+            if under_jit:
+                _V16.enable(warmup=1)
+                exec(code, ns)
+            else:
+                with _V16.disabled():
+                    exec(code, ns)
+            fn = ns["f_patch"]
+            out = [_call_outcome(fn, (0.5,)) for _ in range(3)]
+            ns["math"] = _FakeMath()
+            out.append(_call_outcome(fn, (0.5,)))
+            return out
+
+        with _V16.disabled():
+            exp_patch = _run_patch(False)
+        got_patch = _run_patch(True)
+        for i, (e, g) in enumerate(zip(exp_patch, got_patch, strict=True)):
+            _assert_outcome_equal(self, e, g, f"MATH_F64.monkey_patch[{i}]")
+
+    def test_tuple_return_family_closure_and_refcounts(self) -> None:
+        native_count = 0
+        for arity in TUPLE_RETURN_ARITIES:
+            params = ", ".join(f"a{i}" for i in range(arity))
+            src = f"def f_tup_{arity}({params}):\n    return ({params})\n"
+            args = tuple(1000003 + i for i in range(arity))
+            ref_ns: dict[str, Any] = {}
+            jit_ns: dict[str, Any] = {}
+            code = compile(src, f"<tuple_{arity}>", "exec")
+            with _V16.disabled():
+                exec(code, ref_ns)
+                exp = ref_ns[f"f_tup_{arity}"](*args)
+            _V16.enable(warmup=1)
+            exec(code, jit_ns)
+            fn = jit_ns[f"f_tup_{arity}"]
+            rc_before = [sys.getrefcount(x) for x in args]
+            for _ in range(4):
+                got = fn(*args)
+                self.assertIs(type(got), tuple)
+                self.assertEqual(got, exp)
+                del got
+            rc_after = [sys.getrefcount(x) for x in args]
+            self.assertEqual(rc_after, rc_before, f"TUPLE_RETURN[{arity}] arg refcount drift")
+            info = _V16.inspect(fn)
+            if info.get("compiled") is True:
+                assert_native_witness(self, info, label=f"TUPLE_RETURN[{arity}]")
+            if _is_truly_native(info):
+                native_count += 1
+        assert_family_closure("TUPLE_RETURN", native_count, len(TUPLE_RETURN_ARITIES))
+
+    def test_pep3118_numeric_1d_family_closure_and_edge_cases(self) -> None:
+        native_count = 0
+        for fmt in PEP3118_NUMERIC_FORMATS:
+            vals = [1, 2, 3, 4, 5, 6] if fmt != "f" and fmt != "d" else [1.5, 2.5, 3.5, 4.5, 5.5, 6.5]
+            arr = array.array(fmt, vals)
+            mv = memoryview(arr)
+            mv_strided = mv[::2]
+            mv_empty = mv[:0]
+            mv_released = memoryview(array.array(fmt, vals))
+            mv_released.release()
+            src = f"def f_buf_{fmt}(buf, i):\n    return buf[i]\n"
+            info = _diff_calls(
+                self,
+                src,
+                f"f_buf_{fmt}",
+                [(mv, 0), (mv, 1), (mv, 2), (mv, 5), (mv_strided, 2), (mv_empty, 0), (mv_released, 0)],
+                label=f"PEP3118.{fmt}",
+            )
+            if info.get("compiled") is True:
+                assert_native_witness(self, info, label=f"PEP3118.{fmt}")
+            if _is_truly_native(info):
+                native_count += 1
+
+            # Verify readonly TypeError parity on write attempts.
+            ro_mv = memoryview(array.array(fmt, vals)).toreadonly()
+            rw_arr = array.array(fmt, vals)
+            rw_mv = memoryview(rw_arr)
+            w_val: int | float = 7.5 if fmt in ("f", "d") else 7
+            _diff_calls(
+                self,
+                f"def f_bufw_{fmt}(buf, i, v):\n    buf[i] = v\n    return buf[i]\n",
+                f"f_bufw_{fmt}",
+                [(rw_mv, 0, w_val), (rw_mv, 1, w_val), (rw_mv, 2, w_val), (ro_mv, 0, w_val)],
+                label=f"PEP3118.write.{fmt}",
+            )
+
+        for label, buf, ro_buf in (
+            ("bytearray", bytearray(b"\x01\x02\x03\x04\x05\x06"), bytes(b"\x01\x02\x03\x04\x05\x06")),
+            ("bytes", bytes(b"\x01\x02\x03\x04\x05\x06"), bytes(b"\x01\x02\x03\x04\x05\x06")),
+        ):
+            mv = memoryview(buf)
+            mv_rel = memoryview(bytearray(b"\x01\x02"))
+            mv_rel.release()
+            info = _diff_calls(
+                self,
+                f"def f_buf_{label}(b, i):\n    return b[i]\n",
+                f"f_buf_{label}",
+                [(buf, 0), (buf, 1), (buf, 5), (mv[::2], 2), (mv[:0], 0), (mv_rel, 0)],
+                label=f"PEP3118.{label}",
+            )
+            if info.get("compiled") is True:
+                assert_native_witness(self, info, label=f"PEP3118.{label}")
+            if _is_truly_native(info):
+                native_count += 1
+            if label == "bytearray":
+                _diff_calls(
+                    self,
+                    "def f_bufw_ba(b, i, v):\n    b[i] = v\n    return b[i]\n",
+                    "f_bufw_ba",
+                    [(bytearray(b"\x01\x02\x03"), 0, 9), (bytearray(b"\x01\x02\x03"), 1, 8), (ro_buf, 0, 9)],
+                    label="PEP3118.write.bytearray",
+                )
+
+        assert_family_closure("PEP3118_NUMERIC_1D", native_count, len(PEP3118_NUMERIC_FORMATS) + 2)
+
+    def test_seq_tail_heterog_and_alias_mutation_oracle(self) -> None:
+        native_count = 0
+        f_args = [1.0] * 16
+        i_args = [1] * 16
+        info_get = _diff_calls(
+            self,
+            "def f_seq_get(xs, i):\n    return xs[i]\n",
+            "f_seq_get",
+            [
+                (f_args, 0),
+                (f_args, 1),
+                (i_args, 0),
+                (i_args, 1),
+                ([], 0),
+                ([1.0] * 15 + ["x"], 15),
+                ([1.0] * 15 + ["x"], -1),
+                (i_args, -1),
+            ],
+            label="SEQ_TAIL_HETEROG.get",
+        )
+        if info_get.get("compiled") is True:
+            assert_native_witness(self, info_get, label="SEQ_TAIL_HETEROG.get")
+        if _is_truly_native(info_get):
+            native_count += 1
+
+        info_sum = _diff_calls(
+            self,
+            "def f_seq_tail_sum(xs):\n    acc = 0.0\n    for i in range(len(xs)):\n        acc += xs[i]\n    return acc\n",
+            "f_seq_tail_sum",
+            [
+                ([1.0] * 16,),
+                ([1.0] * 16,),
+                ([1] * 16,),
+                ([1] * 16,),
+                ([],),
+                ([1.0] * 15 + ["x"],),
+                ([1.0] * 15 + [-2.5],),
+            ],
+            label="SEQ_TAIL_HETEROG.sum",
+        )
+        if info_sum.get("compiled") is True:
+            assert_native_witness(self, info_sum, label="SEQ_TAIL_HETEROG.sum")
+        if _is_truly_native(info_sum):
+            native_count += 1
+
+        # Mid-loop aliased mutation & borrowed-object UAF probe (x = a[0]; a[0] = b; return x).
+        def _alias_run(under_jit: bool) -> tuple[list[tuple[str, Any]], int]:
+            ns: dict[str, Any] = {}
+            code = compile(
+                "def f_alias(a, b):\n"
+                "    x = a[0]\n"
+                "    b[0] = 99\n"
+                "    return x + a[0]\n",
+                "<seq_alias>",
+                "exec",
+            )
+            if under_jit:
+                _V16.enable(warmup=1)
+                exec(code, ns)
+            else:
+                with _V16.disabled():
+                    exec(code, ns)
+            fn = ns["f_alias"]
+            out = []
+            for _ in range(3):
+                out.append(_call_outcome(fn, ([10, 20], [30, 40])))
+            aliased = [10, 20]
+            out.append(_call_outcome(fn, (aliased, aliased)))
+            info = _V16.inspect(fn) if under_jit else {}
+            return out, int(_is_truly_native(info))
+
+        with _V16.disabled():
+            exp_al, _ = _alias_run(False)
+        got_al, nat_al = _alias_run(True)
+        for idx, (e, g) in enumerate(zip(exp_al, got_al, strict=True)):
+            _assert_outcome_equal(self, e, g, f"SEQ_TAIL_HETEROG.alias[{idx}]")
+        native_count += nat_al
+
+        def _uaf_run(under_jit: bool) -> tuple[tuple[str, Any], int, int]:
+            ns: dict[str, Any] = {}
+            code = compile(
+                "def f_swap_head(a, b):\n"
+                "    x = a[0]\n"
+                "    a[0] = b\n"
+                "    return x\n",
+                "<seq_uaf>",
+                "exec",
+            )
+            if under_jit:
+                _V16.enable(warmup=1)
+                exec(code, ns)
+            else:
+                with _V16.disabled():
+                    exec(code, ns)
+            fn = ns["f_swap_head"]
+            sentinel = object()
+            replacement = object()
+            for _ in range(3):
+                holder = [object()]
+                res = fn(holder, object())
+                del res, holder
+            holder = [sentinel]
+            rc0 = sys.getrefcount(sentinel)
+            out = _call_outcome(fn, (holder, replacement))
+            same = 1 if (out[0] == "val" and out[1] is sentinel) else 0
+            del out, holder
+            rc_drift = sys.getrefcount(sentinel) - rc0
+            info = _V16.inspect(fn) if under_jit else {}
+            return ("val", same), rc_drift, int(_is_truly_native(info))
+
+        with _V16.disabled():
+            exp_uaf, exp_drift, _ = _uaf_run(False)
+        got_uaf, got_drift, nat_uaf = _uaf_run(True)
+        _assert_outcome_equal(self, exp_uaf, got_uaf, "SEQ_TAIL_HETEROG.swap_head")
+        self.assertEqual(got_drift, exp_drift, "SEQ_TAIL_HETEROG.swap_head refcount drift")
+        native_count += nat_uaf
+
+        assert_family_closure("SEQ_TAIL_HETEROG", native_count, 4)
+
+    def test_call_depth_perturb_family_closure(self) -> None:
+        native_count = 0
+        for depth in CALL_CHAIN_DEPTHS:
+            lines = ["def leaf(x):", "    return x * 2 + 1"]
+            prev = "leaf"
+            for k in range(1, depth + 1):
+                cur = f"wrap_{k}"
+                lines.append(f"def {cur}(x):")
+                lines.append(f"    return {prev}(x) + 1")
+                prev = cur
+            src = "\n".join(lines) + "\n"
+            info = _diff_calls(
+                self,
+                src,
+                prev,
+                [(3,), (4,), (5,), (-7,)],
+                label=f"CALL_DEPTH_PERTURB.d{depth}",
+            )
+            if info.get("compiled") is True:
+                assert_native_witness(self, info, label=f"CALL_DEPTH_PERTURB.d{depth}")
+            if _is_truly_native(info):
+                native_count += 1
+        assert_family_closure("CALL_DEPTH_PERTURB", native_count, len(CALL_CHAIN_DEPTHS))
+
+
+if __name__ == "__main__":
+    unittest.main()

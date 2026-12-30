@@ -64,6 +64,8 @@ FLOAT_BOUNDARY = (-0.0, 0.0, 1.0, -1.0, 0.5, -2.5, float(1 << 53), float("nan"),
 BOOL_BOUNDARY = (True, False)
 MATH_UNARY = ("sqrt", "sqrt", "sqrt", "sin", "sin", "sin", "cos", "cos", "cos", "fabs", "fabs", "fabs", "floor", "ceil")
 MATH_INT_UNARY = ("floor", "ceil", "fabs", "sqrt", "sin", "cos")
+EXTRA_MATH_UNARY = ("tan", "cbrt", "log", "log2", "expm1", "log1p")
+EXTRA_MATH_BINARY = ("atan2", "copysign")
 INT_BINOPS = (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod, ast.BitAnd, ast.BitOr, ast.BitXor, ast.LShift, ast.RShift)
 FLOAT_BINOPS = (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod)
 CMP_OPS = (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq)
@@ -138,6 +140,8 @@ def _make_shadow(name: str) -> Any:
     return types.SimpleNamespace(
         sqrt=lambda x: 0.25, sin=lambda x: 0.5, cos=lambda x: -0.5,
         floor=lambda x: 1, ceil=lambda x: 2, fabs=lambda x: 3.0, hypot=lambda x, y: 4.0,
+        tan=lambda x: 0.75, cbrt=lambda x: 1.25, log=lambda x: 2.25, log2=lambda x: 3.25,
+        expm1=lambda x: 4.25, log1p=lambda x: 5.25, atan2=lambda x, y: 6.25, copysign=lambda x, y: 7.25,
     )
 
 
@@ -994,6 +998,98 @@ class DiffFuzzerTests(unittest.TestCase):
         )
         _print_summary(res)
         self.assertFalse(res["failures"], "Stateful fuzzer caught mismatch(es):\n\n" + "\n\n".join(res["failures"]))
+
+    def test_extended_math_and_tail_heterog_profile(self) -> None:
+        u_vals = (
+            -1.0,
+            -0.0,
+            0.0,
+            0.5,
+            1.0,
+            1.5,
+            1e-12,
+            1e300,
+            float("nan"),
+            float("inf"),
+            -float("inf"),
+            (1 << 53) + 1,
+            True,
+            False,
+        )
+        b_pairs = (
+            (0.0, 0.0),
+            (0.0, -0.0),
+            (-0.0, 1.0),
+            (1.5, -2.5),
+            (-3.0, -4.0),
+            (float("nan"), 1.0),
+            (1.0, float("inf")),
+            (-float("inf"), -0.0),
+        )
+        for mfn in EXTRA_MATH_UNARY:
+            node = ast.parse(f"def f_xm_{mfn}(x):\n    return math.{mfn}(x)\n").body[0]
+            assert isinstance(node, ast.FunctionDef)
+            calls = [("primary", (1.5,))] + [("nasty", (v,)) for v in u_vals]
+            calls.append(("shadow", (1.5,)))
+            mismatch, _ = _eval_case(node, calls, "math")
+            self.assertIsNone(mismatch, f"math.{mfn} mismatch: {mismatch}")
+        for mfn in EXTRA_MATH_BINARY:
+            node = ast.parse(f"def f_xb_{mfn}(x, y):\n    return math.{mfn}(x, y)\n").body[0]
+            assert isinstance(node, ast.FunctionDef)
+            calls = [("primary", (1.5, 2.5))] + [("nasty", pair) for pair in b_pairs]
+            calls.append(("shadow", (1.5, 2.5)))
+            mismatch, _ = _eval_case(node, calls, "math")
+            self.assertIsNone(mismatch, f"math.{mfn} mismatch: {mismatch}")
+
+        seq_node = ast.parse(
+            "def f_tail_het(xs, i):\n"
+            "    return xs[i]\n"
+        ).body[0]
+        assert isinstance(seq_node, ast.FunctionDef)
+        seq_calls = [
+            ("primary", ([1.0] * 16, 0)),
+            ("primary", ([1] * 16, 1)),
+            ("nasty", ([], 0)),
+            ("nasty", ([1.0] * 15 + ["x"], 15)),
+            ("nasty", ([1.0] * 15 + ["x"], -1)),
+            ("nasty", ([1] * 15 + [None], -1)),
+        ]
+        mismatch, _ = _eval_case(seq_node, seq_calls, None)
+        self.assertIsNone(mismatch, f"tail-heterogeneous list mismatch: {mismatch}")
+
+        sum_node = ast.parse(
+            "def f_tail_sum(xs):\n"
+            "    acc = 0.0\n"
+            "    for i in range(len(xs)):\n"
+            "        acc += xs[i]\n"
+            "    return acc\n"
+        ).body[0]
+        assert isinstance(sum_node, ast.FunctionDef)
+        sum_calls = [
+            ("primary", ([1.0] * 16,)),
+            ("primary", ([1] * 16,)),
+            ("nasty", ([],)),
+            ("nasty", ([1.0] * 15 + ["x"],)),
+            ("nasty", ([1.0] * 15 + [-2.5],)),
+        ]
+        mismatch, _ = _eval_case(sum_node, sum_calls, None)
+        self.assertIsNone(mismatch, f"tail-heterogeneous sum mismatch: {mismatch}")
+
+        alias_node = ast.parse(
+            "def f_alias_mut(alias):\n"
+            "    a = [3, 4]\n"
+            "    b = a if alias else [5, 6]\n"
+            "    x = a[0]\n"
+            "    b[0] = 99\n"
+            "    return x + a[0]\n"
+        ).body[0]
+        assert isinstance(alias_node, ast.FunctionDef)
+        alias_calls = [
+            ("primary", (False,)),
+            ("nasty", (True,)),
+        ]
+        mismatch, _ = _eval_case(alias_node, alias_calls, None)
+        self.assertIsNone(mismatch, f"aliased list mutation mismatch: {mismatch}")
 
     def test_differential_fuzz_campaign(self) -> None:
         global _LAST_RESULT

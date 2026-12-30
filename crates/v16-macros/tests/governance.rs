@@ -35,6 +35,30 @@ const TARGET_ARCH_CFG_ALLOWLIST: &[&str] = &[
 ];
 const DISALLOWED_METHODS_ALLOWLIST: &[&str] = &["crates/v16-codepool/src/os_wx.rs"];
 const PURE_PYFREE_CRATES: &[&str] = &["v16-macros", "v16-ir", "v16-codegen", "v16-codepool"];
+const MAX_ORTHOGONAL_TAG_VARIANTS: usize = 8;
+const CONTAINER_FORMAT_TOKENS: &[&str] = &[
+    "mv",
+    "memview",
+    "memoryview",
+    "buf",
+    "buffer",
+    "list",
+    "tuple",
+    "array",
+    "arr",
+    "bytes",
+    "bytearray",
+    "seq",
+    "slice",
+    "vec",
+    "str",
+    "dict",
+    "set",
+];
+const SCALAR_WIDTH_TOKENS: &[&str] = &[
+    "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f16", "f32", "f64", "int", "float",
+    "bool", "scalar", "narrow", "wide",
+];
 const ALWAYS_BANNED_ALLOWS: &[&str] = &[
     "unsafe_code",
     "clippy::undocumented_unsafe_blocks",
@@ -811,6 +835,178 @@ fn assert_clean(audit: &FileAudit) {
     assert!(audit.errors.is_empty(), "errors: {:?}", audit.errors);
 }
 
+fn split_ident_tokens(ident: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = ident.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '_' {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let prev_lower = i > 0 && chars[i - 1].is_ascii_lowercase();
+        let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
+        let next_lower = chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
+        let prev_upper = i > 0 && chars[i - 1].is_ascii_uppercase();
+        if !cur.is_empty()
+            && c.is_ascii_uppercase()
+            && (prev_lower || prev_digit || (prev_upper && next_lower))
+        {
+            out.push(std::mem::take(&mut cur));
+        }
+        cur.push(c.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn is_format_width_cross_product(variant: &str) -> bool {
+    let toks = split_ident_tokens(variant);
+    let low = variant.to_ascii_lowercase().replace('_', "");
+    let has_container = toks
+        .iter()
+        .any(|t| CONTAINER_FORMAT_TOKENS.contains(&t.as_str()))
+        || low.contains("memview")
+        || low.contains("memoryview")
+        || low.contains("bytearray");
+    let has_scalar = toks
+        .iter()
+        .any(|t| SCALAR_WIDTH_TOKENS.contains(&t.as_str()));
+    has_container && has_scalar
+}
+
+fn collect_type_path_idents(ty: &Type, out: &mut Vec<String>) {
+    match ty {
+        Type::Path(tp) => {
+            if let Some(seg) = tp.path.segments.last() {
+                out.push(seg.ident.to_string());
+                if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+                    for arg in &ab.args {
+                        if let syn::GenericArgument::Type(inner) = arg {
+                            collect_type_path_idents(inner, out);
+                        }
+                    }
+                }
+            }
+        }
+        Type::Array(a) => collect_type_path_idents(&a.elem, out),
+        Type::Slice(s) => collect_type_path_idents(&s.elem, out),
+        Type::Tuple(t) => {
+            for elem in &t.elems {
+                collect_type_path_idents(elem, out);
+            }
+        }
+        Type::Reference(r) => collect_type_path_idents(&r.elem, out),
+        Type::FnPtr(_)
+        | Type::Group(_)
+        | Type::ImplTrait(_)
+        | Type::Infer(_)
+        | Type::Macro(_)
+        | Type::Never(_)
+        | Type::Paren(_)
+        | Type::Ptr(_)
+        | Type::TraitObject(_)
+        | Type::Verbatim(_)
+        | _ => {}
+    }
+}
+
+fn audit_orthogonal_enum(rel: &str, en: &syn::ItemEnum, errors: &mut Vec<String>) {
+    let name = &en.ident;
+    let n = en.variants.len();
+    if n > MAX_ORTHOGONAL_TAG_VARIANTS {
+        errors.push(format!(
+            "{rel}: `enum {name}` has {n} variants > {MAX_ORTHOGONAL_TAG_VARIANTS} orthogonal basis cap"
+        ));
+    }
+    for v in &en.variants {
+        let vid = v.ident.to_string();
+        if is_format_width_cross_product(&vid) {
+            errors.push(format!(
+                "{rel}: `enum {name}::{vid}` encodes a Format×Width cross-product (keep value/signature tags orthogonal)"
+            ));
+        }
+    }
+}
+
+fn audit_orthogonality_types(files: &[(&str, &str)]) -> (bool, bool, Vec<String>) {
+    let mut enums: BTreeMap<String, (String, syn::ItemEnum)> = BTreeMap::new();
+    let mut sig_structs: Vec<(String, syn::ItemStruct)> = Vec::new();
+    for &(rel, src) in files {
+        let file = syn::parse_file(src).unwrap_or_else(|e| panic!("syn parse {rel}: {e}"));
+        for item in file.items {
+            match item {
+                Item::Enum(en) => {
+                    enums.insert(en.ident.to_string(), (rel.to_owned(), en));
+                }
+                Item::Struct(st) if st.ident == "SigKey" => {
+                    sig_structs.push((rel.to_owned(), st));
+                }
+                Item::Const(_)
+                | Item::ExternCrate(_)
+                | Item::Fn(_)
+                | Item::ForeignMod(_)
+                | Item::Impl(_)
+                | Item::Macro(_)
+                | Item::Mod(_)
+                | Item::Static(_)
+                | Item::Struct(_)
+                | Item::Trait(_)
+                | Item::TraitAlias(_)
+                | Item::Type(_)
+                | Item::Union(_)
+                | Item::Use(_)
+                | Item::Verbatim(_)
+                | _ => {}
+            }
+        }
+    }
+    let mut errors = Vec::new();
+    let mut checked_enums = BTreeSet::new();
+    let mut seen_val_type = false;
+    let mut seen_sig_key = false;
+
+    for target in ["ValType", "ValRep", "SigKey"] {
+        if let Some((rel, en)) = enums.get(target) {
+            if target == "ValType" {
+                seen_val_type = true;
+            }
+            if target == "SigKey" {
+                seen_sig_key = true;
+            }
+            if checked_enums.insert(target.to_owned()) {
+                audit_orthogonal_enum(rel, en, &mut errors);
+            }
+        }
+    }
+    for (rel, st) in &sig_structs {
+        seen_sig_key = true;
+        let mut refs = Vec::new();
+        for f in &st.fields {
+            if let Some(fid) = &f.ident
+                && is_format_width_cross_product(&fid.to_string())
+            {
+                errors.push(format!(
+                    "{rel}: `struct SigKey.{fid}` encodes a Format×Width cross-product"
+                ));
+            }
+            collect_type_path_idents(&f.ty, &mut refs);
+        }
+        for ty_name in refs {
+            if let Some((erel, en)) = enums.get(&ty_name)
+                && checked_enums.insert(ty_name)
+            {
+                audit_orthogonal_enum(erel, en, &mut errors);
+            }
+        }
+    }
+    (seen_val_type, seen_sig_key, errors)
+}
+
 #[test]
 fn workspace_ast_and_cargo_dag_governance() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -822,6 +1018,7 @@ fn workspace_ast_and_cargo_dag_governance() {
     let mut errors = audit_cargo_toml(None, "Cargo.toml", &read(root.join("Cargo.toml")));
     let mut unsafe_by_crate: BTreeMap<String, usize> = BTreeMap::new();
     let mut seen_forbid = BTreeSet::new();
+    let mut all_rs: Vec<(String, String)> = Vec::new();
 
     for cdir in sorted_dir(&root.join("crates")) {
         if !cdir.is_dir() {
@@ -839,6 +1036,7 @@ fn workspace_ast_and_cargo_dag_governance() {
             errors.extend(audit.errors);
             errors.extend(audit_unsafe_safety_comments(&rel, &src));
             *unsafe_by_crate.entry(krate.clone()).or_insert(0) += audit.prod_unsafe_count;
+            all_rs.push((rel, src));
         }
         let manifest = cdir.join("Cargo.toml");
         if manifest.is_file() {
@@ -846,6 +1044,18 @@ fn workspace_ast_and_cargo_dag_governance() {
             errors.extend(audit_cargo_toml(Some(&krate), &rel, &read(manifest)));
         }
     }
+    let rs_refs: Vec<(&str, &str)> = all_rs
+        .iter()
+        .map(|(r, s)| (r.as_str(), s.as_str()))
+        .collect();
+    let (seen_val_type, seen_sig_key, ortho_errs) = audit_orthogonality_types(&rs_refs);
+    if !seen_val_type {
+        errors.push("missing `enum ValType` in workspace crates".to_owned());
+    }
+    if !seen_sig_key {
+        errors.push("missing `SigKey` in workspace crates".to_owned());
+    }
+    errors.extend(ortho_errs);
     for &req in FORBID_UNSAFE_FILES {
         if !seen_forbid.contains(req) {
             errors.push(format!("{req}: missing #![forbid(unsafe_code)] file"));
@@ -1060,4 +1270,51 @@ fn adversarial_catches_cross_platform_undocumented_unsafe_blocks() {
     );
     let ok_errs = audit_unsafe_safety_comments("crates/v16-codepool/src/os_wx.rs", good);
     assert!(ok_errs.is_empty(), "unexpected errors: {ok_errs:?}");
+}
+
+#[test]
+fn adversarial_catches_valtype_bloat_and_format_cross_products() {
+    let bloated = concat!(
+        "pub enum ValType { I64, F64, Bool, PyObj, T5, T6, T7, T8, T9 }\n",
+        "pub struct SigKey(pub u64);\n",
+    );
+    let (_, _, errs) = audit_orthogonality_types(&[("crates/v16-ir/src/rep.rs", bloated)]);
+    assert!(
+        errs.iter().any(|e| e.contains("9 variants > 8")),
+        "expected ValType > 8 cap error: {errs:?}"
+    );
+
+    let cross_val = concat!(
+        "pub enum ValType { I64, F64, Bool, MvF64, MemViewF32, ListF64 }\n",
+        "pub struct SigKey(pub u64);\n",
+    );
+    let (_, _, errs) = audit_orthogonality_types(&[("crates/v16-ir/src/rep.rs", cross_val)]);
+    assert_eq!(
+        errs.len(),
+        3,
+        "expected 3 Format×Width errors on ValType: {errs:?}"
+    );
+
+    let indirect_sig = concat!(
+        "pub enum ValType { I64, F64, Bool, PyObj }\n",
+        "pub enum ArgKind { ScalarI64, MvF64, ListF64 }\n",
+        "pub struct SigKey { pub args: [ArgKind; 4] }\n",
+    );
+    let (_, _, errs) =
+        audit_orthogonality_types(&[("crates/v16-py/src/dispatch.rs", indirect_sig)]);
+    assert_eq!(
+        errs.len(),
+        2,
+        "expected 2 indirect SigKey Format×Width errors: {errs:?}"
+    );
+
+    let clean = concat!(
+        "pub enum ValType { I64, F64, Bool, PyObj }\n",
+        "pub struct SigKey { pub tags: u64, pub shape_hash: u64 }\n",
+    );
+    let (seen_v, seen_s, errs) = audit_orthogonality_types(&[("crates/v16-ir/src/rep.rs", clean)]);
+    assert!(
+        seen_v && seen_s && errs.is_empty(),
+        "unexpected errors: {errs:?}"
+    );
 }

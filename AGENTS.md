@@ -13,6 +13,8 @@
 - Zero ornamental code: every pass, op, hook, or module needs a live Python witness.
 - Real-world truth over micro-toys: credit native execution only via per-function `v16.inspect(fn)` (`native_ok_returns > 0`, `stock_fallbacks == 0`, `deopt_exits == 0`); zero silent fallbacks.
 - General passes only; no magic ceilings, peepholes, or name heuristics.
+- Protocol closure over subsets: lower closed Python families via one declarative authority (`math` float algebra, all PEP-3118 numeric formats + `bytearray`/`bytes`, general tuple arity)—never cherry-pick benchmark-seen ops or encode `Format×Width` tags in `SigKey`/`ValType`.
+- Invariants over snapshots; verified lifetimes: never specialize on unguarded warmup samples (`list[0]`, arg values); require provenance, watcher epochs, or per-access guards. Borrowed `PyObj` pointers must never cross safepoints, calls, or mutations (`3.15t`-safe).
 - Buy-before-build: reuse crates unless flamegraph justifies custom code; judge by paired speedup vs Core SLOC (`tools/repo_guard.py --sloc`). Never raise `max_core_sloc` preemptively (only after global simplification + cross-family review proves necessity), and never line-golf or use `#[rustfmt::skip]` to game SLOC (`rustfmt.toml` + `cargo fmt --check` enforced).
 - Follow [docs/design/engine.md](docs/design/engine.md) for Rust crate boundaries, `pyo3`/C11-island isolation, and naming (no `v16_` macro prefixes; one `py3XX.c` per CPython minor version).
 - PR-only workflow: never commit or push directly to `main`; every change lands via a feature branch + GitHub PR with green PR CI.
