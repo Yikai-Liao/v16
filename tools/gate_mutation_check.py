@@ -17,7 +17,14 @@ CLEAN_POLICY = """\
 # SPDX-License-Identifier: MIT
 schema = 1
 phase = "refactor"
-trusted_files = ["policy.toml", "tests/**", "tools/**"]
+trusted_files = [
+  ".github/**",
+  "bench/**",
+  "conformance/**",
+  "policy.toml",
+  "tests/**",
+  "tools/**",
+]
 
 [license]
 spdx = "MIT"
@@ -140,12 +147,21 @@ def check_beta():
     if y:
         return []
     return ["bad"]
+
+def main():
+    errs = check_alpha() + check_beta()
+    if errs:
+        return 1
+    return 0
 """
 
 CLEAN_FILES: dict[str, str] = {
+    ".github/workflows/ci.yml": "# SPDX-License-Identifier: MIT\nname: CI\n",
     "policy.toml": CLEAN_POLICY,
+    "conformance/semantics.md": "# Semantics\n\nBaseline spec.\n",
     "bench/ratchet.json": json.dumps(CLEAN_RATCHET, indent=2) + "\n",
     "bench/python/suites/s.py": "# SPDX-License-Identifier: MIT\ndef bench_fn():\n    return 1\n",
+    "bench/tools/honest_leaderboard.py": "# SPDX-License-Identifier: MIT\ndef main():\n    return 0\n",
     "pyproject.toml": '[project]\nname = "v16"\nversion = "0.1.0"\n',
     "uv.lock": CLEAN_UV_LOCK,
     "Cargo.toml": CLEAN_CARGO_TOML,
@@ -161,6 +177,7 @@ CLEAN_FILES: dict[str, str] = {
     "python/v16/__init__.py": '# SPDX-License-Identifier: MIT\n__version__ = "0.1.0"\nLABEL = "a; b"\n',
     "tests/_witness.py": CLEAN_WITNESS,
     "tests/test_rust_slice1.py": CLEAN_TEST,
+    "tools/gate.py": '# SPDX-License-Identifier: MIT\nQUICK_PY_TESTS = ("tests/test_rust_slice1.py",)\ndef lane_pr():\n    return 0\n',
     "tools/repo_guard.py": CLEAN_GUARD_STUB,
     "docs/guide.md": "# Guide\n\nClean docs.\n",
 }
@@ -193,7 +210,7 @@ def _init_git_repo(repo: Path) -> None:
     _write_tree(repo, CLEAN_FILES)
     _git(repo, "init", "-q", "-b", "main")
     _git(repo, "add", "-A")
-    _git(repo, "commit", "-q", "-m", "chore: baseline")
+    _git(repo, "commit", "-q", "-s", "-m", "chore: baseline")
 
 
 def _run_guard_root(root: Path) -> tuple[int, dict]:
@@ -284,6 +301,11 @@ def _check_static_mutations(tmp: Path) -> int:
             "style[no-semicolon-packing]",
             {"tools/bad.py": "# SPDX-License-Identifier: MIT\nx = 1; y = 2\n"},
         ),
+        (
+            "orphaned-test-file",
+            "test-wiring[orphaned-test]",
+            {"tests/test_orphan_probe.py": CLEAN_TEST},
+        ),
     ]
     for name, expected, overrides in static_cases:
         d = tmp / f"static_{name}"
@@ -304,7 +326,13 @@ def _check_diff_mutations(tmp: Path) -> int:
     repo = tmp / "git_repo"
     _init_git_repo(repo)
 
-    def run_branch(name: str, edits: dict[str, str | None], *, expect_ok: bool, expect_tag: str = "") -> None:
+    def run_branch(
+        name: str,
+        edits: dict[str, str | None],
+        *,
+        expect_ok: bool,
+        expect_tag: str = "",
+    ) -> None:
         nonlocal passed
         _git(repo, "checkout", "-q", "-B", name, "main")
         _write_tree(repo, edits)
@@ -322,14 +350,34 @@ def _check_diff_mutations(tmp: Path) -> int:
             print(f"PASS [{name}] -> caught by {expect_tag}")
         passed += 1
 
-    # Positive: routine engine + new test + non-banned Rust dep passes with ZERO label
+    # Positive: routine engine + new test + brand new test file + non-banned Rust dep passes with ZERO label
     run_branch(
         "routine-engine-and-new-test",
         {
             "crates/v16-py/src/lib.rs": CLEAN_FILES["crates/v16-py/src/lib.rs"] + "pub fn h() -> u32 { 3 }\n",
             "Cargo.lock": CLEAN_CARGO_LOCK + '\n[[package]]\nname = "smallvec"\nversion = "1.13.2"\n',
             "tests/test_rust_slice1.py": CLEAN_TEST + "\n    def test_extra(self):\n        self.assertEqual(1, 1)\n",
+            "tests/test_new_feature.py": CLEAN_TEST,
         },
+        expect_ok=True,
+    )
+    # Positive: valid monotonic shrink-only bench/ratchet.json update passes with ZERO label
+    tighter_ratchet = json.loads(json.dumps(CLEAN_RATCHET))
+    tighter_ratchet["max_core_sloc"] = 950
+    tighter_ratchet["overall"]["min_geomean_speedup"] = 1.30
+    run_branch(
+        "ratchet-monotonic-tighten",
+        {"bench/ratchet.json": json.dumps(tighter_ratchet, indent=2) + "\n"},
+        expect_ok=True,
+    )
+    # Positive: explicit refactor+phase floor adjustment without raising max_* passes with ZERO label
+    refactor_ratchet = json.loads(json.dumps(CLEAN_RATCHET))
+    refactor_ratchet["ratchet_mode"] = "refactor"
+    refactor_ratchet["phase"] = "slice3"
+    refactor_ratchet["overall"]["min_geomean_speedup"] = 1.05
+    run_branch(
+        "ratchet-refactor-mode-valid",
+        {"bench/ratchet.json": json.dumps(refactor_ratchet, indent=2) + "\n"},
         expect_ok=True,
     )
 
@@ -363,11 +411,59 @@ def _check_diff_mutations(tmp: Path) -> int:
         expect_tag="[bench-isolation]",
     )
 
+    # Negative policy.toml trusted_files governance gates (must fail without trusted-bench-governance label)
+    run_branch(
+        "unlabelled-edit-github-ci-yml",
+        {".github/workflows/ci.yml": "# SPDX-License-Identifier: MIT\nname: CI\n# weakened\n"},
+        expect_ok=False,
+        expect_tag="[trusted-files]",
+    )
+    run_branch(
+        "unlabelled-edit-policy-toml",
+        {"policy.toml": CLEAN_POLICY.replace('core = ["crates/*/src/**/*.rs"]', "core = []")},
+        expect_ok=False,
+        expect_tag="[trusted-files]",
+    )
+    run_branch(
+        "unlabelled-delete-policy-toml",
+        {"policy.toml": None},
+        expect_ok=False,
+        expect_tag="[trusted-files]",
+    )
+    run_branch(
+        "unlabelled-edit-conformance",
+        {"conformance/semantics.md": "# Semantics\n\nWeakened spec.\n"},
+        expect_ok=False,
+        expect_tag="[trusted-files]",
+    )
+    run_branch(
+        "unlabelled-edit-tools-gate-py",
+        {"tools/gate.py": "# SPDX-License-Identifier: MIT\ndef lane_pr():\n    return\n"},
+        expect_ok=False,
+        expect_tag="[trusted-files]",
+    )
+    run_branch(
+        "unlabelled-gut-repo-guard-main",
+        {
+            "tools/repo_guard.py": CLEAN_GUARD_STUB.replace(
+                "def main():\n", "def main():\n    return 0\n"
+            )
+        },
+        expect_ok=False,
+        expect_tag="[trusted-files]",
+    )
+    run_branch(
+        "unlabelled-standalone-bench-leaderboard",
+        {"bench/tools/honest_leaderboard.py": "# SPDX-License-Identifier: MIT\ndef main():\n    return 1\n"},
+        expect_ok=False,
+        expect_tag="[trusted-files]",
+    )
+
     # --classify-diff accuracy: docs-only vs Rust engine
     _git(repo, "checkout", "-q", "-B", "docs-only-pr", "main")
     _write_tree(repo, {"docs/guide.md": "# Guide\n\nUpdated docs.\n"})
     _git(repo, "add", "-A")
-    _git(repo, "commit", "-q", "-m", "docs: update guide")
+    _git(repo, "commit", "-q", "-s", "-m", "docs: update guide")
     rc, cls = _run_guard_diff(repo, "main", "docs-only-pr", mode="--classify-diff")
     if rc != 0 or not cls["run_docs_only"] or cls["run_rust"] or cls["run_py"] or cls["run_bench"]:
         raise AssertionError(f"classify-diff docs-only wrong: {cls}")
@@ -378,11 +474,11 @@ def _check_diff_mutations(tmp: Path) -> int:
     _git(repo, "checkout", "-q", "-B", "pr-behind-main", "main")
     _write_tree(repo, {"crates/v16-py/src/lib.rs": CLEAN_FILES["crates/v16-py/src/lib.rs"] + "pub fn mb() -> u32 { 7 }\n"})
     _git(repo, "add", "-A")
-    _git(repo, "commit", "-q", "-m", "feat: engine change on older base")
+    _git(repo, "commit", "-q", "-s", "-m", "feat: engine change on older base")
     _git(repo, "checkout", "-q", "main")
     _write_tree(repo, {"tests/test_rust_slice1.py": CLEAN_TEST + "\n    def test_from_newer_main(self):\n        self.assertEqual(2, 2)\n"})
     _git(repo, "add", "-A")
-    _git(repo, "commit", "-q", "-m", "test: main advanced after PR branched")
+    _git(repo, "commit", "-q", "-s", "-m", "test: main advanced after PR branched")
     rc, rep = _run_guard_diff(repo, "main", "pr-behind-main")
     if rc != 0 or not rep.get("ok"):
         raise AssertionError(f"MERGE_BASE FALSE POSITIVE when main advanced: {rep}")

@@ -90,6 +90,7 @@ jobs:
       - uses: ./.github/actions/setup-v16
         with:
           python-version: "3.15t"
+          no-dev: "true"
       - name: Run free-threaded quick and anti-cheat gates
         env:
           V16_REQUIRE_FREE_THREADED: "1"

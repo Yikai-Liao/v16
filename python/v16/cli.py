@@ -15,6 +15,7 @@ Interface contract:
 
 from __future__ import annotations
 
+import builtins
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import json
@@ -434,8 +435,20 @@ def main(argv: list[str] | None = None) -> int:
                 sys.path.insert(0, "")
             code_str = args[1]
             sys.argv = ["-c", *args[2:]]
-            run_globals = {"__name__": "__main__"}
-            exec(compile(code_str, "<string>", "exec"), run_globals)
+            main_mod = types.ModuleType("__main__")
+            main_mod.__builtins__ = builtins
+            main_mod.__package__ = None
+            main_mod.__spec__ = None
+            run_globals = main_mod.__dict__
+            prev_main = sys.modules.get("__main__")
+            sys.modules["__main__"] = main_mod
+            try:
+                exec(compile(code_str, "<string>", "exec"), run_globals)
+            finally:
+                if prev_main is None:
+                    sys.modules.pop("__main__", None)
+                else:
+                    sys.modules["__main__"] = prev_main
         else:
             script = args[0]
             script_dir = os.path.dirname(os.path.abspath(script))

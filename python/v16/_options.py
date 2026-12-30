@@ -11,7 +11,8 @@ DEFAULT_WARMUP = 8
 DEFAULT_TYPE_HINTS = True
 DEFAULT_PARALLEL_LOOPS = False
 
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_TRUTHY_WORDS = frozenset({"true", "yes", "on"})
+_TRUTHY = frozenset({"1", *_TRUTHY_WORDS})
 _FALSY = frozenset({"", "0", "false", "no", "off"})
 
 
@@ -68,9 +69,18 @@ def validate_enable_options(
 
 def parse_env_options(environ: Mapping[str, str]) -> EnableOptions | None:
     raw = environ.get("V16", "").strip()
-    if raw.lower() in _FALSY:
+    norm = raw.lower()
+    if norm in _FALSY:
         return None
-    warmup = int(raw) if raw.isdigit() else DEFAULT_WARMUP
+    if norm in _TRUTHY_WORDS:
+        warmup = DEFAULT_WARMUP
+    elif raw.isascii() and raw.isdigit():
+        warmup = int(raw)
+    else:
+        raise ValueError(
+            f"Invalid value for V16: {raw!r} "
+            "(expected a non-negative integer or true/false/yes/no/on/off)"
+        )
 
     th_raw = environ.get("V16_TYPE_HINTS", "").strip()
     type_hints = parse_bool_str(th_raw, "V16_TYPE_HINTS") if th_raw else DEFAULT_TYPE_HINTS

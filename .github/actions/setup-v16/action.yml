@@ -23,6 +23,10 @@ inputs:
     description: Whether to run `uv sync --locked --no-editable`
     required: false
     default: "true"
+  no-dev:
+    description: Skip dev dependency group
+    required: false
+    default: "false"
   install-clang:
     description: Whether to install Clang on Linux runners
     required: false
@@ -42,6 +46,8 @@ runs:
         targets: ${{ inputs.targets }}
 
     - uses: Swatinem/rust-cache@v2
+      env:
+        RUSTUP_TOOLCHAIN: ${{ inputs.toolchain }}
       with:
         shared-key: ${{ inputs.toolchain }}-${{ inputs.python-version }}
         cache-on-failure: true
@@ -59,9 +65,14 @@ runs:
       env:
         CC: clang
         TMPDIR: ${{ runner.temp }}
+        NO_DEV: ${{ inputs.no-dev }}
       run: |
         set -euo pipefail
-        uv sync --locked --no-editable --python "${{ inputs.python-version }}"
+        sync_args=(--locked --no-editable --python "${{ inputs.python-version }}")
+        if [ "$NO_DEV" = "true" ]; then
+          sync_args+=(--no-dev)
+        fi
+        uv sync "${sync_args[@]}"
 
     - name: Install Python interpreter (no sync)
       if: inputs.sync != 'true' && inputs.python-version != ''

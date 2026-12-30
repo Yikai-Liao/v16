@@ -242,6 +242,94 @@ class TestV16Cli(unittest.TestCase):
             self.assertEqual(bisect_res["schema"], "v16.debug.bisect.v1")
             self.assertEqual(bisect_res["status"], "clean")
 
+    def test_dash_c_binds_sys_modules_main_for_dataclass_and_pickle(self) -> None:
+        snippet = textwrap.dedent(
+            """\
+            from __future__ import annotations
+
+            from dataclasses import dataclass
+            import pickle
+            import sys
+
+            @dataclass
+            class Point:
+                x: int
+                y: int
+
+            def sum_points(n: int) -> int:
+                acc = 0
+                for i in range(n):
+                    acc += i + 1
+                return acc
+
+            main_mod = sys.modules["__main__"]
+            assert main_mod.__name__ == "__main__", main_mod.__name__
+            assert getattr(main_mod, "Point", None) is Point
+            p = Point(3, 4)
+            assert pickle.loads(pickle.dumps(p)) == p
+
+            out = 0
+            for _ in range(16):
+                out = sum_points(12)
+            print(f"MAIN_OK={out}:{p.x},{p.y}")
+            """
+        )
+        cp = _run_v16("--inspect=sum_points", "--json", "-c", snippet)
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        self.assertEqual(cp.stdout, "MAIN_OK=78:3,4\n")
+        payload = json.loads(cp.stderr)
+        self.assertEqual(payload["missing"], [])
+        self.assertEqual(len(payload["inspect"]), 1, payload)
+        assert_native_witness(self, payload["inspect"][0], min_calls=1, label="cli -c __main__")
+
+    def test_env_v16_options_accept_valid_and_reject_malformed(self) -> None:
+        from v16._options import DEFAULT_WARMUP, parse_env_options
+
+        for falsy in ("", "0", "false", "FALSE", "no", "off", "  Off "):
+            self.assertIsNone(parse_env_options({"V16": falsy}), f"expected None for {falsy!r}")
+
+        for truthy in ("true", "TRUE", "yes", "on", "  Yes  "):
+            opts = parse_env_options({"V16": truthy})
+            self.assertIsNotNone(opts, f"expected EnableOptions for {truthy!r}")
+            assert opts is not None
+            self.assertEqual(opts.warmup, DEFAULT_WARMUP)
+
+        for num_str, expected in (("1", 1), ("2", 2), ("16", 16), ("00", 0)):
+            opts = parse_env_options({"V16": num_str})
+            self.assertIsNotNone(opts, f"expected EnableOptions for {num_str!r}")
+            assert opts is not None
+            self.assertEqual(opts.warmup, expected)
+
+        for bad in ("-1", "abc", "1.5", "-0", "+2", "²"):
+            with self.assertRaises(ValueError, msg=f"expected ValueError for V16={bad!r}"):
+                parse_env_options({"V16": bad})
+
+        for bad in ("-1", "abc", "1.5"):
+            env = _clean_env()
+            env["V16"] = bad
+            cp = subprocess.run(
+                [sys.executable, "-c", "import v16"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+            )
+            self.assertNotEqual(cp.returncode, 0, f"expected failure for V16={bad!r}")
+            self.assertIn("ValueError", cp.stderr)
+
+        for raw, expected_enabled in (("1", "True"), ("true", "True"), ("0", "False")):
+            env = _clean_env()
+            env["V16"] = raw
+            cp = subprocess.run(
+                [sys.executable, "-c", "import v16; print(v16.is_enabled())"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+            )
+            self.assertEqual(cp.returncode, 0, f"V16={raw!r}: {cp.stderr}")
+            self.assertEqual(cp.stdout.strip(), expected_enabled)
+
 
 if __name__ == "__main__":
     unittest.main()

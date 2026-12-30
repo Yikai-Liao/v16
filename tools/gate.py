@@ -18,12 +18,25 @@ QUICK_PY_TESTS = (
     "tests/test_contract_honesty.py",
     "tests/test_lifecycle_uaf.py",
     "tests/test_315t_races.py",
+    "tests/test_offline_exporters.py",
+    "tests/test_cli.py",
 )
 WHEEL_PY_TESTS = (
     "tests/test_packaging.py",
     "tests/test_rust_slice1.py",
     "tests/test_anticheat.py",
+    "tests/test_cli.py",
 )
+
+
+def _scratch_root() -> Path:
+    env_tmp = os.environ.get("TMPDIR", "").strip()
+    if env_tmp and os.path.realpath(env_tmp) != "/tmp":
+        base = Path(env_tmp)
+    else:
+        base = REPO_ROOT / "target" / "tmp"
+    base.mkdir(parents=True, exist_ok=True)
+    return base
 
 
 def _clean_env(extra: dict[str, str] | None = None, *, unset_pythonpath: bool = False) -> dict[str, str]:
@@ -93,10 +106,13 @@ def lane_pr(args: argparse.Namespace) -> None:
 
 def lane_wheel(_args: argparse.Namespace) -> None:
     py_spec = _venv_python()
-    with tempfile.TemporaryDirectory(prefix="v16_wheel_") as tmp:
+    scratch = _scratch_root()
+    with tempfile.TemporaryDirectory(prefix="v16_wheel_", dir=str(scratch)) as tmp:
         tmp_path = Path(tmp)
         dist_dir = tmp_path / "dist"
         venv_dir = tmp_path / "venv"
+        run_cwd = tmp_path / "run"
+        run_cwd.mkdir()
         _run(["uv", "build", "--wheel", "--out-dir", str(dist_dir)])
         wheels = sorted(dist_dir.glob("v16-*.whl"))
         if len(wheels) != 1:
@@ -104,8 +120,7 @@ def lane_wheel(_args: argparse.Namespace) -> None:
         _run(["uv", "venv", "--python", py_spec, str(venv_dir)])
         venv_py = venv_dir / "bin" / "python"
         _run(["uv", "pip", "install", "--python", str(venv_py), "--no-deps", str(wheels[0])])
-        py_env = _clean_env(unset_pythonpath=True)
-        run_cwd = Path(tempfile.gettempdir())
+        py_env = _clean_env({"TMPDIR": str(tmp_path)}, unset_pythonpath=True)
         for test_rel in WHEEL_PY_TESTS:
             _run([str(venv_py), str(REPO_ROOT / test_rel)], cwd=run_cwd, env=py_env)
 
@@ -118,9 +133,11 @@ def lane_miri(_args: argparse.Namespace) -> None:
     miri_env = _clean_env({"MIRIFLAGS": "-Zmiri-strict-provenance", "PROPTEST_CASES": "16"})
     _run(["cargo", "+nightly", "miri", "test", "-p", "v16-macros"], env=miri_env)
     _run(["cargo", "+nightly", "miri", "test", "-p", "v16-ir"], env=miri_env)
+    # Exclude `orthogonal_basis_metadata_and_decoded_cmp_pred_mnemonics` because third-party
+    # `iced-x86-1.22.0/src/decoder.rs:17` casts `data_ptr as *const u8` (fails strict-provenance).
     _run([
         "cargo", "+nightly", "miri", "test", "-p", "v16-codegen", "--test", "codegen_verify", "--",
-        "orthogonal_basis_metadata_and_decoded_cmp_pred_mnemonics", "verify_graph_rejects_invalid_cfgs",
+        "verify_graph_rejects_invalid_cfgs",
     ], env=miri_env)
     _run(["cargo", "+nightly", "miri", "test", "-p", "v16-codepool", "--lib", "--", "eh_frame_uses_dwarf_v1_and_terminator"], env=miri_env)
 
@@ -142,7 +159,8 @@ def lane_asan(args: argparse.Namespace) -> None:
     if not os.path.isfile(asan_lib):
         raise RuntimeError(f"ASan runtime library not found: {asan_lib!r}")
     san_flags = "-fsanitize=address,undefined -fno-omit-frame-pointer"
-    with tempfile.TemporaryDirectory(prefix="v16_asan_") as tmp:
+    scratch = _scratch_root()
+    with tempfile.TemporaryDirectory(prefix="v16_asan_", dir=str(scratch)) as tmp:
         _run([
             "clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fPIC", "-DPy_BUILD_CORE=1",
             *san_flags.split(), "-Icrates/v16-py/c_island", f"-I{py_inc}",
