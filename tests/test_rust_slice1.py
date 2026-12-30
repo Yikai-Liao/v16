@@ -190,7 +190,7 @@ class TestRustSlice1B(unittest.TestCase):
             return a * b
 
         self.assertEqual(f_code(3, 4), 7)
-        self.assertTrue(_v16_rs.inspect(f_code)["compiled"])
+        assert_native_witness(self, _v16_rs.inspect(f_code), "f_code")
         f_code.__code__ = f_alt.__code__
         self.assertEqual(f_code(3, 4), 12)
         # INTENTIONALLY_UNCOMPILABLE: invalidated after __code__ replacement

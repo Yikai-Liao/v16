@@ -151,14 +151,14 @@ class TestContractHonesty(unittest.TestCase):
             assert_native_witness(self, _V16.inspect(fn), label=f"{fn.__name__}({val})")
 
     def test_loop_with_guard_reports_nonzero_guards_in_loop(self) -> None:
-        def guarded_loop(n: int, step: int) -> int:
-            acc = 0
+        def guarded_loop(n: int, step: int) -> float:
+            acc = 0.0
             for i in range(n):
-                acc += i + step
+                acc += step / (i + 1)
             return acc
 
-        self.assertEqual(guarded_loop(10, 3), sum(i + 3 for i in range(10)))
-        self.assertEqual(guarded_loop(12, 2), sum(i + 2 for i in range(12)))
+        self.assertAlmostEqual(guarded_loop(10, 3), sum(3 / (i + 1) for i in range(10)))
+        self.assertAlmostEqual(guarded_loop(12, 2), sum(2 / (i + 1) for i in range(12)))
         info = _V16.inspect(guarded_loop)
         assert_native_witness(self, info, label="guarded_loop")
         self.assertGreater(info["guards_in_loop"], 0, f"expected guards_in_loop > 0: {info}")

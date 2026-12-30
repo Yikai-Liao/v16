@@ -535,7 +535,12 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         self.graph.compare(*bb, pred, l, r)
     }
 
-    fn resolve_global(&mut self, name_idx: u32) -> Result<StackShape, LiftErr> {
+    fn resolve_global(
+        &mut self,
+        bb: BlockId,
+        name_idx: u32,
+        push_null: bool,
+    ) -> Result<(StackShape, StackVals), LiftErr> {
         let name = self
             .meta
             .name_at(name_idx)
@@ -551,15 +556,31 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         };
         let p = obj as usize;
         if p == self.canon.abs_ptr() && p != 0 {
-            Ok(StackShape::Builtin(BuiltinKind::Abs))
+            Ok((StackShape::Builtin(BuiltinKind::Abs), StackVals::None))
         } else if let Some(b) = island::classify_builtin(obj) {
-            Ok(StackShape::Builtin(match b {
-                island::BuiltinType::Int => BuiltinKind::Int,
-                island::BuiltinType::Float => BuiltinKind::Float,
-                island::BuiltinType::Range => BuiltinKind::Range,
-            }))
+            Ok((
+                StackShape::Builtin(match b {
+                    island::BuiltinType::Int => BuiltinKind::Int,
+                    island::BuiltinType::Float => BuiltinKind::Float,
+                    island::BuiltinType::Range => BuiltinKind::Range,
+                }),
+                StackVals::None,
+            ))
         } else if p == self.canon.math_mod_ptr() && p != 0 {
-            Ok(StackShape::MathMod)
+            Ok((StackShape::MathMod, StackVals::None))
+        } else if !push_null {
+            if let Some(i) = island::unbox_i64_exact(obj) {
+                let v = self.graph.const_i64(bb, i);
+                Ok((StackShape::Val(ValType::I64), StackVals::One(v)))
+            } else if let Some(f) = island::unbox_f64_exact(obj) {
+                let v = self.graph.const_f64(bb, f);
+                Ok((StackShape::Val(ValType::F64), StackVals::One(v)))
+            } else if let Some(b) = (self.is_bool_obj)(obj) {
+                let v = self.graph.const_bool(bb, b);
+                Ok((StackShape::Val(ValType::Bool), StackVals::One(v)))
+            } else {
+                Err(self.unsupported_global("unsupported global object"))
+            }
         } else {
             Err(self.unsupported_global("unsupported global object"))
         }
@@ -753,8 +774,8 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                     self.push_py_const(bb, obj, &mut frame)?;
                 }
                 CanonicalOp::LoadGlobal { name_idx, push_null } => {
-                    let gs = self.resolve_global(name_idx)?;
-                    frame.stack.push((gs, StackVals::None));
+                    let gs = self.resolve_global(bb, name_idx, push_null)?;
+                    frame.stack.push(gs);
                     if push_null {
                         frame.stack.push((StackShape::Null, StackVals::None));
                     }

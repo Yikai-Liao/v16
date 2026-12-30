@@ -804,7 +804,12 @@ pub fn compile_explicit(py: Python<'_>, func: *mut ffi::PyObject) -> bool {
 
 pub fn call_explicit(py: Python<'_>, func: *mut ffi::PyObject, call_args: *mut ffi::PyObject) -> *mut ffi::PyObject {
     let key = func as usize;
-    if !engine().registry.lock().contains_key(&key) {
+    let needs_compile = engine()
+        .registry
+        .lock()
+        .get(&key)
+        .is_none_or(|r| r.specs.is_empty() && !r.uncompilable);
+    if needs_compile {
         let _ = compile_explicit(py, func);
     }
     // SAFETY: `call_args` is a tuple built by caller for positional invocation.

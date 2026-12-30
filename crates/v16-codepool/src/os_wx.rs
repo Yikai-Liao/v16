@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Minimal page-aligned W^X executable mapping allocator.
 //!
-//! - Linux: `memfd_create` + dual `mmap`; writes once through RW, flushes icache, unmaps RW
-//!   immediately, and applies `F_SEAL_WRITE` so live RX pages retain zero writable aliases.
+//! - Linux: `memfd_create` + `ftruncate` + `write` + `F_SEAL_WRITE` + RX `mmap`; zero writable
+//!   mappings ever exist, eliminating live RW aliases and `fork()` `VM_MAYWRITE` `EBUSY` races.
 //! - macOS: `MAP_PRIVATE | MAP_ANON | MAP_JIT` with scoped `pthread_jit_write_protect_np(0/1)`.
 
 use std::ptr;
@@ -63,16 +63,6 @@ impl MappedRegion {
             return unsafe { libc::munmap(ptr.cast(), self.len) };
         }
         0
-    }
-
-    fn unmap_checked(mut self) -> Result<(), PoolError> {
-        if self.unmap_inner() != 0 {
-            return Err(PoolError::new(format!(
-                "munmap RW failed: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
-        Ok(())
     }
 }
 
@@ -165,23 +155,31 @@ fn seal_platform(bytes: &[u8], map_len: usize) -> Result<WxMapping, PoolError> {
         )));
     }
 
-    // SAFETY: Maps `fd.0` as temporary RW sized `map_len`, wrapped immediately in `MappedRegion`.
-    let rw_raw = unsafe {
-        libc::mmap(
-            ptr::null_mut(),
-            map_len,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            fd.0,
-            0,
-        )
-    };
-    let rw = MappedRegion::from_raw(rw_raw, map_len, owner_pid, "mmap RW")?;
-
-    // SAFETY: `rw.ptr` is writable for `map_len >= bytes.len()` bytes and disjoint from `bytes`.
-    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), rw.ptr, bytes.len()) };
-    flush_icache_dual(rw.ptr, ptr::null(), bytes.len());
-    rw.unmap_checked()?;
+    // Write directly via `write()` so zero RW `mmap` (and zero `VM_MAYWRITE` VMA) ever exists.
+    // Concurrent `fork()` therefore cannot inherit a writable mapping that makes `F_ADD_SEALS` EBUSY.
+    let mut written = 0usize;
+    while written < bytes.len() {
+        // SAFETY: `fd.0` is an open writable memfd sized `map_len >= bytes.len()` and
+        // `bytes[written..]` is valid readable memory.
+        let rc = unsafe {
+            libc::write(
+                fd.0,
+                bytes.as_ptr().add(written).cast(),
+                bytes.len() - written,
+            )
+        };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(PoolError::new(format!("memfd write failed: {err}")));
+        }
+        if rc == 0 {
+            return Err(PoolError::new("memfd write returned 0 bytes"));
+        }
+        written += rc as usize;
+    }
 
     // Seal BEFORE mapping RX so `VM_MAYWRITE` is clear on the subsequent RX mapping (else EBUSY).
     let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
