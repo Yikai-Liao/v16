@@ -119,6 +119,9 @@ void v16_hot_put(
 uint32_t v16_enter_fast(
     PyObject *func, PyObject *const *args, size_t nargs, uint64_t raw[8], uint16_t *sig_bits
 );
+uint32_t v16_enter_wide(
+    PyObject *func, PyObject *const *args, size_t nargs, uint64_t *raw_out, uint8_t *tags_out
+);
 int v16_eval_breaker_snapshot(const uintptr_t **eb_ptr, uint64_t *clean_val);
 int v16_handle_pending_eval(void);
 uint32_t v16_unbox_scalar(PyObject *obj, uint64_t *bits);

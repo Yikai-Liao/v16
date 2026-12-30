@@ -457,6 +457,32 @@ void v16_hot_put(
 #endif
 }
 
+uint32_t v16_enter_wide(
+    PyObject *func, PyObject *const *args, size_t nargs, uint64_t *raw_out, uint8_t *tags_out
+) {
+    PyThreadState *ts = current_tstate();
+    if (has_active_or_registered_monitoring(ts)) return V16_ENTER_OBSERVED;
+    const PyFunctionObject *fo = (const PyFunctionObject *)func;
+#ifdef Py_GIL_DISABLED
+    int plain = 0;
+    Py_BEGIN_CRITICAL_SECTION(func);
+    plain = (fo->func_defaults == NULL && fo->func_kwdefaults == NULL && fo->func_closure == NULL);
+    Py_END_CRITICAL_SECTION();
+    if (!plain) return V16_ENTER_NOT_PLAIN;
+#else
+    if (((uintptr_t)fo->func_defaults | (uintptr_t)fo->func_kwdefaults |
+         (uintptr_t)fo->func_closure) != 0u)
+        return V16_ENTER_NOT_PLAIN;
+#endif
+    for (size_t i = 0; i < nargs; ++i) {
+        uint32_t tag = v16_unbox_scalar(args[i], &raw_out[i]);
+        if (tag != V16_SCALAR_I64 && tag != V16_SCALAR_F64 && tag != V16_SCALAR_BOOL)
+            return V16_ENTER_BAD_ARGS;
+        tags_out[i] = (uint8_t)tag;
+    }
+    return V16_ENTER_OK;
+}
+
 uint32_t v16_enter_fast(
     PyObject *func, PyObject *const *args, size_t nargs, uint64_t raw[8], uint16_t *sig_bits
 ) {

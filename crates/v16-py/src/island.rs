@@ -156,6 +156,13 @@ unsafe extern "C" {
         r: *mut u64,
         s: *mut u16,
     ) -> u32;
+    fn v16_enter_wide(
+        f: *mut PyObj,
+        a: *const *mut PyObj,
+        n: usize,
+        raw: *mut u64,
+        tags: *mut u8,
+    ) -> u32;
     fn v16_eval_breaker_snapshot(eb: *mut *const usize, clean: *mut u64) -> c_int;
     fn v16_handle_pending_eval() -> c_int;
     fn v16_unbox_scalar(obj: *mut PyObj, bits: *mut u64) -> u32;
@@ -598,6 +605,22 @@ pub fn eval_breaker_snapshot(_py: Python<'_>) -> Option<(*const usize, usize)> {
     // SAFETY: Called on the executing Python thread with active Python thread state.
     (unsafe { v16_eval_breaker_snapshot(&mut eb_ptr, &mut clean_val) } == 1)
         .then_some((eb_ptr, clean_val as usize))
+}
+
+#[allow(
+    dead_code,
+    reason = "wired into dispatch in the next implementation step"
+)]
+#[inline]
+pub fn enter_wide(
+    func: *mut PyObj,
+    args: *const *mut PyObj,
+    raw: &mut [u64],
+    tags: &mut [u8],
+) -> u32 {
+    assert_eq!(raw.len(), tags.len());
+    // SAFETY: Caller provides valid `func`, `args`, and equally sized output slices.
+    unsafe { v16_enter_wide(func, args, raw.len(), raw.as_mut_ptr(), tags.as_mut_ptr()) }
 }
 
 #[inline]
