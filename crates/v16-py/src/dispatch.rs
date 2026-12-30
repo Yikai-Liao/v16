@@ -17,7 +17,10 @@ use v16_codegen::{
     CompiledArtifact, JitRuntime, LibmTable, STATUS_OK, STATUS_SAFEPOINT, TargetArch, compile_graph,
 };
 use v16_codepool::{CodePool, CodeUnit};
-use v16_ir::{BinaryOp, PRIM_OP_NAMES, PrimGraph, PrimOp, UnaryOp, ValType};
+use v16_ir::{
+    BinaryOp, OptStats, PRIM_OP_NAMES, PrimGraph, PrimOp, UnaryOp, ValType, guards_in_loops,
+    optimize_graph,
+};
 
 use crate::ffi_guard;
 use crate::island::{self, DictKeyKind, PyScalar, V16Mutex, VectorcallFn, assert_unlocked};
@@ -39,7 +42,7 @@ const C_CUTPOINT: usize = 3;
 const C_RESUME: usize = 4;
 
 const ZERO_METRICS: &str = "rc_ops_elided rc_ops_survived virt_allocs_elided \
-    virt_commits_emitted guards_hoisted_licm cold_code_bytes cutpoint_count";
+    virt_commits_emitted cold_code_bytes cutpoint_count";
 
 macro_rules! pydict {
     ($py:expr; $($k:expr => $v:expr),* $(,)?) => {{
@@ -113,6 +116,8 @@ pub struct CompiledFn {
     pub has_safepoint: bool,
     pub epoch_checks: Vec<(Arc<WatchedEpoch>, u64)>,
     pub guards_in_loop: u64,
+    pub guards_hoisted_licm: u64,
+    pub prim_nodes_initial: u64,
     pub frame_bytes: u64,
     pub spilled_vregs: u64,
     pub pc_loc_count: u64,
@@ -408,7 +413,7 @@ fn compile_to_artifact(
     resolve_types: impl FnOnce(usize) -> Result<Vec<ValType>, LiftErr>,
     arch: TargetArch,
     watch: Option<WatchFn>,
-) -> Result<(LiftedFn, SigKey, CompiledArtifact), LiftErr> {
+) -> Result<(LiftedFn, SigKey, CompiledArtifact, OptStats), LiftErr> {
     if !island::is_main_interpreter() {
         return Err(LiftErr::Structural("subinterpreters unsupported".into()));
     }
@@ -421,9 +426,11 @@ fn compile_to_artifact(
         .and_then(|c| island::code_meta(py, c.as_ptr()))
         .ok_or_else(|| LiftErr::Structural("code_meta failed".into()))?;
     let arg_types = resolve_types(meta.argcount())?;
-    let lifted = lift_function(py, &fi, &meta, &arg_types, ensure_canon(py), watch)?;
+    let mut lifted = lift_function(py, &fi, &meta, &arg_types, ensure_canon(py), watch)?;
+    let opt = optimize_graph(&mut lifted.graph);
+    lifted.guards_in_loop = guards_in_loops(&lifted.graph) as u64;
     let art = compile_graph(&lifted.graph, arch).map_err(|e| LiftErr::Structural(e.to_string()))?;
-    Ok((lifted, SigKey::from_types(&arg_types), art))
+    Ok((lifted, SigKey::from_types(&arg_types), art, opt))
 }
 
 fn infer_sample_arg_types(
@@ -487,7 +494,7 @@ pub(crate) fn compile_dry_run<'py>(
         None,
     ) {
         Err(e) => err = e.message().to_owned(),
-        Ok((lifted, _, art)) => {
+        Ok((lifted, _, art, _)) => {
             ok = true;
             code_bytes = art.code().len() as u64;
             for (iid, inst) in lifted.graph.insts.iter() {
@@ -519,7 +526,7 @@ pub(crate) fn dry_run<'py>(
     arch: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let target = parse_target_arch(arch)?;
-    let (_, _, art) = compile_to_artifact(
+    let (_, _, art, _) = compile_to_artifact(
         py,
         require_py_func(func)?,
         |n| Ok(vec![ValType::I64; n]),
@@ -670,7 +677,7 @@ fn build_compiled(
     let (t0, eng) = (Instant::now(), engine());
     let arch = TargetArch::host().map_err(|e| LiftErr::Structural(e.to_string()))?;
     let _ = ensure_watchers();
-    let (lifted, sig, art) = compile_to_artifact(
+    let (lifted, sig, art, opt) = compile_to_artifact(
         py,
         f,
         |n| Ok(sig.map_or_else(|| vec![ValType::I64; n], SigKey::to_vec)),
@@ -691,6 +698,8 @@ fn build_compiled(
         has_safepoint: lifted.has_safepoint,
         epoch_checks: lifted.epoch_checks,
         guards_in_loop: lifted.guards_in_loop,
+        guards_hoisted_licm: opt.guards_hoisted_licm as u64,
+        prim_nodes_initial: opt.nodes_before as u64,
         frame_bytes: u64::from(art.frame_bytes()),
         spilled_vregs: u64::from(art.spilled_vregs()),
         pc_loc_count: art.pc_locs().len() as u64,
@@ -1367,8 +1376,11 @@ pub(crate) fn inspect<'py>(
     supported_ops.extend(["Return", "ReturnPair"]);
     let cm = pydict!(py;
         "compile_ns" => head.map_or(0, |c| c.compile_ns),
-        "prim_nodes_initial" => prim_nodes, "prim_nodes_final" => prim_nodes,
-        "guards_in_loop" => guards_in_loop, "hot_code_bytes" => hot_bytes,
+        "prim_nodes_initial" => head.map_or(0, |c| c.prim_nodes_initial),
+        "prim_nodes_final" => prim_nodes,
+        "guards_in_loop" => guards_in_loop,
+        "guards_hoisted_licm" => head.map_or(0, |c| c.guards_hoisted_licm),
+        "hot_code_bytes" => hot_bytes,
         "frame_bytes" => head.map_or(0, |c| c.frame_bytes),
         "spilled_vregs" => head.map_or(0, |c| c.spilled_vregs),
         "pc_loc_count" => head.map_or(0, |c| c.pc_loc_count),

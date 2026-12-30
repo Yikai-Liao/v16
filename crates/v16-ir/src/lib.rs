@@ -4,10 +4,12 @@
 #![forbid(unsafe_code)]
 
 mod algebra;
+mod cfg_opt;
 mod cfi;
 mod eval;
 mod graph;
 mod op;
+mod opt;
 mod rep;
 mod verify;
 
@@ -15,10 +17,12 @@ pub use algebra::{
     BinaryOp, CmpPred, Math1, Math2, UnaryOp, cast_result_type, eval_binary, eval_cast, eval_unary,
     py_divmod_f64, py_divmod_i64, py_floordiv_f64, py_mod_f64,
 };
+pub use cfg_opt::{dce, prune_cfg};
 pub use cfi::{PrologueCfi, SavedReg};
 pub use cranelift_entity::EntityRef;
 pub use eval::{EvalExit, EvalVal, eval_reference, eval_reference_checked};
 pub use graph::{Block, Inst, PrimGraph, Terminator};
 pub use op::{OpCategory, OpEffect, PRIM_OP_NAMES, PrimOp, PrimOpKind, PrimVisitor};
+pub use opt::{OptStats, const_fold, gvn, licm, optimize_graph};
 pub use rep::{BlockId, ConstVal, InstId, Val, ValRep, ValType, ValueId};
 pub use verify::{VerifyErr, guards_in_loops, verify_graph};

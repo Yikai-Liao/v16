@@ -459,6 +459,277 @@ class TestRustSlice1B(unittest.TestCase):
             assert_native_witness(self, info, label=name)
             self.assertGreater(info["guards_in_loop"], 0, f"{name} expected guards_in_loop > 0")
 
+    def test_nested_loop_liveness_single_safepoint_per_loop(self) -> None:
+        def nested_while(size: int) -> int:
+            total = 0
+            y = 0
+            while y < size:
+                ci = y * 0.25 - 1.0
+                x = 0
+                while x < size:
+                    zr = 0.0
+                    zi = 0.0
+                    cr = x * 0.25 - 1.5
+                    z = 0
+                    keep = True
+                    esc = 0
+                    while keep and z < 12:
+                        tmp = zr * zr - zi * zi + cr
+                        zi = 2.0 * zr * zi + ci
+                        zr = tmp
+                        if zr * zr + zi * zi > 4.0:
+                            keep = False
+                            esc = 1
+                        z += 1
+                    total += esc
+                    x += 1
+                y += 1
+            return total
+
+        def nested_for(n: int) -> int:
+            acc = 0
+            for i in range(n):
+                row = i * 3
+                for j in range(n):
+                    tmp = row + j * 2
+                    acc ^= tmp
+            return acc
+
+        for fn, args in ((nested_while, (8,)), (nested_while, (15,)), (nested_for, (10,))):
+            _v16.disable()
+            expected = fn(*args)
+            _v16.enable(warmup=1)
+            self.assertEqual(fn(*args), expected)
+
+        w_info = _v16.inspect(nested_while)
+        assert_native_witness(self, w_info, min_calls=2, label="nested_while")
+        self.assertEqual(w_info["op_names"].count("SafepointPoll"), 3, w_info["op_names"])
+        f_info = _v16.inspect(nested_for)
+        assert_native_witness(self, f_info, min_calls=1, label="nested_for")
+        self.assertEqual(f_info["op_names"].count("SafepointPoll"), 2, f_info["op_names"])
+
+    def test_large_locals_and_over_512_insns_native(self) -> None:
+        inits = "\n".join(f"    v{i} = seed + {i}" for i in range(128))
+        updates = "\n".join(f"        v{i} += i" for i in range(128))
+        total = " + ".join(f"v{i}" for i in range(128))
+        src = (
+            "def scalar_128(seed: int, n: int) -> int:\n"
+            f"{inits}\n"
+            "    for i in range(n):\n"
+            f"{updates}\n"
+            f"    return {total}\n"
+        )
+        ns: dict[str, object] = {}
+        exec(src, ns)
+        fn = ns["scalar_128"]
+        _v16.disable()
+        expected = fn(7, 5)  # type: ignore[operator]
+        _v16.enable(warmup=1)
+        self.assertEqual(fn(7, 5), expected)  # type: ignore[operator]
+        self.assertEqual(fn(3, 4), sum(3 + i for i in range(128)) + 128 * sum(range(4)))  # type: ignore[operator]
+        info = _v16.inspect(fn)
+        assert_native_witness(self, info, min_calls=2, label="scalar_128")
+        self.assertEqual(info["op_names"].count("SafepointPoll"), 1, info["op_names"])
+
+    def test_range_const_and_dynamic_step_parity_and_cfg(self) -> None:
+        def r1(n: int) -> int:
+            s = 0
+            for i in range(n):
+                s += i
+            return s
+
+        def r2(a: int, b: int) -> int:
+            s = 0
+            for i in range(a, b):
+                s += i
+            return s
+
+        def r3_neg(a: int, b: int) -> int:
+            s = 0
+            for i in range(a, b, -3):
+                s += i
+            return s
+
+        def r3_dyn(a: int, b: int, step: int) -> int:
+            s = 0
+            for i in range(a, b, step):
+                s += i
+            return s
+
+        cases = [
+            (r1, [(0,), (-5,), (1,), (10,)]),
+            (r2, [(0, 0), (-5, 4), (5, 1), (-10, -2)]),
+            (r3_neg, [(10, 2), (10, 10), (1, 5), (3, -10), (-1, -12)]),
+            (r3_dyn, [(10, 2, -3), (2, 10, 3), (-5, 5, 2), (5, -5, -2), (5, 1, 1), (1, 5, -1), (0, 0, 1)]),
+        ]
+        for fn, arg_list in cases:
+            for args in arg_list:
+                _v16.disable()
+                expected = fn(*args)  # type: ignore[operator]
+                _v16.enable(warmup=1)
+                self.assertEqual(fn(*args), expected, f"{fn.__name__}{args}")  # type: ignore[operator]
+            info = _v16.inspect(fn)
+            assert_native_witness(self, info, min_calls=len(arg_list), label=fn.__name__)
+            self.assertEqual(info["guards_in_loop"], 0)
+
+        # Constant-step loops emit only a single directional Compare (no dynamic step > 0 branch).
+        self.assertEqual(_v16.inspect(r1)["op_names"].count("Compare"), 1)
+        self.assertEqual(_v16.inspect(r2)["op_names"].count("Compare"), 1)
+        self.assertEqual(_v16.inspect(r3_neg)["op_names"].count("Compare"), 1)
+        self.assertEqual(_v16.inspect(r3_dyn)["op_names"].count("Compare"), 4)
+
+        # Overflow bounds and zero step match CPython exactly via deopt.
+        i64_max = (1 << 63) - 1
+        i64_min = -(1 << 63)
+        for args in ((i64_max - 2, i64_max, 5), (i64_min + 2, i64_min, -5), (0, -10, i64_min)):
+            self.assertEqual(r3_dyn(*args), sum(range(*args)))
+        with self.assertRaises(ValueError):
+            r3_dyn(0, 5, 0)
+
+    def test_maglev_loop_info_invariant_vs_carried_and_kills(self) -> None:
+        # Loop-invariant locals pinned across an if/else join inside a nested loop.
+        def nested_invariants(n: int, k1: int, k2: int, k3: float) -> float:
+            acc = 0.0
+            i = 0
+            while i < n:
+                row = k1 + i * k2
+                j = 0
+                while j < n:
+                    if (i + j) & 1:
+                        acc += row * k3
+                    else:
+                        acc -= k2 * k3
+                    j += 1
+                i += 1
+            return acc
+
+        # STORE_FAST kill on one branch before backward jump, read on the other, plus continue/break.
+        def kill_and_continue(n: int, seed: int) -> int:
+            v = seed
+            acc = 0
+            i = 0
+            while i < n:
+                if i % 3 == 0:
+                    tmp = i * 2
+                    v = tmp + 1
+                    i += 1
+                    continue
+                acc += v
+                j = 0
+                while j < 4:
+                    if j == 2 and i > 3:
+                        break
+                    acc += j
+                    j += 1
+                i += 1
+            return acc + v
+
+        # Multi-entry loop header (fwd_preds == 2): invariant k must be threaded cleanly.
+        def multi_entry_header(flag: bool, n: int) -> int:
+            if flag:
+                k = 10
+            else:
+                k = 20
+            acc = 0
+            i = 0
+            while i < n:
+                acc += k + i
+                i += 1
+            return acc
+
+        for fn, arg_list, exp_sp in (
+            (nested_invariants, [(6, 3, 5, 0.5), (0, 1, 2, 1.5)], 2),
+            (kill_and_continue, [(8, 7), (1, -3), (0, 42)], 2),
+            (multi_entry_header, [(True, 5), (False, 5), (True, 0)], 1),
+        ):
+            for args in arg_list:
+                _v16.disable()
+                expected = fn(*args)  # type: ignore[operator]
+                _v16.enable(warmup=1)
+                self.assertEqual(fn(*args), expected, f"{fn.__name__}{args}")  # type: ignore[operator]
+            info = _v16.inspect(fn)
+            assert_native_witness(self, info, min_calls=len(arg_list), label=fn.__name__)
+            self.assertEqual(info["op_names"].count("SafepointPoll"), exp_sp, info["op_names"])
+        self.assertEqual(_v16.inspect(nested_invariants)["compile_metrics"]["spilled_vregs"], 0)
+
+    def test_nested_header_live_break_continue_and_range_edges(self) -> None:
+        # Blind-review P1 regression: outer header reads x untouched by inner loop.
+        def nested_header_live(n: int, m: int, seed: int) -> int:
+            x = seed
+            i = 0
+            while x > 0 and i < n:
+                j = 0
+                while j < m:
+                    j += 1
+                i += 1
+            return i
+
+        # Nested loop with break/continue + outer-live local + kill.
+        def nested_break_cont(n: int, m: int, seed: int) -> int:
+            x = seed
+            i = 0
+            acc = 0
+            while x > 0 and i < n:
+                j = 0
+                while j < m:
+                    j += 1
+                    if j == 2:
+                        continue
+                    if j == 4:
+                        break
+                    acc += j
+                if i == 3:
+                    x = 0
+                i += 1
+            return acc + i
+
+        # Constant-step range overflow deopt + bool bounds + dynamic zero step.
+        def range_const_ovf() -> int:
+            s = 0
+            for i in range((1 << 63) - 2, (1 << 63) - 1, 5):
+                s += i
+            return s
+
+        def range_bool_bounds(flag: bool) -> int:
+            s = 0
+            for i in range(flag, 5):
+                s += i
+            return s
+
+        def range_bool_step(flag: bool) -> int:
+            s = 0
+            for i in range(flag, 10, flag):
+                s += i
+            return s
+
+        for fn, arg_list, exp_sp in (
+            (nested_header_live, [(5, 3, 1), (5, 3, 0), (5, 3, -1), (0, 3, 1), (4, 0, 2)], 2),
+            (nested_break_cont, [(6, 6, 1), (2, 1, 1), (5, 5, 0), (1, 5, 3)], 2),
+            (range_bool_bounds, [(True,), (False,)], 1),
+        ):
+            for args in arg_list:
+                _v16.disable()
+                expected = fn(*args)  # type: ignore[operator]
+                _v16.enable(warmup=1)
+                self.assertEqual(fn(*args), expected, f"{fn.__name__}{args}")  # type: ignore[operator]
+            info = _v16.inspect(fn)
+            assert_native_witness(self, info, min_calls=len(arg_list), label=fn.__name__)
+            self.assertEqual(info["op_names"].count("SafepointPoll"), exp_sp, info["op_names"])
+
+        self.assertEqual(range_const_ovf(), (1 << 63) - 2)
+        self.assertEqual(range_bool_step(True), sum(range(1, 10, 1)))
+        with self.assertRaises(ValueError):
+            range_bool_step(False)
+
+        def range_const_zero() -> int:
+            s = 0
+            for i in range(0, 5, 0):
+                s += i
+            return s
+
+        with self.assertRaises(ValueError):
+            range_const_zero()
+
 
 if __name__ == "__main__":
     unittest.main()

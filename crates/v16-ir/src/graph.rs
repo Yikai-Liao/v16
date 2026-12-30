@@ -51,6 +51,21 @@ impl Terminator {
         }
     }
 
+    /// Return mutable successor `(target, edge_args)` pairs without heap allocation.
+    pub fn succs_mut(&mut self) -> [Option<(&mut BlockId, &mut Vec<ValueId>)>; 2] {
+        match self {
+            Self::Jump { target, args } => [Some((target, args)), None],
+            Self::BranchIf {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            } => [Some((then_bb, then_args)), Some((else_bb, else_args))],
+            Self::Return(_) | Self::ReturnPair(..) | Self::Deopt { .. } => [None, None],
+        }
+    }
+
     /// Return non-edge scalar values read directly by this terminator (`cond` or return values).
     pub const fn direct_uses(&self) -> [Option<ValueId>; 2] {
         match *self {

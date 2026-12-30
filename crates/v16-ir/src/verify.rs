@@ -153,20 +153,29 @@ pub fn verify_graph(graph: &PrimGraph) -> Result<(), VerifyErr> {
     Ok(())
 }
 
-fn compute_idom(graph: &PrimGraph, preds: &[Vec<usize>]) -> Result<Vec<usize>, VerifyErr> {
+pub(crate) fn compute_idom(
+    graph: &PrimGraph,
+    preds: &[Vec<usize>],
+) -> Result<Vec<usize>, VerifyErr> {
     let nb = graph.blocks.len();
     let (mut visited, mut post) = (vec![false; nb], Vec::with_capacity(nb));
-    fn dfs(b: usize, g: &PrimGraph, vis: &mut [bool], post: &mut Vec<usize>) {
-        if vis[b] {
-            return;
+    let mut stack = vec![(graph.entry.index(), 0usize)];
+    visited[graph.entry.index()] = true;
+    while let Some((b, next)) = stack.last_mut() {
+        let succs = graph.blocks[BlockId::new(*b)].term.succs();
+        if *next < succs.len() {
+            let s = succs[*next];
+            *next += 1;
+            if let Some((to, _)) = s
+                && !std::mem::replace(&mut visited[to.index()], true)
+            {
+                stack.push((to.index(), 0));
+            }
+        } else {
+            post.push(*b);
+            stack.pop();
         }
-        vis[b] = true;
-        for (s, _) in g.blocks[BlockId::new(b)].term.succs().into_iter().flatten() {
-            dfs(s.index(), g, vis, post);
-        }
-        post.push(b);
     }
-    dfs(graph.entry.index(), graph, &mut visited, &mut post);
     if let Some(b) = visited.iter().position(|&vis| !vis) {
         return Err(VerifyErr::UnreachableBlock(BlockId::new(b)));
     }
@@ -207,7 +216,49 @@ fn compute_idom(graph: &PrimGraph, preds: &[Vec<usize>]) -> Result<Vec<usize>, V
     Ok(idom)
 }
 
-fn strictly_dom(idom: &[usize], def_b: usize, use_b: usize) -> bool {
+pub(crate) fn collect_preds(graph: &PrimGraph) -> Vec<Vec<usize>> {
+    let mut preds = vec![Vec::new(); graph.blocks.len()];
+    for (bb, blk) in graph.blocks.iter() {
+        for (to, _) in blk.term.succs().into_iter().flatten() {
+            preds[to.index()].push(bb.index());
+        }
+    }
+    preds
+}
+
+/// Collect blocks of the reducible natural loop for backedge `tail -> h`.
+/// Returns `None` if a predecessor inside the cycle is not dominated by `h` (irreducible CFG).
+pub(crate) fn natural_loop(
+    h: usize,
+    tail: usize,
+    preds: &[Vec<usize>],
+    idom: &[usize],
+) -> Option<Vec<usize>> {
+    if h != tail && !strictly_dom(idom, h, tail) {
+        return None;
+    }
+    let (mut vis, mut stack, mut nodes) = (vec![false; preds.len()], Vec::new(), vec![h]);
+    vis[h] = true;
+    if tail != h {
+        vis[tail] = true;
+        stack.push(tail);
+        nodes.push(tail);
+    }
+    while let Some(x) = stack.pop() {
+        for &p in &preds[x] {
+            if p != h && !strictly_dom(idom, h, p) {
+                return None;
+            }
+            if !std::mem::replace(&mut vis[p], true) {
+                stack.push(p);
+                nodes.push(p);
+            }
+        }
+    }
+    Some(nodes)
+}
+
+pub(crate) fn strictly_dom(idom: &[usize], def_b: usize, use_b: usize) -> bool {
     let mut cur = use_b;
     while cur != def_b {
         let next = idom[cur];
@@ -221,39 +272,20 @@ fn strictly_dom(idom: &[usize], def_b: usize, use_b: usize) -> bool {
 
 /// Count guard/deopt branches located inside any natural loop of a verified [`PrimGraph`].
 pub fn guards_in_loops(graph: &PrimGraph) -> u64 {
-    let nb = graph.blocks.len();
-    let mut preds = vec![Vec::new(); nb];
-    for (bb, blk) in graph.blocks.iter() {
-        for (to, _) in blk.term.succs().into_iter().flatten() {
-            preds[to.index()].push(bb.index());
-        }
-    }
+    let preds = collect_preds(graph);
     let Ok(idom) = compute_idom(graph, &preds) else {
         return 0;
     };
-    let mut in_loop = vec![false; nb];
+    let mut in_loop = vec![false; graph.blocks.len()];
     for (bb, blk) in graph.blocks.iter() {
         let u = bb.index();
         for (to, _) in blk.term.succs().into_iter().flatten() {
             let h = to.index();
-            if h == u || strictly_dom(&idom, h, u) {
-                let mut vis = vec![false; nb];
-                vis[h] = true;
-                let mut stack = Vec::new();
-                if u != h {
-                    vis[u] = true;
-                    stack.push(u);
-                }
-                while let Some(x) = stack.pop() {
-                    for &p in &preds[x] {
-                        if !vis[p] {
-                            vis[p] = true;
-                            stack.push(p);
-                        }
-                    }
-                }
-                for (dst, src) in in_loop.iter_mut().zip(vis) {
-                    *dst |= src;
+            if (h == u || strictly_dom(&idom, h, u))
+                && let Some(nodes) = natural_loop(h, u, &preds, &idom)
+            {
+                for x in nodes {
+                    in_loop[x] = true;
                 }
             }
         }

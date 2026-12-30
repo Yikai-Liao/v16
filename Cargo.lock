@@ -697,6 +697,7 @@ name = "v16-ir"
 version = "0.1.0"
 dependencies = [
  "cranelift-entity",
+ "stria",
  "v16-macros",
 ]
 

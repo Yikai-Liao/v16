@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 cranelift-entity.workspace = true
+stria.workspace = true
 v16-macros = { path = "../v16-macros" }
 
 [lints]
