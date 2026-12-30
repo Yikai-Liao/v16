@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use asmkit::{CodeBuffer, Label};
 use regalloc2::{MachineEnv, Output, PReg, PRegSet};
 use v16_ir::{PrimOp, PrologueCfi, UnaryOp, ValType};
 
@@ -54,6 +55,32 @@ impl fmt::Display for CodegenError {
 
 impl std::error::Error for CodegenError {}
 
+/// Raw backend emission output: machine bytes, optional prologue CFI, and `(code_offset, node_idx)` map.
+pub type EmitOutput = (Vec<u8>, Option<PrologueCfi>, Vec<(u32, u32)>);
+
+/// Finalize an `asmkit` buffer and resolve bound `(label, node_idx)` pairs to post-relaxation PC offsets.
+pub(crate) fn finish_emit(
+    mut buf: CodeBuffer,
+    arch: &str,
+    cfi: PrologueCfi,
+    labels: &[(Label, u32)],
+) -> Result<EmitOutput, CodegenError> {
+    if let Some(err) = buf.error() {
+        return Err(CodegenError(format!("{arch} asm: {err:?}")));
+    }
+    let fin = buf
+        .finish()
+        .map_err(|e| CodegenError(format!("{arch} finalize: {e:?}")))?;
+    let mut pc_locs: Vec<(u32, u32)> = Vec::with_capacity(labels.len());
+    for &(lbl, node) in labels {
+        let off = fin.label_offset(lbl);
+        if (off as usize) < fin.data().len() && pc_locs.last().is_none_or(|&(p, _)| p < off) {
+            pc_locs.push((off, node));
+        }
+    }
+    Ok((fin.data().to_vec(), Some(cfi), pc_locs))
+}
+
 /// Architecture backend contract isolating register environments, emission, and decode checks.
 pub trait TargetIsa {
     const ARCH: TargetArch;
@@ -79,10 +106,7 @@ pub trait TargetIsa {
             | PrimOp::SafepointPoll {} => false,
         }
     }
-    fn emit_function(
-        func: &RaFunc,
-        out: &Output,
-    ) -> Result<(Vec<u8>, Option<PrologueCfi>), CodegenError>;
+    fn emit_function(func: &RaFunc, out: &Output) -> Result<EmitOutput, CodegenError>;
     fn decode_verify(code: &[u8]) -> Result<Vec<String>, CodegenError>;
 }
 
@@ -93,6 +117,8 @@ pub struct CompiledArtifact {
     code: Vec<u8>,
     prologue_cfi: Option<PrologueCfi>,
     disasm: Vec<String>,
+    spilled_vregs: u32,
+    pc_locs: Vec<(u32, u32)>,
 }
 
 impl CompiledArtifact {
@@ -109,7 +135,15 @@ impl CompiledArtifact {
             code,
             prologue_cfi,
             disasm,
+            spilled_vregs: 0,
+            pc_locs: Vec::new(),
         })
+    }
+
+    pub(crate) fn with_telemetry(mut self, spilled_vregs: u32, pc_locs: Vec<(u32, u32)>) -> Self {
+        self.spilled_vregs = spilled_vregs;
+        self.pc_locs = pc_locs;
+        self
     }
 
     pub fn arch(&self) -> TargetArch {
@@ -126,5 +160,20 @@ impl CompiledArtifact {
 
     pub fn disasm(&self) -> &[String] {
         &self.disasm
+    }
+
+    pub fn frame_bytes(&self) -> u32 {
+        self.prologue_cfi.as_ref().map_or(0, |c| match self.arch {
+            TargetArch::X86_64 => c.frame_size.saturating_add(8),
+            TargetArch::AArch64 => c.frame_size,
+        })
+    }
+
+    pub fn spilled_vregs(&self) -> u32 {
+        self.spilled_vregs
+    }
+
+    pub fn pc_locs(&self) -> &[(u32, u32)] {
+        &self.pc_locs
     }
 }

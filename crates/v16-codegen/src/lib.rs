@@ -22,8 +22,8 @@ pub use x86::X86_64;
 fn compile_with<I: TargetIsa>(graph: &PrimGraph) -> Result<CompiledArtifact, CodegenError> {
     verify_graph(graph).map_err(|e| CodegenError(format!("verify_graph failed: {e:?}")))?;
     let (func, out) = ra::allocate_and_verify::<I>(graph)?;
-    let (bytes, cfi) = I::emit_function(&func, &out)?;
-    CompiledArtifact::seal::<I>(bytes, cfi)
+    let (bytes, cfi, pc_locs) = I::emit_function(&func, &out)?;
+    Ok(CompiledArtifact::seal::<I>(bytes, cfi)?.with_telemetry(out.num_spillslots as u32, pc_locs))
 }
 
 /// Compile and decode-verify a multi-block [`PrimGraph`] for `arch`.

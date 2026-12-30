@@ -1098,3 +1098,163 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn compiled_artifact_telemetry_dual_isa() {
+    use iced_x86::{Decoder, DecoderOptions};
+
+    // Tiny 2-arg leaf: zero register pressure -> zero spill slots.
+    let mut leaf = PrimGraph::new_i64(2);
+    let e = leaf.entry;
+    let a = leaf.param(e, 0);
+    let b = leaf.param(e, 1);
+    let sum = leaf.binary(e, BinaryOp::Add, a, b);
+    leaf.set_term(e, Terminator::Return(sum));
+
+    // High-register-pressure multi-block loop (16 live i64 values > x86_64/aarch64 GPRs).
+    let mut heavy = PrimGraph::new_i64(1);
+    let he = heavy.entry;
+    let steps = heavy.param(he, 0);
+    let zero = heavy.const_i64(he, 0);
+    let one = heavy.const_i64(he, 1);
+    let init: Vec<_> = (0..16i64)
+        .map(|k| heavy.const_i64(he, (k + 1) * 7))
+        .collect();
+    let hdr = heavy.add_block();
+    let body = heavy.add_block();
+    let exit = heavy.add_block();
+    let cnt = heavy.add_block_param(hdr, ValType::I64);
+    let state: Vec<_> = (0..16)
+        .map(|_| heavy.add_block_param(hdr, ValType::I64))
+        .collect();
+    let mut e_args = vec![zero];
+    e_args.extend(init);
+    heavy.set_term(
+        he,
+        Terminator::Jump {
+            target: hdr,
+            args: e_args,
+        },
+    );
+    let cond = heavy.compare(hdr, CmpPred::Lt, cnt, steps);
+    heavy.set_term(
+        hdr,
+        Terminator::BranchIf {
+            cond,
+            then_bb: body,
+            then_args: vec![],
+            else_bb: exit,
+            else_args: vec![],
+        },
+    );
+    let next_cnt = heavy.binary(body, BinaryOp::Add, cnt, one);
+    let mut b_args = vec![next_cnt];
+    for i in 0..16 {
+        let mixed = heavy.binary(body, BinaryOp::Add, state[i], state[(i + 1) % 16]);
+        b_args.push(mixed);
+    }
+    heavy.set_term(
+        body,
+        Terminator::Jump {
+            target: hdr,
+            args: b_args,
+        },
+    );
+    let acc = state
+        .iter()
+        .copied()
+        .reduce(|x, y| heavy.binary(exit, BinaryOp::Add, x, y))
+        .unwrap();
+    heavy.set_term(exit, Terminator::Return(acc));
+
+    let check_locs = |arch: TargetArch, g: &PrimGraph, art: &v16_codegen::CompiledArtifact| {
+        assert!(art.frame_bytes() > 0, "{arch:?} frame_bytes must be > 0");
+        assert_eq!(
+            art.frame_bytes() % 16,
+            0,
+            "{arch:?} frame_bytes {} not 16-byte aligned",
+            art.frame_bytes()
+        );
+        let locs = art.pc_locs();
+        assert!(!locs.is_empty(), "{arch:?} pc_locs must be non-empty");
+        assert_eq!(locs.len(), g.insts.len(), "{arch:?} one pc_loc per PrimOp");
+        let prolog_end = art.prologue_cfi().expect("cfi").prolog_end_offset;
+        let code_len = art.code().len() as u32;
+        for w in locs.windows(2) {
+            assert!(
+                w[0].0 < w[1].0,
+                "{arch:?} pc_locs not strictly monotonic: {:?} >= {:?}",
+                w[0],
+                w[1]
+            );
+        }
+        let x86_ips: Vec<u32> = if arch == TargetArch::X86_64 {
+            let mut dec = Decoder::with_ip(64, art.code(), 0, DecoderOptions::NONE);
+            let mut ips = Vec::new();
+            while dec.can_decode() {
+                ips.push(dec.decode().ip() as u32);
+            }
+            ips
+        } else {
+            Vec::new()
+        };
+        for &(off, node) in locs {
+            assert!(
+                off >= prolog_end && off < code_len,
+                "{arch:?} pc_loc offset {off} out of [{prolog_end}, {code_len})"
+            );
+            assert!(
+                (node as usize) < g.insts.len(),
+                "{arch:?} node_idx {node} out of bounds (insts={})",
+                g.insts.len()
+            );
+            match arch {
+                TargetArch::X86_64 => assert!(
+                    x86_ips.binary_search(&off).is_ok(),
+                    "x86_64 pc_loc offset {off:#x} not on instruction boundary"
+                ),
+                TargetArch::AArch64 => {
+                    assert_eq!(
+                        off % 4,
+                        0,
+                        "aarch64 pc_loc offset {off:#x} not 4-byte aligned"
+                    )
+                }
+            }
+        }
+    };
+
+    for arch in [TargetArch::X86_64, TargetArch::AArch64] {
+        let leaf_art = compile_graph(&leaf, arch).expect("compile leaf");
+        check_locs(arch, &leaf, &leaf_art);
+        assert_eq!(
+            leaf_art.spilled_vregs(),
+            0,
+            "{arch:?} tiny leaf should not spill"
+        );
+
+        let heavy_art = compile_graph(&heavy, arch).expect("compile heavy");
+        check_locs(arch, &heavy, &heavy_art);
+        assert!(
+            heavy_art.spilled_vregs() > 0,
+            "{arch:?} 16-live graph must spill"
+        );
+        assert!(
+            heavy_art.frame_bytes() > leaf_art.frame_bytes(),
+            "{arch:?} spilling frame {} should exceed leaf frame {}",
+            heavy_art.frame_bytes(),
+            leaf_art.frame_bytes()
+        );
+    }
+
+    // Backwards-compatible `CompiledArtifact::seal` preserves frame_bytes with default telemetry.
+    let x86_leaf = compile_graph(&leaf, TargetArch::X86_64).expect("x86 leaf");
+    let resealed = v16_codegen::CompiledArtifact::seal::<v16_codegen::X86_64>(
+        x86_leaf.code().to_vec(),
+        x86_leaf.prologue_cfi().cloned(),
+    )
+    .expect("reseal");
+    assert_eq!(resealed.frame_bytes(), x86_leaf.frame_bytes());
+    assert_eq!(resealed.spilled_vregs(), 0);
+    assert!(resealed.pc_locs().is_empty());
+}

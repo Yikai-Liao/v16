@@ -12,9 +12,16 @@ use crate::isa::{CodegenError, TargetIsa};
 /// Register-allocated instruction paired with the operand representation type needed by emitters.
 #[derive(Clone, Copy)]
 pub enum RaInst {
-    Op { op: PrimOp, op_ty: ValType },
+    Op {
+        op: PrimOp,
+        op_ty: ValType,
+        node: u32,
+    },
     Jump(usize),
-    BranchIf { then_bb: usize, else_bb: usize },
+    BranchIf {
+        then_bb: usize,
+        else_bb: usize,
+    },
     Return,
     ReturnPair,
     Deopt,
@@ -126,7 +133,11 @@ impl RaFunc {
                 }
                 push_inst(
                     &mut insts,
-                    RaInst::Op { op, op_ty },
+                    RaInst::Op {
+                        op,
+                        op_ty,
+                        node: iid.as_u32(),
+                    },
                     ops,
                     if calls {
                         call_clobbers

@@ -16,7 +16,7 @@ use crate::abi::{
     RT_EVAL_BREAKER_PTR_OFF, RT_LIBM_TABLE_OFF, STATUS_DEOPT, STATUS_OK, STATUS_SAFEPOINT,
     classify_f64_bin, libm1_offset,
 };
-use crate::isa::{CodegenError, TargetArch, TargetIsa};
+use crate::isa::{CodegenError, EmitOutput, TargetArch, TargetIsa, finish_emit};
 use crate::ra::{RaFunc, RaInst, preg_set, preg_sets, used_callee_saves};
 
 /// `x86_64` SysV backend implementing [`TargetIsa`].
@@ -59,11 +59,8 @@ impl TargetIsa for X86_64 {
         (PReg::new(0, RegClass::Float), PReg::new(1, RegClass::Float))
     }
 
-    fn emit_function(
-        func: &RaFunc,
-        out: &Output,
-    ) -> Result<(Vec<u8>, Option<PrologueCfi>), CodegenError> {
-        emit(func, out).map(|(b, cfi)| (b, Some(cfi)))
+    fn emit_function(func: &RaFunc, out: &Output) -> Result<EmitOutput, CodegenError> {
+        emit(func, out)
     }
 
     fn decode_verify(code: &[u8]) -> Result<Vec<String>, CodegenError> {
@@ -222,7 +219,7 @@ impl X86Emit<'_> {
                 self.asm.jmp(self.epi_lbl);
             }
             RaInst::Deopt => self.asm.jmp(self.deopt_lbl),
-            RaInst::Op { op, op_ty } => match op {
+            RaInst::Op { op, op_ty, .. } => match op {
                 PrimOp::Param { index } => {
                     self.asm.mov(RAX, self.rbp(8));
                     self.asm.mov(RAX, qword_ptr(RAX, i32::from(index) * 8));
@@ -473,7 +470,7 @@ impl X86Emit<'_> {
     }
 }
 
-fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenError> {
+fn emit(func: &RaFunc, out: &Output) -> Result<EmitOutput, CodegenError> {
     let saved = used_callee_saves(out, &[3, 12, 13, 14, 15]);
     let cs_bytes = saved.len() * 8;
     let local_bytes = 24 + out.num_spillslots * 8;
@@ -513,13 +510,20 @@ fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenEr
     em.asm.mov(em.rbp(24), RDX);
     let prolog_end_offset = em.asm.data().len() as u32;
 
+    let mut loc_labels = Vec::new();
     for bi in 0..func.num_blocks() {
         em.asm.bind_label(em.labels[bi]);
         for item in out.block_insts_and_edits(func, Block::new(bi)) {
             match item {
                 InstOrEdit::Edit(&Edit::Move { from, to }) => em.emit_move(from, to),
                 InstOrEdit::Inst(inst) => {
-                    em.emit_inst(func.insts[inst.index()], out.inst_allocs(inst))
+                    let ri = func.insts[inst.index()];
+                    if let RaInst::Op { node, .. } = ri {
+                        let lbl = em.asm.get_label();
+                        em.asm.bind_label(lbl);
+                        loc_labels.push((lbl, node));
+                    }
+                    em.emit_inst(ri, out.inst_allocs(inst));
                 }
             }
         }
@@ -539,19 +543,11 @@ fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenEr
     }
     em.asm.pop(RBP);
     em.asm.ret();
-    if let Some(err) = em.asm.error() {
-        return Err(CodegenError(format!("x86_64 asm: {err:?}")));
-    }
-    let fin = buf
-        .finish()
-        .map_err(|e| CodegenError(format!("x86_64 finalize: {e:?}")))?;
-    Ok((
-        fin.data().to_vec(),
-        PrologueCfi {
-            frame_size: (8 + cs_bytes + frame_sub) as u32,
-            cfa_reg: Some(6),
-            saved_regs,
-            prolog_end_offset,
-        },
-    ))
+    let cfi = PrologueCfi {
+        frame_size: (8 + cs_bytes + frame_sub) as u32,
+        cfa_reg: Some(6),
+        saved_regs,
+        prolog_end_offset,
+    };
+    finish_emit(buf, "x86_64", cfi, &loc_labels)
 }
