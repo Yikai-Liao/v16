@@ -1635,6 +1635,7 @@ fn aarch64_immediate_materialization_exhaustive_disasm_oracle() {
                 && ops.first().copied() == Some(reg.as_str())
                 && ops.get(1).copied() == Some("[x17]")
             {
+                stored_reg = true;
                 break;
             }
             if matches!(mnem, "mov" | "movz" | "movn" | "movk")
