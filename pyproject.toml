@@ -1,11 +1,12 @@
 [build-system]
-requires = ["scikit-build-core>=0.10", "nanobind>=2.4"]
-build-backend = "scikit_build_core.build"
+requires = []
+build-backend = "pep517_backend"
+backend-path = ["tools"]
 
 [project]
 name = "v16"
-version = "0.0.1"
-description = "High-performance C++20 + Google Highway + DCT8 + unipar JIT for CPython 3.15+"
+version = "0.1.0"
+description = "Pure-Rust native JIT compiler for CPython 3.15+/3.15t (arm64, x86_64)"
 readme = "README.md"
 requires-python = ">=3.15"
 license = { file = "LICENSE" }
@@ -14,7 +15,6 @@ dependencies = []
 
 [dependency-groups]
 dev = [
-    "nanobind>=2.4",
     "numpy>=2.0",
     "orjson>=3.10",
     "pyyaml>=6.0",
@@ -25,7 +25,3 @@ dev = [
 
 [project.scripts]
 v16 = "v16.cli:main"
-
-[tool.scikit-build]
-wheel.packages = ["python/v16"]
-cmake.build-type = "Release"

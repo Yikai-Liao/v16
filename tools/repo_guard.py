@@ -28,14 +28,11 @@ from typing import Any
 
 PROTECTED_EXACT_FILES = frozenset({
     "bench/ratchet.json",
-    "cpp/tests/mach_oracle.hpp",
-    "cpp/tests/cwheel_probe.c",
-    "cpp/tests/leanker_ffi_mock.cpp",
     "tools/repo_guard.py",
     "tests/test_anticheat.py",
 })
 REPO_PREFIXES = (
-    "cpp/",
+    "crates/",
     "python/",
     "bench/",
     "tests/",
@@ -44,10 +41,10 @@ REPO_PREFIXES = (
     "conformance/",
     ".github/",
 )
-CITED_EXTS = (".cpp", ".hpp", ".c", ".h", ".def", ".py", ".toml", ".yml", ".yaml", ".md", ".json")
+CITED_EXTS = (".rs", ".c", ".h", ".py", ".toml", ".yml", ".yaml", ".md", ".json")
 SKIP_DIRS = frozenset({".git", "build", "target", ".venv", "node_modules", "__pycache__"})
-ENGINE_PREFIXES = ("cpp/", "python/", "crates/")
-ENGINE_EXACT = frozenset({"CMakeLists.txt", "pyproject.toml", "uv.lock", "Cargo.toml", "Cargo.lock"})
+ENGINE_PREFIXES = ("python/", "crates/")
+ENGINE_EXACT = frozenset({"pyproject.toml", "uv.lock", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"})
 
 _C_COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
 _INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^">]+)[">]', re.MULTILINE)
@@ -131,6 +128,8 @@ _TARGET_ARCH_VARIANT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*::(?:X86_64|AArch
 _CFG_NOT_TARGET_ARCH_ATTR_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*[^]]*\bnot\s*\([^]]*\btarget_arch\b[^]]*\)[^]]*\)\s*\]")
 _AS_PTR_INT_RE = re.compile(r"\.as_ptr\s*\(\s*\)(?:\s+as\s+(?:usize|u64|isize)\b|\s*\.\s*addr\s*\(\s*\))")
 _LET_AS_PTR_RE = re.compile(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=\s*[^;]*\.as_ptr\s*\(\s*\)")
+_RAW_PYPTR_PARAM_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*\*\s*(?:mut|const)\s+[^,)]*\bPyObject\b")
+_LET_RAW_PYPTR_RE = re.compile(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*\*\s*(?:mut|const)\s+[^;=]*\bPyObject\b")
 _STATIC_ONCELOCK_DECL_RE = re.compile(r"\bstatic\s+([A-Za-z_][A-Za-z0-9_]*)\s*:[^;=]*\b(?:OnceLock|LazyLock)\b")
 _STATIC_ITEM_RE = re.compile(r"\bstatic\s+[A-Za-z_][A-Za-z0-9_]*\s*:[^;=]*=")
 _FN_DEF_RE = re.compile(r"\bfn\s+[A-Za-z_][A-Za-z0-9_]*\b")
@@ -291,15 +290,16 @@ def check_version_parity(root: Path) -> list[str]:
     else:
         errors.append("version pyproject.toml: file missing")
 
-    cmake = root / "CMakeLists.txt"
-    if cmake.is_file():
-        m = re.search(r"project\s*\(\s*v16\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)", _read_text(cmake))
-        if m:
-            versions["CMakeLists.txt"] = m.group(1)
+    cargo_toml = root / "Cargo.toml"
+    if cargo_toml.is_file():
+        data = tomllib.loads(_read_text(cargo_toml))
+        ver = data.get("workspace", {}).get("package", {}).get("version") or data.get("package", {}).get("version")
+        if isinstance(ver, str):
+            versions["Cargo.toml"] = ver
         else:
-            errors.append("version CMakeLists.txt: missing project(v16 VERSION x.y.z)")
+            errors.append("version Cargo.toml: missing [workspace.package].version")
     else:
-        errors.append("version CMakeLists.txt: file missing")
+        errors.append("version Cargo.toml: file missing")
 
     init_py = root / "python/v16/__init__.py"
     if init_py.is_file():
@@ -521,10 +521,7 @@ def count_cpp_tests(source: str) -> dict[str, Any]:
 
 
 def _is_protected_test_path(path: str) -> bool:
-    return (
-        (path.startswith("tests/test_") and path.endswith(".py"))
-        or (path.startswith("cpp/tests/test_") and path.endswith((".cpp", ".c")))
-    )
+    return path.startswith("tests/test_") and path.endswith(".py")
 
 
 def _git_show(git_dir: Path, rev: str, rel: str) -> str:
@@ -606,7 +603,7 @@ def check_test_diff(
     trusted_globs = list(policy.get("trusted_files", ()))
     engine_paths = sorted({
         p for p in paths
-        if (p.startswith(ENGINE_PREFIXES) and not p.startswith("cpp/tests/")) or p in ENGINE_EXACT
+        if p.startswith(ENGINE_PREFIXES) or p in ENGINE_EXACT
     })
     trusted_paths = sorted({p for p in paths if _match_any(p, trusted_globs)})
     violated = bool(deleted_tests or shrunk_tests or gutted_tests or protected_exact_touched)
@@ -642,7 +639,8 @@ def compute_sloc(root: Path, files: list[str], policy: dict[str, Any]) -> dict[s
         if _match_any(rel, core_globs):
             text = _read_text(path)
             phys = len(text.splitlines())
-            code_n = sum(1 for ln in _strip_c_comments(text).splitlines() if ln.strip())
+            stripped = _lex_rust_strip(text, strip_strings=False) if rel.endswith(".rs") else _strip_c_comments(text)
+            code_n = sum(1 for ln in stripped.splitlines() if ln.strip())
             total_files += 1
             total_code += code_n
             total_lines += phys
@@ -651,7 +649,7 @@ def compute_sloc(root: Path, files: list[str], policy: dict[str, Any]) -> dict[s
                     by_sub[sub]["files"] += 1
                     by_sub[sub]["code"] += code_n
                     by_sub[sub]["total"] += phys
-        elif _match_any(rel, rust_globs):
+        if _match_any(rel, rust_globs):
             text = _read_text(path)
             phys = len(text.splitlines())
             stripped = _lex_rust_strip(text, strip_strings=False) if rel.endswith(".rs") else _strip_c_comments(text)
@@ -665,7 +663,7 @@ def compute_sloc(root: Path, files: list[str], policy: dict[str, Any]) -> dict[s
             bucket["files"] += 1
             bucket["code"] += code_n
             bucket["total"] += phys
-    cpp_sloc = {"files": total_files, "code": total_code, "total": total_lines}
+    core_sloc = {"files": total_files, "code": total_code, "total": total_lines}
     rust_sloc = {
         "files": rust_files,
         "code": rust_code,
@@ -673,8 +671,7 @@ def compute_sloc(root: Path, files: list[str], policy: dict[str, Any]) -> dict[s
         "crates": dict(sorted(rust_crates.items())),
     }
     return {
-        "total": cpp_sloc,
-        "cpp_sloc": cpp_sloc,
+        "total": core_sloc,
         "rust_sloc": rust_sloc,
         "subsystems": by_sub,
     }
@@ -925,7 +922,7 @@ def check_dead_env_vars(
     direct, py_opts = _extract_python_env_vars(root, files)
     reader_parts: list[str] = []
     for rel in files:
-        if not rel.startswith(("cpp/src/", "crates/")):
+        if not rel.startswith("crates/"):
             continue
         path = root / rel
         if path.is_symlink() or not path.is_file():
@@ -939,10 +936,10 @@ def check_dead_env_vars(
         if re.search(rf'"{re.escape(var)}"', reader_corpus):
             continue
         if var in grandfathered:
-            warnings.append(f"tracked-debt[dead-env-var] {loc}: {var} has 0 readers in cpp/src/ or crates/")
+            warnings.append(f"tracked-debt[dead-env-var] {loc}: {var} has 0 readers in crates/")
         else:
             errors.append(
-                f"anti-magic[dead-env-var] {loc}: {var} has 0 readers in cpp/src/ or crates/"
+                f"anti-magic[dead-env-var] {loc}: {var} has 0 readers in crates/"
             )
     for var, loc in sorted(py_opts.items()):
         if re.search(rf'"{re.escape(var)}"', reader_corpus):
@@ -951,10 +948,10 @@ def check_dead_env_vars(
         if re.search(rf'"{re.escape(kw_name)}"', reader_corpus):
             continue
         if var in grandfathered:
-            warnings.append(f"tracked-debt[dead-env-var] {loc}: {var} has 0 readers in cpp/src/ or crates/")
+            warnings.append(f"tracked-debt[dead-env-var] {loc}: {var} has 0 readers in crates/")
         else:
             errors.append(
-                f"anti-magic[dead-env-var] {loc}: {var} (option {kw_name!r}) has 0 readers in cpp/src/ or crates/"
+                f"anti-magic[dead-env-var] {loc}: {var} (option {kw_name!r}) has 0 readers in crates/"
             )
     return errors, warnings
 
@@ -1600,16 +1597,15 @@ def check_rust_safety_traps(root: Path, ratchet: dict[str, Any]) -> list[str]:
                 f"#[no_mangle] extern \"C\" fn {fn_name} must invoke ffi_guard! or be marked {_FFI_NO_PANIC_MARKER}"
             )
 
-    # Trap 5: Ban #define Py_BUILD_CORE in .c/.h and internal/pycore_ outside c_island/cpython_core_island.c.
-    for scan_dir in (crates_dir, root / "cpp"):
-        for c_path in _iter_files_under(scan_dir, (".c", ".h")):
-            rel = c_path.relative_to(root).as_posix()
-            clean_c = _strip_c_comments(_read_text(c_path))
-            for m in _PY_BUILD_CORE_DEF_RE.finditer(clean_c):
-                errors.append(
-                    f"rust-safety[py-build-core] {rel}:{_line_of(clean_c, m.start())}: "
-                    f"#define Py_BUILD_CORE is forbidden inside .c/.h (pass -DPy_BUILD_CORE=1 via build system)"
-                )
+    # Trap 5: Ban #define Py_BUILD_CORE in .c/.h and internal/pycore_ outside c_island/py3*.c.
+    for c_path in _iter_files_under(crates_dir, (".c", ".h")):
+        rel = c_path.relative_to(root).as_posix()
+        clean_c = _strip_c_comments(_read_text(c_path))
+        for m in _PY_BUILD_CORE_DEF_RE.finditer(clean_c):
+            errors.append(
+                f"rust-safety[py-build-core] {rel}:{_line_of(clean_c, m.start())}: "
+                f"#define Py_BUILD_CORE is forbidden inside .c/.h (pass -DPy_BUILD_CORE=1 via build system)"
+            )
     for c_or_rs in _iter_files_under(crates_dir, (".c", ".h", ".rs", ".cpp", ".hpp")):
         rel = c_or_rs.relative_to(root).as_posix()
         if _ALLOWED_PYCORE_RE.match(rel):
@@ -1892,6 +1888,20 @@ def check_rust_safety_traps(root: Path, ratchet: dict[str, Any]) -> list[str]:
                     f"rust-safety[no-unowned-pyptr-cache] {rel}:{ln}: "
                     f"unowned `.as_ptr()` integer cast stored into static/OnceLock cache"
                 )
+            params_text = prod[open_p + 1 : close_p]
+            raw_pyptr_vars = {pm.group(1) for pm in _RAW_PYPTR_PARAM_RE.finditer(params_text)}
+            for lm in _LET_RAW_PYPTR_RE.finditer(body):
+                raw_pyptr_vars.add(lm.group(1))
+            for rvar in sorted(raw_pyptr_vars):
+                cast_re = re.compile(rf"\b{re.escape(rvar)}\s*(?:as\s+(?:usize|u64|isize)\b|\.\s*addr\s*\(\s*\))")
+                for cm in cast_re.finditer(body):
+                    if cm.start() not in flagged_offs:
+                        flagged_offs.add(cm.start())
+                        ln = _line_of(prod, open_b + 1 + cm.start())
+                        errors.append(
+                            f"rust-safety[no-unowned-pyptr-cache] {rel}:{ln}: "
+                            f"unowned raw PyObject pointer `{rvar}` cast into static/OnceLock cache"
+                        )
             for lm in _LET_AS_PTR_RE.finditer(body):
                 var = re.escape(lm.group(1))
                 cast_re = re.compile(rf"\b{var}\s*(?:as\s+(?:usize|u64|isize)\b|\.\s*addr\s*\(\s*\))")
@@ -2010,8 +2020,7 @@ def main() -> int:
         else:
             t = sloc["total"]
             r = sloc["rust_sloc"]
-            print(f"Core Engine SLOC: {t['code']} code / {t['total']} total ({t['files']} files)")
-            print(f"  cpp_sloc    : {t['code']:6d} code / {t['total']:6d} total ({t['files']} files)")
+            print(f"Core Engine SLOC (Rust + C11 island): {t['code']} code / {t['total']} total ({t['files']} files)")
             print(f"  rust_sloc   : {r['code']:6d} code / {r['total']:6d} total ({r['files']} files)")
             for sub, s in sloc["subsystems"].items():
                 print(f"  {sub:12s}: {s['code']:6d} code / {s['total']:6d} total ({s['files']} files)")
@@ -2061,7 +2070,7 @@ def main() -> int:
         r = sloc["rust_sloc"]
         print(
             f"repo_guard: ok={report['ok']} errors={len(errors)} warnings={len(warnings)} "
-            f"core_sloc={t['code']} cpp_sloc={t['code']} rust_sloc={r['code']} ({t['files']} files) "
+            f"core_sloc={t['code']} rust_sloc={r['code']} ({t['files']} files) "
             f"bare_af={af_count} import_pass={ie_count}"
         )
     return 0 if report["ok"] else 1

@@ -17,8 +17,6 @@ def _load_v16() -> Any:
     name = os.environ.get("V16_MODULE", "").strip()
     if name:
         return importlib.import_module(name)
-    if importlib.util.find_spec("_v16_rs") is not None:
-        return importlib.import_module("_v16_rs")
     return importlib.import_module("v16")
 
 

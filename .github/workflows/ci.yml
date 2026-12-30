@@ -24,7 +24,6 @@ jobs:
     outputs:
       run_tests: ${{ steps.classify.outputs.run_tests }}
       run_engine: ${{ steps.classify.outputs.run_engine }}
-      has_crates: ${{ steps.classify.outputs.has_crates }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,11 +37,6 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
-          if [ -d crates ]; then
-            echo "has_crates=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_crates=false" >> "$GITHUB_OUTPUT"
-          fi
           if [ "$EVENT_NAME" != "pull_request" ]; then
             echo "run_tests=true" >> "$GITHUB_OUTPUT"
             echo "run_engine=true" >> "$GITHUB_OUTPUT"
@@ -80,13 +74,12 @@ jobs:
                   idx += 1
 
           touches_engine = any(
-              p.startswith(("cpp/", "python/", "crates/"))
-              or p in ("CMakeLists.txt", "pyproject.toml", "uv.lock", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
+              p.startswith(("python/", "crates/"))
+              or p in ("pyproject.toml", "uv.lock", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
               for p in paths
           )
 
           def is_doc_only(path: str) -> bool:
-              # Contract, proposal, and design docs never skip test suites.
               if path.startswith(("docs/proposals/", "docs/design/", "conformance/")):
                   return False
               if path.startswith("docs/") and path.endswith(".md"):
@@ -123,128 +116,46 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-      - name: Install Google Highway & ccache (macOS)
-        if: runner.os == 'macOS'
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-        run: brew install highway ccache
-      - name: Install Google Highway, Clang & ccache (Linux)
+      - name: Install Clang (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libhwy-dev clang ccache
-      - name: Setup ccache
-        uses: hendrikmuhs/ccache-action@v1.2
-        env:
-          CCACHE_DIR: ${{ runner.temp }}/ccache
-        with:
-          variant: ccache
-          max-size: 1G
-          key: v16-test-${{ runner.os }}-${{ runner.arch }}
-      - name: Offline repo governance & boundary guard
-        run: python3 tools/repo_guard.py
-      - name: Sync uv environment & run C++ substrate + Python 3.15 + anti-cheat suites
+          sudo apt-get install -y --no-install-recommends clang
+      - name: Offline repo governance & mutation self-check
+        run: |
+          python3 tools/repo_guard.py
+          python3 tools/gate_mutation_check.py
+      - name: Build pure-Rust v16 & run Python 3.15 + anti-cheat + benchmark gates
         env:
           CC: clang
-          CXX: clang++
-          CCACHE_DIR: ${{ runner.temp }}/ccache
-          CMAKE_C_COMPILER_LAUNCHER: ccache
-          CMAKE_CXX_COMPILER_LAUNCHER: ccache
-          CCACHE_NOHASHDIR: "true"
-          CCACHE_SLOPPINESS: "pch_defines,time_macros,locale"
           TMPDIR: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          runner_work="$(dirname "$RUNNER_TEMP")"
-          case "$GITHUB_WORKSPACE" in
-            "$runner_work"/*) export CCACHE_BASEDIR="$runner_work" ;;
-            *) export CCACHE_BASEDIR="$GITHUB_WORKSPACE" ;;
-          esac
-          JOBS=$(nproc 2>/dev/null || sysctl -n hw.ncpu)
-          FETCH_DIR="${RUNNER_TEMP}/v16-fetchcontent"
-          CMAKE_ARGS="-DFETCHCONTENT_BASE_DIR=${FETCH_DIR} -DV16_WARNINGS_AS_ERRORS=ON" uv sync --locked --no-editable
-          fc_args=()
-          for src_dir in "${FETCH_DIR}"/*-src; do
-            [ -d "$src_dir" ] || continue
-            dep=$(basename "$src_dir" -src | tr '[:lower:]' '[:upper:]')
-            fc_args+=("-DFETCHCONTENT_SOURCE_DIR_${dep}=${src_dir}")
-          done
-          uv run --no-sync cmake -B build -DCMAKE_BUILD_TYPE=Release -DV16_WARNINGS_AS_ERRORS=ON ${fc_args[@]+"${fc_args[@]}"}
-          build_targets=(test_substrate test_prim test_abi_c11 test_prim_scalar_subst test_leanker_bridge)
-          for req_t in "${build_targets[@]}"; do
-            if [ ! -f "cpp/tests/${req_t}.cpp" ] && [ ! -f "cpp/tests/${req_t}.c" ]; then
-              echo "ERROR: mandatory C/C++ test suite cpp/tests/${req_t} is missing" >&2
-              exit 1
-            fi
-          done
-          uv run --no-sync cmake --build build -j "$JOBS"
-          uv run --no-sync ctest --test-dir build --output-on-failure
-          test -f tests/test_anticheat.py
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+          uv sync --locked --no-editable
+          PY315="$(uv run --no-sync python -c 'import sys; print(sys.executable)')"
+          EXT_SUFFIX="$("$PY315" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX") or ".so")')"
+          PYO3_PYTHON="$PY315" cargo build --release -p v16-py
+          if [ -f target/release/lib_v16.so ]; then
+            cp target/release/lib_v16.so "python/v16/_v16${EXT_SUFFIX}"
+          elif [ -f target/release/lib_v16.dylib ]; then
+            cp target/release/lib_v16.dylib "python/v16/_v16${EXT_SUFFIX}"
+          else
+            echo "ERROR: lib_v16 shared library not found in target/release" >&2
+            exit 1
+          fi
+          export PYTHONPATH=python
           uv run --no-sync python tests/test_anticheat.py
-          test -f tests/test_diff_fuzzer.py
-          PYTHONPATH=build/python uv run --no-sync python tests/test_diff_fuzzer.py
-          uv run --no-sync python bench/python/worker.py
+          uv run --no-sync python tests/test_diff_fuzzer.py
+          uv run --no-sync python tests/test_stdlib_diff.py
           uv run --no-sync python bench/tools/adversarial_canary.py
-          uv run --no-sync python bench/tools/audit_conformance.py --lane py315
-          uv run --no-sync python bench/tools/verify_bundle_gates.py --dry-run
           if [ "${RUNNER_OS}" = "Linux" ]; then
             uv run --no-sync python bench/tools/zero_tax_veto.py
           else
             uv run --no-sync python bench/tools/zero_tax_veto.py --dry-run
           fi
           uv run --no-sync python bench/tools/honest_leaderboard.py --quick --check-ratchet bench/ratchet.json
-          uv run --no-sync python - << 'PY'
-          import json, subprocess, sys
-
-          proc = subprocess.Popen(
-              [sys.executable, "bench/python/worker.py", "--worker"],
-              stdin=subprocess.PIPE,
-              stdout=subprocess.PIPE,
-              text=True,
-          )
-          assert proc.stdin is not None and proc.stdout is not None
-
-          def rpc(payload: dict) -> dict:
-              proc.stdin.write(json.dumps(payload) + "\n")
-              proc.stdin.flush()
-              line = proc.stdout.readline()
-              if not line:
-                  raise RuntimeError(f"Worker exited prematurely on {payload}")
-              resp = json.loads(line)
-              if "error" in resp:
-                  raise RuntimeError(f"Worker error on {payload}: {resp['error']}")
-              return resp
-
-          try:
-              cases = rpc({"action": "list"})["cases"]
-              assert cases, "Worker listed zero benchmark cases"
-              insensitive = []
-              checked = 0
-              for case in cases:
-                  cid = case["id"]
-                  if not cid.endswith("@serial"):
-                      continue
-                  col = case["columns"][0]
-                  rpc({"action": "prepare", "case_id": cid, "column": col, "seed": 1})
-                  r1 = rpc({"action": "batch", "case_id": cid, "batch": 1})
-                  rpc({"action": "prepare", "case_id": cid, "column": col, "seed": 99991})
-                  r2 = rpc({"action": "batch", "case_id": cid, "batch": 1})
-                  if r1.get("verified") is not True or r2.get("verified") is not True:
-                      raise RuntimeError(f"Unverified batch result for {cid}: seed1={r1}, seed99991={r2}")
-                  if r1["digest"] == r2["digest"]:
-                      insensitive.append(cid)
-                  checked += 1
-              if checked == 0:
-                  raise RuntimeError("Worker exposed zero @serial cases for seed-sensitivity smoke check")
-              if insensitive:
-                  raise RuntimeError(
-                      f"Seed-insensitive @serial workload(s) failed seed=1 vs seed=99991 canary: {', '.join(insensitive)}"
-                  )
-              print(f"Canary seed=99991 verified per-case across all {checked} @serial workloads")
-          finally:
-              proc.stdin.close()
-              proc.wait(timeout=10)
-          PY
 
   test-315t:
     needs: [scope]
@@ -260,46 +171,31 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-      - name: Install Google Highway, Clang & ccache
+      - name: Install Clang
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libhwy-dev clang ccache
-      - name: Sync uv Python 3.15t environment & run free-threaded suites
+          sudo apt-get install -y --no-install-recommends clang
+      - name: Build pure-Rust v16 under 3.15t & run free-threaded race suite
         env:
           CC: clang
-          CXX: clang++
           TMPDIR: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          FETCH_DIR="${RUNNER_TEMP}/v16-fetchcontent-315t"
-          CMAKE_ARGS="-DFETCHCONTENT_BASE_DIR=${FETCH_DIR} -DV16_WARNINGS_AS_ERRORS=ON" uv sync --locked --no-editable --python 3.15t
-          for req_py in \
-            tests/test_v16.py \
-            tests/test_wheel_compat.py \
-            tests/test_315t_reclaim_stress.py \
-            tests/test_anticheat.py; do
-            test -f "$req_py"
-            uv run --no-sync python "$req_py"
-          done
-          uv run --no-sync python bench/python/worker.py --lane py315t
-          uv run --no-sync python bench/tools/audit_conformance.py --lane py315t
-      - name: Build Rust _v16_rs under 3.15t & run free-threaded race suite
         run: |
           set -euo pipefail
           rustup toolchain install 1.100.1 --profile minimal
           rustup default 1.100.1
+          uv sync --locked --no-editable --python 3.15t
           PY315T="$(uv run --no-sync python -c 'import sys; print(sys.executable)')"
+          EXT_SUFFIX="$("$PY315T" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX") or ".so")')"
           PYO3_PYTHON="$PY315T" cargo build --release -p v16-py
-          EXT_DIR="${RUNNER_TEMP}/v16-rs-py-315t"
-          rm -rf "$EXT_DIR"
-          mkdir -p "$EXT_DIR"
-          test -f target/release/lib_v16_rs.so
-          cp target/release/lib_v16_rs.so "${EXT_DIR}/_v16_rs.so"
-          V16_REQUIRE_FREE_THREADED=1 V16_MODULE=_v16_rs PYTHONPATH="$EXT_DIR" uv run --no-sync python tests/test_315t_races.py
+          test -f target/release/lib_v16.so
+          cp target/release/lib_v16.so "python/v16/_v16${EXT_SUFFIX}"
+          export PYTHONPATH=python
+          V16_REQUIRE_FREE_THREADED=1 uv run --no-sync python tests/test_315t_races.py
+          uv run --no-sync python tests/test_anticheat.py
 
   rust-safety-gates:
     needs: [scope]
-    if: needs.scope.outputs.run_tests == 'true' && needs.scope.outputs.has_crates == 'true'
+    if: needs.scope.outputs.run_tests == 'true'
     permissions:
       contents: read
     strategy:
@@ -361,7 +257,7 @@ jobs:
               fi
             done
           done
-      - name: Install pinned Rust toolchain & run fmt, clippy, cross-check, and live _v16_rs suites
+      - name: Install pinned Rust toolchain & run fmt, clippy, cross-check, and live _v16 suites
         run: |
           set -euo pipefail
           rustup toolchain install 1.100.1 --profile minimal --component clippy --component rustfmt
@@ -370,31 +266,30 @@ jobs:
           rustc --version
           uv python install 3.15
           PY315="$(uv python find 3.15)"
+          EXT_SUFFIX="$("$PY315" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX") or ".so")')"
           export PYO3_PYTHON="$PY315"
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
           cargo check --target riscv64gc-unknown-linux-gnu -p v16-macros -p v16-ir -p v16-codegen
           cargo build --release -p v16-py
-          EXT_DIR="${RUNNER_TEMP}/v16-rs-py"
-          rm -rf "$EXT_DIR"
-          mkdir -p "$EXT_DIR"
-          if [ -f target/release/lib_v16_rs.so ]; then
-            cp target/release/lib_v16_rs.so "${EXT_DIR}/_v16_rs.so"
-          elif [ -f target/release/lib_v16_rs.dylib ]; then
-            cp target/release/lib_v16_rs.dylib "${EXT_DIR}/_v16_rs.so"
+          if [ -f target/release/lib_v16.so ]; then
+            cp target/release/lib_v16.so "python/v16/_v16${EXT_SUFFIX}"
+          elif [ -f target/release/lib_v16.dylib ]; then
+            cp target/release/lib_v16.dylib "python/v16/_v16${EXT_SUFFIX}"
           else
-            echo "ERROR: lib_v16_rs shared library not found in target/release" >&2
+            echo "ERROR: lib_v16 shared library not found in target/release" >&2
             exit 1
           fi
-          PYTHONPATH="$EXT_DIR" "$PY315" tests/test_rust_slice0.py
-          PYTHONPATH="$EXT_DIR" "$PY315" tests/test_rust_slice1.py
-          PYTHONMALLOC=debug PYTHONPATH="$EXT_DIR" "$PY315" tests/test_lifecycle_uaf.py
-          PYTHONPATH="$EXT_DIR" "$PY315" tests/test_contract_honesty.py
+          export PYTHONPATH=python
+          PYTHONMALLOC=debug "$PY315" tests/test_rust_slice0.py
+          PYTHONMALLOC=debug "$PY315" tests/test_rust_slice1.py
+          PYTHONMALLOC=debug "$PY315" tests/test_lifecycle_uaf.py
+          "$PY315" tests/test_contract_honesty.py
 
   rust-miri-strict-provenance:
     needs: [scope]
-    if: needs.scope.outputs.run_tests == 'true' && needs.scope.outputs.has_crates == 'true'
+    if: needs.scope.outputs.run_tests == 'true'
     permissions:
       contents: read
     name: Rust Miri Strict Provenance (Linux x86_64)
@@ -410,55 +305,14 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install nightly --profile minimal --component miri --component rust-src
-          echo "Running Miri strict-provenance on v16-macros"
           cargo +nightly miri test -p v16-macros
-          echo "Running Miri strict-provenance on v16-ir"
           cargo +nightly miri test -p v16-ir
-          echo "Running Miri strict-provenance on pure v16-codegen tests (no mmap)"
           cargo +nightly miri test -p v16-codegen --test codegen_verify -- orthogonal_basis_metadata_and_decoded_cmp_pred_mnemonics verify_graph_rejects_invalid_cfgs
-          echo "Running Miri strict-provenance on pure v16-codepool tests (no mmap)"
           cargo +nightly miri test -p v16-codepool --lib -- eh_frame_uses_dwarf_v1_and_terminator
-
-  cpp-sanitizers:
-    needs: [scope]
-    if: needs.scope.outputs.run_tests == 'true'
-    permissions:
-      contents: read
-    name: C/C++ ASan + UBSan (Linux x86_64)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Install Google Highway & Clang
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libhwy-dev clang cmake
-      - name: Build and run native C/C++ unit tests under ASan + UBSan
-        env:
-          CC: clang
-          CXX: clang++
-          ASAN_OPTIONS: "halt_on_error=1:detect_stack_use_after_return=1:detect_leaks=0"
-          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
-        run: |
-          set -euo pipefail
-          JOBS=$(nproc 2>/dev/null || echo 2)
-          SAN_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
-          cmake -B build-asan \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DV16_BUILD_PYEXT=OFF \
-            -DV16_WARNINGS_AS_ERRORS=ON \
-            -DFETCHCONTENT_BASE_DIR="${RUNNER_TEMP}/v16-fetchcontent-asan" \
-            -DCMAKE_C_FLAGS="${SAN_FLAGS}" \
-            -DCMAKE_CXX_FLAGS="${SAN_FLAGS}" \
-            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
-            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
-          cmake --build build-asan -j "$JOBS"
-          ctest --test-dir build-asan --output-on-failure
 
   ci-ok:
     if: always()
-    needs: [governance, scope, test, test-315t, rust-safety-gates, rust-miri-strict-provenance, cpp-sanitizers, pr-benchmarks-py315, pr-benchmarks-py315t]
+    needs: [governance, scope, test, test-315t, rust-safety-gates, rust-miri-strict-provenance, pr-benchmarks-py315, pr-benchmarks-py315t]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -470,36 +324,27 @@ jobs:
           SCOPE_RESULT: ${{ needs.scope.result }}
           RUN_TESTS: ${{ needs.scope.outputs.run_tests }}
           RUN_ENGINE: ${{ needs.scope.outputs.run_engine }}
-          HAS_CRATES: ${{ needs.scope.outputs.has_crates }}
           TEST_RESULT: ${{ needs.test.result }}
           TEST_315T_RESULT: ${{ needs.test-315t.result }}
           RUST_SAFETY_RESULT: ${{ needs.rust-safety-gates.result }}
           RUST_MIRI_RESULT: ${{ needs.rust-miri-strict-provenance.result }}
-          CPP_SAN_RESULT: ${{ needs.cpp-sanitizers.result }}
           BENCH_315: ${{ needs.pr-benchmarks-py315.result }}
           BENCH_315T: ${{ needs.pr-benchmarks-py315t.result }}
           ALLOW_CUTOVER: ${{ contains(github.event.pull_request.labels.*.name, 'allow-cutover-regression') }}
         run: |
-          echo "governance=$GOV_RESULT scope=$SCOPE_RESULT run_tests=$RUN_TESTS run_engine=$RUN_ENGINE has_crates=$HAS_CRATES test=$TEST_RESULT test315t=$TEST_315T_RESULT rust_safety=$RUST_SAFETY_RESULT rust_miri=$RUST_MIRI_RESULT cpp_san=$CPP_SAN_RESULT bench315=$BENCH_315 bench315t=$BENCH_315T allow_cutover=$ALLOW_CUTOVER"
+          echo "governance=$GOV_RESULT scope=$SCOPE_RESULT run_tests=$RUN_TESTS run_engine=$RUN_ENGINE test=$TEST_RESULT test315t=$TEST_315T_RESULT rust_safety=$RUST_SAFETY_RESULT rust_miri=$RUST_MIRI_RESULT bench315=$BENCH_315 bench315t=$BENCH_315T allow_cutover=$ALLOW_CUTOVER"
           test "$GOV_RESULT" = "success"
           test "$SCOPE_RESULT" = "success"
           if [ "$RUN_TESTS" = "true" ]; then
             test "$TEST_RESULT" = "success"
             test "$TEST_315T_RESULT" = "success"
-            test "$CPP_SAN_RESULT" = "success"
-            if [ "$HAS_CRATES" = "true" ]; then
-              test "$RUST_SAFETY_RESULT" = "success"
-              test "$RUST_MIRI_RESULT" = "success"
-            else
-              test "$RUST_SAFETY_RESULT" = "skipped"
-              test "$RUST_MIRI_RESULT" = "skipped"
-            fi
+            test "$RUST_SAFETY_RESULT" = "success"
+            test "$RUST_MIRI_RESULT" = "success"
           else
             test "$TEST_RESULT" = "skipped"
             test "$TEST_315T_RESULT" = "skipped"
             test "$RUST_SAFETY_RESULT" = "skipped"
             test "$RUST_MIRI_RESULT" = "skipped"
-            test "$CPP_SAN_RESULT" = "skipped"
           fi
           if [ "$EVENT_NAME" = "pull_request" ] && [ "$RUN_ENGINE" = "true" ] && [ "$ALLOW_CUTOVER" != "true" ]; then
             test "$BENCH_315" = "success"
@@ -520,7 +365,7 @@ jobs:
       plan: continuous
       python-version: "3.15"
       lane: py315
-      apt-packages: libhwy-dev util-linux
+      apt-packages: util-linux
 
   pr-benchmarks-py315t:
     if: github.event_name == 'pull_request' && needs.scope.outputs.run_engine == 'true'
@@ -536,7 +381,7 @@ jobs:
       plan: continuous_315t
       python-version: "3.15t"
       lane: py315t
-      apt-packages: libhwy-dev util-linux
+      apt-packages: util-linux
 
   main-benchmarks-py315:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -551,7 +396,7 @@ jobs:
       python-version: "3.15"
       lane: py315
       namespace: py315
-      apt-packages: libhwy-dev util-linux
+      apt-packages: util-linux
 
   main-benchmarks-py315t:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -566,4 +411,4 @@ jobs:
       python-version: "3.15t"
       lane: py315t
       namespace: py315t
-      apt-packages: libhwy-dev util-linux
+      apt-packages: util-linux

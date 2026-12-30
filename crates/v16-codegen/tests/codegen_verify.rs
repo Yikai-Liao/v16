@@ -83,6 +83,36 @@ fn orthogonal_basis_metadata_and_decoded_cmp_pred_mnemonics() {
         let aa = compile_graph(&g, TargetArch::AArch64).expect("aarch64 cmp");
         assert!(aa.disasm().iter().any(|l| l.starts_with(a64_mnem)), "missing {a64_mnem} in {:?}", aa.disasm());
     }
+
+    // Verify ARM64 FP `fcmp` predicates emit IEEE-754 NaN-safe condition codes
+    // (unordered NZCV=0011 -> only NE is true; EQ/MI/LS/GT/GE are all false).
+    let f_cases = [
+        (CmpPred::Eq, "b.eq"),
+        (CmpPred::Ne, "b.ne"),
+        (CmpPred::Lt, "b.mi"),
+        (CmpPred::Le, "b.ls"),
+        (CmpPred::Gt, "b.gt"),
+        (CmpPred::Ge, "b.ge"),
+    ];
+    for (pred, a64_mnem) in f_cases {
+        let mut g = PrimGraph::new(vec![ValType::F64, ValType::F64]);
+        let e = g.entry;
+        let a = g.param(e, 0);
+        let b = g.param(e, 1);
+        let c = g.compare(e, pred, a, b);
+        g.set_term(e, Terminator::Return(c));
+        let aa = compile_graph(&g, TargetArch::AArch64).expect("aarch64 fcmp");
+        assert!(
+            aa.disasm().iter().any(|l| l.starts_with("fcmp")),
+            "missing fcmp for {pred:?} in {:?}",
+            aa.disasm()
+        );
+        assert!(
+            aa.disasm().iter().any(|l| l.starts_with(a64_mnem)),
+            "missing {a64_mnem} for f64 {pred:?} in {:?}",
+            aa.disasm()
+        );
+    }
 }
 
 #[test]

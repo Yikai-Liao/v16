@@ -1031,7 +1031,6 @@ pub fn is_scalar_candidate(meta: &CodeMeta<'_>) -> bool {
     let budget = CompileBudget::default();
     if meta.kwonlyargcount != 0
         || meta.argcount > 8
-        || meta.nlocals > 32
         || (meta.flags & (CO_VARARGS | CO_VARKEYWORDS | CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR)) != 0
         || meta.code_len == 0
     {
@@ -1108,7 +1107,6 @@ pub fn lift_function<'py>(
     if meta.kwonlyargcount != 0
         || meta.argcount != arg_types.len()
         || arg_types.len() > 8
-        || meta.nlocals > 32
         || (meta.flags & (CO_VARARGS | CO_VARKEYWORDS | CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR)) != 0
     {
         return Err(LiftErr::Structural("unsupported signature or flags".into()));

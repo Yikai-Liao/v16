@@ -13,7 +13,7 @@
 - Zero ornamental code: every pass, op, hook, or module needs a live Python witness.
 - Real-world truth over micro-toys: credit native execution only via per-function `v16.inspect(fn)` (`native_ok_returns > 0`, `stock_fallbacks == 0`, `deopt_exits == 0`); zero silent fallbacks.
 - General passes only; no magic ceilings, peepholes, or name heuristics.
-- Buy-before-build: reuse proven crates unless a flamegraph justifies custom code; judge by paired speedup vs Core SLOC (`tools/repo_guard.py --sloc`).
+- Buy-before-build: reuse crates unless flamegraph justifies custom code; judge by paired speedup vs Core SLOC (`tools/repo_guard.py --sloc`).
 - Follow [docs/design/engine.md](docs/design/engine.md) for Rust crate boundaries, `pyo3`/C11-island isolation, and naming (no `v16_` macro prefixes; one `py3XX.c` per CPython minor version).
 - Never edit `policy.toml`, `bench/**`, `tests/**`, `tools/**`, or `.github/**` in opt PRs. Refactors set `ratchet_mode="refactor"` + non-empty `phase` in `bench/ratchet.json`; never skip benchmarks.
 - Small vertical slices, 64-bit only: ship live-witness slices per commit (no big-bang dumps); 64-bit targets only.
@@ -21,14 +21,13 @@
 
 ## Local Gates
 
-Use `CC=clang CXX=clang++` on Linux (GCC 14 hits `-Wnarrowing`).
-
 ```sh
 .venv/bin/python tools/repo_guard.py
-cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
-CC=clang CXX=clang++ cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j && ctest --test-dir build --output-on-failure
-.venv/bin/python tests/test_anticheat.py
-.venv/bin/python bench/tools/honest_leaderboard.py --quick --check-ratchet bench/ratchet.json
+.venv/bin/python tools/gate_mutation_check.py
+PYO3_PYTHON=.venv/bin/python cargo clippy --workspace --all-targets -- -D warnings && PYO3_PYTHON=.venv/bin/python cargo test --workspace
+PYO3_PYTHON=.venv/bin/python cargo build --release -p v16-py
+PYTHONPATH=python .venv/bin/python tests/test_anticheat.py
+PYTHONPATH=python .venv/bin/python bench/tools/honest_leaderboard.py --quick --check-ratchet bench/ratchet.json
 ```
 
 Single authority: link [docs/README.md](docs/README.md), never duplicate.

@@ -177,7 +177,9 @@ def _run_seq(fn: Any, ns: dict[str, Any], calls: list[tuple[str, tuple[Any, ...]
 
 
 def _compare_runs(exp_out: list[tuple[str, Any]], got_out: list[tuple[str, Any]], got_leaks: list[tuple[str, int, int]], exp_leaks: list[tuple[str, int, int]]) -> tuple[str, str] | None:
-    for idx, ((ep, (ek, ev)), (_, (gk, gv))) in enumerate(zip(exp_out, got_out)):
+    if len(exp_out) != len(got_out):
+        return ("len", f"outcome count mismatch: expected={len(exp_out)} got={len(got_out)}")
+    for idx, ((ep, (ek, ev)), (_, (gk, gv))) in enumerate(zip(exp_out, got_out, strict=True)):
         if ek != gk:
             es = _fmt_val(ev) if ek == "val" else f"EXC({ev.__name__})"
             gs = _fmt_val(gv) if gk == "val" else f"EXC({gv.__name__})"
@@ -186,8 +188,14 @@ def _compare_runs(exp_out: list[tuple[str, Any]], got_out: list[tuple[str, Any]]
             return ("val", f"call#{idx}[{ep}] expected={_fmt_val(ev)} got={_fmt_val(gv)}")
         if ek == "exc" and ev is not gv:
             return ("exc", f"call#{idx}[{ep}] expected=EXC({ev.__name__}) got=EXC({gv.__name__})")
-    if got_leaks and not exp_leaks:
-        return ("rc", f"refcount drift under v16: {got_leaks[0]}")
+    exp_deltas = {name: r1 - r0 for name, r0, r1 in exp_leaks}
+    bad_leaks = [
+        (name, r0, r1)
+        for name, r0, r1 in got_leaks
+        if (r1 - r0) < 0 or (r1 - r0) > exp_deltas.get(name, 0)
+    ]
+    if bad_leaks:
+        return ("rc", f"refcount drift under v16: {bad_leaks[0]}")
     return None
 
 
@@ -433,7 +441,9 @@ def _run_stateful_sequence(case_seed: int, opcode_counts: dict[str, int] | None 
     got_out, info, inv_err = _exec_seq(True)
     if inv_err is not None:
         return ("inspect", inv_err), info
-    for i, ((ek, ev), (gk, gv)) in enumerate(zip(exp_out, got_out)):
+    if len(exp_out) != len(got_out):
+        return ("len", f"stateful step count mismatch: expected={len(exp_out)} got={len(got_out)}"), info
+    for i, ((ek, ev), (gk, gv)) in enumerate(zip(exp_out, got_out, strict=True)):
         if ek != gk:
             return ("kind", f"stateful step#{i} expected={ek}:{ev!r} got={gk}:{gv!r}"), info
         if ek == "val" and not _values_equal(ev, gv):

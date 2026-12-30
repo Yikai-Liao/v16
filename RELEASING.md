@@ -1,6 +1,6 @@
 # Versions and releases
 
-`pyproject.toml`, `CMakeLists.txt`, and `python/v16/__init__.py` share one SemVer version; `tools/repo_guard.py` enforces parity automatically. Contracts live in [`conformance/semantics.md`](conformance/semantics.md).
+`pyproject.toml`, `Cargo.toml`, and `python/v16/__init__.py` share one SemVer version; `tools/repo_guard.py` enforces parity automatically. Contracts live in [`conformance/semantics.md`](conformance/semantics.md).
 
 - **0.x SemVer:** patch for fixes/internal opts; minor for API/CLI/CPython changes or breaking changes with notes. Docs/bench/governance-only edits need no release.
 

@@ -24,7 +24,7 @@ include = ["tests/**/*.py"]
 exclude = []
 
 [code]
-core = ["cpp/src/**/*.cpp"]
+core = ["crates/*/src/**/*.rs"]
 rust = ["crates/*/src/**/*.rs"]
 exclude = []
 """
@@ -41,9 +41,8 @@ CLEAN_FILES = {
     "policy.toml": CLEAN_POLICY,
     "bench/ratchet.json": json.dumps(CLEAN_RATCHET, indent=2) + "\n",
     "pyproject.toml": '[project]\nname = "v16"\nversion = "0.1.0"\n',
-    "CMakeLists.txt": "project(v16 VERSION 0.1.0)\n",
     "python/v16/__init__.py": '__version__ = "0.1.0"\n',
-    "Cargo.toml": '[workspace]\nmembers = ["crates/v16-ir", "crates/v16-py"]\n',
+    "Cargo.toml": '[workspace]\nmembers = ["crates/v16-ir", "crates/v16-py"]\n[workspace.package]\nversion = "0.1.0"\n',
     "crates/v16-ir/src/lib.rs": "// SPDX-License-Identifier: MIT\n#![forbid(unsafe_code)]\nmod op;\n",
     "crates/v16-ir/src/op.rs": (
         "// SPDX-License-Identifier: MIT\n"
@@ -71,7 +70,7 @@ CLEAN_FILES = {
         "import unittest\n"
         "class T(unittest.TestCase):\n"
         "    def test_ok(self):\n"
-        "        info = _v16_rs.inspect(f)\n"
+        "        info = _v16.inspect(f)\n"
         "        assert_native_witness(self, info)\n"
     ),
 }
@@ -96,6 +95,16 @@ MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
         "}\n",
     ),
     (
+        "raw-pyptr-param-cast-oncelock",
+        "rust-safety[no-unowned-pyptr-cache]",
+        "crates/v16-py/src/dispatch.rs",
+        "use std::sync::OnceLock;\n"
+        "static RAW_CACHE: OnceLock<usize> = OnceLock::new();\n"
+        "pub fn bad_raw_cache(obj: *mut ffi::PyObject) -> &'static usize {\n"
+        "    RAW_CACHE.get_or_init(|| obj as usize)\n"
+        "}\n",
+    ),
+    (
         "hardcoded-guards-in-loop-zero",
         "rust-safety[no-hardcoded-zero-telemetry]",
         "crates/v16-py/src/lifter.rs",
@@ -106,7 +115,7 @@ MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
         "rust-safety[strict-native-witness]",
         "tests/test_rust_slice1.py",
         "    def test_weak(self):\n"
-        "        self.assertTrue(_v16_rs.inspect(f)[\"compiled\"])\n",
+        "        self.assertTrue(_v16.inspect(f)[\"compiled\"])\n",
     ),
     (
         "cartesian-prim-op-suffix",

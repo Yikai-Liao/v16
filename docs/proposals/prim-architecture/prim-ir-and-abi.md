@@ -2,23 +2,17 @@
 
 Single authorities live in code:
 
-- 32 ops: [`ops.def`](../../../cpp/include/substrate/prim/ops.def)
-- 16 `val_rep` tags: [`reps.def`](../../../cpp/include/substrate/prim/reps.def)
-- IR types: [`ir.hpp`](../../../cpp/include/substrate/prim/ir.hpp)
-- C11 ABI (`v16_step_cursor`): [`abi.hpp`](../../../cpp/include/substrate/abi.hpp)
-- Runtime schema: `_v16._prim_schema()` (`v16.debug.prim_schema()`)
-
-## Proof boundary (`leanker_v16_compute_prove`)
-
-- Compute (`v16::prim`) runs IEEE-754 `f32`/`f64`, boxed `obj_ref`, and tagged erased `any_rep`.
-- Proof (`leanker.Rat`) does not model IEEE-754 rounding, NaN, infinity, or signed zero on its own.
-- Declarations enter via `add_decl_checked`. Guard elision requires admitted preconditions and an audited `ClaimSet`; graphs or passing witnesses grant none. Unproved paths keep guards and CPython fallback.
-- `v16.debug.dry_run` emits op names under legacy key `flat_ssa` — insufficient alone for proof admission.
+- 7 orthogonal PrimOps: [`op.rs`](../../../crates/v16-ir/src/op.rs) (`v16_macros::define_ops!`)
+- Scalar `ValType` / `ValRep` tags (`i64`, `f64`, `bool`): [`rep.rs`](../../../crates/v16-ir/src/rep.rs)
+- Multi-block SSA graph: [`graph.rs`](../../../crates/v16-ir/src/graph.rs)
+- Verifier & reference oracle: [`verify.rs`](../../../crates/v16-ir/src/verify.rs), [`eval.rs`](../../../crates/v16-ir/src/eval.rs)
+- C11 ABI (`V16AbiLayout`, `V16CanonicalOp`): [`v16_py_island.h`](../../../crates/v16-py/c_island/v16_py_island.h)
+- Runtime schema: `v16._v16._prim_schema()` (`v16.debug.prim_schema()`)
 
 ## Invariants
 
-- Lowering validates op, rep, operands, arity, effects, and successors.
-- SSA joins verify stack height and rep per edge; zero payloads stay distinct from unbound locals.
-- Borrowed values keep explicit anchors; critical-section exit ends raw borrows.
-- Source graphs stay immutable; projections keep exit bindings, event order, and recovery edges.
+- Every graph passes `verify_graph` before register allocation and dual-ISA (`x86_64`/`aarch64`) emission.
+- Operators (`UnaryOp`, `BinaryOp`, `CmpPred`) stay orthogonal to `ValType` (no Cartesian `Op×Type` variants).
+- Every `f64` math call checks domain guards before dispatch; `i64` ops overflow-deopt before observable writes.
+- Emitted artifacts are decode-verified with zero invalid instructions and zero `nop`s.
 - Conformance uses live schemas and `ENABLED_PRIM_SLICES` in [`_registry.py`](../../../bench/python/suites/_registry.py); disabled slices get zero credit.

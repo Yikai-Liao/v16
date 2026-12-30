@@ -72,17 +72,12 @@ jobs:
           head = os.environ["HEAD_SHA"]
           protected_exact = {
               "bench/ratchet.json",
-              "cpp/tests/mach_oracle.hpp",
-              "cpp/tests/cwheel_probe.c",
-              "cpp/tests/leanker_ffi_mock.cpp",
               "tools/repo_guard.py",
               "tests/test_anticheat.py",
           }
 
           def is_prot(p):
-              return (p.startswith("tests/test_") and p.endswith(".py")) or (
-                  p.startswith("cpp/tests/test_") and p.endswith((".cpp", ".c"))
-              )
+              return p.startswith("tests/test_") and p.endswith(".py")
 
           def count_py(src):
               tree = ast.parse(src)
@@ -174,8 +169,8 @@ jobs:
               _, _, hg = count_py(show(head, n)) if n.endswith(".py") else count_cpp(show(head, n))
               if hg: gutted.append(f"{n}: {hg}")
 
-          eng = sorted({p for p in paths if (p.startswith(("cpp/", "python/", "crates/")) and not p.startswith("cpp/tests/")) or p in ("CMakeLists.txt", "pyproject.toml", "uv.lock", "Cargo.toml", "Cargo.lock")})
-          tru = sorted({p for p in paths if p.startswith(("bench/", ".github/", "conformance/", "tests/", "cpp/tests/", "tools/")) or p in ("policy.toml", "package.json")})
+          eng = sorted({p for p in paths if p.startswith(("python/", "crates/")) or p in ("pyproject.toml", "uv.lock", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml")})
+          tru = sorted({p for p in paths if p.startswith(("bench/", ".github/", "conformance/", "tests/", "tools/")) or p in ("policy.toml", "package.json")})
           ok = not (deleted or shrunk or gutted or exact)
           print(json.dumps({
               "ok": ok, "mixed": bool(eng and tru), "paths": sorted(set(paths)),

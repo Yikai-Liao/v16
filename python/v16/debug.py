@@ -2,8 +2,8 @@
 """Dedicated internal diagnostics, CI controls, and fault-bisection surface (`v16.debug`).
 
 Consolidates internal controls away from the 8-primitive top-level `v16` API:
-  - `snapshot(fn, sample_args=())`: aligns CPython 3.15 adaptive bytecode, FlatSSA IR,
-    register allocation, and symmetric ARM64 + x86_64 machine code.
+  - `snapshot(fn, sample_args=())`: aligns CPython 3.15 adaptive bytecode, orthogonal PrimIR,
+    and symmetric ARM64 + x86_64 machine code.
   - `dry_run(fn, sample_args=(), arch="arm64", *, type_hints=True)`: dual-ISA dry compilation.
   - `bisect_command(cmd)`: isolates the first compiled function causing a crash or output
     divergence across multi-module workloads via `V16_MAX_COMPILES`.
@@ -57,7 +57,7 @@ __all__ = [
 
 
 def prim_schema() -> dict[str, list[str]]:
-    """Return authoritative PrimIR op names and val_rep names from ops.def and reps.def."""
+    """Return authoritative PrimIR op names and value types from `v16-ir` (`define_ops!`)."""
     return _raw_prim_schema()
 
 

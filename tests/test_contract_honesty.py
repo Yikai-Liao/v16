@@ -15,8 +15,6 @@ def _load_v16() -> Any:
     name = os.environ.get("V16_MODULE", "").strip()
     if name:
         return importlib.import_module(name)
-    if importlib.util.find_spec("_v16_rs") is not None:
-        return importlib.import_module("_v16_rs")
     return importlib.import_module("v16")
 
 
@@ -118,13 +116,14 @@ class TestContractHonesty(unittest.TestCase):
         ns: dict[str, Any] = {"FACTOR": 3}
         exec("def mul_g(x):\n    return x * FACTOR\n", ns)
         fn = ns["mul_g"]
-        if hasattr(_V16, "call"):
-            self.assertEqual(_V16.call(fn, 7), 21)
-            self.assertEqual(_V16.call(fn, 8), 24)
+        call_fn = getattr(_V16, "call", None) or getattr(getattr(_V16, "_v16", None), "call", None)
+        if call_fn is not None:
+            self.assertEqual(call_fn(fn, 7), 21)
+            self.assertEqual(call_fn(fn, 8), 24)
             info0 = _V16.inspect(fn)
             assert_native_witness(self, info0, label="mul_g explicit call")
             ns["FACTOR"] = 11
-            self.assertEqual(_V16.call(fn, 7), 77)
+            self.assertEqual(call_fn(fn, 7), 77)
         else:
             self.assertEqual(fn(7), 21)
             self.assertEqual(fn(8), 24)
@@ -162,6 +161,19 @@ class TestContractHonesty(unittest.TestCase):
         info = _V16.inspect(guarded_loop)
         assert_native_witness(self, info, label="guarded_loop")
         self.assertGreater(info["guards_in_loop"], 0, f"expected guards_in_loop > 0: {info}")
+
+    def test_non_ascii_global_mutation_invalidates(self) -> None:
+        ns: dict[str, Any] = {"é": 2}
+        exec("def add_non_ascii(x):\n    return x + é\n", ns)
+        fn = ns["add_non_ascii"]
+        self.assertEqual(fn(1), 3)
+        self.assertEqual(fn(4), 6)
+        assert_native_witness(self, _V16.inspect(fn), label="add_non_ascii initial")
+
+        ns["é"] = 9
+        self.assertEqual(fn(1), 10)
+        self.assertEqual(fn(2), 11)
+        self.assertGreaterEqual(_V16.inspect(fn)["stock_fallbacks"], 1)
 
 
 if __name__ == "__main__":

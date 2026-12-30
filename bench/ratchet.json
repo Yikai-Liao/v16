@@ -1,9 +1,9 @@
 {
   "schema": "v16.ratchet.v1",
   "baseline_commit": "8377da9",
-  "ratchet_mode": "strict",
-  "phase": "steady-state",
-  "notes": "Measured via honest_leaderboard.py --quick against /tmp/v16-polish-build/python (5 runs; median overall=1.2969x, range 1.2507x-1.4127x). min_geomean_speedup carries quick-run timing jitter headroom. Native counts enforce stock_fallbacks==0 and deopt_exits==0 (sig_table_12arg_slot4_generic fb=400 excluded). Debt ceilings and grandfathered_dead_env_vars are strictly shrink-only. Set ratchet_mode='refactor' with a non-empty phase note during structural refactors/Rust cutovers so temporary geomean dips warn loudly instead of paralyzing CI.",
+  "ratchet_mode": "refactor",
+  "phase": "rust-slice2-cutover",
+  "notes": "Slice 2 full pure-Rust cutover (PyInit__v16 + zero-dep PEP 517 Rust backend; cpp/ & CMakeLists.txt deleted). Updating measured_geomean after honest_leaderboard.py run below. Debt ceilings and grandfathered_dead_env_vars are strictly shrink-only.",
   "tiers": {
     "tier1_scalar_math": {
       "measured_geomean": 3.6375,
@@ -30,7 +30,7 @@
     "min_native_count": 10,
     "total_cases": 54
   },
-  "max_core_sloc": 15516,
+  "max_core_sloc": 8000,
   "max_unsafe_codepool": 22,
   "max_unsafe_py": 50,
   "max_bare_assert_false_compiled": 34,

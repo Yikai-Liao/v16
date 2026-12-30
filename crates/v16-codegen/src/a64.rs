@@ -507,6 +507,10 @@ fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenEr
                                     ld_f(&mut asm, a[1], d29, x17);
                                     ld_f(&mut asm, a[2], d31, x17);
                                     asm.fcmp(d29, d31);
+                                    // ARM64 `fcmp` sets NZCV=(0,0,1,1) for unordered (NaN):
+                                    //   EQ (Z=1) -> F, NE (Z=0) -> T, MI (N=1) -> F,
+                                    //   LS (C=0|Z=1) -> F, GT (Z=0&N=V) -> F, GE (N=V) -> F.
+                                    // All 6 match IEEE-754 / Python float comparison semantics.
                                     let cond = match pred {
                                         CmpPred::Eq => CondCode::EQ,
                                         CmpPred::Ne => CondCode::NE,
@@ -531,6 +535,8 @@ fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenEr
                                     asm.mov(x16, imm(0xC3E0_0000_0000_0000u64 as i64));
                                     asm.fmov(d29, x16);
                                     asm.fcmp(d31, d29);
+                                    // Intentionally LT (N!=V), NOT MI: unordered NaN sets (0,0,1,1),
+                                    // so LT traps NaN as well as < -2^63 to deopt.
                                     bcond(&mut asm, CondCode::LT, deopt_lbl);
                                     asm.mov(x16, imm(0x43E0_0000_0000_0000u64 as i64));
                                     asm.fmov(d29, x16);

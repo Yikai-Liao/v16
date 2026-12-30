@@ -1,6 +1,6 @@
 # V16
 
-Native C++20 + Google Highway JIT compiler for stock CPython 3.15+/3.15t (`arm64` and `x86_64`), preserving 100% CPython ABI and C-extension wheel compatibility.
+Pure-Rust native JIT compiler for stock CPython 3.15+/3.15t (`arm64` and `x86_64`), preserving 100% CPython ABI and C-extension wheel compatibility.
 
 [![CI](https://github.com/Yikai-Liao/v16/actions/workflows/ci.yml/badge.svg)](https://github.com/Yikai-Liao/v16/actions/workflows/ci.yml)
 [![MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -8,10 +8,10 @@ Native C++20 + Google Highway JIT compiler for stock CPython 3.15+/3.15t (`arm64
 
 ## Highlights
 
-- **Stock ABI & 3.15t:** Unmodified `PyObject` layout and C wheels; binds entries via `PyFunction_SetVectorcall` and declares `Py_MOD_GIL_NOT_USED`.
-- **Two-layer PrimIR:** `_v16` (`cpp/src/v16/`) lifts bytecode into language-neutral `v16_substrate` (`cpp/include/substrate/`, `cpp/src/substrate/`), isolating `Py_BUILD_CORE` in `cpp/src/v16/cpython_core_island.cpp`.
-- **Dual-ISA & W^X:** Symmetric zero-`nop` `arm64`/`x86_64` codegen, Highway SIMD kernels, and W^X slabs (`MAP_JIT` on macOS ARM64; `memfd_create` RW/RX on Linux).
-- **Watchers & deopt:** `PyDict_AddWatcher` and `PyFunction_AddWatcher` invalidate units on mutation; `v16_step_cursor` resumes stock CPython with exact `sys.getrefcount` invariance.
+- **Stock ABI & 3.15t:** Unmodified `PyObject` layout and C wheels; binds entries via `PyFunction_SetVectorcall` and declares `#[pymodule(gil_used = false)]`.
+- **Pure-Rust 5-crate DAG:** `v16-macros -> v16-ir -> v16-codegen -> v16-py <- v16-codepool`, isolating `-DPy_BUILD_CORE=1` inside `crates/v16-py/c_island/py315.c`.
+- **Dual-ISA & W^X:** Symmetric zero-`nop` `arm64`/`x86_64` codegen via `regalloc2` + `asmkit-rs` and W^X slabs (`MAP_JIT` on macOS ARM64; `memfd_create` RW/RX on Linux).
+- **Watchers & deopt:** `PyDict_AddWatcher` and `PyFunction_AddWatcher` invalidate units on mutation; overflow/domain guards exit cleanly into stock CPython with exact `sys.getrefcount` invariance.
 
 ## Quick start
 

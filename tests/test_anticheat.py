@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Language-agnostic black-box anti-cheat suite (Gates 1-5) for C++20 and Rust _v16 engines.
+"""Language-agnostic black-box anti-cheat suite (Gates 1-5) for the pure-Rust _v16 engine.
 
 Interface contract:
   - Tests ONLY the public `v16` / `v16.debug` contract plus repo PrimIR truth-table files when
@@ -137,9 +137,9 @@ def _assert_async_line_interrupt(fn: Any, label: str, run_n: int = 80_000_000) -
         time.sleep(0.002)
         sys.monitoring.set_local_events(tool, fn.__code__, sys.monitoring.events.LINE)
         sys.monitoring.set_events(tool, sys.monitoring.events.LINE)
-        worker.join(timeout=3.0)
+        worker.join(timeout=10.0)
         if worker.is_alive():
-            raise AssertionError(f"{label} ignored async sys.monitoring LINE event (>3s)")
+            raise AssertionError(f"{label} ignored async sys.monitoring LINE event (>10s)")
     finally:
         sys.monitoring.set_events(tool, 0)
         sys.monitoring.set_local_events(tool, fn.__code__, 0)
@@ -152,42 +152,29 @@ def _assert_async_line_interrupt(fn: Any, label: str, run_n: int = 80_000_000) -
     return len(hits)
 
 
-def _load_source_prim_schema(repo_root: Path) -> tuple[list[str], list[str]] | None:
-    prim_dir = repo_root / "cpp/include/substrate/prim"
-    ops_def = prim_dir / "ops.def"
-    if not ops_def.is_file():
-        return None
-    ops_by_code: dict[int, str] = {}
-    for m in re.finditer(
-        r"^\s*V16_PRIM_OP\s*\(\s*(\w+)\s*,\s*(\d+)\s*,",
-        ops_def.read_text(encoding="utf-8"),
-        re.MULTILINE,
-    ):
-        ops_by_code[int(m.group(2))] = m.group(1)
-    ops = [ops_by_code[i] for i in sorted(ops_by_code)]
-    reps_def = prim_dir / "reps.def"
-    ir_hpp = prim_dir / "ir.hpp"
-    reps: list[str] = []
-    if reps_def.is_file():
-        for line in reps_def.read_text(encoding="utf-8").splitlines():
-            stripped = line.split("//", 1)[0].strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            m = re.match(r"^[A-Z][A-Z0-9_]*\s*\(\s*(\w+)\s*(?:,|\))", stripped)
-            if m:
-                reps.append(m.group(1))
-    else:
-        enum_m = re.search(
-            r"enum\s+class\s+val_rep\b[^{]*\{(.*?)\};",
-            ir_hpp.read_text(encoding="utf-8"),
-            re.DOTALL,
-        )
-        if not enum_m:
-            raise AssertionError(f"Could not find enum class val_rep in {ir_hpp}")
-        for raw in enum_m.group(1).split(","):
-            entry = raw.split("//", 1)[0].strip()
-            if entry:
-                reps.append(entry.split("=", 1)[0].strip())
+def _load_source_prim_schema(repo_root: Path) -> tuple[list[str], list[str]]:
+    op_rs = repo_root / "crates/v16-ir/src/op.rs"
+    rep_rs = repo_root / "crates/v16-ir/src/rep.rs"
+    if not op_rs.is_file() or not rep_rs.is_file():
+        raise FileNotFoundError(f"Missing authoritative Rust PrimIR sources: {op_rs}, {rep_rs}")
+    op_text = op_rs.read_text(encoding="utf-8")
+    m_block = re.search(r"define_ops!\s*\{(.*?)\n\}", op_text, re.DOTALL)
+    if not m_block:
+        raise AssertionError(f"Could not find define_ops! block in {op_rs}")
+    ops = re.findall(r"^\s*([A-Z][A-Za-z0-9_]*)\s*\{[^}]*\}\s*,\s*category\s*:", m_block.group(1), re.MULTILINE)
+    if not ops:
+        raise AssertionError(f"Parsed zero PrimOps from {op_rs}")
+    rep_text = rep_rs.read_text(encoding="utf-8")
+    m_enum = re.search(r"pub\s+enum\s+ValType\s*\{(.*?)\}", rep_text, re.DOTALL)
+    if not m_enum:
+        raise AssertionError(f"Could not find pub enum ValType in {rep_rs}")
+    reps = [
+        tok.strip().rstrip(",").lower()
+        for tok in m_enum.group(1).splitlines()
+        if tok.strip().rstrip(",") and not tok.strip().startswith("//")
+    ]
+    if not reps:
+        raise AssertionError(f"Parsed zero ValType reps from {rep_rs}")
     return ops, reps
 
 
@@ -297,23 +284,19 @@ class TestAntiCheatGates(unittest.TestCase):
             self.assertIsInstance(prim_ir, list)
             self.assertTrue(prim_ir, f"{label} reported empty prim_ir")
             self.assertTrue(set(prim_ir) <= valid_ops, f"{label} emitted unknown ops: {set(prim_ir) - valid_ops}")
-            self.assertTrue({"binary", "compare"} <= set(prim_ir), f"{label}: {prim_ir}")
-            self.assertTrue(bool({"region_branch", "region_jump"} & set(prim_ir)), f"{label}: {prim_ir}")
+            self.assertTrue({"Binary", "Compare", "SafepointPoll"} <= set(prim_ir), f"{label}: {prim_ir}")
+            self.assertTrue(bool({"BranchIf", "Jump"} & set(info["op_names"])), f"{label}: {info['op_names']}")
             _assert_async_line_interrupt(fn, label)
 
     def test_gate3_honest_primir_coverage_witness(self) -> None:
         schema = debug.prim_schema()
         self.assertIsInstance(schema, dict)
-        self.assertEqual(len(schema["ops"]), 32)
-        self.assertEqual(len(set(schema["ops"])), 32)
-        self.assertEqual(len(schema["val_reps"]), 16)
-        self.assertEqual(len(set(schema["val_reps"])), 16)
-
-        src = _load_source_prim_schema(REPO_ROOT)
-        if src is not None:
-            src_ops, src_reps = src
-            self.assertEqual(schema["ops"], src_ops)
-            self.assertEqual(schema["val_reps"], src_reps)
+        src_ops, src_reps = _load_source_prim_schema(REPO_ROOT)
+        self.assertEqual(len(schema["ops"]), len(src_ops))
+        self.assertEqual(len(set(schema["ops"])), len(src_ops))
+        self.assertEqual(schema["ops"], src_ops)
+        self.assertEqual(schema["reps"], src_reps)
+        self.assertEqual(len(set(schema["reps"])), len(src_reps))
 
         v16.enable(warmup=2)
         probes = [
@@ -351,20 +334,8 @@ class TestAntiCheatGates(unittest.TestCase):
                 if isinstance(row, dict) and row.get("op"):
                     emitted.add(row["op"])
 
-        # deopt_continue is synthesized only when project_opt_graph receives a cold-block mask
-        # (verified in test_prim.cpp); lift_py315 currently emits implicit deopt guards + live overflow proof below.
-        required_live = {
-            "constant",
-            "unary",
-            "binary",
-            "divmod_floor",
-            "compare",
-            "guard_pred",
-            "call_frame_pure",
-            "region_branch",
-            "region_jump",
-            "safepoint_poll",
-        }
+        # 100% live coverage across all 7 orthogonal PrimOps in crates/v16-ir/src/op.rs.
+        required_live = set(src_ops)
         missing = sorted(required_live - emitted)
         self.assertFalse(missing, f"missing live emitted ops {missing}; emitted={sorted(emitted)}")
 

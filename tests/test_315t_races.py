@@ -16,8 +16,6 @@ def _load_v16() -> Any:
     name = os.environ.get("V16_MODULE", "").strip()
     if name:
         return importlib.import_module(name)
-    if importlib.util.find_spec("_v16_rs") is not None:
-        return importlib.import_module("_v16_rs")
     return importlib.import_module("v16")
 
 
@@ -29,12 +27,13 @@ class TestFreeThreadedRaces(unittest.TestCase):
         _V16.disable()
 
     def test_runtime_free_threaded_flag_contract(self) -> None:
+        abi_fn = getattr(_V16, "abi_layout", None) or getattr(getattr(_V16, "_v16", None), "abi_layout", None)
         if os.environ.get("V16_REQUIRE_FREE_THREADED") == "1":
-            self.assertTrue(hasattr(_V16, "abi_layout"), "abi_layout required under 3.15t gate")
-            layout = _V16.abi_layout()
+            self.assertIsNotNone(abi_fn, "abi_layout required under 3.15t gate")
+            layout = abi_fn()
             self.assertTrue(layout["is_free_threaded"], f"expected free-threaded build, got {layout}")
-        elif hasattr(_V16, "abi_layout"):
-            layout = _V16.abi_layout()
+        elif abi_fn is not None:
+            layout = abi_fn()
             self.assertIsInstance(layout["is_free_threaded"], bool)
 
     def test_8_thread_barrier_lifecycle_and_mutation_storm(self) -> None:
