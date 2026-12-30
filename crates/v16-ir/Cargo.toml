@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "v16-ir"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+cranelift-entity.workspace = true
+v16-macros = { path = "../v16-macros" }
+
+[lints]
+workspace = true

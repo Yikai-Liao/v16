@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Bounded symbol and PC-to-source-location registry tied to `CodeUnit` lifecycle.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 /// Maps one emitted machine-code offset to a source line and optional bytecode offset.
@@ -35,7 +35,7 @@ pub struct SymRecord {
 #[derive(Default)]
 struct SymState {
     next_id: u32,
-    live: HashMap<u32, SymRecord>,
+    live: BTreeMap<u32, SymRecord>,
 }
 
 /// Mutex-protected live symbol registry; entries are removed when their `CodeUnit` drops.

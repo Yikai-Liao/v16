@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: MIT
+[workspace]
+resolver = "3"
+members = [
+    "crates/v16-macros",
+    "crates/v16-ir",
+    "crates/v16-codepool",
+    "crates/v16-codegen",
+    "crates/v16-py",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+
+[workspace.dependencies]
+syn = "3"
+quote = "1"
+proc-macro2 = "1"
+cranelift-entity = "0.139"
+regalloc2 = "0.15"
+asmkit-rs = { version = "0.9", default-features = false, features = ["x86", "aarch64"] }
+iced-x86 = "1.22"
+exarmo-aarch64 = "0.4"
+gimli = { version = "0.34", features = ["write", "std"] }
+libc = "0.2"
+pyo3-ffi = { version = "0.30", features = ["extension-module"] }
+cc = "1"
+stria = { git = "https://github.com/Yikai-Liao/stria.git", rev = "89b3a3a74fce970660a4425664632ac82c3889bb" }
+proptest = "1"
+
+[workspace.lints.rust]
+warnings = "deny"
+dead_code = "deny"
+unused_variables = "deny"
+unused_imports = "deny"
+unreachable_patterns = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+wildcard_enum_match_arm = "deny"
+undocumented_unsafe_blocks = "deny"
+disallowed_types = "deny"

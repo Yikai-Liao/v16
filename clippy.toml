@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: MIT
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "use stria::FlatMap (or BTreeMap when deterministic ordering is needed)" },
+    { path = "std::collections::HashSet", reason = "use stria::FlatSet (or BTreeSet when deterministic ordering is needed)" },
+]

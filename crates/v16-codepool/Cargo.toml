@@ -1,9 +1,14 @@
+# SPDX-License-Identifier: MIT
 [package]
 name = "v16-codepool"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
-gimli = { version = "0.34", features = ["write", "std"] }
-libc = "0.2"
+gimli.workspace = true
+libc.workspace = true
+
+[lints]
+workspace = true
