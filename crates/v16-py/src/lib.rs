@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use pyo3_ffi as ffi;
 use stria::FlatMap;
-use v16_codegen::{TargetArch, compile_graph};
+use v16_codegen::{JitRuntime, LibmTable, STATUS_OK, TargetArch, compile_graph};
 use v16_codepool::{CodePool, CodeUnit};
-use v16_ir::{PRIM_OP_NAMES, PrimGraph, PrimOp, PyFieldVal, ToPyDictFields, verify_graph};
+use v16_ir::{PRIM_OP_NAMES, PrimGraph, PrimOp, PyFieldVal, Terminator, ToPyDictFields, verify_graph};
 use v16_macros::ToPyDict;
 
 #[repr(C)]
@@ -225,7 +225,8 @@ fn lift_code(code: *mut ffi::PyObject) -> Result<PrimGraph, String> {
         if c.0.is_null() || ffi::PyTuple_Check(c.0) == 0 { return Err("co_consts unavailable".into()); }
         (std::slice::from_raw_parts(ptr, n_units), c)
     };
-    let (mut graph, mut stack, mut idx, mut ext) = (PrimGraph::new(param_count), Vec::new(), 0usize, 0u32);
+    let (mut graph, mut stack, mut idx, mut ext) = (PrimGraph::new_i64(param_count), Vec::new(), 0usize, 0u32);
+    let entry = graph.entry;
     while idx < units.len() {
         let w = units[idx];
         let raw_op = (w & 0xFF) as u8;
@@ -239,15 +240,15 @@ fn lift_code(code: *mut ffi::PyObject) -> Result<PrimGraph, String> {
             67 => ext = arg, // EXTENDED_ARG
             83 | 85 => { // LOAD_FAST | LOAD_FAST_BORROW
                 if arg >= u32::from(param_count) { return Err("local outside params".into()); }
-                stack.push(graph.push(PrimOp::Param { index: arg as u16 }));
+                stack.push(graph.push(entry, PrimOp::Param { index: arg as u16 }));
             }
             86 | 88 => { // LOAD_FAST(_BORROW)_LOAD_FAST(_BORROW)
                 let (a, b) = ((arg >> 4) as u16, (arg & 0xF) as u16);
                 if a >= param_count || b >= param_count { return Err("pair local outside params".into()); }
-                stack.push(graph.push(PrimOp::Param { index: a }));
-                stack.push(graph.push(PrimOp::Param { index: b }));
+                stack.push(graph.push(entry, PrimOp::Param { index: a }));
+                stack.push(graph.push(entry, PrimOp::Param { index: b }));
             }
-            93 => stack.push(graph.push(PrimOp::ConstI64 { value: i64::from(arg) })), // LOAD_SMALL_INT
+            93 => stack.push(graph.push(entry, PrimOp::ConstI64 { value: i64::from(arg) })), // LOAD_SMALL_INT
             81 => { // LOAD_CONST
                 let mut val = 0i64;
                 // SAFETY: `consts.0` is a live `PyTupleObject` owned across this loop.
@@ -256,7 +257,7 @@ fn lift_code(code: *mut ffi::PyObject) -> Result<PrimGraph, String> {
                     ffi::PyTuple_GetItem(consts.0, arg as isize)
                 };
                 if !unbox_i64_exact(item, &mut val) { return Err("non-i64 constant".into()); }
-                stack.push(graph.push(PrimOp::ConstI64 { value: val }));
+                stack.push(graph.push(entry, PrimOp::ConstI64 { value: val }));
             }
             42 => { // BINARY_OP (+, -, *)
                 let (rhs, lhs) = (stack.pop().ok_or("underflow")?, stack.pop().ok_or("underflow")?);
@@ -266,12 +267,12 @@ fn lift_code(code: *mut ffi::PyObject) -> Result<PrimGraph, String> {
                     5 => PrimOp::MulI64Ovf { lhs, rhs },
                     _ => return Err(format!("unsupported BINARY_OP {arg}")),
                 };
-                stack.push(graph.push(bin));
+                stack.push(graph.push(entry, bin));
             }
             33 => { // RETURN_VALUE
                 let val = stack.pop().ok_or("underflow")?;
                 if !stack.is_empty() || idx != units.len() { return Err("non-linear return".into()); }
-                graph.push(PrimOp::Return { val });
+                graph.set_term(entry, Terminator::Return(val));
                 return verify_graph(&graph).map(|()| graph).map_err(|e| format!("verify: {e:?}"));
             }
             _ => return Err(format!("unsupported opcode {op}")),
@@ -286,7 +287,7 @@ fn compile_and_register(code: *mut ffi::PyObject) -> bool {
         let (prim_ir, op_names) = (g.format_ir(), g.op_names());
         let art = compile_graph(&g, host_arch()).map_err(|e| e.to_string())?;
         let unit = state().pool.allocate(art.code(), art.prologue_cfi().cloned(), None).map_err(|e| e.to_string())?;
-        Ok(FnMeta { code_unit: Some(unit), param_count: g.param_count, prim_ir, op_names, ..FnMeta::default() })
+        Ok(FnMeta { code_unit: Some(unit), param_count: g.param_types.len() as u16, prim_ir, op_names, ..FnMeta::default() })
     }).unwrap_or_default();
     let ok = meta.code_unit.is_some();
     // SAFETY: Pin `code` so its pointer address cannot be reused while indexed in `FlatMap`.
@@ -324,37 +325,43 @@ extern "C" fn py_call(_: *mut ffi::PyObject, args: *mut ffi::PyObject) -> *mut f
         let _ = compile_and_register(code);
         let entry = state().registry.lock().get(&key).and_then(|m| m.code_unit.clone().map(|u| (u, m.param_count)));
         let Some((unit, pcount)) = entry else { return fallback_call(key, func, call_args.0, false); };
-        let mut raw = [0i64; 8];
+        let mut raw = [0u64; 8];
         let nargs = (n - 1) as usize;
         let ok_args = nargs == usize::from(pcount) && (0..nargs).all(|i| {
+            let mut v = 0i64;
             // SAFETY: `call_args.0` has length `nargs`.
-            unbox_i64_exact(unsafe { ffi::PyTuple_GetItem(call_args.0, i as isize) }, &mut raw[i])
+            let ok = unbox_i64_exact(unsafe { ffi::PyTuple_GetItem(call_args.0, i as isize) }, &mut v);
+            raw[i] = v as u64;
+            ok
         });
         if !ok_args { return fallback_call(key, func, call_args.0, false); }
-        let mut status = 1u8;
+        let (clean_eb, tbl) = (0usize, LibmTable::default());
+        let rt = JitRuntime { eval_breaker_ptr: &clean_eb, clean_eval_breaker: clean_eb, libm_table: &tbl };
+        let mut out_bits = 0u64;
         let guard = unit.guard();
         // SAFETY: `unit` stays pinned by `Arc`; emitted code obeys the declared C ABI.
-        let f: extern "C" fn(*const i64, *mut u8) -> i64 = unsafe { std::mem::transmute(guard.rx_ptr()) };
-        let rv = f(raw.as_ptr(), &mut status);
-        if status != 0 { return fallback_call(key, func, call_args.0, true); }
+        let f: extern "C" fn(*const u64, *const JitRuntime, *mut u64) -> i32 = unsafe { std::mem::transmute(guard.rx_ptr()) };
+        if f(raw.as_ptr(), &rt, &mut out_bits) != STATUS_OK { return fallback_call(key, func, call_args.0, true); }
         if let Some(m) = state().registry.lock().get_mut(&key) { m.native_ok_returns += 1; }
         // SAFETY: Invoked outside locks with active Python thread state.
-        unsafe { ffi::PyLong_FromLongLong(rv) }
+        unsafe { ffi::PyLong_FromLongLong(out_bits as i64) }
     })
 }
 
 extern "C" fn py_inspect(_: *mut ffi::PyObject, arg: *mut ffi::PyObject) -> *mut ffi::PyObject {
     ffi_guard!(ptr::null_mut(), {
         let code = match get_fn_code(arg) { Ok(c) => c, Err(e) => return py_err(PyErrKind::Type, &e) };
+        let mut supported_ops = PRIM_OP_NAMES.to_vec();
+        supported_ops.push("Return");
         let rep = match state().registry.lock().get(&(code as usize)) {
             Some(m) => InspectReport {
                 compiled: m.code_unit.is_some(), native_ok_returns: m.native_ok_returns,
                 deopt_exits: m.deopt_exits, stock_fallbacks: m.stock_fallbacks,
-                prim_ir: m.prim_ir.clone(), op_names: m.op_names.clone(), supported_ops: PRIM_OP_NAMES.to_vec(),
+                prim_ir: m.prim_ir.clone(), op_names: m.op_names.clone(), supported_ops,
             },
             None => InspectReport {
                 compiled: false, native_ok_returns: 0, deopt_exits: 0, stock_fallbacks: 0,
-                prim_ir: Vec::new(), op_names: Vec::new(), supported_ops: PRIM_OP_NAMES.to_vec(),
+                prim_ir: Vec::new(), op_names: Vec::new(), supported_ops,
             },
         };
         to_py_dict(&rep)

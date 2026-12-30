@@ -1,19 +1,82 @@
 // SPDX-License-Identifier: MIT
-//! Dual-ISA (`x86_64` / `aarch64`) Slice-0 compiler using `regalloc2` + `asmkit` + decode seal.
+//! Dual-ISA (`x86_64` / `aarch64`) multi-block CFG compiler using `regalloc2` + `asmkit` + decode seal.
 
 #![forbid(unsafe_code)]
 
+mod a64;
+mod x86;
+
 use std::fmt;
 
-use asmkit::{Arch, CodeBuffer, CondCode, Environment, Label, OperandCast, aarch64 as a64, x86};
 use exarmo_aarch64::disassemble as a64_disassemble;
 use iced_x86::{Code, Decoder, DecoderOptions, Formatter, IntelFormatter, Mnemonic};
 use regalloc2::{
-    Allocation, Block, Edit, Function, Inst, InstOrEdit, InstRange, MachineEnv, Operand, Output,
-    PReg, PRegSet, RegClass, RegallocOptions, VReg,
+    Allocation, Block, Edit, Function, Inst, InstRange, MachineEnv, Operand, Output, PReg,
+    PRegSet, RegClass, RegallocOptions, VReg,
 };
-use v16_codepool::{PrologueCfi, SavedReg};
-use v16_ir::{CmpPred, EntityRef, PrimGraph, PrimOp, verify_graph};
+use v16_codepool::PrologueCfi;
+use v16_ir::{
+    BlockId, EntityRef, Libm1, PrimGraph, PrimOp, Terminator, ValType, ValueId,
+    py_floordiv_f64, py_mod_f64, verify_graph,
+};
+
+pub const STATUS_OK: i32 = 0;
+pub const STATUS_DEOPT: i32 = 1;
+pub const STATUS_SAFEPOINT: i32 = 2;
+
+/// Runtime helper function table passed through [`JitRuntime`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LibmTable {
+    pub sqrt: extern "C" fn(f64) -> f64,
+    pub sin: extern "C" fn(f64) -> f64,
+    pub cos: extern "C" fn(f64) -> f64,
+    pub fabs: extern "C" fn(f64) -> f64,
+    pub floor: extern "C" fn(f64) -> f64,
+    pub ceil: extern "C" fn(f64) -> f64,
+    pub hypot: extern "C" fn(f64, f64) -> f64,
+    pub floor_div_f64: extern "C" fn(f64, f64) -> f64,
+    pub mod_f64: extern "C" fn(f64, f64) -> f64,
+}
+
+extern "C" fn rt_sqrt(x: f64) -> f64 { x.sqrt() }
+extern "C" fn rt_sin(x: f64) -> f64 { x.sin() }
+extern "C" fn rt_cos(x: f64) -> f64 { x.cos() }
+extern "C" fn rt_fabs(x: f64) -> f64 { x.abs() }
+extern "C" fn rt_floor(x: f64) -> f64 { x.floor() }
+extern "C" fn rt_ceil(x: f64) -> f64 { x.ceil() }
+extern "C" fn rt_hypot(x: f64, y: f64) -> f64 { x.hypot(y) }
+extern "C" fn rt_floor_div_f64(x: f64, y: f64) -> f64 { py_floordiv_f64(x, y) }
+extern "C" fn rt_mod_f64(x: f64, y: f64) -> f64 { py_mod_f64(x, y) }
+
+impl Default for LibmTable {
+    fn default() -> Self {
+        Self {
+            sqrt: rt_sqrt, sin: rt_sin, cos: rt_cos, fabs: rt_fabs, floor: rt_floor,
+            ceil: rt_ceil, hypot: rt_hypot, floor_div_f64: rt_floor_div_f64, mod_f64: rt_mod_f64,
+        }
+    }
+}
+
+/// Per-invocation runtime context for JIT code:
+/// `extern "C" fn(args: *const u64, rt: *const JitRuntime, out_bits: *mut u64) -> i32`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct JitRuntime {
+    pub eval_breaker_ptr: *const usize,
+    pub clean_eval_breaker: usize,
+    pub libm_table: *const LibmTable,
+}
+
+pub(crate) fn libm1_offset(func: Libm1) -> i32 {
+    match func {
+        Libm1::Sqrt => 0, Libm1::Sin => 8, Libm1::Cos => 16,
+        Libm1::Fabs => 24, Libm1::Floor => 32, Libm1::Ceil => 40,
+    }
+}
+pub(crate) const LIBM_HYPOT_OFF: i32 = 48;
+pub(crate) const LIBM_FLOORDIV_OFF: i32 = 56;
+pub(crate) const LIBM_MOD_OFF: i32 = 64;
 
 /// Supported emission target architectures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,62 +146,246 @@ fn decode_verify_aarch64(code: &[u8]) -> Result<Vec<String>, CodegenError> {
     Ok(out)
 }
 
-struct RaFunc { ops: Vec<PrimOp>, operands: Vec<Vec<Operand>> }
+pub(crate) enum RaInst {
+    Op(PrimOp),
+    Jump(usize),
+    BranchIf { then_bb: usize, else_bb: usize },
+    Return,
+    Deopt,
+}
+
+struct RaBlock {
+    range: InstRange,
+    succs: Vec<Block>,
+    preds: Vec<Block>,
+    params: Vec<VReg>,
+    edge_args: Vec<Vec<VReg>>,
+}
+
+pub(crate) struct RaFunc {
+    pub(crate) insts: Vec<RaInst>,
+    operands: Vec<Vec<Operand>>,
+    clobbers: Vec<PRegSet>,
+    blocks: Vec<RaBlock>,
+    entry: Block,
+    num_vregs: usize,
+}
+
+fn reg_class(ty: ValType) -> RegClass {
+    match ty { ValType::F64 => RegClass::Float, ValType::I64 | ValType::Bool => RegClass::Int }
+}
+
+fn preg_set(class: RegClass, regs: &[u8]) -> PRegSet {
+    let mut set = PRegSet::empty();
+    for &r in regs { set.add(PReg::new(usize::from(r), class)); }
+    set
+}
+
+fn call_clobbers(arch: TargetArch) -> PRegSet {
+    let mut set = PRegSet::empty();
+    match arch {
+        TargetArch::X86_64 => {
+            for &r in &[6u8, 7, 8, 9, 10] { set.add(PReg::new(usize::from(r), RegClass::Int)); }
+            for r in 1u8..=13 { set.add(PReg::new(usize::from(r), RegClass::Float)); }
+        }
+        TargetArch::AArch64 => {
+            for r in 9u8..=15 { set.add(PReg::new(usize::from(r), RegClass::Int)); }
+            for r in (1u8..=7).chain(16..=28).chain([30u8]) { set.add(PReg::new(usize::from(r), RegClass::Float)); }
+        }
+    }
+    set
+}
+
 impl RaFunc {
-    fn from_graph(graph: &PrimGraph) -> Self {
-        let ops: Vec<PrimOp> = graph.ops.values().copied().collect();
-        let vr = |i: usize| VReg::new(i, RegClass::Int);
-        let operands = ops.iter().enumerate().map(|(i, op)| match *op {
-            PrimOp::Param { .. } | PrimOp::ConstI64 { .. } => vec![Operand::reg_def(vr(i))],
-            PrimOp::AddI64Ovf { lhs, rhs } | PrimOp::SubI64Ovf { lhs, rhs }
-            | PrimOp::MulI64Ovf { lhs, rhs } | PrimOp::CmpI64 { lhs, rhs, .. } =>
-                vec![Operand::reg_def(vr(i)), Operand::reg_use(vr(lhs.index())), Operand::reg_use(vr(rhs.index()))],
-            PrimOp::Return { val } => vec![Operand::reg_use(vr(val.index()))],
-        }).collect();
-        Self { ops, operands }
+    fn from_graph(graph: &PrimGraph, arch: TargetArch) -> Self {
+        let nb = graph.blocks.len();
+        let vr = |v: ValueId| VReg::new(v.index(), reg_class(graph.value_types[v]));
+        let fp0 = PReg::new(0, RegClass::Float);
+        let fp1 = PReg::new(1, RegClass::Float);
+        let clob = call_clobbers(arch);
+
+        let mut raw_preds = vec![0usize; nb];
+        for blk in graph.blocks.values() {
+            match &blk.term {
+                Terminator::Jump { target, .. } => raw_preds[target.index()] += 1,
+                Terminator::BranchIf { then_bb, else_bb, .. } => {
+                    raw_preds[then_bb.index()] += 1;
+                    raw_preds[else_bb.index()] += 1;
+                }
+                Terminator::Return(_) | Terminator::Deopt { .. } => {}
+            }
+        }
+        let mut insts = Vec::new();
+        let mut operands = Vec::new();
+        let mut clobbers = Vec::new();
+        let mut blocks: Vec<RaBlock> = (0..nb)
+            .map(|i| RaBlock {
+                range: InstRange::new(Inst::new(0), Inst::new(0)),
+                succs: Vec::new(), preds: Vec::new(),
+                params: graph.blocks[BlockId::new(i)].params.iter().map(|&(v, _)| vr(v)).collect(),
+                edge_args: Vec::new(),
+            })
+            .collect();
+        let mut trampolines: Vec<(usize, usize, Vec<VReg>)> = Vec::new(); // (src_bb, target_bb, args)
+
+        let push_op = |op: PrimOp, res: Option<(ValueId, ValType)>, insts: &mut Vec<RaInst>, operands: &mut Vec<Vec<Operand>>, clobbers: &mut Vec<PRegSet>| {
+            let mut ops = Vec::new();
+            let mut c = PRegSet::empty();
+            match op {
+                PrimOp::LibmUnary { val, .. } => {
+                    let (dst, _) = res.expect("call result");
+                    ops.push(Operand::reg_fixed_def(vr(dst), fp0));
+                    ops.push(Operand::reg_fixed_use(vr(val), fp0));
+                    c = clob;
+                }
+                PrimOp::LibmBinary { lhs, rhs, .. } | PrimOp::FloorDivF64 { lhs, rhs } | PrimOp::ModF64 { lhs, rhs } => {
+                    let (dst, _) = res.expect("call result");
+                    ops.push(Operand::reg_fixed_def(vr(dst), fp0));
+                    ops.push(Operand::reg_fixed_use(vr(lhs), fp0));
+                    ops.push(Operand::reg_fixed_use(vr(rhs), fp1));
+                    c = clob;
+                }
+                PrimOp::Param { .. } | PrimOp::ConstI64 { .. } | PrimOp::ConstF64 { .. } | PrimOp::SafepointPoll {} => {
+                    if let Some((dst, _)) = res { ops.push(Operand::reg_def(vr(dst))); }
+                }
+                PrimOp::NegI64Ovf { val } | PrimOp::AbsI64Ovf { val } | PrimOp::BitNotI64 { val }
+                | PrimOp::NegF64 { val } | PrimOp::AbsF64 { val } | PrimOp::IntToF64 { val } | PrimOp::F64ToInt { val } => {
+                    let (dst, _) = res.expect("unary result");
+                    ops.push(Operand::reg_def(vr(dst)));
+                    ops.push(Operand::reg_use(vr(val)));
+                }
+                PrimOp::AddI64Ovf { lhs, rhs } | PrimOp::SubI64Ovf { lhs, rhs } | PrimOp::MulI64Ovf { lhs, rhs }
+                | PrimOp::BitAndI64 { lhs, rhs } | PrimOp::BitOrI64 { lhs, rhs } | PrimOp::BitXorI64 { lhs, rhs }
+                | PrimOp::ShlI64Ovf { lhs, rhs } | PrimOp::ShrI64 { lhs, rhs }
+                | PrimOp::FloorDivI64 { lhs, rhs } | PrimOp::ModI64 { lhs, rhs } | PrimOp::CmpI64 { lhs, rhs, .. }
+                | PrimOp::AddF64 { lhs, rhs } | PrimOp::SubF64 { lhs, rhs } | PrimOp::MulF64 { lhs, rhs }
+                | PrimOp::DivF64 { lhs, rhs } | PrimOp::CmpF64 { lhs, rhs, .. } => {
+                    let (dst, _) = res.expect("binary result");
+                    ops.push(Operand::reg_def(vr(dst)));
+                    ops.push(Operand::reg_use(vr(lhs)));
+                    ops.push(Operand::reg_use(vr(rhs)));
+                }
+            }
+            insts.push(RaInst::Op(op));
+            operands.push(ops);
+            clobbers.push(c);
+        };
+
+        for (bid, blk) in graph.blocks.iter() {
+            let bi = bid.index();
+            let start = insts.len();
+            for &iid in &blk.insts {
+                let inst = &graph.insts[iid];
+                push_op(inst.op, inst.result, &mut insts, &mut operands, &mut clobbers);
+            }
+            match &blk.term {
+                Terminator::Jump { target, args } => {
+                    blocks[bi].succs.push(Block::new(target.index()));
+                    blocks[bi].edge_args.push(args.iter().copied().map(vr).collect());
+                    insts.push(RaInst::Jump(target.index()));
+                    operands.push(Vec::new());
+                    clobbers.push(PRegSet::empty());
+                }
+                Terminator::BranchIf { cond, then_bb, then_args, else_bb, else_args } => {
+                    let dup = then_bb == else_bb;
+                    let mut map_edge = |tgt: BlockId, args: &[ValueId]| {
+                        let vargs: Vec<VReg> = args.iter().copied().map(vr).collect();
+                        if raw_preds[tgt.index()] > 1 || dup {
+                            let tid = nb + trampolines.len();
+                            trampolines.push((bi, tgt.index(), vargs));
+                            (tid, Vec::new())
+                        } else {
+                            (tgt.index(), vargs)
+                        }
+                    };
+                    let (t_id, t_args) = map_edge(*then_bb, then_args);
+                    let (e_id, e_args) = map_edge(*else_bb, else_args);
+                    blocks[bi].succs.extend([Block::new(t_id), Block::new(e_id)]);
+                    blocks[bi].edge_args.extend([t_args, e_args]);
+                    insts.push(RaInst::BranchIf { then_bb: t_id, else_bb: e_id });
+                    operands.push(vec![Operand::reg_use(vr(*cond))]);
+                    clobbers.push(PRegSet::empty());
+                }
+                Terminator::Return(v) => {
+                    insts.push(RaInst::Return);
+                    operands.push(vec![Operand::reg_use(vr(*v))]);
+                    clobbers.push(PRegSet::empty());
+                }
+                Terminator::Deopt { .. } => {
+                    insts.push(RaInst::Deopt);
+                    operands.push(Vec::new());
+                    clobbers.push(PRegSet::empty());
+                }
+            }
+            blocks[bi].range = InstRange::new(Inst::new(start), Inst::new(insts.len()));
+        }
+        for (_, target, args) in trampolines {
+            let start = insts.len();
+            insts.push(RaInst::Jump(target));
+            operands.push(Vec::new());
+            clobbers.push(PRegSet::empty());
+            blocks.push(RaBlock {
+                range: InstRange::new(Inst::new(start), Inst::new(insts.len())),
+                succs: vec![Block::new(target)],
+                preds: Vec::new(),
+                params: Vec::new(),
+                edge_args: vec![args],
+            });
+        }
+        for b in 0..blocks.len() {
+            let succs = blocks[b].succs.clone();
+            for s in succs { blocks[s.index()].preds.push(Block::new(b)); }
+        }
+        Self { insts, operands, clobbers, blocks, entry: Block::new(graph.entry.index()), num_vregs: graph.value_types.len() }
     }
 }
 
 impl Function for RaFunc {
-    fn num_insts(&self) -> usize { self.ops.len() }
-    fn num_blocks(&self) -> usize { 1 }
-    fn entry_block(&self) -> Block { Block::new(0) }
-    fn block_insns(&self, _: Block) -> InstRange { InstRange::new(Inst::new(0), Inst::new(self.ops.len())) }
-    fn block_succs(&self, _: Block) -> &[Block] { &[] }
-    fn block_preds(&self, _: Block) -> &[Block] { &[] }
-    fn block_params(&self, _: Block) -> &[VReg] { &[] }
-    fn is_ret(&self, i: Inst) -> bool { matches!(self.ops[i.index()], PrimOp::Return { .. }) }
-    fn is_branch(&self, _: Inst) -> bool { false }
-    fn branch_blockparams(&self, _: Block, _: Inst, _: usize) -> &[VReg] { &[] }
+    fn num_insts(&self) -> usize { self.insts.len() }
+    fn num_blocks(&self) -> usize { self.blocks.len() }
+    fn entry_block(&self) -> Block { self.entry }
+    fn block_insns(&self, b: Block) -> InstRange { self.blocks[b.index()].range }
+    fn block_succs(&self, b: Block) -> &[Block] { &self.blocks[b.index()].succs }
+    fn block_preds(&self, b: Block) -> &[Block] { &self.blocks[b.index()].preds }
+    fn block_params(&self, b: Block) -> &[VReg] { &self.blocks[b.index()].params }
+    fn is_ret(&self, i: Inst) -> bool { matches!(self.insts[i.index()], RaInst::Return | RaInst::Deopt) }
+    fn is_branch(&self, i: Inst) -> bool { matches!(self.insts[i.index()], RaInst::Jump(_) | RaInst::BranchIf { .. }) }
+    fn branch_blockparams(&self, b: Block, _: Inst, succ_idx: usize) -> &[VReg] { &self.blocks[b.index()].edge_args[succ_idx] }
     fn inst_operands(&self, i: Inst) -> &[Operand] { &self.operands[i.index()] }
-    fn inst_clobbers(&self, _: Inst) -> PRegSet { PRegSet::empty() }
-    fn num_vregs(&self) -> usize { self.ops.len() }
+    fn inst_clobbers(&self, i: Inst) -> PRegSet { self.clobbers[i.index()] }
+    fn num_vregs(&self) -> usize { self.num_vregs }
     fn spillslot_size(&self, _: RegClass) -> usize { 1 }
 }
 
-fn preg_set(regs: &[u8]) -> PRegSet {
-    let mut set = PRegSet::empty();
-    for &r in regs { set.add(PReg::new(usize::from(r), RegClass::Int)); }
-    set
-}
-
+/// Disjoint register layout: `scratch_by_class` is NEVER in `preferred`/`non_preferred`,
+/// AND emitter scratch regs (`RAX, RCX, RDX, R11, XMM14, XMM15` / `x0..x3, x16, x17, d29, d31`)
+/// are NEVER in `preferred`, `non_preferred`, OR `scratch_by_class`!
+/// On `aarch64`, callee-saved `v8..v15` are strictly excluded.
 fn machine_env(arch: TargetArch) -> MachineEnv {
-    let (pref, non_pref, scratch) = match arch {
-        TargetArch::X86_64 => (&[1u8, 2, 8, 9, 10, 11][..], &[3u8, 12, 13, 14, 15][..], 0usize),
-        TargetArch::AArch64 => (&[9u8, 10, 11, 12, 13, 14][..], &[19u8, 20, 21, 22][..], 16usize),
-    };
-    MachineEnv {
-        preferred_regs_by_class: [preg_set(pref), PRegSet::empty(), PRegSet::empty()],
-        non_preferred_regs_by_class: [preg_set(non_pref), PRegSet::empty(), PRegSet::empty()],
-        scratch_by_class: [Some(PReg::new(scratch, RegClass::Int)), None, None],
-        fixed_stack_slots: Vec::new(),
+    match arch {
+        TargetArch::X86_64 => MachineEnv {
+            preferred_regs_by_class: [preg_set(RegClass::Int, &[6, 7, 8, 9]), preg_set(RegClass::Float, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]), PRegSet::empty()],
+            non_preferred_regs_by_class: [preg_set(RegClass::Int, &[3, 12, 13, 14, 15]), PRegSet::empty(), PRegSet::empty()],
+            scratch_by_class: [Some(PReg::new(10, RegClass::Int)), Some(PReg::new(13, RegClass::Float)), None],
+            fixed_stack_slots: Vec::new(),
+        },
+        TargetArch::AArch64 => MachineEnv {
+            preferred_regs_by_class: [
+                preg_set(RegClass::Int, &[9, 10, 11, 12, 13, 14]),
+                preg_set(RegClass::Float, &[0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]),
+                PRegSet::empty(),
+            ],
+            non_preferred_regs_by_class: [preg_set(RegClass::Int, &[19, 20, 21, 22]), PRegSet::empty(), PRegSet::empty()],
+            scratch_by_class: [Some(PReg::new(15, RegClass::Int)), Some(PReg::new(30, RegClass::Float)), None],
+            fixed_stack_slots: Vec::new(),
+        },
     }
 }
 
-fn used_callee_saves(out: &Output, ids: &[u8]) -> Vec<u8> {
+pub(crate) fn used_callee_saves(out: &Output, ids: &[u8]) -> Vec<u8> {
     let mut used = Vec::new();
     let mut mark = |a: Allocation| {
-        if let Some(p) = a.as_reg() {
+        if let Some(p) = a.as_reg() && p.class() == RegClass::Int {
             let hw = p.hw_enc() as u8;
             if ids.contains(&hw) && !used.contains(&hw) { used.push(hw); }
         }
@@ -149,11 +396,10 @@ fn used_callee_saves(out: &Output, ids: &[u8]) -> Vec<u8> {
     used
 }
 
-/// Compile and decode-verify a [`PrimGraph`] for `arch`.
-/// ABI: `extern "C" fn(args: *const i64, out_status: *mut u8) -> i64` (`0=ok, 1=overflow_deopt`).
+/// Compile and decode-verify a multi-block [`PrimGraph`] for `arch`.
 pub fn compile_graph(graph: &PrimGraph, arch: TargetArch) -> Result<CompiledArtifact, CodegenError> {
     verify_graph(graph).map_err(|e| CodegenError(format!("verify_graph failed: {e:?}")))?;
-    let (func, env) = (RaFunc::from_graph(graph), machine_env(arch));
+    let (func, env) = (RaFunc::from_graph(graph, arch), machine_env(arch));
     let out = regalloc2::run(&func, &env, &RegallocOptions::default())
         .map_err(|e| CodegenError(format!("regalloc2 failed: {e:?}")))?;
     #[cfg(any(debug_assertions, test))]
@@ -163,232 +409,8 @@ pub fn compile_graph(graph: &PrimGraph, arch: TargetArch) -> Result<CompiledArti
         checker.run().map_err(|e| CodegenError(format!("regalloc2 checker failed: {e:?}")))?;
     }
     let (bytes, cfi) = match arch {
-        TargetArch::X86_64 => emit_x86_64(&func, &out)?,
-        TargetArch::AArch64 => emit_aarch64(&func, &out)?,
+        TargetArch::X86_64 => x86::emit(&func, &out)?,
+        TargetArch::AArch64 => a64::emit(&func, &out)?,
     };
     CompiledArtifact::seal(arch, bytes, Some(cfi))
-}
-
-fn x86_gp(hw: usize) -> x86::Gpq {
-    match hw {
-        0 => x86::RAX, 1 => x86::RCX, 2 => x86::RDX, 3 => x86::RBX,
-        8 => x86::R8, 9 => x86::R9, 10 => x86::R10, 11 => x86::R11,
-        12 => x86::R12, 13 => x86::R13, 14 => x86::R14, 15 => x86::R15,
-        _ => unreachable!("unexpected x86_64 reg {hw}"),
-    }
-}
-
-fn emit_x86_64(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenError> {
-    use x86::*;
-    let saved = used_callee_saves(out, &[3, 12, 13, 14, 15]);
-    let cs_bytes = saved.len() * 8;
-    let frame_sub = ((cs_bytes + out.num_spillslots * 8 + 15) & !15) - cs_bytes;
-    let slot_off = |s: usize| -((cs_bytes + (s + 1) * 8) as i32);
-    let mut buf = CodeBuffer::new(Environment::new(Arch::X64));
-    let mut asm = Assembler::new(&mut buf);
-    let (deopt_lbl, epi_lbl) = (asm.get_label(), asm.get_label());
-
-    asm.push(RBP);
-    asm.mov(RBP, RSP);
-    let mut saved_regs = vec![SavedReg { dwarf_reg: 6, cfa_offset: -16 }];
-    for (i, &hw) in saved.iter().enumerate() {
-        asm.push(x86_gp(usize::from(hw)));
-        saved_regs.push(SavedReg { dwarf_reg: u16::from(hw), cfa_offset: -16 - ((i as i32 + 1) * 8) });
-    }
-    if frame_sub > 0 { asm.sub(RSP, frame_sub as i32); }
-    let prolog_end_offset = asm.data().len() as u32;
-
-    let load = |a: &mut Assembler<'_>, alloc: Allocation, tmp: Gpq| match (alloc.as_reg(), alloc.as_stack()) {
-        (Some(p), _) => a.mov(tmp, x86_gp(p.hw_enc())),
-        (_, Some(s)) => a.mov(tmp, qword_ptr(RBP, slot_off(s.index()))),
-        _ => {}
-    };
-    let store = |a: &mut Assembler<'_>, alloc: Allocation, src: Gpq| match (alloc.as_reg(), alloc.as_stack()) {
-        (Some(p), _) if x86_gp(p.hw_enc()) != src => a.mov(x86_gp(p.hw_enc()), src),
-        (_, Some(s)) => a.mov(qword_ptr(RBP, slot_off(s.index())), src),
-        _ => {}
-    };
-    let alu = |a: &mut Assembler<'_>, kind: u8, lhs: Allocation, rhs: Allocation, dst: Allocation| {
-        load(a, lhs, RAX);
-        match (kind, rhs.as_reg(), rhs.as_stack()) {
-            (0, Some(p), _) => a.add(RAX, x86_gp(p.hw_enc())),
-            (0, _, Some(s)) => a.add(RAX, qword_ptr(RBP, slot_off(s.index()))),
-            (1, Some(p), _) => a.sub(RAX, x86_gp(p.hw_enc())),
-            (1, _, Some(s)) => a.sub(RAX, qword_ptr(RBP, slot_off(s.index()))),
-            (2, Some(p), _) => a.imul(RAX, x86_gp(p.hw_enc())),
-            (2, _, Some(s)) => a.imul(RAX, qword_ptr(RBP, slot_off(s.index()))),
-            _ => {}
-        }
-        a.jo(deopt_lbl);
-        store(a, dst, RAX);
-    };
-
-    for item in out.block_insts_and_edits(func, Block::new(0)) {
-        match item {
-            InstOrEdit::Edit(&Edit::Move { from, to }) => match (from.as_reg(), to.as_reg()) {
-                (Some(f), Some(t)) if f != t => asm.mov(x86_gp(t.hw_enc()), x86_gp(f.hw_enc())),
-                (Some(_), Some(_)) => {}
-                _ => { load(&mut asm, from, RAX); store(&mut asm, to, RAX); }
-            },
-            InstOrEdit::Inst(inst) => {
-                let a = out.inst_allocs(inst);
-                match func.ops[inst.index()] {
-                    PrimOp::Param { index } => { asm.mov(RAX, qword_ptr(RDI, i32::from(index) * 8)); store(&mut asm, a[0], RAX); }
-                    PrimOp::ConstI64 { value } => { asm.mov(RAX, value); store(&mut asm, a[0], RAX); }
-                    PrimOp::AddI64Ovf { .. } => alu(&mut asm, 0, a[1], a[2], a[0]),
-                    PrimOp::SubI64Ovf { .. } => alu(&mut asm, 1, a[1], a[2], a[0]),
-                    PrimOp::MulI64Ovf { .. } => alu(&mut asm, 2, a[1], a[2], a[0]),
-                    PrimOp::CmpI64 { pred, .. } => {
-                        load(&mut asm, a[1], RAX);
-                        if let Some(p) = a[2].as_reg() { asm.cmp(RAX, x86_gp(p.hw_enc())); }
-                        else if let Some(s) = a[2].as_stack() { asm.cmp(RAX, qword_ptr(RBP, slot_off(s.index()))); }
-                        let (hit, done) = (asm.get_label(), asm.get_label());
-                        match pred {
-                            CmpPred::Eq => asm.jz(hit), CmpPred::Ne => asm.jnz(hit),
-                            CmpPred::Lt => asm.jl(hit), CmpPred::Le => asm.jle(hit),
-                            CmpPred::Gt => asm.jnle(hit), CmpPred::Ge => asm.jnl(hit),
-                        }
-                        asm.mov(EAX, 0i32); asm.jmp(done);
-                        asm.bind_label(hit); asm.mov(EAX, 1i32);
-                        asm.bind_label(done);
-                        store(&mut asm, a[0], RAX);
-                    }
-                    PrimOp::Return { .. } => {
-                        load(&mut asm, a[0], RAX);
-                        asm.mov(byte_ptr(RSI, 0), 0i32);
-                        asm.jmp(epi_lbl);
-                    }
-                }
-            }
-        }
-    }
-    asm.bind_label(deopt_lbl);
-    asm.mov(byte_ptr(RSI, 0), 1i32);
-    asm.xor_(EAX, EAX);
-    asm.bind_label(epi_lbl);
-    if frame_sub > 0 { asm.add(RSP, frame_sub as i32); }
-    for &hw in saved.iter().rev() { asm.pop(x86_gp(usize::from(hw))); }
-    asm.pop(RBP);
-    asm.ret();
-    if let Some(err) = asm.error() { return Err(CodegenError(format!("x86_64 asm: {err:?}"))); }
-    let fin = buf.finish().map_err(|e| CodegenError(format!("x86_64 finalize: {e:?}")))?;
-    Ok((fin.data().to_vec(), PrologueCfi {
-        frame_size: (8 + cs_bytes + frame_sub) as u32,
-        cfa_reg: Some(6),
-        saved_regs,
-        prolog_end_offset,
-    }))
-}
-
-/// Safe conditional branch helper using `InstId::B.with_cc` (never `asmkit::aarch64`'s broken alias).
-fn emit_a64_bcond(asm: &mut a64::Assembler<'_>, cond: CondCode, target: Label) {
-    asm.emit_n(a64::InstId::B.with_cc(cond), &[target.as_operand()]);
-}
-
-fn emit_aarch64(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenError> {
-    use a64::*;
-    let saved = used_callee_saves(out, &[19, 20, 21, 22]);
-    let spill_bytes = (out.num_spillslots * 8 + 15) & !15;
-    let frame_sub = spill_bytes + ((saved.len() * 8 + 15) & !15);
-    let slot_off = |s: usize| (s * 8) as i32;
-    let mut buf = CodeBuffer::new(Environment::new(Arch::AArch64));
-    let mut asm = Assembler::new(&mut buf);
-    let (deopt_lbl, epi_lbl) = (asm.get_label(), asm.get_label());
-
-    asm.stp(x29, x30, ptr_pre(sp, -16));
-    asm.mov(x29, sp);
-    let mut saved_regs = vec![
-        SavedReg { dwarf_reg: 29, cfa_offset: -16 },
-        SavedReg { dwarf_reg: 30, cfa_offset: -8 },
-    ];
-    if frame_sub > 0 { asm.sub(sp, sp, imm(frame_sub as i64)); }
-    for (i, &hw) in saved.iter().enumerate() {
-        let off = (spill_bytes + i * 8) as i32;
-        asm.str(x(u32::from(hw)), ptr(sp, off));
-        saved_regs.push(SavedReg { dwarf_reg: u16::from(hw), cfa_offset: -16 - (frame_sub as i32) + off });
-    }
-    let prolog_end_offset = asm.data().len() as u32;
-
-    let load = |a: &mut Assembler<'_>, alloc: Allocation, tmp: Gp| match (alloc.as_reg(), alloc.as_stack()) {
-        (Some(p), _) => a.mov(tmp, x(p.hw_enc() as u32)),
-        (_, Some(s)) => a.ldr(tmp, ptr(sp, slot_off(s.index()))),
-        _ => {}
-    };
-    let store = |a: &mut Assembler<'_>, alloc: Allocation, src: Gp| match (alloc.as_reg(), alloc.as_stack()) {
-        (Some(p), _) if x(p.hw_enc() as u32) != src => a.mov(x(p.hw_enc() as u32), src),
-        (_, Some(s)) => a.str(src, ptr(sp, slot_off(s.index()))),
-        _ => {}
-    };
-
-    for item in out.block_insts_and_edits(func, Block::new(0)) {
-        match item {
-            InstOrEdit::Edit(&Edit::Move { from, to }) => match (from.as_reg(), to.as_reg()) {
-                (Some(s), Some(d)) if s != d => asm.mov(x(d.hw_enc() as u32), x(s.hw_enc() as u32)),
-                (Some(_), Some(_)) => {}
-                _ => { load(&mut asm, from, x16); store(&mut asm, to, x16); }
-            },
-            InstOrEdit::Inst(inst) => {
-                let a = out.inst_allocs(inst);
-                match func.ops[inst.index()] {
-                    PrimOp::Param { index } => { asm.ldr(x16, ptr(x0, i32::from(index) * 8)); store(&mut asm, a[0], x16); }
-                    PrimOp::ConstI64 { value } => { asm.mov(x16, imm(value)); store(&mut asm, a[0], x16); }
-                    PrimOp::AddI64Ovf { .. } | PrimOp::SubI64Ovf { .. } => {
-                        load(&mut asm, a[1], x16);
-                        load(&mut asm, a[2], x17);
-                        if matches!(func.ops[inst.index()], PrimOp::AddI64Ovf { .. }) { asm.adds(x16, x16, x17); }
-                        else { asm.subs(x16, x16, x17); }
-                        emit_a64_bcond(&mut asm, CondCode::VS, deopt_lbl);
-                        store(&mut asm, a[0], x16);
-                    }
-                    PrimOp::MulI64Ovf { .. } => {
-                        load(&mut asm, a[1], x16);
-                        load(&mut asm, a[2], x17);
-                        asm.mul(x15, x16, x17);
-                        asm.smulh(x17, x16, x17);
-                        asm.asr(x16, x15, imm(63));
-                        asm.cmp(x17, x16);
-                        emit_a64_bcond(&mut asm, CondCode::NE, deopt_lbl);
-                        store(&mut asm, a[0], x15);
-                    }
-                    PrimOp::CmpI64 { pred, .. } => {
-                        let cond = match pred {
-                            CmpPred::Eq => CondCode::EQ, CmpPred::Ne => CondCode::NE,
-                            CmpPred::Lt => CondCode::LT, CmpPred::Le => CondCode::LE,
-                            CmpPred::Gt => CondCode::GT, CmpPred::Ge => CondCode::GE,
-                        };
-                        load(&mut asm, a[1], x16);
-                        load(&mut asm, a[2], x17);
-                        asm.cmp(x16, x17);
-                        let (hit, done) = (asm.get_label(), asm.get_label());
-                        emit_a64_bcond(&mut asm, cond, hit);
-                        asm.mov(x16, imm(0)); asm.b(done);
-                        asm.bind_label(hit); asm.mov(x16, imm(1));
-                        asm.bind_label(done);
-                        store(&mut asm, a[0], x16);
-                    }
-                    PrimOp::Return { .. } => {
-                        load(&mut asm, a[0], x0);
-                        asm.mov(x16, imm(0));
-                        asm.strb(x16.w(), ptr(x1, 0));
-                        asm.b(epi_lbl);
-                    }
-                }
-            }
-        }
-    }
-    asm.bind_label(deopt_lbl);
-    asm.mov(x16, imm(1)); asm.strb(x16.w(), ptr(x1, 0)); asm.mov(x0, imm(0));
-    asm.bind_label(epi_lbl);
-    for (i, &hw) in saved.iter().enumerate().rev() { asm.ldr(x(u32::from(hw)), ptr(sp, (spill_bytes + i * 8) as i32)); }
-    if frame_sub > 0 { asm.add(sp, sp, imm(frame_sub as i64)); }
-    asm.ldp(x29, x30, ptr_post(sp, 16));
-    asm.ret(x30);
-    if let Some(err) = asm.error() { return Err(CodegenError(format!("aarch64 asm: {err:?}"))); }
-    let fin = buf.finish().map_err(|e| CodegenError(format!("aarch64 finalize: {e:?}")))?;
-    Ok((fin.data().to_vec(), PrologueCfi {
-        frame_size: (16 + frame_sub) as u32,
-        cfa_reg: Some(29),
-        saved_regs,
-        prolog_end_offset,
-    }))
 }
