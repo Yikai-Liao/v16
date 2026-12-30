@@ -110,21 +110,39 @@ fn return_pair_and_safepoint_exit() {
 #[test]
 fn exp_copysign_purity_eval_and_tuple_verifier() {
     let v = ValueId::new(0);
-    assert!(
-        !PrimOp::Unary {
-            op: UnaryOp::Math(Math1::Exp),
-            val: v
-        }
-        .is_pure_for_operands(ValType::F64)
+    assert_eq!(Math1::COUNT, 27);
+    assert_eq!(Math2::COUNT, 4);
+    for &m1 in Math1::ALL {
+        assert_eq!(
+            PrimOp::Unary {
+                op: UnaryOp::Math(m1),
+                val: v
+            }
+            .is_pure_for_operands(ValType::F64),
+            m1.is_pure()
+        );
+    }
+    for &m2 in Math2::ALL {
+        assert_eq!(
+            PrimOp::Binary {
+                op: BinaryOp::Math(m2),
+                lhs: v,
+                rhs: v
+            }
+            .is_pure_for_operands(ValType::F64),
+            m2.is_pure()
+        );
+    }
+    assert!(v16_ir::py_pow_f64(0.0, -1.0).is_none());
+    assert!(v16_ir::py_pow_f64(-2.0, 0.5).is_none());
+    assert!(v16_ir::py_pow_f64(1e308, 2.0).is_none());
+    assert_eq!(
+        v16_ir::py_pow_f64(-0.0, f64::NEG_INFINITY),
+        Some(f64::INFINITY)
     );
-    assert!(
-        PrimOp::Binary {
-            op: BinaryOp::Math(Math2::Copysign),
-            lhs: v,
-            rhs: v
-        }
-        .is_pure_for_operands(ValType::F64)
-    );
+    assert_eq!(v16_ir::py_pow_f64(-1.0, f64::INFINITY), Some(1.0));
+    assert_eq!(v16_ir::py_pow_f64(1.0, f64::NAN), Some(1.0));
+    assert_eq!(v16_ir::py_pow_f64(f64::NAN, 0.0), Some(1.0));
 
     // ReturnTuple with arity < 2 must be rejected by verify_graph.
     let mut bad = PrimGraph::new_i64(1);

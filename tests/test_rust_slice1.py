@@ -816,6 +816,85 @@ class TestRustSlice1B(unittest.TestCase):
         # Smoke-check float_fromhex_attr isn't miscompiled if rejected (store of callable).
         self.assertEqual(float_fromhex_attr(0.5), 3.5)
 
+    def test_whole_stdlib_math_table_and_domain_deopts(self) -> None:
+        unary_cases = [
+            ("cbrt", -27.0), ("tan", 0.5), ("asin", 0.5), ("acos", 0.5), ("atan", 1.2),
+            ("sinh", 0.5), ("cosh", 0.5), ("tanh", 0.5), ("asinh", -1.5), ("acosh", 2.0),
+            ("atanh", 0.25), ("exp2", 3.5), ("expm1", 0.25), ("log", 2.5), ("log2", 8.0),
+            ("log10", 100.0), ("log1p", 0.5), ("degrees", 1.0), ("radians", 90.0),
+        ]
+        for name, val in unary_cases:
+            ns: dict[str, object] = {"math": math}
+            exec(f"def fn(x):\n    return math.{name}(x)\n", ns)
+            fn = ns["fn"]
+            self.assertEqual(_fhex(fn(val)), _fhex(getattr(math, name)(val)), name)  # type: ignore[operator]
+            assert_native_witness(self, _v16.inspect(fn), label=name)
+
+        def trunc_f(x: float) -> int:
+            return math.trunc(x)
+
+        def trunc_i(x: int) -> int:
+            return math.trunc(x)
+
+        self.assertEqual(trunc_f(-3.9), -3)
+        self.assertIs(type(trunc_f(-3.9)), int)
+        self.assertEqual(trunc_i((1 << 53) + 1), (1 << 53) + 1)
+        assert_native_witness(self, _v16.inspect(trunc_f), label="trunc_f")
+        assert_native_witness(self, _v16.inspect(trunc_i), label="trunc_i")
+
+        def atan2_fn(y: float, x: float) -> float:
+            return math.atan2(y, x)
+
+        def pow_fn(x: float, y: float) -> float:
+            return math.pow(x, y)
+
+        self.assertEqual(_fhex(atan2_fn(-0.0, -1.0)), _fhex(math.atan2(-0.0, -1.0)))
+        assert_native_witness(self, _v16.inspect(atan2_fn), label="atan2_fn")
+        for a, b in ((2.0, 3.0), (-2.0, 2.0), (-1.0, math.inf), (1.0, math.nan), (math.nan, 0.0), (-0.0, -math.inf)):
+            self.assertEqual(_fhex(pow_fn(a, b)), _fhex(math.pow(a, b)))
+        assert_native_witness(self, _v16.inspect(pow_fn), min_calls=6, label="pow_fn")
+        for bad_a, bad_b, exc in ((-2.0, 0.5, ValueError), (0.0, -1.0, ValueError), (1e308, 2.0, OverflowError)):
+            with self.assertRaises(exc):
+                pow_fn(bad_a, bad_b)
+
+        # NaN inputs pass through natively without false deopt.
+        def sin_nan(x: float) -> float:
+            return math.sin(x)
+
+        def sqrt_nan(x: float) -> float:
+            return math.sqrt(x)
+
+        self.assertTrue(math.isnan(sin_nan(math.nan)))
+        self.assertTrue(math.isnan(sqrt_nan(math.nan)))
+        assert_native_witness(self, _v16.inspect(sin_nan), label="sin_nan")
+        assert_native_witness(self, _v16.inspect(sqrt_nan), label="sqrt_nan")
+
+        # Domain/pole/overflow errors deopt cleanly to CPython.
+        deopt_cases = [
+            ("log", -1.0, ValueError), ("log", 0.0, ValueError), ("log2", 0.0, ValueError),
+            ("log10", -0.5, ValueError), ("asin", 2.0, ValueError), ("acos", -1.5, ValueError),
+            ("acosh", 0.5, ValueError), ("atanh", 1.0, ValueError), ("log1p", -1.0, ValueError),
+            ("tan", math.inf, ValueError), ("sinh", 711.0, OverflowError),
+            ("cosh", -711.0, OverflowError), ("exp2", 1024.0, OverflowError),
+            ("expm1", 710.0, OverflowError), ("exp", 710.0, OverflowError),
+        ]
+        for name, bad_x, exc in deopt_cases:
+            ns = {"math": math}
+            exec(f"def dfn(x):\n    return math.{name}(x)\n", ns)
+            dfn = ns["dfn"]
+            self.assertIsNotNone(dfn(0.5 if name not in ("acosh",) else 2.0), name)  # type: ignore[operator]
+            with self.assertRaises(exc, msg=f"{name}({bad_x})"):
+                dfn(bad_x)  # type: ignore[operator]
+            self.assertEqual(_v16.inspect(dfn)["deopt_exits"], 1, name)
+
+        # 2-arg math.log(x, base) rejects cleanly and still returns exact result.
+        def log_base(x: float) -> float:
+            return math.log(x, 2.0)
+
+        self.assertEqual(log_base(8.0), 3.0)
+        # INTENTIONALLY_UNCOMPILABLE: 2-arg math.log not in unary float table
+        self.assertFalse(_v16.inspect(log_base)["compiled"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -884,10 +884,8 @@ fn safepoint_poll_exits_mid_loop() {
     // Tripping breaker mid-loop returns STATUS_SAFEPOINT (2) at iteration 6!
     TRIP_BREAKER.store(0, Ordering::Relaxed);
     TRIP_COUNT.store(0, Ordering::Relaxed);
-    let tbl_trip = LibmTable {
-        sin: trip_sin,
-        ..LibmTable::default()
-    };
+    let mut tbl_trip = LibmTable::default();
+    tbl_trip.math1[Math1::Sin as usize] = trip_sin;
     let rt_trip = JitRuntime {
         eval_breaker_ptr: TRIP_BREAKER.as_ptr(),
         clean_eval_breaker: 0,
@@ -2029,40 +2027,62 @@ fn run_host_multi(g: &PrimGraph, args: &[Val], out_len: usize) -> (i32, Vec<u64>
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn m1_exp_copysign_and_return_tuple_dual_isa() {
-    let mut exp_g = PrimGraph::new(vec![ValType::F64]);
-    let ee = exp_g.entry;
-    let ex = exp_g.param(ee, 0);
-    let er = exp_g.unary(ee, UnaryOp::Math(Math1::Exp), ex);
-    exp_g.set_term(ee, Terminator::Return(er));
-    for x in [
-        0.0_f64,
+    // Exhaustive dual-ISA verification of all 27 unary and 4 binary stdlib `math.*` ops.
+    let math1_vals = [
+        f64::NEG_INFINITY,
+        -710.5,
+        -710.475_860_073_943_9,
+        -2.0,
+        -1.0,
+        -0.5,
         -0.0,
+        0.0,
+        0.5,
         1.0,
-        -1.5,
+        2.0,
         709.782_712_893_384,
         f64::from_bits(0x4086_2E42_FEFA_39F0),
-        710.0,
+        710.475_860_073_943_9,
+        710.475_860_073_944,
+        f64::from_bits(0x408F_FFFF_FFFF_FFFF),
+        1024.0,
         f64::INFINITY,
-        f64::NEG_INFINITY,
         f64::NAN,
-    ] {
-        assert_matches_ref(&exp_g, &[Val::F64(x)], 32);
+    ];
+    for &m1 in Math1::ALL {
+        let mut g = PrimGraph::new(vec![ValType::F64]);
+        let x = g.param(g.entry, 0);
+        let r = g.unary(g.entry, UnaryOp::Math(m1), x);
+        g.set_term(g.entry, Terminator::Return(r));
+        for x in math1_vals {
+            assert_matches_ref(&g, &[Val::F64(x)], 32);
+        }
     }
-
-    let mut cs_g = PrimGraph::new(vec![ValType::F64, ValType::F64]);
-    let ce = cs_g.entry;
-    let (ca, cb) = (cs_g.param(ce, 0), cs_g.param(ce, 1));
-    let cr = cs_g.binary(ce, BinaryOp::Math(Math2::Copysign), ca, cb);
-    cs_g.set_term(ce, Terminator::Return(cr));
-    for (a, b) in [
+    let math2_pairs = [
         (0.0, -1.0),
         (1.0, -0.0),
-        (-3.5, 0.0),
-        (-0.0, 2.0),
+        (-0.0, -3.0),
+        (-0.0, f64::NEG_INFINITY),
+        (0.0, f64::NEG_INFINITY),
+        (-2.0, 0.5),
+        (-2.0, 2.0),
+        (-2.0, -1.0),
+        (-1.0, f64::INFINITY),
+        (1.0, f64::NAN),
+        (f64::NAN, 0.0),
+        (1e308, 2.0),
         (f64::NAN, -1.0),
         (-f64::NAN, 1.0),
-    ] {
-        assert_matches_ref(&cs_g, &[Val::F64(a), Val::F64(b)], 32);
+        (3.0, 4.0),
+    ];
+    for &m2 in Math2::ALL {
+        let mut g = PrimGraph::new(vec![ValType::F64, ValType::F64]);
+        let (a, b) = (g.param(g.entry, 0), g.param(g.entry, 1));
+        let r = g.binary(g.entry, BinaryOp::Math(m2), a, b);
+        g.set_term(g.entry, Terminator::Return(r));
+        for (a, b) in math2_pairs {
+            assert_matches_ref(&g, &[Val::F64(a), Val::F64(b)], 32);
+        }
     }
 
     // ReturnTuple(3), ReturnTuple(4), and spilled ReturnTuple(10) via dual-ISA compile + host run.

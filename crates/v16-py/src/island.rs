@@ -12,8 +12,8 @@ use std::sync::OnceLock;
 use pyo3::ffi;
 use pyo3::types::{PyDict, PyDictMethods, PyList};
 use pyo3::{Bound, PyAny, PyResult, Python};
-use v16_codegen::{JitRuntime, LibmTable};
-use v16_ir::{BinaryOp, CmpPred};
+use v16_codegen::{JitRuntime, LibmTable, MathStatus};
+use v16_ir::{BinaryOp, CmpPred, Math1};
 
 type PyObj = ffi::PyObject;
 
@@ -174,6 +174,92 @@ unsafe extern "C" {
     fn v16_dict_key_ascii(k: *mut PyObj, p: *mut *const u8, n: *mut usize) -> u32;
     fn v16_dict_get_item_ref(d: *mut PyObj, k: *mut PyObj) -> *mut PyObj;
     fn v16_collect_live_functions(g: *mut PyObj) -> *mut PyObj;
+    safe fn sqrt(x: f64) -> f64;
+    safe fn cbrt(x: f64) -> f64;
+    safe fn sin(x: f64) -> f64;
+    safe fn cos(x: f64) -> f64;
+    safe fn tan(x: f64) -> f64;
+    safe fn asin(x: f64) -> f64;
+    safe fn acos(x: f64) -> f64;
+    safe fn atan(x: f64) -> f64;
+    safe fn sinh(x: f64) -> f64;
+    safe fn cosh(x: f64) -> f64;
+    safe fn tanh(x: f64) -> f64;
+    safe fn asinh(x: f64) -> f64;
+    safe fn acosh(x: f64) -> f64;
+    safe fn atanh(x: f64) -> f64;
+    safe fn exp(x: f64) -> f64;
+    safe fn exp2(x: f64) -> f64;
+    safe fn expm1(x: f64) -> f64;
+    safe fn log(x: f64) -> f64;
+    safe fn log2(x: f64) -> f64;
+    safe fn log10(x: f64) -> f64;
+    safe fn log1p(x: f64) -> f64;
+    safe fn fabs(x: f64) -> f64;
+    safe fn floor(x: f64) -> f64;
+    safe fn ceil(x: f64) -> f64;
+    safe fn trunc(x: f64) -> f64;
+    safe fn atan2(y: f64, x: f64) -> f64;
+    safe fn copysign(x: f64, y: f64) -> f64;
+    safe fn pow(x: f64, y: f64) -> f64;
+}
+
+extern "C" fn c_pow_status(x: f64, y: f64) -> MathStatus {
+    crate::ffi_guard!(no_err, MathStatus { bits: 0, ok: 0 }, {
+        if (x == 0.0 && y < 0.0 && y.is_finite())
+            || (x < 0.0 && x.is_finite() && y.is_finite() && y.fract() != 0.0)
+        {
+            return MathStatus { bits: 0, ok: 0 };
+        }
+        let r = pow(x, y);
+        if x.is_finite() && y.is_finite() && r.is_infinite() {
+            MathStatus { bits: 0, ok: 0 }
+        } else {
+            MathStatus {
+                bits: r.to_bits(),
+                ok: 1,
+            }
+        }
+    })
+}
+
+/// Bind `v16-py` runtime math calls directly to system C `libm` for bit-exact CPython parity.
+pub fn system_libm_table() -> LibmTable {
+    let mut t = LibmTable::default();
+    let entries: [(Math1, extern "C" fn(f64) -> f64); 25] = [
+        (Math1::Sqrt, sqrt),
+        (Math1::Cbrt, cbrt),
+        (Math1::Sin, sin),
+        (Math1::Cos, cos),
+        (Math1::Tan, tan),
+        (Math1::Asin, asin),
+        (Math1::Acos, acos),
+        (Math1::Atan, atan),
+        (Math1::Sinh, sinh),
+        (Math1::Cosh, cosh),
+        (Math1::Tanh, tanh),
+        (Math1::Asinh, asinh),
+        (Math1::Acosh, acosh),
+        (Math1::Atanh, atanh),
+        (Math1::Exp, exp),
+        (Math1::Exp2, exp2),
+        (Math1::Expm1, expm1),
+        (Math1::Log, log),
+        (Math1::Log2, log2),
+        (Math1::Log10, log10),
+        (Math1::Log1p, log1p),
+        (Math1::Fabs, fabs),
+        (Math1::Floor, floor),
+        (Math1::Ceil, ceil),
+        (Math1::Trunc, trunc),
+    ];
+    for (m, f) in entries {
+        t.math1[m as usize] = f;
+    }
+    t.math2[1] = atan2;
+    t.math2[2] = copysign;
+    t.pow_f64 = c_pow_status;
+    t
 }
 
 thread_local! { static V16_LOCK_DEPTH: Cell<usize> = const { Cell::new(0) }; }

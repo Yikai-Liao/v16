@@ -55,33 +55,9 @@ impl WatchedEpoch {
     }
 }
 
-/// Single authority mapping stdlib `math.*` attributes to `v16_ir::{Math1, Math2}`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MathOp {
-    Unary(Math1),
-    Binary(Math2),
-}
-
-impl MathOp {
-    pub const fn attr_name(self) -> &'static str {
-        match self {
-            Self::Unary(m) => m.name(),
-            Self::Binary(m) => m.name(),
-        }
-    }
-}
-
-pub const MATH_OPS: [MathOp; 9] = [
-    MathOp::Unary(Math1::Sqrt),
-    MathOp::Unary(Math1::Sin),
-    MathOp::Unary(Math1::Cos),
-    MathOp::Unary(Math1::Fabs),
-    MathOp::Unary(Math1::Floor),
-    MathOp::Unary(Math1::Ceil),
-    MathOp::Unary(Math1::Exp),
-    MathOp::Binary(Math2::Hypot),
-    MathOp::Binary(Math2::Copysign),
-];
+/// Single authority mapping all 31 stdlib `math.*` float ops from `v16_ir::{Math1, Math2}`.
+pub const MATH1_OPS: &[Math1] = Math1::ALL;
+pub const MATH2_OPS: &[Math2] = Math2::ALL;
 
 #[derive(Debug, Clone)]
 pub enum LiftErr {
@@ -128,7 +104,8 @@ pub struct CanonicalBuiltins {
     pub float_fromhex_fn: Option<Py<PyAny>>,
     pub math_mod: Option<Py<PyAny>>,
     pub math_dict: Option<Py<PyAny>>,
-    pub math_funcs: [Option<Py<PyAny>>; MATH_OPS.len()],
+    pub math1_funcs: [Option<Py<PyAny>>; Math1::COUNT],
+    pub math2_funcs: [Option<Py<PyAny>>; Math2::COUNT],
 }
 
 impl CanonicalBuiltins {
@@ -140,11 +117,14 @@ impl CanonicalBuiltins {
         !raw.is_null() && Self::raw_ptr(obj) == raw
     }
 
-    fn math_idx(&self, raw: *mut PyObj) -> Option<u8> {
-        self.math_funcs
+    fn math_slot(&self, raw: *mut PyObj) -> Option<StaticSlot> {
+        if let Some(i) = self.math1_funcs.iter().position(|o| Self::is_obj(o, raw)) {
+            return Some(StaticSlot::Math1(Math1::ALL[i]));
+        }
+        self.math2_funcs
             .iter()
             .position(|o| Self::is_obj(o, raw))
-            .map(|i| i as u8)
+            .map(|i| StaticSlot::Math2(Math2::ALL[i]))
     }
 }
 
@@ -163,7 +143,8 @@ enum StaticSlot {
     Builtin(BuiltinKind),
     FloatFromHex,
     MathMod,
-    MathFn(u8),
+    Math1(Math1),
+    Math2(Math2),
     IterTag,
     Null,
 }
@@ -485,10 +466,19 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
     }
 
     fn emit_guard(&mut self, bb: &mut BlockId, cond: ValueId) {
+        self.emit_guard_on(bb, cond, false);
+    }
+
+    fn emit_guard_on(&mut self, bb: &mut BlockId, cond: ValueId, deopt_when: bool) {
         let (deopt_bb, cont_bb) = (self.graph.add_block(), self.graph.add_block());
         self.graph
             .set_term(deopt_bb, Terminator::Deopt { reason: 1 });
-        self.branch_plain(*bb, cond, cont_bb, deopt_bb);
+        let (t, e) = if deopt_when {
+            (deopt_bb, cont_bb)
+        } else {
+            (cont_bb, deopt_bb)
+        };
+        self.branch_plain(*bb, cond, t, e);
         *bb = cont_bb;
     }
 
@@ -757,39 +747,40 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                 }
                 _ => return Err(s_err("unsupported builtin arity")),
             },
-            StaticSlot::MathFn(idx) => {
-                let res = match (MATH_OPS[usize::from(idx)], args.as_slice()) {
-                    (MathOp::Binary(m2), &[a, b]) => {
-                        let (lf, rf) = (self.coerce_f64(*bb, a), self.coerce_f64(*bb, b));
-                        self.graph.binary(*bb, BinaryOp::Math(m2), lf, rf)
+            StaticSlot::Math1(m1) => {
+                let &[raw] = args.as_slice() else {
+                    return Err(s_err("unsupported math arity"));
+                };
+                let int_round = matches!(m1, Math1::Floor | Math1::Ceil | Math1::Trunc);
+                let res = if int_round && self.val_ty(raw) != ValType::F64 {
+                    self.coerce_i64(*bb, raw)
+                } else {
+                    let x = self.coerce_f64(*bb, raw);
+                    if matches!(m1, Math1::Sin | Math1::Cos | Math1::Tan) {
+                        let av = self.graph.unary(*bb, UnaryOp::Abs, x);
+                        let inf = self.graph.const_f64(*bb, f64::INFINITY);
+                        let fin = self.graph.compare(*bb, CmpPred::Ne, av, inf);
+                        self.emit_guard(bb, fin);
+                    } else if m1 == Math1::Sqrt {
+                        let zero = self.graph.const_f64(*bb, 0.0);
+                        let neg = self.graph.compare(*bb, CmpPred::Lt, x, zero);
+                        self.emit_guard_on(bb, neg, true);
                     }
-                    (MathOp::Unary(m1), &[raw]) => {
-                        let int_round = matches!(m1, Math1::Floor | Math1::Ceil);
-                        if int_round && self.val_ty(raw) != ValType::F64 {
-                            self.coerce_i64(*bb, raw)
-                        } else {
-                            let x = self.coerce_f64(*bb, raw);
-                            if matches!(m1, Math1::Sin | Math1::Cos) {
-                                let av = self.graph.unary(*bb, UnaryOp::Abs, x);
-                                let inf = self.graph.const_f64(*bb, f64::INFINITY);
-                                let fin = self.graph.compare(*bb, CmpPred::Lt, av, inf);
-                                self.emit_guard(bb, fin);
-                            } else if m1 == Math1::Sqrt {
-                                let zero = self.graph.const_f64(*bb, 0.0);
-                                let non_neg = self.graph.compare(*bb, CmpPred::Ge, x, zero);
-                                self.emit_guard(bb, non_neg);
-                            }
-                            let fv = self.graph.unary(*bb, UnaryOp::Math(m1), x);
-                            if int_round {
-                                self.graph.cast(*bb, ValType::I64, fv)
-                            } else {
-                                fv
-                            }
-                        }
+                    let fv = self.graph.unary(*bb, UnaryOp::Math(m1), x);
+                    if int_round {
+                        self.graph.cast(*bb, ValType::I64, fv)
+                    } else {
+                        fv
                     }
-                    _ => return Err(s_err("unsupported math arity")),
                 };
                 StackSlot::Val(res)
+            }
+            StaticSlot::Math2(m2) => {
+                let &[a, b] = args.as_slice() else {
+                    return Err(s_err("unsupported math arity"));
+                };
+                let (lf, rf) = (self.coerce_f64(*bb, a), self.coerce_f64(*bb, b));
+                StackSlot::Val(self.graph.binary(*bb, BinaryOp::Math(m2), lf, rf))
             }
             StaticSlot::NoneConst
             | StaticSlot::StrConst(_)
@@ -882,13 +873,13 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                                         watched_epochs: m_eps.clone(),
                                     }
                                 })?;
-                            let idx = self.canon.math_idx(attr.as_ptr()).ok_or_else(|| {
+                            let mslot = self.canon.math_slot(attr.as_ptr()).ok_or_else(|| {
                                 LiftErr::UnsupportedGlobal {
                                     reason: "unsupported math attr".into(),
                                     watched_epochs: m_eps,
                                 }
                             })?;
-                            StackSlot::Static(StaticSlot::MathFn(idx))
+                            StackSlot::Static(mslot)
                         }
                         StackSlot::Static(StaticSlot::Builtin(BuiltinKind::Float)) => {
                             let fd = CanonicalBuiltins::raw_ptr(&self.canon.float_dict);

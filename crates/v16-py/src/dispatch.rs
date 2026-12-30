@@ -25,7 +25,7 @@ use v16_ir::{
 use crate::ffi_guard;
 use crate::island::{self, DictKeyKind, PyScalar, V16Mutex, VectorcallFn, assert_unlocked};
 use crate::lifter::{
-    CanonicalBuiltins, LiftErr, LiftedFn, MATH_OPS, RetKind, WatchFn, WatchedEpoch,
+    CanonicalBuiltins, LiftErr, LiftedFn, MATH1_OPS, MATH2_OPS, RetKind, WatchFn, WatchedEpoch,
     is_scalar_candidate, lift_function,
 };
 
@@ -286,6 +286,7 @@ fn engine() -> &'static Engine {
         let debug_log =
             env("V16_DEBUG").is_some_and(|s| !matches!(s.as_str(), "" | "0" | "false" | "False"));
         Engine {
+            libm_table: island::system_libm_table(),
             warmup: AtomicU64::new(1),
             type_hints: AtomicBool::new(true),
             compile_fuel: AtomicUsize::new(fuel),
@@ -341,8 +342,11 @@ fn ensure_canon(py: Python<'_>) -> &'static CanonicalBuiltins {
     }
     if let Ok(m) = py.import("math") {
         cb.math_dict = m.getattr("__dict__").ok().map(Bound::unbind);
-        for (i, op) in MATH_OPS.iter().enumerate() {
-            cb.math_funcs[i] = m.getattr(op.attr_name()).ok().map(Bound::unbind);
+        for (i, op) in MATH1_OPS.iter().enumerate() {
+            cb.math1_funcs[i] = m.getattr(op.name()).ok().map(Bound::unbind);
+        }
+        for (i, op) in MATH2_OPS.iter().enumerate() {
+            cb.math2_funcs[i] = m.getattr(op.name()).ok().map(Bound::unbind);
         }
         cb.math_mod = Some(m.unbind().into_any());
     }

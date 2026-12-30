@@ -111,7 +111,11 @@ pub trait TargetIsa {
                 ..
             } => op_ty == ValType::F64,
             PrimOp::Binary { op: bop, .. } => {
-                op_ty == ValType::F64 && matches!(classify_f64_bin(bop), Some(F64Bin::Libm(..)))
+                op_ty == ValType::F64
+                    && matches!(
+                        classify_f64_bin(bop),
+                        Some(F64Bin::Libm(..) | F64Bin::Pow(_))
+                    )
             }
             PrimOp::Param { .. }
             | PrimOp::Constant { .. }

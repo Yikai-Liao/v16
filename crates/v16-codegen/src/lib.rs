@@ -15,7 +15,7 @@ mod x86;
 use v16_ir::{PrimGraph, verify_graph};
 
 pub use a64::AArch64;
-pub use abi::{JitRuntime, LibmTable, STATUS_DEOPT, STATUS_OK, STATUS_SAFEPOINT};
+pub use abi::{JitRuntime, LibmTable, MathStatus, STATUS_DEOPT, STATUS_OK, STATUS_SAFEPOINT};
 pub use isa::{CodegenError, CompiledArtifact, TargetArch, TargetIsa};
 pub use x86::X86_64;
 

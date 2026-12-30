@@ -11,12 +11,12 @@ use exarmo_aarch64::disassemble as a64_disassemble;
 use regalloc2::{
     Allocation, Block, Edit, Function, InstOrEdit, MachineEnv, Output, PReg, PRegSet, RegClass,
 };
-use v16_ir::{BinaryOp, CmpPred, Math1, PrimOp, PrologueCfi, SavedReg, UnaryOp, ValType};
+use v16_ir::{BinaryOp, CmpPred, MathGuard, PrimOp, PrologueCfi, SavedReg, UnaryOp, ValType};
 
 use crate::abi::{
-    F64_EXP_MAX_BITS, F64_I64_MAX_BITS, F64_I64_MIN_BITS, F64Alu, F64Bin,
-    RT_CLEAN_EVAL_BREAKER_OFF, RT_EVAL_BREAKER_PTR_OFF, RT_LIBM_TABLE_OFF, STATUS_DEOPT, STATUS_OK,
-    STATUS_SAFEPOINT, classify_f64_bin, libm1_offset,
+    F64_I64_MAX_BITS, F64_I64_MIN_BITS, F64Alu, F64Bin, RT_CLEAN_EVAL_BREAKER_OFF,
+    RT_EVAL_BREAKER_PTR_OFF, RT_LIBM_TABLE_OFF, STATUS_DEOPT, STATUS_OK, STATUS_SAFEPOINT,
+    classify_f64_bin, libm1_offset,
 };
 use crate::isa::{CodegenError, EmitOutput, TargetArch, TargetIsa, finish_emit};
 use crate::ra::{
@@ -387,6 +387,52 @@ impl<'a> A64Emit<'a> {
         }
     }
 
+    fn emit_math_guard(&mut self, guard: MathGuard) {
+        let chk_exp_max = |em: &mut Self, x: a64::Vec, max_bits: u64| {
+            let ok = em.asm.get_label();
+            em.mov_imm64(x16, max_bits);
+            em.asm.fmov(d31, x16);
+            em.asm.fcmp(x, d31);
+            em.bcond(CondCode::LE, ok);
+            em.fcmp_bits_deopt(x, f64::INFINITY.to_bits(), d31, CondCode::MI);
+            em.asm.bind_label(ok);
+        };
+        match guard {
+            MathGuard::None => {}
+            MathGuard::NonNeg => self.fcmp_bits_deopt(d0, 0, d31, CondCode::MI),
+            MathGuard::GeOne => self.fcmp_bits_deopt(d0, 1.0_f64.to_bits(), d31, CondCode::MI),
+            MathGuard::Pos | MathGuard::GtNegOne => {
+                let bound = if guard == MathGuard::Pos {
+                    0.0_f64
+                } else {
+                    -1.0
+                };
+                self.mov_imm64(x16, bound.to_bits());
+                self.asm.fmov(d31, x16);
+                self.asm.fcmp(d31, d0);
+                self.bcond(CondCode::GE, self.deopt_lbl);
+            }
+            MathGuard::Finite => {
+                self.asm.fabs(d29, d0);
+                self.fcmp_bits_deopt(d29, f64::INFINITY.to_bits(), d31, CondCode::EQ);
+            }
+            MathGuard::Unit | MathGuard::OpenUnit => {
+                self.asm.fabs(d29, d0);
+                let cc = if guard == MathGuard::Unit {
+                    CondCode::GT
+                } else {
+                    CondCode::GE
+                };
+                self.fcmp_bits_deopt(d29, 1.0_f64.to_bits(), d31, cc);
+            }
+            MathGuard::ExpMax(bits) => chk_exp_max(self, d0, bits),
+            MathGuard::AbsExpMax(bits) => {
+                self.asm.fabs(d29, d0);
+                chk_exp_max(self, d29, bits);
+            }
+        }
+    }
+
     fn emit_unary(&mut self, uop: UnaryOp, op_ty: ValType, a: &[Allocation]) {
         match op_ty {
             ValType::I64 => {
@@ -415,17 +461,7 @@ impl<'a> A64Emit<'a> {
                 UnaryOp::Neg => self.asm.fneg(f_reg(a[0]), f_reg(a[1])),
                 UnaryOp::Abs => self.asm.fabs(f_reg(a[0]), f_reg(a[1])),
                 UnaryOp::Math(func) => {
-                    if func == Math1::Sqrt {
-                        self.fcmp_bits_deopt(d0, 0, d31, CondCode::MI);
-                    } else if func == Math1::Exp {
-                        let ok = self.asm.get_label();
-                        self.mov_imm64(x16, F64_EXP_MAX_BITS);
-                        self.asm.fmov(d31, x16);
-                        self.asm.fcmp(d0, d31);
-                        self.bcond(CondCode::LE, ok);
-                        self.fcmp_bits_deopt(d0, f64::INFINITY.to_bits(), d31, CondCode::MI);
-                        self.asm.bind_label(ok);
-                    }
+                    self.emit_math_guard(func.guard());
                     self.call_tbl(libm1_offset(func));
                 }
                 UnaryOp::BitNot => unreachable!("unverified f64 unary {uop:?}"),
@@ -525,6 +561,11 @@ impl<'a> A64Emit<'a> {
                         self.fcmp_bits_deopt(d1, 0, d31, CondCode::EQ);
                     }
                     self.call_tbl(off);
+                }
+                F64Bin::Pow(off) => {
+                    self.call_tbl(off);
+                    self.asm.cbz(x1, self.deopt_lbl);
+                    self.asm.fmov(d0, x0);
                 }
                 F64Bin::Alu(alu) => {
                     let (dst, lhs, rhs) = (f_reg(a[0]), f_reg(a[1]), f_reg(a[2]));

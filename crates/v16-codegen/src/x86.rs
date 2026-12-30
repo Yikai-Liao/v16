@@ -11,12 +11,12 @@ use iced_x86::{Code, Decoder, DecoderOptions, Formatter, IntelFormatter, Mnemoni
 use regalloc2::{
     Allocation, Block, Edit, Function, InstOrEdit, MachineEnv, Output, PReg, PRegSet, RegClass,
 };
-use v16_ir::{BinaryOp, CmpPred, Math1, PrimOp, PrologueCfi, SavedReg, UnaryOp, ValType};
+use v16_ir::{BinaryOp, CmpPred, MathGuard, PrimOp, PrologueCfi, SavedReg, UnaryOp, ValType};
 
 use crate::abi::{
-    F64_EXP_MAX_BITS, F64_I64_MAX_BITS, F64_I64_MIN_BITS, F64Alu, F64Bin,
-    RT_CLEAN_EVAL_BREAKER_OFF, RT_EVAL_BREAKER_PTR_OFF, RT_LIBM_TABLE_OFF, STATUS_DEOPT, STATUS_OK,
-    STATUS_SAFEPOINT, classify_f64_bin, libm1_offset,
+    F64_I64_MAX_BITS, F64_I64_MIN_BITS, F64Alu, F64Bin, RT_CLEAN_EVAL_BREAKER_OFF,
+    RT_EVAL_BREAKER_PTR_OFF, RT_LIBM_TABLE_OFF, STATUS_DEOPT, STATUS_OK, STATUS_SAFEPOINT,
+    classify_f64_bin, libm1_offset,
 };
 use crate::isa::{CodegenError, EmitOutput, TargetArch, TargetIsa, finish_emit};
 use crate::ra::{
@@ -371,6 +371,76 @@ impl X86Emit<'_> {
         }
     }
 
+    fn emit_math_guard(&mut self, guard: MathGuard) {
+        let abs_xmm0 = |em: &mut Self| {
+            em.asm.movsd(XMM14, XMM0);
+            em.asm.pcmpeqd(XMM15, XMM15);
+            em.asm.psrlq(XMM15, 1u8);
+            em.asm.andpd(XMM14, XMM15);
+            XMM14
+        };
+        let chk_exp_max = |em: &mut Self, x: Xmm, max_bits: u64| {
+            let ok = em.asm.get_label();
+            em.ld_f_bits(XMM15, max_bits);
+            em.asm.ucomisd(x, XMM15);
+            em.asm.jbe(ok);
+            em.ld_f_bits(XMM15, f64::INFINITY.to_bits());
+            em.asm.ucomisd(x, XMM15);
+            em.asm.jb(em.deopt_lbl);
+            em.asm.bind_label(ok);
+        };
+        match guard {
+            MathGuard::None => {}
+            MathGuard::NonNeg | MathGuard::Pos => {
+                self.asm.xorpd(XMM15, XMM15);
+                self.asm.ucomisd(XMM15, XMM0);
+                if guard == MathGuard::NonNeg {
+                    self.asm.jnbe(self.deopt_lbl);
+                } else {
+                    self.asm.jnb(self.deopt_lbl);
+                }
+            }
+            MathGuard::GeOne | MathGuard::GtNegOne => {
+                let bound = if guard == MathGuard::GeOne {
+                    1.0_f64
+                } else {
+                    -1.0
+                };
+                self.ld_f_bits(XMM15, bound.to_bits());
+                self.asm.ucomisd(XMM15, XMM0);
+                if guard == MathGuard::GeOne {
+                    self.asm.jnbe(self.deopt_lbl);
+                } else {
+                    self.asm.jnb(self.deopt_lbl);
+                }
+            }
+            MathGuard::Finite => {
+                let ok = self.asm.get_label();
+                let a = abs_xmm0(self);
+                self.ld_f_bits(XMM15, f64::INFINITY.to_bits());
+                self.asm.ucomisd(a, XMM15);
+                self.asm.jp(ok);
+                self.asm.jz(self.deopt_lbl);
+                self.asm.bind_label(ok);
+            }
+            MathGuard::Unit | MathGuard::OpenUnit => {
+                let a = abs_xmm0(self);
+                self.ld_f_bits(XMM15, 1.0_f64.to_bits());
+                self.asm.ucomisd(a, XMM15);
+                if guard == MathGuard::Unit {
+                    self.asm.jnbe(self.deopt_lbl);
+                } else {
+                    self.asm.jnb(self.deopt_lbl);
+                }
+            }
+            MathGuard::ExpMax(bits) => chk_exp_max(self, XMM0, bits),
+            MathGuard::AbsExpMax(bits) => {
+                let a = abs_xmm0(self);
+                chk_exp_max(self, a, bits);
+            }
+        }
+    }
+
     fn emit_unary(&mut self, uop: UnaryOp, op_ty: ValType, a: &[Allocation]) {
         match op_ty {
             ValType::I64 => {
@@ -407,20 +477,7 @@ impl X86Emit<'_> {
                     }
                 }
                 UnaryOp::Math(func) => {
-                    if func == Math1::Sqrt {
-                        self.asm.xorpd(XMM15, XMM15);
-                        self.asm.ucomisd(XMM15, XMM0);
-                        self.asm.jnbe(self.deopt_lbl);
-                    } else if func == Math1::Exp {
-                        let ok = self.asm.get_label();
-                        self.ld_f_bits(XMM15, F64_EXP_MAX_BITS);
-                        self.asm.ucomisd(XMM0, XMM15);
-                        self.asm.jbe(ok);
-                        self.ld_f_bits(XMM15, f64::INFINITY.to_bits());
-                        self.asm.ucomisd(XMM0, XMM15);
-                        self.asm.jb(self.deopt_lbl);
-                        self.asm.bind_label(ok);
-                    }
+                    self.emit_math_guard(func.guard());
                     self.call_tbl(libm1_offset(func));
                 }
                 UnaryOp::BitNot => unreachable!("unverified f64 unary {uop:?}"),
@@ -519,6 +576,12 @@ impl X86Emit<'_> {
                         self.chk_nz_f64(a[2]);
                     }
                     self.call_tbl(off);
+                }
+                F64Bin::Pow(off) => {
+                    self.call_tbl(off);
+                    self.asm.test(RDX, RDX);
+                    self.asm.jz(self.deopt_lbl);
+                    self.asm.movq(XMM0, RAX);
                 }
                 F64Bin::Alu(alu) => {
                     if matches!(alu, F64Alu::Div) {
