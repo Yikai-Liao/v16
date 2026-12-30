@@ -132,6 +132,7 @@ impl Math2 {
         !matches!(self, Self::Pow)
     }
 
+    #[inline]
     pub fn eval_raw(self, x: f64, y: f64) -> f64 {
         match self {
             Self::Hypot => py_hypot_f64(x, y),
@@ -144,7 +145,56 @@ impl Math2 {
 
 /// Computes CPython-compatible `hypot` using Borges, “Algorithm 1014: An Improved
 /// Algorithm for hypot(a, b),” ACM Transactions on Mathematical Software 46(4), 2020.
+#[inline(always)]
 pub fn py_hypot_f64(x: f64, y: f64) -> f64 {
+    const ABS_MASK: u64 = 0x7fff_ffff_ffff_ffff;
+    const EXP_MASK: u64 = 0x7ff0_0000_0000_0000;
+    const MANT_MASK: u64 = 0x000f_ffff_ffff_ffff;
+    const SMALL_BITS: u64 = 0x23d0_0000_0000_0000; // 2^-450
+    const BIG_BITS: u64 = 0x5f30_0000_0000_0000; // 2^500
+    const SPAN_BITS: u64 = BIG_BITS - SMALL_BITS;
+
+    let (mut ax, mut ay) = (x.to_bits() & ABS_MASK, y.to_bits() & ABS_MASK);
+    if ax.wrapping_sub(SMALL_BITS) < SPAN_BITS && ay.wrapping_sub(SMALL_BITS) < SPAN_BITS {
+        if ax < ay {
+            std::mem::swap(&mut ax, &mut ay);
+        }
+        let (a, b) = (f64::from_bits(ax), f64::from_bits(ay));
+        let (a_sq, b_sq) = (a * a, b * b);
+        let s = a.mul_add(a, b_sq);
+        let h = s.sqrt();
+        // Overlap all residual FMAs with fsqrt latency (ILP):
+        let a_lo = a.mul_add(a, -a_sq);
+        let b_lo = b.mul_add(b, -b_sq);
+        let r_ab = ((a_sq - s) + b_sq) + (a_lo + b_lo);
+        // Only 1 FMA after fsqrt:
+        let err = h.mul_add(h, -s) - r_ab;
+        let hb = h.to_bits();
+        let u = f64::from_bits((hb & EXP_MASK) - (52u64 << 52));
+        let hu = h * u;
+        let ae = err.abs();
+        if (hb & MANT_MASK) != 0 {
+            if ae < hu * 0.999 {
+                return h;
+            }
+            if ae > hu * 1.001 {
+                return f64::from_bits(if err > 0.0 { hb - 1 } else { hb + 1 });
+            }
+        }
+        return py_hypot_refine(h, err);
+    }
+    py_hypot_slow(x, y)
+}
+
+#[cold]
+#[inline(never)]
+fn py_hypot_refine(h: f64, err: f64) -> f64 {
+    h - err / (2.0 * h)
+}
+
+#[cold]
+#[inline(never)]
+fn py_hypot_slow(x: f64, y: f64) -> f64 {
     let (mut a, mut b) = (x.abs(), y.abs());
     if a.is_infinite() || b.is_infinite() {
         return f64::INFINITY;
@@ -223,6 +273,29 @@ mod tests {
             0x20b0_0000_0000_0001
         );
         assert_eq!(py_hypot_f64(f64::MAX, f64::MAX), f64::INFINITY);
+        assert_eq!(py_hypot_f64(3.0, 4.0), 5.0);
+        assert_eq!(py_hypot_f64(0.6, 0.8), 1.0);
+        assert_eq!(py_hypot_f64(1.0, 2.0_f64.powi(-26)), 1.0);
+        assert_eq!(py_hypot_f64(1.0, 2.0_f64.powi(-27)), 1.0);
+        assert_eq!(py_hypot_f64(1.0, 2.0_f64.powi(-53)), 1.0);
+        // Exercise the Borges next-down and next-up residual corrections.
+        assert_eq!(
+            py_hypot_f64(
+                f64::from_bits(0x4eae_2564_df60_4448),
+                f64::from_bits(0x4ee8_d581_23b3_b8a8)
+            )
+            .to_bits(),
+            0x4ee8_e7c6_809a_35c9
+        );
+        assert_eq!(
+            py_hypot_f64(
+                f64::from_bits(0x40e2_b901_695f_cc6e),
+                f64::from_bits(0x410a_c54e_b047_8156)
+            )
+            .to_bits(),
+            0x410b_2d45_88ca_c8c6
+        );
+
         let small = f64::from_bits(0x23d0_0000_0000_0000);
         let just_above_tiny_ratio = f64::from_bits(0x2230_0000_0000_0001);
         assert_eq!(
