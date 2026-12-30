@@ -89,6 +89,8 @@ struct LoopFrame {
     header: BlockId,
     body: EntitySet<BlockId>,
     ph: Option<BlockId>,
+    /// Unconditional header-entry prefix block strictly before any exit branch or barrier;
+    /// cleared on `SafepointPoll`, variant `MayDeopt`, `MayRunPython`, `MemWrite`, or non-guard exit.
     prefix_bb: Option<BlockId>,
     undo: Vec<PrimOp>,
 }

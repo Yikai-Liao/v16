@@ -427,3 +427,239 @@ fn branch_same_target_and_numeric_boundaries() {
         assert_eval_eq(&orig, &cg, &[], 16);
     }
 }
+
+#[test]
+fn licm_zero_trip_may_deopt_body_vs_header() {
+    // 1. Invariant `x // 0` inside `body` AFTER `if i < n: body else: exit` MUST NOT hoist.
+    let mut g = PrimGraph::new_i64(2);
+    let (e, n, x) = (g.entry, g.param(g.entry, 0), g.param(g.entry, 1));
+    let z = g.const_i64(e, 0);
+    let one = g.const_i64(e, 1);
+    let hdr = g.add_block();
+    let body = g.add_block();
+    let exit = g.add_block();
+    let i = g.add_block_param(hdr, ValType::I64);
+    g.set_term(
+        e,
+        Terminator::Jump {
+            target: hdr,
+            args: vec![z],
+        },
+    );
+    let cond = g.compare(hdr, CmpPred::Lt, i, n);
+    g.set_term(
+        hdr,
+        Terminator::BranchIf {
+            cond,
+            then_bb: body,
+            then_args: vec![],
+            else_bb: exit,
+            else_args: vec![],
+        },
+    );
+    let _trap = g.binary(body, BinaryOp::FloorDiv, x, z);
+    let ni = g.binary(body, BinaryOp::Add, i, one);
+    g.set_term(
+        body,
+        Terminator::Jump {
+            target: hdr,
+            args: vec![ni],
+        },
+    );
+    g.set_term(exit, Terminator::Return(i));
+
+    let orig = g.clone();
+    assert_eq!(licm(&mut g), 0);
+    let mut opt = orig.clone();
+    let st = optimize_graph(&mut opt);
+    assert_eq!(st.guards_hoisted_licm, 0);
+    assert_eval_eq(&orig, &opt, &[Val::I64(0), Val::I64(5)], 64);
+    assert_eq!(
+        eval_reference(&opt, &[Val::I64(0), Val::I64(5)], 64)
+            .unwrap()
+            .unwrap_single()
+            .to_bits(),
+        0
+    );
+    assert_eq!(
+        eval_reference(&opt, &[Val::I64(2), Val::I64(5)], 64).unwrap_err(),
+        EvalExit::Deopt(1)
+    );
+
+    // 2. Invariant `x // 0` inside `header` BEFORE `if i < n` executes even on n == 0; hoisting
+    // preserves exact Deopt(1) parity on both n == 0 and n == 2.
+    let mut hg = PrimGraph::new_i64(2);
+    let (he, hn, hx) = (hg.entry, hg.param(hg.entry, 0), hg.param(hg.entry, 1));
+    let hz = hg.const_i64(he, 0);
+    let hone = hg.const_i64(he, 1);
+    let hhdr = hg.add_block();
+    let hbody = hg.add_block();
+    let hexit = hg.add_block();
+    let hi = hg.add_block_param(hhdr, ValType::I64);
+    hg.set_term(
+        he,
+        Terminator::Jump {
+            target: hhdr,
+            args: vec![hz],
+        },
+    );
+    let _htrap = hg.binary(hhdr, BinaryOp::FloorDiv, hx, hz);
+    let hcond = hg.compare(hhdr, CmpPred::Lt, hi, hn);
+    hg.set_term(
+        hhdr,
+        Terminator::BranchIf {
+            cond: hcond,
+            then_bb: hbody,
+            then_args: vec![],
+            else_bb: hexit,
+            else_args: vec![],
+        },
+    );
+    let hni = hg.binary(hbody, BinaryOp::Add, hi, hone);
+    hg.set_term(
+        hbody,
+        Terminator::Jump {
+            target: hhdr,
+            args: vec![hni],
+        },
+    );
+    hg.set_term(hexit, Terminator::Return(hi));
+
+    let horig = hg.clone();
+    let mut hopt = horig.clone();
+    let hst = optimize_graph(&mut hopt);
+    assert_eq!(hst.guards_hoisted_licm, 1);
+    assert_eq!(verify_graph(&hopt), Ok(()));
+    for n_val in [0, 2] {
+        assert_eval_eq(&horig, &hopt, &[Val::I64(n_val), Val::I64(5)], 64);
+        assert_eq!(
+            eval_reference(&hopt, &[Val::I64(n_val), Val::I64(5)], 64).unwrap_err(),
+            EvalExit::Deopt(1)
+        );
+    }
+}
+
+#[test]
+fn trampoline_forwarding_cycles_terminate_and_verify() {
+    // 3-block forwarding cycle with swapped params + dual entries, plus lead-in chain.
+    let mut g = PrimGraph::new_i64(2);
+    let (e, a, b) = (g.entry, g.param(g.entry, 0), g.param(g.entry, 1));
+    let z = g.const_i64(e, 0);
+    let t0 = g.add_block();
+    let t1 = g.add_block();
+    let t2 = g.add_block();
+    let t3 = g.add_block();
+    let (p0a, p0b) = (
+        g.add_block_param(t0, ValType::I64),
+        g.add_block_param(t0, ValType::I64),
+    );
+    let (p1a, p1b) = (
+        g.add_block_param(t1, ValType::I64),
+        g.add_block_param(t1, ValType::I64),
+    );
+    let (p2a, p2b) = (
+        g.add_block_param(t2, ValType::I64),
+        g.add_block_param(t2, ValType::I64),
+    );
+    let (p3a, p3b) = (
+        g.add_block_param(t3, ValType::I64),
+        g.add_block_param(t3, ValType::I64),
+    );
+    let c = g.compare(e, CmpPred::Lt, a, z);
+    g.set_term(
+        e,
+        Terminator::BranchIf {
+            cond: c,
+            then_bb: t0,
+            then_args: vec![a, b],
+            else_bb: t2,
+            else_args: vec![b, a],
+        },
+    );
+    g.set_term(
+        t0,
+        Terminator::Jump {
+            target: t1,
+            args: vec![p0a, p0b],
+        },
+    );
+    g.set_term(
+        t1,
+        Terminator::Jump {
+            target: t2,
+            args: vec![p1b, p1a],
+        },
+    );
+    g.set_term(
+        t2,
+        Terminator::Jump {
+            target: t3,
+            args: vec![p2b, p2a],
+        },
+    );
+    g.set_term(
+        t3,
+        Terminator::Jump {
+            target: t1,
+            args: vec![p3a, p3b],
+        },
+    );
+
+    let orig = g.clone();
+    assert_eq!(verify_graph(&orig), Ok(()));
+    assert!(prune_cfg(&mut g));
+    assert_eq!(verify_graph(&g), Ok(()));
+    let mut opt = orig.clone();
+    let _ = optimize_graph(&mut opt);
+    assert_eq!(verify_graph(&opt), Ok(()));
+    for args in [[Val::I64(-1), Val::I64(2)], [Val::I64(1), Val::I64(2)]] {
+        assert_eval_eq(&orig, &g, &args, 64);
+        assert_eval_eq(&orig, &opt, &args, 64);
+        assert_eq!(
+            eval_reference(&opt, &args, 64).unwrap_err(),
+            EvalExit::StepLimit
+        );
+    }
+
+    // 2-block forwarding cycle entered via a lead-in trampoline.
+    let mut g2 = PrimGraph::new_i64(1);
+    let (e2, x) = (g2.entry, g2.param(g2.entry, 0));
+    let lead = g2.add_block();
+    let c1 = g2.add_block();
+    let c2 = g2.add_block();
+    let pl = g2.add_block_param(lead, ValType::I64);
+    let pc1 = g2.add_block_param(c1, ValType::I64);
+    let pc2 = g2.add_block_param(c2, ValType::I64);
+    g2.set_term(
+        e2,
+        Terminator::Jump {
+            target: lead,
+            args: vec![x],
+        },
+    );
+    g2.set_term(
+        lead,
+        Terminator::Jump {
+            target: c1,
+            args: vec![pl],
+        },
+    );
+    g2.set_term(
+        c1,
+        Terminator::Jump {
+            target: c2,
+            args: vec![pc1],
+        },
+    );
+    g2.set_term(
+        c2,
+        Terminator::Jump {
+            target: c1,
+            args: vec![pc2],
+        },
+    );
+    let orig2 = g2.clone();
+    assert!(prune_cfg(&mut g2));
+    assert_eq!(verify_graph(&g2), Ok(()));
+    assert_eval_eq(&orig2, &g2, &[Val::I64(7)], 32);
+}
