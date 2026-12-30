@@ -69,7 +69,6 @@ pub struct RaFunc {
     operands: Vec<Vec<Operand>>,
     clobbers: Vec<PRegSet>,
     blocks: Vec<RaBlock>,
-    debug_labels: Vec<(VReg, Inst, Inst, u32)>,
     entry: Block,
     num_vregs: usize,
 }
@@ -419,20 +418,12 @@ impl RaFunc {
                 blocks[s.index()].preds.push(Block::new(b));
             }
         }
-        let end_inst = Inst::new(insts.len());
-        let debug_labels = (0..nv)
-            .map(|i| {
-                let vr_i = VReg::new(i, reg_class(graph.value_types[ValueId::new(i)]));
-                (vr_i, Inst::new(0), end_inst, i as u32)
-            })
-            .collect();
         Self {
             insts,
             needs_rt,
             operands,
             clobbers,
             blocks,
-            debug_labels,
             entry: Block::new(graph.entry.index()),
             num_vregs: nv,
         }
@@ -486,7 +477,7 @@ impl Function for RaFunc {
         self.num_vregs
     }
     fn debug_value_labels(&self) -> &[(VReg, Inst, Inst, u32)] {
-        &self.debug_labels
+        &[]
     }
     fn spillslot_size(&self, _: RegClass) -> usize {
         1
@@ -526,16 +517,12 @@ pub(crate) fn compute_layout(func: &RaFunc, out: &Output) -> (Vec<usize>, Vec<Op
     (redir, next_bb)
 }
 
-/// Count distinct virtual registers assigned any stack [`regalloc2::SpillSlot`] across their live ranges.
+/// Count stack-spill stores emitted by `regalloc2` (avoids quadratic `debug_value_labels` tracking).
 pub(crate) fn count_spilled_vregs(out: &Output) -> u32 {
-    let (mut count, mut last) = (0u32, None);
-    for &(label, _, _, alloc) in &out.debug_locations {
-        if alloc.is_stack() && last != Some(label) {
-            last = Some(label);
-            count += 1;
-        }
-    }
-    count
+    out.edits
+        .iter()
+        .filter(|&&(_, Edit::Move { from, to })| !from.is_stack() && to.is_stack())
+        .count() as u32
 }
 
 pub(crate) fn used_callee_saves(
