@@ -1,30 +1,39 @@
 // SPDX-License-Identifier: MIT
 //! Exhaustive verification suite for orthogonal `v16-ir` + dual-ISA `v16-codegen`.
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use proptest::prelude::*;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use v16_codegen::{JitRuntime, LibmTable, STATUS_DEOPT, STATUS_OK, STATUS_SAFEPOINT};
 use v16_codegen::{TargetArch, compile_graph};
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use v16_codepool::CodePool;
 use v16_ir::{
     BinaryOp, CmpPred, OpCategory, OpEffect, PRIM_OP_NAMES, PrimGraph, PrimOp, Terminator, ValType,
     verify_graph,
 };
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use v16_ir::{EvalExit, EvalVal, Math1, Math2, UnaryOp, Val, eval_reference};
 
-#[cfg(target_arch = "x86_64")]
-fn run_x86(g: &PrimGraph, args: &[Val], rt: &JitRuntime) -> (i32, u64) {
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn compile_dual_host(g: &PrimGraph) -> v16_codegen::CompiledArtifact {
     let x86_art = compile_graph(g, TargetArch::X86_64).expect("x86_64 compile");
-    let _a64_art = compile_graph(g, TargetArch::AArch64).expect("aarch64 compile");
+    let a64_art = compile_graph(g, TargetArch::AArch64).expect("aarch64 compile");
+    match TargetArch::host().expect("supported 64-bit host") {
+        TargetArch::X86_64 => x86_art,
+        TargetArch::AArch64 => a64_art,
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn run_host(g: &PrimGraph, args: &[Val], rt: &JitRuntime) -> (i32, u64) {
+    let host_art = compile_dual_host(g);
     let pool = CodePool::new();
     let unit = pool
-        .allocate(x86_art.code(), x86_art.prologue_cfi().cloned(), None)
+        .allocate(host_art.code(), host_art.prologue_cfi().cloned(), None)
         .expect("seal");
     let raw_args: Vec<u64> = args.iter().map(|v| v.to_bits()).collect();
     let mut out_bits = 0xDEAD_BEEF_CAFE_BABEu64;
@@ -35,7 +44,7 @@ fn run_x86(g: &PrimGraph, args: &[Val], rt: &JitRuntime) -> (i32, u64) {
     (st, out_bits)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn assert_matches_ref(g: &PrimGraph, args: &[Val], step_limit: usize) {
     let eb = 0usize;
     let tbl = LibmTable::default();
@@ -44,7 +53,7 @@ fn assert_matches_ref(g: &PrimGraph, args: &[Val], step_limit: usize) {
         clean_eval_breaker: 0,
         libm_table: &tbl,
     };
-    let (st, bits) = run_x86(g, args, &rt);
+    let (st, bits) = run_host(g, args, &rt);
     match eval_reference(g, args, step_limit) {
         Ok(val) => {
             let exp = val.unwrap_single();
@@ -268,7 +277,7 @@ fn verify_graph_rejects_invalid_cfgs() {
     assert!(verify_graph(&g).is_err());
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn exhaustive_int_ops_edge_cases_differential_dual_isa() {
     let vals = [
@@ -327,10 +336,9 @@ fn exhaustive_int_ops_edge_cases_differential_dual_isa() {
         libm_table: &tbl,
     };
     let check_all_2 = |g: &PrimGraph, rhs_vals: &[i64]| {
-        let xa = compile_graph(g, TargetArch::X86_64).expect("x86");
-        let _aa = compile_graph(g, TargetArch::AArch64).expect("a64");
+        let host_art = compile_dual_host(g);
         let unit = pool
-            .allocate(xa.code(), xa.prologue_cfi().cloned(), None)
+            .allocate(host_art.code(), host_art.prologue_cfi().cloned(), None)
             .expect("seal");
         // SAFETY: `unit` remains live and compiled code obeys the declared C ABI.
         let f: extern "C" fn(*const u64, *const JitRuntime, *mut u64) -> i32 =
@@ -378,7 +386,7 @@ fn exhaustive_int_ops_edge_cases_differential_dual_isa() {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn exhaustive_f64_libm_and_conv_edge_cases() {
     let fs = [
@@ -408,10 +416,9 @@ fn exhaustive_f64_libm_and_conv_edge_cases() {
         libm_table: &tbl,
     };
     let chk = |g: &PrimGraph, cases: &[Vec<Val>]| {
-        let xa = compile_graph(g, TargetArch::X86_64).expect("x86");
-        let _aa = compile_graph(g, TargetArch::AArch64).expect("a64");
+        let host_art = compile_dual_host(g);
         let unit = pool
-            .allocate(xa.code(), xa.prologue_cfi().cloned(), None)
+            .allocate(host_art.code(), host_art.prologue_cfi().cloned(), None)
             .expect("seal");
         // SAFETY: `unit` remains live and compiled code obeys the declared C ABI.
         let f: extern "C" fn(*const u64, *const JitRuntime, *mut u64) -> i32 =
@@ -540,7 +547,7 @@ fn exhaustive_f64_libm_and_conv_edge_cases() {
     );
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn multi_block_cfg_fib_gcd_nested_if_and_loop_swap_cycle() {
     // 1. Fibonacci loop: (a, b) = (b, a + b)
@@ -796,11 +803,11 @@ fn multi_block_cfg_fib_gcd_nested_if_and_loop_swap_cycle() {
     assert_matches_ref(&frot, &[Val::I64(7)], 10_000);
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 static TRIP_BREAKER: AtomicUsize = AtomicUsize::new(0);
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 static TRIP_COUNT: AtomicUsize = AtomicUsize::new(0);
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 extern "C" fn trip_sin(x: f64) -> f64 {
     let n = TRIP_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 5 {
@@ -809,7 +816,7 @@ extern "C" fn trip_sin(x: f64) -> f64 {
     x.sin()
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn safepoint_poll_exits_mid_loop() {
     let mut g = PrimGraph::new_i64(1);
@@ -864,7 +871,7 @@ fn safepoint_poll_exits_mid_loop() {
         clean_eval_breaker: 0,
         libm_table: &tbl_ok,
     };
-    let (st_ok, bits_ok) = run_x86(&g, &[Val::I64(20)], &rt_ok);
+    let (st_ok, bits_ok) = run_host(&g, &[Val::I64(20)], &rt_ok);
     assert_eq!(st_ok, STATUS_OK);
     assert_eq!(
         bits_ok,
@@ -886,16 +893,14 @@ fn safepoint_poll_exits_mid_loop() {
         clean_eval_breaker: 0,
         libm_table: &tbl_trip,
     };
-    let (st_sp, _) = run_x86(&g, &[Val::I64(1000)], &rt_trip);
+    let (st_sp, _) = run_host(&g, &[Val::I64(1000)], &rt_trip);
     assert_eq!(st_sp, STATUS_SAFEPOINT);
     assert_eq!(TRIP_COUNT.load(Ordering::Relaxed), 5);
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn callee_saved_poison_canary_and_libm_loop_sp_alignment() {
-    use asmkit::{Arch, CodeBuffer, Environment, x86::*};
-
     // Wide loop keeps many GPRs live across libm::sqrt + libm::sin calls.
     let mut g = PrimGraph::new_i64(4);
     let e = g.entry;
@@ -995,54 +1000,154 @@ fn callee_saved_poison_canary_and_libm_loop_sp_alignment() {
         "x86_64 libm loop must pin rt in r15: {:?}",
         x86_cfi.saved_regs
     );
+    let host_art = match TargetArch::host().expect("supported host") {
+        TargetArch::X86_64 => art,
+        TargetArch::AArch64 => a64,
+    };
     let pool = CodePool::new();
     let jit = pool
-        .allocate(art.code(), art.prologue_cfi().cloned(), None)
+        .allocate(host_art.code(), host_art.prologue_cfi().cloned(), None)
         .expect("seal");
 
-    let mut buf = CodeBuffer::new(Environment::new(Arch::X64));
-    let mut asm = Assembler::new(&mut buf);
-    let (fail, done) = (asm.get_label(), asm.get_label());
-    const MAGICS: [(Gpq, u64); 5] = [
-        (RBX, 0x1111_2222_3333_4444),
-        (R12, 0x5555_6666_7777_8888),
-        (R13, 0x9999_AAAA_BBBB_CCCC),
-        (R14, 0xDDDD_EEEE_F00D_CAFE),
-        (R15, 0xDEAD_BEEF_1234_5678),
-    ];
-    asm.push(RBP);
-    asm.mov(RBP, RSP);
-    for (r, _) in MAGICS {
-        asm.push(r);
-    }
-    asm.push(R8); // save out_bad; 1+5+1+ret = 8 qwords -> rsp % 16 == 0!
-    for (r, m) in MAGICS {
-        asm.mov(r, m as i64);
-    }
-    asm.mov(RAX, RCX);
-    asm.call(RAX);
-    asm.pop(R8);
-    asm.lea(R11, qword_ptr(RBP, -40));
-    asm.cmp(RSP, R11);
-    asm.jnz(fail);
-    for (r, m) in MAGICS {
-        asm.mov(R11, m as i64);
-        asm.cmp(r, R11);
+    #[cfg(target_arch = "x86_64")]
+    let wrap = {
+        use asmkit::{Arch, CodeBuffer, Environment, x86::*};
+        let mut buf = CodeBuffer::new(Environment::new(Arch::X64));
+        let mut asm = Assembler::new(&mut buf);
+        let (fail, done) = (asm.get_label(), asm.get_label());
+        const MAGICS: [(Gpq, u64); 5] = [
+            (RBX, 0x1111_2222_3333_4444),
+            (R12, 0x5555_6666_7777_8888),
+            (R13, 0x9999_AAAA_BBBB_CCCC),
+            (R14, 0xDDDD_EEEE_F00D_CAFE),
+            (R15, 0xDEAD_BEEF_1234_5678),
+        ];
+        asm.push(RBP);
+        asm.mov(RBP, RSP);
+        for (r, _) in MAGICS {
+            asm.push(r);
+        }
+        asm.push(R8); // save out_bad; 1+5+1+ret = 8 qwords -> rsp % 16 == 0!
+        for (r, m) in MAGICS {
+            asm.mov(r, m as i64);
+        }
+        asm.mov(RAX, RCX);
+        asm.call(RAX);
+        asm.pop(R8);
+        asm.lea(R11, qword_ptr(RBP, -40));
+        asm.cmp(RSP, R11);
         asm.jnz(fail);
-    }
-    asm.mov(qword_ptr(R8, 0), 0i32);
-    asm.jmp(done);
-    asm.bind_label(fail);
-    asm.mov(qword_ptr(R8, 0), 1i32);
-    asm.bind_label(done);
-    for (r, _) in MAGICS.iter().rev() {
-        asm.pop(*r);
-    }
-    asm.pop(RBP);
-    asm.ret();
-    let wrap = pool
-        .allocate(buf.finish().unwrap().data(), None, None)
-        .expect("wrap");
+        for (r, m) in MAGICS {
+            asm.mov(R11, m as i64);
+            asm.cmp(r, R11);
+            asm.jnz(fail);
+        }
+        asm.mov(qword_ptr(R8, 0), 0i32);
+        asm.jmp(done);
+        asm.bind_label(fail);
+        asm.mov(qword_ptr(R8, 0), 1i32);
+        asm.bind_label(done);
+        for (r, _) in MAGICS.iter().rev() {
+            asm.pop(*r);
+        }
+        asm.pop(RBP);
+        asm.ret();
+        pool.allocate(buf.finish().unwrap().data(), None, None)
+            .expect("wrap")
+    };
+
+    #[cfg(target_arch = "aarch64")]
+    let wrap = {
+        use asmkit::aarch64::*;
+        use asmkit::{Arch, CodeBuffer, CondCode, Environment, OperandCast};
+        fn mov64(asm: &mut Assembler<'_>, dst: Gp, val: u64) {
+            asm.movz_3(dst, imm((val & 0xFFFF) as i64), imm(0));
+            for shift in [16i64, 32, 48] {
+                asm.movk_3(dst, imm(((val >> shift) & 0xFFFF) as i64), imm(shift));
+            }
+        }
+        let mut buf = CodeBuffer::new(Environment::new(Arch::AArch64));
+        let mut asm = Assembler::new(&mut buf);
+        let (fail, done) = (asm.get_label(), asm.get_label());
+        const X_MAGICS: [(u32, u64); 10] = [
+            (19, 0x1111_2222_3333_4419),
+            (20, 0x1111_2222_3333_4420),
+            (21, 0x1111_2222_3333_4421),
+            (22, 0x1111_2222_3333_4422),
+            (23, 0x1111_2222_3333_4423),
+            (24, 0x1111_2222_3333_4424),
+            (25, 0x1111_2222_3333_4425),
+            (26, 0x1111_2222_3333_4426),
+            (27, 0x1111_2222_3333_4427),
+            (28, 0x1111_2222_3333_4428),
+        ];
+        const D_MAGICS: [(u32, u64); 8] = [
+            (8, 0x4009_21FB_5444_2D08),
+            (9, 0x4009_21FB_5444_2D09),
+            (10, 0x4009_21FB_5444_2D10),
+            (11, 0x4009_21FB_5444_2D11),
+            (12, 0x4009_21FB_5444_2D12),
+            (13, 0x4009_21FB_5444_2D13),
+            (14, 0x4009_21FB_5444_2D14),
+            (15, 0x4009_21FB_5444_2D15),
+        ];
+        asm.stp(x29, x30, ptr_pre(sp, -16));
+        asm.mov(x29, sp);
+        asm.sub(sp, sp, imm(160));
+        for (i, &(r, _)) in X_MAGICS.iter().enumerate() {
+            asm.str(x(r), ptr(sp, (i * 8) as i32));
+        }
+        for (i, &(r, _)) in D_MAGICS.iter().enumerate() {
+            asm.str(d(r), ptr(sp, (80 + i * 8) as i32));
+        }
+        asm.str(x4, ptr(sp, 144));
+        asm.mov(x9, sp);
+        asm.str(x9, ptr(sp, 152));
+        for &(r, m) in &X_MAGICS {
+            mov64(&mut asm, x(r), m);
+        }
+        for &(r, m) in &D_MAGICS {
+            mov64(&mut asm, x16, m);
+            asm.fmov(d(r), x16);
+        }
+        asm.blr(x3);
+        asm.mov(x10, x0);
+        asm.mov(x9, sp);
+        asm.ldr(x11, ptr(sp, 152));
+        asm.cmp(x9, x11);
+        asm.emit_n(InstId::B.with_cc(CondCode::NE), &[fail.as_operand()]);
+        for &(r, m) in &X_MAGICS {
+            mov64(&mut asm, x16, m);
+            asm.cmp(x(r), x16);
+            asm.emit_n(InstId::B.with_cc(CondCode::NE), &[fail.as_operand()]);
+        }
+        for &(r, m) in &D_MAGICS {
+            mov64(&mut asm, x16, m);
+            asm.fmov(x17, d(r));
+            asm.cmp(x17, x16);
+            asm.emit_n(InstId::B.with_cc(CondCode::NE), &[fail.as_operand()]);
+        }
+        asm.ldr(x4, ptr(sp, 144));
+        asm.str(xzr, ptr(x4, 0));
+        asm.b(done);
+        asm.bind_label(fail);
+        asm.ldr(x4, ptr(sp, 144));
+        asm.movz(x16, imm(1));
+        asm.str(x16, ptr(x4, 0));
+        asm.bind_label(done);
+        asm.mov(x0, x10);
+        for (i, &(r, _)) in D_MAGICS.iter().enumerate().rev() {
+            asm.ldr(d(r), ptr(sp, (80 + i * 8) as i32));
+        }
+        for (i, &(r, _)) in X_MAGICS.iter().enumerate().rev() {
+            asm.ldr(x(r), ptr(sp, (i * 8) as i32));
+        }
+        asm.add(sp, sp, imm(160));
+        asm.ldp(x29, x30, ptr_post(sp, 16));
+        asm.ret(x30);
+        pool.allocate(buf.finish().unwrap().data(), None, None)
+            .expect("wrap")
+    };
 
     let args = [6u64, 5, 7, 11];
     let (eb, tbl) = (0usize, LibmTable::default());
@@ -1070,7 +1175,7 @@ fn callee_saved_poison_canary_and_libm_loop_sp_alignment() {
     assert_eq!(out_bits, exp.to_bits());
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn arb_cfg_graph() -> impl Strategy<Value = (PrimGraph, [Val; 4])> {
     let iop = prop_oneof![
         Just(BinaryOp::Add),
@@ -1193,16 +1298,15 @@ fn arb_cfg_graph() -> impl Strategy<Value = (PrimGraph, [Val; 4])> {
         })
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(250))]
     #[test]
     fn random_multi_block_cfg_differential_dual_isa((graph, args) in arb_cfg_graph()) {
         verify_graph(&graph).expect("verify_graph");
-        let x86_art = compile_graph(&graph, TargetArch::X86_64).expect("x86_64 compile");
-        let _a64_art = compile_graph(&graph, TargetArch::AArch64).expect("aarch64 compile");
+        let host_art = compile_dual_host(&graph);
         let pool = CodePool::new();
-        let unit = pool.allocate(x86_art.code(), x86_art.prologue_cfi().cloned(), None).expect("seal");
+        let unit = pool.allocate(host_art.code(), host_art.prologue_cfi().cloned(), None).expect("seal");
         let eb = 0usize;
         let tbl = LibmTable::default();
         let rt = JitRuntime { eval_breaker_ptr: &eb, clean_eval_breaker: 0, libm_table: &tbl };
@@ -1640,5 +1744,224 @@ fn compiled_artifact_seal_rejects_invalid_nop_and_truncated_dual_isa() {
             dis_err.is_err(),
             "a64 disasm accepted {label}: {bytes:02x?}"
         );
+    }
+}
+
+/// Regression class detector for `fold_i64_imm` compare operand flip (materialized AND fused)
+/// across all 6 predicates, LHS vs RHS constant positions, and ISA immediate boundaries.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn compare_const_fold_lhs_rhs_and_boundaries_differential_dual_isa() {
+    let preds = [
+        CmpPred::Eq,
+        CmpPred::Ne,
+        CmpPred::Lt,
+        CmpPred::Le,
+        CmpPred::Gt,
+        CmpPred::Ge,
+    ];
+    let consts = [
+        i64::from(i32::MIN),
+        -4096,
+        -4095,
+        -1,
+        0,
+        1,
+        4095,
+        4096,
+        i64::from(i32::MAX),
+    ];
+    for pred in preds {
+        for &c in &consts {
+            let probes = [
+                c.saturating_sub(1),
+                c,
+                c.saturating_add(1),
+                i64::MIN,
+                i64::MAX,
+            ];
+            for const_on_lhs in [false, true] {
+                // Materialized Compare (Return(cond)).
+                let mut gm = PrimGraph::new_i64(1);
+                let em = gm.entry;
+                let x = gm.param(em, 0);
+                let cv = gm.const_i64(em, c);
+                let cond = if const_on_lhs {
+                    gm.compare(em, pred, cv, x)
+                } else {
+                    gm.compare(em, pred, x, cv)
+                };
+                gm.set_term(em, Terminator::Return(cond));
+                for p in probes {
+                    assert_matches_ref(&gm, &[Val::I64(p)], 100);
+                }
+
+                // Fused BranchIf(cond).
+                let mut gf = PrimGraph::new_i64(1);
+                let ef = gf.entry;
+                let fx = gf.param(ef, 0);
+                let fcv = gf.const_i64(ef, c);
+                let fcond = if const_on_lhs {
+                    gf.compare(ef, pred, fcv, fx)
+                } else {
+                    gf.compare(ef, pred, fx, fcv)
+                };
+                let tb = gf.add_block();
+                let eb = gf.add_block();
+                let one = gf.const_i64(tb, 1);
+                let zero = gf.const_i64(eb, 0);
+                gf.set_term(
+                    ef,
+                    Terminator::BranchIf {
+                        cond: fcond,
+                        then_bb: tb,
+                        then_args: vec![],
+                        else_bb: eb,
+                        else_args: vec![],
+                    },
+                );
+                gf.set_term(tb, Terminator::Return(one));
+                gf.set_term(eb, Terminator::Return(zero));
+                for p in probes {
+                    assert_matches_ref(&gf, &[Val::I64(p)], 100);
+                }
+            }
+        }
+    }
+}
+
+/// Regression class detector for `compute_layout` pure-jump cycles and ascending/descending chains.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn layout_pure_jump_cycles_and_chains_dual_isa() {
+    // 1. Exact 5-block cycle: b0 -> branch(c, b1, b4); b1 -> b2; b2 -> b3; b3 -> b2; b4 -> ret 0.
+    let mut g = PrimGraph::new_i64(1);
+    let b0 = g.entry;
+    let p = g.param(b0, 0);
+    let z = g.const_i64(b0, 0);
+    let b1 = g.add_block();
+    let b2 = g.add_block();
+    let b3 = g.add_block();
+    let b4 = g.add_block();
+    let cond = g.compare(b0, CmpPred::Ne, p, z);
+    g.set_term(
+        b0,
+        Terminator::BranchIf {
+            cond,
+            then_bb: b1,
+            then_args: vec![],
+            else_bb: b4,
+            else_args: vec![],
+        },
+    );
+    g.set_term(
+        b1,
+        Terminator::Jump {
+            target: b2,
+            args: vec![],
+        },
+    );
+    g.set_term(
+        b2,
+        Terminator::Jump {
+            target: b3,
+            args: vec![],
+        },
+    );
+    g.set_term(
+        b3,
+        Terminator::Jump {
+            target: b2,
+            args: vec![],
+        },
+    );
+    g.set_term(b4, Terminator::Return(z));
+    verify_graph(&g).expect("verify 5-block cycle");
+    assert_matches_ref(&g, &[Val::I64(0)], 100);
+
+    // 2. Ascending chain b1 -> b2 -> b3 -> b4 and descending chain b3 -> b2 -> b1 -> b4.
+    for ascending in [true, false] {
+        let mut gc = PrimGraph::new_i64(1);
+        let e = gc.entry;
+        let p = gc.param(e, 0);
+        let b1 = gc.add_block();
+        let b2 = gc.add_block();
+        let b3 = gc.add_block();
+        let b4 = gc.add_block();
+        let (first, second, third) = if ascending {
+            (b1, b2, b3)
+        } else {
+            (b3, b2, b1)
+        };
+        let z = gc.const_i64(e, 0);
+        let cond = gc.compare(e, CmpPred::Gt, p, z);
+        gc.set_term(
+            e,
+            Terminator::BranchIf {
+                cond,
+                then_bb: first,
+                then_args: vec![],
+                else_bb: b4,
+                else_args: vec![],
+            },
+        );
+        gc.set_term(
+            first,
+            Terminator::Jump {
+                target: second,
+                args: vec![],
+            },
+        );
+        gc.set_term(
+            second,
+            Terminator::Jump {
+                target: third,
+                args: vec![],
+            },
+        );
+        gc.set_term(
+            third,
+            Terminator::Jump {
+                target: b4,
+                args: vec![],
+            },
+        );
+        gc.set_term(b4, Terminator::Return(p));
+        verify_graph(&gc).expect("verify chain");
+        assert_matches_ref(&gc, &[Val::I64(42)], 100);
+        assert_matches_ref(&gc, &[Val::I64(-7)], 100);
+    }
+
+    // 3. 1-block self-loop and 2-block pure-jump cycle compile cleanly on both ISAs.
+    for cycle_len in [1usize, 2] {
+        let mut gy = PrimGraph::new_i64(1);
+        let e = gy.entry;
+        let p = gy.param(e, 0);
+        let z = gy.const_i64(e, 0);
+        let exit = gy.add_block();
+        let nodes: Vec<_> = (0..cycle_len).map(|_| gy.add_block()).collect();
+        let cond = gy.compare(e, CmpPred::Ne, p, z);
+        gy.set_term(
+            e,
+            Terminator::BranchIf {
+                cond,
+                then_bb: nodes[0],
+                then_args: vec![],
+                else_bb: exit,
+                else_args: vec![],
+            },
+        );
+        for i in 0..cycle_len {
+            gy.set_term(
+                nodes[i],
+                Terminator::Jump {
+                    target: nodes[(i + 1) % cycle_len],
+                    args: vec![],
+                },
+            );
+        }
+        gy.set_term(exit, Terminator::Return(z));
+        verify_graph(&gy).expect("verify small cycle");
+        assert_matches_ref(&gy, &[Val::I64(0)], 100);
     }
 }
