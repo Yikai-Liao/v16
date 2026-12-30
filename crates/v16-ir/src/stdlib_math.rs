@@ -143,6 +143,17 @@ impl Math2 {
 }
 
 /// Bit-exact 0-ULP port of CPython 3.15 `Modules/mathmodule.c::vector_norm` for 2 args.
+#[inline(always)]
+fn two_sq(a: f64) -> (f64, f64) {
+    const SPLIT: f64 = 134_217_729.0;
+    let p = SPLIT * a;
+    let hi = p - (p - a);
+    let lo = a - hi;
+    let sq = a * a;
+    let err = ((hi * hi - sq) + 2.0 * hi * lo) + lo * lo;
+    (sq, err)
+}
+
 pub fn py_hypot_f64(x: f64, y: f64) -> f64 {
     let (ax, ay) = (x.abs(), y.abs());
     if ax.is_infinite() || ay.is_infinite() {
@@ -169,17 +180,15 @@ pub fn py_hypot_f64(x: f64, y: f64) -> f64 {
     let (mut hi, mut lo1, mut lo2) = (1.0_f64, 0.0_f64, 0.0_f64);
     for v in [ax, ay] {
         let sv = v * scale;
-        let sq = sv * sv;
-        let err = sv.mul_add(sv, -sq);
+        let (sq, err) = two_sq(sv);
         let hi_old = hi;
         hi += sq;
         lo1 += (hi_old - hi) + sq;
         lo2 += err;
     }
     let h = ((hi - 1.0) + (lo1 + lo2)).sqrt();
-    let nh = -h;
-    let r2 = nh * h;
-    let r2_err = nh.mul_add(h, -r2);
+    let (h2, h2_err) = two_sq(h);
+    let (r2, r2_err) = (-h2, -h2_err);
     let hi2 = hi + r2;
     lo1 += (hi - hi2) + r2;
     lo2 += r2_err;
