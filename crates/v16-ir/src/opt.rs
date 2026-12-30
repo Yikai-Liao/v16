@@ -34,6 +34,27 @@ fn val_c(v: Val) -> ConstVal {
     }
 }
 
+fn is_pure_in_ctx(g: &PrimGraph, cs: &SecondaryMap<ValueId, Option<ConstVal>>, op: PrimOp) -> bool {
+    if is_pure(g, op) {
+        return true;
+    }
+    let PrimOp::Binary { op: bop, lhs, rhs } = op else {
+        return false;
+    };
+    match (g.value_types[lhs], bop, cs[rhs]) {
+        (ValType::I64, BinaryOp::FloorDiv | BinaryOp::Mod, Some(ConstVal::I64(c))) => {
+            c != 0 && c != -1
+        }
+        (ValType::I64, BinaryOp::Shr, Some(ConstVal::I64(c))) => (0..64).contains(&c),
+        (
+            ValType::F64,
+            BinaryOp::Div | BinaryOp::FloorDiv | BinaryOp::Mod,
+            Some(ConstVal::F64(c)),
+        ) => f64::from_bits(c) != 0.0,
+        _ => false,
+    }
+}
+
 fn fold_eval(
     g: &PrimGraph,
     op: PrimOp,
@@ -252,7 +273,7 @@ impl ElabCtx {
                     }
                     continue;
                 }
-                if is_pure(g, op) {
+                if is_pure_in_ctx(g, &self.cs, op) {
                     let inserted = if self.mode & GVN != 0 {
                         if let Some(&prev) = self.env.get(&op) {
                             (self.rep[v], self.changed) = (Some(prev), true);
@@ -283,7 +304,7 @@ impl ElabCtx {
                     }
                 }
             }
-            if !is_pure(g, op) && self.mode & LICM != 0 {
+            if !is_pure_in_ctx(g, &self.cs, op) && self.mode & LICM != 0 {
                 let mut hoisted = false;
                 for k in 0..self.stack.len() {
                     if self.stack[k].prefix_bb != Some(bb) {

@@ -387,7 +387,8 @@ impl X86Emit<'_> {
         };
         match guard {
             MathGuard::None => {}
-            MathGuard::NonNeg | MathGuard::Pos | MathGuard::GeOne | MathGuard::GtNegOne => {
+            MathGuard::NonNeg => unreachable!("Math1::Sqrt lowers inline"),
+            MathGuard::Pos | MathGuard::GeOne | MathGuard::GtNegOne => {
                 let bound = if matches!(guard, MathGuard::NonNeg | MathGuard::Pos) {
                     0.0_f64
                 } else if guard == MathGuard::GeOne {
@@ -474,7 +475,7 @@ impl X86Emit<'_> {
                     let (dst, src) = (f_reg(a[0]), f_reg(a[1]));
                     self.asm.xorpd(XMM15, XMM15);
                     self.asm.ucomisd(XMM15, src);
-                    self.asm.j(asmkit::CondCode::HI, self.deopt_lbl);
+                    self.asm.jnbe(self.deopt_lbl);
                     self.asm.sqrtsd(dst, src);
                 }
                 UnaryOp::Math(func) => {

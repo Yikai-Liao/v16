@@ -413,7 +413,8 @@ impl<'a> A64Emit<'a> {
         };
         match guard {
             MathGuard::None => {}
-            MathGuard::NonNeg => self.fcmp_bits_deopt(d0, 0, d31, CondCode::MI),
+            MathGuard::NonNeg => unreachable!("Math1::Sqrt lowers inline"),
+
             MathGuard::GeOne => self.fcmp_bits_deopt(d0, 1.0_f64.to_bits(), d31, CondCode::MI),
             MathGuard::Pos | MathGuard::GtNegOne => {
                 let bound = if guard == MathGuard::Pos {
@@ -478,10 +479,7 @@ impl<'a> A64Emit<'a> {
                 UnaryOp::Neg => self.asm.fneg(f_reg(a[0]), f_reg(a[1])),
                 UnaryOp::Math(Math1::Sqrt) => {
                     let (dst, src) = (f_reg(a[0]), f_reg(a[1]));
-                    self.asm.mov(x16, imm(0));
-                    self.asm.fmov(d31, x16);
-                    self.asm.fcmp(src, d31);
-                    self.bcond(CondCode::MI, self.deopt_lbl);
+                    self.fcmp_bits_deopt(src, 0, d31, CondCode::MI);
                     self.asm.fsqrt(dst, src);
                 }
                 UnaryOp::Math(func) => {
