@@ -52,31 +52,52 @@ macro_rules! pydict {
     }};
 }
 
-/// Stack-allocated `Copy` signature key packing up to 8 2-bit `ValType` tags (`1=i64, 2=f64, 3=bool`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct SigKey(pub u16);
+/// Length-bearing signature key with 32 inline 2-bit tags and arbitrary overflow tags.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SigKey {
+    pub arity: u16,
+    pub inline_tags: u64,
+    pub overflow: Option<Box<[ValType]>>,
+}
 
 impl SigKey {
     fn from_types(tys: &[ValType]) -> Self {
-        let mut bits = 0u16;
-        for (i, &t) in tys.iter().take(8).enumerate() {
-            let tag: u16 = match t {
-                ValType::I64 => 1,
-                ValType::F64 => 2,
-                ValType::Bool => 3,
+        let mut inline_tags = 0u64;
+        for (i, &t) in tys.iter().take(32).enumerate() {
+            let tag = match t {
+                ValType::I64 => 1u64,
+                ValType::F64 => 2u64,
+                ValType::Bool => 3u64,
             };
-            bits |= tag << (2 * i);
+            inline_tags |= tag << (2 * i);
         }
-        Self(bits)
+        let overflow = (tys.len() > 32).then(|| tys[32..].to_vec().into_boxed_slice());
+        Self {
+            arity: tys.len().try_into().expect("signature arity exceeds u16"),
+            inline_tags,
+            overflow,
+        }
     }
 
-    fn to_vec(self) -> Vec<ValType> {
-        (0..8)
-            .map_while(|i| match (self.0 >> (2 * i)) & 3 {
-                1 => Some(ValType::I64),
-                2 => Some(ValType::F64),
-                3 => Some(ValType::Bool),
-                _ => None,
+    fn to_vec(&self) -> Vec<ValType> {
+        (0..usize::from(self.arity))
+            .map(|i| {
+                let tag = if i < 32 {
+                    ((self.inline_tags >> (2 * i)) & 3) as u8
+                } else {
+                    match self.overflow.as_deref().and_then(|v| v.get(i - 32)) {
+                        Some(ValType::I64) => 1,
+                        Some(ValType::F64) => 2,
+                        Some(ValType::Bool) => 3,
+                        None => 0,
+                    }
+                };
+                match tag {
+                    1 => ValType::I64,
+                    2 => ValType::F64,
+                    3 => ValType::Bool,
+                    _ => ValType::I64,
+                }
             })
             .collect()
     }
@@ -699,7 +720,7 @@ fn build_compiled(
     let (lifted, sig, art, opt) = compile_to_artifact(
         py,
         f,
-        |n| Ok(sig.map_or_else(|| vec![ValType::I64; n], SigKey::to_vec)),
+        |n| Ok(sig.map_or_else(|| vec![ValType::I64; n], |s| s.to_vec())),
         arch,
         Some(watch_dict_key),
     )?;
@@ -800,7 +821,7 @@ fn compile_and_install(
     unhook_vc: Option<VectorcallFn>,
 ) -> Option<(Arc<CompiledFn>, Arc<FnCounters>)> {
     let (key, eng) = (func as usize, engine());
-    let (new_c, qname) = match build_compiled(py, func, sig_opt) {
+    let (new_c, qname) = match build_compiled(py, func, sig_opt.clone()) {
         Ok(pair) => pair,
         Err(err) => {
             if record_compile_failure(key, start_epoch, sig_opt, err, unhook_vc.is_some())
@@ -889,7 +910,7 @@ fn dispatch_slow(
                     || (rec.specs.is_empty() && rec.unsupported_misses >= MAX_UNSUPPORTED_MISSES))
             {
                 (None, None, orig, rec.verify_depth == 0)
-            } else if let Some(s) = sig.filter(|_| !retire_stale_specs(rec)) {
+            } else if let Some(s) = sig.clone().filter(|_| !retire_stale_specs(rec)) {
                 if let Some(comp) = rec.specs.iter().find(|c| c.sig == s) {
                     (
                         Some((Arc::clone(comp), Arc::clone(&rec.counters))),
@@ -960,7 +981,7 @@ fn dispatch_slow(
         };
         island::hot_put(
             key,
-            comp.sig.0,
+            comp.sig.inline_tags as u16,
             entry_addr,
             Arc::as_ptr(&counters).cast(),
             rtag,
@@ -1008,7 +1029,14 @@ fn dispatch_enter(py: Python<'_>, cf: CallFrame, nargs: usize, explicit: bool) -
     let (mut raw, mut sig_bits) = ([0u64; 8], 0u16);
     let (sig, observed) = if cf.kwnames.is_null() {
         match island::enter_fast(cf.func, cf.args, nargs, &mut raw, &mut sig_bits) {
-            island::ENTER_OK => (Some(SigKey(sig_bits)), false),
+            island::ENTER_OK => (
+                Some(SigKey {
+                    arity: nargs as u16,
+                    inline_tags: u64::from(sig_bits),
+                    overflow: None,
+                }),
+                false,
+            ),
             island::ENTER_OBSERVED => (None, true),
             _ => (None, false),
         }
