@@ -782,7 +782,8 @@ fn randomized_multiblock_cfg_differential() {
         (Val::I64(-5), Val::F64(2.5)),
         (Val::I64(7), Val::F64(f64::NAN)),
     ];
-    for case in 0..200 {
+    let n_cases = if cfg!(miri) { 8 } else { 200 };
+    for case in 0..n_cases {
         let mut g = PrimGraph::new(vec![ValType::I64, ValType::F64]);
         let e = g.entry;
         let pi = g.param(e, 0);

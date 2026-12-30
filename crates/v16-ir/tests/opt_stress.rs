@@ -126,7 +126,7 @@ fn licm_skips_irreducible_multientry_loop() {
 
 #[test]
 fn deep_10k_trampoline_chain_linear_and_no_stack_overflow() {
-    const N: usize = 10_000;
+    const N: usize = if cfg!(miri) { 64 } else { 10_000 };
     let mut g = PrimGraph::new_i64(1);
     let p0 = g.param(g.entry, 0);
     let mut blocks = Vec::with_capacity(N);
