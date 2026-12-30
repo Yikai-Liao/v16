@@ -33,12 +33,7 @@ exclude = []
 
 [code]
 core = ["crates/*/src/**/*.rs"]
-rust = ["crates/*/src/**/*.rs"]
 exclude = []
-
-[arch_review_triggers]
-warn_file_lines = 600
-warn_file_bytes = 28672
 """
 
 CLEAN_RATCHET = {
@@ -48,6 +43,7 @@ CLEAN_RATCHET = {
     "max_bare_assert_false_compiled": 5,
     "max_except_import_error_pass": 2,
     "grandfathered_dead_env_vars": ["V16_DEBUG"],
+    "arch_review_triggers": {"warn_file_lines": 600, "warn_file_bytes": 28672},
     "ratchet_mode": "enforce",
     "phase": "",
     "overall": {"min_geomean_speedup": 1.25, "min_native_count": 10},

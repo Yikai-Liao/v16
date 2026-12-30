@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 schema = 1
-phase = "rust-slice2-cutover"
+phase = "refactor"
 
 trusted_files = [
   ".github/**",
@@ -42,17 +42,8 @@ exclude = [
 [pins]
 uv_lock = true
 
-[arch_review_triggers]
-warn_file_lines = 600
-warn_file_bytes = 28672
-
 [code]
 core = [
-  "crates/*/src/**/*.rs",
-  "crates/*/c_island/**/*.c",
-  "crates/*/c_island/**/*.h",
-]
-rust = [
   "crates/*/src/**/*.rs",
   "crates/*/c_island/**/*.c",
   "crates/*/c_island/**/*.h",

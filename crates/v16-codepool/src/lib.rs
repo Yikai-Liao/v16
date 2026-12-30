@@ -273,10 +273,14 @@ pub fn find_writable_aliases_for(rx_addr: usize) -> Result<Vec<String>, PoolErro
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     use std::ffi::c_void;
+    #[cfg(target_arch = "x86_64")]
     use std::sync::RwLock;
+    #[cfg(target_arch = "x86_64")]
     use std::thread;
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn fnv1a_64(bytes: &[u8]) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for &b in bytes {

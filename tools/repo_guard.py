@@ -112,7 +112,7 @@ def _strip_comments(text: str, nested: bool = False) -> str:
 def compute_sloc(root: str, files: list[str], policy: dict, cache: dict[str, str], stripped: dict[str, str]) -> dict:
     cfg = policy.get("code", {})
     c_re = _globs(tuple(cfg.get("core", ())))
-    r_re = _globs(tuple(cfg.get("rust", DEF_RUST_GLOBS)))
+    r_re = _globs(tuple(cfg.get("rust", cfg.get("core", DEF_RUST_GLOBS))))
     e_re = _globs(tuple(cfg.get("exclude", ())))
     s_res = {k: _globs(tuple(v)) for k, v in cfg.get("subsystems", {}).items()}
     by_sub = {k: {"files": 0, "code": 0, "total": 0} for k in s_res}
@@ -268,8 +268,17 @@ def check_bench_identifiers(root: str, files: list[str], policy: dict, cache: di
     return errs
 
 
-def check_file_size_triggers(root: str, files: list[str], policy: dict, sizes: dict[str, int] | None = None) -> list[tuple[str, str]]:
-    if not isinstance(cfg := policy.get("arch_review_triggers"), dict):
+def check_file_size_triggers(
+    root: str,
+    files: list[str],
+    policy: dict,
+    ratchet: dict | None = None,
+    sizes: dict[str, int] | None = None,
+) -> list[tuple[str, str]]:
+    cfg = (ratchet or {}).get("arch_review_triggers")
+    if not isinstance(cfg, dict):
+        cfg = policy.get("arch_review_triggers")
+    if not isinstance(cfg, dict):
         return []
     max_l, max_b, warns = int(cfg.get("warn_file_lines", 600)), int(cfg.get("warn_file_bytes", 28672)), []
     for rel in files:
@@ -1123,12 +1132,14 @@ def main(argv: list[str] | None = None) -> int:
         if r.endswith(".py") and (r.startswith("python/") or (r.startswith("tools/") and "/" not in r[6:]))
     ]
 
+    ratchet = json.loads(_read(root, "bench/ratchet.json", cache)) if os.path.isfile(os.path.join(root, "bench/ratchet.json")) else {}
+
     def run_aux(c: dict[str, str]):
         return (
             check_boundaries(root, files, policy, c)
             + check_licenses_and_symlinks(root, files, policy, c)
             + check_markdown(root, files, c),
-            check_file_size_triggers(root, files, policy, sizes),
+            check_file_size_triggers(root, files, policy, ratchet, sizes),
         )
     workers = aux = None
     if hasattr(os, "fork") and len(ast_items) >= 6:
@@ -1144,7 +1155,6 @@ def main(argv: list[str] | None = None) -> int:
         workers = [_fork(lambda b=b: _run_ast_batch(root, b)) for b in buckets if b]
         aux = _fork(lambda: run_aux({}))
     sloc = compute_sloc(root, files, policy, cache, stripped)
-    ratchet = json.loads(_read(root, "bench/ratchet.json", cache)) if os.path.isfile(os.path.join(root, "bench/ratchet.json")) else {}
     errors = (
         check_bench_identifiers(root, files, policy, cache, stripped)
         + check_core_sloc_ceiling(sloc, ratchet)

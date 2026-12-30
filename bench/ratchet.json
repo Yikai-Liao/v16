@@ -35,5 +35,9 @@
   "max_unsafe_py": 50,
   "max_bare_assert_false_compiled": 34,
   "max_except_import_error_pass": 7,
-  "grandfathered_dead_env_vars": []
+  "grandfathered_dead_env_vars": [],
+  "arch_review_triggers": {
+    "warn_file_lines": 600,
+    "warn_file_bytes": 28672
+  }
 }
