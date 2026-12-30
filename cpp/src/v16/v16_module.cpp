@@ -16,6 +16,7 @@
 
 #include "lift_py315.hpp"
 #include "registry.hpp"
+#include "runtime/island.hpp"
 #include "runtime_bridge.hpp"
 #include "substrate/mach_ir.hpp"
 #include "substrate/runtime/arena.hpp"
@@ -193,10 +194,28 @@ PyObject* inspect(PyObject*, PyObject* fn) {
          {"pc_loc_count", cm.pc_loc_count},
          {"spilled_vregs", cm.spilled_vregs},
          {"cutpoint_count", cm.cutpoint_count},
+         {"cutpoint_hits", m ? m->cutpoint_hits.load(std::memory_order_relaxed) : 0},
+         {"resume_steps", m ? m->resume_steps.load(std::memory_order_relaxed) : 0},
          {"strip_mode", cm.strip_mode},
          {"recompile_epoch", cm.recompile_epoch}}
     );
     if (!cm_obj) return nullptr;
+    const auto ops = registry_collect_fn_ops(m);
+    PyObject*  ir  = PyList_New(Py_ssize_t(ops.size()));
+    if (!ir) {
+        Py_DECREF(cm_obj);
+        return nullptr;
+    }
+    for (size_t i = 0; i < ops.size(); ++i) {
+        PyObject* s = PyUnicode_FromString(prim::prim_op_name(prim::prim_op(ops[i])));
+        if (!s) {
+            Py_DECREF(ir);
+            Py_DECREF(cm_obj);
+            return nullptr;
+        }
+        PyList_SET_ITEM(ir, Py_ssize_t(i), s);
+    }
+    const uint64_t ok_rets = m ? m->total_native_calls() : 0;
     return dict(
         {{"schema", "v16.inspect.v2"},
          {"compiled", cmp},
@@ -204,9 +223,12 @@ PyObject* inspect(PyObject*, PyObject* fn) {
          {"compile_metrics", cm_obj},
          {"explicit_jit", tracked},
          {"vectorcall_bound", vc_bound},
-         {"native_calls", m ? m->total_native_calls() : 0},
-         {"bailout_calls", m ? m->bailout_calls.load() : 0},
-         {"prim_ir", PyList_New(0)}}
+         {"native_calls", ok_rets},
+         {"native_ok_returns", ok_rets},
+         {"deopt_exits", m ? m->deopt_exits.load(std::memory_order_relaxed) : 0},
+         {"stock_fallbacks", m ? m->stock_fallbacks.load(std::memory_order_relaxed) : 0},
+         {"bailout_calls", m ? m->bailout_calls.load(std::memory_order_relaxed) : 0},
+         {"prim_ir", ir}}
     );
 }
 
@@ -496,13 +518,43 @@ PyObject* set_allocator_mode(PyObject*, PyObject* val) {
                               Py_NewRef(Py_None);
 }
 
+PyObject* prim_schema_fn(PyObject*, PyObject*) {
+    PyObject* ops  = PyList_New(prim::PRIM_OP_COUNT);
+    PyObject* reps = PyList_New(prim::K_VAL_REP_COUNT);
+    if (!ops || !reps) {
+        Py_XDECREF(ops);
+        Py_XDECREF(reps);
+        return nullptr;
+    }
+    for (uint8_t i = 0; i < prim::PRIM_OP_COUNT; ++i) {
+        PyObject* s = PyUnicode_FromString(prim::K_PRIM_OP_INFO[i].name);
+        if (!s) {
+            Py_DECREF(ops);
+            Py_DECREF(reps);
+            return nullptr;
+        }
+        PyList_SET_ITEM(ops, Py_ssize_t(i), s);
+    }
+    for (uint8_t i = 0; i < prim::K_VAL_REP_COUNT; ++i) {
+        PyObject* s = PyUnicode_FromString(prim::K_VAL_REP_NAMES[i]);
+        if (!s) {
+            Py_DECREF(ops);
+            Py_DECREF(reps);
+            return nullptr;
+        }
+        PyList_SET_ITEM(reps, Py_ssize_t(i), s);
+    }
+    return dict({{"ops", ops}, {"val_reps", reps}});
+}
+
 PyObject* abi_layout(PyObject*, PyObject*) {
+    constexpr size_t kSwarPrefix = 48u;
     return dict(
-        {{"swar_prefix_bytes", 48},
-         {"preheader_bytes", 48 - sizeof(PyObject)},
+        {{"swar_prefix_bytes", kSwarPrefix},
+         {"preheader_bytes", kSwarPrefix - sizeof(PyObject)},
          {"pyobject_size", sizeof(PyObject)},
-         {"pydictv_valid_off", 3},
-         {"pydictv_values_off", 8},
+         {"pydictv_valid_off", island::pydictv_valid_offset()},
+         {"pydictv_values_off", island::pydictv_values_offset()},
          {"pyfloat_fval_off", offsetof(PyFloatObject, ob_fval)},
          {"pyobject_type_off", offsetof(PyObject, ob_type)}}
     );
@@ -526,6 +578,7 @@ PyMethodDef methods[] = {
     {"set_max_code_bytes", set_max_code_bytes_fn, METH_O, "Set code budget."},
     {"set_allocator_mode", set_allocator_mode, METH_O, "Set allocator mode."},
     {"enable_crash_diagnostics", enable_crash_diagnostics_fn, METH_NOARGS, "Enable diagnostics."},
+    {"_prim_schema", prim_schema_fn, METH_NOARGS, "Return PrimIR schema."},
     {"_abi_layout", abi_layout, METH_NOARGS, "Return ABI layout."},
     {nullptr, nullptr, 0, nullptr},
 };

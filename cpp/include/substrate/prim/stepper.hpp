@@ -116,6 +116,7 @@ struct resume_result {
     resume_status status  = resume_status::returned;
     uint32_t      bb_id   = 0;
     uint64_t      obj_ref = 0;
+    uint64_t      steps   = 0;
 };
 
 struct resume_host {

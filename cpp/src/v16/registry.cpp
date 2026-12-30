@@ -2,6 +2,7 @@
 #include "registry.hpp"
 
 #include "runtime_bridge.hpp"
+#include "runtime/island.hpp"
 #include "vectorcall_dispatch.hpp"
 
 #include <algorithm>
@@ -87,7 +88,9 @@ void reset_meta_counters(FnMeta* m) noexcept {
     reset_compile_state(m);
     m->warmup_override.store(-1, rlx);
     for (auto& s : m->native_stripes) s.count.store(0, rlx);
-    for (auto* c : {&m->native_calls, &m->bailout_calls}) c->store(0, rlx);
+    for (auto* c : {&m->native_calls, &m->bailout_calls, &m->deopt_exits, &m->stock_fallbacks,
+                    &m->cutpoint_hits, &m->resume_steps})
+        c->store(0, rlx);
     for (auto* c : {&m->compiling, &m->verifying}) c->store(false, rel);
 }
 
@@ -348,6 +351,7 @@ void drain_deferred_releases(DeferredReleaseBatch& batch) noexcept {
 }
 
 void init_registry_watchers() {
+    island::init_eval_breaker_anchor();
     init_small_int_cache();
 #if defined(__linux__) && defined(SYS_membarrier)
     g_membarrier_ok = syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0;
@@ -474,9 +478,13 @@ void set_max_code_bytes_limit(int64_t limit) noexcept {
     max_code_bytes_limit = limit;
 }
 
-void record_deopt_resume(uint64_t steps) noexcept {
+void record_deopt_resume(uint64_t steps, FnMeta* meta) noexcept {
     cutpoint_hit_count.fetch_add(1, rlx);
     resume_step_count.fetch_add(steps, rlx);
+    if (meta) {
+        meta->cutpoint_hits.fetch_add(1, rlx);
+        meta->resume_steps.fetch_add(steps, rlx);
+    }
 }
 
 void set_compile_fuel_limit(int64_t fuel) noexcept {
@@ -600,6 +608,21 @@ AggregatedMetrics registry_collect_fn_metrics(const FnMeta* meta) noexcept {
     return out;
 }
 
+std::vector<uint8_t> registry_collect_fn_ops(const FnMeta* meta) {
+    std::vector<uint8_t> out;
+    if (!meta) return out;
+    Lock lock(watch_mu);
+    for (const auto& s : meta->sig_table) {
+        if (auto* u = s.unit.load(acq)) {
+            if (const auto* ctx = static_cast<const PyDeoptContext*>(u->reclaim_ctx)) {
+                out = ctx->prim_ops;
+                break;
+            }
+        }
+    }
+    return out;
+}
+
 std::vector<CompiledUnitInfo> registry_list_compiled_units() {
     std::vector<CompiledUnitInfo> out;
     Lock                          wlock(watch_mu);
@@ -675,6 +698,10 @@ RegistryStats registry_collect_stats(bool reset) noexcept {
             if (reset) {
                 m->native_calls.store(0, rlx);
                 m->bailout_calls.store(0, rlx);
+                m->deopt_exits.store(0, rlx);
+                m->stock_fallbacks.store(0, rlx);
+                m->cutpoint_hits.store(0, rlx);
+                m->resume_steps.store(0, rlx);
                 for (auto& st : m->native_stripes) st.count.store(0, rlx);
             }
         });

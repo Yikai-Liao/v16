@@ -48,6 +48,7 @@ struct X64Emitter : EmitBuf {
     }
 
     uint32_t emit_v(const uint8_t* p, size_t n, const char* m) noexcept {
+        if (is_forbidden_nop_x86_64(p, n)) out.error = "VERIFY_FORBIDDEN_NOP_X86_64";
         const uint32_t off = code_pos();
         (void)raw.append(p, n);
         (void)marks.push_back({off, ssa});

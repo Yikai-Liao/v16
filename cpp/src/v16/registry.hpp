@@ -35,6 +35,8 @@ struct alignas(64) FnMeta {
     std::atomic<uint64_t>          rejected_param_keys[4]{};
     CounterStripe                  native_stripes[64]{};
     std::atomic<uint64_t>          warmup_calls{0}, native_calls{0}, bailout_calls{0};
+    std::atomic<uint64_t>          deopt_exits{0}, stock_fallbacks{0};
+    std::atomic<uint64_t>          cutpoint_hits{0}, resume_steps{0};
     std::atomic<uint64_t>          dep_epoch{1}, deopt_count{0};
     std::atomic<bool> compiling{false}, demoted{false}, verifying{false}, untracked{false};
     FnMeta*           next_retired{nullptr};
@@ -136,7 +138,7 @@ void invalidate_fn_meta(FnMeta* meta, bool demote = false) noexcept;
 void detach_fn_meta_for_verify(PyFunctionObject* fn) noexcept;
 void set_max_code_bytes_limit(int64_t limit) noexcept;
 void set_compile_fuel_limit(int64_t fuel) noexcept;
-void record_deopt_resume(uint64_t steps) noexcept;
+void record_deopt_resume(uint64_t steps, FnMeta* meta = nullptr) noexcept;
 /// Retain an optional dependency key until invalidation or function destruction.
 [[nodiscard]] bool subscribe_dict_watch(
     PyObject* dict_obj, FnMeta* meta, PyObject* key = nullptr
@@ -145,6 +147,7 @@ void unsubscribe_dict_watch(PyObject* dict_obj, FnMeta* meta, PyObject* key) noe
 [[nodiscard]] bool          is_vectorcall_bound(PyFunctionObject* fn, const FnMeta* meta) noexcept;
 [[nodiscard]] RegistryStats registry_collect_stats(bool reset = false) noexcept;
 AggregatedMetrics           registry_collect_fn_metrics(const FnMeta* meta) noexcept;
+[[nodiscard]] std::vector<uint8_t> registry_collect_fn_ops(const FnMeta* meta);
 [[nodiscard]] std::vector<CompiledUnitInfo> registry_list_compiled_units();
 [[nodiscard]] std::vector<CompiledUnitInfo> registry_top_bailouts();
 

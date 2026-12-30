@@ -27,6 +27,7 @@ struct Arm64Emitter : EmitBuf {
     uint8_t  sg[10]{}, sf[8]{}, nsg = 0, nsf = 0;
 
     uint32_t emit32(uint32_t w, const char* m) noexcept {
+        if (is_forbidden_nop_arm64(w)) out.error = "VERIFY_FORBIDDEN_NOP_ARM64";
         const uint32_t off  = code_pos();
         const uint8_t  b[4] = {uint8_t(w), uint8_t(w >> 8), uint8_t(w >> 16), uint8_t(w >> 24)};
         (void)raw.append(b, 4);

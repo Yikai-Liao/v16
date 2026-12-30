@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #undef HWY_TARGET_INCLUDE
-#define HWY_TARGET_INCLUDE "cpp/src/substrate/tile_kernels.cpp"
+#define HWY_TARGET_INCLUDE "tile_kernels.cpp"
 #include <hwy/foreach_target.h>
 #include <hwy/highway.h>
 

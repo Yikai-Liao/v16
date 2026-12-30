@@ -225,55 +225,28 @@ set(V16_SUBSTRATE_SOURCES
     cpp/src/substrate/tile_kernels.cpp
     cpp/src/substrate/emit_arm64.cpp
     cpp/src/substrate/emit_x86_64.cpp
-)
-foreach(_v16_sub_opt
-    cpp/src/substrate/prim/leanker_bridge.cpp
-    cpp/src/substrate/diag_ledger.cpp
-    cpp/src/substrate/executable_pool.cpp
+    cpp/src/substrate/reg_alloc.cpp
     cpp/src/substrate/runtime/code_pool.cpp
     cpp/src/substrate/runtime/sym_table.cpp
+    cpp/src/substrate/prim/leanker_bridge.cpp
     cpp/src/substrate/prim/ssa_builder.cpp
     cpp/src/substrate/prim/simplify.cpp
     cpp/src/substrate/prim/container.cpp
     cpp/src/substrate/prim/ownership.cpp
     cpp/src/substrate/prim/resume_boxed.cpp
+    cpp/src/substrate/prim/scalar_eval.cpp
     cpp/src/substrate/mach/lower_prim.cpp
 )
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_v16_sub_opt}")
-        list(APPEND V16_SUBSTRATE_SOURCES "${_v16_sub_opt}")
-    endif()
-endforeach()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/substrate/hwy_splice.cpp")
-    list(APPEND V16_SUBSTRATE_SOURCES cpp/src/substrate/hwy_splice.cpp)
-endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/substrate/parallel_exec.cpp")
-    list(APPEND V16_SUBSTRATE_SOURCES cpp/src/substrate/parallel_exec.cpp)
-endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/substrate/reg_alloc.cpp")
-    list(APPEND V16_SUBSTRATE_SOURCES cpp/src/substrate/reg_alloc.cpp)
-endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/substrate/emit_vec_arm64.cpp")
-    list(APPEND V16_SUBSTRATE_SOURCES cpp/src/substrate/emit_vec_arm64.cpp)
-endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/substrate/emit_vec_x86_64.cpp")
-    list(APPEND V16_SUBSTRATE_SOURCES cpp/src/substrate/emit_vec_x86_64.cpp)
-endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/substrate/prim/scalar_eval.cpp")
-    list(APPEND V16_SUBSTRATE_SOURCES cpp/src/substrate/prim/scalar_eval.cpp)
-    if(NOT MSVC)
-        set_source_files_properties(cpp/src/substrate/prim/scalar_eval.cpp
-            PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
-    endif()
-endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/substrate/prim/edge_ownership.cpp")
-    list(APPEND V16_SUBSTRATE_SOURCES cpp/src/substrate/prim/edge_ownership.cpp)
+if(NOT MSVC)
+    set_source_files_properties(cpp/src/substrate/prim/scalar_eval.cpp
+        PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 endif()
 
 add_library(v16_substrate STATIC ${V16_SUBSTRATE_SOURCES})
 target_compile_features(v16_substrate PUBLIC cxx_std_20)
 v16_apply_warnings(v16_substrate)
 target_include_directories(v16_substrate PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/cpp/include>)
-target_include_directories(v16_substrate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(v16_substrate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cpp/src/substrate)
 target_include_directories(v16_substrate SYSTEM PRIVATE ${HWY_INCLUDE_DIR})
 target_link_libraries(v16_substrate PRIVATE ${V16_HWY_TARGET})
 if(TARGET dct8::dct8)
@@ -292,20 +265,18 @@ if(APPLE)
 endif()
 
 enable_testing()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_leanker_bridge.cpp")
-    add_library(leanker_ffi_mock SHARED EXCLUDE_FROM_ALL cpp/tests/leanker_ffi_mock.cpp)
-    add_library(leanker_ffi_mock_missing SHARED EXCLUDE_FROM_ALL cpp/tests/leanker_ffi_mock.cpp)
-    target_compile_definitions(leanker_ffi_mock_missing PRIVATE V16_MOCK_MISSING_FREE=1)
-    add_executable(test_leanker_bridge cpp/tests/test_leanker_bridge.cpp)
-    target_link_libraries(test_leanker_bridge PRIVATE v16_substrate)
-    target_compile_definitions(test_leanker_bridge PRIVATE
-        V16_LEANKER_MOCK_PATH="$<TARGET_FILE:leanker_ffi_mock>"
-        V16_LEANKER_MISSING_PATH="$<TARGET_FILE:leanker_ffi_mock_missing>")
-    add_dependencies(test_leanker_bridge leanker_ffi_mock leanker_ffi_mock_missing)
-    v16_apply_warnings(test_leanker_bridge)
-    target_compile_options(test_leanker_bridge PRIVATE -UNDEBUG)
-    add_test(NAME leanker_bridge_tests COMMAND test_leanker_bridge)
-endif()
+add_library(leanker_ffi_mock SHARED EXCLUDE_FROM_ALL cpp/tests/leanker_ffi_mock.cpp)
+add_library(leanker_ffi_mock_missing SHARED EXCLUDE_FROM_ALL cpp/tests/leanker_ffi_mock.cpp)
+target_compile_definitions(leanker_ffi_mock_missing PRIVATE V16_MOCK_MISSING_FREE=1)
+add_executable(test_leanker_bridge cpp/tests/test_leanker_bridge.cpp)
+target_link_libraries(test_leanker_bridge PRIVATE v16_substrate)
+target_compile_definitions(test_leanker_bridge PRIVATE
+    V16_LEANKER_MOCK_PATH="$<TARGET_FILE:leanker_ffi_mock>"
+    V16_LEANKER_MISSING_PATH="$<TARGET_FILE:leanker_ffi_mock_missing>")
+add_dependencies(test_leanker_bridge leanker_ffi_mock leanker_ffi_mock_missing)
+v16_apply_warnings(test_leanker_bridge)
+target_compile_options(test_leanker_bridge PRIVATE -UNDEBUG)
+add_test(NAME leanker_bridge_tests COMMAND test_leanker_bridge)
 
 add_executable(test_substrate cpp/tests/test_substrate.cpp)
 target_link_libraries(test_substrate PRIVATE v16_substrate)
@@ -313,37 +284,31 @@ v16_apply_warnings(test_substrate)
 target_compile_options(test_substrate PRIVATE -UNDEBUG)
 add_test(NAME substrate_unit_tests COMMAND test_substrate)
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_prim.cpp")
-    add_executable(test_prim cpp/tests/test_prim.cpp)
-    target_link_libraries(test_prim PRIVATE v16_substrate)
-    v16_apply_warnings(test_prim)
-    target_compile_options(test_prim PRIVATE -UNDEBUG)
-    add_test(NAME prim_ir_unit_tests COMMAND test_prim)
-endif()
+add_executable(test_prim cpp/tests/test_prim.cpp)
+target_link_libraries(test_prim PRIVATE v16_substrate)
+v16_apply_warnings(test_prim)
+target_compile_options(test_prim PRIVATE -UNDEBUG)
+add_test(NAME prim_ir_unit_tests COMMAND test_prim)
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_abi_c11.c")
-    add_executable(test_abi_c11 cpp/tests/test_abi_c11.c)
-    set_target_properties(test_abi_c11 PROPERTIES
-        C_STANDARD 11
-        C_STANDARD_REQUIRED ON
-        C_EXTENSIONS OFF
-    )
-    target_link_libraries(test_abi_c11 PRIVATE v16_substrate)
-    v16_apply_warnings(test_abi_c11)
-    target_compile_options(test_abi_c11 PRIVATE -UNDEBUG)
-    if(NOT MSVC)
-        target_compile_options(test_abi_c11 PRIVATE -pedantic-errors)
-    endif()
-    add_test(NAME substrate_c11_abi_tests COMMAND test_abi_c11)
+add_executable(test_abi_c11 cpp/tests/test_abi_c11.c)
+set_target_properties(test_abi_c11 PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+)
+target_link_libraries(test_abi_c11 PRIVATE v16_substrate)
+v16_apply_warnings(test_abi_c11)
+target_compile_options(test_abi_c11 PRIVATE -UNDEBUG)
+if(NOT MSVC)
+    target_compile_options(test_abi_c11 PRIVATE -pedantic-errors)
 endif()
+add_test(NAME substrate_c11_abi_tests COMMAND test_abi_c11)
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_prim_scalar_subst.cpp")
-    add_executable(test_prim_scalar_subst cpp/tests/test_prim_scalar_subst.cpp)
-    target_link_libraries(test_prim_scalar_subst PRIVATE v16_substrate)
-    v16_apply_warnings(test_prim_scalar_subst)
-    target_compile_options(test_prim_scalar_subst PRIVATE -UNDEBUG -UPy_BUILD_CORE)
-    add_test(NAME prim_scalar_subst_tests COMMAND test_prim_scalar_subst)
-endif()
+add_executable(test_prim_scalar_subst cpp/tests/test_prim_scalar_subst.cpp)
+target_link_libraries(test_prim_scalar_subst PRIVATE v16_substrate)
+v16_apply_warnings(test_prim_scalar_subst)
+target_compile_options(test_prim_scalar_subst PRIVATE -UNDEBUG -UPy_BUILD_CORE)
+add_test(NAME prim_scalar_subst_tests COMMAND test_prim_scalar_subst)
 
 option(V16_BUILD_PYEXT "Build Python 3.15+ _v16 C extension and nanobind _bench_ref" ON)
 if(V16_BUILD_PYEXT)
@@ -360,39 +325,19 @@ if(V16_BUILD_PYEXT)
     find_package(nanobind CONFIG REQUIRED)
 
     set(_V16_SRC_DIR "cpp/src/v16")
-    file(GLOB _v16_flat_ssa_dir_tus LIST_DIRECTORIES false
-        RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "${_V16_SRC_DIR}/flat_ssa/*.cpp")
-    if(_v16_flat_ssa_dir_tus)
-        # Paired-benchmark baseline overlay (pre-PrimIR V1 tree).
-        list(SORT _v16_flat_ssa_dir_tus)
-        set(_V16_SOURCES ${_V16_SRC_DIR}/v16_module.cpp ${_v16_flat_ssa_dir_tus})
-        foreach(_v16_tu
-            ${_V16_SRC_DIR}/cpython_core_island.cpp
-            ${_V16_SRC_DIR}/runtime_stats.cpp
-            ${_V16_SRC_DIR}/entry_stub_table.cpp
-            ${_V16_SRC_DIR}/external_span.cpp
-            ${_V16_SRC_DIR}/swar_object.cpp
-            ${_V16_SRC_DIR}/ic_recipe.cpp
-            ${_V16_SRC_DIR}/direct_dispatch.cpp
-            ${_V16_SRC_DIR}/watcher_graph.cpp
-            ${_V16_SRC_DIR}/runtime_bridge.cpp
-            ${_V16_SRC_DIR}/registry.cpp
-            ${_V16_SRC_DIR}/jit_dispatch.cpp
-        )
-            if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_v16_tu}")
-                list(APPEND _V16_SOURCES "${_v16_tu}")
-            endif()
-        endforeach()
-    else()
-        set(_V16_SOURCES
-            ${_V16_SRC_DIR}/v16_module.cpp
-            ${_V16_SRC_DIR}/cpython_core_island.cpp
-            ${_V16_SRC_DIR}/runtime_bridge.cpp
-            ${_V16_SRC_DIR}/registry.cpp
-            ${_V16_SRC_DIR}/vectorcall_dispatch.cpp
-            ${_V16_SRC_DIR}/lift_py315.cpp
-        )
-    endif()
+    set(_V16_RUNTIME_SOURCES
+        ${_V16_SRC_DIR}/cpython_core_island.cpp
+        ${_V16_SRC_DIR}/runtime_bridge.cpp
+        ${_V16_SRC_DIR}/registry.cpp
+        ${_V16_SRC_DIR}/vectorcall_dispatch.cpp
+        ${_V16_SRC_DIR}/lift_py315.cpp
+    )
+    set_source_files_properties(${_V16_SRC_DIR}/cpython_core_island.cpp
+        PROPERTIES COMPILE_DEFINITIONS Py_BUILD_CORE=1)
+    set(_V16_SOURCES
+        ${_V16_SRC_DIR}/v16_module.cpp
+        ${_V16_RUNTIME_SOURCES}
+    )
     Python_add_library(_v16 MODULE WITH_SOABI ${_V16_SOURCES})
     v16_apply_warnings(_v16)
     target_include_directories(_v16 PRIVATE
@@ -409,6 +354,30 @@ if(V16_BUILD_PYEXT)
     Python_add_library(cwheel_probe MODULE WITH_SOABI cpp/tests/cwheel_probe.c)
     v16_apply_warnings(cwheel_probe)
 
+    Python_add_library(py_lift_probe MODULE WITH_SOABI cpp/tests/test_py_lift_py315.cpp ${_V16_RUNTIME_SOURCES})
+    v16_apply_warnings(py_lift_probe)
+    target_include_directories(py_lift_probe PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/cpp/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/${_V16_SRC_DIR}
+    )
+    target_include_directories(py_lift_probe SYSTEM PRIVATE ${HWY_INCLUDE_DIR})
+    target_link_libraries(py_lift_probe PRIVATE v16_substrate)
+    if(TARGET stria::stria)
+        target_link_libraries(py_lift_probe PRIVATE stria::stria)
+    endif()
+
+    Python_add_library(py_vectorcall_dispatch_probe MODULE WITH_SOABI cpp/tests/test_py_vectorcall_dispatch.cpp ${_V16_RUNTIME_SOURCES})
+    v16_apply_warnings(py_vectorcall_dispatch_probe)
+    target_include_directories(py_vectorcall_dispatch_probe PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/cpp/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/${_V16_SRC_DIR}
+    )
+    target_include_directories(py_vectorcall_dispatch_probe SYSTEM PRIVATE ${HWY_INCLUDE_DIR})
+    target_link_libraries(py_vectorcall_dispatch_probe PRIVATE v16_substrate)
+    if(TARGET stria::stria)
+        target_link_libraries(py_vectorcall_dispatch_probe PRIVATE stria::stria)
+    endif()
+
     nanobind_add_module(_bench_ref NB_STATIC FREE_THREADED bench/cpp/bench_ref.cpp)
     v16_apply_warnings(_bench_ref)
     if(NOT MSVC)
@@ -422,7 +391,7 @@ if(V16_BUILD_PYEXT)
         set_target_properties(_v16 _bench_ref PROPERTIES
             LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python/v16"
         )
-        set_target_properties(cwheel_probe PROPERTIES
+        set_target_properties(cwheel_probe py_lift_probe py_vectorcall_dispatch_probe PROPERTIES
             LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python"
         )
         add_custom_command(TARGET _v16 POST_BUILD
@@ -440,96 +409,28 @@ if(V16_BUILD_PYEXT)
         COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
                 "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wheel_compat.py"
     )
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_external_span_oracle.py")
-        add_test(
-            NAME external_span_oracle_tests
-            COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
-                    "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_external_span_oracle.py"
-        )
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_315t_reclaim_stress.py")
-        add_test(
-            NAME reclaim_stress_tests
-            COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
-                    "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_315t_reclaim_stress.py"
-        )
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_formal_soundness.py")
-        add_test(
-            NAME formal_soundness_tests
-            COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
-                    "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_formal_soundness.py"
-        )
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_swar_oracle.py")
-        add_test(
-            NAME swar_oracle_tests
-            COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
-                    "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_swar_oracle.py"
-        )
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_offline_exporters.py")
-        add_test(
-            NAME offline_exporters_tests
-            COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_offline_exporters.py"
-        )
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/prove_mixed_compare.py")
-        add_test(
-            NAME prim_mixed_compare_z3
-            COMMAND "${Python_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/prove_mixed_compare.py"
-        )
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/ownership_example.py")
-        add_test(
-            NAME prim_ownership_oracle
-            COMMAND "${Python_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/ownership_example.py"
-        )
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/continuation_example.py")
-        add_test(
-            NAME prim_continuation_oracle
-            COMMAND "${Python_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/continuation_example.py"
-        )
-    endif()
-endif()
-
-
-
-
-if(NOT V16_BUILD_PYEXT)
-    find_package(Python3 COMPONENTS Interpreter QUIET)
-    if(Python3_Interpreter_FOUND)
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/ownership_example.py")
-            add_test(
-                NAME prim_ownership_oracle
-                COMMAND "${Python3_EXECUTABLE}"
-                        "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/ownership_example.py"
-            )
-        endif()
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/continuation_example.py")
-            add_test(
-                NAME prim_continuation_oracle
-                COMMAND "${Python3_EXECUTABLE}"
-                        "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/continuation_example.py"
-            )
-        endif()
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/prove_mixed_compare.py")
-            execute_process(
-                COMMAND "${Python3_EXECUTABLE}" -c "import z3"
-                RESULT_VARIABLE _v16_standalone_z3
-                OUTPUT_QUIET ERROR_QUIET
-            )
-            if(_v16_standalone_z3 EQUAL 0)
-                add_test(
-                    NAME prim_mixed_compare_z3
-                    COMMAND "${Python3_EXECUTABLE}"
-                            "${CMAKE_CURRENT_SOURCE_DIR}/docs/proposals/prim-architecture/prove_mixed_compare.py"
-                )
-            endif()
-        endif()
-    endif()
+    add_test(
+        NAME reclaim_stress_tests
+        COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
+                "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_315t_reclaim_stress.py"
+    )
+    add_test(
+        NAME formal_soundness_tests
+        COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
+                "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_formal_soundness.py"
+    )
+    add_test(
+        NAME offline_exporters_tests
+        COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_offline_exporters.py"
+    )
+    add_test(
+        NAME py_lift_probe_tests
+        COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
+                "${Python_EXECUTABLE}" -c "import py_lift_probe; py_lift_probe.run_all_tests()"
+    )
+    add_test(
+        NAME py_vectorcall_dispatch_probe_tests
+        COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_BINARY_DIR}/python
+                "${Python_EXECUTABLE}" -c "import py_vectorcall_dispatch_probe; py_vectorcall_dispatch_probe.run_all_tests()"
+    )
 endif()

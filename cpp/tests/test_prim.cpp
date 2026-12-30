@@ -1416,6 +1416,19 @@ void test_lower_prim_callee_exc_and_cross_isa_x86_64() {
     cfg.run_verifier = false;
     cfg.qualname     = "prim_test_callee_exc";
 
+    // Fail closed when span_acquire/span_release hooks are absent.
+    lower_result missing_span{};
+    assert(
+        compile_prim_unit(g, env, cfg, v16::substrate::TargetArch::X86_64, &missing_span) == nullptr
+    );
+    assert(!missing_span.ok() && std::string_view(missing_span.error) == "MISSING_SPAN_HOOK");
+
+    env.span_slot_bytes      = 8u;
+    env.span_acquire_slot_fn = +[](void*, uint64_t, uint32_t, uint32_t, void*) -> int32_t {
+        return 0;
+    };
+    env.span_release_slot_fn = +[](void*, void*) {};
+
     // Cross-ISA X86_64 verification on ARM64 host.
     lower_result                    x64_res{};
     compile_metrics                 x64_metrics{};
@@ -4930,9 +4943,114 @@ void test_lower_live_frame_deopt_spill_cb() {
     active_live_deopt_test = nullptr;
 }
 
+void test_fail_closed_hooks_and_guards_in_loop() {
+    using namespace v16::prim;
+    // 1. safepoint_poll without eval_breaker_addr fails closed.
+    {
+        dct8::lexical_scope scope;
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 1u);
+        slot_ssa_builder    ssa(g, 1u);
+        ssa.begin_block(0u);
+        const auto x = ssa.bind_entry_param(0u, val_rep::i64);
+        ssa.emit().safepoint_poll(0u);
+        const val<any_rep> ret[1] = {x};
+        ssa.emit_return(ret);
+        assert(ssa.finalize());
+        lower_env    env{};
+        lower_config cfg{};
+        cfg.run_verifier = false;
+        lower_result lr{};
+        assert(compile_prim_unit(g, env, cfg, v16::substrate::host_arch(), &lr) == nullptr);
+        assert(!lr.ok() && std::string_view(lr.error) == "MISSING_EVAL_BREAKER");
+    }
+    // 2. critical_enter / critical_exit without hooks fail closed.
+    {
+        dct8::lexical_scope scope;
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 1u);
+        slot_ssa_builder    ssa(g, 1u);
+        ssa.begin_block(0u);
+        const auto obj = ssa.bind_entry_param(0u, val_rep::obj_ref);
+        const auto tok = ssa.emit().critical_enter({obj.id}, {}, 0u);
+        ssa.emit().critical_exit(tok);
+        const val<any_rep> ret[1] = {obj};
+        ssa.emit_return(ret);
+        assert(ssa.finalize());
+        lower_env    env{};
+        lower_config cfg{};
+        cfg.run_verifier = false;
+        lower_result lr{};
+        assert(compile_prim_unit(g, env, cfg, v16::substrate::host_arch(), &lr) == nullptr);
+        assert(!lr.ok() && std::string_view(lr.error) == "MISSING_CS_HOOK");
+    }
+    // 3. guards_in_loop counts surviving guards inside backedge-reachable loops.
+    {
+        dct8::lexical_scope scope;
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 1u);
+        slot_ssa_builder    ssa(g, 1u);
+        ssa.begin_block(0u);
+        const auto n = ssa.bind_entry_param(0u, val_rep::i64);
+        ssa.emit_jump(1u);
+        ssa.begin_block(1u);
+        const auto zero = ssa.emit().constant<int64_t>(0);
+        const auto pos  = ssa.emit().compare<int64_t>(cmp_pred::gt, {n.id}, zero);
+        ssa.emit().guard_pred(pos, 0u);
+        ssa.emit_branch(pos, 1u, 2u);
+        ssa.begin_block(2u);
+        const val<any_rep> ret[1] = {n};
+        ssa.emit_return(ret);
+        assert(ssa.finalize());
+        compile_metrics m{};
+        assert(simplify_graph(g, &m));
+        assert(m.guards_in_loop == 1u);
+    }
+    // 4. Single-pred chain into sealed multi-pred loop header must not hit spurious K_ACTIVE.
+    {
+        dct8::lexical_scope scope;
+        compile_arena       arena(scope);
+        prim_graph          g(arena, 2u);
+        slot_ssa_builder    ssa(g, 2u);
+        ssa.begin_block(0u);
+        const auto zero = ssa.emit().constant<int64_t>(0);
+        const auto one  = ssa.emit().constant<int64_t>(1);
+        const auto n    = ssa.bind_entry_param(0u, val_rep::i64);
+        ssa.write_local(0u, 1u, zero);   // s = 0
+        ssa.emit_jump(1u);
+        ssa.begin_block(1u);   // header (sealed after backedges)
+        const auto i_val = ssa.read_local(1u, 0u, val_rep::i64);
+        const auto cont  = ssa.emit().compare<int64_t>(cmp_pred::lt, {i_val.id}, {n.id});
+        ssa.emit_branch(cont, 2u, 4u);
+        ssa.begin_block(2u);   // single-pred body -> branch to continue (1) or add (3)
+        ssa.seal_block(2u);
+        const auto is_even = ssa.emit().compare<int64_t>(
+            cmp_pred::eq,
+            ssa.emit().binary<int64_t>(binary_kind::bit_and, {i_val.id}, one),
+            zero
+        );
+        ssa.emit_branch(is_even, 3u, 1u);
+        ssa.begin_block(3u);   // add branch reads s through bb2 -> bb1 while bb1 seals
+        ssa.seal_block(3u);
+        const auto s_cur = ssa.read_local(3u, 1u, val_rep::i64);
+        const auto s_nxt = ssa.emit().binary<int64_t>(binary_kind::add, {s_cur.id}, {i_val.id});
+        ssa.write_local(3u, 1u, s_nxt);
+        ssa.emit_jump(1u);
+        ssa.begin_block(4u);
+        const auto         s_out  = ssa.read_local(4u, 1u, val_rep::i64);
+        const val<any_rep> ret[1] = {s_out};
+        ssa.emit_return(ret);
+        assert(ssa.finalize());
+        for (const auto& nd : g.nodes)
+            assert(!(prim_op(nd.op) == prim_op::constant
+                     && const_kind(nd.subop) == const_kind::unbound));
+    }
+}
+
 }   // namespace
 
 int main() {
+    test_fail_closed_hooks_and_guards_in_loop();
     test_freeze_prim_graph_single_slab_zero_copy();
     test_layouts_and_op_table();
     test_all_32_primitives_and_ieee_const_dedup();

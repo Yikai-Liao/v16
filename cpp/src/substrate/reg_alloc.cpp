@@ -1036,6 +1036,38 @@ void serialize_deopt_meta(
     }
 }
 
+bool is_forbidden_nop_arm64(uint32_t word) noexcept {
+    // Reject HINT #0 (NOP) and architectural zero-sink ORR XZR/WZR self-moves.
+    return word == 0xD503201Fu || word == 0xAA1F03FFu || word == 0x2A1F03FFu;
+}
+
+bool is_forbidden_nop_x86_64(const uint8_t* bytes, size_t len) noexcept {
+    if (!bytes || len == 0u) return false;
+    size_t  i   = 0u;
+    uint8_t rex = 0u;
+    while (i < len && i < 4u) {
+        const uint8_t b = bytes[i];
+        if (b == 0x66u) {
+            ++i;
+            continue;
+        }
+        if (b >= 0x40u && b <= 0x4Fu) {
+            rex = b;
+            ++i;
+            continue;
+        }
+        break;
+    }
+    if (i >= len) return false;
+    const uint8_t op = bytes[i];
+    if (op == 0x90u && (rex == 0u || (rex & 0xF7u) == 0x40u)) return true;
+    if (op == 0x0Fu && i + 1u < len && bytes[i + 1u] == 0x1Fu) return true;
+    if (op == 0x87u && i + 1u < len && bytes[i + 1u] == 0xC0u
+        && (rex == 0u || rex == 0x48u))
+        return true;
+    return false;
+}
+
 }   // namespace detail
 
 /// Verify, register-allocate, validate, and emit native machine code for prog.
@@ -1073,6 +1105,17 @@ CompiledArtifact compile_mach_program(
     else
         detail::compile_arm64(prog, spec, plan, out, inspect_out);
 
+    if (out.ok() && inspect_out) {
+        for (const auto& row : inspect_out->disasm) {
+            const std::string_view m = row.mnemonic;
+            if (m == "nop" || m.starts_with("nop ") || m.starts_with("nopw")
+                || m.starts_with("nopl") || m == "hint #0" || m.starts_with("hint #0")) {
+                out.error = arch == TargetArch::X86_64 ? "VERIFY_FORBIDDEN_NOP_X86_64" :
+                                                         "VERIFY_FORBIDDEN_NOP_ARM64";
+                break;
+            }
+        }
+    }
     if (arena.oom() && out.ok()) out.error = "COMPILE_ARENA_OOM";
     if (!out.ok()) {
         const char* msg = out.error;

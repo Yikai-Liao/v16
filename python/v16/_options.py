@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Single authoritative option parser shared by `v16.enable()`, env vars, and `v16.cli`."""
 
 from __future__ import annotations

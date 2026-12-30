@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 import array
 import contextlib
 import gc
@@ -1835,6 +1836,216 @@ class TestV16Conformance(unittest.TestCase):
             with self.assertRaises(IndexError):
                 rw_bytearray(src_b, dst_b, bad_idx, 42, cb_b)
             self.assertEqual(cb_b.hits, before_hits + 1)
+
+    def test_store_fast_store_fast_and_range_continue_regressions(self):
+        v16.enable(warmup=1)
+
+        def pair(a: int, b: int):
+            x, y = a, b
+            return (x, y)
+
+        def swap(a: int, b: int):
+            a, b = b, a
+            return (a, b)
+
+        def fib_swap(n: int) -> int:
+            a, b = 0, 1
+            for _ in range(n):
+                a, b = b, a + b
+            return a
+
+        for _ in range(4):
+            self.assertEqual(pair(10, 20), (10, 20))
+            self.assertEqual(swap(10, 20), (20, 10))
+            self.assertEqual(fib_swap(10), 55)
+        for fn in (pair, swap, fib_swap):
+            info = v16.inspect(fn)
+            self.assertTrue(info["compiled"], f"{fn.__name__} must compile")
+            self.assertGreater(info["native_ok_returns"], 0)
+            self.assertGreater(len(info["prim_ir"]), 0)
+
+        def single_continue(n: int) -> int:
+            acc = 0
+            for i in range(n):
+                if i % 2 == 0:
+                    continue
+                acc += i
+            return acc
+
+        def multi_continue(n: int) -> int:
+            acc = 0
+            for i in range(n):
+                if i % 3 == 0:
+                    continue
+                if i % 5 == 0:
+                    continue
+                acc += i
+            return acc
+
+        def break_and_continue(n: int) -> int:
+            acc = 0
+            for i in range(n):
+                if i == 17:
+                    break
+                if i % 2 == 0:
+                    continue
+                acc += i
+            return acc
+
+        def nested_range_continue(n: int) -> int:
+            acc = 0
+            for i in range(n):
+                if i % 3 == 0:
+                    continue
+                for j in range(n):
+                    if j % 2 == 0:
+                        continue
+                    acc += i * 10 + j
+            return acc
+
+        def range_with_inner_while(n: int) -> int:
+            acc = 0
+            for i in range(n):
+                if i == 2:
+                    continue
+                k = 0
+                while k < i:
+                    acc += k
+                    k += 1
+            return acc
+
+        cases = [
+            (single_continue, (25,)),
+            (multi_continue, (40,)),
+            (break_and_continue, (40,)),
+            (nested_range_continue, (10,)),
+            (range_with_inner_while, (12,)),
+        ]
+        for fn, args in cases:
+            with v16.disabled():
+                expected = fn(*args)
+            for _ in range(4):
+                self.assertEqual(fn(*args), expected)
+            info = v16.inspect(fn)
+            self.assertTrue(info["compiled"], f"{fn.__name__} must compile")
+            self.assertGreater(info["native_ok_returns"], 0)
+            self.assertIn("safepoint_poll", info["prim_ir"])
+
+        # Rebinding range invalidates a compiled range+continue loop.
+        ns = {}
+        exec(
+            "def watched_cont(n):\n"
+            "    acc = 0\n"
+            "    for i in range(n):\n"
+            "        if i % 2 == 0:\n"
+            "            continue\n"
+            "        acc += i\n"
+            "    return acc\n",
+            ns,
+        )
+        wc = ns["watched_cont"]
+        for _ in range(4):
+            self.assertEqual(wc(10), 25)
+        self.assertTrue(v16.inspect(wc)["compiled"])
+        inv0 = v16.stats()["watcher_invalidations"]
+        ns["range"] = lambda n: ()
+        self.assertEqual(wc(10), 0)
+        self.assertGreater(v16.stats()["watcher_invalidations"], inv0)
+
+    def test_honest_counters_prim_ir_schema_and_range_safepoint(self):
+        import time
+
+        v16.stats(reset=True)
+        v16.enable(warmup=1)
+
+        schema = v16._v16._prim_schema()
+        self.assertEqual(schema, v16.debug.prim_schema())
+        self.assertEqual(len(schema["ops"]), 32)
+        self.assertEqual(len(schema["val_reps"]), 16)
+
+        def add_i64(a: int, b: int) -> int:
+            return a + b
+
+        def uncompiled_fn(xs: list[int]) -> int:
+            return len(xs)
+
+        for _ in range(5):
+            self.assertEqual(add_i64(10, 20), 30)
+            self.assertEqual(uncompiled_fn([1, 2]), 2)
+        info_ok = v16.inspect(add_i64)
+        self.assertTrue(info_ok["compiled"])
+        self.assertGreaterEqual(info_ok["native_ok_returns"], 4)
+        self.assertEqual(info_ok["deopt_exits"], 0)
+        self.assertEqual(info_ok["stock_fallbacks"], 0)
+        self.assertIn("binary", info_ok["prim_ir"])
+
+        info_un = v16.inspect(uncompiled_fn)
+        self.assertFalse(info_un["compiled"])
+        self.assertEqual(info_un["native_ok_returns"], 0)
+        self.assertGreater(info_un["stock_fallbacks"], 0)
+        self.assertEqual(info_un["prim_ir"], [])
+
+        # Keyword call falls back to stock CPython and increments stock_fallbacks.
+        self.assertEqual(add_i64(a=3, b=4), 7)
+        self.assertGreaterEqual(v16.inspect(add_i64)["stock_fallbacks"], 1)
+
+        # Overflow triggers boxed deopt continuation and increments deopt_exits + cutpoint telemetry.
+        st0 = v16.stats()
+        self.assertEqual(add_i64((1 << 63) - 1, 1), 1 << 63)
+        info_ovf = v16.inspect(add_i64)
+        st1 = v16.stats()
+        self.assertEqual(info_ovf["deopt_exits"], 1)
+        self.assertGreaterEqual(info_ovf["compile_metrics"]["cutpoint_hits"], 1)
+        self.assertGreaterEqual(info_ovf["compile_metrics"]["resume_steps"], 1)
+        self.assertGreaterEqual(st1["cutpoint_hits"] - st0["cutpoint_hits"], 1)
+        self.assertGreaterEqual(st1["resume_steps"] - st0["resume_steps"], 1)
+
+        # Live sys.monitoring.events.LINE interruption on a `for range` loop.
+        def range_spin(n: int) -> int:
+            acc = 1
+            for i in range(n):
+                acc = (acc + i) ^ 3
+            return acc
+
+        for _ in range(3):
+            range_spin(32)
+        self.assertTrue(v16.inspect(range_spin)["compiled"])
+        self.assertIn("safepoint_poll", v16.inspect(range_spin)["prim_ir"])
+
+        tool = sys.monitoring.PROFILER_ID
+        hits = []
+        started = threading.Event()
+        err = []
+
+        def runner():
+            try:
+                started.set()
+                range_spin(60_000_000)
+            except BaseException as exc:
+                err.append(exc)
+
+        sys.monitoring.use_tool_id(tool, "v16-range-safepoint-test")
+        try:
+            sys.monitoring.register_callback(
+                tool,
+                sys.monitoring.events.LINE,
+                lambda *a: (hits.append(1) if len(hits) < 64 else sys.monitoring.DISABLE),
+            )
+            worker = threading.Thread(target=runner, daemon=True)
+            worker.start()
+            self.assertTrue(started.wait(timeout=2.0))
+            time.sleep(0.005)
+            sys.monitoring.set_local_events(tool, range_spin.__code__, sys.monitoring.events.LINE)
+            sys.monitoring.set_events(tool, sys.monitoring.events.LINE)
+            worker.join(timeout=4.0)
+            self.assertFalse(worker.is_alive(), "for-range loop hung under sys.monitoring LINE")
+        finally:
+            sys.monitoring.set_events(tool, 0)
+            sys.monitoring.set_local_events(tool, range_spin.__code__, 0)
+            sys.monitoring.register_callback(tool, sys.monitoring.events.LINE, None)
+            sys.monitoring.free_tool_id(tool)
+        self.assertEqual(err, [])
+        self.assertGreater(len(hits), 0)
 
 
 if __name__ == "__main__":

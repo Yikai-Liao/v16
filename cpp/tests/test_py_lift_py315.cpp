@@ -240,7 +240,8 @@ void run_all_tests() {
             auto out = v16::py::lift_py315_to_prim(
                 reinterpret_cast<PyFunctionObject*>(fn), reps, IS_FREE_THREADED, arena
             );
-            V16_CHECK(out.status == LiftStatus::UnsupportedOpcode);
+            V16_CHECK(out.status == LiftStatus::Ok && out.opt_g != nullptr);
+            prim::free_frozen_prim_graph(const_cast<prim::prim_graph*>(out.frozen_resume_g));
         }
         PyObject* bool_fn = PyDict_GetItemString(dict, "f_bool");
         V16_CHECK(bool_fn != nullptr && PyFunction_Check(bool_fn));
@@ -248,7 +249,8 @@ void run_all_tests() {
         auto                                   bool_out = v16::py::lift_py315_to_prim(
             reinterpret_cast<PyFunctionObject*>(bool_fn), no_reps, IS_FREE_THREADED, arena
         );
-        V16_CHECK(bool_out.status == LiftStatus::UnsupportedOpcode);
+        V16_CHECK(bool_out.status == LiftStatus::Ok && bool_out.opt_g != nullptr);
+        prim::free_frozen_prim_graph(const_cast<prim::prim_graph*>(bool_out.frozen_resume_g));
         PyObject* var_fn = PyDict_GetItemString(dict, "f_var");
         V16_CHECK(var_fn != nullptr && PyFunction_Check(var_fn));
         auto var_out = v16::py::lift_py315_to_prim(

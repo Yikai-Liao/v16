@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """uv-friendly zero-intrusion CLI runner: `uv run v16 script.py` or `v16 -m pytest`."""
 
 from __future__ import annotations

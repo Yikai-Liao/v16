@@ -228,11 +228,13 @@ template<int Arity = -1, int Mask = -1>
     }
     rd.active_unit.store(nullptr, std::memory_order_release);
     if (status == V16_STATUS_BOXED) {
+        meta->deopt_exits.fetch_add(1, rlx);
         if (meta->deopt_count.fetch_add(1, rlx) + 1 >= 2) invalidate_fn_meta(meta, true);
         return reinterpret_cast<PyObject*>(uintptr_t(out.rets[0].obj_ref));
     }
     if (status == V16_STATUS_DETACHED) {
         meta->bailout_calls.fetch_add(1, rlx);
+        meta->stock_fallbacks.fetch_add(1, rlx);
         detached = true;
         return nullptr;
     }
@@ -445,7 +447,11 @@ PyObject* try_run_slots(
     FnMeta*          meta,
     size_t           nargs
 ) noexcept {
-    auto fallback  = [&]() { return meta->stock_vectorcall(callable, args, nargsf, kwnames); };
+    auto fallback = [&]() { return meta->stock_vectorcall(callable, args, nargsf, kwnames); };
+    auto stock_fb = [&]() {
+        meta->stock_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return fallback();
+    };
     bool attempted = false;
     bool detached  = false;
 
@@ -454,9 +460,9 @@ PyObject* try_run_slots(
     if (!classify_and_unbox_args(
             args, nargs, call.reps, call.ints, call.fps, &call.fp_mask
         ))
-        return fallback();
+        return stock_fb();
     if (nargs > 4 && call.fp_mask != 0 && call.fp_mask != (size_t{1} << nargs) - 1)
-        return fallback();
+        return stock_fb();
     call.pfx = pack_sig_slot_key({call.reps.data(), nargs}, R::void_);
 
     if (PyObject* result = try_run_slots(meta, call, attempted, detached)) return result;
@@ -471,6 +477,7 @@ PyObject* try_run_slots(
         if (PyObject* result = try_run_slots(meta, call, attempted, detached)) return result;
         if (detached) return fallback();
         if (attempted) return nullptr;
+        return stock_fb();
     }
     return fallback();
 }
@@ -566,9 +573,12 @@ PyObject* jit_vectorcall_meta(
     const bool   allow
         = process_jit_enabled()
           || (meta->verifying.load(std::memory_order_acquire) && process_verification_allowed());
-    if (!allow || kwnames || nargs >= substrate::kMaxCallArgs
-        || meta->demoted.load(std::memory_order_relaxed))
+    if (!allow) return meta->stock_vectorcall(callable, args, nargsf, kwnames);
+    if (kwnames || nargs >= substrate::kMaxCallArgs
+        || meta->demoted.load(std::memory_order_relaxed)) {
+        meta->stock_fallbacks.fetch_add(1, std::memory_order_relaxed);
         return meta->stock_vectorcall(callable, args, nargsf, kwnames);
+    }
 
     bool attempted = false;
     bool detached  = false;

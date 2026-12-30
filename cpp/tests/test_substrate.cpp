@@ -4240,6 +4240,31 @@ int main() {
         std::printf("  [OK] ARM64 top-of-frame .eh_frame & slab trampoline isolation passed!\n");
     }
 
+    {
+        using detail::is_forbidden_nop_arm64;
+        using detail::is_forbidden_nop_x86_64;
+        V16_CHECK(is_forbidden_nop_arm64(0xD503201Fu));
+        V16_CHECK(is_forbidden_nop_arm64(0xAA1F03FFu));
+        V16_CHECK(is_forbidden_nop_arm64(0x2A1F03FFu));
+        V16_CHECK(!is_forbidden_nop_arm64(0xD65F03C0u));
+        constexpr uint8_t x_nop[]      = {0x90u};
+        constexpr uint8_t x_nopw[]     = {0x66u, 0x90u};
+        constexpr uint8_t x_rex_nop[]  = {0x48u, 0x90u};
+        constexpr uint8_t x_nopl[]     = {0x0Fu, 0x1Fu, 0x00u};
+        constexpr uint8_t x_xchg[]     = {0x87u, 0xC0u};
+        constexpr uint8_t x_xchg64[]   = {0x48u, 0x87u, 0xC0u};
+        constexpr uint8_t x_xchg_r8[]  = {0x41u, 0x87u, 0xC0u};
+        constexpr uint8_t x_mov_rbp[]  = {0x48u, 0x89u, 0xE5u};
+        V16_CHECK(is_forbidden_nop_x86_64(x_nop, sizeof(x_nop)));
+        V16_CHECK(is_forbidden_nop_x86_64(x_nopw, sizeof(x_nopw)));
+        V16_CHECK(is_forbidden_nop_x86_64(x_rex_nop, sizeof(x_rex_nop)));
+        V16_CHECK(is_forbidden_nop_x86_64(x_nopl, sizeof(x_nopl)));
+        V16_CHECK(is_forbidden_nop_x86_64(x_xchg, sizeof(x_xchg)));
+        V16_CHECK(is_forbidden_nop_x86_64(x_xchg64, sizeof(x_xchg64)));
+        V16_CHECK(!is_forbidden_nop_x86_64(x_xchg_r8, sizeof(x_xchg_r8)));
+        V16_CHECK(!is_forbidden_nop_x86_64(x_mov_rbp, sizeof(x_mov_rbp)));
+    }
+
     std::printf("[test_substrate] ALL PASSED!\n");
     return 0;
 }

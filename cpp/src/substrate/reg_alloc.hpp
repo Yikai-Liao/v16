@@ -141,6 +141,8 @@ void emit_abi_moves(
 }
 
 std::string hex_enc(const uint8_t* p, size_t n);
+[[nodiscard]] bool is_forbidden_nop_arm64(uint32_t word) noexcept;
+[[nodiscard]] bool is_forbidden_nop_x86_64(const uint8_t* bytes, size_t len) noexcept;
 
 /// Shared machine-code buffer, constant-pool initializer, and hot/cold block layout driver.
 struct EmitBuf {

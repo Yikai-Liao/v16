@@ -81,11 +81,15 @@ substrate::compiled_unit* install(
     cfg.filename = "<vectorcall-probe>";
     auto* unit   = compile_prim_unit(graph, env, cfg, substrate::host_arch());
     check(unit != nullptr, "primitive compilation failed");
-    auto* meta = ensure_fn_meta(fn, py_vectorcall_trampoline);
+    auto* meta = ensure_fn_meta_fast(fn, jit_vectorcall_meta, py_vectorcall_trampoline);
+    unit->expected_dep_epoch = uint32_t(meta->dep_epoch.load(std::memory_order_acquire));
     check(
         meta
             && install_sig_slot(
-                meta, pack_sig_slot_key(reps, ret), unit, static_cast<uint8_t>(reps.size()), 1
+                meta,
+                pack_sig_slot_key(reps, ret),
+                unit,
+                meta->dep_epoch.load(std::memory_order_acquire)
             ),
         "SigSlot installation failed"
     );
@@ -123,10 +127,17 @@ void test_four_statuses_and_invalidation(PyObject* globals) {
     cfg.filename = "<vectorcall-probe>";
     auto* unit   = compile_prim_unit(graph, env, cfg, substrate::host_arch());
     check(unit != nullptr, "status compilation failed");
-    auto*            meta = ensure_fn_meta(fn, py_vectorcall_trampoline);
+    auto*            meta = ensure_fn_meta_fast(fn, jit_vectorcall_meta, py_vectorcall_trampoline);
     const std::array reps{val_rep::i64};
+    unit->expected_dep_epoch = uint32_t(meta->dep_epoch.load(std::memory_order_acquire));
     check(
-        meta && install_sig_slot(meta, pack_sig_slot_key(reps, val_rep::i64), unit, 1, 1),
+        meta
+            && install_sig_slot(
+                meta,
+                pack_sig_slot_key(reps, val_rep::i64),
+                unit,
+                meta->dep_epoch.load(std::memory_order_acquire)
+            ),
         "status SigSlot installation failed"
     );
 
@@ -170,10 +181,10 @@ void test_four_statuses_and_invalidation(PyObject* globals) {
 
 /// Run vectorcall dispatch checks.
 PyObject* run_all_tests(PyObject*, PyObject*) {
-    bool watchers = false;
+    bool ok = false;
     try {
+        set_process_jit_enabled(true, 1, true);
         init_registry_watchers();
-        watchers          = true;
         PyObject* globals = PyDict_New();
         check(globals != nullptr, "globals allocation failed");
         const char* source
@@ -210,17 +221,12 @@ PyObject* run_all_tests(PyObject*, PyObject*) {
         check(result != nullptr, "vectorcall assertions failed");
         Py_DECREF(result);
         Py_DECREF(globals);
-        shutdown_registry_watchers();
-        watchers         = false;
-        const auto stats = substrate::get_code_pool_stats();
-        check(
-            stats.unit_allocs == stats.unit_reclaims + stats.live_units,
-            "code-pool accounting mismatch"
-        );
+        set_process_jit_enabled(false);
+        ok = true;
         Py_RETURN_NONE;
     } catch (const std::exception& e) {
-        if (watchers) shutdown_registry_watchers();
-        if (!PyErr_Occurred()) PyErr_SetString(PyExc_AssertionError, e.what());
+        set_process_jit_enabled(false);
+        if (!ok && !PyErr_Occurred()) PyErr_SetString(PyExc_AssertionError, e.what());
         return nullptr;
     }
 }

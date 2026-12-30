@@ -11,6 +11,7 @@
 #include <dct8/lexical_arena.hpp>
 
 #include "lift_py315.hpp"
+#include "runtime/island.hpp"
 #include "substrate/arch_traits.hpp"
 #include "substrate/runtime/arena.hpp"
 #include "vectorcall_dispatch.hpp"
@@ -146,7 +147,7 @@ int py_on_host_prim(
     const auto&  rg = *inv->ctx->frozen_resume_g;
     const auto   op = Op(nd.op);
     const size_t n  = rg.nodes.size();
-    if (op == Op::safepoint_poll) return PyErr_CheckSignals() ? -1 : 0;
+    if (op == Op::safepoint_poll) return island::handle_pending_eval() < 0 ? -1 : 0;
     if (op == Op::box) {
         auto* x = boxed(vals[nd.lhs], R(nd.policy));
         if (!x) return fail_err(PyExc_RuntimeError, "unsupported boxed continuation input");
@@ -231,9 +232,35 @@ int py_on_return(
     return 0;
 }
 
+struct LineObsState {
+    PyCodeObject*         co{nullptr};
+    std::vector<uint32_t> disabled_offsets{};
+    bool                  all_disabled{false};
+};
+
+prim::step_verdict on_line_step(
+    void* raw, uint32_t, uint8_t, prim::prim_loc loc, const prim::step_cursor*
+) noexcept {
+    auto* st = static_cast<LineObsState*>(raw);
+    if (!st || !st->co || st->all_disabled || loc.py_lineno == V16_NO_LINE)
+        return V16_STEP_CONTINUE;
+    if (std::find(st->disabled_offsets.begin(), st->disabled_offsets.end(), loc.bc_offset)
+        != st->disabled_offsets.end())
+        return V16_STEP_CONTINUE;
+    bool disabled = false;
+    if (island::fire_line_event(st->co, loc.py_lineno, disabled) < 0) return V16_STEP_ABORT;
+    if (disabled) {
+        try {
+            st->disabled_offsets.push_back(loc.bc_offset);
+        } catch (...) { st->all_disabled = true; }
+    }
+    return V16_STEP_CONTINUE;
+}
+
 void reclaim_deopt_ctx(void* raw) noexcept {
     if (auto* ow = static_cast<PyDeoptContext*>(raw)) {
         if (ow->pinned_const && Py_IsInitialized()) Py_DECREF(ow->pinned_const);
+        if (ow->code_obj && Py_IsInitialized()) Py_DECREF(ow->code_obj);
         prim::free_frozen_prim_graph(const_cast<prim::prim_graph*>(ow->frozen_resume_g));
         delete ow;
     }
@@ -297,6 +324,7 @@ prim::lower_env make_py_lower_env(PyDeoptContext* ow) noexcept {
     env.unbox_f64_fn         = py_unbox_f64;
     env.on_deopt_spill_frame = py_on_deopt_spill_frame;
     env.deopt_ctx            = ow;
+    env.eval_breaker_addr    = island::eval_breaker_address(env.clean_eval_breaker);
     return env;
 }
 
@@ -355,8 +383,13 @@ uint32_t py_on_deopt_spill_frame(const substrate::deopt_spill_frame* frame, void
     host.ctx          = &inv;
     host.on_host_prim = py_on_host_prim;
     host.on_return    = py_on_return;
-    const auto& cp    = ctx->frozen_resume_g->cutpoints[frame->cutpoint_id];
-    const auto  res   = prim::resume_boxed(*ctx->frozen_resume_g, cur, cp, host);
+    const auto&         cp = ctx->frozen_resume_g->cutpoints[frame->cutpoint_id];
+    LineObsState        obs_state{ctx->code_obj};
+    const bool          use_obs = ctx->code_obj && island::has_active_observation(ctx->code_obj);
+    prim::step_observer obs{&obs_state, V16_STEP_LINE_CHANGE, {}, &on_line_step};
+    const auto          res
+        = prim::resume_boxed(*ctx->frozen_resume_g, cur, cp, host, use_obs ? &obs : nullptr);
+    record_deopt_resume(res.steps, ctx->owner);
     if (res.status == prim::resume_status::returned) {
         out->rets[0].obj_ref = res.obj_ref;
         return out->status   = V16_STATUS_BOXED;
@@ -429,7 +462,21 @@ bool try_compile_and_install_sig(FnMeta* meta, std::span<const R> param_reps) no
     std::copy_n(param_reps.data(), param_reps.size(), ow->param_reps.data());
     ow->pinned_const = out.pinned_const;
     out.pinned_const = nullptr;
-    env.deopt_ctx    = ow;
+    ow->owner        = meta;
+    ow->code_obj     = reinterpret_cast<PyCodeObject*>(
+        Py_XNewRef(PyFunction_GetCode(reinterpret_cast<PyObject*>(fn)))
+    );
+    try {
+        for (const auto& blk : out.opt_g->blocks)
+            for (uint32_t nid : blk.insts.span())
+                ow->prim_ops.push_back(out.opt_g->nodes[nid].op);
+    } catch (...) {
+        Py_XDECREF(ow->pinned_const);
+        Py_XDECREF(ow->code_obj);
+        delete ow;
+        return reject();
+    }
+    env.deopt_ctx = ow;
     prim::lower_config cfg{};
     cfg.abi      = prim::entry_abi::prim_status_out;
     cfg.resume_g = out.frozen_resume_g;
@@ -439,6 +486,7 @@ bool try_compile_and_install_sig(FnMeta* meta, std::span<const R> param_reps) no
     if (!lr.ok() || !unit) {
         if (unit) substrate::release_unit_pin(unit);
         Py_XDECREF(ow->pinned_const);
+        Py_XDECREF(ow->code_obj);
         delete ow;
         return reject();
     }

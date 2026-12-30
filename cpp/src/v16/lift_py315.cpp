@@ -212,18 +212,16 @@ bool rewrite_range_loops(
         PyErr_Clear();
         if (!global_absent || !builtin_is_range) continue;
         if (code[i + 1].op != STORE_FAST_LOAD_FAST && code[i + 1].op != STORE_FAST) continue;
-        uint32_t back = 0;
+        std::vector<uint32_t> loop_backs;
         for (size_t j = i + 1; j < code.size(); ++j)
             if (is_bjump(code[j].op) && code[j].next >= code[j].arg
-                && code[j].next - code[j].arg == code[i].pc) {
-                back = code[j].pc;
-                break;
-            }
-        if (!back || code[i].next + code[i].arg >= clen) continue;
+                && code[j].next - code[j].arg == code[i].pc)
+                loop_backs.push_back(code[j].pc);
+        if (loop_backs.empty() || code[i].next + code[i].arg >= clen) continue;
         if (std::find(pending_range_keys.begin(), pending_range_keys.end(), key)
             == pending_range_keys.end())
             pending_range_keys.push_back(key);
-        backs.push_back(back);
+        backs.insert(backs.end(), loop_backs.begin(), loop_backs.end());
         code[i - pfx].op = code[i - 1].op = NOP;
         code[i - 2].op                    = OP_RANGE_CALL;
         code[i].op                        = OP_RANGE_FOR_ITER;
@@ -695,7 +693,7 @@ struct Lifter {
             const uint32_t x = (a >> 4) & 15u, y = a & 15u;
             if (x >= nlocals || y >= nlocals || st.stack.size() < 2u) return false;
             const auto vy = pop(st), vx = pop(st);
-            return wr_loc(st, x, vx) && wr_loc(st, y, vy);
+            return wr_loc(st, x, vy) && wr_loc(st, y, vx);
         }
         case STORE_FAST_LOAD_FAST: {
             const uint32_t s = (a >> 4) & 15u, l = a & 15u;
@@ -786,7 +784,8 @@ struct Lifter {
                     = gb().binary<int64_t>(B::add, {ind.v.id}, gb().constant<int64_t>(1));
                 push(st, nxt, R::i64);
                 push(st, stop.v, R::i64);
-            } else if (ins.op == JUMP_BACKWARD) {
+            }
+            if (ins.op == JUMP_BACKWARD) {
                 const auto cp = uint16_t(resume_g.cutpoints.size());
                 if (!add_cp(st, off, cp, {})) return false;
                 gb().safepoint_poll(cp);

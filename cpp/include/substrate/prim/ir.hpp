@@ -19,23 +19,27 @@
 namespace v16::prim {
 
 enum class val_rep : uint8_t {
-    void_,
-    bool_,
-    i8,
-    u8,
-    i16,
-    u16,
-    i32,
-    u32,
-    i64,
-    u64,
-    f32,
-    f64,
-    obj_ref,
-    exact_acc,
-    span_view,
-    locked_tok
+#define V16_PRIM_REP(name, code) name = code,
+#include "substrate/prim/reps.def"
 };
+
+inline constexpr uint8_t K_VAL_REP_COUNT = 0u
+#define V16_PRIM_REP(name, code) +1u
+#include "substrate/prim/reps.def"
+    ;
+static_assert(K_VAL_REP_COUNT == V16_REP_COUNT, "reps.def count must match V16_REP_COUNT");
+
+inline constexpr auto K_VAL_REP_NAMES = []() constexpr {
+    std::array<const char*, K_VAL_REP_COUNT> t{};
+#define V16_PRIM_REP(name, code) t[code] = #name;
+#include "substrate/prim/reps.def"
+    return t;
+}();
+
+[[nodiscard]] constexpr const char* val_rep_name(val_rep r) noexcept {
+    const auto i = uint8_t(r);
+    return (i < K_VAL_REP_COUNT && K_VAL_REP_NAMES[i]) ? K_VAL_REP_NAMES[i] : "invalid_val_rep";
+}
 
 struct any_rep {};
 struct obj_ref {

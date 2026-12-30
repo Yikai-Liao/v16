@@ -24,6 +24,9 @@ struct PyDeoptContext {
     std::array<prim::val_rep, 4>                       ret_reps{};
     std::array<prim::val_rep, substrate::kMaxCallArgs> param_reps{};
     PyObject*                                          pinned_const{nullptr};
+    FnMeta*                                            owner{nullptr};
+    PyCodeObject*                                      code_obj{nullptr};
+    std::vector<uint8_t>                               prim_ops{};
 };
 
 void                   init_small_int_cache() noexcept;

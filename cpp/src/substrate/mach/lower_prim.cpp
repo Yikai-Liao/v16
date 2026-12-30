@@ -805,20 +805,19 @@ struct lower_ctx {
             return emit_rc_op(true, vregs[n.lhs]) && (record_def(id, vregs[n.lhs]), true);
         case prim_op::release_ref: return emit_rc_op(false, vregs[n.lhs]);
         case prim_op::borrow_pin: return record_def(id, vregs[n.lhs]), true;
-        case prim_op::critical_enter:
-            if (env.cs_enter_slot_fn && env.cs_slot_bytes > 0u) {
-                const uint16_t sm
-                    = p.slot_addr(host_res_slot, (uint32_t(n.aux_id) * env.cs_slot_bytes) / 8u);
-                const uint16_t bv = (n.rhs < vregs.size() && vregs[n.rhs] != kInvalidVReg) ?
-                                        vregs[n.rhs] :
-                                        p.imm_i64(0);
-                call_v(env.cs_enter_slot_fn, {sm, vregs[n.lhs], bv, p.imm_i64(int64_t(n.aux_id))});
-                return record_def(id, sm), true;
-            }
-            return record_def(id, p.imm_i64(int64_t(n.aux_id))), true;
+        case prim_op::critical_enter: {
+            if (!env.cs_enter_slot_fn || env.cs_slot_bytes == 0u) return fail("MISSING_CS_HOOK");
+            const uint16_t sm
+                = p.slot_addr(host_res_slot, (uint32_t(n.aux_id) * env.cs_slot_bytes) / 8u);
+            const uint16_t bv = (n.rhs < vregs.size() && vregs[n.rhs] != kInvalidVReg) ?
+                                    vregs[n.rhs] :
+                                    p.imm_i64(0);
+            call_v(env.cs_enter_slot_fn, {sm, vregs[n.lhs], bv, p.imm_i64(int64_t(n.aux_id))});
+            return record_def(id, sm), true;
+        }
         case prim_op::critical_exit:
-            if (env.cs_exit_slot_fn && env.cs_slot_bytes > 0u)
-                call_v(env.cs_exit_slot_fn, {vregs[n.lhs]});
+            if (!env.cs_exit_slot_fn || env.cs_slot_bytes == 0u) return fail("MISSING_CS_HOOK");
+            call_v(env.cs_exit_slot_fn, {vregs[n.lhs]});
             return true;
         case prim_op::region_branch: {
             const uint32_t t_bb = n.aux_id, f_bb = n.extra_u16;
@@ -873,7 +872,7 @@ struct lower_ctx {
             return true;
         }
         case prim_op::safepoint_poll: {
-            if (!env.eval_breaker_addr) return true;
+            if (!env.eval_breaker_addr) return fail("MISSING_EVAL_BREAKER");
             const uint16_t ci  = p.add_const_u64(fn_u64(env.eval_breaker_addr), "eval_breaker");
             const uint16_t cur = p.ld_i64(p.ld_cp(ci), 0), cold = req_deopt(n.aux_id);
             if (env.clean_eval_breaker == 0u)
@@ -883,24 +882,25 @@ struct lower_ctx {
             return true;
         }
         case prim_op::deopt_continue: return p.jmp(req_deopt(n.aux_id, n.subop)), true;
-        case prim_op::span_acquire:
-            if (env.span_acquire_slot_fn && env.span_slot_bytes > 0u) {
-                const uint16_t cold = req_deopt(n.aux_id, V16_FAULT_CALLEE_EXC);
-                p.br_z(vregs[n.lhs], cold);
-                const uint32_t boff = uint32_t(env.cs_slot_bytes) * res_layout.cs_slot_count
-                                      + uint32_t(n.subop) * env.span_slot_bytes;
-                const uint16_t sm   = p.slot_addr(host_res_slot, boff / 8u);
-                const uint16_t sl = p.imm_i64(int64_t(n.subop)), pl = p.imm_i64(int64_t(n.policy));
-                const uint16_t rc = call_i(
-                    env.span_acquire_slot_fn, {sm, vregs[n.lhs], sl, pl, p.imm_i64(ctx_i64())}
-                );
-                p.br_cmp_imm(CondCode::Lt, canon_int(rc, val_rep::i32), 0, cold);
-                return record_def(id, sm), true;
-            }
-            return p.br_z(vregs[n.lhs], req_deopt(n.aux_id)), record_def(id, vregs[n.lhs]), true;
+        case prim_op::span_acquire: {
+            if (!env.span_acquire_slot_fn || env.span_slot_bytes == 0u)
+                return fail("MISSING_SPAN_HOOK");
+            const uint16_t cold = req_deopt(n.aux_id, V16_FAULT_CALLEE_EXC);
+            p.br_z(vregs[n.lhs], cold);
+            const uint32_t boff = uint32_t(env.cs_slot_bytes) * res_layout.cs_slot_count
+                                  + uint32_t(n.subop) * env.span_slot_bytes;
+            const uint16_t sm = p.slot_addr(host_res_slot, boff / 8u);
+            const uint16_t sl = p.imm_i64(int64_t(n.subop)), pl = p.imm_i64(int64_t(n.policy));
+            const uint16_t rc = call_i(
+                env.span_acquire_slot_fn, {sm, vregs[n.lhs], sl, pl, p.imm_i64(ctx_i64())}
+            );
+            p.br_cmp_imm(CondCode::Lt, canon_int(rc, val_rep::i32), 0, cold);
+            return record_def(id, sm), true;
+        }
         case prim_op::span_release:
-            if (env.span_release_slot_fn && env.span_slot_bytes > 0u)
-                call_v(env.span_release_slot_fn, {vregs[n.lhs], p.imm_i64(ctx_i64())});
+            if (!env.span_release_slot_fn || env.span_slot_bytes == 0u)
+                return fail("MISSING_SPAN_HOOK");
+            call_v(env.span_release_slot_fn, {vregs[n.lhs], p.imm_i64(ctx_i64())});
             return true;
         case prim_op::stream_kernel: {
             if (!env.stream_exec_fn) return fail("MISSING_STREAM_EXEC_FN");

@@ -968,6 +968,55 @@ struct SimplifyCtx {
         return !g.oom();
     }
 
+    /// Count surviving guard_pred/guard_epoch nodes inside natural backedge loops.
+    [[nodiscard]] bool count_guards_in_loop() noexcept {
+        if (!metrics) return true;
+        cfg_dom_tree dom(arena);
+        if (!dom.build(g)) return false;
+        const size_t        nbb = g.blocks.size();
+        arena_vec<uint8_t>  in_loop(arena);
+        arena_vec<uint32_t> seen(arena), stack(arena);
+        if (!in_loop.resize_zeroed(nbb) || !seen.resize_zeroed(nbb)) return false;
+        uint32_t stamp = 0u;
+        for (uint32_t u : dom.rpo) {
+            const bool ok = for_each_term_edge(g, u, [&](uint32_t h, uint8_t) noexcept {
+                if (h == PRIM_RETURN_BB || h >= nbb || !dom.dominates(h, u)) return true;
+                ++stamp;
+                seen[h]    = stamp;
+                in_loop[h] = 1u;
+                if (u != h && seen[u] != stamp) {
+                    seen[u]    = stamp;
+                    in_loop[u] = 1u;
+                    if (!stack.push_back(u)) return false;
+                    while (!stack.empty()) {
+                        const uint32_t cur = stack[stack.size() - 1u];
+                        stack.pop_back();
+                        for (const cfg_edge& e : dom.preds_of(cur)) {
+                            const uint32_t p = e.pred_bb;
+                            if (p < nbb && seen[p] != stamp) {
+                                seen[p]    = stamp;
+                                in_loop[p] = 1u;
+                                if (!stack.push_back(p)) return false;
+                            }
+                        }
+                    }
+                }
+                return true;
+            });
+            if (!ok) return false;
+        }
+        size_t count = 0u;
+        for (uint32_t b = 0; b < nbb; ++b) {
+            if (!in_loop[b]) continue;
+            for (uint32_t id : g.blocks[b].insts.span()) {
+                const auto op = prim_op(g.nodes[id].op);
+                if (op == prim_op::guard_pred || op == prim_op::guard_epoch) ++count;
+            }
+        }
+        metrics->guards_in_loop = uint16_t(std::min<size_t>(count, UINT16_MAX));
+        return !arena.oom();
+    }
+
     /// Run constant folding, local guard deduplication, substitution, LICM, and DCE.
     [[nodiscard]] bool run() noexcept {
         for (size_t i = 0; i < g.nodes.size(); ++i) {
@@ -1001,7 +1050,8 @@ struct SimplifyCtx {
                 if (dup ? !mark_dead(id) : !seen.push_back(id)) return false;
             }
         }
-        return apply_subst_to_graph(g, subst) && licm() && compact_and_dce();
+        return apply_subst_to_graph(g, subst) && licm() && compact_and_dce()
+               && count_guards_in_loop();
     }
 };
 

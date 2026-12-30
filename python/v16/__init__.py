@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """V16: Minimalist C++20 + Google Highway + DCT8 Arena + unipar JIT for CPython 3.15+.
 
 Interface contract:

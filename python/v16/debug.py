@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Dedicated internal diagnostics, CI controls, and fault-bisection surface (`v16.debug`).
 
 Consolidates internal controls away from the 8-primitive top-level `v16` API:
@@ -29,6 +30,7 @@ from typing import Any
 
 import v16
 from ._v16 import (
+    _prim_schema as _raw_prim_schema,
     compile_dry_run as _compile_dry_run,
     compiled_units,
     enable_crash_diagnostics,
@@ -42,6 +44,7 @@ from ._v16 import (
 __all__ = [
     "snapshot",
     "dry_run",
+    "prim_schema",
     "bisect_command",
     "set_compile_fuel",
     "set_max_code_bytes",
@@ -51,6 +54,11 @@ __all__ = [
     "enable_crash_diagnostics",
     "memory_report",
 ]
+
+
+def prim_schema() -> dict[str, list[str]]:
+    """Return authoritative PrimIR op names and val_rep names from ops.def and reps.def."""
+    return _raw_prim_schema()
 
 
 def dry_run(

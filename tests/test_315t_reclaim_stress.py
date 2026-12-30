@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Differential Oracle #5: Zero-STW EntryStubTable + Batch EBR + stria WatcherGraph stress test.
 
 Verifies under 8 concurrent threads:

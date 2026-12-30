@@ -191,6 +191,7 @@ struct ResumeVM {
     bool                 can_ho    = false;
     bool                 has_pos   = false;
     bool                 edge_pend = false;
+    uint64_t             steps     = 0u;
     resume_result        exit_res  = K_RAISED;
 
     bool def(uint32_t i) const noexcept { return i < ncnt && (vfl[i] & F_DEF) != 0u; }
@@ -499,6 +500,7 @@ struct ResumeVM {
             if (ip >= bb.insts.size) return K_RAISED;
 
             const uint32_t id       = bb.insts.data[ip];
+            ++steps;
             const auto&    n        = g.nodes[id];
             const auto     op       = prim_op(n.op);
             const prim_loc loc      = g.locs[id];
@@ -735,7 +737,9 @@ resume_result resume_boxed(
         resume_g.nodes.size(),
         resume_g.blocks.size()
     };
-    return vm.init() ? vm.run() : K_RAISED;
+    auto res  = vm.init() ? vm.run() : K_RAISED;
+    res.steps = vm.steps;
+    return res;
 }
 
 }   // namespace v16::prim

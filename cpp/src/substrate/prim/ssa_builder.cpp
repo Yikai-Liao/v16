@@ -274,23 +274,46 @@ uint32_t slot_ssa_builder::lookup_slot(u32 bb, u16 slot, val_rep rep) noexcept {
 }
 
 uint32_t slot_ssa_builder::lookup_via_preds(u32 bb, u16 slot, val_rep rep) noexcept {
-    const size_t cell = size_t(bb) * total_slots_ + slot;
-    if (!(graph_->blocks[bb].flags & PRIM_BB_SEALED)) {
-        const u32 p = make_block_param(bb, rep);
-        if (p != UINT32_MAX) (void)incomplete_.push_back({bb, slot, 0u, p});
-        return defs_[cell] = p;
+    substrate::arena_vec<u32> chain(*graph_->arena);
+    auto                      unwind = [&](u32 val, bool clear_only = false) noexcept {
+        for (size_t i = chain.size(); i-- > 0u;) {
+            const u32 b = chain[i];
+            if (clear_only) {
+                defs_[size_t(b) * total_slots_ + slot] = UINT32_MAX;
+                continue;
+            }
+            val = (val == UINT32_MAX) ? UINT32_MAX : coerce_edge_val(b, 0u, val, rep);
+            defs_[size_t(b) * total_slots_ + slot] = val;
+        }
+        return val;
+    };
+    u32 cur = bb;
+    while (true) {
+        if (!ensure_block_state(cur)) return unwind(UINT32_MAX, true);
+        const size_t cur_cell = size_t(cur) * total_slots_ + slot;
+        if (defs_[cur_cell] == K_ACTIVE) return unwind(unbound_sentinel(rep));
+        if (defs_[cur_cell] != UINT32_MAX) return unwind(resolve_alias(defs_[cur_cell]));
+        if (!(graph_->blocks[cur].flags & PRIM_BB_SEALED)) {
+            const u32 p = make_block_param(cur, rep);
+            if (p != UINT32_MAX) (void)incomplete_.push_back({cur, slot, 0u, p});
+            return unwind(defs_[cur_cell] = p);
+        }
+        const u32 ec = graph_->blocks[cur].in_edges.size;
+        if (ec == 0u) return unwind(defs_[cur_cell] = unbound_sentinel(rep));
+        if (ec == 1u) {
+            if (!chain.push_back(cur)) return unwind(UINT32_MAX, true);
+            defs_[cur_cell] = K_ACTIVE;
+            cur             = graph_->blocks[cur].in_edges.data[0].pred_bb;
+            continue;
+        }
+        // Clear temporary K_ACTIVE marks before recursing into multi-pred header fill so sibling
+        // backedges/continue edges resolve to the header block param instead of unbound_sentinel.
+        (void)unwind(UINT32_MAX, true);
+        const u32 p = make_block_param(cur, rep);
+        if (p == UINT32_MAX) return UINT32_MAX;
+        defs_[cur_cell] = p;
+        return unwind(fill_param_operands(cur, slot, p));
     }
-    const u32 ec = graph_->blocks[bb].in_edges.size;
-    if (ec == 0u) return defs_[cell] = unbound_sentinel(rep);
-    if (ec == 1u) {
-        defs_[cell]        = K_ACTIVE;
-        const u32 raw      = lookup_slot(graph_->blocks[bb].in_edges.data[0].pred_bb, slot, rep);
-        return defs_[cell] = (raw == UINT32_MAX) ? UINT32_MAX : coerce_edge_val(bb, 0u, raw, rep);
-    }
-    const u32 p = make_block_param(bb, rep);
-    if (p == UINT32_MAX) return UINT32_MAX;
-    defs_[cell] = p;
-    return fill_param_operands(bb, slot, p);
 }
 
 uint32_t slot_ssa_builder::fill_param_operands(u32 bb, u16 slot, u32 pid) noexcept {
