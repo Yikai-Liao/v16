@@ -6,6 +6,4 @@ license = "MIT"
 
 [dependencies]
 gimli = { version = "0.34", features = ["write", "std"] }
-jit-allocator2 = "0.2"
 libc = "0.2"
-seize = "0.5"

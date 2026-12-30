@@ -18,6 +18,9 @@ extern "C" {
 typedef struct V16AbiLayout {
     size_t   pyobject_size;
     size_t   ob_type_off;
+    size_t   ob_tid_off;        // 0 on GIL builds; Py_GIL_DISABLED Biased RC offset otherwise.
+    size_t   ob_ref_local_off;  // 0 on GIL builds; Py_GIL_DISABLED Biased RC offset otherwise.
+    size_t   ob_ref_shared_off; // 0 on GIL builds; Py_GIL_DISABLED Biased RC offset otherwise.
     size_t   pyfloat_fval_off;
     size_t   codeunit_size;
     size_t   pycode_size;
@@ -26,6 +29,10 @@ typedef struct V16AbiLayout {
     size_t   eval_breaker_off;
     uint32_t is_free_threaded;
 } V16AbiLayout;
+
+// One-time lock-free initializer called at module init (outside any lock).
+// Returns 0 on success.
+int v16_init_island_state(void);
 
 // Strip PEP 669 instrumentation and adaptive specialization back to base opcode.
 uint8_t v16_base_opcode(uint8_t op);
@@ -36,26 +43,27 @@ uint8_t v16_inline_cache_units(uint8_t op);
 // Return pointer to 2-byte wordcode stream inside PyCodeObject and set *out_len if non-null.
 const uint16_t *v16_code_units(PyObject *code, size_t *out_len);
 
-// Anchor the interpreter's main-thread eval_breaker pointer so worker compiles never dangle.
-void v16_init_eval_breaker_anchor(void);
+// Return the executing thread's &PyThreadState->eval_breaker, valid for the active vectorcall.
+// Never caches a cross-thread pointer (prevents worker-exit UAF and missed async/STW bits).
+const uintptr_t *v16_current_eval_breaker_addr(void);
 
-// Return a lifetime-safe eval_breaker address (falls back to instrumentation_version).
-const uintptr_t *v16_eval_breaker_addr(void);
-
-// Sync and return the shared clean eval_breaker baseline address, or NULL when monitoring is active.
+// Return the current interpreter's clean instrumentation_version baseline address for equality
+// checks against *v16_current_eval_breaker_addr(), or NULL when observation/events are active.
+// Never poll this address alone as a safepoint.
 const uintptr_t *v16_clean_eval_breaker_addr(void);
 
-// Advance the shared clean eval_breaker baseline after monitoring completely detaches.
+// Issue a per-interpreter visibility barrier when observation is inactive.
 void v16_sync_clean_eval_breaker(void);
 
 // Dispatch pending signals, GC, GIL drop, and async exceptions on the current thread.
 int v16_handle_pending_eval(void);
 
-// Return 1 if tracing, profiling, or sys.monitoring events are active globally; 0 otherwise.
+// Return 1 if tracing, profiling, or sys.monitoring events are active on the current interpreter.
 int v16_has_active_observation(void);
 
-// Fire sys.monitoring LINE callbacks for code at lineno (offset reserved).
-// Returns -1 on Python exception, 0 to continue firing, 1 if disabled or no active tool.
+// Fire sys.monitoring LINE callbacks for code at lineno (offset reserved; PEP 669 takes line).
+// Returns -1 on Python exception, 0 to continue firing, 1 if disabled or no active tool,
+// or 2 on free-threaded 3.15t when active observation must defer to the stock interpreter.
 int v16_fire_line_event(PyObject *code, int32_t offset, int32_t lineno);
 
 // Populate real sizeof/offsetof layout metrics from CPython 3.15 / 3.15t internal headers.

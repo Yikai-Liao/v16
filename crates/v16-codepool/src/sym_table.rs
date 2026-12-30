@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-//! Thread-safe symbol and PC-to-source-location registry for JIT code units.
+//! Bounded symbol and PC-to-source-location registry tied to `CodeUnit` lifecycle.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// Maps one emitted machine-code offset to a source line and optional bytecode offset.
@@ -19,14 +20,13 @@ pub struct SymSpec {
     pub pc_locs: Vec<PcLoc>,
 }
 
-/// Snapshot of a registered JIT code symbol and its lifecycle timestamps.
+/// Snapshot of a live registered JIT code symbol.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SymRecord {
     pub id: u32,
     pub start_pc: u64,
     pub end_pc: u64,
     pub load_mono_ns: u64,
-    pub unload_mono_ns: Option<u64>,
     pub name: String,
     pub filename: String,
     pub pc_locs: Vec<PcLoc>,
@@ -34,11 +34,11 @@ pub struct SymRecord {
 
 #[derive(Default)]
 struct SymState {
-    records: Vec<SymRecord>,
-    live_count: usize,
+    next_id: u32,
+    live: HashMap<u32, SymRecord>,
 }
 
-/// Mutex-protected symbol registry mirroring V16's profiler/debugger export contract.
+/// Mutex-protected live symbol registry; entries are removed when their `CodeUnit` drops.
 #[derive(Default)]
 pub struct SymTable {
     state: Mutex<SymState>,
@@ -54,56 +54,59 @@ impl SymTable {
             return None;
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let id = u32::try_from(st.records.len().checked_add(1)?).ok()?;
-        st.records.push(SymRecord {
+        let id = st.next_id.checked_add(1)?;
+        st.next_id = id;
+        st.live.insert(
             id,
-            start_pc,
-            end_pc,
-            load_mono_ns: clock_monotonic_ns(),
-            unload_mono_ns: None,
-            name: spec.name,
-            filename: spec.filename,
-            pc_locs: spec.pc_locs,
-        });
-        st.live_count += 1;
+            SymRecord {
+                id,
+                start_pc,
+                end_pc,
+                load_mono_ns: clock_monotonic_ns(),
+                name: spec.name,
+                filename: spec.filename,
+                pc_locs: spec.pc_locs,
+            },
+        );
         Some(id)
     }
 
-    pub fn mark_unloaded(&self, id: u32) {
+    pub fn unregister(&self, id: u32) {
         if id == 0 {
             return;
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let idx = (id - 1) as usize;
-        if let Some(rec) = st.records.get_mut(idx)
-            && rec.unload_mono_ns.is_none()
-        {
-            let ts = clock_monotonic_ns();
-            rec.unload_mono_ns = Some(ts.max(1));
-            st.live_count = st.live_count.saturating_sub(1);
-        }
+        st.live.remove(&id);
     }
 
     pub fn live_count(&self) -> usize {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).live_count
-    }
-
-    pub fn snapshot(&self) -> Vec<SymRecord> {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .records
-            .clone()
+            .live
+            .len()
+    }
+
+    pub fn snapshot(&self) -> Vec<SymRecord> {
+        let mut recs: Vec<SymRecord> = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .live
+            .values()
+            .cloned()
+            .collect();
+        recs.sort_by_key(|r| r.id);
+        recs
     }
 
     /// Resolve a runtime PC inside a currently live symbol record to its closest preceding `PcLoc`.
     pub fn lookup_pc(&self, pc: u64) -> Option<(SymRecord, Option<PcLoc>)> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let rec = st
-            .records
-            .iter()
-            .rev()
-            .find(|r| r.unload_mono_ns.is_none() && pc >= r.start_pc && pc < r.end_pc)?;
+            .live
+            .values()
+            .find(|r| pc >= r.start_pc && pc < r.end_pc)?;
         let off = u32::try_from(pc - rec.start_pc).ok()?;
         let loc = rec
             .pc_locs

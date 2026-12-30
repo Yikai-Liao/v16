@@ -24,41 +24,51 @@
 _Static_assert(sizeof(_Atomic(uintptr_t)) == sizeof(uintptr_t), "atomic uintptr_t size mismatch");
 _Static_assert(ATOMIC_POINTER_LOCK_FREE == 2, "atomic pointer must be lock-free");
 
-static _Atomic(const uintptr_t *) g_primary_eval_breaker = NULL;
-static _Alignas(64) _Atomic(uintptr_t) g_clean_eval_breaker = 0;
+// Stores CPython's immortal _PyInstrumentation_DISABLE singleton without any lock or leaked ref.
+static _Atomic(PyObject *) g_monitoring_disable = NULL;
+
+// Use PyThreadState_GetUnchecked() instead of _PyThreadState_GET() because under Py_BUILD_CORE=1
+// without Py_BUILD_CORE_MODULE, _PyThreadState_GET() references the unexported _Py_tss_tstate.
+static PyThreadState *current_tstate(void) {
+    return PyThreadState_GetUnchecked();
+}
 
 static int has_active_or_registered_monitoring(PyThreadState *ts) {
     if (ts == NULL) return 0;
-    if (ts->c_tracefunc != NULL || ts->c_profilefunc != NULL) return 1;
-    if (ts->interp == NULL) return 0;
-    if (ts->interp->sys_tracing_threads != 0 || ts->interp->sys_profiling_threads != 0) return 1;
+    if (_Py_atomic_load_ptr_acquire((const void *)&ts->c_tracefunc) != NULL ||
+        _Py_atomic_load_ptr_acquire((const void *)&ts->c_profilefunc) != NULL) {
+        return 1;
+    }
+    PyInterpreterState *interp = ts->interp;
+    if (interp == NULL) return 0;
+    if (_Py_atomic_load_ssize_acquire(&interp->sys_tracing_threads) != 0 ||
+        _Py_atomic_load_ssize_acquire(&interp->sys_profiling_threads) != 0) {
+        return 1;
+    }
     for (size_t i = 0; i < _PY_MONITORING_UNGROUPED_EVENTS; ++i) {
-        if (ts->interp->monitors.tools[i] != 0u) return 1;
+        if (_Py_atomic_load_uint8(&interp->monitors.tools[i]) != 0u) return 1;
     }
     for (int tid = 0; tid < PY_MONITORING_TOOL_IDS; ++tid) {
-        if (ts->interp->monitoring_tool_names[tid] != NULL) return 1;
+        if (_Py_atomic_load_ptr_acquire((const void *)&interp->monitoring_tool_names[tid]) != NULL) {
+            return 1;
+        }
     }
     return 0;
 }
 
 static PyObject *monitoring_disable_sentinel(void) {
-    static PyMutex mu = {0};
-    static PyObject *cached = NULL;
-    PyMutex_Lock(&mu);
-    if (cached == NULL) {
-        PyObject *mon = PySys_GetObject("monitoring");
-        if (mon != NULL) {
-            PyObject *val = PyObject_GetAttrString(mon, "DISABLE");
-            if (val != NULL) {
-                cached = val; // Keep reference alive for interpreter lifetime.
-            } else {
-                PyErr_Clear();
-            }
-        }
-    }
-    PyObject *out = cached;
-    PyMutex_Unlock(&mu);
-    return out;
+    PyObject *sentinel = atomic_load_explicit(&g_monitoring_disable, memory_order_acquire);
+    return sentinel != NULL ? sentinel : &_PyInstrumentation_DISABLE;
+}
+
+int v16_init_island_state(void) {
+    PyObject *expected = NULL;
+    PyObject *sentinel = &_PyInstrumentation_DISABLE;
+    (void)atomic_compare_exchange_strong_explicit(
+        &g_monitoring_disable, &expected, sentinel,
+        memory_order_release, memory_order_relaxed
+    );
+    return 0;
 }
 
 uint8_t v16_base_opcode(uint8_t op) {
@@ -86,80 +96,71 @@ const uint16_t *v16_code_units(PyObject *code, size_t *out_len) {
     return (const uint16_t *)_PyCode_CODE(co);
 }
 
-void v16_init_eval_breaker_anchor(void) {
-    PyThreadState *ts = PyThreadState_GetUnchecked();
-    if (ts == NULL) return;
-    const uintptr_t *expected = NULL;
-    (void)atomic_compare_exchange_strong_explicit(
-        &g_primary_eval_breaker, &expected, &ts->eval_breaker,
-        memory_order_release, memory_order_relaxed
-    );
-}
-
-const uintptr_t *v16_eval_breaker_addr(void) {
-    const uintptr_t *primary = atomic_load_explicit(&g_primary_eval_breaker, memory_order_acquire);
-    if (primary != NULL) return primary;
-    PyThreadState *ts = PyThreadState_GetUnchecked();
-    if (ts == NULL) return NULL;
-    // Fallback to interpreter-lifetime instrumentation_version so worker exit never dangles.
-    return ts->interp != NULL ? &ts->interp->ceval.instrumentation_version : &ts->eval_breaker;
+const uintptr_t *v16_current_eval_breaker_addr(void) {
+    PyThreadState *ts = current_tstate();
+    return ts != NULL ? (const uintptr_t *)&ts->eval_breaker : NULL;
 }
 
 void v16_sync_clean_eval_breaker(void) {
-    const uintptr_t *addr = atomic_load_explicit(&g_primary_eval_breaker, memory_order_acquire);
-    if (addr == NULL) return;
-    const uintptr_t cur = _Py_atomic_load_uintptr_relaxed((uintptr_t *)addr);
-    if (cur == atomic_load_explicit(&g_clean_eval_breaker, memory_order_relaxed)) return;
-    if ((cur & (uintptr_t)_PY_EVAL_EVENTS_MASK) != 0u) return;
+    PyThreadState *ts = current_tstate();
+    if (ts == NULL || ts->interp == NULL) return;
     atomic_thread_fence(memory_order_seq_cst);
-    PyThreadState *ts = PyThreadState_GetUnchecked();
-    if (ts == NULL || ts->interp == NULL || has_active_or_registered_monitoring(ts)) return;
-    if (_Py_atomic_load_uintptr_relaxed((uintptr_t *)addr) != cur) return;
-    atomic_store_explicit(&g_clean_eval_breaker, cur, memory_order_release);
+    (void)has_active_or_registered_monitoring(ts);
 }
 
 const uintptr_t *v16_clean_eval_breaker_addr(void) {
-    const uintptr_t *primary = atomic_load_explicit(&g_primary_eval_breaker, memory_order_acquire);
-    if (primary == NULL) return NULL;
-    PyThreadState *ts = PyThreadState_GetUnchecked();
-    if (ts == NULL) return NULL;
-    v16_sync_clean_eval_breaker();
-    const uintptr_t cur = _Py_atomic_load_uintptr_relaxed((uintptr_t *)primary);
-    const uintptr_t clean = cur & ~(uintptr_t)_PY_EVAL_EVENTS_MASK;
+    PyThreadState *ts = current_tstate();
+    if (ts == NULL || ts->interp == NULL) return NULL;
+    atomic_thread_fence(memory_order_seq_cst);
     if (has_active_or_registered_monitoring(ts)) return NULL;
-    if (atomic_load_explicit(&g_clean_eval_breaker, memory_order_acquire) != clean) return NULL;
-    return (const uintptr_t *)&g_clean_eval_breaker;
+    const uintptr_t mask = (uintptr_t)_PY_EVAL_EVENTS_MASK;
+    const uintptr_t instr_ver = _Py_atomic_load_uintptr_acquire(&ts->interp->ceval.instrumentation_version);
+    const uintptr_t cur = _Py_atomic_load_uintptr_acquire(&ts->eval_breaker);
+    if ((instr_ver & mask) != 0u) return NULL;
+    if ((cur & ~mask) != instr_ver) return NULL;
+    // Per-interpreter lifetime; only used as clean baseline for comparison against &ts->eval_breaker.
+    return (const uintptr_t *)&ts->interp->ceval.instrumentation_version;
 }
 
 int v16_handle_pending_eval(void) {
-    PyThreadState *ts = PyThreadState_GetUnchecked();
+    PyThreadState *ts = current_tstate();
     if (ts == NULL) return PyErr_CheckSignals();
-    if ((_Py_atomic_load_uintptr_relaxed(&ts->eval_breaker) & _PY_EVAL_EVENTS_MASK) == 0u) {
+    if ((_Py_atomic_load_uintptr_acquire(&ts->eval_breaker) & _PY_EVAL_EVENTS_MASK) == 0u) {
         return 0;
     }
     return _Py_HandlePending(ts);
 }
 
 int v16_has_active_observation(void) {
-    return has_active_or_registered_monitoring(PyThreadState_GetUnchecked());
+    return has_active_or_registered_monitoring(current_tstate());
 }
 
 int v16_fire_line_event(PyObject *code, int32_t offset, int32_t lineno) {
     (void)offset;
-    PyThreadState *ts = PyThreadState_GetUnchecked();
+    PyThreadState *ts = current_tstate();
     if (ts == NULL || ts->interp == NULL || code == NULL || !PyCode_Check(code)) return 1;
     const PyCodeObject *co = (const PyCodeObject *)code;
-    uint8_t tools = ts->interp->monitors.tools[PY_MONITORING_EVENT_LINE];
-    if (co->_co_monitoring != NULL) {
-        tools |= co->_co_monitoring->active_monitors.tools[PY_MONITORING_EVENT_LINE];
+    uint8_t tools = _Py_atomic_load_uint8(&ts->interp->monitors.tools[PY_MONITORING_EVENT_LINE]);
+    const _PyCoMonitoringData *co_mon =
+        (const _PyCoMonitoringData *)_Py_atomic_load_ptr_acquire((const void *)&co->_co_monitoring);
+    if (co_mon != NULL) {
+        tools |= _Py_atomic_load_uint8(&co_mon->active_monitors.tools[PY_MONITORING_EVENT_LINE]);
     }
     if (tools == 0u) return 1;
+#ifdef Py_GIL_DISABLED
+    // Free-threaded 3.15t: monitoring_callables has no exported lock against concurrent
+    // register_callback updates. Defer active observation safely to the stock interpreter.
+    (void)lineno;
+    return 2;
+#else
     PyObject *disable_obj = monitoring_disable_sentinel();
     int any_active = 0;
     int all_disabled = 1;
     for (int tid = 0; tid < PY_MONITORING_TOOL_IDS; ++tid) {
         if ((tools & (1u << tid)) == 0u) continue;
-        PyObject *cb = ts->interp->monitoring_callables[tid][PY_MONITORING_EVENT_LINE];
+        PyObject *cb = (PyObject *)_Py_atomic_load_ptr_acquire(
+            (const void *)&ts->interp->monitoring_callables[tid][PY_MONITORING_EVENT_LINE]
+        );
         if (cb == NULL || cb == Py_None) continue;
         any_active = 1;
         Py_INCREF(cb);
@@ -176,6 +177,7 @@ int v16_fire_line_event(PyObject *code, int32_t offset, int32_t lineno) {
         Py_DECREF(res);
     }
     return (!any_active || all_disabled) ? 1 : 0;
+#endif
 }
 
 void v16_get_abi_layout(V16AbiLayout *out) {
@@ -183,22 +185,28 @@ void v16_get_abi_layout(V16AbiLayout *out) {
     memset(out, 0, sizeof(*out));
     out->pyobject_size = sizeof(PyObject);
     out->ob_type_off = offsetof(PyObject, ob_type);
+#ifdef Py_GIL_DISABLED
+    out->ob_tid_off = offsetof(PyObject, ob_tid);
+    out->ob_ref_local_off = offsetof(PyObject, ob_ref_local);
+    out->ob_ref_shared_off = offsetof(PyObject, ob_ref_shared);
+    out->is_free_threaded = 1u;
+#else
+    out->ob_tid_off = 0u;
+    out->ob_ref_local_off = 0u;
+    out->ob_ref_shared_off = 0u;
+    out->is_free_threaded = 0u;
+#endif
     out->pyfloat_fval_off = offsetof(PyFloatObject, ob_fval);
     out->codeunit_size = sizeof(_Py_CODEUNIT);
     out->pycode_size = sizeof(PyCodeObject);
     out->pydictv_valid_off = offsetof(PyDictValues, valid);
     out->pydictv_values_off = offsetof(PyDictValues, values);
     out->eval_breaker_off = offsetof(PyThreadState, eval_breaker);
-#ifdef Py_GIL_DISABLED
-    out->is_free_threaded = 1u;
-#else
-    out->is_free_threaded = 0u;
-#endif
 }
 
 int v16_is_gil_enabled(void) {
 #ifdef Py_GIL_DISABLED
-    PyThreadState *ts = PyThreadState_GetUnchecked();
+    PyThreadState *ts = current_tstate();
     if (ts == NULL || ts->interp == NULL || ts->interp->ceval.gil == NULL) return 0;
     return _PyEval_IsGILEnabled(ts) ? 1 : 0;
 #else
