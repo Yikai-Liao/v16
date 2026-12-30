@@ -431,7 +431,10 @@ class TestContractHonesty(unittest.TestCase):
                 + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15
             )
 
-        self.assertEqual(spill_loop(3), spill_loop(3))
+        with _V16.disabled():
+            expected_spill = spill_loop(3)
+        self.assertEqual(spill_loop(3), expected_spill)
+        self.assertEqual(spill_loop(3), expected_spill)
         spill_info = _V16.inspect(spill_loop)
         assert_native_witness(self, spill_info, min_calls=2, label="spill_loop_metrics")
         scm = spill_info["compile_metrics"]

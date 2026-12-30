@@ -1068,12 +1068,9 @@ fn analyze_bytecode(
     nlocals: usize,
 ) -> Result<BytecodeAnalysis, LiftErr> {
     let (words, n) = (nlocals.div_ceil(64), insns.len());
-    // Account conservatively for live_in, worst-case LoopInfo.assignments, fwd_preds,
-    // preds (headers + <=2n edges), back_srcs, BinaryHeap, queued, and LoopInfo structs.
-    let per_insn = std::mem::size_of::<usize>() * 5
-        + std::mem::size_of::<Vec<usize>>()
-        + std::mem::size_of::<LoopInfo>()
-        + std::mem::size_of::<bool>();
+    // Conservative per-insn byte bound covering fwd_preds, preds (headers + <=2n edges),
+    // back_srcs, BinaryHeap, queued, LoopInfo/end_to_headers B-tree nodes, and Vec capacity slack.
+    let per_insn = 256usize;
     let est_bytes = n
         .checked_mul(words)
         .and_then(|lw| lw.checked_mul(2 * std::mem::size_of::<u64>()))
@@ -1374,15 +1371,15 @@ mod tests {
         let c = analyze_bytecode(&self_lp, &offs(&self_lp), 2).expect("self loop");
         assert!(c.is_live(0, 0) && c.is_live(1, 0) && c.is_live(1, 1));
 
-        // Liveness memory budget rejects both huge nlocals and huge nlocals == 0 metadata.
+        // Liveness memory budget rejects huge nlocals, huge nlocals == 0, and dense self-loops.
         let tiny = [ins(0, CanonicalOp::ReturnValue)];
         let err = analyze_bytecode(&tiny, &offs(&tiny), (MAX_LIVENESS_BYTES / 8 + 1) * 64);
         assert!(matches!(err, Err(LiftErr::BudgetExhausted(_))));
-        let n_zero = MAX_LIVENESS_BYTES / (std::mem::size_of::<usize>() * 5) + 1;
+        let n_zero = MAX_LIVENESS_BYTES / 256 + 1;
         let many: Vec<_> = (0..n_zero)
-            .map(|i| ins(i as u32, CanonicalOp::Nop))
+            .map(|i| ins(i as u32, CanonicalOp::Jump(i as u32, true)))
             .collect();
-        let err0 = analyze_bytecode(&many, &BTreeMap::new(), 0);
+        let err0 = analyze_bytecode(&many, &offs(&many), 0);
         assert!(matches!(err0, Err(LiftErr::BudgetExhausted(_))));
     }
 
