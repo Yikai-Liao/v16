@@ -2,16 +2,14 @@
 //! Fused flat-CFG dom-preorder reducer over a verified [`PrimGraph`].
 // Ref: V8 Turboshaft (2025, v8/src/compiler/turboshaft/value-numbering-reducer.h) — flat-CFG single-pass reducer
 // Ref: Cranelift aegraph (Fallin 2023-2025, cranelift/codegen/src/egraph/elaborate.rs & scoped_hash_map.rs) — dom-preorder scoped GVN + loop_stack LICM elaboration
-// Ref: Braun et al. (CC 2013) — trivial/invariant block-parameter pruning
-// Ref: Cooper-Harvey-Kennedy (2001) — dominators & natural loops reused from verify.rs
+// Ref: Cooper-Harvey-Kennedy (2001) — dominance & natural loops reused from verify.rs
 
-use std::collections::{BTreeMap, VecDeque};
-use std::hash::{DefaultHasher, Hash, Hasher};
-
-use cranelift_entity::{EntityRef, EntitySet, PrimaryMap, SecondaryMap};
+use cranelift_entity::{EntityRef, EntitySet, SecondaryMap};
+use stria::FlatMap;
 
 use crate::algebra::{BinaryOp, CmpPred, eval_binary, eval_cast, eval_unary};
-use crate::graph::{Block, PrimGraph, Terminator};
+use crate::cfg_opt::{RepMap, apply_rep, compact_cfg, dce, is_pure, prune_cfg, resolve};
+use crate::graph::{PrimGraph, Terminator};
 use crate::op::{OpEffect, PrimOp};
 use crate::rep::{BlockId, ConstVal, InstId, Val, ValType, ValueId};
 use crate::verify::{collect_preds, compute_idom, natural_loop, strictly_dom, verify_graph};
@@ -27,133 +25,13 @@ pub struct OptStats {
 const FOLD: u8 = 1;
 const GVN: u8 = 2;
 const LICM: u8 = 4;
-type OpTbl = BTreeMap<u64, Vec<(PrimOp, ValueId)>>;
-type RepMap = SecondaryMap<ValueId, Option<ValueId>>;
 
-fn tbl_put(tbl: &mut OpTbl, op: PrimOp, v: ValueId) -> Result<ValueId, (u64, ValueId)> {
-    let mut h = DefaultHasher::new();
-    op.hash(&mut h);
-    let k = h.finish();
-    let b = tbl.entry(k).or_default();
-    match b.iter().find(|&&(e, _)| e == op) {
-        Some(&(_, p)) => Ok(p),
-        None => (b.push((op, v)), Err((k, v))).1,
+fn val_c(v: Val) -> ConstVal {
+    match v {
+        Val::I64(x) => ConstVal::I64(x),
+        Val::F64(x) => ConstVal::f64(x),
+        Val::Bool(b) => ConstVal::Bool(b),
     }
-}
-
-fn tbl_undo(tbl: &mut OpTbl, undo: Vec<(u64, ValueId)>) {
-    for (k, v) in undo {
-        if let Some(b) = tbl.get_mut(&k) {
-            b.retain(|&(_, x)| x != v);
-        }
-    }
-}
-
-fn is_pure(g: &PrimGraph, op: PrimOp) -> bool {
-    match op.effect() {
-        OpEffect::Pure => true,
-        OpEffect::MayDeopt => {
-            let v = op.uses().into_iter().flatten().next();
-            op.is_pure_for_operands(v.map_or(ValType::I64, |id| g.value_types[id]))
-        }
-        OpEffect::MayRunPython | OpEffect::MemWrite => false,
-    }
-}
-
-fn succs_mut(t: &mut Terminator) -> [Option<(&mut BlockId, &mut Vec<ValueId>)>; 2] {
-    match t {
-        Terminator::Jump { target, args } => [Some((target, args)), None],
-        Terminator::BranchIf {
-            then_bb,
-            then_args,
-            else_bb,
-            else_args,
-            ..
-        } => [Some((then_bb, then_args)), Some((else_bb, else_args))],
-        Terminator::Return(_) | Terminator::ReturnPair(..) | Terminator::Deopt { .. } => {
-            [None, None]
-        }
-    }
-}
-
-fn resolve(rep: &RepMap, mut v: ValueId) -> ValueId {
-    while let Some(n) = rep[v].filter(|&n| n != v) {
-        v = n;
-    }
-    v
-}
-
-fn remap_op(op: PrimOp, f: &impl Fn(ValueId) -> ValueId) -> PrimOp {
-    match op {
-        PrimOp::Param { index } => PrimOp::Param { index },
-        PrimOp::Constant { val } => PrimOp::Constant { val },
-        PrimOp::Unary { op, val } => PrimOp::Unary { op, val: f(val) },
-        PrimOp::Binary { op, lhs, rhs } => PrimOp::Binary {
-            op,
-            lhs: f(lhs),
-            rhs: f(rhs),
-        },
-        PrimOp::Compare { pred, lhs, rhs } => PrimOp::Compare {
-            pred,
-            lhs: f(lhs),
-            rhs: f(rhs),
-        },
-        PrimOp::Cast { to, val } => PrimOp::Cast { to, val: f(val) },
-        PrimOp::SafepointPoll {} => PrimOp::SafepointPoll {},
-    }
-}
-
-fn apply_rep(g: &mut PrimGraph, rep: &RepMap) {
-    let f = |v| resolve(rep, v);
-    for blk in g.blocks.values_mut() {
-        blk.insts
-            .iter()
-            .for_each(|&i| g.insts[i].op = remap_op(g.insts[i].op, &f));
-        match &mut blk.term {
-            Terminator::BranchIf { cond, .. } | Terminator::Return(cond) => *cond = f(*cond),
-            Terminator::ReturnPair(a, b) => (*a, *b) = (f(*a), f(*b)),
-            Terminator::Jump { .. } | Terminator::Deopt { .. } => {}
-        }
-        succs_mut(&mut blk.term)
-            .into_iter()
-            .flatten()
-            .for_each(|(_, a)| a.iter_mut().for_each(|v| *v = f(*v)));
-    }
-}
-
-fn compact_cfg(g: &mut PrimGraph) -> bool {
-    let (mut vis, mut q) = (EntitySet::new(), VecDeque::from([g.entry]));
-    vis.insert(g.entry);
-    while let Some(bb) = q.pop_front() {
-        for (to, _) in g.blocks[bb].term.succs().into_iter().flatten() {
-            if vis.insert(to) {
-                q.push_back(to);
-            }
-        }
-    }
-    let (mut bmap, mut nb, mut ni) = (
-        SecondaryMap::<BlockId, Option<BlockId>>::new(),
-        PrimaryMap::new(),
-        PrimaryMap::new(),
-    );
-    for (bb, blk) in g.blocks.iter().filter(|&(b, _)| vis.contains(b)) {
-        let insts = blk.insts.iter().map(|&i| ni.push(g.insts[i])).collect();
-        bmap[bb] = Some(nb.push(Block {
-            params: blk.params.clone(),
-            insts,
-            term: blk.term.clone(),
-        }));
-    }
-    nb.values_mut().for_each(|b| {
-        succs_mut(&mut b.term)
-            .into_iter()
-            .flatten()
-            .for_each(|(t, _)| *t = bmap[*t].expect("live"))
-    });
-    let ch = nb.len() != g.blocks.len() || ni.len() != g.insts.len();
-    g.entry = bmap[g.entry].expect("entry live");
-    (g.blocks, g.insts) = (nb, ni);
-    ch
 }
 
 fn fold_eval(
@@ -161,25 +39,17 @@ fn fold_eval(
     op: PrimOp,
     cs: &SecondaryMap<ValueId, Option<ConstVal>>,
 ) -> Option<Result<ConstVal, ValueId>> {
-    let to_c = |v: Val| match v {
-        Val::I64(x) => ConstVal::I64(x),
-        Val::F64(x) => ConstVal::f64(x),
-        Val::Bool(b) => ConstVal::Bool(b),
-    };
-    let ic = |v| {
-        if let Some(ConstVal::I64(n)) = cs[v] {
-            Some(n)
-        } else {
-            None
-        }
+    let ic = |v| match cs[v] {
+        Some(ConstVal::I64(n)) => Some(n),
+        _ => None,
     };
     match op {
         PrimOp::Param { .. } | PrimOp::Constant { .. } | PrimOp::SafepointPoll {} => None,
-        PrimOp::Unary { op, val } => eval_unary(op, cs[val]?.to_val()).map(|x| Ok(to_c(x))),
-        PrimOp::Cast { to, val } => eval_cast(cs[val]?.to_val(), to).map(|x| Ok(to_c(x))),
+        PrimOp::Unary { op, val } => eval_unary(op, cs[val]?.to_val()).map(|x| Ok(val_c(x))),
+        PrimOp::Cast { to, val } => eval_cast(cs[val]?.to_val(), to).map(|x| Ok(val_c(x))),
         PrimOp::Binary { op, lhs, rhs } => {
             if let (Some(a), Some(b)) = (cs[lhs], cs[rhs]) {
-                return eval_binary(op, a.to_val(), b.to_val()).map(|x| Ok(to_c(x)));
+                return eval_binary(op, a.to_val(), b.to_val()).map(|x| Ok(val_c(x)));
             }
             if g.value_types[lhs] != ValType::I64 {
                 return None;
@@ -220,7 +90,7 @@ struct LoopFrame {
     body: EntitySet<BlockId>,
     ph: Option<BlockId>,
     prefix_bb: Option<BlockId>,
-    undo: Vec<(u64, ValueId)>,
+    undo: Vec<PrimOp>,
 }
 
 struct ElabCtx {
@@ -230,8 +100,10 @@ struct ElabCtx {
     cs: SecondaryMap<ValueId, Option<ConstVal>>,
     rep: RepMap,
     def_b: SecondaryMap<ValueId, Option<BlockId>>,
-    env: OpTbl,
-    entry_tbl: OpTbl,
+    idom: SecondaryMap<BlockId, Option<BlockId>>,
+    env: FlatMap<PrimOp, ValueId>,
+    entry_tbl: FlatMap<PrimOp, ValueId>,
+    entry_hoisted: EntitySet<InstId>,
     entry_prefix: Vec<InstId>,
     preds: Vec<Vec<usize>>,
     kids: SecondaryMap<BlockId, Vec<BlockId>>,
@@ -248,16 +120,43 @@ fn deopt_reason(g: &PrimGraph, b: BlockId) -> Option<u32> {
 
 fn mark_outer(stack: &mut [LoopFrame], k: usize, new_bb: BlockId) {
     let h = stack[k].header;
-    stack
-        .iter_mut()
-        .take(k)
-        .filter(|f| f.body.contains(h))
-        .for_each(|f| {
-            f.body.insert(new_bb);
-        });
+    for outer in stack.iter_mut().take(k) {
+        if outer.body.contains(h) {
+            outer.body.insert(new_bb);
+        }
+    }
 }
 
 impl ElabCtx {
+    fn dominates(&self, d: BlockId, mut u: BlockId) -> bool {
+        while u != d {
+            let Some(p) = self.idom[u] else {
+                return false;
+            };
+            if p == u {
+                return false;
+            }
+            u = p;
+        }
+        true
+    }
+
+    fn ph_idom_target(&self, k: usize) -> Option<BlockId> {
+        let h = self.stack[k].header;
+        self.stack[k].ph.or(self.idom[h])
+    }
+
+    fn inv_for(&self, k: usize, op: PrimOp) -> bool {
+        let Some(ph_dom) = self.ph_idom_target(k) else {
+            return false;
+        };
+        let body = &self.stack[k].body;
+        op.uses()
+            .into_iter()
+            .flatten()
+            .all(|u| self.def_b[u].is_some_and(|d| !body.contains(d) && self.dominates(d, ph_dom)))
+    }
+
     fn get_ph(&mut self, g: &mut PrimGraph, k: usize) -> BlockId {
         if let Some(p) = self.stack[k].ph {
             return p;
@@ -283,13 +182,15 @@ impl ElabCtx {
                 .map(|(_, ty)| g.add_block_param(ph, ty))
                 .collect();
             for p in out {
-                succs_mut(&mut g.blocks[p].term)
-                    .into_iter()
-                    .flatten()
-                    .filter(|(t, _)| **t == h)
-                    .for_each(|(t, _)| *t = ph);
+                for (t, _) in g.blocks[p].term.succs_mut().into_iter().flatten() {
+                    if *t == h {
+                        *t = ph;
+                    }
+                }
             }
             g.blocks[ph].term = Terminator::Jump { target: h, args };
+            self.idom[ph] = self.idom[h];
+            self.idom[h] = Some(ph);
             mark_outer(&mut self.stack, k, ph);
             ph
         };
@@ -297,14 +198,7 @@ impl ElabCtx {
         ph
     }
 
-    fn inv_for(&self, k: usize, op: PrimOp) -> bool {
-        op.uses()
-            .into_iter()
-            .flatten()
-            .all(|u| self.def_b[u].is_some_and(|d| !self.stack[k].body.contains(d)))
-    }
-
-    fn walk(&mut self, g: &mut PrimGraph, bb: BlockId) {
+    fn visit_block(&mut self, g: &mut PrimGraph, bb: BlockId) -> Vec<PrimOp> {
         if self.mode & LICM != 0
             && let Some(body) = self.loops[bb].clone()
             && self.preds[bb.index()]
@@ -322,7 +216,7 @@ impl ElabCtx {
         let (mut undo, mut w) = (Vec::new(), 0);
         for r in 0..g.blocks[bb].insts.len() {
             let i = g.blocks[bb].insts[r];
-            let mut op = remap_op(g.insts[i].op, &|v| resolve(&self.rep, v));
+            let mut op = g.insts[i].op.map_uses(|v| resolve(&self.rep, v));
             g.insts[i].op = op;
             if let Some((v, _)) = g.insts[i].result {
                 if let PrimOp::Constant { val } = op {
@@ -345,25 +239,25 @@ impl ElabCtx {
                 if self.mode & GVN != 0
                     && matches!(op, PrimOp::Constant { .. } | PrimOp::Param { .. })
                 {
-                    match tbl_put(&mut self.entry_tbl, op, v) {
-                        Ok(prev) => (self.rep[v], self.changed) = (Some(prev), true),
-                        Err(_) => {
-                            self.changed |= bb != g.entry;
-                            self.def_b[v] = Some(g.entry);
-                            self.entry_prefix.push(i);
-                        }
+                    if let Some(&prev) = self.entry_tbl.get(&op) {
+                        (self.rep[v], self.changed) = (Some(prev), true);
+                    } else {
+                        self.entry_tbl.insert(op, v);
+                        self.changed |= bb != g.entry;
+                        self.def_b[v] = Some(g.entry);
+                        self.entry_hoisted.insert(i);
+                        self.entry_prefix.push(i);
                     }
                     continue;
                 }
                 if is_pure(g, op) {
-                    let tok = if self.mode & GVN != 0 {
-                        match tbl_put(&mut self.env, op, v) {
-                            Ok(prev) => {
-                                (self.rep[v], self.changed) = (Some(prev), true);
-                                continue;
-                            }
-                            Err(t) => Some(t),
+                    let inserted = if self.mode & GVN != 0 {
+                        if let Some(&prev) = self.env.get(&op) {
+                            (self.rep[v], self.changed) = (Some(prev), true);
+                            continue;
                         }
+                        self.env.insert(op, v);
+                        Some(op)
                     } else {
                         None
                     };
@@ -377,13 +271,13 @@ impl ElabCtx {
                         let p = self.get_ph(g, k);
                         g.blocks[p].insts.push(i);
                         (self.def_b[v], self.changed) = (Some(p), true);
-                        if let Some(t) = tok {
-                            self.stack[k].undo.push(t);
+                        if let Some(tok) = inserted {
+                            self.stack[k].undo.push(tok);
                         }
                         continue;
                     }
-                    if let Some(t) = tok {
-                        undo.push(t);
+                    if let Some(tok) = inserted {
+                        undo.push(tok);
                     }
                 }
             }
@@ -454,8 +348,11 @@ impl ElabCtx {
                         then_args,
                         else_bb,
                         else_args,
-                    } if self.def_b[resolve(&self.rep, cond)]
-                        .is_some_and(|d| !self.stack[k].body.contains(d)) =>
+                    } if self.ph_idom_target(k).is_some_and(|ph_dom| {
+                        self.def_b[resolve(&self.rep, cond)].is_some_and(|d| {
+                            !self.stack[k].body.contains(d) && self.dominates(d, ph_dom)
+                        })
+                    }) =>
                     {
                         let pair = deopt_reason(g, else_bb)
                             .map(|r| (false, r, then_bb, then_args))
@@ -469,8 +366,14 @@ impl ElabCtx {
                                 Terminator::Deopt { reason: 0 },
                             );
                             let (nph, db) = (g.add_block(), g.add_block());
-                            (g.blocks[nph].term, g.blocks[db].term) =
-                                (old, Terminator::Deopt { reason: r });
+                            g.blocks[nph].term = old;
+                            g.blocks[db].term = Terminator::Deopt { reason: r };
+                            self.idom[nph] = Some(p);
+                            self.idom[db] = Some(p);
+                            let h = self.stack[k].header;
+                            if self.idom[h] == Some(p) {
+                                self.idom[h] = Some(nph);
+                            }
                             let (t_bb, e_bb) = if on_t { (db, nph) } else { (nph, db) };
                             let rc = resolve(&self.rep, cond);
                             g.blocks[p].term = Terminator::BranchIf {
@@ -503,116 +406,110 @@ impl ElabCtx {
                 });
             }
         }
-        self.kids[bb]
-            .clone()
-            .into_iter()
-            .for_each(|c| self.walk(g, c));
-        tbl_undo(&mut self.env, undo);
-        if let Some(f) = self.stack.pop_if(|f| f.header == bb) {
-            tbl_undo(&mut self.env, f.undo);
-        }
+        undo
     }
+}
+
+enum DomStep {
+    Enter(BlockId),
+    Exit(BlockId, Vec<PrimOp>),
 }
 
 fn elaborate(g: &mut PrimGraph, mode: u8) -> (bool, u32) {
     let mut changed = compact_cfg(g);
     let preds = collect_preds(g);
-    let Ok(idom) = compute_idom(g, &preds) else {
+    let Ok(raw_idom) = compute_idom(g, &preds) else {
         return (changed, 0);
     };
+    let mut idom = SecondaryMap::new();
     let mut kids = SecondaryMap::<BlockId, Vec<BlockId>>::new();
-    idom.iter()
-        .enumerate()
-        .filter(|&(b, &p)| b != p && p != usize::MAX)
-        .for_each(|(b, &p)| kids[BlockId::new(p)].push(BlockId::new(b)));
+    for (b, &p) in raw_idom.iter().enumerate() {
+        if p != usize::MAX {
+            idom[BlockId::new(b)] = Some(BlockId::new(p));
+            if b != p {
+                kids[BlockId::new(p)].push(BlockId::new(b));
+            }
+        }
+    }
     let mut loops = SecondaryMap::<BlockId, Option<EntitySet<BlockId>>>::new();
     if mode & LICM != 0 {
         for (bb, blk) in g.blocks.iter() {
             for (to, _) in blk.term.succs().into_iter().flatten() {
-                if to == bb || strictly_dom(&idom, to.index(), bb.index()) {
+                if (to == bb || strictly_dom(&raw_idom, to.index(), bb.index()))
+                    && let Some(nodes) = natural_loop(to.index(), bb.index(), &preds, &raw_idom)
+                {
                     let set = loops[to].get_or_insert_with(EntitySet::new);
-                    natural_loop(to.index(), bb.index(), &preds)
-                        .into_iter()
-                        .for_each(|x| {
-                            set.insert(BlockId::new(x));
-                        });
+                    for x in nodes {
+                        set.insert(BlockId::new(x));
+                    }
                 }
             }
         }
     }
     let mut def_b = SecondaryMap::new();
     for (bb, blk) in g.blocks.iter() {
-        blk.params.iter().for_each(|&(v, _)| def_b[v] = Some(bb));
-        blk.insts
-            .iter()
-            .filter_map(|&i| g.insts[i].result)
-            .for_each(|(v, _)| def_b[v] = Some(bb));
+        for &(v, _) in &blk.params {
+            def_b[v] = Some(bb);
+        }
+        for &i in &blk.insts {
+            if let Some((v, _)) = g.insts[i].result {
+                def_b[v] = Some(bb);
+            }
+        }
     }
     let mut ctx = ElabCtx {
         mode,
         changed: false,
         guards: 0,
         cs: SecondaryMap::new(),
-        rep: SecondaryMap::new(),
+        rep: RepMap::new(),
         def_b,
-        env: OpTbl::new(),
-        entry_tbl: OpTbl::new(),
+        idom,
+        env: FlatMap::default(),
+        entry_tbl: FlatMap::default(),
+        entry_hoisted: EntitySet::new(),
         entry_prefix: Vec::new(),
         preds,
         kids,
         loops,
         stack: Vec::new(),
     };
-    ctx.walk(g, g.entry);
+    let mut dom_stack = vec![DomStep::Enter(g.entry)];
+    while let Some(step) = dom_stack.pop() {
+        match step {
+            DomStep::Enter(bb) => {
+                let undo = ctx.visit_block(g, bb);
+                dom_stack.push(DomStep::Exit(bb, undo));
+                for &c in ctx.kids[bb].iter().rev() {
+                    dom_stack.push(DomStep::Enter(c));
+                }
+            }
+            DomStep::Exit(bb, undo) => {
+                for op in undo {
+                    ctx.env.remove(&op);
+                }
+                if let Some(f) = ctx.stack.pop_if(|f| f.header == bb) {
+                    for op in f.undo {
+                        ctx.env.remove(&op);
+                    }
+                }
+            }
+        }
+    }
     if !ctx.entry_prefix.is_empty() {
-        ctx.entry_prefix.append(&mut g.blocks[g.entry].insts);
-        g.blocks[g.entry].insts = ctx.entry_prefix;
+        let mut new_entry = ctx.entry_prefix;
+        for &i in &g.blocks[g.entry].insts {
+            if !ctx.entry_hoisted.contains(i) {
+                new_entry.push(i);
+            }
+        }
+        g.blocks[g.entry].insts = new_entry;
     }
     if ctx.changed {
         apply_rep(g, &ctx.rep);
         changed = true;
     }
     (changed | compact_cfg(g), ctx.guards)
-}
-
-fn retain_params(g: &mut PrimGraph, keep: &SecondaryMap<BlockId, Vec<bool>>) -> bool {
-    let mut ch = false;
-    for (bb, blk) in g.blocks.iter_mut() {
-        let (mut i, n) = (0, blk.params.len());
-        blk.params.retain(|_| {
-            i += 1;
-            keep[bb][i - 1]
-        });
-        ch |= blk.params.len() != n;
-    }
-    if ch {
-        for blk in g.blocks.values_mut() {
-            for (to, args) in succs_mut(&mut blk.term).into_iter().flatten() {
-                let mut i = 0;
-                args.retain(|_| {
-                    i += 1;
-                    keep[*to][i - 1]
-                });
-            }
-        }
-    }
-    ch
-}
-
-fn inc_args(g: &PrimGraph) -> SecondaryMap<BlockId, Vec<Vec<ValueId>>> {
-    let mut inc = SecondaryMap::new();
-    g.blocks
-        .iter()
-        .for_each(|(b, blk)| inc[b] = vec![Vec::new(); blk.params.len()]);
-    g.blocks
-        .values()
-        .flat_map(|b| b.term.succs().into_iter().flatten())
-        .for_each(|(to, args)| {
-            args.iter()
-                .enumerate()
-                .for_each(|(k, &a)| inc[to][k].push(a));
-        });
-    inc
 }
 
 /// Pass (a): exact Python/IEEE-754 constant folding, `i64` identities, and branch folding.
@@ -628,238 +525,21 @@ pub fn gvn(g: &mut PrimGraph) -> bool {
 /// Pass (d): hoist loop-invariant pure ops and unconditional entry-prefix `MayDeopt` guards.
 pub fn licm(g: &mut PrimGraph) -> u32 {
     let mut total = 0;
-    for _ in 0..8 {
+    loop {
         let (ch, h) = elaborate(g, LICM);
         total += h;
         if !ch {
-            break;
+            return total;
         }
-    }
-    total
-}
-
-/// Pass (b): dead/invariant block-param pruning, trampoline jump threading, and block merging.
-pub fn prune_cfg(g: &mut PrimGraph) -> bool {
-    let (mut ch, preds, mut inc) = (compact_cfg(g), collect_preds(g), inc_args(g));
-    if let Ok(idom) = compute_idom(g, &preds) {
-        #[derive(Clone, Copy, PartialEq, Eq, Default)]
-        enum Lat {
-            #[default]
-            Top,
-            Val(ValueId),
-            Bot,
-        }
-        let (mut lat, mut def_b) = (
-            SecondaryMap::new(),
-            SecondaryMap::<ValueId, Option<BlockId>>::new(),
-        );
-        g.value_types.keys().for_each(|v| lat[v] = Lat::Val(v));
-        for (bb, blk) in g.blocks.iter() {
-            blk.params
-                .iter()
-                .for_each(|&(v, _)| (lat[v], def_b[v]) = (Lat::Top, Some(bb)));
-            blk.insts
-                .iter()
-                .filter_map(|&i| g.insts[i].result)
-                .for_each(|(v, _)| def_b[v] = Some(bb));
-        }
-        let mut dirty = true;
-        while dirty {
-            dirty = false;
-            for (bb, blk) in g.blocks.iter() {
-                for (k, &(p, _)) in blk.params.iter().enumerate() {
-                    let acc = inc[bb][k].iter().copied().filter(|&x| x != p).fold(
-                        Lat::Top,
-                        |a, x| match (a, lat[x]) {
-                            (r, Lat::Top) => r,
-                            (Lat::Top, y) => y,
-                            (Lat::Val(u), Lat::Val(y)) if u == y => Lat::Val(u),
-                            _ => Lat::Bot,
-                        },
-                    );
-                    dirty |= std::mem::replace(&mut lat[p], acc) != acc;
-                }
-            }
-        }
-        let (mut rep, mut keep) = (RepMap::new(), SecondaryMap::new());
-        for (bb, blk) in g.blocks.iter() {
-            keep[bb] = vec![true; blk.params.len()];
-            for (k, &(p, _)) in blk.params.iter().enumerate() {
-                if let Lat::Val(u) = lat[p]
-                    && def_b[u].is_some_and(|d| strictly_dom(&idom, d.index(), bb.index()))
-                {
-                    (rep[p], keep[bb][k]) = (Some(u), false);
-                }
-            }
-        }
-        if retain_params(g, &keep) {
-            apply_rep(g, &rep);
-            (inc, ch) = (inc_args(g), true);
-        }
-    }
-    let mut slot = SecondaryMap::<ValueId, Option<(BlockId, usize)>>::new();
-    g.blocks.iter().for_each(|(bb, blk)| {
-        blk.params
-            .iter()
-            .enumerate()
-            .for_each(|(k, &(v, _))| slot[v] = Some((bb, k)))
-    });
-    let (mut live, mut wl) = (EntitySet::new(), Vec::new());
-    let mark = |v: ValueId, l: &mut EntitySet<ValueId>, wl: &mut Vec<ValueId>| {
-        if slot[v].is_some() && l.insert(v) {
-            wl.push(v);
-        }
-    };
-    for blk in g.blocks.values() {
-        blk.insts
-            .iter()
-            .flat_map(|&i| g.insts[i].op.uses())
-            .chain(blk.term.direct_uses())
-            .flatten()
-            .for_each(|v| mark(v, &mut live, &mut wl));
-    }
-    while let Some(v) = wl.pop() {
-        let (bb, k) = slot[v].expect("param");
-        inc[bb][k].iter().for_each(|&a| mark(a, &mut live, &mut wl));
-    }
-    let mut keep = SecondaryMap::new();
-    g.blocks.iter().for_each(|(bb, blk)| {
-        keep[bb] = blk.params.iter().map(|&(v, _)| live.contains(v)).collect()
-    });
-    ch |= retain_params(g, &keep);
-    loop {
-        let mut step = false;
-        for t in g.blocks.keys().collect::<Vec<_>>() {
-            let Terminator::Jump { target, args } = g.blocks[t].term.clone() else {
-                continue;
-            };
-            if t == g.entry || !g.blocks[t].insts.is_empty() || target == t {
-                continue;
-            }
-            let tp: Vec<_> = g.blocks[t].params.iter().map(|&(v, _)| v).collect();
-            let used_out = !tp.is_empty()
-                && g.blocks.iter().any(|(bb, blk)| {
-                    blk.insts
-                        .iter()
-                        .flat_map(|&i| g.insts[i].op.uses())
-                        .chain(blk.term.direct_uses())
-                        .flatten()
-                        .any(|u| tp.contains(&u))
-                        || blk.term.succs().into_iter().flatten().any(|(to, ea)| {
-                            (bb != t || to != target) && ea.iter().any(|u| tp.contains(u))
-                        })
-                });
-            if used_out {
-                continue;
-            }
-            for (_, blk) in g.blocks.iter_mut().filter(|&(bb, _)| bb != t) {
-                for (dst, ea) in succs_mut(&mut blk.term)
-                    .into_iter()
-                    .flatten()
-                    .filter(|(d, _)| **d == t)
-                {
-                    *ea = args
-                        .iter()
-                        .map(|&a| tp.iter().position(|&p| p == a).map_or(a, |k| ea[k]))
-                        .collect();
-                    (*dst, step) = (target, true);
-                }
-            }
-            if step {
-                break;
-            }
-        }
-        if !step {
-            let preds = collect_preds(g);
-            for pred in g.blocks.keys().collect::<Vec<_>>() {
-                let Terminator::Jump { target: succ, args } = g.blocks[pred].term.clone() else {
-                    continue;
-                };
-                if succ == pred || succ == g.entry || preds[succ.index()].len() != 1 {
-                    continue;
-                }
-                let mut rep = RepMap::new();
-                g.blocks[succ]
-                    .params
-                    .drain(..)
-                    .zip(args)
-                    .for_each(|((p, _), a)| rep[p] = Some(a));
-                let si = std::mem::take(&mut g.blocks[succ].insts);
-                let st =
-                    std::mem::replace(&mut g.blocks[succ].term, Terminator::Deopt { reason: 0 });
-                g.blocks[pred].insts.extend(si);
-                g.blocks[pred].term = st;
-                apply_rep(g, &rep);
-                step = true;
-                break;
-            }
-        }
-        if !step {
-            return ch | compact_cfg(g);
-        }
-        ch = true;
-        compact_cfg(g);
     }
 }
 
-/// Pass (e): backward dead code elimination retaining all non-pure (`MayDeopt`+) instructions.
-pub fn dce(g: &mut PrimGraph) -> bool {
-    let mut def_i = SecondaryMap::<ValueId, Option<InstId>>::new();
-    g.blocks
-        .values()
-        .flat_map(|b| &b.insts)
-        .filter_map(|&i| Some((g.insts[i].result?.0, i)))
-        .for_each(|(v, i)| def_i[v] = Some(i));
-    let (mut live, mut wl) = (EntitySet::new(), Vec::new());
-    let mark = |v: ValueId, l: &mut EntitySet<InstId>, wl: &mut Vec<InstId>| {
-        if let Some(d) = def_i[v]
-            && l.insert(d)
-        {
-            wl.push(d);
-        }
-    };
-    for blk in g.blocks.values() {
-        blk.insts
-            .iter()
-            .copied()
-            .filter(|&i| !is_pure(g, g.insts[i].op) && live.insert(i))
-            .for_each(|i| wl.push(i));
-        blk.term
-            .direct_uses()
-            .into_iter()
-            .flatten()
-            .chain(
-                blk.term
-                    .succs()
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|(_, a)| a.iter().copied()),
-            )
-            .for_each(|v| mark(v, &mut live, &mut wl));
-    }
-    while let Some(i) = wl.pop() {
-        g.insts[i]
-            .op
-            .uses()
-            .into_iter()
-            .flatten()
-            .for_each(|v| mark(v, &mut live, &mut wl));
-    }
-    let mut ch = false;
-    for blk in g.blocks.values_mut() {
-        let n = blk.insts.len();
-        blk.insts.retain(|&i| live.contains(i));
-        ch |= blk.insts.len() != n;
-    }
-    ch
-}
-
-/// Run the fused Turboshaft/aegraph SSA reducer + CFG pruning + DCE to fixpoint.
+/// Run the fused Turboshaft/aegraph SSA reducer + CFG pruning + DCE to monotone fixed point.
 pub fn optimize_graph(g: &mut PrimGraph) -> OptStats {
     debug_assert_eq!(verify_graph(g), Ok(()));
     let count = |g: &PrimGraph| g.blocks.values().map(|b| b.insts.len() as u32 + 1).sum();
     let (nodes_before, mut guards_hoisted_licm) = (count(g), 0u32);
-    for _ in 0..8 {
+    loop {
         let (mut ch, h) = elaborate(g, FOLD | GVN | LICM);
         guards_hoisted_licm += h;
         ch |= prune_cfg(g) | dce(g);

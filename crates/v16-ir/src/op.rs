@@ -28,6 +28,27 @@ impl PrimOp {
         }
     }
 
+    /// Return a copy of this op with each SSA value operand rewritten through `f`.
+    pub fn map_uses(&self, mut f: impl FnMut(ValueId) -> ValueId) -> Self {
+        match *self {
+            Self::Param { index } => Self::Param { index },
+            Self::Constant { val } => Self::Constant { val },
+            Self::Unary { op, val } => Self::Unary { op, val: f(val) },
+            Self::Binary { op, lhs, rhs } => Self::Binary {
+                op,
+                lhs: f(lhs),
+                rhs: f(rhs),
+            },
+            Self::Compare { pred, lhs, rhs } => Self::Compare {
+                pred,
+                lhs: f(lhs),
+                rhs: f(rhs),
+            },
+            Self::Cast { to, val } => Self::Cast { to, val: f(val) },
+            Self::SafepointPoll {} => Self::SafepointPoll {},
+        }
+    }
+
     /// Return `true` when this op can neither deopt nor trap for operands of type `op_ty`.
     pub const fn is_pure_for_operands(&self, op_ty: ValType) -> bool {
         match *self {
