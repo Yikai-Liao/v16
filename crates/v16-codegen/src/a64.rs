@@ -117,6 +117,45 @@ impl<'a> A64Emit<'a> {
         self.asm.bind_label(done);
     }
 
+    /// Exact 64-bit immediate materializer bypassing `asmkit-rs 0.9.0`'s broken `mov(Gp, Imm)`
+    /// (whose `encode_mov_sequence64` emits 0 bytes for `u64::MAX` / `-1`).
+    fn mov_imm64(&mut self, dst: Gp, val: u64) {
+        if val == 0 {
+            self.asm.movz(dst, imm(0));
+            return;
+        }
+        if val == u64::MAX {
+            self.asm.movn(dst, imm(0));
+            return;
+        }
+        let zhw = (0..4)
+            .filter(|&i| ((val >> (i * 16)) & 0xFFFF) == 0)
+            .count();
+        let ohw = (0..4)
+            .filter(|&i| ((val >> (i * 16)) & 0xFFFF) == 0xFFFF)
+            .count();
+        let use_neg = ohw > zhw;
+        let skip = if use_neg { 0xFFFFu64 } else { 0u64 };
+        let mut first = true;
+        for shift in [0i64, 16, 32, 48] {
+            let chunk = (val >> shift) & 0xFFFF;
+            if chunk == skip {
+                continue;
+            }
+            if first {
+                let payload = if use_neg { !chunk & 0xFFFF } else { chunk } as i64;
+                if use_neg {
+                    self.asm.movn_3(dst, imm(payload), imm(shift));
+                } else {
+                    self.asm.movz_3(dst, imm(payload), imm(shift));
+                }
+                first = false;
+            } else {
+                self.asm.movk_3(dst, imm(chunk as i64), imm(shift));
+            }
+        }
+    }
+
     fn sp_adjust(&mut self, add: bool, bytes: usize) {
         if bytes == 0 {
             return;
@@ -125,11 +164,11 @@ impl<'a> A64Emit<'a> {
             (true, true) => self.asm.add(sp, sp, imm(bytes as i64)),
             (false, true) => self.asm.sub(sp, sp, imm(bytes as i64)),
             (true, false) => {
-                self.asm.mov(x16, imm(bytes as i64));
+                self.mov_imm64(x16, bytes as u64);
                 self.asm.add(sp, sp, x16);
             }
             (false, false) => {
-                self.asm.mov(x16, imm(bytes as i64));
+                self.mov_imm64(x16, bytes as u64);
                 self.asm.sub(sp, sp, x16);
             }
         }
@@ -142,7 +181,7 @@ impl<'a> A64Emit<'a> {
         let addr = if off <= 32760 && off % 8 == 0 {
             ptr(sp, off)
         } else {
-            self.asm.mov(tmp, imm(i64::from(off)));
+            self.mov_imm64(tmp, i64::from(off) as u64);
             self.asm.add(tmp, sp, tmp);
             ptr(tmp, 0)
         };
@@ -198,7 +237,7 @@ impl<'a> A64Emit<'a> {
     }
 
     fn fcmp_bits_deopt(&mut self, lhs: a64::Vec, bits: u64, tmp: a64::Vec, cond: CondCode) {
-        self.asm.mov(x16, imm(bits as i64));
+        self.mov_imm64(x16, bits);
         self.asm.fmov(tmp, x16);
         self.asm.fcmp(lhs, tmp);
         self.bcond(cond, self.deopt_lbl);
@@ -255,7 +294,7 @@ impl<'a> A64Emit<'a> {
                     self.st_i(a[0], x16);
                 }
                 PrimOp::Constant { val } => {
-                    self.asm.mov(x16, imm(val.to_val().to_bits() as i64));
+                    self.mov_imm64(x16, val.to_val().to_bits());
                     self.st_i(a[0], x16);
                 }
                 PrimOp::Unary { op: uop, .. } => self.emit_unary(uop, op_ty, a),
@@ -366,10 +405,10 @@ impl<'a> A64Emit<'a> {
                     BinaryOp::FloorDiv | BinaryOp::Mod => {
                         let (chk_ok, done) = (self.asm.get_label(), self.asm.get_label());
                         self.asm.cbz(x17, self.deopt_lbl);
-                        self.asm.mov(x0, imm(-1));
+                        self.mov_imm64(x0, (-1i64) as u64);
                         self.asm.cmp(x17, x0);
                         self.bcond(CondCode::NE, chk_ok);
-                        self.asm.mov(x0, imm(i64::MIN));
+                        self.mov_imm64(x0, i64::MIN as u64);
                         self.asm.cmp(x16, x0);
                         self.bcond(CondCode::EQ, self.deopt_lbl);
                         self.asm.bind_label(chk_ok);
@@ -558,6 +597,9 @@ fn emit(func: &RaFunc, out: &Output) -> Result<EmitOutput, CodegenError> {
     em.sp_adjust(true, frame_sub);
     em.asm.ldp(x29, x30, ptr_post(sp, 16));
     em.asm.ret(x30);
+    if let Some(err) = em.asm.error() {
+        return Err(CodegenError(format!("aarch64 asm error: {err:?}")));
+    }
     let cfi = PrologueCfi {
         frame_size: (16 + frame_sub) as u32,
         cfa_reg: Some(29),

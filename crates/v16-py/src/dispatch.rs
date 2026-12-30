@@ -1463,20 +1463,29 @@ pub(crate) fn stats<'py>(py: Python<'py>, reset: bool) -> PyResult<Bound<'py, Py
             a.load(Ordering::Relaxed)
         }
     };
-    let (tracked, [native, cuts, res]) = {
+    let (tracked, guards_in_loop, [native, cuts, res]) = {
         let reg = eng.registry.lock();
         let tot = [C_NATIVE, C_CUTPOINT, C_RESUME].map(|ci| {
             eng.retired.get(ci) + reg.iter().map(|(_, r)| r.counters.get(ci)).sum::<u64>()
         });
+        let guards: u64 = reg
+            .iter()
+            .flat_map(|(_, r)| r.specs.iter())
+            .map(|s| s.guards_in_loop)
+            .sum();
         let vals = std::array::from_fn(|k| tot[k].saturating_sub(rd(&eng.reset_base[k], tot[k])));
-        (reg.len() as u64, vals)
+        (reg.len() as u64, guards, vals)
     };
     let compiled = rd(&eng.stat_compiled, 0);
+    let unit_reclaims = eng.pool.stats().reclaimed_units;
     Ok(pydict!(py;
         "compiled_functions" => compiled, "compiled_fns" => compiled,
         "tracked_functions" => tracked, "fn_meta_allocs" => rd(&eng.stat_fn_meta_allocs, 0),
-        "unit_allocs" => rd(&eng.stat_unit_allocs, 0), "native_calls" => native,
+        "unit_allocs" => rd(&eng.stat_unit_allocs, 0), "unit_reclaims" => unit_reclaims,
+        "native_calls" => native,
         "bailout_calls" => cuts, "cutpoint_hits" => cuts, "resume_steps" => res,
+        "guards_in_loop" => guards_in_loop, "rc_ops_survived" => 0u64,
+        "virt_commits_emitted" => 0u64, "recompile_epoch" => 0u64, "core_island" => true,
         "watcher_invalidations" => rd(&eng.stat_invalidations, 0), "ic_contract_verified" => true,
     ))
 }

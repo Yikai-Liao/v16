@@ -1326,3 +1326,113 @@ fn compiled_artifact_telemetry_dual_isa() {
     assert_eq!(resealed.spilled_vregs(), 0);
     assert!(resealed.pc_locs().is_empty());
 }
+
+/// Cross-platform class detector catching silent `asmkit` immediate drops or mis-encodings on
+/// AArch64 (`mov(x16, imm(-1))` emitted 0 bytes in `asmkit-rs 0.9.0`) directly from `x86_64` CI.
+#[test]
+fn aarch64_immediate_materialization_exhaustive_disasm_oracle() {
+    fn parse_a64_u64(tok: &str) -> u64 {
+        let s = tok.trim().trim_start_matches('#');
+        if let Some(neg) = s.strip_prefix("-0x") {
+            u64::from_str_radix(neg, 16)
+                .expect("neg hex")
+                .wrapping_neg()
+        } else if let Some(hex) = s.strip_prefix("0x") {
+            u64::from_str_radix(hex, 16).expect("hex")
+        } else if let Some(neg) = s.strip_prefix('-') {
+            neg.parse::<u64>().expect("neg dec").wrapping_neg()
+        } else {
+            s.parse::<u64>().expect("dec")
+        }
+    }
+
+    let mut cases: Vec<u64> = vec![
+        0,
+        1,
+        2,
+        (-1i64) as u64,
+        (-2i64) as u64,
+        i64::MIN as u64,
+        i64::MAX as u64,
+        0xFFFF,
+        0x1_0000,
+        0xFFFF_0000,
+        0xFFFF_FFFF,
+        0x0001_0000_0000,
+        0xFFFF_0000_FFFF_FFFF,
+        0xFFFF_FFFF_0000_FFFF,
+        0x1234_5678_9ABC_DEF0,
+        (-0.0f64).to_bits(),
+        f64::INFINITY.to_bits(),
+        f64::NEG_INFINITY.to_bits(),
+        f64::NAN.to_bits(),
+        (-9_223_372_036_854_775_808.0f64).to_bits(),
+        9_223_372_036_854_775_808.0f64.to_bits(),
+    ];
+    let lanes = [0x0000u64, 0xFFFF, 0x1234];
+    for &l0 in &lanes {
+        for &l1 in &lanes {
+            for &l2 in &lanes {
+                for &l3 in &lanes {
+                    cases.push(l0 | (l1 << 16) | (l2 << 32) | (l3 << 48));
+                }
+            }
+        }
+    }
+
+    for expected in cases {
+        let mut g = PrimGraph::new_i64(0);
+        let c = g.const_i64(g.entry, expected as i64);
+        g.set_term(g.entry, Terminator::Return(c));
+        let art = compile_graph(&g, TargetArch::AArch64).expect("compile aarch64 const");
+        let mut reg_x16 = 0xDEAD_BEEF_CAFE_BABEu64;
+        let mut saw_x16_imm = false;
+        for line in art.disasm() {
+            let trimmed = line.trim();
+            let Some((mnem, ops_raw)) = trimmed.split_once(char::is_whitespace) else {
+                continue;
+            };
+            let ops: Vec<&str> = ops_raw.split(',').map(str::trim).collect();
+            if ops.first().copied() != Some("x16") {
+                continue;
+            }
+            if ops.get(1).is_some_and(|s| s.starts_with('#')) {
+                let imm_v = parse_a64_u64(ops[1]);
+                let shift = ops
+                    .get(2)
+                    .and_then(|s| s.strip_prefix("lsl "))
+                    .map_or(0u32, |s| parse_a64_u64(s) as u32);
+                match mnem {
+                    "mov" => {
+                        reg_x16 = imm_v;
+                        saw_x16_imm = true;
+                    }
+                    "movz" => {
+                        reg_x16 = imm_v << shift;
+                        saw_x16_imm = true;
+                    }
+                    "movn" => {
+                        reg_x16 = !(imm_v << shift);
+                        saw_x16_imm = true;
+                    }
+                    "movk" => {
+                        reg_x16 = (reg_x16 & !(0xFFFFu64 << shift)) | ((imm_v & 0xFFFF) << shift);
+                        saw_x16_imm = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            saw_x16_imm,
+            "AArch64 emitted ZERO immediate-load instructions for {expected:#018x}: {:?}",
+            art.disasm()
+        );
+        assert_eq!(
+            reg_x16,
+            expected,
+            "AArch64 materialized {reg_x16:#018x} instead of {expected:#018x}: {:?}",
+            art.disasm()
+        );
+    }
+}

@@ -543,6 +543,9 @@ fn emit(func: &RaFunc, out: &Output) -> Result<EmitOutput, CodegenError> {
     }
     em.asm.pop(RBP);
     em.asm.ret();
+    if let Some(err) = em.asm.error() {
+        return Err(CodegenError(format!("x86_64 asm error: {err:?}")));
+    }
     let cfi = PrologueCfi {
         frame_size: (8 + cs_bytes + frame_sub) as u32,
         cfa_reg: Some(6),
