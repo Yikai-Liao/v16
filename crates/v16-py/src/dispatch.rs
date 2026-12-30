@@ -52,6 +52,14 @@ macro_rules! pydict {
     }};
 }
 
+fn val_type_tag(ty: ValType) -> u8 {
+    match ty {
+        ValType::I64 => 1,
+        ValType::F64 => 2,
+        ValType::Bool => 3,
+    }
+}
+
 /// Length-bearing signature key with 32 inline 2-bit tags and arbitrary overflow tags.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SigKey {
@@ -64,11 +72,7 @@ impl SigKey {
     fn from_types(tys: &[ValType]) -> Self {
         let mut inline_tags = 0u64;
         for (i, &t) in tys.iter().take(32).enumerate() {
-            let tag = match t {
-                ValType::I64 => 1u64,
-                ValType::F64 => 2u64,
-                ValType::Bool => 3u64,
-            };
+            let tag = u64::from(val_type_tag(t));
             inline_tags |= tag << (2 * i);
         }
         let overflow = (tys.len() > 32).then(|| tys[32..].to_vec().into_boxed_slice());
@@ -1008,23 +1012,16 @@ fn dispatch_slow(
     };
     if !explicit && nargs <= 32 && is_gil() && ret_types.len() <= 8 {
         let ret_tags = ret_types.iter().enumerate().fold(0u16, |bits, (i, ty)| {
-            let tag = match ty {
-                ValType::I64 => 0,
-                ValType::F64 => 1,
-                ValType::Bool => 2,
-            };
+            let tag = u16::from(val_type_tag(*ty));
             bits | (tag << (2 * i))
         });
-        let ret_len = match &comp.ret_kind {
-            RetKind::Scalar(_) => 0,
-            RetKind::Tuple(tys) => tys.len() as u8,
-        };
+        let ret_arity = ret_types.len() as u8;
         island::hot_put(
             key,
             (comp.sig.inline_tags, nargs as u8),
             entry_addr,
             Arc::as_ptr(&counters).cast(),
-            (ret_tags, ret_len),
+            (ret_tags, ret_arity),
             comp.has_safepoint,
         );
     }
@@ -1656,6 +1653,43 @@ pub(crate) fn stats<'py>(py: Python<'py>, reset: bool) -> PyResult<Bound<'py, Py
         "virt_commits_emitted" => 0u64, "recompile_epoch" => 0u64, "core_island" => true,
         "watcher_invalidations" => rd(&eng.stat_invalidations, 0), "ic_contract_verified" => true,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sig_key_from_tags_boundary_and_validation() {
+        let mut tags = vec![1u8; usize::from(u16::MAX)];
+        for (i, tag) in tags.iter_mut().enumerate().take(32) {
+            *tag = (i % 3 + 1) as u8;
+        }
+        for (i, tag) in tags.iter_mut().enumerate().skip(65_532) {
+            *tag = (i % 3 + 1) as u8;
+        }
+        let key = SigKey::from_tags(&tags).expect("u16::MAX arity is valid");
+        assert_eq!(key.arity, u16::MAX);
+        assert_eq!(
+            key.to_vec(),
+            tags.iter()
+                .map(|&t| match t {
+                    1 => ValType::I64,
+                    2 => ValType::F64,
+                    3 => ValType::Bool,
+                    _ => unreachable!(),
+                })
+                .collect::<Vec<_>>()
+        );
+
+        assert!(SigKey::from_tags(&vec![1u8; usize::from(u16::MAX) + 1]).is_none());
+        let mut invalid_inline = tags.clone();
+        invalid_inline[0] = 0;
+        assert!(SigKey::from_tags(&invalid_inline).is_none());
+        let mut invalid_overflow = tags;
+        invalid_overflow[65_534] = 4;
+        assert!(SigKey::from_tags(&invalid_overflow).is_none());
+    }
 }
 
 fn store_limit(slot: &AtomicUsize, limit: Option<i64>) {

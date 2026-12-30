@@ -155,7 +155,7 @@ unsafe extern "C" {
         e: JitEntryFn,
         c: *mut c_void,
         tags: u16,
-        len: u8,
+        ret_arity: u8,
         sp: u8,
     );
     fn v16_enter_fast(
@@ -669,14 +669,15 @@ pub fn hot_put(
     // SAFETY: Caller pins live sealed RX `entry` and live `FnCounters`; GIL-only cache slot.
     unsafe {
         let f = std::mem::transmute::<usize, JitEntryFn>(entry);
+        let (ret_tags, ret_arity) = ret;
         v16_hot_put(
             key,
             sig.0,
             sig.1,
             f,
             cnt.cast_mut(),
-            ret.0,
-            ret.1,
+            ret_tags,
+            ret_arity,
             u8::from(safepoint),
         );
     }

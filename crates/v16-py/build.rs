@@ -166,14 +166,17 @@ fn main() {
         String::from_utf8_lossy(&hdr_out.stderr),
     );
 
-    cc::Build::new()
-        .file(island_c)
+    let mut c = cc::Build::new();
+    c.file(island_c)
         .include("c_island")
         .include(include_py)
         .define("Py_BUILD_CORE", "1")
         .flags(C11_FLAGS)
-        .flag("-fvisibility=hidden")
-        .compile("v16_py_island");
+        .flag("-fvisibility=hidden");
+    if env::var("PROFILE").as_deref() == Ok("release") {
+        c.define("NDEBUG", None);
+    }
+    c.compile("v16_py_island");
     println!("cargo:rustc-link-lib=m");
     pyo3_build_config::add_extension_module_link_args();
 }
