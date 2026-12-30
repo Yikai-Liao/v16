@@ -41,7 +41,12 @@ pub fn verify_graph(graph: &PrimGraph) -> Result<(), VerifyErr> {
     let mut preds = vec![Vec::new(); nb];
     let mut seen_inst = BTreeSet::new();
     let mut def_site = BTreeMap::<ValueId, (BlockId, usize)>::new();
-    let mut ret_ty: Option<(ValType, Option<ValType>)> = None;
+    #[derive(PartialEq, Eq)]
+    enum RetSig {
+        Scalar(ValType),
+        Tuple(Vec<ValType>),
+    }
+    let mut ret_ty: Option<RetSig> = None;
 
     let ty_of = |v: ValueId| {
         graph
@@ -64,10 +69,11 @@ pub fn verify_graph(graph: &PrimGraph) -> Result<(), VerifyErr> {
         }
         Ok(())
     };
-    let mut chk_ret = |sig: (ValType, Option<ValType>)| {
-        if ret_ty.replace(sig).is_some_and(|prev| prev != sig) {
+    let mut chk_ret = |sig: RetSig| {
+        if ret_ty.as_ref().is_some_and(|prev| prev != &sig) {
             return Err(VerifyErr::ReturnTypeMismatch);
         }
+        ret_ty = Some(sig);
         Ok(())
     };
 
@@ -115,10 +121,19 @@ pub fn verify_graph(graph: &PrimGraph) -> Result<(), VerifyErr> {
             }
             preds[to.index()].push(bb.index());
         }
-        match blk.term {
-            Terminator::BranchIf { cond, .. } => chk_val(cond, ValType::Bool)?,
-            Terminator::Return(v) => chk_ret((ty_of(v)?, None))?,
-            Terminator::ReturnPair(a, b) => chk_ret((ty_of(a)?, Some(ty_of(b)?)))?,
+        match &blk.term {
+            Terminator::BranchIf { cond, .. } => chk_val(*cond, ValType::Bool)?,
+            Terminator::Return(v) => chk_ret(RetSig::Scalar(ty_of(*v)?))?,
+            Terminator::ReturnTuple(vs) => {
+                if vs.len() < 2 {
+                    return Err(VerifyErr::ReturnTypeMismatch);
+                }
+                let tys = vs
+                    .iter()
+                    .map(|&v| ty_of(v))
+                    .collect::<Result<Vec<_>, _>>()?;
+                chk_ret(RetSig::Tuple(tys))?;
+            }
             Terminator::Jump { .. } | Terminator::Deopt { .. } => {}
         }
     }
@@ -141,7 +156,7 @@ pub fn verify_graph(graph: &PrimGraph) -> Result<(), VerifyErr> {
             }
         }
         let end = blk.insts.len() + 1;
-        for v in blk.term.direct_uses().into_iter().flatten() {
+        for &v in blk.term.direct_uses() {
             chk_dom(bb, end, v)?;
         }
         for (_, args) in blk.term.succs().into_iter().flatten() {
@@ -303,7 +318,7 @@ pub fn guards_in_loops(graph: &PrimGraph) -> u64 {
                     Terminator::Deopt { .. } => true,
                     Terminator::Jump { .. }
                     | Terminator::Return(_)
-                    | Terminator::ReturnPair(..) => false,
+                    | Terminator::ReturnTuple(_) => false,
                 }
         })
         .count() as u64

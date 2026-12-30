@@ -11,7 +11,7 @@ use exarmo_aarch64::disassemble as a64_disassemble;
 use regalloc2::{
     Allocation, Block, Edit, Function, InstOrEdit, MachineEnv, Output, PReg, PRegSet, RegClass,
 };
-use v16_ir::{BinaryOp, CmpPred, Math1, PrimOp, PrologueCfi, SavedReg, UnaryOp, ValType};
+use v16_ir::{BinaryOp, CmpPred, MathGuard, PrimOp, PrologueCfi, SavedReg, UnaryOp, ValType};
 
 use crate::abi::{
     F64_I64_MAX_BITS, F64_I64_MIN_BITS, F64Alu, F64Bin, RT_CLEAN_EVAL_BREAKER_OFF,
@@ -154,6 +154,12 @@ struct A64Emit<'a> {
     redir: Vec<usize>,
 }
 
+fn checked_byte_off(idx: usize) -> Result<i32, CodegenError> {
+    idx.checked_mul(8)
+        .and_then(|v| i32::try_from(v).ok())
+        .ok_or_else(|| CodegenError(format!("aarch64 byte offset overflow for slot {idx}")))
+}
+
 impl<'a> A64Emit<'a> {
     /// Safe conditional branch using `InstId::B.with_cc` (never `asmkit::aarch64`'s broken alias).
     fn bcond(&mut self, cond: CondCode, target: Label) {
@@ -292,7 +298,12 @@ impl<'a> A64Emit<'a> {
         }
     }
 
-    fn emit_inst(&mut self, inst: RaInst, a: &[Allocation], next_bb: Option<usize>) {
+    fn emit_inst(
+        &mut self,
+        inst: RaInst,
+        a: &[Allocation],
+        next_bb: Option<usize>,
+    ) -> Result<(), CodegenError> {
         match inst {
             RaInst::Jump(t) => {
                 let tgt = self.redir[t];
@@ -306,8 +317,11 @@ impl<'a> A64Emit<'a> {
                 else_bb,
             } => {
                 let (is_else, tgt, fb) = match branch_plan(&self.redir, then_bb, else_bb, next_bb) {
-                    BranchPlan::Fallthrough => return,
-                    BranchPlan::Jump(t) => return self.asm.b(self.labels[t]),
+                    BranchPlan::Fallthrough => return Ok(()),
+                    BranchPlan::Jump(t) => {
+                        self.asm.b(self.labels[t]);
+                        return Ok(());
+                    }
                     BranchPlan::Else { target } => (true, self.labels[target], None),
                     BranchPlan::Then { target, fallback } => {
                         (false, self.labels[target], fallback.map(|b| self.labels[b]))
@@ -325,10 +339,25 @@ impl<'a> A64Emit<'a> {
                     self.asm.b(fb_lbl);
                 }
             }
-            RaInst::Return | RaInst::ReturnPair => {
+            RaInst::Return | RaInst::ReturnTuple => {
                 self.sp_mem(true, x17, self.spill_bytes + 16, x16);
                 for (idx, &al) in a.iter().enumerate() {
-                    self.mem_alloc(false, al, ptr(x17, (idx as i32) * 8));
+                    let off = checked_byte_off(idx)?;
+                    if let Some(s) = al.as_stack() {
+                        self.sp_mem(true, x0, checked_byte_off(s.index())?, x16);
+                    }
+                    let addr = if off <= 32760 {
+                        ptr(x17, off)
+                    } else {
+                        self.mov_imm64(x16, i64::from(off) as u64);
+                        self.asm.add(x16, x17, x16);
+                        ptr(x16, 0)
+                    };
+                    if al.is_stack() {
+                        self.asm.str(x0, addr);
+                    } else {
+                        self.mem_alloc(false, al, addr);
+                    }
                 }
                 self.asm.mov(w(0), imm(i64::from(STATUS_OK)));
                 self.asm.b(self.epi_lbl);
@@ -342,7 +371,15 @@ impl<'a> A64Emit<'a> {
             } => match op {
                 PrimOp::Param { index } => {
                     self.sp_mem(true, x16, self.spill_bytes, x17);
-                    self.mem_alloc(true, a[0], ptr(x16, i32::from(index) * 8));
+                    let off = i32::from(index) * 8;
+                    let addr = if off <= 32760 {
+                        ptr(x16, off)
+                    } else {
+                        self.mov_imm64(x17, i64::from(off) as u64);
+                        self.asm.add(x16, x16, x17);
+                        ptr(x16, 0)
+                    };
+                    self.mem_alloc(true, a[0], addr);
                 }
                 PrimOp::Constant { val } => {
                     let (bits, p) = (val.to_val().to_bits(), a[0].as_reg().expect("reg"));
@@ -369,6 +406,53 @@ impl<'a> A64Emit<'a> {
                     self.bcond(CondCode::NE, self.sp_lbl);
                 }
             },
+        }
+        Ok(())
+    }
+
+    fn emit_math_guard(&mut self, guard: MathGuard) {
+        let chk_exp_max = |em: &mut Self, x: a64::Vec, max_bits: u64| {
+            let ok = em.asm.get_label();
+            em.mov_imm64(x16, max_bits);
+            em.asm.fmov(d31, x16);
+            em.asm.fcmp(x, d31);
+            em.bcond(CondCode::LE, ok);
+            em.fcmp_bits_deopt(x, f64::INFINITY.to_bits(), d31, CondCode::MI);
+            em.asm.bind_label(ok);
+        };
+        match guard {
+            MathGuard::None => {}
+            MathGuard::NonNeg => self.fcmp_bits_deopt(d0, 0, d31, CondCode::MI),
+            MathGuard::GeOne => self.fcmp_bits_deopt(d0, 1.0_f64.to_bits(), d31, CondCode::MI),
+            MathGuard::Pos | MathGuard::GtNegOne => {
+                let bound = if guard == MathGuard::Pos {
+                    0.0_f64
+                } else {
+                    -1.0
+                };
+                self.mov_imm64(x16, bound.to_bits());
+                self.asm.fmov(d31, x16);
+                self.asm.fcmp(d31, d0);
+                self.bcond(CondCode::GE, self.deopt_lbl);
+            }
+            MathGuard::Finite => {
+                self.asm.fabs(d29, d0);
+                self.fcmp_bits_deopt(d29, f64::INFINITY.to_bits(), d31, CondCode::EQ);
+            }
+            MathGuard::Unit | MathGuard::OpenUnit => {
+                self.asm.fabs(d29, d0);
+                let cc = if guard == MathGuard::Unit {
+                    CondCode::GT
+                } else {
+                    CondCode::GE
+                };
+                self.fcmp_bits_deopt(d29, 1.0_f64.to_bits(), d31, cc);
+            }
+            MathGuard::ExpMax(bits) => chk_exp_max(self, d0, bits),
+            MathGuard::AbsExpMax(bits) => {
+                self.asm.fabs(d29, d0);
+                chk_exp_max(self, d29, bits);
+            }
         }
     }
 
@@ -400,9 +484,7 @@ impl<'a> A64Emit<'a> {
                 UnaryOp::Neg => self.asm.fneg(f_reg(a[0]), f_reg(a[1])),
                 UnaryOp::Abs => self.asm.fabs(f_reg(a[0]), f_reg(a[1])),
                 UnaryOp::Math(func) => {
-                    if func == Math1::Sqrt {
-                        self.fcmp_bits_deopt(d0, 0, d31, CondCode::MI);
-                    }
+                    self.emit_math_guard(func.guard());
                     self.call_tbl(libm1_offset(func));
                 }
                 UnaryOp::BitNot => unreachable!("unverified f64 unary {uop:?}"),
@@ -502,6 +584,11 @@ impl<'a> A64Emit<'a> {
                         self.fcmp_bits_deopt(d1, 0, d31, CondCode::EQ);
                     }
                     self.call_tbl(off);
+                }
+                F64Bin::Pow(off) => {
+                    self.call_tbl(off);
+                    self.asm.cbz(x1, self.deopt_lbl);
+                    self.asm.fmov(d0, x0);
                 }
                 F64Bin::Alu(alu) => {
                     let (dst, lhs, rhs) = (f_reg(a[0]), f_reg(a[1]), f_reg(a[2]));
@@ -624,7 +711,7 @@ fn emit(func: &RaFunc, out: &Output) -> Result<EmitOutput, CodegenError> {
                         em.asm.bind_label(lbl);
                         loc_labels.push((lbl, node));
                     }
-                    em.emit_inst(ri, out.inst_allocs(inst), next_bb[bi]);
+                    em.emit_inst(ri, out.inst_allocs(inst), next_bb[bi])?;
                 }
             }
         }

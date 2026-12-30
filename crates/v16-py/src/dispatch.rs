@@ -25,7 +25,7 @@ use v16_ir::{
 use crate::ffi_guard;
 use crate::island::{self, DictKeyKind, PyScalar, V16Mutex, VectorcallFn, assert_unlocked};
 use crate::lifter::{
-    CanonicalBuiltins, LiftErr, LiftedFn, MATH_OPS, RetKind, WatchFn, WatchedEpoch,
+    CanonicalBuiltins, LiftErr, LiftedFn, MATH1_OPS, MATH2_OPS, RetKind, WatchFn, WatchedEpoch,
     is_scalar_candidate, lift_function,
 };
 
@@ -52,31 +52,87 @@ macro_rules! pydict {
     }};
 }
 
-/// Stack-allocated `Copy` signature key packing up to 8 2-bit `ValType` tags (`1=i64, 2=f64, 3=bool`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct SigKey(pub u16);
+fn val_type_tag(ty: ValType) -> u8 {
+    match ty {
+        ValType::I64 => 1,
+        ValType::F64 => 2,
+        ValType::Bool => 3,
+    }
+}
+
+/// Length-bearing signature key with 32 inline 2-bit tags and arbitrary overflow tags.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SigKey {
+    arity: u16,
+    inline_tags: u64,
+    overflow: Option<Box<[ValType]>>,
+}
 
 impl SigKey {
     fn from_types(tys: &[ValType]) -> Self {
-        let mut bits = 0u16;
-        for (i, &t) in tys.iter().take(8).enumerate() {
-            let tag: u16 = match t {
-                ValType::I64 => 1,
-                ValType::F64 => 2,
-                ValType::Bool => 3,
-            };
-            bits |= tag << (2 * i);
+        let mut inline_tags = 0u64;
+        for (i, &t) in tys.iter().take(32).enumerate() {
+            let tag = u64::from(val_type_tag(t));
+            inline_tags |= tag << (2 * i);
         }
-        Self(bits)
+        let overflow = (tys.len() > 32).then(|| tys[32..].to_vec().into_boxed_slice());
+        Self {
+            arity: tys.len().try_into().expect("signature arity exceeds u16"),
+            inline_tags,
+            overflow,
+        }
     }
 
-    fn to_vec(self) -> Vec<ValType> {
-        (0..8)
-            .map_while(|i| match (self.0 >> (2 * i)) & 3 {
-                1 => Some(ValType::I64),
-                2 => Some(ValType::F64),
-                3 => Some(ValType::Bool),
-                _ => None,
+    fn from_tags(tags: &[u8]) -> Option<Self> {
+        let arity = u16::try_from(tags.len()).ok()?;
+        let mut inline_tags = 0u64;
+        for (i, &tag) in tags.iter().take(32).enumerate() {
+            if !(1..=3).contains(&tag) {
+                return None;
+            }
+            inline_tags |= u64::from(tag) << (2 * i);
+        }
+        let overflow = if tags.len() > 32 {
+            Some(
+                tags[32..]
+                    .iter()
+                    .map(|tag| match tag {
+                        1 => Some(ValType::I64),
+                        2 => Some(ValType::F64),
+                        3 => Some(ValType::Bool),
+                        _ => None,
+                    })
+                    .collect::<Option<Box<[_]>>>()?,
+            )
+        } else {
+            None
+        };
+        Some(Self {
+            arity,
+            inline_tags,
+            overflow,
+        })
+    }
+
+    fn to_vec(&self) -> Vec<ValType> {
+        (0..usize::from(self.arity))
+            .map(|i| {
+                let tag = if i < 32 {
+                    ((self.inline_tags >> (2 * i)) & 3) as u8
+                } else {
+                    match self.overflow.as_deref().and_then(|v| v.get(i - 32)) {
+                        Some(ValType::I64) => 1,
+                        Some(ValType::F64) => 2,
+                        Some(ValType::Bool) => 3,
+                        None => 0,
+                    }
+                };
+                match tag {
+                    1 => ValType::I64,
+                    2 => ValType::F64,
+                    3 => ValType::Bool,
+                    _ => ValType::I64,
+                }
             })
             .collect()
     }
@@ -286,6 +342,7 @@ fn engine() -> &'static Engine {
         let debug_log =
             env("V16_DEBUG").is_some_and(|s| !matches!(s.as_str(), "" | "0" | "false" | "False"));
         Engine {
+            libm_table: island::system_libm_table(),
             warmup: AtomicU64::new(1),
             type_hints: AtomicBool::new(true),
             compile_fuel: AtomicUsize::new(fuel),
@@ -326,11 +383,26 @@ fn ensure_canon(py: Python<'_>) -> &'static CanonicalBuiltins {
     let mut cb = CanonicalBuiltins::default();
     if let Ok(b) = py.import("builtins") {
         cb.abs_fn = b.getattr("abs").ok().map(Bound::unbind);
+        if let Ok(fl) = b.getattr("float") {
+            if let Ok(fd) = fl.getattr("__dict__") {
+                cb.float_fromhex_desc = fd.get_item("fromhex").ok().map(Bound::unbind);
+                cb.float_dict = b
+                    .getattr("dict")
+                    .and_then(|d| d.call1((&fd,)))
+                    .ok()
+                    .map(Bound::unbind);
+            }
+            cb.float_fromhex_fn = fl.getattr("fromhex").ok().map(Bound::unbind);
+            cb.float_type = Some(fl.unbind());
+        }
     }
     if let Ok(m) = py.import("math") {
         cb.math_dict = m.getattr("__dict__").ok().map(Bound::unbind);
-        for (i, op) in MATH_OPS.iter().enumerate() {
-            cb.math_funcs[i] = m.getattr(op.attr_name()).ok().map(Bound::unbind);
+        for (i, op) in MATH1_OPS.iter().enumerate() {
+            cb.math1_funcs[i] = m.getattr(op.name()).ok().map(Bound::unbind);
+        }
+        for (i, op) in MATH2_OPS.iter().enumerate() {
+            cb.math2_funcs[i] = m.getattr(op.name()).ok().map(Bound::unbind);
         }
         cb.math_mod = Some(m.unbind().into_any());
     }
@@ -376,7 +448,7 @@ fn watch_dict_key(d: *mut PyObj, k: *mut PyObj) -> Result<(Arc<WatchedEpoch>, u6
 }
 
 #[inline]
-fn box_result(out_bits: &[u64; 2], ret_kind: RetKind) -> *mut PyObj {
+fn box_result(out_bits: &[u64], ret_kind: &RetKind) -> *mut PyObj {
     assert_unlocked();
     // SAFETY: Invoked outside locks with active Python thread state; `PyTuple_SetItem` steals refs.
     unsafe {
@@ -386,20 +458,23 @@ fn box_result(out_bits: &[u64; 2], ret_kind: RetKind) -> *mut PyObj {
             ValType::Bool => ffi::PyBool_FromLong(std::ffi::c_long::from(bits != 0)),
         };
         match ret_kind {
-            RetKind::Scalar(t) => mk(out_bits[0], t),
-            RetKind::Pair(ta, tb) => {
-                let (a, b) = (mk(out_bits[0], ta), mk(out_bits[1], tb));
-                let tup = if !a.is_null() && !b.is_null() {
-                    ffi::PyTuple_New(2)
-                } else {
-                    ptr::null_mut()
-                };
+            RetKind::Scalar(t) => mk(out_bits[0], *t),
+            RetKind::Tuple(tys) => {
+                let tup = ffi::PyTuple_New(tys.len() as ffi::Py_ssize_t);
                 if tup.is_null() {
-                    ffi::Py_XDECREF(a);
-                    ffi::Py_XDECREF(b);
-                } else {
-                    ffi::PyTuple_SetItem(tup, 0, a);
-                    ffi::PyTuple_SetItem(tup, 1, b);
+                    return ptr::null_mut();
+                }
+                for (i, (&bits, &ty)) in out_bits.iter().zip(tys.iter()).enumerate() {
+                    let item = mk(bits, ty);
+                    if item.is_null() {
+                        ffi::Py_DECREF(tup);
+                        return ptr::null_mut();
+                    }
+                    // `PyTuple_SetItem` steals `item` even on error; decref only `tup`.
+                    if ffi::PyTuple_SetItem(tup, i as ffi::Py_ssize_t, item) != 0 {
+                        ffi::Py_DECREF(tup);
+                        return ptr::null_mut();
+                    }
                 }
                 tup
             }
@@ -680,7 +755,7 @@ fn build_compiled(
     let (lifted, sig, art, opt) = compile_to_artifact(
         py,
         f,
-        |n| Ok(sig.map_or_else(|| vec![ValType::I64; n], SigKey::to_vec)),
+        |n| Ok(sig.map_or_else(|| vec![ValType::I64; n], |s| s.to_vec())),
         arch,
         Some(watch_dict_key),
     )?;
@@ -781,7 +856,7 @@ fn compile_and_install(
     unhook_vc: Option<VectorcallFn>,
 ) -> Option<(Arc<CompiledFn>, Arc<FnCounters>)> {
     let (key, eng) = (func as usize, engine());
-    let (new_c, qname) = match build_compiled(py, func, sig_opt) {
+    let (new_c, qname) = match build_compiled(py, func, sig_opt.clone()) {
         Ok(pair) => pair,
         Err(err) => {
             if record_compile_failure(key, start_epoch, sig_opt, err, unhook_vc.is_some())
@@ -839,7 +914,8 @@ fn dispatch_slow(
     cf: CallFrame,
     sig: Option<SigKey>,
     observed: bool,
-    raw: &[u64; 8],
+    raw: &[u64],
+    nargs: usize,
     explicit: bool,
 ) -> *mut PyObj {
     if !island::is_main_interpreter() {
@@ -870,7 +946,7 @@ fn dispatch_slow(
                     || (rec.specs.is_empty() && rec.unsupported_misses >= MAX_UNSUPPORTED_MISSES))
             {
                 (None, None, orig, rec.verify_depth == 0)
-            } else if let Some(s) = sig.filter(|_| !retire_stale_specs(rec)) {
+            } else if let Some(s) = sig.clone().filter(|_| !retire_stale_specs(rec)) {
                 if let Some(comp) = rec.specs.iter().find(|c| c.sig == s) {
                     (
                         Some((Arc::clone(comp), Arc::clone(&rec.counters))),
@@ -930,21 +1006,22 @@ fn dispatch_slow(
 
     let guard = comp.unit.guard();
     let entry_addr = guard.rx_ptr() as usize;
-    if !explicit
-        && is_gil()
-        && let RetKind::Scalar(rt) = comp.ret_kind
-    {
-        let rtag = match rt {
-            ValType::I64 => 0u8,
-            ValType::F64 => 1u8,
-            ValType::Bool => 2u8,
-        };
+    let ret_types = match &comp.ret_kind {
+        RetKind::Scalar(ty) => std::slice::from_ref(ty),
+        RetKind::Tuple(tys) => tys,
+    };
+    if !explicit && nargs <= 32 && is_gil() && ret_types.len() <= 8 {
+        let ret_tags = ret_types.iter().enumerate().fold(0u16, |bits, (i, ty)| {
+            let tag = u16::from(val_type_tag(*ty));
+            bits | (tag << (2 * i))
+        });
+        let ret_arity = ret_types.len() as u8;
         island::hot_put(
             key,
-            comp.sig.0,
+            (comp.sig.inline_tags, nargs as u8),
             entry_addr,
             Arc::as_ptr(&counters).cast(),
-            rtag,
+            (ret_tags, ret_arity),
             comp.has_safepoint,
         );
     }
@@ -962,32 +1039,83 @@ fn dispatch_slow(
         clean_eval_breaker: clean_val,
         libm_table: &raw const eng.libm_table,
     };
-    let mut out_bits = [0u64; 2];
+    let mut stack_out = [0u64; 8];
+    let mut heap_out;
+    let out_slice: &mut [u64] = match &comp.ret_kind {
+        RetKind::Scalar(_) => &mut stack_out[..1],
+        RetKind::Tuple(tys) if tys.len() <= 8 => &mut stack_out[..tys.len()],
+        RetKind::Tuple(tys) => {
+            heap_out = vec![0u64; tys.len()];
+            &mut heap_out
+        }
+    };
     // SAFETY: `guard` pins the live sealed RX `CodeUnit` matching the `JitRuntime` C ABI.
     let entry: extern "C" fn(*const u64, *const JitRuntime, *mut u64) -> i32 =
         unsafe { std::mem::transmute(entry_addr) };
-    let status = entry(raw.as_ptr(), &rt, out_bits.as_mut_ptr());
+    let status = entry(raw.as_ptr(), &rt, out_slice.as_mut_ptr());
     let _ = guard;
     if status == STATUS_OK {
         counters.inc(C_NATIVE);
-        box_result(&out_bits, comp.ret_kind)
+        box_result(out_slice, &comp.ret_kind)
     } else {
         finish_non_ok_exit(py, cf, status, Some(&counters), orig_vc)
     }
 }
 
+fn dispatch_wide(
+    py: Python<'_>,
+    cf: CallFrame,
+    nargs: usize,
+    explicit: bool,
+    raw: &mut [u64],
+    tags: &mut [u8],
+) -> *mut PyObj {
+    let (sig, observed) = match island::enter_wide(cf.func, cf.args, raw, tags) {
+        island::ENTER_OK => (SigKey::from_tags(tags), false),
+        island::ENTER_OBSERVED => (None, true),
+        _ => (None, false),
+    };
+    dispatch_slow(py, cf, sig, observed, raw, nargs, explicit)
+}
+
 fn dispatch_enter(py: Python<'_>, cf: CallFrame, nargs: usize, explicit: bool) -> *mut PyObj {
+    if (!cf.kwnames.is_null() || nargs > usize::from(u16::MAX)) && nargs > 8 {
+        return dispatch_slow(py, cf, None, false, &[], nargs, explicit);
+    }
+    if nargs > 8 {
+        if nargs <= 32 {
+            let (mut raw, mut tags) = ([0u64; 32], [0u8; 32]);
+            return dispatch_wide(
+                py,
+                cf,
+                nargs,
+                explicit,
+                &mut raw[..nargs],
+                &mut tags[..nargs],
+            );
+        }
+        let (mut raw, mut tags) = (vec![0u64; nargs], vec![0u8; nargs]);
+        return dispatch_wide(py, cf, nargs, explicit, &mut raw, &mut tags);
+    }
+
     let (mut raw, mut sig_bits) = ([0u64; 8], 0u16);
     let (sig, observed) = if cf.kwnames.is_null() {
         match island::enter_fast(cf.func, cf.args, nargs, &mut raw, &mut sig_bits) {
-            island::ENTER_OK => (Some(SigKey(sig_bits)), false),
+            island::ENTER_OK => (
+                Some(SigKey {
+                    arity: nargs as u16,
+                    inline_tags: u64::from(sig_bits),
+                    overflow: None,
+                }),
+                false,
+            ),
             island::ENTER_OBSERVED => (None, true),
             _ => (None, false),
         }
     } else {
         (None, false)
     };
-    dispatch_slow(py, cf, sig, observed, &raw, explicit)
+    dispatch_slow(py, cf, sig, observed, &raw, nargs, explicit)
 }
 
 extern "C" fn vectorcall_slow(
@@ -1373,7 +1501,7 @@ pub(crate) fn inspect<'py>(
     let prim_nodes = head.map_or(0, |c| c.prim_ir.len()) as u64;
     let hot_bytes: u64 = specs.iter().map(|s| s.unit.len() as u64).sum();
     let mut supported_ops = PRIM_OP_NAMES.to_vec();
-    supported_ops.extend(["Return", "ReturnPair"]);
+    supported_ops.extend(["Return", "ReturnTuple"]);
     let cm = pydict!(py;
         "compile_ns" => head.map_or(0, |c| c.compile_ns),
         "prim_nodes_initial" => head.map_or(0, |c| c.prim_nodes_initial),
@@ -1525,6 +1653,43 @@ pub(crate) fn stats<'py>(py: Python<'py>, reset: bool) -> PyResult<Bound<'py, Py
         "virt_commits_emitted" => 0u64, "recompile_epoch" => 0u64, "core_island" => true,
         "watcher_invalidations" => rd(&eng.stat_invalidations, 0), "ic_contract_verified" => true,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sig_key_from_tags_boundary_and_validation() {
+        let mut tags = vec![1u8; usize::from(u16::MAX)];
+        for (i, tag) in tags.iter_mut().enumerate().take(32) {
+            *tag = (i % 3 + 1) as u8;
+        }
+        for (i, tag) in tags.iter_mut().enumerate().skip(65_532) {
+            *tag = (i % 3 + 1) as u8;
+        }
+        let key = SigKey::from_tags(&tags).expect("u16::MAX arity is valid");
+        assert_eq!(key.arity, u16::MAX);
+        assert_eq!(
+            key.to_vec(),
+            tags.iter()
+                .map(|&t| match t {
+                    1 => ValType::I64,
+                    2 => ValType::F64,
+                    3 => ValType::Bool,
+                    _ => unreachable!(),
+                })
+                .collect::<Vec<_>>()
+        );
+
+        assert!(SigKey::from_tags(&vec![1u8; usize::from(u16::MAX) + 1]).is_none());
+        let mut invalid_inline = tags.clone();
+        invalid_inline[0] = 0;
+        assert!(SigKey::from_tags(&invalid_inline).is_none());
+        let mut invalid_overflow = tags;
+        invalid_overflow[65_534] = 4;
+        assert!(SigKey::from_tags(&invalid_overflow).is_none());
+    }
 }
 
 fn store_limit(slot: &AtomicUsize, limit: Option<i64>) {

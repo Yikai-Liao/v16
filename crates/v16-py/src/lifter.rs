@@ -55,31 +55,9 @@ impl WatchedEpoch {
     }
 }
 
-/// Single authority mapping stdlib `math.*` attributes to `v16_ir::{Math1, Math2}`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MathOp {
-    Unary(Math1),
-    Binary(Math2),
-}
-
-impl MathOp {
-    pub const fn attr_name(self) -> &'static str {
-        match self {
-            Self::Unary(m) => m.name(),
-            Self::Binary(m) => m.name(),
-        }
-    }
-}
-
-pub const MATH_OPS: [MathOp; 7] = [
-    MathOp::Unary(Math1::Sqrt),
-    MathOp::Unary(Math1::Sin),
-    MathOp::Unary(Math1::Cos),
-    MathOp::Unary(Math1::Fabs),
-    MathOp::Unary(Math1::Floor),
-    MathOp::Unary(Math1::Ceil),
-    MathOp::Binary(Math2::Hypot),
-];
+/// Single authority mapping all 31 stdlib `math.*` float ops from `v16_ir::{Math1, Math2}`.
+pub const MATH1_OPS: &[Math1] = Math1::ALL;
+pub const MATH2_OPS: &[Math2] = Math2::ALL;
 
 #[derive(Debug, Clone)]
 pub enum LiftErr {
@@ -111,18 +89,23 @@ fn s_err(msg: &str) -> LiftErr {
     LiftErr::Structural(msg.into())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RetKind {
     Scalar(ValType),
-    Pair(ValType, ValType),
+    Tuple(Box<[ValType]>),
 }
 
 #[derive(Debug, Default)]
 pub struct CanonicalBuiltins {
     pub abs_fn: Option<Py<PyAny>>,
+    pub float_type: Option<Py<PyAny>>,
+    pub float_dict: Option<Py<PyAny>>,
+    pub float_fromhex_desc: Option<Py<PyAny>>,
+    pub float_fromhex_fn: Option<Py<PyAny>>,
     pub math_mod: Option<Py<PyAny>>,
     pub math_dict: Option<Py<PyAny>>,
-    pub math_funcs: [Option<Py<PyAny>>; MATH_OPS.len()],
+    pub math1_funcs: [Option<Py<PyAny>>; Math1::COUNT],
+    pub math2_funcs: [Option<Py<PyAny>>; Math2::COUNT],
 }
 
 impl CanonicalBuiltins {
@@ -134,11 +117,14 @@ impl CanonicalBuiltins {
         !raw.is_null() && Self::raw_ptr(obj) == raw
     }
 
-    fn math_idx(&self, raw: *mut PyObj) -> Option<u8> {
-        self.math_funcs
+    fn math_slot(&self, raw: *mut PyObj) -> Option<StaticSlot> {
+        if let Some(i) = self.math1_funcs.iter().position(|o| Self::is_obj(o, raw)) {
+            return Some(StaticSlot::Math1(Math1::ALL[i]));
+        }
+        self.math2_funcs
             .iter()
             .position(|o| Self::is_obj(o, raw))
-            .map(|i| i as u8)
+            .map(|i| StaticSlot::Math2(Math2::ALL[i]))
     }
 }
 
@@ -153,9 +139,12 @@ pub struct LiftedFn {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum StaticSlot {
     NoneConst,
+    StrConst(*mut PyObj),
     Builtin(BuiltinKind),
+    FloatFromHex,
     MathMod,
-    MathFn(u8),
+    Math1(Math1),
+    Math2(Math2),
     IterTag,
     Null,
 }
@@ -166,10 +155,10 @@ enum Step<T> {
     Dyn(T),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Slot<T> {
     Val(T),
-    Tuple2(T, T),
+    Tuple(Box<[T]>),
     RangeObj(T, T, Step<T>),
     RangeIter(T, T, Step<T>),
     Static(StaticSlot),
@@ -187,20 +176,20 @@ impl<T: Copy> Slot<T> {
         };
         match self {
             Self::Val(a) => Slot::Val(f(a)),
-            Self::Tuple2(a, b) => Slot::Tuple2(f(a), f(b)),
+            Self::Tuple(vs) => Slot::Tuple(vs.into_iter().map(f).collect()),
             Self::RangeObj(a, b, s) => Slot::RangeObj(f(a), f(b), ms(s, &mut f)),
             Self::RangeIter(a, b, s) => Slot::RangeIter(f(a), f(b), ms(s, &mut f)),
             Self::Static(s) => Slot::Static(s),
         }
     }
 
-    fn push_into(self, out: &mut Vec<T>) {
+    fn push_into(&self, out: &mut Vec<T>) {
         match self {
-            Self::Val(a) => out.push(a),
-            Self::Tuple2(a, b) => out.extend([a, b]),
+            Self::Val(a) => out.push(*a),
+            Self::Tuple(vs) => out.extend(vs.iter().copied()),
             Self::RangeObj(a, b, s) | Self::RangeIter(a, b, s) => {
-                out.extend([a, b]);
-                if let Step::Dyn(c) = s {
+                out.extend([*a, *b]);
+                if let Step::Dyn(c) = *s {
                     out.push(c);
                 }
             }
@@ -221,13 +210,13 @@ impl<T: Copy> Frame<T> {
     fn map<U>(&self, mut f: impl FnMut(T) -> U) -> Frame<U> {
         Frame {
             locals: self.locals.iter().map(|o| o.map(&mut f)).collect(),
-            stack: self.stack.iter().map(|s| s.map(&mut f)).collect(),
+            stack: self.stack.iter().cloned().map(|s| s.map(&mut f)).collect(),
         }
     }
 
     fn values(&self) -> Vec<T> {
         let mut out: Vec<T> = self.locals.iter().flatten().copied().collect();
-        for &slot in &self.stack {
+        for slot in &self.stack {
             slot.push_into(&mut out);
         }
         out
@@ -477,10 +466,19 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
     }
 
     fn emit_guard(&mut self, bb: &mut BlockId, cond: ValueId) {
+        self.emit_guard_on(bb, cond, false);
+    }
+
+    fn emit_guard_on(&mut self, bb: &mut BlockId, cond: ValueId, deopt_when: bool) {
         let (deopt_bb, cont_bb) = (self.graph.add_block(), self.graph.add_block());
         self.graph
             .set_term(deopt_bb, Terminator::Deopt { reason: 1 });
-        self.branch_plain(*bb, cond, cont_bb, deopt_bb);
+        let (t, e) = if deopt_when {
+            (deopt_bb, cont_bb)
+        } else {
+            (cont_bb, deopt_bb)
+        };
+        self.branch_plain(*bb, cond, t, e);
         *bb = cont_bb;
     }
 
@@ -555,11 +553,20 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         obj: Option<*mut PyObj>,
         frame: &mut Frame<ValueId>,
     ) -> Result<(), LiftErr> {
-        let s = obj
-            .and_then(island::unbox_scalar)
-            .ok_or_else(|| s_err("unsupported constant"))?;
-        frame.stack.push(self.scalar_slot(bb, s));
-        Ok(())
+        let Some(raw) = obj else {
+            return Err(s_err("unsupported constant"));
+        };
+        if let Some(s) = island::unbox_scalar(raw) {
+            frame.stack.push(self.scalar_slot(bb, s));
+            Ok(())
+        } else if island::is_exact_str(raw) {
+            frame
+                .stack
+                .push(StackSlot::Static(StaticSlot::StrConst(raw)));
+            Ok(())
+        } else {
+            Err(s_err("unsupported constant"))
+        }
     }
 
     fn emit_binop(
@@ -663,10 +670,10 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         argc: u32,
         frame: &mut Frame<ValueId>,
     ) -> Result<(), LiftErr> {
-        let mut args: Vec<_> = (0..argc)
-            .map(|_| frame.pop_val())
+        let mut raw_args: Vec<_> = (0..argc)
+            .map(|_| frame.pop_slot("call arg underflow"))
             .collect::<Result<_, _>>()?;
-        args.reverse();
+        raw_args.reverse();
         let top = frame.pop_slot("call target underflow")?;
         let callee = if top == StackSlot::NULL {
             frame.pop_slot("call target underflow")?
@@ -677,6 +684,37 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         let StackSlot::Static(target) = callee else {
             return Err(s_err("unsupported call target or arity"));
         };
+        let float_eval_fn = match (target, raw_args.as_slice()) {
+            (
+                StaticSlot::Builtin(BuiltinKind::Float),
+                &[StackSlot::Static(StaticSlot::StrConst(s_ptr))],
+            ) => Some((&self.canon.float_type, s_ptr)),
+            (StaticSlot::FloatFromHex, &[StackSlot::Static(StaticSlot::StrConst(s_ptr))]) => {
+                Some((&self.canon.float_fromhex_fn, s_ptr))
+            }
+            _ => None,
+        };
+        if let Some((fn_obj, s_ptr)) = float_eval_fn {
+            let val =
+                island::eval_float_from_str(self.py, CanonicalBuiltins::raw_ptr(fn_obj), s_ptr)
+                    .ok_or_else(|| s_err("invalid float string constant"))?;
+            frame
+                .stack
+                .push(StackSlot::Val(self.graph.const_f64(*bb, val)));
+            return Ok(());
+        }
+        let args: Vec<ValueId> = raw_args
+            .into_iter()
+            .map(|s| match s {
+                StackSlot::Val(v) => Ok(v),
+                StackSlot::Tuple(_)
+                | StackSlot::RangeObj(..)
+                | StackSlot::RangeIter(..)
+                | StackSlot::Static(_) => {
+                    Err(LiftErr::UnsupportedArgTypes("expected scalar value".into()))
+                }
+            })
+            .collect::<Result<_, _>>()?;
         let slot = match target {
             StaticSlot::Builtin(b) => match (b, args.as_slice()) {
                 (BuiltinKind::Abs, &[x]) => StackSlot::Val(if self.val_ty(x) == ValType::Bool {
@@ -709,41 +747,44 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                 }
                 _ => return Err(s_err("unsupported builtin arity")),
             },
-            StaticSlot::MathFn(idx) => {
-                let res = match (MATH_OPS[usize::from(idx)], args.as_slice()) {
-                    (MathOp::Binary(m2), &[a, b]) => {
-                        let (lf, rf) = (self.coerce_f64(*bb, a), self.coerce_f64(*bb, b));
-                        self.graph.binary(*bb, BinaryOp::Math(m2), lf, rf)
+            StaticSlot::Math1(m1) => {
+                let &[raw] = args.as_slice() else {
+                    return Err(s_err("unsupported math arity"));
+                };
+                let int_round = matches!(m1, Math1::Floor | Math1::Ceil | Math1::Trunc);
+                let res = if int_round && self.val_ty(raw) != ValType::F64 {
+                    self.coerce_i64(*bb, raw)
+                } else {
+                    let x = self.coerce_f64(*bb, raw);
+                    if matches!(m1, Math1::Sin | Math1::Cos | Math1::Tan) {
+                        let av = self.graph.unary(*bb, UnaryOp::Abs, x);
+                        let inf = self.graph.const_f64(*bb, f64::INFINITY);
+                        let fin = self.graph.compare(*bb, CmpPred::Ne, av, inf);
+                        self.emit_guard(bb, fin);
+                    } else if m1 == Math1::Sqrt {
+                        let zero = self.graph.const_f64(*bb, 0.0);
+                        let neg = self.graph.compare(*bb, CmpPred::Lt, x, zero);
+                        self.emit_guard_on(bb, neg, true);
                     }
-                    (MathOp::Unary(m1), &[raw]) => {
-                        let int_round = matches!(m1, Math1::Floor | Math1::Ceil);
-                        if int_round && self.val_ty(raw) != ValType::F64 {
-                            self.coerce_i64(*bb, raw)
-                        } else {
-                            let x = self.coerce_f64(*bb, raw);
-                            if matches!(m1, Math1::Sin | Math1::Cos) {
-                                let av = self.graph.unary(*bb, UnaryOp::Abs, x);
-                                let inf = self.graph.const_f64(*bb, f64::INFINITY);
-                                let fin = self.graph.compare(*bb, CmpPred::Lt, av, inf);
-                                self.emit_guard(bb, fin);
-                            } else if m1 == Math1::Sqrt {
-                                let zero = self.graph.const_f64(*bb, 0.0);
-                                let non_neg = self.graph.compare(*bb, CmpPred::Ge, x, zero);
-                                self.emit_guard(bb, non_neg);
-                            }
-                            let fv = self.graph.unary(*bb, UnaryOp::Math(m1), x);
-                            if int_round {
-                                self.graph.cast(*bb, ValType::I64, fv)
-                            } else {
-                                fv
-                            }
-                        }
+                    let fv = self.graph.unary(*bb, UnaryOp::Math(m1), x);
+                    if int_round {
+                        self.graph.cast(*bb, ValType::I64, fv)
+                    } else {
+                        fv
                     }
-                    _ => return Err(s_err("unsupported math arity")),
                 };
                 StackSlot::Val(res)
             }
+            StaticSlot::Math2(m2) => {
+                let &[a, b] = args.as_slice() else {
+                    return Err(s_err("unsupported math arity"));
+                };
+                let (lf, rf) = (self.coerce_f64(*bb, a), self.coerce_f64(*bb, b));
+                StackSlot::Val(self.graph.binary(*bb, BinaryOp::Math(m2), lf, rf))
+            }
             StaticSlot::NoneConst
+            | StaticSlot::StrConst(_)
+            | StaticSlot::FloatFromHex
             | StaticSlot::MathMod
             | StaticSlot::IterTag
             | StaticSlot::Null => {
@@ -816,32 +857,49 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                     frame.push_with_null(gs, push_null);
                 }
                 Op::LoadAttr(name_idx, load_method) => {
-                    if !matches!(
-                        frame.pop_slot("LOAD_ATTR underflow")?,
-                        StackSlot::Static(StaticSlot::MathMod)
-                    ) {
-                        return Err(s_err("LOAD_ATTR non-math"));
-                    }
                     let name = self
                         .meta
                         .name_at(name_idx)
                         .ok_or_else(|| s_err("attr OOB"))?;
-                    let md = CanonicalBuiltins::raw_ptr(&self.canon.math_dict);
-                    let m_eps: Vec<(Arc<WatchedEpoch>, u64)> =
-                        self.watch_dict_key(md, name)?.into_iter().collect();
-                    let attr = island::dict_get_owned(self.py, md, name).ok_or_else(|| {
-                        LiftErr::UnsupportedGlobal {
-                            reason: "math attr missing".into(),
-                            watched_epochs: m_eps.clone(),
+                    let slot = match frame.pop_slot("LOAD_ATTR underflow")? {
+                        StackSlot::Static(StaticSlot::MathMod) => {
+                            let md = CanonicalBuiltins::raw_ptr(&self.canon.math_dict);
+                            let m_eps: Vec<(Arc<WatchedEpoch>, u64)> =
+                                self.watch_dict_key(md, name)?.into_iter().collect();
+                            let attr =
+                                island::dict_get_owned(self.py, md, name).ok_or_else(|| {
+                                    LiftErr::UnsupportedGlobal {
+                                        reason: "math attr missing".into(),
+                                        watched_epochs: m_eps.clone(),
+                                    }
+                                })?;
+                            let mslot = self.canon.math_slot(attr.as_ptr()).ok_or_else(|| {
+                                LiftErr::UnsupportedGlobal {
+                                    reason: "unsupported math attr".into(),
+                                    watched_epochs: m_eps,
+                                }
+                            })?;
+                            StackSlot::Static(mslot)
                         }
-                    })?;
-                    let idx = self.canon.math_idx(attr.as_ptr()).ok_or_else(|| {
-                        LiftErr::UnsupportedGlobal {
-                            reason: "unsupported math attr".into(),
-                            watched_epochs: m_eps,
+                        StackSlot::Static(StaticSlot::Builtin(BuiltinKind::Float)) => {
+                            let fd = CanonicalBuiltins::raw_ptr(&self.canon.float_dict);
+                            let attr = island::dict_get_owned(self.py, fd, name)
+                                .ok_or_else(|| s_err("float attr missing"))?;
+                            if !CanonicalBuiltins::is_obj(
+                                &self.canon.float_fromhex_desc,
+                                attr.as_ptr(),
+                            ) {
+                                return Err(s_err("unsupported float attr"));
+                            }
+                            StackSlot::Static(StaticSlot::FloatFromHex)
                         }
-                    })?;
-                    frame.push_with_null(StackSlot::Static(StaticSlot::MathFn(idx)), load_method);
+                        StackSlot::Val(_)
+                        | StackSlot::Tuple(_)
+                        | StackSlot::RangeObj(..)
+                        | StackSlot::RangeIter(..)
+                        | StackSlot::Static(_) => return Err(s_err("LOAD_ATTR non-math")),
+                    };
+                    frame.push_with_null(slot, load_method);
                 }
                 Op::BinaryOp(op) => {
                     let (rhs, lhs) = (frame.pop_val()?, frame.pop_val()?);
@@ -969,35 +1027,40 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                 Op::PushNull => frame.stack.push(StackSlot::NULL),
                 Op::Copy(d) => {
                     let idx = frame.stack_idx(d, "COPY OOB")?;
-                    frame.stack.push(frame.stack[idx]);
+                    frame.stack.push(frame.stack[idx].clone());
                 }
                 Op::Swap(d) => {
                     let (idx, top) = (frame.stack_idx(d, "SWAP OOB")?, frame.stack.len() - 1);
                     frame.stack.swap(top, idx);
                 }
                 Op::Call(argc) => self.emit_call(&mut bb, argc, &mut frame)?,
-                Op::BuildTuple(2) => {
-                    let (b, a) = (frame.pop_val()?, frame.pop_val()?);
-                    frame.stack.push(StackSlot::Tuple2(a, b));
+                Op::BuildTuple(n) if n >= 2 => {
+                    let mut elems: Vec<ValueId> =
+                        (0..n).map(|_| frame.pop_val()).collect::<Result<_, _>>()?;
+                    elems.reverse();
+                    frame.stack.push(StackSlot::Tuple(elems.into_boxed_slice()));
                 }
                 Op::ReturnValue => {
                     let top = frame.pop_slot("RETURN_VALUE underflow")?;
                     if !frame.stack.is_empty() {
                         return Err(s_err("non-empty stack on return"));
                     }
-                    let (rk, term) = if let StackSlot::Val(v) = top {
-                        (RetKind::Scalar(self.val_ty(v)), Terminator::Return(v))
-                    } else if let StackSlot::Tuple2(a, b) = top {
-                        (
-                            RetKind::Pair(self.val_ty(a), self.val_ty(b)),
-                            Terminator::ReturnPair(a, b),
-                        )
-                    } else {
-                        return Err(s_err("unsupported return shape"));
+                    let (rk, term) = match top {
+                        StackSlot::Val(v) => {
+                            (RetKind::Scalar(self.val_ty(v)), Terminator::Return(v))
+                        }
+                        StackSlot::Tuple(vs) => (
+                            RetKind::Tuple(vs.iter().map(|&v| self.val_ty(v)).collect()),
+                            Terminator::ReturnTuple(vs),
+                        ),
+                        StackSlot::RangeObj(..)
+                        | StackSlot::RangeIter(..)
+                        | StackSlot::Static(_) => return Err(s_err("unsupported return shape")),
                     };
-                    if self.ret_kind.replace(rk).is_some_and(|prev| prev != rk) {
+                    if self.ret_kind.as_ref().is_some_and(|prev| prev != &rk) {
                         return Err(s_err("inconsistent return shape"));
                     }
+                    self.ret_kind = Some(rk);
                     self.graph.set_term(bb, term);
                     return Ok(());
                 }
@@ -1018,7 +1081,7 @@ fn op_live(op: CanonicalOp, next: Option<usize>, off: &BTreeMap<u32, usize>) -> 
     let tgt = |t| off.get(&t).copied();
     let (ns, nl, fall) = ([None; 2], [None; 2], [next, None]);
     match op {
-        Op::ReturnValue | Op::Unsupported(_) | Op::BuildTuple(0 | 1 | 3..) => (ns, nl, nl),
+        Op::ReturnValue | Op::Unsupported(_) | Op::BuildTuple(0 | 1) => (ns, nl, nl),
         Op::Jump(t, _) => ([tgt(t), None], nl, nl),
         Op::PopJumpIf(t, _) | Op::PopJumpNone(t, _) | Op::ForIter(t) => ([next, tgt(t)], nl, nl),
         Op::StoreFast(a) => (fall, nl, [Some(a), None]),
@@ -1029,7 +1092,7 @@ fn op_live(op: CanonicalOp, next: Option<usize>, off: &BTreeMap<u32, usize>) -> 
         Op::LoadFast(a) => (fall, [Some(a), None], nl),
         Op::LoadFastPair(a, b) => (fall, [Some(a), Some(b)], nl),
         Op::Nop | Op::LoadConst(_) | Op::LoadSmallInt(_) | Op::LoadObject(_) => (fall, nl, nl),
-        Op::LoadGlobal(..) | Op::LoadAttr(..) | Op::Call(_) | Op::BuildTuple(2) => (fall, nl, nl),
+        Op::LoadGlobal(..) | Op::LoadAttr(..) | Op::Call(_) | Op::BuildTuple(_) => (fall, nl, nl),
         Op::BinaryOp(_) | Op::UnaryNeg | Op::UnaryInvert | Op::UnaryNot => (fall, nl, nl),
         Op::CompareOp(_) | Op::ToBool | Op::GetIter | Op::PopIter | Op::PopTop => (fall, nl, nl),
         Op::PushNull | Op::Copy(_) | Op::Swap(_) => (fall, nl, nl),
@@ -1226,7 +1289,7 @@ pub fn is_scalar_candidate(meta: &CodeMeta<'_>) -> bool {
     let mut prev_global = false;
     for item in meta.decode() {
         let Ok(ins) = item else { return false };
-        if matches!(ins.op, Op::Unsupported(_) | Op::BuildTuple(0 | 1 | 3..))
+        if matches!(ins.op, Op::Unsupported(_) | Op::BuildTuple(0 | 1))
             || (!prev_global && matches!(ins.op, Op::LoadAttr(..)))
         {
             return false;

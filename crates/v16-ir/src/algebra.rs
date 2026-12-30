@@ -3,43 +3,7 @@
 
 use crate::rep::{Val, ValType};
 
-/// Unary libm function identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Math1 {
-    Sqrt,
-    Sin,
-    Cos,
-    Fabs,
-    Floor,
-    Ceil,
-}
-
-impl Math1 {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Sqrt => "sqrt",
-            Self::Sin => "sin",
-            Self::Cos => "cos",
-            Self::Fabs => "fabs",
-            Self::Floor => "floor",
-            Self::Ceil => "ceil",
-        }
-    }
-}
-
-/// Binary libm function identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Math2 {
-    Hypot,
-}
-
-impl Math2 {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Hypot => "hypot",
-        }
-    }
-}
+use crate::stdlib_math::{Math1, Math2, py_pow_f64};
 
 /// Orthogonal unary scalar operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -250,19 +214,7 @@ pub fn eval_unary(op: UnaryOp, val: Val) -> Option<Val> {
         (UnaryOp::Abs, Val::I64(x)) => x.checked_abs().map(Val::I64),
         (UnaryOp::Abs, Val::F64(x)) => Some(Val::F64(x.abs())),
         (UnaryOp::BitNot, Val::I64(x)) => Some(Val::I64(!x)),
-        (UnaryOp::Math(m), Val::F64(x)) => {
-            if m == Math1::Sqrt && x < 0.0 {
-                return None;
-            }
-            Some(Val::F64(match m {
-                Math1::Sqrt => x.sqrt(),
-                Math1::Sin => x.sin(),
-                Math1::Cos => x.cos(),
-                Math1::Fabs => x.abs(),
-                Math1::Floor => x.floor(),
-                Math1::Ceil => x.ceil(),
-            }))
-        }
+        (UnaryOp::Math(m), Val::F64(x)) => m.guard().allows(x).then(|| Val::F64(m.eval_raw(x))),
         _ => unreachable!("unverified unary operand type"),
     }
 }
@@ -297,6 +249,11 @@ pub fn eval_binary(op: BinaryOp, lhs: Val, rhs: Val) -> Option<Val> {
         }
         (BinaryOp::Shr, Val::I64(a), Val::I64(s)) => (s >= 0).then(|| Val::I64(a >> s.min(63))),
         (BinaryOp::Math(Math2::Hypot), Val::F64(a), Val::F64(b)) => Some(Val::F64(a.hypot(b))),
+        (BinaryOp::Math(Math2::Atan2), Val::F64(a), Val::F64(b)) => Some(Val::F64(a.atan2(b))),
+        (BinaryOp::Math(Math2::Copysign), Val::F64(a), Val::F64(b)) => {
+            Some(Val::F64(a.copysign(b)))
+        }
+        (BinaryOp::Math(Math2::Pow), Val::F64(a), Val::F64(b)) => py_pow_f64(a, b).map(Val::F64),
         _ => unreachable!("unverified binary operand types"),
     }
 }

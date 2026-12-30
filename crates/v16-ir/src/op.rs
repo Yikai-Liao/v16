@@ -3,7 +3,7 @@
 
 use v16_macros::define_ops;
 
-use crate::algebra::{BinaryOp, CmpPred, Math1, Math2, UnaryOp};
+use crate::algebra::{BinaryOp, CmpPred, UnaryOp};
 use crate::rep::{ConstVal, ValType, ValueId};
 
 define_ops! {
@@ -54,28 +54,19 @@ impl PrimOp {
         match *self {
             Self::Param { .. } | Self::Constant { .. } | Self::Compare { .. } => true,
             Self::SafepointPoll {} => false,
-            Self::Unary { op, .. } => matches!(
-                (op, op_ty),
-                (UnaryOp::BitNot, ValType::I64)
-                    | (
-                        UnaryOp::Neg
-                            | UnaryOp::Abs
-                            | UnaryOp::Math(
-                                Math1::Fabs | Math1::Floor | Math1::Ceil | Math1::Sin | Math1::Cos
-                            ),
-                        ValType::F64
-                    )
-            ),
-            Self::Binary { op, .. } => matches!(
-                (op, op_ty),
-                (
-                    BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor,
-                    ValType::I64
-                ) | (
-                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Math(Math2::Hypot),
-                    ValType::F64
-                )
-            ),
+            Self::Unary { op, .. } => match (op, op_ty) {
+                (UnaryOp::BitNot, ValType::I64) | (UnaryOp::Neg | UnaryOp::Abs, ValType::F64) => {
+                    true
+                }
+                (UnaryOp::Math(m), ValType::F64) => m.is_pure(),
+                _ => false,
+            },
+            Self::Binary { op, .. } => match (op, op_ty) {
+                (BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor, ValType::I64)
+                | (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul, ValType::F64) => true,
+                (BinaryOp::Math(m), ValType::F64) => m.is_pure(),
+                _ => false,
+            },
             Self::Cast { to, .. } => matches!(
                 (op_ty, to),
                 (ValType::I64, ValType::F64) | (ValType::Bool, ValType::I64)

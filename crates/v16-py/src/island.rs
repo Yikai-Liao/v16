@@ -12,8 +12,8 @@ use std::sync::OnceLock;
 use pyo3::ffi;
 use pyo3::types::{PyDict, PyDictMethods, PyList};
 use pyo3::{Bound, PyAny, PyResult, Python};
-use v16_codegen::{JitRuntime, LibmTable};
-use v16_ir::{BinaryOp, CmpPred};
+use v16_codegen::{JitRuntime, LibmTable, MathStatus};
+use v16_ir::{BinaryOp, CmpPred, Math1};
 
 type PyObj = ffi::PyObject;
 
@@ -148,13 +148,29 @@ unsafe extern "C" {
     fn v16_decode_instr(u: *const u16, n: usize, ip: *mut usize, o: *mut RawDecodedInstr) -> c_int;
     fn v16_hot_init(slow: SlowVcFn, libm: *const c_void) -> VectorcallFn;
     fn v16_hot_bump();
-    fn v16_hot_put(k: usize, s: u16, e: JitEntryFn, c: *mut c_void, rt: u8, sp: u8);
+    fn v16_hot_put(
+        k: usize,
+        s: u64,
+        arity: u8,
+        e: JitEntryFn,
+        c: *mut c_void,
+        tags: u16,
+        ret_arity: u8,
+        sp: u8,
+    );
     fn v16_enter_fast(
         f: *mut PyObj,
         a: *const *mut PyObj,
         n: usize,
         r: *mut u64,
         s: *mut u16,
+    ) -> u32;
+    fn v16_enter_wide(
+        f: *mut PyObj,
+        a: *const *mut PyObj,
+        n: usize,
+        raw: *mut u64,
+        tags: *mut u8,
     ) -> u32;
     fn v16_eval_breaker_snapshot(eb: *mut *const usize, clean: *mut u64) -> c_int;
     fn v16_handle_pending_eval() -> c_int;
@@ -174,6 +190,92 @@ unsafe extern "C" {
     fn v16_dict_key_ascii(k: *mut PyObj, p: *mut *const u8, n: *mut usize) -> u32;
     fn v16_dict_get_item_ref(d: *mut PyObj, k: *mut PyObj) -> *mut PyObj;
     fn v16_collect_live_functions(g: *mut PyObj) -> *mut PyObj;
+    safe fn sqrt(x: f64) -> f64;
+    safe fn cbrt(x: f64) -> f64;
+    safe fn sin(x: f64) -> f64;
+    safe fn cos(x: f64) -> f64;
+    safe fn tan(x: f64) -> f64;
+    safe fn asin(x: f64) -> f64;
+    safe fn acos(x: f64) -> f64;
+    safe fn atan(x: f64) -> f64;
+    safe fn sinh(x: f64) -> f64;
+    safe fn cosh(x: f64) -> f64;
+    safe fn tanh(x: f64) -> f64;
+    safe fn asinh(x: f64) -> f64;
+    safe fn acosh(x: f64) -> f64;
+    safe fn atanh(x: f64) -> f64;
+    safe fn exp(x: f64) -> f64;
+    safe fn exp2(x: f64) -> f64;
+    safe fn expm1(x: f64) -> f64;
+    safe fn log(x: f64) -> f64;
+    safe fn log2(x: f64) -> f64;
+    safe fn log10(x: f64) -> f64;
+    safe fn log1p(x: f64) -> f64;
+    safe fn fabs(x: f64) -> f64;
+    safe fn floor(x: f64) -> f64;
+    safe fn ceil(x: f64) -> f64;
+    safe fn trunc(x: f64) -> f64;
+    safe fn atan2(y: f64, x: f64) -> f64;
+    safe fn copysign(x: f64, y: f64) -> f64;
+    safe fn pow(x: f64, y: f64) -> f64;
+}
+
+extern "C" fn c_pow_status(x: f64, y: f64) -> MathStatus {
+    crate::ffi_guard!(no_err, MathStatus { bits: 0, ok: 0 }, {
+        if (x == 0.0 && y < 0.0 && y.is_finite())
+            || (x < 0.0 && x.is_finite() && y.is_finite() && y.fract() != 0.0)
+        {
+            return MathStatus { bits: 0, ok: 0 };
+        }
+        let r = pow(x, y);
+        if x.is_finite() && y.is_finite() && r.is_infinite() {
+            MathStatus { bits: 0, ok: 0 }
+        } else {
+            MathStatus {
+                bits: r.to_bits(),
+                ok: 1,
+            }
+        }
+    })
+}
+
+/// Bind `v16-py` runtime math calls directly to system C `libm` for bit-exact CPython parity.
+pub fn system_libm_table() -> LibmTable {
+    let mut t = LibmTable::default();
+    let entries: [(Math1, extern "C" fn(f64) -> f64); 25] = [
+        (Math1::Sqrt, sqrt),
+        (Math1::Cbrt, cbrt),
+        (Math1::Sin, sin),
+        (Math1::Cos, cos),
+        (Math1::Tan, tan),
+        (Math1::Asin, asin),
+        (Math1::Acos, acos),
+        (Math1::Atan, atan),
+        (Math1::Sinh, sinh),
+        (Math1::Cosh, cosh),
+        (Math1::Tanh, tanh),
+        (Math1::Asinh, asinh),
+        (Math1::Acosh, acosh),
+        (Math1::Atanh, atanh),
+        (Math1::Exp, exp),
+        (Math1::Exp2, exp2),
+        (Math1::Expm1, expm1),
+        (Math1::Log, log),
+        (Math1::Log2, log2),
+        (Math1::Log10, log10),
+        (Math1::Log1p, log1p),
+        (Math1::Fabs, fabs),
+        (Math1::Floor, floor),
+        (Math1::Ceil, ceil),
+        (Math1::Trunc, trunc),
+    ];
+    for (m, f) in entries {
+        t.math1[m as usize] = f;
+    }
+    t.math2[1] = atan2;
+    t.math2[2] = copysign;
+    t.pow_f64 = c_pow_status;
+    t
 }
 
 thread_local! { static V16_LOCK_DEPTH: Cell<usize> = const { Cell::new(0) }; }
@@ -397,7 +499,7 @@ impl<'py> CodeMeta<'py> {
     }
     pub fn is_plain_scalar_sig(&self) -> bool {
         self.raw.kwonlyargcount == 0
-            && self.argcount() <= 8
+            && self.argcount() <= usize::from(u16::MAX)
             && (self.raw.flags & UNSUPPORTED_CO_FLAGS) == 0
             && self.raw.code_len > 0
     }
@@ -515,6 +617,18 @@ pub fn eval_breaker_snapshot(_py: Python<'_>) -> Option<(*const usize, usize)> {
 }
 
 #[inline]
+pub fn enter_wide(
+    func: *mut PyObj,
+    args: *const *mut PyObj,
+    raw: &mut [u64],
+    tags: &mut [u8],
+) -> u32 {
+    assert_eq!(raw.len(), tags.len());
+    // SAFETY: Caller provides valid `func`, `args`, and equally sized output slices.
+    unsafe { v16_enter_wide(func, args, raw.len(), raw.as_mut_ptr(), tags.as_mut_ptr()) }
+}
+
+#[inline]
 pub fn enter_fast(
     f: *mut PyObj,
     a: *const *mut PyObj,
@@ -544,11 +658,28 @@ pub fn is_main_interpreter() -> bool {
 }
 
 #[inline]
-pub fn hot_put(key: usize, sig: u16, entry: usize, cnt: *const c_void, rtag: u8, safepoint: bool) {
+pub fn hot_put(
+    key: usize,
+    sig: (u64, u8),
+    entry: usize,
+    cnt: *const c_void,
+    ret: (u16, u8),
+    safepoint: bool,
+) {
     // SAFETY: Caller pins live sealed RX `entry` and live `FnCounters`; GIL-only cache slot.
     unsafe {
         let f = std::mem::transmute::<usize, JitEntryFn>(entry);
-        v16_hot_put(key, sig, f, cnt.cast_mut(), rtag, u8::from(safepoint));
+        let (ret_tags, ret_arity) = ret;
+        v16_hot_put(
+            key,
+            sig.0,
+            sig.1,
+            f,
+            cnt.cast_mut(),
+            ret_tags,
+            ret_arity,
+            u8::from(safepoint),
+        );
     }
 }
 
@@ -557,6 +688,33 @@ pub fn handle_pending_eval(_py: Python<'_>) -> i32 {
     assert_unlocked();
     // SAFETY: Called on the executing thread outside locks when eval_breaker tripped.
     unsafe { v16_handle_pending_eval() }
+}
+
+#[inline]
+pub fn is_exact_str(obj: *mut PyObj) -> bool {
+    // SAFETY: Pure type pointer check accepting NULL.
+    unsafe { !obj.is_null() && ffi::PyUnicode_CheckExact(obj) != 0 }
+}
+
+#[inline]
+pub fn eval_float_from_str(_py: Python<'_>, func: *mut PyObj, arg: *mut PyObj) -> Option<f64> {
+    assert_unlocked();
+    if func.is_null() || !is_exact_str(arg) {
+        return None;
+    }
+    // SAFETY: `func` is canonical `float` or `float.fromhex` and `arg` is an exact `str`;
+    // any Python error is cleared so compilation rejects cleanly without leaking exceptions.
+    unsafe {
+        let res = ffi::PyObject_CallOneArg(func, arg);
+        if res.is_null() {
+            ffi::PyErr_Clear();
+            return None;
+        }
+        let mut bits = 0u64;
+        let ok = v16_unbox_scalar(res, &mut bits) == 2;
+        ffi::Py_DECREF(res);
+        ok.then(|| f64::from_bits(bits))
+    }
 }
 
 #[inline]

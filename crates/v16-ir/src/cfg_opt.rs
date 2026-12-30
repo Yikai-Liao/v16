@@ -40,7 +40,11 @@ pub(crate) fn apply_rep(g: &mut PrimGraph, rep: &RepMap) {
         }
         match &mut blk.term {
             Terminator::BranchIf { cond, .. } | Terminator::Return(cond) => *cond = f(*cond),
-            Terminator::ReturnPair(a, b) => (*a, *b) = (f(*a), f(*b)),
+            Terminator::ReturnTuple(vs) => {
+                for v in vs.iter_mut() {
+                    *v = f(*v);
+                }
+            }
             Terminator::Jump { .. } | Terminator::Deopt { .. } => {}
         }
         for (_, args) in blk.term.succs_mut().into_iter().flatten() {
@@ -139,7 +143,7 @@ fn thread_trampolines(g: &mut PrimGraph) -> bool {
                 total_uses[v] += 1;
             }
         }
-        for v in blk.term.direct_uses().into_iter().flatten() {
+        for &v in blk.term.direct_uses() {
             total_uses[v] += 1;
         }
         for (_, ea) in blk.term.succs().into_iter().flatten() {
@@ -357,7 +361,7 @@ pub fn prune_cfg(g: &mut PrimGraph) -> bool {
                 mark(v, &mut live, &mut wl);
             }
         }
-        for v in blk.term.direct_uses().into_iter().flatten() {
+        for &v in blk.term.direct_uses() {
             mark(v, &mut live, &mut wl);
         }
     }
@@ -404,7 +408,7 @@ pub fn dce(g: &mut PrimGraph) -> bool {
                 wl.push(i);
             }
         }
-        for v in blk.term.direct_uses().into_iter().flatten() {
+        for &v in blk.term.direct_uses() {
             mark(v, &mut live, &mut wl);
         }
         for (_, args) in blk.term.succs().into_iter().flatten() {

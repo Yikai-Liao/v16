@@ -113,11 +113,14 @@ int v16_decode_instr(const uint16_t *units, size_t len, size_t *ip, V16DecodedIn
 vectorcallfunc v16_hot_init(V16SlowVc slow_vc, const void *libm_table);
 void v16_hot_bump(void);
 void v16_hot_put(
-    uintptr_t key, uint16_t sig, V16JitEntry entry, void *counters, uint8_t ret_tag,
-    uint8_t has_safepoint
+    uintptr_t key, uint64_t sig, uint8_t arity, V16JitEntry entry, void *counters,
+    uint16_t ret_tags, uint8_t ret_arity, uint8_t has_safepoint
 );
 uint32_t v16_enter_fast(
     PyObject *func, PyObject *const *args, size_t nargs, uint64_t raw[8], uint16_t *sig_bits
+);
+uint32_t v16_enter_wide(
+    PyObject *func, PyObject *const *args, size_t nargs, uint64_t *raw_out, uint8_t *tags_out
 );
 int v16_eval_breaker_snapshot(const uintptr_t **eb_ptr, uint64_t *clean_val);
 int v16_handle_pending_eval(void);

@@ -26,12 +26,7 @@ _V16 = _load_v16()
 
 # Pre-M1 origin/main baseline; immutable at runtime and strictly monotonic across diffs.
 # M1 shrinks this map to {}.
-GRANDFATHERED_PARTIAL = types.MappingProxyType(
-    {
-        "MATH_F64": 7,
-        "TUPLE_RETURN": 1,
-    }
-)
+GRANDFATHERED_PARTIAL = types.MappingProxyType({})
 
 MATH_F64_UNARY: tuple[str, ...] = (
     "sqrt",
