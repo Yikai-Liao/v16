@@ -160,7 +160,7 @@ pub fn py_hypot_f64(x: f64, y: f64) -> f64 {
     }
 
     const BIG: f64 = f64::from_bits(0x5f30_0000_0000_0000);
-    const SMALL: f64 = f64::from_bits(0x20b0_0000_0000_0000);
+    const SMALL: f64 = f64::from_bits(0x23d0_0000_0000_0000);
     const SCALE_UP: f64 = f64::from_bits(0x6570_0000_0000_0000);
     const SCALE_DOWN: f64 = f64::from_bits(0x1a70_0000_0000_0000);
     const TINY_RATIO: f64 = f64::from_bits(0x3e40_0000_0000_0000);
@@ -214,6 +214,20 @@ mod tests {
             py_hypot_f64(f64::from_bits(1), f64::from_bits(1)).to_bits(),
             1
         );
+        assert_eq!(
+            py_hypot_f64(
+                f64::from_bits(0x20b0_0000_0000_0000),
+                f64::from_bits(0x1f10_0000_0000_0001)
+            )
+            .to_bits(),
+            0x20b0_0000_0000_0001
+        );
         assert_eq!(py_hypot_f64(f64::MAX, f64::MAX), f64::INFINITY);
+        let small = f64::from_bits(0x23d0_0000_0000_0000);
+        let just_above_tiny_ratio = f64::from_bits(0x2230_0000_0000_0001);
+        assert_eq!(
+            py_hypot_f64(small, just_above_tiny_ratio).to_bits(),
+            0x23d0_0000_0000_0001
+        );
     }
 }
