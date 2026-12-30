@@ -9,9 +9,9 @@ use std::ops::{Deref, DerefMut};
 use std::ptr;
 use std::sync::OnceLock;
 
+use pyo3::ffi;
 use pyo3::types::PyList;
 use pyo3::{Bound, PyAny, Python};
-use pyo3::ffi;
 
 pub const CAP_FREE_THREADED: u64 = 1 << 0;
 pub const CAP_PEP669_MONITORING: u64 = 1 << 1;
@@ -68,8 +68,14 @@ struct RawCodeMeta {
 impl Default for RawCodeMeta {
     fn default() -> Self {
         Self {
-            argcount: 0, kwonlyargcount: 0, nlocals: 0, flags: 0,
-            code_len: 0, units: ptr::null(), consts: ptr::null_mut(), names: ptr::null_mut(),
+            argcount: 0,
+            kwonlyargcount: 0,
+            nlocals: 0,
+            flags: 0,
+            code_len: 0,
+            units: ptr::null(),
+            consts: ptr::null_mut(),
+            names: ptr::null_mut(),
         }
     }
 }
@@ -92,7 +98,12 @@ struct RawFnInfo {
 
 impl Default for RawFnInfo {
     fn default() -> Self {
-        Self { code: ptr::null_mut(), globals: ptr::null_mut(), builtins: ptr::null_mut(), is_plain: 0 }
+        Self {
+            code: ptr::null_mut(),
+            globals: ptr::null_mut(),
+            builtins: ptr::null_mut(),
+            is_plain: 0,
+        }
     }
 }
 
@@ -112,7 +123,12 @@ unsafe extern "C" {
     fn v16_init_island_state() -> c_int;
     fn v16_abi_field_layouts(out: *mut FieldLayout, cap: usize) -> usize;
     fn v16_code_meta(code: *mut ffi::PyObject, out: *mut RawCodeMeta) -> c_int;
-    fn v16_decode_instr(units: *const u16, len: usize, ip: *mut usize, out: *mut RawDecodedInstr) -> c_int;
+    fn v16_decode_instr(
+        units: *const u16,
+        len: usize,
+        ip: *mut usize,
+        out: *mut RawDecodedInstr,
+    ) -> c_int;
     fn v16_current_eval_breaker_addr() -> *const usize;
     fn v16_clean_eval_breaker_addr() -> *const usize;
     fn v16_read_atomic_uintptr(ptr: *const usize) -> u64;
@@ -137,7 +153,10 @@ unsafe extern "C" {
     fn v16_is_builtin_range(obj: *mut ffi::PyObject) -> c_int;
     fn v16_is_builtin_int(obj: *mut ffi::PyObject) -> c_int;
     fn v16_is_builtin_float(obj: *mut ffi::PyObject) -> c_int;
-    fn v16_dict_get_item_ref(dict: *mut ffi::PyObject, key: *mut ffi::PyObject) -> *mut ffi::PyObject;
+    fn v16_dict_get_item_ref(
+        dict: *mut ffi::PyObject,
+        key: *mut ffi::PyObject,
+    ) -> *mut ffi::PyObject;
     fn v16_dict_snapshot_values(dict: *mut ffi::PyObject, filter_kind: u32) -> *mut ffi::PyObject;
 }
 
@@ -148,20 +167,39 @@ pub struct V16Mutex<T>(std::sync::Mutex<T>);
 pub struct V16Guard<'a, T>(std::sync::MutexGuard<'a, T>);
 
 impl<T> V16Mutex<T> {
-    pub const fn new(v: T) -> Self { Self(std::sync::Mutex::new(v)) }
+    pub const fn new(v: T) -> Self {
+        Self(std::sync::Mutex::new(v))
+    }
     pub fn lock(&self) -> V16Guard<'_, T> {
         let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
         V16_LOCK_DEPTH.with(|d| d.set(d.get() + 1));
         V16Guard(g)
     }
 }
-impl<T> Deref for V16Guard<'_, T> { type Target = T; fn deref(&self) -> &T { &self.0 } }
-impl<T> DerefMut for V16Guard<'_, T> { fn deref_mut(&mut self) -> &mut T { &mut self.0 } }
-impl<T> Drop for V16Guard<'_, T> { fn drop(&mut self) { V16_LOCK_DEPTH.with(|d| d.set(d.get() - 1)); } }
+impl<T> Deref for V16Guard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+impl<T> DerefMut for V16Guard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+impl<T> Drop for V16Guard<'_, T> {
+    fn drop(&mut self) {
+        V16_LOCK_DEPTH.with(|d| d.set(d.get() - 1));
+    }
+}
 
 #[inline]
 pub fn assert_unlocked() {
-    debug_assert_eq!(V16_LOCK_DEPTH.with(Cell::get), 0, "CPython C-API called while holding V16Mutex");
+    debug_assert_eq!(
+        V16_LOCK_DEPTH.with(Cell::get),
+        0,
+        "CPython C-API called while holding V16Mutex"
+    );
 }
 
 /// Guard converting any Rust panic across an `extern "C"` boundary into Python `RuntimeError`.
@@ -207,50 +245,198 @@ pub fn report_ffi_panic(payload: Box<dyn std::any::Any + Send>) {
 fn verify_abi_field_layouts() {
     let expected: [(&str, usize, usize); 40] = [
         ("V16AbiLayout", 0, size_of::<V16AbiLayout>()),
-        ("V16AbiLayout.py_major", offset_of!(V16AbiLayout, py_major), size_of::<u32>()),
-        ("V16AbiLayout.py_minor", offset_of!(V16AbiLayout, py_minor), size_of::<u32>()),
-        ("V16AbiLayout.struct_size", offset_of!(V16AbiLayout, struct_size), size_of::<usize>()),
-        ("V16AbiLayout.caps", offset_of!(V16AbiLayout, caps), size_of::<u64>()),
-        ("V16AbiLayout.iter_stack_slots", offset_of!(V16AbiLayout, iter_stack_slots), size_of::<u32>()),
-        ("V16AbiLayout.is_free_threaded", offset_of!(V16AbiLayout, is_free_threaded), size_of::<u32>()),
-        ("V16AbiLayout.pyobject_size", offset_of!(V16AbiLayout, pyobject_size), size_of::<usize>()),
-        ("V16AbiLayout.ob_type_off", offset_of!(V16AbiLayout, ob_type_off), size_of::<usize>()),
-        ("V16AbiLayout.ob_tid_off", offset_of!(V16AbiLayout, ob_tid_off), size_of::<usize>()),
-        ("V16AbiLayout.ob_ref_local_off", offset_of!(V16AbiLayout, ob_ref_local_off), size_of::<usize>()),
-        ("V16AbiLayout.ob_ref_shared_off", offset_of!(V16AbiLayout, ob_ref_shared_off), size_of::<usize>()),
-        ("V16AbiLayout.pyfloat_fval_off", offset_of!(V16AbiLayout, pyfloat_fval_off), size_of::<usize>()),
-        ("V16AbiLayout.codeunit_size", offset_of!(V16AbiLayout, codeunit_size), size_of::<usize>()),
-        ("V16AbiLayout.pycode_size", offset_of!(V16AbiLayout, pycode_size), size_of::<usize>()),
-        ("V16AbiLayout.pydictv_valid_off", offset_of!(V16AbiLayout, pydictv_valid_off), size_of::<usize>()),
-        ("V16AbiLayout.pydictv_values_off", offset_of!(V16AbiLayout, pydictv_values_off), size_of::<usize>()),
-        ("V16AbiLayout.eval_breaker_off", offset_of!(V16AbiLayout, eval_breaker_off), size_of::<usize>()),
+        (
+            "V16AbiLayout.py_major",
+            offset_of!(V16AbiLayout, py_major),
+            size_of::<u32>(),
+        ),
+        (
+            "V16AbiLayout.py_minor",
+            offset_of!(V16AbiLayout, py_minor),
+            size_of::<u32>(),
+        ),
+        (
+            "V16AbiLayout.struct_size",
+            offset_of!(V16AbiLayout, struct_size),
+            size_of::<usize>(),
+        ),
+        (
+            "V16AbiLayout.caps",
+            offset_of!(V16AbiLayout, caps),
+            size_of::<u64>(),
+        ),
+        (
+            "V16AbiLayout.iter_stack_slots",
+            offset_of!(V16AbiLayout, iter_stack_slots),
+            size_of::<u32>(),
+        ),
+        (
+            "V16AbiLayout.is_free_threaded",
+            offset_of!(V16AbiLayout, is_free_threaded),
+            size_of::<u32>(),
+        ),
+        (
+            "V16AbiLayout.pyobject_size",
+            offset_of!(V16AbiLayout, pyobject_size),
+            size_of::<usize>(),
+        ),
+        (
+            "V16AbiLayout.ob_type_off",
+            offset_of!(V16AbiLayout, ob_type_off),
+            size_of::<usize>(),
+        ),
+        (
+            "V16AbiLayout.ob_tid_off",
+            offset_of!(V16AbiLayout, ob_tid_off),
+            size_of::<usize>(),
+        ),
+        (
+            "V16AbiLayout.ob_ref_local_off",
+            offset_of!(V16AbiLayout, ob_ref_local_off),
+            size_of::<usize>(),
+        ),
+        (
+            "V16AbiLayout.ob_ref_shared_off",
+            offset_of!(V16AbiLayout, ob_ref_shared_off),
+            size_of::<usize>(),
+        ),
+        (
+            "V16AbiLayout.pyfloat_fval_off",
+            offset_of!(V16AbiLayout, pyfloat_fval_off),
+            size_of::<usize>(),
+        ),
+        (
+            "V16AbiLayout.codeunit_size",
+            offset_of!(V16AbiLayout, codeunit_size),
+            size_of::<usize>(),
+        ),
+        (
+            "V16AbiLayout.pycode_size",
+            offset_of!(V16AbiLayout, pycode_size),
+            size_of::<usize>(),
+        ),
+        (
+            "V16AbiLayout.pydictv_valid_off",
+            offset_of!(V16AbiLayout, pydictv_valid_off),
+            size_of::<usize>(),
+        ),
+        (
+            "V16AbiLayout.pydictv_values_off",
+            offset_of!(V16AbiLayout, pydictv_values_off),
+            size_of::<usize>(),
+        ),
+        (
+            "V16AbiLayout.eval_breaker_off",
+            offset_of!(V16AbiLayout, eval_breaker_off),
+            size_of::<usize>(),
+        ),
         ("V16CodeMeta", 0, size_of::<RawCodeMeta>()),
-        ("V16CodeMeta.argcount", offset_of!(RawCodeMeta, argcount), size_of::<i32>()),
-        ("V16CodeMeta.kwonlyargcount", offset_of!(RawCodeMeta, kwonlyargcount), size_of::<i32>()),
-        ("V16CodeMeta.nlocals", offset_of!(RawCodeMeta, nlocals), size_of::<i32>()),
-        ("V16CodeMeta.flags", offset_of!(RawCodeMeta, flags), size_of::<i32>()),
-        ("V16CodeMeta.code_len", offset_of!(RawCodeMeta, code_len), size_of::<usize>()),
-        ("V16CodeMeta.units", offset_of!(RawCodeMeta, units), size_of::<*const u16>()),
-        ("V16CodeMeta.consts", offset_of!(RawCodeMeta, consts), size_of::<*mut ffi::PyObject>()),
-        ("V16CodeMeta.names", offset_of!(RawCodeMeta, names), size_of::<*mut ffi::PyObject>()),
+        (
+            "V16CodeMeta.argcount",
+            offset_of!(RawCodeMeta, argcount),
+            size_of::<i32>(),
+        ),
+        (
+            "V16CodeMeta.kwonlyargcount",
+            offset_of!(RawCodeMeta, kwonlyargcount),
+            size_of::<i32>(),
+        ),
+        (
+            "V16CodeMeta.nlocals",
+            offset_of!(RawCodeMeta, nlocals),
+            size_of::<i32>(),
+        ),
+        (
+            "V16CodeMeta.flags",
+            offset_of!(RawCodeMeta, flags),
+            size_of::<i32>(),
+        ),
+        (
+            "V16CodeMeta.code_len",
+            offset_of!(RawCodeMeta, code_len),
+            size_of::<usize>(),
+        ),
+        (
+            "V16CodeMeta.units",
+            offset_of!(RawCodeMeta, units),
+            size_of::<*const u16>(),
+        ),
+        (
+            "V16CodeMeta.consts",
+            offset_of!(RawCodeMeta, consts),
+            size_of::<*mut ffi::PyObject>(),
+        ),
+        (
+            "V16CodeMeta.names",
+            offset_of!(RawCodeMeta, names),
+            size_of::<*mut ffi::PyObject>(),
+        ),
         ("V16DecodedInstr", 0, size_of::<RawDecodedInstr>()),
-        ("V16DecodedInstr.op", offset_of!(RawDecodedInstr, op), size_of::<u32>()),
-        ("V16DecodedInstr.offset", offset_of!(RawDecodedInstr, offset), size_of::<u32>()),
-        ("V16DecodedInstr.next_ip", offset_of!(RawDecodedInstr, next_ip), size_of::<u32>()),
-        ("V16DecodedInstr.arg", offset_of!(RawDecodedInstr, arg), size_of::<u32>()),
-        ("V16DecodedInstr.aux", offset_of!(RawDecodedInstr, aux), size_of::<u32>()),
-        ("V16DecodedInstr.target", offset_of!(RawDecodedInstr, target), size_of::<u32>()),
-        ("V16DecodedInstr.obj_const", offset_of!(RawDecodedInstr, obj_const), size_of::<*mut ffi::PyObject>()),
+        (
+            "V16DecodedInstr.op",
+            offset_of!(RawDecodedInstr, op),
+            size_of::<u32>(),
+        ),
+        (
+            "V16DecodedInstr.offset",
+            offset_of!(RawDecodedInstr, offset),
+            size_of::<u32>(),
+        ),
+        (
+            "V16DecodedInstr.next_ip",
+            offset_of!(RawDecodedInstr, next_ip),
+            size_of::<u32>(),
+        ),
+        (
+            "V16DecodedInstr.arg",
+            offset_of!(RawDecodedInstr, arg),
+            size_of::<u32>(),
+        ),
+        (
+            "V16DecodedInstr.aux",
+            offset_of!(RawDecodedInstr, aux),
+            size_of::<u32>(),
+        ),
+        (
+            "V16DecodedInstr.target",
+            offset_of!(RawDecodedInstr, target),
+            size_of::<u32>(),
+        ),
+        (
+            "V16DecodedInstr.obj_const",
+            offset_of!(RawDecodedInstr, obj_const),
+            size_of::<*mut ffi::PyObject>(),
+        ),
         ("V16FnInfo", 0, size_of::<RawFnInfo>()),
-        ("V16FnInfo.code", offset_of!(RawFnInfo, code), size_of::<*mut ffi::PyObject>()),
-        ("V16FnInfo.globals", offset_of!(RawFnInfo, globals), size_of::<*mut ffi::PyObject>()),
-        ("V16FnInfo.builtins", offset_of!(RawFnInfo, builtins), size_of::<*mut ffi::PyObject>()),
-        ("V16FnInfo.is_plain", offset_of!(RawFnInfo, is_plain), size_of::<i32>()),
+        (
+            "V16FnInfo.code",
+            offset_of!(RawFnInfo, code),
+            size_of::<*mut ffi::PyObject>(),
+        ),
+        (
+            "V16FnInfo.globals",
+            offset_of!(RawFnInfo, globals),
+            size_of::<*mut ffi::PyObject>(),
+        ),
+        (
+            "V16FnInfo.builtins",
+            offset_of!(RawFnInfo, builtins),
+            size_of::<*mut ffi::PyObject>(),
+        ),
+        (
+            "V16FnInfo.is_plain",
+            offset_of!(RawFnInfo, is_plain),
+            size_of::<i32>(),
+        ),
     ];
     let mut actual = [FieldLayout::default(); 40];
     // SAFETY: `actual` holds `expected.len()` writable `FieldLayout` entries.
     let count = unsafe { v16_abi_field_layouts(actual.as_mut_ptr(), actual.len()) };
-    assert_eq!(count, expected.len(), "C/Rust ABI layout entry count mismatch");
+    assert_eq!(
+        count,
+        expected.len(),
+        "C/Rust ABI layout entry count mismatch"
+    );
     for ((name, exp_off, exp_sz), got) in expected.into_iter().zip(actual) {
         assert_eq!(got.offset, exp_off, "ABI offset mismatch for {name}");
         assert_eq!(got.size, exp_sz, "ABI size mismatch for {name}");
@@ -270,8 +456,13 @@ pub fn init() {
         size_of::<V16AbiLayout>(),
         "V16AbiLayout struct_size mismatch between C header and Rust"
     );
-    let known_caps = CAP_FREE_THREADED | CAP_PEP669_MONITORING | CAP_TYPE_WATCHER | CAP_EVAL_BREAKER_POLL;
-    assert_eq!(layout.caps & !known_caps, 0, "unknown V16AbiLayout capability bits");
+    let known_caps =
+        CAP_FREE_THREADED | CAP_PEP669_MONITORING | CAP_TYPE_WATCHER | CAP_EVAL_BREAKER_POLL;
+    assert_eq!(
+        layout.caps & !known_caps,
+        0,
+        "unknown V16AbiLayout capability bits"
+    );
 }
 
 pub fn abi_layout() -> &'static V16AbiLayout {
@@ -286,27 +477,60 @@ pub fn abi_layout() -> &'static V16AbiLayout {
 
 /// Version-independent binary operator normalized by `c_island/py3XX.c`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CanonBinOp { Add, Sub, Mul, TrueDiv, FloorDiv, Mod, BitAnd, BitOr, BitXor, LShift, RShift, Unsupported }
+pub enum CanonBinOp {
+    Add,
+    Sub,
+    Mul,
+    TrueDiv,
+    FloorDiv,
+    Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    LShift,
+    RShift,
+    Unsupported,
+}
 
 impl CanonBinOp {
     fn from_raw(raw: u32) -> Self {
         match raw {
-            0 => Self::Add, 1 => Self::Sub, 2 => Self::Mul, 3 => Self::TrueDiv,
-            4 => Self::FloorDiv, 5 => Self::Mod, 6 => Self::BitAnd, 7 => Self::BitOr,
-            8 => Self::BitXor, 9 => Self::LShift, 10 => Self::RShift, _ => Self::Unsupported,
+            0 => Self::Add,
+            1 => Self::Sub,
+            2 => Self::Mul,
+            3 => Self::TrueDiv,
+            4 => Self::FloorDiv,
+            5 => Self::Mod,
+            6 => Self::BitAnd,
+            7 => Self::BitOr,
+            8 => Self::BitXor,
+            9 => Self::LShift,
+            10 => Self::RShift,
+            _ => Self::Unsupported,
         }
     }
 }
 
 /// Version-independent comparison predicate normalized by `c_island/py3XX.c`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CanonCmp { Lt, Le, Eq, Ne, Gt, Ge }
+pub enum CanonCmp {
+    Lt,
+    Le,
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+}
 
 impl CanonCmp {
     fn from_raw(raw: u32) -> Option<Self> {
         match raw {
-            0 => Some(Self::Lt), 1 => Some(Self::Le), 2 => Some(Self::Eq),
-            3 => Some(Self::Ne), 4 => Some(Self::Gt), 5 => Some(Self::Ge),
+            0 => Some(Self::Lt),
+            1 => Some(Self::Le),
+            2 => Some(Self::Eq),
+            3 => Some(Self::Ne),
+            4 => Some(Self::Gt),
+            5 => Some(Self::Ge),
             _ => None,
         }
     }
@@ -374,19 +598,27 @@ pub struct CodeMeta<'py> {
 
 impl<'py> CodeMeta<'py> {
     pub fn const_at(&self, idx: u32) -> Option<*mut ffi::PyObject> {
-        if self.consts.is_null() { return None; }
+        if self.consts.is_null() {
+            return None;
+        }
         // SAFETY: `consts` is a borrowed tuple owned by the live `PyCodeObject` for `'py`.
         unsafe {
-            if (idx as isize) >= ffi::PyTuple_Size(self.consts) { return None; }
+            if (idx as isize) >= ffi::PyTuple_Size(self.consts) {
+                return None;
+            }
             let item = ffi::PyTuple_GetItem(self.consts, idx as isize);
             (!item.is_null()).then_some(item)
         }
     }
     pub fn name_at(&self, idx: u32) -> Option<*mut ffi::PyObject> {
-        if self.names.is_null() { return None; }
+        if self.names.is_null() {
+            return None;
+        }
         // SAFETY: `names` is a borrowed tuple owned by the live `PyCodeObject` for `'py`.
         unsafe {
-            if (idx as isize) >= ffi::PyTuple_Size(self.names) { return None; }
+            if (idx as isize) >= ffi::PyTuple_Size(self.names) {
+                return None;
+            }
             let item = ffi::PyTuple_GetItem(self.names, idx as isize);
             (!item.is_null()).then_some(item)
         }
@@ -405,11 +637,15 @@ pub struct CodeIter<'py> {
 impl<'py> Iterator for CodeIter<'py> {
     type Item = Result<CanonicalInstr, &'static str>;
     fn next(&mut self) -> Option<Self::Item> {
-        if self.failed { return None; }
+        if self.failed {
+            return None;
+        }
         let mut raw = RawDecodedInstr::default();
         // SAFETY: `units[..len]` remains valid while the caller holds the live `PyCodeObject` and `'py`.
         let rc = unsafe { v16_decode_instr(self.units, self.len, &mut self.ip, &mut raw) };
-        if rc == 0 { return None; }
+        if rc == 0 {
+            return None;
+        }
         if rc < 0 {
             self.failed = true;
             return Some(Err("malformed bytecode stream"));
@@ -424,22 +660,34 @@ impl<'py> Iterator for CodeIter<'py> {
             6 => CanonicalOp::LoadConst(raw.arg),
             7 => CanonicalOp::LoadSmallInt(i64::from(raw.arg)),
             8 => CanonicalOp::LoadObject(raw.obj_const),
-            9 => CanonicalOp::LoadGlobal { name_idx: raw.arg, push_null: raw.aux != 0 },
-            10 => CanonicalOp::LoadAttr { name_idx: raw.arg, load_method: raw.aux != 0 },
+            9 => CanonicalOp::LoadGlobal {
+                name_idx: raw.arg,
+                push_null: raw.aux != 0,
+            },
+            10 => CanonicalOp::LoadAttr {
+                name_idx: raw.arg,
+                load_method: raw.aux != 0,
+            },
             11 => CanonicalOp::BinaryOp(CanonBinOp::from_raw(raw.arg)),
             12 => CanonicalOp::UnaryNeg,
             13 => CanonicalOp::UnaryInvert,
             14 => CanonicalOp::UnaryNot,
             15 => match CanonCmp::from_raw(raw.arg) {
                 Some(c) => CanonicalOp::CompareOp(c),
-                None => { self.failed = true; return Some(Err("invalid compare predicate")); }
+                None => {
+                    self.failed = true;
+                    return Some(Err("invalid compare predicate"));
+                }
             },
             16 => CanonicalOp::ToBool,
             17 => CanonicalOp::PopJumpIfFalse(raw.target),
             18 => CanonicalOp::PopJumpIfTrue(raw.target),
             19 => CanonicalOp::PopJumpIfNone(raw.target),
             20 => CanonicalOp::PopJumpIfNotNone(raw.target),
-            21 => CanonicalOp::Jump { target: raw.target, is_backward: raw.aux != 0 },
+            21 => CanonicalOp::Jump {
+                target: raw.target,
+                is_backward: raw.aux != 0,
+            },
             22 => CanonicalOp::GetIter,
             23 => CanonicalOp::ForIter { target: raw.target },
             24 => CanonicalOp::EndFor,
@@ -453,7 +701,11 @@ impl<'py> Iterator for CodeIter<'py> {
             32 => CanonicalOp::ReturnValue,
             _ => CanonicalOp::Unsupported(raw.arg),
         };
-        Some(Ok(CanonicalInstr { offset: raw.offset, next_ip: raw.next_ip, op }))
+        Some(Ok(CanonicalInstr {
+            offset: raw.offset,
+            next_ip: raw.next_ip,
+            op,
+        }))
     }
 }
 
@@ -461,8 +713,12 @@ pub fn code_meta<'py>(_py: Python<'py>, code: *mut ffi::PyObject) -> Option<Code
     assert_unlocked();
     let mut raw = RawCodeMeta::default();
     // SAFETY: Caller passes a valid `PyCodeObject*` while holding `'py`.
-    if unsafe { v16_code_meta(code, &mut raw) } != 1 { return None; }
-    if raw.argcount < 0 || raw.kwonlyargcount < 0 || raw.nlocals < 0 { return None; }
+    if unsafe { v16_code_meta(code, &mut raw) } != 1 {
+        return None;
+    }
+    if raw.argcount < 0 || raw.kwonlyargcount < 0 || raw.nlocals < 0 {
+        return None;
+    }
     Some(CodeMeta {
         argcount: raw.argcount as usize,
         kwonlyargcount: raw.kwonlyargcount as usize,
@@ -477,7 +733,13 @@ pub fn code_meta<'py>(_py: Python<'py>, code: *mut ffi::PyObject) -> Option<Code
 }
 
 pub fn decode_code<'py>(meta: &CodeMeta<'py>) -> CodeIter<'py> {
-    CodeIter { units: meta.units, len: meta.code_len, ip: 0, failed: false, _py: PhantomData }
+    CodeIter {
+        units: meta.units,
+        len: meta.code_len,
+        ip: 0,
+        failed: false,
+        _py: PhantomData,
+    }
 }
 
 /// `!Send + !Sync` thread-local `eval_breaker` snapshot valid solely for the active call.
@@ -492,9 +754,15 @@ pub fn current_eval_breaker<'py>(_py: Python<'py>) -> Option<ThreadEvalBreaker<'
     unsafe {
         let cur = v16_current_eval_breaker_addr();
         let clean = v16_clean_eval_breaker_addr();
-        if cur.is_null() || clean.is_null() { return None; }
+        if cur.is_null() || clean.is_null() {
+            return None;
+        }
         let clean_val = v16_read_atomic_uintptr(clean) as usize;
-        Some(ThreadEvalBreaker { ptr: cur, clean_val, _not_send_sync: PhantomData })
+        Some(ThreadEvalBreaker {
+            ptr: cur,
+            clean_val,
+            _not_send_sync: PhantomData,
+        })
     }
 }
 
@@ -513,15 +781,23 @@ pub fn handle_pending_eval(_py: Python<'_>) -> i32 {
 
 #[inline]
 pub fn unbox_i64_exact(obj: *mut ffi::PyObject) -> Option<i64> {
-    if obj.is_null() { return None; }
+    if obj.is_null() {
+        return None;
+    }
     let mut out = 0i64;
     // SAFETY: Null-checked; C helper checks exact non-bool compact long, fallback handles 64-bit longs.
     unsafe {
-        if v16_unbox_i64_exact(obj, &mut out) == 1 { return Some(out); }
-        if ffi::PyLong_CheckExact(obj) == 0 { return None; }
+        if v16_unbox_i64_exact(obj, &mut out) == 1 {
+            return Some(out);
+        }
+        if ffi::PyLong_CheckExact(obj) == 0 {
+            return None;
+        }
         let mut ovf = 0 as c_int;
         let val = ffi::PyLong_AsLongLongAndOverflow(obj, &mut ovf);
-        if ovf != 0 { return None; }
+        if ovf != 0 {
+            return None;
+        }
         if val == -1 && !ffi::PyErr_Occurred().is_null() {
             ffi::PyErr_Clear();
             return None;
@@ -532,10 +808,16 @@ pub fn unbox_i64_exact(obj: *mut ffi::PyObject) -> Option<i64> {
 
 #[inline]
 pub fn unbox_f64_exact(obj: *mut ffi::PyObject) -> Option<f64> {
-    if obj.is_null() { return None; }
+    if obj.is_null() {
+        return None;
+    }
     let mut out = 0.0f64;
     // SAFETY: Null-checked; C helper strictly rejects float subclasses.
-    if unsafe { v16_unbox_f64_exact(obj, &mut out) } == 1 { Some(out) } else { None }
+    if unsafe { v16_unbox_f64_exact(obj, &mut out) } == 1 {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 #[inline]
@@ -559,7 +841,11 @@ pub fn fn_set_vectorcall(func: *mut ffi::PyObject, vc: VectorcallFn) {
 
 /// Exact builtin identity classification without string matching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BuiltinType { Range, Int, Float }
+pub enum BuiltinType {
+    Range,
+    Int,
+    Float,
+}
 
 /// Owned snapshot of a `PyFunctionObject`'s core fields captured under critical section.
 pub struct FnInfo<'py> {
@@ -577,7 +863,12 @@ pub fn fn_info<'py>(py: Python<'py>, func: *mut ffi::PyObject) -> FnInfo<'py> {
     // and returns owned strong refs adopted immediately into `Bound<'py, PyAny>`.
     unsafe {
         if v16_fn_snapshot(func, &mut raw) == 0 {
-            return FnInfo { code: None, globals: None, builtins: None, is_plain: false };
+            return FnInfo {
+                code: None,
+                globals: None,
+                builtins: None,
+                is_plain: false,
+            };
         }
         FnInfo {
             code: Bound::from_owned_ptr_or_opt(py, raw.code),
@@ -622,10 +913,15 @@ pub fn fn_is_plain(func: *mut ffi::PyObject) -> bool {
 pub fn classify_builtin(obj: *mut ffi::PyObject) -> Option<BuiltinType> {
     // SAFETY: Pure pointer identity checks against immortal builtin type objects.
     unsafe {
-        if v16_is_builtin_range(obj) != 0 { Some(BuiltinType::Range) }
-        else if v16_is_builtin_int(obj) != 0 { Some(BuiltinType::Int) }
-        else if v16_is_builtin_float(obj) != 0 { Some(BuiltinType::Float) }
-        else { None }
+        if v16_is_builtin_range(obj) != 0 {
+            Some(BuiltinType::Range)
+        } else if v16_is_builtin_int(obj) != 0 {
+            Some(BuiltinType::Int)
+        } else if v16_is_builtin_float(obj) != 0 {
+            Some(BuiltinType::Float)
+        } else {
+            None
+        }
     }
 }
 
@@ -641,7 +937,11 @@ pub fn dict_get_owned<'py>(
     unsafe { Bound::from_owned_ptr_or_opt(py, v16_dict_get_item_ref(dict, key)) }
 }
 
-fn dict_snapshot<'py>(py: Python<'py>, dict: *mut ffi::PyObject, kind: u32) -> Option<Bound<'py, PyList>> {
+fn dict_snapshot<'py>(
+    py: Python<'py>,
+    dict: *mut ffi::PyObject,
+    kind: u32,
+) -> Option<Bound<'py, PyList>> {
     assert_unlocked();
     // SAFETY: `v16_dict_snapshot_values` locks `dict` via `Py_BEGIN_CRITICAL_SECTION` and
     // returns a fresh owned `PyList` of strong refs (or NULL).
@@ -651,7 +951,10 @@ fn dict_snapshot<'py>(py: Python<'py>, dict: *mut ffi::PyObject, kind: u32) -> O
     }
 }
 
-pub fn dict_snapshot_functions<'py>(py: Python<'py>, dict: *mut ffi::PyObject) -> Option<Bound<'py, PyList>> {
+pub fn dict_snapshot_functions<'py>(
+    py: Python<'py>,
+    dict: *mut ffi::PyObject,
+) -> Option<Bound<'py, PyList>> {
     dict_snapshot(py, dict, SNAP_FUNCTIONS)
 }
 
@@ -662,7 +965,10 @@ pub fn sys_modules_snapshot<'py>(py: Python<'py>) -> Option<Bound<'py, PyList>> 
     dict_snapshot(py, mod_dict, SNAP_MODULES)
 }
 
-pub fn module_snapshot_functions<'py>(py: Python<'py>, module: *mut ffi::PyObject) -> Option<Bound<'py, PyList>> {
+pub fn module_snapshot_functions<'py>(
+    py: Python<'py>,
+    module: *mut ffi::PyObject,
+) -> Option<Bound<'py, PyList>> {
     assert_unlocked();
     // SAFETY: `module` is a live `PyModule` strong ref; clears any error if `md_dict` is null.
     let md = unsafe {
@@ -679,9 +985,13 @@ pub fn module_snapshot_functions<'py>(py: Python<'py>, module: *mut ffi::PyObjec
 pub fn py_bool_val(obj: *mut ffi::PyObject) -> Option<bool> {
     // SAFETY: Compares pointer identity against CPython singletons.
     unsafe {
-        if obj == ffi::Py_True() { Some(true) }
-        else if obj == ffi::Py_False() { Some(false) }
-        else { None }
+        if obj == ffi::Py_True() {
+            Some(true)
+        } else if obj == ffi::Py_False() {
+            Some(false)
+        } else {
+            None
+        }
     }
 }
 
@@ -697,7 +1007,11 @@ pub fn register_watchers(fcb: FuncEventCb, dcb: DictEventCb) -> Result<(i32, i32
     let (mut func_id, mut dict_id) = (-1 as c_int, -1 as c_int);
     // SAFETY: Atomically registers process-wide normalized watcher callbacks outside locks.
     let rc = unsafe { v16_register_watchers(fcb, dcb, &mut func_id, &mut dict_id) };
-    if rc == 0 { Ok((func_id, dict_id)) } else { Err(rc) }
+    if rc == 0 {
+        Ok((func_id, dict_id))
+    } else {
+        Err(rc)
+    }
 }
 
 #[inline]

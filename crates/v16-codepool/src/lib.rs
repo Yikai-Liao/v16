@@ -347,7 +347,9 @@ mod tests {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn run_jit_backtrace_probe(pool: &CodePool) -> Result<(Arc<CodeUnit>, i32, Vec<usize>, usize), PoolError> {
+    fn run_jit_backtrace_probe(
+        pool: &CodePool,
+    ) -> Result<(Arc<CodeUnit>, i32, Vec<usize>, usize), PoolError> {
         const _URC_NO_REASON: libc::c_int = 0;
         unsafe extern "C" {
             fn _Unwind_Backtrace(
@@ -397,7 +399,10 @@ mod tests {
         let prolog = PrologueCfi {
             frame_size: 24,
             cfa_reg: Some(6), // DWARF RBP
-            saved_regs: vec![SavedReg { dwarf_reg: 6, cfa_offset: -16 }],
+            saved_regs: vec![SavedReg {
+                dwarf_reg: 6,
+                cfa_offset: -16,
+            }],
             prolog_end_offset: 8,
         };
         let unit = pool.allocate(&code, Some(prolog), None)?;

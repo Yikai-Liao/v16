@@ -17,22 +17,61 @@ fn guards_in_loops_counts_outer_guard_before_inner_loop() {
         g.add_block(),
         g.add_block(),
     );
-    g.set_term(e, Terminator::Jump { target: h_out, args: vec![] });
+    g.set_term(
+        e,
+        Terminator::Jump {
+            target: h_out,
+            args: vec![],
+        },
+    );
     let c_out = g.compare(h_out, CmpPred::Lt, z, n);
-    g.set_term(h_out, Terminator::BranchIf {
-        cond: c_out, then_bb: guard_bb, then_args: vec![], else_bb: exit, else_args: vec![],
-    });
+    g.set_term(
+        h_out,
+        Terminator::BranchIf {
+            cond: c_out,
+            then_bb: guard_bb,
+            then_args: vec![],
+            else_bb: exit,
+            else_args: vec![],
+        },
+    );
     let c_guard = g.compare(guard_bb, CmpPred::Ne, n, z);
-    g.set_term(guard_bb, Terminator::BranchIf {
-        cond: c_guard, then_bb: h_in, then_args: vec![], else_bb: deopt_bb, else_args: vec![],
-    });
+    g.set_term(
+        guard_bb,
+        Terminator::BranchIf {
+            cond: c_guard,
+            then_bb: h_in,
+            then_args: vec![],
+            else_bb: deopt_bb,
+            else_args: vec![],
+        },
+    );
     g.set_term(deopt_bb, Terminator::Deopt { reason: 1 });
     let c_in = g.compare(h_in, CmpPred::Lt, z, n);
-    g.set_term(h_in, Terminator::BranchIf {
-        cond: c_in, then_bb: in_body, then_args: vec![], else_bb: out_latch, else_args: vec![],
-    });
-    g.set_term(in_body, Terminator::Jump { target: h_in, args: vec![] });
-    g.set_term(out_latch, Terminator::Jump { target: h_out, args: vec![] });
+    g.set_term(
+        h_in,
+        Terminator::BranchIf {
+            cond: c_in,
+            then_bb: in_body,
+            then_args: vec![],
+            else_bb: out_latch,
+            else_args: vec![],
+        },
+    );
+    g.set_term(
+        in_body,
+        Terminator::Jump {
+            target: h_in,
+            args: vec![],
+        },
+    );
+    g.set_term(
+        out_latch,
+        Terminator::Jump {
+            target: h_out,
+            args: vec![],
+        },
+    );
     g.set_term(exit, Terminator::Return(n));
 
     assert_eq!(verify_graph(&g), Ok(()));

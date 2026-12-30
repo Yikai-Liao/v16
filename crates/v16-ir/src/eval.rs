@@ -68,14 +68,16 @@ pub fn eval_reference_checked(
                 PrimOp::Unary { op, val } => {
                     Some(eval_unary(op, get(&vals, val)).ok_or(EvalExit::Deopt(1))?)
                 }
-                PrimOp::Binary { op, lhs, rhs } => {
-                    Some(eval_binary(op, get(&vals, lhs), get(&vals, rhs)).ok_or(EvalExit::Deopt(1))?)
+                PrimOp::Binary { op, lhs, rhs } => Some(
+                    eval_binary(op, get(&vals, lhs), get(&vals, rhs)).ok_or(EvalExit::Deopt(1))?,
+                ),
+                PrimOp::Compare { pred, lhs, rhs } => {
+                    Some(Val::Bool(match (get(&vals, lhs), get(&vals, rhs)) {
+                        (Val::I64(a), Val::I64(b)) => pred.eval_i64(a, b),
+                        (Val::F64(a), Val::F64(b)) => pred.eval_f64(a, b),
+                        _ => unreachable!("unverified compare operand types"),
+                    }))
                 }
-                PrimOp::Compare { pred, lhs, rhs } => Some(Val::Bool(match (get(&vals, lhs), get(&vals, rhs)) {
-                    (Val::I64(a), Val::I64(b)) => pred.eval_i64(a, b),
-                    (Val::F64(a), Val::F64(b)) => pred.eval_f64(a, b),
-                    _ => unreachable!("unverified compare operand types"),
-                })),
                 PrimOp::Cast { to, val } => {
                     Some(eval_cast(get(&vals, val), to).ok_or(EvalExit::Deopt(1))?)
                 }
@@ -96,7 +98,13 @@ pub fn eval_reference_checked(
         steps += 1;
         let (next, out_args): (BlockId, &[ValueId]) = match &blk.term {
             Terminator::Jump { target, args } => (*target, args),
-            Terminator::BranchIf { cond, then_bb, then_args, else_bb, else_args } => {
+            Terminator::BranchIf {
+                cond,
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+            } => {
                 if matches!(vals[cond.index()], Some(Val::Bool(true))) {
                     (*then_bb, then_args)
                 } else {
@@ -147,14 +155,33 @@ mod tests {
         let body = lp.add_block();
         let exit = lp.add_block();
         let i = lp.add_block_param(hdr, ValType::I64);
-        lp.set_term(le, Terminator::Jump { target: hdr, args: vec![z] });
+        lp.set_term(
+            le,
+            Terminator::Jump {
+                target: hdr,
+                args: vec![z],
+            },
+        );
         let cond = lp.compare(hdr, CmpPred::Lt, i, n);
-        lp.set_term(hdr, Terminator::BranchIf {
-            cond, then_bb: body, then_args: vec![], else_bb: exit, else_args: vec![],
-        });
+        lp.set_term(
+            hdr,
+            Terminator::BranchIf {
+                cond,
+                then_bb: body,
+                then_args: vec![],
+                else_bb: exit,
+                else_args: vec![],
+            },
+        );
         let _ = lp.safepoint(body);
         let ni = lp.binary(body, BinaryOp::Add, i, one);
-        lp.set_term(body, Terminator::Jump { target: hdr, args: vec![ni] });
+        lp.set_term(
+            body,
+            Terminator::Jump {
+                target: hdr,
+                args: vec![ni],
+            },
+        );
         lp.set_term(exit, Terminator::Return(i));
 
         let mut polls = 0usize;

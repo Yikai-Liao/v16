@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MIT
+edition = "2024"
+max_width = 100
+use_small_heuristics = "Default"

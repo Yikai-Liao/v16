@@ -40,7 +40,10 @@ impl Parse for OpField {
     fn parse(input: ParseStream<'_>) -> Result<Self> {
         let name = input.parse()?;
         input.parse::<Token![:]>()?;
-        Ok(Self { name, ty: input.parse()? })
+        Ok(Self {
+            name,
+            ty: input.parse()?,
+        })
     }
 }
 
@@ -54,7 +57,10 @@ fn parse_named_ident(input: ParseStream<'_>, expected: &str, allowed: &[&str]) -
     if !allowed.iter().any(|&a| val == a) {
         return Err(syn::Error::new(
             val.span(),
-            format!("invalid {expected} `{val}`; expected one of: {}", allowed.join(", ")),
+            format!(
+                "invalid {expected} `{val}`; expected one of: {}",
+                allowed.join(", ")
+            ),
         ));
     }
     Ok(val)
@@ -73,7 +79,12 @@ impl Parse for OpSpec {
         input.parse::<Token![,]>()?;
         let effect = parse_named_ident(input, "effect", VALID_EFFECTS)?;
         input.parse::<Token![;]>()?;
-        Ok(Self { name, fields, category, effect })
+        Ok(Self {
+            name,
+            fields,
+            category,
+            effect,
+        })
     }
 }
 

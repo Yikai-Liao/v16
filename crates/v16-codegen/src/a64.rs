@@ -6,7 +6,9 @@ use exarmo_aarch64::disassemble as a64_disassemble;
 use regalloc2::{
     Allocation, Block, Edit, Function, InstOrEdit, MachineEnv, Output, PReg, PRegSet, RegClass,
 };
-use v16_ir::{BinaryOp, CmpPred, ConstVal, Math1, Math2, PrimOp, PrologueCfi, SavedReg, UnaryOp, ValType};
+use v16_ir::{
+    BinaryOp, CmpPred, ConstVal, Math1, Math2, PrimOp, PrologueCfi, SavedReg, UnaryOp, ValType,
+};
 
 use crate::abi::{
     LIBM_FLOORDIV_OFF, LIBM_HYPOT_OFF, LIBM_MOD_OFF, RT_CLEAN_EVAL_BREAKER_OFF,
@@ -30,7 +32,9 @@ impl TargetIsa for AArch64 {
                 preg_set(RegClass::Int, &[9, 10, 11, 12, 13, 14]),
                 preg_set(
                     RegClass::Float,
-                    &[0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
+                    &[
+                        0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+                    ],
                 ),
                 PRegSet::empty(),
             ],
@@ -72,12 +76,15 @@ impl TargetIsa for AArch64 {
 
     fn decode_verify(code: &[u8]) -> Result<Vec<String>, CodegenError> {
         if !code.len().is_multiple_of(4) {
-            return Err(CodegenError(format!("aarch64 unaligned len {}", code.len())));
+            return Err(CodegenError(format!(
+                "aarch64 unaligned len {}",
+                code.len()
+            )));
         }
         let mut out = Vec::new();
         for (addr, dec) in a64_disassemble(code, 0) {
-            let inst = dec
-                .map_err(|e| CodegenError(format!("aarch64 INVALID at {addr:#x}: {e:?}")))?;
+            let inst =
+                dec.map_err(|e| CodegenError(format!("aarch64 INVALID at {addr:#x}: {e:?}")))?;
             if inst.mnemonic().name() == "nop" {
                 return Err(CodegenError(format!("aarch64 NOP at {addr:#x}")));
             }
@@ -109,10 +116,18 @@ fn sp_adjust(asm: &mut a64::Assembler<'_>, add: bool, bytes: usize) {
         return;
     }
     if bytes <= 4095 {
-        if add { asm.add(sp, sp, imm(bytes as i64)); } else { asm.sub(sp, sp, imm(bytes as i64)); }
+        if add {
+            asm.add(sp, sp, imm(bytes as i64));
+        } else {
+            asm.sub(sp, sp, imm(bytes as i64));
+        }
     } else {
         asm.mov(x16, imm(bytes as i64));
-        if add { asm.add(sp, sp, x16); } else { asm.sub(sp, sp, x16); }
+        if add {
+            asm.add(sp, sp, x16);
+        } else {
+            asm.sub(sp, sp, x16);
+        }
     }
 }
 
@@ -125,7 +140,11 @@ fn sp_mem_x(asm: &mut a64::Assembler<'_>, load: bool, reg: a64::Gp, off: i32, tm
         asm.add(tmp, sp, tmp);
         ptr(tmp, 0)
     };
-    if load { asm.ldr(reg, addr); } else { asm.str(reg, addr); }
+    if load {
+        asm.ldr(reg, addr);
+    } else {
+        asm.str(reg, addr);
+    }
 }
 
 fn sp_mem_d(asm: &mut a64::Assembler<'_>, load: bool, reg: a64::Vec, off: i32, tmp: a64::Gp) {
@@ -137,7 +156,11 @@ fn sp_mem_d(asm: &mut a64::Assembler<'_>, load: bool, reg: a64::Vec, off: i32, t
         asm.add(tmp, sp, tmp);
         ptr(tmp, 0)
     };
-    if load { asm.ldr(reg, addr); } else { asm.str(reg, addr); }
+    if load {
+        asm.ldr(reg, addr);
+    } else {
+        asm.str(reg, addr);
+    }
 }
 
 fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenError> {
@@ -162,8 +185,14 @@ fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenEr
     asm.stp(x29, x30, ptr_pre(sp, -16));
     asm.mov(x29, sp);
     let mut saved_regs = vec![
-        SavedReg { dwarf_reg: 29, cfa_offset: -16 },
-        SavedReg { dwarf_reg: 30, cfa_offset: -8 },
+        SavedReg {
+            dwarf_reg: 29,
+            cfa_offset: -16,
+        },
+        SavedReg {
+            dwarf_reg: 30,
+            cfa_offset: -8,
+        },
     ];
     sp_adjust(&mut asm, false, frame_sub);
     for (i, &hw) in saved.iter().enumerate() {
@@ -179,22 +208,34 @@ fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenEr
     sp_mem_x(&mut asm, false, x2, out_off, x17);
     let prolog_end_offset = asm.data().len() as u32;
 
-    let ld_i = |a: &mut Assembler<'_>, alloc: Allocation, tmp: Gp, addr_tmp: Gp| match (alloc.as_reg(), alloc.as_stack()) {
+    let ld_i = |a: &mut Assembler<'_>, alloc: Allocation, tmp: Gp, addr_tmp: Gp| match (
+        alloc.as_reg(),
+        alloc.as_stack(),
+    ) {
         (Some(p), _) => a.mov(tmp, x(p.hw_enc() as u32)),
         (_, Some(s)) => sp_mem_x(a, true, tmp, slot_off(s.index()), addr_tmp),
         _ => {}
     };
-    let st_i = |a: &mut Assembler<'_>, alloc: Allocation, src: Gp, addr_tmp: Gp| match (alloc.as_reg(), alloc.as_stack()) {
+    let st_i = |a: &mut Assembler<'_>, alloc: Allocation, src: Gp, addr_tmp: Gp| match (
+        alloc.as_reg(),
+        alloc.as_stack(),
+    ) {
         (Some(p), _) if x(p.hw_enc() as u32) != src => a.mov(x(p.hw_enc() as u32), src),
         (_, Some(s)) => sp_mem_x(a, false, src, slot_off(s.index()), addr_tmp),
         _ => {}
     };
-    let ld_f = |a: &mut Assembler<'_>, alloc: Allocation, tmp: Vec, addr_tmp: Gp| match (alloc.as_reg(), alloc.as_stack()) {
+    let ld_f = |a: &mut Assembler<'_>, alloc: Allocation, tmp: Vec, addr_tmp: Gp| match (
+        alloc.as_reg(),
+        alloc.as_stack(),
+    ) {
         (Some(p), _) => a.fmov(tmp, d(p.hw_enc() as u32)),
         (_, Some(s)) => sp_mem_d(a, true, tmp, slot_off(s.index()), addr_tmp),
         _ => {}
     };
-    let st_f = |a: &mut Assembler<'_>, alloc: Allocation, src: Vec, addr_tmp: Gp| match (alloc.as_reg(), alloc.as_stack()) {
+    let st_f = |a: &mut Assembler<'_>, alloc: Allocation, src: Vec, addr_tmp: Gp| match (
+        alloc.as_reg(),
+        alloc.as_stack(),
+    ) {
         (Some(p), _) if p.hw_enc() as u32 != src.id() => a.fmov(d(p.hw_enc() as u32), src),
         (_, Some(s)) => sp_mem_d(a, false, src, slot_off(s.index()), addr_tmp),
         _ => {}
@@ -220,16 +261,24 @@ fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenEr
                     (Some(f), None) => {
                         let off = slot_off(to.as_stack().expect("stack").index());
                         match f.class() {
-                            RegClass::Int => sp_mem_x(&mut asm, false, x(f.hw_enc() as u32), off, x17),
-                            RegClass::Float => sp_mem_d(&mut asm, false, d(f.hw_enc() as u32), off, x17),
+                            RegClass::Int => {
+                                sp_mem_x(&mut asm, false, x(f.hw_enc() as u32), off, x17)
+                            }
+                            RegClass::Float => {
+                                sp_mem_d(&mut asm, false, d(f.hw_enc() as u32), off, x17)
+                            }
                             RegClass::Vector => unreachable!(),
                         }
                     }
                     (None, Some(t)) => {
                         let off = slot_off(from.as_stack().expect("stack").index());
                         match t.class() {
-                            RegClass::Int => sp_mem_x(&mut asm, true, x(t.hw_enc() as u32), off, x17),
-                            RegClass::Float => sp_mem_d(&mut asm, true, d(t.hw_enc() as u32), off, x17),
+                            RegClass::Int => {
+                                sp_mem_x(&mut asm, true, x(t.hw_enc() as u32), off, x17)
+                            }
+                            RegClass::Float => {
+                                sp_mem_d(&mut asm, true, d(t.hw_enc() as u32), off, x17)
+                            }
                             RegClass::Vector => unreachable!(),
                         }
                     }
@@ -332,7 +381,10 @@ fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenEr
                                     call_tbl(&mut asm, libm1_offset(func));
                                 }
                                 (UnaryOp::Neg | UnaryOp::Abs, ValType::Bool)
-                                | (UnaryOp::BitNot | UnaryOp::Math(_), ValType::I64 | ValType::Bool)
+                                | (
+                                    UnaryOp::BitNot | UnaryOp::Math(_),
+                                    ValType::I64 | ValType::Bool,
+                                )
                                 | (UnaryOp::BitNot, ValType::F64) => {
                                     unreachable!("unverified unary ({uop:?}, {op_ty:?})");
                                 }
@@ -369,8 +421,12 @@ fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenEr
                                         BinaryOp::BitAnd => asm.and_(x16, x16, x17),
                                         BinaryOp::BitOr => asm.orr(x16, x16, x17),
                                         BinaryOp::BitXor => asm.eor(x16, x16, x17),
-                                        BinaryOp::Div | BinaryOp::FloorDiv | BinaryOp::Mod
-                                        | BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Math(_) => {
+                                        BinaryOp::Div
+                                        | BinaryOp::FloorDiv
+                                        | BinaryOp::Mod
+                                        | BinaryOp::Shl
+                                        | BinaryOp::Shr
+                                        | BinaryOp::Math(_) => {
                                             unreachable!()
                                         }
                                     }
@@ -424,7 +480,12 @@ fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenEr
                                         asm.add(x1, x1, x17);
                                     }
                                     asm.bind_label(done);
-                                    st_i(&mut asm, a[0], if bop == BinaryOp::FloorDiv { x0 } else { x1 }, x17);
+                                    st_i(
+                                        &mut asm,
+                                        a[0],
+                                        if bop == BinaryOp::FloorDiv { x0 } else { x1 },
+                                        x17,
+                                    );
                                 }
                                 (
                                     BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div,
@@ -443,9 +504,14 @@ fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenEr
                                         BinaryOp::Sub => asm.fsub(d31, d29, d31),
                                         BinaryOp::Mul => asm.fmul(d31, d29, d31),
                                         BinaryOp::Div => asm.fdiv(d31, d29, d31),
-                                        BinaryOp::FloorDiv | BinaryOp::Mod | BinaryOp::BitAnd
-                                        | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl
-                                        | BinaryOp::Shr | BinaryOp::Math(_) => unreachable!(),
+                                        BinaryOp::FloorDiv
+                                        | BinaryOp::Mod
+                                        | BinaryOp::BitAnd
+                                        | BinaryOp::BitOr
+                                        | BinaryOp::BitXor
+                                        | BinaryOp::Shl
+                                        | BinaryOp::Shr
+                                        | BinaryOp::Math(_) => unreachable!(),
                                     }
                                     st_f(&mut asm, a[0], d31, x17);
                                 }
@@ -585,7 +651,9 @@ fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenEr
     if let Some(err) = asm.error() {
         return Err(CodegenError(format!("aarch64 asm: {err:?}")));
     }
-    let fin = buf.finish().map_err(|e| CodegenError(format!("aarch64 finalize: {e:?}")))?;
+    let fin = buf
+        .finish()
+        .map_err(|e| CodegenError(format!("aarch64 finalize: {e:?}")))?;
     Ok((
         fin.data().to_vec(),
         PrologueCfi {

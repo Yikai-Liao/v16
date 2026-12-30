@@ -12,8 +12,8 @@ mod rep;
 mod verify;
 
 pub use algebra::{
-    BinaryOp, CmpPred, Math1, Math2, UnaryOp, cast_result_type, eval_binary, eval_cast,
-    eval_unary, py_divmod_f64, py_divmod_i64, py_floordiv_f64, py_mod_f64,
+    BinaryOp, CmpPred, Math1, Math2, UnaryOp, cast_result_type, eval_binary, eval_cast, eval_unary,
+    py_divmod_f64, py_divmod_i64, py_floordiv_f64, py_mod_f64,
 };
 pub use cfi::{PrologueCfi, SavedReg};
 pub use cranelift_entity::EntityRef;

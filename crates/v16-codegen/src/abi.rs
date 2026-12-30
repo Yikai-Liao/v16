@@ -24,15 +24,33 @@ pub struct LibmTable {
     pub mod_f64: extern "C" fn(f64, f64) -> f64,
 }
 
-extern "C" fn rt_sqrt(x: f64) -> f64 { x.sqrt() }
-extern "C" fn rt_sin(x: f64) -> f64 { x.sin() }
-extern "C" fn rt_cos(x: f64) -> f64 { x.cos() }
-extern "C" fn rt_fabs(x: f64) -> f64 { x.abs() }
-extern "C" fn rt_floor(x: f64) -> f64 { x.floor() }
-extern "C" fn rt_ceil(x: f64) -> f64 { x.ceil() }
-extern "C" fn rt_hypot(x: f64, y: f64) -> f64 { x.hypot(y) }
-extern "C" fn rt_floor_div_f64(x: f64, y: f64) -> f64 { py_floordiv_f64(x, y) }
-extern "C" fn rt_mod_f64(x: f64, y: f64) -> f64 { py_mod_f64(x, y) }
+extern "C" fn rt_sqrt(x: f64) -> f64 {
+    x.sqrt()
+}
+extern "C" fn rt_sin(x: f64) -> f64 {
+    x.sin()
+}
+extern "C" fn rt_cos(x: f64) -> f64 {
+    x.cos()
+}
+extern "C" fn rt_fabs(x: f64) -> f64 {
+    x.abs()
+}
+extern "C" fn rt_floor(x: f64) -> f64 {
+    x.floor()
+}
+extern "C" fn rt_ceil(x: f64) -> f64 {
+    x.ceil()
+}
+extern "C" fn rt_hypot(x: f64, y: f64) -> f64 {
+    x.hypot(y)
+}
+extern "C" fn rt_floor_div_f64(x: f64, y: f64) -> f64 {
+    py_floordiv_f64(x, y)
+}
+extern "C" fn rt_mod_f64(x: f64, y: f64) -> f64 {
+    py_mod_f64(x, y)
+}
 
 impl Default for LibmTable {
     fn default() -> Self {

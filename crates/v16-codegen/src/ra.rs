@@ -73,7 +73,9 @@ impl RaFunc {
         for blk in graph.blocks.values() {
             match &blk.term {
                 Terminator::Jump { target, .. } => raw_preds[target.index()] += 1,
-                Terminator::BranchIf { then_bb, else_bb, .. } => {
+                Terminator::BranchIf {
+                    then_bb, else_bb, ..
+                } => {
                     raw_preds[then_bb.index()] += 1;
                     raw_preds[else_bb.index()] += 1;
                 }
@@ -89,7 +91,11 @@ impl RaFunc {
                 range: InstRange::new(Inst::new(0), Inst::new(0)),
                 succs: Vec::new(),
                 preds: Vec::new(),
-                params: graph.blocks[BlockId::new(i)].params.iter().map(|&(v, _)| vr(v)).collect(),
+                params: graph.blocks[BlockId::new(i)]
+                    .params
+                    .iter()
+                    .map(|&(v, _)| vr(v))
+                    .collect(),
                 edge_args: Vec::new(),
             })
             .collect();
@@ -111,13 +117,19 @@ impl RaFunc {
                             ops.push(Operand::reg_def(vr(dst)));
                         }
                     }
-                    PrimOp::Unary { op: UnaryOp::Math(_), val } => {
+                    PrimOp::Unary {
+                        op: UnaryOp::Math(_),
+                        val,
+                    } => {
                         let (dst, _) = res.expect("math unary result");
                         ops.push(Operand::reg_fixed_def(vr(dst), fp0));
                         ops.push(Operand::reg_fixed_use(vr(val), fp0));
                         clob = call_clobbers;
                     }
-                    PrimOp::Unary { op: UnaryOp::Neg | UnaryOp::Abs | UnaryOp::BitNot, val }
+                    PrimOp::Unary {
+                        op: UnaryOp::Neg | UnaryOp::Abs | UnaryOp::BitNot,
+                        val,
+                    }
                     | PrimOp::Cast { val, .. } => {
                         let (dst, _) = res.expect("unary/cast result");
                         ops.push(Operand::reg_def(vr(dst)));
@@ -150,12 +162,20 @@ impl RaFunc {
             match &blk.term {
                 Terminator::Jump { target, args } => {
                     blocks[bi].succs.push(Block::new(target.index()));
-                    blocks[bi].edge_args.push(args.iter().copied().map(vr).collect());
+                    blocks[bi]
+                        .edge_args
+                        .push(args.iter().copied().map(vr).collect());
                     insts.push(RaInst::Jump(target.index()));
                     operands.push(Vec::new());
                     clobbers.push(PRegSet::empty());
                 }
-                Terminator::BranchIf { cond, then_bb, then_args, else_bb, else_args } => {
+                Terminator::BranchIf {
+                    cond,
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                } => {
                     let dup = then_bb == else_bb;
                     let mut map_edge = |tgt: BlockId, args: &[ValueId]| {
                         let vargs: Vec<VReg> = args.iter().copied().map(vr).collect();
@@ -169,9 +189,14 @@ impl RaFunc {
                     };
                     let (t_id, t_args) = map_edge(*then_bb, then_args);
                     let (e_id, e_args) = map_edge(*else_bb, else_args);
-                    blocks[bi].succs.extend([Block::new(t_id), Block::new(e_id)]);
+                    blocks[bi]
+                        .succs
+                        .extend([Block::new(t_id), Block::new(e_id)]);
                     blocks[bi].edge_args.extend([t_args, e_args]);
-                    insts.push(RaInst::BranchIf { then_bb: t_id, else_bb: e_id });
+                    insts.push(RaInst::BranchIf {
+                        then_bb: t_id,
+                        else_bb: e_id,
+                    });
                     operands.push(vec![Operand::reg_use(vr(*cond))]);
                     clobbers.push(PRegSet::empty());
                 }
@@ -225,26 +250,54 @@ impl RaFunc {
 }
 
 impl Function for RaFunc {
-    fn num_insts(&self) -> usize { self.insts.len() }
-    fn num_blocks(&self) -> usize { self.blocks.len() }
-    fn entry_block(&self) -> Block { self.entry }
-    fn block_insns(&self, b: Block) -> InstRange { self.blocks[b.index()].range }
-    fn block_succs(&self, b: Block) -> &[Block] { &self.blocks[b.index()].succs }
-    fn block_preds(&self, b: Block) -> &[Block] { &self.blocks[b.index()].preds }
-    fn block_params(&self, b: Block) -> &[VReg] { &self.blocks[b.index()].params }
+    fn num_insts(&self) -> usize {
+        self.insts.len()
+    }
+    fn num_blocks(&self) -> usize {
+        self.blocks.len()
+    }
+    fn entry_block(&self) -> Block {
+        self.entry
+    }
+    fn block_insns(&self, b: Block) -> InstRange {
+        self.blocks[b.index()].range
+    }
+    fn block_succs(&self, b: Block) -> &[Block] {
+        &self.blocks[b.index()].succs
+    }
+    fn block_preds(&self, b: Block) -> &[Block] {
+        &self.blocks[b.index()].preds
+    }
+    fn block_params(&self, b: Block) -> &[VReg] {
+        &self.blocks[b.index()].params
+    }
     fn is_ret(&self, i: Inst) -> bool {
-        matches!(self.insts[i.index()], RaInst::Return | RaInst::ReturnPair | RaInst::Deopt)
+        matches!(
+            self.insts[i.index()],
+            RaInst::Return | RaInst::ReturnPair | RaInst::Deopt
+        )
     }
     fn is_branch(&self, i: Inst) -> bool {
-        matches!(self.insts[i.index()], RaInst::Jump(_) | RaInst::BranchIf { .. })
+        matches!(
+            self.insts[i.index()],
+            RaInst::Jump(_) | RaInst::BranchIf { .. }
+        )
     }
     fn branch_blockparams(&self, b: Block, _: Inst, succ_idx: usize) -> &[VReg] {
         &self.blocks[b.index()].edge_args[succ_idx]
     }
-    fn inst_operands(&self, i: Inst) -> &[Operand] { &self.operands[i.index()] }
-    fn inst_clobbers(&self, i: Inst) -> PRegSet { self.clobbers[i.index()] }
-    fn num_vregs(&self) -> usize { self.num_vregs }
-    fn spillslot_size(&self, _: RegClass) -> usize { 1 }
+    fn inst_operands(&self, i: Inst) -> &[Operand] {
+        &self.operands[i.index()]
+    }
+    fn inst_clobbers(&self, i: Inst) -> PRegSet {
+        self.clobbers[i.index()]
+    }
+    fn num_vregs(&self) -> usize {
+        self.num_vregs
+    }
+    fn spillslot_size(&self, _: RegClass) -> usize {
+        1
+    }
 }
 
 pub(crate) fn used_callee_saves(out: &Output, ids: &[u8]) -> Vec<u8> {

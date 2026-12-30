@@ -27,7 +27,10 @@ fn compile_with<I: TargetIsa>(graph: &PrimGraph) -> Result<CompiledArtifact, Cod
 }
 
 /// Compile and decode-verify a multi-block [`PrimGraph`] for `arch`.
-pub fn compile_graph(graph: &PrimGraph, arch: TargetArch) -> Result<CompiledArtifact, CodegenError> {
+pub fn compile_graph(
+    graph: &PrimGraph,
+    arch: TargetArch,
+) -> Result<CompiledArtifact, CodegenError> {
     match arch {
         TargetArch::X86_64 => compile_with::<X86_64>(graph),
         TargetArch::AArch64 => compile_with::<AArch64>(graph),

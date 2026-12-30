@@ -61,7 +61,13 @@ impl PrimGraph {
             insts: Vec::new(),
             term: Terminator::Deopt { reason: 0 },
         });
-        Self { param_types, value_types: PrimaryMap::new(), insts: PrimaryMap::new(), blocks, entry }
+        Self {
+            param_types,
+            value_types: PrimaryMap::new(),
+            insts: PrimaryMap::new(),
+            blocks,
+            entry,
+        }
     }
 
     pub fn new_i64(param_count: u16) -> Self {
@@ -93,21 +99,45 @@ impl PrimGraph {
                 .ok_or("param index out of bounds"),
             PrimOp::Constant { val } => Ok(Some(val.ty())),
             PrimOp::Unary { op, val } => {
-                let vt = self.value_types.get(val).copied().ok_or("unknown unary operand")?;
+                let vt = self
+                    .value_types
+                    .get(val)
+                    .copied()
+                    .ok_or("unknown unary operand")?;
                 op.result_type(vt).map(Some)
             }
             PrimOp::Binary { op, lhs, rhs } => {
-                let lt = self.value_types.get(lhs).copied().ok_or("unknown binary lhs")?;
-                let rt = self.value_types.get(rhs).copied().ok_or("unknown binary rhs")?;
+                let lt = self
+                    .value_types
+                    .get(lhs)
+                    .copied()
+                    .ok_or("unknown binary lhs")?;
+                let rt = self
+                    .value_types
+                    .get(rhs)
+                    .copied()
+                    .ok_or("unknown binary rhs")?;
                 op.result_type(lt, rt).map(Some)
             }
             PrimOp::Compare { pred, lhs, rhs } => {
-                let lt = self.value_types.get(lhs).copied().ok_or("unknown compare lhs")?;
-                let rt = self.value_types.get(rhs).copied().ok_or("unknown compare rhs")?;
+                let lt = self
+                    .value_types
+                    .get(lhs)
+                    .copied()
+                    .ok_or("unknown compare lhs")?;
+                let rt = self
+                    .value_types
+                    .get(rhs)
+                    .copied()
+                    .ok_or("unknown compare rhs")?;
                 pred.validate(lt, rt).map(Some)
             }
             PrimOp::Cast { to, val } => {
-                let vt = self.value_types.get(val).copied().ok_or("unknown cast operand")?;
+                let vt = self
+                    .value_types
+                    .get(val)
+                    .copied()
+                    .ok_or("unknown cast operand")?;
                 cast_result_type(vt, to).map(Some)
             }
             PrimOp::SafepointPoll {} => Ok(None),
@@ -120,7 +150,10 @@ impl PrimGraph {
             .expect("valid op types")
             .expect("value-producing op");
         let v = self.value_types.push(ty);
-        let id = self.insts.push(Inst { op, result: Some((v, ty)) });
+        let id = self.insts.push(Inst {
+            op,
+            result: Some((v, ty)),
+        });
         self.blocks[bb].insts.push(id);
         v
     }
@@ -137,15 +170,30 @@ impl PrimGraph {
     }
 
     pub fn const_i64(&mut self, bb: BlockId, value: i64) -> ValueId {
-        self.push(bb, PrimOp::Constant { val: ConstVal::I64(value) })
+        self.push(
+            bb,
+            PrimOp::Constant {
+                val: ConstVal::I64(value),
+            },
+        )
     }
 
     pub fn const_f64(&mut self, bb: BlockId, value: f64) -> ValueId {
-        self.push(bb, PrimOp::Constant { val: ConstVal::f64(value) })
+        self.push(
+            bb,
+            PrimOp::Constant {
+                val: ConstVal::f64(value),
+            },
+        )
     }
 
     pub fn const_bool(&mut self, bb: BlockId, value: bool) -> ValueId {
-        self.push(bb, PrimOp::Constant { val: ConstVal::Bool(value) })
+        self.push(
+            bb,
+            PrimOp::Constant {
+                val: ConstVal::Bool(value),
+            },
+        )
     }
 
     pub fn unary(&mut self, bb: BlockId, op: UnaryOp, val: ValueId) -> ValueId {
@@ -215,7 +263,13 @@ impl PrimGraph {
                 Terminator::Jump { target, args } => {
                     format!("  jump bb{}({})", target.as_u32(), fmt_args(args))
                 }
-                Terminator::BranchIf { cond, then_bb, then_args, else_bb, else_args } => format!(
+                Terminator::BranchIf {
+                    cond,
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                } => format!(
                     "  br_if v{}, bb{}({}), bb{}({})",
                     cond.as_u32(),
                     then_bb.as_u32(),
@@ -224,7 +278,9 @@ impl PrimGraph {
                     fmt_args(else_args)
                 ),
                 Terminator::Return(v) => format!("  return v{}", v.as_u32()),
-                Terminator::ReturnPair(a, b) => format!("  return (v{}, v{})", a.as_u32(), b.as_u32()),
+                Terminator::ReturnPair(a, b) => {
+                    format!("  return (v{}, v{})", a.as_u32(), b.as_u32())
+                }
                 Terminator::Deopt { reason } => format!("  deopt {reason}"),
             });
         }

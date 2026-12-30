@@ -288,8 +288,12 @@ pub fn eval_binary(op: BinaryOp, lhs: Val, rhs: Val) -> Option<Val> {
         (BinaryOp::Mul, Val::I64(a), Val::I64(b)) => a.checked_mul(b).map(Val::I64),
         (BinaryOp::Mul, Val::F64(a), Val::F64(b)) => Some(Val::F64(a * b)),
         (BinaryOp::Div, Val::F64(a), Val::F64(b)) => (b != 0.0).then_some(Val::F64(a / b)),
-        (BinaryOp::FloorDiv, Val::I64(a), Val::I64(b)) => py_divmod_i64(a, b).map(|(q, _)| Val::I64(q)),
-        (BinaryOp::FloorDiv, Val::F64(a), Val::F64(b)) => (b != 0.0).then(|| Val::F64(py_floordiv_f64(a, b))),
+        (BinaryOp::FloorDiv, Val::I64(a), Val::I64(b)) => {
+            py_divmod_i64(a, b).map(|(q, _)| Val::I64(q))
+        }
+        (BinaryOp::FloorDiv, Val::F64(a), Val::F64(b)) => {
+            (b != 0.0).then(|| Val::F64(py_floordiv_f64(a, b)))
+        }
         (BinaryOp::Mod, Val::I64(a), Val::I64(b)) => py_divmod_i64(a, b).map(|(_, r)| Val::I64(r)),
         (BinaryOp::Mod, Val::F64(a), Val::F64(b)) => (b != 0.0).then(|| Val::F64(py_mod_f64(a, b))),
         (BinaryOp::BitAnd, Val::I64(a), Val::I64(b)) => Some(Val::I64(a & b)),

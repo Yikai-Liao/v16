@@ -6,7 +6,9 @@ use iced_x86::{Code, Decoder, DecoderOptions, Formatter, IntelFormatter, Mnemoni
 use regalloc2::{
     Allocation, Block, Edit, Function, InstOrEdit, MachineEnv, Output, PReg, PRegSet, RegClass,
 };
-use v16_ir::{BinaryOp, CmpPred, ConstVal, Math1, Math2, PrimOp, PrologueCfi, SavedReg, UnaryOp, ValType};
+use v16_ir::{
+    BinaryOp, CmpPred, ConstVal, Math1, Math2, PrimOp, PrologueCfi, SavedReg, UnaryOp, ValType,
+};
 
 use crate::abi::{
     LIBM_FLOORDIV_OFF, LIBM_HYPOT_OFF, LIBM_MOD_OFF, RT_CLEAN_EVAL_BREAKER_OFF,
@@ -95,9 +97,20 @@ impl TargetIsa for X86_64 {
 
 fn gp(hw: usize) -> x86::Gpq {
     match hw {
-        0 => x86::RAX, 1 => x86::RCX, 2 => x86::RDX, 3 => x86::RBX, 6 => x86::RSI, 7 => x86::RDI,
-        8 => x86::R8, 9 => x86::R9, 10 => x86::R10, 11 => x86::R11, 12 => x86::R12,
-        13 => x86::R13, 14 => x86::R14, 15 => x86::R15,
+        0 => x86::RAX,
+        1 => x86::RCX,
+        2 => x86::RDX,
+        3 => x86::RBX,
+        6 => x86::RSI,
+        7 => x86::RDI,
+        8 => x86::R8,
+        9 => x86::R9,
+        10 => x86::R10,
+        11 => x86::R11,
+        12 => x86::R12,
+        13 => x86::R13,
+        14 => x86::R14,
+        15 => x86::R15,
         _ => unreachable!("unexpected x86_64 gpr {hw}"),
     }
 }
@@ -122,10 +135,16 @@ fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenEr
 
     asm.push(RBP);
     asm.mov(RBP, RSP);
-    let mut saved_regs = vec![SavedReg { dwarf_reg: 6, cfa_offset: -16 }];
+    let mut saved_regs = vec![SavedReg {
+        dwarf_reg: 6,
+        cfa_offset: -16,
+    }];
     for (i, &hw) in saved.iter().enumerate() {
         asm.push(gp(usize::from(hw)));
-        saved_regs.push(SavedReg { dwarf_reg: u16::from(hw), cfa_offset: -16 - ((i as i32 + 1) * 8) });
+        saved_regs.push(SavedReg {
+            dwarf_reg: u16::from(hw),
+            cfa_offset: -16 - ((i as i32 + 1) * 8),
+        });
     }
     if frame_sub > 0 {
         asm.sub(RSP, frame_sub as i32);
@@ -135,22 +154,34 @@ fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenEr
     asm.mov(qword_ptr(RBP, out_off), RDX);
     let prolog_end_offset = asm.data().len() as u32;
 
-    let ld_i = |a: &mut Assembler<'_>, alloc: Allocation, tmp: Gpq| match (alloc.as_reg(), alloc.as_stack()) {
+    let ld_i = |a: &mut Assembler<'_>, alloc: Allocation, tmp: Gpq| match (
+        alloc.as_reg(),
+        alloc.as_stack(),
+    ) {
         (Some(p), _) => a.mov(tmp, gp(p.hw_enc())),
         (_, Some(s)) => a.mov(tmp, qword_ptr(RBP, slot_off(s.index()))),
         _ => {}
     };
-    let st_i = |a: &mut Assembler<'_>, alloc: Allocation, src: Gpq| match (alloc.as_reg(), alloc.as_stack()) {
+    let st_i = |a: &mut Assembler<'_>, alloc: Allocation, src: Gpq| match (
+        alloc.as_reg(),
+        alloc.as_stack(),
+    ) {
         (Some(p), _) if gp(p.hw_enc()) != src => a.mov(gp(p.hw_enc()), src),
         (_, Some(s)) => a.mov(qword_ptr(RBP, slot_off(s.index())), src),
         _ => {}
     };
-    let ld_f = |a: &mut Assembler<'_>, alloc: Allocation, tmp: Xmm| match (alloc.as_reg(), alloc.as_stack()) {
+    let ld_f = |a: &mut Assembler<'_>, alloc: Allocation, tmp: Xmm| match (
+        alloc.as_reg(),
+        alloc.as_stack(),
+    ) {
         (Some(p), _) if p.hw_enc() as u32 != tmp.id() => a.movsd(tmp, xmm(p.hw_enc() as u32)),
         (_, Some(s)) => a.movsd(tmp, qword_ptr(RBP, slot_off(s.index()))),
         _ => {}
     };
-    let st_f = |a: &mut Assembler<'_>, alloc: Allocation, src: Xmm| match (alloc.as_reg(), alloc.as_stack()) {
+    let st_f = |a: &mut Assembler<'_>, alloc: Allocation, src: Xmm| match (
+        alloc.as_reg(),
+        alloc.as_stack(),
+    ) {
         (Some(p), _) if p.hw_enc() as u32 != src.id() => a.movsd(xmm(p.hw_enc() as u32), src),
         (_, Some(s)) => a.movsd(qword_ptr(RBP, slot_off(s.index())), src),
         _ => {}
@@ -181,23 +212,31 @@ fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenEr
                 InstOrEdit::Edit(&Edit::Move { from, to }) => match (from.as_reg(), to.as_reg()) {
                     (Some(f), Some(t)) if f != t => match f.class() {
                         RegClass::Int => asm.mov(gp(t.hw_enc()), gp(f.hw_enc())),
-                        RegClass::Float => asm.movsd(xmm(t.hw_enc() as u32), xmm(f.hw_enc() as u32)),
+                        RegClass::Float => {
+                            asm.movsd(xmm(t.hw_enc() as u32), xmm(f.hw_enc() as u32))
+                        }
                         RegClass::Vector => unreachable!(),
                     },
                     (Some(_), Some(_)) => {}
                     (Some(f), None) => {
                         let s = to.as_stack().expect("stack");
                         match f.class() {
-                            RegClass::Int => asm.mov(qword_ptr(RBP, slot_off(s.index())), gp(f.hw_enc())),
-                            RegClass::Float => asm.movsd(qword_ptr(RBP, slot_off(s.index())), xmm(f.hw_enc() as u32)),
+                            RegClass::Int => {
+                                asm.mov(qword_ptr(RBP, slot_off(s.index())), gp(f.hw_enc()))
+                            }
+                            RegClass::Float => asm
+                                .movsd(qword_ptr(RBP, slot_off(s.index())), xmm(f.hw_enc() as u32)),
                             RegClass::Vector => unreachable!(),
                         }
                     }
                     (None, Some(t)) => {
                         let s = from.as_stack().expect("stack");
                         match t.class() {
-                            RegClass::Int => asm.mov(gp(t.hw_enc()), qword_ptr(RBP, slot_off(s.index()))),
-                            RegClass::Float => asm.movsd(xmm(t.hw_enc() as u32), qword_ptr(RBP, slot_off(s.index()))),
+                            RegClass::Int => {
+                                asm.mov(gp(t.hw_enc()), qword_ptr(RBP, slot_off(s.index())))
+                            }
+                            RegClass::Float => asm
+                                .movsd(xmm(t.hw_enc() as u32), qword_ptr(RBP, slot_off(s.index()))),
                             RegClass::Vector => unreachable!(),
                         }
                     }
@@ -306,7 +345,10 @@ fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenEr
                                     call_tbl(&mut asm, libm1_offset(func));
                                 }
                                 (UnaryOp::Neg | UnaryOp::Abs, ValType::Bool)
-                                | (UnaryOp::BitNot | UnaryOp::Math(_), ValType::I64 | ValType::Bool)
+                                | (
+                                    UnaryOp::BitNot | UnaryOp::Math(_),
+                                    ValType::I64 | ValType::Bool,
+                                )
                                 | (UnaryOp::BitNot, ValType::F64) => {
                                     unreachable!("unverified unary ({uop:?}, {op_ty:?})");
                                 }
@@ -324,14 +366,27 @@ fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenEr
                                     ld_i(&mut asm, a[1], RAX);
                                     ld_i(&mut asm, a[2], R11);
                                     match bop {
-                                        BinaryOp::Add => { asm.add(RAX, R11); asm.jo(deopt_lbl); }
-                                        BinaryOp::Sub => { asm.sub(RAX, R11); asm.jo(deopt_lbl); }
-                                        BinaryOp::Mul => { asm.imul(RAX, R11); asm.jo(deopt_lbl); }
+                                        BinaryOp::Add => {
+                                            asm.add(RAX, R11);
+                                            asm.jo(deopt_lbl);
+                                        }
+                                        BinaryOp::Sub => {
+                                            asm.sub(RAX, R11);
+                                            asm.jo(deopt_lbl);
+                                        }
+                                        BinaryOp::Mul => {
+                                            asm.imul(RAX, R11);
+                                            asm.jo(deopt_lbl);
+                                        }
                                         BinaryOp::BitAnd => asm.and_(RAX, R11),
                                         BinaryOp::BitOr => asm.or_(RAX, R11),
                                         BinaryOp::BitXor => asm.xor_(RAX, R11),
-                                        BinaryOp::Div | BinaryOp::FloorDiv | BinaryOp::Mod
-                                        | BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Math(_) => {
+                                        BinaryOp::Div
+                                        | BinaryOp::FloorDiv
+                                        | BinaryOp::Mod
+                                        | BinaryOp::Shl
+                                        | BinaryOp::Shr
+                                        | BinaryOp::Math(_) => {
                                             unreachable!()
                                         }
                                     }
@@ -388,7 +443,11 @@ fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenEr
                                         asm.add(RDX, R11);
                                     }
                                     asm.bind_label(done);
-                                    st_i(&mut asm, a[0], if bop == BinaryOp::FloorDiv { RAX } else { RDX });
+                                    st_i(
+                                        &mut asm,
+                                        a[0],
+                                        if bop == BinaryOp::FloorDiv { RAX } else { RDX },
+                                    );
                                 }
                                 (
                                     BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div,
@@ -399,14 +458,30 @@ fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenEr
                                     }
                                     ld_f(&mut asm, a[1], XMM15);
                                     match (bop, a[2].as_reg(), a[2].as_stack()) {
-                                        (BinaryOp::Add, Some(p), _) => asm.addsd(XMM15, xmm(p.hw_enc() as u32)),
-                                        (BinaryOp::Add, _, Some(s)) => asm.addsd(XMM15, qword_ptr(RBP, slot_off(s.index()))),
-                                        (BinaryOp::Sub, Some(p), _) => asm.subsd(XMM15, xmm(p.hw_enc() as u32)),
-                                        (BinaryOp::Sub, _, Some(s)) => asm.subsd(XMM15, qword_ptr(RBP, slot_off(s.index()))),
-                                        (BinaryOp::Mul, Some(p), _) => asm.mulsd(XMM15, xmm(p.hw_enc() as u32)),
-                                        (BinaryOp::Mul, _, Some(s)) => asm.mulsd(XMM15, qword_ptr(RBP, slot_off(s.index()))),
-                                        (BinaryOp::Div, Some(p), _) => asm.divsd(XMM15, xmm(p.hw_enc() as u32)),
-                                        (BinaryOp::Div, _, Some(s)) => asm.divsd(XMM15, qword_ptr(RBP, slot_off(s.index()))),
+                                        (BinaryOp::Add, Some(p), _) => {
+                                            asm.addsd(XMM15, xmm(p.hw_enc() as u32))
+                                        }
+                                        (BinaryOp::Add, _, Some(s)) => {
+                                            asm.addsd(XMM15, qword_ptr(RBP, slot_off(s.index())))
+                                        }
+                                        (BinaryOp::Sub, Some(p), _) => {
+                                            asm.subsd(XMM15, xmm(p.hw_enc() as u32))
+                                        }
+                                        (BinaryOp::Sub, _, Some(s)) => {
+                                            asm.subsd(XMM15, qword_ptr(RBP, slot_off(s.index())))
+                                        }
+                                        (BinaryOp::Mul, Some(p), _) => {
+                                            asm.mulsd(XMM15, xmm(p.hw_enc() as u32))
+                                        }
+                                        (BinaryOp::Mul, _, Some(s)) => {
+                                            asm.mulsd(XMM15, qword_ptr(RBP, slot_off(s.index())))
+                                        }
+                                        (BinaryOp::Div, Some(p), _) => {
+                                            asm.divsd(XMM15, xmm(p.hw_enc() as u32))
+                                        }
+                                        (BinaryOp::Div, _, Some(s)) => {
+                                            asm.divsd(XMM15, qword_ptr(RBP, slot_off(s.index())))
+                                        }
                                         _ => {}
                                     }
                                     st_f(&mut asm, a[0], XMM15);
@@ -462,7 +537,9 @@ fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenEr
                                 ValType::F64 => {
                                     let (sl, sr) = match pred {
                                         CmpPred::Lt | CmpPred::Le => (a[2], a[1]),
-                                        CmpPred::Eq | CmpPred::Ne | CmpPred::Gt | CmpPred::Ge => (a[1], a[2]),
+                                        CmpPred::Eq | CmpPred::Ne | CmpPred::Gt | CmpPred::Ge => {
+                                            (a[1], a[2])
+                                        }
                                     };
                                     ld_f(&mut asm, sl, XMM15);
                                     if let Some(p) = sr.as_reg() {
@@ -471,10 +548,26 @@ fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenEr
                                         asm.ucomisd(XMM15, qword_ptr(RBP, slot_off(s.index())));
                                     }
                                     match pred {
-                                        CmpPred::Gt | CmpPred::Lt => { asm.setnbe(AL); asm.movzx(EAX, AL); }
-                                        CmpPred::Ge | CmpPred::Le => { asm.setnb(AL); asm.movzx(EAX, AL); }
-                                        CmpPred::Eq => { asm.setnp(AL); asm.setz(CL); asm.and_(AL, CL); asm.movzx(EAX, AL); }
-                                        CmpPred::Ne => { asm.setp(AL); asm.setnz(CL); asm.or_(AL, CL); asm.movzx(EAX, AL); }
+                                        CmpPred::Gt | CmpPred::Lt => {
+                                            asm.setnbe(AL);
+                                            asm.movzx(EAX, AL);
+                                        }
+                                        CmpPred::Ge | CmpPred::Le => {
+                                            asm.setnb(AL);
+                                            asm.movzx(EAX, AL);
+                                        }
+                                        CmpPred::Eq => {
+                                            asm.setnp(AL);
+                                            asm.setz(CL);
+                                            asm.and_(AL, CL);
+                                            asm.movzx(EAX, AL);
+                                        }
+                                        CmpPred::Ne => {
+                                            asm.setp(AL);
+                                            asm.setnz(CL);
+                                            asm.or_(AL, CL);
+                                            asm.movzx(EAX, AL);
+                                        }
                                     }
                                     st_i(&mut asm, a[0], RAX);
                                 }
@@ -540,7 +633,9 @@ fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenEr
     if let Some(err) = asm.error() {
         return Err(CodegenError(format!("x86_64 asm: {err:?}")));
     }
-    let fin = buf.finish().map_err(|e| CodegenError(format!("x86_64 finalize: {e:?}")))?;
+    let fin = buf
+        .finish()
+        .map_err(|e| CodegenError(format!("x86_64 finalize: {e:?}")))?;
     Ok((
         fin.data().to_vec(),
         PrologueCfi {

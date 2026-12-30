@@ -25,11 +25,19 @@ impl TargetArch {
 
     pub fn host() -> Result<Self, CodegenError> {
         #[cfg(target_arch = "x86_64")]
-        { Ok(Self::X86_64) }
+        {
+            Ok(Self::X86_64)
+        }
         #[cfg(target_arch = "aarch64")]
-        { Ok(Self::AArch64) }
+        {
+            Ok(Self::AArch64)
+        }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        { Err(CodegenError("unsupported target architecture (V16 requires 64-bit x86_64 or aarch64)".into())) }
+        {
+            Err(CodegenError(
+                "unsupported target architecture (V16 requires 64-bit x86_64 or aarch64)".into(),
+            ))
+        }
     }
 }
 
@@ -55,7 +63,10 @@ pub trait TargetIsa {
     /// Whether `op` with operand type `op_ty` lowers to a runtime library call.
     fn calls_runtime(op: PrimOp, op_ty: ValType) -> bool {
         match op {
-            PrimOp::Unary { op: UnaryOp::Math(_), .. } => op_ty == ValType::F64,
+            PrimOp::Unary {
+                op: UnaryOp::Math(_),
+                ..
+            } => op_ty == ValType::F64,
             PrimOp::Binary { op: bop, .. } => {
                 op_ty == ValType::F64
                     && matches!(bop, BinaryOp::Math(_) | BinaryOp::FloorDiv | BinaryOp::Mod)
@@ -93,7 +104,12 @@ impl CompiledArtifact {
             return Err(CodegenError("empty machine code".into()));
         }
         let disasm = I::decode_verify(&code)?;
-        Ok(Self { arch: I::ARCH, code, prologue_cfi, disasm })
+        Ok(Self {
+            arch: I::ARCH,
+            code,
+            prologue_cfi,
+            disasm,
+        })
     }
 
     pub fn arch(&self) -> TargetArch {

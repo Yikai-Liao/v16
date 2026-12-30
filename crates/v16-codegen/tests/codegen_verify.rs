@@ -18,7 +18,9 @@ fn run_x86(g: &PrimGraph, args: &[Val], rt: &JitRuntime) -> (i32, u64) {
     let x86_art = compile_graph(g, TargetArch::X86_64).expect("x86_64 compile");
     let _a64_art = compile_graph(g, TargetArch::AArch64).expect("aarch64 compile");
     let pool = CodePool::new();
-    let unit = pool.allocate(x86_art.code(), x86_art.prologue_cfi().cloned(), None).expect("seal");
+    let unit = pool
+        .allocate(x86_art.code(), x86_art.prologue_cfi().cloned(), None)
+        .expect("seal");
     let raw_args: Vec<u64> = args.iter().map(|v| v.to_bits()).collect();
     let mut out_bits = 0xDEAD_BEEF_CAFE_BABEu64;
     // SAFETY: `unit` remains live and compiled code obeys the declared C ABI.
@@ -32,12 +34,19 @@ fn run_x86(g: &PrimGraph, args: &[Val], rt: &JitRuntime) -> (i32, u64) {
 fn assert_matches_ref(g: &PrimGraph, args: &[Val], step_limit: usize) {
     let eb = 0usize;
     let tbl = LibmTable::default();
-    let rt = JitRuntime { eval_breaker_ptr: &eb, clean_eval_breaker: 0, libm_table: &tbl };
+    let rt = JitRuntime {
+        eval_breaker_ptr: &eb,
+        clean_eval_breaker: 0,
+        libm_table: &tbl,
+    };
     let (st, bits) = run_x86(g, args, &rt);
     match eval_reference(g, args, step_limit) {
         Ok(val) => {
             let exp = val.unwrap_single();
-            assert_eq!(st, STATUS_OK, "expected OK for args={args:?}, got status={st}");
+            assert_eq!(
+                st, STATUS_OK,
+                "expected OK for args={args:?}, got status={st}"
+            );
             let got = Val::from_bits(exp.ty(), bits);
             match (exp, got) {
                 (Val::F64(e), Val::F64(a)) if e.is_nan() && a.is_nan() => {}
@@ -49,7 +58,10 @@ fn assert_matches_ref(g: &PrimGraph, args: &[Val], step_limit: usize) {
             }
         }
         Err(EvalExit::Deopt(_)) => {
-            assert_eq!(st, STATUS_DEOPT, "expected DEOPT for args={args:?}, got status={st} out={bits:#x}");
+            assert_eq!(
+                st, STATUS_DEOPT,
+                "expected DEOPT for args={args:?}, got status={st} out={bits:#x}"
+            );
         }
         Err(other) => panic!("unexpected eval_reference exit: {other:?}"),
     }
@@ -58,7 +70,10 @@ fn assert_matches_ref(g: &PrimGraph, args: &[Val], step_limit: usize) {
 #[test]
 fn orthogonal_basis_metadata_and_decoded_cmp_pred_mnemonics() {
     assert_eq!(PRIM_OP_NAMES.len(), 7);
-    assert_eq!(PrimOp::Param { index: 0 }.category(), OpCategory::ScalarAlgebra);
+    assert_eq!(
+        PrimOp::Param { index: 0 }.category(),
+        OpCategory::ScalarAlgebra
+    );
     assert!(PrimOp::Param { index: 0 }.is_pure());
     assert_eq!(PrimOp::SafepointPoll {}.category(), OpCategory::Control);
     assert_eq!(PrimOp::SafepointPoll {}.effect(), OpEffect::MayDeopt);
@@ -79,9 +94,17 @@ fn orthogonal_basis_metadata_and_decoded_cmp_pred_mnemonics() {
         let c = g.compare(e, pred, a, b);
         g.set_term(e, Terminator::Return(c));
         let xa = compile_graph(&g, TargetArch::X86_64).expect("x86_64 cmp");
-        assert!(xa.disasm().iter().any(|l| l.starts_with(x86_mnem)), "missing {x86_mnem} in {:?}", xa.disasm());
+        assert!(
+            xa.disasm().iter().any(|l| l.starts_with(x86_mnem)),
+            "missing {x86_mnem} in {:?}",
+            xa.disasm()
+        );
         let aa = compile_graph(&g, TargetArch::AArch64).expect("aarch64 cmp");
-        assert!(aa.disasm().iter().any(|l| l.starts_with(a64_mnem)), "missing {a64_mnem} in {:?}", aa.disasm());
+        assert!(
+            aa.disasm().iter().any(|l| l.starts_with(a64_mnem)),
+            "missing {a64_mnem} in {:?}",
+            aa.disasm()
+        );
     }
 
     // Verify ARM64 FP `fcmp` predicates emit IEEE-754 NaN-safe condition codes
@@ -120,7 +143,13 @@ fn verify_graph_rejects_invalid_cfgs() {
     // Entry has pred.
     let mut g = PrimGraph::new_i64(0);
     let e = g.entry;
-    g.set_term(e, Terminator::Jump { target: e, args: vec![] });
+    g.set_term(
+        e,
+        Terminator::Jump {
+            target: e,
+            args: vec![],
+        },
+    );
     assert!(verify_graph(&g).is_err());
 
     // Type mismatch on branch cond.
@@ -131,7 +160,16 @@ fn verify_graph_rejects_invalid_cfgs() {
     let f = g.add_block();
     g.set_term(t, Terminator::Return(p));
     g.set_term(f, Terminator::Return(p));
-    g.set_term(e, Terminator::BranchIf { cond: p, then_bb: t, then_args: vec![], else_bb: f, else_args: vec![] });
+    g.set_term(
+        e,
+        Terminator::BranchIf {
+            cond: p,
+            then_bb: t,
+            then_args: vec![],
+            else_bb: f,
+            else_args: vec![],
+        },
+    );
     assert!(verify_graph(&g).is_err());
 
     // Arity mismatch.
@@ -139,7 +177,13 @@ fn verify_graph_rejects_invalid_cfgs() {
     let e = g.entry;
     let b = g.add_block();
     let _ = g.add_block_param(b, ValType::I64);
-    g.set_term(e, Terminator::Jump { target: b, args: vec![] });
+    g.set_term(
+        e,
+        Terminator::Jump {
+            target: b,
+            args: vec![],
+        },
+    );
     g.set_term(b, Terminator::Deopt { reason: 0 });
     assert!(verify_graph(&g).is_err());
 
@@ -154,7 +198,16 @@ fn verify_graph_rejects_invalid_cfgs() {
     let x = g.binary(t, BinaryOp::Add, a, b);
     g.set_term(t, Terminator::Return(x));
     g.set_term(f, Terminator::Return(x));
-    g.set_term(e, Terminator::BranchIf { cond: c, then_bb: t, then_args: vec![], else_bb: f, else_args: vec![] });
+    g.set_term(
+        e,
+        Terminator::BranchIf {
+            cond: c,
+            then_bb: t,
+            then_args: vec![],
+            else_bb: f,
+            else_args: vec![],
+        },
+    );
     assert!(verify_graph(&g).is_err());
 
     // Unreachable block.
@@ -170,7 +223,25 @@ fn verify_graph_rejects_invalid_cfgs() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn exhaustive_int_ops_edge_cases_differential_dual_isa() {
-    let vals = [i64::MIN, i64::MIN + 1, -100, -7, -6, -3, -2, -1, 0, 1, 2, 3, 6, 7, 100, i64::MAX - 1, i64::MAX];
+    let vals = [
+        i64::MIN,
+        i64::MIN + 1,
+        -100,
+        -7,
+        -6,
+        -3,
+        -2,
+        -1,
+        0,
+        1,
+        2,
+        3,
+        6,
+        7,
+        100,
+        i64::MAX - 1,
+        i64::MAX,
+    ];
     let make_bin = |op: BinaryOp| {
         let mut g = PrimGraph::new_i64(2);
         let e = g.entry;
@@ -202,11 +273,17 @@ fn exhaustive_int_ops_edge_cases_differential_dual_isa() {
     let pool = CodePool::new();
     let eb = 0usize;
     let tbl = LibmTable::default();
-    let rt = JitRuntime { eval_breaker_ptr: &eb, clean_eval_breaker: 0, libm_table: &tbl };
+    let rt = JitRuntime {
+        eval_breaker_ptr: &eb,
+        clean_eval_breaker: 0,
+        libm_table: &tbl,
+    };
     let check_all_2 = |g: &PrimGraph, rhs_vals: &[i64]| {
         let xa = compile_graph(g, TargetArch::X86_64).expect("x86");
         let _aa = compile_graph(g, TargetArch::AArch64).expect("a64");
-        let unit = pool.allocate(xa.code(), xa.prologue_cfi().cloned(), None).expect("seal");
+        let unit = pool
+            .allocate(xa.code(), xa.prologue_cfi().cloned(), None)
+            .expect("seal");
         // SAFETY: `unit` remains live and compiled code obeys the declared C ABI.
         let f: extern "C" fn(*const u64, *const JitRuntime, *mut u64) -> i32 =
             unsafe { std::mem::transmute(unit.rx_ptr()) };
@@ -257,8 +334,19 @@ fn exhaustive_int_ops_edge_cases_differential_dual_isa() {
 #[test]
 fn exhaustive_f64_libm_and_conv_edge_cases() {
     let fs = [
-        -0.0_f64, 0.0, -1.0, 1.0, -3.5, 3.5, 7.5, -7.5, 2.0, -2.0,
-        f64::INFINITY, f64::NEG_INFINITY, f64::NAN,
+        -0.0_f64,
+        0.0,
+        -1.0,
+        1.0,
+        -3.5,
+        3.5,
+        7.5,
+        -7.5,
+        2.0,
+        -2.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
         -9_223_372_036_854_775_808.0, // -2^63 == i64::MIN
         -9_223_372_036_854_777_856.0, // -2^63 - 2048
         9_223_372_036_854_775_808.0,  // +2^63 (OOB for i64!)
@@ -266,11 +354,17 @@ fn exhaustive_f64_libm_and_conv_edge_cases() {
     let pool = CodePool::new();
     let eb = 0usize;
     let tbl = LibmTable::default();
-    let rt = JitRuntime { eval_breaker_ptr: &eb, clean_eval_breaker: 0, libm_table: &tbl };
+    let rt = JitRuntime {
+        eval_breaker_ptr: &eb,
+        clean_eval_breaker: 0,
+        libm_table: &tbl,
+    };
     let chk = |g: &PrimGraph, cases: &[Vec<Val>]| {
         let xa = compile_graph(g, TargetArch::X86_64).expect("x86");
         let _aa = compile_graph(g, TargetArch::AArch64).expect("a64");
-        let unit = pool.allocate(xa.code(), xa.prologue_cfi().cloned(), None).expect("seal");
+        let unit = pool
+            .allocate(xa.code(), xa.prologue_cfi().cloned(), None)
+            .expect("seal");
         // SAFETY: `unit` remains live and compiled code obeys the declared C ABI.
         let f: extern "C" fn(*const u64, *const JitRuntime, *mut u64) -> i32 =
             unsafe { std::mem::transmute(unit.rx_ptr()) };
@@ -292,14 +386,20 @@ fn exhaustive_f64_libm_and_conv_edge_cases() {
                         ),
                     }
                 }
-                Err(EvalExit::Deopt(_)) => assert_eq!(st, STATUS_DEOPT, "expected deopt args={xs:?}"),
+                Err(EvalExit::Deopt(_)) => {
+                    assert_eq!(st, STATUS_DEOPT, "expected deopt args={xs:?}")
+                }
                 Err(e) => panic!("{e:?}"),
             }
         }
     };
     let pairs: Vec<Vec<Val>> = fs[..13]
         .iter()
-        .flat_map(|&a| fs[..13].iter().map(move |&b| vec![Val::F64(a), Val::F64(b)]))
+        .flat_map(|&a| {
+            fs[..13]
+                .iter()
+                .map(move |&b| vec![Val::F64(a), Val::F64(b)])
+        })
         .collect();
     let singles: Vec<Vec<Val>> = fs.iter().map(|&a| vec![Val::F64(a)]).collect();
     let mk_f2 = |op: BinaryOp| {
@@ -330,7 +430,14 @@ fn exhaustive_f64_libm_and_conv_edge_cases() {
     ] {
         chk(&mk_f2(op), &pairs);
     }
-    for pred in [CmpPred::Eq, CmpPred::Ne, CmpPred::Lt, CmpPred::Le, CmpPred::Gt, CmpPred::Ge] {
+    for pred in [
+        CmpPred::Eq,
+        CmpPred::Ne,
+        CmpPred::Lt,
+        CmpPred::Le,
+        CmpPred::Gt,
+        CmpPred::Ge,
+    ] {
         let mut g = PrimGraph::new(vec![ValType::F64, ValType::F64]);
         let e = g.entry;
         let a = g.param(e, 0);
@@ -347,7 +454,14 @@ fn exhaustive_f64_libm_and_conv_edge_cases() {
     let fi = f2i.cast(fe, ValType::I64, fp);
     f2i.set_term(fe, Terminator::Return(fi));
     chk(&f2i, &singles);
-    for func in [Math1::Sqrt, Math1::Sin, Math1::Cos, Math1::Fabs, Math1::Floor, Math1::Ceil] {
+    for func in [
+        Math1::Sqrt,
+        Math1::Sin,
+        Math1::Cos,
+        Math1::Fabs,
+        Math1::Floor,
+        Math1::Ceil,
+    ] {
         chk(&mk_f1(UnaryOp::Math(func)), &singles);
     }
     let mut i2f = PrimGraph::new_i64(1);
@@ -355,7 +469,15 @@ fn exhaustive_f64_libm_and_conv_edge_cases() {
     let ip = i2f.param(ie, 0);
     let ir = i2f.cast(ie, ValType::F64, ip);
     i2f.set_term(ie, Terminator::Return(ir));
-    chk(&i2f, &[vec![Val::I64(0)], vec![Val::I64(-42)], vec![Val::I64(i64::MIN)], vec![Val::I64(i64::MAX)]]);
+    chk(
+        &i2f,
+        &[
+            vec![Val::I64(0)],
+            vec![Val::I64(-42)],
+            vec![Val::I64(i64::MIN)],
+            vec![Val::I64(i64::MAX)],
+        ],
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -375,12 +497,33 @@ fn multi_block_cfg_fib_gcd_nested_if_and_loop_swap_cycle() {
         fib.add_block_param(hdr, ValType::I64),
         fib.add_block_param(hdr, ValType::I64),
     );
-    fib.set_term(e, Terminator::Jump { target: hdr, args: vec![z, z, one] });
+    fib.set_term(
+        e,
+        Terminator::Jump {
+            target: hdr,
+            args: vec![z, z, one],
+        },
+    );
     let cond = fib.compare(hdr, CmpPred::Lt, i, n);
-    fib.set_term(hdr, Terminator::BranchIf { cond, then_bb: body, then_args: vec![], else_bb: exit, else_args: vec![] });
+    fib.set_term(
+        hdr,
+        Terminator::BranchIf {
+            cond,
+            then_bb: body,
+            then_args: vec![],
+            else_bb: exit,
+            else_args: vec![],
+        },
+    );
     let ni = fib.binary(body, BinaryOp::Add, i, one);
     let nb = fib.binary(body, BinaryOp::Add, a, b);
-    fib.set_term(body, Terminator::Jump { target: hdr, args: vec![ni, b, nb] });
+    fib.set_term(
+        body,
+        Terminator::Jump {
+            target: hdr,
+            args: vec![ni, b, nb],
+        },
+    );
     fib.set_term(exit, Terminator::Return(a));
     for k in [0, 1, 2, 10, 20, 40] {
         assert_matches_ref(&fib, &[Val::I64(k)], 10_000);
@@ -395,12 +538,36 @@ fn multi_block_cfg_fib_gcd_nested_if_and_loop_swap_cycle() {
     let hdr = gcd.add_block();
     let body = gcd.add_block();
     let exit = gcd.add_block();
-    let (x, y) = (gcd.add_block_param(hdr, ValType::I64), gcd.add_block_param(hdr, ValType::I64));
-    gcd.set_term(e, Terminator::Jump { target: hdr, args: vec![p0, p1] });
+    let (x, y) = (
+        gcd.add_block_param(hdr, ValType::I64),
+        gcd.add_block_param(hdr, ValType::I64),
+    );
+    gcd.set_term(
+        e,
+        Terminator::Jump {
+            target: hdr,
+            args: vec![p0, p1],
+        },
+    );
     let c = gcd.compare(hdr, CmpPred::Ne, y, z);
-    gcd.set_term(hdr, Terminator::BranchIf { cond: c, then_bb: body, then_args: vec![], else_bb: exit, else_args: vec![] });
+    gcd.set_term(
+        hdr,
+        Terminator::BranchIf {
+            cond: c,
+            then_bb: body,
+            then_args: vec![],
+            else_bb: exit,
+            else_args: vec![],
+        },
+    );
     let r = gcd.binary(body, BinaryOp::Mod, x, y);
-    gcd.set_term(body, Terminator::Jump { target: hdr, args: vec![y, r] });
+    gcd.set_term(
+        body,
+        Terminator::Jump {
+            target: hdr,
+            args: vec![y, r],
+        },
+    );
     gcd.set_term(exit, Terminator::Return(x));
     for (u, v) in [(48, 18), (1071, 462), (17, 13), (0, 9), (9, 0)] {
         assert_matches_ref(&gcd, &[Val::I64(u), Val::I64(v)], 10_000);
@@ -414,7 +581,16 @@ fn multi_block_cfg_fib_gcd_nested_if_and_loop_swap_cycle() {
     let c = dup.compare(e, CmpPred::Gt, p0, p1);
     let join = dup.add_block();
     let jv = dup.add_block_param(join, ValType::I64);
-    dup.set_term(e, Terminator::BranchIf { cond: c, then_bb: join, then_args: vec![p0], else_bb: join, else_args: vec![p1] });
+    dup.set_term(
+        e,
+        Terminator::BranchIf {
+            cond: c,
+            then_bb: join,
+            then_args: vec![p0],
+            else_bb: join,
+            else_args: vec![p1],
+        },
+    );
     dup.set_term(join, Terminator::Return(jv));
     assert_matches_ref(&dup, &[Val::I64(7), Val::I64(3)], 100);
     assert_matches_ref(&dup, &[Val::I64(3), Val::I64(7)], 100);
@@ -430,18 +606,41 @@ fn multi_block_cfg_fib_gcd_nested_if_and_loop_swap_cycle() {
     let body = rot.add_block();
     let exit = rot.add_block();
     let cnt = rot.add_block_param(hdr, ValType::I64);
-    let state: Vec<_> = (0..14).map(|_| rot.add_block_param(hdr, ValType::I64)).collect();
+    let state: Vec<_> = (0..14)
+        .map(|_| rot.add_block_param(hdr, ValType::I64))
+        .collect();
     let mut e_args = vec![zero];
     e_args.extend(init);
-    rot.set_term(e, Terminator::Jump { target: hdr, args: e_args });
+    rot.set_term(
+        e,
+        Terminator::Jump {
+            target: hdr,
+            args: e_args,
+        },
+    );
     let c = rot.compare(hdr, CmpPred::Lt, cnt, steps);
-    rot.set_term(hdr, Terminator::BranchIf { cond: c, then_bb: body, then_args: vec![], else_bb: exit, else_args: vec![] });
+    rot.set_term(
+        hdr,
+        Terminator::BranchIf {
+            cond: c,
+            then_bb: body,
+            then_args: vec![],
+            else_bb: exit,
+            else_args: vec![],
+        },
+    );
     let nc = rot.binary(body, BinaryOp::Add, cnt, one);
     let mut b_args = vec![nc];
     for i in 0..14 {
         b_args.push(state[(i + 1) % 14]);
     }
-    rot.set_term(body, Terminator::Jump { target: hdr, args: b_args });
+    rot.set_term(
+        body,
+        Terminator::Jump {
+            target: hdr,
+            args: b_args,
+        },
+    );
     rot.set_term(exit, Terminator::Return(state[0]));
     for k in [0, 1, 5, 13, 14, 29] {
         assert_matches_ref(&rot, &[Val::I64(k)], 10_000);
@@ -453,30 +652,57 @@ fn multi_block_cfg_fib_gcd_nested_if_and_loop_swap_cycle() {
     let steps = frot.param(e, 0);
     let z = frot.const_i64(e, 0);
     let one = frot.const_i64(e, 1);
-    let finit: std::vec::Vec<_> = (0..20).map(|k| frot.const_f64(e, f64::from(k) + 1.5)).collect();
+    let finit: std::vec::Vec<_> = (0..20)
+        .map(|k| frot.const_f64(e, f64::from(k) + 1.5))
+        .collect();
     let hdr = frot.add_block();
     let body = frot.add_block();
     let exit = frot.add_block();
     let cnt = frot.add_block_param(hdr, ValType::I64);
-    let fs: std::vec::Vec<_> = (0..20).map(|_| frot.add_block_param(hdr, ValType::F64)).collect();
+    let fs: std::vec::Vec<_> = (0..20)
+        .map(|_| frot.add_block_param(hdr, ValType::F64))
+        .collect();
     let mut fe = vec![z];
     fe.extend(finit);
-    frot.set_term(e, Terminator::Jump { target: hdr, args: fe });
+    frot.set_term(
+        e,
+        Terminator::Jump {
+            target: hdr,
+            args: fe,
+        },
+    );
     let fc = frot.compare(hdr, CmpPred::Lt, cnt, steps);
-    frot.set_term(hdr, Terminator::BranchIf { cond: fc, then_bb: body, then_args: vec![], else_bb: exit, else_args: vec![] });
+    frot.set_term(
+        hdr,
+        Terminator::BranchIf {
+            cond: fc,
+            then_bb: body,
+            then_args: vec![],
+            else_bb: exit,
+            else_args: vec![],
+        },
+    );
     let fnc = frot.binary(body, BinaryOp::Add, cnt, one);
     let fs0 = frot.unary(body, UnaryOp::Math(Math1::Sqrt), fs[0]);
     let mut fb = vec![fnc, fs0];
     for i in 1..20 {
         fb.push(fs[(i + 1) % 20]);
     }
-    frot.set_term(body, Terminator::Jump { target: hdr, args: fb });
+    frot.set_term(
+        body,
+        Terminator::Jump {
+            target: hdr,
+            args: fb,
+        },
+    );
     frot.set_term(exit, Terminator::Return(fs[0]));
     let a64_frot = compile_graph(&frot, TargetArch::AArch64).expect("a64 frot");
     for line in a64_frot.disasm() {
         for r in 8..=15 {
             assert!(
-                !line.contains(&format!("d{r},")) && !line.contains(&format!(" d{r}")) && !line.contains(&format!("v{r}.")),
+                !line.contains(&format!("d{r},"))
+                    && !line.contains(&format!(" d{r}"))
+                    && !line.contains(&format!("v{r}.")),
                 "aarch64 touched callee-saved FP reg d{r}/v{r}: {line}"
             );
         }
@@ -508,31 +734,69 @@ fn safepoint_poll_exits_mid_loop() {
     let exit = g.add_block();
     let i = g.add_block_param(hdr, ValType::I64);
     let acc = g.add_block_param(hdr, ValType::F64);
-    g.set_term(e, Terminator::Jump { target: hdr, args: vec![z, f0] });
+    g.set_term(
+        e,
+        Terminator::Jump {
+            target: hdr,
+            args: vec![z, f0],
+        },
+    );
     let c = g.compare(hdr, CmpPred::Lt, i, n);
-    g.set_term(hdr, Terminator::BranchIf { cond: c, then_bb: body, then_args: vec![], else_bb: exit, else_args: vec![] });
+    g.set_term(
+        hdr,
+        Terminator::BranchIf {
+            cond: c,
+            then_bb: body,
+            then_args: vec![],
+            else_bb: exit,
+            else_args: vec![],
+        },
+    );
     let _ = g.safepoint(body);
     let fi = g.cast(body, ValType::F64, i);
     let s = g.unary(body, UnaryOp::Math(Math1::Sin), fi);
     let na = g.binary(body, BinaryOp::Add, acc, s);
     let ni = g.binary(body, BinaryOp::Add, i, one);
-    g.set_term(body, Terminator::Jump { target: hdr, args: vec![ni, na] });
+    g.set_term(
+        body,
+        Terminator::Jump {
+            target: hdr,
+            args: vec![ni, na],
+        },
+    );
     g.set_term(exit, Terminator::Return(acc));
 
     // Clean run succeeds.
     TRIP_BREAKER.store(0, Ordering::Relaxed);
     TRIP_COUNT.store(0, Ordering::Relaxed);
     let tbl_ok = LibmTable::default();
-    let rt_ok = JitRuntime { eval_breaker_ptr: TRIP_BREAKER.as_ptr(), clean_eval_breaker: 0, libm_table: &tbl_ok };
+    let rt_ok = JitRuntime {
+        eval_breaker_ptr: TRIP_BREAKER.as_ptr(),
+        clean_eval_breaker: 0,
+        libm_table: &tbl_ok,
+    };
     let (st_ok, bits_ok) = run_x86(&g, &[Val::I64(20)], &rt_ok);
     assert_eq!(st_ok, STATUS_OK);
-    assert_eq!(bits_ok, eval_reference(&g, &[Val::I64(20)], 10_000).unwrap().unwrap_single().to_bits());
+    assert_eq!(
+        bits_ok,
+        eval_reference(&g, &[Val::I64(20)], 10_000)
+            .unwrap()
+            .unwrap_single()
+            .to_bits()
+    );
 
     // Tripping breaker mid-loop returns STATUS_SAFEPOINT (2) at iteration 6!
     TRIP_BREAKER.store(0, Ordering::Relaxed);
     TRIP_COUNT.store(0, Ordering::Relaxed);
-    let tbl_trip = LibmTable { sin: trip_sin, ..LibmTable::default() };
-    let rt_trip = JitRuntime { eval_breaker_ptr: TRIP_BREAKER.as_ptr(), clean_eval_breaker: 0, libm_table: &tbl_trip };
+    let tbl_trip = LibmTable {
+        sin: trip_sin,
+        ..LibmTable::default()
+    };
+    let rt_trip = JitRuntime {
+        eval_breaker_ptr: TRIP_BREAKER.as_ptr(),
+        clean_eval_breaker: 0,
+        libm_table: &tbl_trip,
+    };
     let (st_sp, _) = run_x86(&g, &[Val::I64(1000)], &rt_trip);
     assert_eq!(st_sp, STATUS_SAFEPOINT);
     assert_eq!(TRIP_COUNT.load(Ordering::Relaxed), 5);
@@ -555,15 +819,36 @@ fn callee_saved_poison_canary_and_libm_loop_sp_alignment() {
     let exit = g.add_block();
     let i = g.add_block_param(hdr, ValType::I64);
     let acc = g.add_block_param(hdr, ValType::F64);
-    let extra: std::vec::Vec<_> = (0..8).map(|_| g.add_block_param(hdr, ValType::I64)).collect();
+    let extra: std::vec::Vec<_> = (0..8)
+        .map(|_| g.add_block_param(hdr, ValType::I64))
+        .collect();
     let mut e_args = vec![z, f0];
     for k in 0..8 {
         e_args.push(g.binary(e, BinaryOp::Add, p[k % 4], p[(k + 1) % 4]));
     }
-    g.set_term(e, Terminator::Jump { target: hdr, args: e_args });
+    g.set_term(
+        e,
+        Terminator::Jump {
+            target: hdr,
+            args: e_args,
+        },
+    );
     let c = g.compare(hdr, CmpPred::Lt, i, p[0]);
-    g.set_term(hdr, Terminator::BranchIf { cond: c, then_bb: body, then_args: vec![], else_bb: exit, else_args: vec![] });
-    let sum_e = extra.iter().copied().reduce(|a, b| g.binary(body, BinaryOp::Add, a, b)).unwrap();
+    g.set_term(
+        hdr,
+        Terminator::BranchIf {
+            cond: c,
+            then_bb: body,
+            then_args: vec![],
+            else_bb: exit,
+            else_args: vec![],
+        },
+    );
+    let sum_e = extra
+        .iter()
+        .copied()
+        .reduce(|a, b| g.binary(body, BinaryOp::Add, a, b))
+        .unwrap();
     let fi = g.cast(body, ValType::F64, sum_e);
     let sq = g.unary(body, UnaryOp::Math(Math1::Sqrt), fi);
     let sn = g.unary(body, UnaryOp::Math(Math1::Sin), sq);
@@ -571,20 +856,31 @@ fn callee_saved_poison_canary_and_libm_loop_sp_alignment() {
     let ni = g.binary(body, BinaryOp::Add, i, one);
     let mut b_args = vec![ni, na];
     b_args.extend(extra.iter().copied());
-    g.set_term(body, Terminator::Jump { target: hdr, args: b_args });
+    g.set_term(
+        body,
+        Terminator::Jump {
+            target: hdr,
+            args: b_args,
+        },
+    );
     g.set_term(exit, Terminator::Return(acc));
 
     let art = compile_graph(&g, TargetArch::X86_64).expect("x86_64 compile");
     let _a64 = compile_graph(&g, TargetArch::AArch64).expect("aarch64 compile");
     let pool = CodePool::new();
-    let jit = pool.allocate(art.code(), art.prologue_cfi().cloned(), None).expect("seal");
+    let jit = pool
+        .allocate(art.code(), art.prologue_cfi().cloned(), None)
+        .expect("seal");
 
     let mut buf = CodeBuffer::new(Environment::new(Arch::X64));
     let mut asm = Assembler::new(&mut buf);
     let (fail, done) = (asm.get_label(), asm.get_label());
     const MAGICS: [(Gpq, u64); 5] = [
-        (RBX, 0x1111_2222_3333_4444), (R12, 0x5555_6666_7777_8888),
-        (R13, 0x9999_AAAA_BBBB_CCCC), (R14, 0xDDDD_EEEE_F00D_CAFE), (R15, 0xDEAD_BEEF_1234_5678),
+        (RBX, 0x1111_2222_3333_4444),
+        (R12, 0x5555_6666_7777_8888),
+        (R13, 0x9999_AAAA_BBBB_CCCC),
+        (R14, 0xDDDD_EEEE_F00D_CAFE),
+        (R15, 0xDEAD_BEEF_1234_5678),
     ];
     asm.push(RBP);
     asm.mov(RBP, RSP);
@@ -616,35 +912,65 @@ fn callee_saved_poison_canary_and_libm_loop_sp_alignment() {
     }
     asm.pop(RBP);
     asm.ret();
-    let wrap = pool.allocate(buf.finish().unwrap().data(), None, None).expect("wrap");
+    let wrap = pool
+        .allocate(buf.finish().unwrap().data(), None, None)
+        .expect("wrap");
 
     let args = [6u64, 5, 7, 11];
     let (eb, tbl) = (0usize, LibmTable::default());
-    let rt = JitRuntime { eval_breaker_ptr: &eb, clean_eval_breaker: 0, libm_table: &tbl };
+    let rt = JitRuntime {
+        eval_breaker_ptr: &eb,
+        clean_eval_breaker: 0,
+        libm_table: &tbl,
+    };
     let (mut out_bits, mut bad) = (0u64, 99u64);
     // SAFETY: Wrapper obeys SysV ABI and both `jit` and `wrap` remain live.
     let f: extern "C" fn(*const u64, *const JitRuntime, *mut u64, u64, *mut u64) -> i32 =
         unsafe { std::mem::transmute(wrap.rx_ptr()) };
-    let st = f(args.as_ptr(), &rt, &mut out_bits, jit.rx_ptr() as u64, &mut bad);
+    let st = f(
+        args.as_ptr(),
+        &rt,
+        &mut out_bits,
+        jit.rx_ptr() as u64,
+        &mut bad,
+    );
     assert_eq!(bad, 0, "callee-saved GPR or RSP clobbered across libm loop");
     assert_eq!(st, STATUS_OK);
-    let exp = eval_reference(&g, &args.map(|v| Val::I64(v as i64)), 10_000).unwrap().unwrap_single();
+    let exp = eval_reference(&g, &args.map(|v| Val::I64(v as i64)), 10_000)
+        .unwrap()
+        .unwrap_single();
     assert_eq!(out_bits, exp.to_bits());
 }
 
 fn arb_cfg_graph() -> impl Strategy<Value = (PrimGraph, [Val; 4])> {
     let iop = prop_oneof![
-        Just(BinaryOp::Add), Just(BinaryOp::Sub), Just(BinaryOp::Mul),
-        Just(BinaryOp::FloorDiv), Just(BinaryOp::Mod), Just(BinaryOp::BitAnd),
-        Just(BinaryOp::BitOr), Just(BinaryOp::BitXor), Just(BinaryOp::Shl), Just(BinaryOp::Shr),
+        Just(BinaryOp::Add),
+        Just(BinaryOp::Sub),
+        Just(BinaryOp::Mul),
+        Just(BinaryOp::FloorDiv),
+        Just(BinaryOp::Mod),
+        Just(BinaryOp::BitAnd),
+        Just(BinaryOp::BitOr),
+        Just(BinaryOp::BitXor),
+        Just(BinaryOp::Shl),
+        Just(BinaryOp::Shr),
     ];
     let fop = prop_oneof![
-        Just(BinaryOp::Add), Just(BinaryOp::Sub), Just(BinaryOp::Mul),
-        Just(BinaryOp::Div), Just(BinaryOp::FloorDiv), Just(BinaryOp::Mod),
+        Just(BinaryOp::Add),
+        Just(BinaryOp::Sub),
+        Just(BinaryOp::Mul),
+        Just(BinaryOp::Div),
+        Just(BinaryOp::FloorDiv),
+        Just(BinaryOp::Mod),
         Just(BinaryOp::Math(Math2::Hypot)),
     ];
     let fval = prop_oneof![
-        Just(-0.0_f64), Just(0.0), Just(-3.5), Just(2.5), Just(f64::NAN), Just(f64::INFINITY),
+        Just(-0.0_f64),
+        Just(0.0),
+        Just(-3.5),
+        Just(2.5),
+        Just(f64::NAN),
+        Just(f64::INFINITY),
         (-100i16..100i16).prop_map(|x| f64::from(x) / 4.0),
     ];
     (
@@ -657,7 +983,8 @@ fn arb_cfg_graph() -> impl Strategy<Value = (PrimGraph, [Val; 4])> {
         fval,
     )
         .prop_map(|(iops, fops, trips, a, b, x, y)| {
-            let mut g = PrimGraph::new(vec![ValType::I64, ValType::I64, ValType::F64, ValType::F64]);
+            let mut g =
+                PrimGraph::new(vec![ValType::I64, ValType::I64, ValType::F64, ValType::F64]);
             let e = g.entry;
             let (pa, pb, px, py) = (g.param(e, 0), g.param(e, 1), g.param(e, 2), g.param(e, 3));
             let z = g.const_i64(e, 0);
@@ -673,10 +1000,28 @@ fn arb_cfg_graph() -> impl Strategy<Value = (PrimGraph, [Val; 4])> {
                 g.add_block_param(hdr, ValType::I64),
                 g.add_block_param(hdr, ValType::F64),
             );
-            let (li, lf) = (g.add_block_param(latch, ValType::I64), g.add_block_param(latch, ValType::F64));
-            g.set_term(e, Terminator::Jump { target: hdr, args: vec![z, pa, px] });
+            let (li, lf) = (
+                g.add_block_param(latch, ValType::I64),
+                g.add_block_param(latch, ValType::F64),
+            );
+            g.set_term(
+                e,
+                Terminator::Jump {
+                    target: hdr,
+                    args: vec![z, pa, px],
+                },
+            );
             let cond = g.compare(hdr, CmpPred::Lt, cnt, n);
-            g.set_term(hdr, Terminator::BranchIf { cond, then_bb: then_b, then_args: vec![], else_bb: exit, else_args: vec![] });
+            g.set_term(
+                hdr,
+                Terminator::BranchIf {
+                    cond,
+                    then_bb: then_b,
+                    then_args: vec![],
+                    else_bb: exit,
+                    else_args: vec![],
+                },
+            );
             let mut iv = ia;
             for op in iops {
                 iv = g.binary(then_b, op, iv, pb);
@@ -686,13 +1031,34 @@ fn arb_cfg_graph() -> impl Strategy<Value = (PrimGraph, [Val; 4])> {
                 fv = g.binary(then_b, op, fv, py);
             }
             let bc = g.compare(then_b, CmpPred::Gt, fv, px);
-            g.set_term(then_b, Terminator::BranchIf { cond: bc, then_bb: latch, then_args: vec![iv, fv], else_bb: else_b, else_args: vec![] });
+            g.set_term(
+                then_b,
+                Terminator::BranchIf {
+                    cond: bc,
+                    then_bb: latch,
+                    then_args: vec![iv, fv],
+                    else_bb: else_b,
+                    else_args: vec![],
+                },
+            );
             let sq = g.unary(else_b, UnaryOp::Math(Math1::Sqrt), fv);
             let ni = g.unary(else_b, UnaryOp::BitNot, iv);
-            g.set_term(else_b, Terminator::Jump { target: latch, args: vec![ni, sq] });
+            g.set_term(
+                else_b,
+                Terminator::Jump {
+                    target: latch,
+                    args: vec![ni, sq],
+                },
+            );
             let _ = g.safepoint(latch);
             let nc = g.binary(latch, BinaryOp::Add, cnt, one);
-            g.set_term(latch, Terminator::Jump { target: hdr, args: vec![nc, li, lf] });
+            g.set_term(
+                latch,
+                Terminator::Jump {
+                    target: hdr,
+                    args: vec![nc, li, lf],
+                },
+            );
             g.set_term(exit, Terminator::Return(fa));
             (g, [Val::I64(a), Val::I64(b), Val::F64(x), Val::F64(y)])
         })
