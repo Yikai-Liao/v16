@@ -30,6 +30,7 @@ const PY_VECTORCALL_ARGUMENTS_OFFSET: usize = 1usize << (usize::BITS - 1);
 type PyObj = ffi::PyObject;
 const MAX_SPECS_PER_FN: usize = 4;
 const MAX_RECOMPILES_PER_FN: u32 = 8;
+const MAX_UNSUPPORTED_MISSES: u8 = 4;
 
 const C_NATIVE: usize = 0;
 const C_DEOPT: usize = 1;
@@ -195,6 +196,7 @@ pub struct FnRecord {
     pub rejected_sigs: Vec<SigKey>,
     pub blocked_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
     pub uncompilable: bool,
+    pub unsupported_misses: u8,
     pub verify_depth: u32,
     pub fn_epoch: u64,
     pub recompiles: u32,
@@ -205,6 +207,18 @@ pub struct FnRecord {
 impl FnRecord {
     fn is_blocked(&self) -> bool {
         !self.blocked_epochs.is_empty() && epochs_valid(&self.blocked_epochs)
+    }
+
+    fn bump_unsupported_miss(&mut self, explicit: bool) -> bool {
+        if explicit || !self.specs.is_empty() || self.verify_depth > 0 {
+            return false;
+        }
+        self.unsupported_misses = self.unsupported_misses.saturating_add(1);
+        self.unsupported_misses >= MAX_UNSUPPORTED_MISSES
+    }
+
+    fn can_hook(&self) -> bool {
+        !self.uncompilable && !self.is_blocked() && self.unsupported_misses < MAX_UNSUPPORTED_MISSES
     }
 
     fn code_bytes(&self) -> usize {
@@ -407,11 +421,7 @@ fn compile_to_artifact(
         .and_then(|c| island::code_meta(py, c.as_ptr()))
         .ok_or_else(|| LiftErr::Structural("code_meta failed".into()))?;
     let arg_types = resolve_types(meta.argcount())?;
-    let (g, b) = (
-        fi.globals.as_ref().map_or(ptr::null_mut(), Bound::as_ptr),
-        fi.builtins.as_ref().map_or(ptr::null_mut(), Bound::as_ptr),
-    );
-    let lifted = lift_function(py, &meta, g, b, &arg_types, ensure_canon(py), watch)?;
+    let lifted = lift_function(py, &fi, &meta, &arg_types, ensure_canon(py), watch)?;
     let art = compile_graph(&lifted.graph, arch).map_err(|e| LiftErr::Structural(e.to_string()))?;
     Ok((lifted, SigKey::from_types(&arg_types), art))
 }
@@ -692,7 +702,13 @@ fn build_compiled(
     Ok((Arc::new(comp), fn_qualname(py, f)))
 }
 
-fn record_compile_failure(key: usize, start_epoch: u64, sig: Option<SigKey>, err: LiftErr) -> bool {
+fn record_compile_failure(
+    key: usize,
+    start_epoch: u64,
+    sig: Option<SigKey>,
+    err: LiftErr,
+    auto: bool,
+) -> bool {
     let (veto, in_verify, wait) = {
         let mut reg = engine().registry.lock();
         let Some(r) = reg.get_mut(&key) else {
@@ -704,7 +720,7 @@ fn record_compile_failure(key: usize, start_epoch: u64, sig: Option<SigKey>, err
             return false;
         }
         match err {
-            LiftErr::Structural(_) => {
+            LiftErr::Structural(_) | LiftErr::UnsupportedExceptionTable => {
                 r.uncompilable = true;
                 if !r.specs.is_empty() {
                     r.specs.clear();
@@ -727,7 +743,8 @@ fn record_compile_failure(key: usize, start_epoch: u64, sig: Option<SigKey>, err
                 {
                     r.rejected_sigs.push(s);
                 }
-                (false, in_v, None)
+                let unhook = auto && r.bump_unsupported_miss(false);
+                (unhook, in_v, None)
             }
             LiftErr::UnsupportedGlobal { watched_epochs, .. } => {
                 r.recompiles = r.recompiles.saturating_add(1);
@@ -758,7 +775,7 @@ fn compile_and_install(
     let (new_c, qname) = match build_compiled(py, func, sig_opt) {
         Ok(pair) => pair,
         Err(err) => {
-            if record_compile_failure(key, start_epoch, sig_opt, err)
+            if record_compile_failure(key, start_epoch, sig_opt, err, unhook_vc.is_some())
                 && let Some(orig_vc) = unhook_vc
             {
                 island::fn_set_vectorcall(func, orig_vc);
@@ -783,6 +800,7 @@ fn compile_and_install(
             } else if r.specs.len() < MAX_SPECS_PER_FN {
                 r.blocked_epochs.clear();
                 r.rejected_sigs.retain(|s| *s != new_c.sig);
+                r.unsupported_misses = 0;
                 r.specs.push(Arc::clone(&new_c));
                 installed = true;
                 new_c
@@ -838,7 +856,10 @@ fn dispatch_slow(
                     rec.counters.inc(C_FALLBACK);
                 }
                 (None, None, orig, false)
-            } else if !explicit && rec.uncompilable {
+            } else if !explicit
+                && (rec.uncompilable
+                    || (rec.specs.is_empty() && rec.unsupported_misses >= MAX_UNSUPPORTED_MISSES))
+            {
                 (None, None, orig, rec.verify_depth == 0)
             } else if let Some(s) = sig.filter(|_| !retire_stale_specs(rec)) {
                 if let Some(comp) = rec.specs.iter().find(|c| c.sig == s) {
@@ -864,7 +885,10 @@ fn dispatch_slow(
                         (None, Some((s, rec.fn_epoch)), orig, false)
                     } else {
                         rec.counters.inc(C_FALLBACK);
-                        (None, None, orig, false)
+                        let restore = rec.rejected_sigs.contains(&s)
+                            && !rec.is_blocked()
+                            && rec.bump_unsupported_miss(false);
+                        (None, None, orig, restore)
                     }
                 } else {
                     rec.counters.inc(C_FALLBACK);
@@ -872,7 +896,8 @@ fn dispatch_slow(
                 }
             } else {
                 rec.counters.inc(C_FALLBACK);
-                (None, None, orig, false)
+                let restore = sig.is_none() && rec.bump_unsupported_miss(explicit);
+                (None, None, orig, restore)
             }
         } else {
             (None, None, island::fn_stock_vectorcall(), false)
@@ -1014,6 +1039,7 @@ fn get_or_insert_record<R>(
 fn is_candidate_func(py: Python<'_>, func: *mut PyObj) -> bool {
     island::fn_info(py, func).is_some_and(|fi| {
         fi.is_plain
+            && fi.has_exception_table == 0
             && fi
                 .code
                 .as_ref()
@@ -1031,9 +1057,7 @@ fn attach_function(py: Python<'_>, func: *mut PyObj) {
         return;
     }
     let orig = cur.or_else(island::fn_stock_vectorcall);
-    if get_or_insert_record(func as usize, orig, |r, _| {
-        !r.uncompilable && !r.is_blocked()
-    }) {
+    if get_or_insert_record(func as usize, orig, |r, _| r.can_hook()) {
         island::fn_set_vectorcall(func, hook_vc());
     }
 }
@@ -1064,6 +1088,7 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                     }
                     r.blocked_epochs.clear();
                     r.rejected_sigs.clear();
+                    r.unsupported_misses = 0;
                     r.uncompilable = true;
                     r.orig_vc
                 });
@@ -1152,7 +1177,7 @@ pub(crate) fn enable(
                 if !r.is_blocked() {
                     r.blocked_epochs.clear();
                 }
-                (!r.uncompilable && !r.is_blocked()).then_some((k, hook_vc()))
+                r.can_hook().then_some((k, hook_vc()))
             })
             .collect();
         apply_vectorcalls(rehook);
@@ -1246,7 +1271,7 @@ pub(crate) fn _end_verify(func: &Bound<'_, PyAny>, token: u64) -> PyResult<()> {
             r.verify_depth = r.verify_depth.saturating_sub(1);
             if r.verify_depth == 0 {
                 r.uncompilable |= prev_u;
-                let keep_hook = enabled && !r.uncompilable && !r.is_blocked();
+                let keep_hook = enabled && r.can_hook();
                 let vc = if keep_hook { hook_vc() } else { r.orig_vc };
                 if !had_rec
                     && !enabled

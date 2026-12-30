@@ -70,27 +70,39 @@ impl TargetIsa for AArch64 {
         emit(func, out)
     }
 
-    fn decode_verify(code: &[u8]) -> Result<Vec<String>, CodegenError> {
-        if !code.len().is_multiple_of(4) {
-            return Err(CodegenError(format!(
-                "aarch64 unaligned len {}",
-                code.len()
-            )));
-        }
+    fn decode_verify(code: &[u8]) -> Result<(), CodegenError> {
+        decode_a64(code, None)
+    }
+
+    fn disassemble(code: &[u8]) -> Result<Vec<String>, CodegenError> {
         let mut out = Vec::new();
-        for (addr, dec) in a64_disassemble(code, 0) {
-            let inst =
-                dec.map_err(|e| CodegenError(format!("aarch64 INVALID at {addr:#x}: {e:?}")))?;
-            if inst.mnemonic().name() == "nop" {
-                return Err(CodegenError(format!("aarch64 NOP at {addr:#x}")));
-            }
-            out.push(inst.at(addr).to_string());
-        }
-        if out.len() * 4 != code.len() {
-            return Err(CodegenError("aarch64 decode count mismatch".into()));
-        }
+        decode_a64(code, Some(&mut out))?;
         Ok(out)
     }
+}
+
+fn decode_a64(code: &[u8], mut out: Option<&mut Vec<String>>) -> Result<(), CodegenError> {
+    if !code.len().is_multiple_of(4) {
+        return Err(CodegenError(format!(
+            "aarch64 unaligned len {}",
+            code.len()
+        )));
+    }
+    let mut count = 0usize;
+    for (addr, dec) in a64_disassemble(code, 0) {
+        let inst = dec.map_err(|e| CodegenError(format!("aarch64 INVALID at {addr:#x}: {e:?}")))?;
+        if inst.mnemonic().name() == "nop" {
+            return Err(CodegenError(format!("aarch64 NOP at {addr:#x}")));
+        }
+        if let Some(lines) = out.as_deref_mut() {
+            lines.push(inst.at(addr).to_string());
+        }
+        count += 1;
+    }
+    if count * 4 != code.len() {
+        return Err(CodegenError("aarch64 decode count mismatch".into()));
+    }
+    Ok(())
 }
 
 struct A64Emit<'a> {
