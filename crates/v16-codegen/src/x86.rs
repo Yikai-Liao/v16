@@ -372,6 +372,7 @@ impl X86Emit<'_> {
     }
 
     fn emit_math_guard(&mut self, guard: MathGuard) {
+        // `ucomisd` sets ZF=PF=CF=1 on NaN: `jnb`/`jnbe` are NOT taken, `jbe`/`jp` jump to `ok`.
         let abs_xmm0 = |em: &mut Self| {
             em.asm.movsd(XMM14, XMM0);
             em.asm.pcmpeqd(XMM15, XMM15);

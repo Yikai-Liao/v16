@@ -414,7 +414,11 @@ fn box_result(out_bits: &[u64], ret_kind: &RetKind) -> *mut PyObj {
                         ffi::Py_DECREF(tup);
                         return ptr::null_mut();
                     }
-                    ffi::PyTuple_SetItem(tup, i as ffi::Py_ssize_t, item);
+                    // `PyTuple_SetItem` steals `item` even on error; decref only `tup`.
+                    if ffi::PyTuple_SetItem(tup, i as ffi::Py_ssize_t, item) != 0 {
+                        ffi::Py_DECREF(tup);
+                        return ptr::null_mut();
+                    }
                 }
                 tup
             }

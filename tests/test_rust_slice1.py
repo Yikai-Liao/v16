@@ -12,6 +12,7 @@ import threading
 import types
 import unittest
 
+import v16
 from v16 import _v16
 
 from _witness import assert_native_witness
@@ -757,9 +758,8 @@ class TestRustSlice1B(unittest.TestCase):
             return total, math.copysign(1.0, -0.0), nan != nan, tiny
 
         got4 = float_const_fn(3, 16)
-        _v16.disable()
-        exp4 = float_const_fn(3, 16)
-        _v16.enable(warmup=1)
+        with v16.disabled():
+            exp4 = float_const_fn(3, 16)
         self.assertEqual(_fhex(got4[0]), _fhex(exp4[0]))
         self.assertEqual(_fhex(got4[1]), _fhex(exp4[1]))
         self.assertIs(got4[2], True)
@@ -894,6 +894,40 @@ class TestRustSlice1B(unittest.TestCase):
         self.assertEqual(log_base(8.0), 3.0)
         # INTENTIONALLY_UNCOMPILABLE: 2-arg math.log not in unary float table
         self.assertFalse(_v16.inspect(log_base)["compiled"])
+
+        # Class detector: ALL 27 unary + ALL 4 binary math.* ops with NaN on live host.
+        all_unary = [
+            "sqrt", "cbrt", "sin", "cos", "tan", "asin", "acos", "atan",
+            "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
+            "exp", "exp2", "expm1", "log", "log2", "log10", "log1p",
+            "fabs", "floor", "ceil", "trunc", "degrees", "radians",
+        ]
+        for name in all_unary:
+            ns = {"math": math}
+            exec(f"def nfn(x):\n    return math.{name}(x)\n", ns)
+            nfn = ns["nfn"]
+            if name in ("floor", "ceil", "trunc"):
+                with self.assertRaises(ValueError, msg=name):
+                    nfn(math.nan)  # type: ignore[operator]
+                self.assertEqual(_v16.inspect(nfn)["deopt_exits"], 1, name)
+            else:
+                res = nfn(math.nan)  # type: ignore[operator]
+                self.assertTrue(math.isnan(res), name)
+                info = _v16.inspect(nfn)
+                assert_native_witness(self, info, label=f"{name}_nan")
+                self.assertEqual(info["deopt_exits"], 0, name)
+        for name in ("hypot", "atan2", "copysign", "pow"):
+            ns = {"math": math}
+            exec(f"def nfn2(a, b):\n    return math.{name}(a, b)\n", ns)
+            nfn2 = ns["nfn2"]
+            for a, b in ((math.nan, 1.0), (1.0, math.nan), (math.nan, math.nan), (math.inf, math.nan)):
+                with v16.disabled():
+                    exp_v = nfn2(a, b)  # type: ignore[operator]
+                got_v = nfn2(a, b)  # type: ignore[operator]
+                self.assertEqual(_fhex(got_v), _fhex(exp_v), f"{name}({a},{b})")
+            info = _v16.inspect(nfn2)
+            assert_native_witness(self, info, min_calls=4, label=f"{name}_nan")
+            self.assertEqual(info["deopt_exits"], 0, name)
 
 
 if __name__ == "__main__":

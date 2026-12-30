@@ -154,6 +154,12 @@ struct A64Emit<'a> {
     redir: Vec<usize>,
 }
 
+fn checked_byte_off(idx: usize) -> Result<i32, CodegenError> {
+    idx.checked_mul(8)
+        .and_then(|v| i32::try_from(v).ok())
+        .ok_or_else(|| CodegenError(format!("aarch64 byte offset overflow for slot {idx}")))
+}
+
 impl<'a> A64Emit<'a> {
     /// Safe conditional branch using `InstId::B.with_cc` (never `asmkit::aarch64`'s broken alias).
     fn bcond(&mut self, cond: CondCode, target: Label) {
@@ -292,7 +298,12 @@ impl<'a> A64Emit<'a> {
         }
     }
 
-    fn emit_inst(&mut self, inst: RaInst, a: &[Allocation], next_bb: Option<usize>) {
+    fn emit_inst(
+        &mut self,
+        inst: RaInst,
+        a: &[Allocation],
+        next_bb: Option<usize>,
+    ) -> Result<(), CodegenError> {
         match inst {
             RaInst::Jump(t) => {
                 let tgt = self.redir[t];
@@ -306,8 +317,11 @@ impl<'a> A64Emit<'a> {
                 else_bb,
             } => {
                 let (is_else, tgt, fb) = match branch_plan(&self.redir, then_bb, else_bb, next_bb) {
-                    BranchPlan::Fallthrough => return,
-                    BranchPlan::Jump(t) => return self.asm.b(self.labels[t]),
+                    BranchPlan::Fallthrough => return Ok(()),
+                    BranchPlan::Jump(t) => {
+                        self.asm.b(self.labels[t]);
+                        return Ok(());
+                    }
                     BranchPlan::Else { target } => (true, self.labels[target], None),
                     BranchPlan::Then { target, fallback } => {
                         (false, self.labels[target], fallback.map(|b| self.labels[b]))
@@ -328,9 +342,9 @@ impl<'a> A64Emit<'a> {
             RaInst::Return | RaInst::ReturnTuple => {
                 self.sp_mem(true, x17, self.spill_bytes + 16, x16);
                 for (idx, &al) in a.iter().enumerate() {
-                    let off = (idx as i32) * 8;
+                    let off = checked_byte_off(idx)?;
                     if let Some(s) = al.as_stack() {
-                        self.sp_mem(true, x0, (s.index() * 8) as i32, x16);
+                        self.sp_mem(true, x0, checked_byte_off(s.index())?, x16);
                     }
                     let addr = if off <= 32760 {
                         ptr(x17, off)
@@ -385,6 +399,7 @@ impl<'a> A64Emit<'a> {
                 }
             },
         }
+        Ok(())
     }
 
     fn emit_math_guard(&mut self, guard: MathGuard) {
@@ -688,7 +703,7 @@ fn emit(func: &RaFunc, out: &Output) -> Result<EmitOutput, CodegenError> {
                         em.asm.bind_label(lbl);
                         loc_labels.push((lbl, node));
                     }
-                    em.emit_inst(ri, out.inst_allocs(inst), next_bb[bi]);
+                    em.emit_inst(ri, out.inst_allocs(inst), next_bb[bi])?;
                 }
             }
         }

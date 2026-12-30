@@ -2057,6 +2057,14 @@ fn m1_exp_copysign_and_return_tuple_dual_isa() {
         for x in math1_vals {
             assert_matches_ref(&g, &[Val::F64(x)], 32);
         }
+        // Class detector: every unary math op must accept NaN natively (STATUS_OK, NaN result).
+        let (st, bits) = run_host_multi(&g, &[Val::F64(f64::NAN)], 1);
+        assert_eq!(st, STATUS_OK, "Math1::{m1:?}(NaN) deopted (status={st})");
+        assert!(
+            f64::from_bits(bits[0]).is_nan(),
+            "Math1::{m1:?}(NaN) returned non-NaN {:#x}",
+            bits[0]
+        );
     }
     let math2_pairs = [
         (0.0, -1.0),
