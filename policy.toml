@@ -6,8 +6,11 @@ trusted_files = [
   ".github/**",
   "bench/**",
   "conformance/**",
+  "cpp/tests/**",
   "policy.toml",
   "package.json",
+  "tests/**",
+  "tools/**",
 ]
 
 [license]
@@ -19,7 +22,9 @@ include = [
   "bench/cpp/**/*.cpp",
   "bench/**/catalog.toml",
   "bench/plans/*.toml",
-  "tools/extract_hwy_stencils.py",
+  "python/v16/**/*.py",
+  "tests/**/*.py",
+  "tools/**/*.py",
   ".github/workflows/*.yml",
 ]
 exclude = [
@@ -40,12 +45,11 @@ uv_lock = true
 [code]
 core = [
   "cpp/include/**/*.hpp",
+  "cpp/include/**/*.def",
   "cpp/src/**/*.cpp",
   "cpp/src/**/*.hpp",
 ]
-exclude = [
-  "cpp/include/substrate/hwy_stencils_gen.hpp",
-]
+exclude = []
 
 [code.subsystems]
 substrate = ["cpp/include/substrate/**", "cpp/src/substrate/**"]
@@ -59,11 +63,27 @@ forbid_bench_identifiers = true
 name = "substrate-zero-python"
 files = [
   "cpp/include/substrate/**/*.hpp",
+  "cpp/include/substrate/**/*.def",
   "cpp/src/substrate/**/*.cpp",
   "cpp/src/substrate/**/*.hpp",
 ]
 forbid_includes = ["^Python\\.h$", "^cpython/", "^v16/", "^stria/"]
-reason = "v16_substrate is a language-neutral 64-bit native IR, Highway SIMD, DCT8 arena, and unipar runtime layer; it must never include CPython headers, stria, or v16 internals."
+reason = "v16_substrate is a language-neutral 64-bit native IR, Highway SIMD, and runtime layer; it must never include CPython headers, stria, or v16 internals."
+
+[[boundaries]]
+name = "public-headers-clean"
+files = [
+  "cpp/include/**/*.hpp",
+  "cpp/include/**/*.def",
+]
+forbid_includes = ["^hwy/", "^Python\\.h$", "^nanobind/", "^iostream$"]
+reason = "Public headers under cpp/include/ must stay free of Highway, Python.h, nanobind, and iostream includes."
+
+[[boundaries]]
+name = "cmake-no-native-or-interpose"
+files = ["CMakeLists.txt"]
+forbid_patterns = ["-march=native", "-mcpu=native", "dct8::interpose"]
+reason = "Builds must remain portable across ARM64/x86_64 without host-specific -march/-mcpu=native or dct8::interpose."
 
 [[boundaries]]
 name = "portable-uv-and-nanobind"
@@ -86,7 +106,7 @@ files = [
   "cpp/src/**/*.hpp",
 ]
 forbid_includes = ["^unordered_map$", "^unordered_set$"]
-reason = "Use stria::flat_map / stria::flat_set / stria::ordered_map instead of slow node-based std::unordered_map/std::unordered_set."
+reason = "In cpp/src/v16/, use stria::flat_map / stria::flat_set / stria::ordered_map instead of std::unordered_map/std::unordered_set. In substrate (which must never include stria), use flat or arena containers."
 
 [[boundaries]]
 name = "no-ankerl-unordered-dense"
@@ -117,7 +137,8 @@ name = "py-build-core-island-only-cpp"
 files = [
   "cpp/src/v16/**/*.cpp",
 ]
-forbid_patterns = ["^\\s*#\\s*define\\s+Py_BUILD_CORE\\b(?!\\s*//\\s*SOLE_CORE_ISLAND\\s*$)"]
+exclude = ["cpp/src/v16/cpython_core_island.cpp"]
+forbid_patterns = ["^\\s*#\\s*define\\s+Py_BUILD_CORE\\b"]
 reason = "Py_BUILD_CORE is exclusively permitted in cpp/src/v16/cpython_core_island.cpp."
 
 [[boundaries]]

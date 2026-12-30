@@ -3,9 +3,11 @@ import hashlib
 import importlib
 import math
 import os
+import re
 import struct
 import sys
 import sysconfig
+import tomllib
 import types
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -14,12 +16,111 @@ from pathlib import Path
 import benchkit
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-IS_PRIM_ENGINE = not (REPO_ROOT / "cpp/src/v16/flat_ssa/driver.cpp").exists()
+IS_PRIM_ENGINE = True
+
+
+def _load_catalog_operations(repo_root: Path = REPO_ROOT) -> frozenset[str]:
+    ops: set[str] = set()
+    for rel in ("bench/py315/catalog.toml", "bench/py315t/catalog.toml"):
+        cat_path = repo_root / rel
+        if not cat_path.is_file():
+            raise FileNotFoundError(f"Missing catalog authority file: {cat_path}")
+        data = tomllib.loads(cat_path.read_text(encoding="utf-8"))
+        for op in data.get("operations", ()):
+            op_id = op.get("id")
+            if not isinstance(op_id, str) or not op_id:
+                raise ValueError(f"Invalid operation entry in {cat_path}: {op!r}")
+            ops.add(op_id)
+    if not ops:
+        raise ValueError("Catalogs define zero operation IDs")
+    return frozenset(ops)
+
+
+CATALOG_OPERATIONS: frozenset[str] = _load_catalog_operations()
 ENABLED_PRIM_SLICES: frozenset[str] = frozenset({
     "zero_tax_lifecycle",
     "scalar_algebra",
     "callable_dispatch",
 })
+assert ENABLED_PRIM_SLICES <= CATALOG_OPERATIONS, (
+    f"ENABLED_PRIM_SLICES contains unknown catalog IDs: "
+    f"{sorted(ENABLED_PRIM_SLICES - CATALOG_OPERATIONS)}"
+)
+
+
+def load_prim_schema_from_source(source_path: Path | None = None) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Parse authoritative (prim_ops, val_reps) from ops.def and reps.def (or ir.hpp)."""
+    prim_dir = REPO_ROOT / "cpp/include/substrate/prim"
+    if source_path is not None:
+        if source_path.is_dir():
+            prim_dir = source_path
+        elif source_path.name == "ops.def":
+            prim_dir = source_path.parent
+        else:
+            raise ValueError(
+                f"Authoritative prim schema must come from ops.def directory or ops.def, not {source_path}"
+            )
+    ops_def = prim_dir / "ops.def"
+    if not ops_def.is_file():
+        raise FileNotFoundError(f"Missing authoritative PrimIR op table: {ops_def}")
+    ops_by_code: dict[int, str] = {}
+    for m in re.finditer(r"^\s*V16_PRIM_OP\s*\(\s*(\w+)\s*,\s*(\d+)\s*,", ops_def.read_text(encoding="utf-8"), re.MULTILINE):
+        name, code = m.group(1), int(m.group(2))
+        if code in ops_by_code:
+            raise ValueError(f"Duplicate prim_op code {code} in {ops_def}")
+        ops_by_code[code] = name
+    expected_codes = list(range(len(ops_by_code)))
+    if sorted(ops_by_code) != expected_codes or len(ops_by_code) != 32:
+        raise ValueError(f"Expected contiguous 32 prim_ops in {ops_def}, got {len(ops_by_code)}")
+    ops = tuple(ops_by_code[i] for i in expected_codes)
+
+    reps_def = prim_dir / "reps.def"
+    ir_hpp = prim_dir / "ir.hpp"
+    reps: list[str] = []
+    if reps_def.is_file():
+        for line in reps_def.read_text(encoding="utf-8").splitlines():
+            stripped = line.split("//", 1)[0].strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            m = re.match(r"^[A-Z][A-Z0-9_]*\s*\(\s*(\w+)\s*(?:,|\))", stripped)
+            if m:
+                reps.append(m.group(1))
+    else:
+        if not ir_hpp.is_file():
+            raise FileNotFoundError(f"Missing authoritative val_rep source: neither {reps_def} nor {ir_hpp} exists")
+        ir_text = ir_hpp.read_text(encoding="utf-8")
+        enum_match = re.search(r"enum\s+class\s+val_rep\b[^{]*\{(.*?)\};", ir_text, re.DOTALL)
+        if not enum_match:
+            raise ValueError(f"Could not find enum class val_rep in {ir_hpp}")
+        for raw_entry in enum_match.group(1).split(","):
+            entry = raw_entry.split("//", 1)[0].strip()
+            if not entry:
+                continue
+            name = entry.split("=", 1)[0].strip()
+            if not re.fullmatch(r"\w+", name):
+                raise ValueError(f"Unexpected val_rep enumerator {entry!r} in {ir_hpp}")
+            reps.append(name)
+    if len(reps) != 16 or len(set(reps)) != 16:
+        raise ValueError(f"Expected 16 unique val_reps, got {len(reps)}: {reps}")
+    return ops, tuple(reps)
+
+
+def verify_prim_schema_runtime(debug_mod, source_path: Path | None = None) -> dict[str, list[str]]:
+    """Verify runtime v16.debug.prim_schema() matches authoritative ops.def + reps.def/ir.hpp."""
+    if not hasattr(debug_mod, "prim_schema"):
+        raise AssertionError("v16.debug.prim_schema() is required by the honest engine contract")
+    schema = debug_mod.prim_schema()
+    if not isinstance(schema, dict) or "ops" not in schema or "val_reps" not in schema:
+        raise AssertionError(f"Malformed v16.debug.prim_schema() response: {schema!r}")
+    src_ops, src_reps = load_prim_schema_from_source(source_path)
+    rt_ops = list(schema["ops"])
+    rt_reps = list(schema["val_reps"])
+    if tuple(rt_ops) != src_ops:
+        raise AssertionError(f"Runtime prim_schema ops mismatch vs source: {rt_ops} != {list(src_ops)}")
+    if tuple(rt_reps) != src_reps:
+        raise AssertionError(f"Runtime prim_schema val_reps mismatch vs source: {rt_reps} != {list(src_reps)}")
+    return {"ops": rt_ops, "val_reps": rt_reps}
+
 
 COMPILE_METRIC_KEYS = (
     "compile_ns",
@@ -37,24 +138,90 @@ COMPILE_METRIC_KEYS = (
     "pc_loc_count",
     "spilled_vregs",
     "cutpoint_count",
+    "cutpoint_hits",
+    "resume_steps",
     "strip_mode",
     "recompile_epoch",
 )
 
+REQUIRED_INSPECT_COUNTER_KEYS = (
+    "compiled",
+    "native_calls",
+    "native_ok_returns",
+    "deopt_exits",
+    "stock_fallbacks",
+)
 
-def extract_target_functions(callable_obj):
-    """Extract underlying Python functions referenced by a benchmark kernel callable."""
-    found = []
-    if isinstance(callable_obj, types.FunctionType):
-        found.append(callable_obj)
+
+def _dedupe_functions(items) -> list[types.FunctionType]:
+    seen: set[int] = set()
+    out: list[types.FunctionType] = []
+    for item in items:
+        if isinstance(item, types.MethodType):
+            item = item.__func__
+        if isinstance(item, types.FunctionType) and id(item) not in seen:
+            seen.add(id(item))
+            out.append(item)
+    return out
+
+
+def extract_target_functions(callable_obj, *, module=None, case=None):
+    """Extract explicit hot Python functions for a benchmark kernel callable."""
+    if module is not None and hasattr(module, "hot_targets"):
+        explicit = _dedupe_functions(module.hot_targets(case, callable_obj))
+        if explicit:
+            return explicit
+    closure_fns: list[types.FunctionType] = []
     for cell in getattr(callable_obj, "__closure__", None) or ():
         try:
             item = cell.cell_contents
         except ValueError:
             continue
+        if isinstance(item, types.MethodType):
+            item = item.__func__
         if isinstance(item, types.FunctionType) and item.__name__ != "<lambda>":
-            found.append(item)
-    return found
+            closure_fns.append(item)
+    if closure_fns:
+        return _dedupe_functions(closure_fns)
+    if isinstance(callable_obj, types.MethodType):
+        return _dedupe_functions([callable_obj.__func__])
+    if isinstance(callable_obj, types.FunctionType):
+        return _dedupe_functions([callable_obj])
+    call_attr = getattr(type(callable_obj), "__call__", None)
+    if isinstance(call_attr, types.FunctionType):
+        return _dedupe_functions([call_attr])
+    return []
+
+
+def verification_indices(batch: int) -> list[int]:
+    """Return full batch indices for batch <= 128, or endpoints plus 64 deterministic interior points."""
+    if batch < 1:
+        raise ValueError(f"batch must be positive, got {batch}")
+    if batch <= 128:
+        return list(range(batch))
+    interior = {int((k * (batch - 1)) // 65) for k in range(1, 65)}
+    return sorted({0, batch - 1, *interior})
+
+
+def _read_target_snapshot(runtime, targets) -> list[dict]:
+    snaps = []
+    for fn in targets:
+        info = runtime.inspect(fn)
+        for key in REQUIRED_INSPECT_COUNTER_KEYS:
+            if key not in info:
+                raise KeyError(
+                    f"v16.inspect({fn.__qualname__}) missing required honesty key {key!r}"
+                )
+        snaps.append({
+            "compiled": bool(info["compiled"]),
+            "native_calls": int(info["native_calls"]),
+            "native_ok_returns": int(info["native_ok_returns"]),
+            "deopt_exits": int(info["deopt_exits"]),
+            "stock_fallbacks": int(info["stock_fallbacks"]),
+            "compile_metrics": info.get("compile_metrics"),
+            "recompile_epoch": info.get("recompile_epoch"),
+        })
+    return snaps
 
 
 @dataclass(frozen=True)
@@ -65,18 +232,21 @@ class BuildCapabilityContext:
     prim_metrics: bool
 
     def slice_enabled(self, name: str) -> bool:
+        """Return True iff name is a real catalog operation ID enabled in this build."""
+        if name not in CATALOG_OPERATIONS:
+            raise ValueError(
+                f"Unknown or retired primitive slice {name!r}; expected one of {sorted(CATALOG_OPERATIONS)}"
+            )
         return self.prim_metrics and name in ENABLED_PRIM_SLICES
 
     @classmethod
     def detect(cls, runtime):
         """Detect build ABI and require compile_metrics unconditionally on 32-primitive builds."""
         metrics = runtime.stats()
-        if IS_PRIM_ENGINE:
-            assert "guards_in_loop" in metrics, "32-primitive engine cannot omit compile_metrics"
-        has_prim = IS_PRIM_ENGINE or ("guards_in_loop" in metrics or "prim" in metrics)
+        assert "guards_in_loop" in metrics, "32-primitive engine cannot omit compile_metrics"
         return cls("ft" if sysconfig.get_config_var("Py_GIL_DISABLED") else "gil",
                    bool(metrics.get("core_island", False)), hasattr(runtime, "debug"),
-                   has_prim)
+                   True)
 
 @dataclass(frozen=True)
 class BenchCase:
@@ -152,18 +322,20 @@ class Kernel:
         v16.enable(warmup=2)
         self.python = module.prepare(case, seed)
         self.target = self.python
+        self.hot_targets = extract_target_functions(self.python, module=module, case=case)
         if self.mode == "cpp-o3":
             from v16 import _bench_ref
             self.target = module.prepare_cpp(case, seed, _bench_ref)
         self.cursor = 1
         self.compile_stats = {}
+        self.before_targets = []
         with self.context():
             for seq in (-2, -1):
                 self.target(seq)
             self.canary = canonical(self.target(0))
             if self.mode == "v16":
-                snap = dict(self.runtime.stats())
-                for fn in extract_target_functions(self.python):
+                snap = {}
+                for fn in self.hot_targets:
                     info = self.runtime.inspect(fn)
                     if info.get("compiled") and isinstance(info.get("compile_metrics"), dict):
                         snap.update(info["compile_metrics"])
@@ -182,6 +354,10 @@ class Kernel:
         if hasattr(self.target, "restore"):
             self.target.restore(batch)
         self.before = self.runtime.stats()
+        self.before_targets = (
+            _read_target_snapshot(self.runtime, self.hot_targets)
+            if self.mode == "v16" else []
+        )
 
     def run_batch(self, batch):
         with self.context():
@@ -190,22 +366,20 @@ class Kernel:
 
     def verify(self, batch):
         after = dict(self.runtime.stats())
-        indices = {0, batch - 1, int.from_bytes(os.urandom(4), "little") % batch}
+        indices = verification_indices(batch)
         with self.runtime.disabled():
             for idx in indices:
                 expected = self.python(self.base + idx)
                 if canonical(expected) != canonical(self.outputs[idx]):
                     return benchkit.VerifyResult(False, "", error=f"{self.case.id}: seq={self.base + idx}")
+        after_targets = []
         if self.mode == "v16":
-            if after.get("compiled_fns") == self.before.get("compiled_fns"):
-                for k, v in self.compile_stats.items():
-                    after[k] = v
-            for fn in extract_target_functions(self.python):
-                info = self.runtime.inspect(fn)
-                if info.get("compiled") and isinstance(info.get("compile_metrics"), dict):
-                    after.update(info["compile_metrics"])
-                    if "recompile_epoch" in info:
-                        after["recompile_epoch"] = info["recompile_epoch"]
+            after_targets = _read_target_snapshot(self.runtime, self.hot_targets)
+            for snap in after_targets:
+                if snap["compiled"] and isinstance(snap["compile_metrics"], dict):
+                    after.update(snap["compile_metrics"])
+                    if snap["recompile_epoch"] is not None:
+                        after["recompile_epoch"] = snap["recompile_epoch"]
         if self.mode == "v16" and self.capabilities.prim_metrics:
             self.module.verify(self.case, self.before, after, self.capabilities)
         if self.case.lane == "py315t":
@@ -213,19 +387,32 @@ class Kernel:
         aux = {key: float(value) for key, value in after.items()
                if isinstance(value, (int, float)) and math.isfinite(value)}
         if self.mode == "v16":
-            targets = extract_target_functions(self.python)
-            compiled_targets = sum(bool(self.runtime.inspect(fn).get("compiled")) for fn in targets)
-            compiled_total = max(0, int(after.get("compiled_functions", 0)))
-            compiled_delta = max(0, compiled_total -
-                                    int(self.before.get("compiled_functions", 0)))
-            compiled = max(compiled_targets, compiled_total, compiled_delta)
-            native_calls_delta = max(0, int(after.get("native_calls", 0) -
-                                            self.before.get("native_calls", 0)))
+            compiled_targets = sum(1 for snap in after_targets if snap["compiled"])
+            target_native_ok_delta = sum(
+                max(0, aft["native_ok_returns"] - bef["native_ok_returns"])
+                for bef, aft in zip(self.before_targets, after_targets)
+            )
+            target_native_calls_delta = sum(
+                max(0, aft["native_calls"] - bef["native_calls"])
+                for bef, aft in zip(self.before_targets, after_targets)
+            )
+            target_stock_fallbacks_delta = sum(
+                max(0, aft["stock_fallbacks"] - bef["stock_fallbacks"])
+                for bef, aft in zip(self.before_targets, after_targets)
+            )
+            target_deopt_exits_delta = sum(
+                max(0, aft["deopt_exits"] - bef["deopt_exits"])
+                for bef, aft in zip(self.before_targets, after_targets)
+            )
             unit_allocs_delta = max(0, int(after.get("unit_allocs", 0) -
                                            self.before.get("unit_allocs", 0)))
-            is_active = compiled > 0 and native_calls_delta > 0
-            aux["compiled_functions"] = float(compiled)
-            aux["native_calls"] = float(native_calls_delta)
+            is_active = compiled_targets > 0 and target_native_ok_delta > 0
+            aux["compiled_functions"] = float(compiled_targets)
+            aux["target_native_ok_returns"] = float(target_native_ok_delta)
+            aux["native_ok_returns"] = float(target_native_ok_delta)
+            aux["native_calls"] = float(target_native_calls_delta)
+            aux["stock_fallbacks"] = float(target_stock_fallbacks_delta)
+            aux["deopt_exits"] = float(target_deopt_exits_delta)
             aux["unit_allocs"] = float(unit_allocs_delta)
             aux["execution_tier"] = 1.0 if is_active else 0.0
             aux["fallback"] = 0.0 if is_active else 1.0
@@ -239,8 +426,7 @@ CASES = tuple(BenchCase(*row) for row in [(1, 'zero_tax_lifecycle/uncompiled_lea
 
 PRIM_OBLIGATION_MAP = {('constant', 'i64'): ('scalar_algebra/int64_multiword_mix/pr_core@serial',), ('unary', 'i64'): ('scalar_algebra/int64_multiword_mix/pr_core@serial',), ('binary', 'i64'): ('scalar_algebra/int64_multiword_mix/pr_core@serial',), ('divmod_floor', 'i64'): ('scalar_algebra/floor_divmod_int_and_f64/pr_core@serial',), ('divmod_floor', 'f64'): ('scalar_algebra/floor_divmod_int_and_f64/pr_core@serial',), ('compare', 'bool_'): ('scalar_algebra/f64_ieee_signed_zero_nan/pr_core@serial',), ('compare', 'f64'): ('scalar_algebra/f64_ieee_signed_zero_nan/pr_core@serial',), ('select', 'f64'): ('scalar_algebra/f64_ieee_signed_zero_nan/pr_core@serial',), ('cast', 'i64'): ('strip_simd/pep3118_q/short_64@serial', 'strip_simd/pep3118_q/l2_4k@serial', 'strip_simd/pep3118_q/strip_256k@serial'), ('cast', 'u64'): ('strip_simd/pep3118_Q/short_64@serial', 'strip_simd/pep3118_Q/l2_4k@serial', 'strip_simd/pep3118_Q/strip_256k@serial'), ('cast', 'f64'): ('strip_simd/pep3118_f32/pr_core@serial',), ('unbox', 'i64'): ('scalar_algebra/int64_multiword_mix/pr_core@serial',), ('box', 'obj_ref'): ('object_layout_sroa/virtual_obj_cold_escape_alias/pr_core@serial',), ('guard_pred', 'void_'): ('object_layout_sroa/optional_none_narrow/pr_core@serial',), ('guard_epoch', 'void_'): ('container_bytes_str/dict_watched_and_churn/pr_core@serial',), ('depend_watch', 'obj_ref'): ('container_bytes_str/dict_watched_and_churn/pr_core@serial',), ('load_field', 'i64'): ('object_layout_sroa/slotted_dataclass/pr_core@serial',), ('load_field', 'f64'): ('object_layout_sroa/slotted_dataclass/pr_core@serial',), ('store_field', 'void_'): ('object_layout_sroa/slotted_dataclass/pr_core@serial',), ('load_indexed', 'obj_ref'): ('container_bytes_str/list_indexed_stack/pr_core@serial',), ('store_indexed', 'void_'): ('container_bytes_str/list_indexed_stack/pr_core@serial',), ('alloc_virt', 'obj_ref'): ('object_layout_sroa/virtual_obj_zero_escape/pr_core@serial',), ('commit_virt', 'obj_ref'): ('object_layout_sroa/virtual_obj_cold_escape_alias/pr_core@serial',), ('retain_ref', 'obj_ref'): ('container_bytes_str/list_indexed_stack/pr_core@serial',), ('release_ref', 'void_'): ('container_bytes_str/list_indexed_stack/pr_core@serial',), ('borrow_pin', 'obj_ref'): ('object_layout_sroa/plain_split_dict_chain/pr_core@serial',), ('critical_enter', 'locked_tok'): ('free_threading_315t/ft_shared_critical_suspend/ft_core@t4', 'free_threading_315t/ft_shared_critical_suspend/ft_core@serial', 'free_threading_315t/ft_shared_critical_suspend/ft_core@t2'), ('critical_exit', 'void_'): ('free_threading_315t/ft_shared_critical_suspend/ft_core@t4', 'free_threading_315t/ft_shared_critical_suspend/ft_core@serial', 'free_threading_315t/ft_shared_critical_suspend/ft_core@t2'), ('region_branch', 'void_'): ('scalar_algebra/branch_join_rep_duality/pr_core@serial',), ('region_jump', 'void_'): ('scalar_algebra/branch_join_rep_duality/pr_core@serial',), ('call_direct', 'i64'): ('callable_dispatch/sig_table_tuple_ret/pr_core@serial',), ('call_frame_pure', 'f64'): ('scalar_algebra/libm_frame_pure/pr_core@serial',), ('safepoint_poll', 'void_'): ('free_threading_315t/ft_compile_pinned_callee_stw/ft_core@t4', 'free_threading_315t/ft_compile_pinned_callee_stw/ft_core@serial', 'free_threading_315t/ft_compile_pinned_callee_stw/ft_core@t2'), ('deopt_continue', 'void_'): ('deopt_exceptions/strip_midlane_buffer_raii/pr_core@serial',), ('span_acquire', 'span_view'): ('strip_simd/pep3118_f64/short_64@serial',), ('span_release', 'void_'): ('strip_simd/pep3118_f64/short_64@serial',), ('stream_kernel', 'exact_acc'): ('strip_simd/pylist_int_exact_acc/pr_core@serial',), ('cast', 'i8'): ('strip_simd/pep3118_b/short_64@serial', 'strip_simd/pep3118_b/l2_4k@serial', 'strip_simd/pep3118_b/strip_256k@serial'), ('load_indexed', 'i8'): ('strip_simd/pep3118_b/short_64@serial', 'strip_simd/pep3118_b/l2_4k@serial', 'strip_simd/pep3118_b/strip_256k@serial'), ('store_indexed', 'i8'): ('strip_simd/pep3118_b/short_64@serial', 'strip_simd/pep3118_b/l2_4k@serial', 'strip_simd/pep3118_b/strip_256k@serial'), ('stream_kernel', 'i8'): ('strip_simd/pep3118_b/short_64@serial', 'strip_simd/pep3118_b/l2_4k@serial', 'strip_simd/pep3118_b/strip_256k@serial'), ('cast', 'u8'): ('strip_simd/pep3118_B/short_64@serial', 'strip_simd/pep3118_B/l2_4k@serial', 'strip_simd/pep3118_B/strip_256k@serial'), ('load_indexed', 'u8'): ('strip_simd/pep3118_B/short_64@serial', 'strip_simd/pep3118_B/l2_4k@serial', 'strip_simd/pep3118_B/strip_256k@serial'), ('store_indexed', 'u8'): ('strip_simd/pep3118_B/short_64@serial', 'strip_simd/pep3118_B/l2_4k@serial', 'strip_simd/pep3118_B/strip_256k@serial'), ('stream_kernel', 'u8'): ('strip_simd/pep3118_B/short_64@serial', 'strip_simd/pep3118_B/l2_4k@serial', 'strip_simd/pep3118_B/strip_256k@serial'), ('cast', 'i16'): ('strip_simd/pep3118_h/short_64@serial', 'strip_simd/pep3118_h/l2_4k@serial', 'strip_simd/pep3118_h/strip_256k@serial'), ('load_indexed', 'i16'): ('strip_simd/pep3118_h/short_64@serial', 'strip_simd/pep3118_h/l2_4k@serial', 'strip_simd/pep3118_h/strip_256k@serial'), ('store_indexed', 'i16'): ('strip_simd/pep3118_h/short_64@serial', 'strip_simd/pep3118_h/l2_4k@serial', 'strip_simd/pep3118_h/strip_256k@serial'), ('stream_kernel', 'i16'): ('strip_simd/pep3118_h/short_64@serial', 'strip_simd/pep3118_h/l2_4k@serial', 'strip_simd/pep3118_h/strip_256k@serial'), ('cast', 'u16'): ('strip_simd/pep3118_H/short_64@serial', 'strip_simd/pep3118_H/l2_4k@serial', 'strip_simd/pep3118_H/strip_256k@serial'), ('load_indexed', 'u16'): ('strip_simd/pep3118_H/short_64@serial', 'strip_simd/pep3118_H/l2_4k@serial', 'strip_simd/pep3118_H/strip_256k@serial'), ('store_indexed', 'u16'): ('strip_simd/pep3118_H/short_64@serial', 'strip_simd/pep3118_H/l2_4k@serial', 'strip_simd/pep3118_H/strip_256k@serial'), ('stream_kernel', 'u16'): ('strip_simd/pep3118_H/short_64@serial', 'strip_simd/pep3118_H/l2_4k@serial', 'strip_simd/pep3118_H/strip_256k@serial'), ('cast', 'i32'): ('strip_simd/pep3118_i/short_64@serial', 'strip_simd/pep3118_i/l2_4k@serial', 'strip_simd/pep3118_i/strip_256k@serial'), ('load_indexed', 'i32'): ('strip_simd/pep3118_i/short_64@serial', 'strip_simd/pep3118_i/l2_4k@serial', 'strip_simd/pep3118_i/strip_256k@serial'), ('store_indexed', 'i32'): ('strip_simd/pep3118_i/short_64@serial', 'strip_simd/pep3118_i/l2_4k@serial', 'strip_simd/pep3118_i/strip_256k@serial'), ('stream_kernel', 'i32'): ('strip_simd/pep3118_i/short_64@serial', 'strip_simd/pep3118_i/l2_4k@serial', 'strip_simd/pep3118_i/strip_256k@serial'), ('cast', 'u32'): ('strip_simd/pep3118_I/short_64@serial', 'strip_simd/pep3118_I/l2_4k@serial', 'strip_simd/pep3118_I/strip_256k@serial'), ('load_indexed', 'u32'): ('strip_simd/pep3118_I/short_64@serial', 'strip_simd/pep3118_I/l2_4k@serial', 'strip_simd/pep3118_I/strip_256k@serial'), ('store_indexed', 'u32'): ('strip_simd/pep3118_I/short_64@serial', 'strip_simd/pep3118_I/l2_4k@serial', 'strip_simd/pep3118_I/strip_256k@serial'), ('stream_kernel', 'u32'): ('strip_simd/pep3118_I/short_64@serial', 'strip_simd/pep3118_I/l2_4k@serial', 'strip_simd/pep3118_I/strip_256k@serial'), ('load_indexed', 'i64'): ('strip_simd/pep3118_q/short_64@serial', 'strip_simd/pep3118_q/l2_4k@serial', 'strip_simd/pep3118_q/strip_256k@serial'), ('store_indexed', 'i64'): ('strip_simd/pep3118_q/short_64@serial', 'strip_simd/pep3118_q/l2_4k@serial', 'strip_simd/pep3118_q/strip_256k@serial'), ('stream_kernel', 'i64'): ('strip_simd/pep3118_q/short_64@serial', 'strip_simd/pep3118_q/l2_4k@serial', 'strip_simd/pep3118_q/strip_256k@serial'), ('load_indexed', 'u64'): ('strip_simd/pep3118_Q/short_64@serial', 'strip_simd/pep3118_Q/l2_4k@serial', 'strip_simd/pep3118_Q/strip_256k@serial'), ('store_indexed', 'u64'): ('strip_simd/pep3118_Q/short_64@serial', 'strip_simd/pep3118_Q/l2_4k@serial', 'strip_simd/pep3118_Q/strip_256k@serial'), ('stream_kernel', 'u64'): ('strip_simd/pep3118_Q/short_64@serial', 'strip_simd/pep3118_Q/l2_4k@serial', 'strip_simd/pep3118_Q/strip_256k@serial'), ('cast', 'f32'): ('strip_simd/pep3118_f/short_64@serial', 'strip_simd/pep3118_f/l2_4k@serial', 'strip_simd/pep3118_f/strip_256k@serial'), ('load_indexed', 'f32'): ('strip_simd/pep3118_f/short_64@serial', 'strip_simd/pep3118_f/l2_4k@serial', 'strip_simd/pep3118_f/strip_256k@serial'), ('store_indexed', 'f32'): ('strip_simd/pep3118_f/short_64@serial', 'strip_simd/pep3118_f/l2_4k@serial', 'strip_simd/pep3118_f/strip_256k@serial'), ('stream_kernel', 'f32'): ('strip_simd/pep3118_f/short_64@serial', 'strip_simd/pep3118_f/l2_4k@serial', 'strip_simd/pep3118_f/strip_256k@serial'), ('load_indexed', 'f64'): ('strip_simd/pep3118_f32/pr_core@serial',), ('store_indexed', 'f64'): ('strip_simd/pep3118_f32/pr_core@serial',), ('stream_kernel', 'f64'): ('strip_simd/pep3118_f32/pr_core@serial',)}
 
-PRIM_OPS = ('constant', 'unary', 'binary', 'divmod_floor', 'compare', 'select', 'cast', 'unbox', 'box', 'guard_pred', 'guard_epoch', 'depend_watch', 'load_field', 'store_field', 'load_indexed', 'store_indexed', 'alloc_virt', 'commit_virt', 'retain_ref', 'release_ref', 'borrow_pin', 'critical_enter', 'critical_exit', 'region_branch', 'region_jump', 'call_direct', 'call_frame_pure', 'safepoint_poll', 'deopt_continue', 'span_acquire', 'span_release', 'stream_kernel')
-VAL_REPS = ('void_', 'bool_', 'i8', 'u8', 'i16', 'u16', 'i32', 'u32', 'i64', 'u64', 'f32', 'f64', 'obj_ref', 'exact_acc', 'span_view', 'locked_tok')
+PRIM_OPS, VAL_REPS = load_prim_schema_from_source()
 
 assert len(CASES) == len({case.id for case in CASES}) == 165
 assert {op for op, rep in PRIM_OBLIGATION_MAP} == set(PRIM_OPS)

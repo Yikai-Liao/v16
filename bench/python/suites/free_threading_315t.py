@@ -109,7 +109,12 @@ def prepare(case, seed):
     return ThreadWork(case, seed)
 
 
+def hot_targets(case, target):
+    """Return explicit hot Python functions executed by ThreadWork."""
+    return (ThreadWork.__call__, ThreadWork.chunk, callee, caller)
+
+
 def verify(case, before, after, capabilities):
     assert capabilities.abi == 'ft' and not sys._is_gil_enabled()
-    if case.number == 49 and capabilities.slice_enabled('ft_rc'):
+    if case.number == 49 and capabilities.slice_enabled('free_threading_315t'):
         assert after['rc_ops_survived'] >= 1

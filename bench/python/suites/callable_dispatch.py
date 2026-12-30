@@ -225,6 +225,25 @@ def prepare(case, seed):
     return lambda seq: dispatch(seed + seq, objects)
 
 
+def hot_targets(case, target):
+    """Return explicit hot Python functions executed by callable_dispatch cases."""
+    table = {
+        'sig_table_tuple_ret': (tuple_calls, triple),
+        'sig_table_12arg_slot4_generic': (signatures, wide),
+        'sig_table_mutual_recursion': (even, odd),
+        'staticmethod_classmethod_closure': (shapes, Base.static, Base.class_call),
+        'arity_17_fallback': (run_arity17, arity17),
+        'decorator_chain_3deep': (run_decorated, decorated_leaf),
+        'callable_dunder_call': (run_dunder_call, Base.__call__, Base.compute, E.compute, F.compute, G.compute),
+        'inline_depth_cap': (run_inline_depth, d5, d4, d3, d2, d1, d0),
+        'kwargs_bridge_call': (run_kwargs_bridge, kw_target),
+        'c_profile_c_call_fallback': (run_c_profile_c_call,),
+        'inherited_method_dedup': (dispatch, Base.compute),
+        'pic_non_self_2_4_8way': (dispatch, Base.compute, E.compute, F.compute, G.compute, H.compute),
+    }
+    return table[case.workload]
+
+
 def verify(case, before, after, capabilities):
     if case.number == 14:
         assert after['virt_commits_emitted'] == 0

@@ -24,7 +24,6 @@ jobs:
     outputs:
       run_tests: ${{ steps.classify.outputs.run_tests }}
       run_engine: ${{ steps.classify.outputs.run_engine }}
-      has_dual_abi: ${{ steps.classify.outputs.has_dual_abi }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,15 +37,6 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
-          has_dual="false"
-          if git cat-file -e "${HEAD_SHA}:bench/py315/catalog.toml" 2>/dev/null && \
-             git cat-file -e "${HEAD_SHA}:bench/py315t/catalog.toml" 2>/dev/null && \
-             git cat-file -e "${HEAD_SHA}:bench/plans/continuous.toml" 2>/dev/null && \
-             git cat-file -e "${HEAD_SHA}:bench/plans/continuous_315t.toml" 2>/dev/null; then
-            has_dual="true"
-          fi
-          echo "has_dual_abi=$has_dual" >> "$GITHUB_OUTPUT"
-
           if [ "$EVENT_NAME" != "pull_request" ]; then
             echo "run_tests=true" >> "$GITHUB_OUTPUT"
             echo "run_engine=true" >> "$GITHUB_OUTPUT"
@@ -90,7 +80,10 @@ jobs:
           )
 
           def is_doc_only(path: str) -> bool:
-              if path.startswith("docs/"):
+              # Contract, proposal, and design docs never skip test suites.
+              if path.startswith(("docs/proposals/", "docs/design/", "conformance/")):
+                  return False
+              if path.startswith("docs/") and path.endswith(".md"):
                   return True
               if "/" not in path and path.endswith(".md") and path not in ("AGENTS.md", "CLAUDE.md", ".agentic-review.md"):
                   return True
@@ -142,7 +135,9 @@ jobs:
           variant: ccache
           max-size: 1G
           key: v16-test-${{ runner.os }}-${{ runner.arch }}
-      - name: Sync uv environment & run C++ substrate + Python 3.15 suites
+      - name: Offline repo governance & boundary guard
+        run: python3 tools/repo_guard.py
+      - name: Sync uv environment & run C++ substrate + Python 3.15 + anti-cheat suites
         env:
           CC: clang
           CXX: clang++
@@ -161,14 +156,14 @@ jobs:
           esac
           JOBS=$(nproc 2>/dev/null || sysctl -n hw.ncpu)
           FETCH_DIR="${RUNNER_TEMP}/v16-fetchcontent"
-          CMAKE_ARGS="-DFETCHCONTENT_BASE_DIR=${FETCH_DIR}" uv sync --locked --no-editable
+          CMAKE_ARGS="-DFETCHCONTENT_BASE_DIR=${FETCH_DIR} -DV16_WARNINGS_AS_ERRORS=ON" uv sync --locked --no-editable
           fc_args=()
           for src_dir in "${FETCH_DIR}"/*-src; do
             [ -d "$src_dir" ] || continue
             dep=$(basename "$src_dir" -src | tr '[:lower:]' '[:upper:]')
             fc_args+=("-DFETCHCONTENT_SOURCE_DIR_${dep}=${src_dir}")
           done
-          uv run --no-sync cmake -B build -DCMAKE_BUILD_TYPE=Release ${fc_args[@]+"${fc_args[@]}"}
+          uv run --no-sync cmake -B build -DCMAKE_BUILD_TYPE=Release -DV16_WARNINGS_AS_ERRORS=ON ${fc_args[@]+"${fc_args[@]}"}
           build_targets=(test_substrate test_prim test_abi_c11 test_prim_scalar_subst test_leanker_bridge)
           for req_t in "${build_targets[@]}"; do
             if [ ! -f "cpp/tests/${req_t}.cpp" ] && [ ! -f "cpp/tests/${req_t}.c" ]; then
@@ -185,19 +180,20 @@ jobs:
             tests/test_wheel_compat.py \
             tests/test_315t_reclaim_stress.py \
             tests/test_formal_soundness.py \
-            tests/test_offline_exporters.py; do
+            tests/test_offline_exporters.py \
+            tests/test_anticheat.py; do
             test -f "$req_py"
             uv run --no-sync python "$req_py"
           done
-          if [ -f cpp/src/v16/flat_ssa/driver.cpp ]; then
-            [ ! -f tests/test_external_span_oracle.py ] || uv run --no-sync python tests/test_external_span_oracle.py
-            [ ! -f tests/test_swar_oracle.py ] || uv run --no-sync python tests/test_swar_oracle.py
-          fi
           uv run --no-sync python bench/python/worker.py
           uv run --no-sync python bench/tools/adversarial_canary.py
-          if [ ! -f cpp/src/v16/flat_ssa/driver.cpp ]; then
-            uv run --no-sync python bench/tools/audit_conformance.py --prim-spec docs/proposals/prim-architecture/prim-ir-and-abi.md --lane py315
+          uv run --no-sync python bench/tools/audit_conformance.py --lane py315
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            uv run --no-sync python bench/tools/zero_tax_veto.py
+          else
+            uv run --no-sync python bench/tools/zero_tax_veto.py --dry-run
           fi
+          uv run --no-sync python bench/tools/honest_leaderboard.py --quick
           uv run --no-sync python - << 'PY'
           import json, subprocess, sys
 
@@ -251,9 +247,47 @@ jobs:
               proc.wait(timeout=10)
           PY
 
+  test-315t:
+    needs: [scope]
+    if: needs.scope.outputs.run_tests == 'true'
+    permissions:
+      contents: read
+    name: Linux (x86_64, Python 3.15t free-threaded)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install Google Highway, Clang & ccache
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libhwy-dev clang ccache
+      - name: Sync uv Python 3.15t environment & run free-threaded suites
+        env:
+          CC: clang
+          CXX: clang++
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          FETCH_DIR="${RUNNER_TEMP}/v16-fetchcontent-315t"
+          CMAKE_ARGS="-DFETCHCONTENT_BASE_DIR=${FETCH_DIR} -DV16_WARNINGS_AS_ERRORS=ON" uv sync --locked --no-editable --python 3.15t
+          for req_py in \
+            tests/test_v16.py \
+            tests/test_wheel_compat.py \
+            tests/test_315t_reclaim_stress.py \
+            tests/test_anticheat.py; do
+            test -f "$req_py"
+            uv run --no-sync python "$req_py"
+          done
+          uv run --no-sync python bench/python/worker.py --lane py315t
+          uv run --no-sync python bench/tools/audit_conformance.py --lane py315t
+
   ci-ok:
     if: always()
-    needs: [governance, scope, test, pr-benchmarks-legacy, pr-benchmarks-py315, pr-benchmarks-py315t]
+    needs: [governance, scope, test, test-315t, pr-benchmarks-py315, pr-benchmarks-py315t]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -265,44 +299,29 @@ jobs:
           SCOPE_RESULT: ${{ needs.scope.result }}
           RUN_TESTS: ${{ needs.scope.outputs.run_tests }}
           RUN_ENGINE: ${{ needs.scope.outputs.run_engine }}
-          HAS_DUAL: ${{ needs.scope.outputs.has_dual_abi }}
           TEST_RESULT: ${{ needs.test.result }}
-          BENCH_LEG: ${{ needs.pr-benchmarks-legacy.result }}
+          TEST_315T_RESULT: ${{ needs.test-315t.result }}
           BENCH_315: ${{ needs.pr-benchmarks-py315.result }}
           BENCH_315T: ${{ needs.pr-benchmarks-py315t.result }}
           ALLOW_CUTOVER: ${{ contains(github.event.pull_request.labels.*.name, 'allow-cutover-regression') }}
         run: |
-          echo "governance=$GOV_RESULT scope=$SCOPE_RESULT run_tests=$RUN_TESTS run_engine=$RUN_ENGINE dual=$HAS_DUAL test=$TEST_RESULT bench315=$BENCH_315 bench315t=$BENCH_315T allow_cutover=$ALLOW_CUTOVER"
+          echo "governance=$GOV_RESULT scope=$SCOPE_RESULT run_tests=$RUN_TESTS run_engine=$RUN_ENGINE test=$TEST_RESULT test315t=$TEST_315T_RESULT bench315=$BENCH_315 bench315t=$BENCH_315T allow_cutover=$ALLOW_CUTOVER"
           test "$GOV_RESULT" = "success"
           test "$SCOPE_RESULT" = "success"
           if [ "$RUN_TESTS" = "true" ]; then
             test "$TEST_RESULT" = "success"
+            test "$TEST_315T_RESULT" = "success"
           else
             test "$TEST_RESULT" = "skipped"
+            test "$TEST_315T_RESULT" = "skipped"
           fi
           if [ "$EVENT_NAME" = "pull_request" ] && [ "$RUN_ENGINE" = "true" ] && [ "$ALLOW_CUTOVER" != "true" ]; then
-            if [ "$HAS_DUAL" = "true" ]; then
-              test "$BENCH_315" = "success"
-              test "$BENCH_315T" = "success"
-            else
-              test "$BENCH_LEG" = "success"
-            fi
+            test "$BENCH_315" = "success"
+            test "$BENCH_315T" = "success"
           fi
 
-  pr-benchmarks-legacy:
-    if: github.event_name == 'pull_request' && needs.scope.outputs.run_engine == 'true' && needs.scope.outputs.has_dual_abi != 'true'
-    needs: [governance, scope]
-    permissions:
-      contents: write
-      checks: write
-      pull-requests: write
-    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@main
-    with:
-      runner: ubuntu-24.04-arm
-      apt-packages: libhwy-dev util-linux
-
   pr-benchmarks-py315:
-    if: github.event_name == 'pull_request' && needs.scope.outputs.run_engine == 'true' && needs.scope.outputs.has_dual_abi == 'true'
+    if: github.event_name == 'pull_request' && needs.scope.outputs.run_engine == 'true'
     needs: [governance, scope]
     permissions:
       contents: write
@@ -318,7 +337,7 @@ jobs:
       apt-packages: libhwy-dev util-linux
 
   pr-benchmarks-py315t:
-    if: github.event_name == 'pull_request' && needs.scope.outputs.run_engine == 'true' && needs.scope.outputs.has_dual_abi == 'true'
+    if: github.event_name == 'pull_request' && needs.scope.outputs.run_engine == 'true'
     needs: [governance, scope]
     permissions:
       contents: write
@@ -333,18 +352,8 @@ jobs:
       lane: py315t
       apt-packages: libhwy-dev util-linux
 
-  main-benchmarks-legacy:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.scope.outputs.has_dual_abi != 'true'
-    needs: [governance, scope]
-    permissions:
-      contents: write
-    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@main
-    with:
-      runner: ubuntu-24.04-arm
-      apt-packages: libhwy-dev util-linux
-
   main-benchmarks-py315:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.scope.outputs.has_dual_abi == 'true'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [governance, scope]
     permissions:
       contents: write
@@ -359,7 +368,7 @@ jobs:
       apt-packages: libhwy-dev util-linux
 
   main-benchmarks-py315t:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.scope.outputs.has_dual_abi == 'true'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [governance, scope]
     permissions:
       contents: write

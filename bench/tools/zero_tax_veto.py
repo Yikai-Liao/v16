@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+"""31 same-core AB/BA cold-path pairs with exact binomial CI99 veto."""
+
 import argparse
 import json
 import math
@@ -9,8 +11,17 @@ import subprocess
 import sys
 import time
 
+REQUIRED_ZERO_TAX_KEYS = (
+    'compiled_fns',
+    'compiled_functions',
+    'tracked_functions',
+    'fn_meta_allocs',
+    'unit_allocs',
+)
+
 
 def summarize(ratios):
+    """Compute median and exact two-sided ~99% binomial confidence interval bounds."""
     if len(ratios) < 10 or any(not math.isfinite(x) or x <= 0 for x in ratios):
         raise ValueError('expected at least 10 positive finite paired ratios')
     values = sorted(ratios)
@@ -31,6 +42,7 @@ def summarize(ratios):
 
 
 def measure(workload, enabled, batch, cpu):
+    """Measure one cold-path batch while forbidding lazy compilation before or during timing."""
     if cpu is not None:
         os.sched_setaffinity(0, {cpu})
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'python'))
@@ -41,21 +53,25 @@ def measure(workload, enabled, batch, cpu):
         v16.enable(warmup=2)
     else:
         v16.disable()
-    fn(1)
     before = v16.stats()
+    fn(1)
     start = time.perf_counter_ns()
     for i in range(batch):
         result = fn(i + 1)
     elapsed = time.perf_counter_ns() - start
     after = v16.stats()
     if enabled:
-        for key in ('compiled_fns', 'compiled_functions', 'fn_meta_live', 'tracked_functions'):
-            if key in after:
-                assert after[key] == before[key], key
+        for key in REQUIRED_ZERO_TAX_KEYS:
+            if key not in before:
+                raise KeyError(f'zero_tax_veto missing required pre-call stats key: {key!r}')
+            if key not in after:
+                raise KeyError(f'zero_tax_veto missing required post-call stats key: {key!r}')
+            assert after[key] == before[key], (key, before[key], after[key])
     return {'ns': elapsed / batch, 'result': result}
 
 
 def main():
+    """CLI entry point for 31-pair zero-tax cold-path regression gate."""
     parser = argparse.ArgumentParser(description='31 same-core AB/BA cold-path pairs; exact binomial CI99 veto')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--cpu', type=int)
@@ -69,8 +85,15 @@ def main():
         print(json.dumps(measure(args.sample, args.enabled, args.batch, args.cpu)))
         return 0
     if args.dry_run:
-        print(json.dumps({'dry_run': True, 'pairs': 31, 'order': 'AB/BA', 'median_max': 1.005,
-                          'ci99_high_max': 1.015, 'excluded_from_positive_geomean': True}))
+        print(json.dumps({
+            'dry_run': True,
+            'pairs': 31,
+            'order': 'AB/BA',
+            'median_max': 1.005,
+            'ci99_high_max': 1.015,
+            'required_stats_keys': list(REQUIRED_ZERO_TAX_KEYS),
+            'excluded_from_positive_geomean': True,
+        }))
         return 0
     if not hasattr(os, 'sched_setaffinity'):
         parser.error('same-core timing requires sched_setaffinity')
