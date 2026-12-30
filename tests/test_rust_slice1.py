@@ -174,14 +174,21 @@ class TestRustSlice1B(unittest.TestCase):
         self.assertGreaterEqual(_v16.stats()["watcher_invalidations"], inv0 + 3)
 
     def test_modify_defaults_and_modify_code_invalidation(self) -> None:
-        def f_def(a: int, b: int = 1) -> int:
+        def f_def(a: int, b: int) -> int:
             return a + b
 
-        self.assertEqual(f_def(5), 6)
+        self.assertEqual(f_def(5, 1), 6)
+        assert_native_witness(self, _v16.inspect(f_def), "f_def")
+        inv0 = _v16.stats()["watcher_invalidations"]
         f_def.__defaults__ = (100,)
         self.assertEqual(f_def(5), 105)
         self.assertEqual(f_def(-9223372036854775808), -9223372036854775708)
         self.assertEqual(f_def((1 << 62) - 1), (1 << 62) + 99)
+        # INTENTIONALLY_UNCOMPILABLE: invalidated after __defaults__ mutation
+        self.assertFalse(_v16.inspect(f_def)["compiled"])
+        self.assertGreaterEqual(_v16.stats()["watcher_invalidations"], inv0 + 1)
+        f_def.__defaults__ = None
+        self.assertEqual(f_def(5, 1), 6)
 
         def f_code(a: int, b: int) -> int:
             return a + b

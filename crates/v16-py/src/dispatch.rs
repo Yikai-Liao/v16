@@ -459,7 +459,7 @@ pub fn compile_func_with_types(
         arg_types,
         canon,
         CompileBudget::default(),
-        &island::dict_get_borrowed,
+        &island::dict_get_owned,
         &mut watch_hook,
         &island::py_bool_val,
         &island::py_is_none,
@@ -549,7 +549,7 @@ pub fn compile_dry_run_func(
         &arg_types,
         canon,
         CompileBudget::default(),
-        &island::dict_get_borrowed,
+        &island::dict_get_owned,
         &mut noop_watch,
         &island::py_bool_val,
         &island::py_is_none,
@@ -569,6 +569,15 @@ pub fn compile_dry_run_func(
 pub fn dry_run_func(py: Python<'_>, func: *mut ffi::PyObject, arch: TargetArch) -> Result<(usize, Vec<String>), String> {
     let res = compile_dry_run_func(py, func, ptr::null_mut(), arch)?;
     Ok((res.code_bytes, res.asm))
+}
+
+fn non_hook_vc(vc: VectorcallFn) -> VectorcallFn {
+    let hook: VectorcallFn = Some(vectorcall_entry);
+    if vc.map(|p| p as usize) == hook.map(|p| p as usize) {
+        island::fn_stock_vectorcall()
+    } else {
+        vc.or_else(island::fn_stock_vectorcall)
+    }
 }
 
 fn call_orig(vc: VectorcallFn, func: *mut ffi::PyObject, args: *const *mut ffi::PyObject, nargsf: usize, kwnames: *mut ffi::PyObject) -> *mut ffi::PyObject {
@@ -927,22 +936,6 @@ extern "C" fn dict_watcher_cb(event: u32, dict: *mut ffi::PyObject, key_obj: *mu
     })
 }
 
-fn collect_dict_functions(py: Python<'_>, dict: *mut ffi::PyObject, out: &mut Vec<Py<PyAny>>) {
-    if dict.is_null() { return; }
-    // SAFETY: Walks `dict` synchronously without mutating it and retains strong refs in `out`.
-    unsafe {
-        if ffi::PyDict_Check(dict) == 0 { return; }
-        let mut pos: ffi::Py_ssize_t = 0;
-        let mut k: *mut ffi::PyObject = ptr::null_mut();
-        let mut v: *mut ffi::PyObject = ptr::null_mut();
-        while ffi::PyDict_Next(dict, &mut pos, &mut k, &mut v) != 0 {
-            if ffi::PyFunction_Check(v) != 0 {
-                out.push(Bound::from_borrowed_ptr(py, v).unbind());
-            }
-        }
-    }
-}
-
 pub fn enable(
     py: Python<'_>,
     warmup: u64,
@@ -973,29 +966,16 @@ pub fn enable(
         }
     }
 
-    let mut to_attach: Vec<Py<PyAny>> = Vec::new();
-    collect_dict_functions(py, caller_globals, &mut to_attach);
-
-    let mut modules: Vec<Py<PyAny>> = Vec::new();
-    // SAFETY: `PyImport_GetModuleDict` returns the borrowed `sys.modules` dict; we retain strong
-    // module refs before walking each module's `__dict__` outside any `V16Mutex`.
-    unsafe {
-        let mod_dict = ffi::PyImport_GetModuleDict();
-        if !mod_dict.is_null() && ffi::PyDict_Check(mod_dict) != 0 {
-            let mut pos: ffi::Py_ssize_t = 0;
-            let mut k: *mut ffi::PyObject = ptr::null_mut();
-            let mut v: *mut ffi::PyObject = ptr::null_mut();
-            while ffi::PyDict_Next(mod_dict, &mut pos, &mut k, &mut v) != 0 {
-                if ffi::PyModule_Check(v) != 0 {
-                    modules.push(Bound::from_borrowed_ptr(py, v).unbind());
-                }
+    let mut to_attach: Vec<Bound<'_, PyAny>> = Vec::new();
+    if let Some(fns) = island::dict_snapshot_functions(py, caller_globals) {
+        to_attach.extend(fns.iter());
+    }
+    if let Some(modules) = island::sys_modules_snapshot(py) {
+        for m in modules.iter() {
+            if let Some(fns) = island::module_snapshot_functions(py, m.as_ptr()) {
+                to_attach.extend(fns.iter());
             }
         }
-    }
-    for m in modules {
-        // SAFETY: `m` is an owned strong ref verified with `PyModule_Check`.
-        let md = unsafe { ffi::PyModule_GetDict(m.as_ptr()) };
-        collect_dict_functions(py, md, &mut to_attach);
     }
     for f in to_attach {
         attach_function(py, f.as_ptr());
@@ -1047,11 +1027,7 @@ pub fn begin_verify(py: Python<'_>, func: *mut ffi::PyObject) -> u64 {
                 .and_then(|c| island::code_meta(py, c.as_ptr()))
                 .is_some_and(|m| crate::lifter::is_scalar_candidate(&m))
     };
-    let orig = if prev_vc.map(|p| p as usize) == hook.map(|p| p as usize) {
-        island::fn_stock_vectorcall()
-    } else {
-        prev_vc.or_else(island::fn_stock_vectorcall)
-    };
+    let orig = non_hook_vc(prev_vc);
     let (had_record, prev_uncompilable, inserted) = {
         let mut reg = engine().registry.lock();
         if let Some(r) = reg.get_mut(&key) {
@@ -1112,7 +1088,7 @@ pub fn end_verify(func: *mut ffi::PyObject, token: u64) {
 
 fn ensure_record(func: *mut ffi::PyObject) -> u64 {
     let key = func as usize;
-    let orig = island::fn_get_vectorcall(func).or_else(island::fn_stock_vectorcall);
+    let orig = non_hook_vc(island::fn_get_vectorcall(func));
     let (epoch, inserted) = {
         let mut reg = engine().registry.lock();
         if let Some(rec) = reg.get(&key) {
@@ -1160,15 +1136,32 @@ pub fn compile_explicit(py: Python<'_>, func: *mut ffi::PyObject) -> bool {
 }
 
 pub fn call_explicit(py: Python<'_>, func: *mut ffi::PyObject, call_args: *mut ffi::PyObject) -> *mut ffi::PyObject {
-    let fallback = || {
+    let key = func as usize;
+    let fallback = |orig_vc: VectorcallFn| {
         assert_unlocked();
-        // SAFETY: `func` and `call_args` are live borrowed Python objects outside locks.
-        unsafe { ffi::PyObject_CallObject(func, call_args) }
+        let vc = non_hook_vc(orig_vc);
+        // SAFETY: `call_args` is a live `PyTuple*` of length `nargs`; dispatch directly through
+        // the unhooked `orig_vc` (falling back to stock vectorcall) without re-entering our hook.
+        unsafe {
+            let nargs = ffi::PyTuple_Size(call_args) as usize;
+            let mut stack_buf = [ptr::null_mut(); 8];
+            let mut heap_buf: Vec<*mut ffi::PyObject>;
+            let slice: &mut [*mut ffi::PyObject] = if nargs <= stack_buf.len() {
+                &mut stack_buf[..nargs]
+            } else {
+                heap_buf = vec![ptr::null_mut(); nargs];
+                &mut heap_buf[..]
+            };
+            for (i, slot) in slice.iter_mut().enumerate() {
+                *slot = ffi::PyTuple_GetItem(call_args, i as isize);
+            }
+            call_orig(vc, func, slice.as_ptr(), nargs, ptr::null_mut())
+        }
     };
     if engine().disable_depth.load(Ordering::Acquire) != 0 {
-        return fallback();
+        let recorded = engine().registry.lock().get(&key).and_then(|r| r.orig_vc);
+        return fallback(recorded.or_else(|| island::fn_get_vectorcall(func)));
     }
-    let key = func as usize;
     let needs_compile = engine()
         .registry
         .lock()
@@ -1194,21 +1187,22 @@ pub fn call_explicit(py: Python<'_>, func: *mut ffi::PyObject, call_args: *mut f
             }
         }
     }
-    let (comp, stale_dropped) = {
+    let (comp, stale_dropped, orig_vc) = {
         let mut reg = engine().registry.lock();
         let Some(r) = reg.get_mut(&key) else {
             drop(reg);
-            return fallback();
+            return fallback(island::fn_get_vectorcall(func));
         };
+        let orig_vc = non_hook_vc(r.orig_vc);
         let dropped = retire_stale_specs(r);
         if dropped > 0 {
             engine().stat_invalidations.fetch_add(dropped as u64, Ordering::Relaxed);
             r.stock_fallbacks += 1;
-            (None, true)
+            (None, true, orig_vc)
         } else if inferred.len() == nargs {
-            (r.specs.iter().find(|s| s.param_types == inferred).cloned(), false)
+            (r.specs.iter().find(|s| s.param_types == inferred).cloned(), false, orig_vc)
         } else {
-            (None, false)
+            (None, false, orig_vc)
         }
     };
     let Some(comp) = comp else {
@@ -1217,7 +1211,7 @@ pub fn call_explicit(py: Python<'_>, func: *mut ffi::PyObject, call_args: *mut f
         {
             r.stock_fallbacks += 1;
         }
-        return fallback();
+        return fallback(orig_vc);
     };
     let mut raw = [0u64; 8];
     for (i, &ty) in comp.param_types.iter().enumerate() {
@@ -1227,7 +1221,7 @@ pub fn call_explicit(py: Python<'_>, func: *mut ffi::PyObject, call_args: *mut f
             Some(bits) => raw[i] = bits,
             None => {
                 if let Some(r) = engine().registry.lock().get_mut(&key) { r.stock_fallbacks += 1; }
-                return fallback();
+                return fallback(orig_vc);
             }
         }
     }
@@ -1235,7 +1229,7 @@ pub fn call_explicit(py: Python<'_>, func: *mut ffi::PyObject, call_args: *mut f
         Ok(obj) => obj,
         Err(deopt) => {
             if !deopt && let Some(r) = engine().registry.lock().get_mut(&key) { r.stock_fallbacks += 1; }
-            fallback()
+            fallback(orig_vc)
         }
     }
 }

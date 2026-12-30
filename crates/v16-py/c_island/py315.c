@@ -517,3 +517,50 @@ int v16_is_builtin_int(PyObject *obj) {
 int v16_is_builtin_float(PyObject *obj) {
     return obj == (PyObject *)&PyFloat_Type;
 }
+
+PyObject *v16_dict_get_item_ref(PyObject *dict, PyObject *key) {
+    if (dict == NULL || key == NULL || !PyDict_Check(dict) || !PyUnicode_CheckExact(key)) {
+        return NULL;
+    }
+    PyObject *val = NULL;
+    const int rc = PyDict_GetItemRef(dict, key, &val);
+    if (rc > 0) {
+        return val;
+    }
+    if (rc < 0) {
+        PyErr_Clear();
+    }
+    return NULL;
+}
+
+PyObject *v16_dict_snapshot_values(PyObject *dict, uint32_t filter_kind) {
+    if (dict == NULL || !PyDict_Check(dict)) {
+        return NULL;
+    }
+    PyObject *list = PyList_New(0);
+    if (list == NULL) {
+        PyErr_Clear();
+        return NULL;
+    }
+    Py_ssize_t pos = 0;
+    PyObject *k = NULL;
+    PyObject *v = NULL;
+    int ok = 1;
+    Py_BEGIN_CRITICAL_SECTION(dict);
+    while (PyDict_Next(dict, &pos, &k, &v)) {
+        const int match = (filter_kind == V16_SNAP_FUNCTIONS)
+            ? PyFunction_Check(v)
+            : (filter_kind == V16_SNAP_MODULES ? PyModule_Check(v) : 0);
+        if (match && PyList_Append(list, v) < 0) {
+            PyErr_Clear();
+            ok = 0;
+            break;
+        }
+    }
+    Py_END_CRITICAL_SECTION();
+    if (!ok) {
+        Py_DECREF(list);
+        return NULL;
+    }
+    return list;
+}

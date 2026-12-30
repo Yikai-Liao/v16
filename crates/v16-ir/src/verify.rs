@@ -264,19 +264,23 @@ pub fn guards_in_loops(graph: &PrimGraph) -> u64 {
         for (to, _) in term_succs(&blk.term) {
             let h = to.index();
             if h == u || strictly_dom(&idom, h, u) {
-                in_loop[h] = true;
+                let mut vis = vec![false; nb];
+                vis[h] = true;
                 let mut stack = Vec::new();
-                if u != h && !in_loop[u] {
-                    in_loop[u] = true;
+                if u != h {
+                    vis[u] = true;
                     stack.push(u);
                 }
                 while let Some(x) = stack.pop() {
                     for &p in &preds[x] {
-                        if !in_loop[p] {
-                            in_loop[p] = true;
+                        if !vis[p] {
+                            vis[p] = true;
                             stack.push(p);
                         }
                     }
+                }
+                for (dst, src) in in_loop.iter_mut().zip(vis) {
+                    *dst |= src;
                 }
             }
         }

@@ -11,7 +11,6 @@ use gimli::write::{
 use v16_ir::PrologueCfi;
 
 use crate::PoolError;
-use crate::os_wx::current_pid;
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 unsafe extern "C" {
@@ -121,11 +120,9 @@ pub fn build_eh_frame_bytes(
     Ok(bytes)
 }
 
-/// Pinned `.eh_frame` registration deregistered automatically on drop (if `owner_pid` matches).
+/// Pinned `.eh_frame` registration deregistered automatically on drop.
 pub(crate) struct RegisteredEhFrame {
     bytes: Box<[u8]>,
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-    owner_pid: libc::pid_t,
 }
 
 impl RegisteredEhFrame {
@@ -135,11 +132,7 @@ impl RegisteredEhFrame {
         prologue_cfi: Option<&PrologueCfi>,
     ) -> Result<Self, PoolError> {
         let bytes = build_eh_frame_bytes(rx_addr, code_len, prologue_cfi)?.into_boxed_slice();
-        let rec = Self {
-            bytes,
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-            owner_pid: current_pid(),
-        };
+        let rec = Self { bytes };
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
         {
             let handle = rec.handle_ptr()?;
@@ -183,11 +176,10 @@ impl RegisteredEhFrame {
 impl Drop for RegisteredEhFrame {
     fn drop(&mut self) {
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-        if current_pid() == self.owner_pid
-            && let Ok(handle) = self.handle_ptr()
-        {
+        if let Ok(handle) = self.handle_ptr() {
             // SAFETY: `handle` equals the exact pointer passed to `__register_frame` in this
-            // process and `self.bytes` remains alive until after this call returns.
+            // address space (inherited COW across `fork()`) and `self.bytes` stays alive until
+            // after this call returns.
             unsafe {
                 __deregister_frame(handle);
             }

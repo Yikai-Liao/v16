@@ -347,6 +347,66 @@ mod tests {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn run_jit_backtrace_probe(pool: &CodePool) -> Result<(Arc<CodeUnit>, i32, Vec<usize>, usize), PoolError> {
+        const _URC_NO_REASON: libc::c_int = 0;
+        unsafe extern "C" {
+            fn _Unwind_Backtrace(
+                trace: extern "C" fn(*mut c_void, *mut c_void) -> libc::c_int,
+                trace_arg: *mut c_void,
+            ) -> libc::c_int;
+            fn _Unwind_GetIP(context: *mut c_void) -> usize;
+        }
+        thread_local! {
+            static CAPTURED_IPS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        struct TraceState {
+            ips: Vec<usize>,
+        }
+        extern "C" fn collect_ip(ctx: *mut c_void, arg: *mut c_void) -> libc::c_int {
+            // SAFETY: `_Unwind_Backtrace` passes valid context and our `&mut TraceState`.
+            unsafe {
+                let ip = _Unwind_GetIP(ctx);
+                (&mut *arg.cast::<TraceState>()).ips.push(ip);
+            }
+            _URC_NO_REASON
+        }
+        extern "C" fn helper() -> i32 {
+            let mut state = TraceState { ips: Vec::new() };
+            // SAFETY: `collect_ip` matches the libgcc/libunwind callback ABI.
+            unsafe {
+                _Unwind_Backtrace(collect_ip, (&mut state as *mut TraceState).cast());
+            }
+            CAPTURED_IPS.with(|cell| *cell.borrow_mut() = state.ips);
+            1337
+        }
+        #[inline(never)]
+        fn call_jit(entry: *const u8) -> i32 {
+            // SAFETY: Caller keeps the backing `Arc<CodeUnit>` alive across the call.
+            let f: extern "C" fn() -> i32 = unsafe { std::mem::transmute(entry) };
+            std::hint::black_box(f())
+        }
+
+        // push rbp; mov rbp, rsp; sub rsp, 16; movabs rax, helper; call rax; add rsp, 16; pop rbp; ret
+        let helper_addr = helper as *const () as u64;
+        let mut code = Vec::with_capacity(26);
+        code.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x10, 0x48, 0xB8]);
+        code.extend_from_slice(&helper_addr.to_le_bytes());
+        code.extend_from_slice(&[0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x10, 0x5D, 0xC3]);
+        assert_eq!(code.len(), 26);
+
+        let prolog = PrologueCfi {
+            frame_size: 24,
+            cfa_reg: Some(6), // DWARF RBP
+            saved_regs: vec![SavedReg { dwarf_reg: 6, cfa_offset: -16 }],
+            prolog_end_offset: 8,
+        };
+        let unit = pool.allocate(&code, Some(prolog), None)?;
+        let rv = call_jit(unit.rx_ptr());
+        let ips = CAPTURED_IPS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        Ok((unit, rv, ips, call_jit as *const () as usize))
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn fork_child_drop_does_not_corrupt_parent_rx() {
         let code: [u8; 6] = [0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]; // mov eax, 42; ret
@@ -359,24 +419,45 @@ mod tests {
         let func: extern "C" fn() -> i32 = unsafe { std::mem::transmute(guard.rx_ptr()) };
         assert_eq!(func(), 42);
         let expected_hash = fnv1a_64(unit.code_bytes());
+        let parent_rx_addr = unit.rx_ptr() as usize;
+        let eh_len = unit.eh_frame_bytes().len();
 
-        // SAFETY: Single-threaded section of this test; child only uses async-safe/fresh objects
-        // and exits immediately via `_exit`.
+        // SAFETY: Child only touches fresh/COW objects and terminates via `_exit`.
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
             drop(unit);
             drop(pool);
-            let child_code: [u8; 6] = [0xB8, 0x63, 0x00, 0x00, 0x00, 0xC3]; // mov eax, 99; ret
-            let Ok(child_unit) = CodePool::new().allocate(&child_code, None, None) else {
-                // SAFETY: Immediate child termination on error.
+            // Child must unmap its inherited VMA rather than leaking it.
+            if find_writable_aliases_for(parent_rx_addr).is_ok() {
+                // SAFETY: Immediate child termination on leaked VMA.
+                unsafe { libc::_exit(4) };
+            }
+            // Spray matching-size allocations to overwrite freed `.eh_frame` bytes.
+            let spray: Vec<Box<[u8]>> = (0..256)
+                .map(|_| vec![0xFFu8; eh_len].into_boxed_slice())
+                .collect();
+            std::hint::black_box(&spray);
+            // Exercise DWARF exception unwinding (`_Unwind_RaiseException`) after deregistration.
+            let unwound = std::panic::catch_unwind(|| {
+                std::panic::resume_unwind(Box::new("fork-child-unwind"));
+            });
+            if unwound.is_ok() {
+                // SAFETY: Immediate child termination on missing unwind.
+                unsafe { libc::_exit(5) };
+            }
+            // Exercise `_Unwind_Backtrace` across a freshly allocated child JIT frame.
+            let child_pool = CodePool::new();
+            let Ok((child_unit, rv, ips, _)) = run_jit_backtrace_probe(&child_pool) else {
+                // SAFETY: Immediate child termination on allocation error.
                 unsafe { libc::_exit(2) };
             };
-            // SAFETY: `child_code` obeys SysV `extern "C" fn() -> i32` and `child_unit` is live.
-            let child_fn: extern "C" fn() -> i32 =
-                unsafe { std::mem::transmute(child_unit.rx_ptr()) };
-            let ok = child_fn() == 99;
+            let c_start = child_unit.rx_ptr() as usize;
+            let c_end = c_start + child_unit.len();
+            let ok = rv == 1337 && ips.iter().any(|&ip| ip > c_start && ip <= c_end);
             drop(child_unit);
+            drop(child_pool);
+            drop(spray);
             // SAFETY: Terminates forked child without flushing parent test buffers.
             unsafe { libc::_exit(if ok { 0 } else { 3 }) };
         }
@@ -399,81 +480,12 @@ mod tests {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn live_unwind_backtrace_walks_jit_frame_with_prologue() {
-        const _URC_NO_REASON: libc::c_int = 0;
-        unsafe extern "C" {
-            fn _Unwind_Backtrace(
-                trace: extern "C" fn(*mut c_void, *mut c_void) -> libc::c_int,
-                trace_arg: *mut c_void,
-            ) -> libc::c_int;
-            fn _Unwind_GetIP(context: *mut c_void) -> usize;
-        }
-
-        struct TraceState {
-            ips: Vec<usize>,
-        }
-
-        extern "C" fn collect_ip(ctx: *mut c_void, arg: *mut c_void) -> libc::c_int {
-            // SAFETY: `_Unwind_Backtrace` passes valid context and our `&mut TraceState`.
-            unsafe {
-                let ip = _Unwind_GetIP(ctx);
-                let state = &mut *arg.cast::<TraceState>();
-                state.ips.push(ip);
-            }
-            _URC_NO_REASON
-        }
-
-        static CAPTURED_IPS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-
-        extern "C" fn helper() -> i32 {
-            let mut state = TraceState { ips: Vec::new() };
-            // SAFETY: `collect_ip` matches the libgcc/libunwind callback ABI.
-            unsafe {
-                _Unwind_Backtrace(collect_ip, (&mut state as *mut TraceState).cast());
-            }
-            *CAPTURED_IPS.lock().unwrap_or_else(|e| e.into_inner()) = state.ips;
-            1337
-        }
-
-        #[inline(never)]
-        fn call_jit(entry: *const u8) -> i32 {
-            // SAFETY: Caller keeps the backing `Arc<CodeUnit>` alive across the call.
-            let f: extern "C" fn() -> i32 = unsafe { std::mem::transmute(entry) };
-            std::hint::black_box(f())
-        }
-
-        // push rbp; mov rbp, rsp; sub rsp, 16; movabs rax, helper; call rax; add rsp, 16; pop rbp; ret
-        let helper_addr = helper as *const () as u64;
-        let mut code = Vec::with_capacity(26);
-        code.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x10]);
-        code.extend_from_slice(&[0x48, 0xB8]);
-        code.extend_from_slice(&helper_addr.to_le_bytes());
-        code.extend_from_slice(&[0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x10, 0x5D, 0xC3]);
-        assert_eq!(code.len(), 26);
-
-        let prolog = PrologueCfi {
-            frame_size: 24,
-            cfa_reg: Some(6), // DWARF RBP
-            saved_regs: vec![SavedReg {
-                dwarf_reg: 6,
-                cfa_offset: -16,
-            }],
-            prolog_end_offset: 8,
-        };
-
         let pool = CodePool::new();
-        let unit = pool
-            .allocate(&code, Some(prolog), None)
-            .expect("allocate jit frame");
+        let (unit, rv, ips, call_jit_addr) =
+            run_jit_backtrace_probe(&pool).expect("allocate jit frame");
+        assert_eq!(rv, 1337);
         let jit_start = unit.rx_ptr() as usize;
         let jit_end = jit_start + unit.len();
-
-        let rv = call_jit(unit.rx_ptr());
-        assert_eq!(rv, 1337);
-
-        let ips = CAPTURED_IPS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
         let jit_idx = ips
             .iter()
             .position(|&ip| ip > jit_start && ip <= jit_end)
@@ -484,7 +496,6 @@ mod tests {
             .get(jit_idx + 1)
             .copied()
             .expect("expected Rust caller frame immediately above JIT frame");
-        let call_jit_addr = call_jit as *const () as usize;
         assert!(
             caller_ip >= call_jit_addr && caller_ip < call_jit_addr + 4096,
             "unexpected caller IP {caller_ip:#x} (expected near call_jit {call_jit_addr:#x}); trace={ips:#x?}"

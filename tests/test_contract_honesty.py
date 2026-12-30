@@ -175,6 +175,56 @@ class TestContractHonesty(unittest.TestCase):
         self.assertEqual(fn(2), 11)
         self.assertGreaterEqual(_V16.inspect(fn)["stock_fallbacks"], 1)
 
+    def test_nested_while_loop_guard_before_inner_loop_counts_guards_in_loop(self) -> None:
+        def nested_guard(n: int, a: int, b: int) -> float:
+            acc = 0.0
+            i = 0
+            while i < n:
+                acc += a / b
+                j = 0
+                while j < n:
+                    acc += j
+                    j += 1
+                i += 1
+            return acc
+
+        expected = sum((7 / 2) + sum(range(4)) for _ in range(4))
+        self.assertAlmostEqual(nested_guard(4, 7, 2), expected)
+        self.assertAlmostEqual(nested_guard(4, 7, 2), expected)
+        info = _V16.inspect(nested_guard)
+        assert_native_witness(self, info, label="nested_guard")
+        self.assertGreater(info["guards_in_loop"], 0, f"expected guards_in_loop > 0: {info}")
+
+    def test_explicit_call_under_enable_single_deopt_and_fallback_telemetry(self) -> None:
+        call_fn = getattr(_V16, "call", None) or getattr(getattr(_V16, "_v16", None), "call", None)
+        self.assertIsNotNone(call_fn, "expected v16._v16.call")
+
+        def ovf_add(a: int, b: int) -> int:
+            return a + b
+
+        self.assertEqual(call_fn(ovf_add, 3, 4), 7)
+        info0 = _V16.inspect(ovf_add)
+        assert_native_witness(self, info0, label="ovf_add_warm")
+        self.assertTrue(info0["vectorcall_bound"], f"ovf_add must be hooked under enable(): {info0}")
+        d0 = info0["deopt_exits"]
+        sf0 = info0["stock_fallbacks"]
+
+        # Single overflow call under enable(warmup=1) must increment deopt_exits by exactly 1.
+        res_ovf = call_fn(ovf_add, 2**62, 2**62)
+        self.assertEqual(res_ovf, 2**63)
+        self.assertIs(type(res_ovf), int)
+        info1 = _V16.inspect(ovf_add)
+        self.assertEqual(info1["deopt_exits"] - d0, 1, f"double deopt telemetry: {info1}")
+        self.assertEqual(info1["stock_fallbacks"] - sf0, 0, f"unexpected fallback on deopt: {info1}")
+
+        # Single bool fallback call under enable(warmup=1) must increment stock_fallbacks by exactly 1.
+        res_bool = call_fn(ovf_add, True, False)
+        self.assertEqual(res_bool, 1)
+        self.assertIs(type(res_bool), int)
+        info2 = _V16.inspect(ovf_add)
+        self.assertEqual(info2["stock_fallbacks"] - sf0, 1, f"double fallback telemetry: {info2}")
+        self.assertEqual(info2["deopt_exits"] - d0, 1, f"unexpected deopt on bool fallback: {info2}")
+
 
 if __name__ == "__main__":
     unittest.main()

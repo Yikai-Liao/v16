@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use pyo3::ffi;
-use pyo3::{Py, PyAny, Python};
+use pyo3::{Bound, Py, PyAny, Python};
 use v16_ir::{
     BinaryOp, BlockId, CmpPred, Math1, Math2, PrimGraph, Terminator, UnaryOp, ValType, ValueId,
     guards_in_loops, verify_graph,
@@ -260,6 +260,7 @@ fn map_binop(op: CanonBinOp) -> Result<BinaryOp, LiftErr> {
 }
 
 struct LiftCtx<'a, 'py> {
+    py: Python<'py>,
     meta: &'a CodeMeta<'py>,
     budget: CompileBudget,
     insns: Vec<CanonicalInstr>,
@@ -268,7 +269,7 @@ struct LiftCtx<'a, 'py> {
     globals_dict: *mut ffi::PyObject,
     builtins_dict: *mut ffi::PyObject,
     canon: &'a CanonicalBuiltins,
-    dict_lookup: &'a dyn Fn(*mut ffi::PyObject, *mut ffi::PyObject) -> Option<*mut ffi::PyObject>,
+    dict_lookup: &'a dyn Fn(Python<'py>, *mut ffi::PyObject, *mut ffi::PyObject) -> Option<Bound<'py, PyAny>>,
     watch_key: &'a mut dyn FnMut(*mut ffi::PyObject, *mut ffi::PyObject) -> Result<(Arc<AtomicU64>, u64), String>,
     is_bool_obj: &'a dyn Fn(*mut ffi::PyObject) -> Option<bool>,
     is_none_obj: &'a dyn Fn(*mut ffi::PyObject) -> bool,
@@ -546,18 +547,19 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             .name_at(name_idx)
             .ok_or_else(|| LiftErr::Structural("global name OOB".into()))?;
         self.watch_dict_key(self.globals_dict, name)?;
-        let obj = match (self.dict_lookup)(self.globals_dict, name) {
+        let obj = match (self.dict_lookup)(self.py, self.globals_dict, name) {
             Some(o) => o,
             None => {
                 self.watch_dict_key(self.builtins_dict, name)?;
-                (self.dict_lookup)(self.builtins_dict, name)
+                (self.dict_lookup)(self.py, self.builtins_dict, name)
                     .ok_or_else(|| self.unsupported_global("global not found"))?
             }
         };
-        let p = obj as usize;
+        let raw = obj.as_ptr();
+        let p = raw as usize;
         if p == self.canon.abs_ptr() && p != 0 {
             Ok((StackShape::Builtin(BuiltinKind::Abs), StackVals::None))
-        } else if let Some(b) = island::classify_builtin(obj) {
+        } else if let Some(b) = island::classify_builtin(raw) {
             Ok((
                 StackShape::Builtin(match b {
                     island::BuiltinType::Int => BuiltinKind::Int,
@@ -569,13 +571,13 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         } else if p == self.canon.math_mod_ptr() && p != 0 {
             Ok((StackShape::MathMod, StackVals::None))
         } else if !push_null {
-            if let Some(i) = island::unbox_i64_exact(obj) {
+            if let Some(i) = island::unbox_i64_exact(raw) {
                 let v = self.graph.const_i64(bb, i);
                 Ok((StackShape::Val(ValType::I64), StackVals::One(v)))
-            } else if let Some(f) = island::unbox_f64_exact(obj) {
+            } else if let Some(f) = island::unbox_f64_exact(raw) {
                 let v = self.graph.const_f64(bb, f);
                 Ok((StackShape::Val(ValType::F64), StackVals::One(v)))
-            } else if let Some(b) = (self.is_bool_obj)(obj) {
+            } else if let Some(b) = (self.is_bool_obj)(raw) {
                 let v = self.graph.const_bool(bb, b);
                 Ok((StackShape::Val(ValType::Bool), StackVals::One(v)))
             } else {
@@ -788,9 +790,9 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                     let name = self.meta.name_at(name_idx).ok_or_else(|| s_err("attr name OOB"))?;
                     let math_dict = self.canon.math_dict_ptr();
                     self.watch_dict_key(math_dict, name)?;
-                    let attr = (self.dict_lookup)(math_dict, name)
+                    let attr = (self.dict_lookup)(self.py, math_dict, name)
                         .ok_or_else(|| self.unsupported_global("math attr missing"))?;
-                    let mf = MathFn::from_ptr(attr as usize, self.canon)
+                    let mf = MathFn::from_ptr(attr.as_ptr() as usize, self.canon)
                         .ok_or_else(|| self.unsupported_global("unsupported math attr"))?;
                     frame.stack.push((StackShape::MathFn(mf), StackVals::None));
                     if load_method {
@@ -1099,7 +1101,7 @@ pub fn lift_function<'py>(
     arg_types: &[ValType],
     canon: &CanonicalBuiltins,
     budget: CompileBudget,
-    dict_lookup: &dyn Fn(*mut ffi::PyObject, *mut ffi::PyObject) -> Option<*mut ffi::PyObject>,
+    dict_lookup: &dyn Fn(Python<'py>, *mut ffi::PyObject, *mut ffi::PyObject) -> Option<Bound<'py, PyAny>>,
     watch_key: &mut dyn FnMut(*mut ffi::PyObject, *mut ffi::PyObject) -> Result<(Arc<AtomicU64>, u64), String>,
     is_bool_obj: &dyn Fn(*mut ffi::PyObject) -> Option<bool>,
     is_none_obj: &dyn Fn(*mut ffi::PyObject) -> bool,
@@ -1161,6 +1163,7 @@ pub fn lift_function<'py>(
     worklist.push_back((0usize, entry_shape, start_bb));
 
     let mut ctx = LiftCtx {
+        py,
         meta,
         budget,
         insns,
@@ -1185,7 +1188,6 @@ pub fn lift_function<'py>(
         ctx.process_block(pc, &shape, bb)?;
     }
     let ret_kind = ctx.ret_kind.ok_or_else(|| LiftErr::Structural("no reachable return".into()))?;
-    let _ = py;
     verify_graph(&ctx.graph).map_err(|e| LiftErr::Structural(format!("verify_graph: {e:?}")))?;
     let loop_guards = guards_in_loops(&ctx.graph);
     Ok(LiftedFn {

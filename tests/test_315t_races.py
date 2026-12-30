@@ -7,7 +7,9 @@ import gc
 import importlib
 import importlib.util
 import os
+import sys
 import threading
+import types
 import unittest
 from typing import Any
 
@@ -20,6 +22,14 @@ def _load_v16() -> Any:
 
 
 _V16 = _load_v16()
+
+
+def assert_native_witness(tc: unittest.TestCase, info: dict[str, Any], *, label: str = "") -> None:
+    prefix = f"{label}: " if label else ""
+    tc.assertIs(info.get("compiled"), True, f"{prefix}not compiled: {info}")
+    tc.assertGreater(info.get("native_ok_returns", 0), 0, f"{prefix}zero native_ok_returns: {info}")
+    tc.assertEqual(info.get("stock_fallbacks", -1), 0, f"{prefix}nonzero stock_fallbacks: {info}")
+    tc.assertEqual(info.get("deopt_exits", -1), 0, f"{prefix}nonzero deopt_exits: {info}")
 
 
 class TestFreeThreadedRaces(unittest.TestCase):
@@ -38,24 +48,53 @@ class TestFreeThreadedRaces(unittest.TestCase):
 
     def test_8_thread_barrier_lifecycle_and_mutation_storm(self) -> None:
         _V16.enable(warmup=1)
-        ns: dict[str, Any] = {"G": 3}
+        g_base = 1 << 42
+        g_init = g_base + 3
+        ns: dict[str, Any] = {"G": g_init}
         exec(
-            "def hot_fn(a, b=2):\n"
+            "def hot_fn(a, b):\n"
             "    acc = a + b + G\n"
             "    for i in range(6):\n"
             "        acc += i\n"
-            "    return acc\n",
+            "    return acc\n"
+            "def def_fn(a, b):\n"
+            "    return a + b + G\n",
             ns,
         )
         hot_fn = ns["hot_fn"]
-        # Prime before spawning threads.
-        self.assertEqual(hot_fn(10), 10 + 2 + 3 + 15)
+        def_fn = ns["def_fn"]
+        # Prime both plain functions and prove real native compilation before spawning threads.
+        self.assertEqual(hot_fn(10, 2), 10 + 2 + g_init + 15)
+        self.assertEqual(def_fn(10, 2), 10 + 2 + g_init)
+        hot_prime = _V16.inspect(hot_fn)
+        assert_native_witness(self, hot_prime, label="hot_fn_prime")
+        assert_native_witness(self, _V16.inspect(def_fn), label="def_fn_prime")
+        n_hot_prime = hot_prime["native_ok_returns"]
+
+        race_mod_name = "_v16_race_storm_mod"
+        race_mod = types.ModuleType(race_mod_name)
+        sys.modules[race_mod_name] = race_mod
+        ephem_mod_names = [f"_v16_race_ephem_{i}" for i in range(4)]
 
         n_threads = 8
+        n_steps = 80
         barrier = threading.Barrier(n_threads, timeout=15)
         errors: list[BaseException] = []
         err_lock = threading.Lock()
         done_counts = [0] * n_threads
+
+        valid_int_gs = {g_init} | {g_base + s for s in range(0, n_steps, 2)}
+        valid_flt_gs = {float(s) + 0.25 for s in range(1, n_steps, 2)}
+
+        def check_val(out: Any, base: int, what: str) -> None:
+            if type(out) is int:
+                if (out - base) not in valid_int_gs:
+                    raise AssertionError(f"{what} impossible int {out} (base={base})")
+            elif type(out) is float:
+                if (out - base) not in valid_flt_gs:
+                    raise AssertionError(f"{what} impossible float {out} (base={base})")
+            else:
+                raise AssertionError(f"{what} unexpected type {type(out)}: {out!r}")
 
         def record_err(exc: BaseException) -> None:
             with err_lock:
@@ -64,60 +103,160 @@ class TestFreeThreadedRaces(unittest.TestCase):
         def worker(tid: int) -> None:
             try:
                 barrier.wait()
-                for step in range(80):
+                for step in range(n_steps):
                     if tid == 0:
-                        if step % 2 == 0:
+                        if step % 4 == 0:
                             _V16.disable()
                         else:
                             _V16.enable(warmup=1)
                     elif tid == 1:
-                        ns["G"] = 3 if (step % 2 == 0) else 7
+                        # Fresh non-immortal refcnt==1 int (>2**40) and float objects.
+                        if step % 2 == 0:
+                            ns["G"] = g_base + step
+                        else:
+                            ns["G"] = float(step) + 0.25
                     elif tid == 2:
-                        hot_fn.__defaults__ = (2,) if (step % 2 == 0) else (5,)
+                        # Dynamically attach/clear defaults on a previously compiled plain function.
+                        def_fn.__defaults__ = (5,) if (step % 2 == 0) else None
                     elif tid == 3:
+                        # Concurrently mutate a sys.modules module dict & sys.modules itself during enable().
+                        key = f"dyn_{step % 8}"
                         tmp_ns: dict[str, Any] = {}
                         exec(f"def eph_{step}(x):\n    return x * 2 + {step}\n", tmp_ns)
                         fn = tmp_ns[f"eph_{step}"]
+                        race_mod.__dict__[key] = fn
+                        if step % 3 == 0:
+                            race_mod.__dict__.pop(f"dyn_{(step + 3) % 8}", None)
+                        ename = ephem_mod_names[step % len(ephem_mod_names)]
+                        if step % 2 == 0:
+                            em = types.ModuleType(ename)
+                            em.__dict__["f"] = fn
+                            sys.modules[ename] = em
+                        else:
+                            sys.modules.pop(ename, None)
                         res = fn(step)
                         if res != step * 2 + step:
                             raise AssertionError(f"ephem mismatch: {res} != {step * 3}")
                         del fn, tmp_ns
                     else:
-                        out = hot_fn(step)
-                        if out not in {
-                            step + 2 + 3 + 15,
-                            step + 2 + 7 + 15,
-                            step + 5 + 3 + 15,
-                            step + 5 + 7 + 15,
-                        }:
-                            raise AssertionError(f"hot_fn produced impossible value {out} for step={step}")
+                        for _ in range(4):
+                            out = hot_fn(step, 2)
+                            check_val(out, step + 2 + 15, f"hot_fn({step}, 2)")
+                        out_d = def_fn(step, 2)
+                        check_val(out_d, step + 2, f"def_fn({step}, 2)")
+                        try:
+                            out_d1 = def_fn(step)
+                        except TypeError:
+                            pass
+                        else:
+                            check_val(out_d1, step + 5, f"def_fn({step})")
                     done_counts[tid] += 1
             except BaseException as exc:  # noqa: BLE001
                 record_err(exc)
 
-        threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=30)
-            self.assertFalse(t.is_alive(), "worker thread deadlocked")
+        try:
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30)
+                self.assertFalse(t.is_alive(), "worker thread deadlocked")
+        finally:
+            sys.modules.pop(race_mod_name, None)
+            for ename in ephem_mod_names:
+                sys.modules.pop(ename, None)
+
         self.assertEqual(errors, [], f"race errors: {errors!r}")
-        self.assertEqual(done_counts, [80] * n_threads)
+        self.assertEqual(done_counts, [n_steps] * n_threads)
+        # Ensure hot_fn actually executed natively under the storm, and def_fn was invalidated.
+        self.assertGreater(_V16.inspect(hot_fn)["native_ok_returns"], n_hot_prime)
+        # INTENTIONALLY_UNCOMPILABLE: invalidated after __defaults__ mutation storm
+        self.assertFalse(_V16.inspect(def_fn)["compiled"])
         gc.collect()
 
+    def test_concurrent_enable_with_sys_modules_dict_mutation(self) -> None:
+        mod_name = "_v16_mod_dict_race"
+        mod = types.ModuleType(mod_name)
+        mod_ns = mod.__dict__
+        exec("def target_add(a, b):\n    return a + b * 3\n", mod_ns)
+        sys.modules[mod_name] = mod
+
+        barrier = threading.Barrier(4, timeout=15)
+        errors: list[BaseException] = []
+        err_lock = threading.Lock()
+
+        def enabler() -> None:
+            try:
+                barrier.wait()
+                for _ in range(60):
+                    _V16.enable(warmup=1)
+            except BaseException as exc:  # noqa: BLE001
+                with err_lock:
+                    errors.append(exc)
+
+        def mutator(tid: int) -> None:
+            try:
+                barrier.wait()
+                for step in range(120):
+                    k = f"fn_{tid}_{step % 12}"
+                    ns: dict[str, Any] = {}
+                    exec(f"def {k}(x):\n    return x + {step}\n", ns)
+                    mod_ns[k] = ns[k]
+                    mod_ns.pop(f"fn_{tid}_{(step + 5) % 12}", None)
+                    tmp_m = f"_v16_tmp_m_{tid}_{step % 4}"
+                    if step % 2 == 0:
+                        sys.modules[tmp_m] = types.ModuleType(tmp_m)
+                    else:
+                        sys.modules.pop(tmp_m, None)
+            except BaseException as exc:  # noqa: BLE001
+                with err_lock:
+                    errors.append(exc)
+
+        try:
+            threads = [
+                threading.Thread(target=enabler),
+                threading.Thread(target=enabler),
+                threading.Thread(target=mutator, args=(0,)),
+                threading.Thread(target=mutator, args=(1,)),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30)
+                self.assertFalse(t.is_alive(), "module-dict race thread deadlocked")
+            self.assertEqual(errors, [], f"module-dict race errors: {errors!r}")
+
+            _V16.enable(warmup=1)
+            target_add = mod_ns["target_add"]
+            self.assertEqual(target_add(4, 5), 19)
+            self.assertEqual(target_add(7, 2), 13)
+            assert_native_witness(self, _V16.inspect(target_add), label="target_add")
+        finally:
+            sys.modules.pop(mod_name, None)
+            for tid in (0, 1):
+                for s in range(4):
+                    sys.modules.pop(f"_v16_tmp_m_{tid}_{s}", None)
+
     def test_repeated_enable_disable_watcher_registration_bounded(self) -> None:
-        # Probe repeated cold enable/disable cycles; watcher slots are finite in CPython.
+        # Probe repeated cold enable/disable cycles with plain compiled functions.
         st0 = _V16.stats() if hasattr(_V16, "stats") else {}
         for cycle in range(200):
             _V16.enable(warmup=1)
-            def local_f(x: int, k: int = cycle) -> int:
+
+            def local_f(x: int, k: int) -> int:
                 return x + k
-            self.assertEqual(local_f(5), 5 + cycle)
+
+            self.assertEqual(local_f(5, cycle), 5 + cycle)
+            if cycle in (0, 199):
+                assert_native_witness(self, _V16.inspect(local_f), label=f"local_f_{cycle}")
             _V16.disable()
         _V16.enable(warmup=1)
+
         def final_f(x: int) -> int:
             return x + 1
+
         self.assertEqual(final_f(41), 42)
+        assert_native_witness(self, _V16.inspect(final_f), label="final_f")
         self.assertTrue(_V16.is_enabled())
         st1 = _V16.stats() if hasattr(_V16, "stats") else {}
         self.assertIsInstance(st0, dict)

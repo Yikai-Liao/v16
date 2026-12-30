@@ -204,6 +204,14 @@ int v16_is_builtin_range(PyObject *obj);
 int v16_is_builtin_int(PyObject *obj);
 int v16_is_builtin_float(PyObject *obj);
 
+// Owned strong-ref lookup via PyDict_GetItemRef (returns new ref or NULL; never leaves PyErr set).
+PyObject *v16_dict_get_item_ref(PyObject *dict, PyObject *key);
+
+// Snapshot dict values under Py_BEGIN_CRITICAL_SECTION(dict) into a new owned PyList.
+#define V16_SNAP_FUNCTIONS 0u
+#define V16_SNAP_MODULES   1u
+PyObject *v16_dict_snapshot_values(PyObject *dict, uint32_t filter_kind);
+
 #ifdef __cplusplus
 }
 #endif

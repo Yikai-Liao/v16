@@ -9,6 +9,7 @@ use std::ops::{Deref, DerefMut};
 use std::ptr;
 use std::sync::OnceLock;
 
+use pyo3::types::PyList;
 use pyo3::{Bound, PyAny, Python};
 use pyo3::ffi;
 
@@ -101,6 +102,8 @@ pub const FUNC_EV_CREATE: u32 = 0;
 pub const FUNC_EV_DESTROY: u32 = 1;
 pub const FUNC_EV_INVALIDATE: u32 = 2;
 pub const DICT_EV_DEALLOCATED: u32 = 1;
+const SNAP_FUNCTIONS: u32 = 0;
+const SNAP_MODULES: u32 = 1;
 
 pub type FuncEventCb = extern "C" fn(u32, *mut ffi::PyObject);
 pub type DictEventCb = extern "C" fn(u32, *mut ffi::PyObject, *mut ffi::PyObject);
@@ -134,6 +137,8 @@ unsafe extern "C" {
     fn v16_is_builtin_range(obj: *mut ffi::PyObject) -> c_int;
     fn v16_is_builtin_int(obj: *mut ffi::PyObject) -> c_int;
     fn v16_is_builtin_float(obj: *mut ffi::PyObject) -> c_int;
+    fn v16_dict_get_item_ref(dict: *mut ffi::PyObject, key: *mut ffi::PyObject) -> *mut ffi::PyObject;
+    fn v16_dict_snapshot_values(dict: *mut ffi::PyObject, filter_kind: u32) -> *mut ffi::PyObject;
 }
 
 thread_local! { static V16_LOCK_DEPTH: Cell<usize> = const { Cell::new(0) }; }
@@ -625,18 +630,49 @@ pub fn classify_builtin(obj: *mut ffi::PyObject) -> Option<BuiltinType> {
 }
 
 #[inline]
-pub fn dict_get_borrowed(dict: *mut ffi::PyObject, key: *mut ffi::PyObject) -> Option<*mut ffi::PyObject> {
-    if dict.is_null() || key.is_null() { return None; }
-    // SAFETY: Checks dict & exact unicode key so lookup never invokes arbitrary Python code.
+pub fn dict_get_owned<'py>(
+    py: Python<'py>,
+    dict: *mut ffi::PyObject,
+    key: *mut ffi::PyObject,
+) -> Option<Bound<'py, PyAny>> {
+    assert_unlocked();
+    // SAFETY: `v16_dict_get_item_ref` checks exact dict & exact unicode key, performs a
+    // thread-safe `PyDict_GetItemRef`, clears errors, and returns a new owned ref (or NULL).
+    unsafe { Bound::from_owned_ptr_or_opt(py, v16_dict_get_item_ref(dict, key)) }
+}
+
+fn dict_snapshot<'py>(py: Python<'py>, dict: *mut ffi::PyObject, kind: u32) -> Option<Bound<'py, PyList>> {
+    assert_unlocked();
+    // SAFETY: `v16_dict_snapshot_values` locks `dict` via `Py_BEGIN_CRITICAL_SECTION` and
+    // returns a fresh owned `PyList` of strong refs (or NULL).
     unsafe {
-        if ffi::PyDict_Check(dict) == 0 || ffi::PyUnicode_CheckExact(key) == 0 { return None; }
-        let res = ffi::PyDict_GetItemWithError(dict, key);
-        if res.is_null() {
-            if !ffi::PyErr_Occurred().is_null() { ffi::PyErr_Clear(); }
-            return None;
-        }
-        Some(res)
+        Bound::from_owned_ptr_or_opt(py, v16_dict_snapshot_values(dict, kind))
+            .and_then(|o| o.cast_into::<PyList>().ok())
     }
+}
+
+pub fn dict_snapshot_functions<'py>(py: Python<'py>, dict: *mut ffi::PyObject) -> Option<Bound<'py, PyList>> {
+    dict_snapshot(py, dict, SNAP_FUNCTIONS)
+}
+
+pub fn sys_modules_snapshot<'py>(py: Python<'py>) -> Option<Bound<'py, PyList>> {
+    assert_unlocked();
+    // SAFETY: `PyImport_GetModuleDict` returns the live interpreter `sys.modules` dict.
+    let mod_dict = unsafe { ffi::PyImport_GetModuleDict() };
+    dict_snapshot(py, mod_dict, SNAP_MODULES)
+}
+
+pub fn module_snapshot_functions<'py>(py: Python<'py>, module: *mut ffi::PyObject) -> Option<Bound<'py, PyList>> {
+    assert_unlocked();
+    // SAFETY: `module` is a live `PyModule` strong ref; clears any error if `md_dict` is null.
+    let md = unsafe {
+        let d = ffi::PyModule_GetDict(module);
+        if d.is_null() && !ffi::PyErr_Occurred().is_null() {
+            ffi::PyErr_Clear();
+        }
+        d
+    };
+    dict_snapshot(py, md, SNAP_FUNCTIONS)
 }
 
 #[inline]

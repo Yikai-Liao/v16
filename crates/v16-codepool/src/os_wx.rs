@@ -15,11 +15,6 @@ unsafe extern "C" {
     fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
 }
 
-pub(crate) fn current_pid() -> libc::pid_t {
-    // SAFETY: `getpid` is unconditionally safe and takes no arguments.
-    unsafe { libc::getpid() }
-}
-
 pub(crate) fn os_page_size() -> Result<usize, PoolError> {
     // SAFETY: `sysconf(_SC_PAGESIZE)` reads an immutable OS constant.
     let rc = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -29,20 +24,14 @@ pub(crate) fn os_page_size() -> Result<usize, PoolError> {
     Ok(rc as usize)
 }
 
-/// RAII wrapper around an `mmap` region that skips `munmap` in forked children.
+/// RAII wrapper around an `mmap` region unmapped automatically on drop.
 struct MappedRegion {
     ptr: *mut u8,
     len: usize,
-    owner_pid: libc::pid_t,
 }
 
 impl MappedRegion {
-    fn from_raw(
-        raw: *mut libc::c_void,
-        len: usize,
-        owner_pid: libc::pid_t,
-        what: &str,
-    ) -> Result<Self, PoolError> {
+    fn from_raw(raw: *mut libc::c_void, len: usize, what: &str) -> Result<Self, PoolError> {
         if raw == libc::MAP_FAILED {
             return Err(PoolError::new(format!(
                 "{what} failed: {}",
@@ -52,14 +41,14 @@ impl MappedRegion {
         Ok(Self {
             ptr: raw.cast::<u8>(),
             len,
-            owner_pid,
         })
     }
 
     fn unmap_inner(&mut self) -> libc::c_int {
-        if current_pid() == self.owner_pid && !self.ptr.is_null() && self.len > 0 {
+        if !self.ptr.is_null() && self.len > 0 {
             let ptr = std::mem::replace(&mut self.ptr, ptr::null_mut());
-            // SAFETY: `ptr..ptr+self.len` was returned by `mmap` in `owner_pid` and is unmapped once.
+            // SAFETY: `ptr..ptr+self.len` was returned by `mmap` in this address space
+            // (or inherited per-`mm_struct` across `fork()`) and is unmapped once.
             return unsafe { libc::munmap(ptr.cast(), self.len) };
         }
         0
@@ -72,7 +61,7 @@ impl Drop for MappedRegion {
     }
 }
 
-/// Immutable sealed RX-only executable mapping owned by `owner_pid`.
+/// Immutable sealed RX-only executable mapping.
 pub(crate) struct WxMapping {
     rx: MappedRegion,
     code_len: usize,
@@ -126,7 +115,6 @@ impl Drop for OwnedFd {
 
 #[cfg(target_os = "linux")]
 fn seal_platform(bytes: &[u8], map_len: usize) -> Result<WxMapping, PoolError> {
-    let owner_pid = current_pid();
     let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
     let len_off =
         libc::off_t::try_from(map_len).map_err(|_| PoolError::new("mapping size exceeds off_t"))?;
@@ -207,8 +195,8 @@ fn seal_platform(bytes: &[u8], map_len: usize) -> Result<WxMapping, PoolError> {
             std::io::Error::last_os_error()
         )));
     }
-    let rx = MappedRegion::from_raw(rx_raw, map_len, owner_pid, "mmap RX")?;
-    flush_icache_dual(ptr::null(), rx.ptr, bytes.len());
+    let rx = MappedRegion::from_raw(rx_raw, map_len, "mmap RX")?;
+    flush_icache(rx.ptr, bytes.len());
 
     Ok(WxMapping {
         rx,
@@ -238,7 +226,6 @@ impl Drop for JitWriteGuard {
 
 #[cfg(target_os = "macos")]
 fn seal_platform(bytes: &[u8], map_len: usize) -> Result<WxMapping, PoolError> {
-    let owner_pid = current_pid();
     // SAFETY: Allocates an anonymous MAP_JIT region sized `map_len` on Darwin.
     let raw = unsafe {
         libc::mmap(
@@ -250,7 +237,7 @@ fn seal_platform(bytes: &[u8], map_len: usize) -> Result<WxMapping, PoolError> {
             0,
         )
     };
-    let rx = MappedRegion::from_raw(raw, map_len, owner_pid, "mmap MAP_JIT")?;
+    let rx = MappedRegion::from_raw(raw, map_len, "mmap MAP_JIT")?;
     {
         let _write = JitWriteGuard::enter();
         // SAFETY: `JitWriteGuard` enabled writes on `rx.ptr` for `map_len >= bytes.len()`.
@@ -270,30 +257,32 @@ fn seal_platform(_bytes: &[u8], _map_len: usize) -> Result<WxMapping, PoolError>
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn flush_icache_dual(rw: *const u8, rx: *const u8, len: usize) {
-    // SAFETY: Cleans D-cache on non-null `rw` and invalidates I-cache on non-null `rx` using `ctr_el0`.
+fn flush_icache(rx: *const u8, len: usize) {
+    if rx.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: Cleans D-cache to PoU (`dc cvau`, EL0 read-permitted) and invalidates I-cache
+    // (`ic ivau`) over `[rx, rx + len)` using line sizes from `ctr_el0`.
     unsafe {
         let ctr: u64;
         core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
         let (dline, iline) = (4usize << ((ctr >> 16) & 0xF), 4usize << (ctr & 0xF));
-        if !rw.is_null() {
-            let mut p = (rw as usize) & !(dline - 1);
-            while p < (rw as usize) + len {
-                core::arch::asm!("dc civac, {}", in(reg) p, options(nostack, preserves_flags));
-                p += dline;
-            }
-            core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+        let start = rx as usize;
+        let end = start.saturating_add(len);
+        let mut p = start & !(dline - 1);
+        while p < end {
+            core::arch::asm!("dc cvau, {}", in(reg) p, options(nostack, preserves_flags));
+            p += dline;
         }
-        if !rx.is_null() {
-            let mut q = (rx as usize) & !(iline - 1);
-            while q < (rx as usize) + len {
-                core::arch::asm!("ic ivau, {}", in(reg) q, options(nostack, preserves_flags));
-                q += iline;
-            }
-            core::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags));
+        core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+        let mut q = start & !(iline - 1);
+        while q < end {
+            core::arch::asm!("ic ivau, {}", in(reg) q, options(nostack, preserves_flags));
+            q += iline;
         }
+        core::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags));
     }
 }
 
 #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
-fn flush_icache_dual(_rw: *const u8, _rx: *const u8, _len: usize) {}
+fn flush_icache(_rx: *const u8, _len: usize) {}
