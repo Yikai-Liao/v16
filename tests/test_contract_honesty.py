@@ -516,6 +516,86 @@ class TestContractHonesty(unittest.TestCase):
         # INTENTIONALLY_UNCOMPILABLE: co_exceptiontable is unsupported
         self.assertFalse(info["compiled"], f"exception table fn compiled: {info}")
 
+    def test_liveness_dynamic_bitset_over_64_locals_and_store_load_alias(self) -> None:
+        assigns = "\n".join(f"        l{i} = i + {i}" for i in range(130))
+        src = (
+            "def live_130(n: int) -> int:\n"
+            "    acc = 0\n"
+            "    for i in range(n):\n"
+            f"{assigns}\n"
+            "        acc += l0 + l63 + l64 + l65 + l127 + l128 + l129\n"
+            "    return acc\n"
+        )
+        ns: dict[str, Any] = {}
+        exec(src, ns)
+        fn = ns["live_130"]
+        with _V16.disabled():
+            expected = fn(6)
+        self.assertEqual(fn(6), expected)
+        self.assertEqual(fn(9), sum((i + 0) + (i + 63) + (i + 64) + (i + 65) + (i + 127) + (i + 128) + (i + 129) for i in range(9)))
+        info = _V16.inspect(fn)
+        assert_native_witness(self, info, min_calls=2, label="live_130")
+        self.assertEqual(info["op_names"].count("SafepointPoll"), 1, info["op_names"])
+
+        # Self-referencing store+load sequences inside a loop keep live_in exact.
+        def store_load_loop(n: int, x: int) -> int:
+            a = x
+            b = x + 1
+            for _ in range(n):
+                a = a + 1
+                a, b = b, a
+                c = a + b
+                a = c - b
+            return a + b
+
+        with _V16.disabled():
+            exp_sl = store_load_loop(7, 3)
+        self.assertEqual(store_load_loop(7, 3), exp_sl)
+        self.assertEqual(store_load_loop(12, -4), store_load_loop(12, -4))
+        sl_info = _V16.inspect(store_load_loop)
+        assert_native_witness(self, sl_info, min_calls=2, label="store_load_loop")
+        self.assertEqual(sl_info["op_names"].count("SafepointPoll"), 1, sl_info["op_names"])
+
+    def test_range_const_step_and_overflow_deopt_honesty(self) -> None:
+        call_fn = getattr(_V16, "call", None) or getattr(getattr(_V16, "_v16", None), "call", None)
+        self.assertIsNotNone(call_fn, "expected v16._v16.call")
+
+        def sum_step_pos(a: int, b: int) -> int:
+            s = 0
+            for i in range(a, b, 5):
+                s += i
+            return s
+
+        def sum_step_neg(a: int, b: int) -> int:
+            s = 0
+            for i in range(a, b, -3):
+                s += i
+            return s
+
+        self.assertEqual(call_fn(sum_step_neg, 10, -5), sum(range(10, -5, -3)))
+        self.assertEqual(call_fn(sum_step_neg, -5, 10), 0)
+        n_info = _V16.inspect(sum_step_neg)
+        assert_native_witness(self, n_info, min_calls=2, label="sum_step_neg")
+        self.assertEqual(n_info["guards_in_loop"], 0)
+        self.assertEqual(n_info["op_names"].count("Compare"), 1)
+
+        i64_max = (1 << 63) - 1
+        self.assertEqual(call_fn(sum_step_pos, 0, 12), sum(range(0, 12, 5)))
+        info0 = _V16.inspect(sum_step_pos)
+        assert_native_witness(self, info0, label="sum_step_pos_warm")
+        res_ovf = call_fn(sum_step_pos, i64_max - 2, i64_max)
+        self.assertEqual(res_ovf, i64_max - 2)
+        info1 = _V16.inspect(sum_step_pos)
+        assert_counter_deltas(
+            self,
+            info0,
+            info1,
+            native_ok_returns=0,
+            deopt_exits=1,
+            stock_fallbacks=0,
+            label="sum_step_pos overflow deopt",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

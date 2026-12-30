@@ -18,8 +18,6 @@ use crate::island::{self, BuiltinKind, CanonicalInstr, CanonicalOp, CodeMeta, Fn
 
 type PyObj = ffi::PyObject;
 
-const MAX_INSNS: usize = 512;
-const MAX_BLOCKS: usize = 128;
 const MAX_STATES_PER_PC: usize = 4;
 const MAX_EXACT_F64_INT: i64 = 1i64 << 53;
 
@@ -160,11 +158,17 @@ enum StaticSlot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Step<T> {
+    Const(i64),
+    Dyn(T),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Slot<T> {
     Val(T),
     Tuple2(T, T),
-    RangeObj(T, T, T),
-    RangeIter(T, T, T),
+    RangeObj(T, T, Step<T>),
+    RangeIter(T, T, Step<T>),
     Static(StaticSlot),
 }
 
@@ -174,11 +178,15 @@ impl<T: Copy> Slot<T> {
     const NULL: Self = Self::Static(StaticSlot::Null);
 
     fn map<U>(self, mut f: impl FnMut(T) -> U) -> Slot<U> {
+        let ms = |s, f: &mut dyn FnMut(T) -> U| match s {
+            Step::Const(k) => Step::Const(k),
+            Step::Dyn(v) => Step::Dyn(f(v)),
+        };
         match self {
             Self::Val(a) => Slot::Val(f(a)),
             Self::Tuple2(a, b) => Slot::Tuple2(f(a), f(b)),
-            Self::RangeObj(a, b, c) => Slot::RangeObj(f(a), f(b), f(c)),
-            Self::RangeIter(a, b, c) => Slot::RangeIter(f(a), f(b), f(c)),
+            Self::RangeObj(a, b, s) => Slot::RangeObj(f(a), f(b), ms(s, &mut f)),
+            Self::RangeIter(a, b, s) => Slot::RangeIter(f(a), f(b), ms(s, &mut f)),
             Self::Static(s) => Slot::Static(s),
         }
     }
@@ -187,7 +195,12 @@ impl<T: Copy> Slot<T> {
         match self {
             Self::Val(a) => out.push(a),
             Self::Tuple2(a, b) => out.extend([a, b]),
-            Self::RangeObj(a, b, c) | Self::RangeIter(a, b, c) => out.extend([a, b, c]),
+            Self::RangeObj(a, b, s) | Self::RangeIter(a, b, s) => {
+                out.extend([a, b]);
+                if let Step::Dyn(c) = s {
+                    out.push(c);
+                }
+            }
             Self::Static(_) => {}
         }
     }
@@ -219,10 +232,6 @@ impl<T: Copy> Frame<T> {
 }
 
 impl Frame<ValueId> {
-    fn shape_in(&self, g: &PrimGraph) -> FrameShape {
-        self.map(|v| g.value_types[v])
-    }
-
     fn from_block_params(shape: &FrameShape, params: &[ValueId]) -> Self {
         let mut it = params.iter().copied();
         shape.map(|_| it.next().expect("block param"))
@@ -285,6 +294,9 @@ struct LiftCtx<'a, 'py> {
     insns: Vec<CanonicalInstr>,
     offset_to_idx: BTreeMap<u32, usize>,
     backedge_targets: Vec<bool>,
+    live_in: Vec<u64>,
+    live_words: usize,
+    const_i64s: BTreeMap<ValueId, i64>,
     globals_dict: *mut PyObj,
     builtins_dict: *mut PyObj,
     canon: &'a CanonicalBuiltins,
@@ -337,14 +349,17 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         if pc >= self.insns.len() {
             return Err(s_err("jump target out of bounds"));
         }
-        let shape = frame.shape_in(&self.graph);
+        let mut pruned = frame.clone();
+        for (i, slot) in pruned.locals.iter_mut().enumerate() {
+            if self.live_in[pc * self.live_words + i / 64] & (1u64 << (i % 64)) == 0 {
+                *slot = None;
+            }
+        }
+        let shape = pruned.map(|v| self.val_ty(v));
+        let args = pruned.values();
         let key = (pc, shape.clone());
-        let args = frame.values();
         if let Some(&bb) = self.blocks_by_key.get(&key) {
             return Ok((bb, args));
-        }
-        if self.graph.blocks.len() >= MAX_BLOCKS {
-            return Err(LiftErr::BudgetExhausted("too many CFG blocks"));
         }
         if self.states_per_pc[pc] >= MAX_STATES_PER_PC {
             return Err(LiftErr::BudgetExhausted("state specialization cap"));
@@ -440,7 +455,11 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
 
     fn scalar_slot(&mut self, bb: BlockId, s: PyScalar) -> StackSlot {
         match s {
-            PyScalar::I64(i) => StackSlot::Val(self.graph.const_i64(bb, i)),
+            PyScalar::I64(i) => {
+                let v = self.graph.const_i64(bb, i);
+                self.const_i64s.insert(v, i);
+                StackSlot::Val(v)
+            }
             PyScalar::F64(f) => StackSlot::Val(self.graph.const_f64(bb, f)),
             PyScalar::Bool(b) => StackSlot::Val(self.graph.const_bool(bb, b)),
             PyScalar::None => StackSlot::Static(StaticSlot::NoneConst),
@@ -588,22 +607,22 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                     if xs.iter().any(|&a| self.val_ty(a) == ValType::F64) {
                         return Err(LiftErr::UnsupportedArgTypes("range() needs int".into()));
                     }
-                    let (a, b, s) = match *xs {
-                        [stop] => (
-                            self.graph.const_i64(*bb, 0),
-                            stop,
-                            self.graph.const_i64(*bb, 1),
-                        ),
-                        [start, stop] => (start, stop, self.graph.const_i64(*bb, 1)),
-                        [start, stop, step] => (start, stop, step),
+                    let (a, b, mut step) = match *xs {
+                        [b] => (self.graph.const_i64(*bb, 0), b, Step::Const(1)),
+                        [a, b] => (a, b, Step::Const(1)),
+                        [a, b, s] => (a, b, Step::Dyn(self.coerce_i64(*bb, s))),
                         _ => unreachable!(),
                     };
-                    let [a, b, s] = [a, b, s].map(|v| self.coerce_i64(*bb, v));
-                    if xs.len() == 3 {
-                        let nz = self.cmp_zero(*bb, CmpPred::Ne, s);
-                        self.emit_guard(bb, nz);
+                    if let Step::Dyn(si) = step {
+                        if let Some(&k) = self.const_i64s.get(&si).filter(|&&k| k != 0) {
+                            step = Step::Const(k);
+                        } else {
+                            let nz = self.cmp_zero(*bb, CmpPred::Ne, si);
+                            self.emit_guard(bb, nz);
+                        }
                     }
-                    StackSlot::RangeObj(a, b, s)
+                    let (a, b) = (self.coerce_i64(*bb, a), self.coerce_i64(*bb, b));
+                    StackSlot::RangeObj(a, b, step)
                 }
                 _ => return Err(s_err("unsupported builtin arity")),
             },
@@ -699,7 +718,11 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                 Op::LoadConst(idx) => {
                     self.push_py_const(bb, self.meta.const_at(idx), &mut frame)?
                 }
-                Op::LoadSmallInt(i) => frame.push_val(self.graph.const_i64(bb, i)),
+                Op::LoadSmallInt(i) => {
+                    let v = self.graph.const_i64(bb, i);
+                    self.const_i64s.insert(v, i);
+                    frame.push_val(v);
+                }
                 Op::LoadObject(obj) => self.push_py_const(bb, Some(obj), &mut frame)?,
                 Op::LoadGlobal(name_idx, push_null) => {
                     let gs = self.resolve_global(bb, name_idx, push_null)?;
@@ -817,24 +840,35 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                     let StackSlot::RangeIter(cur, stop, step) = frame.stack[ipos] else {
                         return Err(s_err("FOR_ITER non-range"));
                     };
-                    let [pos_bb, neg_bb, body_pre, ex_tmp] =
-                        std::array::from_fn(|_| self.graph.add_block());
-                    let step_pos = self.cmp_zero(bb, CmpPred::Gt, step);
-                    self.branch_plain(bb, step_pos, pos_bb, neg_bb);
+                    let [body_pre, ex_tmp] = std::array::from_fn(|_| self.graph.add_block());
+                    let step_v = match step {
+                        Step::Const(k) => {
+                            let pred = if k > 0 { CmpPred::Lt } else { CmpPred::Gt };
+                            let cond = self.graph.compare(bb, pred, cur, stop);
+                            self.branch_plain(bb, cond, body_pre, ex_tmp);
+                            self.graph.const_i64(body_pre, k)
+                        }
+                        Step::Dyn(s) => {
+                            let [pos_bb, neg_bb] = std::array::from_fn(|_| self.graph.add_block());
+                            let step_pos = self.cmp_zero(bb, CmpPred::Gt, s);
+                            self.branch_plain(bb, step_pos, pos_bb, neg_bb);
+                            let lt = self.graph.compare(pos_bb, CmpPred::Lt, cur, stop);
+                            let gt = self.graph.compare(neg_bb, CmpPred::Gt, cur, stop);
+                            self.branch_plain(pos_bb, lt, body_pre, ex_tmp);
+                            self.branch_plain(neg_bb, gt, body_pre, ex_tmp);
+                            s
+                        }
+                    };
                     let mut ex_frame = frame.clone();
                     ex_frame.push_val(self.graph.const_i64(ex_tmp, 0));
                     self.emit_jump(ex_tmp, exhaust_pc, &ex_frame)?;
                     frame.stack[ipos] = StackSlot::RangeIter(
-                        self.graph.binary(body_pre, BinaryOp::Add, cur, step),
+                        self.graph.binary(body_pre, BinaryOp::Add, cur, step_v),
                         stop,
                         step,
                     );
                     frame.push_val(cur);
                     self.emit_jump(body_pre, next_pc, &frame)?;
-                    let lt = self.graph.compare(pos_bb, CmpPred::Lt, cur, stop);
-                    let gt = self.graph.compare(neg_bb, CmpPred::Gt, cur, stop);
-                    self.branch_plain(pos_bb, lt, body_pre, ex_tmp);
-                    self.branch_plain(neg_bb, gt, body_pre, ex_tmp);
                     return Ok(());
                 }
                 Op::PopTop => {
@@ -890,18 +924,75 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
     }
 }
 
+type LiveStep = ([Option<usize>; 2], [Option<u16>; 2], [Option<u16>; 2]);
+
+fn op_live(op: CanonicalOp, next: Option<usize>, off: &BTreeMap<u32, usize>) -> LiveStep {
+    use CanonicalOp as Op;
+    let tgt = |t| off.get(&t).copied();
+    let (ns, nl, fall) = ([None; 2], [None; 2], [next, None]);
+    match op {
+        Op::ReturnValue | Op::Unsupported(_) | Op::BuildTuple(0 | 1 | 3..) => (ns, nl, nl),
+        Op::Jump(t, _) => ([tgt(t), None], nl, nl),
+        Op::PopJumpIf(t, _) | Op::PopJumpNone(t, _) | Op::ForIter(t) => ([next, tgt(t)], nl, nl),
+        Op::StoreFast(a) => (fall, nl, [Some(a), None]),
+        Op::StoreFastPair(a, b) => (fall, nl, [Some(a), Some(b)]),
+        Op::StoreLoadFast(st, ld) => (fall, [Some(ld), None], [Some(st), None]),
+        Op::LoadFast(a) => (fall, [Some(a), None], nl),
+        Op::LoadFastPair(a, b) => (fall, [Some(a), Some(b)], nl),
+        Op::Nop | Op::LoadConst(_) | Op::LoadSmallInt(_) | Op::LoadObject(_) => (fall, nl, nl),
+        Op::LoadGlobal(..) | Op::LoadAttr(..) | Op::Call(_) | Op::BuildTuple(2) => (fall, nl, nl),
+        Op::BinaryOp(_) | Op::UnaryNeg | Op::UnaryInvert | Op::UnaryNot => (fall, nl, nl),
+        Op::CompareOp(_) | Op::ToBool | Op::GetIter | Op::PopIter | Op::PopTop => (fall, nl, nl),
+        Op::PushNull | Op::Copy(_) | Op::Swap(_) => (fall, nl, nl),
+    }
+}
+
+/// Backward dataflow local-liveness bitset (`live_in[pc]` across dynamic `u64` words).
+fn compute_live_in(
+    insns: &[CanonicalInstr],
+    offset_to_idx: &BTreeMap<u32, usize>,
+    nlocals: usize,
+) -> Vec<u64> {
+    let (words, n) = (nlocals.div_ceil(64), insns.len());
+    let (mut live, mut tmp, mut changed) = (vec![0u64; n * words], vec![0u64; words], words > 0);
+    while changed {
+        changed = false;
+        for pc in (0..n).rev() {
+            tmp.fill(0);
+            let next = (pc + 1 < n).then_some(pc + 1);
+            let (succs, uses, defs) = op_live(insns[pc].op, next, offset_to_idx);
+            for s in succs.into_iter().flatten() {
+                for (d, &src) in tmp.iter_mut().zip(&live[s * words..(s + 1) * words]) {
+                    *d |= src;
+                }
+            }
+            for (slots, on) in [(uses, true), (defs, false)] {
+                let it = slots.into_iter().flatten().map(usize::from);
+                for i in it.filter(|&i| i < nlocals) {
+                    let m = 1u64 << (i % 64);
+                    tmp[i / 64] = (tmp[i / 64] & !m) | (u64::from(on) * m);
+                }
+            }
+            let dst = &mut live[pc * words..(pc + 1) * words];
+            if dst != tmp.as_slice() {
+                dst.copy_from_slice(&tmp);
+                changed = true;
+            }
+        }
+    }
+    live
+}
+
 /// Fast structural pre-filter rejecting non-scalar code before patching `vectorcall`.
 pub fn is_scalar_candidate(meta: &CodeMeta<'_>) -> bool {
     use CanonicalOp as Op;
     if !meta.is_plain_scalar_sig() {
         return false;
     }
-    let (mut count, mut prev_global) = (0usize, false);
+    let mut prev_global = false;
     for item in meta.decode() {
         let Ok(ins) = item else { return false };
-        count += 1;
-        if count > MAX_INSNS
-            || matches!(ins.op, Op::Unsupported(_) | Op::BuildTuple(0 | 1 | 3..))
+        if matches!(ins.op, Op::Unsupported(_) | Op::BuildTuple(0 | 1 | 3..))
             || (!prev_global && matches!(ins.op, Op::LoadAttr(..)))
         {
             return false;
@@ -942,9 +1033,6 @@ pub fn lift_function<'py>(
     let (mut insns, mut offset_to_idx) = (Vec::new(), BTreeMap::new());
     for item in meta.decode() {
         let ins = item.map_err(s_err)?;
-        if insns.len() >= MAX_INSNS {
-            return Err(LiftErr::BudgetExhausted("bytecode exceeds max_insns"));
-        }
         offset_to_idx.insert(ins.offset, insns.len());
         insns.push(ins);
     }
@@ -970,6 +1058,8 @@ pub fn lift_function<'py>(
             .collect(),
         stack: Vec::new(),
     };
+    let live_in = compute_live_in(&insns, &offset_to_idx, meta.nlocals());
+    let live_words = meta.nlocals().div_ceil(64);
     let n_insns = insns.len();
     let mut ctx = LiftCtx {
         py,
@@ -977,6 +1067,9 @@ pub fn lift_function<'py>(
         insns,
         offset_to_idx,
         backedge_targets,
+        live_in,
+        live_words,
+        const_i64s: BTreeMap::new(),
         globals_dict,
         builtins_dict,
         canon,
