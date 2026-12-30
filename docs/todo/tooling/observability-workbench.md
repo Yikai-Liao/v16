@@ -1,0 +1,53 @@
+# Agent-First Observability, Debug & Profiling Workbench
+
+> Synthesized from 4 independent zero-anchor reviews (`gpt-6.2-sol:high`, `gpt-6.3-astra:high`, `gemini-4-neon-xhigh`, `gemini-4-carbon-high`) + founder requirement: **Run heavy workloads ONCE, persist full lossless bundle, query offline with O(1) tokens and ZERO hot-path distortion.**
+
+## 1. Audited Bugs & Blind Spots in Today's Stack
+
+1. **339 Core SLOC of Paid-For Diagnostic Engines Sit Unwired + Dead C++ Relics**:
+   - `crates/v16-codepool/src/sym_table.rs` (135 SLOC): `crates/v16-py/src/dispatch.rs` passes `sym: None` to `pool.allocate(...)`, leaving `live_syms == 0` permanently; `python/v16/_exporters.py` (`SYM_LAYOUT`) and `python/v16/_lldb.py` still target deleted C++ `v16_copy_sym_records`.
+   - `PrimGraph::format_ir()` (`crates/v16-ir/src/graph.rs`, 77 SLOC), `eval_reference()` (`crates/v16-ir/src/eval.rs`, 127 SLOC), and `regalloc2::checker::Checker` are completely unexposed to Python diagnostics.
+   - `enable_crash_diagnostics` (`crates/v16-py/src/lib.rs`) is a literal no-op (`let _ = enabled;`).
+2. **Fabricated Zeros, Broken Byte Offsets & Neutered Anti-Cheat Check**:
+   - `compile_dry_run()` (`crates/v16-py/src/dispatch.rs`) sets `offset = inst_idx` (not byte offset → bogus `ARM64 +0001 [L0]`), `py_line = 0`, drops `art.pc_locs()`/`frame_bytes()`/`spilled_vregs()`, discards `type_hints`, and **omits `ssa_id` — silently turning `bench/tools/audit_conformance.py`'s `verify_hot_loop_zero_c_calls` into a no-op!**
+   - `ZERO_METRICS` injects 7 fake-zero fields; `stats()` omits process-wide `deopt_exits`/`stock_fallbacks` and conflicts with `inspect()` on `bailout_calls`; `FnCounters::merge_into` drops `C_DEOPT`/`C_FALLBACK` on function GC; `stats(reset=True)` forgets `unit_reclaims`; `inspect()` reads only `specs[0]` static metrics, hiding spills in polymorphic specs `#2..#4`.
+3. **Zero Coverage-Blocker Diagnostics**: `record_compile_failure()` and `is_scalar_candidate()` discard `LiftErr` opcode, bytecode offset, line, and rejected arg signature — explaining none of the non-native leaderboard cases.
+4. **Zero Causal Deopt / Native-vs-CPython Attribution**: All deopts funnel to `STATUS_DEOPT = 1`; running single-pass `cProfile` triggers `py315.c`'s monitoring guard and silently disables JIT (measuring stock CPython instead!).
+5. **Broken `v16 bisect` (`python/v16/debug.py`)**:
+   - `V16_MAX_COMPILES` decrements *before* lifting succeeds, drifting out of 1:1 bijection with `V16_TRACE_COMPILES` (which logs only installed specs) and blaming the wrong culprit!
+   - CLI defaults `auto_site_hook=False` (scripts without `import v16` silently report `"clean"`), ignores `stderr` diffs when exit codes match, ignores `--json`, and uses `/tmp`.
+6. **Token Bomb & Stderr Corruption**: `v16.debug.snapshot()` dumps full dual-ISA ASM + operand-less `flat_ssa` with `indent=2` (5k–15k tokens), and `python/v16/cli.py` writes JSON to `stderr` where target warnings corrupt parsing.
+
+## 2. Target Architecture: Asymmetric Split (`~220–280` Cold Rust SLOC + `0 Core SLOC` Python)
+
+### A. Run-Once Lossless Export + Instant Offline Retrieval (`python/v16/`, 0 Core SLOC)
+- **Single-run capture (never re-run heavy workloads to drill down!)**:
+  - `v16 --inspect --save <bundle.json> --json script.py` (or auto-saved under `.v16-obs/<run-id>.json`).
+  - Collected strictly inside `finally: with v16.disabled():` (zero hot-path distortion). Saves **100% complete** per-function records (tracked/compiled/rejected), per-spec metrics, real `format_ir()`, tuple-packed real byte-offset ASM `[[pc_off, ssa_id, py_line, "insn"], ...]`, `SymTable`, and deopt/fallback breakdowns.
+  - CLI prints ONLY a **`<= 400`-token single-line compact summary JSON** + `"bundle": "<path>"` (never corrupts target `stdout`/`stderr`; optional `--report-file <path>`).
+- **Offline `< 20 ms` query CLI (`v16 query <bundle>`)**:
+  - `v16 query <bundle> --top 15 --sort fallbacks|deopts|spills|code_bytes|native`
+  - `v16 query <bundle> --blockers` (ranked coverage blockers grouped by opcode/reason + example file:line)
+  - `v16 query <bundle> --fn mod:kern --show summary|ir|ra|asm|bc --block bb2 --arch host` (progressive 3-level zoom)
+  - `v16 query <bundle> --grep <pat> --min-spills 1 --has-deopt --limit 40`
+  - `v16 query <bundle> --export perf-map|jitdump|pprof`
+- **2-Pass Zero-Distortion Coverage Radar (`v16 coverage`)**:
+  - Pass 1: `v16.disabled() + cProfile` captures true hotspot time shares; Pass 2: clean V16 captures native execution + reject reasons; offline join by `(file, line, qualname)` ranks top blockers by CPython `%time`.
+- **3-Way Stage Localizer (`v16 triage mod:fn --args "(...)"`)**:
+  - Compares `CPython` vs `v16_ir::eval_reference` vs `Native` + `regalloc2::checker` + refcount delta in one call → pinpoints `lifter_bug` / `regalloc_bug` / `codegen_or_abi_bug` / `deopt_site`.
+
+### B. Thin Cold-Path Rust Facts (`~220–280` Core SLOC; extract cold `observe.rs` from `dispatch.rs`)
+- Retain bounded `FnRecord.last_reject` (`kind`, `op`, `bc_off`, `sig`) and per-spec metrics/counters.
+- Pass `Some(SymSpec)` into `pool.allocate(...)` to activate the existing 135-SLOC `SymTable` (never lock `SymTable` mutex inside a signal handler!).
+- Split cold exit tail into **5 semantic deopt codes** (`overflow`, `divzero`, `shift`, `domain`, `guard` — **0 bytes / 0 cycles on hot path**) + cold `FallbackReason` buckets + fix `stats()`/`merge_into`/`unit_reclaims` reset semantics.
+- Expose `inst_bc_offsets`, real byte offsets + `ssa_id` from `disassemble()`, `CodegenStats` (`spill_slots`, reg/spill/reload/stack moves, `callee_saves`, `libm_calls`), `format_ir()`, and `eval_reference()`.
+- Fix `compile_fuel` consumption to fire on spec install (1:1 with `V16_TRACE_COMPILES`) + add `V16_ONLY_SEQ` solo culprit confirmation; remove no-op `enable_crash_diagnostics` and dead C++ `_lldb.py` ABI.
+
+### C. Explicitly Rejected (4/4 Consensus)
+- Hot-path `rdtsc`/`clock_gettime` timers, always-on Rust flight-recorder ring buffers, per-instruction deopt stubs, hand-rolled DWARF `.debug_line` emitters, adding `serde`/`tracing` crates, in-repo HTML/TUI dashboards.
+
+## 3. Concrete TODO Slices
+
+- [ ] **W1-D1**: Extract cold telemetry/debug helpers from `crates/v16-py/src/dispatch.rs` into `observe.rs` (resolving the 1,548-line file-size trigger), fix `stats()`/`merge_into`/`unit_reclaims`, wire `SymTable`, and add `last_reject` + 5 semantic cold-tail deopt codes + real `compile_dry_run` byte offsets & `ssa_id` (restoring `verify_hot_loop_zero_c_calls`).
+- [ ] **W1-D2**: Expose `format_ir()`, `CodegenStats`, `eval_reference()`, and `regalloc2::checker` to `python/v16/debug.py`; fix `v16 bisect` (`compile_fuel` install bijection, `auto_site_hook=True`, `stderr` diff, `V16_ONLY_SEQ`).
+- [ ] **W1-D3**: Build `0 Core SLOC` Python CLI workbench (`--save` lossless bundle + offline `v16 query <bundle>` + 2-pass `v16 coverage` + 3-way `v16 triage` + live `perf.map`/`jitdump`/`pprof` export); update stale `docs/guide/getting-started.md`.
