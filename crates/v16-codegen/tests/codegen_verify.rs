@@ -1635,14 +1635,15 @@ fn aarch64_immediate_materialization_exhaustive_disasm_oracle() {
                 && ops.first().copied() == Some(reg.as_str())
                 && ops.get(1).copied() == Some("[x17]")
             {
-                stored_reg = true;
                 break;
             }
             if matches!(mnem, "mov" | "movz" | "movn" | "movk")
                 && let Some(dst) = ops.first().copied()
-                && dst.starts_with('x')
+                && (dst.starts_with('x') || dst.starts_with('w'))
                 && ops.get(1).is_some_and(|s| s.starts_with('#'))
             {
+                let is_w = dst.starts_with('w');
+                let canon_dst = format!("x{}", &dst[1..]);
                 let imm_v = parse_a64_u64(ops[1]);
                 let shift = ops
                     .get(2)
@@ -1650,22 +1651,25 @@ fn aarch64_immediate_materialization_exhaustive_disasm_oracle() {
                     .map_or(0u32, |s| parse_a64_u64(s) as u32);
                 match mnem {
                     "mov" => {
-                        target_reg = Some(dst.to_owned());
-                        mat_val = imm_v;
+                        target_reg = Some(canon_dst);
+                        mat_val = if is_w { imm_v & 0xFFFF_FFFF } else { imm_v };
                         saw_imm = true;
                     }
                     "movz" => {
-                        target_reg = Some(dst.to_owned());
-                        mat_val = imm_v << shift;
+                        target_reg = Some(canon_dst);
+                        let raw = imm_v << shift;
+                        mat_val = if is_w { raw & 0xFFFF_FFFF } else { raw };
                         saw_imm = true;
                     }
                     "movn" => {
-                        target_reg = Some(dst.to_owned());
-                        mat_val = !(imm_v << shift);
+                        target_reg = Some(canon_dst);
+                        let raw = !(imm_v << shift);
+                        mat_val = if is_w { raw & 0xFFFF_FFFF } else { raw };
                         saw_imm = true;
                     }
-                    "movk" if target_reg.as_deref() == Some(dst) => {
-                        mat_val = (mat_val & !(0xFFFFu64 << shift)) | ((imm_v & 0xFFFF) << shift);
+                    "movk" if target_reg.as_deref() == Some(canon_dst.as_str()) => {
+                        let raw = (mat_val & !(0xFFFFu64 << shift)) | ((imm_v & 0xFFFF) << shift);
+                        mat_val = if is_w { raw & 0xFFFF_FFFF } else { raw };
                         saw_imm = true;
                     }
                     _ => {}

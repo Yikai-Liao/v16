@@ -21,7 +21,7 @@ quote = "1"
 proc-macro2 = "1"
 cranelift-entity = "0.139"
 regalloc2 = "0.15"
-asmkit-rs = { version = "0.9", default-features = false, features = ["x86", "aarch64"] }
+asmkit-rs = { git = "https://github.com/Yikai-Liao/asmkit.git", rev = "cdf4511886083da15eba88b5da9d7a69a0a5bc4e", default-features = false, features = ["x86", "aarch64"] }
 iced-x86 = "1.22"
 exarmo-aarch64 = "0.4"
 gimli = { version = "0.34", features = ["write", "std"] }

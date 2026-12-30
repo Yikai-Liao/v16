@@ -409,6 +409,22 @@ class TestContractHonesty(unittest.TestCase):
             a13 = 14
             a14 = 15
             a15 = 16
+            a16 = 17
+            a17 = 18
+            a18 = 19
+            a19 = 20
+            a20 = 21
+            a21 = 22
+            a22 = 23
+            a23 = 24
+            a24 = 25
+            a25 = 26
+            a26 = 27
+            a27 = 28
+            a28 = 29
+            a29 = 30
+            a30 = 31
+            a31 = 32
             for _ in range(n):
                 a0 = a0 + a1
                 a1 = a1 + a2
@@ -425,10 +441,28 @@ class TestContractHonesty(unittest.TestCase):
                 a12 = a12 + a13
                 a13 = a13 + a14
                 a14 = a14 + a15
-                a15 = a15 + a0
+                a15 = a15 + a16
+                a16 = a16 + a17
+                a17 = a17 + a18
+                a18 = a18 + a19
+                a19 = a19 + a20
+                a20 = a20 + a21
+                a21 = a21 + a22
+                a22 = a22 + a23
+                a23 = a23 + a24
+                a24 = a24 + a25
+                a25 = a25 + a26
+                a26 = a26 + a27
+                a27 = a27 + a28
+                a28 = a28 + a29
+                a29 = a29 + a30
+                a30 = a30 + a31
+                a31 = a31 + a0
             return (
                 a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7
                 + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15
+                + a16 + a17 + a18 + a19 + a20 + a21 + a22 + a23
+                + a24 + a25 + a26 + a27 + a28 + a29 + a30 + a31
             )
 
         with _V16.disabled():
