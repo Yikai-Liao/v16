@@ -163,10 +163,7 @@ impl CompiledArtifact {
     }
 
     pub fn frame_bytes(&self) -> u32 {
-        self.prologue_cfi.as_ref().map_or(0, |c| match self.arch {
-            TargetArch::X86_64 => c.frame_size.saturating_add(8),
-            TargetArch::AArch64 => c.frame_size,
-        })
+        self.prologue_cfi.as_ref().map_or(0, |c| c.frame_size)
     }
 
     pub fn spilled_vregs(&self) -> u32 {

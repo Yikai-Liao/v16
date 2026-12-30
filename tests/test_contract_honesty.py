@@ -7,6 +7,7 @@ import importlib
 import importlib.util
 import math
 import os
+import platform
 import unittest
 from typing import Any
 
@@ -254,6 +255,218 @@ class TestContractHonesty(unittest.TestCase):
             deopt_exits=0,
             stock_fallbacks=1,
             label="single bool fallback",
+        )
+
+    def test_math_domain_and_non_finite_deopts(self) -> None:
+        extreme_inputs: tuple[float | int, ...] = (
+            -float("inf"),
+            -1e308,
+            -1.0,
+            -0.0,
+            0.0,
+            1.0,
+            1e308,
+            float("inf"),
+            float("nan"),
+            (1 << 53) + 1,
+            -((1 << 53) + 1),
+            1 << 63,
+            -((1 << 63) + 1),
+        )
+
+        def eval_outcome(fn: Any, *args: Any) -> tuple[Any, ...]:
+            try:
+                val = fn(*args)
+            except Exception as exc:  # noqa: BLE001
+                return ("err", type(exc).__name__)
+            if isinstance(val, float):
+                if math.isnan(val):
+                    return ("ok", "float", "nan")
+                return ("ok", "float", math.copysign(1.0, val), val)
+            return ("ok", type(val).__name__, val)
+
+        for name in ("sqrt", "sin", "cos", "fabs", "floor", "ceil"):
+            ns: dict[str, Any] = {"math": math}
+            exec(f"def f_{name}(x):\n    return math.{name}(x)\n", ns)
+            fn = ns[f"f_{name}"]
+            self.assertEqual(eval_outcome(fn, 0.5), eval_outcome(getattr(math, name), 0.5))
+            if name == "sqrt":
+                neg_zero = fn(-0.0)
+                self.assertEqual(neg_zero, 0.0)
+                self.assertEqual(math.copysign(1.0, neg_zero), -1.0)
+            assert_native_witness(self, _V16.inspect(fn), label=f"math.{name}_warm")
+            for x in extreme_inputs:
+                with _V16.disabled():
+                    expected = eval_outcome(fn, x)
+                got = eval_outcome(fn, x)
+                self.assertEqual(got, expected, f"math.{name}({x!r}): got={got} expected={expected}")
+
+        ns_h: dict[str, Any] = {"math": math}
+        exec("def f_hypot(x, y):\n    return math.hypot(x, y)\n", ns_h)
+        f_hypot = ns_h["f_hypot"]
+        self.assertEqual(f_hypot(3.0, 4.0), 5.0)
+        assert_native_witness(self, _V16.inspect(f_hypot), label="math.hypot_warm")
+        for x in extreme_inputs:
+            for y in extreme_inputs:
+                with _V16.disabled():
+                    expected = eval_outcome(f_hypot, x, y)
+                got = eval_outcome(f_hypot, x, y)
+                self.assertEqual(
+                    got, expected, f"math.hypot({x!r}, {y!r}): got={got} expected={expected}"
+                )
+
+    def test_wrong_arity_and_budget_exhaustion_preserve_compiled_specs(self) -> None:
+        set_fuel = getattr(_V16, "set_compile_fuel", None) or getattr(
+            getattr(_V16, "_v16", None), "set_compile_fuel", None
+        )
+        self.assertIsNotNone(set_fuel, "expected set_compile_fuel")
+
+        def add2(a: Any, b: Any) -> Any:
+            return a + b
+
+        self.assertEqual(add2(3, 4), 7)
+        info0 = _V16.inspect(add2)
+        assert_native_witness(self, info0, label="add2_initial")
+
+        try:
+            # Interleave wrong-arity calls, unsupported types, and compile_fuel=0.
+            with self.assertRaises(TypeError):
+                add2()  # type: ignore[call-arg]
+            with self.assertRaises(TypeError):
+                add2(1)  # type: ignore[call-arg]
+            with self.assertRaises(TypeError):
+                add2(1, 2, 3)  # type: ignore[call-arg]
+            self.assertEqual(add2("a", "b"), "ab")
+            with self.assertRaises(TypeError):
+                add2(None, None)
+            with self.assertRaises(TypeError):
+                add2(object(), object())
+            set_fuel(0)
+            self.assertEqual(add2(1.5, 2.5), 4.0)
+
+            info_pre = _V16.inspect(add2)
+            self.assertIs(info_pre["compiled"], True, f"errors/fuel wiped specs: {info_pre}")
+            self.assertEqual(add2(10, 20), 30)
+            self.assertEqual(add2(11, 22), 33)
+            info_post = _V16.inspect(add2)
+            self.assertIs(info_post["compiled"], True, f"post-call lost specs: {info_post}")
+            assert_counter_deltas(
+                self,
+                info_pre,
+                info_post,
+                native_ok_returns=2,
+                deopt_exits=0,
+                stock_fallbacks=0,
+                label="post-error/fuel native survival",
+            )
+        finally:
+            set_fuel(None)
+
+    def test_compile_metrics_reports_real_frame_pc_loc_and_spills(self) -> None:
+        is_x86 = platform.machine().lower() in ("x86_64", "amd64")
+
+        def assert_frame_abi_aligned(frame_bytes: int, label: str) -> None:
+            self.assertGreater(frame_bytes, 0, f"{label}: frame_bytes must be > 0")
+            if is_x86:
+                self.assertEqual(
+                    (frame_bytes + 8) % 16,
+                    0,
+                    f"{label}: x86_64 frame_bytes={frame_bytes} + 8B ret addr must be 16B-aligned",
+                )
+            else:
+                self.assertEqual(
+                    frame_bytes % 16,
+                    0,
+                    f"{label}: frame_bytes={frame_bytes} must be 16B-aligned",
+                )
+
+        def leaf_add(a: int, b: int) -> int:
+            return a + b
+
+        self.assertEqual(leaf_add(4, 9), 13)
+        self.assertEqual(leaf_add(5, 6), 11)
+        leaf_info = _V16.inspect(leaf_add)
+        assert_native_witness(self, leaf_info, min_calls=2, label="leaf_add_metrics")
+        cm = leaf_info["compile_metrics"]
+        assert_frame_abi_aligned(cm["frame_bytes"], "leaf_add")
+        self.assertGreater(cm["pc_loc_count"], 0, f"expected pc_loc_count > 0: {cm}")
+        self.assertEqual(cm["spilled_vregs"], 0, f"leaf should not spill: {cm}")
+
+        def spill_loop(n: int) -> int:
+            a0 = 1
+            a1 = 2
+            a2 = 3
+            a3 = 4
+            a4 = 5
+            a5 = 6
+            a6 = 7
+            a7 = 8
+            a8 = 9
+            a9 = 10
+            a10 = 11
+            a11 = 12
+            a12 = 13
+            a13 = 14
+            a14 = 15
+            a15 = 16
+            for _ in range(n):
+                a0 = a0 + a1
+                a1 = a1 + a2
+                a2 = a2 + a3
+                a3 = a3 + a4
+                a4 = a4 + a5
+                a5 = a5 + a6
+                a6 = a6 + a7
+                a7 = a7 + a8
+                a8 = a8 + a9
+                a9 = a9 + a10
+                a10 = a10 + a11
+                a11 = a11 + a12
+                a12 = a12 + a13
+                a13 = a13 + a14
+                a14 = a14 + a15
+                a15 = a15 + a0
+            return (
+                a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7
+                + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15
+            )
+
+        self.assertEqual(spill_loop(3), spill_loop(3))
+        spill_info = _V16.inspect(spill_loop)
+        assert_native_witness(self, spill_info, min_calls=2, label="spill_loop_metrics")
+        scm = spill_info["compile_metrics"]
+        assert_frame_abi_aligned(scm["frame_bytes"], "spill_loop")
+        self.assertGreater(scm["frame_bytes"], cm["frame_bytes"], f"expected larger frame: {scm}")
+        self.assertGreater(scm["pc_loc_count"], 0, f"expected pc_loc_count > 0: {scm}")
+        self.assertGreater(scm["spilled_vregs"], 0, f"expected spilled_vregs > 0: {scm}")
+
+    def test_unrelated_global_mutations_do_not_exhaust_blocked_recompiles(self) -> None:
+        ns: dict[str, Any] = {"A": 1, "B": object()}
+        exec("def wait_for_b(x):\n    return x + A + B\n", ns)
+        fn = ns["wait_for_b"]
+        with self.assertRaises(TypeError):
+            fn(1)
+        for idx in range(12):
+            ns["A"] = idx + 2
+            with self.assertRaises(TypeError):
+                fn(1)
+        ns["B"] = 10
+        info_pre = _V16.inspect(fn)
+        self.assertEqual(fn(5), 5 + 13 + 10)
+        self.assertEqual(fn(6), 6 + 13 + 10)
+        info_post = _V16.inspect(fn)
+        self.assertIs(info_post["compiled"], True, f"unrelated global mutations locked out fn: {info_post}")
+        self.assertGreaterEqual(info_post["native_ok_returns"], 2)
+        self.assertEqual(info_post["deopt_exits"], 0)
+        self.assertEqual(info_post["stock_fallbacks"], info_pre["stock_fallbacks"])
+        assert_counter_deltas(
+            self,
+            info_pre,
+            info_post,
+            native_ok_returns=2,
+            deopt_exits=0,
+            stock_fallbacks=0,
+            label="wait_for_b after B initialized",
         )
 
 

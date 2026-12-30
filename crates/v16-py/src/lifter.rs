@@ -305,22 +305,24 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             .ok_or_else(|| s_err("bad branch target"))
     }
 
-    fn watch_dict_key(&mut self, dict: *mut PyObj, key: *mut PyObj) -> Result<(), LiftErr> {
+    fn watch_dict_key(
+        &mut self,
+        dict: *mut PyObj,
+        key: *mut PyObj,
+    ) -> Result<Option<(Arc<WatchedEpoch>, u64)>, LiftErr> {
         let Some(hook) = self.watch_key else {
-            return Ok(());
+            return Ok(None);
         };
         let (ep, snap) = hook(dict, key).map_err(LiftErr::Structural)?;
-        if !self.watched_epochs.iter().any(|(e, _)| Arc::ptr_eq(e, &ep)) {
-            self.watched_epochs.push((ep, snap));
+        if let Some(existing) = self
+            .watched_epochs
+            .iter()
+            .find(|(e, _)| Arc::ptr_eq(e, &ep))
+        {
+            return Ok(Some(existing.clone()));
         }
-        Ok(())
-    }
-
-    fn unsupported_global(&self, reason: &str) -> LiftErr {
-        LiftErr::UnsupportedGlobal {
-            reason: reason.into(),
-            watched_epochs: self.watched_epochs.clone(),
-        }
+        self.watched_epochs.push((Arc::clone(&ep), snap));
+        Ok(Some((ep, snap)))
     }
 
     fn enqueue_edge(
@@ -511,13 +513,22 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             .meta
             .name_at(name_idx)
             .ok_or_else(|| s_err("global OOB"))?;
-        self.watch_dict_key(self.globals_dict, name)?;
+        let mut fail_eps: Vec<(Arc<WatchedEpoch>, u64)> = self
+            .watch_dict_key(self.globals_dict, name)?
+            .into_iter()
+            .collect();
         let obj = match island::dict_get_owned(self.py, self.globals_dict, name) {
             Some(o) => o,
             None => {
-                self.watch_dict_key(self.builtins_dict, name)?;
-                island::dict_get_owned(self.py, self.builtins_dict, name)
-                    .ok_or_else(|| self.unsupported_global("global not found"))?
+                if let Some(ep) = self.watch_dict_key(self.builtins_dict, name)? {
+                    fail_eps.push(ep);
+                }
+                island::dict_get_owned(self.py, self.builtins_dict, name).ok_or_else(|| {
+                    LiftErr::UnsupportedGlobal {
+                        reason: "global not found".into(),
+                        watched_epochs: fail_eps.clone(),
+                    }
+                })?
             }
         };
         let raw = obj.as_ptr();
@@ -533,7 +544,10 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         {
             Ok(self.scalar_slot(bb, s))
         } else {
-            Err(self.unsupported_global("unsupported global object"))
+            Err(LiftErr::UnsupportedGlobal {
+                reason: "unsupported global object".into(),
+                watched_epochs: fail_eps,
+            })
         }
     }
 
@@ -606,6 +620,10 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                                 let inf = self.graph.const_f64(*bb, f64::INFINITY);
                                 let fin = self.graph.compare(*bb, CmpPred::Lt, av, inf);
                                 self.emit_guard(bb, fin);
+                            } else if m1 == Math1::Sqrt {
+                                let zero = self.graph.const_f64(*bb, 0.0);
+                                let non_neg = self.graph.compare(*bb, CmpPred::Ge, x, zero);
+                                self.emit_guard(bb, non_neg);
                             }
                             let fv = self.graph.unary(*bb, UnaryOp::Math(m1), x);
                             if int_round {
@@ -695,13 +713,20 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                         .name_at(name_idx)
                         .ok_or_else(|| s_err("attr OOB"))?;
                     let md = CanonicalBuiltins::raw_ptr(&self.canon.math_dict);
-                    self.watch_dict_key(md, name)?;
-                    let attr = island::dict_get_owned(self.py, md, name)
-                        .ok_or_else(|| self.unsupported_global("math attr missing"))?;
-                    let idx = self
-                        .canon
-                        .math_idx(attr.as_ptr())
-                        .ok_or_else(|| self.unsupported_global("unsupported math attr"))?;
+                    let m_eps: Vec<(Arc<WatchedEpoch>, u64)> =
+                        self.watch_dict_key(md, name)?.into_iter().collect();
+                    let attr = island::dict_get_owned(self.py, md, name).ok_or_else(|| {
+                        LiftErr::UnsupportedGlobal {
+                            reason: "math attr missing".into(),
+                            watched_epochs: m_eps.clone(),
+                        }
+                    })?;
+                    let idx = self.canon.math_idx(attr.as_ptr()).ok_or_else(|| {
+                        LiftErr::UnsupportedGlobal {
+                            reason: "unsupported math attr".into(),
+                            watched_epochs: m_eps,
+                        }
+                    })?;
                     frame.push_with_null(StackSlot::Static(StaticSlot::MathFn(idx)), load_method);
                 }
                 Op::BinaryOp(op) => {
@@ -894,8 +919,11 @@ pub fn lift_function<'py>(
     canon: &CanonicalBuiltins,
     watch_key: Option<WatchFn>,
 ) -> Result<LiftedFn, LiftErr> {
-    if !meta.is_plain_scalar_sig() || meta.argcount() != arg_types.len() {
+    if !meta.is_plain_scalar_sig() {
         return Err(s_err("unsupported signature or flags"));
+    }
+    if meta.argcount() != arg_types.len() {
+        return Err(LiftErr::UnsupportedArgTypes("argcount mismatch".into()));
     }
     let (mut insns, mut offset_to_idx) = (Vec::new(), BTreeMap::new());
     for item in meta.decode() {

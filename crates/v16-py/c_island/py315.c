@@ -25,9 +25,15 @@
 
 _Static_assert(sizeof(void *) == 8, "V16 requires 64-bit pointers");
 _Static_assert(sizeof(_Atomic(uintptr_t)) == sizeof(uintptr_t), "atomic uintptr_t size mismatch");
+_Static_assert(sizeof(_Atomic(uint64_t)) == sizeof(uint64_t), "atomic uint64_t size mismatch");
 _Static_assert(ATOMIC_POINTER_LOCK_FREE == 2, "atomic pointer must be lock-free");
 
 static PyThreadState *current_tstate(void) { return PyThreadState_GetUnchecked(); }
+
+int v16_is_main_interpreter(void) {
+    PyThreadState *ts = current_tstate();
+    return (ts != NULL && ts->interp != NULL && ts->interp == PyInterpreterState_Main()) ? 1 : 0;
+}
 
 static uint8_t deinst(uint8_t op) {
     const uint8_t u = _PyCode_Deinstrument(op);
@@ -115,6 +121,9 @@ uint64_t v16_abi_layout_hash(void) {
         ABI_F(V16DecodedInstr, obj_const),
         ABI_S(V16FnInfo),
         ABI_F(V16FnInfo, code), ABI_F(V16FnInfo, globals), ABI_F(V16FnInfo, builtins), ABI_F(V16FnInfo, is_plain),
+        ABI_S(V16JitRuntime),
+        ABI_F(V16JitRuntime, eval_breaker_ptr), ABI_F(V16JitRuntime, clean_eval_breaker),
+        ABI_F(V16JitRuntime, libm_table),
     };
     uint64_t h = UINT64_C(0xcbf29ce484222325);
     for (size_t i = 0; i < sizeof(kPairs) / sizeof(kPairs[0]); ++i)
@@ -300,36 +309,44 @@ uint32_t v16_unbox_scalar(PyObject *obj, uint64_t *bits) {
     return tag;
 }
 
-typedef struct V16JitRuntime {
-    const uintptr_t *eval_breaker_ptr;
-    uintptr_t        clean_eval_breaker;
-    const void      *libm_table;
-} V16JitRuntime;
-
 static _Atomic(V16SlowVc) g_slow_vc = NULL;
 
 static inline uint32_t enter_unbox(
     PyThreadState *ts, PyObject *func, PyObject *const *args, size_t nargs, uint64_t raw[8],
-    uint16_t *sig_out
+    uint16_t *sig_out, int check_arity
 ) {
     if (has_active_or_registered_monitoring(ts)) return V16_ENTER_OBSERVED;
     const PyFunctionObject *fo = (const PyFunctionObject *)func;
 #ifdef Py_GIL_DISABLED
-    int plain = 0;
+    int plain = 0, arity_ok = !check_arity;
     Py_BEGIN_CRITICAL_SECTION(func);
     plain = (fo->func_defaults == NULL && fo->func_kwdefaults == NULL && fo->func_closure == NULL);
+    if (plain && check_arity && nargs <= 8u && fo->func_code != NULL)
+        arity_ok = (((const PyCodeObject *)fo->func_code)->co_argcount == (int)nargs);
     Py_END_CRITICAL_SECTION();
     if (!plain) return V16_ENTER_NOT_PLAIN;
+    if (nargs > 8u || !arity_ok) return V16_ENTER_BAD_ARGS;
 #else
     if (((uintptr_t)fo->func_defaults | (uintptr_t)fo->func_kwdefaults |
          (uintptr_t)fo->func_closure) != 0u)
         return V16_ENTER_NOT_PLAIN;
-#endif
     if (nargs > 8u) return V16_ENTER_BAD_ARGS;
+    if (check_arity && (fo->func_code == NULL ||
+                        ((const PyCodeObject *)fo->func_code)->co_argcount != (int)nargs))
+        return V16_ENTER_BAD_ARGS;
+#endif
     uint16_t sig = 0u;
     for (size_t i = 0; i < nargs; ++i) {
-        uint32_t tag = unbox_num_fast(args[i], &raw[i]);
-        if (tag == V16_SCALAR_OTHER) return V16_ENTER_BAD_ARGS;
+        PyObject *arg = args[i];
+        uint32_t tag = unbox_num_fast(arg, &raw[i]);
+        if (tag == V16_SCALAR_OTHER) {
+            if (arg == Py_True || arg == Py_False) {
+                raw[i] = (uint64_t)(arg == Py_True);
+                tag = V16_SCALAR_BOOL;
+            } else {
+                return V16_ENTER_BAD_ARGS;
+            }
+        }
         sig |= (uint16_t)(tag << (2u * i));
     }
     *sig_out = sig;
@@ -338,13 +355,13 @@ static inline uint32_t enter_unbox(
 
 #ifndef Py_GIL_DISABLED
 typedef struct V16HotSlot {
-    uint64_t    epoch;
-    uintptr_t   func_key;
-    V16JitEntry entry;
-    uint64_t   *counters;
-    uint16_t    sig_bits;
-    uint8_t     ret_tag;
-    uint8_t     has_safepoint;
+    uint64_t           epoch;
+    uintptr_t          func_key;
+    V16JitEntry        entry;
+    _Atomic(uint64_t) *counters;
+    uint16_t           sig_bits;
+    uint8_t            ret_tag;
+    uint8_t            has_safepoint;
 } V16HotSlot;
 
 static V16HotSlot  g_hot_cache[256];
@@ -379,7 +396,7 @@ static PyObject *vectorcall_trampoline(
         uint64_t raw[8];
         uint16_t sig = 0u;
         PyThreadState *ts = current_tstate();
-        if (enter_unbox(ts, func, args, PyVectorcall_NARGS(nargsf), raw, &sig) == V16_ENTER_OK) {
+        if (enter_unbox(ts, func, args, PyVectorcall_NARGS(nargsf), raw, &sig, 0) == V16_ENTER_OK) {
             const uintptr_t key = (uintptr_t)func;
             const V16HotSlot *slot = &g_hot_cache[hot_slot_idx(key, sig)];
             if (slot->epoch == g_hot_epoch && slot->func_key == key && slot->sig_bits == sig) {
@@ -391,16 +408,20 @@ static PyObject *vectorcall_trampoline(
                     const int32_t st = slot->entry(raw, &rt, out_bits);
                     if (st != 0)
                         return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(
-                            func, args, nargsf, kwnames, st, slot->counters
+                            func, args, nargsf, kwnames, st
                         );
-                    slot->counters[0] += 1u;
+                    atomic_store_explicit(
+                        &slot->counters[0],
+                        atomic_load_explicit(&slot->counters[0], memory_order_relaxed) + 1u,
+                        memory_order_relaxed
+                    );
                     return box_hot_scalar(ts, out_bits[0], slot->ret_tag);
                 }
             }
         }
     }
 #endif
-    return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(func, args, nargsf, kwnames, 0, NULL);
+    return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(func, args, nargsf, kwnames, 0);
 }
 
 vectorcallfunc v16_hot_init(V16SlowVc slow_vc, const void *libm_table) {
@@ -420,12 +441,13 @@ void v16_hot_bump(void) {
 }
 
 void v16_hot_put(
-    uintptr_t key, uint16_t sig, V16JitEntry entry, uint64_t *counters, uint8_t ret_tag,
+    uintptr_t key, uint16_t sig, V16JitEntry entry, void *counters, uint8_t ret_tag,
     uint8_t has_safepoint
 ) {
 #ifndef Py_GIL_DISABLED
-    g_hot_cache[hot_slot_idx(key, sig)] =
-        (V16HotSlot){g_hot_epoch, key, entry, counters, sig, ret_tag, has_safepoint};
+    g_hot_cache[hot_slot_idx(key, sig)] = (V16HotSlot){
+        g_hot_epoch, key, entry, (_Atomic(uint64_t) *)counters, sig, ret_tag, has_safepoint,
+    };
 #else
     (void)(key + sig + ret_tag + has_safepoint + (uintptr_t)entry + (uintptr_t)counters);
 #endif
@@ -434,7 +456,7 @@ void v16_hot_put(
 uint32_t v16_enter_fast(
     PyObject *func, PyObject *const *args, size_t nargs, uint64_t raw[8], uint16_t *sig_bits
 ) {
-    return enter_unbox(current_tstate(), func, args, nargs, raw, sig_bits);
+    return enter_unbox(current_tstate(), func, args, nargs, raw, sig_bits, 1);
 }
 
 int v16_eval_breaker_snapshot(const uintptr_t **eb_ptr, uint64_t *clean_val) {

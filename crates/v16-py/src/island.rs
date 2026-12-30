@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 use pyo3::ffi;
 use pyo3::types::{PyDict, PyDictMethods, PyList};
 use pyo3::{Bound, PyAny, PyResult, Python};
+use v16_codegen::{JitRuntime, LibmTable};
 use v16_ir::{BinaryOp, CmpPred};
 
 type PyObj = ffi::PyObject;
@@ -111,31 +112,42 @@ abi_struct! {
     }
 }
 
-const ABI_HASH: u64 = RawFnInfo::hash_layout(RawDecodedInstr::hash_layout(
+const fn hash_jit_runtime(mut h: u64) -> u64 {
+    h = fnv_mix(fnv_mix(h, 0), size_of::<JitRuntime>());
+    h = fnv_mix(
+        fnv_mix(h, offset_of!(JitRuntime, eval_breaker_ptr)),
+        size_of::<*const usize>(),
+    );
+    h = fnv_mix(
+        fnv_mix(h, offset_of!(JitRuntime, clean_eval_breaker)),
+        size_of::<usize>(),
+    );
+    fnv_mix(
+        fnv_mix(h, offset_of!(JitRuntime, libm_table)),
+        size_of::<*const LibmTable>(),
+    )
+}
+
+const ABI_HASH: u64 = hash_jit_runtime(RawFnInfo::hash_layout(RawDecodedInstr::hash_layout(
     RawCodeMeta::hash_layout(V16AbiLayout::hash_layout(0xcbf2_9ce4_8422_2325)),
-));
+)));
 
 pub type VectorcallFn = Option<ffi::vectorcallfunc>;
 pub type FuncEventCb = extern "C" fn(u32, *mut PyObj);
 pub type DictEventCb = extern "C" fn(u32, *mut PyObj, *mut PyObj);
 pub type JitEntryFn = extern "C" fn(*const u64, *const c_void, *mut u64) -> i32;
-pub type SlowVcFn = extern "C" fn(
-    *mut PyObj,
-    *const *mut PyObj,
-    usize,
-    *mut PyObj,
-    i32,
-    *const c_void,
-) -> *mut PyObj;
+pub type SlowVcFn =
+    extern "C" fn(*mut PyObj, *const *mut PyObj, usize, *mut PyObj, i32) -> *mut PyObj;
 
 unsafe extern "C" {
     fn v16_abi_layout_hash() -> u64;
     fn v16_get_abi_layout(out: *mut V16AbiLayout);
+    fn v16_is_main_interpreter() -> c_int;
     fn v16_code_meta(code: *mut PyObj, out: *mut RawCodeMeta) -> c_int;
     fn v16_decode_instr(u: *const u16, n: usize, ip: *mut usize, o: *mut RawDecodedInstr) -> c_int;
     fn v16_hot_init(slow: SlowVcFn, libm: *const c_void) -> VectorcallFn;
     fn v16_hot_bump();
-    fn v16_hot_put(k: usize, s: u16, e: JitEntryFn, c: *mut u64, rt: u8, sp: u8);
+    fn v16_hot_put(k: usize, s: u16, e: JitEntryFn, c: *mut c_void, rt: u8, sp: u8);
     fn v16_enter_fast(
         f: *mut PyObj,
         a: *const *mut PyObj,
@@ -525,7 +537,13 @@ pub fn hot_bump() {
 }
 
 #[inline]
-pub fn hot_put(key: usize, sig: u16, entry: usize, cnt: *const u64, rtag: u8, safepoint: bool) {
+pub fn is_main_interpreter() -> bool {
+    // SAFETY: Reads active thread state's interpreter pointer and compares with main interpreter.
+    unsafe { v16_is_main_interpreter() == 1 }
+}
+
+#[inline]
+pub fn hot_put(key: usize, sig: u16, entry: usize, cnt: *const c_void, rtag: u8, safepoint: bool) {
     // SAFETY: Caller pins live sealed RX `entry` and live `FnCounters`; GIL-only cache slot.
     unsafe {
         let f = std::mem::transmute::<usize, JitEntryFn>(entry);

@@ -65,6 +65,12 @@ typedef struct V16FnInfo {
     int32_t   is_plain;
 } V16FnInfo;
 
+typedef struct V16JitRuntime {
+    const uintptr_t *eval_breaker_ptr;
+    uintptr_t        clean_eval_breaker;
+    const void      *libm_table;
+} V16JitRuntime;
+
 #define V16_SCALAR_OTHER 0u
 #define V16_SCALAR_I64   1u
 #define V16_SCALAR_F64   2u
@@ -95,18 +101,18 @@ typedef void (*V16FuncEventCb)(uint32_t event, PyObject *func);
 typedef void (*V16DictEventCb)(uint32_t event, PyObject *dict, PyObject *key);
 typedef int32_t (*V16JitEntry)(const uint64_t *args, const void *rt, uint64_t *out);
 typedef PyObject *(*V16SlowVc)(
-    PyObject *func, PyObject *const *args, size_t nargsf, PyObject *kwnames, int32_t hot_status,
-    const void *hot_counters
+    PyObject *func, PyObject *const *args, size_t nargsf, PyObject *kwnames, int32_t hot_status
 );
 
 uint64_t v16_abi_layout_hash(void);
 void v16_get_abi_layout(V16AbiLayout *out);
+int v16_is_main_interpreter(void);
 int v16_code_meta(PyObject *code, V16CodeMeta *out);
 int v16_decode_instr(const uint16_t *units, size_t len, size_t *ip, V16DecodedInstr *out);
 vectorcallfunc v16_hot_init(V16SlowVc slow_vc, const void *libm_table);
 void v16_hot_bump(void);
 void v16_hot_put(
-    uintptr_t key, uint16_t sig, V16JitEntry entry, uint64_t *counters, uint8_t ret_tag,
+    uintptr_t key, uint16_t sig, V16JitEntry entry, void *counters, uint8_t ret_tag,
     uint8_t has_safepoint
 );
 uint32_t v16_enter_fast(

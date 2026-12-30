@@ -414,6 +414,233 @@ impl<'ast> Visit<'ast> for AstAuditor<'_> {
     }
 }
 
+fn has_safety_comment_above(lines: &[&str], unsafe_line: usize, unsafe_col: usize) -> bool {
+    let cur = lines[unsafe_line];
+    let prefix = &cur[..unsafe_col];
+    if prefix.to_ascii_lowercase().contains("safety:") {
+        return true;
+    }
+    if prefix.trim_start().starts_with("#[") {
+        return false;
+    }
+    let mut in_comment = false;
+    for j in (0..unsafe_line).rev() {
+        let t = lines[j].trim();
+        if t.starts_with("//") {
+            if t.to_ascii_lowercase().contains("safety:") {
+                return true;
+            }
+            in_comment = true;
+            continue;
+        }
+        if in_comment || t.is_empty() || t.starts_with('#') {
+            return false;
+        }
+        if t.ends_with([';', '{', '}', ']']) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Cross-platform `// SAFETY:` check over ALL `unsafe { ... }` blocks (including `#[cfg(macos/aarch64)]`),
+/// skipping `#[cfg(test)]` items while catching missing comments and intervening attributes.
+fn audit_unsafe_safety_comments(rel: &str, src: &str) -> Vec<String> {
+    let lines: Vec<&str> = src.lines().collect();
+    let b = src.as_bytes();
+    let mut errs = Vec::new();
+    let (mut i, mut line, mut line_start) = (0usize, 0usize, 0usize);
+    let (mut brace_depth, mut pending_cfg_test, mut skip_test_depth) =
+        (0usize, false, None::<usize>);
+
+    let advance = |to: usize, idx: &mut usize, ln: &mut usize, ls: &mut usize| {
+        while *idx < to {
+            if b[*idx] == b'\n' {
+                *ln += 1;
+                *ls = *idx + 1;
+            }
+            *idx += 1;
+        }
+    };
+    let skip_ws_and_comments = |mut k: usize| -> usize {
+        while k < b.len() {
+            if b[k].is_ascii_whitespace() {
+                k += 1;
+            } else if b[k..].starts_with(b"//") {
+                k += b[k..]
+                    .iter()
+                    .position(|&c| c == b'\n')
+                    .unwrap_or(b.len() - k);
+            } else if b[k..].starts_with(b"/*") {
+                k += 2;
+                let mut d = 1usize;
+                while k < b.len() && d > 0 {
+                    if b[k..].starts_with(b"/*") {
+                        d += 1;
+                        k += 2;
+                    } else if b[k..].starts_with(b"*/") {
+                        d -= 1;
+                        k += 2;
+                    } else {
+                        k += 1;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        k
+    };
+    let skip_string = |mut k: usize| -> usize {
+        let q = b[k];
+        k += 1;
+        while k < b.len() && b[k] != q {
+            k += if b[k] == b'\\' { 2 } else { 1 };
+        }
+        (k + 1).min(b.len())
+    };
+    let try_skip_raw_string = |k: usize| -> Option<usize> {
+        let mut p = k;
+        if b.get(p) == Some(&b'b') || b.get(p) == Some(&b'c') {
+            p += 1;
+        }
+        if b.get(p) != Some(&b'r') {
+            return None;
+        }
+        p += 1;
+        let hashes = b[p..].iter().take_while(|&&c| c == b'#').count();
+        p += hashes;
+        if b.get(p) != Some(&b'"') {
+            return None;
+        }
+        p += 1;
+        while p < b.len() {
+            if b[p] == b'"'
+                && b[p + 1..]
+                    .iter()
+                    .take(hashes)
+                    .filter(|&&c| c == b'#')
+                    .count()
+                    == hashes
+            {
+                return Some(p + 1 + hashes);
+            }
+            p += 1;
+        }
+        Some(b.len())
+    };
+
+    while i < b.len() {
+        let next = skip_ws_and_comments(i);
+        if next > i {
+            advance(next, &mut i, &mut line, &mut line_start);
+            continue;
+        }
+        if let Some(end) = try_skip_raw_string(i) {
+            advance(end, &mut i, &mut line, &mut line_start);
+            continue;
+        }
+        if b[i] == b'"' || ((b[i] == b'b' || b[i] == b'c') && b.get(i + 1) == Some(&b'"')) {
+            let start = if b[i] == b'"' { i } else { i + 1 };
+            let end = skip_string(start);
+            advance(end, &mut i, &mut line, &mut line_start);
+            continue;
+        }
+        if b[i] == b'\'' {
+            // Distinguish char literal ('x', '\n', '\x20') from lifetime ('a, 'static).
+            if b.get(i + 1) == Some(&b'\\') {
+                let end = skip_string(i);
+                advance(end, &mut i, &mut line, &mut line_start);
+                continue;
+            }
+            if b.get(i + 2) == Some(&b'\'') {
+                advance(i + 3, &mut i, &mut line, &mut line_start);
+                continue;
+            }
+            advance(i + 1, &mut i, &mut line, &mut line_start);
+            continue;
+        }
+        if b[i] == b'#' && b.get(i + 1) == Some(&b'[') {
+            let start = i + 2;
+            let (mut k, mut depth) = (start, 1usize);
+            while k < b.len() && depth > 0 {
+                let s = skip_ws_and_comments(k);
+                if s > k {
+                    k = s;
+                    continue;
+                }
+                if let Some(end) = try_skip_raw_string(k) {
+                    k = end;
+                    continue;
+                }
+                if b[k] == b'"' {
+                    k = skip_string(k);
+                    continue;
+                }
+                if b[k] == b'[' {
+                    depth += 1;
+                } else if b[k] == b']' {
+                    depth -= 1;
+                }
+                k += 1;
+            }
+            if skip_test_depth.is_none()
+                && k > start
+                && let Ok(meta) = syn::parse_str::<Meta>(&src[start..k - 1])
+                && meta.path().is_ident("cfg")
+                && meta_is_cfg_test(&meta)
+            {
+                pending_cfg_test = true;
+            }
+            advance(k, &mut i, &mut line, &mut line_start);
+            continue;
+        }
+        if b[i] == b'{' {
+            if pending_cfg_test && skip_test_depth.is_none() {
+                skip_test_depth = Some(brace_depth);
+                pending_cfg_test = false;
+            }
+            brace_depth += 1;
+            advance(i + 1, &mut i, &mut line, &mut line_start);
+            continue;
+        }
+        if b[i] == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            if skip_test_depth == Some(brace_depth) {
+                skip_test_depth = None;
+            }
+            advance(i + 1, &mut i, &mut line, &mut line_start);
+            continue;
+        }
+        if b[i] == b';' {
+            pending_cfg_test = false;
+            advance(i + 1, &mut i, &mut line, &mut line_start);
+            continue;
+        }
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let start = i;
+            let col = i - line_start;
+            let mut k = i + 1;
+            while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
+                k += 1;
+            }
+            if &src[start..k] == "unsafe" && skip_test_depth.is_none() && !pending_cfg_test {
+                let after = skip_ws_and_comments(k);
+                if b.get(after) == Some(&b'{') && !has_safety_comment_above(&lines, line, col) {
+                    errs.push(format!(
+                        "{rel}:{}: undocumented `unsafe` block missing adjacent `// SAFETY:` comment",
+                        line + 1
+                    ));
+                }
+            }
+            advance(k, &mut i, &mut line, &mut line_start);
+            continue;
+        }
+        advance(i + 1, &mut i, &mut line, &mut line_start);
+    }
+    errs
+}
+
 fn audit_rust_source(rel: &str, src: &str) -> FileAudit {
     let file = syn::parse_file(src).unwrap_or_else(|e| panic!("syn parse {rel}: {e}"));
     let mut auditor = AstAuditor {
@@ -570,8 +797,10 @@ fn workspace_ast_and_cargo_dag_governance() {
             if FORBID_UNSAFE_FILES.contains(&rel.as_str()) {
                 seen_forbid.insert(rel.clone());
             }
-            let audit = audit_rust_source(&rel, &read(path));
+            let src = read(path);
+            let audit = audit_rust_source(&rel, &src);
             errors.extend(audit.errors);
+            errors.extend(audit_unsafe_safety_comments(&rel, &src));
             *unsafe_by_crate.entry(krate.clone()).or_insert(0) += audit.prod_unsafe_count;
         }
         let manifest = cdir.join("Cargo.toml");
@@ -736,4 +965,45 @@ fn skips_cfg_test_but_counts_cfg_not_test_unsafe() {
     let audit = audit_rust_source("crates/v16-codepool/src/lib.rs", src);
     assert_clean(&audit);
     assert_eq!(audit.prod_unsafe_count, 1);
+}
+
+#[test]
+fn adversarial_catches_cross_platform_undocumented_unsafe_blocks() {
+    let bad = concat!(
+        "#[cfg(target_os = \"macos\")]\n",
+        "fn darwin_undoc() { unsafe { foo(); } }\n",
+        "#[cfg(target_arch = \"aarch64\")]\n",
+        "fn arm_undoc() {\n    unsafe {\n        bar();\n    }\n}\n",
+        "#[cfg(target_os = \"macos\")]\n",
+        "fn attr_between_safety_and_unsafe() {\n",
+        "    // SAFETY: separated by allow attribute (fails macOS clippy)\n",
+        "    #[allow(clippy::disallowed_methods, reason = \"x\")]\n",
+        "    let _p = unsafe { mmap() };\n",
+        "}\n",
+    );
+    let errs = audit_unsafe_safety_comments("crates/v16-codepool/src/os_wx.rs", bad);
+    assert_eq!(
+        errs.len(),
+        3,
+        "expected 3 undocumented unsafe errors: {errs:?}"
+    );
+
+    let good = concat!(
+        "#[cfg(target_os = \"macos\")]\n",
+        "fn darwin_ok() {\n",
+        "    // SAFETY: documented directly above unsafe block\n",
+        "    let _p = unsafe {\n",
+        "        #[allow(clippy::disallowed_methods, reason = \"sole MAP_JIT site\")]\n",
+        "        let q = mmap();\n",
+        "        q\n",
+        "    };\n",
+        "    let _s = \"unsafe { not_code }\";\n",
+        "}\n",
+        "#[cfg(test)]\n",
+        "mod tests {\n",
+        "    fn test_only() { unsafe { foo(); } }\n",
+        "}\n",
+    );
+    let ok_errs = audit_unsafe_safety_comments("crates/v16-codepool/src/os_wx.rs", good);
+    assert!(ok_errs.is_empty(), "unexpected errors: {ok_errs:?}");
 }

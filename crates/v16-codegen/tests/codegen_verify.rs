@@ -1167,18 +1167,56 @@ fn compiled_artifact_telemetry_dual_isa() {
         .unwrap();
     heavy.set_term(exit, Terminator::Return(acc));
 
+    // Two sequential non-overlapping 14-live waves reusing the same spill slots.
+    let build_waves = |waves: usize| {
+        let mut g = PrimGraph::new_i64(2);
+        let e = g.entry;
+        let mut acc = g.param(e, 0);
+        let step = g.param(e, 1);
+        for w in 0..waves {
+            let mut live = Vec::with_capacity(14);
+            for k in 0..14i64 {
+                let c = g.const_i64(e, (w as i64) * 31 + k + 1);
+                let v = g.binary(e, BinaryOp::Add, acc, c);
+                live.push(g.binary(e, BinaryOp::BitXor, v, step));
+            }
+            acc = live
+                .into_iter()
+                .reduce(|x, y| g.binary(e, BinaryOp::Add, x, y))
+                .unwrap();
+        }
+        g.set_term(e, Terminator::Return(acc));
+        g
+    };
+    let one_wave = build_waves(1);
+    let two_waves = build_waves(2);
+
     let check_locs = |arch: TargetArch, g: &PrimGraph, art: &v16_codegen::CompiledArtifact| {
+        let cfi = art.prologue_cfi().expect("cfi");
         assert!(art.frame_bytes() > 0, "{arch:?} frame_bytes must be > 0");
         assert_eq!(
-            art.frame_bytes() % 16,
-            0,
-            "{arch:?} frame_bytes {} not 16-byte aligned",
-            art.frame_bytes()
+            art.frame_bytes(),
+            cfi.frame_size,
+            "{arch:?} frame_bytes must match PrologueCfi::frame_size"
         );
+        match arch {
+            TargetArch::X86_64 => assert_eq!(
+                (art.frame_bytes() + 8) % 16,
+                0,
+                "x86_64 frame_bytes {} + 8B return addr not 16-byte aligned",
+                art.frame_bytes()
+            ),
+            TargetArch::AArch64 => assert_eq!(
+                art.frame_bytes() % 16,
+                0,
+                "aarch64 frame_bytes {} not 16-byte aligned",
+                art.frame_bytes()
+            ),
+        }
         let locs = art.pc_locs();
         assert!(!locs.is_empty(), "{arch:?} pc_locs must be non-empty");
         assert_eq!(locs.len(), g.insts.len(), "{arch:?} one pc_loc per PrimOp");
-        let prolog_end = art.prologue_cfi().expect("cfi").prolog_end_offset;
+        let prolog_end = cfi.prolog_end_offset;
         let code_len = art.code().len() as u32;
         for w in locs.windows(2) {
             assert!(
@@ -1227,6 +1265,15 @@ fn compiled_artifact_telemetry_dual_isa() {
     for arch in [TargetArch::X86_64, TargetArch::AArch64] {
         let leaf_art = compile_graph(&leaf, arch).expect("compile leaf");
         check_locs(arch, &leaf, &leaf_art);
+        let expected_leaf_frame = match arch {
+            TargetArch::X86_64 => 40,
+            TargetArch::AArch64 => 48,
+        };
+        assert_eq!(
+            leaf_art.frame_bytes(),
+            expected_leaf_frame,
+            "{arch:?} exact leaf frame_bytes mismatch"
+        );
         assert_eq!(
             leaf_art.spilled_vregs(),
             0,
@@ -1244,6 +1291,18 @@ fn compiled_artifact_telemetry_dual_isa() {
             "{arch:?} spilling frame {} should exceed leaf frame {}",
             heavy_art.frame_bytes(),
             leaf_art.frame_bytes()
+        );
+
+        let w1 = compile_graph(&one_wave, arch).expect("compile one_wave");
+        let w2 = compile_graph(&two_waves, arch).expect("compile two_waves");
+        check_locs(arch, &one_wave, &w1);
+        check_locs(arch, &two_waves, &w2);
+        assert!(w1.spilled_vregs() > 0, "{arch:?} one_wave must spill");
+        assert!(
+            w2.spilled_vregs() > w1.spilled_vregs(),
+            "{arch:?} two non-overlapping waves must count distinct spilled vregs even under slot reuse: w1={}, w2={}",
+            w1.spilled_vregs(),
+            w2.spilled_vregs()
         );
     }
 

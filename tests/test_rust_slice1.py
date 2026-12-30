@@ -242,10 +242,26 @@ class TestRustSlice1B(unittest.TestCase):
         r_mi = add2(mi, 2)
         self.assertEqual(r_mi, 107)
         self.assertIs(type(r_mi), _MyInt)
+        r_str = add2("hi", "!")  # type: ignore[arg-type]
+        self.assertEqual(r_str, "hi!")
+        self.assertGreaterEqual(_v16.inspect(add2)["stock_fallbacks"], 2)
+
+        # Bool arguments compile natively without value-baking.
+        def bool_pick(flag: bool, x: int) -> int:
+            return x + 10 if flag else x - 10
+
+        self.assertEqual(bool_pick(False, 25), 15)
+        self.assertEqual(bool_pick(True, 25), 35)
+        self.assertEqual(bool_pick(False, 40), 30)
+        self.assertEqual(bool_pick(True, 40), 50)
+        b_info = _v16.inspect(bool_pick)
+        assert_native_witness(self, b_info, min_calls=4, label="bool_pick")
+        self.assertEqual(len(b_info["entries"]), 1)
+
         r_b = add2(True, False)
         self.assertEqual(r_b, 1)
         self.assertIs(type(r_b), int)
-        self.assertGreaterEqual(_v16.inspect(add2)["stock_fallbacks"], 2)
+        self.assertEqual(add2(True, True), 2)
 
         # CPython test_list_overwrite_local regression: zero extra ref held across fallback.
         def foo(x: object) -> None:

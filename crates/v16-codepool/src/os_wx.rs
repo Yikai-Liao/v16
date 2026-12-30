@@ -230,20 +230,22 @@ impl Drop for JitWriteGuard {
 
 #[cfg(target_os = "macos")]
 fn seal_platform(bytes: &[u8], map_len: usize) -> Result<WxMapping, PoolError> {
-    // SAFETY: Allocates an anonymous MAP_JIT region sized `map_len` on Darwin.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "sole macOS MAP_JIT W^X mapping site"
-    )]
+    // SAFETY: Allocates an anonymous MAP_JIT region sized `map_len` on Darwin,
+    // immediately wrapped in `MappedRegion`.
     let raw = unsafe {
-        libc::mmap(
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "sole macOS MAP_JIT W^X mapping site"
+        )]
+        let ptr = libc::mmap(
             ptr::null_mut(),
             map_len,
             libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
             libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
             -1,
             0,
-        )
+        );
+        ptr
     };
     let rx = MappedRegion::from_raw(raw, map_len, "mmap MAP_JIT")?;
     {
