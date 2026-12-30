@@ -118,6 +118,13 @@ _EXTERN_C_STR_RE = re.compile(r'extern\s+"C(?:-unwind)?"')
 _PY_VERSION_LEAK_RE = re.compile(
     r"\b(?:PY_VERSION_HEX|LOAD_FAST_BORROW|LOAD_COMMON_CONSTANT|STORE_FAST_STORE_FAST|LOAD_SMALL_INT)\b"
 )
+_DEFINE_OPS_RE = re.compile(r"\bdefine_ops\s*!\s*[\{\(\[]")
+_BRACE_CLOSER = {"{": "}", "(": ")", "[": "]"}
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_PRIM_OP_TYPE_SUFFIX_RE = re.compile(
+    r"(?:I(?:8|16|32|64|128)|U(?:8|16|32|64|128)|F(?:16|32|64))(?![0-9])"
+)
+_MAX_PRIM_OPS = 32
 
 
 def _glob_to_regex(pattern: str) -> re.Pattern[str]:
@@ -1215,6 +1222,48 @@ def _iter_files_under(base: Path, suffixes: tuple[str, ...] = ()) -> list[Path]:
     return found
 
 
+def _parse_define_ops_variants(body: str) -> list[tuple[str, int]]:
+    """Extract (variant_name, relative_offset) pairs from a comment-stripped `define_ops!` body."""
+    variants: list[tuple[str, int]] = []
+    n = len(body)
+    pos = 0
+    while pos < n:
+        while pos < n and (body[pos].isspace() or body[pos] in (",", ";")):
+            pos += 1
+        if pos >= n:
+            break
+        if body[pos] == "#" and pos + 1 < n and body[pos + 1] == "[":
+            close_b = _skip_balanced(body, pos + 1, "[", "]")
+            if close_b == -1:
+                break
+            pos = close_b + 1
+            continue
+        m = _IDENT_RE.match(body, pos)
+        if not m:
+            pos += 1
+            continue
+        name = m.group(0)
+        start = m.start()
+        j = m.end()
+        while j < n and body[j].isspace():
+            j += 1
+        if j < n and body[j] == "{":
+            variants.append((name, start))
+            close_brace = _skip_balanced(body, j, "{", "}")
+            if close_brace == -1:
+                break
+            pos = close_brace + 1
+        elif j < n and body[j] == ":":
+            pos = j + 1
+            while pos < n and body[pos].isspace():
+                pos += 1
+            vm = _IDENT_RE.match(body, pos)
+            pos = vm.end() if vm else pos
+        else:
+            pos = j
+    return variants
+
+
 def check_rust_safety_traps(root: Path, ratchet: dict[str, Any]) -> list[str]:
     """Enforce mechanical Rust, W^X, FFI panic-containment, C island, and config safety traps."""
     crates_dir = root / "crates"
@@ -1521,6 +1570,47 @@ def check_rust_safety_traps(root: Path, ratchet: dict[str, Any]) -> list[str]:
                     f"rust-safety[no-py-version-leak] {rel}:{_line_of(no_comments, m.start())}: "
                     f"CPython version/opcode symbol {m.group(0)!r} leaked into {crate_name}"
                 )
+
+    # Trap 11: Keep PrimOp orthogonal (no Op×Type Cartesian suffixes) and within 1..=32 ops.
+    v16_ir_src = crates_dir / "v16-ir" / "src"
+    if v16_ir_src.is_dir():
+        found_define_ops = False
+        prim_op_count = 0
+        for rs_path in _iter_files_under(v16_ir_src, (".rs",)):
+            rel = rs_path.relative_to(root).as_posix()
+            prod = _strip_rust_cfg_test(_lex_rust_strip(_read_text(rs_path), strip_strings=True))
+            for m in _DEFINE_OPS_RE.finditer(prod):
+                found_define_ops = True
+                open_idx = m.end() - 1
+                open_ch = prod[open_idx]
+                close_idx = _skip_balanced(prod, open_idx, open_ch, _BRACE_CLOSER[open_ch])
+                if close_idx == -1:
+                    errors.append(
+                        f"rust-safety[orthogonal-prim-ops] {rel}:{_line_of(prod, m.start())}: "
+                        f"unterminated define_ops! invocation"
+                    )
+                    continue
+                body = prod[open_idx + 1 : close_idx]
+                for variant, rel_off in _parse_define_ops_variants(body):
+                    prim_op_count += 1
+                    ln = _line_of(prod, open_idx + 1 + rel_off)
+                    suf = _PRIM_OP_TYPE_SUFFIX_RE.search(variant)
+                    if suf:
+                        errors.append(
+                            f"rust-safety[orthogonal-prim-ops] {rel}:{ln}: "
+                            f"PrimOp variant {variant!r} embeds type suffix {suf.group(0)!r} "
+                            f"(keep operator algebra and ValType orthogonal)"
+                        )
+        if not found_define_ops:
+            errors.append(
+                "rust-safety[orthogonal-prim-ops] crates/v16-ir/src: "
+                "missing define_ops! { ... } declaration"
+            )
+        elif not (1 <= prim_op_count <= _MAX_PRIM_OPS):
+            errors.append(
+                f"rust-safety[orthogonal-prim-ops] crates/v16-ir/src: "
+                f"found {prim_op_count} PrimOp variant(s); expected 1..={_MAX_PRIM_OPS}"
+            )
 
     return errors
 
