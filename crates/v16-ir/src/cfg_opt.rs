@@ -8,21 +8,15 @@ use std::collections::VecDeque;
 use cranelift_entity::{EntityRef, EntitySet, PrimaryMap, SecondaryMap};
 
 use crate::graph::{Block, PrimGraph, Terminator};
-use crate::op::{OpEffect, PrimOp};
+use crate::op::PrimOp;
 use crate::rep::{BlockId, InstId, ValType, ValueId};
 use crate::verify::{collect_preds, compute_idom, strictly_dom};
 
 pub(crate) type RepMap = SecondaryMap<ValueId, Option<ValueId>>;
 
 pub(crate) fn is_pure(g: &PrimGraph, op: PrimOp) -> bool {
-    match op.effect() {
-        OpEffect::Pure => true,
-        OpEffect::MayDeopt => {
-            let v = op.uses().into_iter().flatten().next();
-            op.is_pure_for_operands(v.map_or(ValType::I64, |id| g.value_types[id]))
-        }
-        OpEffect::MayRunPython | OpEffect::MemWrite => false,
-    }
+    let operand = op.uses().into_iter().flatten().next();
+    op.is_pure_for_operands(operand.map_or(ValType::I64, |v| g.value_types[v]))
 }
 
 pub(crate) fn resolve(rep: &RepMap, mut v: ValueId) -> ValueId {
@@ -143,13 +137,8 @@ fn thread_trampolines(g: &mut PrimGraph) -> bool {
                 total_uses[v] += 1;
             }
         }
-        for &v in blk.term.direct_uses() {
+        for v in blk.term.uses() {
             total_uses[v] += 1;
-        }
-        for (_, ea) in blk.term.succs().into_iter().flatten() {
-            for &v in ea {
-                total_uses[v] += 1;
-            }
         }
     }
     let mut direct = SecondaryMap::<BlockId, Option<(BlockId, Vec<MapArg>)>>::new();
@@ -408,13 +397,8 @@ pub fn dce(g: &mut PrimGraph) -> bool {
                 wl.push(i);
             }
         }
-        for &v in blk.term.direct_uses() {
+        for v in blk.term.uses() {
             mark(v, &mut live, &mut wl);
-        }
-        for (_, args) in blk.term.succs().into_iter().flatten() {
-            for &v in args {
-                mark(v, &mut live, &mut wl);
-            }
         }
     }
     while let Some(i) = wl.pop() {

@@ -156,13 +156,8 @@ pub fn verify_graph(graph: &PrimGraph) -> Result<(), VerifyErr> {
             }
         }
         let end = blk.insts.len() + 1;
-        for &v in blk.term.direct_uses() {
+        for v in blk.term.uses() {
             chk_dom(bb, end, v)?;
-        }
-        for (_, args) in blk.term.succs().into_iter().flatten() {
-            for &a in args {
-                chk_dom(bb, end, a)?;
-            }
         }
     }
     Ok(())
@@ -285,6 +280,25 @@ pub(crate) fn strictly_dom(idom: &[usize], def_b: usize, use_b: usize) -> bool {
     def_b != use_b
 }
 
+pub(crate) fn visit_loop_blocks(
+    graph: &PrimGraph,
+    preds: &[Vec<usize>],
+    idom: &[usize],
+    mut visit: impl FnMut(BlockId, BlockId),
+) {
+    for (tail, blk) in graph.blocks.iter() {
+        for (header, _) in blk.term.succs().into_iter().flatten() {
+            if (header == tail || strictly_dom(idom, header.index(), tail.index()))
+                && let Some(nodes) = natural_loop(header.index(), tail.index(), preds, idom)
+            {
+                for node in nodes {
+                    visit(header, BlockId::new(node));
+                }
+            }
+        }
+    }
+}
+
 /// Count guard/deopt branches located inside any natural loop of a verified [`PrimGraph`].
 pub fn guards_in_loops(graph: &PrimGraph) -> u64 {
     let preds = collect_preds(graph);
@@ -292,19 +306,9 @@ pub fn guards_in_loops(graph: &PrimGraph) -> u64 {
         return 0;
     };
     let mut in_loop = vec![false; graph.blocks.len()];
-    for (bb, blk) in graph.blocks.iter() {
-        let u = bb.index();
-        for (to, _) in blk.term.succs().into_iter().flatten() {
-            let h = to.index();
-            if (h == u || strictly_dom(&idom, h, u))
-                && let Some(nodes) = natural_loop(h, u, &preds, &idom)
-            {
-                for x in nodes {
-                    in_loop[x] = true;
-                }
-            }
-        }
-    }
+    visit_loop_blocks(graph, &preds, &idom, |_, node| {
+        in_loop[node.index()] = true;
+    });
     let is_deopt = |b: BlockId| matches!(graph.blocks[b].term, Terminator::Deopt { .. });
     in_loop
         .iter()

@@ -12,7 +12,7 @@ use crate::cfg_opt::{RepMap, apply_rep, compact_cfg, dce, is_pure, prune_cfg, re
 use crate::graph::{PrimGraph, Terminator};
 use crate::op::{OpEffect, PrimOp};
 use crate::rep::{BlockId, ConstVal, InstId, Val, ValType, ValueId};
-use crate::verify::{collect_preds, compute_idom, natural_loop, strictly_dom, verify_graph};
+use crate::verify::{collect_preds, compute_idom, verify_graph, visit_loop_blocks};
 
 /// Node-count and LICM metrics returned by [`optimize_graph`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -435,18 +435,11 @@ fn elaborate(g: &mut PrimGraph, mode: u8) -> (bool, u32) {
     }
     let mut loops = SecondaryMap::<BlockId, Option<EntitySet<BlockId>>>::new();
     if mode & LICM != 0 {
-        for (bb, blk) in g.blocks.iter() {
-            for (to, _) in blk.term.succs().into_iter().flatten() {
-                if (to == bb || strictly_dom(&raw_idom, to.index(), bb.index()))
-                    && let Some(nodes) = natural_loop(to.index(), bb.index(), &preds, &raw_idom)
-                {
-                    let set = loops[to].get_or_insert_with(EntitySet::new);
-                    for x in nodes {
-                        set.insert(BlockId::new(x));
-                    }
-                }
-            }
-        }
+        visit_loop_blocks(g, &preds, &raw_idom, |header, node| {
+            loops[header]
+                .get_or_insert_with(EntitySet::new)
+                .insert(node);
+        });
     }
     let mut def_b = SecondaryMap::new();
     for (bb, blk) in g.blocks.iter() {
