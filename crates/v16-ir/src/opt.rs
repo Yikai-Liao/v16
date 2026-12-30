@@ -398,7 +398,7 @@ impl ElabCtx {
                     }
                     Terminator::BranchIf { .. }
                     | Terminator::Return(_)
-                    | Terminator::ReturnPair(..)
+                    | Terminator::ReturnTuple(_)
                     | Terminator::Deopt { .. } => None,
                 };
                 self.stack[k].prefix_bb = next.filter(|&t| {

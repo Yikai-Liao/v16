@@ -14,9 +14,9 @@ use regalloc2::{
 use v16_ir::{BinaryOp, CmpPred, Math1, PrimOp, PrologueCfi, SavedReg, UnaryOp, ValType};
 
 use crate::abi::{
-    F64_I64_MAX_BITS, F64_I64_MIN_BITS, F64Alu, F64Bin, RT_CLEAN_EVAL_BREAKER_OFF,
-    RT_EVAL_BREAKER_PTR_OFF, RT_LIBM_TABLE_OFF, STATUS_DEOPT, STATUS_OK, STATUS_SAFEPOINT,
-    classify_f64_bin, libm1_offset,
+    F64_EXP_MAX_BITS, F64_I64_MAX_BITS, F64_I64_MIN_BITS, F64Alu, F64Bin,
+    RT_CLEAN_EVAL_BREAKER_OFF, RT_EVAL_BREAKER_PTR_OFF, RT_LIBM_TABLE_OFF, STATUS_DEOPT, STATUS_OK,
+    STATUS_SAFEPOINT, classify_f64_bin, libm1_offset,
 };
 use crate::isa::{CodegenError, EmitOutput, TargetArch, TargetIsa, finish_emit};
 use crate::ra::{
@@ -323,10 +323,18 @@ impl X86Emit<'_> {
                     self.asm.jmp(fb_lbl);
                 }
             }
-            RaInst::Return | RaInst::ReturnPair => {
+            RaInst::Return | RaInst::ReturnTuple => {
                 self.asm.mov(R11, self.rbp(24));
                 for (idx, &al) in a.iter().enumerate() {
-                    self.st_mem(qword_ptr(R11, (idx as i32) * 8), al);
+                    if al.is_reg() {
+                        self.st_mem(qword_ptr(R11, (idx as i32) * 8), al);
+                    }
+                }
+                for (idx, &al) in a.iter().enumerate() {
+                    if let Some(s) = al.as_stack() {
+                        self.asm.mov(RAX, self.slot(s.index()));
+                        self.asm.mov(qword_ptr(R11, (idx as i32) * 8), RAX);
+                    }
                 }
                 self.asm.mov(EAX, STATUS_OK);
                 self.asm.jmp(self.epi_lbl);
@@ -403,6 +411,15 @@ impl X86Emit<'_> {
                         self.asm.xorpd(XMM15, XMM15);
                         self.asm.ucomisd(XMM15, XMM0);
                         self.asm.jnbe(self.deopt_lbl);
+                    } else if func == Math1::Exp {
+                        let ok = self.asm.get_label();
+                        self.ld_f_bits(XMM15, F64_EXP_MAX_BITS);
+                        self.asm.ucomisd(XMM0, XMM15);
+                        self.asm.jbe(ok);
+                        self.ld_f_bits(XMM15, f64::INFINITY.to_bits());
+                        self.asm.ucomisd(XMM0, XMM15);
+                        self.asm.jb(self.deopt_lbl);
+                        self.asm.bind_label(ok);
                     }
                     self.call_tbl(libm1_offset(func));
                 }

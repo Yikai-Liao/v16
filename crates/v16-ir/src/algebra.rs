@@ -12,6 +12,7 @@ pub enum Math1 {
     Fabs,
     Floor,
     Ceil,
+    Exp,
 }
 
 impl Math1 {
@@ -23,6 +24,7 @@ impl Math1 {
             Self::Fabs => "fabs",
             Self::Floor => "floor",
             Self::Ceil => "ceil",
+            Self::Exp => "exp",
         }
     }
 }
@@ -31,12 +33,14 @@ impl Math1 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Math2 {
     Hypot,
+    Copysign,
 }
 
 impl Math2 {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Hypot => "hypot",
+            Self::Copysign => "copysign",
         }
     }
 }
@@ -251,7 +255,9 @@ pub fn eval_unary(op: UnaryOp, val: Val) -> Option<Val> {
         (UnaryOp::Abs, Val::F64(x)) => Some(Val::F64(x.abs())),
         (UnaryOp::BitNot, Val::I64(x)) => Some(Val::I64(!x)),
         (UnaryOp::Math(m), Val::F64(x)) => {
-            if m == Math1::Sqrt && x < 0.0 {
+            if (m == Math1::Sqrt && x < 0.0)
+                || (m == Math1::Exp && x.is_finite() && x.exp().is_infinite())
+            {
                 return None;
             }
             Some(Val::F64(match m {
@@ -261,6 +267,7 @@ pub fn eval_unary(op: UnaryOp, val: Val) -> Option<Val> {
                 Math1::Fabs => x.abs(),
                 Math1::Floor => x.floor(),
                 Math1::Ceil => x.ceil(),
+                Math1::Exp => x.exp(),
             }))
         }
         _ => unreachable!("unverified unary operand type"),
@@ -297,6 +304,9 @@ pub fn eval_binary(op: BinaryOp, lhs: Val, rhs: Val) -> Option<Val> {
         }
         (BinaryOp::Shr, Val::I64(a), Val::I64(s)) => (s >= 0).then(|| Val::I64(a >> s.min(63))),
         (BinaryOp::Math(Math2::Hypot), Val::F64(a), Val::F64(b)) => Some(Val::F64(a.hypot(b))),
+        (BinaryOp::Math(Math2::Copysign), Val::F64(a), Val::F64(b)) => {
+            Some(Val::F64(a.copysign(b)))
+        }
         _ => unreachable!("unverified binary operand types"),
     }
 }

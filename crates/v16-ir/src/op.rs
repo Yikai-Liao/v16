@@ -72,7 +72,10 @@ impl PrimOp {
                     BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor,
                     ValType::I64
                 ) | (
-                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Math(Math2::Hypot),
+                    BinaryOp::Add
+                        | BinaryOp::Sub
+                        | BinaryOp::Mul
+                        | BinaryOp::Math(Math2::Hypot | Math2::Copysign),
                     ValType::F64
                 )
             ),

@@ -326,6 +326,18 @@ fn ensure_canon(py: Python<'_>) -> &'static CanonicalBuiltins {
     let mut cb = CanonicalBuiltins::default();
     if let Ok(b) = py.import("builtins") {
         cb.abs_fn = b.getattr("abs").ok().map(Bound::unbind);
+        if let Ok(fl) = b.getattr("float") {
+            if let Ok(fd) = fl.getattr("__dict__") {
+                cb.float_fromhex_desc = fd.get_item("fromhex").ok().map(Bound::unbind);
+                cb.float_dict = b
+                    .getattr("dict")
+                    .and_then(|d| d.call1((&fd,)))
+                    .ok()
+                    .map(Bound::unbind);
+            }
+            cb.float_fromhex_fn = fl.getattr("fromhex").ok().map(Bound::unbind);
+            cb.float_type = Some(fl.unbind());
+        }
     }
     if let Ok(m) = py.import("math") {
         cb.math_dict = m.getattr("__dict__").ok().map(Bound::unbind);
@@ -376,7 +388,7 @@ fn watch_dict_key(d: *mut PyObj, k: *mut PyObj) -> Result<(Arc<WatchedEpoch>, u6
 }
 
 #[inline]
-fn box_result(out_bits: &[u64; 2], ret_kind: RetKind) -> *mut PyObj {
+fn box_result(out_bits: &[u64], ret_kind: &RetKind) -> *mut PyObj {
     assert_unlocked();
     // SAFETY: Invoked outside locks with active Python thread state; `PyTuple_SetItem` steals refs.
     unsafe {
@@ -386,20 +398,19 @@ fn box_result(out_bits: &[u64; 2], ret_kind: RetKind) -> *mut PyObj {
             ValType::Bool => ffi::PyBool_FromLong(std::ffi::c_long::from(bits != 0)),
         };
         match ret_kind {
-            RetKind::Scalar(t) => mk(out_bits[0], t),
-            RetKind::Pair(ta, tb) => {
-                let (a, b) = (mk(out_bits[0], ta), mk(out_bits[1], tb));
-                let tup = if !a.is_null() && !b.is_null() {
-                    ffi::PyTuple_New(2)
-                } else {
-                    ptr::null_mut()
-                };
+            RetKind::Scalar(t) => mk(out_bits[0], *t),
+            RetKind::Tuple(tys) => {
+                let tup = ffi::PyTuple_New(tys.len() as ffi::Py_ssize_t);
                 if tup.is_null() {
-                    ffi::Py_XDECREF(a);
-                    ffi::Py_XDECREF(b);
-                } else {
-                    ffi::PyTuple_SetItem(tup, 0, a);
-                    ffi::PyTuple_SetItem(tup, 1, b);
+                    return ptr::null_mut();
+                }
+                for (i, (&bits, &ty)) in out_bits.iter().zip(tys.iter()).enumerate() {
+                    let item = mk(bits, ty);
+                    if item.is_null() {
+                        ffi::Py_DECREF(tup);
+                        return ptr::null_mut();
+                    }
+                    ffi::PyTuple_SetItem(tup, i as ffi::Py_ssize_t, item);
                 }
                 tup
             }
@@ -962,15 +973,24 @@ fn dispatch_slow(
         clean_eval_breaker: clean_val,
         libm_table: &raw const eng.libm_table,
     };
-    let mut out_bits = [0u64; 2];
+    let mut stack_out = [0u64; 8];
+    let mut heap_out;
+    let out_slice: &mut [u64] = match &comp.ret_kind {
+        RetKind::Scalar(_) => &mut stack_out[..1],
+        RetKind::Tuple(tys) if tys.len() <= 8 => &mut stack_out[..tys.len()],
+        RetKind::Tuple(tys) => {
+            heap_out = vec![0u64; tys.len()];
+            &mut heap_out
+        }
+    };
     // SAFETY: `guard` pins the live sealed RX `CodeUnit` matching the `JitRuntime` C ABI.
     let entry: extern "C" fn(*const u64, *const JitRuntime, *mut u64) -> i32 =
         unsafe { std::mem::transmute(entry_addr) };
-    let status = entry(raw.as_ptr(), &rt, out_bits.as_mut_ptr());
+    let status = entry(raw.as_ptr(), &rt, out_slice.as_mut_ptr());
     let _ = guard;
     if status == STATUS_OK {
         counters.inc(C_NATIVE);
-        box_result(&out_bits, comp.ret_kind)
+        box_result(out_slice, &comp.ret_kind)
     } else {
         finish_non_ok_exit(py, cf, status, Some(&counters), orig_vc)
     }
@@ -1373,7 +1393,7 @@ pub(crate) fn inspect<'py>(
     let prim_nodes = head.map_or(0, |c| c.prim_ir.len()) as u64;
     let hot_bytes: u64 = specs.iter().map(|s| s.unit.len() as u64).sum();
     let mut supported_ops = PRIM_OP_NAMES.to_vec();
-    supported_ops.extend(["Return", "ReturnPair"]);
+    supported_ops.extend(["Return", "ReturnTuple"]);
     let cm = pydict!(py;
         "compile_ns" => head.map_or(0, |c| c.compile_ns),
         "prim_nodes_initial" => head.map_or(0, |c| c.prim_nodes_initial),

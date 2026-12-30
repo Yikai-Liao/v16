@@ -3,8 +3,8 @@
 
 use cranelift_entity::EntityRef;
 use v16_ir::{
-    BinaryOp, CmpPred, EvalExit, EvalVal, Math1, PrimGraph, PrimOp, Terminator, UnaryOp, Val,
-    ValType, ValueId, eval_reference, eval_reference_checked,
+    BinaryOp, CmpPred, EvalExit, EvalVal, Math1, Math2, PrimGraph, PrimOp, Terminator, UnaryOp,
+    Val, ValType, ValueId, VerifyErr, eval_reference, eval_reference_checked, verify_graph,
 };
 
 #[test]
@@ -50,13 +50,14 @@ fn return_pair_and_safepoint_exit() {
     let e = g.entry;
     let a = g.param(e, 0);
     let b = g.param(e, 1);
-    g.set_term(e, Terminator::ReturnPair(b, a));
-    match eval_reference(&g, &[Val::I64(7), Val::F64(-0.0)], 32).expect("pair eval") {
-        EvalVal::Pair(x, y) => {
-            assert!(x.bit_eq(Val::F64(-0.0)));
-            assert!(y.bit_eq(Val::I64(7)));
+    g.set_term(e, Terminator::ReturnTuple(Box::new([b, a])));
+    match eval_reference(&g, &[Val::I64(7), Val::F64(-0.0)], 32).expect("tuple eval") {
+        EvalVal::Tuple(vs) => {
+            assert_eq!(vs.len(), 2);
+            assert!(vs[0].bit_eq(Val::F64(-0.0)));
+            assert!(vs[1].bit_eq(Val::I64(7)));
         }
-        EvalVal::Single(_) => panic!("expected pair"),
+        EvalVal::Single(_) => panic!("expected tuple"),
     }
 
     let mut lp = PrimGraph::new_i64(1);
@@ -104,4 +105,82 @@ fn return_pair_and_safepoint_exit() {
     });
     assert_eq!(res.unwrap_err(), EvalExit::Safepoint);
     assert_eq!(polls, 3);
+}
+
+#[test]
+fn exp_copysign_purity_eval_and_tuple_verifier() {
+    let v = ValueId::new(0);
+    assert!(
+        !PrimOp::Unary {
+            op: UnaryOp::Math(Math1::Exp),
+            val: v
+        }
+        .is_pure_for_operands(ValType::F64)
+    );
+    assert!(
+        PrimOp::Binary {
+            op: BinaryOp::Math(Math2::Copysign),
+            lhs: v,
+            rhs: v
+        }
+        .is_pure_for_operands(ValType::F64)
+    );
+
+    // ReturnTuple with arity < 2 must be rejected by verify_graph.
+    let mut bad = PrimGraph::new_i64(1);
+    let p = bad.param(bad.entry, 0);
+    bad.set_term(bad.entry, Terminator::ReturnTuple(Box::new([p])));
+    assert_eq!(verify_graph(&bad), Err(VerifyErr::ReturnTypeMismatch));
+
+    // Exp boundary: 709.78271289338397 is finite, nextafter overflows -> Deopt(1).
+    let mut eg = PrimGraph::new(vec![ValType::F64]);
+    let ex = eg.param(eg.entry, 0);
+    let er = eg.unary(eg.entry, UnaryOp::Math(Math1::Exp), ex);
+    eg.set_term(eg.entry, Terminator::Return(er));
+    assert_eq!(verify_graph(&eg), Ok(()));
+    assert!(
+        eval_reference(&eg, &[Val::F64(709.782_712_893_384)], 16)
+            .unwrap()
+            .unwrap_single()
+            .ty()
+            == ValType::F64
+    );
+    assert_eq!(
+        eval_reference(&eg, &[Val::F64(f64::from_bits(0x4086_2E42_FEFA_39F0))], 16).unwrap_err(),
+        EvalExit::Deopt(1)
+    );
+    assert!(
+        eval_reference(&eg, &[Val::F64(f64::INFINITY)], 16)
+            .unwrap()
+            .unwrap_single()
+            .bit_eq(Val::F64(f64::INFINITY))
+    );
+    assert!(
+        eval_reference(&eg, &[Val::F64(f64::NEG_INFINITY)], 16)
+            .unwrap()
+            .unwrap_single()
+            .bit_eq(Val::F64(0.0))
+    );
+
+    // ReturnTuple(3) with Math2::Copysign signed-zero preservation.
+    let mut tg = PrimGraph::new(vec![ValType::F64, ValType::F64, ValType::Bool]);
+    let (a, b, c) = (
+        tg.param(tg.entry, 0),
+        tg.param(tg.entry, 1),
+        tg.param(tg.entry, 2),
+    );
+    let cs = tg.binary(tg.entry, BinaryOp::Math(Math2::Copysign), a, b);
+    tg.set_term(tg.entry, Terminator::ReturnTuple(Box::new([a, cs, c])));
+    assert_eq!(verify_graph(&tg), Ok(()));
+    match eval_reference(&tg, &[Val::F64(0.0), Val::F64(-1.0), Val::Bool(true)], 16)
+        .expect("tuple3")
+    {
+        EvalVal::Tuple(vs) => {
+            assert_eq!(vs.len(), 3);
+            assert!(vs[0].bit_eq(Val::F64(0.0)));
+            assert!(vs[1].bit_eq(Val::F64(-0.0)));
+            assert!(vs[2].bit_eq(Val::Bool(true)));
+        }
+        EvalVal::Single(_) => panic!("expected tuple"),
+    }
 }

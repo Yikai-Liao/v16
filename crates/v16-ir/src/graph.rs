@@ -29,7 +29,7 @@ pub enum Terminator {
         else_args: Vec<ValueId>,
     },
     Return(ValueId),
-    ReturnPair(ValueId, ValueId),
+    ReturnTuple(Box<[ValueId]>),
     Deopt {
         reason: u32,
     },
@@ -47,7 +47,7 @@ impl Terminator {
                 else_args,
                 ..
             } => [Some((*then_bb, then_args)), Some((*else_bb, else_args))],
-            Self::Return(_) | Self::ReturnPair(..) | Self::Deopt { .. } => [None, None],
+            Self::Return(_) | Self::ReturnTuple(_) | Self::Deopt { .. } => [None, None],
         }
     }
 
@@ -62,16 +62,16 @@ impl Terminator {
                 else_args,
                 ..
             } => [Some((then_bb, then_args)), Some((else_bb, else_args))],
-            Self::Return(_) | Self::ReturnPair(..) | Self::Deopt { .. } => [None, None],
+            Self::Return(_) | Self::ReturnTuple(_) | Self::Deopt { .. } => [None, None],
         }
     }
 
     /// Return non-edge scalar values read directly by this terminator (`cond` or return values).
-    pub const fn direct_uses(&self) -> [Option<ValueId>; 2] {
-        match *self {
-            Self::BranchIf { cond, .. } | Self::Return(cond) => [Some(cond), None],
-            Self::ReturnPair(a, b) => [Some(a), Some(b)],
-            Self::Jump { .. } | Self::Deopt { .. } => [None, None],
+    pub fn direct_uses(&self) -> &[ValueId] {
+        match self {
+            Self::BranchIf { cond, .. } | Self::Return(cond) => std::slice::from_ref(cond),
+            Self::ReturnTuple(vs) => vs,
+            Self::Jump { .. } | Self::Deopt { .. } => &[],
         }
     }
 
@@ -81,7 +81,7 @@ impl Terminator {
             Self::Jump { .. } => "Jump",
             Self::BranchIf { .. } => "BranchIf",
             Self::Return(_) => "Return",
-            Self::ReturnPair(..) => "ReturnPair",
+            Self::ReturnTuple(_) => "ReturnTuple",
             Self::Deopt { .. } => "Deopt",
         }
     }
@@ -316,9 +316,7 @@ impl PrimGraph {
                     fmt_args(else_args)
                 ),
                 Terminator::Return(v) => format!("  return v{}", v.as_u32()),
-                Terminator::ReturnPair(a, b) => {
-                    format!("  return (v{}, v{})", a.as_u32(), b.as_u32())
-                }
+                Terminator::ReturnTuple(vs) => format!("  return ({})", fmt_args(vs)),
                 Terminator::Deopt { reason } => format!("  deopt {reason}"),
             });
         }

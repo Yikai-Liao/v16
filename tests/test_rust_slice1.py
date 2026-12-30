@@ -730,6 +730,92 @@ class TestRustSlice1B(unittest.TestCase):
         with self.assertRaises(ValueError):
             range_const_zero()
 
+    def test_m1_exp_copysign_float_const_str_and_return_tuple(self) -> None:
+        def exp_fn(x: float) -> float:
+            return math.exp(x)
+
+        for x in (0.0, -0.0, 1.5, -2.0, 709.782712893384, math.inf, -math.inf, math.nan):
+            self.assertEqual(_fhex(exp_fn(x)), _fhex(math.exp(x)))
+        assert_native_witness(self, _v16.inspect(exp_fn), min_calls=8, label="exp_fn")
+        with self.assertRaises(OverflowError):
+            exp_fn(710.0)
+        self.assertEqual(_v16.inspect(exp_fn)["deopt_exits"], 1)
+
+        def copysign_fn(a: float, b: float) -> float:
+            return math.copysign(a, b)
+
+        for a, b in ((0.0, -1.0), (1.0, -0.0), (-2.0, 0.0), (math.nan, -1.0)):
+            self.assertEqual(_fhex(copysign_fn(a, b)), _fhex(math.copysign(a, b)))
+        assert_native_witness(self, _v16.inspect(copysign_fn), min_calls=4, label="copysign_fn")
+
+        def float_const_fn(seed: int, n: int) -> tuple[float, float, bool, float]:
+            total = float(seed)
+            tiny = float.fromhex("0x0.0000000000001p-1022")
+            nan = float("nan")
+            for i in range(n):
+                total += tiny if nan < i else math.copysign(0.0, -1.0)
+            return total, math.copysign(1.0, -0.0), nan != nan, tiny
+
+        got4 = float_const_fn(3, 16)
+        _v16.disable()
+        exp4 = float_const_fn(3, 16)
+        _v16.enable(warmup=1)
+        self.assertEqual(_fhex(got4[0]), _fhex(exp4[0]))
+        self.assertEqual(_fhex(got4[1]), _fhex(exp4[1]))
+        self.assertIs(got4[2], True)
+        self.assertEqual(_fhex(got4[3]), _fhex(exp4[3]))
+        assert_native_witness(self, _v16.inspect(float_const_fn), label="float_const_fn")
+
+        # load_method=False path (LOAD_ATTR + PUSH_NULL via non-method binding).
+        def float_fromhex_attr(x: float) -> float:
+            fh = float.fromhex
+            return x + fh("0x1.8p+1")
+
+        # Tuple arities 3, 4, and > 8 (10 elements -> Vec fallback in dispatch).
+        def tup3(x: int) -> tuple[int, int, int]:
+            return x + 1, x * 2, x - 3
+
+        def tup10(x: int) -> tuple[int, ...]:
+            return (x, x + 1, x + 2, x + 3, x + 4, x + 5, x + 6, x + 7, x + 8, x + 9)
+
+        self.assertEqual(tup3(10), (11, 20, 7))
+        self.assertEqual(tup10(5), tuple(range(5, 15)))
+        assert_native_witness(self, _v16.inspect(tup3), label="tup3")
+        assert_native_witness(self, _v16.inspect(tup10), label="tup10")
+
+        # Invalid float strings veto cleanly so CPython raises ValueError.
+        def bad_float_str() -> float:
+            return float("not_a_float")
+
+        with self.assertRaises(ValueError):
+            bad_float_str()
+        # INTENTIONALLY_UNCOMPILABLE: invalid float string literal vetoes compile
+        self.assertFalse(_v16.inspect(bad_float_str)["compiled"])
+
+        def bad_fromhex_str() -> float:
+            return float.fromhex("zz")
+
+        with self.assertRaises(ValueError):
+            bad_fromhex_str()
+        # INTENTIONALLY_UNCOMPILABLE: invalid hex float string literal vetoes compile
+        self.assertFalse(_v16.inspect(bad_fromhex_str)["compiled"])
+
+        # Shadowing float invalidates float("nan") / float.fromhex(...).
+        ns: dict[str, object] = {}
+        exec(
+            "def f_shadow(x):\n"
+            "    return float('1.5') + x\n",
+            ns,
+        )
+        f_shadow = ns["f_shadow"]
+        self.assertEqual(f_shadow(2.0), 3.5)  # type: ignore[operator]
+        assert_native_witness(self, _v16.inspect(f_shadow), label="f_shadow")
+        ns["float"] = lambda s: 99.0
+        self.assertEqual(f_shadow(2.0), 101.0)  # type: ignore[operator]
+
+        # Smoke-check float_fromhex_attr isn't miscompiled if rejected (store of callable).
+        self.assertEqual(float_fromhex_attr(0.5), 3.5)
+
 
 if __name__ == "__main__":
     unittest.main()

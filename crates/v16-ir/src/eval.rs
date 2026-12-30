@@ -8,19 +8,19 @@ use crate::graph::{PrimGraph, Terminator};
 use crate::op::PrimOp;
 use crate::rep::{BlockId, Val, ValueId};
 
-/// Value returned by [`eval_reference`] for single- or pair-returning graphs.
-#[derive(Debug, Clone, Copy)]
+/// Value returned by [`eval_reference`] for single- or tuple-returning graphs.
+#[derive(Debug, Clone)]
 pub enum EvalVal {
     Single(Val),
-    Pair(Val, Val),
+    Tuple(Box<[Val]>),
 }
 
 impl EvalVal {
-    /// Unwrap a single scalar return value (panics if the graph returned a pair).
+    /// Unwrap a single scalar return value (panics if the graph returned a tuple).
     pub fn unwrap_single(self) -> Val {
         match self {
             Self::Single(v) => v,
-            Self::Pair(..) => panic!("expected EvalVal::Single, got Pair"),
+            Self::Tuple(_) => panic!("expected EvalVal::Single, got Tuple"),
         }
     }
 }
@@ -113,8 +113,8 @@ pub fn eval_reference_checked(
                 }
             }
             Terminator::Return(v) => return Ok(EvalVal::Single(get(&vals, *v))),
-            Terminator::ReturnPair(a, b) => {
-                return Ok(EvalVal::Pair(get(&vals, *a), get(&vals, *b)));
+            Terminator::ReturnTuple(vs) => {
+                return Ok(EvalVal::Tuple(vs.iter().map(|&v| get(&vals, v)).collect()));
             }
             Terminator::Deopt { reason } => return Err(EvalExit::Deopt(*reason)),
         };

@@ -2,9 +2,9 @@
 //! Exhaustive differential and governance tests for `v16_ir::opt`.
 
 use v16_ir::{
-    BinaryOp, CmpPred, EvalExit, EvalVal, Math1, PrimGraph, PrimOp, Terminator, UnaryOp, Val,
-    ValType, const_fold, dce, eval_reference, eval_reference_checked, guards_in_loops, gvn, licm,
-    optimize_graph, prune_cfg, verify_graph,
+    BinaryOp, CmpPred, EvalExit, EvalVal, Math1, Math2, PrimGraph, PrimOp, Terminator, UnaryOp,
+    Val, ValType, const_fold, dce, eval_reference, eval_reference_checked, guards_in_loops, gvn,
+    licm, optimize_graph, prune_cfg, verify_graph,
 };
 
 fn assert_eval_eq(a: &PrimGraph, b: &PrimGraph, args: &[Val], limit: usize) {
@@ -17,12 +17,14 @@ fn assert_eval_eq(a: &PrimGraph, b: &PrimGraph, args: &[Val], limit: usize) {
                 "single mismatch for {args:?}: orig={x:?} opt={y:?}"
             );
         }
-        (Ok(EvalVal::Pair(x1, x2)), Ok(EvalVal::Pair(y1, y2))) => {
-            assert!(
-                (x1.bit_eq(y1) || (is_nan(x1) && is_nan(y1)))
-                    && (x2.bit_eq(y2) || (is_nan(x2) && is_nan(y2))),
-                "pair mismatch for {args:?}: orig=({x1:?},{x2:?}) opt=({y1:?},{y2:?})"
-            );
+        (Ok(EvalVal::Tuple(xs)), Ok(EvalVal::Tuple(ys))) => {
+            assert_eq!(xs.len(), ys.len(), "tuple arity mismatch for {args:?}");
+            for (i, (x, y)) in xs.iter().zip(ys.iter()).enumerate() {
+                assert!(
+                    x.bit_eq(*y) || (is_nan(*x) && is_nan(*y)),
+                    "tuple[{i}] mismatch for {args:?}: orig={x:?} opt={y:?}"
+                );
+            }
         }
         (Err(e1), Err(e2)) => assert_eq!(e1, e2, "exit mismatch for {args:?}"),
         (l, r) => panic!("result kind mismatch for {args:?}: orig={l:?} opt={r:?}"),
@@ -107,7 +109,7 @@ fn const_fold_exact_semantics_and_traps() {
     let b1 = fg.cast(fe, ValType::I64, feq);
     let b2 = fg.cast(fe, ValType::I64, fne);
     let _ = (sum, prod, diff, b1, b2);
-    fg.set_term(fe, Terminator::ReturnPair(sum, prod));
+    fg.set_term(fe, Terminator::ReturnTuple(Box::new([sum, prod])));
     let forig = fg.clone();
     assert!(!const_fold(&mut fg));
     verify_and_compare(
@@ -205,6 +207,59 @@ fn const_fold_exact_semantics_and_traps() {
             EvalExit::Deopt(1)
         );
     }
+    // Verify Math1::Exp overflow does not fold, while special IEEE values fold bit-exactly,
+    // Math2::Copysign preserves signed zero, and NaN == NaN / NaN != NaN / f64 x == x stay sound.
+    let mut ovf_exp = PrimGraph::new(vec![]);
+    let oe = ovf_exp.entry;
+    let c710 = ovf_exp.const_f64(oe, 710.0);
+    let r710 = ovf_exp.unary(oe, UnaryOp::Math(Math1::Exp), c710);
+    ovf_exp.set_term(oe, Terminator::Return(r710));
+    assert!(!const_fold(&mut ovf_exp));
+    assert_eq!(
+        eval_reference(&ovf_exp, &[], 32).unwrap_err(),
+        EvalExit::Deopt(1)
+    );
+
+    let mut ieee = PrimGraph::new(vec![ValType::F64]);
+    let ie = ieee.entry;
+    let px = ieee.param(ie, 0);
+    let pinf = ieee.const_f64(ie, f64::INFINITY);
+    let ninf = ieee.const_f64(ie, f64::NEG_INFINITY);
+    let nan = ieee.const_f64(ie, f64::NAN);
+    let pz = ieee.const_f64(ie, 0.0);
+    let neg1 = ieee.const_f64(ie, -1.0);
+    let e_pinf = ieee.unary(ie, UnaryOp::Math(Math1::Exp), pinf);
+    let e_ninf = ieee.unary(ie, UnaryOp::Math(Math1::Exp), ninf);
+    let e_nan = ieee.unary(ie, UnaryOp::Math(Math1::Exp), nan);
+    let cs = ieee.binary(ie, BinaryOp::Math(Math2::Copysign), pz, neg1);
+    let nan_eq = ieee.compare(ie, CmpPred::Eq, nan, nan);
+    let nan_ne = ieee.compare(ie, CmpPred::Ne, nan, nan);
+    let self_ne = ieee.compare(ie, CmpPred::Ne, px, px);
+    ieee.set_term(
+        ie,
+        Terminator::ReturnTuple(Box::new([
+            e_pinf, e_ninf, e_nan, cs, nan_eq, nan_ne, self_ne,
+        ])),
+    );
+    let ieee_orig = ieee.clone();
+    assert!(const_fold(&mut ieee));
+    verify_and_compare(
+        &ieee_orig,
+        &ieee,
+        &[vec![Val::F64(f64::NAN)], vec![Val::F64(1.0)]],
+        64,
+    );
+    if let Ok(EvalVal::Tuple(vs)) = eval_reference(&ieee, &[Val::F64(f64::NAN)], 64) {
+        assert!(vs[0].bit_eq(Val::F64(f64::INFINITY)));
+        assert!(vs[1].bit_eq(Val::F64(0.0)));
+        assert!(is_nan(vs[2]));
+        assert!(vs[3].bit_eq(Val::F64(-0.0)));
+        assert!(vs[4].bit_eq(Val::Bool(false)));
+        assert!(vs[5].bit_eq(Val::Bool(true)));
+        assert!(vs[6].bit_eq(Val::Bool(true)));
+    } else {
+        panic!("expected 7-tuple");
+    }
 }
 
 trait PairEq {
@@ -212,7 +267,7 @@ trait PairEq {
 }
 impl PairEq for EvalVal {
     fn eq_pair(self, a: Val, b: Val) -> bool {
-        matches!(self, EvalVal::Pair(x, y) if x.bit_eq(a) && y.bit_eq(b))
+        matches!(self, EvalVal::Tuple(ref vs) if vs.len() == 2 && vs[0].bit_eq(a) && vs[1].bit_eq(b))
     }
 }
 
@@ -428,7 +483,7 @@ fn gvn_dedups_mandelbrot_constants_and_respects_neg_zero() {
     );
     let _neg_vs_pos = g.compare(exit, CmpPred::Eq, nzero, pzero);
     let oacc_f = g.cast(exit, ValType::F64, oacc);
-    g.set_term(exit, Terminator::ReturnPair(nzero, oacc_f));
+    g.set_term(exit, Terminator::ReturnTuple(Box::new([nzero, oacc_f])));
 
     let orig = g.clone();
     let mut g_only = orig.clone();
@@ -815,7 +870,7 @@ fn randomized_multiblock_cfg_differential() {
             .collect();
         let ex_i = g.add_block_param(exit, ValType::I64);
         let ex_f = g.add_block_param(exit, ValType::F64);
-        g.set_term(exit, Terminator::ReturnPair(ex_i, ex_f));
+        g.set_term(exit, Terminator::ReturnTuple(Box::new([ex_i, ex_f])));
         g.set_term(
             e,
             Terminator::Jump {

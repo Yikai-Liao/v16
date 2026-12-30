@@ -14,9 +14,9 @@ use regalloc2::{
 use v16_ir::{BinaryOp, CmpPred, Math1, PrimOp, PrologueCfi, SavedReg, UnaryOp, ValType};
 
 use crate::abi::{
-    F64_I64_MAX_BITS, F64_I64_MIN_BITS, F64Alu, F64Bin, RT_CLEAN_EVAL_BREAKER_OFF,
-    RT_EVAL_BREAKER_PTR_OFF, RT_LIBM_TABLE_OFF, STATUS_DEOPT, STATUS_OK, STATUS_SAFEPOINT,
-    classify_f64_bin, libm1_offset,
+    F64_EXP_MAX_BITS, F64_I64_MAX_BITS, F64_I64_MIN_BITS, F64Alu, F64Bin,
+    RT_CLEAN_EVAL_BREAKER_OFF, RT_EVAL_BREAKER_PTR_OFF, RT_LIBM_TABLE_OFF, STATUS_DEOPT, STATUS_OK,
+    STATUS_SAFEPOINT, classify_f64_bin, libm1_offset,
 };
 use crate::isa::{CodegenError, EmitOutput, TargetArch, TargetIsa, finish_emit};
 use crate::ra::{
@@ -325,10 +325,25 @@ impl<'a> A64Emit<'a> {
                     self.asm.b(fb_lbl);
                 }
             }
-            RaInst::Return | RaInst::ReturnPair => {
+            RaInst::Return | RaInst::ReturnTuple => {
                 self.sp_mem(true, x17, self.spill_bytes + 16, x16);
                 for (idx, &al) in a.iter().enumerate() {
-                    self.mem_alloc(false, al, ptr(x17, (idx as i32) * 8));
+                    let off = (idx as i32) * 8;
+                    if let Some(s) = al.as_stack() {
+                        self.sp_mem(true, x0, (s.index() * 8) as i32, x16);
+                    }
+                    let addr = if off <= 32760 {
+                        ptr(x17, off)
+                    } else {
+                        self.mov_imm64(x16, i64::from(off) as u64);
+                        self.asm.add(x16, x17, x16);
+                        ptr(x16, 0)
+                    };
+                    if al.is_stack() {
+                        self.asm.str(x0, addr);
+                    } else {
+                        self.mem_alloc(false, al, addr);
+                    }
                 }
                 self.asm.mov(w(0), imm(i64::from(STATUS_OK)));
                 self.asm.b(self.epi_lbl);
@@ -402,6 +417,14 @@ impl<'a> A64Emit<'a> {
                 UnaryOp::Math(func) => {
                     if func == Math1::Sqrt {
                         self.fcmp_bits_deopt(d0, 0, d31, CondCode::MI);
+                    } else if func == Math1::Exp {
+                        let ok = self.asm.get_label();
+                        self.mov_imm64(x16, F64_EXP_MAX_BITS);
+                        self.asm.fmov(d31, x16);
+                        self.asm.fcmp(d0, d31);
+                        self.bcond(CondCode::LE, ok);
+                        self.fcmp_bits_deopt(d0, f64::INFINITY.to_bits(), d31, CondCode::MI);
+                        self.asm.bind_label(ok);
                     }
                     self.call_tbl(libm1_offset(func));
                 }

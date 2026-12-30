@@ -20,12 +20,14 @@ fn assert_eval_eq(a: &PrimGraph, b: &PrimGraph, args: &[Val], limit: usize) {
                 "mismatch for {args:?}: orig={x:?} opt={y:?}"
             );
         }
-        (Ok(EvalVal::Pair(x1, x2)), Ok(EvalVal::Pair(y1, y2))) => {
-            assert!(
-                (x1.bit_eq(y1) || (is_nan(x1) && is_nan(y1)))
-                    && (x2.bit_eq(y2) || (is_nan(x2) && is_nan(y2))),
-                "pair mismatch for {args:?}: orig=({x1:?},{x2:?}) opt=({y1:?},{y2:?})"
-            );
+        (Ok(EvalVal::Tuple(xs)), Ok(EvalVal::Tuple(ys))) => {
+            assert_eq!(xs.len(), ys.len(), "tuple arity mismatch for {args:?}");
+            for (i, (x, y)) in xs.iter().zip(ys.iter()).enumerate() {
+                assert!(
+                    x.bit_eq(*y) || (is_nan(*x) && is_nan(*y)),
+                    "tuple[{i}] mismatch for {args:?}: orig={x:?} opt={y:?}"
+                );
+            }
         }
         (Err(e1), Err(e2)) => assert_eq!(e1, e2, "exit mismatch for {args:?}"),
         (l, r) => panic!("kind mismatch for {args:?}: orig={l:?} opt={r:?}"),
@@ -42,7 +44,7 @@ fn gvn_entry_only_unique_insts() {
     let c1_dup = g.const_i64(e, 7);
     let s1 = g.binary(e, BinaryOp::Add, p0, c1);
     let s2 = g.binary(e, BinaryOp::Add, p0_dup, c1_dup);
-    g.set_term(e, Terminator::ReturnPair(s1, s2));
+    g.set_term(e, Terminator::ReturnTuple(Box::new([s1, s2])));
 
     let orig = g.clone();
     assert!(gvn(&mut g));

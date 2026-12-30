@@ -2002,3 +2002,123 @@ fn layout_pure_jump_cycles_and_chains_dual_isa() {
     assert_matches_ref(&gs, &[Val::I64(9), Val::I64(2)], 100);
     assert_matches_ref(&gs, &[Val::I64(2), Val::I64(9)], 100);
 }
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn run_host_multi(g: &PrimGraph, args: &[Val], out_len: usize) -> (i32, Vec<u64>) {
+    let eb = 0usize;
+    let tbl = LibmTable::default();
+    let rt = JitRuntime {
+        eval_breaker_ptr: &eb,
+        clean_eval_breaker: 0,
+        libm_table: &tbl,
+    };
+    let host_art = compile_dual_host(g);
+    let pool = CodePool::new();
+    let unit = pool
+        .allocate(host_art.code(), host_art.prologue_cfi().cloned(), None)
+        .expect("seal");
+    let raw_args: Vec<u64> = args.iter().map(|v| v.to_bits()).collect();
+    let mut out_bits = vec![0xDEAD_BEEF_CAFE_BABEu64; out_len];
+    // SAFETY: `unit` remains live and compiled code obeys the declared C ABI.
+    let f: extern "C" fn(*const u64, *const JitRuntime, *mut u64) -> i32 =
+        unsafe { std::mem::transmute(unit.rx_ptr()) };
+    let st = f(raw_args.as_ptr(), &rt, out_bits.as_mut_ptr());
+    (st, out_bits)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn m1_exp_copysign_and_return_tuple_dual_isa() {
+    let mut exp_g = PrimGraph::new(vec![ValType::F64]);
+    let ee = exp_g.entry;
+    let ex = exp_g.param(ee, 0);
+    let er = exp_g.unary(ee, UnaryOp::Math(Math1::Exp), ex);
+    exp_g.set_term(ee, Terminator::Return(er));
+    for x in [
+        0.0_f64,
+        -0.0,
+        1.0,
+        -1.5,
+        709.782_712_893_384,
+        f64::from_bits(0x4086_2E42_FEFA_39F0),
+        710.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ] {
+        assert_matches_ref(&exp_g, &[Val::F64(x)], 32);
+    }
+
+    let mut cs_g = PrimGraph::new(vec![ValType::F64, ValType::F64]);
+    let ce = cs_g.entry;
+    let (ca, cb) = (cs_g.param(ce, 0), cs_g.param(ce, 1));
+    let cr = cs_g.binary(ce, BinaryOp::Math(Math2::Copysign), ca, cb);
+    cs_g.set_term(ce, Terminator::Return(cr));
+    for (a, b) in [
+        (0.0, -1.0),
+        (1.0, -0.0),
+        (-3.5, 0.0),
+        (-0.0, 2.0),
+        (f64::NAN, -1.0),
+        (-f64::NAN, 1.0),
+    ] {
+        assert_matches_ref(&cs_g, &[Val::F64(a), Val::F64(b)], 32);
+    }
+
+    // ReturnTuple(3), ReturnTuple(4), and spilled ReturnTuple(10) via dual-ISA compile + host run.
+    let mut t3 = PrimGraph::new(vec![ValType::I64, ValType::F64, ValType::Bool]);
+    let (p0, p1, p2) = (
+        t3.param(t3.entry, 0),
+        t3.param(t3.entry, 1),
+        t3.param(t3.entry, 2),
+    );
+    t3.set_term(t3.entry, Terminator::ReturnTuple(Box::new([p0, p1, p2])));
+    let t3_args = [Val::I64(-9), Val::F64(-0.0), Val::Bool(true)];
+    let (st3, out3) = run_host_multi(&t3, &t3_args, 3);
+    assert_eq!(st3, STATUS_OK);
+    for (i, a) in t3_args.iter().enumerate() {
+        assert!(Val::from_bits(a.ty(), out3[i]).bit_eq(*a));
+    }
+
+    let mut t4 = PrimGraph::new(vec![
+        ValType::F64,
+        ValType::F64,
+        ValType::Bool,
+        ValType::I64,
+    ]);
+    let q: Vec<_> = (0..4).map(|i| t4.param(t4.entry, i)).collect();
+    let cs_q = t4.binary(t4.entry, BinaryOp::Math(Math2::Copysign), q[0], q[1]);
+    t4.set_term(
+        t4.entry,
+        Terminator::ReturnTuple(Box::new([q[0], cs_q, q[2], q[3]])),
+    );
+    let t4_args = [
+        Val::F64(1.0),
+        Val::F64(-0.0),
+        Val::Bool(false),
+        Val::I64(42),
+    ];
+    let (st4, out4) = run_host_multi(&t4, &t4_args, 4);
+    assert_eq!(st4, STATUS_OK);
+    assert!(Val::from_bits(ValType::F64, out4[0]).bit_eq(Val::F64(1.0)));
+    assert!(Val::from_bits(ValType::F64, out4[1]).bit_eq(Val::F64(-1.0)));
+    assert!(Val::from_bits(ValType::Bool, out4[2]).bit_eq(Val::Bool(false)));
+    assert!(Val::from_bits(ValType::I64, out4[3]).bit_eq(Val::I64(42)));
+
+    // 10-element tuple mixing i64/f64 with high live count exercises >8 output and any_use spills.
+    let mut t10 = PrimGraph::new_i64(2);
+    let (a, b) = (t10.param(t10.entry, 0), t10.param(t10.entry, 1));
+    let mut elems = Vec::new();
+    for k in 0..10i64 {
+        let c = t10.const_i64(t10.entry, k + 1);
+        let s = t10.binary(t10.entry, BinaryOp::Add, a, c);
+        elems.push(t10.binary(t10.entry, BinaryOp::Add, s, b));
+    }
+    t10.set_term(t10.entry, Terminator::ReturnTuple(elems.into_boxed_slice()));
+    let t10_args = [Val::I64(100), Val::I64(5)];
+    let (st10, out10) = run_host_multi(&t10, &t10_args, 10);
+    assert_eq!(st10, STATUS_OK);
+    for (k, &bits) in out10.iter().enumerate() {
+        assert_eq!(bits as i64, 105 + k as i64 + 1);
+    }
+}

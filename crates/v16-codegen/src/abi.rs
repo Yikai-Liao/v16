@@ -12,6 +12,8 @@ pub const STATUS_SAFEPOINT: i32 = 2;
 /// IEEE-754 bit patterns of `-2^63` and `+2^63` bounding exact `f64 -> i64` truncation.
 pub(crate) const F64_I64_MIN_BITS: u64 = 0xC3E0_0000_0000_0000;
 pub(crate) const F64_I64_MAX_BITS: u64 = 0x43E0_0000_0000_0000;
+/// Largest `f64` whose `exp()` is finite (`709.78271289338397_f64`); larger finite inputs deopt.
+pub(crate) const F64_EXP_MAX_BITS: u64 = 0x4086_2E42_FEFA_39EF;
 
 /// Runtime helper function table passed through [`JitRuntime`].
 #[repr(C)]
@@ -23,7 +25,9 @@ pub struct LibmTable {
     pub fabs: extern "C" fn(f64) -> f64,
     pub floor: extern "C" fn(f64) -> f64,
     pub ceil: extern "C" fn(f64) -> f64,
+    pub exp: extern "C" fn(f64) -> f64,
     pub hypot: extern "C" fn(f64, f64) -> f64,
+    pub copysign: extern "C" fn(f64, f64) -> f64,
     pub floor_div_f64: extern "C" fn(f64, f64) -> f64,
     pub mod_f64: extern "C" fn(f64, f64) -> f64,
 }
@@ -46,8 +50,14 @@ extern "C" fn rt_floor(x: f64) -> f64 {
 extern "C" fn rt_ceil(x: f64) -> f64 {
     x.ceil()
 }
+extern "C" fn rt_exp(x: f64) -> f64 {
+    x.exp()
+}
 extern "C" fn rt_hypot(x: f64, y: f64) -> f64 {
     x.hypot(y)
+}
+extern "C" fn rt_copysign(x: f64, y: f64) -> f64 {
+    x.copysign(y)
 }
 extern "C" fn rt_floor_div_f64(x: f64, y: f64) -> f64 {
     py_floordiv_f64(x, y)
@@ -65,7 +75,9 @@ impl Default for LibmTable {
             fabs: rt_fabs,
             floor: rt_floor,
             ceil: rt_ceil,
+            exp: rt_exp,
             hypot: rt_hypot,
+            copysign: rt_copysign,
             floor_div_f64: rt_floor_div_f64,
             mod_f64: rt_mod_f64,
         }
@@ -94,6 +106,7 @@ pub(crate) const fn libm1_offset(func: Math1) -> i32 {
         Math1::Fabs => offset_of!(LibmTable, fabs) as i32,
         Math1::Floor => offset_of!(LibmTable, floor) as i32,
         Math1::Ceil => offset_of!(LibmTable, ceil) as i32,
+        Math1::Exp => offset_of!(LibmTable, exp) as i32,
     }
 }
 
@@ -120,6 +133,9 @@ pub(crate) const fn classify_f64_bin(op: BinaryOp) -> Option<F64Bin> {
         BinaryOp::Div => Some(F64Bin::Alu(F64Alu::Div)),
         BinaryOp::Math(Math2::Hypot) => {
             Some(F64Bin::Libm(offset_of!(LibmTable, hypot) as i32, false))
+        }
+        BinaryOp::Math(Math2::Copysign) => {
+            Some(F64Bin::Libm(offset_of!(LibmTable, copysign) as i32, false))
         }
         BinaryOp::FloorDiv => Some(F64Bin::Libm(
             offset_of!(LibmTable, floor_div_f64) as i32,

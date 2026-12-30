@@ -39,7 +39,7 @@ pub enum RaInst {
         else_bb: usize,
     },
     Return,
-    ReturnPair,
+    ReturnTuple,
     Deopt,
 }
 
@@ -224,7 +224,7 @@ impl RaFunc {
                 matches!(inst.op, PrimOp::SafepointPoll {}) || I::calls_runtime(inst.op, op_ty);
         }
         for blk in graph.blocks.values() {
-            for u in blk.term.direct_uses().into_iter().flatten() {
+            for &u in blk.term.direct_uses() {
                 uses[u.index()] += 1;
             }
             for (tgt, args) in blk.term.succs().into_iter().flatten() {
@@ -411,9 +411,9 @@ impl RaFunc {
                     )
                 }
                 Terminator::Return(v) => (RaInst::Return, vec![Operand::reg_use(vr(*v))]),
-                Terminator::ReturnPair(a, b) => (
-                    RaInst::ReturnPair,
-                    vec![Operand::reg_use(vr(*a)), Operand::reg_use(vr(*b))],
+                Terminator::ReturnTuple(vs) => (
+                    RaInst::ReturnTuple,
+                    vs.iter().map(|&v| Operand::any_use(vr(v))).collect(),
                 ),
                 Terminator::Deopt { .. } => (RaInst::Deopt, Vec::new()),
             };
@@ -533,7 +533,7 @@ impl Function for RaFunc {
     fn is_ret(&self, i: Inst) -> bool {
         matches!(
             self.insts[i.index()],
-            RaInst::Return | RaInst::ReturnPair | RaInst::Deopt
+            RaInst::Return | RaInst::ReturnTuple | RaInst::Deopt
         )
     }
     fn is_branch(&self, i: Inst) -> bool {

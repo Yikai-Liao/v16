@@ -560,6 +560,33 @@ pub fn handle_pending_eval(_py: Python<'_>) -> i32 {
 }
 
 #[inline]
+pub fn is_exact_str(obj: *mut PyObj) -> bool {
+    // SAFETY: Pure type pointer check accepting NULL.
+    unsafe { !obj.is_null() && ffi::PyUnicode_CheckExact(obj) != 0 }
+}
+
+#[inline]
+pub fn eval_float_from_str(_py: Python<'_>, func: *mut PyObj, arg: *mut PyObj) -> Option<f64> {
+    assert_unlocked();
+    if func.is_null() || !is_exact_str(arg) {
+        return None;
+    }
+    // SAFETY: `func` is canonical `float` or `float.fromhex` and `arg` is an exact `str`;
+    // any Python error is cleared so compilation rejects cleanly without leaking exceptions.
+    unsafe {
+        let res = ffi::PyObject_CallOneArg(func, arg);
+        if res.is_null() {
+            ffi::PyErr_Clear();
+            return None;
+        }
+        let mut bits = 0u64;
+        let ok = v16_unbox_scalar(res, &mut bits) == 2;
+        ffi::Py_DECREF(res);
+        ok.then(|| f64::from_bits(bits))
+    }
+}
+
+#[inline]
 pub fn unbox_scalar(obj: *mut PyObj) -> Option<PyScalar> {
     let mut bits = 0u64;
     // SAFETY: `v16_unbox_scalar` accepts NULL and extracts exact i64/f64/bool/None.
