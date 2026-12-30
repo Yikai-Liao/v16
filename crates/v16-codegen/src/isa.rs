@@ -40,11 +40,15 @@ macro_rules! emit_blocks {
                     regalloc2::InstOrEdit::Inst(inst) => {
                         let ri = $func.insts[inst.index()];
                         if let Some(node) = ri.node() {
-                            let lbl = $em.asm.get_label();
-                            $em.asm.bind_label(lbl);
-                            loc_labels.push((lbl, node));
+                            let start_lbl = $em.asm.get_label();
+                            $em.asm.bind_label(start_lbl);
+                            $em.emit_inst(ri, $out.inst_allocs(inst), $next_bb[bi]) $( $try )?;
+                            let end_lbl = $em.asm.get_label();
+                            $em.asm.bind_label(end_lbl);
+                            loc_labels.push((start_lbl, end_lbl, node));
+                        } else {
+                            $em.emit_inst(ri, $out.inst_allocs(inst), $next_bb[bi]) $( $try )?;
                         }
-                        $em.emit_inst(ri, $out.inst_allocs(inst), $next_bb[bi]) $( $try )?;
                     }
                 }
             }
@@ -99,15 +103,15 @@ impl fmt::Display for CodegenError {
 
 impl std::error::Error for CodegenError {}
 
-/// Raw backend emission output: machine bytes, optional prologue CFI, and `(code_offset, node_idx)` map.
-pub type EmitOutput = (Vec<u8>, Option<PrologueCfi>, Vec<(u32, u32)>);
+/// Raw backend emission output: machine bytes, optional prologue CFI, and `(start_off, end_off, node_idx)` spans.
+pub type EmitOutput = (Vec<u8>, Option<PrologueCfi>, Vec<(u32, u32, u32)>);
 
-/// Finalize an `asmkit` buffer and resolve bound `(label, node_idx)` pairs to post-relaxation PC offsets.
+/// Finalize an `asmkit` buffer and resolve bound label pairs to post-relaxation PC spans.
 pub(crate) fn finish_emit(
     mut buf: CodeBuffer,
     arch: &str,
     cfi: PrologueCfi,
-    labels: &[(Label, u32)],
+    labels: &[(Label, Label, u32)],
 ) -> Result<EmitOutput, CodegenError> {
     if let Some(err) = buf.error() {
         return Err(CodegenError(format!("{arch} asm: {err:?}")));
@@ -115,14 +119,16 @@ pub(crate) fn finish_emit(
     let fin = buf
         .finish()
         .map_err(|e| CodegenError(format!("{arch} finalize: {e:?}")))?;
-    let mut pc_locs: Vec<(u32, u32)> = Vec::with_capacity(labels.len());
-    for &(lbl, node) in labels {
-        let off = fin.label_offset(lbl);
-        if (off as usize) < fin.data().len() && pc_locs.last().is_none_or(|&(p, _)| p < off) {
-            pc_locs.push((off, node));
+    let mut pc_spans: Vec<(u32, u32, u32)> = Vec::with_capacity(labels.len());
+    let code_len = fin.data().len() as u32;
+    for &(start_lbl, end_lbl, node) in labels {
+        let start = fin.label_offset(start_lbl);
+        let end = fin.label_offset(end_lbl);
+        if start < end && start < code_len && end <= code_len {
+            pc_spans.push((start, end, node));
         }
     }
-    Ok((fin.data().to_vec(), Some(cfi), pc_locs))
+    Ok((fin.data().to_vec(), Some(cfi), pc_spans))
 }
 
 /// Architecture backend contract isolating register environments, emission, and decode checks.
@@ -184,6 +190,7 @@ pub struct CompiledArtifact {
     disasm: OnceLock<Vec<String>>,
     spilled_vregs: u32,
     pc_locs: Vec<(u32, u32)>,
+    pc_spans: Vec<(u32, u32, u32)>,
 }
 
 impl CompiledArtifact {
@@ -202,12 +209,21 @@ impl CompiledArtifact {
             disasm: OnceLock::new(),
             spilled_vregs: 0,
             pc_locs: Vec::new(),
+            pc_spans: Vec::new(),
         })
     }
 
-    pub(crate) fn with_telemetry(mut self, spilled_vregs: u32, pc_locs: Vec<(u32, u32)>) -> Self {
+    pub(crate) fn with_telemetry(
+        mut self,
+        spilled_vregs: u32,
+        pc_spans: Vec<(u32, u32, u32)>,
+    ) -> Self {
         self.spilled_vregs = spilled_vregs;
-        self.pc_locs = pc_locs;
+        self.pc_locs = pc_spans
+            .iter()
+            .map(|&(start, _, node)| (start, node))
+            .collect();
+        self.pc_spans = pc_spans;
         self
     }
 
@@ -249,6 +265,10 @@ impl CompiledArtifact {
 
     pub fn spilled_vregs(&self) -> u32 {
         self.spilled_vregs
+    }
+
+    pub fn pc_spans(&self) -> &[(u32, u32, u32)] {
+        &self.pc_spans
     }
 
     pub fn pc_locs(&self) -> &[(u32, u32)] {

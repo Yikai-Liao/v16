@@ -248,7 +248,9 @@ pub fn eval_binary(op: BinaryOp, lhs: Val, rhs: Val) -> Option<Val> {
             ((r >> s) == a).then_some(Val::I64(r))
         }
         (BinaryOp::Shr, Val::I64(a), Val::I64(s)) => (s >= 0).then(|| Val::I64(a >> s.min(63))),
-        (BinaryOp::Math(Math2::Hypot), Val::F64(a), Val::F64(b)) => Some(Val::F64(a.hypot(b))),
+        (BinaryOp::Math(Math2::Hypot), Val::F64(a), Val::F64(b)) => {
+            Some(Val::F64(Math2::Hypot.eval_raw(a, b)))
+        }
         (BinaryOp::Math(Math2::Atan2), Val::F64(a), Val::F64(b)) => Some(Val::F64(a.atan2(b))),
         (BinaryOp::Math(Math2::Copysign), Val::F64(a), Val::F64(b)) => {
             Some(Val::F64(a.copysign(b)))

@@ -131,6 +131,60 @@ impl Math2 {
     pub const fn is_pure(self) -> bool {
         !matches!(self, Self::Pow)
     }
+
+    pub fn eval_raw(self, x: f64, y: f64) -> f64 {
+        match self {
+            Self::Hypot => py_hypot_f64(x, y),
+            Self::Atan2 => x.atan2(y),
+            Self::Copysign => x.copysign(y),
+            Self::Pow => x.powf(y),
+        }
+    }
+}
+
+/// Bit-exact 0-ULP port of CPython 3.15 `Modules/mathmodule.c::vector_norm` for 2 args.
+pub fn py_hypot_f64(x: f64, y: f64) -> f64 {
+    let (ax, ay) = (x.abs(), y.abs());
+    if ax.is_infinite() || ay.is_infinite() {
+        return f64::INFINITY;
+    }
+    if ax.is_nan() || ay.is_nan() {
+        return f64::NAN;
+    }
+    let max_v = ax.max(ay);
+    if max_v == 0.0 {
+        return 0.0;
+    }
+    if max_v < f64::MIN_POSITIVE {
+        let up = f64::from_bits((1023u64 + 1022) << 52);
+        return py_hypot_f64(ax * up, ay * up) * f64::MIN_POSITIVE;
+    }
+    let e = ((max_v.to_bits() >> 52) as i32) - 1022;
+    let ne = -e;
+    let scale = if ne >= -1022 {
+        f64::from_bits(((ne + 1023) as u64) << 52)
+    } else {
+        f64::from_bits(1u64 << (52 + (ne + 1022)))
+    };
+    let (mut hi, mut lo1, mut lo2) = (1.0_f64, 0.0_f64, 0.0_f64);
+    for v in [ax, ay] {
+        let sv = v * scale;
+        let sq = sv * sv;
+        let err = sv.mul_add(sv, -sq);
+        let hi_old = hi;
+        hi += sq;
+        lo1 += (hi_old - hi) + sq;
+        lo2 += err;
+    }
+    let h = ((hi - 1.0) + (lo1 + lo2)).sqrt();
+    let nh = -h;
+    let r2 = nh * h;
+    let r2_err = nh.mul_add(h, -r2);
+    let hi2 = hi + r2;
+    lo1 += (hi - hi2) + r2;
+    lo2 += r2_err;
+    let h = h + ((hi2 - 1.0) + (lo1 + lo2)) / (2.0 * h);
+    h / scale
 }
 
 /// Exact CPython `math.pow(x, y)` returning `None` on domain or finite-overflow errors.
