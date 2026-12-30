@@ -1280,15 +1280,10 @@ fn analyze_bytecode(
     })
 }
 
-fn is_plain_scalar_sig(meta: &CodeMeta<'_>) -> bool {
-    // `CodeMeta::is_plain_scalar_sig` predates wide dispatch and includes an arity cap.
-    meta.is_plain_scalar_sig() || (meta.argcount() > 8 && meta.decode().next().is_some())
-}
-
 /// Fast structural pre-filter rejecting non-scalar code before patching `vectorcall`.
 pub fn is_scalar_candidate(meta: &CodeMeta<'_>) -> bool {
     use CanonicalOp as Op;
-    if !is_plain_scalar_sig(meta) {
+    if !meta.is_plain_scalar_sig() {
         return false;
     }
     let mut prev_global = false;
@@ -1326,7 +1321,7 @@ pub fn lift_function<'py>(
         .builtins
         .as_ref()
         .map_or(std::ptr::null_mut(), pyo3::Bound::as_ptr);
-    if !is_plain_scalar_sig(meta) {
+    if !meta.is_plain_scalar_sig() {
         return Err(s_err("unsupported signature or flags"));
     }
     if meta.argcount() != arg_types.len() {

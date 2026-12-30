@@ -3,11 +3,7 @@
 
 use crate::rep::{Val, ValType};
 
-#[allow(
-    unused_imports,
-    reason = "Preserve the algebra module's public compatibility re-export"
-)]
-pub use crate::stdlib_math::{Math1, Math2, MathGuard, py_pow_f64};
+use crate::stdlib_math::{Math1, Math2, py_pow_f64};
 
 /// Orthogonal unary scalar operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

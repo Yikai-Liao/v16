@@ -55,9 +55,9 @@ macro_rules! pydict {
 /// Length-bearing signature key with 32 inline 2-bit tags and arbitrary overflow tags.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SigKey {
-    pub arity: u16,
-    pub inline_tags: u64,
-    pub overflow: Option<Box<[ValType]>>,
+    arity: u16,
+    inline_tags: u64,
+    overflow: Option<Box<[ValType]>>,
 }
 
 impl SigKey {
@@ -80,16 +80,34 @@ impl SigKey {
     }
 
     fn from_tags(tags: &[u8]) -> Option<Self> {
-        let tys: Option<Vec<_>> = tags
-            .iter()
-            .map(|tag| match tag {
-                1 => Some(ValType::I64),
-                2 => Some(ValType::F64),
-                3 => Some(ValType::Bool),
-                _ => None,
-            })
-            .collect();
-        tys.map(|tys| Self::from_types(&tys))
+        let arity = u16::try_from(tags.len()).ok()?;
+        let mut inline_tags = 0u64;
+        for (i, &tag) in tags.iter().take(32).enumerate() {
+            if !(1..=3).contains(&tag) {
+                return None;
+            }
+            inline_tags |= u64::from(tag) << (2 * i);
+        }
+        let overflow = if tags.len() > 32 {
+            Some(
+                tags[32..]
+                    .iter()
+                    .map(|tag| match tag {
+                        1 => Some(ValType::I64),
+                        2 => Some(ValType::F64),
+                        3 => Some(ValType::Bool),
+                        _ => None,
+                    })
+                    .collect::<Option<Box<[_]>>>()?,
+            )
+        } else {
+            None
+        };
+        Some(Self {
+            arity,
+            inline_tags,
+            overflow,
+        })
     }
 
     fn to_vec(&self) -> Vec<ValType> {
@@ -984,22 +1002,29 @@ fn dispatch_slow(
 
     let guard = comp.unit.guard();
     let entry_addr = guard.rx_ptr() as usize;
-    if !explicit
-        && nargs <= 8
-        && is_gil()
-        && let RetKind::Scalar(rt) = comp.ret_kind
-    {
-        let rtag = match rt {
-            ValType::I64 => 0u8,
-            ValType::F64 => 1u8,
-            ValType::Bool => 2u8,
+    let ret_types = match &comp.ret_kind {
+        RetKind::Scalar(ty) => std::slice::from_ref(ty),
+        RetKind::Tuple(tys) => tys,
+    };
+    if !explicit && nargs <= 32 && is_gil() && ret_types.len() <= 8 {
+        let ret_tags = ret_types.iter().enumerate().fold(0u16, |bits, (i, ty)| {
+            let tag = match ty {
+                ValType::I64 => 0,
+                ValType::F64 => 1,
+                ValType::Bool => 2,
+            };
+            bits | (tag << (2 * i))
+        });
+        let ret_len = match &comp.ret_kind {
+            RetKind::Scalar(_) => 0,
+            RetKind::Tuple(tys) => tys.len() as u8,
         };
         island::hot_put(
             key,
-            comp.sig.inline_tags as u16,
+            (comp.sig.inline_tags, nargs as u8),
             entry_addr,
             Arc::as_ptr(&counters).cast(),
-            rtag,
+            (ret_tags, ret_len),
             comp.has_safepoint,
         );
     }
@@ -1057,12 +1082,12 @@ fn dispatch_wide(
 }
 
 fn dispatch_enter(py: Python<'_>, cf: CallFrame, nargs: usize, explicit: bool) -> *mut PyObj {
-    if !cf.kwnames.is_null() && nargs > 8 {
+    if (!cf.kwnames.is_null() || nargs > usize::from(u16::MAX)) && nargs > 8 {
         return dispatch_slow(py, cf, None, false, &[], nargs, explicit);
     }
     if nargs > 8 {
-        if nargs <= 16 {
-            let (mut raw, mut tags) = ([0u64; 16], [0u8; 16]);
+        if nargs <= 32 {
+            let (mut raw, mut tags) = ([0u64; 32], [0u8; 32]);
             return dispatch_wide(
                 py,
                 cf,

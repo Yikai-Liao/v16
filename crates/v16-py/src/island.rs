@@ -148,7 +148,16 @@ unsafe extern "C" {
     fn v16_decode_instr(u: *const u16, n: usize, ip: *mut usize, o: *mut RawDecodedInstr) -> c_int;
     fn v16_hot_init(slow: SlowVcFn, libm: *const c_void) -> VectorcallFn;
     fn v16_hot_bump();
-    fn v16_hot_put(k: usize, s: u16, e: JitEntryFn, c: *mut c_void, rt: u8, sp: u8);
+    fn v16_hot_put(
+        k: usize,
+        s: u64,
+        arity: u8,
+        e: JitEntryFn,
+        c: *mut c_void,
+        tags: u16,
+        len: u8,
+        sp: u8,
+    );
     fn v16_enter_fast(
         f: *mut PyObj,
         a: *const *mut PyObj,
@@ -490,7 +499,7 @@ impl<'py> CodeMeta<'py> {
     }
     pub fn is_plain_scalar_sig(&self) -> bool {
         self.raw.kwonlyargcount == 0
-            && self.argcount() <= 8
+            && self.argcount() <= usize::from(u16::MAX)
             && (self.raw.flags & UNSUPPORTED_CO_FLAGS) == 0
             && self.raw.code_len > 0
     }
@@ -607,10 +616,6 @@ pub fn eval_breaker_snapshot(_py: Python<'_>) -> Option<(*const usize, usize)> {
         .then_some((eb_ptr, clean_val as usize))
 }
 
-#[allow(
-    dead_code,
-    reason = "wired into dispatch in the next implementation step"
-)]
 #[inline]
 pub fn enter_wide(
     func: *mut PyObj,
@@ -653,11 +658,27 @@ pub fn is_main_interpreter() -> bool {
 }
 
 #[inline]
-pub fn hot_put(key: usize, sig: u16, entry: usize, cnt: *const c_void, rtag: u8, safepoint: bool) {
+pub fn hot_put(
+    key: usize,
+    sig: (u64, u8),
+    entry: usize,
+    cnt: *const c_void,
+    ret: (u16, u8),
+    safepoint: bool,
+) {
     // SAFETY: Caller pins live sealed RX `entry` and live `FnCounters`; GIL-only cache slot.
     unsafe {
         let f = std::mem::transmute::<usize, JitEntryFn>(entry);
-        v16_hot_put(key, sig, f, cnt.cast_mut(), rtag, u8::from(safepoint));
+        v16_hot_put(
+            key,
+            sig.0,
+            sig.1,
+            f,
+            cnt.cast_mut(),
+            ret.0,
+            ret.1,
+            u8::from(safepoint),
+        );
     }
 }
 

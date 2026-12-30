@@ -371,7 +371,15 @@ impl<'a> A64Emit<'a> {
             } => match op {
                 PrimOp::Param { index } => {
                     self.sp_mem(true, x16, self.spill_bytes, x17);
-                    self.mem_alloc(true, a[0], ptr(x16, i32::from(index) * 8));
+                    let off = i32::from(index) * 8;
+                    let addr = if off <= 32760 {
+                        ptr(x16, off)
+                    } else {
+                        self.mov_imm64(x17, i64::from(off) as u64);
+                        self.asm.add(x16, x16, x17);
+                        ptr(x16, 0)
+                    };
+                    self.mem_alloc(true, a[0], addr);
                 }
                 PrimOp::Constant { val } => {
                     let (bits, p) = (val.to_val().to_bits(), a[0].as_reg().expect("reg"));

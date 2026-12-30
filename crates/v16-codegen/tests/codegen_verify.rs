@@ -82,6 +82,29 @@ fn assert_matches_ref(g: &PrimGraph, args: &[Val], step_limit: usize) {
 }
 
 #[test]
+fn wide_param_offset_encodes_on_both_isas() {
+    let mut g = PrimGraph::new_i64(5001);
+    let value = g.param(g.entry, 5000);
+    g.set_term(g.entry, Terminator::Return(value));
+    verify_graph(&g).expect("valid wide parameter graph");
+    for arch in [TargetArch::AArch64, TargetArch::X86_64] {
+        let art = compile_graph(&g, arch).expect("wide parameter compile and decode");
+        assert!(!art.code().is_empty());
+        assert!(!art.disasm().is_empty());
+        if arch == TargetArch::AArch64 {
+            assert_eq!(art.code().len() % 4, 0);
+            assert!(
+                art.disasm()
+                    .iter()
+                    .any(|line| line.starts_with("add\tx16, x16, x17")),
+                "{:?}",
+                art.disasm()
+            );
+        }
+    }
+}
+
+#[test]
 fn orthogonal_basis_metadata_and_decoded_cmp_pred_mnemonics() {
     assert_eq!(PRIM_OP_NAMES.len(), 7);
     assert_eq!(

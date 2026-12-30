@@ -34,6 +34,77 @@ class TestRustSlice1B(unittest.TestCase):
     def tearDown(self) -> None:
         _v16.disable()
 
+    def test_wide_signature_rejections_and_wrong_arity(self) -> None:
+        def f_kw9(a0, a1, a2, a3, a4, a5, a6, a7, a8, *, kw):
+            return a0
+
+        def f_var9(a0, a1, a2, a3, a4, a5, a6, a7, a8, *rest):
+            return a0 + len(rest)
+
+        def f_one(x):
+            return x + 1
+
+        for _ in range(8):
+            self.assertEqual(f_kw9(*range(9), kw=1), 0)
+            with self.assertRaises(TypeError):
+                f_kw9(*range(9))
+            self.assertEqual(f_var9(*range(12)), 3)
+            self.assertEqual(f_one(7), 8)
+        self.assertIs(v16.inspect(f_kw9)["compiled"], False)
+        self.assertIs(v16.inspect(f_var9)["compiled"], False)
+        assert_native_witness(self, v16.inspect(f_one))
+        info = v16.inspect(f_one)
+        compiled = (info["entries"], info["compile_metrics"]["compile_ns"])
+        for size in (9, 65536):
+            with self.assertRaises(TypeError):
+                f_one(*range(size))
+            info = v16.inspect(f_one)
+            self.assertEqual((info["entries"], info["compile_metrics"]["compile_ns"]), compiled)
+
+    def test_hot_cache_wide_and_tuple_signatures(self) -> None:
+        def wide(a, b, c, d, e, f, g, h, i, j, k, last):
+            return a + last
+
+        def triple(a, b, c):
+            return a, b, c
+
+        for _ in range(16):
+            for value in (3, 1.5, True):
+                args = (value,) * 12
+                self.assertEqual(wide(*args), value + value)
+                self.assertEqual(triple(value, value, value), (value,) * 3)
+            self.assertEqual(wide(1, 2.5, True, 4, 5.5, False, 7, 8.5, True, 10, 11.5, 12), 13)
+            self.assertEqual(triple(1, 2.5, True), (1, 2.5, True))
+        for fn in (wide, triple):
+            assert_native_witness(self, v16.inspect(fn))
+            self.assertEqual(v16.inspect(fn)["stock_fallbacks"], 0)
+        big = 1 << 100
+        self.assertEqual(wide(*((big,) * 12)), big * 2)
+        self.assertEqual(triple(big, 2.5, True), (big, 2.5, True))
+        self.assertEqual(wide(*((3,) * 12)), 6)
+
+    def test_hot_cache_inline_boundaries(self) -> None:
+        for arity in (0, 8, 9, 16, 17, 32, 33):
+            params = ", ".join(f"a{i}" for i in range(arity))
+            expr = f"a{arity - 1}" if arity else "7"
+            scope = {}
+            exec(f"def leaf({params}): return {expr}", scope)
+            leaf = scope["leaf"]
+            for _ in range(8):
+                for value in (3, 1.5, True):
+                    args = (0,) * max(0, arity - 1) + ((value,) if arity else ())
+                    self.assertEqual(leaf(*args), value if arity else 7)
+            assert_native_witness(self, v16.inspect(leaf))
+            with self.assertRaises(TypeError):
+                leaf(*((0,) * (arity + 1)))
+
+        def octet(a, b, c):
+            return a, b, c, a, b, c, a, b
+
+        for _ in range(16):
+            self.assertEqual(octet(1, 2.5, True), (1, 2.5, True, 1, 2.5, True, 1, 2.5))
+        assert_native_witness(self, v16.inspect(octet))
+
     def test_abi_layout_contract(self) -> None:
         layout = _v16.abi_layout()
         self.assertEqual(layout["py_major"], sys.version_info.major)
