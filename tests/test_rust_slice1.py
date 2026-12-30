@@ -586,6 +586,72 @@ class TestRustSlice1B(unittest.TestCase):
         with self.assertRaises(ValueError):
             r3_dyn(0, 5, 0)
 
+    def test_maglev_loop_info_invariant_vs_carried_and_kills(self) -> None:
+        # Loop-invariant locals pinned across an if/else join inside a nested loop.
+        def nested_invariants(n: int, k1: int, k2: int, k3: float) -> float:
+            acc = 0.0
+            i = 0
+            while i < n:
+                row = k1 + i * k2
+                j = 0
+                while j < n:
+                    if (i + j) & 1:
+                        acc += row * k3
+                    else:
+                        acc -= k2 * k3
+                    j += 1
+                i += 1
+            return acc
+
+        # STORE_FAST kill on one branch before backward jump, read on the other, plus continue/break.
+        def kill_and_continue(n: int, seed: int) -> int:
+            v = seed
+            acc = 0
+            i = 0
+            while i < n:
+                if i % 3 == 0:
+                    tmp = i * 2
+                    v = tmp + 1
+                    i += 1
+                    continue
+                acc += v
+                j = 0
+                while j < 4:
+                    if j == 2 and i > 3:
+                        break
+                    acc += j
+                    j += 1
+                i += 1
+            return acc + v
+
+        # Multi-entry loop header (fwd_preds == 2): invariant k must be threaded cleanly.
+        def multi_entry_header(flag: bool, n: int) -> int:
+            if flag:
+                k = 10
+            else:
+                k = 20
+            acc = 0
+            i = 0
+            while i < n:
+                acc += k + i
+                i += 1
+            return acc
+
+        for fn, arg_list, exp_sp in (
+            (nested_invariants, [(6, 3, 5, 0.5), (0, 1, 2, 1.5)], 2),
+            (kill_and_continue, [(8, 7), (1, -3), (0, 42)], 2),
+            (multi_entry_header, [(True, 5), (False, 5), (True, 0)], 1),
+        ):
+            for args in arg_list:
+                _v16.disable()
+                expected = fn(*args)  # type: ignore[operator]
+                _v16.enable(warmup=1)
+                self.assertEqual(fn(*args), expected, f"{fn.__name__}{args}")  # type: ignore[operator]
+            info = _v16.inspect(fn)
+            assert_native_witness(self, info, min_calls=len(arg_list), label=fn.__name__)
+            self.assertEqual(info["op_names"].count("SafepointPoll"), exp_sp, info["op_names"])
+        self.assertEqual(_v16.inspect(nested_invariants)["compile_metrics"]["spilled_vregs"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

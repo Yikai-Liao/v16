@@ -288,21 +288,50 @@ impl Frame<ValueId> {
 
 pub type WatchFn = fn(*mut PyObj, *mut PyObj) -> Result<(Arc<WatchedEpoch>, u64), String>;
 
+struct LoopInfo {
+    end_pc: usize,
+    fwd_preds: usize,
+    assignments: Vec<u64>,
+}
+
+impl LoopInfo {
+    fn is_assigned(&self, slot: usize) -> bool {
+        slot / 64 < self.assignments.len()
+            && (self.assignments[slot / 64] & (1u64 << (slot % 64))) != 0
+    }
+}
+
+struct BytecodeAnalysis {
+    live_in: Vec<u64>,
+    live_words: usize,
+    fwd_preds: Vec<usize>,
+    loops: BTreeMap<usize, LoopInfo>,
+}
+
+impl BytecodeAnalysis {
+    fn is_live(&self, pc: usize, slot: usize) -> bool {
+        self.live_words > 0
+            && (self.live_in[pc * self.live_words + slot / 64] & (1u64 << (slot % 64))) != 0
+    }
+}
+
+// Ref: V8 Maglev (v8/src/maglev/maglev-graph-builder.cc) — skip loop-header block params for invariant locals via LoopInfo.assignments
+type Pin = (usize, usize, usize, ValueId);
+
 struct LiftCtx<'a, 'py> {
     py: Python<'py>,
     meta: &'a CodeMeta<'py>,
     insns: Vec<CanonicalInstr>,
     offset_to_idx: BTreeMap<u32, usize>,
-    backedge_targets: Vec<bool>,
-    live_in: Vec<u64>,
-    live_words: usize,
+    analysis: BytecodeAnalysis,
     const_i64s: BTreeMap<ValueId, i64>,
     globals_dict: *mut PyObj,
     builtins_dict: *mut PyObj,
     canon: &'a CanonicalBuiltins,
     watch_key: Option<WatchFn>,
     graph: PrimGraph,
-    blocks_by_key: BTreeMap<(usize, FrameShape), BlockId>,
+    blocks_by_key: BTreeMap<(usize, FrameShape), Vec<BlockId>>,
+    header_pins: BTreeMap<BlockId, Vec<Pin>>,
     states_per_pc: Vec<usize>,
     worklist: VecDeque<(usize, FrameShape, BlockId)>,
     watched_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
@@ -341,41 +370,92 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         Ok(Some((ep, snap)))
     }
 
+    fn is_loop_header(&self, pc: usize) -> bool {
+        self.analysis.loops.contains_key(&pc)
+            || matches!(self.insns[pc].op, CanonicalOp::ForIter(_))
+    }
+
+    fn is_block_start(&self, pc: usize) -> bool {
+        self.is_loop_header(pc) || self.analysis.fwd_preds[pc] > 1
+    }
+
     fn enqueue_edge(
         &mut self,
         pc: usize,
         frame: &Frame<ValueId>,
+        caller_pins: &[Pin],
     ) -> Result<(BlockId, Vec<ValueId>), LiftErr> {
         if pc >= self.insns.len() {
             return Err(s_err("jump target out of bounds"));
         }
         let mut pruned = frame.clone();
         for (i, slot) in pruned.locals.iter_mut().enumerate() {
-            if self.live_in[pc * self.live_words + i / 64] & (1u64 << (i % 64)) == 0 {
+            if !self.analysis.is_live(pc, i) {
                 *slot = None;
             }
         }
-        let shape = pruned.map(|v| self.val_ty(v));
-        let args = pruned.values();
-        let key = (pc, shape.clone());
-        if let Some(&bb) = self.blocks_by_key.get(&key) {
-            return Ok((bb, args));
+        let key = (pc, pruned.map(|v| self.val_ty(v)));
+        if let Some(cands) = self.blocks_by_key.get(&key)
+            && let Some(&bb) = cands.iter().find(|&&bb| {
+                self.header_pins
+                    .get(&bb)
+                    .is_none_or(|ps| ps.iter().all(|&(_, _, i, v)| pruned.locals[i] == Some(v)))
+            })
+        {
+            if let Some(ps) = self.header_pins.get(&bb) {
+                for &(_, _, i, _) in ps {
+                    pruned.locals[i] = None;
+                }
+            }
+            return Ok((bb, pruned.values()));
         }
         if self.states_per_pc[pc] >= MAX_STATES_PER_PC {
             return Err(LiftErr::BudgetExhausted("state specialization cap"));
         }
+        let mut pins: Vec<Pin> = caller_pins
+            .iter()
+            .copied()
+            .filter(|&(h, end, i, v)| h <= pc && pc <= end && pruned.locals[i] == Some(v))
+            .collect();
+        if self.states_per_pc[pc] == 0
+            && let Some(lp) = self.analysis.loops.get(&pc)
+            && lp.fwd_preds == 1
+        {
+            for (i, slot) in pruned.locals.iter().enumerate() {
+                if let Some(v) = *slot
+                    && !lp.is_assigned(i)
+                    && !pins.iter().any(|&(_, _, s, _)| s == i)
+                {
+                    pins.push((pc, lp.end_pc, i, v));
+                }
+            }
+        }
+        for &(_, _, i, _) in &pins {
+            pruned.locals[i] = None;
+        }
         self.states_per_pc[pc] += 1;
+        let work_shape = pruned.map(|v| self.val_ty(v));
+        let args = pruned.values();
         let bb = self.graph.add_block();
-        for ty in shape.values() {
+        for ty in work_shape.values() {
             self.graph.add_block_param(bb, ty);
         }
-        self.blocks_by_key.insert(key, bb);
-        self.worklist.push_back((pc, shape, bb));
+        if !pins.is_empty() {
+            self.header_pins.insert(bb, pins);
+        }
+        self.blocks_by_key.entry(key).or_default().push(bb);
+        self.worklist.push_back((pc, work_shape, bb));
         Ok((bb, args))
     }
 
-    fn emit_jump(&mut self, bb: BlockId, pc: usize, frame: &Frame<ValueId>) -> Result<(), LiftErr> {
-        let (target, args) = self.enqueue_edge(pc, frame)?;
+    fn emit_jump(
+        &mut self,
+        bb: BlockId,
+        pc: usize,
+        frame: &Frame<ValueId>,
+        pins: &[Pin],
+    ) -> Result<(), LiftErr> {
+        let (target, args) = self.enqueue_edge(pc, frame, pins)?;
         self.graph.set_term(bb, Terminator::Jump { target, args });
         Ok(())
     }
@@ -684,14 +764,18 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             .map(|&(v, _)| v)
             .collect();
         let mut frame = Frame::from_block_params(shape, &params);
+        let pins: Vec<Pin> = self.header_pins.get(&start_bb).cloned().unwrap_or_default();
+        for &(_, _, i, v) in &pins {
+            frame.locals[i] = Some(v);
+        }
         let mut bb = start_bb;
-        if self.backedge_targets[start_pc] {
+        if self.is_loop_header(start_pc) {
             self.graph.safepoint(bb);
         }
         let mut pc = start_pc;
         while pc < self.insns.len() {
-            if pc != start_pc && self.backedge_targets[pc] {
-                return self.emit_jump(bb, pc, &frame);
+            if pc != start_pc && self.is_block_start(pc) {
+                return self.emit_jump(bb, pc, &frame, &pins);
             }
             let (ins, next_pc) = (self.insns[pc], pc + 1);
             match ins.op {
@@ -799,8 +883,8 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                     } else {
                         (next_pc, tgt_pc)
                     };
-                    let (then_bb, then_args) = self.enqueue_edge(t_pc, &frame)?;
-                    let (else_bb, else_args) = self.enqueue_edge(e_pc, &frame)?;
+                    let (then_bb, then_args) = self.enqueue_edge(t_pc, &frame, &pins)?;
+                    let (else_bb, else_args) = self.enqueue_edge(e_pc, &frame, &pins)?;
                     let term = Terminator::BranchIf {
                         cond,
                         then_bb,
@@ -818,11 +902,11 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                         StackSlot::Static(StaticSlot::NoneConst)
                     );
                     let dst = if is_none == on_none { tgt_pc } else { next_pc };
-                    return self.emit_jump(bb, dst, &frame);
+                    return self.emit_jump(bb, dst, &frame, &pins);
                 }
                 Op::Jump(target, _) => {
                     let tgt = self.pc_of(target)?;
-                    return self.emit_jump(bb, tgt, &frame);
+                    return self.emit_jump(bb, tgt, &frame, &pins);
                 }
                 Op::GetIter => {
                     let StackSlot::RangeObj(a, b, c) = frame.pop_slot("GET_ITER underflow")? else {
@@ -861,14 +945,14 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                     };
                     let mut ex_frame = frame.clone();
                     ex_frame.push_val(self.graph.const_i64(ex_tmp, 0));
-                    self.emit_jump(ex_tmp, exhaust_pc, &ex_frame)?;
+                    self.emit_jump(ex_tmp, exhaust_pc, &ex_frame, &pins)?;
                     frame.stack[ipos] = StackSlot::RangeIter(
                         self.graph.binary(body_pre, BinaryOp::Add, cur, step_v),
                         stop,
                         step,
                     );
                     frame.push_val(cur);
-                    self.emit_jump(body_pre, next_pc, &frame)?;
+                    self.emit_jump(body_pre, next_pc, &frame, &pins)?;
                     return Ok(());
                 }
                 Op::PopTop => {
@@ -947,40 +1031,160 @@ fn op_live(op: CanonicalOp, next: Option<usize>, off: &BTreeMap<u32, usize>) -> 
     }
 }
 
-/// Backward dataflow local-liveness bitset (`live_in[pc]` across dynamic `u64` words).
-fn compute_live_in(
+fn or_words(dst: &mut [u64], src: &[u64]) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d |= s;
+    }
+}
+
+fn uniq_succs(succs: [Option<usize>; 2]) -> [Option<usize>; 2] {
+    if succs[0] == succs[1] {
+        [succs[0], None]
+    } else {
+        succs
+    }
+}
+
+// Ref: V8 Maglev / TurboFan (v8/src/compiler/bytecode-analysis.cc) — single-pass backward liveness + LoopInfo assignments and dominance pinning
+/// V8 Maglev/TurboFan-style single-pass backward bytecode liveness + `LoopInfo` analysis.
+fn analyze_bytecode(
     insns: &[CanonicalInstr],
     offset_to_idx: &BTreeMap<u32, usize>,
     nlocals: usize,
-) -> Vec<u64> {
+) -> Result<BytecodeAnalysis, LiftErr> {
     let (words, n) = (nlocals.div_ceil(64), insns.len());
-    let (mut live, mut tmp, mut changed) = (vec![0u64; n * words], vec![0u64; words], words > 0);
-    while changed {
-        changed = false;
-        for pc in (0..n).rev() {
-            tmp.fill(0);
-            let next = (pc + 1 < n).then_some(pc + 1);
-            let (succs, uses, defs) = op_live(insns[pc].op, next, offset_to_idx);
-            for s in succs.into_iter().flatten() {
-                for (d, &src) in tmp.iter_mut().zip(&live[s * words..(s + 1) * words]) {
-                    *d |= src;
-                }
-            }
-            for (slots, on) in [(uses, true), (defs, false)] {
-                let it = slots.into_iter().flatten().map(usize::from);
-                for i in it.filter(|&i| i < nlocals) {
-                    let m = 1u64 << (i % 64);
-                    tmp[i / 64] = (tmp[i / 64] & !m) | (u64::from(on) * m);
-                }
-            }
-            let dst = &mut live[pc * words..(pc + 1) * words];
-            if dst != tmp.as_slice() {
-                dst.copy_from_slice(&tmp);
-                changed = true;
+    let mut loops = BTreeMap::<usize, LoopInfo>::new();
+    let mut fwd_preds = vec![0usize; n];
+    fwd_preds[0] = 1;
+    for (pc, ins) in insns.iter().enumerate() {
+        let next = (pc + 1 < n).then_some(pc + 1);
+        for s in uniq_succs(op_live(ins.op, next, offset_to_idx).0)
+            .into_iter()
+            .flatten()
+        {
+            if s <= pc {
+                let lp = loops.entry(s).or_insert_with(|| LoopInfo {
+                    end_pc: pc,
+                    fwd_preds: 0,
+                    assignments: vec![0u64; words],
+                });
+                lp.end_pc = lp.end_pc.max(pc);
+            } else {
+                fwd_preds[s] += 1;
             }
         }
     }
-    live
+    let mut stack = Vec::<(usize, usize)>::new();
+    let mut end_to_headers = BTreeMap::<usize, Vec<usize>>::new();
+    for (&h, lp) in &mut loops {
+        lp.fwd_preds = fwd_preds[h];
+        while stack.last().is_some_and(|&(_, end)| end < h) {
+            stack.pop();
+        }
+        if stack.last().is_some_and(|&(_, end)| lp.end_pc > end) {
+            return Err(s_err("irreducible overlapping loop"));
+        }
+        stack.push((h, lp.end_pc));
+        end_to_headers.entry(lp.end_pc).or_default().push(h);
+    }
+    for (pc, ins) in insns.iter().enumerate() {
+        let next = (pc + 1 < n).then_some(pc + 1);
+        for s in uniq_succs(op_live(ins.op, next, offset_to_idx).0)
+            .into_iter()
+            .flatten()
+            .filter(|&s| s > pc)
+        {
+            if loops.range((pc + 1)..s).any(|(_, lp)| s <= lp.end_pc) {
+                return Err(s_err("irreducible multi-entry loop"));
+            }
+        }
+    }
+    let mut live = vec![0u64; n * words];
+    if words == 0 {
+        return Ok(BytecodeAnalysis {
+            live_in: live,
+            live_words: 0,
+            fwd_preds,
+            loops,
+        });
+    }
+    let (mut tmp, mut active) = (vec![0u64; words], Vec::<usize>::new());
+    // Phase 1: single backward sweep computing forward live_in and LoopInfo.assignments.
+    for pc in (0..n).rev() {
+        if let Some(hs) = end_to_headers.get(&pc) {
+            active.extend(hs);
+        }
+        tmp.fill(0);
+        let next = (pc + 1 < n).then_some(pc + 1);
+        let (succs, uses, defs) = op_live(insns[pc].op, next, offset_to_idx);
+        for s in succs.into_iter().flatten().filter(|&s| s > pc) {
+            or_words(&mut tmp, &live[s * words..(s + 1) * words]);
+        }
+        for (slots, on) in [(uses, true), (defs, false)] {
+            let it = slots.into_iter().flatten().map(usize::from);
+            for i in it.filter(|&i| i < nlocals) {
+                let m = 1u64 << (i % 64);
+                tmp[i / 64] = (tmp[i / 64] & !m) | (u64::from(on) * m);
+            }
+        }
+        if let Some(&h) = active.last()
+            && let Some(lp) = loops.get_mut(&h)
+        {
+            let it = defs.into_iter().flatten().map(usize::from);
+            for i in it.filter(|&i| i < nlocals) {
+                lp.assignments[i / 64] |= 1u64 << (i % 64);
+            }
+        }
+        live[pc * words..(pc + 1) * words].copy_from_slice(&tmp);
+        if active.last() == Some(&pc) {
+            active.pop();
+            if let Some(&parent) = active.last() {
+                let child = loops[&pc].assignments.clone();
+                or_words(
+                    &mut loops.get_mut(&parent).expect("parent loop").assignments,
+                    &child,
+                );
+            }
+        }
+    }
+    // Phase 2: outermost-to-innermost single-pass loop-header propagation.
+    for (&h, lp) in &loops {
+        let hdr = live[h * words..(h + 1) * words].to_vec();
+        if hdr.iter().all(|&w| w == 0) {
+            continue;
+        }
+        for pc in (h + 1..=lp.end_pc).rev() {
+            let next = (pc + 1 < n).then_some(pc + 1);
+            let (succs, _, defs) = op_live(insns[pc].op, next, offset_to_idx);
+            tmp.fill(0);
+            let mut touched = false;
+            for s in succs.into_iter().flatten() {
+                let src = if s == h {
+                    hdr.as_slice()
+                } else if s > pc && s <= lp.end_pc {
+                    &live[s * words..(s + 1) * words]
+                } else {
+                    continue;
+                };
+                or_words(&mut tmp, src);
+                touched = true;
+            }
+            if !touched {
+                continue;
+            }
+            let it = defs.into_iter().flatten().map(usize::from);
+            for i in it.filter(|&i| i < nlocals) {
+                tmp[i / 64] &= !(1u64 << (i % 64));
+            }
+            or_words(&mut live[pc * words..(pc + 1) * words], &tmp);
+        }
+    }
+    Ok(BytecodeAnalysis {
+        live_in: live,
+        live_words: words,
+        fwd_preds,
+        loops,
+    })
 }
 
 /// Fast structural pre-filter rejecting non-scalar code before patching `vectorcall`.
@@ -1039,17 +1243,7 @@ pub fn lift_function<'py>(
     if insns.is_empty() {
         return Err(s_err("empty bytecode"));
     }
-    let mut backedge_targets = vec![false; insns.len()];
-    for (i, ins) in insns.iter().enumerate() {
-        if matches!(ins.op, CanonicalOp::ForIter(_)) {
-            backedge_targets[i] = true;
-        } else if let CanonicalOp::Jump(t, true) = ins.op
-            && let Some(&ti) = offset_to_idx.get(&t).filter(|&&ti| ti <= i)
-        {
-            backedge_targets[ti] = true;
-        }
-    }
-
+    let analysis = analyze_bytecode(&insns, &offset_to_idx, meta.nlocals())?;
     let mut graph = PrimGraph::new(arg_types.to_vec());
     let entry = graph.entry;
     let entry_frame = Frame {
@@ -1058,17 +1252,13 @@ pub fn lift_function<'py>(
             .collect(),
         stack: Vec::new(),
     };
-    let live_in = compute_live_in(&insns, &offset_to_idx, meta.nlocals());
-    let live_words = meta.nlocals().div_ceil(64);
     let n_insns = insns.len();
     let mut ctx = LiftCtx {
         py,
         meta,
         insns,
         offset_to_idx,
-        backedge_targets,
-        live_in,
-        live_words,
+        analysis,
         const_i64s: BTreeMap::new(),
         globals_dict,
         builtins_dict,
@@ -1076,12 +1266,13 @@ pub fn lift_function<'py>(
         watch_key,
         graph,
         blocks_by_key: BTreeMap::new(),
+        header_pins: BTreeMap::new(),
         states_per_pc: vec![0; n_insns],
         worklist: VecDeque::new(),
         watched_epochs: Vec::new(),
         ret_kind: None,
     };
-    ctx.emit_jump(entry, 0, &entry_frame)?;
+    ctx.emit_jump(entry, 0, &entry_frame, &[])?;
     while let Some((pc, shape, bb)) = ctx.worklist.pop_front() {
         ctx.process_block(pc, &shape, bb)?;
     }

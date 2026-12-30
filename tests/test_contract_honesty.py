@@ -596,6 +596,51 @@ class TestContractHonesty(unittest.TestCase):
             label="sum_step_pos overflow deopt",
         )
 
+    def test_maglev_outer_propagation_across_inner_and_sibling_loops(self) -> None:
+        # `v` is untouched by the inner loop, only read on outer next iteration (or killed).
+        def outer_live_across_inner(n: int, m: int, seed: int) -> int:
+            v = seed
+            acc = 0
+            i = 0
+            while i < n:
+                if i == 2:
+                    v = seed + 99
+                else:
+                    acc += v
+                j = 0
+                while j < m:
+                    acc += j
+                    j += 1
+                i += 1
+            return acc
+
+        def sibling_loops_outer_invariant(n: int, k: int) -> int:
+            acc = 0
+            i = 0
+            while i < n:
+                j = 0
+                while j < 3:
+                    acc += j + k
+                    j += 1
+                t = 0
+                while t < 2:
+                    acc ^= t + k + i
+                    t += 1
+                i += 1
+            return acc
+
+        for fn, args_list, exp_sp in (
+            (outer_live_across_inner, [(5, 3, 7), (1, 4, -2), (0, 2, 11)], 2),
+            (sibling_loops_outer_invariant, [(4, 5), (0, 9), (7, -1)], 3),
+        ):
+            for args in args_list:
+                with _V16.disabled():
+                    expected = fn(*args)  # type: ignore[operator]
+                self.assertEqual(fn(*args), expected, f"{fn.__name__}{args}")  # type: ignore[operator]
+            info = _V16.inspect(fn)
+            assert_native_witness(self, info, min_calls=len(args_list), label=fn.__name__)
+            self.assertEqual(info["op_names"].count("SafepointPoll"), exp_sp, info["op_names"])
+
 
 if __name__ == "__main__":
     unittest.main()
