@@ -73,6 +73,38 @@ _INTENTIONALLY_UNCOMPILABLE_RE = re.compile(r"#\s*INTENTIONALLY_UNCOMPILABLE:\s*
 _ENV_VAR_NAME_RE = re.compile(r"^V16_[A-Z0-9_]+$")
 _REGISTRY_ID_RE = re.compile(r'["\']([a-z0-9_]+/[a-z0-9_]+/[a-z0-9_@]+)["\']')
 
+_PURE_RUST_CRATES = ("v16-macros", "v16-ir", "v16-simd", "v16-codegen")
+_UNSAFE_BUDGET_KEYS = (
+    ("v16-codepool", "max_unsafe_codepool"),
+    ("v16-py", "max_unsafe_py"),
+)
+_DEFAULT_RUST_SLOC_GLOBS = (
+    "crates/*/src/**/*.rs",
+    "crates/*/c_island/**/*.c",
+    "crates/*/c_island/**/*.h",
+)
+_ALLOWED_PYCORE_REL = "crates/v16-py/c_island/cpython_core_island.c"
+_FORBID_UNSAFE_RE = re.compile(r"#\s*!\s*\[\s*forbid\s*\(\s*unsafe_code\s*\)\s*\]")
+_UNSAFE_ITEM_RE = re.compile(r"\bunsafe\s+(?:\{|fn\b|impl\b|trait\b|extern\b)")
+_CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+_NO_MANGLE_RE = re.compile(r"#\s*\[\s*(?:no_mangle|unsafe\s*\(\s*no_mangle\s*\))\s*\]")
+_EXTERN_C_FN_RE = re.compile(r'\bextern\s+"C(?:-unwind)?"\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)')
+_FFI_GUARD_CALL_RE = re.compile(r"\bffi_guard!\s*[\(\{\[]")
+_FFI_NO_PANIC_MARKER = "// FFI_NO_PANIC_PURE_C"
+_PY_BUILD_CORE_DEF_RE = re.compile(r"^\s*#\s*define\s+Py_BUILD_CORE\b", re.MULTILINE)
+_PYCORE_REF_RE = re.compile(r"internal/pycore_")
+_PROT_LINE_RE = re.compile(r"PROT_READ[^\n;]*PROT_WRITE[^\n;]*PROT_EXEC")
+_PROT_OR_GROUP_RE = re.compile(
+    r"\b(?:libc::)?PROT_(?:READ|WRITE|EXEC)\b(?:\s*\|\s*(?:libc::)?PROT_(?:READ|WRITE|EXEC)\b){2,}"
+)
+_PROT_FLAG_RE = re.compile(r"PROT_(?:READ|WRITE|EXEC)")
+_PANIC_ABORT_RE = re.compile(r'\bpanic\s*=\s*["\']abort["\']')
+_RUST_BANNED_CODE_PATTERNS = (
+    ("static-mut", re.compile(r"\bstatic\s+mut\b")),
+    ("jit-allocator2", re.compile(r"\bjit[-_]allocator2\b")),
+    ("asmkit-BLE", re.compile(r"\basmkit::aarch64::BLE\b|::BLE\b")),
+)
+
 
 def _glob_to_regex(pattern: str) -> re.Pattern[str]:
     norm = pattern.replace("\\", "/")
@@ -545,29 +577,56 @@ def check_test_diff(
 def compute_sloc(root: Path, files: list[str], policy: dict[str, Any]) -> dict[str, Any]:
     code_cfg = policy.get("code", {})
     core_globs = code_cfg.get("core", ())
+    rust_globs = code_cfg.get("rust", _DEFAULT_RUST_SLOC_GLOBS)
     exclude_globs = code_cfg.get("exclude", ())
     subsystems = code_cfg.get("subsystems", {})
     by_sub: dict[str, dict[str, int]] = {k: {"files": 0, "code": 0, "total": 0} for k in subsystems}
     total_files = total_code = total_lines = 0
+    rust_files = rust_code = rust_total = 0
+    rust_crates: dict[str, dict[str, int]] = {}
     for rel in files:
-        if not _match_any(rel, core_globs) or _match_any(rel, exclude_globs):
+        if _match_any(rel, exclude_globs):
             continue
         path = root / rel
         if path.is_symlink() or not path.is_file():
             continue
-        text = _read_text(path)
-        phys = len(text.splitlines())
-        code_n = sum(1 for ln in _strip_c_comments(text).splitlines() if ln.strip())
-        total_files += 1
-        total_code += code_n
-        total_lines += phys
-        for sub, globs in subsystems.items():
-            if _match_any(rel, globs):
-                by_sub[sub]["files"] += 1
-                by_sub[sub]["code"] += code_n
-                by_sub[sub]["total"] += phys
+        if _match_any(rel, core_globs):
+            text = _read_text(path)
+            phys = len(text.splitlines())
+            code_n = sum(1 for ln in _strip_c_comments(text).splitlines() if ln.strip())
+            total_files += 1
+            total_code += code_n
+            total_lines += phys
+            for sub, globs in subsystems.items():
+                if _match_any(rel, globs):
+                    by_sub[sub]["files"] += 1
+                    by_sub[sub]["code"] += code_n
+                    by_sub[sub]["total"] += phys
+        elif _match_any(rel, rust_globs):
+            text = _read_text(path)
+            phys = len(text.splitlines())
+            stripped = _lex_rust_strip(text, strip_strings=False) if rel.endswith(".rs") else _strip_c_comments(text)
+            code_n = sum(1 for ln in stripped.splitlines() if ln.strip())
+            rust_files += 1
+            rust_code += code_n
+            rust_total += phys
+            parts = rel.split("/")
+            crate = parts[1] if len(parts) > 1 and parts[0] == "crates" else "root"
+            bucket = rust_crates.setdefault(crate, {"files": 0, "code": 0, "total": 0})
+            bucket["files"] += 1
+            bucket["code"] += code_n
+            bucket["total"] += phys
+    cpp_sloc = {"files": total_files, "code": total_code, "total": total_lines}
+    rust_sloc = {
+        "files": rust_files,
+        "code": rust_code,
+        "total": rust_total,
+        "crates": dict(sorted(rust_crates.items())),
+    }
     return {
-        "total": {"files": total_files, "code": total_code, "total": total_lines},
+        "total": cpp_sloc,
+        "cpp_sloc": cpp_sloc,
+        "rust_sloc": rust_sloc,
         "subsystems": by_sub,
     }
 
@@ -851,6 +910,518 @@ def check_dead_env_vars(
     return errors, warnings
 
 
+def _lex_rust_strip(text: str, *, strip_strings: bool = True) -> str:
+    """Strip Rust comments (incl. nested /* */) and optionally string/char literals, keeping newlines."""
+    n = len(text)
+    out: list[str] = []
+    i = 0
+
+    def emit_blank(end: int) -> None:
+        seg = text[i:end]
+        out.append("".join("\n" if ch == "\n" else " " for ch in seg))
+
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            j = text.find("\n", i + 2)
+            end = n if j == -1 else j
+            emit_blank(end)
+            i = end
+            continue
+        if ch == "/" and nxt == "*":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if text[j] == "/" and j + 1 < n and text[j + 1] == "*":
+                    depth += 1
+                    j += 2
+                elif text[j] == "*" and j + 1 < n and text[j + 1] == "/":
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            emit_blank(j)
+            i = j
+            continue
+        # Raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#
+        raw_start = -1
+        if ch == "r":
+            raw_start = i + 1
+        elif ch in ("b", "c") and nxt == "r":
+            raw_start = i + 2
+        if raw_start != -1 and raw_start < n:
+            j = raw_start
+            while j < n and text[j] == "#":
+                j += 1
+            if j < n and text[j] == '"':
+                hashes = j - raw_start
+                closer = '"' + ("#" * hashes)
+                k = text.find(closer, j + 1)
+                end = n if k == -1 else k + len(closer)
+                if strip_strings:
+                    emit_blank(end)
+                else:
+                    out.append(text[i:end])
+                i = end
+                continue
+        # Normal strings: "...", b"...", c"..."
+        str_q = i if ch == '"' else (i + 1 if ch in ("b", "c") and nxt == '"' else -1)
+        if str_q != -1:
+            j = str_q + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            if strip_strings:
+                emit_blank(j)
+            else:
+                out.append(text[i:j])
+            i = j
+            continue
+        # Char literals: 'x', '\n', '\u{...}', b'{' (distinguished from lifetimes like 'a)
+        chr_q = i if ch == "'" else (i + 1 if ch == "b" and nxt == "'" else -1)
+        if chr_q != -1 and chr_q + 1 < n:
+            end = -1
+            if text[chr_q + 1] == "\\":
+                j = chr_q + 2
+                while j < n and text[j] not in ("'", "\n") and (j - chr_q) <= 12:
+                    j += 1
+                if j < n and text[j] == "'":
+                    end = j + 1
+            elif chr_q + 2 < n and text[chr_q + 1] not in ("'", "\n") and text[chr_q + 2] == "'":
+                end = chr_q + 3
+            if end != -1:
+                if strip_strings:
+                    emit_blank(end)
+                else:
+                    out.append(text[i:end])
+                i = end
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _strip_toml_comments(text: str) -> str:
+    """Strip TOML # comments outside single/double/triple-quoted strings, keeping newlines."""
+    n = len(text)
+    out: list[str] = []
+    i = 0
+    quote = ""
+    while i < n:
+        if quote:
+            if quote in ('"""', "'''"):
+                if text.startswith(quote, i):
+                    out.append(quote)
+                    i += 3
+                    quote = ""
+                    continue
+                if quote == '"""' and text[i] == "\\" and i + 1 < n:
+                    out.append(text[i : i + 2])
+                    i += 2
+                    continue
+                out.append(text[i])
+                i += 1
+                continue
+            if quote == '"' and text[i] == "\\" and i + 1 < n:
+                out.append(text[i : i + 2])
+                i += 2
+                continue
+            out.append(text[i])
+            if text[i] == quote:
+                quote = ""
+            i += 1
+            continue
+        if text.startswith('"""', i) or text.startswith("'''", i):
+            quote = text[i : i + 3]
+            out.append(quote)
+            i += 3
+            continue
+        if text[i] in ('"', "'"):
+            quote = text[i]
+            out.append(quote)
+            i += 1
+            continue
+        if text[i] == "#":
+            j = text.find("\n", i + 1)
+            end = n if j == -1 else j
+            out.append(" " * (end - i))
+            i = end
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _skip_balanced(text: str, open_idx: int, open_ch: str, close_ch: str) -> int:
+    depth = 0
+    for idx in range(open_idx, len(text)):
+        if text[idx] == open_ch:
+            depth += 1
+        elif text[idx] == close_ch:
+            depth -= 1
+            if depth == 0:
+                return idx
+    return -1
+
+
+def _strip_rust_cfg_test(clean_code: str) -> str:
+    """Blank out #[cfg(test)]-gated items from comment+string-stripped Rust code, preserving newlines."""
+    chars = list(clean_code)
+    n = len(clean_code)
+    pos = 0
+    while True:
+        m = _CFG_TEST_RE.search(clean_code, pos)
+        if not m:
+            break
+        start = m.start()
+        j = m.end()
+        paren_d = 0
+        bracket_d = 0
+        end = -1
+        while j < n:
+            ch = clean_code[j]
+            if ch == "#" and j + 1 < n and clean_code[j + 1] == "[" and paren_d == 0 and bracket_d == 0:
+                close_b = _skip_balanced(clean_code, j + 1, "[", "]")
+                if close_b == -1:
+                    break
+                j = close_b + 1
+                continue
+            if ch == "(":
+                paren_d += 1
+            elif ch == ")" and paren_d > 0:
+                paren_d -= 1
+            elif ch == "[":
+                bracket_d += 1
+            elif ch == "]" and bracket_d > 0:
+                bracket_d -= 1
+            elif paren_d == 0 and bracket_d == 0:
+                if ch == "{":
+                    close_c = _skip_balanced(clean_code, j, "{", "}")
+                    end = n if close_c == -1 else close_c + 1
+                    break
+                if ch == ";":
+                    end = j + 1
+                    break
+            j += 1
+        if end == -1:
+            pos = m.end()
+            continue
+        for k in range(start, end):
+            if chars[k] != "\n":
+                chars[k] = " "
+        pos = end
+    return "".join(chars)
+
+
+def _line_of(text: str, offset: int) -> int:
+    return text.count("\n", 0, offset) + 1
+
+
+def _skip_rust_fn_header_prefix(text: str, pos: int) -> int:
+    """Skip whitespace, outer attributes, visibility, and fn qualifiers after #[no_mangle]."""
+    n = len(text)
+    while pos < n:
+        while pos < n and text[pos].isspace():
+            pos += 1
+        if pos < n and text[pos] == "#" and pos + 1 < n and text[pos + 1] == "[":
+            close_b = _skip_balanced(text, pos + 1, "[", "]")
+            if close_b == -1:
+                break
+            pos = close_b + 1
+            continue
+        pub_m = re.match(r"pub\b", text[pos:])
+        if pub_m:
+            pos += pub_m.end()
+            while pos < n and text[pos].isspace():
+                pos += 1
+            if pos < n and text[pos] == "(":
+                close_p = _skip_balanced(text, pos, "(", ")")
+                if close_p == -1:
+                    break
+                pos = close_p + 1
+            continue
+        qual_m = re.match(r"(?:unsafe|const|async)\b", text[pos:])
+        if qual_m:
+            pos += qual_m.end()
+            continue
+        break
+    return pos
+
+
+_MAP_JIT_RE = re.compile(r"\bMAP_JIT\b")
+_MMAP_CALL_BEFORE_PAREN_RE = re.compile(r"\b(?:libc::)?mmap\s*$")
+
+
+def _is_allowed_macos_map_jit_rwx(code_only: str, rel: str, start: int, end: int) -> bool:
+    """Allow RWX flags solely inside an `mmap(..., MAP_JIT, ...)` call in `os_wx.rs`."""
+    if rel != "crates/v16-codepool/src/os_wx.rs":
+        return False
+    depth = 0
+    open_p = -1
+    for i in range(start - 1, -1, -1):
+        ch = code_only[i]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            if depth == 0:
+                open_p = i
+                break
+            depth -= 1
+    if open_p == -1 or not _MMAP_CALL_BEFORE_PAREN_RE.search(code_only[:open_p]):
+        return False
+    close_p = _skip_balanced(code_only, open_p, "(", ")")
+    if close_p == -1 or end > close_p:
+        return False
+    return bool(_MAP_JIT_RE.search(code_only[open_p + 1 : close_p]))
+
+
+def _is_non_negative_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _iter_files_under(base: Path, suffixes: tuple[str, ...] = ()) -> list[Path]:
+    if not base.is_dir():
+        return []
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        dpath = Path(dirpath)
+        for name in sorted(filenames):
+            p = dpath / name
+            if p.is_symlink() or not p.is_file():
+                continue
+            if not suffixes or name.endswith(suffixes):
+                found.append(p)
+    return found
+
+
+def check_rust_safety_traps(root: Path, ratchet: dict[str, Any]) -> list[str]:
+    """Enforce mechanical Rust, W^X, FFI panic-containment, C island, and config safety traps."""
+    crates_dir = root / "crates"
+    root_cargo = root / "Cargo.toml"
+    if not crates_dir.is_dir() and not root_cargo.is_file():
+        return []
+
+    errors: list[str] = []
+
+    # Trap 1: #![forbid(unsafe_code)] + zero `unsafe` in pure-Rust crates.
+    for crate_name in _PURE_RUST_CRATES:
+        crate_src = crates_dir / crate_name / "src"
+        lib_rs = crate_src / "lib.rs"
+        if not lib_rs.is_file():
+            continue
+        lib_clean = _lex_rust_strip(_read_text(lib_rs), strip_strings=True)
+        if not _FORBID_UNSAFE_RE.search(lib_clean):
+            errors.append(
+                f"rust-safety[forbid-unsafe] crates/{crate_name}/src/lib.rs: "
+                f"missing required #![forbid(unsafe_code)]"
+            )
+        for rs_path in _iter_files_under(crate_src, (".rs",)):
+            rel = rs_path.relative_to(root).as_posix()
+            clean = _lex_rust_strip(_read_text(rs_path), strip_strings=True)
+            hit = _UNSAFE_ITEM_RE.search(clean)
+            if hit:
+                ln = _line_of(clean, hit.start())
+                errors.append(
+                    f"rust-safety[forbid-unsafe] {rel}:{ln}: "
+                    f"forbidden {hit.group(0).strip()!r} in pure crate {crate_name}"
+                )
+
+    # Trap 2: Production `unsafe` ceiling ratchet (excluding #[cfg(test)] items).
+    for crate_name, key in _UNSAFE_BUDGET_KEYS:
+        crate_src = crates_dir / crate_name / "src"
+        if not crate_src.is_dir():
+            continue
+        if key not in ratchet or not _is_non_negative_int(ratchet[key]):
+            continue
+        cap = int(ratchet[key])
+        hits: list[str] = []
+        for rs_path in _iter_files_under(crate_src, (".rs",)):
+            rel = rs_path.relative_to(root).as_posix()
+            clean = _lex_rust_strip(_read_text(rs_path), strip_strings=True)
+            prod = _strip_rust_cfg_test(clean)
+            for m in _UNSAFE_ITEM_RE.finditer(prod):
+                hits.append(f"{rel}:{_line_of(prod, m.start())}")
+        if len(hits) > cap:
+            sample = ", ".join(hits[:8])
+            errors.append(
+                f"rust-safety[unsafe-ceiling] {crate_name}: {len(hits)} prod unsafe item(s) > "
+                f"{key} {cap} (e.g. {sample})"
+            )
+
+    # Trap 3: Ban static mut, panic = "abort", jit-allocator2, PROT_READ|PROT_WRITE|PROT_EXEC, and ::BLE.
+    cargo_files: list[Path] = []
+    if root_cargo.is_file() and not root_cargo.is_symlink():
+        cargo_files.append(root_cargo)
+    for p in _iter_files_under(crates_dir, (".toml",)):
+        if p.name == "Cargo.toml":
+            cargo_files.append(p)
+    for cargo_path in cargo_files:
+        rel = cargo_path.relative_to(root).as_posix()
+        clean_toml = _strip_toml_comments(_read_text(cargo_path))
+        for m in _PANIC_ABORT_RE.finditer(clean_toml):
+            errors.append(f"rust-safety[banned-pattern] {rel}:{_line_of(clean_toml, m.start())}: panic = \"abort\" is banned")
+        for m in re.finditer(r"\bjit[-_]allocator2\b", clean_toml):
+            errors.append(f"rust-safety[banned-pattern] {rel}:{_line_of(clean_toml, m.start())}: jit-allocator2 is banned")
+        for m in _PROT_LINE_RE.finditer(clean_toml):
+            errors.append(f"rust-safety[banned-pattern] {rel}:{_line_of(clean_toml, m.start())}: PROT_READ+PROT_WRITE+PROT_EXEC is banned")
+
+    for crate_entry in sorted(crates_dir.iterdir()) if crates_dir.is_dir() else ():
+        src_dir = crate_entry / "src"
+        for rs_path in _iter_files_under(src_dir, (".rs",)):
+            rel = rs_path.relative_to(root).as_posix()
+            raw = _read_text(rs_path)
+            no_comments = _lex_rust_strip(raw, strip_strings=False)
+            code_only = _lex_rust_strip(raw, strip_strings=True)
+            for label, pat in _RUST_BANNED_CODE_PATTERNS:
+                for m in pat.finditer(code_only):
+                    errors.append(
+                        f"rust-safety[banned-pattern] {rel}:{_line_of(code_only, m.start())}: "
+                        f"{label} ({m.group(0)!r}) is banned"
+                    )
+            for m in _PANIC_ABORT_RE.finditer(no_comments):
+                errors.append(
+                    f"rust-safety[banned-pattern] {rel}:{_line_of(no_comments, m.start())}: "
+                    f"panic = \"abort\" is banned"
+                )
+            flagged_lines: set[int] = set()
+            for m in _PROT_LINE_RE.finditer(code_only):
+                if _is_allowed_macos_map_jit_rwx(code_only, rel, m.start(), m.end()):
+                    continue
+                ln = _line_of(code_only, m.start())
+                flagged_lines.add(ln)
+                errors.append(
+                    f"rust-safety[banned-pattern] {rel}:{ln}: "
+                    f"PROT_READ+PROT_WRITE+PROT_EXEC (RWX) is banned"
+                )
+            for m in _PROT_OR_GROUP_RE.finditer(code_only):
+                flags = set(_PROT_FLAG_RE.findall(m.group(0)))
+                ln = _line_of(code_only, m.start())
+                if flags == {"PROT_READ", "PROT_WRITE", "PROT_EXEC"} and ln not in flagged_lines:
+                    if _is_allowed_macos_map_jit_rwx(code_only, rel, m.start(), m.end()):
+                        continue
+                    errors.append(
+                        f"rust-safety[banned-pattern] {rel}:{ln}: "
+                        f"PROT_READ|PROT_WRITE|PROT_EXEC (RWX) is banned"
+                    )
+
+    # Trap 4: Mandatory ffi_guard! (or // FFI_NO_PANIC_PURE_C) on #[no_mangle] extern "C" fn in v16-py.
+    v16_py_src = crates_dir / "v16-py" / "src"
+    for rs_path in _iter_files_under(v16_py_src, (".rs",)):
+        rel = rs_path.relative_to(root).as_posix()
+        raw = _read_text(rs_path)
+        raw_lines = raw.splitlines()
+        no_comments = _lex_rust_strip(raw, strip_strings=False)
+        no_comment_lines = no_comments.splitlines()
+        prod = _strip_rust_cfg_test(_lex_rust_strip(raw, strip_strings=True))
+        for m in _NO_MANGLE_RE.finditer(prod):
+            hdr_pos = _skip_rust_fn_header_prefix(prod, m.end())
+            fn_m = _EXTERN_C_FN_RE.match(no_comments, hdr_pos)
+            if not fn_m:
+                continue
+            fn_name = fn_m.group(1)
+            p_open = prod.find("(", fn_m.end())
+            if p_open == -1:
+                continue
+            p_close = _skip_balanced(prod, p_open, "(", ")")
+            if p_close == -1:
+                continue
+            j = p_close + 1
+            open_brace = -1
+            while j < len(prod):
+                if prod[j] == ";":
+                    break
+                if prod[j] == "{":
+                    open_brace = j
+                    break
+                j += 1
+            if open_brace == -1:
+                continue
+            close_brace = _skip_balanced(prod, open_brace, "{", "}")
+            if close_brace == -1:
+                continue
+            body = prod[open_brace + 1 : close_brace]
+            if _FFI_GUARD_CALL_RE.search(body):
+                continue
+            attr_line = _line_of(prod, m.start())
+            open_line = _line_of(prod, open_brace)
+            lo = max(0, attr_line - 4)
+            hi = min(len(raw_lines), open_line + 1)
+            has_marker = False
+            for idx in range(lo, hi):
+                mm = re.search(r"//\s*FFI_NO_PANIC_PURE_C\b", raw_lines[idx])
+                if mm and idx < len(no_comment_lines) and no_comment_lines[idx][mm.start() : mm.start() + 2] == "  ":
+                    has_marker = True
+                    break
+            if has_marker:
+                continue
+            errors.append(
+                f"rust-safety[ffi-guard] {rel}:{_line_of(prod, fn_m.start())}: "
+                f"#[no_mangle] extern \"C\" fn {fn_name} must invoke ffi_guard! or be marked {_FFI_NO_PANIC_MARKER}"
+            )
+
+    # Trap 5: Ban #define Py_BUILD_CORE in .c/.h and internal/pycore_ outside c_island/cpython_core_island.c.
+    for scan_dir in (crates_dir, root / "cpp"):
+        for c_path in _iter_files_under(scan_dir, (".c", ".h")):
+            rel = c_path.relative_to(root).as_posix()
+            clean_c = _strip_c_comments(_read_text(c_path))
+            for m in _PY_BUILD_CORE_DEF_RE.finditer(clean_c):
+                errors.append(
+                    f"rust-safety[py-build-core] {rel}:{_line_of(clean_c, m.start())}: "
+                    f"#define Py_BUILD_CORE is forbidden inside .c/.h (pass -DPy_BUILD_CORE=1 via build system)"
+                )
+    for c_or_rs in _iter_files_under(crates_dir, (".c", ".h", ".rs", ".cpp", ".hpp")):
+        rel = c_or_rs.relative_to(root).as_posix()
+        if rel == _ALLOWED_PYCORE_REL:
+            continue
+        raw = _read_text(c_or_rs)
+        stripped = _lex_rust_strip(raw, strip_strings=False) if rel.endswith(".rs") else _strip_c_comments(raw)
+        for m in _PYCORE_REF_RE.finditer(stripped):
+            errors.append(
+                f"rust-safety[pycore-leak] {rel}:{_line_of(stripped, m.start())}: "
+                f"internal/pycore_ is only permitted in {_ALLOWED_PYCORE_REL}"
+            )
+
+    # Trap 6: policy.toml / bench/ratchet.json consistency for Rust cutover accounting.
+    for _, key in _UNSAFE_BUDGET_KEYS:
+        if key not in ratchet:
+            errors.append(f"rust-safety[config] bench/ratchet.json: missing {key!r}")
+        elif not _is_non_negative_int(ratchet[key]):
+            errors.append(f"rust-safety[config] bench/ratchet.json: {key!r} must be a non-negative integer")
+    mode = ratchet.get("ratchet_mode")
+    if mode is not None:
+        if mode not in ("strict", "refactor"):
+            errors.append(f"rust-safety[config] bench/ratchet.json: invalid ratchet_mode {mode!r}")
+        elif mode == "refactor":
+            phase = ratchet.get("phase")
+            if not isinstance(phase, str) or not phase.strip():
+                errors.append(
+                    "rust-safety[config] bench/ratchet.json: ratchet_mode='refactor' requires non-empty 'phase'"
+                )
+    if "max_core_sloc" in ratchet and (
+        not _is_non_negative_int(ratchet["max_core_sloc"]) or ratchet["max_core_sloc"] == 0
+    ):
+        errors.append("rust-safety[config] bench/ratchet.json: 'max_core_sloc' must be a positive integer")
+    policy_path = root / "policy.toml"
+    if policy_path.is_file():
+        policy = tomllib.loads(_read_text(policy_path))
+        if policy.get("schema") != 1:
+            errors.append(f"rust-safety[config] policy.toml: expected schema = 1, got {policy.get('schema')!r}")
+        code_cfg = policy.get("code", {})
+        for field in ("core", "rust"):
+            globs = code_cfg.get(field)
+            if not isinstance(globs, list) or not globs or not all(isinstance(g, str) and g for g in globs):
+                errors.append(f"rust-safety[config] policy.toml: [code].{field} must be a non-empty list of globs")
+
+    return errors
+
+
 def check_core_sloc_ceiling(sloc: dict[str, Any], ratchet: dict[str, Any]) -> list[str]:
     if "max_core_sloc" not in ratchet:
         return []
@@ -903,9 +1474,15 @@ def main() -> int:
             print(json.dumps(sloc, indent=2))
         else:
             t = sloc["total"]
+            r = sloc["rust_sloc"]
             print(f"Core Engine SLOC: {t['code']} code / {t['total']} total ({t['files']} files)")
+            print(f"  cpp_sloc    : {t['code']:6d} code / {t['total']:6d} total ({t['files']} files)")
+            print(f"  rust_sloc   : {r['code']:6d} code / {r['total']:6d} total ({r['files']} files)")
             for sub, s in sloc["subsystems"].items():
                 print(f"  {sub:12s}: {s['code']:6d} code / {s['total']:6d} total ({s['files']} files)")
+            for crate, cs in r["crates"].items():
+                label = f"rust:{crate}"
+                print(f"  {label:12s}: {cs['code']:6d} code / {cs['total']:6d} total ({cs['files']} files)")
         return 0
 
     ratchet = _load_ratchet(root)
@@ -924,6 +1501,7 @@ def main() -> int:
     errors.extend(af_errs)
     errors.extend(ie_errs)
     errors.extend(env_errs)
+    errors.extend(check_rust_safety_traps(root, ratchet))
     errors.extend(check_core_sloc_ceiling(sloc, ratchet))
     warnings.extend(env_warns)
 
@@ -944,9 +1522,10 @@ def main() -> int:
         for err in errors:
             print(f"ERROR: {err}")
         t = sloc["total"]
+        r = sloc["rust_sloc"]
         print(
             f"repo_guard: ok={report['ok']} errors={len(errors)} warnings={len(warnings)} "
-            f"core_sloc={t['code']} ({t['files']} files) "
+            f"core_sloc={t['code']} cpp_sloc={t['code']} rust_sloc={r['code']} ({t['files']} files) "
             f"bare_af={af_count} import_pass={ie_count}"
         )
     return 0 if report["ok"] else 1

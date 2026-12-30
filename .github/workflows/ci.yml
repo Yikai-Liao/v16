@@ -24,6 +24,7 @@ jobs:
     outputs:
       run_tests: ${{ steps.classify.outputs.run_tests }}
       run_engine: ${{ steps.classify.outputs.run_engine }}
+      has_crates: ${{ steps.classify.outputs.has_crates }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,6 +38,11 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
+          if [ -d crates ]; then
+            echo "has_crates=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_crates=false" >> "$GITHUB_OUTPUT"
+          fi
           if [ "$EVENT_NAME" != "pull_request" ]; then
             echo "run_tests=true" >> "$GITHUB_OUTPUT"
             echo "run_engine=true" >> "$GITHUB_OUTPUT"
@@ -74,8 +80,8 @@ jobs:
                   idx += 1
 
           touches_engine = any(
-              p.startswith(("cpp/", "python/"))
-              or p in ("CMakeLists.txt", "pyproject.toml", "uv.lock")
+              p.startswith(("cpp/", "python/", "crates/"))
+              or p in ("CMakeLists.txt", "pyproject.toml", "uv.lock", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
               for p in paths
           )
 
@@ -175,6 +181,8 @@ jobs:
           uv run --no-sync ctest --test-dir build --output-on-failure
           test -f tests/test_anticheat.py
           uv run --no-sync python tests/test_anticheat.py
+          test -f tests/test_diff_fuzzer.py
+          PYTHONPATH=build/python uv run --no-sync python tests/test_diff_fuzzer.py
           uv run --no-sync python bench/python/worker.py
           uv run --no-sync python bench/tools/adversarial_canary.py
           uv run --no-sync python bench/tools/audit_conformance.py --lane py315
@@ -276,9 +284,145 @@ jobs:
           uv run --no-sync python bench/python/worker.py --lane py315t
           uv run --no-sync python bench/tools/audit_conformance.py --lane py315t
 
+  rust-safety-gates:
+    needs: [scope]
+    if: needs.scope.outputs.run_tests == 'true' && needs.scope.outputs.has_crates == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            name: Rust Safety Gates (macOS ARM64)
+          - os: ubuntu-latest
+            name: Rust Safety Gates (Linux x86_64)
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install gcc & clang (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc clang
+      - name: C11 cpython_core_island.c dual-compiler zero-warning & symbol check
+        run: |
+          set -euo pipefail
+          ISLAND="crates/v16-py/c_island/cpython_core_island.c"
+          if [ ! -f "$ISLAND" ]; then
+            echo "C island $ISLAND absent; skipping C11 check"
+            exit 0
+          fi
+          uv python install 3.15
+          PY_INC="$(uv run --no-project --python 3.15 python -c 'import sysconfig; print(sysconfig.get_path("include"))')"
+          check_syms() {
+            local obj="$1"
+            local bad
+            bad="$(nm -g --defined-only "$obj" | awk 'NF>=3 {sym=$3; sub(/^_/, "", sym); if (sym !~ /^v16_/) print sym}')"
+            if [ -n "$bad" ]; then
+              echo "ERROR: non-v16_* exported symbol(s) in $obj: $bad" >&2
+              exit 1
+            fi
+          }
+          clang -std=c11 -Wall -Wextra -Werror -fPIC -DPy_BUILD_CORE=1 -I"$PY_INC" -c "$ISLAND" -o "${RUNNER_TEMP}/island_clang.o"
+          check_syms "${RUNNER_TEMP}/island_clang.o"
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            gcc -std=c11 -Wall -Wextra -Werror -fPIC -DPy_BUILD_CORE=1 -I"$PY_INC" -c "$ISLAND" -o "${RUNNER_TEMP}/island_gcc.o"
+            check_syms "${RUNNER_TEMP}/island_gcc.o"
+          fi
+      - name: Install pinned Rust toolchain & run fmt, clippy, and safety tests
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --component clippy --component rustfmt
+          rustup default 1.100.1
+          rustc --version
+          if [ -f Cargo.toml ]; then
+            cargo fmt --all -- --check
+            cargo clippy --workspace --all-targets -- -D warnings
+            cargo test --workspace
+          else
+            cargo fmt --manifest-path crates/v16-codepool/Cargo.toml -- --check
+            cargo clippy --manifest-path crates/v16-codepool/Cargo.toml --all-targets -- -D warnings
+            cargo test --manifest-path crates/v16-codepool/Cargo.toml
+          fi
+
+  rust-miri-strict-provenance:
+    needs: [scope]
+    if: needs.scope.outputs.run_tests == 'true' && needs.scope.outputs.has_crates == 'true'
+    permissions:
+      contents: read
+    name: Rust Miri Strict Provenance (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run Miri strict-provenance on pure-Rust crates
+        run: |
+          set -euo pipefail
+          pure_manifests=()
+          for crate in v16-ir v16-codegen v16-simd; do
+            manifest="crates/${crate}/Cargo.toml"
+            if [ -f "$manifest" ]; then
+              pure_manifests+=("$manifest")
+            fi
+          done
+          if [ "${#pure_manifests[@]}" -eq 0 ]; then
+            echo "No pure-Rust crates (v16-ir, v16-codegen, v16-simd) present yet; skipping Miri"
+            exit 0
+          fi
+          rustup toolchain install nightly --profile minimal --component miri --component rust-src
+          for manifest in "${pure_manifests[@]}"; do
+            echo "Running Miri strict-provenance on ${manifest}"
+            MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --manifest-path "$manifest"
+          done
+
+  cpp-sanitizers:
+    needs: [scope]
+    if: needs.scope.outputs.run_tests == 'true'
+    permissions:
+      contents: read
+    name: C/C++ ASan + UBSan (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Google Highway & Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libhwy-dev clang cmake
+      - name: Build and run native C/C++ unit tests under ASan + UBSan
+        env:
+          CC: clang
+          CXX: clang++
+          ASAN_OPTIONS: "halt_on_error=1:detect_stack_use_after_return=1:detect_leaks=0"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          set -euo pipefail
+          JOBS=$(nproc 2>/dev/null || echo 2)
+          SAN_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          cmake -B build-asan \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DV16_BUILD_PYEXT=OFF \
+            -DV16_WARNINGS_AS_ERRORS=ON \
+            -DFETCHCONTENT_BASE_DIR="${RUNNER_TEMP}/v16-fetchcontent-asan" \
+            -DCMAKE_C_FLAGS="${SAN_FLAGS}" \
+            -DCMAKE_CXX_FLAGS="${SAN_FLAGS}" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-asan -j "$JOBS"
+          ctest --test-dir build-asan --output-on-failure
+
   ci-ok:
     if: always()
-    needs: [governance, scope, test, test-315t, pr-benchmarks-py315, pr-benchmarks-py315t]
+    needs: [governance, scope, test, test-315t, rust-safety-gates, rust-miri-strict-provenance, cpp-sanitizers, pr-benchmarks-py315, pr-benchmarks-py315t]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -290,21 +434,36 @@ jobs:
           SCOPE_RESULT: ${{ needs.scope.result }}
           RUN_TESTS: ${{ needs.scope.outputs.run_tests }}
           RUN_ENGINE: ${{ needs.scope.outputs.run_engine }}
+          HAS_CRATES: ${{ needs.scope.outputs.has_crates }}
           TEST_RESULT: ${{ needs.test.result }}
           TEST_315T_RESULT: ${{ needs.test-315t.result }}
+          RUST_SAFETY_RESULT: ${{ needs.rust-safety-gates.result }}
+          RUST_MIRI_RESULT: ${{ needs.rust-miri-strict-provenance.result }}
+          CPP_SAN_RESULT: ${{ needs.cpp-sanitizers.result }}
           BENCH_315: ${{ needs.pr-benchmarks-py315.result }}
           BENCH_315T: ${{ needs.pr-benchmarks-py315t.result }}
           ALLOW_CUTOVER: ${{ contains(github.event.pull_request.labels.*.name, 'allow-cutover-regression') }}
         run: |
-          echo "governance=$GOV_RESULT scope=$SCOPE_RESULT run_tests=$RUN_TESTS run_engine=$RUN_ENGINE test=$TEST_RESULT test315t=$TEST_315T_RESULT bench315=$BENCH_315 bench315t=$BENCH_315T allow_cutover=$ALLOW_CUTOVER"
+          echo "governance=$GOV_RESULT scope=$SCOPE_RESULT run_tests=$RUN_TESTS run_engine=$RUN_ENGINE has_crates=$HAS_CRATES test=$TEST_RESULT test315t=$TEST_315T_RESULT rust_safety=$RUST_SAFETY_RESULT rust_miri=$RUST_MIRI_RESULT cpp_san=$CPP_SAN_RESULT bench315=$BENCH_315 bench315t=$BENCH_315T allow_cutover=$ALLOW_CUTOVER"
           test "$GOV_RESULT" = "success"
           test "$SCOPE_RESULT" = "success"
           if [ "$RUN_TESTS" = "true" ]; then
             test "$TEST_RESULT" = "success"
             test "$TEST_315T_RESULT" = "success"
+            test "$CPP_SAN_RESULT" = "success"
+            if [ "$HAS_CRATES" = "true" ]; then
+              test "$RUST_SAFETY_RESULT" = "success"
+              test "$RUST_MIRI_RESULT" = "success"
+            else
+              test "$RUST_SAFETY_RESULT" = "skipped"
+              test "$RUST_MIRI_RESULT" = "skipped"
+            fi
           else
             test "$TEST_RESULT" = "skipped"
             test "$TEST_315T_RESULT" = "skipped"
+            test "$RUST_SAFETY_RESULT" = "skipped"
+            test "$RUST_MIRI_RESULT" = "skipped"
+            test "$CPP_SAN_RESULT" = "skipped"
           fi
           if [ "$EVENT_NAME" = "pull_request" ] && [ "$RUN_ENGINE" = "true" ] && [ "$ALLOW_CUTOVER" != "true" ]; then
             test "$BENCH_315" = "success"

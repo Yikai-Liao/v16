@@ -18,6 +18,7 @@ spdx = "MIT"
 include = [
   "CMakeLists.txt",
   "policy.toml",
+  "rust-toolchain.toml",
   "cpp/include/**/*.hpp",
   "cpp/src/**/*.cpp",
   "cpp/tests/*.c",
@@ -51,6 +52,11 @@ core = [
   "cpp/include/**/*.def",
   "cpp/src/**/*.cpp",
   "cpp/src/**/*.hpp",
+]
+rust = [
+  "crates/*/src/**/*.rs",
+  "crates/*/c_island/**/*.c",
+  "crates/*/c_island/**/*.h",
 ]
 exclude = []
 

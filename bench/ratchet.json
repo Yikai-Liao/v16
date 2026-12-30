@@ -31,6 +31,8 @@
     "total_cases": 54
   },
   "max_core_sloc": 15516,
+  "max_unsafe_codepool": 22,
+  "max_unsafe_py": 50,
   "max_bare_assert_false_compiled": 34,
   "max_except_import_error_pass": 7,
   "grandfathered_dead_env_vars": [
