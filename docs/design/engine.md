@@ -1,44 +1,26 @@
 # Engine architecture
 
-V16 is organized into two C++20 layers with a strict one-way dependency boundary (`_v16` -> `v16_substrate`) and a thin Python package (`python/v16/`) providing the public API, CLI, and debugging surface.
+Two C++20 layers plus a thin Python package, enforced by [`policy.toml`](../../policy.toml):
 
-```
-python/v16/          Public API, v16.verify(), CLI, v16.debug bisector
-      │
-      ▼
-cpp/src/v16/         CPython 3.15+ extension (_v16): PEP 523/659/649,
-cpp/include/v16/     FlatSSA, 4-way PICs, watchers, vectorcall binding
-      │
-      ▼  (strict zero-<Python.h> boundary enforced by policy.toml)
-cpp/src/substrate/   v16_substrate static library: Unified64 IR, RegAlloc,
-cpp/include/substrate/ ARM64/x86_64 emitters, W^X ExecutablePool, Highway,
-                     dct8::lexical_arena, unipar integration
+```text
+python/v16/            __init__.py, cli.py, _options.py, debug.py, _exporters.py, _lldb.py
+cpp/src/v16/           _v16 CPython 3.15/3.15t ext (Py_BUILD_CORE only in cpython_core_island.cpp)
+cpp/{include,src}/substrate/   v16_substrate (zero <Python.h>, cpython/*, v16/*, stria/*)
 ```
 
-## Layer 1: `v16_substrate` (language-neutral native backend)
+## `v16_substrate` (language-neutral)
 
-`v16_substrate` (`cpp/include/substrate/`, `cpp/src/substrate/`) has zero dependency on `<Python.h>` or CPython internals.
+- **PrimIR** (`cpp/include/substrate/prim/`, `cpp/src/substrate/prim/`): `ops.def`, `reps.def`, `ssa_builder.cpp`, `simplify.cpp`, `ownership.cpp`, `container.cpp`, `resume_boxed.cpp`, `scalar_eval.cpp`, `leanker_bridge.cpp`. See [PrimIR and ABI](../proposals/prim-architecture/prim-ir-and-abi.md).
+- **MachIR & codegen**: `mach_ir.hpp`, `mach_ops.def`, `mach/lower_prim.cpp`, `reg_alloc.cpp`, symmetric zero-`nop` emitters `emit_arm64.cpp` and `emit_x86_64.cpp`.
+- **SIMD & runtime**: Highway kernels (`tile_kernels.cpp`), C11 ABI (`abi.hpp`), W^X slabs (`runtime/code_pool.cpp`), `runtime/sym_table.cpp`, `runtime/arena.hpp`.
 
-- **`Unified64` Machine IR (`mach_ir.hpp`)**: Fixed-form 64-bit machine IR (`MachOp`, `MachInst`, `ConstPoolEntry`) with typed `FrameSlot` scratch allocation (including `PY_VECTORCALL_ARGUMENTS_OFFSET` staging) and pre-codegen structural verification (`verify_mach_program`).
-- **Register allocation (`reg_alloc.hpp`)**: Backward-loop-aware linear scan allocator separating integer and floating-point register banks and tracking live caller-saved registers across call sites.
-- **Symmetric dual-ISA emitters (`emit_arm64.cpp`, `emit_x86_64.cpp`)**: Lower every `MachOp` identically to AArch64 and x86-64 machine code with PC-relative constant pools, frame-pointer preservation, and zero `nop` padding instructions. Both backends can always run dry-run emission on any host for cross-ISA verification.
-- **W^X code memory (`executable_pool.hpp`, `executable_pool.cpp`)**: Allocates and manages executable pages using `MAP_JIT` + `pthread_jit_write_protect_np` on macOS ARM64 and `mprotect` RW/RX transitions on Linux, flushing the instruction cache before handing out `ExecutableCodeHandle` pointers.
-- **Google Highway SIMD micro-kernels (`tile_kernels.cpp`, `simd_witness.hpp`)**:
-  - Hand-written L1-tiled Highway micro-kernels (`sum_f64`, `dot_f64`, `scale_bias_f64`, SWAR+SIMD `count_byte_u8`, 128-bit `VQSort` `stable_argsort`) dispatched via `HostSimdWitness` (`HWY_DYNAMIC_DISPATCH`).
-- **Bedrock runtime hooks (`arch_traits.cpp`, `bedrock_hooks.hpp`, `diag_ledger.cpp`)**: Integrates [`dct8::lexical_arena`](https://github.com/Yikai-Liao/dct8) (4 GiB virtual cage with 1-ALU `in_cage(ptr)` check and 1-store LIFO rewind), [`unipar`](https://github.com/Yikai-Liao/unipar) work-stealing tasks, and the diagnostic/bailout flight recorder (`diag_ledger`).
+## `_v16` (`cpp/src/v16/`)
 
-## Layer 2: `_v16` (CPython 3.15+ compiler)
+- `v16_module.cpp`: Python API, `_prim_schema`, `Py_MOD_GIL_NOT_USED`.
+- `lift_py315.cpp`: CPython 3.15 bytecode → PrimIR.
+- `runtime_bridge.cpp`: lowering callbacks, deopt state, `eval_breaker` binding.
+- `vectorcall_dispatch.cpp`: `PyFunction_SetVectorcall` trampolines and warmup.
+- `registry.cpp`: unit storage, epochs, `PyDict_AddWatcher` / `PyFunction_AddWatcher`.
+- `cpython_core_island.cpp` (`runtime/island.hpp`): sole `Py_BUILD_CORE` TU.
 
-`_v16` (`cpp/include/v16/`, `cpp/src/v16/`) bridges CPython 3.15+ bytecode and object semantics onto `v16_substrate`.
-
-- **Warmup and promotion (`v16_module.cpp`)**: Hooks CPython's PEP 523 frame evaluation during warmup to observe call frequency and PEP 659 adaptive inline caches. Once compiled and confirmed profitable (`is_profitable_native_unit`), binds `PyFunction_SetVectorcall` directly to `CompiledPyUnit::exec_handle` so steady-state calls skip `_PyInterpreterFrame` allocation.
-- **Bytecode analysis and `FlatSSA` (`analysis.hpp`, `ssa_values.hpp`, `flat_ssa.hpp`, `flat_ssa.cpp`, `mixed_compiler.hpp`)**: Decodes CPython 3.15 bytecode through `rt::for_each_bytecode`, combines PEP 649/749 type-hint priors (`extract_param_hints`) with observed runtime types, builds compact 16-byte `FlatSsaInst` streams, performs scalar/unboxed lowering, and emits `Unified64` IR.
-- **Loop and recursion passes (`tiled_loops.hpp`, `unboxed_recursion.hpp`)**: Recognizes PEP 3118 contiguous buffer reductions/elementwise loops for L1-tiled Highway micro-kernels, and generates dual-entry unboxed self-recursion (`inner_exec`) to avoid boxing on recursive calls.
-- **Polymorphic inline caches (`flat_ssa.hpp`, `py_runtime.hpp`)**:
-  - `AttrPicSite` (4-way cache, 64-byte aligned): caches `(PyTypeObject*, tp_version_tag)` to byte offsets for `Py_TPFLAGS_INLINE_VALUES` heap instances and fixed `__slots__` descriptors, with an inline fast path for slot 0.
-  - `MethPicSite` (4-way cache, 64-byte aligned): maps `(Py_TYPE(self), tp_version_tag)` directly to the resolved `PyFunctionObject*` and, when compiled, its native `JitNativeEntryFn` + watcher epoch pointers, bypassing MRO lookup and CPython frame trampolines.
-- **Watcher invalidation (`v16_module.cpp`, `py_runtime.hpp`)**: Subscribes to `PyDict_AddWatcher`, `PyType_AddWatcher`, and `PyFunction_AddWatcher` so dynamic mutations bump atomic epochs and immediately invalidate affected native entries or inline caches.
-
-## Handwritten Core Engine SLOC
-
-Foundry tracks handwritten Core Engine Production SLOC (`bun run --silent tools code HEAD --text`) over `cpp/include/substrate/**/*.hpp`, `cpp/src/substrate/**/*.{cpp,hpp}`, `cpp/include/v16/**/*.hpp`, and `cpp/src/v16/**/*.{cpp,hpp}`, excluding the thin Python wrapper (`python/v16/`). The authoritative scope is defined in [`policy.toml`](../../policy.toml).
+Core SLOC scope: [`policy.toml`](../../policy.toml) (`tools/repo_guard.py --sloc`).

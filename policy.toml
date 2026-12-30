@@ -36,7 +36,6 @@ exclude = [
 
 [symlinks]
 "CLAUDE.md" = "AGENTS.md"
-"cpp/CLAUDE.md" = "AGENTS.md"
 
 [pins]
 bun_package_manager = true
