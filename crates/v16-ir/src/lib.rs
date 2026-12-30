@@ -26,5 +26,5 @@ pub use graph::{Block, Inst, PrimGraph, Terminator};
 pub use op::{OpCategory, OpEffect, PRIM_OP_NAMES, PrimOp, PrimOpKind, PrimVisitor};
 pub use opt::{OptStats, const_fold, gvn, licm, optimize_graph};
 pub use rep::{BlockId, ConstVal, InstId, Val, ValRep, ValType, ValueId};
-pub use stdlib_math::{Math1, Math2, MathGuard, py_hypot_f64, py_pow_f64};
+pub use stdlib_math::{Math1, Math2, MathGuard, py_pow_f64};
 pub use verify::{VerifyErr, guards_in_loops, verify_graph};
