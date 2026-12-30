@@ -9,9 +9,10 @@ use std::ops::{Deref, DerefMut};
 use std::ptr;
 use std::sync::OnceLock;
 
+use pyo3::exceptions::PyOverflowError;
 use pyo3::ffi;
 use pyo3::types::{PyDict, PyDictMethods, PyList};
-use pyo3::{Bound, PyAny, PyResult, Python};
+use pyo3::{Bound, PyAny, PyErr, PyResult, Python};
 use v16_codegen::{JitRuntime, LibmTable, MathStatus};
 use v16_ir::{BinaryOp, CmpPred, Math1};
 
@@ -55,6 +56,63 @@ macro_rules! abi_struct {
             }
         }
     };
+}
+
+abi_struct! {
+    pub struct DeoptSlot {
+        pub tag: u8,
+        pub a: u64,
+        pub b: u64,
+        pub c: u64,
+    }
+}
+
+pub const DEOPT_NULL: u8 = 0;
+pub const DEOPT_I64: u8 = 1;
+pub const DEOPT_F64: u8 = 2;
+pub const DEOPT_BOOL: u8 = 3;
+pub const DEOPT_BORROWED_OBJ: u8 = 4;
+pub const DEOPT_RANGE_ITER: u8 = 5;
+
+/// # Safety
+/// `func` must be a valid, live `PyFunctionObject*` and `code` its live code object for the
+/// duration of the synchronous call. Every `DEOPT_BORROWED_OBJ` slot must hold a valid, live
+/// `PyObject*` borrowed for that same duration. `pc_codeunits` must identify a bytecode
+/// instruction boundary at or after `_co_firsttraceable`, never an inline-cache unit. `locals`
+/// and `stack` must match the initialized locals and operand stack expected at that boundary.
+pub unsafe fn resume_frame<'py>(
+    py: Python<'py>,
+    func: &Bound<'py, PyAny>,
+    code: &Bound<'py, PyAny>,
+    pc_codeunits: u32,
+    locals: &[DeoptSlot],
+    stack: &[DeoptSlot],
+) -> PyResult<Bound<'py, PyAny>> {
+    assert_unlocked();
+    let n_locals = u32::try_from(locals.len())
+        .map_err(|_| PyOverflowError::new_err("too many deopt locals"))?;
+    let n_stack = u32::try_from(stack.len())
+        .map_err(|_| PyOverflowError::new_err("too many deopt stack slots"))?;
+    // SAFETY: The caller guarantees live function/code and borrowed object pointers, a valid
+    // instruction boundary at/after _co_firsttraceable (not an inline cache), and locals/stack
+    // matching the initialized frame state at that boundary.
+    let ptr = unsafe {
+        v16_resume_frame(
+            func.as_ptr(),
+            code.as_ptr(),
+            pc_codeunits,
+            locals.as_ptr(),
+            n_locals,
+            stack.as_ptr(),
+            n_stack,
+        )
+    };
+    if ptr.is_null() {
+        Err(PyErr::fetch(py))
+    } else {
+        // SAFETY: A non-null result from v16_resume_frame is a new owned Python reference.
+        Ok(unsafe { Bound::from_owned_ptr(py, ptr) })
+    }
 }
 
 abi_struct! {
@@ -129,8 +187,10 @@ const fn hash_jit_runtime(mut h: u64) -> u64 {
     )
 }
 
-const ABI_HASH: u64 = hash_jit_runtime(RawFnInfo::hash_layout(RawDecodedInstr::hash_layout(
-    RawCodeMeta::hash_layout(V16AbiLayout::hash_layout(0xcbf2_9ce4_8422_2325)),
+const ABI_HASH: u64 = DeoptSlot::hash_layout(hash_jit_runtime(RawFnInfo::hash_layout(
+    RawDecodedInstr::hash_layout(RawCodeMeta::hash_layout(V16AbiLayout::hash_layout(
+        0xcbf2_9ce4_8422_2325,
+    ))),
 )));
 
 pub type VectorcallFn = Option<ffi::vectorcallfunc>;
@@ -141,6 +201,15 @@ pub type SlowVcFn =
     extern "C" fn(*mut PyObj, *const *mut PyObj, usize, *mut PyObj, i32) -> *mut PyObj;
 
 unsafe extern "C" {
+    fn v16_resume_frame(
+        func: *mut PyObj,
+        code_obj: *mut PyObj,
+        pc_codeunits: u32,
+        locals: *const DeoptSlot,
+        n_locals: u32,
+        stack: *const DeoptSlot,
+        n_stack: u32,
+    ) -> *mut PyObj;
     fn v16_abi_layout_hash() -> u64;
     fn v16_get_abi_layout(out: *mut V16AbiLayout);
     fn v16_is_main_interpreter() -> c_int;

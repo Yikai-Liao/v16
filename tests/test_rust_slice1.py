@@ -1001,5 +1001,214 @@ class TestRustSlice1B(unittest.TestCase):
             self.assertEqual(info["deopt_exits"], 0, name)
 
 
+class TestResumeFrame(unittest.TestCase):
+    """Live witnesses for CPython 3.15 / 3.15t resumable mid-loop frame materialization."""
+
+    @staticmethod
+    def _slot(tag: int, a: int = 0, b: int = 0, c: int = 0, obj: object = None) -> tuple:
+        return (tag, a, b, c, obj)
+
+    @staticmethod
+    def _resume(fn: object, pc: int, local_slots: tuple = (), stack_slots: tuple = ()) -> object:
+        return _v16._test_resume_frame(fn, pc, list(local_slots), list(stack_slots))
+
+    @staticmethod
+    def _op_pc(fn: object, *opnames: str) -> int:
+        import dis
+
+        return next(i.offset // 2 for i in dis.get_instructions(fn) if i.opname in opnames)
+
+    def test_resume_rejects_invalid_pc_generator_coroutine_and_non_func(self) -> None:
+        def target(x: int) -> int:
+            return x + 1
+
+        def gen() -> object:
+            yield 1
+
+        async def coro() -> int:
+            return 1
+
+        with self.assertRaises(ValueError):
+            self._resume(target, 0xFFFFFFFF)
+        for fn in (gen, coro):
+            with self.assertRaises(ValueError):
+                self._resume(fn, 1)
+        with self.assertRaises((AttributeError, TypeError, ValueError)):
+            self._resume(1, 1)
+
+    def test_resume_borrowed_local_and_range_iter_refcount_parity(self) -> None:
+        import gc
+
+        def target(n: int, buf: list[int]) -> int:
+            total = 0
+            for value in range(n):
+                buf.append(value)
+                total += value
+            return total
+
+        for_pc = self._op_pc(target, "FOR_ITER")
+        buf: list[int] = []
+        gc.collect()
+        before = sys.getrefcount(buf)
+        for _ in range(1000):
+            buf.clear()
+            got = self._resume(
+                target,
+                for_pc,
+                (
+                    self._slot(_v16.DEOPT_I64, 10),
+                    self._slot(_v16.DEOPT_BORROWED_OBJ, obj=buf),
+                    self._slot(_v16.DEOPT_I64, 0),
+                    self._slot(_v16.DEOPT_NULL),
+                ),
+                (self._slot(_v16.DEOPT_RANGE_ITER, 5, 10, 1),),
+            )
+            self.assertEqual(got, 35)
+            self.assertEqual(buf, [5, 6, 7, 8, 9])
+        gc.collect()
+        self.assertEqual(sys.getrefcount(buf), before)
+
+    def test_resume_exception_unwind_and_refcount_parity(self) -> None:
+        import gc
+
+        def boom(x: int, y: int) -> int:
+            return x // y
+
+        div_pc = self._op_pc(boom, "BINARY_OP")
+        token = object()
+        gc.collect()
+        before = sys.getrefcount(token)
+        for _ in range(1000):
+            try:
+                self._resume(
+                    boom,
+                    div_pc,
+                    (
+                        self._slot(_v16.DEOPT_I64, 10),
+                        self._slot(_v16.DEOPT_BORROWED_OBJ, obj=token),
+                    ),
+                    (self._slot(_v16.DEOPT_I64, 10), self._slot(_v16.DEOPT_I64, 0)),
+                )
+                self.fail("expected ZeroDivisionError")
+            except ZeroDivisionError as exc:
+                tb = exc.__traceback__
+                while tb is not None and tb.tb_next is not None:
+                    tb = tb.tb_next
+                self.assertIsNotNone(tb)
+                self.assertIs(tb.tb_frame.f_code, boom.__code__)  # type: ignore[union-attr]
+                del exc, tb
+        gc.collect()
+        self.assertEqual(sys.getrefcount(token), before)
+
+    def test_resume_closure_and_rejects_copy_free_vars_pc(self) -> None:
+        def make_adder(k: int):
+            def inner(x: int) -> int:
+                return x + k
+
+            return inner
+
+        cl = make_adder(100)
+        load_pc = self._op_pc(cl, "LOAD_FAST_BORROW", "LOAD_FAST")
+        self.assertEqual(self._resume(cl, load_pc, (self._slot(_v16.DEOPT_I64, 7),)), 107)
+        with self.assertRaises(ValueError):
+            self._resume(cl, 0, (self._slot(_v16.DEOPT_I64, 7),))
+
+    def test_resume_recursion_limit_and_headroom_recovery(self) -> None:
+        def make_adder(k: int):
+            def inner(x: int) -> int:
+                return x + k
+
+            return inner
+
+        cl = make_adder(100)
+        add_pc = self._op_pc(cl, "LOAD_FAST_BORROW", "LOAD_FAST")
+
+        def rec(n: int) -> int:
+            if n <= 0:
+                return 0
+            return 1 + int(self._resume(rec, rec_pc, (self._slot(_v16.DEOPT_I64, n - 1),)))
+
+        rec_pc = self._op_pc(rec, "LOAD_FAST_BORROW", "LOAD_FAST")
+        old_limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(120)
+        try:
+            self.assertEqual(rec(40), 40)
+            headroom_val = None
+            try:
+                rec(200)
+                self.fail("expected RecursionError")
+            except RecursionError:
+                headroom_val = self._resume(cl, add_pc, (self._slot(_v16.DEOPT_I64, 5),))
+            self.assertEqual(headroom_val, 105)
+        finally:
+            sys.setrecursionlimit(old_limit)
+
+    def test_resume_pep669_line_events_and_fresh_thread_tlbc(self) -> None:
+        import threading
+
+        def mon_target(n: int) -> int:
+            total = 0
+            for i in range(n):
+                total += i
+            return total
+
+        for_pc = self._op_pc(mon_target, "FOR_ITER")
+        seen: list[int] = []
+        tool = sys.monitoring.DEBUGGER_ID
+        sys.monitoring.use_tool_id(tool, "v16-resume-frame-witness")
+        try:
+            sys.monitoring.register_callback(
+                tool,
+                sys.monitoring.events.LINE,
+                lambda code, ln: seen.append(ln) if code is mon_target.__code__ else None,
+            )
+            sys.monitoring.set_events(tool, sys.monitoring.events.LINE)
+            res = self._resume(
+                mon_target,
+                for_pc,
+                (
+                    self._slot(_v16.DEOPT_I64, 5),
+                    self._slot(_v16.DEOPT_I64, 0),
+                    self._slot(_v16.DEOPT_NULL),
+                ),
+                (self._slot(_v16.DEOPT_RANGE_ITER, 0, 5, 1),),
+            )
+            self.assertEqual(res, 10)
+            self.assertGreaterEqual(len(seen), 5)
+        finally:
+            sys.monitoring.set_events(tool, 0)
+            sys.monitoring.register_callback(tool, sys.monitoring.events.LINE, None)
+            sys.monitoring.free_tool_id(tool)
+
+        # Fresh worker thread that never executed RESUME on `thread_target` exercises 3.15t TLBC.
+        def thread_target(n: int) -> int:
+            acc = 0
+            for i in range(n):
+                acc += i * 2
+            return acc
+
+        t_pc = self._op_pc(thread_target, "FOR_ITER")
+        out: list[object] = []
+
+        def worker() -> None:
+            out.append(
+                self._resume(
+                    thread_target,
+                    t_pc,
+                    (
+                        self._slot(_v16.DEOPT_I64, 8),
+                        self._slot(_v16.DEOPT_I64, 0),
+                        self._slot(_v16.DEOPT_NULL),
+                    ),
+                    (self._slot(_v16.DEOPT_RANGE_ITER, 3, 8, 1),),
+                )
+            )
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join()
+        self.assertEqual(out, [50])
+
+
 if __name__ == "__main__":
     unittest.main()

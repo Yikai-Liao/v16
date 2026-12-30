@@ -13,6 +13,41 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use v16_ir::PRIM_OP_NAMES;
 
+type ResumeSlotInput<'py> = (u8, i64, i64, i64, Option<Bound<'py, PyAny>>);
+
+#[pyfunction]
+fn _test_resume_frame<'py>(
+    py: Python<'py>,
+    func: Bound<'py, PyAny>,
+    pc_codeunits: u32,
+    locals: Vec<ResumeSlotInput<'py>>,
+    stack: Vec<ResumeSlotInput<'py>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let code = func.getattr("__code__")?;
+    let convert = |items: &[ResumeSlotInput<'py>]| {
+        items
+            .iter()
+            .map(|(tag, a, b, c, obj)| island::DeoptSlot {
+                tag: *tag,
+                a: if *tag == island::DEOPT_BORROWED_OBJ {
+                    obj.as_ref().map_or(0, |o| o.as_ptr() as u64)
+                } else {
+                    *a as u64
+                },
+                b: *b as u64,
+                c: *c as u64,
+            })
+            .collect::<Vec<_>>()
+    };
+    let local_slots = convert(&locals);
+    let stack_slots = convert(&stack);
+    // SAFETY: `func` is a live Python function and `code` is its live code object. `convert`
+    // retains every borrowed-object slot's `Bound` for this synchronous call. Callers must
+    // provide a valid instruction boundary at or after `_co_firsttraceable` and locals/stack
+    // matching the initialized frame state expected at that bytecode offset.
+    unsafe { island::resume_frame(py, &func, &code, pc_codeunits, &local_slots, &stack_slots) }
+}
+
 #[pyfunction]
 fn _prim_schema<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
@@ -59,8 +94,14 @@ fn _v16(m: &Bound<'_, PyModule>) -> PyResult<()> {
         dispatch::dry_run, _prim_schema, abi_layout, dispatch::stats,
         dispatch::compiled_units, dispatch::top_bailouts, dispatch::memory_report,
         dispatch::set_compile_fuel, dispatch::set_max_code_bytes, dispatch::set_allocator_mode,
-        enable_crash_diagnostics, trigger_ffi_panic,
+        enable_crash_diagnostics, trigger_ffi_panic, _test_resume_frame,
     );
+    m.add("DEOPT_NULL", island::DEOPT_NULL)?;
+    m.add("DEOPT_I64", island::DEOPT_I64)?;
+    m.add("DEOPT_F64", island::DEOPT_F64)?;
+    m.add("DEOPT_BOOL", island::DEOPT_BOOL)?;
+    m.add("DEOPT_BORROWED_OBJ", island::DEOPT_BORROWED_OBJ)?;
+    m.add("DEOPT_RANGE_ITER", island::DEOPT_RANGE_ITER)?;
     m.add("_abi_layout", m.getattr("abi_layout")?)?;
     Ok(())
 }
