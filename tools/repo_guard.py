@@ -113,7 +113,7 @@ def _strip_comments(text: str, nested: bool = False) -> str:
 def compute_sloc(root: str, files: list[str], policy: dict, cache: dict[str, str], stripped: dict[str, str]) -> dict:
     cfg = policy.get("code", {})
     c_re = _globs(tuple(cfg.get("core", ())))
-    std_re = _globs(tuple(cfg.get("stdlib", ())))
+    std_re = _globs(tuple(cfg.get("subsystems", {}).get("stdlib", ())))
     r_re = _globs(tuple(cfg.get("rust", cfg.get("core", DEF_RUST_GLOBS))))
     e_re = _globs(tuple(cfg.get("exclude", ())))
     s_res = {k: _globs(tuple(v)) for k, v in cfg.get("subsystems", {}).items()}
@@ -275,7 +275,7 @@ def check_bench_identifiers(root: str, files: list[str], policy: dict, cache: di
     })
     if not wids:
         return []
-    c_re = _globs(tuple(policy.get("code", {}).get("core", ())) + tuple(policy.get("code", {}).get("stdlib", ())))
+    c_re = _globs(tuple(policy.get("code", {}).get("core", ())) + tuple(policy.get("code", {}).get("subsystems", {}).get("stdlib", ())))
     e_re = _globs(tuple(policy.get("code", {}).get("exclude", ())))
     core_txts = [
         (rel, stripped.get(rel) or _strip_comments(_read(root, rel, cache), rel.endswith(".rs")))

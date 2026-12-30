@@ -33,8 +33,10 @@ exclude = []
 
 [code]
 core = ["crates/*/src/**/*.rs"]
-stdlib = ["crates/*/src/stdlib/**/*.rs", "crates/*/src/stdlib_*.rs"]
 exclude = []
+
+[code.subsystems]
+stdlib = ["crates/*/src/stdlib/**/*.rs", "crates/*/src/stdlib_*.rs"]
 """
 
 CLEAN_RATCHET = {
