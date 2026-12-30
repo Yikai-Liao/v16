@@ -83,7 +83,11 @@ _DEFAULT_RUST_SLOC_GLOBS = (
     "crates/*/c_island/**/*.c",
     "crates/*/c_island/**/*.h",
 )
-_ALLOWED_PYCORE_REL = "crates/v16-py/c_island/cpython_core_island.c"
+_ALLOWED_PYCORE_RE = re.compile(r"^crates/v16-py/c_island/(?:cpython_core_island|py3\d+)\.c$")
+_ALLOWED_PYCORE_DESC = "crates/v16-py/c_island/{cpython_core_island,py3<digits>}.c"
+_ISLAND_DIR_REL = "crates/v16-py/c_island/"
+_ISLAND_RS_REL = "crates/v16-py/src/island.rs"
+_CORE_VERSION_AGNOSTIC_CRATES = ("v16-macros", "v16-ir", "v16-codegen", "v16-codepool")
 _FORBID_UNSAFE_RE = re.compile(r"#\s*!\s*\[\s*forbid\s*\(\s*unsafe_code\s*\)\s*\]")
 _UNSAFE_ITEM_RE = re.compile(r"\bunsafe\s+(?:\{|fn\b|impl\b|trait\b|extern\b)")
 _CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
@@ -103,6 +107,16 @@ _RUST_BANNED_CODE_PATTERNS = (
     ("static-mut", re.compile(r"\bstatic\s+mut\b")),
     ("jit-allocator2", re.compile(r"\bjit[-_]allocator2\b")),
     ("asmkit-BLE", re.compile(r"\basmkit::aarch64::BLE\b|::BLE\b")),
+)
+_PROC_MACRO_ATTR_RE = re.compile(r"#\s*\[\s*proc_macro(?:_derive|_attribute)?\b")
+_FN_V16_RE = re.compile(r"fn\s+(v16_[A-Za-z0-9_]*)\b")
+_MACRO_RULES_V16_RE = re.compile(r"\bmacro_rules\s*!\s*(v16_[A-Za-z0-9_]*)\b")
+_PY_VERSION_HEX_IF_RE = re.compile(r"#\s*(?:if|elif|ifdef|ifndef)\b(?:\\\n|[^\n])*\bPY_VERSION_HEX\b")
+_PYCORE_INCLUDE_RE = re.compile(r'#\s*include\s*[<"]internal/pycore_')
+_EXTERN_KW_RE = re.compile(r"\bextern\b")
+_EXTERN_C_STR_RE = re.compile(r'extern\s+"C(?:-unwind)?"')
+_PY_VERSION_LEAK_RE = re.compile(
+    r"\b(?:PY_VERSION_HEX|LOAD_FAST_BORROW|LOAD_COMMON_CONSTANT|STORE_FAST_STORE_FAST|LOAD_SMALL_INT)\b"
 )
 
 
@@ -1378,14 +1392,14 @@ def check_rust_safety_traps(root: Path, ratchet: dict[str, Any]) -> list[str]:
                 )
     for c_or_rs in _iter_files_under(crates_dir, (".c", ".h", ".rs", ".cpp", ".hpp")):
         rel = c_or_rs.relative_to(root).as_posix()
-        if rel == _ALLOWED_PYCORE_REL:
+        if _ALLOWED_PYCORE_RE.match(rel):
             continue
         raw = _read_text(c_or_rs)
         stripped = _lex_rust_strip(raw, strip_strings=False) if rel.endswith(".rs") else _strip_c_comments(raw)
         for m in _PYCORE_REF_RE.finditer(stripped):
             errors.append(
                 f"rust-safety[pycore-leak] {rel}:{_line_of(stripped, m.start())}: "
-                f"internal/pycore_ is only permitted in {_ALLOWED_PYCORE_REL}"
+                f"internal/pycore_ is only permitted in {_ALLOWED_PYCORE_DESC}"
             )
 
     # Trap 6: policy.toml / bench/ratchet.json consistency for Rust cutover accounting.
@@ -1418,6 +1432,95 @@ def check_rust_safety_traps(root: Path, ratchet: dict[str, Any]) -> list[str]:
             globs = code_cfg.get(field)
             if not isinstance(globs, list) or not globs or not all(isinstance(g, str) and g for g in globs):
                 errors.append(f"rust-safety[config] policy.toml: [code].{field} must be a non-empty list of globs")
+
+    # Trap 7: Ban C-style `v16_` prefixes on Rust proc-macros and macro_rules!.
+    for rs_path in _iter_files_under(crates_dir, (".rs",)):
+        rel = rs_path.relative_to(root).as_posix()
+        if "src" not in rs_path.relative_to(crates_dir).parts:
+            continue
+        code_only = _lex_rust_strip(_read_text(rs_path), strip_strings=True)
+        for m in _MACRO_RULES_V16_RE.finditer(code_only):
+            errors.append(
+                f"rust-safety[no-v16-macro-prefix] {rel}:{_line_of(code_only, m.start())}: "
+                f"macro_rules! {m.group(1)} must not use a v16_ prefix (use crate/module namespaces)"
+            )
+        for m in _PROC_MACRO_ATTR_RE.finditer(code_only):
+            close_b = _skip_balanced(code_only, m.start() + code_only[m.start():].index("["), "[", "]")
+            if close_b == -1:
+                continue
+            hdr_pos = _skip_rust_fn_header_prefix(code_only, close_b + 1)
+            fn_m = _FN_V16_RE.match(code_only, hdr_pos)
+            if fn_m:
+                errors.append(
+                    f"rust-safety[no-v16-macro-prefix] {rel}:{_line_of(code_only, fn_m.start())}: "
+                    f"proc-macro fn {fn_m.group(1)} must not use a v16_ prefix (use crate/module namespaces)"
+                )
+
+    # Trap 8: CPython minor-version isolation in c_island/*.c and pycore include fence outside c_island/.
+    island_dir = crates_dir / "v16-py" / "c_island"
+    for c_path in _iter_files_under(island_dir, (".c",)):
+        rel = c_path.relative_to(root).as_posix()
+        clean_c = _strip_c_comments(_read_text(c_path))
+        for m in _PY_VERSION_HEX_IF_RE.finditer(clean_c):
+            errors.append(
+                f"rust-safety[c-island-version-isolation] {rel}:{_line_of(clean_c, m.start())}: "
+                f"PY_VERSION_HEX conditional is forbidden in c_island/*.c (use one py3XX.c per minor version)"
+            )
+    for src_path in _iter_files_under(crates_dir, (".c", ".h", ".cpp", ".hpp", ".cc", ".cxx", ".hh", ".rs")):
+        rel = src_path.relative_to(root).as_posix()
+        if rel.startswith(_ISLAND_DIR_REL):
+            continue
+        raw = _read_text(src_path)
+        stripped = _lex_rust_strip(raw, strip_strings=True) if rel.endswith(".rs") else _strip_c_comments(raw)
+        for m in _PYCORE_INCLUDE_RE.finditer(stripped):
+            errors.append(
+                f"rust-safety[c-island-version-isolation] {rel}:{_line_of(stripped, m.start())}: "
+                f"#include internal/pycore_* is forbidden outside {_ISLAND_DIR_REL}"
+            )
+
+    # Trap 9: Encapsulate all `extern "C"` `fn v16_*` declarations inside island.rs once it exists.
+    if (root / _ISLAND_RS_REL).is_file():
+        for rs_path in _iter_files_under(crates_dir, (".rs",)):
+            rel = rs_path.relative_to(root).as_posix()
+            if rel == _ISLAND_RS_REL:
+                continue
+            raw = _read_text(rs_path)
+            no_comments = _lex_rust_strip(raw, strip_strings=False)
+            code_only = _lex_rust_strip(raw, strip_strings=True)
+            for m in _EXTERN_KW_RE.finditer(code_only):
+                em = _EXTERN_C_STR_RE.match(no_comments, m.start())
+                if not em:
+                    continue
+                pos = em.end()
+                while pos < len(code_only) and code_only[pos].isspace():
+                    pos += 1
+                if pos < len(code_only) and code_only[pos] == "{":
+                    close_b = _skip_balanced(code_only, pos, "{", "}")
+                    end_b = len(code_only) if close_b == -1 else close_b
+                    for fm in _FN_V16_RE.finditer(code_only, pos + 1, end_b):
+                        errors.append(
+                            f"rust-safety[island-ffi-encapsulation] {rel}:{_line_of(code_only, fm.start())}: "
+                            f"extern \"C\" fn {fm.group(1)} must be declared only in {_ISLAND_RS_REL}"
+                        )
+                else:
+                    fm = _FN_V16_RE.match(code_only, pos)
+                    if fm:
+                        errors.append(
+                            f"rust-safety[island-ffi-encapsulation] {rel}:{_line_of(code_only, fm.start())}: "
+                            f"extern \"C\" fn {fm.group(1)} must be declared only in {_ISLAND_RS_REL}"
+                        )
+
+    # Trap 10: Keep core compiler/runtime crates free of CPython version/opcode leaks.
+    for crate_name in _CORE_VERSION_AGNOSTIC_CRATES:
+        crate_src = crates_dir / crate_name / "src"
+        for rs_path in _iter_files_under(crate_src, (".rs",)):
+            rel = rs_path.relative_to(root).as_posix()
+            no_comments = _lex_rust_strip(_read_text(rs_path), strip_strings=False)
+            for m in _PY_VERSION_LEAK_RE.finditer(no_comments):
+                errors.append(
+                    f"rust-safety[no-py-version-leak] {rel}:{_line_of(no_comments, m.start())}: "
+                    f"CPython version/opcode symbol {m.group(0)!r} leaked into {crate_name}"
+                )
 
     return errors
 
