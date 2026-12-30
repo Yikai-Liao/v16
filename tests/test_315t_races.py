@@ -145,7 +145,7 @@ class TestFreeThreadedRaces(unittest.TestCase):
                         else:
                             check_val(out_d1, step + 5, f"def_fn({step})")
                     done_counts[tid] += 1
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:  # noqa: BLE001 - capture worker thread failures for main-thread assertion
                 record_err(exc)
 
         try:
@@ -184,7 +184,7 @@ class TestFreeThreadedRaces(unittest.TestCase):
                 barrier.wait()
                 for _ in range(60):
                     _V16.enable(warmup=1)
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:  # noqa: BLE001 - capture concurrent enable() race failures for join check
                 with err_lock:
                     errors.append(exc)
 
@@ -202,7 +202,7 @@ class TestFreeThreadedRaces(unittest.TestCase):
                         sys.modules[tmp_m] = types.ModuleType(tmp_m)
                     else:
                         sys.modules.pop(tmp_m, None)
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:  # noqa: BLE001 - capture concurrent sys.modules churn failures for join check
                 with err_lock:
                     errors.append(exc)
 

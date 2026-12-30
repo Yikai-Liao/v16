@@ -120,7 +120,7 @@ def _assert_async_line_interrupt(fn: Any, label: str, run_n: int = 80_000_000) -
         try:
             started.set()
             fn(run_n)
-        except BaseException as exc:  # noqa: BLE001
+        except BaseException as exc:  # noqa: BLE001 - collect background probe exception for test assertion
             errors.append(exc)
 
     sys.monitoring.use_tool_id(tool, f"v16-anticheat-{label}")

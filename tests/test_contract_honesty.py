@@ -277,7 +277,7 @@ class TestContractHonesty(unittest.TestCase):
         def eval_outcome(fn: Any, *args: Any) -> tuple[Any, ...]:
             try:
                 val = fn(*args)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 - compare exact exception type parity against stock CPython
                 return ("err", type(exc).__name__)
             if isinstance(val, float):
                 if math.isnan(val):

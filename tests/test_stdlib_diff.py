@@ -52,7 +52,7 @@ def _check_rc(label: str, objs: tuple[Any, ...], fn: Any, runs: int = 4) -> tupl
 def _run_scenarios(use_jit: bool) -> dict[str, Any]:
     v16_mod = None
     if use_jit:
-        import v16 as v16_mod  # noqa: PLC0415
+        import v16 as v16_mod  # noqa: PLC0415 - keep baseline stock subprocess free of v16 import side effects
         v16_mod.enable(warmup=1)
     scenarios: dict[str, Any] = {}
     leaks_all: list[str] = []
@@ -246,7 +246,7 @@ def _run_libtest_worker(mod_name: str, lib_dir: str, out_path: str, use_jit: boo
     sys.path.insert(0, lib_dir)
     v16_mod = None
     if use_jit:
-        import v16 as v16_mod  # noqa: PLC0415
+        import v16 as v16_mod  # noqa: PLC0415 - keep baseline stock subprocess free of v16 import side effects
         v16_mod.enable(warmup=1)
     tests: dict[str, str] = {}
     class _Rec(unittest.TestResult):

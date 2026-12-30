@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: MIT
 //! Exhaustive verification suite for orthogonal `v16-ir` + dual-ISA `v16-codegen`.
 
+#[cfg(target_arch = "x86_64")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(target_arch = "x86_64")]
 use proptest::prelude::*;
-use v16_codegen::{
-    JitRuntime, LibmTable, STATUS_DEOPT, STATUS_OK, STATUS_SAFEPOINT, TargetArch, compile_graph,
-};
+#[cfg(target_arch = "x86_64")]
+use v16_codegen::{JitRuntime, LibmTable, STATUS_DEOPT, STATUS_OK, STATUS_SAFEPOINT};
+use v16_codegen::{TargetArch, compile_graph};
+#[cfg(target_arch = "x86_64")]
 use v16_codepool::CodePool;
 use v16_ir::{
-    BinaryOp, CmpPred, EvalExit, EvalVal, Math1, Math2, OpCategory, OpEffect, PRIM_OP_NAMES,
-    PrimGraph, PrimOp, Terminator, UnaryOp, Val, ValType, eval_reference, verify_graph,
+    BinaryOp, CmpPred, OpCategory, OpEffect, PRIM_OP_NAMES, PrimGraph, PrimOp, Terminator, ValType,
+    verify_graph,
 };
+#[cfg(target_arch = "x86_64")]
+use v16_ir::{EvalExit, EvalVal, Math1, Math2, UnaryOp, Val, eval_reference};
 
 #[cfg(target_arch = "x86_64")]
 fn run_x86(g: &PrimGraph, args: &[Val], rt: &JitRuntime) -> (i32, u64) {
@@ -710,8 +715,11 @@ fn multi_block_cfg_fib_gcd_nested_if_and_loop_swap_cycle() {
     assert_matches_ref(&frot, &[Val::I64(7)], 10_000);
 }
 
+#[cfg(target_arch = "x86_64")]
 static TRIP_BREAKER: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "x86_64")]
 static TRIP_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "x86_64")]
 extern "C" fn trip_sin(x: f64) -> f64 {
     let n = TRIP_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 5 {
@@ -942,6 +950,7 @@ fn callee_saved_poison_canary_and_libm_loop_sp_alignment() {
     assert_eq!(out_bits, exp.to_bits());
 }
 
+#[cfg(target_arch = "x86_64")]
 fn arb_cfg_graph() -> impl Strategy<Value = (PrimGraph, [Val; 4])> {
     let iop = prop_oneof![
         Just(BinaryOp::Add),

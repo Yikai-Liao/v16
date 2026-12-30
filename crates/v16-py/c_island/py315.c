@@ -11,6 +11,7 @@
 #include <string.h>
 
 #pragma GCC diagnostic push
+// CPython internal pycore_*.h inline helpers carry unused parameters under -Wall -Wextra -Werror.
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #include <internal/pycore_ceval.h>
 #include <internal/pycore_code.h>
