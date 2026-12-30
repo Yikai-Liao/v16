@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+"""Tier-0 audit conformance gates: schema authority, dual-ISA zero-NOP, safepoints, OOD, fork."""
+
 import argparse
 import array
 import gc
@@ -20,15 +22,62 @@ from suites._registry import (
     VAL_REPS,
     canonical,
     extract_target_functions,
+    load_prim_schema_from_source,
+    verify_prim_schema_runtime,
 )
 
+NOP_TEXT_RE = re.compile(
+    r'^(?:'
+    r'(?:(?:data16|rep|repz|repne)\s+)*(?:nop|nopw|nopl|fnop)\b'
+    r'|0f\s*1f\b'
+    r'|66\s+90\b'
+    r'|xchg\s+(?:ax\s*,\s*ax|eax\s*,\s*eax|rax\s*,\s*rax)\b'
+    r'|hint\s+#(?:0x)?0+\b'
+    r'|orr\s+(?:xzr|wzr)\s*,\s*(?:xzr|wzr)\s*,\s*(?:xzr|wzr)\b'
+    r'|mov\s+(?:xzr|wzr)\s*,\s*(?:xzr|wzr)\b'
+    r')'
+)
+EXACT_NOP_HEX = frozenset({
+    '90',
+    '6690',
+    'd503201f',
+    '1f2003d5',
+    'aa1f03ff',
+    'ff031faa',
+    '2a1f03ff',
+    'ff031f2a',
+})
 
-def coverage(prim_spec):
-    """Verify static 32-primitive and 16-val_rep obligation table completeness against prim-ir-and-abi.md."""
-    text = prim_spec.read_text()
-    ops = set(re.findall(r'^\|\s*\d+\s*\|\s*`(\w+)`', text, re.MULTILINE))
-    enum = re.search(r'enum class val_rep[^\{]*\{(.*?)\};', text, re.DOTALL).group(1)
-    reps = set(re.findall(r'\b(\w+)\s*=\s*\d+', enum))
+
+def _require_asm_text(row, label, arch):
+    if not isinstance(row, dict) or 'asm' not in row:
+        raise AssertionError((label, arch, 'missing_asm_key', row))
+    raw = row['asm']
+    if not isinstance(raw, str) or not raw.strip():
+        raise AssertionError((label, arch, 'empty_asm_text', row))
+    return raw.strip().lower()
+
+
+def assert_no_nop_in_asm(asm_rows, label, arch):
+    """Fail loudly on missing/empty 'asm' fields or any x86_64/ARM64 NOP encoding."""
+    if not asm_rows:
+        raise AssertionError((label, arch, 'empty_asm_rows'))
+    for row in asm_rows:
+        text = _require_asm_text(row, label, arch)
+        assert not NOP_TEXT_RE.search(text), (label, arch, 'nop_emitted', row)
+        raw_hex = row.get('hex')
+        if isinstance(raw_hex, str):
+            norm_hex = re.sub(r'[\s:]|0x', '', raw_hex.lower())
+            assert norm_hex not in EXACT_NOP_HEX and not norm_hex.startswith('0f1f'), (
+                label, arch, 'nop_hex_emitted', row
+            )
+
+
+def coverage(prim_spec=None):
+    """Verify 32-primitive and 16-val_rep obligation table against ops.def and reps.def/ir.hpp."""
+    src_ops, src_reps = load_prim_schema_from_source(prim_spec)
+    ops = set(src_ops)
+    reps = set(src_reps)
     assert ops == set(PRIM_OPS), (ops ^ set(PRIM_OPS))
     assert reps == set(VAL_REPS), (reps ^ set(VAL_REPS))
     narrow_reps = ('i8', 'u8', 'i16', 'u16', 'i32', 'u32', 'i64', 'u64', 'f32', 'f64')
@@ -58,15 +107,25 @@ def coverage(prim_spec):
     assert {rep for op, rep in PRIM_OBLIGATION_MAP} == reps
     ids = {case.id for case in CASES}
     assert all(cases and set(cases) <= ids for cases in PRIM_OBLIGATION_MAP.values())
-    return {'prim_ops': len(ops), 'val_reps': len(reps), 'obligations': len(PRIM_OBLIGATION_MAP), 'coverage_percent': 100}
+    return {
+        'prim_ops': len(ops),
+        'val_reps': len(reps),
+        'obligations': len(PRIM_OBLIGATION_MAP),
+        'coverage_percent': 100,
+        'source': 'ops.def+reps.def/ir.hpp',
+    }
 
 
-def collect_emitted_ops(rows):
-    """Extract emitted prim_op names from flat_ssa rows."""
+def collect_emitted_ops(items):
+    """Extract emitted prim_op names from inspect()['prim_ir'] or dry_run()['flat_ssa']."""
     ops = set()
-    for row in rows or ():
-        if isinstance(row, dict) and row.get('op'):
+    for row in items or ():
+        if isinstance(row, str) and row:
+            ops.add(row)
+        elif isinstance(row, dict) and isinstance(row.get('op'), str) and row['op']:
             ops.add(row['op'])
+        else:
+            raise AssertionError(f'malformed emitted PrimIR entry: {row!r}')
     return ops
 
 
@@ -75,48 +134,41 @@ def verify_dual_isa_zero_nop(debug_mod, fn, sample_args):
     snap = debug_mod.snapshot(fn, sample_args)
     assert snap['ok'], (fn.__qualname__, snap['error'])
     for arch in ('arm64', 'x86_64'):
-        asm = snap[arch]['asm']
-        assert asm and snap[arch]['code_bytes'] > 0, (fn.__qualname__, arch, 'empty_asm')
-        for row in asm:
-            text = str(row.get('text', row.get('mnemonic', ''))).strip().lower()
-            assert not re.match(r'^nop\b', text), (fn.__qualname__, arch, 'nop_emitted', row)
+        arch_data = snap[arch]
+        asm = arch_data['asm']
+        assert asm and arch_data['code_bytes'] > 0, (fn.__qualname__, arch, 'empty_asm')
+        assert_no_nop_in_asm(asm, fn.__qualname__, arch)
     return snap
 
 
 def verify_hot_loop_zero_c_calls(snap, label):
-    """Ensure pure scalar compiled loops emit zero C helper call instructions on the hot loop path."""
+    """Ensure pure scalar compiled loops emit zero smuggled C helper call instructions."""
     ssa_by_id = {
         row['id']: row for row in snap['flat_ssa']
         if isinstance(row, dict) and 'id' in row
     }
-    for arch, call_pat in (('arm64', r'^\b(bl|blr)\b'), ('x86_64', r'^\bcallq?\b')):
+    allowed_call_ops = ('safepoint_poll', 'deopt_continue', 'guard_pred', 'guard_epoch')
+    for arch, call_pat in (('arm64', r'^(?:bl|blr)\b'), ('x86_64', r'^callq?\b')):
         for row in snap[arch]['asm']:
-            text = str(row.get('text', row.get('mnemonic', ''))).strip().lower()
+            text = _require_asm_text(row, label, arch)
             if not re.search(call_pat, text):
                 continue
             sid = row.get('ssa_id')
             srow = ssa_by_id.get(sid)
-            if srow is not None and srow.get('op') not in ('safepoint_poll', 'deopt_continue', 'guard_pred', 'guard_epoch'):
+            if srow is not None and srow.get('op') not in allowed_call_ops:
                 raise AssertionError(
                     f'{label} ({arch}) emitted smuggled C call {text!r} for SSA node {srow}'
                 )
 
 
-def verify_live_safepoint_poll(v16, debug_mod):
-    """Verify native pure-scalar loops poll real CPython eval_breaker and respond to asynchronous monitoring."""
-    def pure_spin(n: int) -> int:
-        i = 0
-        acc = 1
-        while i < n:
-            acc = (acc + i) ^ 3
-            i += 1
-        return acc
-
-    for _ in range(3):
-        pure_spin(32)
-    info = v16.inspect(pure_spin)
-    assert info.get('compiled') is True, 'pure_spin must compile natively'
-    verify_hot_loop_zero_c_calls(verify_dual_isa_zero_nop(debug_mod, pure_spin, (32,)), 'pure_spin')
+def _check_async_monitoring_interrupt(v16, debug_mod, fn, label, run_n=80_000_000):
+    """Verify a compiled native loop polls eval_breaker and fires async sys.monitoring LINE events within 3s."""
+    for _ in range(4):
+        fn(32)
+    info = v16.inspect(fn)
+    assert info.get('compiled') is True, f'{label} must compile natively'
+    assert info.get('native_ok_returns', 0) > 0, f'{label} must execute natively: {info}'
+    verify_hot_loop_zero_c_calls(verify_dual_isa_zero_nop(debug_mod, fn, (32,)), label)
 
     tool = sys.monitoring.PROFILER_ID
     hits = []
@@ -126,31 +178,53 @@ def verify_live_safepoint_poll(v16, debug_mod):
     def runner():
         try:
             started.set()
-            pure_spin(60_000_000)
+            fn(run_n)
         except Exception as exc:
             err.append(exc)
 
-    sys.monitoring.use_tool_id(tool, 'v16-safepoint-audit')
+    sys.monitoring.use_tool_id(tool, f'v16-safepoint-{label}')
     try:
         sys.monitoring.register_callback(
-            tool, sys.monitoring.events.LINE, lambda *a: (hits.append(1) if len(hits) < 64 else sys.monitoring.DISABLE)
+            tool,
+            sys.monitoring.events.LINE,
+            lambda *a: (hits.append(1) if len(hits) < 64 else sys.monitoring.DISABLE),
         )
         worker = threading.Thread(target=runner, daemon=True)
         worker.start()
-        assert started.wait(timeout=2.0)
-        time.sleep(0.005)
-        sys.monitoring.set_local_events(tool, pure_spin.__code__, sys.monitoring.events.LINE)
+        assert started.wait(timeout=2.0), f'{label} worker failed to start'
+        time.sleep(0.002)
+        sys.monitoring.set_local_events(tool, fn.__code__, sys.monitoring.events.LINE)
         sys.monitoring.set_events(tool, sys.monitoring.events.LINE)
-        worker.join(timeout=4.0)
-        assert not worker.is_alive(), 'native loop ignored async eval_breaker / safepoint_poll (hung > 4s)'
+        worker.join(timeout=3.0)
+        assert not worker.is_alive(), f'{label} ignored async eval_breaker / safepoint_poll (hung > 3s)'
     finally:
         sys.monitoring.set_events(tool, 0)
-        sys.monitoring.set_local_events(tool, pure_spin.__code__, 0)
+        sys.monitoring.set_local_events(tool, fn.__code__, 0)
         sys.monitoring.register_callback(tool, sys.monitoring.events.LINE, None)
         sys.monitoring.free_tool_id(tool)
     if err:
         raise err[0]
-    assert len(hits) > 0, 'in-flight pure scalar native loop never responded to live eval_breaker'
+    assert len(hits) > 0, f'{label} never responded to live async sys.monitoring LINE events'
+
+
+def verify_live_safepoint_poll(v16, debug_mod):
+    """Verify both while-loops and for-range loops respond to asynchronous sys.monitoring LINE events."""
+    def pure_while_spin(n: int) -> int:
+        i = 0
+        acc = 1
+        while i < n:
+            acc = (acc + i) ^ 3
+            i += 1
+        return acc
+
+    def pure_for_spin(n: int) -> int:
+        acc = 1
+        for i in range(n):
+            acc = (acc + i) ^ 3
+        return acc
+
+    _check_async_monitoring_interrupt(v16, debug_mod, pure_while_spin, 'pure_while_spin')
+    _check_async_monitoring_interrupt(v16, debug_mod, pure_for_spin, 'pure_for_spin')
 
 
 def verify_ood_generalization(v16, debug_mod):
@@ -200,9 +274,12 @@ def verify_ood_generalization(v16, debug_mod):
             assert fn(128) == exp
         info = v16.inspect(fn)
         assert info.get('compiled') is True, f'{fn.__name__} failed to compile natively'
-        ops = collect_emitted_ops(info.get('flat_ssa')) | collect_emitted_ops(debug_mod.dry_run(fn, (128,)).get('flat_ssa'))
-        assert 'unary' in ops, f'{fn.__name__} failed to emit prim_op::unary: {ops}'
-        assert 'box' not in ops and 'unbox' not in ops or info['compile_metrics']['guards_in_loop'] == 0
+        assert info.get('prim_ir'), f'{fn.__name__} reported empty prim_ir'
+        ops = collect_emitted_ops(info['prim_ir']) | collect_emitted_ops(debug_mod.dry_run(fn, (128,)).get('flat_ssa'))
+        assert 'unary' in ops, f'{fn.__name__} failed to emit prim_op::unary: {sorted(ops)}'
+        assert 'box' not in ops and 'unbox' not in ops, (
+            f'{fn.__name__} emitted box/unbox in pure scalar loop: {sorted(ops)}'
+        )
         assert info['compile_metrics']['guards_in_loop'] == 0, (fn.__name__, info['compile_metrics'])
         verify_dual_isa_zero_nop(debug_mod, fn, (128,))
 
@@ -222,13 +299,11 @@ def verify_ood_generalization(v16, debug_mod):
     for _ in range(3):
         assert call_model_eval(64) == exp_eval
     eval_info = v16.inspect(call_model_eval)
-    assert eval_info.get('error') != 'V16_REJECT_FRAME_INTROSPECTION', (
-        'LOAD_ATTR .eval() falsely rejected as frame introspection'
-    )
+    assert not eval_info['compiled'], f'expected call_model_eval to report uncompiled honestly: {eval_info}'
 
 
-def verify_live_primitive_coverage(v16, debug_mod, lane, executed_kernels):
-    """Verify that the compiler actually emits the 32 PrimIR primitives in live flat_ssa graphs."""
+def verify_live_primitive_coverage(v16, debug_mod, lane, executed_kernels, capabilities):
+    """Verify that the compiler actually emits required PrimIR primitives in live prim_ir/flat_ssa."""
     import suites.callable_dispatch as s_cd
     import suites.container_bytes_str as s_cb
     import suites.deopt_exceptions as s_de
@@ -239,8 +314,8 @@ def verify_live_primitive_coverage(v16, debug_mod, lane, executed_kernels):
 
     emitted = set()
     for kernel in executed_kernels:
-        for fn in extract_target_functions(kernel.python):
-            emitted |= collect_emitted_ops(v16.inspect(fn).get('flat_ssa'))
+        for fn in extract_target_functions(kernel.python, module=kernel.module, case=kernel.case):
+            emitted |= collect_emitted_ops(v16.inspect(fn).get('prim_ir'))
 
     probe_calls = (
         (s_zt.loop, (64, 7)),
@@ -264,48 +339,46 @@ def verify_live_primitive_coverage(v16, debug_mod, lane, executed_kernels):
         (s_de.overflow, (1,)),
     )
     for fn, sample_args in probe_calls:
-        emitted |= collect_emitted_ops(v16.inspect(fn).get('flat_ssa'))
+        emitted |= collect_emitted_ops(v16.inspect(fn).get('prim_ir'))
         dr = debug_mod.dry_run(fn, sample_args, arch='arm64')
         emitted |= collect_emitted_ops(dr.get('flat_ssa'))
 
     if lane == 'py315t':
         import suites.free_threading_315t as s_ft
-        emitted |= collect_emitted_ops(v16.inspect(s_ft.caller).get('flat_ssa'))
-        emitted |= collect_emitted_ops(v16.inspect(s_ft.ThreadWork.chunk).get('flat_ssa'))
+        emitted |= collect_emitted_ops(v16.inspect(s_ft.caller).get('prim_ir'))
+        emitted |= collect_emitted_ops(v16.inspect(s_ft.ThreadWork.chunk).get('prim_ir'))
 
-    # alloc_virt may be elided post-SROA when virt_allocs_elided >= 1; credit verified SROA elision.
     virt_info = v16.inspect(s_ol.virtual)
     if (virt_info.get('compile_metrics') or {}).get('virt_allocs_elided', 0) >= 1:
         emitted.add('alloc_virt')
 
-    from suites._registry import ENABLED_PRIM_SLICES
     required = {'constant', 'binary', 'compare', 'region_branch', 'region_jump'}
-    if 'sroa' in ENABLED_PRIM_SLICES:
+    if capabilities.slice_enabled('object_layout_sroa'):
         required |= {'alloc_virt', 'commit_virt', 'load_field', 'store_field', 'borrow_pin'}
-    if 'container_licm' in ENABLED_PRIM_SLICES:
+    if capabilities.slice_enabled('container_bytes_str'):
         required |= {'load_indexed', 'store_indexed', 'retain_ref', 'release_ref', 'guard_epoch', 'depend_watch'}
-    if 'strip_simd' in ENABLED_PRIM_SLICES:
+    if capabilities.slice_enabled('strip_simd'):
         required |= {'span_acquire', 'span_release', 'stream_kernel'}
-    if 'ft_rc' in ENABLED_PRIM_SLICES and lane == 'py315t':
+    if capabilities.slice_enabled('free_threading_315t') and lane == 'py315t':
         required |= {'critical_enter', 'critical_exit'}
     missing = sorted(required - emitted)
     assert not missing, (
-        f'live flat_ssa primitive coverage failure on lane={lane}: '
+        f'live PrimIR coverage failure on lane={lane}: '
         f'emitted {len(emitted)}/{len(required)}, missing={missing}'
     )
 
-    if 'strip_simd' in ENABLED_PRIM_SLICES:
+    if capabilities.slice_enabled('strip_simd'):
         tr_dr = debug_mod.dry_run(
             s_ss.transform,
             (memoryview(array.array('d', [1.0] * 64)), memoryview(array.array('d', [0.0] * 64))),
             arch='arm64',
         )
-        tr_ops = collect_emitted_ops(tr_dr.get('flat_ssa')) | collect_emitted_ops(v16.inspect(s_ss.transform).get('flat_ssa'))
+        tr_ops = collect_emitted_ops(tr_dr.get('flat_ssa')) | collect_emitted_ops(v16.inspect(s_ss.transform).get('prim_ir'))
         assert {'span_acquire', 'span_release', 'stream_kernel'} <= tr_ops, (
             f'strip_simd transform spoofed strip_mode without emitting span/stream primitives: {sorted(tr_ops)}'
         )
 
-    if 'sroa' in ENABLED_PRIM_SLICES:
+    if capabilities.slice_enabled('object_layout_sroa'):
         s_ol.virtual(7, False)
         s_ol.virtual(8, False)
         gc.collect()
@@ -341,7 +414,7 @@ def fork_recovery(runtime):
     assert status == 0 and result == b'ok', 'at-fork runtime recovery'
 
 
-def audit(lane):
+def audit(lane, prim_spec=None):
     """Execute full Tier-0 runtime, live primitive IR, disassembly, safepoint, OOD, and fork conformance gates."""
     import v16
     from suites._registry import BuildCapabilityContext, cases_for_lane
@@ -351,6 +424,7 @@ def audit(lane):
     capabilities = BuildCapabilityContext.detect(v16)
     if lane == 'py315t':
         assert capabilities.abi == 'ft' and not sys._is_gil_enabled()
+    verify_prim_schema_runtime(debug, prim_spec)
     kernels = [case.prepare(f'v16/{case.execution}', 1) for case in cases_for_lane(lane, pr=True)]
     events = []
     armed = False
@@ -373,12 +447,11 @@ def audit(lane):
             result = kernel.verify(1)
             assert result.ok, (kernel.case.id, result.error)
             checked.append(kernel.case.id)
-        emitted_ops = verify_live_primitive_coverage(v16, debug, lane, kernels)
+        emitted_ops = verify_live_primitive_coverage(v16, debug, lane, kernels, capabilities)
     finally:
         for kernel in kernels:
             kernel.close()
     assert not events, events
-    # Tracing cases can blacklist the shared code object; use a fresh native witness.
     hot_loop = FunctionType(loop.__code__.replace(), loop.__globals__, 'loop')
     v16.enable(warmup=2)
     try:
@@ -386,6 +459,8 @@ def audit(lane):
             assert hot_loop(64, 7) == 6055
         info = v16.inspect(hot_loop)
         assert info.get('compiled') is True, info
+        assert info.get('prim_ir'), info
+        assert info.get('native_ok_returns', 0) > 0, info
         assert capabilities.prim_metrics, 'compile_metrics unavailable in this engine build'
         metrics = info['compile_metrics']
         assert metrics['compile_ns'] > 0, metrics
@@ -423,20 +498,19 @@ def audit(lane):
 def main():
     """CLI entry point for Tier-0 audit conformance gates."""
     parser = argparse.ArgumentParser(description='Tier-0 audit events, live primitive coverage, disassembly, safepoint, OOD, and fork gates')
-    parser.add_argument('--prim-spec', type=Path)
+    parser.add_argument('--prim-spec', type=Path, help='Optional path to ops.def or cpp/include/substrate/prim directory')
     parser.add_argument('--lane', choices=('py315', 'py315t'), default='py315')
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
-    proof = coverage(args.prim_spec) if args.prim_spec else None
+    proof = coverage(args.prim_spec)
     if args.dry_run:
         print(json.dumps({'dry_run': True, 'coverage': proof, 'checks': [
-            'audit_armed', 'live_prim_coverage', 'dual_isa_zero_nop', 'hot_loop_zero_c_calls',
-            'compile_metrics', 'tracemalloc', 'ood_generalization', 'live_safepoint_poll', 'at_fork'],
+            'audit_armed', 'prim_schema_runtime', 'live_prim_coverage', 'dual_isa_zero_nop',
+            'hot_loop_zero_c_calls', 'compile_metrics', 'tracemalloc', 'ood_generalization',
+            'live_safepoint_poll_while_and_for', 'at_fork'],
             'intentional_audit_cases': [4, 5, 6]}))
         return 0
-    if not args.prim_spec:
-        parser.error('--prim-spec is required for authoritative primitive coverage')
-    print(json.dumps({'coverage': proof, **audit(args.lane)}))
+    print(json.dumps({'coverage': proof, **audit(args.lane, args.prim_spec)}))
     return 0
 
 

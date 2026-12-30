@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 import array
 import binascii
 import ctypes

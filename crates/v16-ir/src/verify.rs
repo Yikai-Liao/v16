@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: MIT
+//! Cooper-Harvey-Kennedy dominance, SSA uniqueness, and algebraic type verification.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use cranelift_entity::EntityRef;
+
+use crate::graph::{PrimGraph, Terminator};
+use crate::op::PrimOp;
+use crate::rep::{BlockId, InstId, ValType, ValueId};
+
+/// Structural or typing invariant violation reported by [`verify_graph`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyErr {
+    Empty,
+    BadEntry,
+    EntryHasPreds,
+    BadBlock(BlockId),
+    BadInst(InstId),
+    DuplicateInst(InstId),
+    BadParam { inst: InstId, index: u16 },
+    BadValue(ValueId),
+    DuplicateDef(ValueId),
+    BadOp(&'static str),
+    TypeMismatch { expected: ValType, got: ValType },
+    ArityMismatch { from: BlockId, to: BlockId },
+    NotDominated { use_bb: BlockId, val: ValueId },
+    UnreachableBlock(BlockId),
+    ReturnTypeMismatch,
+}
+
+/// Verify CFG structure, block-param arity/types, SSA uniqueness, dominance, and algebra types.
+pub fn verify_graph(graph: &PrimGraph) -> Result<(), VerifyErr> {
+    let nb = graph.blocks.len();
+    if nb == 0 {
+        return Err(VerifyErr::Empty);
+    }
+    if graph.entry.index() >= nb || !graph.blocks[graph.entry].params.is_empty() {
+        return Err(VerifyErr::BadEntry);
+    }
+    let mut preds = vec![Vec::new(); nb];
+    let mut seen_inst = BTreeSet::new();
+    let mut def_site = BTreeMap::<ValueId, (BlockId, usize)>::new();
+    let mut ret_ty: Option<(ValType, Option<ValType>)> = None;
+
+    let ty_of = |v: ValueId| {
+        graph
+            .value_types
+            .get(v)
+            .copied()
+            .ok_or(VerifyErr::BadValue(v))
+    };
+    let chk_val = |v: ValueId, expected: ValType| -> Result<(), VerifyErr> {
+        let got = ty_of(v)?;
+        if got != expected {
+            return Err(VerifyErr::TypeMismatch { expected, got });
+        }
+        Ok(())
+    };
+    let mut record_def = |v: ValueId, ty: ValType, bb: BlockId, pos: usize| {
+        chk_val(v, ty)?;
+        if def_site.insert(v, (bb, pos)).is_some() {
+            return Err(VerifyErr::DuplicateDef(v));
+        }
+        Ok(())
+    };
+    let mut chk_ret = |sig: (ValType, Option<ValType>)| {
+        if ret_ty.replace(sig).is_some_and(|prev| prev != sig) {
+            return Err(VerifyErr::ReturnTypeMismatch);
+        }
+        Ok(())
+    };
+
+    for (bb, blk) in graph.blocks.iter() {
+        for &(v, ty) in &blk.params {
+            record_def(v, ty, bb, 0)?;
+        }
+        for (idx, &iid) in blk.insts.iter().enumerate() {
+            let inst = graph.insts.get(iid).ok_or(VerifyErr::BadInst(iid))?;
+            if !seen_inst.insert(iid) {
+                return Err(VerifyErr::DuplicateInst(iid));
+            }
+            debug_assert!(!inst.op.may_run_python());
+            for v in inst.op.uses().into_iter().flatten() {
+                ty_of(v)?;
+            }
+            if let PrimOp::Param { index } = inst.op
+                && usize::from(index) >= graph.param_types.len()
+            {
+                return Err(VerifyErr::BadParam { inst: iid, index });
+            }
+            let expected_res = graph.op_result_type(&inst.op).map_err(VerifyErr::BadOp)?;
+            match (expected_res, inst.result) {
+                (Some(et), Some((v, gt))) if et == gt => record_def(v, gt, bb, idx + 1)?,
+                (None, None) => {}
+                (Some(expected), Some((_, got))) => {
+                    return Err(VerifyErr::TypeMismatch { expected, got });
+                }
+                _ => return Err(VerifyErr::BadInst(iid)),
+            }
+        }
+        for (to, args) in blk.term.succs().into_iter().flatten() {
+            if to.index() >= nb {
+                return Err(VerifyErr::BadBlock(to));
+            }
+            if to == graph.entry {
+                return Err(VerifyErr::EntryHasPreds);
+            }
+            let target_params = &graph.blocks[to].params;
+            if args.len() != target_params.len() {
+                return Err(VerifyErr::ArityMismatch { from: bb, to });
+            }
+            for (&a, &(_, ty)) in args.iter().zip(target_params) {
+                chk_val(a, ty)?;
+            }
+            preds[to.index()].push(bb.index());
+        }
+        match blk.term {
+            Terminator::BranchIf { cond, .. } => chk_val(cond, ValType::Bool)?,
+            Terminator::Return(v) => chk_ret((ty_of(v)?, None))?,
+            Terminator::ReturnPair(a, b) => chk_ret((ty_of(a)?, Some(ty_of(b)?)))?,
+            Terminator::Jump { .. } | Terminator::Deopt { .. } => {}
+        }
+    }
+
+    let idom = compute_idom(graph, &preds)?;
+    let chk_dom = |use_bb: BlockId, use_pos: usize, val: ValueId| -> Result<(), VerifyErr> {
+        let &(def_bb, def_pos) = def_site.get(&val).ok_or(VerifyErr::BadValue(val))?;
+        let ok = if def_bb == use_bb {
+            def_pos < use_pos
+        } else {
+            strictly_dom(&idom, def_bb.index(), use_bb.index())
+        };
+        ok.then_some(())
+            .ok_or(VerifyErr::NotDominated { use_bb, val })
+    };
+    for (bb, blk) in graph.blocks.iter() {
+        for (idx, &iid) in blk.insts.iter().enumerate() {
+            for v in graph.insts[iid].op.uses().into_iter().flatten() {
+                chk_dom(bb, idx + 1, v)?;
+            }
+        }
+        let end = blk.insts.len() + 1;
+        for v in blk.term.direct_uses().into_iter().flatten() {
+            chk_dom(bb, end, v)?;
+        }
+        for (_, args) in blk.term.succs().into_iter().flatten() {
+            for &a in args {
+                chk_dom(bb, end, a)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compute_idom(graph: &PrimGraph, preds: &[Vec<usize>]) -> Result<Vec<usize>, VerifyErr> {
+    let nb = graph.blocks.len();
+    let (mut visited, mut post) = (vec![false; nb], Vec::with_capacity(nb));
+    fn dfs(b: usize, g: &PrimGraph, vis: &mut [bool], post: &mut Vec<usize>) {
+        if vis[b] {
+            return;
+        }
+        vis[b] = true;
+        for (s, _) in g.blocks[BlockId::new(b)].term.succs().into_iter().flatten() {
+            dfs(s.index(), g, vis, post);
+        }
+        post.push(b);
+    }
+    dfs(graph.entry.index(), graph, &mut visited, &mut post);
+    if let Some(b) = visited.iter().position(|&vis| !vis) {
+        return Err(VerifyErr::UnreachableBlock(BlockId::new(b)));
+    }
+    post.reverse();
+    let mut rpo_idx = vec![0usize; nb];
+    for (i, &b) in post.iter().enumerate() {
+        rpo_idx[b] = i;
+    }
+    let mut idom = vec![usize::MAX; nb];
+    idom[graph.entry.index()] = graph.entry.index();
+    let intersect = |mut a: usize, mut b: usize, idom: &[usize]| {
+        while a != b {
+            while rpo_idx[a] > rpo_idx[b] {
+                a = idom[a];
+            }
+            while rpo_idx[b] > rpo_idx[a] {
+                b = idom[b];
+            }
+        }
+        a
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &post[1..] {
+            if let Some(new_idom) = preds[b]
+                .iter()
+                .copied()
+                .filter(|&p| idom[p] != usize::MAX)
+                .reduce(|acc, p| intersect(p, acc, &idom))
+                && idom[b] != new_idom
+            {
+                idom[b] = new_idom;
+                changed = true;
+            }
+        }
+    }
+    Ok(idom)
+}
+
+fn strictly_dom(idom: &[usize], def_b: usize, use_b: usize) -> bool {
+    let mut cur = use_b;
+    while cur != def_b {
+        let next = idom[cur];
+        if next == cur {
+            return false;
+        }
+        cur = next;
+    }
+    def_b != use_b
+}
+
+/// Count guard/deopt branches located inside any natural loop of a verified [`PrimGraph`].
+pub fn guards_in_loops(graph: &PrimGraph) -> u64 {
+    let nb = graph.blocks.len();
+    let mut preds = vec![Vec::new(); nb];
+    for (bb, blk) in graph.blocks.iter() {
+        for (to, _) in blk.term.succs().into_iter().flatten() {
+            preds[to.index()].push(bb.index());
+        }
+    }
+    let Ok(idom) = compute_idom(graph, &preds) else {
+        return 0;
+    };
+    let mut in_loop = vec![false; nb];
+    for (bb, blk) in graph.blocks.iter() {
+        let u = bb.index();
+        for (to, _) in blk.term.succs().into_iter().flatten() {
+            let h = to.index();
+            if h == u || strictly_dom(&idom, h, u) {
+                let mut vis = vec![false; nb];
+                vis[h] = true;
+                let mut stack = Vec::new();
+                if u != h {
+                    vis[u] = true;
+                    stack.push(u);
+                }
+                while let Some(x) = stack.pop() {
+                    for &p in &preds[x] {
+                        if !vis[p] {
+                            vis[p] = true;
+                            stack.push(p);
+                        }
+                    }
+                }
+                for (dst, src) in in_loop.iter_mut().zip(vis) {
+                    *dst |= src;
+                }
+            }
+        }
+    }
+    let is_deopt = |b: BlockId| matches!(graph.blocks[b].term, Terminator::Deopt { .. });
+    in_loop
+        .iter()
+        .enumerate()
+        .filter(|&(i, &inside)| {
+            inside
+                && match graph.blocks[BlockId::new(i)].term {
+                    Terminator::BranchIf {
+                        then_bb, else_bb, ..
+                    } => is_deopt(then_bb) || is_deopt(else_bb),
+                    Terminator::Deopt { .. } => true,
+                    Terminator::Jump { .. }
+                    | Terminator::Return(_)
+                    | Terminator::ReturnPair(..) => false,
+                }
+        })
+        .count() as u64
+}

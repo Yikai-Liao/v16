@@ -1,0 +1,1057 @@
+# SPDX-License-Identifier: MIT
+"""Engine 1: Zero-dependency differential Python 3.15 AST fuzzer with delta-shrinking.
+
+Compares `v16.enable(warmup=1)` bit-for-bit against Stock CPython (`v16.disabled()`)
+on randomized terminating Python AST functions with boundary inputs and global shadowing.
+Uses pure per-case `splitmix64` seed derivation and spawn-only multiprocessing for
+deterministic, crash-isolated parallel campaigns.
+"""
+
+from __future__ import annotations
+
+import argparse, ast, concurrent.futures, contextlib, copy, dis, functools, gc, hashlib, importlib, json, math, multiprocessing
+import os, random, signal, struct, sys, time, types, unittest, warnings
+from typing import Any, Callable
+
+from _fuzz_profiles import generate_container_case, generate_dynamic_case
+
+
+def _load_v16() -> Any:
+    mod_name = os.environ.get("V16_MODULE", "").strip() or "v16"
+    mod = importlib.import_module(mod_name)
+    if not hasattr(mod, "disabled"):
+        @contextlib.contextmanager
+        def _disabled() -> Any:
+            was = bool(mod.is_enabled())
+            if was:
+                mod.disable()
+            try:
+                yield
+            finally:
+                if was:
+                    mod.enable(warmup=1)
+        return types.SimpleNamespace(
+            enable=mod.enable,
+            disable=mod.disable,
+            is_enabled=mod.is_enabled,
+            inspect=mod.inspect,
+            stats=mod.stats,
+            disabled=_disabled,
+            call=getattr(mod, "call", None),
+        )
+    return mod
+
+
+v16 = _load_v16()
+
+DEFAULT_SEED = 0x516F022
+DEFAULT_COUNT = int(os.environ.get("V16_FUZZ_COUNT", "100"))
+DEFAULT_WORKERS = int(os.environ.get("V16_FUZZ_WORKERS", "0"))
+DEFAULT_MAX_FAILURES = 5
+DEFAULT_PROFILES = os.environ.get("V16_FUZZ_PROFILES", "scalar")
+MAX_CRASH_RESTARTS = 20
+MIN_COMPILED_PCT = 60.0
+_VALID_PROFILES = ("scalar", "dynamic", "container", "stateful")
+_BASE_OPCODES = frozenset(k for k in dis.opmap if not k.startswith(("INSTRUMENTED_", "RESERVED", "CACHE")))
+
+_MASK64 = (1 << 64) - 1
+_KEEP_NAMES = frozenset({"math", "abs", "int", "float", "range"})
+_KEEP_INTS = frozenset({-1, 0, 1, 2})
+_KEEP_FLOATS = frozenset({-1.0, 0.0, 1.0})
+
+INT_BOUNDARY = (0, -1, 1, 2, -2, 7, 31, 63, (1 << 53) + 1, -((1 << 53) + 1), (1 << 62) - 1, -(1 << 63), 1 << 63)
+FLOAT_BOUNDARY = (-0.0, 0.0, 1.0, -1.0, 0.5, -2.5, float(1 << 53), float("nan"), float("inf"), -float("inf"))
+BOOL_BOUNDARY = (True, False)
+MATH_UNARY = ("sqrt", "sqrt", "sqrt", "sin", "sin", "sin", "cos", "cos", "cos", "fabs", "fabs", "fabs", "floor", "ceil")
+MATH_INT_UNARY = ("floor", "ceil", "fabs", "sqrt", "sin", "cos")
+INT_BINOPS = (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod, ast.BitAnd, ast.BitOr, ast.BitXor, ast.LShift, ast.RShift)
+FLOAT_BINOPS = (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod)
+CMP_OPS = (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq)
+
+_WORKER_SEED = DEFAULT_SEED
+_WORKER_PROFILES: tuple[str, ...] = ("scalar",)
+_LAST_RESULT: dict[str, Any] | None = None
+
+
+def _parse_profiles(raw: str | tuple[str, ...]) -> tuple[str, ...]:
+    if isinstance(raw, tuple):
+        items = raw
+    else:
+        s = raw.strip().lower()
+        items = _VALID_PROFILES if s == "all" else tuple(x.strip() for x in s.split(",") if x.strip())
+    if not items or any(p not in _VALID_PROFILES for p in items):
+        raise ValueError(f"Invalid profiles {raw!r}; expected subset of {_VALID_PROFILES} or 'all'")
+    return items
+
+
+def _collect_opcodes(code: types.CodeType, counts: dict[str, int]) -> None:
+    stack = [code]
+    while stack:
+        co = stack.pop()
+        for ins in dis.get_instructions(co):
+            counts[ins.opname] = counts.get(ins.opname, 0) + 1
+        for c in co.co_consts:
+            if isinstance(c, types.CodeType):
+                stack.append(c)
+
+
+def _splitmix64(x: int) -> int:
+    x = (x + 0x9E3779B97F4A7C15) & _MASK64
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & _MASK64
+    return x ^ (x >> 31)
+
+
+def _case_seed(base_seed: int, case_idx: int) -> int:
+    return _splitmix64(_splitmix64(base_seed & _MASK64) ^ _splitmix64((case_idx + 1) & _MASK64))
+
+
+def _float_bits(x: float) -> str:
+    return "nan" if math.isnan(x) else struct.pack("!d", x).hex()
+
+
+def _values_equal(exp: Any, got: Any) -> bool:
+    if type(exp) is not type(got):
+        return False
+    if isinstance(exp, float):
+        return (math.isnan(exp) and math.isnan(got)) or struct.pack("!d", exp) == struct.pack("!d", got)
+    if isinstance(exp, (tuple, list)):
+        return len(exp) == len(got) and all(_values_equal(a, b) for a, b in zip(exp, got))
+    if isinstance(exp, dict):
+        return len(exp) == len(got) and exp.keys() == got.keys() and all(_values_equal(exp[k], got[k]) for k in exp)
+    return exp == got
+
+
+def _fmt_val(v: Any) -> str:
+    if isinstance(v, float):
+        return f"{v!r}<float:{_float_bits(v)}>"
+    if isinstance(v, tuple):
+        return "(" + ", ".join(_fmt_val(x) for x in v) + ("," if len(v) == 1 else "") + ")"
+    return f"{v!r}<{type(v).__name__}>"
+
+
+def _make_shadow(name: str) -> Any:
+    if name == "range":
+        return lambda *a: [i + 1 for i in range(min(len(range(*a)), 4))]
+    if name == "abs":
+        return lambda x: (x * 2) if isinstance(x, (int, float)) else 0
+    return types.SimpleNamespace(
+        sqrt=lambda x: 0.25, sin=lambda x: 0.5, cos=lambda x: -0.5,
+        floor=lambda x: 1, ceil=lambda x: 2, fabs=lambda x: 3.0, hypot=lambda x, y: 4.0,
+    )
+
+
+def _refcounts(objs: tuple[Any, ...]) -> list[int]:
+    return [sys.getrefcount(o) for o in objs]
+
+
+def _run_seq(fn: Any, ns: dict[str, Any], calls: list[tuple[str, tuple[Any, ...]]], shadow: str | None) -> tuple[list[tuple[str, Any]], list[tuple[str, int, int]], dict[str, Any] | None]:
+    outcomes, leaks, info, shadowed, mutated = [], [], None, False, False
+    for phase, args in calls:
+        if phase == "shadow" and not shadowed and shadow:
+            ns[shadow], shadowed = _make_shadow(shadow), True
+        if phase == "mutate" and not mutated and callable(ns.get("_mutate")):
+            ns["_mutate"]()
+            mutated = True
+        arg_rc0, fn_rc0 = _refcounts(args), sys.getrefcount(fn)
+        for i in range(4 if phase == "primary" else 2):
+            try:
+                res = fn(*args)
+                outcomes.append((phase, ("val", res)))
+                del res
+            except BaseException as exc:
+                outcomes.append((phase, ("exc", type(exc))))
+            if i == 0 and phase == "primary":
+                fn_rc0 = sys.getrefcount(fn)
+        if phase == "primary" and info is None and v16.is_enabled():
+            target = ns.get("_hot", fn)
+            target = getattr(target, "__wrapped__", target)
+            info = v16.inspect(target if isinstance(target, types.FunctionType) else fn)
+            del target
+        for idx, (r0, r1) in enumerate(zip(arg_rc0, _refcounts(args))):
+            if r0 != r1:
+                leaks.append((f"{phase}.arg[{idx}]", r0, r1))
+        if (fn_rc1 := sys.getrefcount(fn)) != fn_rc0:
+            leaks.append((f"{phase}.fn", fn_rc0, fn_rc1))
+    return outcomes, leaks, info
+
+
+def _compare_runs(exp_out: list[tuple[str, Any]], got_out: list[tuple[str, Any]], got_leaks: list[tuple[str, int, int]], exp_leaks: list[tuple[str, int, int]]) -> tuple[str, str] | None:
+    if len(exp_out) != len(got_out):
+        return ("len", f"outcome count mismatch: expected={len(exp_out)} got={len(got_out)}")
+    for idx, ((ep, (ek, ev)), (_, (gk, gv))) in enumerate(zip(exp_out, got_out, strict=True)):
+        if ek != gk:
+            es = _fmt_val(ev) if ek == "val" else f"EXC({ev.__name__})"
+            gs = _fmt_val(gv) if gk == "val" else f"EXC({gv.__name__})"
+            return ("kind", f"call#{idx}[{ep}] expected={es} got={gs}")
+        if ek == "val" and not _values_equal(ev, gv):
+            return ("val", f"call#{idx}[{ep}] expected={_fmt_val(ev)} got={_fmt_val(gv)}")
+        if ek == "exc" and ev is not gv:
+            return ("exc", f"call#{idx}[{ep}] expected=EXC({ev.__name__}) got=EXC({gv.__name__})")
+    exp_deltas = {name: r1 - r0 for name, r0, r1 in exp_leaks}
+    bad_leaks = [
+        (name, r0, r1)
+        for name, r0, r1 in got_leaks
+        if (r1 - r0) < 0 or (r1 - r0) > exp_deltas.get(name, 0)
+    ]
+    if bad_leaks:
+        return ("rc", f"refcount drift under v16: {bad_leaks[0]}")
+    return None
+
+
+def _compile_fn(fn_node: ast.FunctionDef, under_jit: bool, setup_stmts: list[ast.stmt] | None = None) -> tuple[Any, dict[str, Any], types.CodeType]:
+    body = (copy.deepcopy(setup_stmts) if setup_stmts else []) + [copy.deepcopy(fn_node)]
+    mod = ast.fix_missing_locations(ast.Module(body=body, type_ignores=[]))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        code = compile(mod, "<diff_fuzz>", "exec")
+    ns: dict[str, Any] = {"math": math, "functools": functools, "contextlib": contextlib}
+    if under_jit:
+        exec(code, ns)
+    else:
+        with v16.disabled():
+            exec(code, ns)
+    return ns[fn_node.name], ns, code
+
+
+def _eval_case(fn_node: ast.FunctionDef, calls: list[tuple[str, tuple[Any, ...]]], shadow: str | None, setup_stmts: list[ast.stmt] | None = None, opcode_counts: dict[str, int] | None = None) -> tuple[tuple[str, str] | None, dict[str, Any] | None]:
+    with v16.disabled():
+        ref_fn, ref_ns, code = _compile_fn(fn_node, under_jit=False, setup_stmts=setup_stmts)
+        if opcode_counts is not None:
+            _collect_opcodes(code, opcode_counts)
+        exp_out, exp_leaks, _ = _run_seq(ref_fn, ref_ns, calls, shadow)
+    jit_fn, jit_ns, _ = _compile_fn(fn_node, under_jit=True, setup_stmts=setup_stmts)
+    got_out, got_leaks, info = _run_seq(jit_fn, jit_ns, calls, shadow)
+    return _compare_runs(exp_out, got_out, got_leaks, exp_leaks), info
+
+
+class _AstGen:
+    def __init__(self, seed: int) -> None:
+        self.rng, self._math_rng, self.seq = random.Random(seed), random.Random(seed ^ 0x9E3779B97F4A7C15), 0
+
+    def _id(self, p: str) -> str:
+        self.seq += 1
+        return f"{p}_{''.join(self.rng.choice('abcdefghijklmnopqrstuvwxyz') for _ in range(3))}{self.seq}"
+
+    def _name(self, nid: str, load: bool = True) -> ast.Name:
+        return ast.Name(id=nid, ctx=ast.Load() if load else ast.Store())
+
+    def _call(self, fn: str | ast.expr, args: list[ast.expr]) -> ast.Call:
+        return ast.Call(func=self._name(fn) if isinstance(fn, str) else fn, args=args, keywords=[])
+
+    def _const(self, profile: str, small: bool = False) -> ast.expr:
+        if profile == "float":
+            pool = (0.5, 1.0, -1.0, 2.5, -3.25) if small else FLOAT_BOUNDARY[:7] + (3.5, -0.25)
+            return ast.Constant(value=self.rng.choice(pool))
+        return ast.Constant(value=self.rng.choice((-7, -3, -2, -1, 1, 2, 3, 5, 7)) if small else (self.rng.randint(-7, 7) if self.rng.random() < 0.85 else self.rng.choice(INT_BOUNDARY[:9])))
+
+    def _expr(self, pool: list[str], profile: str, depth: int, in_loop: bool) -> ast.expr:
+        if depth <= 0 or self.rng.random() < 0.38:
+            return self._name(self.rng.choice(pool)) if self.rng.random() < 0.72 else self._const(profile, in_loop)
+        roll = self.rng.random()
+        if roll < 0.14:
+            op: ast.unaryop = ast.Invert() if (profile == "int" and self.rng.random() < 0.45) else (self.rng.choice((ast.Invert(), ast.Not())) if (profile == "mixed" and self.rng.random() < 0.35) else ast.USub())
+            return ast.UnaryOp(op=op, operand=self._expr(pool, profile, depth - 1, in_loop))
+        if roll < 0.30:
+            arg = self._expr(pool, profile, depth - 1, in_loop)
+            if profile == "int":
+                call_name = self.rng.choice(("abs", "int"))
+                if self._math_rng.random() < 0.25:
+                    mfn = self._math_rng.choice(MATH_INT_UNARY)
+                    m_arg = self._call("abs", [arg]) if (mfn == "sqrt" and self._math_rng.random() < 0.5) else arg
+                    if self._math_rng.random() < 0.35:
+                        m_arg = ast.Constant(value=self._math_rng.choice(((1 << 53) + 1, -((1 << 53) + 1), (1 << 62) - 1, -(1 << 63), True, False)))
+                    return self._call(ast.Attribute(value=self._name("math"), attr=mfn, ctx=ast.Load()), [m_arg])
+                return self._call(call_name, [arg])
+            if self.rng.random() < 0.65:
+                if self.rng.random() < 0.25:
+                    return self._call(ast.Attribute(value=self._name("math"), attr="hypot", ctx=ast.Load()), [arg, self._expr(pool, profile, depth - 1, in_loop)])
+                mfn = self.rng.choice(MATH_UNARY)
+                arg = self._call("abs", [arg]) if (mfn == "sqrt" and profile == "float") else arg
+                return self._call(ast.Attribute(value=self._name("math"), attr=mfn, ctx=ast.Load()), [arg])
+            return self._call(self.rng.choice(("abs", "float")) if profile == "float" else self.rng.choice(("abs", "int", "float")), [arg])
+        if roll < 0.40:
+            cmp_n = self._cmp(pool, profile, depth - 1, in_loop)
+            return cmp_n if profile == "mixed" else ast.IfExp(test=cmp_n, body=self._const(profile, True), orelse=self._const(profile, True))
+        ops = FLOAT_BINOPS if profile == "float" else (INT_BINOPS if profile == "int" else INT_BINOPS + FLOAT_BINOPS)
+        op_cls = self.rng.choice(ops)
+        lhs, rhs = self._expr(pool, profile, depth - 1, in_loop), self._expr(pool, profile, depth - 1, in_loop)
+        if op_cls in (ast.LShift, ast.RShift):
+            rhs = ast.BinOp(left=rhs, op=ast.BitAnd(), right=ast.Constant(value=self.rng.choice((7, 15, 31, 63))))
+        elif op_cls is ast.Mult and in_loop and profile != "float":
+            lhs = ast.BinOp(left=lhs, op=ast.BitAnd(), right=ast.Constant(value=0xFFFFFFFFFFFF))
+            rhs = self._const("int", True) if self.rng.random() < 0.65 else ast.BinOp(left=rhs, op=ast.BitAnd(), right=ast.Constant(value=15))
+        return ast.BinOp(left=lhs, op=op_cls(), right=rhs)
+
+    def _cmp(self, pool: list[str], profile: str, depth: int, in_loop: bool, max_ops: int = 3) -> ast.Compare:
+        n = 1 if max_ops == 1 else self.rng.choice((1, 1, 2, min(3, max_ops)))
+        return ast.Compare(left=self._expr(pool, profile, depth, in_loop), ops=[self.rng.choice(CMP_OPS)() for _ in range(n)], comparators=[self._expr(pool, profile, depth, in_loop) for _ in range(n)])
+
+    def _stmts(self, lvars: list[str], rvars: list[str], profile: str, depth: int, in_loop: bool, count: int) -> list[ast.stmt]:
+        out: list[ast.stmt] = []
+        for _ in range(count):
+            roll = self.rng.random()
+            if in_loop and depth == 0 and roll < 0.14:
+                out.append(ast.Continue() if self.rng.random() < 0.55 else ast.Break())
+                break
+            if roll < 0.44 or (depth == 0 and roll >= 0.62):
+                out.append(ast.Assign(targets=[self._name(self.rng.choice(lvars), False)], value=self._expr(rvars, profile, 1 if depth == 0 else 2, in_loop)))
+            elif roll < 0.62 and len(lvars) >= 2:
+                a, b = self.rng.sample(lvars, 2)
+                rhs = [self._name(b), self._name(a)] if self.rng.random() < 0.5 else [self._expr(rvars, profile, 1, in_loop), self._expr(rvars, profile, 1, in_loop)]
+                out.append(ast.Assign(targets=[ast.Tuple(elts=[self._name(a, False), self._name(b, False)], ctx=ast.Store())], value=ast.Tuple(elts=rhs, ctx=ast.Load())))
+            elif roll < 0.80:
+                body = self._stmts(lvars, rvars, profile, depth - 1, in_loop, self.rng.randint(1, 2))
+                orelse = [ast.If(test=self._cmp(rvars, profile, 1, in_loop), body=self._stmts(lvars, rvars, profile, depth - 1, in_loop, 1), orelse=self._stmts(lvars, rvars, profile, depth - 1, in_loop, 1))] if self.rng.random() < 0.4 else (self._stmts(lvars, rvars, profile, depth - 1, in_loop, 1) if self.rng.random() < 0.65 else [])
+                out.append(ast.If(test=self._cmp(rvars, profile, 1, in_loop), body=body, orelse=orelse))
+            elif not in_loop and roll < 0.92:
+                idx, lo = self._id("i"), self.rng.choice((-3, -1, 0, 1, 2))
+                rargs = [ast.Constant(value=self.rng.choice((-2, 0, 2, 4, 5)))] if self.rng.random() < 0.5 else [ast.Constant(value=lo), ast.Constant(value=lo + self.rng.randint(-1, 5))]
+                out.append(ast.For(target=self._name(idx, False), iter=self._call("range", rargs), body=self._stmts(lvars, rvars + [idx], profile, depth - 1, True, self.rng.randint(1, 2)), orelse=[]))
+            elif not in_loop:
+                ctr = self._id("c")
+                out.append(ast.Assign(targets=[self._name(ctr, False)], value=ast.Constant(value=0)))
+                wcmp = self._cmp(rvars, profile, 1, True, max_ops=1 if self.rng.random() < 0.8 else 2)
+                cond = ast.BoolOp(op=ast.And(), values=[wcmp, ast.Compare(left=self._name(ctr), ops=[ast.Lt()], comparators=[ast.Constant(value=self.rng.randint(2, 5))])])
+                body = [ast.AugAssign(target=self._name(ctr, False), op=ast.Add(), value=ast.Constant(value=1))] + self._stmts(lvars, rvars, profile, depth - 1, True, self.rng.randint(1, 2))
+                out.append(ast.While(test=cond, body=body, orelse=[]))
+            else:
+                out.append(ast.Assign(targets=[self._name(self.rng.choice(lvars), False)], value=self._expr(rvars, profile, 1, in_loop)))
+        return out or [ast.Pass()]
+
+    def _make_args(self, n: int, profile: str, nasty: bool) -> tuple[Any, ...]:
+        if profile == "int":
+            return tuple(self.rng.choice(INT_BOUNDARY + BOOL_BOUNDARY) if nasty else self.rng.choice((-11, -7, -3, -2, -1, 1, 2, 3, 5, 7, 13, 31)) for _ in range(n))
+        if profile == "float":
+            return tuple(self.rng.choice(FLOAT_BOUNDARY) if nasty else self.rng.choice((-3.5, -1.25, -0.5, 0.5, 1.25, 2.5, 4.75, float(1 << 53))) for _ in range(n))
+        return tuple(self.rng.choice(INT_BOUNDARY + FLOAT_BOUNDARY + BOOL_BOUNDARY) if nasty else self.rng.choice((-3, 2, 5, -1.5, 2.5, True, False)) for _ in range(n))
+
+    def generate(self) -> tuple[ast.FunctionDef, list[tuple[str, tuple[Any, ...]]], str | None, str]:
+        p = self.rng.random()
+        profile = "int" if p < 0.45 else ("float" if p < 0.90 else "mixed")
+        fn_name, arg_names, locals_pool = self._id("f"), [self._id("a") for _ in range(self.rng.randint(1, 6))], [self._id("v") for _ in range(self.rng.randint(1, 3))]
+        body: list[ast.stmt] = [ast.Assign(targets=[self._name(v, False)], value=self._expr(arg_names, profile, 1, False)) for v in locals_pool]
+        all_vars = arg_names + locals_pool
+        body.extend(self._stmts(all_vars, all_vars, profile, depth=1 if self.rng.random() < 0.55 else 2, in_loop=False, count=self.rng.randint(1, 3)))
+        ret: ast.expr = ast.Tuple(elts=[self._name(x) for x in self.rng.sample(all_vars, 2)], ctx=ast.Load()) if (self.rng.random() < 0.25 and len(all_vars) >= 2) else self._name(self.rng.choice(all_vars))
+        body.append(ast.Return(value=ret))
+        fn = ast.FunctionDef(name=fn_name, args=ast.arguments(posonlyargs=[], args=[ast.arg(arg=a) for a in arg_names], kwonlyargs=[], kw_defaults=[], defaults=[]), body=body, decorator_list=[], returns=None, type_comment=None)
+        primary, nasty = self._make_args(len(arg_names), profile, False), self._make_args(len(arg_names), profile, True)
+        calls = [("primary", primary), ("nasty", nasty)]
+        used = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)} & {"range", "math", "abs"}
+        shadow = self.rng.choice(sorted(used)) if (used and self.rng.random() < 0.22) else None
+        if shadow:
+            calls.append(("shadow", primary))
+        return fn, calls, shadow, profile
+
+
+def _check_inspect_invariants(info: dict[str, Any], prev: dict[str, int] | None) -> str | None:
+    if not isinstance(info.get("compiled"), bool):
+        return f"compiled not bool: {info!r}"
+    for key in ("native_ok_returns", "stock_fallbacks", "deopt_exits", "guards_in_loop"):
+        val = info.get(key, 0)
+        if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+            return f"invalid {key}={val!r}: {info!r}"
+        if prev is not None and val < prev.get(key, 0):
+            return f"counter {key} regressed {prev[key]}->{val}"
+    return None
+
+
+def _run_stateful_sequence(case_seed: int, opcode_counts: dict[str, int] | None = None) -> tuple[tuple[str, str] | None, dict[str, Any] | None]:
+    rng = random.Random(case_seed)
+    g0 = rng.choice((-3, 2, 5, 7))
+    g1 = rng.choice((1, 4, 11, -5))
+    use_loop = rng.random() < 0.55
+    mfn = rng.choice(("floor", "ceil", "fabs"))
+    loop_src = "    for i in range(3):\n        acc += i\n" if use_loop else ""
+    src = (
+        f"G_WATCH = {g0}\n"
+        f"G_UNREL = 0\n"
+        f"def f_state(a, b):\n"
+        f"    acc = a + b + G_WATCH\n"
+        f"{loop_src}"
+        f"    return acc + math.{mfn}(a)\n"
+    )
+    code = compile(src, "<stateful_fuzz>", "exec")
+    if opcode_counts is not None:
+        _collect_opcodes(code, opcode_counts)
+    arg_pool = (
+        (3, 4), (7, -2), (1.5, 2.25), (True, 2),
+        ((1 << 53) + 1, 1), (-((1 << 53) + 1), -1), ((1 << 62) - 1, 0), (-(1 << 63), 0),
+    )
+    ops = [
+        (rng.choice(("direct", "direct", "call", "mut_watch", "mut_unrel", "toggle", "reload_math")), rng.choice(arg_pool))
+        for _ in range(rng.randint(8, 12))
+    ]
+    ops.insert(0, ("direct", (3, 4)))
+    ops.append(("direct", (5, 6)))
+    explicit_call = getattr(v16, "call", None)
+
+    def _exec_seq(under_jit: bool) -> tuple[list[tuple[str, Any]], dict[str, Any] | None, str | None]:
+        ns: dict[str, Any] = {"math": math}
+        if under_jit:
+            exec(code, ns)
+        else:
+            with v16.disabled():
+                exec(code, ns)
+        fn = ns["f_state"]
+        out: list[tuple[str, Any]] = []
+        last_info: dict[str, Any] | None = None
+        prev_cnt: dict[str, int] | None = None
+        saved_math = sys.modules.get("math")
+        try:
+            for idx, (op, args) in enumerate(ops):
+                if op == "mut_watch":
+                    ns["G_WATCH"] = g1 if (idx % 2 == 0) else g0
+                elif op == "mut_unrel":
+                    ns["G_UNREL"] = idx + 100
+                elif op == "toggle" and under_jit:
+                    v16.disable()
+                    try:
+                        out.append(("val", fn(*args)))
+                    except BaseException as exc:
+                        out.append(("exc", type(exc)))
+                    v16.enable(warmup=1)
+                    continue
+                elif op == "reload_math":
+                    sys.modules.pop("math", None)
+                    gc.collect()
+                    ns["math"] = importlib.import_module("math")
+                try:
+                    use_call = under_jit and op == "call" and callable(explicit_call)
+                    res = explicit_call(fn, *args) if use_call else fn(*args)
+                    out.append(("val", res))
+                except BaseException as exc:
+                    out.append(("exc", type(exc)))
+                if under_jit and v16.is_enabled():
+                    last_info = v16.inspect(fn)
+                    err = _check_inspect_invariants(last_info, prev_cnt)
+                    if err is not None:
+                        return out, last_info, err
+                    prev_cnt = {k: int(last_info.get(k, 0)) for k in ("native_ok_returns", "stock_fallbacks", "deopt_exits", "guards_in_loop")}
+        finally:
+            if saved_math is not None:
+                sys.modules["math"] = saved_math
+            elif "math" not in sys.modules:
+                importlib.import_module("math")
+        return out, last_info, None
+
+    with v16.disabled():
+        exp_out, _, _ = _exec_seq(False)
+    got_out, info, inv_err = _exec_seq(True)
+    if inv_err is not None:
+        return ("inspect", inv_err), info
+    if len(exp_out) != len(got_out):
+        return ("len", f"stateful step count mismatch: expected={len(exp_out)} got={len(got_out)}"), info
+    for i, ((ek, ev), (gk, gv)) in enumerate(zip(exp_out, got_out, strict=True)):
+        if ek != gk:
+            return ("kind", f"stateful step#{i} expected={ek}:{ev!r} got={gk}:{gv!r}"), info
+        if ek == "val" and not _values_equal(ev, gv):
+            return ("val", f"stateful step#{i} expected={_fmt_val(ev)} got={_fmt_val(gv)}"), info
+        if ek == "exc" and ev is not gv:
+            return ("exc", f"stateful step#{i} expected=EXC({ev.__name__}) got=EXC({gv.__name__})"), info
+    return None, info
+
+
+def _build_case(base_seed: int, case_idx: int, profiles: tuple[str, ...] = ("scalar",)) -> tuple[ast.FunctionDef, list[tuple[str, tuple[Any, ...]]], str | None, str, list[ast.stmt]]:
+    cs = _case_seed(base_seed, case_idx)
+    mode = profiles[case_idx % len(profiles)]
+    if mode == "dynamic":
+        return generate_dynamic_case(cs)
+    if mode == "container":
+        return generate_container_case(cs)
+    if mode == "stateful":
+        stub = ast.parse("def f_state(a, b): return a + b").body[0]
+        assert isinstance(stub, ast.FunctionDef)
+        return stub, [("primary", (3, 4))], None, "stateful", []
+    fn_node, calls, shadow, profile = _AstGen(cs).generate()
+    return fn_node, calls, shadow, profile, []
+
+
+def _generate_case(base_seed: int, case_idx: int) -> tuple[ast.FunctionDef, list[tuple[str, tuple[Any, ...]]], str | None, str]:
+    return _build_case(base_seed, case_idx, ("scalar",))[:4]
+
+
+class _AstNormalizer(ast.NodeTransformer):
+    def __init__(self) -> None:
+        self.names: dict[str, str] = {}
+
+    def _ren(self, name: str) -> str:
+        return name if name in _KEEP_NAMES else self.names.setdefault(name, f"x{len(self.names)}")
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        node.name = "f"
+        return self.generic_visit(node)
+
+    def visit_arg(self, node: ast.arg) -> ast.AST:
+        node.arg = self._ren(node.arg)
+        return node
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        node.id = self._ren(node.id)
+        return node
+
+    def visit_Constant(self, node: ast.Constant) -> ast.AST:
+        v = node.value
+        if isinstance(v, bool):
+            return node
+        if isinstance(v, int) and v not in _KEEP_INTS:
+            return ast.Constant(value="INT")
+        if isinstance(v, float):
+            if math.isnan(v) or math.isinf(v):
+                return ast.Constant(value="NAN" if math.isnan(v) else ("INF" if v > 0 else "-INF"))
+            if v == 0.0:
+                return ast.Constant(value="-0.0" if math.copysign(1.0, v) < 0 else "0.0")
+            return node if v in _KEEP_FLOATS else ast.Constant(value="FLOAT")
+        return node
+
+
+def _failure_signature(kind: str, detail: str, shadow: str | None, shrunk: ast.FunctionDef) -> str:
+    norm = _AstNormalizer().visit(copy.deepcopy(shrunk))
+    phase = detail.split("[", 1)[1].split("]", 1)[0] if ("[" in detail and "]" in detail) else ""
+    return hashlib.sha256(f"{kind}|{phase}|{shadow or ''}|{ast.dump(norm, include_attributes=False)}".encode()).hexdigest()[:12]
+
+
+def _shrink_ast(fn_node: ast.FunctionDef, calls: list[tuple[str, tuple[Any, ...]]], shadow: str | None, eval_fn: Callable[..., Any], orig_kind: str) -> tuple[ast.FunctionDef, list[tuple[str, tuple[Any, ...]]], str | None, str]:
+    best, best_calls, best_shadow, best_msg = copy.deepcopy(fn_node), list(calls), shadow, ""
+
+    def _matches(cand: ast.FunctionDef, c_calls: list[tuple[str, tuple[Any, ...]]], c_sh: str | None) -> str | None:
+        try:
+            res, _ = eval_fn(cand, c_calls, c_sh)
+        except Exception:
+            return None
+        if res is None or res[0] != orig_kind or (orig_kind != "exc" and ("UnboundLocalError" in res[1] or "NameError" in res[1])):
+            return None
+        return res[1]
+
+    if best_shadow is not None and (m := _matches(best, [c for c in best_calls if c[0] != "shadow"], None)) is not None:
+        best_shadow, best_calls, best_msg = None, [c for c in best_calls if c[0] != "shadow"], m
+
+    def _drop_step(node: ast.AST) -> bool:
+        nonlocal best_msg
+        for attr in ("body", "orelse"):
+            stmts = getattr(node, attr, None)
+            if not isinstance(stmts, list):
+                continue
+            for i in range(len(stmts) - 1, -1, -1):
+                orig = stmts[i]
+                if (isinstance(orig, ast.Return) and node is best and i == len(stmts) - 1) or (len(stmts) == 1 and attr == "body"):
+                    continue
+                stmts.pop(i)
+                if (m := _matches(best, best_calls, best_shadow)) is not None:
+                    best_msg = m
+                    return True
+                stmts.insert(i, orig)
+                if isinstance(orig, ast.If):
+                    for br in (orig.body, orig.orelse):
+                        if not br:
+                            continue
+                        saved = list(stmts)
+                        stmts[i : i + 1] = br
+                        if (m := _matches(best, best_calls, best_shadow)) is not None:
+                            best_msg = m
+                            return True
+                        stmts[:] = saved
+            if any(_drop_step(st) for st in list(stmts)):
+                return True
+        return False
+
+    for _ in range(8):
+        if not _drop_step(best):
+            break
+    return best, best_calls, best_shadow, best_msg or (_matches(best, best_calls, best_shadow) or "")
+
+
+def _build_failure(seed: int, idx: int, profile: str, kind: str, detail: str, shadow: str | None, calls: list[tuple[str, tuple[Any, ...]]], info: dict[str, Any] | None, shrunk: ast.FunctionDef) -> dict[str, Any]:
+    snap = {k: info.get(k) for k in ("compiled", "native_ok_returns", "deopt_exits", "stock_fallbacks")} if info else None
+    return {
+        "case_idx": idx, "seed": seed, "profile": profile, "kind": kind,
+        "signature": _failure_signature(kind, detail, shadow, shrunk), "detail": detail,
+        "shadow": shadow, "calls": [(p, [_fmt_val(x) for x in a]) for p, a in calls],
+        "inspect": snap, "shrunk": ast.unparse(ast.fix_missing_locations(shrunk)),
+        "occurrences": 1, "samples": [idx], "repro": f"--seed {seed} --case {idx}",
+    }
+
+
+def _format_failure(f: dict[str, Any]) -> str:
+    extra = f", occurrences={f['occurrences']}, samples={f['samples']}" if f.get("occurrences", 1) > 1 else ""
+    if f["kind"] == "crash":
+        return f"CASE #{f['case_idx']} (seed={f['seed']}, kind=crash, sig={f['signature']}, chunk=[{f['chunk_start']}, {f['chunk_end']}){extra}, repro='{f['repro']}')\n  detail:  {f['detail']}"
+    return f"CASE #{f['case_idx']} (seed={f['seed']}, profile={f['profile']}, kind={f['kind']}, sig={f['signature']}, shadow={f['shadow']}{extra}, repro='{f['repro']}')\n  detail:  {f['detail']}\n  calls:   {f['calls']}\n  inspect: {f['inspect']}\n  shrunk:\n{f['shrunk']}"
+
+
+def _exitcode_label(exitcode: int | None) -> str:
+    if exitcode is None:
+        return "unknown"
+    if exitcode < 0:
+        try:
+            return f"signal {signal.Signals(-exitcode).name} ({exitcode})"
+        except ValueError:
+            return f"signal {-exitcode} ({exitcode})"
+    return f"exitcode {exitcode}"
+
+
+def _probe_range_worker(seed: int, start: int, end: int, profiles: tuple[str, ...] = ("scalar",)) -> None:
+    v16.enable(warmup=1)
+    for idx in range(start, end):
+        if profiles[idx % len(profiles)] == "stateful":
+            _run_stateful_sequence(_case_seed(seed, idx))
+            continue
+        fn_node, calls, shadow, _, setup_stmts = _build_case(seed, idx, profiles)
+        _eval_case(fn_node, calls, shadow, setup_stmts=setup_stmts)
+
+
+def _probe_exits_nonzero(ctx: Any, target: Callable[..., Any], args: tuple[Any, ...]) -> int | None:
+    proc = ctx.Process(target=target, args=args)
+    proc.start()
+    proc.join()
+    return None if proc.exitcode == 0 else proc.exitcode
+
+
+def _isolate_crash(seed: int, candidate_chunks: list[tuple[int, int]], ctx: Any, probe_target: Callable[..., Any] = _probe_range_worker, profiles: tuple[str, ...] = ("scalar",)) -> list[dict[str, Any]]:
+    crashes: list[dict[str, Any]] = []
+    extra = (profiles,) if probe_target is _probe_range_worker else ()
+    for start, end in candidate_chunks:
+        if start >= end or (rc := _probe_exits_nonzero(ctx, probe_target, (seed, start, end) + extra)) is None:
+            continue
+        lo, hi = start, end
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if (left_rc := _probe_exits_nonzero(ctx, probe_target, (seed, lo, mid) + extra)) is not None:
+                hi, rc = mid, left_rc
+            else:
+                lo = mid
+        crashes.append({
+            "case_idx": lo, "seed": seed, "profile": "unknown", "kind": "crash",
+            "signature": f"crash-{rc}", "detail": f"worker crashed with {_exitcode_label(rc)} inside chunk [{start}, {end})",
+            "chunk_start": start, "chunk_end": end, "exitcode": rc,
+            "occurrences": 1, "samples": [lo], "repro": f"--seed {seed} --case {lo}",
+        })
+    return crashes
+
+
+def _worker_init(seed: int, profiles: tuple[str, ...]) -> None:
+    global _WORKER_SEED, _WORKER_PROFILES
+    _WORKER_SEED, _WORKER_PROFILES = seed, profiles
+    v16.enable(warmup=1)
+
+
+def _run_chunk(start: int, end: int, seed: int, max_failures: int, dedup: bool, profiles: tuple[str, ...] = ("scalar",)) -> dict[str, Any]:
+    compiled, executed, total_failures = 0, 0, 0
+    failures: list[dict[str, Any]] = []
+    seen: dict[str, int] = {}
+    opcodes: dict[str, int] = {}
+    for idx in range(start, end):
+        mode = profiles[idx % len(profiles)]
+        if mode == "stateful":
+            mismatch, info = _run_stateful_sequence(_case_seed(seed, idx), opcode_counts=opcodes)
+            fn_node, calls, shadow, profile, setup_stmts = _build_case(seed, idx, profiles)
+        else:
+            fn_node, calls, shadow, profile, setup_stmts = _build_case(seed, idx, profiles)
+            mismatch, info = _eval_case(fn_node, calls, shadow, setup_stmts=setup_stmts, opcode_counts=opcodes)
+        executed += 1
+        if info and info.get("compiled") is True and info.get("native_ok_returns", 0) > 0:
+            compiled += 1
+        if mismatch is not None:
+            total_failures += 1
+            if mode == "stateful":
+                shrunk, s_calls, s_sh, s_msg = fn_node, calls, None, mismatch[1]
+            else:
+                ev = (lambda cand, c_calls, c_sh, _s=setup_stmts: _eval_case(cand, c_calls, c_sh, setup_stmts=_s)) if setup_stmts else _eval_case
+                shrunk, s_calls, s_sh, s_msg = _shrink_ast(fn_node, calls, shadow, ev, mismatch[0])
+            rec = _build_failure(seed, idx, profile, mismatch[0], s_msg or mismatch[1], s_sh, s_calls, info, shrunk)
+            if dedup:
+                if (pos := seen.get(rec["signature"])) is not None:
+                    failures[pos]["occurrences"] += 1
+                    if len(failures[pos]["samples"]) < 5:
+                        failures[pos]["samples"].append(idx)
+                    continue
+                seen[rec["signature"]] = len(failures)
+            failures.append(rec)
+            if max_failures > 0 and len(failures) >= max_failures:
+                break
+    return {"start": start, "end": end, "executed": executed, "compiled": compiled, "total_failures": total_failures, "failures": failures, "opcodes": opcodes}
+
+
+def _run_chunk_entry(args: tuple[int, int, int, bool]) -> dict[str, Any]:
+    return _run_chunk(args[0], args[1], _WORKER_SEED, args[2], args[3], _WORKER_PROFILES)
+
+
+def _resolve_workers(requested: int, count: int) -> int:
+    if requested < 0:
+        raise ValueError("workers must be >= 0")
+    if requested > 0:
+        return max(1, min(requested, max(1, count)))
+    return 1 if count < 250 else max(1, min(os.cpu_count() or 1, 16))
+
+
+def _resolve_chunk_size(requested: int, count: int, workers: int) -> int:
+    if requested > 0:
+        return requested
+    if workers <= 1:
+        return max(1, count)
+    auto = max(50, min(500, count // max(1, workers * 4)))
+    return max(1, min(auto, (count + workers - 1) // workers))
+
+
+def _merge_failures(acc: list[dict[str, Any]], seen: dict[str, int], incoming: list[dict[str, Any]], dedup: bool, max_failures: int) -> bool:
+    for rec in incoming:
+        if dedup and (pos := seen.get(rec["signature"])) is not None:
+            acc[pos]["occurrences"] += rec.get("occurrences", 1)
+            for s_idx in rec.get("samples", [rec["case_idx"]]):
+                if len(acc[pos]["samples"]) < 5 and s_idx not in acc[pos]["samples"]:
+                    acc[pos]["samples"].append(s_idx)
+            continue
+        if max_failures > 0 and len(acc) >= max_failures:
+            return True
+        if dedup:
+            seen[rec["signature"]] = len(acc)
+        acc.append(rec)
+    return max_failures > 0 and len(acc) >= max_failures
+
+
+def _build_summary(seed: int, count: int, executed: int, workers: int, chunk_size: int, compiled: int, elapsed: float, dedup: bool, timed_out: bool, crashed: bool, total_failures: int, records: list[dict[str, Any]], profiles: tuple[str, ...] = ("scalar",), opcodes: dict[str, int] | None = None) -> dict[str, Any]:
+    op_map = opcodes or {}
+    covered = sorted(op_map)
+    missing = sorted(_BASE_OPCODES - set(covered))
+    top = sorted(op_map.items(), key=lambda kv: (-kv[1], kv[0]))[:20]
+    return {
+        "seed": seed, "count": count, "executed": executed, "workers": workers, "chunk_size": chunk_size,
+        "profiles": list(profiles), "compiled": compiled, "compiled_pct": (100.0 * compiled / executed) if executed else 0.0,
+        "elapsed_s": elapsed, "cases_per_s": (executed / elapsed) if elapsed > 0 else 0.0,
+        "opcodes_covered": len(covered), "opcodes_total": len(_BASE_OPCODES),
+        "opcodes_top": top, "opcodes_missing": missing[:30],
+        "dedup": dedup, "timed_out": timed_out, "crashed": crashed, "total_failures": total_failures,
+        "failure_records": records, "failures": [_format_failure(f) for f in records],
+    }
+
+
+def _merge_opcodes(acc: dict[str, int], incoming: dict[str, int]) -> None:
+    for op, n in incoming.items():
+        acc[op] = acc.get(op, 0) + n
+
+
+def run_single_case(seed: int, case_idx: int, profiles: str | tuple[str, ...] = ("scalar",)) -> dict[str, Any]:
+    t0 = time.monotonic()
+    prof_t = _parse_profiles(profiles)
+    v16.enable(warmup=1)
+    mode = prof_t[case_idx % len(prof_t)]
+    opcodes: dict[str, int] = {}
+    if mode == "stateful":
+        mismatch, info = _run_stateful_sequence(_case_seed(seed, case_idx), opcode_counts=opcodes)
+        fn_node, calls, shadow, profile, setup_stmts = _build_case(seed, case_idx, prof_t)
+    else:
+        fn_node, calls, shadow, profile, setup_stmts = _build_case(seed, case_idx, prof_t)
+        mismatch, info = _eval_case(fn_node, calls, shadow, setup_stmts=setup_stmts, opcode_counts=opcodes)
+    compiled = int(bool(info and info.get("compiled") is True and info.get("native_ok_returns", 0) > 0))
+    records: list[dict[str, Any]] = []
+    if mismatch is not None:
+        if mode == "stateful":
+            shrunk, s_calls, s_sh, s_msg = fn_node, calls, None, mismatch[1]
+        else:
+            ev = (lambda cand, c_calls, c_sh, _s=setup_stmts: _eval_case(cand, c_calls, c_sh, setup_stmts=_s)) if setup_stmts else _eval_case
+            shrunk, s_calls, s_sh, s_msg = _shrink_ast(fn_node, calls, shadow, ev, mismatch[0])
+        records.append(_build_failure(seed, case_idx, profile, mismatch[0], s_msg or mismatch[1], s_sh, s_calls, info, shrunk))
+    return _build_summary(seed, 1, 1, 1, 1, compiled, time.monotonic() - t0, False, False, False, len(records), records, prof_t, opcodes)
+
+
+def run_fuzz_campaign(
+    seed: int = DEFAULT_SEED,
+    count: int = DEFAULT_COUNT,
+    workers: int = DEFAULT_WORKERS,
+    chunk_size: int = 0,
+    max_failures: int = DEFAULT_MAX_FAILURES,
+    time_budget: float | None = None,
+    dedup: bool = False,
+    profiles: str | tuple[str, ...] = ("scalar",),
+) -> dict[str, Any]:
+    t0 = time.monotonic()
+    prof_t = _parse_profiles(profiles)
+    deadline = (t0 + time_budget) if (time_budget is not None and time_budget > 0) else None
+    eff_workers = _resolve_workers(workers, count)
+    eff_chunk = _resolve_chunk_size(chunk_size, count, eff_workers)
+    remaining = [(s, min(s + eff_chunk, count)) for s in range(0, count, eff_chunk)]
+
+    executed, compiled, total_failures, restarts = 0, 0, 0, 0
+    records: list[dict[str, Any]] = []
+    seen: dict[str, int] = {}
+    opcodes: dict[str, int] = {}
+    timed_out, crashed = False, False
+
+    if eff_workers <= 1:
+        v16.enable(warmup=1)
+        for start, end in remaining:
+            if deadline is not None and time.monotonic() >= deadline:
+                timed_out = True
+                break
+            r = _run_chunk(start, end, seed, max_failures, dedup, prof_t)
+            executed += r["executed"]
+            compiled += r["compiled"]
+            total_failures += r["total_failures"]
+            _merge_opcodes(opcodes, r["opcodes"])
+            if _merge_failures(records, seen, r["failures"], dedup, max_failures):
+                break
+    else:
+        ctx = multiprocessing.get_context("spawn")
+        stop = False
+        while not stop and remaining:
+            if deadline is not None and time.monotonic() >= deadline:
+                timed_out = True
+                break
+            chunks = remaining
+            remaining = []
+            next_submit, next_commit = 0, 0
+            pending: dict[concurrent.futures.Future[dict[str, Any]], tuple[int, int, int]] = {}
+            ready: dict[int, dict[str, Any]] = {}
+            pool: concurrent.futures.ProcessPoolExecutor | None = concurrent.futures.ProcessPoolExecutor(
+                max_workers=eff_workers, mp_context=ctx, initializer=_worker_init, initargs=(seed, prof_t)
+            )
+            try:
+                while not stop and (next_submit < len(chunks) or pending):
+                    while not stop and next_submit < len(chunks) and len(pending) < eff_workers * 2:
+                        if deadline is not None and time.monotonic() >= deadline:
+                            timed_out, stop = True, True
+                            break
+                        s, e = chunks[next_submit]
+                        pending[pool.submit(_run_chunk_entry, (s, e, max_failures, dedup))] = (next_submit, s, e)
+                        next_submit += 1
+                    if not pending:
+                        break
+                    wait_to = max(0.0, deadline - time.monotonic()) if deadline is not None else None
+                    done, _ = concurrent.futures.wait(pending, timeout=wait_to, return_when=concurrent.futures.FIRST_COMPLETED)
+                    if not done:
+                        timed_out, stop = True, True
+                        break
+                    for fut in done:
+                        cidx, _, _ = pending[fut]
+                        res_fut = fut.result()
+                        pending.pop(fut)
+                        ready[cidx] = res_fut
+                    while next_commit in ready:
+                        r = ready.pop(next_commit)
+                        executed += r["executed"]
+                        compiled += r["compiled"]
+                        total_failures += r["total_failures"]
+                        _merge_opcodes(opcodes, r["opcodes"])
+                        next_commit += 1
+                        if _merge_failures(records, seen, r["failures"], dedup, max_failures):
+                            stop = True
+                            break
+            except concurrent.futures.process.BrokenProcessPool:
+                crashed = True
+                restarts += 1
+                # Drain any already-finished chunks before isolating the crashing range(s).
+                for fut in list(pending):
+                    if fut.done() and not fut.cancelled() and fut.exception() is None:
+                        cidx, _, _ = pending.pop(fut)
+                        ready[cidx] = fut.result()
+                for cidx in sorted(ready):
+                    r = ready.pop(cidx)
+                    executed += r["executed"]
+                    compiled += r["compiled"]
+                    total_failures += r["total_failures"]
+                    _merge_opcodes(opcodes, r["opcodes"])
+                    if _merge_failures(records, seen, r["failures"], dedup, max_failures):
+                        stop = True
+                        break
+                suspects = [(s, e) for _, s, e in sorted(pending.values())]
+                pool.shutdown(wait=False, cancel_futures=True)
+                pool = None
+                isolated = _isolate_crash(seed, suspects, ctx, profiles=prof_t)
+                crash_map = {(c["chunk_start"], c["chunk_end"]): c["case_idx"] for c in isolated}
+                if not isolated:
+                    s0, e0 = suspects[0] if suspects else (0, count)
+                    isolated = [{
+                        "case_idx": s0, "seed": seed, "profile": "unknown", "kind": "crash",
+                        "signature": "crash-pool", "detail": f"BrokenProcessPool with suspect chunks {suspects}",
+                        "chunk_start": s0, "chunk_end": e0, "exitcode": None, "occurrences": 1,
+                        "samples": [s0], "repro": f"--seed {seed} --case {s0}",
+                    }]
+                    stop = True
+                total_failures += len(isolated)
+                if _merge_failures(records, seen, isolated, dedup, max_failures) or restarts >= MAX_CRASH_RESTARTS:
+                    stop = True
+                if not stop:
+                    # Skip isolated crashing case(s) and resume unexecuted subranges + unsubmitted chunks.
+                    for s, e in suspects:
+                        if (ci := crash_map.get((s, e))) is not None:
+                            executed += 1
+                            if s < ci:
+                                remaining.append((s, ci))
+                            if ci + 1 < e:
+                                remaining.append((ci + 1, e))
+                        else:
+                            remaining.append((s, e))
+                    remaining.extend(chunks[next_submit:])
+                    remaining.sort()
+            finally:
+                if pool is not None:
+                    pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
+
+    return _build_summary(seed, count, executed, eff_workers, eff_chunk, compiled, time.monotonic() - t0, dedup, timed_out, crashed, total_failures, records, prof_t, opcodes)
+
+
+def _env_float(name: str) -> float | None:
+    raw = os.environ.get(name, "").strip()
+    return float(raw) if raw else None
+
+
+def _write_json(path: str, res: dict[str, Any]) -> None:
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(res, fh, indent=2)
+
+
+def _print_summary(res: dict[str, Any]) -> None:
+    extra = f" total_failures={res['total_failures']}" if res["dedup"] else ""
+    flags = (" [TIMED_OUT]" if res["timed_out"] else "") + (" [CRASHED]" if res["crashed"] else "")
+    profs = ",".join(res.get("profiles", ("scalar",)))
+    op_cov = f" opcodes_covered={res.get('opcodes_covered', 0)}/{res.get('opcodes_total', len(_BASE_OPCODES))}"
+    print(f"[diff_fuzzer] seed={res['seed']} profiles={profs} executed={res['executed']}/{res['count']} workers={res['workers']} compiled={res['compiled']} ({res['compiled_pct']:.1f}%) elapsed={res['elapsed_s']:.2f}s rate={res['cases_per_s']:.0f} cases/s{op_cov} failures={len(res['failures'])}{extra}{flags}")
+
+
+def _crash_probe_selftest(seed: int, start: int, end: int) -> None:
+    if start <= seed < end:
+        os._exit(139)
+
+
+class DiffFuzzerTests(unittest.TestCase):
+    def test_oracle_and_shrinker_self_test(self) -> None:
+        self.assertFalse(_values_equal(True, 1))
+        self.assertFalse(_values_equal(-0.0, 0.0))
+        self.assertTrue(_values_equal(float("nan"), float("nan")))
+        self.assertFalse(_values_equal(float("nan"), 0.0))
+        self.assertIsNotNone(_compare_runs([("primary", ("exc", ZeroDivisionError))], [("primary", ("exc", ValueError))], [], []))
+        self.assertIsNotNone(_compare_runs([("primary", ("val", 1))], [("primary", ("val", 1))], [("primary.arg[0]", 3, 4)], []))
+        fn_node = ast.parse("def f_bad(x):\n a=x+1\n b=a+2\n c=b+3\n d=x*2\n e=d-4\n f=e+5\n g=x+99\n return g\n").body[0]
+        assert isinstance(fn_node, ast.FunctionDef)
+        def _fake(cand: ast.FunctionDef, c_calls: list[tuple[str, tuple[Any, ...]]], _sh: str | None) -> tuple[tuple[str, str] | None, None]:
+            exp = _compile_fn(cand, under_jit=False)[0](*c_calls[0][1])
+            return _compare_runs([("primary", ("val", exp))], [("primary", ("val", exp + 1 if exp == 106 else exp))], [], []), None
+        shrunk, _, _, msg = _shrink_ast(fn_node, [("primary", (7,))], None, _fake, "val")
+        self.assertLessEqual(len(shrunk.body), 2, ast.unparse(ast.fix_missing_locations(shrunk)))
+        self.assertIn("106", msg)
+        a = [(ast.dump(f), c, s, p) for i in (0, 7, 42, 999) for f, c, s, p in [_generate_case(DEFAULT_SEED, i)]]
+        b = [(ast.dump(f), c, s, p) for i in (999, 7, 42, 0) for f, c, s, p in [_generate_case(DEFAULT_SEED, i)]]
+        self.assertEqual(dict(zip((0, 7, 42, 999), a)), dict(zip((999, 7, 42, 0), b)))
+        r1 = run_fuzz_campaign(seed=DEFAULT_SEED, count=60, workers=1, chunk_size=20, max_failures=5)
+        r2 = run_fuzz_campaign(seed=DEFAULT_SEED, count=60, workers=2, chunk_size=20, max_failures=5)
+        self.assertEqual((r1["executed"], r1["compiled"], r1["failures"]), (r2["executed"], r2["compiled"], r2["failures"]))
+        s1 = _failure_signature("val", "call#0[primary] a", None, ast.parse("def f_a(p): return p + 7").body[0])  # type: ignore[arg-type]
+        s2 = _failure_signature("val", "call#0[primary] b", None, ast.parse("def f_b(q): return q + 9").body[0])  # type: ignore[arg-type]
+        self.assertEqual(s1, s2)
+        found = _isolate_crash(13, [(0, 10), (10, 20)], multiprocessing.get_context("spawn"), probe_target=_crash_probe_selftest)
+        self.assertEqual((len(found), found[0]["case_idx"]), (1, 13))
+        self.assertIn("--seed 13 --case 13", found[0]["repro"])
+
+    def test_dynamic_and_container_profiles(self) -> None:
+        res = run_fuzz_campaign(
+            seed=DEFAULT_SEED,
+            count=60,
+            workers=1,
+            max_failures=5,
+            dedup=True,
+            profiles=("dynamic", "container"),
+        )
+        _print_summary(res)
+        self.assertFalse(res["failures"], "Dynamic/container fuzzer caught mismatch(es):\n\n" + "\n\n".join(res["failures"]))
+        self.assertGreater(res["opcodes_covered"], 40, f"Low opcode coverage: {res['opcodes_covered']}")
+
+    def test_math_int_boundary_profile(self) -> None:
+        boundary_vals = ((1 << 53) + 1, -((1 << 53) + 1), (1 << 62) - 1, -(1 << 63), True, False)
+        for mfn in MATH_INT_UNARY:
+            ns_ref: dict[str, Any] = {"math": math}
+            ns_jit: dict[str, Any] = {"math": math}
+            src = f"def f_math_int(x):\n    return math.{mfn}(x)\n"
+            with v16.disabled():
+                exec(src, ns_ref)
+            v16.enable(warmup=1)
+            exec(src, ns_jit)
+            f_ref, f_jit = ns_ref["f_math_int"], ns_jit["f_math_int"]
+            for val in boundary_vals:
+                for _ in range(2):
+                    try:
+                        exp: tuple[str, Any] = ("val", f_ref(val))
+                    except BaseException as exc:
+                        exp = ("exc", type(exc))
+                    try:
+                        got: tuple[str, Any] = ("val", f_jit(val))
+                    except BaseException as exc:
+                        got = ("exc", type(exc))
+                    self.assertEqual(exp[0], got[0], f"math.{mfn}({val!r}) kind mismatch: {exp} vs {got}")
+                    if exp[0] == "val":
+                        self.assertTrue(_values_equal(exp[1], got[1]), f"math.{mfn}({val!r}) value mismatch: {_fmt_val(exp[1])} vs {_fmt_val(got[1])}")
+                    else:
+                        self.assertIs(exp[1], got[1], f"math.{mfn}({val!r}) exc mismatch: {exp[1]} vs {got[1]}")
+
+    def test_stateful_profile(self) -> None:
+        res = run_fuzz_campaign(
+            seed=DEFAULT_SEED,
+            count=24,
+            workers=1,
+            max_failures=5,
+            dedup=True,
+            profiles=("stateful",),
+        )
+        _print_summary(res)
+        self.assertFalse(res["failures"], "Stateful fuzzer caught mismatch(es):\n\n" + "\n\n".join(res["failures"]))
+
+    def test_differential_fuzz_campaign(self) -> None:
+        global _LAST_RESULT
+        prof_t = _parse_profiles(os.environ.get("V16_FUZZ_PROFILES", DEFAULT_PROFILES))
+        res = run_fuzz_campaign(
+            seed=int(os.environ.get("V16_FUZZ_SEED", str(DEFAULT_SEED))),
+            count=int(os.environ.get("V16_FUZZ_COUNT", str(DEFAULT_COUNT))),
+            workers=int(os.environ.get("V16_FUZZ_WORKERS", str(DEFAULT_WORKERS))),
+            chunk_size=int(os.environ.get("V16_FUZZ_CHUNK_SIZE", "0")),
+            max_failures=int(os.environ.get("V16_FUZZ_MAX_FAILURES", str(DEFAULT_MAX_FAILURES))),
+            time_budget=_env_float("V16_FUZZ_TIME_BUDGET"),
+            dedup=os.environ.get("V16_FUZZ_DEDUP", "0") == "1",
+            profiles=prof_t,
+        )
+        _LAST_RESULT = res
+        _print_summary(res)
+        self.assertFalse(res["failures"], "Differential fuzzer caught mismatch(es):\n\n" + "\n\n".join(res["failures"]))
+        if prof_t == ("scalar",):
+            self.assertGreaterEqual(res["compiled_pct"], MIN_COMPILED_PCT, f"Native compile rate {res['compiled_pct']:.1f}% < {MIN_COMPILED_PCT}%")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="V16 Differential Python 3.15 AST Fuzzer")
+    parser.add_argument("--seed", type=int, default=int(os.environ.get("V16_FUZZ_SEED", str(DEFAULT_SEED))))
+    parser.add_argument("--count", type=int, default=DEFAULT_COUNT)
+    parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
+    parser.add_argument("--chunk-size", type=int, default=0)
+    parser.add_argument("--max-failures", type=int, default=DEFAULT_MAX_FAILURES)
+    parser.add_argument("--time-budget", type=float, default=_env_float("V16_FUZZ_TIME_BUDGET"))
+    parser.add_argument("--profiles", type=str, default=DEFAULT_PROFILES, help="scalar, dynamic, container, stateful, all, or comma-separated")
+    parser.add_argument("--case", type=int, default=None, help="Run and shrink a single case index")
+    parser.add_argument("--dedup", action="store_true", help="Deduplicate failures by normalized shrunk AST signature")
+    parser.add_argument("--json-out", type=str, default=None, help="Write JSON campaign summary to path")
+    parser.add_argument("--verbose", action="store_true")
+    args, _ = parser.parse_known_args()
+    prof_t = _parse_profiles(args.profiles)
+    if args.case is not None:
+        res = run_single_case(args.seed, args.case, prof_t)
+        _print_summary(res)
+        if res["failures"]:
+            print("\n\n".join(res["failures"]))
+        if args.json_out:
+            _write_json(args.json_out, res)
+        return 0 if not res["failures"] else 1
+    os.environ["V16_FUZZ_SEED"], os.environ["V16_FUZZ_COUNT"] = str(args.seed), str(args.count)
+    os.environ["V16_FUZZ_WORKERS"], os.environ["V16_FUZZ_CHUNK_SIZE"] = str(args.workers), str(args.chunk_size)
+    os.environ["V16_FUZZ_MAX_FAILURES"], os.environ["V16_FUZZ_DEDUP"] = str(args.max_failures), ("1" if args.dedup else "0")
+    os.environ["V16_FUZZ_PROFILES"] = ",".join(prof_t)
+    if args.time_budget is not None:
+        os.environ["V16_FUZZ_TIME_BUDGET"] = str(args.time_budget)
+    else:
+        os.environ.pop("V16_FUZZ_TIME_BUDGET", None)
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(DiffFuzzerTests)
+    ok = unittest.TextTestRunner(verbosity=2 if args.verbose else 1).run(suite).wasSuccessful()
+    if args.json_out and _LAST_RESULT is not None:
+        _write_json(args.json_out, _LAST_RESULT)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

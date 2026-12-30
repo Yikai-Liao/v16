@@ -1,44 +1,33 @@
 # Engine architecture
 
-V16 is organized into two C++20 layers with a strict one-way dependency boundary (`_v16` -> `v16_substrate`) and a thin Python package (`python/v16/`) providing the public API, CLI, and debugging surface.
+V16 is a pure-Rust workspace plus a thin C11 CPython island, with `python/v16/` as the package shell and `maturin` as the PEP 517/660 build backend. Boundaries and ceilings are enforced by [`policy.toml`](../../policy.toml), [`clippy.toml`](../../clippy.toml), and `tools/repo_guard.py`.
 
-```
-python/v16/          Public API, v16.verify(), CLI, v16.debug bisector
-      │
-      ▼
-cpp/src/v16/         CPython 3.15+ extension (_v16): PEP 523/659/649,
-cpp/include/v16/     FlatSSA, 4-way PICs, watchers, vectorcall binding
-      │
-      ▼  (strict zero-<Python.h> boundary enforced by policy.toml)
-cpp/src/substrate/   v16_substrate static library: Unified64 IR, RegAlloc,
-cpp/include/substrate/ ARM64/x86_64 emitters, W^X ExecutablePool, Highway,
-                     dct8::lexical_arena, unipar integration
+## Rust 5-crate DAG & `unsafe` fence
+
+```text
+v16-macros -> v16-ir -> v16-codegen -> v16-py <- v16-codepool
 ```
 
-## Layer 1: `v16_substrate` (language-neutral native backend)
+- **Pure crates (`#![forbid(unsafe_code)]`)**: `v16-macros` (IR proc-macros), `v16-ir` (7-op orthogonal PrimIR graph, verifier, oracle), `v16-codegen` (`TargetIsa`, `regalloc2`, `asmkit-rs`, `x86_64`/`aarch64` emitters).
+- **Capped `unsafe` crates**: `v16-codepool` (W^X slabs, `.eh_frame`, symbol table) and `v16-py` (`_v16` cdylib exporting `PyInit__v16`), ratcheted by `max_unsafe_codepool` and `max_unsafe_py` in `bench/ratchet.json`.
 
-`v16_substrate` (`cpp/include/substrate/`, `cpp/src/substrate/`) has zero dependency on `<Python.h>` or CPython internals.
+## PyO3 + C11 island hybrid boundary
 
-- **`Unified64` Machine IR (`mach_ir.hpp`)**: Fixed-form 64-bit machine IR (`MachOp`, `MachInst`, `ConstPoolEntry`) with typed `FrameSlot` scratch allocation (including `PY_VECTORCALL_ARGUMENTS_OFFSET` staging) and pre-codegen structural verification (`verify_mach_program`).
-- **Register allocation (`reg_alloc.hpp`)**: Backward-loop-aware linear scan allocator separating integer and floating-point register banks and tracking live caller-saved registers across call sites.
-- **Symmetric dual-ISA emitters (`emit_arm64.cpp`, `emit_x86_64.cpp`)**: Lower every `MachOp` identically to AArch64 and x86-64 machine code with PC-relative constant pools, frame-pointer preservation, and zero `nop` padding instructions. Both backends can always run dry-run emission on any host for cross-ISA verification.
-- **W^X code memory (`executable_pool.hpp`, `executable_pool.cpp`)**: Allocates and manages executable pages using `MAP_JIT` + `pthread_jit_write_protect_np` on macOS ARM64 and `mprotect` RW/RX transitions on Linux, flushing the instruction cache before handing out `ExecutableCodeHandle` pointers.
-- **Google Highway SIMD micro-kernels (`tile_kernels.cpp`, `simd_witness.hpp`)**:
-  - Hand-written L1-tiled Highway micro-kernels (`sum_f64`, `dot_f64`, `scale_bias_f64`, SWAR+SIMD `count_byte_u8`, 128-bit `VQSort` `stable_argsort`) dispatched via `HostSimdWitness` (`HWY_DYNAMIC_DISPATCH`).
-- **Bedrock runtime hooks (`arch_traits.cpp`, `bedrock_hooks.hpp`, `diag_ledger.cpp`)**: Integrates [`dct8::lexical_arena`](https://github.com/Yikai-Liao/dct8) (4 GiB virtual cage with 1-ALU `in_cage(ptr)` check and 1-store LIFO rewind), [`unipar`](https://github.com/Yikai-Liao/unipar) work-stealing tasks, and the diagnostic/bailout flight recorder (`diag_ledger`).
+- **Cold / control plane (`enable`, `disable`, `inspect`, `compile_dry_run`, `abi_layout`, debug controls)**: buy `pyo3 0.30` (`Python<'py>`, `Bound<'py, T>`, `PyResult<T>`, `#[pymodule(gil_used = false)]`, `#[pyfunction]`).
+- **Hot `vectorcall` path**: direct `pyo3::ffi` plus C11 island unboxers (zero PyO3 wrapper overhead); every `#[no_mangle] extern "C" fn` wraps its body in `ffi_guard!` (or marks `// FFI_NO_PANIC_PURE_C`).
+- **Multi-version CPython (`3.12`–`3.15` / `3.13t`–`3.15t`) isolation**:
+  - Stable ABI header `crates/v16-py/c_island/v16_py_island.h`: `V16CanonicalOp`, `caps` bitmask, and field-by-field ABI parity check.
+  - One C11 TU per minor version (`c_island/py315.c`; later `py312.c`–`py314.c`), selected by `build.rs` via `pyo3-build-config`. `-DPy_BUILD_CORE=1` is passed **only** to that TU.
+  - Safe Rust facade `crates/v16-py/src/island.rs` binds C11 symbols to `pyo3::Python<'py>` (`!Send + !Sync` `ThreadEvalBreaker<'py>`, `CodeIter<'py>`). `lifter.rs`, `v16-ir`, and `v16-codegen` stay 100% version-agnostic.
 
-## Layer 2: `_v16` (CPython 3.15+ compiler)
+## Rust idiom conventions
 
-`_v16` (`cpp/include/v16/`, `cpp/src/v16/`) bridges CPython 3.15+ bytecode and object semantics onto `v16_substrate`.
+Enforced mechanically by `tools/repo_guard.py` (Traps 1–16) and [`clippy.toml`](../../clippy.toml):
 
-- **Warmup and promotion (`v16_module.cpp`)**: Hooks CPython's PEP 523 frame evaluation during warmup to observe call frequency and PEP 659 adaptive inline caches. Once compiled and confirmed profitable (`is_profitable_native_unit`), binds `PyFunction_SetVectorcall` directly to `CompiledPyUnit::exec_handle` so steady-state calls skip `_PyInterpreterFrame` allocation.
-- **Bytecode analysis and `FlatSSA` (`analysis.hpp`, `ssa_values.hpp`, `flat_ssa.hpp`, `flat_ssa.cpp`, `mixed_compiler.hpp`)**: Decodes CPython 3.15 bytecode through `rt::for_each_bytecode`, combines PEP 649/749 type-hint priors (`extract_param_hints`) with observed runtime types, builds compact 16-byte `FlatSsaInst` streams, performs scalar/unboxed lowering, and emits `Unified64` IR.
-- **Loop and recursion passes (`tiled_loops.hpp`, `unboxed_recursion.hpp`)**: Recognizes PEP 3118 contiguous buffer reductions/elementwise loops for L1-tiled Highway micro-kernels, and generates dual-entry unboxed self-recursion (`inner_exec`) to avoid boxing on recursive calls.
-- **Polymorphic inline caches (`flat_ssa.hpp`, `py_runtime.hpp`)**:
-  - `AttrPicSite` (4-way cache, 64-byte aligned): caches `(PyTypeObject*, tp_version_tag)` to byte offsets for `Py_TPFLAGS_INLINE_VALUES` heap instances and fixed `__slots__` descriptors, with an inline fast path for slot 0.
-  - `MethPicSite` (4-way cache, 64-byte aligned): maps `(Py_TYPE(self), tp_version_tag)` directly to the resolved `PyFunctionObject*` and, when compiled, its native `JitNativeEntryFn` + watcher epoch pointers, bypassing MRO lookup and CPython frame trampolines.
-- **Watcher invalidation (`v16_module.cpp`, `py_runtime.hpp`)**: Subscribes to `PyDict_AddWatcher`, `PyType_AddWatcher`, and `PyFunction_AddWatcher` so dynamic mutations bump atomic epochs and immediately invalidate affected native entries or inline caches.
+- **Namespaces over C prefixes**: no `v16_` prefix on Rust `macro_rules!` or `#[proc_macro*]` functions (use `v16_macros::define_ops!`, `pyo3::pyfunction`).
+- **Collections**: prefer `stria::FlatMap`/`FlatSet` (or `BTreeMap`/`BTreeSet` when ordered) over `std::collections::HashMap`/`HashSet`.
+- **Version fence**: zero `#if`/`#ifdef PY_VERSION_HEX` in `c_island/*.c`; zero `internal/pycore_` includes outside `c_island/`; zero raw opcode/version symbols in pure compiler/runtime crates.
+- **FFI encapsulation**: only `crates/v16-py/src/island.rs` may declare `extern "C"` `fn v16_*`.
+- **Targets & runtime deps**: 64-bit targets only (`x86_64`/`aarch64`, future `riscv64`/`loongarch64`; 32-bit rejected via `compile_error!`). No `mimalloc`, disk `.v16cache`, or `z3-sys` in Cargo.
 
-## Handwritten Core Engine SLOC
-
-Foundry tracks handwritten Core Engine Production SLOC (`bun run --silent tools code HEAD --text`) over `cpp/include/substrate/**/*.hpp`, `cpp/src/substrate/**/*.{cpp,hpp}`, `cpp/include/v16/**/*.hpp`, and `cpp/src/v16/**/*.{cpp,hpp}`, excluding the thin Python wrapper (`python/v16/`). The authoritative scope is defined in [`policy.toml`](../../policy.toml).
+Semantics, refcounts, and deopt contracts live in [conformance/semantics.md](../../conformance/semantics.md). Core SLOC scope: [`policy.toml`](../../policy.toml) (`tools/repo_guard.py --sloc`).

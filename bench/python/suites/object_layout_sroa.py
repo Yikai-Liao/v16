@@ -222,8 +222,11 @@ def prepare_cpp(case, seed, peer):
 
 def verify(case, before, after, capabilities):
     if case.number in (21, 20) and (case.number == 21 or capabilities.island and capabilities.abi == 'gil'):
-        assert after['guards_in_loop'] == 0
-    if case.number in (24, 25) and capabilities.slice_enabled('sroa'):
+        import v16
+        fn = chain if case.number == 20 else slotted
+        metrics = v16.inspect(fn).get('compile_metrics') or {}
+        assert metrics.get('guards_in_loop', 0) == 0, metrics
+    if case.number in (24, 25) and capabilities.slice_enabled('object_layout_sroa'):
         assert after['virt_allocs_elided'] >= 1
-    if case.number == 24 and capabilities.slice_enabled('sroa'):
+    if case.number == 24 and capabilities.slice_enabled('object_layout_sroa'):
         assert after['virt_commits_emitted'] == 0

@@ -1,8 +1,30 @@
 # SPDX-License-Identifier: MIT
 import array
 import gc
+import struct
 import sys
 import threading
+
+
+class _StdlibCExtPeer:
+    """Thread-safe stdlib C-extension PEP 3118 fallback when optional C++ `_bench_ref` is absent."""
+
+    @staticmethod
+    def c_boundary_mix_window(buf, start, count, acc):
+        with memoryview(buf) as view:
+            n = len(view)
+            if start >= n:
+                return acc
+            end = min(n, start + count)
+            u = acc & 0xFFFFFFFFFFFFFFFF
+            with view[start:end] as sub:
+                for (x,) in struct.iter_unpack('@q', sub):
+                    u = (
+                        u * 6364136223846793005
+                        + (x & 0xFFFFFFFFFFFFFFFF)
+                        + 1442695040888963407
+                    ) & 0x7FFFFFFFFFFFFFFF
+            return u
 
 
 class Node:
@@ -23,8 +45,11 @@ def caller(value):
 
 class ThreadWork:
     def __init__(self, case, seed):
-        from v16 import _bench_ref
-        self.peer = _bench_ref
+        try:
+            from v16 import _bench_ref
+            self.peer = _bench_ref
+        except ImportError:
+            self.peer = _StdlibCExtPeer
         self.case, self.seed = case, seed
         self.nodes = tuple(Node(seed + i) for i in range(1024))
         self.shared = [0] * 4
@@ -109,7 +134,12 @@ def prepare(case, seed):
     return ThreadWork(case, seed)
 
 
+def hot_targets(case, target):
+    """Return explicit hot Python functions executed by ThreadWork."""
+    return (ThreadWork.__call__, ThreadWork.chunk, callee, caller)
+
+
 def verify(case, before, after, capabilities):
     assert capabilities.abi == 'ft' and not sys._is_gil_enabled()
-    if case.number == 49 and capabilities.slice_enabled('ft_rc'):
+    if case.number == 49 and capabilities.slice_enabled('free_threading_315t'):
         assert after['rc_ops_survived'] >= 1

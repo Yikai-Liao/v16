@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "use stria::FlatMap (or BTreeMap when deterministic ordering is needed)" },
+    { path = "std::collections::HashSet", reason = "use stria::FlatSet (or BTreeSet when deterministic ordering is needed)" },
+]
+disallowed-methods = [
+    { path = "libc::mmap", reason = "executable W^X mappings are confined strictly to crates/v16-codepool/src/os_wx.rs" },
+    { path = "libc::mprotect", reason = "in-place page permission flips violate sealed W^X policy; use crates/v16-codepool/src/os_wx.rs" },
+    { path = "libc::pkey_mprotect", reason = "in-place page permission flips violate sealed W^X policy; use crates/v16-codepool/src/os_wx.rs", allow-invalid = true },
+]

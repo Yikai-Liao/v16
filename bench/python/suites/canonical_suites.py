@@ -340,6 +340,37 @@ def richards(seed):
     return tuple(tuple(q) for q in queues)
 
 
+def hot_targets(case, target):
+    """Return explicit hot Python functions executed by canonical_suites cases."""
+    name = case.workload
+    table = {
+        'awfy_deltablue': (_run_deltablue_verified,),
+        'awfy_bounce': (bounce, awfy_bounce_mod.Ball.bounce),
+        'awfy_towers': (towers, awfy_towers_mod.Towers._move_disks, awfy_towers_mod.Towers._build_tower_at),
+        'clbg_nbody': (nbody, awfy_nbody_mod.NBodySystem.advance, awfy_nbody_mod.NBodySystem.energy),
+        'clbg_spectral_norm': (run_spectral_norm, _eval_a, _eval_a_times_u, _eval_at_times_u),
+        'clbg_binarytrees': (binarytrees, _make_py_tree, _check_py_tree),
+        'clbg_fannkuch': (run_fannkuch_redux,),
+        'polybench_jacobi2d': (jacobi, _make_jacobi_pair, run_jacobi_2d_inplace),
+        'polybench_gemm': (gemm,),
+        'clbg_fasta': (fasta,),
+        'awfy_permute': (permutations,),
+        'awfy_richards': (richards,),
+    }
+    if name in table:
+        return table[name]
+    if name == 'awfy_mandelbrot':
+        from mandelbrot import Mandelbrot
+        return (mandelbrot, Mandelbrot._mandelbrot)
+    module_name = name.removeprefix('awfy_')
+    if module_name in ('list', 'sieve', 'queens', 'storage'):
+        import importlib
+        module = importlib.import_module(module_name)
+        cls = getattr(module, module_name.title())
+        return (cls.benchmark,)
+    return ()
+
+
 def verify(case, before, after, capabilities):
     if case.number == 52:
         assert after['recompile_epoch'] <= 2

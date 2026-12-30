@@ -1,0 +1,43 @@
+{
+  "schema": "v16.ratchet.v1",
+  "baseline_commit": "8377da9",
+  "ratchet_mode": "refactor",
+  "phase": "rust-slice2-cutover",
+  "notes": "Slice 2 full pure-Rust cutover (PyInit__v16 + maturin bindings; cpp/ & CMakeLists.txt deleted). Baseline updated to measured Slice 2 pure-Rust leaderboard; debt ceilings and grandfathered_dead_env_vars strictly shrunk.",
+  "tiers": {
+    "tier1_scalar_math": {
+      "measured_geomean": 2.32,
+      "min_geomean_speedup": 1.8,
+      "min_native_count": 2,
+      "total_cases": 7
+    },
+    "tier2_core_python": {
+      "measured_geomean": 1.064,
+      "min_geomean_speedup": 0.9,
+      "min_native_count": 1,
+      "total_cases": 33
+    },
+    "tier3_realworld_composites": {
+      "measured_geomean": 1.12,
+      "min_geomean_speedup": 1.0,
+      "min_native_count": 2,
+      "total_cases": 14
+    }
+  },
+  "overall": {
+    "measured_geomean": 1.193,
+    "min_geomean_speedup": 1.05,
+    "min_native_count": 5,
+    "total_cases": 54
+  },
+  "max_core_sloc": 8000,
+  "max_unsafe_codepool": 22,
+  "max_unsafe_py": 50,
+  "max_bare_assert_false_compiled": 34,
+  "max_except_import_error_pass": 7,
+  "grandfathered_dead_env_vars": [],
+  "arch_review_triggers": {
+    "warn_file_lines": 600,
+    "warn_file_bytes": 28672
+  }
+}

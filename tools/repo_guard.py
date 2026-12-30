@@ -1,0 +1,1203 @@
+# SPDX-License-Identifier: MIT
+"""Offline governance, SLOC, lockfile, witness, size-trigger, and monotonic diff gate."""
+
+from __future__ import annotations
+
+import gc
+import marshal
+import os
+import re
+import sys
+from functools import lru_cache
+
+REPO_PFX = ("crates/", "python/", "bench/", "tests/", "tools/", "docs/", "conformance/", ".github/")
+CITED_EXT = (".rs", ".c", ".h", ".py", ".toml", ".yml", ".yaml", ".md", ".json")
+SKIP_DIRS = frozenset({".git", "build", "target", ".venv", ".venv-ft", "node_modules", "__pycache__", "dist"})
+SKIP_EXT = (".pyc", ".so", ".dylib", ".pyd", ".o")
+ENG_PFX = ("python/", "crates/")
+ENG_EXACT = frozenset({"pyproject.toml", "uv.lock", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"})
+RUST_EXACT = frozenset({"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "clippy.toml", "policy.toml", "rustfmt.toml"})
+BANNED_CARGO = frozenset({
+    "llvm-sys", "inkwell", "cranelift-codegen", "cranelift-jit",
+    "cranelift-frontend", "z3-sys", "mimalloc", "jit-allocator2",
+})
+BANNED_UV = frozenset({"nanobind", "scikit-build-core"})
+LEGACY_WITNESS = frozenset({
+    "tests/test_v16.py", "tests/test_anticheat.py",
+    "tests/test_formal_soundness.py", "tests/test_wheel_compat.py",
+})
+LEGACY_UNSCHEDULED_TESTS = frozenset({
+    "tests/test_315t_reclaim_stress.py",
+    "tests/test_formal_soundness.py",
+    "tests/test_v16.py",
+    "tests/test_wheel_compat.py",
+})
+WITNESS_KEYS = ("native_ok_returns", "stock_fallbacks", "deopt_exits")
+LINT_RANK = {"allow": 0, "warn": 1, "deny": 2, "forbid": 3}
+DEF_RUST_GLOBS = ("crates/*/src/**/*.rs", "crates/*/c_island/**/*.c", "crates/*/c_island/**/*.h")
+PROTECTED = {
+    "Cargo.toml": "[lints]",
+    "clippy.toml": "[lints]",
+    ".clippy.toml": "[lints]",
+    "rustfmt.toml": "[rustfmt]",
+    ".rustfmt.toml": "[rustfmt]",
+    "policy.toml": "[trusted-files]",
+    "tests/_witness.py": "[witness]",
+    "crates/v16-macros/tests/governance.rs": "[governance]",
+    "tools/repo_guard.py": "[governance]",
+    "bench/ratchet.json": "[ratchet]",
+}
+_GLOB_RE = re.compile(r"\*\*/|\*\*|\*|\?|.")
+_SLOC_RE = re.compile(r'//[^\n]*|/\*|\*/|r(#*)"[\s\S]*?"\1|"(?:\\.|[^"\\])*"')
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
+@lru_cache(maxsize=None)
+def _globs(pats: tuple[str, ...]) -> re.Pattern[str] | None:
+    if not pats:
+        return None
+    tr = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
+    parts = [_GLOB_RE.sub(lambda m: tr.get(m.group(0), re.escape(m.group(0))), p.replace("\\", "/")) for p in pats]
+    return re.compile(f"^(?:{'|'.join(parts)})$")
+
+
+def _scan_files(root: str) -> tuple[list[str], dict[str, int]]:
+    out, sizes, stack = [], {}, [(root, "")]
+    while stack:
+        dp, rd = stack.pop()
+        pfx = f"{rd}/" if rd else ""
+        with os.scandir(dp) as it:
+            for e in it:
+                nm = e.name
+                if e.is_symlink():
+                    continue
+                if e.is_dir(follow_symlinks=False):
+                    if nm not in SKIP_DIRS and not nm.startswith("build-") and not nm.endswith(".egg-info") and not (rd == "bench" and nm == "results"):
+                        stack.append((e.path, pfx + nm))
+                elif nm != ".DS_Store" and not nm.endswith(SKIP_EXT):
+                    rel = pfx + nm
+                    out.append(rel)
+                    sizes[rel] = e.stat(follow_symlinks=False).st_size
+    out.sort()
+    return out, sizes
+
+
+def _read(root: str, rel: str, cache: dict[str, str]) -> str:
+    if (txt := cache.get(rel)) is None:
+        with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as fh:
+            txt = cache[rel] = fh.read()
+    return txt
+
+
+def _strip_comments(text: str, nested: bool = False) -> str:
+    out, pos, depth = [], 0, 0
+    for m in _SLOC_RE.finditer(text):
+        tok = m.group(0)
+        if depth == 0:
+            out.append(text[pos : m.start()])
+            if tok == "/*":
+                depth = 1
+            elif not tok.startswith("//"):
+                out.append(tok)
+        else:
+            out.append("\n" * text[pos : m.start()].count("\n"))
+            depth += 1 if (nested and tok == "/*") else (-1 if tok == "*/" else 0)
+            if tok not in ("/*", "*/"):
+                out.append("\n" * tok.count("\n"))
+        pos = m.end()
+    out.append("\n" * text[pos:].count("\n") if depth else text[pos:])
+    return "".join(out)
+
+
+def compute_sloc(root: str, files: list[str], policy: dict, cache: dict[str, str], stripped: dict[str, str]) -> dict:
+    cfg = policy.get("code", {})
+    c_re = _globs(tuple(cfg.get("core", ())))
+    r_re = _globs(tuple(cfg.get("rust", cfg.get("core", DEF_RUST_GLOBS))))
+    e_re = _globs(tuple(cfg.get("exclude", ())))
+    s_res = {k: _globs(tuple(v)) for k, v in cfg.get("subsystems", {}).items()}
+    by_sub = {k: {"files": 0, "code": 0, "total": 0} for k in s_res}
+    tot, rst, crates = {"files": 0, "code": 0, "total": 0}, {"files": 0, "code": 0, "total": 0}, {}
+    for rel in files:
+        if e_re and e_re.match(rel):
+            continue
+        ic, ir = bool(c_re and c_re.match(rel)), bool(r_re and r_re.match(rel))
+        if not (ic or ir):
+            continue
+        txt = _read(root, rel, cache)
+        clean = stripped[rel] = _strip_comments(txt, rel.endswith(".rs"))
+        phys, code = len(txt.splitlines()), sum(1 for ln in clean.splitlines() if ln.strip())
+        dst = ([tot] + [by_sub[k] for k, rx in s_res.items() if rx and rx.match(rel)]) if ic else []
+        if ir:
+            cr = rel.split("/")[1] if rel.startswith("crates/") and "/" in rel[7:] else "root"
+            dst.extend((rst, crates.setdefault(cr, {"files": 0, "code": 0, "total": 0})))
+        for b in dst:
+            b["files"] += 1
+            b["code"] += code
+            b["total"] += phys
+    return {"total": tot, "rust_sloc": {**rst, "crates": dict(sorted(crates.items()))}, "subsystems": by_sub}
+
+
+def check_core_sloc_ceiling(sloc: dict, ratchet: dict) -> list[str]:
+    cap = ratchet.get("max_core_sloc")
+    if cap is not None and int(sloc["total"]["code"]) > int(cap):
+        return [f"anti-magic[core-sloc]: {sloc['total']['code']} > max_core_sloc {cap}"]
+    return []
+
+
+def check_cargo_lock(root: str, cache: dict[str, str]) -> list[str]:
+    import tomllib
+    if not os.path.isfile(os.path.join(root, "Cargo.lock")):
+        return ["cargo-lock: missing"] if os.path.isfile(os.path.join(root, "Cargo.toml")) else []
+    pkgs = tomllib.loads(_read(root, "Cargo.lock", cache)).get("package", ())
+    return [
+        f"cargo-lock[banned-package] Cargo.lock: {p.get('name')!r}"
+        for p in pkgs if str(p.get("name", "")).lower().replace("_", "-") in BANNED_CARGO
+    ]
+
+
+def check_version_parity(root: str, cache: dict[str, str]) -> list[str]:
+    import tomllib
+    vers, errs = {}, []
+    for rel, get in (
+        ("pyproject.toml", lambda s: tomllib.loads(s).get("project", {}).get("version")),
+        ("Cargo.toml", lambda s: (d := tomllib.loads(s)).get("workspace", {}).get("package", {}).get("version") or d.get("package", {}).get("version")),
+        ("python/v16/__init__.py", lambda s: m.group(1) if (m := re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', s, re.M)) else None),
+    ):
+        if not os.path.isfile(os.path.join(root, rel)):
+            errs.append(f"version {rel}: missing")
+        elif isinstance(v := get(_read(root, rel, cache)), str):
+            vers[rel] = v
+        else:
+            errs.append(f"version {rel}: no version")
+    if not os.path.isfile(os.path.join(root, "uv.lock")):
+        errs.append("version uv.lock: missing")
+    else:
+        v16_v = None
+        for p in tomllib.loads(_read(root, "uv.lock", cache)).get("package", ()):
+            nm = str(p.get("name", "")).lower().replace("_", "-")
+            if nm in BANNED_UV:
+                errs.append(f"uv-lock[banned-package] uv.lock: {p.get('name')!r}")
+            if nm == "v16" and isinstance(p.get("version"), str):
+                v16_v = p["version"]
+        if v16_v is not None:
+            vers["uv.lock"] = v16_v
+        else:
+            errs.append("version uv.lock: missing 'v16'")
+    if len(set(vers.values())) > 1:
+        errs.append(f"version parity mismatch: {vers}")
+    return errs
+
+
+def check_boundaries(root: str, files: list[str], policy: dict, cache: dict[str, str]) -> list[str]:
+    errs, meta = [], set(r"\.^$*+?{}[]|()")
+    for rule in policy.get("boundaries", ()):
+        name = rule["name"]
+        inc_re, exc_re = _globs(tuple(rule.get("files", ()))), _globs(tuple(rule.get("exclude", ())))
+        if not inc_re:
+            continue
+        lits, regs = [], []
+        for p in rule.get("forbid_patterns", ()):
+            if not any(c in meta for c in p.replace(r"\.", "")):
+                lits.append(p.replace(r"\.", "."))
+            else:
+                toks = re.findall(r"(?<![\[\\])([A-Za-z_][A-Za-z0-9_]{3,})(?![?*+{])", p.replace(r"\b", " ").replace(r"\s", " ")) if not any(c in p for c in "|([") else []
+                regs.append((max(toks, key=len) if toks else "", re.compile(p, re.M)))
+        for rel in files:
+            if not inc_re.match(rel) or (exc_re and exc_re.match(rel)):
+                continue
+            txt = _read(root, rel, cache)
+            for lit in lits:
+                if (pos := txt.find(lit)) != -1:
+                    errs.append(f"boundary[{name}] {rel}:{txt.count(chr(10), 0, pos) + 1}: {lit!r}")
+                    break
+            for g, cre in regs:
+                if (not g or g in txt) and (hit := cre.search(txt)):
+                    errs.append(f"boundary[{name}] {rel}:{txt.count(chr(10), 0, hit.start()) + 1}: {hit.group(0)!r}")
+                    break
+    return errs
+
+
+def check_licenses_and_symlinks(root: str, files: list[str], policy: dict, cache: dict[str, str]) -> list[str]:
+    errs: list[str] = []
+    if lic := policy.get("license"):
+        needle = f"SPDX-License-Identifier: {lic['spdx']}"
+        inc_re, exc_re = _globs(tuple(lic.get("include", ()))), _globs(tuple(lic.get("exclude", ())))
+        for rel in files:
+            if not (inc_re and inc_re.match(rel)) or (exc_re and exc_re.match(rel)):
+                continue
+            if rel in cache:
+                head = "\n".join(cache[rel].splitlines()[:5])
+            else:
+                with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as fh:
+                    head = "".join(fh.readline() for _ in range(5))
+            if needle not in head:
+                errs.append(f"license {rel}: missing {needle!r}")
+    for rel, exp in policy.get("symlinks", {}).items():
+        fp = os.path.join(root, rel)
+        if not os.path.islink(fp) or os.readlink(fp) != exp or not os.path.exists(fp):
+            errs.append(f"symlink {rel}: expected valid -> {exp!r}")
+    return errs
+
+
+def check_bench_identifiers(root: str, files: list[str], policy: dict, cache: dict[str, str], stripped: dict[str, str]) -> list[str]:
+    reg = "bench/python/suites/_registry.py"
+    if not policy.get("code", {}).get("anti_specialization", {}).get("forbid_bench_identifiers", False):
+        return []
+    if not os.path.isfile(os.path.join(root, reg)):
+        return []
+    wids = sorted({
+        w for m in re.finditer(r'["\']([a-z0-9_]+/[a-z0-9_]+/[a-z0-9_@]+)["\']', _read(root, reg, cache))
+        if "_" in (w := m.group(1).split("/", 2)[1]) and len(w) >= 10
+    })
+    if not wids:
+        return []
+    c_re, e_re = _globs(tuple(policy.get("code", {}).get("core", ()))), _globs(tuple(policy.get("code", {}).get("exclude", ())))
+    core_txts = [
+        (rel, stripped.get(rel) or _strip_comments(_read(root, rel, cache), rel.endswith(".rs")))
+        for rel in files if (c_re and c_re.match(rel)) and not (e_re and e_re.match(rel))
+    ]
+    joined = "\n".join(cl for _, cl in core_txts)
+    hits = [w for w in wids if w in joined]
+    if not hits:
+        return []
+    errs = []
+    for rel, cl in core_txts:
+        for bad in hits:
+            if bad in cl and (m := re.search(rf"\b{re.escape(bad)}\b", cl)):
+                errs.append(f"anti-specialization {rel}:{cl.count(chr(10), 0, m.start()) + 1}: {bad!r}")
+    return errs
+
+
+def check_file_size_triggers(
+    root: str,
+    files: list[str],
+    policy: dict,
+    ratchet: dict | None = None,
+    sizes: dict[str, int] | None = None,
+) -> list[tuple[str, str]]:
+    cfg = (ratchet or {}).get("arch_review_triggers")
+    if not isinstance(cfg, dict):
+        cfg = policy.get("arch_review_triggers")
+    if not isinstance(cfg, dict):
+        return []
+    max_l, max_b, warns = int(cfg.get("warn_file_lines", 600)), int(cfg.get("warn_file_bytes", 28672)), []
+    for rel in files:
+        if not (rel.startswith(("crates/", "python/", "tools/")) and rel.endswith((".rs", ".c", ".h", ".py"))):
+            continue
+        fp = os.path.join(root, rel)
+        sz = sizes[rel] if sizes is not None else os.path.getsize(fp)
+        if sz <= max_l and sz <= max_b:
+            continue
+        with open(fp, "rb") as fh:
+            nl = len(fh.read().splitlines())
+        if nl > max_l or sz > max_b:
+            warns.append((
+                rel,
+                f"arch-review-trigger[file-size] {rel} ({nl} lines, {sz / 1024:.1f} KiB > {max_l} lines / {max_b / 1024:.0f} KiB): "
+                "trigger /software-design-philosophy review (check mixed responsibilities, information leakage, duplicated representations; do NOT split mechanically)",
+            ))
+    return warns
+
+
+def _unfenced(lines: list[str]) -> list[tuple[int, str]]:
+    fence, out = "", []
+    for idx, line in enumerate(lines, 1):
+        if fm := _FENCE_RE.match(line):
+            fence = "" if fence == fm.group(1)[0] else (fence or fm.group(1)[0])
+        elif not fence:
+            out.append((idx, line))
+    return out
+
+
+def check_markdown(root: str, files: list[str], cache: dict[str, str]) -> list[str]:
+    errs, acache = [], {}
+    l_re, h_re, c_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)"), re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$"), re.compile(r"`([^`\n]+)`")
+
+    def anchors(fp: str) -> set[str]:
+        if fp not in acache:
+            anc, cnt = set(), {}
+            with open(fp, encoding="utf-8", errors="replace") as fh:
+                for _, line in _unfenced(fh.read().splitlines()):
+                    if hm := h_re.match(line):
+                        raw = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", re.sub(r"`([^`]*)`", r"\1", hm.group(2)))
+                        if base := re.sub(r"\s+", "-", re.sub(r"[^\w\s-]", "", raw.strip().lower())):
+                            s = cnt.get(base, 0)
+                            cnt[base] = s + 1
+                            anc.add(base if s == 0 else f"{base}-{s}")
+            acache[fp] = anc
+        return acache[fp]
+
+    for rel in files:
+        if not rel.endswith(".md"):
+            continue
+        fp = os.path.join(root, rel)
+        rows, parent = _unfenced(_read(root, rel, cache).splitlines()), os.path.dirname(fp)
+        for i in range(1, len(rows) - 1):
+            if not rows[i][1].strip() and rows[i - 1][1].lstrip().startswith("|") and rows[i + 1][1].lstrip().startswith("|"):
+                errs.append(f"markdown {rel}:{rows[i][0]}: stray blank line inside table")
+        for ln, line in rows:
+            if "(" in line:
+                for m in l_re.finditer(c_re.sub("", line)):
+                    tgt = m.group(1).strip().split()[0].strip("<>")
+                    if not tgt or tgt.startswith(("http://", "https://", "mailto:", "file://")):
+                        continue
+                    rp, _, frag = tgt.partition("#")
+                    tp = os.path.realpath(os.path.join(parent, rp)) if rp else os.path.realpath(fp)
+                    if rp and not os.path.exists(tp):
+                        errs.append(f"markdown {rel}:{ln}: broken link {tgt!r}")
+                    elif frag and os.path.isfile(tp) and tp.endswith(".md") and frag not in anchors(tp):
+                        errs.append(f"markdown {rel}:{ln}: broken anchor #{frag}")
+            if "`" in line:
+                for cm in c_re.finditer(line):
+                    sp = cm.group(1).strip()
+                    if sp.startswith(REPO_PFX) and "..." not in sp and not any(c in sp for c in "*?<>{} \t"):
+                        cl = sp.split("#", 1)[0].split(":", 1)[0].rstrip(".,;)")
+                        if cl.endswith(CITED_EXT) and not os.path.exists(os.path.join(root, cl)):
+                            errs.append(f"markdown {rel}:{ln}: missing path {cl}")
+    return errs
+
+
+def check_dead_env_vars(root: str, files: list[str], ratchet: dict, cache: dict[str, str]) -> tuple[list[str], list[str]]:
+    direct, py_opts, rx = {}, {}, re.compile(r'["\'](V16_[A-Z0-9_]+)["\']')
+    for rel in files:
+        if not (rel.startswith("python/v16/") and rel.endswith(".py")) or "V16_" not in (txt := _read(root, rel, cache)):
+            continue
+        b = py_opts if rel == "python/v16/_options.py" else direct
+        for ln, line in enumerate(txt.splitlines(), 1):
+            if not line.lstrip().startswith("#"):
+                for m in rx.finditer(line.split("#", 1)[0]):
+                    b.setdefault(m.group(1), f"{rel}:{ln}")
+    crates = "\n".join(
+        _read(root, r, cache) for r in files
+        if r.startswith("crates/") and ("/src/" in r or "/c_island/" in r) and r.endswith((".rs", ".c", ".h"))
+    )
+    gf, errs, warns = set(ratchet.get("grandfathered_dead_env_vars", ())), [], []
+    for is_opt, tbl in ((False, direct), (True, py_opts)):
+        for var, loc in sorted(tbl.items()):
+            if f'"{var}"' not in crates and not (is_opt and f'"{var[4:].lower()}"' in crates):
+                tag = "tracked-debt" if var in gf else "anti-magic"
+                (warns if var in gf else errs).append(f"{tag}[dead-env-var] {loc}: {var} has 0 readers in crates/")
+    return errs, warns
+
+
+def _semicolon_errs(text: str, rel: str) -> list[str]:
+    if ";" not in text:
+        return []
+    import ast
+    try:
+        tree = ast.parse(text, filename=rel)
+    except SyntaxError as exc:
+        return [f"style[no-semicolon-packing] {rel}: syntax error {exc}"]
+    bad, stack = set(), [tree.body]
+    while stack:
+        seen: set[int] = set()
+        for s in stack.pop():
+            if s.lineno in seen:
+                bad.add(s.lineno)
+            seen.add(s.lineno)
+            for f in ("body", "orelse", "finalbody"):
+                if isinstance(sub := getattr(s, f, None), list):
+                    stack.append(sub)
+            if isinstance(s, (ast.Try, ast.TryStar)):
+                stack.extend(h.body for h in s.handlers)
+            elif isinstance(s, ast.Match):
+                stack.extend(c.body for c in s.cases)
+    return [f"style[no-semicolon-packing] {rel}:{ln}: multiple statements on one line" for ln in sorted(bad)]
+
+
+def check_no_semicolon_packing(root: str, files: list[str], cache: dict[str, str]) -> list[str]:
+    return [
+        e for r in files
+        if r.endswith(".py") and (r.startswith("python/") or (r.startswith("tools/") and "/" not in r[6:]))
+        for e in _semicolon_errs(_read(root, r, cache), r)
+    ]
+
+
+def check_orphaned_tests(root: str, files: list[str], cache: dict[str, str]) -> list[str]:
+    runners = [
+        r for r in files
+        if r == "tools/gate.py"
+        or (r.startswith(".github/workflows/") and r.endswith((".yml", ".yaml")))
+    ]
+    if not runners:
+        return []
+    active_lines: list[str] = []
+    for rel in runners:
+        for line in _read(root, rel, cache).splitlines():
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                active_lines.append(stripped)
+    corpus = "\n".join(active_lines)
+    errs: list[str] = []
+    for rel in files:
+        if not (rel.startswith("tests/test_") and rel.endswith(".py")):
+            continue
+        if rel in LEGACY_UNSCHEDULED_TESTS:
+            continue
+        if rel not in corpus:
+            errs.append(
+                f"test-wiring[orphaned-test] {rel}: not referenced in tools/gate.py or .github/workflows/*.yml"
+            )
+    return errs
+
+
+def _audit_py_source(text: str, rel: str, *, check_witness: bool, ban_redef: bool) -> dict:
+    import ast
+    skip_re = re.compile(
+        r"^(?:(?:unittest\.)?(?:skip|skipIf|skipUnless|expectedFailure)"
+        r"|(?:pytest\.)?mark\.(?:skip\w*|xfail))$"
+    )
+    uncomp_re = re.compile(r"#\s*INTENTIONALLY_UNCOMPILABLE:\s*\S+")
+    comp_re = re.compile(r"#\s*COMPILE_ONLY:\s*\S+")
+    has_comp = "compiled" in text
+    do_redef = ban_redef and ("assert_native_witness" in text)
+    tree, lines = ast.parse(text, filename=rel), text.splitlines()
+    active, skipped, gutted, redefs, w_errs, af, ie = {}, 0, [], [], [], [], []
+
+    def is_str(node: ast.AST) -> bool:
+        return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+    def win(ln: int) -> str:
+        return "\n".join(lines[max(0, ln - 2) : ln])
+
+    def span(stmt: ast.stmt) -> str:
+        return "\n".join(lines[stmt.lineno - 1 : stmt.end_lineno])
+
+    def is_asrt(name: str) -> bool:
+        return name.startswith(("assert", "check_", "verify_")) or name in ("fail", "raises")
+
+    def dot(node: ast.AST) -> str:
+        if isinstance(node, ast.Attribute):
+            return f"{dot(node.value)}.{node.attr}"
+        return node.id if isinstance(node, ast.Name) else ""
+
+    def is_noop_stmt(stmt: ast.stmt) -> bool:
+        return isinstance(stmt, (ast.Pass, ast.Continue)) or (
+            isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant)
+        )
+
+    def is_invalid_witness_import(stmt: ast.stmt) -> bool:
+        if isinstance(stmt, ast.Import):
+            return any((a.asname or a.name) == "assert_native_witness" for a in stmt.names)
+        if isinstance(stmt, ast.ImportFrom):
+            mod = stmt.module or ""
+            return any(
+                (a.asname or a.name) == "assert_native_witness"
+                and not (mod in ("_witness", "tests._witness") and a.name == "assert_native_witness")
+                for a in stmt.names
+            )
+        return False
+
+    def handler_exc_names(handler: ast.ExceptHandler) -> set[str]:
+        if isinstance(handler.type, ast.Name):
+            return {handler.type.id}
+        if isinstance(handler.type, ast.Tuple):
+            return {e.id for e in handler.type.elts if isinstance(e, ast.Name)}
+        return set()
+
+    def has_comp_ex(ex: ast.AST) -> bool:
+        for x in ast.walk(ex):
+            if isinstance(x, ast.Subscript) and is_str(x.slice) and x.slice.value == "compiled":
+                return True
+            if isinstance(x, ast.Attribute) and x.attr == "compiled":
+                return True
+            if isinstance(x, ast.Call) and isinstance(x.func, ast.Attribute) and x.func.attr == "get":
+                if x.args and is_str(x.args[0]) and x.args[0].value == "compiled":
+                    return True
+        return False
+
+    if do_redef and ":=" in text:
+        for n in ast.walk(tree):
+            if (
+                isinstance(n, ast.NamedExpr)
+                and isinstance(n.target, ast.Name)
+                and n.target.id == "assert_native_witness"
+            ):
+                redefs.append(f"witness[local-redef] {rel}:{n.lineno}: assign assert_native_witness")
+
+    def visit(stmts: list, ctx: dict | None, pfx: str = "") -> None:
+        nonlocal skipped
+        for s in stmts:
+            t = type(s)
+            if do_redef:
+                if t in (ast.FunctionDef, ast.AsyncFunctionDef) and s.name == "assert_native_witness":
+                    redefs.append(f"witness[local-redef] {rel}:{s.lineno}: def assert_native_witness")
+                elif (
+                    t is ast.Assign
+                    and any(isinstance(tg, ast.Name) and tg.id == "assert_native_witness" for tg in s.targets)
+                ) or (
+                    t is ast.AnnAssign
+                    and isinstance(s.target, ast.Name)
+                    and s.target.id == "assert_native_witness"
+                ):
+                    redefs.append(f"witness[local-redef] {rel}:{s.lineno}: assign assert_native_witness")
+                elif is_invalid_witness_import(s):
+                    redefs.append(
+                        f"witness[local-redef] {rel}:{s.lineno}: invalid assert_native_witness import"
+                    )
+            if t is ast.ClassDef:
+                visit(s.body, ctx, f"{pfx}{s.name}.")
+            elif t in (ast.FunctionDef, ast.AsyncFunctionDef):
+                if ctx is None and s.name.startswith("test_"):
+                    is_sk = any(
+                        skip_re.match(dot(d.func if isinstance(d, ast.Call) else d))
+                        for d in s.decorator_list
+                    )
+                    fc = {"skip": is_sk, "n": 0, "w": False, "c": []}
+                    visit(s.body, fc, pfx)
+                    if fc["skip"]:
+                        skipped += 1
+                        continue
+                    has_doc = bool(s.body and isinstance(s.body[0], ast.Expr) and is_str(s.body[0].value))
+                    b = s.body[1:] if has_doc else s.body
+                    empty = not b or all(
+                        isinstance(x, ast.Pass) or (isinstance(x, ast.Expr) and isinstance(x.value, ast.Constant))
+                        for x in b
+                    )
+                    if empty or fc["n"] == 0:
+                        gutted.append(f"{pfx}{s.name}")
+                    else:
+                        active[f"{pfx}{s.name}"] = fc["n"]
+                    if check_witness and fc["c"]:
+                        str_lits = {u.value for u in ast.walk(s) if is_str(u)}
+                        if not (fc["w"] or all(k in str_lits for k in WITNESS_KEYS)):
+                            w_errs.extend(
+                                f"witness[strict-native-witness] {rel}:{ln}: {s.name} missing witness"
+                                for ln in fc["c"]
+                                if not comp_re.search(win(ln))
+                            )
+                else:
+                    visit(s.body, ctx, pfx)
+            elif t is ast.Expr and isinstance(s.value, ast.Call):
+                fn = s.value.func
+                if isinstance(fn, ast.Attribute):
+                    nm, tl = dot(fn), fn.attr
+                elif isinstance(fn, ast.Name):
+                    nm, tl = fn.id, fn.id
+                else:
+                    nm, tl = "", ""
+                if ctx is not None:
+                    if tl == "skipTest" or nm in ("pytest.skip", "pytest.xfail"):
+                        ctx["skip"] = True
+                    elif tl == "assert_native_witness":
+                        ctx["n"] += 4
+                        ctx["w"] = True
+                    elif tl == "assert_counter_deltas":
+                        ctx["n"] += 2
+                    elif is_asrt(tl):
+                        ctx["n"] += 1
+                    if check_witness and has_comp and "compiled" in span(s):
+                        ex = None
+                        if tl == "assertTrue" and s.value.args:
+                            ex = s.value.args[0]
+                        elif (
+                            tl in ("assertIs", "assertEqual")
+                            and len(s.value.args) >= 2
+                            and isinstance(s.value.args[1], ast.Constant)
+                            and s.value.args[1].value is True
+                        ):
+                            ex = s.value.args[0]
+                        if ex is not None and has_comp_ex(ex):
+                            ctx["c"].append(s.lineno)
+                if (
+                    tl == "assertFalse"
+                    and s.value.args
+                    and has_comp
+                    and "compiled" in span(s)
+                    and has_comp_ex(s.value.args[0])
+                    and not uncomp_re.search(win(s.lineno))
+                ):
+                    af.append(f"{rel}:{s.lineno}")
+            elif t is ast.Assert:
+                is_not = isinstance(s.test, ast.UnaryOp) and isinstance(s.test.op, ast.Not)
+                if ctx is not None:
+                    ctx["n"] += 1
+                    if check_witness and has_comp and not is_not and "compiled" in span(s) and has_comp_ex(s.test):
+                        ctx["c"].append(s.lineno)
+                if (
+                    is_not
+                    and has_comp
+                    and "compiled" in span(s)
+                    and has_comp_ex(s.test.operand)
+                    and not uncomp_re.search(win(s.lineno))
+                ):
+                    af.append(f"{rel}:{s.lineno}")
+            elif t is ast.Raise and ctx is not None:
+                ctx["n"] += 1
+            elif (
+                t is ast.Assign
+                and ctx is not None
+                and isinstance(s.value, ast.Call)
+                and is_asrt(dot(s.value.func).rsplit(".", 1)[-1])
+            ):
+                ctx["n"] += 1
+            else:
+                if t in (ast.With, ast.AsyncWith) and ctx is not None:
+                    if any(
+                        isinstance(it.context_expr, ast.Call)
+                        and is_asrt(dot(it.context_expr.func).rsplit(".", 1)[-1])
+                        for it in s.items
+                    ):
+                        ctx["n"] += 1
+                if t in (ast.Try, ast.TryStar):
+                    for h in s.handlers:
+                        nms = handler_exc_names(h)
+                        if (nms & {"ImportError", "ModuleNotFoundError"}) and h.body and all(is_noop_stmt(x) for x in h.body):
+                            ie.append(f"{rel}:{h.lineno}")
+                        visit(h.body, ctx, pfx)
+                for attr in ("body", "orelse", "finalbody"):
+                    if isinstance(sub := getattr(s, attr, None), list):
+                        visit(sub, ctx, pfx)
+
+    visit(tree.body, None)
+    return {
+        "active": len(active),
+        "skipped": skipped,
+        "gutted": gutted,
+        "fn_asserts": active,
+        "redefs": redefs,
+        "w_errs": w_errs,
+        "af": af,
+        "ie": ie,
+    }
+
+
+def _run_ast_batch(root: str, batch: list[tuple[str, str]]) -> tuple[list[str], list[str], list[str]]:
+    errs, af, ie = [], [], []
+    for kind, rel in batch:
+        with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        if kind == "semi":
+            errs.extend(_semicolon_errs(text, rel))
+            continue
+        is_test = rel.startswith("tests/test_")
+        if not is_test and not any(k in text for k in ("assert_native_witness", "assertFalse", "assert ", "ImportError", "ModuleNotFoundError")):
+            continue
+        try:
+            r = _audit_py_source(text, rel, check_witness=is_test and rel not in LEGACY_WITNESS, ban_redef=rel != "tests/_witness.py")
+        except SyntaxError as exc:
+            errs.append(f"test-integrity {rel}: {exc}")
+            continue
+        errs.extend(r["redefs"])
+        if is_test:
+            if r["gutted"]:
+                errs.append(f"test-integrity {rel}: gutted {r['gutted']}")
+            errs.extend(r["w_errs"])
+        af.extend(r["af"])
+        ie.extend(r["ie"])
+    return errs, af, ie
+
+
+def _fork(fn) -> tuple[int, int]:
+    r_fd, w_fd = os.pipe()
+    if (pid := os.fork()) == 0:
+        os.close(r_fd)
+        os.write(w_fd, marshal.dumps(fn()))
+        os.close(w_fd)
+        os._exit(0)
+    os.close(w_fd)
+    return pid, r_fd
+
+
+def _join(h: tuple[int, int]):
+    pid, r_fd, chunks = h[0], h[1], []
+    while blk := os.read(r_fd, 65536):
+        chunks.append(blk)
+    os.close(r_fd)
+    os.waitpid(pid, 0)
+    return marshal.loads(b"".join(chunks))
+
+
+def check_python_tests(root: str, files: list[str], ratchet: dict, workers: list[tuple[int, int]] | None = None) -> tuple[list[str], int, int]:
+    errs, af, ie = [], [], []
+    if workers is not None:
+        for h in workers:
+            ew, aw, iw = _join(h)
+            errs.extend(ew)
+            af.extend(aw)
+            ie.extend(iw)
+    else:
+        errs, af, ie = _run_ast_batch(root, [("test", r) for r in files if r.startswith("tests/") and r.endswith(".py")])
+    if "max_bare_assert_false_compiled" in ratchet and len(af) > int(ratchet["max_bare_assert_false_compiled"]):
+        errs.append(f"anti-toy[assertFalse-compiled]: {len(af)} > {ratchet['max_bare_assert_false_compiled']}")
+    if "max_except_import_error_pass" in ratchet and len(ie) > int(ratchet["max_except_import_error_pass"]):
+        errs.append(f"anti-toy[except-ImportError-pass]: {len(ie)} > {ratchet['max_except_import_error_pass']}")
+    return errs, len(af), len(ie)
+
+
+def _git_diff_entries(git_dir: str, base: str, head: str) -> tuple[str, list[tuple[str, str, str]]]:
+    import subprocess
+    mb = subprocess.check_output(["git", "-C", git_dir, "merge-base", base, head]).decode().strip()
+    raw = subprocess.check_output(["git", "-C", git_dir, "diff", "--name-status", "-z", "-M", mb, head])
+    toks = [t.decode("utf-8", "surrogateescape") for t in raw.split(b"\x00") if t]
+    out, i = [], 0
+    while i < len(toks):
+        st = toks[i]
+        i += 1
+        if st.startswith(("R", "C")):
+            out.append((st[0], toks[i], toks[i + 1]))
+            i += 2
+        else:
+            out.append((st[0], toks[i], toks[i]))
+            i += 1
+    return mb, out
+
+
+def _is_doc_path(path: str) -> bool:
+    if path.startswith(("docs/proposals/", "docs/design/", "conformance/")):
+        return False
+    if path.startswith("docs/") and path.endswith(".md"):
+        return True
+    return "/" not in path and path.endswith(".md") and path not in ("AGENTS.md", "CLAUDE.md", ".agentic-review.md")
+
+
+def classify_diff(git_dir: str, base: str, head: str) -> dict:
+    mb, entries = _git_diff_entries(git_dir, base, head)
+    paths = sorted({p for _, o, n in entries for p in (o, n)})
+    docs = bool(paths) and all(_is_doc_path(p) for p in paths)
+    eng = any(p.startswith(ENG_PFX) or p in ENG_EXACT or p.startswith(".cargo/") for p in paths)
+    infra = any(
+        p.startswith((".github/", "tools/", ".cargo/", "docs/design/", "docs/proposals/", "conformance/"))
+        or p in RUST_EXACT or p in ("AGENTS.md", "CLAUDE.md", ".agentic-review.md")
+        for p in paths
+    )
+    return {
+        "merge_base": mb,
+        "paths": paths,
+        "run_rust": not docs and (any(p.startswith("crates/") for p in paths) or infra),
+        "run_py": not docs and (eng or infra or any(p.startswith(("tests/", "bench/")) for p in paths)),
+        "run_bench": not docs and (eng or any(p.startswith("bench/") for p in paths)),
+        "run_docs_only": docs,
+    }
+
+
+def _rust_test_map(src: str) -> tuple[dict[str, int], int]:
+    fn_re = re.compile(r"((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)\s*\(")
+    as_re = re.compile(r"\b(?:(?:assert(?:_eq|_ne|_matches)?|panic)!\s*[\(\{\[]|assert_\w+\s*\()")
+    cl, tests, ign = _strip_comments(src, True), {}, 0
+    for m in fn_re.finditer(cl):
+        if not re.search(r"#\[(?:\w+::)*test\b", m.group(1)):
+            continue
+        if re.search(r"#\[ignore\b", m.group(1)):
+            ign += 1
+            continue
+        if (b := cl.find("{", m.end())) == -1:
+            continue
+        d, j = 0, b
+        while j < len(cl):
+            d += (cl[j] == "{") - (cl[j] == "}")
+            if d == 0:
+                break
+            j += 1
+        tests[m.group(2)] = len(as_re.findall(cl[b + 1 : j]))
+    return tests, ign
+
+
+def _lint_level(val: object) -> int:
+    raw = val.get("level", "allow") if isinstance(val, dict) else str(val)
+    return LINT_RANK.get(raw, 0)
+
+
+def _git_show(git_dir: str, rev: str, rel: str) -> str:
+    import subprocess
+    return subprocess.check_output(["git", "-C", git_dir, "show", f"{rev}:{rel}"]).decode("utf-8", "replace")
+
+
+def _cargo_config_weakened(old_tbl: dict, new_tbl: dict) -> bool:
+    for key, old_val in old_tbl.items():
+        if key not in new_tbl:
+            return True
+        if isinstance(old_val, dict):
+            new_val = new_tbl[key]
+            if not isinstance(new_val, dict) or any(sk not in new_val for sk in old_val):
+                return True
+    return False
+
+
+def _is_gutted_guard_fn(fn_node) -> bool:
+    import ast
+    body = fn_node.body
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+        body = body[1:]
+    if not body:
+        return True
+    if isinstance(body[0], (ast.Return, ast.Pass)):
+        return True
+    return len(body) <= 2 and all(isinstance(s, (ast.Pass, ast.Return, ast.Expr)) for s in body)
+
+
+def _count_fn_asserts(fn_node) -> int:
+    import ast
+    count = 0
+    for node in ast.walk(fn_node):
+        if isinstance(node, ast.Assert):
+            count += 1
+        elif isinstance(node, ast.Call):
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else (func.id if isinstance(func, ast.Name) else "")
+            if name.startswith("assert") or name == "fail":
+                count += 1
+    return count
+
+
+def _load_base_trusted_globs(git_dir: str, base: str) -> tuple[tuple[str, ...], list[str]]:
+    import subprocess
+    import tomllib
+    try:
+        policy = tomllib.loads(_git_show(git_dir, base, "policy.toml"))
+    except (subprocess.CalledProcessError, tomllib.TOMLDecodeError) as exc:
+        return (), [f"[trusted-files] failed to load base policy.toml: {exc}"]
+    globs = policy.get("trusted_files")
+    if not isinstance(globs, list) or not globs or not all(isinstance(g, str) for g in globs):
+        return (), ["[trusted-files] base policy.toml missing non-empty trusted_files list"]
+    return tuple(globs), []
+
+
+def check_diff(git_dir: str, base: str, head: str) -> dict:
+    """Zero-human-burden monotonic anti-weakening + policy trusted_files diff audit over merge-base..head."""
+    import ast
+    import json
+    import tomllib
+
+    mb, entries = _git_diff_entries(git_dir, base, head)
+    paths = sorted({p for _, o, n in entries for p in (o, n)})
+
+    def show(rev: str, rel: str) -> str:
+        return _git_show(git_dir, rev, rel)
+
+    def load_toml(rev: str, rel: str) -> dict:
+        return tomllib.loads(show(rev, rel))
+
+    v: list[str] = []
+    trusted_globs, trust_errs = _load_base_trusted_globs(git_dir, base)
+    v.extend(trust_errs)
+    trusted_re = _globs(trusted_globs)
+    trusted_paths = sorted(p for p in paths if trusted_re and trusted_re.match(p))
+
+    for st, op, np in entries:
+        is_mod = st in ("M", "R")
+        if (st == "D" or (st == "R" and np != op)) and op in PROTECTED:
+            v.append(f"{PROTECTED[op]} deleted/renamed {op}")
+            if st == "D":
+                continue
+        if op.startswith(".cargo/") or np.startswith(".cargo/"):
+            if st == "D":
+                v.append(f"[cargo-config] deleted {op}")
+            else:
+                hb = show(head, np)
+                sc = re.sub(r"#[^\n]*", "", hb)
+                if re.search(r"cap-lints|rustc[-_]wrapper|rustc[-_]workspace[-_]wrapper", sc, re.I) or re.search(
+                    r"^\s*\[source\b", sc, re.M
+                ):
+                    v.append(f"[cargo-config] forbidden directive in {np}")
+                elif is_mod and op.startswith(".cargo/"):
+                    try:
+                        if _cargo_config_weakened(load_toml(mb, op), tomllib.loads(hb)):
+                            v.append(f"[cargo-config] weakened {np}")
+                    except tomllib.TOMLDecodeError:
+                        v.append(f"[cargo-config] invalid TOML in {np}")
+        if np in ("rustfmt.toml", ".rustfmt.toml") and st != "D":
+            try:
+                nt = load_toml(head, np)
+            except tomllib.TOMLDecodeError:
+                v.append(f"[rustfmt] invalid TOML in {np}")
+            else:
+                if nt.get("disable_all_formatting") is True or (
+                    isinstance(nt.get("max_width"), int) and nt["max_width"] > 100
+                ):
+                    v.append(f"[rustfmt] weakened {np}")
+                elif is_mod and op in ("rustfmt.toml", ".rustfmt.toml"):
+                    ot = load_toml(mb, op)
+                    if "max_width" in ot and (
+                        not isinstance(nt.get("max_width"), int) or nt["max_width"] > ot["max_width"]
+                    ):
+                        v.append(f"[rustfmt] raised/removed max_width in {np}")
+        if "Cargo.toml" in (op, np) and is_mod:
+            try:
+                ol = load_toml(mb, op).get("workspace", {}).get("lints", {})
+                nl = load_toml(head, np).get("workspace", {}).get("lints", {})
+            except tomllib.TOMLDecodeError:
+                v.append(f"[lints] invalid TOML in {np}")
+            else:
+                for tool_name, tbl in ol.items():
+                    if isinstance(tbl, dict):
+                        for lint_name, lint_val in tbl.items():
+                            rk = _lint_level(lint_val)
+                            if rk >= 2 and _lint_level(nl.get(tool_name, {}).get(lint_name, "allow")) < rk:
+                                v.append(f"[lints] weakened [workspace.lints.{tool_name}].{lint_name}")
+        if re.match(r"^crates/[^/]+/Cargo\.toml$", np) and st != "D":
+            try:
+                member_cfg = load_toml(head, np)
+            except tomllib.TOMLDecodeError:
+                v.append(f"[lints] invalid TOML in {np}")
+            else:
+                if member_cfg.get("lints", {}).get("workspace") is not True:
+                    v.append(f"[lints] {np} missing [lints] workspace = true")
+        if (op in ("clippy.toml", ".clippy.toml") or np in ("clippy.toml", ".clippy.toml")) and is_mod:
+            try:
+                oc, nc = load_toml(mb, op), load_toml(head, np)
+            except tomllib.TOMLDecodeError:
+                v.append(f"[lints] invalid TOML in {np}")
+            else:
+                for k in ("disallowed-types", "disallowed-methods"):
+                    old_s = {e["path"] if isinstance(e, dict) else str(e) for e in oc.get(k, ())}
+                    new_s = {e["path"] if isinstance(e, dict) else str(e) for e in nc.get(k, ())}
+                    if rem := sorted(old_s - new_s):
+                        v.append(f"[lints] removed from {np} {k}: {rem}")
+        if op.startswith("tests/") and op != "tests/_witness.py" and st == "D":
+            v.append(f"[test-integrity] deleted/renamed {op}")
+        elif op.startswith("tests/test_") and op.endswith(".py") and not (
+            np.startswith("tests/test_") and np.endswith(".py")
+        ):
+            v.append(f"[test-integrity] deleted/renamed {op}")
+        elif np.startswith("tests/") and np.endswith(".py") and np != "tests/_witness.py" and st != "D":
+            try:
+                hs = _audit_py_source(show(head, np), np, check_witness=False, ban_redef=True)
+            except SyntaxError as exc:
+                v.append(f"[test-integrity] syntax error in {np}: {exc}")
+            else:
+                v.extend(hs["redefs"])
+                if np.startswith("tests/test_"):
+                    if hs["gutted"]:
+                        v.append(f"[test-integrity] gutted {np}: {hs['gutted']}")
+                    if is_mod:
+                        bs = _audit_py_source(show(mb, op), op, check_witness=False, ban_redef=False)
+                        if hs["active"] < bs["active"] or hs["skipped"] > bs["skipped"]:
+                            v.append(f"[test-integrity] shrunk/skipped {np}")
+                        for fn, on in bs["fn_asserts"].items():
+                            if hs["fn_asserts"].get(fn, -1) < on:
+                                v.append(f"[test-integrity] deleted/shrunk {np}::{fn}")
+        if "tests/_witness.py" in (op, np) and is_mod:
+            try:
+                head_ast = ast.parse(show(head, np))
+            except SyntaxError as exc:
+                v.append(f"[witness] syntax error in {np}: {exc}")
+            else:
+                wfn = next(
+                    (n for n in head_ast.body if isinstance(n, ast.FunctionDef) and n.name == "assert_native_witness"),
+                    None,
+                )
+                if wfn is None:
+                    v.append("[witness] removed assert_native_witness")
+                else:
+                    strs = {n.value for n in ast.walk(wfn) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+                    if miss := [k for k in ("compiled", *WITNESS_KEYS) if k not in strs]:
+                        v.append(f"[witness] missing Iron-Law check(s): {miss}")
+                    base_wfn = next(
+                        (
+                            n for n in ast.parse(show(mb, op)).body
+                            if isinstance(n, ast.FunctionDef) and n.name == "assert_native_witness"
+                        ),
+                        None,
+                    )
+                    if base_wfn is not None and _count_fn_asserts(wfn) < _count_fn_asserts(base_wfn):
+                        v.append("[witness] shrunk assertions in assert_native_witness")
+        if "crates/v16-macros/tests/governance.rs" in (op, np) and is_mod:
+            bt, bi = _rust_test_map(show(mb, op))
+            hm, hi = _rust_test_map(show(head, np))
+            if hi > bi:
+                v.append(f"[governance] added #[ignore] in governance.rs ({bi}->{hi})")
+            for tn, cnt in bt.items():
+                if hm.get(tn, -1) < cnt:
+                    v.append(f"[governance] deleted/shrunk governance.rs::{tn}")
+        if "tools/repo_guard.py" in (op, np) and is_mod:
+            try:
+                ot, nt = ast.parse(show(mb, op)), ast.parse(show(head, np))
+            except SyntaxError as exc:
+                v.append(f"[governance] syntax error in tools/repo_guard.py: {exc}")
+            else:
+                nfns = {
+                    n.name: n for n in nt.body
+                    if isinstance(n, ast.FunctionDef) and (n.name == "main" or n.name.startswith("check_"))
+                }
+                base_fns = sorted(
+                    n.name for n in ot.body
+                    if isinstance(n, ast.FunctionDef) and (n.name == "main" or n.name.startswith("check_"))
+                )
+                for fn in base_fns:
+                    if fn not in nfns or _is_gutted_guard_fn(nfns[fn]):
+                        v.append(f"[governance] removed/gutted {fn} in tools/repo_guard.py")
+        if "bench/ratchet.json" in (op, np) and is_mod:
+            try:
+                oj, nj = json.loads(show(mb, op)), json.loads(show(head, np))
+            except json.JSONDecodeError as exc:
+                v.append(f"[ratchet] invalid JSON in bench/ratchet.json: {exc}")
+            else:
+                for k, ov in oj.items():
+                    if k.startswith("max_") and isinstance(ov, (int, float)):
+                        if not isinstance(nv := nj.get(k), (int, float)) or nv > ov:
+                            v.append(f"[ratchet] raised/removed ceiling {k}: {ov}->{nj.get(k)}")
+                if add_e := sorted(
+                    set(nj.get("grandfathered_dead_env_vars", ())) - set(oj.get("grandfathered_dead_env_vars", ()))
+                ):
+                    v.append(f"[ratchet] added grandfathered_dead_env_vars: {add_e}")
+                is_refactor = (
+                    nj.get("ratchet_mode") == "refactor"
+                    and isinstance(nj.get("phase"), str)
+                    and bool(nj["phase"].strip())
+                )
+                if not is_refactor:
+                    new_tiers = nj.get("tiers", {})
+                    if not isinstance(new_tiers, dict):
+                        new_tiers = {}
+                    secs = [("overall", oj.get("overall", {}), nj.get("overall", {}))]
+                    secs.extend(
+                        (f"tiers.{t}", tv, new_tiers.get(t, {}))
+                        for t, tv in oj.get("tiers", {}).items()
+                    )
+                    for sec, os_, ns_ in secs:
+                        if not isinstance(ns_, dict):
+                            ns_ = {}
+                        for fk in ("min_geomean_speedup", "min_native_count"):
+                            if fk in os_ and ns_.get(fk, -1) < os_[fk]:
+                                v.append(f"[ratchet] lowered {sec}.{fk} without refactor+phase")
+
+    for p in trusted_paths:
+        if not p.startswith("tests/") and p != "bench/ratchet.json":
+            v.append(f"[trusted-files] modified protected path without label: {p}")
+
+    eng_p = sorted({p for p in paths if p.startswith(ENG_PFX) or p in ENG_EXACT})
+    bench_p = sorted({p for p in paths if p.startswith("bench/") and p != "bench/ratchet.json"})
+    if eng_p and bench_p:
+        v.append(f"[bench-isolation] mixed engine ({len(eng_p)}) and bench/** ({len(bench_p)})")
+    return {
+        "ok": not v,
+        "merge_base": mb,
+        "paths": paths,
+        "engine_paths": eng_p,
+        "bench_paths": bench_p,
+        "trusted_paths": trusted_paths,
+        "violations": v,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    gc.disable()
+    av, flags, i = list(sys.argv[1:] if argv is None else argv), set(), 0
+    opts = {"--root": os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "--git-dir": None, "--base": None, "--head": "HEAD"}
+    while i < len(av):
+        if av[i] in opts:
+            opts[av[i]] = av[i + 1]
+            i += 2
+        elif av[i] in ("--sloc", "--check-diff", "--check-test-diff", "--classify-diff", "--json"):
+            flags.add(av[i])
+            i += 1
+        else:
+            sys.stderr.write(f"ERROR: unknown arg {av[i]!r}\n")
+            return 2
+    root, gdir, as_json = os.path.realpath(opts["--root"]), os.path.realpath(opts["--git-dir"] or opts["--root"]), "--json" in flags
+    if flags & {"--classify-diff", "--check-diff", "--check-test-diff"}:
+        import json
+        if not opts["--base"]:
+            sys.stderr.write("ERROR: --base <ref> required\n")
+            return 2
+        if "--classify-diff" in flags:
+            res = classify_diff(gdir, opts["--base"], opts["--head"])
+            print(json.dumps(res, indent=2))
+            return 0
+        res = check_diff(gdir, opts["--base"], opts["--head"])
+        if as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            details = "".join(f"\n  {x}" for x in res["violations"])
+            print(
+                f"check-diff ok={res['ok']} merge_base={res['merge_base'][:12]} "
+                f"paths={len(res['paths'])} violations={len(res['violations'])}{details}"
+            )
+        return 0 if res["ok"] else 1
+    if not os.path.isfile(os.path.join(root, "policy.toml")):
+        sys.stderr.write(f"ERROR: missing policy.toml in {root}\n")
+        return 1
+    import json
+    import tomllib
+    files, sizes = _scan_files(root)
+    cache: dict[str, str] = {}
+    stripped: dict[str, str] = {}
+    policy = tomllib.loads(_read(root, "policy.toml", cache))
+    if "--sloc" in flags:
+        sloc = compute_sloc(root, files, policy, cache, stripped)
+        t, r = sloc["total"], sloc["rust_sloc"]
+        if as_json:
+            print(json.dumps(sloc, indent=2))
+        else:
+            print(f"Core Engine SLOC (Rust + C11 island): {t['code']} code / {t['total']} total ({t['files']} files)")
+            print(f"  rust_sloc   : {r['code']:6d} code / {r['total']:6d} total ({r['files']} files)")
+            for k, s in list(sloc["subsystems"].items()) + [(f"rust:{c}", cs) for c, cs in r["crates"].items()]:
+                print(f"  {k:12s}: {s['code']:6d} code / {s['total']:6d} total ({s['files']} files)")
+        return 0
+    ast_items = [("test", r) for r in files if r.startswith("tests/") and r.endswith(".py")]
+    semi_items = [
+        ("semi", r)
+        for r in files
+        if r.endswith(".py") and (r.startswith("python/") or (r.startswith("tools/") and "/" not in r[6:]))
+    ]
+
+    ratchet = json.loads(_read(root, "bench/ratchet.json", cache)) if os.path.isfile(os.path.join(root, "bench/ratchet.json")) else {}
+
+    def run_aux(c: dict[str, str]):
+        return (
+            check_boundaries(root, files, policy, c)
+            + check_licenses_and_symlinks(root, files, policy, c)
+            + check_markdown(root, files, c),
+            check_file_size_triggers(root, files, policy, ratchet, sizes),
+        )
+    workers = aux = None
+    if hasattr(os, "fork") and len(ast_items) >= 6:
+        import ast as _ast
+        del _ast
+        gc.freeze()
+        buckets: list[list[tuple[str, str]]] = [[] for _ in range(5)]
+        loads = [0] * 5
+        for item in sorted(ast_items + semi_items, key=lambda x: sizes[x[1]] if x[0] == "test" else sizes[x[1]] // 4, reverse=True):
+            idx = loads.index(min(loads))
+            buckets[idx].append(item)
+            loads[idx] += sizes[item[1]] if item[0] == "test" else sizes[item[1]] // 4
+        workers = [_fork(lambda b=b: _run_ast_batch(root, b)) for b in buckets if b]
+        aux = _fork(lambda: run_aux({}))
+    sloc = compute_sloc(root, files, policy, cache, stripped)
+    errors = (
+        check_bench_identifiers(root, files, policy, cache, stripped)
+        + check_core_sloc_ceiling(sloc, ratchet)
+        + check_cargo_lock(root, cache)
+        + check_version_parity(root, cache)
+        + check_orphaned_tests(root, files, cache)
+    )
+    e_errs, warns = check_dead_env_vars(root, files, ratchet, cache)
+    errors.extend(e_errs)
+    a_errs, size_warns = _join(aux) if aux is not None else run_aux(cache)
+    errors.extend(a_errs)
+    warns.extend(msg for _, msg in size_warns)
+    if workers is None:
+        errors.extend(check_no_semicolon_packing(root, files, cache))
+    t_errs, af_n, ie_n = check_python_tests(root, files, ratchet, workers)
+    errors.extend(t_errs)
+    rep = {
+        "ok": not errors,
+        "errors": errors,
+        "warnings": warns,
+        "error_count": len(errors),
+        "bare_assert_false_compiled": af_n,
+        "except_import_error_pass": ie_n,
+        "sloc": sloc,
+    }
+    if as_json:
+        print(json.dumps(rep, indent=2))
+    else:
+        for w in warns:
+            print(f"WARN: {w}")
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            for rel, msg in size_warns:
+                print(f"::warning file={rel}::{msg}")
+        for e in errors:
+            print(f"ERROR: {e}")
+        t, r = sloc["total"], sloc["rust_sloc"]
+        print(
+            f"repo_guard: ok={rep['ok']} errors={len(errors)} warnings={len(warns)} "
+            f"core_sloc={t['code']} rust_sloc={r['code']} ({t['files']} files) "
+            f"bare_af={af_n} import_pass={ie_n}"
+        )
+    return 0 if rep["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

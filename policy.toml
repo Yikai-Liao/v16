@@ -7,19 +7,26 @@ trusted_files = [
   "bench/**",
   "conformance/**",
   "policy.toml",
-  "package.json",
+  "tests/**",
+  "tools/**",
 ]
 
 [license]
 spdx = "MIT"
 include = [
-  "CMakeLists.txt",
   "policy.toml",
+  "rust-toolchain.toml",
+  "clippy.toml",
+  "crates/**/*.rs",
+  "crates/*/c_island/**/*.c",
+  "crates/*/c_island/**/*.h",
   "bench/**/*.py",
-  "bench/cpp/**/*.cpp",
   "bench/**/catalog.toml",
   "bench/plans/*.toml",
-  "tools/extract_hwy_stencils.py",
+  "python/v16/**/*.py",
+  "tests/**/*.py",
+  "tools/**/*.py",
+  ".github/actions/**/*.yml",
   ".github/workflows/*.yml",
 ]
 exclude = [
@@ -31,121 +38,64 @@ exclude = [
 
 [symlinks]
 "CLAUDE.md" = "AGENTS.md"
-"cpp/CLAUDE.md" = "AGENTS.md"
 
 [pins]
-bun_package_manager = true
 uv_lock = true
 
 [code]
 core = [
-  "cpp/include/**/*.hpp",
-  "cpp/src/**/*.cpp",
-  "cpp/src/**/*.hpp",
+  "crates/*/src/**/*.rs",
+  "crates/*/c_island/**/*.c",
+  "crates/*/c_island/**/*.h",
 ]
-exclude = [
-  "cpp/include/substrate/hwy_stencils_gen.hpp",
-]
+exclude = []
 
 [code.subsystems]
-substrate = ["cpp/include/substrate/**", "cpp/src/substrate/**"]
-v16 = ["cpp/include/v16/**", "cpp/src/v16/**"]
+macros = ["crates/v16-macros/src/**"]
+ir = ["crates/v16-ir/src/**"]
+codepool = ["crates/v16-codepool/src/**"]
+codegen = ["crates/v16-codegen/src/**"]
+py = ["crates/v16-py/src/**", "crates/v16-py/c_island/**"]
 
 [code.anti_specialization]
 forbid_bench_identifiers = true
 
 
 [[boundaries]]
-name = "substrate-zero-python"
+name = "core-crates-zero-python"
 files = [
-  "cpp/include/substrate/**/*.hpp",
-  "cpp/src/substrate/**/*.cpp",
-  "cpp/src/substrate/**/*.hpp",
+  "crates/v16-macros/src/**/*.rs",
+  "crates/v16-ir/src/**/*.rs",
+  "crates/v16-codegen/src/**/*.rs",
+  "crates/v16-codepool/src/**/*.rs",
 ]
-forbid_includes = ["^Python\\.h$", "^cpython/", "^v16/", "^stria/"]
-reason = "v16_substrate is a language-neutral 64-bit native IR, Highway SIMD, DCT8 arena, and unipar runtime layer; it must never include CPython headers, stria, or v16 internals."
+forbid_patterns = ["\\bpyo3\\b", "Python\\.h", "internal/pycore_"]
+reason = "Core compiler and W^X codepool crates must remain 100% Python-free."
 
 [[boundaries]]
-name = "portable-uv-and-nanobind"
+name = "portable-uv-and-rust-build"
 files = [
-  "CMakeLists.txt",
   "python/**/*.py",
   "bench/**/*.py",
-  "bench/cpp/**/*.cpp",
   "tools/**/*.py",
   "tests/**/*.py",
 ]
 forbid_patterns = ["/opt/homebrew", "/Users/", "/home/", "ctypes\\.CDLL"]
-reason = "All Python environments and native benchmark extensions must be managed portably via uv, scikit-build-core, and nanobind without machine-local paths or raw ctypes.CDLL dlopen hacks."
+reason = "All Python environments and native extensions must be managed portably via uv and maturin without machine-local paths or raw ctypes.CDLL dlopen hacks."
 
 [[boundaries]]
-name = "no-std-unordered-containers"
+name = "py-build-core-island-only-c"
 files = [
-  "cpp/include/**/*.hpp",
-  "cpp/src/**/*.cpp",
-  "cpp/src/**/*.hpp",
-]
-forbid_includes = ["^unordered_map$", "^unordered_set$"]
-reason = "Use stria::flat_map / stria::flat_set / stria::ordered_map instead of slow node-based std::unordered_map/std::unordered_set."
-
-[[boundaries]]
-name = "no-ankerl-unordered-dense"
-files = [
-  "cpp/include/**/*.hpp",
-  "cpp/src/**/*.cpp",
-  "cpp/src/**/*.hpp",
-  "cpp/tests/**/*.cpp",
-]
-forbid_includes = ["^ankerl/"]
-reason = "V16 migrated all hash containers to stria; ankerl::unordered_dense is removed."
-
-[[boundaries]]
-name = "py-build-core-island-only-headers"
-files = [
-  "cpp/include/**/*.hpp",
-  "cpp/src/substrate/**/*.cpp",
-  "cpp/src/substrate/**/*.hpp",
-  "cpp/src/v16/**/*.hpp",
-  "cpp/tests/**/*.cpp",
-  "cpp/tests/**/*.c",
+  "crates/**/*.rs",
+  "crates/*/c_island/**/*.h",
 ]
 forbid_patterns = ["^\\s*#\\s*define\\s+Py_BUILD_CORE\\b"]
-reason = "Py_BUILD_CORE must NEVER be defined in headers, substrate, or tests; isolate all internal CPython headers in cpp/src/v16/cpython_core_island.cpp."
-
-[[boundaries]]
-name = "py-build-core-island-only-cpp"
-files = [
-  "cpp/src/v16/**/*.cpp",
-]
-forbid_patterns = ["^\\s*#\\s*define\\s+Py_BUILD_CORE\\b(?!\\s*//\\s*SOLE_CORE_ISLAND\\s*$)"]
-reason = "Py_BUILD_CORE is exclusively permitted in cpp/src/v16/cpython_core_island.cpp."
-
-[[boundaries]]
-name = "no-shadow-capi-interpreter"
-files = [
-  "cpp/include/**/*.hpp",
-  "cpp/src/**/*.cpp",
-  "cpp/src/**/*.hpp",
-]
-forbid_patterns = [
-  "\\bHostOpKind\\b",
-  "\\bHostOpDesc\\b",
-  "\\bK_HOST_OP_BASE\\b",
-  "\\bexec_py_capi\\b",
-  "\\bemit_boxed_nonterm_inst\\b",
-  "\\bsafepoint_trip\\b",
-  "\\bbool_const_mask\\b",
-  "\\bbool_const_vals\\b",
-  "\\bSTREAM_DAG_",
-]
-reason = "V16 must lower Python 3.15 semantics directly to the 32 verified primitives without smuggling a shadow C-API opcode interpreter, fake safepoint flags, or warmup boolean constant baking."
+reason = "Py_BUILD_CORE must NEVER be defined in headers or Rust sources; pass -DPy_BUILD_CORE=1 only to c_island/py3*.c via build.rs."
 
 [[boundaries]]
 name = "lift-zero-name-heuristics"
 files = [
-  "cpp/src/v16/lift/**/*.cpp",
-  "cpp/src/v16/lift/**/*.hpp",
-  "cpp/src/v16/lift_py315.cpp",
+  "crates/v16-py/src/lifter.rs",
 ]
 forbid_patterns = [
   "\\bPyUnicode_Compare",
@@ -155,14 +105,14 @@ forbid_patterns = [
   "\\bstrstr\\b",
   "\\bmemcmp\\b",
 ]
-reason = "Bytecode-to-PrimIR lifting must operate purely on CPython opcodes, watcher tokens, and object/type layouts without string-matching function, variable, class, or attribute names."
+reason = "Bytecode-to-PrimIR lifting must operate purely on canonical opcodes, watcher epochs, and object/type layouts without string-matching function, variable, class, or attribute names."
 
 [[boundaries]]
 name = "no-benchmark-name-special-casing"
 files = [
-  "cpp/include/**/*.hpp",
-  "cpp/src/**/*.cpp",
-  "cpp/src/**/*.hpp",
+  "crates/*/src/**/*.rs",
+  "crates/*/c_island/**/*.c",
+  "crates/*/c_island/**/*.h",
 ]
 forbid_patterns = [
   "awfy_",

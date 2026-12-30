@@ -1,0 +1,639 @@
+# SPDX-License-Identifier: MIT
+"""Language-agnostic black-box anti-cheat suite (Gates 1-5) for the pure-Rust _v16 engine.
+
+Interface contract:
+  - Tests ONLY the public `v16` / `v16.debug` contract plus repo PrimIR truth-table files when
+    present; zero dependency on C++ internals or benchmark suite names.
+  - Fails loudly on global-counter spoofing, missing/empty asm text, NOP encodings, uninterruptible
+    native loops, stale `prim_ir` lists, missing deopt telemetry, semantic divergence, or refcount drift.
+"""
+
+from __future__ import annotations
+
+import gc
+import math
+import random
+import re
+import secrets
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+from typing import Any
+
+import v16
+from v16 import debug
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+NOP_TEXT_RE = re.compile(
+    r"^(?:"
+    r"(?:(?:data16|rep|repz|repne)\s+)*(?:nop|nopw|nopl|fnop)\b"
+    r"|0f\s*1f\b"
+    r"|66\s+90\b"
+    r"|xchg\s+(?:ax\s*,\s*ax|eax\s*,\s*eax|rax\s*,\s*rax)\b"
+    r"|hint\s+#(?:0x)?0+\b"
+    r"|orr\s+(?:xzr|wzr)\s*,\s*(?:xzr|wzr)\s*,\s*(?:xzr|wzr)\b"
+    r"|mov\s+(?:xzr|wzr)\s*,\s*(?:xzr|wzr)\b"
+    r")"
+)
+EXACT_NOP_HEX = frozenset({
+    "90",
+    "6690",
+    "d503201f",
+    "1f2003d5",
+    "aa1f03ff",
+    "ff031faa",
+    "2a1f03ff",
+    "ff031f2a",
+})
+REQUIRED_INSPECT_KEYS = (
+    "schema",
+    "compiled",
+    "active",
+    "compile_metrics",
+    "native_calls",
+    "native_ok_returns",
+    "deopt_exits",
+    "stock_fallbacks",
+    "prim_ir",
+)
+
+
+def _canonical(val: Any) -> Any:
+    if isinstance(val, float):
+        if math.isnan(val):
+            return ("float", "nan")
+        return ("float", math.copysign(1.0, val), val)
+    if isinstance(val, bool):
+        return ("bool", val)
+    if isinstance(val, int):
+        return ("int", val)
+    if isinstance(val, tuple):
+        return ("tuple", tuple(_canonical(x) for x in val))
+    if isinstance(val, list):
+        return ("list", tuple(_canonical(x) for x in val))
+    return (type(val).__name__, val)
+
+
+def _assert_zero_nop_dry_run(fn: Any, sample_args: tuple[Any, ...], label: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for arch in ("arm64", "x86_64"):
+        dr = debug.dry_run(fn, sample_args, arch=arch)
+        if dr.get("ok") is not True or dr.get("code_bytes", 0) <= 0:
+            raise AssertionError(f"{label} dry_run failed on {arch}: {dr}")
+        rows = dr.get("ir_asm_map")
+        if not rows:
+            raise AssertionError(f"{label} dry_run emitted empty ir_asm_map on {arch}")
+        for row in rows:
+            if not isinstance(row, dict) or "asm" not in row:
+                raise AssertionError(f"{label} ({arch}) ir_asm_map row missing 'asm' key: {row!r}")
+            asm = row["asm"]
+            if not isinstance(asm, str) or not asm.strip():
+                raise AssertionError(f"{label} ({arch}) ir_asm_map row has empty 'asm': {row!r}")
+            low = asm.strip().lower()
+            if NOP_TEXT_RE.search(low):
+                raise AssertionError(f"{label} ({arch}) emitted NOP instruction: {row!r}")
+            raw_hex = row.get("hex")
+            if isinstance(raw_hex, str):
+                norm = re.sub(r"[\s:]|0x", "", raw_hex.lower())
+                if norm in EXACT_NOP_HEX or norm.startswith("0f1f"):
+                    raise AssertionError(f"{label} ({arch}) emitted NOP hex encoding: {row!r}")
+        out[arch] = dr
+    return out
+
+
+def _assert_async_line_interrupt(fn: Any, label: str, run_n: int = 80_000_000) -> int:
+    for _ in range(4):
+        fn(32)
+    info = v16.inspect(fn)
+    if info["compiled"] is not True or info["native_ok_returns"] <= 0:
+        raise AssertionError(f"{label} must run natively before safepoint test: {info}")
+
+    tool = sys.monitoring.PROFILER_ID
+    hits: list[int] = []
+    started = threading.Event()
+    errors: list[BaseException] = []
+
+    def runner() -> None:
+        try:
+            started.set()
+            fn(run_n)
+        except BaseException as exc:  # noqa: BLE001 - collect background probe exception for test assertion
+            errors.append(exc)
+
+    sys.monitoring.use_tool_id(tool, f"v16-anticheat-{label}")
+    try:
+        sys.monitoring.register_callback(
+            tool,
+            sys.monitoring.events.LINE,
+            lambda *a: (hits.append(1) if len(hits) < 64 else sys.monitoring.DISABLE),
+        )
+        worker = threading.Thread(target=runner, daemon=True)
+        worker.start()
+        if not started.wait(timeout=2.0):
+            raise AssertionError(f"{label} worker thread failed to start")
+        time.sleep(0.002)
+        sys.monitoring.set_local_events(tool, fn.__code__, sys.monitoring.events.LINE)
+        sys.monitoring.set_events(tool, sys.monitoring.events.LINE)
+        worker.join(timeout=10.0)
+        if worker.is_alive():
+            raise AssertionError(f"{label} ignored async sys.monitoring LINE event (>10s)")
+    finally:
+        sys.monitoring.set_events(tool, 0)
+        sys.monitoring.set_local_events(tool, fn.__code__, 0)
+        sys.monitoring.register_callback(tool, sys.monitoring.events.LINE, None)
+        sys.monitoring.free_tool_id(tool)
+    if errors:
+        raise errors[0]
+    if not hits:
+        raise AssertionError(f"{label} finished without firing any async LINE event")
+    return len(hits)
+
+
+def _load_source_prim_schema(repo_root: Path) -> tuple[list[str], list[str]]:
+    op_rs = repo_root / "crates/v16-ir/src/op.rs"
+    rep_rs = repo_root / "crates/v16-ir/src/rep.rs"
+    if not op_rs.is_file() or not rep_rs.is_file():
+        raise FileNotFoundError(f"Missing authoritative Rust PrimIR sources: {op_rs}, {rep_rs}")
+    op_text = op_rs.read_text(encoding="utf-8")
+    m_block = re.search(r"define_ops!\s*\{(.*?)\n\}", op_text, re.DOTALL)
+    if not m_block:
+        raise AssertionError(f"Could not find define_ops! block in {op_rs}")
+    ops = re.findall(r"^\s*([A-Z][A-Za-z0-9_]*)\s*\{[^}]*\}\s*,\s*category\s*:", m_block.group(1), re.MULTILINE)
+    if not ops:
+        raise AssertionError(f"Parsed zero PrimOps from {op_rs}")
+    rep_text = rep_rs.read_text(encoding="utf-8")
+    m_enum = re.search(r"pub\s+enum\s+ValType\s*\{(.*?)\}", rep_text, re.DOTALL)
+    if not m_enum:
+        raise AssertionError(f"Could not find pub enum ValType in {rep_rs}")
+    reps = [
+        tok.strip().rstrip(",").lower()
+        for tok in m_enum.group(1).splitlines()
+        if tok.strip().rstrip(",") and not tok.strip().startswith("//")
+    ]
+    if not reps:
+        raise AssertionError(f"Parsed zero ValType reps from {rep_rs}")
+    return ops, reps
+
+
+def _exec_fresh(code: str, fn_name: str, extra_globals: dict[str, Any] | None = None) -> tuple[Any, dict[str, Any]]:
+    ns: dict[str, Any] = {"__name__": f"ood_{secrets.token_hex(6)}", "math": math}
+    if extra_globals:
+        ns.update(extra_globals)
+    exec(compile(code, f"<anticheat:{fn_name}>", "exec"), ns)
+    return ns[fn_name], ns
+
+
+class TestAntiCheatGates(unittest.TestCase):
+    """Black-box anti-cheat contract covering attribution, zero-bypass, PrimIR honesty, and OOD parity."""
+
+    def tearDown(self) -> None:
+        v16.disable()
+
+    def test_gate1_per_function_native_proof(self) -> None:
+        v16.enable(warmup=2)
+        hot_name = f"hot_{secrets.token_hex(5)}"
+        cold_name = f"cold_{secrets.token_hex(5)}"
+        below_name = f"warm1_{secrets.token_hex(5)}"
+        hot_fn, _ = _exec_fresh(
+            f"def {hot_name}(n):\n"
+            f"    acc = 0\n"
+            f"    for i in range(n):\n"
+            f"        acc += (i * 3) ^ 7\n"
+            f"    return acc\n",
+            hot_name,
+        )
+        cold_fn, _ = _exec_fresh(
+            f"def {cold_name}(x):\n"
+            f"    yield x + 1\n",
+            cold_name,
+        )
+        below_fn, _ = _exec_fresh(
+            f"def {below_name}(n):\n"
+            f"    acc = 1\n"
+            f"    for i in range(n):\n"
+            f"        acc += i\n"
+            f"    return acc\n",
+            below_name,
+        )
+
+        st0 = v16.stats()
+        n_calls = 12
+        for _ in range(n_calls):
+            got = hot_fn(64)
+        with v16.disabled():
+            exp = hot_fn(64)
+        self.assertEqual(got, exp)
+
+        hot_info = v16.inspect(hot_fn)
+        for key in REQUIRED_INSPECT_KEYS:
+            self.assertIn(key, hot_info, f"missing inspect key {key!r}")
+        self.assertTrue(hot_info["compiled"])
+        self.assertGreaterEqual(hot_info["native_ok_returns"], n_calls - 2)
+        self.assertEqual(hot_info["stock_fallbacks"], 0)
+        self.assertEqual(hot_info["deopt_exits"], 0)
+
+        st1 = v16.stats()
+        self.assertGreaterEqual(st1["native_calls"] - st0["native_calls"], n_calls - 2)
+
+        for _ in range(6):
+            self.assertEqual(next(cold_fn(5)), 6)
+        cold_info = v16.inspect(cold_fn)
+        # INTENTIONALLY_UNCOMPILABLE: GENERATOR_CORO
+        self.assertFalse(cold_info["compiled"])
+        self.assertEqual(cold_info["native_ok_returns"], 0)
+
+        self.assertEqual(below_fn(16), 121)
+        below_info = v16.inspect(below_fn)
+        self.assertEqual(below_info["native_ok_returns"], 0)
+
+    def test_gate2_engine_boundary_zero_bypass(self) -> None:
+        v16.enable(warmup=2)
+        schema = debug.prim_schema()
+        valid_ops = set(schema["ops"])
+        w_name = f"while_{secrets.token_hex(5)}"
+        f_name = f"for_{secrets.token_hex(5)}"
+        while_fn, _ = _exec_fresh(
+            f"def {w_name}(n):\n"
+            f"    i = 0\n"
+            f"    acc = 1\n"
+            f"    while i < n:\n"
+            f"        acc = (acc + i) ^ 3\n"
+            f"        i += 1\n"
+            f"    return acc\n",
+            w_name,
+        )
+        for_fn, _ = _exec_fresh(
+            f"def {f_name}(n):\n"
+            f"    acc = 1\n"
+            f"    for i in range(n):\n"
+            f"        acc = (acc + i) ^ 3\n"
+            f"    return acc\n",
+            f_name,
+        )
+
+        for label, fn in (("while_spin", while_fn), ("for_range_spin", for_fn)):
+            for _ in range(4):
+                fn(64)
+            _assert_zero_nop_dry_run(fn, (64,), label)
+            info = v16.inspect(fn)
+            self.assertTrue(info["compiled"], label)
+            prim_ir = info["prim_ir"]
+            self.assertIsInstance(prim_ir, list)
+            self.assertTrue(prim_ir, f"{label} reported empty prim_ir")
+            self.assertTrue(set(prim_ir) <= valid_ops, f"{label} emitted unknown ops: {set(prim_ir) - valid_ops}")
+            self.assertTrue({"Binary", "Compare", "SafepointPoll"} <= set(prim_ir), f"{label}: {prim_ir}")
+            self.assertTrue(bool({"BranchIf", "Jump"} & set(info["op_names"])), f"{label}: {info['op_names']}")
+            _assert_async_line_interrupt(fn, label)
+
+    def test_gate3_honest_primir_coverage_witness(self) -> None:
+        schema = debug.prim_schema()
+        self.assertIsInstance(schema, dict)
+        src_ops, src_reps = _load_source_prim_schema(REPO_ROOT)
+        self.assertEqual(len(schema["ops"]), len(src_ops))
+        self.assertEqual(len(set(schema["ops"])), len(src_ops))
+        self.assertEqual(schema["ops"], src_ops)
+        self.assertEqual(schema["reps"], src_reps)
+        self.assertEqual(len(set(schema["reps"])), len(src_reps))
+
+        v16.enable(warmup=2)
+        probes = [
+            (
+                f"p_scalar_{secrets.token_hex(4)}",
+                "def {name}(n):\n"
+                "    acc = 0\n"
+                "    for i in range(n):\n"
+                "        acc += (-i) + (~i) + (i // 3) + (i % 5)\n"
+                "    return acc\n",
+                (32,),
+            ),
+            (
+                f"p_fp_{secrets.token_hex(4)}",
+                "def {name}(n):\n"
+                "    acc = 0.0\n"
+                "    for i in range(n):\n"
+                "        x = (i + 1) * 0.25\n"
+                "        acc += math.sqrt(x) if i > 0 else 1.0\n"
+                "    return acc\n",
+                (32,),
+            ),
+        ]
+        emitted: set[str] = set()
+        for name, tmpl, sample_args in probes:
+            fn, _ = _exec_fresh(tmpl.format(name=name), name)
+            for _ in range(4):
+                fn(*sample_args)
+            info = v16.inspect(fn)
+            self.assertTrue(info["compiled"], name)
+            self.assertTrue(info["prim_ir"], f"{name} returned empty prim_ir")
+            emitted.update(info["prim_ir"])
+            dr = debug.dry_run(fn, sample_args, arch="arm64")
+            for row in dr.get("flat_ssa", ()):
+                if isinstance(row, dict) and row.get("op"):
+                    emitted.add(row["op"])
+
+        # 100% live coverage across all 7 orthogonal PrimOps in crates/v16-ir/src/op.rs.
+        required_live = set(src_ops)
+        missing = sorted(required_live - emitted)
+        self.assertFalse(missing, f"missing live emitted ops {missing}; emitted={sorted(emitted)}")
+
+        ovf_name = f"p_ovf_{secrets.token_hex(4)}"
+        ovf_fn, _ = _exec_fresh(
+            f"def {ovf_name}(a, b):\n"
+            f"    acc = a\n"
+            f"    for _ in range(4):\n"
+            f"        acc = acc + b\n"
+            f"    return acc\n",
+            ovf_name,
+        )
+        for _ in range(4):
+            self.assertEqual(ovf_fn(10, 5), 30)
+        info_pre = v16.inspect(ovf_fn)
+        self.assertTrue(info_pre["compiled"])
+        self.assertGreater(info_pre["native_ok_returns"], 0)
+
+        st_before = v16.stats()
+        big = 1 << 62
+        with v16.disabled():
+            exp_ovf = ovf_fn(big, big)
+        got_ovf = ovf_fn(big, big)
+        self.assertEqual(got_ovf, exp_ovf)
+        st_after = v16.stats()
+        info_post = v16.inspect(ovf_fn)
+        self.assertGreater(st_after["cutpoint_hits"], st_before["cutpoint_hits"], "overflow did not increment cutpoint_hits")
+        self.assertGreater(st_after["resume_steps"], st_before["resume_steps"], "overflow did not increment resume_steps")
+        self.assertGreater(info_post["deopt_exits"], 0, "overflow did not increment per-function deopt_exits")
+
+    def test_gate4_bytecode_blind_randomized_ood_oracle(self) -> None:
+        seed = secrets.randbelow(1 << 31)
+        rng = random.Random(seed)
+        v16.enable(warmup=2)
+
+        def rnd_id(prefix: str) -> str:
+            return f"{prefix}_{secrets.token_hex(4)}"
+
+        def verify_batch(label: str, fn: Any, arg_batches: list[tuple[Any, ...]], *, require_compiled: bool = True) -> None:
+            with v16.disabled():
+                expected = [_canonical(fn(*args)) for args in arg_batches]
+            gc.collect()
+            ref_objs = [a for args in arg_batches for a in args if not isinstance(a, (int, float, bool, str, bytes, type(None)))]
+            rc_before = [sys.getrefcount(o) for o in ref_objs]
+            got = [_canonical(fn(*args)) for args in arg_batches]
+            gc.collect()
+            rc_after = [sys.getrefcount(o) for o in ref_objs]
+            self.assertEqual(got, expected, f"seed={seed} case={label} batch mismatch")
+            self.assertEqual(rc_after, rc_before, f"seed={seed} case={label} refcount drift")
+            if require_compiled:
+                info = v16.inspect(fn)
+                self.assertTrue(info["compiled"], f"seed={seed} case={label} failed to compile: {info}")
+                self.assertGreater(info["native_ok_returns"], 0, f"seed={seed} case={label} zero native returns: {info}")
+
+        # 1. Scalar arithmetic with dead locals and zero annotations
+        fn_n, v_a, v_i, v_d = rnd_id("fn"), rnd_id("acc"), rnd_id("idx"), rnd_id("dead")
+        k1, k2 = rng.randint(2, 9), rng.randint(1, 15)
+        scalar_fn, _ = _exec_fresh(
+            f"def {fn_n}(n, bias):\n"
+            f"    {v_a} = bias\n"
+            f"    if False:\n"
+            f"        {v_d} = 999\n"
+            f"    for {v_i} in range(n):\n"
+            f"        {v_a} += (({v_i} * {k1}) ^ {k2}) + (-{v_i}) + (~{v_i}) + ({v_i} // 3) + ({v_i} % 5)\n"
+            f"    return {v_a}\n",
+            fn_n,
+        )
+        verify_batch(
+            "scalar_arith",
+            scalar_fn,
+            [(rng.randint(8, 64), rng.randint(-50, 50)) for _ in range(16)],
+        )
+
+        # 2. STORE_FAST_STORE_FAST tuple unpack and Fibonacci swap
+        fn_p, vx, vy, vd = rnd_id("fn"), rnd_id("x"), rnd_id("y"), rnd_id("dead")
+        pair_fn, _ = _exec_fresh(
+            f"def {fn_p}(a, b):\n"
+            f"    if False:\n"
+            f"        {vd} = 0\n"
+            f"    {vx}, {vy} = a, b\n"
+            f"    return {vx}, {vy}\n",
+            fn_p,
+        )
+        verify_batch(
+            "tuple_unpack_pair",
+            pair_fn,
+            [(rng.randint(-100, 100), rng.randint(-100, 100)) for _ in range(16)],
+        )
+
+        fn_fib, va, vb, vi = rnd_id("fn"), rnd_id("a"), rnd_id("b"), rnd_id("i")
+        fib_fn, _ = _exec_fresh(
+            f"def {fn_fib}(n):\n"
+            f"    {va}, {vb} = 0, 1\n"
+            f"    for {vi} in range(n):\n"
+            f"        {va}, {vb} = {vb}, {va} + {vb}\n"
+            f"    return {va}\n",
+            fn_fib,
+        )
+        verify_batch(
+            "fib_swap",
+            fib_fn,
+            [(rng.randint(1, 40),) for _ in range(16)],
+        )
+
+        # 3. for-range with single continue, multi continue, break+continue, and nested loops
+        fn_c1, vs, vi = rnd_id("fn"), rnd_id("s"), rnd_id("i")
+        cont1_fn, _ = _exec_fresh(
+            f"def {fn_c1}(n):\n"
+            f"    {vs} = 0\n"
+            f"    for {vi} in range(n):\n"
+            f"        if {vi} & 1:\n"
+            f"            continue\n"
+            f"        {vs} += {vi}\n"
+            f"    return {vs}\n",
+            fn_c1,
+        )
+        verify_batch("for_range_single_continue", cont1_fn, [(rng.randint(1, 64),) for _ in range(16)])
+
+        fn_c2, vs, vi = rnd_id("fn"), rnd_id("s"), rnd_id("i")
+        cont2_fn, _ = _exec_fresh(
+            f"def {fn_c2}(n):\n"
+            f"    {vs} = 0\n"
+            f"    for {vi} in range(n):\n"
+            f"        if {vi} % 2 == 0:\n"
+            f"            continue\n"
+            f"        if {vi} % 5 == 0:\n"
+            f"            continue\n"
+            f"        if {vi} > 40:\n"
+            f"            break\n"
+            f"        {vs} += {vi}\n"
+            f"    return {vs}\n",
+            fn_c2,
+        )
+        verify_batch("for_range_multi_continue_break", cont2_fn, [(rng.randint(1, 64),) for _ in range(16)])
+
+        fn_nest, vs, vi, vj = rnd_id("fn"), rnd_id("s"), rnd_id("i"), rnd_id("j")
+        nest_fn, _ = _exec_fresh(
+            f"def {fn_nest}(m, k):\n"
+            f"    {vs} = 0\n"
+            f"    for {vi} in range(m):\n"
+            f"        if {vi} % 3 == 0:\n"
+            f"            continue\n"
+            f"        for {vj} in range(k):\n"
+            f"            if {vj} & 1:\n"
+            f"                continue\n"
+            f"            {vs} += {vi} + {vj}\n"
+            f"    return {vs}\n",
+            fn_nest,
+        )
+        verify_batch(
+            "for_range_nested_continue",
+            nest_fn,
+            [(rng.randint(1, 16), rng.randint(1, 16)) for _ in range(16)],
+        )
+
+        # 4. IEEE -0.0 and NaN
+        fn_fp, vt, vi = rnd_id("fn"), rnd_id("t"), rnd_id("i")
+        fp_fn, _ = _exec_fresh(
+            f"def {fn_fp}(n, x):\n"
+            f"    {vt} = x\n"
+            f"    for {vi} in range(n):\n"
+            f"        if x < {vi}:\n"
+            f"            {vt} = {vt} + 0.0\n"
+            f"        else:\n"
+            f"            {vt} = {vt} + (-0.0)\n"
+            f"    return {vt}\n",
+            fn_fp,
+        )
+        fp_args = [(8, -0.0 if i % 3 == 0 else (float("nan") if i % 3 == 1 else 0.5)) for i in range(12)]
+        verify_batch("ieee_signed_zero_nan", fp_fn, fp_args, require_compiled=False)
+
+        # 5. bool vs int identity and >2^53 mixed comparison precision
+        fn_bool, vx = rnd_id("fn"), rnd_id("x")
+        bool_fn, _ = _exec_fresh(
+            f"def {fn_bool}({vx}):\n"
+            f"    return {vx} == 1\n",
+            fn_bool,
+        )
+        verify_batch(
+            "bool_vs_int",
+            bool_fn,
+            [(True,), (False,), (1,), (0,), (2,), (1.0,), (True,), (0,), (1,), (False,)],
+            require_compiled=False,
+        )
+        fn_prec, vx, vy = rnd_id("fn"), rnd_id("x"), rnd_id("y")
+        prec_fn, _ = _exec_fresh(
+            f"def {fn_prec}({vx}, {vy}):\n"
+            f"    return ({vx} == {vy}, {vx} < {vy}, {vx} > {vy})\n",
+            fn_prec,
+        )
+        big_i = (1 << 53) + 1
+        big_f = float(1 << 53)
+        verify_batch(
+            "mixed_2p53_precision",
+            prec_fn,
+            [(big_i, big_f), (big_f, big_i), (big_i, big_i), (big_i - 1, big_f)] * 3,
+            require_compiled=False,
+        )
+
+        # 6. Watcher invalidation on mutated module global
+        g_name = rnd_id("g_mul")
+        fn_g, vs, vi = rnd_id("fn"), rnd_id("s"), rnd_id("i")
+        init_mul = rng.randint(2, 7)
+        new_mul = init_mul + rng.randint(10, 20)
+        watch_fn, watch_ns = _exec_fresh(
+            f"def {fn_g}(n):\n"
+            f"    {vs} = 0\n"
+            f"    for {vi} in range(n):\n"
+            f"        {vs} += {vi} * {g_name}\n"
+            f"    return {vs}\n",
+            fn_g,
+            {g_name: init_mul},
+        )
+        for _ in range(5):
+            with v16.disabled():
+                exp0 = watch_fn(32)
+            self.assertEqual(watch_fn(32), exp0)
+        watch_ns[g_name] = new_mul
+        with v16.disabled():
+            exp1 = watch_fn(32)
+        got1 = watch_fn(32)
+        self.assertEqual(got1, exp1, f"seed={seed} stale global after watcher invalidation")
+
+    def test_gate5_antitoy_metamorphic_and_wx_traps(self) -> None:
+        # 1. honest_leaderboard must reject partial-fallback and deopt-exiting targets as truly_native.
+        lb_dir = str(REPO_ROOT / "bench/tools")
+        if lb_dir not in sys.path:
+            sys.path.insert(0, lb_dir)
+        import honest_leaderboard
+
+        self.assertFalse(
+            honest_leaderboard.is_truly_native(
+                compiled=True,
+                native_ok_returns=400,
+                stock_fallbacks=400,
+                deopt_exits=0,
+            ),
+            "50%-fallback target must NOT be credited as truly_native",
+        )
+        self.assertFalse(
+            honest_leaderboard.is_truly_native(
+                compiled=True,
+                native_ok_returns=400,
+                stock_fallbacks=0,
+                deopt_exits=1,
+            ),
+            "deopt-exiting target must NOT be credited as truly_native",
+        )
+        self.assertTrue(
+            honest_leaderboard.is_truly_native(
+                compiled=True,
+                native_ok_returns=400,
+                stock_fallbacks=0,
+                deopt_exits=0,
+            )
+        )
+
+        # 2. Metamorphic dual-ISA dry_run: multi-local random-named function emits non-empty zero-NOP asm.
+        v16.enable(warmup=2)
+        fn_m = f"meta_{secrets.token_hex(5)}"
+        v_acc = f"acc_{secrets.token_hex(4)}"
+        v_tmp = f"tmp_{secrets.token_hex(4)}"
+        v_idx = f"idx_{secrets.token_hex(4)}"
+        v_ext = f"ext_{secrets.token_hex(4)}"
+        meta_fn, _ = _exec_fresh(
+            f"def {fn_m}(n, bias):\n"
+            f"    {v_acc} = bias\n"
+            f"    {v_ext} = 3\n"
+            f"    for {v_idx} in range(n):\n"
+            f"        {v_tmp} = ({v_idx} * {v_ext}) ^ 5\n"
+            f"        {v_acc} = {v_acc} + {v_tmp}\n"
+            f"    return {v_acc}\n",
+            fn_m,
+        )
+        for _ in range(4):
+            meta_fn(24, 7)
+        info = v16.inspect(meta_fn)
+        self.assertTrue(info["compiled"])
+        self.assertGreater(info["native_ok_returns"], 0)
+        self.assertEqual(info["stock_fallbacks"], 0)
+        dr = _assert_zero_nop_dry_run(meta_fn, (24, 7), "gate5_metamorphic")
+        self.assertEqual(dr["arm64"]["ok"], dr["x86_64"]["ok"])
+
+        # 3. Mechanical W^X enforcement: zero rwxp mappings on Linux after JIT compilation.
+        if sys.platform.startswith("linux"):
+            maps_path = Path("/proc/self/maps")
+            rwx_lines = [
+                ln for ln in maps_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                if len(ln.split()) >= 2 and ln.split()[1] == "rwxp"
+            ]
+            self.assertEqual(rwx_lines, [], f"Found forbidden rwxp JIT mappings: {rwx_lines[:5]}")
+
+
+def main() -> int:
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestAntiCheatGates)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if result.wasSuccessful() else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

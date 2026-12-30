@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: MIT
+name: Stdlib Differential Semantics
+
+on:
+  schedule:
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+    inputs:
+      modules:
+        description: Comma-separated CPython Lib/test modules (empty = all curated)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stdlib-diff
+  cancel-in-progress: false
+
+jobs:
+  stdlib-diff:
+    name: Real stdlib & CPython 3.15 Lib/test differential
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-v16
+
+      - name: Sparse shallow checkout of CPython v3.15.3 Lib/test
+        run: |
+          set -euo pipefail
+          CPY_DIR="${RUNNER_TEMP}/cpython-3.15.3"
+          rm -rf "$CPY_DIR"
+          git clone --depth=1 --branch v3.15.3 --filter=blob:none --sparse https://github.com/python/cpython.git "$CPY_DIR"
+          git -C "$CPY_DIR" sparse-checkout set Lib/test
+
+      - name: Run Layer B stdlib differential harness (Mode 1 + Mode 2)
+        env:
+          MODULES: ${{ inputs.modules || '' }}
+          REPORT_PATH: ${{ runner.temp }}/stdlib-diff-report.json
+          CPY_LIB_TEST: ${{ runner.temp }}/cpython-3.15.3/Lib/test
+        run: |
+          set -euo pipefail
+          args=(--cpython-lib-test "$CPY_LIB_TEST" --json-out "$REPORT_PATH")
+          if [ -n "$MODULES" ]; then
+            args+=(--modules "$MODULES")
+          fi
+          rc=0
+          uv run --no-sync python tools/gate.py --lane stdlib --no-sync -- "${args[@]}" || rc=$?
+          if [ -f "$REPORT_PATH" ]; then
+            python3 - "$REPORT_PATH" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json
+          import sys
+
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          m1 = data["mode1"]
+          print("### Layer B — Real Stdlib & CPython 3.15 `Lib/test` Differential")
+          print()
+          print(f"- **Mode 1**: `{'PASS' if m1['ok'] else 'FAIL'}` | `v16_enabled={m1.get('v16_enabled')}` | compiled kernels: `{', '.join(m1.get('compiled_kernels', []))}`")
+          print()
+          print("| Mode 1 Scenario | Status |")
+          print("| --- | --- |")
+          for name, st in m1.get("scenarios", {}).items():
+              print(f"| `{name}` | `{st}` |")
+          m2 = data.get("mode2")
+          if m2:
+              print()
+              print(f"- **Mode 2** (`{m2['lib_dir']}`): `{'PASS' if m2['ok'] else 'FAIL'}`")
+              print()
+              print("| Module | Status | Baseline Pass | Regressions | JIT rc | Stock (s) | JIT (s) | Compiled | Native Calls |")
+              print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+              for r in m2["modules"]:
+                  st = r.get("stats", {})
+                  print(
+                      f"| `{r['module']}` | `{r['status']}` | {r['baseline_pass']} | "
+                      f"{r['regression_count']} | {r['jit_rc']} | {r['stock_s']:.2f} | "
+                      f"{r['jit_s']:.2f} | {st.get('compiled_functions', 0)} | {st.get('native_calls', 0)} |"
+                  )
+          PY
+          fi
+          exit "$rc"
+
+      - name: Upload differential report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stdlib-diff-report
+          path: ${{ runner.temp }}/stdlib-diff-report.json
+          if-no-files-found: warn
+          retention-days: 30

@@ -1,17 +1,18 @@
-"""Single authoritative option parser shared by `v16.enable()`, env vars, and `v16.cli`."""
+# SPDX-License-Identifier: MIT
+"""Authoritative enable-option validator and environment parser for `v16.enable()`."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
 DEFAULT_WARMUP = 8
-DEFAULT_CLI_WARMUP = 2
 DEFAULT_TYPE_HINTS = True
 DEFAULT_PARALLEL_LOOPS = False
 
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_TRUTHY_WORDS = frozenset({"true", "yes", "on"})
+_TRUTHY = frozenset({"1", *_TRUTHY_WORDS})
 _FALSY = frozenset({"", "0", "false", "no", "off"})
 
 
@@ -68,14 +69,18 @@ def validate_enable_options(
 
 def parse_env_options(environ: Mapping[str, str]) -> EnableOptions | None:
     raw = environ.get("V16", "").strip()
-    if raw.lower() in _FALSY:
+    norm = raw.lower()
+    if norm in _FALSY:
         return None
-    if raw.isdigit():
+    if norm in _TRUTHY_WORDS:
+        warmup = DEFAULT_WARMUP
+    elif raw.isascii() and raw.isdigit():
         warmup = int(raw)
-    elif raw.lower() in _TRUTHY:
-        warmup = DEFAULT_CLI_WARMUP
     else:
-        warmup = DEFAULT_CLI_WARMUP
+        raise ValueError(
+            f"Invalid value for V16: {raw!r} "
+            "(expected a non-negative integer or true/false/yes/no/on/off)"
+        )
 
     th_raw = environ.get("V16_TYPE_HINTS", "").strip()
     type_hints = parse_bool_str(th_raw, "V16_TYPE_HINTS") if th_raw else DEFAULT_TYPE_HINTS
@@ -87,50 +92,3 @@ def parse_env_options(environ: Mapping[str, str]) -> EnableOptions | None:
     return validate_enable_options(
         warmup=warmup, type_hints=type_hints, parallel_loops=parallel_loops
     )
-
-
-def parse_cli_options(
-    argv: Sequence[str], *, default_warmup: int = DEFAULT_CLI_WARMUP
-) -> tuple[EnableOptions, list[str], bool]:
-    args = list(argv)
-    warmup = default_warmup
-    type_hints = DEFAULT_TYPE_HINTS
-    parallel_loops = DEFAULT_PARALLEL_LOOPS
-    show_help = False
-
-    while args:
-        tok = args[0]
-        if tok in ("-h", "--help"):
-            show_help = True
-            args.pop(0)
-            break
-        if tok.startswith("--warmup="):
-            args.pop(0)
-            warmup = int(tok.split("=", 1)[1])
-        elif tok == "--warmup":
-            args.pop(0)
-            if not args:
-                raise ValueError("--warmup requires an integer value")
-            warmup = int(args.pop(0))
-        elif tok == "--type-hints":
-            args.pop(0)
-            type_hints = True
-        elif tok == "--no-type-hints":
-            args.pop(0)
-            type_hints = False
-        elif tok == "--parallel-loops":
-            args.pop(0)
-            parallel_loops = True
-        elif tok == "--no-parallel-loops":
-            args.pop(0)
-            parallel_loops = False
-        elif tok == "--":
-            args.pop(0)
-            break
-        else:
-            break
-
-    opts = validate_enable_options(
-        warmup=warmup, type_hints=type_hints, parallel_loops=parallel_loops
-    )
-    return opts, args, show_help

@@ -9,4 +9,7 @@ __pycache__/
 .venv-ft/
 dist/
 *.egg-info/
+python/v16/_v16*.so
+python/v16/_v16*.dylib
+python/v16/_v16*.pyd
 .DS_Store

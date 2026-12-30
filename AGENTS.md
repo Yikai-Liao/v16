@@ -1,63 +1,37 @@
 # Working on V16
 
-Build a compact, sound C++20 + Google Highway native JIT compiler for stock CPython 3.15+ (`arm64` and `x86_64`), preserving 100% CPython ABI and C-extension wheel compatibility. Prefer general compiler passes, shared IR primitives, and strict layer boundaries over workload-specific special cases. Code and documentation are in English. `CLAUDE.md` is a symlink to this file; edit `AGENTS.md` directly.
+2027 academic+industrial reference JIT making real-world Python 3.12–3.15+ / 3.15t (`arm64`, `x86_64`) fast; ABI/wheel compatible, anti-AI-slop stronghold. `CLAUDE.md` symlinks here.
 
-## Start with the task
+## Architectural Sovereignty
 
-| Task | Read |
-|---|---|
-| Semantics, ABI, refcounts, watchers, or deoptimization | [Semantics](conformance/semantics.md) |
-| C++20 substrate (`v16_substrate`) or `_v16` compiler changes | [Engine reference](docs/design/engine.md) and [`cpp/AGENTS.md`](cpp/AGENTS.md) |
-| Public Python API, CLI, or `v16.debug` | [Getting started](docs/guide/getting-started.md) |
-| Performance work or peer benchmarks | [Benchmarking protocol](docs/development/benchmarking.md) |
-| Mechanical boundaries, SPDX headers, or Core SLOC | [`policy.toml`](policy.toml) |
-| Commit, review rubric, or PR | [Contributing](CONTRIBUTING.md) and [review rubric](.agentic-review.md) |
-| Releases or unfinished work | [Releasing](RELEASING.md) or [Roadmap](ROADMAP.md) |
+- Reject LLVM family outright (cold-start latency unacceptable).
+- No monolithic JIT lock-in boxing in IR, ICs, speculative guards, or deopt.
+- Reuse sub-JIT building blocks (assemblers, disassemblers, regalloc, W^X pools, unwind, EBR, SIMD) while owning Python-first IR, patchable ICs, SROA, RC, and deopt.
 
-[The documentation index](docs/README.md) maps every fact to its single owner.
+## Iron Laws
 
-## Development loop
+- Zero ornamental code: every pass, op, hook, or module needs a live Python witness.
+- Real-world truth over micro-toys: credit native execution only via per-function `v16.inspect(fn)` (`native_ok_returns > 0`, `stock_fallbacks == 0`, `deopt_exits == 0`); zero silent fallbacks.
+- General passes only; no magic ceilings, peepholes, or name heuristics.
+- Buy-before-build: reuse crates unless flamegraph justifies custom code; judge by paired speedup vs Core SLOC (`tools/repo_guard.py --sloc`). Never raise `max_core_sloc` preemptively (only after global simplification + cross-family review proves necessity), and never line-golf or use `#[rustfmt::skip]` to game SLOC (`rustfmt.toml` + `cargo fmt --check` enforced).
+- Follow [docs/design/engine.md](docs/design/engine.md) for Rust crate boundaries, `pyo3`/C11-island isolation, and naming (no `v16_` macro prefixes; one `py3XX.c` per CPython minor version).
+- PR-only workflow: never commit or push directly to `main`; every change lands via a feature branch + GitHub PR with green PR CI.
+- Never edit `policy.toml`, `bench/**`, `tests/**`, `tools/**`, or `.github/**` in opt PRs. Refactors set `ratchet_mode="refactor"` + non-empty `phase` in `bench/ratchet.json`; never skip benchmarks.
+- Small vertical slices, 64-bit only: ship live-witness slices per commit (no big-bang dumps); 64-bit targets only.
+- Overlapping review & CI ratchet: 2+ cross-family, multi-size, full-scope reviews per slice; every bug adds test + CI class detector.
 
-Use `uv` for Python 3.15+ + `scikit-build-core` builds and the Foundry CLI (`bun run --silent tools ...`) from the repository root:
-
-- Governance and boundary check: `bun run --silent tools check`
-- Handwritten Core Engine SLOC delta: `bun run --silent tools code HEAD --text`
-- Build and sync native extensions (`_v16`, `cwheel_probe`, `_bench_ref`): `uv sync --locked --no-editable`
-- Paired A/B regression gate vs a commit: `bun run --silent tools compare commit HEAD --pairs 10`
-- Peer comparison vs Stock CPython 3.15 and C++20 `-O3`: `bun run --silent tools compare peers --blocks 3 --out target/v16-peers`
-
-Keep raw benchmark outputs and build directories (`build/`, `target/`) outside Git.
-
-## Engine design and discipline
-
-- **Respect the two-layer boundary.** `v16_substrate` (`cpp/include/substrate/`, `cpp/src/substrate/`) is language-neutral and must never include `<Python.h>`, `cpython/*`, or `v16/*` (`substrate-zero-python`). All CPython bytecode, object, and watcher logic stays in `cpp/src/v16/`.
-- **Single bytecode authority.** Decode CPython 3.15 bytecode exclusively through `rt::for_each_bytecode` (`EXTENDED_ARG`-exact) and honor `verify_cpython_ic_contract`.
-- **Dual-ISA parity and zero `nop`s.** Every `MachProgram` must pass `verify_mach_program` and `v16.compile_dry_run` identically on `arm64` and `x86_64` with strictly zero `nop` instructions.
-- **Unconditional Google Highway.** Never add an optional-Highway CMake toggle or scalar-only build mode; Highway is a mandatory core dependency.
-- **Generalize, do not special-case.** Judge changes by net handwritten Core Engine SLOC (`bun run --silent tools code origin/main --text`) against paired speedup. Never special-case benchmark function names, constants, or seeds.
-- **Zero silent deopt or refcount drift.** Every `_v16` optimization touching `LOAD_FAST_BORROW`, `tp_version_tag`, PEP 649 annotations, SROA escape rollback, or `dct8::lexical_arena` frame lifetimes must preserve exact `sys.getrefcount` invariance and deopt safety under dynamic mutation.
-
-## Quality boundaries
-
-- Never modify `policy.toml`, `bench/catalog.toml`, `bench/plans/*`, or `.github/workflows/*` in optimization PRs.
-- Keep all Python environments and native benchmark references portable via `uv`, `scikit-build-core`, and `nanobind` — zero machine-local paths (`/opt/homebrew`, `/Users/`, `/home/`) and zero `ctypes.CDLL` (`portable-uv-and-nanobind`).
-- Benchmark inputs in `bench/python/worker.py` must derive from `seed` (verified by Foundry's `seed=99991` canary) and report physical units (`bytes` for conserved buffer bandwidth, `calls` for composite JIT programs — never synthetic `ops/s`).
-- Every fact has one owner in [`docs/README.md`](docs/README.md#who-owns-what); link instead of restating numbers or rules.
-
-## Commands
-
-Run checks for the affected boundary from the repository root:
+## Local Gates
 
 ```sh
-bun run --silent tools check
-bun run --silent tools code HEAD --text
-uv sync --locked --no-editable
-uv run cmake -B build -DCMAKE_BUILD_TYPE=Release
-uv run cmake --build build -j 8 --target test_substrate
-./build/test_substrate
-uv run python tests/test_v16.py
-uv run python tests/test_wheel_compat.py
-uv run python bench/python/worker.py
+uv run python tools/gate.py                  # quick lane: lock, repo_guard, fmt, clippy, cargo test, sync, live witness suites
+uv run python tools/gate.py --lane pr        # full PR parity: quick + mutation check + anticheat + fuzzer + stdlib + leaderboard
+uv run python tools/gate.py --lane wheel     # isolated wheel build + /tmp install verification (env -u PYTHONPATH)
 ```
 
-Use Conventional Commits (at most 64 characters) with DCO sign-off (`git commit -s`).
+Single authority: link [docs/README.md](docs/README.md), never duplicate.
+
+| Need | Read |
+|---|---|
+| Semantics, ABI, refcounts, deopt | [conformance/semantics.md](conformance/semantics.md) |
+| Engine layout | [docs/design/engine.md](docs/design/engine.md) |
+| Review rubric | [.agentic-review.md](.agentic-review.md) |

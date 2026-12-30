@@ -1,9 +1,10 @@
-"""V16: Minimalist C++20 + Google Highway + DCT8 Arena + unipar JIT for CPython 3.15+.
+# SPDX-License-Identifier: MIT
+"""V16: Pure-Rust native JIT compiler for CPython 3.15+/3.15t (`arm64`, `x86_64`).
 
 Interface contract:
-  - Hides: CPython 3.15/3.15t direct `fn->vectorcall` patching, FlatSSA/Highway native
-    compilation, push-invalidated `WatcherGraph`, sharded execution counters, and epoch
-    reclamation.
+  - Hides: CPython 3.15/3.15t direct `fn->vectorcall` patching, orthogonal 7-op PrimIR
+    compilation via `v16-codegen` (`regalloc2` + `asmkit-rs`), push-invalidated dict/function
+    watchers, W^X `CodePool` slabs, and exact deopt to stock CPython.
   - Caller contract: `enable()`, `disable()`, and `disabled()` are process-wide (thread-safe
     on CPython 3.15t).
   - Failure semantics: unsupported functions execute identically in stock CPython; `verify()`
@@ -43,7 +44,7 @@ from ._v16 import (
     stats as _stats,
 )
 
-__version__ = "0.0.1"
+__version__ = "0.1.0"
 __all__ = [
     "enable",
     "disable",

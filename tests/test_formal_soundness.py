@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Permanent formal-verification soundness regression suite (F-01 through F-09 + Addendum #2).
 
 Locks down every concrete counterexample from the formal-verification audits of V16,
@@ -75,17 +76,20 @@ class TestFormalSoundness(unittest.TestCase):
         from v16 import debug
 
         root = pathlib.Path(__file__).resolve().parents[1]
-        spec = (root / "docs/proposals/prim-architecture/prim-ir-and-abi.md").read_text()
-        ops = set(re.findall(r"^\| \d+ \| `([^`]+)`", spec, re.MULTILINE))
-        reps = dict((name, int(code)) for name, code in re.findall(
-            r"\b(\w+)\s*=\s*(\d+)", spec.split("```cpp", 1)[1].split("```", 1)[0]))
-        header = (root / "cpp/include/substrate/prim/ir.hpp").read_text()
-        rep_enum = header.split("enum class val_rep", 1)[1].split("};", 1)[0]
-        declared_reps = {name.strip(): code for code, name in enumerate(
-            rep_enum.split("{", 1)[1].split(","))}
-        self.assertEqual(reps, declared_reps)
-        self.assertEqual(len(ops), 32)
-        self.assertEqual(set(reps.values()), set(range(16)))
+        ops_def = (root / "cpp/include/substrate/prim/ops.def").read_text()
+        reps_def = (root / "cpp/include/substrate/prim/reps.def").read_text()
+        declared_ops = re.findall(r"V16_PRIM_OP\(\s*(\w+)\s*,\s*(\d+)\s*,", ops_def)
+        declared_reps = re.findall(r"V16_PRIM_REP\(\s*(\w+)\s*,\s*(\d+)\s*\)", reps_def)
+        schema = v16._v16._prim_schema()
+        self.assertEqual(debug.prim_schema(), schema)
+        ops_list = [name for name, _ in sorted(declared_ops, key=lambda kv: int(kv[1]))]
+        reps_list = [name for name, _ in sorted(declared_reps, key=lambda kv: int(kv[1]))]
+        self.assertEqual(schema["ops"], ops_list)
+        self.assertEqual(schema["val_reps"], reps_list)
+        self.assertEqual(len(ops_list), 32)
+        self.assertEqual(len(reps_list), 16)
+        ops = set(ops_list)
+        reps = {name: code for code, name in enumerate(reps_list)}
 
         def greater(a: int, b: float) -> bool:
             return a > b

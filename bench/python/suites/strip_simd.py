@@ -85,6 +85,18 @@ def prepare_cpp(case, seed, peer):
     return lambda seq: peer.pep3118_stream(seed + seq, n, code, case.regime)
 
 
+def hot_targets(case, target):
+    """Return explicit hot Python functions executed by strip_simd cases."""
+    name = case.workload
+    if name == 'pep3118_narrow_ints_bitmap':
+        return (narrow, stream)
+    if name == 'pylist_int_exact_acc':
+        return (exact_sum,)
+    if name == 'pylist_f64_map_seq_sum':
+        return (float_sum,)
+    return (stream, transform)
+
+
 def verify(case, before, after, capabilities):
     if case.number == 40:
         assert after['cutpoint_hits'] == before['cutpoint_hits']

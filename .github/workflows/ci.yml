@@ -15,22 +15,23 @@ jobs:
   governance:
     permissions:
       contents: read
-    uses: Yikai-Liao/foundry/.github/workflows/governance.yml@main
+    uses: Yikai-Liao/foundry/.github/workflows/governance.yml@acaf981d66fa571a19eafc53df8b1619063279ec
 
   scope:
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
-      run_tests: ${{ steps.classify.outputs.run_tests }}
-      run_engine: ${{ steps.classify.outputs.run_engine }}
-      has_dual_abi: ${{ steps.classify.outputs.has_dual_abi }}
+      run_rust: ${{ steps.classify.outputs.run_rust }}
+      run_py: ${{ steps.classify.outputs.run_py }}
+      run_bench: ${{ steps.classify.outputs.run_bench }}
+      run_docs_only: ${{ steps.classify.outputs.run_docs_only }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Classify changed paths for CI & dual-ABI benchmark routing
+      - name: Classify changed paths via tools/repo_guard.py
         id: classify
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -38,73 +39,20 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
-          has_dual="false"
-          if git cat-file -e "${HEAD_SHA}:bench/py315/catalog.toml" 2>/dev/null && \
-             git cat-file -e "${HEAD_SHA}:bench/py315t/catalog.toml" 2>/dev/null && \
-             git cat-file -e "${HEAD_SHA}:bench/plans/continuous.toml" 2>/dev/null && \
-             git cat-file -e "${HEAD_SHA}:bench/plans/continuous_315t.toml" 2>/dev/null; then
-            has_dual="true"
-          fi
-          echo "has_dual_abi=$has_dual" >> "$GITHUB_OUTPUT"
-
           if [ "$EVENT_NAME" != "pull_request" ]; then
-            echo "run_tests=true" >> "$GITHUB_OUTPUT"
-            echo "run_engine=true" >> "$GITHUB_OUTPUT"
+            echo "run_rust=true" >> "$GITHUB_OUTPUT"
+            echo "run_py=true" >> "$GITHUB_OUTPUT"
+            echo "run_bench=true" >> "$GITHUB_OUTPUT"
+            echo "run_docs_only=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-
-          python3 - << 'PY' >> "$GITHUB_OUTPUT"
-          import os, subprocess
-
-          base = os.environ["BASE_SHA"]
-          head_sha = os.environ["HEAD_SHA"]
-          raw = subprocess.check_output(
-              ["git", "diff", "--name-status", "-z", "-M", f"{base}...{head_sha}"]
-          )
-          tokens = raw.split(b"\x00")
-          if tokens and tokens[-1] == b"":
-              tokens.pop()
-
-          paths = []
-          idx = 0
-          n = len(tokens)
-          while idx < n:
-              status = tokens[idx].decode("utf-8", "surrogateescape")
-              idx += 1
-              if status.startswith(("R", "C")):
-                  if idx + 1 >= n:
-                      raise RuntimeError(f"Truncated rename/copy diff record for {status}")
-                  paths.append(tokens[idx].decode("utf-8", "surrogateescape"))
-                  paths.append(tokens[idx + 1].decode("utf-8", "surrogateescape"))
-                  idx += 2
-              elif status:
-                  if idx >= n:
-                      raise RuntimeError(f"Truncated diff record for {status}")
-                  paths.append(tokens[idx].decode("utf-8", "surrogateescape"))
-                  idx += 1
-
-          touches_engine = any(
-              p.startswith(("cpp/", "python/"))
-              or p in ("CMakeLists.txt", "pyproject.toml", "uv.lock")
-              for p in paths
-          )
-
-          def is_doc_only(path: str) -> bool:
-              if path.startswith("docs/"):
-                  return True
-              if "/" not in path and path.endswith(".md") and path not in ("AGENTS.md", "CLAUDE.md", ".agentic-review.md"):
-                  return True
-              return False
-
-          only_docs = bool(paths) and all(is_doc_only(p) for p in paths)
-          run_tests = not only_docs
-          print(f"run_tests={'true' if run_tests else 'false'}")
-          print(f"run_engine={'true' if touches_engine else 'false'}")
-          PY
+          python3 tools/repo_guard.py --classify-diff --base "$BASE_SHA" --head "$HEAD_SHA" \
+            | python3 -c 'import json, sys; d = json.load(sys.stdin); print("\n".join(f"{k}={str(bool(d[k])).lower()}" for k in ("run_rust", "run_py", "run_bench", "run_docs_only")))' \
+            >> "$GITHUB_OUTPUT"
 
   test:
     needs: [scope]
-    if: needs.scope.outputs.run_tests == 'true'
+    if: needs.scope.outputs.run_py == 'true'
     permissions:
       contents: read
     strategy:
@@ -121,139 +69,88 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-      - name: Install Google Highway & ccache (macOS)
-        if: runner.os == 'macOS'
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-        run: brew install highway ccache
-      - name: Install Google Highway, Clang & ccache (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libhwy-dev clang ccache
-      - name: Setup ccache
-        uses: hendrikmuhs/ccache-action@v1.2
-        env:
-          CCACHE_DIR: ${{ runner.temp }}/ccache
-        with:
-          variant: ccache
-          max-size: 1G
-          key: v16-test-${{ runner.os }}-${{ runner.arch }}
-      - name: Sync uv environment & run C++ substrate + Python 3.15 suites
-        env:
-          CC: clang
-          CXX: clang++
-          CCACHE_DIR: ${{ runner.temp }}/ccache
-          CMAKE_C_COMPILER_LAUNCHER: ccache
-          CMAKE_CXX_COMPILER_LAUNCHER: ccache
-          CCACHE_NOHASHDIR: "true"
-          CCACHE_SLOPPINESS: "pch_defines,time_macros,locale"
-          TMPDIR: ${{ runner.temp }}
+      - uses: ./.github/actions/setup-v16
+      - name: Run PR verification and isolated wheel gates
         run: |
           set -euo pipefail
-          runner_work="$(dirname "$RUNNER_TEMP")"
-          case "$GITHUB_WORKSPACE" in
-            "$runner_work"/*) export CCACHE_BASEDIR="$runner_work" ;;
-            *) export CCACHE_BASEDIR="$GITHUB_WORKSPACE" ;;
-          esac
-          JOBS=$(nproc 2>/dev/null || sysctl -n hw.ncpu)
-          FETCH_DIR="${RUNNER_TEMP}/v16-fetchcontent"
-          CMAKE_ARGS="-DFETCHCONTENT_BASE_DIR=${FETCH_DIR}" uv sync --locked --no-editable
-          fc_args=()
-          for src_dir in "${FETCH_DIR}"/*-src; do
-            [ -d "$src_dir" ] || continue
-            dep=$(basename "$src_dir" -src | tr '[:lower:]' '[:upper:]')
-            fc_args+=("-DFETCHCONTENT_SOURCE_DIR_${dep}=${src_dir}")
-          done
-          uv run --no-sync cmake -B build -DCMAKE_BUILD_TYPE=Release ${fc_args[@]+"${fc_args[@]}"}
-          build_targets=(test_substrate test_prim test_abi_c11 test_prim_scalar_subst test_leanker_bridge)
-          for req_t in "${build_targets[@]}"; do
-            if [ ! -f "cpp/tests/${req_t}.cpp" ] && [ ! -f "cpp/tests/${req_t}.c" ]; then
-              echo "ERROR: mandatory C/C++ test suite cpp/tests/${req_t} is missing" >&2
-              exit 1
-            fi
-          done
-          uv run --no-sync cmake --build build -j "$JOBS" --target "${build_targets[@]}"
-          for req_t in "${build_targets[@]}"; do
-            "./build/${req_t}"
-          done
-          for req_py in \
-            tests/test_v16.py \
-            tests/test_wheel_compat.py \
-            tests/test_315t_reclaim_stress.py \
-            tests/test_formal_soundness.py \
-            tests/test_offline_exporters.py; do
-            test -f "$req_py"
-            uv run --no-sync python "$req_py"
-          done
-          if [ -f cpp/src/v16/flat_ssa/driver.cpp ]; then
-            [ ! -f tests/test_external_span_oracle.py ] || uv run --no-sync python tests/test_external_span_oracle.py
-            [ ! -f tests/test_swar_oracle.py ] || uv run --no-sync python tests/test_swar_oracle.py
-          fi
-          uv run --no-sync python bench/python/worker.py
-          uv run --no-sync python bench/tools/adversarial_canary.py
-          if [ ! -f cpp/src/v16/flat_ssa/driver.cpp ]; then
-            uv run --no-sync python bench/tools/audit_conformance.py --prim-spec docs/proposals/prim-architecture/prim-ir-and-abi.md --lane py315
-          fi
-          uv run --no-sync python - << 'PY'
-          import json, subprocess, sys
+          uv run --no-sync python tools/gate.py --lane pr --no-sync
+          uv run --no-sync python tools/gate.py --lane wheel
 
-          proc = subprocess.Popen(
-              [sys.executable, "bench/python/worker.py", "--worker"],
-              stdin=subprocess.PIPE,
-              stdout=subprocess.PIPE,
-              text=True,
-          )
-          assert proc.stdin is not None and proc.stdout is not None
+  test-315t:
+    needs: [scope]
+    if: needs.scope.outputs.run_py == 'true'
+    permissions:
+      contents: read
+    name: Linux (x86_64, Python 3.15t free-threaded)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-v16
+        with:
+          python-version: "3.15t"
+          no-dev: "true"
+      - name: Run free-threaded quick and anti-cheat gates
+        env:
+          V16_REQUIRE_FREE_THREADED: "1"
+        run: |
+          set -euo pipefail
+          uv run --no-sync python tools/gate.py --lane quick --no-sync
+          env -u PYTHONPATH uv run --no-sync python tests/test_anticheat.py
 
-          def rpc(payload: dict) -> dict:
-              proc.stdin.write(json.dumps(payload) + "\n")
-              proc.stdin.flush()
-              line = proc.stdout.readline()
-              if not line:
-                  raise RuntimeError(f"Worker exited prematurely on {payload}")
-              resp = json.loads(line)
-              if "error" in resp:
-                  raise RuntimeError(f"Worker error on {payload}: {resp['error']}")
-              return resp
+  rust-safety-gates:
+    needs: [scope]
+    if: needs.scope.outputs.run_rust == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            name: Rust Safety Gates (macOS ARM64)
+          - os: ubuntu-latest
+            name: Rust Safety Gates (Linux x86_64)
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-v16
+        with:
+          targets: riscv64gc-unknown-linux-gnu
+      - name: Run Rust safety, live quick, and RISC-V cross-compilation gates
+        run: |
+          set -euo pipefail
+          uv run --no-sync python tools/gate.py --lane quick --no-sync
+          uv run --no-sync python tools/gate.py --lane cross
 
-          try:
-              cases = rpc({"action": "list"})["cases"]
-              assert cases, "Worker listed zero benchmark cases"
-              insensitive = []
-              checked = 0
-              for case in cases:
-                  cid = case["id"]
-                  if not cid.endswith("@serial"):
-                      continue
-                  col = case["columns"][0]
-                  rpc({"action": "prepare", "case_id": cid, "column": col, "seed": 1})
-                  r1 = rpc({"action": "batch", "case_id": cid, "batch": 1})
-                  rpc({"action": "prepare", "case_id": cid, "column": col, "seed": 99991})
-                  r2 = rpc({"action": "batch", "case_id": cid, "batch": 1})
-                  if r1.get("verified") is not True or r2.get("verified") is not True:
-                      raise RuntimeError(f"Unverified batch result for {cid}: seed1={r1}, seed99991={r2}")
-                  if r1["digest"] == r2["digest"]:
-                      insensitive.append(cid)
-                  checked += 1
-              if checked == 0:
-                  raise RuntimeError("Worker exposed zero @serial cases for seed-sensitivity smoke check")
-              if insensitive:
-                  raise RuntimeError(
-                      f"Seed-insensitive @serial workload(s) failed seed=1 vs seed=99991 canary: {', '.join(insensitive)}"
-                  )
-              print(f"Canary seed=99991 verified per-case across all {checked} @serial workloads")
-          finally:
-              proc.stdin.close()
-              proc.wait(timeout=10)
-          PY
+  rust-miri-strict-provenance:
+    needs: [scope]
+    if: needs.scope.outputs.run_rust == 'true'
+    permissions:
+      contents: read
+    name: Rust Miri Strict Provenance (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-v16
+        with:
+          python-version: ""
+          toolchain: nightly
+          components: "miri, rust-src"
+          sync: "false"
+          install-clang: "false"
+      - name: Run Miri strict-provenance gate
+        run: python3 tools/gate.py --lane miri
 
   ci-ok:
     if: always()
-    needs: [governance, scope, test, pr-benchmarks-legacy, pr-benchmarks-py315, pr-benchmarks-py315t]
+    needs: [governance, scope, test, test-315t, rust-safety-gates, rust-miri-strict-provenance, pr-benchmarks-py315, pr-benchmarks-py315t]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -263,92 +160,77 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           GOV_RESULT: ${{ needs.governance.result }}
           SCOPE_RESULT: ${{ needs.scope.result }}
-          RUN_TESTS: ${{ needs.scope.outputs.run_tests }}
-          RUN_ENGINE: ${{ needs.scope.outputs.run_engine }}
-          HAS_DUAL: ${{ needs.scope.outputs.has_dual_abi }}
+          RUN_RUST: ${{ needs.scope.outputs.run_rust }}
+          RUN_PY: ${{ needs.scope.outputs.run_py }}
+          RUN_BENCH: ${{ needs.scope.outputs.run_bench }}
           TEST_RESULT: ${{ needs.test.result }}
-          BENCH_LEG: ${{ needs.pr-benchmarks-legacy.result }}
+          TEST_315T_RESULT: ${{ needs.test-315t.result }}
+          RUST_SAFETY_RESULT: ${{ needs.rust-safety-gates.result }}
+          RUST_MIRI_RESULT: ${{ needs.rust-miri-strict-provenance.result }}
           BENCH_315: ${{ needs.pr-benchmarks-py315.result }}
           BENCH_315T: ${{ needs.pr-benchmarks-py315t.result }}
-          ALLOW_CUTOVER: ${{ contains(github.event.pull_request.labels.*.name, 'allow-cutover-regression') }}
         run: |
-          echo "governance=$GOV_RESULT scope=$SCOPE_RESULT run_tests=$RUN_TESTS run_engine=$RUN_ENGINE dual=$HAS_DUAL test=$TEST_RESULT bench315=$BENCH_315 bench315t=$BENCH_315T allow_cutover=$ALLOW_CUTOVER"
+          set -euo pipefail
+          echo "governance=$GOV_RESULT scope=$SCOPE_RESULT run_rust=$RUN_RUST run_py=$RUN_PY run_bench=$RUN_BENCH test=$TEST_RESULT test315t=$TEST_315T_RESULT rust_safety=$RUST_SAFETY_RESULT rust_miri=$RUST_MIRI_RESULT bench315=$BENCH_315 bench315t=$BENCH_315T"
           test "$GOV_RESULT" = "success"
           test "$SCOPE_RESULT" = "success"
-          if [ "$RUN_TESTS" = "true" ]; then
+          if [ "$RUN_PY" = "true" ]; then
             test "$TEST_RESULT" = "success"
+            test "$TEST_315T_RESULT" = "success"
           else
             test "$TEST_RESULT" = "skipped"
+            test "$TEST_315T_RESULT" = "skipped"
           fi
-          if [ "$EVENT_NAME" = "pull_request" ] && [ "$RUN_ENGINE" = "true" ] && [ "$ALLOW_CUTOVER" != "true" ]; then
-            if [ "$HAS_DUAL" = "true" ]; then
-              test "$BENCH_315" = "success"
-              test "$BENCH_315T" = "success"
-            else
-              test "$BENCH_LEG" = "success"
-            fi
+          if [ "$RUN_RUST" = "true" ]; then
+            test "$RUST_SAFETY_RESULT" = "success"
+            test "$RUST_MIRI_RESULT" = "success"
+          else
+            test "$RUST_SAFETY_RESULT" = "skipped"
+            test "$RUST_MIRI_RESULT" = "skipped"
           fi
-
-  pr-benchmarks-legacy:
-    if: github.event_name == 'pull_request' && needs.scope.outputs.run_engine == 'true' && needs.scope.outputs.has_dual_abi != 'true'
-    needs: [governance, scope]
-    permissions:
-      contents: write
-      checks: write
-      pull-requests: write
-    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@main
-    with:
-      runner: ubuntu-24.04-arm
-      apt-packages: libhwy-dev util-linux
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$RUN_BENCH" = "true" ]; then
+            test "$BENCH_315" = "success"
+            test "$BENCH_315T" = "success"
+          fi
 
   pr-benchmarks-py315:
-    if: github.event_name == 'pull_request' && needs.scope.outputs.run_engine == 'true' && needs.scope.outputs.has_dual_abi == 'true'
+    if: github.event_name == 'pull_request' && needs.scope.outputs.run_bench == 'true'
     needs: [governance, scope]
     permissions:
       contents: write
       checks: write
       pull-requests: write
-    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@main
+    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@acaf981d66fa571a19eafc53df8b1619063279ec
     with:
       runner: ubuntu-24.04-arm
       language: py315
       plan: continuous
       python-version: "3.15"
       lane: py315
-      apt-packages: libhwy-dev util-linux
+      apt-packages: util-linux
 
   pr-benchmarks-py315t:
-    if: github.event_name == 'pull_request' && needs.scope.outputs.run_engine == 'true' && needs.scope.outputs.has_dual_abi == 'true'
+    if: github.event_name == 'pull_request' && needs.scope.outputs.run_bench == 'true'
     needs: [governance, scope]
     permissions:
       contents: write
       checks: write
       pull-requests: write
-    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@main
+    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@acaf981d66fa571a19eafc53df8b1619063279ec
     with:
       runner: ubuntu-24.04-arm
       language: py315t
       plan: continuous_315t
       python-version: "3.15t"
       lane: py315t
-      apt-packages: libhwy-dev util-linux
-
-  main-benchmarks-legacy:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.scope.outputs.has_dual_abi != 'true'
-    needs: [governance, scope]
-    permissions:
-      contents: write
-    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@main
-    with:
-      runner: ubuntu-24.04-arm
-      apt-packages: libhwy-dev util-linux
+      apt-packages: util-linux
 
   main-benchmarks-py315:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.scope.outputs.has_dual_abi == 'true'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [governance, scope]
     permissions:
       contents: write
-    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@main
+    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@acaf981d66fa571a19eafc53df8b1619063279ec
     with:
       runner: ubuntu-24.04-arm
       language: py315
@@ -356,14 +238,14 @@ jobs:
       python-version: "3.15"
       lane: py315
       namespace: py315
-      apt-packages: libhwy-dev util-linux
+      apt-packages: util-linux
 
   main-benchmarks-py315t:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.scope.outputs.has_dual_abi == 'true'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [governance, scope]
     permissions:
       contents: write
-    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@main
+    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@acaf981d66fa571a19eafc53df8b1619063279ec
     with:
       runner: ubuntu-24.04-arm
       language: py315t
@@ -371,4 +253,4 @@ jobs:
       python-version: "3.15t"
       lane: py315t
       namespace: py315t
-      apt-packages: libhwy-dev util-linux
+      apt-packages: util-linux

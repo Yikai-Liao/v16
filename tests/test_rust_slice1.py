@@ -1,0 +1,464 @@
+# SPDX-License-Identifier: MIT
+"""Live CPython 3.15 integration tests for Rust Slice 1B (`v16._v16`)."""
+
+from __future__ import annotations
+
+import gc
+import math
+import pathlib
+import struct
+import sys
+import threading
+import types
+import unittest
+
+from v16 import _v16
+
+from _witness import assert_native_witness
+
+
+def _fhex(x: float) -> str:
+    return "nan" if math.isnan(x) else struct.pack("!d", x).hex()
+
+
+class _MyInt(int):
+    def __add__(self, other: object) -> object:
+        return _MyInt(int(self) + int(other) + 100)  # type: ignore[arg-type]
+
+
+class TestRustSlice1B(unittest.TestCase):
+    def setUp(self) -> None:
+        _v16.enable(warmup=1)
+
+    def tearDown(self) -> None:
+        _v16.disable()
+
+    def test_abi_layout_contract(self) -> None:
+        layout = _v16.abi_layout()
+        self.assertEqual(layout["py_major"], sys.version_info.major)
+        self.assertEqual(layout["py_minor"], sys.version_info.minor)
+        self.assertGreater(layout["struct_size"], 0)
+        self.assertGreater(layout["caps"], 0)
+        self.assertEqual(layout["iter_stack_slots"], 2)
+
+    def test_cfg_if_elif_else_for_while_and_tuple_swap(self) -> None:
+        def branch_chain(a: int, b: int, c: int) -> int:
+            if a < b < c:
+                r = 10
+            elif a == b:
+                r = 20
+            else:
+                r = 30
+            return r + (1 if c >= 0 else -1)
+
+        def for_break_continue(n: int) -> int:
+            acc = 0
+            for i in range(n):
+                if i == 2:
+                    continue
+                if i == 7:
+                    break
+                acc += i * 3
+            return acc
+
+        def for_range_3arg(lo: int, hi: int, step: int) -> int:
+            s = 0
+            for i in range(lo, hi, step):
+                s += i
+            return s
+
+        def while_loop(x: int, lim: int) -> tuple[int, int]:
+            c = 0
+            while x < lim and c < 5:
+                c += 1
+                x += 2
+            a, b = x, c
+            a, b = b, a
+            return (a, b)
+
+        self.assertEqual(branch_chain(1, 2, 3), 11)
+        self.assertEqual(branch_chain(2, 2, -1), 19)
+        self.assertEqual(branch_chain(5, 2, 1), 31)
+        self.assertEqual(for_break_continue(10), sum(i * 3 for i in range(7) if i != 2))
+        self.assertEqual(for_break_continue(0), 0)
+        self.assertEqual(for_range_3arg(10, 2, -3), sum(range(10, 2, -3)))
+        self.assertEqual(for_range_3arg(5, 1, 1), 0)
+        self.assertEqual(while_loop(1, 9), (4, 9))
+
+        for fn in (branch_chain, for_break_continue, for_range_3arg, while_loop):
+            info = _v16.inspect(fn)
+            assert_native_witness(self, info, label=fn.__name__)
+            self.assertEqual(info["guards_in_loop"], 0)
+
+    def test_store_fast_store_fast_and_pair_return_order(self) -> None:
+        def swap_pair(a: int, b: float) -> tuple[float, int]:
+            x, y = a, b
+            x, y = y, x
+            return (x, y)
+
+        res = swap_pair(7, -0.0)
+        self.assertEqual(_fhex(res[0]), _fhex(-0.0))
+        self.assertEqual(res[1], 7)
+        self.assertIs(type(res[0]), float)
+        self.assertIs(type(res[1]), int)
+        assert_native_witness(self, _v16.inspect(swap_pair), label="swap_pair")
+
+    def test_f64_libm_and_domain_deopts(self) -> None:
+        def math_kernel(a: float, b: float) -> tuple[float, int]:
+            h = math.hypot(a, b)
+            s = math.sin(a) + math.cos(b) + math.fabs(a) + math.sqrt(abs(b))
+            q = math.floor(s) + math.ceil(h)
+            return (h + s, q)
+
+        got = math_kernel(1.25, -2.5)
+        _v16.disable()
+        exp = math_kernel(1.25, -2.5)
+        _v16.enable(warmup=1)
+        self.assertEqual(_fhex(got[0]), _fhex(exp[0]))
+        self.assertEqual(got[1], exp[1])
+        self.assertIs(type(got[1]), int)
+
+        def sin_fn(x: float) -> float:
+            return math.sin(x)
+
+        self.assertEqual(_fhex(sin_fn(0.5)), _fhex(math.sin(0.5)))
+        assert_native_witness(self, _v16.inspect(sin_fn), label="sin_fn")
+        with self.assertRaises(ValueError):
+            sin_fn(float("inf"))
+
+        def sqrt_fn(x: float) -> float:
+            return math.sqrt(x)
+
+        self.assertEqual(_fhex(sqrt_fn(-0.0)), _fhex(-0.0))
+        assert_native_witness(self, _v16.inspect(sqrt_fn), label="sqrt_fn")
+        with self.assertRaises(ValueError):
+            sqrt_fn(-1.0)
+
+        assert_native_witness(self, _v16.inspect(math_kernel), label="math_kernel")
+
+    def test_global_builtin_and_math_shadow_invalidation(self) -> None:
+        ns: dict[str, object] = {"math": math}
+        exec(
+            "def f_range(n):\n"
+            "    s = 0\n"
+            "    for i in range(n):\n"
+            "        s += i\n"
+            "    return s\n"
+            "def f_abs(x):\n"
+            "    return abs(x) + 1\n"
+            "def f_math(x):\n"
+            "    return math.sqrt(x)\n",
+            ns,
+        )
+        f_range, f_abs, f_math = ns["f_range"], ns["f_abs"], ns["f_math"]
+        self.assertEqual(f_range(5), 10)  # type: ignore[operator]
+        self.assertEqual(f_abs(-3), 4)  # type: ignore[operator]
+        self.assertEqual(f_math(9.0), 3.0)  # type: ignore[operator]
+        for name, fn in (("f_range", f_range), ("f_abs", f_abs), ("f_math", f_math)):
+            assert_native_witness(self, _v16.inspect(fn), label=name)
+        inv0 = _v16.stats()["watcher_invalidations"]
+
+        ns["range"] = lambda n: [i + 1 for i in range(n)]
+        ns["abs"] = lambda x: x * 10
+        ns["math"] = types.SimpleNamespace(sqrt=lambda x: 0.25)
+
+        self.assertEqual(f_range(4), 10)  # type: ignore[operator]
+        self.assertEqual(f_abs(2), 21)  # type: ignore[operator]
+        self.assertEqual(f_math(9.0), 0.25)  # type: ignore[operator]
+        self.assertGreaterEqual(_v16.stats()["watcher_invalidations"], inv0 + 3)
+
+    def test_modify_defaults_and_modify_code_invalidation(self) -> None:
+        def f_def(a: int, b: int) -> int:
+            return a + b
+
+        self.assertEqual(f_def(5, 1), 6)
+        assert_native_witness(self, _v16.inspect(f_def), label="f_def")
+        inv0 = _v16.stats()["watcher_invalidations"]
+        f_def.__defaults__ = (100,)
+        self.assertEqual(f_def(5), 105)
+        self.assertEqual(f_def(-9223372036854775808), -9223372036854775708)
+        self.assertEqual(f_def((1 << 62) - 1), (1 << 62) + 99)
+        # INTENTIONALLY_UNCOMPILABLE: invalidated after __defaults__ mutation
+        self.assertFalse(_v16.inspect(f_def)["compiled"])
+        self.assertGreaterEqual(_v16.stats()["watcher_invalidations"], inv0 + 1)
+        f_def.__defaults__ = None
+        self.assertEqual(f_def(5, 1), 6)
+
+        def f_code(a: int, b: int) -> int:
+            return a + b
+
+        def f_alt(a: int, b: int) -> int:
+            return a * b
+
+        self.assertEqual(f_code(3, 4), 7)
+        assert_native_witness(self, _v16.inspect(f_code), label="f_code")
+        f_code.__code__ = f_alt.__code__
+        self.assertEqual(f_code(3, 4), 12)
+        # INTENTIONALLY_UNCOMPILABLE: invalidated after __code__ replacement
+        self.assertFalse(_v16.inspect(f_code)["compiled"])
+
+    def test_worker_thread_eval_breaker_and_monitoring_detach(self) -> None:
+        def hot_sum(n: int) -> int:
+            acc = 0
+            for i in range(n):
+                acc += i
+            return acc
+
+        results: list[int] = []
+
+        def worker() -> None:
+            for _ in range(10):
+                results.append(hot_sum(100))
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join()
+        self.assertEqual(results, [4950] * 10)
+        assert_native_witness(self, _v16.inspect(hot_sum), label="hot_sum")
+
+        seen_lines: list[int] = []
+        tid = sys.monitoring.DEBUGGER_ID
+        sys.monitoring.use_tool_id(tid, "v16_slice1b_test")
+        try:
+            def on_line(code: types.CodeType, lineno: int) -> None:
+                if code is hot_sum.__code__:
+                    seen_lines.append(lineno)
+
+            sys.monitoring.register_callback(tid, sys.monitoring.events.LINE, on_line)
+            sys.monitoring.set_events(tid, sys.monitoring.events.LINE)
+            self.assertEqual(hot_sum(5), 10)
+            self.assertTrue(seen_lines, "sys.monitoring LINE callback did not fire")
+        finally:
+            sys.monitoring.set_events(tid, 0)
+            sys.monitoring.register_callback(tid, sys.monitoring.events.LINE, None)
+            sys.monitoring.free_tool_id(tid)
+
+    def test_myint_bool_refcount_list_overwrite_and_destroy_stress(self) -> None:
+        def add2(a: int, b: int) -> int:
+            return a + b
+
+        self.assertEqual(add2(3, 4), 7)
+        mi = _MyInt(5)
+        r_mi = add2(mi, 2)
+        self.assertEqual(r_mi, 107)
+        self.assertIs(type(r_mi), _MyInt)
+        r_str = add2("hi", "!")  # type: ignore[arg-type]
+        self.assertEqual(r_str, "hi!")
+        self.assertGreaterEqual(_v16.inspect(add2)["stock_fallbacks"], 2)
+
+        # Bool arguments compile natively without value-baking.
+        def bool_pick(flag: bool, x: int) -> int:
+            return x + 10 if flag else x - 10
+
+        self.assertEqual(bool_pick(False, 25), 15)
+        self.assertEqual(bool_pick(True, 25), 35)
+        self.assertEqual(bool_pick(False, 40), 30)
+        self.assertEqual(bool_pick(True, 40), 50)
+        b_info = _v16.inspect(bool_pick)
+        assert_native_witness(self, b_info, min_calls=4, label="bool_pick")
+        self.assertEqual(len(b_info["entries"]), 1)
+
+        r_b = add2(True, False)
+        self.assertEqual(r_b, 1)
+        self.assertIs(type(r_b), int)
+        self.assertEqual(add2(True, True), 2)
+
+        # CPython test_list_overwrite_local regression: zero extra ref held across fallback.
+        def foo(x: object) -> None:
+            self.assertEqual(sys.getrefcount(x), 2)
+
+        items = [object()]
+        foo(items[0])
+        self.assertEqual(sys.getrefcount(items[0]), 2)
+
+        # Destroy/pointer-reuse stress (no leak or UAF across 500 ephemeral functions/dicts).
+        for idx in range(500):
+            ns: dict[str, object] = {}
+            exec(f"def tmp_{idx}(a):\n    return a + {idx}\n", ns)
+            fn = ns[f"tmp_{idx}"]
+            self.assertEqual(fn(10), 10 + idx)  # type: ignore[operator]
+        gc.collect()
+
+    def test_zero_tax_veto_and_zero_rwx(self) -> None:
+        def uncomp(x: int) -> dict[str, int]:
+            return {"v": x + 1}
+
+        self.assertEqual(uncomp(4), {"v": 5})
+        self.assertEqual(uncomp(5), {"v": 6})
+        # INTENTIONALLY_UNCOMPILABLE: returns a freshly constructed dict literal.
+        self.assertFalse(_v16.inspect(uncomp)["compiled"])
+
+        if sys.platform.startswith("linux"):
+            maps = pathlib.Path("/proc/self/maps").read_text(encoding="utf-8")
+            rwx = [
+                line for line in maps.splitlines()
+                if len(line.split()) >= 2 and "w" in line.split()[1] and "x" in line.split()[1]
+            ]
+            self.assertEqual(rwx, [], f"found RWX mappings: {rwx}")
+
+    def test_math_floor_ceil_exact_big_int(self) -> None:
+        def fl(x: int) -> int:
+            return math.floor(x)
+
+        def cl(x: int) -> int:
+            return math.ceil(x)
+
+        big = (1 << 53) + 1
+        i64_max = (1 << 63) - 1
+        neg_big = -((1 << 53) + 1)
+        self.assertEqual(fl(big), 9007199254740993)
+        self.assertEqual(cl(big), 9007199254740993)
+        self.assertEqual(fl(i64_max), i64_max)
+        self.assertEqual(cl(i64_max), i64_max)
+        self.assertEqual(fl(neg_big), neg_big)
+        self.assertEqual(cl(neg_big), neg_big)
+        self.assertIs(type(fl(big)), int)
+        self.assertIs(type(cl(big)), int)
+        assert_native_witness(self, _v16.inspect(fl), label="fl")
+        assert_native_witness(self, _v16.inspect(cl), label="cl")
+
+    def test_delete_math_module_lifecycle_no_uaf(self) -> None:
+        orig_math = sys.modules["math"]
+        try:
+            def use_sqrt(x: float) -> float:
+                return math.sqrt(x)
+
+            self.assertEqual(use_sqrt(16.0), 4.0)
+            assert_native_witness(self, _v16.inspect(use_sqrt), label="use_sqrt")
+            arg = 25.0
+            rc0 = sys.getrefcount(arg)
+            del sys.modules["math"]
+            gc.collect()
+            gc.collect()
+            for _ in range(10):
+                self.assertEqual(use_sqrt(arg), 5.0)
+            self.assertEqual(sys.getrefcount(arg), rc0)
+            assert_native_witness(self, _v16.inspect(use_sqrt), label="use_sqrt_after_del")
+        finally:
+            sys.modules["math"] = orig_math
+
+    def test_disable_enable_rehooks_existing_function(self) -> None:
+        def add_rehook(a: int, b: int) -> int:
+            return a + b
+
+        self.assertEqual(add_rehook(3, 4), 7)
+        info0 = _v16.inspect(add_rehook)
+        assert_native_witness(self, info0, label="add_rehook_before")
+        n0 = info0["native_ok_returns"]
+
+        _v16.disable()
+        self.assertEqual(add_rehook(5, 6), 11)
+        self.assertEqual(_v16.inspect(add_rehook)["native_ok_returns"], n0)
+
+        _v16.enable(warmup=1)
+        self.assertEqual(add_rehook(7, 8), 15)
+        info1 = _v16.inspect(add_rehook)
+        assert_native_witness(self, info1, label="add_rehook_after")
+        self.assertGreater(info1["native_ok_returns"], n0)
+
+    def test_unrelated_global_mutation_does_not_invalidate(self) -> None:
+        ns: dict[str, object] = {"math": math}
+        exec(
+            "def hot_fn(x):\n"
+            "    return abs(x) + 1\n",
+            ns,
+        )
+        hot_fn = ns["hot_fn"]
+        self.assertEqual(hot_fn(-5), 6)  # type: ignore[operator]
+        info0 = _v16.inspect(hot_fn)
+        assert_native_witness(self, info0, label="hot_fn_init")
+        inv0 = _v16.stats()["watcher_invalidations"]
+        n0 = info0["native_ok_returns"]
+
+        ns["other_var"] = 123
+        ns["res"] = hot_fn(-9)  # type: ignore[operator]
+        self.assertEqual(ns["res"], 10)
+        info1 = _v16.inspect(hot_fn)
+        assert_native_witness(self, info1, label="hot_fn_after_unrelated")
+        self.assertGreater(info1["native_ok_returns"], n0)
+        self.assertEqual(_v16.stats()["watcher_invalidations"], inv0)
+
+    def test_polymorphic_int_and_float_both_native(self) -> None:
+        def poly_add(a, b):  # type: ignore[no-untyped-def]
+            return a + b
+
+        self.assertEqual(poly_add(2, 3), 5)
+        info0 = _v16.inspect(poly_add)
+        assert_native_witness(self, info0, label="poly_add_int")
+        n0 = info0["native_ok_returns"]
+
+        self.assertEqual(poly_add(1.5, 2.5), 4.0)
+        info1 = _v16.inspect(poly_add)
+        assert_native_witness(self, info1, label="poly_add_float")
+        self.assertGreater(info1["native_ok_returns"], n0)
+
+        self.assertEqual(poly_add(4, 6), 10)
+        info2 = _v16.inspect(poly_add)
+        assert_native_witness(self, info2, label="poly_add_int_again")
+        self.assertGreater(info2["native_ok_returns"], info1["native_ok_returns"])
+
+    def test_global_mutation_fallback_restore_respecializes(self) -> None:
+        ns: dict[str, object] = {}
+        exec(
+            "def f_abs_restore(x):\n"
+            "    return abs(x) + 1\n",
+            ns,
+        )
+        fn = ns["f_abs_restore"]
+        self.assertEqual(fn(-3), 4)  # type: ignore[operator]
+        assert_native_witness(self, _v16.inspect(fn), label="f_abs_restore_init")
+
+        ns["abs"] = lambda x: x * 10
+        self.assertEqual(fn(2), 21)  # type: ignore[operator]
+        self.assertEqual(fn(3), 31)  # type: ignore[operator]
+
+        ns["abs"] = abs
+        self.assertEqual(fn(-7), 8)  # type: ignore[operator]
+        info1 = _v16.inspect(fn)
+        self.assertIs(info1["compiled"], True)
+        n1 = info1["native_ok_returns"]
+        self.assertEqual(fn(-8), 9)  # type: ignore[operator]
+        info2 = _v16.inspect(fn)
+        self.assertIs(info2["compiled"], True)
+        self.assertGreater(info2["native_ok_returns"], n1)
+        self.assertEqual(info2["deopt_exits"], 0)
+
+    def test_explicit_call_respects_watched_global_mutation(self) -> None:
+        ns: dict[str, object] = {}
+        exec(
+            "def g_abs_explicit(x):\n"
+            "    return abs(x) + 1\n",
+            ns,
+        )
+        fn = ns["g_abs_explicit"]
+        self.assertTrue(_v16.compile(fn))
+        self.assertEqual(_v16.call(fn, -4), 5)
+        assert_native_witness(self, _v16.inspect(fn), label="g_abs_explicit_init")
+
+        ns["abs"] = lambda x: x * 100
+        self.assertEqual(_v16.call(fn, 2), 201)
+        self.assertGreaterEqual(_v16.inspect(fn)["stock_fallbacks"], 1)
+
+    def test_loop_with_guard_reports_nonzero_guards_in_loop(self) -> None:
+        def loop_sin(n: int, x: float) -> float:
+            acc = 0.0
+            for _ in range(n):
+                acc += math.sin(x)
+            return acc
+
+        def loop_div(n: int, a: int, b: int) -> float:
+            acc = 0.0
+            for _ in range(n):
+                acc += a / b
+            return acc
+
+        self.assertAlmostEqual(loop_sin(4, 0.5), 4 * math.sin(0.5))
+        self.assertAlmostEqual(loop_div(4, 7, 2), 14.0)
+        for name, fn in (("loop_sin", loop_sin), ("loop_div", loop_div)):
+            info = _v16.inspect(fn)
+            assert_native_witness(self, info, label=name)
+            self.assertGreater(info["guards_in_loop"], 0, f"{name} expected guards_in_loop > 0")
+
+
+if __name__ == "__main__":
+    unittest.main()

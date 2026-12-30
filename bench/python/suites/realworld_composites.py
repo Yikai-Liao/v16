@@ -637,6 +637,20 @@ def prepare_cpp(case, seed, peer):
     return lambda seq: tuple(peer.csr_graph_dijkstra(seed + seq))
 
 
+def hot_targets(case, target):
+    """Return explicit hot Python functions executed by realworld_composites cases."""
+    name = case.workload
+    if name == 'crown_v7_pipeline':
+        return (crown, Point.__init__)
+    if name.startswith('json_recursive_parser'):
+        return (json_parser, _fold_awfy_json_value)
+    if name.startswith('tessera_keyed_sort'):
+        return (keyed_sort, _fold_order_tags, PlainOrder.__init__)
+    if name.startswith('binary_vlq_smf_codec'):
+        return (run_midi_smf_roundtrip, _patch_smf_mpq)
+    return (dijkstra, heap_push, heap_pop)
+
+
 def verify(case, before, after, capabilities):
-    if case.number == 61 and capabilities.slice_enabled('sroa'):
+    if case.number == 61 and capabilities.slice_enabled('object_layout_sroa'):
         assert after['virt_allocs_elided'] >= 1
