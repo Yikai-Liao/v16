@@ -4,8 +4,83 @@
 use cranelift_entity::EntityRef;
 use v16_ir::{
     BinaryOp, CmpPred, EvalExit, EvalVal, Math1, Math2, PrimGraph, PrimOp, Terminator, UnaryOp,
-    Val, ValType, ValueId, VerifyErr, eval_reference, eval_reference_checked, verify_graph,
+    Val, ValType, ValueId, VerifyErr, eval_reference, eval_reference_checked, optimize_graph,
+    verify_graph,
 };
+
+#[test]
+fn licm_hoists_total_constant_divisor_operations_only() {
+    let mut g = PrimGraph::new_i64(3);
+    let entry = g.entry;
+    let (x, d, n) = (g.param(entry, 0), g.param(entry, 1), g.param(entry, 2));
+    let zero = g.const_i64(entry, 0);
+    let one = g.const_i64(entry, 1);
+    let good = g.const_i64(entry, 4093);
+    let shift = g.const_i64(entry, 3);
+    let minus_one = g.const_i64(entry, -1);
+    let header = g.add_block();
+    let body = g.add_block();
+    let exit = g.add_block();
+    let i = g.add_block_param(header, ValType::I64);
+    let acc = g.add_block_param(header, ValType::I64);
+    g.set_term(
+        entry,
+        Terminator::Jump {
+            target: header,
+            args: vec![zero, zero],
+        },
+    );
+    let cond = g.compare(header, CmpPred::Lt, i, n);
+    g.set_term(
+        header,
+        Terminator::BranchIf {
+            cond,
+            then_bb: body,
+            then_args: vec![],
+            else_bb: exit,
+            else_args: vec![],
+        },
+    );
+    let rem_good = g.binary(body, BinaryOp::Mod, x, good);
+    let shr = g.binary(body, BinaryOp::Shr, x, shift);
+    let rem_zero = g.binary(body, BinaryOp::Mod, x, zero);
+    let rem_neg_one = g.binary(body, BinaryOp::Mod, x, minus_one);
+    let rem_dynamic = g.binary(body, BinaryOp::Mod, x, d);
+    let acc1 = g.binary(body, BinaryOp::Add, acc, rem_good);
+    let acc2 = g.binary(body, BinaryOp::Add, acc1, shr);
+    let acc3 = g.binary(body, BinaryOp::Add, acc2, rem_zero);
+    let acc4 = g.binary(body, BinaryOp::Add, acc3, rem_neg_one);
+    let next_acc = g.binary(body, BinaryOp::Add, acc4, rem_dynamic);
+    let next = g.binary(body, BinaryOp::Add, i, one);
+    g.set_term(
+        body,
+        Terminator::Jump {
+            target: header,
+            args: vec![next, next_acc],
+        },
+    );
+    g.set_term(exit, Terminator::Return(acc));
+
+    optimize_graph(&mut g);
+    let inst_block = |value: ValueId| {
+        g.blocks.iter().find_map(|(block_id, block)| {
+            block
+                .insts
+                .iter()
+                .any(|&inst| {
+                    g.insts[inst]
+                        .result
+                        .is_some_and(|(result, _)| result == value)
+                })
+                .then_some(block_id)
+        })
+    };
+    assert_eq!(inst_block(rem_good), Some(entry));
+    assert_eq!(inst_block(shr), Some(entry));
+    assert_eq!(inst_block(rem_zero), Some(body));
+    assert_eq!(inst_block(rem_neg_one), Some(body));
+    assert_eq!(inst_block(rem_dynamic), Some(body));
+}
 
 #[test]
 fn purity_matches_deopt_free_ops() {

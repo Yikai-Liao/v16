@@ -8,10 +8,10 @@ use std::vec::Vec;
 use asmkit::x86::*;
 use asmkit::{Arch, CodeBuffer, Environment, Label};
 use iced_x86::{Code, Decoder, DecoderOptions, Formatter, IntelFormatter, Mnemonic};
-use regalloc2::{
-    Allocation, Block, Edit, Function, InstOrEdit, MachineEnv, Output, PReg, PRegSet, RegClass,
+use regalloc2::{Allocation, Function, MachineEnv, Output, PReg, PRegSet, RegClass};
+use v16_ir::{
+    BinaryOp, CmpPred, Math1, MathGuard, PrimOp, PrologueCfi, SavedReg, UnaryOp, ValType,
 };
-use v16_ir::{BinaryOp, CmpPred, MathGuard, PrimOp, PrologueCfi, SavedReg, UnaryOp, ValType};
 
 use crate::abi::{
     F64_I64_MAX_BITS, F64_I64_MIN_BITS, F64Alu, F64Bin, RT_CLEAN_EVAL_BREAKER_OFF,
@@ -63,10 +63,6 @@ impl TargetIsa for X86_64 {
         )
     }
 
-    fn fp_call_regs() -> (PReg, PReg) {
-        (PReg::new(0, RegClass::Float), PReg::new(1, RegClass::Float))
-    }
-
     fn fixed_op_regs(op: PrimOp, op_ty: ValType) -> (Option<PReg>, [Option<PReg>; 2], PRegSet) {
         if op_ty == ValType::I64
             && let PrimOp::Binary { op: bop, .. } = op
@@ -100,13 +96,14 @@ impl TargetIsa for X86_64 {
         decode_x86(code, None)
     }
     fn disassemble(code: &[u8]) -> Result<Vec<String>, CodegenError> {
-        let mut out = Vec::new();
-        decode_x86(code, Some(&mut out))?;
-        Ok(out)
+        Ok(disassemble_offsets(code)?
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect())
     }
 }
 
-fn decode_x86(code: &[u8], mut out: Option<&mut Vec<String>>) -> Result<(), CodegenError> {
+fn decode_x86(code: &[u8], mut out: Option<&mut Vec<(u32, String)>>) -> Result<(), CodegenError> {
     let mut dec = Decoder::with_ip(64, code, 0, DecoderOptions::NONE);
     let mut fmt = out.as_ref().map(|_| IntelFormatter::new());
     let mut consumed = 0usize;
@@ -121,7 +118,7 @@ fn decode_x86(code: &[u8], mut out: Option<&mut Vec<String>>) -> Result<(), Code
         if let (Some(f), Some(lines)) = (fmt.as_mut(), out.as_deref_mut()) {
             let mut s = String::new();
             f.format(&inst, &mut s);
-            lines.push(s);
+            lines.push((consumed as u32, s));
         }
         consumed += inst.len();
     }
@@ -134,6 +131,11 @@ fn decode_x86(code: &[u8], mut out: Option<&mut Vec<String>>) -> Result<(), Code
     Ok(())
 }
 
+pub(crate) fn disassemble_offsets(code: &[u8]) -> Result<Vec<(u32, String)>, CodegenError> {
+    let mut out = Vec::new();
+    decode_x86(code, Some(&mut out))?;
+    Ok(out)
+}
 fn i_reg(alloc: Allocation) -> Gpq {
     let p = alloc.as_reg().expect("reg operand");
     debug_assert_eq!(p.class(), RegClass::Int);
@@ -223,14 +225,7 @@ impl X86Emit<'_> {
     }
 
     fn jcc_i(&mut self, pred: CmpPred, lbl: Label) {
-        match pred {
-            CmpPred::Eq => self.asm.jz(lbl),
-            CmpPred::Ne => self.asm.jnz(lbl),
-            CmpPred::Lt => self.asm.jl(lbl),
-            CmpPred::Le => self.asm.jle(lbl),
-            CmpPred::Gt => self.asm.jnle(lbl),
-            CmpPred::Ge => self.asm.jnl(lbl),
-        }
+        self.asm.j(crate::isa::int_cond(pred), lbl);
     }
 
     fn emit_move(&mut self, from: Allocation, to: Allocation) {
@@ -323,7 +318,7 @@ impl X86Emit<'_> {
                     self.asm.jmp(fb_lbl);
                 }
             }
-            RaInst::Return | RaInst::ReturnTuple => {
+            RaInst::Return => {
                 self.asm.mov(R11, self.rbp(24));
                 for (idx, &al) in a.iter().enumerate() {
                     if al.is_reg() {
@@ -392,27 +387,26 @@ impl X86Emit<'_> {
         };
         match guard {
             MathGuard::None => {}
-            MathGuard::NonNeg | MathGuard::Pos => {
-                self.asm.xorpd(XMM15, XMM15);
-                self.asm.ucomisd(XMM15, XMM0);
-                if guard == MathGuard::NonNeg {
-                    self.asm.jnbe(self.deopt_lbl);
-                } else {
-                    self.asm.jnb(self.deopt_lbl);
-                }
-            }
-            MathGuard::GeOne | MathGuard::GtNegOne => {
-                let bound = if guard == MathGuard::GeOne {
-                    1.0_f64
+            MathGuard::NonNeg => unreachable!("Math1::Sqrt lowers inline"),
+            MathGuard::Pos | MathGuard::GeOne | MathGuard::GtNegOne => {
+                let bound = if matches!(guard, MathGuard::NonNeg | MathGuard::Pos) {
+                    0.0_f64
+                } else if guard == MathGuard::GeOne {
+                    1.0
                 } else {
                     -1.0
                 };
-                self.ld_f_bits(XMM15, bound.to_bits());
-                self.asm.ucomisd(XMM15, XMM0);
-                if guard == MathGuard::GeOne {
-                    self.asm.jnbe(self.deopt_lbl);
+                let deopt_cond = matches!(guard, MathGuard::Pos | MathGuard::GtNegOne);
+                if bound == 0.0 {
+                    self.asm.xorpd(XMM15, XMM15);
                 } else {
+                    self.ld_f_bits(XMM15, bound.to_bits());
+                }
+                self.asm.ucomisd(XMM15, XMM0);
+                if deopt_cond {
                     self.asm.jnb(self.deopt_lbl);
+                } else {
+                    self.asm.jnbe(self.deopt_lbl);
                 }
             }
             MathGuard::Finite => {
@@ -465,7 +459,7 @@ impl X86Emit<'_> {
                 }
             }
             ValType::F64 => match uop {
-                UnaryOp::Neg | UnaryOp::Abs => {
+                UnaryOp::Neg | UnaryOp::Abs | UnaryOp::Math(Math1::Fabs) => {
                     let (dst, src) = (f_reg(a[0]), f_reg(a[1]));
                     self.cp_f(dst, src);
                     self.asm.pcmpeqd(XMM15, XMM15);
@@ -476,6 +470,13 @@ impl X86Emit<'_> {
                         self.asm.psrlq(XMM15, 1u8);
                         self.asm.andpd(dst, XMM15);
                     }
+                }
+                UnaryOp::Math(Math1::Sqrt) => {
+                    let (dst, src) = (f_reg(a[0]), f_reg(a[1]));
+                    self.asm.xorpd(XMM15, XMM15);
+                    self.asm.ucomisd(XMM15, src);
+                    self.asm.jnbe(self.deopt_lbl);
+                    self.asm.sqrtsd(dst, src);
                 }
                 UnaryOp::Math(func) => {
                     self.emit_math_guard(func.guard());
@@ -608,14 +609,7 @@ impl X86Emit<'_> {
         match op_ty {
             ValType::I64 => {
                 self.cmp_i(a[1], a.get(2).copied(), imm);
-                match pred {
-                    CmpPred::Eq => self.asm.setz(db),
-                    CmpPred::Ne => self.asm.setnz(db),
-                    CmpPred::Lt => self.asm.setl(db),
-                    CmpPred::Le => self.asm.setle(db),
-                    CmpPred::Gt => self.asm.setnle(db),
-                    CmpPred::Ge => self.asm.setnl(db),
-                }
+                self.asm.set(crate::isa::int_cond(pred), db);
             }
             ValType::F64 => {
                 self.emit_f_cmp(pred, a[1], a[2]);
@@ -703,27 +697,7 @@ fn emit(func: &RaFunc, out: &Output) -> Result<EmitOutput, CodegenError> {
     em.asm.mov(em.rbp(24), RDX);
     let prolog_end_offset = em.asm.data().len() as u32;
 
-    let mut loc_labels = Vec::new();
-    for bi in 0..func.num_blocks() {
-        if em.redir[bi] != bi {
-            continue;
-        }
-        em.asm.bind_label(em.labels[bi]);
-        for item in out.block_insts_and_edits(func, Block::new(bi)) {
-            match item {
-                InstOrEdit::Edit(&Edit::Move { from, to }) => em.emit_move(from, to),
-                InstOrEdit::Inst(inst) => {
-                    let ri = func.insts[inst.index()];
-                    if let Some(node) = ri.node() {
-                        let lbl = em.asm.get_label();
-                        em.asm.bind_label(lbl);
-                        loc_labels.push((lbl, node));
-                    }
-                    em.emit_inst(ri, out.inst_allocs(inst), next_bb[bi]);
-                }
-            }
-        }
-    }
+    let loc_labels = crate::isa::emit_blocks!(em, func, out, next_bb);
 
     em.asm.bind_label(em.deopt_lbl);
     em.asm.mov(EAX, STATUS_DEOPT);

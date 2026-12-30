@@ -75,6 +75,16 @@ impl Terminator {
         }
     }
 
+    /// Return all values read by this terminator, including successor edge arguments.
+    pub(crate) fn uses(&self) -> impl Iterator<Item = ValueId> + '_ {
+        self.direct_uses().iter().copied().chain(
+            self.succs()
+                .into_iter()
+                .flatten()
+                .flat_map(|(_, args)| args.iter().copied()),
+        )
+    }
+
     /// Canonical terminator kind name used by `PrimGraph::op_names`.
     pub const fn name(&self) -> &'static str {
         match self {
@@ -246,80 +256,5 @@ impl PrimGraph {
             .map(|i| i.op.name())
             .chain(self.blocks.values().map(|b| b.term.name()))
             .collect()
-    }
-
-    pub fn format_ir(&self) -> Vec<String> {
-        let mut lines = Vec::new();
-        let ty = |v: ValueId| self.value_types[v].name();
-        let fmt_args = |xs: &[ValueId]| {
-            xs.iter()
-                .map(|v| format!("v{}", v.as_u32()))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        for (bid, blk) in self.blocks.iter() {
-            let ps: Vec<String> = blk
-                .params
-                .iter()
-                .map(|(v, t)| format!("v{}:{}", v.as_u32(), t.name()))
-                .collect();
-            lines.push(format!("bb{}({}):", bid.as_u32(), ps.join(", ")));
-            for &iid in &blk.insts {
-                let inst = &self.insts[iid];
-                let d = inst.result.map_or(0, |(v, _)| v.as_u32());
-                lines.push(match inst.op {
-                    PrimOp::Param { index } => format!("  v{d} = param {index}"),
-                    PrimOp::Constant { val } => match val {
-                        ConstVal::I64(v) => format!("  v{d} = const.i64 {v}"),
-                        ConstVal::F64(b) => format!("  v{d} = const.f64 {}", f64::from_bits(b)),
-                        ConstVal::Bool(b) => format!("  v{d} = const.bool {b}"),
-                    },
-                    PrimOp::Unary { op, val } => {
-                        format!("  v{d} = unary.{}.{} v{}", op.name(), ty(val), val.as_u32())
-                    }
-                    PrimOp::Binary { op, lhs, rhs } => format!(
-                        "  v{d} = binary.{}.{} v{}, v{}",
-                        op.name(),
-                        ty(lhs),
-                        lhs.as_u32(),
-                        rhs.as_u32()
-                    ),
-                    PrimOp::Compare { pred, lhs, rhs } => format!(
-                        "  v{d} = cmp.{}.{} v{}, v{}",
-                        pred.name(),
-                        ty(lhs),
-                        lhs.as_u32(),
-                        rhs.as_u32()
-                    ),
-                    PrimOp::Cast { to, val } => {
-                        format!("  v{d} = cast.{}.{} v{}", ty(val), to.name(), val.as_u32())
-                    }
-                    PrimOp::SafepointPoll {} => "  safepoint_poll".into(),
-                });
-            }
-            lines.push(match &blk.term {
-                Terminator::Jump { target, args } => {
-                    format!("  jump bb{}({})", target.as_u32(), fmt_args(args))
-                }
-                Terminator::BranchIf {
-                    cond,
-                    then_bb,
-                    then_args,
-                    else_bb,
-                    else_args,
-                } => format!(
-                    "  br_if v{}, bb{}({}), bb{}({})",
-                    cond.as_u32(),
-                    then_bb.as_u32(),
-                    fmt_args(then_args),
-                    else_bb.as_u32(),
-                    fmt_args(else_args)
-                ),
-                Terminator::Return(v) => format!("  return v{}", v.as_u32()),
-                Terminator::ReturnTuple(vs) => format!("  return ({})", fmt_args(vs)),
-                Terminator::Deopt { reason } => format!("  deopt {reason}"),
-            });
-        }
-        lines
     }
 }

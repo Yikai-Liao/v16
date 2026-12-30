@@ -22,9 +22,9 @@ pub use x86::X86_64;
 fn compile_with<I: TargetIsa>(graph: &PrimGraph) -> Result<CompiledArtifact, CodegenError> {
     verify_graph(graph).map_err(|e| CodegenError(format!("verify_graph failed: {e:?}")))?;
     let (func, out) = ra::allocate_and_verify::<I>(graph)?;
-    let (bytes, cfi, pc_locs) = I::emit_function(&func, &out)?;
+    let (bytes, cfi, pc_spans) = I::emit_function(&func, &out)?;
     Ok(CompiledArtifact::seal::<I>(bytes, cfi)?
-        .with_telemetry(ra::count_spilled_vregs(&out), pc_locs))
+        .with_telemetry(ra::count_spilled_vregs(&out), pc_spans))
 }
 
 /// Compile and decode-verify a multi-block [`PrimGraph`] for `arch`.

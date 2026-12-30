@@ -577,12 +577,22 @@ pub(crate) fn compile_dry_run<'py>(
                 prim_ir.push(op);
                 ssa.append(pydict!(py; "id" => iid.as_u32(), "op" => op))?;
             }
-            for (i, line) in art.disasm().iter().enumerate() {
-                asm_map
-                    .append(pydict!(py; "offset" => i as u64, "py_line" => 0u64, "asm" => line))?;
+            let spans = art.pc_spans();
+            for (byte_off, line) in art.disasm_with_offsets() {
+                let row = pydict!(py;
+                    "offset" => u64::from(byte_off), "py_line" => 0u64, "asm" => &line
+                );
+                let idx = spans.partition_point(|&(start, _, _)| start <= byte_off);
+                if idx > 0 {
+                    let (_, end, node) = spans[idx - 1];
+                    if byte_off < end {
+                        row.set_item("ssa_id", node)?;
+                    }
+                }
+                asm_map.append(row)?;
+                asm.push(line);
             }
             intr = graph_intrinsics(&lifted.graph);
-            asm = art.disasm().to_vec();
         }
     }
     Ok(pydict!(py;

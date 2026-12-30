@@ -8,10 +8,10 @@ use std::vec::Vec;
 use asmkit::aarch64::{self as a64, *};
 use asmkit::{Arch, CodeBuffer, CondCode, Environment, Label, OperandCast};
 use exarmo_aarch64::disassemble as a64_disassemble;
-use regalloc2::{
-    Allocation, Block, Edit, Function, InstOrEdit, MachineEnv, Output, PReg, PRegSet, RegClass,
+use regalloc2::{Allocation, Function, MachineEnv, Output, PReg, PRegSet, RegClass};
+use v16_ir::{
+    BinaryOp, CmpPred, Math1, MathGuard, PrimOp, PrologueCfi, SavedReg, UnaryOp, ValType,
 };
-use v16_ir::{BinaryOp, CmpPred, MathGuard, PrimOp, PrologueCfi, SavedReg, UnaryOp, ValType};
 
 use crate::abi::{
     F64_I64_MAX_BITS, F64_I64_MIN_BITS, F64Alu, F64Bin, RT_CLEAN_EVAL_BREAKER_OFF,
@@ -72,9 +72,6 @@ impl TargetIsa for AArch64 {
         )
     }
 
-    fn fp_call_regs() -> (PReg, PReg) {
-        (PReg::new(0, RegClass::Float), PReg::new(1, RegClass::Float))
-    }
     fn pinned_rt_reg() -> Option<u8> {
         Some(RT_REG_HW)
     }
@@ -88,13 +85,14 @@ impl TargetIsa for AArch64 {
         decode_a64(code, None)
     }
     fn disassemble(code: &[u8]) -> Result<Vec<String>, CodegenError> {
-        let mut out = Vec::new();
-        decode_a64(code, Some(&mut out))?;
-        Ok(out)
+        Ok(disassemble_offsets(code)?
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect())
     }
 }
 
-fn decode_a64(code: &[u8], mut out: Option<&mut Vec<String>>) -> Result<(), CodegenError> {
+fn decode_a64(code: &[u8], mut out: Option<&mut Vec<(u32, String)>>) -> Result<(), CodegenError> {
     if !code.len().is_multiple_of(4) {
         return Err(CodegenError(format!(
             "aarch64 unaligned len {}",
@@ -108,7 +106,7 @@ fn decode_a64(code: &[u8], mut out: Option<&mut Vec<String>>) -> Result<(), Code
             return Err(CodegenError(format!("aarch64 NOP at {addr:#x}")));
         }
         if let Some(lines) = out.as_deref_mut() {
-            lines.push(inst.at(addr).to_string());
+            lines.push((addr as u32, inst.at(addr).to_string()));
         }
         count += 1;
     }
@@ -118,6 +116,11 @@ fn decode_a64(code: &[u8], mut out: Option<&mut Vec<String>>) -> Result<(), Code
     Ok(())
 }
 
+pub(crate) fn disassemble_offsets(code: &[u8]) -> Result<Vec<(u32, String)>, CodegenError> {
+    let mut out = Vec::new();
+    decode_a64(code, Some(&mut out))?;
+    Ok(out)
+}
 fn i_reg(alloc: Allocation) -> Gp {
     let p = alloc.as_reg().expect("reg operand");
     debug_assert_eq!(p.class(), RegClass::Int);
@@ -247,26 +250,14 @@ impl<'a> A64Emit<'a> {
                     Some(c) => self.asm.cmn(lhs, imm(-c)),
                     None => self.asm.cmp(lhs, i_reg(ops[1])),
                 }
-                match pred {
-                    CmpPred::Eq => CondCode::EQ,
-                    CmpPred::Ne => CondCode::NE,
-                    CmpPred::Lt => CondCode::LT,
-                    CmpPred::Le => CondCode::LE,
-                    CmpPred::Gt => CondCode::GT,
-                    CmpPred::Ge => CondCode::GE,
-                }
+                crate::isa::int_cond(pred)
             }
             ValType::F64 => {
                 self.asm.fcmp(f_reg(ops[0]), f_reg(ops[1]));
-                // ARM64 `fcmp` sets NZCV=(0,0,1,1) for unordered (NaN):
-                // EQ/MI/LS/GT/GE are all false and NE is true, matching IEEE-754/Python.
-                match pred {
-                    CmpPred::Eq => CondCode::EQ,
-                    CmpPred::Ne => CondCode::NE,
-                    CmpPred::Lt => CondCode::MI,
-                    CmpPred::Le => CondCode::LS,
-                    CmpPred::Gt => CondCode::GT,
-                    CmpPred::Ge => CondCode::GE,
+                match (op_ty, pred) {
+                    (ValType::F64, CmpPred::Lt) => CondCode::MI,
+                    (ValType::F64, CmpPred::Le) => CondCode::LS,
+                    _ => crate::isa::int_cond(pred),
                 }
             }
             ValType::Bool => unreachable!("unverified compare on bool"),
@@ -339,7 +330,7 @@ impl<'a> A64Emit<'a> {
                     self.asm.b(fb_lbl);
                 }
             }
-            RaInst::Return | RaInst::ReturnTuple => {
+            RaInst::Return => {
                 self.sp_mem(true, x17, self.spill_bytes + 16, x16);
                 for (idx, &al) in a.iter().enumerate() {
                     let off = checked_byte_off(idx)?;
@@ -422,7 +413,8 @@ impl<'a> A64Emit<'a> {
         };
         match guard {
             MathGuard::None => {}
-            MathGuard::NonNeg => self.fcmp_bits_deopt(d0, 0, d31, CondCode::MI),
+            MathGuard::NonNeg => unreachable!("Math1::Sqrt lowers inline"),
+
             MathGuard::GeOne => self.fcmp_bits_deopt(d0, 1.0_f64.to_bits(), d31, CondCode::MI),
             MathGuard::Pos | MathGuard::GtNegOne => {
                 let bound = if guard == MathGuard::Pos {
@@ -481,8 +473,15 @@ impl<'a> A64Emit<'a> {
                 }
             }
             ValType::F64 => match uop {
+                UnaryOp::Abs | UnaryOp::Math(Math1::Fabs) => {
+                    self.asm.fabs(f_reg(a[0]), f_reg(a[1]))
+                }
                 UnaryOp::Neg => self.asm.fneg(f_reg(a[0]), f_reg(a[1])),
-                UnaryOp::Abs => self.asm.fabs(f_reg(a[0]), f_reg(a[1])),
+                UnaryOp::Math(Math1::Sqrt) => {
+                    let (dst, src) = (f_reg(a[0]), f_reg(a[1]));
+                    self.fcmp_bits_deopt(src, 0, d31, CondCode::MI);
+                    self.asm.fsqrt(dst, src);
+                }
                 UnaryOp::Math(func) => {
                     self.emit_math_guard(func.guard());
                     self.call_tbl(libm1_offset(func));
@@ -695,27 +694,7 @@ fn emit(func: &RaFunc, out: &Output) -> Result<EmitOutput, CodegenError> {
     em.sp_mem(false, x2, em.spill_bytes + 16, x17);
     let prolog_end_offset = em.asm.data().len() as u32;
 
-    let mut loc_labels = Vec::new();
-    for bi in 0..func.num_blocks() {
-        if em.redir[bi] != bi {
-            continue;
-        }
-        em.asm.bind_label(em.labels[bi]);
-        for item in out.block_insts_and_edits(func, Block::new(bi)) {
-            match item {
-                InstOrEdit::Edit(&Edit::Move { from, to }) => em.emit_move(from, to),
-                InstOrEdit::Inst(inst) => {
-                    let ri = func.insts[inst.index()];
-                    if let Some(node) = ri.node() {
-                        let lbl = em.asm.get_label();
-                        em.asm.bind_label(lbl);
-                        loc_labels.push((lbl, node));
-                    }
-                    em.emit_inst(ri, out.inst_allocs(inst), next_bb[bi])?;
-                }
-            }
-        }
-    }
+    let loc_labels = crate::isa::emit_blocks!(em, func, out, next_bb, ?);
 
     em.asm.bind_label(em.deopt_lbl);
     em.asm.mov(w(0), imm(i64::from(STATUS_DEOPT)));

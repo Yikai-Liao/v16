@@ -538,6 +538,43 @@ fn exhaustive_f64_libm_and_conv_edge_cases() {
         "x86_64 f64 abs must stay in XMM domain: {:?}",
         abs_x86.disasm()
     );
+    let sqrt = mk_f1(UnaryOp::Math(Math1::Sqrt));
+    let sqrt_x86 = compile_graph(&sqrt, TargetArch::X86_64).expect("x86 sqrt");
+    let sqrt_a64 = compile_graph(&sqrt, TargetArch::AArch64).expect("a64 sqrt");
+    assert!(
+        sqrt_x86
+            .disasm()
+            .iter()
+            .any(|line| line.starts_with("sqrtsd"))
+    );
+    assert!(
+        sqrt_a64
+            .disasm()
+            .iter()
+            .any(|line| line.starts_with("fsqrt"))
+    );
+    assert!(
+        !sqrt_x86
+            .disasm()
+            .iter()
+            .any(|line| line.starts_with("call"))
+    );
+    assert!(!sqrt_a64.disasm().iter().any(|line| line.starts_with("blr")));
+    let fabs = mk_f1(UnaryOp::Math(Math1::Fabs));
+    let fabs_x86 = compile_graph(&fabs, TargetArch::X86_64).expect("x86 math fabs");
+    let fabs_a64 = compile_graph(&fabs, TargetArch::AArch64).expect("a64 math fabs");
+    assert!(
+        fabs_x86
+            .disasm()
+            .iter()
+            .any(|line| line.starts_with("andpd"))
+    );
+    assert!(
+        fabs_a64
+            .disasm()
+            .iter()
+            .any(|line| line.starts_with("fabs"))
+    );
     let mut f2i = PrimGraph::new(vec![ValType::F64]);
     let fe = f2i.entry;
     let fp = f2i.param(fe, 0);
@@ -773,7 +810,7 @@ fn multi_block_cfg_fib_gcd_nested_if_and_loop_swap_cycle() {
         },
     );
     let fnc = frot.binary(body, BinaryOp::Add, cnt, one);
-    let fs0 = frot.unary(body, UnaryOp::Math(Math1::Sqrt), fs[0]);
+    let fs0 = frot.unary(body, UnaryOp::Math(Math1::Sin), fs[0]);
     let mut fb = vec![fnc, fs0];
     for i in 1..20 {
         fb.push(fs[(i + 1) % 20]);
@@ -1354,6 +1391,60 @@ proptest! {
     }
 }
 
+#[test]
+fn pc_spans_are_exact_and_skip_zero_byte_cast_dual_isa() {
+    let mut g = PrimGraph::new_i64(2);
+    let e = g.entry;
+    let a = g.param(e, 0);
+    let b = g.param(e, 1);
+    let cmp = g.compare(e, CmpPred::Lt, a, b);
+    let cast = g.cast(e, ValType::I64, cmp);
+    let one = g.const_i64(e, 1);
+    let sum = g.binary(e, BinaryOp::Add, cast, one);
+    g.set_term(e, Terminator::Return(sum));
+
+    for arch in [TargetArch::X86_64, TargetArch::AArch64] {
+        let art = compile_graph(&g, arch).expect("span graph compile");
+        let spans = art.pc_spans();
+        assert!(!spans.is_empty(), "{arch:?} spans must be non-empty");
+        for window in spans.windows(2) {
+            assert!(window[0].0 < window[0].1);
+            assert!(window[0].1 <= window[1].0);
+        }
+        assert!(spans.iter().all(|&(start, end, _)| start < end));
+
+        let add_off = art
+            .disasm_with_offsets()
+            .into_iter()
+            .find_map(|(off, line)| {
+                (off >= art.prologue_cfi().unwrap().prolog_end_offset
+                    && (line.starts_with("add") || line.starts_with("adds")))
+                .then_some(off)
+            })
+            .expect("binary add instruction");
+        let span = spans
+            .iter()
+            .find(|&&(start, end, _)| start <= add_off && add_off < end)
+            .expect("add must be attributed");
+        assert_eq!(
+            span.2,
+            sum.as_u32(),
+            "{arch:?} add attributed to wrong node"
+        );
+        assert_ne!(span.2, cast.as_u32(), "zero-byte cast must not own add");
+
+        let prolog_end = art.prologue_cfi().unwrap().prolog_end_offset;
+        assert!(spans.iter().all(|&(start, _, _)| start >= prolog_end));
+        assert!(
+            art.disasm_with_offsets()
+                .iter()
+                .filter(|(off, _)| *off < prolog_end)
+                .all(|(off, _)| !spans
+                    .iter()
+                    .any(|&(start, end, _)| start <= *off && *off < end))
+        );
+    }
+}
 #[test]
 fn compiled_artifact_telemetry_dual_isa() {
     use iced_x86::{Decoder, DecoderOptions};

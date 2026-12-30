@@ -131,6 +131,15 @@ impl Math2 {
     pub const fn is_pure(self) -> bool {
         !matches!(self, Self::Pow)
     }
+
+    pub fn eval_raw(self, x: f64, y: f64) -> f64 {
+        match self {
+            Self::Hypot => x.hypot(y),
+            Self::Atan2 => x.atan2(y),
+            Self::Copysign => x.copysign(y),
+            Self::Pow => x.powf(y),
+        }
+    }
 }
 
 /// Exact CPython `math.pow(x, y)` returning `None` on domain or finite-overflow errors.

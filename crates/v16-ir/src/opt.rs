@@ -12,7 +12,7 @@ use crate::cfg_opt::{RepMap, apply_rep, compact_cfg, dce, is_pure, prune_cfg, re
 use crate::graph::{PrimGraph, Terminator};
 use crate::op::{OpEffect, PrimOp};
 use crate::rep::{BlockId, ConstVal, InstId, Val, ValType, ValueId};
-use crate::verify::{collect_preds, compute_idom, natural_loop, strictly_dom, verify_graph};
+use crate::verify::{collect_preds, compute_idom, verify_graph, visit_loop_blocks};
 
 /// Node-count and LICM metrics returned by [`optimize_graph`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -31,6 +31,27 @@ fn val_c(v: Val) -> ConstVal {
         Val::I64(x) => ConstVal::I64(x),
         Val::F64(x) => ConstVal::f64(x),
         Val::Bool(b) => ConstVal::Bool(b),
+    }
+}
+
+fn is_pure_in_ctx(g: &PrimGraph, cs: &SecondaryMap<ValueId, Option<ConstVal>>, op: PrimOp) -> bool {
+    if is_pure(g, op) {
+        return true;
+    }
+    let PrimOp::Binary { op: bop, lhs, rhs } = op else {
+        return false;
+    };
+    match (g.value_types[lhs], bop, cs[rhs]) {
+        (ValType::I64, BinaryOp::FloorDiv | BinaryOp::Mod, Some(ConstVal::I64(c))) => {
+            c != 0 && c != -1
+        }
+        (ValType::I64, BinaryOp::Shr, Some(ConstVal::I64(c))) => (0..64).contains(&c),
+        (
+            ValType::F64,
+            BinaryOp::Div | BinaryOp::FloorDiv | BinaryOp::Mod,
+            Some(ConstVal::F64(c)),
+        ) => f64::from_bits(c) != 0.0,
+        _ => false,
     }
 }
 
@@ -252,7 +273,7 @@ impl ElabCtx {
                     }
                     continue;
                 }
-                if is_pure(g, op) {
+                if is_pure_in_ctx(g, &self.cs, op) {
                     let inserted = if self.mode & GVN != 0 {
                         if let Some(&prev) = self.env.get(&op) {
                             (self.rep[v], self.changed) = (Some(prev), true);
@@ -283,7 +304,7 @@ impl ElabCtx {
                     }
                 }
             }
-            if !is_pure(g, op) && self.mode & LICM != 0 {
+            if !is_pure_in_ctx(g, &self.cs, op) && self.mode & LICM != 0 {
                 let mut hoisted = false;
                 for k in 0..self.stack.len() {
                     if self.stack[k].prefix_bb != Some(bb) {
@@ -435,18 +456,11 @@ fn elaborate(g: &mut PrimGraph, mode: u8) -> (bool, u32) {
     }
     let mut loops = SecondaryMap::<BlockId, Option<EntitySet<BlockId>>>::new();
     if mode & LICM != 0 {
-        for (bb, blk) in g.blocks.iter() {
-            for (to, _) in blk.term.succs().into_iter().flatten() {
-                if (to == bb || strictly_dom(&raw_idom, to.index(), bb.index()))
-                    && let Some(nodes) = natural_loop(to.index(), bb.index(), &preds, &raw_idom)
-                {
-                    let set = loops[to].get_or_insert_with(EntitySet::new);
-                    for x in nodes {
-                        set.insert(BlockId::new(x));
-                    }
-                }
-            }
-        }
+        visit_loop_blocks(g, &preds, &raw_idom, |header, node| {
+            loops[header]
+                .get_or_insert_with(EntitySet::new)
+                .insert(node);
+        });
     }
     let mut def_b = SecondaryMap::new();
     for (bb, blk) in g.blocks.iter() {
