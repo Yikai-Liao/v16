@@ -59,6 +59,10 @@ const SCALAR_WIDTH_TOKENS: &[&str] = &[
     "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f16", "f32", "f64", "int", "float",
     "bool", "scalar", "narrow", "wide",
 ];
+const OP_VERB_TOKENS: &[&str] = &[
+    "add", "sub", "mul", "div", "mod", "rem", "neg", "abs", "cmp", "eq", "ne", "lt", "le", "gt",
+    "ge", "load", "store", "and", "or", "xor", "shl", "shr",
+];
 const ALWAYS_BANNED_ALLOWS: &[&str] = &[
     "unsafe_code",
     "clippy::undocumented_unsafe_blocks",
@@ -879,28 +883,48 @@ fn is_format_width_cross_product(variant: &str) -> bool {
     has_container && has_scalar
 }
 
-fn collect_type_path_idents(ty: &Type, out: &mut Vec<String>) {
+fn is_op_type_cross_product(ident: &str) -> bool {
+    let toks = split_ident_tokens(ident);
+    let has_verb = toks.iter().any(|t| OP_VERB_TOKENS.contains(&t.as_str()));
+    let has_width = toks.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f16" | "f32" | "f64"
+        )
+    });
+    has_verb && has_width
+}
+
+fn collect_type_paths(ty: &Type, out: &mut Vec<Vec<String>>) {
     match ty {
         Type::Path(tp) => {
-            if let Some(seg) = tp.path.segments.last() {
-                out.push(seg.ident.to_string());
-                if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
-                    for arg in &ab.args {
-                        if let syn::GenericArgument::Type(inner) = arg {
-                            collect_type_path_idents(inner, out);
-                        }
+            let segs: Vec<String> = tp
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
+            if !segs.is_empty() {
+                out.push(segs);
+            }
+            if let Some(seg) = tp.path.segments.last()
+                && let syn::PathArguments::AngleBracketed(ab) = &seg.arguments
+            {
+                for arg in &ab.args {
+                    if let syn::GenericArgument::Type(inner) = arg {
+                        collect_type_paths(inner, out);
                     }
                 }
             }
         }
-        Type::Array(a) => collect_type_path_idents(&a.elem, out),
-        Type::Slice(s) => collect_type_path_idents(&s.elem, out),
+        Type::Array(a) => collect_type_paths(&a.elem, out),
+        Type::Slice(s) => collect_type_paths(&s.elem, out),
         Type::Tuple(t) => {
             for elem in &t.elems {
-                collect_type_path_idents(elem, out);
+                collect_type_paths(elem, out);
             }
         }
-        Type::Reference(r) => collect_type_path_idents(&r.elem, out),
+        Type::Reference(r) => collect_type_paths(&r.elem, out),
         Type::FnPtr(_)
         | Type::Group(_)
         | Type::ImplTrait(_)
@@ -915,95 +939,302 @@ fn collect_type_path_idents(ty: &Type, out: &mut Vec<String>) {
     }
 }
 
-fn audit_orthogonal_enum(rel: &str, en: &syn::ItemEnum, errors: &mut Vec<String>) {
-    let name = &en.ident;
+fn extract_define_ops_names(ts: TokenStream) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut at_head = true;
+    for tt in ts {
+        match tt {
+            TokenTree::Punct(p) if p.as_char() == ';' => at_head = true,
+            TokenTree::Ident(id) if at_head => {
+                out.push(id.to_string());
+                at_head = false;
+            }
+            TokenTree::Ident(_)
+            | TokenTree::Group(_)
+            | TokenTree::Punct(_)
+            | TokenTree::Literal(_) => {
+                at_head = false;
+            }
+        }
+    }
+    out
+}
+
+fn crate_key_for_rel(rel: &str) -> &str {
+    let mut it = rel.split('/');
+    match (it.next(), it.next()) {
+        (Some("crates"), Some(k)) => k,
+        _ => rel,
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct QualKey {
+    rel: String,
+    mod_path: Vec<String>,
+    name: String,
+}
+
+impl QualKey {
+    fn crate_key(&self) -> &str {
+        crate_key_for_rel(&self.rel)
+    }
+
+    fn display(&self) -> String {
+        if self.mod_path.is_empty() {
+            format!("{}: {}", self.rel, self.name)
+        } else {
+            format!("{}: {}::{}", self.rel, self.mod_path.join("::"), self.name)
+        }
+    }
+}
+
+fn audit_orthogonal_enum(key: &QualKey, en: &syn::ItemEnum, errors: &mut Vec<String>) {
+    let loc = key.display();
     let n = en.variants.len();
     if n > MAX_ORTHOGONAL_TAG_VARIANTS {
         errors.push(format!(
-            "{rel}: `enum {name}` has {n} variants > {MAX_ORTHOGONAL_TAG_VARIANTS} orthogonal basis cap"
+            "[basis-cap] {loc}: `enum` has {n} variants > {MAX_ORTHOGONAL_TAG_VARIANTS}"
         ));
     }
     for v in &en.variants {
         let vid = v.ident.to_string();
-        if is_format_width_cross_product(&vid) {
+        if is_format_width_cross_product(&vid) || is_op_type_cross_product(&vid) {
             errors.push(format!(
-                "{rel}: `enum {name}::{vid}` encodes a Format×Width cross-product (keep value/signature tags orthogonal)"
+                "[cross-product] {loc}::{vid} encodes a Format×Width or Op×Type cross-product"
             ));
         }
     }
 }
 
-fn audit_orthogonality_types(files: &[(&str, &str)]) -> (bool, bool, Vec<String>) {
-    let mut enums: BTreeMap<String, (String, syn::ItemEnum)> = BTreeMap::new();
-    let mut sig_structs: Vec<(String, syn::ItemStruct)> = Vec::new();
-    for &(rel, src) in files {
-        let file = syn::parse_file(src).unwrap_or_else(|e| panic!("syn parse {rel}: {e}"));
-        for item in file.items {
-            match item {
-                Item::Enum(en) => {
-                    enums.insert(en.ident.to_string(), (rel.to_owned(), en));
+fn collect_ortho_items(
+    rel: &str,
+    mod_path: &mut Vec<String>,
+    items: &[Item],
+    enums: &mut BTreeMap<QualKey, syn::ItemEnum>,
+    aliases: &mut BTreeMap<QualKey, Type>,
+    sig_structs: &mut Vec<(QualKey, syn::ItemStruct)>,
+    prim_ops: &mut Vec<(String, String)>,
+) {
+    for item in items {
+        if has_cfg_test(item_attrs(item)) {
+            continue;
+        }
+        match item {
+            Item::Mod(m) => {
+                if let Some((_, inner)) = &m.content {
+                    mod_path.push(m.ident.to_string());
+                    collect_ortho_items(
+                        rel,
+                        mod_path,
+                        inner,
+                        enums,
+                        aliases,
+                        sig_structs,
+                        prim_ops,
+                    );
+                    mod_path.pop();
                 }
-                Item::Struct(st) if st.ident == "SigKey" => {
-                    sig_structs.push((rel.to_owned(), st));
-                }
-                Item::Const(_)
-                | Item::ExternCrate(_)
-                | Item::Fn(_)
-                | Item::ForeignMod(_)
-                | Item::Impl(_)
-                | Item::Macro(_)
-                | Item::Mod(_)
-                | Item::Static(_)
-                | Item::Struct(_)
-                | Item::Trait(_)
-                | Item::TraitAlias(_)
-                | Item::Type(_)
-                | Item::Union(_)
-                | Item::Use(_)
-                | Item::Verbatim(_)
-                | _ => {}
             }
+            Item::Enum(en) => {
+                let key = QualKey {
+                    rel: rel.to_owned(),
+                    mod_path: mod_path.clone(),
+                    name: en.ident.to_string(),
+                };
+                enums.insert(key, en.clone());
+            }
+            Item::Type(ty_item) => {
+                let key = QualKey {
+                    rel: rel.to_owned(),
+                    mod_path: mod_path.clone(),
+                    name: ty_item.ident.to_string(),
+                };
+                aliases.insert(key, (*ty_item.ty).clone());
+            }
+            Item::Struct(st) if st.ident == "SigKey" => {
+                let key = QualKey {
+                    rel: rel.to_owned(),
+                    mod_path: mod_path.clone(),
+                    name: st.ident.to_string(),
+                };
+                sig_structs.push((key, st.clone()));
+            }
+            Item::Macro(mac) if last_id(&mac.mac.path).is_some_and(|id| id == "define_ops") => {
+                for op_name in extract_define_ops_names(mac.mac.tokens.clone()) {
+                    prim_ops.push((rel.to_owned(), op_name));
+                }
+            }
+            Item::Const(_)
+            | Item::ExternCrate(_)
+            | Item::Fn(_)
+            | Item::ForeignMod(_)
+            | Item::Impl(_)
+            | Item::Macro(_)
+            | Item::Static(_)
+            | Item::Struct(_)
+            | Item::Trait(_)
+            | Item::TraitAlias(_)
+            | Item::Union(_)
+            | Item::Use(_)
+            | Item::Verbatim(_)
+            | _ => {}
         }
     }
+}
+
+fn resolve_qual_key(
+    origin: &QualKey,
+    segs: &[String],
+    enums: &BTreeMap<QualKey, syn::ItemEnum>,
+    aliases: &BTreeMap<QualKey, Type>,
+) -> Option<QualKey> {
+    let has_key = |k: &QualKey| enums.contains_key(k) || aliases.contains_key(k);
+    if segs.is_empty() {
+        return None;
+    }
+    let name = segs.last()?.clone();
+    let prefix = &segs[..segs.len() - 1];
+    if let Some(first) = prefix.first()
+        && matches!(first.as_str(), "self" | "super" | "crate")
+    {
+        let mut mp = if first == "crate" {
+            Vec::new()
+        } else {
+            origin.mod_path.clone()
+        };
+        for s in prefix {
+            match s.as_str() {
+                "self" | "crate" => {}
+                "super" => {
+                    mp.pop();
+                }
+                seg => mp.push(seg.to_owned()),
+            }
+        }
+        let cand = QualKey {
+            rel: origin.rel.clone(),
+            mod_path: mp.clone(),
+            name: name.clone(),
+        };
+        if has_key(&cand) {
+            return Some(cand);
+        }
+        let ckey = origin.crate_key();
+        return enums
+            .keys()
+            .chain(aliases.keys())
+            .find(|k| k.crate_key() == ckey && k.name == name && k.mod_path.ends_with(&mp))
+            .cloned();
+    }
+    // 1. Same file + same/ancestor module + explicit prefix.
+    for depth in (0..=origin.mod_path.len()).rev() {
+        let mut mp = origin.mod_path[..depth].to_vec();
+        mp.extend(prefix.iter().cloned());
+        let cand = QualKey {
+            rel: origin.rel.clone(),
+            mod_path: mp,
+            name: name.clone(),
+        };
+        if has_key(&cand) {
+            return Some(cand);
+        }
+    }
+    // 2. Fallback strictly within the same crate (never overwrite across files or crates).
+    let ckey = origin.crate_key();
+    let matches: Vec<&QualKey> = enums
+        .keys()
+        .chain(aliases.keys())
+        .filter(|k| k.crate_key() == ckey && k.name == name && k.mod_path.ends_with(prefix))
+        .collect();
+    (matches.len() == 1).then(|| matches[0].clone())
+}
+
+fn audit_orthogonality_types(files: &[(&str, &str)]) -> (bool, bool, Vec<String>) {
+    let mut enums: BTreeMap<QualKey, syn::ItemEnum> = BTreeMap::new();
+    let mut aliases: BTreeMap<QualKey, Type> = BTreeMap::new();
+    let mut sig_structs: Vec<(QualKey, syn::ItemStruct)> = Vec::new();
+    let mut prim_ops: Vec<(String, String)> = Vec::new();
+
+    for &(rel, src) in files {
+        let file = syn::parse_file(src).unwrap_or_else(|e| panic!("syn parse {rel}: {e}"));
+        let mut mod_path = Vec::new();
+        collect_ortho_items(
+            rel,
+            &mut mod_path,
+            &file.items,
+            &mut enums,
+            &mut aliases,
+            &mut sig_structs,
+            &mut prim_ops,
+        );
+    }
+
     let mut errors = Vec::new();
     let mut checked_enums = BTreeSet::new();
     let mut seen_val_type = false;
     let mut seen_sig_key = false;
 
-    for target in ["ValType", "ValRep", "SigKey"] {
-        if let Some((rel, en)) = enums.get(target) {
-            if target == "ValType" {
+    for (key, en) in &enums {
+        if matches!(key.name.as_str(), "ValType" | "ValRep" | "SigKey") {
+            if key.name == "ValType" {
                 seen_val_type = true;
             }
-            if target == "SigKey" {
+            if key.name == "SigKey" {
                 seen_sig_key = true;
             }
-            if checked_enums.insert(target.to_owned()) {
-                audit_orthogonal_enum(rel, en, &mut errors);
+            if checked_enums.insert(key.clone()) {
+                audit_orthogonal_enum(key, en, &mut errors);
             }
         }
     }
-    for (rel, st) in &sig_structs {
+
+    for (key, st) in &sig_structs {
         seen_sig_key = true;
-        let mut refs = Vec::new();
+        let mut work: Vec<(QualKey, Vec<String>)> = Vec::new();
         for f in &st.fields {
             if let Some(fid) = &f.ident
                 && is_format_width_cross_product(&fid.to_string())
             {
                 errors.push(format!(
-                    "{rel}: `struct SigKey.{fid}` encodes a Format×Width cross-product"
+                    "[cross-product] {}: field `{fid}` encodes a Format×Width cross-product",
+                    key.display()
                 ));
             }
-            collect_type_path_idents(&f.ty, &mut refs);
+            let mut paths = Vec::new();
+            collect_type_paths(&f.ty, &mut paths);
+            for p in paths {
+                work.push((key.clone(), p));
+            }
         }
-        for ty_name in refs {
-            if let Some((erel, en)) = enums.get(&ty_name)
-                && checked_enums.insert(ty_name)
-            {
-                audit_orthogonal_enum(erel, en, &mut errors);
+        let mut visited_aliases = BTreeSet::new();
+        while let Some((origin, segs)) = work.pop() {
+            if let Some(target) = resolve_qual_key(&origin, &segs, &enums, &aliases) {
+                if let Some(en) = enums.get(&target) {
+                    if checked_enums.insert(target.clone()) {
+                        audit_orthogonal_enum(&target, en, &mut errors);
+                    }
+                } else if let Some(ty) = aliases.get(&target)
+                    && visited_aliases.insert(target.clone())
+                {
+                    let mut next_paths = Vec::new();
+                    collect_type_paths(ty, &mut next_paths);
+                    for np in next_paths {
+                        work.push((target.clone(), np));
+                    }
+                }
             }
         }
     }
+
+    for (rel, op_name) in prim_ops {
+        if is_format_width_cross_product(&op_name) || is_op_type_cross_product(&op_name) {
+            errors.push(format!(
+                "[cross-product] {rel}: `define_ops!` op `{op_name}` encodes a Format×Width or Op×Type cross-product"
+            ));
+        }
+    }
+
     (seen_val_type, seen_sig_key, errors)
 }
 
@@ -1316,5 +1547,69 @@ fn adversarial_catches_valtype_bloat_and_format_cross_products() {
     assert!(
         seen_v && seen_s && errs.is_empty(),
         "unexpected errors: {errs:?}"
+    );
+
+    // (a) type Alias = ArgKind chased transitively from SigKey
+    let alias_sig = concat!(
+        "pub enum ValType { I64, F64, Bool, PyObj }\n",
+        "pub enum RawKind { ScalarI64, MvF64 }\n",
+        "pub type AliasA = RawKind;\n",
+        "pub type AliasB = AliasA;\n",
+        "pub struct SigKey { pub k: AliasB }\n",
+    );
+    let (_, _, errs) = audit_orthogonality_types(&[("crates/v16-py/src/dispatch.rs", alias_sig)]);
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("[cross-product]") && e.contains("MvF64")),
+        "expected alias-resolved cross-product error: {errs:?}"
+    );
+
+    // (b) inline mod recursion
+    let inline_mod = concat!(
+        "pub mod inner {\n",
+        "    pub enum ValType { A, B, C, D, E, F, G, H, I }\n",
+        "}\n",
+        "pub struct SigKey(pub u64);\n",
+    );
+    let (seen_v, _, errs) = audit_orthogonality_types(&[("crates/v16-ir/src/lib.rs", inline_mod)]);
+    assert!(
+        seen_v
+            && errs
+                .iter()
+                .any(|e| e.contains("[basis-cap]") && e.contains("9 variants > 8")),
+        "expected inline mod ValType cap error: seen_v={seen_v} errs={errs:?}"
+    );
+
+    // (c) cross-file same-name enum collision must NOT overwrite or false-positive
+    let file_a = concat!(
+        "pub enum ValType { I64, F64, Bool, PyObj }\n",
+        "pub enum ArgKind { OkInt, OkFloat }\n",
+        "pub struct SigKey { pub a: ArgKind }\n",
+    );
+    let file_b = "pub enum ArgKind { MvF64, ListF64 }\n";
+    let (_, _, errs) = audit_orthogonality_types(&[
+        ("crates/v16-py/src/a.rs", file_a),
+        ("crates/v16-py/src/b.rs", file_b),
+    ]);
+    assert!(
+        errs.is_empty(),
+        "unrelated same-name enum in another file caused false positive: {errs:?}"
+    );
+
+    // (d) define_ops! Format×Width / Op×Type cross-product rejection
+    let bad_ops = concat!(
+        "pub enum ValType { I64, F64, Bool, PyObj }\n",
+        "pub struct SigKey(pub u64);\n",
+        "define_ops! {\n",
+        "    Param { idx: u16 }, category: ScalarAlgebra, effect: Pure;\n",
+        "    MvF64 {}, category: Memory, effect: Pure;\n",
+        "    AddI64Ovf {}, category: ScalarAlgebra, effect: MayDeopt;\n",
+        "}\n",
+    );
+    let (_, _, errs) = audit_orthogonality_types(&[("crates/v16-ir/src/op.rs", bad_ops)]);
+    assert_eq!(
+        errs.len(),
+        2,
+        "expected 2 define_ops! cross-product errors: {errs:?}"
     );
 }

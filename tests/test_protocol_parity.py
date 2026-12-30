@@ -7,9 +7,12 @@ import array
 import importlib
 import math
 import os
+import random
 import struct
 import sys
+import types
 import unittest
+from collections.abc import Callable
 from typing import Any
 
 from _witness import assert_native_witness
@@ -22,12 +25,14 @@ def _load_v16() -> Any:
 
 _V16 = _load_v16()
 
-# Pre-M1 origin/main baseline; monotonic diff guard forbids growing or adding keys.
+# Pre-M1 origin/main baseline; immutable at runtime and strictly monotonic across diffs.
 # M1 shrinks this map to {}.
-GRANDFATHERED_PARTIAL: dict[str, int] = {
-    "MATH_F64": 7,
-    "TUPLE_RETURN": 1,
-}
+GRANDFATHERED_PARTIAL = types.MappingProxyType(
+    {
+        "MATH_F64": 7,
+        "TUPLE_RETURN": 1,
+    }
+)
 
 MATH_F64_UNARY: tuple[str, ...] = (
     "sqrt",
@@ -59,8 +64,24 @@ MATH_F64_UNARY: tuple[str, ...] = (
     "radians",
 )
 MATH_F64_BINARY: tuple[str, ...] = ("hypot", "atan2", "copysign", "pow")
-TUPLE_RETURN_ARITIES: tuple[int, ...] = (2, 3, 4, 5, 9, 13)
-PEP3118_NUMERIC_FORMATS: tuple[str, ...] = ("b", "B", "h", "H", "i", "I", "q", "Q", "f", "d")
+MATH_PRED_OPS: tuple[str, ...] = ("isnan", "isinf", "isfinite")
+MATH_INT_UNARY: tuple[str, ...] = ("isqrt",)
+MATH_INT_BINARY: tuple[str, ...] = ("gcd", "lcm")
+TUPLE_RETURN_ARITIES: tuple[int, ...] = (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+PEP3118_NUMERIC_FORMATS: tuple[str, ...] = (
+    "b",
+    "B",
+    "h",
+    "H",
+    "i",
+    "I",
+    "l",
+    "L",
+    "q",
+    "Q",
+    "f",
+    "d",
+)
 CALL_CHAIN_DEPTHS: tuple[int, ...] = (1, 2, 4, 7, 10)
 
 
@@ -108,6 +129,25 @@ def _values_equal(exp: Any, got: Any) -> bool:
     return bool(exp == got)
 
 
+def _snapshot_obj(obj: Any) -> Any:
+    if isinstance(obj, memoryview):
+        try:
+            return ("mv", obj.format, obj.tobytes())
+        except ValueError:
+            return ("mv", "<released>")
+    if isinstance(obj, bytearray):
+        return ("ba", bytes(obj))
+    if isinstance(obj, array.array):
+        return ("arr", obj.typecode, obj.tobytes())
+    if isinstance(obj, list):
+        return ("list", tuple(_snapshot_obj(x) for x in obj))
+    if isinstance(obj, tuple):
+        return ("tup", tuple(_snapshot_obj(x) for x in obj))
+    if isinstance(obj, float):
+        return ("flt", "nan" if math.isnan(obj) else struct.pack("!d", obj).hex())
+    return (type(obj).__name__, obj)
+
+
 def _call_outcome(fn: Any, args: tuple[Any, ...]) -> tuple[str, Any]:
     try:
         return ("val", fn(*args))
@@ -135,25 +175,36 @@ def _diff_calls(
     case: unittest.TestCase,
     src: str,
     fn_name: str,
-    call_args: list[tuple[Any, ...]],
+    make_calls: Callable[[], list[tuple[Any, ...]]],
     base_ns: dict[str, Any] | None = None,
     *,
     label: str = "",
 ) -> dict[str, Any]:
-    """Compile and execute `fn_name` under stock CPython vs V16; return `v16.inspect(jit_fn)`."""
+    """Run `fn_name` on fresh isolated arguments under CPython vs V16; check return & state."""
     ref_ns = dict(base_ns or {})
     jit_ns = dict(base_ns or {})
     code = compile(src, f"<protocol_parity:{fn_name}>", "exec")
+    ref_calls = make_calls()
     with _V16.disabled():
         exec(code, ref_ns)
         ref_fn = ref_ns[fn_name]
-        exp_outcomes = [_call_outcome(ref_fn, args) for args in call_args]
+        exp_outcomes = [_call_outcome(ref_fn, args) for args in ref_calls]
+    exp_states = [[_snapshot_obj(a) for a in args] for args in ref_calls]
+
+    jit_calls = make_calls()
     _V16.enable(warmup=1)
     exec(code, jit_ns)
     jit_fn = jit_ns[fn_name]
-    for idx, (args, exp) in enumerate(zip(call_args, exp_outcomes, strict=True)):
-        got = _call_outcome(jit_fn, args)
-        _assert_outcome_equal(case, exp, got, f"{label or fn_name}[call#{idx}]{args!r}")
+    got_outcomes = [_call_outcome(jit_fn, args) for args in jit_calls]
+    got_states = [[_snapshot_obj(a) for a in args] for args in jit_calls]
+
+    tag = label or fn_name
+    case.assertEqual(len(exp_outcomes), len(got_outcomes), f"{tag}: call count mismatch")
+    for idx, (exp, got, es, gs) in enumerate(
+        zip(exp_outcomes, got_outcomes, exp_states, got_states, strict=True)
+    ):
+        _assert_outcome_equal(case, exp, got, f"{tag}[call#{idx}]")
+        case.assertEqual(es, gs, f"{tag}[call#{idx}]: post-call argument state mismatch")
     return _V16.inspect(jit_fn)
 
 
@@ -163,6 +214,25 @@ class TestProtocolParity(unittest.TestCase):
 
     def tearDown(self) -> None:
         _V16.disable()
+
+    def test_active_native_probe_self_test(self) -> None:
+        def _probe(x: int) -> int:
+            return x + 1
+
+        self.assertEqual(_probe(10), 11)
+        self.assertEqual(_probe(20), 21)
+        info = _V16.inspect(_probe)
+        assert_native_witness(self, info, label="_probe")
+        self.assertTrue(_is_truly_native(info), f"_is_truly_native rejected live probe: {info}")
+        for bad in (
+            {"compiled": False, "native_ok_returns": 5, "stock_fallbacks": 0, "deopt_exits": 0},
+            {"compiled": True, "native_ok_returns": 0, "stock_fallbacks": 0, "deopt_exits": 0},
+            {"compiled": True, "native_ok_returns": 5, "stock_fallbacks": 1, "deopt_exits": 0},
+            {"compiled": True, "native_ok_returns": 5, "stock_fallbacks": 0, "deopt_exits": 1},
+        ):
+            self.assertFalse(_is_truly_native(bad), f"_is_truly_native accepted bad info: {bad}")
+        with self.assertRaises(TypeError):
+            GRANDFATHERED_PARTIAL["NEW_KEY"] = 1  # type: ignore[index]
 
     def test_assert_family_closure_self_test(self) -> None:
         assert_family_closure("UNSEEN_FAMILY", 0, 10)
@@ -174,8 +244,10 @@ class TestProtocolParity(unittest.TestCase):
         for fam, bad, tot in (
             ("MATH_F64", 2, 31),
             ("MATH_F64", 9, 31),
-            ("PEP3118_NUMERIC_1D", 2, 10),
-            ("TUPLE_RETURN", 3, 6),
+            ("PEP3118_NUMERIC_1D", 2, 14),
+            ("TUPLE_RETURN", 3, 12),
+            ("MATH_PRED", 1, 3),
+            ("MATH_INT", 1, 3),
             ("CALL_DEPTH_PERTURB", 1, 5),
         ):
             with self.assertRaises(AssertionError):
@@ -192,7 +264,7 @@ class TestProtocolParity(unittest.TestCase):
                 self,
                 f"def f_math_{name}(x):\n    return math.{name}(x)\n",
                 f"f_math_{name}",
-                [(valid,), (valid,), (valid2,), (valid,)],
+                lambda v1=valid, v2=valid2: [(v1,), (v1,), (v2,), (v1,)],
                 {"math": math},
                 label=f"MATH_F64.{name}",
             )
@@ -200,12 +272,21 @@ class TestProtocolParity(unittest.TestCase):
                 assert_native_witness(self, info, label=f"MATH_F64.{name}")
             if _is_truly_native(info):
                 native_count += 1
+            ival = 0 if name in ("asin", "acos", "atanh") else (1 if name == "acosh" else (4 if name == "sqrt" else 7))
+            _diff_calls(
+                self,
+                f"def f_mathi_{name}(x):\n    return math.{name}(x)\n",
+                f"f_mathi_{name}",
+                lambda iv=ival: [(iv,), (iv,), (iv,)],
+                {"math": math},
+                label=f"MATH_F64.int.{name}",
+            )
         for name in MATH_F64_BINARY:
             info = _diff_calls(
                 self,
                 f"def f_math_{name}(x, y):\n    return math.{name}(x, y)\n",
                 f"f_math_{name}",
-                [(1.5, 2.5), (1.5, 2.5), (0.75, -1.25), (1.5, 2.5)],
+                lambda: [(1.5, 2.5), (1.5, 2.5), (0.75, -1.25), (1.5, 2.5)],
                 {"math": math},
                 label=f"MATH_F64.{name}",
             )
@@ -213,9 +294,16 @@ class TestProtocolParity(unittest.TestCase):
                 assert_native_witness(self, info, label=f"MATH_F64.{name}")
             if _is_truly_native(info):
                 native_count += 1
+            _diff_calls(
+                self,
+                f"def f_mathi_{name}(x, y):\n    return math.{name}(x, y)\n",
+                f"f_mathi_{name}",
+                lambda: [(3, 4), (3, 4), (3, 4)],
+                {"math": math},
+                label=f"MATH_F64.int.{name}",
+            )
         assert_family_closure("MATH_F64", native_count, len(MATH_F64_UNARY) + len(MATH_F64_BINARY))
 
-        # Adversarial domain, pole, overflow, NaN, and signed-zero parity after valid warmup.
         adv_unary: tuple[tuple[str, float, float], ...] = (
             ("log", 1.5, -1.0),
             ("sqrt", 4.0, -1.0),
@@ -231,7 +319,7 @@ class TestProtocolParity(unittest.TestCase):
                 self,
                 f"def f_adv_{name}(x):\n    return math.{name}(x)\n",
                 f"f_adv_{name}",
-                [(warm,), (warm,), (warm,), (bad,), (warm,)],
+                lambda w=warm, b=bad: [(w,), (w,), (w,), (b,), (w,)],
                 {"math": math},
                 label=f"MATH_F64.adv.{name}",
             )
@@ -239,12 +327,11 @@ class TestProtocolParity(unittest.TestCase):
             self,
             "def f_adv_pow(x, y):\n    return math.pow(x, y)\n",
             "f_adv_pow",
-            [(2.0, 3.0), (2.0, 3.0), (2.0, 3.0), (-2.0, 0.5), (2.0, 3.0)],
+            lambda: [(2.0, 3.0), (2.0, 3.0), (2.0, 3.0), (-2.0, 0.5), (2.0, 3.0)],
             {"math": math},
             label="MATH_F64.adv.pow",
         )
 
-        # Module monkey-patching invalidates any cached math.* specialization.
         class _FakeMath:
             @staticmethod
             def sin(x: float) -> float:
@@ -271,9 +358,66 @@ class TestProtocolParity(unittest.TestCase):
         for i, (e, g) in enumerate(zip(exp_patch, got_patch, strict=True)):
             _assert_outcome_equal(self, e, g, f"MATH_F64.monkey_patch[{i}]")
 
+    def test_math_pred_and_int_family_closures(self) -> None:
+        pred_native = 0
+        for name in MATH_PRED_OPS:
+            info = _diff_calls(
+                self,
+                f"def f_mpred_{name}(x):\n    return math.{name}(x)\n",
+                f"f_mpred_{name}",
+                lambda: [
+                    (1.5,),
+                    (1.5,),
+                    (-0.0,),
+                    (float("inf"),),
+                    (-float("inf"),),
+                    (float("nan"),),
+                    (42,),
+                ],
+                {"math": math},
+                label=f"MATH_PRED.{name}",
+            )
+            if info.get("compiled") is True:
+                assert_native_witness(self, info, label=f"MATH_PRED.{name}")
+            if _is_truly_native(info):
+                pred_native += 1
+        assert_family_closure("MATH_PRED", pred_native, len(MATH_PRED_OPS))
+
+        int_native = 0
+        for name in MATH_INT_UNARY:
+            info = _diff_calls(
+                self,
+                f"def f_mint_{name}(x):\n    return math.{name}(x)\n",
+                f"f_mint_{name}",
+                lambda: [(16,), (16,), (0,), (1,), (10**18,), (-1,)],
+                {"math": math},
+                label=f"MATH_INT.{name}",
+            )
+            if info.get("compiled") is True:
+                assert_native_witness(self, info, label=f"MATH_INT.{name}")
+            if _is_truly_native(info):
+                int_native += 1
+        for name in MATH_INT_BINARY:
+            info = _diff_calls(
+                self,
+                f"def f_mint_{name}(x, y):\n    return math.{name}(x, y)\n",
+                f"f_mint_{name}",
+                lambda: [(12, 18), (12, 18), (-6, 15), (0, 0), (1.5, 2)],
+                {"math": math},
+                label=f"MATH_INT.{name}",
+            )
+            if info.get("compiled") is True:
+                assert_native_witness(self, info, label=f"MATH_INT.{name}")
+            if _is_truly_native(info):
+                int_native += 1
+        assert_family_closure("MATH_INT", int_native, len(MATH_INT_UNARY) + len(MATH_INT_BINARY))
+
     def test_tuple_return_family_closure_and_refcounts(self) -> None:
+        seed = int(os.environ.get("V16_PARITY_SEED", "20261231"))
+        dyn_arity = random.Random(seed).randint(13, 20)
+        arities = (*TUPLE_RETURN_ARITIES, dyn_arity)
         native_count = 0
-        for arity in TUPLE_RETURN_ARITIES:
+        for arity in arities:
             params = ", ".join(f"a{i}" for i in range(arity))
             src = f"def f_tup_{arity}({params}):\n    return ({params})\n"
             args = tuple(1000003 + i for i in range(arity))
@@ -299,24 +443,26 @@ class TestProtocolParity(unittest.TestCase):
                 assert_native_witness(self, info, label=f"TUPLE_RETURN[{arity}]")
             if _is_truly_native(info):
                 native_count += 1
-        assert_family_closure("TUPLE_RETURN", native_count, len(TUPLE_RETURN_ARITIES))
+        assert_family_closure("TUPLE_RETURN", native_count, len(arities))
 
     def test_pep3118_numeric_1d_family_closure_and_edge_cases(self) -> None:
         native_count = 0
         for fmt in PEP3118_NUMERIC_FORMATS:
-            vals = [1, 2, 3, 4, 5, 6] if fmt != "f" and fmt != "d" else [1.5, 2.5, 3.5, 4.5, 5.5, 6.5]
-            arr = array.array(fmt, vals)
-            mv = memoryview(arr)
-            mv_strided = mv[::2]
-            mv_empty = mv[:0]
-            mv_released = memoryview(array.array(fmt, vals))
-            mv_released.release()
-            src = f"def f_buf_{fmt}(buf, i):\n    return buf[i]\n"
+            vals: list[int] | list[float] = (
+                [1.5, 2.5, 3.5, 4.5, 5.5, 6.5] if fmt in ("f", "d") else [1, 2, 3, 4, 5, 6]
+            )
+
+            def _make_read_calls(f: str = fmt, v: list[int] | list[float] = vals) -> list[tuple[Any, ...]]:
+                mv = memoryview(array.array(f, v))
+                mv_rel = memoryview(array.array(f, v))
+                mv_rel.release()
+                return [(mv, 0), (mv, 1), (mv, 2), (mv, 5), (mv[::2], 2), (mv[:0], 0), (mv_rel, 0)]
+
             info = _diff_calls(
                 self,
-                src,
+                f"def f_buf_{fmt}(buf, i):\n    return buf[i]\n",
                 f"f_buf_{fmt}",
-                [(mv, 0), (mv, 1), (mv, 2), (mv, 5), (mv_strided, 2), (mv_empty, 0), (mv_released, 0)],
+                _make_read_calls,
                 label=f"PEP3118.{fmt}",
             )
             if info.get("compiled") is True:
@@ -324,31 +470,43 @@ class TestProtocolParity(unittest.TestCase):
             if _is_truly_native(info):
                 native_count += 1
 
-            # Verify readonly TypeError parity on write attempts.
-            ro_mv = memoryview(array.array(fmt, vals)).toreadonly()
-            rw_arr = array.array(fmt, vals)
-            rw_mv = memoryview(rw_arr)
             w_val: int | float = 7.5 if fmt in ("f", "d") else 7
+
+            def _make_write_calls(
+                f: str = fmt,
+                v: list[int] | list[float] = vals,
+                wv: int | float = w_val,
+            ) -> list[tuple[Any, ...]]:
+                rw_mv = memoryview(array.array(f, v))
+                ro_mv = memoryview(array.array(f, v)).toreadonly()
+                return [(rw_mv, 0, wv), (rw_mv, 1, wv), (rw_mv, 2, wv), (ro_mv, 0, wv)]
+
             _diff_calls(
                 self,
                 f"def f_bufw_{fmt}(buf, i, v):\n    buf[i] = v\n    return buf[i]\n",
                 f"f_bufw_{fmt}",
-                [(rw_mv, 0, w_val), (rw_mv, 1, w_val), (rw_mv, 2, w_val), (ro_mv, 0, w_val)],
+                _make_write_calls,
                 label=f"PEP3118.write.{fmt}",
             )
 
-        for label, buf, ro_buf in (
-            ("bytearray", bytearray(b"\x01\x02\x03\x04\x05\x06"), bytes(b"\x01\x02\x03\x04\x05\x06")),
-            ("bytes", bytes(b"\x01\x02\x03\x04\x05\x06"), bytes(b"\x01\x02\x03\x04\x05\x06")),
-        ):
-            mv = memoryview(buf)
-            mv_rel = memoryview(bytearray(b"\x01\x02"))
-            mv_rel.release()
+        for label in ("bytearray", "bytes"):
+
+            def _make_byte_calls(kind: str = label) -> list[tuple[Any, ...]]:
+                buf: bytearray | bytes = (
+                    bytearray(b"\x01\x02\x03\x04\x05\x06")
+                    if kind == "bytearray"
+                    else bytes(b"\x01\x02\x03\x04\x05\x06")
+                )
+                mv = memoryview(buf)
+                mv_rel = memoryview(bytearray(b"\x01\x02"))
+                mv_rel.release()
+                return [(buf, 0), (buf, 1), (buf, 5), (mv[::2], 2), (mv[:0], 0), (mv_rel, 0)]
+
             info = _diff_calls(
                 self,
                 f"def f_buf_{label}(b, i):\n    return b[i]\n",
                 f"f_buf_{label}",
-                [(buf, 0), (buf, 1), (buf, 5), (mv[::2], 2), (mv[:0], 0), (mv_rel, 0)],
+                _make_byte_calls,
                 label=f"PEP3118.{label}",
             )
             if info.get("compiled") is True:
@@ -360,7 +518,11 @@ class TestProtocolParity(unittest.TestCase):
                     self,
                     "def f_bufw_ba(b, i, v):\n    b[i] = v\n    return b[i]\n",
                     "f_bufw_ba",
-                    [(bytearray(b"\x01\x02\x03"), 0, 9), (bytearray(b"\x01\x02\x03"), 1, 8), (ro_buf, 0, 9)],
+                    lambda: [
+                        (bytearray(b"\x01\x02\x03"), 0, 9),
+                        (bytearray(b"\x01\x02\x03"), 1, 8),
+                        (bytes(b"\x01\x02\x03"), 0, 9),
+                    ],
                     label="PEP3118.write.bytearray",
                 )
 
@@ -368,21 +530,19 @@ class TestProtocolParity(unittest.TestCase):
 
     def test_seq_tail_heterog_and_alias_mutation_oracle(self) -> None:
         native_count = 0
-        f_args = [1.0] * 16
-        i_args = [1] * 16
         info_get = _diff_calls(
             self,
             "def f_seq_get(xs, i):\n    return xs[i]\n",
             "f_seq_get",
-            [
-                (f_args, 0),
-                (f_args, 1),
-                (i_args, 0),
-                (i_args, 1),
+            lambda: [
+                ([1.0] * 16, 0),
+                ([1.0] * 16, 1),
+                ([1] * 16, 0),
+                ([1] * 16, 1),
                 ([], 0),
                 ([1.0] * 15 + ["x"], 15),
                 ([1.0] * 15 + ["x"], -1),
-                (i_args, -1),
+                ([1] * 16, -1),
             ],
             label="SEQ_TAIL_HETEROG.get",
         )
@@ -395,7 +555,7 @@ class TestProtocolParity(unittest.TestCase):
             self,
             "def f_seq_tail_sum(xs):\n    acc = 0.0\n    for i in range(len(xs)):\n        acc += xs[i]\n    return acc\n",
             "f_seq_tail_sum",
-            [
+            lambda: [
                 ([1.0] * 16,),
                 ([1.0] * 16,),
                 ([1] * 16,),
@@ -411,7 +571,6 @@ class TestProtocolParity(unittest.TestCase):
         if _is_truly_native(info_sum):
             native_count += 1
 
-        # Mid-loop aliased mutation & borrowed-object UAF probe (x = a[0]; a[0] = b; return x).
         def _alias_run(under_jit: bool) -> tuple[list[tuple[str, Any]], int]:
             ns: dict[str, Any] = {}
             code = compile(
@@ -500,7 +659,7 @@ class TestProtocolParity(unittest.TestCase):
                 self,
                 src,
                 prev,
-                [(3,), (4,), (5,), (-7,)],
+                lambda: [(3,), (4,), (5,), (-7,)],
                 label=f"CALL_DEPTH_PERTURB.d{depth}",
             )
             if info.get("compiled") is True:

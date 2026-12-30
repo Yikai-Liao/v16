@@ -119,15 +119,26 @@ class T(unittest.TestCase):
 
 CLEAN_PROTOCOL_PARITY = """\
 # SPDX-License-Identifier: MIT
+import types
 import unittest
 from _witness import assert_native_witness
 
-GRANDFATHERED_PARTIAL: dict[str, int] = {
-    "MATH_F64": 7,
-    "TUPLE_RETURN": 1,
-}
+GRANDFATHERED_PARTIAL = types.MappingProxyType(
+    {
+        "MATH_F64": 7,
+        "TUPLE_RETURN": 1,
+    }
+)
 
-MATH_F64_UNARY: tuple[str, ...] = ("sqrt", "sin", "cos")
+MATH_F64_UNARY: tuple[str, ...] = ("sqrt", "cbrt", "cos")
+
+def _is_truly_native(info: dict[str, object]) -> bool:
+    return (
+        info.get("compiled") is True
+        and int(info.get("native_ok_returns", 0)) > 0
+        and int(info.get("stock_fallbacks", -1)) == 0
+        and int(info.get("deopt_exits", -1)) == 0
+    )
 
 def assert_family_closure(family_name: str, native_count: int, total: int) -> None:
     if total <= 0:
@@ -139,6 +150,10 @@ def assert_family_closure(family_name: str, native_count: int, total: int) -> No
     raise AssertionError(f"partial {family_name}: {native_count}/{total}")
 
 class TestProtocolParity(unittest.TestCase):
+    def test_active_native_probe_self_test(self):
+        info = {"compiled": True, "native_ok_returns": 1, "stock_fallbacks": 0, "deopt_exits": 0}
+        self.assertTrue(_is_truly_native(info))
+
     def test_math_f64(self):
         assert_family_closure("MATH_F64", 7, 31)
         info = {"compiled": True, "native_ok_returns": 1, "stock_fallbacks": 0, "deopt_exits": 0}
@@ -281,29 +296,36 @@ def _check_static_mutations(tmp: Path) -> int:
     passed += 1
 
     # Positive & negative partial-family-cherry-pick probe against real tests/test_protocol_parity.py
-    parity_ns: dict[str, object] = {}
+    import types as _types
+    parity_ns: dict[str, object] = {"types": _types}
     parity_src = (REPO_ROOT / "tests" / "test_protocol_parity.py").read_text(encoding="utf-8")
     import ast as _ast
     _tree = _ast.parse(parity_src)
     _keep = [
         n for n in _tree.body
-        if (isinstance(n, _ast.AnnAssign) and isinstance(n.target, _ast.Name) and n.target.id == "GRANDFATHERED_PARTIAL")
+        if (isinstance(n, _ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], _ast.Name) and n.targets[0].id == "GRANDFATHERED_PARTIAL")
+        or (isinstance(n, _ast.AnnAssign) and isinstance(n.target, _ast.Name) and n.target.id == "GRANDFATHERED_PARTIAL")
         or (isinstance(n, _ast.FunctionDef) and n.name == "assert_family_closure")
     ]
     exec(compile(_ast.Module(body=_keep, type_ignores=[]), "<parity_probe>", "exec"), parity_ns)
+    _gf = parity_ns["GRANDFATHERED_PARTIAL"]
+    if not isinstance(_gf, _types.MappingProxyType):
+        raise AssertionError(f"GRANDFATHERED_PARTIAL must be MappingProxyType, got {type(_gf)}")
     _closure = parity_ns["assert_family_closure"]
     assert callable(_closure)
     _closure("MATH_F64", 0, 31)
     _closure("MATH_F64", 31, 31)
-    _closure("PEP3118_NUMERIC_1D", 0, 12)
-    _closure("PEP3118_NUMERIC_1D", 12, 12)
-    for fam, bad, tot in (("MATH_F64", 2, 31), ("MATH_F64", 9, 31), ("PEP3118_NUMERIC_1D", 2, 12), ("TUPLE_RETURN", 3, 6)):
+    _closure("PEP3118_NUMERIC_1D", 0, 14)
+    _closure("PEP3118_NUMERIC_1D", 14, 14)
+    _closure("MATH_PRED", 0, 3)
+    _closure("MATH_INT", 0, 3)
+    for fam, bad, tot in (("MATH_F64", 2, 31), ("MATH_F64", 9, 31), ("PEP3118_NUMERIC_1D", 2, 14), ("TUPLE_RETURN", 3, 12), ("MATH_PRED", 1, 3), ("MATH_INT", 1, 3)):
         try:
             _closure(fam, bad, tot)
         except AssertionError:
             continue
         raise AssertionError(f"MISS [partial-family-cherry-pick]: {fam} {bad}/{tot} unexpectedly allowed")
-    print("PASS [partial-family-cherry-pick] -> assert_family_closure rejected partial cherry-picks")
+    print("PASS [partial-family-cherry-pick] -> assert_family_closure rejected partial cherry-picks & MappingProxyType enforced")
     passed += 1
 
     static_cases: list[tuple[str, str, dict[str, str]]] = [
@@ -432,13 +454,13 @@ def _check_diff_mutations(tmp: Path) -> int:
         expect_ok=True,
     )
     # Positive: shrinking GRANDFATHERED_PARTIAL (e.g. M1 -> {}) passes without label
+    shrunk_gf = CLEAN_PROTOCOL_PARITY.replace(
+        '        "MATH_F64": 7,\n        "TUPLE_RETURN": 1,\n', ""
+    )
+    assert shrunk_gf != CLEAN_PROTOCOL_PARITY, "shrink-grandfathered-partial replace did not match"
     run_branch(
         "shrink-grandfathered-partial",
-        {
-            "tests/test_protocol_parity.py": CLEAN_PROTOCOL_PARITY.replace(
-                '"MATH_F64": 7,\n    "TUPLE_RETURN": 1,\n', ""
-            )
-        },
+        {"tests/test_protocol_parity.py": shrunk_gf},
         expect_ok=True,
     )
 
@@ -491,7 +513,54 @@ def _check_diff_mutations(tmp: Path) -> int:
         "weaken-protocol-parity-drop-member",
         {
             "tests/test_protocol_parity.py": CLEAN_PROTOCOL_PARITY.replace(
-                '("sqrt", "sin", "cos")', '("sqrt", "sin")'
+                '("sqrt", "cbrt", "cos")', '("sqrt", "cos")'
+            )
+        },
+        expect_ok=False,
+        expect_tag="[protocol-parity]",
+    )
+    run_branch(
+        "weaken-protocol-parity-subst-member",
+        {
+            "tests/test_protocol_parity.py": CLEAN_PROTOCOL_PARITY.replace(
+                '("sqrt", "cbrt", "cos")', '("sqrt", "sqrt", "cos")'
+            )
+        },
+        expect_ok=False,
+        expect_tag="[protocol-parity]",
+    )
+    run_branch(
+        "stub-is-truly-native-false",
+        {
+            "tests/test_protocol_parity.py": CLEAN_PROTOCOL_PARITY.replace(
+                "def _is_truly_native(info: dict[str, object]) -> bool:\n"
+                "    return (\n"
+                '        info.get("compiled") is True\n'
+                '        and int(info.get("native_ok_returns", 0)) > 0\n'
+                '        and int(info.get("stock_fallbacks", -1)) == 0\n'
+                '        and int(info.get("deopt_exits", -1)) == 0\n'
+                "    )",
+                "def _is_truly_native(info: dict[str, object]) -> bool:\n    return False",
+            )
+        },
+        expect_ok=False,
+        expect_tag="[protocol-parity]",
+    )
+    run_branch(
+        "mutate-grandfathered-partial",
+        {
+            "tests/test_protocol_parity.py": CLEAN_PROTOCOL_PARITY
+            + '\nGRANDFATHERED_PARTIAL.update({"PEP3118_NUMERIC_1D": 2})\n'
+        },
+        expect_ok=False,
+        expect_tag="[protocol-parity]",
+    )
+    run_branch(
+        "downgrade-grandfathered-mutable",
+        {
+            "tests/test_protocol_parity.py": CLEAN_PROTOCOL_PARITY.replace(
+                "types.MappingProxyType(\n    {\n        \"MATH_F64\": 7,\n        \"TUPLE_RETURN\": 1,\n    }\n)",
+                '{"MATH_F64": 7, "TUPLE_RETURN": 1}',
             )
         },
         expect_ok=False,

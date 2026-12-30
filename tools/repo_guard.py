@@ -854,12 +854,28 @@ def _load_base_trusted_globs(git_dir: str, base: str) -> tuple[tuple[str, ...], 
     return tuple(globs), []
 
 
-def _extract_protocol_parity_state(src: str) -> tuple[dict[str, int] | None, object | None, dict[str, int], int]:
+def _unwrap_mapping_proxy(val):
+    import ast
+    if isinstance(val, ast.Call) and len(val.args) == 1 and isinstance(val.args[0], ast.Dict):
+        func = val.func
+        is_mp = (isinstance(func, ast.Name) and func.id == "MappingProxyType") or (
+            isinstance(func, ast.Attribute) and func.attr == "MappingProxyType"
+        )
+        if is_mp:
+            return val.args[0], True
+    return val, False
+
+
+def _extract_protocol_parity_state(
+    src: str,
+) -> tuple[dict[str, int] | None, bool, dict[str, tuple[int, frozenset[str] | None]], dict[str, object]]:
     import ast
     tree = ast.parse(src)
     gf: dict[str, int] | None = None
-    closure_fn: ast.FunctionDef | None = None
-    consts: dict[str, int] = {}
+    gf_immutable = False
+    gf_assigns = 0
+    consts: dict[str, tuple[int, frozenset[str] | None]] = {}
+    fns: dict[str, ast.FunctionDef] = {}
     for node in tree.body:
         name = None
         val = None
@@ -867,46 +883,90 @@ def _extract_protocol_parity_state(src: str) -> tuple[dict[str, int] | None, obj
             name, val = node.target.id, node.value
         elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             name, val = node.targets[0].id, node.value
-        elif isinstance(node, ast.FunctionDef) and node.name == "assert_family_closure":
-            closure_fn = node
+        elif isinstance(node, ast.FunctionDef) and node.name in ("assert_family_closure", "_is_truly_native"):
+            fns[node.name] = node
+        elif isinstance(node, ast.ClassDef):
+            for sub in node.body:
+                if isinstance(sub, ast.FunctionDef) and sub.name == "test_active_native_probe_self_test":
+                    fns[sub.name] = sub
         if name == "GRANDFATHERED_PARTIAL" and val is not None:
-            lit = ast.literal_eval(val)
+            gf_assigns += 1
+            inner, gf_immutable = _unwrap_mapping_proxy(val)
+            lit = ast.literal_eval(inner)
             if not isinstance(lit, dict) or not all(
                 isinstance(k, str) and type(x) is int and x >= 0 for k, x in lit.items()
             ):
                 raise ValueError("GRANDFATHERED_PARTIAL must be dict[str, int >= 0]")
             gf = lit
         elif name and val is not None and isinstance(val, (ast.Tuple, ast.List, ast.Set)):
-            consts[name] = len(val.elts)
+            try:
+                ev = ast.literal_eval(val)
+                members: frozenset[str] | None = frozenset(repr(x) for x in ev)
+            except (ValueError, TypeError):
+                members = frozenset(ast.dump(e, include_attributes=False) for e in val.elts)
+            consts[name] = (len(val.elts), members)
         elif name and val is not None and isinstance(val, ast.Dict):
-            consts[name] = len(val.keys)
+            try:
+                ev = ast.literal_eval(val)
+                members = frozenset(repr(k) for k in ev)
+            except (ValueError, TypeError):
+                members = None
+            consts[name] = (len(val.keys), members)
+    gf_mutated = gf_assigns > 1
+    ro_methods = frozenset({"get", "items", "keys", "values", "copy"})
+    for n in ast.walk(tree):
+        if (
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and isinstance(n.func.value, ast.Name)
+            and n.func.value.id == "GRANDFATHERED_PARTIAL"
+            and n.func.attr not in ro_methods
+        ):
+            gf_mutated = True
+        elif isinstance(n, (ast.Assign, ast.AugAssign, ast.Delete)):
+            targets = n.targets if isinstance(n, (ast.Assign, ast.Delete)) else [n.target]
+            for tg in targets:
+                if isinstance(tg, ast.Subscript) and isinstance(tg.value, ast.Name) and tg.value.id == "GRANDFATHERED_PARTIAL":
+                    gf_mutated = True
     calls = sum(
         1
         for n in ast.walk(tree)
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "assert_family_closure"
     )
-    return gf, closure_fn, consts, calls
+    meta: dict[str, object] = {"fns": fns, "calls": calls, "gf_mutated": gf_mutated}
+    return gf, gf_immutable, consts, meta
 
 
 def _audit_protocol_parity_diff(base_src: str, head_src: str) -> list[str]:
     import ast
     errs: list[str] = []
     try:
-        bgf, bfn, bconsts, bcalls = _extract_protocol_parity_state(base_src)
+        bgf, _, bconsts, bmeta = _extract_protocol_parity_state(base_src)
     except (SyntaxError, ValueError) as exc:
         return [f"[protocol-parity] failed to parse base tests/test_protocol_parity.py: {exc}"]
     try:
-        hgf, hfn, hconsts, hcalls = _extract_protocol_parity_state(head_src)
+        hgf, h_imm, hconsts, hmeta = _extract_protocol_parity_state(head_src)
     except (SyntaxError, ValueError) as exc:
         return [f"[protocol-parity] invalid tests/test_protocol_parity.py: {exc}"]
+    bfns = bmeta["fns"]
+    hfns = hmeta["fns"]
+    bcalls = int(bmeta["calls"])  # type: ignore[arg-type]
+    hcalls = int(hmeta["calls"])  # type: ignore[arg-type]
     if hgf is None:
         errs.append("[protocol-parity] removed GRANDFATHERED_PARTIAL")
-    elif bgf is not None:
-        if added := sorted(set(hgf) - set(bgf)):
-            errs.append(f"[protocol-parity] added GRANDFATHERED_PARTIAL key(s): {added}")
-        for k, bv in bgf.items():
-            if k in hgf and hgf[k] > bv:
-                errs.append(f"[protocol-parity] raised GRANDFATHERED_PARTIAL[{k!r}]: {bv}->{hgf[k]}")
+    else:
+        if not h_imm:
+            errs.append("[protocol-parity] GRANDFATHERED_PARTIAL must remain immutable MappingProxyType")
+        if hmeta["gf_mutated"]:
+            errs.append("[protocol-parity] forbidden mutation/rebinding of GRANDFATHERED_PARTIAL")
+        if bgf is not None:
+            if added := sorted(set(hgf) - set(bgf)):
+                errs.append(f"[protocol-parity] added GRANDFATHERED_PARTIAL key(s): {added}")
+            for k, bv in bgf.items():
+                if k in hgf and hgf[k] > bv:
+                    errs.append(f"[protocol-parity] raised GRANDFATHERED_PARTIAL[{k!r}]: {bv}->{hgf[k]}")
+    hfn = hfns.get("assert_family_closure")  # type: ignore[union-attr]
+    bfn = bfns.get("assert_family_closure")  # type: ignore[union-attr]
     if hfn is None or _is_gutted_guard_fn(hfn):
         errs.append("[protocol-parity] removed/gutted assert_family_closure")
     else:
@@ -920,9 +980,40 @@ def _audit_protocol_parity_diff(base_src: str, head_src: str) -> list[str]:
             h_raises = sum(1 for n in ast.walk(hfn) if isinstance(n, (ast.Raise, ast.Assert)))
             if h_raises < b_raises:
                 errs.append(f"[protocol-parity] shrunk assert_family_closure checks: {b_raises}->{h_raises}")
-    for cname, blen in bconsts.items():
-        if hconsts.get(cname, -1) < blen:
-            errs.append(f"[protocol-parity] shrunk family constant {cname}: {blen}->{hconsts.get(cname)}")
+    htruly = hfns.get("_is_truly_native")  # type: ignore[union-attr]
+    if "_is_truly_native" in bfns:  # type: ignore[operator]
+        if htruly is None:
+            errs.append("[protocol-parity] removed _is_truly_native")
+        else:
+            is_stub = (
+                len(htruly.body) == 1
+                and isinstance(htruly.body[0], ast.Return)
+                and not (isinstance(htruly.body[0].value, ast.BoolOp) and isinstance(htruly.body[0].value.op, ast.And))
+            ) or (not htruly.body or all(isinstance(s, ast.Pass) for s in htruly.body))
+            lits = {n.value for n in ast.walk(htruly) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+            if is_stub:
+                errs.append("[protocol-parity] gutted _is_truly_native")
+            elif miss := [k for k in ("compiled", *WITNESS_KEYS) if k not in lits]:
+                errs.append(f"[protocol-parity] _is_truly_native missing witness key(s): {miss}")
+    if "test_active_native_probe_self_test" in bfns:  # type: ignore[operator]
+        hprobe = hfns.get("test_active_native_probe_self_test")  # type: ignore[union-attr]
+        if hprobe is None or _is_gutted_guard_fn(hprobe):
+            errs.append("[protocol-parity] removed/gutted test_active_native_probe_self_test")
+        elif not any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_is_truly_native"
+            for n in ast.walk(hprobe)
+        ):
+            errs.append("[protocol-parity] test_active_native_probe_self_test no longer calls _is_truly_native")
+    for cname, (blen, bmembers) in bconsts.items():
+        if cname not in hconsts:
+            errs.append(f"[protocol-parity] removed family constant {cname}")
+            continue
+        hlen, hmembers = hconsts[cname]
+        if hlen < blen:
+            errs.append(f"[protocol-parity] shrunk family constant {cname}: {blen}->{hlen}")
+        if bmembers is not None and (hmembers is None or not bmembers.issubset(hmembers)):
+            missing = sorted(bmembers - (hmembers or frozenset()))
+            errs.append(f"[protocol-parity] dropped/substituted member(s) in {cname}: {missing}")
     if hcalls < bcalls:
         errs.append(f"[protocol-parity] removed assert_family_closure call site(s): {bcalls}->{hcalls}")
     return errs
