@@ -3,18 +3,29 @@
 
 Compares `v16.enable(warmup=1)` bit-for-bit against Stock CPython (`v16.disabled()`)
 on randomized terminating Python AST functions with boundary inputs and global shadowing.
+Uses pure per-case `splitmix64` seed derivation and spawn-only multiprocessing for
+deterministic, crash-isolated parallel campaigns.
 """
 
 from __future__ import annotations
 
-import argparse, ast, copy, math, os, random, struct, sys, time, types, unittest
-from typing import Any
+import argparse, ast, concurrent.futures, copy, hashlib, json, math, multiprocessing
+import os, random, signal, struct, sys, time, types, unittest
+from typing import Any, Callable
 
 import v16
 
 DEFAULT_SEED = 0x516F022
 DEFAULT_COUNT = int(os.environ.get("V16_FUZZ_COUNT", "100"))
+DEFAULT_WORKERS = int(os.environ.get("V16_FUZZ_WORKERS", "0"))
+DEFAULT_MAX_FAILURES = 5
+MAX_CRASH_RESTARTS = 20
 MIN_COMPILED_PCT = 60.0
+
+_MASK64 = (1 << 64) - 1
+_KEEP_NAMES = frozenset({"math", "abs", "int", "float", "range"})
+_KEEP_INTS = frozenset({-1, 0, 1, 2})
+_KEEP_FLOATS = frozenset({-1.0, 0.0, 1.0})
 
 INT_BOUNDARY = (0, -1, 1, 2, -2, 7, 31, 63, (1 << 53) + 1, (1 << 62) - 1, -(1 << 63), 1 << 63)
 FLOAT_BOUNDARY = (-0.0, 0.0, 1.0, -1.0, 0.5, -2.5, float(1 << 53), float("nan"), float("inf"), -float("inf"))
@@ -23,6 +34,20 @@ MATH_UNARY = ("sqrt", "sqrt", "sqrt", "sin", "sin", "sin", "cos", "cos", "cos", 
 INT_BINOPS = (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod, ast.BitAnd, ast.BitOr, ast.BitXor, ast.LShift, ast.RShift)
 FLOAT_BINOPS = (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod)
 CMP_OPS = (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq)
+
+_WORKER_SEED = DEFAULT_SEED
+_LAST_RESULT: dict[str, Any] | None = None
+
+
+def _splitmix64(x: int) -> int:
+    x = (x + 0x9E3779B97F4A7C15) & _MASK64
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & _MASK64
+    return x ^ (x >> 31)
+
+
+def _case_seed(base_seed: int, case_idx: int) -> int:
+    return _splitmix64(_splitmix64(base_seed & _MASK64) ^ _splitmix64((case_idx + 1) & _MASK64))
 
 
 def _float_bits(x: float) -> str:
@@ -222,8 +247,7 @@ class _AstGen:
         fn_name, arg_names, locals_pool = self._id("f"), [self._id("a") for _ in range(self.rng.randint(1, 6))], [self._id("v") for _ in range(self.rng.randint(1, 3))]
         body: list[ast.stmt] = [ast.Assign(targets=[self._name(v, False)], value=self._expr(arg_names, profile, 1, False)) for v in locals_pool]
         all_vars = arg_names + locals_pool
-        depth = 1 if self.rng.random() < 0.55 else 2
-        body.extend(self._stmts(all_vars, all_vars, profile, depth=depth, in_loop=False, count=self.rng.randint(1, 3)))
+        body.extend(self._stmts(all_vars, all_vars, profile, depth=1 if self.rng.random() < 0.55 else 2, in_loop=False, count=self.rng.randint(1, 3)))
         ret: ast.expr = ast.Tuple(elts=[self._name(x) for x in self.rng.sample(all_vars, 2)], ctx=ast.Load()) if (self.rng.random() < 0.25 and len(all_vars) >= 2) else self._name(self.rng.choice(all_vars))
         body.append(ast.Return(value=ret))
         fn = ast.FunctionDef(name=fn_name, args=ast.arguments(posonlyargs=[], args=[ast.arg(arg=a) for a in arg_names], kwonlyargs=[], kw_defaults=[], defaults=[]), body=body, decorator_list=[], returns=None, type_comment=None)
@@ -236,7 +260,51 @@ class _AstGen:
         return fn, calls, shadow, profile
 
 
-def _shrink_ast(fn_node: ast.FunctionDef, calls: list[tuple[str, tuple[Any, ...]]], shadow: str | None, eval_fn: Any, orig_kind: str) -> tuple[ast.FunctionDef, list[tuple[str, tuple[Any, ...]]], str | None, str]:
+def _generate_case(base_seed: int, case_idx: int) -> tuple[ast.FunctionDef, list[tuple[str, tuple[Any, ...]]], str | None, str]:
+    return _AstGen(_case_seed(base_seed, case_idx)).generate()
+
+
+class _AstNormalizer(ast.NodeTransformer):
+    def __init__(self) -> None:
+        self.names: dict[str, str] = {}
+
+    def _ren(self, name: str) -> str:
+        return name if name in _KEEP_NAMES else self.names.setdefault(name, f"x{len(self.names)}")
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        node.name = "f"
+        return self.generic_visit(node)
+
+    def visit_arg(self, node: ast.arg) -> ast.AST:
+        node.arg = self._ren(node.arg)
+        return node
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        node.id = self._ren(node.id)
+        return node
+
+    def visit_Constant(self, node: ast.Constant) -> ast.AST:
+        v = node.value
+        if isinstance(v, bool):
+            return node
+        if isinstance(v, int) and v not in _KEEP_INTS:
+            return ast.Constant(value="INT")
+        if isinstance(v, float):
+            if math.isnan(v) or math.isinf(v):
+                return ast.Constant(value="NAN" if math.isnan(v) else ("INF" if v > 0 else "-INF"))
+            if v == 0.0:
+                return ast.Constant(value="-0.0" if math.copysign(1.0, v) < 0 else "0.0")
+            return node if v in _KEEP_FLOATS else ast.Constant(value="FLOAT")
+        return node
+
+
+def _failure_signature(kind: str, detail: str, shadow: str | None, shrunk: ast.FunctionDef) -> str:
+    norm = _AstNormalizer().visit(copy.deepcopy(shrunk))
+    phase = detail.split("[", 1)[1].split("]", 1)[0] if ("[" in detail and "]" in detail) else ""
+    return hashlib.sha256(f"{kind}|{phase}|{shadow or ''}|{ast.dump(norm, include_attributes=False)}".encode()).hexdigest()[:12]
+
+
+def _shrink_ast(fn_node: ast.FunctionDef, calls: list[tuple[str, tuple[Any, ...]]], shadow: str | None, eval_fn: Callable[..., Any], orig_kind: str) -> tuple[ast.FunctionDef, list[tuple[str, tuple[Any, ...]]], str | None, str]:
     best, best_calls, best_shadow, best_msg = copy.deepcopy(fn_node), list(calls), shadow, ""
 
     def _matches(cand: ast.FunctionDef, c_calls: list[tuple[str, tuple[Any, ...]]], c_sh: str | None) -> str | None:
@@ -286,21 +354,311 @@ def _shrink_ast(fn_node: ast.FunctionDef, calls: list[tuple[str, tuple[Any, ...]
     return best, best_calls, best_shadow, best_msg or (_matches(best, best_calls, best_shadow) or "")
 
 
-def run_fuzz_campaign(seed: int = DEFAULT_SEED, count: int = DEFAULT_COUNT) -> dict[str, Any]:
+def _build_failure(seed: int, idx: int, profile: str, kind: str, detail: str, shadow: str | None, calls: list[tuple[str, tuple[Any, ...]]], info: dict[str, Any] | None, shrunk: ast.FunctionDef) -> dict[str, Any]:
+    snap = {k: info.get(k) for k in ("compiled", "native_ok_returns", "deopt_exits", "stock_fallbacks")} if info else None
+    return {
+        "case_idx": idx, "seed": seed, "profile": profile, "kind": kind,
+        "signature": _failure_signature(kind, detail, shadow, shrunk), "detail": detail,
+        "shadow": shadow, "calls": [(p, [_fmt_val(x) for x in a]) for p, a in calls],
+        "inspect": snap, "shrunk": ast.unparse(ast.fix_missing_locations(shrunk)),
+        "occurrences": 1, "samples": [idx], "repro": f"--seed {seed} --case {idx}",
+    }
+
+
+def _format_failure(f: dict[str, Any]) -> str:
+    extra = f", occurrences={f['occurrences']}, samples={f['samples']}" if f.get("occurrences", 1) > 1 else ""
+    if f["kind"] == "crash":
+        return f"CASE #{f['case_idx']} (seed={f['seed']}, kind=crash, sig={f['signature']}, chunk=[{f['chunk_start']}, {f['chunk_end']}){extra}, repro='{f['repro']}')\n  detail:  {f['detail']}"
+    return f"CASE #{f['case_idx']} (seed={f['seed']}, profile={f['profile']}, kind={f['kind']}, sig={f['signature']}, shadow={f['shadow']}{extra}, repro='{f['repro']}')\n  detail:  {f['detail']}\n  calls:   {f['calls']}\n  inspect: {f['inspect']}\n  shrunk:\n{f['shrunk']}"
+
+
+def _exitcode_label(exitcode: int | None) -> str:
+    if exitcode is None:
+        return "unknown"
+    if exitcode < 0:
+        try:
+            return f"signal {signal.Signals(-exitcode).name} ({exitcode})"
+        except ValueError:
+            return f"signal {-exitcode} ({exitcode})"
+    return f"exitcode {exitcode}"
+
+
+def _probe_range_worker(seed: int, start: int, end: int) -> None:
     v16.enable(warmup=1)
-    gen, compiled, failures, t0 = _AstGen(seed), 0, [], time.monotonic()
-    for idx in range(count):
-        fn_node, calls, shadow, profile = gen.generate()
+    for idx in range(start, end):
+        _eval_case(*_generate_case(seed, idx)[:3])
+
+
+def _probe_exits_nonzero(ctx: Any, target: Callable[..., Any], args: tuple[Any, ...]) -> int | None:
+    proc = ctx.Process(target=target, args=args)
+    proc.start()
+    proc.join()
+    return None if proc.exitcode == 0 else proc.exitcode
+
+
+def _isolate_crash(seed: int, candidate_chunks: list[tuple[int, int]], ctx: Any, probe_target: Callable[..., Any] = _probe_range_worker) -> list[dict[str, Any]]:
+    crashes: list[dict[str, Any]] = []
+    for start, end in candidate_chunks:
+        if start >= end or (rc := _probe_exits_nonzero(ctx, probe_target, (seed, start, end))) is None:
+            continue
+        lo, hi = start, end
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if (left_rc := _probe_exits_nonzero(ctx, probe_target, (seed, lo, mid))) is not None:
+                hi, rc = mid, left_rc
+            else:
+                lo = mid
+        crashes.append({
+            "case_idx": lo, "seed": seed, "profile": "unknown", "kind": "crash",
+            "signature": f"crash-{rc}", "detail": f"worker crashed with {_exitcode_label(rc)} inside chunk [{start}, {end})",
+            "chunk_start": start, "chunk_end": end, "exitcode": rc,
+            "occurrences": 1, "samples": [lo], "repro": f"--seed {seed} --case {lo}",
+        })
+    return crashes
+
+
+def _worker_init(seed: int) -> None:
+    global _WORKER_SEED
+    _WORKER_SEED = seed
+    v16.enable(warmup=1)
+
+
+def _run_chunk(start: int, end: int, seed: int, max_failures: int, dedup: bool) -> dict[str, Any]:
+    compiled, executed, total_failures = 0, 0, 0
+    failures: list[dict[str, Any]] = []
+    seen: dict[str, int] = {}
+    for idx in range(start, end):
+        fn_node, calls, shadow, profile = _generate_case(seed, idx)
         mismatch, info = _eval_case(fn_node, calls, shadow)
+        executed += 1
         if info and info.get("compiled") is True and info.get("native_ok_returns", 0) > 0:
             compiled += 1
         if mismatch is not None:
+            total_failures += 1
             shrunk, s_calls, s_sh, s_msg = _shrink_ast(fn_node, calls, shadow, _eval_case, mismatch[0])
-            snap = {k: info.get(k) for k in ("compiled", "native_ok_returns", "deopt_exits", "stock_fallbacks")} if info else None
-            failures.append(f"CASE #{idx} (seed={seed}, profile={profile}, kind={mismatch[0]}, shadow={s_sh})\n  detail:  {s_msg or mismatch[1]}\n  calls:   {[(p, [_fmt_val(x) for x in a]) for p, a in s_calls]}\n  inspect: {snap}\n  shrunk:\n{ast.unparse(ast.fix_missing_locations(shrunk))}")
-            if len(failures) >= 5:
+            rec = _build_failure(seed, idx, profile, mismatch[0], s_msg or mismatch[1], s_sh, s_calls, info, shrunk)
+            if dedup:
+                if (pos := seen.get(rec["signature"])) is not None:
+                    failures[pos]["occurrences"] += 1
+                    if len(failures[pos]["samples"]) < 5:
+                        failures[pos]["samples"].append(idx)
+                    continue
+                seen[rec["signature"]] = len(failures)
+            failures.append(rec)
+            if max_failures > 0 and len(failures) >= max_failures:
                 break
-    return {"seed": seed, "count": count, "compiled": compiled, "compiled_pct": (100.0 * compiled / count) if count else 0.0, "elapsed_s": time.monotonic() - t0, "failures": failures}
+    return {"start": start, "end": end, "executed": executed, "compiled": compiled, "total_failures": total_failures, "failures": failures}
+
+
+def _run_chunk_entry(args: tuple[int, int, int, bool]) -> dict[str, Any]:
+    return _run_chunk(args[0], args[1], _WORKER_SEED, args[2], args[3])
+
+
+def _resolve_workers(requested: int, count: int) -> int:
+    if requested < 0:
+        raise ValueError("workers must be >= 0")
+    if requested > 0:
+        return max(1, min(requested, max(1, count)))
+    return 1 if count < 250 else max(1, min(os.cpu_count() or 1, 16))
+
+
+def _resolve_chunk_size(requested: int, count: int, workers: int) -> int:
+    if requested > 0:
+        return requested
+    if workers <= 1:
+        return max(1, count)
+    auto = max(50, min(500, count // max(1, workers * 4)))
+    return max(1, min(auto, (count + workers - 1) // workers))
+
+
+def _merge_failures(acc: list[dict[str, Any]], seen: dict[str, int], incoming: list[dict[str, Any]], dedup: bool, max_failures: int) -> bool:
+    for rec in incoming:
+        if dedup and (pos := seen.get(rec["signature"])) is not None:
+            acc[pos]["occurrences"] += rec.get("occurrences", 1)
+            for s_idx in rec.get("samples", [rec["case_idx"]]):
+                if len(acc[pos]["samples"]) < 5 and s_idx not in acc[pos]["samples"]:
+                    acc[pos]["samples"].append(s_idx)
+            continue
+        if max_failures > 0 and len(acc) >= max_failures:
+            return True
+        if dedup:
+            seen[rec["signature"]] = len(acc)
+        acc.append(rec)
+    return max_failures > 0 and len(acc) >= max_failures
+
+
+def _build_summary(seed: int, count: int, executed: int, workers: int, chunk_size: int, compiled: int, elapsed: float, dedup: bool, timed_out: bool, crashed: bool, total_failures: int, records: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "seed": seed, "count": count, "executed": executed, "workers": workers, "chunk_size": chunk_size,
+        "compiled": compiled, "compiled_pct": (100.0 * compiled / executed) if executed else 0.0,
+        "elapsed_s": elapsed, "cases_per_s": (executed / elapsed) if elapsed > 0 else 0.0,
+        "dedup": dedup, "timed_out": timed_out, "crashed": crashed, "total_failures": total_failures,
+        "failure_records": records, "failures": [_format_failure(f) for f in records],
+    }
+
+
+def run_single_case(seed: int, case_idx: int) -> dict[str, Any]:
+    t0 = time.monotonic()
+    v16.enable(warmup=1)
+    fn_node, calls, shadow, profile = _generate_case(seed, case_idx)
+    mismatch, info = _eval_case(fn_node, calls, shadow)
+    compiled = int(bool(info and info.get("compiled") is True and info.get("native_ok_returns", 0) > 0))
+    records: list[dict[str, Any]] = []
+    if mismatch is not None:
+        shrunk, s_calls, s_sh, s_msg = _shrink_ast(fn_node, calls, shadow, _eval_case, mismatch[0])
+        records.append(_build_failure(seed, case_idx, profile, mismatch[0], s_msg or mismatch[1], s_sh, s_calls, info, shrunk))
+    return _build_summary(seed, 1, 1, 1, 1, compiled, time.monotonic() - t0, False, False, False, len(records), records)
+
+
+def run_fuzz_campaign(
+    seed: int = DEFAULT_SEED,
+    count: int = DEFAULT_COUNT,
+    workers: int = DEFAULT_WORKERS,
+    chunk_size: int = 0,
+    max_failures: int = DEFAULT_MAX_FAILURES,
+    time_budget: float | None = None,
+    dedup: bool = False,
+) -> dict[str, Any]:
+    t0 = time.monotonic()
+    deadline = (t0 + time_budget) if (time_budget is not None and time_budget > 0) else None
+    eff_workers = _resolve_workers(workers, count)
+    eff_chunk = _resolve_chunk_size(chunk_size, count, eff_workers)
+    remaining = [(s, min(s + eff_chunk, count)) for s in range(0, count, eff_chunk)]
+
+    executed, compiled, total_failures, restarts = 0, 0, 0, 0
+    records: list[dict[str, Any]] = []
+    seen: dict[str, int] = {}
+    timed_out, crashed = False, False
+
+    if eff_workers <= 1:
+        v16.enable(warmup=1)
+        for start, end in remaining:
+            if deadline is not None and time.monotonic() >= deadline:
+                timed_out = True
+                break
+            r = _run_chunk(start, end, seed, max_failures, dedup)
+            executed += r["executed"]
+            compiled += r["compiled"]
+            total_failures += r["total_failures"]
+            if _merge_failures(records, seen, r["failures"], dedup, max_failures):
+                break
+    else:
+        ctx = multiprocessing.get_context("spawn")
+        stop = False
+        while not stop and remaining:
+            if deadline is not None and time.monotonic() >= deadline:
+                timed_out = True
+                break
+            chunks = remaining
+            remaining = []
+            next_submit, next_commit = 0, 0
+            pending: dict[concurrent.futures.Future[dict[str, Any]], tuple[int, int, int]] = {}
+            ready: dict[int, dict[str, Any]] = {}
+            pool: concurrent.futures.ProcessPoolExecutor | None = concurrent.futures.ProcessPoolExecutor(
+                max_workers=eff_workers, mp_context=ctx, initializer=_worker_init, initargs=(seed,)
+            )
+            try:
+                while not stop and (next_submit < len(chunks) or pending):
+                    while not stop and next_submit < len(chunks) and len(pending) < eff_workers * 2:
+                        if deadline is not None and time.monotonic() >= deadline:
+                            timed_out, stop = True, True
+                            break
+                        s, e = chunks[next_submit]
+                        pending[pool.submit(_run_chunk_entry, (s, e, max_failures, dedup))] = (next_submit, s, e)
+                        next_submit += 1
+                    if not pending:
+                        break
+                    wait_to = max(0.0, deadline - time.monotonic()) if deadline is not None else None
+                    done, _ = concurrent.futures.wait(pending, timeout=wait_to, return_when=concurrent.futures.FIRST_COMPLETED)
+                    if not done:
+                        timed_out, stop = True, True
+                        break
+                    for fut in done:
+                        cidx, _, _ = pending[fut]
+                        res_fut = fut.result()
+                        pending.pop(fut)
+                        ready[cidx] = res_fut
+                    while next_commit in ready:
+                        r = ready.pop(next_commit)
+                        executed += r["executed"]
+                        compiled += r["compiled"]
+                        total_failures += r["total_failures"]
+                        next_commit += 1
+                        if _merge_failures(records, seen, r["failures"], dedup, max_failures):
+                            stop = True
+                            break
+            except concurrent.futures.process.BrokenProcessPool:
+                crashed = True
+                restarts += 1
+                # Drain any already-finished chunks before isolating the crashing range(s).
+                for fut in list(pending):
+                    if fut.done() and not fut.cancelled() and fut.exception() is None:
+                        cidx, _, _ = pending.pop(fut)
+                        ready[cidx] = fut.result()
+                for cidx in sorted(ready):
+                    r = ready.pop(cidx)
+                    executed += r["executed"]
+                    compiled += r["compiled"]
+                    total_failures += r["total_failures"]
+                    if _merge_failures(records, seen, r["failures"], dedup, max_failures):
+                        stop = True
+                        break
+                suspects = [(s, e) for _, s, e in sorted(pending.values())]
+                pool.shutdown(wait=False, cancel_futures=True)
+                pool = None
+                isolated = _isolate_crash(seed, suspects, ctx)
+                crash_map = {(c["chunk_start"], c["chunk_end"]): c["case_idx"] for c in isolated}
+                if not isolated:
+                    s0, e0 = suspects[0] if suspects else (0, count)
+                    isolated = [{
+                        "case_idx": s0, "seed": seed, "profile": "unknown", "kind": "crash",
+                        "signature": "crash-pool", "detail": f"BrokenProcessPool with suspect chunks {suspects}",
+                        "chunk_start": s0, "chunk_end": e0, "exitcode": None, "occurrences": 1,
+                        "samples": [s0], "repro": f"--seed {seed} --case {s0}",
+                    }]
+                    stop = True
+                total_failures += len(isolated)
+                if _merge_failures(records, seen, isolated, dedup, max_failures) or restarts >= MAX_CRASH_RESTARTS:
+                    stop = True
+                if not stop:
+                    # Skip isolated crashing case(s) and resume unexecuted subranges + unsubmitted chunks.
+                    for s, e in suspects:
+                        if (ci := crash_map.get((s, e))) is not None:
+                            executed += 1
+                            if s < ci:
+                                remaining.append((s, ci))
+                            if ci + 1 < e:
+                                remaining.append((ci + 1, e))
+                        else:
+                            remaining.append((s, e))
+                    remaining.extend(chunks[next_submit:])
+                    remaining.sort()
+            finally:
+                if pool is not None:
+                    pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
+
+    return _build_summary(seed, count, executed, eff_workers, eff_chunk, compiled, time.monotonic() - t0, dedup, timed_out, crashed, total_failures, records)
+
+
+def _env_float(name: str) -> float | None:
+    raw = os.environ.get(name, "").strip()
+    return float(raw) if raw else None
+
+
+def _write_json(path: str, res: dict[str, Any]) -> None:
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(res, fh, indent=2)
+
+
+def _print_summary(res: dict[str, Any]) -> None:
+    extra = f" total_failures={res['total_failures']}" if res["dedup"] else ""
+    flags = (" [TIMED_OUT]" if res["timed_out"] else "") + (" [CRASHED]" if res["crashed"] else "")
+    print(f"[diff_fuzzer] seed={res['seed']} executed={res['executed']}/{res['count']} workers={res['workers']} compiled={res['compiled']} ({res['compiled_pct']:.1f}%) elapsed={res['elapsed_s']:.2f}s rate={res['cases_per_s']:.0f} cases/s failures={len(res['failures'])}{extra}{flags}")
+
+
+def _crash_probe_selftest(seed: int, start: int, end: int) -> None:
+    if start <= seed < end:
+        os._exit(139)
 
 
 class DiffFuzzerTests(unittest.TestCase):
@@ -319,23 +677,69 @@ class DiffFuzzerTests(unittest.TestCase):
         shrunk, _, _, msg = _shrink_ast(fn_node, [("primary", (7,))], None, _fake, "val")
         self.assertLessEqual(len(shrunk.body), 2, ast.unparse(ast.fix_missing_locations(shrunk)))
         self.assertIn("106", msg)
+        a = [(ast.dump(f), c, s, p) for i in (0, 7, 42, 999) for f, c, s, p in [_generate_case(DEFAULT_SEED, i)]]
+        b = [(ast.dump(f), c, s, p) for i in (999, 7, 42, 0) for f, c, s, p in [_generate_case(DEFAULT_SEED, i)]]
+        self.assertEqual(dict(zip((0, 7, 42, 999), a)), dict(zip((999, 7, 42, 0), b)))
+        r1 = run_fuzz_campaign(seed=DEFAULT_SEED, count=60, workers=1, chunk_size=20, max_failures=5)
+        r2 = run_fuzz_campaign(seed=DEFAULT_SEED, count=60, workers=2, chunk_size=20, max_failures=5)
+        self.assertEqual((r1["executed"], r1["compiled"], r1["failures"]), (r2["executed"], r2["compiled"], r2["failures"]))
+        s1 = _failure_signature("val", "call#0[primary] a", None, ast.parse("def f_a(p): return p + 7").body[0])  # type: ignore[arg-type]
+        s2 = _failure_signature("val", "call#0[primary] b", None, ast.parse("def f_b(q): return q + 9").body[0])  # type: ignore[arg-type]
+        self.assertEqual(s1, s2)
+        found = _isolate_crash(13, [(0, 10), (10, 20)], multiprocessing.get_context("spawn"), probe_target=_crash_probe_selftest)
+        self.assertEqual((len(found), found[0]["case_idx"]), (1, 13))
+        self.assertIn("--seed 13 --case 13", found[0]["repro"])
 
     def test_differential_fuzz_campaign(self) -> None:
-        res = run_fuzz_campaign(int(os.environ.get("V16_FUZZ_SEED", str(DEFAULT_SEED))), int(os.environ.get("V16_FUZZ_COUNT", str(DEFAULT_COUNT))))
-        print(f"[diff_fuzzer] seed={res['seed']} count={res['count']} compiled={res['compiled']} ({res['compiled_pct']:.1f}%) elapsed={res['elapsed_s']:.2f}s failures={len(res['failures'])}")
+        global _LAST_RESULT
+        res = run_fuzz_campaign(
+            seed=int(os.environ.get("V16_FUZZ_SEED", str(DEFAULT_SEED))),
+            count=int(os.environ.get("V16_FUZZ_COUNT", str(DEFAULT_COUNT))),
+            workers=int(os.environ.get("V16_FUZZ_WORKERS", str(DEFAULT_WORKERS))),
+            chunk_size=int(os.environ.get("V16_FUZZ_CHUNK_SIZE", "0")),
+            max_failures=int(os.environ.get("V16_FUZZ_MAX_FAILURES", str(DEFAULT_MAX_FAILURES))),
+            time_budget=_env_float("V16_FUZZ_TIME_BUDGET"),
+            dedup=os.environ.get("V16_FUZZ_DEDUP", "0") == "1",
+        )
+        _LAST_RESULT = res
+        _print_summary(res)
         self.assertFalse(res["failures"], "Differential fuzzer caught mismatch(es):\n\n" + "\n\n".join(res["failures"]))
         self.assertGreaterEqual(res["compiled_pct"], MIN_COMPILED_PCT, f"Native compile rate {res['compiled_pct']:.1f}% < {MIN_COMPILED_PCT}%")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="V16 Differential Python 3.15 AST Fuzzer")
-    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument("--seed", type=int, default=int(os.environ.get("V16_FUZZ_SEED", str(DEFAULT_SEED))))
     parser.add_argument("--count", type=int, default=DEFAULT_COUNT)
+    parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
+    parser.add_argument("--chunk-size", type=int, default=0)
+    parser.add_argument("--max-failures", type=int, default=DEFAULT_MAX_FAILURES)
+    parser.add_argument("--time-budget", type=float, default=_env_float("V16_FUZZ_TIME_BUDGET"))
+    parser.add_argument("--case", type=int, default=None, help="Run and shrink a single case index")
+    parser.add_argument("--dedup", action="store_true", help="Deduplicate failures by normalized shrunk AST signature")
+    parser.add_argument("--json-out", type=str, default=None, help="Write JSON campaign summary to path")
     parser.add_argument("--verbose", action="store_true")
     args, _ = parser.parse_known_args()
+    if args.case is not None:
+        res = run_single_case(args.seed, args.case)
+        _print_summary(res)
+        if res["failures"]:
+            print("\n\n".join(res["failures"]))
+        if args.json_out:
+            _write_json(args.json_out, res)
+        return 0 if not res["failures"] else 1
     os.environ["V16_FUZZ_SEED"], os.environ["V16_FUZZ_COUNT"] = str(args.seed), str(args.count)
+    os.environ["V16_FUZZ_WORKERS"], os.environ["V16_FUZZ_CHUNK_SIZE"] = str(args.workers), str(args.chunk_size)
+    os.environ["V16_FUZZ_MAX_FAILURES"], os.environ["V16_FUZZ_DEDUP"] = str(args.max_failures), ("1" if args.dedup else "0")
+    if args.time_budget is not None:
+        os.environ["V16_FUZZ_TIME_BUDGET"] = str(args.time_budget)
+    else:
+        os.environ.pop("V16_FUZZ_TIME_BUDGET", None)
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(DiffFuzzerTests)
-    return 0 if unittest.TextTestRunner(verbosity=2 if args.verbose else 1).run(suite).wasSuccessful() else 1
+    ok = unittest.TextTestRunner(verbosity=2 if args.verbose else 1).run(suite).wasSuccessful()
+    if args.json_out and _LAST_RESULT is not None:
+        _write_json(args.json_out, _LAST_RESULT)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

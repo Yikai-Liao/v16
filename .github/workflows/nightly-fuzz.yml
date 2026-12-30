@@ -1,0 +1,144 @@
+# SPDX-License-Identifier: MIT
+name: Nightly Differential Fuzz
+
+on:
+  schedule:
+    - cron: '30 3 * * *'
+  workflow_dispatch:
+    inputs:
+      count:
+        description: 'Number of randomized AST cases to execute'
+        required: false
+        default: '50000'
+        type: string
+      workers:
+        description: 'Worker processes (0 = auto)'
+        required: false
+        default: '0'
+        type: string
+      seed:
+        description: 'Base seed override (empty = UTC YYYYMMDD rotating seed)'
+        required: false
+        default: ''
+        type: string
+      max_failures:
+        description: 'Maximum distinct failure clusters to collect'
+        required: false
+        default: '20'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  nightly-fuzz:
+    name: Differential Fuzz (Linux x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install Google Highway, Clang & ccache
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libhwy-dev clang ccache
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+        with:
+          variant: ccache
+          max-size: 1G
+          key: v16-nightly-fuzz-${{ runner.os }}-${{ runner.arch }}
+      - name: Build C++ _v16 extension
+        env:
+          CC: clang
+          CXX: clang++
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+          CCACHE_NOHASHDIR: "true"
+          CCACHE_SLOPPINESS: "pch_defines,time_macros,locale"
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          runner_work="$(dirname "$RUNNER_TEMP")"
+          case "$GITHUB_WORKSPACE" in
+            "$runner_work"/*) export CCACHE_BASEDIR="$runner_work" ;;
+            *) export CCACHE_BASEDIR="$GITHUB_WORKSPACE" ;;
+          esac
+          JOBS=$(nproc 2>/dev/null || echo 2)
+          FETCH_DIR="${RUNNER_TEMP}/v16-fetchcontent"
+          CMAKE_ARGS="-DFETCHCONTENT_BASE_DIR=${FETCH_DIR} -DV16_WARNINGS_AS_ERRORS=ON" uv sync --locked --no-editable
+          fc_args=()
+          for src_dir in "${FETCH_DIR}"/*-src; do
+            [ -d "$src_dir" ] || continue
+            dep=$(basename "$src_dir" -src | tr '[:lower:]' '[:upper:]')
+            fc_args+=("-DFETCHCONTENT_SOURCE_DIR_${dep}=${src_dir}")
+          done
+          uv run --no-sync cmake -B build -DCMAKE_BUILD_TYPE=Release -DV16_WARNINGS_AS_ERRORS=ON ${fc_args[@]+"${fc_args[@]}"}
+          uv run --no-sync cmake --build build -j "$JOBS"
+      - name: Run parallel differential fuzz campaign
+        env:
+          INPUT_COUNT: ${{ github.event.inputs.count }}
+          INPUT_WORKERS: ${{ github.event.inputs.workers }}
+          INPUT_SEED: ${{ github.event.inputs.seed }}
+          INPUT_MAX_FAILURES: ${{ github.event.inputs.max_failures }}
+        run: |
+          set -euo pipefail
+          SEED="${INPUT_SEED:-}"
+          if [ -z "$SEED" ]; then
+            SEED="$(date -u +%Y%m%d)"
+          fi
+          COUNT="${INPUT_COUNT:-50000}"
+          WORKERS="${INPUT_WORKERS:-0}"
+          MAX_FAILURES="${INPUT_MAX_FAILURES:-20}"
+          PYTHONPATH=build/python uv run --no-sync python tests/test_diff_fuzzer.py \
+            --seed "$SEED" \
+            --count "$COUNT" \
+            --workers "$WORKERS" \
+            --max-failures "$MAX_FAILURES" \
+            --dedup \
+            --json-out fuzz-report.json
+      - name: Write step summary
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 - << 'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+
+          path = "fuzz-report.json"
+          print("## Nightly Differential Fuzz Summary")
+          if not os.path.exists(path):
+              print("No `fuzz-report.json` was produced (build or setup failed before campaign completed).")
+              raise SystemExit(0)
+
+          with open(path, encoding="utf-8") as fh:
+              r = json.load(fh)
+
+          print(f"- **Seed**: `{r['seed']}`")
+          print(f"- **Executed**: `{r['executed']} / {r['count']}` (workers=`{r['workers']}`, chunk=`{r['chunk_size']}`)")
+          print(f"- **Compiled**: `{r['compiled']}` (`{r['compiled_pct']:.1f}%`)")
+          print(f"- **Throughput**: `{r['cases_per_s']:.0f} cases/s` (`{r['elapsed_s']:.2f}s`)")
+          print(f"- **Total failures**: `{r['total_failures']}` | **Distinct clusters**: `{len(r['failure_records'])}`")
+          print(f"- **Timed out**: `{r['timed_out']}` | **Crashed**: `{r['crashed']}`")
+          if r["failure_records"]:
+              print("\n### Clusters")
+              for rec in r["failure_records"][:20]:
+                  print(
+                      f"- `{rec['signature']}` (`{rec['kind']}`, occ={rec.get('occurrences', 1)}) "
+                      f"— repro: `{rec['repro']}` — {rec['detail']}"
+                  )
+          PY
+      - name: Upload fuzz report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-fuzz-report
+          path: fuzz-report.json
+          if-no-files-found: warn
+          retention-days: 30
