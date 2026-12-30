@@ -8,7 +8,7 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read
+  pull-requests: write
   issues: write
   checks: write
 
@@ -157,7 +157,8 @@ jobs:
               check=True,
           )
           if violated:
-              sys.stderr.write(f"ERROR [bench-governance-guard]: {title}\n{summary}\n")
-              sys.exit(1)
-          print(f"bench-governance-guard OK: {summary}")
+              sys.stderr.write(f"::error::[bench-governance-guard]: {title}\n{summary}\n")
+              print("Published required check 'bench-governance-guard' with conclusion=failure.")
+          else:
+              print(f"bench-governance-guard OK: {summary}")
           PY

@@ -7,7 +7,7 @@ title = "V16 CPython 3.15 JIT"
 repo = "Yikai-Liao/v16"
 primary = "v16"
 language = "python"
-library_paths = ["cpp", "python"]
+library_paths = ["crates", "python", "Cargo.toml", "Cargo.lock"]
 
 [build]
 type = "python"
