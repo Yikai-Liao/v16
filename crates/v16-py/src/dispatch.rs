@@ -79,6 +79,19 @@ impl SigKey {
         }
     }
 
+    fn from_tags(tags: &[u8]) -> Option<Self> {
+        let tys: Option<Vec<_>> = tags
+            .iter()
+            .map(|tag| match tag {
+                1 => Some(ValType::I64),
+                2 => Some(ValType::F64),
+                3 => Some(ValType::Bool),
+                _ => None,
+            })
+            .collect();
+        tys.map(|tys| Self::from_types(&tys))
+    }
+
     fn to_vec(&self) -> Vec<ValType> {
         (0..usize::from(self.arity))
             .map(|i| {
@@ -879,7 +892,8 @@ fn dispatch_slow(
     cf: CallFrame,
     sig: Option<SigKey>,
     observed: bool,
-    raw: &[u64; 8],
+    raw: &[u64],
+    nargs: usize,
     explicit: bool,
 ) -> *mut PyObj {
     if !island::is_main_interpreter() {
@@ -971,6 +985,7 @@ fn dispatch_slow(
     let guard = comp.unit.guard();
     let entry_addr = guard.rx_ptr() as usize;
     if !explicit
+        && nargs <= 8
         && is_gil()
         && let RetKind::Scalar(rt) = comp.ret_kind
     {
@@ -1025,7 +1040,42 @@ fn dispatch_slow(
     }
 }
 
+fn dispatch_wide(
+    py: Python<'_>,
+    cf: CallFrame,
+    nargs: usize,
+    explicit: bool,
+    raw: &mut [u64],
+    tags: &mut [u8],
+) -> *mut PyObj {
+    let (sig, observed) = match island::enter_wide(cf.func, cf.args, raw, tags) {
+        island::ENTER_OK => (SigKey::from_tags(tags), false),
+        island::ENTER_OBSERVED => (None, true),
+        _ => (None, false),
+    };
+    dispatch_slow(py, cf, sig, observed, raw, nargs, explicit)
+}
+
 fn dispatch_enter(py: Python<'_>, cf: CallFrame, nargs: usize, explicit: bool) -> *mut PyObj {
+    if !cf.kwnames.is_null() && nargs > 8 {
+        return dispatch_slow(py, cf, None, false, &[], nargs, explicit);
+    }
+    if nargs > 8 {
+        if nargs <= 16 {
+            let (mut raw, mut tags) = ([0u64; 16], [0u8; 16]);
+            return dispatch_wide(
+                py,
+                cf,
+                nargs,
+                explicit,
+                &mut raw[..nargs],
+                &mut tags[..nargs],
+            );
+        }
+        let (mut raw, mut tags) = (vec![0u64; nargs], vec![0u8; nargs]);
+        return dispatch_wide(py, cf, nargs, explicit, &mut raw, &mut tags);
+    }
+
     let (mut raw, mut sig_bits) = ([0u64; 8], 0u16);
     let (sig, observed) = if cf.kwnames.is_null() {
         match island::enter_fast(cf.func, cf.args, nargs, &mut raw, &mut sig_bits) {
@@ -1043,7 +1093,7 @@ fn dispatch_enter(py: Python<'_>, cf: CallFrame, nargs: usize, explicit: bool) -
     } else {
         (None, false)
     };
-    dispatch_slow(py, cf, sig, observed, &raw, explicit)
+    dispatch_slow(py, cf, sig, observed, &raw, nargs, explicit)
 }
 
 extern "C" fn vectorcall_slow(
