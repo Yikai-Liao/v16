@@ -26,6 +26,11 @@ on:
         required: false
         default: '20'
         type: string
+      profiles:
+        description: 'Fuzz profiles: scalar, dynamic, container, all, or comma-separated'
+        required: false
+        default: 'all'
+        type: string
 
 permissions:
   contents: read
@@ -88,6 +93,7 @@ jobs:
           INPUT_WORKERS: ${{ github.event.inputs.workers }}
           INPUT_SEED: ${{ github.event.inputs.seed }}
           INPUT_MAX_FAILURES: ${{ github.event.inputs.max_failures }}
+          INPUT_PROFILES: ${{ github.event.inputs.profiles }}
         run: |
           set -euo pipefail
           SEED="${INPUT_SEED:-}"
@@ -97,11 +103,13 @@ jobs:
           COUNT="${INPUT_COUNT:-50000}"
           WORKERS="${INPUT_WORKERS:-0}"
           MAX_FAILURES="${INPUT_MAX_FAILURES:-20}"
+          PROFILES="${INPUT_PROFILES:-all}"
           PYTHONPATH=build/python uv run --no-sync python tests/test_diff_fuzzer.py \
             --seed "$SEED" \
             --count "$COUNT" \
             --workers "$WORKERS" \
             --max-failures "$MAX_FAILURES" \
+            --profiles "$PROFILES" \
             --dedup \
             --json-out fuzz-report.json
       - name: Write step summary
@@ -120,9 +128,10 @@ jobs:
           with open(path, encoding="utf-8") as fh:
               r = json.load(fh)
 
-          print(f"- **Seed**: `{r['seed']}`")
+          print(f"- **Seed**: `{r['seed']}` | **Profiles**: `{','.join(r.get('profiles', ['scalar']))}`")
           print(f"- **Executed**: `{r['executed']} / {r['count']}` (workers=`{r['workers']}`, chunk=`{r['chunk_size']}`)")
           print(f"- **Compiled**: `{r['compiled']}` (`{r['compiled_pct']:.1f}%`)")
+          print(f"- **Opcodes covered**: `{r.get('opcodes_covered', 0)} / {r.get('opcodes_total', 0)}`")
           print(f"- **Throughput**: `{r['cases_per_s']:.0f} cases/s` (`{r['elapsed_s']:.2f}s`)")
           print(f"- **Total failures**: `{r['total_failures']}` | **Distinct clusters**: `{len(r['failure_records'])}`")
           print(f"- **Timed out**: `{r['timed_out']}` | **Crashed**: `{r['crashed']}`")

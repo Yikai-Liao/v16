@@ -9,18 +9,22 @@ deterministic, crash-isolated parallel campaigns.
 
 from __future__ import annotations
 
-import argparse, ast, concurrent.futures, copy, hashlib, json, math, multiprocessing
-import os, random, signal, struct, sys, time, types, unittest
+import argparse, ast, concurrent.futures, contextlib, copy, dis, functools, hashlib, json, math, multiprocessing
+import os, random, signal, struct, sys, time, types, unittest, warnings
 from typing import Any, Callable
 
 import v16
+from _fuzz_profiles import generate_container_case, generate_dynamic_case
 
 DEFAULT_SEED = 0x516F022
 DEFAULT_COUNT = int(os.environ.get("V16_FUZZ_COUNT", "100"))
 DEFAULT_WORKERS = int(os.environ.get("V16_FUZZ_WORKERS", "0"))
 DEFAULT_MAX_FAILURES = 5
+DEFAULT_PROFILES = os.environ.get("V16_FUZZ_PROFILES", "scalar")
 MAX_CRASH_RESTARTS = 20
 MIN_COMPILED_PCT = 60.0
+_VALID_PROFILES = ("scalar", "dynamic", "container")
+_BASE_OPCODES = frozenset(k for k in dis.opmap if not k.startswith(("INSTRUMENTED_", "RESERVED", "CACHE")))
 
 _MASK64 = (1 << 64) - 1
 _KEEP_NAMES = frozenset({"math", "abs", "int", "float", "range"})
@@ -36,7 +40,30 @@ FLOAT_BINOPS = (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod)
 CMP_OPS = (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq)
 
 _WORKER_SEED = DEFAULT_SEED
+_WORKER_PROFILES: tuple[str, ...] = ("scalar",)
 _LAST_RESULT: dict[str, Any] | None = None
+
+
+def _parse_profiles(raw: str | tuple[str, ...]) -> tuple[str, ...]:
+    if isinstance(raw, tuple):
+        items = raw
+    else:
+        s = raw.strip().lower()
+        items = _VALID_PROFILES if s == "all" else tuple(x.strip() for x in s.split(",") if x.strip())
+    if not items or any(p not in _VALID_PROFILES for p in items):
+        raise ValueError(f"Invalid profiles {raw!r}; expected subset of {_VALID_PROFILES} or 'all'")
+    return items
+
+
+def _collect_opcodes(code: types.CodeType, counts: dict[str, int]) -> None:
+    stack = [code]
+    while stack:
+        co = stack.pop()
+        for ins in dis.get_instructions(co):
+            counts[ins.opname] = counts.get(ins.opname, 0) + 1
+        for c in co.co_consts:
+            if isinstance(c, types.CodeType):
+                stack.append(c)
 
 
 def _splitmix64(x: int) -> int:
@@ -61,6 +88,8 @@ def _values_equal(exp: Any, got: Any) -> bool:
         return (math.isnan(exp) and math.isnan(got)) or struct.pack("!d", exp) == struct.pack("!d", got)
     if isinstance(exp, (tuple, list)):
         return len(exp) == len(got) and all(_values_equal(a, b) for a, b in zip(exp, got))
+    if isinstance(exp, dict):
+        return len(exp) == len(got) and exp.keys() == got.keys() and all(_values_equal(exp[k], got[k]) for k in exp)
     return exp == got
 
 
@@ -88,10 +117,13 @@ def _refcounts(objs: tuple[Any, ...]) -> list[int]:
 
 
 def _run_seq(fn: Any, ns: dict[str, Any], calls: list[tuple[str, tuple[Any, ...]]], shadow: str | None) -> tuple[list[tuple[str, Any]], list[tuple[str, int, int]], dict[str, Any] | None]:
-    outcomes, leaks, info, shadowed = [], [], None, False
+    outcomes, leaks, info, shadowed, mutated = [], [], None, False, False
     for phase, args in calls:
         if phase == "shadow" and not shadowed and shadow:
             ns[shadow], shadowed = _make_shadow(shadow), True
+        if phase == "mutate" and not mutated and callable(ns.get("_mutate")):
+            ns["_mutate"]()
+            mutated = True
         arg_rc0, fn_rc0 = _refcounts(args), sys.getrefcount(fn)
         for i in range(4 if phase == "primary" else 2):
             try:
@@ -103,7 +135,10 @@ def _run_seq(fn: Any, ns: dict[str, Any], calls: list[tuple[str, tuple[Any, ...]
             if i == 0 and phase == "primary":
                 fn_rc0 = sys.getrefcount(fn)
         if phase == "primary" and info is None and v16.is_enabled():
-            info = v16.inspect(fn)
+            target = ns.get("_hot", fn)
+            target = getattr(target, "__wrapped__", target)
+            info = v16.inspect(target if isinstance(target, types.FunctionType) else fn)
+            del target
         for idx, (r0, r1) in enumerate(zip(arg_rc0, _refcounts(args))):
             if r0 != r1:
                 leaks.append((f"{phase}.arg[{idx}]", r0, r1))
@@ -127,22 +162,28 @@ def _compare_runs(exp_out: list[tuple[str, Any]], got_out: list[tuple[str, Any]]
     return None
 
 
-def _compile_fn(fn_node: ast.FunctionDef, under_jit: bool) -> tuple[Any, dict[str, Any]]:
-    mod = ast.fix_missing_locations(ast.Module(body=[copy.deepcopy(fn_node)], type_ignores=[]))
-    code, ns = compile(mod, "<diff_fuzz>", "exec"), {"math": math}
+def _compile_fn(fn_node: ast.FunctionDef, under_jit: bool, setup_stmts: list[ast.stmt] | None = None) -> tuple[Any, dict[str, Any], types.CodeType]:
+    body = (copy.deepcopy(setup_stmts) if setup_stmts else []) + [copy.deepcopy(fn_node)]
+    mod = ast.fix_missing_locations(ast.Module(body=body, type_ignores=[]))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        code = compile(mod, "<diff_fuzz>", "exec")
+    ns: dict[str, Any] = {"math": math, "functools": functools, "contextlib": contextlib}
     if under_jit:
         exec(code, ns)
     else:
         with v16.disabled():
             exec(code, ns)
-    return ns[fn_node.name], ns
+    return ns[fn_node.name], ns, code
 
 
-def _eval_case(fn_node: ast.FunctionDef, calls: list[tuple[str, tuple[Any, ...]]], shadow: str | None) -> tuple[tuple[str, str] | None, dict[str, Any] | None]:
+def _eval_case(fn_node: ast.FunctionDef, calls: list[tuple[str, tuple[Any, ...]]], shadow: str | None, setup_stmts: list[ast.stmt] | None = None, opcode_counts: dict[str, int] | None = None) -> tuple[tuple[str, str] | None, dict[str, Any] | None]:
     with v16.disabled():
-        ref_fn, ref_ns = _compile_fn(fn_node, under_jit=False)
+        ref_fn, ref_ns, code = _compile_fn(fn_node, under_jit=False, setup_stmts=setup_stmts)
+        if opcode_counts is not None:
+            _collect_opcodes(code, opcode_counts)
         exp_out, exp_leaks, _ = _run_seq(ref_fn, ref_ns, calls, shadow)
-    jit_fn, jit_ns = _compile_fn(fn_node, under_jit=True)
+    jit_fn, jit_ns, _ = _compile_fn(fn_node, under_jit=True, setup_stmts=setup_stmts)
     got_out, got_leaks, info = _run_seq(jit_fn, jit_ns, calls, shadow)
     return _compare_runs(exp_out, got_out, got_leaks, exp_leaks), info
 
@@ -260,8 +301,19 @@ class _AstGen:
         return fn, calls, shadow, profile
 
 
+def _build_case(base_seed: int, case_idx: int, profiles: tuple[str, ...] = ("scalar",)) -> tuple[ast.FunctionDef, list[tuple[str, tuple[Any, ...]]], str | None, str, list[ast.stmt]]:
+    cs = _case_seed(base_seed, case_idx)
+    mode = profiles[case_idx % len(profiles)]
+    if mode == "dynamic":
+        return generate_dynamic_case(cs)
+    if mode == "container":
+        return generate_container_case(cs)
+    fn_node, calls, shadow, profile = _AstGen(cs).generate()
+    return fn_node, calls, shadow, profile, []
+
+
 def _generate_case(base_seed: int, case_idx: int) -> tuple[ast.FunctionDef, list[tuple[str, tuple[Any, ...]]], str | None, str]:
-    return _AstGen(_case_seed(base_seed, case_idx)).generate()
+    return _build_case(base_seed, case_idx, ("scalar",))[:4]
 
 
 class _AstNormalizer(ast.NodeTransformer):
@@ -383,10 +435,11 @@ def _exitcode_label(exitcode: int | None) -> str:
     return f"exitcode {exitcode}"
 
 
-def _probe_range_worker(seed: int, start: int, end: int) -> None:
+def _probe_range_worker(seed: int, start: int, end: int, profiles: tuple[str, ...] = ("scalar",)) -> None:
     v16.enable(warmup=1)
     for idx in range(start, end):
-        _eval_case(*_generate_case(seed, idx)[:3])
+        fn_node, calls, shadow, _, setup_stmts = _build_case(seed, idx, profiles)
+        _eval_case(fn_node, calls, shadow, setup_stmts=setup_stmts)
 
 
 def _probe_exits_nonzero(ctx: Any, target: Callable[..., Any], args: tuple[Any, ...]) -> int | None:
@@ -396,15 +449,16 @@ def _probe_exits_nonzero(ctx: Any, target: Callable[..., Any], args: tuple[Any, 
     return None if proc.exitcode == 0 else proc.exitcode
 
 
-def _isolate_crash(seed: int, candidate_chunks: list[tuple[int, int]], ctx: Any, probe_target: Callable[..., Any] = _probe_range_worker) -> list[dict[str, Any]]:
+def _isolate_crash(seed: int, candidate_chunks: list[tuple[int, int]], ctx: Any, probe_target: Callable[..., Any] = _probe_range_worker, profiles: tuple[str, ...] = ("scalar",)) -> list[dict[str, Any]]:
     crashes: list[dict[str, Any]] = []
+    extra = (profiles,) if probe_target is _probe_range_worker else ()
     for start, end in candidate_chunks:
-        if start >= end or (rc := _probe_exits_nonzero(ctx, probe_target, (seed, start, end))) is None:
+        if start >= end or (rc := _probe_exits_nonzero(ctx, probe_target, (seed, start, end) + extra)) is None:
             continue
         lo, hi = start, end
         while hi - lo > 1:
             mid = (lo + hi) // 2
-            if (left_rc := _probe_exits_nonzero(ctx, probe_target, (seed, lo, mid))) is not None:
+            if (left_rc := _probe_exits_nonzero(ctx, probe_target, (seed, lo, mid) + extra)) is not None:
                 hi, rc = mid, left_rc
             else:
                 lo = mid
@@ -417,25 +471,27 @@ def _isolate_crash(seed: int, candidate_chunks: list[tuple[int, int]], ctx: Any,
     return crashes
 
 
-def _worker_init(seed: int) -> None:
-    global _WORKER_SEED
-    _WORKER_SEED = seed
+def _worker_init(seed: int, profiles: tuple[str, ...]) -> None:
+    global _WORKER_SEED, _WORKER_PROFILES
+    _WORKER_SEED, _WORKER_PROFILES = seed, profiles
     v16.enable(warmup=1)
 
 
-def _run_chunk(start: int, end: int, seed: int, max_failures: int, dedup: bool) -> dict[str, Any]:
+def _run_chunk(start: int, end: int, seed: int, max_failures: int, dedup: bool, profiles: tuple[str, ...] = ("scalar",)) -> dict[str, Any]:
     compiled, executed, total_failures = 0, 0, 0
     failures: list[dict[str, Any]] = []
     seen: dict[str, int] = {}
+    opcodes: dict[str, int] = {}
     for idx in range(start, end):
-        fn_node, calls, shadow, profile = _generate_case(seed, idx)
-        mismatch, info = _eval_case(fn_node, calls, shadow)
+        fn_node, calls, shadow, profile, setup_stmts = _build_case(seed, idx, profiles)
+        mismatch, info = _eval_case(fn_node, calls, shadow, setup_stmts=setup_stmts, opcode_counts=opcodes)
         executed += 1
         if info and info.get("compiled") is True and info.get("native_ok_returns", 0) > 0:
             compiled += 1
         if mismatch is not None:
             total_failures += 1
-            shrunk, s_calls, s_sh, s_msg = _shrink_ast(fn_node, calls, shadow, _eval_case, mismatch[0])
+            ev = (lambda cand, c_calls, c_sh, _s=setup_stmts: _eval_case(cand, c_calls, c_sh, setup_stmts=_s)) if setup_stmts else _eval_case
+            shrunk, s_calls, s_sh, s_msg = _shrink_ast(fn_node, calls, shadow, ev, mismatch[0])
             rec = _build_failure(seed, idx, profile, mismatch[0], s_msg or mismatch[1], s_sh, s_calls, info, shrunk)
             if dedup:
                 if (pos := seen.get(rec["signature"])) is not None:
@@ -447,11 +503,11 @@ def _run_chunk(start: int, end: int, seed: int, max_failures: int, dedup: bool) 
             failures.append(rec)
             if max_failures > 0 and len(failures) >= max_failures:
                 break
-    return {"start": start, "end": end, "executed": executed, "compiled": compiled, "total_failures": total_failures, "failures": failures}
+    return {"start": start, "end": end, "executed": executed, "compiled": compiled, "total_failures": total_failures, "failures": failures, "opcodes": opcodes}
 
 
 def _run_chunk_entry(args: tuple[int, int, int, bool]) -> dict[str, Any]:
-    return _run_chunk(args[0], args[1], _WORKER_SEED, args[2], args[3])
+    return _run_chunk(args[0], args[1], _WORKER_SEED, args[2], args[3], _WORKER_PROFILES)
 
 
 def _resolve_workers(requested: int, count: int) -> int:
@@ -487,27 +543,41 @@ def _merge_failures(acc: list[dict[str, Any]], seen: dict[str, int], incoming: l
     return max_failures > 0 and len(acc) >= max_failures
 
 
-def _build_summary(seed: int, count: int, executed: int, workers: int, chunk_size: int, compiled: int, elapsed: float, dedup: bool, timed_out: bool, crashed: bool, total_failures: int, records: list[dict[str, Any]]) -> dict[str, Any]:
+def _build_summary(seed: int, count: int, executed: int, workers: int, chunk_size: int, compiled: int, elapsed: float, dedup: bool, timed_out: bool, crashed: bool, total_failures: int, records: list[dict[str, Any]], profiles: tuple[str, ...] = ("scalar",), opcodes: dict[str, int] | None = None) -> dict[str, Any]:
+    op_map = opcodes or {}
+    covered = sorted(op_map)
+    missing = sorted(_BASE_OPCODES - set(covered))
+    top = sorted(op_map.items(), key=lambda kv: (-kv[1], kv[0]))[:20]
     return {
         "seed": seed, "count": count, "executed": executed, "workers": workers, "chunk_size": chunk_size,
-        "compiled": compiled, "compiled_pct": (100.0 * compiled / executed) if executed else 0.0,
+        "profiles": list(profiles), "compiled": compiled, "compiled_pct": (100.0 * compiled / executed) if executed else 0.0,
         "elapsed_s": elapsed, "cases_per_s": (executed / elapsed) if elapsed > 0 else 0.0,
+        "opcodes_covered": len(covered), "opcodes_total": len(_BASE_OPCODES),
+        "opcodes_top": top, "opcodes_missing": missing[:30],
         "dedup": dedup, "timed_out": timed_out, "crashed": crashed, "total_failures": total_failures,
         "failure_records": records, "failures": [_format_failure(f) for f in records],
     }
 
 
-def run_single_case(seed: int, case_idx: int) -> dict[str, Any]:
+def _merge_opcodes(acc: dict[str, int], incoming: dict[str, int]) -> None:
+    for op, n in incoming.items():
+        acc[op] = acc.get(op, 0) + n
+
+
+def run_single_case(seed: int, case_idx: int, profiles: str | tuple[str, ...] = ("scalar",)) -> dict[str, Any]:
     t0 = time.monotonic()
+    prof_t = _parse_profiles(profiles)
     v16.enable(warmup=1)
-    fn_node, calls, shadow, profile = _generate_case(seed, case_idx)
-    mismatch, info = _eval_case(fn_node, calls, shadow)
+    fn_node, calls, shadow, profile, setup_stmts = _build_case(seed, case_idx, prof_t)
+    opcodes: dict[str, int] = {}
+    mismatch, info = _eval_case(fn_node, calls, shadow, setup_stmts=setup_stmts, opcode_counts=opcodes)
     compiled = int(bool(info and info.get("compiled") is True and info.get("native_ok_returns", 0) > 0))
     records: list[dict[str, Any]] = []
     if mismatch is not None:
-        shrunk, s_calls, s_sh, s_msg = _shrink_ast(fn_node, calls, shadow, _eval_case, mismatch[0])
+        ev = (lambda cand, c_calls, c_sh, _s=setup_stmts: _eval_case(cand, c_calls, c_sh, setup_stmts=_s)) if setup_stmts else _eval_case
+        shrunk, s_calls, s_sh, s_msg = _shrink_ast(fn_node, calls, shadow, ev, mismatch[0])
         records.append(_build_failure(seed, case_idx, profile, mismatch[0], s_msg or mismatch[1], s_sh, s_calls, info, shrunk))
-    return _build_summary(seed, 1, 1, 1, 1, compiled, time.monotonic() - t0, False, False, False, len(records), records)
+    return _build_summary(seed, 1, 1, 1, 1, compiled, time.monotonic() - t0, False, False, False, len(records), records, prof_t, opcodes)
 
 
 def run_fuzz_campaign(
@@ -518,8 +588,10 @@ def run_fuzz_campaign(
     max_failures: int = DEFAULT_MAX_FAILURES,
     time_budget: float | None = None,
     dedup: bool = False,
+    profiles: str | tuple[str, ...] = ("scalar",),
 ) -> dict[str, Any]:
     t0 = time.monotonic()
+    prof_t = _parse_profiles(profiles)
     deadline = (t0 + time_budget) if (time_budget is not None and time_budget > 0) else None
     eff_workers = _resolve_workers(workers, count)
     eff_chunk = _resolve_chunk_size(chunk_size, count, eff_workers)
@@ -528,6 +600,7 @@ def run_fuzz_campaign(
     executed, compiled, total_failures, restarts = 0, 0, 0, 0
     records: list[dict[str, Any]] = []
     seen: dict[str, int] = {}
+    opcodes: dict[str, int] = {}
     timed_out, crashed = False, False
 
     if eff_workers <= 1:
@@ -536,10 +609,11 @@ def run_fuzz_campaign(
             if deadline is not None and time.monotonic() >= deadline:
                 timed_out = True
                 break
-            r = _run_chunk(start, end, seed, max_failures, dedup)
+            r = _run_chunk(start, end, seed, max_failures, dedup, prof_t)
             executed += r["executed"]
             compiled += r["compiled"]
             total_failures += r["total_failures"]
+            _merge_opcodes(opcodes, r["opcodes"])
             if _merge_failures(records, seen, r["failures"], dedup, max_failures):
                 break
     else:
@@ -555,7 +629,7 @@ def run_fuzz_campaign(
             pending: dict[concurrent.futures.Future[dict[str, Any]], tuple[int, int, int]] = {}
             ready: dict[int, dict[str, Any]] = {}
             pool: concurrent.futures.ProcessPoolExecutor | None = concurrent.futures.ProcessPoolExecutor(
-                max_workers=eff_workers, mp_context=ctx, initializer=_worker_init, initargs=(seed,)
+                max_workers=eff_workers, mp_context=ctx, initializer=_worker_init, initargs=(seed, prof_t)
             )
             try:
                 while not stop and (next_submit < len(chunks) or pending):
@@ -583,6 +657,7 @@ def run_fuzz_campaign(
                         executed += r["executed"]
                         compiled += r["compiled"]
                         total_failures += r["total_failures"]
+                        _merge_opcodes(opcodes, r["opcodes"])
                         next_commit += 1
                         if _merge_failures(records, seen, r["failures"], dedup, max_failures):
                             stop = True
@@ -600,13 +675,14 @@ def run_fuzz_campaign(
                     executed += r["executed"]
                     compiled += r["compiled"]
                     total_failures += r["total_failures"]
+                    _merge_opcodes(opcodes, r["opcodes"])
                     if _merge_failures(records, seen, r["failures"], dedup, max_failures):
                         stop = True
                         break
                 suspects = [(s, e) for _, s, e in sorted(pending.values())]
                 pool.shutdown(wait=False, cancel_futures=True)
                 pool = None
-                isolated = _isolate_crash(seed, suspects, ctx)
+                isolated = _isolate_crash(seed, suspects, ctx, profiles=prof_t)
                 crash_map = {(c["chunk_start"], c["chunk_end"]): c["case_idx"] for c in isolated}
                 if not isolated:
                     s0, e0 = suspects[0] if suspects else (0, count)
@@ -637,7 +713,7 @@ def run_fuzz_campaign(
                 if pool is not None:
                     pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
 
-    return _build_summary(seed, count, executed, eff_workers, eff_chunk, compiled, time.monotonic() - t0, dedup, timed_out, crashed, total_failures, records)
+    return _build_summary(seed, count, executed, eff_workers, eff_chunk, compiled, time.monotonic() - t0, dedup, timed_out, crashed, total_failures, records, prof_t, opcodes)
 
 
 def _env_float(name: str) -> float | None:
@@ -653,7 +729,9 @@ def _write_json(path: str, res: dict[str, Any]) -> None:
 def _print_summary(res: dict[str, Any]) -> None:
     extra = f" total_failures={res['total_failures']}" if res["dedup"] else ""
     flags = (" [TIMED_OUT]" if res["timed_out"] else "") + (" [CRASHED]" if res["crashed"] else "")
-    print(f"[diff_fuzzer] seed={res['seed']} executed={res['executed']}/{res['count']} workers={res['workers']} compiled={res['compiled']} ({res['compiled_pct']:.1f}%) elapsed={res['elapsed_s']:.2f}s rate={res['cases_per_s']:.0f} cases/s failures={len(res['failures'])}{extra}{flags}")
+    profs = ",".join(res.get("profiles", ("scalar",)))
+    op_cov = f" opcodes_covered={res.get('opcodes_covered', 0)}/{res.get('opcodes_total', len(_BASE_OPCODES))}"
+    print(f"[diff_fuzzer] seed={res['seed']} profiles={profs} executed={res['executed']}/{res['count']} workers={res['workers']} compiled={res['compiled']} ({res['compiled_pct']:.1f}%) elapsed={res['elapsed_s']:.2f}s rate={res['cases_per_s']:.0f} cases/s{op_cov} failures={len(res['failures'])}{extra}{flags}")
 
 
 def _crash_probe_selftest(seed: int, start: int, end: int) -> None:
@@ -690,8 +768,22 @@ class DiffFuzzerTests(unittest.TestCase):
         self.assertEqual((len(found), found[0]["case_idx"]), (1, 13))
         self.assertIn("--seed 13 --case 13", found[0]["repro"])
 
+    def test_dynamic_and_container_profiles(self) -> None:
+        res = run_fuzz_campaign(
+            seed=DEFAULT_SEED,
+            count=60,
+            workers=1,
+            max_failures=5,
+            dedup=True,
+            profiles=("dynamic", "container"),
+        )
+        _print_summary(res)
+        self.assertFalse(res["failures"], "Dynamic/container fuzzer caught mismatch(es):\n\n" + "\n\n".join(res["failures"]))
+        self.assertGreater(res["opcodes_covered"], 40, f"Low opcode coverage: {res['opcodes_covered']}")
+
     def test_differential_fuzz_campaign(self) -> None:
         global _LAST_RESULT
+        prof_t = _parse_profiles(os.environ.get("V16_FUZZ_PROFILES", DEFAULT_PROFILES))
         res = run_fuzz_campaign(
             seed=int(os.environ.get("V16_FUZZ_SEED", str(DEFAULT_SEED))),
             count=int(os.environ.get("V16_FUZZ_COUNT", str(DEFAULT_COUNT))),
@@ -700,11 +792,13 @@ class DiffFuzzerTests(unittest.TestCase):
             max_failures=int(os.environ.get("V16_FUZZ_MAX_FAILURES", str(DEFAULT_MAX_FAILURES))),
             time_budget=_env_float("V16_FUZZ_TIME_BUDGET"),
             dedup=os.environ.get("V16_FUZZ_DEDUP", "0") == "1",
+            profiles=prof_t,
         )
         _LAST_RESULT = res
         _print_summary(res)
         self.assertFalse(res["failures"], "Differential fuzzer caught mismatch(es):\n\n" + "\n\n".join(res["failures"]))
-        self.assertGreaterEqual(res["compiled_pct"], MIN_COMPILED_PCT, f"Native compile rate {res['compiled_pct']:.1f}% < {MIN_COMPILED_PCT}%")
+        if prof_t == ("scalar",):
+            self.assertGreaterEqual(res["compiled_pct"], MIN_COMPILED_PCT, f"Native compile rate {res['compiled_pct']:.1f}% < {MIN_COMPILED_PCT}%")
 
 
 def main() -> int:
@@ -715,13 +809,15 @@ def main() -> int:
     parser.add_argument("--chunk-size", type=int, default=0)
     parser.add_argument("--max-failures", type=int, default=DEFAULT_MAX_FAILURES)
     parser.add_argument("--time-budget", type=float, default=_env_float("V16_FUZZ_TIME_BUDGET"))
+    parser.add_argument("--profiles", type=str, default=DEFAULT_PROFILES, help="scalar, dynamic, container, all, or comma-separated")
     parser.add_argument("--case", type=int, default=None, help="Run and shrink a single case index")
     parser.add_argument("--dedup", action="store_true", help="Deduplicate failures by normalized shrunk AST signature")
     parser.add_argument("--json-out", type=str, default=None, help="Write JSON campaign summary to path")
     parser.add_argument("--verbose", action="store_true")
     args, _ = parser.parse_known_args()
+    prof_t = _parse_profiles(args.profiles)
     if args.case is not None:
-        res = run_single_case(args.seed, args.case)
+        res = run_single_case(args.seed, args.case, prof_t)
         _print_summary(res)
         if res["failures"]:
             print("\n\n".join(res["failures"]))
@@ -731,6 +827,7 @@ def main() -> int:
     os.environ["V16_FUZZ_SEED"], os.environ["V16_FUZZ_COUNT"] = str(args.seed), str(args.count)
     os.environ["V16_FUZZ_WORKERS"], os.environ["V16_FUZZ_CHUNK_SIZE"] = str(args.workers), str(args.chunk_size)
     os.environ["V16_FUZZ_MAX_FAILURES"], os.environ["V16_FUZZ_DEDUP"] = str(args.max_failures), ("1" if args.dedup else "0")
+    os.environ["V16_FUZZ_PROFILES"] = ",".join(prof_t)
     if args.time_budget is not None:
         os.environ["V16_FUZZ_TIME_BUDGET"] = str(args.time_budget)
     else:
