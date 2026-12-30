@@ -3,6 +3,7 @@
 
 use std::mem::offset_of;
 
+use v16_ir::stdlib_math::py_hypot_f64;
 use v16_ir::{BinaryOp, Math1, Math2, py_floordiv_f64, py_mod_f64, py_pow_f64};
 
 pub const STATUS_OK: i32 = 0;
@@ -49,7 +50,7 @@ math1_fns!(
 );
 
 extern "C" fn rt_hypot(x: f64, y: f64) -> f64 {
-    x.hypot(y)
+    py_hypot_f64(x, y)
 }
 extern "C" fn rt_atan2(x: f64, y: f64) -> f64 {
     x.atan2(y)

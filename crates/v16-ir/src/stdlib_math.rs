@@ -134,12 +134,54 @@ impl Math2 {
 
     pub fn eval_raw(self, x: f64, y: f64) -> f64 {
         match self {
-            Self::Hypot => x.hypot(y),
+            Self::Hypot => py_hypot_f64(x, y),
             Self::Atan2 => x.atan2(y),
             Self::Copysign => x.copysign(y),
             Self::Pow => x.powf(y),
         }
     }
+}
+
+/// Computes CPython-compatible `hypot` using Borges, “Algorithm 1014: An Improved
+/// Algorithm for hypot(a, b),” ACM Transactions on Mathematical Software 46(4), 2020.
+pub fn py_hypot_f64(x: f64, y: f64) -> f64 {
+    let (mut a, mut b) = (x.abs(), y.abs());
+    if a.is_infinite() || b.is_infinite() {
+        return f64::INFINITY;
+    }
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    if a < b {
+        std::mem::swap(&mut a, &mut b);
+    }
+    if b == 0.0 {
+        return a;
+    }
+
+    const BIG: f64 = f64::from_bits(0x5f30_0000_0000_0000);
+    const SMALL: f64 = f64::from_bits(0x20b0_0000_0000_0000);
+    const SCALE_UP: f64 = f64::from_bits(0x6570_0000_0000_0000);
+    const SCALE_DOWN: f64 = f64::from_bits(0x1a70_0000_0000_0000);
+    const TINY_RATIO: f64 = f64::from_bits(0x3e40_0000_0000_0000);
+
+    let mut scale = 1.0;
+    if a > BIG {
+        a *= SCALE_DOWN;
+        b *= SCALE_DOWN;
+        scale = SCALE_UP;
+    } else if a < SMALL {
+        a *= SCALE_UP;
+        b *= SCALE_UP;
+        scale = SCALE_DOWN;
+    }
+    if b <= a * TINY_RATIO {
+        return a * scale;
+    }
+    let h = a.mul_add(a, b * b).sqrt();
+    let (h_sq, a_sq) = (h * h, a * a);
+    let err = (-b).mul_add(b, h_sq - a_sq) + h.mul_add(h, -h_sq) - a.mul_add(a, -a_sq);
+    (h - err / (2.0 * h)) * scale
 }
 
 /// Exact CPython `math.pow(x, y)` returning `None` on domain or finite-overflow errors.
@@ -151,4 +193,27 @@ pub fn py_pow_f64(x: f64, y: f64) -> Option<f64> {
     }
     let r = x.powf(y);
     (!(x.is_finite() && y.is_finite() && r.is_infinite())).then_some(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::py_hypot_f64;
+
+    #[test]
+    fn hypot_matches_cpython_315_bits_and_edges() {
+        for (x, expected) in [
+            (667, 0x3fe0_2448_db0e_f503),
+            (688, 0x3fe0_2698_31f5_6a63),
+            (703, 0x3fe0_2849_97b9_02ec),
+        ] {
+            assert_eq!(py_hypot_f64(x as f64 * 0.0001, 0.5).to_bits(), expected);
+        }
+        assert_eq!(py_hypot_f64(f64::INFINITY, f64::NAN), f64::INFINITY);
+        assert_eq!(py_hypot_f64(-0.0, -0.0).to_bits(), 0);
+        assert_eq!(
+            py_hypot_f64(f64::from_bits(1), f64::from_bits(1)).to_bits(),
+            1
+        );
+        assert_eq!(py_hypot_f64(f64::MAX, f64::MAX), f64::INFINITY);
+    }
 }
