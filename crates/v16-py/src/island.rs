@@ -9,6 +9,7 @@ use std::ops::{Deref, DerefMut};
 use std::ptr;
 use std::sync::OnceLock;
 
+use pyo3::exceptions::PyOverflowError;
 use pyo3::ffi;
 use pyo3::types::{PyDict, PyDictMethods, PyList};
 use pyo3::{Bound, PyAny, PyErr, PyResult, Python};
@@ -87,6 +88,10 @@ pub fn resume_frame<'py>(
     stack: &[DeoptSlot],
 ) -> PyResult<Bound<'py, PyAny>> {
     assert_unlocked();
+    let n_locals = u32::try_from(locals.len())
+        .map_err(|_| PyOverflowError::new_err("too many deopt locals"))?;
+    let n_stack = u32::try_from(stack.len())
+        .map_err(|_| PyOverflowError::new_err("too many deopt stack slots"))?;
     // SAFETY: Inputs are live Python objects and the C function consumes only their pointers synchronously.
     let ptr = unsafe {
         v16_resume_frame(
@@ -94,9 +99,9 @@ pub fn resume_frame<'py>(
             code.as_ptr(),
             pc_codeunits,
             locals.as_ptr(),
-            locals.len() as u32,
+            n_locals,
             stack.as_ptr(),
-            stack.len() as u32,
+            n_stack,
         )
     };
     if ptr.is_null() {

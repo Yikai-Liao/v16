@@ -823,7 +823,9 @@ PyObject *v16_resume_frame(
         return NULL;
     }
     PyCodeObject *code = (PyCodeObject *)code_obj;
-    if (code->co_ncellvars != 0 || pc_codeunits >= (uint32_t)Py_SIZE(code) || n_locals > (uint32_t)code->co_nlocals) {
+    if (code->co_ncellvars != 0 ||
+        (size_t)pc_codeunits >= (size_t)Py_SIZE(code) ||
+        n_locals > (uint32_t)code->co_nlocals) {
         PyErr_SetString(PyExc_ValueError, "invalid deopt frame dimensions");
         return NULL;
     }
@@ -840,18 +842,26 @@ PyObject *v16_resume_frame(
         PyErr_SetString(PyExc_ValueError, "deopt stack exceeds code capacity");
         return NULL;
     }
-#ifdef Py_GIL_DISABLED
-    _Py_CODEUNIT *bc = _PyCode_GetTLBC(code);
-    if (bc == NULL) return NULL;
-    int32_t tlbc_idx = ((_PyThreadStateImpl *)ts)->tlbc_index;
-#else
-    _Py_CODEUNIT *bc = _PyCode_CODE(code);
-#endif
-    PyObject **bl = n_locals ? calloc(n_locals, sizeof(PyObject *)) : NULL;
-    PyObject **bs = n_stack ? calloc(n_stack, sizeof(PyObject *)) : NULL;
-    PyObject **bc_cells = code->co_nfreevars
-        ? calloc((size_t)code->co_nfreevars, sizeof(PyObject *))
-        : NULL;
+    size_t total_slots = (size_t)n_locals + (size_t)n_stack + (size_t)code->co_nfreevars;
+    PyObject *bl_stack[32] = {0};
+    PyObject *bs_stack[32] = {0};
+    PyObject *bc_cells_stack[32] = {0};
+    PyObject **bl = bl_stack;
+    PyObject **bs = bs_stack;
+    PyObject **bc_cells = bc_cells_stack;
+    int heap_bl = 0;
+    int heap_bs = 0;
+    int heap_bc_cells = 0;
+    if (total_slots > 32u) {
+        bl = n_locals ? calloc(n_locals, sizeof(PyObject *)) : NULL;
+        bs = n_stack ? calloc(n_stack, sizeof(PyObject *)) : NULL;
+        bc_cells = code->co_nfreevars
+            ? calloc((size_t)code->co_nfreevars, sizeof(PyObject *))
+            : NULL;
+        heap_bl = n_locals != 0;
+        heap_bs = n_stack != 0;
+        heap_bc_cells = code->co_nfreevars != 0;
+    }
     if ((n_locals && bl == NULL) || (n_stack && bs == NULL) ||
         (code->co_nfreevars && bc_cells == NULL)) {
         PyErr_NoMemory();
@@ -884,9 +894,18 @@ PyObject *v16_resume_frame(
             bc_cells[j] = Py_NewRef(PyTuple_GET_ITEM(closure, j));
         Py_DECREF(closure);
     }
+    if (ts->py_recursion_remaining-- <= 0) {
+        (void)_Py_CheckRecursiveCallPy(ts);
+        ts->py_recursion_remaining++;
+        goto fail;
+    }
     _PyInterpreterFrame *frame = _PyThreadState_PushFrame(ts, (size_t)code->co_framesize);
-    if (frame == NULL) goto fail;
-    _PyFrame_Initialize(ts, frame, PyStackRef_FromPyObjectNew(func), NULL, code, 0, NULL);
+    if (frame == NULL) {
+        ts->py_recursion_remaining++;
+        goto fail;
+    }
+    _PyFrame_Initialize(
+        ts, frame, PyStackRef_FromPyObjectNew(func), NULL, code, 0, ts->current_frame);
     for (uint32_t i = 0u; i < n_locals; ++i)
         frame->localsplus[i] = bl[i] ? PyStackRef_FromPyObjectSteal(bl[i]) : PyStackRef_NULL;
     for (Py_ssize_t j = 0; j < code->co_nfreevars; ++j)
@@ -897,14 +916,13 @@ PyObject *v16_resume_frame(
         if (stack[k].tag == V16_DEOPT_RANGE_ITER) *sp++ = PyStackRef_NULL;
     }
     frame->stackpointer = sp;
-    frame->instr_ptr = bc + pc_codeunits;
-#ifdef Py_GIL_DISABLED
-    frame->tlbc_index = tlbc_idx;
-#endif
-    free(bl);
-    free(bs);
-    free(bc_cells);
-    return _PyEval_EvalFrameDefault(ts, frame, 0);
+    frame->instr_ptr += pc_codeunits;
+    if (heap_bl) free(bl);
+    if (heap_bs) free(bs);
+    if (heap_bc_cells) free(bc_cells);
+    PyObject *result = _PyEval_EvalFrameDefault(ts, frame, 0);
+    ts->py_recursion_remaining++;
+    return result;
 
 fail:
     if (bl != NULL)
@@ -913,8 +931,8 @@ fail:
         for (uint32_t k = 0u; k < n_stack; ++k) Py_XDECREF(bs[k]);
     if (bc_cells != NULL)
         for (Py_ssize_t j = 0; j < code->co_nfreevars; ++j) Py_XDECREF(bc_cells[j]);
-    free(bl);
-    free(bs);
-    free(bc_cells);
+    if (heap_bl) free(bl);
+    if (heap_bs) free(bs);
+    if (heap_bc_cells) free(bc_cells);
     return NULL;
 }
