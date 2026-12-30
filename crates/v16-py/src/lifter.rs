@@ -169,6 +169,15 @@ type StackSlot = Slot<ValueId>;
 impl<T: Copy> Slot<T> {
     const NULL: Self = Self::Static(StaticSlot::Null);
 
+    fn into_val(self) -> Result<T, LiftErr> {
+        match self {
+            Self::Val(v) => Ok(v),
+            Self::Tuple(_) | Self::RangeObj(..) | Self::RangeIter(..) | Self::Static(_) => {
+                Err(LiftErr::UnsupportedArgTypes("expected scalar value".into()))
+            }
+        }
+    }
+
     fn map<U>(self, mut f: impl FnMut(T) -> U) -> Slot<U> {
         let ms = |s, f: &mut dyn FnMut(T) -> U| match s {
             Step::Const(k) => Step::Const(k),
@@ -245,11 +254,7 @@ impl Frame<ValueId> {
     }
 
     fn pop_val(&mut self) -> Result<ValueId, LiftErr> {
-        if let StackSlot::Val(v) = self.pop_slot("stack underflow")? {
-            Ok(v)
-        } else {
-            Err(LiftErr::UnsupportedArgTypes("expected scalar value".into()))
-        }
+        self.pop_slot("stack underflow")?.into_val()
     }
 
     fn load_local(&self, idx: u16) -> Result<ValueId, LiftErr> {
@@ -705,15 +710,7 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         }
         let args: Vec<ValueId> = raw_args
             .into_iter()
-            .map(|s| match s {
-                StackSlot::Val(v) => Ok(v),
-                StackSlot::Tuple(_)
-                | StackSlot::RangeObj(..)
-                | StackSlot::RangeIter(..)
-                | StackSlot::Static(_) => {
-                    Err(LiftErr::UnsupportedArgTypes("expected scalar value".into()))
-                }
-            })
+            .map(Slot::into_val)
             .collect::<Result<_, _>>()?;
         let slot = match target {
             StaticSlot::Builtin(b) => match (b, args.as_slice()) {
@@ -847,9 +844,8 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                     self.push_py_const(bb, self.meta.const_at(idx), &mut frame)?
                 }
                 Op::LoadSmallInt(i) => {
-                    let v = self.graph.const_i64(bb, i);
-                    self.const_i64s.insert(v, i);
-                    frame.push_val(v);
+                    let v = self.scalar_slot(bb, PyScalar::I64(i));
+                    frame.stack.push(v);
                 }
                 Op::LoadObject(obj) => self.push_py_const(bb, Some(obj), &mut frame)?,
                 Op::LoadGlobal(name_idx, push_null) => {
