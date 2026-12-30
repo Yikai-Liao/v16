@@ -75,8 +75,11 @@ pub const DEOPT_BORROWED_OBJ: u8 = 4;
 pub const DEOPT_RANGE_ITER: u8 = 5;
 
 /// # Safety
-/// Every `V16_DEOPT_BORROWED_OBJ` slot must contain a valid, live Python object pointer,
-/// and `func`/`code` must remain valid for the duration of the synchronous call.
+/// `func` must be a valid, live `PyFunctionObject*` and `code` its live code object for the
+/// duration of the synchronous call. Every `DEOPT_BORROWED_OBJ` slot must hold a valid, live
+/// `PyObject*` borrowed for that same duration. `pc_codeunits` must identify a bytecode
+/// instruction boundary at or after `_co_firsttraceable`, never an inline-cache unit. `locals`
+/// and `stack` must match the initialized locals and operand stack expected at that boundary.
 pub unsafe fn resume_frame<'py>(
     py: Python<'py>,
     func: &Bound<'py, PyAny>,
@@ -90,7 +93,9 @@ pub unsafe fn resume_frame<'py>(
         .map_err(|_| PyOverflowError::new_err("too many deopt locals"))?;
     let n_stack = u32::try_from(stack.len())
         .map_err(|_| PyOverflowError::new_err("too many deopt stack slots"))?;
-    // SAFETY: Inputs are live Python objects and the C function consumes only their pointers synchronously.
+    // SAFETY: The caller guarantees live function/code and borrowed object pointers, a valid
+    // instruction boundary at/after _co_firsttraceable (not an inline cache), and locals/stack
+    // matching the initialized frame state at that boundary.
     let ptr = unsafe {
         v16_resume_frame(
             func.as_ptr(),
