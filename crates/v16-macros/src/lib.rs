@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Proc-macros generating single-source-of-truth IR enums/visitors and Python dict encoders.
+//! Proc-macro generating single-source-of-truth IR enums and exhaustive visitors.
 
 #![forbid(unsafe_code)]
 
@@ -7,7 +7,7 @@ use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
-use syn::{Data, DeriveInput, Fields, Ident, LitBool, Result, Token, Type, braced, parse_macro_input};
+use syn::{Ident, LitBool, Result, Token, Type, braced, parse_macro_input};
 
 struct OpField { name: Ident, ty: Type }
 struct OpSpec { name: Ident, fields: Vec<OpField>, may_run_python: bool }
@@ -101,32 +101,6 @@ pub fn define_ops(input: TokenStream) -> TokenStream {
             }
         }
         pub trait PrimVisitor { #( #methods )* }
-    }
-    .into()
-}
-
-/// Derives `ToPyDictFields` for a named-field struct without coupling IR crates to `pyo3-ffi`.
-#[proc_macro_derive(ToPyDict)]
-pub fn derive_to_py_dict(input: TokenStream) -> TokenStream {
-    let parsed = parse_macro_input!(input as DeriveInput);
-    let ident = &parsed.ident;
-    let Data::Struct(data) = &parsed.data else {
-        return syn::Error::new_spanned(ident, "ToPyDict only supports structs").to_compile_error().into();
-    };
-    let Fields::Named(fields) = &data.fields else {
-        return syn::Error::new_spanned(ident, "ToPyDict requires named fields").to_compile_error().into();
-    };
-    let emits = fields.named.iter().map(|f| {
-        let fname = f.ident.as_ref().expect("named field");
-        let key = fname.to_string();
-        quote! { emit(#key, v16_ir::PyFieldVal::from(self.#fname.clone())); }
-    });
-    quote! {
-        impl v16_ir::ToPyDictFields for #ident {
-            fn visit_py_fields(&self, emit: &mut dyn FnMut(&'static str, v16_ir::PyFieldVal)) {
-                #( #emits )*
-            }
-        }
     }
     .into()
 }

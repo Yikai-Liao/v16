@@ -151,6 +151,7 @@ pub(crate) enum RaInst {
     Jump(usize),
     BranchIf { then_bb: usize, else_bb: usize },
     Return,
+    ReturnPair,
     Deopt,
 }
 
@@ -212,7 +213,7 @@ impl RaFunc {
                     raw_preds[then_bb.index()] += 1;
                     raw_preds[else_bb.index()] += 1;
                 }
-                Terminator::Return(_) | Terminator::Deopt { .. } => {}
+                Terminator::Return(_) | Terminator::ReturnPair(..) | Terminator::Deopt { .. } => {}
             }
         }
         let mut insts = Vec::new();
@@ -311,6 +312,11 @@ impl RaFunc {
                     operands.push(vec![Operand::reg_use(vr(*v))]);
                     clobbers.push(PRegSet::empty());
                 }
+                Terminator::ReturnPair(a, b) => {
+                    insts.push(RaInst::ReturnPair);
+                    operands.push(vec![Operand::reg_use(vr(*a)), Operand::reg_use(vr(*b))]);
+                    clobbers.push(PRegSet::empty());
+                }
                 Terminator::Deopt { .. } => {
                     insts.push(RaInst::Deopt);
                     operands.push(Vec::new());
@@ -348,7 +354,7 @@ impl Function for RaFunc {
     fn block_succs(&self, b: Block) -> &[Block] { &self.blocks[b.index()].succs }
     fn block_preds(&self, b: Block) -> &[Block] { &self.blocks[b.index()].preds }
     fn block_params(&self, b: Block) -> &[VReg] { &self.blocks[b.index()].params }
-    fn is_ret(&self, i: Inst) -> bool { matches!(self.insts[i.index()], RaInst::Return | RaInst::Deopt) }
+    fn is_ret(&self, i: Inst) -> bool { matches!(self.insts[i.index()], RaInst::Return | RaInst::ReturnPair | RaInst::Deopt) }
     fn is_branch(&self, i: Inst) -> bool { matches!(self.insts[i.index()], RaInst::Jump(_) | RaInst::BranchIf { .. }) }
     fn branch_blockparams(&self, b: Block, _: Inst, succ_idx: usize) -> &[VReg] { &self.blocks[b.index()].edge_args[succ_idx] }
     fn inst_operands(&self, i: Inst) -> &[Operand] { &self.operands[i.index()] }

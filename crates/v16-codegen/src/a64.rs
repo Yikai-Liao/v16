@@ -143,14 +143,16 @@ pub(crate) fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi)
                             asm.cbnz(x16, labels[then_bb]);
                             asm.b(labels[else_bb]);
                         }
-                        RaInst::Return => {
-                            if let Some(p) = a[0].as_reg() && p.class() == RegClass::Float {
-                                asm.fmov(x16, d(p.hw_enc() as u32));
-                            } else {
-                                ld_i(&mut asm, a[0], x16, x17);
-                            }
+                        RaInst::Return | RaInst::ReturnPair => {
                             sp_mem_x(&mut asm, true, x17, out_off, x0);
-                            asm.str(x16, ptr(x17, 0));
+                            for (idx, &al) in a.iter().enumerate() {
+                                if let Some(p) = al.as_reg() && p.class() == RegClass::Float {
+                                    asm.fmov(x16, d(p.hw_enc() as u32));
+                                } else {
+                                    ld_i(&mut asm, al, x16, x0);
+                                }
+                                asm.str(x16, ptr(x17, (idx as i32) * 8));
+                            }
                             asm.mov(w(0), imm(i64::from(STATUS_OK)));
                             asm.b(epi_lbl);
                         }

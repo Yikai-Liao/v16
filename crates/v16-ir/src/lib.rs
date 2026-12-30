@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Pure Python-free multi-block SSA CFG IR, verifier, Python-exact reference oracle, and dict trait.
+//! Pure Python-free multi-block SSA CFG IR, verifier, and Python-exact reference oracle.
 
 #![forbid(unsafe_code)]
 
@@ -25,7 +25,7 @@ pub struct BlockId(u32);
 entity_impl!(BlockId);
 
 /// Primitive scalar value type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ValType { I64, F64, Bool }
 
 /// Typed runtime value for [`eval_reference`] and ABI bit conversion.
@@ -167,6 +167,7 @@ pub enum Terminator {
     Jump { target: BlockId, args: Vec<ValueId> },
     BranchIf { cond: ValueId, then_bb: BlockId, then_args: Vec<ValueId>, else_bb: BlockId, else_args: Vec<ValueId> },
     Return(ValueId),
+    ReturnPair(ValueId, ValueId),
     Deopt { reason: u32 },
 }
 
@@ -232,7 +233,7 @@ impl PrimGraph {
     pub fn op_names(&self) -> Vec<&'static str> {
         self.insts.values().map(|i| i.op.name()).chain(self.blocks.values().map(|b| match b.term {
             Terminator::Jump { .. } => "Jump", Terminator::BranchIf { .. } => "BranchIf",
-            Terminator::Return(_) => "Return", Terminator::Deopt { .. } => "Deopt",
+            Terminator::Return(_) => "Return", Terminator::ReturnPair(..) => "ReturnPair", Terminator::Deopt { .. } => "Deopt",
         })).collect()
     }
     pub fn format_ir(&self) -> Vec<String> {
@@ -254,6 +255,7 @@ impl PrimGraph {
                     cond.as_u32(), then_bb.as_u32(), fmt_args(then_args), else_bb.as_u32(), fmt_args(else_args)
                 ),
                 Terminator::Return(v) => format!("  return v{}", v.as_u32()),
+                Terminator::ReturnPair(a, b) => format!("  return (v{}, v{})", a.as_u32(), b.as_u32()),
                 Terminator::Deopt { reason } => format!("  deopt {reason}"),
             });
         }
@@ -331,7 +333,7 @@ fn term_succs(term: &Terminator) -> Vec<(BlockId, &[ValueId])> {
     match term {
         Terminator::Jump { target, args } => vec![(*target, args.as_slice())],
         Terminator::BranchIf { then_bb, then_args, else_bb, else_args, .. } => vec![(*then_bb, then_args.as_slice()), (*else_bb, else_args.as_slice())],
-        Terminator::Return(_) | Terminator::Deopt { .. } => vec![],
+        Terminator::Return(_) | Terminator::ReturnPair(..) | Terminator::Deopt { .. } => vec![],
     }
 }
 
@@ -341,7 +343,7 @@ pub fn verify_graph(graph: &PrimGraph) -> Result<(), VerifyErr> {
     if nb == 0 { return Err(VerifyErr::Empty); }
     if graph.entry.index() >= nb || !graph.blocks[graph.entry].params.is_empty() { return Err(VerifyErr::BadEntry); }
     let (mut preds, mut seen_inst, mut def_site) = (vec![Vec::new(); nb], BTreeSet::new(), BTreeMap::<ValueId, (BlockId, usize)>::new());
-    let mut ret_ty: Option<ValType> = None;
+    let mut ret_ty: Option<(ValType, Option<ValType>)> = None;
     let chk_val = |v: ValueId, exp: ValType| -> Result<(), VerifyErr> {
         let got = graph.value_types.get(v).copied().ok_or(VerifyErr::BadValue(v))?;
         if got != exp { return Err(VerifyErr::TypeMismatch { expected: exp, got }); }
@@ -381,7 +383,12 @@ pub fn verify_graph(graph: &PrimGraph) -> Result<(), VerifyErr> {
             Terminator::BranchIf { cond, .. } => chk_val(*cond, ValType::Bool)?,
             Terminator::Return(v) => {
                 let t = graph.value_types.get(*v).copied().ok_or(VerifyErr::BadValue(*v))?;
-                if ret_ty.replace(t).is_some_and(|prev| prev != t) { return Err(VerifyErr::ReturnTypeMismatch); }
+                if ret_ty.replace((t, None)).is_some_and(|prev| prev != (t, None)) { return Err(VerifyErr::ReturnTypeMismatch); }
+            }
+            Terminator::ReturnPair(a, b) => {
+                let ta = graph.value_types.get(*a).copied().ok_or(VerifyErr::BadValue(*a))?;
+                let tb = graph.value_types.get(*b).copied().ok_or(VerifyErr::BadValue(*b))?;
+                if ret_ty.replace((ta, Some(tb))).is_some_and(|prev| prev != (ta, Some(tb))) { return Err(VerifyErr::ReturnTypeMismatch); }
             }
             Terminator::Jump { .. } | Terminator::Deopt { .. } => {}
         }
@@ -445,6 +452,7 @@ pub fn verify_graph(graph: &PrimGraph) -> Result<(), VerifyErr> {
                 for &a in then_args.iter().chain(else_args) { chk_dom(bb, end, a)?; }
             }
             Terminator::Return(v) => chk_dom(bb, end, *v)?,
+            Terminator::ReturnPair(a, b) => { chk_dom(bb, end, *a)?; chk_dom(bb, end, *b)?; }
             Terminator::Deopt { .. } => {}
         }
     }
@@ -545,6 +553,7 @@ pub fn eval_reference(graph: &PrimGraph, args: &[Val], step_limit: usize) -> Res
                 if matches!(vals[cond.index()], Some(Val::Bool(true))) { (*then_bb, then_args) } else { (*else_bb, else_args) }
             }
             Terminator::Return(v) => return Ok(vals[v.index()].expect("defined")),
+            Terminator::ReturnPair(..) => return Err(EvalExit::Deopt(0)),
             Terminator::Deopt { reason } => return Err(EvalExit::Deopt(*reason)),
         };
         let snap: Vec<Val> = out_args.iter().map(|a| vals[a.index()].expect("defined")).collect();
@@ -552,15 +561,3 @@ pub fn eval_reference(graph: &PrimGraph, args: &[Val], step_limit: usize) -> Res
         cur = next;
     }
 }
-
-/// Python-independent scalar/list value emitted by `#[derive(ToPyDict)]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PyFieldVal {
-    Int(i64), UInt(u64), Bool(bool), Str(&'static str), String(String),
-    StrList(Vec<&'static str>), StringList(Vec<String>),
-}
-macro_rules! impl_py_from { ($($t:ty => $v:ident),* $(,)?) => { $(impl From<$t> for PyFieldVal { fn from(x: $t) -> Self { Self::$v(x) } })* }; }
-impl_py_from!(i64 => Int, u64 => UInt, bool => Bool, &'static str => Str, String => String, Vec<&'static str> => StrList, Vec<String> => StringList);
-
-/// Implemented by `#[derive(ToPyDict)]` so `v16-py` converts structs generically.
-pub trait ToPyDictFields { fn visit_py_fields(&self, emit: &mut dyn FnMut(&'static str, PyFieldVal)); }
