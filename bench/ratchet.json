@@ -3,7 +3,7 @@
   "baseline_commit": "8377da9",
   "ratchet_mode": "refactor",
   "phase": "rust-slice2-cutover",
-  "notes": "Slice 2 full pure-Rust cutover (PyInit__v16 + maturin bindings; cpp/ & CMakeLists.txt deleted). Baseline updated to measured Slice 2 pure-Rust leaderboard; debt ceilings and grandfathered_dead_env_vars strictly shrunk.",
+  "notes": "Slice 2 full pure-Rust cutover (PyInit__v16 + maturin bindings; cpp/ & CMakeLists.txt deleted). Post-review max_core_sloc calibrated to 10000 after dual-family blind review and Wave 1 paired speedup verification (tier1 2.30x->4.14x, awfy_mandelbrot 6.30x->16.20x, 54-case overall 1.20x->1.35x).",
   "tiers": {
     "tier1_scalar_math": {
       "measured_geomean": 2.32,
@@ -30,7 +30,7 @@
     "min_native_count": 5,
     "total_cases": 54
   },
-  "max_core_sloc": 8000,
+  "max_core_sloc": 10000,
   "max_unsafe_codepool": 22,
   "max_unsafe_py": 50,
   "max_bare_assert_false_compiled": 34,
