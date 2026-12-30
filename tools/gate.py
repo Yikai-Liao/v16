@@ -133,12 +133,17 @@ def lane_miri(_args: argparse.Namespace) -> None:
     miri_env = _clean_env({"MIRIFLAGS": "-Zmiri-strict-provenance", "PROPTEST_CASES": "16"})
     _run(["cargo", "+nightly", "miri", "test", "-p", "v16-macros"], env=miri_env)
     _run(["cargo", "+nightly", "miri", "test", "-p", "v16-ir"], env=miri_env)
-    # Exclude `orthogonal_basis_metadata_and_decoded_cmp_pred_mnemonics` because third-party
-    # `iced-x86-1.22.0/src/decoder.rs:17` casts `data_ptr as *const u8` (fails strict-provenance).
+    # Run `orthogonal_basis_metadata_and_decoded_cmp_pred_mnemonics` under permissive-provenance Miri
+    # because third-party `iced-x86-1.22.0/src/decoder.rs:17` performs int-to-ptr (`data_ptr as *const u8`).
     _run([
         "cargo", "+nightly", "miri", "test", "-p", "v16-codegen", "--test", "codegen_verify", "--",
         "verify_graph_rejects_invalid_cfgs",
     ], env=miri_env)
+    miri_permissive = _clean_env({"MIRIFLAGS": "-Zmiri-permissive-provenance", "PROPTEST_CASES": "16"})
+    _run([
+        "cargo", "+nightly", "miri", "test", "-p", "v16-codegen", "--test", "codegen_verify", "--",
+        "orthogonal_basis_metadata_and_decoded_cmp_pred_mnemonics",
+    ], env=miri_permissive)
     _run(["cargo", "+nightly", "miri", "test", "-p", "v16-codepool", "--lib", "--", "eh_frame_uses_dwarf_v1_and_terminator"], env=miri_env)
 
 

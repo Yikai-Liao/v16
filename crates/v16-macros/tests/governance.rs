@@ -414,20 +414,24 @@ impl<'ast> Visit<'ast> for AstAuditor<'_> {
     }
 }
 
-fn has_safety_comment_above(lines: &[&str], unsafe_line: usize, unsafe_col: usize) -> bool {
-    let cur = lines[unsafe_line];
-    let prefix = &cur[..unsafe_col];
-    if prefix.to_ascii_lowercase().contains("safety:") {
-        return true;
-    }
-    if prefix.trim_start().starts_with("#[") {
+fn has_safety_comment_above(
+    lines: &[&str],
+    unsafe_line: usize,
+    unsafe_col: usize,
+    allow_doc_safety: bool,
+) -> bool {
+    let prefix = lines[unsafe_line][..unsafe_col].trim_start();
+    if prefix.starts_with("#[") {
         return false;
     }
     let mut in_comment = false;
     for j in (0..unsafe_line).rev() {
         let t = lines[j].trim();
         if t.starts_with("//") {
-            if t.to_ascii_lowercase().contains("safety:") {
+            let lower = t.to_ascii_lowercase();
+            if lower.contains("safety:")
+                || (allow_doc_safety && t.starts_with("///") && lower.contains("# safety"))
+            {
                 return true;
             }
             in_comment = true;
@@ -443,8 +447,8 @@ fn has_safety_comment_above(lines: &[&str], unsafe_line: usize, unsafe_col: usiz
     false
 }
 
-/// Cross-platform `// SAFETY:` check over ALL `unsafe { ... }` blocks (including `#[cfg(macos/aarch64)]`),
-/// skipping `#[cfg(test)]` items while catching missing comments and intervening attributes.
+/// Cross-platform safety-comment check over ALL production `unsafe { ... }` blocks, `unsafe impl`,
+/// `unsafe fn`, and `unsafe trait` items (including `#[cfg(macos/aarch64)]`), skipping `#[cfg(test)]`.
 fn audit_unsafe_safety_comments(rel: &str, src: &str) -> Vec<String> {
     let lines: Vec<&str> = src.lines().collect();
     let b = src.as_bytes();
@@ -626,9 +630,42 @@ fn audit_unsafe_safety_comments(rel: &str, src: &str) -> Vec<String> {
             }
             if &src[start..k] == "unsafe" && skip_test_depth.is_none() && !pending_cfg_test {
                 let after = skip_ws_and_comments(k);
-                if b.get(after) == Some(&b'{') && !has_safety_comment_above(&lines, line, col) {
+                let mut kind_and_doc: Option<(&str, bool)> = None;
+                if b.get(after) == Some(&b'{') {
+                    kind_and_doc = Some(("`unsafe` block", false));
+                } else if b
+                    .get(after)
+                    .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+                {
+                    let mut e = after + 1;
+                    while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'_') {
+                        e += 1;
+                    }
+                    match &src[after..e] {
+                        "impl" => kind_and_doc = Some(("`unsafe impl`", false)),
+                        "fn" => kind_and_doc = Some(("`unsafe fn`", true)),
+                        "trait" => kind_and_doc = Some(("`unsafe trait`", true)),
+                        "extern" => {
+                            let mut p = skip_ws_and_comments(e);
+                            if b.get(p) == Some(&b'"') {
+                                p = skip_ws_and_comments(skip_string(p));
+                            }
+                            if src[p..].starts_with("fn")
+                                && !b
+                                    .get(p + 2)
+                                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                            {
+                                kind_and_doc = Some(("`unsafe extern fn`", true));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some((kind, allow_doc)) = kind_and_doc
+                    && !has_safety_comment_above(&lines, line, col, allow_doc)
+                {
                     errs.push(format!(
-                        "{rel}:{}: undocumented `unsafe` block missing adjacent `// SAFETY:` comment",
+                        "{rel}:{}: undocumented {kind} missing adjacent safety comment",
                         line + 1
                     ));
                 }
@@ -980,12 +1017,23 @@ fn adversarial_catches_cross_platform_undocumented_unsafe_blocks() {
         "    #[allow(clippy::disallowed_methods, reason = \"x\")]\n",
         "    let _p = unsafe { mmap() };\n",
         "}\n",
+        "fn block_comment_bypass() {\n",
+        "    let _ = /* SAFETY: fake */ unsafe { foo() };\n",
+        "}\n",
+        "fn string_literal_bypass() {\n",
+        "    let _ = \"SAFETY:\"; unsafe { foo() }\n",
+        "}\n",
+        "#[cfg(target_os = \"macos\")]\n",
+        "unsafe impl Send for Foo {}\n",
+        "#[cfg(target_arch = \"aarch64\")]\n",
+        "pub unsafe fn undoc_fn() {}\n",
+        "pub unsafe extern \"C\" fn undoc_extern_fn() {}\n",
     );
     let errs = audit_unsafe_safety_comments("crates/v16-codepool/src/os_wx.rs", bad);
     assert_eq!(
         errs.len(),
-        3,
-        "expected 3 undocumented unsafe errors: {errs:?}"
+        8,
+        "expected 8 undocumented unsafe errors: {errs:?}"
     );
 
     let good = concat!(
@@ -999,9 +1047,15 @@ fn adversarial_catches_cross_platform_undocumented_unsafe_blocks() {
         "    };\n",
         "    let _s = \"unsafe { not_code }\";\n",
         "}\n",
+        "// SAFETY: immutable RX mapping\n",
+        "unsafe impl Send for Foo {}\n",
+        "/// # Safety\n",
+        "/// Caller ensures pointer is valid.\n",
+        "pub unsafe fn doc_fn() {}\n",
         "#[cfg(test)]\n",
         "mod tests {\n",
         "    fn test_only() { unsafe { foo(); } }\n",
+        "    unsafe impl Sync for Foo {}\n",
         "}\n",
     );
     let ok_errs = audit_unsafe_safety_comments("crates/v16-codepool/src/os_wx.rs", good);

@@ -410,6 +410,8 @@ static PyObject *vectorcall_trampoline(
                         return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(
                             func, args, nargsf, kwnames, st
                         );
+                    /* GIL-serialized single writer (#ifndef Py_GIL_DISABLED): relaxed atomic R/W
+                     * avoids C11/Rust data-race UB with AtomicU64 readers without hot LOCK XADD. */
                     atomic_store_explicit(
                         &slot->counters[0],
                         atomic_load_explicit(&slot->counters[0], memory_order_relaxed) + 1u,
