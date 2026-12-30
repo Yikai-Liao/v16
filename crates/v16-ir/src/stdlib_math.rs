@@ -142,7 +142,9 @@ impl Math2 {
     }
 }
 
-/// Bit-exact 0-ULP port of CPython 3.15 `Modules/mathmodule.c::vector_norm` for 2 args.
+/// Error-free square decomposition; callers keep `a` finite normal in `[2^-430, 2^401]`
+/// (fast path) or `[2^-29, sqrt(2)]` (scaled slow path), so neither `SPLIT * a`
+/// nor `lo * lo` can overflow or underflow.
 #[inline(always)]
 fn two_sq(a: f64) -> (f64, f64) {
     const SPLIT: f64 = 134_217_729.0;
@@ -154,7 +156,45 @@ fn two_sq(a: f64) -> (f64, f64) {
     (sq, err)
 }
 
+/// Bit-exact 0-ULP port of CPython 3.15 `Modules/mathmodule.c::vector_norm` for 2 args.
+#[inline]
 pub fn py_hypot_f64(x: f64, y: f64) -> f64 {
+    let (bx, by) = (
+        x.to_bits() & 0x7FFF_FFFF_FFFF_FFFF,
+        y.to_bits() & 0x7FFF_FFFF_FFFF_FFFF,
+    );
+    let (bmax, bmin) = if bx >= by { (bx, by) } else { (by, bx) };
+    if bmax.wrapping_sub(0x26F0_0000_0000_0000) < 0x3200_0000_0000_0000 {
+        if bmax - bmin >= (28u64 << 52) {
+            return f64::from_bits(bmax);
+        }
+        let a = f64::from_bits(bmax);
+        let b = f64::from_bits(bmin);
+        let (sa, ea) = two_sq(a);
+        let (sb, eb) = two_sq(b);
+        let s = sa + sb;
+        let lo = ((sa - s) + sb) + (ea + eb);
+        let h = (s + lo).sqrt();
+        let (h2, h2_err) = two_sq(h);
+        let d = (s - h2) + (lo - h2_err);
+        let hb = h.to_bits();
+        let ulp = f64::from_bits((hb & 0x7FF0_0000_0000_0000) - (52u64 << 52));
+        let limit = if (hb & 0x000F_FFFF_FFFF_FFFF) == 0 {
+            0.45
+        } else {
+            0.95
+        };
+        if d.abs() < h * (limit * ulp) {
+            return h;
+        }
+        return py_hypot_slow(a, b);
+    }
+    py_hypot_slow(x, y)
+}
+
+#[cold]
+#[inline(never)]
+fn py_hypot_slow(x: f64, y: f64) -> f64 {
     let (ax, ay) = (x.abs(), y.abs());
     if ax.is_infinite() || ay.is_infinite() {
         return f64::INFINITY;
@@ -168,7 +208,15 @@ pub fn py_hypot_f64(x: f64, y: f64) -> f64 {
     }
     if max_v < f64::MIN_POSITIVE {
         let up = f64::from_bits((1023u64 + 1022) << 52);
-        return py_hypot_f64(ax * up, ay * up) * f64::MIN_POSITIVE;
+        return py_hypot_slow(ax * up, ay * up) * f64::MIN_POSITIVE;
+    }
+    let (bmax, bmin) = if ax.to_bits() >= ay.to_bits() {
+        (ax.to_bits(), ay.to_bits())
+    } else {
+        (ay.to_bits(), ax.to_bits())
+    };
+    if bmax - bmin >= (28u64 << 52) {
+        return f64::from_bits(bmax);
     }
     let e = ((max_v.to_bits() >> 52) as i32) - 1022;
     let ne = -e;
