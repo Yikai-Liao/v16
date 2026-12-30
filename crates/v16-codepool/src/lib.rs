@@ -11,6 +11,9 @@
 )]
 #![deny(clippy::undocumented_unsafe_blocks, clippy::wildcard_enum_match_arm)]
 
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("V16 requires a 64-bit target");
+
 mod eh_frame;
 mod os_wx;
 mod sym_table;
@@ -19,8 +22,9 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub use eh_frame::{PrologueCfi, SavedReg, build_eh_frame_bytes};
+pub use eh_frame::build_eh_frame_bytes;
 pub use sym_table::{PcLoc, SymRecord, SymSpec, SymTable};
+pub use v16_ir::{PrologueCfi, SavedReg};
 
 use eh_frame::RegisteredEhFrame;
 use os_wx::WxMapping;

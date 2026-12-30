@@ -11,11 +11,11 @@ asmkit-rs.workspace = true
 exarmo-aarch64.workspace = true
 iced-x86.workspace = true
 regalloc2.workspace = true
-v16-codepool = { path = "../v16-codepool" }
 v16-ir = { path = "../v16-ir" }
 
 [dev-dependencies]
 proptest.workspace = true
+v16-codepool = { path = "../v16-codepool" }
 
 [lints]
 workspace = true

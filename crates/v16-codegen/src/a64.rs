@@ -6,16 +6,15 @@ use exarmo_aarch64::disassemble as a64_disassemble;
 use regalloc2::{
     Allocation, Block, Edit, Function, InstOrEdit, MachineEnv, Output, PReg, PRegSet, RegClass,
 };
-use v16_codepool::{PrologueCfi, SavedReg};
-use v16_ir::{BinaryOp, CmpPred, ConstVal, Math1, Math2, PrimOp, UnaryOp, ValType};
+use v16_ir::{BinaryOp, CmpPred, ConstVal, Math1, Math2, PrimOp, PrologueCfi, SavedReg, UnaryOp, ValType};
 
-use crate::isa::{CodegenError, TargetArch, TargetIsa};
-use crate::ra::{RaFunc, RaInst, preg_set, used_callee_saves};
-use crate::{
+use crate::abi::{
     LIBM_FLOORDIV_OFF, LIBM_HYPOT_OFF, LIBM_MOD_OFF, RT_CLEAN_EVAL_BREAKER_OFF,
     RT_EVAL_BREAKER_PTR_OFF, RT_LIBM_TABLE_OFF, STATUS_DEOPT, STATUS_OK, STATUS_SAFEPOINT,
     libm1_offset,
 };
+use crate::isa::{CodegenError, TargetArch, TargetIsa};
+use crate::ra::{RaFunc, RaInst, preg_set, used_callee_saves};
 
 /// `aarch64` AAPCS64 backend implementing [`TargetIsa`].
 pub struct AArch64;
@@ -58,6 +57,10 @@ impl TargetIsa for AArch64 {
             set.add(PReg::new(usize::from(r), RegClass::Float));
         }
         set
+    }
+
+    fn fp_call_regs() -> (PReg, PReg) {
+        (PReg::new(0, RegClass::Float), PReg::new(1, RegClass::Float))
     }
 
     fn emit_function(

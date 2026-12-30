@@ -5,9 +5,7 @@ use regalloc2::{
     Allocation, Block, Edit, Function, Inst, InstRange, Operand, Output, PReg, PRegSet, RegClass,
     RegallocOptions, VReg,
 };
-use v16_ir::{
-    BinaryOp, BlockId, EntityRef, PrimGraph, PrimOp, Terminator, UnaryOp, ValType, ValueId,
-};
+use v16_ir::{BlockId, EntityRef, PrimGraph, PrimOp, Terminator, UnaryOp, ValType, ValueId};
 
 use crate::isa::{CodegenError, TargetIsa};
 
@@ -65,11 +63,11 @@ fn op_operand_type(graph: &PrimGraph, op: PrimOp, res: Option<(ValueId, ValType)
 }
 
 impl RaFunc {
-    fn from_graph(graph: &PrimGraph, call_clobbers: PRegSet) -> Self {
+    fn from_graph<I: TargetIsa>(graph: &PrimGraph) -> Self {
         let nb = graph.blocks.len();
         let vr = |v: ValueId| VReg::new(v.index(), reg_class(graph.value_types[v]));
-        let fp0 = PReg::new(0, RegClass::Float);
-        let fp1 = PReg::new(1, RegClass::Float);
+        let (fp0, fp1) = I::fp_call_regs();
+        let call_clobbers = I::call_clobbers();
 
         let mut raw_preds = vec![0usize; nb];
         for blk in graph.blocks.values() {
@@ -125,11 +123,9 @@ impl RaFunc {
                         ops.push(Operand::reg_def(vr(dst)));
                         ops.push(Operand::reg_use(vr(val)));
                     }
-                    PrimOp::Binary { op: bop, lhs, rhs } => {
+                    PrimOp::Binary { lhs, rhs, .. } => {
                         let (dst, _) = res.expect("binary result");
-                        let calls_rt = op_ty == ValType::F64
-                            && matches!(bop, BinaryOp::Math(_) | BinaryOp::FloorDiv | BinaryOp::Mod);
-                        if calls_rt {
+                        if I::calls_runtime(op, op_ty) {
                             ops.push(Operand::reg_fixed_def(vr(dst), fp0));
                             ops.push(Operand::reg_fixed_use(vr(lhs), fp0));
                             ops.push(Operand::reg_fixed_use(vr(rhs), fp1));
@@ -278,7 +274,7 @@ pub(crate) fn used_callee_saves(out: &Output, ids: &[u8]) -> Vec<u8> {
 pub(crate) fn allocate_and_verify<I: TargetIsa>(
     graph: &PrimGraph,
 ) -> Result<(RaFunc, Output), CodegenError> {
-    let func = RaFunc::from_graph(graph, I::call_clobbers());
+    let func = RaFunc::from_graph::<I>(graph);
     let env = I::machine_env();
     let out = regalloc2::run(&func, &env, &RegallocOptions::default())
         .map_err(|e| CodegenError(format!("regalloc2 failed: {e:?}")))?;

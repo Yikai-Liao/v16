@@ -4,11 +4,12 @@
 use std::cell::Cell;
 use std::ffi::c_int;
 use std::marker::PhantomData;
+use std::mem::{offset_of, size_of};
 use std::ops::{Deref, DerefMut};
 use std::ptr;
 use std::sync::OnceLock;
 
-use pyo3::Python;
+use pyo3::{Bound, PyAny, Python};
 use pyo3::ffi;
 
 pub const CAP_FREE_THREADED: u64 = 1 << 0;
@@ -72,6 +73,28 @@ impl Default for RawCodeMeta {
     }
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct FieldLayout {
+    offset: usize,
+    size: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct RawFnInfo {
+    code: *mut ffi::PyObject,
+    globals: *mut ffi::PyObject,
+    builtins: *mut ffi::PyObject,
+    is_plain: i32,
+}
+
+impl Default for RawFnInfo {
+    fn default() -> Self {
+        Self { code: ptr::null_mut(), globals: ptr::null_mut(), builtins: ptr::null_mut(), is_plain: 0 }
+    }
+}
+
 pub type VectorcallFn = Option<ffi::vectorcallfunc>;
 
 pub const FUNC_EV_CREATE: u32 = 0;
@@ -80,10 +103,11 @@ pub const FUNC_EV_INVALIDATE: u32 = 2;
 pub const DICT_EV_DEALLOCATED: u32 = 1;
 
 pub type FuncEventCb = extern "C" fn(u32, *mut ffi::PyObject);
-pub type DictEventCb = extern "C" fn(u32, *mut ffi::PyObject);
+pub type DictEventCb = extern "C" fn(u32, *mut ffi::PyObject, *mut ffi::PyObject);
 
 unsafe extern "C" {
     fn v16_init_island_state() -> c_int;
+    fn v16_abi_field_layouts(out: *mut FieldLayout, cap: usize) -> usize;
     fn v16_code_meta(code: *mut ffi::PyObject, out: *mut RawCodeMeta) -> c_int;
     fn v16_decode_instr(units: *const u16, len: usize, ip: *mut usize, out: *mut RawDecodedInstr) -> c_int;
     fn v16_current_eval_breaker_addr() -> *const usize;
@@ -97,12 +121,16 @@ unsafe extern "C" {
     fn v16_fn_get_vectorcall(func: *mut ffi::PyObject) -> VectorcallFn;
     fn v16_fn_stock_vectorcall() -> VectorcallFn;
     fn v16_fn_set_vectorcall(func: *mut ffi::PyObject, vc: VectorcallFn);
-    fn v16_fn_globals(func: *mut ffi::PyObject) -> *mut ffi::PyObject;
-    fn v16_fn_builtins(func: *mut ffi::PyObject) -> *mut ffi::PyObject;
+    fn v16_fn_snapshot(func: *mut ffi::PyObject, out: *mut RawFnInfo) -> c_int;
     fn v16_fn_is_plain(func: *mut ffi::PyObject) -> c_int;
-    fn v16_register_func_watcher(cb: FuncEventCb) -> c_int;
-    fn v16_register_dict_watcher(cb: DictEventCb) -> c_int;
+    fn v16_register_watchers(
+        fcb: FuncEventCb,
+        dcb: DictEventCb,
+        func_id: *mut c_int,
+        dict_id: *mut c_int,
+    ) -> c_int;
     fn v16_watch_dict(watcher_id: c_int, dict: *mut ffi::PyObject) -> c_int;
+    fn v16_dict_key_ascii(key: *mut ffi::PyObject, ptr: *mut *const u8, len: *mut usize) -> u32;
     fn v16_is_builtin_range(obj: *mut ffi::PyObject) -> c_int;
     fn v16_is_builtin_int(obj: *mut ffi::PyObject) -> c_int;
     fn v16_is_builtin_float(obj: *mut ffi::PyObject) -> c_int;
@@ -145,6 +173,20 @@ macro_rules! ffi_guard {
     };
 }
 
+/// Guard catching Rust panics inside watcher callbacks (incl. `tp_dealloc`) without setting `PyErr`.
+#[macro_export]
+macro_rules! ffi_guard_no_err {
+    ($fallback:expr, $body:expr) => {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $body)) {
+            Ok(v) => v,
+            Err(payload) => {
+                drop(payload);
+                $fallback
+            }
+        }
+    };
+}
+
 pub fn report_ffi_panic(payload: Box<dyn std::any::Any + Send>) {
     assert_unlocked();
     let msg = payload
@@ -157,16 +199,70 @@ pub fn report_ffi_panic(payload: Box<dyn std::any::Any + Send>) {
     unsafe { ffi::PyErr_SetString(ffi::PyExc_RuntimeError, cmsg.as_ptr()) };
 }
 
-/// Initialize the C island once outside locks and verify `V16AbiLayout` struct size parity.
+fn verify_abi_field_layouts() {
+    let expected: [(&str, usize, usize); 40] = [
+        ("V16AbiLayout", 0, size_of::<V16AbiLayout>()),
+        ("V16AbiLayout.py_major", offset_of!(V16AbiLayout, py_major), size_of::<u32>()),
+        ("V16AbiLayout.py_minor", offset_of!(V16AbiLayout, py_minor), size_of::<u32>()),
+        ("V16AbiLayout.struct_size", offset_of!(V16AbiLayout, struct_size), size_of::<usize>()),
+        ("V16AbiLayout.caps", offset_of!(V16AbiLayout, caps), size_of::<u64>()),
+        ("V16AbiLayout.iter_stack_slots", offset_of!(V16AbiLayout, iter_stack_slots), size_of::<u32>()),
+        ("V16AbiLayout.is_free_threaded", offset_of!(V16AbiLayout, is_free_threaded), size_of::<u32>()),
+        ("V16AbiLayout.pyobject_size", offset_of!(V16AbiLayout, pyobject_size), size_of::<usize>()),
+        ("V16AbiLayout.ob_type_off", offset_of!(V16AbiLayout, ob_type_off), size_of::<usize>()),
+        ("V16AbiLayout.ob_tid_off", offset_of!(V16AbiLayout, ob_tid_off), size_of::<usize>()),
+        ("V16AbiLayout.ob_ref_local_off", offset_of!(V16AbiLayout, ob_ref_local_off), size_of::<usize>()),
+        ("V16AbiLayout.ob_ref_shared_off", offset_of!(V16AbiLayout, ob_ref_shared_off), size_of::<usize>()),
+        ("V16AbiLayout.pyfloat_fval_off", offset_of!(V16AbiLayout, pyfloat_fval_off), size_of::<usize>()),
+        ("V16AbiLayout.codeunit_size", offset_of!(V16AbiLayout, codeunit_size), size_of::<usize>()),
+        ("V16AbiLayout.pycode_size", offset_of!(V16AbiLayout, pycode_size), size_of::<usize>()),
+        ("V16AbiLayout.pydictv_valid_off", offset_of!(V16AbiLayout, pydictv_valid_off), size_of::<usize>()),
+        ("V16AbiLayout.pydictv_values_off", offset_of!(V16AbiLayout, pydictv_values_off), size_of::<usize>()),
+        ("V16AbiLayout.eval_breaker_off", offset_of!(V16AbiLayout, eval_breaker_off), size_of::<usize>()),
+        ("V16CodeMeta", 0, size_of::<RawCodeMeta>()),
+        ("V16CodeMeta.argcount", offset_of!(RawCodeMeta, argcount), size_of::<i32>()),
+        ("V16CodeMeta.kwonlyargcount", offset_of!(RawCodeMeta, kwonlyargcount), size_of::<i32>()),
+        ("V16CodeMeta.nlocals", offset_of!(RawCodeMeta, nlocals), size_of::<i32>()),
+        ("V16CodeMeta.flags", offset_of!(RawCodeMeta, flags), size_of::<i32>()),
+        ("V16CodeMeta.code_len", offset_of!(RawCodeMeta, code_len), size_of::<usize>()),
+        ("V16CodeMeta.units", offset_of!(RawCodeMeta, units), size_of::<*const u16>()),
+        ("V16CodeMeta.consts", offset_of!(RawCodeMeta, consts), size_of::<*mut ffi::PyObject>()),
+        ("V16CodeMeta.names", offset_of!(RawCodeMeta, names), size_of::<*mut ffi::PyObject>()),
+        ("V16DecodedInstr", 0, size_of::<RawDecodedInstr>()),
+        ("V16DecodedInstr.op", offset_of!(RawDecodedInstr, op), size_of::<u32>()),
+        ("V16DecodedInstr.offset", offset_of!(RawDecodedInstr, offset), size_of::<u32>()),
+        ("V16DecodedInstr.next_ip", offset_of!(RawDecodedInstr, next_ip), size_of::<u32>()),
+        ("V16DecodedInstr.arg", offset_of!(RawDecodedInstr, arg), size_of::<u32>()),
+        ("V16DecodedInstr.aux", offset_of!(RawDecodedInstr, aux), size_of::<u32>()),
+        ("V16DecodedInstr.target", offset_of!(RawDecodedInstr, target), size_of::<u32>()),
+        ("V16DecodedInstr.obj_const", offset_of!(RawDecodedInstr, obj_const), size_of::<*mut ffi::PyObject>()),
+        ("V16FnInfo", 0, size_of::<RawFnInfo>()),
+        ("V16FnInfo.code", offset_of!(RawFnInfo, code), size_of::<*mut ffi::PyObject>()),
+        ("V16FnInfo.globals", offset_of!(RawFnInfo, globals), size_of::<*mut ffi::PyObject>()),
+        ("V16FnInfo.builtins", offset_of!(RawFnInfo, builtins), size_of::<*mut ffi::PyObject>()),
+        ("V16FnInfo.is_plain", offset_of!(RawFnInfo, is_plain), size_of::<i32>()),
+    ];
+    let mut actual = [FieldLayout::default(); 40];
+    // SAFETY: `actual` holds `expected.len()` writable `FieldLayout` entries.
+    let count = unsafe { v16_abi_field_layouts(actual.as_mut_ptr(), actual.len()) };
+    assert_eq!(count, expected.len(), "C/Rust ABI layout entry count mismatch");
+    for ((name, exp_off, exp_sz), got) in expected.into_iter().zip(actual) {
+        assert_eq!(got.offset, exp_off, "ABI offset mismatch for {name}");
+        assert_eq!(got.size, exp_sz, "ABI size mismatch for {name}");
+    }
+}
+
+/// Initialize the C island once outside locks and verify field-by-field C/Rust ABI parity.
 pub fn init() {
     assert_unlocked();
     // SAFETY: Lock-free idempotent initializer called with an active interpreter.
     let rc = unsafe { v16_init_island_state() };
     assert_eq!(rc, 0, "v16_init_island_state failed");
+    verify_abi_field_layouts();
     let layout = abi_layout();
     assert_eq!(
         layout.struct_size,
-        std::mem::size_of::<V16AbiLayout>(),
+        size_of::<V16AbiLayout>(),
         "V16AbiLayout struct_size mismatch between C header and Rust"
     );
     let known_caps = CAP_FREE_THREADED | CAP_PEP669_MONITORING | CAP_TYPE_WATCHER | CAP_EVAL_BREAKER_POLL;
@@ -460,25 +556,54 @@ pub fn fn_set_vectorcall(func: *mut ffi::PyObject, vc: VectorcallFn) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinType { Range, Int, Float }
 
-/// Snapshot of a `PyFunctionObject`'s core borrowed pointers and plainness.
-#[derive(Debug, Clone, Copy)]
-pub struct FnInfo {
-    pub code: *mut ffi::PyObject,
-    pub globals: *mut ffi::PyObject,
-    pub builtins: *mut ffi::PyObject,
+/// Owned snapshot of a `PyFunctionObject`'s core fields captured under critical section.
+pub struct FnInfo<'py> {
+    pub code: Option<Bound<'py, PyAny>>,
+    pub globals: Option<Bound<'py, PyAny>>,
+    pub builtins: Option<Bound<'py, PyAny>>,
     pub is_plain: bool,
 }
 
 #[inline]
-pub fn fn_info(func: *mut ffi::PyObject) -> FnInfo {
-    // SAFETY: Caller passes a live `PyFunctionObject*`; C helpers re-check `PyFunction_Check`.
+pub fn fn_info<'py>(py: Python<'py>, func: *mut ffi::PyObject) -> FnInfo<'py> {
+    assert_unlocked();
+    let mut raw = RawFnInfo::default();
+    // SAFETY: `v16_fn_snapshot` checks `PyFunction_Check`, takes a critical section on 3.15t,
+    // and returns owned strong refs adopted immediately into `Bound<'py, PyAny>`.
     unsafe {
-        FnInfo {
-            code: ffi::PyFunction_GetCode(func),
-            globals: v16_fn_globals(func),
-            builtins: v16_fn_builtins(func),
-            is_plain: v16_fn_is_plain(func) != 0,
+        if v16_fn_snapshot(func, &mut raw) == 0 {
+            return FnInfo { code: None, globals: None, builtins: None, is_plain: false };
         }
+        FnInfo {
+            code: Bound::from_owned_ptr_or_opt(py, raw.code),
+            globals: Bound::from_owned_ptr_or_opt(py, raw.globals),
+            builtins: Bound::from_owned_ptr_or_opt(py, raw.builtins),
+            is_plain: raw.is_plain != 0,
+        }
+    }
+}
+
+/// Zero-alloc classification of a dict watcher key without invoking Python code.
+pub enum DictKeyKind<'a> {
+    Wildcard,
+    Ascii(&'a [u8]),
+    NonAsciiExact,
+}
+
+#[inline]
+pub fn classify_dict_key<'a>(key: *mut ffi::PyObject) -> DictKeyKind<'a> {
+    let mut ptr: *const u8 = ptr::null();
+    let mut len: usize = 0;
+    // SAFETY: `v16_dict_key_ascii` accepts NULL, checks `PyUnicode_CheckExact`/`IS_ASCII`,
+    // and returns borrowed read-only bytes valid for the lifetime of `key`.
+    let kind = unsafe { v16_dict_key_ascii(key, &mut ptr, &mut len) };
+    match kind {
+        1 if !ptr.is_null() => {
+            // SAFETY: Valid exact ASCII unicode internal buffer of length `len`.
+            DictKeyKind::Ascii(unsafe { std::slice::from_raw_parts(ptr, len) })
+        }
+        2 => DictKeyKind::NonAsciiExact,
+        _ => DictKeyKind::Wildcard,
     }
 }
 
@@ -531,17 +656,12 @@ pub fn py_is_none(obj: *mut ffi::PyObject) -> bool {
 }
 
 #[inline]
-pub fn register_func_watcher(cb: FuncEventCb) -> i32 {
+pub fn register_watchers(fcb: FuncEventCb, dcb: DictEventCb) -> Result<(i32, i32), i32> {
     assert_unlocked();
-    // SAFETY: Registers process-wide normalized watcher callback outside locks.
-    unsafe { v16_register_func_watcher(cb) }
-}
-
-#[inline]
-pub fn register_dict_watcher(cb: DictEventCb) -> i32 {
-    assert_unlocked();
-    // SAFETY: Registers process-wide normalized dict watcher callback outside locks.
-    unsafe { v16_register_dict_watcher(cb) }
+    let (mut func_id, mut dict_id) = (-1 as c_int, -1 as c_int);
+    // SAFETY: Atomically registers process-wide normalized watcher callbacks outside locks.
+    let rc = unsafe { v16_register_watchers(fcb, dcb, &mut func_id, &mut dict_id) };
+    if rc == 0 { Ok((func_id, dict_id)) } else { Err(rc) }
 }
 
 #[inline]

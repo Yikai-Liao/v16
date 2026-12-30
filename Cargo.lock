@@ -690,6 +690,7 @@ version = "0.1.0"
 dependencies = [
  "gimli",
  "libc",
+ "v16-ir",
 ]
 
 [[package]]

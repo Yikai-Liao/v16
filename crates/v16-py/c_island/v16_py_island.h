@@ -2,7 +2,7 @@
 #ifndef V16_PY_ISLAND_H
 #define V16_PY_ISLAND_H
 
-// Pure C11 cross-version boundary over CPython 3.12-3.15 / 3.13t-3.15t internals.
+// Pure C11 cross-version boundary: CPython 3.15 / 3.15t implemented; 3.12-3.14 extension contract.
 // Exactly one minor-version file (e.g. py315.c) is compiled with -DPy_BUILD_CORE=1.
 
 // Python.h must precede standard C headers so pyconfig.h feature macros apply first.
@@ -40,6 +40,11 @@ typedef struct V16AbiLayout {
     size_t   pydictv_values_off;
     size_t   eval_breaker_off;
 } V16AbiLayout;
+
+typedef struct V16FieldLayout {
+    size_t offset;
+    size_t size;
+} V16FieldLayout;
 
 typedef enum V16BinOp {
     V16_BIN_ADD = 0,
@@ -123,8 +128,18 @@ typedef struct V16CodeMeta {
     PyObject       *names;  // borrowed tuple
 } V16CodeMeta;
 
+typedef struct V16FnInfo {
+    PyObject *code;     // owned strong ref (Py_XNewRef), or NULL
+    PyObject *globals;  // owned strong ref (Py_XNewRef), or NULL
+    PyObject *builtins; // owned strong ref (Py_XNewRef), or NULL
+    int32_t   is_plain;
+} V16FnInfo;
+
 // One-time lock-free initializer called at module init (outside any lock).
 int v16_init_island_state(void);
+
+// Export {offsetof, sizeof} for V16AbiLayout, V16CodeMeta, V16DecodedInstr, and V16FnInfo.
+size_t v16_abi_field_layouts(V16FieldLayout *out, size_t cap);
 
 // Fill metadata and raw code-unit stream pointer for a PyCodeObject. Returns 1 on hit, 0 on miss.
 int v16_code_meta(PyObject *code, V16CodeMeta *out);
@@ -161,8 +176,7 @@ int v16_unbox_f64_exact(PyObject *obj, double *out);
 vectorcallfunc v16_fn_get_vectorcall(PyObject *fn);
 vectorcallfunc v16_fn_stock_vectorcall(void);
 void v16_fn_set_vectorcall(PyObject *fn, vectorcallfunc vc);
-PyObject *v16_fn_globals(PyObject *fn);
-PyObject *v16_fn_builtins(PyObject *fn);
+int v16_fn_snapshot(PyObject *fn, V16FnInfo *out);
 int v16_fn_is_plain(PyObject *fn);
 
 // Normalized watcher events isolating enum discriminants from Rust.
@@ -173,13 +187,17 @@ int v16_fn_is_plain(PyObject *fn);
 #define V16_DICT_EV_MUTATED      0u
 #define V16_DICT_EV_DEALLOCATED  1u
 
-typedef void (*V16FuncEventCb)(uint32_t event, PyObject *func);
-typedef void (*V16DictEventCb)(uint32_t event, PyObject *dict);
+#define V16_KEY_WILDCARD        0u
+#define V16_KEY_ASCII           1u
+#define V16_KEY_NON_ASCII_EXACT 2u
 
-// Register process-wide function and dict watchers forwarding normalized events.
-int v16_register_func_watcher(V16FuncEventCb cb);
-int v16_register_dict_watcher(V16DictEventCb cb);
+typedef void (*V16FuncEventCb)(uint32_t event, PyObject *func);
+typedef void (*V16DictEventCb)(uint32_t event, PyObject *dict, PyObject *key);
+
+// Atomically register process-wide dict and function watchers (cleans up on partial failure).
+int v16_register_watchers(V16FuncEventCb fcb, V16DictEventCb dcb, int *func_id, int *dict_id);
 int v16_watch_dict(int watcher_id, PyObject *dict);
+uint32_t v16_dict_key_ascii(PyObject *key, const uint8_t **ptr, size_t *len);
 
 // Exact builtin type identity checks without string matching.
 int v16_is_builtin_range(PyObject *obj);

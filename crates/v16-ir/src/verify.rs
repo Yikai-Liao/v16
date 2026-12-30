@@ -134,6 +134,48 @@ pub fn verify_graph(graph: &PrimGraph) -> Result<(), VerifyErr> {
     }
 
     // Reachability DFS + reverse post-order for Cooper-Harvey-Kennedy dominators.
+    let idom = compute_idom(graph, &preds)?;
+    let chk_dom = |use_bb: BlockId, use_pos: usize, val: ValueId| -> Result<(), VerifyErr> {
+        let &(def_bb, def_pos) = def_site.get(&val).ok_or(VerifyErr::BadValue(val))?;
+        let ok = if def_bb == use_bb {
+            def_pos < use_pos
+        } else {
+            strictly_dom(&idom, def_bb.index(), use_bb.index())
+        };
+        if ok { Ok(()) } else { Err(VerifyErr::NotDominated { use_bb, val }) }
+    };
+    for (bb, blk) in graph.blocks.iter() {
+        for (idx, &iid) in blk.insts.iter().enumerate() {
+            for v in graph.insts[iid].op.uses().into_iter().flatten() {
+                chk_dom(bb, idx + 1, v)?;
+            }
+        }
+        let end = blk.insts.len() + 1;
+        match &blk.term {
+            Terminator::Jump { args, .. } => {
+                for &a in args {
+                    chk_dom(bb, end, a)?;
+                }
+            }
+            Terminator::BranchIf { cond, then_args, else_args, .. } => {
+                chk_dom(bb, end, *cond)?;
+                for &a in then_args.iter().chain(else_args) {
+                    chk_dom(bb, end, a)?;
+                }
+            }
+            Terminator::Return(v) => chk_dom(bb, end, *v)?,
+            Terminator::ReturnPair(a, b) => {
+                chk_dom(bb, end, *a)?;
+                chk_dom(bb, end, *b)?;
+            }
+            Terminator::Deopt { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+fn compute_idom(graph: &PrimGraph, preds: &[Vec<usize>]) -> Result<Vec<usize>, VerifyErr> {
+    let nb = graph.blocks.len();
     let (mut visited, mut post) = (vec![false; nb], Vec::with_capacity(nb));
     fn dfs(b: usize, g: &PrimGraph, vis: &mut [bool], post: &mut Vec<usize>) {
         if vis[b] {
@@ -189,52 +231,71 @@ pub fn verify_graph(graph: &PrimGraph) -> Result<(), VerifyErr> {
             }
         }
     }
-    let strictly_dom = |def_b: usize, use_b: usize| {
-        let mut cur = use_b;
-        while cur != def_b {
-            let next = idom[cur];
-            if next == cur {
-                return false;
-            }
-            cur = next;
+    Ok(idom)
+}
+
+fn strictly_dom(idom: &[usize], def_b: usize, use_b: usize) -> bool {
+    let mut cur = use_b;
+    while cur != def_b {
+        let next = idom[cur];
+        if next == cur {
+            return false;
         }
-        def_b != use_b
-    };
-    let chk_dom = |use_bb: BlockId, use_pos: usize, val: ValueId| -> Result<(), VerifyErr> {
-        let &(def_bb, def_pos) = def_site.get(&val).ok_or(VerifyErr::BadValue(val))?;
-        let ok = if def_bb == use_bb {
-            def_pos < use_pos
-        } else {
-            strictly_dom(def_bb.index(), use_bb.index())
-        };
-        if ok { Ok(()) } else { Err(VerifyErr::NotDominated { use_bb, val }) }
-    };
+        cur = next;
+    }
+    def_b != use_b
+}
+
+/// Count guard/deopt branches located inside any natural loop of a verified [`PrimGraph`].
+pub fn guards_in_loops(graph: &PrimGraph) -> u64 {
+    let nb = graph.blocks.len();
+    let mut preds = vec![Vec::new(); nb];
     for (bb, blk) in graph.blocks.iter() {
-        for (idx, &iid) in blk.insts.iter().enumerate() {
-            for v in graph.insts[iid].op.uses().into_iter().flatten() {
-                chk_dom(bb, idx + 1, v)?;
-            }
-        }
-        let end = blk.insts.len() + 1;
-        match &blk.term {
-            Terminator::Jump { args, .. } => {
-                for &a in args {
-                    chk_dom(bb, end, a)?;
-                }
-            }
-            Terminator::BranchIf { cond, then_args, else_args, .. } => {
-                chk_dom(bb, end, *cond)?;
-                for &a in then_args.iter().chain(else_args) {
-                    chk_dom(bb, end, a)?;
-                }
-            }
-            Terminator::Return(v) => chk_dom(bb, end, *v)?,
-            Terminator::ReturnPair(a, b) => {
-                chk_dom(bb, end, *a)?;
-                chk_dom(bb, end, *b)?;
-            }
-            Terminator::Deopt { .. } => {}
+        for (to, _) in term_succs(&blk.term) {
+            preds[to.index()].push(bb.index());
         }
     }
-    Ok(())
+    let Ok(idom) = compute_idom(graph, &preds) else {
+        return 0;
+    };
+    let mut in_loop = vec![false; nb];
+    for (bb, blk) in graph.blocks.iter() {
+        let u = bb.index();
+        for (to, _) in term_succs(&blk.term) {
+            let h = to.index();
+            if h == u || strictly_dom(&idom, h, u) {
+                in_loop[h] = true;
+                let mut stack = Vec::new();
+                if u != h && !in_loop[u] {
+                    in_loop[u] = true;
+                    stack.push(u);
+                }
+                while let Some(x) = stack.pop() {
+                    for &p in &preds[x] {
+                        if !in_loop[p] {
+                            in_loop[p] = true;
+                            stack.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let is_deopt = |b: BlockId| matches!(graph.blocks[b].term, Terminator::Deopt { .. });
+    in_loop
+        .iter()
+        .enumerate()
+        .filter(|&(i, &inside)| {
+            inside
+                && match graph.blocks[BlockId::new(i)].term {
+                    Terminator::BranchIf { then_bb, else_bb, .. } => {
+                        is_deopt(then_bb) || is_deopt(else_bb)
+                    }
+                    Terminator::Deopt { .. } => true,
+                    Terminator::Jump { .. } | Terminator::Return(_) | Terminator::ReturnPair(..) => {
+                        false
+                    }
+                }
+        })
+        .count() as u64
 }

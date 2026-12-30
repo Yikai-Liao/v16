@@ -3,8 +3,8 @@
 
 use std::fmt;
 
-use regalloc2::{MachineEnv, Output, PRegSet};
-use v16_codepool::PrologueCfi;
+use regalloc2::{MachineEnv, Output, PReg, PRegSet};
+use v16_ir::{BinaryOp, PrimOp, PrologueCfi, UnaryOp, ValType};
 
 use crate::ra::RaFunc;
 
@@ -41,6 +41,24 @@ pub trait TargetIsa {
     const ARCH: TargetArch;
     fn machine_env() -> MachineEnv;
     fn call_clobbers() -> PRegSet;
+    /// Fixed floating-point argument/return registers `(fp_arg0, fp_arg1)` for runtime calls.
+    fn fp_call_regs() -> (PReg, PReg);
+    /// Whether `op` with operand type `op_ty` lowers to a runtime library call.
+    fn calls_runtime(op: PrimOp, op_ty: ValType) -> bool {
+        match op {
+            PrimOp::Unary { op: UnaryOp::Math(_), .. } => op_ty == ValType::F64,
+            PrimOp::Binary { op: bop, .. } => {
+                op_ty == ValType::F64
+                    && matches!(bop, BinaryOp::Math(_) | BinaryOp::FloorDiv | BinaryOp::Mod)
+            }
+            PrimOp::Param { .. }
+            | PrimOp::Constant { .. }
+            | PrimOp::Unary { .. }
+            | PrimOp::Compare { .. }
+            | PrimOp::Cast { .. }
+            | PrimOp::SafepointPoll {} => false,
+        }
+    }
     fn emit_function(
         func: &RaFunc,
         out: &Output,

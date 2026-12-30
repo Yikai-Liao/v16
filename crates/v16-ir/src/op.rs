@@ -3,7 +3,7 @@
 
 use v16_macros::define_ops;
 
-use crate::algebra::{BinaryOp, CmpPred, UnaryOp};
+use crate::algebra::{BinaryOp, CmpPred, Math1, Math2, UnaryOp};
 use crate::rep::{ConstVal, ValType, ValueId};
 
 define_ops! {
@@ -26,5 +26,59 @@ impl PrimOp {
                 [Some(lhs), Some(rhs)]
             }
         }
+    }
+
+    /// Return `true` when this op can neither deopt nor trap for operands of type `op_ty`.
+    pub const fn is_pure_for_operands(&self, op_ty: ValType) -> bool {
+        match *self {
+            Self::Param { .. } | Self::Constant { .. } | Self::Compare { .. } => true,
+            Self::SafepointPoll {} => false,
+            Self::Unary { op, .. } => matches!(
+                (op, op_ty),
+                (UnaryOp::BitNot, ValType::I64)
+                    | (
+                        UnaryOp::Neg
+                            | UnaryOp::Abs
+                            | UnaryOp::Math(
+                                Math1::Fabs | Math1::Floor | Math1::Ceil | Math1::Sin | Math1::Cos
+                            ),
+                        ValType::F64
+                    )
+            ),
+            Self::Binary { op, .. } => matches!(
+                (op, op_ty),
+                (BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor, ValType::I64)
+                    | (
+                        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Math(Math2::Hypot),
+                        ValType::F64
+                    )
+            ),
+            Self::Cast { to, .. } => matches!(
+                (op_ty, to),
+                (ValType::I64, ValType::F64) | (ValType::Bool, ValType::I64)
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cranelift_entity::EntityRef;
+
+    #[test]
+    fn purity_matches_deopt_free_ops() {
+        let v = ValueId::new(0);
+        assert!(PrimOp::Unary { op: UnaryOp::BitNot, val: v }.is_pure_for_operands(ValType::I64));
+        assert!(PrimOp::Unary { op: UnaryOp::Neg, val: v }.is_pure_for_operands(ValType::F64));
+        assert!(!PrimOp::Unary { op: UnaryOp::Neg, val: v }.is_pure_for_operands(ValType::I64));
+        assert!(!PrimOp::Unary { op: UnaryOp::Math(Math1::Sqrt), val: v }.is_pure_for_operands(ValType::F64));
+        assert!(PrimOp::Binary { op: BinaryOp::BitXor, lhs: v, rhs: v }.is_pure_for_operands(ValType::I64));
+        assert!(PrimOp::Binary { op: BinaryOp::Add, lhs: v, rhs: v }.is_pure_for_operands(ValType::F64));
+        assert!(!PrimOp::Binary { op: BinaryOp::Add, lhs: v, rhs: v }.is_pure_for_operands(ValType::I64));
+        assert!(!PrimOp::Binary { op: BinaryOp::Div, lhs: v, rhs: v }.is_pure_for_operands(ValType::F64));
+        assert!(PrimOp::Cast { to: ValType::F64, val: v }.is_pure_for_operands(ValType::I64));
+        assert!(!PrimOp::Cast { to: ValType::I64, val: v }.is_pure_for_operands(ValType::F64));
+        assert!(!PrimOp::SafepointPoll {}.is_pure_for_operands(ValType::I64));
     }
 }

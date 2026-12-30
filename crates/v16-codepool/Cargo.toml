@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 gimli.workspace = true
 libc.workspace = true
+v16-ir = { path = "../v16-ir" }
 
 [lints]
 workspace = true

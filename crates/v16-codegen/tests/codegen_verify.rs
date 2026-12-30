@@ -9,8 +9,8 @@ use v16_codegen::{
 };
 use v16_codepool::CodePool;
 use v16_ir::{
-    BinaryOp, CmpPred, EvalExit, Math1, Math2, OpCategory, OpEffect, PRIM_OP_NAMES, PrimGraph,
-    PrimOp, Terminator, UnaryOp, Val, ValType, eval_reference, verify_graph,
+    BinaryOp, CmpPred, EvalExit, EvalVal, Math1, Math2, OpCategory, OpEffect, PRIM_OP_NAMES,
+    PrimGraph, PrimOp, Terminator, UnaryOp, Val, ValType, eval_reference, verify_graph,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -35,7 +35,8 @@ fn assert_matches_ref(g: &PrimGraph, args: &[Val], step_limit: usize) {
     let rt = JitRuntime { eval_breaker_ptr: &eb, clean_eval_breaker: 0, libm_table: &tbl };
     let (st, bits) = run_x86(g, args, &rt);
     match eval_reference(g, args, step_limit) {
-        Ok(exp) => {
+        Ok(val) => {
+            let exp = val.unwrap_single();
             assert_eq!(st, STATUS_OK, "expected OK for args={args:?}, got status={st}");
             let got = Val::from_bits(exp.ty(), bits);
             match (exp, got) {
@@ -185,7 +186,8 @@ fn exhaustive_int_ops_edge_cases_differential_dual_isa() {
                 let mut out = 0u64;
                 let st = f(raw.as_ptr(), &rt, &mut out);
                 match eval_reference(g, &[Val::I64(a), Val::I64(b)], 100) {
-                    Ok(exp) => {
+                    Ok(val) => {
+                        let exp = val.unwrap_single();
                         assert_eq!(st, STATUS_OK, "({a}, {b})");
                         assert_eq!(out, exp.to_bits(), "({a}, {b})");
                     }
@@ -210,7 +212,7 @@ fn exhaustive_int_ops_edge_cases_differential_dual_isa() {
     // Verify exact Python identity a == (a // b) * b + (a % b) for non-deopting pairs.
     for &a in &vals {
         for &b in &vals {
-            if let (Ok(Val::I64(q)), Ok(Val::I64(r))) = (
+            if let (Ok(EvalVal::Single(Val::I64(q))), Ok(EvalVal::Single(Val::I64(r)))) = (
                 eval_reference(&div_g, &[Val::I64(a), Val::I64(b)], 100),
                 eval_reference(&mod_g, &[Val::I64(a), Val::I64(b)], 100),
             ) {
@@ -247,7 +249,8 @@ fn exhaustive_f64_libm_and_conv_edge_cases() {
             let mut out = 0u64;
             let st = f(raw.as_ptr(), &rt, &mut out);
             match eval_reference(g, xs, 100) {
-                Ok(exp) => {
+                Ok(val) => {
+                    let exp = val.unwrap_single();
                     assert_eq!(st, STATUS_OK, "args={xs:?}");
                     let got = Val::from_bits(exp.ty(), out);
                     match (exp, got) {
@@ -493,7 +496,7 @@ fn safepoint_poll_exits_mid_loop() {
     let rt_ok = JitRuntime { eval_breaker_ptr: TRIP_BREAKER.as_ptr(), clean_eval_breaker: 0, libm_table: &tbl_ok };
     let (st_ok, bits_ok) = run_x86(&g, &[Val::I64(20)], &rt_ok);
     assert_eq!(st_ok, STATUS_OK);
-    assert_eq!(bits_ok, eval_reference(&g, &[Val::I64(20)], 10_000).unwrap().to_bits());
+    assert_eq!(bits_ok, eval_reference(&g, &[Val::I64(20)], 10_000).unwrap().unwrap_single().to_bits());
 
     // Tripping breaker mid-loop returns STATUS_SAFEPOINT (2) at iteration 6!
     TRIP_BREAKER.store(0, Ordering::Relaxed);
@@ -595,7 +598,7 @@ fn callee_saved_poison_canary_and_libm_loop_sp_alignment() {
     let st = f(args.as_ptr(), &rt, &mut out_bits, jit.rx_ptr() as u64, &mut bad);
     assert_eq!(bad, 0, "callee-saved GPR or RSP clobbered across libm loop");
     assert_eq!(st, STATUS_OK);
-    let exp = eval_reference(&g, &args.map(|v| Val::I64(v as i64)), 10_000).unwrap();
+    let exp = eval_reference(&g, &args.map(|v| Val::I64(v as i64)), 10_000).unwrap().unwrap_single();
     assert_eq!(out_bits, exp.to_bits());
 }
 
@@ -685,7 +688,8 @@ proptest! {
             unsafe { std::mem::transmute(unit.rx_ptr()) };
         let st = f(raw.as_ptr(), &rt, &mut out_bits);
         match eval_reference(&graph, &args, 50_000) {
-            Ok(exp) => {
+            Ok(val) => {
+                let exp = val.unwrap_single();
                 prop_assert_eq!(st, STATUS_OK);
                 let got = Val::from_bits(exp.ty(), out_bits);
                 match (exp, got) {

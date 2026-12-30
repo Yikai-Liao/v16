@@ -165,18 +165,31 @@ fn seal_platform(bytes: &[u8], map_len: usize) -> Result<WxMapping, PoolError> {
         )));
     }
 
-    // SAFETY: Maps `fd.0` as temporary RW and immutable RX views sized `map_len`; both results
-    // are immediately wrapped in `MappedRegion` so any partial failure unmaps cleanly.
-    let (rw_raw, rx_raw) = unsafe {
-        (
-            libc::mmap(
-                ptr::null_mut(),
-                map_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd.0,
-                0,
-            ),
+    // SAFETY: Maps `fd.0` as temporary RW sized `map_len`, wrapped immediately in `MappedRegion`.
+    let rw_raw = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            map_len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd.0,
+            0,
+        )
+    };
+    let rw = MappedRegion::from_raw(rw_raw, map_len, owner_pid, "mmap RW")?;
+
+    // SAFETY: `rw.ptr` is writable for `map_len >= bytes.len()` bytes and disjoint from `bytes`.
+    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), rw.ptr, bytes.len()) };
+    flush_icache_dual(rw.ptr, ptr::null(), bytes.len());
+    rw.unmap_checked()?;
+
+    // Seal BEFORE mapping RX so `VM_MAYWRITE` is clear on the subsequent RX mapping (else EBUSY).
+    let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+    // SAFETY: `fd.0` was created with `MFD_ALLOW_SEALING` and has zero active mappings; on success
+    // we map the sealed `fd.0` as immutable RX sized `map_len`, wrapped immediately in `MappedRegion`.
+    let (seal_rc, rx_raw) = unsafe {
+        let rc = libc::fcntl(fd.0, libc::F_ADD_SEALS, seals);
+        let raw = if rc == 0 {
             libc::mmap(
                 ptr::null_mut(),
                 map_len,
@@ -184,21 +197,20 @@ fn seal_platform(bytes: &[u8], map_len: usize) -> Result<WxMapping, PoolError> {
                 libc::MAP_SHARED,
                 fd.0,
                 0,
-            ),
-        )
+            )
+        } else {
+            libc::MAP_FAILED
+        };
+        (rc, raw)
     };
-    let rw = MappedRegion::from_raw(rw_raw, map_len, owner_pid, "mmap RW");
-    let rx = MappedRegion::from_raw(rx_raw, map_len, owner_pid, "mmap RX");
-    let (rw, rx) = (rw?, rx?);
-
-    // SAFETY: `rw.ptr` is writable for `map_len >= bytes.len()` bytes and disjoint from `bytes`.
-    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), rw.ptr, bytes.len()) };
-    flush_icache_dual(rw.ptr, rx.ptr, bytes.len());
-    rw.unmap_checked()?;
-
-    let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
-    // SAFETY: `fd.0` was created with `MFD_ALLOW_SEALING` and its RW mapping is already unmapped.
-    let _ = unsafe { libc::fcntl(fd.0, libc::F_ADD_SEALS, seals) };
+    if seal_rc != 0 {
+        return Err(PoolError::new(format!(
+            "fcntl(F_ADD_SEALS) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let rx = MappedRegion::from_raw(rx_raw, map_len, owner_pid, "mmap RX")?;
+    flush_icache_dual(ptr::null(), rx.ptr, bytes.len());
 
     Ok(WxMapping {
         rx,
@@ -261,23 +273,27 @@ fn seal_platform(_bytes: &[u8], _map_len: usize) -> Result<WxMapping, PoolError>
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn flush_icache_dual(rw: *const u8, rx: *const u8, len: usize) {
-    // SAFETY: Cleans D-cache on `rw` and invalidates I-cache on `rx` using `ctr_el0` line sizes.
+    // SAFETY: Cleans D-cache on non-null `rw` and invalidates I-cache on non-null `rx` using `ctr_el0`.
     unsafe {
         let ctr: u64;
         core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
         let (dline, iline) = (4usize << ((ctr >> 16) & 0xF), 4usize << (ctr & 0xF));
-        let mut p = (rw as usize) & !(dline - 1);
-        while p < (rw as usize) + len {
-            core::arch::asm!("dc civac, {}", in(reg) p, options(nostack, preserves_flags));
-            p += dline;
+        if !rw.is_null() {
+            let mut p = (rw as usize) & !(dline - 1);
+            while p < (rw as usize) + len {
+                core::arch::asm!("dc civac, {}", in(reg) p, options(nostack, preserves_flags));
+                p += dline;
+            }
+            core::arch::asm!("dsb ish", options(nostack, preserves_flags));
         }
-        core::arch::asm!("dsb ish", options(nostack, preserves_flags));
-        let mut q = (rx as usize) & !(iline - 1);
-        while q < (rx as usize) + len {
-            core::arch::asm!("ic ivau, {}", in(reg) q, options(nostack, preserves_flags));
-            q += iline;
+        if !rx.is_null() {
+            let mut q = (rx as usize) & !(iline - 1);
+            while q < (rx as usize) + len {
+                core::arch::asm!("ic ivau, {}", in(reg) q, options(nostack, preserves_flags));
+                q += iline;
+            }
+            core::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags));
         }
-        core::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags));
     }
 }
 

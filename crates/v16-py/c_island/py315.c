@@ -23,6 +23,7 @@
 #include <internal/pycore_opcode_utils.h>
 #pragma GCC diagnostic pop
 
+_Static_assert(sizeof(void *) == 8, "V16 requires 64-bit pointers");
 _Static_assert(sizeof(_Atomic(uintptr_t)) == sizeof(uintptr_t), "atomic uintptr_t size mismatch");
 _Static_assert(ATOMIC_POINTER_LOCK_FREE == 2, "atomic pointer must be lock-free");
 
@@ -91,6 +92,62 @@ static int has_active_or_registered_monitoring(PyThreadState *ts) {
 int v16_init_island_state(void) {
     return 0;
 }
+
+#define PUSH_STRUCT(S) { 0u, sizeof(S) }
+#define PUSH_FIELD(S, F) { offsetof(S, F), sizeof(((S *)0)->F) }
+
+size_t v16_abi_field_layouts(V16FieldLayout *out, size_t cap) {
+    static const V16FieldLayout kLayouts[] = {
+        PUSH_STRUCT(V16AbiLayout),
+        PUSH_FIELD(V16AbiLayout, py_major),
+        PUSH_FIELD(V16AbiLayout, py_minor),
+        PUSH_FIELD(V16AbiLayout, struct_size),
+        PUSH_FIELD(V16AbiLayout, caps),
+        PUSH_FIELD(V16AbiLayout, iter_stack_slots),
+        PUSH_FIELD(V16AbiLayout, is_free_threaded),
+        PUSH_FIELD(V16AbiLayout, pyobject_size),
+        PUSH_FIELD(V16AbiLayout, ob_type_off),
+        PUSH_FIELD(V16AbiLayout, ob_tid_off),
+        PUSH_FIELD(V16AbiLayout, ob_ref_local_off),
+        PUSH_FIELD(V16AbiLayout, ob_ref_shared_off),
+        PUSH_FIELD(V16AbiLayout, pyfloat_fval_off),
+        PUSH_FIELD(V16AbiLayout, codeunit_size),
+        PUSH_FIELD(V16AbiLayout, pycode_size),
+        PUSH_FIELD(V16AbiLayout, pydictv_valid_off),
+        PUSH_FIELD(V16AbiLayout, pydictv_values_off),
+        PUSH_FIELD(V16AbiLayout, eval_breaker_off),
+        PUSH_STRUCT(V16CodeMeta),
+        PUSH_FIELD(V16CodeMeta, argcount),
+        PUSH_FIELD(V16CodeMeta, kwonlyargcount),
+        PUSH_FIELD(V16CodeMeta, nlocals),
+        PUSH_FIELD(V16CodeMeta, flags),
+        PUSH_FIELD(V16CodeMeta, code_len),
+        PUSH_FIELD(V16CodeMeta, units),
+        PUSH_FIELD(V16CodeMeta, consts),
+        PUSH_FIELD(V16CodeMeta, names),
+        PUSH_STRUCT(V16DecodedInstr),
+        PUSH_FIELD(V16DecodedInstr, op),
+        PUSH_FIELD(V16DecodedInstr, offset),
+        PUSH_FIELD(V16DecodedInstr, next_ip),
+        PUSH_FIELD(V16DecodedInstr, arg),
+        PUSH_FIELD(V16DecodedInstr, aux),
+        PUSH_FIELD(V16DecodedInstr, target),
+        PUSH_FIELD(V16DecodedInstr, obj_const),
+        PUSH_STRUCT(V16FnInfo),
+        PUSH_FIELD(V16FnInfo, code),
+        PUSH_FIELD(V16FnInfo, globals),
+        PUSH_FIELD(V16FnInfo, builtins),
+        PUSH_FIELD(V16FnInfo, is_plain),
+    };
+    const size_t n = sizeof(kLayouts) / sizeof(kLayouts[0]);
+    if (out != NULL && cap >= n) {
+        memcpy(out, kLayouts, sizeof(kLayouts));
+    }
+    return n;
+}
+
+#undef PUSH_FIELD
+#undef PUSH_STRUCT
 
 int v16_code_meta(PyObject *code, V16CodeMeta *out) {
     if (code == NULL || out == NULL || !PyCode_Check(code)) return 0;
@@ -347,20 +404,36 @@ void v16_fn_set_vectorcall(PyObject *fn, vectorcallfunc vc) {
 #endif
 }
 
-PyObject *v16_fn_globals(PyObject *fn) {
-    if (fn == NULL || !PyFunction_Check(fn)) return NULL;
-    return ((PyFunctionObject *)fn)->func_globals;
-}
-
-PyObject *v16_fn_builtins(PyObject *fn) {
-    if (fn == NULL || !PyFunction_Check(fn)) return NULL;
-    return ((PyFunctionObject *)fn)->func_builtins;
+int v16_fn_snapshot(PyObject *fn, V16FnInfo *out) {
+    if (out == NULL) return 0;
+    memset(out, 0, sizeof(*out));
+    if (fn == NULL || !PyFunction_Check(fn)) return 0;
+    PyFunctionObject *fo = (PyFunctionObject *)fn;
+#ifdef Py_GIL_DISABLED
+    Py_BEGIN_CRITICAL_SECTION(fn);
+#endif
+    out->code = Py_XNewRef(fo->func_code);
+    out->globals = Py_XNewRef(fo->func_globals);
+    out->builtins = Py_XNewRef(fo->func_builtins);
+    out->is_plain = (fo->func_defaults == NULL && fo->func_kwdefaults == NULL && fo->func_closure == NULL) ? 1 : 0;
+#ifdef Py_GIL_DISABLED
+    Py_END_CRITICAL_SECTION();
+#endif
+    return 1;
 }
 
 int v16_fn_is_plain(PyObject *fn) {
     if (fn == NULL || !PyFunction_Check(fn)) return 0;
     const PyFunctionObject *fo = (const PyFunctionObject *)fn;
-    return fo->func_defaults == NULL && fo->func_kwdefaults == NULL && fo->func_closure == NULL;
+    int plain = 0;
+#ifdef Py_GIL_DISABLED
+    Py_BEGIN_CRITICAL_SECTION(fn);
+#endif
+    plain = (fo->func_defaults == NULL && fo->func_kwdefaults == NULL && fo->func_closure == NULL) ? 1 : 0;
+#ifdef Py_GIL_DISABLED
+    Py_END_CRITICAL_SECTION();
+#endif
+    return plain;
 }
 
 static _Atomic(V16FuncEventCb) g_func_cb = NULL;
@@ -386,23 +459,42 @@ static int func_watcher_trampoline(PyFunction_WatchEvent ev, PyFunctionObject *f
 }
 
 static int dict_watcher_trampoline(PyDict_WatchEvent ev, PyObject *dict, PyObject *key, PyObject *new_val) {
-    (void)key;
     (void)new_val;
     V16DictEventCb cb = atomic_load_explicit(&g_dict_cb, memory_order_acquire);
     if (cb == NULL || dict == NULL) return 0;
     const uint32_t norm = (ev == PyDict_EVENT_DEALLOCATED) ? V16_DICT_EV_DEALLOCATED : V16_DICT_EV_MUTATED;
-    cb(norm, dict);
+    cb(norm, dict, key);
     return 0;
 }
 
-int v16_register_func_watcher(V16FuncEventCb cb) {
-    atomic_store_explicit(&g_func_cb, cb, memory_order_release);
-    return PyFunction_AddWatcher(func_watcher_trampoline);
+int v16_register_watchers(V16FuncEventCb fcb, V16DictEventCb dcb, int *func_id, int *dict_id) {
+    if (func_id == NULL || dict_id == NULL) return -1;
+    *func_id = -1;
+    *dict_id = -1;
+    atomic_store_explicit(&g_dict_cb, dcb, memory_order_release);
+    atomic_store_explicit(&g_func_cb, fcb, memory_order_release);
+    int did = PyDict_AddWatcher(dict_watcher_trampoline);
+    if (did < 0) {
+        PyErr_Clear();
+        return -1;
+    }
+    int fid = PyFunction_AddWatcher(func_watcher_trampoline);
+    if (fid < 0) {
+        PyErr_Clear();
+        PyDict_ClearWatcher(did);
+        return -1;
+    }
+    *dict_id = did;
+    *func_id = fid;
+    return 0;
 }
 
-int v16_register_dict_watcher(V16DictEventCb cb) {
-    atomic_store_explicit(&g_dict_cb, cb, memory_order_release);
-    return PyDict_AddWatcher(dict_watcher_trampoline);
+uint32_t v16_dict_key_ascii(PyObject *key, const uint8_t **ptr, size_t *len) {
+    if (key == NULL || !PyUnicode_CheckExact(key)) return V16_KEY_WILDCARD;
+    if (!PyUnicode_IS_ASCII(key)) return V16_KEY_NON_ASCII_EXACT;
+    if (ptr != NULL) *ptr = (const uint8_t *)PyUnicode_1BYTE_DATA(key);
+    if (len != NULL) *len = (size_t)PyUnicode_GET_LENGTH(key);
+    return V16_KEY_ASCII;
 }
 
 int v16_watch_dict(int watcher_id, PyObject *dict) {

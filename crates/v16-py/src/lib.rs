@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! Slice-1B CPython 3.15 extension (`_v16_rs`): PyO3 0.30 control plane + hot `vectorcall` path.
 
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("V16 requires a 64-bit target");
+
 mod dispatch;
 mod island;
 mod lifter;
@@ -95,7 +98,7 @@ fn dry_run<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let raw = require_py_func(func)?;
     let target = match arch {
-        None => dispatch::host_arch(),
+        None => dispatch::host_arch().map_err(|e| PyValueError::new_err(e.to_string()))?,
         Some("x86_64" | "x64") => TargetArch::X86_64,
         Some("arm64" | "aarch64") => TargetArch::AArch64,
         Some(other) => return Err(PyValueError::new_err(format!("unsupported arch {other}"))),

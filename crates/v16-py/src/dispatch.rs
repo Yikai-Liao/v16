@@ -2,7 +2,7 @@
 //! Hot `vectorcall` auto-dispatch, CPython function/dict watchers, and per-function telemetry.
 
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use pyo3::ffi;
@@ -15,11 +15,32 @@ use v16_codegen::{
 use v16_codepool::{CodePool, CodeUnit};
 use v16_ir::{PRIM_OP_NAMES, ValType};
 
-use crate::island::{self, V16Mutex, VectorcallFn, assert_unlocked};
-use crate::lifter::{CanonicalBuiltins, RetKind, lift_function};
-use crate::ffi_guard;
+use crate::island::{self, DictKeyKind, V16Mutex, VectorcallFn, assert_unlocked};
+use crate::lifter::{CanonicalBuiltins, CompileBudget, LiftErr, RetKind, lift_function};
+use crate::{ffi_guard, ffi_guard_no_err};
 
 const PY_VECTORCALL_ARGUMENTS_OFFSET: usize = 1usize << (usize::BITS - 1);
+const MAX_SPECS_PER_FN: usize = 4;
+const MAX_RECOMPILES_PER_FN: u32 = 8;
+
+/// Error returned when compiling on an unsupported target architecture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnsupportedArch;
+
+impl std::fmt::Display for UnsupportedArch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unsupported target architecture (V16 requires 64-bit x86_64 or aarch64)")
+    }
+}
+
+pub fn host_arch() -> Result<TargetArch, UnsupportedArch> {
+    #[cfg(target_arch = "x86_64")]
+    { Ok(TargetArch::X86_64) }
+    #[cfg(target_arch = "aarch64")]
+    { Ok(TargetArch::AArch64) }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    { Err(UnsupportedArch) }
+}
 
 pub struct CompiledFn {
     pub unit: Arc<CodeUnit>,
@@ -31,11 +52,25 @@ pub struct CompiledFn {
     pub op_names: Vec<&'static str>,
 }
 
+impl CompiledFn {
+    fn epochs_valid(&self) -> bool {
+        epochs_valid(&self.epoch_checks)
+    }
+}
+
+fn epochs_valid(checks: &[(Arc<AtomicU64>, u64)]) -> bool {
+    checks.iter().all(|(e, s)| e.load(Ordering::Acquire) == *s)
+}
+
 #[derive(Default)]
 pub struct FnRecord {
     pub orig_vc: VectorcallFn,
-    pub compiled: Option<Arc<CompiledFn>>,
-    pub vetoed: bool,
+    pub specs: Vec<Arc<CompiledFn>>,
+    pub rejected_sigs: Vec<Vec<ValType>>,
+    pub blocked_epochs: Vec<(Arc<AtomicU64>, u64)>,
+    pub uncompilable: bool,
+    pub fn_epoch: u64,
+    pub recompiles: u32,
     pub hits: u64,
     pub native_ok_returns: u64,
     pub deopt_exits: u64,
@@ -60,16 +95,39 @@ pub struct StatsSnapshot {
     pub watcher_invalidations: u64,
 }
 
+#[derive(Clone, Copy)]
+struct WatcherIds {
+    func_id: i32,
+    dict_id: i32,
+}
+
+struct DictEpochEntry {
+    all_epoch: Arc<AtomicU64>,
+    key_epochs: FlatMap<Box<[u8]>, Arc<AtomicU64>>,
+}
+
+impl DictEpochEntry {
+    fn new() -> Self {
+        Self { all_epoch: Arc::new(AtomicU64::new(0)), key_epochs: FlatMap::new() }
+    }
+
+    fn bump_all(&self) {
+        self.all_epoch.fetch_add(1, Ordering::Release);
+        for (_, ep) in self.key_epochs.iter() {
+            ep.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
 struct Engine {
     pool: CodePool,
     libm_table: LibmTable,
     registry: V16Mutex<FlatMap<usize, FnRecord>>,
-    dict_epochs: V16Mutex<FlatMap<usize, Arc<AtomicU64>>>,
+    dict_epochs: V16Mutex<FlatMap<usize, DictEpochEntry>>,
     canon: OnceLock<CanonicalBuiltins>,
+    watchers: OnceLock<Result<WatcherIds, i32>>,
     enabled: AtomicBool,
     warmup: AtomicU64,
-    func_watcher_id: AtomicI32,
-    dict_watcher_id: AtomicI32,
     stat_compiled: AtomicU64,
     stat_native: AtomicU64,
     stat_bailout: AtomicU64,
@@ -85,19 +143,14 @@ fn engine() -> &'static Engine {
         registry: V16Mutex::new(FlatMap::new()),
         dict_epochs: V16Mutex::new(FlatMap::new()),
         canon: OnceLock::new(),
+        watchers: OnceLock::new(),
         enabled: AtomicBool::new(false),
         warmup: AtomicU64::new(1),
-        func_watcher_id: AtomicI32::new(-1),
-        dict_watcher_id: AtomicI32::new(-1),
         stat_compiled: AtomicU64::new(0),
         stat_native: AtomicU64::new(0),
         stat_bailout: AtomicU64::new(0),
         stat_invalidations: AtomicU64::new(0),
     })
-}
-
-pub fn host_arch() -> TargetArch {
-    if cfg!(target_arch = "aarch64") { TargetArch::AArch64 } else { TargetArch::X86_64 }
 }
 
 fn ensure_canon(py: Python<'_>) -> &'static CanonicalBuiltins {
@@ -108,55 +161,68 @@ fn ensure_canon(py: Python<'_>) -> &'static CanonicalBuiltins {
     if let Ok(builtins) = py.import("builtins")
         && let Ok(abs_obj) = builtins.getattr("abs")
     {
-        cb.abs_fn = abs_obj.as_ptr() as usize;
+        cb.abs_fn = Some(abs_obj.unbind());
     }
     if let Ok(math_mod) = py.import("math") {
-        cb.math_mod = math_mod.as_ptr() as usize;
         if let Ok(d) = math_mod.getattr("__dict__") {
-            cb.math_dict = d.as_ptr() as usize;
+            cb.math_dict = Some(d.unbind());
         }
         for (i, name) in ["sqrt", "sin", "cos", "fabs", "floor", "ceil", "hypot"].iter().enumerate() {
             if let Ok(f) = math_mod.getattr(*name) {
-                cb.math_funcs[i] = f.as_ptr() as usize;
+                cb.math_funcs[i] = Some(f.unbind());
             }
         }
+        cb.math_mod = Some(math_mod.unbind().into_any());
     }
     eng.canon.get_or_init(|| cb)
 }
 
-fn ensure_watchers() {
-    let eng = engine();
-    if eng.dict_watcher_id.load(Ordering::Acquire) < 0 {
-        let id = island::register_dict_watcher(dict_watcher_cb);
-        if id >= 0 { eng.dict_watcher_id.store(id, Ordering::Release); }
-    }
-    if eng.func_watcher_id.load(Ordering::Acquire) < 0 {
-        let id = island::register_func_watcher(func_watcher_cb);
-        if id >= 0 { eng.func_watcher_id.store(id, Ordering::Release); }
-    }
+fn ensure_watchers() -> Option<WatcherIds> {
+    assert_unlocked();
+    let wids = engine()
+        .watchers
+        .get_or_init(|| {
+            island::register_watchers(func_watcher_cb, dict_watcher_cb)
+                .map(|(func_id, dict_id)| WatcherIds { func_id, dict_id })
+        })
+        .ok()?;
+    (wids.func_id >= 0 && wids.dict_id >= 0).then_some(wids)
 }
 
-fn watch_dict(dict_ptr: *mut ffi::PyObject) -> Option<(Arc<AtomicU64>, u64)> {
-    if dict_ptr.is_null() { return None; }
-    let wid = engine().dict_watcher_id.load(Ordering::Acquire);
-    if wid < 0 { return None; }
-    let key = dict_ptr as usize;
-    let (epoch, is_new) = {
-        let mut map = engine().dict_epochs.lock();
-        if let Some(ep) = map.get(&key) {
-            (Arc::clone(ep), false)
-        } else {
-            let ep = Arc::new(AtomicU64::new(0));
-            map.insert(key, Arc::clone(&ep));
-            (ep, true)
-        }
-    };
-    if is_new && !island::watch_dict(wid, dict_ptr) {
-        engine().dict_epochs.lock().remove(&key);
-        return None;
+/// Ensure `dict_ptr` is watched BEFORE the caller reads `key_ptr` and return a pre-lookup epoch snapshot.
+fn watch_dict_key(
+    dict_ptr: *mut ffi::PyObject,
+    key_ptr: *mut ffi::PyObject,
+) -> Result<(Arc<AtomicU64>, u64), String> {
+    if dict_ptr.is_null() {
+        return Err("null dict to watch".into());
     }
-    let snap = epoch.load(Ordering::Acquire);
-    Some((epoch, snap))
+    let wids = ensure_watchers().ok_or("watchers unavailable")?;
+    let dkey = dict_ptr as usize;
+    let already_watched = engine().dict_epochs.lock().contains_key(&dkey);
+    if !already_watched && !island::watch_dict(wids.dict_id, dict_ptr) {
+        return Err("failed to watch dict".into());
+    }
+    let key_kind = island::classify_dict_key(key_ptr);
+    let mut map = engine().dict_epochs.lock();
+    if !map.contains_key(&dkey) {
+        map.insert(dkey, DictEpochEntry::new());
+    }
+    let entry = map.get_mut(&dkey).expect("inserted dict entry");
+    let ep = match key_kind {
+        DictKeyKind::Ascii(bytes) => {
+            if let Some(existing) = entry.key_epochs.get(bytes) {
+                Arc::clone(existing)
+            } else {
+                let ep = Arc::new(AtomicU64::new(0));
+                entry.key_epochs.insert(bytes.to_vec().into_boxed_slice(), Arc::clone(&ep));
+                ep
+            }
+        }
+        DictKeyKind::Wildcard | DictKeyKind::NonAsciiExact => Arc::clone(&entry.all_epoch),
+    };
+    let snap = ep.load(Ordering::Acquire);
+    Ok((ep, snap))
 }
 
 fn unbox_arg(obj: *mut ffi::PyObject, ty: ValType) -> Option<u64> {
@@ -214,37 +280,44 @@ pub fn compile_func_with_types(
     py: Python<'_>,
     func: *mut ffi::PyObject,
     arg_types: &[ValType],
-) -> Result<Arc<CompiledFn>, String> {
-    let fi = island::fn_info(func);
-    if !fi.is_plain { return Err("non-plain function".into()); }
-    if fi.code.is_null() { return Err("null __code__".into()); }
-    let meta = island::code_meta(py, fi.code).ok_or("code_meta failed")?;
+) -> Result<Arc<CompiledFn>, LiftErr> {
+    let arch = host_arch().map_err(|e| LiftErr::Structural(e.to_string()))?;
+    let fi = island::fn_info(py, func);
+    if !fi.is_plain {
+        return Err(LiftErr::Structural("non-plain function".into()));
+    }
+    let code_obj = fi.code.as_ref().ok_or_else(|| LiftErr::Structural("null __code__".into()))?;
+    let globals_ptr = fi.globals.as_ref().map_or(ptr::null_mut(), Bound::as_ptr);
+    let builtins_ptr = fi.builtins.as_ref().map_or(ptr::null_mut(), Bound::as_ptr);
+    let meta = island::code_meta(py, code_obj.as_ptr())
+        .ok_or_else(|| LiftErr::Structural("code_meta failed".into()))?;
     let canon = ensure_canon(py);
+    let _ = ensure_watchers();
+    let mut watch_hook = watch_dict_key;
     let lifted = lift_function(
-        py, &meta, fi.globals, fi.builtins, arg_types, canon,
-        &island::dict_get_borrowed, &island::py_bool_val, &island::py_is_none,
+        py,
+        &meta,
+        globals_ptr,
+        builtins_ptr,
+        arg_types,
+        canon,
+        CompileBudget::default(),
+        &island::dict_get_borrowed,
+        &mut watch_hook,
+        &island::py_bool_val,
+        &island::py_is_none,
     )?;
     let (prim_ir, op_names) = (lifted.graph.format_ir(), lifted.graph.op_names());
-    let art = compile_graph(&lifted.graph, host_arch()).map_err(|e| e.to_string())?;
+    let art = compile_graph(&lifted.graph, arch).map_err(|e| LiftErr::Structural(e.to_string()))?;
     let unit = engine()
         .pool
         .allocate(art.code(), art.prologue_cfi().cloned(), None)
-        .map_err(|e| e.to_string())?;
-    let mut epoch_checks = Vec::new();
-    if lifted.watch_globals {
-        epoch_checks.push(watch_dict(fi.globals).ok_or("failed to watch globals")?);
-    }
-    if lifted.watch_builtins {
-        epoch_checks.push(watch_dict(fi.builtins).ok_or("failed to watch builtins")?);
-    }
-    if lifted.watch_math && canon.math_dict != 0 {
-        epoch_checks.push(watch_dict(canon.math_dict as *mut ffi::PyObject).ok_or("failed to watch math")?);
-    }
+        .map_err(|e| LiftErr::Structural(e.to_string()))?;
     Ok(Arc::new(CompiledFn {
         unit,
         param_types: lifted.param_types,
         ret_kind: lifted.ret_kind,
-        epoch_checks,
+        epoch_checks: lifted.epoch_checks,
         guards_in_loop: lifted.guards_in_loop,
         prim_ir,
         op_names,
@@ -252,15 +325,31 @@ pub fn compile_func_with_types(
 }
 
 pub fn dry_run_func(py: Python<'_>, func: *mut ffi::PyObject, arch: TargetArch) -> Result<(usize, Vec<String>), String> {
-    let fi = island::fn_info(func);
+    let fi = island::fn_info(py, func);
     if !fi.is_plain { return Err("non-plain function".into()); }
-    let meta = island::code_meta(py, fi.code).ok_or("code_meta failed")?;
+    let code_obj = fi.code.as_ref().ok_or("null __code__")?;
+    let globals_ptr = fi.globals.as_ref().map_or(ptr::null_mut(), Bound::as_ptr);
+    let builtins_ptr = fi.builtins.as_ref().map_or(ptr::null_mut(), Bound::as_ptr);
+    let meta = island::code_meta(py, code_obj.as_ptr()).ok_or("code_meta failed")?;
     let arg_types = vec![ValType::I64; meta.argcount];
     let canon = ensure_canon(py);
+    let mut noop_watch = |_d: *mut ffi::PyObject, _k: *mut ffi::PyObject| {
+        Ok((Arc::new(AtomicU64::new(0)), 0u64))
+    };
     let lifted = lift_function(
-        py, &meta, fi.globals, fi.builtins, &arg_types, canon,
-        &island::dict_get_borrowed, &island::py_bool_val, &island::py_is_none,
-    )?;
+        py,
+        &meta,
+        globals_ptr,
+        builtins_ptr,
+        &arg_types,
+        canon,
+        CompileBudget::default(),
+        &island::dict_get_borrowed,
+        &mut noop_watch,
+        &island::py_bool_val,
+        &island::py_is_none,
+    )
+    .map_err(|e| e.message().to_owned())?;
     let art = compile_graph(&lifted.graph, arch).map_err(|e| e.to_string())?;
     Ok((art.code().len(), art.disasm().to_vec()))
 }
@@ -308,6 +397,77 @@ fn run_native(py: Python<'_>, key: usize, comp: &Arc<CompiledFn>, raw: &[u64; 8]
     Err(true)
 }
 
+fn retire_stale_specs(rec: &mut FnRecord) -> usize {
+    let before = rec.specs.len();
+    rec.specs.retain(|s| s.epochs_valid());
+    before - rec.specs.len()
+}
+
+fn install_compiled(key: usize, start_fn_epoch: u64, new_c: Arc<CompiledFn>) -> Option<Arc<CompiledFn>> {
+    if !new_c.epochs_valid() {
+        engine().stat_invalidations.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let mut installed = false;
+    let chosen = {
+        let mut reg = engine().registry.lock();
+        let r = reg.get_mut(&key)?;
+        if r.uncompilable || r.fn_epoch != start_fn_epoch {
+            return None;
+        }
+        let dropped = retire_stale_specs(r);
+        if dropped > 0 {
+            engine().stat_invalidations.fetch_add(dropped as u64, Ordering::Relaxed);
+        }
+        if let Some(existing) = r.specs.iter().find(|s| s.param_types == new_c.param_types) {
+            Arc::clone(existing)
+        } else if r.specs.len() < MAX_SPECS_PER_FN {
+            r.blocked_epochs.clear();
+            r.rejected_sigs.retain(|s| s != &new_c.param_types);
+            r.specs.push(Arc::clone(&new_c));
+            installed = true;
+            new_c
+        } else {
+            return None;
+        }
+    };
+    if installed {
+        engine().stat_compiled.fetch_add(1, Ordering::Relaxed);
+    }
+    Some(chosen)
+}
+
+fn record_compile_failure(key: usize, start_fn_epoch: u64, arg_types: &[ValType], err: LiftErr) -> bool {
+    let mut reg = engine().registry.lock();
+    let Some(r) = reg.get_mut(&key) else { return false; };
+    if r.fn_epoch != start_fn_epoch {
+        return false;
+    }
+    match err {
+        LiftErr::Structural(_) | LiftErr::BudgetExhausted(_) => {
+            r.uncompilable = true;
+            r.specs.clear();
+            true
+        }
+        LiftErr::UnsupportedArgTypes(_) => {
+            if !r.rejected_sigs.iter().any(|s| s == arg_types) && r.rejected_sigs.len() < MAX_SPECS_PER_FN {
+                r.rejected_sigs.push(arg_types.to_vec());
+            }
+            false
+        }
+        LiftErr::UnsupportedGlobal { watched_epochs, .. } => {
+            r.recompiles = r.recompiles.saturating_add(1);
+            if r.recompiles >= MAX_RECOMPILES_PER_FN || watched_epochs.is_empty() {
+                r.uncompilable = true;
+                true
+            } else {
+                r.blocked_epochs = watched_epochs;
+                false
+            }
+        }
+    }
+}
+
 extern "C" fn vectorcall_entry(
     func: *mut ffi::PyObject,
     args: *const *mut ffi::PyObject,
@@ -318,83 +478,90 @@ extern "C" fn vectorcall_entry(
         let key = func as usize;
         // SAFETY: CPython guarantees an active Python thread state on vectorcall entry.
         let py = unsafe { Python::assume_attached() };
-        let (enabled, orig_vc, compiled, vetoed, should_compile) = {
+        let nargs = nargsf & !PY_VECTORCALL_ARGUMENTS_OFFSET;
+        let arg_types = if kwnames.is_null() && island::fn_is_plain(func) {
+            infer_arg_types(args, nargs)
+        } else {
+            None
+        };
+
+        enum Decision {
+            Bypass(VectorcallFn, bool), // (orig_vc, restore_hook)
+            Run(Arc<CompiledFn>, VectorcallFn),
+            Compile(Vec<ValType>, u64, VectorcallFn),
+            Fallback(VectorcallFn),
+        }
+
+        let is_ft = island::abi_layout().is_free_threaded != 0;
+        let decision = {
             let mut reg = engine().registry.lock();
             let Some(rec) = reg.get_mut(&key) else {
                 drop(reg);
                 return call_orig(island::fn_stock_vectorcall(), func, args, nargsf, kwnames);
             };
-            let en = engine().enabled.load(Ordering::Acquire);
-            if !en {
-                (false, rec.orig_vc, None, false, false)
-            } else if rec.vetoed {
-                (true, rec.orig_vc, None, true, false)
-            } else if let Some(c) = rec.compiled.clone() {
-                (true, rec.orig_vc, Some(c), false, false)
+            if !engine().enabled.load(Ordering::Acquire) {
+                Decision::Bypass(rec.orig_vc, !is_ft)
+            } else if rec.uncompilable {
+                Decision::Bypass(rec.orig_vc, true)
+            } else if let Some(ref at) = arg_types {
+                if let Some(pos) = rec.specs.iter().position(|s| &s.param_types == at) {
+                    if rec.specs[pos].epochs_valid() {
+                        Decision::Run(Arc::clone(&rec.specs[pos]), rec.orig_vc)
+                    } else {
+                        let dropped = retire_stale_specs(rec);
+                        engine().stat_invalidations.fetch_add(dropped as u64, Ordering::Relaxed);
+                        rec.stock_fallbacks += 1;
+                        Decision::Fallback(rec.orig_vc)
+                    }
+                } else {
+                    let dropped = retire_stale_specs(rec);
+                    if dropped > 0 {
+                        engine().stat_invalidations.fetch_add(dropped as u64, Ordering::Relaxed);
+                    }
+                    rec.hits += 1;
+                    let blocked = !rec.blocked_epochs.is_empty() && epochs_valid(&rec.blocked_epochs);
+                    let rejected = rec.rejected_sigs.iter().any(|s| s == at);
+                    let warm = rec.hits >= engine().warmup.load(Ordering::Acquire) || !rec.specs.is_empty();
+                    if warm && !blocked && !rejected && rec.specs.len() < MAX_SPECS_PER_FN && rec.recompiles < MAX_RECOMPILES_PER_FN {
+                        if !rec.blocked_epochs.is_empty() {
+                            rec.blocked_epochs.clear();
+                        }
+                        Decision::Compile(at.clone(), rec.fn_epoch, rec.orig_vc)
+                    } else {
+                        rec.stock_fallbacks += 1;
+                        Decision::Fallback(rec.orig_vc)
+                    }
+                }
             } else {
-                rec.hits += 1;
-                let trigger = rec.hits >= engine().warmup.load(Ordering::Acquire);
-                (true, rec.orig_vc, None, false, trigger)
+                rec.stock_fallbacks += 1;
+                Decision::Fallback(rec.orig_vc)
             }
         };
-        if !enabled || vetoed {
-            island::fn_set_vectorcall(func, orig_vc);
-            return call_orig(orig_vc, func, args, nargsf, kwnames);
-        }
-        let nargs = nargsf & !PY_VECTORCALL_ARGUMENTS_OFFSET;
-        let active = if let Some(c) = compiled {
-            if !c.epoch_checks.iter().all(|(e, s)| e.load(Ordering::Acquire) == *s) {
-                if let Some(r) = engine().registry.lock().get_mut(&key) {
-                    r.compiled = None;
-                    r.stock_fallbacks += 1;
-                }
-                engine().stat_invalidations.fetch_add(1, Ordering::Relaxed);
-                island::fn_set_vectorcall(func, orig_vc);
+
+        let (comp, orig_vc) = match decision {
+            Decision::Bypass(orig_vc, restore) => {
+                if restore { island::fn_set_vectorcall(func, orig_vc); }
                 return call_orig(orig_vc, func, args, nargsf, kwnames);
             }
-            Some(c)
-        } else if should_compile && kwnames.is_null() && island::fn_is_plain(func) {
-            if let Some(arg_types) = infer_arg_types(args, nargs) {
-                match compile_func_with_types(py, func, &arg_types) {
-                    Ok(new_c) => {
-                        let mut installed = false;
-                        let chosen = {
-                            let mut reg = engine().registry.lock();
-                            if let Some(r) = reg.get_mut(&key) {
-                                if let Some(existing) = r.compiled.clone() {
-                                    existing
-                                } else {
-                                    r.compiled = Some(Arc::clone(&new_c));
-                                    installed = true;
-                                    new_c
-                                }
-                            } else {
-                                new_c
-                            }
-                        };
-                        if installed { engine().stat_compiled.fetch_add(1, Ordering::Relaxed); }
-                        Some(chosen)
-                    }
-                    Err(_) => {
-                        if let Some(r) = engine().registry.lock().get_mut(&key) { r.vetoed = true; }
-                        island::fn_set_vectorcall(func, orig_vc);
+            Decision::Fallback(orig_vc) => return call_orig(orig_vc, func, args, nargsf, kwnames),
+            Decision::Run(comp, orig_vc) => (comp, orig_vc),
+            Decision::Compile(at, start_epoch, orig_vc) => match compile_func_with_types(py, func, &at) {
+                Ok(new_c) => match install_compiled(key, start_epoch, new_c) {
+                    Some(chosen) => (chosen, orig_vc),
+                    None => {
+                        if let Some(r) = engine().registry.lock().get_mut(&key) { r.stock_fallbacks += 1; }
                         return call_orig(orig_vc, func, args, nargsf, kwnames);
                     }
+                },
+                Err(err) => {
+                    let veto = record_compile_failure(key, start_epoch, &at, err);
+                    if let Some(r) = engine().registry.lock().get_mut(&key) { r.stock_fallbacks += 1; }
+                    if veto { island::fn_set_vectorcall(func, orig_vc); }
+                    return call_orig(orig_vc, func, args, nargsf, kwnames);
                 }
-            } else {
-                None
-            }
-        } else {
-            None
+            },
         };
-        let Some(comp) = active else {
-            if let Some(r) = engine().registry.lock().get_mut(&key) { r.stock_fallbacks += 1; }
-            return call_orig(orig_vc, func, args, nargsf, kwnames);
-        };
-        if !kwnames.is_null() || nargs != comp.param_types.len() {
-            if let Some(r) = engine().registry.lock().get_mut(&key) { r.stock_fallbacks += 1; }
-            return call_orig(orig_vc, func, args, nargsf, kwnames);
-        }
+
         let mut raw = [0u64; 8];
         for (i, &ty) in comp.param_types.iter().enumerate() {
             // SAFETY: `args` has length `nargs == comp.param_types.len()`.
@@ -418,25 +585,32 @@ extern "C" fn vectorcall_entry(
 }
 
 fn attach_function(py: Python<'_>, func: *mut ffi::PyObject) {
-    let fi = island::fn_info(func);
-    if !fi.is_plain || fi.code.is_null() { return; }
-    let Some(meta) = island::code_meta(py, fi.code) else { return; };
+    let fi = island::fn_info(py, func);
+    if !fi.is_plain { return; }
+    let Some(code_obj) = fi.code.as_ref() else { return; };
+    let Some(meta) = island::code_meta(py, code_obj.as_ptr()) else { return; };
     if !crate::lifter::is_scalar_candidate(&meta) { return; }
     let cur = island::fn_get_vectorcall(func);
     let hook: VectorcallFn = Some(vectorcall_entry);
     if cur.map(|p| p as usize) == hook.map(|p| p as usize) { return; }
     let orig = cur.or_else(island::fn_stock_vectorcall);
     let key = func as usize;
-    {
+    let should_hook = {
         let mut reg = engine().registry.lock();
-        if reg.contains_key(&key) { return; }
-        reg.insert(key, FnRecord { orig_vc: orig, ..FnRecord::default() });
+        if let Some(r) = reg.get_mut(&key) {
+            !r.uncompilable
+        } else {
+            reg.insert(key, FnRecord { orig_vc: orig, ..FnRecord::default() });
+            true
+        }
+    };
+    if should_hook {
+        island::fn_set_vectorcall(func, hook);
     }
-    island::fn_set_vectorcall(func, hook);
 }
 
 extern "C" fn func_watcher_cb(event: u32, fptr: *mut ffi::PyObject) {
-    ffi_guard!((), {
+    ffi_guard_no_err!((), {
         let key = fptr as usize;
         match event {
             island::FUNC_EV_CREATE => {
@@ -454,14 +628,18 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut ffi::PyObject) {
                 let restore = {
                     let mut reg = engine().registry.lock();
                     reg.get_mut(&key).map(|r| {
-                        let had_compiled = r.compiled.take().is_some();
-                        r.vetoed = true;
-                        (had_compiled, r.orig_vc)
+                        r.fn_epoch = r.fn_epoch.wrapping_add(1);
+                        let dropped = r.specs.len();
+                        r.specs.clear();
+                        r.blocked_epochs.clear();
+                        r.rejected_sigs.clear();
+                        r.uncompilable = true;
+                        (dropped, r.orig_vc)
                     })
                 };
-                if let Some((had_compiled, orig_vc)) = restore {
-                    if had_compiled {
-                        engine().stat_invalidations.fetch_add(1, Ordering::Relaxed);
+                if let Some((dropped, orig_vc)) = restore {
+                    if dropped > 0 {
+                        engine().stat_invalidations.fetch_add(dropped as u64, Ordering::Relaxed);
                     }
                     island::fn_set_vectorcall(fptr, orig_vc);
                 }
@@ -471,37 +649,94 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut ffi::PyObject) {
     })
 }
 
-extern "C" fn dict_watcher_cb(event: u32, dict: *mut ffi::PyObject) {
-    ffi_guard!((), {
-        let key = dict as usize;
+extern "C" fn dict_watcher_cb(event: u32, dict: *mut ffi::PyObject, key_obj: *mut ffi::PyObject) {
+    ffi_guard_no_err!((), {
+        let dkey = dict as usize;
         if event == island::DICT_EV_DEALLOCATED {
-            let removed = engine().dict_epochs.lock().remove(&key);
-            if let Some(ep) = removed { ep.fetch_add(1, Ordering::Release); }
-        } else if let Some(ep) = engine().dict_epochs.lock().get(&key) {
-            ep.fetch_add(1, Ordering::Release);
+            let removed = engine().dict_epochs.lock().remove(&dkey);
+            if let Some(entry) = removed {
+                entry.bump_all();
+            }
+            return;
+        }
+        let kind = island::classify_dict_key(key_obj);
+        let map = engine().dict_epochs.lock();
+        let Some(entry) = map.get(&dkey) else { return; };
+        match kind {
+            DictKeyKind::Ascii(bytes) => {
+                if let Some(ep) = entry.key_epochs.get(bytes) {
+                    ep.fetch_add(1, Ordering::Release);
+                }
+            }
+            DictKeyKind::Wildcard => entry.bump_all(),
+            DictKeyKind::NonAsciiExact => {}
         }
     })
 }
 
+fn collect_dict_functions(py: Python<'_>, dict: *mut ffi::PyObject, out: &mut Vec<Py<PyAny>>) {
+    if dict.is_null() { return; }
+    // SAFETY: Walks `dict` synchronously without mutating it and retains strong refs in `out`.
+    unsafe {
+        if ffi::PyDict_Check(dict) == 0 { return; }
+        let mut pos: ffi::Py_ssize_t = 0;
+        let mut k: *mut ffi::PyObject = ptr::null_mut();
+        let mut v: *mut ffi::PyObject = ptr::null_mut();
+        while ffi::PyDict_Next(dict, &mut pos, &mut k, &mut v) != 0 {
+            if ffi::PyFunction_Check(v) != 0 {
+                out.push(Bound::from_borrowed_ptr(py, v).unbind());
+            }
+        }
+    }
+}
+
 pub fn enable(py: Python<'_>, warmup: u64, caller_globals: *mut ffi::PyObject) {
     ensure_canon(py);
-    ensure_watchers();
+    let _ = ensure_watchers();
     engine().warmup.store(warmup.max(1), Ordering::Release);
     engine().enabled.store(true, Ordering::Release);
-    if !caller_globals.is_null() {
-        let mut to_attach = Vec::new();
-        // SAFETY: Walks borrowed `caller_globals` dict synchronously without mutating it.
-        unsafe {
-            if ffi::PyDict_Check(caller_globals) != 0 {
-                let mut pos: ffi::Py_ssize_t = 0;
-                let mut k: *mut ffi::PyObject = ptr::null_mut();
-                let mut v: *mut ffi::PyObject = ptr::null_mut();
-                while ffi::PyDict_Next(caller_globals, &mut pos, &mut k, &mut v) != 0 {
-                    if ffi::PyFunction_Check(v) != 0 { to_attach.push(v); }
+
+    // On GIL builds `disable()` restored `orig_vc`; re-hook live non-uncompilable entries.
+    if island::abi_layout().is_free_threaded == 0 {
+        let rehook: Vec<usize> = engine()
+            .registry
+            .lock()
+            .iter()
+            .filter(|(_, r)| !r.uncompilable)
+            .map(|(&k, _)| k)
+            .collect();
+        let hook: VectorcallFn = Some(vectorcall_entry);
+        for ptr_key in rehook {
+            island::fn_set_vectorcall(ptr_key as *mut ffi::PyObject, hook);
+        }
+    }
+
+    let mut to_attach: Vec<Py<PyAny>> = Vec::new();
+    collect_dict_functions(py, caller_globals, &mut to_attach);
+
+    let mut modules: Vec<Py<PyAny>> = Vec::new();
+    // SAFETY: `PyImport_GetModuleDict` returns the borrowed `sys.modules` dict; we retain strong
+    // module refs before walking each module's `__dict__` outside any `V16Mutex`.
+    unsafe {
+        let mod_dict = ffi::PyImport_GetModuleDict();
+        if !mod_dict.is_null() && ffi::PyDict_Check(mod_dict) != 0 {
+            let mut pos: ffi::Py_ssize_t = 0;
+            let mut k: *mut ffi::PyObject = ptr::null_mut();
+            let mut v: *mut ffi::PyObject = ptr::null_mut();
+            while ffi::PyDict_Next(mod_dict, &mut pos, &mut k, &mut v) != 0 {
+                if ffi::PyModule_Check(v) != 0 {
+                    modules.push(Bound::from_borrowed_ptr(py, v).unbind());
                 }
             }
         }
-        for f in to_attach { attach_function(py, f); }
+    }
+    for m in modules {
+        // SAFETY: `m` is an owned strong ref verified with `PyModule_Check`.
+        let md = unsafe { ffi::PyModule_GetDict(m.as_ptr()) };
+        collect_dict_functions(py, md, &mut to_attach);
+    }
+    for f in to_attach {
+        attach_function(py, f.as_ptr());
     }
 }
 
@@ -524,44 +759,44 @@ pub fn is_enabled() -> bool {
     engine().enabled.load(Ordering::Acquire)
 }
 
-pub fn compile_explicit(py: Python<'_>, func: *mut ffi::PyObject) -> bool {
-    ensure_watchers();
+fn ensure_record(func: *mut ffi::PyObject) -> u64 {
     let key = func as usize;
-    if let Some(c) = engine().registry.lock().get(&key).and_then(|r| r.compiled.clone()) {
-        let _ = c;
-        return true;
+    let orig = island::fn_get_vectorcall(func).or_else(island::fn_stock_vectorcall);
+    let mut reg = engine().registry.lock();
+    if let Some(rec) = reg.get(&key) {
+        return rec.fn_epoch;
     }
-    let fi = island::fn_info(func);
-    let Some(meta) = island::code_meta(py, fi.code) else { return false; };
+    reg.insert(key, FnRecord { orig_vc: orig, ..FnRecord::default() });
+    0
+}
+
+pub fn compile_explicit(py: Python<'_>, func: *mut ffi::PyObject) -> bool {
+    let _ = ensure_watchers();
+    let key = func as usize;
+    let start_epoch = ensure_record(func);
+    {
+        let mut reg = engine().registry.lock();
+        if let Some(r) = reg.get_mut(&key) {
+            let dropped = retire_stale_specs(r);
+            if dropped > 0 {
+                engine().stat_invalidations.fetch_add(dropped as u64, Ordering::Relaxed);
+            }
+            if !r.specs.is_empty() {
+                return true;
+            }
+            if r.uncompilable {
+                return false;
+            }
+        }
+    }
+    let fi = island::fn_info(py, func);
+    let Some(code_obj) = fi.code.as_ref() else { return false; };
+    let Some(meta) = island::code_meta(py, code_obj.as_ptr()) else { return false; };
     let arg_types = vec![ValType::I64; meta.argcount];
     match compile_func_with_types(py, func, &arg_types) {
-        Ok(comp) => {
-            let mut installed = false;
-            {
-                let mut reg = engine().registry.lock();
-                if !reg.contains_key(&key) {
-                    reg.insert(key, FnRecord {
-                        orig_vc: island::fn_get_vectorcall(func).or_else(island::fn_stock_vectorcall),
-                        ..FnRecord::default()
-                    });
-                }
-                if let Some(rec) = reg.get_mut(&key) && rec.compiled.is_none() {
-                    rec.compiled = Some(comp);
-                    installed = true;
-                }
-            }
-            if installed { engine().stat_compiled.fetch_add(1, Ordering::Relaxed); }
-            true
-        }
-        Err(_) => {
-            let mut reg = engine().registry.lock();
-            if !reg.contains_key(&key) {
-                reg.insert(key, FnRecord {
-                    orig_vc: island::fn_get_vectorcall(func).or_else(island::fn_stock_vectorcall),
-                    ..FnRecord::default()
-                });
-            }
-            if let Some(rec) = reg.get_mut(&key) { rec.vetoed = true; }
+        Ok(comp) => install_compiled(key, start_epoch, comp).is_some(),
+        Err(err) => {
+            let _ = record_compile_failure(key, start_epoch, &arg_types, err);
             false
         }
     }
@@ -572,22 +807,53 @@ pub fn call_explicit(py: Python<'_>, func: *mut ffi::PyObject, call_args: *mut f
     if !engine().registry.lock().contains_key(&key) {
         let _ = compile_explicit(py, func);
     }
-    let comp = engine().registry.lock().get(&key).and_then(|r| r.compiled.clone());
+    // SAFETY: `call_args` is a tuple built by caller for positional invocation.
+    let nargs = unsafe { ffi::PyTuple_Size(call_args) } as usize;
+    let mut inferred = Vec::with_capacity(nargs.min(8));
+    if nargs <= 8 {
+        for i in 0..nargs {
+            // SAFETY: `i < nargs`.
+            let obj = unsafe { ffi::PyTuple_GetItem(call_args, i as isize) };
+            if island::unbox_i64_exact(obj).is_some() {
+                inferred.push(ValType::I64);
+            } else if island::unbox_f64_exact(obj).is_some() {
+                inferred.push(ValType::F64);
+            } else {
+                inferred.clear();
+                break;
+            }
+        }
+    }
     let fallback = || {
         assert_unlocked();
         // SAFETY: `func` and `call_args` are live borrowed Python objects outside locks.
         unsafe { ffi::PyObject_CallObject(func, call_args) }
     };
+    let (comp, stale_dropped) = {
+        let mut reg = engine().registry.lock();
+        let Some(r) = reg.get_mut(&key) else {
+            drop(reg);
+            return fallback();
+        };
+        let dropped = retire_stale_specs(r);
+        if dropped > 0 {
+            engine().stat_invalidations.fetch_add(dropped as u64, Ordering::Relaxed);
+            r.stock_fallbacks += 1;
+            (None, true)
+        } else if inferred.len() == nargs {
+            (r.specs.iter().find(|s| s.param_types == inferred).cloned(), false)
+        } else {
+            (None, false)
+        }
+    };
     let Some(comp) = comp else {
-        if let Some(r) = engine().registry.lock().get_mut(&key) { r.stock_fallbacks += 1; }
+        if !stale_dropped
+            && let Some(r) = engine().registry.lock().get_mut(&key)
+        {
+            r.stock_fallbacks += 1;
+        }
         return fallback();
     };
-    // SAFETY: `call_args` is a tuple built by caller for positional invocation.
-    let nargs = unsafe { ffi::PyTuple_Size(call_args) } as usize;
-    if nargs != comp.param_types.len() {
-        if let Some(r) = engine().registry.lock().get_mut(&key) { r.stock_fallbacks += 1; }
-        return fallback();
-    }
     let mut raw = [0u64; 8];
     for (i, &ty) in comp.param_types.iter().enumerate() {
         // SAFETY: `i < nargs`.
@@ -614,16 +880,19 @@ pub fn inspect(func: *mut ffi::PyObject) -> InspectSnapshot {
     supported_ops.push("Return");
     supported_ops.push("ReturnPair");
     match engine().registry.lock().get(&(func as usize)) {
-        Some(r) => InspectSnapshot {
-            compiled: r.compiled.is_some(),
-            native_ok_returns: r.native_ok_returns,
-            deopt_exits: r.deopt_exits,
-            stock_fallbacks: r.stock_fallbacks,
-            guards_in_loop: r.compiled.as_ref().map_or(0, |c| c.guards_in_loop),
-            prim_ir: r.compiled.as_ref().map_or_else(Vec::new, |c| c.prim_ir.clone()),
-            op_names: r.compiled.as_ref().map_or_else(Vec::new, |c| c.op_names.clone()),
-            supported_ops,
-        },
+        Some(r) => {
+            let head = r.specs.first();
+            InspectSnapshot {
+                compiled: !r.specs.is_empty(),
+                native_ok_returns: r.native_ok_returns,
+                deopt_exits: r.deopt_exits,
+                stock_fallbacks: r.stock_fallbacks,
+                guards_in_loop: head.map_or(0, |c| c.guards_in_loop),
+                prim_ir: head.map_or_else(Vec::new, |c| c.prim_ir.clone()),
+                op_names: head.map_or_else(Vec::new, |c| c.op_names.clone()),
+                supported_ops,
+            }
+        }
         None => InspectSnapshot {
             compiled: false, native_ok_returns: 0, deopt_exits: 0, stock_fallbacks: 0,
             guards_in_loop: 0, prim_ir: Vec::new(), op_names: Vec::new(), supported_ops,
