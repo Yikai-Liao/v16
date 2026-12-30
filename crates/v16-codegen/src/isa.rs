@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: MIT
+//! Target ISA boundary trait and decode-sealed [`CompiledArtifact`].
+
+use std::fmt;
+
+use regalloc2::{MachineEnv, Output, PRegSet};
+use v16_codepool::PrologueCfi;
+
+use crate::ra::RaFunc;
+
+/// Supported emission target architectures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetArch {
+    X86_64,
+    AArch64,
+}
+
+impl TargetArch {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::AArch64 => "arm64",
+        }
+    }
+}
+
+/// Error returned when verification, register allocation, assembly, or decode sealing fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodegenError(pub String);
+
+impl fmt::Display for CodegenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CodegenError {}
+
+/// Architecture backend contract isolating register environments, emission, and decode checks.
+pub trait TargetIsa {
+    const ARCH: TargetArch;
+    fn machine_env() -> MachineEnv;
+    fn call_clobbers() -> PRegSet;
+    fn emit_function(
+        func: &RaFunc,
+        out: &Output,
+    ) -> Result<(Vec<u8>, Option<PrologueCfi>), CodegenError>;
+    fn decode_verify(code: &[u8]) -> Result<Vec<String>, CodegenError>;
+}
+
+/// Immutable machine-code artifact guaranteed decoded with 0 INVALID instructions and 0 NOPs.
+#[derive(Debug, Clone)]
+pub struct CompiledArtifact {
+    arch: TargetArch,
+    code: Vec<u8>,
+    prologue_cfi: Option<PrologueCfi>,
+    disasm: Vec<String>,
+}
+
+impl CompiledArtifact {
+    pub fn seal<I: TargetIsa>(
+        code: Vec<u8>,
+        prologue_cfi: Option<PrologueCfi>,
+    ) -> Result<Self, CodegenError> {
+        if code.is_empty() {
+            return Err(CodegenError("empty machine code".into()));
+        }
+        let disasm = I::decode_verify(&code)?;
+        Ok(Self { arch: I::ARCH, code, prologue_cfi, disasm })
+    }
+
+    pub fn arch(&self) -> TargetArch {
+        self.arch
+    }
+
+    pub fn code(&self) -> &[u8] {
+        &self.code
+    }
+
+    pub fn prologue_cfi(&self) -> Option<&PrologueCfi> {
+        self.prologue_cfi.as_ref()
+    }
+
+    pub fn disasm(&self) -> &[String] {
+        &self.disasm
+    }
+}

@@ -1,15 +1,91 @@
 // SPDX-License-Identifier: MIT
-//! `aarch64` AAPCS64 emitter (`v8..v15` strictly excluded; dedicated temps `x0..x3, x16, x17, d29, d31`).
+//! `aarch64` AAPCS64 backend (`v8..v15` excluded; `x0..x3, x16, x17, d29, d31` emitter temps).
 
 use asmkit::{Arch, CodeBuffer, CondCode, Environment, Label, OperandCast, aarch64 as a64};
-use regalloc2::{Allocation, Block, Edit, Function, InstOrEdit, Output, RegClass};
-use v16_codepool::{PrologueCfi, SavedReg};
-use v16_ir::{CmpPred, Libm1, PrimOp};
-
-use crate::{
-    CodegenError, LIBM_FLOORDIV_OFF, LIBM_HYPOT_OFF, LIBM_MOD_OFF, RaFunc, RaInst, STATUS_DEOPT,
-    STATUS_OK, STATUS_SAFEPOINT, libm1_offset, used_callee_saves,
+use exarmo_aarch64::disassemble as a64_disassemble;
+use regalloc2::{
+    Allocation, Block, Edit, Function, InstOrEdit, MachineEnv, Output, PReg, PRegSet, RegClass,
 };
+use v16_codepool::{PrologueCfi, SavedReg};
+use v16_ir::{BinaryOp, CmpPred, ConstVal, Math1, Math2, PrimOp, UnaryOp, ValType};
+
+use crate::isa::{CodegenError, TargetArch, TargetIsa};
+use crate::ra::{RaFunc, RaInst, preg_set, used_callee_saves};
+use crate::{
+    LIBM_FLOORDIV_OFF, LIBM_HYPOT_OFF, LIBM_MOD_OFF, RT_CLEAN_EVAL_BREAKER_OFF,
+    RT_EVAL_BREAKER_PTR_OFF, RT_LIBM_TABLE_OFF, STATUS_DEOPT, STATUS_OK, STATUS_SAFEPOINT,
+    libm1_offset,
+};
+
+/// `aarch64` AAPCS64 backend implementing [`TargetIsa`].
+pub struct AArch64;
+
+impl TargetIsa for AArch64 {
+    const ARCH: TargetArch = TargetArch::AArch64;
+
+    /// `scratch_by_class` (`x15`, `d30`) is disjoint from `preferred`/`non_preferred`,
+    /// callee-saved `v8..v15` are strictly excluded, and emitter temps are excluded from all sets.
+    fn machine_env() -> MachineEnv {
+        MachineEnv {
+            preferred_regs_by_class: [
+                preg_set(RegClass::Int, &[9, 10, 11, 12, 13, 14]),
+                preg_set(
+                    RegClass::Float,
+                    &[0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
+                ),
+                PRegSet::empty(),
+            ],
+            non_preferred_regs_by_class: [
+                preg_set(RegClass::Int, &[19, 20, 21, 22]),
+                PRegSet::empty(),
+                PRegSet::empty(),
+            ],
+            scratch_by_class: [
+                Some(PReg::new(15, RegClass::Int)),
+                Some(PReg::new(30, RegClass::Float)),
+                None,
+            ],
+            fixed_stack_slots: Vec::new(),
+        }
+    }
+
+    fn call_clobbers() -> PRegSet {
+        let mut set = PRegSet::empty();
+        for r in 9u8..=15 {
+            set.add(PReg::new(usize::from(r), RegClass::Int));
+        }
+        for r in (1u8..=7).chain(16..=28).chain([30u8]) {
+            set.add(PReg::new(usize::from(r), RegClass::Float));
+        }
+        set
+    }
+
+    fn emit_function(
+        func: &RaFunc,
+        out: &Output,
+    ) -> Result<(Vec<u8>, Option<PrologueCfi>), CodegenError> {
+        emit(func, out).map(|(b, cfi)| (b, Some(cfi)))
+    }
+
+    fn decode_verify(code: &[u8]) -> Result<Vec<String>, CodegenError> {
+        if !code.len().is_multiple_of(4) {
+            return Err(CodegenError(format!("aarch64 unaligned len {}", code.len())));
+        }
+        let mut out = Vec::new();
+        for (addr, dec) in a64_disassemble(code, 0) {
+            let inst = dec
+                .map_err(|e| CodegenError(format!("aarch64 INVALID at {addr:#x}: {e:?}")))?;
+            if inst.mnemonic().name() == "nop" {
+                return Err(CodegenError(format!("aarch64 NOP at {addr:#x}")));
+            }
+            out.push(inst.at(addr).to_string());
+        }
+        if out.len() * 4 != code.len() {
+            return Err(CodegenError("aarch64 decode count mismatch".into()));
+        }
+        Ok(out)
+    }
+}
 
 /// Safe conditional branch helper using `InstId::B.with_cc` (never `asmkit::aarch64`'s broken alias).
 fn bcond(asm: &mut a64::Assembler<'_>, cond: CondCode, target: Label) {
@@ -26,7 +102,9 @@ fn emit_setcc(asm: &mut a64::Assembler<'_>, dst: a64::Gp, cond: CondCode) {
 
 fn sp_adjust(asm: &mut a64::Assembler<'_>, add: bool, bytes: usize) {
     use a64::*;
-    if bytes == 0 { return; }
+    if bytes == 0 {
+        return;
+    }
     if bytes <= 4095 {
         if add { asm.add(sp, sp, imm(bytes as i64)); } else { asm.sub(sp, sp, imm(bytes as i64)); }
     } else {
@@ -37,23 +115,40 @@ fn sp_adjust(asm: &mut a64::Assembler<'_>, add: bool, bytes: usize) {
 
 fn sp_mem_x(asm: &mut a64::Assembler<'_>, load: bool, reg: a64::Gp, off: i32, tmp: a64::Gp) {
     use a64::*;
-    let addr = if off <= 32760 && off % 8 == 0 { ptr(sp, off) } else { asm.mov(tmp, imm(off as i64)); asm.add(tmp, sp, tmp); ptr(tmp, 0) };
-    if load { asm.ldr(reg, addr); } else { asm.str(reg, addr); }
-}
-fn sp_mem_d(asm: &mut a64::Assembler<'_>, load: bool, reg: a64::Vec, off: i32, tmp: a64::Gp) {
-    use a64::*;
-    let addr = if off <= 32760 && off % 8 == 0 { ptr(sp, off) } else { asm.mov(tmp, imm(off as i64)); asm.add(tmp, sp, tmp); ptr(tmp, 0) };
+    let addr = if off <= 32760 && off % 8 == 0 {
+        ptr(sp, off)
+    } else {
+        asm.mov(tmp, imm(off as i64));
+        asm.add(tmp, sp, tmp);
+        ptr(tmp, 0)
+    };
     if load { asm.ldr(reg, addr); } else { asm.str(reg, addr); }
 }
 
-pub(crate) fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenError> {
+fn sp_mem_d(asm: &mut a64::Assembler<'_>, load: bool, reg: a64::Vec, off: i32, tmp: a64::Gp) {
+    use a64::*;
+    let addr = if off <= 32760 && off % 8 == 0 {
+        ptr(sp, off)
+    } else {
+        asm.mov(tmp, imm(off as i64));
+        asm.add(tmp, sp, tmp);
+        ptr(tmp, 0)
+    };
+    if load { asm.ldr(reg, addr); } else { asm.str(reg, addr); }
+}
+
+fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi), CodegenError> {
     use a64::*;
     let saved = used_callee_saves(out, &[19, 20, 21, 22]);
     let spill_bytes = (out.num_spillslots * 8 + 15) & !15;
     let fixed_bytes = 32usize;
     let save_bytes = (saved.len() * 8 + 15) & !15;
     let frame_sub = spill_bytes + fixed_bytes + save_bytes;
-    let (args_off, rt_off, out_off) = (spill_bytes as i32, (spill_bytes + 8) as i32, (spill_bytes + 16) as i32);
+    let (args_off, rt_off, out_off) = (
+        spill_bytes as i32,
+        (spill_bytes + 8) as i32,
+        (spill_bytes + 16) as i32,
+    );
     let slot_off = |s: usize| (s * 8) as i32;
 
     let mut buf = CodeBuffer::new(Environment::new(Arch::AArch64));
@@ -71,7 +166,10 @@ pub(crate) fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi)
     for (i, &hw) in saved.iter().enumerate() {
         let off = (spill_bytes + fixed_bytes + i * 8) as i32;
         sp_mem_x(&mut asm, false, x(u32::from(hw)), off, x17);
-        saved_regs.push(SavedReg { dwarf_reg: u16::from(hw), cfa_offset: -16 - (frame_sub as i32) + off });
+        saved_regs.push(SavedReg {
+            dwarf_reg: u16::from(hw),
+            cfa_offset: -16 - (frame_sub as i32) + off,
+        });
     }
     sp_mem_x(&mut asm, false, x0, args_off, x17);
     sp_mem_x(&mut asm, false, x1, rt_off, x17);
@@ -100,7 +198,7 @@ pub(crate) fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi)
     };
     let call_tbl = |a: &mut Assembler<'_>, off: i32| {
         sp_mem_x(a, true, x16, rt_off, x17);
-        a.ldr(x16, ptr(x16, 16));
+        a.ldr(x16, ptr(x16, RT_LIBM_TABLE_OFF));
         a.ldr(x16, ptr(x16, off));
         a.blr(x16);
     };
@@ -132,7 +230,10 @@ pub(crate) fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi)
                             RegClass::Vector => unreachable!(),
                         }
                     }
-                    (None, None) => { ld_i(&mut asm, from, x16, x17); st_i(&mut asm, to, x16, x17); }
+                    (None, None) => {
+                        ld_i(&mut asm, from, x16, x17);
+                        st_i(&mut asm, to, x16, x17);
+                    }
                 },
                 InstOrEdit::Inst(inst) => {
                     let a = out.inst_allocs(inst);
@@ -146,7 +247,9 @@ pub(crate) fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi)
                         RaInst::Return | RaInst::ReturnPair => {
                             sp_mem_x(&mut asm, true, x17, out_off, x0);
                             for (idx, &al) in a.iter().enumerate() {
-                                if let Some(p) = al.as_reg() && p.class() == RegClass::Float {
+                                if let Some(p) = al.as_reg()
+                                    && p.class() == RegClass::Float
+                                {
                                     asm.fmov(x16, d(p.hw_enc() as u32));
                                 } else {
                                     ld_i(&mut asm, al, x16, x0);
@@ -157,180 +260,297 @@ pub(crate) fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi)
                             asm.b(epi_lbl);
                         }
                         RaInst::Deopt => asm.b(deopt_lbl),
-                        RaInst::Op(op) => match op {
+                        RaInst::Op { op, op_ty } => match op {
                             PrimOp::Param { index } => {
                                 sp_mem_x(&mut asm, true, x16, args_off, x17);
                                 asm.ldr(x16, ptr(x16, i32::from(index) * 8));
-                                if let Some(p) = a[0].as_reg() && p.class() == RegClass::Float {
+                                if let Some(p) = a[0].as_reg()
+                                    && p.class() == RegClass::Float
+                                {
                                     asm.fmov(d(p.hw_enc() as u32), x16);
                                 } else {
                                     st_i(&mut asm, a[0], x16, x17);
                                 }
                             }
-                            PrimOp::ConstI64 { value } => { asm.mov(x16, imm(value)); st_i(&mut asm, a[0], x16, x17); }
-                            PrimOp::ConstF64 { bits } => { asm.mov(x16, imm(bits as i64)); asm.fmov(d31, x16); st_f(&mut asm, a[0], d31, x17); }
-                            PrimOp::NegI64Ovf { .. } => { ld_i(&mut asm, a[1], x16, x17); asm.negs(x16, x16); bcond(&mut asm, CondCode::VS, deopt_lbl); st_i(&mut asm, a[0], x16, x17); }
-                            PrimOp::AbsI64Ovf { .. } => {
-                                let ok = asm.get_label();
-                                ld_i(&mut asm, a[1], x16, x17);
-                                asm.cmp(x16, imm(0));
-                                bcond(&mut asm, CondCode::GE, ok);
-                                asm.negs(x16, x16);
-                                bcond(&mut asm, CondCode::VS, deopt_lbl);
-                                asm.bind_label(ok);
-                                st_i(&mut asm, a[0], x16, x17);
-                            }
-                            PrimOp::BitNotI64 { .. } => { ld_i(&mut asm, a[1], x16, x17); asm.mvn(x16, x16); st_i(&mut asm, a[0], x16, x17); }
-                            PrimOp::AddI64Ovf { .. } | PrimOp::SubI64Ovf { .. } | PrimOp::MulI64Ovf { .. }
-                            | PrimOp::BitAndI64 { .. } | PrimOp::BitOrI64 { .. } | PrimOp::BitXorI64 { .. } => {
-                                ld_i(&mut asm, a[1], x16, x0);
-                                ld_i(&mut asm, a[2], x17, x0);
-                                if matches!(op, PrimOp::AddI64Ovf { .. }) { asm.adds(x16, x16, x17); bcond(&mut asm, CondCode::VS, deopt_lbl); }
-                                else if matches!(op, PrimOp::SubI64Ovf { .. }) { asm.subs(x16, x16, x17); bcond(&mut asm, CondCode::VS, deopt_lbl); }
-                                else if matches!(op, PrimOp::MulI64Ovf { .. }) {
-                                    asm.mul(x0, x16, x17);
-                                    asm.smulh(x1, x16, x17);
-                                    asm.asr(x2, x0, imm(63));
-                                    asm.cmp(x1, x2);
+                            PrimOp::Constant { val } => match val {
+                                ConstVal::I64(value) => {
+                                    asm.mov(x16, imm(value));
+                                    st_i(&mut asm, a[0], x16, x17);
+                                }
+                                ConstVal::F64(bits) => {
+                                    asm.mov(x16, imm(bits as i64));
+                                    asm.fmov(d31, x16);
+                                    st_f(&mut asm, a[0], d31, x17);
+                                }
+                                ConstVal::Bool(b) => {
+                                    asm.mov(x16, imm(i64::from(b)));
+                                    st_i(&mut asm, a[0], x16, x17);
+                                }
+                            },
+                            PrimOp::Unary { op: uop, .. } => match (uop, op_ty) {
+                                (UnaryOp::Neg, ValType::I64) => {
+                                    ld_i(&mut asm, a[1], x16, x17);
+                                    asm.negs(x16, x16);
+                                    bcond(&mut asm, CondCode::VS, deopt_lbl);
+                                    st_i(&mut asm, a[0], x16, x17);
+                                }
+                                (UnaryOp::Abs, ValType::I64) => {
+                                    let ok = asm.get_label();
+                                    ld_i(&mut asm, a[1], x16, x17);
+                                    asm.cmp(x16, imm(0));
+                                    bcond(&mut asm, CondCode::GE, ok);
+                                    asm.negs(x16, x16);
+                                    bcond(&mut asm, CondCode::VS, deopt_lbl);
+                                    asm.bind_label(ok);
+                                    st_i(&mut asm, a[0], x16, x17);
+                                }
+                                (UnaryOp::BitNot, ValType::I64) => {
+                                    ld_i(&mut asm, a[1], x16, x17);
+                                    asm.mvn(x16, x16);
+                                    st_i(&mut asm, a[0], x16, x17);
+                                }
+                                (UnaryOp::Neg, ValType::F64) => {
+                                    ld_f(&mut asm, a[1], d31, x17);
+                                    asm.fneg(d31, d31);
+                                    st_f(&mut asm, a[0], d31, x17);
+                                }
+                                (UnaryOp::Abs, ValType::F64) => {
+                                    ld_f(&mut asm, a[1], d31, x17);
+                                    asm.fabs(d31, d31);
+                                    st_f(&mut asm, a[0], d31, x17);
+                                }
+                                (UnaryOp::Math(func), ValType::F64) => {
+                                    if func == Math1::Sqrt {
+                                        asm.mov(x16, imm(0));
+                                        asm.fmov(d31, x16);
+                                        asm.fcmp(d0, d31);
+                                        bcond(&mut asm, CondCode::MI, deopt_lbl);
+                                    }
+                                    call_tbl(&mut asm, libm1_offset(func));
+                                }
+                                (UnaryOp::Neg | UnaryOp::Abs, ValType::Bool)
+                                | (UnaryOp::BitNot | UnaryOp::Math(_), ValType::I64 | ValType::Bool)
+                                | (UnaryOp::BitNot, ValType::F64) => {
+                                    unreachable!("unverified unary ({uop:?}, {op_ty:?})");
+                                }
+                            },
+                            PrimOp::Binary { op: bop, .. } => match (bop, op_ty) {
+                                (
+                                    BinaryOp::Add
+                                    | BinaryOp::Sub
+                                    | BinaryOp::Mul
+                                    | BinaryOp::BitAnd
+                                    | BinaryOp::BitOr
+                                    | BinaryOp::BitXor,
+                                    ValType::I64,
+                                ) => {
+                                    ld_i(&mut asm, a[1], x16, x0);
+                                    ld_i(&mut asm, a[2], x17, x0);
+                                    match bop {
+                                        BinaryOp::Add => {
+                                            asm.adds(x16, x16, x17);
+                                            bcond(&mut asm, CondCode::VS, deopt_lbl);
+                                        }
+                                        BinaryOp::Sub => {
+                                            asm.subs(x16, x16, x17);
+                                            bcond(&mut asm, CondCode::VS, deopt_lbl);
+                                        }
+                                        BinaryOp::Mul => {
+                                            asm.mul(x0, x16, x17);
+                                            asm.smulh(x1, x16, x17);
+                                            asm.asr(x2, x0, imm(63));
+                                            asm.cmp(x1, x2);
+                                            bcond(&mut asm, CondCode::NE, deopt_lbl);
+                                            asm.mov(x16, x0);
+                                        }
+                                        BinaryOp::BitAnd => asm.and_(x16, x16, x17),
+                                        BinaryOp::BitOr => asm.orr(x16, x16, x17),
+                                        BinaryOp::BitXor => asm.eor(x16, x16, x17),
+                                        BinaryOp::Div | BinaryOp::FloorDiv | BinaryOp::Mod
+                                        | BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Math(_) => {
+                                            unreachable!()
+                                        }
+                                    }
+                                    st_i(&mut asm, a[0], x16, x17);
+                                }
+                                (BinaryOp::Shl, ValType::I64) => {
+                                    ld_i(&mut asm, a[1], x16, x0);
+                                    ld_i(&mut asm, a[2], x17, x0);
+                                    asm.cmp(x17, imm(64));
+                                    bcond(&mut asm, CondCode::CS, deopt_lbl);
+                                    asm.lslv(x0, x16, x17);
+                                    asm.asrv(x1, x0, x17);
+                                    asm.cmp(x1, x16);
                                     bcond(&mut asm, CondCode::NE, deopt_lbl);
-                                    asm.mov(x16, x0);
+                                    st_i(&mut asm, a[0], x0, x17);
                                 }
-                                else if matches!(op, PrimOp::BitAndI64 { .. }) { asm.and_(x16, x16, x17); }
-                                else if matches!(op, PrimOp::BitOrI64 { .. }) { asm.orr(x16, x16, x17); }
-                                else { asm.eor(x16, x16, x17); }
-                                st_i(&mut asm, a[0], x16, x17);
-                            }
-                            PrimOp::ShlI64Ovf { .. } => {
-                                ld_i(&mut asm, a[1], x16, x0);
-                                ld_i(&mut asm, a[2], x17, x0);
-                                asm.cmp(x17, imm(64));
-                                bcond(&mut asm, CondCode::CS, deopt_lbl);
-                                asm.lslv(x0, x16, x17);
-                                asm.asrv(x1, x0, x17);
-                                asm.cmp(x1, x16);
-                                bcond(&mut asm, CondCode::NE, deopt_lbl);
-                                st_i(&mut asm, a[0], x0, x17);
-                            }
-                            PrimOp::ShrI64 { .. } => {
-                                let ok = asm.get_label();
-                                ld_i(&mut asm, a[1], x16, x0);
-                                ld_i(&mut asm, a[2], x17, x0);
-                                asm.cmp(x17, imm(0));
-                                bcond(&mut asm, CondCode::LT, deopt_lbl);
-                                asm.cmp(x17, imm(63));
-                                bcond(&mut asm, CondCode::LE, ok);
-                                asm.mov(x17, imm(63));
-                                asm.bind_label(ok);
-                                asm.asrv(x16, x16, x17);
-                                st_i(&mut asm, a[0], x16, x17);
-                            }
-                            PrimOp::FloorDivI64 { .. } | PrimOp::ModI64 { .. } => {
-                                let (chk_ok, done) = (asm.get_label(), asm.get_label());
-                                ld_i(&mut asm, a[1], x16, x0);
-                                ld_i(&mut asm, a[2], x17, x0);
-                                asm.cbz(x17, deopt_lbl);
-                                asm.mov(x0, imm(-1));
-                                asm.cmp(x17, x0);
-                                bcond(&mut asm, CondCode::NE, chk_ok);
-                                asm.mov(x0, imm(i64::MIN));
-                                asm.cmp(x16, x0);
-                                bcond(&mut asm, CondCode::EQ, deopt_lbl);
-                                asm.bind_label(chk_ok);
-                                asm.sdiv(x0, x16, x17);
-                                asm.msub(x1, x0, x17, x16);
-                                asm.cbz(x1, done);
-                                asm.eor(x2, x1, x17);
-                                asm.cmp(x2, imm(0));
-                                bcond(&mut asm, CondCode::GE, done);
-                                if matches!(op, PrimOp::FloorDivI64 { .. }) { asm.sub(x0, x0, imm(1)); }
-                                else { asm.add(x1, x1, x17); }
-                                asm.bind_label(done);
-                                st_i(&mut asm, a[0], if matches!(op, PrimOp::FloorDivI64 { .. }) { x0 } else { x1 }, x17);
-                            }
-                            PrimOp::CmpI64 { pred, .. } => {
-                                let cond = match pred {
-                                    CmpPred::Eq => CondCode::EQ, CmpPred::Ne => CondCode::NE,
-                                    CmpPred::Lt => CondCode::LT, CmpPred::Le => CondCode::LE,
-                                    CmpPred::Gt => CondCode::GT, CmpPred::Ge => CondCode::GE,
-                                };
-                                ld_i(&mut asm, a[1], x16, x0);
-                                ld_i(&mut asm, a[2], x17, x0);
-                                asm.cmp(x16, x17);
-                                emit_setcc(&mut asm, x16, cond);
-                                st_i(&mut asm, a[0], x16, x17);
-                            }
-                            PrimOp::AddF64 { .. } | PrimOp::SubF64 { .. } | PrimOp::MulF64 { .. } | PrimOp::DivF64 { .. } => {
-                                ld_f(&mut asm, a[2], d31, x17);
-                                if matches!(op, PrimOp::DivF64 { .. }) {
-                                    asm.mov(x16, imm(0));
-                                    asm.fmov(d29, x16);
-                                    asm.fcmp(d31, d29);
+                                (BinaryOp::Shr, ValType::I64) => {
+                                    let ok = asm.get_label();
+                                    ld_i(&mut asm, a[1], x16, x0);
+                                    ld_i(&mut asm, a[2], x17, x0);
+                                    asm.cmp(x17, imm(0));
+                                    bcond(&mut asm, CondCode::LT, deopt_lbl);
+                                    asm.cmp(x17, imm(63));
+                                    bcond(&mut asm, CondCode::LE, ok);
+                                    asm.mov(x17, imm(63));
+                                    asm.bind_label(ok);
+                                    asm.asrv(x16, x16, x17);
+                                    st_i(&mut asm, a[0], x16, x17);
+                                }
+                                (BinaryOp::FloorDiv | BinaryOp::Mod, ValType::I64) => {
+                                    let (chk_ok, done) = (asm.get_label(), asm.get_label());
+                                    ld_i(&mut asm, a[1], x16, x0);
+                                    ld_i(&mut asm, a[2], x17, x0);
+                                    asm.cbz(x17, deopt_lbl);
+                                    asm.mov(x0, imm(-1));
+                                    asm.cmp(x17, x0);
+                                    bcond(&mut asm, CondCode::NE, chk_ok);
+                                    asm.mov(x0, imm(i64::MIN));
+                                    asm.cmp(x16, x0);
                                     bcond(&mut asm, CondCode::EQ, deopt_lbl);
+                                    asm.bind_label(chk_ok);
+                                    asm.sdiv(x0, x16, x17);
+                                    asm.msub(x1, x0, x17, x16);
+                                    asm.cbz(x1, done);
+                                    asm.eor(x2, x1, x17);
+                                    asm.cmp(x2, imm(0));
+                                    bcond(&mut asm, CondCode::GE, done);
+                                    if bop == BinaryOp::FloorDiv {
+                                        asm.sub(x0, x0, imm(1));
+                                    } else {
+                                        asm.add(x1, x1, x17);
+                                    }
+                                    asm.bind_label(done);
+                                    st_i(&mut asm, a[0], if bop == BinaryOp::FloorDiv { x0 } else { x1 }, x17);
                                 }
-                                ld_f(&mut asm, a[1], d29, x17);
-                                if matches!(op, PrimOp::AddF64 { .. }) { asm.fadd(d31, d29, d31); }
-                                else if matches!(op, PrimOp::SubF64 { .. }) { asm.fsub(d31, d29, d31); }
-                                else if matches!(op, PrimOp::MulF64 { .. }) { asm.fmul(d31, d29, d31); }
-                                else { asm.fdiv(d31, d29, d31); }
-                                st_f(&mut asm, a[0], d31, x17);
-                            }
-                            PrimOp::FloorDivF64 { .. } => {
-                                asm.mov(x16, imm(0));
-                                asm.fmov(d31, x16);
-                                asm.fcmp(d1, d31);
-                                bcond(&mut asm, CondCode::EQ, deopt_lbl);
-                                call_tbl(&mut asm, LIBM_FLOORDIV_OFF);
-                            }
-                            PrimOp::ModF64 { .. } => {
-                                asm.mov(x16, imm(0));
-                                asm.fmov(d31, x16);
-                                asm.fcmp(d1, d31);
-                                bcond(&mut asm, CondCode::EQ, deopt_lbl);
-                                call_tbl(&mut asm, LIBM_MOD_OFF);
-                            }
-                            PrimOp::NegF64 { .. } => { ld_f(&mut asm, a[1], d31, x17); asm.fneg(d31, d31); st_f(&mut asm, a[0], d31, x17); }
-                            PrimOp::AbsF64 { .. } => { ld_f(&mut asm, a[1], d31, x17); asm.fabs(d31, d31); st_f(&mut asm, a[0], d31, x17); }
-                            PrimOp::CmpF64 { pred, .. } => {
-                                ld_f(&mut asm, a[1], d29, x17);
-                                ld_f(&mut asm, a[2], d31, x17);
-                                asm.fcmp(d29, d31);
-                                let cond = match pred {
-                                    CmpPred::Eq => CondCode::EQ, CmpPred::Ne => CondCode::NE,
-                                    CmpPred::Lt => CondCode::MI, CmpPred::Le => CondCode::LS,
-                                    CmpPred::Gt => CondCode::GT, CmpPred::Ge => CondCode::GE,
-                                };
-                                emit_setcc(&mut asm, x16, cond);
-                                st_i(&mut asm, a[0], x16, x17);
-                            }
-                            PrimOp::IntToF64 { .. } => { ld_i(&mut asm, a[1], x16, x17); asm.scvtf(d31, x16); st_f(&mut asm, a[0], d31, x17); }
-                            PrimOp::F64ToInt { .. } => {
-                                ld_f(&mut asm, a[1], d31, x17);
-                                asm.mov(x16, imm(0xC3E0_0000_0000_0000u64 as i64)); // -2^63
-                                asm.fmov(d29, x16);
-                                asm.fcmp(d31, d29);
-                                bcond(&mut asm, CondCode::LT, deopt_lbl); // < -2^63 or NaN
-                                asm.mov(x16, imm(0x43E0_0000_0000_0000u64 as i64)); // +2^63
-                                asm.fmov(d29, x16);
-                                asm.fcmp(d31, d29);
-                                bcond(&mut asm, CondCode::GE, deopt_lbl); // >= +2^63
-                                asm.fcvtzs(x16, d31);
-                                st_i(&mut asm, a[0], x16, x17);
-                            }
-                            PrimOp::LibmUnary { func, .. } => {
-                                if func == Libm1::Sqrt {
+                                (
+                                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div,
+                                    ValType::F64,
+                                ) => {
+                                    ld_f(&mut asm, a[2], d31, x17);
+                                    if bop == BinaryOp::Div {
+                                        asm.mov(x16, imm(0));
+                                        asm.fmov(d29, x16);
+                                        asm.fcmp(d31, d29);
+                                        bcond(&mut asm, CondCode::EQ, deopt_lbl);
+                                    }
+                                    ld_f(&mut asm, a[1], d29, x17);
+                                    match bop {
+                                        BinaryOp::Add => asm.fadd(d31, d29, d31),
+                                        BinaryOp::Sub => asm.fsub(d31, d29, d31),
+                                        BinaryOp::Mul => asm.fmul(d31, d29, d31),
+                                        BinaryOp::Div => asm.fdiv(d31, d29, d31),
+                                        BinaryOp::FloorDiv | BinaryOp::Mod | BinaryOp::BitAnd
+                                        | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl
+                                        | BinaryOp::Shr | BinaryOp::Math(_) => unreachable!(),
+                                    }
+                                    st_f(&mut asm, a[0], d31, x17);
+                                }
+                                (BinaryOp::FloorDiv, ValType::F64) => {
                                     asm.mov(x16, imm(0));
                                     asm.fmov(d31, x16);
-                                    asm.fcmp(d0, d31);
-                                    bcond(&mut asm, CondCode::MI, deopt_lbl);
+                                    asm.fcmp(d1, d31);
+                                    bcond(&mut asm, CondCode::EQ, deopt_lbl);
+                                    call_tbl(&mut asm, LIBM_FLOORDIV_OFF);
                                 }
-                                call_tbl(&mut asm, libm1_offset(func));
-                            }
-                            PrimOp::LibmBinary { .. } => call_tbl(&mut asm, LIBM_HYPOT_OFF),
+                                (BinaryOp::Mod, ValType::F64) => {
+                                    asm.mov(x16, imm(0));
+                                    asm.fmov(d31, x16);
+                                    asm.fcmp(d1, d31);
+                                    bcond(&mut asm, CondCode::EQ, deopt_lbl);
+                                    call_tbl(&mut asm, LIBM_MOD_OFF);
+                                }
+                                (BinaryOp::Math(Math2::Hypot), ValType::F64) => {
+                                    call_tbl(&mut asm, LIBM_HYPOT_OFF);
+                                }
+                                (
+                                    BinaryOp::Div | BinaryOp::Math(_),
+                                    ValType::I64 | ValType::Bool,
+                                )
+                                | (
+                                    BinaryOp::BitAnd
+                                    | BinaryOp::BitOr
+                                    | BinaryOp::BitXor
+                                    | BinaryOp::Shl
+                                    | BinaryOp::Shr,
+                                    ValType::F64 | ValType::Bool,
+                                )
+                                | (
+                                    BinaryOp::Add
+                                    | BinaryOp::Sub
+                                    | BinaryOp::Mul
+                                    | BinaryOp::FloorDiv
+                                    | BinaryOp::Mod,
+                                    ValType::Bool,
+                                ) => unreachable!("unverified binary ({bop:?}, {op_ty:?})"),
+                            },
+                            PrimOp::Compare { pred, .. } => match op_ty {
+                                ValType::I64 => {
+                                    let cond = match pred {
+                                        CmpPred::Eq => CondCode::EQ,
+                                        CmpPred::Ne => CondCode::NE,
+                                        CmpPred::Lt => CondCode::LT,
+                                        CmpPred::Le => CondCode::LE,
+                                        CmpPred::Gt => CondCode::GT,
+                                        CmpPred::Ge => CondCode::GE,
+                                    };
+                                    ld_i(&mut asm, a[1], x16, x0);
+                                    ld_i(&mut asm, a[2], x17, x0);
+                                    asm.cmp(x16, x17);
+                                    emit_setcc(&mut asm, x16, cond);
+                                    st_i(&mut asm, a[0], x16, x17);
+                                }
+                                ValType::F64 => {
+                                    ld_f(&mut asm, a[1], d29, x17);
+                                    ld_f(&mut asm, a[2], d31, x17);
+                                    asm.fcmp(d29, d31);
+                                    let cond = match pred {
+                                        CmpPred::Eq => CondCode::EQ,
+                                        CmpPred::Ne => CondCode::NE,
+                                        CmpPred::Lt => CondCode::MI,
+                                        CmpPred::Le => CondCode::LS,
+                                        CmpPred::Gt => CondCode::GT,
+                                        CmpPred::Ge => CondCode::GE,
+                                    };
+                                    emit_setcc(&mut asm, x16, cond);
+                                    st_i(&mut asm, a[0], x16, x17);
+                                }
+                                ValType::Bool => unreachable!("unverified compare on bool"),
+                            },
+                            PrimOp::Cast { to, .. } => match (op_ty, to) {
+                                (ValType::I64, ValType::F64) => {
+                                    ld_i(&mut asm, a[1], x16, x17);
+                                    asm.scvtf(d31, x16);
+                                    st_f(&mut asm, a[0], d31, x17);
+                                }
+                                (ValType::F64, ValType::I64) => {
+                                    ld_f(&mut asm, a[1], d31, x17);
+                                    asm.mov(x16, imm(0xC3E0_0000_0000_0000u64 as i64));
+                                    asm.fmov(d29, x16);
+                                    asm.fcmp(d31, d29);
+                                    bcond(&mut asm, CondCode::LT, deopt_lbl);
+                                    asm.mov(x16, imm(0x43E0_0000_0000_0000u64 as i64));
+                                    asm.fmov(d29, x16);
+                                    asm.fcmp(d31, d29);
+                                    bcond(&mut asm, CondCode::GE, deopt_lbl);
+                                    asm.fcvtzs(x16, d31);
+                                    st_i(&mut asm, a[0], x16, x17);
+                                }
+                                (ValType::Bool, ValType::I64) => {
+                                    ld_i(&mut asm, a[1], x16, x17);
+                                    st_i(&mut asm, a[0], x16, x17);
+                                }
+                                (ValType::I64, ValType::I64 | ValType::Bool)
+                                | (ValType::F64, ValType::F64 | ValType::Bool)
+                                | (ValType::Bool, ValType::F64 | ValType::Bool) => {
+                                    unreachable!("unverified cast {op_ty:?} -> {to:?}");
+                                }
+                            },
                             PrimOp::SafepointPoll {} => {
                                 sp_mem_x(&mut asm, true, x16, rt_off, x17);
-                                asm.ldr(x17, ptr(x16, 0));
+                                asm.ldr(x17, ptr(x16, RT_EVAL_BREAKER_PTR_OFF));
                                 asm.ldr(x17, ptr(x17, 0));
-                                asm.ldr(x16, ptr(x16, 8));
+                                asm.ldr(x16, ptr(x16, RT_CLEAN_EVAL_BREAKER_OFF));
                                 asm.cmp(x17, x16);
                                 bcond(&mut asm, CondCode::NE, sp_lbl);
                             }
@@ -353,10 +573,17 @@ pub(crate) fn emit(func: &RaFunc, out: &Output) -> Result<(Vec<u8>, PrologueCfi)
     sp_adjust(&mut asm, true, frame_sub);
     asm.ldp(x29, x30, ptr_post(sp, 16));
     asm.ret(x30);
-    if let Some(err) = asm.error() { return Err(CodegenError(format!("aarch64 asm: {err:?}"))); }
+    if let Some(err) = asm.error() {
+        return Err(CodegenError(format!("aarch64 asm: {err:?}")));
+    }
     let fin = buf.finish().map_err(|e| CodegenError(format!("aarch64 finalize: {e:?}")))?;
-    Ok((fin.data().to_vec(), PrologueCfi {
-        frame_size: (16 + frame_sub) as u32,
-        cfa_reg: Some(29), saved_regs, prolog_end_offset,
-    }))
+    Ok((
+        fin.data().to_vec(),
+        PrologueCfi {
+            frame_size: (16 + frame_sub) as u32,
+            cfa_reg: Some(29),
+            saved_regs,
+            prolog_end_offset,
+        },
+    ))
 }
