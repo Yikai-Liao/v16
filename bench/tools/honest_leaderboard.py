@@ -7,10 +7,14 @@ Interface contract:
       * Tier 2: Core Python (`callable_dispatch`, `object_layout_sroa`, `container_bytes_str`,
         `strip_simd`, `deopt_exceptions`)
       * Tier 3: Real-World Composites (`canonical_suites`, `realworld_composites`)
-  - Attributes native execution strictly via per-target `inspect(fn)["native_ok_returns"]`
-    and `stock_fallbacks`.
+  - Attributes native execution strictly via per-target `inspect(fn)["native_ok_returns"]`,
+    `stock_fallbacks`, and `deopt_exits` (partial fallbacks never count as `truly_native`).
   - Computes every tier's geometric mean speedup across ALL cases in the tier, including
     uncompiled and fallback cases at their real measured ~1.0x (or slower) wall-clock ratio.
+  - Supports `--check-ratchet [bench/ratchet.json]` and `--ratchet-mode {strict,refactor}`:
+      * `strict` fails on any `native_count` or `geomean_speedup` regression.
+      * `refactor` prints loud `[REFACTOR-WARN]` deltas for temporary speedup dips while
+        still enforcing correctness and `native_count >= min_native_count`.
 """
 
 from __future__ import annotations
@@ -50,6 +54,22 @@ TIERS: tuple[tuple[str, frozenset[str]], ...] = (
         frozenset({"canonical_suites", "realworld_composites"}),
     ),
 )
+
+
+def is_truly_native(
+    *,
+    compiled: bool,
+    native_ok_returns: int,
+    stock_fallbacks: int,
+    deopt_exits: int,
+) -> bool:
+    """Return True iff the target ran natively with zero steady-state fallbacks or deopts."""
+    return (
+        bool(compiled)
+        and int(native_ok_returns) > 0
+        and int(stock_fallbacks) == 0
+        and int(deopt_exits) == 0
+    )
 
 
 def _snapshot_targets(v16: Any, targets: list[Any]) -> list[dict[str, Any]]:
@@ -117,7 +137,13 @@ def _measure_case(v16: Any, case: Any, seed: int, repeats: int | None, quick: bo
     native_ok_returns = sum(max(0, a["native_ok_returns"] - b["native_ok_returns"]) for b, a in zip(before, after))
     stock_fallbacks = sum(max(0, a["stock_fallbacks"] - b["stock_fallbacks"]) for b, a in zip(before, after))
     deopt_exits = sum(max(0, a["deopt_exits"] - b["deopt_exits"]) for b, a in zip(before, after))
-    truly_native = compiled and native_ok_returns > 0
+    truly_native = is_truly_native(
+        compiled=compiled,
+        native_ok_returns=native_ok_returns,
+        stock_fallbacks=stock_fallbacks,
+        deopt_exits=deopt_exits,
+    )
+    partial_native = compiled and native_ok_returns > 0 and not truly_native
     speedup = cpython_ns / v16_ns
     return {
         "id": case.id,
@@ -125,6 +151,7 @@ def _measure_case(v16: Any, case: Any, seed: int, repeats: int | None, quick: bo
         "repeats": n_rep,
         "compiled": compiled,
         "truly_native": truly_native,
+        "partial_native": partial_native,
         "native_ok_returns": native_ok_returns,
         "stock_fallbacks": stock_fallbacks,
         "deopt_exits": deopt_exits,
@@ -184,11 +211,12 @@ def _print_table(report: dict[str, Any]) -> None:
             f"(geomean={tier['geomean_speedup']:.3f}x, native={tier['native_count']}/{tier['cases']} "
             f"= {tier['native_pct']:.1f}%) ==="
         )
-        print(f"{'case':58s} {'cmp':3s} {'nat_ok':>7s} {'fb':>5s} {'cpy_ns':>10s} {'v16_ns':>10s} {'x':>7s}")
+        print(f"{'case':58s} {'nat':3s} {'nat_ok':>7s} {'fb':>5s} {'deopt':>5s} {'cpy_ns':>10s} {'v16_ns':>10s} {'x':>7s}")
         for r in tier["results"]:
+            flag = "Y" if r["truly_native"] else ("P" if r.get("partial_native") else "N")
             print(
-                f"{r['id']:58s} {'Y' if r['compiled'] else 'N':3s} "
-                f"{r['native_ok_returns']:7d} {r['stock_fallbacks']:5d} "
+                f"{r['id']:58s} {flag:3s} "
+                f"{r['native_ok_returns']:7d} {r['stock_fallbacks']:5d} {r['deopt_exits']:5d} "
                 f"{r['cpython_ns']:10.1f} {r['v16_ns']:10.1f} {r['speedup']:7.3f}"
             )
     print(
@@ -198,19 +226,116 @@ def _print_table(report: dict[str, Any]) -> None:
     )
 
 
+def check_ratchet(
+    report: dict[str, Any],
+    ratchet: dict[str, Any],
+    *,
+    mode_override: str | None = None,
+) -> tuple[list[str], list[str], str]:
+    """Check leaderboard report against ratchet thresholds; returns (failures, warnings, mode)."""
+    configured_mode = ratchet.get("ratchet_mode", "strict")
+    phase = str(ratchet.get("phase", "")).strip()
+    mode = mode_override or configured_mode
+    failures: list[str] = []
+    warnings: list[str] = []
+    if mode not in ("strict", "refactor"):
+        failures.append(f"ratchet: invalid ratchet_mode {mode!r} (expected 'strict' or 'refactor')")
+        return failures, warnings, mode
+    if configured_mode == "refactor" and not phase:
+        failures.append("ratchet: ratchet_mode='refactor' requires a non-empty 'phase' note")
+
+    by_tier = {t["tier"]: t for t in report["tiers"]}
+    for tier_name, spec in ratchet.get("tiers", {}).items():
+        if tier_name not in by_tier:
+            failures.append(f"ratchet[{tier_name}]: tier missing from leaderboard report")
+            continue
+        actual = by_tier[tier_name]
+        min_nat = int(spec["min_native_count"])
+        min_geo = float(spec["min_geomean_speedup"])
+        if actual["native_count"] < min_nat:
+            failures.append(
+                f"ratchet[{tier_name}]: native_count {actual['native_count']} < min_native_count {min_nat}"
+            )
+        if actual["geomean_speedup"] < min_geo:
+            delta = actual["geomean_speedup"] - min_geo
+            msg = (
+                f"ratchet[{tier_name}]: geomean_speedup {actual['geomean_speedup']:.4f}x "
+                f"< min_geomean_speedup {min_geo:.4f}x (delta={delta:+.4f}x)"
+            )
+            if mode == "refactor":
+                warnings.append(f"[REFACTOR-WARN phase={phase or 'override'}] {msg}")
+            else:
+                failures.append(msg)
+
+    overall = ratchet.get("overall", {})
+    if overall:
+        min_nat = int(overall["min_native_count"])
+        min_geo = float(overall["min_geomean_speedup"])
+        if report["native_count"] < min_nat:
+            failures.append(
+                f"ratchet[overall]: native_count {report['native_count']} < min_native_count {min_nat}"
+            )
+        if report["overall_geomean_speedup"] < min_geo:
+            delta = report["overall_geomean_speedup"] - min_geo
+            msg = (
+                f"ratchet[overall]: geomean_speedup {report['overall_geomean_speedup']:.4f}x "
+                f"< min_geomean_speedup {min_geo:.4f}x (delta={delta:+.4f}x)"
+            )
+            if mode == "refactor":
+                warnings.append(f"[REFACTOR-WARN phase={phase or 'override'}] {msg}")
+            else:
+                failures.append(msg)
+    return failures, warnings, mode
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Honest 3-tier V16 vs CPython speedup leaderboard")
     parser.add_argument("--quick", action="store_true", help="Fast mode (<10s)")
     parser.add_argument("--json", action="store_true", help="Emit JSON report")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--repeats", type=int)
+    parser.add_argument(
+        "--check-ratchet",
+        nargs="?",
+        const="bench/ratchet.json",
+        type=Path,
+        help="Validate tiers and overall metrics against ratchet JSON (default: bench/ratchet.json)",
+    )
+    parser.add_argument(
+        "--ratchet-mode",
+        choices=("strict", "refactor"),
+        help="Override ratchet_mode from ratchet JSON ('strict' or 'refactor')",
+    )
     args = parser.parse_args()
     report = run_leaderboard(quick=args.quick, seed=args.seed, repeats=args.repeats)
+    failures: list[str] = []
+    warnings: list[str] = []
+    if args.check_ratchet is not None:
+        ratchet = json.loads(args.check_ratchet.read_text(encoding="utf-8"))
+        failures, warnings, mode = check_ratchet(report, ratchet, mode_override=args.ratchet_mode)
+        report["ratchet"] = {
+            "path": str(args.check_ratchet),
+            "mode": mode,
+            "phase": ratchet.get("phase", ""),
+            "ok": not failures,
+            "warnings": warnings,
+            "failures": failures,
+        }
     if args.json:
         print(json.dumps(report, indent=2))
     else:
         _print_table(report)
-    return 0
+        for warn in warnings:
+            print(warn, file=sys.stderr)
+        for fail in failures:
+            print(f"ERROR: {fail}", file=sys.stderr)
+        if args.check_ratchet is not None:
+            print(
+                f"RATCHET ({report['ratchet']['mode']}): "
+                f"{'PASS' if not failures else 'FAIL'} "
+                f"(warnings={len(warnings)}, failures={len(failures)})"
+            )
+    return 0 if not failures else 1
 
 
 if __name__ == "__main__":

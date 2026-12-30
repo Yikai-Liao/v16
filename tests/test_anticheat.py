@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Language-agnostic black-box anti-cheat suite (Gates 1-4) for C++20 and Rust _v16 engines.
+"""Language-agnostic black-box anti-cheat suite (Gates 1-5) for C++20 and Rust _v16 engines.
 
 Interface contract:
   - Tests ONLY the public `v16` / `v16.debug` contract plus repo PrimIR truth-table files when
@@ -254,6 +254,7 @@ class TestAntiCheatGates(unittest.TestCase):
         for _ in range(6):
             self.assertEqual(next(cold_fn(5)), 6)
         cold_info = v16.inspect(cold_fn)
+        # INTENTIONALLY_UNCOMPILABLE: GENERATOR_CORO
         self.assertFalse(cold_info["compiled"])
         self.assertEqual(cold_info["native_ok_returns"], 0)
 
@@ -586,6 +587,75 @@ class TestAntiCheatGates(unittest.TestCase):
             exp1 = watch_fn(32)
         got1 = watch_fn(32)
         self.assertEqual(got1, exp1, f"seed={seed} stale global after watcher invalidation")
+
+    def test_gate5_antitoy_metamorphic_and_wx_traps(self) -> None:
+        # 1. honest_leaderboard must reject partial-fallback and deopt-exiting targets as truly_native.
+        lb_dir = str(REPO_ROOT / "bench/tools")
+        if lb_dir not in sys.path:
+            sys.path.insert(0, lb_dir)
+        import honest_leaderboard
+
+        self.assertFalse(
+            honest_leaderboard.is_truly_native(
+                compiled=True,
+                native_ok_returns=400,
+                stock_fallbacks=400,
+                deopt_exits=0,
+            ),
+            "50%-fallback target must NOT be credited as truly_native",
+        )
+        self.assertFalse(
+            honest_leaderboard.is_truly_native(
+                compiled=True,
+                native_ok_returns=400,
+                stock_fallbacks=0,
+                deopt_exits=1,
+            ),
+            "deopt-exiting target must NOT be credited as truly_native",
+        )
+        self.assertTrue(
+            honest_leaderboard.is_truly_native(
+                compiled=True,
+                native_ok_returns=400,
+                stock_fallbacks=0,
+                deopt_exits=0,
+            )
+        )
+
+        # 2. Metamorphic dual-ISA dry_run: multi-local random-named function emits non-empty zero-NOP asm.
+        v16.enable(warmup=2)
+        fn_m = f"meta_{secrets.token_hex(5)}"
+        v_acc = f"acc_{secrets.token_hex(4)}"
+        v_tmp = f"tmp_{secrets.token_hex(4)}"
+        v_idx = f"idx_{secrets.token_hex(4)}"
+        v_ext = f"ext_{secrets.token_hex(4)}"
+        meta_fn, _ = _exec_fresh(
+            f"def {fn_m}(n, bias):\n"
+            f"    {v_acc} = bias\n"
+            f"    {v_ext} = 3\n"
+            f"    for {v_idx} in range(n):\n"
+            f"        {v_tmp} = ({v_idx} * {v_ext}) ^ 5\n"
+            f"        {v_acc} = {v_acc} + {v_tmp}\n"
+            f"    return {v_acc}\n",
+            fn_m,
+        )
+        for _ in range(4):
+            meta_fn(24, 7)
+        info = v16.inspect(meta_fn)
+        self.assertTrue(info["compiled"])
+        self.assertGreater(info["native_ok_returns"], 0)
+        self.assertEqual(info["stock_fallbacks"], 0)
+        dr = _assert_zero_nop_dry_run(meta_fn, (24, 7), "gate5_metamorphic")
+        self.assertEqual(dr["arm64"]["ok"], dr["x86_64"]["ok"])
+
+        # 3. Mechanical W^X enforcement: zero rwxp mappings on Linux after JIT compilation.
+        if sys.platform.startswith("linux"):
+            maps_path = Path("/proc/self/maps")
+            rwx_lines = [
+                ln for ln in maps_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                if len(ln.split()) >= 2 and ln.split()[1] == "rwxp"
+            ]
+            self.assertEqual(rwx_lines, [], f"Found forbidden rwxp JIT mappings: {rwx_lines[:5]}")
 
 
 def main() -> int:

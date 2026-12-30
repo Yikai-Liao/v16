@@ -1,0 +1,41 @@
+{
+  "schema": "v16.ratchet.v1",
+  "baseline_commit": "8377da9",
+  "ratchet_mode": "strict",
+  "phase": "steady-state",
+  "notes": "Measured via honest_leaderboard.py --quick against /tmp/v16-polish-build/python (5 runs; median overall=1.2969x, range 1.2507x-1.4127x). min_geomean_speedup carries quick-run timing jitter headroom. Native counts enforce stock_fallbacks==0 and deopt_exits==0 (sig_table_12arg_slot4_generic fb=400 excluded). Debt ceilings and grandfathered_dead_env_vars are strictly shrink-only. Set ratchet_mode='refactor' with a non-empty phase note during structural refactors/Rust cutovers so temporary geomean dips warn loudly instead of paralyzing CI.",
+  "tiers": {
+    "tier1_scalar_math": {
+      "measured_geomean": 3.6375,
+      "min_geomean_speedup": 2.75,
+      "min_native_count": 4,
+      "total_cases": 7
+    },
+    "tier2_core_python": {
+      "measured_geomean": 1.0215,
+      "min_geomean_speedup": 0.85,
+      "min_native_count": 4,
+      "total_cases": 33
+    },
+    "tier3_realworld_composites": {
+      "measured_geomean": 1.3421,
+      "min_geomean_speedup": 1.00,
+      "min_native_count": 2,
+      "total_cases": 14
+    }
+  },
+  "overall": {
+    "measured_geomean": 1.2969,
+    "min_geomean_speedup": 1.10,
+    "min_native_count": 10,
+    "total_cases": 54
+  },
+  "max_core_sloc": 15516,
+  "max_bare_assert_false_compiled": 34,
+  "max_except_import_error_pass": 7,
+  "grandfathered_dead_env_vars": [
+    "V16_DEBUG",
+    "V16_MAX_COMPILES",
+    "V16_TRACE_COMPILES"
+  ]
+}

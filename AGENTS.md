@@ -1,8 +1,22 @@
 # Working on V16
 
-Compact JIT for stock CPython 3.15+/3.15t (`arm64`, `x86_64`), 100% ABI and wheel compatible; preparing Rust + C11 island migration after Step 1 gates. `CLAUDE.md` symlinks here.
+2027 academic+industrial reference JIT making real-world Python 3.15+/3.15t (`arm64`, `x86_64`) fast; ABI/wheel compatible, anti-AI-slop stronghold. `CLAUDE.md` symlinks here.
 
-## Commands
+## Architectural Sovereignty
+
+- Reject LLVM family outright (cold-start latency unacceptable).
+- No monolithic JIT lock-in boxing in IR, ICs, speculative guards, or deopt.
+- Reuse sub-JIT building blocks (assemblers, disassemblers, regalloc, W^X pools, unwind, EBR, SIMD) while owning Python-first IR, patchable ICs, SROA, RC, and deopt.
+
+## Iron Laws
+
+- Zero ornamental code: every pass, op, hook, or module needs a live Python witness.
+- Real-world truth over micro-toys: credit native execution only via per-function `v16.inspect(fn)` (`native_ok_returns > 0`, `stock_fallbacks == 0`, `deopt_exits == 0`); zero silent fallbacks.
+- General passes only; no magic ceilings, peepholes, or name heuristics.
+- Buy-before-build: reuse proven crates unless a flamegraph justifies custom code; judge by paired speedup vs Core SLOC (`tools/repo_guard.py --sloc`).
+- Never edit `policy.toml`, `bench/**`, `tests/**`, `tools/**`, or `.github/**` in opt PRs. Refactors set `ratchet_mode="refactor"` + non-empty `phase` in `bench/ratchet.json`; never skip benchmarks.
+
+## Local Gates
 
 Use `CC=clang CXX=clang++` on Linux (GCC 14 hits `-Wnarrowing`).
 
@@ -10,15 +24,10 @@ Use `CC=clang CXX=clang++` on Linux (GCC 14 hits `-Wnarrowing`).
 .venv/bin/python tools/repo_guard.py
 CC=clang CXX=clang++ cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j && ctest --test-dir build --output-on-failure
 .venv/bin/python tests/test_anticheat.py
-.venv/bin/python bench/tools/honest_leaderboard.py --quick
+.venv/bin/python bench/tools/honest_leaderboard.py --quick --check-ratchet bench/ratchet.json
 ```
 
-## Rules
-
-- General passes over special cases; judge by paired speedup vs Core SLOC (`tools/repo_guard.py --sloc`).
-- Credit native execution only from per-function `v16.inspect(fn)`; zero silent fallbacks.
-- Never edit `policy.toml`, `bench/**`, or `.github/**` in optimization PRs.
-- Single authority: link owners in [docs/README.md](docs/README.md), never duplicate.
+Single authority: link [docs/README.md](docs/README.md), never duplicate.
 
 | Need | Read |
 |---|---|

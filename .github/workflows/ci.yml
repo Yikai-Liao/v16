@@ -171,29 +171,20 @@ jobs:
               exit 1
             fi
           done
-          uv run --no-sync cmake --build build -j "$JOBS" --target "${build_targets[@]}"
-          for req_t in "${build_targets[@]}"; do
-            "./build/${req_t}"
-          done
-          for req_py in \
-            tests/test_v16.py \
-            tests/test_wheel_compat.py \
-            tests/test_315t_reclaim_stress.py \
-            tests/test_formal_soundness.py \
-            tests/test_offline_exporters.py \
-            tests/test_anticheat.py; do
-            test -f "$req_py"
-            uv run --no-sync python "$req_py"
-          done
+          uv run --no-sync cmake --build build -j "$JOBS"
+          uv run --no-sync ctest --test-dir build --output-on-failure
+          test -f tests/test_anticheat.py
+          uv run --no-sync python tests/test_anticheat.py
           uv run --no-sync python bench/python/worker.py
           uv run --no-sync python bench/tools/adversarial_canary.py
           uv run --no-sync python bench/tools/audit_conformance.py --lane py315
+          uv run --no-sync python bench/tools/verify_bundle_gates.py --dry-run
           if [ "${RUNNER_OS}" = "Linux" ]; then
             uv run --no-sync python bench/tools/zero_tax_veto.py
           else
             uv run --no-sync python bench/tools/zero_tax_veto.py --dry-run
           fi
-          uv run --no-sync python bench/tools/honest_leaderboard.py --quick
+          uv run --no-sync python bench/tools/honest_leaderboard.py --quick --check-ratchet bench/ratchet.json
           uv run --no-sync python - << 'PY'
           import json, subprocess, sys
 

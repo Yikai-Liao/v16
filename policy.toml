@@ -18,6 +18,10 @@ spdx = "MIT"
 include = [
   "CMakeLists.txt",
   "policy.toml",
+  "cpp/include/**/*.hpp",
+  "cpp/src/**/*.cpp",
+  "cpp/tests/*.c",
+  "cpp/tests/*.cpp",
   "bench/**/*.py",
   "bench/cpp/**/*.cpp",
   "bench/**/catalog.toml",

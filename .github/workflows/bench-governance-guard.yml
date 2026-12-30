@@ -52,6 +52,10 @@ jobs:
           if git -C "$bare_dir" cat-file -e "${BASE_SHA}:tools/repo_guard.py" 2>/dev/null; then
             git -C "$bare_dir" show "${BASE_SHA}:tools/repo_guard.py" > "${guard_dir}/tools/repo_guard.py"
             git -C "$bare_dir" show "${BASE_SHA}:policy.toml" > "${guard_dir}/policy.toml"
+            if git -C "$bare_dir" cat-file -e "${BASE_SHA}:bench/ratchet.json" 2>/dev/null; then
+              mkdir -p "${guard_dir}/bench"
+              git -C "$bare_dir" show "${BASE_SHA}:bench/ratchet.json" > "${guard_dir}/bench/ratchet.json"
+            fi
             python3 "${guard_dir}/tools/repo_guard.py" \
               --root "$guard_dir" \
               --git-dir "$bare_dir" \
@@ -67,6 +71,7 @@ jobs:
           base = os.environ["BASE_SHA"]
           head = os.environ["HEAD_SHA"]
           protected_exact = {
+              "bench/ratchet.json",
               "cpp/tests/mach_oracle.hpp",
               "cpp/tests/cwheel_probe.c",
               "cpp/tests/leanker_ffi_mock.cpp",
@@ -86,7 +91,17 @@ jobs:
               for node in ast.walk(tree):
                   if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or not node.name.startswith("test_"):
                       continue
-                  if any(re.match(r"^(?:unittest\.|pytest\.mark\.)?skip$", ast.unparse(d.func if isinstance(d, ast.Call) else d)) for d in node.decorator_list):
+                  if (
+                      any(
+                          re.match(r"^(?:(?:unittest\.)?(?:skip|skipIf|skipUnless|expectedFailure)|(?:pytest\.)?mark\.(?:skip\w*|xfail))$", ast.unparse(d.func if isinstance(d, ast.Call) else d))
+                          for d in node.decorator_list
+                      )
+                      or any(
+                          isinstance(c, ast.Call)
+                          and (ast.unparse(c.func).rsplit(".", 1)[-1] == "skipTest" or ast.unparse(c.func) in ("pytest.skip", "pytest.xfail"))
+                          for c in ast.walk(node)
+                      )
+                  ):
                       skipped += 1
                       continue
                   stmts = node.body[1:] if node.body and isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant) else node.body
@@ -107,7 +122,24 @@ jobs:
           def count_cpp(src):
               clean = re.sub(r"//[^\n]*|/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), src, flags=re.DOTALL)
               pat = re.compile(r"(?:^|\n)[ \t]*(?:static[ \t]+|inline[ \t]+)*(?:void|bool)[ \t]+(test_[A-Za-z0-9_]*)[ \t]*\([^;{}]*\)[ \t]*\{")
-              return len(pat.findall(clean)), 0, []
+              asrt = re.compile(r"\b(?:assert|check|V16_CHECK|CHECK|REQUIRE|abort)\s*\(|\b(?:EXPECT|ASSERT)_[A-Z0-9_]+\s*\(|\bstd::exit\s*\(|\breturn\s+(?:false|1)\b")
+              act = 0
+              gut = []
+              for m in pat.finditer(clean):
+                  depth = 0
+                  body = ""
+                  for j in range(m.end() - 1, len(clean)):
+                      if clean[j] == "{": depth += 1
+                      elif clean[j] == "}":
+                          depth -= 1
+                          if depth == 0:
+                              body = clean[m.end():j].strip()
+                              break
+                  if not body or not asrt.search(body):
+                      gut.append(m.group(1))
+                  else:
+                      act += 1
+              return act, 0, gut
 
           def show(rev, p):
               return subprocess.check_output(["git", "-C", bare, "show", f"{rev}:{p}"]).decode("utf-8", "replace")

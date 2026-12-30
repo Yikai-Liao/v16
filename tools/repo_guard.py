@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 PROTECTED_EXACT_FILES = frozenset({
+    "bench/ratchet.json",
     "cpp/tests/mach_oracle.hpp",
     "cpp/tests/cwheel_probe.c",
     "cpp/tests/leanker_ffi_mock.cpp",
@@ -56,9 +57,21 @@ _INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _CPP_TEST_RE = re.compile(r"(?:^|\n)[ \t]*(?:static[ \t]+|inline[ \t]+)*(?:void|bool)[ \t]+(test_[A-Za-z0-9_]*)[ \t]*\([^;{}]*\)[ \t]*\{")
 _CPP_ASSERT_RE = re.compile(
-    r"\b(?:[A-Za-z0-9_]*(?:assert|check|require|expect)[A-Za-z0-9_]*|TEST_[A-Za-z0-9_]*|abort|exit|if)\b|return\s+false\b",
-    re.IGNORECASE,
+    r"\b(?:assert|check|V16_CHECK|CHECK|REQUIRE|abort)\s*\("
+    r"|\bEXPECT_[A-Z0-9_]+\s*\("
+    r"|\bASSERT_[A-Z0-9_]+\s*\("
+    r"|\bstd::exit\s*\("
+    r"|\breturn\s+(?:false|1)\b"
 )
+_SKIP_DECORATOR_RE = re.compile(
+    r"^(?:"
+    r"(?:unittest\.)?(?:skip|skipIf|skipUnless|expectedFailure)"
+    r"|(?:pytest\.)?mark\.(?:skip\w*|xfail)"
+    r")$"
+)
+_INTENTIONALLY_UNCOMPILABLE_RE = re.compile(r"#\s*INTENTIONALLY_UNCOMPILABLE:\s*\S+")
+_ENV_VAR_NAME_RE = re.compile(r"^V16_[A-Z0-9_]+$")
+_REGISTRY_ID_RE = re.compile(r'["\']([a-z0-9_]+/[a-z0-9_]+/[a-z0-9_@]+)["\']')
 
 
 def _glob_to_regex(pattern: str) -> re.Pattern[str]:
@@ -335,7 +348,17 @@ def check_markdown(root: Path, files: list[str]) -> list[str]:
 def _is_skip_decorator(dec: ast.expr) -> bool:
     target = dec.func if isinstance(dec, ast.Call) else dec
     txt = ast.unparse(target)
-    return bool(re.match(r"^(?:unittest\.|pytest\.mark\.)?skip$", txt))
+    return bool(_SKIP_DECORATOR_RE.match(txt))
+
+
+def _calls_skip_in_body(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Call):
+            callee = ast.unparse(node.func)
+            tail = callee.rsplit(".", 1)[-1]
+            if tail == "skipTest" or callee in ("pytest.skip", "pytest.xfail"):
+                return True
+    return False
 
 
 def _has_real_assertion(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
@@ -378,7 +401,7 @@ def count_python_tests(source: str, filename: str = "<test>") -> dict[str, Any]:
             continue
         if not node.name.startswith("test_"):
             continue
-        if any(_is_skip_decorator(d) for d in node.decorator_list):
+        if any(_is_skip_decorator(d) for d in node.decorator_list) or _calls_skip_in_body(node):
             skipped.append(node.name)
             continue
         if _body_is_gutted(node) or not _has_real_assertion(node):
@@ -571,6 +594,276 @@ def _scan_workspace_tests(root: Path, files: list[str]) -> list[str]:
     return errors
 
 
+def check_bench_identifiers(root: Path, files: list[str], policy: dict[str, Any]) -> list[str]:
+    anti = policy.get("code", {}).get("anti_specialization", {})
+    if not anti.get("forbid_bench_identifiers", False):
+        return []
+    registry_path = root / "bench/python/suites/_registry.py"
+    if not registry_path.is_file():
+        return []
+    workloads: set[str] = set()
+    for m in _REGISTRY_ID_RE.finditer(_read_text(registry_path)):
+        wid = m.group(1).split("/", 2)[1]
+        if "_" in wid and len(wid) >= 10:
+            workloads.add(wid)
+    if not workloads:
+        return []
+    core_globs = policy.get("code", {}).get("core", ())
+    exclude_globs = policy.get("code", {}).get("exclude", ())
+    ident_re = re.compile(r"\b(?:" + "|".join(re.escape(w) for w in sorted(workloads)) + r")\b")
+    errors: list[str] = []
+    for rel in files:
+        if not _match_any(rel, core_globs) or _match_any(rel, exclude_globs):
+            continue
+        path = root / rel
+        if path.is_symlink() or not path.is_file():
+            continue
+        clean = _strip_c_comments(_read_text(path))
+        for hit in ident_re.finditer(clean):
+            line = clean.count("\n", 0, hit.start()) + 1
+            errors.append(
+                f"anti-specialization {rel}:{line}: benchmark identifier {hit.group(0)!r} in core code"
+            )
+    return errors
+
+
+def _load_ratchet(root: Path) -> dict[str, Any]:
+    ratchet_path = root / "bench/ratchet.json"
+    if not ratchet_path.is_file():
+        return {}
+    return json.loads(_read_text(ratchet_path))
+
+
+def _expr_checks_compiled(expr: ast.expr) -> bool:
+    if isinstance(expr, ast.Name) and "compiled" in expr.id:
+        return True
+    for sub in ast.walk(expr):
+        if (
+            isinstance(sub, ast.Subscript)
+            and isinstance(sub.slice, ast.Constant)
+            and sub.slice.value == "compiled"
+        ):
+            return True
+        if (
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Attribute)
+            and sub.func.attr == "get"
+            and sub.args
+            and isinstance(sub.args[0], ast.Constant)
+            and sub.args[0].value == "compiled"
+        ):
+            return True
+        if isinstance(sub, ast.Attribute) and sub.attr == "compiled":
+            return True
+    return False
+
+
+def check_bare_assert_false_compiled(
+    root: Path,
+    files: list[str],
+    ratchet: dict[str, Any],
+) -> tuple[list[str], int]:
+    hits: list[str] = []
+    for rel in files:
+        if not (rel.startswith("tests/") and rel.endswith(".py")):
+            continue
+        path = root / rel
+        if path.is_symlink() or not path.is_file():
+            continue
+        text = _read_text(path)
+        lines = text.splitlines()
+        try:
+            tree = ast.parse(text, filename=rel)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            is_false_assert = (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "assertFalse"
+                and node.args
+                and _expr_checks_compiled(node.args[0])
+            ) or (
+                isinstance(node, ast.Assert)
+                and isinstance(node.test, ast.UnaryOp)
+                and isinstance(node.test.op, ast.Not)
+                and _expr_checks_compiled(node.test.operand)
+            )
+            if not is_false_assert:
+                continue
+            window = "\n".join(lines[max(0, node.lineno - 2) : node.lineno])
+            if not _INTENTIONALLY_UNCOMPILABLE_RE.search(window):
+                hits.append(f"{rel}:{node.lineno}")
+    errors: list[str] = []
+    if "max_bare_assert_false_compiled" in ratchet:
+        cap = int(ratchet["max_bare_assert_false_compiled"])
+        if len(hits) > cap:
+            sample = ", ".join(hits[:8])
+            errors.append(
+                f"anti-toy[assertFalse-compiled]: {len(hits)} unannotated site(s) > "
+                f"max_bare_assert_false_compiled {cap} (e.g. {sample}; annotate with "
+                f"'# INTENTIONALLY_UNCOMPILABLE: <reason>')"
+            )
+    return errors, len(hits)
+
+
+def check_except_import_error_pass(
+    root: Path,
+    files: list[str],
+    ratchet: dict[str, Any],
+) -> tuple[list[str], int]:
+    hits: list[str] = []
+    for rel in files:
+        if not (rel.startswith("tests/") and rel.endswith(".py")):
+            continue
+        path = root / rel
+        if path.is_symlink() or not path.is_file():
+            continue
+        text = _read_text(path)
+        try:
+            tree = ast.parse(text, filename=rel)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ExceptHandler) or node.type is None:
+                continue
+            names: set[str] = set()
+            if isinstance(node.type, ast.Name):
+                names.add(node.type.id)
+            elif isinstance(node.type, ast.Tuple):
+                for elt in node.type.elts:
+                    if isinstance(elt, ast.Name):
+                        names.add(elt.id)
+            if not (names & {"ImportError", "ModuleNotFoundError"}):
+                continue
+            if node.body and all(
+                isinstance(stmt, (ast.Pass, ast.Continue))
+                or (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant))
+                for stmt in node.body
+            ):
+                hits.append(f"{rel}:{node.lineno}")
+    errors: list[str] = []
+    if "max_except_import_error_pass" in ratchet:
+        cap = int(ratchet["max_except_import_error_pass"])
+        if len(hits) > cap:
+            sample = ", ".join(hits[:8])
+            errors.append(
+                f"anti-toy[except-ImportError-pass]: {len(hits)} silent site(s) > "
+                f"max_except_import_error_pass {cap} (e.g. {sample})"
+            )
+    return errors, len(hits)
+
+
+def _extract_python_env_vars(root: Path, files: list[str]) -> tuple[dict[str, str], dict[str, str]]:
+    """Return (direct_env_vars, python_option_env_vars) mapping var name -> first file:line."""
+    direct: dict[str, str] = {}
+    py_opts: dict[str, str] = {}
+    for rel in files:
+        if not (rel.startswith("python/v16/") and rel.endswith(".py")):
+            continue
+        path = root / rel
+        if path.is_symlink() or not path.is_file():
+            continue
+        text = _read_text(path)
+        try:
+            tree = ast.parse(text, filename=rel)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            # Dict literals setting env vars (e.g. {"V16_MAX_COMPILES": "0"})
+            if isinstance(node, ast.Dict):
+                for k in node.keys:
+                    if (
+                        isinstance(k, ast.Constant)
+                        and isinstance(k.value, str)
+                        and _ENV_VAR_NAME_RE.match(k.value)
+                    ):
+                        direct.setdefault(k.value, f"{rel}:{k.lineno}")
+            # environ.get("V16_...") / os.getenv("V16_...")
+            if isinstance(node, ast.Call) and node.args:
+                arg0 = node.args[0]
+                if not (
+                    isinstance(arg0, ast.Constant)
+                    and isinstance(arg0.value, str)
+                    and _ENV_VAR_NAME_RE.match(arg0.value)
+                ):
+                    continue
+                callee = ast.unparse(node.func)
+                if callee.endswith(("environ.get", "os.getenv")):
+                    if rel == "python/v16/_options.py":
+                        py_opts.setdefault(arg0.value, f"{rel}:{node.lineno}")
+                    else:
+                        direct.setdefault(arg0.value, f"{rel}:{node.lineno}")
+            # environ["V16_..."]
+            if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant):
+                val = node.slice.value
+                if (
+                    isinstance(val, str)
+                    and _ENV_VAR_NAME_RE.match(val)
+                    and ast.unparse(node.value).endswith("environ")
+                ):
+                    if rel == "python/v16/_options.py":
+                        py_opts.setdefault(val, f"{rel}:{node.lineno}")
+                    else:
+                        direct.setdefault(val, f"{rel}:{node.lineno}")
+    return direct, py_opts
+
+
+def check_dead_env_vars(
+    root: Path,
+    files: list[str],
+    ratchet: dict[str, Any],
+) -> tuple[list[str], list[str]]:
+    direct, py_opts = _extract_python_env_vars(root, files)
+    reader_parts: list[str] = []
+    for rel in files:
+        if not rel.startswith(("cpp/src/", "crates/")):
+            continue
+        path = root / rel
+        if path.is_symlink() or not path.is_file():
+            continue
+        reader_parts.append(_read_text(path))
+    reader_corpus = "\n".join(reader_parts)
+    grandfathered = set(ratchet.get("grandfathered_dead_env_vars", ()))
+    errors: list[str] = []
+    warnings: list[str] = []
+    for var, loc in sorted(direct.items()):
+        if re.search(rf'"{re.escape(var)}"', reader_corpus):
+            continue
+        if var in grandfathered:
+            warnings.append(f"tracked-debt[dead-env-var] {loc}: {var} has 0 readers in cpp/src/ or crates/")
+        else:
+            errors.append(
+                f"anti-magic[dead-env-var] {loc}: {var} has 0 readers in cpp/src/ or crates/"
+            )
+    for var, loc in sorted(py_opts.items()):
+        if re.search(rf'"{re.escape(var)}"', reader_corpus):
+            continue
+        kw_name = var[4:].lower()
+        if re.search(rf'"{re.escape(kw_name)}"', reader_corpus):
+            continue
+        if var in grandfathered:
+            warnings.append(f"tracked-debt[dead-env-var] {loc}: {var} has 0 readers in cpp/src/ or crates/")
+        else:
+            errors.append(
+                f"anti-magic[dead-env-var] {loc}: {var} (option {kw_name!r}) has 0 readers in cpp/src/ or crates/"
+            )
+    return errors, warnings
+
+
+def check_core_sloc_ceiling(sloc: dict[str, Any], ratchet: dict[str, Any]) -> list[str]:
+    if "max_core_sloc" not in ratchet:
+        return []
+    cap = int(ratchet["max_core_sloc"])
+    actual = int(sloc["total"]["code"])
+    if actual > cap:
+        return [
+            f"anti-magic[core-sloc]: core_sloc {actual} > max_core_sloc {cap} "
+            f"(remove dead code or reuse a crate before raising bench/ratchet.json)"
+        ]
+    return []
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Offline zero-JS repository governance gate")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
@@ -615,24 +908,46 @@ def main() -> int:
                 print(f"  {sub:12s}: {s['code']:6d} code / {s['total']:6d} total ({s['files']} files)")
         return 0
 
+    ratchet = _load_ratchet(root)
     errors: list[str] = []
+    warnings: list[str] = []
     errors.extend(check_boundaries(root, files, policy))
+    errors.extend(check_bench_identifiers(root, files, policy))
     errors.extend(check_licenses(root, files, policy))
     errors.extend(check_symlinks(root, policy))
     errors.extend(check_version_parity(root))
     errors.extend(check_markdown(root, files))
     errors.extend(_scan_workspace_tests(root, files))
+    af_errs, af_count = check_bare_assert_false_compiled(root, files, ratchet)
+    ie_errs, ie_count = check_except_import_error_pass(root, files, ratchet)
+    env_errs, env_warns = check_dead_env_vars(root, files, ratchet)
+    errors.extend(af_errs)
+    errors.extend(ie_errs)
+    errors.extend(env_errs)
+    errors.extend(check_core_sloc_ceiling(sloc, ratchet))
+    warnings.extend(env_warns)
 
-    report = {"ok": not errors, "errors": errors, "error_count": len(errors), "sloc": sloc}
+    report = {
+        "ok": not errors,
+        "errors": errors,
+        "warnings": warnings,
+        "error_count": len(errors),
+        "bare_assert_false_compiled": af_count,
+        "except_import_error_pass": ie_count,
+        "sloc": sloc,
+    }
     if args.json:
         print(json.dumps(report, indent=2))
     else:
+        for warn in warnings:
+            print(f"WARN: {warn}")
         for err in errors:
             print(f"ERROR: {err}")
         t = sloc["total"]
         print(
-            f"repo_guard: ok={report['ok']} errors={len(errors)} "
-            f"core_sloc={t['code']} ({t['files']} files)"
+            f"repo_guard: ok={report['ok']} errors={len(errors)} warnings={len(warnings)} "
+            f"core_sloc={t['code']} ({t['files']} files) "
+            f"bare_af={af_count} import_pass={ie_count}"
         )
     return 0 if report["ok"] else 1
 
