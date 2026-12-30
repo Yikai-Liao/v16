@@ -605,7 +605,7 @@ pub(crate) fn used_callee_saves(
     ids: &[u8],
     pin: Option<u8>,
 ) -> Vec<u8> {
-    let mut used: Vec<u8> = pin.into_iter().collect();
+    let mut used: std::collections::BTreeSet<u8> = pin.into_iter().collect();
     let edits = out
         .edits
         .iter()
@@ -613,15 +613,12 @@ pub(crate) fn used_callee_saves(
     for a in out.allocs.iter().copied().chain(edits) {
         if let Some(p) = a.as_reg()
             && p.class() == class
+            && ids.contains(&(p.hw_enc() as u8))
         {
-            let hw = p.hw_enc() as u8;
-            if ids.contains(&hw) && !used.contains(&hw) {
-                used.push(hw);
-            }
+            used.insert(p.hw_enc() as u8);
         }
     }
-    used.sort_unstable();
-    used
+    used.into_iter().collect()
 }
 
 /// Run `regalloc2` (plus checker in debug/test builds) for target `I`.
@@ -637,6 +634,12 @@ pub(crate) fn allocate_and_verify<I: TargetIsa>(
     }
     let out = regalloc2::run(&func, &env, &RegallocOptions::default())
         .map_err(|e| CodegenError(format!("regalloc2 failed: {e:?}")))?;
+    // Ref: GHSA-grwg-pjfq-cww7 / RUSTSEC-2026-0634 — guard 24-bit regalloc2 spill-slot index wrap
+    if out.num_spillslots >= (1 << 24) {
+        return Err(CodegenError(
+            "regalloc2 spill slots exceed 24-bit limit".into(),
+        ));
+    }
     #[cfg(any(debug_assertions, test))]
     {
         let mut checker = regalloc2::checker::Checker::new(&func, &env);
