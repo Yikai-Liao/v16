@@ -8,6 +8,7 @@ mod cfi;
 mod eval;
 mod graph;
 mod op;
+mod opt;
 mod rep;
 mod verify;
 
@@ -20,5 +21,6 @@ pub use cranelift_entity::EntityRef;
 pub use eval::{EvalExit, EvalVal, eval_reference, eval_reference_checked};
 pub use graph::{Block, Inst, PrimGraph, Terminator};
 pub use op::{OpCategory, OpEffect, PRIM_OP_NAMES, PrimOp, PrimOpKind, PrimVisitor};
+pub use opt::{OptStats, const_fold, dce, gvn, licm, optimize_graph, prune_cfg};
 pub use rep::{BlockId, ConstVal, InstId, Val, ValRep, ValType, ValueId};
 pub use verify::{VerifyErr, guards_in_loops, verify_graph};
