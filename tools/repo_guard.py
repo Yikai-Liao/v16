@@ -43,6 +43,7 @@ PROTECTED = {
     ".rustfmt.toml": "[rustfmt]",
     "policy.toml": "[trusted-files]",
     "tests/_witness.py": "[witness]",
+    "tests/test_protocol_parity.py": "[trusted-files]",
     "crates/v16-macros/tests/governance.rs": "[governance]",
     "tools/repo_guard.py": "[governance]",
     "bench/ratchet.json": "[ratchet]",
@@ -112,20 +113,33 @@ def _strip_comments(text: str, nested: bool = False) -> str:
 def compute_sloc(root: str, files: list[str], policy: dict, cache: dict[str, str], stripped: dict[str, str]) -> dict:
     cfg = policy.get("code", {})
     c_re = _globs(tuple(cfg.get("core", ())))
+    std_re = _globs(tuple(cfg.get("subsystems", {}).get("stdlib", ())))
     r_re = _globs(tuple(cfg.get("rust", cfg.get("core", DEF_RUST_GLOBS))))
     e_re = _globs(tuple(cfg.get("exclude", ())))
     s_res = {k: _globs(tuple(v)) for k, v in cfg.get("subsystems", {}).items()}
     by_sub = {k: {"files": 0, "code": 0, "total": 0} for k in s_res}
-    tot, rst, crates = {"files": 0, "code": 0, "total": 0}, {"files": 0, "code": 0, "total": 0}, {}
+    tot, rst, std, crates = (
+        {"files": 0, "code": 0, "total": 0},
+        {"files": 0, "code": 0, "total": 0},
+        {"files": 0, "code": 0, "total": 0},
+        {},
+    )
     for rel in files:
         if e_re and e_re.match(rel):
             continue
-        ic, ir = bool(c_re and c_re.match(rel)), bool(r_re and r_re.match(rel))
-        if not (ic or ir):
+        is_std = bool(std_re and std_re.match(rel))
+        ic = bool(c_re and c_re.match(rel)) and not is_std
+        ir = bool(r_re and r_re.match(rel)) and not is_std
+        if not (is_std or ic or ir):
             continue
         txt = _read(root, rel, cache)
         clean = stripped[rel] = _strip_comments(txt, rel.endswith(".rs"))
         phys, code = len(txt.splitlines()), sum(1 for ln in clean.splitlines() if ln.strip())
+        if is_std:
+            std["files"] += 1
+            std["code"] += code
+            std["total"] += phys
+            continue
         dst = ([tot] + [by_sub[k] for k, rx in s_res.items() if rx and rx.match(rel)]) if ic else []
         if ir:
             cr = rel.split("/")[1] if rel.startswith("crates/") and "/" in rel[7:] else "root"
@@ -134,14 +148,24 @@ def compute_sloc(root: str, files: list[str], policy: dict, cache: dict[str, str
             b["files"] += 1
             b["code"] += code
             b["total"] += phys
-    return {"total": tot, "rust_sloc": {**rst, "crates": dict(sorted(crates.items()))}, "subsystems": by_sub}
+    return {
+        "total": tot,
+        "stdlib_sloc": std,
+        "rust_sloc": {**rst, "crates": dict(sorted(crates.items()))},
+        "subsystems": by_sub,
+    }
 
 
 def check_core_sloc_ceiling(sloc: dict, ratchet: dict) -> list[str]:
+    errs: list[str] = []
     cap = ratchet.get("max_core_sloc")
     if cap is not None and int(sloc["total"]["code"]) > int(cap):
-        return [f"anti-magic[core-sloc]: {sloc['total']['code']} > max_core_sloc {cap}"]
-    return []
+        errs.append(f"anti-magic[core-sloc]: {sloc['total']['code']} > max_core_sloc {cap}")
+    std_cap = ratchet.get("max_stdlib_sloc")
+    std_code = int(sloc.get("stdlib_sloc", {}).get("code", 0))
+    if std_cap is not None and std_code > int(std_cap):
+        errs.append(f"anti-magic[stdlib-sloc]: {std_code} > max_stdlib_sloc {std_cap}")
+    return errs
 
 
 def check_cargo_lock(root: str, cache: dict[str, str]) -> list[str]:
@@ -251,7 +275,8 @@ def check_bench_identifiers(root: str, files: list[str], policy: dict, cache: di
     })
     if not wids:
         return []
-    c_re, e_re = _globs(tuple(policy.get("code", {}).get("core", ()))), _globs(tuple(policy.get("code", {}).get("exclude", ())))
+    c_re = _globs(tuple(policy.get("code", {}).get("core", ())) + tuple(policy.get("code", {}).get("subsystems", {}).get("stdlib", ())))
+    e_re = _globs(tuple(policy.get("code", {}).get("exclude", ())))
     core_txts = [
         (rel, stripped.get(rel) or _strip_comments(_read(root, rel, cache), rel.endswith(".rs")))
         for rel in files if (c_re and c_re.match(rel)) and not (e_re and e_re.match(rel))
@@ -406,11 +431,11 @@ def _semicolon_errs(text: str, rel: str) -> list[str]:
 
 
 def check_no_semicolon_packing(root: str, files: list[str], cache: dict[str, str]) -> list[str]:
-    return [
-        e for r in files
-        if r.endswith(".py") and (r.startswith("python/") or (r.startswith("tools/") and "/" not in r[6:]))
-        for e in _semicolon_errs(_read(root, r, cache), r)
-    ]
+    errs: list[str] = []
+    for r in files:
+        if r.endswith(".py") and (r.startswith("python/") or (r.startswith("tools/") and "/" not in r[6:])):
+            errs.extend(_semicolon_errs(_read(root, r, cache), r))
+    return errs
 
 
 def check_orphaned_tests(root: str, files: list[str], cache: dict[str, str]) -> list[str]:
@@ -821,8 +846,17 @@ def _is_gutted_guard_fn(fn_node) -> bool:
         body = body[1:]
     if not body:
         return True
-    if isinstance(body[0], (ast.Return, ast.Pass)):
+    if isinstance(body[0], ast.Pass):
         return True
+    if isinstance(body[0], ast.Return):
+        rv = body[0].value
+        if rv is None or isinstance(rv, ast.Constant):
+            return True
+        if isinstance(rv, (ast.List, ast.Tuple, ast.Set)) and not rv.elts:
+            return True
+        if isinstance(rv, ast.Dict) and not rv.keys:
+            return True
+        return False
     return len(body) <= 2 and all(isinstance(s, (ast.Pass, ast.Return, ast.Expr)) for s in body)
 
 
@@ -851,6 +885,218 @@ def _load_base_trusted_globs(git_dir: str, base: str) -> tuple[tuple[str, ...], 
     if not isinstance(globs, list) or not globs or not all(isinstance(g, str) for g in globs):
         return (), ["[trusted-files] base policy.toml missing non-empty trusted_files list"]
     return tuple(globs), []
+
+
+def _unwrap_mapping_proxy(val):
+    import ast
+    if isinstance(val, ast.Call) and len(val.args) == 1 and isinstance(val.args[0], ast.Dict):
+        func = val.func
+        is_mp = (isinstance(func, ast.Name) and func.id == "MappingProxyType") or (
+            isinstance(func, ast.Attribute) and func.attr == "MappingProxyType"
+        )
+        if is_mp:
+            return val.args[0], True
+    return val, False
+
+
+def _unwrap_set_call(val):
+    import ast
+    if (
+        isinstance(val, ast.Call)
+        and isinstance(val.func, ast.Name)
+        and val.func.id in ("frozenset", "set")
+        and len(val.args) == 1
+        and isinstance(val.args[0], (ast.Set, ast.Tuple, ast.List))
+    ):
+        return val.args[0]
+    return val
+
+
+def _extract_protocol_parity_state(
+    src: str,
+) -> tuple[dict[str, int] | None, bool, dict[str, tuple[int, frozenset[str] | None]], dict[str, object]]:
+    import ast
+    tree = ast.parse(src)
+    gf: dict[str, int] | None = None
+    gf_immutable = False
+    gf_assigns = 0
+    consts: dict[str, tuple[int, frozenset[str] | None]] = {}
+    fns: dict[str, ast.FunctionDef] = {}
+    allowed_gf_muts: set[int] = set()
+    for node in tree.body:
+        name = None
+        val = None
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            name, val = node.target.id, node.value
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name, val = node.targets[0].id, node.value
+        elif isinstance(node, ast.FunctionDef) and node.name in ("assert_family_closure", "_is_truly_native"):
+            fns[node.name] = node
+        elif isinstance(node, ast.ClassDef):
+            for sub in node.body:
+                if isinstance(sub, ast.FunctionDef) and sub.name in (
+                    "test_active_native_probe_self_test",
+                    "test_grandfathered_partial_is_immutable",
+                ):
+                    fns[sub.name] = sub
+                    if sub.name == "test_grandfathered_partial_is_immutable":
+                        for stmt in ast.walk(sub):
+                            if isinstance(stmt, ast.With) and len(stmt.items) == 1:
+                                ce = stmt.items[0].context_expr
+                                if (
+                                    isinstance(ce, ast.Call)
+                                    and isinstance(ce.func, ast.Attribute)
+                                    and ce.func.attr == "assertRaises"
+                                    and len(ce.args) == 1
+                                    and isinstance(ce.args[0], ast.Name)
+                                    and ce.args[0].id == "TypeError"
+                                ):
+                                    for inner in stmt.body:
+                                        for x in ast.walk(inner):
+                                            allowed_gf_muts.add(id(x))
+        if name == "GRANDFATHERED_PARTIAL" and val is not None:
+            gf_assigns += 1
+            inner, gf_immutable = _unwrap_mapping_proxy(val)
+            lit = ast.literal_eval(inner)
+            if not isinstance(lit, dict) or not all(
+                isinstance(k, str) and type(x) is int and x >= 0 for k, x in lit.items()
+            ):
+                raise ValueError("GRANDFATHERED_PARTIAL must be dict[str, int >= 0]")
+            gf = lit
+        elif name and val is not None:
+            uw = _unwrap_set_call(val)
+            if isinstance(uw, (ast.Tuple, ast.List, ast.Set)):
+                try:
+                    ev = ast.literal_eval(uw)
+                    members: frozenset[str] | None = frozenset(repr(x) for x in ev)
+                except (ValueError, TypeError):
+                    members = frozenset(ast.dump(e, include_attributes=False) for e in uw.elts)
+                consts[name] = (len(uw.elts), members)
+            elif isinstance(uw, ast.Dict):
+                try:
+                    ev = ast.literal_eval(uw)
+                    members = frozenset(repr(k) for k in ev)
+                except (ValueError, TypeError):
+                    members = None
+                consts[name] = (len(uw.keys), members)
+    gf_mutated = gf_assigns > 1
+    ro_methods = frozenset({"get", "items", "keys", "values", "copy"})
+    for n in ast.walk(tree):
+        if id(n) in allowed_gf_muts:
+            continue
+        if isinstance(n, ast.Call):
+            fn_name = n.func.attr if isinstance(n.func, ast.Attribute) else (n.func.id if isinstance(n.func, ast.Name) else "")
+            if (
+                isinstance(n.func, ast.Attribute)
+                and isinstance(n.func.value, ast.Name)
+                and n.func.value.id == "GRANDFATHERED_PARTIAL"
+                and n.func.attr not in ro_methods
+            ):
+                gf_mutated = True
+            elif fn_name in ("setitem", "delitem") and n.args and isinstance(n.args[0], ast.Name) and n.args[0].id == "GRANDFATHERED_PARTIAL":
+                gf_mutated = True
+            elif fn_name == "setattr" and len(n.args) >= 2 and isinstance(n.args[1], ast.Constant) and n.args[1].value == "GRANDFATHERED_PARTIAL":
+                gf_mutated = True
+        elif isinstance(n, (ast.Assign, ast.AugAssign, ast.Delete)):
+            targets = n.targets if isinstance(n, (ast.Assign, ast.Delete)) else [n.target]
+            for tg in targets:
+                if isinstance(tg, ast.Subscript) and isinstance(tg.value, ast.Name) and tg.value.id == "GRANDFATHERED_PARTIAL":
+                    gf_mutated = True
+                elif (
+                    isinstance(tg, ast.Subscript)
+                    and isinstance(tg.slice, ast.Constant)
+                    and tg.slice.value == "GRANDFATHERED_PARTIAL"
+                ):
+                    gf_mutated = True
+    calls = sum(
+        1
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "assert_family_closure"
+    )
+    meta: dict[str, object] = {"fns": fns, "calls": calls, "gf_mutated": gf_mutated}
+    return gf, gf_immutable, consts, meta
+
+
+def _audit_protocol_parity_diff(base_src: str, head_src: str) -> list[str]:
+    import ast
+    errs: list[str] = []
+    try:
+        bgf, _, bconsts, bmeta = _extract_protocol_parity_state(base_src)
+    except (SyntaxError, ValueError) as exc:
+        return [f"[protocol-parity] failed to parse base tests/test_protocol_parity.py: {exc}"]
+    try:
+        hgf, h_imm, hconsts, hmeta = _extract_protocol_parity_state(head_src)
+    except (SyntaxError, ValueError) as exc:
+        return [f"[protocol-parity] invalid tests/test_protocol_parity.py: {exc}"]
+    bfns = bmeta["fns"]
+    hfns = hmeta["fns"]
+    bcalls = int(bmeta["calls"])  # type: ignore[arg-type]
+    hcalls = int(hmeta["calls"])  # type: ignore[arg-type]
+    if hgf is None:
+        errs.append("[protocol-parity] removed GRANDFATHERED_PARTIAL")
+    else:
+        if not h_imm:
+            errs.append("[protocol-parity] GRANDFATHERED_PARTIAL must remain immutable MappingProxyType")
+        if hmeta["gf_mutated"]:
+            errs.append("[protocol-parity] forbidden mutation/rebinding of GRANDFATHERED_PARTIAL")
+        if bgf is not None:
+            if added := sorted(set(hgf) - set(bgf)):
+                errs.append(f"[protocol-parity] added GRANDFATHERED_PARTIAL key(s): {added}")
+            for k, bv in bgf.items():
+                if k in hgf and hgf[k] > bv:
+                    errs.append(f"[protocol-parity] raised GRANDFATHERED_PARTIAL[{k!r}]: {bv}->{hgf[k]}")
+    hfn = hfns.get("assert_family_closure")  # type: ignore[union-attr]
+    bfn = bfns.get("assert_family_closure")  # type: ignore[union-attr]
+    if hfn is None or _is_gutted_guard_fn(hfn):
+        errs.append("[protocol-parity] removed/gutted assert_family_closure")
+    else:
+        names = {n.id for n in ast.walk(hfn) if isinstance(n, ast.Name)}
+        if "GRANDFATHERED_PARTIAL" not in names or not (
+            "AssertionError" in names or any(isinstance(n, ast.Assert) for n in ast.walk(hfn))
+        ):
+            errs.append("[protocol-parity] weakened assert_family_closure contract")
+        if bfn is not None:
+            b_raises = sum(1 for n in ast.walk(bfn) if isinstance(n, (ast.Raise, ast.Assert)))
+            h_raises = sum(1 for n in ast.walk(hfn) if isinstance(n, (ast.Raise, ast.Assert)))
+            if h_raises < b_raises:
+                errs.append(f"[protocol-parity] shrunk assert_family_closure checks: {b_raises}->{h_raises}")
+    htruly = hfns.get("_is_truly_native")  # type: ignore[union-attr]
+    if "_is_truly_native" in bfns:  # type: ignore[operator]
+        if htruly is None:
+            errs.append("[protocol-parity] removed _is_truly_native")
+        else:
+            is_stub = (
+                len(htruly.body) == 1
+                and isinstance(htruly.body[0], ast.Return)
+                and not (isinstance(htruly.body[0].value, ast.BoolOp) and isinstance(htruly.body[0].value.op, ast.And))
+            ) or (not htruly.body or all(isinstance(s, ast.Pass) for s in htruly.body))
+            lits = {n.value for n in ast.walk(htruly) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+            if is_stub:
+                errs.append("[protocol-parity] gutted _is_truly_native")
+            elif miss := [k for k in ("compiled", *WITNESS_KEYS) if k not in lits]:
+                errs.append(f"[protocol-parity] _is_truly_native missing witness key(s): {miss}")
+    if "test_active_native_probe_self_test" in bfns:  # type: ignore[operator]
+        hprobe = hfns.get("test_active_native_probe_self_test")  # type: ignore[union-attr]
+        if hprobe is None or _is_gutted_guard_fn(hprobe):
+            errs.append("[protocol-parity] removed/gutted test_active_native_probe_self_test")
+        elif not any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_is_truly_native"
+            for n in ast.walk(hprobe)
+        ):
+            errs.append("[protocol-parity] test_active_native_probe_self_test no longer calls _is_truly_native")
+    for cname, (blen, bmembers) in bconsts.items():
+        if cname not in hconsts:
+            errs.append(f"[protocol-parity] removed family constant {cname}")
+            continue
+        hlen, hmembers = hconsts[cname]
+        if hlen < blen:
+            errs.append(f"[protocol-parity] shrunk family constant {cname}: {blen}->{hlen}")
+        if bmembers is not None and (hmembers is None or not bmembers.issubset(hmembers)):
+            missing = sorted(bmembers - (hmembers or frozenset()))
+            errs.append(f"[protocol-parity] dropped/substituted member(s) in {cname}: {missing}")
+    if hcalls < bcalls:
+        errs.append(f"[protocol-parity] removed assert_family_closure call site(s): {bcalls}->{hcalls}")
+    return errs
 
 
 def check_diff(git_dir: str, base: str, head: str) -> dict:
@@ -992,6 +1238,8 @@ def check_diff(git_dir: str, base: str, head: str) -> dict:
                     )
                     if base_wfn is not None and _count_fn_asserts(wfn) < _count_fn_asserts(base_wfn):
                         v.append("[witness] shrunk assertions in assert_native_witness")
+        if "tests/test_protocol_parity.py" in (op, np) and is_mod:
+            v.extend(_audit_protocol_parity_diff(show(mb, op), show(head, np)))
         if "crates/v16-macros/tests/governance.rs" in (op, np) and is_mod:
             bt, bi = _rust_test_map(show(mb, op))
             hm, hi = _rust_test_map(show(head, np))
@@ -1031,21 +1279,33 @@ def check_diff(git_dir: str, base: str, head: str) -> dict:
                     set(nj.get("grandfathered_dead_env_vars", ())) - set(oj.get("grandfathered_dead_env_vars", ()))
                 ):
                     v.append(f"[ratchet] added grandfathered_dead_env_vars: {add_e}")
+                new_tiers = nj.get("tiers", {})
+                if not isinstance(new_tiers, dict):
+                    new_tiers = {}
+                old_tiers = oj.get("tiers", {})
+                if isinstance(old_tiers, dict):
+                    for t in sorted(set(old_tiers) - set(new_tiers)):
+                        v.append(f"[ratchet] dropped tier {t} from bench/ratchet.json")
+                all_secs = [("overall", oj.get("overall", {}), nj.get("overall", {}))]
+                if isinstance(old_tiers, dict):
+                    all_secs.extend(
+                        (f"tiers.{t}", tv, new_tiers.get(t, {}))
+                        for t, tv in old_tiers.items()
+                        if t in new_tiers
+                    )
+                for sec, os_, ns_ in all_secs:
+                    if isinstance(os_, dict) and "total_cases" in os_:
+                        ot = os_["total_cases"]
+                        nt = ns_.get("total_cases") if isinstance(ns_, dict) else None
+                        if type(nt) is not int or nt < ot:
+                            v.append(f"[ratchet] lowered/removed {sec}.total_cases: {ot}->{nt}")
                 is_refactor = (
                     nj.get("ratchet_mode") == "refactor"
                     and isinstance(nj.get("phase"), str)
                     and bool(nj["phase"].strip())
                 )
                 if not is_refactor:
-                    new_tiers = nj.get("tiers", {})
-                    if not isinstance(new_tiers, dict):
-                        new_tiers = {}
-                    secs = [("overall", oj.get("overall", {}), nj.get("overall", {}))]
-                    secs.extend(
-                        (f"tiers.{t}", tv, new_tiers.get(t, {}))
-                        for t, tv in oj.get("tiers", {}).items()
-                    )
-                    for sec, os_, ns_ in secs:
+                    for sec, os_, ns_ in all_secs:
                         if not isinstance(ns_, dict):
                             ns_ = {}
                         for fk in ("min_geomean_speedup", "min_native_count"):
@@ -1116,11 +1376,12 @@ def main(argv: list[str] | None = None) -> int:
     policy = tomllib.loads(_read(root, "policy.toml", cache))
     if "--sloc" in flags:
         sloc = compute_sloc(root, files, policy, cache, stripped)
-        t, r = sloc["total"], sloc["rust_sloc"]
+        t, r, s = sloc["total"], sloc["rust_sloc"], sloc["stdlib_sloc"]
         if as_json:
             print(json.dumps(sloc, indent=2))
         else:
             print(f"Core Engine SLOC (Rust + C11 island): {t['code']} code / {t['total']} total ({t['files']} files)")
+            print(f"  stdlib_sloc : {s['code']:6d} code / {s['total']:6d} total ({s['files']} files)")
             print(f"  rust_sloc   : {r['code']:6d} code / {r['total']:6d} total ({r['files']} files)")
             for k, s in list(sloc["subsystems"].items()) + [(f"rust:{c}", cs) for c, cs in r["crates"].items()]:
                 print(f"  {k:12s}: {s['code']:6d} code / {s['total']:6d} total ({s['files']} files)")
@@ -1190,10 +1451,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"::warning file={rel}::{msg}")
         for e in errors:
             print(f"ERROR: {e}")
-        t, r = sloc["total"], sloc["rust_sloc"]
+        t, r, s = sloc["total"], sloc["rust_sloc"], sloc["stdlib_sloc"]
         print(
             f"repo_guard: ok={rep['ok']} errors={len(errors)} warnings={len(warns)} "
-            f"core_sloc={t['code']} rust_sloc={r['code']} ({t['files']} files) "
+            f"core_sloc={t['code']} stdlib_sloc={s['code']} rust_sloc={r['code']} ({t['files']} files) "
             f"bare_af={af_n} import_pass={ie_n}"
         )
     return 0 if rep["ok"] else 1

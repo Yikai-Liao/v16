@@ -56,6 +56,7 @@ ir = ["crates/v16-ir/src/**"]
 codepool = ["crates/v16-codepool/src/**"]
 codegen = ["crates/v16-codegen/src/**"]
 py = ["crates/v16-py/src/**", "crates/v16-py/c_island/**"]
+stdlib = ["crates/*/src/stdlib/**/*.rs", "crates/*/src/stdlib_*.rs"]
 
 [code.anti_specialization]
 forbid_bench_identifiers = true
@@ -125,3 +126,19 @@ forbid_patterns = [
   "CanarySibling",
 ]
 reason = "Core compiler and runtime code must never reference benchmark suite names or adversarial canary identifiers."
+
+[[boundaries]]
+name = "stdlib-pure-scalar-no-python"
+files = [
+  "crates/*/src/stdlib/**/*.rs",
+  "crates/*/src/stdlib_*.rs",
+]
+forbid_patterns = [
+  "\\bpyo3\\b",
+  "Python\\.h",
+  "internal/pycore_",
+  "\\bPyObject\\b",
+  "\\bPyObj\\b",
+  "\\bffi::",
+]
+reason = "Stdlib lowering tables/helpers must remain pure Python-free scalar descriptors without pyo3/FFI bindings."

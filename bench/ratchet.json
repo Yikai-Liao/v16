@@ -31,6 +31,7 @@
     "total_cases": 54
   },
   "max_core_sloc": 10000,
+  "max_stdlib_sloc": 500,
   "max_unsafe_codepool": 22,
   "max_unsafe_py": 50,
   "max_bare_assert_false_compiled": 34,
