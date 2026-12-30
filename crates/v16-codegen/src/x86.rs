@@ -63,30 +63,43 @@ impl TargetIsa for X86_64 {
         emit(func, out)
     }
 
-    fn decode_verify(code: &[u8]) -> Result<Vec<String>, CodegenError> {
-        let mut dec = Decoder::with_ip(64, code, 0, DecoderOptions::NONE);
-        let (mut fmt, mut out, mut consumed) = (IntelFormatter::new(), Vec::new(), 0usize);
-        while dec.can_decode() {
-            let inst = dec.decode();
-            if inst.code() == Code::INVALID {
-                return Err(CodegenError(format!("x86_64 INVALID at {consumed:#x}")));
-            }
-            if matches!(inst.mnemonic(), Mnemonic::Nop | Mnemonic::Fnop) {
-                return Err(CodegenError(format!("x86_64 NOP at {consumed:#x}")));
-            }
-            let mut s = String::new();
-            fmt.format(&inst, &mut s);
-            consumed += inst.len();
-            out.push(s);
-        }
-        if consumed != code.len() {
-            return Err(CodegenError(format!(
-                "x86_64 decode mismatch: {consumed} != {}",
-                code.len()
-            )));
-        }
+    fn decode_verify(code: &[u8]) -> Result<(), CodegenError> {
+        decode_x86(code, None)
+    }
+
+    fn disassemble(code: &[u8]) -> Result<Vec<String>, CodegenError> {
+        let mut out = Vec::new();
+        decode_x86(code, Some(&mut out))?;
         Ok(out)
     }
+}
+
+fn decode_x86(code: &[u8], mut out: Option<&mut Vec<String>>) -> Result<(), CodegenError> {
+    let mut dec = Decoder::with_ip(64, code, 0, DecoderOptions::NONE);
+    let mut fmt = out.as_ref().map(|_| IntelFormatter::new());
+    let mut consumed = 0usize;
+    while dec.can_decode() {
+        let inst = dec.decode();
+        if inst.code() == Code::INVALID {
+            return Err(CodegenError(format!("x86_64 INVALID at {consumed:#x}")));
+        }
+        if matches!(inst.mnemonic(), Mnemonic::Nop | Mnemonic::Fnop) {
+            return Err(CodegenError(format!("x86_64 NOP at {consumed:#x}")));
+        }
+        if let (Some(f), Some(lines)) = (fmt.as_mut(), out.as_deref_mut()) {
+            let mut s = String::new();
+            f.format(&inst, &mut s);
+            lines.push(s);
+        }
+        consumed += inst.len();
+    }
+    if consumed != code.len() {
+        return Err(CodegenError(format!(
+            "x86_64 decode mismatch: {consumed} != {}",
+            code.len()
+        )));
+    }
+    Ok(())
 }
 
 struct X86Emit<'a> {

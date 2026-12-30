@@ -14,7 +14,7 @@ use v16_ir::{
     ValueId, guards_in_loops, verify_graph,
 };
 
-use crate::island::{self, BuiltinKind, CanonicalInstr, CanonicalOp, CodeMeta, PyScalar};
+use crate::island::{self, BuiltinKind, CanonicalInstr, CanonicalOp, CodeMeta, FnInfo, PyScalar};
 
 type PyObj = ffi::PyObject;
 
@@ -83,6 +83,7 @@ pub const MATH_OPS: [MathOp; 7] = [
 #[derive(Debug, Clone)]
 pub enum LiftErr {
     BudgetExhausted(&'static str),
+    UnsupportedExceptionTable,
     UnsupportedGlobal {
         reason: String,
         watched_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
@@ -95,6 +96,9 @@ impl LiftErr {
     pub fn message(&self) -> &str {
         match self {
             Self::BudgetExhausted(m) => m,
+            Self::UnsupportedExceptionTable => {
+                "unsupported exception table (non-empty co_exceptiontable)"
+            }
             Self::UnsupportedGlobal { reason, .. }
             | Self::UnsupportedArgTypes(reason)
             | Self::Structural(reason) => reason,
@@ -912,13 +916,23 @@ pub fn is_scalar_candidate(meta: &CodeMeta<'_>) -> bool {
 /// Lift a plain Python function specialized for `arg_types` into a verified [`PrimGraph`].
 pub fn lift_function<'py>(
     py: Python<'py>,
+    info: &FnInfo<'py>,
     meta: &CodeMeta<'py>,
-    globals_dict: *mut PyObj,
-    builtins_dict: *mut PyObj,
     arg_types: &[ValType],
     canon: &CanonicalBuiltins,
     watch_key: Option<WatchFn>,
 ) -> Result<LiftedFn, LiftErr> {
+    if info.has_exception_table != 0 {
+        return Err(LiftErr::UnsupportedExceptionTable);
+    }
+    let globals_dict = info
+        .globals
+        .as_ref()
+        .map_or(std::ptr::null_mut(), pyo3::Bound::as_ptr);
+    let builtins_dict = info
+        .builtins
+        .as_ref()
+        .map_or(std::ptr::null_mut(), pyo3::Bound::as_ptr);
     if !meta.is_plain_scalar_sig() {
         return Err(s_err("unsupported signature or flags"));
     }

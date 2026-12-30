@@ -469,6 +469,53 @@ class TestContractHonesty(unittest.TestCase):
             label="wait_for_b after B initialized",
         )
 
+    def test_non_scalar_method_unhooks_after_bounded_misses(self) -> None:
+        class Box:
+            def bump(self, delta: int) -> int:
+                return delta + 1
+
+        box = Box()
+        for i in range(64):
+            self.assertEqual(box.bump(i), i + 1)
+        info = _V16.inspect(Box.bump)
+        self.assertIs(info["vectorcall_bound"], False, f"non-scalar method stayed hooked: {info}")
+        # INTENTIONALLY_UNCOMPILABLE: non-scalar receiver method unhooks after bounded misses
+        self.assertIs(info["compiled"], False, f"non-scalar method must not compile: {info}")
+        self.assertEqual(info["stock_fallbacks"], 4, f"expected bounded unhook after 4 misses: {info}")
+
+        def bit_only(x: Any) -> Any:
+            return x & 1
+
+        for _ in range(16):
+            with self.assertRaises(TypeError):
+                bit_only(1.5)
+        binfo = _V16.inspect(bit_only)
+        self.assertIs(binfo["vectorcall_bound"], False, f"unsupported arg fn stayed hooked: {binfo}")
+        # INTENTIONALLY_UNCOMPILABLE: bitwise op on float fails with UnsupportedArgTypes
+        self.assertIs(binfo["compiled"], False, f"unsupported arg fn must not compile: {binfo}")
+        self.assertEqual(binfo["stock_fallbacks"], 4, f"expected bounded unhook after 4 misses: {binfo}")
+
+    def test_exception_table_rejected_and_matches_cpython(self) -> None:
+        def safe_div(x: int) -> int:
+            try:
+                return 10 // x
+            except ZeroDivisionError:
+                return -1
+
+        v16_debug = importlib.import_module("v16.debug")
+        dr = v16_debug.dry_run(safe_div, (2,))
+        self.assertIs(dr["ok"], False, f"exception table function must be rejected: {dr}")
+        self.assertIn("exception table", dr["error"].lower(), f"missing reason: {dr}")
+
+        for x in (5, 2, 0, -3, 0, 1):
+            with _V16.disabled():
+                expected = safe_div(x)
+            self.assertEqual(safe_div(x), expected)
+        info = _V16.inspect(safe_div)
+        self.assertIs(info["vectorcall_bound"], False, f"exception table fn stayed hooked: {info}")
+        # INTENTIONALLY_UNCOMPILABLE: co_exceptiontable is unsupported
+        self.assertFalse(info["compiled"], f"exception table fn compiled: {info}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 //! Target ISA boundary trait and decode-sealed [`CompiledArtifact`].
 
 use std::fmt;
+use std::sync::OnceLock;
 
 use asmkit::{CodeBuffer, Label};
 use regalloc2::{MachineEnv, Output, PReg, PRegSet};
@@ -107,7 +108,8 @@ pub trait TargetIsa {
         }
     }
     fn emit_function(func: &RaFunc, out: &Output) -> Result<EmitOutput, CodegenError>;
-    fn decode_verify(code: &[u8]) -> Result<Vec<String>, CodegenError>;
+    fn decode_verify(code: &[u8]) -> Result<(), CodegenError>;
+    fn disassemble(code: &[u8]) -> Result<Vec<String>, CodegenError>;
 }
 
 /// Immutable machine-code artifact guaranteed decoded with 0 INVALID instructions and 0 NOPs.
@@ -116,7 +118,7 @@ pub struct CompiledArtifact {
     arch: TargetArch,
     code: Vec<u8>,
     prologue_cfi: Option<PrologueCfi>,
-    disasm: Vec<String>,
+    disasm: OnceLock<Vec<String>>,
     spilled_vregs: u32,
     pc_locs: Vec<(u32, u32)>,
 }
@@ -129,12 +131,12 @@ impl CompiledArtifact {
         if code.is_empty() {
             return Err(CodegenError("empty machine code".into()));
         }
-        let disasm = I::decode_verify(&code)?;
+        I::decode_verify(&code)?;
         Ok(Self {
             arch: I::ARCH,
             code,
             prologue_cfi,
-            disasm,
+            disasm: OnceLock::new(),
             spilled_vregs: 0,
             pc_locs: Vec::new(),
         })
@@ -159,7 +161,15 @@ impl CompiledArtifact {
     }
 
     pub fn disasm(&self) -> &[String] {
-        &self.disasm
+        self.disasm
+            .get_or_init(|| {
+                let res = match self.arch {
+                    TargetArch::X86_64 => crate::x86::X86_64::disassemble(&self.code),
+                    TargetArch::AArch64 => crate::a64::AArch64::disassemble(&self.code),
+                };
+                res.expect("sealed artifact already passed decode_verify")
+            })
+            .as_slice()
     }
 
     pub fn frame_bytes(&self) -> u32 {

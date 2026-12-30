@@ -109,6 +109,7 @@ abi_struct! {
         globals: *mut PyObj,
         builtins: *mut PyObj,
         is_plain: i32,
+        has_exception_table: u8,
     }
 }
 
@@ -607,6 +608,7 @@ pub struct FnInfo<'py> {
     pub globals: Option<Bound<'py, PyAny>>,
     pub builtins: Option<Bound<'py, PyAny>>,
     pub is_plain: bool,
+    pub has_exception_table: u8,
 }
 
 #[inline]
@@ -625,6 +627,7 @@ pub fn fn_info<'py>(py: Python<'py>, func: *mut PyObj) -> Option<FnInfo<'py>> {
             globals: Bound::from_owned_ptr_or_opt(py, r.globals),
             builtins: Bound::from_owned_ptr_or_opt(py, r.builtins),
             is_plain: r.is_plain != 0,
+            has_exception_table: r.has_exception_table,
         })
     }
 }

@@ -63,6 +63,7 @@ typedef struct V16CodeMeta {
 typedef struct V16FnInfo {
     PyObject *code, *globals, *builtins;
     int32_t   is_plain;
+    uint8_t   has_exception_table;
 } V16FnInfo;
 
 typedef struct V16JitRuntime {

@@ -121,7 +121,8 @@ uint64_t v16_abi_layout_hash(void) {
         ABI_F(V16DecodedInstr, arg), ABI_F(V16DecodedInstr, aux), ABI_F(V16DecodedInstr, target),
         ABI_F(V16DecodedInstr, obj_const),
         ABI_S(V16FnInfo),
-        ABI_F(V16FnInfo, code), ABI_F(V16FnInfo, globals), ABI_F(V16FnInfo, builtins), ABI_F(V16FnInfo, is_plain),
+        ABI_F(V16FnInfo, code), ABI_F(V16FnInfo, globals), ABI_F(V16FnInfo, builtins),
+        ABI_F(V16FnInfo, is_plain), ABI_F(V16FnInfo, has_exception_table),
         ABI_S(V16JitRuntime),
         ABI_F(V16JitRuntime, eval_breaker_ptr), ABI_F(V16JitRuntime, clean_eval_breaker),
         ABI_F(V16JitRuntime, libm_table),
@@ -524,9 +525,18 @@ int v16_fn_snapshot(PyObject *fn, V16FnInfo *out) {
 #ifdef Py_GIL_DISABLED
     Py_BEGIN_CRITICAL_SECTION(fn);
 #endif
+    uint8_t has_exc = 0u;
+    if (fo->func_code != NULL && PyCode_Check(fo->func_code)) {
+        const PyCodeObject *co = (const PyCodeObject *)fo->func_code;
+        has_exc = (co->co_exceptiontable != NULL && PyBytes_Check(co->co_exceptiontable) &&
+                   PyBytes_GET_SIZE(co->co_exceptiontable) > 0)
+                      ? 1u
+                      : 0u;
+    }
     *out = (V16FnInfo){
         Py_XNewRef(fo->func_code), Py_XNewRef(fo->func_globals), Py_XNewRef(fo->func_builtins),
         (fo->func_defaults == NULL && fo->func_kwdefaults == NULL && fo->func_closure == NULL),
+        has_exc,
     };
 #ifdef Py_GIL_DISABLED
     Py_END_CRITICAL_SECTION();
