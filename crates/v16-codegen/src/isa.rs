@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use asmkit::{CodeBuffer, Label};
 use regalloc2::{MachineEnv, Output, PReg, PRegSet, RegClass};
-use v16_ir::{PrimOp, PrologueCfi, UnaryOp, ValType};
+use v16_ir::{Math1, PrimOp, PrologueCfi, UnaryOp, ValType};
 
 use crate::abi::{F64Bin, classify_f64_bin};
 use crate::ra::RaFunc;
@@ -158,9 +158,9 @@ pub trait TargetIsa {
     fn calls_runtime(op: PrimOp, op_ty: ValType) -> bool {
         match op {
             PrimOp::Unary {
-                op: UnaryOp::Math(_),
+                op: UnaryOp::Math(m),
                 ..
-            } => op_ty == ValType::F64,
+            } => op_ty == ValType::F64 && !matches!(m, Math1::Sqrt | Math1::Fabs),
             PrimOp::Binary { op: bop, .. } => {
                 op_ty == ValType::F64
                     && matches!(

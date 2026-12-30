@@ -538,6 +538,43 @@ fn exhaustive_f64_libm_and_conv_edge_cases() {
         "x86_64 f64 abs must stay in XMM domain: {:?}",
         abs_x86.disasm()
     );
+    let sqrt = mk_f1(UnaryOp::Math(Math1::Sqrt));
+    let sqrt_x86 = compile_graph(&sqrt, TargetArch::X86_64).expect("x86 sqrt");
+    let sqrt_a64 = compile_graph(&sqrt, TargetArch::AArch64).expect("a64 sqrt");
+    assert!(
+        sqrt_x86
+            .disasm()
+            .iter()
+            .any(|line| line.starts_with("sqrtsd"))
+    );
+    assert!(
+        sqrt_a64
+            .disasm()
+            .iter()
+            .any(|line| line.starts_with("fsqrt"))
+    );
+    assert!(
+        !sqrt_x86
+            .disasm()
+            .iter()
+            .any(|line| line.starts_with("call"))
+    );
+    assert!(!sqrt_a64.disasm().iter().any(|line| line.starts_with("blr")));
+    let fabs = mk_f1(UnaryOp::Math(Math1::Fabs));
+    let fabs_x86 = compile_graph(&fabs, TargetArch::X86_64).expect("x86 math fabs");
+    let fabs_a64 = compile_graph(&fabs, TargetArch::AArch64).expect("a64 math fabs");
+    assert!(
+        fabs_x86
+            .disasm()
+            .iter()
+            .any(|line| line.starts_with("andpd"))
+    );
+    assert!(
+        fabs_a64
+            .disasm()
+            .iter()
+            .any(|line| line.starts_with("fabs"))
+    );
     let mut f2i = PrimGraph::new(vec![ValType::F64]);
     let fe = f2i.entry;
     let fp = f2i.param(fe, 0);
@@ -773,7 +810,7 @@ fn multi_block_cfg_fib_gcd_nested_if_and_loop_swap_cycle() {
         },
     );
     let fnc = frot.binary(body, BinaryOp::Add, cnt, one);
-    let fs0 = frot.unary(body, UnaryOp::Math(Math1::Sqrt), fs[0]);
+    let fs0 = frot.unary(body, UnaryOp::Math(Math1::Sin), fs[0]);
     let mut fb = vec![fnc, fs0];
     for i in 1..20 {
         fb.push(fs[(i + 1) % 20]);

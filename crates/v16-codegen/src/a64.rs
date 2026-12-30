@@ -9,7 +9,9 @@ use asmkit::aarch64::{self as a64, *};
 use asmkit::{Arch, CodeBuffer, CondCode, Environment, Label, OperandCast};
 use exarmo_aarch64::disassemble as a64_disassemble;
 use regalloc2::{Allocation, Function, MachineEnv, Output, PReg, PRegSet, RegClass};
-use v16_ir::{BinaryOp, CmpPred, MathGuard, PrimOp, PrologueCfi, SavedReg, UnaryOp, ValType};
+use v16_ir::{
+    BinaryOp, CmpPred, Math1, MathGuard, PrimOp, PrologueCfi, SavedReg, UnaryOp, ValType,
+};
 
 use crate::abi::{
     F64_I64_MAX_BITS, F64_I64_MIN_BITS, F64Alu, F64Bin, RT_CLEAN_EVAL_BREAKER_OFF,
@@ -470,8 +472,18 @@ impl<'a> A64Emit<'a> {
                 }
             }
             ValType::F64 => match uop {
+                UnaryOp::Abs | UnaryOp::Math(Math1::Fabs) => {
+                    self.asm.fabs(f_reg(a[0]), f_reg(a[1]))
+                }
                 UnaryOp::Neg => self.asm.fneg(f_reg(a[0]), f_reg(a[1])),
-                UnaryOp::Abs => self.asm.fabs(f_reg(a[0]), f_reg(a[1])),
+                UnaryOp::Math(Math1::Sqrt) => {
+                    let (dst, src) = (f_reg(a[0]), f_reg(a[1]));
+                    self.asm.mov(x16, imm(0));
+                    self.asm.fmov(d31, x16);
+                    self.asm.fcmp(src, d31);
+                    self.bcond(CondCode::MI, self.deopt_lbl);
+                    self.asm.fsqrt(dst, src);
+                }
                 UnaryOp::Math(func) => {
                     self.emit_math_guard(func.guard());
                     self.call_tbl(libm1_offset(func));

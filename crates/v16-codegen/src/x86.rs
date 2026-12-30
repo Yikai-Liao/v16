@@ -9,7 +9,9 @@ use asmkit::x86::*;
 use asmkit::{Arch, CodeBuffer, Environment, Label};
 use iced_x86::{Code, Decoder, DecoderOptions, Formatter, IntelFormatter, Mnemonic};
 use regalloc2::{Allocation, Function, MachineEnv, Output, PReg, PRegSet, RegClass};
-use v16_ir::{BinaryOp, CmpPred, MathGuard, PrimOp, PrologueCfi, SavedReg, UnaryOp, ValType};
+use v16_ir::{
+    BinaryOp, CmpPred, Math1, MathGuard, PrimOp, PrologueCfi, SavedReg, UnaryOp, ValType,
+};
 
 use crate::abi::{
     F64_I64_MAX_BITS, F64_I64_MIN_BITS, F64Alu, F64Bin, RT_CLEAN_EVAL_BREAKER_OFF,
@@ -456,7 +458,7 @@ impl X86Emit<'_> {
                 }
             }
             ValType::F64 => match uop {
-                UnaryOp::Neg | UnaryOp::Abs => {
+                UnaryOp::Neg | UnaryOp::Abs | UnaryOp::Math(Math1::Fabs) => {
                     let (dst, src) = (f_reg(a[0]), f_reg(a[1]));
                     self.cp_f(dst, src);
                     self.asm.pcmpeqd(XMM15, XMM15);
@@ -467,6 +469,13 @@ impl X86Emit<'_> {
                         self.asm.psrlq(XMM15, 1u8);
                         self.asm.andpd(dst, XMM15);
                     }
+                }
+                UnaryOp::Math(Math1::Sqrt) => {
+                    let (dst, src) = (f_reg(a[0]), f_reg(a[1]));
+                    self.asm.xorpd(XMM15, XMM15);
+                    self.asm.ucomisd(XMM15, src);
+                    self.asm.j(asmkit::CondCode::HI, self.deopt_lbl);
+                    self.asm.sqrtsd(dst, src);
                 }
                 UnaryOp::Math(func) => {
                     self.emit_math_guard(func.guard());
