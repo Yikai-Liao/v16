@@ -283,6 +283,19 @@ jobs:
           done
           uv run --no-sync python bench/python/worker.py --lane py315t
           uv run --no-sync python bench/tools/audit_conformance.py --lane py315t
+      - name: Build Rust _v16_rs under 3.15t & run free-threaded race suite
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+          PY315T="$(uv run --no-sync python -c 'import sys; print(sys.executable)')"
+          PYO3_PYTHON="$PY315T" cargo build --release -p v16-py
+          EXT_DIR="${RUNNER_TEMP}/v16-rs-py-315t"
+          rm -rf "$EXT_DIR"
+          mkdir -p "$EXT_DIR"
+          test -f target/release/lib_v16_rs.so
+          cp target/release/lib_v16_rs.so "${EXT_DIR}/_v16_rs.so"
+          V16_REQUIRE_FREE_THREADED=1 V16_MODULE=_v16_rs PYTHONPATH="$EXT_DIR" uv run --no-sync python tests/test_315t_races.py
 
   rust-safety-gates:
     needs: [scope]
@@ -311,16 +324,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc clang
-      - name: C11 cpython_core_island.c dual-compiler zero-warning & symbol check
+      - name: C11 py3*.c island dual-compiler zero-warning & symbol check
         run: |
           set -euo pipefail
-          ISLAND="crates/v16-py/c_island/cpython_core_island.c"
-          if [ ! -f "$ISLAND" ]; then
-            echo "C island $ISLAND absent; skipping C11 check"
-            exit 0
+          shopt -s nullglob
+          islands=(crates/v16-py/c_island/py3*.c)
+          if [ "${#islands[@]}" -eq 0 ]; then
+            echo "ERROR: no crates/v16-py/c_island/py3*.c files found" >&2
+            exit 1
           fi
-          uv python install 3.15
-          PY_INC="$(uv run --no-project --python 3.15 python -c 'import sysconfig; print(sysconfig.get_path("include"))')"
           check_syms() {
             local obj="$1"
             local bad
@@ -330,27 +342,55 @@ jobs:
               exit 1
             fi
           }
-          clang -std=c11 -Wall -Wextra -Werror -fPIC -DPy_BUILD_CORE=1 -I"$PY_INC" -c "$ISLAND" -o "${RUNNER_TEMP}/island_clang.o"
-          check_syms "${RUNNER_TEMP}/island_clang.o"
-          if [ "${RUNNER_OS}" = "Linux" ]; then
-            gcc -std=c11 -Wall -Wextra -Werror -fPIC -DPy_BUILD_CORE=1 -I"$PY_INC" -c "$ISLAND" -o "${RUNNER_TEMP}/island_gcc.o"
-            check_syms "${RUNNER_TEMP}/island_gcc.o"
-          fi
-      - name: Install pinned Rust toolchain & run fmt, clippy, and safety tests
+          for ISLAND in "${islands[@]}"; do
+            base="$(basename "$ISLAND" .c)"
+            minor="${base#py}"
+            py_base="${minor:0:1}.${minor:1}"
+            py_vers=("$py_base")
+            if [ "${minor:1}" -ge 13 ]; then
+              py_vers+=("${py_base}t")
+            fi
+            for pyver in "${py_vers[@]}"; do
+              uv python install "$pyver"
+              PY_INC="$(uv run --no-project --python "$pyver" python -c 'import sysconfig; print(sysconfig.get_path("include"))')"
+              clang -std=c11 -Wall -Wextra -Werror -fPIC -DPy_BUILD_CORE=1 -Icrates/v16-py/c_island -I"$PY_INC" -c "$ISLAND" -o "${RUNNER_TEMP}/${base}_${pyver}_clang.o"
+              check_syms "${RUNNER_TEMP}/${base}_${pyver}_clang.o"
+              if [ "${RUNNER_OS}" = "Linux" ]; then
+                gcc -std=c11 -Wall -Wextra -Werror -fPIC -DPy_BUILD_CORE=1 -Icrates/v16-py/c_island -I"$PY_INC" -c "$ISLAND" -o "${RUNNER_TEMP}/${base}_${pyver}_gcc.o"
+                check_syms "${RUNNER_TEMP}/${base}_${pyver}_gcc.o"
+              fi
+            done
+          done
+      - name: Install pinned Rust toolchain & run fmt, clippy, cross-check, and live _v16_rs suites
         run: |
           set -euo pipefail
           rustup toolchain install 1.100.1 --profile minimal --component clippy --component rustfmt
           rustup default 1.100.1
+          rustup target add riscv64gc-unknown-linux-gnu
           rustc --version
-          if [ -f Cargo.toml ]; then
-            cargo fmt --all -- --check
-            cargo clippy --workspace --all-targets -- -D warnings
-            cargo test --workspace
+          uv python install 3.15
+          PY315="$(uv python find 3.15)"
+          export PYO3_PYTHON="$PY315"
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+          cargo check --target riscv64gc-unknown-linux-gnu -p v16-macros -p v16-ir -p v16-codegen
+          cargo build --release -p v16-py
+          EXT_DIR="${RUNNER_TEMP}/v16-rs-py"
+          rm -rf "$EXT_DIR"
+          mkdir -p "$EXT_DIR"
+          if [ -f target/release/lib_v16_rs.so ]; then
+            cp target/release/lib_v16_rs.so "${EXT_DIR}/_v16_rs.so"
+          elif [ -f target/release/lib_v16_rs.dylib ]; then
+            cp target/release/lib_v16_rs.dylib "${EXT_DIR}/_v16_rs.so"
           else
-            cargo fmt --manifest-path crates/v16-codepool/Cargo.toml -- --check
-            cargo clippy --manifest-path crates/v16-codepool/Cargo.toml --all-targets -- -D warnings
-            cargo test --manifest-path crates/v16-codepool/Cargo.toml
+            echo "ERROR: lib_v16_rs shared library not found in target/release" >&2
+            exit 1
           fi
+          PYTHONPATH="$EXT_DIR" "$PY315" tests/test_rust_slice0.py
+          PYTHONPATH="$EXT_DIR" "$PY315" tests/test_rust_slice1.py
+          PYTHONMALLOC=debug PYTHONPATH="$EXT_DIR" "$PY315" tests/test_lifecycle_uaf.py
+          PYTHONPATH="$EXT_DIR" "$PY315" tests/test_contract_honesty.py
 
   rust-miri-strict-provenance:
     needs: [scope]
@@ -364,24 +404,20 @@ jobs:
         with:
           persist-credentials: false
       - name: Run Miri strict-provenance on pure-Rust crates
+        env:
+          MIRIFLAGS: "-Zmiri-strict-provenance"
+          PROPTEST_CASES: "16"
         run: |
           set -euo pipefail
-          pure_manifests=()
-          for crate in v16-ir v16-codegen v16-simd; do
-            manifest="crates/${crate}/Cargo.toml"
-            if [ -f "$manifest" ]; then
-              pure_manifests+=("$manifest")
-            fi
-          done
-          if [ "${#pure_manifests[@]}" -eq 0 ]; then
-            echo "No pure-Rust crates (v16-ir, v16-codegen, v16-simd) present yet; skipping Miri"
-            exit 0
-          fi
           rustup toolchain install nightly --profile minimal --component miri --component rust-src
-          for manifest in "${pure_manifests[@]}"; do
-            echo "Running Miri strict-provenance on ${manifest}"
-            MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --manifest-path "$manifest"
-          done
+          echo "Running Miri strict-provenance on v16-macros"
+          cargo +nightly miri test -p v16-macros
+          echo "Running Miri strict-provenance on v16-ir"
+          cargo +nightly miri test -p v16-ir
+          echo "Running Miri strict-provenance on pure v16-codegen tests (no mmap)"
+          cargo +nightly miri test -p v16-codegen --test codegen_verify -- orthogonal_basis_metadata_and_decoded_cmp_pred_mnemonics verify_graph_rejects_invalid_cfgs
+          echo "Running Miri strict-provenance on pure v16-codepool tests (no mmap)"
+          cargo +nightly miri test -p v16-codepool --lib -- eh_frame_uses_dwarf_v1_and_terminator
 
   cpp-sanitizers:
     needs: [scope]

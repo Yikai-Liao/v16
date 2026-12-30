@@ -22,12 +22,13 @@ v16-macros -> v16-ir -> v16-codegen -> v16-py <- v16-codepool
 
 ## Rust idiom conventions
 
-Enforced mechanically by `tools/repo_guard.py` (Traps 1–10) and [`clippy.toml`](../../clippy.toml):
+Enforced mechanically by `tools/repo_guard.py` (Traps 1–16) and [`clippy.toml`](../../clippy.toml):
 
 - **Namespaces over C prefixes**: no `v16_` prefix on Rust `macro_rules!` or `#[proc_macro*]` functions (use `v16_macros::define_ops!`, `pyo3::pyfunction`).
 - **Collections**: prefer `stria::FlatMap`/`FlatSet` (or `BTreeMap`/`BTreeSet` when ordered) over `std::collections::HashMap`/`HashSet`.
 - **Version fence**: zero `#if`/`#ifdef PY_VERSION_HEX` in `c_island/*.c`; zero `internal/pycore_` includes outside `c_island/`; zero raw opcode/version symbols (`PY_VERSION_HEX`, `LOAD_FAST_BORROW`, `LOAD_COMMON_CONSTANT`, `STORE_FAST_STORE_FAST`, `LOAD_SMALL_INT`) in pure compiler/runtime crates.
 - **FFI encapsulation**: once `island.rs` exists, no other `.rs` file under `crates/` may declare `extern "C"` `fn v16_*`.
+- **Targets & runtime deps**: 64-bit targets only (`x86_64`/`aarch64`, future `riscv64`/`loongarch64`; 32-bit rejected via `compile_error!`). No `mimalloc` global allocator, disk `.v16cache`, or `z3-sys` in Cargo (`leanker` stays optional; SMT validation runs offline in Python nightly).
 
 ## Retiring legacy engine
 

@@ -27,7 +27,7 @@ on:
         default: '20'
         type: string
       profiles:
-        description: 'Fuzz profiles: scalar, dynamic, container, all, or comma-separated'
+        description: 'Fuzz profiles: scalar, dynamic, container, stateful, all, or comma-separated'
         required: false
         default: 'all'
         type: string
@@ -143,11 +143,93 @@ jobs:
                       f"— repro: `{rec['repro']}` — {rec['detail']}"
                   )
           PY
+      - name: Run gate mutation self-check (synthetic repo_guard verification)
+        run: uv run --no-sync python tools/gate_mutation_check.py
+      - name: Build Rust _v16_rs & run parallel differential fuzz campaign
+        env:
+          INPUT_COUNT: ${{ github.event.inputs.count }}
+          INPUT_WORKERS: ${{ github.event.inputs.workers }}
+          INPUT_SEED: ${{ github.event.inputs.seed }}
+          INPUT_MAX_FAILURES: ${{ github.event.inputs.max_failures }}
+          INPUT_PROFILES: ${{ github.event.inputs.profiles }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+          PY315="$(uv run --no-sync python -c 'import sys; print(sys.executable)')"
+          PYO3_PYTHON="$PY315" cargo build --release -p v16-py
+          EXT_DIR="${RUNNER_TEMP}/v16-rs-py"
+          rm -rf "$EXT_DIR"
+          mkdir -p "$EXT_DIR"
+          test -f target/release/lib_v16_rs.so
+          cp target/release/lib_v16_rs.so "${EXT_DIR}/_v16_rs.so"
+          SEED="${INPUT_SEED:-}"
+          if [ -z "$SEED" ]; then
+            SEED="$(date -u +%Y%m%d)"
+          fi
+          COUNT="${INPUT_COUNT:-50000}"
+          WORKERS="${INPUT_WORKERS:-0}"
+          MAX_FAILURES="${INPUT_MAX_FAILURES:-20}"
+          PROFILES="${INPUT_PROFILES:-all}"
+          V16_MODULE=_v16_rs PYTHONPATH="$EXT_DIR" uv run --no-sync python tests/test_diff_fuzzer.py \
+            --seed "$SEED" \
+            --count "$COUNT" \
+            --workers "$WORKERS" \
+            --max-failures "$MAX_FAILURES" \
+            --profiles "$PROFILES" \
+            --dedup \
+            --json-out fuzz-report-rs.json
       - name: Upload fuzz report artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: nightly-fuzz-report
-          path: fuzz-report.json
+          path: |
+            fuzz-report.json
+            fuzz-report-rs.json
           if-no-files-found: warn
           retention-days: 30
+
+  rust-sanitizers:
+    name: Rust _v16_rs + py315.c ASan + UBSan (Linux x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang
+      - name: Build _v16_rs + py315.c with ASan + UBSan & run lifecycle/contract suites
+        env:
+          CC: clang
+          ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1:verify_asan_link_order=0:detect_stack_use_after_return=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          set -euo pipefail
+          uv python install 3.15
+          PY315="$(uv python find 3.15)"
+          PY_INC="$("$PY315" -c 'import sysconfig; print(sysconfig.get_path("include"))')"
+          clang -std=c11 -Wall -Wextra -Werror -fPIC -DPy_BUILD_CORE=1 \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Icrates/v16-py/c_island -I"$PY_INC" \
+            -c crates/v16-py/c_island/py315.c -o "${RUNNER_TEMP}/py315_san.o"
+          rustup toolchain install nightly --profile minimal --component rust-src
+          TARGET="x86_64-unknown-linux-gnu"
+          PYO3_PYTHON="$PY315" \
+            CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            RUSTFLAGS="-Z sanitizer=address" \
+            cargo +nightly build --target "$TARGET" -p v16-py
+          EXT_DIR="${RUNNER_TEMP}/v16-rs-asan"
+          rm -rf "$EXT_DIR"
+          mkdir -p "$EXT_DIR"
+          cp "target/${TARGET}/debug/lib_v16_rs.so" "${EXT_DIR}/_v16_rs.so"
+          ASAN_LIB="$(clang -print-file-name=libclang_rt.asan-x86_64.so)"
+          test -f "$ASAN_LIB"
+          LD_PRELOAD="$ASAN_LIB" PYTHONMALLOC=debug PYTHONPATH="$EXT_DIR" "$PY315" tests/test_lifecycle_uaf.py
+          LD_PRELOAD="$ASAN_LIB" PYTHONPATH="$EXT_DIR" "$PY315" tests/test_contract_honesty.py

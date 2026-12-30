@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: MIT
+"""Contract-honesty tests ensuring live native witnesses, zero fake telemetry, and re-specialization."""
+
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import math
+import os
+import unittest
+from typing import Any
+
+
+def _load_v16() -> Any:
+    name = os.environ.get("V16_MODULE", "").strip()
+    if name:
+        return importlib.import_module(name)
+    if importlib.util.find_spec("_v16_rs") is not None:
+        return importlib.import_module("_v16_rs")
+    return importlib.import_module("v16")
+
+
+_V16 = _load_v16()
+
+
+def assert_native_witness(
+    tc: unittest.TestCase,
+    info: dict[str, Any],
+    *,
+    label: str = "",
+) -> None:
+    prefix = f"{label}: " if label else ""
+    tc.assertIs(info.get("compiled"), True, f"{prefix}not compiled: {info}")
+    tc.assertGreater(info.get("native_ok_returns", 0), 0, f"{prefix}zero native_ok_returns: {info}")
+    tc.assertEqual(info.get("stock_fallbacks", -1), 0, f"{prefix}nonzero stock_fallbacks: {info}")
+    tc.assertEqual(info.get("deopt_exits", -1), 0, f"{prefix}nonzero deopt_exits: {info}")
+
+
+class TestContractHonesty(unittest.TestCase):
+    def setUp(self) -> None:
+        _V16.enable(warmup=1)
+
+    def tearDown(self) -> None:
+        _V16.disable()
+
+    def test_polymorphic_int_and_float_both_execute_natively(self) -> None:
+        def poly_add(a, b):
+            return a + b
+
+        self.assertEqual(poly_add(3, 4), 7)
+        self.assertEqual(poly_add(5, 6), 11)
+        info_int = _V16.inspect(poly_add)
+        assert_native_witness(self, info_int, label="poly_add(int,int)")
+        n_int = info_int["native_ok_returns"]
+
+        self.assertEqual(poly_add(1.5, 2.25), 3.75)
+        self.assertEqual(poly_add(4.0, 5.5), 9.5)
+        info_flt = _V16.inspect(poly_add)
+        assert_native_witness(self, info_flt, label="poly_add(float,float)")
+        self.assertGreater(info_flt["native_ok_returns"], n_int)
+
+    def test_unrelated_global_assignment_preserves_native_execution(self) -> None:
+        ns: dict[str, Any] = {"USED": 10, "UNRELATED": 1}
+        exec("def hot_g(x):\n    return x + USED\n", ns)
+        fn = ns["hot_g"]
+        self.assertEqual(fn(5), 15)
+        self.assertEqual(fn(6), 16)
+        info0 = _V16.inspect(fn)
+        assert_native_witness(self, info0, label="hot_g before unrelated write")
+
+        ns["UNRELATED"] = 999
+        self.assertEqual(fn(7), 17)
+        info1 = _V16.inspect(fn)
+        assert_native_witness(self, info1, label="hot_g after unrelated write")
+        self.assertGreater(info1["native_ok_returns"], info0["native_ok_returns"])
+
+    def test_watched_global_mutate_fallback_restore_respecializes(self) -> None:
+        ns: dict[str, Any] = {"RATE": 2}
+        exec("def scaled(x):\n    return x * RATE\n", ns)
+        fn = ns["scaled"]
+        self.assertEqual(fn(4), 8)
+        self.assertEqual(fn(5), 10)
+        info0 = _V16.inspect(fn)
+        assert_native_witness(self, info0, label="scaled initial")
+
+        ns["RATE"] = 5
+        self.assertEqual(fn(4), 20)
+        self.assertEqual(fn(6), 30)
+        info_mut = _V16.inspect(fn)
+        self.assertGreater(info_mut["stock_fallbacks"], 0)
+
+        ns["RATE"] = 2
+        self.assertEqual(fn(3), 6)
+        self.assertEqual(fn(7), 14)
+        info_rest = _V16.inspect(fn)
+        self.assertIs(info_rest.get("compiled"), True, f"did not re-specialize: {info_rest}")
+        self.assertGreater(info_rest["native_ok_returns"], info0["native_ok_returns"])
+
+    def test_disable_then_enable_rehooks_preexisting_hot_fn(self) -> None:
+        def f_rehook(a: int, b: int) -> int:
+            return a + b * 2
+
+        self.assertEqual(f_rehook(1, 2), 5)
+        self.assertEqual(f_rehook(3, 4), 11)
+        info0 = _V16.inspect(f_rehook)
+        assert_native_witness(self, info0, label="f_rehook initial")
+
+        _V16.disable()
+        self.assertEqual(f_rehook(2, 3), 8)
+        _V16.enable(warmup=1)
+        self.assertEqual(f_rehook(5, 6), 17)
+        self.assertEqual(f_rehook(7, 8), 23)
+        info1 = _V16.inspect(f_rehook)
+        assert_native_witness(self, info1, label="f_rehook after re-enable")
+        self.assertGreater(info1["native_ok_returns"], info0["native_ok_returns"])
+
+    def test_explicit_call_respects_watched_global_mutation(self) -> None:
+        ns: dict[str, Any] = {"FACTOR": 3}
+        exec("def mul_g(x):\n    return x * FACTOR\n", ns)
+        fn = ns["mul_g"]
+        if hasattr(_V16, "call"):
+            self.assertEqual(_V16.call(fn, 7), 21)
+            self.assertEqual(_V16.call(fn, 8), 24)
+            info0 = _V16.inspect(fn)
+            assert_native_witness(self, info0, label="mul_g explicit call")
+            ns["FACTOR"] = 11
+            self.assertEqual(_V16.call(fn, 7), 77)
+        else:
+            self.assertEqual(fn(7), 21)
+            self.assertEqual(fn(8), 24)
+            info0 = _V16.inspect(fn)
+            assert_native_witness(self, info0, label="mul_g direct call")
+            ns["FACTOR"] = 11
+            self.assertEqual(fn(7), 77)
+
+    def test_math_floor_exact_int_above_2_pow_53_native(self) -> None:
+        ns: dict[str, Any] = {"math": math}
+        exec(
+            "def f_floor(x):\n    return math.floor(x)\n"
+            "def f_ceil(x):\n    return math.ceil(x)\n",
+            ns,
+        )
+        f_floor, f_ceil = ns["f_floor"], ns["f_ceil"]
+        edge = (1 << 53) + 1
+        neg_edge = -((1 << 53) + 1)
+        for fn, val in ((f_floor, edge), (f_floor, neg_edge), (f_ceil, edge)):
+            got = fn(val)
+            self.assertEqual(got, val)
+            self.assertIs(type(got), int)
+            self.assertEqual(fn(val), val)
+            assert_native_witness(self, _V16.inspect(fn), label=f"{fn.__name__}({val})")
+
+    def test_loop_with_guard_reports_nonzero_guards_in_loop(self) -> None:
+        def guarded_loop(n: int, step: int) -> int:
+            acc = 0
+            for i in range(n):
+                acc += i + step
+            return acc
+
+        self.assertEqual(guarded_loop(10, 3), sum(i + 3 for i in range(10)))
+        self.assertEqual(guarded_loop(12, 2), sum(i + 2 for i in range(12)))
+        info = _V16.inspect(guarded_loop)
+        assert_native_witness(self, info, label="guarded_loop")
+        self.assertGreater(info["guards_in_loop"], 0, f"expected guards_in_loop > 0: {info}")
+
+
+if __name__ == "__main__":
+    unittest.main()

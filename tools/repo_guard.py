@@ -46,8 +46,8 @@ REPO_PREFIXES = (
 )
 CITED_EXTS = (".cpp", ".hpp", ".c", ".h", ".def", ".py", ".toml", ".yml", ".yaml", ".md", ".json")
 SKIP_DIRS = frozenset({".git", "build", "target", ".venv", "node_modules", "__pycache__"})
-ENGINE_PREFIXES = ("cpp/", "python/")
-ENGINE_EXACT = frozenset({"CMakeLists.txt", "pyproject.toml", "uv.lock"})
+ENGINE_PREFIXES = ("cpp/", "python/", "crates/")
+ENGINE_EXACT = frozenset({"CMakeLists.txt", "pyproject.toml", "uv.lock", "Cargo.toml", "Cargo.lock"})
 
 _C_COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
 _INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^">]+)[">]', re.MULTILINE)
@@ -125,6 +125,34 @@ _PRIM_OP_TYPE_SUFFIX_RE = re.compile(
     r"(?:I(?:8|16|32|64|128)|U(?:8|16|32|64|128)|F(?:16|32|64))(?![0-9])"
 )
 _MAX_PRIM_OPS = 32
+_IF_CFG_TARGET_ARCH_RE = re.compile(r"\bif\s+(?:!\s*)?cfg\s*!\s*\([^)]*\btarget_arch\b[^)]*\)")
+_ELSE_KW_RE = re.compile(r"\s*else\b")
+_TARGET_ARCH_VARIANT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*::(?:X86_64|AArch64|Arm64|Riscv64|LoongArch64)\b")
+_CFG_NOT_TARGET_ARCH_ATTR_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*[^]]*\bnot\s*\([^]]*\btarget_arch\b[^]]*\)[^]]*\)\s*\]")
+_AS_PTR_INT_RE = re.compile(r"\.as_ptr\s*\(\s*\)(?:\s+as\s+(?:usize|u64|isize)\b|\s*\.\s*addr\s*\(\s*\))")
+_LET_AS_PTR_RE = re.compile(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=\s*[^;]*\.as_ptr\s*\(\s*\)")
+_STATIC_ONCELOCK_DECL_RE = re.compile(r"\bstatic\s+([A-Za-z_][A-Za-z0-9_]*)\s*:[^;=]*\b(?:OnceLock|LazyLock)\b")
+_STATIC_ITEM_RE = re.compile(r"\bstatic\s+[A-Za-z_][A-Za-z0-9_]*\s*:[^;=]*=")
+_FN_DEF_RE = re.compile(r"\bfn\s+[A-Za-z_][A-Za-z0-9_]*\b")
+_ONCELOCK_USE_RE = re.compile(r"\b(?:OnceLock|LazyLock)\b|\.\s*get_or_init\s*\(")
+_STATIC_RET_RE = re.compile(r"->\s*&\s*'static\b")
+_GUARDS_IN_LOOP_ZERO_RE = re.compile(r"\bguards_in_loop\s*:\s*0(?:_?(?:u|i)(?:8|16|32|64|128|size))?\b")
+_GUARDS_IN_LOOP_SET_ITEM_ZERO_RE = re.compile(
+    r'\bset_item\s*\(\s*"guards_in_loop"\s*,\s*0(?:_?(?:u|i)(?:8|16|32|64|128|size))?\b'
+)
+_LET_IMMUT_GUARDS_ZERO_RE = re.compile(
+    r"\blet\s+guards_in_loop(?:\s*:\s*[^=]+)?\s*=\s*0(?:_?(?:u|i)(?:8|16|32|64|128|size))?\s*;"
+)
+_COMPILED_FALSE_RE = re.compile(r"\bcompiled\s*:\s*false\b")
+_COMPILE_ONLY_MARKER_RE = re.compile(r"#\s*COMPILE_ONLY:\s*\S+")
+_WITNESS_KEYS = ("native_ok_returns", "stock_fallbacks", "deopt_exits")
+_BANNED_RUNTIME_DEP_PATTERNS = (
+    ("mimalloc", re.compile(r"\bmimalloc\b")),
+    ("z3-sys", re.compile(r"\bz3[-_]sys\b")),
+    ("llvm-sys", re.compile(r"\bllvm[-_]sys\b")),
+    ("inkwell", re.compile(r"\binkwell\b")),
+    ("disk-v16cache", re.compile(r"\.v16cache\b")),
+)
 
 
 def _glob_to_regex(pattern: str) -> re.Pattern[str]:
@@ -1264,6 +1292,149 @@ def _parse_define_ops_variants(body: str) -> list[tuple[str, int]]:
     return variants
 
 
+def _find_enclosing_brace_span(text: str, pos: int) -> tuple[int, int] | None:
+    """Return `(open_idx, close_idx)` for the innermost balanced `{...}` containing `pos`."""
+    stack: list[int] = []
+    for idx, ch in enumerate(text):
+        if ch == "{":
+            stack.append(idx)
+        elif ch == "}" and stack:
+            open_idx = stack.pop()
+            if open_idx < pos < idx:
+                return open_idx, idx
+    return None
+
+
+def _is_inspect_call(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Attribute) and node.func.attr == "inspect")
+            or (isinstance(node.func, ast.Name) and node.func.id == "inspect")
+        )
+    )
+
+
+def _expr_has_inline_inspect_compiled(expr: ast.expr) -> bool:
+    for sub in ast.walk(expr):
+        if (
+            isinstance(sub, ast.Subscript)
+            and isinstance(sub.slice, ast.Constant)
+            and sub.slice.value == "compiled"
+            and any(_is_inspect_call(n) for n in ast.walk(sub.value))
+        ):
+            return True
+        if (
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Attribute)
+            and sub.func.attr == "get"
+            and sub.args
+            and isinstance(sub.args[0], ast.Constant)
+            and sub.args[0].value == "compiled"
+            and any(_is_inspect_call(n) for n in ast.walk(sub.func.value))
+        ):
+            return True
+    return False
+
+
+def _test_witness_coverage(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[bool, set[str]]:
+    has_helper = False
+    keys_seen: set[str] = set()
+    for sub in ast.walk(fn):
+        if isinstance(sub, ast.Call):
+            tail = (
+                sub.func.attr
+                if isinstance(sub.func, ast.Attribute)
+                else (sub.func.id if isinstance(sub.func, ast.Name) else "")
+            )
+            if tail == "assert_native_witness":
+                has_helper = True
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and sub.value in _WITNESS_KEYS:
+            keys_seen.add(sub.value)
+    return has_helper, keys_seen
+
+
+def check_strict_native_witness_tests(root: Path, files: list[str]) -> list[str]:
+    """Trap 15: reject bare `assertTrue(...inspect(...)["compiled"]...)` without witness checks."""
+    errors: list[str] = []
+    for rel in files:
+        if not (
+            (rel.startswith("tests/test_rust_slice") and rel.endswith(".py"))
+            or rel == "tests/test_contract_honesty.py"
+        ):
+            continue
+        path = root / rel
+        if path.is_symlink() or not path.is_file():
+            continue
+        text = _read_text(path)
+        lines = text.splitlines()
+        try:
+            tree = ast.parse(text, filename=rel)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if not node.name.startswith("test_"):
+                continue
+            inspect_vars: set[str] = set()
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Assign) and _is_inspect_call(sub.value):
+                    for tgt in sub.targets:
+                        if isinstance(tgt, ast.Name):
+                            inspect_vars.add(tgt.id)
+                elif isinstance(sub, ast.AnnAssign) and sub.value and _is_inspect_call(sub.value):
+                    if isinstance(sub.target, ast.Name):
+                        inspect_vars.add(sub.target.id)
+            has_helper, witness_keys = _test_witness_coverage(node)
+            has_all_witness = has_helper or all(k in witness_keys for k in _WITNESS_KEYS)
+            has_any_witness = has_helper or bool(witness_keys)
+            for sub in ast.walk(node):
+                expr: ast.expr | None = None
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "assertTrue"
+                    and sub.args
+                ):
+                    expr = sub.args[0]
+                elif (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr in ("assertIs", "assertEqual")
+                    and len(sub.args) >= 2
+                    and isinstance(sub.args[1], ast.Constant)
+                    and sub.args[1].value is True
+                ):
+                    expr = sub.args[0]
+                elif isinstance(sub, ast.Assert):
+                    expr = sub.test
+                if expr is None:
+                    continue
+                line_text = lines[sub.lineno - 1] if 0 < sub.lineno <= len(lines) else ""
+                if _COMPILE_ONLY_MARKER_RE.search(line_text):
+                    continue
+                if _expr_has_inline_inspect_compiled(expr):
+                    if not has_all_witness:
+                        errors.append(
+                            f"rust-safety[strict-native-witness] {rel}:{sub.lineno}: "
+                            f"{node.name} asserts inspect(...)[\"compiled\"] without "
+                            f"assert_native_witness(...) or all of {_WITNESS_KEYS} "
+                            f"(annotate '# COMPILE_ONLY: <reason>' if compile-only)"
+                        )
+                elif _expr_checks_compiled(expr) and not has_any_witness:
+                    uses_inspect_var = any(
+                        isinstance(n, ast.Name) and n.id in inspect_vars for n in ast.walk(expr)
+                    )
+                    if uses_inspect_var:
+                        errors.append(
+                            f"rust-safety[strict-native-witness] {rel}:{sub.lineno}: "
+                            f"{node.name} asserts compiled without any native witness check "
+                            f"{_WITNESS_KEYS} (annotate '# COMPILE_ONLY: <reason>' if compile-only)"
+                        )
+    return errors
+
+
 def check_rust_safety_traps(root: Path, ratchet: dict[str, Any]) -> list[str]:
     """Enforce mechanical Rust, W^X, FFI panic-containment, C island, and config safety traps."""
     crates_dir = root / "crates"
@@ -1612,6 +1783,177 @@ def check_rust_safety_traps(root: Path, ratchet: dict[str, Any]) -> list[str]:
                 f"found {prim_op_count} PrimOp variant(s); expected 1..={_MAX_PRIM_OPS}"
             )
 
+    # Trap 12: Ban unconditional `else { TargetArch::... }` fallback on `cfg!(target_arch = ...)`.
+    for crate_entry in sorted(crates_dir.iterdir()) if crates_dir.is_dir() else ():
+        src_dir = crate_entry / "src"
+        for rs_path in _iter_files_under(src_dir, (".rs",)):
+            rel = rs_path.relative_to(root).as_posix()
+            code_only = _lex_rust_strip(_read_text(rs_path), strip_strings=True)
+            for m in _IF_CFG_TARGET_ARCH_RE.finditer(code_only):
+                pos = m.end()
+                while pos < len(code_only) and code_only[pos].isspace():
+                    pos += 1
+                if pos >= len(code_only) or code_only[pos] != "{":
+                    continue
+                close_if = _skip_balanced(code_only, pos, "{", "}")
+                if close_if == -1:
+                    continue
+                tail = close_if + 1
+                while True:
+                    em = _ELSE_KW_RE.match(code_only, tail)
+                    if not em:
+                        break
+                    nxt = em.end()
+                    while nxt < len(code_only) and code_only[nxt].isspace():
+                        nxt += 1
+                    if code_only.startswith("if", nxt):
+                        brace = code_only.find("{", nxt)
+                        if brace == -1:
+                            break
+                        close_ei = _skip_balanced(code_only, brace, "{", "}")
+                        if close_ei == -1:
+                            break
+                        tail = close_ei + 1
+                        continue
+                    if nxt < len(code_only) and code_only[nxt] == "{":
+                        close_el = _skip_balanced(code_only, nxt, "{", "}")
+                        if close_el != -1:
+                            else_body = code_only[nxt + 1 : close_el]
+                            if _TARGET_ARCH_VARIANT_RE.search(else_body):
+                                errors.append(
+                                    f"rust-safety[no-arch-fallback-default] {rel}:{_line_of(code_only, m.start())}: "
+                                    f"unconditional else fallback to TargetArch on cfg!(target_arch) "
+                                    f"(use exhaustive #[cfg(target_arch = ...)] with compile_error!)"
+                                )
+                    break
+            for am in _CFG_NOT_TARGET_ARCH_ATTR_RE.finditer(code_only):
+                hdr = _skip_rust_fn_header_prefix(code_only, am.end())
+                open_b = code_only.find("{", hdr)
+                semi = code_only.find(";", hdr)
+                if open_b == -1 or (semi != -1 and semi < open_b):
+                    continue
+                close_b = _skip_balanced(code_only, open_b, "{", "}")
+                if close_b != -1 and _TARGET_ARCH_VARIANT_RE.search(code_only[open_b + 1 : close_b]):
+                    errors.append(
+                        f"rust-safety[no-arch-fallback-default] {rel}:{_line_of(code_only, am.start())}: "
+                        f"cfg(not(target_arch)) fallback returns an architecture variant "
+                        f"(use exhaustive #[cfg(target_arch = ...)] with compile_error!)"
+                    )
+
+    # Trap 13: Ban storing raw `.as_ptr() as usize|u64|isize` / `.addr()` into `static` / `OnceLock` caches in v16-py.
+    v16_py_src = crates_dir / "v16-py" / "src"
+    for rs_path in _iter_files_under(v16_py_src, (".rs",)):
+        rel = rs_path.relative_to(root).as_posix()
+        prod = _strip_rust_cfg_test(_lex_rust_strip(_read_text(rs_path), strip_strings=True))
+        cache_statics = {m.group(1) for m in _STATIC_ONCELOCK_DECL_RE.finditer(prod)}
+        static_call_re = (
+            re.compile(
+                r"\b(?:" + "|".join(re.escape(n) for n in sorted(cache_statics)) + r")\s*\.\s*(?:get_or_init|set)\s*\("
+            )
+            if cache_statics
+            else None
+        )
+        for sm in _STATIC_ITEM_RE.finditer(prod):
+            semi = prod.find(";", sm.end())
+            init_end = len(prod) if semi == -1 else semi
+            for pm in _AS_PTR_INT_RE.finditer(prod, sm.end(), init_end):
+                errors.append(
+                    f"rust-safety[no-unowned-pyptr-cache] {rel}:{_line_of(prod, pm.start())}: "
+                    f"unowned `.as_ptr()` integer cast stored in static initializer"
+                )
+        for fm in _FN_DEF_RE.finditer(prod):
+            open_p = prod.find("(", fm.end())
+            if open_p == -1:
+                continue
+            close_p = _skip_balanced(prod, open_p, "(", ")")
+            if close_p == -1:
+                continue
+            open_b = prod.find("{", close_p + 1)
+            semi = prod.find(";", close_p + 1)
+            if open_b == -1 or (semi != -1 and semi < open_b):
+                continue
+            close_b = _skip_balanced(prod, open_b, "{", "}")
+            if close_b == -1:
+                continue
+            sig = prod[close_p + 1 : open_b]
+            body = prod[open_b + 1 : close_b]
+            caches_ptr = bool(
+                _ONCELOCK_USE_RE.search(body)
+                or _STATIC_RET_RE.search(sig)
+                or (static_call_re and static_call_re.search(body))
+            )
+            if not caches_ptr:
+                continue
+            flagged_offs: set[int] = set()
+            for pm in _AS_PTR_INT_RE.finditer(body):
+                flagged_offs.add(pm.start())
+                ln = _line_of(prod, open_b + 1 + pm.start())
+                errors.append(
+                    f"rust-safety[no-unowned-pyptr-cache] {rel}:{ln}: "
+                    f"unowned `.as_ptr()` integer cast stored into static/OnceLock cache"
+                )
+            for lm in _LET_AS_PTR_RE.finditer(body):
+                var = re.escape(lm.group(1))
+                cast_re = re.compile(rf"\b{var}\s*(?:as\s+(?:usize|u64|isize)\b|\.\s*addr\s*\(\s*\))")
+                for cm in cast_re.finditer(body, lm.end()):
+                    if cm.start() not in flagged_offs:
+                        ln = _line_of(prod, open_b + 1 + cm.start())
+                        errors.append(
+                            f"rust-safety[no-unowned-pyptr-cache] {rel}:{ln}: "
+                            f"unowned `.as_ptr()` alias `{lm.group(1)}` cast into static/OnceLock cache"
+                        )
+
+    # Trap 14: Ban hardcoded literal `guards_in_loop: 0` in exported inspect/lift results.
+    for rs_path in _iter_files_under(v16_py_src, (".rs",)):
+        rel = rs_path.relative_to(root).as_posix()
+        raw = _read_text(rs_path)
+        no_comments = _lex_rust_strip(raw, strip_strings=False)
+        prod = _strip_rust_cfg_test(_lex_rust_strip(raw, strip_strings=True))
+        for m in _GUARDS_IN_LOOP_ZERO_RE.finditer(prod):
+            span = _find_enclosing_brace_span(prod, m.start())
+            if span is not None:
+                open_b, close_b = span
+                prefix = prod[max(0, open_b - 32) : open_b]
+                struct_body = prod[open_b + 1 : close_b]
+                if "InspectSnapshot" in prefix and _COMPILED_FALSE_RE.search(struct_body):
+                    continue
+            errors.append(
+                f"rust-safety[no-hardcoded-zero-telemetry] {rel}:{_line_of(prod, m.start())}: "
+                f"hardcoded literal `guards_in_loop: 0` in lift/inspect result"
+            )
+        for m in _LET_IMMUT_GUARDS_ZERO_RE.finditer(prod):
+            errors.append(
+                f"rust-safety[no-hardcoded-zero-telemetry] {rel}:{_line_of(prod, m.start())}: "
+                f"immutable zero binding for `guards_in_loop` (count real loop guards)"
+            )
+        for m in _GUARDS_IN_LOOP_SET_ITEM_ZERO_RE.finditer(_strip_rust_cfg_test(no_comments)):
+            errors.append(
+                f"rust-safety[no-hardcoded-zero-telemetry] {rel}:{_line_of(no_comments, m.start())}: "
+                f"hardcoded literal 0 exported for `guards_in_loop`"
+            )
+
+    # Trap 16: Ban mimalloc, z3-sys/llvm-sys/inkwell, and disk `.v16cache` in Cargo/Rust runtime.
+    for cargo_path in cargo_files:
+        rel = cargo_path.relative_to(root).as_posix()
+        clean_toml = _strip_toml_comments(_read_text(cargo_path))
+        for label, pat in _BANNED_RUNTIME_DEP_PATTERNS:
+            for m in pat.finditer(clean_toml):
+                errors.append(
+                    f"rust-safety[no-banned-runtime-deps] {rel}:{_line_of(clean_toml, m.start())}: "
+                    f"{label} is banned in Cargo manifests"
+                )
+    for crate_entry in sorted(crates_dir.iterdir()) if crates_dir.is_dir() else ():
+        src_dir = crate_entry / "src"
+        for rs_path in _iter_files_under(src_dir, (".rs",)):
+            rel = rs_path.relative_to(root).as_posix()
+            no_comments = _lex_rust_strip(_read_text(rs_path), strip_strings=False)
+            for label, pat in _BANNED_RUNTIME_DEP_PATTERNS:
+                for m in pat.finditer(no_comments):
+                    errors.append(
+                        f"rust-safety[no-banned-runtime-deps] {rel}:{_line_of(no_comments, m.start())}: "
+                        f"{label} is banned in Rust runtime code"
+                    )
+
     return errors
 
 
@@ -1695,6 +2037,7 @@ def main() -> int:
     errors.extend(ie_errs)
     errors.extend(env_errs)
     errors.extend(check_rust_safety_traps(root, ratchet))
+    errors.extend(check_strict_native_witness_tests(root, files))
     errors.extend(check_core_sloc_ceiling(sloc, ratchet))
     warnings.extend(env_warns)
 

@@ -9,12 +9,40 @@ deterministic, crash-isolated parallel campaigns.
 
 from __future__ import annotations
 
-import argparse, ast, concurrent.futures, contextlib, copy, dis, functools, hashlib, json, math, multiprocessing
+import argparse, ast, concurrent.futures, contextlib, copy, dis, functools, gc, hashlib, importlib, json, math, multiprocessing
 import os, random, signal, struct, sys, time, types, unittest, warnings
 from typing import Any, Callable
 
-import v16
 from _fuzz_profiles import generate_container_case, generate_dynamic_case
+
+
+def _load_v16() -> Any:
+    mod_name = os.environ.get("V16_MODULE", "").strip() or "v16"
+    mod = importlib.import_module(mod_name)
+    if not hasattr(mod, "disabled"):
+        @contextlib.contextmanager
+        def _disabled() -> Any:
+            was = bool(mod.is_enabled())
+            if was:
+                mod.disable()
+            try:
+                yield
+            finally:
+                if was:
+                    mod.enable(warmup=1)
+        return types.SimpleNamespace(
+            enable=mod.enable,
+            disable=mod.disable,
+            is_enabled=mod.is_enabled,
+            inspect=mod.inspect,
+            stats=mod.stats,
+            disabled=_disabled,
+            call=getattr(mod, "call", None),
+        )
+    return mod
+
+
+v16 = _load_v16()
 
 DEFAULT_SEED = 0x516F022
 DEFAULT_COUNT = int(os.environ.get("V16_FUZZ_COUNT", "100"))
@@ -23,7 +51,7 @@ DEFAULT_MAX_FAILURES = 5
 DEFAULT_PROFILES = os.environ.get("V16_FUZZ_PROFILES", "scalar")
 MAX_CRASH_RESTARTS = 20
 MIN_COMPILED_PCT = 60.0
-_VALID_PROFILES = ("scalar", "dynamic", "container")
+_VALID_PROFILES = ("scalar", "dynamic", "container", "stateful")
 _BASE_OPCODES = frozenset(k for k in dis.opmap if not k.startswith(("INSTRUMENTED_", "RESERVED", "CACHE")))
 
 _MASK64 = (1 << 64) - 1
@@ -31,10 +59,11 @@ _KEEP_NAMES = frozenset({"math", "abs", "int", "float", "range"})
 _KEEP_INTS = frozenset({-1, 0, 1, 2})
 _KEEP_FLOATS = frozenset({-1.0, 0.0, 1.0})
 
-INT_BOUNDARY = (0, -1, 1, 2, -2, 7, 31, 63, (1 << 53) + 1, (1 << 62) - 1, -(1 << 63), 1 << 63)
+INT_BOUNDARY = (0, -1, 1, 2, -2, 7, 31, 63, (1 << 53) + 1, -((1 << 53) + 1), (1 << 62) - 1, -(1 << 63), 1 << 63)
 FLOAT_BOUNDARY = (-0.0, 0.0, 1.0, -1.0, 0.5, -2.5, float(1 << 53), float("nan"), float("inf"), -float("inf"))
 BOOL_BOUNDARY = (True, False)
 MATH_UNARY = ("sqrt", "sqrt", "sqrt", "sin", "sin", "sin", "cos", "cos", "cos", "fabs", "fabs", "fabs", "floor", "ceil")
+MATH_INT_UNARY = ("floor", "ceil", "fabs", "sqrt", "sin", "cos")
 INT_BINOPS = (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod, ast.BitAnd, ast.BitOr, ast.BitXor, ast.LShift, ast.RShift)
 FLOAT_BINOPS = (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod)
 CMP_OPS = (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq)
@@ -190,7 +219,7 @@ def _eval_case(fn_node: ast.FunctionDef, calls: list[tuple[str, tuple[Any, ...]]
 
 class _AstGen:
     def __init__(self, seed: int) -> None:
-        self.rng, self.seq = random.Random(seed), 0
+        self.rng, self._math_rng, self.seq = random.Random(seed), random.Random(seed ^ 0x9E3779B97F4A7C15), 0
 
     def _id(self, p: str) -> str:
         self.seq += 1
@@ -218,7 +247,14 @@ class _AstGen:
         if roll < 0.30:
             arg = self._expr(pool, profile, depth - 1, in_loop)
             if profile == "int":
-                return self._call(self.rng.choice(("abs", "int")), [arg])
+                call_name = self.rng.choice(("abs", "int"))
+                if self._math_rng.random() < 0.25:
+                    mfn = self._math_rng.choice(MATH_INT_UNARY)
+                    m_arg = self._call("abs", [arg]) if (mfn == "sqrt" and self._math_rng.random() < 0.5) else arg
+                    if self._math_rng.random() < 0.35:
+                        m_arg = ast.Constant(value=self._math_rng.choice(((1 << 53) + 1, -((1 << 53) + 1), (1 << 62) - 1, -(1 << 63), True, False)))
+                    return self._call(ast.Attribute(value=self._name("math"), attr=mfn, ctx=ast.Load()), [m_arg])
+                return self._call(call_name, [arg])
             if self.rng.random() < 0.65:
                 if self.rng.random() < 0.25:
                     return self._call(ast.Attribute(value=self._name("math"), attr="hypot", ctx=ast.Load()), [arg, self._expr(pool, profile, depth - 1, in_loop)])
@@ -301,6 +337,112 @@ class _AstGen:
         return fn, calls, shadow, profile
 
 
+def _check_inspect_invariants(info: dict[str, Any], prev: dict[str, int] | None) -> str | None:
+    if not isinstance(info.get("compiled"), bool):
+        return f"compiled not bool: {info!r}"
+    for key in ("native_ok_returns", "stock_fallbacks", "deopt_exits", "guards_in_loop"):
+        val = info.get(key, 0)
+        if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+            return f"invalid {key}={val!r}: {info!r}"
+        if prev is not None and val < prev.get(key, 0):
+            return f"counter {key} regressed {prev[key]}->{val}"
+    return None
+
+
+def _run_stateful_sequence(case_seed: int, opcode_counts: dict[str, int] | None = None) -> tuple[tuple[str, str] | None, dict[str, Any] | None]:
+    rng = random.Random(case_seed)
+    g0 = rng.choice((-3, 2, 5, 7))
+    g1 = rng.choice((1, 4, 11, -5))
+    use_loop = rng.random() < 0.55
+    mfn = rng.choice(("floor", "ceil", "fabs"))
+    loop_src = "    for i in range(3):\n        acc += i\n" if use_loop else ""
+    src = (
+        f"G_WATCH = {g0}\n"
+        f"G_UNREL = 0\n"
+        f"def f_state(a, b):\n"
+        f"    acc = a + b + G_WATCH\n"
+        f"{loop_src}"
+        f"    return acc + math.{mfn}(a)\n"
+    )
+    code = compile(src, "<stateful_fuzz>", "exec")
+    if opcode_counts is not None:
+        _collect_opcodes(code, opcode_counts)
+    arg_pool = (
+        (3, 4), (7, -2), (1.5, 2.25), (True, 2),
+        ((1 << 53) + 1, 1), (-((1 << 53) + 1), -1), ((1 << 62) - 1, 0), (-(1 << 63), 0),
+    )
+    ops = [
+        (rng.choice(("direct", "direct", "call", "mut_watch", "mut_unrel", "toggle", "reload_math")), rng.choice(arg_pool))
+        for _ in range(rng.randint(8, 12))
+    ]
+    ops.insert(0, ("direct", (3, 4)))
+    ops.append(("direct", (5, 6)))
+    explicit_call = getattr(v16, "call", None)
+
+    def _exec_seq(under_jit: bool) -> tuple[list[tuple[str, Any]], dict[str, Any] | None, str | None]:
+        ns: dict[str, Any] = {"math": math}
+        if under_jit:
+            exec(code, ns)
+        else:
+            with v16.disabled():
+                exec(code, ns)
+        fn = ns["f_state"]
+        out: list[tuple[str, Any]] = []
+        last_info: dict[str, Any] | None = None
+        prev_cnt: dict[str, int] | None = None
+        saved_math = sys.modules.get("math")
+        try:
+            for idx, (op, args) in enumerate(ops):
+                if op == "mut_watch":
+                    ns["G_WATCH"] = g1 if (idx % 2 == 0) else g0
+                elif op == "mut_unrel":
+                    ns["G_UNREL"] = idx + 100
+                elif op == "toggle" and under_jit:
+                    v16.disable()
+                    try:
+                        out.append(("val", fn(*args)))
+                    except BaseException as exc:
+                        out.append(("exc", type(exc)))
+                    v16.enable(warmup=1)
+                    continue
+                elif op == "reload_math":
+                    sys.modules.pop("math", None)
+                    gc.collect()
+                    ns["math"] = importlib.import_module("math")
+                try:
+                    use_call = under_jit and op == "call" and callable(explicit_call)
+                    res = explicit_call(fn, *args) if use_call else fn(*args)
+                    out.append(("val", res))
+                except BaseException as exc:
+                    out.append(("exc", type(exc)))
+                if under_jit and v16.is_enabled():
+                    last_info = v16.inspect(fn)
+                    err = _check_inspect_invariants(last_info, prev_cnt)
+                    if err is not None:
+                        return out, last_info, err
+                    prev_cnt = {k: int(last_info.get(k, 0)) for k in ("native_ok_returns", "stock_fallbacks", "deopt_exits", "guards_in_loop")}
+        finally:
+            if saved_math is not None:
+                sys.modules["math"] = saved_math
+            elif "math" not in sys.modules:
+                importlib.import_module("math")
+        return out, last_info, None
+
+    with v16.disabled():
+        exp_out, _, _ = _exec_seq(False)
+    got_out, info, inv_err = _exec_seq(True)
+    if inv_err is not None:
+        return ("inspect", inv_err), info
+    for i, ((ek, ev), (gk, gv)) in enumerate(zip(exp_out, got_out)):
+        if ek != gk:
+            return ("kind", f"stateful step#{i} expected={ek}:{ev!r} got={gk}:{gv!r}"), info
+        if ek == "val" and not _values_equal(ev, gv):
+            return ("val", f"stateful step#{i} expected={_fmt_val(ev)} got={_fmt_val(gv)}"), info
+        if ek == "exc" and ev is not gv:
+            return ("exc", f"stateful step#{i} expected=EXC({ev.__name__}) got=EXC({gv.__name__})"), info
+    return None, info
+
+
 def _build_case(base_seed: int, case_idx: int, profiles: tuple[str, ...] = ("scalar",)) -> tuple[ast.FunctionDef, list[tuple[str, tuple[Any, ...]]], str | None, str, list[ast.stmt]]:
     cs = _case_seed(base_seed, case_idx)
     mode = profiles[case_idx % len(profiles)]
@@ -308,6 +450,10 @@ def _build_case(base_seed: int, case_idx: int, profiles: tuple[str, ...] = ("sca
         return generate_dynamic_case(cs)
     if mode == "container":
         return generate_container_case(cs)
+    if mode == "stateful":
+        stub = ast.parse("def f_state(a, b): return a + b").body[0]
+        assert isinstance(stub, ast.FunctionDef)
+        return stub, [("primary", (3, 4))], None, "stateful", []
     fn_node, calls, shadow, profile = _AstGen(cs).generate()
     return fn_node, calls, shadow, profile, []
 
@@ -438,6 +584,9 @@ def _exitcode_label(exitcode: int | None) -> str:
 def _probe_range_worker(seed: int, start: int, end: int, profiles: tuple[str, ...] = ("scalar",)) -> None:
     v16.enable(warmup=1)
     for idx in range(start, end):
+        if profiles[idx % len(profiles)] == "stateful":
+            _run_stateful_sequence(_case_seed(seed, idx))
+            continue
         fn_node, calls, shadow, _, setup_stmts = _build_case(seed, idx, profiles)
         _eval_case(fn_node, calls, shadow, setup_stmts=setup_stmts)
 
@@ -483,15 +632,23 @@ def _run_chunk(start: int, end: int, seed: int, max_failures: int, dedup: bool, 
     seen: dict[str, int] = {}
     opcodes: dict[str, int] = {}
     for idx in range(start, end):
-        fn_node, calls, shadow, profile, setup_stmts = _build_case(seed, idx, profiles)
-        mismatch, info = _eval_case(fn_node, calls, shadow, setup_stmts=setup_stmts, opcode_counts=opcodes)
+        mode = profiles[idx % len(profiles)]
+        if mode == "stateful":
+            mismatch, info = _run_stateful_sequence(_case_seed(seed, idx), opcode_counts=opcodes)
+            fn_node, calls, shadow, profile, setup_stmts = _build_case(seed, idx, profiles)
+        else:
+            fn_node, calls, shadow, profile, setup_stmts = _build_case(seed, idx, profiles)
+            mismatch, info = _eval_case(fn_node, calls, shadow, setup_stmts=setup_stmts, opcode_counts=opcodes)
         executed += 1
         if info and info.get("compiled") is True and info.get("native_ok_returns", 0) > 0:
             compiled += 1
         if mismatch is not None:
             total_failures += 1
-            ev = (lambda cand, c_calls, c_sh, _s=setup_stmts: _eval_case(cand, c_calls, c_sh, setup_stmts=_s)) if setup_stmts else _eval_case
-            shrunk, s_calls, s_sh, s_msg = _shrink_ast(fn_node, calls, shadow, ev, mismatch[0])
+            if mode == "stateful":
+                shrunk, s_calls, s_sh, s_msg = fn_node, calls, None, mismatch[1]
+            else:
+                ev = (lambda cand, c_calls, c_sh, _s=setup_stmts: _eval_case(cand, c_calls, c_sh, setup_stmts=_s)) if setup_stmts else _eval_case
+                shrunk, s_calls, s_sh, s_msg = _shrink_ast(fn_node, calls, shadow, ev, mismatch[0])
             rec = _build_failure(seed, idx, profile, mismatch[0], s_msg or mismatch[1], s_sh, s_calls, info, shrunk)
             if dedup:
                 if (pos := seen.get(rec["signature"])) is not None:
@@ -568,14 +725,22 @@ def run_single_case(seed: int, case_idx: int, profiles: str | tuple[str, ...] = 
     t0 = time.monotonic()
     prof_t = _parse_profiles(profiles)
     v16.enable(warmup=1)
-    fn_node, calls, shadow, profile, setup_stmts = _build_case(seed, case_idx, prof_t)
+    mode = prof_t[case_idx % len(prof_t)]
     opcodes: dict[str, int] = {}
-    mismatch, info = _eval_case(fn_node, calls, shadow, setup_stmts=setup_stmts, opcode_counts=opcodes)
+    if mode == "stateful":
+        mismatch, info = _run_stateful_sequence(_case_seed(seed, case_idx), opcode_counts=opcodes)
+        fn_node, calls, shadow, profile, setup_stmts = _build_case(seed, case_idx, prof_t)
+    else:
+        fn_node, calls, shadow, profile, setup_stmts = _build_case(seed, case_idx, prof_t)
+        mismatch, info = _eval_case(fn_node, calls, shadow, setup_stmts=setup_stmts, opcode_counts=opcodes)
     compiled = int(bool(info and info.get("compiled") is True and info.get("native_ok_returns", 0) > 0))
     records: list[dict[str, Any]] = []
     if mismatch is not None:
-        ev = (lambda cand, c_calls, c_sh, _s=setup_stmts: _eval_case(cand, c_calls, c_sh, setup_stmts=_s)) if setup_stmts else _eval_case
-        shrunk, s_calls, s_sh, s_msg = _shrink_ast(fn_node, calls, shadow, ev, mismatch[0])
+        if mode == "stateful":
+            shrunk, s_calls, s_sh, s_msg = fn_node, calls, None, mismatch[1]
+        else:
+            ev = (lambda cand, c_calls, c_sh, _s=setup_stmts: _eval_case(cand, c_calls, c_sh, setup_stmts=_s)) if setup_stmts else _eval_case
+            shrunk, s_calls, s_sh, s_msg = _shrink_ast(fn_node, calls, shadow, ev, mismatch[0])
         records.append(_build_failure(seed, case_idx, profile, mismatch[0], s_msg or mismatch[1], s_sh, s_calls, info, shrunk))
     return _build_summary(seed, 1, 1, 1, 1, compiled, time.monotonic() - t0, False, False, False, len(records), records, prof_t, opcodes)
 
@@ -781,6 +946,45 @@ class DiffFuzzerTests(unittest.TestCase):
         self.assertFalse(res["failures"], "Dynamic/container fuzzer caught mismatch(es):\n\n" + "\n\n".join(res["failures"]))
         self.assertGreater(res["opcodes_covered"], 40, f"Low opcode coverage: {res['opcodes_covered']}")
 
+    def test_math_int_boundary_profile(self) -> None:
+        boundary_vals = ((1 << 53) + 1, -((1 << 53) + 1), (1 << 62) - 1, -(1 << 63), True, False)
+        for mfn in MATH_INT_UNARY:
+            ns_ref: dict[str, Any] = {"math": math}
+            ns_jit: dict[str, Any] = {"math": math}
+            src = f"def f_math_int(x):\n    return math.{mfn}(x)\n"
+            with v16.disabled():
+                exec(src, ns_ref)
+            v16.enable(warmup=1)
+            exec(src, ns_jit)
+            f_ref, f_jit = ns_ref["f_math_int"], ns_jit["f_math_int"]
+            for val in boundary_vals:
+                for _ in range(2):
+                    try:
+                        exp: tuple[str, Any] = ("val", f_ref(val))
+                    except BaseException as exc:
+                        exp = ("exc", type(exc))
+                    try:
+                        got: tuple[str, Any] = ("val", f_jit(val))
+                    except BaseException as exc:
+                        got = ("exc", type(exc))
+                    self.assertEqual(exp[0], got[0], f"math.{mfn}({val!r}) kind mismatch: {exp} vs {got}")
+                    if exp[0] == "val":
+                        self.assertTrue(_values_equal(exp[1], got[1]), f"math.{mfn}({val!r}) value mismatch: {_fmt_val(exp[1])} vs {_fmt_val(got[1])}")
+                    else:
+                        self.assertIs(exp[1], got[1], f"math.{mfn}({val!r}) exc mismatch: {exp[1]} vs {got[1]}")
+
+    def test_stateful_profile(self) -> None:
+        res = run_fuzz_campaign(
+            seed=DEFAULT_SEED,
+            count=24,
+            workers=1,
+            max_failures=5,
+            dedup=True,
+            profiles=("stateful",),
+        )
+        _print_summary(res)
+        self.assertFalse(res["failures"], "Stateful fuzzer caught mismatch(es):\n\n" + "\n\n".join(res["failures"]))
+
     def test_differential_fuzz_campaign(self) -> None:
         global _LAST_RESULT
         prof_t = _parse_profiles(os.environ.get("V16_FUZZ_PROFILES", DEFAULT_PROFILES))
@@ -809,7 +1013,7 @@ def main() -> int:
     parser.add_argument("--chunk-size", type=int, default=0)
     parser.add_argument("--max-failures", type=int, default=DEFAULT_MAX_FAILURES)
     parser.add_argument("--time-budget", type=float, default=_env_float("V16_FUZZ_TIME_BUDGET"))
-    parser.add_argument("--profiles", type=str, default=DEFAULT_PROFILES, help="scalar, dynamic, container, all, or comma-separated")
+    parser.add_argument("--profiles", type=str, default=DEFAULT_PROFILES, help="scalar, dynamic, container, stateful, all, or comma-separated")
     parser.add_argument("--case", type=int, default=None, help="Run and shrink a single case index")
     parser.add_argument("--dedup", action="store_true", help="Deduplicate failures by normalized shrunk AST signature")
     parser.add_argument("--json-out", type=str, default=None, help="Write JSON campaign summary to path")

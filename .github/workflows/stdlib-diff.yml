@@ -125,11 +125,54 @@ jobs:
           fi
           exit "$rc"
 
+      - name: Build Rust _v16_rs & run Mode 1 stdlib differential
+        env:
+          RS_REPORT_PATH: ${{ runner.temp }}/stdlib-diff-report-rs.json
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+          PY315="$(uv run --no-sync python -c 'import sys; print(sys.executable)')"
+          PYO3_PYTHON="$PY315" cargo build --release -p v16-py
+          SHIM_DIR="${RUNNER_TEMP}/v16-rs-shim"
+          rm -rf "$SHIM_DIR"
+          mkdir -p "${SHIM_DIR}/v16"
+          test -f target/release/lib_v16_rs.so
+          cp target/release/lib_v16_rs.so "${SHIM_DIR}/_v16_rs.so"
+          cat > "${SHIM_DIR}/v16/__init__.py" << 'PY'
+          from contextlib import contextmanager
+          import _v16_rs as _rs
+          enable = _rs.enable
+          disable = _rs.disable
+          is_enabled = _rs.is_enabled
+          inspect = _rs.inspect
+          stats = _rs.stats
+          @contextmanager
+          def disabled():
+              was = _rs.is_enabled()
+              if was:
+                  _rs.disable()
+              try:
+                  yield
+              finally:
+                  if was:
+                      _rs.enable(warmup=1)
+          PY
+          PYTHONPATH="$SHIM_DIR" uv run --no-sync python tests/test_stdlib_diff.py --json-out "$RS_REPORT_PATH"
+          python3 - "$RS_REPORT_PATH" >> "$GITHUB_STEP_SUMMARY" << 'PY'
+          import json, sys
+          m1 = json.load(open(sys.argv[1], encoding="utf-8"))["mode1"]
+          print()
+          print(f"### Rust `_v16_rs` Mode 1: `{'PASS' if m1['ok'] else 'FAIL'}` | compiled kernels: `{', '.join(m1.get('compiled_kernels', []))}`")
+          PY
+
       - name: Upload differential report artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: stdlib-diff-report
-          path: ${{ runner.temp }}/stdlib-diff-report.json
+          path: |
+            ${{ runner.temp }}/stdlib-diff-report.json
+            ${{ runner.temp }}/stdlib-diff-report-rs.json
           if-no-files-found: warn
           retention-days: 30
