@@ -43,6 +43,21 @@ pub enum RaInst {
     Deopt,
 }
 
+impl RaInst {
+    pub(crate) fn node(self) -> Option<u32> {
+        if let Self::Op { node, .. }
+        | Self::Branch {
+            cmp: Some(BranchCmp { node, .. }),
+            ..
+        } = self
+        {
+            Some(node)
+        } else {
+            None
+        }
+    }
+}
+
 /// Fallthrough-aware branch emission plan shared by all backends.
 pub(crate) enum BranchPlan {
     Fallthrough,
@@ -71,7 +86,6 @@ pub struct RaFunc {
     operands: Vec<Vec<Operand>>,
     clobbers: Vec<PRegSet>,
     blocks: Vec<RaBlock>,
-    entry: Block,
     num_vregs: usize,
 }
 
@@ -98,8 +112,7 @@ pub(crate) fn preg_sets(ints: &[u8], floats: &[u8]) -> PRegSet {
 
 pub(crate) fn flip_pred(pred: CmpPred) -> CmpPred {
     match pred {
-        CmpPred::Eq => CmpPred::Eq,
-        CmpPred::Ne => CmpPred::Ne,
+        CmpPred::Eq | CmpPred::Ne => pred,
         CmpPred::Lt => CmpPred::Gt,
         CmpPred::Le => CmpPred::Ge,
         CmpPred::Gt => CmpPred::Lt,
@@ -190,30 +203,6 @@ impl RaFunc {
         let (fp0, fp1) = I::fp_call_regs();
         let call_clobbers = I::call_clobbers();
 
-        // Order blocks in RPO so `regalloc2` loop-depth heuristics are exact and `Checker`
-        // never poisons an unvisited non-RPO block's `Top` state into `Allocations({})`.
-        let (mut vis, mut rpo) = (vec![false; nb], Vec::with_capacity(nb));
-        let mut stack = vec![(graph.entry.index(), false)];
-        while let Some((b, post)) = stack.pop() {
-            if post {
-                rpo.push(b);
-            } else if !vis[b] {
-                vis[b] = true;
-                stack.push((b, true));
-                let succs = graph.blocks[BlockId::new(b)].term.succs();
-                for (s, _) in succs.into_iter().flatten() {
-                    if !vis[s.index()] {
-                        stack.push((s.index(), false));
-                    }
-                }
-            }
-        }
-        rpo.reverse();
-        let mut b_map = vec![0usize; nb];
-        for (new_i, &old_i) in rpo.iter().enumerate() {
-            b_map[old_i] = new_i;
-        }
-
         let (mut consts, mut uses, mut raw_preds) =
             (vec![None; nv], vec![0usize; nv], vec![0usize; nb]);
         let mut needs_rt = false;
@@ -239,7 +228,7 @@ impl RaFunc {
                 uses[u.index()] += 1;
             }
             for (tgt, args) in blk.term.succs().into_iter().flatten() {
-                raw_preds[b_map[tgt.index()]] += 1;
+                raw_preds[tgt.index()] += 1;
                 for &a in args {
                     uses[a.index()] += 1;
                 }
@@ -257,17 +246,14 @@ impl RaFunc {
         }
 
         let (mut insts, mut operands, mut clobbers) = (Vec::new(), Vec::new(), Vec::new());
-        let mut blocks: Vec<RaBlock> = rpo
-            .iter()
-            .map(|&old_i| RaBlock {
+        let mut blocks: Vec<RaBlock> = graph
+            .blocks
+            .values()
+            .map(|blk| RaBlock {
                 range: InstRange::new(Inst::new(0), Inst::new(0)),
                 succs: Vec::new(),
                 preds: Vec::new(),
-                params: graph.blocks[BlockId::new(old_i)]
-                    .params
-                    .iter()
-                    .map(|&(v, _)| vr(v))
-                    .collect(),
+                params: blk.params.iter().map(|&(v, _)| vr(v)).collect(),
                 edge_args: Vec::new(),
             })
             .collect();
@@ -278,9 +264,8 @@ impl RaFunc {
             clobbers.push(clob);
         };
 
-        for (bi, &old_i) in rpo.iter().enumerate() {
-            let blk = &graph.blocks[BlockId::new(old_i)];
-            let start = insts.len();
+        for (bid, blk) in graph.blocks.iter() {
+            let (bi, start) = (bid.index(), insts.len());
             let fused_cmp = match (&blk.term, blk.insts.last()) {
                 (Terminator::BranchIf { cond, .. }, Some(&iid)) => {
                     let ci = &graph.insts[iid];
@@ -359,7 +344,7 @@ impl RaFunc {
             }
             let (term_inst, term_ops) = match &blk.term {
                 Terminator::Jump { target, args } => {
-                    let ti = b_map[target.index()];
+                    let ti = target.index();
                     blocks[bi].succs.push(Block::new(ti));
                     blocks[bi]
                         .edge_args
@@ -375,7 +360,7 @@ impl RaFunc {
                 } => {
                     let dup = then_bb == else_bb;
                     let mut map_edge = |tgt: BlockId, args: &[ValueId]| {
-                        let ti = b_map[tgt.index()];
+                        let ti = tgt.index();
                         let vargs: Vec<VReg> = args.iter().copied().map(vr).collect();
                         if raw_preds[ti] > 1 || dup {
                             let tid = nb + trampolines.len();
@@ -452,18 +437,72 @@ impl RaFunc {
                 edge_args: vec![args],
             });
         }
-        for b in 0..blocks.len() {
-            for s in blocks[b].succs.clone() {
-                blocks[s.index()].preds.push(Block::new(b));
+        // Order ALL blocks (incl. split trampolines) in RPO so `regalloc2` loop depths are
+        // exact and `Checker` never poisons an unvisited block's `Top` into `Allocations({})`.
+        let n_all = blocks.len();
+        let (mut vis, mut rpo) = (vec![false; n_all], Vec::with_capacity(n_all));
+        let mut stack = vec![(graph.entry.index(), false)];
+        while let Some((b, post)) = stack.pop() {
+            if post {
+                rpo.push(b);
+            } else if !vis[b] {
+                vis[b] = true;
+                stack.push((b, true));
+                for &s in &blocks[b].succs {
+                    if !vis[s.index()] {
+                        stack.push((s.index(), false));
+                    }
+                }
+            }
+        }
+        rpo.reverse();
+        let mut b_map = vec![0usize; n_all];
+        for (ni, &oi) in rpo.iter().enumerate() {
+            b_map[oi] = ni;
+        }
+        let (mut ri_out, mut op_out, mut cl_out) = (Vec::new(), Vec::new(), Vec::new());
+        let mut bl_out = Vec::with_capacity(rpo.len());
+        for &oi in &rpo {
+            let blk = &blocks[oi];
+            let start = ri_out.len();
+            for i in blk.range.iter().map(Inst::index) {
+                let mut ri = insts[i];
+                if let RaInst::Jump(t) = &mut ri {
+                    *t = b_map[*t];
+                } else if let RaInst::Branch {
+                    then_bb, else_bb, ..
+                } = &mut ri
+                {
+                    *then_bb = b_map[*then_bb];
+                    *else_bb = b_map[*else_bb];
+                }
+                ri_out.push(ri);
+                op_out.push(std::mem::take(&mut operands[i]));
+                cl_out.push(clobbers[i]);
+            }
+            bl_out.push(RaBlock {
+                range: InstRange::new(Inst::new(start), Inst::new(ri_out.len())),
+                succs: blk
+                    .succs
+                    .iter()
+                    .map(|s| Block::new(b_map[s.index()]))
+                    .collect(),
+                preds: Vec::new(),
+                params: blk.params.clone(),
+                edge_args: blk.edge_args.clone(),
+            });
+        }
+        for b in 0..bl_out.len() {
+            for s in bl_out[b].succs.clone() {
+                bl_out[s.index()].preds.push(Block::new(b));
             }
         }
         Self {
-            insts,
+            insts: ri_out,
             needs_rt,
-            operands,
-            clobbers,
-            blocks,
-            entry: Block::new(0),
+            operands: op_out,
+            clobbers: cl_out,
+            blocks: bl_out,
             num_vregs: nv,
         }
     }
@@ -477,7 +516,7 @@ impl Function for RaFunc {
         self.blocks.len()
     }
     fn entry_block(&self) -> Block {
-        self.entry
+        Block::new(0)
     }
     fn block_insns(&self, b: Block) -> InstRange {
         self.blocks[b.index()].range
@@ -515,9 +554,6 @@ impl Function for RaFunc {
     fn num_vregs(&self) -> usize {
         self.num_vregs
     }
-    fn debug_value_labels(&self) -> &[(VReg, Inst, Inst, u32)] {
-        &[]
-    }
     fn spillslot_size(&self, _: RegClass) -> usize {
         1
     }
@@ -527,18 +563,20 @@ impl Function for RaFunc {
 /// in O(N) time and return `(redirect, next_emitted)` where every target satisfies `redir[r] == r`.
 pub(crate) fn compute_layout(func: &RaFunc, out: &Output) -> (Vec<usize>, Vec<Option<usize>>) {
     let nb = func.num_blocks();
-    let mut raw_succ = vec![None; nb];
-    for bi in (0..nb).filter(|&b| b != func.entry.index()) {
+    let single_jmp = |bi: usize| {
+        if bi == 0 {
+            return None;
+        }
         let mut it = out.block_insts_and_edits(func, Block::new(bi));
         if let (Some(InstOrEdit::Inst(i)), None) = (it.next(), it.next())
             && let RaInst::Jump(tgt) = func.insts[i.index()]
         {
-            raw_succ[bi] = Some(tgt);
+            Some(tgt)
+        } else {
+            None
         }
-    }
-    let mut redir: Vec<usize> = (0..nb).collect();
-    let mut state = vec![0u8; nb]; // 0=unvisited, 1=visiting, 2=resolved
-    let mut path = Vec::new();
+    };
+    let (mut redir, mut state, mut path) = ((0..nb).collect::<Vec<_>>(), vec![0u8; nb], Vec::new());
     for bi in 0..nb {
         if state[bi] != 0 {
             continue;
@@ -551,7 +589,7 @@ pub(crate) fn compute_layout(func: &RaFunc, out: &Output) -> (Vec<usize>, Vec<Op
             if state[cur] == 1 {
                 break cur;
             }
-            let Some(nxt) = raw_succ[cur] else {
+            let Some(nxt) = single_jmp(cur) else {
                 redir[cur] = cur;
                 state[cur] = 2;
                 break cur;

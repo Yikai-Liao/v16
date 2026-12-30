@@ -306,31 +306,18 @@ impl<'a> A64Emit<'a> {
     }
 
     fn emit_move(&mut self, from: Allocation, to: Allocation) {
+        let off = |al: Allocation| (al.as_stack().expect("s").index() * 8) as i32;
         match (from.as_reg(), to.as_reg()) {
             (Some(f), Some(t)) if f == t => {}
             (Some(f), Some(t)) if f.class() == RegClass::Float => {
                 self.asm.fmov(d(t.hw_enc() as u32), d(f.hw_enc() as u32));
             }
             (Some(f), Some(t)) => self.asm.mov(x(t.hw_enc() as u32), x(f.hw_enc() as u32)),
-            (Some(f), None) => {
-                self.mv_slot(false, f, (to.as_stack().expect("s").index() * 8) as i32)
-            }
-            (None, Some(t)) => {
-                self.mv_slot(true, t, (from.as_stack().expect("s").index() * 8) as i32)
-            }
+            (Some(f), None) => self.mv_slot(false, f, off(to)),
+            (None, Some(t)) => self.mv_slot(true, t, off(from)),
             (None, None) => {
-                self.sp_mem(
-                    true,
-                    x16,
-                    (from.as_stack().expect("s").index() * 8) as i32,
-                    x17,
-                );
-                self.sp_mem(
-                    false,
-                    x16,
-                    (to.as_stack().expect("s").index() * 8) as i32,
-                    x17,
-                );
+                self.sp_mem(true, x16, off(from), x17);
+                self.sp_mem(false, x16, off(to), x17);
             }
         }
     }
@@ -536,9 +523,7 @@ impl<'a> A64Emit<'a> {
                         }
                         self.asm.bind_label(done);
                     }
-                    BinaryOp::Div | BinaryOp::Math(_) => {
-                        unreachable!("unverified i64 binary {bop:?}")
-                    }
+                    BinaryOp::Div | BinaryOp::Math(_) => unreachable!("unverified i64 {bop:?}"),
                 }
             }
             ValType::F64 => match classify_f64_bin(bop).expect("verified f64 binary") {
@@ -664,12 +649,7 @@ fn emit(func: &RaFunc, out: &Output) -> Result<EmitOutput, CodegenError> {
                 InstOrEdit::Edit(&Edit::Move { from, to }) => em.emit_move(from, to),
                 InstOrEdit::Inst(inst) => {
                     let ri = func.insts[inst.index()];
-                    if let RaInst::Op { node, .. }
-                    | RaInst::Branch {
-                        cmp: Some(crate::ra::BranchCmp { node, .. }),
-                        ..
-                    } = ri
-                    {
+                    if let Some(node) = ri.node() {
                         let lbl = em.asm.get_label();
                         em.asm.bind_label(lbl);
                         loc_labels.push((lbl, node));

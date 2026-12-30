@@ -1128,7 +1128,8 @@ fn callee_saved_poison_canary_and_libm_loop_sp_alignment() {
             asm.emit_n(InstId::B.with_cc(CondCode::NE), &[fail.as_operand()]);
         }
         asm.ldr(x4, ptr(sp, 144));
-        asm.str(xzr, ptr(x4, 0));
+        asm.movz(x16, imm(0));
+        asm.str(x16, ptr(x4, 0));
         asm.b(done);
         asm.bind_label(fail);
         asm.ldr(x4, ptr(sp, 144));
@@ -1964,4 +1965,35 @@ fn layout_pure_jump_cycles_and_chains_dual_isa() {
         verify_graph(&gy).expect("verify small cycle");
         assert_matches_ref(&gy, &[Val::I64(0)], 100);
     }
+
+    // 4. Same-target BranchIf(c, join, join) -> downstream return exercises post-split RPO.
+    let mut gs = PrimGraph::new_i64(2);
+    let es = gs.entry;
+    let p0 = gs.param(es, 0);
+    let p1 = gs.param(es, 1);
+    let join = gs.add_block();
+    let jv = gs.add_block_param(join, ValType::I64);
+    let exit = gs.add_block();
+    let c = gs.compare(es, CmpPred::Gt, p0, p1);
+    gs.set_term(
+        es,
+        Terminator::BranchIf {
+            cond: c,
+            then_bb: join,
+            then_args: vec![p0],
+            else_bb: join,
+            else_args: vec![p1],
+        },
+    );
+    gs.set_term(
+        join,
+        Terminator::Jump {
+            target: exit,
+            args: vec![],
+        },
+    );
+    gs.set_term(exit, Terminator::Return(jv));
+    verify_graph(&gs).expect("verify same-target join");
+    assert_matches_ref(&gs, &[Val::I64(9), Val::I64(2)], 100);
+    assert_matches_ref(&gs, &[Val::I64(2), Val::I64(9)], 100);
 }

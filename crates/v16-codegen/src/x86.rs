@@ -308,11 +308,7 @@ impl X86Emit<'_> {
                     None => {
                         let r = i_reg(a[0]);
                         self.asm.test(r, r);
-                        if is_else {
-                            self.asm.jz(tgt);
-                        } else {
-                            self.asm.jnz(tgt);
-                        }
+                        self.jcc_i(if is_else { CmpPred::Eq } else { CmpPred::Ne }, tgt);
                     }
                     Some(c) if c.op_ty == ValType::I64 => {
                         self.cmp_i(a[0], a.get(1).copied(), c.imm);
@@ -343,15 +339,12 @@ impl X86Emit<'_> {
                 }
                 PrimOp::Constant { val } => {
                     let (bits, p) = (val.to_val().to_bits(), a[0].as_reg().expect("reg"));
+                    let hw = p.hw_enc() as u32;
                     match (p.class(), bits) {
-                        (RegClass::Float, 0) => self
-                            .asm
-                            .xorpd(xmm(p.hw_enc() as u32), xmm(p.hw_enc() as u32)),
-                        (RegClass::Float, _) => self.ld_f_bits(xmm(p.hw_enc() as u32), bits),
-                        (RegClass::Int, 0) => self
-                            .asm
-                            .xor_(gpd(p.hw_enc() as u32), gpd(p.hw_enc() as u32)),
-                        (RegClass::Int, _) => self.asm.mov(gpq(p.hw_enc() as u32), bits as i64),
+                        (RegClass::Float, 0) => self.asm.xorpd(xmm(hw), xmm(hw)),
+                        (RegClass::Float, _) => self.ld_f_bits(xmm(hw), bits),
+                        (RegClass::Int, 0) => self.asm.xor_(gpd(hw), gpd(hw)),
+                        (RegClass::Int, _) => self.asm.mov(gpq(hw), bits as i64),
                         (RegClass::Vector, _) => unreachable!(),
                     }
                 }
@@ -425,18 +418,13 @@ impl X86Emit<'_> {
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
                     let dst = i_reg(a[0]);
                     self.cp_i(dst, i_reg(a[1]));
-                    if let Some(c) = imm {
-                        if bop == BinaryOp::Add {
-                            self.asm.add(dst, c as i32);
-                        } else {
-                            self.asm.sub(dst, c as i32);
-                        }
-                    } else if bop == BinaryOp::Add {
-                        self.asm.add(dst, i_reg(a[2]));
-                    } else if bop == BinaryOp::Sub {
-                        self.asm.sub(dst, i_reg(a[2]));
-                    } else {
-                        self.asm.imul(dst, i_reg(a[2]));
+                    match (bop, imm) {
+                        (BinaryOp::Add, Some(c)) => self.asm.add(dst, c as i32),
+                        (BinaryOp::Sub, Some(c)) => self.asm.sub(dst, c as i32),
+                        (BinaryOp::Add, None) => self.asm.add(dst, i_reg(a[2])),
+                        (BinaryOp::Sub, None) => self.asm.sub(dst, i_reg(a[2])),
+                        (_, None) => self.asm.imul(dst, i_reg(a[2])),
+                        (_, Some(_)) => unreachable!("mul imm folded"),
                     }
                     self.asm.jo(self.deopt_lbl);
                 }
@@ -549,12 +537,7 @@ impl X86Emit<'_> {
                 }
             }
             ValType::F64 => {
-                let (sl, sr) = if matches!(pred, CmpPred::Lt | CmpPred::Le) {
-                    (a[2], a[1])
-                } else {
-                    (a[1], a[2])
-                };
-                self.asm.ucomisd(f_reg(sl), f_reg(sr));
+                self.emit_f_cmp(pred, a[1], a[2]);
                 match pred {
                     CmpPred::Gt | CmpPred::Lt => self.asm.setnbe(db),
                     CmpPred::Ge | CmpPred::Le => self.asm.setnb(db),
@@ -650,12 +633,7 @@ fn emit(func: &RaFunc, out: &Output) -> Result<EmitOutput, CodegenError> {
                 InstOrEdit::Edit(&Edit::Move { from, to }) => em.emit_move(from, to),
                 InstOrEdit::Inst(inst) => {
                     let ri = func.insts[inst.index()];
-                    if let RaInst::Op { node, .. }
-                    | RaInst::Branch {
-                        cmp: Some(crate::ra::BranchCmp { node, .. }),
-                        ..
-                    } = ri
-                    {
+                    if let Some(node) = ri.node() {
                         let lbl = em.asm.get_label();
                         em.asm.bind_label(lbl);
                         loc_labels.push((lbl, node));
