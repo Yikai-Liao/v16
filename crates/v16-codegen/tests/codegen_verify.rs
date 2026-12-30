@@ -1436,3 +1436,65 @@ fn aarch64_immediate_materialization_exhaustive_disasm_oracle() {
         );
     }
 }
+
+/// Direct negative regression suite proving `CompiledArtifact::seal` (`decode_verify`) and lazy
+/// `disassemble` enforce the exact same zero-INVALID / zero-NOP / full-consumption contract on
+/// both `x86_64` and `aarch64`.
+#[test]
+fn compiled_artifact_seal_rejects_invalid_nop_and_truncated_dual_isa() {
+    use v16_codegen::{AArch64, CompiledArtifact, TargetIsa, X86_64};
+
+    // Empty code must fail on both targets.
+    assert!(CompiledArtifact::seal::<X86_64>(Vec::new(), None).is_err());
+    assert!(CompiledArtifact::seal::<AArch64>(Vec::new(), None).is_err());
+
+    // Valid minimal `ret` seals cleanly and lazily disassembles to `ret`.
+    let x86_ret = CompiledArtifact::seal::<X86_64>(vec![0xC3], None).expect("x86 ret seals");
+    assert_eq!(x86_ret.disasm(), &["ret"]);
+    let a64_ret_bytes = 0xD65F_03C0u32.to_le_bytes().to_vec();
+    let a64_ret = CompiledArtifact::seal::<AArch64>(a64_ret_bytes, None).expect("a64 ret seals");
+    assert_eq!(a64_ret.disasm(), &["ret"]);
+
+    // x86_64 negative cases: invalid 64-bit opcode, 1B NOP, 5B multi-byte NOP, FNOP, valid+NOP,
+    // and truncated `mov rax, imm64`.
+    let x86_bad: &[(&str, &[u8])] = &[
+        ("invalid_push_es_in_64bit", &[0x06]),
+        ("invalid_evex_prefix", &[0x62, 0x00]),
+        ("single_byte_nop", &[0x90]),
+        ("multi_byte_nop", &[0x0F, 0x1F, 0x44, 0x00, 0x00]),
+        ("x87_fnop", &[0xD9, 0xD0]),
+        ("ret_then_nop", &[0xC3, 0x90]),
+        ("truncated_movabs_imm64", &[0x48, 0xB8, 0x01, 0x02]),
+    ];
+    for &(label, bytes) in x86_bad {
+        let seal_err = CompiledArtifact::seal::<X86_64>(bytes.to_vec(), None);
+        let dis_err = X86_64::disassemble(bytes);
+        assert!(seal_err.is_err(), "x86 seal accepted {label}: {bytes:02x?}");
+        assert!(
+            dis_err.is_err(),
+            "x86 disasm accepted {label}: {bytes:02x?}"
+        );
+    }
+
+    // aarch64 negative cases: unaligned lengths (1/3/5 bytes), invalid encodings, NOP, and ret+NOP.
+    let mut ret_then_nop = 0xD65F_03C0u32.to_le_bytes().to_vec();
+    ret_then_nop.extend_from_slice(&0xD503_201Fu32.to_le_bytes());
+    let a64_bad: &[(&str, Vec<u8>)] = &[
+        ("unaligned_1b", vec![0xC0]),
+        ("unaligned_3b", vec![0xC0, 0x03, 0x5F]),
+        ("unaligned_5b", vec![0xC0, 0x03, 0x5F, 0xD6, 0x00]),
+        ("invalid_all_ones", 0xFFFF_FFFFu32.to_le_bytes().to_vec()),
+        ("invalid_unallocated", 0x0001_0000u32.to_le_bytes().to_vec()),
+        ("nop", 0xD503_201Fu32.to_le_bytes().to_vec()),
+        ("ret_then_nop", ret_then_nop),
+    ];
+    for (label, bytes) in a64_bad {
+        let seal_err = CompiledArtifact::seal::<AArch64>(bytes.clone(), None);
+        let dis_err = AArch64::disassemble(bytes);
+        assert!(seal_err.is_err(), "a64 seal accepted {label}: {bytes:02x?}");
+        assert!(
+            dis_err.is_err(),
+            "a64 disasm accepted {label}: {bytes:02x?}"
+        );
+    }
+}

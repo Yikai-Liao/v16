@@ -270,6 +270,10 @@ pub fn find_writable_aliases_for(rx_addr: usize) -> Result<Vec<String>, PoolErro
     }
 }
 
+// OS-level W^X, fork, libgcc unwind, and concurrent retirement integration tests live in
+// `tests/codepool_verify.rs` because they invoke raw OS syscalls (`mmap`, `mprotect`, `fork`,
+// `__register_frame`) that Miri cannot emulate. Keep pure-Rust DWARF `.eh_frame` checks here so
+// `cargo +nightly miri test -p v16-codepool --lib` verifies strict provenance directly.
 #[cfg(test)]
 mod tests {
     use super::*;
