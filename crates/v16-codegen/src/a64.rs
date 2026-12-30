@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! `aarch64` AAPCS64 backend (`x0..x3, x16, x17, d29, d31` emitter temps; `x15, d30` RA scratch).
+// Ref: Arm AAPCS64 + AADWARF64 (ARM-software/abi-aa) — callee-saved x19..x28 and v8..v15/d8..d15 mapped to DWARF regs 72..79
+// Ref: Armv8-A Architecture Reference Manual (FCMP/CSET/B.cond) — NaN-safe unordered NZCV=0011 compare predicates and direct 3-addr ALU emission
 
 use std::vec::Vec;
 

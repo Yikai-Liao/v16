@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! `x86_64` SysV ABI backend (`R11, XMM14, XMM15` emitter temps; `R10, XMM13` RA scratch).
+// Ref: System V AMD64 ABI + Cranelift regalloc2 (bytecodealliance/regalloc2) — fixed RAX/RCX/RDX constraints only on idiv/shl/shr and reg_reuse_def 2-addr pure ops
+// Ref: Intel SDM Vol. 2 (UCOMISD/SSE2 bitwise sign-bit ops) — NaN-safe fused FP compare-branch and XMM-domain f64 neg/abs
 
 use std::vec::Vec;
 

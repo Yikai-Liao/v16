@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Architecture-independent `regalloc2` adapter, fusion, layout, and checker.
+// Ref: Cranelift regalloc2 (bytecodealliance/regalloc2, Ion + Checker) — direct-reg lowering, Operand::reg_def_at_start deopt non-aliasing, and symbolic verification
+// Ref: Cranelift/LLVM critical-edge splitting — trampoline blocks elided when regalloc2 inserts zero parallel-move edits
 
 use regalloc2::{
     Block, Edit, Function, Inst, InstOrEdit, InstRange, Operand, Output, PReg, PRegSet, RegClass,
@@ -519,10 +521,13 @@ pub(crate) fn compute_layout(func: &RaFunc, out: &Output) -> (Vec<usize>, Vec<Op
 
 /// Count stack-spill stores emitted by `regalloc2` (avoids quadratic `debug_value_labels` tracking).
 pub(crate) fn count_spilled_vregs(out: &Output) -> u32 {
-    out.edits
+    let edit_spills = out
+        .edits
         .iter()
         .filter(|&&(_, Edit::Move { from, to })| !from.is_stack() && to.is_stack())
-        .count() as u32
+        .count();
+    let direct_spills = out.allocs.iter().filter(|a| a.is_stack()).count();
+    (edit_spills + direct_spills) as u32
 }
 
 pub(crate) fn used_callee_saves(
