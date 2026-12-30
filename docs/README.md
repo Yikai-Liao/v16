@@ -13,4 +13,5 @@ Single-owner index — link instead of restating.
 | Benchmarks & fairness | [`benchmarking.md`](development/benchmarking.md) |
 | Boundaries, SPDX, SLOC | [`policy.toml`](../policy.toml) |
 | Roadmap | [`ROADMAP.md`](../ROADMAP.md) |
+| SOTA Ledger & TODOs | [`docs/todo/README.md`](todo/README.md) |
 | Releases | [`RELEASING.md`](../RELEASING.md) |
