@@ -4,50 +4,88 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use pyo3::ffi;
-use pyo3::{Bound, Py, PyAny, Python};
+use pyo3::{Py, PyAny, Python};
 use v16_ir::{
-    BinaryOp, BlockId, CmpPred, Math1, Math2, PrimGraph, Terminator, UnaryOp, ValType, ValueId,
-    guards_in_loops, verify_graph,
+    BinaryOp, BlockId, CmpPred, Math1, Math2, PrimGraph, PrimOp, Terminator, UnaryOp, ValType,
+    ValueId, guards_in_loops, verify_graph,
 };
 
-use crate::island::{self, CanonBinOp, CanonCmp, CanonicalInstr, CanonicalOp, CodeMeta};
+use crate::island::{self, BuiltinKind, CanonicalInstr, CanonicalOp, CodeMeta, PyScalar};
 
-const CO_VARARGS: i32 = 0x04;
-const CO_VARKEYWORDS: i32 = 0x08;
-const CO_GENERATOR: i32 = 0x20;
-const CO_COROUTINE: i32 = 0x80;
-const CO_ASYNC_GENERATOR: i32 = 0x200;
+type PyObj = ffi::PyObject;
+
+const MAX_INSNS: usize = 512;
+const MAX_BLOCKS: usize = 128;
+const MAX_STATES_PER_PC: usize = 4;
 const MAX_EXACT_F64_INT: i64 = 1i64 << 53;
 
-/// Configurable compilation resource bounds preventing pathological compile blow-up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CompileBudget {
-    pub max_insns: usize,
-    pub max_blocks: usize,
-    pub max_states_per_pc: usize,
+/// Monotonic dict/key version counter with push-rehook waiters for blocked functions.
+#[derive(Debug, Default)]
+pub struct WatchedEpoch {
+    seq: AtomicU64,
+    waiters: Mutex<Vec<(usize, u64)>>,
 }
 
-impl Default for CompileBudget {
-    fn default() -> Self {
-        Self {
-            max_insns: 512,
-            max_blocks: 128,
-            max_states_per_pc: 4,
+impl WatchedEpoch {
+    #[inline]
+    pub fn load(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    pub fn wait_if_eq(&self, expected: u64, waiter: (usize, u64)) -> bool {
+        let mut w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        if self.seq.load(Ordering::Acquire) != expected {
+            return false;
+        }
+        if !w.contains(&waiter) {
+            w.push(waiter);
+        }
+        true
+    }
+
+    pub fn bump(&self) -> Vec<(usize, u64)> {
+        let mut w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        self.seq.fetch_add(1, Ordering::Release);
+        std::mem::take(&mut *w)
+    }
+}
+
+/// Single authority mapping stdlib `math.*` attributes to `v16_ir::{Math1, Math2}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MathOp {
+    Unary(Math1),
+    Binary(Math2),
+}
+
+impl MathOp {
+    pub const fn attr_name(self) -> &'static str {
+        match self {
+            Self::Unary(m) => m.name(),
+            Self::Binary(m) => m.name(),
         }
     }
 }
 
-/// Structured lifting failure separating structural rejection from dynamic/type misses.
+pub const MATH_OPS: [MathOp; 7] = [
+    MathOp::Unary(Math1::Sqrt),
+    MathOp::Unary(Math1::Sin),
+    MathOp::Unary(Math1::Cos),
+    MathOp::Unary(Math1::Fabs),
+    MathOp::Unary(Math1::Floor),
+    MathOp::Unary(Math1::Ceil),
+    MathOp::Binary(Math2::Hypot),
+];
+
 #[derive(Debug, Clone)]
 pub enum LiftErr {
     BudgetExhausted(&'static str),
     UnsupportedGlobal {
         reason: String,
-        watched_epochs: Vec<(Arc<AtomicU64>, u64)>,
+        watched_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
     },
     UnsupportedArgTypes(String),
     Structural(String),
@@ -64,255 +102,194 @@ impl LiftErr {
     }
 }
 
-/// Return value shape produced by a lifted native kernel.
+fn s_err(msg: &str) -> LiftErr {
+    LiftErr::Structural(msg.into())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetKind {
     Scalar(ValType),
     Pair(ValType, ValType),
 }
 
-/// Owned strong references to stdlib objects guarded by `PyDict_AddWatcher` epochs.
 #[derive(Debug, Default)]
 pub struct CanonicalBuiltins {
     pub abs_fn: Option<Py<PyAny>>,
     pub math_mod: Option<Py<PyAny>>,
     pub math_dict: Option<Py<PyAny>>,
-    pub math_funcs: [Option<Py<PyAny>>; 7], // sqrt, sin, cos, fabs, floor, ceil, hypot
+    pub math_funcs: [Option<Py<PyAny>>; MATH_OPS.len()],
 }
 
 impl CanonicalBuiltins {
-    fn abs_ptr(&self) -> usize {
-        self.abs_fn.as_ref().map_or(0, |o| o.as_ptr() as usize)
+    fn raw_ptr(obj: &Option<Py<PyAny>>) -> *mut PyObj {
+        obj.as_ref().map_or(std::ptr::null_mut(), Py::as_ptr)
     }
-    fn math_mod_ptr(&self) -> usize {
-        self.math_mod.as_ref().map_or(0, |o| o.as_ptr() as usize)
+
+    fn is_obj(obj: &Option<Py<PyAny>>, raw: *mut PyObj) -> bool {
+        !raw.is_null() && Self::raw_ptr(obj) == raw
     }
-    fn math_dict_ptr(&self) -> *mut ffi::PyObject {
-        self.math_dict
-            .as_ref()
-            .map_or(std::ptr::null_mut(), Py::as_ptr)
+
+    fn math_idx(&self, raw: *mut PyObj) -> Option<u8> {
+        self.math_funcs
+            .iter()
+            .position(|o| Self::is_obj(o, raw))
+            .map(|i| i as u8)
     }
 }
 
-/// Result of lifting a Python function specialized for an observed scalar signature.
 pub struct LiftedFn {
     pub graph: PrimGraph,
     pub ret_kind: RetKind,
-    pub param_types: Vec<ValType>,
-    pub epoch_checks: Vec<(Arc<AtomicU64>, u64)>,
+    pub epoch_checks: Vec<(Arc<WatchedEpoch>, u64)>,
     pub guards_in_loop: u64,
+    pub has_safepoint: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum BuiltinKind {
-    Abs,
-    Int,
-    Float,
-    Range,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum MathFn {
-    Sqrt,
-    Sin,
-    Cos,
-    Fabs,
-    Floor,
-    Ceil,
-    Hypot,
-}
-
-impl MathFn {
-    fn from_ptr(ptr: usize, b: &CanonicalBuiltins) -> Option<Self> {
-        let idx = b
-            .math_funcs
-            .iter()
-            .position(|o| o.as_ref().is_some_and(|p| p.as_ptr() as usize == ptr))?;
-        Some(match idx {
-            0 => Self::Sqrt,
-            1 => Self::Sin,
-            2 => Self::Cos,
-            3 => Self::Fabs,
-            4 => Self::Floor,
-            5 => Self::Ceil,
-            _ => Self::Hypot,
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum LocalShape {
-    Uninit,
-    Val(ValType),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum StackShape {
-    Val(ValType),
+enum StaticSlot {
     NoneConst,
     Builtin(BuiltinKind),
     MathMod,
-    MathFn(MathFn),
-    RangeObj,                 // 3 live i64 values: start, stop, step
-    RangeIter,                // 3 live i64 values: cur, stop, step
-    IterTag,                  // 0 live values (extra iterator stack slot)
-    Null,                     // 0 live values
-    Tuple2(ValType, ValType), // 2 live values
+    MathFn(u8),
+    IterTag,
+    Null,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct FrameShape {
-    locals: Vec<LocalShape>,
-    stack: Vec<StackShape>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Slot<T> {
+    Val(T),
+    Tuple2(T, T),
+    RangeObj(T, T, T),
+    RangeIter(T, T, T),
+    Static(StaticSlot),
 }
 
-#[derive(Debug, Clone)]
-enum StackVals {
-    None,
-    One(ValueId),
-    Two(ValueId, ValueId),
-    Three(ValueId, ValueId, ValueId),
-}
+type StackSlot = Slot<ValueId>;
 
-#[derive(Debug, Clone)]
-struct Frame {
-    locals: Vec<Option<ValueId>>,
-    stack: Vec<(StackShape, StackVals)>,
-}
+impl<T: Copy> Slot<T> {
+    const NULL: Self = Self::Static(StaticSlot::Null);
 
-impl Frame {
-    fn shape_in(&self, g: &PrimGraph) -> FrameShape {
-        FrameShape {
-            locals: self
-                .locals
-                .iter()
-                .map(|ov| ov.map_or(LocalShape::Uninit, |v| LocalShape::Val(g.value_types[v])))
-                .collect(),
-            stack: self.stack.iter().map(|(s, _)| *s).collect(),
+    fn map<U>(self, mut f: impl FnMut(T) -> U) -> Slot<U> {
+        match self {
+            Self::Val(a) => Slot::Val(f(a)),
+            Self::Tuple2(a, b) => Slot::Tuple2(f(a), f(b)),
+            Self::RangeObj(a, b, c) => Slot::RangeObj(f(a), f(b), f(c)),
+            Self::RangeIter(a, b, c) => Slot::RangeIter(f(a), f(b), f(c)),
+            Self::Static(s) => Slot::Static(s),
         }
     }
 
-    fn live_values(&self) -> Vec<ValueId> {
-        let mut out = Vec::new();
-        for v in self.locals.iter().flatten() {
-            out.push(*v);
+    fn push_into(self, out: &mut Vec<T>) {
+        match self {
+            Self::Val(a) => out.push(a),
+            Self::Tuple2(a, b) => out.extend([a, b]),
+            Self::RangeObj(a, b, c) | Self::RangeIter(a, b, c) => out.extend([a, b, c]),
+            Self::Static(_) => {}
         }
-        for (_, sv) in &self.stack {
-            match *sv {
-                StackVals::None => {}
-                StackVals::One(a) => out.push(a),
-                StackVals::Two(a, b) => out.extend([a, b]),
-                StackVals::Three(a, b, c) => out.extend([a, b, c]),
-            }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Frame<T> {
+    locals: Vec<Option<T>>,
+    stack: Vec<Slot<T>>,
+}
+
+type FrameShape = Frame<ValType>;
+
+impl<T: Copy> Frame<T> {
+    fn map<U>(&self, mut f: impl FnMut(T) -> U) -> Frame<U> {
+        Frame {
+            locals: self.locals.iter().map(|o| o.map(&mut f)).collect(),
+            stack: self.stack.iter().map(|s| s.map(&mut f)).collect(),
+        }
+    }
+
+    fn values(&self) -> Vec<T> {
+        let mut out: Vec<T> = self.locals.iter().flatten().copied().collect();
+        for &slot in &self.stack {
+            slot.push_into(&mut out);
         }
         out
+    }
+}
+
+impl Frame<ValueId> {
+    fn shape_in(&self, g: &PrimGraph) -> FrameShape {
+        self.map(|v| g.value_types[v])
     }
 
     fn from_block_params(shape: &FrameShape, params: &[ValueId]) -> Self {
         let mut it = params.iter().copied();
-        let locals = shape
+        shape.map(|_| it.next().expect("block param"))
+    }
+
+    fn push_val(&mut self, v: ValueId) {
+        self.stack.push(StackSlot::Val(v));
+    }
+
+    fn push_with_null(&mut self, slot: StackSlot, null_flag: bool) {
+        self.stack.push(slot);
+        if null_flag {
+            self.stack.push(StackSlot::NULL);
+        }
+    }
+
+    fn pop_slot(&mut self, what: &str) -> Result<StackSlot, LiftErr> {
+        self.stack.pop().ok_or_else(|| s_err(what))
+    }
+
+    fn pop_val(&mut self) -> Result<ValueId, LiftErr> {
+        if let StackSlot::Val(v) = self.pop_slot("stack underflow")? {
+            Ok(v)
+        } else {
+            Err(LiftErr::UnsupportedArgTypes("expected scalar value".into()))
+        }
+    }
+
+    fn load_local(&self, idx: u16) -> Result<ValueId, LiftErr> {
+        self.locals
+            .get(usize::from(idx))
+            .copied()
+            .flatten()
+            .ok_or_else(|| s_err("local OOB or uninit"))
+    }
+
+    fn stack_idx(&self, d: u32, what: &str) -> Result<usize, LiftErr> {
+        let k = d as usize;
+        self.stack
+            .len()
+            .checked_sub(k)
+            .filter(|_| k > 0)
+            .ok_or_else(|| s_err(what))
+    }
+
+    fn store_local(&mut self, idx: u16, v: ValueId) -> Result<(), LiftErr> {
+        *self
             .locals
-            .iter()
-            .map(|ls| match ls {
-                LocalShape::Uninit => None,
-                LocalShape::Val(_) => Some(it.next().expect("local param")),
-            })
-            .collect();
-        let stack = shape
-            .stack
-            .iter()
-            .map(|&ss| {
-                let sv = match ss {
-                    StackShape::Val(_) => StackVals::One(it.next().expect("val param")),
-                    StackShape::Tuple2(..) => {
-                        StackVals::Two(it.next().expect("t0"), it.next().expect("t1"))
-                    }
-                    StackShape::RangeObj | StackShape::RangeIter => StackVals::Three(
-                        it.next().expect("r0"),
-                        it.next().expect("r1"),
-                        it.next().expect("r2"),
-                    ),
-                    StackShape::NoneConst
-                    | StackShape::Builtin(_)
-                    | StackShape::MathMod
-                    | StackShape::MathFn(_)
-                    | StackShape::IterTag
-                    | StackShape::Null => StackVals::None,
-                };
-                (ss, sv)
-            })
-            .collect();
-        Self { locals, stack }
+            .get_mut(usize::from(idx))
+            .ok_or_else(|| s_err("local OOB"))? = Some(v);
+        Ok(())
     }
 }
 
-fn shape_param_types(shape: &FrameShape) -> Vec<ValType> {
-    let mut out = Vec::new();
-    for ls in &shape.locals {
-        if let LocalShape::Val(t) = *ls {
-            out.push(t);
-        }
-    }
-    for &ss in &shape.stack {
-        match ss {
-            StackShape::Val(t) => out.push(t),
-            StackShape::Tuple2(a, b) => out.extend([a, b]),
-            StackShape::RangeObj | StackShape::RangeIter => out.extend([ValType::I64; 3]),
-            StackShape::NoneConst
-            | StackShape::Builtin(_)
-            | StackShape::MathMod
-            | StackShape::MathFn(_)
-            | StackShape::IterTag
-            | StackShape::Null => {}
-        }
-    }
-    out
-}
-
-fn map_binop(op: CanonBinOp) -> Result<BinaryOp, LiftErr> {
-    match op {
-        CanonBinOp::Add => Ok(BinaryOp::Add),
-        CanonBinOp::Sub => Ok(BinaryOp::Sub),
-        CanonBinOp::Mul => Ok(BinaryOp::Mul),
-        CanonBinOp::TrueDiv => Ok(BinaryOp::Div),
-        CanonBinOp::FloorDiv => Ok(BinaryOp::FloorDiv),
-        CanonBinOp::Mod => Ok(BinaryOp::Mod),
-        CanonBinOp::BitAnd => Ok(BinaryOp::BitAnd),
-        CanonBinOp::BitOr => Ok(BinaryOp::BitOr),
-        CanonBinOp::BitXor => Ok(BinaryOp::BitXor),
-        CanonBinOp::LShift => Ok(BinaryOp::Shl),
-        CanonBinOp::RShift => Ok(BinaryOp::Shr),
-        CanonBinOp::Unsupported => Err(LiftErr::Structural("unsupported binary op".into())),
-    }
-}
+pub type WatchFn = fn(*mut PyObj, *mut PyObj) -> Result<(Arc<WatchedEpoch>, u64), String>;
 
 struct LiftCtx<'a, 'py> {
     py: Python<'py>,
     meta: &'a CodeMeta<'py>,
-    budget: CompileBudget,
     insns: Vec<CanonicalInstr>,
     offset_to_idx: BTreeMap<u32, usize>,
     backedge_targets: Vec<bool>,
-    globals_dict: *mut ffi::PyObject,
-    builtins_dict: *mut ffi::PyObject,
+    globals_dict: *mut PyObj,
+    builtins_dict: *mut PyObj,
     canon: &'a CanonicalBuiltins,
-    dict_lookup: &'a dyn Fn(
-        Python<'py>,
-        *mut ffi::PyObject,
-        *mut ffi::PyObject,
-    ) -> Option<Bound<'py, PyAny>>,
-    watch_key: &'a mut dyn FnMut(
-        *mut ffi::PyObject,
-        *mut ffi::PyObject,
-    ) -> Result<(Arc<AtomicU64>, u64), String>,
-    is_bool_obj: &'a dyn Fn(*mut ffi::PyObject) -> Option<bool>,
-    is_none_obj: &'a dyn Fn(*mut ffi::PyObject) -> bool,
+    watch_key: Option<WatchFn>,
     graph: PrimGraph,
     blocks_by_key: BTreeMap<(usize, FrameShape), BlockId>,
     states_per_pc: Vec<usize>,
     worklist: VecDeque<(usize, FrameShape, BlockId)>,
-    watched_epochs: Vec<(Arc<AtomicU64>, u64)>,
-    watched_ptrs: BTreeMap<usize, ()>,
+    watched_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
     ret_kind: Option<RetKind>,
 }
 
@@ -321,14 +298,19 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         self.graph.value_types[v]
     }
 
-    fn watch_dict_key(
-        &mut self,
-        dict: *mut ffi::PyObject,
-        key: *mut ffi::PyObject,
-    ) -> Result<(), LiftErr> {
-        let (ep, snap) = (self.watch_key)(dict, key).map_err(LiftErr::Structural)?;
-        let addr = Arc::as_ptr(&ep) as usize;
-        if self.watched_ptrs.insert(addr, ()).is_none() {
+    fn pc_of(&self, offset: u32) -> Result<usize, LiftErr> {
+        self.offset_to_idx
+            .get(&offset)
+            .copied()
+            .ok_or_else(|| s_err("bad branch target"))
+    }
+
+    fn watch_dict_key(&mut self, dict: *mut PyObj, key: *mut PyObj) -> Result<(), LiftErr> {
+        let Some(hook) = self.watch_key else {
+            return Ok(());
+        };
+        let (ep, snap) = hook(dict, key).map_err(LiftErr::Structural)?;
+        if !self.watched_epochs.iter().any(|(e, _)| Arc::ptr_eq(e, &ep)) {
             self.watched_epochs.push((ep, snap));
         }
         Ok(())
@@ -344,26 +326,26 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
     fn enqueue_edge(
         &mut self,
         pc: usize,
-        frame: &Frame,
+        frame: &Frame<ValueId>,
     ) -> Result<(BlockId, Vec<ValueId>), LiftErr> {
         if pc >= self.insns.len() {
-            return Err(LiftErr::Structural("jump target out of bounds".into()));
+            return Err(s_err("jump target out of bounds"));
         }
         let shape = frame.shape_in(&self.graph);
         let key = (pc, shape.clone());
-        let args = frame.live_values();
+        let args = frame.values();
         if let Some(&bb) = self.blocks_by_key.get(&key) {
             return Ok((bb, args));
         }
-        if self.graph.blocks.len() >= self.budget.max_blocks {
+        if self.graph.blocks.len() >= MAX_BLOCKS {
             return Err(LiftErr::BudgetExhausted("too many CFG blocks"));
         }
-        if self.states_per_pc[pc] >= self.budget.max_states_per_pc {
+        if self.states_per_pc[pc] >= MAX_STATES_PER_PC {
             return Err(LiftErr::BudgetExhausted("state specialization cap"));
         }
         self.states_per_pc[pc] += 1;
         let bb = self.graph.add_block();
-        for ty in shape_param_types(&shape) {
+        for ty in shape.values() {
             self.graph.add_block_param(bb, ty);
         }
         self.blocks_by_key.insert(key, bb);
@@ -371,10 +353,38 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         Ok((bb, args))
     }
 
+    fn emit_jump(&mut self, bb: BlockId, pc: usize, frame: &Frame<ValueId>) -> Result<(), LiftErr> {
+        let (target, args) = self.enqueue_edge(pc, frame)?;
+        self.graph.set_term(bb, Terminator::Jump { target, args });
+        Ok(())
+    }
+
+    fn branch_plain(&mut self, bb: BlockId, cond: ValueId, then_bb: BlockId, else_bb: BlockId) {
+        self.graph.set_term(
+            bb,
+            Terminator::BranchIf {
+                cond,
+                then_bb,
+                then_args: vec![],
+                else_bb,
+                else_args: vec![],
+            },
+        );
+    }
+
+    fn emit_guard(&mut self, bb: &mut BlockId, cond: ValueId) {
+        let (deopt_bb, cont_bb) = (self.graph.add_block(), self.graph.add_block());
+        self.graph
+            .set_term(deopt_bb, Terminator::Deopt { reason: 1 });
+        self.branch_plain(*bb, cond, cont_bb, deopt_bb);
+        *bb = cont_bb;
+    }
+
     fn coerce_i64(&mut self, bb: BlockId, v: ValueId) -> ValueId {
-        match self.val_ty(v) {
-            ValType::I64 => v,
-            ValType::Bool | ValType::F64 => self.graph.cast(bb, ValType::I64, v),
+        if self.val_ty(v) == ValType::I64 {
+            v
+        } else {
+            self.graph.cast(bb, ValType::I64, v)
         }
     }
 
@@ -389,184 +399,89 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         }
     }
 
+    fn coerce_exact_f64(&mut self, bb: &mut BlockId, v: ValueId) -> ValueId {
+        if self.val_ty(v) == ValType::F64 {
+            return v;
+        }
+        let i = self.coerce_i64(*bb, v);
+        for (pred, bound) in [
+            (CmpPred::Ge, -MAX_EXACT_F64_INT),
+            (CmpPred::Le, MAX_EXACT_F64_INT),
+        ] {
+            let b = self.graph.const_i64(*bb, bound);
+            let ok = self.graph.compare(*bb, pred, i, b);
+            self.emit_guard(bb, ok);
+        }
+        self.graph.cast(*bb, ValType::F64, i)
+    }
+
+    fn cmp_zero(&mut self, bb: BlockId, pred: CmpPred, v: ValueId) -> ValueId {
+        let (x, z) = if self.val_ty(v) == ValType::F64 {
+            (v, self.graph.const_f64(bb, 0.0))
+        } else {
+            (self.coerce_i64(bb, v), self.graph.const_i64(bb, 0))
+        };
+        self.graph.compare(bb, pred, x, z)
+    }
+
     fn coerce_bool(&mut self, bb: BlockId, v: ValueId) -> ValueId {
-        match self.val_ty(v) {
-            ValType::Bool => v,
-            ValType::I64 => {
-                let z = self.graph.const_i64(bb, 0);
-                self.graph.compare(bb, CmpPred::Ne, v, z)
-            }
-            ValType::F64 => {
-                let z = self.graph.const_f64(bb, 0.0);
-                self.graph.compare(bb, CmpPred::Ne, v, z)
-            }
+        if self.val_ty(v) == ValType::Bool {
+            v
+        } else {
+            self.cmp_zero(bb, CmpPred::Ne, v)
         }
     }
 
-    /// Guard `|v| <= 2^53` so `Cast(I64 -> F64)` is strictly lossless vs CPython big-int/float ops.
-    fn guard_exact_f64_int(&mut self, bb: &mut BlockId, v: ValueId) {
-        let lo = self.graph.const_i64(*bb, -MAX_EXACT_F64_INT);
-        let ok_lo = self.graph.compare(*bb, CmpPred::Ge, v, lo);
-        let chk_hi = self.graph.add_block();
-        let deopt_bb = self.graph.add_block();
-        let cont_bb = self.graph.add_block();
-        self.graph
-            .set_term(deopt_bb, Terminator::Deopt { reason: 1 });
-        self.graph.set_term(
-            *bb,
-            Terminator::BranchIf {
-                cond: ok_lo,
-                then_bb: chk_hi,
-                then_args: vec![],
-                else_bb: deopt_bb,
-                else_args: vec![],
-            },
-        );
-        let hi = self.graph.const_i64(chk_hi, MAX_EXACT_F64_INT);
-        let ok_hi = self.graph.compare(chk_hi, CmpPred::Le, v, hi);
-        self.graph.set_term(
-            chk_hi,
-            Terminator::BranchIf {
-                cond: ok_hi,
-                then_bb: cont_bb,
-                then_args: vec![],
-                else_bb: deopt_bb,
-                else_args: vec![],
-            },
-        );
-        *bb = cont_bb;
-    }
-
-    /// Guard `f.is_finite()` so `sin(inf)`/`cos(inf)` deopt to Python `ValueError`.
-    fn guard_finite_f64(&mut self, bb: &mut BlockId, v: ValueId) {
-        let abs_v = self.graph.unary(*bb, UnaryOp::Abs, v);
-        let inf = self.graph.const_f64(*bb, f64::INFINITY);
-        let ok = self.graph.compare(*bb, CmpPred::Lt, abs_v, inf);
-        let deopt_bb = self.graph.add_block();
-        let cont_bb = self.graph.add_block();
-        self.graph
-            .set_term(deopt_bb, Terminator::Deopt { reason: 1 });
-        self.graph.set_term(
-            *bb,
-            Terminator::BranchIf {
-                cond: ok,
-                then_bb: cont_bb,
-                then_args: vec![],
-                else_bb: deopt_bb,
-                else_args: vec![],
-            },
-        );
-        *bb = cont_bb;
-    }
-
-    /// Guard `v != 0` at `range(start, stop, step)` construction rather than inside every loop step.
-    fn guard_nonzero_i64(&mut self, bb: &mut BlockId, v: ValueId) {
-        let z = self.graph.const_i64(*bb, 0);
-        let ok = self.graph.compare(*bb, CmpPred::Ne, v, z);
-        let deopt_bb = self.graph.add_block();
-        let cont_bb = self.graph.add_block();
-        self.graph
-            .set_term(deopt_bb, Terminator::Deopt { reason: 1 });
-        self.graph.set_term(
-            *bb,
-            Terminator::BranchIf {
-                cond: ok,
-                then_bb: cont_bb,
-                then_args: vec![],
-                else_bb: deopt_bb,
-                else_args: vec![],
-            },
-        );
-        *bb = cont_bb;
+    fn scalar_slot(&mut self, bb: BlockId, s: PyScalar) -> StackSlot {
+        match s {
+            PyScalar::I64(i) => StackSlot::Val(self.graph.const_i64(bb, i)),
+            PyScalar::F64(f) => StackSlot::Val(self.graph.const_f64(bb, f)),
+            PyScalar::Bool(b) => StackSlot::Val(self.graph.const_bool(bb, b)),
+            PyScalar::None => StackSlot::Static(StaticSlot::NoneConst),
+        }
     }
 
     fn push_py_const(
         &mut self,
         bb: BlockId,
-        obj: *mut ffi::PyObject,
-        frame: &mut Frame,
+        obj: Option<*mut PyObj>,
+        frame: &mut Frame<ValueId>,
     ) -> Result<(), LiftErr> {
-        if let Some(i) = island::unbox_i64_exact(obj) {
-            let v = self.graph.const_i64(bb, i);
-            frame
-                .stack
-                .push((StackShape::Val(ValType::I64), StackVals::One(v)));
-            Ok(())
-        } else if let Some(f) = island::unbox_f64_exact(obj) {
-            let v = self.graph.const_f64(bb, f);
-            frame
-                .stack
-                .push((StackShape::Val(ValType::F64), StackVals::One(v)));
-            Ok(())
-        } else if let Some(b) = (self.is_bool_obj)(obj) {
-            let v = self.graph.const_bool(bb, b);
-            frame
-                .stack
-                .push((StackShape::Val(ValType::Bool), StackVals::One(v)));
-            Ok(())
-        } else if (self.is_none_obj)(obj) {
-            frame.stack.push((StackShape::NoneConst, StackVals::None));
-            Ok(())
-        } else {
-            Err(LiftErr::Structural("unsupported constant type".into()))
-        }
-    }
-
-    fn pop_val(frame: &mut Frame) -> Result<ValueId, LiftErr> {
-        match frame
-            .stack
-            .pop()
-            .ok_or_else(|| LiftErr::Structural("stack underflow".into()))?
-        {
-            (StackShape::Val(_), StackVals::One(v)) => Ok(v),
-            _ => Err(LiftErr::UnsupportedArgTypes(
-                "expected scalar value on stack".into(),
-            )),
-        }
+        let s = obj
+            .and_then(island::unbox_scalar)
+            .ok_or_else(|| s_err("unsupported constant"))?;
+        frame.stack.push(self.scalar_slot(bb, s));
+        Ok(())
     }
 
     fn emit_binop(
         &mut self,
         bb: &mut BlockId,
-        op: CanonBinOp,
+        bop: BinaryOp,
         lhs: ValueId,
         rhs: ValueId,
     ) -> Result<ValueId, LiftErr> {
-        let bop = map_binop(op)?;
+        use BinaryOp as B;
         let (lt, rt) = (self.val_ty(lhs), self.val_ty(rhs));
-        if matches!(
-            bop,
-            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr
-        ) {
+        if matches!(bop, B::BitAnd | B::BitOr | B::BitXor | B::Shl | B::Shr) {
             if lt == ValType::F64 || rt == ValType::F64 {
                 return Err(LiftErr::UnsupportedArgTypes("bitwise op on float".into()));
             }
             if lt == ValType::Bool
                 && rt == ValType::Bool
-                && matches!(bop, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor)
+                && matches!(bop, B::BitAnd | B::BitOr | B::BitXor)
             {
-                return Err(LiftErr::UnsupportedArgTypes(
-                    "bool-bool bitwise type".into(),
-                ));
+                return Err(LiftErr::UnsupportedArgTypes("bool-bool bitwise".into()));
             }
             let (li, ri) = (self.coerce_i64(*bb, lhs), self.coerce_i64(*bb, rhs));
             return Ok(self.graph.binary(*bb, bop, li, ri));
         }
-        if bop == BinaryOp::Div {
-            let (lf, rf) = if lt != ValType::F64 && rt != ValType::F64 {
-                let (li, ri) = (self.coerce_i64(*bb, lhs), self.coerce_i64(*bb, rhs));
-                self.guard_exact_f64_int(bb, li);
-                self.guard_exact_f64_int(bb, ri);
-                (
-                    self.graph.cast(*bb, ValType::F64, li),
-                    self.graph.cast(*bb, ValType::F64, ri),
-                )
-            } else {
-                (self.coerce_f64(*bb, lhs), self.coerce_f64(*bb, rhs))
-            };
-            return Ok(self.graph.binary(*bb, BinaryOp::Div, lf, rf));
-        }
-        let (l, r) = if lt == ValType::F64 || rt == ValType::F64 {
+        let (l, r) = if bop == B::Div && lt != ValType::F64 && rt != ValType::F64 {
+            (
+                self.coerce_exact_f64(bb, lhs),
+                self.coerce_exact_f64(bb, rhs),
+            )
+        } else if bop == B::Div || lt == ValType::F64 || rt == ValType::F64 {
             (self.coerce_f64(*bb, lhs), self.coerce_f64(*bb, rhs))
         } else {
             (self.coerce_i64(*bb, lhs), self.coerce_i64(*bb, rhs))
@@ -574,32 +489,12 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         Ok(self.graph.binary(*bb, bop, l, r))
     }
 
-    fn emit_cmp(&mut self, bb: &mut BlockId, cmp: CanonCmp, lhs: ValueId, rhs: ValueId) -> ValueId {
-        let pred = match cmp {
-            CanonCmp::Lt => CmpPred::Lt,
-            CanonCmp::Le => CmpPred::Le,
-            CanonCmp::Eq => CmpPred::Eq,
-            CanonCmp::Ne => CmpPred::Ne,
-            CanonCmp::Gt => CmpPred::Gt,
-            CanonCmp::Ge => CmpPred::Ge,
-        };
-        let (lt, rt) = (self.val_ty(lhs), self.val_ty(rhs));
-        let (l, r) = if lt == ValType::F64 || rt == ValType::F64 {
-            let l = if lt != ValType::F64 {
-                let li = self.coerce_i64(*bb, lhs);
-                self.guard_exact_f64_int(bb, li);
-                self.graph.cast(*bb, ValType::F64, li)
-            } else {
-                lhs
-            };
-            let r = if rt != ValType::F64 {
-                let ri = self.coerce_i64(*bb, rhs);
-                self.guard_exact_f64_int(bb, ri);
-                self.graph.cast(*bb, ValType::F64, ri)
-            } else {
-                rhs
-            };
-            (l, r)
+    fn emit_cmp(&mut self, bb: &mut BlockId, pred: CmpPred, lhs: ValueId, rhs: ValueId) -> ValueId {
+        let (l, r) = if self.val_ty(lhs) == ValType::F64 || self.val_ty(rhs) == ValType::F64 {
+            (
+                self.coerce_exact_f64(bb, lhs),
+                self.coerce_exact_f64(bb, rhs),
+            )
         } else {
             (self.coerce_i64(*bb, lhs), self.coerce_i64(*bb, rhs))
         };
@@ -611,201 +506,127 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         bb: BlockId,
         name_idx: u32,
         push_null: bool,
-    ) -> Result<(StackShape, StackVals), LiftErr> {
+    ) -> Result<StackSlot, LiftErr> {
         let name = self
             .meta
             .name_at(name_idx)
-            .ok_or_else(|| LiftErr::Structural("global name OOB".into()))?;
+            .ok_or_else(|| s_err("global OOB"))?;
         self.watch_dict_key(self.globals_dict, name)?;
-        let obj = match (self.dict_lookup)(self.py, self.globals_dict, name) {
+        let obj = match island::dict_get_owned(self.py, self.globals_dict, name) {
             Some(o) => o,
             None => {
                 self.watch_dict_key(self.builtins_dict, name)?;
-                (self.dict_lookup)(self.py, self.builtins_dict, name)
+                island::dict_get_owned(self.py, self.builtins_dict, name)
                     .ok_or_else(|| self.unsupported_global("global not found"))?
             }
         };
         let raw = obj.as_ptr();
-        let p = raw as usize;
-        if p == self.canon.abs_ptr() && p != 0 {
-            Ok((StackShape::Builtin(BuiltinKind::Abs), StackVals::None))
+        if CanonicalBuiltins::is_obj(&self.canon.abs_fn, raw) {
+            Ok(StackSlot::Static(StaticSlot::Builtin(BuiltinKind::Abs)))
         } else if let Some(b) = island::classify_builtin(raw) {
-            Ok((
-                StackShape::Builtin(match b {
-                    island::BuiltinType::Int => BuiltinKind::Int,
-                    island::BuiltinType::Float => BuiltinKind::Float,
-                    island::BuiltinType::Range => BuiltinKind::Range,
-                }),
-                StackVals::None,
-            ))
-        } else if p == self.canon.math_mod_ptr() && p != 0 {
-            Ok((StackShape::MathMod, StackVals::None))
-        } else if !push_null {
-            if let Some(i) = island::unbox_i64_exact(raw) {
-                let v = self.graph.const_i64(bb, i);
-                Ok((StackShape::Val(ValType::I64), StackVals::One(v)))
-            } else if let Some(f) = island::unbox_f64_exact(raw) {
-                let v = self.graph.const_f64(bb, f);
-                Ok((StackShape::Val(ValType::F64), StackVals::One(v)))
-            } else if let Some(b) = (self.is_bool_obj)(raw) {
-                let v = self.graph.const_bool(bb, b);
-                Ok((StackShape::Val(ValType::Bool), StackVals::One(v)))
-            } else {
-                Err(self.unsupported_global("unsupported global object"))
-            }
+            Ok(StackSlot::Static(StaticSlot::Builtin(b)))
+        } else if CanonicalBuiltins::is_obj(&self.canon.math_mod, raw) {
+            Ok(StackSlot::Static(StaticSlot::MathMod))
+        } else if !push_null
+            && let Some(s) = island::unbox_scalar(raw)
+            && !matches!(s, PyScalar::None)
+        {
+            Ok(self.scalar_slot(bb, s))
         } else {
             Err(self.unsupported_global("unsupported global object"))
         }
     }
 
-    fn emit_call(&mut self, bb: &mut BlockId, argc: u32, frame: &mut Frame) -> Result<(), LiftErr> {
-        let n = argc as usize;
-        if frame.stack.len() < n + 1 {
-            return Err(LiftErr::Structural("call stack underflow".into()));
-        }
-        let mut args = Vec::with_capacity(n);
-        for _ in 0..n {
-            args.push(Self::pop_val(frame)?);
-        }
+    fn emit_call(
+        &mut self,
+        bb: &mut BlockId,
+        argc: u32,
+        frame: &mut Frame<ValueId>,
+    ) -> Result<(), LiftErr> {
+        let mut args: Vec<_> = (0..argc)
+            .map(|_| frame.pop_val())
+            .collect::<Result<_, _>>()?;
         args.reverse();
-        let top = frame
-            .stack
-            .pop()
-            .ok_or_else(|| LiftErr::Structural("call target underflow".into()))?;
-        let (callee_shape, _) = if matches!(top.0, StackShape::Null) {
-            frame
-                .stack
-                .pop()
-                .ok_or_else(|| LiftErr::Structural("call target underflow after NULL".into()))?
-        } else if matches!(frame.stack.last().map(|x| x.0), Some(StackShape::Null)) {
-            let _ = frame.stack.pop();
-            top
+        let top = frame.pop_slot("call target underflow")?;
+        let callee = if top == StackSlot::NULL {
+            frame.pop_slot("call target underflow")?
         } else {
+            frame.stack.pop_if(|s| *s == StackSlot::NULL);
             top
         };
-        match callee_shape {
-            StackShape::Builtin(BuiltinKind::Abs) if n == 1 => {
-                let x = args[0];
-                let res = match self.val_ty(x) {
-                    ValType::I64 | ValType::F64 => self.graph.unary(*bb, UnaryOp::Abs, x),
-                    ValType::Bool => self.graph.cast(*bb, ValType::I64, x),
-                };
-                frame
-                    .stack
-                    .push((StackShape::Val(self.val_ty(res)), StackVals::One(res)));
-            }
-            StackShape::Builtin(BuiltinKind::Int) if n == 1 => {
-                let res = self.coerce_i64(*bb, args[0]);
-                frame
-                    .stack
-                    .push((StackShape::Val(ValType::I64), StackVals::One(res)));
-            }
-            StackShape::Builtin(BuiltinKind::Float) if n == 1 => {
-                let res = self.coerce_f64(*bb, args[0]);
-                frame
-                    .stack
-                    .push((StackShape::Val(ValType::F64), StackVals::One(res)));
-            }
-            StackShape::Builtin(BuiltinKind::Range) if (1..=3).contains(&n) => {
-                for &a in &args {
-                    if !matches!(self.val_ty(a), ValType::I64 | ValType::Bool) {
-                        return Err(LiftErr::UnsupportedArgTypes(
-                            "range() requires int args".into(),
-                        ));
-                    }
-                }
-                let (start, stop, step) = match n {
-                    1 => (
-                        self.graph.const_i64(*bb, 0),
-                        self.coerce_i64(*bb, args[0]),
-                        self.graph.const_i64(*bb, 1),
-                    ),
-                    2 => (
-                        self.coerce_i64(*bb, args[0]),
-                        self.coerce_i64(*bb, args[1]),
-                        self.graph.const_i64(*bb, 1),
-                    ),
-                    _ => {
-                        let step = self.coerce_i64(*bb, args[2]);
-                        self.guard_nonzero_i64(bb, step);
-                        (
-                            self.coerce_i64(*bb, args[0]),
-                            self.coerce_i64(*bb, args[1]),
-                            step,
-                        )
-                    }
-                };
-                frame
-                    .stack
-                    .push((StackShape::RangeObj, StackVals::Three(start, stop, step)));
-            }
-            StackShape::MathFn(MathFn::Hypot) if n == 2 => {
-                let lf = self.coerce_f64(*bb, args[0]);
-                let rf = self.coerce_f64(*bb, args[1]);
-                let res = self.graph.binary(*bb, BinaryOp::Math(Math2::Hypot), lf, rf);
-                frame
-                    .stack
-                    .push((StackShape::Val(ValType::F64), StackVals::One(res)));
-            }
-            StackShape::MathFn(mf) if n == 1 => {
-                let raw = args[0];
-                if matches!(mf, MathFn::Floor | MathFn::Ceil)
-                    && matches!(self.val_ty(raw), ValType::I64 | ValType::Bool)
-                {
-                    let res = self.coerce_i64(*bb, raw);
-                    frame
-                        .stack
-                        .push((StackShape::Val(ValType::I64), StackVals::One(res)));
+        let StackSlot::Static(target) = callee else {
+            return Err(s_err("unsupported call target or arity"));
+        };
+        let slot = match target {
+            StaticSlot::Builtin(b) => match (b, args.as_slice()) {
+                (BuiltinKind::Abs, &[x]) => StackSlot::Val(if self.val_ty(x) == ValType::Bool {
+                    self.graph.cast(*bb, ValType::I64, x)
                 } else {
-                    let x = self.coerce_f64(*bb, raw);
-                    let func = match mf {
-                        MathFn::Sqrt => Math1::Sqrt,
-                        MathFn::Sin => {
-                            self.guard_finite_f64(bb, x);
-                            Math1::Sin
-                        }
-                        MathFn::Cos => {
-                            self.guard_finite_f64(bb, x);
-                            Math1::Cos
-                        }
-                        MathFn::Fabs => Math1::Fabs,
-                        MathFn::Floor => Math1::Floor,
-                        MathFn::Ceil => Math1::Ceil,
-                        MathFn::Hypot => unreachable!(),
+                    self.graph.unary(*bb, UnaryOp::Abs, x)
+                }),
+                (BuiltinKind::Int, &[x]) => StackSlot::Val(self.coerce_i64(*bb, x)),
+                (BuiltinKind::Float, &[x]) => StackSlot::Val(self.coerce_f64(*bb, x)),
+                (BuiltinKind::Range, xs @ (&[_] | &[_, _] | &[_, _, _])) => {
+                    if xs.iter().any(|&a| self.val_ty(a) == ValType::F64) {
+                        return Err(LiftErr::UnsupportedArgTypes("range() needs int".into()));
+                    }
+                    let (a, b, s) = match *xs {
+                        [stop] => (
+                            self.graph.const_i64(*bb, 0),
+                            stop,
+                            self.graph.const_i64(*bb, 1),
+                        ),
+                        [start, stop] => (start, stop, self.graph.const_i64(*bb, 1)),
+                        [start, stop, step] => (start, stop, step),
+                        _ => unreachable!(),
                     };
-                    let fval = self.graph.unary(*bb, UnaryOp::Math(func), x);
-                    let res = if matches!(mf, MathFn::Floor | MathFn::Ceil) {
-                        self.graph.cast(*bb, ValType::I64, fval)
-                    } else {
-                        fval
-                    };
-                    frame
-                        .stack
-                        .push((StackShape::Val(self.val_ty(res)), StackVals::One(res)));
+                    let [a, b, s] = [a, b, s].map(|v| self.coerce_i64(*bb, v));
+                    if xs.len() == 3 {
+                        let nz = self.cmp_zero(*bb, CmpPred::Ne, s);
+                        self.emit_guard(bb, nz);
+                    }
+                    StackSlot::RangeObj(a, b, s)
                 }
+                _ => return Err(s_err("unsupported builtin arity")),
+            },
+            StaticSlot::MathFn(idx) => {
+                let res = match (MATH_OPS[usize::from(idx)], args.as_slice()) {
+                    (MathOp::Binary(m2), &[a, b]) => {
+                        let (lf, rf) = (self.coerce_f64(*bb, a), self.coerce_f64(*bb, b));
+                        self.graph.binary(*bb, BinaryOp::Math(m2), lf, rf)
+                    }
+                    (MathOp::Unary(m1), &[raw]) => {
+                        let int_round = matches!(m1, Math1::Floor | Math1::Ceil);
+                        if int_round && self.val_ty(raw) != ValType::F64 {
+                            self.coerce_i64(*bb, raw)
+                        } else {
+                            let x = self.coerce_f64(*bb, raw);
+                            if matches!(m1, Math1::Sin | Math1::Cos) {
+                                let av = self.graph.unary(*bb, UnaryOp::Abs, x);
+                                let inf = self.graph.const_f64(*bb, f64::INFINITY);
+                                let fin = self.graph.compare(*bb, CmpPred::Lt, av, inf);
+                                self.emit_guard(bb, fin);
+                            }
+                            let fv = self.graph.unary(*bb, UnaryOp::Math(m1), x);
+                            if int_round {
+                                self.graph.cast(*bb, ValType::I64, fv)
+                            } else {
+                                fv
+                            }
+                        }
+                    }
+                    _ => return Err(s_err("unsupported math arity")),
+                };
+                StackSlot::Val(res)
             }
-            StackShape::Val(_)
-            | StackShape::NoneConst
-            | StackShape::Builtin(_)
-            | StackShape::MathMod
-            | StackShape::MathFn(_)
-            | StackShape::RangeObj
-            | StackShape::RangeIter
-            | StackShape::IterTag
-            | StackShape::Null
-            | StackShape::Tuple2(..) => {
-                return Err(LiftErr::Structural(
-                    "unsupported call target or arity".into(),
-                ));
+            StaticSlot::NoneConst
+            | StaticSlot::MathMod
+            | StaticSlot::IterTag
+            | StaticSlot::Null => {
+                return Err(s_err("unsupported call target or arity"));
             }
-        }
-        Ok(())
-    }
-
-    fn record_ret(&mut self, rk: RetKind) -> Result<(), LiftErr> {
-        if self.ret_kind.replace(rk).is_some_and(|prev| prev != rk) {
-            return Err(LiftErr::Structural("inconsistent return shape".into()));
-        }
+        };
+        frame.stack.push(slot);
         Ok(())
     }
 
@@ -815,7 +636,7 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         shape: &FrameShape,
         start_bb: BlockId,
     ) -> Result<(), LiftErr> {
-        let s_err = |m: &str| LiftErr::Structural(m.into());
+        use CanonicalOp as Op;
         let params: Vec<ValueId> = self.graph.blocks[start_bb]
             .params
             .iter()
@@ -829,573 +650,271 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         let mut pc = start_pc;
         while pc < self.insns.len() {
             if pc != start_pc && self.backedge_targets[pc] {
-                let (tgt, args) = self.enqueue_edge(pc, &frame)?;
-                self.graph
-                    .set_term(bb, Terminator::Jump { target: tgt, args });
-                return Ok(());
+                return self.emit_jump(bb, pc, &frame);
             }
-            let ins = self.insns[pc];
-            let next_pc = pc + 1;
+            let (ins, next_pc) = (self.insns[pc], pc + 1);
             match ins.op {
-                CanonicalOp::Nop => {}
-                CanonicalOp::LoadFast(idx) => {
-                    let v = *frame
-                        .locals
-                        .get(usize::from(idx))
-                        .ok_or_else(|| s_err("local OOB"))?
-                        .as_ref()
-                        .ok_or_else(|| s_err("uninit local"))?;
-                    frame
-                        .stack
-                        .push((StackShape::Val(self.val_ty(v)), StackVals::One(v)));
+                Op::Nop => {}
+                Op::LoadFast(i) => frame.push_val(frame.load_local(i)?),
+                Op::LoadFastPair(a, b) => {
+                    frame.push_val(frame.load_local(a)?);
+                    frame.push_val(frame.load_local(b)?);
                 }
-                CanonicalOp::LoadFastPair(a, b) => {
-                    let va = *frame
-                        .locals
-                        .get(usize::from(a))
-                        .ok_or_else(|| s_err("local OOB"))?
-                        .as_ref()
-                        .ok_or_else(|| s_err("uninit local"))?;
-                    let vb = *frame
-                        .locals
-                        .get(usize::from(b))
-                        .ok_or_else(|| s_err("local OOB"))?
-                        .as_ref()
-                        .ok_or_else(|| s_err("uninit local"))?;
-                    frame
-                        .stack
-                        .push((StackShape::Val(self.val_ty(va)), StackVals::One(va)));
-                    frame
-                        .stack
-                        .push((StackShape::Val(self.val_ty(vb)), StackVals::One(vb)));
+                Op::StoreFast(i) => {
+                    let v = frame.pop_val()?;
+                    frame.store_local(i, v)?;
                 }
-                CanonicalOp::StoreFast(idx) => {
-                    let v = Self::pop_val(&mut frame)?;
-                    *frame
-                        .locals
-                        .get_mut(usize::from(idx))
-                        .ok_or_else(|| s_err("local OOB"))? = Some(v);
+                Op::StoreFastPair(a, b) => {
+                    let (v1, v2) = (frame.pop_val()?, frame.pop_val()?);
+                    frame.store_local(a, v1)?;
+                    frame.store_local(b, v2)?;
                 }
-                CanonicalOp::StoreFastPair(first, second) => {
-                    let v1 = Self::pop_val(&mut frame)?;
-                    let v2 = Self::pop_val(&mut frame)?;
-                    *frame
-                        .locals
-                        .get_mut(usize::from(first))
-                        .ok_or_else(|| s_err("local OOB"))? = Some(v1);
-                    *frame
-                        .locals
-                        .get_mut(usize::from(second))
-                        .ok_or_else(|| s_err("local OOB"))? = Some(v2);
+                Op::StoreLoadFast(st, ld) => {
+                    let v = frame.pop_val()?;
+                    frame.store_local(st, v)?;
+                    frame.push_val(frame.load_local(ld)?);
                 }
-                CanonicalOp::StoreLoadFast(st, ld) => {
-                    let v = Self::pop_val(&mut frame)?;
-                    *frame
-                        .locals
-                        .get_mut(usize::from(st))
-                        .ok_or_else(|| s_err("local OOB"))? = Some(v);
-                    let lv = *frame
-                        .locals
-                        .get(usize::from(ld))
-                        .ok_or_else(|| s_err("local OOB"))?
-                        .as_ref()
-                        .ok_or_else(|| s_err("uninit local"))?;
-                    frame
-                        .stack
-                        .push((StackShape::Val(self.val_ty(lv)), StackVals::One(lv)));
+                Op::LoadConst(idx) => {
+                    self.push_py_const(bb, self.meta.const_at(idx), &mut frame)?
                 }
-                CanonicalOp::LoadConst(idx) => {
-                    let obj = self.meta.const_at(idx).ok_or_else(|| s_err("const OOB"))?;
-                    self.push_py_const(bb, obj, &mut frame)?;
-                }
-                CanonicalOp::LoadSmallInt(i) => {
-                    let v = self.graph.const_i64(bb, i);
-                    frame
-                        .stack
-                        .push((StackShape::Val(ValType::I64), StackVals::One(v)));
-                }
-                CanonicalOp::LoadObject(obj) => {
-                    if obj.is_null() {
-                        return Err(s_err("null common constant"));
-                    }
-                    self.push_py_const(bb, obj, &mut frame)?;
-                }
-                CanonicalOp::LoadGlobal {
-                    name_idx,
-                    push_null,
-                } => {
+                Op::LoadSmallInt(i) => frame.push_val(self.graph.const_i64(bb, i)),
+                Op::LoadObject(obj) => self.push_py_const(bb, Some(obj), &mut frame)?,
+                Op::LoadGlobal(name_idx, push_null) => {
                     let gs = self.resolve_global(bb, name_idx, push_null)?;
-                    frame.stack.push(gs);
-                    if push_null {
-                        frame.stack.push((StackShape::Null, StackVals::None));
-                    }
+                    frame.push_with_null(gs, push_null);
                 }
-                CanonicalOp::LoadAttr {
-                    name_idx,
-                    load_method,
-                } => {
-                    let recv = frame
-                        .stack
-                        .pop()
-                        .ok_or_else(|| s_err("LOAD_ATTR underflow"))?;
-                    if recv.0 != StackShape::MathMod {
+                Op::LoadAttr(name_idx, load_method) => {
+                    if !matches!(
+                        frame.pop_slot("LOAD_ATTR underflow")?,
+                        StackSlot::Static(StaticSlot::MathMod)
+                    ) {
                         return Err(s_err("LOAD_ATTR non-math"));
                     }
                     let name = self
                         .meta
                         .name_at(name_idx)
-                        .ok_or_else(|| s_err("attr name OOB"))?;
-                    let math_dict = self.canon.math_dict_ptr();
-                    self.watch_dict_key(math_dict, name)?;
-                    let attr = (self.dict_lookup)(self.py, math_dict, name)
+                        .ok_or_else(|| s_err("attr OOB"))?;
+                    let md = CanonicalBuiltins::raw_ptr(&self.canon.math_dict);
+                    self.watch_dict_key(md, name)?;
+                    let attr = island::dict_get_owned(self.py, md, name)
                         .ok_or_else(|| self.unsupported_global("math attr missing"))?;
-                    let mf = MathFn::from_ptr(attr.as_ptr() as usize, self.canon)
+                    let idx = self
+                        .canon
+                        .math_idx(attr.as_ptr())
                         .ok_or_else(|| self.unsupported_global("unsupported math attr"))?;
-                    frame.stack.push((StackShape::MathFn(mf), StackVals::None));
-                    if load_method {
-                        frame.stack.push((StackShape::Null, StackVals::None));
-                    }
+                    frame.push_with_null(StackSlot::Static(StaticSlot::MathFn(idx)), load_method);
                 }
-                CanonicalOp::BinaryOp(op) => {
-                    let rhs = Self::pop_val(&mut frame)?;
-                    let lhs = Self::pop_val(&mut frame)?;
+                Op::BinaryOp(op) => {
+                    let (rhs, lhs) = (frame.pop_val()?, frame.pop_val()?);
                     let res = self.emit_binop(&mut bb, op, lhs, rhs)?;
-                    frame
-                        .stack
-                        .push((StackShape::Val(self.val_ty(res)), StackVals::One(res)));
+                    frame.push_val(res);
                 }
-                CanonicalOp::UnaryNeg => {
-                    let v = Self::pop_val(&mut frame)?;
+                Op::UnaryNeg => {
+                    let v = frame.pop_val()?;
                     let arg = if self.val_ty(v) == ValType::Bool {
                         self.coerce_i64(bb, v)
                     } else {
                         v
                     };
-                    let res = self.graph.unary(bb, UnaryOp::Neg, arg);
-                    frame
-                        .stack
-                        .push((StackShape::Val(self.val_ty(res)), StackVals::One(res)));
+                    frame.push_val(self.graph.unary(bb, UnaryOp::Neg, arg));
                 }
-                CanonicalOp::UnaryInvert => {
-                    let v = Self::pop_val(&mut frame)?;
+                Op::UnaryInvert => {
+                    let v = frame.pop_val()?;
                     if self.val_ty(v) == ValType::F64 {
                         return Err(LiftErr::UnsupportedArgTypes("invert float".into()));
                     }
                     let i = self.coerce_i64(bb, v);
-                    let res = self.graph.unary(bb, UnaryOp::BitNot, i);
-                    frame
-                        .stack
-                        .push((StackShape::Val(ValType::I64), StackVals::One(res)));
+                    frame.push_val(self.graph.unary(bb, UnaryOp::BitNot, i));
                 }
-                CanonicalOp::UnaryNot => {
-                    let v = Self::pop_val(&mut frame)?;
-                    let res = match self.val_ty(v) {
-                        ValType::Bool | ValType::I64 => {
-                            let i = self.coerce_i64(bb, v);
-                            let z = self.graph.const_i64(bb, 0);
-                            self.graph.compare(bb, CmpPred::Eq, i, z)
-                        }
-                        ValType::F64 => {
-                            let z = self.graph.const_f64(bb, 0.0);
-                            self.graph.compare(bb, CmpPred::Eq, v, z)
-                        }
-                    };
-                    frame
-                        .stack
-                        .push((StackShape::Val(ValType::Bool), StackVals::One(res)));
+                Op::UnaryNot => {
+                    let v = frame.pop_val()?;
+                    frame.push_val(self.cmp_zero(bb, CmpPred::Eq, v));
                 }
-                CanonicalOp::CompareOp(cmp) => {
-                    let rhs = Self::pop_val(&mut frame)?;
-                    let lhs = Self::pop_val(&mut frame)?;
-                    let res = self.emit_cmp(&mut bb, cmp, lhs, rhs);
-                    frame
-                        .stack
-                        .push((StackShape::Val(ValType::Bool), StackVals::One(res)));
+                Op::CompareOp(pred) => {
+                    let (rhs, lhs) = (frame.pop_val()?, frame.pop_val()?);
+                    let res = self.emit_cmp(&mut bb, pred, lhs, rhs);
+                    frame.push_val(res);
                 }
-                CanonicalOp::ToBool => {
-                    let v = Self::pop_val(&mut frame)?;
-                    let res = self.coerce_bool(bb, v);
-                    frame
-                        .stack
-                        .push((StackShape::Val(ValType::Bool), StackVals::One(res)));
+                Op::ToBool => {
+                    let v = frame.pop_val()?;
+                    frame.push_val(self.coerce_bool(bb, v));
                 }
-                CanonicalOp::PopJumpIfFalse(off) | CanonicalOp::PopJumpIfTrue(off) => {
-                    let tgt_pc = *self
-                        .offset_to_idx
-                        .get(&off)
-                        .ok_or_else(|| s_err("bad branch target"))?;
-                    let v = Self::pop_val(&mut frame)?;
+                Op::PopJumpIf(target, on_true) => {
+                    let (tgt_pc, v) = (self.pc_of(target)?, frame.pop_val()?);
                     let cond = self.coerce_bool(bb, v);
-                    let (t_bb, t_args) = self.enqueue_edge(next_pc, &frame)?;
-                    let (f_bb, f_args) = self.enqueue_edge(tgt_pc, &frame)?;
-                    let term = if matches!(ins.op, CanonicalOp::PopJumpIfFalse(_)) {
-                        Terminator::BranchIf {
-                            cond,
-                            then_bb: t_bb,
-                            then_args: t_args,
-                            else_bb: f_bb,
-                            else_args: f_args,
-                        }
+                    let (t_pc, e_pc) = if on_true {
+                        (tgt_pc, next_pc)
                     } else {
-                        Terminator::BranchIf {
-                            cond,
-                            then_bb: f_bb,
-                            then_args: f_args,
-                            else_bb: t_bb,
-                            else_args: t_args,
-                        }
+                        (next_pc, tgt_pc)
+                    };
+                    let (then_bb, then_args) = self.enqueue_edge(t_pc, &frame)?;
+                    let (else_bb, else_args) = self.enqueue_edge(e_pc, &frame)?;
+                    let term = Terminator::BranchIf {
+                        cond,
+                        then_bb,
+                        then_args,
+                        else_bb,
+                        else_args,
                     };
                     self.graph.set_term(bb, term);
                     return Ok(());
                 }
-                CanonicalOp::PopJumpIfNone(off) | CanonicalOp::PopJumpIfNotNone(off) => {
-                    let tgt_pc = *self
-                        .offset_to_idx
-                        .get(&off)
-                        .ok_or_else(|| s_err("bad none branch target"))?;
-                    let top = frame
-                        .stack
-                        .pop()
-                        .ok_or_else(|| s_err("none jump underflow"))?;
-                    let is_none = matches!(top.0, StackShape::NoneConst);
-                    let take = if matches!(ins.op, CanonicalOp::PopJumpIfNone(_)) {
-                        is_none
-                    } else {
-                        !is_none
-                    };
-                    let dst = if take { tgt_pc } else { next_pc };
-                    let (j_bb, j_args) = self.enqueue_edge(dst, &frame)?;
-                    self.graph.set_term(
-                        bb,
-                        Terminator::Jump {
-                            target: j_bb,
-                            args: j_args,
-                        },
+                Op::PopJumpNone(target, on_none) => {
+                    let tgt_pc = self.pc_of(target)?;
+                    let is_none = matches!(
+                        frame.pop_slot("none jump underflow")?,
+                        StackSlot::Static(StaticSlot::NoneConst)
                     );
-                    return Ok(());
+                    let dst = if is_none == on_none { tgt_pc } else { next_pc };
+                    return self.emit_jump(bb, dst, &frame);
                 }
-                CanonicalOp::Jump { target, .. } => {
-                    let tgt_pc = *self
-                        .offset_to_idx
-                        .get(&target)
-                        .ok_or_else(|| s_err("bad jump target"))?;
-                    let (j_bb, j_args) = self.enqueue_edge(tgt_pc, &frame)?;
-                    self.graph.set_term(
-                        bb,
-                        Terminator::Jump {
-                            target: j_bb,
-                            args: j_args,
-                        },
-                    );
-                    return Ok(());
+                Op::Jump(target, _) => {
+                    let tgt = self.pc_of(target)?;
+                    return self.emit_jump(bb, tgt, &frame);
                 }
-                CanonicalOp::GetIter => {
-                    let (sh, sv) = frame
-                        .stack
-                        .pop()
-                        .ok_or_else(|| s_err("GET_ITER underflow"))?;
-                    if sh != StackShape::RangeObj {
+                Op::GetIter => {
+                    let StackSlot::RangeObj(a, b, c) = frame.pop_slot("GET_ITER underflow")? else {
                         return Err(s_err("non-range iterator"));
-                    }
-                    frame.stack.push((StackShape::RangeIter, sv));
+                    };
+                    frame.stack.push(StackSlot::RangeIter(a, b, c));
                     for _ in 1..island::abi_layout().iter_stack_slots {
-                        frame.stack.push((StackShape::IterTag, StackVals::None));
+                        frame.stack.push(StackSlot::Static(StaticSlot::IterTag));
                     }
                 }
-                CanonicalOp::ForIter { target } => {
-                    let exhaust_pc = *self
-                        .offset_to_idx
-                        .get(&target)
-                        .ok_or_else(|| s_err("bad FOR_ITER target"))?;
-                    let extra = island::abi_layout().iter_stack_slots as usize - 1;
-                    if frame.stack.len() < extra + 1 {
-                        return Err(s_err("FOR_ITER underflow"));
-                    }
-                    let iter_pos = frame.stack.len() - 1 - extra;
-                    let (StackShape::RangeIter, StackVals::Three(cur, stop, step)) =
-                        frame.stack[iter_pos]
-                    else {
+                Op::ForIter(target) => {
+                    let exhaust_pc = self.pc_of(target)?;
+                    let ipos =
+                        frame.stack_idx(island::abi_layout().iter_stack_slots, "FOR_ITER")?;
+                    let StackSlot::RangeIter(cur, stop, step) = frame.stack[ipos] else {
                         return Err(s_err("FOR_ITER non-range"));
                     };
-                    // `step != 0` was validated once when constructing the RangeObj.
-                    let zero = self.graph.const_i64(bb, 0);
-                    let step_pos = self.graph.compare(bb, CmpPred::Gt, step, zero);
-                    let pos_bb = self.graph.add_block();
-                    let neg_bb = self.graph.add_block();
-                    let body_pre = self.graph.add_block();
-                    self.graph.set_term(
-                        bb,
-                        Terminator::BranchIf {
-                            cond: step_pos,
-                            then_bb: pos_bb,
-                            then_args: vec![],
-                            else_bb: neg_bb,
-                            else_args: vec![],
-                        },
+                    let [pos_bb, neg_bb, body_pre, ex_tmp] =
+                        std::array::from_fn(|_| self.graph.add_block());
+                    let step_pos = self.cmp_zero(bb, CmpPred::Gt, step);
+                    self.branch_plain(bb, step_pos, pos_bb, neg_bb);
+                    let mut ex_frame = frame.clone();
+                    ex_frame.push_val(self.graph.const_i64(ex_tmp, 0));
+                    self.emit_jump(ex_tmp, exhaust_pc, &ex_frame)?;
+                    frame.stack[ipos] = StackSlot::RangeIter(
+                        self.graph.binary(body_pre, BinaryOp::Add, cur, step),
+                        stop,
+                        step,
                     );
+                    frame.push_val(cur);
+                    self.emit_jump(body_pre, next_pc, &frame)?;
                     let lt = self.graph.compare(pos_bb, CmpPred::Lt, cur, stop);
                     let gt = self.graph.compare(neg_bb, CmpPred::Gt, cur, stop);
-
-                    let mut ex_frame = frame.clone();
-                    let ex_bb_tmp = self.graph.add_block();
-                    let ex_dummy = self.graph.const_i64(ex_bb_tmp, 0);
-                    ex_frame
-                        .stack
-                        .push((StackShape::Val(ValType::I64), StackVals::One(ex_dummy)));
-                    let (ex_tgt, ex_args) = self.enqueue_edge(exhaust_pc, &ex_frame)?;
-                    self.graph.set_term(
-                        ex_bb_tmp,
-                        Terminator::Jump {
-                            target: ex_tgt,
-                            args: ex_args,
-                        },
-                    );
-
-                    let next_cur = self.graph.binary(body_pre, BinaryOp::Add, cur, step);
-                    let mut body_frame = frame.clone();
-                    body_frame.stack[iter_pos].1 = StackVals::Three(next_cur, stop, step);
-                    body_frame
-                        .stack
-                        .push((StackShape::Val(ValType::I64), StackVals::One(cur)));
-                    let (bd_tgt, bd_args) = self.enqueue_edge(next_pc, &body_frame)?;
-                    self.graph.set_term(
-                        body_pre,
-                        Terminator::Jump {
-                            target: bd_tgt,
-                            args: bd_args,
-                        },
-                    );
-
-                    self.graph.set_term(
-                        pos_bb,
-                        Terminator::BranchIf {
-                            cond: lt,
-                            then_bb: body_pre,
-                            then_args: vec![],
-                            else_bb: ex_bb_tmp,
-                            else_args: vec![],
-                        },
-                    );
-                    self.graph.set_term(
-                        neg_bb,
-                        Terminator::BranchIf {
-                            cond: gt,
-                            then_bb: body_pre,
-                            then_args: vec![],
-                            else_bb: ex_bb_tmp,
-                            else_args: vec![],
-                        },
-                    );
+                    self.branch_plain(pos_bb, lt, body_pre, ex_tmp);
+                    self.branch_plain(neg_bb, gt, body_pre, ex_tmp);
                     return Ok(());
                 }
-                CanonicalOp::EndFor => {
-                    let _ = frame
-                        .stack
-                        .pop()
-                        .ok_or_else(|| s_err("END_FOR underflow"))?;
+                Op::PopTop => {
+                    frame.pop_slot("stack underflow")?;
                 }
-                CanonicalOp::PopIter => {
-                    let slots = island::abi_layout().iter_stack_slots as usize;
-                    for _ in 0..slots {
-                        let _ = frame
-                            .stack
-                            .pop()
-                            .ok_or_else(|| s_err("POP_ITER underflow"))?;
+                Op::PopIter => {
+                    for _ in 0..island::abi_layout().iter_stack_slots {
+                        frame.pop_slot("POP_ITER underflow")?;
                     }
                 }
-                CanonicalOp::PopTop => {
-                    let _ = frame
-                        .stack
-                        .pop()
-                        .ok_or_else(|| s_err("POP_TOP underflow"))?;
+                Op::PushNull => frame.stack.push(StackSlot::NULL),
+                Op::Copy(d) => {
+                    let idx = frame.stack_idx(d, "COPY OOB")?;
+                    frame.stack.push(frame.stack[idx]);
                 }
-                CanonicalOp::PushNull => {
-                    frame.stack.push((StackShape::Null, StackVals::None));
+                Op::Swap(d) => {
+                    let (idx, top) = (frame.stack_idx(d, "SWAP OOB")?, frame.stack.len() - 1);
+                    frame.stack.swap(top, idx);
                 }
-                CanonicalOp::Copy(d) => {
-                    let k = d as usize;
-                    if k == 0 || k > frame.stack.len() {
-                        return Err(s_err("COPY OOB"));
-                    }
-                    let item = frame.stack[frame.stack.len() - k].clone();
-                    frame.stack.push(item);
+                Op::Call(argc) => self.emit_call(&mut bb, argc, &mut frame)?,
+                Op::BuildTuple(2) => {
+                    let (b, a) = (frame.pop_val()?, frame.pop_val()?);
+                    frame.stack.push(StackSlot::Tuple2(a, b));
                 }
-                CanonicalOp::Swap(d) => {
-                    let k = d as usize;
-                    let len = frame.stack.len();
-                    if k == 0 || k > len {
-                        return Err(s_err("SWAP OOB"));
-                    }
-                    frame.stack.swap(len - 1, len - k);
-                }
-                CanonicalOp::Call(argc) => self.emit_call(&mut bb, argc, &mut frame)?,
-                CanonicalOp::BuildTuple(2) => {
-                    let b = Self::pop_val(&mut frame)?;
-                    let a = Self::pop_val(&mut frame)?;
-                    let sh = StackShape::Tuple2(self.val_ty(a), self.val_ty(b));
-                    frame.stack.push((sh, StackVals::Two(a, b)));
-                }
-                CanonicalOp::ReturnValue => {
-                    let top = frame
-                        .stack
-                        .pop()
-                        .ok_or_else(|| s_err("RETURN_VALUE underflow"))?;
+                Op::ReturnValue => {
+                    let top = frame.pop_slot("RETURN_VALUE underflow")?;
                     if !frame.stack.is_empty() {
                         return Err(s_err("non-empty stack on return"));
                     }
-                    match top {
-                        (StackShape::Val(t), StackVals::One(v)) => {
-                            self.record_ret(RetKind::Scalar(t))?;
-                            self.graph.set_term(bb, Terminator::Return(v));
-                        }
-                        (StackShape::Tuple2(a_t, b_t), StackVals::Two(a, b)) => {
-                            self.record_ret(RetKind::Pair(a_t, b_t))?;
-                            self.graph.set_term(bb, Terminator::ReturnPair(a, b));
-                        }
-                        _ => return Err(s_err("unsupported return shape")),
+                    let (rk, term) = if let StackSlot::Val(v) = top {
+                        (RetKind::Scalar(self.val_ty(v)), Terminator::Return(v))
+                    } else if let StackSlot::Tuple2(a, b) = top {
+                        (
+                            RetKind::Pair(self.val_ty(a), self.val_ty(b)),
+                            Terminator::ReturnPair(a, b),
+                        )
+                    } else {
+                        return Err(s_err("unsupported return shape"));
+                    };
+                    if self.ret_kind.replace(rk).is_some_and(|prev| prev != rk) {
+                        return Err(s_err("inconsistent return shape"));
                     }
+                    self.graph.set_term(bb, term);
                     return Ok(());
                 }
-                CanonicalOp::BuildTuple(_) | CanonicalOp::Unsupported(_) => {
+                Op::BuildTuple(_) | Op::Unsupported(_) => {
                     return Err(LiftErr::Structural(format!("unsupported op {:?}", ins.op)));
                 }
             }
             pc = next_pc;
         }
-        Err(LiftErr::Structural("fell off end of bytecode".into()))
+        Err(s_err("fell off end of bytecode"))
     }
 }
 
 /// Fast structural pre-filter rejecting non-scalar code before patching `vectorcall`.
 pub fn is_scalar_candidate(meta: &CodeMeta<'_>) -> bool {
-    let budget = CompileBudget::default();
-    if meta.kwonlyargcount != 0
-        || meta.argcount > 8
-        || (meta.flags
-            & (CO_VARARGS | CO_VARKEYWORDS | CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR))
-            != 0
-        || meta.code_len == 0
-    {
+    use CanonicalOp as Op;
+    if !meta.is_plain_scalar_sig() {
         return false;
     }
     let (mut count, mut prev_global) = (0usize, false);
-    for item in island::decode_code(meta) {
-        let Ok(ins) = item else {
-            return false;
-        };
+    for item in meta.decode() {
+        let Ok(ins) = item else { return false };
         count += 1;
-        if count > budget.max_insns {
+        if count > MAX_INSNS
+            || matches!(ins.op, Op::Unsupported(_) | Op::BuildTuple(0 | 1 | 3..))
+            || (!prev_global && matches!(ins.op, Op::LoadAttr(..)))
+        {
             return false;
         }
-        match ins.op {
-            CanonicalOp::Unsupported(_) => return false,
-            CanonicalOp::BuildTuple(n) if n != 2 => return false,
-            CanonicalOp::LoadAttr { .. } if !prev_global => return false,
-            CanonicalOp::Nop => continue,
-            CanonicalOp::LoadGlobal { .. } => {
-                prev_global = true;
-                continue;
-            }
-            CanonicalOp::LoadFast(_)
-            | CanonicalOp::LoadFastPair(..)
-            | CanonicalOp::StoreFast(_)
-            | CanonicalOp::StoreFastPair(..)
-            | CanonicalOp::StoreLoadFast(..)
-            | CanonicalOp::LoadConst(_)
-            | CanonicalOp::LoadSmallInt(_)
-            | CanonicalOp::LoadObject(_)
-            | CanonicalOp::LoadAttr { .. }
-            | CanonicalOp::BinaryOp(_)
-            | CanonicalOp::UnaryNeg
-            | CanonicalOp::UnaryInvert
-            | CanonicalOp::UnaryNot
-            | CanonicalOp::CompareOp(_)
-            | CanonicalOp::ToBool
-            | CanonicalOp::PopJumpIfFalse(_)
-            | CanonicalOp::PopJumpIfTrue(_)
-            | CanonicalOp::PopJumpIfNone(_)
-            | CanonicalOp::PopJumpIfNotNone(_)
-            | CanonicalOp::Jump { .. }
-            | CanonicalOp::GetIter
-            | CanonicalOp::ForIter { .. }
-            | CanonicalOp::EndFor
-            | CanonicalOp::PopIter
-            | CanonicalOp::PopTop
-            | CanonicalOp::PushNull
-            | CanonicalOp::Copy(_)
-            | CanonicalOp::Swap(_)
-            | CanonicalOp::Call(_)
-            | CanonicalOp::BuildTuple(_)
-            | CanonicalOp::ReturnValue => {}
+        if !matches!(ins.op, Op::Nop) {
+            prev_global = matches!(ins.op, Op::LoadGlobal(..));
         }
-        prev_global = false;
     }
     true
 }
 
 /// Lift a plain Python function specialized for `arg_types` into a verified [`PrimGraph`].
-#[allow(
-    clippy::too_many_arguments,
-    reason = "explicit FFI hook injection keeps lifter pure"
-)]
 pub fn lift_function<'py>(
     py: Python<'py>,
     meta: &CodeMeta<'py>,
-    globals_dict: *mut ffi::PyObject,
-    builtins_dict: *mut ffi::PyObject,
+    globals_dict: *mut PyObj,
+    builtins_dict: *mut PyObj,
     arg_types: &[ValType],
     canon: &CanonicalBuiltins,
-    budget: CompileBudget,
-    dict_lookup: &dyn Fn(
-        Python<'py>,
-        *mut ffi::PyObject,
-        *mut ffi::PyObject,
-    ) -> Option<Bound<'py, PyAny>>,
-    watch_key: &mut dyn FnMut(
-        *mut ffi::PyObject,
-        *mut ffi::PyObject,
-    ) -> Result<(Arc<AtomicU64>, u64), String>,
-    is_bool_obj: &dyn Fn(*mut ffi::PyObject) -> Option<bool>,
-    is_none_obj: &dyn Fn(*mut ffi::PyObject) -> bool,
+    watch_key: Option<WatchFn>,
 ) -> Result<LiftedFn, LiftErr> {
-    if meta.kwonlyargcount != 0
-        || meta.argcount != arg_types.len()
-        || arg_types.len() > 8
-        || (meta.flags
-            & (CO_VARARGS | CO_VARKEYWORDS | CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR))
-            != 0
-    {
-        return Err(LiftErr::Structural("unsupported signature or flags".into()));
+    if !meta.is_plain_scalar_sig() || meta.argcount() != arg_types.len() {
+        return Err(s_err("unsupported signature or flags"));
     }
-    let mut insns = Vec::new();
-    let mut offset_to_idx = BTreeMap::new();
-    for item in island::decode_code(meta) {
-        let ins = item.map_err(|e| LiftErr::Structural(e.to_owned()))?;
-        if insns.len() >= budget.max_insns {
+    let (mut insns, mut offset_to_idx) = (Vec::new(), BTreeMap::new());
+    for item in meta.decode() {
+        let ins = item.map_err(s_err)?;
+        if insns.len() >= MAX_INSNS {
             return Err(LiftErr::BudgetExhausted("bytecode exceeds max_insns"));
         }
         offset_to_idx.insert(ins.offset, insns.len());
         insns.push(ins);
     }
     if insns.is_empty() {
-        return Err(LiftErr::Structural("empty bytecode".into()));
+        return Err(s_err("empty bytecode"));
     }
     let mut backedge_targets = vec![false; insns.len()];
     for (i, ins) in insns.iter().enumerate() {
-        let tgt_off = if let CanonicalOp::Jump {
-            target,
-            is_backward: true,
-        } = ins.op
-        {
-            Some(target)
-        } else if matches!(ins.op, CanonicalOp::ForIter { .. }) {
-            Some(ins.offset)
-        } else {
-            None
-        };
-        if let Some(off) = tgt_off
-            && let Some(&ti) = offset_to_idx.get(&off)
-            && ti <= i
+        if matches!(ins.op, CanonicalOp::ForIter(_)) {
+            backedge_targets[i] = true;
+        } else if let CanonicalOp::Jump(t, true) = ins.op
+            && let Some(&ti) = offset_to_idx.get(&t).filter(|&&ti| ti <= i)
         {
             backedge_targets[ti] = true;
         }
@@ -1403,67 +922,47 @@ pub fn lift_function<'py>(
 
     let mut graph = PrimGraph::new(arg_types.to_vec());
     let entry = graph.entry;
-    let start_bb = graph.add_block();
-    let mut entry_args = Vec::with_capacity(arg_types.len());
-    let mut entry_shape_locals = vec![LocalShape::Uninit; meta.nlocals];
-    for (i, &ty) in arg_types.iter().enumerate() {
-        entry_args.push(graph.param(entry, i as u16));
-        graph.add_block_param(start_bb, ty);
-        entry_shape_locals[i] = LocalShape::Val(ty);
-    }
-    graph.set_term(
-        entry,
-        Terminator::Jump {
-            target: start_bb,
-            args: entry_args,
-        },
-    );
-    let entry_shape = FrameShape {
-        locals: entry_shape_locals,
+    let entry_frame = Frame {
+        locals: (0..meta.nlocals())
+            .map(|i| (i < arg_types.len()).then(|| graph.param(entry, i as u16)))
+            .collect(),
         stack: Vec::new(),
     };
-    let mut states_per_pc = vec![0usize; insns.len()];
-    states_per_pc[0] = 1;
-    let mut blocks_by_key = BTreeMap::new();
-    blocks_by_key.insert((0, entry_shape.clone()), start_bb);
-    let mut worklist = VecDeque::new();
-    worklist.push_back((0usize, entry_shape, start_bb));
-
+    let n_insns = insns.len();
     let mut ctx = LiftCtx {
         py,
         meta,
-        budget,
         insns,
         offset_to_idx,
         backedge_targets,
         globals_dict,
         builtins_dict,
         canon,
-        dict_lookup,
         watch_key,
-        is_bool_obj,
-        is_none_obj,
         graph,
-        blocks_by_key,
-        states_per_pc,
-        worklist,
+        blocks_by_key: BTreeMap::new(),
+        states_per_pc: vec![0; n_insns],
+        worklist: VecDeque::new(),
         watched_epochs: Vec::new(),
-        watched_ptrs: BTreeMap::new(),
         ret_kind: None,
     };
+    ctx.emit_jump(entry, 0, &entry_frame)?;
     while let Some((pc, shape, bb)) = ctx.worklist.pop_front() {
         ctx.process_block(pc, &shape, bb)?;
     }
-    let ret_kind = ctx
-        .ret_kind
-        .ok_or_else(|| LiftErr::Structural("no reachable return".into()))?;
+    let ret_kind = ctx.ret_kind.ok_or_else(|| s_err("no reachable return"))?;
     verify_graph(&ctx.graph).map_err(|e| LiftErr::Structural(format!("verify_graph: {e:?}")))?;
-    let loop_guards = guards_in_loops(&ctx.graph);
+    let guards_in_loop = guards_in_loops(&ctx.graph);
+    let has_safepoint = ctx
+        .graph
+        .insts
+        .values()
+        .any(|i| matches!(i.op, PrimOp::SafepointPoll {}));
     Ok(LiftedFn {
         graph: ctx.graph,
         ret_kind,
-        param_types: arg_types.to_vec(),
         epoch_checks: ctx.watched_epochs,
-        guards_in_loop: loop_guards,
+        guards_in_loop,
+        has_safepoint,
     })
 }
