@@ -58,28 +58,26 @@ macro_rules! abi_struct {
     };
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct DeoptSlot {
-    pub tag: u8,
-    pub a: u64,
-    pub b: u64,
-    pub c: u64,
+abi_struct! {
+    pub struct DeoptSlot {
+        pub tag: u8,
+        pub a: u64,
+        pub b: u64,
+        pub c: u64,
+    }
 }
 
-unsafe extern "C" {
-    fn v16_resume_frame(
-        func: *mut PyObj,
-        code_obj: *mut PyObj,
-        pc_codeunits: u32,
-        locals: *const DeoptSlot,
-        n_locals: u32,
-        stack: *const DeoptSlot,
-        n_stack: u32,
-    ) -> *mut PyObj;
-}
+pub const DEOPT_NULL: u8 = 0;
+pub const DEOPT_I64: u8 = 1;
+pub const DEOPT_F64: u8 = 2;
+pub const DEOPT_BOOL: u8 = 3;
+pub const DEOPT_BORROWED_OBJ: u8 = 4;
+pub const DEOPT_RANGE_ITER: u8 = 5;
 
-pub fn resume_frame<'py>(
+/// # Safety
+/// Every `V16_DEOPT_BORROWED_OBJ` slot must contain a valid, live Python object pointer,
+/// and `func`/`code` must remain valid for the duration of the synchronous call.
+pub unsafe fn resume_frame<'py>(
     py: Python<'py>,
     func: &Bound<'py, PyAny>,
     code: &Bound<'py, PyAny>,
@@ -184,8 +182,10 @@ const fn hash_jit_runtime(mut h: u64) -> u64 {
     )
 }
 
-const ABI_HASH: u64 = hash_jit_runtime(RawFnInfo::hash_layout(RawDecodedInstr::hash_layout(
-    RawCodeMeta::hash_layout(V16AbiLayout::hash_layout(0xcbf2_9ce4_8422_2325)),
+const ABI_HASH: u64 = DeoptSlot::hash_layout(hash_jit_runtime(RawFnInfo::hash_layout(
+    RawDecodedInstr::hash_layout(RawCodeMeta::hash_layout(V16AbiLayout::hash_layout(
+        0xcbf2_9ce4_8422_2325,
+    ))),
 )));
 
 pub type VectorcallFn = Option<ffi::vectorcallfunc>;
@@ -196,6 +196,15 @@ pub type SlowVcFn =
     extern "C" fn(*mut PyObj, *const *mut PyObj, usize, *mut PyObj, i32) -> *mut PyObj;
 
 unsafe extern "C" {
+    fn v16_resume_frame(
+        func: *mut PyObj,
+        code_obj: *mut PyObj,
+        pc_codeunits: u32,
+        locals: *const DeoptSlot,
+        n_locals: u32,
+        stack: *const DeoptSlot,
+        n_stack: u32,
+    ) -> *mut PyObj;
     fn v16_abi_layout_hash() -> u64;
     fn v16_get_abi_layout(out: *mut V16AbiLayout);
     fn v16_is_main_interpreter() -> c_int;

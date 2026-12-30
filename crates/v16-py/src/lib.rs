@@ -28,8 +28,16 @@ fn _test_resume_frame<'py>(
         items
             .iter()
             .map(|(tag, a, b, c, obj)| island::DeoptSlot {
-                tag: *tag,
-                a: if *tag == 4 {
+                tag: match *tag {
+                    island::DEOPT_NULL => island::DEOPT_NULL,
+                    island::DEOPT_I64 => island::DEOPT_I64,
+                    island::DEOPT_F64 => island::DEOPT_F64,
+                    island::DEOPT_BOOL => island::DEOPT_BOOL,
+                    island::DEOPT_BORROWED_OBJ => island::DEOPT_BORROWED_OBJ,
+                    island::DEOPT_RANGE_ITER => island::DEOPT_RANGE_ITER,
+                    other => other,
+                },
+                a: if *tag == island::DEOPT_BORROWED_OBJ {
                     obj.as_ref().map_or(0, |o| o.as_ptr() as u64)
                 } else {
                     *a as u64
@@ -41,7 +49,9 @@ fn _test_resume_frame<'py>(
     };
     let local_slots = convert(&locals);
     let stack_slots = convert(&stack);
-    island::resume_frame(py, &func, &code, pc_codeunits, &local_slots, &stack_slots)
+    // SAFETY: `convert` retains each supplied Bound argument for this synchronous call;
+    // the code and function are also live Bound references for its duration.
+    unsafe { island::resume_frame(py, &func, &code, pc_codeunits, &local_slots, &stack_slots) }
 }
 
 #[pyfunction]

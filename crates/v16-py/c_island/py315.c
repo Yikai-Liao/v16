@@ -127,6 +127,9 @@ uint64_t v16_abi_layout_hash(void) {
         ABI_S(V16JitRuntime),
         ABI_F(V16JitRuntime, eval_breaker_ptr), ABI_F(V16JitRuntime, clean_eval_breaker),
         ABI_F(V16JitRuntime, libm_table),
+        ABI_S(V16DeoptSlot),
+        ABI_F(V16DeoptSlot, tag), ABI_F(V16DeoptSlot, a),
+        ABI_F(V16DeoptSlot, b), ABI_F(V16DeoptSlot, c),
     };
     uint64_t h = UINT64_C(0xcbf29ce484222325);
     for (size_t i = 0; i < sizeof(kPairs) / sizeof(kPairs[0]); ++i)
@@ -823,9 +826,13 @@ PyObject *v16_resume_frame(
         return NULL;
     }
     PyCodeObject *code = (PyCodeObject *)code_obj;
-    if (code->co_ncellvars != 0 ||
-        (size_t)pc_codeunits >= (size_t)Py_SIZE(code) ||
-        n_locals > (uint32_t)code->co_nlocals) {
+    if (code->co_ncellvars != 0 || Py_SIZE(code) <= 0 || code->_co_firsttraceable < 0 ||
+        pc_codeunits < (uint32_t)code->_co_firsttraceable ||
+        pc_codeunits >= (uint32_t)Py_SIZE(code) || n_locals > (uint32_t)code->co_nlocals ||
+        (code->co_flags & (CO_GENERATOR | CO_COROUTINE | CO_ITERABLE_COROUTINE |
+                           CO_ASYNC_GENERATOR)) != 0 ||
+        (code->co_flags & CO_OPTIMIZED) == 0 ||
+        (n_locals > 0u && locals == NULL) || (n_stack > 0u && stack == NULL)) {
         PyErr_SetString(PyExc_ValueError, "invalid deopt frame dimensions");
         return NULL;
     }
@@ -868,10 +875,30 @@ PyObject *v16_resume_frame(
         goto fail;
     }
     for (uint32_t i = 0u; i < n_locals; ++i) {
+        if (locals[i].tag == V16_DEOPT_BORROWED_OBJ) {
+            if (locals[i].a == 0u) {
+                PyErr_SetString(PyExc_ValueError, "null borrowed deopt object");
+                goto fail;
+            }
+            bl[i] = Py_NewRef((PyObject *)(uintptr_t)locals[i].a);
+        }
+    }
+    for (uint32_t k = 0u; k < n_stack; ++k) {
+        if (stack[k].tag == V16_DEOPT_BORROWED_OBJ) {
+            if (stack[k].a == 0u) {
+                PyErr_SetString(PyExc_ValueError, "null borrowed deopt object");
+                goto fail;
+            }
+            bs[k] = Py_NewRef((PyObject *)(uintptr_t)stack[k].a);
+        }
+    }
+    for (uint32_t i = 0u; i < n_locals; ++i) {
+        if (locals[i].tag == V16_DEOPT_BORROWED_OBJ) continue;
         bl[i] = box_deopt_slot(&locals[i]);
         if (bl[i] == NULL && locals[i].tag != V16_DEOPT_NULL) goto fail;
     }
     for (uint32_t k = 0u; k < n_stack; ++k) {
+        if (stack[k].tag == V16_DEOPT_BORROWED_OBJ) continue;
         bs[k] = box_deopt_slot(&stack[k]);
         if (bs[k] == NULL && stack[k].tag != V16_DEOPT_NULL) goto fail;
     }
@@ -890,20 +917,24 @@ PyObject *v16_resume_frame(
             PyErr_SetString(PyExc_ValueError, "invalid function closure for deopt frame");
             goto fail;
         }
-        for (Py_ssize_t j = 0; j < code->co_nfreevars; ++j)
-            bc_cells[j] = Py_NewRef(PyTuple_GET_ITEM(closure, j));
+        for (Py_ssize_t j = 0; j < code->co_nfreevars; ++j) {
+            PyObject *cell = PyTuple_GET_ITEM(closure, j);
+            if (!PyCell_Check(cell)) {
+                Py_DECREF(closure);
+                PyErr_SetString(PyExc_ValueError, "invalid closure cell for deopt frame");
+                goto fail;
+            }
+            bc_cells[j] = Py_NewRef(cell);
+        }
         Py_DECREF(closure);
     }
-    if (ts->py_recursion_remaining-- <= 0) {
-        (void)_Py_CheckRecursiveCallPy(ts);
-        ts->py_recursion_remaining++;
-        goto fail;
-    }
+    if (_Py_Instrument(code, ts->interp) < 0) goto fail;
+#ifdef Py_GIL_DISABLED
+    _Py_CODEUNIT *tlbc = _PyEval_GetExecutableCode(ts, code);
+    if (tlbc == NULL) goto fail;
+#endif
     _PyInterpreterFrame *frame = _PyThreadState_PushFrame(ts, (size_t)code->co_framesize);
-    if (frame == NULL) {
-        ts->py_recursion_remaining++;
-        goto fail;
-    }
+    if (frame == NULL) goto fail;
     _PyFrame_Initialize(
         ts, frame, PyStackRef_FromPyObjectNew(func), NULL, code, 0, ts->current_frame);
     for (uint32_t i = 0u; i < n_locals; ++i)
@@ -916,12 +947,16 @@ PyObject *v16_resume_frame(
         if (stack[k].tag == V16_DEOPT_RANGE_ITER) *sp++ = PyStackRef_NULL;
     }
     frame->stackpointer = sp;
+#ifdef Py_GIL_DISABLED
+    frame->instr_ptr = tlbc + pc_codeunits;
+    frame->tlbc_index = ((_PyThreadStateImpl *)ts)->tlbc_index;
+#else
     frame->instr_ptr += pc_codeunits;
+#endif
     if (heap_bl) free(bl);
     if (heap_bs) free(bs);
     if (heap_bc_cells) free(bc_cells);
     PyObject *result = _PyEval_EvalFrameDefault(ts, frame, 0);
-    ts->py_recursion_remaining++;
     return result;
 
 fail:
