@@ -30,29 +30,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-
-      - name: Install Clang
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang
-
-      - name: Build pure-Rust _v16
-        env:
-          CC: clang
-          TMPDIR: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          rustup toolchain install 1.100.1 --profile minimal
-          rustup default 1.100.1
-          uv sync --locked --no-editable
-          PY315="$(uv run --no-sync python -c 'import sys; print(sys.executable)')"
-          EXT_SUFFIX="$("$PY315" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX") or ".so")')"
-          PYO3_PYTHON="$PY315" cargo build --release -p v16-py
-          test -f target/release/lib_v16.so
-          cp target/release/lib_v16.so "python/v16/_v16${EXT_SUFFIX}"
+      - uses: ./.github/actions/setup-v16
 
       - name: Sparse shallow checkout of CPython v3.15.3 Lib/test
         run: |
@@ -74,10 +52,12 @@ jobs:
             args+=(--modules "$MODULES")
           fi
           rc=0
-          PYTHONPATH=python uv run --no-sync python tests/test_stdlib_diff.py "${args[@]}" || rc=$?
+          uv run --no-sync python tools/gate.py --lane stdlib --no-sync -- "${args[@]}" || rc=$?
           if [ -f "$REPORT_PATH" ]; then
             python3 - "$REPORT_PATH" >> "$GITHUB_STEP_SUMMARY" <<'PY'
-          import json, sys
+          import json
+          import sys
+
           data = json.load(open(sys.argv[1], encoding="utf-8"))
           m1 = data["mode1"]
           print("### Layer B — Real Stdlib & CPython 3.15 `Lib/test` Differential")

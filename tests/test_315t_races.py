@@ -13,6 +13,8 @@ import types
 import unittest
 from typing import Any
 
+from _witness import assert_native_witness
+
 
 def _load_v16() -> Any:
     name = os.environ.get("V16_MODULE", "").strip()
@@ -22,14 +24,6 @@ def _load_v16() -> Any:
 
 
 _V16 = _load_v16()
-
-
-def assert_native_witness(tc: unittest.TestCase, info: dict[str, Any], *, label: str = "") -> None:
-    prefix = f"{label}: " if label else ""
-    tc.assertIs(info.get("compiled"), True, f"{prefix}not compiled: {info}")
-    tc.assertGreater(info.get("native_ok_returns", 0), 0, f"{prefix}zero native_ok_returns: {info}")
-    tc.assertEqual(info.get("stock_fallbacks", -1), 0, f"{prefix}nonzero stock_fallbacks: {info}")
-    tc.assertEqual(info.get("deopt_exits", -1), 0, f"{prefix}nonzero deopt_exits: {info}")
 
 
 class TestFreeThreadedRaces(unittest.TestCase):

@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: MIT
+name: Setup V16
+description: Install uv, pinned Rust toolchain with Cargo cache, optional Clang, and synced V16 environment.
+
+inputs:
+  python-version:
+    description: Python interpreter version for uv sync/install (empty to skip Python setup)
+    required: false
+    default: "3.15"
+  toolchain:
+    description: Rust toolchain to install
+    required: false
+    default: "1.100.1"
+  components:
+    description: Comma-separated rustup components
+    required: false
+    default: "clippy, rustfmt"
+  targets:
+    description: Comma-separated rustup cross-compilation targets
+    required: false
+    default: ""
+  sync:
+    description: Whether to run `uv sync --locked --no-editable`
+    required: false
+    default: "true"
+  install-clang:
+    description: Whether to install Clang on Linux runners
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - uses: astral-sh/setup-uv@v5
+      with:
+        enable-cache: true
+
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ inputs.toolchain }}
+        components: ${{ inputs.components }}
+        targets: ${{ inputs.targets }}
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: ${{ inputs.toolchain }}-${{ inputs.python-version }}
+        cache-on-failure: true
+
+    - name: Install Clang (Linux)
+      if: runner.os == 'Linux' && inputs.install-clang == 'true'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends clang
+
+    - name: Sync locked V16 environment (maturin build)
+      if: inputs.sync == 'true'
+      shell: bash
+      env:
+        CC: clang
+        TMPDIR: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+        uv sync --locked --no-editable --python "${{ inputs.python-version }}"
+
+    - name: Install Python interpreter (no sync)
+      if: inputs.sync != 'true' && inputs.python-version != ''
+      shell: bash
+      run: |
+        set -euo pipefail
+        uv python install "${{ inputs.python-version }}"

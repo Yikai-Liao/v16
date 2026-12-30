@@ -7,7 +7,6 @@ trusted_files = [
   "bench/**",
   "conformance/**",
   "policy.toml",
-  "package.json",
   "tests/**",
   "tools/**",
 ]
@@ -17,16 +16,17 @@ spdx = "MIT"
 include = [
   "policy.toml",
   "rust-toolchain.toml",
+  "clippy.toml",
   "crates/**/*.rs",
   "crates/*/c_island/**/*.c",
   "crates/*/c_island/**/*.h",
   "bench/**/*.py",
-  "bench/cpp/**/*.cpp",
   "bench/**/catalog.toml",
   "bench/plans/*.toml",
   "python/v16/**/*.py",
   "tests/**/*.py",
   "tools/**/*.py",
+  ".github/actions/**/*.yml",
   ".github/workflows/*.yml",
 ]
 exclude = [
@@ -40,8 +40,11 @@ exclude = [
 "CLAUDE.md" = "AGENTS.md"
 
 [pins]
-bun_package_manager = true
 uv_lock = true
+
+[arch_review_triggers]
+warn_file_lines = 600
+warn_file_bytes = 28672
 
 [code]
 core = [
@@ -87,7 +90,7 @@ files = [
   "tests/**/*.py",
 ]
 forbid_patterns = ["/opt/homebrew", "/Users/", "/home/", "ctypes\\.CDLL"]
-reason = "All Python environments and native extensions must be managed portably via uv and the pure-stdlib PEP 517 Rust backend without machine-local paths or raw ctypes.CDLL dlopen hacks."
+reason = "All Python environments and native extensions must be managed portably via uv and maturin without machine-local paths or raw ctypes.CDLL dlopen hacks."
 
 [[boundaries]]
 name = "py-build-core-island-only-c"

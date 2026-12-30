@@ -13,8 +13,9 @@
 - Zero ornamental code: every pass, op, hook, or module needs a live Python witness.
 - Real-world truth over micro-toys: credit native execution only via per-function `v16.inspect(fn)` (`native_ok_returns > 0`, `stock_fallbacks == 0`, `deopt_exits == 0`); zero silent fallbacks.
 - General passes only; no magic ceilings, peepholes, or name heuristics.
-- Buy-before-build: reuse crates unless flamegraph justifies custom code; judge by paired speedup vs Core SLOC (`tools/repo_guard.py --sloc`).
+- Buy-before-build: reuse crates unless flamegraph justifies custom code; judge by paired speedup vs Core SLOC (`tools/repo_guard.py --sloc`). Never raise `max_core_sloc` preemptively (only after global simplification + cross-family review proves necessity), and never line-golf or use `#[rustfmt::skip]` to game SLOC (`rustfmt.toml` + `cargo fmt --check` enforced).
 - Follow [docs/design/engine.md](docs/design/engine.md) for Rust crate boundaries, `pyo3`/C11-island isolation, and naming (no `v16_` macro prefixes; one `py3XX.c` per CPython minor version).
+- PR-only workflow: never commit or push directly to `main`; every change lands via a feature branch + GitHub PR with green PR CI.
 - Never edit `policy.toml`, `bench/**`, `tests/**`, `tools/**`, or `.github/**` in opt PRs. Refactors set `ratchet_mode="refactor"` + non-empty `phase` in `bench/ratchet.json`; never skip benchmarks.
 - Small vertical slices, 64-bit only: ship live-witness slices per commit (no big-bang dumps); 64-bit targets only.
 - Overlapping review & CI ratchet: 2+ cross-family, multi-size, full-scope reviews per slice; every bug adds test + CI class detector.
@@ -22,12 +23,9 @@
 ## Local Gates
 
 ```sh
-.venv/bin/python tools/repo_guard.py
-.venv/bin/python tools/gate_mutation_check.py
-PYO3_PYTHON=.venv/bin/python cargo clippy --workspace --all-targets -- -D warnings && PYO3_PYTHON=.venv/bin/python cargo test --workspace
-PYO3_PYTHON=.venv/bin/python cargo build --release -p v16-py
-PYTHONPATH=python .venv/bin/python tests/test_anticheat.py
-PYTHONPATH=python .venv/bin/python bench/tools/honest_leaderboard.py --quick --check-ratchet bench/ratchet.json
+uv run python tools/gate.py                  # quick lane: lock, repo_guard, fmt, clippy, cargo test, sync, live witness suites
+uv run python tools/gate.py --lane pr        # full PR parity: quick + mutation check + anticheat + fuzzer + stdlib + leaderboard
+uv run python tools/gate.py --lane wheel     # isolated wheel build + /tmp install verification (env -u PYTHONPATH)
 ```
 
 Single authority: link [docs/README.md](docs/README.md), never duplicate.

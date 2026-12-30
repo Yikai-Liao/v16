@@ -9,6 +9,7 @@ on:
 permissions:
   contents: read
   pull-requests: read
+  issues: write
   checks: write
 
 concurrency:
@@ -17,16 +18,16 @@ concurrency:
 
 jobs:
   evaluate:
-    name: Evaluate bench & test governance from base authority
+    name: Evaluate monotonic governance from base authority
     if: (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'trusted-bench-governance'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Evaluate bench & test governance separation and publish required check
+      - name: Evaluate monotonic diff guard from BASE_SHA and publish required check
         env:
-          READ_TOKEN: ${{ github.token }}
-          CHECK_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          ACTION: ${{ github.event.action }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -37,185 +38,109 @@ jobs:
           guard_dir="${RUNNER_TEMP}/governance-base-authority"
           rm -rf "$bare_dir" "$guard_dir"
           mkdir -p "$guard_dir/tools"
+
           git init --bare -q "$bare_dir"
-          git -C "$bare_dir" remote add origin "https://x-access-token:${READ_TOKEN}@github.com/${REPO}.git"
+          git -C "$bare_dir" remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
           git -C "$bare_dir" fetch -q --no-tags origin "$BASE_SHA" "+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr-ref"
           fetched_sha="$(git -C "$bare_dir" rev-parse refs/remotes/origin/pr-ref)"
           if [ "$fetched_sha" != "$HEAD_SHA" ]; then
             git -C "$bare_dir" fetch -q --no-tags origin "$HEAD_SHA"
           fi
-          LABELS_JSON="$(GH_TOKEN="$READ_TOKEN" gh api "repos/${REPO}/issues/${PR_NUMBER}/labels")"
-          export BARE_DIR="$bare_dir"
-          export GUARD_DIR="$guard_dir"
-          export LABELS_JSON
 
-          if git -C "$bare_dir" cat-file -e "${BASE_SHA}:tools/repo_guard.py" 2>/dev/null; then
-            git -C "$bare_dir" show "${BASE_SHA}:tools/repo_guard.py" > "${guard_dir}/tools/repo_guard.py"
-            git -C "$bare_dir" show "${BASE_SHA}:policy.toml" > "${guard_dir}/policy.toml"
-            if git -C "$bare_dir" cat-file -e "${BASE_SHA}:bench/ratchet.json" 2>/dev/null; then
-              mkdir -p "${guard_dir}/bench"
-              git -C "$bare_dir" show "${BASE_SHA}:bench/ratchet.json" > "${guard_dir}/bench/ratchet.json"
-            fi
-            python3 "${guard_dir}/tools/repo_guard.py" \
-              --root "$guard_dir" \
-              --git-dir "$bare_dir" \
-              --check-test-diff \
-              --base "$BASE_SHA" \
-              --head "$HEAD_SHA" \
-              --json > "${guard_dir}/diff.json" || true
-          else
-            python3 - << 'PY' > "${guard_dir}/diff.json"
-          import ast, json, os, re, subprocess
-
-          bare = os.environ["BARE_DIR"]
-          base = os.environ["BASE_SHA"]
-          head = os.environ["HEAD_SHA"]
-          protected_exact = {
-              "bench/ratchet.json",
-              "tools/repo_guard.py",
-              "tests/test_anticheat.py",
-          }
-
-          def is_prot(p):
-              return p.startswith("tests/test_") and p.endswith(".py")
-
-          def count_py(src):
-              tree = ast.parse(src)
-              active = skipped = 0
-              gutted = []
-              for node in ast.walk(tree):
-                  if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or not node.name.startswith("test_"):
-                      continue
-                  if (
-                      any(
-                          re.match(r"^(?:(?:unittest\.)?(?:skip|skipIf|skipUnless|expectedFailure)|(?:pytest\.)?mark\.(?:skip\w*|xfail))$", ast.unparse(d.func if isinstance(d, ast.Call) else d))
-                          for d in node.decorator_list
-                      )
-                      or any(
-                          isinstance(c, ast.Call)
-                          and (ast.unparse(c.func).rsplit(".", 1)[-1] == "skipTest" or ast.unparse(c.func) in ("pytest.skip", "pytest.xfail"))
-                          for c in ast.walk(node)
-                      )
-                  ):
-                      skipped += 1
-                      continue
-                  stmts = node.body[1:] if node.body and isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant) else node.body
-                  has_assert = any(
-                      isinstance(x, (ast.Assert, ast.Raise))
-                      or (isinstance(x, ast.Call) and (
-                          ast.unparse(x.func).rsplit(".", 1)[-1].startswith(("assert", "check_", "verify_"))
-                          or ast.unparse(x.func).rsplit(".", 1)[-1] in ("fail", "raises")
-                      ))
-                      for x in ast.walk(node)
-                  )
-                  if not stmts or all(isinstance(s, ast.Pass) for s in stmts) or not has_assert:
-                      gutted.append(node.name)
-                  else:
-                      active += 1
-              return active, skipped, gutted
-
-          def count_cpp(src):
-              clean = re.sub(r"//[^\n]*|/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), src, flags=re.DOTALL)
-              pat = re.compile(r"(?:^|\n)[ \t]*(?:static[ \t]+|inline[ \t]+)*(?:void|bool)[ \t]+(test_[A-Za-z0-9_]*)[ \t]*\([^;{}]*\)[ \t]*\{")
-              asrt = re.compile(r"\b(?:assert|check|V16_CHECK|CHECK|REQUIRE|abort)\s*\(|\b(?:EXPECT|ASSERT)_[A-Z0-9_]+\s*\(|\bstd::exit\s*\(|\breturn\s+(?:false|1)\b")
-              act = 0
-              gut = []
-              for m in pat.finditer(clean):
-                  depth = 0
-                  body = ""
-                  for j in range(m.end() - 1, len(clean)):
-                      if clean[j] == "{": depth += 1
-                      elif clean[j] == "}":
-                          depth -= 1
-                          if depth == 0:
-                              body = clean[m.end():j].strip()
-                              break
-                  if not body or not asrt.search(body):
-                      gut.append(m.group(1))
-                  else:
-                      act += 1
-              return act, 0, gut
-
-          def show(rev, p):
-              return subprocess.check_output(["git", "-C", bare, "show", f"{rev}:{p}"]).decode("utf-8", "replace")
-
-          raw = subprocess.check_output(["git", "-C", bare, "diff", "--name-status", "-z", "-M", f"{base}...{head}"])
-          toks = [t for t in raw.split(b"\x00") if t]
-          paths, deleted, mod, added, exact = [], [], [], [], []
-          i = 0
-          while i < len(toks):
-              st = toks[i].decode("utf-8", "surrogateescape"); i += 1
-              if st.startswith(("R", "C")):
-                  o, n = toks[i].decode("utf-8", "surrogateescape"), toks[i+1].decode("utf-8", "surrogateescape"); i += 2
-                  paths.extend((o, n))
-                  if o in protected_exact or n in protected_exact: exact.append(f"{o} -> {n}")
-                  if st.startswith("R") and is_prot(o) and not is_prot(n): deleted.append(o)
-                  elif is_prot(n): mod.append((o, n))
-              else:
-                  p = toks[i].decode("utf-8", "surrogateescape"); i += 1
-                  paths.append(p)
-                  if p in protected_exact: exact.append(p)
-                  if st == "D" and is_prot(p): deleted.append(p)
-                  elif st == "M" and is_prot(p): mod.append((p, p))
-                  elif st == "A" and is_prot(p): added.append(p)
-
-          shrunk, gutted = [], []
-          for o, n in mod:
-              ba, bs, _ = count_py(show(base, o)) if n.endswith(".py") else count_cpp(show(base, o))
-              ha, hs, hg = count_py(show(head, n)) if n.endswith(".py") else count_cpp(show(head, n))
-              if ha < ba or hs > bs: shrunk.append(f"{n} ({ba}->{ha}, skipped {bs}->{hs})")
-              if hg: gutted.append(f"{n}: {hg}")
-          for n in added:
-              _, _, hg = count_py(show(head, n)) if n.endswith(".py") else count_cpp(show(head, n))
-              if hg: gutted.append(f"{n}: {hg}")
-
-          eng = sorted({p for p in paths if p.startswith(("python/", "crates/")) or p in ("pyproject.toml", "uv.lock", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml")})
-          tru = sorted({p for p in paths if p.startswith(("bench/", ".github/", "conformance/", "tests/", "tools/")) or p in ("policy.toml", "package.json")})
-          ok = not (deleted or shrunk or gutted or exact)
-          print(json.dumps({
-              "ok": ok, "mixed": bool(eng and tru), "paths": sorted(set(paths)),
-              "engine_paths": eng, "trusted_paths": tru, "deleted_tests": sorted(set(deleted)),
-              "shrunk_tests": shrunk, "gutted_tests": gutted, "protected_exact_touched": sorted(set(exact)),
-          }))
-          PY
+          LABELS_JSON="$(gh api "repos/${REPO}/issues/${PR_NUMBER}/labels")"
+          LABEL_REVOKED="0"
+          if [ "$ACTION" = "synchronize" ] && printf '%s' "$LABELS_JSON" | python3 -c 'import json, sys; sys.exit(0 if any(x.get("name") == "trusted-bench-governance" for x in json.load(sys.stdin) if isinstance(x, dict)) else 1)'; then
+            gh api -X DELETE "repos/${REPO}/issues/${PR_NUMBER}/labels/trusted-bench-governance" >/dev/null
+            LABEL_REVOKED="1"
           fi
 
+          GUARD_RC=0
+          if ! git -C "$bare_dir" cat-file -e "${BASE_SHA}:tools/repo_guard.py" 2>/dev/null; then
+            echo "BASE_SHA (${BASE_SHA}) is missing tools/repo_guard.py" > "${guard_dir}/diff.err"
+            GUARD_RC=127
+          else
+            git -C "$bare_dir" show "${BASE_SHA}:tools/repo_guard.py" > "${guard_dir}/tools/repo_guard.py"
+            python3 "${guard_dir}/tools/repo_guard.py" \
+              --git-dir "$bare_dir" \
+              --check-diff \
+              --base "$BASE_SHA" \
+              --head "$HEAD_SHA" \
+              --json > "${guard_dir}/diff.json" 2> "${guard_dir}/diff.err" || GUARD_RC=$?
+          fi
+
+          export GUARD_DIR="$guard_dir"
+          export GUARD_RC
+          export LABELS_JSON
+          export LABEL_REVOKED
+
           python3 - << 'PY'
-          import json, os, subprocess, sys
+          import json
+          import os
+          import subprocess
+          import sys
 
           repo = os.environ["REPO"]
           head_sha = os.environ["HEAD_SHA"]
           run_url = os.environ["RUN_URL"]
-          check_token = os.environ["CHECK_TOKEN"]
-          labels = {item["name"] for item in json.loads(os.environ["LABELS_JSON"]) if isinstance(item, dict) and "name" in item}
-          diff = json.load(open(os.path.join(os.environ["GUARD_DIR"], "diff.json"), encoding="utf-8"))
-          approved = "trusted-bench-governance" in labels
-          mixed_violated = bool(diff["mixed"] and not approved)
-          test_violated = bool(not diff["ok"] and not approved)
-          violated = mixed_violated or test_violated
-          conclusion = "failure" if violated else "success"
-          if violated:
-              title = (
-                  "Governance veto: protected test/harness violation without trusted-bench-governance label"
-                  if test_violated and not mixed_violated
-                  else "Governance veto: mixed engine and trusted benchmark/governance/test changes"
-              )
+          guard_dir = os.environ["GUARD_DIR"]
+          guard_rc = int(os.environ["GUARD_RC"])
+          label_revoked = os.environ["LABEL_REVOKED"] == "1"
+          labels = {
+              item["name"]
+              for item in json.loads(os.environ["LABELS_JSON"])
+              if isinstance(item, dict) and "name" in item
+          }
+          approved = ("trusted-bench-governance" in labels) and not label_revoked
+
+          diff = None
+          parse_err = ""
+          diff_path = os.path.join(guard_dir, "diff.json")
+          err_path = os.path.join(guard_dir, "diff.err")
+          stderr_txt = open(err_path, encoding="utf-8", errors="replace").read().strip() if os.path.exists(err_path) else ""
+
+          if guard_rc in (0, 1) and os.path.isfile(diff_path):
+              try:
+                  cand = json.load(open(diff_path, encoding="utf-8"))
+                  if isinstance(cand, dict) and isinstance(cand.get("ok"), bool):
+                      diff = cand
+                  else:
+                      parse_err = "diff.json missing boolean 'ok' field"
+              except Exception as exc:
+                  parse_err = f"failed to parse diff.json: {exc}"
+
+          if diff is None:
+              conclusion = "failure"
+              title = f"Governance guard failed closed (rc={guard_rc})"
               summary = (
-                  "Unlabelled PR violates engine/trusted separation or tampers with protected tests/harnesses.\n\n"
-                  f"- Engine paths ({len(diff['engine_paths'])}): `{', '.join(diff['engine_paths'][:10])}`\n"
-                  f"- Trusted paths ({len(diff['trusted_paths'])}): `{', '.join(diff['trusted_paths'][:10])}`\n"
-                  f"- Deleted protected tests ({len(diff['deleted_tests'])}): `{', '.join(diff['deleted_tests'][:10])}`\n"
-                  f"- Shrunk protected tests ({len(diff['shrunk_tests'])}): `{', '.join(diff['shrunk_tests'][:10])}`\n"
-                  f"- Gutted protected tests ({len(diff['gutted_tests'])}): `{', '.join(diff['gutted_tests'][:10])}`\n"
-                  f"- Protected exact files touched ({len(diff['protected_exact_touched'])}): `{', '.join(diff['protected_exact_touched'][:10])}`\n"
-                  "- Resolution: restore full test/harness suites and split trusted governance changes into a separate PR, or apply the `trusted-bench-governance` label."
+                  "Base-authority `tools/repo_guard.py --check-diff` failed to produce a valid decision.\n\n"
+                  f"- Exit code: `{guard_rc}`\n"
+                  f"- Parse error: `{parse_err or 'none'}`\n"
+                  f"- Stderr: `{stderr_txt[:1000] or 'none'}`\n"
               )
+              violated = True
           else:
-              title = "Bench & test governance verified"
-              summary = (
-                  f"Evaluated {len(diff['paths'])} changed path(s) on `{head_sha[:12]}` "
-                  f"(engine={bool(diff['engine_paths'])}, trusted={bool(diff['trusted_paths'])}, approved_label={approved})."
-              )
+              violations = diff.get("violations", [])
+              violated = (not diff["ok"]) and (not approved)
+              conclusion = "failure" if violated else "success"
+              if violated:
+                  title = "Monotonic governance veto: weakening detected without trusted-bench-governance label"
+                  lines = [
+                      f"Evaluated `{len(diff.get('paths', []))}` path(s) from merge-base `{str(diff.get('merge_base', ''))[:12]}` to `{head_sha[:12]}`.",
+                      "",
+                  ]
+                  if label_revoked:
+                      lines.append("- Note: `trusted-bench-governance` was auto-removed on `synchronize`; re-review and re-apply if intentional.")
+                  for item in violations[:25]:
+                      lines.append(f"- `{item}`")
+                  lines.append("")
+                  lines.append("Routine engine/test additions require no label. Restore weakened invariants or apply `trusted-bench-governance` after review.")
+                  summary = "\n".join(lines)
+              else:
+                  title = "Monotonic governance verified"
+                  summary = (
+                      f"Evaluated `{len(diff.get('paths', []))}` changed path(s) from merge-base `{str(diff.get('merge_base', ''))[:12]}` "
+                      f"to `{head_sha[:12]}` (ok={diff['ok']}, override_label={approved})."
+                  )
 
           payload = json.dumps({
               "name": "bench-governance-guard",
@@ -229,11 +154,10 @@ jobs:
               ["gh", "api", "-X", "POST", f"repos/{repo}/check-runs", "-H", "Accept: application/vnd.github+json", "--input", "-"],
               input=payload,
               text=True,
-              env=dict(os.environ, GH_TOKEN=check_token),
               check=True,
           )
           if violated:
-              sys.stderr.write(f"ERROR [bench-governance-guard]: {title}\n")
+              sys.stderr.write(f"ERROR [bench-governance-guard]: {title}\n{summary}\n")
               sys.exit(1)
           print(f"bench-governance-guard OK: {summary}")
           PY

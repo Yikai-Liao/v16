@@ -60,7 +60,7 @@ class TestRustSlice0(unittest.TestCase):
         self.assertEqual(res, 2**63)
         self.assertIs(type(res), int)
         info = _v16.inspect(ovf_add)
-        self.assertTrue(info["compiled"])
+        self.assertTrue(info["compiled"])  # COMPILE_ONLY: intentional i64 overflow deopt test
         self.assertGreaterEqual(info["deopt_exits"], 1)
 
     def test_bool_float_fallback_and_refcount_invariance(self) -> None:

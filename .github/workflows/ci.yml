@@ -15,21 +15,23 @@ jobs:
   governance:
     permissions:
       contents: read
-    uses: Yikai-Liao/foundry/.github/workflows/governance.yml@main
+    uses: Yikai-Liao/foundry/.github/workflows/governance.yml@acaf981d66fa571a19eafc53df8b1619063279ec
 
   scope:
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
-      run_tests: ${{ steps.classify.outputs.run_tests }}
-      run_engine: ${{ steps.classify.outputs.run_engine }}
+      run_rust: ${{ steps.classify.outputs.run_rust }}
+      run_py: ${{ steps.classify.outputs.run_py }}
+      run_bench: ${{ steps.classify.outputs.run_bench }}
+      run_docs_only: ${{ steps.classify.outputs.run_docs_only }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Classify changed paths for CI & dual-ABI benchmark routing
+      - name: Classify changed paths via tools/repo_guard.py
         id: classify
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -38,65 +40,19 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" != "pull_request" ]; then
-            echo "run_tests=true" >> "$GITHUB_OUTPUT"
-            echo "run_engine=true" >> "$GITHUB_OUTPUT"
+            echo "run_rust=true" >> "$GITHUB_OUTPUT"
+            echo "run_py=true" >> "$GITHUB_OUTPUT"
+            echo "run_bench=true" >> "$GITHUB_OUTPUT"
+            echo "run_docs_only=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-
-          python3 - << 'PY' >> "$GITHUB_OUTPUT"
-          import os, subprocess
-
-          base = os.environ["BASE_SHA"]
-          head_sha = os.environ["HEAD_SHA"]
-          raw = subprocess.check_output(
-              ["git", "diff", "--name-status", "-z", "-M", f"{base}...{head_sha}"]
-          )
-          tokens = raw.split(b"\x00")
-          if tokens and tokens[-1] == b"":
-              tokens.pop()
-
-          paths = []
-          idx = 0
-          n = len(tokens)
-          while idx < n:
-              status = tokens[idx].decode("utf-8", "surrogateescape")
-              idx += 1
-              if status.startswith(("R", "C")):
-                  if idx + 1 >= n:
-                      raise RuntimeError(f"Truncated rename/copy diff record for {status}")
-                  paths.append(tokens[idx].decode("utf-8", "surrogateescape"))
-                  paths.append(tokens[idx + 1].decode("utf-8", "surrogateescape"))
-                  idx += 2
-              elif status:
-                  if idx >= n:
-                      raise RuntimeError(f"Truncated diff record for {status}")
-                  paths.append(tokens[idx].decode("utf-8", "surrogateescape"))
-                  idx += 1
-
-          touches_engine = any(
-              p.startswith(("python/", "crates/"))
-              or p in ("pyproject.toml", "uv.lock", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
-              for p in paths
-          )
-
-          def is_doc_only(path: str) -> bool:
-              if path.startswith(("docs/proposals/", "docs/design/", "conformance/")):
-                  return False
-              if path.startswith("docs/") and path.endswith(".md"):
-                  return True
-              if "/" not in path and path.endswith(".md") and path not in ("AGENTS.md", "CLAUDE.md", ".agentic-review.md"):
-                  return True
-              return False
-
-          only_docs = bool(paths) and all(is_doc_only(p) for p in paths)
-          run_tests = not only_docs
-          print(f"run_tests={'true' if run_tests else 'false'}")
-          print(f"run_engine={'true' if touches_engine else 'false'}")
-          PY
+          python3 tools/repo_guard.py --classify-diff --base "$BASE_SHA" --head "$HEAD_SHA" \
+            | python3 -c 'import json, sys; d = json.load(sys.stdin); print("\n".join(f"{k}={str(bool(d[k])).lower()}" for k in ("run_rust", "run_py", "run_bench", "run_docs_only")))' \
+            >> "$GITHUB_OUTPUT"
 
   test:
     needs: [scope]
-    if: needs.scope.outputs.run_tests == 'true'
+    if: needs.scope.outputs.run_py == 'true'
     permissions:
       contents: read
     strategy:
@@ -113,53 +69,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-      - name: Install Clang (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang
-      - name: Offline repo governance & mutation self-check
-        run: |
-          python3 tools/repo_guard.py
-          python3 tools/gate_mutation_check.py
-      - name: Build pure-Rust v16 & run Python 3.15 + anti-cheat + benchmark gates
-        env:
-          CC: clang
-          TMPDIR: ${{ runner.temp }}
+      - uses: ./.github/actions/setup-v16
+      - name: Run PR verification and isolated wheel gates
         run: |
           set -euo pipefail
-          rustup toolchain install 1.100.1 --profile minimal
-          rustup default 1.100.1
-          uv sync --locked --no-editable
-          PY315="$(uv run --no-sync python -c 'import sys; print(sys.executable)')"
-          EXT_SUFFIX="$("$PY315" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX") or ".so")')"
-          PYO3_PYTHON="$PY315" cargo build --release -p v16-py
-          if [ -f target/release/lib_v16.so ]; then
-            cp target/release/lib_v16.so "python/v16/_v16${EXT_SUFFIX}"
-          elif [ -f target/release/lib_v16.dylib ]; then
-            cp target/release/lib_v16.dylib "python/v16/_v16${EXT_SUFFIX}"
-          else
-            echo "ERROR: lib_v16 shared library not found in target/release" >&2
-            exit 1
-          fi
-          export PYTHONPATH=python
-          uv run --no-sync python tests/test_anticheat.py
-          uv run --no-sync python tests/test_diff_fuzzer.py
-          uv run --no-sync python tests/test_stdlib_diff.py
-          uv run --no-sync python bench/tools/adversarial_canary.py
-          if [ "${RUNNER_OS}" = "Linux" ]; then
-            uv run --no-sync python bench/tools/zero_tax_veto.py
-          else
-            uv run --no-sync python bench/tools/zero_tax_veto.py --dry-run
-          fi
-          uv run --no-sync python bench/tools/honest_leaderboard.py --quick --check-ratchet bench/ratchet.json
+          uv run --no-sync python tools/gate.py --lane pr --no-sync
+          uv run --no-sync python tools/gate.py --lane wheel
 
   test-315t:
     needs: [scope]
-    if: needs.scope.outputs.run_tests == 'true'
+    if: needs.scope.outputs.run_py == 'true'
     permissions:
       contents: read
     name: Linux (x86_64, Python 3.15t free-threaded)
@@ -168,34 +87,20 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: ./.github/actions/setup-v16
         with:
-          enable-cache: true
-      - name: Install Clang
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang
-      - name: Build pure-Rust v16 under 3.15t & run free-threaded race suite
+          python-version: "3.15t"
+      - name: Run free-threaded quick and anti-cheat gates
         env:
-          CC: clang
-          TMPDIR: ${{ runner.temp }}
+          V16_REQUIRE_FREE_THREADED: "1"
         run: |
           set -euo pipefail
-          rustup toolchain install 1.100.1 --profile minimal
-          rustup default 1.100.1
-          uv sync --locked --no-editable --python 3.15t
-          PY315T="$(uv run --no-sync python -c 'import sys; print(sys.executable)')"
-          EXT_SUFFIX="$("$PY315T" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX") or ".so")')"
-          PYO3_PYTHON="$PY315T" cargo build --release -p v16-py
-          test -f target/release/lib_v16.so
-          cp target/release/lib_v16.so "python/v16/_v16${EXT_SUFFIX}"
-          export PYTHONPATH=python
-          V16_REQUIRE_FREE_THREADED=1 uv run --no-sync python tests/test_315t_races.py
-          uv run --no-sync python tests/test_anticheat.py
+          uv run --no-sync python tools/gate.py --lane quick --no-sync
+          env -u PYTHONPATH uv run --no-sync python tests/test_anticheat.py
 
   rust-safety-gates:
     needs: [scope]
-    if: needs.scope.outputs.run_tests == 'true'
+    if: needs.scope.outputs.run_rust == 'true'
     permissions:
       contents: read
     strategy:
@@ -212,84 +117,18 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: ./.github/actions/setup-v16
         with:
-          enable-cache: true
-      - name: Install gcc & clang (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc clang
-      - name: C11 py3*.c island dual-compiler zero-warning & symbol check
+          targets: riscv64gc-unknown-linux-gnu
+      - name: Run Rust safety, live quick, and RISC-V cross-compilation gates
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          islands=(crates/v16-py/c_island/py3*.c)
-          if [ "${#islands[@]}" -eq 0 ]; then
-            echo "ERROR: no crates/v16-py/c_island/py3*.c files found" >&2
-            exit 1
-          fi
-          check_syms() {
-            local obj="$1"
-            local bad
-            bad="$(nm -g --defined-only "$obj" | awk 'NF>=3 {sym=$3; sub(/^_/, "", sym); if (sym !~ /^v16_/) print sym}')"
-            if [ -n "$bad" ]; then
-              echo "ERROR: non-v16_* exported symbol(s) in $obj: $bad" >&2
-              exit 1
-            fi
-          }
-          for ISLAND in "${islands[@]}"; do
-            base="$(basename "$ISLAND" .c)"
-            minor="${base#py}"
-            py_base="${minor:0:1}.${minor:1}"
-            py_vers=("$py_base")
-            if [ "${minor:1}" -ge 13 ]; then
-              py_vers+=("${py_base}t")
-            fi
-            for pyver in "${py_vers[@]}"; do
-              uv python install "$pyver"
-              PY_INC="$(uv run --no-project --python "$pyver" python -c 'import sysconfig; print(sysconfig.get_path("include"))')"
-              clang -std=c11 -Wall -Wextra -Werror -fPIC -DPy_BUILD_CORE=1 -Icrates/v16-py/c_island -I"$PY_INC" -c "$ISLAND" -o "${RUNNER_TEMP}/${base}_${pyver}_clang.o"
-              check_syms "${RUNNER_TEMP}/${base}_${pyver}_clang.o"
-              if [ "${RUNNER_OS}" = "Linux" ]; then
-                gcc -std=c11 -Wall -Wextra -Werror -fPIC -DPy_BUILD_CORE=1 -Icrates/v16-py/c_island -I"$PY_INC" -c "$ISLAND" -o "${RUNNER_TEMP}/${base}_${pyver}_gcc.o"
-                check_syms "${RUNNER_TEMP}/${base}_${pyver}_gcc.o"
-              fi
-            done
-          done
-      - name: Install pinned Rust toolchain & run fmt, clippy, cross-check, and live _v16 suites
-        run: |
-          set -euo pipefail
-          rustup toolchain install 1.100.1 --profile minimal --component clippy --component rustfmt
-          rustup default 1.100.1
-          rustup target add riscv64gc-unknown-linux-gnu
-          rustc --version
-          uv python install 3.15
-          PY315="$(uv python find 3.15)"
-          EXT_SUFFIX="$("$PY315" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX") or ".so")')"
-          export PYO3_PYTHON="$PY315"
-          cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
-          cargo check --target riscv64gc-unknown-linux-gnu -p v16-macros -p v16-ir -p v16-codegen
-          cargo build --release -p v16-py
-          if [ -f target/release/lib_v16.so ]; then
-            cp target/release/lib_v16.so "python/v16/_v16${EXT_SUFFIX}"
-          elif [ -f target/release/lib_v16.dylib ]; then
-            cp target/release/lib_v16.dylib "python/v16/_v16${EXT_SUFFIX}"
-          else
-            echo "ERROR: lib_v16 shared library not found in target/release" >&2
-            exit 1
-          fi
-          export PYTHONPATH=python
-          PYTHONMALLOC=debug "$PY315" tests/test_rust_slice0.py
-          PYTHONMALLOC=debug "$PY315" tests/test_rust_slice1.py
-          PYTHONMALLOC=debug "$PY315" tests/test_lifecycle_uaf.py
-          "$PY315" tests/test_contract_honesty.py
+          uv run --no-sync python tools/gate.py --lane quick --no-sync
+          uv run --no-sync python tools/gate.py --lane cross
 
   rust-miri-strict-provenance:
     needs: [scope]
-    if: needs.scope.outputs.run_tests == 'true'
+    if: needs.scope.outputs.run_rust == 'true'
     permissions:
       contents: read
     name: Rust Miri Strict Provenance (Linux x86_64)
@@ -298,17 +137,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Run Miri strict-provenance on pure-Rust crates
-        env:
-          MIRIFLAGS: "-Zmiri-strict-provenance"
-          PROPTEST_CASES: "16"
-        run: |
-          set -euo pipefail
-          rustup toolchain install nightly --profile minimal --component miri --component rust-src
-          cargo +nightly miri test -p v16-macros
-          cargo +nightly miri test -p v16-ir
-          cargo +nightly miri test -p v16-codegen --test codegen_verify -- orthogonal_basis_metadata_and_decoded_cmp_pred_mnemonics verify_graph_rejects_invalid_cfgs
-          cargo +nightly miri test -p v16-codepool --lib -- eh_frame_uses_dwarf_v1_and_terminator
+      - uses: ./.github/actions/setup-v16
+        with:
+          python-version: ""
+          toolchain: nightly
+          components: "miri, rust-src"
+          sync: "false"
+          install-clang: "false"
+      - name: Run Miri strict-provenance gate
+        run: python3 tools/gate.py --lane miri
 
   ci-ok:
     if: always()
@@ -322,43 +159,47 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           GOV_RESULT: ${{ needs.governance.result }}
           SCOPE_RESULT: ${{ needs.scope.result }}
-          RUN_TESTS: ${{ needs.scope.outputs.run_tests }}
-          RUN_ENGINE: ${{ needs.scope.outputs.run_engine }}
+          RUN_RUST: ${{ needs.scope.outputs.run_rust }}
+          RUN_PY: ${{ needs.scope.outputs.run_py }}
+          RUN_BENCH: ${{ needs.scope.outputs.run_bench }}
           TEST_RESULT: ${{ needs.test.result }}
           TEST_315T_RESULT: ${{ needs.test-315t.result }}
           RUST_SAFETY_RESULT: ${{ needs.rust-safety-gates.result }}
           RUST_MIRI_RESULT: ${{ needs.rust-miri-strict-provenance.result }}
           BENCH_315: ${{ needs.pr-benchmarks-py315.result }}
           BENCH_315T: ${{ needs.pr-benchmarks-py315t.result }}
-          ALLOW_CUTOVER: ${{ contains(github.event.pull_request.labels.*.name, 'allow-cutover-regression') }}
         run: |
-          echo "governance=$GOV_RESULT scope=$SCOPE_RESULT run_tests=$RUN_TESTS run_engine=$RUN_ENGINE test=$TEST_RESULT test315t=$TEST_315T_RESULT rust_safety=$RUST_SAFETY_RESULT rust_miri=$RUST_MIRI_RESULT bench315=$BENCH_315 bench315t=$BENCH_315T allow_cutover=$ALLOW_CUTOVER"
+          set -euo pipefail
+          echo "governance=$GOV_RESULT scope=$SCOPE_RESULT run_rust=$RUN_RUST run_py=$RUN_PY run_bench=$RUN_BENCH test=$TEST_RESULT test315t=$TEST_315T_RESULT rust_safety=$RUST_SAFETY_RESULT rust_miri=$RUST_MIRI_RESULT bench315=$BENCH_315 bench315t=$BENCH_315T"
           test "$GOV_RESULT" = "success"
           test "$SCOPE_RESULT" = "success"
-          if [ "$RUN_TESTS" = "true" ]; then
+          if [ "$RUN_PY" = "true" ]; then
             test "$TEST_RESULT" = "success"
             test "$TEST_315T_RESULT" = "success"
-            test "$RUST_SAFETY_RESULT" = "success"
-            test "$RUST_MIRI_RESULT" = "success"
           else
             test "$TEST_RESULT" = "skipped"
             test "$TEST_315T_RESULT" = "skipped"
+          fi
+          if [ "$RUN_RUST" = "true" ]; then
+            test "$RUST_SAFETY_RESULT" = "success"
+            test "$RUST_MIRI_RESULT" = "success"
+          else
             test "$RUST_SAFETY_RESULT" = "skipped"
             test "$RUST_MIRI_RESULT" = "skipped"
           fi
-          if [ "$EVENT_NAME" = "pull_request" ] && [ "$RUN_ENGINE" = "true" ] && [ "$ALLOW_CUTOVER" != "true" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$RUN_BENCH" = "true" ]; then
             test "$BENCH_315" = "success"
             test "$BENCH_315T" = "success"
           fi
 
   pr-benchmarks-py315:
-    if: github.event_name == 'pull_request' && needs.scope.outputs.run_engine == 'true'
+    if: github.event_name == 'pull_request' && needs.scope.outputs.run_bench == 'true'
     needs: [governance, scope]
     permissions:
       contents: write
       checks: write
       pull-requests: write
-    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@main
+    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@acaf981d66fa571a19eafc53df8b1619063279ec
     with:
       runner: ubuntu-24.04-arm
       language: py315
@@ -368,13 +209,13 @@ jobs:
       apt-packages: util-linux
 
   pr-benchmarks-py315t:
-    if: github.event_name == 'pull_request' && needs.scope.outputs.run_engine == 'true'
+    if: github.event_name == 'pull_request' && needs.scope.outputs.run_bench == 'true'
     needs: [governance, scope]
     permissions:
       contents: write
       checks: write
       pull-requests: write
-    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@main
+    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@acaf981d66fa571a19eafc53df8b1619063279ec
     with:
       runner: ubuntu-24.04-arm
       language: py315t
@@ -388,7 +229,7 @@ jobs:
     needs: [governance, scope]
     permissions:
       contents: write
-    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@main
+    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@acaf981d66fa571a19eafc53df8b1619063279ec
     with:
       runner: ubuntu-24.04-arm
       language: py315
@@ -403,7 +244,7 @@ jobs:
     needs: [governance, scope]
     permissions:
       contents: write
-    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@main
+    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@acaf981d66fa571a19eafc53df8b1619063279ec
     with:
       runner: ubuntu-24.04-arm
       language: py315t

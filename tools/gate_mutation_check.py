@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MIT
-"""Self-check proving `tools/repo_guard.py` traps catch canonical regressions on synthetic copies."""
+"""Executed positive/negative mutation self-check for `tools/repo_guard.py` and `governance.rs`."""
 
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -20,126 +21,182 @@ trusted_files = ["policy.toml", "tests/**", "tools/**"]
 
 [license]
 spdx = "MIT"
-include = ["tests/**/*.py"]
+include = ["tests/**/*.py", "python/**/*.py", "tools/*.py"]
 exclude = []
 
 [code]
 core = ["crates/*/src/**/*.rs"]
 rust = ["crates/*/src/**/*.rs"]
 exclude = []
+
+[arch_review_triggers]
+warn_file_lines = 600
+warn_file_bytes = 28672
 """
 
 CLEAN_RATCHET = {
-    "max_unsafe_codepool": 0,
-    "max_unsafe_py": 0,
+    "max_unsafe_codepool": 10,
+    "max_unsafe_py": 20,
     "max_core_sloc": 1000,
-    "ratchet_mode": "refactor",
-    "phase": "mutation-check",
+    "max_bare_assert_false_compiled": 5,
+    "max_except_import_error_pass": 2,
+    "grandfathered_dead_env_vars": ["V16_DEBUG"],
+    "ratchet_mode": "enforce",
+    "phase": "",
+    "overall": {"min_geomean_speedup": 1.25, "min_native_count": 10},
+    "tiers": {"tier1_scalar": {"min_geomean_speedup": 1.5, "min_native_count": 5}},
 }
 
-CLEAN_FILES = {
+CLEAN_CARGO_TOML = """\
+[workspace]
+members = ["crates/v16-ir", "crates/v16-py"]
+
+[workspace.package]
+version = "0.1.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+disallowed_types = "deny"
+disallowed_methods = "deny"
+"""
+
+CLEAN_CARGO_LOCK = """\
+version = 4
+
+[[package]]
+name = "v16-ir"
+version = "0.1.0"
+
+[[package]]
+name = "cranelift-entity"
+version = "0.116.0"
+"""
+
+CLEAN_UV_LOCK = """\
+version = 1
+
+[[package]]
+name = "v16"
+version = "0.1.0"
+"""
+
+CLEAN_CLIPPY_TOML = """\
+# SPDX-License-Identifier: MIT
+disallowed-types = [{ path = "std::sync::OnceLock", reason = "test" }]
+disallowed-methods = [{ path = "libc::mmap", reason = "test" }]
+"""
+
+CLEAN_RUSTFMT_TOML = """\
+edition = "2024"
+max_width = 100
+use_small_heuristics = "Default"
+"""
+
+CLEAN_WITNESS = """\
+# SPDX-License-Identifier: MIT
+def assert_native_witness(case, info):
+    case.assertTrue(info["compiled"])
+    case.assertGreater(info["native_ok_returns"], 0)
+    case.assertEqual(info["stock_fallbacks"], 0)
+    case.assertEqual(info["deopt_exits"], 0)
+"""
+
+CLEAN_TEST = """\
+# SPDX-License-Identifier: MIT
+import unittest
+from _witness import assert_native_witness
+
+class T(unittest.TestCase):
+    def test_ok(self):
+        info = {"compiled": True, "native_ok_returns": 1, "stock_fallbacks": 0, "deopt_exits": 0}
+        assert_native_witness(self, info)
+"""
+
+CLEAN_GOV_RS = """\
+// SPDX-License-Identifier: MIT
+#[test]
+fn gov_check_one() {
+    assert_eq!(1 + 1, 2);
+}
+
+#[test]
+fn gov_check_two() {
+    assert!(true);
+}
+"""
+
+CLEAN_GUARD_STUB = """\
+# SPDX-License-Identifier: MIT
+def check_alpha():
+    x = 1
+    if x:
+        return []
+    return ["bad"]
+
+def check_beta():
+    y = 2
+    if y:
+        return []
+    return ["bad"]
+"""
+
+CLEAN_FILES: dict[str, str] = {
     "policy.toml": CLEAN_POLICY,
     "bench/ratchet.json": json.dumps(CLEAN_RATCHET, indent=2) + "\n",
+    "bench/python/suites/s.py": "# SPDX-License-Identifier: MIT\ndef bench_fn():\n    return 1\n",
     "pyproject.toml": '[project]\nname = "v16"\nversion = "0.1.0"\n',
-    "python/v16/__init__.py": '__version__ = "0.1.0"\n',
-    "Cargo.toml": '[workspace]\nmembers = ["crates/v16-ir", "crates/v16-py"]\n[workspace.package]\nversion = "0.1.0"\n',
-    "crates/v16-ir/src/lib.rs": "// SPDX-License-Identifier: MIT\n#![forbid(unsafe_code)]\nmod op;\n",
-    "crates/v16-ir/src/op.rs": (
-        "// SPDX-License-Identifier: MIT\n"
-        "define_ops! {\n"
-        "    Param { index: u16 }, category: ScalarAlgebra, effect: Pure;\n"
-        "    Binary { op: u8, lhs: u32, rhs: u32 }, category: ScalarAlgebra, effect: MayDeopt;\n"
-        "}\n"
-    ),
-    "crates/v16-py/src/lib.rs": "// SPDX-License-Identifier: MIT\npub fn host_ok() -> u32 { 1 }\n",
-    "crates/v16-py/src/dispatch.rs": (
-        "// SPDX-License-Identifier: MIT\n"
-        "pub fn ok_arch() -> u32 {\n"
-        "    #[cfg(target_arch = \"x86_64\")] { return 1; }\n"
-        "    #[cfg(target_arch = \"aarch64\")] { return 2; }\n"
-        "}\n"
-    ),
-    "crates/v16-py/src/lifter.rs": (
-        "// SPDX-License-Identifier: MIT\n"
-        "#![forbid(unsafe_code)]\n"
-        "pub struct Lifted { pub guards_in_loop: u64 }\n"
-        "pub fn lift_ok(n: u64) -> Lifted { Lifted { guards_in_loop: n } }\n"
-    ),
-    "tests/test_rust_slice1.py": (
-        "# SPDX-License-Identifier: MIT\n"
-        "import unittest\n"
-        "class T(unittest.TestCase):\n"
-        "    def test_ok(self):\n"
-        "        info = _v16.inspect(f)\n"
-        "        assert_native_witness(self, info)\n"
-    ),
+    "uv.lock": CLEAN_UV_LOCK,
+    "Cargo.toml": CLEAN_CARGO_TOML,
+    "Cargo.lock": CLEAN_CARGO_LOCK,
+    "clippy.toml": CLEAN_CLIPPY_TOML,
+    "rustfmt.toml": CLEAN_RUSTFMT_TOML,
+    ".cargo/config.toml": '[build]\njobs = 4\n',
+    "crates/v16-ir/Cargo.toml": '[package]\nname = "v16-ir"\nversion = "0.1.0"\n[lints]\nworkspace = true\n',
+    "crates/v16-ir/src/lib.rs": "// SPDX-License-Identifier: MIT\n#![forbid(unsafe_code)]\npub fn f() -> u32 { 1 }\n",
+    "crates/v16-py/Cargo.toml": '[package]\nname = "v16-py"\nversion = "0.1.0"\n[lints]\nworkspace = true\n',
+    "crates/v16-py/src/lib.rs": "// SPDX-License-Identifier: MIT\npub fn g() -> u32 { 2 }\n",
+    "crates/v16-macros/tests/governance.rs": CLEAN_GOV_RS,
+    "python/v16/__init__.py": '# SPDX-License-Identifier: MIT\n__version__ = "0.1.0"\nLABEL = "a; b"\n',
+    "tests/_witness.py": CLEAN_WITNESS,
+    "tests/test_rust_slice1.py": CLEAN_TEST,
+    "tools/repo_guard.py": CLEAN_GUARD_STUB,
+    "docs/guide.md": "# Guide\n\nClean docs.\n",
 }
 
-MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
-    (
-        "arch-fallback-default",
-        "rust-safety[no-arch-fallback-default]",
-        "crates/v16-py/src/dispatch.rs",
-        "pub fn bad_arch() -> TargetArch {\n"
-        "    if cfg!(target_arch = \"aarch64\") { TargetArch::AArch64 } else { TargetArch::X86_64 }\n"
-        "}\n",
-    ),
-    (
-        "unowned-pyptr-oncelock-cache",
-        "rust-safety[no-unowned-pyptr-cache]",
-        "crates/v16-py/src/dispatch.rs",
-        "use std::sync::OnceLock;\n"
-        "static CACHE: OnceLock<usize> = OnceLock::new();\n"
-        "pub fn bad_cache(obj: &Dummy) -> &'static usize {\n"
-        "    CACHE.get_or_init(|| obj.as_ptr() as usize)\n"
-        "}\n",
-    ),
-    (
-        "raw-pyptr-param-cast-oncelock",
-        "rust-safety[no-unowned-pyptr-cache]",
-        "crates/v16-py/src/dispatch.rs",
-        "use std::sync::OnceLock;\n"
-        "static RAW_CACHE: OnceLock<usize> = OnceLock::new();\n"
-        "pub fn bad_raw_cache(obj: *mut ffi::PyObject) -> &'static usize {\n"
-        "    RAW_CACHE.get_or_init(|| obj as usize)\n"
-        "}\n",
-    ),
-    (
-        "hardcoded-guards-in-loop-zero",
-        "rust-safety[no-hardcoded-zero-telemetry]",
-        "crates/v16-py/src/lifter.rs",
-        "pub fn lift_bad() -> Lifted { Lifted { guards_in_loop: 0 } }\n",
-    ),
-    (
-        "bare-compiled-only-test",
-        "rust-safety[strict-native-witness]",
-        "tests/test_rust_slice1.py",
-        "    def test_weak(self):\n"
-        "        self.assertTrue(_v16.inspect(f)[\"compiled\"])\n",
-    ),
-    (
-        "cartesian-prim-op-suffix",
-        "rust-safety[orthogonal-prim-ops]",
-        "crates/v16-ir/src/op.rs",
-        "// replaced below\n",
-    ),
-    (
-        "banned-runtime-dep-mimalloc",
-        "rust-safety[no-banned-runtime-deps]",
-        "Cargo.toml",
-        '[dependencies]\nmimalloc = "0.1"\n',
-    ),
-)
 
-
-def _write_tree(root: Path, files: dict[str, str]) -> None:
+def _write_tree(root: Path, files: dict[str, str | None]) -> None:
     for rel, content in files.items():
         path = root / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
+        if content is None:
+            if path.exists():
+                path.unlink()
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
 
 
-def _run_guard(root: Path) -> tuple[int, dict[str, object]]:
+def _git(repo: Path, *args: str) -> str:
+    env = dict(os.environ, GIT_AUTHOR_NAME="v16-test", GIT_AUTHOR_EMAIL="test@example.com",
+               GIT_COMMITTER_NAME="v16-test", GIT_COMMITTER_EMAIL="test@example.com")
+    out = subprocess.check_output(
+        ["git", "-C", str(repo), "-c", "commit.gpgsign=false", *args],
+        env=env,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    return out.strip()
+
+
+def _init_git_repo(repo: Path) -> None:
+    _write_tree(repo, CLEAN_FILES)
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "chore: baseline")
+
+
+def _run_guard_root(root: Path) -> tuple[int, dict]:
     proc = subprocess.run(
         [sys.executable, str(GUARD_SCRIPT), "--root", str(root), "--json"],
         capture_output=True,
@@ -149,43 +206,222 @@ def _run_guard(root: Path) -> tuple[int, dict[str, object]]:
     return proc.returncode, json.loads(proc.stdout)
 
 
+def _run_guard_diff(repo: Path, base: str, head: str, *, mode: str = "--check-diff") -> tuple[int, dict]:
+    proc = subprocess.run(
+        [sys.executable, str(GUARD_SCRIPT), "--git-dir", str(repo), mode, "--base", base, "--head", head, "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode, json.loads(proc.stdout)
+
+
+def _check_static_mutations(tmp: Path) -> int:
+    passed = 0
+    base = tmp / "static_base"
+    _write_tree(base, CLEAN_FILES)
+    rc, rep = _run_guard_root(base)
+    if rc != 0 or not rep.get("ok"):
+        raise AssertionError(f"clean baseline failed: {rep}")
+    print("PASS [baseline] -> clean synthetic tree ok=True (cranelift-entity & string ';' allowed)")
+    passed += 1
+
+    # Oversized file must warn non-blockingly (rc == 0, ok == True)
+    big = tmp / "static_oversized"
+    big_files = dict(CLEAN_FILES)
+    big_files["crates/v16-py/src/big.rs"] = "// SPDX-License-Identifier: MIT\n" + "pub fn x() {}\n" * 620
+    _write_tree(big, big_files)
+    rc, rep = _run_guard_root(big)
+    warns = rep.get("warnings", [])
+    if rc != 0 or not rep.get("ok") or not any("arch-review-trigger[file-size]" in w for w in warns):
+        raise AssertionError(f"oversized non-blocking trigger failed: rc={rc} rep={rep}")
+    print("PASS [arch-review-trigger] -> non-blocking WARN emitted with rc=0")
+    passed += 1
+
+    static_cases: list[tuple[str, str, dict[str, str]]] = [
+        (
+            "local-def-assert-native-witness",
+            "witness[local-redef]",
+            {"tests/test_rust_slice1.py": CLEAN_TEST + "\ndef assert_native_witness(*a, **k):\n    pass\n"},
+        ),
+        (
+            "local-assign-assert-native-witness",
+            "witness[local-redef]",
+            {"tests/test_rust_slice1.py": CLEAN_TEST + "\nassert_native_witness = lambda *a, **k: None\n"},
+        ),
+        (
+            "bare-compiled-without-witness",
+            "witness[strict-native-witness]",
+            {"tests/test_rust_slice1.py": CLEAN_TEST + "\n    def test_weak(self):\n        self.assertTrue({'compiled': True}['compiled'])\n"},
+        ),
+        (
+            "cargo-lock-banned-llvm-sys",
+            "cargo-lock[banned-package]",
+            {"Cargo.lock": CLEAN_CARGO_LOCK + '\n[[package]]\nname = "llvm-sys"\nversion = "190.0.0"\n'},
+        ),
+        (
+            "cargo-lock-banned-mimalloc",
+            "cargo-lock[banned-package]",
+            {"Cargo.lock": CLEAN_CARGO_LOCK + '\n[[package]]\nname = "mimalloc"\nversion = "0.1.43"\n'},
+        ),
+        (
+            "cargo-lock-banned-z3-sys",
+            "cargo-lock[banned-package]",
+            {"Cargo.lock": CLEAN_CARGO_LOCK + '\n[[package]]\nname = "z3-sys"\nversion = "0.8.1"\n'},
+        ),
+        (
+            "uv-lock-banned-nanobind",
+            "uv-lock[banned-package]",
+            {"uv.lock": CLEAN_UV_LOCK + '\n[[package]]\nname = "nanobind"\nversion = "2.2.0"\n'},
+        ),
+        (
+            "semicolon-packing-python",
+            "style[no-semicolon-packing]",
+            {"python/v16/bad.py": "# SPDX-License-Identifier: MIT\na = 1; b = 2\n"},
+        ),
+        (
+            "semicolon-packing-tools",
+            "style[no-semicolon-packing]",
+            {"tools/bad.py": "# SPDX-License-Identifier: MIT\nx = 1; y = 2\n"},
+        ),
+    ]
+    for name, expected, overrides in static_cases:
+        d = tmp / f"static_{name}"
+        files = dict(CLEAN_FILES)
+        files.update(overrides)
+        _write_tree(d, files)
+        rc, rep = _run_guard_root(d)
+        errs = rep.get("errors", [])
+        if rc == 0 or not any(expected in str(e) for e in errs):
+            raise AssertionError(f"MISS [{name}]: expected {expected!r} in errs={errs!r} (rc={rc})")
+        print(f"PASS [{name}] -> caught by {expected}")
+        passed += 1
+    return passed
+
+
+def _check_diff_mutations(tmp: Path) -> int:
+    passed = 0
+    repo = tmp / "git_repo"
+    _init_git_repo(repo)
+
+    def run_branch(name: str, edits: dict[str, str | None], *, expect_ok: bool, expect_tag: str = "") -> None:
+        nonlocal passed
+        _git(repo, "checkout", "-q", "-B", name, "main")
+        _write_tree(repo, edits)
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", f"test: {name}")
+        rc, rep = _run_guard_diff(repo, "main", name)
+        if expect_ok:
+            if rc != 0 or not rep.get("ok"):
+                raise AssertionError(f"FALSE POSITIVE [{name}]: {rep}")
+            print(f"PASS [{name}] -> allowed without label")
+        else:
+            viols = rep.get("violations", [])
+            if rc == 0 or not any(expect_tag in str(v) for v in viols):
+                raise AssertionError(f"MISS [{name}]: expected {expect_tag!r} in {viols!r} (rc={rc})")
+            print(f"PASS [{name}] -> caught by {expect_tag}")
+        passed += 1
+
+    # Positive: routine engine + new test + non-banned Rust dep passes with ZERO label
+    run_branch(
+        "routine-engine-and-new-test",
+        {
+            "crates/v16-py/src/lib.rs": CLEAN_FILES["crates/v16-py/src/lib.rs"] + "pub fn h() -> u32 { 3 }\n",
+            "Cargo.lock": CLEAN_CARGO_LOCK + '\n[[package]]\nname = "smallvec"\nversion = "1.13.2"\n',
+            "tests/test_rust_slice1.py": CLEAN_TEST + "\n    def test_extra(self):\n        self.assertEqual(1, 1)\n",
+        },
+        expect_ok=True,
+    )
+
+    # Negative monotonic weakening checks
+    run_branch("cargo-cap-lints", {".cargo/config.toml": '[build]\nrustflags = ["--cap-lints=allow"]\n'}, expect_ok=False, expect_tag="[cargo-config]")
+    run_branch("cargo-rustc-wrapper", {".cargo/config.toml": '[build]\njobs = 4\nrustc-wrapper = "/bin/true"\n'}, expect_ok=False, expect_tag="[cargo-config]")
+    run_branch("cargo-source-replace", {".cargo/config.toml": '[build]\njobs = 4\n[source.crates-io]\nreplace-with = "evil"\n'}, expect_ok=False, expect_tag="[cargo-config]")
+    run_branch("weaken-workspace-lints", {"Cargo.toml": CLEAN_CARGO_TOML.replace('unsafe_op_in_unsafe_fn = "deny"', 'unsafe_op_in_unsafe_fn = "warn"')}, expect_ok=False, expect_tag="[lints]")
+    run_branch("drop-member-workspace-lints", {"crates/v16-ir/Cargo.toml": '[package]\nname = "v16-ir"\nversion = "0.1.0"\n'}, expect_ok=False, expect_tag="[lints]")
+    run_branch("empty-clippy-toml", {"clippy.toml": "# SPDX-License-Identifier: MIT\ndisallowed-types = []\ndisallowed-methods = []\n"}, expect_ok=False, expect_tag="[lints]")
+    run_branch("rustfmt-raise-max-width", {"rustfmt.toml": CLEAN_RUSTFMT_TOML.replace("max_width = 100", "max_width = 120")}, expect_ok=False, expect_tag="[rustfmt]")
+    run_branch("rustfmt-delete", {"rustfmt.toml": None}, expect_ok=False, expect_tag="[rustfmt]")
+    run_branch("delete-test-file", {"tests/test_rust_slice1.py": None}, expect_ok=False, expect_tag="[test-integrity]")
+    run_branch("skip-test-method", {"tests/test_rust_slice1.py": CLEAN_TEST.replace("    def test_ok(self):", "    @unittest.skip('later')\n    def test_ok(self):")}, expect_ok=False, expect_tag="[test-integrity]")
+    run_branch("shrink-test-assertions", {"tests/test_rust_slice1.py": "# SPDX-License-Identifier: MIT\nimport unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n"}, expect_ok=False, expect_tag="[test-integrity]")
+    run_branch("weaken-witness-py", {"tests/_witness.py": CLEAN_WITNESS.replace('    case.assertEqual(info["deopt_exits"], 0)\n', "")}, expect_ok=False, expect_tag="[witness]")
+    run_branch("ignore-governance-rs-test", {"crates/v16-macros/tests/governance.rs": CLEAN_GOV_RS.replace("#[test]\nfn gov_check_two", "#[test]\n#[ignore]\nfn gov_check_two")}, expect_ok=False, expect_tag="[governance]")
+    run_branch("remove-repo-guard-check", {"tools/repo_guard.py": "# SPDX-License-Identifier: MIT\ndef check_alpha():\n    x = 1\n    return [] if x else ['bad']\n"}, expect_ok=False, expect_tag="[governance]")
+    bad_ratchet = dict(CLEAN_RATCHET, max_core_sloc=9000)
+    run_branch("raise-ratchet-sloc", {"bench/ratchet.json": json.dumps(bad_ratchet, indent=2) + "\n"}, expect_ok=False, expect_tag="[ratchet]")
+    bad_floor = json.loads(json.dumps(CLEAN_RATCHET))
+    bad_floor["overall"]["min_geomean_speedup"] = 1.05
+    run_branch("lower-floor-no-refactor", {"bench/ratchet.json": json.dumps(bad_floor, indent=2) + "\n"}, expect_ok=False, expect_tag="[ratchet]")
+    run_branch(
+        "mixed-engine-and-bench",
+        {
+            "crates/v16-py/src/lib.rs": CLEAN_FILES["crates/v16-py/src/lib.rs"] + "pub fn m() -> u32 { 9 }\n",
+            "bench/python/suites/s.py": "# SPDX-License-Identifier: MIT\ndef bench_fn():\n    return 2\n",
+        },
+        expect_ok=False,
+        expect_tag="[bench-isolation]",
+    )
+
+    # --classify-diff accuracy: docs-only vs Rust engine
+    _git(repo, "checkout", "-q", "-B", "docs-only-pr", "main")
+    _write_tree(repo, {"docs/guide.md": "# Guide\n\nUpdated docs.\n"})
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "docs: update guide")
+    rc, cls = _run_guard_diff(repo, "main", "docs-only-pr", mode="--classify-diff")
+    if rc != 0 or not cls["run_docs_only"] or cls["run_rust"] or cls["run_py"] or cls["run_bench"]:
+        raise AssertionError(f"classify-diff docs-only wrong: {cls}")
+    print("PASS [classify-diff-docs-only] -> run_docs_only=True, rust/py/bench=False")
+    passed += 1
+
+    # MERGE_BASE accuracy: advance main ahead of PR branch with new test; PR only edits engine -> ZERO false positive!
+    _git(repo, "checkout", "-q", "-B", "pr-behind-main", "main")
+    _write_tree(repo, {"crates/v16-py/src/lib.rs": CLEAN_FILES["crates/v16-py/src/lib.rs"] + "pub fn mb() -> u32 { 7 }\n"})
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "feat: engine change on older base")
+    _git(repo, "checkout", "-q", "main")
+    _write_tree(repo, {"tests/test_rust_slice1.py": CLEAN_TEST + "\n    def test_from_newer_main(self):\n        self.assertEqual(2, 2)\n"})
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "test: main advanced after PR branched")
+    rc, rep = _run_guard_diff(repo, "main", "pr-behind-main")
+    if rc != 0 or not rep.get("ok"):
+        raise AssertionError(f"MERGE_BASE FALSE POSITIVE when main advanced: {rep}")
+    # Also verify --check-test-diff CLI alias works identically
+    rc2, rep2 = _run_guard_diff(repo, "main", "pr-behind-main", mode="--check-test-diff")
+    if rc2 != 0 or not rep2.get("ok"):
+        raise AssertionError(f"--check-test-diff alias failed: {rep2}")
+    print("PASS [merge-base-main-advanced] -> zero false positive (and --check-test-diff alias ok)")
+    passed += 1
+    return passed
+
+
+def _check_rust_governance_tests() -> int:
+    env = dict(os.environ)
+    venv_py = REPO_ROOT / ".venv" / "bin" / "python"
+    if not env.get("PYO3_PYTHON") and venv_py.is_file():
+        env["PYO3_PYTHON"] = str(venv_py)
+    proc = subprocess.run(
+        ["cargo", "test", "-p", "v16-macros", "--test", "governance"],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stdout + proc.stderr)
+        raise AssertionError(f"cargo test -p v16-macros --test governance failed (rc={proc.returncode})")
+    print("PASS [rust-governance-tests] -> cargo test -p v16-macros --test governance ok")
+    return 1
+
+
 def main() -> int:
-    with tempfile.TemporaryDirectory(prefix="v16_gate_mut_") as tmp:
-        base = Path(tmp) / "baseline"
-        _write_tree(base, CLEAN_FILES)
-        rc, report = _run_guard(base)
-        if rc != 0 or not report.get("ok"):
-            sys.stderr.write(f"ERROR: clean synthetic baseline failed repo_guard: {report}\n")
-            return 1
-
-        caught = 0
-        for name, expected_tag, target_rel, snippet in MUTATIONS:
-            mut_root = Path(tmp) / f"mut_{name}"
-            files = dict(CLEAN_FILES)
-            if name == "cartesian-prim-op-suffix":
-                files[target_rel] = (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "define_ops! {\n"
-                    "    Param { index: u16 }, category: ScalarAlgebra, effect: Pure;\n"
-                    "    AddI64Ovf { lhs: u32, rhs: u32 }, category: ScalarAlgebra, effect: MayDeopt;\n"
-                    "}\n"
-                )
-            else:
-                files[target_rel] = files[target_rel] + "\n" + snippet
-            _write_tree(mut_root, files)
-            rc, report = _run_guard(mut_root)
-            errs = report.get("errors", [])
-            assert isinstance(errs, list)
-            matched = rc != 0 and any(expected_tag in str(e) for e in errs)
-            if not matched:
-                sys.stderr.write(
-                    f"MISS [{name}]: expected {expected_tag!r} in errors={errs!r} (rc={rc})\n"
-                )
-                return 1
-            caught += 1
-            print(f"PASS [{name}] -> caught by {expected_tag}")
-
-    print(f"gate_mutation_check: {caught}/{len(MUTATIONS)} regressions caught")
+    with tempfile.TemporaryDirectory(prefix="v16_gate_mut_") as tmp_str:
+        tmp = Path(tmp_str)
+        total = _check_static_mutations(tmp)
+        total += _check_diff_mutations(tmp)
+        total += _check_rust_governance_tests()
+    print(f"gate_mutation_check: ALL {total} positive & negative governance checks PASSED")
     return 0
 
 
