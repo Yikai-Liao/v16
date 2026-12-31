@@ -7,17 +7,17 @@ on:
   workflow_dispatch:
     inputs:
       count:
-        description: 'Number of randomized AST cases to execute'
+        description: 'Number of randomized AST cases per shard'
         required: false
-        default: '50000'
+        default: '25000'
         type: string
       workers:
-        description: 'Worker processes (0 = auto)'
+        description: 'Worker processes per shard (0 = auto)'
         required: false
         default: '0'
         type: string
       seed:
-        description: 'Base seed override (empty = UTC YYYYMMDD rotating seed)'
+        description: 'Base decimal seed override (empty = UTC YYYYMMDD rotating seed)'
         required: false
         default: ''
         type: string
@@ -35,30 +35,88 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: nightly-fuzz
+  cancel-in-progress: false
+
 jobs:
-  nightly-fuzz:
-    name: Differential Fuzz (Linux x86_64)
+  activity-gate:
+    name: Check recent repository activity
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 5
+    outputs:
+      active: ${{ steps.check.outputs.active }}
+      base_seed: ${{ steps.check.outputs.base_seed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: .github
+      - name: Skip scheduled runs when main has been idle for 7+ days and derive run seed
+        id: check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_SEED: ${{ github.event.inputs.seed }}
+          IDLE_DAYS: '7'
+        run: |
+          set -euo pipefail
+          BASE_SEED="$(python3 - << 'PY'
+          import os, time
+          raw = os.environ.get("INPUT_SEED", "").strip()
+          if not raw:
+              print(int(time.strftime("%Y%m%d", time.gmtime())))
+          else:
+              val = int(raw, 10)
+              if val < 0:
+                  raise SystemExit("seed must be a non-negative base-10 integer")
+              print(val)
+          PY
+          )"
+          echo "base_seed=${BASE_SEED}" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" != "schedule" ]; then
+            echo "active=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          HEAD_TS="$(git show -s --format=%ct HEAD)"
+          NOW_TS="$(date -u +%s)"
+          AGE_DAYS="$(( (NOW_TS - HEAD_TS) / 86400 ))"
+          if [ "$AGE_DAYS" -ge "$IDLE_DAYS" ]; then
+            echo "active=false" >> "$GITHUB_OUTPUT"
+            printf '### Nightly Fuzz skipped (repository idle)\n- Latest commit on `main` is **%s days old** (threshold: %s days).\n- Trigger manually via `workflow_dispatch` to run anyway.\n' "$AGE_DAYS" "$IDLE_DAYS" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "active=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  nightly-fuzz:
+    needs: [activity-gate]
+    if: needs.activity-gate.outputs.active == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        shard: [0, 1, 2, 3]
+    name: Differential Fuzz (${{ matrix.os }}, shard ${{ matrix.shard }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-v16
-      - name: Run parallel differential fuzz campaign
+      - name: Run parallel differential fuzz shard
         env:
           INPUT_COUNT: ${{ github.event.inputs.count }}
           INPUT_WORKERS: ${{ github.event.inputs.workers }}
-          INPUT_SEED: ${{ github.event.inputs.seed }}
+          BASE_SEED: ${{ needs.activity-gate.outputs.base_seed }}
           INPUT_MAX_FAILURES: ${{ github.event.inputs.max_failures }}
           INPUT_PROFILES: ${{ github.event.inputs.profiles }}
+          SHARD: ${{ matrix.shard }}
+          ARCH_OFFSET: ${{ matrix.os == 'ubuntu-24.04-arm' && '10' || '0' }}
         run: |
           set -euo pipefail
-          SEED="${INPUT_SEED:-}"
-          if [ -z "$SEED" ]; then
-            SEED="$(date -u +%Y%m%d)"
-          fi
-          COUNT="${INPUT_COUNT:-50000}"
+          SEED="$(python3 -c 'import os; print(int(os.environ["BASE_SEED"], 10) * 100 + int(os.environ["ARCH_OFFSET"], 10) + int(os.environ["SHARD"], 10))')"
+          COUNT="${INPUT_COUNT:-25000}"
           WORKERS="${INPUT_WORKERS:-0}"
           MAX_FAILURES="${INPUT_MAX_FAILURES:-20}"
           PROFILES="${INPUT_PROFILES:-all}"
@@ -69,19 +127,24 @@ jobs:
             --max-failures "$MAX_FAILURES" \
             --profiles "$PROFILES" \
             --dedup \
-            --json-out fuzz-report.json
+            --json-out "fuzz-report-${SHARD}.json"
       - name: Write step summary
         if: always()
+        env:
+          SHARD: ${{ matrix.shard }}
+          RUNNER_OS_LABEL: ${{ matrix.os }}
         run: |
           set -euo pipefail
           python3 - << 'PY' >> "$GITHUB_STEP_SUMMARY"
           import json
           import os
 
-          path = "fuzz-report.json"
-          print("## Nightly Differential Fuzz Summary")
+          shard = os.environ["SHARD"]
+          os_label = os.environ["RUNNER_OS_LABEL"]
+          path = f"fuzz-report-{shard}.json"
+          print(f"## Nightly Differential Fuzz ({os_label}, shard {shard})")
           if not os.path.exists(path):
-              print("No `fuzz-report.json` was produced (build or setup failed before campaign completed).")
+              print("No report was produced (build or setup failed before campaign completed).")
               raise SystemExit(0)
 
           with open(path, encoding="utf-8") as fh:
@@ -102,18 +165,71 @@ jobs:
                       f"— repro: `{rec['repro']}` — {rec['detail']}"
                   )
           PY
-      - name: Run gate mutation self-check
+      - name: Run gate mutation self-check (shard 0 x86_64)
+        if: matrix.os == 'ubuntu-latest' && matrix.shard == 0
         run: uv run --no-sync python tools/gate_mutation_check.py
       - name: Upload fuzz report artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: nightly-fuzz-report
-          path: fuzz-report.json
+          name: nightly-fuzz-report-${{ matrix.os }}-shard-${{ matrix.shard }}
+          path: fuzz-report-${{ matrix.shard }}.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  nightly-forced-deopt-fuzz:
+    needs: [activity-gate]
+    if: needs.activity-gate.outputs.active == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    name: Forced-Deopt Fuzz (${{ matrix.os }}, V16_DEOPT_EVERY_N=7)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-v16
+      - name: Verify V16_DEOPT_EVERY_N=7 triggers forced deopts and run fuzz campaign
+        env:
+          BASE_SEED: ${{ needs.activity-gate.outputs.base_seed }}
+          ARCH_OFFSET: ${{ matrix.os == 'ubuntu-24.04-arm' && '10' || '0' }}
+          V16_DEOPT_EVERY_N: '7'
+        run: |
+          set -euo pipefail
+          uv run --no-sync python - << 'PY'
+          import v16
+          v16.enable(warmup=1)
+          def _probe(x: int) -> int:
+              return x * 3 + 1
+          for i in range(15):
+              assert _probe(i) == i * 3 + 1
+          st = v16.inspect(_probe)
+          assert st["deopt_exits"] >= 2 and st["native_calls"] >= 1, f"expected forced deopts + native hits under V16_DEOPT_EVERY_N=7, got {st}"
+          PY
+          SEED="$(python3 -c 'import os; print(int(os.environ["BASE_SEED"], 10) * 100 + 80 + int(os.environ["ARCH_OFFSET"], 10))')"
+          uv run --no-sync python tools/gate.py --lane fuzz --no-sync -- \
+            --seed "$SEED" \
+            --count 10000 \
+            --workers 0 \
+            --max-failures 20 \
+            --profiles all \
+            --dedup \
+            --json-out fuzz-deopt-report.json
+      - name: Upload forced-deopt fuzz report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-deopt-fuzz-report-${{ matrix.os }}
+          path: fuzz-deopt-report.json
           if-no-files-found: warn
           retention-days: 30
 
   rust-sanitizers:
+    needs: [activity-gate]
+    if: needs.activity-gate.outputs.active == 'true'
     name: Rust _v16 + py315.c ASan + UBSan (Linux x86_64)
     runs-on: ubuntu-latest
     timeout-minutes: 25
