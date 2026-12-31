@@ -19,9 +19,48 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  stdlib-diff:
-    name: Real stdlib & CPython 3.15 Lib/test differential
+  activity-gate:
+    name: Check recent repository activity
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      active: ${{ steps.check.outputs.active }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: .github
+      - name: Skip scheduled runs when main has been idle for 7+ days
+        id: check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IDLE_DAYS: '7'
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "schedule" ]; then
+            echo "active=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          HEAD_TS="$(git show -s --format=%ct HEAD)"
+          NOW_TS="$(date -u +%s)"
+          AGE_DAYS="$(( (NOW_TS - HEAD_TS) / 86400 ))"
+          if [ "$AGE_DAYS" -ge "$IDLE_DAYS" ]; then
+            echo "active=false" >> "$GITHUB_OUTPUT"
+            printf '### Stdlib Diff skipped (repository idle)\n- Latest commit on `main` is **%s days old** (threshold: %s days).\n- Trigger manually via `workflow_dispatch` to run anyway.\n' "$AGE_DAYS" "$IDLE_DAYS" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "active=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  stdlib-diff:
+    needs: [activity-gate]
+    if: needs.activity-gate.outputs.active == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    name: Real stdlib & CPython 3.15 Lib/test differential (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     permissions:
       contents: read
@@ -45,6 +84,7 @@ jobs:
           MODULES: ${{ inputs.modules || '' }}
           REPORT_PATH: ${{ runner.temp }}/stdlib-diff-report.json
           CPY_LIB_TEST: ${{ runner.temp }}/cpython-3.15.3/Lib/test
+          RUNNER_OS_LABEL: ${{ matrix.os }}
         run: |
           set -euo pipefail
           args=(--cpython-lib-test "$CPY_LIB_TEST" --json-out "$REPORT_PATH")
@@ -56,11 +96,13 @@ jobs:
           if [ -f "$REPORT_PATH" ]; then
             python3 - "$REPORT_PATH" >> "$GITHUB_STEP_SUMMARY" <<'PY'
           import json
+          import os
           import sys
 
           data = json.load(open(sys.argv[1], encoding="utf-8"))
           m1 = data["mode1"]
-          print("### Layer B — Real Stdlib & CPython 3.15 `Lib/test` Differential")
+          os_label = os.environ.get("RUNNER_OS_LABEL", "")
+          print(f"### Layer B — Real Stdlib & CPython 3.15 `Lib/test` Differential ({os_label})")
           print()
           print(f"- **Mode 1**: `{'PASS' if m1['ok'] else 'FAIL'}` | `v16_enabled={m1.get('v16_enabled')}` | compiled kernels: `{', '.join(m1.get('compiled_kernels', []))}`")
           print()
@@ -90,7 +132,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: stdlib-diff-report
+          name: stdlib-diff-report-${{ matrix.os }}
           path: ${{ runner.temp }}/stdlib-diff-report.json
           if-no-files-found: warn
           retention-days: 30

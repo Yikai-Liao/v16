@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: MIT
+//! Deterministic property, spill-telemetry, and host-oracle parity tests for dual-ISA codegen.
+
+use v16_codegen::{CompiledArtifact, TargetArch, compile_graph};
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use v16_codegen::{JitRuntime, LibmTable, STATUS_DEOPT, STATUS_OK};
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use v16_codepool::CodePool;
+use v16_ir::{BinaryOp, CmpPred, Math1, PrimGraph, Terminator, UnaryOp, ValType};
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use v16_ir::{EvalExit, EvalVal, Val, eval_reference};
+
+const ARCHES: [TargetArch; 2] = [TargetArch::X86_64, TargetArch::AArch64];
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn range(&mut self, upper: usize) -> usize {
+        (self.next() as usize) % upper
+    }
+}
+
+fn compile_dual_deterministic(g: &PrimGraph, label: &str) -> [CompiledArtifact; 2] {
+    let mut out = Vec::with_capacity(2);
+    for arch in ARCHES {
+        let a = compile_graph(g, arch).unwrap_or_else(|e| panic!("{label} ({arch:?}): {e}"));
+        let b = compile_graph(g, arch).unwrap_or_else(|e| panic!("{label} repeat ({arch:?}): {e}"));
+        assert!(
+            !a.code().is_empty(),
+            "{label} ({arch:?}) emitted empty code"
+        );
+        assert_eq!(
+            a.code(),
+            b.code(),
+            "{label} ({arch:?}) codegen not deterministic"
+        );
+        if arch == TargetArch::AArch64 {
+            assert_eq!(a.code().len() % 4, 0, "{label} AArch64 unaligned code");
+        }
+        out.push(a);
+    }
+    let mut it = out.into_iter();
+    [it.next().unwrap(), it.next().unwrap()]
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn assert_host_matches_oracle(
+    arts: &[CompiledArtifact; 2],
+    g: &PrimGraph,
+    args: &[Val],
+    label: &str,
+) {
+    let host = TargetArch::host().expect("supported 64-bit host");
+    let host_art = match host {
+        TargetArch::X86_64 => &arts[0],
+        TargetArch::AArch64 => &arts[1],
+    };
+    let pool = CodePool::new();
+    let unit = pool
+        .allocate(host_art.code(), host_art.prologue_cfi().cloned(), None)
+        .expect("seal code unit");
+    let eb = 0usize;
+    let tbl = LibmTable::default();
+    let rt = JitRuntime {
+        eval_breaker_ptr: &eb,
+        clean_eval_breaker: 0,
+        libm_table: &tbl,
+    };
+    let raw_args: Vec<u64> = args.iter().map(|v| v.to_bits()).collect();
+    let mut out_bits = [0xDEAD_BEEF_CAFE_BABEu64; 8];
+    // SAFETY: `unit` stays alive across the call and obeys the declared C ABI.
+    let f: extern "C" fn(*const u64, *const JitRuntime, *mut u64) -> i32 =
+        unsafe { std::mem::transmute(unit.rx_ptr()) };
+    let st = f(raw_args.as_ptr(), &rt, out_bits.as_mut_ptr());
+
+    match eval_reference(g, args, 10_000) {
+        Ok(eval_val) => {
+            assert_eq!(st, STATUS_OK, "{label}: expected STATUS_OK, got {st}");
+            let expected: Vec<Val> = match eval_val {
+                EvalVal::Single(v) => vec![v],
+                EvalVal::Tuple(vs) => vs.to_vec(),
+            };
+            for (i, exp) in expected.iter().enumerate() {
+                let got = Val::from_bits(exp.ty(), out_bits[i]);
+                match (*exp, got) {
+                    (Val::F64(e), Val::F64(a)) if e.is_nan() && a.is_nan() => {}
+                    _ => assert!(
+                        got.bit_eq(*exp),
+                        "{label}[{i}]: got={got:?} ({:#x}) exp={exp:?} ({:#x}) args={args:?}",
+                        out_bits[i],
+                        exp.to_bits()
+                    ),
+                }
+            }
+        }
+        Err(EvalExit::Deopt(_)) => {
+            assert_eq!(st, STATUS_DEOPT, "{label}: expected STATUS_DEOPT, got {st}");
+        }
+        Err(other) => panic!("{label}: unexpected eval_reference exit: {other:?}"),
+    }
+}
+
+#[test]
+fn regalloc_high_pressure_both_isas() {
+    let mut g = PrimGraph::new(vec![ValType::I64, ValType::F64]);
+    let entry = g.entry;
+    let x0 = g.param(entry, 0);
+    let f0 = g.param(entry, 1);
+
+    let mut ints = Vec::with_capacity(24);
+    for k in 0..24i64 {
+        let c = g.const_i64(entry, k + 3);
+        let v = g.binary(entry, BinaryOp::Add, x0, c);
+        ints.push(v);
+    }
+    let mut flts = Vec::with_capacity(20);
+    for k in 0..20usize {
+        let c = g.const_f64(entry, (k as f64) * 0.5 + 1.25);
+        let v = g.binary(entry, BinaryOp::Add, f0, c);
+        flts.push(v);
+    }
+
+    // Consume all 24 ints and 20 floats in reverse order so all remain live simultaneously.
+    let mut acc_i = ints[0];
+    for &v in ints.iter().skip(1).rev() {
+        acc_i = g.binary(entry, BinaryOp::Add, acc_i, v);
+    }
+    let mut acc_f = flts[0];
+    for &v in flts.iter().skip(1).rev() {
+        acc_f = g.binary(entry, BinaryOp::Add, acc_f, v);
+    }
+    g.set_term(entry, Terminator::ReturnTuple(vec![acc_i, acc_f].into()));
+
+    let arts = compile_dual_deterministic(&g, "high_pressure");
+    for art in &arts {
+        assert!(
+            art.spilled_vregs() > 0 && art.frame_bytes() > 0,
+            "high_pressure ({:?}) expected spills>0 and frame>0, got spills={} frame={}",
+            art.arch(),
+            art.spilled_vregs(),
+            art.frame_bytes()
+        );
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    for (x, y) in [(0i64, 0.0f64), (-7, 3.25), (1000, -0.5)] {
+        assert_host_matches_oracle(&arts, &g, &[Val::I64(x), Val::F64(y)], "high_pressure");
+    }
+}
+
+#[test]
+fn random_diamond_cfg_both_isas() {
+    let mut rng = SplitMix64(0x0016_C0DE_5EED_0001);
+    let ops = [BinaryOp::Add, BinaryOp::Sub, BinaryOp::Mul];
+    let preds = [
+        CmpPred::Lt,
+        CmpPred::Le,
+        CmpPred::Gt,
+        CmpPred::Ge,
+        CmpPred::Eq,
+        CmpPred::Ne,
+    ];
+
+    for case in 0..40usize {
+        let mut g = PrimGraph::new(vec![ValType::I64, ValType::I64, ValType::I64]);
+        let entry = g.entry;
+        let a = g.param(entry, 0);
+        let b = g.param(entry, 1);
+        let c = g.param(entry, 2);
+
+        let then_bb = g.add_block();
+        let else_bb = g.add_block();
+        let merge_bb = g.add_block();
+        let phi = g.add_block_param(merge_bb, ValType::I64);
+
+        let pred = preds[rng.range(preds.len())];
+        let cond = g.compare(entry, pred, a, b);
+        g.set_term(
+            entry,
+            Terminator::BranchIf {
+                cond,
+                then_bb,
+                then_args: vec![],
+                else_bb,
+                else_args: vec![],
+            },
+        );
+
+        let mut cur_t = a;
+        let mut cur_e = b;
+        let steps = 2 + rng.range(6);
+        for _ in 0..steps {
+            let op_t = ops[rng.range(ops.len())];
+            let op_e = ops[rng.range(ops.len())];
+            let rhs_t = match rng.range(3) {
+                0 => b,
+                1 => c,
+                _ => g.const_i64(then_bb, (rng.next() % 17) as i64 - 8),
+            };
+            let rhs_e = match rng.range(3) {
+                0 => a,
+                1 => c,
+                _ => g.const_i64(else_bb, (rng.next() % 17) as i64 - 8),
+            };
+            cur_t = g.binary(then_bb, op_t, cur_t, rhs_t);
+            cur_e = g.binary(else_bb, op_e, cur_e, rhs_e);
+        }
+
+        g.set_term(
+            then_bb,
+            Terminator::Jump {
+                target: merge_bb,
+                args: vec![cur_t],
+            },
+        );
+        g.set_term(
+            else_bb,
+            Terminator::Jump {
+                target: merge_bb,
+                args: vec![cur_e],
+            },
+        );
+
+        let out = g.binary(merge_bb, BinaryOp::Add, phi, c);
+        g.set_term(merge_bb, Terminator::Return(out));
+
+        let label = format!("diamond_{case}");
+        let arts = compile_dual_deterministic(&g, &label);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        for (va, vb, vc) in [(3i64, 5, 7), (5, 5, -2), (9, -4, 0)] {
+            assert_host_matches_oracle(
+                &arts,
+                &g,
+                &[Val::I64(va), Val::I64(vb), Val::I64(vc)],
+                &label,
+            );
+        }
+    }
+}
+
+#[test]
+fn float_int_edge_const_both_isas() {
+    // 1. Direct boundary literal encoding check (exact bit identity incl. -0.0, i64::MIN/MAX).
+    let mut lit_g = PrimGraph::new(vec![]);
+    let lit_entry = lit_g.entry;
+    let c_min = lit_g.const_i64(lit_entry, i64::MIN);
+    let c_max = lit_g.const_i64(lit_entry, i64::MAX);
+    let c_neg0 = lit_g.const_f64(lit_entry, -0.0_f64);
+    let c_sub = lit_g.const_f64(lit_entry, f64::MIN_POSITIVE);
+    let c_inf = lit_g.const_f64(lit_entry, f64::INFINITY);
+    let c_ninf = lit_g.const_f64(lit_entry, f64::NEG_INFINITY);
+    let c_nan = lit_g.const_f64(lit_entry, f64::NAN);
+    lit_g.set_term(
+        lit_entry,
+        Terminator::ReturnTuple(vec![c_min, c_max, c_neg0, c_sub, c_inf, c_ninf, c_nan].into()),
+    );
+    let lit_arts = compile_dual_deterministic(&lit_g, "edge_literals");
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    assert_host_matches_oracle(&lit_arts, &lit_g, &[], "edge_literals");
+
+    // 2. Separate arithmetic + unary math boundary check.
+    let mut g = PrimGraph::new(vec![ValType::I64, ValType::F64]);
+    let entry = g.entry;
+    let x = g.param(entry, 0);
+    let y = g.param(entry, 1);
+
+    let mut acc_i = x;
+    for val in [-1i64, 0, 1, 1i64 << 30, -(1i64 << 30)] {
+        let c = g.const_i64(entry, val);
+        acc_i = g.binary(entry, BinaryOp::Add, acc_i, c);
+    }
+
+    let mut acc_f = y;
+    for val in [-0.0_f64, 0.0_f64, f64::MIN_POSITIVE, 1.0e-308, 1.5] {
+        let c = g.const_f64(entry, val);
+        acc_f = g.binary(entry, BinaryOp::Add, acc_f, c);
+    }
+    let r1 = g.unary(entry, UnaryOp::Math(Math1::Fabs), acc_f);
+    let r2 = g.unary(entry, UnaryOp::Math(Math1::Sqrt), r1);
+    let r3 = g.unary(entry, UnaryOp::Math(Math1::Floor), r2);
+    let r4 = g.unary(entry, UnaryOp::Math(Math1::Ceil), r3);
+    g.set_term(entry, Terminator::ReturnTuple(vec![acc_i, r4].into()));
+
+    let arts = compile_dual_deterministic(&g, "edge_arith");
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    for (xi, yf) in [
+        (0i64, -0.0f64),
+        (42, f64::NAN),
+        (-99, f64::INFINITY),
+        (7, f64::NEG_INFINITY),
+        (1, 2.25),
+    ] {
+        assert_host_matches_oracle(&arts, &g, &[Val::I64(xi), Val::F64(yf)], "edge_arith");
+    }
+}
