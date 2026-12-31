@@ -143,6 +143,19 @@ impl Math2 {
     }
 }
 
+#[inline(always)]
+fn py_hypot_finish(h: f64, err: f64, u: f64) -> f64 {
+    const MANT_MASK: u64 = 0x000f_ffff_ffff_ffff;
+    let hu = h * u;
+    let hb = h.to_bits();
+    if (hb & MANT_MASK) == 0 || (err.abs() - hu).abs() <= hu * 1e-6 {
+        return py_hypot_refine(h, err);
+    }
+    let inc = u64::from(err < -hu);
+    let dec = u64::from(err > hu);
+    f64::from_bits(hb.wrapping_add(inc).wrapping_sub(dec))
+}
+
 /// Computes CPython-compatible `hypot` using Borges, “Algorithm 1014: An Improved
 /// Algorithm for hypot(a, b),” ACM Transactions on Mathematical Software 46(4), 2020.
 ///
@@ -153,7 +166,6 @@ impl Math2 {
 pub fn py_hypot_f64(x: f64, y: f64) -> f64 {
     const SMALL: f64 = f64::from_bits(0x23d0_0000_0000_0000); // 2^-450
     const BIG: f64 = f64::from_bits(0x5f30_0000_0000_0000); // 2^500
-    const MANT_MASK: u64 = 0x000f_ffff_ffff_ffff;
     let (ax, ay) = (x.abs(), y.abs());
     let (a, b) = if ax >= ay { (ax, ay) } else { (ay, ax) };
     if (SMALL..=BIG).contains(&a) && b >= 0.0 {
@@ -166,14 +178,7 @@ pub fn py_hypot_f64(x: f64, y: f64) -> f64 {
         let b_lo = b.mul_add(b, -b_sq);
         let r_ab = ((a_sq - s) + b_sq) + (a_lo + b_lo);
         let err = h.mul_add(h, -s) - r_ab;
-        let hu = h * u;
-        let hb = h.to_bits();
-        if (hb & MANT_MASK) == 0 || (err.abs() - hu).abs() <= hu * 1e-6 {
-            return py_hypot_refine(h, err);
-        }
-        let inc = u64::from(err < -hu);
-        let dec = u64::from(err > hu);
-        return f64::from_bits(hb.wrapping_add(inc).wrapping_sub(dec));
+        return py_hypot_finish(h, err, u);
     }
     py_hypot_slow(x, y)
 }
@@ -194,7 +199,6 @@ fn sqr_err_dekker(a: f64, a_sq: f64) -> f64 {
 pub fn py_hypot_f64_dekker(x: f64, y: f64) -> f64 {
     const SMALL: f64 = f64::from_bits(0x23d0_0000_0000_0000); // 2^-450
     const BIG: f64 = f64::from_bits(0x5f30_0000_0000_0000); // 2^500
-    const MANT_MASK: u64 = 0x000f_ffff_ffff_ffff;
     let (ax, ay) = (x.abs(), y.abs());
     let (a, b) = if ax >= ay { (ax, ay) } else { (ay, ax) };
     if (SMALL..=BIG).contains(&a) && b >= 0.0 {
@@ -208,14 +212,7 @@ pub fn py_hypot_f64_dekker(x: f64, y: f64) -> f64 {
         let h_sq = h * h;
         let h_lo = sqr_err_dekker(h, h_sq);
         let err = ((h_sq - s) + h_lo) - r_ab;
-        let hu = h * u;
-        let hb = h.to_bits();
-        if (hb & MANT_MASK) == 0 || (err.abs() - hu).abs() <= hu * 1e-6 {
-            return py_hypot_refine(h, err);
-        }
-        let inc = u64::from(err < -hu);
-        let dec = u64::from(err > hu);
-        return f64::from_bits(hb.wrapping_add(inc).wrapping_sub(dec));
+        return py_hypot_finish(h, err, u);
     }
     py_hypot_slow(x, y)
 }

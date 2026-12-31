@@ -779,7 +779,7 @@ class TestProtocolParity(unittest.TestCase):
             cval = hot_vals[7]
             cf_info = _diff_calls(
                 self,
-                f"def f_cf_{name}(x):\n    return x + math.{name}({cval!r})\n",
+                f"def f_cf_{name}(x):\n    return math.{name}({cval!r})\n",
                 f"f_cf_{name}",
                 lambda: [(0.25,), (0.5,), (1.25,), (-0.75,)],
                 {"math": math},
@@ -848,7 +848,7 @@ class TestProtocolParity(unittest.TestCase):
             cx, cy = bin_dense[11]
             cf_info = _diff_calls(
                 self,
-                f"def f_cf_{name}(z):\n    return z + math.{name}({cx!r}, {cy!r})\n",
+                f"def f_cf_{name}(z):\n    return math.{name}({cx!r}, {cy!r})\n",
                 f"f_cf_{name}",
                 lambda: [(0.25,), (0.5,), (1.25,), (-0.75,)],
                 {"math": math},
