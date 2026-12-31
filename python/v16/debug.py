@@ -37,6 +37,7 @@ from ._v16 import (
     memory_report,
     set_allocator_mode,
     set_compile_fuel,
+    set_deopt_every,
     set_max_code_bytes,
     top_bailouts,
 )
@@ -47,6 +48,7 @@ __all__ = [
     "prim_schema",
     "bisect_command",
     "set_compile_fuel",
+    "set_deopt_every",
     "set_max_code_bytes",
     "set_allocator_mode",
     "compiled_units",
