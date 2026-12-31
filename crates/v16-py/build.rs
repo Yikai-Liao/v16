@@ -9,6 +9,8 @@ const C11_FLAGS: &[&str] = &[
     "-Wall",
     "-Wextra",
     "-Wmissing-prototypes",
+    "-Wstrict-prototypes",
+    "-Wshadow",
     "-Werror",
 ];
 

@@ -29,6 +29,11 @@ _Static_assert(sizeof(void *) == 8, "V16 requires 64-bit pointers");
 _Static_assert(sizeof(_Atomic(uintptr_t)) == sizeof(uintptr_t), "atomic uintptr_t size mismatch");
 _Static_assert(sizeof(_Atomic(uint64_t)) == sizeof(uint64_t), "atomic uint64_t size mismatch");
 _Static_assert(ATOMIC_POINTER_LOCK_FREE == 2, "atomic pointer must be lock-free");
+_Static_assert(sizeof(_Py_CODEUNIT) == 2, "CPython 3.15 _Py_CODEUNIT must be 2 bytes");
+_Static_assert(sizeof(V16DeoptSlot) == 32, "V16DeoptSlot ABI size mismatch");
+_Static_assert(offsetof(V16DeoptSlot, a) == 8, "V16DeoptSlot.a ABI offset mismatch");
+_Static_assert(offsetof(_PyInterpreterFrame, instr_ptr) > 0, "_PyInterpreterFrame.instr_ptr drift");
+_Static_assert(offsetof(PyCodeObject, co_code_adaptive) > 0, "PyCodeObject.co_code_adaptive drift");
 
 static PyThreadState *current_tstate(void) { return PyThreadState_GetUnchecked(); }
 

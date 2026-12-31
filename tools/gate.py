@@ -136,17 +136,21 @@ def lane_cross(_args: argparse.Namespace) -> None:
 
 
 def lane_miri(_args: argparse.Namespace) -> None:
-    miri_env = _clean_env({"MIRIFLAGS": "-Zmiri-strict-provenance", "PROPTEST_CASES": "16"})
+    miri_env = _clean_env({
+        "MIRIFLAGS": "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check",
+        "PROPTEST_CASES": "16",
+    })
     _run(["cargo", "+nightly", "miri", "test", "-p", "v16-macros"], env=miri_env)
     _run(["cargo", "+nightly", "miri", "test", "-p", "v16-ir"], env=miri_env)
-    # Exclude `cmp_pred_and_basis_metadata` because third-party
-    # `iced-x86-1.22.0/src/decoder/handlers/legacy.rs:2462` triggers Miri Stacked Borrows UB
-    # (`&*(self_ptr as *const Self)`); native `cargo test` covers it on Linux and macOS.
+    # Exclude x86 decode tests invoking `iced-x86` (Miri strict-provenance/Stacked Borrows);
+    # cover non-exec AArch64 codegen/regalloc/decode-verify and codepool metadata under Miri.
+    _run(["cargo", "+nightly", "miri", "test", "-p", "v16-codegen", "--test", "miri_codegen"], env=miri_env)
     _run([
         "cargo", "+nightly", "miri", "test", "-p", "v16-codegen", "--test", "codegen_verify", "--",
         "verify_graph_rejects_invalid_cfgs",
     ], env=miri_env)
     _run(["cargo", "+nightly", "miri", "test", "-p", "v16-codepool", "--lib", "--", "eh_frame_uses_dwarf_v1_and_terminator"], env=miri_env)
+    _run(["cargo", "+nightly", "miri", "test", "-p", "v16-codepool", "--test", "miri_metadata"], env=miri_env)
 
 
 def lane_fuzz(args: argparse.Namespace, extra: list[str]) -> None:
@@ -169,7 +173,8 @@ def lane_asan(args: argparse.Namespace) -> None:
     scratch = _scratch_root()
     with tempfile.TemporaryDirectory(prefix="v16_asan_", dir=str(scratch)) as tmp:
         _run([
-            "clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fPIC", "-DPy_BUILD_CORE=1",
+            "clang", "-std=c11", "-Wall", "-Wextra", "-Wmissing-prototypes",
+            "-Wstrict-prototypes", "-Wshadow", "-Werror", "-fPIC", "-DPy_BUILD_CORE=1",
             *san_flags.split(), "-Icrates/v16-py/c_island", f"-I{py_inc}",
             "-c", "crates/v16-py/c_island/py315.c", "-o", os.path.join(tmp, "py315_san.o"),
         ])
@@ -192,6 +197,8 @@ def lane_asan(args: argparse.Namespace) -> None:
         }, unset_pythonpath=True)
         _run([run_py, "tests/test_lifecycle_uaf.py"], env=san_env)
         _run([run_py, "tests/test_contract_honesty.py"], env=san_env)
+        _run([run_py, "tests/test_stdlib_diff.py"], env=san_env)
+        _run([run_py, "tests/test_diff_fuzzer.py", "--profiles", "all", "--count", "1000", "--workers", "2"], env=san_env)
 
 
 def main(argv: list[str] | None = None) -> int:
