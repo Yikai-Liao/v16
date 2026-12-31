@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   governance:
     permissions:
@@ -75,7 +79,7 @@ jobs:
       - name: Run PR verification and isolated wheel gates
         run: |
           set -euo pipefail
-          uv run --no-sync python tools/gate.py --lane pr --no-sync
+          uv run --no-sync python tools/gate.py --lane pr --no-sync --skip-static
           uv run --no-sync python tools/gate.py --lane wheel
 
   test-315t:
@@ -106,26 +110,18 @@ jobs:
           V16_REQUIRE_FREE_THREADED: "1"
         run: |
           set -euo pipefail
-          uv run --no-sync python tools/gate.py --lane quick --no-sync
+          uv run --no-sync python tools/gate.py --lane quick --no-sync --skip-static
           env -u PYTHONPATH uv run --no-sync python tests/test_anticheat.py
           env -u PYTHONPATH uv run --no-sync python tests/test_stdlib_diff.py
           env -u PYTHONPATH uv run --no-sync python tests/test_diff_fuzzer.py --profiles all --count 250 --workers 4
 
   rust-safety-gates:
     needs: [scope]
-    if: needs.scope.outputs.run_rust == 'true'
+    if: needs.scope.outputs.run_rust == 'true' || needs.scope.outputs.run_py == 'true'
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            name: Rust Safety Gates (macOS ARM64)
-          - os: ubuntu-latest
-            name: Rust Safety Gates (Linux x86_64)
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
+    name: Static Governance, Clippy, Mutation & Cross-Compile (Linux x86_64)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -133,11 +129,13 @@ jobs:
       - uses: ./.github/actions/setup-v16
         with:
           targets: riscv64gc-unknown-linux-gnu
-      - name: Run Rust safety, live quick, and RISC-V cross-compilation gates
+      - name: Run platform-agnostic static, governance mutation, and RISC-V cross gates
         run: |
           set -euo pipefail
-          uv run --no-sync python tools/gate.py --lane quick --no-sync
-          uv run --no-sync python tools/gate.py --lane cross
+          uv run --no-sync python tools/gate.py --lane static --no-sync
+          if [ "${{ needs.scope.outputs.run_rust }}" = "true" ]; then
+            uv run --no-sync python tools/gate.py --lane cross
+          fi
 
   rust-miri-strict-provenance:
     needs: [scope]
@@ -193,11 +191,14 @@ jobs:
             test "$TEST_RESULT" = "skipped"
             test "$TEST_315T_RESULT" = "skipped"
           fi
-          if [ "$RUN_RUST" = "true" ]; then
+          if [ "$RUN_RUST" = "true" ] || [ "$RUN_PY" = "true" ]; then
             test "$RUST_SAFETY_RESULT" = "success"
-            test "$RUST_MIRI_RESULT" = "success"
           else
             test "$RUST_SAFETY_RESULT" = "skipped"
+          fi
+          if [ "$RUN_RUST" = "true" ]; then
+            test "$RUST_MIRI_RESULT" = "success"
+          else
             test "$RUST_MIRI_RESULT" = "skipped"
           fi
           if [ "$EVENT_NAME" = "pull_request" ] && [ "$RUN_BENCH" = "true" ]; then

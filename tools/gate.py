@@ -71,13 +71,25 @@ def _runtime_python(no_sync: bool) -> str:
     return str(venv_py) if venv_py.is_file() else sys.executable
 
 
-def lane_quick(args: argparse.Namespace) -> None:
+def lane_static(args: argparse.Namespace) -> None:
     py_build = os.environ.get("PYO3_PYTHON") or _venv_python()
     cargo_env = _clean_env({"PYO3_PYTHON": py_build})
     _run(["uv", "lock", "--check"])
     _run([sys.executable, "tools/repo_guard.py"])
     _run(["cargo", "fmt", "--all", "--", "--check"])
     _run(["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"], env=cargo_env)
+    py = _runtime_python(args.no_sync)
+    _run([py, "tools/gate_mutation_check.py"], env=_clean_env({"PYO3_PYTHON": py}))
+
+
+def lane_quick(args: argparse.Namespace) -> None:
+    py_build = os.environ.get("PYO3_PYTHON") or _venv_python()
+    cargo_env = _clean_env({"PYO3_PYTHON": py_build})
+    if not args.skip_static:
+        _run(["uv", "lock", "--check"])
+        _run([sys.executable, "tools/repo_guard.py"])
+        _run(["cargo", "fmt", "--all", "--", "--check"])
+        _run(["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"], env=cargo_env)
     _run(["cargo", "test", "--workspace"], env=cargo_env)
     if not args.no_sync:
         _run(["uv", "sync", "--locked", "--reinstall-package", "v16"])
@@ -90,7 +102,8 @@ def lane_quick(args: argparse.Namespace) -> None:
 def lane_pr(args: argparse.Namespace) -> None:
     lane_quick(args)
     py = _runtime_python(args.no_sync)
-    _run([py, "tools/gate_mutation_check.py"], env=_clean_env({"PYO3_PYTHON": py}))
+    if not args.skip_static:
+        _run([py, "tools/gate_mutation_check.py"], env=_clean_env({"PYO3_PYTHON": py}))
     py_env = _clean_env(unset_pythonpath=True)
     _run([py, "tools/runtime_planted_bugs.py"], env=py_env)
     _run([py, "tests/test_deopt_stress.py"], env=py_env)
@@ -204,13 +217,16 @@ def lane_asan(args: argparse.Namespace) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Single local == CI verification runner for V16")
-    ap.add_argument("--lane", default="quick", choices=("quick", "pr", "wheel", "cross", "fuzz", "stdlib", "miri", "asan"))
+    ap.add_argument("--lane", default="quick", choices=("static", "quick", "pr", "wheel", "cross", "fuzz", "stdlib", "miri", "asan"))
     ap.add_argument("--skip-bench", action="store_true", help="Skip benchmark scripts in the pr lane")
+    ap.add_argument("--skip-static", action="store_true", help="Skip platform-agnostic static/lint/mutation checks (run once in static lane)")
     ap.add_argument("--no-sync", action="store_true", help="Skip uv sync --reinstall-package v16")
     args, extra = ap.parse_known_args(argv)
     if extra and extra[0] == "--":
         extra = extra[1:]
-    if args.lane == "quick":
+    if args.lane == "static":
+        lane_static(args)
+    elif args.lane == "quick":
         lane_quick(args)
     elif args.lane == "pr":
         lane_pr(args)
