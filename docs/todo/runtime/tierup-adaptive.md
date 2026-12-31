@@ -32,6 +32,8 @@
 
 Because `tools/repo_guard.py` forbids mixing `bench/**` with engine edits in one PR:
 
-- [ ] **PR-D1 (Engine)**: Land adaptive V8 `TieringManager` + ZJIT decoupled tier-up + 3.15t single-flight gate inside `crates/v16-py/src/dispatch.rs`, temporarily ignoring/accepting `warmup=` so existing `bench/` remains green.
-- [ ] **PR-D2 (Bench-only, `trusted-bench-governance`)**: Remove all `warmup=...` calls from `bench/**` (benchmarks warm up naturally by calling functions) and decouple any legacy `_registry.py` obligation assumptions.
-- [ ] **PR-D3 (Engine + Tests)**: Hard-delete `warmup=` parameter from `v16.enable()` / `python/v16/_options.py` / Rust FFI so passing `warmup=` raises `TypeError`, with live regression tests.
+Mapped to **`S12a`–`S12c`** in [`closed-loop-architecture.md`](../closed-loop-architecture.md#single-mechanism-vertical-slice-pr-plan) (with `3.15t` single-flight gate landing earlier in `S5c`, mutable/pre-warmup lockout removal in `S11a`–`S11b`, and Level-1 adaptive cooldown/widening in `S11c`):
+
+- [ ] **S12a (`PR-D1`, Engine)**: Land adaptive V8 `TieringManager` bytecode-scaled budget + ZJIT decoupled tier-up inside `crates/v16-py/src/dispatch.rs`, temporarily accepting `warmup=` so `bench/` remains green.
+- [ ] **S12b (`PR-D2`, Bench-only, `trusted-bench-governance`)**: Remove all `warmup=...` calls from `bench/**` and decouple legacy `_registry.py` obligation assumptions.
+- [ ] **S12c (`PR-D3`, Engine + Tests)**: Hard-delete `warmup=` parameter from `v16.enable()` / `python/v16/_options.py` / Rust FFI so passing `warmup=` raises `TypeError`, with live regression tests.
