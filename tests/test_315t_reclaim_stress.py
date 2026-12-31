@@ -79,7 +79,7 @@ class TestReclaimAndWatcherStress(unittest.TestCase):
         v16.debug.set_compile_fuel(None)
         v16.debug.set_max_code_bytes(None)
 
-    def test_binding_partition_granularity_noop_and_sticky_watchpoint(self) -> None:
+    def test_binding_partition_watchpoints(self) -> None:
         global PART_A, PART_B, PART_UNRELATED
         PART_A = 11
         PART_B = 23
@@ -118,7 +118,7 @@ class TestReclaimAndWatcherStress(unittest.TestCase):
             self.assertEqual(_partition_fn_a(8), sum(i + val for i in range(8)))
         PART_A = 11
 
-    def test_call_cache_eviction_and_accurate_native_calls(self) -> None:
+    def test_call_cache_eviction_accuracy(self) -> None:
         v16.stats(reset=True)
         # Create 24 distinct functions (> 16 call_cache slots) and invoke each 70 times (> 64 flush threshold)
         fns = []
@@ -281,7 +281,7 @@ class TestReclaimAndWatcherStress(unittest.TestCase):
         self.assertEqual(sys.getrefcount(sentinel), rc_before, "Refcount leak on closure sentinel!")
         STRESS_MULT = 3
 
-    def test_exact_multithread_native_calls_across_thread_exit(self) -> None:
+    def test_mt_native_calls_on_thread_exit(self) -> None:
         v16.disable()
 
         v16.enable(warmup=1)
@@ -315,7 +315,7 @@ class TestReclaimAndWatcherStress(unittest.TestCase):
         self.assertEqual(errs, [])
         self.assertEqual(v16.stats()["native_calls"], 800)
 
-    def test_inlined_callee_func_subscribers_invalidation(self) -> None:
+    def test_inlined_callee_invalidation(self) -> None:
         """F-05: mutating inlined callee __defaults__ or __code__ invalidates caller."""
         # Case 1: standalone v16.enable (callee NOT tracked in funcs_!)
         v16.disable()
@@ -374,7 +374,7 @@ class TestReclaimAndWatcherStress(unittest.TestCase):
         self.assertEqual(drive(b, 4), 412)
         self.assertEqual(drive(b, 4), 412)
 
-    def test_non_exact_str_and_custom_eq_dict_key_invalidation(self) -> None:
+    def test_custom_eq_dict_key_invalidation(self) -> None:
         """Fail closed on str subclasses and custom __eq__ dict keys shadowing globals."""
         v16.enable(warmup=1)
 
@@ -441,7 +441,7 @@ class TestReclaimAndWatcherStress(unittest.TestCase):
         del ns3, f_clr
         gc.collect()
 
-    def test_stale_entry_stub_slot_reuse_aba_falls_back_to_callee(self) -> None:
+    def test_stale_slot_reuse_aba_fallback(self) -> None:
         """PRRT_kwDOWH-NZ87AX4Uq: stale EntryStub invoked after slot reuse checks func_code."""
         import cwheel_probe
 
@@ -553,7 +553,7 @@ class TestReclaimAndWatcherStress(unittest.TestCase):
             sum(i + 7 for i in range(5)),
         )
 
-    def test_call_cache_eviction_and_thread_exit_preserves_exact_unit_calls(self) -> None:
+    def test_cache_evict_thread_exit_exact(self) -> None:
         """PRRT_kwDOWH-NZ87AYBBV: call_cache[16] eviction & thread exit never lose pending calls."""
         v16.enable(warmup=1)
         # 20 distinct compiled units guarantee pigeonhole collisions in the 16-slot call_cache.

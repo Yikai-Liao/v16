@@ -138,7 +138,7 @@ def lane_miri(_args: argparse.Namespace) -> None:
     miri_env = _clean_env({"MIRIFLAGS": "-Zmiri-strict-provenance", "PROPTEST_CASES": "16"})
     _run(["cargo", "+nightly", "miri", "test", "-p", "v16-macros"], env=miri_env)
     _run(["cargo", "+nightly", "miri", "test", "-p", "v16-ir"], env=miri_env)
-    # Exclude `orthogonal_basis_metadata_and_decoded_cmp_pred_mnemonics` because third-party
+    # Exclude `cmp_pred_and_basis_metadata` because third-party
     # `iced-x86-1.22.0/src/decoder/handlers/legacy.rs:2462` triggers Miri Stacked Borrows UB
     # (`&*(self_ptr as *const Self)`); native `cargo test` covers it on Linux and macOS.
     _run([

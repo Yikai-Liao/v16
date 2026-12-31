@@ -116,7 +116,7 @@ import unittest
 from _witness import assert_native_witness
 
 class T(unittest.TestCase):
-    def test_ok(self):
+    def test_smoke_ok(self):
         info = {"compiled": True, "native_ok_returns": 1, "stock_fallbacks": 0, "deopt_exits": 0}
         assert_native_witness(self, info)
 """
@@ -178,6 +178,26 @@ fn gov_check_one() {
 #[test]
 fn gov_check_two() {
     assert!(true);
+}
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore)]
+fn gov_cond_ign() {
+    assert_eq!(2 + 2, 4);
+}
+
+#[test]
+#[cfg_attr(test, cfg_attr(target_os = "macos", ignore))]
+fn gov_nested_ign() {
+    assert_eq!(3 + 3, 6);
+}
+
+#[cfg(target_os = "linux")]
+mod linux_gov {
+    #[test]
+    fn gov_linux_mod() {
+        assert!(true);
+    }
 }
 """
 
@@ -314,6 +334,26 @@ def _check_static_mutations(tmp: Path) -> int:
     print("PASS [stdlib-sloc-disjoint] -> stdlib_sloc=10 excluded from core_sloc")
     passed += 1
 
+    # Positive: valid Rust test with quoted bracket attribute & commented/quoted test snippets pass
+    rs_ok = tmp / "static_rust_naming_ok"
+    rs_ok_files = dict(CLEAN_FILES)
+    rs_ok_files["crates/v16-ir/tests/naming_ok.rs"] = (
+        "// SPDX-License-Identifier: MIT\n"
+        "// #[test] fn adversarial_catches_index() {}\n"
+        'const DOC: &str = "#[test] fn smoke() {}";\n'
+        '#[test]\n#[should_panic(expected = "missing [0]")]\n'
+        "fn parser_rejects_empty() {}\n"
+        "#[test]\nfn caf\u00e9_parses() {}\n"
+        "#[cfg_attr(all(test, unix), test)]\nfn unix_guard_passes() {}\n"
+        "#[cfg_attr(all(test, unix), inline)]\nfn smoke() {}\n"
+    )
+    _write_tree(rs_ok, rs_ok_files)
+    rc, rs_rep = _run_guard_root(rs_ok)
+    if rc != 0 or not rs_rep.get("ok"):
+        raise AssertionError(f"valid Rust naming/comment fixture rejected: rc={rc} rep={rs_rep}")
+    print("PASS [rust-naming-comments-and-attrs] -> comments/strings ignored & valid quoted-bracket attr ok")
+    passed += 1
+
     # Positive & negative partial-family-cherry-pick probe against real tests/test_protocol_parity.py
     import types as _types
     parity_ns: dict[str, object] = {"types": _types}
@@ -361,7 +401,267 @@ def _check_static_mutations(tmp: Path) -> int:
         (
             "bare-compiled-without-witness",
             "witness[strict-native-witness]",
-            {"tests/test_rust_slice1.py": CLEAN_TEST + "\n    def test_weak(self):\n        self.assertTrue({'compiled': True}['compiled'])\n"},
+            {"tests/test_rust_slice1.py": CLEAN_TEST + "\n    def test_weak_witness(self):\n        self.assertTrue({'compiled': True}['compiled'])\n"},
+        ),
+        (
+            "test-name-rust-too-long",
+            "test-naming[too-long]",
+            {
+                "crates/v16-ir/tests/long_name.rs": (
+                    "// SPDX-License-Identifier: MIT\n"
+                    "#[test]\nfn this_rust_test_name_exceeds_forty_one_chr() {}\n"
+                )
+            },
+        ),
+        (
+            "test-name-py-too-long",
+            "test-naming[too-long]",
+            {
+                "tests/test_rust_slice1.py": CLEAN_TEST
+                + "\n    def test_this_python_test_name_is_far_too_verbose(self):\n        self.assertEqual(1, 1)\n"
+            },
+        ),
+        (
+            "test-name-chained-and",
+            "test-naming[banned-pattern]",
+            {
+                "tests/test_rust_slice1.py": CLEAN_TEST
+                + "\n    def test_a_and_b_and_c(self):\n        self.assertEqual(1, 1)\n"
+            },
+        ),
+        (
+            "test-name-banned-prefix",
+            "test-naming[banned-pattern]",
+            {
+                "crates/v16-ir/tests/bad_pfx.rs": (
+                    "// SPDX-License-Identifier: MIT\n"
+                    "#[test]\nfn adversarial_catches_foo() {}\n"
+                )
+            },
+        ),
+        (
+            "test-name-rust-raw-ident",
+            "test-naming[banned-pattern]",
+            {
+                "crates/v16-ir/tests/raw_id.rs": (
+                    "// SPDX-License-Identifier: MIT\n"
+                    "#[test]\nfn r#adversarial_catches_foo() {}\n"
+                )
+            },
+        ),
+        (
+            "test-name-py-async-too-long",
+            "test-naming[too-long]",
+            {
+                "tests/test_rust_slice1.py": CLEAN_TEST
+                + "\n    async def test_this_async_python_test_name_is_too_verbose(self):\n        self.assertEqual(1, 1)\n"
+            },
+        ),
+        (
+            "test-name-rust-quoted-bracket-attr",
+            "test-naming[banned-pattern]",
+            {
+                "crates/v16-ir/tests/bracket_attr.rs": (
+                    "// SPDX-License-Identifier: MIT\n"
+                    '#[test]\n#[should_panic(expected = "missing [0]")]\n'
+                    "fn adversarial_catches_index() {}\n"
+                )
+            },
+        ),
+        (
+            "test-name-addendum-no-num",
+            "test-naming[banned-pattern]",
+            {
+                "tests/test_rust_slice1.py": CLEAN_TEST
+                + "\n    def test_addendum_bug1_alias(self):\n        self.assertEqual(1, 1)\n"
+            },
+        ),
+        (
+            "test-name-review-round-tag",
+            "test-naming[banned-pattern]",
+            {
+                "tests/test_rust_slice1.py": CLEAN_TEST
+                + "\n    def test_review_round2_p0_bounds(self):\n        self.assertEqual(1, 1)\n"
+            },
+        ),
+        (
+            "test-name-rust-single-comp",
+            "test-naming[too-short]",
+            {
+                "crates/v16-ir/tests/short_rs.rs": (
+                    "// SPDX-License-Identifier: MIT\n"
+                    "#[test]\nfn smoke() {}\n"
+                )
+            },
+        ),
+        (
+            "test-name-py-single-comp",
+            "test-naming[too-short]",
+            {
+                "tests/test_rust_slice1.py": CLEAN_TEST
+                + "\n    def test_smoke(self):\n        self.assertEqual(1, 1)\n"
+            },
+        ),
+        (
+            "test-name-rust-non-ascii-banned",
+            "test-naming[banned-pattern]",
+            {
+                "crates/v16-ir/tests/non_ascii.rs": (
+                    "// SPDX-License-Identifier: MIT\n"
+                    "#[test]\nfn adversarial_catches_caf\u00e9() {}\n"
+                )
+            },
+        ),
+        (
+            "test-name-rust-non-ascii-long",
+            "test-naming[too-long]",
+            {
+                "crates/v16-ir/tests/non_ascii_long.rs": (
+                    "// SPDX-License-Identifier: MIT\n"
+                    "#[test]\nfn caf\u00e9_parser_name_exceeds_forty_one_chars_x() {}\n"
+                )
+            },
+        ),
+        (
+            "test-name-rust-nested-cfg-attr",
+            "test-naming[banned-pattern]",
+            {
+                "crates/v16-ir/tests/nested_cfg.rs": (
+                    "// SPDX-License-Identifier: MIT\n"
+                    "#[cfg_attr(all(test, unix), test)]\n"
+                    "fn adversarial_catches_index() {}\n"
+                )
+            },
+        ),
+        (
+            "test-name-addendum-round-tag",
+            "test-naming[banned-pattern]",
+            {
+                "tests/test_rust_slice1.py": CLEAN_TEST
+                + "\n    def test_addendum_round2_bug1_alias(self):\n        self.assertEqual(1, 1)\n"
+            },
+        ),
+        (
+            "test-name-review2a-alnum-tag",
+            "test-naming[banned-pattern]",
+            {
+                "tests/test_rust_slice1.py": CLEAN_TEST
+                + "\n    def test_review2a_p0_bounds(self):\n        self.assertEqual(1, 1)\n"
+            },
+        ),
+        (
+            "test-name-addendum2a-alnum-tag",
+            "test-naming[banned-pattern]",
+            {
+                "tests/test_rust_slice1.py": CLEAN_TEST
+                + "\n    def test_addendum2a_bug1_alias(self):\n        self.assertEqual(1, 1)\n"
+            },
+        ),
+        (
+            "test-name-review-unicode-tag",
+            "test-naming[banned-pattern]",
+            {
+                "tests/test_rust_slice1.py": CLEAN_TEST
+                + "\n    def test_review\u03b2_p0_bounds(self):\n        self.assertEqual(1, 1)\n"
+            },
+        ),
+        (
+            "test-name-rust-combining-mark",
+            "test-naming[banned-pattern]",
+            {
+                "crates/v16-ir/tests/comb_mark.rs": (
+                    "// SPDX-License-Identifier: MIT\n"
+                    "#[test]\nfn parser_cafe\u0301_and_empty_and_invalid() {}\n"
+                )
+            },
+        ),
+        (
+            "test-name-review2A-upper-tag",
+            "test-naming[banned-pattern]",
+            {
+                "tests/test_rust_slice1.py": CLEAN_TEST
+                + "\n    def test_review2A_p0_bounds(self):\n        self.assertEqual(1, 1)\n"
+            },
+        ),
+        (
+            "test-name-addendum2A-upper-tag",
+            "test-naming[banned-pattern]",
+            {
+                "tests/test_rust_slice1.py": CLEAN_TEST
+                + "\n    def test_addendum2A_bug1_alias(self):\n        self.assertEqual(1, 1)\n"
+            },
+        ),
+        (
+            "test-name-addendum2-bug1a-suffix",
+            "test-naming[banned-pattern]",
+            {
+                "tests/test_rust_slice1.py": CLEAN_TEST
+                + "\n    def test_addendum2_bug1a_alias(self):\n        self.assertEqual(1, 1)\n"
+            },
+        ),
+        (
+            "test-name-review-phigh-tag",
+            "test-naming[banned-pattern]",
+            {
+                "tests/test_rust_slice1.py": CLEAN_TEST
+                + "\n    def test_review_round2_pHigh_bounds(self):\n        self.assertEqual(1, 1)\n"
+            },
+        ),
+        (
+            "test-name-nested-target-dir-rs",
+            "test-naming[too-short]",
+            {
+                "crates/v16-codegen/src/target/mod.rs": (
+                    "// SPDX-License-Identifier: MIT\n"
+                    "#[test]\nfn smoke() {}\n"
+                )
+            },
+        ),
+        (
+            "test-name-nested-build-dir-py",
+            "test-naming[too-short]",
+            {
+                "tests/build/_cases.py": (
+                    "# SPDX-License-Identifier: MIT\n"
+                    "import unittest\n"
+                    "class BuildCases(unittest.TestCase):\n"
+                    "    def test_smoke(self):\n"
+                    "        self.assertEqual(1, 1)\n"
+                )
+            },
+        ),
+        (
+            "test-name-shared-py-module",
+            "test-naming[too-short]",
+            {
+                "tests/_cases.py": (
+                    "# SPDX-License-Identifier: MIT\n"
+                    "import unittest\n"
+                    "class Shared(unittest.TestCase):\n"
+                    "    def test_smoke(self):\n"
+                    "        self.assertEqual(1, 1)\n"
+                )
+            },
+        ),
+        (
+            "test-name-rust-raw-test-attr",
+            "test-naming[banned-pattern]",
+            {
+                "crates/v16-ir/tests/raw_attr.rs": (
+                    "// SPDX-License-Identifier: MIT\n"
+                    "#[r#test]\nfn adversarial_catches_index() {}\n"
+                )
+            },
+        ),
+        (
+            "test-name-rust-raw-cfg-attr-test",
+            "test-naming[banned-pattern]",
+            {
+                "crates/v16-ir/tests/raw_cfg_attr.rs": (
+                    "// SPDX-License-Identifier: MIT\n"
+                    "#[cfg_attr(all(test, unix), r#test)]\nfn adversarial_catches_index() {}\n"
+                )
+            },
         ),
         (
             "cargo-lock-banned-llvm-sys",
@@ -453,7 +753,7 @@ def _check_diff_mutations(tmp: Path) -> int:
         {
             "crates/v16-py/src/lib.rs": CLEAN_FILES["crates/v16-py/src/lib.rs"] + "pub fn h() -> u32 { 3 }\n",
             "Cargo.lock": CLEAN_CARGO_LOCK + '\n[[package]]\nname = "smallvec"\nversion = "1.13.2"\n',
-            "tests/test_rust_slice1.py": CLEAN_TEST + "\n    def test_extra(self):\n        self.assertEqual(1, 1)\n",
+            "tests/test_rust_slice1.py": CLEAN_TEST + "\n    def test_extra_ok(self):\n        self.assertEqual(1, 1)\n",
             "tests/test_new_feature.py": CLEAN_TEST,
         },
         expect_ok=True,
@@ -650,10 +950,275 @@ def _check_diff_mutations(tmp: Path) -> int:
         expect_ok=False,
         expect_tag="[ratchet]",
     )
-    run_branch("skip-test-method", {"tests/test_rust_slice1.py": CLEAN_TEST.replace("    def test_ok(self):", "    @unittest.skip('later')\n    def test_ok(self):")}, expect_ok=False, expect_tag="[test-integrity]")
-    run_branch("shrink-test-assertions", {"tests/test_rust_slice1.py": "# SPDX-License-Identifier: MIT\nimport unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n"}, expect_ok=False, expect_tag="[test-integrity]")
+    run_branch("skip-test-method", {"tests/test_rust_slice1.py": CLEAN_TEST.replace("    def test_smoke_ok(self):", "    @unittest.skip('later')\n    def test_smoke_ok(self):")}, expect_ok=False, expect_tag="[test-integrity]")
+    run_branch("shrink-test-assertions", {"tests/test_rust_slice1.py": "# SPDX-License-Identifier: MIT\nimport unittest\nclass T(unittest.TestCase):\n    def test_smoke_ok(self):\n        self.assertTrue(True)\n"}, expect_ok=False, expect_tag="[test-integrity]")
+    run_branch(
+        "diff-rust-quoted-bracket-banned",
+        {
+            "crates/v16-ir/tests/bad_diff.rs": (
+                "// SPDX-License-Identifier: MIT\n"
+                '#[test]\n#[should_panic(expected = "missing [0]")]\n'
+                "fn adversarial_catches_index() {}\n"
+            )
+        },
+        expect_ok=False,
+        expect_tag="test-naming[banned-pattern]",
+    )
+    run_branch(
+        "diff-py-single-comp-rejected",
+        {"tests/test_rust_slice1.py": CLEAN_TEST + "\n    def test_smoke(self):\n        self.assertEqual(1, 1)\n"},
+        expect_ok=False,
+        expect_tag="test-naming[too-short]",
+    )
+    run_branch(
+        "diff-rust-non-ascii-banned",
+        {
+            "crates/v16-ir/tests/non_ascii_diff.rs": (
+                "// SPDX-License-Identifier: MIT\n"
+                "#[test]\nfn adversarial_catches_caf\u00e9() {}\n"
+            )
+        },
+        expect_ok=False,
+        expect_tag="test-naming[banned-pattern]",
+    )
+    run_branch(
+        "diff-rust-nested-cfg-attr",
+        {
+            "crates/v16-ir/tests/nested_cfg_diff.rs": (
+                "// SPDX-License-Identifier: MIT\n"
+                "#[cfg_attr(all(test, unix), test)]\n"
+                "fn adversarial_catches_index() {}\n"
+            )
+        },
+        expect_ok=False,
+        expect_tag="test-naming[banned-pattern]",
+    )
+    run_branch(
+        "diff-rust-raw-test-attr-banned",
+        {
+            "crates/v16-ir/tests/raw_attr_diff.rs": (
+                "// SPDX-License-Identifier: MIT\n"
+                "#[r#test]\nfn adversarial_catches_index() {}\n"
+            )
+        },
+        expect_ok=False,
+        expect_tag="test-naming[banned-pattern]",
+    )
+    run_branch(
+        "diff-rust-raw-test-attr-valid",
+        {
+            "crates/v16-ir/tests/raw_attr_ok.rs": (
+                "// SPDX-License-Identifier: MIT\n"
+                "#[r#test]\nfn parser_rejects_empty() {}\n"
+                "#[r#inline]\nfn adversarial_catches_index() {}\n"
+            )
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "diff-shared-py-module-short",
+        {
+            "tests/_cases.py": (
+                "# SPDX-License-Identifier: MIT\n"
+                "import unittest\n"
+                "class Shared(unittest.TestCase):\n"
+                "    def test_smoke(self):\n"
+                "        self.assertEqual(1, 1)\n"
+            )
+        },
+        expect_ok=False,
+        expect_tag="test-naming[too-short]",
+    )
+    run_branch(
+        "diff-shared-py-module-valid",
+        {
+            "tests/_cases.py": (
+                "# SPDX-License-Identifier: MIT\n"
+                "import unittest\n"
+                "def helper():\n"
+                "    return 1\n"
+                "class Shared(unittest.TestCase):\n"
+                "    def test_parser_rejects_empty(self):\n"
+                "        self.assertEqual(helper(), 1)\n"
+            )
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "diff-upper-process-tag-rejected",
+        {"tests/test_rust_slice1.py": CLEAN_TEST + "\n    def test_review2A_p0_bounds(self):\n        self.assertEqual(1, 1)\n"},
+        expect_ok=False,
+        expect_tag="test-naming[banned-pattern]",
+    )
+    run_branch(
+        "diff-bug-alnum-suffix-rejected",
+        {"tests/test_rust_slice1.py": CLEAN_TEST + "\n    def test_addendum2_bug1a_alias(self):\n        self.assertEqual(1, 1)\n"},
+        expect_ok=False,
+        expect_tag="test-naming[banned-pattern]",
+    )
     run_branch("weaken-witness-py", {"tests/_witness.py": CLEAN_WITNESS.replace('    case.assertEqual(info["deopt_exits"], 0)\n', "")}, expect_ok=False, expect_tag="[witness]")
     run_branch("ignore-governance-rs-test", {"crates/v16-macros/tests/governance.rs": CLEAN_GOV_RS.replace("#[test]\nfn gov_check_two", "#[test]\n#[ignore]\nfn gov_check_two")}, expect_ok=False, expect_tag="[governance]")
+    run_branch(
+        "gate-governance-rs-linux-only",
+        {
+            "crates/v16-macros/tests/governance.rs": CLEAN_GOV_RS.replace(
+                "#[test]\nfn gov_check_two",
+                '#[cfg_attr(target_os = "linux", test)]\nfn gov_check_two',
+            )
+        },
+        expect_ok=False,
+        expect_tag="[governance]",
+    )
+    run_branch(
+        "gate-governance-rs-cfg-attr-cfg",
+        {
+            "crates/v16-macros/tests/governance.rs": CLEAN_GOV_RS.replace(
+                "#[test]\nfn gov_check_two",
+                '#[test]\n#[cfg_attr(test, cfg(target_os = "linux"))]\nfn gov_check_two',
+            )
+        },
+        expect_ok=False,
+        expect_tag="[governance]",
+    )
+    run_branch(
+        "non-gating-cfg-attr-inline-ok",
+        {
+            "crates/v16-macros/tests/governance.rs": CLEAN_GOV_RS.replace(
+                "#[test]\nfn gov_check_two",
+                "#[test]\n#[cfg_attr(test, inline)]\nfn gov_check_two",
+            )
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "diff-review-phigh-tag-rejected",
+        {"tests/test_rust_slice1.py": CLEAN_TEST + "\n    def test_review_round2_pHigh_bounds(self):\n        self.assertEqual(1, 1)\n"},
+        expect_ok=False,
+        expect_tag="test-naming[banned-pattern]",
+    )
+    run_branch(
+        "diff-review-unicode-tag-rejected",
+        {
+            "tests/test_rust_slice1.py": CLEAN_TEST + "\n    def test_reviewβ_p0_bounds(self):\n        self.assertEqual(1, 1)\n",
+            "crates/v16-ir/tests/unicode_tag.rs": "// SPDX-License-Identifier: MIT\n#[test]\nfn addendumβ_bug1a_alias() {}\n",
+        },
+        expect_ok=False,
+        expect_tag="test-naming[banned-pattern]",
+    )
+    run_branch(
+        "diff-ordinary-review-name-valid",
+        {
+            "tests/test_rust_slice1.py": CLEAN_TEST
+            + "\n    def test_review_gate(self):\n        self.assertEqual(1, 1)\n"
+            + "\n    def test_preview_p0_bounds(self):\n        self.assertEqual(1, 1)\n",
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "cond-ignore-unchanged-ok",
+        {"crates/v16-macros/tests/governance.rs": CLEAN_GOV_RS + "\n// benign comment\n"},
+        expect_ok=True,
+    )
+    run_branch(
+        "cond-ignore-shrink-assert-rejected",
+        {"crates/v16-macros/tests/governance.rs": CLEAN_GOV_RS.replace("    assert_eq!(2 + 2, 4);\n", "")},
+        expect_ok=False,
+        expect_tag="[governance]",
+    )
+    run_branch(
+        "cond-ignore-extend-all-rejected",
+        {
+            "crates/v16-macros/tests/governance.rs": CLEAN_GOV_RS.replace(
+                '#[cfg_attr(target_os = "macos", ignore)]', "#[ignore]"
+            )
+        },
+        expect_ok=False,
+        expect_tag="[governance]",
+    )
+    run_branch(
+        "nested-cond-ignore-shrink-rejected",
+        {"crates/v16-macros/tests/governance.rs": CLEAN_GOV_RS.replace("    assert_eq!(3 + 3, 6);\n", "")},
+        expect_ok=False,
+        expect_tag="[governance]",
+    )
+    run_branch(
+        "nested-cond-ignore-extend-all-rejected",
+        {
+            "crates/v16-macros/tests/governance.rs": CLEAN_GOV_RS.replace(
+                '#[cfg_attr(test, cfg_attr(target_os = "macos", ignore))]', "#[ignore]"
+            )
+        },
+        expect_ok=False,
+        expect_tag="[governance]",
+    )
+    run_branch(
+        "move-gov-test-to-linux-mod-rejected",
+        {
+            "crates/v16-macros/tests/governance.rs": CLEAN_GOV_RS.replace(
+                "#[test]\nfn gov_check_two() {\n    assert!(true);\n}\n",
+                '#[cfg(target_os = "linux")]\nmod moved_linux {\n    #[test]\n    fn gov_check_two() {\n        assert!(true);\n    }\n}\n',
+            )
+        },
+        expect_ok=False,
+        expect_tag="[governance]",
+    )
+    run_branch(
+        "move-gov-test-to-inner-cfg-mod-rejected",
+        {
+            "crates/v16-macros/tests/governance.rs": CLEAN_GOV_RS.replace(
+                "#[test]\nfn gov_check_two() {\n    assert!(true);\n}\n",
+                'mod moved_inner {\n    #![cfg(target_os = "linux")]\n    #[test]\n    fn gov_check_two() {\n        assert!(true);\n    }\n}\n',
+            )
+        },
+        expect_ok=False,
+        expect_tag="[governance]",
+    )
+    run_branch(
+        "narrow-gov-mod-cfg-rejected",
+        {
+            "crates/v16-macros/tests/governance.rs": CLEAN_GOV_RS.replace(
+                '#[cfg(target_os = "linux")]\nmod linux_gov {',
+                '#[cfg(all(target_os = "linux", target_arch = "x86_64"))]\nmod linux_gov {',
+            )
+        },
+        expect_ok=False,
+        expect_tag="[governance]",
+    )
+    run_branch(
+        "narrow-gov-mod-cfg-attr-rejected",
+        {
+            "crates/v16-macros/tests/governance.rs": CLEAN_GOV_RS.replace(
+                '#[cfg(target_os = "linux")]\nmod linux_gov {',
+                '#[cfg(target_os = "linux")]\n#[cfg_attr(test, cfg(target_arch = "x86_64"))]\nmod linux_gov {',
+            )
+        },
+        expect_ok=False,
+        expect_tag="[governance]",
+    )
+    run_branch(
+        "add-new-cond-mod-gov-test-ok",
+        {
+            "crates/v16-macros/tests/governance.rs": CLEAN_GOV_RS
+            + '#[cfg(target_os = "macos")]\nmod mac_gov {\n    #[test]\n    fn gov_mac_new() { assert!(true); }\n}\n'
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "diff-nested-target-build-valid",
+        {
+            "crates/v16-codegen/src/target/mod.rs": "// SPDX-License-Identifier: MIT\n#[test]\nfn target_encodes_nop() {}\n",
+            "tests/build/_cases.py": "# SPDX-License-Identifier: MIT\nimport unittest\nclass BuildCases(unittest.TestCase):\n    def test_build_checks_wheel(self):\n        self.assertEqual(1, 1)\n",
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "add-governance-rs-test-ok",
+        {
+            "crates/v16-macros/tests/governance.rs": CLEAN_GOV_RS
+            + '#[cfg_attr(target_os = "linux", test)]\nfn gov_extra_linux() { assert!(true); }\n'
+        },
+        expect_ok=True,
+    )
     run_branch("remove-repo-guard-check", {"tools/repo_guard.py": "# SPDX-License-Identifier: MIT\ndef check_alpha():\n    x = 1\n    return [] if x else ['bad']\n"}, expect_ok=False, expect_tag="[governance]")
     bad_ratchet = dict(CLEAN_RATCHET, max_core_sloc=9000)
     run_branch("raise-ratchet-sloc", {"bench/ratchet.json": json.dumps(bad_ratchet, indent=2) + "\n"}, expect_ok=False, expect_tag="[ratchet]")
@@ -777,7 +1342,7 @@ def _check_rust_governance_tests() -> int:
             "governance",
             "--",
             "--exact",
-            "adversarial_catches_valtype_bloat_and_format_cross_products",
+            "rejects_valtype_bloat_and_format_matrix",
         ],
         cwd=str(REPO_ROOT),
         env=env,

@@ -127,7 +127,7 @@ fn licm_skips_irreducible_multientry_loop() {
 }
 
 #[test]
-fn deep_10k_trampoline_chain_linear_and_no_stack_overflow() {
+fn trampoline_chain_10k_linear() {
     const N: usize = if cfg!(miri) { 64 } else { 10_000 };
     let mut g = PrimGraph::new_i64(1);
     let p0 = g.param(g.entry, 0);
@@ -181,7 +181,7 @@ fn deep_10k_trampoline_chain_linear_and_no_stack_overflow() {
 }
 
 #[test]
-fn nested_inner_loop_multi_backedge_and_self_loop_licm() {
+fn nested_loop_multibackedge_licm() {
     // Self-loop with invariant guard + pure op
     let mut sg = PrimGraph::new_i64(2);
     let e = sg.entry;
@@ -327,7 +327,7 @@ fn nested_inner_loop_multi_backedge_and_self_loop_licm() {
 }
 
 #[test]
-fn branch_same_target_and_numeric_boundaries() {
+fn same_target_branch_and_bounds() {
     // Equal edge args fold to Jump; unequal edge args must NOT fold.
     let mut eq_g = PrimGraph::new_i64(2);
     let a = eq_g.param(eq_g.entry, 0);
@@ -542,7 +542,7 @@ fn licm_zero_trip_may_deopt_body_vs_header() {
 }
 
 #[test]
-fn trampoline_forwarding_cycles_terminate_and_verify() {
+fn trampoline_cycles_terminate() {
     // 3-block forwarding cycle with swapped params + dual entries, plus lead-in chain.
     let mut g = PrimGraph::new_i64(2);
     let (e, a, b) = (g.entry, g.param(g.entry, 0), g.param(g.entry, 1));

@@ -272,7 +272,7 @@ impl PairEq for EvalVal {
 }
 
 #[test]
-fn range_const_step_collapses_dynamic_step_check() {
+fn range_const_step_folds_check() {
     // Matches `lifter.rs::ForIter` shape for `for i in range(n): acc += i`
     let mut g = PrimGraph::new_i64(1);
     let e = g.entry;
@@ -382,7 +382,7 @@ fn range_const_step_collapses_dynamic_step_check() {
 }
 
 #[test]
-fn gvn_dedups_mandelbrot_constants_and_respects_neg_zero() {
+fn gvn_dedups_consts_and_neg_zero() {
     let mut g = PrimGraph::new(vec![ValType::F64, ValType::F64]);
     let e = g.entry;
     let (cr, ci) = (g.param(e, 0), g.param(e, 1));
@@ -527,7 +527,7 @@ fn gvn_dedups_mandelbrot_constants_and_respects_neg_zero() {
 }
 
 #[test]
-fn licm_hoists_invariant_guards_and_respects_barriers() {
+fn licm_hoists_guards_with_barriers() {
     // 1. Multi-entry header with two consecutive invariant guards (both polarities, custom reasons)
     let mut g = PrimGraph::new(vec![ValType::I64, ValType::I64, ValType::I64]);
     let e = g.entry;
@@ -728,7 +728,7 @@ fn licm_hoists_invariant_guards_and_respects_barriers() {
 }
 
 #[test]
-fn dce_never_deletes_may_deopt_and_deletes_pure() {
+fn dce_keeps_may_deopt_drops_pure() {
     let mut g = PrimGraph::new(vec![ValType::I64, ValType::F64]);
     let e = g.entry;
     let (x, fx) = (g.param(e, 0), g.param(e, 1));
@@ -756,7 +756,7 @@ fn dce_never_deletes_may_deopt_and_deletes_pure() {
 }
 
 #[test]
-fn trampoline_loop_param_and_dead_cycle_pruning() {
+fn trampoline_prunes_dead_cycles() {
     // Empty loop header forwarding param `p0` to `body`, plus dead param cycle `d1 <-> d2`
     let mut g = PrimGraph::new_i64(1);
     let e = g.entry;

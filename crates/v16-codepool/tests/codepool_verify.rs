@@ -26,7 +26,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
-fn zero_rwx_and_no_writable_alias_in_proc_self_maps() {
+fn proc_maps_zero_rwx_no_alias() {
     let code: [u8; 6] = [0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]; // mov eax, 42; ret
     assert!(find_rwx_mappings().expect("maps").is_empty());
 
@@ -142,7 +142,7 @@ fn run_jit_backtrace_probe(
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
-fn fork_child_drop_does_not_corrupt_parent_rx() {
+fn fork_child_drop_preserves_parent() {
     let code: [u8; 6] = [0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]; // mov eax, 42; ret
     let pool = CodePool::new();
     let unit = pool
@@ -213,7 +213,7 @@ fn fork_child_drop_does_not_corrupt_parent_rx() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
-fn live_unwind_backtrace_walks_jit_frame_with_prologue() {
+fn unwind_walks_jit_frame() {
     let pool = CodePool::new();
     let (unit, rv, ips, call_jit_addr) =
         run_jit_backtrace_probe(&pool).expect("allocate jit frame");
@@ -238,7 +238,7 @@ fn live_unwind_backtrace_walks_jit_frame_with_prologue() {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
-fn multithread_concurrent_exec_and_retire_no_uaf() {
+fn concurrent_exec_retire_no_uaf() {
     let make_fn = |val: i32| {
         let mut b = [0xB8, 0, 0, 0, 0, 0xC3];
         b[1..5].copy_from_slice(&val.to_le_bytes());

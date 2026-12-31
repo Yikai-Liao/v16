@@ -1389,7 +1389,7 @@ mod tests {
     }
 
     #[test]
-    fn store_load_fast_alias_and_backedge_edge_cases() {
+    fn store_load_fast_alias_backedge() {
         // st == ld: incoming local 0 must NOT be live before StoreLoadFast(0, 0).
         let seq = [
             ins(0, CanonicalOp::LoadSmallInt(1)),
@@ -1433,7 +1433,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_loop_outer_header_liveness_and_irreducible_reject() {
+    fn nested_loop_liveness_irreducible() {
         // Outer header reads local 2 (x) on every iteration; inner loop never touches x.
         let nested = [
             ins(0, CanonicalOp::LoadFast(2)),

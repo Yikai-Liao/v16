@@ -1333,7 +1333,7 @@ fn workspace_ast_and_cargo_dag_governance() {
 }
 
 #[test]
-fn define_ops_macro_exports_count_and_names_at_bounds() {
+fn define_ops_count_and_names() {
     macro_rules! ops {
         ($($cat:ident / $eff:ident : [$($n:ident),*]);* $(;)?) => {
             v16_macros::define_ops! { $($($n {}, category: $cat, effect: $eff;)*)* }
@@ -1360,7 +1360,7 @@ fn define_ops_macro_exports_count_and_names_at_bounds() {
 }
 
 #[test]
-fn adversarial_catches_match_cfg_target_arch_and_unallowed_cfg_attr() {
+fn rejects_cfg_target_arch_and_attr() {
     let audit = audit_py(concat!(
         "fn sneak() -> u32 { match cfg!(target_arch = \"aarch64\") { true => 1, false => 2 } }\n",
         "#[cfg(target_arch = \"x86_64\")] fn bad_attr() {}\n",
@@ -1370,14 +1370,14 @@ fn adversarial_catches_match_cfg_target_arch_and_unallowed_cfg_attr() {
 }
 
 #[test]
-fn adversarial_catches_bare_unsafe_extern_foreign_mod() {
+fn rejects_bare_unsafe_extern() {
     let audit = audit_py("unsafe extern { fn _PyEval_EvalFrameDefault(); }");
     assert_hit(&audit, "extern { ... }");
     assert_eq!(audit.prod_unsafe_count, 1);
 }
 
 #[test]
-fn adversarial_catches_unguarded_and_partially_guarded_extern_c_callbacks() {
+fn rejects_unguarded_extern_c() {
     assert_hit(
         &audit_py(r#"extern "C" fn cb() -> i32 { 0 }"#),
         "extern \"C\" fn `cb`",
@@ -1391,7 +1391,7 @@ fn adversarial_catches_unguarded_and_partially_guarded_extern_c_callbacks() {
 }
 
 #[test]
-fn adversarial_catches_forbidden_allows_and_allows_os_wx_disallowed_methods() {
+fn rejects_forbidden_allow_attrs() {
     let audit = audit_py(concat!(
         "#[allow(unsafe_code)] fn a() {}\n",
         "#[allow(clippy::undocumented_unsafe_blocks)] fn b() {}\n",
@@ -1405,7 +1405,7 @@ fn adversarial_catches_forbidden_allows_and_allows_os_wx_disallowed_methods() {
 }
 
 #[test]
-fn adversarial_catches_rustfmt_skip_and_cfg_attr_rustfmt_skip() {
+fn rejects_rustfmt_skip() {
     let audit = audit_py(concat!(
         "#![rustfmt::skip]\n",
         "#[rustfmt::skip] fn a() {}\n",
@@ -1422,7 +1422,7 @@ fn adversarial_catches_rustfmt_skip_and_cfg_attr_rustfmt_skip() {
 }
 
 #[test]
-fn adversarial_catches_oncelock_and_static_raw_ptr_casts() {
+fn rejects_oncelock_and_raw_ptrs() {
     let audit = audit_py(concat!(
         "static RAW: usize = foo.as_ptr() as usize;\n",
         "static LAZY: LazyLock<usize> = LazyLock::new(|| bar.as_ptr().addr());\n",
@@ -1435,7 +1435,7 @@ fn adversarial_catches_oncelock_and_static_raw_ptr_casts() {
 }
 
 #[test]
-fn adversarial_catches_static_mut_manual_primop_v16_macro_and_missing_forbid() {
+fn rejects_static_mut_and_forbid() {
     let src = concat!(
         "#[proc_macro] pub fn v16_bad(_: TokenStream) -> TokenStream { todo!() }\n",
         "static mut G: u64 = 0;\n",
@@ -1449,14 +1449,14 @@ fn adversarial_catches_static_mut_manual_primop_v16_macro_and_missing_forbid() {
 }
 
 #[test]
-fn adversarial_catches_cargo_dag_aliases_and_panic_abort() {
+fn rejects_cargo_dag_and_panic() {
     let bad = "[dependencies]\npy = { package = \"pyo3\", version = \"0.30\" }\nlibc = \"0.2\"\n[profile.release]\npanic = \"abort\"\n";
     let errs = audit_cargo_toml(Some("v16-ir"), "crates/v16-ir/Cargo.toml", bad);
     assert_eq!(errs.len(), 3, "errors: {errs:?}");
 }
 
 #[test]
-fn skips_cfg_test_but_counts_cfg_not_test_unsafe() {
+fn counts_non_test_unsafe_only() {
     let src = concat!(
         "#[cfg(not(test))] fn prod() { unsafe {} }\n",
         "#[cfg(test)] mod t { #[cfg(target_arch = \"x86_64\")] fn f() { unsafe extern \"C\" { fn u(); } unsafe { u(); } } }\n",
@@ -1467,7 +1467,7 @@ fn skips_cfg_test_but_counts_cfg_not_test_unsafe() {
 }
 
 #[test]
-fn adversarial_catches_cross_platform_undocumented_unsafe_blocks() {
+fn rejects_undocumented_unsafe() {
     let bad = concat!(
         "#[cfg(target_os = \"macos\")]\n",
         "fn darwin_undoc() { unsafe { foo(); } }\n",
@@ -1525,7 +1525,7 @@ fn adversarial_catches_cross_platform_undocumented_unsafe_blocks() {
 }
 
 #[test]
-fn adversarial_catches_valtype_bloat_and_format_cross_products() {
+fn rejects_valtype_bloat_and_format_matrix() {
     let bloated = concat!(
         "pub enum ValType { I64, F64, Bool, PyObj, T5, T6, T7, T8, T9 }\n",
         "pub struct SigKey(pub u64);\n",

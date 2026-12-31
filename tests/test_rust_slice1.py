@@ -34,7 +34,7 @@ class TestRustSlice1B(unittest.TestCase):
     def tearDown(self) -> None:
         _v16.disable()
 
-    def test_wide_signature_rejections_and_wrong_arity(self) -> None:
+    def test_wide_sig_reject_wrong_arity(self) -> None:
         def f_kw9(a0, a1, a2, a3, a4, a5, a6, a7, a8, *, kw):
             return a0
 
@@ -113,7 +113,7 @@ class TestRustSlice1B(unittest.TestCase):
         self.assertGreater(layout["caps"], 0)
         self.assertEqual(layout["iter_stack_slots"], 2)
 
-    def test_cfg_if_elif_else_for_while_and_tuple_swap(self) -> None:
+    def test_cfg_branches_loops_tuple_swap(self) -> None:
         def branch_chain(a: int, b: int, c: int) -> int:
             if a < b < c:
                 r = 10
@@ -162,7 +162,7 @@ class TestRustSlice1B(unittest.TestCase):
             assert_native_witness(self, info, label=fn.__name__)
             self.assertEqual(info["guards_in_loop"], 0)
 
-    def test_store_fast_store_fast_and_pair_return_order(self) -> None:
+    def test_store_fast_pair_return_order(self) -> None:
         def swap_pair(a: int, b: float) -> tuple[float, int]:
             x, y = a, b
             x, y = y, x
@@ -208,7 +208,7 @@ class TestRustSlice1B(unittest.TestCase):
 
         assert_native_witness(self, _v16.inspect(math_kernel), label="math_kernel")
 
-    def test_global_builtin_and_math_shadow_invalidation(self) -> None:
+    def test_global_math_shadow_invalidation(self) -> None:
         ns: dict[str, object] = {"math": math}
         exec(
             "def f_range(n):\n"
@@ -239,7 +239,7 @@ class TestRustSlice1B(unittest.TestCase):
         self.assertEqual(f_math(9.0), 0.25)  # type: ignore[operator]
         self.assertGreaterEqual(_v16.stats()["watcher_invalidations"], inv0 + 3)
 
-    def test_modify_defaults_and_modify_code_invalidation(self) -> None:
+    def test_defaults_and_code_invalidation(self) -> None:
         def f_def(a: int, b: int) -> int:
             return a + b
 
@@ -269,7 +269,7 @@ class TestRustSlice1B(unittest.TestCase):
         # INTENTIONALLY_UNCOMPILABLE: invalidated after __code__ replacement
         self.assertFalse(_v16.inspect(f_code)["compiled"])
 
-    def test_worker_thread_eval_breaker_and_monitoring_detach(self) -> None:
+    def test_thread_eval_breaker_monitoring(self) -> None:
         def hot_sum(n: int) -> int:
             acc = 0
             for i in range(n):
@@ -305,7 +305,7 @@ class TestRustSlice1B(unittest.TestCase):
             sys.monitoring.register_callback(tid, sys.monitoring.events.LINE, None)
             sys.monitoring.free_tool_id(tid)
 
-    def test_myint_bool_refcount_list_overwrite_and_destroy_stress(self) -> None:
+    def test_myint_refcount_destroy_stress(self) -> None:
         def add2(a: int, b: int) -> int:
             return a + b
 
@@ -409,7 +409,7 @@ class TestRustSlice1B(unittest.TestCase):
         finally:
             sys.modules["math"] = orig_math
 
-    def test_disable_enable_rehooks_existing_function(self) -> None:
+    def test_toggle_rehooks_existing_fn(self) -> None:
         def add_rehook(a: int, b: int) -> int:
             return a + b
 
@@ -428,7 +428,7 @@ class TestRustSlice1B(unittest.TestCase):
         assert_native_witness(self, info1, label="add_rehook_after")
         self.assertGreater(info1["native_ok_returns"], n0)
 
-    def test_unrelated_global_mutation_does_not_invalidate(self) -> None:
+    def test_unrelated_global_no_invalidate(self) -> None:
         ns: dict[str, object] = {"math": math}
         exec(
             "def hot_fn(x):\n"
@@ -469,7 +469,7 @@ class TestRustSlice1B(unittest.TestCase):
         assert_native_witness(self, info2, label="poly_add_int_again")
         self.assertGreater(info2["native_ok_returns"], info1["native_ok_returns"])
 
-    def test_global_mutation_fallback_restore_respecializes(self) -> None:
+    def test_global_mutate_respecializes(self) -> None:
         ns: dict[str, object] = {}
         exec(
             "def f_abs_restore(x):\n"
@@ -495,7 +495,7 @@ class TestRustSlice1B(unittest.TestCase):
         self.assertGreater(info2["native_ok_returns"], n1)
         self.assertEqual(info2["deopt_exits"], 0)
 
-    def test_explicit_call_respects_watched_global_mutation(self) -> None:
+    def test_explicit_call_watched_global(self) -> None:
         ns: dict[str, object] = {}
         exec(
             "def g_abs_explicit(x):\n"
@@ -511,7 +511,7 @@ class TestRustSlice1B(unittest.TestCase):
         self.assertEqual(_v16.call(fn, 2), 201)
         self.assertGreaterEqual(_v16.inspect(fn)["stock_fallbacks"], 1)
 
-    def test_loop_with_guard_reports_nonzero_guards_in_loop(self) -> None:
+    def test_loop_guard_reports_nonzero(self) -> None:
         def loop_sin(n: int, x: float) -> float:
             acc = 0.0
             for _ in range(n):
@@ -531,7 +531,7 @@ class TestRustSlice1B(unittest.TestCase):
             assert_native_witness(self, info, label=name)
             self.assertGreater(info["guards_in_loop"], 0, f"{name} expected guards_in_loop > 0")
 
-    def test_nested_loop_liveness_single_safepoint_per_loop(self) -> None:
+    def test_nested_loop_single_safepoint(self) -> None:
         def nested_while(size: int) -> int:
             total = 0
             y = 0
@@ -603,7 +603,7 @@ class TestRustSlice1B(unittest.TestCase):
         assert_native_witness(self, info, min_calls=2, label="scalar_128")
         self.assertEqual(info["op_names"].count("SafepointPoll"), 1, info["op_names"])
 
-    def test_range_const_and_dynamic_step_parity_and_cfg(self) -> None:
+    def test_range_const_dyn_step_parity(self) -> None:
         def r1(n: int) -> int:
             s = 0
             for i in range(n):
@@ -658,7 +658,7 @@ class TestRustSlice1B(unittest.TestCase):
         with self.assertRaises(ValueError):
             r3_dyn(0, 5, 0)
 
-    def test_maglev_loop_info_invariant_vs_carried_and_kills(self) -> None:
+    def test_maglev_loop_invariant_kills(self) -> None:
         # Loop-invariant locals pinned across an if/else join inside a nested loop.
         def nested_invariants(n: int, k1: int, k2: int, k3: float) -> float:
             acc = 0.0
@@ -724,7 +724,7 @@ class TestRustSlice1B(unittest.TestCase):
             self.assertEqual(info["op_names"].count("SafepointPoll"), exp_sp, info["op_names"])
         self.assertEqual(_v16.inspect(nested_invariants)["compile_metrics"]["spilled_vregs"], 0)
 
-    def test_nested_header_live_break_continue_and_range_edges(self) -> None:
+    def test_nested_break_continue_range(self) -> None:
         # Blind-review P1 regression: outer header reads x untouched by inner loop.
         def nested_header_live(n: int, m: int, seed: int) -> int:
             x = seed
@@ -802,7 +802,7 @@ class TestRustSlice1B(unittest.TestCase):
         with self.assertRaises(ValueError):
             range_const_zero()
 
-    def test_m1_exp_copysign_float_const_str_and_return_tuple(self) -> None:
+    def test_exp_copysign_const_tuple_ret(self) -> None:
         def exp_fn(x: float) -> float:
             return math.exp(x)
 
@@ -887,7 +887,7 @@ class TestRustSlice1B(unittest.TestCase):
         # Smoke-check float_fromhex_attr isn't miscompiled if rejected (store of callable).
         self.assertEqual(float_fromhex_attr(0.5), 3.5)
 
-    def test_whole_stdlib_math_table_and_domain_deopts(self) -> None:
+    def test_stdlib_math_table_deopts(self) -> None:
         unary_cases = [
             ("cbrt", -27.0), ("tan", 0.5), ("asin", 0.5), ("acos", 0.5), ("atan", 1.2),
             ("sinh", 0.5), ("cosh", 0.5), ("tanh", 0.5), ("asinh", -1.5), ("acosh", 2.0),
@@ -1018,7 +1018,7 @@ class TestResumeFrame(unittest.TestCase):
 
         return next(i.offset // 2 for i in dis.get_instructions(fn) if i.opname in opnames)
 
-    def test_resume_rejects_invalid_pc_generator_coroutine_and_non_func(self) -> None:
+    def test_resume_rejects_bad_frames(self) -> None:
         def target(x: int) -> int:
             return x + 1
 
@@ -1036,7 +1036,7 @@ class TestResumeFrame(unittest.TestCase):
         with self.assertRaises((AttributeError, TypeError, ValueError)):
             self._resume(1, 1)
 
-    def test_resume_borrowed_local_and_range_iter_refcount_parity(self) -> None:
+    def test_resume_local_iter_refcounts(self) -> None:
         import gc
 
         def target(n: int, buf: list[int]) -> int:
@@ -1068,7 +1068,7 @@ class TestResumeFrame(unittest.TestCase):
         gc.collect()
         self.assertEqual(sys.getrefcount(buf), before)
 
-    def test_resume_exception_unwind_and_refcount_parity(self) -> None:
+    def test_resume_exc_unwind_refcounts(self) -> None:
         import gc
 
         def boom(x: int, y: int) -> int:
@@ -1100,7 +1100,7 @@ class TestResumeFrame(unittest.TestCase):
         gc.collect()
         self.assertEqual(sys.getrefcount(token), before)
 
-    def test_resume_closure_and_rejects_copy_free_vars_pc(self) -> None:
+    def test_resume_closure_copy_free_vars(self) -> None:
         def make_adder(k: int):
             def inner(x: int) -> int:
                 return x + k
@@ -1113,7 +1113,7 @@ class TestResumeFrame(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._resume(cl, 0, (self._slot(_v16.DEOPT_I64, 7),))
 
-    def test_resume_recursion_limit_and_headroom_recovery(self) -> None:
+    def test_resume_recursion_limit_recovery(self) -> None:
         def make_adder(k: int):
             def inner(x: int) -> int:
                 return x + k
@@ -1143,7 +1143,7 @@ class TestResumeFrame(unittest.TestCase):
         finally:
             sys.setrecursionlimit(old_limit)
 
-    def test_resume_pep669_line_events_and_fresh_thread_tlbc(self) -> None:
+    def test_resume_pep669_and_thread_tlbc(self) -> None:
         import threading
 
         def mon_target(n: int) -> int:

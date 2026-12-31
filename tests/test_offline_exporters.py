@@ -119,7 +119,7 @@ class OfflineTests(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 parse_gperftools_cpu_profile(raw)
 
-    def test_profile(self):
+    def test_profile_export(self):
         for mode in ("prim", "line"):
             with self.subTest(mode=mode):
                 self.check_profile(mode)
@@ -167,7 +167,7 @@ class OfflineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             export_pprof_from_records([REC], self.raw, granularity="unknown")
 
-    def test_jitdump(self):
+    def test_jitdump_export(self):
         code = bytes(range(32))
 
         def read_code(addr, size):
@@ -262,7 +262,7 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(format_v16_frame(4100, records), "py::example +0x4 at mod.py:55 (bc=8)")
         self.assertEqual(format_v16_frame(4112, records), "py::example +0x10 at mod.py (bc=22)")
 
-    def test_frame(self):
+    def test_frame_export(self):
         self.assertIsNone(format_v16_frame(0x1020, [REC]))
         self.assertIsNone(format_v16_frame(0x1004, [replace(REC, unload_mono_ns=160)]))
         self.assertEqual(

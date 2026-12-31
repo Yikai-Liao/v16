@@ -21,6 +21,7 @@
 - Never edit `policy.toml`, `bench/**`, `tests/**`, `tools/**`, or `.github/**` in opt PRs. Refactors set `ratchet_mode="refactor"` + non-empty `phase` in `bench/ratchet.json`; never skip benchmarks.
 - Small vertical slices, 64-bit only: ship live-witness slices per commit (no big-bang dumps); 64-bit targets only.
 - Overlapping review & CI ratchet: 2+ cross-family, multi-size, full-scope reviews per slice; every bug adds test + CI class detector.
+- Concise test names (CI-enforced by `tools/repo_guard.py`): Rust `#[test] fn` `<= 40` chars, Python `def test_*` `<= 44` chars (`<subject>_<behavior>`). Put shared context in `mod` / `class Test*` and details in docstrings; never chain `_and_..._and_` sentences or process tags (`adversarial_catches_*`, `review*_p*`, `addendum*_bug*`).
 
 ## Local Gates
 

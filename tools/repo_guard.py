@@ -12,7 +12,8 @@ from functools import lru_cache
 
 REPO_PFX = ("crates/", "python/", "bench/", "tests/", "tools/", "docs/", "conformance/", ".github/")
 CITED_EXT = (".rs", ".c", ".h", ".py", ".toml", ".yml", ".yaml", ".md", ".json")
-SKIP_DIRS = frozenset({".git", "build", "target", ".venv", ".venv-ft", "node_modules", "__pycache__", "dist"})
+SKIP_DIRS = frozenset({".git", ".venv", ".venv-ft", "node_modules", "__pycache__"})
+ROOT_SKIP_DIRS = frozenset({"build", "target", "dist"})
 SKIP_EXT = (".pyc", ".so", ".dylib", ".pyd", ".o")
 ENG_PFX = ("python/", "crates/")
 ENG_EXACT = frozenset({"pyproject.toml", "uv.lock", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"})
@@ -51,6 +52,26 @@ PROTECTED = {
 _GLOB_RE = re.compile(r"\*\*/|\*\*|\*|\?|.")
 _SLOC_RE = re.compile(r'//[^\n]*|/\*|\*/|r(#*)"[\s\S]*?"\1|"(?:\\.|[^"\\])*"')
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+MAX_RUST_TEST_NAME = 40
+MAX_PY_TEST_NAME = 44
+_BANNED_TEST_NAME_RE = re.compile(
+    r"_and_.*_and_"
+    r"|^(?:test_)?adversarial_catches_"
+    r"|(?:^|_)review.*_p[^_]*(?:_|$)"
+    r"|(?:^|_)addendum.*_bug[^_]*(?:_|$)",
+    re.IGNORECASE,
+)
+_RUST_FN_SIG_RE = re.compile(
+    r"(?:pub(?:\s*\([^)]*\))?\s+)?"
+    r"(?:(?:default|const|async|unsafe)\s+)*"
+    r'(?:extern\s+(?:"[^"]*"\s+)?)?'
+    r"fn\s+(?:r#)?([^\W0-9][^\s(<{;:,]*)"
+)
+_RUST_MOD_SIG_RE = re.compile(
+    r"(?:pub(?:\s*\([^)]*\))?\s+)?"
+    r"(?:unsafe\s+)?"
+    r"mod\s+(?:r#)?[^\W0-9][^\s{;]*\s*\{"
+)
 
 
 @lru_cache(maxsize=None)
@@ -73,7 +94,9 @@ def _scan_files(root: str) -> tuple[list[str], dict[str, int]]:
                 if e.is_symlink():
                     continue
                 if e.is_dir(follow_symlinks=False):
-                    if nm not in SKIP_DIRS and not nm.startswith("build-") and not nm.endswith(".egg-info") and not (rd == "bench" and nm == "results"):
+                    in_src_tree = rd.startswith(("crates", "tests", "python", "tools"))
+                    skip_gen = (not in_src_tree) and (nm in ROOT_SKIP_DIRS or nm.startswith("build-"))
+                    if nm not in SKIP_DIRS and not skip_gen and not nm.endswith(".egg-info") and not (rd == "bench" and nm == "results"):
                         stack.append((e.path, pfx + nm))
                 elif nm != ".DS_Store" and not nm.endswith(SKIP_EXT):
                     rel = pfx + nm
@@ -438,6 +461,317 @@ def check_no_semicolon_packing(root: str, files: list[str], cache: dict[str, str
     return errs
 
 
+def _audit_test_name(rel: str, ln: int, name: str, limit: int, *, is_py: bool) -> list[str]:
+    errs: list[str] = []
+    if len(name) > limit:
+        errs.append(f"test-naming[too-long] {rel}:{ln}: {name} (len={len(name)} > {limit})")
+    body = name[5:] if is_py and name.startswith("test_") else name
+    if len([part for part in body.split("_") if part]) < 2:
+        errs.append(
+            f"test-naming[too-short] {rel}:{ln}: {name} "
+            "(use <subject>_<behavior> with >=2 components)"
+        )
+    if _BANNED_TEST_NAME_RE.search(name):
+        errs.append(
+            f"test-naming[banned-pattern] {rel}:{ln}: {name} "
+            "(avoid chained _and_ sentences or process/review prefixes)"
+        )
+    return errs
+
+
+def _strip_rust_comments_and_strings(src: str) -> str:
+    """Replace Rust comments and string/char interiors with spaces, preserving line numbers."""
+    out: list[str] = []
+    n, i = len(src), 0
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            while i < n and src[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            depth = 1
+            out.extend((" ", " "))
+            i += 2
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    out.extend((" ", " "))
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    out.extend((" ", " "))
+                    i += 2
+                else:
+                    out.append("\n" if src[i] == "\n" else " ")
+                    i += 1
+            continue
+        raw_start = i
+        if ch in ("b", "c") and nxt == "r":
+            raw_start = i + 1
+        elif ch != "r":
+            raw_start = -1
+        if raw_start != -1 and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
+            j = raw_start + 1
+            while j < n and src[j] == "#":
+                j += 1
+            if j < n and src[j] == '"':
+                hashes = j - (raw_start + 1)
+                close = '"' + "#" * hashes
+                out.extend(" " * (j - i))
+                out.append('"')
+                j += 1
+                end = src.find(close, j)
+                stop = n if end == -1 else end
+                for k in range(j, stop):
+                    out.append("\n" if src[k] == "\n" else " ")
+                if end != -1:
+                    out.append('"')
+                    out.extend(" " * hashes)
+                    i = end + len(close)
+                else:
+                    i = n
+                continue
+        if ch == '"':
+            out.append('"')
+            i += 1
+            while i < n:
+                c = src[i]
+                if c == "\\" and i + 1 < n:
+                    out.append("\n" if src[i + 1] == "\n" else " ")
+                    out.append(" ")
+                    i += 2
+                elif c == '"':
+                    out.append('"')
+                    i += 1
+                    break
+                else:
+                    out.append("\n" if c == "\n" else " ")
+                    i += 1
+            continue
+        if ch == "'" and i + 2 < n:
+            if nxt == "\\":
+                end = src.find("'", i + 2)
+                if end != -1 and end - i <= 12 and "\n" not in src[i:end]:
+                    out.append("'")
+                    out.extend(" " * (end - i - 1))
+                    out.append("'")
+                    i = end + 1
+                    continue
+            elif src[i + 2] == "'" and nxt != "\n":
+                out.extend(("'", " ", "'"))
+                i += 3
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _norm_rust_ident(seg: str) -> str:
+    s = seg.strip()
+    return s[2:] if s.startswith("r#") else s
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(text):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}" and depth > 0:
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(text[start:idx].strip())
+            start = idx + 1
+    tail = text[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _rust_attr_matches(body: str, target: str) -> bool:
+    s = body.strip()
+    if not s:
+        return False
+    if "(" not in s:
+        head = s.split("=", 1)[0]
+        return _norm_rust_ident(head.split("::")[-1]) == target
+    head, _, rest = s.partition("(")
+    norm_head = _norm_rust_ident(head.split("::")[-1])
+    if norm_head == target:
+        return True
+    if norm_head == "cfg_attr" and rest.rstrip().endswith(")"):
+        inner = rest.rstrip()[:-1]
+        args = _split_top_level_commas(inner)
+        return any(_rust_attr_matches(arg, target) for arg in args[1:])
+    return False
+
+
+def _is_rust_test_attr(body: str) -> bool:
+    return _rust_attr_matches(body, "test")
+
+
+def _is_rust_ignore_attr(body: str) -> bool:
+    return _rust_attr_matches(body, "ignore")
+
+
+def _is_rust_direct_ignore_attr(body: str) -> bool:
+    s = body.strip()
+    if not s:
+        return False
+    head = s.split("=", 1)[0].split("(", 1)[0]
+    return _norm_rust_ident(head.split("::")[-1]) == "ignore"
+
+
+def _is_rust_direct_test_attr(body: str) -> bool:
+    s = body.strip()
+    return bool(s) and "(" not in s and _norm_rust_ident(s.split("=", 1)[0].split("::")[-1]) == "test"
+
+
+def _is_rust_cfg_attr(body: str) -> bool:
+    return _rust_attr_matches(body, "cfg")
+
+
+def _iter_rust_attrs(clean: str, *, inner: bool = False):
+    n, i = len(clean), 0
+    while i < n:
+        if clean[i] == "#":
+            j = i + 1
+            while j < n and clean[j].isspace():
+                j += 1
+            if inner:
+                if j >= n or clean[j] != "!":
+                    i += 1
+                    continue
+                j += 1
+                while j < n and clean[j].isspace():
+                    j += 1
+            if j < n and clean[j] == "[":
+                body_start = j + 1
+                depth = 0
+                while j < n:
+                    if clean[j] == "[":
+                        depth += 1
+                    elif clean[j] == "]":
+                        depth -= 1
+                        if depth == 0:
+                            yield i, j + 1, body_start, j, clean[body_start:j]
+                            i = j + 1
+                            break
+                    j += 1
+                else:
+                    return
+                continue
+        i += 1
+
+
+def _rust_brace_close(clean: str, brace_open: int) -> int:
+    depth, j = 0, brace_open
+    while j < len(clean):
+        depth += (clean[j] == "{") - (clean[j] == "}")
+        if depth == 0:
+            return j
+        j += 1
+    return len(clean)
+
+
+def _rust_enclosing_cfg_scopes(src: str, clean: str) -> list[tuple[int, int, tuple[str, ...]]]:
+    scopes: list[tuple[int, int, tuple[str, ...]]] = []
+    attrs = list(_iter_rust_attrs(clean))
+    n_attrs, i = len(attrs), 0
+    while i < n_attrs:
+        group = [attrs[i]]
+        while i + 1 < n_attrs and clean[group[-1][1] : attrs[i + 1][0]].strip() == "":
+            i += 1
+            group.append(attrs[i])
+        i += 1
+        pos = group[-1][1]
+        while pos < len(clean) and clean[pos].isspace():
+            pos += 1
+        mod_m = _RUST_MOD_SIG_RE.match(clean, pos)
+        if mod_m is None:
+            continue
+        mod_cfgs = tuple(
+            re.sub(r"\s+", "", src[bs:be])
+            for _, _, bs, be, body in group
+            if _is_rust_cfg_attr(body)
+        )
+        if mod_cfgs:
+            b_open = mod_m.end() - 1
+            scopes.append((b_open, _rust_brace_close(clean, b_open), mod_cfgs))
+    brace_spans: list[tuple[int, int]] = []
+    stack: list[int] = []
+    for idx, ch in enumerate(clean):
+        if ch == "{":
+            stack.append(idx)
+        elif ch == "}" and stack:
+            brace_spans.append((stack.pop(), idx))
+    for start, _end, bs, be, body in _iter_rust_attrs(clean, inner=True):
+        if not _is_rust_cfg_attr(body):
+            continue
+        enclosing = [sp for sp in brace_spans if sp[0] < start < sp[1]]
+        sp_start, sp_end = min(enclosing, key=lambda sp: sp[1] - sp[0]) if enclosing else (0, len(clean))
+        scopes.append((sp_start, sp_end, (re.sub(r"\s+", "", src[bs:be]),)))
+    return scopes
+
+
+def _iter_rust_test_decls(src: str, clean: str | None = None):
+    cl = _strip_rust_comments_and_strings(src) if clean is None else clean
+    attrs = list(_iter_rust_attrs(cl))
+    n_attrs, i = len(attrs), 0
+    while i < n_attrs:
+        group = [attrs[i]]
+        while i + 1 < n_attrs and cl[group[-1][1] : attrs[i + 1][0]].strip() == "":
+            i += 1
+            group.append(attrs[i])
+        i += 1
+        bodies = [b for _, _, _, _, b in group]
+        if not any(_is_rust_test_attr(b) for b in bodies):
+            continue
+        pos = group[-1][1]
+        while pos < len(cl) and cl[pos].isspace():
+            pos += 1
+        fn_m = _RUST_FN_SIG_RE.match(cl, pos)
+        if fn_m is None:
+            continue
+        raw_bodies = [src[bs:be] for _, _, bs, be, _ in group]
+        yield fn_m.group(1), fn_m.start(1), fn_m.end(), bodies, raw_bodies
+
+
+def _check_rust_test_names_src(src: str, rel: str) -> list[str]:
+    errs: list[str] = []
+    for name, name_pos, _end, _bodies, _raw in _iter_rust_test_decls(src):
+        ln = src.count("\n", 0, name_pos) + 1
+        errs.extend(_audit_test_name(rel, ln, name, MAX_RUST_TEST_NAME, is_py=False))
+    return errs
+
+
+def _check_py_test_names_src(src: str, rel: str) -> list[str]:
+    import ast
+    try:
+        tree = ast.parse(src, filename=rel)
+    except SyntaxError:
+        return []
+    errs: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+            errs.extend(_audit_test_name(rel, node.lineno, node.name, MAX_PY_TEST_NAME, is_py=True))
+    return errs
+
+
+def check_test_naming(root: str, files: list[str], cache: dict[str, str]) -> list[str]:
+    errs: list[str] = []
+    for rel in files:
+        if rel.startswith("crates/") and rel.endswith(".rs"):
+            errs.extend(_check_rust_test_names_src(_read(root, rel, cache), rel))
+        elif rel.startswith("tests/") and rel.endswith(".py"):
+            errs.extend(_check_py_test_names_src(_read(root, rel, cache), rel))
+    return errs
+
+
 def check_orphaned_tests(root: str, files: list[str], cache: dict[str, str]) -> list[str]:
     runners = [
         r for r in files
@@ -796,25 +1130,35 @@ def classify_diff(git_dir: str, base: str, head: str) -> dict:
     }
 
 
-def _rust_test_map(src: str) -> tuple[dict[str, int], int]:
-    fn_re = re.compile(r"((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)\s*\(")
+def _rust_test_map(src: str) -> tuple[dict[str, tuple[int, tuple[str, ...]]], int]:
     as_re = re.compile(r"\b(?:(?:assert(?:_eq|_ne|_matches)?|panic)!\s*[\(\{\[]|assert_\w+\s*\()")
-    cl, tests, ign = _strip_comments(src, True), {}, 0
-    for m in fn_re.finditer(cl):
-        if not re.search(r"#\[(?:\w+::)*test\b", m.group(1)):
-            continue
-        if re.search(r"#\[ignore\b", m.group(1)):
+    cl, tests, ign = _strip_rust_comments_and_strings(src), {}, 0
+    cfg_scopes = _rust_enclosing_cfg_scopes(src, cl)
+    for name, name_pos, fn_end, bodies, raw_bodies in _iter_rust_test_decls(src, cl):
+        if any(_is_rust_direct_ignore_attr(b) for b in bodies):
             ign += 1
             continue
-        if (b := cl.find("{", m.end())) == -1:
+        if (b := cl.find("{", fn_end)) == -1:
             continue
-        d, j = 0, b
-        while j < len(cl):
-            d += (cl[j] == "{") - (cl[j] == "}")
-            if d == 0:
-                break
-            j += 1
-        tests[m.group(2)] = len(as_re.findall(cl[b + 1 : j]))
+        j = _rust_brace_close(cl, b)
+        has_direct = any(_is_rust_direct_test_attr(body) for body in bodies)
+        preds = [
+            re.sub(r"\s+", "", raw)
+            for body, raw in zip(bodies, raw_bodies, strict=True)
+            if _is_rust_cfg_attr(body)
+            or _is_rust_ignore_attr(body)
+            or (not has_direct and _is_rust_test_attr(body))
+        ]
+        for sp_start, sp_end, scope_preds in cfg_scopes:
+            if sp_start <= name_pos < sp_end:
+                preds.extend(scope_preds)
+        cfg_preds = tuple(sorted(preds))
+        cnt = len(as_re.findall(cl[b + 1 : j]))
+        if name in tests:
+            prev_cnt, prev_preds = tests[name]
+            tests[name] = (min(prev_cnt, cnt), tuple(sorted(set(prev_preds) | set(cfg_preds))))
+        else:
+            tests[name] = (cnt, cfg_preds)
     return tests, ign
 
 
@@ -1198,11 +1542,13 @@ def check_diff(git_dir: str, base: str, head: str) -> dict:
             v.append(f"[test-integrity] deleted/renamed {op}")
         elif np.startswith("tests/") and np.endswith(".py") and np != "tests/_witness.py" and st != "D":
             try:
-                hs = _audit_py_source(show(head, np), np, check_witness=False, ban_redef=True)
+                head_src = show(head, np)
+                hs = _audit_py_source(head_src, np, check_witness=False, ban_redef=True)
             except SyntaxError as exc:
                 v.append(f"[test-integrity] syntax error in {np}: {exc}")
             else:
                 v.extend(hs["redefs"])
+                v.extend(_check_py_test_names_src(head_src, np))
                 if np.startswith("tests/test_"):
                     if hs["gutted"]:
                         v.append(f"[test-integrity] gutted {np}: {hs['gutted']}")
@@ -1213,9 +1559,13 @@ def check_diff(git_dir: str, base: str, head: str) -> dict:
                         for fn, on in bs["fn_asserts"].items():
                             if hs["fn_asserts"].get(fn, -1) < on:
                                 v.append(f"[test-integrity] deleted/shrunk {np}::{fn}")
+        if np.startswith("crates/") and np.endswith(".rs") and st != "D":
+            v.extend(_check_rust_test_names_src(show(head, np), np))
         if "tests/_witness.py" in (op, np) and is_mod:
             try:
-                head_ast = ast.parse(show(head, np))
+                head_src = show(head, np)
+                v.extend(_check_py_test_names_src(head_src, np))
+                head_ast = ast.parse(head_src)
             except SyntaxError as exc:
                 v.append(f"[witness] syntax error in {np}: {exc}")
             else:
@@ -1245,9 +1595,12 @@ def check_diff(git_dir: str, base: str, head: str) -> dict:
             hm, hi = _rust_test_map(show(head, np))
             if hi > bi:
                 v.append(f"[governance] added #[ignore] in governance.rs ({bi}->{hi})")
-            for tn, cnt in bt.items():
-                if hm.get(tn, -1) < cnt:
+            for tn, (cnt, bcfg) in bt.items():
+                head_entry = hm.get(tn)
+                if head_entry is None or head_entry[0] < cnt:
                     v.append(f"[governance] deleted/shrunk governance.rs::{tn}")
+                elif head_entry[1] != bcfg and head_entry[1] != ():
+                    v.append(f"[governance] gated governance.rs::{tn} ({bcfg}->{head_entry[1]})")
         if "tools/repo_guard.py" in (op, np) and is_mod:
             try:
                 ot, nt = ast.parse(show(mb, op)), ast.parse(show(head, np))
@@ -1422,6 +1775,7 @@ def main(argv: list[str] | None = None) -> int:
         + check_cargo_lock(root, cache)
         + check_version_parity(root, cache)
         + check_orphaned_tests(root, files, cache)
+        + check_test_naming(root, files, cache)
     )
     e_errs, warns = check_dead_env_vars(root, files, ratchet, cache)
     errors.extend(e_errs)

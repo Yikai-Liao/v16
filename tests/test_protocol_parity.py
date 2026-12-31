@@ -128,7 +128,16 @@ def _values_equal(exp: Any, got: Any) -> bool:
 def _snapshot_obj(obj: Any) -> Any:
     if isinstance(obj, memoryview):
         try:
-            return ("mv", obj.format, obj.tobytes())
+            mode = "ro" if obj.readonly else "rw"
+            logical = obj.tobytes()
+            if obj.c_contiguous:
+                return ("mv", obj.format, mode, obj.shape, obj.strides, logical)
+            backing: bytes | None = None
+            if isinstance(obj.obj, (bytes, bytearray)):
+                backing = bytes(obj.obj)
+            elif isinstance(obj.obj, array.array):
+                backing = obj.obj.tobytes()
+            return ("mv", obj.format, mode, obj.shape, obj.strides, logical, backing)
         except ValueError:
             return ("mv", "<released>")
     if isinstance(obj, bytearray):
@@ -205,23 +214,25 @@ def _diff_calls(
             exp_states.append([_snapshot_obj(a) for a in args])
 
     jit_calls = make_calls()
+    pre_inputs: list[tuple[Any, ...]] = []
     got_outcomes: list[tuple[str, Any]] = []
     got_states: list[list[Any]] = []
     _V16.enable(warmup=1)
     exec(code, jit_ns)
     jit_fn = jit_ns[fn_name]
     for args in jit_calls:
+        pre_inputs.append(tuple(_snapshot_obj(a) for a in args))
         got_outcomes.append(_call_outcome(jit_fn, args))
         got_states.append([_snapshot_obj(a) for a in args])
 
     tag = label or fn_name
     case.assertEqual(len(exp_outcomes), len(got_outcomes), f"{tag}: call count mismatch")
-    for idx, (call_args, exp, got, es, gs) in enumerate(
-        zip(jit_calls, exp_outcomes, got_outcomes, exp_states, got_states, strict=True)
+    for idx, (pre_args, exp, got, es, gs) in enumerate(
+        zip(pre_inputs, exp_outcomes, got_outcomes, exp_states, got_states, strict=True)
     ):
-        _assert_outcome_equal(case, exp, got, f"{tag}[call#{idx}]", call_args)
+        _assert_outcome_equal(case, exp, got, f"{tag}[call#{idx}]", pre_args)
         case.assertEqual(
-            es, gs, f"{tag}[call#{idx}] args={call_args!r}: post-call argument state mismatch"
+            es, gs, f"{tag}[call#{idx}] args={pre_args!r}: post-call argument state mismatch"
         )
     return _V16.inspect(jit_fn)
 
@@ -274,7 +285,7 @@ class TestProtocolParity(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 assert_family_closure(fam, bad, tot)
 
-    def test_math_f64_family_closure_and_adversarial_oracle(self) -> None:
+    def test_math_f64_family_closure(self) -> None:
         self.assertEqual(len(MATH_F64_UNARY), 27)
         self.assertEqual(len(MATH_F64_BINARY), 4)
         native_count = 0
@@ -377,7 +388,7 @@ class TestProtocolParity(unittest.TestCase):
             exp_patch = _run_patch(False)
         got_patch = _run_patch(True)
         for i, (e, g) in enumerate(zip(exp_patch, got_patch, strict=True)):
-            _assert_outcome_equal(self, e, g, f"MATH_F64.monkey_patch[{i}]")
+            _assert_outcome_equal(self, e, g, f"MATH_F64.monkey_patch[{i}]", (0.5,))
 
     def test_math_pred_and_int_family_closures(self) -> None:
         pred_native = 0
@@ -433,7 +444,7 @@ class TestProtocolParity(unittest.TestCase):
                 int_native += 1
         assert_family_closure("MATH_INT", int_native, len(MATH_INT_UNARY) + len(MATH_INT_BINARY))
 
-    def test_tuple_return_family_closure_and_refcounts(self) -> None:
+    def test_tuple_return_closure_refcounts(self) -> None:
         arities = sorted(TUPLE_RETURN_ARITIES)
         native_count = 0
         for arity in arities:
@@ -464,7 +475,7 @@ class TestProtocolParity(unittest.TestCase):
                 native_count += 1
         assert_family_closure("TUPLE_RETURN", native_count, len(arities))
 
-    def test_pep3118_numeric_1d_family_closure_and_edge_cases(self) -> None:
+    def test_pep3118_1d_family_closure(self) -> None:
         native_count = 0
         for fmt in PEP3118_NUMERIC_FORMATS:
             vals: list[int] | list[float] = (
@@ -547,7 +558,7 @@ class TestProtocolParity(unittest.TestCase):
 
         assert_family_closure("PEP3118_NUMERIC_1D", native_count, len(PEP3118_NUMERIC_FORMATS) + 2)
 
-    def test_seq_tail_heterog_and_alias_mutation_oracle(self) -> None:
+    def test_seq_tail_heterog_and_alias(self) -> None:
         native_count = 0
         info_get = _diff_calls(
             self,
@@ -590,7 +601,7 @@ class TestProtocolParity(unittest.TestCase):
         if _is_truly_native(info_sum):
             native_count += 1
 
-        def _alias_run(under_jit: bool) -> tuple[list[tuple[str, Any]], int]:
+        def _alias_run(under_jit: bool) -> tuple[list[tuple[str, Any]], list[tuple[Any, ...]], int]:
             ns: dict[str, Any] = {}
             code = compile(
                 "def f_alias(a, b):\n"
@@ -608,18 +619,23 @@ class TestProtocolParity(unittest.TestCase):
                     exec(code, ns)
             fn = ns["f_alias"]
             out = []
+            inputs: list[tuple[Any, ...]] = []
             for _ in range(3):
-                out.append(_call_outcome(fn, ([10, 20], [30, 40])))
+                pair = ([10, 20], [30, 40])
+                inputs.append((_snapshot_obj(pair[0]), _snapshot_obj(pair[1])))
+                out.append(_call_outcome(fn, pair))
             aliased = [10, 20]
+            snap = _snapshot_obj(aliased)
+            inputs.append(("aliased", snap, snap))
             out.append(_call_outcome(fn, (aliased, aliased)))
             info = _V16.inspect(fn) if under_jit else {}
-            return out, int(_is_truly_native(info))
+            return out, inputs, int(_is_truly_native(info))
 
         with _V16.disabled():
-            exp_al, _ = _alias_run(False)
-        got_al, nat_al = _alias_run(True)
-        for idx, (e, g) in enumerate(zip(exp_al, got_al, strict=True)):
-            _assert_outcome_equal(self, e, g, f"SEQ_TAIL_HETEROG.alias[{idx}]")
+            exp_al, _, _ = _alias_run(False)
+        got_al, alias_inputs, nat_al = _alias_run(True)
+        for idx, (e, g, inp) in enumerate(zip(exp_al, got_al, alias_inputs, strict=True)):
+            _assert_outcome_equal(self, e, g, f"SEQ_TAIL_HETEROG.alias[{idx}]", inp)
         native_count += nat_al
 
         def _uaf_run(under_jit: bool) -> tuple[tuple[str, Any], int, int]:
@@ -657,7 +673,9 @@ class TestProtocolParity(unittest.TestCase):
         with _V16.disabled():
             exp_uaf, exp_drift, _ = _uaf_run(False)
         got_uaf, got_drift, nat_uaf = _uaf_run(True)
-        _assert_outcome_equal(self, exp_uaf, got_uaf, "SEQ_TAIL_HETEROG.swap_head")
+        _assert_outcome_equal(
+            self, exp_uaf, got_uaf, "SEQ_TAIL_HETEROG.swap_head", (["sentinel"], "replacement")
+        )
         self.assertEqual(got_drift, exp_drift, "SEQ_TAIL_HETEROG.swap_head refcount drift")
         native_count += nat_uaf
 
@@ -898,6 +916,94 @@ class TestProtocolParity(unittest.TestCase):
                 label=f"F64_ARITH_DENSE.{op_name}",
             )
             assert_native_witness(self, info, label=f"F64_ARITH_DENSE.{op_name}")
+
+    def test_parity_error_reports_pre_call_input(self) -> None:
+        with self.assertRaises(AssertionError) as cm:
+            _assert_outcome_equal(
+                self,
+                ("val", 0.500000999999),
+                ("val", 0.5000009999989999),
+                "MATH.hypot[call#0]",
+                (0.001, 0.5),
+            )
+        msg = str(cm.exception)
+        self.assertNotIn("False is not true", msg)
+        self.assertIn("args=(0.001, 0.5)", msg)
+        self.assertIn("diff=1 ULP", msg)
+
+        # End-to-end _diff_calls check: mutating bytearray write succeeds (01 02 03 -> 09 02 03)
+        # while return value differs under enabled vs disabled; failure must show pre-call bytes.
+        mut_src = (
+            "def f_mut_diag(buf, idx, val):\n"
+            "    buf[idx] = val\n"
+            "    return 1 if _probe_enabled() else 0\n"
+        )
+        with self.assertRaises(AssertionError) as cm_ba:
+            _diff_calls(
+                self,
+                mut_src,
+                "f_mut_diag",
+                lambda: [(bytearray(b"\x01\x02\x03"), 0, 9)],
+                {"_probe_enabled": _V16.is_enabled},
+                label="MUT.ba",
+            )
+        ba_msg = str(cm_ba.exception)
+        self.assertIn(repr(b"\x01\x02\x03"), ba_msg)
+        self.assertNotIn(repr(b"\x09\x02\x03"), ba_msg)
+        self.assertIn("expected=0 (int), got=1 (int)", ba_msg)
+
+        # Shared memoryview buffer reused across writes: call#1 fails while call#0 matches;
+        # failure must show the exact pre-call bytes of call#1 (01 0b 0c), not call#2 or post-call.
+        mv_src = (
+            "def f_mv_diag(mv, idx, val):\n"
+            "    mv[idx] = val\n"
+            "    return (1 if (idx == 1 and _probe_enabled()) else 0)\n"
+        )
+
+        def _make_mv_calls() -> list[tuple[Any, ...]]:
+            backing = bytearray(b"\x0a\x0b\x0c")
+            mv = memoryview(backing)
+            return [(mv, 0, 1), (mv, 1, 2), (mv, 2, 3)]
+
+        with self.assertRaises(AssertionError) as cm_mv:
+            _diff_calls(
+                self,
+                mv_src,
+                "f_mv_diag",
+                _make_mv_calls,
+                {"_probe_enabled": _V16.is_enabled},
+                label="MUT.mv",
+            )
+        mv_msg = str(cm_mv.exception)
+        self.assertIn("MUT.mv[call#1]", mv_msg)
+        self.assertIn(repr(b"\x01\x0b\x0c"), mv_msg)
+        self.assertIn("'rw'", mv_msg)
+        self.assertNotIn(repr(b"\x01\x02\x0c"), mv_msg)
+        self.assertNotIn(repr(b"\x01\x02\x03"), mv_msg)
+
+        # Writable vs read-only and strided vs contiguous memoryviews over equal logical bytes
+        # report distinct modes/layouts, and released memoryviews remain reportable without raising.
+        rw_mv = memoryview(bytearray(b"\x01\x03\x05"))
+        ro_mv = memoryview(b"\x01\x03\x05")
+        strided_mv = memoryview(bytearray(b"\x01\x02\x03\x04\x05\x06"))[::2]
+        with self.assertRaises(AssertionError) as cm_rw:
+            _assert_outcome_equal(self, ("val", 0), ("val", 1), "MV.rw", (_snapshot_obj(rw_mv), 2))
+        with self.assertRaises(AssertionError) as cm_ro:
+            _assert_outcome_equal(self, ("val", 0), ("val", 1), "MV.ro", (_snapshot_obj(ro_mv), 2))
+        with self.assertRaises(AssertionError) as cm_st:
+            _assert_outcome_equal(
+                self, ("val", 5), ("val", 3), "MV.strided", (_snapshot_obj(strided_mv), 2)
+            )
+        self.assertIn("'rw'", str(cm_rw.exception))
+        self.assertIn("(1,)", str(cm_rw.exception))
+        self.assertIn("'ro'", str(cm_ro.exception))
+        self.assertIn("(2,)", str(cm_st.exception))
+        self.assertIn(repr(b"\x01\x02\x03\x04\x05\x06"), str(cm_st.exception))
+        self.assertNotEqual(_snapshot_obj(rw_mv), _snapshot_obj(ro_mv))
+        self.assertNotEqual(_snapshot_obj(rw_mv), _snapshot_obj(strided_mv))
+        strided_mv.release()
+        rw_mv.release()
+        self.assertEqual(_snapshot_obj(rw_mv), ("mv", "<released>"))
 
 
 if __name__ == "__main__":
