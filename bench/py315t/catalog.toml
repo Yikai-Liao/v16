@@ -11,6 +11,7 @@ library_paths = ["crates", "python", "Cargo.toml", "Cargo.lock"]
 
 [build]
 type = "python"
+abi_lane = "py315t"
 uv_args = ["--python", "3.15t"]
 worker_relpath = "bench/python/worker.py"
 worker_args = ["--worker", "--lane", "py315t"]

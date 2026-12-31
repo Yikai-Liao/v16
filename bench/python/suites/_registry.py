@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 import hashlib
 import importlib
+import importlib.util
 import math
 import os
 import re
@@ -301,7 +302,8 @@ class BenchCase:
         return Kernel(self, col, seed, module)
 
     def descriptor(self):
-        impls = ["v16", "cpython"] + (["cpp-o3"] if self.cpp else [])
+        has_cpp_peer = self.cpp and importlib.util.find_spec("v16._bench_ref") is not None
+        impls = ["v16", "cpython"] + (["cpp-o3"] if has_cpp_peer else [])
         return benchkit.CaseDef(self.id, self.operation,
             {"workload": self.workload, "regime": self.regime}, self.work_units,
             [f"{impl}/{self.execution}" for impl in impls], self.prepare,
