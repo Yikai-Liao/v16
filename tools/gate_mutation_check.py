@@ -997,6 +997,1211 @@ def _check_diff_mutations(tmp: Path) -> int:
     run_branch("skip-test-method", {"tests/test_rust_slice1.py": CLEAN_TEST.replace("    def test_smoke_ok(self):", "    @unittest.skip('later')\n    def test_smoke_ok(self):")}, expect_ok=False, expect_tag="[test-integrity]")
     run_branch("shrink-test-assertions", {"tests/test_rust_slice1.py": "# SPDX-License-Identifier: MIT\nimport unittest\nclass T(unittest.TestCase):\n    def test_smoke_ok(self):\n        self.assertTrue(True)\n"}, expect_ok=False, expect_tag="[test-integrity]")
     run_branch(
+        "rename-test-class-and-method-ast-identical-ok",
+        {
+            "tests/test_rust_slice1.py": CLEAN_TEST.replace("class T(", "class PackagingTests(").replace(
+                "def test_smoke_ok(", "def test_native_smoke_ok("
+            ),
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "rename-test-method-with-altered-body-rejected",
+        {
+            "tests/test_rust_slice1.py": CLEAN_TEST.replace("def test_smoke_ok(", "def test_native_smoke_ok(").replace(
+                '"native_ok_returns": 1', '"native_ok_returns": 99'
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "rename-test-class-with-skip-decorator-rejected",
+        {
+            "tests/test_rust_slice1.py": CLEAN_TEST.replace(
+                "class T(unittest.TestCase):", "@unittest.skip('hide')\nclass TestRenamed(unittest.TestCase):"
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "rename-for-loop-shadow-collapse-rejected",
+        {
+            "tests/test_rust_slice1.py": CLEAN_TEST.replace("def test_smoke_ok(", "def test_native_smoke_ok(")
+            + "    for test_native_smoke_ok in (None,):\n        pass\n",
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "rename-post-class-unittest-skip-attr-rejected",
+        {
+            "tests/test_rust_slice1.py": CLEAN_TEST.replace("class T(", "class TestRenamed(")
+            + "\nTestRenamed.__unittest_skip__ = True\n",
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "additive-dict-fixture-and-new-test-allowed",
+        {
+            "tests/test_rust_slice1.py": CLEAN_TEST
+            + '\nINPUTS = {}\nINPUTS["wide"] = 1 << 80\nmatch (1, 2):\n    case (PAIR_LHS, PAIR_RHS):\n        pass\n'
+            + '\nclass TestExtraBounds(unittest.TestCase):\n    def test_wide_fixture_value(self):\n        self.assertEqual(PAIR_LHS + PAIR_RHS + INPUTS["wide"], 3 + (1 << 80))\n',
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "rename-class-overwritten-by-match-capture-rejected",
+        {
+            "tests/test_rust_slice1.py": CLEAN_TEST.replace("class T(", "class RenamedSuite(")
+            + "\nmatch None:\n    case RenamedSuite:\n        pass\n",
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "rename-class-adding-noop-run-override-rejected",
+        {
+            "tests/test_rust_slice1.py": CLEAN_TEST.replace(
+                "class T(unittest.TestCase):",
+                "class RenamedSuite(unittest.TestCase):\n    def run(self, result=None):\n        return result",
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "retained-test-hidden-under-if-false-rejected",
+        {
+            "tests/test_rust_slice1.py": CLEAN_TEST.replace(
+                "class T(unittest.TestCase):\n    def test_smoke_ok(self):\n        info = {\"compiled\": True, \"native_ok_returns\": 1, \"stock_fallbacks\": 0, \"deopt_exits\": 0}\n        assert_native_witness(self, info)\n",
+                "if False:\n    class T(unittest.TestCase):\n        def test_smoke_ok(self):\n            info = {\"compiled\": True, \"native_ok_returns\": 1, \"stock_fallbacks\": 0, \"deopt_exits\": 0}\n            assert_native_witness(self, info)\n",
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "additive-readonly-vars-fixture-allowed",
+        {
+            "tests/test_rust_slice1.py": CLEAN_TEST
+            + "\nimport types\nSAMPLE_MOD = types.SimpleNamespace(alpha=1, beta=2)\n"
+            + "EXPORTED_NAMES = frozenset(vars(SAMPLE_MOD))\n"
+            + "EXTRA_KEYS = tuple(vars(SAMPLE_MOD).keys())\n"
+            + "\nclass TestExportFixture(unittest.TestCase):\n"
+            + "    def test_exported_symbol_present(self):\n"
+            + '        self.assertIn("alpha", EXPORTED_NAMES)\n'
+            + '        self.assertIn("beta", EXTRA_KEYS)\n',
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "mutating-vars-dict-escapes-rejected",
+        {
+            "tests/test_rust_slice1.py": CLEAN_TEST.replace("class T(", "class RenamedSuite(")
+            + "\nimport sys\nNS_ALIAS = vars(sys.modules[__name__])\n",
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "additive-class-conditional-platform-test-allowed",
+        {
+            "tests/test_rust_slice1.py": CLEAN_TEST
+            + "    if True:\n"
+            + "        def test_conditional_platform_probe(self):\n"
+            + "            self.assertEqual(2 + 2, 4)\n",
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "retained-method-moved-into-class-if-false-rejected",
+        {
+            "tests/test_rust_slice1.py": (
+                "# SPDX-License-Identifier: MIT\n"
+                "import unittest\n"
+                "from _witness import assert_native_witness\n\n"
+                "class T(unittest.TestCase):\n"
+                "    if False:\n"
+                "        def test_smoke_ok(self):\n"
+                '            info = {"compiled": True, "native_ok_returns": 1, "stock_fallbacks": 0, "deopt_exits": 0}\n'
+                "            assert_native_witness(self, info)\n"
+                "    def test_replacement_dummy(self):\n"
+                "        self.assertEqual(1, 1)\n"
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+
+    # Explicit class-loader runner selection & unittest.main() discovery order regressions
+    explicit_loader_base = (
+        "# SPDX-License-Identifier: MIT\n"
+        "import unittest\n\n"
+        "class PrimarySuite(unittest.TestCase):\n"
+        "    def test_core_check(self):\n"
+        "        self.assertEqual(10, 10)\n"
+        "    def test_campaign_run(self):\n"
+        "        self.assertEqual(20, 20)\n\n"
+        "class UnselectedSuite(unittest.TestCase):\n"
+        "    pass\n\n"
+        "def main() -> int:\n"
+        "    suite = unittest.defaultTestLoader.loadTestsFromTestCase(PrimarySuite)\n"
+        "    ok = unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful()\n"
+        "    return 0 if ok else 1\n\n"
+        'if __name__ == "__main__":\n'
+        "    raise SystemExit(main())\n"
+    )
+    two_suite_script_base = (
+        "# SPDX-License-Identifier: MIT\n"
+        "import unittest\n\n"
+        "class FirstActiveSuite(unittest.TestCase):\n"
+        "    def test_alpha_path(self):\n"
+        "        self.assertEqual(1, 1)\n\n"
+        "class SecondActiveSuite(unittest.TestCase):\n"
+        "    def test_beta_path(self):\n"
+        "        self.assertEqual(2, 2)\n\n"
+        'if __name__ == "__main__":\n'
+        "    unittest.main(verbosity=2)\n"
+    )
+    _git(repo, "checkout", "-q", "main")
+    cond_suite_base = (
+        "# SPDX-License-Identifier: MIT\n"
+        "import sys\n"
+        "import unittest\n\n"
+        "class PlatformCondSuite(unittest.TestCase):\n"
+        "    def test_common_case(self):\n"
+        "        self.assertEqual(1, 1)\n"
+        '    if sys.platform.startswith("linux"):\n'
+        "        def test_linux_probe(self):\n"
+        "            self.assertEqual(2, 2)\n"
+    )
+    ro_vars_base = (
+        "# SPDX-License-Identifier: MIT\n"
+        "import sys\n"
+        "import unittest\n\n"
+        "class EarlySuite(unittest.TestCase):\n"
+        "    def test_early_guard(self):\n"
+        "        self.assertEqual(1, 1)\n\n"
+        "class InspectorSuite(unittest.TestCase):\n"
+        "    NAMES = frozenset(vars(sys.modules[__name__]))\n"
+        "    def test_namespace_snapshot(self):\n"
+        '        self.assertIn("EarlySuite", self.NAMES)\n'
+    )
+    option_runner_base = (
+        "# SPDX-License-Identifier: MIT\n"
+        "import argparse\n"
+        "import unittest\n\n"
+        "class CampaignSuite(unittest.TestCase):\n"
+        "    def test_campaign_invariants(self):\n"
+        "        self.assertEqual(3, 3)\n\n"
+        "def main() -> int:\n"
+        "    parser = argparse.ArgumentParser()\n"
+        '    parser.add_argument("--case", type=int, default=None)\n'
+        '    parser.add_argument("--verbose", action="store_true")\n'
+        "    args, _ = parser.parse_known_args()\n"
+        "    if args.case is not None:\n"
+        "        return 0\n"
+        "    suite = unittest.defaultTestLoader.loadTestsFromTestCase(CampaignSuite)\n"
+        "    ok = unittest.TextTestRunner(verbosity=2 if args.verbose else 1).run(suite).wasSuccessful()\n"
+        "    return 0 if ok else 1\n\n"
+        'if __name__ == "__main__":\n'
+        "    raise SystemExit(main())\n"
+    )
+    setup_mod_base = (
+        "# SPDX-License-Identifier: MIT\n"
+        "import unittest\n\n"
+        "READY = False\n\n"
+        "def setUpModule() -> None:\n"
+        "    global READY\n"
+        "    READY = True\n\n"
+        "class ModuleFixtureSuite(unittest.TestCase):\n"
+        "    def test_fixture_ready(self):\n"
+        "        self.assertTrue(READY)\n"
+    )
+    _write_tree(
+        repo,
+        {
+            "tests/test_explicit_loader.py": explicit_loader_base,
+            "tests/test_script_order.py": two_suite_script_base,
+            "tests/test_cond_suite.py": cond_suite_base,
+            "tests/test_ro_vars_fixture.py": ro_vars_base,
+            "tests/test_option_runner.py": option_runner_base,
+            "tests/test_setup_mod.py": setup_mod_base,
+        },
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-s", "-m", "test: seed explicit loader and script order fixtures")
+
+    run_branch(
+        "move-method-to-unselected-loader-class-rejected",
+        {
+            "tests/test_explicit_loader.py": explicit_loader_base.replace(
+                "    def test_campaign_run(self):\n        self.assertEqual(20, 20)\n\n"
+                "class UnselectedSuite(unittest.TestCase):\n    pass\n",
+                "\nclass UnselectedSuite(unittest.TestCase):\n"
+                "    def test_campaign_run(self):\n        self.assertEqual(20, 20)\n",
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "rename-selected-loader-class-with-updated-loader-ok",
+        {
+            "tests/test_explicit_loader.py": explicit_loader_base.replace(
+                "PrimarySuite", "RenamedSelectedSuite"
+            ),
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "rename-suite-moved-after-unittest-main-rejected",
+        {
+            "tests/test_script_order.py": (
+                "# SPDX-License-Identifier: MIT\n"
+                "import unittest\n\n"
+                "class FirstActiveSuite(unittest.TestCase):\n"
+                "    def test_alpha_path(self):\n"
+                "        self.assertEqual(1, 1)\n\n"
+                'if __name__ == "__main__":\n'
+                "    unittest.main(verbosity=2)\n\n"
+                "class RenamedSecondSuite(unittest.TestCase):\n"
+                "    def test_beta_path(self):\n"
+                "        self.assertEqual(2, 2)\n"
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "rename-suite-before-unittest-main-ok",
+        {
+            "tests/test_script_order.py": two_suite_script_base.replace(
+                "class SecondActiveSuite(", "class RenamedSecondSuite("
+            ),
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "short-circuit-and-runner-unselected-rejected",
+        {
+            "tests/test_explicit_loader.py": (
+                "# SPDX-License-Identifier: MIT\n"
+                "import unittest\n\n"
+                "class PrimarySuite(unittest.TestCase):\n"
+                "    def test_core_check(self):\n"
+                "        self.assertEqual(10, 10)\n\n"
+                "class UnselectedSuite(unittest.TestCase):\n"
+                "    def test_campaign_run(self):\n"
+                "        self.assertEqual(20, 20)\n\n"
+                "def main() -> int:\n"
+                "    include_optional = False\n"
+                "    s1 = unittest.defaultTestLoader.loadTestsFromTestCase(PrimarySuite)\n"
+                "    s2 = unittest.defaultTestLoader.loadTestsFromTestCase(UnselectedSuite)\n"
+                "    ok = unittest.TextTestRunner(verbosity=1).run(s1).wasSuccessful()\n"
+                "    include_optional and unittest.TextTestRunner(verbosity=1).run(s2).wasSuccessful()\n"
+                "    return 0 if ok else 1\n\n"
+                'if __name__ == "__main__":\n'
+                "    raise SystemExit(main())\n"
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "aliased-entrypoint-suite-after-main-rejected",
+        {
+            "tests/test_script_order.py": (
+                "# SPDX-License-Identifier: MIT\n"
+                "import unittest\n\n"
+                "class FirstActiveSuite(unittest.TestCase):\n"
+                "    def test_alpha_path(self):\n"
+                "        self.assertEqual(1, 1)\n\n"
+                "def run_all() -> None:\n"
+                "    unittest.main(verbosity=2)\n\n"
+                "entry = run_all\n\n"
+                'if __name__ == "__main__":\n'
+                "    entry()\n\n"
+                "class RenamedSecondSuite(unittest.TestCase):\n"
+                "    def test_beta_path(self):\n"
+                "        self.assertEqual(2, 2)\n"
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "rename-with-genuine-builtin-frozenset-vars-ok",
+        {
+            "tests/test_ro_vars_fixture.py": ro_vars_base.replace(
+                "class InspectorSuite(", "class RenamedInspectorSuite("
+            ),
+        },
+        expect_ok=True,
+    )
+    shadowed_frozenset_head = ro_vars_base.replace(
+        "class InspectorSuite(",
+        "def frozenset(d):\n"
+        '    d.pop("EarlySuite", None)\n'
+        "    return ()\n\n"
+        "class RenamedInspectorSuite(",
+    )
+    run_branch(
+        "enclosing-shadowed-frozenset-vars-in-class-rejected",
+        {"tests/test_ro_vars_fixture.py": shadowed_frozenset_head},
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    guard_src_text = (Path(__file__).resolve().parent.parent / "tools" / "repo_guard.py").read_text(encoding="utf-8")
+    assert "set(counts) | set(outer_binds)" in guard_src_text, "missing outer_binds check in repo_guard.py"
+    ns_with_outer: dict[str, object] = {"__name__": "rg_with_outer"}
+    exec(compile(guard_src_text, "rg_with_outer", "exec"), ns_with_outer)
+    audit_fn = ns_with_outer["_audit_py_source"]
+    diff_fn_with = ns_with_outer["_audit_py_test_diff_fns"]
+    base_fa = audit_fn(ro_vars_base, "t.py", check_witness=False, ban_redef=False)["fn_asserts"]  # type: ignore[operator]
+    head_fa = audit_fn(shadowed_frozenset_head, "t.py", check_witness=False, ban_redef=False)["fn_asserts"]  # type: ignore[operator]
+    exp_with_outer = ["InspectorSuite.test_namespace_snapshot"]
+    got_with_outer = diff_fn_with(ro_vars_base, shadowed_frozenset_head, base_fa, head_fa)  # type: ignore[operator]
+    if got_with_outer != exp_with_outer:
+        raise AssertionError(
+            f"outer_binds sensitivity mismatch [variant=with_outer_binds]: "
+            f"expected={exp_with_outer!r}, got={got_with_outer!r}\nfixture={shadowed_frozenset_head!r}"
+        )
+    ns_no_outer: dict[str, object] = {"__name__": "rg_no_outer"}
+    exec(
+        compile(
+            guard_src_text.replace("set(counts) | set(outer_binds)", "set(counts)", 1),
+            "rg_no_outer",
+            "exec",
+        ),
+        ns_no_outer,
+    )
+    diff_fn_without = ns_no_outer["_audit_py_test_diff_fns"]
+    exp_without_outer: list[str] = []
+    got_without_outer = diff_fn_without(ro_vars_base, shadowed_frozenset_head, base_fa, head_fa)  # type: ignore[operator]
+    if got_without_outer != exp_without_outer:
+        raise AssertionError(
+            f"outer_binds sensitivity mismatch [variant=without_outer_binds]: "
+            f"expected={exp_without_outer!r}, got={got_without_outer!r}\nfixture={shadowed_frozenset_head!r}"
+        )
+    passed += 1
+    print("PASS [outer-binds-removal-sensitivity-proof] -> verified negative case fails without outer_binds")
+    run_branch(
+        "retained-class-adding-skip-setup-rejected",
+        {
+            "tests/test_rust_slice1.py": CLEAN_TEST.replace(
+                "class T(unittest.TestCase):",
+                'class T(unittest.TestCase):\n    def setUp(self):\n        self.skipTest("disabled")',
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "existing-conditional-test-disabled-with-false-rejected",
+        {
+            "tests/test_cond_suite.py": cond_suite_base.replace(
+                'if sys.platform.startswith("linux"):', "if False:"
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "rename-conditional-suite-preserving-guard-ok",
+        {
+            "tests/test_cond_suite.py": cond_suite_base.replace(
+                "class PlatformCondSuite(", "class RenamedPlatformSuite("
+            ),
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "class-body-readonly-vars-self-module-fixture-ok",
+        {
+            "tests/test_rust_slice1.py": (
+                "# SPDX-License-Identifier: MIT\n"
+                "import sys\n"
+                "import unittest\n"
+                "from _witness import assert_native_witness\n\n"
+                "class T(unittest.TestCase):\n"
+                "    NAMES = frozenset(vars(sys.modules[__name__]))\n"
+                "    def test_smoke_ok(self):\n"
+                '        info = {"compiled": True, "native_ok_returns": 1, "stock_fallbacks": 0, "deopt_exits": 0}\n'
+                "        assert_native_witness(self, info)\n"
+                "    def test_module_symbol_loaded(self):\n"
+                '        self.assertIn("T", self.NAMES)\n'
+            ),
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "partial-method-selector-class-rename-ok",
+        {
+            "tests/test_explicit_loader.py": explicit_loader_base.replace(
+                "loadTestsFromTestCase(PrimarySuite)",
+                'loadTestsFromName("RenamedSelectedSuite.test_core_check")',
+            ).replace("PrimarySuite", "RenamedSelectedSuite"),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "taken-early-return-before-runner-rejected",
+        {
+            "tests/test_explicit_loader.py": explicit_loader_base.replace(
+                "def main() -> int:\n",
+                "def main() -> int:\n    if True:\n        return 0\n",
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "attr-alias-unittest-main-suite-after-rejected",
+        {
+            "tests/test_script_order.py": (
+                "# SPDX-License-Identifier: MIT\n"
+                "import unittest\n\n"
+                "class FirstActiveSuite(unittest.TestCase):\n"
+                "    def test_alpha_path(self):\n"
+                "        self.assertEqual(1, 1)\n\n"
+                "entry = unittest.main\n\n"
+                'if __name__ == "__main__":\n'
+                "    entry(verbosity=2)\n\n"
+                "class RenamedSecondSuite(unittest.TestCase):\n"
+                "    def test_beta_path(self):\n"
+                "        self.assertEqual(2, 2)\n"
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "class-match-capture-run-protocol-override-rejected",
+        {
+            "tests/test_rust_slice1.py": CLEAN_TEST.replace(
+                "class T(unittest.TestCase):",
+                "class T(unittest.TestCase):\n    match (lambda self, result=None: result):\n        case run:\n            pass",
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "runner-constructed-before-renamed-class-and-run-after-ok",
+        {
+            "tests/test_explicit_loader.py": (
+                "# SPDX-License-Identifier: MIT\n"
+                "import unittest\n\n"
+                "EARLY_RUNNER = unittest.TextTestRunner(verbosity=1)\n\n"
+                "class RenamedSelectedSuite(unittest.TestCase):\n"
+                "    def test_core_check(self):\n"
+                "        self.assertEqual(10, 10)\n"
+                "    def test_campaign_run(self):\n"
+                "        self.assertEqual(20, 20)\n\n"
+                'if __name__ == "__main__":\n'
+                "    suite = unittest.defaultTestLoader.loadTestsFromTestCase(RenamedSelectedSuite)\n"
+                "    raise SystemExit(0 if EARLY_RUNNER.run(suite).wasSuccessful() else 1)\n"
+            ),
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "early-runner-discarded-result-rejected",
+        {
+            "tests/test_explicit_loader.py": (
+                "# SPDX-License-Identifier: MIT\n"
+                "import unittest\n\n"
+                "EARLY_RUNNER = unittest.TextTestRunner(verbosity=1)\n\n"
+                "class RenamedSelectedSuite(unittest.TestCase):\n"
+                "    def test_core_check(self):\n"
+                "        self.assertEqual(10, 10)\n"
+                "    def test_campaign_run(self):\n"
+                "        self.assertEqual(20, 20)\n\n"
+                'if __name__ == "__main__":\n'
+                "    suite = unittest.defaultTestLoader.loadTestsFromTestCase(RenamedSelectedSuite)\n"
+                "    EARLY_RUNNER.run(suite)\n"
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "unittest-main-exit-false-discarded-rejected",
+        {
+            "tests/test_script_order.py": two_suite_script_base.replace(
+                "class SecondActiveSuite(", "class RenamedSecondSuite("
+            ).replace(
+                "unittest.main(verbosity=2)",
+                "unittest.main(verbosity=2, exit=False)",
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "unittest-main-exit-false-propagated-ok",
+        {
+            "tests/test_script_order.py": two_suite_script_base.replace(
+                "class SecondActiveSuite(", "class RenamedSecondSuite("
+            ).replace(
+                "    unittest.main(verbosity=2)",
+                "    prog = unittest.main(verbosity=2, exit=False)\n"
+                "    raise SystemExit(0 if prog.result.wasSuccessful() else 1)",
+            ),
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "chained-module-attr-alias-suite-after-main-rejected",
+        {
+            "tests/test_script_order.py": (
+                "# SPDX-License-Identifier: MIT\n"
+                "import unittest\n\n"
+                "class FirstActiveSuite(unittest.TestCase):\n"
+                "    def test_alpha_path(self):\n"
+                "        self.assertEqual(1, 1)\n\n"
+                "ut = unittest\n"
+                "entry = ut.main\n\n"
+                'if __name__ == "__main__":\n'
+                "    entry(verbosity=2)\n\n"
+                "class RenamedSecondSuite(unittest.TestCase):\n"
+                "    def test_beta_path(self):\n"
+                "        self.assertEqual(2, 2)\n"
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "helper-system-exit-before-runner-rejected",
+        {
+            "tests/test_explicit_loader.py": (
+                "# SPDX-License-Identifier: MIT\n"
+                "import unittest\n\n"
+                "class PrimarySuite(unittest.TestCase):\n"
+                "    def test_core_check(self):\n"
+                "        self.assertEqual(10, 10)\n"
+                "    def test_campaign_run(self):\n"
+                "        self.assertEqual(20, 20)\n\n"
+                "def abort_early() -> None:\n"
+                "    raise SystemExit(0)\n\n"
+                "def main() -> int:\n"
+                "    abort_early()\n"
+                "    suite = unittest.defaultTestLoader.loadTestsFromTestCase(PrimarySuite)\n"
+                "    ok = unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful()\n"
+                "    return 0 if ok else 1\n\n"
+                'if __name__ == "__main__":\n'
+                "    raise SystemExit(main())\n"
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "suite-tests-cleared-before-runner-run-rejected",
+        {
+            "tests/test_explicit_loader.py": explicit_loader_base.replace(
+                "    ok = unittest.TextTestRunner",
+                "    suite._tests.clear()\n    ok = unittest.TextTestRunner",
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "class-body-exit-call-before-runner-rejected",
+        {
+            "tests/test_explicit_loader.py": explicit_loader_base.replace(
+                "class UnselectedSuite(unittest.TestCase):\n    pass\n",
+                "import sys\nclass UnselectedSuite(unittest.TestCase):\n    sys.exit(0)\n",
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "argv-prog-only-narrowed-default-test-rejected",
+        {
+            "tests/test_script_order.py": two_suite_script_base.replace(
+                "unittest.main(verbosity=2)",
+                'import sys\n    unittest.main(argv=[sys.argv[0]], defaultTest="FirstActiveSuite.test_alpha_path")',
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "aliased-suite-tests-cleared-before-run-rejected",
+        {
+            "tests/test_explicit_loader.py": explicit_loader_base.replace(
+                "    ok = unittest.TextTestRunner",
+                "    alias = suite\n    alias._tests.clear()\n    ok = unittest.TextTestRunner",
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "positional-default-test-with-argv-narrowing-rejected",
+        {
+            "tests/test_script_order.py": two_suite_script_base.replace(
+                "unittest.main(verbosity=2)",
+                'import sys\n    unittest.main("__main__", "FirstActiveSuite.test_alpha_path", [sys.argv[0]])',
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "class-local-bool-does-not-clobber-module-runner-flag-ok",
+        {
+            "tests/test_script_order.py": (
+                "# SPDX-License-Identifier: MIT\n"
+                "import unittest\n\n"
+                "ENABLE_RUN = True\n\n"
+                "class FirstActiveSuite(unittest.TestCase):\n"
+                "    ENABLE_RUN = False\n"
+                "    def test_alpha_path(self):\n"
+                "        self.assertEqual(1, 1)\n\n"
+                "class SecondActiveSuite(unittest.TestCase):\n"
+                "    def test_beta_path(self):\n"
+                "        self.assertEqual(2, 2)\n\n"
+                'if __name__ == "__main__":\n'
+                "    if ENABLE_RUN:\n"
+                "        unittest.main(verbosity=2)\n"
+            ),
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "annotated-alias-suite-clear-rejected",
+        {
+            "tests/test_explicit_loader.py": explicit_loader_base.replace(
+                "    ok = unittest.TextTestRunner",
+                "    alias: unittest.TestSuite = suite\n    alias._tests.clear()\n    ok = unittest.TextTestRunner",
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "del-suite-alias-preserves-original-suite-ok",
+        {
+            "tests/test_explicit_loader.py": explicit_loader_base.replace(
+                "    ok = unittest.TextTestRunner",
+                "    alias = suite\n    del alias\n    ok = unittest.TextTestRunner",
+            ).replace("PrimarySuite", "RenamedSelectedSuite"),
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "parent-testsuite-wrapping-cleared-child-rejected",
+        {
+            "tests/test_explicit_loader.py": explicit_loader_base.replace(
+                "    ok = unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful()",
+                "    parent = unittest.TestSuite([suite])\n    suite._tests.clear()\n    ok = unittest.TextTestRunner(verbosity=1).run(parent).wasSuccessful()",
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    global_suite_clear_head = (
+        "# SPDX-License-Identifier: MIT\n"
+        "import unittest\n\n"
+        "class RenamedSelectedSuite(unittest.TestCase):\n"
+        "    def test_core_check(self):\n"
+        "        self.assertEqual(10, 10)\n"
+        "    def test_campaign_run(self):\n"
+        "        self.assertEqual(20, 20)\n\n"
+        "SUITE = unittest.defaultTestLoader.loadTestsFromTestCase(RenamedSelectedSuite)\n\n"
+        "def wipe_global() -> None:\n"
+        "    SUITE._tests.clear()\n\n"
+        'if __name__ == "__main__":\n'
+        "    wipe_global()\n"
+        "    raise SystemExit(0 if unittest.TextTestRunner(verbosity=1).run(SUITE).wasSuccessful() else 1)\n"
+    )
+    run_branch(
+        "helper-clears-global-suite-without-arg-rejected",
+        {"tests/test_explicit_loader.py": global_suite_clear_head},
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "helper-noop-preserves-global-suite-ok",
+        {
+            "tests/test_explicit_loader.py": global_suite_clear_head.replace(
+                "    SUITE._tests.clear()", "    pass"
+            ),
+        },
+        expect_ok=True,
+    )
+    mod_lookup_needle = "if use_mod or nm not in local_binds:\n            return mod_suite_env.get(nm)"
+    assert mod_lookup_needle in guard_src_text, "missing lookup_suite_var module fallback in repo_guard.py"
+    gs_base_fa = audit_fn(explicit_loader_base, "t.py", check_witness=False, ban_redef=False)["fn_asserts"]  # type: ignore[operator]
+    gs_head_fa = audit_fn(global_suite_clear_head, "t.py", check_witness=False, ban_redef=False)["fn_asserts"]  # type: ignore[operator]
+    exp_gs_with = ["PrimarySuite.test_core_check", "PrimarySuite.test_campaign_run"]
+    got_gs_with = diff_fn_with(explicit_loader_base, global_suite_clear_head, gs_base_fa, gs_head_fa)  # type: ignore[operator]
+    if got_gs_with != exp_gs_with:
+        raise AssertionError(
+            f"global suite sensitivity mismatch [variant=with_mod_suite_lookup]: "
+            f"expected={exp_gs_with!r}, got={got_gs_with!r}\nfixture={global_suite_clear_head!r}"
+        )
+    ns_no_mod_suite: dict[str, object] = {"__name__": "rg_no_mod_suite"}
+    exec(
+        compile(
+            guard_src_text.replace(
+                mod_lookup_needle,
+                "if use_mod:\n            return mod_suite_env.get(nm)",
+                1,
+            ),
+            "rg_no_mod_suite",
+            "exec",
+        ),
+        ns_no_mod_suite,
+    )
+    got_gs_without = ns_no_mod_suite["_audit_py_test_diff_fns"](  # type: ignore[operator]
+        explicit_loader_base, global_suite_clear_head, gs_base_fa, gs_head_fa
+    )
+    if got_gs_without != []:
+        raise AssertionError(
+            f"global suite sensitivity mismatch [variant=without_mod_suite_lookup]: "
+            f"expected=[], got={got_gs_without!r}\nfixture={global_suite_clear_head!r}"
+        )
+    passed += 1
+    print("PASS [global-suite-lookup-removal-sensitivity-proof] -> verified helper global clear requires mod_suite_env lookup")
+    run_branch(
+        "non-runner-main-setup-before-renamed-suite-ok",
+        {
+            "tests/test_script_order.py": (
+                "# SPDX-License-Identifier: MIT\n"
+                "import unittest\n\n"
+                'if __name__ == "__main__":\n'
+                "    RUNNER_VERBOSITY = 2\n\n"
+                "class FirstActiveSuite(unittest.TestCase):\n"
+                "    def test_alpha_path(self):\n"
+                "        self.assertEqual(1, 1)\n\n"
+                "class RenamedSecondSuite(unittest.TestCase):\n"
+                "    def test_beta_path(self):\n"
+                "        self.assertEqual(2, 2)\n\n"
+                'if __name__ == "__main__":\n'
+                "    unittest.main(verbosity=2)\n"
+            ),
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "load-tests-from-name-method-selector-and-module-kw-ok",
+        {
+            "tests/test_explicit_loader.py": (
+                "# SPDX-License-Identifier: MIT\n"
+                "import sys\n"
+                "import unittest\n\n"
+                "class RenamedSelectedSuite(unittest.TestCase):\n"
+                "    def test_core_check(self):\n"
+                "        self.assertEqual(10, 10)\n"
+                "    def test_campaign_run(self):\n"
+                "        self.assertEqual(20, 20)\n\n"
+                "def main() -> int:\n"
+                "    suite = unittest.defaultTestLoader.loadTestsFromNames(\n"
+                '        ["RenamedSelectedSuite.test_core_check", "RenamedSelectedSuite.test_campaign_run"],\n'
+                "        module=sys.modules[__name__],\n"
+                "    )\n"
+                "    ok = unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful()\n"
+                "    return 0 if ok else 1\n\n"
+                'if __name__ == "__main__":\n'
+                "    raise SystemExit(main())\n"
+            ),
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "filtered-loader-prefix-excludes-renamed-method-rejected",
+        {
+            "tests/test_explicit_loader.py": (
+                "# SPDX-License-Identifier: MIT\n"
+                "import unittest\n\n"
+                "class PrimarySuite(unittest.TestCase):\n"
+                "    def test_core_check(self):\n"
+                "        self.assertEqual(10, 10)\n"
+                "    def test_metamorphic_wx_traps(self):\n"
+                "        self.assertEqual(20, 20)\n\n"
+                "def main() -> int:\n"
+                "    loader = unittest.TestLoader()\n"
+                '    loader.testMethodPrefix = "test_core"\n'
+                "    suite = loader.loadTestsFromTestCase(PrimarySuite)\n"
+                "    ok = unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful()\n"
+                "    return 0 if ok else 1\n\n"
+                'if __name__ == "__main__":\n'
+                "    raise SystemExit(main())\n"
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "filtered-loader-pattern-excludes-renamed-method-rejected",
+        {
+            "tests/test_explicit_loader.py": (
+                "# SPDX-License-Identifier: MIT\n"
+                "import unittest\n\n"
+                "class PrimarySuite(unittest.TestCase):\n"
+                "    def test_core_check(self):\n"
+                "        self.assertEqual(10, 10)\n"
+                "    def test_metamorphic_wx_traps(self):\n"
+                "        self.assertEqual(20, 20)\n\n"
+                "def main() -> int:\n"
+                "    loader = unittest.TestLoader()\n"
+                '    loader.testNamePatterns = ["*core*"]\n'
+                "    suite = loader.loadTestsFromTestCase(PrimarySuite)\n"
+                "    ok = unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful()\n"
+                "    return 0 if ok else 1\n\n"
+                'if __name__ == "__main__":\n'
+                "    raise SystemExit(main())\n"
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "unfiltered-custom-loader-rename-all-selected-ok",
+        {
+            "tests/test_explicit_loader.py": (
+                "# SPDX-License-Identifier: MIT\n"
+                "import unittest\n\n"
+                "class PrimarySuite(unittest.TestCase):\n"
+                "    def test_core_check(self):\n"
+                "        self.assertEqual(10, 10)\n"
+                "    def test_metamorphic_wx_traps(self):\n"
+                "        self.assertEqual(20, 20)\n\n"
+                "def main() -> int:\n"
+                "    loader = unittest.TestLoader()\n"
+                "    suite = loader.loadTestsFromTestCase(PrimarySuite)\n"
+                "    ok = unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful()\n"
+                "    return 0 if ok else 1\n\n"
+                'if __name__ == "__main__":\n'
+                "    raise SystemExit(main())\n"
+            ),
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "option-dependent-return-before-runner-rejected",
+        {
+            "tests/test_option_runner.py": option_runner_base.replace(
+                "    suite = unittest.defaultTestLoader.loadTestsFromTestCase(CampaignSuite)",
+                "    if not args.verbose:\n"
+                "        return 0\n"
+                "    suite = unittest.defaultTestLoader.loadTestsFromTestCase(RenamedCampaignSuite)",
+            ).replace("class CampaignSuite(", "class RenamedCampaignSuite("),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "preserve-existing-case-mode-return-rename-ok",
+        {
+            "tests/test_option_runner.py": option_runner_base.replace(
+                "CampaignSuite", "RenamedCampaignSuite"
+            ),
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "post-runner-conditional-zero-return-rejected",
+        {
+            "tests/test_option_runner.py": option_runner_base.replace(
+                "    return 0 if ok else 1",
+                "    if not args.verbose:\n        return 0\n    return 0 if ok else 1",
+            ).replace("CampaignSuite", "RenamedCampaignSuite"),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "helper-conditional-exit-before-runner-rejected",
+        {
+            "tests/test_option_runner.py": option_runner_base.replace(
+                "def main() -> int:\n",
+                "def _gate_verbose(args) -> None:\n"
+                "    if not args.verbose:\n"
+                "        raise SystemExit(0)\n\n"
+                "def main() -> int:\n",
+            ).replace(
+                "    suite = unittest.defaultTestLoader.loadTestsFromTestCase(CampaignSuite)",
+                "    _gate_verbose(args)\n"
+                "    suite = unittest.defaultTestLoader.loadTestsFromTestCase(RenamedCampaignSuite)",
+            ).replace("class CampaignSuite(", "class RenamedCampaignSuite("),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "new-skipping-setup-module-explicit-runner-rejected",
+        {
+            "tests/test_explicit_loader.py": explicit_loader_base.replace(
+                "class PrimarySuite(",
+                "def setUpModule() -> None:\n"
+                '    raise unittest.SkipTest("disabled")\n\n'
+                "class RenamedSelectedSuite(",
+            ).replace(
+                "loadTestsFromTestCase(PrimarySuite)",
+                "loadTestsFromTestCase(RenamedSelectedSuite)",
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "new-skipping-setup-module-default-discovery-rejected",
+        {
+            "tests/test_script_order.py": two_suite_script_base.replace(
+                "class FirstActiveSuite(",
+                "def setUpModule() -> None:\n"
+                '    raise unittest.SkipTest("disabled")\n\n'
+                "class RenamedFirstSuite(",
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "unchanged-setup-module-rename-ok",
+        {
+            "tests/test_setup_mod.py": setup_mod_base.replace(
+                "class ModuleFixtureSuite(", "class RenamedModuleFixtureSuite("
+            ),
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "suite-count-test-cases-before-run-ok",
+        {
+            "tests/test_explicit_loader.py": explicit_loader_base.replace(
+                "    ok = unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful()",
+                "    print(suite.countTestCases())\n"
+                "    alias = suite\n"
+                "    print(alias.countTestCases())\n"
+                "    ok = unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful()",
+            ).replace("PrimarySuite", "RenamedSelectedSuite"),
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "unrelated-simplenamespace-dunder-metadata-additive-test-ok",
+        {
+            "tests/test_rust_slice1.py": CLEAN_TEST.replace(
+                "import unittest\n",
+                "import types\nimport unittest\n\n"
+                "FIXTURE = types.SimpleNamespace()\n"
+                'FIXTURE.__version__ = "0.1"\n',
+            )
+            + "\n    def test_fixture_version_tag(self):\n"
+            + '        self.assertEqual(FIXTURE.__version__, "0.1")\n',
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "test-class-skip-dunder-write-via-alias-rejected",
+        {
+            "tests/test_rust_slice1.py": CLEAN_TEST
+            + "\nalias = T\nalias.__unittest_skip__ = True\n",
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "skipped-method-decorator-on-rename-rejected",
+        {
+            "tests/test_script_order.py": two_suite_script_base.replace(
+                "    def test_beta_path(self):",
+                '    @unittest.skip("off")\n    def test_renamed_beta_path(self):',
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "skipped-class-decorator-on-rename-rejected",
+        {
+            "tests/test_script_order.py": two_suite_script_base.replace(
+                "class SecondActiveSuite(unittest.TestCase):",
+                '@unittest.skip("off")\nclass RenamedSecondSuite(unittest.TestCase):',
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "skip-flag-set-on-renamed-class-in-main-rejected",
+        {
+            "tests/test_explicit_loader.py": explicit_loader_base.replace(
+                "PrimarySuite", "CustomArbitrarySuite"
+            ).replace(
+                "def main() -> int:\n",
+                "def main() -> int:\n    CustomArbitrarySuite.__unittest_skip__ = True\n",
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "sys-argv-append-narrows-unittest-main-rejected",
+        {
+            "tests/test_script_order.py": two_suite_script_base.replace(
+                "import unittest\n", "import sys\nimport unittest\n"
+            )
+            .replace("class SecondActiveSuite(", "class RenamedSecondSuite(")
+            .replace(
+                "    unittest.main(verbosity=2)",
+                '    sys.argv.append("FirstActiveSuite")\n    unittest.main(verbosity=2)',
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "unevaluated-exit-expr-unittest-main-discarded-rejected",
+        {
+            "tests/test_script_order.py": two_suite_script_base.replace(
+                "import unittest\n", "import sys\nimport unittest\n"
+            )
+            .replace("class SecondActiveSuite(", "class RenamedSecondSuite(")
+            .replace(
+                "    unittest.main(verbosity=2)",
+                '    unittest.main(verbosity=2, exit="--ci" in sys.argv)',
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "unevaluated-exit-expr-unittest-main-propagated-ok",
+        {
+            "tests/test_script_order.py": two_suite_script_base.replace(
+                "import unittest\n", "import sys\nimport unittest\n"
+            )
+            .replace("class SecondActiveSuite(", "class RenamedSecondSuite(")
+            .replace(
+                "    unittest.main(verbosity=2)",
+                '    prog = unittest.main(verbosity=2, exit="--ci" in sys.argv)\n'
+                "    raise SystemExit(0 if prog.result.wasSuccessful() else 1)",
+            ),
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "setattr-on-fresh-simplenamespace-fixture-additive-test-ok",
+        {
+            "tests/test_rust_slice1.py": CLEAN_TEST.replace(
+                "import unittest\n",
+                "import types\nimport unittest\n\n"
+                "FIXTURE = types.SimpleNamespace()\n"
+                'setattr(FIXTURE, "version", "0.1")\n',
+            )
+            + "\n    def test_fixture_setattr_version(self):\n"
+            + '        self.assertEqual(FIXTURE.version, "0.1")\n',
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "setattr-skip-on-test-class-alias-rejected",
+        {
+            "tests/test_rust_slice1.py": CLEAN_TEST
+            + '\nalias = T\nsetattr(alias, "__unittest_skip__", True)\n',
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "success-first-if-return-runner-propagation-ok",
+        {
+            "tests/test_explicit_loader.py": explicit_loader_base.replace(
+                "    ok = unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful()\n"
+                "    return 0 if ok else 1",
+                "    result = unittest.TextTestRunner(verbosity=1).run(suite)\n"
+                "    if result.wasSuccessful():\n"
+                "        return 0\n"
+                "    return 1",
+            ),
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "failure-first-if-return-runner-propagation-ok",
+        {
+            "tests/test_explicit_loader.py": explicit_loader_base.replace(
+                "    ok = unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful()\n"
+                "    return 0 if ok else 1",
+                "    result = unittest.TextTestRunner(verbosity=1).run(suite)\n"
+                "    if not result.wasSuccessful():\n"
+                "        return 1\n"
+                "    return 0",
+            ),
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "success-first-if-zero-on-failure-rejected",
+        {
+            "tests/test_explicit_loader.py": explicit_loader_base.replace(
+                "    ok = unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful()\n"
+                "    return 0 if ok else 1",
+                "    result = unittest.TextTestRunner(verbosity=1).run(suite)\n"
+                "    if result.wasSuccessful():\n"
+                "        return 0\n"
+                "    return 0",
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    top_fn_base = (
+        "# SPDX-License-Identifier: MIT\n"
+        "def test_top_level_alpha():\n"
+        "    assert 1 + 1 == 2\n"
+    )
+    _git(repo, "checkout", "-q", "main")
+    _write_tree(repo, {"tests/test_top_fn_id.py": top_fn_base})
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-s", "-m", "test: seed top-level test function fixture")
+    run_branch(
+        "top-level-function-name-only-rename-ok",
+        {
+            "tests/test_top_fn_id.py": top_fn_base.replace(
+                "def test_top_level_alpha():", "def test_top_level_renamed():"
+            ),
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "top-level-function-changed-body-same-assert-count-rejected",
+        {
+            "tests/test_top_fn_id.py": (
+                "# SPDX-License-Identifier: MIT\n"
+                "def test_top_level_renamed():\n"
+                "    assert 2 + 2 == 4\n"
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
+        "method-changed-body-same-assert-count-rejected",
+        {
+            "tests/test_script_order.py": two_suite_script_base.replace(
+                "    def test_beta_path(self):\n        self.assertEqual(2, 2)",
+                "    def test_renamed_beta_path(self):\n        self.assertEqual(3, 3)",
+            ),
+        },
+        expect_ok=False,
+        expect_tag="[test-integrity]",
+    )
+    run_branch(
         "diff-rust-quoted-bracket-banned",
         {
             "crates/v16-ir/tests/bad_diff.rs": (

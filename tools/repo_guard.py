@@ -834,12 +834,32 @@ def check_orphaned_tests(root: str, files: list[str], cache: dict[str, str]) -> 
     return errs
 
 
+_SKIP_DECORATOR_RE = re.compile(
+    r"^(?:(?:unittest\.)?(?:skip|skipIf|skipUnless|expectedFailure)"
+    r"|(?:pytest\.)?mark\.(?:skip\w*|xfail))$"
+)
+
+
+def _ast_dot_name(node) -> str:
+    import ast
+
+    if isinstance(node, ast.Attribute):
+        lhs = _ast_dot_name(node.value)
+        return f"{lhs}.{node.attr}" if lhs else ""
+    return node.id if isinstance(node, ast.Name) else ""
+
+
+def _has_skip_decorator(decs: list) -> bool:
+    import ast
+
+    return any(
+        _SKIP_DECORATOR_RE.match(_ast_dot_name(d.func if isinstance(d, ast.Call) else d))
+        for d in decs
+    )
+
+
 def _audit_py_source(text: str, rel: str, *, check_witness: bool, ban_redef: bool) -> dict:
     import ast
-    skip_re = re.compile(
-        r"^(?:(?:unittest\.)?(?:skip|skipIf|skipUnless|expectedFailure)"
-        r"|(?:pytest\.)?mark\.(?:skip\w*|xfail))$"
-    )
     uncomp_re = re.compile(r"#\s*INTENTIONALLY_UNCOMPILABLE:\s*\S+")
     comp_re = re.compile(r"#\s*COMPILE_ONLY:\s*\S+")
     has_comp = "compiled" in text
@@ -932,10 +952,7 @@ def _audit_py_source(text: str, rel: str, *, check_witness: bool, ban_redef: boo
                 visit(s.body, ctx, f"{pfx}{s.name}.")
             elif t in (ast.FunctionDef, ast.AsyncFunctionDef):
                 if ctx is None and s.name.startswith("test_"):
-                    is_sk = any(
-                        skip_re.match(dot(d.func if isinstance(d, ast.Call) else d))
-                        for d in s.decorator_list
-                    )
+                    is_sk = _has_skip_decorator(s.decorator_list)
                     fc = {"skip": is_sk, "n": 0, "w": False, "c": []}
                     visit(s.body, fc, pfx)
                     if fc["skip"]:
@@ -1582,6 +1599,2326 @@ def _audit_charter_tree_modes(git_dir: str, base: str, head: str, touched: list[
     return errs
 
 
+_TESTCASE_PROTOCOL_ATTRS: frozenset[str] | None = None
+_MODULE_LIFECYCLE_HOOKS = frozenset({"setUpModule", "tearDownModule"})
+_RO_VARS_BUILTINS = frozenset(
+    {"frozenset", "set", "dict", "list", "tuple", "sorted", "len", "bool", "iter", "reversed"}
+)
+_RO_VARS_METHODS = frozenset({"keys", "values", "items", "copy", "get"})
+
+
+def _is_testcase_protocol_attr(name: str) -> bool:
+    global _TESTCASE_PROTOCOL_ATTRS
+    if _TESTCASE_PROTOCOL_ATTRS is None:
+        import unittest
+
+        _TESTCASE_PROTOCOL_ATTRS = frozenset(dir(unittest.TestCase)) | {
+            "__test__",
+            "__unittest_skip__",
+            "__unittest_skip_why__",
+            "__unittest_expecting_failure__",
+        }
+    return name in _TESTCASE_PROTOCOL_ATTRS or (name.startswith("__") and name.endswith("__"))
+
+
+def _py_scope_analysis(
+    stmts: list,
+    outer_binds: set[str] | frozenset[str] = frozenset(),
+) -> tuple[dict[str, int], set[str], bool]:
+    import ast
+    from collections import Counter
+
+    counts: Counter[str] = Counter()
+    tainted_names: set[str] = set()
+    ro_builtins_used: set[str] = set()
+    attr_targets: list[ast.Attribute] = []
+    setattr_calls: list[ast.Call] = []
+    types_mods: set[str] = set()
+    sns_names: set[str] = set()
+    plain_classes: set[str] = set()
+    single_rhs: dict[str, ast.AST] = {}
+    alias_pairs: list[tuple[str, str]] = []
+    global_taint = False
+    DYNAMIC_NAMESPACE_FNS = frozenset({"globals", "locals", "exec", "eval"})
+
+    def is_sensitive_attr(attr: str) -> bool:
+        return (
+            attr.startswith("test_")
+            or attr in _MODULE_LIFECYCLE_HOOKS
+            or _is_testcase_protocol_attr(attr)
+        )
+
+    def root_name(node: ast.AST) -> str | None:
+        cur = node
+        while isinstance(cur, (ast.Attribute, ast.Subscript)):
+            cur = cur.value
+        return cur.id if isinstance(cur, ast.Name) else None
+
+    def bind_ident(nm: str) -> None:
+        counts[nm] += 1
+        if is_sensitive_attr(nm):
+            tainted_names.add(nm)
+
+    def add_pattern(pat: ast.pattern) -> None:
+        if isinstance(pat, ast.MatchAs):
+            if pat.name:
+                bind_ident(pat.name)
+            if pat.pattern is not None:
+                add_pattern(pat.pattern)
+        elif isinstance(pat, ast.MatchStar):
+            if pat.name:
+                bind_ident(pat.name)
+        elif isinstance(pat, ast.MatchMapping):
+            for p in pat.patterns:
+                add_pattern(p)
+            if pat.rest:
+                bind_ident(pat.rest)
+        elif isinstance(pat, (ast.MatchSequence, ast.MatchOr)):
+            for p in pat.patterns:
+                add_pattern(p)
+        elif isinstance(pat, ast.MatchClass):
+            for p in pat.patterns:
+                add_pattern(p)
+            for p in pat.kwd_patterns:
+                add_pattern(p)
+
+    def add_target(t: ast.AST | None) -> None:
+        nonlocal global_taint
+        if t is None:
+            return
+        if isinstance(t, ast.Name):
+            counts[t.id] += 1
+            if is_sensitive_attr(t.id):
+                tainted_names.add(t.id)
+        elif isinstance(t, (ast.Tuple, ast.List)):
+            for e in t.elts:
+                add_target(e)
+        elif isinstance(t, ast.Starred):
+            add_target(t.value)
+        elif isinstance(t, ast.Attribute):
+            attr_targets.append(t)
+        elif isinstance(t, ast.Subscript):
+            if isinstance(t.value, ast.Call) or (
+                isinstance(t.value, ast.Attribute) and t.value.attr in ("__dict__", "modules")
+            ):
+                global_taint = True
+
+    def is_ro_vars_child(parent: ast.AST, child: ast.AST, parent_ro: bool) -> bool:
+        if isinstance(parent, ast.IfExp) and parent_ro and child in (parent.body, parent.orelse):
+            return True
+        if (
+            isinstance(parent, ast.Call)
+            and isinstance(parent.func, ast.Name)
+            and parent.func.id in _RO_VARS_BUILTINS
+            and len(parent.args) == 1
+            and not parent.keywords
+            and parent.args[0] is child
+        ):
+            ro_builtins_used.add(parent.func.id)
+            return True
+        if (
+            isinstance(parent, ast.Call)
+            and parent.func is child
+            and isinstance(child, ast.Attribute)
+            and child.attr in _RO_VARS_METHODS
+        ):
+            return True
+        if (
+            isinstance(parent, ast.Attribute)
+            and parent_ro
+            and parent.value is child
+            and parent.attr in _RO_VARS_METHODS
+        ):
+            return True
+        if (
+            isinstance(parent, ast.Compare)
+            and child in parent.comparators
+            and all(isinstance(op, (ast.In, ast.NotIn)) for op in parent.ops)
+        ):
+            return True
+        if (
+            isinstance(parent, ast.Subscript)
+            and parent.value is child
+            and isinstance(parent.ctx, ast.Load)
+        ):
+            return True
+        if isinstance(parent, ast.comprehension) and parent.iter is child:
+            return True
+        return False
+
+    def scan_exprs(node: ast.AST, ro_vars_ok: bool = False) -> None:
+        nonlocal global_taint
+        for sub in ast.iter_child_nodes(node):
+            if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            child_ro = is_ro_vars_child(node, sub, ro_vars_ok)
+            if isinstance(sub, ast.NamedExpr):
+                add_target(sub.target)
+            elif isinstance(sub, ast.Call):
+                fn_name = (
+                    sub.func.id
+                    if isinstance(sub.func, ast.Name)
+                    else (sub.func.attr if isinstance(sub.func, ast.Attribute) else "")
+                )
+                if fn_name in DYNAMIC_NAMESPACE_FNS:
+                    global_taint = True
+                elif fn_name in ("setattr", "delattr"):
+                    if isinstance(sub.func, ast.Name):
+                        setattr_calls.append(sub)
+                    else:
+                        global_taint = True
+                elif fn_name == "vars":
+                    if len(sub.args) != 1 or sub.keywords or not child_ro:
+                        global_taint = True
+            scan_exprs(sub, child_ro)
+
+    def is_plain_non_test_class(cls_node: ast.ClassDef) -> bool:
+        if cls_node.bases or cls_node.keywords or cls_node.decorator_list:
+            return False
+        if cls_node.name.startswith("Test"):
+            return False
+        for n in ast.walk(cls_node):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test_"):
+                return False
+        return True
+
+    def scan_stmt(s: ast.stmt) -> None:
+        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            counts[s.name] += 1
+            if isinstance(s, ast.ClassDef) and is_plain_non_test_class(s):
+                plain_classes.add(s.name)
+            for dec in s.decorator_list:
+                scan_exprs(dec)
+            return
+        if type(s).__name__ == "TypeAlias" and hasattr(s, "name"):
+            add_target(getattr(s, "name"))
+            return
+        if isinstance(s, ast.Assign):
+            if len(s.targets) == 1 and isinstance(s.targets[0], ast.Name):
+                dst_nm = s.targets[0].id
+                single_rhs.setdefault(dst_nm, s.value)
+                if isinstance(s.value, ast.Name):
+                    alias_pairs.append((dst_nm, s.value.id))
+            for tg in s.targets:
+                add_target(tg)
+        elif isinstance(s, ast.AnnAssign):
+            if isinstance(s.target, ast.Name) and s.value is not None:
+                single_rhs.setdefault(s.target.id, s.value)
+                if isinstance(s.value, ast.Name):
+                    alias_pairs.append((s.target.id, s.value.id))
+            add_target(s.target)
+        elif isinstance(s, ast.AugAssign):
+            add_target(s.target)
+        elif isinstance(s, ast.Delete):
+            for tg in s.targets:
+                add_target(tg)
+        elif isinstance(s, (ast.For, ast.AsyncFor)):
+            add_target(s.target)
+        elif isinstance(s, (ast.With, ast.AsyncWith)):
+            for it in s.items:
+                add_target(it.optional_vars)
+        elif isinstance(s, ast.Import):
+            for a in s.names:
+                nm = (a.asname or a.name).split(".", 1)[0]
+                counts[nm] += 1
+                if a.name == "types":
+                    types_mods.add(nm)
+        elif isinstance(s, ast.ImportFrom):
+            for a in s.names:
+                nm = (a.asname or a.name).split(".", 1)[0]
+                counts[nm] += 1
+                if s.module == "types" and a.name == "SimpleNamespace":
+                    sns_names.add(nm)
+        elif isinstance(s, ast.Match):
+            scan_exprs(s.subject)
+            for mc in s.cases:
+                add_pattern(mc.pattern)
+                if mc.guard is not None:
+                    scan_exprs(mc.guard)
+                for sub in mc.body:
+                    scan_stmt(sub)
+            return
+        scan_exprs(s)
+        for attr in ("body", "orelse", "finalbody"):
+            for sub in getattr(s, attr, ()) or ():
+                if isinstance(sub, ast.stmt):
+                    scan_stmt(sub)
+        if isinstance(s, (ast.Try, ast.TryStar)):
+            for h in s.handlers:
+                if h.name:
+                    bind_ident(h.name)
+                for sub in h.body:
+                    scan_stmt(sub)
+
+    for st in stmts:
+        scan_stmt(st)
+
+    alias_changed = True
+    while alias_changed:
+        alias_changed = False
+        for dst, src in alias_pairs:
+            if counts.get(dst, 0) != 1 or dst in outer_binds or counts.get(src, 0) != 1 or src in outer_binds:
+                continue
+            for aset in (types_mods, sns_names, plain_classes):
+                if src in aset and dst not in aset:
+                    aset.add(dst)
+                    alias_changed = True
+
+    fresh_non_test_vars: set[str] = set()
+    for nm, rhs in single_rhs.items():
+        if counts.get(nm, 0) != 1 or nm in outer_binds:
+            continue
+        if isinstance(rhs, (ast.Dict, ast.List, ast.Set)):
+            fresh_non_test_vars.add(nm)
+        elif isinstance(rhs, ast.Call):
+            rf = rhs.func
+            if (
+                isinstance(rf, ast.Name)
+                and counts.get(rf.id, 0) == 1
+                and rf.id not in outer_binds
+                and (rf.id in sns_names or rf.id in plain_classes)
+            ):
+                fresh_non_test_vars.add(nm)
+            elif (
+                isinstance(rf, ast.Attribute)
+                and rf.attr == "SimpleNamespace"
+                and isinstance(rf.value, ast.Name)
+                and counts.get(rf.value.id, 0) == 1
+                and rf.value.id not in outer_binds
+                and rf.value.id in types_mods
+            ):
+                fresh_non_test_vars.add(nm)
+
+    for t in attr_targets:
+        rn = root_name(t.value)
+        if rn is not None:
+            tainted_names.add(rn)
+        isolated_fixture = isinstance(t.value, ast.Name) and t.value.id in fresh_non_test_vars
+        if (is_sensitive_attr(t.attr) and not isolated_fixture) or rn is None:
+            global_taint = True
+
+    for sc in setattr_calls:
+        fname = sc.func.id  # type: ignore[union-attr]
+        want_len = 3 if fname == "setattr" else 2
+        rn = root_name(sc.args[0]) if sc.args else None
+        if rn is not None:
+            tainted_names.add(rn)
+        isolated_builtin = (
+            fname not in counts
+            and fname not in outer_binds
+            and not sc.keywords
+            and len(sc.args) == want_len
+            and isinstance(sc.args[0], ast.Name)
+            and sc.args[0].id in fresh_non_test_vars
+            and isinstance(sc.args[1], ast.Constant)
+            and isinstance(sc.args[1].value, str)
+        )
+        if not isolated_builtin:
+            global_taint = True
+
+    if ro_builtins_used & (set(counts) | set(outer_binds)):
+        global_taint = True
+    return dict(counts), tainted_names, global_taint
+
+
+def _collect_expr_loads(node, in_fn: bool) -> tuple[set[str], set[str]]:
+    import ast
+
+    direct_loads: set[str] = set()
+    fn_loads: set[str] = set()
+
+    def walk(cur: ast.AST, fn_ctx: bool) -> None:
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            for dec in getattr(cur, "decorator_list", ()):
+                walk(dec, fn_ctx)
+            for df in cur.args.defaults + [d for d in cur.args.kw_defaults if d is not None]:
+                walk(df, fn_ctx)
+            if isinstance(cur, ast.Lambda):
+                walk(cur.body, True)
+            else:
+                for b in cur.body:
+                    walk(b, True)
+            return
+        if isinstance(cur, ast.Name) and isinstance(cur.ctx, ast.Load):
+            if fn_ctx:
+                fn_loads.add(cur.id)
+            else:
+                direct_loads.add(cur.id)
+        for ch in ast.iter_child_nodes(cur):
+            walk(ch, fn_ctx)
+
+    walk(node, in_fn)
+    return direct_loads, fn_loads
+
+
+def _collect_scope_defs(
+    stmts: list,
+    is_cls_scope: bool,
+    outer_binds: set[str] | frozenset[str],
+    include_receiver_calls: bool = False,
+) -> dict[str, list[tuple[str, tuple[str, ...], tuple[str, ...]]]]:
+    import ast
+
+    defs: dict[str, list[tuple[str, tuple[str, ...], tuple[str, ...]]]] = {}
+
+    def receiver_root(expr: ast.AST) -> str | None:
+        cur = expr
+        while isinstance(cur, (ast.Attribute, ast.Subscript)):
+            cur = cur.value
+        return cur.id if isinstance(cur, ast.Name) else None
+
+    for st in stmts:
+        sd = ast.dump(st)
+        d_loads, f_loads = _collect_expr_loads(st, not (is_cls_scope or include_receiver_calls))
+        entry = (sd, tuple(sorted(d_loads)), tuple(sorted(f_loads)))
+        if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defs.setdefault(st.name, []).append(entry)
+        elif isinstance(st, (ast.Import, ast.ImportFrom)):
+            for a in st.names:
+                defs.setdefault((a.asname or a.name).split(".", 1)[0], []).append(entry)
+        else:
+            sb, st_taint, _ = _py_scope_analysis([st], outer_binds)
+            keys = set(sb)
+            if include_receiver_calls:
+                keys |= st_taint
+                if (
+                    isinstance(st, ast.Expr)
+                    and isinstance(st.value, ast.Call)
+                    and isinstance(st.value.func, ast.Attribute)
+                ):
+                    rr = receiver_root(st.value.func.value)
+                    if rr is not None:
+                        keys.add(rr)
+            for k in keys:
+                defs.setdefault(k, []).append(entry)
+    return defs
+
+
+def _resolve_guard_token(
+    sign: str,
+    test_expr,
+    sub_defs: dict[str, list[tuple[str, tuple[str, ...], tuple[str, ...]]]],
+    sub_tainted: set[str],
+    mod_defs: dict[str, list[tuple[str, tuple[str, ...], tuple[str, ...]]]],
+    mod_tainted: set[str],
+    sub_kind: str,
+) -> str:
+    import ast
+
+    d_loads, f_loads = _collect_expr_loads(test_expr, sub_kind == "none")
+    if sub_kind == "cls":
+        queue: list[tuple[str, str]] = [("cls", nm) for nm in sorted(d_loads)] + [
+            ("mod", nm) for nm in sorted(f_loads)
+        ]
+    elif sub_kind == "loc":
+        queue = [("loc", nm) for nm in sorted(d_loads | f_loads)]
+    else:
+        queue = [("mod", nm) for nm in sorted(d_loads | f_loads)]
+    seen = set(queue)
+    resolved: dict[str, str] = {}
+    idx = 0
+    while idx < len(queue):
+        sc, nm = queue[idx]
+        idx += 1
+        key = f"{sc}:{nm}"
+        if sc in ("cls", "loc"):
+            if sc == "cls" and nm in sub_tainted:
+                resolved[key] = "<tainted>"
+            elif nm in sub_defs:
+                entries = sub_defs[nm]
+                resolved[key] = repr([sd for sd, _, _ in entries])
+                for _, dl, fl in entries:
+                    if sc == "cls":
+                        for r in dl:
+                            if ("cls", r) not in seen:
+                                seen.add(("cls", r))
+                                queue.append(("cls", r))
+                        for r in fl:
+                            if ("mod", r) not in seen:
+                                seen.add(("mod", r))
+                                queue.append(("mod", r))
+                    else:
+                        for r in (*dl, *fl):
+                            if ("loc", r) not in seen:
+                                seen.add(("loc", r))
+                                queue.append(("loc", r))
+                if sc == "loc":
+                    continue
+            elif sc == "loc" and nm in sub_tainted:
+                resolved[key] = "<tainted>"
+                continue
+        if nm in mod_tainted:
+            resolved[f"mod:{nm}"] = "<tainted>"
+            continue
+        if nm in mod_defs:
+            entries = mod_defs[nm]
+            resolved[f"mod:{nm}"] = repr([sd for sd, _, _ in entries])
+            for _, dl, fl in entries:
+                for r in (*dl, *fl):
+                    if ("mod", r) not in seen:
+                        seen.add(("mod", r))
+                        queue.append(("mod", r))
+    dep_parts = [f"{k}={resolved[k]}" for k in sorted(resolved)]
+    return f"{sign}{ast.dump(test_expr)}|{';'.join(dep_parts)}"
+
+
+def _py_runner_selection(
+    tree,
+    mod_binds: dict[str, int],
+    mod_tainted: set[str],
+    mod_defs: dict[str, list[tuple[str, tuple[str, ...], tuple[str, ...]]]],
+) -> tuple[
+    bool,
+    dict[str, int],
+    dict[str, tuple[tuple[str, ...], ...]],
+    set[str],
+    tuple[str, ...],
+    set[str],
+    bool,
+]:
+    import ast
+    from collections import Counter
+    from fnmatch import fnmatchcase
+
+    def is_clean_mod_bind(nm: str) -> bool:
+        return mod_binds.get(nm, 0) == 1 and nm not in mod_tainted
+
+    ut_mods: set[str] = set()
+    ut_main_names: set[str] = set()
+    ut_runner_names: set[str] = set()
+    ut_suite_names: set[str] = set()
+    ut_loader_names: set[str] = set()
+    ut_default_loader_names: set[str] = set()
+    sys_mods: set[str] = set()
+    os_mods: set[str] = set()
+    mod_argv_aliases: set[str] = set()
+    exit_names: set[str] = {nm for nm in ("exit", "quit") if mod_binds.get(nm, 0) == 0}
+    helper_defs: dict[str, ast.FunctionDef] = {}
+    alias_pairs: list[tuple[str, str]] = []
+    attr_aliases: list[tuple[str, str, str]] = []
+    mod_bool_consts: dict[str, bool] = {}
+
+    for s in tree.body:
+        if isinstance(s, ast.Import):
+            for a in s.names:
+                nm = a.asname or a.name
+                if not is_clean_mod_bind(nm):
+                    continue
+                if a.name == "unittest":
+                    ut_mods.add(nm)
+                elif a.name == "sys":
+                    sys_mods.add(nm)
+                elif a.name == "os":
+                    os_mods.add(nm)
+        elif isinstance(s, ast.ImportFrom):
+            if s.module == "unittest":
+                for a in s.names:
+                    nm = a.asname or a.name
+                    if not is_clean_mod_bind(nm):
+                        continue
+                    if a.name == "main":
+                        ut_main_names.add(nm)
+                    elif a.name == "TextTestRunner":
+                        ut_runner_names.add(nm)
+                    elif a.name == "TestSuite":
+                        ut_suite_names.add(nm)
+                    elif a.name == "TestLoader":
+                        ut_loader_names.add(nm)
+                    elif a.name == "defaultTestLoader":
+                        ut_default_loader_names.add(nm)
+            elif s.module == "sys":
+                for a in s.names:
+                    nm = a.asname or a.name
+                    if a.name == "exit" and is_clean_mod_bind(nm):
+                        exit_names.add(nm)
+                    elif a.name == "argv" and is_clean_mod_bind(nm):
+                        mod_argv_aliases.add(nm)
+            elif s.module == "os":
+                for a in s.names:
+                    nm = a.asname or a.name
+                    if a.name == "_exit" and is_clean_mod_bind(nm):
+                        exit_names.add(nm)
+        elif isinstance(s, ast.FunctionDef):
+            if is_clean_mod_bind(s.name):
+                helper_defs[s.name] = s
+        elif (
+            isinstance(s, ast.Assign)
+            and len(s.targets) == 1
+            and isinstance(s.targets[0], ast.Name)
+        ):
+            dst_nm = s.targets[0].id
+            if isinstance(s.value, ast.Name):
+                alias_pairs.append((dst_nm, s.value.id))
+            elif isinstance(s.value, ast.Attribute) and isinstance(s.value.value, ast.Name):
+                attr_aliases.append((dst_nm, s.value.value.id, s.value.attr))
+            elif (
+                is_clean_mod_bind(dst_nm)
+                and isinstance(s.value, ast.Constant)
+                and isinstance(s.value.value, bool)
+            ):
+                mod_bool_consts[dst_nm] = s.value.value
+        elif isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name) and s.value is not None:
+            dst_nm = s.target.id
+            if isinstance(s.value, ast.Name):
+                alias_pairs.append((dst_nm, s.value.id))
+            elif isinstance(s.value, ast.Attribute) and isinstance(s.value.value, ast.Name):
+                attr_aliases.append((dst_nm, s.value.value.id, s.value.attr))
+            elif (
+                is_clean_mod_bind(dst_nm)
+                and isinstance(s.value, ast.Constant)
+                and isinstance(s.value.value, bool)
+            ):
+                mod_bool_consts[dst_nm] = s.value.value
+
+    alias_changed = True
+    while alias_changed:
+        alias_changed = False
+        for dst, src in alias_pairs:
+            if not is_clean_mod_bind(dst):
+                continue
+            for aset in (
+                ut_mods,
+                ut_main_names,
+                ut_runner_names,
+                ut_suite_names,
+                ut_loader_names,
+                ut_default_loader_names,
+                sys_mods,
+                os_mods,
+                mod_argv_aliases,
+                exit_names,
+            ):
+                if src in aset and dst not in aset:
+                    aset.add(dst)
+                    alias_changed = True
+            if src in helper_defs and dst not in helper_defs:
+                helper_defs[dst] = helper_defs[src]
+                alias_changed = True
+            if src in mod_bool_consts and dst not in mod_bool_consts:
+                mod_bool_consts[dst] = mod_bool_consts[src]
+                alias_changed = True
+        for dst, mod_nm, attr_nm in attr_aliases:
+            if not is_clean_mod_bind(dst):
+                continue
+            if mod_nm in ut_mods:
+                if attr_nm == "main" and dst not in ut_main_names:
+                    ut_main_names.add(dst)
+                    alias_changed = True
+                elif attr_nm == "TextTestRunner" and dst not in ut_runner_names:
+                    ut_runner_names.add(dst)
+                    alias_changed = True
+                elif attr_nm == "TestSuite" and dst not in ut_suite_names:
+                    ut_suite_names.add(dst)
+                    alias_changed = True
+                elif attr_nm == "TestLoader" and dst not in ut_loader_names:
+                    ut_loader_names.add(dst)
+                    alias_changed = True
+                elif attr_nm == "defaultTestLoader" and dst not in ut_default_loader_names:
+                    ut_default_loader_names.add(dst)
+                    alias_changed = True
+            elif (
+                (mod_nm in sys_mods and attr_nm == "exit")
+                or (mod_nm in os_mods and attr_nm == "_exit")
+            ) and dst not in exit_names:
+                exit_names.add(dst)
+                alias_changed = True
+            elif mod_nm in sys_mods and attr_nm == "argv" and dst not in mod_argv_aliases:
+                mod_argv_aliases.add(dst)
+                alias_changed = True
+
+    def is_ut_main_call(c: ast.Call) -> bool:
+        f = c.func
+        return (isinstance(f, ast.Name) and f.id in ut_main_names) or (
+            isinstance(f, ast.Attribute)
+            and isinstance(f.value, ast.Name)
+            and f.value.id in ut_mods
+            and f.attr == "main"
+        )
+
+    def is_ut_runner_ctor(c: ast.Call) -> bool:
+        f = c.func
+        return (isinstance(f, ast.Name) and f.id in ut_runner_names) or (
+            isinstance(f, ast.Attribute)
+            and isinstance(f.value, ast.Name)
+            and f.value.id in ut_mods
+            and f.attr == "TextTestRunner"
+        )
+
+    def is_ut_suite_ctor(c: ast.Call) -> bool:
+        f = c.func
+        return (isinstance(f, ast.Name) and f.id in ut_suite_names) or (
+            isinstance(f, ast.Attribute)
+            and isinstance(f.value, ast.Name)
+            and f.value.id in ut_mods
+            and f.attr == "TestSuite"
+        )
+
+    def is_exit_call(c: ast.Call) -> bool:
+        f = c.func
+        if isinstance(f, ast.Name) and f.id in exit_names:
+            return True
+        if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name):
+            if f.value.id in sys_mods and f.attr == "exit":
+                return True
+            if f.value.id in os_mods and f.attr == "_exit":
+                return True
+        return False
+
+    def is_loader_call(c: ast.Call) -> bool:
+        f = c.func
+        attr = f.attr if isinstance(f, ast.Attribute) else (f.id if isinstance(f, ast.Name) else "")
+        return attr.startswith("loadTestsFrom") or attr == "makeSuite"
+
+    def is_ro_suite_call(c: ast.Call) -> bool:
+        return (
+            isinstance(c.func, ast.Attribute)
+            and c.func.attr == "countTestCases"
+            and not c.args
+            and not c.keywords
+        )
+
+    def is_ro_loader_call(c: ast.Call) -> bool:
+        return isinstance(c.func, ast.Attribute) and c.func.attr in (
+            "loadTestsFromTestCase",
+            "loadTestsFromModule",
+            "loadTestsFromName",
+            "loadTestsFromNames",
+            "getTestCaseNames",
+        )
+
+    def is_main_guard(test: ast.AST) -> bool:
+        if mod_binds.get("__name__", 0) != 0 or "__name__" in mod_tainted:
+            return False
+        if (
+            isinstance(test, ast.Compare)
+            and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.Eq)
+            and len(test.comparators) == 1
+        ):
+            lhs, rhs = test.left, test.comparators[0]
+            if isinstance(lhs, ast.Name) and lhs.id == "__name__":
+                return isinstance(rhs, ast.Constant) and rhs.value == "__main__"
+            if isinstance(rhs, ast.Name) and rhs.id == "__name__":
+                return isinstance(lhs, ast.Constant) and lhs.value == "__main__"
+        return False
+
+    def collect_cls_test_names(body: list[ast.stmt], acc: set[str]) -> None:
+        for m in body:
+            if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name.startswith("test_"):
+                acc.add(m.name)
+            elif isinstance(m, ast.If):
+                collect_cls_test_names(m.body, acc)
+                collect_cls_test_names(m.orelse, acc)
+
+    has_runner_mode = "load_tests" in mod_binds
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call) and (
+            is_ut_main_call(n) or is_ut_runner_ctor(n) or is_loader_call(n) or is_ut_suite_ctor(n)
+        ):
+            has_runner_mode = True
+            break
+
+    class _SuiteObj:
+        def __init__(
+            self,
+            direct: Counter[str] | None = None,
+            children: list | None = None,
+            invalid: bool = False,
+        ) -> None:
+            self.direct = Counter(direct) if direct else Counter()
+            self.children = list(children) if children else []
+            self.invalid = invalid
+
+        def wipe(self) -> None:
+            self.direct.clear()
+            self.children.clear()
+            self.invalid = True
+
+        def resolve(self, seen: set[int] | None = None) -> Counter[str]:
+            if self.invalid:
+                return Counter()
+            vis = set() if seen is None else seen
+            oid = id(self)
+            if oid in vis:
+                return Counter()
+            vis.add(oid)
+            acc = Counter(self.direct)
+            for ch in self.children:
+                if ch.invalid:
+                    return Counter()
+                acc.update(ch.resolve(vis))
+            vis.discard(oid)
+            return acc
+
+    class _LoaderObj:
+        def __init__(
+            self,
+            prefix: str = "test",
+            patterns: tuple[str, ...] | None = None,
+            invalid: bool = False,
+        ) -> None:
+            self.prefix = prefix
+            self.patterns = patterns
+            self.invalid = invalid
+
+        def wipe(self) -> None:
+            self.invalid = True
+
+    live_pending_runs: list = []
+
+    class _PendingRun:
+        def __init__(self, counts: Counter[str], guards: tuple[str, ...]) -> None:
+            self.counts = Counter(counts)
+            self.guards = guards
+            self.poisoned = False
+            live_pending_runs.append(self)
+
+    class _FlowVal:
+        def __init__(self, kind: str, runs: list[_PendingRun]) -> None:
+            self.kind = kind
+            self.runs = list(runs)
+
+    defined_classes: dict[str, set[str]] = {}
+    defined_top_items: set[str] = set()
+    ran_counts: Counter[str] = Counter()
+    ran_guards_acc: dict[str, list[tuple[str, ...]]] = {}
+    mod_suite_env: dict[str, _SuiteObj] = {}
+    mod_runner_vars: set[str] = set()
+    default_loader = _LoaderObj()
+    mod_loader_env: dict[str, _LoaderObj] = {nm: default_loader for nm in ut_default_loader_names}
+    mod_flow_env: dict[str, _FlowVal] = {}
+    exec_tainted: set[str] = set()
+    exec_global_taint = False
+    sys_argv_tainted = False
+    all_loaders_poisoned = False
+    proc_exited = False
+
+    def commit_runs(runs: list[_PendingRun]) -> None:
+        for pr in runs:
+            if pr.poisoned:
+                continue
+            for target, cnt in pr.counts.items():
+                if cnt > 0:
+                    ran_counts[target] += cnt
+                    for _ in range(cnt):
+                        ran_guards_acc.setdefault(target, []).append(pr.guards)
+
+    def poison_all_pending_runs() -> None:
+        for pr in live_pending_runs:
+            pr.poisoned = True
+
+    def select_class_counts(lobj: _LoaderObj | None, cls_nm: str) -> Counter[str] | None:
+        if cls_nm not in defined_classes or all_loaders_poisoned:
+            return None
+        if lobj is not None and lobj.invalid:
+            return None
+        eff = default_loader if lobj is None else lobj
+        if eff.invalid:
+            return None
+        if eff.prefix == "test" and eff.patterns is None:
+            return Counter({cls_nm: 1})
+        cnt: Counter[str] = Counter()
+        for m in defined_classes[cls_nm]:
+            if not m.startswith(eff.prefix):
+                continue
+            full_nm = f"__main__.{cls_nm}.{m}"
+            if eff.patterns is None or any(fnmatchcase(full_nm, pat) for pat in eff.patterns):
+                cnt[f"{cls_nm}.{m}"] = 1
+        return cnt
+
+    def parse_selector_const(
+        node: ast.AST,
+        lobj: _LoaderObj | None = None,
+    ) -> Counter[str] | None:
+        if all_loaders_poisoned or (lobj is not None and lobj.invalid):
+            return None
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            val = node.value
+            if "." not in val:
+                return select_class_counts(lobj, val)
+            cls_nm, meth_nm = val.split(".", 1)
+            if (
+                "." not in meth_nm
+                and cls_nm in defined_classes
+                and meth_nm in defined_classes[cls_nm]
+            ):
+                return Counter({val: 1})
+            return None
+        if isinstance(node, (ast.List, ast.Tuple)):
+            acc: Counter[str] = Counter()
+            for e in node.elts:
+                sub = parse_selector_const(e, lobj)
+                if sub is None:
+                    return None
+                acc.update(sub)
+            return acc
+        return None
+
+    def is_ut_loader_ctor(c: ast.Call) -> bool:
+        f = c.func
+        return (
+            (isinstance(f, ast.Name) and f.id in ut_loader_names)
+            or (
+                isinstance(f, ast.Attribute)
+                and isinstance(f.value, ast.Name)
+                and f.value.id in ut_mods
+                and f.attr == "TestLoader"
+            )
+        ) and not c.args and not c.keywords
+
+    def lookup_loader_var(
+        nm: str,
+        lenv: dict[str, _LoaderObj],
+        local_binds: set[str],
+        use_mod: bool,
+    ) -> _LoaderObj | None:
+        if nm in lenv:
+            return lenv[nm]
+        if use_mod or nm not in local_binds:
+            return mod_loader_env.get(nm)
+        return None
+
+    def eval_loader(
+        node: ast.AST,
+        lenv: dict[str, _LoaderObj],
+        local_binds: set[str],
+        use_mod: bool,
+    ) -> _LoaderObj | None:
+        if isinstance(node, ast.Name):
+            return lookup_loader_var(node.id, lenv, local_binds, use_mod)
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in ut_mods
+            and (use_mod or node.value.id not in local_binds)
+            and node.attr == "defaultTestLoader"
+        ):
+            return default_loader
+        if isinstance(node, ast.Call) and is_ut_loader_ctor(node):
+            return _LoaderObj(invalid=all_loaders_poisoned)
+        return None
+
+    def is_self_module_expr(node: ast.AST, local_binds: set[str]) -> bool:
+        return (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Attribute)
+            and isinstance(node.value.value, ast.Name)
+            and node.value.value.id in sys_mods
+            and node.value.value.id not in local_binds
+            and node.value.attr == "modules"
+            and isinstance(node.slice, ast.Name)
+            and node.slice.id == "__name__"
+            and "__name__" not in local_binds
+            and mod_binds.get("__name__", 0) == 0
+        )
+
+    def lookup_suite_var(
+        nm: str,
+        env: dict[str, _SuiteObj],
+        local_binds: set[str],
+        use_mod: bool,
+    ) -> _SuiteObj | None:
+        if nm in env:
+            return env[nm]
+        if use_mod or nm not in local_binds:
+            return mod_suite_env.get(nm)
+        return None
+
+    def eval_suite(
+        expr: ast.AST,
+        env: dict[str, _SuiteObj],
+        lenv: dict[str, _LoaderObj],
+        local_binds: set[str],
+        use_mod: bool,
+    ) -> _SuiteObj | None:
+        if isinstance(expr, ast.Name):
+            return lookup_suite_var(expr.id, env, local_binds, use_mod)
+        if not isinstance(expr, ast.Call):
+            return None
+        f = expr.func
+        if (
+            isinstance(f, ast.Attribute)
+            and f.attr == "makeSuite"
+            and isinstance(f.value, ast.Name)
+            and f.value.id in ut_mods
+            and (use_mod or f.value.id not in local_binds)
+            and len(expr.args) == 1
+            and not expr.keywords
+        ):
+            arg = expr.args[0]
+            if isinstance(arg, ast.Name) and arg.id in defined_classes and arg.id not in local_binds:
+                sel = select_class_counts(default_loader, arg.id)
+                return _SuiteObj(sel) if sel is not None else _SuiteObj(invalid=True)
+            return _SuiteObj(invalid=True)
+        if isinstance(f, ast.Attribute):
+            lobj = eval_loader(f.value, lenv, local_binds, use_mod)
+            if lobj is not None:
+                if f.attr == "loadTestsFromTestCase" and len(expr.args) == 1 and not expr.keywords:
+                    arg = expr.args[0]
+                    if (
+                        isinstance(arg, ast.Name)
+                        and arg.id in defined_classes
+                        and arg.id not in local_binds
+                    ):
+                        sel = select_class_counts(lobj, arg.id)
+                        return _SuiteObj(sel) if sel is not None else _SuiteObj(invalid=True)
+                    return _SuiteObj(invalid=True)
+                if f.attr == "loadTestsFromModule" and len(expr.args) == 1 and not expr.keywords:
+                    if is_self_module_expr(expr.args[0], local_binds):
+                        acc: Counter[str] = Counter()
+                        for c in defined_classes:
+                            sel = select_class_counts(lobj, c)
+                            if sel is None:
+                                return _SuiteObj(invalid=True)
+                            acc.update(sel)
+                        return _SuiteObj(acc)
+                    return _SuiteObj(invalid=True)
+                if f.attr in ("loadTestsFromName", "loadTestsFromNames"):
+                    if any(kw.arg is None for kw in expr.keywords):
+                        return _SuiteObj(invalid=True)
+                    kw_map = {kw.arg: kw.value for kw in expr.keywords if kw.arg is not None}
+                    key_nm = "name" if f.attr == "loadTestsFromName" else "names"
+                    if not set(kw_map).issubset({key_nm, "module"}) or len(expr.args) > 2:
+                        return _SuiteObj(invalid=True)
+                    if len(expr.args) >= 1 and key_nm in kw_map:
+                        return _SuiteObj(invalid=True)
+                    if len(expr.args) == 2 and "module" in kw_map:
+                        return _SuiteObj(invalid=True)
+                    sel_arg = expr.args[0] if len(expr.args) >= 1 else kw_map.get(key_nm)
+                    mod_arg = expr.args[1] if len(expr.args) == 2 else kw_map.get("module")
+                    if sel_arg is None:
+                        return _SuiteObj(invalid=True)
+                    if mod_arg is not None and not is_self_module_expr(mod_arg, local_binds):
+                        return _SuiteObj(invalid=True)
+                    parsed = parse_selector_const(sel_arg, lobj)
+                    return _SuiteObj(parsed) if parsed is not None else _SuiteObj(invalid=True)
+        if is_ut_suite_ctor(expr) and len(expr.args) <= 1 and not expr.keywords:
+            if not expr.args:
+                return _SuiteObj()
+            if isinstance(expr.args[0], (ast.List, ast.Tuple)):
+                kids: list[_SuiteObj] = []
+                for e in expr.args[0].elts:
+                    ch = eval_suite(e, env, lenv, local_binds, use_mod)
+                    if ch is None:
+                        return _SuiteObj(invalid=True)
+                    kids.append(ch)
+                return _SuiteObj(children=kids)
+            return _SuiteObj(invalid=True)
+        return None
+
+    def collect_global_decls(stmts: list[ast.stmt]) -> set[str]:
+        gnames: set[str] = set()
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            for n in ast.walk(st):
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                if isinstance(n, ast.Global):
+                    gnames.update(n.names)
+        return gnames
+
+    helper_may_exit_cache: dict[str, bool] = {}
+
+    def helper_may_exit(hname: str, seen_h: set[str]) -> bool:
+        if hname in helper_may_exit_cache:
+            return helper_may_exit_cache[hname]
+        if hname in seen_h or hname not in helper_defs:
+            return False
+        seen_h.add(hname)
+        res = block_may_abort(helper_defs[hname].body, False, seen_h)
+        seen_h.discard(hname)
+        helper_may_exit_cache[hname] = res
+        return res
+
+    def block_may_abort(
+        stmts: list[ast.stmt],
+        include_return: bool,
+        seen_h: set[str] | None = None,
+    ) -> bool:
+        vis_h = set() if seen_h is None else seen_h
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if include_return and isinstance(st, ast.Return):
+                return True
+            if isinstance(st, ast.Raise):
+                return True
+            for n in ast.walk(st):
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                    continue
+                if include_return and isinstance(n, ast.Return):
+                    return True
+                if isinstance(n, ast.Raise):
+                    return True
+                if isinstance(n, ast.Call):
+                    if is_exit_call(n) or is_ut_main_call(n):
+                        return True
+                    if isinstance(n.func, ast.Name) and helper_may_exit(n.func.id, vis_h):
+                        return True
+        return False
+
+    def block_always_aborts(stmts: list[ast.stmt], include_return: bool) -> bool:
+        for st in stmts:
+            if include_return and isinstance(st, ast.Return):
+                return True
+            if isinstance(st, ast.Raise):
+                return True
+            if isinstance(st, ast.Expr) and isinstance(st.value, ast.Call) and is_exit_call(st.value):
+                return True
+            if isinstance(st, ast.If) and st.orelse:
+                if block_always_aborts(st.body, include_return) and block_always_aborts(
+                    st.orelse, include_return
+                ):
+                    return True
+        return False
+
+    def is_zero_exit_const(node: ast.AST | None) -> bool:
+        if node is None:
+            return True
+        if isinstance(node, ast.Constant):
+            v = node.value
+            return v is None or v is False or (isinstance(v, int) and not isinstance(v, bool) and v == 0)
+        return False
+
+    def is_nonzero_exit_const(node: ast.AST | None) -> bool:
+        if not isinstance(node, ast.Constant):
+            return False
+        v = node.value
+        if isinstance(v, bool):
+            return v is True
+        if isinstance(v, int):
+            return v != 0
+        if isinstance(v, str):
+            return len(v) > 0
+        return False
+
+    def exec_block(
+        stmts: list[ast.stmt],
+        local_binds: set[str],
+        depth: int,
+        top_level: bool,
+        is_mod_scope: bool = False,
+        init_guards: tuple[str, ...] = (),
+    ) -> tuple[bool, _FlowVal | None, tuple[str, ...]]:
+        nonlocal proc_exited, all_loaders_poisoned, exec_global_taint, sys_argv_tainted
+        if depth > 4 or proc_exited:
+            return proc_exited, None, init_guards
+        env: dict[str, _SuiteObj] = mod_suite_env if is_mod_scope else {}
+        runner_vars: set[str] = mod_runner_vars if is_mod_scope else set()
+        lenv: dict[str, _LoaderObj] = mod_loader_env if is_mod_scope else {}
+        flow_env: dict[str, _FlowVal] = mod_flow_env if is_mod_scope else {}
+        loc_argv_aliases: set[str] = mod_argv_aliases if is_mod_scope else set()
+        local_bools: dict[str, bool] = {}
+        global_decls = set() if is_mod_scope else collect_global_decls(stmts)
+        eff_locals = local_binds - global_decls
+        cur_guards: tuple[str, ...] = init_guards
+        prefix_stmts: list[ast.stmt] = []
+        ever_created_run = False
+        checked_runs: list[_PendingRun] = []
+        ret_outcomes: list[_FlowVal | None] = []
+        saw_return = False
+
+        def eval_const_bool(node: ast.AST) -> bool | None:
+            if isinstance(node, ast.Constant):
+                return bool(node.value)
+            if isinstance(node, ast.Name):
+                if node.id in local_bools:
+                    return local_bools[node.id]
+                if node.id not in eff_locals and node.id in mod_bool_consts:
+                    return mod_bool_consts[node.id]
+                return None
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+                sub = eval_const_bool(node.operand)
+                return (not sub) if sub is not None else None
+            return None
+
+        def expr_root_name(node: ast.AST) -> str | None:
+            cur = node
+            while isinstance(cur, (ast.Attribute, ast.Subscript)):
+                cur = cur.value
+            return cur.id if isinstance(cur, ast.Name) else None
+
+        def is_sys_argv_expr(node: ast.AST) -> bool:
+            if isinstance(node, ast.Name):
+                if node.id in loc_argv_aliases:
+                    return True
+                if is_mod_scope or node.id not in eff_locals:
+                    return node.id in mod_argv_aliases
+                return False
+            return (
+                isinstance(node, ast.Attribute)
+                and node.attr == "argv"
+                and isinstance(node.value, ast.Name)
+                and node.value.id in sys_mods
+                and (is_mod_scope or node.value.id not in eff_locals)
+            )
+
+        def touches_sys_argv_target(node: ast.AST) -> bool:
+            cur = node
+            while True:
+                if is_sys_argv_expr(cur):
+                    return True
+                if isinstance(cur, (ast.Attribute, ast.Subscript)):
+                    cur = cur.value
+                else:
+                    return False
+
+        def is_prog_only_argv(node: ast.AST | None) -> bool:
+            if node is None or (isinstance(node, ast.Constant) and node.value is None):
+                return not sys_argv_tainted
+            return (
+                isinstance(node, (ast.List, ast.Tuple))
+                and len(node.elts) == 1
+                and not isinstance(node.elts[0], ast.Starred)
+            )
+
+        def is_runner_instance(node: ast.AST) -> bool:
+            if isinstance(node, ast.Call):
+                return is_ut_runner_ctor(node)
+            if isinstance(node, ast.Name):
+                if node.id in runner_vars:
+                    return True
+                if is_mod_scope or node.id not in eff_locals:
+                    return node.id in mod_runner_vars
+            return False
+
+        def is_system_exit_name(node: ast.AST) -> bool:
+            return (
+                isinstance(node, ast.Name)
+                and node.id == "SystemExit"
+                and node.id not in eff_locals
+                and mod_binds.get("SystemExit", 0) == 0
+            )
+
+        def mutate_suite_var(nm: str | None) -> None:
+            if nm is None:
+                return
+            sobj = lookup_suite_var(nm, env, eff_locals, is_mod_scope)
+            if sobj is not None:
+                sobj.wipe()
+
+        def is_loader_cls_expr(node: ast.AST) -> bool:
+            if isinstance(node, ast.Name):
+                return node.id in ut_loader_names and (is_mod_scope or node.id not in eff_locals)
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+                return (
+                    node.value.id in ut_mods
+                    and (is_mod_scope or node.value.id not in eff_locals)
+                    and node.attr == "TestLoader"
+                )
+            return False
+
+        def mutate_loader_expr(node: ast.AST) -> None:
+            nonlocal all_loaders_poisoned
+            if is_loader_cls_expr(node):
+                all_loaders_poisoned = True
+                default_loader.wipe()
+                return
+            cur = node
+            while isinstance(cur, (ast.Attribute, ast.Subscript)):
+                if is_loader_cls_expr(cur):
+                    all_loaders_poisoned = True
+                    default_loader.wipe()
+                    return
+                if (
+                    isinstance(cur, ast.Attribute)
+                    and isinstance(cur.value, ast.Name)
+                    and cur.value.id in ut_mods
+                    and (is_mod_scope or cur.value.id not in eff_locals)
+                    and cur.attr == "defaultTestLoader"
+                ):
+                    default_loader.wipe()
+                    return
+                cur = cur.value
+            if isinstance(cur, ast.Name):
+                if is_loader_cls_expr(cur):
+                    all_loaders_poisoned = True
+                    default_loader.wipe()
+                    return
+                lobj = lookup_loader_var(cur.id, lenv, eff_locals, is_mod_scope)
+                if lobj is not None:
+                    lobj.wipe()
+
+        def is_unconditional_nonzero_exit(body: list[ast.stmt]) -> bool:
+            if not body:
+                return False
+            st0 = body[0]
+            if (
+                isinstance(st0, ast.Expr)
+                and isinstance(st0.value, ast.Call)
+                and is_exit_call(st0.value)
+                and len(st0.value.args) == 1
+                and not st0.value.keywords
+                and is_nonzero_exit_const(st0.value.args[0])
+            ):
+                return True
+            if isinstance(st0, ast.Raise) and st0.exc is not None:
+                if isinstance(st0.exc, ast.Call) and is_system_exit_name(st0.exc.func):
+                    return (
+                        len(st0.exc.args) == 1
+                        and not st0.exc.keywords
+                        and is_nonzero_exit_const(st0.exc.args[0])
+                    )
+                if not is_system_exit_name(st0.exc):
+                    return True
+            return False
+
+        def is_unconditional_zero_exit(body: list[ast.stmt]) -> bool:
+            if not body:
+                return False
+            st0 = body[0]
+            if (
+                isinstance(st0, ast.Expr)
+                and isinstance(st0.value, ast.Call)
+                and is_exit_call(st0.value)
+                and len(st0.value.args) <= 1
+                and not st0.value.keywords
+                and is_zero_exit_const(st0.value.args[0] if st0.value.args else None)
+            ):
+                return True
+            if isinstance(st0, ast.Raise) and st0.exc is not None:
+                if is_system_exit_name(st0.exc):
+                    return True
+                if (
+                    isinstance(st0.exc, ast.Call)
+                    and is_system_exit_name(st0.exc.func)
+                    and len(st0.exc.args) <= 1
+                    and not st0.exc.keywords
+                    and is_zero_exit_const(st0.exc.args[0] if st0.exc.args else None)
+                ):
+                    return True
+            return False
+
+        def is_single_const_return(body: list[ast.stmt], want_nonzero: bool) -> bool:
+            if is_mod_scope or not body or not isinstance(body[0], ast.Return):
+                return False
+            return (
+                is_nonzero_exit_const(body[0].value)
+                if want_nonzero
+                else is_zero_exit_const(body[0].value)
+            )
+
+        def make_path_guard(sign: str, test_expr: ast.AST) -> str:
+            if is_mod_scope:
+                return _resolve_guard_token(
+                    sign, test_expr, {}, set(), mod_defs, mod_tainted, "none"
+                )
+            loc_defs = _collect_scope_defs(prefix_stmts, False, set(mod_binds), True)
+            _, loc_taint, _ = _py_scope_analysis(prefix_stmts, set(mod_binds))
+            return _resolve_guard_token(
+                sign, test_expr, loc_defs, loc_taint, mod_defs, mod_tainted, "loc"
+            )
+
+        def visit_expr_and_flow(node: ast.AST | None) -> _FlowVal | None:
+            nonlocal proc_exited, ever_created_run
+            if node is None or proc_exited:
+                return None
+            if (
+                isinstance(node, ast.Call)
+                and is_system_exit_name(node.func)
+                and len(node.args) == 1
+                and not node.keywords
+            ):
+                afv = visit_expr_and_flow(node.args[0])
+                if afv is not None and afv.kind in ("fail_bool", "fail_code"):
+                    return _FlowVal("sysexit_fail", afv.runs)
+                return None
+            if isinstance(node, ast.Name):
+                if node.id in flow_env:
+                    return flow_env[node.id]
+                if is_mod_scope or node.id not in eff_locals:
+                    return mod_flow_env.get(node.id)
+                return None
+            if isinstance(node, ast.Attribute):
+                bfv = visit_expr_and_flow(node.value)
+                if proc_exited:
+                    return None
+                if bfv is not None and bfv.kind == "prog" and node.attr == "result":
+                    return _FlowVal("result", bfv.runs)
+                return None
+            if isinstance(node, ast.UnaryOp):
+                sfv = visit_expr_and_flow(node.operand)
+                if proc_exited:
+                    return None
+                if isinstance(node.op, ast.Not) and sfv is not None:
+                    if sfv.kind == "ok_bool":
+                        return _FlowVal("fail_bool", sfv.runs)
+                    if sfv.kind in ("fail_bool", "fail_code"):
+                        return _FlowVal("ok_bool", sfv.runs)
+                return None
+            if isinstance(node, ast.BoolOp):
+                want = isinstance(node.op, ast.And)
+                acc_runs: list[_PendingRun] = []
+                compat = True
+                for val in node.values:
+                    vfv = visit_expr_and_flow(val)
+                    if proc_exited:
+                        return None
+                    cb = eval_const_bool(val)
+                    if want:
+                        if vfv is not None and vfv.kind == "ok_bool":
+                            acc_runs.extend(vfv.runs)
+                        elif cb is True:
+                            pass
+                        else:
+                            compat = False
+                            break
+                    else:
+                        if vfv is not None and vfv.kind in ("fail_bool", "fail_code"):
+                            acc_runs.extend(vfv.runs)
+                        elif cb is False:
+                            pass
+                        else:
+                            compat = False
+                            break
+                    if cb is not None and cb != want:
+                        break
+                if compat and acc_runs:
+                    return _FlowVal("ok_bool" if want else "fail_bool", acc_runs)
+                return None
+            if isinstance(node, ast.IfExp):
+                tfv = visit_expr_and_flow(node.test)
+                if proc_exited:
+                    return None
+                cb = eval_const_bool(node.test)
+                if cb is True:
+                    return visit_expr_and_flow(node.body)
+                if cb is False:
+                    return visit_expr_and_flow(node.orelse)
+                for br in (node.body, node.orelse):
+                    for n in ast.walk(br):
+                        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
+                            if not is_ro_suite_call(n):
+                                mutate_suite_var(expr_root_name(n.func.value))
+                            if not is_ro_loader_call(n):
+                                mutate_loader_expr(n.func.value)
+                if tfv is not None:
+                    if (
+                        tfv.kind == "ok_bool"
+                        and is_zero_exit_const(node.body)
+                        and is_nonzero_exit_const(node.orelse)
+                    ):
+                        return _FlowVal("fail_code", tfv.runs)
+                    if (
+                        tfv.kind in ("fail_bool", "fail_code")
+                        and is_nonzero_exit_const(node.body)
+                        and is_zero_exit_const(node.orelse)
+                    ):
+                        return _FlowVal("fail_code", tfv.runs)
+                return None
+            if isinstance(node, ast.Call):
+                func_base_fv: _FlowVal | None = None
+                if isinstance(node.func, ast.Attribute):
+                    func_base_fv = visit_expr_and_flow(node.func.value)
+                else:
+                    visit_expr_and_flow(node.func)
+                if proc_exited:
+                    return None
+                arg_fvs: list[_FlowVal | None] = []
+                for a in node.args:
+                    arg_fvs.append(visit_expr_and_flow(a))
+                    if proc_exited:
+                        return None
+                for kw in node.keywords:
+                    visit_expr_and_flow(kw.value)
+                    if proc_exited:
+                        return None
+                if (
+                    isinstance(node.func, ast.Name)
+                    and node.func.id in ("bool", "int")
+                    and node.func.id not in eff_locals
+                    and mod_binds.get(node.func.id, 0) == 0
+                    and len(node.args) == 1
+                    and not node.keywords
+                ):
+                    afv = arg_fvs[0]
+                    if afv is not None:
+                        if node.func.id == "bool":
+                            if afv.kind in ("ok_bool", "fail_bool"):
+                                return afv
+                            if afv.kind == "fail_code":
+                                return _FlowVal("fail_bool", afv.runs)
+                        elif afv.kind in ("fail_bool", "fail_code"):
+                            return _FlowVal("fail_code", afv.runs)
+                    return None
+                if (
+                    isinstance(node.func, ast.Name)
+                    and node.func.id in helper_defs
+                    and node.func.id not in eff_locals
+                ):
+                    nonlocal sys_argv_tainted, exec_global_taint, cur_guards
+                    for a in node.args:
+                        mutate_suite_var(expr_root_name(a))
+                        mutate_loader_expr(a)
+                        if is_sys_argv_expr(a):
+                            sys_argv_tainted = True
+                    for kw in node.keywords:
+                        mutate_suite_var(expr_root_name(kw.value))
+                        mutate_loader_expr(kw.value)
+                        if is_sys_argv_expr(kw.value):
+                            sys_argv_tainted = True
+                    hdef = helper_defs[node.func.id]
+                    hbinds, h_tainted, h_gt = _py_scope_analysis(hdef.body, set(mod_binds))
+                    h_gdecls = collect_global_decls(hdef.body)
+                    arg_names = {
+                        a.arg for a in hdef.args.posonlyargs + hdef.args.args + hdef.args.kwonlyargs
+                    }
+                    if hdef.args.vararg:
+                        arg_names.add(hdef.args.vararg.arg)
+                    if hdef.args.kwarg:
+                        arg_names.add(hdef.args.kwarg.arg)
+                    eff_hlocals = (set(hbinds) | arg_names) - h_gdecls
+                    exec_tainted.update(h_tainted - eff_hlocals)
+                    if h_gt:
+                        exec_global_taint = True
+                    _, h_fv, cur_guards = exec_block(
+                        hdef.body, set(hbinds) | arg_names, depth + 1, False, False, cur_guards
+                    )
+                    if h_fv is not None:
+                        ever_created_run = True
+                    return h_fv
+                if is_ut_main_call(node):
+                    kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+                    has_star_kw = any(kw.arg is None for kw in node.keywords)
+                    exit_arg = node.args[5] if len(node.args) >= 6 else kw_map.get("exit")
+                    guaranteed_exit = not has_star_kw and (
+                        exit_arg is None or eval_const_bool(exit_arg) is True
+                    )
+                    stays_alive = not guaranteed_exit
+                    sel_counts: Counter[str] = Counter()
+                    if "load_tests" not in mod_binds:
+                        mod_kw = kw_map.get("module")
+                        mod_ok = (
+                            "module" not in kw_map
+                            or (isinstance(mod_kw, ast.Constant) and mod_kw.value in (None, "__main__"))
+                            or is_self_module_expr(mod_kw, local_binds)
+                        )
+                        dup_kw = (
+                            (len(node.args) >= 1 and "module" in kw_map)
+                            or (len(node.args) >= 2 and "defaultTest" in kw_map)
+                            or (len(node.args) >= 3 and "argv" in kw_map)
+                            or (len(node.args) >= 5 and "testLoader" in kw_map)
+                        )
+                        argv_arg = node.args[2] if len(node.args) >= 3 else kw_map.get("argv")
+                        tl_arg = node.args[4] if len(node.args) >= 5 else kw_map.get("testLoader")
+                        main_lobj = (
+                            default_loader
+                            if tl_arg is None
+                            else eval_loader(tl_arg, lenv, eff_locals, is_mod_scope)
+                        )
+                        bad_kw = (
+                            dup_kw
+                            or main_lobj is None
+                            or main_lobj.invalid
+                            or all_loaders_poisoned
+                            or has_star_kw
+                            or not mod_ok
+                            or not is_prog_only_argv(argv_arg)
+                        )
+                        pos0_ok = len(node.args) == 0 or (
+                            (
+                                isinstance(node.args[0], ast.Constant)
+                                and node.args[0].value in (None, "__main__")
+                            )
+                            or is_self_module_expr(node.args[0], local_binds)
+                        )
+                        if not bad_kw and len(node.args) <= 6 and pos0_ok:
+                            dt = node.args[1] if len(node.args) >= 2 else kw_map.get("defaultTest")
+                            if dt is None or (isinstance(dt, ast.Constant) and dt.value is None):
+                                ok_all = True
+                                for c in defined_classes:
+                                    csel = select_class_counts(main_lobj, c)
+                                    if csel is None:
+                                        ok_all = False
+                                        break
+                                    sel_counts.update(csel)
+                                if not ok_all:
+                                    sel_counts.clear()
+                            else:
+                                parsed = parse_selector_const(dt, main_lobj)
+                                if parsed is not None:
+                                    sel_counts.update(parsed)
+                    prun = _PendingRun(sel_counts, cur_guards)
+                    if not stays_alive:
+                        commit_runs([prun])
+                        proc_exited = True
+                        return None
+                    ever_created_run = True
+                    return _FlowVal("prog", [prun])
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "run"
+                    and len(node.args) == 1
+                    and not node.keywords
+                    and is_runner_instance(node.func.value)
+                ):
+                    sobj = eval_suite(node.args[0], env, lenv, eff_locals, is_mod_scope)
+                    ever_created_run = True
+                    cnts = sobj.resolve() if sobj is not None else Counter()
+                    return _FlowVal("result", [_PendingRun(cnts, cur_guards)])
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "wasSuccessful"
+                    and not node.args
+                    and not node.keywords
+                    and func_base_fv is not None
+                    and func_base_fv.kind == "result"
+                ):
+                    return _FlowVal("ok_bool", func_base_fv.runs)
+                if is_exit_call(node):
+                    if (
+                        len(node.args) == 1
+                        and not node.keywords
+                        and arg_fvs[0] is not None
+                        and arg_fvs[0].kind in ("fail_bool", "fail_code")
+                    ):
+                        commit_runs(arg_fvs[0].runs)
+                    proc_exited = True
+                    return None
+                if isinstance(node.func, ast.Attribute):
+                    if not is_ro_suite_call(node):
+                        mutate_suite_var(expr_root_name(node.func.value))
+                    if not is_ro_loader_call(node):
+                        mutate_loader_expr(node.func.value)
+                    if is_sys_argv_expr(node.func.value) and node.func.attr not in (
+                        "copy",
+                        "count",
+                        "index",
+                    ):
+                        sys_argv_tainted = True
+                if not is_ut_suite_ctor(node):
+                    for a in node.args:
+                        mutate_suite_var(expr_root_name(a))
+                        mutate_loader_expr(a)
+                        if is_sys_argv_expr(a):
+                            sys_argv_tainted = True
+                    for kw in node.keywords:
+                        mutate_suite_var(expr_root_name(kw.value))
+                        mutate_loader_expr(kw.value)
+                        if is_sys_argv_expr(kw.value):
+                            sys_argv_tainted = True
+                return None
+            for ch in ast.iter_child_nodes(node):
+                if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                    continue
+                visit_expr_and_flow(ch)
+                if proc_exited:
+                    return None
+            return None
+
+        def register_top_ifs(if_stmt: ast.If) -> None:
+            for sub in (*if_stmt.body, *if_stmt.orelse):
+                if (
+                    isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and sub.name.startswith("test_")
+                    and is_clean_mod_bind(sub.name)
+                ):
+                    defined_top_items.add(sub.name)
+                elif isinstance(sub, ast.If):
+                    register_top_ifs(sub)
+
+        def invalidate_branch_mutations(branch_stmt: ast.stmt) -> None:
+            nonlocal sys_argv_tainted
+            sub_binds, sub_tainted, _ = _py_scope_analysis([branch_stmt], set(mod_binds))
+            for n in ast.walk(branch_stmt):
+                if isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(
+                    n.ctx, (ast.Store, ast.Del)
+                ):
+                    mutate_suite_var(expr_root_name(n))
+                    mutate_loader_expr(n)
+                    if touches_sys_argv_target(n):
+                        sys_argv_tainted = True
+                elif isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+                    if is_sys_argv_expr(n):
+                        sys_argv_tainted = True
+                elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
+                    if not is_ro_suite_call(n):
+                        mutate_suite_var(expr_root_name(n.func.value))
+                    if not is_ro_loader_call(n):
+                        mutate_loader_expr(n.func.value)
+                    if is_sys_argv_expr(n.func.value) and n.func.attr not in (
+                        "copy",
+                        "count",
+                        "index",
+                    ):
+                        sys_argv_tainted = True
+            for k in set(sub_binds) | sub_tainted:
+                use_g = is_mod_scope or k in global_decls
+                (mod_suite_env if use_g else env).pop(k, None)
+                (mod_runner_vars if use_g else runner_vars).discard(k)
+                (mod_loader_env if use_g else lenv).pop(k, None)
+                (mod_flow_env if use_g else flow_env).pop(k, None)
+                local_bools.pop(k, None)
+
+        def walk_stmts(block: list[ast.stmt], is_top: bool) -> bool:
+            nonlocal proc_exited, cur_guards, saw_return, all_loaders_poisoned, sys_argv_tainted
+            for idx_s, s in enumerate(block):
+                rest_stmts = block[idx_s + 1 :]
+                if proc_exited:
+                    return True
+                if isinstance(s, ast.ClassDef):
+                    for d in s.decorator_list:
+                        visit_expr_and_flow(d)
+                    for b in (*s.bases, *(kw.value for kw in s.keywords)):
+                        visit_expr_and_flow(b)
+                    if not proc_exited:
+                        cls_init_stmts = [
+                            st
+                            for st in s.body
+                            if not isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        ]
+                        cls_ibinds, _, _ = _py_scope_analysis(cls_init_stmts, set(mod_binds))
+                        exec_block(cls_init_stmts, set(cls_ibinds), depth + 1, False, False, cur_guards)
+                    if proc_exited:
+                        return True
+                    if is_top and is_clean_mod_bind(s.name):
+                        methods: set[str] = set()
+                        collect_cls_test_names(s.body, methods)
+                        defined_classes[s.name] = methods
+                        defined_top_items.add(s.name)
+                    prefix_stmts.append(s)
+                    continue
+                if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if is_top:
+                        for d in s.decorator_list:
+                            visit_expr_and_flow(d)
+                        if proc_exited:
+                            return True
+                        if s.name.startswith("test_") and is_clean_mod_bind(s.name):
+                            defined_top_items.add(s.name)
+                    prefix_stmts.append(s)
+                    continue
+                if is_top and isinstance(s, ast.If) and is_main_guard(s.test):
+                    if walk_stmts(s.body, False):
+                        return True
+                    prefix_stmts.append(s)
+                    continue
+                if isinstance(s, ast.If):
+                    if is_top:
+                        register_top_ifs(s)
+                    tfv = visit_expr_and_flow(s.test)
+                    if proc_exited:
+                        return True
+                    cb = eval_const_bool(s.test)
+                    if cb is True:
+                        if walk_stmts(s.body, is_top):
+                            return True
+                        prefix_stmts.append(s)
+                        continue
+                    if cb is False:
+                        if s.orelse and walk_stmts(s.orelse, is_top):
+                            return True
+                        prefix_stmts.append(s)
+                        continue
+                    if tfv is not None and tfv.kind in ("fail_bool", "fail_code"):
+                        if not s.orelse and is_unconditional_nonzero_exit(s.body):
+                            commit_runs(tfv.runs)
+                            prefix_stmts.append(s)
+                            continue
+                        if (
+                            s.orelse
+                            and is_unconditional_nonzero_exit(s.body)
+                            and is_unconditional_zero_exit(s.orelse)
+                        ):
+                            commit_runs(checked_runs + tfv.runs)
+                            proc_exited = True
+                            return True
+                        if not s.orelse and is_single_const_return(s.body, True):
+                            checked_runs.extend(tfv.runs)
+                            prefix_stmts.append(s)
+                            continue
+                        if (
+                            s.orelse
+                            and is_single_const_return(s.body, True)
+                            and is_single_const_return(s.orelse, False)
+                        ):
+                            ret_outcomes.append(_FlowVal("fail_code", checked_runs + tfv.runs))
+                            saw_return = True
+                            return True
+                    if tfv is not None and tfv.kind == "ok_bool":
+                        eff_else = s.orelse if s.orelse else rest_stmts
+                        if is_single_const_return(s.body, False) and is_single_const_return(
+                            eff_else, True
+                        ):
+                            ret_outcomes.append(_FlowVal("fail_code", checked_runs + tfv.runs))
+                            saw_return = True
+                            return True
+                        if is_unconditional_zero_exit(s.body) and is_unconditional_nonzero_exit(
+                            eff_else
+                        ):
+                            commit_runs(checked_runs + tfv.runs)
+                            proc_exited = True
+                            return True
+                    inc_ret = not is_mod_scope
+                    body_aborts = block_may_abort(s.body, inc_ret)
+                    else_aborts = block_may_abort(s.orelse, inc_ret)
+                    invalidate_branch_mutations(s)
+                    if body_aborts or else_aborts:
+                        poison_all_pending_runs()
+                        mod_flow_env.clear()
+                        if ever_created_run:
+                            ret_outcomes.append(None)
+                            flow_env.clear()
+                            checked_runs.clear()
+                        if s.orelse and block_always_aborts(s.body, inc_ret) and block_always_aborts(
+                            s.orelse, inc_ret
+                        ):
+                            saw_return = True
+                            return True
+                        if body_aborts and else_aborts:
+                            cur_guards = (*cur_guards, make_path_guard("?run:", s.test))
+                        elif body_aborts:
+                            cur_guards = (*cur_guards, make_path_guard("-run:", s.test))
+                        else:
+                            cur_guards = (*cur_guards, make_path_guard("+run:", s.test))
+                    prefix_stmts.append(s)
+                    continue
+                if isinstance(s, (ast.For, ast.AsyncFor, ast.While, ast.Try, ast.TryStar, ast.Match)):
+                    inc_ret = not is_mod_scope
+                    invalidate_branch_mutations(s)
+                    if block_may_abort([s], inc_ret):
+                        poison_all_pending_runs()
+                        mod_flow_env.clear()
+                        if ever_created_run:
+                            ret_outcomes.append(None)
+                            flow_env.clear()
+                            checked_runs.clear()
+                        cur_guards = (*cur_guards, f"stmt:{ast.dump(s)}")
+                    prefix_stmts.append(s)
+                    continue
+                if (
+                    isinstance(s, ast.Expr)
+                    and isinstance(s.value, ast.Call)
+                    and isinstance(s.value.func, ast.Attribute)
+                    and isinstance(s.value.func.value, ast.Name)
+                    and s.value.func.attr in ("addTest", "addTests")
+                    and len(s.value.args) == 1
+                    and not s.value.keywords
+                ):
+                    sv_obj = lookup_suite_var(s.value.func.value.id, env, eff_locals, is_mod_scope)
+                    if sv_obj is not None:
+                        arg0 = s.value.args[0]
+                        if s.value.func.attr == "addTests" and isinstance(arg0, (ast.List, ast.Tuple)):
+                            items = list(arg0.elts)
+                        else:
+                            items = [arg0]
+                        new_kids: list[_SuiteObj] = []
+                        bad_add = False
+                        for it in items:
+                            visit_expr_and_flow(it)
+                            ch = eval_suite(it, env, lenv, eff_locals, is_mod_scope)
+                            if ch is None:
+                                bad_add = True
+                            else:
+                                new_kids.append(ch)
+                        if bad_add:
+                            sv_obj.wipe()
+                        else:
+                            sv_obj.children.extend(new_kids)
+                        prefix_stmts.append(s)
+                        continue
+                if isinstance(s, ast.Raise):
+                    exc_fv = visit_expr_and_flow(s.exc) if s.exc is not None else None
+                    if exc_fv is not None and exc_fv.kind == "sysexit_fail":
+                        commit_runs(exc_fv.runs)
+                    proc_exited = True
+                    return True
+                if isinstance(s, ast.Return):
+                    rfv = visit_expr_and_flow(s.value) if s.value is not None else None
+                    if proc_exited:
+                        return True
+                    if rfv is not None and rfv.kind in ("fail_bool", "fail_code"):
+                        ret_outcomes.append(_FlowVal("fail_code", checked_runs + rfv.runs))
+                    elif checked_runs and is_zero_exit_const(s.value):
+                        ret_outcomes.append(_FlowVal("fail_code", list(checked_runs)))
+                    elif ever_created_run:
+                        ret_outcomes.append(None)
+                    saw_return = True
+                    return True
+                single_name_bind: tuple[str, ast.AST] | None = None
+                single_attr_bind: tuple[ast.Attribute, ast.AST] | None = None
+                if isinstance(s, ast.Assign) and len(s.targets) == 1:
+                    if isinstance(s.targets[0], ast.Name):
+                        single_name_bind = (s.targets[0].id, s.value)
+                    elif isinstance(s.targets[0], ast.Attribute):
+                        single_attr_bind = (s.targets[0], s.value)
+                elif isinstance(s, ast.AnnAssign) and s.value is not None:
+                    if isinstance(s.target, ast.Name):
+                        single_name_bind = (s.target.id, s.value)
+                    elif isinstance(s.target, ast.Attribute):
+                        single_attr_bind = (s.target, s.value)
+                if single_name_bind is not None:
+                    tname, val_node = single_name_bind
+                    rhs_fv = visit_expr_and_flow(val_node)
+                    if proc_exited:
+                        return True
+                    use_g = is_mod_scope or tname in global_decls
+                    t_env = mod_suite_env if use_g else env
+                    t_run = mod_runner_vars if use_g else runner_vars
+                    t_ldr = mod_loader_env if use_g else lenv
+                    t_flw = mod_flow_env if use_g else flow_env
+                    if rhs_fv is not None:
+                        t_flw[tname] = rhs_fv
+                    else:
+                        t_flw.pop(tname, None)
+                    if isinstance(val_node, ast.Call) and is_ut_runner_ctor(val_node):
+                        t_run.add(tname)
+                    else:
+                        t_run.discard(tname)
+                    lobj_rhs = eval_loader(val_node, lenv, eff_locals, is_mod_scope)
+                    if lobj_rhs is not None:
+                        t_ldr[tname] = lobj_rhs
+                    else:
+                        t_ldr.pop(tname, None)
+                    cb_val = eval_const_bool(val_node)
+                    if cb_val is not None and isinstance(val_node, (ast.Constant, ast.Name, ast.UnaryOp)):
+                        local_bools[tname] = cb_val
+                    else:
+                        local_bools.pop(tname, None)
+                    sobj = eval_suite(val_node, env, lenv, eff_locals, is_mod_scope)
+                    if sobj is not None:
+                        t_env[tname] = sobj
+                    else:
+                        t_env.pop(tname, None)
+                    t_argv = mod_argv_aliases if use_g else loc_argv_aliases
+                    if is_sys_argv_expr(val_node):
+                        t_argv.add(tname)
+                    else:
+                        if tname in mod_argv_aliases and use_g:
+                            sys_argv_tainted = True
+                        t_argv.discard(tname)
+                elif single_attr_bind is not None:
+                    atg, val_node = single_attr_bind
+                    visit_expr_and_flow(atg.value)
+                    visit_expr_and_flow(val_node)
+                    if proc_exited:
+                        return True
+                    if touches_sys_argv_target(atg):
+                        sys_argv_tainted = True
+                    mutate_suite_var(expr_root_name(atg))
+                    if is_loader_cls_expr(atg.value):
+                        all_loaders_poisoned = True
+                        default_loader.wipe()
+                    else:
+                        target_ldr = eval_loader(atg.value, lenv, eff_locals, is_mod_scope)
+                        if target_ldr is not None and not isinstance(atg.value, ast.Call):
+                            if (
+                                atg.attr == "testMethodPrefix"
+                                and isinstance(val_node, ast.Constant)
+                                and isinstance(val_node.value, str)
+                                and len(val_node.value) > 0
+                            ):
+                                target_ldr.prefix = val_node.value
+                            elif atg.attr == "testNamePatterns":
+                                if isinstance(val_node, ast.Constant) and val_node.value is None:
+                                    target_ldr.patterns = None
+                                elif isinstance(val_node, (ast.List, ast.Tuple)) and all(
+                                    isinstance(e, ast.Constant) and isinstance(e.value, str)
+                                    for e in val_node.elts
+                                ):
+                                    target_ldr.patterns = tuple(e.value for e in val_node.elts)
+                                else:
+                                    target_ldr.wipe()
+                            else:
+                                target_ldr.wipe()
+                        else:
+                            mutate_loader_expr(atg)
+                else:
+                    visit_expr_and_flow(s)
+                    if proc_exited:
+                        return True
+                    if isinstance(s, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
+                        tgs = (
+                            s.targets
+                            if isinstance(s, (ast.Assign, ast.Delete))
+                            else ([s.target] if hasattr(s, "target") else [])
+                        )
+                        for tg in tgs:
+                            if touches_sys_argv_target(tg):
+                                sys_argv_tainted = True
+                            for n in ast.walk(tg):
+                                if isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(
+                                    n.ctx, (ast.Store, ast.Del)
+                                ):
+                                    mutate_suite_var(expr_root_name(n))
+                                    mutate_loader_expr(n)
+                                    if touches_sys_argv_target(n):
+                                        sys_argv_tainted = True
+                        if isinstance(s, ast.AugAssign) and isinstance(s.target, ast.Name):
+                            mutate_suite_var(s.target.id)
+                            mutate_loader_expr(s.target)
+                        sub_binds, _, _ = _py_scope_analysis([s], set(mod_binds))
+                        for k in sub_binds:
+                            use_g = is_mod_scope or k in global_decls
+                            (mod_suite_env if use_g else env).pop(k, None)
+                            (mod_runner_vars if use_g else runner_vars).discard(k)
+                            (mod_loader_env if use_g else lenv).pop(k, None)
+                            (mod_flow_env if use_g else flow_env).pop(k, None)
+                            local_bools.pop(k, None)
+                prefix_stmts.append(s)
+            return proc_exited
+
+        exited = walk_stmts(stmts, top_level)
+        if not is_mod_scope and ever_created_run and not saw_return and not proc_exited:
+            ret_outcomes.append(None)
+        if ret_outcomes and all(r is not None for r in ret_outcomes):
+            merged: list[_PendingRun] = []
+            for r in ret_outcomes:
+                if r is not None:
+                    merged.extend(pr for pr in r.runs if not pr.poisoned)
+            if merged:
+                return exited, _FlowVal("fail_code", merged), cur_guards
+        return exited, None, cur_guards
+
+    exec_block(tree.body, set(), 0, True, True, ())
+    runner_raw_sig = tuple(
+        ast.dump(s)
+        for s in tree.body
+        if not isinstance(s, ast.ClassDef)
+        and not (isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) and s.name.startswith("test_"))
+    )
+    if "load_tests" in mod_binds:
+        return True, {}, {}, defined_top_items, runner_raw_sig, exec_tainted, exec_global_taint
+    ran_guards_out = {k: tuple(v) for k, v in ran_guards_acc.items()}
+    return (
+        has_runner_mode,
+        dict(ran_counts),
+        ran_guards_out,
+        defined_top_items,
+        runner_raw_sig,
+        exec_tainted,
+        exec_global_taint,
+    )
+
+
+def _collect_py_test_sigs(
+    src: str,
+) -> tuple[
+    dict[str, tuple[str, int, tuple[str, ...], tuple, tuple, tuple]],
+    dict[str, tuple[int, tuple[str, ...], tuple]],
+    bool,
+    bool,
+    bool,
+    tuple[str, ...],
+]:
+    import ast
+    from collections import Counter
+
+    def is_safe_cls_stmt(st: ast.stmt) -> bool:
+        if isinstance(
+            st,
+            (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Assign, ast.AnnAssign, ast.Pass),
+        ):
+            return True
+        if isinstance(st, ast.If):
+            return all(is_safe_cls_stmt(sub) for sub in (*st.body, *st.orelse))
+        return False
+
+    def is_cond_only_tests(st: ast.stmt) -> bool:
+        if not isinstance(st, ast.If):
+            return False
+        return all(
+            (isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.name.startswith("test_"))
+            or isinstance(sub, ast.Pass)
+            or is_cond_only_tests(sub)
+            for sub in (*st.body, *st.orelse)
+        )
+
+    tree = ast.parse(src)
+    out: dict[str, tuple[str, int, tuple[str, ...], tuple, tuple, tuple]] = {}
+    reachable: dict[str, tuple[int, tuple[str, ...], tuple]] = {}
+
+    def strip_doc(body: list[ast.stmt]) -> list[ast.stmt]:
+        if (
+            body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)
+        ):
+            return body[1:]
+        return body
+
+    mod_binds, mod_tainted, mod_global_taint = _py_scope_analysis(tree.body)
+    mod_defs = _collect_scope_defs(tree.body, False, set(mod_binds))
+
+    (
+        has_runner_mode,
+        ran_counts,
+        ran_guards,
+        defined_top_items,
+        runner_raw_sig,
+        exec_tainted,
+        exec_global_taint,
+    ) = _py_runner_selection(tree, mod_binds, mod_tainted, mod_defs)
+    mod_tainted = set(mod_tainted) | exec_tainted
+    mod_global_taint = mod_global_taint or exec_global_taint
+
+    mod_lifecycle_tainted = False
+    mod_lifecycle_parts: list[tuple[str, str]] = []
+    top_hook_defs = {
+        s.name: s
+        for s in tree.body
+        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) and s.name in _MODULE_LIFECYCLE_HOOKS
+    }
+    for hk in sorted(_MODULE_LIFECYCLE_HOOKS):
+        bcnt = mod_binds.get(hk, 0)
+        if bcnt == 0:
+            continue
+        if bcnt != 1 or hk in mod_tainted or hk not in top_hook_defs:
+            mod_lifecycle_tainted = True
+        else:
+            hk_tok = _resolve_guard_token(
+                "+hook:", ast.Name(id=hk, ctx=ast.Load()), {}, set(), mod_defs, mod_tainted, "none"
+            )
+            mod_lifecycle_parts.append((hk, hk_tok))
+    if mod_lifecycle_tainted:
+        mod_global_taint = True
+    mod_lifecycle_sig = tuple(mod_lifecycle_parts)
+
+    def stmt_touches_protected_protocol(st: ast.stmt) -> bool:
+        sb, st_tainted, st_gt = _py_scope_analysis([st], set(mod_binds))
+        return st_gt or any(_is_testcase_protocol_attr(k) for k in (set(sb) | st_tainted))
+
+    def build_fn_sig(st: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple:
+        fb = strip_doc(st.body)
+        return (
+            type(st).__name__,
+            ast.dump(st.args),
+            tuple(ast.dump(d) for d in st.decorator_list),
+            ast.dump(st.returns) if st.returns else "",
+            tuple(ast.dump(tp) for tp in getattr(st, "type_params", ())),
+            tuple(ast.dump(x) for x in fb),
+        )
+
+    def guard_token(
+        sign: str,
+        test_expr: ast.AST,
+        cls_defs: dict[str, list[tuple[str, tuple[str, ...], tuple[str, ...]]]],
+        cls_tainted: set[str],
+        start_in_cls: bool,
+    ) -> str:
+        return _resolve_guard_token(
+            sign,
+            test_expr,
+            cls_defs,
+            cls_tainted,
+            mod_defs,
+            mod_tainted,
+            "cls" if start_in_cls else "none",
+        )
+
+    def target_run_info(cls_nm: str, qname: str) -> tuple[int, tuple[str, ...]]:
+        if not has_runner_mode:
+            top_nm = cls_nm if cls_nm else qname
+            return (1 if top_nm in defined_top_items else 0), ()
+        if not cls_nm or cls_nm not in defined_top_items:
+            return 0, ()
+        runs = ran_counts.get(cls_nm, 0) + ran_counts.get(qname, 0)
+        g_list = ran_guards.get(cls_nm, ()) + ran_guards.get(qname, ())
+        flat_g = tuple(f"run#{idx}:{'&'.join(gs)}" for idx, gs in enumerate(sorted(g_list)))
+        return runs, flat_g
+
+    def collect_cls_methods(
+        stmts: list[ast.stmt],
+        cls_nm: str,
+        cls_core: tuple,
+        other_stmts: Counter,
+        cls_binds: dict[str, int],
+        cls_tainted: set[str],
+        cls_defs: dict[str, list[tuple[str, tuple[str, ...], tuple[str, ...]]]],
+        cls_reach_ok: bool,
+        cls_rename_ok: bool,
+        guards: tuple[str, ...],
+    ) -> None:
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)) and st.name.startswith("test_"):
+                if cls_binds.get(st.name, 0) != 1 or st.name in cls_tainted:
+                    continue
+                qname = f"{cls_nm}.{st.name}"
+                runs, r_guards = target_run_info(cls_nm, qname)
+                eff_guards = (*guards, *r_guards)
+                no_skip = not _has_skip_decorator(st.decorator_list)
+                if cls_reach_ok and no_skip:
+                    reachable[qname] = (runs, eff_guards, cls_core)
+                if cls_rename_ok and no_skip:
+                    out[qname] = (
+                        cls_nm,
+                        runs,
+                        eff_guards,
+                        (cls_core,),
+                        (other_stmts,),
+                        build_fn_sig(st),
+                    )
+            elif isinstance(st, ast.If):
+                pos_g = (*guards, guard_token("+", st.test, cls_defs, cls_tainted, True))
+                neg_g = (*guards, guard_token("-", st.test, cls_defs, cls_tainted, True))
+                collect_cls_methods(
+                    st.body, cls_nm, cls_core, other_stmts, cls_binds, cls_tainted, cls_defs, cls_reach_ok, cls_rename_ok, pos_g
+                )
+                collect_cls_methods(
+                    st.orelse, cls_nm, cls_core, other_stmts, cls_binds, cls_tainted, cls_defs, cls_reach_ok, cls_rename_ok, neg_g
+                )
+
+    def collect_top_fns(stmts: list[ast.stmt], guards: tuple[str, ...]) -> None:
+        top_core = (True, mod_lifecycle_sig)
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)) and st.name.startswith("test_"):
+                if mod_binds.get(st.name, 0) != 1 or st.name in mod_tainted or mod_global_taint:
+                    continue
+                runs, r_guards = target_run_info("", st.name)
+                eff_guards = (*guards, *r_guards)
+                if not _has_skip_decorator(st.decorator_list):
+                    reachable[st.name] = (runs, eff_guards, top_core)
+                    out[st.name] = ("", runs, eff_guards, (top_core,), (), build_fn_sig(st))
+            elif isinstance(st, ast.If) and not is_main_if(st):
+                pos_g = (*guards, guard_token("+", st.test, {}, set(), False))
+                neg_g = (*guards, guard_token("-", st.test, {}, set(), False))
+                collect_top_fns(st.body, pos_g)
+                collect_top_fns(st.orelse, neg_g)
+
+    def is_main_if(st: ast.If) -> bool:
+        return any(isinstance(n, ast.Name) and n.id == "__name__" for n in ast.walk(st.test))
+
+    collect_top_fns(tree.body, ())
+
+    for s in tree.body:
+        if isinstance(s, ast.ClassDef):
+            if s.name not in defined_top_items:
+                continue
+            if mod_binds.get(s.name, 0) != 1 or s.name in mod_tainted:
+                continue
+            cb = strip_doc(s.body)
+            cls_binds, cls_tainted, cls_global_taint = _py_scope_analysis(cb, set(mod_binds))
+            cls_defs = _collect_scope_defs(cb, True, set(mod_binds))
+            proto_tainted = any(_is_testcase_protocol_attr(k) for k in cls_tainted) or any(
+                _is_testcase_protocol_attr(k) and v > 1 for k, v in cls_binds.items()
+            )
+            is_discoverable_cls = bool(s.bases) or s.name.startswith("Test")
+            core_stmts = [
+                ast.dump(st)
+                for st in cb
+                if not (isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)) and st.name.startswith("test_"))
+                and stmt_touches_protected_protocol(st)
+            ]
+            other_stmts = Counter(
+                ast.dump(st)
+                for st in cb
+                if not (isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)) and st.name.startswith("test_"))
+                and not isinstance(st, ast.ClassDef)
+                and not stmt_touches_protected_protocol(st)
+                and not is_cond_only_tests(st)
+            )
+            cls_core = (
+                is_discoverable_cls,
+                mod_lifecycle_sig,
+                tuple(ast.dump(b) for b in s.bases),
+                tuple(ast.dump(k) for k in s.keywords),
+                tuple(ast.dump(d) for d in s.decorator_list),
+                tuple(ast.dump(tp) for tp in getattr(s, "type_params", ())),
+                tuple(core_stmts),
+            )
+            cls_reach_ok = (
+                not mod_global_taint
+                and not cls_global_taint
+                and not proto_tainted
+                and is_discoverable_cls
+                and not _has_skip_decorator(s.decorator_list)
+            )
+            non_test_tainted = any(not k.startswith("test_") for k in cls_tainted) or any(
+                not k.startswith("test_") and v > 1 for k, v in cls_binds.items()
+            )
+            cls_rename_ok = (
+                cls_reach_ok
+                and not non_test_tainted
+                and all(is_safe_cls_stmt(st) for st in cb)
+            )
+            collect_cls_methods(
+                cb, s.name, cls_core, other_stmts, cls_binds, cls_tainted, cls_defs, cls_reach_ok, cls_rename_ok, ()
+            )
+    has_active_runner = has_runner_mode and any(v > 0 for v in ran_counts.values())
+    return out, reachable, mod_global_taint, has_runner_mode, has_active_runner, runner_raw_sig
+
+
+
+def _audit_py_test_diff_fns(
+    base_src: str,
+    head_src: str,
+    base_asserts: dict[str, int],
+    head_asserts: dict[str, int],
+) -> list[str]:
+    try:
+        base_sigs, base_reach, _, b_rmode, base_has_runner, b_rsig = _collect_py_test_sigs(base_src)
+        head_sigs, head_reach, head_global_taint, h_rmode, head_has_runner, h_rsig = (
+            _collect_py_test_sigs(head_src)
+        )
+    except SyntaxError:
+        return [fn for fn, on in base_asserts.items() if head_asserts.get(fn, -1) < on]
+    if base_has_runner and not head_has_runner:
+        return list(base_asserts)
+    if b_rmode and not base_has_runner and (not h_rmode or h_rsig != b_rsig):
+        return list(base_asserts)
+    bad: list[str] = []
+    missing_old: list[tuple[str, int]] = []
+    for fn, on in base_asserts.items():
+        if fn in head_asserts:
+            if head_asserts[fn] < on:
+                bad.append(fn)
+            elif fn in base_reach:
+                hr = head_reach.get(fn)
+                b_runs, b_guards, b_core = base_reach[fn]
+                if hr is None or hr[0] < b_runs or hr[1] != b_guards or hr[2] != b_core:
+                    bad.append(fn)
+        else:
+            missing_old.append((fn, on))
+    if not missing_old:
+        return bad
+    if head_global_taint:
+        return bad + [fn for fn, _ in missing_old]
+    pool = [nfn for nfn in head_asserts if nfn not in base_asserts and nfn in head_sigs]
+    adj: list[list[int]] = []
+    for fn, on in missing_old:
+        bsig = base_sigs.get(fn)
+        edges: list[int] = []
+        if bsig is not None:
+            b_cls, b_runs, b_guards, b_core, b_helpers, b_fn = bsig
+            for j, nfn in enumerate(pool):
+                if head_asserts.get(nfn, -1) < on:
+                    continue
+                h_cls, h_runs, h_guards, h_core, h_helpers, h_fn = head_sigs[nfn]
+                if h_runs < b_runs or h_guards != b_guards:
+                    continue
+                core_ok = len(b_core) == len(h_core) and all(
+                    (not bc[0] or hc[0]) and bc[1:] == hc[1:] for bc, hc in zip(b_core, h_core)
+                )
+                helpers_ok = len(b_helpers) == len(h_helpers) and all(
+                    (hc >= bc if b_cls == h_cls else hc == bc)
+                    for bc, hc in zip(b_helpers, h_helpers)
+                )
+                if b_fn == h_fn and core_ok and helpers_ok:
+                    edges.append(j)
+        adj.append(edges)
+    match_r = [-1] * len(pool)
+    match_l = [-1] * len(missing_old)
+
+    def dfs(u: int, seen: set[int]) -> bool:
+        for v_idx in adj[u]:
+            if v_idx in seen:
+                continue
+            seen.add(v_idx)
+            if match_r[v_idx] == -1 or dfs(match_r[v_idx], seen):
+                match_r[v_idx] = u
+                match_l[u] = v_idx
+                return True
+        return False
+
+    for i in range(len(missing_old)):
+        dfs(i, set())
+    for i, (fn, _) in enumerate(missing_old):
+        if match_l[i] == -1:
+            bad.append(fn)
+    return bad
+
 def check_diff(git_dir: str, base: str, head: str) -> dict:
     """Zero-human-burden monotonic anti-weakening + policy trusted_files diff audit over merge-base..head."""
     import ast
@@ -1692,12 +4029,14 @@ def check_diff(git_dir: str, base: str, head: str) -> dict:
                     if hs["gutted"]:
                         v.append(f"[test-integrity] gutted {np}: {hs['gutted']}")
                     if is_mod:
-                        bs = _audit_py_source(show(mb, op), op, check_witness=False, ban_redef=False)
+                        base_src = show(mb, op)
+                        bs = _audit_py_source(base_src, op, check_witness=False, ban_redef=False)
                         if hs["active"] < bs["active"] or hs["skipped"] > bs["skipped"]:
                             v.append(f"[test-integrity] shrunk/skipped {np}")
-                        for fn, on in bs["fn_asserts"].items():
-                            if hs["fn_asserts"].get(fn, -1) < on:
-                                v.append(f"[test-integrity] deleted/shrunk {np}::{fn}")
+                        for fn in _audit_py_test_diff_fns(
+                            base_src, head_src, bs["fn_asserts"], hs["fn_asserts"]
+                        ):
+                            v.append(f"[test-integrity] deleted/shrunk {np}::{fn}")
         if np.startswith("crates/") and np.endswith(".rs") and st != "D":
             v.extend(_check_rust_test_names_src(show(head, np), np))
         if "tests/_witness.py" in (op, np) and is_mod:
