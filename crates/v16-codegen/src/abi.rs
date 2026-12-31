@@ -49,7 +49,7 @@ math1_fns!(
 );
 
 extern "C" fn rt_hypot(x: f64, y: f64) -> f64 {
-    if matches!(crate::TargetArch::host(), Ok(crate::TargetArch::AArch64)) {
+    if crate::TargetArch::host_is_aarch64() {
         v16_ir::stdlib_math::py_hypot_f64(x, y)
     } else {
         x.hypot(y)
