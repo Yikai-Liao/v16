@@ -44,6 +44,7 @@ exclude = [
 
 [pins]
 uv_lock = true
+workflow_sha = true
 
 [code]
 core = [

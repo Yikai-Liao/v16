@@ -48,7 +48,7 @@ jobs:
       active: ${{ steps.gate.outputs.active }}
       base_seed: ${{ steps.seed.outputs.base_seed }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 1
           persist-credentials: false
@@ -80,7 +80,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-v16
@@ -151,7 +151,7 @@ jobs:
         run: uv run --no-sync python tools/gate_mutation_check.py
       - name: Upload fuzz report artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nightly-fuzz-report-${{ matrix.os }}-shard-${{ matrix.shard }}
           path: fuzz-report-${{ matrix.shard }}.json
@@ -169,7 +169,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-v16
@@ -201,7 +201,7 @@ jobs:
             --json-out fuzz-deopt-report.json
       - name: Upload forced-deopt fuzz report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nightly-deopt-fuzz-report-${{ matrix.os }}
           path: fuzz-deopt-report.json
@@ -215,7 +215,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-v16
