@@ -283,9 +283,9 @@ CLEAN_FILES: dict[str, str] = {
     "crates/v16-macros/tests/governance.rs": CLEAN_GOV_RS,
     "python/v16/__init__.py": '# SPDX-License-Identifier: MIT\n__version__ = "0.1.0"\nLABEL = "a; b"\n',
     "tests/_witness.py": CLEAN_WITNESS,
-    "tests/test_rust_slice1.py": CLEAN_TEST,
+    "tests/test_native_dispatch.py": CLEAN_TEST,
     "tests/test_protocol_parity.py": CLEAN_PROTOCOL_PARITY,
-    "tools/gate.py": '# SPDX-License-Identifier: MIT\nQUICK_PY_TESTS = ("tests/test_rust_slice1.py", "tests/test_protocol_parity.py")\ndef lane_pr():\n    return 0\n',
+    "tools/gate.py": '# SPDX-License-Identifier: MIT\nQUICK_PY_TESTS = ("tests/test_native_dispatch.py", "tests/test_protocol_parity.py")\ndef lane_pr():\n    return 0\n',
     "tools/repo_guard.py": CLEAN_GUARD_STUB,
     "docs/guide.md": "# Guide\n\nClean docs.\n",
 }
@@ -435,17 +435,17 @@ def _check_static_mutations(tmp: Path) -> int:
         (
             "local-def-assert-native-witness",
             "witness[local-redef]",
-            {"tests/test_rust_slice1.py": CLEAN_TEST + "\ndef assert_native_witness(*a, **k):\n    pass\n"},
+            {"tests/test_native_dispatch.py": CLEAN_TEST + "\ndef assert_native_witness(*a, **k):\n    pass\n"},
         ),
         (
             "local-assign-assert-native-witness",
             "witness[local-redef]",
-            {"tests/test_rust_slice1.py": CLEAN_TEST + "\nassert_native_witness = lambda *a, **k: None\n"},
+            {"tests/test_native_dispatch.py": CLEAN_TEST + "\nassert_native_witness = lambda *a, **k: None\n"},
         ),
         (
             "bare-compiled-without-witness",
             "witness[strict-native-witness]",
-            {"tests/test_rust_slice1.py": CLEAN_TEST + "\n    def test_weak_witness(self):\n        self.assertTrue({'compiled': True}['compiled'])\n"},
+            {"tests/test_native_dispatch.py": CLEAN_TEST + "\n    def test_weak_witness(self):\n        self.assertTrue({'compiled': True}['compiled'])\n"},
         ),
         (
             "test-name-rust-too-long",
@@ -461,7 +461,7 @@ def _check_static_mutations(tmp: Path) -> int:
             "test-name-py-too-long",
             "test-naming[too-long]",
             {
-                "tests/test_rust_slice1.py": CLEAN_TEST
+                "tests/test_native_dispatch.py": CLEAN_TEST
                 + "\n    def test_this_python_test_name_is_far_too_verbose(self):\n        self.assertEqual(1, 1)\n"
             },
         ),
@@ -469,7 +469,7 @@ def _check_static_mutations(tmp: Path) -> int:
             "test-name-chained-and",
             "test-naming[banned-pattern]",
             {
-                "tests/test_rust_slice1.py": CLEAN_TEST
+                "tests/test_native_dispatch.py": CLEAN_TEST
                 + "\n    def test_a_and_b_and_c(self):\n        self.assertEqual(1, 1)\n"
             },
         ),
@@ -497,7 +497,7 @@ def _check_static_mutations(tmp: Path) -> int:
             "test-name-py-async-too-long",
             "test-naming[too-long]",
             {
-                "tests/test_rust_slice1.py": CLEAN_TEST
+                "tests/test_native_dispatch.py": CLEAN_TEST
                 + "\n    async def test_this_async_python_test_name_is_too_verbose(self):\n        self.assertEqual(1, 1)\n"
             },
         ),
@@ -516,7 +516,7 @@ def _check_static_mutations(tmp: Path) -> int:
             "test-name-addendum-no-num",
             "test-naming[banned-pattern]",
             {
-                "tests/test_rust_slice1.py": CLEAN_TEST
+                "tests/test_native_dispatch.py": CLEAN_TEST
                 + "\n    def test_addendum_bug1_alias(self):\n        self.assertEqual(1, 1)\n"
             },
         ),
@@ -524,7 +524,7 @@ def _check_static_mutations(tmp: Path) -> int:
             "test-name-review-round-tag",
             "test-naming[banned-pattern]",
             {
-                "tests/test_rust_slice1.py": CLEAN_TEST
+                "tests/test_native_dispatch.py": CLEAN_TEST
                 + "\n    def test_review_round2_p0_bounds(self):\n        self.assertEqual(1, 1)\n"
             },
         ),
@@ -542,7 +542,7 @@ def _check_static_mutations(tmp: Path) -> int:
             "test-name-py-single-comp",
             "test-naming[too-short]",
             {
-                "tests/test_rust_slice1.py": CLEAN_TEST
+                "tests/test_native_dispatch.py": CLEAN_TEST
                 + "\n    def test_smoke(self):\n        self.assertEqual(1, 1)\n"
             },
         ),
@@ -581,7 +581,7 @@ def _check_static_mutations(tmp: Path) -> int:
             "test-name-addendum-round-tag",
             "test-naming[banned-pattern]",
             {
-                "tests/test_rust_slice1.py": CLEAN_TEST
+                "tests/test_native_dispatch.py": CLEAN_TEST
                 + "\n    def test_addendum_round2_bug1_alias(self):\n        self.assertEqual(1, 1)\n"
             },
         ),
@@ -589,7 +589,7 @@ def _check_static_mutations(tmp: Path) -> int:
             "test-name-review2a-alnum-tag",
             "test-naming[banned-pattern]",
             {
-                "tests/test_rust_slice1.py": CLEAN_TEST
+                "tests/test_native_dispatch.py": CLEAN_TEST
                 + "\n    def test_review2a_p0_bounds(self):\n        self.assertEqual(1, 1)\n"
             },
         ),
@@ -597,7 +597,7 @@ def _check_static_mutations(tmp: Path) -> int:
             "test-name-addendum2a-alnum-tag",
             "test-naming[banned-pattern]",
             {
-                "tests/test_rust_slice1.py": CLEAN_TEST
+                "tests/test_native_dispatch.py": CLEAN_TEST
                 + "\n    def test_addendum2a_bug1_alias(self):\n        self.assertEqual(1, 1)\n"
             },
         ),
@@ -605,7 +605,7 @@ def _check_static_mutations(tmp: Path) -> int:
             "test-name-review-unicode-tag",
             "test-naming[banned-pattern]",
             {
-                "tests/test_rust_slice1.py": CLEAN_TEST
+                "tests/test_native_dispatch.py": CLEAN_TEST
                 + "\n    def test_review\u03b2_p0_bounds(self):\n        self.assertEqual(1, 1)\n"
             },
         ),
@@ -623,7 +623,7 @@ def _check_static_mutations(tmp: Path) -> int:
             "test-name-review2A-upper-tag",
             "test-naming[banned-pattern]",
             {
-                "tests/test_rust_slice1.py": CLEAN_TEST
+                "tests/test_native_dispatch.py": CLEAN_TEST
                 + "\n    def test_review2A_p0_bounds(self):\n        self.assertEqual(1, 1)\n"
             },
         ),
@@ -631,7 +631,7 @@ def _check_static_mutations(tmp: Path) -> int:
             "test-name-addendum2A-upper-tag",
             "test-naming[banned-pattern]",
             {
-                "tests/test_rust_slice1.py": CLEAN_TEST
+                "tests/test_native_dispatch.py": CLEAN_TEST
                 + "\n    def test_addendum2A_bug1_alias(self):\n        self.assertEqual(1, 1)\n"
             },
         ),
@@ -639,7 +639,7 @@ def _check_static_mutations(tmp: Path) -> int:
             "test-name-addendum2-bug1a-suffix",
             "test-naming[banned-pattern]",
             {
-                "tests/test_rust_slice1.py": CLEAN_TEST
+                "tests/test_native_dispatch.py": CLEAN_TEST
                 + "\n    def test_addendum2_bug1a_alias(self):\n        self.assertEqual(1, 1)\n"
             },
         ),
@@ -647,7 +647,7 @@ def _check_static_mutations(tmp: Path) -> int:
             "test-name-review-phigh-tag",
             "test-naming[banned-pattern]",
             {
-                "tests/test_rust_slice1.py": CLEAN_TEST
+                "tests/test_native_dispatch.py": CLEAN_TEST
                 + "\n    def test_review_round2_pHigh_bounds(self):\n        self.assertEqual(1, 1)\n"
             },
         ),
@@ -797,7 +797,7 @@ def _check_diff_mutations(tmp: Path) -> int:
         {
             "crates/v16-py/src/lib.rs": CLEAN_FILES["crates/v16-py/src/lib.rs"] + "pub fn h() -> u32 { 3 }\n",
             "Cargo.lock": CLEAN_CARGO_LOCK + '\n[[package]]\nname = "smallvec"\nversion = "1.13.2"\n',
-            "tests/test_rust_slice1.py": CLEAN_TEST + "\n    def test_extra_ok(self):\n        self.assertEqual(1, 1)\n",
+            "tests/test_native_dispatch.py": CLEAN_TEST + "\n    def test_extra_ok(self):\n        self.assertEqual(1, 1)\n",
             "tests/test_new_feature.py": CLEAN_TEST,
         },
         expect_ok=True,
@@ -841,7 +841,7 @@ def _check_diff_mutations(tmp: Path) -> int:
     run_branch("empty-clippy-toml", {"clippy.toml": "# SPDX-License-Identifier: MIT\ndisallowed-types = []\ndisallowed-methods = []\n"}, expect_ok=False, expect_tag="[lints]")
     run_branch("rustfmt-raise-max-width", {"rustfmt.toml": CLEAN_RUSTFMT_TOML.replace("max_width = 100", "max_width = 120")}, expect_ok=False, expect_tag="[rustfmt]")
     run_branch("rustfmt-delete", {"rustfmt.toml": None}, expect_ok=False, expect_tag="[rustfmt]")
-    run_branch("delete-test-file", {"tests/test_rust_slice1.py": None}, expect_ok=False, expect_tag="[test-integrity]")
+    run_branch("delete-test-file", {"tests/test_native_dispatch.py": None}, expect_ok=False, expect_tag="[test-integrity]")
     run_branch(
         "raise-grandfathered-partial",
         {"tests/test_protocol_parity.py": CLEAN_PROTOCOL_PARITY.replace('"MATH_F64": 7', '"MATH_F64": 9')},
@@ -994,8 +994,8 @@ def _check_diff_mutations(tmp: Path) -> int:
         expect_ok=False,
         expect_tag="[ratchet]",
     )
-    run_branch("skip-test-method", {"tests/test_rust_slice1.py": CLEAN_TEST.replace("    def test_smoke_ok(self):", "    @unittest.skip('later')\n    def test_smoke_ok(self):")}, expect_ok=False, expect_tag="[test-integrity]")
-    run_branch("shrink-test-assertions", {"tests/test_rust_slice1.py": "# SPDX-License-Identifier: MIT\nimport unittest\nclass T(unittest.TestCase):\n    def test_smoke_ok(self):\n        self.assertTrue(True)\n"}, expect_ok=False, expect_tag="[test-integrity]")
+    run_branch("skip-test-method", {"tests/test_native_dispatch.py": CLEAN_TEST.replace("    def test_smoke_ok(self):", "    @unittest.skip('later')\n    def test_smoke_ok(self):")}, expect_ok=False, expect_tag="[test-integrity]")
+    run_branch("shrink-test-assertions", {"tests/test_native_dispatch.py": "# SPDX-License-Identifier: MIT\nimport unittest\nclass T(unittest.TestCase):\n    def test_smoke_ok(self):\n        self.assertTrue(True)\n"}, expect_ok=False, expect_tag="[test-integrity]")
     run_branch(
         "diff-rust-quoted-bracket-banned",
         {
@@ -1010,7 +1010,7 @@ def _check_diff_mutations(tmp: Path) -> int:
     )
     run_branch(
         "diff-py-single-comp-rejected",
-        {"tests/test_rust_slice1.py": CLEAN_TEST + "\n    def test_smoke(self):\n        self.assertEqual(1, 1)\n"},
+        {"tests/test_native_dispatch.py": CLEAN_TEST + "\n    def test_smoke(self):\n        self.assertEqual(1, 1)\n"},
         expect_ok=False,
         expect_tag="test-naming[too-short]",
     )
@@ -1090,13 +1090,13 @@ def _check_diff_mutations(tmp: Path) -> int:
     )
     run_branch(
         "diff-upper-process-tag-rejected",
-        {"tests/test_rust_slice1.py": CLEAN_TEST + "\n    def test_review2A_p0_bounds(self):\n        self.assertEqual(1, 1)\n"},
+        {"tests/test_native_dispatch.py": CLEAN_TEST + "\n    def test_review2A_p0_bounds(self):\n        self.assertEqual(1, 1)\n"},
         expect_ok=False,
         expect_tag="test-naming[banned-pattern]",
     )
     run_branch(
         "diff-bug-alnum-suffix-rejected",
-        {"tests/test_rust_slice1.py": CLEAN_TEST + "\n    def test_addendum2_bug1a_alias(self):\n        self.assertEqual(1, 1)\n"},
+        {"tests/test_native_dispatch.py": CLEAN_TEST + "\n    def test_addendum2_bug1a_alias(self):\n        self.assertEqual(1, 1)\n"},
         expect_ok=False,
         expect_tag="test-naming[banned-pattern]",
     )
@@ -1136,14 +1136,14 @@ def _check_diff_mutations(tmp: Path) -> int:
     )
     run_branch(
         "diff-review-phigh-tag-rejected",
-        {"tests/test_rust_slice1.py": CLEAN_TEST + "\n    def test_review_round2_pHigh_bounds(self):\n        self.assertEqual(1, 1)\n"},
+        {"tests/test_native_dispatch.py": CLEAN_TEST + "\n    def test_review_round2_pHigh_bounds(self):\n        self.assertEqual(1, 1)\n"},
         expect_ok=False,
         expect_tag="test-naming[banned-pattern]",
     )
     run_branch(
         "diff-review-unicode-tag-rejected",
         {
-            "tests/test_rust_slice1.py": CLEAN_TEST + "\n    def test_reviewβ_p0_bounds(self):\n        self.assertEqual(1, 1)\n",
+            "tests/test_native_dispatch.py": CLEAN_TEST + "\n    def test_reviewβ_p0_bounds(self):\n        self.assertEqual(1, 1)\n",
             "crates/v16-ir/tests/unicode_tag.rs": "// SPDX-License-Identifier: MIT\n#[test]\nfn addendumβ_bug1a_alias() {}\n",
         },
         expect_ok=False,
@@ -1152,11 +1152,66 @@ def _check_diff_mutations(tmp: Path) -> int:
     run_branch(
         "diff-ordinary-review-name-valid",
         {
-            "tests/test_rust_slice1.py": CLEAN_TEST
+            "tests/test_native_dispatch.py": CLEAN_TEST
             + "\n    def test_review_gate(self):\n        self.assertEqual(1, 1)\n"
-            + "\n    def test_preview_p0_bounds(self):\n        self.assertEqual(1, 1)\n",
+            + "\n    def test_preview_p0_bounds(self):\n        self.assertEqual(1, 1)\n"
+            + "\n    def test_list_slice_step(self):\n        self.assertEqual(1, 1)\n",
         },
         expect_ok=True,
+    )
+    run_branch(
+        "diff-milestone-file-name-rejected",
+        {
+            "tests/test_rust_slice2.py": CLEAN_TEST,
+            "tools/gate.py": '# SPDX-License-Identifier: MIT\nQUICK_PY_TESTS = ("tests/test_native_dispatch.py", "tests/test_rust_slice2.py", "tests/test_protocol_parity.py")\ndef lane_pr():\n    return 0\n',
+        },
+        expect_ok=False,
+        expect_tag="test-naming[banned-pattern]",
+    )
+    run_branch(
+        "diff-milestone-class-name-rejected",
+        {
+            "tests/test_native_dispatch.py": CLEAN_TEST
+            + "\nclass TestM2ACollector(unittest.TestCase):\n    def test_closure_cell_load(self):\n        self.assertEqual(1, 1)\n",
+        },
+        expect_ok=False,
+        expect_tag="test-naming[banned-pattern]",
+    )
+    run_branch(
+        "diff-wave-pr-fn-name-rejected",
+        {
+            "tests/test_native_dispatch.py": CLEAN_TEST
+            + "\n    def test_wave2_safety_check(self):\n        self.assertEqual(1, 1)\n",
+            "crates/v16-ir/tests/m2b1_verify.rs": "// SPDX-License-Identifier: MIT\n#[test]\nfn pr129_tuple_ret() {}\n",
+        },
+        expect_ok=False,
+        expect_tag="test-naming[banned-pattern]",
+    )
+    run_branch(
+        "diff-non-test-rust-mod-allowed",
+        {
+            "crates/v16-py/src/lib.rs": CLEAN_FILES["crates/v16-py/src/lib.rs"]
+            + "mod phase1 { pub fn step() -> u32 { 7 } }\n#[cfg(not(test))]\nmod wave1_prod { pub fn f() -> u32 { 1 } }\npub fn use_step() -> u32 { phase1::step() }\n",
+        },
+        expect_ok=True,
+    )
+    run_branch(
+        "diff-cfg-test-rust-mod-rejected",
+        {
+            "crates/v16-py/src/lib.rs": CLEAN_FILES["crates/v16-py/src/lib.rs"]
+            + "#[cfg(test)]\nmod slice1_tests { #[test] fn valid_subject_check() {} }\n",
+        },
+        expect_ok=False,
+        expect_tag="test-naming[banned-pattern]",
+    )
+    run_branch(
+        "diff-cfg-test-out-of-line-mod-rejected",
+        {
+            "crates/v16-py/src/lib.rs": CLEAN_FILES["crates/v16-py/src/lib.rs"]
+            + "#[cfg(test)]\nmod slice2_ext;\n",
+        },
+        expect_ok=False,
+        expect_tag="test-naming[banned-pattern]",
     )
     run_branch(
         "cond-ignore-unchanged-ok",
@@ -1433,7 +1488,7 @@ def _check_diff_mutations(tmp: Path) -> int:
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-s", "-m", "feat: engine change on older base")
     _git(repo, "checkout", "-q", "main")
-    _write_tree(repo, {"tests/test_rust_slice1.py": CLEAN_TEST + "\n    def test_from_newer_main(self):\n        self.assertEqual(2, 2)\n"})
+    _write_tree(repo, {"tests/test_native_dispatch.py": CLEAN_TEST + "\n    def test_from_newer_main(self):\n        self.assertEqual(2, 2)\n"})
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-s", "-m", "test: main advanced after PR branched")
     rc, rep = _run_guard_diff(repo, "main", "pr-behind-main")

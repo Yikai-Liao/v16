@@ -1569,7 +1569,7 @@ class TestV16Conformance(unittest.TestCase):
         self.assertEqual(f_a(10), 135)
         self.assertEqual(f_a(10), 135)
 
-    def test_wave2b0_safety_regressions(self):
+    def test_attr_dict_and_class_mutation(self):
         # 1. Bug #8: STORE_ATTR Float64 after obj.__dict__ materialization
         class InlineFloatBox:
             def __init__(self, x: float, y: float):

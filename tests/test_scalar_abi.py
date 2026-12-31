@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Live CPython 3.15 integration tests for the Rust Slice-0 `_v16` walking skeleton."""
+"""Live CPython 3.15 scalar compilation, ABI layout, and W^X invariant tests."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ def _is_nop_line(line: str) -> bool:
     return head in ("nop", "fnop")
 
 
-class TestRustSlice0(unittest.TestCase):
+class TestScalarAbi(unittest.TestCase):
     def test_scalar_arithmetic_native_execution(self) -> None:
         self.assertTrue(_v16.compile(_add))
         self.assertTrue(_v16.compile(_sub))

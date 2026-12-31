@@ -27,7 +27,7 @@ class _MyInt(int):
         return _MyInt(int(self) + int(other) + 100)  # type: ignore[arg-type]
 
 
-class TestRustSlice1B(unittest.TestCase):
+class TestNativeDispatch(unittest.TestCase):
     def setUp(self) -> None:
         _v16.enable(warmup=1)
 

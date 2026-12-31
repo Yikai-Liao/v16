@@ -13,8 +13,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 QUICK_PY_TESTS = (
     "tests/test_packaging.py",
-    "tests/test_rust_slice0.py",
-    "tests/test_rust_slice1.py",
+    "tests/test_scalar_abi.py",
+    "tests/test_native_dispatch.py",
     "tests/test_contract_honesty.py",
     "tests/test_protocol_parity.py",
     "tests/test_lifecycle_uaf.py",
@@ -24,7 +24,7 @@ QUICK_PY_TESTS = (
 )
 WHEEL_PY_TESTS = (
     "tests/test_packaging.py",
-    "tests/test_rust_slice1.py",
+    "tests/test_native_dispatch.py",
     "tests/test_anticheat.py",
     "tests/test_cli.py",
 )

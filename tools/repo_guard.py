@@ -85,8 +85,15 @@ _BANNED_TEST_NAME_RE = re.compile(
     r"_and_.*_and_"
     r"|^(?:test_)?adversarial_catches_"
     r"|(?:^|_)review.*_p[^_]*(?:_|$)"
-    r"|(?:^|_)addendum.*_bug[^_]*(?:_|$)",
+    r"|(?:^|_)addendum.*_bug[^_]*(?:_|$)"
+    r"|(?:^|_)rust_slice[a-z0-9]*(?:_|$)"
+    r"|(?:^|_)(?:slice|wave|phase|milestone)_?\d+[a-z0-9]*(?:_|$)"
+    r"|(?:^|_)(?:pr|issue|ticket)_?\d+[a-z0-9]*(?:_|$)"
+    r"|(?:^|_)(?:m|w|s)\d+[a-z0-9]*(?:_|$)",
     re.IGNORECASE,
+)
+_RUST_MOD_NAME_RE = re.compile(
+    r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:unsafe\s+)?mod\s+(?:r#)?([^\W0-9][^\s{;]*)\s*([;{])"
 )
 _RUST_FN_SIG_RE = re.compile(
     r"(?:pub(?:\s*\([^)]*\))?\s+)?"
@@ -495,6 +502,23 @@ def check_no_semicolon_packing(root: str, files: list[str], cache: dict[str, str
     return errs
 
 
+def _camel_to_snake(name: str) -> str:
+    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
+    return re.sub(r"([a-z])([A-Z])", r"\1_\2", s).lower()
+
+
+def _audit_test_suite_ident(rel: str, ln: int, ident: str, limit: int) -> list[str]:
+    errs: list[str] = []
+    if len(ident) > limit:
+        errs.append(f"test-naming[too-long] {rel}:{ln}: {ident} (len={len(ident)} > {limit})")
+    if _BANNED_TEST_NAME_RE.search(_camel_to_snake(ident)):
+        errs.append(
+            f"test-naming[banned-pattern] {rel}:{ln}: {ident} "
+            "(name test files/suites after domain behavior, never slice/wave/milestone/PR tags)"
+        )
+    return errs
+
+
 def _audit_test_name(rel: str, ln: int, name: str, limit: int, *, is_py: bool) -> list[str]:
     errs: list[str] = []
     if len(name) > limit:
@@ -505,10 +529,10 @@ def _audit_test_name(rel: str, ln: int, name: str, limit: int, *, is_py: bool) -
             f"test-naming[too-short] {rel}:{ln}: {name} "
             "(use <subject>_<behavior> with >=2 components)"
         )
-    if _BANNED_TEST_NAME_RE.search(name):
+    if _BANNED_TEST_NAME_RE.search(_camel_to_snake(name)):
         errs.append(
             f"test-naming[banned-pattern] {rel}:{ln}: {name} "
-            "(avoid chained _and_ sentences or process/review prefixes)"
+            "(avoid chained _and_ sentences or slice/wave/milestone/PR/review tags)"
         )
     return errs
 
@@ -775,9 +799,69 @@ def _iter_rust_test_decls(src: str, clean: str | None = None):
         yield fn_m.group(1), fn_m.start(1), fn_m.end(), bodies, raw_bodies
 
 
+def _has_positive_test_cfg(expr: str) -> bool:
+    s = re.sub(r"\s+", "", expr)
+    if s.startswith("cfg(") and s.endswith(")"):
+        s = s[4:-1]
+    elif s.startswith("cfg_attr(") and s.endswith(")"):
+        inner = s[9:-1]
+        comma = inner.find(",")
+        if comma < 0:
+            return False
+        s = inner[:comma]
+    if s == "test":
+        return True
+    for pfx in ("any(", "all("):
+        if s.startswith(pfx) and s.endswith(")"):
+            args, depth, start = [], 0, len(pfx)
+            for idx in range(len(pfx), len(s) - 1):
+                depth += (s[idx] == "(") - (s[idx] == ")")
+                if depth == 0 and s[idx] == ",":
+                    args.append(s[start:idx])
+                    start = idx + 1
+            args.append(s[start : len(s) - 1])
+            return any(_has_positive_test_cfg(a) for a in args if a)
+    return False
+
+
+def _iter_rust_test_mods(cl: str, is_test_file: bool, test_positions: list[int]):
+    attrs = list(_iter_rust_attrs(cl))
+    cfg_test_ends: set[int] = set()
+    n_attrs, i = len(attrs), 0
+    while i < n_attrs:
+        group = [attrs[i]]
+        while i + 1 < n_attrs and cl[group[-1][1] : attrs[i + 1][0]].strip() == "":
+            i += 1
+            group.append(attrs[i])
+        i += 1
+        if any(_is_rust_cfg_attr(b) and _has_positive_test_cfg(b) for _, _, _, _, b in group):
+            pos = group[-1][1]
+            while pos < len(cl) and cl[pos].isspace():
+                pos += 1
+            cfg_test_ends.add(pos)
+    for mod_m in _RUST_MOD_NAME_RE.finditer(cl):
+        has_test = False
+        if mod_m.group(2) == "{":
+            b_open = mod_m.end() - 1
+            b_close = _rust_brace_close(cl, b_open)
+            has_test = any(b_open < p < b_close for p in test_positions)
+        if is_test_file or has_test or mod_m.start() in cfg_test_ends:
+            yield mod_m.group(1), mod_m.start(1)
+
+
 def _check_rust_test_names_src(src: str, rel: str) -> list[str]:
     errs: list[str] = []
-    for name, name_pos, _end, _bodies, _raw in _iter_rust_test_decls(src):
+    is_test_file = "/tests/" in rel and rel.endswith(".rs")
+    if is_test_file:
+        stem = os.path.splitext(os.path.basename(rel))[0]
+        errs.extend(_audit_test_suite_ident(rel, 1, stem, MAX_RUST_TEST_NAME))
+    cl = _strip_rust_comments_and_strings(src)
+    decls = list(_iter_rust_test_decls(src, cl))
+    test_positions = [name_pos for _, name_pos, _, _, _ in decls]
+    for mod_name, mod_pos in _iter_rust_test_mods(cl, is_test_file, test_positions):
+        ln = src.count("\n", 0, mod_pos) + 1
+        errs.extend(_audit_test_suite_ident(rel, ln, mod_name, MAX_RUST_TEST_NAME))
+    for name, name_pos, _end, _bodies, _raw in decls:
         ln = src.count("\n", 0, name_pos) + 1
         errs.extend(_audit_test_name(rel, ln, name, MAX_RUST_TEST_NAME, is_py=False))
     return errs
@@ -785,13 +869,20 @@ def _check_rust_test_names_src(src: str, rel: str) -> list[str]:
 
 def _check_py_test_names_src(src: str, rel: str) -> list[str]:
     import ast
+    errs: list[str] = []
+    base = os.path.basename(rel)
+    if rel.startswith("tests/") and base.startswith("test_") and base.endswith(".py"):
+        errs.extend(_audit_test_suite_ident(rel, 1, base[:-3], MAX_PY_TEST_NAME))
     try:
         tree = ast.parse(src, filename=rel)
     except SyntaxError:
-        return []
-    errs: list[str] = []
+        return errs
     for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+        if isinstance(node, ast.ClassDef) and len(node.name) > 1 and (
+            node.name.startswith("Test") or node.name.endswith("Tests")
+        ):
+            errs.extend(_audit_test_suite_ident(rel, node.lineno, node.name, MAX_PY_TEST_NAME))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
             errs.extend(_audit_test_name(rel, node.lineno, node.name, MAX_PY_TEST_NAME, is_py=True))
     return errs
 
