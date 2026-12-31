@@ -300,9 +300,11 @@ def run_mode2(raw_path: str, modules: list[str], timeout: int) -> dict[str, Any]
         base_pass = sorted(tid for tid, st in st_t.items() if st == "pass")
         regs = [{"id": tid, "jit": jt_t.get(tid, "missing")} for tid in base_pass if jt_t.get(tid) != "pass"]
         jit_ok = bool(jit["data"].get("v16_enabled", False))
-        failed = jit["rc"] != 0 or jit["timed_out"] or bool(regs) or not jit_ok
+        stock_bad = stock["rc"] != 0 or stock["timed_out"] or not base_pass
+        failed = stock_bad or jit["rc"] != 0 or jit["timed_out"] or bool(regs) or not jit_ok
         any_fail |= failed
-        rows.append({"module": mod, "status": "fail" if failed else ("no_baseline" if not base_pass else "pass"),
+        status = "no_baseline" if stock_bad else ("fail" if failed else "pass")
+        rows.append({"module": mod, "status": status,
                      "stock_rc": stock["rc"], "jit_rc": jit["rc"], "timed_out": jit["timed_out"], "stock": cnt(st_t), "jit": cnt(jt_t),
                      "baseline_pass": len(base_pass), "regressions": regs[:20], "regression_count": len(regs),
                      "stock_s": stock["elapsed_s"], "jit_s": jit["elapsed_s"], "v16_enabled": jit_ok,

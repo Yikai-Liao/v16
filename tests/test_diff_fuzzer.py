@@ -1136,8 +1136,14 @@ class DiffFuzzerTests(unittest.TestCase):
         _LAST_RESULT = res
         _print_summary(res)
         self.assertFalse(res["failures"], "Differential fuzzer caught mismatch(es):\n\n" + "\n\n".join(res["failures"]))
+        self.assertFalse(res.get("timed_out"), f"Differential fuzzer timed out: {res['executed']}/{res['count']}")
+        self.assertFalse(res.get("crashed"), f"Differential fuzzer crashed: {res['executed']}/{res['count']}")
+        if _env_float("V16_FUZZ_TIME_BUDGET") is None:
+            self.assertEqual(res["executed"], res["count"], f"Incomplete fuzz run: {res['executed']}/{res['count']}")
         if prof_t == ("scalar",):
             self.assertGreaterEqual(res["compiled_pct"], MIN_COMPILED_PCT, f"Native compile rate {res['compiled_pct']:.1f}% < {MIN_COMPILED_PCT}%")
+        elif "scalar" in prof_t:
+            self.assertGreater(res["compiled"], 0, f"Expected native compilations under profiles={prof_t}, got 0")
 
 
 def main() -> int:
