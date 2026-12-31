@@ -75,11 +75,10 @@ pub const DEOPT_BORROWED_OBJ: u8 = 4;
 pub const DEOPT_RANGE_ITER: u8 = 5;
 
 /// # Safety
-/// `func` must be a valid, live `PyFunctionObject*` and `code` its live code object for the
-/// duration of the synchronous call. Every `DEOPT_BORROWED_OBJ` slot must hold a valid, live
-/// `PyObject*` borrowed for that same duration. `pc_codeunits` must identify a bytecode
-/// instruction boundary at or after `_co_firsttraceable`, never an inline-cache unit. `locals`
-/// and `stack` must match the initialized locals and operand stack expected at that boundary.
+/// `func` and `code` must be valid, live Python objects and every `DEOPT_BORROWED_OBJ` slot
+/// must hold a valid, live `PyObject*` borrowed for the duration of this synchronous call.
+/// `v16_resume_frame` validates `func.__code__` identity, instruction boundaries, stack-slot
+/// tags, and definite local initialization before entering the interpreter.
 pub unsafe fn resume_frame<'py>(
     py: Python<'py>,
     func: &Bound<'py, PyAny>,
@@ -93,9 +92,8 @@ pub unsafe fn resume_frame<'py>(
         .map_err(|_| PyOverflowError::new_err("too many deopt locals"))?;
     let n_stack = u32::try_from(stack.len())
         .map_err(|_| PyOverflowError::new_err("too many deopt stack slots"))?;
-    // SAFETY: The caller guarantees live function/code and borrowed object pointers, a valid
-    // instruction boundary at/after _co_firsttraceable (not an inline cache), and locals/stack
-    // matching the initialized frame state at that boundary.
+    // SAFETY: Caller holds live references to `func`, `code`, and all borrowed-object slots;
+    // C11 `v16_resume_frame` verifies bytecode boundary, stack shape, and local initialization.
     let ptr = unsafe {
         v16_resume_frame(
             func.as_ptr(),
@@ -217,6 +215,8 @@ unsafe extern "C" {
     fn v16_decode_instr(u: *const u16, n: usize, ip: *mut usize, o: *mut RawDecodedInstr) -> c_int;
     fn v16_hot_init(slow: SlowVcFn, libm: *const c_void) -> VectorcallFn;
     fn v16_hot_bump();
+    fn v16_hot_evict(k: usize);
+    safe fn v16_hot_count(k: usize) -> u32;
     fn v16_hot_put(
         k: usize,
         s: u64,
@@ -227,6 +227,7 @@ unsafe extern "C" {
         ret_arity: u8,
         sp: u8,
     );
+    safe fn v16_test_set_verifier_oom_nth(nth: u32);
     fn v16_enter_fast(
         f: *mut PyObj,
         a: *const *mut PyObj,
@@ -705,8 +706,12 @@ pub fn enter_fast(
     raw: &mut [u64; 8],
     sig: &mut u16,
 ) -> u32 {
-    // SAFETY: Caller passes valid `func` and `args[..nargs]`.
+    // SAFETY: Caller passes valid `func` and `args[..n]` with `n <= 8`.
     unsafe { v16_enter_fast(f, a, n, raw.as_mut_ptr(), sig) }
+}
+
+pub fn set_verifier_oom_nth(nth: u32) {
+    v16_test_set_verifier_oom_nth(nth);
 }
 
 pub fn hot_init(slow: SlowVcFn, libm: *const c_void) -> VectorcallFn {
@@ -718,6 +723,17 @@ pub fn hot_init(slow: SlowVcFn, libm: *const c_void) -> VectorcallFn {
 pub fn hot_bump() {
     // SAFETY: GIL-only monotonic epoch increment (no-op on 3.15t).
     unsafe { v16_hot_bump() };
+}
+
+#[inline]
+pub fn hot_evict(key: usize) {
+    // SAFETY: GIL-only per-function slot eviction in `V16HotCache` (no-op on 3.15t).
+    unsafe { v16_hot_evict(key) };
+}
+
+#[inline]
+pub fn hot_count(key: usize) -> u32 {
+    v16_hot_count(key)
 }
 
 #[inline]

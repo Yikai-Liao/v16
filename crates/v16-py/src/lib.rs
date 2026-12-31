@@ -41,11 +41,15 @@ fn _test_resume_frame<'py>(
     };
     let local_slots = convert(&locals);
     let stack_slots = convert(&stack);
-    // SAFETY: `func` is a live Python function and `code` is its live code object. `convert`
-    // retains every borrowed-object slot's `Bound` for this synchronous call. Callers must
-    // provide a valid instruction boundary at or after `_co_firsttraceable` and locals/stack
-    // matching the initialized frame state expected at that bytecode offset.
+    // SAFETY: `func` and `code` are live `Bound` objects and `locals`/`stack` keep every
+    // `DEOPT_BORROWED_OBJ` referent alive across this synchronous call; `v16_resume_frame`
+    // validates bytecode boundaries, stack shape, and initialized locals before resuming.
     unsafe { island::resume_frame(py, &func, &code, pc_codeunits, &local_slots, &stack_slots) }
+}
+
+#[pyfunction]
+fn _test_set_verifier_oom_nth(nth: u32) {
+    island::set_verifier_oom_nth(nth);
 }
 
 #[pyfunction]
@@ -96,6 +100,7 @@ fn _v16(m: &Bound<'_, PyModule>) -> PyResult<()> {
         dispatch::set_compile_fuel, dispatch::set_max_code_bytes, dispatch::set_allocator_mode,
         dispatch::set_deopt_every,
         enable_crash_diagnostics, trigger_ffi_panic, _test_resume_frame,
+        _test_set_verifier_oom_nth,
     );
     m.add("DEOPT_NULL", island::DEOPT_NULL)?;
     m.add("DEOPT_I64", island::DEOPT_I64)?;

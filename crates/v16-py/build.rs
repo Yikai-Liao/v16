@@ -149,8 +149,30 @@ fn main() {
     let include_py = String::from_utf8(py_out.stdout).expect("utf8");
     let include_py = include_py.trim();
 
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let hot_probe = out_dir.join("hot_cache_probe.c");
+    fs::write(
+        &hot_probe,
+        "#include \"hot_cache.h\"\ntypedef int v16_hot_hdr_ok;\n",
+    )
+    .expect("write hot_cache probe");
+    let hot_out = cc::Build::new()
+        .get_compiler()
+        .to_command()
+        .args(C11_FLAGS)
+        .args(["-fsyntax-only", "-I", "c_island"])
+        .arg(&hot_probe)
+        .output()
+        .expect("hot_cache.h syntax check");
+    assert!(
+        hot_out.status.success(),
+        "hot_cache.h failed standalone C11 check WITHOUT Python.h:\n{}{}",
+        String::from_utf8_lossy(&hot_out.stdout),
+        String::from_utf8_lossy(&hot_out.stderr),
+    );
+
     // Verify v16_py_island.h compiles cleanly as pure C11 WITHOUT -DPy_BUILD_CORE=1.
-    let probe = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("header_probe.c");
+    let probe = out_dir.join("header_probe.c");
     let hdr = "#include \"v16_py_island.h\"\ntypedef int v16_hdr_ok;\n";
     fs::write(&probe, hdr).expect("write probe");
     let hdr_out = cc::Build::new()

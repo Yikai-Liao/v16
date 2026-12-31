@@ -1101,17 +1101,40 @@ class TestResumeFrame(unittest.TestCase):
         self.assertEqual(sys.getrefcount(token), before)
 
     def test_resume_closure_copy_free_vars(self) -> None:
+        def add1(x: int) -> int:
+            return x + 1
+
         def make_adder(k: int):
             def inner(x: int) -> int:
                 return x + k
 
             return inner
 
+        add1_entry = self._op_pc(add1, "RESUME")
+        self.assertEqual(
+            self._resume(add1, add1_entry, (self._slot(_v16.DEOPT_I64, 4),)),
+            add1(4),
+        )
         cl = make_adder(100)
+        cl_entry = self._op_pc(cl, "RESUME")
+        self.assertGreater(cl_entry, 0)
+        self.assertEqual(
+            self._resume(cl, cl_entry, (self._slot(_v16.DEOPT_I64, 7),)),
+            cl(7),
+        )
         load_pc = self._op_pc(cl, "LOAD_FAST_BORROW", "LOAD_FAST")
         self.assertEqual(self._resume(cl, load_pc, (self._slot(_v16.DEOPT_I64, 7),)), 107)
+        # Closure COPY_FREE_VARS at pc=0 and mid-inline-cache offsets must remain rejected.
         with self.assertRaises(ValueError):
             self._resume(cl, 0, (self._slot(_v16.DEOPT_I64, 7),))
+        bin_pc = self._op_pc(add1, "BINARY_OP")
+        with self.assertRaises(ValueError):
+            self._resume(
+                add1,
+                bin_pc + 1,
+                (self._slot(_v16.DEOPT_I64, 4),),
+                (self._slot(_v16.DEOPT_I64, 4), self._slot(_v16.DEOPT_I64, 1)),
+            )
 
     def test_resume_recursion_limit_recovery(self) -> None:
         def make_adder(k: int):
@@ -1163,6 +1186,8 @@ class TestResumeFrame(unittest.TestCase):
                 lambda code, ln: seen.append(ln) if code is mon_target.__code__ else None,
             )
             sys.monitoring.set_events(tool, sys.monitoring.events.LINE)
+            self.assertEqual(mon_target(5), 10)
+            seen.clear()
             res = self._resume(
                 mon_target,
                 for_pc,

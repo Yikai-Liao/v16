@@ -257,6 +257,7 @@ pub struct FnRecord {
     pub specs: Vec<Arc<CompiledFn>>,
     pub rejected_sigs: Vec<SigKey>,
     pub blocked_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
+    pub hot_cached: bool,
     pub uncompilable: bool,
     pub unsupported_misses: u8,
     pub verify_depth: u32,
@@ -285,6 +286,12 @@ impl FnRecord {
 
     fn code_bytes(&self) -> usize {
         self.specs.iter().map(|s| s.unit.len()).sum()
+    }
+
+    fn evict_hot(&mut self, key: usize) {
+        if std::mem::take(&mut self.hot_cached) {
+            island::hot_evict(key);
+        }
     }
 }
 
@@ -713,7 +720,7 @@ fn finish_non_ok_exit(
     res
 }
 
-fn retire_stale_specs(rec: &mut FnRecord) -> bool {
+fn retire_stale_specs(key: usize, rec: &mut FnRecord) -> bool {
     let before = rec.specs.len();
     rec.specs.retain(|s| epochs_valid(&s.epoch_checks));
     let dropped = before - rec.specs.len();
@@ -721,7 +728,7 @@ fn retire_stale_specs(rec: &mut FnRecord) -> bool {
         engine()
             .stat_invalidations
             .fetch_add(dropped as u64, Ordering::Relaxed);
-        island::hot_bump();
+        rec.evict_hot(key);
     }
     dropped > 0
 }
@@ -824,8 +831,8 @@ fn record_compile_failure(
             LiftErr::Structural(_) | LiftErr::UnsupportedExceptionTable => {
                 r.uncompilable = true;
                 if !r.specs.is_empty() {
+                    r.evict_hot(key);
                     r.specs.clear();
-                    island::hot_bump();
                 }
                 (true, in_v, None)
             }
@@ -895,7 +902,7 @@ fn compile_and_install(
                 return None;
             }
             r.qualname.get_or_insert_with(|| qname.clone());
-            retire_stale_specs(r);
+            retire_stale_specs(key, r);
             let chosen = if let Some(ex) = r.specs.iter().find(|s| s.sig == new_c.sig) {
                 Arc::clone(ex)
             } else if r.specs.len() < MAX_SPECS_PER_FN {
@@ -908,6 +915,7 @@ fn compile_and_install(
             } else {
                 return None;
             };
+            r.hot_cached |= is_gil();
             Some((chosen, Arc::clone(&r.counters)))
         })
     };
@@ -963,8 +971,9 @@ fn dispatch_slow(
                     || (rec.specs.is_empty() && rec.unsupported_misses >= MAX_UNSUPPORTED_MISSES))
             {
                 (None, None, orig, rec.verify_depth == 0)
-            } else if let Some(s) = sig.clone().filter(|_| !retire_stale_specs(rec)) {
+            } else if let Some(s) = sig.clone().filter(|_| !retire_stale_specs(key, rec)) {
                 if let Some(comp) = rec.specs.iter().find(|c| c.sig == s) {
+                    rec.hot_cached |= !explicit && is_gil() && nargs <= 32;
                     (
                         Some((Arc::clone(comp), Arc::clone(&rec.counters))),
                         None,
@@ -1092,60 +1101,41 @@ fn dispatch_slow(
     }
 }
 
-fn dispatch_wide(
-    py: Python<'_>,
-    cf: CallFrame,
-    nargs: usize,
-    explicit: bool,
-    raw: &mut [u64],
-    tags: &mut [u8],
-) -> *mut PyObj {
+fn dispatch_enter(py: Python<'_>, cf: CallFrame, nargs: usize, explicit: bool) -> *mut PyObj {
+    if !cf.kwnames.is_null() || nargs > usize::from(u16::MAX) {
+        return dispatch_slow(py, cf, None, false, &[], nargs, explicit);
+    }
+    if nargs <= 8 {
+        let (mut raw, mut sig_bits) = ([0u64; 8], 0u16);
+        let (sig, observed) =
+            match island::enter_fast(cf.func, cf.args, nargs, &mut raw, &mut sig_bits) {
+                island::ENTER_OK => (
+                    Some(SigKey {
+                        arity: nargs as u16,
+                        inline_tags: u64::from(sig_bits),
+                        overflow: None,
+                    }),
+                    false,
+                ),
+                island::ENTER_OBSERVED => (None, true),
+                _ => (None, false),
+            };
+        return dispatch_slow(py, cf, sig, observed, &raw, nargs, explicit);
+    }
+    let (mut s_raw, mut s_tags) = ([0u64; 32], [0u8; 32]);
+    let (mut h_raw, mut h_tags);
+    let (raw, tags): (&mut [u64], &mut [u8]) = if nargs <= 32 {
+        (&mut s_raw[..nargs], &mut s_tags[..nargs])
+    } else {
+        (h_raw, h_tags) = (vec![0u64; nargs], vec![0u8; nargs]);
+        (&mut h_raw, &mut h_tags)
+    };
     let (sig, observed) = match island::enter_wide(cf.func, cf.args, raw, tags) {
         island::ENTER_OK => (SigKey::from_tags(tags), false),
         island::ENTER_OBSERVED => (None, true),
         _ => (None, false),
     };
     dispatch_slow(py, cf, sig, observed, raw, nargs, explicit)
-}
-
-fn dispatch_enter(py: Python<'_>, cf: CallFrame, nargs: usize, explicit: bool) -> *mut PyObj {
-    if (!cf.kwnames.is_null() || nargs > usize::from(u16::MAX)) && nargs > 8 {
-        return dispatch_slow(py, cf, None, false, &[], nargs, explicit);
-    }
-    if nargs > 8 {
-        if nargs <= 32 {
-            let (mut raw, mut tags) = ([0u64; 32], [0u8; 32]);
-            return dispatch_wide(
-                py,
-                cf,
-                nargs,
-                explicit,
-                &mut raw[..nargs],
-                &mut tags[..nargs],
-            );
-        }
-        let (mut raw, mut tags) = (vec![0u64; nargs], vec![0u8; nargs]);
-        return dispatch_wide(py, cf, nargs, explicit, &mut raw, &mut tags);
-    }
-
-    let (mut raw, mut sig_bits) = ([0u64; 8], 0u16);
-    let (sig, observed) = if cf.kwnames.is_null() {
-        match island::enter_fast(cf.func, cf.args, nargs, &mut raw, &mut sig_bits) {
-            island::ENTER_OK => (
-                Some(SigKey {
-                    arity: nargs as u16,
-                    inline_tags: u64::from(sig_bits),
-                    overflow: None,
-                }),
-                false,
-            ),
-            island::ENTER_OBSERVED => (None, true),
-            _ => (None, false),
-        }
-    } else {
-        (None, false)
-    };
-    dispatch_slow(py, cf, sig, observed, &raw, nargs, explicit)
 }
 
 extern "C" fn vectorcall_slow(
@@ -1238,16 +1228,20 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                 attach_function(unsafe { Python::assume_attached() }, fptr);
             }
             island::FUNC_EV_DESTROY => {
-                let rem = eng.registry.lock().remove(&key);
-                if let Some(ref r) = rem {
-                    r.counters.merge_into(&eng.retired);
+                let mut reg = eng.registry.lock();
+                if let Some(r) = reg.get_mut(&key) {
+                    r.evict_hot(key);
                 }
-                island::hot_bump();
-                drop(rem);
+                if let Some(r) = reg.remove(&key) {
+                    r.counters.merge_into(&eng.retired);
+                    drop(reg);
+                    drop(r);
+                }
             }
             island::FUNC_EV_INVALIDATE => {
                 let restore = eng.registry.lock().get_mut(&key).map(|r| {
                     r.fn_epoch = r.fn_epoch.wrapping_add(1);
+                    r.evict_hot(key);
                     if !r.specs.is_empty() {
                         eng.stat_invalidations
                             .fetch_add(r.specs.len() as u64, Ordering::Relaxed);
@@ -1259,7 +1253,6 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                     r.uncompilable = true;
                     r.orig_vc
                 });
-                island::hot_bump();
                 if let Some(orig_vc) = restore {
                     island::fn_set_vectorcall(fptr, orig_vc);
                 }
@@ -1436,27 +1429,34 @@ pub(crate) fn _end_verify(func: &Bound<'_, PyAny>, token: u64) -> PyResult<()> {
         let mut reg = eng.registry.lock();
         if let Some(r) = reg.get_mut(&fk) {
             r.verify_depth = r.verify_depth.saturating_sub(1);
-            if r.verify_depth == 0 {
+            let vc = if r.verify_depth == 0 {
                 r.uncompilable |= prev_u;
-                let keep_hook = enabled && r.can_hook();
-                let vc = if keep_hook { hook_vc() } else { r.orig_vc };
-                if !had_rec
-                    && !enabled
-                    && let Some(rem) = reg.remove(&fk)
-                {
-                    rem.counters.merge_into(&eng.retired);
+                if enabled && r.can_hook() {
+                    hook_vc()
+                } else {
+                    r.orig_vc
                 }
-                vc
             } else if !r.uncompilable {
                 hook_vc()
             } else {
                 r.orig_vc
+            };
+            if !is_hook_vc(vc) {
+                r.evict_hot(fk);
             }
+            let drop_tmp = r.verify_depth == 0 && !had_rec && !enabled;
+            if drop_tmp && let Some(rem) = reg.remove(&fk) {
+                rem.counters.merge_into(&eng.retired);
+            }
+            vc
         } else {
-            non_hook_vc(prev_vc)
+            let vc = non_hook_vc(prev_vc);
+            if !is_hook_vc(vc) {
+                island::hot_evict(fk);
+            }
+            vc
         }
     };
-    island::hot_bump();
     island::fn_set_vectorcall(fptr, restore_vc);
     Ok(())
 }
@@ -1467,8 +1467,9 @@ fn compile_raw(py: Python<'_>, func: *mut PyObj) -> bool {
     }
     let _ = ensure_watchers();
     let orig = non_hook_vc(island::fn_get_vectorcall(func));
-    let (start_epoch, ready, blocked) = get_or_insert_record(func as usize, orig, |r, _| {
-        retire_stale_specs(r);
+    let key = func as usize;
+    let (start_epoch, ready, blocked) = get_or_insert_record(key, orig, |r, _| {
+        retire_stale_specs(key, r);
         (r.fn_epoch, !r.specs.is_empty(), r.uncompilable)
     });
     if ready || blocked {
@@ -1556,7 +1557,7 @@ pub(crate) fn inspect<'py>(
     Ok(pydict!(py;
         "schema" => "v16.inspect.v2", "compiled" => !specs.is_empty(),
         "active" => specs.iter().any(|s| epochs_valid(&s.epoch_checks)),
-        "vectorcall_bound" => vectorcall_bound, "compile_metrics" => cm,
+        "vectorcall_bound" => vectorcall_bound, "hot_slots" => island::hot_count(fptr as usize), "compile_metrics" => cm,
         "native_ok_returns" => nat, "deopt_exits" => deopt, "stock_fallbacks" => fb,
         "native_calls" => nat, "bailout_calls" => deopt, "guards_in_loop" => guards_in_loop,
         "prim_ir" => head.map_or(&[][..], |c| &c.prim_ir),

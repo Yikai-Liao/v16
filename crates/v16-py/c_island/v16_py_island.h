@@ -77,6 +77,7 @@ PyObject *v16_resume_frame(
     const V16DeoptSlot *locals, uint32_t n_locals,
     const V16DeoptSlot *stack, uint32_t n_stack
 );
+void v16_test_set_verifier_oom_nth(uint32_t nth);
 
 typedef struct V16FnInfo {
     PyObject *code, *globals, *builtins;
@@ -131,10 +132,18 @@ int v16_code_meta(PyObject *code, V16CodeMeta *out);
 int v16_decode_instr(const uint16_t *units, size_t len, size_t *ip, V16DecodedInstr *out);
 vectorcallfunc v16_hot_init(V16SlowVc slow_vc, const void *libm_table);
 void v16_hot_bump(void);
-void v16_hot_put(
-    uintptr_t key, uint64_t sig, uint8_t arity, V16JitEntry entry, void *counters,
-    uint16_t ret_tags, uint8_t ret_arity, uint8_t has_safepoint
-);
+void           v16_hot_evict(uintptr_t key);
+uint32_t       v16_hot_count(uintptr_t key);
+void           v16_hot_put(
+              uintptr_t   key,
+              uint64_t    sig,
+              uint8_t     arity,
+              V16JitEntry entry,
+              void*       counters,
+              uint16_t    ret_tags,
+              uint8_t     ret_arity,
+              uint8_t     has_safepoint
+          );
 uint32_t v16_enter_fast(
     PyObject *func, PyObject *const *args, size_t nargs, uint64_t raw[8], uint16_t *sig_bits
 );

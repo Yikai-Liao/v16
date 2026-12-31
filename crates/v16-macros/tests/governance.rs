@@ -1667,3 +1667,147 @@ fn rejects_valtype_bloat_and_format_matrix() {
         "expected self::bar::SubKind cross-product error: {errs:?}"
     );
 }
+
+fn find_c_semicolon_packed_lines(src: &str) -> Vec<usize> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    let mut line = 1usize;
+    let mut semis_on_line = 0usize;
+    let mut bad_lines = Vec::new();
+
+    while i < n {
+        let b = bytes[i];
+        let nxt = if i + 1 < n { bytes[i + 1] } else { 0 };
+        if b == b'\n' {
+            if semis_on_line > 1 {
+                bad_lines.push(line);
+            }
+            semis_on_line = 0;
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && nxt == b'/' {
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && nxt == b'*' {
+            i += 2;
+            while i < n {
+                if bytes[i] == b'\n' {
+                    if semis_on_line > 1 {
+                        bad_lines.push(line);
+                    }
+                    semis_on_line = 0;
+                    line += 1;
+                    i += 1;
+                } else if bytes[i] == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                    i += 2;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    if bytes[i + 1] == b'\n' {
+                        if semis_on_line > 1 {
+                            bad_lines.push(line);
+                        }
+                        semis_on_line = 0;
+                        line += 1;
+                    }
+                    i += 2;
+                } else if bytes[i] == quote {
+                    i += 1;
+                    break;
+                } else {
+                    if bytes[i] == b'\n' {
+                        if semis_on_line > 1 {
+                            bad_lines.push(line);
+                        }
+                        semis_on_line = 0;
+                        line += 1;
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'(' {
+            paren_depth += 1;
+        } else if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+        } else if b == b';' && paren_depth == 0 {
+            semis_on_line += 1;
+        }
+        i += 1;
+    }
+    if semis_on_line > 1 {
+        bad_lines.push(line);
+    }
+    bad_lines
+}
+
+#[test]
+fn c_island_forbids_semicolon_packing() {
+    let packed_get_iter = concat!(
+        "for (size_t i = 0u; i < n; ++i) {\n",
+        "    pop = 1; push = 2; ptags[0] = 3u; ptags[1] = 4u;\n",
+        "}\n",
+    );
+    assert_eq!(
+        find_c_semicolon_packed_lines(packed_get_iter),
+        vec![2],
+        "GET_ITER semicolon packing must flag line 2 without flagging for-header on line 1"
+    );
+
+    let clean_for = concat!(
+        "for (size_t i = 0u; i < n; ++i) {\n",
+        "    const char *msg = \"a; b; c;\";\n",
+        "    pop = 1; /* x; y; */\n",
+        "}\n",
+    );
+    assert!(
+        find_c_semicolon_packed_lines(clean_for).is_empty(),
+        "for-headers, strings, and comments must not trigger false positives"
+    );
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root");
+    let c_dir = root.join("crates/v16-py/c_island");
+    let mut checked = 0usize;
+    for entry in std::fs::read_dir(&c_dir).expect("c_island dir") {
+        let path = entry.expect("dir entry").path();
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e == "c" || e == "h")
+        {
+            let src = std::fs::read_to_string(&path).expect("read c_island file");
+            let bad = find_c_semicolon_packed_lines(&src);
+            assert!(
+                bad.is_empty(),
+                "semicolon-packed statements in {}: lines {bad:?}",
+                path.display()
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked >= 3,
+        "expected >= 3 c_island source/header files, got {checked}"
+    );
+}

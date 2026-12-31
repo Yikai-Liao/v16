@@ -3,6 +3,7 @@
 #define PY_SSIZE_T_CLEAN
 
 #include "v16_py_island.h"
+#include "hot_cache.h"
 
 #include <opcode.h>
 #include <stdatomic.h>
@@ -35,7 +36,9 @@ _Static_assert(offsetof(V16DeoptSlot, a) == 8, "V16DeoptSlot.a ABI offset mismat
 _Static_assert(offsetof(_PyInterpreterFrame, instr_ptr) > 0, "_PyInterpreterFrame.instr_ptr drift");
 _Static_assert(offsetof(PyCodeObject, co_code_adaptive) > 0, "PyCodeObject.co_code_adaptive drift");
 
-static PyThreadState *current_tstate(void) { return PyThreadState_GetUnchecked(); }
+static PyThreadState *current_tstate(void) {
+    return PyThreadState_GetUnchecked();
+}
 
 int v16_is_main_interpreter(void) {
     PyThreadState *ts = current_tstate();
@@ -186,42 +189,85 @@ static void set_op(V16DecodedInstr *out, uint32_t op, uint32_t arg, uint32_t aux
     out->aux = aux;
 }
 
+typedef struct {
+    uint32_t start;
+    uint32_t next;
+    uint32_t arg;
+    uint8_t op;
+} V16PhysInstr;
+
+static int read_phys_instr(
+    const PyCodeObject *code_opt, const uint16_t *units, size_t len, size_t *ip, V16PhysInstr *out
+) {
+    const size_t start = *ip;
+    uint32_t ext = 0u;
+    uint32_t ext_n = 0u;
+    uint32_t arg = 0u;
+    uint8_t op = 0u;
+    size_t cur = start;
+    for (;;) {
+        if (cur >= len) return 0;
+        const uint16_t w = _Py_atomic_load_uint16_relaxed(&units[cur]);
+        uint8_t raw = (uint8_t)(w & 0xFFu);
+        uint32_t byte_arg = (uint32_t)(w >> 8);
+        if (code_opt != NULL &&
+            (raw == INSTRUMENTED_LINE || raw == INSTRUMENTED_INSTRUCTION)) {
+            if (cur > (size_t)INT_MAX) return 0;
+            const _Py_CODEUNIT bcu = _Py_GetBaseCodeUnit((PyCodeObject *)code_opt, (int)cur);
+            raw = bcu.op.code;
+            byte_arg = (uint32_t)bcu.op.arg;
+        }
+        op = base_opcode(raw);
+        arg = (ext << 8) | byte_arg;
+        const size_t step = 1u + (size_t)inline_cache_units(raw);
+        if (step > len - cur) return 0;
+        cur += step;
+        if (op != EXTENDED_ARG) break;
+        ext = arg;
+        if (++ext_n > 4u) return 0;
+    }
+    *ip = cur;
+    *out = (V16PhysInstr){(uint32_t)start, (uint32_t)cur, arg, op};
+    return 1;
+}
+
 int v16_decode_instr(const uint16_t *units, size_t len, size_t *ip, V16DecodedInstr *out) {
     if (units == NULL || ip == NULL || out == NULL) return -1;
     if (*ip >= len) return 0;
     memset(out, 0, sizeof(*out));
-    const size_t start = *ip;
-    uint32_t ext = 0u, ext_count = 0u, arg = 0u;
-    uint8_t op = 0u;
-    size_t cur = start;
-    for (;;) {
-        if (cur >= len) return -1;
-        const uint16_t w = units[cur];
-        const uint8_t raw_op = (uint8_t)(w & 0xFFu);
-        op = base_opcode(raw_op);
-        arg = (ext << 8) | (uint32_t)(w >> 8);
-        const size_t step = 1u + (size_t)inline_cache_units(raw_op);
-        if (step > len - cur) return -1;
-        cur += step;
-        if (op != EXTENDED_ARG) break;
-        ext = arg;
-        if (++ext_count > 4u) return -1;
-    }
-    *ip = cur;
-    out->offset = (uint32_t)start;
+    V16PhysInstr phys;
+    if (!read_phys_instr(NULL, units, len, ip, &phys)) return -1;
+    const uint8_t op = phys.op;
+    const uint32_t arg = phys.arg;
+    const size_t cur = (size_t)phys.next;
+    out->offset = phys.start;
     out->arg = arg;
 
     switch (op) {
-        case NOP: case RESUME: case NOT_TAKEN: set_op(out, V16_OP_NOP, 0u, 0u); break;
+        case NOP: case RESUME: case NOT_TAKEN:
+            set_op(out, V16_OP_NOP, 0u, 0u);
+            break;
         case LOAD_FAST: case LOAD_FAST_BORROW: case LOAD_FAST_CHECK:
-            out->op = V16_OP_LOAD_FAST; break;
+            out->op = V16_OP_LOAD_FAST;
+            break;
         case LOAD_FAST_LOAD_FAST: case LOAD_FAST_BORROW_LOAD_FAST_BORROW:
-            set_op(out, V16_OP_LOAD_FAST_PAIR, arg >> 4, arg & 0xFu); break;
-        case STORE_FAST:            out->op = V16_OP_STORE_FAST; break;
-        case STORE_FAST_STORE_FAST: set_op(out, V16_OP_STORE_FAST_PAIR, arg >> 4, arg & 0xFu); break;
-        case STORE_FAST_LOAD_FAST:  set_op(out, V16_OP_STORE_LOAD_FAST, arg >> 4, arg & 0xFu); break;
-        case LOAD_CONST:            out->op = V16_OP_LOAD_CONST; break;
-        case LOAD_SMALL_INT:        out->op = V16_OP_LOAD_SMALL_INT; break;
+            set_op(out, V16_OP_LOAD_FAST_PAIR, arg >> 4, arg & 0xFu);
+            break;
+        case STORE_FAST:
+            out->op = V16_OP_STORE_FAST;
+            break;
+        case STORE_FAST_STORE_FAST:
+            set_op(out, V16_OP_STORE_FAST_PAIR, arg >> 4, arg & 0xFu);
+            break;
+        case STORE_FAST_LOAD_FAST:
+            set_op(out, V16_OP_STORE_LOAD_FAST, arg >> 4, arg & 0xFu);
+            break;
+        case LOAD_CONST:
+            out->op = V16_OP_LOAD_CONST;
+            break;
+        case LOAD_SMALL_INT:
+            out->op = V16_OP_LOAD_SMALL_INT;
+            break;
         case LOAD_COMMON_CONSTANT: {
             PyThreadState *ts = current_tstate();
             if (ts == NULL || ts->interp == NULL || arg >= NUM_COMMON_CONSTANTS) return -1;
@@ -229,22 +275,34 @@ int v16_decode_instr(const uint16_t *units, size_t len, size_t *ip, V16DecodedIn
             out->obj_const = ts->interp->common_consts[arg];
             break;
         }
-        case LOAD_GLOBAL: set_op(out, V16_OP_LOAD_GLOBAL, arg >> 1, arg & 1u); break;
-        case LOAD_ATTR:   set_op(out, V16_OP_LOAD_ATTR, arg >> 1, arg & 1u); break;
+        case LOAD_GLOBAL:
+            set_op(out, V16_OP_LOAD_GLOBAL, arg >> 1, arg & 1u);
+            break;
+        case LOAD_ATTR:
+            set_op(out, V16_OP_LOAD_ATTR, arg >> 1, arg & 1u);
+            break;
         case BINARY_OP: {
             const int bop = map_binop(arg);
             if (bop >= 0) set_op(out, V16_OP_BINARY_OP, (uint32_t)bop, 0u);
             else set_op(out, V16_OP_UNSUPPORTED, (uint32_t)op, 0u);
             break;
         }
-        case UNARY_NEGATIVE: out->op = V16_OP_UNARY_NEG; break;
-        case UNARY_INVERT:   out->op = V16_OP_UNARY_INVERT; break;
-        case UNARY_NOT:      out->op = V16_OP_UNARY_NOT; break;
+        case UNARY_NEGATIVE:
+            out->op = V16_OP_UNARY_NEG;
+            break;
+        case UNARY_INVERT:
+            out->op = V16_OP_UNARY_INVERT;
+            break;
+        case UNARY_NOT:
+            out->op = V16_OP_UNARY_NOT;
+            break;
         case COMPARE_OP:
             if ((arg >> 5) > V16_CMP_GE) return -1;
             set_op(out, V16_OP_COMPARE_OP, arg >> 5, 0u);
             break;
-        case TO_BOOL: out->op = V16_OP_TO_BOOL; break;
+        case TO_BOOL:
+            out->op = V16_OP_TO_BOOL;
+            break;
         case POP_JUMP_IF_FALSE: case POP_JUMP_IF_TRUE: case POP_JUMP_IF_NONE:
         case POP_JUMP_IF_NOT_NONE: case JUMP_FORWARD: case FOR_ITER:
             if ((size_t)arg > len - cur) return -1;
@@ -261,24 +319,46 @@ int v16_decode_instr(const uint16_t *units, size_t len, size_t *ip, V16DecodedIn
             set_op(out, V16_OP_JUMP, arg, 1u);
             out->target = (uint32_t)(cur - (size_t)arg);
             break;
-        case GET_ITER:              out->op = V16_OP_GET_ITER; break;
-        case POP_ITER:              out->op = V16_OP_POP_ITER; break;
-        case END_FOR: case POP_TOP: out->op = V16_OP_POP_TOP; break;
-        case PUSH_NULL:    out->op = V16_OP_PUSH_NULL; break;
-        case COPY:         out->op = V16_OP_COPY; break;
-        case SWAP:         out->op = V16_OP_SWAP; break;
-        case CALL:         out->op = V16_OP_CALL; break;
-        case BUILD_TUPLE:  out->op = V16_OP_BUILD_TUPLE; break;
-        case RETURN_VALUE: out->op = V16_OP_RETURN_VALUE; break;
-        default:           set_op(out, V16_OP_UNSUPPORTED, (uint32_t)op, 0u); break;
+        case GET_ITER:
+            out->op = V16_OP_GET_ITER;
+            break;
+        case POP_ITER:
+            out->op = V16_OP_POP_ITER;
+            break;
+        case END_FOR: case POP_TOP:
+            out->op = V16_OP_POP_TOP;
+            break;
+        case PUSH_NULL:
+            out->op = V16_OP_PUSH_NULL;
+            break;
+        case COPY:
+            out->op = V16_OP_COPY;
+            break;
+        case SWAP:
+            out->op = V16_OP_SWAP;
+            break;
+        case CALL:
+            out->op = V16_OP_CALL;
+            break;
+        case BUILD_TUPLE:
+            out->op = V16_OP_BUILD_TUPLE;
+            break;
+        case RETURN_VALUE:
+            out->op = V16_OP_RETURN_VALUE;
+            break;
+        default:
+            set_op(out, V16_OP_UNSUPPORTED, (uint32_t)op, 0u);
+            break;
     }
     return 1;
 }
 
 #if defined(__GNUC__) || defined(__clang__)
 #define V16_COLD_NOINLINE __attribute__((noinline, cold))
+#define V16_ALWAYS_INLINE static inline __attribute__((always_inline))
 #else
 #define V16_COLD_NOINLINE
+#define V16_ALWAYS_INLINE static inline
 #endif
 
 static V16_COLD_NOINLINE uint32_t unbox_bigint_slow(PyObject *obj, uint64_t *bits) {
@@ -292,7 +372,7 @@ static V16_COLD_NOINLINE uint32_t unbox_bigint_slow(PyObject *obj, uint64_t *bit
     return V16_SCALAR_OTHER;
 }
 
-static inline uint32_t unbox_num_fast(PyObject *obj, uint64_t *bits) {
+V16_ALWAYS_INLINE uint32_t unbox_num_fast(PyObject *obj, uint64_t *bits) {
     if (obj == NULL) return V16_SCALAR_OTHER;
     if (_PyLong_CheckExactAndCompact(obj)) {
         *bits = (uint64_t)(int64_t)_PyLong_CompactValue((const PyLongObject *)obj);
@@ -322,48 +402,6 @@ uint32_t v16_unbox_scalar(PyObject *obj, uint64_t *bits) {
 
 static _Atomic(V16SlowVc) g_slow_vc = NULL;
 
-static inline uint32_t enter_unbox(
-    PyThreadState *ts, PyObject *func, PyObject *const *args, size_t nargs, uint64_t *raw,
-    uint64_t *sig_out, size_t max_nargs, int check_arity
-) {
-    if (has_active_or_registered_monitoring(ts)) return V16_ENTER_OBSERVED;
-    const PyFunctionObject *fo = (const PyFunctionObject *)func;
-#ifdef Py_GIL_DISABLED
-    int plain = 0, arity_ok = !check_arity;
-    Py_BEGIN_CRITICAL_SECTION(func);
-    plain = (fo->func_defaults == NULL && fo->func_kwdefaults == NULL && fo->func_closure == NULL);
-    if (plain && check_arity && nargs <= max_nargs && fo->func_code != NULL)
-        arity_ok = (((const PyCodeObject *)fo->func_code)->co_argcount == (int)nargs);
-    Py_END_CRITICAL_SECTION();
-    if (!plain) return V16_ENTER_NOT_PLAIN;
-    if (nargs > max_nargs || !arity_ok) return V16_ENTER_BAD_ARGS;
-#else
-    if (((uintptr_t)fo->func_defaults | (uintptr_t)fo->func_kwdefaults |
-         (uintptr_t)fo->func_closure) != 0u)
-        return V16_ENTER_NOT_PLAIN;
-    if (nargs > max_nargs) return V16_ENTER_BAD_ARGS;
-    if (check_arity && (fo->func_code == NULL ||
-                        ((const PyCodeObject *)fo->func_code)->co_argcount != (int)nargs))
-        return V16_ENTER_BAD_ARGS;
-#endif
-    uint64_t sig = 0u;
-    for (size_t i = 0; i < nargs; ++i) {
-        PyObject *arg = args[i];
-        uint32_t tag = unbox_num_fast(arg, &raw[i]);
-        if (tag == V16_SCALAR_OTHER) {
-            if (arg == Py_True || arg == Py_False) {
-                raw[i] = (uint64_t)(arg == Py_True);
-                tag = V16_SCALAR_BOOL;
-            } else {
-                return V16_ENTER_BAD_ARGS;
-            }
-        }
-        sig |= (uint64_t)tag << (2u * i);
-    }
-    *sig_out = sig;
-    return V16_ENTER_OK;
-}
-
 #if defined(__GNUC__) || defined(__clang__)
 #define V16_NOINLINE __attribute__((noinline))
 #else
@@ -371,26 +409,13 @@ static inline uint32_t enter_unbox(
 #endif
 
 #ifndef Py_GIL_DISABLED
-typedef struct V16HotSlot {
-    uint64_t           epoch;
-    uintptr_t          func_key;
-    V16JitEntry        entry;
-    _Atomic(uint64_t) *counters;
-    uint64_t           sig_bits;
-    uint16_t           ret_tags;
-    uint8_t            arity;
-    uint8_t            ret_arity;
-    uint8_t            has_safepoint;
-    uint8_t            _padding[19];
-} V16HotSlot;
-
-_Alignas(64) static V16HotSlot g_hot_cache[256];
-static uint64_t    g_hot_epoch = 1u;
-static const void *g_libm_table = NULL;
+_Alignas(64) static V16HotSlot g_hot_slots[V16_HOT_SLOTS];
+static uint64_t            g_hot_epoch   = 1u;
+static const void*         g_libm_table  = NULL;
 static PyInterpreterState *g_main_interp = NULL;
-static PyLongObject *g_small_ints = NULL;
+static PyLongObject*       g_small_ints  = NULL;
 
-static inline int has_interp_monitoring(PyInterpreterState *interp) {
+V16_ALWAYS_INLINE int has_interp_monitoring(PyInterpreterState *interp) {
     if (interp == NULL) return 1;
     uint64_t m0 = 0u, m1 = 0u;
     memcpy(&m0, interp->monitors.tools, 8);
@@ -402,12 +427,30 @@ static inline int has_interp_monitoring(PyInterpreterState *interp) {
     return acc != 0u;
 }
 
-static inline size_t hot_slot_idx(uintptr_t key, uint64_t sig, uint8_t arity) {
-    uint64_t h = sig ^ (sig >> 32);
-    return ((key >> 6) ^ (key >> 14) ^ (size_t)h ^ (size_t)(h >> 16) ^
-            ((size_t)arity << 3)) & 255u;
+V16_ALWAYS_INLINE int enter_unbox(
+    PyObject* func, PyObject* const* args, size_t nargs, uint64_t* raw, uint64_t* sig_out
+) {
+    const PyFunctionObject* fo = (const PyFunctionObject*)func;
+    if (((uintptr_t)fo->func_defaults | (uintptr_t)fo->func_kwdefaults | (uintptr_t)fo->func_closure
+        )
+        != 0u)
+        return 0;
+    uint64_t sig = 0u;
+    for (size_t i = 0; i < nargs; ++i) {
+        PyObject* arg = args[i];
+        uint32_t  tag = unbox_num_fast(arg, &raw[i]);
+        if (tag == V16_SCALAR_OTHER) {
+            if (arg != Py_True && arg != Py_False) return 0;
+            raw[i] = (uint64_t)(arg == Py_True);
+            tag    = V16_SCALAR_BOOL;
+        }
+        sig |= (uint64_t)tag << (2u * i);
+    }
+    *sig_out = sig;
+    return 1;
 }
-static inline PyObject *box_hot_scalar(uint64_t bits, uint8_t tag) {
+
+V16_ALWAYS_INLINE PyObject *box_hot_scalar(uint64_t bits, uint8_t tag) {
     if (tag == V16_SCALAR_I64) {
         int64_t iv = (int64_t)bits;
         return (g_small_ints != NULL && _PY_IS_SMALL_INT(iv))
@@ -438,35 +481,56 @@ static V16_NOINLINE PyObject *box_hot_tuple(
     return tup;
 }
 
+V16_ALWAYS_INLINE const V16HotSlot *hot_match(
+    PyObject*         func,
+    PyObject* const*  args,
+    size_t            nargs,
+    uint64_t*         raw,
+    const uintptr_t** eb_ptr,
+    uint64_t*         clean_val
+) {
+    uint64_t sig = 0u;
+    if (!enter_unbox(func, args, nargs, raw, &sig)) return NULL;
+    const V16HotSlot* slot
+        = v16_hot_cache_lookup(g_hot_slots, g_hot_epoch, (uintptr_t)func, sig, (uint8_t)nargs);
+    if (slot == NULL) return NULL;
+    if (slot->has_safepoint && !v16_eval_breaker_snapshot(eb_ptr, clean_val)) return NULL;
+    return slot;
+}
+
+V16_ALWAYS_INLINE PyObject *hot_exec(
+    const V16HotSlot* slot,
+    PyObject*         func,
+    PyObject* const*  args,
+    size_t            nargsf,
+    const uint64_t*   raw,
+    const uintptr_t*  eb_ptr,
+    uint64_t          clean_val
+) {
+    uint64_t            out_bits[8];
+    const V16JitRuntime rt = {eb_ptr, (uintptr_t)clean_val, g_libm_table};
+    const int32_t       st = slot->entry(raw, &rt, out_bits);
+    if (st != 0)
+        return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(func, args, nargsf, NULL, st);
+    /* GIL-serialized single writer (#ifndef Py_GIL_DISABLED): relaxed atomic R/W
+     * avoids C11/Rust data-race UB with AtomicU64 readers without hot LOCK XADD. */
+    atomic_store_explicit(
+        &slot->counters[0],
+        atomic_load_explicit(&slot->counters[0], memory_order_relaxed) + 1u,
+        memory_order_relaxed
+    );
+    if (slot->ret_arity == 1u) return box_hot_scalar(out_bits[0], (uint8_t)(slot->ret_tags & 3u));
+    return box_hot_tuple(out_bits, slot->ret_tags, slot->ret_arity);
+}
+
 static V16_NOINLINE PyObject *trampoline_wide(
     PyObject *func, PyObject *const *args, size_t nargsf, size_t nargs
 ) {
-    uint64_t raw[32];
-    uint64_t out_bits[8];
-    uint64_t sig = 0u;
-    if (enter_unbox(NULL, func, args, nargs, raw, &sig, 32u, 0) == V16_ENTER_OK) {
-        const uintptr_t key = (uintptr_t)func;
-        const V16HotSlot *slot = &g_hot_cache[hot_slot_idx(key, sig, (uint8_t)nargs)];
-        if (slot->epoch == g_hot_epoch && slot->func_key == key &&
-            slot->arity == (uint8_t)nargs && slot->sig_bits == sig) {
-            const uintptr_t *eb_ptr = NULL;
-            uint64_t clean_val = 0u;
-            if (!slot->has_safepoint || v16_eval_breaker_snapshot(&eb_ptr, &clean_val)) {
-                const V16JitRuntime rt = {eb_ptr, (uintptr_t)clean_val, g_libm_table};
-                const int32_t st = slot->entry(raw, &rt, out_bits);
-                if (st != 0)
-                    return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(
-                        func, args, nargsf, NULL, st);
-                atomic_store_explicit(
-                    &slot->counters[0],
-                    atomic_load_explicit(&slot->counters[0], memory_order_relaxed) + 1u,
-                    memory_order_relaxed);
-                if (slot->ret_arity == 1u)
-                    return box_hot_scalar(out_bits[0], (uint8_t)(slot->ret_tags & 3u));
-                return box_hot_tuple(out_bits, slot->ret_tags, slot->ret_arity);
-            }
-        }
-    }
+    uint64_t          raw[32];
+    const uintptr_t*  eb_ptr    = NULL;
+    uint64_t          clean_val = 0u;
+    const V16HotSlot* slot      = hot_match(func, args, nargs, raw, &eb_ptr, &clean_val);
+    if (slot != NULL) return hot_exec(slot, func, args, nargsf, raw, eb_ptr, clean_val);
     return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(func, args, nargsf, NULL, 0);
 }
 #endif
@@ -477,38 +541,13 @@ static PyObject *vectorcall_trampoline(
 #ifndef Py_GIL_DISABLED
     const size_t nargs = PyVectorcall_NARGS(nargsf);
     if (kwnames == NULL && nargs <= 8u && !has_interp_monitoring(g_main_interp)) {
-        uint64_t raw[8];
-        uint64_t out_bits[8];
-        uint64_t sig = 0u;
-        if (enter_unbox(NULL, func, args, nargs, raw, &sig, 8u, 0) == V16_ENTER_OK) {
-            const uintptr_t key = (uintptr_t)func;
-            const V16HotSlot *slot = &g_hot_cache[hot_slot_idx(key, sig, (uint8_t)nargs)];
-            if (slot->epoch == g_hot_epoch && slot->func_key == key && slot->arity == (uint8_t)nargs && slot->sig_bits == sig) {
-                const uintptr_t *eb_ptr = NULL;
-                uint64_t clean_val = 0u;
-                if (!slot->has_safepoint || v16_eval_breaker_snapshot(&eb_ptr, &clean_val)) {
-                    const V16JitRuntime rt = {eb_ptr, (uintptr_t)clean_val, g_libm_table};
-                    const int32_t st = slot->entry(raw, &rt, out_bits);
-                    if (st != 0)
-                        return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(
-                            func, args, nargsf, kwnames, st
-                        );
-                    /* GIL-serialized single writer (#ifndef Py_GIL_DISABLED): relaxed atomic R/W
-                     * avoids C11/Rust data-race UB with AtomicU64 readers without hot LOCK XADD. */
-                    atomic_store_explicit(
-                        &slot->counters[0],
-                        atomic_load_explicit(&slot->counters[0], memory_order_relaxed) + 1u,
-                        memory_order_relaxed
-                    );
-                    if (slot->ret_arity == 1u)
-                        return box_hot_scalar(out_bits[0], (uint8_t)(slot->ret_tags & 3u));
-                    return box_hot_tuple(out_bits, slot->ret_tags, slot->ret_arity);
-                }
-            }
-        }
+        uint64_t          raw[8];
+        const uintptr_t*  eb_ptr    = NULL;
+        uint64_t          clean_val = 0u;
+        const V16HotSlot* slot      = hot_match(func, args, nargs, raw, &eb_ptr, &clean_val);
+        if (slot != NULL) return hot_exec(slot, func, args, nargsf, raw, eb_ptr, clean_val);
     }
-    if (kwnames == NULL && nargs > 8u && nargs <= 32u &&
-        !has_interp_monitoring(g_main_interp))
+    if (kwnames == NULL && nargs > 8u && nargs <= 32u && !has_interp_monitoring(g_main_interp))
         return trampoline_wide(func, args, nargsf, nargs);
 #endif
     return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(func, args, nargsf, kwnames, 0);
@@ -530,7 +569,24 @@ vectorcallfunc v16_hot_init(V16SlowVc slow_vc, const void *libm_table) {
 
 void v16_hot_bump(void) {
 #ifndef Py_GIL_DISABLED
-    g_hot_epoch += 1u;
+    v16_hot_cache_bump(g_hot_slots, &g_hot_epoch);
+#endif
+}
+
+void v16_hot_evict(uintptr_t key) {
+#ifndef Py_GIL_DISABLED
+    v16_hot_cache_evict(g_hot_slots, g_hot_epoch, key);
+#else
+    (void)key;
+#endif
+}
+
+uint32_t v16_hot_count(uintptr_t key) {
+#ifndef Py_GIL_DISABLED
+    return v16_hot_cache_count(g_hot_slots, g_hot_epoch, key);
+#else
+    (void)key;
+    return 0u;
 #endif
 }
 
@@ -539,61 +595,94 @@ void v16_hot_put(
     uint16_t ret_tags, uint8_t ret_arity, uint8_t has_safepoint
 ) {
 #ifndef Py_GIL_DISABLED
-    g_hot_cache[hot_slot_idx(key, sig, arity)] = (V16HotSlot){
-        .epoch = g_hot_epoch,
-        .func_key = key,
-        .entry = entry,
-        .counters = (_Atomic(uint64_t) *)counters,
-        .sig_bits = sig,
-        .ret_tags = ret_tags,
-        .arity = arity,
-        .ret_arity = ret_arity,
-        .has_safepoint = has_safepoint,
-    };
+    v16_hot_cache_put(
+        g_hot_slots,
+        g_hot_epoch,
+        (V16HotSlot){
+            .func_key      = key,
+            .entry         = entry,
+            .counters      = (_Atomic(uint64_t)*)counters,
+            .sig_bits      = sig,
+            .ret_tags      = ret_tags,
+            .arity         = arity,
+            .ret_arity     = ret_arity,
+            .has_safepoint = has_safepoint,
+        }
+    );
 #else
     (void)(key + sig + arity + ret_tags + ret_arity + has_safepoint + (uintptr_t)entry + (uintptr_t)counters);
 #endif
 }
 
-uint32_t v16_enter_wide(
-    PyObject *func, PyObject *const *args, size_t nargs, uint64_t *raw_out, uint8_t *tags_out
+V16_ALWAYS_INLINE uint32_t enter_check_fn(
+    PyThreadState *ts, PyObject *func, size_t nargs, size_t max_nargs
 ) {
-    if (nargs > (size_t)UINT16_MAX) return V16_ENTER_BAD_ARGS;
-    PyThreadState *ts = current_tstate();
     if (has_active_or_registered_monitoring(ts)) return V16_ENTER_OBSERVED;
     const PyFunctionObject *fo = (const PyFunctionObject *)func;
 #ifdef Py_GIL_DISABLED
-    int plain = 0, arity_ok = 0;
+    int plain = 0;
+    int arity_ok = 0;
     Py_BEGIN_CRITICAL_SECTION(func);
     plain = (fo->func_defaults == NULL && fo->func_kwdefaults == NULL && fo->func_closure == NULL);
-    arity_ok = (fo->func_code != NULL &&
-                ((const PyCodeObject *)fo->func_code)->co_argcount == (int)nargs);
+    if (plain && nargs <= max_nargs && fo->func_code != NULL) {
+        arity_ok = (((const PyCodeObject *)fo->func_code)->co_argcount == (int)nargs);
+    }
     Py_END_CRITICAL_SECTION();
     if (!plain) return V16_ENTER_NOT_PLAIN;
-    if (!arity_ok) return V16_ENTER_BAD_ARGS;
+    if (nargs > max_nargs || !arity_ok) return V16_ENTER_BAD_ARGS;
 #else
     if (((uintptr_t)fo->func_defaults | (uintptr_t)fo->func_kwdefaults |
          (uintptr_t)fo->func_closure) != 0u)
         return V16_ENTER_NOT_PLAIN;
-    if (fo->func_code == NULL || ((const PyCodeObject *)fo->func_code)->co_argcount != (int)nargs)
+    if (nargs > max_nargs || fo->func_code == NULL ||
+        ((const PyCodeObject *)fo->func_code)->co_argcount != (int)nargs)
         return V16_ENTER_BAD_ARGS;
 #endif
-    for (size_t i = 0; i < nargs; ++i) {
-        uint32_t tag = v16_unbox_scalar(args[i], &raw_out[i]);
-        if (tag != V16_SCALAR_I64 && tag != V16_SCALAR_F64 && tag != V16_SCALAR_BOOL)
-            return V16_ENTER_BAD_ARGS;
-        tags_out[i] = (uint8_t)tag;
-    }
     return V16_ENTER_OK;
 }
 
 uint32_t v16_enter_fast(
     PyObject *func, PyObject *const *args, size_t nargs, uint64_t raw[8], uint16_t *sig_bits
 ) {
-    uint64_t sig = 0u;
-    uint32_t status = enter_unbox(current_tstate(), func, args, nargs, raw, &sig, 8u, 1);
-    *sig_bits = (uint16_t)sig;
-    return status;
+    const uint32_t st = enter_check_fn(current_tstate(), func, nargs, 8u);
+    if (st != V16_ENTER_OK) {
+        *sig_bits = 0u;
+        return st;
+    }
+    uint16_t sig = 0u;
+    for (size_t i = 0; i < nargs; ++i) {
+        PyObject *arg = args[i];
+        uint32_t tag = unbox_num_fast(arg, &raw[i]);
+        if (tag == V16_SCALAR_OTHER) {
+            if (arg != Py_True && arg != Py_False) {
+                *sig_bits = 0u;
+                return V16_ENTER_BAD_ARGS;
+            }
+            raw[i] = (uint64_t)(arg == Py_True);
+            tag = V16_SCALAR_BOOL;
+        }
+        sig |= (uint16_t)(tag << (2u * i));
+    }
+    *sig_bits = sig;
+    return V16_ENTER_OK;
+}
+
+uint32_t v16_enter_wide(
+    PyObject *func, PyObject *const *args, size_t nargs, uint64_t *raw_out, uint8_t *tags_out
+) {
+    const uint32_t st = enter_check_fn(current_tstate(), func, nargs, (size_t)UINT16_MAX);
+    if (st != V16_ENTER_OK) return st;
+    for (size_t i = 0; i < nargs; ++i) {
+        PyObject *arg = args[i];
+        uint32_t tag = unbox_num_fast(arg, &raw_out[i]);
+        if (tag == V16_SCALAR_OTHER) {
+            if (arg != Py_True && arg != Py_False) return V16_ENTER_BAD_ARGS;
+            raw_out[i] = (uint64_t)(arg == Py_True);
+            tag = V16_SCALAR_BOOL;
+        }
+        tags_out[i] = (uint8_t)tag;
+    }
+    return V16_ENTER_OK;
 }
 
 int v16_eval_breaker_snapshot(const uintptr_t **eb_ptr, uint64_t *clean_val) {
@@ -638,7 +727,9 @@ vectorcallfunc v16_fn_get_vectorcall(PyObject *fn) {
 #endif
 }
 
-vectorcallfunc v16_fn_stock_vectorcall(void) { return PyFunction_Type.tp_vectorcall; }
+vectorcallfunc v16_fn_stock_vectorcall(void) {
+    return PyFunction_Type.tp_vectorcall;
+}
 
 void v16_fn_set_vectorcall(PyObject *fn, vectorcallfunc vc) {
     if (fn == NULL || !PyFunction_Check(fn)) return;
@@ -820,6 +911,394 @@ static PyObject *box_deopt_slot(const V16DeoptSlot *s) {
     }
 }
 
+static int fill_deopt_slots(
+    const V16DeoptSlot* src, uint32_t n, PyObject** dst, int borrowed_only
+) {
+    for (uint32_t i = 0u; i < n; ++i) {
+        if ((src[i].tag == V16_DEOPT_BORROWED_OBJ) != borrowed_only) continue;
+        dst[i] = box_deopt_slot(&src[i]);
+        if (dst[i] == NULL && src[i].tag != V16_DEOPT_NULL) return 0;
+    }
+    return 1;
+}
+
+static int is_push1_resume_op(uint8_t op) {
+    switch (op) {
+        case LOAD_FAST: case LOAD_FAST_BORROW: case LOAD_FAST_CHECK:
+        case LOAD_CONST: case LOAD_SMALL_INT: case LOAD_COMMON_CONSTANT: case LOAD_DEREF:
+        case STORE_FAST_LOAD_FAST: case UNARY_NEGATIVE: case UNARY_INVERT: case UNARY_NOT:
+        case TO_BOOL: case CONVERT_VALUE: case FORMAT_SIMPLE: case BINARY_OP: case COMPARE_OP:
+        case CONTAINS_OP: case IS_OP: case IMPORT_NAME: case BINARY_SLICE: case BUILD_TUPLE:
+        case BUILD_LIST: case BUILD_SET: case BUILD_STRING: case BUILD_MAP:
+        case CALL_INTRINSIC_1: case CALL_INTRINSIC_2:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static int is_push0_resume_op(uint8_t op) {
+    switch (op) {
+        case RESUME: case COPY_FREE_VARS: case NOP: case NOT_TAKEN: case DELETE_FAST:
+        case JUMP_FORWARD: case JUMP_BACKWARD: case JUMP_BACKWARD_NO_INTERRUPT:
+        case STORE_FAST: case STORE_DEREF: case POP_TOP: case END_FOR:
+        case POP_JUMP_IF_FALSE: case POP_JUMP_IF_TRUE: case POP_JUMP_IF_NONE: case POP_JUMP_IF_NOT_NONE:
+        case STORE_FAST_STORE_FAST: case STORE_ATTR: case DELETE_SUBSCR: case STORE_SUBSCR:
+        case RAISE_VARARGS:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static _Atomic(uint32_t) g_verifier_oom_nth = 0u;
+
+void v16_test_set_verifier_oom_nth(uint32_t nth) {
+    atomic_store_explicit(&g_verifier_oom_nth, nth, memory_order_relaxed);
+}
+
+static void *verifier_alloc(size_t count, size_t elem_size, int zero) {
+    const size_t n = count > 0u ? count : 1u;
+    if (n > SIZE_MAX / elem_size) return NULL;
+    uint32_t cur = atomic_load_explicit(&g_verifier_oom_nth, memory_order_relaxed);
+    while (cur > 0u) {
+        if (atomic_compare_exchange_weak_explicit(
+                &g_verifier_oom_nth, &cur, cur - 1u,
+                memory_order_relaxed, memory_order_relaxed)) {
+            if (cur == 1u) return NULL;
+            break;
+        }
+    }
+    if (zero) return calloc(n, elem_size);
+    return malloc(n * elem_size);
+}
+
+static int has_loc_bit(const uint64_t *loc, uint32_t n_code_locals, uint32_t i) {
+    return i < n_code_locals && (loc[i >> 6] & (UINT64_C(1) << (i & 63u))) != 0u;
+}
+
+static int set_loc_bit(uint64_t *loc, uint32_t n_code_locals, uint32_t i, int val) {
+    if (i >= n_code_locals) return 0;
+    if (val) {
+        loc[i >> 6] |= (UINT64_C(1) << (i & 63u));
+    } else {
+        loc[i >> 6] &= ~(UINT64_C(1) << (i & 63u));
+    }
+    return 1;
+}
+
+static int step_resume_op(
+    uint8_t op, uint32_t arg, uint8_t *stk, int *sp_io, int max_stk,
+    uint64_t *loc, uint32_t n_code_locals, int chk_loc
+) {
+    if (chk_loc) {
+        if ((op == LOAD_FAST || op == LOAD_FAST_BORROW || op == LOAD_FAST_CHECK) &&
+            !has_loc_bit(loc, n_code_locals, arg))
+            return 0;
+        if ((op == LOAD_FAST_LOAD_FAST || op == LOAD_FAST_BORROW_LOAD_FAST_BORROW) &&
+            (!has_loc_bit(loc, n_code_locals, arg >> 4) ||
+             !has_loc_bit(loc, n_code_locals, arg & 15u)))
+            return 0;
+        if (op == STORE_FAST) {
+            if (!set_loc_bit(loc, n_code_locals, arg, 1)) return 0;
+        } else if (op == STORE_FAST_STORE_FAST) {
+            if (!set_loc_bit(loc, n_code_locals, arg >> 4, 1)) return 0;
+            if (!set_loc_bit(loc, n_code_locals, arg & 15u, 1)) return 0;
+        } else if (op == STORE_FAST_LOAD_FAST) {
+            if (!set_loc_bit(loc, n_code_locals, arg >> 4, 1)) return 0;
+            if (!has_loc_bit(loc, n_code_locals, arg & 15u)) return 0;
+        } else if (op == DELETE_FAST) {
+            if (!set_loc_bit(loc, n_code_locals, arg, 0)) return 0;
+        }
+    }
+    int sp = *sp_io;
+    int pop = 0;
+    int push = 0;
+    uint8_t ptags[2] = {1u, 1u};
+    if (op == PUSH_NULL) {
+        push = 1;
+        ptags[0] = 2u;
+    } else if (op == LOAD_GLOBAL || op == LOAD_ATTR) {
+        pop = (op == LOAD_ATTR);
+        push = 1 + (int)(arg & 1u);
+        ptags[1] = 2u;
+    } else if (op == GET_ITER) {
+        pop = 1;
+        push = 2;
+        ptags[0] = 3u;
+        ptags[1] = 4u;
+    } else if (op == FOR_ITER || op == POP_ITER) {
+        if (sp < 2 || stk[sp - 2] != 3u || stk[sp - 1] != 4u) return 0;
+        sp -= (op == POP_ITER) ? 2 : 0;
+        push = (op == FOR_ITER);
+    } else if (op == CALL) {
+        if (arg > (uint32_t)max_stk || (uint32_t)sp < arg + 2u) return 0;
+        for (uint32_t i = 0u; i < arg; ++i) {
+            if (stk[--sp] != 1u) return 0;
+        }
+        if ((stk[sp - 1] != 1u && stk[sp - 1] != 2u) || stk[sp - 2] != 1u) return 0;
+        sp -= 2;
+        push = 1;
+    } else if (op == COPY) {
+        if (arg < 1u || (uint32_t)sp < arg || stk[sp - (int)arg] != 1u) return 0;
+        push = 1;
+    } else if (op == SWAP) {
+        if (arg < 2u || (uint32_t)sp < arg || stk[sp - 1] != 1u || stk[sp - (int)arg] != 1u)
+            return 0;
+    } else if (op == LOAD_FAST_LOAD_FAST || op == LOAD_FAST_BORROW_LOAD_FAST_BORROW) {
+        push = 2;
+    } else if (op == UNPACK_SEQUENCE) {
+        if (sp < 1 || stk[--sp] != 1u || arg > (uint32_t)(max_stk - sp)) return 0;
+        for (uint32_t i = 0u; i < arg; ++i) {
+            stk[sp++] = 1u;
+        }
+    } else if (op == RETURN_VALUE) {
+        if (sp != 1 || stk[0] != 1u) return 0;
+        sp = 0;
+    } else if (is_push1_resume_op(op) || is_push0_resume_op(op)) {
+        if (op == RAISE_VARARGS && arg > 2u) return 0;
+        const int se = PyCompile_OpcodeStackEffectWithJump(
+            (int)op, op >= HAVE_ARGUMENT ? (int)arg : 0, 0
+        );
+        if (se == PY_INVALID_STACK_EFFECT) return 0;
+        push = is_push1_resume_op(op);
+        pop = push - se;
+    } else {
+        return 0;
+    }
+    if (pop < 0 || sp < pop) return 0;
+    while (pop-- > 0) {
+        if (stk[--sp] != 1u) return 0;
+    }
+    if (sp + push > max_stk) return 0;
+    for (int i = 0; i < push; ++i) {
+        stk[sp++] = ptags[i];
+    }
+    *sp_io = sp;
+    return 1;
+}
+
+typedef struct {
+    uint32_t start;
+    uint32_t next;
+    uint32_t arg;
+    int32_t depth;
+    uint8_t op;
+    uint8_t seen;
+    uint8_t in_queue;
+} V16ResumeNode;
+
+static int resume_succs(
+    V16ResumeNode in, size_t len, const int32_t *pc_map, uint32_t out[2], uint32_t *n_out
+) {
+    *n_out = 0u;
+    if (in.op == RETURN_VALUE || in.op == RAISE_VARARGS) return 1;
+    if (in.op == JUMP_BACKWARD || in.op == JUMP_BACKWARD_NO_INTERRUPT) {
+        if (in.arg > in.next || pc_map[in.next - in.arg] < 0) return 0;
+        out[(*n_out)++] = (uint32_t)pc_map[in.next - in.arg];
+        return 1;
+    }
+    if (in.op == JUMP_FORWARD) {
+        if (in.arg >= len - in.next || pc_map[in.next + in.arg] < 0) return 0;
+        out[(*n_out)++] = (uint32_t)pc_map[in.next + in.arg];
+        return 1;
+    }
+    if (in.next >= len || pc_map[in.next] < 0) return 0;
+    out[(*n_out)++] = (uint32_t)pc_map[in.next];
+    if (in.op == FOR_ITER) {
+        if (in.arg + 1u >= len - in.next || pc_map[in.next + in.arg] < 0 ||
+            pc_map[in.next + in.arg + 1u] < 0)
+            return 0;
+        out[(*n_out)++] = (uint32_t)pc_map[in.next + in.arg + 1u];
+    } else if (in.op == POP_JUMP_IF_FALSE || in.op == POP_JUMP_IF_TRUE ||
+               in.op == POP_JUMP_IF_NONE || in.op == POP_JUMP_IF_NOT_NONE) {
+        if (in.arg >= len - in.next || pc_map[in.next + in.arg] < 0) return 0;
+        out[(*n_out)++] = (uint32_t)pc_map[in.next + in.arg];
+    }
+    return 1;
+}
+
+static int verify_resume_state(
+    const PyCodeObject *code, uint32_t pc_target, const V16DeoptSlot *locals, uint32_t n_locals,
+    const V16DeoptSlot *stack, uint32_t n_stack, uint32_t total_stack_slots
+) {
+    if (Py_SIZE(code) <= 0 || (size_t)Py_SIZE(code) > (size_t)INT32_MAX) return 0;
+    const size_t len = (size_t)Py_SIZE(code);
+    const int max_stk = code->co_stacksize;
+    if (code->co_nlocals < 0 || max_stk < 0 ||
+        (code->co_exceptiontable != NULL && PyBytes_Check(code->co_exceptiontable) &&
+         PyBytes_GET_SIZE(code->co_exceptiontable) > 0))
+        return 0;
+    for (uint32_t k = 0u; k < n_stack; ++k) {
+        if (stack[k].tag > V16_DEOPT_RANGE_ITER) return 0;
+    }
+    for (uint32_t i = 0u; i < n_locals; ++i) {
+        if (locals[i].tag > V16_DEOPT_RANGE_ITER) return 0;
+    }
+    const uint32_t n_code_locals = (uint32_t)code->co_nlocals;
+    const size_t stride = (size_t)max_stk > 0u ? (size_t)max_stk : 1u;
+    const size_t loc_words = ((size_t)n_code_locals + 63u) / 64u;
+    const size_t loc_stride = loc_words > 0u ? loc_words : 1u;
+
+    uint8_t *want_stk = verifier_alloc((size_t)total_stack_slots, sizeof(uint8_t), 0);
+    uint8_t *cur_stk = verifier_alloc(stride, sizeof(uint8_t), 0);
+    uint64_t *cur_loc = verifier_alloc(loc_stride, sizeof(uint64_t), 1);
+    V16ResumeNode *nodes = verifier_alloc(len, sizeof(V16ResumeNode), 1);
+    int32_t *pc_map = verifier_alloc(len, sizeof(int32_t), 0);
+    uint32_t *queue = NULL;
+    uint8_t *stks = NULL;
+    uint64_t *locs = NULL;
+    int rc = 0;
+    if (!want_stk || !cur_stk || !cur_loc || !nodes || !pc_map) {
+        rc = -1;
+        goto done;
+    }
+    uint32_t wsp = 0u;
+    for (uint32_t k = 0u; k < n_stack; ++k) {
+        if (stack[k].tag == V16_DEOPT_NULL) {
+            want_stk[wsp++] = 2u;
+        } else if (stack[k].tag == V16_DEOPT_RANGE_ITER) {
+            want_stk[wsp++] = 3u;
+            want_stk[wsp++] = 4u;
+        } else {
+            want_stk[wsp++] = 1u;
+        }
+    }
+    if (wsp != total_stack_slots) goto done;
+    for (size_t i = 0u; i < len; ++i) {
+        pc_map[i] = -1;
+    }
+    const uint16_t *units = (const uint16_t *)_PyCode_CODE(code);
+    uint32_t n_insns = 0u;
+    uint32_t resume_seen = 0u;
+    int32_t target_idx = -1;
+    for (size_t cur = 0u; cur < len;) {
+        V16PhysInstr phys;
+        if (!read_phys_instr(code, units, len, &cur, &phys)) goto done;
+        pc_map[phys.start] = (int32_t)n_insns;
+        nodes[n_insns] = (V16ResumeNode){phys.start, phys.next, phys.arg, -1, phys.op, 0u, 0u};
+        if (phys.op == RESUME) {
+            resume_seen = 1u;
+        }
+        if (phys.start == pc_target && resume_seen) {
+            target_idx = (int32_t)n_insns;
+        }
+        ++n_insns;
+    }
+    if (target_idx < 0) goto done;
+    const size_t ni = (size_t)n_insns;
+    if (ni > SIZE_MAX / stride || ni > SIZE_MAX / loc_stride) {
+        rc = -1;
+        goto done;
+    }
+    const size_t qcap = ni + 1u;
+    queue = verifier_alloc(qcap, sizeof(uint32_t), 0);
+    stks = verifier_alloc((size_t)n_insns * stride, sizeof(uint8_t), 1);
+    locs = verifier_alloc((size_t)n_insns * loc_stride, sizeof(uint64_t), 1);
+    if (!queue || !stks || !locs) {
+        rc = -1;
+        goto done;
+    }
+    nodes[0].depth = 0;
+    size_t qh = 0u;
+    size_t qt = 0u;
+    uint32_t succ[2];
+    uint32_t n_succ = 0u;
+    queue[qt++] = 0u;
+    while (qh < qt) {
+        const uint32_t idx = queue[qh++];
+        int sp = (int)nodes[idx].depth;
+        if (sp > 0) {
+            memcpy(cur_stk, stks + (size_t)idx * stride, (size_t)sp);
+        }
+        if (!step_resume_op(
+                nodes[idx].op, nodes[idx].arg, cur_stk, &sp, max_stk,
+                locs + (size_t)idx * loc_stride, n_code_locals, 0) ||
+            !resume_succs(nodes[idx], len, pc_map, succ, &n_succ))
+            goto done;
+        if (nodes[idx].op == FOR_ITER &&
+            nodes[pc_map[nodes[idx].next + nodes[idx].arg]].op != END_FOR)
+            goto done;
+        for (uint32_t s = 0u; s < n_succ; ++s) {
+            const uint32_t si = succ[s];
+            const int bsp = (nodes[idx].op == FOR_ITER && s == 1u) ? (sp - 1) : sp;
+            if (nodes[si].depth < 0) {
+                nodes[si].depth = (int32_t)bsp;
+                if (bsp > 0) {
+                    memcpy(stks + (size_t)si * stride, cur_stk, (size_t)bsp);
+                }
+                queue[qt++] = si;
+            } else if (nodes[si].depth != (int32_t)bsp ||
+                       (bsp > 0 &&
+                        memcmp(stks + (size_t)si * stride, cur_stk, (size_t)bsp) != 0)) {
+                goto done;
+            }
+        }
+    }
+    if (nodes[target_idx].depth != (int32_t)wsp ||
+        (wsp > 0u && memcmp(stks + (size_t)target_idx * stride, want_stk, wsp) != 0))
+        goto done;
+    uint64_t *target_loc = locs + (size_t)target_idx * loc_stride;
+    for (uint32_t i = 0u; i < n_locals; ++i) {
+        if (locals[i].tag != V16_DEOPT_NULL) {
+            if (!set_loc_bit(target_loc, n_code_locals, i, 1)) goto done;
+        }
+    }
+    nodes[target_idx].seen = 1u;
+    nodes[target_idx].in_queue = 1u;
+    qh = 0u;
+    qt = 0u;
+    queue[qt] = (uint32_t)target_idx;
+    qt = (qt + 1u) % qcap;
+    while (qh != qt) {
+        const uint32_t idx = queue[qh];
+        qh = (qh + 1u) % qcap;
+        nodes[idx].in_queue = 0u;
+        int sp = (int)nodes[idx].depth;
+        if (sp > 0) {
+            memcpy(cur_stk, stks + (size_t)idx * stride, (size_t)sp);
+        }
+        memcpy(cur_loc, locs + (size_t)idx * loc_stride, loc_stride * sizeof(uint64_t));
+        if (!step_resume_op(
+                nodes[idx].op, nodes[idx].arg, cur_stk, &sp, max_stk,
+                cur_loc, n_code_locals, 1) ||
+            !resume_succs(nodes[idx], len, pc_map, succ, &n_succ))
+            goto done;
+        for (uint32_t s = 0u; s < n_succ; ++s) {
+            const uint32_t si = succ[s];
+            uint64_t *dst_loc = locs + (size_t)si * loc_stride;
+            int changed = !nodes[si].seen;
+            for (size_t w = 0u; w < loc_stride; ++w) {
+                const uint64_t nl = nodes[si].seen ? (dst_loc[w] & cur_loc[w]) : cur_loc[w];
+                if (nl != dst_loc[w]) {
+                    dst_loc[w] = nl;
+                    changed = 1;
+                }
+            }
+            nodes[si].seen = 1u;
+            if (changed && !nodes[si].in_queue) {
+                nodes[si].in_queue = 1u;
+                queue[qt] = si;
+                qt = (qt + 1u) % qcap;
+            }
+        }
+    }
+    rc = 1;
+done:
+    free(want_stk);
+    free(cur_stk);
+    free(cur_loc);
+    free(nodes);
+    free(pc_map);
+    free(queue);
+    free(stks);
+    free(locs);
+    if (rc < 0) {
+        PyErr_NoMemory();
+    }
+    return rc;
+}
+
 PyObject *v16_resume_frame(
     PyObject *func, PyObject *code_obj, uint32_t pc_codeunits, const V16DeoptSlot *locals,
     uint32_t n_locals, const V16DeoptSlot *stack, uint32_t n_stack
@@ -830,14 +1309,27 @@ PyObject *v16_resume_frame(
         PyErr_SetString(PyExc_ValueError, "invalid deopt frame context");
         return NULL;
     }
+    int same_code = 0;
+#ifdef Py_GIL_DISABLED
+    Py_BEGIN_CRITICAL_SECTION(func);
+    same_code = (((PyFunctionObject *)func)->func_code == code_obj);
+    Py_END_CRITICAL_SECTION();
+#else
+    same_code = (((PyFunctionObject *)func)->func_code == code_obj);
+#endif
+    if (!same_code) {
+        PyErr_SetString(PyExc_ValueError, "deopt code object does not match function");
+        return NULL;
+    }
     PyCodeObject *code = (PyCodeObject *)code_obj;
-    if (code->co_ncellvars != 0 || Py_SIZE(code) <= 0 || code->_co_firsttraceable < 0 ||
-        pc_codeunits < (uint32_t)code->_co_firsttraceable ||
-        pc_codeunits >= (uint32_t)Py_SIZE(code) || n_locals > (uint32_t)code->co_nlocals ||
-        (code->co_flags & (CO_GENERATOR | CO_COROUTINE | CO_ITERABLE_COROUTINE |
-                           CO_ASYNC_GENERATOR)) != 0 ||
-        (code->co_flags & CO_OPTIMIZED) == 0 ||
-        (n_locals > 0u && locals == NULL) || (n_stack > 0u && stack == NULL)) {
+    if (code->co_ncellvars != 0 || code->co_nfreevars < 0 || Py_SIZE(code) <= 0
+        || code->_co_firsttraceable < 0 || pc_codeunits < (uint32_t)code->_co_firsttraceable
+        || pc_codeunits >= (uint32_t)Py_SIZE(code) || n_locals > (uint32_t)code->co_nlocals
+        || (code->co_flags
+            & (CO_GENERATOR | CO_COROUTINE | CO_ITERABLE_COROUTINE | CO_ASYNC_GENERATOR))
+               != 0
+        || (code->co_flags & CO_OPTIMIZED) == 0 || (n_locals > 0u && locals == NULL)
+        || (n_stack > 0u && stack == NULL)) {
         PyErr_SetString(PyExc_ValueError, "invalid deopt frame dimensions");
         return NULL;
     }
@@ -851,62 +1343,39 @@ PyObject *v16_resume_frame(
         total_stack_slots += add;
     }
     if (total_stack_slots > (uint32_t)code->co_stacksize) {
-        PyErr_SetString(PyExc_ValueError, "deopt stack exceeds code capacity");
+        PyErr_SetString(PyExc_ValueError, "invalid deopt resume bytecode state");
         return NULL;
     }
-    size_t total_slots = (size_t)n_locals + (size_t)n_stack + (size_t)code->co_nfreevars;
-    PyObject *bl_stack[32] = {0};
-    PyObject *bs_stack[32] = {0};
-    PyObject *bc_cells_stack[32] = {0};
-    PyObject **bl = bl_stack;
-    PyObject **bs = bs_stack;
-    PyObject **bc_cells = bc_cells_stack;
-    int heap_bl = 0;
-    int heap_bs = 0;
-    int heap_bc_cells = 0;
-    if (total_slots > 32u) {
-        bl = n_locals ? calloc(n_locals, sizeof(PyObject *)) : NULL;
-        bs = n_stack ? calloc(n_stack, sizeof(PyObject *)) : NULL;
-        bc_cells = code->co_nfreevars
-            ? calloc((size_t)code->co_nfreevars, sizeof(PyObject *))
-            : NULL;
-        heap_bl = n_locals != 0;
-        heap_bs = n_stack != 0;
-        heap_bc_cells = code->co_nfreevars != 0;
+    const int vrc = verify_resume_state(
+        code, pc_codeunits, locals, n_locals, stack, n_stack, total_stack_slots
+    );
+    if (vrc < 0) return NULL;
+    if (vrc == 0) {
+        PyErr_SetString(PyExc_ValueError, "invalid deopt resume bytecode state");
+        return NULL;
     }
-    if ((n_locals && bl == NULL) || (n_stack && bs == NULL) ||
-        (code->co_nfreevars && bc_cells == NULL)) {
+    if (ts->py_recursion_remaining <= 0) {
+        PyErr_SetString(
+            PyExc_RecursionError, "maximum recursion depth exceeded while resuming JIT frame"
+        );
+        return NULL;
+    }
+    if (_Py_EnterRecursiveCallTstate(ts, " while resuming JIT frame")) return NULL;
+
+    const size_t total_slots    = (size_t)n_locals + (size_t)n_stack + (size_t)code->co_nfreevars;
+    PyObject*    slab_stack[32] = {0};
+    PyObject**   slab = total_slots > 32u ? calloc(total_slots, sizeof(PyObject*)) : slab_stack;
+    if (total_slots > 0u && slab == NULL) {
+        _Py_LeaveRecursiveCallTstate(ts);
         PyErr_NoMemory();
+        return NULL;
+    }
+    PyObject** bl       = slab;
+    PyObject** bs       = slab + n_locals;
+    PyObject** bc_cells = bs + n_stack;
+    if (!fill_deopt_slots(locals, n_locals, bl, 1) || !fill_deopt_slots(stack, n_stack, bs, 1)
+        || !fill_deopt_slots(locals, n_locals, bl, 0) || !fill_deopt_slots(stack, n_stack, bs, 0))
         goto fail;
-    }
-    for (uint32_t i = 0u; i < n_locals; ++i) {
-        if (locals[i].tag == V16_DEOPT_BORROWED_OBJ) {
-            if (locals[i].a == 0u) {
-                PyErr_SetString(PyExc_ValueError, "null borrowed deopt object");
-                goto fail;
-            }
-            bl[i] = Py_NewRef((PyObject *)(uintptr_t)locals[i].a);
-        }
-    }
-    for (uint32_t k = 0u; k < n_stack; ++k) {
-        if (stack[k].tag == V16_DEOPT_BORROWED_OBJ) {
-            if (stack[k].a == 0u) {
-                PyErr_SetString(PyExc_ValueError, "null borrowed deopt object");
-                goto fail;
-            }
-            bs[k] = Py_NewRef((PyObject *)(uintptr_t)stack[k].a);
-        }
-    }
-    for (uint32_t i = 0u; i < n_locals; ++i) {
-        if (locals[i].tag == V16_DEOPT_BORROWED_OBJ) continue;
-        bl[i] = box_deopt_slot(&locals[i]);
-        if (bl[i] == NULL && locals[i].tag != V16_DEOPT_NULL) goto fail;
-    }
-    for (uint32_t k = 0u; k < n_stack; ++k) {
-        if (stack[k].tag == V16_DEOPT_BORROWED_OBJ) continue;
-        bs[k] = box_deopt_slot(&stack[k]);
-        if (bs[k] == NULL && stack[k].tag != V16_DEOPT_NULL) goto fail;
-    }
     if (code->co_nfreevars > 0) {
         PyObject *closure;
 #ifdef Py_GIL_DISABLED
@@ -935,13 +1404,13 @@ PyObject *v16_resume_frame(
     }
     if (_Py_Instrument(code, ts->interp) < 0) goto fail;
 #ifdef Py_GIL_DISABLED
-    _Py_CODEUNIT *tlbc = _PyEval_GetExecutableCode(ts, code);
-    if (tlbc == NULL) goto fail;
+    if (_PyEval_GetExecutableCode(ts, code) == NULL) goto fail;
 #endif
     _PyInterpreterFrame *frame = _PyThreadState_PushFrame(ts, (size_t)code->co_framesize);
     if (frame == NULL) goto fail;
     _PyFrame_Initialize(
-        ts, frame, PyStackRef_FromPyObjectNew(func), NULL, code, 0, ts->current_frame);
+        ts, frame, PyStackRef_FromPyObjectNew(func), NULL, code, 0, ts->current_frame
+    );
     for (uint32_t i = 0u; i < n_locals; ++i)
         frame->localsplus[i] = bl[i] ? PyStackRef_FromPyObjectSteal(bl[i]) : PyStackRef_NULL;
     for (Py_ssize_t j = 0; j < code->co_nfreevars; ++j)
@@ -952,27 +1421,14 @@ PyObject *v16_resume_frame(
         if (stack[k].tag == V16_DEOPT_RANGE_ITER) *sp++ = PyStackRef_NULL;
     }
     frame->stackpointer = sp;
-#ifdef Py_GIL_DISABLED
-    frame->instr_ptr = tlbc + pc_codeunits;
-    frame->tlbc_index = ((_PyThreadStateImpl *)ts)->tlbc_index;
-#else
     frame->instr_ptr += pc_codeunits;
-#endif
-    if (heap_bl) free(bl);
-    if (heap_bs) free(bs);
-    if (heap_bc_cells) free(bc_cells);
-    PyObject *result = _PyEval_EvalFrameDefault(ts, frame, 0);
-    return result;
+    if (slab != slab_stack) free(slab);
+    _Py_LeaveRecursiveCallTstate(ts);
+    return _PyEval_EvalFrameDefault(ts, frame, 0);
 
 fail:
-    if (bl != NULL)
-        for (uint32_t i = 0u; i < n_locals; ++i) Py_XDECREF(bl[i]);
-    if (bs != NULL)
-        for (uint32_t k = 0u; k < n_stack; ++k) Py_XDECREF(bs[k]);
-    if (bc_cells != NULL)
-        for (Py_ssize_t j = 0; j < code->co_nfreevars; ++j) Py_XDECREF(bc_cells[j]);
-    if (heap_bl) free(bl);
-    if (heap_bs) free(bs);
-    if (heap_bc_cells) free(bc_cells);
+    for (size_t i = 0u; i < total_slots; ++i) Py_XDECREF(slab[i]);
+    if (slab != slab_stack) free(slab);
+    _Py_LeaveRecursiveCallTstate(ts);
     return NULL;
 }
