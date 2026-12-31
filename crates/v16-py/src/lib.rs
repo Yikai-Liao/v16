@@ -53,6 +53,11 @@ fn _test_set_verifier_oom_nth(nth: u32) {
 }
 
 #[pyfunction]
+fn _test_last_verifier_bytes() -> usize {
+    island::last_verifier_bytes()
+}
+
+#[pyfunction]
 fn _prim_schema<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("ops", PRIM_OP_NAMES.to_vec())?;
@@ -100,7 +105,7 @@ fn _v16(m: &Bound<'_, PyModule>) -> PyResult<()> {
         dispatch::set_compile_fuel, dispatch::set_max_code_bytes, dispatch::set_allocator_mode,
         dispatch::set_deopt_every,
         enable_crash_diagnostics, trigger_ffi_panic, _test_resume_frame,
-        _test_set_verifier_oom_nth,
+        _test_set_verifier_oom_nth, _test_last_verifier_bytes,
     );
     m.add("DEOPT_NULL", island::DEOPT_NULL)?;
     m.add("DEOPT_I64", island::DEOPT_I64)?;

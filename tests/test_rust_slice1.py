@@ -84,19 +84,109 @@ class TestRustSlice1B(unittest.TestCase):
         self.assertEqual(wide(*((3,) * 12)), 6)
 
     def test_hot_cache_inline_boundaries(self) -> None:
+        class _MyInt(int):
+            pass
+
         for arity in (0, 8, 9, 16, 17, 32, 33):
-            params = ", ".join(f"a{i}" for i in range(arity))
-            expr = f"a{arity - 1}" if arity else "7"
-            scope = {}
-            exec(f"def leaf({params}): return {expr}", scope)
-            leaf = scope["leaf"]
-            for _ in range(8):
-                for value in (3, 1.5, True):
-                    args = (0,) * max(0, arity - 1) + ((value,) if arity else ())
-                    self.assertEqual(leaf(*args), value if arity else 7)
-            assert_native_witness(self, v16.inspect(leaf))
-            with self.assertRaises(TypeError):
-                leaf(*((0,) * (arity + 1)))
+            with self.subTest(arity=arity):
+                params = ", ".join(f"a{i}" for i in range(arity))
+                expr = f"a{arity - 1}" if arity else "7"
+                scope = {}
+                exec(f"def leaf({params}): return {expr}", scope)
+                leaf = scope["leaf"]
+                for _ in range(8):
+                    for value in (3, 1.5, True):
+                        args = (0,) * max(0, arity - 1) + ((value,) if arity else ())
+                        self.assertEqual(
+                            leaf(*args), value if arity else 7, f"arity={arity} value={value!r}"
+                        )
+                assert_native_witness(self, v16.inspect(leaf), label=f"leaf_arity_{arity}")
+                with self.assertRaises(TypeError, msg=f"arity={arity}: extra arg accepted"):
+                    leaf(*((0,) * (arity + 1)))
+
+        # Compare cold (first call) and repeated calls for exact bools and int subclasses at 8, 9, 32, 33.
+        for arity in (8, 9, 32, 33):
+            with self.subTest(arity=arity):
+                params = ", ".join(f"a{i}" for i in range(arity))
+                src = f"def boundary_id({params}): return a{arity - 1}"
+                ref_scope = {}
+                exec(src, ref_scope)
+                ref_fn = ref_scope["boundary_id"]
+                for probe in (True, False, _MyInt(5), _MyInt(-9)):
+                    with self.subTest(arity=arity, probe=probe):
+                        args = tuple(
+                            i if i % 2 == 0 else (i % 3 == 1) for i in range(arity - 1)
+                        ) + (probe,)
+                        v16.disable()
+                        try:
+                            exp = ref_fn(*args)
+                        finally:
+                            v16.enable(warmup=1)
+                        fresh_scope = {}
+                        exec(src, fresh_scope)
+                        cand_fn = fresh_scope["boundary_id"]
+                        for step in range(6):
+                            got = cand_fn(*args)
+                            self.assertIs(
+                                type(got),
+                                type(exp),
+                                f"arity={arity} step={step} probe={probe!r} type {type(got)} != {type(exp)}",
+                            )
+                            self.assertEqual(
+                                got, exp, f"arity={arity} step={step} probe={probe!r}"
+                            )
+                        if type(probe) is bool:
+                            assert_native_witness(
+                                self, v16.inspect(cand_fn), label=f"cand_arity_{arity}_{probe}"
+                            )
+                        else:
+                            self.assertEqual(
+                                v16.inspect(cand_fn)["native_ok_returns"],
+                                0,
+                                f"arity={arity} probe={probe!r}: subclass unexpectedly ran native",
+                            )
+                # Also verify _MyInt rejection on an already-warmed native specialization (L1 hot & wide).
+                warm_scope = {}
+                exec(src, warm_scope)
+                warm_fn = warm_scope["boundary_id"]
+                prefix = tuple(i if i % 2 == 0 else (i % 3 == 1) for i in range(arity - 1))
+                for step in range(6):
+                    self.assertIs(
+                        warm_fn(*(prefix + (True,))),
+                        True,
+                        f"arity={arity} warm_step={step}: warmup bool mismatch",
+                    )
+                info_before = v16.inspect(warm_fn)
+                assert_native_witness(self, info_before, label=f"warm_arity_{arity}")
+                ok_before = info_before["native_ok_returns"]
+                for sub_probe in (_MyInt(5), _MyInt(-9)):
+                    with self.subTest(arity=arity, warm_sub_probe=sub_probe):
+                        got_sub = warm_fn(*(prefix + (sub_probe,)))
+                        self.assertIs(
+                            type(got_sub),
+                            _MyInt,
+                            f"arity={arity} warm_sub_probe={sub_probe!r}: type {type(got_sub)} != {_MyInt}",
+                        )
+                        self.assertEqual(
+                            got_sub,
+                            sub_probe,
+                            f"arity={arity} warm_sub_probe={sub_probe!r}: value {got_sub!r} != {sub_probe!r}",
+                        )
+                self.assertEqual(
+                    v16.inspect(warm_fn)["native_ok_returns"],
+                    ok_before,
+                    f"arity={arity}: _MyInt call unexpectedly incremented native_ok_returns",
+                )
+                self.assertIs(
+                    warm_fn(*(prefix + (False,))),
+                    False,
+                    f"arity={arity}: post-subclass bool call mismatch",
+                )
+                self.assertEqual(
+                    v16.inspect(warm_fn)["native_ok_returns"],
+                    ok_before + 1,
+                    f"arity={arity}: post-subclass bool call missed native fast path",
+                )
 
         def octet(a, b, c):
             return a, b, c, a, b, c, a, b
@@ -1169,28 +1259,38 @@ class TestResumeFrame(unittest.TestCase):
     def test_resume_pep669_and_thread_tlbc(self) -> None:
         import threading
 
-        def mon_target(n: int) -> int:
+        def mon_fresh(n: int) -> int:
             total = 0
             for i in range(n):
                 total += i
             return total
 
-        for_pc = self._op_pc(mon_target, "FOR_ITER")
-        seen: list[int] = []
+        def mon_warm(n: int) -> int:
+            total = 0
+            for i in range(n):
+                total += i
+            return total
+
+        fresh_for_pc = self._op_pc(mon_fresh, "FOR_ITER")
+        warm_for_pc = self._op_pc(mon_warm, "FOR_ITER")
+        seen_fresh: list[int] = []
+        seen_warm: list[int] = []
         tool = sys.monitoring.DEBUGGER_ID
         sys.monitoring.use_tool_id(tool, "v16-resume-frame-witness")
         try:
-            sys.monitoring.register_callback(
-                tool,
-                sys.monitoring.events.LINE,
-                lambda code, ln: seen.append(ln) if code is mon_target.__code__ else None,
-            )
+            def _on_line(code: object, ln: int) -> None:
+                if code is mon_fresh.__code__:
+                    seen_fresh.append(ln)
+                elif code is mon_warm.__code__:
+                    seen_warm.append(ln)
+
+            sys.monitoring.register_callback(tool, sys.monitoring.events.LINE, _on_line)
             sys.monitoring.set_events(tool, sys.monitoring.events.LINE)
-            self.assertEqual(mon_target(5), 10)
-            seen.clear()
-            res = self._resume(
-                mon_target,
-                for_pc,
+
+            # 1. Resume mon_fresh before ANY ordinary call so resume itself must instrument fresh code.
+            res_fresh = self._resume(
+                mon_fresh,
+                fresh_for_pc,
                 (
                     self._slot(_v16.DEOPT_I64, 5),
                     self._slot(_v16.DEOPT_I64, 0),
@@ -1198,8 +1298,24 @@ class TestResumeFrame(unittest.TestCase):
                 ),
                 (self._slot(_v16.DEOPT_RANGE_ITER, 0, 5, 1),),
             )
-            self.assertEqual(res, 10)
-            self.assertGreaterEqual(len(seen), 5)
+            self.assertEqual(res_fresh, 10)
+            self.assertGreaterEqual(len(seen_fresh), 5)
+
+            # 2. Separate already-instrumented target called once before resume.
+            self.assertEqual(mon_warm(5), 10)
+            seen_warm.clear()
+            res_warm = self._resume(
+                mon_warm,
+                warm_for_pc,
+                (
+                    self._slot(_v16.DEOPT_I64, 5),
+                    self._slot(_v16.DEOPT_I64, 0),
+                    self._slot(_v16.DEOPT_NULL),
+                ),
+                (self._slot(_v16.DEOPT_RANGE_ITER, 0, 5, 1),),
+            )
+            self.assertEqual(res_warm, 10)
+            self.assertGreaterEqual(len(seen_warm), 5)
         finally:
             sys.monitoring.set_events(tool, 0)
             sys.monitoring.register_callback(tool, sys.monitoring.events.LINE, None)

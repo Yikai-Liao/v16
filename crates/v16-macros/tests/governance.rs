@@ -1778,9 +1778,10 @@ fn c_island_forbids_semicolon_packing() {
         "    pop = 1; /* x; y; */\n",
         "}\n",
     );
-    assert!(
-        find_c_semicolon_packed_lines(clean_for).is_empty(),
-        "for-headers, strings, and comments must not trigger false positives"
+    assert_eq!(
+        find_c_semicolon_packed_lines(clean_for),
+        Vec::<usize>::new(),
+        "for-headers, strings, and comments must not trigger false positives:\n{clean_for}"
     );
 
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1798,9 +1799,10 @@ fn c_island_forbids_semicolon_packing() {
         {
             let src = std::fs::read_to_string(&path).expect("read c_island file");
             let bad = find_c_semicolon_packed_lines(&src);
-            assert!(
-                bad.is_empty(),
-                "semicolon-packed statements in {}: lines {bad:?}",
+            assert_eq!(
+                bad,
+                Vec::<usize>::new(),
+                "semicolon-packed statements in {}",
                 path.display()
             );
             checked += 1;

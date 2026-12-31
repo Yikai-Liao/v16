@@ -387,13 +387,20 @@ V16_ALWAYS_INLINE uint32_t unbox_num_fast(PyObject *obj, uint64_t *bits) {
     return V16_SCALAR_OTHER;
 }
 
+V16_ALWAYS_INLINE uint32_t unbox_arg_scalar(PyObject *arg, uint64_t *bits) {
+    const uint32_t tag = unbox_num_fast(arg, bits);
+    if (tag != V16_SCALAR_OTHER) return tag;
+    if (arg == Py_True || arg == Py_False) {
+        *bits = (uint64_t)(arg == Py_True);
+        return V16_SCALAR_BOOL;
+    }
+    return V16_SCALAR_OTHER;
+}
+
 uint32_t v16_unbox_scalar(PyObject *obj, uint64_t *bits) {
     uint64_t tmp = 0u;
-    uint32_t tag = unbox_num_fast(obj, &tmp);
-    if (tag == V16_SCALAR_OTHER && (obj == Py_True || obj == Py_False)) {
-        tmp = (obj == Py_True);
-        tag = V16_SCALAR_BOOL;
-    } else if (tag == V16_SCALAR_OTHER && obj == Py_None) {
+    uint32_t tag = unbox_arg_scalar(obj, &tmp);
+    if (tag == V16_SCALAR_OTHER && obj == Py_None) {
         tag = V16_SCALAR_NONE;
     }
     if (bits != NULL) *bits = tmp;
@@ -437,13 +444,8 @@ V16_ALWAYS_INLINE int enter_unbox(
         return 0;
     uint64_t sig = 0u;
     for (size_t i = 0; i < nargs; ++i) {
-        PyObject* arg = args[i];
-        uint32_t  tag = unbox_num_fast(arg, &raw[i]);
-        if (tag == V16_SCALAR_OTHER) {
-            if (arg != Py_True && arg != Py_False) return 0;
-            raw[i] = (uint64_t)(arg == Py_True);
-            tag    = V16_SCALAR_BOOL;
-        }
+        const uint32_t tag = unbox_arg_scalar(args[i], &raw[i]);
+        if (tag == V16_SCALAR_OTHER) return 0;
         sig |= (uint64_t)tag << (2u * i);
     }
     *sig_out = sig;
@@ -651,15 +653,10 @@ uint32_t v16_enter_fast(
     }
     uint16_t sig = 0u;
     for (size_t i = 0; i < nargs; ++i) {
-        PyObject *arg = args[i];
-        uint32_t tag = unbox_num_fast(arg, &raw[i]);
+        const uint32_t tag = unbox_arg_scalar(args[i], &raw[i]);
         if (tag == V16_SCALAR_OTHER) {
-            if (arg != Py_True && arg != Py_False) {
-                *sig_bits = 0u;
-                return V16_ENTER_BAD_ARGS;
-            }
-            raw[i] = (uint64_t)(arg == Py_True);
-            tag = V16_SCALAR_BOOL;
+            *sig_bits = 0u;
+            return V16_ENTER_BAD_ARGS;
         }
         sig |= (uint16_t)(tag << (2u * i));
     }
@@ -673,13 +670,8 @@ uint32_t v16_enter_wide(
     const uint32_t st = enter_check_fn(current_tstate(), func, nargs, (size_t)UINT16_MAX);
     if (st != V16_ENTER_OK) return st;
     for (size_t i = 0; i < nargs; ++i) {
-        PyObject *arg = args[i];
-        uint32_t tag = unbox_num_fast(arg, &raw_out[i]);
-        if (tag == V16_SCALAR_OTHER) {
-            if (arg != Py_True && arg != Py_False) return V16_ENTER_BAD_ARGS;
-            raw_out[i] = (uint64_t)(arg == Py_True);
-            tag = V16_SCALAR_BOOL;
-        }
+        const uint32_t tag = unbox_arg_scalar(args[i], &raw_out[i]);
+        if (tag == V16_SCALAR_OTHER) return V16_ENTER_BAD_ARGS;
         tags_out[i] = (uint8_t)tag;
     }
     return V16_ENTER_OK;
@@ -952,14 +944,20 @@ static int is_push0_resume_op(uint8_t op) {
 }
 
 static _Atomic(uint32_t) g_verifier_oom_nth = 0u;
+static _Atomic(size_t) g_last_verifier_bytes = 0u;
 
 void v16_test_set_verifier_oom_nth(uint32_t nth) {
     atomic_store_explicit(&g_verifier_oom_nth, nth, memory_order_relaxed);
 }
 
-static void *verifier_alloc(size_t count, size_t elem_size, int zero) {
+size_t v16_test_last_verifier_bytes(void) {
+    return atomic_load_explicit(&g_last_verifier_bytes, memory_order_relaxed);
+}
+
+static void *verifier_alloc(size_t count, size_t elem_size, int zero, size_t *bytes_acc) {
     const size_t n = count > 0u ? count : 1u;
     if (n > SIZE_MAX / elem_size) return NULL;
+    const size_t total = n * elem_size;
     uint32_t cur = atomic_load_explicit(&g_verifier_oom_nth, memory_order_relaxed);
     while (cur > 0u) {
         if (atomic_compare_exchange_weak_explicit(
@@ -969,8 +967,11 @@ static void *verifier_alloc(size_t count, size_t elem_size, int zero) {
             break;
         }
     }
-    if (zero) return calloc(n, elem_size);
-    return malloc(n * elem_size);
+    void *ptr = zero ? calloc(n, elem_size) : malloc(total);
+    if (ptr != NULL && bytes_acc != NULL) {
+        *bytes_acc += total;
+    }
+    return ptr;
 }
 
 static int has_loc_bit(const uint64_t *loc, uint32_t n_code_locals, uint32_t i) {
@@ -987,13 +988,41 @@ static int set_loc_bit(uint64_t *loc, uint32_t n_code_locals, uint32_t i, int va
     return 1;
 }
 
+static int32_t valid_kw_tuple_len(PyObject *kw, uint32_t max_kw_arg) {
+    if (max_kw_arg == 0u || kw == NULL || !PyTuple_CheckExact(kw)) return 0;
+    const Py_ssize_t nkw = PyTuple_GET_SIZE(kw);
+    if (nkw <= 0 || (size_t)nkw > (size_t)max_kw_arg || (size_t)nkw > (size_t)INT32_MAX)
+        return 0;
+    for (Py_ssize_t i = 0; i < nkw; ++i) {
+        PyObject *ki = PyTuple_GET_ITEM(kw, i);
+        if (!PyUnicode_CheckExact(ki)) return 0;
+        for (Py_ssize_t j = 0; j < i; ++j) {
+            const int cmp = PyUnicode_Compare(ki, PyTuple_GET_ITEM(kw, j));
+            if (cmp == 0 || (cmp < 0 && PyErr_Occurred())) {
+                PyErr_Clear();
+                return 0;
+            }
+        }
+    }
+    return (int32_t)nkw;
+}
+
+static int32_t const_kw_tuple_len(PyObject *co_consts, uint32_t arg, uint32_t max_kw_arg) {
+    if (max_kw_arg == 0u || co_consts == NULL || !PyTuple_CheckExact(co_consts)) return 0;
+    const Py_ssize_t n_consts = PyTuple_GET_SIZE(co_consts);
+    if (n_consts <= 0 || (size_t)arg >= (size_t)n_consts) return 0;
+    return valid_kw_tuple_len(PyTuple_GET_ITEM(co_consts, (Py_ssize_t)arg), max_kw_arg);
+}
+
 static int step_resume_op(
-    uint8_t op, uint32_t arg, uint8_t *stk, int *sp_io, int max_stk,
-    uint64_t *loc, uint32_t n_code_locals, int chk_loc
+    uint8_t op, uint32_t arg, uint8_t *stk, int32_t *kwlen, int *sp_io, int max_stk,
+    uint64_t *loc, uint32_t n_code_locals, int chk_loc, PyObject *co_consts, uint32_t max_kw_arg
 ) {
     if (chk_loc) {
-        if ((op == LOAD_FAST || op == LOAD_FAST_BORROW || op == LOAD_FAST_CHECK) &&
+        if ((op == LOAD_FAST || op == LOAD_FAST_BORROW) &&
             !has_loc_bit(loc, n_code_locals, arg))
+            return 0;
+        if (op == LOAD_FAST_CHECK && !set_loc_bit(loc, n_code_locals, arg, 1))
             return 0;
         if ((op == LOAD_FAST_LOAD_FAST || op == LOAD_FAST_BORROW_LOAD_FAST_BORROW) &&
             (!has_loc_bit(loc, n_code_locals, arg >> 4) ||
@@ -1021,7 +1050,7 @@ static int step_resume_op(
     } else if (op == LOAD_GLOBAL || op == LOAD_ATTR) {
         pop = (op == LOAD_ATTR);
         push = 1 + (int)(arg & 1u);
-        ptags[1] = 2u;
+        ptags[1] = (op == LOAD_ATTR) ? 5u : 2u;
     } else if (op == GET_ITER) {
         pop = 1;
         push = 2;
@@ -1031,25 +1060,48 @@ static int step_resume_op(
         if (sp < 2 || stk[sp - 2] != 3u || stk[sp - 1] != 4u) return 0;
         sp -= (op == POP_ITER) ? 2 : 0;
         push = (op == FOR_ITER);
-    } else if (op == CALL) {
-        if (arg > (uint32_t)max_stk || (uint32_t)sp < arg + 2u) return 0;
-        for (uint32_t i = 0u; i < arg; ++i) {
+    } else if (op == CALL || op == CALL_KW) {
+        const uint32_t n_val_pops = arg + (op == CALL_KW ? 1u : 0u);
+        if (arg > (uint32_t)max_stk || (uint32_t)sp < n_val_pops + 2u) return 0;
+        if (op == CALL_KW) {
+            if (kwlen == NULL || kwlen[sp - 1] <= 0 || (uint32_t)kwlen[sp - 1] > arg) return 0;
+        }
+        for (uint32_t i = 0u; i < n_val_pops; ++i) {
             if (stk[--sp] != 1u) return 0;
         }
-        if ((stk[sp - 1] != 1u && stk[sp - 1] != 2u) || stk[sp - 2] != 1u) return 0;
+        const uint8_t self_tag = stk[sp - 1];
+        if ((self_tag != 1u && self_tag != 2u && self_tag != 5u) || stk[sp - 2] != 1u) return 0;
         sp -= 2;
         push = 1;
     } else if (op == COPY) {
-        if (arg < 1u || (uint32_t)sp < arg || stk[sp - (int)arg] != 1u) return 0;
-        push = 1;
+        if (arg < 1u || (uint32_t)sp < arg || stk[sp - (int)arg] != 1u || sp + 1 > max_stk)
+            return 0;
+        stk[sp] = 1u;
+        if (kwlen != NULL) {
+            kwlen[sp] = kwlen[sp - (int)arg];
+        }
+        ++sp;
+        *sp_io = sp;
+        return 1;
     } else if (op == SWAP) {
         if (arg < 2u || (uint32_t)sp < arg || stk[sp - 1] != 1u || stk[sp - (int)arg] != 1u)
             return 0;
+        if (kwlen != NULL) {
+            const int32_t tmp_kw = kwlen[sp - 1];
+            kwlen[sp - 1] = kwlen[sp - (int)arg];
+            kwlen[sp - (int)arg] = tmp_kw;
+        }
     } else if (op == LOAD_FAST_LOAD_FAST || op == LOAD_FAST_BORROW_LOAD_FAST_BORROW) {
         push = 2;
-    } else if (op == UNPACK_SEQUENCE) {
-        if (sp < 1 || stk[--sp] != 1u || arg > (uint32_t)(max_stk - sp)) return 0;
-        for (uint32_t i = 0u; i < arg; ++i) {
+    } else if (op == UNPACK_SEQUENCE || op == UNPACK_EX) {
+        const uint64_t n_unpack = (op == UNPACK_SEQUENCE)
+            ? (uint64_t)arg
+            : ((uint64_t)(arg & 0xFFu) + 1u + (uint64_t)(arg >> 8));
+        if (sp < 1 || stk[--sp] != 1u || n_unpack > (uint64_t)(max_stk - sp)) return 0;
+        for (uint32_t i = 0u; i < (uint32_t)n_unpack; ++i) {
+            if (kwlen != NULL) {
+                kwlen[sp] = 0;
+            }
             stk[sp++] = 1u;
         }
     } else if (op == RETURN_VALUE) {
@@ -1071,7 +1123,12 @@ static int step_resume_op(
         if (stk[--sp] != 1u) return 0;
     }
     if (sp + push > max_stk) return 0;
+    const int32_t pushed_kw =
+        (op == LOAD_CONST && kwlen != NULL) ? const_kw_tuple_len(co_consts, arg, max_kw_arg) : 0;
     for (int i = 0; i < push; ++i) {
+        if (kwlen != NULL) {
+            kwlen[sp] = pushed_kw;
+        }
         stk[sp++] = ptags[i];
     }
     *sp_io = sp;
@@ -1083,6 +1140,7 @@ typedef struct {
     uint32_t next;
     uint32_t arg;
     int32_t depth;
+    int32_t snap;
     uint8_t op;
     uint8_t seen;
     uint8_t in_queue;
@@ -1139,15 +1197,17 @@ static int verify_resume_state(
     const size_t stride = (size_t)max_stk > 0u ? (size_t)max_stk : 1u;
     const size_t loc_words = ((size_t)n_code_locals + 63u) / 64u;
     const size_t loc_stride = loc_words > 0u ? loc_words : 1u;
+    size_t alloc_bytes = 0u;
 
-    uint8_t *want_stk = verifier_alloc((size_t)total_stack_slots, sizeof(uint8_t), 0);
-    uint8_t *cur_stk = verifier_alloc(stride, sizeof(uint8_t), 0);
-    uint64_t *cur_loc = verifier_alloc(loc_stride, sizeof(uint64_t), 1);
-    V16ResumeNode *nodes = verifier_alloc(len, sizeof(V16ResumeNode), 1);
-    int32_t *pc_map = verifier_alloc(len, sizeof(int32_t), 0);
+    uint8_t *want_stk = verifier_alloc((size_t)total_stack_slots, sizeof(uint8_t), 0, &alloc_bytes);
+    uint8_t *cur_stk = verifier_alloc(stride, sizeof(uint8_t), 0, &alloc_bytes);
+    uint64_t *cur_loc = verifier_alloc(loc_stride, sizeof(uint64_t), 1, &alloc_bytes);
+    V16ResumeNode *nodes = verifier_alloc(len, sizeof(V16ResumeNode), 1, &alloc_bytes);
+    int32_t *pc_map = verifier_alloc(len, sizeof(int32_t), 0, &alloc_bytes);
     uint32_t *queue = NULL;
     uint8_t *stks = NULL;
     uint64_t *locs = NULL;
+    int32_t *srcs = NULL;
     int rc = 0;
     if (!want_stk || !cur_stk || !cur_loc || !nodes || !pc_map) {
         rc = -1;
@@ -1171,14 +1231,23 @@ static int verify_resume_state(
     const uint16_t *units = (const uint16_t *)_PyCode_CODE(code);
     uint32_t n_insns = 0u;
     uint32_t resume_seen = 0u;
+    int has_call_kw = 0;
+    uint32_t max_kw_arg = 0u;
     int32_t target_idx = -1;
     for (size_t cur = 0u; cur < len;) {
         V16PhysInstr phys;
         if (!read_phys_instr(code, units, len, &cur, &phys)) goto done;
         pc_map[phys.start] = (int32_t)n_insns;
-        nodes[n_insns] = (V16ResumeNode){phys.start, phys.next, phys.arg, -1, phys.op, 0u, 0u};
+        nodes[n_insns] =
+            (V16ResumeNode){phys.start, phys.next, phys.arg, -1, -1, phys.op, 0u, 0u};
         if (phys.op == RESUME) {
             resume_seen = 1u;
+        }
+        if (phys.op == CALL_KW) {
+            has_call_kw = 1;
+            if (phys.arg > max_kw_arg) {
+                max_kw_arg = phys.arg;
+            }
         }
         if (phys.start == pc_target && resume_seen) {
             target_idx = (int32_t)n_insns;
@@ -1186,59 +1255,170 @@ static int verify_resume_state(
         ++n_insns;
     }
     if (target_idx < 0) goto done;
-    const size_t ni = (size_t)n_insns;
-    if (ni > SIZE_MAX / stride || ni > SIZE_MAX / loc_stride) {
+    uint32_t succ[2];
+    uint32_t n_succ = 0u;
+    nodes[0].snap = 0;
+    nodes[target_idx].snap = 0;
+    for (uint32_t u = 0u; u < n_insns; ++u) {
+        if (!resume_succs(nodes[u], len, pc_map, succ, &n_succ)) {
+            if (u + 1u < n_insns) {
+                nodes[u + 1u].snap = 0;
+            }
+            continue;
+        }
+        if (n_succ != 1u || succ[0] != u + 1u) {
+            for (uint32_t s = 0u; s < n_succ; ++s) {
+                nodes[succ[s]].snap = 0;
+            }
+            if (u + 1u < n_insns) {
+                nodes[u + 1u].snap = 0;
+            }
+        }
+    }
+    uint32_t n_snaps = 0u;
+    for (uint32_t u = 0u; u < n_insns; ++u) {
+        if (nodes[u].snap == 0) {
+            nodes[u].snap = (int32_t)n_snaps++;
+        }
+    }
+    const size_t ns = (size_t)n_snaps;
+    if (ns > SIZE_MAX / stride || ns > SIZE_MAX / loc_stride) {
         rc = -1;
         goto done;
     }
-    const size_t qcap = ni + 1u;
-    queue = verifier_alloc(qcap, sizeof(uint32_t), 0);
-    stks = verifier_alloc((size_t)n_insns * stride, sizeof(uint8_t), 1);
-    locs = verifier_alloc((size_t)n_insns * loc_stride, sizeof(uint64_t), 1);
+    const size_t qcap = ns + 1u;
+    if (has_call_kw && (ns + 1u) > SIZE_MAX / stride) {
+        rc = -1;
+        goto done;
+    }
+    queue = verifier_alloc(qcap, sizeof(uint32_t), 0, &alloc_bytes);
+    stks = verifier_alloc(ns * stride, sizeof(uint8_t), 1, &alloc_bytes);
+    locs = verifier_alloc(ns * loc_stride, sizeof(uint64_t), 1, &alloc_bytes);
     if (!queue || !stks || !locs) {
         rc = -1;
         goto done;
     }
+    if (has_call_kw) {
+        srcs = verifier_alloc((ns + 1u) * stride, sizeof(int32_t), 1, &alloc_bytes);
+        if (!srcs) {
+            rc = -1;
+            goto done;
+        }
+    }
+    int32_t *cur_src = has_call_kw ? (srcs + ns * stride) : NULL;
     nodes[0].depth = 0;
+    nodes[0].in_queue = 1u;
     size_t qh = 0u;
     size_t qt = 0u;
-    uint32_t succ[2];
-    uint32_t n_succ = 0u;
-    queue[qt++] = 0u;
-    while (qh < qt) {
-        const uint32_t idx = queue[qh++];
+    queue[qt] = 0u;
+    qt = (qt + 1u) % qcap;
+    while (qh != qt) {
+        uint32_t idx = queue[qh];
+        qh = (qh + 1u) % qcap;
+        nodes[idx].in_queue = 0u;
+        const int32_t lsnap = nodes[idx].snap;
+        if (lsnap < 0) goto done;
         int sp = (int)nodes[idx].depth;
         if (sp > 0) {
-            memcpy(cur_stk, stks + (size_t)idx * stride, (size_t)sp);
+            memcpy(cur_stk, stks + (size_t)lsnap * stride, (size_t)sp);
+            if (has_call_kw) {
+                memcpy(cur_src, srcs + (size_t)lsnap * stride, (size_t)sp * sizeof(int32_t));
+            }
         }
-        if (!step_resume_op(
-                nodes[idx].op, nodes[idx].arg, cur_stk, &sp, max_stk,
-                locs + (size_t)idx * loc_stride, n_code_locals, 0) ||
-            !resume_succs(nodes[idx], len, pc_map, succ, &n_succ))
-            goto done;
-        if (nodes[idx].op == FOR_ITER &&
-            nodes[pc_map[nodes[idx].next + nodes[idx].arg]].op != END_FOR)
-            goto done;
-        for (uint32_t s = 0u; s < n_succ; ++s) {
-            const uint32_t si = succ[s];
-            const int bsp = (nodes[idx].op == FOR_ITER && s == 1u) ? (sp - 1) : sp;
-            if (nodes[si].depth < 0) {
-                nodes[si].depth = (int32_t)bsp;
-                if (bsp > 0) {
-                    memcpy(stks + (size_t)si * stride, cur_stk, (size_t)bsp);
-                }
-                queue[qt++] = si;
-            } else if (nodes[si].depth != (int32_t)bsp ||
-                       (bsp > 0 &&
-                        memcmp(stks + (size_t)si * stride, cur_stk, (size_t)bsp) != 0)) {
+        for (;;) {
+            if (!step_resume_op(
+                    nodes[idx].op, nodes[idx].arg, cur_stk, cur_src, &sp, max_stk,
+                    cur_loc, n_code_locals, 0, code->co_consts, max_kw_arg) ||
+                !resume_succs(nodes[idx], len, pc_map, succ, &n_succ))
                 goto done;
+            if (nodes[idx].op == FOR_ITER &&
+                nodes[pc_map[nodes[idx].next + nodes[idx].arg]].op != END_FOR)
+                goto done;
+            if (n_succ == 1u && nodes[succ[0]].snap < 0) {
+                const uint32_t next_i = succ[0];
+                if (nodes[next_i].depth >= 0 && nodes[next_i].depth != (int32_t)sp) goto done;
+                nodes[next_i].depth = (int32_t)sp;
+                idx = next_i;
+                continue;
+            }
+            for (uint32_t s = 0u; s < n_succ; ++s) {
+                const uint32_t si = succ[s];
+                const int32_t dsnap = nodes[si].snap;
+                if (dsnap < 0) goto done;
+                const int bsp = (nodes[idx].op == FOR_ITER && s == 1u) ? (sp - 1) : sp;
+                uint8_t *dst_stk = stks + (size_t)dsnap * stride;
+                int32_t *dst_src = has_call_kw ? (srcs + (size_t)dsnap * stride) : NULL;
+                if (nodes[si].depth < 0) {
+                    nodes[si].depth = (int32_t)bsp;
+                    if (bsp > 0) {
+                        memcpy(dst_stk, cur_stk, (size_t)bsp);
+                        if (has_call_kw) {
+                            memcpy(dst_src, cur_src, (size_t)bsp * sizeof(int32_t));
+                        }
+                    }
+                    nodes[si].in_queue = 1u;
+                    queue[qt] = si;
+                    qt = (qt + 1u) % qcap;
+                } else {
+                    if (nodes[si].depth != (int32_t)bsp) goto done;
+                    int widened = 0;
+                    for (int k = 0; k < bsp; ++k) {
+                        const uint8_t a = dst_stk[k];
+                        const uint8_t b = cur_stk[k];
+                        if (a != b) {
+                            if ((a == 1u || a == 2u || a == 5u) &&
+                                (b == 1u || b == 2u || b == 5u)) {
+                                if (a != 5u) {
+                                    dst_stk[k] = 5u;
+                                    widened = 1;
+                                }
+                            } else {
+                                goto done;
+                            }
+                        }
+                        if (has_call_kw) {
+                            const int32_t merged_src = dst_src[k] == cur_src[k] ? dst_src[k] : 0;
+                            if (merged_src != dst_src[k]) {
+                                dst_src[k] = merged_src;
+                                widened = 1;
+                            }
+                        }
+                    }
+                    if (widened && !nodes[si].in_queue) {
+                        nodes[si].in_queue = 1u;
+                        queue[qt] = si;
+                        qt = (qt + 1u) % qcap;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    const int32_t tsnap = nodes[target_idx].snap;
+    if (tsnap < 0 || nodes[target_idx].depth != (int32_t)wsp) goto done;
+    const uint8_t *target_stk = stks + (size_t)tsnap * stride;
+    for (uint32_t k = 0u; k < wsp; ++k) {
+        const uint8_t sim = target_stk[k];
+        const uint8_t want = want_stk[k];
+        if (sim != want && !(sim == 5u && (want == 1u || want == 2u))) goto done;
+    }
+    if (has_call_kw) {
+        memset(srcs, 0, (ns + 1u) * stride * sizeof(int32_t));
+        int32_t *target_src = srcs + (size_t)tsnap * stride;
+        uint32_t ssp = 0u;
+        for (uint32_t k = 0u; k < n_stack; ++k) {
+            if (stack[k].tag == V16_DEOPT_RANGE_ITER) {
+                target_src[ssp++] = 0;
+                target_src[ssp++] = 0;
+            } else if (stack[k].tag == V16_DEOPT_BORROWED_OBJ && stack[k].a != 0u) {
+                target_src[ssp++] =
+                    valid_kw_tuple_len((PyObject *)(uintptr_t)stack[k].a, max_kw_arg);
+            } else {
+                target_src[ssp++] = 0;
             }
         }
     }
-    if (nodes[target_idx].depth != (int32_t)wsp ||
-        (wsp > 0u && memcmp(stks + (size_t)target_idx * stride, want_stk, wsp) != 0))
-        goto done;
-    uint64_t *target_loc = locs + (size_t)target_idx * loc_stride;
+    uint64_t *target_loc = locs + (size_t)tsnap * loc_stride;
     for (uint32_t i = 0u; i < n_locals; ++i) {
         if (locals[i].tag != V16_DEOPT_NULL) {
             if (!set_loc_bit(target_loc, n_code_locals, i, 1)) goto done;
@@ -1251,40 +1431,68 @@ static int verify_resume_state(
     queue[qt] = (uint32_t)target_idx;
     qt = (qt + 1u) % qcap;
     while (qh != qt) {
-        const uint32_t idx = queue[qh];
+        uint32_t idx = queue[qh];
         qh = (qh + 1u) % qcap;
         nodes[idx].in_queue = 0u;
+        const int32_t lsnap = nodes[idx].snap;
+        if (lsnap < 0) goto done;
         int sp = (int)nodes[idx].depth;
         if (sp > 0) {
-            memcpy(cur_stk, stks + (size_t)idx * stride, (size_t)sp);
+            memcpy(cur_stk, stks + (size_t)lsnap * stride, (size_t)sp);
+            if (has_call_kw) {
+                memcpy(cur_src, srcs + (size_t)lsnap * stride, (size_t)sp * sizeof(int32_t));
+            }
         }
-        memcpy(cur_loc, locs + (size_t)idx * loc_stride, loc_stride * sizeof(uint64_t));
-        if (!step_resume_op(
-                nodes[idx].op, nodes[idx].arg, cur_stk, &sp, max_stk,
-                cur_loc, n_code_locals, 1) ||
-            !resume_succs(nodes[idx], len, pc_map, succ, &n_succ))
-            goto done;
-        for (uint32_t s = 0u; s < n_succ; ++s) {
-            const uint32_t si = succ[s];
-            uint64_t *dst_loc = locs + (size_t)si * loc_stride;
-            int changed = !nodes[si].seen;
-            for (size_t w = 0u; w < loc_stride; ++w) {
-                const uint64_t nl = nodes[si].seen ? (dst_loc[w] & cur_loc[w]) : cur_loc[w];
-                if (nl != dst_loc[w]) {
-                    dst_loc[w] = nl;
-                    changed = 1;
+        memcpy(cur_loc, locs + (size_t)lsnap * loc_stride, loc_stride * sizeof(uint64_t));
+        for (;;) {
+            if (!step_resume_op(
+                    nodes[idx].op, nodes[idx].arg, cur_stk, cur_src, &sp, max_stk,
+                    cur_loc, n_code_locals, 1, code->co_consts, max_kw_arg) ||
+                !resume_succs(nodes[idx], len, pc_map, succ, &n_succ))
+                goto done;
+            if (n_succ == 1u && nodes[succ[0]].snap < 0) {
+                idx = succ[0];
+                continue;
+            }
+            for (uint32_t s = 0u; s < n_succ; ++s) {
+                const uint32_t si = succ[s];
+                const int32_t dsnap = nodes[si].snap;
+                if (dsnap < 0) goto done;
+                const int bsp = (nodes[idx].op == FOR_ITER && s == 1u) ? (sp - 1) : sp;
+                uint64_t *dst_loc = locs + (size_t)dsnap * loc_stride;
+                int changed = !nodes[si].seen;
+                if (has_call_kw) {
+                    int32_t *dst_src = srcs + (size_t)dsnap * stride;
+                    for (int k = 0; k < bsp; ++k) {
+                        const int32_t ns_k = !nodes[si].seen
+                            ? cur_src[k]
+                            : (dst_src[k] == cur_src[k] ? dst_src[k] : 0);
+                        if (ns_k != dst_src[k]) {
+                            dst_src[k] = ns_k;
+                            changed = 1;
+                        }
+                    }
+                }
+                for (size_t w = 0u; w < loc_stride; ++w) {
+                    const uint64_t nl = nodes[si].seen ? (dst_loc[w] & cur_loc[w]) : cur_loc[w];
+                    if (nl != dst_loc[w]) {
+                        dst_loc[w] = nl;
+                        changed = 1;
+                    }
+                }
+                nodes[si].seen = 1u;
+                if (changed && !nodes[si].in_queue) {
+                    nodes[si].in_queue = 1u;
+                    queue[qt] = si;
+                    qt = (qt + 1u) % qcap;
                 }
             }
-            nodes[si].seen = 1u;
-            if (changed && !nodes[si].in_queue) {
-                nodes[si].in_queue = 1u;
-                queue[qt] = si;
-                qt = (qt + 1u) % qcap;
-            }
+            break;
         }
     }
     rc = 1;
 done:
+    atomic_store_explicit(&g_last_verifier_bytes, alloc_bytes, memory_order_relaxed);
     free(want_stk);
     free(cur_stk);
     free(cur_loc);
@@ -1293,6 +1501,7 @@ done:
     free(queue);
     free(stks);
     free(locs);
+    free(srcs);
     if (rc < 0) {
         PyErr_NoMemory();
     }

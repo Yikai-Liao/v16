@@ -78,6 +78,7 @@ PyObject *v16_resume_frame(
     const V16DeoptSlot *stack, uint32_t n_stack
 );
 void v16_test_set_verifier_oom_nth(uint32_t nth);
+size_t v16_test_last_verifier_bytes(void);
 
 typedef struct V16FnInfo {
     PyObject *code, *globals, *builtins;

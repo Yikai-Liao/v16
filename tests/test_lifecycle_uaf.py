@@ -24,6 +24,29 @@ def _load_v16() -> Any:
 _V16 = _load_v16()
 
 
+def _format_ephem_l1_failure(observed: list[tuple[int, tuple[int, int, int]]]) -> str:
+    expected = (1, 1, 1)
+    collisions = [(it, tri) for it, tri in observed if tri[0] == 1 and tri != expected]
+    absent = [(it, tri) for it, tri in observed if tri[0] != 1]
+    if collisions and not absent:
+        last_it, last_tri = collisions[-1]
+        return (
+            f"all {len(observed)} ephemeral L1 probes collided with siblings before refill; "
+            f"iter={last_it} observed (ephem, hot_keep, victim)={last_tri} != {expected}"
+        )
+    if absent and not collisions:
+        last_it, last_tri = absent[-1]
+        return (
+            f"no ephemeral function established an L1 slot across {len(observed)} probes; "
+            f"iter={last_it} observed (ephem, hot_keep, victim)={last_tri} != {expected}"
+        )
+    return (
+        f"no probe achieved coexistence (ephem, hot_keep, victim)={expected} across {len(observed)} attempts; "
+        f"ephem_absent={len(absent)} (last={absent[-1] if absent else None}), "
+        f"sibling_collisions={len(collisions)} (last={collisions[-1] if collisions else None})"
+    )
+
+
 class TestLifecycleUaf(unittest.TestCase):
     def setUp(self) -> None:
         _V16.enable(warmup=1)
@@ -258,18 +281,33 @@ class TestLifecycleUaf(unittest.TestCase):
             self.assertEqual(_V16.inspect(victim)["hot_slots"], 1, "victim missing L1 slot")
         ok0 = pre["native_ok_returns"]
 
+        diag_collide = _format_ephem_l1_failure([(0, (1, 0, 1)), (1, (1, 0, 1))])
+        diag_absent = _format_ephem_l1_failure([(0, (0, 1, 1)), (1, (0, 1, 1))])
+        self.assertNotEqual(diag_collide, diag_absent)
+        self.assertIn("collided with siblings", diag_collide)
+        self.assertIn("iter=1 observed (ephem, hot_keep, victim)=(1, 0, 1) != (1, 1, 1)", diag_collide)
+        self.assertIn("no ephemeral function established an L1 slot", diag_absent)
+        self.assertIn("iter=1 observed (ephem, hot_keep, victim)=(0, 1, 1) != (1, 1, 1)", diag_absent)
+
         # 1. Create plain L1-resident ephemeral functions, destroy via GC, and check sibling BEFORE any re-call.
         saw_ephem_hot = False
+        observed_probes: list[tuple[int, tuple[int, int, int]]] = []
         for j in range(64):
             ns_ephem: dict[str, Any] = {}
             exec(f"def ephem_plain(y: int) -> int:\n    return y + {j}\n", ns_ephem)
             ephem = ns_ephem["ephem_plain"]
             for _ in range(4):
                 self.assertEqual(ephem(1), j + 1, f"ephem({j}) mismatch")
-            if has_l1 and _V16.inspect(ephem)["hot_slots"] == 1:
-                if _V16.inspect(hot_keep)["hot_slots"] == 1 and _V16.inspect(victim)["hot_slots"] == 1:
+            if has_l1:
+                tri = (
+                    _V16.inspect(ephem)["hot_slots"],
+                    _V16.inspect(hot_keep)["hot_slots"],
+                    _V16.inspect(victim)["hot_slots"],
+                )
+                observed_probes.append((j, tri))
+                if tri == (1, 1, 1):
                     saw_ephem_hot = True
-                else:
+                elif tri[0] == 1:
                     # Rare 1/256 direct-mapped slot collision with ephem: refill hot_keep/victim and continue.
                     for _ in range(2):
                         self.assertEqual(hot_keep(11, 4), 42)
@@ -278,7 +316,7 @@ class TestLifecycleUaf(unittest.TestCase):
             del ephem
         gc.collect()
         if has_l1:
-            self.assertTrue(saw_ephem_hot, "no plain ephemeral function established an L1 slot before GC")
+            self.assertTrue(saw_ephem_hot, _format_ephem_l1_failure(observed_probes))
             self.assertEqual(
                 _V16.inspect(hot_keep)["hot_slots"],
                 1,
@@ -487,53 +525,60 @@ class TestLifecycleUaf(unittest.TestCase):
         # Exercise stack-slab (32) and heap-slab (33, 36) normal resume, invalid-tag rejection,
         # and Phase-2 range(step=0) boxing error cleanup after borrowed references are pinned.
         for n_slots in (32, 33, 36):
-            ns_wide: dict[str, Any] = {}
-            last_idx = n_slots - 1
-            arg_list = ", ".join(f"x{k}" for k in range(n_slots))
-            sum_expr = " + ".join(f"x{k}" for k in range(n_slots - 2))
-            exec(
-                f"def wide_resume({arg_list}):\n"
-                f"    x{last_idx}.append({sum_expr})\n"
-                f"    return x{last_idx}[-1]\n",
-                ns_wide,
-            )
-            wide_fn = ns_wide["wide_resume"]
-            wide_pc = next(
-                i.offset // 2
-                for i in dis.get_instructions(wide_fn)
-                if i.opname != "RESUME" and i.offset > 0
-            )
-            marker.clear()
-            ok_slots = (
-                [(raw_mod.DEOPT_I64, k + 1, 0, 0, None) for k in range(n_slots - 2)]
-                + [(raw_mod.DEOPT_I64, 0, 0, 0, None)]
-                + [(raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, marker)]
-            )
-            exp_sum = (n_slots - 2) * (n_slots - 1) // 2
-            self.assertEqual(
-                raw_mod._test_resume_frame(wide_fn, wide_pc, ok_slots, []),
-                exp_sum,
-                f"wide {n_slots}-slot slab resume mismatch",
-            )
-            phase2_fail_slots = list(ok_slots)
-            phase2_fail_slots[n_slots - 2] = (raw_mod.DEOPT_RANGE_ITER, 0, 5, 0, None)
-            with self.assertRaisesRegex(ValueError, r"range\(\) arg 3 must not be zero"):
-                raw_mod._test_resume_frame(wide_fn, wide_pc, phase2_fail_slots, [])
-            if n_slots == 36:
-                bad_tag_slots = list(ok_slots)
-                bad_tag_slots[34] = (255, 0, 0, 0, None)
-                with self.assertRaises(ValueError, msg="invalid tag on 36-slot slab not rejected"):
-                    raw_mod._test_resume_frame(wide_fn, wide_pc, bad_tag_slots, [])
-                del bad_tag_slots
-            del ok_slots, phase2_fail_slots
-            marker.clear()
-            gc.collect()
-            self.assertEqual(
-                sys.getrefcount(marker),
-                rc_before,
-                f"borrowed local leaked on {n_slots}-slot Phase-2 boxing failure: "
-                f"{rc_before} -> {sys.getrefcount(marker)}",
-            )
+            with self.subTest(n_slots=n_slots):
+                ns_wide: dict[str, Any] = {}
+                last_idx = n_slots - 1
+                arg_list = ", ".join(f"x{k}" for k in range(n_slots))
+                sum_expr = " + ".join(f"x{k}" for k in range(n_slots - 2))
+                exec(
+                    f"def wide_resume({arg_list}):\n"
+                    f"    x{last_idx}.append({sum_expr})\n"
+                    f"    return x{last_idx}[-1]\n",
+                    ns_wide,
+                )
+                wide_fn = ns_wide["wide_resume"]
+                wide_pc = next(
+                    i.offset // 2
+                    for i in dis.get_instructions(wide_fn)
+                    if i.opname != "RESUME" and i.offset > 0
+                )
+                marker.clear()
+                ok_slots = (
+                    [(raw_mod.DEOPT_I64, k + 1, 0, 0, None) for k in range(n_slots - 2)]
+                    + [(raw_mod.DEOPT_I64, 0, 0, 0, None)]
+                    + [(raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, marker)]
+                )
+                exp_sum = (n_slots - 2) * (n_slots - 1) // 2
+                self.assertEqual(
+                    raw_mod._test_resume_frame(wide_fn, wide_pc, ok_slots, []),
+                    exp_sum,
+                    f"wide {n_slots}-slot slab resume mismatch",
+                )
+                phase2_fail_slots = list(ok_slots)
+                phase2_fail_slots[n_slots - 2] = (raw_mod.DEOPT_RANGE_ITER, 0, 5, 0, None)
+                with self.assertRaisesRegex(
+                    ValueError,
+                    r"range\(\) arg 3 must not be zero",
+                    msg=f"n_slots={n_slots}: Phase-2 step=0 error not raised",
+                ):
+                    raw_mod._test_resume_frame(wide_fn, wide_pc, phase2_fail_slots, [])
+                if n_slots == 36:
+                    bad_tag_slots = list(ok_slots)
+                    bad_tag_slots[34] = (255, 0, 0, 0, None)
+                    with self.assertRaises(
+                        ValueError, msg=f"n_slots={n_slots}: invalid tag not rejected"
+                    ):
+                        raw_mod._test_resume_frame(wide_fn, wide_pc, bad_tag_slots, [])
+                    del bad_tag_slots
+                del ok_slots, phase2_fail_slots
+                marker.clear()
+                gc.collect()
+                self.assertEqual(
+                    sys.getrefcount(marker),
+                    rc_before,
+                    f"borrowed local leaked on {n_slots}-slot Phase-2 boxing failure: "
+                    f"{rc_before} -> {sys.getrefcount(marker)}",
+                )
 
     def test_resume_plain_call_sentinel(self) -> None:
         import dis
@@ -614,6 +659,435 @@ class TestLifecycleUaf(unittest.TestCase):
                 [(raw_mod.DEOPT_NULL, 0, 0, 0, None), (raw_mod.DEOPT_I64, 2, 0, 0, None)],
             )
 
+    def test_resume_checked_local_and_calls(self) -> None:
+        import dis
+        import struct
+
+        raw_mod = getattr(_V16, "_v16", _V16)
+
+        def cond_assign(flag: bool) -> int:
+            if flag:
+                x = 7
+            return x
+
+        cond_entry_pc = next(
+            i.offset // 2 for i in dis.get_instructions(cond_assign) if i.opname == "RESUME"
+        )
+        cond_chk_pc = next(
+            i.offset // 2 for i in dis.get_instructions(cond_assign) if i.opname == "LOAD_FAST_CHECK"
+        )
+        _V16.disable()
+        try:
+            stock_true = cond_assign(True)
+            with self.assertRaises(UnboundLocalError):
+                cond_assign(False)
+        finally:
+            _V16.enable(warmup=1)
+        self.assertEqual(
+            raw_mod._test_resume_frame(
+                cond_assign,
+                cond_entry_pc,
+                [(raw_mod.DEOPT_BOOL, 1, 0, 0, None), (raw_mod.DEOPT_NULL, 0, 0, 0, None)],
+                [],
+            ),
+            stock_true,
+        )
+        with self.assertRaises(UnboundLocalError):
+            raw_mod._test_resume_frame(
+                cond_assign,
+                cond_entry_pc,
+                [(raw_mod.DEOPT_BOOL, 0, 0, 0, None), (raw_mod.DEOPT_NULL, 0, 0, 0, None)],
+                [],
+            )
+        self.assertEqual(
+            raw_mod._test_resume_frame(
+                cond_assign,
+                cond_chk_pc,
+                [(raw_mod.DEOPT_BOOL, 1, 0, 0, None), (raw_mod.DEOPT_I64, 7, 0, 0, None)],
+                [],
+            ),
+            stock_true,
+        )
+        with self.assertRaises(UnboundLocalError):
+            raw_mod._test_resume_frame(
+                cond_assign,
+                cond_chk_pc,
+                [(raw_mod.DEOPT_BOOL, 0, 0, 0, None), (raw_mod.DEOPT_NULL, 0, 0, 0, None)],
+                [],
+            )
+
+        def unchecked_sum(a: int, b: int) -> int:
+            return a + b
+
+        unchk_entry_pc = next(
+            i.offset // 2 for i in dis.get_instructions(unchecked_sum) if i.opname == "RESUME"
+        )
+        with self.assertRaises(ValueError):
+            raw_mod._test_resume_frame(
+                unchecked_sum,
+                unchk_entry_pc,
+                [(raw_mod.DEOPT_I64, 1, 0, 0, None), (raw_mod.DEOPT_NULL, 0, 0, 0, None)],
+                [],
+            )
+
+        def append_item(xs: list[int]) -> Any:
+            return xs.append(7)
+
+        meth_call_pc = next(
+            i.offset // 2 for i in dis.get_instructions(append_item) if i.opname == "CALL"
+        )
+        stock_buf = [10]
+        _V16.disable()
+        try:
+            stock_meth_ret = append_item(stock_buf)
+        finally:
+            _V16.enable(warmup=1)
+        self.assertEqual(stock_buf, [10, 7])
+
+        recv_buf = [10]
+        self.assertIs(
+            raw_mod._test_resume_frame(
+                append_item,
+                meth_call_pc,
+                [(raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, recv_buf)],
+                [
+                    (raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, list.append),
+                    (raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, recv_buf),
+                    (raw_mod.DEOPT_I64, 7, 0, 0, None),
+                ],
+            ),
+            stock_meth_ret,
+        )
+        self.assertEqual(recv_buf, [10, 7])
+
+        bound_buf = [10]
+        self.assertIs(
+            raw_mod._test_resume_frame(
+                append_item,
+                meth_call_pc,
+                [(raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, bound_buf)],
+                [
+                    (raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, bound_buf.append),
+                    (raw_mod.DEOPT_NULL, 0, 0, 0, None),
+                    (raw_mod.DEOPT_I64, 7, 0, 0, None),
+                ],
+            ),
+            stock_meth_ret,
+        )
+        self.assertEqual(bound_buf, [10, 7])
+
+        with self.assertRaises(ValueError):
+            raw_mod._test_resume_frame(
+                append_item,
+                meth_call_pc,
+                [(raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, recv_buf)],
+                [
+                    (raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, list.append),
+                    (raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, recv_buf),
+                    (raw_mod.DEOPT_NULL, 0, 0, 0, None),
+                ],
+            )
+        self.assertEqual(recv_buf, [10, 7])
+
+        kw_hits = 0
+
+        def _kw_helper(base: int, *, scale: int = 1, bias: int = 0) -> int:
+            nonlocal kw_hits
+            kw_hits += 1
+            return base * scale + bias
+
+        def pos_after(x: int, y: int) -> tuple[int, int]:
+            return divmod(x, y)
+
+        def kw_round(x: float) -> float:
+            return round(x, ndigits=1)
+
+        def kw_multi(x: int) -> int:
+            return _kw_helper(x, scale=3, bias=4)
+
+        pos_ret_pc = next(
+            i.offset // 2 for i in dis.get_instructions(pos_after) if i.opname == "RETURN_VALUE"
+        )
+        kw1_call_pc = next(
+            i.offset // 2 for i in dis.get_instructions(kw_round) if i.opname == "CALL_KW"
+        )
+        kw1_ret_pc = next(
+            i.offset // 2 for i in dis.get_instructions(kw_round) if i.opname == "RETURN_VALUE"
+        )
+        kw3_ret_pc = next(
+            i.offset // 2 for i in dis.get_instructions(kw_multi) if i.opname == "RETURN_VALUE"
+        )
+
+        _V16.disable()
+        try:
+            exp_pos = pos_after(17, 5)
+            exp_kw1 = kw_round(1.25)
+            exp_kw3 = kw_multi(10)
+        finally:
+            _V16.enable(warmup=1)
+        kw_hits = 0
+
+        self.assertEqual(
+            raw_mod._test_resume_frame(
+                pos_after,
+                pos_ret_pc,
+                [(raw_mod.DEOPT_I64, 17, 0, 0, None), (raw_mod.DEOPT_I64, 5, 0, 0, None)],
+                [(raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, exp_pos)],
+            ),
+            exp_pos,
+        )
+        self.assertEqual(
+            raw_mod._test_resume_frame(
+                kw_round,
+                kw1_ret_pc,
+                [(raw_mod.DEOPT_F64, 0, 0, 0, None)],
+                [(raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, exp_kw1)],
+            ),
+            exp_kw1,
+        )
+        self.assertEqual(
+            raw_mod._test_resume_frame(
+                kw_multi,
+                kw3_ret_pc,
+                [(raw_mod.DEOPT_I64, 10, 0, 0, None)],
+                [(raw_mod.DEOPT_I64, exp_kw3, 0, 0, None)],
+            ),
+            exp_kw3,
+        )
+        self.assertEqual(kw_hits, 0, "completed keyword call replayed on RETURN_VALUE resume")
+
+        kwnames_ndigits = ("ndigits",)
+        x_bits = struct.unpack("<q", struct.pack("<d", 1.25))[0]
+        self.assertEqual(
+            raw_mod._test_resume_frame(
+                kw_round,
+                kw1_call_pc,
+                [(raw_mod.DEOPT_F64, x_bits, 0, 0, None)],
+                [
+                    (raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, round),
+                    (raw_mod.DEOPT_NULL, 0, 0, 0, None),
+                    (raw_mod.DEOPT_F64, x_bits, 0, 0, None),
+                    (raw_mod.DEOPT_I64, 1, 0, 0, None),
+                    (raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, kwnames_ndigits),
+                ],
+            ),
+            exp_kw1,
+        )
+        for bad_kw_slot in (
+            (raw_mod.DEOPT_I64, 1, 0, 0, None),
+            (raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, ["ndigits"]),
+            (raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, ()),
+            (raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, (123,)),
+            (raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, ("a", "b", "c")),
+            (raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, ("ndigits", "ndigits")),
+        ):
+            with self.assertRaises(ValueError, msg=f"bad kwnames accepted: {bad_kw_slot!r}"):
+                raw_mod._test_resume_frame(
+                    kw_round,
+                    kw1_call_pc,
+                    [(raw_mod.DEOPT_F64, x_bits, 0, 0, None)],
+                    [
+                        (raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, round),
+                        (raw_mod.DEOPT_NULL, 0, 0, 0, None),
+                        (raw_mod.DEOPT_F64, x_bits, 0, 0, None),
+                        (raw_mod.DEOPT_I64, 1, 0, 0, None),
+                        bad_kw_slot,
+                    ],
+                )
+        with self.assertRaises(ValueError):
+            raw_mod._test_resume_frame(
+                kw_round,
+                kw1_ret_pc,
+                [(raw_mod.DEOPT_F64, x_bits, 0, 0, None)],
+                [],
+            )
+
+        # Synthetic bytecode where CALL_KW kwnames comes from LOAD_FAST (unproven local) or non-tuple LOAD_CONST must fail.
+        import types
+
+        kw_insns = list(dis.get_instructions(kw_round))
+        lc_insn = next(i for i in kw_insns if i.opname == "LOAD_CONST")
+        raw_bc = bytearray(kw_round.__code__.co_code)
+        raw_bc[lc_insn.offset] = dis.opmap["LOAD_FAST"]
+        raw_bc[lc_insn.offset + 1] = 1
+        forged_local_kw_code = kw_round.__code__.replace(
+            co_code=bytes(raw_bc),
+            co_nlocals=2,
+            co_varnames=("x", "kw"),
+        )
+        forged_local_kw_fn = types.FunctionType(forged_local_kw_code, globals(), "forged_local_kw")
+        with self.assertRaises(ValueError):
+            raw_mod._test_resume_frame(
+                forged_local_kw_fn,
+                0,
+                [
+                    (raw_mod.DEOPT_F64, x_bits, 0, 0, None),
+                    (raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, ["ndigits"]),
+                ],
+                [],
+            )
+        forged_bad_const_code = kw_round.__code__.replace(
+            co_consts=tuple(["ndigits"] if c == ("ndigits",) else c for c in kw_round.__code__.co_consts)
+        )
+        forged_bad_const_fn = types.FunctionType(forged_bad_const_code, globals(), "forged_bad_const")
+        with self.assertRaises(ValueError):
+            raw_mod._test_resume_frame(
+                forged_bad_const_fn,
+                0,
+                [(raw_mod.DEOPT_F64, x_bits, 0, 0, None)],
+                [],
+            )
+
+        # Resume directly at CALL_KW inside repeated loops across keyword arities (1-kw and 2-kw).
+        def loop_kw1(x: float) -> float:
+            for i in range(2):
+                x = round(x, ndigits=1)
+            return x
+
+        loop_kw2_calls = 0
+
+        def _step_kw2(v: int, *, mul: int, add: int) -> int:
+            nonlocal loop_kw2_calls
+            loop_kw2_calls += 1
+            return v * mul + add
+
+        def loop_kw2(v: int) -> int:
+            for i in range(3):
+                v = _step_kw2(v, mul=2, add=1)
+            return v
+
+        lkw1_pc = next(i.offset // 2 for i in dis.get_instructions(loop_kw1) if i.opname == "CALL_KW")
+        lkw2_pc = next(i.offset // 2 for i in dis.get_instructions(loop_kw2) if i.opname == "CALL_KW")
+        _V16.disable()
+        try:
+            exp_lkw1 = loop_kw1(1.25)
+            exp_lkw2 = loop_kw2(3)
+        finally:
+            _V16.enable(warmup=1)
+        loop_kw2_calls = 0
+        self.assertEqual(
+            raw_mod._test_resume_frame(
+                loop_kw1,
+                lkw1_pc,
+                [(raw_mod.DEOPT_F64, x_bits, 0, 0, None), (raw_mod.DEOPT_I64, 0, 0, 0, None)],
+                [
+                    (raw_mod.DEOPT_RANGE_ITER, 1, 2, 1, None),
+                    (raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, round),
+                    (raw_mod.DEOPT_NULL, 0, 0, 0, None),
+                    (raw_mod.DEOPT_F64, x_bits, 0, 0, None),
+                    (raw_mod.DEOPT_I64, 1, 0, 0, None),
+                    (raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, ("ndigits",)),
+                ],
+            ),
+            exp_lkw1,
+        )
+        self.assertEqual(
+            raw_mod._test_resume_frame(
+                loop_kw2,
+                lkw2_pc,
+                [(raw_mod.DEOPT_I64, 3, 0, 0, None), (raw_mod.DEOPT_I64, 0, 0, 0, None)],
+                [
+                    (raw_mod.DEOPT_RANGE_ITER, 1, 3, 1, None),
+                    (raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, _step_kw2),
+                    (raw_mod.DEOPT_NULL, 0, 0, 0, None),
+                    (raw_mod.DEOPT_I64, 3, 0, 0, None),
+                    (raw_mod.DEOPT_I64, 2, 0, 0, None),
+                    (raw_mod.DEOPT_I64, 1, 0, 0, None),
+                    (raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, ("mul", "add")),
+                ],
+            ),
+            exp_lkw2,
+        )
+        self.assertEqual(loop_kw2_calls, 3)
+        loop_kw2_calls = 0
+        with self.assertRaises(ValueError):
+            raw_mod._test_resume_frame(
+                loop_kw2,
+                lkw2_pc,
+                [(raw_mod.DEOPT_I64, 3, 0, 0, None), (raw_mod.DEOPT_I64, 0, 0, 0, None)],
+                [
+                    (raw_mod.DEOPT_RANGE_ITER, 1, 3, 1, None),
+                    (raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, _step_kw2),
+                    (raw_mod.DEOPT_NULL, 0, 0, 0, None),
+                    (raw_mod.DEOPT_I64, 3, 0, 0, None),
+                    (raw_mod.DEOPT_I64, 2, 0, 0, None),
+                    (raw_mod.DEOPT_I64, 1, 0, 0, None),
+                    (raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, ["mul", "add"]),
+                ],
+            )
+        self.assertEqual(loop_kw2_calls, 0, "invalid loop CALL_KW kwnames must fail before call runs")
+
+        # Starred unpacking (UNPACK_EX): leading, middle, and trailing stars at entry and RETURN_VALUE.
+        unpack_iters = 0
+
+        class _CountingSeq:
+            def __init__(self, items: list[int]) -> None:
+                self._items = items
+
+            def __iter__(self):
+                nonlocal unpack_iters
+                unpack_iters += 1
+                return iter(self._items)
+
+        def star_trailing(xs: Any) -> tuple[int, list[int]]:
+            head, *tail = xs
+            return head, tail
+
+        def star_leading(xs: Any) -> tuple[list[int], int]:
+            *init, last = xs
+            return init, last
+
+        def star_middle(xs: Any) -> tuple[int, list[int], int]:
+            first, *mid, last = xs
+            return first, mid, last
+
+        for star_fn, sample, post_locals in (
+            (star_trailing, [7, 8, 9], [7, [8, 9]]),
+            (star_leading, [7, 8, 9], [[7, 8], 9]),
+            (star_middle, [7, 8, 9, 10], [7, [8, 9], 10]),
+        ):
+            with self.subTest(star_fn=star_fn.__name__):
+                _V16.disable()
+                try:
+                    exp_star = star_fn(list(sample))
+                finally:
+                    _V16.enable(warmup=1)
+                st_entry = next(
+                    i.offset // 2 for i in dis.get_instructions(star_fn) if i.opname == "RESUME"
+                )
+                st_ret = next(
+                    i.offset // 2 for i in dis.get_instructions(star_fn) if i.opname == "RETURN_VALUE"
+                )
+                seq_entry = _CountingSeq(list(sample))
+                n_extra = len(post_locals)
+                self.assertEqual(
+                    raw_mod._test_resume_frame(
+                        star_fn,
+                        st_entry,
+                        [(raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, seq_entry)]
+                        + [(raw_mod.DEOPT_NULL, 0, 0, 0, None)] * n_extra,
+                        [],
+                    ),
+                    exp_star,
+                )
+                unpack_iters = 0
+                seq_post = _CountingSeq(list(sample))
+                loc_post = [(raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, seq_post)] + [
+                    (raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, lv) for lv in post_locals
+                ]
+                self.assertEqual(
+                    raw_mod._test_resume_frame(
+                        star_fn,
+                        st_ret,
+                        loc_post,
+                        [(raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, exp_star)],
+                    ),
+                    exp_star,
+                )
+                self.assertEqual(unpack_iters, 0, f"{star_fn.__name__} replayed completed unpack")
+                with self.assertRaises(ValueError):
+                    raw_mod._test_resume_frame(star_fn, st_ret, loc_post, [])
+
     def test_resume_dynamic_frame_bounds(self) -> None:
         import dis
 
@@ -621,66 +1095,221 @@ class TestLifecycleUaf(unittest.TestCase):
 
         # Verify local counts on both sides of the former 256-local cutoff (256 and 257 params).
         for n_params in (256, 257):
-            ns_loc: dict[str, Any] = {}
-            params = ", ".join(f"p{i}" for i in range(n_params))
-            exec(
-                f"def many_params({params}):\n"
-                f"    return p0 + p{n_params - 1}\n",
-                ns_loc,
-            )
-            fn_loc = ns_loc["many_params"]
-            first_load_pc = next(
-                i.offset // 2
-                for i in dis.get_instructions(fn_loc)
-                if i.opname != "RESUME" and i.offset > 0
-            )
-            py_args = list(range(10, 10 + n_params))
-            loc_slots = [(raw_mod.DEOPT_I64, v, 0, 0, None) for v in py_args]
-            self.assertEqual(
-                raw_mod._test_resume_frame(fn_loc, first_load_pc, loc_slots, []),
-                fn_loc(*py_args),
-                f"{n_params}-param resume mismatch",
-            )
-            missing_last = list(loc_slots)
-            missing_last[-1] = (raw_mod.DEOPT_NULL, 0, 0, 0, None)
-            with self.assertRaises(ValueError):
-                raw_mod._test_resume_frame(fn_loc, first_load_pc, missing_last, [])
-            with self.assertRaises(ValueError):
-                raw_mod._test_resume_frame(
-                    fn_loc, first_load_pc, loc_slots, [(raw_mod.DEOPT_I64, 1, 0, 0, None)]
+            with self.subTest(n_params=n_params):
+                ns_loc: dict[str, Any] = {}
+                params = ", ".join(f"p{i}" for i in range(n_params))
+                exec(
+                    f"def many_params({params}):\n"
+                    f"    return p0 + p{n_params - 1}\n",
+                    ns_loc,
                 )
+                fn_loc = ns_loc["many_params"]
+                first_load_pc = next(
+                    i.offset // 2
+                    for i in dis.get_instructions(fn_loc)
+                    if i.opname != "RESUME" and i.offset > 0
+                )
+                py_args = list(range(10, 10 + n_params))
+                loc_slots = [(raw_mod.DEOPT_I64, v, 0, 0, None) for v in py_args]
+                self.assertEqual(
+                    raw_mod._test_resume_frame(fn_loc, first_load_pc, loc_slots, []),
+                    fn_loc(*py_args),
+                    f"n_params={n_params} resume mismatch",
+                )
+                missing_first = list(loc_slots)
+                missing_first[0] = (raw_mod.DEOPT_NULL, 0, 0, 0, None)
+                with self.assertRaises(
+                    ValueError, msg=f"n_params={n_params}: missing unchecked p0 accepted"
+                ):
+                    raw_mod._test_resume_frame(fn_loc, first_load_pc, missing_first, [])
+                missing_last = list(loc_slots)
+                missing_last[-1] = (raw_mod.DEOPT_NULL, 0, 0, 0, None)
+                with self.assertRaises(
+                    UnboundLocalError,
+                    msg=f"n_params={n_params}: missing checked p{n_params - 1} did not raise UnboundLocalError",
+                ):
+                    raw_mod._test_resume_frame(fn_loc, first_load_pc, missing_last, [])
+                with self.assertRaises(
+                    ValueError, msg=f"n_params={n_params}: unexpected stack operand accepted"
+                ):
+                    raw_mod._test_resume_frame(
+                        fn_loc, first_load_pc, loc_slots, [(raw_mod.DEOPT_I64, 1, 0, 0, None)]
+                    )
 
         # Verify code length on both sides of the former 8,192-codeunit cutoff + EXTENDED_ARG.
         for n_stmts in (400, 3000):
-            ns_len: dict[str, Any] = {}
-            body = "\n".join("    x = x + 1" for _ in range(n_stmts))
-            exec(f"def long_chain(x):\n{body}\n    return x\n", ns_len)
-            fn_len = ns_len["long_chain"]
-            unit_len = len(fn_len.__code__.co_code) // 2
-            if n_stmts == 3000:
-                self.assertGreater(unit_len, 8192)
-            entry_pc = next(
-                i.offset // 2 for i in dis.get_instructions(fn_len) if i.opname == "RESUME"
-            )
-            self.assertEqual(
-                raw_mod._test_resume_frame(
-                    fn_len, entry_pc, [(raw_mod.DEOPT_I64, 5, 0, 0, None)], []
-                ),
-                fn_len(5),
-            )
-            # Specialize inline caches via hot execution, then verify mid-cache offset rejection.
-            for _ in range(4):
-                self.assertEqual(fn_len(2), 2 + n_stmts)
-            first_bin = next(
-                i.offset // 2 for i in dis.get_instructions(fn_len) if i.opname == "BINARY_OP"
-            )
-            with self.assertRaises(ValueError):
-                raw_mod._test_resume_frame(
-                    fn_len,
-                    first_bin + 1,
-                    [(raw_mod.DEOPT_I64, 5, 0, 0, None)],
-                    [(raw_mod.DEOPT_I64, 5, 0, 0, None), (raw_mod.DEOPT_I64, 1, 0, 0, None)],
+            with self.subTest(n_stmts=n_stmts):
+                ns_len: dict[str, Any] = {}
+                body = "\n".join("    x = x + 1" for _ in range(n_stmts))
+                exec(f"def long_chain(x):\n{body}\n    return x\n", ns_len)
+                fn_len = ns_len["long_chain"]
+                unit_len = len(fn_len.__code__.co_code) // 2
+                if n_stmts == 3000:
+                    self.assertGreater(unit_len, 8192, f"n_stmts={n_stmts} unit_len={unit_len}")
+                entry_pc = next(
+                    i.offset // 2 for i in dis.get_instructions(fn_len) if i.opname == "RESUME"
                 )
+                self.assertEqual(
+                    raw_mod._test_resume_frame(
+                        fn_len, entry_pc, [(raw_mod.DEOPT_I64, 5, 0, 0, None)], []
+                    ),
+                    fn_len(5),
+                    f"n_stmts={n_stmts} entry resume mismatch",
+                )
+                # Specialize inline caches via hot execution, then verify mid-cache offset rejection.
+                for _ in range(4):
+                    self.assertEqual(
+                        fn_len(2), 2 + n_stmts, f"n_stmts={n_stmts} hot warmup mismatch"
+                    )
+                first_bin = next(
+                    i.offset // 2 for i in dis.get_instructions(fn_len) if i.opname == "BINARY_OP"
+                )
+                with self.assertRaises(
+                    ValueError,
+                    msg=f"n_stmts={n_stmts}: mid-inline-cache pc={first_bin + 1} accepted",
+                ):
+                    raw_mod._test_resume_frame(
+                        fn_len,
+                        first_bin + 1,
+                        [(raw_mod.DEOPT_I64, 5, 0, 0, None)],
+                        [(raw_mod.DEOPT_I64, 5, 0, 0, None), (raw_mod.DEOPT_I64, 1, 0, 0, None)],
+                    )
+
+        # Grow chain length and local count together: doubling both must stay linear (never ~4x).
+        measured_bytes: list[int] = []
+        for n_params, n_stmts in ((129, 750), (258, 1500), (516, 3000)):
+            with self.subTest(n_params=n_params, n_stmts=n_stmts):
+                ns_scale: dict[str, Any] = {}
+                params = ", ".join(f"p{i}" for i in range(n_params))
+                body = "\n".join("    p0 = p0 + 1" for _ in range(n_stmts))
+                exec(
+                    f"def scaled_chain({params}):\n{body}\n    return p0 + p{n_params - 1}\n",
+                    ns_scale,
+                )
+                fn_sc = ns_scale["scaled_chain"]
+                sc_entry = next(
+                    i.offset // 2 for i in dis.get_instructions(fn_sc) if i.opname == "RESUME"
+                )
+                sc_slots = [(raw_mod.DEOPT_I64, i + 1, 0, 0, None) for i in range(n_params)]
+                self.assertEqual(
+                    raw_mod._test_resume_frame(fn_sc, sc_entry, sc_slots, []),
+                    1 + n_stmts + n_params,
+                    f"scaled ({n_params}, {n_stmts}) resume mismatch",
+                )
+                measured_bytes.append(raw_mod._test_last_verifier_bytes())
+                bad_slots = list(sc_slots)
+                bad_slots[0] = (raw_mod.DEOPT_NULL, 0, 0, 0, None)
+                with self.assertRaises(
+                    ValueError,
+                    msg=f"scaled ({n_params}, {n_stmts}): missing unchecked p0 accepted",
+                ):
+                    raw_mod._test_resume_frame(fn_sc, sc_entry, bad_slots, [])
+        self.assertGreater(measured_bytes[0], 0)
+        r1 = measured_bytes[1] / measured_bytes[0]
+        r2 = measured_bytes[2] / measured_bytes[1]
+        self.assertLess(
+            r1,
+            2.1,
+            f"doubling (params, stmts) grew scratch quadratically: {measured_bytes} (ratio={r1:.3f})",
+        )
+        self.assertLess(
+            r2,
+            2.1,
+            f"doubling (params, stmts) grew scratch quadratically: {measured_bytes} (ratio={r2:.3f})",
+        )
+
+        # Definite-local intersection (not union!) before an UNCHECKED parameter load at a join.
+        def one_branch_restore(flag: bool, x: int) -> int:
+            if flag:
+                x = 7
+            return x + 1
+
+        def both_branches_restore(flag: bool, x: int) -> int:
+            if flag:
+                x = 7
+            else:
+                x = 9
+            acc = x * 3
+            acc = acc + x
+            return acc + 1
+
+        self.assertEqual(
+            sum(i.opname == "RETURN_VALUE" for i in dis.get_instructions(both_branches_restore)),
+            1,
+            "both_branches_restore must join before a single shared RETURN_VALUE",
+        )
+
+        unchecked_x_loads = [
+            i.opname
+            for i in dis.get_instructions(one_branch_restore)
+            if i.opname in ("LOAD_FAST", "LOAD_FAST_BORROW") and i.argval == "x"
+        ]
+        self.assertTrue(
+            unchecked_x_loads,
+            f"expected unchecked LOAD_FAST/LOAD_FAST_BORROW for parameter x, got {list(dis.get_instructions(one_branch_restore))}",
+        )
+        ob_entry = next(
+            i.offset // 2 for i in dis.get_instructions(one_branch_restore) if i.opname == "RESUME"
+        )
+        bb_entry = next(
+            i.offset // 2 for i in dis.get_instructions(both_branches_restore) if i.opname == "RESUME"
+        )
+        # Missing x at entry must fail even when flag=True selects the assigning branch (catches & -> |).
+        with self.assertRaises(
+            ValueError,
+            msg="one-branch local assignment accepted before unchecked join load (union instead of intersection)",
+        ):
+            raw_mod._test_resume_frame(
+                one_branch_restore,
+                ob_entry,
+                [(raw_mod.DEOPT_BOOL, 1, 0, 0, None), (raw_mod.DEOPT_NULL, 0, 0, 0, None)],
+                [],
+            )
+        # Valid when x is supplied at entry on both flag values, or assigned on both paths before join.
+        self.assertEqual(
+            raw_mod._test_resume_frame(
+                one_branch_restore,
+                ob_entry,
+                [(raw_mod.DEOPT_BOOL, 1, 0, 0, None), (raw_mod.DEOPT_I64, 3, 0, 0, None)],
+                [],
+            ),
+            8,
+        )
+        self.assertEqual(
+            raw_mod._test_resume_frame(
+                one_branch_restore,
+                ob_entry,
+                [(raw_mod.DEOPT_BOOL, 0, 0, 0, None), (raw_mod.DEOPT_I64, 3, 0, 0, None)],
+                [],
+            ),
+            4,
+        )
+        self.assertEqual(
+            raw_mod._test_resume_frame(
+                both_branches_restore,
+                bb_entry,
+                [
+                    (raw_mod.DEOPT_BOOL, 1, 0, 0, None),
+                    (raw_mod.DEOPT_NULL, 0, 0, 0, None),
+                    (raw_mod.DEOPT_NULL, 0, 0, 0, None),
+                ],
+                [],
+            ),
+            29,
+        )
+        self.assertEqual(
+            raw_mod._test_resume_frame(
+                both_branches_restore,
+                bb_entry,
+                [
+                    (raw_mod.DEOPT_BOOL, 0, 0, 0, None),
+                    (raw_mod.DEOPT_NULL, 0, 0, 0, None),
+                    (raw_mod.DEOPT_NULL, 0, 0, 0, None),
+                ],
+                [],
+            ),
+            37,
+        )
 
     def test_resume_verifier_oom_clean(self) -> None:
         import dis
@@ -723,6 +1352,23 @@ class TestLifecycleUaf(unittest.TestCase):
                     self.assertEqual(got, 42)
                     break
             self.assertEqual(oom_hits, 8, f"expected 8 verifier allocations faulted, got {oom_hits}")
+
+            def oom_kw_target(x: float, box: list[float]) -> float:
+                box.append(round(x, ndigits=1))
+                return box[-1]
+
+            kw_entry_pc = next(
+                i.offset // 2 for i in dis.get_instructions(oom_kw_target) if i.opname == "RESUME"
+            )
+            kw_box: list[float] = []
+            kw_locals = [
+                (raw_mod.DEOPT_F64, 0, 0, 0, None),
+                (raw_mod.DEOPT_BORROWED_OBJ, 0, 0, 0, kw_box),
+            ]
+            raw_mod._test_set_verifier_oom_nth(9)
+            with self.assertRaises(MemoryError):
+                raw_mod._test_resume_frame(oom_kw_target, kw_entry_pc, kw_locals, [])
+            raw_mod._test_set_verifier_oom_nth(0)
             marker.clear()
             self.assertEqual(
                 raw_mod._test_resume_frame(oom_target, entry_pc, valid_locals, []),

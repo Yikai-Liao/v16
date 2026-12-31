@@ -228,6 +228,7 @@ unsafe extern "C" {
         sp: u8,
     );
     safe fn v16_test_set_verifier_oom_nth(nth: u32);
+    safe fn v16_test_last_verifier_bytes() -> usize;
     fn v16_enter_fast(
         f: *mut PyObj,
         a: *const *mut PyObj,
@@ -712,6 +713,10 @@ pub fn enter_fast(
 
 pub fn set_verifier_oom_nth(nth: u32) {
     v16_test_set_verifier_oom_nth(nth);
+}
+
+pub fn last_verifier_bytes() -> usize {
+    v16_test_last_verifier_bytes()
 }
 
 pub fn hot_init(slow: SlowVcFn, libm: *const c_void) -> VectorcallFn {
