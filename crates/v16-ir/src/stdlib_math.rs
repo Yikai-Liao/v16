@@ -143,42 +143,29 @@ impl Math2 {
     }
 }
 
-#[inline(always)]
-fn py_hypot_finish(h: f64, err: f64, u: f64) -> f64 {
-    const MANT_MASK: u64 = 0x000f_ffff_ffff_ffff;
-    let hu = h * u;
-    let hb = h.to_bits();
-    if (hb & MANT_MASK) == 0 || (err.abs() - hu).abs() <= hu * 1e-6 {
-        return py_hypot_refine(h, err);
-    }
-    let inc = u64::from(err < -hu);
-    let dec = u64::from(err > hu);
-    f64::from_bits(hb.wrapping_add(inc).wrapping_sub(dec))
-}
-
 /// Computes CPython-compatible `hypot` using Borges, “Algorithm 1014: An Improved
 /// Algorithm for hypot(a, b),” ACM Transactions on Mathematical Software 46(4), 2020.
 ///
-/// The fast path avoids GPR input transfers (`fmov`), division, and data-dependent
-/// branches by overlapping `u_bits` extraction from `s` with `fsqrt` latency and
-/// applying a branchless ±1 ULP adjustment outside a 1e-6 near-midpoint band.
+/// The fast path uses a single unsigned magnitude range check, launches `sqrt(x*x + y*y)`
+/// immediately without pre-sorting or `fabs`, overlaps `r_ab` with `fsqrt` latency, and
+/// overlaps `0.5 / h` with residual evaluation before a single fused `fmsub`.
 #[inline(always)]
 pub fn py_hypot_f64(x: f64, y: f64) -> f64 {
-    const SMALL: f64 = f64::from_bits(0x23d0_0000_0000_0000); // 2^-450
-    const BIG: f64 = f64::from_bits(0x5f30_0000_0000_0000); // 2^500
-    let (ax, ay) = (x.abs(), y.abs());
-    let (a, b) = if ax >= ay { (ax, ay) } else { (ay, ax) };
-    if (SMALL..=BIG).contains(&a) && b >= 0.0 {
-        let (a_sq, b_sq) = (a * a, b * b);
-        let s = a.mul_add(a, b_sq);
+    const EXP_MIN: u64 = 0x23d0_0000_0000_0000; // 2^-450
+    const EXP_SPAN: u64 = 0x5f30_0000_0000_0000 - EXP_MIN; // [2^-450, 2^500)
+    let ux = x.to_bits() & 0x7fff_ffff_ffff_ffff;
+    let uy = y.to_bits() & 0x7fff_ffff_ffff_ffff;
+    let max_u = if ux >= uy { ux } else { uy };
+    if max_u.wrapping_sub(EXP_MIN) < EXP_SPAN {
+        let x_sq = x * x;
+        let y_sq = y * y;
+        let s = x_sq + y_sq;
         let h = s.sqrt();
-        // Overlap residual FMAs + u_bits extraction from s with fsqrt latency (ILP):
-        let u = f64::from_bits((((s.to_bits() >> 52) + 919) >> 1) << 52);
-        let a_lo = a.mul_add(a, -a_sq);
-        let b_lo = b.mul_add(b, -b_sq);
-        let r_ab = ((a_sq - s) + b_sq) + (a_lo + b_lo);
+        let (hi_sq, lo_sq) = if ux >= uy { (x_sq, y_sq) } else { (y_sq, x_sq) };
+        let r_ab = (lo_sq - (s - hi_sq)) + (x.mul_add(x, -x_sq) + y.mul_add(y, -y_sq));
+        let inv_2h = 0.5 / h;
         let err = h.mul_add(h, -s) - r_ab;
-        return py_hypot_finish(h, err, u);
+        return (-err).mul_add(inv_2h, h);
     }
     py_hypot_slow(x, y)
 }
@@ -194,33 +181,26 @@ fn sqr_err_dekker(a: f64, a_sq: f64) -> f64 {
 }
 
 /// Computes CPython-compatible `hypot` without hardware FMA (for baseline `x86_64`),
-/// using Veltkamp-Dekker exact squaring + Borges (2020) branchless ±1 ULP adjustment.
+/// using Veltkamp-Dekker exact squaring + Newton-Raphson residual refinement.
 #[inline(always)]
 pub fn py_hypot_f64_dekker(x: f64, y: f64) -> f64 {
-    const SMALL: f64 = f64::from_bits(0x23d0_0000_0000_0000); // 2^-450
-    const BIG: f64 = f64::from_bits(0x5f30_0000_0000_0000); // 2^500
-    let (ax, ay) = (x.abs(), y.abs());
-    let (a, b) = if ax >= ay { (ax, ay) } else { (ay, ax) };
-    if (SMALL..=BIG).contains(&a) && b >= 0.0 {
-        let (a_sq, b_sq) = (a * a, b * b);
-        let s = a_sq + b_sq;
+    const EXP_MIN: u64 = 0x23d0_0000_0000_0000; // 2^-450
+    const EXP_SPAN: u64 = 0x5f30_0000_0000_0000 - EXP_MIN; // [2^-450, 2^500)
+    let ux = x.to_bits() & 0x7fff_ffff_ffff_ffff;
+    let uy = y.to_bits() & 0x7fff_ffff_ffff_ffff;
+    let max_u = if ux >= uy { ux } else { uy };
+    if max_u.wrapping_sub(EXP_MIN) < EXP_SPAN {
+        let x_sq = x * x;
+        let y_sq = y * y;
+        let s = x_sq + y_sq;
         let h = s.sqrt();
-        let u = f64::from_bits((((s.to_bits() >> 52) + 919) >> 1) << 52);
-        let a_lo = sqr_err_dekker(a, a_sq);
-        let b_lo = sqr_err_dekker(b, b_sq);
-        let r_ab = (b_sq - (s - a_sq)) + (a_lo + b_lo);
+        let (hi_sq, lo_sq) = if ux >= uy { (x_sq, y_sq) } else { (y_sq, x_sq) };
+        let r_ab = (lo_sq - (s - hi_sq)) + (sqr_err_dekker(x, x_sq) + sqr_err_dekker(y, y_sq));
         let h_sq = h * h;
-        let h_lo = sqr_err_dekker(h, h_sq);
-        let err = ((h_sq - s) + h_lo) - r_ab;
-        return py_hypot_finish(h, err, u);
+        let err = ((h_sq - s) + sqr_err_dekker(h, h_sq)) - r_ab;
+        return h - err / (h + h);
     }
     py_hypot_slow(x, y)
-}
-
-#[cold]
-#[inline(never)]
-fn py_hypot_refine(h: f64, err: f64) -> f64 {
-    h - err / (2.0 * h)
 }
 
 #[cold]
