@@ -19,7 +19,9 @@ jobs:
   governance:
     permissions:
       contents: read
-    uses: Yikai-Liao/foundry/.github/workflows/governance.yml@acaf981d66fa571a19eafc53df8b1619063279ec
+    uses: Yikai-Liao/foundry/.github/workflows/governance.yml@aa52a320bfc3f887a387a5e1fe96ce64331a8be2
+    with:
+      foundry-ref: "aa52a320bfc3f887a387a5e1fe96ce64331a8be2"
 
   scope:
     runs-on: ubuntu-latest
@@ -210,10 +212,8 @@ jobs:
     if: github.event_name == 'pull_request' && needs.scope.outputs.run_bench == 'true'
     needs: [governance, scope]
     permissions:
-      contents: write
-      checks: write
-      pull-requests: write
-    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@acaf981d66fa571a19eafc53df8b1619063279ec
+      contents: read
+    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@aa52a320bfc3f887a387a5e1fe96ce64331a8be2
     with:
       runner: ubuntu-24.04-arm
       language: py315
@@ -221,15 +221,14 @@ jobs:
       python-version: "3.15"
       lane: py315
       apt-packages: util-linux
+      foundry-ref: "aa52a320bfc3f887a387a5e1fe96ce64331a8be2"
 
   pr-benchmarks-py315t:
     if: github.event_name == 'pull_request' && needs.scope.outputs.run_bench == 'true'
     needs: [governance, scope]
     permissions:
-      contents: write
-      checks: write
-      pull-requests: write
-    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@acaf981d66fa571a19eafc53df8b1619063279ec
+      contents: read
+    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@aa52a320bfc3f887a387a5e1fe96ce64331a8be2
     with:
       runner: ubuntu-24.04-arm
       language: py315t
@@ -237,13 +236,14 @@ jobs:
       python-version: "3.15t"
       lane: py315t
       apt-packages: util-linux
+      foundry-ref: "aa52a320bfc3f887a387a5e1fe96ce64331a8be2"
 
   main-benchmarks-py315:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [governance, scope]
     permissions:
       contents: write
-    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@acaf981d66fa571a19eafc53df8b1619063279ec
+    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@aa52a320bfc3f887a387a5e1fe96ce64331a8be2
     with:
       runner: ubuntu-24.04-arm
       language: py315
@@ -252,13 +252,14 @@ jobs:
       lane: py315
       namespace: py315
       apt-packages: util-linux
+      foundry-ref: "aa52a320bfc3f887a387a5e1fe96ce64331a8be2"
 
   main-benchmarks-py315t:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [governance, scope]
     permissions:
       contents: write
-    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@acaf981d66fa571a19eafc53df8b1619063279ec
+    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@aa52a320bfc3f887a387a5e1fe96ce64331a8be2
     with:
       runner: ubuntu-24.04-arm
       language: py315t
@@ -267,3 +268,4 @@ jobs:
       lane: py315t
       namespace: py315t
       apt-packages: util-linux
+      foundry-ref: "aa52a320bfc3f887a387a5e1fe96ce64331a8be2"

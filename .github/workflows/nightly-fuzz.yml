@@ -46,7 +46,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       active: ${{ steps.gate.outputs.active }}
-      base_seed: ${{ steps.gate.outputs.base-seed }}
+      base_seed: ${{ steps.seed.outputs.base_seed }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,10 +54,19 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github
       - id: gate
-        uses: ./.github/actions/check-activity
+        uses: Yikai-Liao/foundry/.github/actions/check-activity@aa52a320bfc3f887a387a5e1fe96ce64331a8be2
         with:
-          workflow-label: Nightly Fuzz
-          input-seed: ${{ github.event.inputs.seed }}
+          idle-days: "7"
+      - id: seed
+        if: steps.gate.outputs.active == 'true'
+        env:
+          INPUT_SEED: ${{ github.event.inputs.seed }}
+        run: |
+          if [ -n "$INPUT_SEED" ]; then
+            echo "base_seed=$INPUT_SEED" >> "$GITHUB_OUTPUT"
+          else
+            echo "base_seed=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+          fi
 
   nightly-fuzz:
     needs: [activity-gate]
