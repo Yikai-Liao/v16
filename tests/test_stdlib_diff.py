@@ -271,6 +271,19 @@ def _spawn_json(cmd: list[str], out_path: str | None, timeout: int) -> dict[str,
     except subprocess.TimeoutExpired:
         return {"rc": -999, "timed_out": True, "elapsed_s": float(timeout), "data": {}, "stderr": f"timeout>{timeout}s"}
 
+def _clean_native_kernels(kernels: dict[str, Any]) -> list[str]:
+    def _is_int_eq(val: Any, target: int) -> bool:
+        return type(val) is int and val == target
+
+    return [
+        k for k, v in kernels.items()
+        if v.get("compiled") is True
+        and type(v.get("native_ok_returns")) is int
+        and v["native_ok_returns"] > 0
+        and _is_int_eq(v.get("stock_fallbacks"), 0)
+        and _is_int_eq(v.get("deopt_exits"), 0)
+    ]
+
 def run_mode1() -> dict[str, Any]:
     sr, jr = _spawn_json([sys.executable, __file__, "--_worker", "stock"], None, 60), _spawn_json([sys.executable, __file__, "--_worker", "jit"], None, 60)
     if sr["rc"] or jr["rc"]:
@@ -280,8 +293,8 @@ def run_mode1() -> dict[str, Any]:
     failures = [f"{n}: mismatch\n  exp={stock['scenarios'][n]}\n  got={jit['scenarios'].get(n)}" for n, st in results.items() if st == "fail"]
     if jit["leaks"] and not stock["leaks"]: failures.append(f"refcount drift under v16: {jit['leaks']}")
     if not meta.get("v16_enabled"): failures.append("v16.is_enabled() became False during Mode 1")
-    compiled = [k for k, v in meta.get("kernels", {}).items() if v.get("compiled") and (v.get("native_ok_returns") or 0) > 0]
-    if not compiled: failures.append(f"No hot kernels compiled natively: {meta.get('kernels')}")
+    compiled = _clean_native_kernels(meta.get("kernels", {}))
+    if not compiled: failures.append(f"No clean native witness (compiled, native_ok_returns>0, stock_fallbacks==0, deopt_exits==0): {meta.get('kernels')}")
     return {"ok": not failures, "scenarios": results, "failures": failures, "kernels": meta.get("kernels", {}),
             "compiled_kernels": compiled, "stats": meta.get("stats", {}), "v16_enabled": meta.get("v16_enabled", False)}
 

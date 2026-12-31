@@ -62,11 +62,19 @@ jobs:
         env:
           INPUT_SEED: ${{ github.event.inputs.seed }}
         run: |
-          if [ -n "$INPUT_SEED" ]; then
-            echo "base_seed=$INPUT_SEED" >> "$GITHUB_OUTPUT"
-          else
-            echo "base_seed=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
-          fi
+          set -euo pipefail
+          BASE_SEED="$(python3 - << 'PY'
+          import os, re, time
+          raw = os.environ.get("INPUT_SEED", "").strip()
+          if not raw:
+              print(int(time.strftime("%Y%m%d", time.gmtime())))
+          elif re.fullmatch(r"[0-9]+", raw):
+              print(int(raw, 10))
+          else:
+              raise SystemExit(f"seed must be a non-negative base-10 integer, got {raw!r}")
+          PY
+          )"
+          echo "base_seed=${BASE_SEED}" >> "$GITHUB_OUTPUT"
 
   nightly-fuzz:
     needs: [activity-gate]

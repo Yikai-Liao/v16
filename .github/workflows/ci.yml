@@ -114,6 +114,7 @@ jobs:
           set -euo pipefail
           uv run --no-sync python tools/gate.py --lane quick --no-sync --skip-static
           env -u PYTHONPATH uv run --no-sync python tests/test_anticheat.py
+          env -u PYTHONPATH uv run --no-sync python tests/test_deopt_stress.py
           env -u PYTHONPATH uv run --no-sync python tests/test_stdlib_diff.py
           env -u PYTHONPATH uv run --no-sync python tests/test_diff_fuzzer.py --profiles all --count 250 --workers 4
 
