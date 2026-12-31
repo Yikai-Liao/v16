@@ -148,11 +148,14 @@ impl Math2 {
 ///
 /// The fast path uses a single unsigned magnitude range check, launches `sqrt(x*x + y*y)`
 /// immediately without pre-sorting or `fabs`, overlaps `r_ab` with `fsqrt` latency, and
-/// overlaps `0.5 / h` with residual evaluation before a single fused `fmsub`.
+/// overlaps `0.5 / h` with residual evaluation before a single fused `fmsub`. Exact
+/// power-of-two and near-midpoint ties delegate via tail call to `py_hypot_cpython`.
 #[inline(always)]
 pub fn py_hypot_f64(x: f64, y: f64) -> f64 {
     const EXP_MIN: u64 = 0x23d0_0000_0000_0000; // 2^-450
     const EXP_SPAN: u64 = 0x5f30_0000_0000_0000 - EXP_MIN; // [2^-450, 2^500)
+    const MANT_MASK: u64 = 0x000f_ffff_ffff_ffff;
+    const TOL_SCALE: f64 = f64::from_bits(0x3eb0_0000_0000_0000); // 2^-20
     let ux = x.to_bits() & 0x7fff_ffff_ffff_ffff;
     let uy = y.to_bits() & 0x7fff_ffff_ffff_ffff;
     let max_u = if ux >= uy { ux } else { uy };
@@ -162,12 +165,17 @@ pub fn py_hypot_f64(x: f64, y: f64) -> f64 {
         let s = x_sq + y_sq;
         let h = s.sqrt();
         let (hi_sq, lo_sq) = if ux >= uy { (x_sq, y_sq) } else { (y_sq, x_sq) };
+        let u = f64::from_bits((((s.to_bits() >> 52) + 919) >> 1) << 52);
         let r_ab = (lo_sq - (s - hi_sq)) + (x.mul_add(x, -x_sq) + y.mul_add(y, -y_sq));
         let inv_2h = 0.5 / h;
+        let hu = h * u;
         let err = h.mul_add(h, -s) - r_ab;
-        return (-err).mul_add(inv_2h, h);
+        let res = (-err).mul_add(inv_2h, h);
+        if (h.to_bits() & MANT_MASK) != 0 && (err.abs() - hu).abs() > hu * TOL_SCALE {
+            return res;
+        }
     }
-    py_hypot_slow(x, y)
+    py_hypot_cpython(x, y)
 }
 
 /// Veltkamp-Dekker exact squaring error `a * a - a_sq` without hardware FMA.
@@ -181,11 +189,14 @@ fn sqr_err_dekker(a: f64, a_sq: f64) -> f64 {
 }
 
 /// Computes CPython-compatible `hypot` without hardware FMA (for baseline `x86_64`),
-/// using Veltkamp-Dekker exact squaring + Newton-Raphson residual refinement.
+/// using Veltkamp-Dekker exact squaring + Newton-Raphson refinement and delegating
+/// power-of-two / near-midpoint ties to `py_hypot_cpython`.
 #[inline(always)]
 pub fn py_hypot_f64_dekker(x: f64, y: f64) -> f64 {
     const EXP_MIN: u64 = 0x23d0_0000_0000_0000; // 2^-450
     const EXP_SPAN: u64 = 0x5f30_0000_0000_0000 - EXP_MIN; // [2^-450, 2^500)
+    const MANT_MASK: u64 = 0x000f_ffff_ffff_ffff;
+    const TOL_SCALE: f64 = f64::from_bits(0x3eb0_0000_0000_0000); // 2^-20
     let ux = x.to_bits() & 0x7fff_ffff_ffff_ffff;
     let uy = y.to_bits() & 0x7fff_ffff_ffff_ffff;
     let max_u = if ux >= uy { ux } else { uy };
@@ -195,55 +206,76 @@ pub fn py_hypot_f64_dekker(x: f64, y: f64) -> f64 {
         let s = x_sq + y_sq;
         let h = s.sqrt();
         let (hi_sq, lo_sq) = if ux >= uy { (x_sq, y_sq) } else { (y_sq, x_sq) };
+        let u = f64::from_bits((((s.to_bits() >> 52) + 919) >> 1) << 52);
         let r_ab = (lo_sq - (s - hi_sq)) + (sqr_err_dekker(x, x_sq) + sqr_err_dekker(y, y_sq));
         let h_sq = h * h;
+        let hu = h * u;
         let err = ((h_sq - s) + sqr_err_dekker(h, h_sq)) - r_ab;
-        return h - err / (h + h);
+        let res = h - err / (h + h);
+        if (h.to_bits() & MANT_MASK) != 0 && (err.abs() - hu).abs() > hu * TOL_SCALE {
+            return res;
+        }
     }
-    py_hypot_slow(x, y)
+    py_hypot_cpython(x, y)
 }
 
+// Ref: CPython 3.15 (Modules/mathmodule.c:vector_norm) — lossless power-of-two scaled Neumaier + Dekker norm
 #[cold]
 #[inline(never)]
-fn py_hypot_slow(x: f64, y: f64) -> f64 {
-    const BIG: f64 = f64::from_bits(0x5f30_0000_0000_0000); // 2^500
-    const SMALL: f64 = f64::from_bits(0x23d0_0000_0000_0000); // 2^-450
-    const SCALE_UP: f64 = f64::from_bits(0x6570_0000_0000_0000); // 2^600
-    const SCALE_DOWN: f64 = f64::from_bits(0x1a70_0000_0000_0000); // 2^-600
-    const TINY_RATIO: f64 = f64::from_bits(0x3e40_0000_0000_0000); // 2^-27
-    let (mut a, mut b) = (x.abs(), y.abs());
-    if a.is_infinite() || b.is_infinite() {
+fn py_hypot_cpython(x: f64, y: f64) -> f64 {
+    let (ax, ay) = (x.abs(), y.abs());
+    if ax.is_infinite() || ay.is_infinite() {
         return f64::INFINITY;
     }
-    if a.is_nan() || b.is_nan() {
+    if ax.is_nan() || ay.is_nan() {
         return f64::NAN;
     }
-    if a < b {
-        std::mem::swap(&mut a, &mut b);
+    let max = if ax >= ay { ax } else { ay };
+    if max == 0.0 {
+        return 0.0;
     }
-    if b == 0.0 {
-        return a;
+    let exp_bits = max.to_bits() >> 52;
+    let (vx, vy, post_scale, exp_b) = if exp_bits == 0 {
+        const INV_DBL_MIN: f64 = f64::from_bits(0x7fd0_0000_0000_0000); // 2^1022
+        let (sx, sy) = (x * INV_DBL_MIN, y * INV_DBL_MIN);
+        let smax = if sx.abs() >= sy.abs() {
+            sx.abs()
+        } else {
+            sy.abs()
+        };
+        (sx, sy, f64::MIN_POSITIVE, smax.to_bits() >> 52)
+    } else {
+        (x, y, 1.0, exp_bits)
+    };
+    let scale = if exp_b <= 2044 {
+        f64::from_bits((2045 - exp_b) << 52)
+    } else if exp_b == 2045 {
+        f64::from_bits(0x0008_0000_0000_0000) // 2^-1023
+    } else {
+        f64::from_bits(0x0004_0000_0000_0000) // 2^-1024
+    };
+    let (mut csum, mut frac1, mut frac2) = (1.0_f64, 0.0_f64, 0.0_f64);
+    for raw in [vx, vy] {
+        let s = raw * scale;
+        let p_hi = s * s;
+        let p_lo = sqr_err_dekker(s, p_hi);
+        let sm_hi = csum + p_hi;
+        let sm_lo = (csum - sm_hi) + p_hi;
+        csum = sm_hi;
+        frac1 += p_lo;
+        frac2 += sm_lo;
     }
-    let mut scale = 1.0;
-    if a > BIG {
-        a *= SCALE_DOWN;
-        b *= SCALE_DOWN;
-        scale = SCALE_UP;
-    } else if a < SMALL {
-        a *= SCALE_UP;
-        b *= SCALE_UP;
-        scale = SCALE_DOWN;
-    }
-    if b <= a * TINY_RATIO {
-        return a * scale;
-    }
-    let (a_sq, b_sq) = (a * a, b * b);
-    let s = a_sq + b_sq;
-    let h = s.sqrt();
-    let r_ab = (b_sq - (s - a_sq)) + (sqr_err_dekker(a, a_sq) + sqr_err_dekker(b, b_sq));
-    let h_sq = h * h;
-    let err = ((h_sq - s) + sqr_err_dekker(h, h_sq)) - r_ab;
-    (h - err / (2.0 * h)) * scale
+    let h = ((csum - 1.0) + (frac1 + frac2)).sqrt();
+    let nh_sq = h * h;
+    let pr_hi = -nh_sq;
+    let pr_lo = -sqr_err_dekker(h, nh_sq);
+    let sm_hi = csum + pr_hi;
+    let sm_lo = (csum - sm_hi) + pr_hi;
+    csum = sm_hi;
+    frac1 += pr_lo;
+    frac2 += sm_lo;
+    let rem = (csum - 1.0) + (frac1 + frac2);
+    ((h + rem / (2.0 * h)) / scale) * post_scale
 }
 
 /// Exact CPython `math.pow(x, y)` returning `None` on domain or finite-overflow errors.
@@ -283,6 +315,23 @@ mod tests {
             assert_eq!(f(1.0, f64::from_bits(0x3e50_0000_0000_0000)), 1.0); // 2^-26
             assert_eq!(f(1.0, f64::from_bits(0x3e40_0000_0000_0000)), 1.0); // 2^-27
             assert_eq!(f(1.0, f64::from_bits(0x3ca0_0000_0000_0000)), 1.0); // 2^-53
+            // CPython 3.15 vector_norm midpoint-tie witnesses across fast & slow scales.
+            let u = f64::from_bits(0x3cb0_0000_0000_0000); // 2^-52
+            for scale in [
+                1.0,
+                f64::from_bits(0x5f30_0000_0000_0000), // 2^500 (slow-path boundary)
+                f64::from_bits(0x23d0_0000_0000_0000), // 2^-450 (small boundary)
+            ] {
+                let x1 = 289.0 / 256.0;
+                let y1 = 17.0 * f64::from_bits(0x3e10_0000_0000_0000); // 17 * 2^-30
+                assert_eq!(f(x1 * scale, y1 * scale).to_bits(), (x1 * scale).to_bits());
+                let x2 = 25.0 / 16.0;
+                let y2 = 5.0 * f64::from_bits(0x3e30_0000_0000_0000); // 5 * 2^-28
+                assert_eq!(
+                    f(x2 * scale, y2 * scale).to_bits(),
+                    ((x2 + u) * scale).to_bits()
+                );
+            }
             assert_eq!(
                 f(
                     f64::from_bits(0x4eae_2564_df60_4448),

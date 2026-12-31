@@ -807,6 +807,19 @@ class TestProtocolParity(unittest.TestCase):
                 (float("nan"), float("inf")),
                 (1.0, float("nan")),
                 (float("nan"), 1.0),
+                # Midpoint tie witnesses (y^2 == x * ulp(x)) across fast & slow scales.
+                *[
+                    (x * sc, y * sc)
+                    for x, y in ((289.0 / 256.0, 17.0 * 2.0**-30), (25.0 / 16.0, 5.0 * 2.0**-28))
+                    for sc in (1.0, 2.0**500, 2.0**-450, 2.0**-600, 2.0**-1022)
+                ],
+                *[
+                    (
+                        ((m * m) / float(1 << (2 * (m.bit_length() - 1)))),
+                        m * (2.0 ** (-26 - (m.bit_length() - 1))),
+                    )
+                    for m in range(16, 144)
+                ],
             ],
             "atan2": [
                 (0.0, 0.0),
@@ -855,6 +868,22 @@ class TestProtocolParity(unittest.TestCase):
                 label=f"MATH_CF.{name}",
             )
             assert_native_witness(self, cf_info, label=f"MATH_CF.{name}")
+        for idx, (hx, hy) in enumerate(
+            (
+                (289.0 / 256.0, 17.0 * 2.0**-30),
+                (25.0 / 16.0, 5.0 * 2.0**-28),
+                ((25.0 / 16.0) * 2.0**500, (5.0 * 2.0**-28) * 2.0**500),
+            )
+        ):
+            hcf_info = _diff_calls(
+                self,
+                f"def f_cf_hypot_tie_{idx}(z):\n    return math.hypot({hx!r}, {hy!r})\n",
+                f"f_cf_hypot_tie_{idx}",
+                lambda: [(0.25,), (0.5,), (1.25,), (-0.75,)],
+                {"math": math},
+                label=f"MATH_CF.hypot_tie_{idx}",
+            )
+            assert_native_witness(self, hcf_info, label=f"MATH_CF.hypot_tie_{idx}")
 
         for op_name, expr in (("truediv", "x / y"), ("floordiv", "x // y"), ("mod", "x % y")):
             arith_pairs = [
