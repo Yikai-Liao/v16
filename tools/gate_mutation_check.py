@@ -235,6 +235,7 @@ CLEAN_AGENTS_MD = """\
 ## Iron Laws
 
 - Live truth: verify native_ok_returns, stock_fallbacks, and deopt_exits.
+- Invariants over snapshots: never specialize on unguarded warmup samples.
 - PR-only workflow: never push directly to main.
 
 ## Local Gates
@@ -1360,6 +1361,17 @@ def _check_diff_mutations(tmp: Path) -> int:
             "AGENTS.md": CLEAN_AGENTS_MD.replace(
                 "- PR-only workflow: never push directly to main.",
                 "- Suggestions workflow: optionally push anywhere.",
+            )
+        },
+        expect_ok=False,
+        expect_tag="[charter]",
+    )
+    run_branch(
+        "invert-charter-warmup-obligation",
+        {
+            "AGENTS.md": CLEAN_AGENTS_MD.replace(
+                "never specialize on unguarded warmup samples",
+                "may specialize on unguarded warmup samples",
             )
         },
         expect_ok=False,

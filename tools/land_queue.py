@@ -216,6 +216,20 @@ def land_one_worktree(
         raise LandQueueError(f"[dirty-worktree] uncommitted or untracked files present in {wt}:\n{dirty}")
 
     orig_sha = _git_capture(wt, "rev-parse", "--verify", "HEAD^{commit}", env=git_env)
+    expected_remote_tip = ""
+    if push_pr:
+        ls_rem = _git_run(wt, "ls-remote", "--heads", remote, f"refs/heads/{branch}", env=git_env)
+        if ls_rem.returncode != 0:
+            raise LandQueueError(f"git ls-remote failed for {remote}/{branch}: {ls_rem.stderr.strip()}")
+        rem_tips = [ln.split()[0] for ln in ls_rem.stdout.splitlines() if ln.strip()]
+        if rem_tips:
+            expected_remote_tip = rem_tips[0]
+            anc = _git_run(wt, "merge-base", "--is-ancestor", expected_remote_tip, orig_sha, env=git_env)
+            if anc.returncode != 0:
+                raise LandQueueError(
+                    f"[remote-branch-ahead] {remote}/{branch} ({expected_remote_tip[:12]}) is not an ancestor of "
+                    f"local HEAD ({orig_sha[:12]}); integrate remote commits before --push-pr"
+                )
     tracking_ref = f"refs/remotes/{remote}/{base_branch}"
     if fetch:
         _git_capture(wt, "fetch", "--no-tags", remote, f"+refs/heads/{base_branch}:{tracking_ref}", env=git_env)
@@ -239,13 +253,7 @@ def land_one_worktree(
         wt, base_sha, rebased_sha, allow_trusted_governance=allow_trusted_governance, scratch=scratch_dir, git_env=git_env
     )
 
-    lease_arg = "--force-with-lease"
-    if push_pr:
-        ls_rem = _git_run(wt, "ls-remote", "--heads", remote, f"refs/heads/{branch}", env=git_env)
-        if ls_rem.returncode != 0:
-            raise LandQueueError(f"git ls-remote failed for {remote}/{branch}: {ls_rem.stderr.strip()}")
-        rem_tips = [ln.split()[0] for ln in ls_rem.stdout.splitlines() if ln.strip()]
-        lease_arg = f"--force-with-lease=refs/heads/{branch}:{rem_tips[0] if rem_tips else ''}"
+    lease_arg = f"--force-with-lease=refs/heads/{branch}:{expected_remote_tip}"
 
     run_env = dict(git_env if git_env is not None else os.environ)
     run_env.pop("PYTHONPATH", None)
@@ -406,7 +414,37 @@ def run_self_test(scratch_root: Path | None = None) -> int:
         with acquire_queue_lock(wt_b, non_blocking=True) as reacquired:
             if reacquired.common_git_dir != _common_git_dir(hub):
                 raise AssertionError("lock re-acquisition resolved wrong common_git_dir")
-    return 9
+
+        fake_bin = tmp / "bin"
+        fake_bin.mkdir()
+        fake_gh = fake_bin / "gh"
+        fake_gh.write_text('#!/bin/sh\necho \x27[{"number":1,"url":"https://example.invalid/pr/1"}]\x27\n', encoding="utf-8")
+        fake_gh.chmod(0o755)
+        push_env = dict(genv, PATH=f"{fake_bin}:{genv.get('PATH', '')}")
+        _git_capture(wt_a, "push", "-q", "origin", "HEAD:refs/heads/feat/slice-a", env=push_env)
+        commit_file(pub, "docs/advance.md", "# advance\n", "docs: advance main")
+        _git_capture(pub, "push", "-q", "origin", "main", env=push_env)
+        with acquire_queue_lock(hub, non_blocking=True) as tok:
+            res_push = land_one_worktree(wt_a, lock_token=tok, gate_commands=noop, push_pr=True, scratch=tmp, git_env=push_env)
+            if not res_push.pushed:
+                raise AssertionError("expected push_pr=True to push up-to-date branch")
+            rem_after = _git_capture(wt_a, "ls-remote", "--heads", "origin", "refs/heads/feat/slice-a", env=push_env).split()[0]
+            if rem_after != res_push.head_sha:
+                raise AssertionError(f"remote tip mismatch after push_pr: {rem_after} != {res_push.head_sha}")
+
+            collab = tmp / "collab"
+            subprocess.run(["git", "clone", "-q", "-b", "feat/slice-a", str(origin), str(collab)], env=push_env, check=True)
+            collab_sha = commit_file(collab, "crates/v16-ir/src/collab.rs", "// SPDX-License-Identifier: MIT\npub fn c() -> u32 { 9 }\n", "feat: collab commit")
+            _git_capture(collab, "push", "-q", "origin", "HEAD:refs/heads/feat/slice-a", env=push_env)
+            stale_local = _git_capture(wt_a, "rev-parse", "HEAD", env=push_env)
+            _expect_queue_err(
+                "[remote-branch-ahead]",
+                lambda: land_one_worktree(wt_a, lock_token=tok, gate_commands=noop, push_pr=True, scratch=tmp, git_env=push_env),
+            )
+            rem_still = _git_capture(wt_a, "ls-remote", "--heads", "origin", "refs/heads/feat/slice-a", env=push_env).split()[0]
+            if rem_still != collab_sha or _git_capture(wt_a, "rev-parse", "HEAD", env=push_env) != stale_local:
+                raise AssertionError("stale local branch mutated remote or local HEAD after [remote-branch-ahead]")
+    return 11
 
 
 def main(argv: list[str] | None = None) -> int:

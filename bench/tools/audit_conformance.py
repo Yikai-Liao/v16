@@ -171,15 +171,8 @@ def _index_flat_ssa(flat_ssa, label):
 
 
 def verify_hot_loop_zero_c_calls(snap, label):
-    """Ensure pure scalar compiled loops emit valid ssa_id attribution and zero smuggled C calls."""
+    """Ensure pure scalar compiled loops emit valid ssa_id attribution and strictly zero C/runtime calls."""
     ssa_by_id = _index_flat_ssa(snap.get('flat_ssa'), label)
-    allowed_call_ops = (
-        'SafepointPoll',
-        'safepoint_poll',
-        'deopt_continue',
-        'guard_pred',
-        'guard_epoch',
-    )
     for arch, call_re in CALL_INSN_BY_ARCH.items():
         asm_rows = (snap.get(arch) or {}).get('asm') or ()
         if not asm_rows:
@@ -204,10 +197,9 @@ def verify_hot_loop_zero_c_calls(snap, label):
                 raise AssertionError(
                     f'{label} ({arch}) emitted unattributed C call {text!r} (ssa_id={sid!r})'
                 )
-            if srow.get('op') not in allowed_call_ops:
-                raise AssertionError(
-                    f'{label} ({arch}) emitted smuggled C call {text!r} for SSA node {srow}'
-                )
+            raise AssertionError(
+                f'{label} ({arch}) emitted smuggled C call {text!r} for SSA node {srow}'
+            )
         if attributed == 0:
             raise AssertionError(
                 f'{label} ({arch}) asm rows missing valid ssa_id attribution across {len(asm_rows)} instructions'

@@ -1477,11 +1477,13 @@ def _audit_protocol_parity_diff(base_src: str, head_src: str) -> list[str]:
     return errs
 
 
-def _parse_charter_state(rel: str, src: str) -> tuple[dict[str, int], dict[str, int], set[str]]:
+def _parse_charter_state(rel: str, src: str) -> tuple[dict[str, int], dict[str, int], set[str], set[str]]:
     clean = re.sub(r"<!--[\s\S]*?-->", "", src)
     sec_nonempty: dict[str, int] = {}
     counts = {"iron_laws": 0, "p0": 0, "p1": 0, "cadence": 0}
     titles: set[str] = set()
+    obligations: set[str] = set()
+    req_secs = set(CHARTER_REQUIRED_SECTIONS.get(rel, ()))
     cur = ""
     bold_lead_re = re.compile(r"^-\s+\*\*([^*]+?)\*\*")
     colon_lead_re = re.compile(r"^-\s+([^:`\n]{3,48}):")
@@ -1501,6 +1503,8 @@ def _parse_charter_state(rel: str, src: str) -> tuple[dict[str, int], dict[str, 
             continue
         if cur:
             sec_nonempty[cur] = sec_nonempty.get(cur, 0) + 1
+        if cur in req_secs and raw.startswith("- "):
+            obligations.add(" ".join(raw.split()))
         if rel == "AGENTS.md" and cur == "## Iron Laws" and raw.startswith("- "):
             counts["iron_laws"] += 1
             if cm := colon_lead_re.match(raw):
@@ -1516,14 +1520,14 @@ def _parse_charter_state(rel: str, src: str) -> tuple[dict[str, int], dict[str, 
                         counts["p1"] += 1
                 else:
                     counts["cadence"] += 1
-    return sec_nonempty, counts, titles
+    return sec_nonempty, counts, titles, obligations
 
 
 def _audit_charter_diff(rel: str, base_src: str, head_src: str) -> list[str]:
     errs: list[str] = []
     req = CHARTER_REQUIRED_SECTIONS.get(rel, ())
-    b_sec, b_cnt, b_titles = _parse_charter_state(rel, base_src)
-    h_sec, h_cnt, h_titles = _parse_charter_state(rel, head_src)
+    b_sec, b_cnt, b_titles, b_obs = _parse_charter_state(rel, base_src)
+    h_sec, h_cnt, h_titles, h_obs = _parse_charter_state(rel, head_src)
     h_clean = re.sub(r"<!--[\s\S]*?-->", "", head_src)
     b_clean = re.sub(r"<!--[\s\S]*?-->", "", base_src)
     for sec in req:
@@ -1536,6 +1540,10 @@ def _audit_charter_diff(rel: str, base_src: str, head_src: str) -> list[str]:
             errs.append(f"[charter] shrunk {rel} {key} obligations ({b_val}->{h_cnt[key]})")
     if dropped_titles := sorted(b_titles - h_titles):
         errs.append(f"[charter] dropped/renamed obligation heading(s) in {rel}: {dropped_titles}")
+    if altered_obs := sorted(b_obs - h_obs):
+        errs.append(
+            f"[charter] modified/removed {len(altered_obs)} existing obligation(s) in {rel}: {altered_obs[0][:96]!r}"
+        )
     for anchor in CHARTER_REQUIRED_ANCHORS.get(rel, ()):
         if anchor in b_clean and anchor not in h_clean:
             errs.append(f"[charter] removed mandatory invariant anchor {anchor!r} from {rel}")

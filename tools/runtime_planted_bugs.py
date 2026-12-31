@@ -258,18 +258,23 @@ def _check_disasm_and_call_smuggling_mutations(base_snap: dict[str, Any]) -> int
         )
         passed += 1
 
-    # Positive conformance allowance vs strict pure-integer anticheat rejection for SafepointPoll call.
-    sp_snap = copy.deepcopy(base_snap)
-    sp_snap["arm64"]["asm"].append({"offset": 999, "py_line": 0, "ssa_id": safepoint_sid, "asm": "blr\tx16"})
-    audit_conformance.verify_hot_loop_zero_c_calls(sp_snap, "safepoint_call_allowed")
-    _expect_assertion(
-        "pure-scalar-rejects-any-call",
-        "emitted C/runtime call",
-        lambda: _check_pure_loop_zero_c_calls(
-            sp_snap["flat_ssa"], sp_snap["arm64"]["asm"], "pure_int_loop", "arm64"
-        ),
-    )
-    passed += 1
+    # Real SafepointPoll lowers via conditional branch to sp_lbl (no call/blr); any call attributed to it must fail closed.
+    for arch, insn in (("arm64", "blr\tx16"), ("x86_64", "call rax")):
+        sp_snap = copy.deepcopy(base_snap)
+        sp_snap[arch]["asm"].append({"offset": 999, "py_line": 0, "ssa_id": safepoint_sid, "asm": insn})
+        _expect_assertion(
+            f"smuggled-{arch}-safepoint-call/anticheat",
+            "emitted C/runtime call",
+            lambda s=sp_snap, a=arch: _check_pure_loop_zero_c_calls(
+                s["flat_ssa"], s[a]["asm"], f"safepoint_smuggle_{a}", a
+            ),
+        )
+        _expect_assertion(
+            f"smuggled-{arch}-safepoint-call/conformance",
+            "emitted smuggled C call",
+            lambda s=sp_snap, a=arch: audit_conformance.verify_hot_loop_zero_c_calls(s, f"safepoint_smuggle_{a}"),
+        )
+        passed += 1
     return passed
 
 
