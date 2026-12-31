@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! Bounded symbol and PC-to-source-location registry tied to `CodeUnit` lifecycle.
+// Ref: V8 CodeMap / Linux perf jitdump — half-open [start_pc, end_pc) predecessor binary search.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Maps one emitted machine-code offset to a source line and optional bytecode offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +36,8 @@ pub struct SymRecord {
 #[derive(Default)]
 struct SymState {
     next_id: u32,
-    live: BTreeMap<u32, SymRecord>,
+    by_start: BTreeMap<u64, Arc<SymRecord>>,
+    id_to_start: BTreeMap<u32, u64>,
 }
 
 /// Mutex-protected live symbol registry; entries are removed when their `CodeUnit` drops.
@@ -49,16 +51,29 @@ impl SymTable {
         Self::default()
     }
 
-    pub fn register(&self, start_pc: u64, end_pc: u64, spec: SymSpec) -> Option<u32> {
+    /// Register a non-overlapping half-open `[start_pc, end_pc)` symbol range.
+    pub fn register(&self, start_pc: u64, end_pc: u64, mut spec: SymSpec) -> Option<u32> {
         if start_pc == 0 || end_pc <= start_pc {
             return None;
         }
+        spec.pc_locs.sort_by_key(|l| l.code_offset);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, pred)) = st.by_start.range(..=start_pc).next_back()
+            && pred.end_pc > start_pc
+        {
+            return None;
+        }
+        if let Some((&succ_start, _)) = st.by_start.range(start_pc..).next()
+            && end_pc > succ_start
+        {
+            return None;
+        }
         let id = st.next_id.checked_add(1)?;
         st.next_id = id;
-        st.live.insert(
-            id,
-            SymRecord {
+        st.id_to_start.insert(id, start_pc);
+        st.by_start.insert(
+            start_pc,
+            Arc::new(SymRecord {
                 id,
                 start_pc,
                 end_pc,
@@ -66,7 +81,7 @@ impl SymTable {
                 name: spec.name,
                 filename: spec.filename,
                 pc_locs: spec.pc_locs,
-            },
+            }),
         );
         Some(id)
     }
@@ -76,14 +91,16 @@ impl SymTable {
             return;
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.live.remove(&id);
+        if let Some(start_pc) = st.id_to_start.remove(&id) {
+            st.by_start.remove(&start_pc);
+        }
     }
 
     pub fn live_count(&self) -> usize {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .live
+            .by_start
             .len()
     }
 
@@ -92,29 +109,30 @@ impl SymTable {
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .live
+            .by_start
             .values()
-            .cloned()
+            .map(|r| (**r).clone())
             .collect();
         recs.sort_by_key(|r| r.id);
         recs
     }
 
-    /// Resolve a runtime PC inside a currently live symbol record to its closest preceding `PcLoc`.
-    pub fn lookup_pc(&self, pc: u64) -> Option<(SymRecord, Option<PcLoc>)> {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let rec = st
-            .live
-            .values()
-            .find(|r| pc >= r.start_pc && pc < r.end_pc)?;
-        let off = u32::try_from(pc - rec.start_pc).ok()?;
-        let loc = rec
+    /// Resolve a runtime PC inside a currently live symbol record in `O(log N + log M)`.
+    pub fn lookup_pc(&self, pc: u64) -> Option<(Arc<SymRecord>, Option<PcLoc>)> {
+        let rec = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (_, found) = st.by_start.range(..=pc).next_back()?;
+            if pc >= found.end_pc {
+                return None;
+            }
+            Arc::clone(found)
+        };
+        let off = pc - rec.start_pc;
+        let idx = rec
             .pc_locs
-            .iter()
-            .filter(|l| l.code_offset <= off)
-            .max_by_key(|l| l.code_offset)
-            .copied();
-        Some((rec.clone(), loc))
+            .partition_point(|l| u64::from(l.code_offset) <= off);
+        let loc = idx.checked_sub(1).map(|i| rec.pc_locs[i]);
+        Some((rec, loc))
     }
 }
 
@@ -131,5 +149,44 @@ fn clock_monotonic_ns() -> u64 {
             .saturating_add(ts.tv_nsec as u64)
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sym_table_id_exhaustion() {
+        let tbl = SymTable::new();
+        tbl.state.lock().unwrap().next_id = u32::MAX - 1;
+        let last = tbl
+            .register(
+                0x2000,
+                0x2040,
+                SymSpec {
+                    name: "last_id".into(),
+                    filename: "t.py".into(),
+                    pc_locs: vec![],
+                },
+            )
+            .expect("u32::MAX succeeds");
+        assert_eq!(last, u32::MAX);
+        assert!(
+            tbl.register(
+                0x3000,
+                0x3040,
+                SymSpec {
+                    name: "overflow".into(),
+                    filename: "t.py".into(),
+                    pc_locs: vec![],
+                },
+            )
+            .is_none()
+        );
+        assert_eq!(tbl.live_count(), 1);
+        assert!(tbl.lookup_pc(0x3000).is_none());
+        tbl.unregister(last);
+        assert_eq!(tbl.live_count(), 0);
     }
 }
