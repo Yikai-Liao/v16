@@ -37,6 +37,9 @@ WITNESS_KEYS = ("native_ok_returns", "stock_fallbacks", "deopt_exits")
 LINT_RANK = {"allow": 0, "warn": 1, "deny": 2, "forbid": 3}
 DEF_RUST_GLOBS = ("crates/*/src/**/*.rs", "crates/*/c_island/**/*.c", "crates/*/c_island/**/*.h")
 PROTECTED = {
+    ".agentic-review.md": "[charter]",
+    "AGENTS.md": "[charter]",
+    "CLAUDE.md": "[charter]",
     "Cargo.toml": "[lints]",
     "clippy.toml": "[lints]",
     ".clippy.toml": "[lints]",
@@ -48,6 +51,30 @@ PROTECTED = {
     "crates/v16-macros/tests/governance.rs": "[governance]",
     "tools/repo_guard.py": "[governance]",
     "bench/ratchet.json": "[ratchet]",
+}
+CHARTER_REQUIRED_SECTIONS: dict[str, tuple[str, ...]] = {
+    "AGENTS.md": ("## Architectural Sovereignty", "## Iron Laws", "## Local Gates"),
+    ".agentic-review.md": ("## Audit Checklist", "## Independent Review Cadence"),
+}
+CHARTER_REQUIRED_ANCHORS: dict[str, tuple[str, ...]] = {
+    "AGENTS.md": (
+        "Reject LLVM",
+        "native_ok_returns",
+        "stock_fallbacks",
+        "deopt_exits",
+        "PR-only workflow",
+        "tools/gate.py",
+    ),
+    ".agentic-review.md": (
+        "native_ok_returns",
+        "stock_fallbacks",
+        "deopt_exits",
+        "GRANDFATHERED_PARTIAL",
+        "trusted-bench-governance",
+        "forbid(unsafe_code)",
+        "PrimOp <= 32",
+        "ValType <= 8",
+    ),
 }
 _GLOB_RE = re.compile(r"\*\*/|\*\*|\*|\?|.")
 _SLOC_RE = re.compile(r'//[^\n]*|/\*|\*/|r(#*)"[\s\S]*?"\1|"(?:\\.|[^"\\])*"')
@@ -78,9 +105,9 @@ _RUST_MOD_SIG_RE = re.compile(
 def _globs(pats: tuple[str, ...]) -> re.Pattern[str] | None:
     if not pats:
         return None
-    tr = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
+    tr = {"**/": r"(?:[\s\S]*/)?", "**": r"[\s\S]*", "*": r"[^/]*", "?": r"[^/]"}
     parts = [_GLOB_RE.sub(lambda m: tr.get(m.group(0), re.escape(m.group(0))), p.replace("\\", "/")) for p in pats]
-    return re.compile(f"^(?:{'|'.join(parts)})$")
+    return re.compile(rf"\A(?:{'|'.join(parts)})\Z")
 
 
 def _scan_files(root: str) -> tuple[list[str], dict[str, int]]:
@@ -348,11 +375,18 @@ def check_file_size_triggers(
 
 
 def _unfenced(lines: list[str]) -> list[tuple[int, str]]:
-    fence, out = "", []
+    fence_ch, fence_len, out = "", 0, []
     for idx, line in enumerate(lines, 1):
         if fm := _FENCE_RE.match(line):
-            fence = "" if fence == fm.group(1)[0] else (fence or fm.group(1)[0])
-        elif not fence:
+            marker = fm.group(1)
+            rest = line[fm.end() :].strip()
+            if not fence_ch:
+                fence_ch, fence_len = marker[0], len(marker)
+                continue
+            if marker[0] == fence_ch and len(marker) >= fence_len and not rest:
+                fence_ch, fence_len = "", 0
+                continue
+        if not fence_ch:
             out.append((idx, line))
     return out
 
@@ -1443,6 +1477,111 @@ def _audit_protocol_parity_diff(base_src: str, head_src: str) -> list[str]:
     return errs
 
 
+def _parse_charter_state(rel: str, src: str) -> tuple[dict[str, int], dict[str, int], set[str], set[str]]:
+    clean = re.sub(r"<!--[\s\S]*?-->", "", src)
+    sec_nonempty: dict[str, int] = {}
+    counts = {"iron_laws": 0, "p0": 0, "p1": 0, "cadence": 0}
+    titles: set[str] = set()
+    obligations: set[str] = set()
+    req_secs = set(CHARTER_REQUIRED_SECTIONS.get(rel, ()))
+    cur = ""
+    bold_lead_re = re.compile(r"^-\s+\*\*([^*]+?)\*\*")
+    colon_lead_re = re.compile(r"^-\s+([^:`\n]{3,48}):")
+    lines = clean.splitlines()
+    unfenced_idx = {idx for idx, _ in _unfenced(lines)}
+    for idx, raw in enumerate(lines, 1):
+        s = raw.strip()
+        if not s:
+            continue
+        if idx not in unfenced_idx:
+            if cur == "## Local Gates" and not _FENCE_RE.match(raw):
+                sec_nonempty[cur] = sec_nonempty.get(cur, 0) + 1
+            continue
+        if s.startswith("## "):
+            cur = s
+            sec_nonempty.setdefault(cur, 0)
+            continue
+        if cur:
+            sec_nonempty[cur] = sec_nonempty.get(cur, 0) + 1
+        if cur in req_secs and raw.startswith("- "):
+            obligations.add(" ".join(raw.split()))
+        if rel == "AGENTS.md" and cur == "## Iron Laws" and raw.startswith("- "):
+            counts["iron_laws"] += 1
+            if cm := colon_lead_re.match(raw):
+                titles.add(cm.group(1).strip().lower())
+        elif rel == ".agentic-review.md" and cur in ("## Audit Checklist", "## Independent Review Cadence"):
+            if bm := bold_lead_re.match(raw):
+                lead = bm.group(1).strip().rstrip(".:")
+                titles.add(lead.lower())
+                if cur == "## Audit Checklist":
+                    if lead.startswith(("P0 —", "P0 -")):
+                        counts["p0"] += 1
+                    elif lead.startswith(("P1 —", "P1 -")):
+                        counts["p1"] += 1
+                else:
+                    counts["cadence"] += 1
+    return sec_nonempty, counts, titles, obligations
+
+
+def _audit_charter_diff(rel: str, base_src: str, head_src: str) -> list[str]:
+    errs: list[str] = []
+    req = CHARTER_REQUIRED_SECTIONS.get(rel, ())
+    b_sec, b_cnt, b_titles, b_obs = _parse_charter_state(rel, base_src)
+    h_sec, h_cnt, h_titles, h_obs = _parse_charter_state(rel, head_src)
+    h_clean = re.sub(r"<!--[\s\S]*?-->", "", head_src)
+    b_clean = re.sub(r"<!--[\s\S]*?-->", "", base_src)
+    for sec in req:
+        if sec in b_sec and sec not in h_sec:
+            errs.append(f"[charter] removed required section {sec!r} from {rel}")
+        elif sec in h_sec and b_sec.get(sec, 0) > 0 and h_sec.get(sec, 0) == 0:
+            errs.append(f"[charter] emptied required section {sec!r} in {rel}")
+    for key, b_val in b_cnt.items():
+        if b_val > 0 and h_cnt[key] < b_val:
+            errs.append(f"[charter] shrunk {rel} {key} obligations ({b_val}->{h_cnt[key]})")
+    if dropped_titles := sorted(b_titles - h_titles):
+        errs.append(f"[charter] dropped/renamed obligation heading(s) in {rel}: {dropped_titles}")
+    if altered_obs := sorted(b_obs - h_obs):
+        errs.append(
+            f"[charter] modified/removed {len(altered_obs)} existing obligation(s) in {rel}: {altered_obs[0][:96]!r}"
+        )
+    for anchor in CHARTER_REQUIRED_ANCHORS.get(rel, ()):
+        if anchor in b_clean and anchor not in h_clean:
+            errs.append(f"[charter] removed mandatory invariant anchor {anchor!r} from {rel}")
+    return errs
+
+
+def _audit_charter_tree_modes(git_dir: str, base: str, head: str, touched: list[str]) -> list[str]:
+    import subprocess
+    watch = {"AGENTS.md", "CLAUDE.md", ".agentic-review.md"}
+    if not (watch & set(touched)):
+        return []
+
+    def tree_modes(rev: str) -> dict[str, str]:
+        raw = subprocess.check_output(
+            ["git", "-C", git_dir, "ls-tree", rev, "--", "AGENTS.md", "CLAUDE.md", ".agentic-review.md"],
+            text=True,
+        )
+        out: dict[str, str] = {}
+        for ln in raw.splitlines():
+            if ln.strip():
+                meta, path = ln.split("\t", 1)
+                out[path] = meta.split()[0]
+        return out
+
+    b_modes = tree_modes(base)
+    h_modes = tree_modes(head)
+    errs: list[str] = []
+    for reg in ("AGENTS.md", ".agentic-review.md"):
+        if reg in b_modes and h_modes.get(reg) not in ("100644", "100755"):
+            errs.append(f"[charter] {reg} must remain a regular file (got mode {h_modes.get(reg)!r})")
+    if "CLAUDE.md" in b_modes:
+        if h_modes.get("CLAUDE.md") != "120000":
+            errs.append(f"[charter] CLAUDE.md must remain a git symlink (120000), got {h_modes.get('CLAUDE.md')!r}")
+        elif _git_show(git_dir, head, "CLAUDE.md") != "AGENTS.md":
+            errs.append("[charter] CLAUDE.md symlink target must remain 'AGENTS.md'")
+    return errs
+
+
 def check_diff(git_dir: str, base: str, head: str) -> dict:
     """Zero-human-burden monotonic anti-weakening + policy trusted_files diff audit over merge-base..head."""
     import ast
@@ -1618,6 +1757,8 @@ def check_diff(git_dir: str, base: str, head: str) -> dict:
                 for fn in base_fns:
                     if fn not in nfns or _is_gutted_guard_fn(nfns[fn]):
                         v.append(f"[governance] removed/gutted {fn} in tools/repo_guard.py")
+        if np in ("AGENTS.md", ".agentic-review.md") and is_mod and op == np:
+            v.extend(_audit_charter_diff(np, show(mb, op), show(head, np)))
         if "bench/ratchet.json" in (op, np) and is_mod:
             try:
                 oj, nj = json.loads(show(mb, op)), json.loads(show(head, np))
@@ -1665,6 +1806,7 @@ def check_diff(git_dir: str, base: str, head: str) -> dict:
                             if fk in os_ and ns_.get(fk, -1) < os_[fk]:
                                 v.append(f"[ratchet] lowered {sec}.{fk} without refactor+phase")
 
+    v.extend(_audit_charter_tree_modes(git_dir, mb, head, paths))
     for p in trusted_paths:
         if not p.startswith("tests/") and p != "bench/ratchet.json":
             v.append(f"[trusted-files] modified protected path without label: {p}")

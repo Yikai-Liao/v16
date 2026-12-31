@@ -77,29 +77,88 @@ def _canonical(val: Any) -> Any:
     return (type(val).__name__, val)
 
 
-def _assert_zero_nop_dry_run(fn: Any, sample_args: tuple[Any, ...], label: str) -> dict[str, Any]:
+if str(REPO_ROOT / "bench" / "tools") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "bench" / "tools"))
+from asm_call_patterns import CALL_INSN_BY_ARCH as CALL_TEXT_BY_ARCH
+
+
+def _is_non_bool_uint(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _check_zero_nop_rows(rows: Any, label: str, arch: str) -> None:
+    if not rows:
+        raise AssertionError(f"{label} dry_run emitted empty ir_asm_map on {arch}")
+    for row in rows:
+        if not isinstance(row, dict) or "asm" not in row:
+            raise AssertionError(f"{label} ({arch}) ir_asm_map row missing 'asm' key: {row!r}")
+        asm = row["asm"]
+        if not isinstance(asm, str) or not asm.strip():
+            raise AssertionError(f"{label} ({arch}) ir_asm_map row has empty 'asm': {row!r}")
+        low = asm.strip().lower()
+        if NOP_TEXT_RE.search(low):
+            raise AssertionError(f"{label} ({arch}) emitted NOP instruction: {row!r}")
+        raw_hex = row.get("hex")
+        if isinstance(raw_hex, str):
+            norm = re.sub(r"[\s:]|0x", "", raw_hex.lower())
+            if norm in EXACT_NOP_HEX or norm.startswith("0f1f"):
+                raise AssertionError(f"{label} ({arch}) emitted NOP hex encoding: {row!r}")
+
+
+def _check_pure_loop_zero_c_calls(flat_ssa: Any, rows: Any, label: str, arch: str) -> None:
+    if not isinstance(flat_ssa, list) or not flat_ssa:
+        raise AssertionError(f"{label} ({arch}) dry_run emitted empty flat_ssa")
+    ssa_by_id: dict[int, dict[str, Any]] = {}
+    for ssa_row in flat_ssa:
+        if not isinstance(ssa_row, dict):
+            raise AssertionError(f"{label} ({arch}) malformed flat_ssa row: {ssa_row!r}")
+        sid_def = ssa_row.get("id")
+        op_def = ssa_row.get("op")
+        if not _is_non_bool_uint(sid_def) or not isinstance(op_def, str) or not op_def:
+            raise AssertionError(f"{label} ({arch}) invalid flat_ssa node: {ssa_row!r}")
+        if sid_def in ssa_by_id:
+            raise AssertionError(f"{label} ({arch}) duplicate flat_ssa id: {sid_def}")
+        ssa_by_id[sid_def] = ssa_row
+
+    call_re = CALL_TEXT_BY_ARCH[arch]
+    attributed = 0
+    for row in rows:
+        low = row["asm"].strip().lower()
+        if "ssa_id" in row:
+            sid = row.get("ssa_id")
+            if not _is_non_bool_uint(sid) or sid not in ssa_by_id:
+                raise AssertionError(
+                    f"{label} ({arch}) ir_asm_map row has invalid/dangling ssa_id={sid!r}: {row!r}"
+                )
+            srow: dict[str, Any] | None = ssa_by_id[sid]
+            attributed += 1
+        else:
+            sid = None
+            srow = None
+        if call_re.search(low):
+            raise AssertionError(
+                f"{label} ({arch}) pure scalar loop emitted C/runtime call {row['asm']!r} (ssa={srow!r}, ssa_id={sid!r})"
+            )
+    if attributed == 0:
+        raise AssertionError(f"{label} ({arch}) ir_asm_map missing valid ssa_id attribution")
+
+
+def _assert_zero_nop_dry_run(
+    fn: Any,
+    sample_args: tuple[Any, ...],
+    label: str,
+    *,
+    forbid_c_calls: bool = False,
+) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for arch in ("arm64", "x86_64"):
         dr = debug.dry_run(fn, sample_args, arch=arch)
         if dr.get("ok") is not True or dr.get("code_bytes", 0) <= 0:
             raise AssertionError(f"{label} dry_run failed on {arch}: {dr}")
         rows = dr.get("ir_asm_map")
-        if not rows:
-            raise AssertionError(f"{label} dry_run emitted empty ir_asm_map on {arch}")
-        for row in rows:
-            if not isinstance(row, dict) or "asm" not in row:
-                raise AssertionError(f"{label} ({arch}) ir_asm_map row missing 'asm' key: {row!r}")
-            asm = row["asm"]
-            if not isinstance(asm, str) or not asm.strip():
-                raise AssertionError(f"{label} ({arch}) ir_asm_map row has empty 'asm': {row!r}")
-            low = asm.strip().lower()
-            if NOP_TEXT_RE.search(low):
-                raise AssertionError(f"{label} ({arch}) emitted NOP instruction: {row!r}")
-            raw_hex = row.get("hex")
-            if isinstance(raw_hex, str):
-                norm = re.sub(r"[\s:]|0x", "", raw_hex.lower())
-                if norm in EXACT_NOP_HEX or norm.startswith("0f1f"):
-                    raise AssertionError(f"{label} ({arch}) emitted NOP hex encoding: {row!r}")
+        _check_zero_nop_rows(rows, label, arch)
+        if forbid_c_calls:
+            _check_pure_loop_zero_c_calls(dr.get("flat_ssa"), rows, label, arch)
         out[arch] = dr
     return out
 
@@ -277,7 +336,7 @@ class TestAntiCheatGates(unittest.TestCase):
         for label, fn in (("while_spin", while_fn), ("for_range_spin", for_fn)):
             for _ in range(4):
                 fn(64)
-            _assert_zero_nop_dry_run(fn, (64,), label)
+            _assert_zero_nop_dry_run(fn, (64,), label, forbid_c_calls=True)
             info = v16.inspect(fn)
             self.assertTrue(info["compiled"], label)
             prim_ir = info["prim_ir"]

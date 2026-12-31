@@ -3,7 +3,10 @@ schema = 1
 phase = "refactor"
 
 trusted_files = [
+  ".agentic-review.md",
   ".github/**",
+  "AGENTS.md",
+  "CLAUDE.md",
   "bench/**",
   "conformance/**",
   "policy.toml",

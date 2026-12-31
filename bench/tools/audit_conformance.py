@@ -141,24 +141,65 @@ def verify_dual_isa_zero_nop(debug_mod, fn, sample_args):
     return snap
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from asm_call_patterns import CALL_INSN_BY_ARCH
+
+
+def _is_non_bool_uint(val):
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _index_flat_ssa(flat_ssa, label):
+    if not isinstance(flat_ssa, list) or not flat_ssa:
+        raise AssertionError((label, 'empty_flat_ssa'))
+    ssa_by_id = {}
+    for row in flat_ssa:
+        if not isinstance(row, dict):
+            raise AssertionError((label, 'malformed_ssa_row', row))
+        sid = row.get('id')
+        op = row.get('op')
+        if not _is_non_bool_uint(sid) or not isinstance(op, str) or not op:
+            raise AssertionError((label, 'invalid_ssa_node', row))
+        if sid in ssa_by_id:
+            raise AssertionError((label, 'duplicate_ssa_id', sid))
+        ssa_by_id[sid] = row
+    return ssa_by_id
+
+
 def verify_hot_loop_zero_c_calls(snap, label):
-    """Ensure pure scalar compiled loops emit zero smuggled C helper call instructions."""
-    ssa_by_id = {
-        row['id']: row for row in snap['flat_ssa']
-        if isinstance(row, dict) and 'id' in row
-    }
-    allowed_call_ops = ('safepoint_poll', 'deopt_continue', 'guard_pred', 'guard_epoch')
-    for arch, call_pat in (('arm64', r'^(?:bl|blr)\b'), ('x86_64', r'^callq?\b')):
-        for row in snap[arch]['asm']:
+    """Ensure pure scalar compiled loops emit valid ssa_id attribution and strictly zero C/runtime calls."""
+    ssa_by_id = _index_flat_ssa(snap.get('flat_ssa'), label)
+    for arch, call_re in CALL_INSN_BY_ARCH.items():
+        asm_rows = (snap.get(arch) or {}).get('asm') or ()
+        if not asm_rows:
+            raise AssertionError((label, arch, 'empty_asm_rows'))
+        attributed = 0
+        for row in asm_rows:
             text = _require_asm_text(row, label, arch)
-            if not re.search(call_pat, text):
-                continue
+            has_sid = 'ssa_id' in row
             sid = row.get('ssa_id')
-            srow = ssa_by_id.get(sid)
-            if srow is not None and srow.get('op') not in allowed_call_ops:
+            if has_sid:
+                if not _is_non_bool_uint(sid) or sid not in ssa_by_id:
+                    raise AssertionError(
+                        f'{label} ({arch}) asm row has invalid/dangling ssa_id={sid!r}: {row!r}'
+                    )
+                srow = ssa_by_id[sid]
+                attributed += 1
+            else:
+                srow = None
+            if not call_re.search(text):
+                continue
+            if srow is None:
                 raise AssertionError(
-                    f'{label} ({arch}) emitted smuggled C call {text!r} for SSA node {srow}'
+                    f'{label} ({arch}) emitted unattributed C call {text!r} (ssa_id={sid!r})'
                 )
+            raise AssertionError(
+                f'{label} ({arch}) emitted smuggled C call {text!r} for SSA node {srow}'
+            )
+        if attributed == 0:
+            raise AssertionError(
+                f'{label} ({arch}) asm rows missing valid ssa_id attribution across {len(asm_rows)} instructions'
+            )
 
 
 def _check_async_monitoring_interrupt(v16, debug_mod, fn, label, run_n=80_000_000):

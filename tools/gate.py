@@ -92,6 +92,7 @@ def lane_pr(args: argparse.Namespace) -> None:
     py = _runtime_python(args.no_sync)
     _run([py, "tools/gate_mutation_check.py"], env=_clean_env({"PYO3_PYTHON": py}))
     py_env = _clean_env(unset_pythonpath=True)
+    _run([py, "tools/runtime_planted_bugs.py"], env=py_env)
     _run([py, "tests/test_anticheat.py"], env=py_env)
     _run([py, "tests/test_diff_fuzzer.py"], env=py_env)
     _run([py, "tests/test_diff_fuzzer.py", "--profiles", "all", "--count", "500", "--workers", "4"], env=py_env)
