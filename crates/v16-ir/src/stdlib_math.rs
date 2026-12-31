@@ -143,6 +143,15 @@ impl Math2 {
     }
 }
 
+#[inline(always)]
+fn hypot_midpoint_safe(s: f64, h: f64, err: f64) -> bool {
+    const MANT_MASK: u64 = 0x000f_ffff_ffff_ffff;
+    const TOL_SCALE: f64 = f64::from_bits(0x3eb0_0000_0000_0000); // 2^-20
+    let u = f64::from_bits((((s.to_bits() >> 52) + 919) >> 1) << 52);
+    let hu = h * u;
+    (h.to_bits() & MANT_MASK) != 0 && (err.abs() - hu).abs() > hu * TOL_SCALE
+}
+
 /// Computes CPython-compatible `hypot` using Borges, “Algorithm 1014: An Improved
 /// Algorithm for hypot(a, b),” ACM Transactions on Mathematical Software 46(4), 2020.
 ///
@@ -154,8 +163,6 @@ impl Math2 {
 pub fn py_hypot_f64(x: f64, y: f64) -> f64 {
     const EXP_MIN: u64 = 0x23d0_0000_0000_0000; // 2^-450
     const EXP_SPAN: u64 = 0x5f30_0000_0000_0000 - EXP_MIN; // [2^-450, 2^500)
-    const MANT_MASK: u64 = 0x000f_ffff_ffff_ffff;
-    const TOL_SCALE: f64 = f64::from_bits(0x3eb0_0000_0000_0000); // 2^-20
     let ux = x.to_bits() & 0x7fff_ffff_ffff_ffff;
     let uy = y.to_bits() & 0x7fff_ffff_ffff_ffff;
     let max_u = if ux >= uy { ux } else { uy };
@@ -165,13 +172,11 @@ pub fn py_hypot_f64(x: f64, y: f64) -> f64 {
         let s = x_sq + y_sq;
         let h = s.sqrt();
         let (hi_sq, lo_sq) = if ux >= uy { (x_sq, y_sq) } else { (y_sq, x_sq) };
-        let u = f64::from_bits((((s.to_bits() >> 52) + 919) >> 1) << 52);
         let r_ab = (lo_sq - (s - hi_sq)) + (x.mul_add(x, -x_sq) + y.mul_add(y, -y_sq));
         let inv_2h = 0.5 / h;
-        let hu = h * u;
         let err = h.mul_add(h, -s) - r_ab;
         let res = (-err).mul_add(inv_2h, h);
-        if (h.to_bits() & MANT_MASK) != 0 && (err.abs() - hu).abs() > hu * TOL_SCALE {
+        if hypot_midpoint_safe(s, h, err) {
             return res;
         }
     }
@@ -195,8 +200,6 @@ fn sqr_err_dekker(a: f64, a_sq: f64) -> f64 {
 pub fn py_hypot_f64_dekker(x: f64, y: f64) -> f64 {
     const EXP_MIN: u64 = 0x23d0_0000_0000_0000; // 2^-450
     const EXP_SPAN: u64 = 0x5f30_0000_0000_0000 - EXP_MIN; // [2^-450, 2^500)
-    const MANT_MASK: u64 = 0x000f_ffff_ffff_ffff;
-    const TOL_SCALE: f64 = f64::from_bits(0x3eb0_0000_0000_0000); // 2^-20
     let ux = x.to_bits() & 0x7fff_ffff_ffff_ffff;
     let uy = y.to_bits() & 0x7fff_ffff_ffff_ffff;
     let max_u = if ux >= uy { ux } else { uy };
@@ -206,13 +209,11 @@ pub fn py_hypot_f64_dekker(x: f64, y: f64) -> f64 {
         let s = x_sq + y_sq;
         let h = s.sqrt();
         let (hi_sq, lo_sq) = if ux >= uy { (x_sq, y_sq) } else { (y_sq, x_sq) };
-        let u = f64::from_bits((((s.to_bits() >> 52) + 919) >> 1) << 52);
         let r_ab = (lo_sq - (s - hi_sq)) + (sqr_err_dekker(x, x_sq) + sqr_err_dekker(y, y_sq));
         let h_sq = h * h;
-        let hu = h * u;
         let err = ((h_sq - s) + sqr_err_dekker(h, h_sq)) - r_ab;
         let res = h - err / (h + h);
-        if (h.to_bits() & MANT_MASK) != 0 && (err.abs() - hu).abs() > hu * TOL_SCALE {
+        if hypot_midpoint_safe(s, h, err) {
             return res;
         }
     }

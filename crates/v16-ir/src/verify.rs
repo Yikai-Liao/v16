@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cranelift_entity::EntityRef;
 
+use crate::algebra::{BinaryOp, UnaryOp};
 use crate::graph::{PrimGraph, Terminator};
 use crate::op::PrimOp;
 use crate::rep::{BlockId, InstId, ValType, ValueId};
@@ -313,17 +314,38 @@ pub fn guards_in_loops(graph: &PrimGraph) -> u64 {
     in_loop
         .iter()
         .enumerate()
-        .filter(|&(i, &inside)| {
-            inside
-                && match graph.blocks[BlockId::new(i)].term {
-                    Terminator::BranchIf {
-                        then_bb, else_bb, ..
-                    } => is_deopt(then_bb) || is_deopt(else_bb),
-                    Terminator::Deopt { .. } => true,
-                    Terminator::Jump { .. }
-                    | Terminator::Return(_)
-                    | Terminator::ReturnTuple(_) => false,
-                }
+        .filter(|&(_, &inside)| inside)
+        .map(|(i, _)| {
+            let blk = &graph.blocks[BlockId::new(i)];
+            let term_guard = match blk.term {
+                Terminator::BranchIf {
+                    then_bb, else_bb, ..
+                } => u64::from(is_deopt(then_bb) || is_deopt(else_bb)),
+                Terminator::Deopt { .. } => 1,
+                Terminator::Jump { .. } | Terminator::Return(_) | Terminator::ReturnTuple(_) => 0,
+            };
+            let math_guards = blk
+                .insts
+                .iter()
+                .filter(|&&iid| match graph.insts[iid].op {
+                    PrimOp::Unary {
+                        op: UnaryOp::Math(m),
+                        ..
+                    } => !m.is_pure(),
+                    PrimOp::Binary {
+                        op: BinaryOp::Math(m),
+                        ..
+                    } => !m.is_pure(),
+                    PrimOp::Param { .. }
+                    | PrimOp::Constant { .. }
+                    | PrimOp::Unary { .. }
+                    | PrimOp::Binary { .. }
+                    | PrimOp::Compare { .. }
+                    | PrimOp::Cast { .. }
+                    | PrimOp::SafepointPoll {} => false,
+                })
+                .count() as u64;
+            term_guard + math_guards
         })
-        .count() as u64
+        .sum()
 }
