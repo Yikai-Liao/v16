@@ -83,8 +83,16 @@ jobs:
     if: needs.scope.outputs.run_py == 'true'
     permissions:
       contents: read
-    name: Linux (x86_64, Python 3.15t free-threaded)
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: Linux (x86_64, Python 3.15t free-threaded)
+          - os: ubuntu-24.04-arm
+            name: Linux (ARM64, Python 3.15t free-threaded)
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -93,13 +101,15 @@ jobs:
         with:
           python-version: "3.15t"
           no-dev: "true"
-      - name: Run free-threaded quick and anti-cheat gates
+      - name: Run free-threaded quick, anti-cheat, stdlib, and fuzz gates
         env:
           V16_REQUIRE_FREE_THREADED: "1"
         run: |
           set -euo pipefail
           uv run --no-sync python tools/gate.py --lane quick --no-sync
           env -u PYTHONPATH uv run --no-sync python tests/test_anticheat.py
+          env -u PYTHONPATH uv run --no-sync python tests/test_stdlib_diff.py
+          env -u PYTHONPATH uv run --no-sync python tests/test_diff_fuzzer.py --profiles all --count 250 --workers 4
 
   rust-safety-gates:
     needs: [scope]
