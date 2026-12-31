@@ -671,6 +671,192 @@ class TestProtocolParity(unittest.TestCase):
                 native_count += 1
         assert_family_closure("CALL_DEPTH_PERTURB", native_count, len(CALL_CHAIN_DEPTHS))
 
+    def test_math_f64_dense_bitwise_and_constfold_parity(self) -> None:
+        """Generalized class detector: 0-ULP IEEE-754 bitwise parity across all 31 math ops,
+        f64 floor-div/mod/pow, and compile-time constant folding on non-dyadic & boundary grids.
+        """
+        non_dyadic_unit = tuple(-0.997 + i * (1.994 / 512.0) for i in range(513))
+        non_dyadic_pos = tuple((i + 1) * 0.000137 + (i % 7) * 0.0113 for i in range(512))
+        non_dyadic_signed = tuple(-12.345 + i * 0.0487 for i in range(512))
+        non_dyadic_acosh = tuple(1.0 + i * 0.0193 for i in range(512))
+        non_dyadic_log1p = tuple(-0.991 + i * 0.0237 for i in range(512))
+        pow2_neighbors = (
+            math.nextafter(1.0, 0.0),
+            1.0,
+            math.nextafter(1.0, 2.0),
+            math.nextafter(0.5, 0.0),
+            0.5,
+            math.nextafter(0.5, 1.0),
+        )
+
+        def _unary_grid(op: str) -> tuple[list[float], list[float]]:
+            if op in ("asin", "acos", "atanh"):
+                hot = list(non_dyadic_unit) + [-0.0, 0.0, 2.0**-53, -(2.0**-53), 2.0**-1022]
+                edge = [2.0**-1074, -(2.0**-1074), float("nan")]
+                if op != "atanh":
+                    hot += [-1.0, 1.0]
+                return hot, edge
+            if op == "acosh":
+                hot = list(non_dyadic_acosh) + [1.0, math.nextafter(1.0, 2.0), 1e10, 1e150]
+                return hot, [float("inf"), float("nan")]
+            if op in ("sqrt", "log", "log2", "log10"):
+                hot = list(non_dyadic_pos) + list(pow2_neighbors) + [
+                    2.0**-1074,
+                    2.0**-1022,
+                    2.0**-450,
+                    2.0**500,
+                    1e300,
+                ]
+                if op == "sqrt":
+                    hot += [0.0, -0.0]
+                return hot, [float("inf"), float("nan")]
+            if op == "log1p":
+                hot = list(non_dyadic_log1p) + [-0.0, 0.0, 2.0**-53, -(2.0**-53), 2.0**-1074, 1e100]
+                return hot, [float("inf"), float("nan")]
+            if op in ("exp", "exp2", "expm1", "sinh", "cosh"):
+                hot = list(-18.7 + i * 0.0731 for i in range(512)) + [
+                    -0.0,
+                    0.0,
+                    2.0**-53,
+                    -(2.0**-53),
+                    2.0**-1074,
+                    -700.0,
+                ]
+                return hot, [float("-inf"), float("nan")]
+            if op in ("floor", "ceil", "trunc"):
+                hot = list(non_dyadic_signed) + list(pow2_neighbors) + [
+                    -0.0,
+                    0.0,
+                    2.0**-1074,
+                    -(2.0**-1074),
+                    float(1 << 52),
+                    -float(1 << 52),
+                ]
+                return hot, [1e100, -1e100]
+            hot = list(non_dyadic_signed) + list(pow2_neighbors) + [
+                -0.0,
+                0.0,
+                2.0**-1074,
+                -(2.0**-1074),
+                2.0**-450,
+                2.0**500,
+            ]
+            return hot, [float("inf"), float("-inf"), float("nan")]
+
+        for name in MATH_F64_UNARY:
+            hot_vals, edge_vals = _unary_grid(name)
+            info = _diff_calls(
+                self,
+                f"def f_dense_{name}(x):\n    return math.{name}(x)\n",
+                f"f_dense_{name}",
+                lambda hv=hot_vals: [(x,) for x in hv],
+                {"math": math},
+                label=f"MATH_DENSE.{name}",
+            )
+            assert_native_witness(self, info, label=f"MATH_DENSE.{name}")
+            if edge_vals:
+                _diff_calls(
+                    self,
+                    f"def f_edge_{name}(x):\n    return math.{name}(x)\n",
+                    f"f_edge_{name}",
+                    lambda ev=edge_vals, w=hot_vals[0]: [(w,), (w,)] + [(x,) for x in ev],
+                    {"math": math},
+                    label=f"MATH_EDGE.{name}",
+                )
+            cval = hot_vals[7]
+            cf_info = _diff_calls(
+                self,
+                f"def f_cf_{name}(x):\n    return x + math.{name}({cval!r})\n",
+                f"f_cf_{name}",
+                lambda: [(0.25,), (0.5,), (1.25,), (-0.75,)],
+                {"math": math},
+                label=f"MATH_CF.{name}",
+            )
+            assert_native_witness(self, cf_info, label=f"MATH_CF.{name}")
+
+        bin_dense = [((i + 1) * 0.0001, 0.5) for i in range(512)] + [
+            ((i + 1) * 0.000137, 0.371 + (i % 19) * 0.073) for i in range(256)
+        ]
+        bin_edges: dict[str, list[tuple[float, float]]] = {
+            "hypot": [
+                (0.0, -0.0),
+                (-0.0, 0.0),
+                (0.6, 0.8),
+                (1.0, 2.0**-26),
+                (1.0, 2.0**-27),
+                (1.0, 2.0**-53),
+                (2.0**-450, 2.0**-476),
+                (2.0**-450, 2.0**-1074),
+                (2.0**-1074, 2.0**-1074),
+                (1e200, 1e200),
+                (1e-200, 1e-200),
+                (float("inf"), float("nan")),
+                (float("nan"), float("inf")),
+                (1.0, float("nan")),
+                (float("nan"), 1.0),
+            ],
+            "atan2": [
+                (0.0, 0.0),
+                (0.0, -0.0),
+                (-0.0, 0.0),
+                (-0.0, -0.0),
+                (float("inf"), float("inf")),
+                (float("-inf"), float("-inf")),
+                (1.0, float("nan")),
+            ],
+            "copysign": [
+                (0.0, -0.0),
+                (-0.0, 0.0),
+                (1.0, -0.0),
+                (float("inf"), -1.0),
+                (float("nan"), -1.0),
+            ],
+            "pow": [
+                (2.0, 0.0),
+                (0.0, 0.0),
+                (-2.0, 3.0),
+                (-2.0, -3.0),
+                (1.0, float("nan")),
+                (float("nan"), 0.0),
+                (float("inf"), 0.0),
+            ],
+        }
+        for name in MATH_F64_BINARY:
+            pairs = list(bin_dense) + bin_edges[name]
+            info = _diff_calls(
+                self,
+                f"def f_dense_{name}(x, y):\n    return math.{name}(x, y)\n",
+                f"f_dense_{name}",
+                lambda ps=pairs: ps,
+                {"math": math},
+                label=f"MATH_DENSE.{name}",
+            )
+            assert_native_witness(self, info, label=f"MATH_DENSE.{name}")
+            cx, cy = bin_dense[11]
+            cf_info = _diff_calls(
+                self,
+                f"def f_cf_{name}(z):\n    return z + math.{name}({cx!r}, {cy!r})\n",
+                f"f_cf_{name}",
+                lambda: [(0.25,), (0.5,), (1.25,), (-0.75,)],
+                {"math": math},
+                label=f"MATH_CF.{name}",
+            )
+            assert_native_witness(self, cf_info, label=f"MATH_CF.{name}")
+
+        for op_name, expr in (("truediv", "x / y"), ("floordiv", "x // y"), ("mod", "x % y")):
+            arith_pairs = [
+                (0.1 + i * 0.037, (0.07 + (i % 13) * 0.11) * (1.0 if i % 2 == 0 else -1.0))
+                for i in range(256)
+            ]
+            info = _diff_calls(
+                self,
+                f"def f_arith_{op_name}(x, y):\n    return {expr}\n",
+                f"f_arith_{op_name}",
+                lambda ps=arith_pairs: ps,
+                label=f"F64_ARITH_DENSE.{op_name}",
+            )
+            assert_native_witness(self, info, label=f"F64_ARITH_DENSE.{op_name}")
+
 
 if __name__ == "__main__":
     unittest.main()
