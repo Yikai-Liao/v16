@@ -32,14 +32,14 @@ assert v16.verify(add_scaled, sample_args=(1.5, 2.5))["ok"]
 print(v16.inspect(add_scaled))
 ```
 
-API: `enable`, `disable`, `is_enabled`, `disabled`, `inspect`, `stats`, `verify`. Diagnostics live in `v16.debug` (`snapshot`, `dry_run`, `prim_schema`, `compiled_units`, `top_bailouts`, `bisect_command`, `memory_report`). See [getting started](docs/guide/getting-started.md).
+API: `enable`, `disable`, `is_enabled`, `disabled`, `inspect`, `stats`, `verify`, plus diagnostics under `v16.debug`. See [getting started](docs/guide/getting-started.md) for the canonical API, `v16.debug` exports, CLI flags, and env vars.
 
 ## Benchmarks
 
 Catalogs and honest attribution: [`bench/py315/catalog.toml`](bench/py315/catalog.toml), [`bench/py315t/catalog.toml`](bench/py315t/catalog.toml), [`honest_leaderboard.py`](bench/tools/honest_leaderboard.py), and [benchmarking](docs/development/benchmarking.md).
 
-[![Main performance trend](https://raw.githubusercontent.com/Yikai-Liao/v16/benchmark-data/v16/preview.svg)](docs/development/benchmarking.md)
+[![Main performance trend](https://raw.githubusercontent.com/Yikai-Liao/v16/benchmark-data/_lanes/py315/_root/preview.svg)](docs/development/benchmarking.md)
 
 ## Docs
 
-See [docs/README.md](docs/README.md) for [semantics](conformance/semantics.md), [engine](docs/design/engine.md), [PrimIR](docs/proposals/prim-architecture/prim-ir-and-abi.md), [contributing](CONTRIBUTING.md), and [roadmap](ROADMAP.md). License: [MIT](LICENSE).
+See [docs/README.md](docs/README.md) for [semantics](conformance/semantics.md), [engine](docs/design/engine.md), [decisions](docs/design/decisions.md), [PrimIR](docs/proposals/prim-architecture/prim-ir-and-abi.md), [contributing](CONTRIBUTING.md), and [roadmap](ROADMAP.md). License: [MIT](LICENSE).

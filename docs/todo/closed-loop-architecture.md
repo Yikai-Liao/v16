@@ -2,7 +2,7 @@
 
 Single-owner design specification and slice execution contract for V16's bidirectional `JIT -> CPython Interpreter -> Re-Enter JIT` closed loop, Zero-NIH `pyo3 0.30.1` boundary, unified `3.15`/`3.15t` `seize 0.5.1` SMR, and orthogonal `PrimIR` convergence.
 
-Authorities for current baseline layout and runtime semantics remain [`docs/design/engine.md`](../design/engine.md), [`conformance/semantics.md`](../../conformance/semantics.md), and [`policy.toml`](../../policy.toml). Baseline Core Engine SLOC at `79881de` (includes landed `S2a`, PR #147): `10,374 / 12,000` (`stdlib_sloc = 331 / 500`, `max_unsafe_codepool = 22`, `max_unsafe_py = 60`).
+Authorities for current baseline layout, rejected constructions, and runtime semantics remain [`docs/design/engine.md`](../design/engine.md), [`docs/design/decisions.md`](../design/decisions.md), [`conformance/semantics.md`](../../conformance/semantics.md), and [`policy.toml`](../../policy.toml). Limits live in [`bench/ratchet.json`](../../bench/ratchet.json): Core SLOC is measured via `uv run python tools/repo_guard.py --sloc` and enforced by `uv run python tools/repo_guard.py` (`check_core_sloc_ceiling`), while `unsafe` ceilings are enforced by `cargo test -p v16-macros --test governance workspace_ast_and_cargo_dag_governance`.
 
 ## 1. Pillar 1 — Zero-NIH `pyo3 0.30.1` Boundary & Five-Duty C11 Island
 
@@ -65,37 +65,32 @@ Guided by *A Philosophy of Software Design* (deep modules, single authority per 
   - Upgrade native entry return to `#[repr(C)] struct JitOutcome { pub status: i64, pub ret0: u64 }` (16 bytes, 8-byte aligned; SysV x86-64 `(RAX, RDX)`, AAPCS64 `(x0, x1)`; `status == 0` ok, `status > 0` `DeoptSiteId(status - 1)`, `status == -1` raised exception) with entry-hoisted `Param` virtual registers so call-free scalar leaves omit unconditional `args`/`out_bits` stack spills.
   - Seal `VerifiedGraph` strictly **after** `optimize_graph` before `v16_codegen::compile_graph` consumes `&VerifiedGraph`, removing duplicate `verify_graph` and `guards_in_loops` runs.
 
-## 5. Rejected Alternatives Ledger
+## 5. Rejected Alternatives & Pinned Pitfalls
 
-| Decision Owner | Rejected Construction | Concrete Failure Mode / Binary Proof | Status & Reopen Condition |
-|---|---|---|---|
-| `v16-py` OSR (`dispatch.rs`) | Shadow-bytecode rewriting OSR bridge (~+1,050 SLOC) | Rewritten `PyCodeObject` with scratch locals exceeds live `co_framesize`, leaks synthetic `f_code` to debuggers/tracebacks, and conflicts with foreign-evaluator guards. | Settled; reopen only if a future CPython ABI removes PEP 669 `JUMP` local writeback. |
-| `v16-codepool` / `v16-py` SMR | CPython `_PyMem_FreeDelayed` for `CodeUnit` retirement | `nm -D libpython3.15{,t}.so.1.0` confirms `_PyMem_FreeDelayed` is unexported (breaks stock wheels), frees raw `void*` without Rust `Drop` (`munmap`/`.eh_frame`/`SymTable`), and ignores detached native helpers. | Settled; `seize 0.5.1` (`fast-barrier`) owns `RetiredBundle` lifetime. |
-| `v16-codepool` / `v16-py` SMR | Custom `fetch_add(1, Acquire)` / `SeqCst` / `sys_membarrier` sequence SMR (`Option B`/`C`) | `fetch_add(1, Acquire)` + `LDAR` lacks a StoreLoad barrier on ARM64 (UAF/SIGSEGV) and adds 2× `LOCK XADD` on x86_64; `Option C` pays mandatory `SeqCst` RMW; `Option B` duplicates `seize`'s OS barriers in custom `unsafe` against `max_unsafe_*` caps. | Settled; reopen `Option B` only if a flamegraph proves C→Rust `v16_smr_enter`/`leave` dominates `DirectHot256`. |
-| `v16-py` / `v16-ir` returns | External `RetSlot` + synthetic `I64` provenance tags (`PR #129`, +1,232 SLOC) | `(nan, nan)` or `(x, x)` across CFG joins/calls loses object aliasing (`is`) or underflows refcounts when optimizer folds `I64` tags. | Settled; superseded by `ValType::Obj` linear ownership. |
-| `v16-py` deopt (`py315.c`) | `PC=0` whole-function replay or runtime C11 bytecode/stack verifier (`PR #138`, +350 SLOC) | `PC=0` replay duplicates side effects (`lst.append(x); a / b`); C11 runtime walker duplicates `VerifiedGraph` and misparses TLBC inline-cache words and `CALL` `NULL` sentinels. | Settled; compiler-sealed `FrameState` table is sole continuation authority. |
-| `v16-py` hooks (`py315.c`) | Raw atomic `fn->vectorcall` write or outer `_PyEval_StopTheWorld` around `PyFunction_SetVectorcall` | Raw store skips specialization version invalidation and races `pycore_call.h` `memcpy` readers; outer STW deadlocks against `PyFunction_SetVectorcall`'s internal STW on `3.15t`. | Settled; call attached `PyFunction_SetVectorcall` outside V16 locks. |
+The permanent, anti-rot ledger of rejected constructions (shadow-bytecode OSR, `_PyMem_FreeDelayed`, custom `fetch_add(Acquire)`/`SeqCst`/`sys_membarrier` SMR, external `RetSlot` + `I64` tags, `PC=0` replay / C11 bytecode verifier, raw `fn->vectorcall` / outer STW, bit-packed `u32` fuel wrap) and pinned external pitfalls lives in [`docs/design/decisions.md`](../design/decisions.md) as single authority.
 
 ## 6. `arch-review-trigger[file-size]` Disposition (`> 600` Lines)
 
-| Production File | Baseline Lines | Structural Disposition (Zero Mechanical File Splitting) |
-|---|---:|---|
-| `crates/v16-codegen/src/x86.rs` | 723 | Target `< 600` after `S6`–`S7` by hoisting Python domain predicates to `PrimOp::Guard` and removing `out_bits` frame spills via `JitOutcome`. |
-| `crates/v16-codegen/src/a64.rs` | 721 | Target `< 600` after `S6`–`S7` via identical IR domain convergence and `(x0, x1)` `JitOutcome` return lowering. |
-| `crates/v16-py/src/island.rs` | 917 | Target `< 600` after `S3` by deleting 16 raw-pointer shims and `c_pow_status` in favor of direct `pyo3 0.30.1` `Borrowed`/`Bound`. |
-| `crates/v16-py/c_island/py315.c` | 978 | Target `< 600` after `S3`/`S5` by restricting strictly to the five `Py_BUILD_CORE` duties above plus `hot_cache.h`. |
-| `crates/v16-py/src/dispatch.rs` | 1,785 | Extract cohesive cold reporting authority `observe.rs` (`S4`) and unify GIL/`3.15t` dispatch + SMR (`S5`); re-audit remaining state machine after `S11`. |
-| `crates/v16-py/src/lifter.rs` | 1,464 | Delete 2-block guard diamonds (`S6`) and return shadow flow (`S9`); keep single bytecode lifting authority rather than splitting opcode tables. |
-| `crates/v16-codegen/src/ra.rs` | 688 | Retain as single cohesive `regalloc2` constraint, parallel-move, and stack-map authority; record documented deep-module exception if `>= 600` post-`S8`. |
+Live line counts are reported by `tools/repo_guard.py`; structural dispositions below target deep modules without mechanical file splitting:
+
+| Production File | Structural Disposition (Zero Mechanical File Splitting) |
+|---|---|
+| `crates/v16-codegen/src/x86.rs` | Target `< 600` after `S6`–`S7` by hoisting Python domain predicates to `PrimOp::Guard` and removing `out_bits` frame spills via `JitOutcome`. |
+| `crates/v16-codegen/src/a64.rs` | Target `< 600` after `S6`–`S7` via identical IR domain convergence and `(x0, x1)` `JitOutcome` return lowering. |
+| `crates/v16-py/src/island.rs` | Target `< 600` after `S3` by deleting 16 raw-pointer shims and `c_pow_status` in favor of direct `pyo3 0.30.1` `Borrowed`/`Bound`. |
+| `crates/v16-py/c_island/py315.c` | Target `< 600` after `S3`/`S5` by restricting strictly to the five `Py_BUILD_CORE` duties above plus `hot_cache.h`. |
+| `crates/v16-py/src/dispatch.rs` | Extract cohesive cold reporting authority `observe.rs` (`S4`) and unify GIL/`3.15t` dispatch + SMR (`S5`); re-audit remaining state machine after `S11`. |
+| `crates/v16-py/src/lifter.rs` | Delete 2-block guard diamonds (`S6`) and return shadow flow (`S9`); keep single bytecode lifting authority rather than splitting opcode tables. |
+| `crates/v16-codegen/src/ra.rs` | Retain as single cohesive `regalloc2` constraint, parallel-move, and stack-map authority; record documented deep-module exception if `>= 600` post-`S8`. |
 
 ## Single-Mechanism Vertical-Slice PR Plan
 
-Every slice replaces **one** mechanism or changes **one** causal contract against `origin/main` and obeys `[bench-isolation]`. **`S0` is a docs-only architecture contract validated by `tools/repo_guard.py` (`ok=True errors=0`); every executable slice `S1`–`S15` carries a live Python or supported-boundary witness.** Starting from `79881de` (`10,374 / 12,000`, including landed `S2a`), estimated remaining deltas sum to `+1,340` → projected **`~11,714 / 12,000`** (`~286` SLOC headroom):
+Every slice replaces **one** mechanism or changes **one** causal contract against `origin/main` and obeys `[bench-isolation]`. **`S0` is a docs-only architecture contract validated by `tools/repo_guard.py` (`ok=True errors=0`); every executable slice `S1`–`S15` carries a live Python or supported-boundary witness.** Measure live headroom via `uv run python tools/repo_guard.py --sloc` and verify cap enforcement via `uv run python tools/repo_guard.py` against `max_core_sloc = 12,000` in `bench/ratchet.json`. In execution order, `S2b`–`S4b` reclaim `~180` lines ahead of `S5` (`+210`), `S6`–`S7` reclaim `~150` lines after `S5`, and `S8`–`S12` add `+920` (net `+800` across `S2b`–`S12`, approaching the `12,000` ceiling). `S13`–`S15` add another `+465` (net `+1,265` across `S2b`–`S15`), projecting a `~450`-line shortfall above `12,000` unless reclaimed first. Per [`AGENTS.md`](../../AGENTS.md), do **not** raise `max_core_sloc` preemptively: reclaim Core SLOC ahead of `S13` by migrating inline `#[cfg(test)]` modules out of `crates/*/src/**` (e.g., `dispatch.rs`) into `crates/*/tests/` and applying global simplification across `S3`/`S6`/`S7`:
 
 | Slice | Single Causal Mechanism & Witness | Primary Touch Scope | Est. Core Delta |
 |---|---|---|---:|
-| **S0** | *(Docs-only; `repo_guard.py`)* Codify converged 5-pillar architecture, rejected ledger, and single-owner slice plan | `docs/README.md`, `docs/todo/**` | `0` |
-| **S1** | Ticket-reserved 1:1 `compile_fuel` <-> `V16_TRACE_COMPILES` bijection & budget-epoch recovery | `crates/v16-py/src/dispatch.rs`, `tests/test_cli.py` | `+75` |
+| **S0** | `[x]` Landed (`1c5ee51`, PR #146): Codify converged 5-pillar architecture and single-owner slice plan | `docs/README.md`, `docs/todo/**` | `0` *(actual)* |
+| **S1** | `[x]` Landed (`47caec0`, PR #148): `CompileBudget` (`Mutex<FuelState>` nonwrapping `u64` gen), per-sig watched-dep `CodeBytes` blocks, ordered `TraceOrder`, and 1:1 `compile_fuel` recovery | `crates/v16-py/src/dispatch.rs`, `tests/test_cli.py` | landed *(incl. inline `#[cfg(test)]`)* |
 | **S2a** | `[x]` Landed (`79881de`, PR #147): `O(log N)` half-open `[start_pc, end_pc)` `SymTable` lookup & overlap rejection | `crates/v16-codepool/src/sym_table.rs`, `crates/v16-codepool/tests/miri_metadata.rs` | `+53` *(actual)* |
 | **S2b** | Post-`optimize_graph` `VerifiedGraph` seal authority removing duplicate verification | `crates/v16-ir/src/verify.rs`, `crates/v16-codegen/src/lib.rs`, `crates/v16-py/src/{lifter,dispatch}.rs` | `-20` |
 | **S2c** | Wire live `SymSpec` registration into `CodePool::allocate` (`live_syms` parity) | `crates/v16-py/src/dispatch.rs`, `tests/test_cli.py` | `+20` |

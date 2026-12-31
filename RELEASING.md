@@ -6,7 +6,7 @@
 
 ## Checklist
 
-1. Confirm `.github/workflows/ci.yml` (`governance`, `scope`, `test`, `test-315t`, `ci-ok`, `pr-benchmarks-py315`, `pr-benchmarks-py315t`) and `.github/workflows/bench-governance-guard.yml` (`evaluate`) are green.
-2. Run `.venv/bin/python tools/repo_guard.py` and confirm `uv.lock` / `bun.lock` are current.
+1. Confirm `.github/workflows/ci.yml` (`governance`, `scope`, `test`, `test-315t`, `rust-safety-gates`, `rust-miri-strict-provenance`, `ci-ok`, `pr-benchmarks-py315`, `pr-benchmarks-py315t`) and `.github/workflows/bench-governance-guard.yml` (`evaluate`) are green.
+2. Run `uv run python tools/repo_guard.py` and confirm `Cargo.lock`, `uv.lock`, and `bun.lock` are current.
 3. Draft release notes citing paired verdicts for perf changes.
 4. Push an annotated tag (`git tag -a vX.Y.Z -F notes.md`). Never move published tags.
