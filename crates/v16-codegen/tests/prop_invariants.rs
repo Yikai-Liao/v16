@@ -52,17 +52,7 @@ fn compile_dual_deterministic(g: &PrimGraph, label: &str) -> [CompiledArtifact; 
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn assert_host_matches_oracle(
-    arts: &[CompiledArtifact; 2],
-    g: &PrimGraph,
-    args: &[Val],
-    label: &str,
-) {
-    let host = TargetArch::host().expect("supported 64-bit host");
-    let host_art = match host {
-        TargetArch::X86_64 => &arts[0],
-        TargetArch::AArch64 => &arts[1],
-    };
+fn run_host_unit(host_art: &CompiledArtifact, args: &[Val]) -> (i32, [u64; 8]) {
     let pool = CodePool::new();
     let unit = pool
         .allocate(host_art.code(), host_art.prologue_cfi().cloned(), None)
@@ -80,6 +70,23 @@ fn assert_host_matches_oracle(
     let f: extern "C" fn(*const u64, *const JitRuntime, *mut u64) -> i32 =
         unsafe { std::mem::transmute(unit.rx_ptr()) };
     let st = f(raw_args.as_ptr(), &rt, out_bits.as_mut_ptr());
+    (st, out_bits)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn check_host_oracle(
+    arts: &[CompiledArtifact; 2],
+    g: &PrimGraph,
+    args: &[Val],
+    label: &str,
+    allow_any_nan: bool,
+) {
+    let host = TargetArch::host().expect("supported 64-bit host");
+    let host_art = match host {
+        TargetArch::X86_64 => &arts[0],
+        TargetArch::AArch64 => &arts[1],
+    };
+    let (st, out_bits) = run_host_unit(host_art, args);
 
     match eval_reference(g, args, 10_000) {
         Ok(eval_val) => {
@@ -90,15 +97,17 @@ fn assert_host_matches_oracle(
             };
             for (i, exp) in expected.iter().enumerate() {
                 let got = Val::from_bits(exp.ty(), out_bits[i]);
-                match (*exp, got) {
-                    (Val::F64(e), Val::F64(a)) if e.is_nan() && a.is_nan() => {}
-                    _ => assert!(
-                        got.bit_eq(*exp),
-                        "{label}[{i}]: got={got:?} ({:#x}) exp={exp:?} ({:#x}) args={args:?}",
-                        out_bits[i],
-                        exp.to_bits()
-                    ),
+                let both_nan =
+                    matches!((*exp, got), (Val::F64(e), Val::F64(a)) if e.is_nan() && a.is_nan());
+                if allow_any_nan && both_nan {
+                    continue;
                 }
+                assert!(
+                    got.bit_eq(*exp),
+                    "{label}[{i}]: got={got:?} ({:#x}) exp={exp:?} ({:#x}) args={args:?}",
+                    out_bits[i],
+                    exp.to_bits()
+                );
             }
         }
         Err(EvalExit::Deopt(_)) => {
@@ -106,6 +115,16 @@ fn assert_host_matches_oracle(
         }
         Err(other) => panic!("{label}: unexpected eval_reference exit: {other:?}"),
     }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn assert_host_matches_oracle(
+    arts: &[CompiledArtifact; 2],
+    g: &PrimGraph,
+    args: &[Val],
+    label: &str,
+) {
+    check_host_oracle(arts, g, args, label, true);
 }
 
 #[test]
@@ -263,7 +282,7 @@ fn float_int_edge_const_both_isas() {
     );
     let lit_arts = compile_dual_deterministic(&lit_g, "edge_literals");
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    assert_host_matches_oracle(&lit_arts, &lit_g, &[], "edge_literals");
+    check_host_oracle(&lit_arts, &lit_g, &[], "edge_literals", false);
 
     // 2. Separate arithmetic + unary math boundary check.
     let mut g = PrimGraph::new(vec![ValType::I64, ValType::F64]);

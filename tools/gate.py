@@ -21,12 +21,14 @@ QUICK_PY_TESTS = (
     "tests/test_315t_races.py",
     "tests/test_offline_exporters.py",
     "tests/test_cli.py",
+    "tests/test_bench_worker.py",
 )
 WHEEL_PY_TESTS = (
     "tests/test_packaging.py",
     "tests/test_rust_slice1.py",
     "tests/test_anticheat.py",
     "tests/test_cli.py",
+    "tests/test_bench_worker.py",
 )
 
 
@@ -71,13 +73,21 @@ def _runtime_python(no_sync: bool) -> str:
     return str(venv_py) if venv_py.is_file() else sys.executable
 
 
-def lane_static(args: argparse.Namespace) -> None:
-    py_build = os.environ.get("PYO3_PYTHON") or _venv_python()
-    cargo_env = _clean_env({"PYO3_PYTHON": py_build})
+def _run_platform_agnostic_static() -> None:
     _run(["uv", "lock", "--check"])
     _run([sys.executable, "tools/repo_guard.py"])
     _run(["cargo", "fmt", "--all", "--", "--check"])
+
+
+def _run_clippy(cargo_env: dict[str, str]) -> None:
     _run(["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"], env=cargo_env)
+
+
+def lane_static(args: argparse.Namespace) -> None:
+    py_build = os.environ.get("PYO3_PYTHON") or _venv_python()
+    cargo_env = _clean_env({"PYO3_PYTHON": py_build})
+    _run_platform_agnostic_static()
+    _run_clippy(cargo_env)
     py = _runtime_python(args.no_sync)
     _run([py, "tools/gate_mutation_check.py"], env=_clean_env({"PYO3_PYTHON": py}))
 
@@ -86,10 +96,9 @@ def lane_quick(args: argparse.Namespace) -> None:
     py_build = os.environ.get("PYO3_PYTHON") or _venv_python()
     cargo_env = _clean_env({"PYO3_PYTHON": py_build})
     if not args.skip_static:
-        _run(["uv", "lock", "--check"])
-        _run([sys.executable, "tools/repo_guard.py"])
-        _run(["cargo", "fmt", "--all", "--", "--check"])
-        _run(["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"], env=cargo_env)
+        _run_platform_agnostic_static()
+    # Always lint platform-specific cfg branches (e.g. macOS/ARM64/3.15t), even with --skip-static.
+    _run_clippy(cargo_env)
     _run(["cargo", "test", "--workspace"], env=cargo_env)
     if not args.no_sync:
         _run(["uv", "sync", "--locked", "--reinstall-package", "v16"])
@@ -219,7 +228,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Single local == CI verification runner for V16")
     ap.add_argument("--lane", default="quick", choices=("static", "quick", "pr", "wheel", "cross", "fuzz", "stdlib", "miri", "asan"))
     ap.add_argument("--skip-bench", action="store_true", help="Skip benchmark scripts in the pr lane")
-    ap.add_argument("--skip-static", action="store_true", help="Skip platform-agnostic static/lint/mutation checks (run once in static lane)")
+    ap.add_argument("--skip-static", action="store_true", help="Skip platform-agnostic static/fmt/mutation checks (keep platform Clippy)")
     ap.add_argument("--no-sync", action="store_true", help="Skip uv sync --reinstall-package v16")
     args, extra = ap.parse_known_args(argv)
     if extra and extra[0] == "--":

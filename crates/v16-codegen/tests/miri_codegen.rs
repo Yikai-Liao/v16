@@ -78,5 +78,9 @@ fn aarch64_rejects_entry_pred() {
             args: vec![],
         },
     );
-    assert!(compile_graph(&g, TargetArch::AArch64).is_err());
+    let res = compile_graph(&g, TargetArch::AArch64);
+    assert!(
+        res.is_err(),
+        "expected AArch64 rejection of entry self-edge CFG, got {res:?}"
+    );
 }

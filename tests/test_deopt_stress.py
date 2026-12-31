@@ -7,6 +7,7 @@ import dis
 import gc
 import math
 import os
+import signal
 import struct
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import unittest
 
 import v16
 import v16.debug
+from _witness import assert_counter_deltas, assert_native_witness
 from v16 import _v16
 
 
@@ -31,11 +33,14 @@ def _bit_eq(a: object, b: object) -> bool:
     return a == b
 
 
-def _sum_sq(n: int) -> int:
-    acc = 0
-    for i in range(n):
-        acc += i * i
-    return acc
+def _make_sum_sq():
+    def _fn(n: int) -> int:
+        acc = 0
+        for i in range(n):
+            acc += i * i
+        return acc
+
+    return _fn
 
 
 def _float_pair(x: float, y: float) -> tuple[float, float]:
@@ -87,27 +92,95 @@ class TestForcedDeoptStress(unittest.TestCase):
         v16.debug.set_deopt_every(None)
         v16.disable()
 
+    def _assert_exact_int(self, got: object, want: int, context: str) -> None:
+        if type(got) is not int or got != want:
+            self.fail(
+                f"{context}: got={got!r} ({type(got).__name__}) != want={want!r} (int)"
+            )
+
     def test_deopt_cadence_exact_counts(self) -> None:
-        # Warm up so _sum_sq is compiled before toggling forced deopt.
-        self.assertEqual(_sum_sq(5), 30)
+        sum_sq = _make_sum_sq()
+        # Warm up so sum_sq is compiled before toggling forced deopt.
+        self._assert_exact_int(sum_sq(5), 30, "warmup sum_sq(5)")
+        assert_native_witness(self, v16.inspect(sum_sq), min_calls=1, label="warmup sum_sq")
         for cadence in (1, 3, 7):
-            before = v16.inspect(_sum_sq)
+            before = v16.inspect(sum_sq)
             v16.debug.set_deopt_every(cadence)
             total = 21
-            for k in range(total):
-                got = _sum_sq(k)
+            for idx in range(1, total + 1):
+                k = idx - 1
+                pre = v16.inspect(sum_sq)
+                got = sum_sq(k)
+                post = v16.inspect(sum_sq)
                 with v16.disabled():
-                    want = _sum_sq(k)
-                self.assertEqual(got, want)
-            after = v16.inspect(_sum_sq)
-            d_deopt = after["deopt_exits"] - before["deopt_exits"]
-            d_native = after["native_ok_returns"] - before["native_ok_returns"]
+                    want = sum_sq(k)
+                self._assert_exact_int(got, want, f"cadence={cadence} call={idx} k={k}")
+                expect_deopt = 1 if idx % cadence == 0 else 0
+                assert_counter_deltas(
+                    self,
+                    pre,
+                    post,
+                    native_ok_returns=1 - expect_deopt,
+                    deopt_exits=expect_deopt,
+                    stock_fallbacks=0,
+                    label=f"cadence={cadence} call={idx}",
+                )
+            after = v16.inspect(sum_sq)
             expected_deopts = total // cadence
-            self.assertEqual(d_deopt, expected_deopts, f"cadence={cadence}")
-            self.assertEqual(d_native, total - expected_deopts, f"cadence={cadence}")
+            assert_counter_deltas(
+                self,
+                before,
+                after,
+                deopt_exits=expected_deopts,
+                native_ok_returns=total - expected_deopts,
+                stock_fallbacks=0,
+                label=f"cadence={cadence} total",
+            )
+        # Resetting a partially consumed cadence must restart phase at tick 0 (call 3, not 1).
+        v16.debug.set_deopt_every(3)
+        for idx in (1, 2):
+            pre = v16.inspect(sum_sq)
+            want = (idx - 1) * idx * (2 * idx - 1) // 6
+            self._assert_exact_int(sum_sq(idx), want, f"pre-reset call={idx}")
+            assert_counter_deltas(
+                self,
+                pre,
+                v16.inspect(sum_sq),
+                native_ok_returns=1,
+                deopt_exits=0,
+                stock_fallbacks=0,
+                label=f"pre-reset call={idx}",
+            )
+        v16.debug.set_deopt_every(3)
+        for idx in (1, 2, 3):
+            pre = v16.inspect(sum_sq)
+            got = sum_sq(idx)
+            post = v16.inspect(sum_sq)
+            want = (idx - 1) * idx * (2 * idx - 1) // 6
+            self._assert_exact_int(got, want, f"post-reset call={idx}")
+            expect_deopt = 1 if idx == 3 else 0
+            assert_counter_deltas(
+                self,
+                pre,
+                post,
+                native_ok_returns=1 - expect_deopt,
+                deopt_exits=expect_deopt,
+                stock_fallbacks=0,
+                label=f"post-reset call={idx}",
+            )
 
     def test_deopt_float_edges_and_tuples(self) -> None:
-        self.assertTrue(_bit_eq(_float_pair(3.0, 4.0), (5.0, -1.0)))
+        warm_args = (3.0, 4.0)
+        warm_want = (5.0, -1.0)
+        warm_got = _float_pair(*warm_args)
+        self.assertTrue(
+            _bit_eq(warm_got, warm_want),
+            f"warmup mismatch for {warm_args}: got={warm_got!r} != want={warm_want!r}",
+        )
+        assert_native_witness(
+            self, v16.inspect(_float_pair), min_calls=1, label="warmup _float_pair"
+        )
+        before = v16.inspect(_float_pair)
         v16.debug.set_deopt_every(1)
         edges = [
             (-0.0, 0.0),
@@ -121,26 +194,87 @@ class TestForcedDeoptStress(unittest.TestCase):
             got = _float_pair(x, y)
             with v16.disabled():
                 want = _float_pair(x, y)
-            self.assertTrue(_bit_eq(got, want), f"mismatch for {(x, y)}: {got!r} != {want!r}")
+            self.assertTrue(
+                _bit_eq(got, want),
+                f"mismatch for {(x, y)}: got={got!r} != want={want!r}",
+            )
+        after = v16.inspect(_float_pair)
+        assert_counter_deltas(
+            self,
+            before,
+            after,
+            deopt_exits=len(edges),
+            native_ok_returns=0,
+            stock_fallbacks=0,
+            label="forced _float_pair",
+        )
+        self.assertGreater(after["native_ok_returns"], 0, f"expected native warmup: {after}")
+        self.assertGreater(after["deopt_exits"], 0, f"expected forced deopts: {after}")
 
     def test_deopt_exception_parity(self) -> None:
-        self.assertEqual(_div_checked(10, 2), 5)
+        self._assert_exact_int(_div_checked(10, 2), 5, "warmup _div_checked(10, 2)")
+        assert_native_witness(
+            self, v16.inspect(_div_checked), min_calls=1, label="warmup _div_checked"
+        )
         v16.debug.set_deopt_every(1)
-        self.assertEqual(_div_checked(9, 3), 3)
+        before_ok = v16.inspect(_div_checked)
+        self._assert_exact_int(_div_checked(9, 3), 3, "forced _div_checked(9, 3)")
+        after_ok = v16.inspect(_div_checked)
+        assert_counter_deltas(
+            self,
+            before_ok,
+            after_ok,
+            deopt_exits=1,
+            native_ok_returns=0,
+            stock_fallbacks=0,
+            label="forced _div_checked(9, 3)",
+        )
+        before_zero = v16.inspect(_div_checked)
         with self.assertRaises(ZeroDivisionError):
             _div_checked(9, 0)
+        after_zero = v16.inspect(_div_checked)
+        assert_counter_deltas(
+            self,
+            before_zero,
+            after_zero,
+            deopt_exits=1,
+            native_ok_returns=0,
+            stock_fallbacks=0,
+            label="forced _div_checked(9, 0)",
+        )
+        self.assertGreater(after_zero["native_ok_returns"], 0, f"expected native warmup: {after_zero}")
+        self.assertGreater(after_zero["deopt_exits"], 0, f"expected forced deopts: {after_zero}")
 
     def test_deopt_disable_restores_native(self) -> None:
-        self.assertEqual(_sum_sq(4), 14)
+        sum_sq = _make_sum_sq()
+        self._assert_exact_int(sum_sq(4), 14, "warmup sum_sq(4)")
+        assert_native_witness(self, v16.inspect(sum_sq), min_calls=1, label="warmup sum_sq")
+        before_force = v16.inspect(sum_sq)
         v16.debug.set_deopt_every(1)
-        self.assertEqual(_sum_sq(6), 55)
-        mid = v16.inspect(_sum_sq)
+        self._assert_exact_int(sum_sq(6), 55, "forced sum_sq(6)")
+        mid = v16.inspect(sum_sq)
+        assert_counter_deltas(
+            self,
+            before_force,
+            mid,
+            deopt_exits=1,
+            native_ok_returns=0,
+            stock_fallbacks=0,
+            label="forced single call",
+        )
         v16.debug.set_deopt_every(None)
-        for _ in range(5):
-            self.assertEqual(_sum_sq(6), 55)
-        end = v16.inspect(_sum_sq)
-        self.assertEqual(end["deopt_exits"], mid["deopt_exits"])
-        self.assertGreaterEqual(end["native_ok_returns"] - mid["native_ok_returns"], 5)
+        for idx in range(5):
+            self._assert_exact_int(sum_sq(6), 55, f"restored call={idx}")
+        end = v16.inspect(sum_sq)
+        assert_counter_deltas(
+            self,
+            mid,
+            end,
+            native_ok_returns=5,
+            deopt_exits=0,
+            stock_fallbacks=0,
+            label="disabled restore",
+        )
 
     def test_env_var_activates_forced_deopt(self) -> None:
         script = (
@@ -151,10 +285,16 @@ class TestForcedDeoptStress(unittest.TestCase):
             "    for i in range(n): s += i\n"
             "    return s\n"
             "out = [f(i) for i in range(10)]\n"
+            "want = [i * (i - 1) // 2 for i in range(10)]\n"
+            "if any(type(a) is not int or a != b for a, b in zip(out, want)):\n"
+            "    raise RuntimeError(f'parity mismatch: out={out!r} want={want!r}')\n"
             "info = v16.inspect(f)\n"
-            "assert out == [i * (i - 1) // 2 for i in range(10)], out\n"
-            "assert info['deopt_exits'] >= 4, info\n"
-            "assert info['native_ok_returns'] >= 4, info\n"
+            "if info.get('deopt_exits', 0) < 4:\n"
+            "    raise RuntimeError(f'expected deopt_exits >= 4 under V16_DEOPT_EVERY_N=2, got {info!r}')\n"
+            "if info.get('native_ok_returns', 0) < 4:\n"
+            "    raise RuntimeError(f'expected native_ok_returns >= 4 under V16_DEOPT_EVERY_N=2, got {info!r}')\n"
+            "if info.get('stock_fallbacks', -1) != 0:\n"
+            "    raise RuntimeError(f'expected stock_fallbacks == 0 under V16_DEOPT_EVERY_N=2, got {info!r}')\n"
         )
         env = dict(os.environ)
         env.pop("PYTHONPATH", None)
@@ -166,19 +306,25 @@ class TestForcedDeoptStress(unittest.TestCase):
             text=True,
             check=False,
         )
-        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.returncode, 0, f"stderr={res.stderr}\nstdout={res.stdout}")
 
     def test_deopt_multithread_parity(self) -> None:
-        self.assertEqual(_sum_sq(5), 30)
+        sum_sq = _make_sum_sq()
+        self._assert_exact_int(sum_sq(5), 30, "warmup sum_sq(5)")
+        assert_native_witness(self, v16.inspect(sum_sq), min_calls=1, label="warmup sum_sq")
+        expected = tuple((k, (k - 1) * k * (2 * k - 1) // 6) for k in range(30))
+        before = v16.inspect(sum_sq)
         v16.debug.set_deopt_every(3)
         errors: list[BaseException] = []
 
         def worker() -> None:
             try:
-                for k in range(30):
-                    want = (k - 1) * k * (2 * k - 1) // 6
-                    if _sum_sq(k) != want:
-                        raise AssertionError(f"mismatch for {k}")
+                for k, want in expected:
+                    got = sum_sq(k)
+                    if type(got) is not int or got != want:
+                        raise AssertionError(
+                            f"k={k}: got={got!r} ({type(got).__name__}) != want={want!r} (int)"
+                        )
             except BaseException as exc:
                 errors.append(exc)
 
@@ -188,7 +334,99 @@ class TestForcedDeoptStress(unittest.TestCase):
         for th in threads:
             th.join()
         self.assertEqual(errors, [])
-        self.assertGreater(v16.inspect(_sum_sq)["deopt_exits"], 0)
+        after = v16.inspect(sum_sq)
+        assert_counter_deltas(
+            self,
+            before,
+            after,
+            deopt_exits=40,
+            native_ok_returns=80,
+            stock_fallbacks=0,
+            label="multithread sum_sq",
+        )
+
+    def test_deopt_preserves_safepoint(self) -> None:
+        if not (hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer")):
+            self.skipTest("SIGALRM/setitimer unavailable")
+
+        def spin_sum(n: int, bias: int) -> int:
+            acc = bias
+            for i in range(n):
+                acc += i ^ 7
+            return acc
+
+        self._assert_exact_int(
+            spin_sum(32, 5), 5 + sum(i ^ 7 for i in range(32)), "warmup spin_sum"
+        )
+        assert_native_witness(self, v16.inspect(spin_sum), min_calls=1, label="warmup spin_sum")
+        n_iters = 6_000_000
+        with v16.disabled():
+            expected = spin_sum(n_iters, 11)
+
+        prev_handler = signal.getsignal(signal.SIGALRM)
+        fired = [0]
+        in_handler: list[dict[str, object]] = []
+        pre_snap: dict[str, object] | None = None
+        post_snap: dict[str, object] | None = None
+        try:
+            def on_alrm(_signum: int, _frame: object) -> None:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                fired[0] += 1
+                in_handler.append(v16.inspect(spin_sum))
+
+            signal.signal(signal.SIGALRM, on_alrm)
+            v16.debug.set_deopt_every(1)
+            for _ in range(8):
+                fired_before = fired[0]
+                in_handler.clear()
+                pre = v16.inspect(spin_sum)
+                signal.setitimer(signal.ITIMER_REAL, 0.0005)
+                got = spin_sum(n_iters, 11)
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                post = v16.inspect(spin_sum)
+                self._assert_exact_int(got, expected, "safepoint spin_sum")
+                if fired[0] > fired_before:
+                    pre_snap, post_snap = pre, post
+                    break
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, prev_handler)
+        self.assertIsNotNone(post_snap, f"SIGALRM never interrupted spin_sum (fired={fired[0]})")
+        assert pre_snap is not None and post_snap is not None
+        self.assertTrue(in_handler, f"SIGALRM handler did not record inspect snapshot: pre={pre_snap} post={post_snap}")
+        mid_snap = in_handler[0]
+        pre_cuts = int(pre_snap["compile_metrics"]["cutpoint_hits"])
+        mid_cuts = int(mid_snap["compile_metrics"]["cutpoint_hits"])
+        post_cuts = int(post_snap["compile_metrics"]["cutpoint_hits"])
+        self.assertGreaterEqual(
+            mid_cuts - pre_cuts,
+            1,
+            f"expected native cutpoint before handler ran (not direct stock fallback): "
+            f"pre={pre_snap} mid={mid_snap} post={post_snap}",
+        )
+        assert_counter_deltas(
+            self,
+            pre_snap,
+            mid_snap,
+            native_ok_returns=0,
+            deopt_exits=0,
+            stock_fallbacks=0,
+            label="inside SIGALRM handler",
+        )
+        self.assertGreaterEqual(
+            post_cuts - pre_cuts,
+            1,
+            f"expected cutpoint_hits delta >= 1 after safepoint: pre={pre_snap} post={post_snap}",
+        )
+        assert_counter_deltas(
+            self,
+            pre_snap,
+            post_snap,
+            native_ok_returns=0,
+            deopt_exits=0,
+            stock_fallbacks=1,
+            label="forced tick on SIGALRM safepoint",
+        )
 
 
 class TestResumeFrameStress(unittest.TestCase):
