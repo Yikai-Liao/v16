@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Hot `vectorcall` auto-dispatch, CPython function/dict watchers, and per-function telemetry.
 
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::ptr;
@@ -62,11 +63,36 @@ fn val_type_tag(ty: ValType) -> u8 {
 }
 
 /// Length-bearing signature key with 32 inline 2-bit tags and arbitrary overflow tags.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Eq, Default)]
+#[cfg_attr(not(test), derive(PartialEq, Hash))]
 pub struct SigKey {
     arity: u16,
     inline_tags: u64,
     overflow: Option<Box<[ValType]>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SIG_EQ_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl PartialEq for SigKey {
+    fn eq(&self, other: &Self) -> bool {
+        SIG_EQ_CALLS.with(|c| c.set(c.get() + 1));
+        self.arity == other.arity
+            && self.inline_tags == other.inline_tags
+            && self.overflow == other.overflow
+    }
+}
+
+#[cfg(test)]
+impl std::hash::Hash for SigKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.arity.hash(state);
+        self.inline_tags.hash(state);
+        self.overflow.hash(state);
+    }
 }
 
 impl SigKey {
@@ -249,6 +275,31 @@ pub fn init() {
 
 struct VerifyToken(usize, VectorcallFn, bool, bool);
 
+#[derive(Clone)]
+pub enum BudgetBlock {
+    Fuel(u64),
+    CodeBytes(SigKey, u64, Vec<(Arc<WatchedEpoch>, u64)>),
+}
+
+impl std::fmt::Debug for BudgetBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fuel(ep) => write!(f, "Fuel({ep})"),
+            Self::CodeBytes(sig, ep, deps) => {
+                write!(f, "CodeBytes({sig:?}, ep={ep}, deps={})", deps.len())
+            }
+        }
+    }
+}
+
+enum InstallOutcome {
+    Existing(Arc<CompiledFn>),
+    Installed(Arc<CompiledFn>),
+    Blocked(BudgetBlock),
+    StaleEpochs,
+    Skipped,
+}
+
 #[derive(Default)]
 pub struct FnRecord {
     pub fn_id: u64,
@@ -257,6 +308,9 @@ pub struct FnRecord {
     pub specs: Vec<Arc<CompiledFn>>,
     pub rejected_sigs: Vec<SigKey>,
     pub blocked_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
+    pub blocked_fuel_epoch: Option<u64>,
+    pub blocked_size_epoch: u64,
+    pub blocked_size_sigs: FlatMap<SigKey, Vec<(Arc<WatchedEpoch>, u64)>>,
     pub uncompilable: bool,
     pub unsupported_misses: u8,
     pub verify_depth: u32,
@@ -269,6 +323,116 @@ pub struct FnRecord {
 impl FnRecord {
     fn is_blocked(&self) -> bool {
         !self.blocked_epochs.is_empty() && epochs_valid(&self.blocked_epochs)
+    }
+
+    fn is_fuel_blocked(&self, budget: &CompileBudget) -> bool {
+        self.blocked_fuel_epoch
+            .is_some_and(|ep| ep == budget.fuel_wake_epoch())
+    }
+
+    fn is_size_blocked(&self, budget: &CompileBudget, sig: &SigKey) -> bool {
+        self.blocked_size_epoch == budget.bytes_epoch()
+            && self
+                .blocked_size_sigs
+                .get(sig)
+                .is_some_and(|deps| epochs_valid(deps))
+    }
+
+    fn should_compile_sig(&self, budget: &CompileBudget, sig: &SigKey) -> bool {
+        !self.is_blocked()
+            && !self.is_fuel_blocked(budget)
+            && !self.is_size_blocked(budget, sig)
+            && !self.rejected_sigs.contains(sig)
+            && self.specs.len() < MAX_SPECS_PER_FN
+            && self.recompiles < MAX_RECOMPILES_PER_FN
+    }
+
+    fn record_budget_block(
+        &mut self,
+        block: BudgetBlock,
+        budget: &CompileBudget,
+        count_fallback: bool,
+    ) {
+        if count_fallback {
+            self.counters.inc(C_FALLBACK);
+        }
+        match block {
+            BudgetBlock::Fuel(ep) => self.blocked_fuel_epoch = Some(ep),
+            BudgetBlock::CodeBytes(sig, ep, deps) => {
+                // Guard against late rejections from obsolete byte epochs or stale watched globals.
+                let cur = budget.bytes_epoch();
+                if ep != cur || !epochs_valid(&deps) {
+                    return;
+                }
+                if self.blocked_size_epoch != cur {
+                    self.blocked_size_sigs.clear();
+                    self.blocked_size_epoch = cur;
+                }
+                self.blocked_size_sigs.insert(sig, deps);
+            }
+        }
+    }
+
+    fn clear_budget_blocks(&mut self) {
+        self.blocked_fuel_epoch = None;
+        self.blocked_size_epoch = 0;
+        self.blocked_size_sigs.clear();
+    }
+
+    fn remove_size_block(&mut self, budget: &CompileBudget, sig: &SigKey) {
+        let cur = budget.bytes_epoch();
+        if self.blocked_size_epoch == cur {
+            self.blocked_size_sigs.remove(sig);
+        } else {
+            self.blocked_size_sigs.clear();
+            self.blocked_size_epoch = cur;
+        }
+    }
+
+    fn install_spec<'a>(
+        &mut self,
+        start_epoch: u64,
+        new_c: Arc<CompiledFn>,
+        qname: &str,
+        budget: &'a CompileBudget,
+        ticket: &mut FuelTicket<'a>,
+        count_fallback: bool,
+    ) -> InstallOutcome {
+        if self.uncompilable || self.fn_epoch != start_epoch {
+            return InstallOutcome::Skipped;
+        }
+        // Recheck watched globals under `registry.lock()` before touching replacement fuel.
+        if !epochs_valid(&new_c.epoch_checks) {
+            return InstallOutcome::StaleEpochs;
+        }
+        // Existing peer spec wins before budget checks so duplicate races refund cleanly.
+        if let Some(ex) = self.specs.iter().find(|s| s.sig == new_c.sig) {
+            return InstallOutcome::Existing(Arc::clone(ex));
+        }
+        if self.specs.len() >= MAX_SPECS_PER_FN {
+            return InstallOutcome::Skipped;
+        }
+        // Check size before fuel rebind so oversized units block only this signature.
+        if let Err(bytes_ep) = budget.check_code_bytes(new_c.unit.len()) {
+            let block =
+                BudgetBlock::CodeBytes(new_c.sig.clone(), bytes_ep, new_c.epoch_checks.clone());
+            self.record_budget_block(block.clone(), budget, count_fallback);
+            return InstallOutcome::Blocked(block);
+        }
+        if let Err(fuel_ep) = budget.ensure_current_ticket(ticket) {
+            let block = BudgetBlock::Fuel(fuel_ep);
+            self.record_budget_block(block.clone(), budget, count_fallback);
+            return InstallOutcome::Blocked(block);
+        }
+        self.qualname.get_or_insert_with(|| qname.to_owned());
+        self.blocked_epochs.clear();
+        self.blocked_fuel_epoch = None;
+        self.remove_size_block(budget, &new_c.sig);
+        self.rejected_sigs.retain(|s| *s != new_c.sig);
+        self.unsupported_misses = 0;
+        self.specs.push(Arc::clone(&new_c));
+        ticket.commit();
+        InstallOutcome::Installed(new_c)
     }
 
     fn bump_unsupported_miss(&mut self, explicit: bool) -> bool {
@@ -303,6 +467,36 @@ impl DictEpochEntry {
     }
 }
 
+struct TraceOrder {
+    next_seq: u64,
+    pending: BTreeMap<u64, (String, usize)>,
+}
+
+impl Default for TraceOrder {
+    fn default() -> Self {
+        Self {
+            next_seq: 1,
+            pending: BTreeMap::new(),
+        }
+    }
+}
+
+impl TraceOrder {
+    fn push_and_flush(
+        &mut self,
+        seq: u64,
+        qname: String,
+        code_bytes: usize,
+        mut emit: impl FnMut(u64, &str, usize),
+    ) {
+        self.pending.insert(seq, (qname, code_bytes));
+        while let Some((q, bytes)) = self.pending.remove(&self.next_seq) {
+            emit(self.next_seq, &q, bytes);
+            self.next_seq += 1;
+        }
+    }
+}
+
 #[derive(Default)]
 struct Engine {
     pool: CodePool,
@@ -317,14 +511,14 @@ struct Engine {
     warmup: AtomicU64,
     type_hints: AtomicBool,
     parallel_loops: AtomicBool,
-    compile_fuel: AtomicUsize,
-    max_code_bytes: AtomicUsize,
+    budget: CompileBudget,
     allocator_mode: AtomicU8,
     /// Packed `(every: u32 << 32) | (ticks: u32)` for transactional forced-deopt cadence.
     deopt_state: AtomicU64,
     next_id: AtomicU64,
     trace_compiles: Option<String>,
-    trace_lock: Mutex<()>,
+    trace_order: Mutex<TraceOrder>,
+    trace_seq: AtomicU64,
     debug_log: bool,
     retired: FnCounters,
     reset_base: [AtomicU64; 3],
@@ -339,9 +533,6 @@ static ENGINE: OnceLock<Engine> = OnceLock::new();
 fn engine() -> &'static Engine {
     ENGINE.get_or_init(|| {
         let env = |k| std::env::var(k).ok();
-        let fuel = env("V16_MAX_COMPILES")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(usize::MAX);
         let deopt_every = env("V16_DEOPT_EVERY_N")
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(0u32);
@@ -351,8 +542,7 @@ fn engine() -> &'static Engine {
             libm_table: island::system_libm_table(),
             warmup: AtomicU64::new(1),
             type_hints: AtomicBool::new(true),
-            compile_fuel: AtomicUsize::new(fuel),
-            max_code_bytes: AtomicUsize::new(usize::MAX),
+            budget: CompileBudget::from_env(env("V16_MAX_COMPILES").as_deref()),
             deopt_state: AtomicU64::new(u64::from(deopt_every) << 32),
             next_id: AtomicU64::new(1),
             trace_compiles: env("V16_TRACE_COMPILES").filter(|s| !s.is_empty()),
@@ -362,13 +552,165 @@ fn engine() -> &'static Engine {
     })
 }
 
-fn try_consume_compile_fuel() -> bool {
-    let f = &engine().compile_fuel;
-    f.load(Ordering::Acquire) == usize::MAX
-        || f.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-            (v == usize::MAX).then_some(v).or_else(|| v.checked_sub(1))
-        })
-        .is_ok()
+struct FuelState {
+    generation: u64,
+    remaining: Option<usize>,
+}
+
+/// Single authority over dynamic compile fuel and emitted code-byte caps.
+///
+/// Cold fuel operations serialize under `fuel` (always acquired after `registry`
+/// when both are held) with a nonwrapping 64-bit generation, eliminating `u32`
+/// wrap/ABA and finite caps below `usize::MAX`. Lock-free `fuel_wake_epoch` and
+/// `bytes_epoch` keep `dispatch_slow` checks independent and wait-free.
+struct CompileBudget {
+    fuel: Mutex<FuelState>,
+    fuel_wake_epoch: AtomicU64,
+    max_code_bytes: AtomicUsize,
+    bytes_epoch: AtomicU64,
+}
+
+impl Default for CompileBudget {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl CompileBudget {
+    fn new(initial_fuel: Option<usize>) -> Self {
+        Self {
+            fuel: Mutex::new(FuelState {
+                generation: 0,
+                remaining: initial_fuel,
+            }),
+            fuel_wake_epoch: AtomicU64::new(1),
+            max_code_bytes: AtomicUsize::new(usize::MAX),
+            bytes_epoch: AtomicU64::new(1),
+        }
+    }
+
+    fn from_env(raw: Option<&str>) -> Self {
+        Self::new(raw.and_then(|s| s.parse::<usize>().ok()))
+    }
+
+    fn lock_fuel(&self) -> std::sync::MutexGuard<'_, FuelState> {
+        self.fuel.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn fuel_wake_epoch(&self) -> u64 {
+        self.fuel_wake_epoch.load(Ordering::Acquire)
+    }
+
+    fn bytes_epoch(&self) -> u64 {
+        self.bytes_epoch.load(Ordering::Acquire)
+    }
+
+    fn max_code_bytes(&self) -> usize {
+        self.max_code_bytes.load(Ordering::Acquire)
+    }
+
+    fn reserve_locked(&self, st: &mut FuelState) -> Result<FuelTicket<'_>, u64> {
+        match st.remaining {
+            None => Ok(FuelTicket {
+                budget: self,
+                generation: st.generation,
+                reserved: false,
+                committed: false,
+            }),
+            Some(rem) if rem > 0 => {
+                st.remaining = Some(rem - 1);
+                Ok(FuelTicket {
+                    budget: self,
+                    generation: st.generation,
+                    reserved: true,
+                    committed: false,
+                })
+            }
+            Some(_) => Err(self.fuel_wake_epoch()),
+        }
+    }
+
+    fn try_reserve_fuel(&self) -> Result<FuelTicket<'_>, u64> {
+        let mut st = self.lock_fuel();
+        self.reserve_locked(&mut st)
+    }
+
+    fn ensure_current_ticket<'a>(&'a self, ticket: &mut FuelTicket<'a>) -> Result<(), u64> {
+        let mut st = self.lock_fuel();
+        if st.generation == ticket.generation {
+            return Ok(());
+        }
+        let fresh = self.reserve_locked(&mut st)?;
+        ticket.commit();
+        *ticket = fresh;
+        Ok(())
+    }
+
+    fn refund_fuel(&self, ticket_gen: u64) -> bool {
+        let mut st = self.lock_fuel();
+        if st.generation != ticket_gen {
+            return false;
+        }
+        if let Some(rem) = st.remaining {
+            st.remaining = Some(rem.checked_add(1).expect("compile fuel overflow"));
+            self.fuel_wake_epoch.fetch_add(1, Ordering::AcqRel);
+            return true;
+        }
+        false
+    }
+
+    fn check_code_bytes(&self, code_bytes: usize) -> Result<(), u64> {
+        // Capture `bytes_epoch` before `max_code_bytes` to match `set_max_code_bytes` Release ordering.
+        let bytes_ep = self.bytes_epoch();
+        if code_bytes > self.max_code_bytes() {
+            Err(bytes_ep)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn set_fuel_limit(&self, limit: Option<i64>) {
+        let mut st = self.lock_fuel();
+        st.generation = st
+            .generation
+            .checked_add(1)
+            .expect("compile fuel generation overflow");
+        st.remaining = limit.filter(|&n| n >= 0).map(|n| n as usize);
+        self.fuel_wake_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn set_max_code_bytes(&self, limit: Option<i64>) {
+        let next = limit.filter(|&n| n >= 0).map_or(usize::MAX, |n| n as usize);
+        self.max_code_bytes.store(next, Ordering::Release);
+        self.bytes_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+// Ref: V8 TieringManager / v16 bisect — RAII fuel ticket guarantees 1:1 bijection with installed specs.
+struct FuelTicket<'a> {
+    budget: &'a CompileBudget,
+    generation: u64,
+    reserved: bool,
+    committed: bool,
+}
+
+impl FuelTicket<'_> {
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for FuelTicket<'_> {
+    fn drop(&mut self) {
+        if self.reserved && !self.committed {
+            self.budget.refund_fuel(self.generation);
+        }
+    }
+}
+
+enum BuildFail {
+    Lift(LiftErr),
+    Budget(BudgetBlock),
 }
 
 fn fn_qualname(py: Python<'_>, func: *mut PyObj) -> String {
@@ -742,32 +1084,50 @@ fn escape_json_str(s: &str) -> String {
     out
 }
 
+fn format_trace_line(seq: u64, qname: &str, code_bytes: usize) -> String {
+    let esc = escape_json_str(qname);
+    format!("{{\"seq\": {seq}, \"qualname\": \"{esc}\", \"code_bytes\": {code_bytes}}}\n")
+}
+
 fn trace_compile_unit(seq: u64, qname: &str, code_bytes: usize) {
     let eng = engine();
-    if eng.debug_log {
-        eprintln!("[v16] compiled #{seq} {qname} ({code_bytes}B)");
-    }
-    if let Some(path) = eng.trace_compiles.as_deref() {
-        let esc = escape_json_str(qname);
-        let line =
-            format!("{{\"seq\": {seq}, \"qualname\": \"{esc}\", \"code_bytes\": {code_bytes}}}\n");
-        let _guard = eng.trace_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = f.write_all(line.as_bytes());
+    let mut order = eng.trace_order.lock().unwrap_or_else(|e| e.into_inner());
+    order.push_and_flush(seq, qname.to_owned(), code_bytes, |s, q, bytes| {
+        if eng.debug_log {
+            let _ = writeln!(std::io::stderr(), "[v16] compiled #{s} {q} ({bytes}B)");
         }
-    }
+        if let Some(path) = eng.trace_compiles.as_deref() {
+            let line = format_trace_line(s, q, bytes);
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+    });
+}
+
+fn allocate_code_unit(
+    pool: &CodePool,
+    stat_unit_allocs: &AtomicU64,
+    bytes: &[u8],
+    cfi: Option<v16_ir::PrologueCfi>,
+) -> Result<Arc<CodeUnit>, v16_codepool::PoolError> {
+    let unit = pool.allocate(bytes, cfi, None)?;
+    stat_unit_allocs.fetch_add(1, Ordering::Relaxed);
+    Ok(unit)
 }
 
 fn build_compiled(
     py: Python<'_>,
     f: *mut PyObj,
     sig: Option<SigKey>,
-) -> Result<(Arc<CompiledFn>, String), LiftErr> {
-    if !try_consume_compile_fuel() {
-        return Err(LiftErr::BudgetExhausted("compile fuel exhausted"));
-    }
+) -> Result<(Arc<CompiledFn>, String, FuelTicket<'static>), BuildFail> {
     let (t0, eng) = (Instant::now(), engine());
-    let arch = TargetArch::host().map_err(|e| LiftErr::Structural(e.to_string()))?;
+    let ticket = eng
+        .budget
+        .try_reserve_fuel()
+        .map_err(|ep| BuildFail::Budget(BudgetBlock::Fuel(ep)))?;
+    let arch =
+        TargetArch::host().map_err(|e| BuildFail::Lift(LiftErr::Structural(e.to_string())))?;
     let _ = ensure_watchers();
     let (lifted, sig, art, opt) = compile_to_artifact(
         py,
@@ -775,14 +1135,24 @@ fn build_compiled(
         |n| Ok(sig.map_or_else(|| vec![ValType::I64; n], |s| s.to_vec())),
         arch,
         Some(watch_dict_key),
-    )?;
-    if art.code().len() > eng.max_code_bytes.load(Ordering::Acquire) {
-        return Err(LiftErr::BudgetExhausted("code exceeds max_code_bytes"));
-    }
-    let unit = eng
-        .pool
-        .allocate(art.code(), art.prologue_cfi().cloned(), None)
-        .map_err(|e| LiftErr::Structural(e.to_string()))?;
+    )
+    .map_err(BuildFail::Lift)?;
+    eng.budget
+        .check_code_bytes(art.code().len())
+        .map_err(|ep| {
+            BuildFail::Budget(BudgetBlock::CodeBytes(
+                sig.clone(),
+                ep,
+                lifted.epoch_checks.clone(),
+            ))
+        })?;
+    let unit = allocate_code_unit(
+        &eng.pool,
+        &eng.stat_unit_allocs,
+        art.code(),
+        art.prologue_cfi().cloned(),
+    )
+    .map_err(|e| BuildFail::Lift(LiftErr::Structural(e.to_string())))?;
     let comp = CompiledFn {
         unit,
         sig,
@@ -800,7 +1170,7 @@ fn build_compiled(
         lowered_intrinsics: graph_intrinsics(&lifted.graph),
         compile_ns: u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
     };
-    Ok((Arc::new(comp), fn_qualname(py, f)))
+    Ok((Arc::new(comp), fn_qualname(py, f), ticket))
 }
 
 fn record_compile_failure(
@@ -815,7 +1185,9 @@ fn record_compile_failure(
         let Some(r) = reg.get_mut(&key) else {
             return false;
         };
-        r.counters.inc(C_FALLBACK);
+        if auto {
+            r.counters.inc(C_FALLBACK);
+        }
         let in_v = r.verify_depth > 0;
         if r.fn_epoch != start_epoch {
             return false;
@@ -829,6 +1201,8 @@ fn record_compile_failure(
                 }
                 (true, in_v, None)
             }
+            // Static per-code liveness DoS ceiling (`MAX_LIVENESS_BYTES`), distinct from dynamic
+            // engine budgets (`BuildFail::Budget`); unhooks monsters.
             LiftErr::BudgetExhausted(_) => {
                 if r.specs.is_empty() {
                     r.uncompilable = true;
@@ -865,6 +1239,32 @@ fn record_compile_failure(
             || wait.is_some_and(|(fid, eps)| eps.iter().all(|(e, s)| e.wait_if_eq(*s, (key, fid)))))
 }
 
+fn log_budget_block(block: &BudgetBlock) {
+    if engine().debug_log {
+        let mut stderr = std::io::stderr();
+        let _ = match block {
+            BudgetBlock::Fuel(ep) => writeln!(stderr, "[v16] budget-blocked fuel ep={ep}"),
+            BudgetBlock::CodeBytes(sig, ep, _) => writeln!(
+                stderr,
+                "[v16] budget-blocked code_bytes arity={} ep={ep}",
+                sig.arity
+            ),
+        };
+    }
+}
+
+fn record_budget_block(key: usize, start_epoch: u64, block: BudgetBlock, count_fallback: bool) {
+    let eng = engine();
+    if let Some(r) = eng.registry.lock().get_mut(&key) {
+        if r.fn_epoch == start_epoch {
+            r.record_budget_block(block.clone(), &eng.budget, count_fallback);
+        } else if count_fallback {
+            r.counters.inc(C_FALLBACK);
+        }
+    }
+    log_budget_block(&block);
+}
+
 fn compile_and_install(
     py: Python<'_>,
     func: *mut PyObj,
@@ -872,11 +1272,15 @@ fn compile_and_install(
     sig_opt: Option<SigKey>,
     unhook_vc: Option<VectorcallFn>,
 ) -> Option<(Arc<CompiledFn>, Arc<FnCounters>)> {
-    let (key, eng) = (func as usize, engine());
-    let (new_c, qname) = match build_compiled(py, func, sig_opt.clone()) {
-        Ok(pair) => pair,
-        Err(err) => {
-            if record_compile_failure(key, start_epoch, sig_opt, err, unhook_vc.is_some())
+    let (key, eng, count_fallback) = (func as usize, engine(), unhook_vc.is_some());
+    let (new_c, qname, mut ticket) = match build_compiled(py, func, sig_opt.clone()) {
+        Ok(triple) => triple,
+        Err(BuildFail::Budget(block)) => {
+            record_budget_block(key, start_epoch, block, count_fallback);
+            return None;
+        }
+        Err(BuildFail::Lift(err)) => {
+            if record_compile_failure(key, start_epoch, sig_opt, err, count_fallback)
                 && let Some(orig_vc) = unhook_vc
             {
                 island::fn_set_vectorcall(func, orig_vc);
@@ -884,39 +1288,48 @@ fn compile_and_install(
             return None;
         }
     };
-    let (mut installed, code_bytes) = (false, new_c.unit.len());
-    let res = if !epochs_valid(&new_c.epoch_checks) {
-        eng.stat_invalidations.fetch_add(1, Ordering::Relaxed);
-        None
-    } else {
+    let (mut installed_seq, mut blocked_out, code_bytes) = (None, None, new_c.unit.len());
+    let res = {
         let mut reg = eng.registry.lock();
         reg.get_mut(&key).and_then(|r| {
             if r.uncompilable || r.fn_epoch != start_epoch {
                 return None;
             }
-            r.qualname.get_or_insert_with(|| qname.clone());
             retire_stale_specs(r);
-            let chosen = if let Some(ex) = r.specs.iter().find(|s| s.sig == new_c.sig) {
-                Arc::clone(ex)
-            } else if r.specs.len() < MAX_SPECS_PER_FN {
-                r.blocked_epochs.clear();
-                r.rejected_sigs.retain(|s| *s != new_c.sig);
-                r.unsupported_misses = 0;
-                r.specs.push(Arc::clone(&new_c));
-                installed = true;
-                new_c
-            } else {
-                return None;
-            };
-            Some((chosen, Arc::clone(&r.counters)))
+            match r.install_spec(
+                start_epoch,
+                Arc::clone(&new_c),
+                &qname,
+                &eng.budget,
+                &mut ticket,
+                count_fallback,
+            ) {
+                InstallOutcome::Installed(c) => {
+                    eng.stat_compiled.fetch_add(1, Ordering::Relaxed);
+                    installed_seq = Some(eng.trace_seq.fetch_add(1, Ordering::Relaxed) + 1);
+                    Some((c, Arc::clone(&r.counters)))
+                }
+                InstallOutcome::Existing(c) => Some((c, Arc::clone(&r.counters))),
+                InstallOutcome::Blocked(block) => {
+                    blocked_out = Some(block);
+                    None
+                }
+                InstallOutcome::StaleEpochs => {
+                    eng.stat_invalidations.fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+                InstallOutcome::Skipped => None,
+            }
         })
     };
-    if installed {
-        let seq = eng.stat_compiled.fetch_add(1, Ordering::Relaxed) + 1;
-        eng.stat_unit_allocs.fetch_add(1, Ordering::Relaxed);
+    if let Some(ref block) = blocked_out {
+        log_budget_block(block);
+    }
+    if let Some(seq) = installed_seq {
         trace_compile_unit(seq, &qname, code_bytes);
     } else if res.is_none()
-        && unhook_vc.is_some()
+        && blocked_out.is_none()
+        && count_fallback
         && let Some(r) = eng.registry.lock().get(&key)
     {
         r.counters.inc(C_FALLBACK);
@@ -954,7 +1367,7 @@ fn dispatch_slow(
             } else if !explicit && !enabled && rec.verify_depth == 0 {
                 (None, None, orig, is_gil())
             } else if observed {
-                if !rec.specs.is_empty() {
+                if explicit || !rec.specs.is_empty() {
                     rec.counters.inc(C_FALLBACK);
                 }
                 (None, None, orig, false)
@@ -978,12 +1391,10 @@ fn dispatch_slow(
                         || rec.verify_depth > 0;
                     if !warm {
                         (None, None, orig, false)
-                    } else if !rec.is_blocked()
-                        && !rec.rejected_sigs.contains(&s)
-                        && rec.specs.len() < MAX_SPECS_PER_FN
-                        && rec.recompiles < MAX_RECOMPILES_PER_FN
-                    {
+                    } else if rec.should_compile_sig(&eng.budget, &s) {
                         rec.blocked_epochs.clear();
+                        rec.blocked_fuel_epoch = None;
+                        rec.remove_size_block(&eng.budget, &s);
                         (None, Some((s, rec.fn_epoch)), orig, false)
                     } else {
                         rec.counters.inc(C_FALLBACK);
@@ -1254,6 +1665,7 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                         r.specs.clear();
                     }
                     r.blocked_epochs.clear();
+                    r.clear_budget_blocks();
                     r.rejected_sigs.clear();
                     r.unsupported_misses = 0;
                     r.uncompilable = true;
@@ -1461,18 +1873,44 @@ pub(crate) fn _end_verify(func: &Bound<'_, PyAny>, token: u64) -> PyResult<()> {
     Ok(())
 }
 
+fn default_i64_sig(py: Python<'_>, func: *mut PyObj) -> Option<SigKey> {
+    let fi = island::fn_info(py, func).filter(|i| i.is_plain)?;
+    let meta = fi
+        .code
+        .as_ref()
+        .and_then(|c| island::code_meta(py, c.as_ptr()))?;
+    Some(SigKey::from_types(&vec![ValType::I64; meta.argcount()]))
+}
+
 fn compile_raw(py: Python<'_>, func: *mut PyObj) -> bool {
     if !island::is_main_interpreter() {
         return false;
     }
     let _ = ensure_watchers();
+    let budget = &engine().budget;
     let orig = non_hook_vc(island::fn_get_vectorcall(func));
-    let (start_epoch, ready, blocked) = get_or_insert_record(func as usize, orig, |r, _| {
-        retire_stale_specs(r);
-        (r.fn_epoch, !r.specs.is_empty(), r.uncompilable)
-    });
+    let (start_epoch, ready, blocked, has_size_blocks) =
+        get_or_insert_record(func as usize, orig, |r, _| {
+            retire_stale_specs(r);
+            (
+                r.fn_epoch,
+                !r.specs.is_empty(),
+                r.uncompilable || r.is_fuel_blocked(budget),
+                r.blocked_size_epoch == budget.bytes_epoch() && !r.blocked_size_sigs.is_empty(),
+            )
+        });
     if ready || blocked {
         return ready;
+    }
+    if has_size_blocks
+        && let Some(sig) = default_i64_sig(py, func)
+        && engine()
+            .registry
+            .lock()
+            .get(&(func as usize))
+            .is_some_and(|r| r.is_size_blocked(budget, &sig))
+    {
+        return false;
     }
     compile_and_install(py, func, start_epoch, None, None).is_some()
 }
@@ -1502,7 +1940,9 @@ pub(crate) fn call<'py>(
             .registry
             .lock()
             .get(&(fptr as usize))
-            .is_none_or(|r| r.specs.is_empty() && !r.uncompilable)
+            .is_none_or(|r| {
+                r.specs.is_empty() && !r.uncompilable && !r.is_fuel_blocked(&engine().budget)
+            })
     {
         let _ = compile_raw(py, fptr);
     }
@@ -1720,23 +2160,478 @@ mod tests {
         invalid_overflow[65_534] = 4;
         assert!(SigKey::from_tags(&invalid_overflow).is_none());
     }
-}
 
-fn store_limit(slot: &AtomicUsize, limit: Option<i64>) {
-    slot.store(
-        limit.filter(|&n| n >= 0).map_or(usize::MAX, |n| n as usize),
-        Ordering::Release,
-    );
+    fn outcome_desc(out: &InstallOutcome) -> String {
+        match out {
+            InstallOutcome::Installed(_) => "Installed".to_owned(),
+            InstallOutcome::Existing(_) => "Existing".to_owned(),
+            InstallOutcome::Blocked(b) => format!("Blocked({b:?})"),
+            InstallOutcome::StaleEpochs => "StaleEpochs".to_owned(),
+            InstallOutcome::Skipped => "Skipped".to_owned(),
+        }
+    }
+
+    fn expect_outcome(scenario: &str, out: &InstallOutcome, expected: &str) {
+        let actual = outcome_desc(out);
+        assert_eq!(
+            actual, expected,
+            "{scenario}: got {actual}, expected {expected}"
+        );
+    }
+
+    fn mk_test_spec_alloc(
+        pool: &CodePool,
+        allocs: &AtomicU64,
+        sig: SigKey,
+        epoch_checks: Vec<(Arc<WatchedEpoch>, u64)>,
+    ) -> Arc<CompiledFn> {
+        let unit = allocate_code_unit(pool, allocs, &[0xc0, 0x03, 0x5f, 0xd6], None)
+            .expect("dummy code unit");
+        Arc::new(CompiledFn {
+            unit,
+            sig,
+            ret_kind: RetKind::Scalar(ValType::I64),
+            has_safepoint: false,
+            epoch_checks,
+            guards_in_loop: 0,
+            guards_hoisted_licm: 0,
+            prim_nodes_initial: 0,
+            frame_bytes: 0,
+            spilled_vregs: 0,
+            pc_loc_count: 0,
+            prim_ir: Vec::new(),
+            op_names: Vec::new(),
+            lowered_intrinsics: Vec::new(),
+            compile_ns: 0,
+        })
+    }
+
+    fn mk_test_spec(
+        pool: &CodePool,
+        sig: SigKey,
+        epoch_checks: Vec<(Arc<WatchedEpoch>, u64)>,
+    ) -> Arc<CompiledFn> {
+        let allocs = AtomicU64::new(0);
+        mk_test_spec_alloc(pool, &allocs, sig, epoch_checks)
+    }
+
+    #[test]
+    fn fuel_ticket_epoch_wrap_race() {
+        let budget = CompileBudget::new(Some(1));
+        let t1 = budget.try_reserve_fuel().expect("reserve 1");
+        assert_eq!((t1.generation, t1.reserved), (0, true));
+        assert!(budget.try_reserve_fuel().is_err());
+
+        // Dropping an uncommitted ticket restores fuel to 1 in the matching generation.
+        drop(t1);
+        let t2 = budget.try_reserve_fuel().expect("reserve after refund");
+        assert_eq!((t2.generation, t2.reserved), (0, true));
+
+        // Setter bumps generation with fuel=0; stale refund must be rejected.
+        budget.set_fuel_limit(Some(0));
+        let wake_after_zero = budget.fuel_wake_epoch();
+        drop(t2);
+        assert_eq!(budget.fuel_wake_epoch(), wake_after_zero);
+        assert!(budget.try_reserve_fuel().is_err());
+
+        // Drive the u32::MAX -> 2^32 transition through production `set_fuel_limit`.
+        budget.set_fuel_limit(Some(1));
+        let mut stale_u32 = budget.try_reserve_fuel().expect("pre-stride ticket");
+        let old_gen = stale_u32.generation;
+        budget.lock_fuel().generation = old_gen + u64::from(u32::MAX);
+        budget.set_fuel_limit(Some(0));
+        let expected_gen = old_gen + (1u64 << 32);
+        let actual_gen = budget.lock_fuel().generation;
+        assert_eq!(
+            actual_gen, expected_gen,
+            "set_fuel_limit wrapped generation: got {actual_gen:#x}, expected {expected_gen:#x}"
+        );
+        let wake_stride = budget.fuel_wake_epoch();
+        let pool = CodePool::new();
+        let spec = mk_test_spec(&pool, SigKey::from_types(&[ValType::I64]), Vec::new());
+        let mut rec = FnRecord::default();
+        let blocked = rec.install_spec(0, Arc::clone(&spec), "f", &budget, &mut stale_u32, false);
+        expect_outcome(
+            "stale 2^32-strided ticket",
+            &blocked,
+            &format!("Blocked(Fuel({wake_stride}))"),
+        );
+        drop(stale_u32);
+        assert_eq!(budget.lock_fuel().remaining, Some(0));
+        assert_eq!(budget.fuel_wake_epoch(), wake_stride);
+
+        // Current generation ticket refunds and installs cleanly; >u32::MAX finite caps stay exact.
+        budget.lock_fuel().remaining = Some(1);
+        let cur_refund = budget
+            .try_reserve_fuel()
+            .expect("current gen refund ticket");
+        drop(cur_refund);
+        assert_eq!(budget.lock_fuel().remaining, Some(1));
+        let mut cur_t = budget.try_reserve_fuel().expect("current gen ticket");
+        let cur_out = rec.install_spec(0, spec, "f", &budget, &mut cur_t, false);
+        expect_outcome("current gen ticket", &cur_out, "Installed");
+        drop(cur_t);
+        assert_eq!(budget.lock_fuel().remaining, Some(0));
+        let large = i64::from(u32::MAX) + 99;
+        budget.set_fuel_limit(Some(large));
+        assert_eq!(budget.lock_fuel().remaining, Some(large as usize));
+
+        // Multi-threaded contention overlapping reserve, ticket drop/refund, and setter updates.
+        budget.set_fuel_limit(Some(2));
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for tid in 0..4 {
+                let (bud_ref, bar_ref) = (&budget, &barrier);
+                s.spawn(move || {
+                    bar_ref.wait();
+                    for step in 0..64 {
+                        if tid == 0 && step % 8 == 0 {
+                            bud_ref.set_fuel_limit(Some(2));
+                        } else if let Ok(ticket) = bud_ref.try_reserve_fuel() {
+                            drop(ticket);
+                        }
+                    }
+                });
+            }
+        });
+        let rem = budget.lock_fuel().remaining;
+        assert_eq!(
+            rem,
+            Some(2),
+            "expected exact fuel=Some(2) after contention, got {rem:?}"
+        );
+
+        // Coordinated pair of final-generation refunds racing a stale drop loses zero refunds.
+        let stale = budget.try_reserve_fuel().expect("stale reservation");
+        budget.set_fuel_limit(Some(2));
+        let r1 = budget.try_reserve_fuel().expect("final slot 1");
+        let r2 = budget.try_reserve_fuel().expect("final slot 2");
+        assert!(budget.try_reserve_fuel().is_err(), "final gen exhausted");
+        let pair_bar = std::sync::Barrier::new(3);
+        std::thread::scope(|s| {
+            for ticket in [r1, r2, stale] {
+                let bar_ref = &pair_bar;
+                s.spawn(move || {
+                    bar_ref.wait();
+                    drop(ticket);
+                });
+            }
+        });
+        let rem_final = budget.lock_fuel().remaining;
+        assert_eq!(
+            rem_final,
+            Some(2),
+            "expected exact fuel=Some(2) after concurrent pair refund, got {rem_final:?}"
+        );
+    }
+
+    #[test]
+    fn install_budget_and_rebind() {
+        let pool = CodePool::new();
+        let mk_spec_deps = |sig: SigKey, deps| mk_test_spec(&pool, sig, deps);
+        let mk_spec = |sig: SigKey| mk_test_spec(&pool, sig, Vec::new());
+        let (s_i, s_f, s_b, s_ii) = (
+            SigKey::from_types(&[ValType::I64]),
+            SigKey::from_types(&[ValType::F64]),
+            SigKey::from_types(&[ValType::Bool]),
+            SigKey::from_types(&[ValType::I64, ValType::I64]),
+        );
+        let budget = CompileBudget::new(Some(1));
+        let mut rec = FnRecord::default();
+
+        // Stale ticket + positive replacement (fuel=2) commits replacement ticket so drop keeps fuel=1.
+        let mut t0 = budget.try_reserve_fuel().expect("epoch 0 fuel");
+        budget.set_fuel_limit(Some(2));
+        let out = rec.install_spec(0, mk_spec(s_i.clone()), "f", &budget, &mut t0, false);
+        expect_outcome("positive rebind", &out, "Installed");
+        drop(t0);
+        let rem_after_drop = budget.lock_fuel().remaining;
+        assert_eq!(
+            rem_after_drop,
+            Some(1),
+            "positive rebind drop refunded installed unit: got {rem_after_drop:?}, expected Some(1)"
+        );
+        let mut t1 = budget.try_reserve_fuel().expect("epoch 1 remaining unit");
+        assert!(
+            budget.try_reserve_fuel().is_err(),
+            "expected epoch 1 exhausted after reserving the 1 remaining unit"
+        );
+
+        // Stale ticket + unlimited replacement installs cleanly without consuming finite fuel.
+        budget.set_fuel_limit(None);
+        let out_u = rec.install_spec(0, mk_spec(s_f.clone()), "f", &budget, &mut t1, false);
+        expect_outcome("unlimited rebind", &out_u, "Installed");
+        drop(t1);
+        assert_eq!(budget.lock_fuel().remaining, None);
+
+        // Duplicate peer wins before size check; size reject retains watched deps and refunds fuel.
+        budget.set_fuel_limit(Some(1));
+        budget.set_max_code_bytes(Some(0));
+        let (bytes_ep0, fuel_wake0) = (budget.bytes_epoch(), budget.fuel_wake_epoch());
+        let watched = Arc::new(WatchedEpoch::default());
+        let unrelated = Arc::new(WatchedEpoch::default());
+        let deps = vec![(Arc::clone(&watched), watched.load())];
+        let mut t_dup = budget.try_reserve_fuel().expect("dup ticket");
+        let dup = rec.install_spec(0, mk_spec(s_i.clone()), "f", &budget, &mut t_dup, false);
+        expect_outcome("duplicate peer", &dup, "Existing");
+        assert!(rec.should_compile_sig(&budget, &s_b));
+        let sized = rec.install_spec(
+            0,
+            mk_spec_deps(s_b.clone(), deps.clone()),
+            "f",
+            &budget,
+            &mut t_dup,
+            false,
+        );
+        expect_outcome(
+            "oversized sig",
+            &sized,
+            &format!(
+                "Blocked({:?})",
+                BudgetBlock::CodeBytes(s_b.clone(), bytes_ep0, deps)
+            ),
+        );
+        assert_eq!(rec.counters.get(C_FALLBACK), 0);
+        drop(t_dup);
+        let wake_after = budget.fuel_wake_epoch();
+        assert!(
+            wake_after > fuel_wake0,
+            "ticket refund must advance fuel_wake_epoch: before={fuel_wake0} after={wake_after} (expected > {fuel_wake0})"
+        );
+        assert_eq!(budget.bytes_epoch(), bytes_ep0);
+        assert!(!rec.should_compile_sig(&budget, &s_b));
+        assert!(rec.should_compile_sig(&budget, &s_ii));
+        // Unrelated epoch keeps block; watched epoch expires it without changing max_code_bytes.
+        let _ = unrelated.bump();
+        assert!(!rec.should_compile_sig(&budget, &s_b));
+        let _ = watched.bump();
+        assert!(
+            rec.should_compile_sig(&budget, &s_b),
+            "install-time size block did not retain watched dependency"
+        );
+        let _ = rec.install_spec(
+            0,
+            mk_spec(s_b.clone()),
+            "f",
+            &budget,
+            &mut budget.try_reserve_fuel().expect("re-block ticket"),
+            false,
+        );
+
+        // Reverse-epoch late rejection preserves newer block and still counts fallback.
+        let prev_fb = rec.counters.get(C_FALLBACK);
+        rec.record_budget_block(
+            BudgetBlock::CodeBytes(s_b.clone(), bytes_ep0 - 1, Vec::new()),
+            &budget,
+            true,
+        );
+        assert_eq!(rec.counters.get(C_FALLBACK), prev_fb + 1);
+        assert!(
+            !rec.should_compile_sig(&budget, &s_b),
+            "obsolete rejection erased newer block for s_b (bytes_ep={bytes_ep0})"
+        );
+        assert!(rec.should_compile_sig(&budget, &s_ii));
+
+        // Stale ticket + zero replacement blocks fuel, adds 1 fallback when requested, no stale wake.
+        budget.set_max_code_bytes(None);
+        let mut t_z = budget.try_reserve_fuel().expect("epoch 3 fuel");
+        budget.set_fuel_limit(Some(0));
+        let wake_z = budget.fuel_wake_epoch();
+        let zero = rec.install_spec(0, mk_spec(s_ii.clone()), "f", &budget, &mut t_z, true);
+        expect_outcome(
+            "zero rebind",
+            &zero,
+            &format!("Blocked({:?})", BudgetBlock::Fuel(wake_z)),
+        );
+        assert_eq!(rec.counters.get(C_FALLBACK), prev_fb + 2);
+        assert!(!rec.should_compile_sig(&budget, &s_ii));
+        drop(t_z);
+        assert_eq!(budget.fuel_wake_epoch(), wake_z);
+        budget.set_max_code_bytes(Some(1024));
+        assert!(!rec.should_compile_sig(&budget, &s_ii));
+        budget.set_fuel_limit(Some(1));
+        assert!(rec.should_compile_sig(&budget, &s_ii));
+
+        // Stale incoming epoch_checks abort before spending replacement fuel; unrelated epoch allows install.
+        let (w, u) = (
+            Arc::new(WatchedEpoch::default()),
+            Arc::new(WatchedEpoch::default()),
+        );
+        let stale_spec = mk_spec_deps(s_i.clone(), vec![(Arc::clone(&w), w.load())]);
+        let mut rec_s = FnRecord::default();
+        let mut t_stale = budget.try_reserve_fuel().expect("stale build fuel");
+        let _ = w.bump();
+        budget.set_fuel_limit(Some(1));
+        let stale_out = rec_s.install_spec(0, stale_spec, "s", &budget, &mut t_stale, false);
+        expect_outcome("stale incoming deps", &stale_out, "StaleEpochs");
+        drop(t_stale);
+        assert!(rec_s.specs.is_empty(), "stale build must not install");
+        let rem_stale = budget.lock_fuel().remaining;
+        assert_eq!(
+            rem_stale,
+            Some(1),
+            "stale build spent fuel: got {rem_stale:?}, expected Some(1)"
+        );
+        let fresh_spec = mk_spec_deps(s_i, vec![(Arc::clone(&w), w.load())]);
+        let mut t_fresh = budget.try_reserve_fuel().expect("fresh build fuel");
+        let _ = u.bump();
+        let fresh_out = rec_s.install_spec(0, fresh_spec, "s", &budget, &mut t_fresh, false);
+        expect_outcome("fresh build unrelated bump", &fresh_out, "Installed");
+        drop(t_fresh);
+        assert_eq!(rec_s.specs.len(), 1);
+        assert_eq!(budget.lock_fuel().remaining, Some(0));
+    }
+
+    #[test]
+    fn size_block_lookup_scales_linear() {
+        let budget = CompileBudget::new(Some(1));
+        budget.set_max_code_bytes(Some(0));
+        let ep = budget.bytes_epoch();
+        let mut rec = FnRecord::default();
+        let mk_key = |idx: u64, base_tag: u64| SigKey {
+            arity: 12,
+            inline_tags: (0..12).fold(0u64, |acc, i| {
+                let tag = if (idx >> i) & 1 == 0 { base_tag } else { 3 };
+                acc | (tag << (2 * i))
+            }),
+            overflow: None,
+        };
+        let n = 1024usize;
+        for idx in 0..n as u64 {
+            let key = mk_key(idx, 1);
+            rec.record_budget_block(BudgetBlock::CodeBytes(key, ep, Vec::new()), &budget, false);
+        }
+        // Duplicate insert must not grow the map.
+        rec.record_budget_block(
+            BudgetBlock::CodeBytes(mk_key(0, 1), ep, Vec::new()),
+            &budget,
+            false,
+        );
+        assert_eq!(rec.blocked_size_sigs.len(), n);
+
+        SIG_EQ_CALLS.with(|c| c.set(0));
+        for idx in 0..n as u64 {
+            assert!(
+                !rec.should_compile_sig(&budget, &mk_key(idx, 1)),
+                "blocked key {idx} unexpectedly eligible"
+            );
+            assert!(
+                rec.should_compile_sig(&budget, &mk_key(idx, 2)),
+                "unblocked key {idx} unexpectedly blocked"
+            );
+        }
+        let eqs = SIG_EQ_CALLS.with(std::cell::Cell::get);
+        assert!(
+            eqs <= 16 * n,
+            "size-block lookup not O(1): n={n} key_eq_calls={eqs} (limit={})",
+            16 * n
+        );
+        budget.set_max_code_bytes(None);
+        assert!(rec.should_compile_sig(&budget, &mk_key(0, 1)));
+    }
+
+    #[test]
+    fn trace_order_and_reject_reclaim() {
+        // Out-of-order writer arrivals emit strictly in install-ordinal order `(1, A), (2, B)`.
+        let order = Mutex::new(TraceOrder::default());
+        let emitted = Mutex::new(Vec::<String>::new());
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            let (ord_a, em_a) = (&order, &emitted);
+            let h_a = s.spawn(move || {
+                rx.recv().expect("wait for seq 2 to buffer first");
+                ord_a
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_and_flush(1, "A".to_owned(), 64, |seq, q, bytes| {
+                        em_a.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(format_trace_line(seq, q, bytes));
+                    });
+            });
+            let (ord_b, em_b) = (&order, &emitted);
+            s.spawn(move || {
+                ord_b
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_and_flush(2, "B".to_owned(), 80, |seq, q, bytes| {
+                        em_b.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(format_trace_line(seq, q, bytes));
+                    });
+                tx.send(()).expect("release seq 1");
+            })
+            .join()
+            .expect("thread B");
+            h_a.join().expect("thread A");
+        });
+        assert_eq!(
+            *emitted.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![format_trace_line(1, "A", 64), format_trace_line(2, "B", 80),]
+        );
+        let ord_guard = order.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(ord_guard.pending.is_empty());
+        assert_eq!(ord_guard.next_seq, 3);
+        drop(ord_guard);
+
+        // Post-allocate rejections (size or fuel tightened before install) count allocs 1:1 with reclaims.
+        let pool = CodePool::new();
+        let allocs = AtomicU64::new(0);
+        let budget = CompileBudget::new(Some(1));
+        let mut rec = FnRecord::default();
+        let sig = SigKey::from_types(&[ValType::I64]);
+        let spec_sz = mk_test_spec_alloc(&pool, &allocs, sig.clone(), Vec::new());
+        let mut t_sz = budget.try_reserve_fuel().expect("size reject fuel");
+        budget.set_max_code_bytes(Some(0));
+        let out_sz = rec.install_spec(0, spec_sz, "sz", &budget, &mut t_sz, false);
+        expect_outcome(
+            "post-alloc size reject",
+            &out_sz,
+            &format!(
+                "Blocked({:?})",
+                BudgetBlock::CodeBytes(sig.clone(), budget.bytes_epoch(), Vec::new())
+            ),
+        );
+        drop(out_sz);
+        drop(t_sz);
+        assert_eq!(allocs.load(Ordering::Acquire), 1);
+        assert_eq!(pool.stats().reclaimed_units, 1);
+        assert_eq!(pool.stats().active_units, 0);
+        assert!(rec.specs.is_empty());
+        assert_eq!(budget.lock_fuel().remaining, Some(1));
+
+        budget.set_max_code_bytes(None);
+        let spec_fl = mk_test_spec_alloc(&pool, &allocs, sig, Vec::new());
+        let mut t_fl = budget.try_reserve_fuel().expect("fuel reject ticket");
+        budget.set_fuel_limit(Some(0));
+        let out_fl = rec.install_spec(0, spec_fl, "fl", &budget, &mut t_fl, false);
+        expect_outcome(
+            "post-alloc fuel reject",
+            &out_fl,
+            &format!("Blocked(Fuel({}))", budget.fuel_wake_epoch()),
+        );
+        drop(out_fl);
+        drop(t_fl);
+        assert_eq!(allocs.load(Ordering::Acquire), 2);
+        assert_eq!(pool.stats().reclaimed_units, 2);
+        assert_eq!(pool.stats().active_units, 0);
+        assert!(rec.specs.is_empty());
+        assert_eq!(budget.lock_fuel().remaining, Some(0));
+    }
 }
 
 #[pyfunction]
 pub(crate) fn set_compile_fuel(limit: Option<i64>) {
-    store_limit(&engine().compile_fuel, limit);
+    let eng = engine();
+    let _reg = eng.registry.lock();
+    eng.budget.set_fuel_limit(limit);
 }
 
 #[pyfunction]
 pub(crate) fn set_max_code_bytes(limit: Option<i64>) {
-    store_limit(&engine().max_code_bytes, limit);
+    let eng = engine();
+    let _reg = eng.registry.lock();
+    eng.budget.set_max_code_bytes(limit);
 }
 
 fn tick_forced_deopt(state: &AtomicU64) -> bool {
