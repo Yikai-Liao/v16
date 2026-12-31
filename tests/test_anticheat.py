@@ -77,12 +77,9 @@ def _canonical(val: Any) -> Any:
     return (type(val).__name__, val)
 
 
-CALL_TEXT_BY_ARCH: dict[str, re.Pattern[str]] = {
-    "arm64": re.compile(r"^(?:bl|blr|blraa|blraaz|blrab|blrabz)\b"),
-    "x86_64": re.compile(
-        r"^(?:(?:notrack|bnd|data16|addr32|rex(?:\.[wrxb]+)?|cs|ds|es|fs|gs|ss)\s+)*(?:l?call[qwld]?)\b"
-    ),
-}
+if str(REPO_ROOT / "bench" / "tools") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "bench" / "tools"))
+from asm_call_patterns import CALL_INSN_BY_ARCH as CALL_TEXT_BY_ARCH
 
 
 def _is_non_bool_uint(val: Any) -> bool:

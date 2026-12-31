@@ -141,12 +141,8 @@ def verify_dual_isa_zero_nop(debug_mod, fn, sample_args):
     return snap
 
 
-CALL_INSN_BY_ARCH = {
-    'arm64': re.compile(r'^(?:bl|blr|blraa|blraaz|blrab|blrabz)\b'),
-    'x86_64': re.compile(
-        r'^(?:(?:notrack|bnd|data16|addr32|rex(?:\.[wrxb]+)?|cs|ds|es|fs|gs|ss)\s+)*(?:l?call[qwld]?)\b'
-    ),
-}
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from asm_call_patterns import CALL_INSN_BY_ARCH
 
 
 def _is_non_bool_uint(val):

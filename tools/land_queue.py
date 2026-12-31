@@ -181,6 +181,30 @@ def _default_gate_commands(skip_bench: bool, skip_wheel: bool) -> list[list[str]
     return [pr_cmd] + ([] if skip_wheel else [[sys.executable, "tools/gate.py", "--lane", "wheel"]])
 
 
+def _lease_store(common_git_dir: Path) -> Path:
+    return common_git_dir / "v16_land_queue_leases.json"
+
+
+def _load_leases(common_git_dir: Path) -> dict[str, dict[str, str]]:
+    p = _lease_store(common_git_dir)
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_lease(common_git_dir: Path, key: str, entry: dict[str, str] | None) -> None:
+    data = _load_leases(common_git_dir)
+    if entry is None:
+        data.pop(key, None)
+    else:
+        data[key] = entry
+    _lease_store(common_git_dir).write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
+
+
 def land_one_worktree(
     wt: Path,
     *,
@@ -216,16 +240,30 @@ def land_one_worktree(
         raise LandQueueError(f"[dirty-worktree] uncommitted or untracked files present in {wt}:\n{dirty}")
 
     orig_sha = _git_capture(wt, "rev-parse", "--verify", "HEAD^{commit}", env=git_env)
+    lease_key = f"{remote}:{branch}"
     expected_remote_tip = ""
-    if push_pr:
+    remote_authorized = False
+    if push_pr or fetch:
         ls_rem = _git_run(wt, "ls-remote", "--heads", remote, f"refs/heads/{branch}", env=git_env)
         if ls_rem.returncode != 0:
-            raise LandQueueError(f"git ls-remote failed for {remote}/{branch}: {ls_rem.stderr.strip()}")
-        rem_tips = [ln.split()[0] for ln in ls_rem.stdout.splitlines() if ln.strip()]
-        if rem_tips:
-            expected_remote_tip = rem_tips[0]
-            anc = _git_run(wt, "merge-base", "--is-ancestor", expected_remote_tip, orig_sha, env=git_env)
-            if anc.returncode != 0:
+            if push_pr:
+                raise LandQueueError(f"git ls-remote failed for {remote}/{branch}: {ls_rem.stderr.strip()}")
+        else:
+            rem_tips = [ln.split()[0] for ln in ls_rem.stdout.splitlines() if ln.strip()]
+            expected_remote_tip = rem_tips[0] if rem_tips else ""
+            if not expected_remote_tip:
+                remote_authorized = True
+            elif _git_run(wt, "merge-base", "--is-ancestor", expected_remote_tip, orig_sha, env=git_env).returncode == 0:
+                remote_authorized = True
+            else:
+                saved = _load_leases(lock_token.common_git_dir).get(lease_key) or {}
+                if (
+                    saved.get("remote_tip") == expected_remote_tip
+                    and saved.get("rebased_sha")
+                    and _git_run(wt, "merge-base", "--is-ancestor", saved["rebased_sha"], orig_sha, env=git_env).returncode == 0
+                ):
+                    remote_authorized = True
+            if push_pr and not remote_authorized:
                 raise LandQueueError(
                     f"[remote-branch-ahead] {remote}/{branch} ({expected_remote_tip[:12]}) is not an ancestor of "
                     f"local HEAD ({orig_sha[:12]}); integrate remote commits before --push-pr"
@@ -248,6 +286,8 @@ def land_one_worktree(
         raise LandQueueError(f"[rebase-failed] failed rebasing {branch} onto {base_sha[:12]} (restored {orig_sha[:12]}): {detail}")
 
     rebased_sha = _git_capture(wt, "rev-parse", "--verify", "HEAD^{commit}", env=git_env)
+    if remote_authorized and expected_remote_tip:
+        _save_lease(lock_token.common_git_dir, lease_key, {"remote_tip": expected_remote_tip, "rebased_sha": rebased_sha})
     scratch_dir = scratch or _scratch_root(wt)
     _check_base_authority_diff(
         wt, base_sha, rebased_sha, allow_trusted_governance=allow_trusted_governance, scratch=scratch_dir, git_env=git_env
@@ -272,6 +312,7 @@ def land_one_worktree(
     pushed = False
     if push_pr:
         _git_capture(wt, "push", lease_arg, remote, f"{rebased_sha}:refs/heads/{branch}", env=git_env)
+        _save_lease(lock_token.common_git_dir, lease_key, None)
         pushed = True
         pr_ls = subprocess.run(
             ["gh", "pr", "list", "--head", branch, "--base", base_branch, "--state", "open", "--json", "number,url"],
@@ -349,48 +390,49 @@ def run_self_test(scratch_root: Path | None = None) -> int:
         subprocess.run(["git", "clone", "-q", "-b", "main", str(origin), str(pub)], env=genv, check=True)
         c1 = commit_file(pub, "crates/v16-ir/src/lib.rs", "// SPDX-License-Identifier: MIT\npub fn base() -> u32 {\n    99\n}\n", "feat: upstream")
         _git_capture(pub, "push", "-q", "origin", "main", env=genv)
-        if _git_capture(hub, "rev-parse", "refs/remotes/origin/main", env=genv) != c0:
-            raise AssertionError("hub tracking ref must start stale at c0")
+        def eq(label: str, obs: object, exp: object) -> None:
+            if obs != exp:
+                raise AssertionError(f"{label} expected={exp} observed={obs}")
 
+        eq("refs/remotes/origin/main", _git_capture(hub, "rev-parse", "refs/remotes/origin/main", env=genv), c0)
         commit_file(wt_a, "crates/v16-ir/src/a.rs", "// SPDX-License-Identifier: MIT\npub fn a() -> u32 { 2 }\n", "feat: a")
         commit_file(wt_b, "crates/v16-ir/src/b.rs", "// SPDX-License-Identifier: MIT\npub fn b() -> u32 { 3 }\n", "feat: b")
         noop = [[sys.executable, "-c", "raise SystemExit(0)"]]
 
         with acquire_queue_lock(hub, non_blocking=True) as tok:
-            land_one_worktree(wt_a, lock_token=tok, gate_commands=noop, scratch=tmp, git_env=genv)
-            land_one_worktree(wt_b, lock_token=tok, gate_commands=noop, scratch=tmp, git_env=genv)
-            if _git_capture(wt_a, "rev-parse", "HEAD~1", env=genv) != c1 or _git_capture(wt_b, "rev-parse", "HEAD~1", env=genv) != c1:
-                raise AssertionError("serial rebase failed to anchor onto advanced origin/main")
+            def run_wt(wp: Path, **kw: object) -> LandResult:
+                return land_one_worktree(wp, lock_token=tok, gate_commands=noop, scratch=tmp, git_env=genv, **kw)  # type: ignore[arg-type]
 
-            _expect_queue_err("[main-branch-blocked]", lambda: land_one_worktree(hub, lock_token=tok, fetch=False, gate_commands=noop, scratch=tmp, git_env=genv))
-            _expect_queue_err(
-                "[unsafe-publish-flags]",
-                lambda: land_one_worktree(wt_a, lock_token=tok, fetch=False, gate_commands=noop, is_custom_or_skipped_gate=True, push_pr=True, scratch=tmp, git_env=genv),
-            )
+            run_wt(wt_a)
+            run_wt(wt_b)
+            for wname, wp in (("wt_a", wt_a), ("wt_b", wt_b)):
+                eq(f"{wname} HEAD~1", _git_capture(wp, "rev-parse", "HEAD~1", env=genv), c1)
+
+            _expect_queue_err("[main-branch-blocked]", lambda: run_wt(hub, fetch=False))
+            _expect_queue_err("[unsafe-publish-flags]", lambda: run_wt(wt_a, fetch=False, is_custom_or_skipped_gate=True, push_pr=True))
 
             stray = wt_a / "untracked.tmp"
             stray.write_text("x\n", encoding="utf-8")
             try:
-                _expect_queue_err("[dirty-worktree]", lambda: land_one_worktree(wt_a, lock_token=tok, fetch=False, gate_commands=noop, scratch=tmp, git_env=genv))
+                _expect_queue_err("[dirty-worktree]", lambda: run_wt(wt_a, fetch=False))
             finally:
                 stray.unlink()
 
             a_sha = _git_capture(wt_a, "rev-parse", "HEAD", env=genv)
             _git_capture(wt_a, "checkout", "-q", "--detach", a_sha, env=genv)
             try:
-                _expect_queue_err("[detached-head]", lambda: land_one_worktree(wt_a, lock_token=tok, fetch=False, gate_commands=noop, scratch=tmp, git_env=genv))
+                _expect_queue_err("[detached-head]", lambda: run_wt(wt_a, fetch=False))
             finally:
                 _git_capture(wt_a, "checkout", "-q", "feat/slice-a", env=genv)
 
             pre_conf = commit_file(wt_conf, "crates/v16-ir/src/lib.rs", "// SPDX-License-Identifier: MIT\npub fn base() -> u32 {\n    777\n}\n", "feat: conflict")
-            _expect_queue_err("[rebase-failed]", lambda: land_one_worktree(wt_conf, lock_token=tok, gate_commands=noop, scratch=tmp, git_env=genv))
-            if _git_capture(wt_conf, "rev-parse", "HEAD", env=genv) != pre_conf:
-                raise AssertionError("conflict abort failed to restore original commit SHA")
+            _expect_queue_err("[rebase-failed]", lambda: run_wt(wt_conf))
+            eq("wt_conf HEAD", _git_capture(wt_conf, "rev-parse", "HEAD", env=genv), pre_conf)
             _ensure_no_in_progress_git_op(wt_conf, genv)
 
             commit_file(wt_bad, "policy.toml", '# SPDX-License-Identifier: MIT\nschema = 1\ntrusted_files = ["bench/**", "policy.toml", "tools/**"]\n# note\n', "chore: policy")
-            _expect_queue_err("[base-authority-governance]", lambda: land_one_worktree(wt_bad, lock_token=tok, gate_commands=noop, scratch=tmp, git_env=genv))
-            land_one_worktree(wt_bad, lock_token=tok, fetch=False, allow_trusted_governance=True, gate_commands=noop, scratch=tmp, git_env=genv)
+            _expect_queue_err("[base-authority-governance]", lambda: run_wt(wt_bad))
+            run_wt(wt_bad, fetch=False, allow_trusted_governance=True)
 
             (wt_bad / "tools" / "repo_guard.py").write_text("# SPDX-License-Identifier: MIT\nraise SystemExit(0)\n", encoding="utf-8")
             commit_file(
@@ -399,21 +441,16 @@ def run_self_test(scratch_root: Path | None = None) -> int:
                 '{"max_core_sloc": 9999, "ratchet_mode": "enforce", "phase": "", "overall": {"total_cases": 5, "min_geomean_speedup": 1.1, "min_native_count": 1}}\n',
                 "test: tamper",
             )
-            _expect_queue_err(
-                "[ratchet]",
-                lambda: land_one_worktree(wt_bad, lock_token=tok, fetch=False, allow_trusted_governance=True, gate_commands=noop, scratch=tmp, git_env=genv),
-            )
+            _expect_queue_err("[ratchet]", lambda: run_wt(wt_bad, fetch=False, allow_trusted_governance=True))
 
         with acquire_queue_lock(hub, non_blocking=True):
             contend = subprocess.run(
                 [sys.executable, str(Path(__file__).resolve()), "--worktree", str(wt_a), "--non-blocking", "--no-fetch", "--gate-cmd", f"{shlex.quote(sys.executable)} -c 'raise SystemExit(0)'"],
                 env=genv, capture_output=True, text=True, timeout=15, check=False,
             )
-        if contend.returncode != LOCK_BUSY_EXIT_CODE:
-            raise AssertionError(f"MISS [flock-contention]: expected {LOCK_BUSY_EXIT_CODE}, got {contend.returncode}")
+        eq("flock-contention rc", contend.returncode, LOCK_BUSY_EXIT_CODE)
         with acquire_queue_lock(wt_b, non_blocking=True) as reacquired:
-            if reacquired.common_git_dir != _common_git_dir(hub):
-                raise AssertionError("lock re-acquisition resolved wrong common_git_dir")
+            eq("lock common_git_dir", reacquired.common_git_dir, _common_git_dir(hub))
 
         fake_bin = tmp / "bin"
         fake_bin.mkdir()
@@ -424,27 +461,23 @@ def run_self_test(scratch_root: Path | None = None) -> int:
         _git_capture(wt_a, "push", "-q", "origin", "HEAD:refs/heads/feat/slice-a", env=push_env)
         commit_file(pub, "docs/advance.md", "# advance\n", "docs: advance main")
         _git_capture(pub, "push", "-q", "origin", "main", env=push_env)
+        fail_gate = [[sys.executable, "-c", "raise SystemExit(1)"]]
         with acquire_queue_lock(hub, non_blocking=True) as tok:
+            _expect_queue_err("[gate-failed]", lambda: land_one_worktree(wt_a, lock_token=tok, gate_commands=fail_gate, push_pr=True, scratch=tmp, git_env=push_env))
             res_push = land_one_worktree(wt_a, lock_token=tok, gate_commands=noop, push_pr=True, scratch=tmp, git_env=push_env)
-            if not res_push.pushed:
-                raise AssertionError("expected push_pr=True to push up-to-date branch")
-            rem_after = _git_capture(wt_a, "ls-remote", "--heads", "origin", "refs/heads/feat/slice-a", env=push_env).split()[0]
-            if rem_after != res_push.head_sha:
-                raise AssertionError(f"remote tip mismatch after push_pr: {rem_after} != {res_push.head_sha}")
+            eq("feat/slice-a retry pushed", res_push.pushed, True)
+            eq("origin/feat/slice-a", _git_capture(wt_a, "ls-remote", "--heads", "origin", "refs/heads/feat/slice-a", env=push_env).split()[0], res_push.head_sha)
 
             collab = tmp / "collab"
             subprocess.run(["git", "clone", "-q", "-b", "feat/slice-a", str(origin), str(collab)], env=push_env, check=True)
             collab_sha = commit_file(collab, "crates/v16-ir/src/collab.rs", "// SPDX-License-Identifier: MIT\npub fn c() -> u32 { 9 }\n", "feat: collab commit")
             _git_capture(collab, "push", "-q", "origin", "HEAD:refs/heads/feat/slice-a", env=push_env)
+            _git_capture(wt_a, "fetch", "--no-tags", "origin", "refs/heads/feat/slice-a:refs/remotes/origin/feat/slice-a", env=push_env)
             stale_local = _git_capture(wt_a, "rev-parse", "HEAD", env=push_env)
-            _expect_queue_err(
-                "[remote-branch-ahead]",
-                lambda: land_one_worktree(wt_a, lock_token=tok, gate_commands=noop, push_pr=True, scratch=tmp, git_env=push_env),
-            )
-            rem_still = _git_capture(wt_a, "ls-remote", "--heads", "origin", "refs/heads/feat/slice-a", env=push_env).split()[0]
-            if rem_still != collab_sha or _git_capture(wt_a, "rev-parse", "HEAD", env=push_env) != stale_local:
-                raise AssertionError("stale local branch mutated remote or local HEAD after [remote-branch-ahead]")
-    return 11
+            _expect_queue_err("[remote-branch-ahead]", lambda: land_one_worktree(wt_a, lock_token=tok, gate_commands=noop, push_pr=True, scratch=tmp, git_env=push_env))
+            eq("origin/feat/slice-a", _git_capture(wt_a, "ls-remote", "--heads", "origin", "refs/heads/feat/slice-a", env=push_env).split()[0], collab_sha)
+            eq("wt_a HEAD", _git_capture(wt_a, "rev-parse", "HEAD", env=push_env), stale_local)
+    return 12
 
 
 def main(argv: list[str] | None = None) -> int:
