@@ -150,6 +150,8 @@ fn invert_cond(cond: CondCode) -> CondCode {
 struct A64Emit<'a> {
     asm: Assembler<'a>,
     spill_bytes: i32,
+    leaf_reg_ptrs: bool,
+    inline_ret: bool,
     deopt_lbl: Label,
     sp_lbl: Label,
     epi_lbl: Label,
@@ -331,17 +333,22 @@ impl<'a> A64Emit<'a> {
                 }
             }
             RaInst::Return => {
-                self.sp_mem(true, x17, self.spill_bytes + 16, x16);
+                let out_base = if self.leaf_reg_ptrs {
+                    x2
+                } else {
+                    self.sp_mem(true, x17, self.spill_bytes + 16, x16);
+                    x17
+                };
                 for (idx, &al) in a.iter().enumerate() {
                     let off = checked_byte_off(idx)?;
                     if let Some(s) = al.as_stack() {
                         self.sp_mem(true, x0, checked_byte_off(s.index())?, x16);
                     }
                     let addr = if off <= 32760 {
-                        ptr(x17, off)
+                        ptr(out_base, off)
                     } else {
                         self.mov_imm64(x16, i64::from(off) as u64);
-                        self.asm.add(x16, x17, x16);
+                        self.asm.add(x16, out_base, x16);
                         ptr(x16, 0)
                     };
                     if al.is_stack() {
@@ -351,7 +358,12 @@ impl<'a> A64Emit<'a> {
                     }
                 }
                 self.asm.mov(w(0), imm(i64::from(STATUS_OK)));
-                self.asm.b(self.epi_lbl);
+                if self.inline_ret {
+                    self.asm.ldp(x29, x30, ptr_post(sp, 16));
+                    self.asm.ret(x30);
+                } else {
+                    self.asm.b(self.epi_lbl);
+                }
             }
             RaInst::Deopt => self.asm.b(self.deopt_lbl),
             RaInst::Op {
@@ -361,13 +373,18 @@ impl<'a> A64Emit<'a> {
                 ..
             } => match op {
                 PrimOp::Param { index } => {
-                    self.sp_mem(true, x16, self.spill_bytes, x17);
+                    let arg_base = if self.leaf_reg_ptrs {
+                        x0
+                    } else {
+                        self.sp_mem(true, x16, self.spill_bytes, x17);
+                        x16
+                    };
                     let off = i32::from(index) * 8;
                     let addr = if off <= 32760 {
-                        ptr(x16, off)
+                        ptr(arg_base, off)
                     } else {
                         self.mov_imm64(x17, i64::from(off) as u64);
-                        self.asm.add(x16, x16, x17);
+                        self.asm.add(x16, arg_base, x17);
                         ptr(x16, 0)
                     };
                     self.mem_alloc(true, a[0], addr);
@@ -637,11 +654,14 @@ fn emit(func: &RaFunc, out: &Output) -> Result<EmitOutput, CodegenError> {
         pin,
     );
     let saved_d = used_callee_saves(out, RegClass::Float, &[8, 9, 10, 11, 12, 13, 14, 15], None);
+    let leaf_reg_ptrs = !func.needs_rt;
+    let ptr_save_bytes = if leaf_reg_ptrs { 0 } else { 32 };
     let spill_bytes = (out.num_spillslots * 8 + 15) & !15;
     let save_x_bytes = (saved_x.len() * 8 + 15) & !15;
-    let frame_sub = spill_bytes + 32 + save_x_bytes + ((saved_d.len() * 8 + 15) & !15);
-    let x_off = |i: usize| (spill_bytes + 32 + i * 8) as i32;
-    let d_off = |i: usize| (spill_bytes + 32 + save_x_bytes + i * 8) as i32;
+    let frame_sub = spill_bytes + ptr_save_bytes + save_x_bytes + ((saved_d.len() * 8 + 15) & !15);
+    let inline_ret = frame_sub == 0 && saved_x.is_empty() && saved_d.is_empty();
+    let x_off = |i: usize| (spill_bytes + ptr_save_bytes + i * 8) as i32;
+    let d_off = |i: usize| (spill_bytes + ptr_save_bytes + save_x_bytes + i * 8) as i32;
     let (redir, next_bb) = compute_layout(func, out);
 
     let mut buf = CodeBuffer::new(Environment::new(Arch::AArch64));
@@ -651,6 +671,8 @@ fn emit(func: &RaFunc, out: &Output) -> Result<EmitOutput, CodegenError> {
     let mut em = A64Emit {
         asm,
         spill_bytes: spill_bytes as i32,
+        leaf_reg_ptrs,
+        inline_ret,
         deopt_lbl,
         sp_lbl,
         epi_lbl,
@@ -670,7 +692,9 @@ fn emit(func: &RaFunc, out: &Output) -> Result<EmitOutput, CodegenError> {
             cfa_offset: -8,
         },
     ];
-    em.sp_adjust(false, frame_sub);
+    if frame_sub > 0 {
+        em.sp_adjust(false, frame_sub);
+    }
     for (i, &hw) in saved_x.iter().enumerate() {
         let off = x_off(i);
         em.sp_mem(false, x(u32::from(hw)), off, x17);
@@ -687,11 +711,13 @@ fn emit(func: &RaFunc, out: &Output) -> Result<EmitOutput, CodegenError> {
             cfa_offset: -16 - (frame_sub as i32) + off,
         });
     }
-    em.sp_mem(false, x0, em.spill_bytes, x17);
-    if func.needs_rt {
-        em.asm.mov(x(u32::from(RT_REG_HW)), x1);
+    if !leaf_reg_ptrs {
+        em.sp_mem(false, x0, em.spill_bytes, x17);
+        if func.needs_rt {
+            em.asm.mov(x(u32::from(RT_REG_HW)), x1);
+        }
+        em.sp_mem(false, x2, em.spill_bytes + 16, x17);
     }
-    em.sp_mem(false, x2, em.spill_bytes + 16, x17);
     let prolog_end_offset = em.asm.data().len() as u32;
 
     let loc_labels = crate::isa::emit_blocks!(em, func, out, next_bb, ?);
@@ -708,7 +734,9 @@ fn emit(func: &RaFunc, out: &Output) -> Result<EmitOutput, CodegenError> {
     for (i, &hw) in saved_x.iter().enumerate().rev() {
         em.sp_mem(true, x(u32::from(hw)), x_off(i), x17);
     }
-    em.sp_adjust(true, frame_sub);
+    if frame_sub > 0 {
+        em.sp_adjust(true, frame_sub);
+    }
     em.asm.ldp(x29, x30, ptr_post(sp, 16));
     em.asm.ret(x30);
     let cfi = PrologueCfi {

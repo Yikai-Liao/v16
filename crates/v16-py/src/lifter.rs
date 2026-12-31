@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -63,6 +63,7 @@ pub const MATH2_OPS: &[Math2] = Math2::ALL;
 pub enum LiftErr {
     BudgetExhausted(&'static str),
     UnsupportedExceptionTable,
+    UnsupportedOp,
     UnsupportedGlobal {
         reason: String,
         watched_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
@@ -78,6 +79,7 @@ impl LiftErr {
             Self::UnsupportedExceptionTable => {
                 "unsupported exception table (non-empty co_exceptiontable)"
             }
+            Self::UnsupportedOp => "unsupported opcode semantics",
             Self::UnsupportedGlobal { reason, .. }
             | Self::UnsupportedArgTypes(reason)
             | Self::Structural(reason) => reason,
@@ -89,10 +91,39 @@ fn s_err(msg: &str) -> LiftErr {
     LiftErr::Structural(msg.into())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetSlot {
+    Boxed(ValType),
+    ForwardedParam(u16),
+    DynamicParam(ValType, usize),
+    AliasSlot(usize),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RetKind {
-    Scalar(ValType),
-    Tuple(Box<[ValType]>),
+    None,
+    Scalar(RetSlot),
+    Tuple(Box<[RetSlot]>),
+}
+
+impl RetKind {
+    #[inline(always)]
+    pub fn out_len(&self) -> usize {
+        match self {
+            Self::None => 1,
+            Self::Scalar(RetSlot::DynamicParam(_, p)) => *p + 1,
+            Self::Scalar(_) => 1,
+            Self::Tuple(slots) => {
+                let mut n = slots.len().max(1);
+                for slot in slots {
+                    if let RetSlot::DynamicParam(_, p) = *slot {
+                        n = n.max(p + 1);
+                    }
+                }
+                n
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -159,6 +190,7 @@ enum Step<T> {
 enum Slot<T> {
     Val(T),
     Tuple(Box<[T]>),
+    ConstTuple(Box<[T]>),
     RangeObj(T, T, Step<T>),
     RangeIter(T, T, Step<T>),
     Static(StaticSlot),
@@ -172,9 +204,11 @@ impl<T: Copy> Slot<T> {
     fn into_val(self) -> Result<T, LiftErr> {
         match self {
             Self::Val(v) => Ok(v),
-            Self::Tuple(_) | Self::RangeObj(..) | Self::RangeIter(..) | Self::Static(_) => {
-                Err(LiftErr::UnsupportedArgTypes("expected scalar value".into()))
-            }
+            Self::Tuple(_)
+            | Self::ConstTuple(_)
+            | Self::RangeObj(..)
+            | Self::RangeIter(..)
+            | Self::Static(_) => Err(LiftErr::UnsupportedArgTypes("expected scalar value".into())),
         }
     }
 
@@ -186,6 +220,7 @@ impl<T: Copy> Slot<T> {
         match self {
             Self::Val(a) => Slot::Val(f(a)),
             Self::Tuple(vs) => Slot::Tuple(vs.into_iter().map(f).collect()),
+            Self::ConstTuple(vs) => Slot::ConstTuple(vs.into_iter().map(f).collect()),
             Self::RangeObj(a, b, s) => Slot::RangeObj(f(a), f(b), ms(s, &mut f)),
             Self::RangeIter(a, b, s) => Slot::RangeIter(f(a), f(b), ms(s, &mut f)),
             Self::Static(s) => Slot::Static(s),
@@ -195,7 +230,7 @@ impl<T: Copy> Slot<T> {
     fn push_into(&self, out: &mut Vec<T>) {
         match self {
             Self::Val(a) => out.push(*a),
-            Self::Tuple(vs) => out.extend(vs.iter().copied()),
+            Self::Tuple(vs) | Self::ConstTuple(vs) => out.extend(vs.iter().copied()),
             Self::RangeObj(a, b, s) | Self::RangeIter(a, b, s) => {
                 out.extend([*a, *b]);
                 if let Step::Dyn(c) = *s {
@@ -564,6 +599,27 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         if let Some(s) = island::unbox_scalar(raw) {
             frame.stack.push(self.scalar_slot(bb, s));
             Ok(())
+        } else if island::is_exact_tuple(raw) {
+            let len = island::tuple_len(raw).ok_or_else(|| s_err("invalid tuple constant"))?;
+            let mut values = Vec::with_capacity(len);
+            for i in 0..len {
+                let item = island::tuple_item(raw, i).ok_or_else(|| s_err("invalid tuple item"))?;
+                let Some(scalar) = island::unbox_scalar(item) else {
+                    return Err(s_err("unsupported tuple constant"));
+                };
+                match self.scalar_slot(bb, scalar) {
+                    StackSlot::Val(value) => values.push(value),
+                    StackSlot::Tuple(_)
+                    | StackSlot::ConstTuple(_)
+                    | StackSlot::RangeObj(..)
+                    | StackSlot::RangeIter(..)
+                    | StackSlot::Static(_) => return Err(s_err("unsupported tuple constant")),
+                }
+            }
+            frame
+                .stack
+                .push(StackSlot::ConstTuple(values.into_boxed_slice()));
+            Ok(())
         } else if island::is_exact_str(raw) {
             frame
                 .stack
@@ -811,21 +867,44 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             let (ins, next_pc) = (self.insns[pc], pc + 1);
             match ins.op {
                 Op::Nop => {}
-                Op::LoadFast(i) => frame.push_val(frame.load_local(i)?),
+                Op::LoadFast(i) => {
+                    if usize::from(i) >= self.meta.nlocals() {
+                        return Err(s_err("local slot OOB"));
+                    }
+                    frame.push_val(frame.load_local(i)?);
+                }
                 Op::LoadFastPair(a, b) => {
+                    if usize::from(a) >= self.meta.nlocals()
+                        || usize::from(b) >= self.meta.nlocals()
+                    {
+                        return Err(s_err("local slot OOB"));
+                    }
                     frame.push_val(frame.load_local(a)?);
                     frame.push_val(frame.load_local(b)?);
                 }
                 Op::StoreFast(i) => {
+                    if usize::from(i) >= self.meta.nlocals() {
+                        return Err(s_err("local slot OOB"));
+                    }
                     let v = frame.pop_val()?;
                     frame.store_local(i, v)?;
                 }
                 Op::StoreFastPair(a, b) => {
+                    if usize::from(a) >= self.meta.nlocals()
+                        || usize::from(b) >= self.meta.nlocals()
+                    {
+                        return Err(s_err("local slot OOB"));
+                    }
                     let (v1, v2) = (frame.pop_val()?, frame.pop_val()?);
                     frame.store_local(a, v1)?;
                     frame.store_local(b, v2)?;
                 }
                 Op::StoreLoadFast(st, ld) => {
+                    if usize::from(st) >= self.meta.nlocals()
+                        || usize::from(ld) >= self.meta.nlocals()
+                    {
+                        return Err(s_err("local slot OOB"));
+                    }
                     let v = frame.pop_val()?;
                     frame.store_local(st, v)?;
                     frame.push_val(frame.load_local(ld)?);
@@ -881,6 +960,7 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                         }
                         StackSlot::Val(_)
                         | StackSlot::Tuple(_)
+                        | StackSlot::ConstTuple(_)
                         | StackSlot::RangeObj(..)
                         | StackSlot::RangeIter(..)
                         | StackSlot::Static(_) => return Err(s_err("LOAD_ATTR non-math")),
@@ -1020,11 +1100,24 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                     frame.stack.swap(top, idx);
                 }
                 Op::Call(argc) => self.emit_call(&mut bb, argc, &mut frame)?,
-                Op::BuildTuple(n) if n >= 2 => {
+                Op::BuildTuple(n) => {
                     let mut elems: Vec<ValueId> =
                         (0..n).map(|_| frame.pop_val()).collect::<Result<_, _>>()?;
                     elems.reverse();
                     frame.stack.push(StackSlot::Tuple(elems.into_boxed_slice()));
+                }
+                Op::UnpackSequence(n) => {
+                    let (StackSlot::Tuple(elems) | StackSlot::ConstTuple(elems)) =
+                        frame.pop_slot("UNPACK_SEQUENCE underflow")?
+                    else {
+                        return Err(LiftErr::UnsupportedOp);
+                    };
+                    if elems.len() != n as usize {
+                        return Err(LiftErr::UnsupportedOp);
+                    }
+                    frame
+                        .stack
+                        .extend(elems.iter().rev().copied().map(StackSlot::Val));
                 }
                 Op::ReturnValue => {
                     let top = frame.pop_slot("RETURN_VALUE underflow")?;
@@ -1032,13 +1125,35 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                         return Err(s_err("non-empty stack on return"));
                     }
                     let (rk, term) = match top {
-                        StackSlot::Val(v) => {
-                            (RetKind::Scalar(self.val_ty(v)), Terminator::Return(v))
+                        StackSlot::Val(v) => (
+                            RetKind::Scalar(RetSlot::Boxed(self.val_ty(v))),
+                            Terminator::Return(v),
+                        ),
+                        StackSlot::Tuple(vs) | StackSlot::ConstTuple(vs) if vs.is_empty() => {
+                            let zero = self.graph.const_i64(bb, 0);
+                            (RetKind::Tuple(Box::new([])), Terminator::Return(zero))
+                        }
+                        StackSlot::ConstTuple(_) => {
+                            return Err(s_err("escaping constant tuple"));
+                        }
+                        StackSlot::Tuple(vs) if vs.len() == 1 => {
+                            let ty = self.val_ty(vs[0]);
+                            (
+                                RetKind::Tuple(vec![RetSlot::Boxed(ty)].into_boxed_slice()),
+                                Terminator::Return(vs[0]),
+                            )
                         }
                         StackSlot::Tuple(vs) => (
-                            RetKind::Tuple(vs.iter().map(|&v| self.val_ty(v)).collect()),
+                            RetKind::Tuple(
+                                vs.iter().map(|&v| RetSlot::Boxed(self.val_ty(v))).collect(),
+                            ),
                             Terminator::ReturnTuple(vs),
                         ),
+                        StackSlot::Static(StaticSlot::NoneConst) => {
+                            let zero = self.graph.const_i64(bb, 0);
+                            self.const_i64s.insert(zero, 0);
+                            (RetKind::None, Terminator::Return(zero))
+                        }
                         StackSlot::RangeObj(..)
                         | StackSlot::RangeIter(..)
                         | StackSlot::Static(_) => return Err(s_err("unsupported return shape")),
@@ -1050,7 +1165,23 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                     self.graph.set_term(bb, term);
                     return Ok(());
                 }
-                Op::BuildTuple(_) | Op::Unsupported(_) => {
+                Op::LoadDeref(slot) => {
+                    let slot = usize::try_from(slot).map_err(|_| s_err("LOAD_DEREF slot OOB"))?;
+                    if slot < self.meta.nlocals()
+                        || slot >= self.meta.nlocals() + self.meta.nfreevars()
+                    {
+                        return Err(s_err("LOAD_DEREF slot OOB"));
+                    }
+                    frame.push_val(
+                        frame
+                            .locals
+                            .get(slot)
+                            .copied()
+                            .flatten()
+                            .ok_or_else(|| s_err("LOAD_DEREF uninit"))?,
+                    );
+                }
+                Op::Unsupported(_) => {
                     return Err(LiftErr::Structural(format!("unsupported op {:?}", ins.op)));
                 }
             }
@@ -1060,25 +1191,34 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
     }
 }
 
-type LiveStep = ([Option<usize>; 2], [Option<u16>; 2], [Option<u16>; 2]);
+type LiveStep = ([Option<usize>; 2], [Option<usize>; 2], [Option<usize>; 2]);
 
 fn op_live(op: CanonicalOp, next: Option<usize>, off: &BTreeMap<u32, usize>) -> LiveStep {
     use CanonicalOp as Op;
     let tgt = |t| off.get(&t).copied();
     let (ns, nl, fall) = ([None; 2], [None; 2], [next, None]);
     match op {
-        Op::ReturnValue | Op::Unsupported(_) | Op::BuildTuple(0 | 1) => (ns, nl, nl),
+        Op::ReturnValue | Op::Unsupported(_) => (ns, nl, nl),
         Op::Jump(t, _) => ([tgt(t), None], nl, nl),
         Op::PopJumpIf(t, _) | Op::PopJumpNone(t, _) | Op::ForIter(t) => ([next, tgt(t)], nl, nl),
-        Op::StoreFast(a) => (fall, nl, [Some(a), None]),
-        Op::StoreFastPair(a, b) => (fall, nl, [Some(a), Some(b)]),
+        Op::StoreFast(a) => (fall, nl, [Some(usize::from(a)), None]),
+        Op::StoreFastPair(a, b) => (fall, nl, [Some(usize::from(a)), Some(usize::from(b))]),
         // Store executes before load: backward transfer emits use(ld) then kill(st),
         // so when st == ld the incoming value of st is NOT live before this instruction.
-        Op::StoreLoadFast(st, ld) => (fall, [Some(ld), None], [Some(st), None]),
-        Op::LoadFast(a) => (fall, [Some(a), None], nl),
-        Op::LoadFastPair(a, b) => (fall, [Some(a), Some(b)], nl),
+        Op::StoreLoadFast(st, ld) => (
+            fall,
+            [Some(usize::from(ld)), None],
+            [Some(usize::from(st)), None],
+        ),
+        Op::LoadFast(a) => (fall, [Some(usize::from(a)), None], nl),
+        Op::LoadFastPair(a, b) => (fall, [Some(usize::from(a)), Some(usize::from(b))], nl),
+        Op::LoadDeref(a) => (fall, [Some(a as usize), None], nl),
         Op::Nop | Op::LoadConst(_) | Op::LoadSmallInt(_) | Op::LoadObject(_) => (fall, nl, nl),
-        Op::LoadGlobal(..) | Op::LoadAttr(..) | Op::Call(_) | Op::BuildTuple(_) => (fall, nl, nl),
+        Op::LoadGlobal(..)
+        | Op::LoadAttr(..)
+        | Op::Call(_)
+        | Op::BuildTuple(_)
+        | Op::UnpackSequence(_) => (fall, nl, nl),
         Op::BinaryOp(_) | Op::UnaryNeg | Op::UnaryInvert | Op::UnaryNot => (fall, nl, nl),
         Op::CompareOp(_) | Op::ToBool | Op::GetIter | Op::PopIter | Op::PopTop => (fall, nl, nl),
         Op::PushNull | Op::Copy(_) | Op::Swap(_) => (fall, nl, nl),
@@ -1202,7 +1342,7 @@ fn analyze_bytecode(
             or_words(&mut tmp, &live[s * words..(s + 1) * words]);
         }
         for (slots, on) in [(uses, true), (defs, false)] {
-            let it = slots.into_iter().flatten().map(usize::from);
+            let it = slots.into_iter().flatten();
             for i in it.filter(|&i| i < nlocals) {
                 let m = 1u64 << (i % 64);
                 tmp[i / 64] = (tmp[i / 64] & !m) | (u64::from(on) * m);
@@ -1211,7 +1351,7 @@ fn analyze_bytecode(
         if let Some(&h) = active.last()
             && let Some(lp) = loops.get_mut(&h)
         {
-            let it = defs.into_iter().flatten().map(usize::from);
+            let it = defs.into_iter().flatten();
             for i in it.filter(|&i| i < nlocals) {
                 lp.assignments[i / 64] |= 1u64 << (i % 64);
             }
@@ -1245,7 +1385,7 @@ fn analyze_bytecode(
         for s in uniq_succs(succs).into_iter().flatten() {
             or_words(&mut tmp, &live[s * words..(s + 1) * words]);
         }
-        let it = defs.into_iter().flatten().map(usize::from);
+        let it = defs.into_iter().flatten();
         for i in it.filter(|&i| i < nlocals) {
             tmp[i / 64] &= !(1u64 << (i % 64));
         }
@@ -1269,13 +1409,36 @@ fn analyze_bytecode(
 /// Fast structural pre-filter rejecting non-scalar code before patching `vectorcall`.
 pub fn is_scalar_candidate(meta: &CodeMeta<'_>) -> bool {
     use CanonicalOp as Op;
-    if !meta.is_plain_scalar_sig() {
+    if !meta.is_plain_scalar_sig() || meta.ncellvars() != 0 {
         return false;
     }
+    let free_start = meta.nlocals();
+    let free_end = free_start + meta.nfreevars();
     let mut prev_global = false;
     for item in meta.decode() {
         let Ok(ins) = item else { return false };
-        if matches!(ins.op, Op::Unsupported(_) | Op::BuildTuple(0 | 1))
+        if matches!(
+            ins.op,
+            Op::LoadFast(slot)
+                if usize::from(slot) >= meta.nlocals()
+        ) || matches!(
+            ins.op,
+            Op::LoadFastPair(a, b)
+                if usize::from(a) >= meta.nlocals() || usize::from(b) >= meta.nlocals()
+        ) || matches!(
+            ins.op,
+            Op::StoreFast(slot)
+                if usize::from(slot) >= meta.nlocals()
+        ) || matches!(
+            ins.op,
+            Op::StoreFastPair(a, b)
+                if usize::from(a) >= meta.nlocals() || usize::from(b) >= meta.nlocals()
+        ) || matches!(
+            ins.op,
+            Op::StoreLoadFast(st, ld)
+                if usize::from(st) >= meta.nlocals() || usize::from(ld) >= meta.nlocals()
+        ) || matches!(ins.op, Op::LoadDeref(slot) if (slot as usize) < free_start || (slot as usize) >= free_end)
+            || matches!(ins.op, Op::Unsupported(_))
             || (!prev_global && matches!(ins.op, Op::LoadAttr(..)))
         {
             return false;
@@ -1310,7 +1473,11 @@ pub fn lift_function<'py>(
     if !meta.is_plain_scalar_sig() {
         return Err(s_err("unsupported signature or flags"));
     }
-    if meta.argcount() != arg_types.len() {
+    let expected_params = meta
+        .argcount()
+        .checked_add(meta.nfreevars())
+        .ok_or_else(|| s_err("parameter count overflow"))?;
+    if expected_params != arg_types.len() {
         return Err(LiftErr::UnsupportedArgTypes("argcount mismatch".into()));
     }
     let (mut insns, mut offset_to_idx) = (Vec::new(), BTreeMap::new());
@@ -1322,12 +1489,25 @@ pub fn lift_function<'py>(
     if insns.is_empty() {
         return Err(s_err("empty bytecode"));
     }
-    let analysis = analyze_bytecode(&insns, &offset_to_idx, meta.nlocals())?;
+    let slot_count = meta
+        .nlocals()
+        .checked_add(meta.nfreevars())
+        .ok_or_else(|| s_err("local slot count overflow"))?;
+    let analysis = analyze_bytecode(&insns, &offset_to_idx, slot_count)?;
     let mut graph = PrimGraph::new(arg_types.to_vec());
     let entry = graph.entry;
     let entry_frame = Frame {
-        locals: (0..meta.nlocals())
-            .map(|i| (i < arg_types.len()).then(|| graph.param(entry, i as u16)))
+        locals: (0..slot_count)
+            .map(|i| {
+                if i < meta.argcount() {
+                    Some(graph.param(entry, i as u16))
+                } else if i < meta.nlocals() {
+                    None
+                } else {
+                    let j = i - meta.nlocals();
+                    Some(graph.param(entry, (meta.argcount() + j) as u16))
+                }
+            })
             .collect(),
         stack: Vec::new(),
     };
@@ -1356,6 +1536,7 @@ pub fn lift_function<'py>(
         ctx.process_block(pc, &shape, bb)?;
     }
     let ret_kind = ctx.ret_kind.ok_or_else(|| s_err("no reachable return"))?;
+    let ret_kind = finalize_ret_kind(&mut ctx.graph, ret_kind)?;
     verify_graph(&ctx.graph).map_err(|e| LiftErr::Structural(format!("verify_graph: {e:?}")))?;
     let guards_in_loop = guards_in_loops(&ctx.graph);
     let has_safepoint = ctx
@@ -1369,6 +1550,249 @@ pub fn lift_function<'py>(
         epoch_checks: ctx.watched_epochs,
         guards_in_loop,
         has_safepoint,
+    })
+}
+
+fn finalize_ret_kind(graph: &mut PrimGraph, ret_kind: RetKind) -> Result<RetKind, LiftErr> {
+    let (is_scalar, base_tys): (bool, Vec<ValType>) = match &ret_kind {
+        RetKind::None => return Ok(ret_kind),
+        RetKind::Scalar(RetSlot::Boxed(ty)) => (true, vec![*ty]),
+        RetKind::Tuple(slots) if slots.is_empty() => return Ok(ret_kind),
+        RetKind::Tuple(slots) => (
+            false,
+            slots
+                .iter()
+                .map(|s| match *s {
+                    RetSlot::Boxed(ty) => ty,
+                    RetSlot::ForwardedParam(_)
+                    | RetSlot::DynamicParam(..)
+                    | RetSlot::AliasSlot(_) => {
+                        unreachable!("placeholder slots are boxed")
+                    }
+                })
+                .collect(),
+        ),
+        RetKind::Scalar(_) => unreachable!("placeholder scalar slot is boxed"),
+    };
+    if base_tys.iter().all(|&ty| ty == ValType::Bool) {
+        return Ok(ret_kind);
+    }
+
+    // Fast path for the common case (plain computed scalar return, zero allocations).
+    if is_scalar {
+        let mut saw_ret = false;
+        let mut all_computed = true;
+        let mut single_param: Option<Option<u16>> = None;
+        for blk in graph.blocks.values() {
+            let Terminator::Return(v) = blk.term else {
+                continue;
+            };
+            saw_ret = true;
+            let inst_op = graph
+                .insts
+                .values()
+                .find(|i| i.result.is_some_and(|(rv, _)| rv == v))
+                .map(|i| &i.op);
+            match inst_op {
+                Some(PrimOp::Param { index }) => {
+                    all_computed = false;
+                    single_param = match single_param {
+                        None => Some(Some(*index)),
+                        Some(Some(prev)) if prev == *index => Some(Some(prev)),
+                        _ => Some(None),
+                    };
+                }
+                Some(_) => {
+                    single_param = Some(None);
+                }
+                None => {
+                    all_computed = false;
+                    single_param = Some(None);
+                }
+            }
+        }
+        if saw_ret && all_computed {
+            return Ok(ret_kind);
+        }
+        if let Some(Some(idx)) = single_param {
+            return Ok(RetKind::Scalar(RetSlot::ForwardedParam(idx)));
+        }
+    }
+
+    let mut param_of: BTreeMap<ValueId, u16> = BTreeMap::new();
+    let mut computed: BTreeSet<ValueId> = BTreeSet::new();
+    for inst in graph.insts.values() {
+        if let Some((v, _)) = inst.result {
+            if let PrimOp::Param { index } = inst.op {
+                param_of.insert(v, index);
+            } else {
+                computed.insert(v);
+            }
+        }
+    }
+    let mut block_of_bp: BTreeMap<ValueId, (BlockId, usize)> = BTreeMap::new();
+    let mut incoming: BTreeMap<ValueId, Vec<ValueId>> = BTreeMap::new();
+    for (bb, blk) in graph.blocks.iter() {
+        for (pidx, &(pv, _)) in blk.params.iter().enumerate() {
+            block_of_bp.insert(pv, (bb, pidx));
+        }
+        for (succ, args) in blk.term.succs().into_iter().flatten() {
+            for (&(param_v, _), &arg_v) in graph.blocks[succ].params.iter().zip(args.iter()) {
+                incoming.entry(param_v).or_default().push(arg_v);
+            }
+        }
+    }
+
+    let n_slots = base_tys.len();
+    let mut ret_bbs: Vec<(BlockId, Vec<ValueId>)> = Vec::new();
+    for (bb, blk) in graph.blocks.iter() {
+        match (&blk.term, n_slots) {
+            (Terminator::Return(v), 1) => ret_bbs.push((bb, vec![*v])),
+            (Terminator::ReturnTuple(vs), n) if vs.len() == n => ret_bbs.push((bb, vs.to_vec())),
+            _ => {}
+        }
+    }
+    if ret_bbs.is_empty() {
+        return Err(s_err("no reachable return"));
+    }
+
+    let mut final_slots: Vec<RetSlot> = Vec::with_capacity(n_slots);
+    let mut dynamic_slot_indices: Vec<usize> = Vec::new();
+    let mut all_bps: BTreeSet<ValueId> = BTreeSet::new();
+    let mut next_out_idx = n_slots;
+
+    for (k, &ty) in base_tys.iter().enumerate() {
+        if ty == ValType::Bool {
+            final_slots.push(RetSlot::Boxed(ValType::Bool));
+            continue;
+        }
+        if !is_scalar {
+            let mut full_alias = None;
+            let mut partial_alias = false;
+            for prev in 0..k {
+                let all_eq = ret_bbs.iter().all(|(_, vs)| vs[k] == vs[prev]);
+                let any_eq = ret_bbs.iter().any(|(_, vs)| vs[k] == vs[prev]);
+                if all_eq {
+                    full_alias = Some(prev);
+                    break;
+                }
+                if any_eq {
+                    partial_alias = true;
+                }
+            }
+            if let Some(prev) = full_alias {
+                final_slots.push(RetSlot::AliasSlot(prev));
+                continue;
+            }
+            if partial_alias {
+                return Err(s_err("conditional tuple element alias"));
+            }
+        }
+        let mut stack: Vec<ValueId> = ret_bbs.iter().map(|(_, vs)| vs[k]).collect();
+        let mut seen: BTreeSet<ValueId> = stack.iter().copied().collect();
+        let (mut found_param, mut saw_computed, mut ambiguous) = (None, false, false);
+        while let Some(cur) = stack.pop() {
+            if let Some(&idx) = param_of.get(&cur) {
+                if found_param.is_some_and(|prev| prev != idx) {
+                    ambiguous = true;
+                }
+                found_param = Some(idx);
+            } else if computed.contains(&cur) {
+                saw_computed = true;
+            } else if let Some(preds) = incoming.get(&cur) {
+                for &pv in preds {
+                    if seen.insert(pv) {
+                        stack.push(pv);
+                    }
+                }
+            }
+        }
+        match (found_param, saw_computed || ambiguous) {
+            (None, _) => final_slots.push(RetSlot::Boxed(ty)),
+            (Some(idx), false) => final_slots.push(RetSlot::ForwardedParam(idx)),
+            (Some(_), true) => {
+                let prov_out = next_out_idx;
+                next_out_idx += 1;
+                final_slots.push(RetSlot::DynamicParam(ty, prov_out));
+                dynamic_slot_indices.push(k);
+                for v in seen {
+                    if block_of_bp.contains_key(&v) {
+                        all_bps.insert(v);
+                    }
+                }
+            }
+        }
+    }
+
+    if !dynamic_slot_indices.is_empty() {
+        let mut prov_bp: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+        let mut bb_added: BTreeMap<BlockId, Vec<usize>> = BTreeMap::new();
+        for bp in all_bps {
+            let (bb, orig_idx) = block_of_bp[&bp];
+            let pv = graph.add_block_param(bb, ValType::I64);
+            prov_bp.insert(bp, pv);
+            bb_added.entry(bb).or_default().push(orig_idx);
+        }
+
+        let all_bbs: Vec<BlockId> = graph.blocks.keys().collect();
+        for pred_bb in all_bbs {
+            let succ_edges: [Option<(BlockId, Vec<ValueId>)>; 2] = {
+                let [e0, e1] = graph.blocks[pred_bb].term.succs();
+                [
+                    e0.map(|(s, a)| (s, a.to_vec())),
+                    e1.map(|(s, a)| (s, a.to_vec())),
+                ]
+            };
+            let mut extras: [Vec<ValueId>; 2] = [Vec::new(), Vec::new()];
+            for (ei, edge) in succ_edges.iter().enumerate() {
+                if let Some((succ_bb, orig_args)) = edge
+                    && let Some(added) = bb_added.get(succ_bb)
+                {
+                    for &orig_idx in added {
+                        let av = orig_args[orig_idx];
+                        let pv = if let Some(&idx) = param_of.get(&av) {
+                            graph.const_i64(pred_bb, i64::from(idx))
+                        } else if let Some(&p) = prov_bp.get(&av) {
+                            p
+                        } else {
+                            graph.const_i64(pred_bb, -1)
+                        };
+                        extras[ei].push(pv);
+                    }
+                }
+            }
+            for (ei, slot) in graph.blocks[pred_bb]
+                .term
+                .succs_mut()
+                .into_iter()
+                .enumerate()
+            {
+                if let Some((_, args)) = slot {
+                    args.extend(extras[ei].iter().copied());
+                }
+            }
+        }
+
+        for (bb, mut vals) in ret_bbs {
+            for &k in &dynamic_slot_indices {
+                let v = vals[k];
+                let pv = if let Some(&idx) = param_of.get(&v) {
+                    graph.const_i64(bb, i64::from(idx))
+                } else if let Some(&p) = prov_bp.get(&v) {
+                    p
+                } else {
+                    graph.const_i64(bb, -1)
+                };
+                vals.push(pv);
+            }
+            graph.set_term(bb, Terminator::ReturnTuple(vals.into_boxed_slice()));
+        }
+    }
+
+    Ok(if is_scalar {
+        RetKind::Scalar(final_slots[0])
+    } else {
+        RetKind::Tuple(final_slots.into_boxed_slice())
     })
 }
 

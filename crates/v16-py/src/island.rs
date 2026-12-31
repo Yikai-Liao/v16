@@ -14,12 +14,13 @@ use pyo3::ffi;
 use pyo3::types::{PyDict, PyDictMethods, PyList};
 use pyo3::{Bound, PyAny, PyErr, PyResult, Python};
 use v16_codegen::{JitRuntime, LibmTable, MathStatus};
-use v16_ir::{BinaryOp, CmpPred, Math1};
+use v16_ir::{BinaryOp, CmpPred, Math1, ValType};
 
 type PyObj = ffi::PyObject;
 
 pub const ENTER_OK: u32 = 0;
 pub const ENTER_OBSERVED: u32 = 1;
+pub const ENTER_NOT_PLAIN: u32 = 3;
 pub const FUNC_EV_CREATE: u32 = 0;
 pub const FUNC_EV_DESTROY: u32 = 1;
 pub const FUNC_EV_INVALIDATE: u32 = 2;
@@ -143,6 +144,8 @@ abi_struct! {
         kwonlyargcount: i32,
         nlocals: i32,
         flags: i32,
+        nfreevars: i32,
+        ncellvars: i32,
         code_len: usize,
         units: *const u16,
         consts: *mut PyObj,
@@ -200,6 +203,8 @@ pub type JitEntryFn = extern "C" fn(*const u64, *const c_void, *mut u64) -> i32;
 pub type SlowVcFn =
     extern "C" fn(*mut PyObj, *const *mut PyObj, usize, *mut PyObj, i32) -> *mut PyObj;
 
+pub const ENTER_NEED_BUF: u32 = 4;
+
 unsafe extern "C" {
     fn v16_resume_frame(
         func: *mut PyObj,
@@ -221,7 +226,7 @@ unsafe extern "C" {
         k: usize,
         s: u64,
         arity: u8,
-        e: JitEntryFn,
+        e: Option<JitEntryFn>,
         c: *mut c_void,
         tags: u16,
         ret_arity: u8,
@@ -241,6 +246,21 @@ unsafe extern "C" {
         raw: *mut u64,
         tags: *mut u8,
     ) -> u32;
+    fn v16_enter_closure_wide(
+        f: *mut PyObj,
+        a: *const *mut PyObj,
+        n: usize,
+        raw: *mut u64,
+        tags: *mut u8,
+        cap: usize,
+        total: *mut usize,
+    ) -> u32;
+    fn v16_fn_closure_tags(
+        f: *mut PyObj,
+        tags: *mut u8,
+        cap: usize,
+        nfreevars: *mut usize,
+    ) -> c_int;
     fn v16_eval_breaker_snapshot(eb: *mut *const usize, clean: *mut u64) -> c_int;
     fn v16_handle_pending_eval() -> c_int;
     fn v16_unbox_scalar(obj: *mut PyObj, bits: *mut u64) -> u32;
@@ -249,11 +269,19 @@ unsafe extern "C" {
     fn v16_fn_stock_vectorcall() -> VectorcallFn;
     fn v16_fn_set_vectorcall(f: *mut PyObj, vc: VectorcallFn);
     fn v16_fn_snapshot(f: *mut PyObj, out: *mut RawFnInfo) -> c_int;
+    fn v16_fn_cache_key(
+        f: *mut PyObj,
+        code: *mut usize,
+        globals: *mut usize,
+        builtins: *mut usize,
+    ) -> c_int;
     fn v16_register_watchers(
         fc: FuncEventCb,
         dc: DictEventCb,
+        cc: extern "C" fn(*mut PyObj),
         fi: *mut c_int,
         di: *mut c_int,
+        ci: *mut c_int,
     ) -> c_int;
     fn v16_watch_dict(wid: c_int, d: *mut PyObj) -> c_int;
     fn v16_dict_key_ascii(k: *mut PyObj, p: *mut *const u8, n: *mut usize) -> u32;
@@ -476,7 +504,7 @@ mod raw_op {
         LOAD_CONST, LOAD_SMALL_INT, LOAD_OBJECT, LOAD_GLOBAL, LOAD_ATTR, BINARY_OP,
         UNARY_NEG, UNARY_INVERT, UNARY_NOT, COMPARE_OP, TO_BOOL, POP_JUMP_IF,
         POP_JUMP_NONE, JUMP, GET_ITER, FOR_ITER, POP_ITER, POP_TOP, PUSH_NULL,
-        COPY, SWAP, CALL, BUILD_TUPLE, RETURN_VALUE,
+        COPY, SWAP, CALL, BUILD_TUPLE, UNPACK_SEQUENCE, RETURN_VALUE, LOAD_DEREF,
     );
 }
 
@@ -529,7 +557,9 @@ pub enum CanonicalOp {
     Swap(u32),
     Call(u32),
     BuildTuple(u32),
+    UnpackSequence(u32),
     ReturnValue,
+    LoadDeref(u32),
     Unsupported(u32),
 }
 
@@ -537,6 +567,20 @@ pub enum CanonicalOp {
 pub struct CanonicalInstr {
     pub offset: u32,
     pub op: CanonicalOp,
+}
+
+pub fn is_exact_tuple(obj: *mut PyObj) -> bool {
+    // SAFETY: `obj` is a live object supplied by the code object's constants.
+    !obj.is_null() && unsafe { ffi::Py_TYPE(obj) == &raw mut ffi::PyTuple_Type }
+}
+
+pub fn tuple_len(tup: *mut PyObj) -> Option<usize> {
+    if is_exact_tuple(tup) {
+        // SAFETY: Exact tuple identity was checked above and `tup` remains live.
+        Some(unsafe { ffi::PyTuple_Size(tup) as usize })
+    } else {
+        None
+    }
 }
 
 #[inline]
@@ -566,9 +610,19 @@ impl<'py> CodeMeta<'py> {
     pub fn nlocals(&self) -> usize {
         self.raw.nlocals as usize
     }
+    pub fn nfreevars(&self) -> usize {
+        self.raw.nfreevars as usize
+    }
+    pub fn ncellvars(&self) -> usize {
+        self.raw.ncellvars as usize
+    }
     pub fn is_plain_scalar_sig(&self) -> bool {
         self.raw.kwonlyargcount == 0
-            && self.argcount() <= usize::from(u16::MAX)
+            && self.raw.ncellvars == 0
+            && self
+                .argcount()
+                .checked_add(self.nfreevars())
+                .is_some_and(|n| n <= usize::from(u16::MAX))
             && (self.raw.flags & UNSUPPORTED_CO_FLAGS) == 0
             && self.raw.code_len > 0
     }
@@ -655,7 +709,9 @@ impl<'py> Iterator for CodeIter<'py> {
             raw_op::SWAP => Op::Swap(r.arg),
             raw_op::CALL => Op::Call(r.arg),
             raw_op::BUILD_TUPLE => Op::BuildTuple(r.arg),
+            raw_op::UNPACK_SEQUENCE => Op::UnpackSequence(r.arg),
             raw_op::RETURN_VALUE => Op::ReturnValue,
+            raw_op::LOAD_DEREF => Op::LoadDeref(r.arg),
             _ => Op::Unsupported(r.arg),
         };
         Some(Ok(CanonicalInstr {
@@ -670,9 +726,12 @@ pub fn code_meta<'py>(_py: Python<'py>, code: *mut PyObj) -> Option<CodeMeta<'py
     let mut raw = MaybeUninit::<RawCodeMeta>::zeroed();
     // SAFETY: Caller passes a valid `PyCodeObject*` while holding `'py`.
     unsafe {
-        (v16_code_meta(code, raw.as_mut_ptr()) == 1).then(|| CodeMeta {
-            raw: raw.assume_init(),
-            _py: PhantomData,
+        (v16_code_meta(code, raw.as_mut_ptr()) == 1).then(|| {
+            let raw = raw.assume_init();
+            CodeMeta {
+                raw,
+                _py: PhantomData,
+            }
         })
     }
 }
@@ -683,6 +742,54 @@ pub fn eval_breaker_snapshot(_py: Python<'_>) -> Option<(*const usize, usize)> {
     // SAFETY: Called on the executing Python thread with active Python thread state.
     (unsafe { v16_eval_breaker_snapshot(&mut eb_ptr, &mut clean_val) } == 1)
         .then_some((eb_ptr, clean_val as usize))
+}
+
+pub fn enter_closure_wide(
+    func: *mut PyObj,
+    args: *const *mut PyObj,
+    nargs: usize,
+    raw: &mut [u64],
+    tags: &mut [u8],
+) -> (u32, usize) {
+    assert_eq!(raw.len(), tags.len());
+    let mut total = 0;
+    // SAFETY: Caller provides valid function and argument pointers and output capacity.
+    let status = unsafe {
+        v16_enter_closure_wide(
+            func,
+            args,
+            nargs,
+            raw.as_mut_ptr(),
+            tags.as_mut_ptr(),
+            raw.len(),
+            &mut total,
+        )
+    };
+    (status, total)
+}
+
+pub fn fn_closure_tags<'py>(_py: Python<'py>, func: *mut PyObj) -> Option<Vec<ValType>> {
+    let mut nfreevars = 0usize;
+    // SAFETY: The caller holds the GIL/Python token and passes a live function pointer.
+    let status = unsafe { v16_fn_closure_tags(func, ptr::null_mut(), 0, &mut nfreevars) };
+    if status != 1 && status != 2 {
+        return None;
+    }
+    let mut tags = vec![0u8; nfreevars];
+    // SAFETY: `tags` has exactly the capacity reported by the C island.
+    let status =
+        unsafe { v16_fn_closure_tags(func, tags.as_mut_ptr(), tags.len(), &mut nfreevars) };
+    if status != 1 {
+        return None;
+    }
+    tags.into_iter()
+        .map(|tag| match tag {
+            1 => Some(ValType::I64),
+            2 => Some(ValType::F64),
+            3 => Some(ValType::Bool),
+            _ => None,
+        })
+        .collect()
 }
 
 #[inline]
@@ -733,11 +840,11 @@ pub fn hot_put(
     entry: usize,
     cnt: *const c_void,
     ret: (u16, u8),
-    safepoint: bool,
+    safepoint_and_nargs: u8,
 ) {
-    // SAFETY: Caller pins live sealed RX `entry` and live `FnCounters`; GIL-only cache slot.
+    // SAFETY: Caller pins live sealed RX `entry` (or 0 to evict) and live `FnCounters`; GIL-only.
     unsafe {
-        let f = std::mem::transmute::<usize, JitEntryFn>(entry);
+        let f = (entry != 0).then(|| std::mem::transmute::<usize, JitEntryFn>(entry));
         let (ret_tags, ret_arity) = ret;
         v16_hot_put(
             key,
@@ -747,9 +854,14 @@ pub fn hot_put(
             cnt.cast_mut(),
             ret_tags,
             ret_arity,
-            u8::from(safepoint),
+            safepoint_and_nargs,
         );
     }
+}
+
+#[inline]
+pub fn hot_evict_slot(key: usize, sig: (u64, u8)) {
+    hot_put(key, sig, 0, ptr::null(), (0, 0), 0);
 }
 
 #[inline]
@@ -901,12 +1013,35 @@ pub fn collect_live_functions<'py>(py: Python<'py>, g: *mut PyObj) -> Option<Bou
 }
 
 #[inline]
-pub fn register_watchers(fcb: FuncEventCb, dcb: DictEventCb) -> Result<(i32, i32), i32> {
+pub fn register_watchers(
+    fcb: FuncEventCb,
+    dcb: DictEventCb,
+    ccb: extern "C" fn(*mut PyObj),
+) -> Result<(i32, i32, i32), i32> {
     assert_unlocked();
-    let (mut fid, mut did) = (-1 as c_int, -1 as c_int);
-    // SAFETY: Atomically registers process-wide normalized watcher callbacks outside locks.
-    let rc = unsafe { v16_register_watchers(fcb, dcb, &mut fid, &mut did) };
-    if rc == 0 { Ok((fid, did)) } else { Err(rc) }
+    let (mut fid, mut did, mut cid) = (-1 as c_int, -1 as c_int, -1 as c_int);
+    // SAFETY: Registers process-wide callbacks and writes valid output pointers outside locks.
+    let rc = unsafe { v16_register_watchers(fcb, dcb, ccb, &mut fid, &mut did, &mut cid) };
+    if rc == 0 {
+        Ok((fid, did, cid))
+    } else {
+        Err(rc)
+    }
+}
+
+pub fn fn_cache_key_plain(
+    _py: Python<'_>,
+    func: *mut PyObj,
+) -> Option<(usize, usize, usize, bool)> {
+    assert_unlocked();
+    let (mut code, mut globals, mut builtins) = (0, 0, 0);
+    // SAFETY: C reads the live function fields while the caller owns a valid Python object pointer.
+    let rc = unsafe { v16_fn_cache_key(func, &mut code, &mut globals, &mut builtins) };
+    (rc != 0).then_some((code, globals, builtins, rc == 2))
+}
+
+pub fn fn_cache_key(py: Python<'_>, func: *mut PyObj) -> Option<(usize, usize, usize)> {
+    fn_cache_key_plain(py, func).map(|(c, g, b, _)| (c, g, b))
 }
 
 #[inline]

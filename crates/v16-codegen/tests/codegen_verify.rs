@@ -96,7 +96,7 @@ fn wide_param_offset_encodes_on_both_isas() {
             assert!(
                 art.disasm()
                     .iter()
-                    .any(|line| line.starts_with("add\tx16, x16, x17")),
+                    .any(|line| line.starts_with("add\tx16, x0, x17")),
                 "{:?}",
                 art.disasm()
             );
@@ -1623,7 +1623,7 @@ fn compiled_artifact_telemetry_dual_isa() {
         );
         let expected_leaf_frame = match arch {
             TargetArch::X86_64 => 40,
-            TargetArch::AArch64 => 48,
+            TargetArch::AArch64 => 16,
         };
         assert_eq!(
             leaf_art.frame_bytes(),
@@ -1745,7 +1745,7 @@ fn aarch64_imm_materialization_oracle() {
             if mnem == "str"
                 && let Some(ref reg) = target_reg
                 && ops.first().copied() == Some(reg.as_str())
-                && ops.get(1).copied() == Some("[x17]")
+                && ops.get(1).copied() == Some("[x2]")
             {
                 stored_reg = true;
                 break;

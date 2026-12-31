@@ -45,7 +45,8 @@ typedef enum V16CanonicalOp {
     V16_OP_UNARY_NEG, V16_OP_UNARY_INVERT, V16_OP_UNARY_NOT, V16_OP_COMPARE_OP, V16_OP_TO_BOOL,
     V16_OP_POP_JUMP_IF, V16_OP_POP_JUMP_NONE, V16_OP_JUMP, V16_OP_GET_ITER, V16_OP_FOR_ITER,
     V16_OP_POP_ITER, V16_OP_POP_TOP, V16_OP_PUSH_NULL, V16_OP_COPY, V16_OP_SWAP, V16_OP_CALL,
-    V16_OP_BUILD_TUPLE, V16_OP_RETURN_VALUE, V16_OP_UNSUPPORTED,
+    V16_OP_BUILD_TUPLE, V16_OP_UNPACK_SEQUENCE, V16_OP_RETURN_VALUE, V16_OP_LOAD_DEREF,
+    V16_OP_UNSUPPORTED,
 } V16CanonicalOp;
 
 typedef struct V16DecodedInstr {
@@ -55,6 +56,7 @@ typedef struct V16DecodedInstr {
 
 typedef struct V16CodeMeta {
     int32_t         argcount, kwonlyargcount, nlocals, flags;
+    int32_t         nfreevars, ncellvars;
     size_t          code_len;
     const uint16_t *units;
     PyObject       *consts, *names;
@@ -119,6 +121,7 @@ typedef struct V16JitRuntime {
 
 typedef void (*V16FuncEventCb)(uint32_t event, PyObject *func);
 typedef void (*V16DictEventCb)(uint32_t event, PyObject *dict, PyObject *key);
+typedef void (*V16CodeWatchCb)(PyObject *code);
 typedef int32_t (*V16JitEntry)(const uint64_t *args, const void *rt, uint64_t *out);
 typedef PyObject *(*V16SlowVc)(
     PyObject *func, PyObject *const *args, size_t nargsf, PyObject *kwnames, int32_t hot_status
@@ -141,6 +144,13 @@ uint32_t v16_enter_fast(
 uint32_t v16_enter_wide(
     PyObject *func, PyObject *const *args, size_t nargs, uint64_t *raw_out, uint8_t *tags_out
 );
+#define V16_ENTER_NEED_BUF 4u
+#define V16_CLOSURE_TAGS_NEED_BUF 2
+uint32_t v16_enter_closure_wide(
+    PyObject *func, PyObject *const *args, size_t nargs,
+    uint64_t *raw_out, uint8_t *tags_out, size_t cap, size_t *total_out
+);
+int v16_fn_closure_tags(PyObject *func, uint8_t *tags_out, size_t cap, size_t *nfreevars_out);
 int v16_eval_breaker_snapshot(const uintptr_t **eb_ptr, uint64_t *clean_val);
 int v16_handle_pending_eval(void);
 uint32_t v16_unbox_scalar(PyObject *obj, uint64_t *bits);
@@ -149,7 +159,8 @@ vectorcallfunc v16_fn_get_vectorcall(PyObject *fn);
 vectorcallfunc v16_fn_stock_vectorcall(void);
 void v16_fn_set_vectorcall(PyObject *fn, vectorcallfunc vc);
 int v16_fn_snapshot(PyObject *fn, V16FnInfo *out);
-int v16_register_watchers(V16FuncEventCb fcb, V16DictEventCb dcb, int *func_id, int *dict_id);
+int v16_register_watchers(V16FuncEventCb fcb, V16DictEventCb dcb, V16CodeWatchCb ccb, int *func_id, int *dict_id, int *code_id);
+int v16_fn_cache_key(PyObject *func, uintptr_t *code_out, uintptr_t *globals_out, uintptr_t *builtins_out);
 int v16_watch_dict(int watcher_id, PyObject *dict);
 uint32_t v16_dict_key_ascii(PyObject *key, const uint8_t **ptr, size_t *len);
 PyObject *v16_dict_get_item_ref(PyObject *dict, PyObject *key);

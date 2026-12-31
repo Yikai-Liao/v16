@@ -330,6 +330,57 @@ class TestV16Cli(unittest.TestCase):
             self.assertEqual(cp.returncode, 0, f"V16={raw!r}: {cp.stderr}")
             self.assertEqual(cp.stdout.strip(), expected_enabled)
 
+    def test_cli_inspect_cached_closure(self) -> None:
+        if not getattr(sys, "_is_gil_enabled", lambda: True)():
+            return
+        snippet = textwrap.dedent(
+            """\
+            import gc
+
+            def make_adder(val):
+                def add(x):
+                    return x + val
+                return add
+
+            first = make_adder(10)
+            for _ in range(16):
+                assert first(3) == 13
+            del first
+            gc.collect()
+
+            retained = [make_adder(20)]
+            for _ in range(16):
+                assert retained[0](3) == 23
+
+            renamed = [make_adder(30)]
+            renamed[0].__qualname__ = "custom_cached_adder"
+            for _ in range(16):
+                assert renamed[0](3) == 33
+            print("CACHE_CLI_OK")
+            """
+        )
+        cp = _run_v16(
+            "--inspect=make_adder.<locals>.add,custom_cached_adder",
+            "--json",
+            "-c",
+            snippet,
+        )
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        self.assertEqual(cp.stdout, "CACHE_CLI_OK\n")
+        payload = json.loads(cp.stderr)
+        self.assertEqual(payload["missing"], [], payload)
+        by_name = {entry["qualname"]: entry for entry in payload["inspect"]}
+        self.assertIn("make_adder.<locals>.add", by_name, payload)
+        self.assertIn("custom_cached_adder", by_name, payload)
+        assert_native_witness(
+            self, by_name["make_adder.<locals>.add"], min_calls=1, label="cached_default_name"
+        )
+        assert_native_witness(
+            self, by_name["custom_cached_adder"], min_calls=1, label="cached_custom_name"
+        )
+        for unit in payload.get("compiled_units", []):
+            self.assertNotEqual(unit.get("qualname"), "<fn>", payload)
+
 
 if __name__ == "__main__":
     unittest.main()

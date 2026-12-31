@@ -7,7 +7,9 @@ import gc
 import math
 import pathlib
 import struct
+import subprocess
 import sys
+import textwrap
 import threading
 import types
 import unittest
@@ -25,6 +27,593 @@ def _fhex(x: float) -> str:
 class _MyInt(int):
     def __add__(self, other: object) -> object:
         return _MyInt(int(self) + int(other) + 100)  # type: ignore[arg-type]
+
+
+class TestM2ACollectorReturnClosure(unittest.TestCase):
+    def setUp(self) -> None:
+        _v16.enable(warmup=1)
+
+    def tearDown(self) -> None:
+        _v16.disable()
+
+    def test_staticmethod_and_uninit_module(self) -> None:
+        _v16.disable()
+        module_name = "_v16_m2a_heap_mod"
+        uninitialized_name = "_v16_m2a_uninitialized"
+        module = types.ModuleType(module_name)
+        uninitialized = types.ModuleType.__new__(types.ModuleType)
+
+        class Heap:
+            def plain(x):
+                return x + 1
+
+            @staticmethod
+            def twice(x):
+                return x * 2
+
+        module.Heap = Heap
+        sys.modules[module_name] = module
+        sys.modules[uninitialized_name] = uninitialized
+        try:
+            _v16.enable(warmup=1)
+            for _ in range(8):
+                self.assertEqual(Heap.twice(9), 18)
+                self.assertEqual(Heap.plain(9), 10)
+            assert_native_witness(self, v16.inspect(Heap.twice), label="Heap.twice")
+            plain_info = v16.inspect(Heap.plain)
+            self.assertIs(plain_info["compiled"], False, f"Heap.plain should not be swept: {plain_info}")
+            self.assertIs(plain_info["vectorcall_bound"], False, f"Heap.plain should stay unbound: {plain_info}")
+            compiled_plain = _v16.compile(Heap.plain)
+            self.assertTrue(compiled_plain, f"_v16.compile(Heap.plain) returned {compiled_plain!r}, inspect={v16.inspect(Heap.plain)}")
+            plain_out = _v16.call(Heap.plain, 9)
+            self.assertEqual(plain_out, 10, f"_v16.call(Heap.plain, 9)={plain_out!r} != 10")
+            assert_native_witness(self, v16.inspect(Heap.plain), label="Heap.plain")
+        finally:
+            sys.modules.pop(module_name, None)
+            sys.modules.pop(uninitialized_name, None)
+
+    def test_closure_code_sharing_live_cells(self) -> None:
+        if not getattr(sys, "_is_gil_enabled", lambda: True)():
+            f, set_value = (lambda value: (lambda x: x + value, lambda new: None))(3)
+            self.assertEqual(f(7), 10)
+            self.assertEqual(f(8), 11)
+            info = v16.inspect(f)
+            self.assertIs(info["compiled"], False)
+            self.assertIs(info["vectorcall_bound"], False)
+            self.assertEqual(info["native_ok_returns"], 0)
+            self.assertEqual(info["stock_fallbacks"], 0)
+            self.assertEqual(info["deopt_exits"], 0)
+            return
+
+        def make_adder(value):
+            def add(x):
+                return x + value
+
+            def set_value(new_value):
+                nonlocal value
+                value = new_value
+
+            return add, set_value
+
+        before = v16.stats()["unit_allocs"]
+        for i in range(40):
+            f, set_value = make_adder(i)
+            for _ in range(4):
+                self.assertEqual(f(7), i + 7)
+            set_value(i + 100)
+            for _ in range(4):
+                self.assertEqual(f(7), i + 107)
+            assert_native_witness(self, v16.inspect(f), min_calls=8, label=f"adder_{i}")
+        self.assertLessEqual(v16.stats()["unit_allocs"] - before, 2)
+
+        native_before = v16.inspect(f)["native_ok_returns"]
+        with v16.disabled():
+            set_value(-20)
+            self.assertEqual(f(7), -13)
+        self.assertEqual(v16.inspect(f)["native_ok_returns"], native_before)
+        self.assertEqual(f(7), -13)
+        self.assertGreater(v16.inspect(f)["native_ok_returns"], native_before)
+        assert_native_witness(self, v16.inspect(f), min_calls=9, label="adder_resumed")
+
+    def test_return_and_tuple_unpack_witnesses(self) -> None:
+        def none_fn(x):
+            return None
+        def empty_fn(x):
+            return ()
+        def one_fn(x):
+            return (x + 1,)
+        def swap(n):
+            a, b = 1, 2
+            while n:
+                a, b = b, a
+                n -= 1
+            return a, b
+        def const_unpack(x):
+            a, b = (3, 4)
+            return a + b + x
+
+        for _ in range(10):
+            self.assertIsNone(none_fn(0))
+            self.assertEqual(empty_fn(0), ())
+            self.assertEqual(one_fn(10), (11,))
+            self.assertEqual(swap(3), (2, 1))
+            self.assertEqual(const_unpack(1), 8)
+        for fn in (none_fn, empty_fn, one_fn, swap, const_unpack):
+            assert_native_witness(self, v16.inspect(fn), label=fn.__name__)
+
+    def test_load_deref_mutations_and_rejections(self) -> None:
+        def make_int():
+            x = 10
+            def f(y):
+                return x + y
+            def set_x(value):
+                nonlocal x
+                x = value
+            return f, set_x
+        def make_float():
+            x = 1.5
+            def f(y):
+                return x + y
+            def set_x(value):
+                nonlocal x
+                x = value
+            return f, set_x
+        int_fn, set_int = make_int()
+        float_fn, set_float = make_float()
+        def make_loop(x):
+            def f(n):
+                total = 0
+                for i in range(n):
+                    total += x + i
+                return total
+            return f
+        loop_fn = make_loop(3)
+
+        def make_wide():
+            a, b, c, d, e = 1, 2, 3, 4, 5
+            def f(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9,
+                  a10, a11, a12, a13, a14, a15, a16, a17, a18, a19,
+                  a20, a21, a22, a23, a24, a25, a26, a27, a28, a29):
+                return (a + b + c + d + e + a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9
+                        + a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18 + a19
+                        + a20 + a21 + a22 + a23 + a24 + a25 + a26 + a27 + a28 + a29)
+            def set_a(value):
+                nonlocal a
+                a = value
+            return f, set_a
+        wide_fn, set_wide_a = make_wide()
+        wide_args = tuple(range(30))
+        wide_expected = 15 + sum(wide_args)
+        for _ in range(8):
+            self.assertEqual(int_fn(2), 12)
+            self.assertEqual(float_fn(2.0), 3.5)
+            self.assertEqual(loop_fn(5), 25)
+            self.assertEqual(wide_fn(*wide_args), wide_expected)
+        set_int(20)
+        set_float(2.5)
+        set_wide_a(10)
+        wide_expected += 9
+        self.assertEqual(int_fn(2), 22)
+        self.assertEqual(float_fn(2.0), 4.5)
+        self.assertEqual(wide_fn(*wide_args), wide_expected)
+        if getattr(sys, "_is_gil_enabled", lambda: True)():
+            for fn in (int_fn, float_fn, loop_fn, wide_fn):
+                label = "wide_closure" if fn is wide_fn else fn.__name__
+                assert_native_witness(self, v16.inspect(fn), label=label)
+            report = v16.verify(wide_fn, wide_args)
+            self.assertGreater(report["x86_64_bytes"], 0)
+            self.assertGreater(report["arm64_bytes"], 0)
+        else:
+            for fn in (int_fn, float_fn, loop_fn, wide_fn):
+                info = v16.inspect(fn)
+                self.assertIs(info["compiled"], False)
+                self.assertEqual(info["native_ok_returns"], 0)
+                self.assertIs(info["vectorcall_bound"], False)
+                self.assertEqual(info["stock_fallbacks"], 0)
+                self.assertEqual(info["deopt_exits"], 0)
+
+        def unbound_factory():
+            if False:
+                x = 1
+            def f(y):
+                return x + y
+            return f
+        unbound = unbound_factory()
+        with self.assertRaises(NameError) as caught:
+            unbound(1)
+        self.assertEqual(str(caught.exception), "cannot access free variable 'x' where it is not associated with a value in enclosing scope")
+        unbound_dry = v16.debug.dry_run(unbound)
+        self.assertFalse(unbound_dry["ok"], f"unbound closure dry_run unexpectedly succeeded: {unbound_dry}")
+
+        def string_factory():
+            x = "safe"
+            def f(y):
+                return x
+            return f
+        string_fn = string_factory()
+        self.assertEqual(string_fn(0), "safe")
+        string_dry = v16.debug.dry_run(string_fn)
+        self.assertFalse(string_dry["ok"], f"string closure dry_run unexpectedly succeeded: {string_dry}")
+
+    def test_tuple_forward_nan_identity(self) -> None:
+        def wrap(x):
+            return (x,)
+
+        def dup(x):
+            return (x, x)
+
+        def computed(x):
+            return (x + 1.0,)
+
+        def mixed(x):
+            return (x, x + 1.0)
+
+        def branch_f64(x, flag):
+            y = x if flag else x + 1.0
+            return (y,)
+
+        def branch_int(x, flag):
+            y = x if flag else x + 1
+            return (y,)
+
+        def branch_ret_int(x, flag):
+            if flag:
+                return (x,)
+            return (x + 1,)
+
+        def make_wrap(val):
+            def f():
+                return (val,)
+            return f
+
+        def make_pair(val):
+            def f(y):
+                return (val, y)
+            return f
+
+        def make_scalar(val):
+            def f():
+                return val
+            return f
+
+        def make_cond_scalar(val):
+            def f(flag):
+                return val if flag else val + 1
+            return f
+
+        gil = getattr(sys, "_is_gil_enabled", lambda: True)()
+        nan_a = float("nan")
+        nan_b = float("nan")
+        big_i = 1000003
+        big_f = 123456.75
+        wrap_nan_closure = make_wrap(nan_a)
+        pair_nan_closure = make_pair(nan_a)
+        scalar_int_closure = make_scalar(big_i)
+        scalar_f64_closure = make_scalar(big_f)
+        scalar_nan_closure = make_scalar(nan_a)
+        cond_int_closure = make_cond_scalar(big_i)
+
+        tuple_cases = [
+            ("wrap_nan", wrap, (nan_a,), [nan_a], True),
+            ("wrap_int", wrap, (big_i,), [big_i], True),
+            ("dup_nan", dup, (nan_a,), [nan_a, nan_a], True),
+            ("mixed_nan", mixed, (nan_a,), [nan_a, None], True),
+            ("branch_f64_true", branch_f64, (nan_a, 1), [nan_a], True),
+            ("branch_f64_false", branch_f64, (nan_a, 0), [nan_a], True),
+            ("branch_int_true", branch_int, (big_i, 1), [big_i], True),
+            ("branch_int_false", branch_int, (big_i, 0), [big_i], True),
+            ("branch_ret_int_true", branch_ret_int, (big_i, 1), [big_i], True),
+            ("branch_ret_int_false", branch_ret_int, (big_i, 0), [big_i], True),
+            ("closure_wrap_nan", wrap_nan_closure, (), [nan_a], gil),
+            ("closure_pair_nan", pair_nan_closure, (nan_b,), [nan_a, nan_b], gil),
+        ]
+        for label, fn, args, refs, expect_native in tuple_cases:
+            live_objs = [o for o in refs if o is not None]
+            with v16.disabled():
+                base_rc = [sys.getrefcount(o) for o in live_objs]
+                exp = fn(*args)
+                exp_rc_delta = [sys.getrefcount(o) - b for o, b in zip(live_objs, base_rc)]
+                exp_ids = [elem is ref for elem, ref in zip(exp, refs) if ref is not None]
+                exp_eq = [elem == ref for elem, ref in zip(exp, refs) if ref is not None]
+                exp_tup_eq = exp == tuple(refs) if all(r is not None for r in refs) else None
+                exp_vals = exp
+                del exp
+            for call_idx in range(4):
+                before_rc = [sys.getrefcount(o) for o in live_objs]
+                got = fn(*args)
+                got_rc_delta = [sys.getrefcount(o) - b for o, b in zip(live_objs, before_rc)]
+                got_ids = [elem is ref for elem, ref in zip(got, refs) if ref is not None]
+                got_eq = [elem == ref for elem, ref in zip(got, refs) if ref is not None]
+                ctx = f"{label}[call#{call_idx}] args={args!r} exp={exp_vals!r} got={got!r}"
+                self.assertEqual(len(got), len(exp_vals), f"{ctx}: length mismatch")
+                self.assertEqual(got_rc_delta, exp_rc_delta, f"{ctx}: refcount delta mismatch")
+                self.assertEqual(got_ids, exp_ids, f"{ctx}: element identity mismatch")
+                self.assertEqual(got_eq, exp_eq, f"{ctx}: element equality mismatch")
+                for e_v, g_v in zip(exp_vals, got):
+                    if e_v == e_v:
+                        self.assertEqual(g_v, e_v, f"{ctx}: value mismatch")
+                    else:
+                        self.assertNotEqual(g_v, g_v, f"{ctx}: expected NaN")
+                if exp_tup_eq is not None:
+                    self.assertEqual(got == tuple(refs), exp_tup_eq, f"{ctx}: tuple eq mismatch")
+                del got
+            if expect_native:
+                assert_native_witness(self, v16.inspect(fn), min_calls=4, label=label)
+
+        scalar_cases = [
+            ("scalar_closure_int", scalar_int_closure, (), big_i, gil),
+            ("scalar_closure_f64", scalar_f64_closure, (), big_f, gil),
+            ("scalar_closure_nan", scalar_nan_closure, (), nan_a, gil),
+            ("cond_closure_int_true", cond_int_closure, (1,), big_i, gil),
+            ("cond_closure_int_false", cond_int_closure, (0,), big_i, gil),
+        ]
+        for label, fn, args, captured, expect_native in scalar_cases:
+            with v16.disabled():
+                base_rc = sys.getrefcount(captured)
+                exp = fn(*args)
+                exp_rc_delta = sys.getrefcount(captured) - base_rc
+                exp_is = exp is captured
+                exp_val = exp
+                del exp
+            for call_idx in range(4):
+                before_rc = sys.getrefcount(captured)
+                got = fn(*args)
+                got_rc_delta = sys.getrefcount(captured) - before_rc
+                got_is = got is captured
+                ctx = f"{label}[call#{call_idx}] args={args!r} exp={exp_val!r} got={got!r}"
+                self.assertEqual(got_rc_delta, exp_rc_delta, f"{ctx}: refcount delta mismatch")
+                self.assertEqual(got_is, exp_is, f"{ctx}: object identity mismatch")
+                if exp_val == exp_val:
+                    self.assertEqual(got, exp_val, f"{ctx}: value mismatch")
+                else:
+                    self.assertNotEqual(got, got, f"{ctx}: expected NaN")
+                del got
+            if expect_native:
+                assert_native_witness(self, v16.inspect(fn), min_calls=4, label=label)
+
+        for _ in range(4):
+            self.assertEqual(computed(2.5), (3.5,))
+        assert_native_witness(self, v16.inspect(computed), min_calls=4, label="computed_one_tuple")
+
+    def test_return_identity_class_detector(self) -> None:
+        gil = getattr(sys, "_is_gil_enabled", lambda: True)()
+        nan_a = float("nan")
+        big_i = 1000003
+        big_f = 123456.75
+
+        # 1. Escaping constant tuples preserve exact tuple and element identities.
+        def const_one():
+            return (1.25,)
+
+        def const_pair():
+            return (1.25, 2.5)
+
+        for label, fn in (("const_one", const_one), ("const_pair", const_pair)):
+            with v16.disabled():
+                e1, e2 = fn(), fn()
+                exp_same_tup = e1 is e2
+                exp_same_elems = [a is b for a, b in zip(e1, e2)]
+            for call_idx in range(6):
+                g1, g2 = fn(), fn()
+                ctx = f"{label}[call#{call_idx}] g1={g1!r} g2={g2!r}"
+                self.assertEqual(g1, e1, f"{ctx}: value mismatch vs {e1!r}")
+                self.assertEqual(g1 is g2, exp_same_tup, f"{ctx}: tuple identity mismatch")
+                self.assertEqual(
+                    [a is b for a, b in zip(g1, g2)],
+                    exp_same_elems,
+                    f"{ctx}: element identity mismatch",
+                )
+
+        # 2. Repeated computed values in closure tuples preserve element aliasing.
+        def make_alias(val):
+            def f():
+                y = val + 1.0
+                return (y, y)
+            return f
+
+        def make_alias_int(val):
+            def f():
+                y = val + 1000000
+                return (y, y)
+            return f
+
+        alias_cases = [
+            ("alias_f64", make_alias(big_f), gil),
+            ("alias_nan", make_alias(nan_a), gil),
+            ("alias_int", make_alias_int(big_i), gil),
+        ]
+        for label, fn, expect_native in alias_cases:
+            with v16.disabled():
+                exp = fn()
+                exp_alias = exp[0] is exp[1]
+                exp_eq = exp == (exp[0], exp[0])
+            for call_idx in range(6):
+                got = fn()
+                ctx = f"{label}[call#{call_idx}] exp={exp!r} got={got!r}"
+                self.assertEqual(got[0] is got[1], exp_alias, f"{ctx}: computed alias identity mismatch")
+                self.assertEqual(got == (got[0], got[0]), exp_eq, f"{ctx}: aliased tuple eq mismatch")
+            if expect_native:
+                assert_native_witness(self, v16.inspect(fn), min_calls=6, label=label)
+
+        # 3. Swept heap @staticmethod scalar identity and conditional forwarding.
+        mod_name = "v16_identity_sweep_mod"
+        mod = types.ModuleType(mod_name)
+        with v16.disabled():
+            class IdentityHeap:
+                @staticmethod
+                def ident(x):
+                    return x
+
+                @staticmethod
+                def pick(x, flag):
+                    return x if flag else x + 1
+
+            mod.IdentityHeap = IdentityHeap
+            sys.modules[mod_name] = mod
+        try:
+            _v16.enable(warmup=1)
+            sweep_cases = [
+                ("static_ident_int", IdentityHeap.ident, (big_i,), big_i),
+                ("static_ident_f64", IdentityHeap.ident, (big_f,), big_f),
+                ("static_ident_nan", IdentityHeap.ident, (nan_a,), nan_a),
+                ("static_pick_int_t", IdentityHeap.pick, (big_i, 1), big_i),
+                ("static_pick_int_f", IdentityHeap.pick, (big_i, 0), big_i),
+                ("static_pick_nan_t", IdentityHeap.pick, (nan_a, 1), nan_a),
+            ]
+            for label, fn, args, obj in sweep_cases:
+                with v16.disabled():
+                    b0 = sys.getrefcount(obj)
+                    exp = fn(*args)
+                    exp_rc = sys.getrefcount(obj) - b0
+                    exp_is = exp is obj
+                    del exp
+                for call_idx in range(6):
+                    b1 = sys.getrefcount(obj)
+                    got = fn(*args)
+                    got_rc = sys.getrefcount(obj) - b1
+                    ctx = f"{label}[call#{call_idx}] args={args!r} got={got!r}"
+                    self.assertEqual(got_rc, exp_rc, f"{ctx}: refcount delta {got_rc} != {exp_rc}")
+                    self.assertEqual(got is obj, exp_is, f"{ctx}: identity {got is obj} != {exp_is}")
+                    del got
+            assert_native_witness(self, v16.inspect(IdentityHeap.ident), min_calls=18, label="IdentityHeap.ident")
+            assert_native_witness(self, v16.inspect(IdentityHeap.pick), min_calls=18, label="IdentityHeap.pick")
+        finally:
+            sys.modules.pop(mod_name, None)
+
+    def test_closure_memory_report_dedup(self) -> None:
+        if not getattr(sys, "_is_gil_enabled", lambda: True)():
+            return
+        gc.collect()
+        rep0 = v16.debug.memory_report()
+
+        ns: dict[str, object] = {}
+        exec(
+            "def make_adder(val):\n"
+            "    def add(x):\n"
+            "        return x + val\n"
+            "    return add\n",
+            ns,
+        )
+        make_adder = ns["make_adder"]
+        f1 = make_adder(1)  # type: ignore[operator]
+        for _ in range(4):
+            self.assertEqual(f1(10), 11)
+        assert_native_witness(self, v16.inspect(f1), label="mem_f1")
+        rep1 = v16.debug.memory_report()
+        delta_bytes_1 = rep1["code_bytes"] - rep0["code_bytes"]
+        delta_units_1 = rep1["active_units"] - rep0["active_units"]
+        self.assertGreater(delta_bytes_1, 0)
+        self.assertEqual(delta_units_1, 1)
+
+        siblings = [make_adder(i) for i in range(2, 8)]  # type: ignore[operator]
+        for i, fn in enumerate(siblings, start=2):
+            for _ in range(4):
+                self.assertEqual(fn(10), 10 + i)
+            assert_native_witness(self, v16.inspect(fn), label=f"mem_sib_{i}")
+        rep_many = v16.debug.memory_report()
+        self.assertEqual(rep_many["code_bytes"], rep1["code_bytes"])
+        self.assertEqual(rep_many["active_units"], rep1["active_units"])
+
+        for _ in range(4):
+            self.assertEqual(f1(1.5), 2.5)
+        rep_spec2 = v16.debug.memory_report()
+        self.assertGreater(rep_spec2["code_bytes"], rep1["code_bytes"])
+        self.assertEqual(rep_spec2["active_units"], rep1["active_units"] + 1)
+
+        del f1, siblings, fn
+        gc.collect()
+        rep_cached_only = v16.debug.memory_report()
+        self.assertEqual(rep_cached_only["code_bytes"], rep_spec2["code_bytes"])
+        self.assertEqual(rep_cached_only["active_units"], rep_spec2["active_units"])
+
+        del make_adder
+        ns.clear()
+        gc.collect()
+        rep_evicted = v16.debug.memory_report()
+        self.assertEqual(rep_evicted["code_bytes"], rep0["code_bytes"])
+        self.assertEqual(rep_evicted["active_units"], rep0["active_units"])
+
+    def test_watcher_exhaustion_retry(self) -> None:
+        stages = (
+            ("dict", "PyDict_AddWatcher", "PyDict_ClearWatcher", "c_int, c_void_p, c_void_p, c_void_p"),
+            ("func", "PyFunction_AddWatcher", "PyFunction_ClearWatcher", "c_int, c_void_p, c_void_p"),
+            ("code", "PyCode_AddWatcher", "PyCode_ClearWatcher", "c_int, c_void_p"),
+        )
+        for label, add_name, clear_name, cb_args in stages:
+            script = textwrap.dedent(
+                f"""\
+                import ctypes
+                from ctypes import c_int, c_void_p
+                import v16
+
+                cb_t = ctypes.CFUNCTYPE(c_int, {cb_args})
+                cb = cb_t(lambda *a: 0)
+                add_fn = ctypes.pythonapi.{add_name}
+                add_fn.argtypes = (cb_t,)
+                add_fn.restype = c_int
+                clear_fn = ctypes.pythonapi.{clear_name}
+                clear_fn.argtypes = (c_int,)
+                clear_fn.restype = c_int
+
+                def hot(x):
+                    return x * 3 + 1
+
+                ids = []
+                try:
+                    for _ in range(32):
+                        try:
+                            wid = add_fn(cb)
+                        except RuntimeError:
+                            break
+                        if wid < 0:
+                            break
+                        ids.append(wid)
+                    assert len(ids) > 0, "expected to claim watcher slots"
+
+                    try:
+                        v16.enable(warmup=1)
+                    except RuntimeError as exc:
+                        assert "{label}" in str(exc).lower(), f"expected {label} in error: {{exc}}"
+                    else:
+                        raise AssertionError("enable() succeeded despite exhausted {label} watchers")
+
+                    assert not v16.is_enabled(), f"{label}: JIT enabled despite watcher exhaustion"
+                    out_before = hot(4)
+                    assert out_before == 13, f"{label}: hot(4)={{out_before!r}} != 13 before retry"
+                    info_before = v16.inspect(hot)
+                    assert not info_before["compiled"], f"{label}: unexpectedly compiled before retry: {{info_before}}"
+                    assert not info_before["vectorcall_bound"], f"{label}: unexpectedly bound before retry: {{info_before}}"
+
+                    cleared = clear_fn(ids.pop())
+                    assert cleared == 0, f"{label}: clear_fn returned {{cleared}}"
+                    v16.enable(warmup=1)
+                    assert v16.is_enabled(), f"{label}: JIT disabled after retry enable()"
+                    for step in range(4):
+                        out_after = hot(4)
+                        assert out_after == 13, f"{label}[{{step}}]: hot(4)={{out_after!r}} != 13"
+                    info_after = v16.inspect(hot)
+                    assert info_after["compiled"], f"{label}: not compiled after retry: {{info_after}}"
+                    assert info_after["native_ok_returns"] >= 4, f"{label}: native_ok_returns < 4: {{info_after}}"
+                    assert info_after["stock_fallbacks"] == 0, f"{label}: stock_fallbacks != 0: {{info_after}}"
+                    assert info_after["deopt_exits"] == 0, f"{label}: deopt_exits != 0: {{info_after}}"
+
+                    # Second enable() must not duplicate watcher registrations.
+                    v16.enable(warmup=1)
+                    out_second = hot(5)
+                    assert out_second == 16, f"{label}: hot(5)={{out_second!r}} != 16 after second enable()"
+                    v16.disable()
+                finally:
+                    for wid in ids:
+                        clear_fn(wid)
+                """
+            )
+            cp = subprocess.run(
+                [sys.executable, "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+            )
+            self.assertEqual(cp.returncode, 0, f"stage={label}: {cp.stderr}")
 
 
 class TestRustSlice1B(unittest.TestCase):
