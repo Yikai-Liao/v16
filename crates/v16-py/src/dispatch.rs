@@ -14,7 +14,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 use stria::FlatMap;
 use v16_codegen::{
-    CompiledArtifact, JitRuntime, LibmTable, STATUS_OK, STATUS_SAFEPOINT, TargetArch, compile_graph,
+    CompiledArtifact, JitRuntime, LibmTable, STATUS_DEOPT, STATUS_OK, STATUS_SAFEPOINT, TargetArch,
+    compile_graph,
 };
 use v16_codepool::{CodePool, CodeUnit};
 use v16_ir::{
@@ -319,6 +320,8 @@ struct Engine {
     compile_fuel: AtomicUsize,
     max_code_bytes: AtomicUsize,
     allocator_mode: AtomicU8,
+    /// Packed `(every: u32 << 32) | (ticks: u32)` for transactional forced-deopt cadence.
+    deopt_state: AtomicU64,
     next_id: AtomicU64,
     trace_compiles: Option<String>,
     trace_lock: Mutex<()>,
@@ -339,6 +342,9 @@ fn engine() -> &'static Engine {
         let fuel = env("V16_MAX_COMPILES")
             .and_then(|s| s.parse().ok())
             .unwrap_or(usize::MAX);
+        let deopt_every = env("V16_DEOPT_EVERY_N")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0u32);
         let debug_log =
             env("V16_DEBUG").is_some_and(|s| !matches!(s.as_str(), "" | "0" | "false" | "False"));
         Engine {
@@ -347,6 +353,7 @@ fn engine() -> &'static Engine {
             type_hints: AtomicBool::new(true),
             compile_fuel: AtomicUsize::new(fuel),
             max_code_bytes: AtomicUsize::new(usize::MAX),
+            deopt_state: AtomicU64::new(u64::from(deopt_every) << 32),
             next_id: AtomicU64::new(1),
             trace_compiles: env("V16_TRACE_COMPILES").filter(|s| !s.is_empty()),
             debug_log,
@@ -1020,7 +1027,12 @@ fn dispatch_slow(
         RetKind::Scalar(ty) => std::slice::from_ref(ty),
         RetKind::Tuple(tys) => tys,
     };
-    if !explicit && nargs <= 32 && is_gil() && ret_types.len() <= 8 {
+    if !explicit
+        && nargs <= 32
+        && is_gil()
+        && ret_types.len() <= 8
+        && (eng.deopt_state.load(Ordering::Acquire) >> 32) == 0
+    {
         let ret_tags = ret_types.iter().enumerate().fold(0u16, |bits, (i, ty)| {
             let tag = u16::from(val_type_tag(*ty));
             bits | (tag << (2 * i))
@@ -1062,8 +1074,16 @@ fn dispatch_slow(
     // SAFETY: `guard` pins the live sealed RX `CodeUnit` matching the `JitRuntime` C ABI.
     let entry: extern "C" fn(*const u64, *const JitRuntime, *mut u64) -> i32 =
         unsafe { std::mem::transmute(entry_addr) };
-    let status = entry(raw.as_ptr(), &rt, out_slice.as_mut_ptr());
+    let raw_status = entry(raw.as_ptr(), &rt, out_slice.as_mut_ptr());
     let _ = guard;
+    // Pure scalar/tuple native kernels have no Python-visible side effects before `box_result`,
+    // so forcing `STATUS_DEOPT` safely exercises `finish_non_ok_exit` -> `call_orig` fallback.
+    let forced = tick_forced_deopt(&eng.deopt_state);
+    let status = if raw_status == STATUS_OK && forced {
+        STATUS_DEOPT
+    } else {
+        raw_status
+    };
     if status == STATUS_OK {
         counters.inc(C_NATIVE);
         box_result(out_slice, &comp.ret_kind)
@@ -1717,6 +1737,36 @@ pub(crate) fn set_compile_fuel(limit: Option<i64>) {
 #[pyfunction]
 pub(crate) fn set_max_code_bytes(limit: Option<i64>) {
     store_limit(&engine().max_code_bytes, limit);
+}
+
+fn tick_forced_deopt(state: &AtomicU64) -> bool {
+    let cur = state.load(Ordering::Acquire);
+    if (cur >> 32) == 0 {
+        return false;
+    }
+    state
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |packed| {
+            let every = (packed >> 32) as u32;
+            if every == 0 {
+                return None;
+            }
+            let next = (packed as u32).wrapping_add(1);
+            let stored = if next >= every { 0 } else { next };
+            Some((u64::from(every) << 32) | u64::from(stored))
+        })
+        .is_ok_and(|prev| {
+            let every = (prev >> 32) as u32;
+            (prev as u32).wrapping_add(1) >= every
+        })
+}
+
+#[pyfunction]
+pub(crate) fn set_deopt_every(every: Option<u32>) {
+    let n = every.unwrap_or(0);
+    engine()
+        .deopt_state
+        .store(u64::from(n) << 32, Ordering::Release);
+    island::hot_bump();
 }
 
 #[pyfunction]
