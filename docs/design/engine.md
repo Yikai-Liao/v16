@@ -30,4 +30,4 @@ Enforced mechanically by `tools/repo_guard.py` (Traps 1–16) and [`clippy.toml`
 - **FFI encapsulation**: only `crates/v16-py/src/island.rs` may declare `extern "C"` `fn v16_*`.
 - **Targets & runtime deps**: 64-bit targets only (`x86_64`/`aarch64`, future `riscv64`/`loongarch64`; 32-bit rejected via `compile_error!`). No `mimalloc`, disk `.v16cache`, or `z3-sys` in Cargo.
 
-Semantics, refcounts, and deopt contracts live in [conformance/semantics.md](../../conformance/semantics.md). Core SLOC scope: [`policy.toml`](../../policy.toml) (`tools/repo_guard.py --sloc`).
+Semantics, refcounts, and deopt contracts live in [conformance/semantics.md](../../conformance/semantics.md); rejected alternatives and pinned dependency pitfalls live in [decisions.md](decisions.md). Core SLOC scope: [`policy.toml`](../../policy.toml) (`tools/repo_guard.py --sloc`).

@@ -7,7 +7,7 @@
 
 | Domain | Document | Core Focus |
 |---|---|---|
-| **Master Contract** | [`closed-loop-architecture.md`](closed-loop-architecture.md) | Converged 5-pillar Zero-NIH `pyo3 0.30.1`, 3-level closed-loop OSR, `seize 0.5.1` SMR, inline `Guard`/`ValType::Obj`/`JitOutcome`, rejected ledger & `S0`–`S15` PR slices |
+| **Master Contract** | [`closed-loop-architecture.md`](closed-loop-architecture.md) | Converged 5-pillar Zero-NIH `pyo3 0.30.1`, 3-level closed-loop OSR, `seize 0.5.1` SMR, inline `Guard`/`ValType::Obj`/`JitOutcome` & `S0`–`S15` PR slices (rejected ledger in [`docs/design/decisions.md`](../design/decisions.md)) |
 | **Compiler** | [`compiler/frontend-ssa-pep659.md`](compiler/frontend-ssa-pep659.md) | V8 Maglev `BytecodeAnalysis` + `LoopInfo`, PEP 659 `co_tlbc` feedback, inline `Guard`, `FrameState`/Cutpoint |
 | **Compiler** | [`compiler/midend-ir-sroa.md`](compiler/midend-ir-sroa.md) | V8 Turboshaft flat-CFG stacked reducers + single-enode GVN/LICM, Stadler PEA & Julia EA, `cranelift-entity` |
 | **Compiler** | [`compiler/backend-codegen-deopt.md`](compiler/backend-codegen-deopt.md) | Dual-ISA direct emission, `regalloc2` `Fastalloc`+`Ion`+`GHSA-grwg-pjfq-cww7`, TPDE baseline, OSR, `cranelift-isle`, W^X slab & `.eh_frame` |
@@ -31,5 +31,5 @@
 
 - [x] **Slice 0 / W1 Foundation (Landed on `main`)**: Bench catalog fix, Slice 0 diet, `W1-B` direct-reg dual-ISA + branch fusion + `GHSA-grwg-pjfq-cww7` guard, `W1-C` V8 Maglev `BytecodeAnalysis` + `LoopInfo` pinning, `W1-A` flat-CFG single-enode GVN/LICM + O(N) CFG cleanup, forced-deopt stress gate, and pinned Foundry CI.
 - [ ] **W1.5**: Complete `Yikai-Liao/asmkit` (`cdf4511` already in `Cargo.toml`) upstream patch & `// Ref:` rule in [`AGENTS.md`](../../AGENTS.md).
-- [ ] **Converged Closed-Loop Slices (`S0`–`S15`, `S2a` landed at `79881de` / PR #147)**: Sole execution-order authority before `W3` lives in [`closed-loop-architecture.md`](closed-loop-architecture.md#single-mechanism-vertical-slice-pr-plan).
+- [ ] **Converged Closed-Loop Slices (`S0`, `S1`, `S2a` landed through `47caec0`; `S2b`–`S15` active)**: Sole execution-order authority before `W3` lives in [`closed-loop-architecture.md`](closed-loop-architecture.md#single-mechanism-vertical-slice-pr-plan).
 - [ ] **Post-`S15` Wave 3 (`W3-a`–`W3-g`)**: V8 `JSDispatchTable` RW data-table PICs, speculative inlining, Stadler PEA / Julia `Compiler.EscapeAnalysis` SROA, Morphic RC elision, `cranelift-isle` addressing-mode ISel, and sealed multi-unit W^X slabs & bulk `.eh_frame`.

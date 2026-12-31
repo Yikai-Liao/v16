@@ -13,12 +13,12 @@
    - `ZERO_METRICS` injects 7 fake-zero fields; `stats()` omits process-wide `deopt_exits`/`stock_fallbacks` and conflicts with `inspect()` on `bailout_calls`; `FnCounters::merge_into` drops `C_DEOPT`/`C_FALLBACK` on function GC; `stats(reset=True)` forgets `unit_reclaims`; `inspect()` reads only `specs[0]` static metrics, hiding spills in polymorphic specs `#2..#4`.
 3. **Zero Coverage-Blocker Diagnostics**: `record_compile_failure()` and `is_scalar_candidate()` discard `LiftErr` opcode, bytecode offset, line, and rejected arg signature — explaining none of the non-native leaderboard cases.
 4. **Zero Causal Deopt / Native-vs-CPython Attribution**: All deopts funnel to `STATUS_DEOPT = 1`; running single-pass `cProfile` triggers `py315.c`'s monitoring guard and silently disables JIT (measuring stock CPython instead!).
-5. **Broken `v16 bisect` (`python/v16/debug.py`)**:
-   - `V16_MAX_COMPILES` decrements *before* lifting succeeds, drifting out of 1:1 bijection with `V16_TRACE_COMPILES` (which logs only installed specs) and blaming the wrong culprit!
-   - CLI defaults `auto_site_hook=False` (scripts without `import v16` silently report `"clean"`), ignores `stderr` diffs when exit codes match, ignores `--json`, and uses `/tmp`.
+5. **Partial `v16 bisect` CLI Gaps (`python/v16/debug.py`)**:
+   - **Resolved in `S1` (`47caec0`, PR #148)**: `CompileBudget` + `TraceOrder` now bind `V16_MAX_COMPILES` / `set_compile_fuel` 1:1 to installed specs in strict `V16_TRACE_COMPILES` order with budget-epoch recovery.
+   - **Open (`S4b`)**: CLI still defaults `auto_site_hook=False` (scripts without `import v16` silently report `"clean"`), ignores `stderr` diffs when exit codes match, ignores `--json`, and uses `/tmp`.
 6. **Token Bomb & Stderr Corruption**: `v16.debug.snapshot()` dumps full dual-ISA ASM + operand-less `flat_ssa` with `indent=2` (5k–15k tokens), and `python/v16/cli.py` writes JSON to `stderr` where target warnings corrupt parsing.
 
-- **Converged PR Slices (`S2a` landed; `S1`, `S2c`, `S4a`–`S4b` open)**: `O(log N)` half-open `SymTable` lookup (`S2a`, landed at `79881de` / PR #147), ticket-reserved 1:1 `compile_fuel` <-> `V16_TRACE_COMPILES` bijection (`S1`), live `SymSpec` registration (`S2c`), cold `observe.rs` split (`S4a`), and Python lossless bundle CLI (`S4b`) follow [`closed-loop-architecture.md`](../closed-loop-architecture.md#single-mechanism-vertical-slice-pr-plan).
+- **Converged PR Slices (`S1`, `S2a` landed; `S2c`, `S4a`–`S4b` open)**: Ticket-reserved 1:1 `compile_fuel` <-> `V16_TRACE_COMPILES` bijection (`S1`, landed at `47caec0` / PR #148), `O(log N)` half-open `SymTable` lookup (`S2a`, landed at `79881de` / PR #147), live `SymSpec` registration (`S2c`), cold `observe.rs` split (`S4a`), and Python lossless bundle CLI (`S4b`) follow [`closed-loop-architecture.md`](../closed-loop-architecture.md#single-mechanism-vertical-slice-pr-plan).
 
 ## 2. Target Architecture: Asymmetric Split (`~220–280` Cold Rust SLOC + `0 Core SLOC` Python)
 
@@ -43,7 +43,7 @@
 - Pass `Some(SymSpec)` into `pool.allocate(...)` to activate the landed `S2a` `SymTable` (`192` lines; never lock `SymTable` mutex inside a signal handler!).
 - Split cold exit tail into **5 semantic deopt codes** (`overflow`, `divzero`, `shift`, `domain`, `guard` — **0 bytes / 0 cycles on hot path**) + cold `FallbackReason` buckets + fix `stats()`/`merge_into`/`unit_reclaims` reset semantics.
 - Expose `inst_bc_offsets`, real byte offsets + `ssa_id` from `disassemble()`, `CodegenStats` (`spill_slots`, reg/spill/reload/stack moves, `callee_saves`, `libm_calls`), `format_ir()`, and `eval_reference()`.
-- Fix `compile_fuel` consumption to fire on spec install (1:1 with `V16_TRACE_COMPILES`) + add `V16_ONLY_SEQ` solo culprit confirmation; remove no-op `enable_crash_diagnostics` and dead C++ `_lldb.py` ABI.
+- Add `V16_ONLY_SEQ` solo culprit confirmation (building on `S1`'s landed 1:1 `compile_fuel` <-> `V16_TRACE_COMPILES` install bijection); remove no-op `enable_crash_diagnostics` and dead C++ `_lldb.py` ABI.
 
 ### C. Explicitly Rejected (4/4 Consensus)
 - Hot-path `rdtsc`/`clock_gettime` timers, always-on Rust flight-recorder ring buffers, per-instruction deopt stubs, hand-rolled DWARF `.debug_line` emitters, adding `serde`/`tracing` crates, in-repo HTML/TUI dashboards.
@@ -52,8 +52,8 @@
 
 Ordered under [`closed-loop-architecture.md`](../closed-loop-architecture.md#single-mechanism-vertical-slice-pr-plan):
 
-- [ ] **S1**: Restore 1:1 `compile_fuel` <-> `V16_TRACE_COMPILES` install bijection and budget-epoch recovery.
+- [x] **S1 (Landed at `47caec0`, PR #148)**: Restore 1:1 `compile_fuel` <-> `V16_TRACE_COMPILES` install bijection and budget-epoch recovery.
 - [x] **S2a (Landed at `79881de`, PR #147)**: Upgrade `SymTable` to `O(log N)` half-open predecessor lookup & overlap rejection.
 - [ ] **S2c**: Wire live `SymSpec` registration into `CodePool::allocate`.
 - [ ] **S4a**: Extract cold reporting authority `observe.rs` from `crates/v16-py/src/dispatch.rs`, remove `ZERO_METRICS` & stale C++ `_lldb.py` ABI, and expose `format_ir()` / `eval_reference()` / `last_reject`.
-- [ ] **S4b**: Build `0 Core SLOC` Python CLI workbench (`--save` lossless bundle + offline `v16 query` / `v16 coverage` / `v16 triage`) and update `docs/guide/getting-started.md`.
+- [ ] **S4b**: Build `0 Core SLOC` Python CLI workbench (`--save` lossless bundle + offline `v16 query` / `v16 coverage` / `v16 triage`) and add `V16_ONLY_SEQ` / `auto_site_hook` bisect polish.
