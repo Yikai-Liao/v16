@@ -60,12 +60,22 @@ _KEEP_INTS = frozenset({-1, 0, 1, 2})
 _KEEP_FLOATS = frozenset({-1.0, 0.0, 1.0})
 
 INT_BOUNDARY = (0, -1, 1, 2, -2, 7, 31, 63, (1 << 53) + 1, -((1 << 53) + 1), (1 << 62) - 1, -(1 << 63), 1 << 63)
-FLOAT_BOUNDARY = (-0.0, 0.0, 1.0, -1.0, 0.5, -2.5, float(1 << 53), float("nan"), float("inf"), -float("inf"))
+FLOAT_BOUNDARY = (
+    -0.0, 0.0, 1.0, -1.0, 0.5, -2.5, float(1 << 53), float("nan"), float("inf"), -float("inf"),
+    0.1, 1.0 / 3.0, 0.0667, math.nextafter(1.0, 2.0), 2.0**-450, 2.0**500, 2.0**-1074, 1e200, 1e-200,
+)
 BOOL_BOUNDARY = (True, False)
 MATH_UNARY = ("sqrt", "sqrt", "sqrt", "sin", "sin", "sin", "cos", "cos", "cos", "fabs", "fabs", "fabs", "floor", "ceil")
 MATH_INT_UNARY = ("floor", "ceil", "fabs", "sqrt", "sin", "cos")
 EXTRA_MATH_UNARY = ("tan", "cbrt", "log", "log2", "expm1", "log1p")
 EXTRA_MATH_BINARY = ("atan2", "copysign")
+ALL_MATH_F64_UNARY = (
+    "sqrt", "cbrt", "sin", "cos", "tan", "asin", "acos", "atan",
+    "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
+    "exp", "exp2", "expm1", "log", "log2", "log10", "log1p",
+    "fabs", "floor", "ceil", "trunc", "degrees", "radians",
+)
+ALL_MATH_F64_BINARY = ("hypot", "atan2", "copysign", "pow")
 INT_BINOPS = (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod, ast.BitAnd, ast.BitOr, ast.BitXor, ast.LShift, ast.RShift)
 FLOAT_BINOPS = (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod)
 CMP_OPS = (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq)
@@ -137,12 +147,10 @@ def _make_shadow(name: str) -> Any:
         return lambda *a: [i + 1 for i in range(min(len(range(*a)), 4))]
     if name == "abs":
         return lambda x: (x * 2) if isinstance(x, (int, float)) else 0
-    return types.SimpleNamespace(
-        sqrt=lambda x: 0.25, sin=lambda x: 0.5, cos=lambda x: -0.5,
-        floor=lambda x: 1, ceil=lambda x: 2, fabs=lambda x: 3.0, hypot=lambda x, y: 4.0,
-        tan=lambda x: 0.75, cbrt=lambda x: 1.25, log=lambda x: 2.25, log2=lambda x: 3.25,
-        expm1=lambda x: 4.25, log1p=lambda x: 5.25, atan2=lambda x, y: 6.25, copysign=lambda x, y: 7.25,
-    )
+    shadow_map: dict[str, Any] = {name: (lambda x, _i=i: 0.25 + _i * 0.125) for i, name in enumerate(ALL_MATH_F64_UNARY)}
+    shadow_map.update({name: (lambda x, y, _i=i: 4.0 + _i * 0.25) for i, name in enumerate(ALL_MATH_F64_BINARY)})
+    shadow_map.update({"floor": lambda x: 1, "ceil": lambda x: 2, "trunc": lambda x: 3})
+    return types.SimpleNamespace(**shadow_map)
 
 
 def _refcounts(objs: tuple[Any, ...]) -> list[int]:
@@ -245,7 +253,9 @@ class _AstGen:
 
     def _const(self, profile: str, small: bool = False) -> ast.expr:
         if profile == "float":
-            pool = (0.5, 1.0, -1.0, 2.5, -3.25) if small else FLOAT_BOUNDARY[:7] + (3.5, -0.25)
+            if self.rng.random() < 0.45:
+                return ast.Constant(value=round(self.rng.uniform(-4.0, 4.0), 7) if small else self.rng.uniform(-10.0, 10.0))
+            pool = (0.5, 1.0, -1.0, 2.5, -3.25, 0.1, 0.0667) if small else FLOAT_BOUNDARY[:7] + (3.5, -0.25, 0.1, 1.0 / 3.0)
             return ast.Constant(value=self.rng.choice(pool))
         return ast.Constant(value=self.rng.choice((-7, -3, -2, -1, 1, 2, 3, 5, 7)) if small else (self.rng.randint(-7, 7) if self.rng.random() < 0.85 else self.rng.choice(INT_BOUNDARY[:9])))
 
@@ -268,10 +278,22 @@ class _AstGen:
                     return self._call(ast.Attribute(value=self._name("math"), attr=mfn, ctx=ast.Load()), [m_arg])
                 return self._call(call_name, [arg])
             if self.rng.random() < 0.65:
-                if self.rng.random() < 0.25:
-                    return self._call(ast.Attribute(value=self._name("math"), attr="hypot", ctx=ast.Load()), [arg, self._expr(pool, profile, depth - 1, in_loop)])
-                mfn = self.rng.choice(MATH_UNARY)
-                arg = self._call("abs", [arg]) if (mfn == "sqrt" and profile == "float") else arg
+                if self.rng.random() < 0.30:
+                    bfn = self.rng.choice(ALL_MATH_F64_BINARY)
+                    rhs = self._expr(pool, profile, depth - 1, in_loop)
+                    if bfn == "pow" and profile == "float":
+                        arg = ast.BinOp(left=self._call("abs", [arg]), op=ast.Add(), right=ast.Constant(value=0.1))
+                    return self._call(ast.Attribute(value=self._name("math"), attr=bfn, ctx=ast.Load()), [arg, rhs])
+                mfn = self.rng.choice(ALL_MATH_F64_UNARY if self.rng.random() < 0.55 else MATH_UNARY)
+                if profile == "float":
+                    if mfn in ("sqrt", "log", "log2", "log10"):
+                        arg = ast.BinOp(left=self._call("abs", [arg]), op=ast.Add(), right=ast.Constant(value=0.125))
+                    elif mfn == "acosh":
+                        arg = ast.BinOp(left=self._call("abs", [arg]), op=ast.Add(), right=ast.Constant(value=1.125))
+                    elif mfn in ("asin", "acos", "atanh"):
+                        arg = ast.BinOp(left=arg, op=ast.Div(), right=ast.BinOp(left=self._call("abs", [arg]), op=ast.Add(), right=ast.Constant(value=1.5)))
+                    elif mfn == "log1p":
+                        arg = self._call("abs", [arg])
                 return self._call(ast.Attribute(value=self._name("math"), attr=mfn, ctx=ast.Load()), [arg])
             return self._call(self.rng.choice(("abs", "float")) if profile == "float" else self.rng.choice(("abs", "int", "float")), [arg])
         if roll < 0.40:
@@ -327,7 +349,14 @@ class _AstGen:
         if profile == "int":
             return tuple(self.rng.choice(INT_BOUNDARY + BOOL_BOUNDARY) if nasty else self.rng.choice((-11, -7, -3, -2, -1, 1, 2, 3, 5, 7, 13, 31)) for _ in range(n))
         if profile == "float":
-            return tuple(self.rng.choice(FLOAT_BOUNDARY) if nasty else self.rng.choice((-3.5, -1.25, -0.5, 0.5, 1.25, 2.5, 4.75, float(1 << 53))) for _ in range(n))
+            if nasty:
+                return tuple(self.rng.choice(FLOAT_BOUNDARY) for _ in range(n))
+            return tuple(
+                self.rng.uniform(-4.5, 4.5)
+                if self.rng.random() < 0.55
+                else self.rng.choice((-3.5, -1.25, -0.5, 0.5, 1.25, 2.5, 4.75, 0.0667, 1.0 / 3.0, float(1 << 53)))
+                for _ in range(n)
+            )
         return tuple(self.rng.choice(INT_BOUNDARY + FLOAT_BOUNDARY + BOOL_BOUNDARY) if nasty else self.rng.choice((-3, 2, 5, -1.5, 2.5, True, False)) for _ in range(n))
 
     def generate(self) -> tuple[ast.FunctionDef, list[tuple[str, tuple[Any, ...]]], str | None, str]:

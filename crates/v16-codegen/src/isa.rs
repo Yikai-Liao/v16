@@ -73,6 +73,17 @@ impl TargetArch {
         }
     }
 
+    pub const fn host_is_aarch64() -> bool {
+        #[cfg(target_arch = "aarch64")]
+        {
+            true
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            false
+        }
+    }
+
     pub fn host() -> Result<Self, CodegenError> {
         #[cfg(target_arch = "x86_64")]
         {

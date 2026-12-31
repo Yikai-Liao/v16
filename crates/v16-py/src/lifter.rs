@@ -753,16 +753,6 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                     self.coerce_i64(*bb, raw)
                 } else {
                     let x = self.coerce_f64(*bb, raw);
-                    if matches!(m1, Math1::Sin | Math1::Cos | Math1::Tan) {
-                        let av = self.graph.unary(*bb, UnaryOp::Abs, x);
-                        let inf = self.graph.const_f64(*bb, f64::INFINITY);
-                        let fin = self.graph.compare(*bb, CmpPred::Ne, av, inf);
-                        self.emit_guard(bb, fin);
-                    } else if m1 == Math1::Sqrt {
-                        let zero = self.graph.const_f64(*bb, 0.0);
-                        let neg = self.graph.compare(*bb, CmpPred::Lt, x, zero);
-                        self.emit_guard_on(bb, neg, true);
-                    }
                     let fv = self.graph.unary(*bb, UnaryOp::Math(m1), x);
                     if int_round {
                         self.graph.cast(*bb, ValType::I64, fv)

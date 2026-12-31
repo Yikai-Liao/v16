@@ -151,20 +151,34 @@ def _call_outcome(fn: Any, args: tuple[Any, ...]) -> tuple[str, Any]:
         return ("exc", type(exc))
 
 
+def _fmt_mismatch_detail(exp: Any, got: Any) -> str:
+    if isinstance(exp, float) and isinstance(got, float):
+        eb = struct.unpack("!Q", struct.pack("!d", exp))[0]
+        gb = struct.unpack("!Q", struct.pack("!d", got))[0]
+        ulp_note = ""
+        if math.isfinite(exp) and math.isfinite(got) and ((eb >> 63) == (gb >> 63)):
+            ulp_note = f", diff={abs(eb - gb)} ULP"
+        return f"expected={exp!r} (0x{eb:016x}), got={got!r} (0x{gb:016x}){ulp_note}"
+    return f"expected={exp!r} ({type(exp).__name__}), got={got!r} ({type(got).__name__})"
+
+
 def _assert_outcome_equal(
     case: unittest.TestCase,
     exp: tuple[str, Any],
     got: tuple[str, Any],
     label: str,
+    args: tuple[Any, ...] | None = None,
 ) -> None:
-    case.assertEqual(exp[0], got[0], f"{label}: outcome kind mismatch exp={exp!r} got={got!r}")
+    where = f"{label} args={args!r}" if args is not None else label
+    if exp[0] != got[0]:
+        case.fail(f"{where}: outcome kind mismatch (expected={exp!r}, got={got!r})")
     if exp[0] == "val":
-        case.assertTrue(
-            _values_equal(exp[1], got[1]),
-            f"{label}: value mismatch exp={exp[1]!r} got={got[1]!r}",
+        if not _values_equal(exp[1], got[1]):
+            case.fail(f"{where}: {_fmt_mismatch_detail(exp[1], got[1])}")
+    elif exp[1] is not got[1]:
+        case.fail(
+            f"{where}: exception mismatch (expected={exp[1].__name__}, got={got[1].__name__})"
         )
-    else:
-        case.assertIs(exp[1], got[1], f"{label}: exception mismatch exp={exp[1]} got={got[1]}")
 
 
 def _diff_calls(
@@ -202,11 +216,13 @@ def _diff_calls(
 
     tag = label or fn_name
     case.assertEqual(len(exp_outcomes), len(got_outcomes), f"{tag}: call count mismatch")
-    for idx, (exp, got, es, gs) in enumerate(
-        zip(exp_outcomes, got_outcomes, exp_states, got_states, strict=True)
+    for idx, (call_args, exp, got, es, gs) in enumerate(
+        zip(jit_calls, exp_outcomes, got_outcomes, exp_states, got_states, strict=True)
     ):
-        _assert_outcome_equal(case, exp, got, f"{tag}[call#{idx}]")
-        case.assertEqual(es, gs, f"{tag}[call#{idx}]: post-call argument state mismatch")
+        _assert_outcome_equal(case, exp, got, f"{tag}[call#{idx}]", call_args)
+        case.assertEqual(
+            es, gs, f"{tag}[call#{idx}] args={call_args!r}: post-call argument state mismatch"
+        )
     return _V16.inspect(jit_fn)
 
 
@@ -670,6 +686,218 @@ class TestProtocolParity(unittest.TestCase):
             if _is_truly_native(info):
                 native_count += 1
         assert_family_closure("CALL_DEPTH_PERTURB", native_count, len(CALL_CHAIN_DEPTHS))
+
+    def test_math_f64_bitwise_and_cf_parity(self) -> None:
+        non_dyadic_unit = tuple(-0.997 + i * (1.994 / 512.0) for i in range(513))
+        non_dyadic_pos = tuple((i + 1) * 0.000137 + (i % 7) * 0.0113 for i in range(512))
+        non_dyadic_signed = tuple(-12.345 + i * 0.0487 for i in range(512))
+        non_dyadic_acosh = tuple(1.0 + i * 0.0193 for i in range(512))
+        non_dyadic_log1p = tuple(-0.991 + i * 0.0237 for i in range(512))
+        pow2_neighbors = (
+            math.nextafter(1.0, 0.0),
+            1.0,
+            math.nextafter(1.0, 2.0),
+            math.nextafter(0.5, 0.0),
+            0.5,
+            math.nextafter(0.5, 1.0),
+        )
+
+        def _unary_grid(op: str) -> tuple[list[float], list[float]]:
+            if op in ("asin", "acos", "atanh"):
+                hot = list(non_dyadic_unit) + [-0.0, 0.0, 2.0**-53, -(2.0**-53), 2.0**-1022]
+                edge = [2.0**-1074, -(2.0**-1074), float("nan")]
+                if op != "atanh":
+                    hot += [-1.0, 1.0]
+                return hot, edge
+            if op == "acosh":
+                hot = list(non_dyadic_acosh) + [1.0, math.nextafter(1.0, 2.0), 1e10, 1e150]
+                return hot, [float("inf"), float("nan")]
+            if op in ("sqrt", "log", "log2", "log10"):
+                hot = list(non_dyadic_pos) + list(pow2_neighbors) + [
+                    2.0**-1074,
+                    2.0**-1022,
+                    2.0**-450,
+                    2.0**500,
+                    1e300,
+                ]
+                if op == "sqrt":
+                    hot += [0.0, -0.0]
+                return hot, [float("inf"), float("nan")]
+            if op == "log1p":
+                hot = list(non_dyadic_log1p) + [-0.0, 0.0, 2.0**-53, -(2.0**-53), 2.0**-1074, 1e100]
+                return hot, [float("inf"), float("nan")]
+            if op in ("exp", "exp2", "expm1", "sinh", "cosh"):
+                hot = list(-18.7 + i * 0.0731 for i in range(512)) + [
+                    -0.0,
+                    0.0,
+                    2.0**-53,
+                    -(2.0**-53),
+                    2.0**-1074,
+                    -700.0,
+                ]
+                return hot, [float("-inf"), float("nan")]
+            if op in ("floor", "ceil", "trunc"):
+                hot = list(non_dyadic_signed) + list(pow2_neighbors) + [
+                    -0.0,
+                    0.0,
+                    2.0**-1074,
+                    -(2.0**-1074),
+                    float(1 << 52),
+                    -float(1 << 52),
+                ]
+                return hot, [1e100, -1e100]
+            hot = list(non_dyadic_signed) + list(pow2_neighbors) + [
+                -0.0,
+                0.0,
+                2.0**-1074,
+                -(2.0**-1074),
+                2.0**-450,
+                2.0**500,
+            ]
+            return hot, [float("inf"), float("-inf"), float("nan")]
+
+        for name in MATH_F64_UNARY:
+            hot_vals, edge_vals = _unary_grid(name)
+            info = _diff_calls(
+                self,
+                f"def f_dense_{name}(x):\n    return math.{name}(x)\n",
+                f"f_dense_{name}",
+                lambda hv=hot_vals: [(x,) for x in hv],
+                {"math": math},
+                label=f"MATH_DENSE.{name}",
+            )
+            assert_native_witness(self, info, label=f"MATH_DENSE.{name}")
+            if edge_vals:
+                _diff_calls(
+                    self,
+                    f"def f_edge_{name}(x):\n    return math.{name}(x)\n",
+                    f"f_edge_{name}",
+                    lambda ev=edge_vals, w=hot_vals[0]: [(w,), (w,)] + [(x,) for x in ev],
+                    {"math": math},
+                    label=f"MATH_EDGE.{name}",
+                )
+            cval = hot_vals[7]
+            cf_info = _diff_calls(
+                self,
+                f"def f_cf_{name}(x):\n    return math.{name}({cval!r})\n",
+                f"f_cf_{name}",
+                lambda: [(0.25,), (0.5,), (1.25,), (-0.75,)],
+                {"math": math},
+                label=f"MATH_CF.{name}",
+            )
+            assert_native_witness(self, cf_info, label=f"MATH_CF.{name}")
+
+        bin_dense = [((i + 1) * 0.0001, 0.5) for i in range(512)] + [
+            ((i + 1) * 0.000137, 0.371 + (i % 19) * 0.073) for i in range(256)
+        ]
+        bin_edges: dict[str, list[tuple[float, float]]] = {
+            "hypot": [
+                (0.0, -0.0),
+                (-0.0, 0.0),
+                (0.6, 0.8),
+                (1.0, 2.0**-26),
+                (1.0, 2.0**-27),
+                (1.0, 2.0**-53),
+                (2.0**-450, 2.0**-476),
+                (2.0**-450, 2.0**-1074),
+                (2.0**-1074, 2.0**-1074),
+                (1e200, 1e200),
+                (1e-200, 1e-200),
+                (float("inf"), float("nan")),
+                (float("nan"), float("inf")),
+                (1.0, float("nan")),
+                (float("nan"), 1.0),
+                # Midpoint tie witnesses (y^2 == x * ulp(x)) across fast & slow scales.
+                *[
+                    (x * sc, y * sc)
+                    for x, y in ((289.0 / 256.0, 17.0 * 2.0**-30), (25.0 / 16.0, 5.0 * 2.0**-28))
+                    for sc in (1.0, 2.0**500, 2.0**-450, 2.0**-600, 2.0**-1022)
+                ],
+                *[
+                    (
+                        ((m * m) / float(1 << (2 * (m.bit_length() - 1)))),
+                        m * (2.0 ** (-26 - (m.bit_length() - 1))),
+                    )
+                    for m in range(16, 144)
+                ],
+            ],
+            "atan2": [
+                (0.0, 0.0),
+                (0.0, -0.0),
+                (-0.0, 0.0),
+                (-0.0, -0.0),
+                (float("inf"), float("inf")),
+                (float("-inf"), float("-inf")),
+                (1.0, float("nan")),
+            ],
+            "copysign": [
+                (0.0, -0.0),
+                (-0.0, 0.0),
+                (1.0, -0.0),
+                (float("inf"), -1.0),
+                (float("nan"), -1.0),
+            ],
+            "pow": [
+                (2.0, 0.0),
+                (0.0, 0.0),
+                (-2.0, 3.0),
+                (-2.0, -3.0),
+                (1.0, float("nan")),
+                (float("nan"), 0.0),
+                (float("inf"), 0.0),
+            ],
+        }
+        for name in MATH_F64_BINARY:
+            pairs = list(bin_dense) + bin_edges[name]
+            info = _diff_calls(
+                self,
+                f"def f_dense_{name}(x, y):\n    return math.{name}(x, y)\n",
+                f"f_dense_{name}",
+                lambda ps=pairs: ps,
+                {"math": math},
+                label=f"MATH_DENSE.{name}",
+            )
+            assert_native_witness(self, info, label=f"MATH_DENSE.{name}")
+            cx, cy = bin_dense[11]
+            cf_info = _diff_calls(
+                self,
+                f"def f_cf_{name}(z):\n    return math.{name}({cx!r}, {cy!r})\n",
+                f"f_cf_{name}",
+                lambda: [(0.25,), (0.5,), (1.25,), (-0.75,)],
+                {"math": math},
+                label=f"MATH_CF.{name}",
+            )
+            assert_native_witness(self, cf_info, label=f"MATH_CF.{name}")
+        for idx, (hx, hy) in enumerate(
+            (
+                (289.0 / 256.0, 17.0 * 2.0**-30),
+                (25.0 / 16.0, 5.0 * 2.0**-28),
+                ((25.0 / 16.0) * 2.0**500, (5.0 * 2.0**-28) * 2.0**500),
+            )
+        ):
+            hcf_info = _diff_calls(
+                self,
+                f"def f_cf_hypot_tie_{idx}(z):\n    return math.hypot({hx!r}, {hy!r})\n",
+                f"f_cf_hypot_tie_{idx}",
+                lambda: [(0.25,), (0.5,), (1.25,), (-0.75,)],
+                {"math": math},
+                label=f"MATH_CF.hypot_tie_{idx}",
+            )
+            assert_native_witness(self, hcf_info, label=f"MATH_CF.hypot_tie_{idx}")
+
+        for op_name, expr in (("truediv", "x / y"), ("floordiv", "x // y"), ("mod", "x % y")):
+            arith_pairs = [
+                (0.1 + i * 0.037, (0.07 + (i % 13) * 0.11) * (1.0 if i % 2 == 0 else -1.0))
+                for i in range(256)
+            ]
+            info = _diff_calls(
+                self,
+                f"def f_arith_{op_name}(x, y):\n    return {expr}\n",
+                f"f_arith_{op_name}",
+                lambda ps=arith_pairs: ps,
+                label=f"F64_ARITH_DENSE.{op_name}",
+            )
+            assert_native_witness(self, info, label=f"F64_ARITH_DENSE.{op_name}")
 
 
 if __name__ == "__main__":
