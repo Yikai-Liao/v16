@@ -24,7 +24,7 @@
    - Generalize V16's `WatchedEpoch` (`PyDict_Watch` + `PyFunction_Watch`) into ZJIT-style assumption sets (`invariants.rs`): function-code / dict-key / type-MRO epoch guards.
    - Inline small monomorphic Python callees (e.g., `_eval_a` inside `_eval_a_times_u`) directly into the caller's SSA CFG guarded by callee-identity + epoch checks, falling back to a side-exit (`FrameState`) on assumption invalidation.
 3. **Direct Native-to-Native Fast Calls**:
-   - For non-inlined scalar/object Python callees whose target is verified via data-table IC, jump directly to the callee's native entry ABI (`fn(*const u64, *const JitRuntime, *mut u64) -> i32`) without boxing arguments or re-entering `vectorcall_trampoline`.
+   - For non-inlined scalar/object Python callees whose target is verified via data-table IC, jump directly to the callee's authoritative typed native entry ABI defined in [`closed-loop-architecture.md`](../closed-loop-architecture.md#4-pillar-4-orthogonal-primir-linear-object-ownership-and-jitoutcome-abi) (`S7` register-pair `#[repr(C)] struct JitOutcome { pub status: i64, pub ret0: u64 }`, never the pre-`S7` `i32` + `out_bits` pointer signature) without boxing arguments or re-entering `vectorcall_trampoline`. Direct and trampoline callers must observe identical success value, deopt site, and exception status on both ISAs.
 
 ## 4. Open-Source References (`// Ref:`)
 
@@ -35,6 +35,6 @@
 
 ## 5. Concrete TODO Slices
 
-- [ ] **W2-1d**: Replace global `g_hot_epoch` with per-`FnRecord` epoch, widen/2-way-associate hot cache beyond 256 slots, and add `small_ints` fast path in `crates/v16-py/src/dispatch.rs`.
-- [ ] **W3-d**: Implement RW data-table indirect PICs for `LOAD_ATTR` / `STORE_ATTR` / `CALL` (zero RX code patching, preserving `F_SEAL_WRITE` W^X).
-- [ ] **W3-e**: Add direct native-to-native calls + ZJIT-style epoch-guarded speculative inlining for small Python callees (unblocking `clbg_spectral_norm` outer loops and real call graphs).
+- [ ] **S5a / S11c**: Land per-function `AtomicU64` anchor epoch (`S5a`) and adaptive `MonoIC -> PolyDataIC -> GenericCall` widening (`S11`) per [`closed-loop-architecture.md`](../closed-loop-architecture.md#single-mechanism-vertical-slice-pr-plan); evaluate >256-slot L1/L2 sizing & `small_ints` boxing under `[bench-isolation]`.
+- [ ] **W3-d (Post-`S15`)**: Implement RW data-table indirect PICs for `LOAD_ATTR` / `STORE_ATTR` / `CALL` (zero RX code patching, preserving `F_SEAL_WRITE` W^X).
+- [ ] **W3-e (Post-`S15`)**: Add direct native-to-native calls using the `S7` `JitOutcome` typed entry ABI + ZJIT-style epoch-guarded speculative inlining for small Python callees (unblocking `clbg_spectral_norm` outer loops and real call graphs).

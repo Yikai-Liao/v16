@@ -1,10 +1,10 @@
 # Frontend, Bytecode-to-SSA & PEP 659 Feedback
 
-## 1. Current V16 Status & Gaps
+## 1. Baseline V16 Status & Remaining Gaps (`79881de`)
 
-| Component | Current Code | Concrete Gap / Lagging Design |
+| Component | Current Code | Status & Remaining Gap |
 |---|---|---|
-| Bytecode lifting | `crates/v16-py/src/lifter.rs` | BFS worklist cloning `(pc, FrameShape)` without liveness pruning cloned nested loops 3× (`awfy_mandelbrot`: 176 PrimIR nodes, 9 `SafepointPoll`s, 42 spills). Being upgraded in W1-C to Maglev `BytecodeAnalysis` + `LoopInfo`. |
+| Bytecode lifting | `crates/v16-py/src/lifter.rs` | **Landed in `W1-C`**: Maglev `BytecodeAnalysis` + reverse-CFG delta worklist + `LoopInfo.assignments` dominance pinning + checked `MAX_LIVENESS_BYTES` budget (replacing prior BFS worklist cloning). |
 | Guard emission | `crates/v16-py/src/lifter.rs` | `emit_guard()` splits every guard into 2 extra CFG blocks (`cont_bb` + `deopt_bb` + `BranchIf`). One `coerce_exact_f64` emits 4 extra blocks, shattering straight-line blocks and fragmenting GVN/LICM/RA. |
 | Deopt model | `crates/v16-py/src/lifter.rs`, `crates/v16-py/src/dispatch.rs` | Whole-function `PC=0` restart (`Terminator::Deopt { reason: 1 }` with zero live-frame snapshot). Blocks compiling any function with observable heap mutations, user calls, or exceptions (`conformance/semantics.md`). |
 | PEP 659 IC feedback | `crates/v16-py/c_island/py315.c` | `base_opcode()` calls `_PyOpcode_Deopt[raw]` and `inline_cache_units()` skips every `CACHE` slot blind — discarding 100% of CPython 3.12–3.15 runtime type/attr/method feedback. |
@@ -32,7 +32,5 @@
 
 ## 4. Concrete TODO Slices
 
-- [ ] **W1-C (In Blind Re-Review)**: Land Maglev `BytecodeAnalysis` + reverse-CFG delta worklist + `LoopInfo.assignments` dominance pinning + constant-step `range` + checked `MAX_LIVENESS_BYTES` budget (`crates/v16-py/src/lifter.rs`).
-- [ ] **W2-0a**: Replace block-splitting `emit_guard()` with inline `Guard` PrimOp + out-of-line cold exit lowering.
-- [ ] **W2-0b**: Add `ValType::Obj`, `FrameState`/`Cutpoint` bytecode-offset resume descriptors, and C11 runtime helper table (unlocking heap writes, containers, and 13/18 PEP 709 inlined comprehensions).
-- [ ] **W2-2a**: Expose atomic thread-local `co_tlbc` + PEP 659 `CACHE` hints from `crates/v16-py/c_island/py315.c` to feed guarded `LOAD_ATTR`/`BINARY_OP`/`CALL` specialization.
+- [x] **W1-C (Landed on `main`)**: Maglev `BytecodeAnalysis` + reverse-CFG delta worklist + `LoopInfo.assignments` dominance pinning + constant-step `range` + checked `MAX_LIVENESS_BYTES` budget (`crates/v16-py/src/lifter.rs`).
+- [ ] **S3a / S6a / S8 / S9a–S9b / S14**: Execute Zero-NIH `pyo3 0.30.1` lifting (`S3a`), inline `PrimOp::Guard` (`S6a`), compiler-sealed `FrameState` with `3.15t` `_PyCode_GetTLBC` (`S8`), `ValType::Obj` linear borrow-kill verification & closure/tuple rescue (`S9a`–`S9b`), and guarded `co_tlbc` PEP 659 feedback (`S14`) per [`closed-loop-architecture.md`](../closed-loop-architecture.md#single-mechanism-vertical-slice-pr-plan).

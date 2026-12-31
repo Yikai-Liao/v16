@@ -1,13 +1,13 @@
 # Mid-End SSA IR, Fused Optimizers & SROA / Escape Analysis
 
-## 1. Current V16 Status & Gaps
+## 1. Baseline V16 Status & Remaining Gaps (`79881de`)
 
-| Component | Current Code | Concrete Gap / Lagging Design |
+| Component | Current Code | Status & Remaining Gap |
 |---|---|---|
-| SSA IR optimization | `crates/v16-ir/src/lib.rs` | Zero mid-end optimization passes on `main` (duplicate `Constant`s, redundant loop guards, dead block params, and jump trampolines pass straight to `v16-codegen`). W1-A is currently in blind re-review. |
-| Arena & entity collections | `crates/v16-ir/src/graph.rs`, `crates/v16-ir/src/verify.rs` | `Cargo.toml` already includes `cranelift-entity 0.139`, yet `graph.rs` allocates per-block/edge `Vec<ValueId>`/`Vec<InstId>` instead of `EntityList`/`ListPool`, and `verify.rs` uses `BTreeSet`/`BTreeMap` + linear `idom` walks instead of `SecondaryMap`/`EntitySet` + Euler `(tin, tout)` O(1) dominance checks. |
-| Duplicate verification | `crates/v16-py/src/lifter.rs`, `crates/v16-codegen/src/lib.rs` | `verify_graph()` runs twice on the same IR (once at end of lifting, again at entry to codegen). |
-| SROA / Escape Analysis | `crates/v16-ir/src/op.rs` | No virtual/object allocation nodes, no partial escape analysis; `BuildTuple` only handles arity 2. |
+| SSA IR optimization | `crates/v16-ir/src/opt.rs`, `crates/v16-py/src/dispatch.rs:512` | **Landed in `W1-A`**: fused dom-preorder GVN/LICM/const-fold reducer + O(N) iterative CFG cleanup wired into `dispatch.rs` (`optimize_graph`). **Open (`S6a`)**: retire `prefix_bb` via inline `PrimOp::Guard`. |
+| Arena & entity collections | `crates/v16-ir/src/graph.rs`, `crates/v16-ir/src/verify.rs` | `W1-A` adopted `stria::FlatMap`, `SecondaryMap`, and `EntitySet` in optimizer/dominance; `graph.rs` still stores per-block/edge `Vec`s (`EntityList`/`ListPool` & Euler `(tin, tout)` compaction deferred post-`S15`). |
+| Duplicate verification | `crates/v16-py/src/lifter.rs`, `crates/v16-codegen/src/lib.rs` | **Open (`S2b`)**: `verify_graph()` still runs twice on the same IR (end of lifting and entry to codegen). |
+| SROA / Escape Analysis | `crates/v16-ir/src/op.rs`, `crates/v16-py/src/lifter.rs:1023-1040` | General scalar `BuildTuple(n >= 2)` → `Terminator::ReturnTuple` is already landed (`dispatch.rs:1026-1072`). **Open**: general object-tuple returns (`S9b`) and virtual/heap object allocation nodes + partial escape analysis (`W3-a`). |
 
 ## 2. Verified 2024–2026 SOTA Targets & Red-Team Corrections
 
@@ -28,6 +28,6 @@
 
 ## 4. Concrete TODO Slices
 
-- [ ] **W1-A (In Blind Re-Review)**: Land fused dom-preorder GVN/LICM/const-fold reducer + O(N) iterative CFG cleanup (`stria::FlatMap`, `SecondaryMap`, `EntitySet`, iterative `compute_idom`, irreducible `natural_loop` rejection, trampoline-cycle test), wire into `crates/v16-py/src/dispatch.rs`, measure paired speedup, and calibrate `max_core_sloc` only after review confirms justification.
-- [ ] **W2-0c**: Upgrade `PrimGraph` storage to `cranelift-entity`'s `EntityList`/`ListPool`, add Euler `(tin, tout)` O(1) dominance queries in `crates/v16-ir/src/verify.rs`, and eliminate redundant double `verify_graph()` calls in release builds.
-- [ ] **W3-a**: Implement CFG-level Partial Escape Analysis + Allocation Sinking (Stadler PEA + Julia SSA lattice) over `FrameState` side-exits to eliminate temporary tuples/slices/instances inside hot loops.
+- [x] **W1-A (Landed on `main`)**: Land fused dom-preorder GVN/LICM/const-fold reducer + O(N) iterative CFG cleanup (`stria::FlatMap`, `SecondaryMap`, `EntitySet`, iterative `compute_idom`, irreducible `natural_loop` rejection, trampoline-cycle test), wire into `crates/v16-py/src/dispatch.rs`, measure paired speedup, and calibrate `max_core_sloc` only after review confirms justification.
+- [ ] **S2b / S6a**: Land post-`optimize_graph` `VerifiedGraph` seal (`S2b`) and retire `prefix_bb` via inline `PrimOp::Guard` (`S6a`) per [`closed-loop-architecture.md`](../closed-loop-architecture.md#single-mechanism-vertical-slice-pr-plan); defer `EntityList`/`ListPool` & Euler `(tin, tout)` compaction to post-`S15` profiling.
+- [ ] **W3-a (Post-`S15`)**: Implement CFG-level Partial Escape Analysis + Allocation Sinking (Stadler PEA + Julia SSA lattice) over `FrameState` side-exits to eliminate temporary tuples/slices/instances inside hot loops.

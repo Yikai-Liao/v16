@@ -14,4 +14,5 @@ Single-owner index — link instead of restating.
 | Boundaries, SPDX, SLOC | [`policy.toml`](../policy.toml) |
 | Roadmap | [`ROADMAP.md`](../ROADMAP.md) |
 | SOTA Ledger & TODOs | [`docs/todo/README.md`](todo/README.md) |
+| Closed-loop architecture & PR slices | [`closed-loop-architecture.md`](todo/closed-loop-architecture.md) |
 | Releases | [`RELEASING.md`](../RELEASING.md) |
