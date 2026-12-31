@@ -151,20 +151,34 @@ def _call_outcome(fn: Any, args: tuple[Any, ...]) -> tuple[str, Any]:
         return ("exc", type(exc))
 
 
+def _fmt_mismatch_detail(exp: Any, got: Any) -> str:
+    if isinstance(exp, float) and isinstance(got, float):
+        eb = struct.unpack("!Q", struct.pack("!d", exp))[0]
+        gb = struct.unpack("!Q", struct.pack("!d", got))[0]
+        ulp_note = ""
+        if math.isfinite(exp) and math.isfinite(got) and ((eb >> 63) == (gb >> 63)):
+            ulp_note = f", diff={abs(eb - gb)} ULP"
+        return f"expected={exp!r} (0x{eb:016x}), got={got!r} (0x{gb:016x}){ulp_note}"
+    return f"expected={exp!r} ({type(exp).__name__}), got={got!r} ({type(got).__name__})"
+
+
 def _assert_outcome_equal(
     case: unittest.TestCase,
     exp: tuple[str, Any],
     got: tuple[str, Any],
     label: str,
+    args: tuple[Any, ...] | None = None,
 ) -> None:
-    case.assertEqual(exp[0], got[0], f"{label}: outcome kind mismatch exp={exp!r} got={got!r}")
+    where = f"{label} args={args!r}" if args is not None else label
+    if exp[0] != got[0]:
+        case.fail(f"{where}: outcome kind mismatch (expected={exp!r}, got={got!r})")
     if exp[0] == "val":
-        case.assertTrue(
-            _values_equal(exp[1], got[1]),
-            f"{label}: value mismatch exp={exp[1]!r} got={got[1]!r}",
+        if not _values_equal(exp[1], got[1]):
+            case.fail(f"{where}: {_fmt_mismatch_detail(exp[1], got[1])}")
+    elif exp[1] is not got[1]:
+        case.fail(
+            f"{where}: exception mismatch (expected={exp[1].__name__}, got={got[1].__name__})"
         )
-    else:
-        case.assertIs(exp[1], got[1], f"{label}: exception mismatch exp={exp[1]} got={got[1]}")
 
 
 def _diff_calls(
@@ -202,11 +216,13 @@ def _diff_calls(
 
     tag = label or fn_name
     case.assertEqual(len(exp_outcomes), len(got_outcomes), f"{tag}: call count mismatch")
-    for idx, (exp, got, es, gs) in enumerate(
-        zip(exp_outcomes, got_outcomes, exp_states, got_states, strict=True)
+    for idx, (call_args, exp, got, es, gs) in enumerate(
+        zip(jit_calls, exp_outcomes, got_outcomes, exp_states, got_states, strict=True)
     ):
-        _assert_outcome_equal(case, exp, got, f"{tag}[call#{idx}]")
-        case.assertEqual(es, gs, f"{tag}[call#{idx}]: post-call argument state mismatch")
+        _assert_outcome_equal(case, exp, got, f"{tag}[call#{idx}]", call_args)
+        case.assertEqual(
+            es, gs, f"{tag}[call#{idx}] args={call_args!r}: post-call argument state mismatch"
+        )
     return _V16.inspect(jit_fn)
 
 
@@ -671,10 +687,7 @@ class TestProtocolParity(unittest.TestCase):
                 native_count += 1
         assert_family_closure("CALL_DEPTH_PERTURB", native_count, len(CALL_CHAIN_DEPTHS))
 
-    def test_math_f64_dense_bitwise_and_constfold_parity(self) -> None:
-        """Generalized class detector: 0-ULP IEEE-754 bitwise parity across all 31 math ops,
-        f64 floor-div/mod/pow, and compile-time constant folding on non-dyadic & boundary grids.
-        """
+    def test_math_f64_bitwise_and_cf_parity(self) -> None:
         non_dyadic_unit = tuple(-0.997 + i * (1.994 / 512.0) for i in range(513))
         non_dyadic_pos = tuple((i + 1) * 0.000137 + (i % 7) * 0.0113 for i in range(512))
         non_dyadic_signed = tuple(-12.345 + i * 0.0487 for i in range(512))

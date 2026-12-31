@@ -52,7 +52,7 @@ extern "C" fn rt_hypot(x: f64, y: f64) -> f64 {
     if crate::TargetArch::host_is_aarch64() {
         v16_ir::stdlib_math::py_hypot_f64(x, y)
     } else {
-        x.hypot(y)
+        v16_ir::stdlib_math::py_hypot_f64_dekker(x, y)
     }
 }
 extern "C" fn rt_atan2(x: f64, y: f64) -> f64 {

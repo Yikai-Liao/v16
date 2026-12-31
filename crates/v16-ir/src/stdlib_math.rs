@@ -178,6 +178,48 @@ pub fn py_hypot_f64(x: f64, y: f64) -> f64 {
     py_hypot_slow(x, y)
 }
 
+/// Veltkamp-Dekker exact squaring error `a * a - a_sq` without hardware FMA.
+#[inline(always)]
+fn sqr_err_dekker(a: f64, a_sq: f64) -> f64 {
+    const SPLIT: f64 = 134_217_729.0; // 2^27 + 1
+    let c = SPLIT * a;
+    let a_hi = c - (c - a);
+    let a_lo = a - a_hi;
+    ((a_hi * a_hi - a_sq) + 2.0 * a_hi * a_lo) + a_lo * a_lo
+}
+
+/// Computes CPython-compatible `hypot` without hardware FMA (for baseline `x86_64`),
+/// using Veltkamp-Dekker exact squaring + Borges (2020) branchless ±1 ULP adjustment.
+#[inline(always)]
+pub fn py_hypot_f64_dekker(x: f64, y: f64) -> f64 {
+    const SMALL: f64 = f64::from_bits(0x23d0_0000_0000_0000); // 2^-450
+    const BIG: f64 = f64::from_bits(0x5f30_0000_0000_0000); // 2^500
+    const MANT_MASK: u64 = 0x000f_ffff_ffff_ffff;
+    let (ax, ay) = (x.abs(), y.abs());
+    let (a, b) = if ax >= ay { (ax, ay) } else { (ay, ax) };
+    if (SMALL..=BIG).contains(&a) && b >= 0.0 {
+        let (a_sq, b_sq) = (a * a, b * b);
+        let s = a_sq + b_sq;
+        let h = s.sqrt();
+        let u = f64::from_bits((((s.to_bits() >> 52) + 919) >> 1) << 52);
+        let a_lo = sqr_err_dekker(a, a_sq);
+        let b_lo = sqr_err_dekker(b, b_sq);
+        let r_ab = (b_sq - (s - a_sq)) + (a_lo + b_lo);
+        let h_sq = h * h;
+        let h_lo = sqr_err_dekker(h, h_sq);
+        let err = ((h_sq - s) + h_lo) - r_ab;
+        let hu = h * u;
+        let hb = h.to_bits();
+        if (hb & MANT_MASK) == 0 || (err.abs() - hu).abs() <= hu * 1e-6 {
+            return py_hypot_refine(h, err);
+        }
+        let inc = u64::from(err < -hu);
+        let dec = u64::from(err > hu);
+        return f64::from_bits(hb.wrapping_add(inc).wrapping_sub(dec));
+    }
+    py_hypot_slow(x, y)
+}
+
 #[cold]
 #[inline(never)]
 fn py_hypot_refine(h: f64, err: f64) -> f64 {
@@ -218,9 +260,12 @@ fn py_hypot_slow(x: f64, y: f64) -> f64 {
     if b <= a * TINY_RATIO {
         return a * scale;
     }
-    let h = a.mul_add(a, b * b).sqrt();
-    let (h_sq, a_sq) = (h * h, a * a);
-    let err = (-b).mul_add(b, h_sq - a_sq) + h.mul_add(h, -h_sq) - a.mul_add(a, -a_sq);
+    let (a_sq, b_sq) = (a * a, b * b);
+    let s = a_sq + b_sq;
+    let h = s.sqrt();
+    let r_ab = (b_sq - (s - a_sq)) + (sqr_err_dekker(a, a_sq) + sqr_err_dekker(b, b_sq));
+    let h_sq = h * h;
+    let err = ((h_sq - s) + sqr_err_dekker(h, h_sq)) - r_ab;
     (h - err / (2.0 * h)) * scale
 }
 
@@ -237,67 +282,67 @@ pub fn py_pow_f64(x: f64, y: f64) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::py_hypot_f64;
+    use super::{py_hypot_f64, py_hypot_f64_dekker};
 
     #[test]
-    fn hypot_matches_cpython_315_bits_and_edges() {
-        for (x, expected) in [
-            (667, 0x3fe0_2448_db0e_f503),
-            (688, 0x3fe0_2698_31f5_6a63),
-            (703, 0x3fe0_2849_97b9_02ec),
-        ] {
-            assert_eq!(py_hypot_f64(x as f64 * 0.0001, 0.5).to_bits(), expected);
+    fn hypot_matches_cpython_bits_and_edges() {
+        for f in [py_hypot_f64, py_hypot_f64_dekker] {
+            for (x, expected) in [
+                (10, 0x3fe0_0002_18de_d0e8), // (0.001, 0.5) glibc x86_64 1-ULP witness
+                (667, 0x3fe0_2448_db0e_f503),
+                (688, 0x3fe0_2698_31f5_6a63),
+                (703, 0x3fe0_2849_97b9_02ec),
+            ] {
+                assert_eq!(f(x as f64 * 0.0001, 0.5).to_bits(), expected);
+            }
+            assert_eq!(f(f64::INFINITY, f64::NAN), f64::INFINITY);
+            assert_eq!(f(f64::NAN, f64::INFINITY), f64::INFINITY);
+            assert!(f(1.0, f64::NAN).is_nan());
+            assert!(f(f64::NAN, 1.0).is_nan());
+            assert_eq!(f(0.0, -0.0).to_bits(), 0);
+            assert_eq!(f(-0.0, 0.0).to_bits(), 0);
+            assert_eq!(f(3.0, 4.0), 5.0);
+            assert_eq!(f(0.6, 0.8), 1.0);
+            assert_eq!(f(1.0, 2.0_f64.powi(-26)), 1.0);
+            assert_eq!(f(1.0, 2.0_f64.powi(-27)), 1.0);
+            assert_eq!(f(1.0, 2.0_f64.powi(-53)), 1.0);
+            assert_eq!(
+                f(
+                    f64::from_bits(0x4eae_2564_df60_4448),
+                    f64::from_bits(0x4ee8_d581_23b3_b8a8)
+                )
+                .to_bits(),
+                0x4ee8_e7c6_809a_35c9
+            );
+            assert_eq!(
+                f(
+                    f64::from_bits(0x40e2_b901_695f_cc6e),
+                    f64::from_bits(0x410a_c54e_b047_8156)
+                )
+                .to_bits(),
+                0x410b_2d45_88ca_c8c6
+            );
+            assert_eq!(f(f64::from_bits(1), f64::from_bits(1)).to_bits(), 1);
+            assert_eq!(f(f64::MAX, f64::MAX), f64::INFINITY);
+            assert_eq!(
+                f(1e200, 1e200).to_bits(),
+                (1e200_f64 * std::f64::consts::SQRT_2).to_bits()
+            );
+            let small = f64::from_bits(0x23d0_0000_0000_0000);
+            let just_above_tiny_ratio = f64::from_bits(0x2230_0000_0000_0001);
+            assert_eq!(
+                f(small, just_above_tiny_ratio).to_bits(),
+                0x23d0_0000_0000_0001
+            );
+            assert_eq!(f(small, f64::from_bits(1)), small);
+            assert_eq!(
+                f(
+                    f64::from_bits(0x20b0_0000_0000_0000),
+                    f64::from_bits(0x1f10_0000_0000_0001)
+                )
+                .to_bits(),
+                0x20b0_0000_0000_0001
+            );
         }
-        assert_eq!(py_hypot_f64(f64::INFINITY, f64::NAN), f64::INFINITY);
-        assert_eq!(py_hypot_f64(f64::NAN, f64::INFINITY), f64::INFINITY);
-        assert!(py_hypot_f64(1.0, f64::NAN).is_nan());
-        assert!(py_hypot_f64(f64::NAN, 1.0).is_nan());
-        assert_eq!(py_hypot_f64(0.0, -0.0).to_bits(), 0);
-        assert_eq!(py_hypot_f64(-0.0, 0.0).to_bits(), 0);
-        assert_eq!(py_hypot_f64(3.0, 4.0), 5.0);
-        assert_eq!(py_hypot_f64(0.6, 0.8), 1.0);
-        assert_eq!(py_hypot_f64(1.0, 2.0_f64.powi(-26)), 1.0);
-        assert_eq!(py_hypot_f64(1.0, 2.0_f64.powi(-27)), 1.0);
-        assert_eq!(py_hypot_f64(1.0, 2.0_f64.powi(-53)), 1.0);
-        assert_eq!(
-            py_hypot_f64(
-                f64::from_bits(0x4eae_2564_df60_4448),
-                f64::from_bits(0x4ee8_d581_23b3_b8a8)
-            )
-            .to_bits(),
-            0x4ee8_e7c6_809a_35c9
-        );
-        assert_eq!(
-            py_hypot_f64(
-                f64::from_bits(0x40e2_b901_695f_cc6e),
-                f64::from_bits(0x410a_c54e_b047_8156)
-            )
-            .to_bits(),
-            0x410b_2d45_88ca_c8c6
-        );
-        assert_eq!(
-            py_hypot_f64(f64::from_bits(1), f64::from_bits(1)).to_bits(),
-            1
-        );
-        assert_eq!(py_hypot_f64(f64::MAX, f64::MAX), f64::INFINITY);
-        assert_eq!(
-            py_hypot_f64(1e200, 1e200).to_bits(),
-            (1e200_f64 * std::f64::consts::SQRT_2).to_bits()
-        );
-        let small = f64::from_bits(0x23d0_0000_0000_0000);
-        let just_above_tiny_ratio = f64::from_bits(0x2230_0000_0000_0001);
-        assert_eq!(
-            py_hypot_f64(small, just_above_tiny_ratio).to_bits(),
-            0x23d0_0000_0000_0001
-        );
-        assert_eq!(py_hypot_f64(small, f64::from_bits(1)), small);
-        assert_eq!(
-            py_hypot_f64(
-                f64::from_bits(0x20b0_0000_0000_0000),
-                f64::from_bits(0x1f10_0000_0000_0001)
-            )
-            .to_bits(),
-            0x20b0_0000_0000_0001
-        );
     }
 }
