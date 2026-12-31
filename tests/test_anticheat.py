@@ -366,7 +366,7 @@ class TestAntiCheatGates(unittest.TestCase):
         self.assertGreater(st_after["resume_steps"], st_before["resume_steps"], "overflow did not increment resume_steps")
         self.assertGreater(info_post["deopt_exits"], 0, "overflow did not increment per-function deopt_exits")
 
-    def test_gate4_bytecode_blind_randomized_ood_oracle(self) -> None:
+    def test_gate4_blind_ood_oracle(self) -> None:
         seed = secrets.randbelow(1 << 31)
         rng = random.Random(seed)
         v16.enable(warmup=2)

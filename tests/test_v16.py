@@ -123,7 +123,7 @@ def _process_enable_scan_probe(value: int) -> int:
 
 
 class TestKernelCohortTelemetry(unittest.TestCase):
-    def test_native_calls_gate_active_cohort_telemetry(self):
+    def test_native_calls_cohort_telemetry(self):
         def target(value):
             return value * 2
 
@@ -238,7 +238,7 @@ class TestKernelCohortTelemetry(unittest.TestCase):
 
 
 class TestV16Conformance(unittest.TestCase):
-    def test_failed_range_lift_does_not_subscribe_global_watchers(self):
+    def test_failed_range_no_global_watch(self):
         v16.enable(warmup=1)
         fallback_globals = globals()
         exec(
@@ -278,7 +278,7 @@ class TestV16Conformance(unittest.TestCase):
         self.assertGreater(v16.stats()["watcher_invalidations"] - before, 0)
         del compiled_globals["range"]
 
-    def test_range_load_const_bounds_and_exception_handlers(self):
+    def test_range_const_bounds_exc_handlers(self):
         def sum_const_stop(bias):
             total = 0
             for i in range(256):
@@ -440,7 +440,7 @@ class TestV16Conformance(unittest.TestCase):
         self.assertFalse(v16.inspect(general_list_mutations)["compiled"])
         self.assertFalse(v16.inspect(aos_sroa_pipeline)["compiled"])
 
-    def test_dict_watch_rollback_after_dry_run_multi_signature(self):
+    def test_dict_watch_rollback_dry_run(self):
         ns = {"g": float}
         locals_src = "\n".join(f"    local_{i} = {i}" for i in range(1024))
         exec(f"def fn(x):\n{locals_src}\n    return g(x + 1)\n", ns)
@@ -452,7 +452,7 @@ class TestV16Conformance(unittest.TestCase):
         ns["g"] = lambda value: 99.0
         self.assertEqual(fn(2.0), 99.0)
 
-    def test_dict_watch_rollback_after_second_signature_multi_signature(self):
+    def test_dict_watch_rollback_second_sig(self):
         ns = {"g": float}
         locals_src = "\n".join(f"    local_{i} = {i}" for i in range(1024))
         exec(f"def fn(x):\n{locals_src}\n    return g(x + 1)\n", ns)
@@ -464,7 +464,7 @@ class TestV16Conformance(unittest.TestCase):
         ns["g"] = lambda value: 99.0
         self.assertEqual(fn(2.0), 99.0)
 
-    def test_overflow_floordiv_and_watcher_invalidation(self):
+    def test_overflow_floordiv_invalidation(self):
         def mul_add(a: int, b: int, c: int) -> int:
             return a * b + c
 
@@ -490,7 +490,7 @@ class TestV16Conformance(unittest.TestCase):
         GLOBAL_FACTOR = 7
 
 
-    def test_symmetric_arm64_and_x86_64_float_backends_zero_nop(self):
+    def test_dual_isa_float_zero_nop(self):
         # Both ARM64 and x86_64 MUST compile full floating-point + libm + array loops with ZERO nop shells!
         def fp_poly_loop(n: int, step: float) -> float:
             acc = 0.0
@@ -515,7 +515,7 @@ class TestV16Conformance(unittest.TestCase):
             self.assertTrue(res["ok"], f"{arch} failed: {res}")
             self.assertEqual([ins for ins in res["ir_asm_map"] if "nop" in ins["asm"].lower()], [])
 
-    def test_pep649_type_hints_pep814_frozendict_l1_tiling_and_recursion(self):
+    def test_pep649_pep814_tiling_recursion(self):
         # 1. PEP 649 Type-Hint Cold-Start BEFORE Call #1 + PEP 484 int->float acceptance
         def cold_hint(x: float, n: int) -> float:
             s = 0.0
@@ -579,7 +579,7 @@ class TestV16Conformance(unittest.TestCase):
             sort_orders_in_jit(cp)
             self.assertEqual([o.tag for o in cp], [o.tag for o in s_ref])
 
-    def test_no_bytecode_shadow_interpreter_in_lifter(self):
+    def test_no_shadow_interp_in_lifter(self):
         """Mechanical gate: forbid C-API bytecode escape hatches in the PrimIR lifter."""
         import re
         from pathlib import Path
@@ -1265,7 +1265,7 @@ class TestV16Conformance(unittest.TestCase):
         )
         self.assertEqual(out_cli.strip(), "CLI_OPTS_OK")
 
-    def test_process_wide_enable_disable_and_disabled(self):
+    def test_process_wide_enable_disable(self):
         v16.disable()
         self.assertFalse(v16.is_enabled())
 
@@ -1295,7 +1295,7 @@ class TestV16Conformance(unittest.TestCase):
         self.assertTrue(v16.is_enabled())
         self.assertEqual(process_sum(20), 190)
 
-    def test_nested_and_concurrent_disabled_state_machine(self):
+    def test_nested_concurrent_disabled(self):
         v16.enable(warmup=2)
 
         v16.enable(warmup=2)
@@ -1509,7 +1509,7 @@ class TestV16Conformance(unittest.TestCase):
         self.assertEqual(post_reset["bailouts"], 0)
         self.assertEqual(post_reset["watcher_invalidations"], 0)
 
-    def test_code_budget_and_type_and_code_watchers(self):
+    def test_code_budget_type_code_watchers(self):
         # 1. `v16.debug.set_max_code_bytes(0)` blocks installing new native code cleanly
         v16.enable(warmup=1)
         v16.debug.set_max_code_bytes(0)
@@ -1569,7 +1569,7 @@ class TestV16Conformance(unittest.TestCase):
         self.assertEqual(f_a(10), 135)
         self.assertEqual(f_a(10), 135)
 
-    def test_wave2b0_memory_safety_and_soundness_regressions(self):
+    def test_wave2b0_safety_regressions(self):
         # 1. Bug #8: STORE_ATTR Float64 after obj.__dict__ materialization
         class InlineFloatBox:
             def __init__(self, x: float, y: float):
@@ -1758,7 +1758,7 @@ class TestV16Conformance(unittest.TestCase):
         vrep_kw = v16.verify(call_kw_method, [mixed_objs, 5])
         self.assertTrue(vrep_kw["ok"])
 
-    def test_post_side_effect_maybe_f64_and_bytearray_ops(self):
+    def test_post_effect_f64_bytearray(self):
         class CounterBox:
             def __init__(self):
                 self.hits = 0
@@ -1878,7 +1878,7 @@ class TestV16Conformance(unittest.TestCase):
                 rw_bytearray(src_b, dst_b, bad_idx, 42, cb_b)
             self.assertEqual(cb_b.hits, before_hits + 1)
 
-    def test_store_fast_store_fast_and_range_continue_regressions(self):
+    def test_store_fast_range_continue(self):
         v16.enable(warmup=1)
 
         def pair(a: int, b: int):
@@ -1993,7 +1993,7 @@ class TestV16Conformance(unittest.TestCase):
         self.assertEqual(wc(10), 0)
         self.assertGreater(v16.stats()["watcher_invalidations"], inv0)
 
-    def test_honest_counters_prim_ir_schema_and_range_safepoint(self):
+    def test_counters_ir_schema_safepoint(self):
         import time
 
         v16.stats(reset=True)
@@ -2117,7 +2117,7 @@ class TestV16Conformance(unittest.TestCase):
                     (fn.__name__, arch),
                 )
 
-    def test_monitoring_detach_preserves_compiled_loops(self):
+    def test_monitoring_detach_keeps_loops(self):
         v16.enable(warmup=2)
 
         def hot_sum(n):

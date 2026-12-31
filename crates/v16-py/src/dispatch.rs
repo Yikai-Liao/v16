@@ -1670,7 +1670,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sig_key_from_tags_boundary_and_validation() {
+    fn sig_key_from_tags_bounds() {
         let mut tags = vec![1u8; usize::from(u16::MAX)];
         for (i, tag) in tags.iter_mut().enumerate().take(32) {
             *tag = (i % 3 + 1) as u8;

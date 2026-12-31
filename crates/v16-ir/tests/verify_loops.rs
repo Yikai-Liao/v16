@@ -4,7 +4,7 @@
 use v16_ir::{CmpPred, PrimGraph, Terminator, guards_in_loops, verify_graph};
 
 #[test]
-fn guards_in_loops_counts_outer_guard_before_inner_loop() {
+fn counts_outer_guard_before_inner() {
     let mut g = PrimGraph::new_i64(1);
     let (e, n) = (g.entry, g.param(g.entry, 0));
     let z = g.const_i64(e, 0);

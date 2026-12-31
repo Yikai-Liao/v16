@@ -70,7 +70,7 @@ class TestFormalSoundness(unittest.TestCase):
                     self.assertEqual(_f64_bits(norm(*args)), expected)
         self.assertTrue(v16.verify(norm, (3.0, 4.0))["ok"])
 
-    def test_prim_export_schema_and_mixed_compare_exactness(self):
+    def test_prim_export_mixed_compare(self):
         import pathlib
         import re
         from v16 import debug
@@ -138,7 +138,7 @@ class TestFormalSoundness(unittest.TestCase):
     # ------------------------------------------------------------------
     # F-01: Single-authority ABI layout offsets (GIL 3.15 & 3.15t safe)
     # ------------------------------------------------------------------
-    def test_f01_abi_layout_containers_and_dual_isa_verify(self):
+    def test_f01_abi_containers_dual_isa(self):
         class InlineBox:
             def __init__(self, x: float, n: int):
                 self.x = x
@@ -266,7 +266,7 @@ class TestFormalSoundness(unittest.TestCase):
     # ------------------------------------------------------------------
     # F-03: Exact `is` / `is not` semantics & official [-5, 256] small ints
     # ------------------------------------------------------------------
-    def test_f03_is_op_identity_and_small_int_pool_contract(self):
+    def test_f03_is_identity_small_int(self):
         v16.enable(warmup=1)
         def add_i64(a: int, b: int) -> int:
             return a + b
@@ -349,7 +349,7 @@ class TestFormalSoundness(unittest.TestCase):
     # ------------------------------------------------------------------
     # F-04: Method PIC & guarded inline respect shadowing & __getattribute__
     # ------------------------------------------------------------------
-    def test_f04_method_shadowing_and_custom_getattribute(self):
+    def test_f04_method_shadow_getattribute(self):
         class Worker:
             def __init__(self, base: int):
                 self.base = base
@@ -446,7 +446,7 @@ class TestFormalSoundness(unittest.TestCase):
     # ------------------------------------------------------------------
     # F-05: Inlined PyFunctionObject reverse invalidation + dunder type watch
     # ------------------------------------------------------------------
-    def test_f05_inlined_func_and_dunder_invalidation(self):
+    def test_f05_inline_dunder_invalidation(self):
         # Case A: global JIT disabled; only caller is v16.enable (leaf is NOT in funcs_!)
         def leaf(x: int, k: int = 10) -> int:
             return x + k
@@ -518,7 +518,7 @@ class TestFormalSoundness(unittest.TestCase):
     # ------------------------------------------------------------------
     # F-06: Spliced vec-loop signed bounds overflow & RangeIter step overflow
     # ------------------------------------------------------------------
-    def test_f06_vec_loop_bounds_and_range_step_overflow(self):
+    def test_f06_vec_bounds_range_overflow(self):
         v16.enable(warmup=1)
         def vec_copy_offset(a: list[float], b: list[float], base: int, n: int):
             for i in range(n):
@@ -576,7 +576,7 @@ class TestFormalSoundness(unittest.TestCase):
     # ------------------------------------------------------------------
     # F-07: IEEE-754 exactness for //, **, min/max, no-FMA, no-reassoc
     # ------------------------------------------------------------------
-    def test_f07_ieee754_floordiv_pow_minmax_and_strict_defaults(self):
+    def test_f07_ieee754_ops_strict_defaults(self):
         # 1. Float //
         v16.enable(warmup=1)
         def f_fdiv(a: float, b: float) -> float:
@@ -748,7 +748,7 @@ class TestFormalSoundness(unittest.TestCase):
     # ------------------------------------------------------------------
     # F-08: Zero post-side-effect bailout replay + exception writeback
     # ------------------------------------------------------------------
-    def test_f08_post_side_effect_no_replay_and_exc_writeback(self):
+    def test_f08_post_effect_no_replay(self):
         v16.enable(warmup=1)
         def se_add(log: list, x: int, y: int):
             log.append("add")
@@ -907,7 +907,7 @@ class TestFormalSoundness(unittest.TestCase):
     # ------------------------------------------------------------------
     # F-09 + Bug #6: Refcount accuracy, array type ref, thread-safe caches
     # ------------------------------------------------------------------
-    def test_f09_refcount_array_type_and_multithread_cache_safety(self):
+    def test_f09_refcount_array_mt_cache(self):
         class Token:
             pass
 
@@ -958,7 +958,7 @@ class TestFormalSoundness(unittest.TestCase):
     # ------------------------------------------------------------------
     # Addendum #2 Bugs #1, #2, #3, #4, #5, #9, #10
     # ------------------------------------------------------------------
-    def test_addendum2_bug1_pic_vcmethod_bailout_no_double_exec(self):
+    def test_pic_vcmethod_bailout_no_replay(self):
         class Callee:
             v16.enable(warmup=1)
             def work(self, log: list, x: int):
@@ -989,7 +989,7 @@ class TestFormalSoundness(unittest.TestCase):
         self.assertEqual(driver(c, log2, big), big * 2)
         self.assertEqual(log2, [big])
 
-    def test_addendum2_bug2_new_heap_instance_key_order_mismatch(self):
+    def test_heap_instance_key_order_guard(self):
         class Pt:
             def __init__(self, x: int, y: int):
                 self.x = x
@@ -1010,7 +1010,7 @@ class TestFormalSoundness(unittest.TestCase):
             self.assertEqual(p.x, 10, "Pt.x and Pt.y were swapped by ht_cached_keys mismatch!")
             self.assertEqual(p.y, 20, "Pt.x and Pt.y were swapped by ht_cached_keys mismatch!")
 
-    def test_addendum2_bug4_int64_min_floordiv_and_mod_minus_one(self):
+    def test_i64_min_divmod_minus_one(self):
         INT64_MIN = -(1 << 63)
 
         v16.enable(warmup=1)
@@ -1047,7 +1047,7 @@ class TestFormalSoundness(unittest.TestCase):
 
         self.assertEqual(rec_div(2, INT64_MIN, -1), 1 << 63)
 
-    def test_addendum2_bug5_released_and_0d_memoryview(self):
+    def test_released_and_0d_memoryview(self):
         v16.enable(warmup=1)
         def tiled_scale(xs: memoryview) -> list[float]:
             return [x * 2.0 + 1.0 for x in xs]
@@ -1072,7 +1072,7 @@ class TestFormalSoundness(unittest.TestCase):
         mv_strided = memoryview(array.array("d", [float(i) for i in range(20)]))[::2]
         self.assertEqual(tiled_scale(mv_strided), [x * 2.0 + 1.0 for x in mv_strided])
 
-    def test_addendum2_bug9_func_builtins_isolation(self):
+    def test_func_builtins_isolation(self):
         src = "def use_abs(x):\n    return abs(x)\n"
         co_mod = compile(src, "<builtins_test>", "exec")
         fn_code = [c for c in co_mod.co_consts if isinstance(c, types.CodeType)][0]
@@ -1103,7 +1103,7 @@ class TestFormalSoundness(unittest.TestCase):
         finally:
             v16.disable()
 
-    def test_addendum2_bug10_arena_tensor_aliased_and_huge_dims(self):
+    def test_arena_tensor_alias_huge_dims(self):
         v16.enable(warmup=1)
         def bump_2d(mat: list, rows: int, cols: int):
             for r in range(rows):
@@ -1121,7 +1121,7 @@ class TestFormalSoundness(unittest.TestCase):
         bump_2d(m_alias, 2, 2)
         self.assertEqual(row, [3.0, 4.0])
 
-    def test_f08_promoted_self_field_coherence_after_side_effect(self):
+    def test_f08_self_field_after_effect(self):
         class MiniVec:
             def __init__(self):
                 self._storage = [None] * 6
@@ -1174,7 +1174,7 @@ class TestFormalSoundness(unittest.TestCase):
             self.assertEqual(c.count, 2 * i)
         self.assertEqual(log, [1, 3, 5, 7, 9])
 
-    def test_review_p0_is_none_speculative_attr_and_mul_none(self):
+    def test_is_none_spec_attr_mul_none(self):
         class Box:
             def __init__(self, x):
                 self.x = x
@@ -1219,7 +1219,7 @@ class TestFormalSoundness(unittest.TestCase):
         h.items = MulNone()
         self.assertTrue(check_mul_is_none(h, 3))
 
-    def test_review_p0_mutable_default_callee_no_side_effect_replay(self):
+    def test_mut_default_callee_no_replay(self):
         acc = [0]
 
         def bump(x, a=acc):
@@ -1243,7 +1243,7 @@ class TestFormalSoundness(unittest.TestCase):
         self.assertEqual(acc, [1])
         self.assertEqual(got, big + big + (big + 1))
 
-    def test_review_p0_loop_side_effect_fake_math_and_shadowed_len(self):
+    def test_loop_effect_fake_math_len(self):
         log_m: list = []
 
         class FakeMath:
@@ -1295,7 +1295,7 @@ class TestFormalSoundness(unittest.TestCase):
         self.assertEqual(loop_shadowed_len(big_xs), sum(big_xs))
         self.assertEqual(log_l, big_xs)
 
-    def test_review_p0_custom_huge_len_no_i64_wraparound(self):
+    def test_custom_huge_len_no_wraparound(self):
         class Holder:
             def __init__(self, items):
                 self.items = items
@@ -1319,7 +1319,7 @@ class TestFormalSoundness(unittest.TestCase):
         self.assertEqual(double_len(h, log), 1 << 63)
         self.assertEqual(log, [1])
 
-    def test_review_p1_pow_zero_neg_inf_and_neg_zero_tiled_sum(self):
+    def test_pow_neg_inf_neg_zero_tiled(self):
         v16.enable(warmup=1)
         def fpow(a: float, b: float) -> float:
             return a ** b
@@ -1363,7 +1363,7 @@ class TestFormalSoundness(unittest.TestCase):
             got_dot = strict_dot_ieee(a_trip, b_trip)
             self.assertEqual(struct.pack("!d", got_dot), struct.pack("!d", ref_dot))
 
-    def test_review_p0_proven_list_f64_del_and_dynamic_backedge_se(self):
+    def test_list_f64_del_backedge_effect(self):
         # 1. Entry-validated list[float] rejects __del__/non-float elements before any STORE_SUBSCR
         hits: list[int] = []
 
@@ -1468,7 +1468,7 @@ class TestFormalSoundness(unittest.TestCase):
         self.assertEqual(loop_backedge_se_obj(EvilAddLoop(), 1 << 62), 1 << 63)
         self.assertEqual(loop_hits, [1, 1])
 
-    def test_review2_p0_inplace_list_f64_bool_replay_and_int0_tiled_sum(self):
+    def test_inplace_list_bool_int0_tiled(self):
         # 1. P0 (#245): in-place `+=` on aliased `list[float]` must invalidate proven_all_f64 (no OOB read of None)
         v16.enable(warmup=1)
         def oob_read_none_indexed(a: list[float], n: int) -> float:

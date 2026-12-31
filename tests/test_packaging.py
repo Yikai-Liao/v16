@@ -41,7 +41,7 @@ class TestPackaging(unittest.TestCase):
             f"unexpected extension filename: {ext_path.name}",
         )
 
-    def test_native_compile_and_three_invariant_witness(self) -> None:
+    def test_native_compile_witness(self) -> None:
         v16.enable(warmup=1)
 
         def sum_scaled(n: int, scale: int) -> int:

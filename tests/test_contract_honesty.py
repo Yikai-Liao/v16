@@ -31,7 +31,7 @@ class TestContractHonesty(unittest.TestCase):
     def tearDown(self) -> None:
         _V16.disable()
 
-    def test_polymorphic_int_and_float_both_execute_natively(self) -> None:
+    def test_poly_int_float_both_native(self) -> None:
         def poly_add(a, b):
             return a + b
 
@@ -47,7 +47,7 @@ class TestContractHonesty(unittest.TestCase):
         assert_native_witness(self, info_flt, label="poly_add(float,float)")
         self.assertGreater(info_flt["native_ok_returns"], n_int)
 
-    def test_unrelated_global_assignment_preserves_native_execution(self) -> None:
+    def test_unrelated_global_keeps_native(self) -> None:
         ns: dict[str, Any] = {"USED": 10, "UNRELATED": 1}
         exec("def hot_g(x):\n    return x + USED\n", ns)
         fn = ns["hot_g"]
@@ -62,7 +62,7 @@ class TestContractHonesty(unittest.TestCase):
         assert_native_witness(self, info1, label="hot_g after unrelated write")
         self.assertGreater(info1["native_ok_returns"], info0["native_ok_returns"])
 
-    def test_watched_global_mutate_fallback_restore_respecializes(self) -> None:
+    def test_watched_global_respecializes(self) -> None:
         ns: dict[str, Any] = {"RATE": 2}
         exec("def scaled(x):\n    return x * RATE\n", ns)
         fn = ns["scaled"]
@@ -84,7 +84,7 @@ class TestContractHonesty(unittest.TestCase):
         self.assertIs(info_rest.get("compiled"), True, f"did not re-specialize: {info_rest}")
         self.assertGreater(info_rest["native_ok_returns"], info0["native_ok_returns"])
 
-    def test_disable_then_enable_rehooks_preexisting_hot_fn(self) -> None:
+    def test_toggle_rehooks_existing_fn(self) -> None:
         def f_rehook(a: int, b: int) -> int:
             return a + b * 2
 
@@ -102,7 +102,7 @@ class TestContractHonesty(unittest.TestCase):
         assert_native_witness(self, info1, label="f_rehook after re-enable")
         self.assertGreater(info1["native_ok_returns"], info0["native_ok_returns"])
 
-    def test_explicit_call_respects_watched_global_mutation(self) -> None:
+    def test_explicit_call_watched_global(self) -> None:
         ns: dict[str, Any] = {"FACTOR": 3}
         exec("def mul_g(x):\n    return x * FACTOR\n", ns)
         fn = ns["mul_g"]
@@ -122,7 +122,7 @@ class TestContractHonesty(unittest.TestCase):
             ns["FACTOR"] = 11
             self.assertEqual(fn(7), 77)
 
-    def test_math_floor_exact_int_above_2_pow_53_native(self) -> None:
+    def test_math_floor_above_2p53_native(self) -> None:
         ns: dict[str, Any] = {"math": math}
         exec(
             "def f_floor(x):\n    return math.floor(x)\n"
@@ -139,7 +139,7 @@ class TestContractHonesty(unittest.TestCase):
             self.assertEqual(fn(val), val)
             assert_native_witness(self, _V16.inspect(fn), label=f"{fn.__name__}({val})")
 
-    def test_loop_with_guard_reports_nonzero_guards_in_loop(self) -> None:
+    def test_loop_guard_reports_nonzero(self) -> None:
         def guarded_loop(n: int, step: int) -> float:
             acc = 0.0
             for i in range(n):
@@ -195,7 +195,7 @@ class TestContractHonesty(unittest.TestCase):
         self.assertEqual(fn(2), 11)
         self.assertGreaterEqual(_V16.inspect(fn)["stock_fallbacks"], 1)
 
-    def test_nested_while_loop_guard_before_inner_loop_counts_guards_in_loop(self) -> None:
+    def test_nested_while_counts_loop_guards(self) -> None:
         def nested_guard(n: int, a: int, b: int) -> float:
             acc = 0.0
             i = 0
@@ -215,7 +215,7 @@ class TestContractHonesty(unittest.TestCase):
         assert_native_witness(self, info, label="nested_guard")
         self.assertGreater(info["guards_in_loop"], 0, f"expected guards_in_loop > 0: {info}")
 
-    def test_explicit_call_under_enable_single_deopt_and_fallback_telemetry(self) -> None:
+    def test_explicit_call_deopt_telemetry(self) -> None:
         call_fn = getattr(_V16, "call", None) or getattr(getattr(_V16, "_v16", None), "call", None)
         self.assertIsNotNone(call_fn, "expected v16._v16.call")
 
@@ -315,7 +315,7 @@ class TestContractHonesty(unittest.TestCase):
                     got, expected, f"math.hypot({x!r}, {y!r}): got={got} expected={expected}"
                 )
 
-    def test_wrong_arity_and_budget_exhaustion_preserve_compiled_specs(self) -> None:
+    def test_arity_and_budget_keep_specs(self) -> None:
         set_fuel = getattr(_V16, "set_compile_fuel", None) or getattr(
             getattr(_V16, "_v16", None), "set_compile_fuel", None
         )
@@ -362,7 +362,7 @@ class TestContractHonesty(unittest.TestCase):
         finally:
             set_fuel(None)
 
-    def test_compile_metrics_reports_real_frame_pc_loc_and_spills(self) -> None:
+    def test_compile_metrics_frame_spills(self) -> None:
         is_x86 = platform.machine().lower() in ("x86_64", "amd64")
 
         def assert_frame_abi_aligned(frame_bytes: int, label: str) -> None:
@@ -477,7 +477,7 @@ class TestContractHonesty(unittest.TestCase):
         self.assertGreater(scm["pc_loc_count"], 0, f"expected pc_loc_count > 0: {scm}")
         self.assertGreater(scm["spilled_vregs"], 0, f"expected spilled_vregs > 0: {scm}")
 
-    def test_unrelated_global_mutations_do_not_exhaust_blocked_recompiles(self) -> None:
+    def test_unrelated_globals_no_exhaust(self) -> None:
         ns: dict[str, Any] = {"A": 1, "B": object()}
         exec("def wait_for_b(x):\n    return x + A + B\n", ns)
         fn = ns["wait_for_b"]
@@ -506,7 +506,7 @@ class TestContractHonesty(unittest.TestCase):
             label="wait_for_b after B initialized",
         )
 
-    def test_non_scalar_method_unhooks_after_bounded_misses(self) -> None:
+    def test_non_scalar_method_unhooks(self) -> None:
         class Box:
             def bump(self, delta: int) -> int:
                 return delta + 1
@@ -532,7 +532,7 @@ class TestContractHonesty(unittest.TestCase):
         self.assertIs(binfo["compiled"], False, f"unsupported arg fn must not compile: {binfo}")
         self.assertEqual(binfo["stock_fallbacks"], 4, f"expected bounded unhook after 4 misses: {binfo}")
 
-    def test_exception_table_rejected_and_matches_cpython(self) -> None:
+    def test_exc_table_matches_cpython(self) -> None:
         def safe_div(x: int) -> int:
             try:
                 return 10 // x
@@ -553,7 +553,7 @@ class TestContractHonesty(unittest.TestCase):
         # INTENTIONALLY_UNCOMPILABLE: co_exceptiontable is unsupported
         self.assertFalse(info["compiled"], f"exception table fn compiled: {info}")
 
-    def test_liveness_dynamic_bitset_over_64_locals_and_store_load_alias(self) -> None:
+    def test_liveness_bitset_over_64_locals(self) -> None:
         assigns = "\n".join(f"        l{i} = i + {i}" for i in range(130))
         src = (
             "def live_130(n: int) -> int:\n"
@@ -594,7 +594,7 @@ class TestContractHonesty(unittest.TestCase):
         assert_native_witness(self, sl_info, min_calls=2, label="store_load_loop")
         self.assertEqual(sl_info["op_names"].count("SafepointPoll"), 1, sl_info["op_names"])
 
-    def test_range_const_step_and_overflow_deopt_honesty(self) -> None:
+    def test_range_step_overflow_deopt(self) -> None:
         call_fn = getattr(_V16, "call", None) or getattr(getattr(_V16, "_v16", None), "call", None)
         self.assertIsNotNone(call_fn, "expected v16._v16.call")
 
@@ -634,7 +634,7 @@ class TestContractHonesty(unittest.TestCase):
             label="sum_step_pos overflow deopt",
         )
 
-    def test_maglev_outer_propagation_across_inner_and_sibling_loops(self) -> None:
+    def test_maglev_outer_loop_propagation(self) -> None:
         # `v` is untouched by the inner loop, only read on outer next iteration (or killed).
         def outer_live_across_inner(n: int, m: int, seed: int) -> int:
             v = seed

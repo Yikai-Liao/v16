@@ -40,7 +40,7 @@ class TestFreeThreadedRaces(unittest.TestCase):
             layout = abi_fn()
             self.assertIsInstance(layout["is_free_threaded"], bool)
 
-    def test_8_thread_barrier_lifecycle_and_mutation_storm(self) -> None:
+    def test_8thread_lifecycle_mutation_storm(self) -> None:
         _V16.enable(warmup=1)
         g_base = 1 << 42
         g_init = g_base + 3
@@ -168,7 +168,7 @@ class TestFreeThreadedRaces(unittest.TestCase):
         self.assertFalse(_V16.inspect(def_fn)["compiled"])
         gc.collect()
 
-    def test_concurrent_enable_with_sys_modules_dict_mutation(self) -> None:
+    def test_enable_with_sys_modules_mutation(self) -> None:
         mod_name = "_v16_mod_dict_race"
         mod = types.ModuleType(mod_name)
         mod_ns = mod.__dict__
@@ -231,7 +231,7 @@ class TestFreeThreadedRaces(unittest.TestCase):
                 for s in range(4):
                     sys.modules.pop(f"_v16_tmp_m_{tid}_{s}", None)
 
-    def test_repeated_enable_disable_watcher_registration_bounded(self) -> None:
+    def test_toggle_watcher_reg_bounded(self) -> None:
         # Probe repeated cold enable/disable cycles with plain compiled functions.
         st0 = _V16.stats() if hasattr(_V16, "stats") else {}
         for cycle in range(200):

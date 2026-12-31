@@ -58,7 +58,7 @@ def _run_v16(
 
 
 class TestV16Cli(unittest.TestCase):
-    def test_help_omits_internal_knobs_and_documents_observability(self) -> None:
+    def test_help_omits_internal_knobs(self) -> None:
         cp = _run_v16("--help")
         self.assertEqual(cp.returncode, 0, cp.stderr)
         self.assertEqual(cp.stderr, "")
@@ -100,7 +100,7 @@ class TestV16Cli(unittest.TestCase):
         self.assertIn("[v16] stats", cp_human.stderr)
         self.assertIn("[v16] memory", cp_human.stderr)
 
-    def test_inspect_bare_and_targeted_json_report_native_witness(self) -> None:
+    def test_inspect_json_native_witness(self) -> None:
         cp_bare = _run_v16("--inspect", "--json", "-c", _HOT_SNIPPET)
         self.assertEqual(cp_bare.returncode, 0, cp_bare.stderr)
         self.assertEqual(cp_bare.stdout, "OUT=190\n")
@@ -132,7 +132,7 @@ class TestV16Cli(unittest.TestCase):
         self.assertIn("[v16] compiled_units", cp_human.stderr)
         self.assertIn("hot", cp_human.stderr)
 
-    def test_combined_stats_inspect_script_module_and_sys_exit_finally(self) -> None:
+    def test_stats_inspect_and_sys_exit(self) -> None:
         script_code = textwrap.dedent(
             """\
             import sys
@@ -198,7 +198,7 @@ class TestV16Cli(unittest.TestCase):
         self.assertEqual(mod_entry["qualname"], "mod_hot")
         assert_native_witness(self, mod_entry, min_calls=1, label="cli -m --inspect=mod_hot")
 
-    def test_top_level_inspect_and_bisect_subcommands(self) -> None:
+    def test_inspect_and_bisect_subcommands(self) -> None:
         mod_code = textwrap.dedent(
             """\
             def add_scaled(a: int, b: int) -> int:
@@ -242,7 +242,7 @@ class TestV16Cli(unittest.TestCase):
             self.assertEqual(bisect_res["schema"], "v16.debug.bisect.v1")
             self.assertEqual(bisect_res["status"], "clean")
 
-    def test_dash_c_binds_sys_modules_main_for_dataclass_and_pickle(self) -> None:
+    def test_dash_c_binds_main_module(self) -> None:
         snippet = textwrap.dedent(
             """\
             from __future__ import annotations
@@ -282,7 +282,7 @@ class TestV16Cli(unittest.TestCase):
         self.assertEqual(len(payload["inspect"]), 1, payload)
         assert_native_witness(self, payload["inspect"][0], min_calls=1, label="cli -c __main__")
 
-    def test_env_v16_options_accept_valid_and_reject_malformed(self) -> None:
+    def test_env_options_valid_and_invalid(self) -> None:
         from v16._options import DEFAULT_WARMUP, parse_env_options
 
         for falsy in ("", "0", "false", "FALSE", "no", "off", "  Off "):

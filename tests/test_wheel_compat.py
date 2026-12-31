@@ -80,7 +80,7 @@ class TestWheelCompatibility(unittest.TestCase):
     def tearDown(self):
         v16.disable()
 
-    def test_cwheel_conventions_and_zero_refcount_leak(self):
+    def test_cwheel_zero_refcount_leak(self):
         sentinel = bytearray(b"refcount_sentinel_payload")
         gc.collect()
 
@@ -108,7 +108,7 @@ class TestWheelCompatibility(unittest.TestCase):
         rc_after_assign = sys.getrefcount(sentinel)
         self.assertEqual(rc_before, rc_after_assign)
 
-    def test_c_exception_unwinding_and_c_to_jit_reentrancy(self):
+    def test_c_exc_unwind_jit_reentrancy(self):
         non_empty = bytearray(b"abcd")
         empty = bytearray(b"")
 
@@ -310,7 +310,7 @@ class TestWheelCompatibility(unittest.TestCase):
 
         print(f"\n[Wheel Matrix] Verified precompiled wheels ({len(tested_wheels)}): {', '.join(tested_wheels)}")
 
-    def test_abi_layout_runtime_contract_and_disabled_cwheel(self):
+    def test_abi_layout_disabled_cwheel(self):
         layout = v16._v16._abi_layout()
         st = v16.stats()
         expected_gil = getattr(sys, "_is_gil_enabled", lambda: True)()

@@ -9,7 +9,7 @@ use v16_ir::{
 };
 
 #[test]
-fn licm_hoists_total_constant_divisor_operations_only() {
+fn licm_hoists_const_divisor_only() {
     let mut g = PrimGraph::new_i64(3);
     let entry = g.entry;
     let (x, d, n) = (g.param(entry, 0), g.param(entry, 1), g.param(entry, 2));
@@ -183,7 +183,7 @@ fn return_pair_and_safepoint_exit() {
 }
 
 #[test]
-fn exp_copysign_purity_eval_and_tuple_verifier() {
+fn exp_copysign_purity_and_tuple() {
     let v = ValueId::new(0);
     assert_eq!(Math1::COUNT, 27);
     assert_eq!(Math2::COUNT, 4);

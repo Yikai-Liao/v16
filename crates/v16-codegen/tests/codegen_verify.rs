@@ -105,7 +105,7 @@ fn wide_param_offset_encodes_on_both_isas() {
 }
 
 #[test]
-fn orthogonal_basis_metadata_and_decoded_cmp_pred_mnemonics() {
+fn cmp_pred_and_basis_metadata() {
     assert_eq!(PRIM_OP_NAMES.len(), 7);
     assert_eq!(
         PrimOp::Param { index: 0 }.category(),
@@ -302,7 +302,7 @@ fn verify_graph_rejects_invalid_cfgs() {
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
-fn exhaustive_int_ops_edge_cases_differential_dual_isa() {
+fn int_ops_edges_dual_isa() {
     let vals = [
         i64::MIN,
         i64::MIN + 1,
@@ -609,7 +609,7 @@ fn exhaustive_f64_libm_and_conv_edge_cases() {
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
-fn multi_block_cfg_fib_gcd_nested_if_and_loop_swap_cycle() {
+fn multiblock_cfg_fib_gcd_loop_swap() {
     // 1. Fibonacci loop: (a, b) = (b, a + b)
     let mut fib = PrimGraph::new_i64(1);
     let e = fib.entry;
@@ -958,7 +958,7 @@ fn safepoint_poll_exits_mid_loop() {
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
-fn callee_saved_poison_canary_and_libm_loop_sp_alignment() {
+fn callee_saved_canary_and_sp_align() {
     // Wide loop keeps many GPRs live across libm::sqrt + libm::sin calls.
     let mut g = PrimGraph::new_i64(4);
     let e = g.entry;
@@ -1361,7 +1361,7 @@ fn arb_cfg_graph() -> impl Strategy<Value = (PrimGraph, [Val; 4])> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(250))]
     #[test]
-    fn random_multi_block_cfg_differential_dual_isa((graph, args) in arb_cfg_graph()) {
+    fn random_cfg_diff_dual_isa((graph, args) in arb_cfg_graph()) {
         verify_graph(&graph).expect("verify_graph");
         let host_art = compile_dual_host(&graph);
         let pool = CodePool::new();
@@ -1392,7 +1392,7 @@ proptest! {
 }
 
 #[test]
-fn pc_spans_are_exact_and_skip_zero_byte_cast_dual_isa() {
+fn pc_spans_exact_dual_isa() {
     let mut g = PrimGraph::new_i64(2);
     let e = g.entry;
     let a = g.param(e, 0);
@@ -1677,7 +1677,7 @@ fn compiled_artifact_telemetry_dual_isa() {
 /// Cross-platform class detector catching silent `asmkit` immediate drops or mis-encodings on
 /// AArch64 (`mov(x16, imm(-1))` emitted 0 bytes in `asmkit-rs 0.9.0`) directly from `x86_64` CI.
 #[test]
-fn aarch64_immediate_materialization_exhaustive_disasm_oracle() {
+fn aarch64_imm_materialization_oracle() {
     fn parse_a64_u64(tok: &str) -> u64 {
         let s = tok.trim().trim_start_matches('#');
         if let Some(neg) = s.strip_prefix("-0x") {
@@ -1807,7 +1807,7 @@ fn aarch64_immediate_materialization_exhaustive_disasm_oracle() {
 /// `disassemble` enforce the exact same zero-INVALID / zero-NOP / full-consumption contract on
 /// both `x86_64` and `aarch64`.
 #[test]
-fn compiled_artifact_seal_rejects_invalid_nop_and_truncated_dual_isa() {
+fn seal_rejects_nop_and_truncated() {
     use v16_codegen::{AArch64, CompiledArtifact, TargetIsa, X86_64};
 
     // Empty code must fail on both targets.
@@ -1869,7 +1869,7 @@ fn compiled_artifact_seal_rejects_invalid_nop_and_truncated_dual_isa() {
 /// across all 6 predicates, LHS vs RHS constant positions, and ISA immediate boundaries.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
-fn compare_const_fold_lhs_rhs_and_boundaries_differential_dual_isa() {
+fn cmp_const_fold_edges_dual_isa() {
     let preds = [
         CmpPred::Eq,
         CmpPred::Ne,
@@ -1951,7 +1951,7 @@ fn compare_const_fold_lhs_rhs_and_boundaries_differential_dual_isa() {
 /// Regression class detector for `compute_layout` pure-jump cycles and ascending/descending chains.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
-fn layout_pure_jump_cycles_and_chains_dual_isa() {
+fn layout_jump_cycles_dual_isa() {
     // 1. Exact 5-block cycle: b0 -> branch(c, b1, b4); b1 -> b2; b2 -> b3; b3 -> b2; b4 -> ret 0.
     let mut g = PrimGraph::new_i64(1);
     let b0 = g.entry;
@@ -2140,7 +2140,7 @@ fn run_host_multi(g: &PrimGraph, args: &[Val], out_len: usize) -> (i32, Vec<u64>
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
-fn m1_exp_copysign_and_return_tuple_dual_isa() {
+fn exp_copysign_tuple_ret_dual_isa() {
     // Exhaustive dual-ISA verification of all 27 unary and 4 binary stdlib `math.*` ops.
     let math1_vals = [
         f64::NEG_INFINITY,

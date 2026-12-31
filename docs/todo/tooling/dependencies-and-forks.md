@@ -30,7 +30,7 @@
   3. **Exhaustive AArch64 immediate & branch regression tests**: Port V16's 102-pattern 64-bit immediate symbolic-disasm oracle (`crates/v16-codegen/tests/codegen_verify.rs`) + `b.<cond>` tests directly into `asmkit`'s `cargo test`.
 - **V16 integration**:
   - [ ] **W1.5a**: Create `https://github.com/Yikai-Liao/asmkit` seeded from `asmkit-rs 0.9.0` (`4fbdb6e6`), fix bugs #1–#2, verify full `cargo test`, and prepare upstream patch for `codeberg.org/playXE/asmkit`.
-  - [ ] **W1.5b**: Point `Cargo.toml` at pinned `Yikai-Liao/asmkit` `rev` (matching `Yikai-Liao/stria`), remove `mov_imm64` workaround in `crates/v16-codegen/src/a64.rs` (~35 Core SLOC saved), and keep `aarch64_immediate_materialization_exhaustive_disasm_oracle` as permanent CI guard.
+  - [ ] **W1.5b**: Point `Cargo.toml` at pinned `Yikai-Liao/asmkit` `rev` (matching `Yikai-Liao/stria`), remove `mov_imm64` workaround in `crates/v16-codegen/src/a64.rs` (~35 Core SLOC saved), and keep `aarch64_imm_materialization_oracle` as permanent CI guard.
 
 ## 3. Master Open-Source Reference Map (`// Ref:`)
 

@@ -75,7 +75,7 @@ class TestLifecycleUaf(unittest.TestCase):
             if saved_global is not None:
                 globals()["math"] = saved_global
 
-    def test_ephemeral_functions_and_dicts_1000_cycles(self) -> None:
+    def test_ephemeral_fn_dict_1000_cycles(self) -> None:
         probe_obj = 987654321
         rc0 = sys.getrefcount(probe_obj)
         for idx in range(1000):
@@ -98,7 +98,7 @@ class TestLifecycleUaf(unittest.TestCase):
         gc.collect()
         self.assertEqual(sys.getrefcount(probe_obj), rc0)
 
-    def test_module_math_survives_dict_clear_and_reexec(self) -> None:
+    def test_math_survives_dict_clear(self) -> None:
         ns: dict[str, Any] = {"math": math, "BIAS": 2}
         exec(
             "def f_floor_ceil(n):\n"
