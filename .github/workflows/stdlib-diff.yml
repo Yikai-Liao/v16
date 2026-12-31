@@ -32,9 +32,9 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github
       - id: gate
-        uses: ./.github/actions/check-activity
+        uses: Yikai-Liao/foundry/.github/actions/check-activity@aa52a320bfc3f887a387a5e1fe96ce64331a8be2
         with:
-          workflow-label: Stdlib Diff
+          idle-days: "7"
 
   stdlib-diff:
     needs: [activity-gate]
