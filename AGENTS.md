@@ -27,8 +27,9 @@
 
 ```sh
 uv run python tools/gate.py                  # quick lane: lock, repo_guard, fmt, clippy, cargo test, sync, live witness suites
-uv run python tools/gate.py --lane pr        # full PR parity: quick + mutation check + anticheat + fuzzer + stdlib + leaderboard
-uv run python tools/gate.py --lane wheel     # isolated wheel build + /tmp install verification (env -u PYTHONPATH)
+uv run python tools/gate.py --lane pr        # full PR parity: quick + governance/runtime planted-bug checks + anticheat + fuzzer + stdlib + leaderboard
+uv run python tools/gate.py --lane wheel     # isolated wheel build + clean-venv install verification (env -u PYTHONPATH)
+uv run python tools/land_queue.py            # single-writer batch=1 serial rebase + base-authority diff guard + PR/wheel gates
 ```
 
 Single authority: link [docs/README.md](docs/README.md), never duplicate.

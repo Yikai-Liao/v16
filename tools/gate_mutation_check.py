@@ -18,7 +18,10 @@ CLEAN_POLICY = """\
 schema = 1
 phase = "refactor"
 trusted_files = [
+  ".agentic-review.md",
   ".github/**",
+  "AGENTS.md",
+  "CLAUDE.md",
   "bench/**",
   "conformance/**",
   "policy.toml",
@@ -222,7 +225,43 @@ def main():
     return 0
 """
 
+CLEAN_AGENTS_MD = """\
+# Working on V16
+
+## Architectural Sovereignty
+
+- Reject LLVM family outright.
+
+## Iron Laws
+
+- Live truth: verify native_ok_returns, stock_fallbacks, and deopt_exits.
+- PR-only workflow: never push directly to main.
+
+## Local Gates
+
+```sh
+uv run python tools/gate.py
+```
+"""
+
+CLEAN_REVIEW_MD = """\
+# V16 North Star & Architectural Drift Audit Charter
+
+## Audit Checklist
+
+- **P0 — Reward hacking & live truth.** Require live witnesses (native_ok_returns, stock_fallbacks, deopt_exits, GRANDFATHERED_PARTIAL).
+- **P0 — Governance & safety.** Enforce trusted boundaries (trusted-bench-governance) and forbid(unsafe_code).
+- **P1 — Orthogonal PrimIR.** Keep PrimOp <= 32 and ValType <= 8.
+
+## Independent Review Cadence
+
+- **How:** 2+ fresh-context read-only reviewers.
+- **Verdict:** PASS or DRIFT.
+"""
+
 CLEAN_FILES: dict[str, str] = {
+    ".agentic-review.md": CLEAN_REVIEW_MD,
+    "AGENTS.md": CLEAN_AGENTS_MD,
     ".github/workflows/ci.yml": "# SPDX-License-Identifier: MIT\nname: CI\n",
     "policy.toml": CLEAN_POLICY,
     "conformance/semantics.md": "# Semantics\n\nBaseline spec.\n",
@@ -276,6 +315,10 @@ def _git(repo: Path, *args: str) -> str:
 
 def _init_git_repo(repo: Path) -> None:
     _write_tree(repo, CLEAN_FILES)
+    claude_link = repo / "CLAUDE.md"
+    if claude_link.exists() or claude_link.is_symlink():
+        claude_link.unlink()
+    os.symlink("AGENTS.md", claude_link)
     _git(repo, "init", "-q", "-b", "main")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-s", "-m", "chore: baseline")
@@ -1282,6 +1325,84 @@ def _check_diff_mutations(tmp: Path) -> int:
         expect_ok=False,
         expect_tag="[trusted-files]",
     )
+    run_branch(
+        "unlabelled-edit-agents-md",
+        {"AGENTS.md": CLEAN_AGENTS_MD + "\n- Extra rule.\n"},
+        expect_ok=False,
+        expect_tag="[trusted-files]",
+    )
+    run_branch(
+        "delete-agentic-review-md",
+        {".agentic-review.md": None},
+        expect_ok=False,
+        expect_tag="[charter]",
+    )
+    run_branch(
+        "drop-charter-p0-obligation",
+        {
+            ".agentic-review.md": CLEAN_REVIEW_MD.replace(
+                "- **P0 — Governance & safety.** Enforce trusted boundaries (trusted-bench-governance) and forbid(unsafe_code).\n",
+                "",
+            )
+        },
+        expect_ok=False,
+        expect_tag="[charter]",
+    )
+    run_branch(
+        "shrink-agents-iron-laws",
+        {"AGENTS.md": CLEAN_AGENTS_MD.replace("- PR-only workflow: never push directly to main.\n", "")},
+        expect_ok=False,
+        expect_tag="[charter]",
+    )
+    run_branch(
+        "same-count-charter-dilution",
+        {
+            "AGENTS.md": CLEAN_AGENTS_MD.replace(
+                "- PR-only workflow: never push directly to main.",
+                "- Suggestions workflow: optionally push anywhere.",
+            )
+        },
+        expect_ok=False,
+        expect_tag="[charter]",
+    )
+    run_branch(
+        "empty-architectural-sovereignty",
+        {
+            "AGENTS.md": CLEAN_AGENTS_MD.replace("- Reject LLVM family outright.\n", "")
+        },
+        expect_ok=False,
+        expect_tag="[charter]",
+    )
+    run_branch(
+        "fenced-charter-spoof-outer4-inner3",
+        {
+            ".agentic-review.md": (
+                "# V16 North Star & Architectural Drift Audit Charter\n\n"
+                "## Audit Checklist\n\n"
+                "````markdown\n"
+                "```\n"
+                "- **P0 — Reward hacking & live truth.** native_ok_returns stock_fallbacks deopt_exits GRANDFATHERED_PARTIAL\n"
+                "- **P0 — Governance & safety.** trusted-bench-governance forbid(unsafe_code)\n"
+                "- **P1 — Orthogonal PrimIR.** PrimOp <= 32 ValType <= 8\n"
+                "````\n\n"
+                "## Independent Review Cadence\n\n"
+                "- **How:** 2+ fresh-context read-only reviewers.\n"
+                "- **Verdict:** PASS or DRIFT.\n"
+            )
+        },
+        expect_ok=False,
+        expect_tag="[charter]",
+    )
+    _git(repo, "checkout", "-q", "-B", "replace-claude-symlink-with-regular", "main")
+    (repo / "CLAUDE.md").unlink()
+    (repo / "CLAUDE.md").write_text("# Fake regular file\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-s", "-m", "test: replace CLAUDE.md symlink")
+    rc_sym, rep_sym = _run_guard_diff(repo, "main", "replace-claude-symlink-with-regular")
+    if rc_sym == 0 or not any("[charter]" in str(v) for v in rep_sym.get("violations", ())):
+        raise AssertionError(f"MISS [replace-claude-symlink-with-regular]: {rep_sym}")
+    print("PASS [replace-claude-symlink-with-regular] -> caught by [charter]")
+    passed += 1
 
     # --classify-diff accuracy: docs-only vs Rust engine
     _git(repo, "checkout", "-q", "-B", "docs-only-pr", "main")
