@@ -300,9 +300,9 @@ mod tests {
             assert_eq!(f(-0.0, 0.0).to_bits(), 0);
             assert_eq!(f(3.0, 4.0), 5.0);
             assert_eq!(f(0.6, 0.8), 1.0);
-            assert_eq!(f(1.0, 2.0_f64.powi(-26)), 1.0);
-            assert_eq!(f(1.0, 2.0_f64.powi(-27)), 1.0);
-            assert_eq!(f(1.0, 2.0_f64.powi(-53)), 1.0);
+            assert_eq!(f(1.0, f64::from_bits(0x3e50_0000_0000_0000)), 1.0); // 2^-26
+            assert_eq!(f(1.0, f64::from_bits(0x3e40_0000_0000_0000)), 1.0); // 2^-27
+            assert_eq!(f(1.0, f64::from_bits(0x3ca0_0000_0000_0000)), 1.0); // 2^-53
             assert_eq!(
                 f(
                     f64::from_bits(0x4eae_2564_df60_4448),
