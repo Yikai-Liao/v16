@@ -1178,6 +1178,9 @@ class DiffFuzzerTests(unittest.TestCase):
             os.environ["V16_DEOPT_EVERY_N"] = "7"
             forced = _isolated_feedback(DEFAULT_SEED, 2, ("scalar",), None)
             first = _isolated_feedback(DEFAULT_SEED, 32, ("scalar",), None)
+        self.assertFalse(control["timed_out"], control)
+        self.assertFalse(forced["timed_out"], forced)
+        self.assertFalse(first["timed_out"], first)
         self.assertEqual(control["parents"], [None, 0], control)
         self.assertEqual(forced["parents"], control["parents"], forced)
         self.assertEqual(control["jit_states"], {"compiled+native_ok_returns": 2}, control)
@@ -1290,6 +1293,8 @@ class DiffFuzzerTests(unittest.TestCase):
         r2 = run_fuzz_campaign(seed=DEFAULT_SEED, count=60, workers=2, chunk_size=20, max_failures=5)
         self.assertEqual((r1["executed"], r1["compiled"], r1["failures"]), (r2["executed"], r2["compiled"], r2["failures"]))
         self.assertFalse(r1["failures"])
+        for run in (r1, r2):
+            self.assertFalse(run["timed_out"], f"feedback replay timed out: {run}")
         self.assertEqual(r1["total_executed"], 75)
         self.assertGreater(r1["feedback"]["edges"], 0)
         self.assertEqual(r1["feedback"]["parents"], r2["feedback"]["parents"])
@@ -1311,6 +1316,8 @@ class DiffFuzzerTests(unittest.TestCase):
         )
         _print_summary(res)
         self.assertFalse(res["failures"], "Dynamic/container fuzzer caught mismatch(es):\n\n" + "\n\n".join(res["failures"]))
+        self.assertFalse(res["timed_out"], f"dynamic/container feedback timed out: {res}")
+        self.assertEqual(res["feedback"]["executed"], res["feedback"]["budget"], res)
         self.assertGreater(res["opcodes_covered"], 40, f"Low opcode coverage: {res['opcodes_covered']}")
 
     def test_math_int_boundary_profile(self) -> None:
