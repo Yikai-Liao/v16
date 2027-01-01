@@ -7,14 +7,19 @@ Interface contract:
       * Tier 2: Core Python (`callable_dispatch`, `object_layout_sroa`, `container_bytes_str`,
         `strip_simd`, `deopt_exceptions`)
       * Tier 3: Real-World Composites (`canonical_suites`, `realworld_composites`)
-  - Attributes native execution strictly via per-target `inspect(fn)["native_ok_returns"]`,
-    `stock_fallbacks`, and `deopt_exits` (partial fallbacks never count as `truly_native`).
+  - In report v2, `truly_native`, `native_count` and `native_pct` require a nonempty target
+    set and a clean `inspect(fn)` witness for EVERY target in the measured interval.
+    `partial_native` records positive native deltas without a complete witness set, even
+    after invalidation. `mixed_native` is the subset with observed fallbacks or deopts.
+    Neither clean targets nor counters alone establish coverage of every call.
+  - The v1 aggregate is now `legacy_participation_count`: any compiled target, positive
+    summed native returns and zero summed fallbacks/deopts. Only this historical measure
+    is compared to `min_native_count`; it does not establish full target coverage.
   - Computes every tier's geometric mean speedup across ALL cases in the tier, including
     uncompiled and fallback cases at their real measured ~1.0x (or slower) wall-clock ratio.
   - Supports `--check-ratchet [bench/ratchet.json]` and `--ratchet-mode {strict,refactor}`:
-      * `strict` fails on any `native_count` or `geomean_speedup` regression.
-      * `refactor` prints loud `[REFACTOR-WARN]` deltas for temporary speedup dips while
-        still enforcing correctness and `native_count >= min_native_count`.
+      * `strict` fails on any legacy participation or `geomean_speedup` regression.
+      * `refactor` warns on speedup dips but still enforces correctness and participation.
 """
 
 from __future__ import annotations
@@ -36,6 +41,9 @@ from suites._registry import (
     canonical,
     extract_target_functions,
 )
+
+REPORT_SCHEMA = "v16.honest_leaderboard.v2"
+PARTICIPATION_METRIC = "legacy_participation_count"
 
 TIERS: tuple[tuple[str, frozenset[str]], ...] = (
     ("tier1_scalar_math", frozenset({"scalar_algebra"})),
@@ -88,6 +96,44 @@ def _snapshot_targets(v16: Any, targets: list[Any]) -> list[dict[str, Any]]:
     return snaps
 
 
+def _target_coverage(
+    targets: list[Any],
+    before: list[dict[str, Any]],
+    after: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Classify measured deltas per function before aggregating them for the v1 gate."""
+    counters = ("native_ok_returns", "stock_fallbacks", "deopt_exits")
+    evidence = []
+    for fn, prev, curr in zip(targets, before, after, strict=True):
+        delta = {key: curr[key] - prev[key] for key in counters}
+        evidence.append({
+            "qualname": fn.__qualname__,
+            "compiled": curr["compiled"],
+            **delta,
+            "truly_native": is_truly_native(compiled=curr["compiled"], **delta),
+        })
+
+    # Preserve v1's per-counter clamp for the gate, not for individual witnesses:
+    # a counter reset cannot establish zero fallbacks or deopts.
+    totals = {key: sum(max(0, item[key]) for item in evidence) for key in counters}
+    compiled = any(item["compiled"] for item in evidence)
+    native_targets = sum(item["truly_native"] for item in evidence)
+    full = bool(evidence) and native_targets == len(evidence)
+    # A unit can be invalidated after returning natively but before the final snapshot.
+    partial = not full and totals["native_ok_returns"] > 0
+    return {
+        "compiled": compiled,
+        **totals,
+        "targets": evidence,
+        "target_count": len(evidence),
+        "native_target_count": native_targets,
+        "truly_native": full,
+        "partial_native": partial,
+        "mixed_native": partial and (totals["stock_fallbacks"] > 0 or totals["deopt_exits"] > 0),
+        "legacy_participation": is_truly_native(compiled=compiled, **totals),
+    }
+
+
 def _measure_case(v16: Any, case: Any, seed: int, repeats: int | None, quick: bool) -> dict[str, Any]:
     module = __import__(f"suites.{case.operation}", fromlist=["*"])
     fn = module.prepare(case, seed)
@@ -133,28 +179,12 @@ def _measure_case(v16: Any, case: Any, seed: int, repeats: int | None, quick: bo
         raise AssertionError(f"honest_leaderboard parity mismatch on {case.id}")
     _ = probe_out
 
-    compiled = any(s["compiled"] for s in after)
-    native_ok_returns = sum(max(0, a["native_ok_returns"] - b["native_ok_returns"]) for b, a in zip(before, after))
-    stock_fallbacks = sum(max(0, a["stock_fallbacks"] - b["stock_fallbacks"]) for b, a in zip(before, after))
-    deopt_exits = sum(max(0, a["deopt_exits"] - b["deopt_exits"]) for b, a in zip(before, after))
-    truly_native = is_truly_native(
-        compiled=compiled,
-        native_ok_returns=native_ok_returns,
-        stock_fallbacks=stock_fallbacks,
-        deopt_exits=deopt_exits,
-    )
-    partial_native = compiled and native_ok_returns > 0 and not truly_native
     speedup = cpython_ns / v16_ns
     return {
         "id": case.id,
         "operation": case.operation,
         "repeats": n_rep,
-        "compiled": compiled,
-        "truly_native": truly_native,
-        "partial_native": partial_native,
-        "native_ok_returns": native_ok_returns,
-        "stock_fallbacks": stock_fallbacks,
-        "deopt_exits": deopt_exits,
+        **_target_coverage(targets, before, after),
         "cpython_ns": round(cpython_ns, 2),
         "v16_ns": round(v16_ns, 2),
         "speedup": round(speedup, 4),
@@ -163,6 +193,17 @@ def _measure_case(v16: Any, case: Any, seed: int, repeats: int | None, quick: bo
 
 def _geomean(values: list[float]) -> float:
     return math.exp(statistics.mean(math.log(max(1e-9, v)) for v in values))
+
+
+def _coverage_counts(rows: list[dict[str, Any]]) -> dict[str, int | float]:
+    native = sum(row["truly_native"] for row in rows)
+    return {
+        "native_count": native,
+        "native_pct": round(100.0 * native / len(rows), 2) if rows else 0.0,
+        "partial_native_count": sum(row["partial_native"] for row in rows),
+        "mixed_native_count": sum(row["mixed_native"] for row in rows),
+        PARTICIPATION_METRIC: sum(row["legacy_participation"] for row in rows),
+    }
 
 
 def run_leaderboard(*, quick: bool = False, seed: int = 42, repeats: int | None = None) -> dict[str, Any]:
@@ -178,50 +219,61 @@ def run_leaderboard(*, quick: bool = False, seed: int = 42, repeats: int | None 
             tier_cases = [c for c in pr_serial if c.operation in ops]
             rows = [_measure_case(v16, case, seed, repeats, quick) for case in tier_cases]
             all_rows.extend(rows)
-            native_count = sum(1 for r in rows if r["truly_native"])
             tier_summaries.append({
                 "tier": tier_name,
                 "cases": len(rows),
                 "compiled_count": sum(1 for r in rows if r["compiled"]),
-                "native_count": native_count,
-                "native_pct": round(100.0 * native_count / len(rows), 2) if rows else 0.0,
+                **_coverage_counts(rows),
                 "geomean_speedup": round(_geomean([r["speedup"] for r in rows]), 4) if rows else 1.0,
                 "results": rows,
             })
     finally:
         v16.disable()
-    total_native = sum(1 for r in all_rows if r["truly_native"])
     return {
-        "schema": "v16.honest_leaderboard.v1",
+        "schema": REPORT_SCHEMA,
         "quick": quick,
         "seed": seed,
         "elapsed_s": round(time.perf_counter() - started, 3),
         "total_cases": len(all_rows),
-        "native_count": total_native,
-        "native_pct": round(100.0 * total_native / len(all_rows), 2) if all_rows else 0.0,
+        **_coverage_counts(all_rows),
         "overall_geomean_speedup": round(_geomean([r["speedup"] for r in all_rows]), 4) if all_rows else 1.0,
         "tiers": tier_summaries,
     }
 
 
 def _print_table(report: dict[str, Any]) -> None:
+    def coverage(summary: dict[str, Any], cases: int) -> str:
+        return (
+            f"all_targets_witnessed={summary['native_count']}/{cases} ({summary['native_pct']:.1f}%) "
+            f"partial={summary['partial_native_count']}/{cases} (mixed={summary['mixed_native_count']}) "
+            f"legacy_participation={summary[PARTICIPATION_METRIC]}/{cases}"
+        )
+
+    print("Y=all declared targets witnessed, P=partial, M=partial with fallback/deopt, N=no native return.")
+    print("Targets: clean/declared. These counters do not measure the fraction of all calls executed natively.")
+    print("Ratchet min_native_count measures legacy aggregate participation, not full target coverage.")
     for tier in report["tiers"]:
         print(
             f"\n=== {tier['tier']} "
-            f"(geomean={tier['geomean_speedup']:.3f}x, native={tier['native_count']}/{tier['cases']} "
-            f"= {tier['native_pct']:.1f}%) ==="
+            f"(geomean={tier['geomean_speedup']:.3f}x, {coverage(tier, tier['cases'])}) ==="
         )
-        print(f"{'case':58s} {'nat':3s} {'nat_ok':>7s} {'fb':>5s} {'deopt':>5s} {'cpy_ns':>10s} {'v16_ns':>10s} {'x':>7s}")
+        print(
+            f"{'case':58s} {'nat':3s} {'targets':>7s} {'nat_ok':>7s} {'fb':>5s} {'deopt':>5s} "
+            f"{'cpy_ns':>10s} {'v16_ns':>10s} {'x':>7s}"
+        )
         for r in tier["results"]:
-            flag = "Y" if r["truly_native"] else ("P" if r.get("partial_native") else "N")
+            flag = "Y" if r["truly_native"] else "N"
+            if r["partial_native"]:
+                flag = "M" if r["mixed_native"] else "P"
+            targets = f"{r['native_target_count']}/{r['target_count']}"
             print(
-                f"{r['id']:58s} {flag:3s} "
+                f"{r['id']:58s} {flag:3s} {targets:>7s} "
                 f"{r['native_ok_returns']:7d} {r['stock_fallbacks']:5d} {r['deopt_exits']:5d} "
                 f"{r['cpython_ns']:10.1f} {r['v16_ns']:10.1f} {r['speedup']:7.3f}"
             )
     print(
         f"\nOVERALL: geomean={report['overall_geomean_speedup']:.3f}x "
-        f"native={report['native_count']}/{report['total_cases']} ({report['native_pct']:.1f}%) "
+        f"{coverage(report, report['total_cases'])} "
         f"elapsed={report['elapsed_s']:.2f}s"
     )
 
@@ -244,18 +296,32 @@ def check_ratchet(
     if configured_mode == "refactor" and not phase:
         failures.append("ratchet: ratchet_mode='refactor' requires a non-empty 'phase' note")
 
+    # Archived v1 reports called aggregate participation 'native_count'. Never
+    # silently substitute the stricter v2 statistic when the gate field is absent.
+    if report.get("schema") == "v16.honest_leaderboard.v1":
+        metric = "native_count"
+    elif report.get("schema") == REPORT_SCHEMA:
+        metric = PARTICIPATION_METRIC
+    else:
+        failures.append(f"ratchet: unsupported leaderboard schema {report.get('schema')!r}")
+        return failures, warnings, mode
+
+    def check_participation(label: str, summary: dict[str, Any], minimum: int) -> None:
+        if metric not in summary:
+            failures.append(f"ratchet[{label}]: missing participation metric {metric!r}")
+        elif summary[metric] < minimum:
+            failures.append(
+                f"ratchet[{label}]: {metric} {summary[metric]} < min_native_count {minimum}"
+            )
+
     by_tier = {t["tier"]: t for t in report["tiers"]}
     for tier_name, spec in ratchet.get("tiers", {}).items():
         if tier_name not in by_tier:
             failures.append(f"ratchet[{tier_name}]: tier missing from leaderboard report")
             continue
         actual = by_tier[tier_name]
-        min_nat = int(spec["min_native_count"])
+        check_participation(tier_name, actual, int(spec["min_native_count"]))
         min_geo = float(spec["min_geomean_speedup"])
-        if actual["native_count"] < min_nat:
-            failures.append(
-                f"ratchet[{tier_name}]: native_count {actual['native_count']} < min_native_count {min_nat}"
-            )
         if actual["geomean_speedup"] < min_geo:
             delta = actual["geomean_speedup"] - min_geo
             msg = (
@@ -269,12 +335,8 @@ def check_ratchet(
 
     overall = ratchet.get("overall", {})
     if overall:
-        min_nat = int(overall["min_native_count"])
+        check_participation("overall", report, int(overall["min_native_count"]))
         min_geo = float(overall["min_geomean_speedup"])
-        if report["native_count"] < min_nat:
-            failures.append(
-                f"ratchet[overall]: native_count {report['native_count']} < min_native_count {min_nat}"
-            )
         if report["overall_geomean_speedup"] < min_geo:
             delta = report["overall_geomean_speedup"] - min_geo
             msg = (
@@ -299,7 +361,7 @@ def main() -> int:
         nargs="?",
         const="bench/ratchet.json",
         type=Path,
-        help="Validate tiers and overall metrics against ratchet JSON (default: bench/ratchet.json)",
+        help="Check legacy aggregate participation and speedup (default: bench/ratchet.json)",
     )
     parser.add_argument(
         "--ratchet-mode",
@@ -316,6 +378,7 @@ def main() -> int:
         report["ratchet"] = {
             "path": str(args.check_ratchet),
             "mode": mode,
+            "min_native_count_metric": PARTICIPATION_METRIC,
             "phase": ratchet.get("phase", ""),
             "ok": not failures,
             "warnings": warnings,
@@ -331,7 +394,7 @@ def main() -> int:
             print(f"ERROR: {fail}", file=sys.stderr)
         if args.check_ratchet is not None:
             print(
-                f"RATCHET ({report['ratchet']['mode']}): "
+                f"RATCHET ({report['ratchet']['mode']}, legacy participation + speedup): "
                 f"{'PASS' if not failures else 'FAIL'} "
                 f"(warnings={len(warnings)}, failures={len(failures)})"
             )
