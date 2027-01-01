@@ -1007,7 +1007,6 @@ impl CallFrame {
 #[cold]
 #[inline(never)]
 fn finish_non_ok_exit(
-    py: Python<'_>,
     cf: CallFrame,
     status: i32,
     counters: Option<&FnCounters>,
@@ -1017,41 +1016,17 @@ fn finish_non_ok_exit(
         c.inc(C_CUTPOINT);
     }
     let safepoint = status == STATUS_SAFEPOINT;
-    let _pinned = safepoint.then(|| {
-        assert_unlocked();
-        let nargs = cf.nargsf & !PY_VECTORCALL_ARGUMENTS_OFFSET;
-        let mut refs = Vec::with_capacity(1 + nargs);
-        // SAFETY: On native safepoint exit (`kwnames` is null), `cf.func` and `cf.args[..nargs]`
-        // are live borrowed `PyObject*` pointers; pinning strong refs prevents UAF if
-        // `handle_pending_eval` drops the GIL or executes signal handlers before `call_orig`.
-        unsafe {
-            if !cf.func.is_null() {
-                refs.push(Bound::from_borrowed_ptr(py, cf.func));
-            }
-            if !cf.args.is_null() {
-                for i in 0..nargs {
-                    let arg = *cf.args.add(i);
-                    if !arg.is_null() {
-                        refs.push(Bound::from_borrowed_ptr(py, arg));
-                    }
-                }
-            }
-        }
-        refs
-    });
-    if safepoint {
-        if island::handle_pending_eval(py) != 0 {
-            return ptr::null_mut();
-        }
-        if let Some(c) = counters {
-            c.inc(C_FALLBACK);
-        }
-    } else if let Some(c) = counters {
+    if !safepoint && let Some(c) = counters {
         c.inc(C_DEOPT);
         c.inc(C_RESUME);
     }
+    // Pure scalar prefixes only. CPython binds the frame before RESUME services
+    // pending work. Running handlers here first lets a callback replace __code__
+    // or install an evaluator for a call that has already started.
     let res = cf.call_orig(orig_vc);
-    drop(_pinned);
+    if safepoint && let Some(c) = counters {
+        c.inc(C_FALLBACK);
+    }
     res
 }
 
@@ -1499,7 +1474,7 @@ fn dispatch_slow(
         counters.inc(C_NATIVE);
         box_result(out_slice, &comp.ret_kind)
     } else {
-        finish_non_ok_exit(py, cf, status, Some(&counters), orig_vc)
+        finish_non_ok_exit(cf, status, Some(&counters), orig_vc)
     }
 }
 
@@ -1585,7 +1560,7 @@ extern "C" fn vectorcall_slow(
                 Some((c, vc)) => (Some(c), vc),
                 None => (None, island::fn_stock_vectorcall()),
             };
-            return finish_non_ok_exit(py, cf, hot_status, cnt.as_deref(), orig_vc);
+            return finish_non_ok_exit(cf, hot_status, cnt.as_deref(), orig_vc);
         }
         dispatch_enter(py, cf, nargsf & !PY_VECTORCALL_ARGUMENTS_OFFSET, false)
     })

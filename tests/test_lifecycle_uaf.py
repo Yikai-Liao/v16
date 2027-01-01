@@ -10,8 +10,11 @@ import math
 import os
 import signal
 import sys
+import traceback
 import unittest
 from typing import Any
+
+from _witness import assert_counter_deltas, assert_native_witness
 
 
 def _load_v16() -> Any:
@@ -116,6 +119,127 @@ class TestLifecycleUaf(unittest.TestCase):
             fn(big)
         ns["math"] = math
         self.assertEqual(fn(big), big + big + 9)
+
+    def test_pending_argument_ownership(self) -> None:
+        if not hasattr(signal, "setitimer"):
+            self.skipTest("setitimer unavailable")
+
+        def spin(n):
+            i = 0
+            while i < n:
+                i += 1
+            return i
+
+        arg = int("4000000")
+        spin(32)
+        assert_native_witness(self, _V16.inspect(spin))
+        samples = []
+
+        def record(signum, frame):
+            samples.append((frame.f_code is spin.__code__, sys.getrefcount(arg)))
+
+        def run():
+            signal.setitimer(signal.ITIMER_REAL, 0.001)
+            try:
+                self.assertEqual(spin(arg), arg)
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+
+        prev = signal.signal(signal.SIGALRM, record)
+        try:
+            with _V16.disabled():
+                run()
+            before = _V16.inspect(spin)
+            run()
+        finally:
+            signal.signal(signal.SIGALRM, prev)
+        self.assertEqual(len(samples), 2)
+        self.assertTrue(samples[0][0])
+        self.assertEqual(samples[1], samples[0])
+        assert_counter_deltas(self, before, _V16.inspect(spin), native_ok_returns=0, stock_fallbacks=1, deopt_exits=0)
+
+    def test_pending_work_keeps_active_call(self) -> None:
+        """A callback may change the next call, never rebind the interrupted one."""
+        if not hasattr(signal, "setitimer"):
+            self.skipTest("setitimer unavailable")
+
+        class Interrupted(Exception):
+            pass
+
+        def replacement(*args):
+            return -1
+
+        def wrong_arity():
+            return -2
+
+        explicit = getattr(_V16, "_v16", _V16).call
+        # Exercise both caches, uncached wide calls and explicit dispatch.
+        for arity, action in ((1, "replace"), (9, "resize"), (33, "raise"), (1, "profile")):
+            with self.subTest(arity=arity, action=action):
+                params = ", ".join(f"x{i}" for i in range(arity))
+                ns: dict[str, Any] = {}
+                exec(
+                    f"def spin({params}):\n"
+                    "    i = 0\n"
+                    "    while i < x0:\n"
+                    "        i += 1\n"
+                    "    return i\n",
+                    ns,
+                )
+                fn = ns["spin"]
+                original = fn.__code__
+                tail = (1,) * (arity - 1)
+                for _ in range(4):
+                    self.assertEqual(fn(32, *tail), 32)
+                before = _V16.inspect(fn)
+                assert_native_witness(self, before, min_calls=4)
+                cuts = before["compile_metrics"]["cutpoint_hits"]
+                hits = []
+                entries = []
+
+                def profile(frame, event, arg):
+                    if event == "call" and frame.f_code is original:
+                        entries.append(event)
+
+                def interrupt(signum, frame):
+                    mid = _V16.inspect(fn)
+                    hits.append((frame.f_code is original, mid["compile_metrics"]["cutpoint_hits"] - cuts))
+                    if action == "raise":
+                        raise Interrupted(signum)
+                    if action == "profile":
+                        sys.setprofile(profile)
+                    else:
+                        fn.__code__ = (replacement if action == "replace" else wrong_arity).__code__
+
+                prev = signal.signal(signal.SIGALRM, interrupt)
+                prev_profile = sys.getprofile()
+                n = 4_000_000
+                try:
+                    signal.setitimer(signal.ITIMER_REAL, 0.001)
+                    try:
+                        result = explicit(fn, n) if action == "profile" else fn(n, *tail)
+                    except Interrupted as exc:
+                        self.assertEqual(action, "raise")
+                        self.assertEqual(exc.args, (signal.SIGALRM,))
+                        self.assertIn(original, [f.f_code for f, _ in traceback.walk_tb(exc.__traceback__)])
+                    else:
+                        self.assertNotEqual(action, "raise")
+                        self.assertEqual(result, n)
+                finally:
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+                    sys.setprofile(prev_profile)
+                    signal.signal(signal.SIGALRM, prev)
+                self.assertEqual(hits, [(True, 1)])
+                self.assertEqual(entries, [])
+                assert_counter_deltas(
+                    self, before, _V16.inspect(fn), native_ok_returns=0, stock_fallbacks=1, deopt_exits=0,
+                )
+                if action == "replace":
+                    self.assertEqual(fn(10), -1)
+                elif action == "resize":
+                    self.assertEqual(fn(), -2)
+                else:
+                    self.assertEqual(fn(10, *tail), 10)
 
     def test_signal_safepoint_reentrancy_chaos(self) -> None:
         if not (hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer")):
