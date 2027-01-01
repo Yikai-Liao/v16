@@ -29,5 +29,5 @@
 ## 4. Concrete TODO Slices
 
 - [ ] **S9a–S9b / S10**: Land `ValType::Obj` linear `Borrowed`/`Owned` epoch-kill verifier with live Python forwarded-object witness (`S9a`–`S9b`) and in-place `v16_poll` safepoint continuation (`S10`) per [`closed-loop-architecture.md`](../closed-loop-architecture.md#single-mechanism-vertical-slice-pr-plan).
-- [ ] **W3-f (Post-`S15`)**: Implement full inter-block Morphic borrow+lifetime RC elision + immortal-constant skip and report genuine `rc_ops_elided` / `rc_ops_survived` metrics.
-- [ ] **W3-g (Post-`S15`)**: Eliminate cold side-exit `Vec` allocation + redundant `INCREF`/`DECREF` round-trips on non-in-place exits.
+- [ ] **W3-f (requires verified ownership)**: Implement full inter-block Morphic borrow+lifetime RC elision + immortal-constant skip and report genuine `rc_ops_elided` / `rc_ops_survived` metrics.
+- [ ] **W3-g (requires sealed frame ownership)**: Eliminate cold side-exit `Vec` allocation + redundant `INCREF`/`DECREF` round-trips on non-in-place exits.
