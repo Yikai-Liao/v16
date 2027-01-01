@@ -623,7 +623,8 @@ def _build_failure(seed: int, idx: int, profile: str, kind: str, detail: str, sh
 def _format_failure(f: dict[str, Any]) -> str:
     extra = f", occurrences={f['occurrences']}, samples={f['samples']}" if f.get("occurrences", 1) > 1 else ""
     if f["kind"] == "crash":
-        return f"CASE #{f['case_idx']} (seed={f['seed']}, kind=crash, sig={f['signature']}, chunk=[{f['chunk_start']}, {f['chunk_end']}){extra}, repro='{f['repro']}')\n  detail:  {f['detail']}"
+        location = "FEEDBACK PREFIX" if f["case_idx"] is None else f"CASE #{f['case_idx']}"
+        return f"{location} (seed={f['seed']}, kind=crash, sig={f['signature']}, chunk=[{f['chunk_start']}, {f['chunk_end']}){extra}, repro='{f['repro']}')\n  detail:  {f['detail']}"
     return f"CASE #{f['case_idx']} (seed={f['seed']}, profile={f['profile']}, kind={f['kind']}, sig={f['signature']}, shadow={f['shadow']}{extra}, repro='{f['repro']}')\n  detail:  {f['detail']}\n  calls:   {f['calls']}\n  inspect: {f['inspect']}\n  shrunk:\n{f['shrunk']}"
 
 
@@ -769,7 +770,7 @@ def _feedback(seed: int, steps: int, profiles: tuple[str, ...], deadline: float 
         mismatch, info = _eval_case(fn, calls, shadow, setup, final_info=True)
         if mismatch:
             record = _build_failure(seed, step, profile, mismatch[0], mismatch[1], shadow, calls, info, fn)
-            record["original"] = {k: record[k] for k in ("shrunk", "calls", "shadow", "detail", "signature")}
+            record["original"] = {k: record[k] for k in ("shrunk", "calls", "shadow", "detail", "signature", "inspect")}
             record["repro"] = _feedback_repro(seed, step + 1, modes)
             records.append(record)
             break
@@ -817,7 +818,7 @@ def _isolated_feedback(seed: int, steps: int, profiles: tuple[str, ...], deadlin
                 repro = failure["repro"]
                 reduced = run(_reduce_feedback, case, failure["kind"])
                 if reduced["detail"]:
-                    failure.update(reduced)
+                    failure.update(reduced, inspect=None)
         except TimeoutError:
             pool.kill_workers()
             timed_out = True
@@ -1057,10 +1058,10 @@ def run_fuzz_campaign(
         # clock. Do not add these cases to the original compile-rate denominator.
         steps = min(_FEEDBACK_LIMIT, max(8, count // 4))
         feedback = _isolated_feedback(seed, steps, prof_t, deadline)
-        records.extend(feedback["failure_records"])
+        total_failures += len(feedback["failure_records"])
+        _merge_failures(records, seen, feedback["failure_records"], dedup, max_failures)
         timed_out = feedback["timed_out"]
         crashed = feedback["crashed"]
-        total_failures += len(records)
 
     result = _build_summary(seed, count, executed, eff_workers, eff_chunk, compiled, time.monotonic() - t0, dedup, timed_out, crashed, total_failures, records, prof_t, opcodes)
     if feedback is not None:
@@ -1095,7 +1096,54 @@ def _crash_probe_selftest(seed: int, start: int, end: int) -> None:
         os._exit(139)
 
 
+def _late_feedback_exit(seed: int, steps: int, profiles: tuple[str, ...], deadline: float) -> None:
+    result = _feedback(seed, steps - 1, profiles, deadline)
+    if result["executed"] != steps - 1 or result["failure_records"]:
+        raise AssertionError(result)
+    os._exit(139)
+
+
 class DiffFuzzerTests(unittest.TestCase):
+    def test_feedback_late_crash(self) -> None:
+        from unittest.mock import patch
+
+        with patch.object(sys.modules[__name__], "_feedback", _late_feedback_exit):
+            result = _isolated_feedback(DEFAULT_SEED, 5, ("scalar",), None)
+        self.assertEqual(result["crashed"], True, f"worker exit after step 4: {result}")
+        record, = json.loads(json.dumps(result))["failure_records"]
+        self.assertIsNone(record["case_idx"], record)
+        self.assertIn("FEEDBACK PREFIX", _format_failure(record))
+        self.assertIn("--feedback-steps 5", record["repro"])
+        with patch.object(sys.modules[__name__], "_isolated_feedback", return_value=result):
+            result["failure_records"] *= 2
+            summary = run_fuzz_campaign(count=1, workers=1, max_failures=1)
+        self.assertEqual(summary["total_failures"], 2, summary)
+        self.assertEqual(len(summary["failure_records"]), 1, summary)
+
+    def test_shrinker_keeps_loop_progress(self) -> None:
+        for name, condition in (("i", "i < 3"), ("remaining", "0 < remaining <= 6"), ("index", "index != 7")):
+            with self.subTest(condition=condition):
+                fn = ast.parse(
+                    f"def loop({name}, unused):\n while {condition}:\n"
+                    f"  unused += 1\n  {name} += 1\n  continue\n return {name}"
+                ).body[0]
+                unsafe = []
+
+                def inspect_candidate(candidate: ast.FunctionDef, *_: Any) -> Any:
+                    # Never execute a potentially non-terminating reduction.
+                    loop = next((n for n in candidate.body if isinstance(n, ast.While)), None)
+                    if loop is None or not isinstance(loop.body[-1], ast.Continue):
+                        return None, None
+                    if not any(isinstance(s, ast.AugAssign) and isinstance(s.target, ast.Name)
+                               and s.target.id == name for s in loop.body[:-1]):
+                        unsafe.append(ast.unparse(candidate))
+                    return ("val", "planted mismatch"), None
+
+                shrunk, *_ = _shrink_ast(fn, [], None, inspect_candidate, "val")
+                self.assertEqual(unsafe, [], condition)
+                self.assertIn(f"{name} += 1", ast.unparse(shrunk))
+                self.assertNotIn("unused +=", ast.unparse(shrunk))
+
     def test_feedback_worker_failures(self) -> None:
         from concurrent.futures.process import BrokenProcessPool
         from unittest.mock import patch
@@ -1105,7 +1153,7 @@ class DiffFuzzerTests(unittest.TestCase):
             result = pool.submit.return_value.result
             result.side_effect = BrokenProcessPool()
             summary = run_fuzz_campaign(count=1, workers=1)
-            self.assertTrue(summary["crashed"])
+            self.assertEqual(summary["crashed"], True, f"feedback BrokenProcessPool: {summary}")
             self.assertEqual(summary["total_failures"], 1)
             record, = summary["failure_records"]
             self.assertEqual(record["kind"], "crash")
@@ -1115,7 +1163,7 @@ class DiffFuzzerTests(unittest.TestCase):
             self.assertIn("--feedback-steps", summary["failures"][0])
             result.side_effect = TimeoutError()
             summary = run_fuzz_campaign(count=1, workers=1, time_budget=30)
-            self.assertTrue(summary["timed_out"])
+            self.assertEqual(summary["timed_out"], True, f"feedback TimeoutError: {summary}")
             pool.kill_workers.assert_called_once()
             self.assertLessEqual(result.call_args.kwargs["timeout"], 30)
 
@@ -1123,8 +1171,17 @@ class DiffFuzzerTests(unittest.TestCase):
         import subprocess
         from unittest.mock import patch
 
-        with patch.dict(os.environ, V16_DEOPT_EVERY_N="7", V16_MAX_COMPILES="128"):
+        # Only the short prefix is free of natural guard failures. Compare
+        # identical inputs before the feedback histories can diverge.
+        with patch.dict(os.environ, V16_DEOPT_EVERY_N="0", V16_MAX_COMPILES="128"):
+            control = _isolated_feedback(DEFAULT_SEED, 2, ("scalar",), None)
+            os.environ["V16_DEOPT_EVERY_N"] = "7"
+            forced = _isolated_feedback(DEFAULT_SEED, 2, ("scalar",), None)
             first = _isolated_feedback(DEFAULT_SEED, 32, ("scalar",), None)
+        self.assertEqual(control["parents"], [None, 0], control)
+        self.assertEqual(forced["parents"], control["parents"], forced)
+        self.assertEqual(control["jit_states"], {"compiled+native_ok_returns": 2}, control)
+        self.assertTrue(any("deopt_exits" in k for k in forced["jit_states"]), forced)
         module, cadence, fuel, python, script, *args = shlex.split(first["repro"])
         env = dict(os.environ, **dict(pair.split("=", 1) for pair in (module, cadence, fuel)))
         self.assertEqual(env["V16_MAX_COMPILES"], "128")
@@ -1150,11 +1207,12 @@ class DiffFuzzerTests(unittest.TestCase):
         corpus.observe(0, a, left, {})
         corpus.observe(1, a, _probe_edges(a), {})
         self.assertEqual(len(corpus.parents), 1)
-        self.assertEqual(corpus.select()[0], 0)
+        self.assertEqual(corpus.select(), (0, a))
         corpus.observe(2, b, right, {})
-        self.assertEqual(corpus.select()[0], 2)
-        corpus.observe(3, b, right, {"deopt_exits": 1})
-        self.assertEqual(corpus.select()[0], 3)
+        self.assertEqual(corpus.select(), (2, b))
+        c: Case = fn, [("primary", (2,))], None, "int", []
+        corpus.observe(3, c, _probe_edges(c), {"deopt_exits": 1})
+        self.assertEqual(corpus.select(), (3, c))
 
     def test_feedback_detects_mutant_drift(self) -> None:
         from unittest.mock import patch
@@ -1172,12 +1230,25 @@ class DiffFuzzerTests(unittest.TestCase):
         module = sys.modules[__name__]
         with patch.object(module, "_compile_fn", planted), patch.object(module, "_build_case", return_value=case):
             result = _feedback(DEFAULT_SEED, 4, ("scalar",))
-            with patch("concurrent.futures.ProcessPoolExecutor") as factory:
-                pool = factory.return_value.__enter__.return_value
-                pool.submit.return_value.result.side_effect = [copy.deepcopy(result), TimeoutError()]
-                saved = _isolated_feedback(DEFAULT_SEED, 4, ("scalar",), None)
-                self.assertTrue(saved["timed_out"])
-                self.assertIn("wrong", json.dumps(saved["failure_records"]))
+            from concurrent.futures.process import BrokenProcessPool
+
+            for fault, budget in ((TimeoutError, None), (TimeoutError, 5), (BrokenProcessPool, None)):
+                with self.subTest(reducer=fault.__name__, budget=budget), patch("concurrent.futures.ProcessPoolExecutor") as factory:
+                    pool = factory.return_value.__enter__.return_value
+                    wait = pool.submit.return_value.result
+                    wait.side_effect = [copy.deepcopy(result), fault()]
+                    deadline = time.monotonic() + budget if budget else None
+                    saved = _isolated_feedback(DEFAULT_SEED, 4, ("scalar",), deadline)
+                    self.assertLessEqual(wait.call_args.kwargs["timeout"], budget or 60)
+                    self.assertEqual(saved["timed_out"], fault is TimeoutError, saved)
+                    self.assertEqual(saved["crashed"], fault is BrokenProcessPool, saved)
+                    self.assertEqual(saved["failure_records"][0], result["failure_records"][0])
+                    if saved["crashed"]:
+                        crash = saved["failure_records"][1]
+                        self.assertEqual(crash["case_idx"], 1)
+                        self.assertIn("reducer crashed", _format_failure(crash))
+                    else:
+                        pool.kill_workers.assert_called_once()
             reduced = _reduce_feedback(result.pop("_counterexample"), "val")
         self.assertEqual(result["parents"], [None, 0])
         failure, = result["failure_records"]
