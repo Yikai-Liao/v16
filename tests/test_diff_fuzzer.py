@@ -735,8 +735,10 @@ _FEEDBACK_LIMIT = 256
 def _feedback_repro(seed: int, steps: int, profiles: tuple[str, ...]) -> str:
     cadence = shlex.quote(os.environ.get("V16_DEOPT_EVERY_N", "0"))
     module = shlex.quote(os.environ.get("V16_MODULE", "v16"))
+    fuel = shlex.quote(os.environ.get("V16_MAX_COMPILES", ""))
     return (
-        f"V16_MODULE={module} V16_DEOPT_EVERY_N={cadence} {shlex.quote(sys.executable)} tests/test_diff_fuzzer.py "
+        f"V16_MODULE={module} V16_DEOPT_EVERY_N={cadence} V16_MAX_COMPILES={fuel} "
+        f"{shlex.quote(sys.executable)} tests/test_diff_fuzzer.py "
         f"--seed {seed} --profiles {','.join(profiles)} --feedback-steps {steps}"
     )
 
@@ -793,6 +795,10 @@ def _reduce_feedback(case: Case, kind: str) -> dict[str, Any]:
 
 def _isolated_feedback(seed: int, steps: int, profiles: tuple[str, ...], deadline: float | None) -> dict[str, Any]:
     """Keep the first failing input even if reduction hangs or crashes."""
+    # A stuck mutant or reducer must not consume the whole CI job and lose
+    # the report when the baseline campaign has no explicit time budget.
+    if deadline is None:
+        deadline = time.monotonic() + 60
     repro = _feedback_repro(seed, steps, profiles)
     result: dict[str, Any] = {
         "seed": seed, "profiles": profiles, "budget": steps, "executed": 0,
@@ -802,8 +808,7 @@ def _isolated_feedback(seed: int, steps: int, profiles: tuple[str, ...], deadlin
     with concurrent.futures.ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
         def run(fn: Callable[..., Any], *args: Any) -> Any:
             future = pool.submit(fn, *args)
-            timeout = None if deadline is None else max(0, deadline - time.monotonic())
-            return future.result(timeout=timeout)
+            return future.result(timeout=max(0, deadline - time.monotonic()))
 
         try:
             result = run(_feedback, seed, steps, profiles, deadline)
@@ -819,13 +824,14 @@ def _isolated_feedback(seed: int, steps: int, profiles: tuple[str, ...], deadlin
         except concurrent.futures.process.BrokenProcessPool:
             crashed = True
             result["failure_records"].append({
-                "case_idx": max(0, result["executed"] - 1), "seed": seed, "profile": "feedback",
-                "kind": "crash", "signature": "crash-feedback", "detail": "feedback worker crashed",
+                "case_idx": result["executed"] - 1 if result["executed"] else None,
+                "seed": seed, "profile": "feedback", "kind": "crash", "signature": "crash-feedback",
+                "detail": "reducer crashed" if result["executed"] else "worker crashed in feedback prefix",
                 "chunk_start": 0, "chunk_end": steps, "exitcode": None, "occurrences": 1,
                 "samples": [], "repro": repro,
             })
     result["crashed"] = crashed
-    result["timed_out"] = timed_out or (deadline is not None and time.monotonic() >= deadline)
+    result["timed_out"] = timed_out or time.monotonic() >= deadline
     result["repro"] = repro
     return result
 
@@ -1103,6 +1109,8 @@ class DiffFuzzerTests(unittest.TestCase):
             self.assertEqual(summary["total_failures"], 1)
             record, = summary["failure_records"]
             self.assertEqual(record["kind"], "crash")
+            self.assertIsNone(record["case_idx"])
+            self.assertLessEqual(result.call_args.kwargs["timeout"], 60)
             self.assertIn("V16_DEOPT_EVERY_N=7", record["repro"])
             self.assertIn("--feedback-steps", summary["failures"][0])
             result.side_effect = TimeoutError()
@@ -1115,10 +1123,11 @@ class DiffFuzzerTests(unittest.TestCase):
         import subprocess
         from unittest.mock import patch
 
-        with patch.dict(os.environ, V16_DEOPT_EVERY_N="7"):
+        with patch.dict(os.environ, V16_DEOPT_EVERY_N="7", V16_MAX_COMPILES="128"):
             first = _isolated_feedback(DEFAULT_SEED, 32, ("scalar",), None)
-        module, cadence, python, script, *args = shlex.split(first["repro"])
-        env = dict(os.environ, **dict(pair.split("=", 1) for pair in (module, cadence)))
+        module, cadence, fuel, python, script, *args = shlex.split(first["repro"])
+        env = dict(os.environ, **dict(pair.split("=", 1) for pair in (module, cadence, fuel)))
+        self.assertEqual(env["V16_MAX_COMPILES"], "128")
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         replay = subprocess.check_output([python, script, *args], cwd=root, env=env, timeout=60)
         second = json.loads(replay)
