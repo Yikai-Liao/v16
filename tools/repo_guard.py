@@ -1582,8 +1582,8 @@ def _audit_charter_tree_modes(git_dir: str, base: str, head: str, touched: list[
     return errs
 
 
-def check_diff(git_dir: str, base: str, head: str) -> dict:
-    """Zero-human-burden monotonic anti-weakening + policy trusted_files diff audit over merge-base..head."""
+def check_diff(git_dir: str, base: str, head: str, *, paths_approved: bool = False) -> dict:
+    """Audit merge-base..head. Approval satisfies only the protected-path requirement."""
     import ast
     import json
     import tomllib
@@ -1807,9 +1807,10 @@ def check_diff(git_dir: str, base: str, head: str) -> dict:
                                 v.append(f"[ratchet] lowered {sec}.{fk} without refactor+phase")
 
     v.extend(_audit_charter_tree_modes(git_dir, mb, head, paths))
-    for p in trusted_paths:
-        if not p.startswith("tests/") and p != "bench/ratchet.json":
-            v.append(f"[trusted-files] modified protected path without label: {p}")
+    if not paths_approved:
+        for p in trusted_paths:
+            if not p.startswith("tests/") and p != "bench/ratchet.json":
+                v.append(f"[trusted-files] modified protected path without label: {p}")
 
     eng_p = sorted({p for p in paths if p.startswith(ENG_PFX) or p in ENG_EXACT})
     bench_p = sorted({p for p in paths if p.startswith("bench/") and p != "bench/ratchet.json"})
@@ -1829,9 +1830,18 @@ def check_diff(git_dir: str, base: str, head: str) -> dict:
 def main(argv: list[str] | None = None) -> int:
     gc.disable()
     av, flags, i = list(sys.argv[1:] if argv is None else argv), set(), 0
-    opts = {"--root": os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "--git-dir": None, "--base": None, "--head": "HEAD"}
+    opts = {
+        "--root": os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "--git-dir": None,
+        "--base": None,
+        "--head": "HEAD",
+        "--trusted-governance": None,
+    }
     while i < len(av):
         if av[i] in opts:
+            if i + 1 == len(av):
+                sys.stderr.write(f"ERROR: missing value for {av[i]}\n")
+                return 2
             opts[av[i]] = av[i + 1]
             i += 2
         elif av[i] in ("--sloc", "--check-diff", "--check-test-diff", "--classify-diff", "--json"):
@@ -1841,6 +1851,14 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr.write(f"ERROR: unknown arg {av[i]!r}\n")
             return 2
     root, gdir, as_json = os.path.realpath(opts["--root"]), os.path.realpath(opts["--git-dir"] or opts["--root"]), "--json" in flags
+    approval = opts["--trusted-governance"]
+    if approval is not None and (
+        approval not in ("approved", "unapproved")
+        or not flags & {"--check-diff", "--check-test-diff"}
+        or flags & {"--classify-diff", "--sloc"}
+    ):
+        sys.stderr.write("ERROR: --trusted-governance approved|unapproved requires a diff check\n")
+        return 2
     if flags & {"--classify-diff", "--check-diff", "--check-test-diff"}:
         import json
         if not opts["--base"]:
@@ -1850,7 +1868,9 @@ def main(argv: list[str] | None = None) -> int:
             res = classify_diff(gdir, opts["--base"], opts["--head"])
             print(json.dumps(res, indent=2))
             return 0
-        res = check_diff(gdir, opts["--base"], opts["--head"])
+        res = check_diff(gdir, opts["--base"], opts["--head"], paths_approved=approval == "approved")
+        if approval is not None:
+            res["trusted_governance"] = approval
         if as_json:
             print(json.dumps(res, indent=2))
         else:
