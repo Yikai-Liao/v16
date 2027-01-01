@@ -10,9 +10,10 @@ deterministic, crash-isolated parallel campaigns.
 from __future__ import annotations
 
 import argparse, ast, concurrent.futures, contextlib, copy, dis, functools, gc, hashlib, importlib, json, math, multiprocessing
-import os, random, signal, struct, sys, time, types, unittest, warnings
+import os, random, shlex, signal, struct, sys, time, types, unittest, warnings
 from typing import Any, Callable
 
+from _fuzz_feedback import Case, Corpus, Edge, mutate, trace_edges
 from _fuzz_profiles import generate_container_case, generate_dynamic_case
 
 
@@ -157,6 +158,12 @@ def _refcounts(objs: tuple[Any, ...]) -> list[int]:
     return [sys.getrefcount(o) for o in objs]
 
 
+def _inspect_hot(fn: Any, ns: dict[str, Any]) -> dict[str, Any]:
+    target = ns.get("_hot", fn)
+    target = getattr(target, "__wrapped__", target)
+    return v16.inspect(target if isinstance(target, types.FunctionType) else fn)
+
+
 def _run_seq(fn: Any, ns: dict[str, Any], calls: list[tuple[str, tuple[Any, ...]]], shadow: str | None) -> tuple[list[tuple[str, Any]], list[tuple[str, int, int]], dict[str, Any] | None]:
     outcomes, leaks, info, shadowed, mutated = [], [], None, False, False
     for phase, args in calls:
@@ -176,10 +183,7 @@ def _run_seq(fn: Any, ns: dict[str, Any], calls: list[tuple[str, tuple[Any, ...]
             if i == 0 and phase == "primary":
                 fn_rc0 = sys.getrefcount(fn)
         if phase == "primary" and info is None and v16.is_enabled():
-            target = ns.get("_hot", fn)
-            target = getattr(target, "__wrapped__", target)
-            info = v16.inspect(target if isinstance(target, types.FunctionType) else fn)
-            del target
+            info = _inspect_hot(fn, ns)
         for idx, (r0, r1) in enumerate(zip(arg_rc0, _refcounts(args))):
             if r0 != r1:
                 leaks.append((f"{phase}.arg[{idx}]", r0, r1))
@@ -226,7 +230,7 @@ def _compile_fn(fn_node: ast.FunctionDef, under_jit: bool, setup_stmts: list[ast
     return ns[fn_node.name], ns, code
 
 
-def _eval_case(fn_node: ast.FunctionDef, calls: list[tuple[str, tuple[Any, ...]]], shadow: str | None, setup_stmts: list[ast.stmt] | None = None, opcode_counts: dict[str, int] | None = None) -> tuple[tuple[str, str] | None, dict[str, Any] | None]:
+def _eval_case(fn_node: ast.FunctionDef, calls: list[tuple[str, tuple[Any, ...]]], shadow: str | None, setup_stmts: list[ast.stmt] | None = None, opcode_counts: dict[str, int] | None = None, *, final_info: bool = False) -> tuple[tuple[str, str] | None, dict[str, Any] | None]:
     with v16.disabled():
         ref_fn, ref_ns, code = _compile_fn(fn_node, under_jit=False, setup_stmts=setup_stmts)
         if opcode_counts is not None:
@@ -234,6 +238,9 @@ def _eval_case(fn_node: ast.FunctionDef, calls: list[tuple[str, tuple[Any, ...]]
         exp_out, exp_leaks, _ = _run_seq(ref_fn, ref_ns, calls, shadow)
     jit_fn, jit_ns, _ = _compile_fn(fn_node, under_jit=True, setup_stmts=setup_stmts)
     got_out, got_leaks, info = _run_seq(jit_fn, jit_ns, calls, shadow)
+    if final_info:
+        # Include late guards and fallbacks without changing the primary gate.
+        info = _inspect_hot(jit_fn, jit_ns)
     return _compare_runs(exp_out, got_out, got_leaks, exp_leaks), info
 
 
@@ -568,6 +575,13 @@ def _shrink_ast(fn_node: ast.FunctionDef, calls: list[tuple[str, tuple[Any, ...]
                 continue
             for i in range(len(stmts) - 1, -1, -1):
                 orig = stmts[i]
+                # A reduced while must still advance before any continue.
+                if (
+                    isinstance(node, ast.While) and attr == "body" and isinstance(orig, ast.AugAssign)
+                    and isinstance(orig.target, ast.Name)
+                    and any(isinstance(n, ast.Name) and n.id == orig.target.id for n in ast.walk(node.test))
+                ):
+                    continue
                 if (isinstance(orig, ast.Return) and node is best and i == len(stmts) - 1) or (len(stmts) == 1 and attr == "body"):
                     continue
                 stmts.pop(i)
@@ -609,7 +623,8 @@ def _build_failure(seed: int, idx: int, profile: str, kind: str, detail: str, sh
 def _format_failure(f: dict[str, Any]) -> str:
     extra = f", occurrences={f['occurrences']}, samples={f['samples']}" if f.get("occurrences", 1) > 1 else ""
     if f["kind"] == "crash":
-        return f"CASE #{f['case_idx']} (seed={f['seed']}, kind=crash, sig={f['signature']}, chunk=[{f['chunk_start']}, {f['chunk_end']}){extra}, repro='{f['repro']}')\n  detail:  {f['detail']}"
+        location = "FEEDBACK PREFIX" if f["case_idx"] is None else f"CASE #{f['case_idx']}"
+        return f"{location} (seed={f['seed']}, kind=crash, sig={f['signature']}, chunk=[{f['chunk_start']}, {f['chunk_end']}){extra}, repro='{f['repro']}')\n  detail:  {f['detail']}"
     return f"CASE #{f['case_idx']} (seed={f['seed']}, profile={f['profile']}, kind={f['kind']}, sig={f['signature']}, shadow={f['shadow']}{extra}, repro='{f['repro']}')\n  detail:  {f['detail']}\n  calls:   {f['calls']}\n  inspect: {f['inspect']}\n  shrunk:\n{f['shrunk']}"
 
 
@@ -704,6 +719,122 @@ def _run_chunk(start: int, end: int, seed: int, max_failures: int, dedup: bool, 
             if max_failures > 0 and len(failures) >= max_failures:
                 break
     return {"start": start, "end": end, "executed": executed, "compiled": compiled, "total_failures": total_failures, "failures": failures, "opcodes": opcodes}
+
+
+def _probe_edges(case: Case) -> set[Edge]:
+    fn, calls, shadow, _, setup = case
+    with v16.disabled():
+        probe, ns, code = _compile_fn(fn, False, setup)
+        with trace_edges(code) as edges:
+            _run_seq(probe, ns, copy.deepcopy(calls), shadow)
+    return edges
+
+
+_FEEDBACK_LIMIT = 256
+
+
+def _feedback_repro(seed: int, steps: int, profiles: tuple[str, ...]) -> str:
+    cadence = shlex.quote(os.environ.get("V16_DEOPT_EVERY_N", "0"))
+    module = shlex.quote(os.environ.get("V16_MODULE", "v16"))
+    fuel = shlex.quote(os.environ.get("V16_MAX_COMPILES", ""))
+    return (
+        f"V16_MODULE={module} V16_DEOPT_EVERY_N={cadence} V16_MAX_COMPILES={fuel} "
+        f"{shlex.quote(sys.executable)} tests/test_diff_fuzzer.py "
+        f"--seed {seed} --profiles {','.join(profiles)} --feedback-steps {steps}"
+    )
+
+
+def _feedback(seed: int, steps: int, profiles: tuple[str, ...], deadline: float | None = None) -> dict[str, Any]:
+    """Replayable prefix, independent of the baseline's worker count and RNG."""
+    if not 1 <= steps <= _FEEDBACK_LIMIT:
+        raise ValueError(f"feedback steps must be in 1..{_FEEDBACK_LIMIT}")
+    # Stateful is a separate action interpreter, not its _build_case display stub.
+    modes = tuple(p for p in profiles if p != "stateful")
+    if not modes:
+        raise ValueError("feedback requires an AST profile")
+    v16.enable(warmup=1)
+    corpus = Corpus()
+    parents: list[int | None] = []
+    records = []
+    for step in range(steps):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        if step % 4 == 0:
+            case = _build_case(seed, step // 4, modes)
+            parents.append(None)
+        else:
+            parent, base = corpus.select()
+            parents.append(parent)
+            case = mutate(base, _case_seed(seed, step), step % 2 == 1, INT_BOUNDARY, FLOAT_BOUNDARY)
+        fn, calls, shadow, profile, setup = case
+        mismatch, info = _eval_case(fn, calls, shadow, setup, final_info=True)
+        if mismatch:
+            record = _build_failure(seed, step, profile, mismatch[0], mismatch[1], shadow, calls, info, fn)
+            record["original"] = {k: record[k] for k in ("shrunk", "calls", "shadow", "detail", "signature", "inspect")}
+            record["repro"] = _feedback_repro(seed, step + 1, modes)
+            records.append(record)
+            break
+        corpus.observe(step, case, _probe_edges(case), info or {})
+    return {
+        "seed": seed, "profiles": modes, "deopt_every_n": os.getenv("V16_DEOPT_EVERY_N"),
+        "budget": steps, "executed": len(parents), "parents": parents, "retained": len(corpus.parents),
+        "edges": len(corpus.edges), "jit_states": dict(corpus.states), "failure_records": records,
+        "_counterexample": case if records else None,
+    }
+
+
+def _reduce_feedback(case: Case, kind: str) -> dict[str, Any]:
+    fn, calls, shadow, _, setup = case
+    evaluate = functools.partial(_eval_case, setup_stmts=setup, final_info=True)
+    shrunk, args, sh, detail = _shrink_ast(fn, calls, shadow, evaluate, kind)
+    return {
+        "shrunk": ast.unparse(ast.fix_missing_locations(shrunk)),
+        "calls": [(p, [_fmt_val(x) for x in a]) for p, a in args],
+        "shadow": sh, "detail": detail, "signature": _failure_signature(kind, detail, sh, shrunk),
+    }
+
+
+def _isolated_feedback(seed: int, steps: int, profiles: tuple[str, ...], deadline: float | None) -> dict[str, Any]:
+    """Keep the first failing input even if reduction hangs or crashes."""
+    # A stuck mutant or reducer must not consume the whole CI job and lose
+    # the report when the baseline campaign has no explicit time budget.
+    if deadline is None:
+        deadline = time.monotonic() + 60
+    repro = _feedback_repro(seed, steps, profiles)
+    result: dict[str, Any] = {
+        "seed": seed, "profiles": profiles, "budget": steps, "executed": 0,
+        "retained": 0, "edges": 0, "failure_records": [],
+    }
+    crashed = timed_out = False
+    with concurrent.futures.ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
+        def run(fn: Callable[..., Any], *args: Any) -> Any:
+            future = pool.submit(fn, *args)
+            return future.result(timeout=max(0, deadline - time.monotonic()))
+
+        try:
+            result = run(_feedback, seed, steps, profiles, deadline)
+            if case := result.pop("_counterexample", None):
+                failure, = result["failure_records"]
+                repro = failure["repro"]
+                reduced = run(_reduce_feedback, case, failure["kind"])
+                if reduced["detail"]:
+                    failure.update(reduced, inspect=None)
+        except TimeoutError:
+            pool.kill_workers()
+            timed_out = True
+        except concurrent.futures.process.BrokenProcessPool:
+            crashed = True
+            result["failure_records"].append({
+                "case_idx": result["executed"] - 1 if result["executed"] else None,
+                "seed": seed, "profile": "feedback", "kind": "crash", "signature": "crash-feedback",
+                "detail": "reducer crashed" if result["executed"] else "worker crashed in feedback prefix",
+                "chunk_start": 0, "chunk_end": steps, "exitcode": None, "occurrences": 1,
+                "samples": [], "repro": repro,
+            })
+    result["crashed"] = crashed
+    result["timed_out"] = timed_out or time.monotonic() >= deadline
+    result["repro"] = repro
+    return result
 
 
 def _run_chunk_entry(args: tuple[int, int, int, bool]) -> dict[str, Any]:
@@ -921,7 +1052,23 @@ def run_fuzz_campaign(
                 if pool is not None:
                     pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
 
-    return _build_summary(seed, count, executed, eff_workers, eff_chunk, compiled, time.monotonic() - t0, dedup, timed_out, crashed, total_failures, records, prof_t, opcodes)
+    feedback = None
+    if count > 0 and not (records or timed_out or crashed) and any(p != "stateful" for p in prof_t):
+        # A fresh interpreter isolates monitoring and the process-wide forced-deopt
+        # clock. Do not add these cases to the original compile-rate denominator.
+        steps = min(_FEEDBACK_LIMIT, max(8, count // 4))
+        feedback = _isolated_feedback(seed, steps, prof_t, deadline)
+        total_failures += len(feedback["failure_records"])
+        _merge_failures(records, seen, feedback["failure_records"], dedup, max_failures)
+        timed_out = feedback["timed_out"]
+        crashed = feedback["crashed"]
+
+    result = _build_summary(seed, count, executed, eff_workers, eff_chunk, compiled, time.monotonic() - t0, dedup, timed_out, crashed, total_failures, records, prof_t, opcodes)
+    if feedback is not None:
+        result["feedback"] = feedback
+        result["total_executed"] = executed + feedback["executed"]
+        result["cases_per_s"] = result["total_executed"] / result["elapsed_s"]
+    return result
 
 
 def _env_float(name: str) -> float | None:
@@ -939,6 +1086,8 @@ def _print_summary(res: dict[str, Any]) -> None:
     flags = (" [TIMED_OUT]" if res["timed_out"] else "") + (" [CRASHED]" if res["crashed"] else "")
     profs = ",".join(res.get("profiles", ("scalar",)))
     op_cov = f" opcodes_covered={res.get('opcodes_covered', 0)}/{res.get('opcodes_total', len(_BASE_OPCODES))}"
+    if fb := res.get("feedback"):
+        extra += f" feedback={fb['executed']}/{fb['budget']} edges={fb['edges']} retained={fb['retained']}"
     print(f"[diff_fuzzer] seed={res['seed']} profiles={profs} executed={res['executed']}/{res['count']} workers={res['workers']} compiled={res['compiled']} ({res['compiled_pct']:.1f}%) elapsed={res['elapsed_s']:.2f}s rate={res['cases_per_s']:.0f} cases/s{op_cov} failures={len(res['failures'])}{extra}{flags}")
 
 
@@ -947,7 +1096,181 @@ def _crash_probe_selftest(seed: int, start: int, end: int) -> None:
         os._exit(139)
 
 
+def _late_feedback_exit(seed: int, steps: int, profiles: tuple[str, ...], deadline: float) -> None:
+    result = _feedback(seed, steps - 1, profiles, deadline)
+    if result["executed"] != steps - 1 or result["failure_records"]:
+        raise AssertionError(result)
+    os._exit(139)
+
+
 class DiffFuzzerTests(unittest.TestCase):
+    def test_feedback_late_crash(self) -> None:
+        from unittest.mock import patch
+
+        with patch.object(sys.modules[__name__], "_feedback", _late_feedback_exit):
+            result = _isolated_feedback(DEFAULT_SEED, 5, ("scalar",), None)
+        self.assertEqual(result["crashed"], True, f"worker exit after step 4: {result}")
+        record, = json.loads(json.dumps(result))["failure_records"]
+        self.assertIsNone(record["case_idx"], record)
+        self.assertIn("FEEDBACK PREFIX", _format_failure(record))
+        self.assertIn("--feedback-steps 5", record["repro"])
+        with patch.object(sys.modules[__name__], "_isolated_feedback", return_value=result):
+            result["failure_records"] *= 2
+            summary = run_fuzz_campaign(count=1, workers=1, max_failures=1)
+        self.assertEqual(summary["total_failures"], 2, summary)
+        self.assertEqual(len(summary["failure_records"]), 1, summary)
+
+    def test_shrinker_keeps_loop_progress(self) -> None:
+        for name, condition in (("i", "i < 3"), ("remaining", "0 < remaining <= 6"), ("index", "index != 7")):
+            with self.subTest(condition=condition):
+                fn = ast.parse(
+                    f"def loop({name}, unused):\n while {condition}:\n"
+                    f"  unused += 1\n  {name} += 1\n  continue\n return {name}"
+                ).body[0]
+                unsafe = []
+
+                def inspect_candidate(candidate: ast.FunctionDef, *_: Any) -> Any:
+                    # Never execute a potentially non-terminating reduction.
+                    loop = next((n for n in candidate.body if isinstance(n, ast.While)), None)
+                    if loop is None or not isinstance(loop.body[-1], ast.Continue):
+                        return None, None
+                    if not any(isinstance(s, ast.AugAssign) and isinstance(s.target, ast.Name)
+                               and s.target.id == name for s in loop.body[:-1]):
+                        unsafe.append(ast.unparse(candidate))
+                    return ("val", "planted mismatch"), None
+
+                shrunk, *_ = _shrink_ast(fn, [], None, inspect_candidate, "val")
+                self.assertEqual(unsafe, [], condition)
+                self.assertIn(f"{name} += 1", ast.unparse(shrunk))
+                self.assertNotIn("unused +=", ast.unparse(shrunk))
+
+    def test_feedback_worker_failures(self) -> None:
+        from concurrent.futures.process import BrokenProcessPool
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, V16_DEOPT_EVERY_N="7"), patch("concurrent.futures.ProcessPoolExecutor") as factory:
+            pool = factory.return_value.__enter__.return_value
+            result = pool.submit.return_value.result
+            result.side_effect = BrokenProcessPool()
+            summary = run_fuzz_campaign(count=1, workers=1)
+            self.assertEqual(summary["crashed"], True, f"feedback BrokenProcessPool: {summary}")
+            self.assertEqual(summary["total_failures"], 1)
+            record, = summary["failure_records"]
+            self.assertEqual(record["kind"], "crash")
+            self.assertIsNone(record["case_idx"])
+            self.assertLessEqual(result.call_args.kwargs["timeout"], 60)
+            self.assertIn("V16_DEOPT_EVERY_N=7", record["repro"])
+            self.assertIn("--feedback-steps", summary["failures"][0])
+            result.side_effect = TimeoutError()
+            summary = run_fuzz_campaign(count=1, workers=1, time_budget=30)
+            self.assertEqual(summary["timed_out"], True, f"feedback TimeoutError: {summary}")
+            pool.kill_workers.assert_called_once()
+            self.assertLessEqual(result.call_args.kwargs["timeout"], 30)
+
+    def test_feedback_replays_forced_deopt(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+
+        # Only the short prefix is free of natural guard failures. Compare
+        # identical inputs before the feedback histories can diverge.
+        with patch.dict(os.environ, V16_DEOPT_EVERY_N="0", V16_MAX_COMPILES="128"):
+            control = _isolated_feedback(DEFAULT_SEED, 2, ("scalar",), None)
+            os.environ["V16_DEOPT_EVERY_N"] = "7"
+            forced = _isolated_feedback(DEFAULT_SEED, 2, ("scalar",), None)
+            first = _isolated_feedback(DEFAULT_SEED, 32, ("scalar",), None)
+        self.assertFalse(control["timed_out"], control)
+        self.assertFalse(forced["timed_out"], forced)
+        self.assertFalse(first["timed_out"], first)
+        self.assertEqual(control["parents"], [None, 0], control)
+        self.assertEqual(forced["parents"], control["parents"], forced)
+        self.assertEqual(control["jit_states"], {"compiled+native_ok_returns": 2}, control)
+        self.assertTrue(any("deopt_exits" in k for k in forced["jit_states"]), forced)
+        module, cadence, fuel, python, script, *args = shlex.split(first["repro"])
+        env = dict(os.environ, **dict(pair.split("=", 1) for pair in (module, cadence, fuel)))
+        self.assertEqual(env["V16_MAX_COMPILES"], "128")
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        replay = subprocess.check_output([python, script, *args], cwd=root, env=env, timeout=60)
+        second = json.loads(replay)
+        self.assertFalse(second["failure_records"])
+        self.assertEqual(first["parents"], second["parents"])
+        self.assertEqual(first["jit_states"], second["jit_states"])
+        self.assertTrue(any("deopt_exits" in state for state in second["jit_states"]), second["jit_states"])
+
+    def test_feedback_uses_executed_edges(self) -> None:
+        fn = ast.parse("def branch(x): return 1 if x else 2").body[0]
+        assert isinstance(fn, ast.FunctionDef)
+        a: Case = fn, [("primary", (0,))], None, "int", []
+        b: Case = fn, [("primary", (1,))], None, "int", []
+        before = [sys.monitoring.get_tool(i) for i in range(6)]
+        left, right = _probe_edges(a), _probe_edges(b)
+        self.assertTrue(left - right and right - left, (left, right))
+        self.assertEqual(left, _probe_edges(a))
+        self.assertEqual(before, [sys.monitoring.get_tool(i) for i in range(6)])
+        corpus = Corpus()
+        corpus.observe(0, a, left, {})
+        corpus.observe(1, a, _probe_edges(a), {})
+        self.assertEqual(len(corpus.parents), 1)
+        self.assertEqual(corpus.select(), (0, a))
+        corpus.observe(2, b, right, {})
+        self.assertEqual(corpus.select(), (2, b))
+        c: Case = fn, [("primary", (2,))], None, "int", []
+        corpus.observe(3, c, _probe_edges(c), {"deopt_exits": 1})
+        self.assertEqual(corpus.select(), (3, c))
+
+    def test_feedback_detects_mutant_drift(self) -> None:
+        from unittest.mock import patch
+
+        compile_fn = _compile_fn
+
+        def planted(fn: ast.FunctionDef, under_jit: bool, setup_stmts: list[ast.stmt] | None = None) -> Any:
+            if under_jit and any(isinstance(n, ast.If) for n in fn.body):
+                fn = copy.deepcopy(fn)
+                fn.body[-1] = ast.Return(value=ast.Constant(value="wrong"))
+            return compile_fn(fn, under_jit, setup_stmts)
+
+        fn = ast.parse("def original(x):\n unused = x + 2\n return x").body[0]
+        case = fn, [("primary", (1,))], None, "int", []
+        module = sys.modules[__name__]
+        with patch.object(module, "_compile_fn", planted), patch.object(module, "_build_case", return_value=case):
+            result = _feedback(DEFAULT_SEED, 4, ("scalar",))
+            from concurrent.futures.process import BrokenProcessPool
+
+            for fault, budget in ((TimeoutError, None), (TimeoutError, 5), (BrokenProcessPool, None)):
+                with self.subTest(reducer=fault.__name__, budget=budget), patch("concurrent.futures.ProcessPoolExecutor") as factory:
+                    pool = factory.return_value.__enter__.return_value
+                    wait = pool.submit.return_value.result
+                    with patch.object(module, "time") as clock:
+                        clock.monotonic.return_value = 100.0
+
+                        def finish_prefix(*, timeout: float) -> dict[str, Any]:
+                            clock.monotonic.return_value += 2.0
+                            wait.side_effect = fault()
+                            return copy.deepcopy(result)
+
+                        wait.side_effect = finish_prefix
+                        deadline = clock.monotonic() + budget if budget else None
+                        saved = _isolated_feedback(DEFAULT_SEED, 4, ("scalar",), deadline)
+                    waits = [call.kwargs.get("timeout") for call in wait.call_args_list]
+                    self.assertEqual(waits, [budget or 60, (budget or 60) - 2], fault.__name__)
+                    self.assertEqual(saved["timed_out"], fault is TimeoutError, saved)
+                    self.assertEqual(saved["crashed"], fault is BrokenProcessPool, saved)
+                    self.assertEqual(saved["failure_records"][0], result["failure_records"][0])
+                    if saved["crashed"]:
+                        crash = saved["failure_records"][1]
+                        self.assertEqual(crash["case_idx"], 1)
+                        self.assertIn("reducer crashed", _format_failure(crash))
+                    else:
+                        pool.kill_workers.assert_called_once()
+            reduced = _reduce_feedback(result.pop("_counterexample"), "val")
+        self.assertEqual(result["parents"], [None, 0])
+        failure, = result["failure_records"]
+        self.assertEqual(failure["kind"], "val")
+        self.assertIn("wrong", failure["detail"])
+        self.assertIn("--feedback-steps 2", failure["repro"])
+        self.assertIn("unused", failure["original"]["shrunk"])
+        self.assertIn("if ", reduced["shrunk"])
+        self.assertNotIn("unused", reduced["shrunk"])
+
     def test_oracle_and_shrinker_self_test(self) -> None:
         self.assertFalse(_values_equal(True, 1))
         self.assertFalse(_values_equal(-0.0, 0.0))
@@ -969,6 +1292,12 @@ class DiffFuzzerTests(unittest.TestCase):
         r1 = run_fuzz_campaign(seed=DEFAULT_SEED, count=60, workers=1, chunk_size=20, max_failures=5)
         r2 = run_fuzz_campaign(seed=DEFAULT_SEED, count=60, workers=2, chunk_size=20, max_failures=5)
         self.assertEqual((r1["executed"], r1["compiled"], r1["failures"]), (r2["executed"], r2["compiled"], r2["failures"]))
+        self.assertFalse(r1["failures"])
+        for run in (r1, r2):
+            self.assertFalse(run["timed_out"], f"feedback replay timed out: {run}")
+        self.assertEqual(r1["total_executed"], 75)
+        self.assertGreater(r1["feedback"]["edges"], 0)
+        self.assertEqual(r1["feedback"]["parents"], r2["feedback"]["parents"])
         s1 = _failure_signature("val", "call#0[primary] a", None, ast.parse("def f_a(p): return p + 7").body[0])  # type: ignore[arg-type]
         s2 = _failure_signature("val", "call#0[primary] b", None, ast.parse("def f_b(q): return q + 9").body[0])  # type: ignore[arg-type]
         self.assertEqual(s1, s2)
@@ -987,6 +1316,8 @@ class DiffFuzzerTests(unittest.TestCase):
         )
         _print_summary(res)
         self.assertFalse(res["failures"], "Dynamic/container fuzzer caught mismatch(es):\n\n" + "\n\n".join(res["failures"]))
+        self.assertFalse(res["timed_out"], f"dynamic/container feedback timed out: {res}")
+        self.assertEqual(res["feedback"]["executed"], res["feedback"]["budget"], res)
         self.assertGreater(res["opcodes_covered"], 40, f"Low opcode coverage: {res['opcodes_covered']}")
 
     def test_math_int_boundary_profile(self) -> None:
@@ -1155,12 +1486,21 @@ def main() -> int:
     parser.add_argument("--max-failures", type=int, default=DEFAULT_MAX_FAILURES)
     parser.add_argument("--time-budget", type=float, default=_env_float("V16_FUZZ_TIME_BUDGET"))
     parser.add_argument("--profiles", type=str, default=DEFAULT_PROFILES, help="scalar, dynamic, container, stateful, all, or comma-separated")
-    parser.add_argument("--case", type=int, default=None, help="Run and shrink a single case index")
+    replay = parser.add_mutually_exclusive_group()
+    replay.add_argument("--case", type=int, default=None, help="Run and shrink a single case index")
+    replay.add_argument("--feedback-steps", type=int, help="Replay an isolated feedback prefix and shrink a mismatch")
     parser.add_argument("--dedup", action="store_true", help="Deduplicate failures by normalized shrunk AST signature")
     parser.add_argument("--json-out", type=str, default=None, help="Write JSON campaign summary to path")
     parser.add_argument("--verbose", action="store_true")
     args, _ = parser.parse_known_args()
     prof_t = _parse_profiles(args.profiles)
+    if args.feedback_steps is not None:
+        deadline = time.monotonic() + args.time_budget if args.time_budget and args.time_budget > 0 else None
+        feedback = _isolated_feedback(args.seed, args.feedback_steps, prof_t, deadline)
+        if args.json_out:
+            _write_json(args.json_out, feedback)
+        print(json.dumps(feedback, indent=2))
+        return int(feedback["timed_out"] or bool(feedback["failure_records"]))
     if args.case is not None:
         res = run_single_case(args.seed, args.case, prof_t)
         _print_summary(res)
