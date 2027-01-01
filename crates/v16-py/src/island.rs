@@ -14,7 +14,7 @@ use pyo3::ffi;
 use pyo3::types::{PyDict, PyDictMethods, PyList};
 use pyo3::{Bound, PyAny, PyErr, PyResult, Python};
 use v16_codegen::{JitRuntime, LibmTable, MathStatus};
-use v16_ir::{BinaryOp, CmpPred, Math1};
+use v16_ir::{BinaryOp, CmpPred, Math1, Math2};
 
 type PyObj = ffi::PyObject;
 
@@ -796,13 +796,34 @@ pub fn unbox_scalar(obj: *mut PyObj) -> Option<PyScalar> {
     }
 }
 
-pub fn math_method<'a>(obj: &'a Bound<'_, PyAny>, owner: &pyo3::Py<PyAny>) -> Option<&'a str> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MathOp {
+    Unary(Math1),
+    Binary(Math2),
+}
+
+pub fn classify_math(obj: &Bound<'_, PyAny>, owner: &pyo3::Py<PyAny>) -> Option<MathOp> {
     // SAFETY: Both objects are pinned; the returned name belongs to the immutable
     // method definition held by obj. No borrowed Python reference escapes.
-    unsafe {
+    let name = unsafe {
         let name = v16_module_method(obj.as_ptr(), owner.as_ptr(), c"math".as_ptr());
-        (!name.is_null()).then(|| CStr::from_ptr(name).to_str().ok())?
-    }
+        if name.is_null() {
+            return None;
+        }
+        CStr::from_ptr(name).to_str().ok()?
+    };
+    Math1::ALL
+        .iter()
+        .find(|op| op.name() == name)
+        .copied()
+        .map(MathOp::Unary)
+        .or_else(|| {
+            Math2::ALL
+                .iter()
+                .find(|op| op.name() == name)
+                .copied()
+                .map(MathOp::Binary)
+        })
 }
 
 #[inline]

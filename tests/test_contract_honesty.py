@@ -76,7 +76,10 @@ class TestContractHonesty(unittest.TestCase):
                 raise AssertionError(("real alias", stats))
         """)
         completed = subprocess.run(
-            [sys.executable, "-c", script, _V16.__name__], check=True, timeout=30
+            [sys.executable, "-c", script, _V16.__name__],
+            env={**os.environ, "V16": "0"},
+            check=True,
+            timeout=30,
         )
         self.assertEqual(completed.returncode, 0)
 

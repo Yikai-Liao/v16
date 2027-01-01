@@ -111,19 +111,10 @@ impl CanonicalBuiltins {
     }
 
     fn math_slot(&self, attr: &pyo3::Bound<'_, PyAny>) -> Option<StaticSlot> {
-        let name = island::math_method(attr, self.math_mod.as_ref()?)?;
-        Math1::ALL
-            .iter()
-            .find(|op| op.name() == name)
-            .copied()
-            .map(StaticSlot::Math1)
-            .or_else(|| {
-                Math2::ALL
-                    .iter()
-                    .find(|op| op.name() == name)
-                    .copied()
-                    .map(StaticSlot::Math2)
-            })
+        island::classify_math(attr, self.math_mod.as_ref()?).map(|op| match op {
+            island::MathOp::Unary(op) => StaticSlot::Math1(op),
+            island::MathOp::Binary(op) => StaticSlot::Math2(op),
+        })
     }
 }
 
