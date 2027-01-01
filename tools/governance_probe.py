@@ -1,0 +1,157 @@
+# SPDX-License-Identifier: MIT
+"""Exercise both governance adapters offline against the same Git objects."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import yaml
+
+from land_queue import LandQueueError, _check_base_authority_diff
+
+WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/bench-governance-guard.yml"
+LABEL = "trusted-bench-governance"
+
+
+def _run_workflow(
+    repo: Path, base: str, head: str, scratch: Path, *, action: str, label: str, live: bool, attempt: int = 1,
+    api_error: str | None = None,
+) -> tuple[int, str]:
+    # BaseLoader keeps the YAML key 'on' a string. Exercise the real step and its event bindings.
+    workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    trigger = workflow["on"]["pull_request_target"]
+    if "main" not in trigger["branches"] or action not in trigger["types"]:
+        raise AssertionError(f"missing governance trigger: main/{action}")
+    if action not in ("labeled", "unlabeled"):
+        ci = yaml.load(WORKFLOW.with_name("ci.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+        ci_trigger = ci["on"]["pull_request"]
+        if "main" not in ci_trigger["branches"] or action not in ci_trigger["types"]:
+            raise AssertionError(f"missing ci-ok trigger: main/{action}")
+    concurrency = workflow["concurrency"]
+    if concurrency["cancel-in-progress"] != "true" or concurrency["group"] != "bench-governance-guard-${{ github.event.pull_request.number }}":
+        raise AssertionError("revocation must supersede an in-flight approval for the same PR")
+    job = workflow["jobs"]["evaluate"]
+    step, = job["steps"]
+    if job["name"] != "bench-governance-guard" or any(
+        key in scope for scope in (job, step) for key in ("if", "continue-on-error")
+    ):
+        raise AssertionError("the required governance check must run unconditionally and propagate failures")
+    inputs = {
+        "${{ github.token }}": "offline",
+        "${{ github.repository }}": "fixture/repo",
+        "${{ github.event.action }}": action,
+        "${{ github.event.label.name }}": label,
+        "${{ github.event.pull_request.number }}": "1",
+        "${{ github.event.pull_request.base.sha }}": base,
+        "${{ github.event.pull_request.head.sha }}": head,
+    }
+    (scratch / "python3").symlink_to(sys.executable)
+    gh = scratch / "gh"
+    gh.write_text('''#!/bin/sh
+set -eu
+endpoint=repos/fixture/repo/issues/1/labels
+case "$*" in
+    "api --paginate --slurp $endpoint") echo "$PAGES"; exit "$API_RC" ;;
+    "api repos/fixture/repo/pulls/1") echo "$PULL" ;;
+    "api -X DELETE $endpoint/trusted-bench-governance") touch "$RUNNER_TEMP/revoked" ;;
+    *) exit 2 ;;
+esac
+''', encoding="utf-8")
+    gh.chmod(0o755)
+    # Rewrite the one expected remote to the fixture and forbid network transports.
+    env = {
+        **{key: inputs[value] for key, value in step["env"].items()},
+        "PATH": f"{scratch}:{os.environ['PATH']}", "TMPDIR": str(scratch), "RUNNER_TEMP": str(scratch),
+        "GITHUB_RUN_ATTEMPT": str(attempt), "API_RC": "1" if api_error == "exit" else "0",
+        "PAGES": '[[{"name":"other"}],[{"name":"trusted-bench-governance"}]]' if live else '[[]]',
+        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "file",
+        "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"url.{repo.as_uri()}.insteadOf",
+        "GIT_CONFIG_VALUE_0": "https://x-access-token:offline@github.com/fixture/repo.git",
+    }
+    if api_error == "malformed":
+        env["PAGES"] = '[[{"name":"trusted-bench-governance"}],{}]'
+    event = {"title": "Review", "body": None, "draft": False, "state": "open", "updated_at": "2027-01-01T00:00:00Z"}
+    event_path = scratch / "event.json"
+    event_path.write_text(json.dumps({"pull_request": event}), encoding="utf-8")
+    env["GITHUB_EVENT_PATH"] = str(event_path)
+    current = {
+        **event,
+        "base": {"ref": "other" if api_error == "branch" else "main", "sha": head if api_error == "retarget" else base},
+        "head": {"sha": base if api_error == "push" else head},
+        "labels": [{"name": LABEL}] if live and api_error != "revoked" else [],
+    }
+    if api_error in event:
+        current[api_error] = {"draft": True, "state": "closed", "updated_at": "2027-01-01T00:01:00Z"}.get(api_error, "edited")
+    env["PULL"] = json.dumps(current)
+    proc = subprocess.run(["bash", "-c", step["run"]], env=env, cwd=scratch, capture_output=True, text=True, timeout=30)
+    if (scratch / "revoked").exists() != (live and action == "synchronize"):
+        raise AssertionError(f"wrong label revocation for {action}/{head}: {proc.stderr}")
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def check_adapters(tmp: Path, repo: Path, base: str, head: str, *, approved: bool, veto: str | None) -> None:
+    subprocess.run(["git", "-C", str(repo), "update-ref", "refs/pull/1/head", head], check=True)
+    try:
+        _check_base_authority_diff(repo, base, head, allow_trusted_governance=approved, scratch=tmp)
+    except LandQueueError as exc:
+        queue = 1, str(exc)
+    else:
+        queue = 0, ""
+    with tempfile.TemporaryDirectory(dir=tmp) as scratch:
+        workflow = _run_workflow(
+            repo, base, head, Path(scratch), action="labeled" if approved else "opened", label=LABEL if approved else "", live=approved,
+        )
+    for adapter, (rc, output) in (("queue", queue), ("workflow", workflow)):
+        if (rc == 0) != (veto is None) or (veto is not None and veto not in output):
+            raise AssertionError(f"{adapter} {head} {approved=} expected {veto=!r}, got {rc=} {output}")
+
+
+def check_stale_approval(tmp: Path, repo: Path, base: str, head: str) -> int:
+    # Even if synchronize never ran, another event cannot spend a prior head's label.
+    cases = [
+        ("synchronize", "", True, 1),
+        ("edited", "", True, 1),  # retarget back to main without changing the head
+        ("edited", "", False, 1),
+        ("reopened", "", True, 1),
+        ("unlabeled", LABEL, True, 1),
+        ("ready_for_review", "", True, 1),
+        ("unlabeled", "other", True, 1),
+        ("labeled", LABEL, True, 2),
+        ("labeled", "other", True, 1),
+        ("labeled", LABEL, False, 1),
+        ("unlabeled", LABEL, False, 1),
+    ]
+    for action, label, live, attempt in cases:
+        with tempfile.TemporaryDirectory(dir=tmp) as scratch:
+            rc, output = _run_workflow(repo, base, head, Path(scratch), action=action, label=label, live=live, attempt=attempt)
+        if rc == 0 or "[trusted-files]" not in output:
+            raise AssertionError(f"expected path veto for {action=} {label=} {live=} {attempt=}: {rc=} {output}")
+    # A delayed labeled event for the old head cannot approve the current pull ref.
+    with tempfile.TemporaryDirectory(dir=tmp) as scratch:
+        rc, output = _run_workflow(repo, base, base, Path(scratch), action="labeled", label=LABEL, live=True)
+    if rc == 0 or "PR head changed" not in output:
+        raise AssertionError(f"expected stale event rejection for {base=} {head=}: {rc=} {output}")
+    failures = {
+        "exit": "CalledProcessError",
+        "malformed": "Invalid GitHub label pages",
+        "revoked": "revoked or superseded",
+        "updated_at": "revoked or superseded",
+        "title": "revoked or superseded",
+        "body": "revoked or superseded",
+        "draft": "revoked or superseded",
+        "state": "revoked or superseded",
+        "branch": "base or head changed",
+        "retarget": "base or head changed",
+        "push": "base or head changed",
+    }
+    for error, reason in failures.items():
+        with tempfile.TemporaryDirectory(dir=tmp) as scratch:
+            rc, output = _run_workflow(repo, base, head, Path(scratch), action="labeled", label=LABEL, live=True, api_error=error)
+        if rc == 0 or reason not in output:
+            raise AssertionError(f"expected failed approval ({error}, {reason=}): {rc=} {output}")
+    return len(cases) + len(failures) + 1

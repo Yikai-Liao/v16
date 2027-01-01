@@ -150,29 +150,31 @@ def _check_base_authority_diff(
     clean_env.pop("PYTHONPATH", None)
     clean_env.pop("PYTHONSTARTUP", None)
     clean_env["TMPDIR"] = str(scratch)
+    approval = "approved" if allow_trusted_governance else "unapproved"
     with tempfile.TemporaryDirectory(prefix="v16_base_guard_", dir=str(scratch)) as tmp_dir:
         guard_file = Path(tmp_dir) / "repo_guard.py"
         guard_file.write_bytes(guard_bytes)
-        cmd = [sys.executable, "-I", str(guard_file), "--git-dir", str(wt), "--check-diff", "--base", base_sha, "--head", head_sha, "--json"]
+        cmd = [
+            sys.executable, "-I", str(guard_file), "--git-dir", str(wt), "--check-diff",
+            "--base", base_sha, "--head", head_sha, "--trusted-governance", approval, "--json",
+        ]
         proc = subprocess.run(cmd, env=clean_env, capture_output=True, text=True, check=False)
     if proc.returncode not in (0, 1) or not proc.stdout.strip():
-        raise LandQueueError(f"base-authority repo_guard failed closed (rc={proc.returncode}): {proc.stderr.strip()}")
+        raise LandQueueError(f"check BASE repo_guard version (rc={proc.returncode}): {proc.stderr.strip()}")
     try:
         report = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
         raise LandQueueError(f"base-authority repo_guard emitted invalid JSON: {exc}") from exc
-    if not isinstance(report, dict) or not isinstance(report.get("ok"), bool) or (proc.returncode == 0) != report["ok"]:
-        raise LandQueueError(f"base-authority repo_guard malformed report (rc={proc.returncode}): {report!r}")
-    viols = report.get("violations")
-    if not isinstance(viols, list):
-        raise LandQueueError(f"base-authority repo_guard missing violations list: {report!r}")
+    if (
+        not isinstance(report, dict)
+        or report.get("trusted_governance") != approval
+        or report.get("ok") is not (proc.returncode == 0)
+        or not isinstance(report.get("violations"), list)
+        or report["ok"] != (report["violations"] == [])
+    ):
+        raise LandQueueError(f"incompatible BASE repo_guard report (rc={proc.returncode}): {report!r}")
     if not report["ok"]:
-        only_label = bool(viols) and all(
-            isinstance(v, str) and v.startswith("[trusted-files] modified protected path without label:")
-            for v in viols
-        )
-        if not (allow_trusted_governance and only_label):
-            raise LandQueueError(f"[base-authority-governance] {wt} failed diff guard against {base_sha[:12]}: {viols}")
+        raise LandQueueError(f"[base-authority-governance] {wt} failed diff guard against {base_sha[:12]}: {report['violations']}")
     return report
 
 

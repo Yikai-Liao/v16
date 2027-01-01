@@ -1481,6 +1481,8 @@ def _check_approval_diagnostics() -> int:
 
 
 def _check_approvals(tmp: Path) -> int:
+    from governance_probe import check_adapters, check_stale_approval
+
     repo = tmp / "approvals"
     _init_git_repo(repo)
     guard = GUARD_SCRIPT.read_text(encoding="utf-8")
@@ -1533,8 +1535,44 @@ def _check_approvals(tmp: Path) -> int:
             matched = not violations if expected_ok else any(veto in v for v in violations)
             if rc != int(not expected_ok) or report["ok"] is not expected_ok or not matched:
                 raise AssertionError(f"wrong decision [{name}/{state}]: expected {veto!r}, got {rc=} {report}")
+            check_adapters(tmp, repo, base, head, approved=state == "approved", veto=veto)
             print(f"PASS [governance/{name}/{state}] -> {veto or 'allowed'}")
             passed += 1
+        if name == "path-only":
+            passed += check_stale_approval(tmp, repo, base, head)
+
+    # The PR branched before the real guard was installed. Its merge-base still has the stub.
+    _git(repo, "checkout", "-q", "-B", "behind-base", f"{base}^")
+    _write_tree(repo, protected)
+    _git(repo, "commit", "-qam", "test: protected change on an older base")
+    behind = _git(repo, "rev-parse", "HEAD")
+    check_adapters(tmp, repo, base, behind, approved=False, veto="[trusted-files]")
+    check_adapters(tmp, repo, base, behind, approved=True, veto=None)
+    passed += 2
+
+    # A label must never turn an unknown veto, legacy response or broken transport into success.
+    success = {"ok": True, "violations": [], "trusted_governance": "approved"}
+    future = dict(success, ok=False, violations=["[future] unknown veto"])
+    notice = "[trusted-files] modified protected path without label: tools/x.py"
+    malformed = "incompatible BASE repo_guard report"
+    for rc, response, reason in (
+        (1, future, "[future]"),
+        (1, dict(future, violations=[notice]), notice),
+        (0, {"ok": True, "violations": []}, malformed),
+        (0, dict(success, trusted_governance="unapproved"), malformed),
+        (0, dict(success, violations=["contradiction"]), malformed),
+        (0, future, malformed),
+        (1, success, malformed),
+        (2, success, "BASE repo_guard version"),
+        (2, None, "BASE repo_guard version"),
+        (0, None, "invalid JSON"),
+    ):
+        payload = json.dumps(response) if response is not None else "not JSON"
+        _write_tree(repo, {"tools/repo_guard.py": f"print({payload!r})\nraise SystemExit({rc})\n"})
+        _git(repo, "commit", "-qam", "test: simulate BASE response")
+        stub = _git(repo, "rev-parse", "HEAD")
+        check_adapters(tmp, repo, stub, stub, approved=True, veto=reason)
+        passed += 1
     return passed
 
 
