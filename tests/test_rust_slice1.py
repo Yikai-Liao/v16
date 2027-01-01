@@ -277,13 +277,19 @@ class TestRustSlice1B(unittest.TestCase):
             return acc
 
         results: list[int] = []
+        # Thread.start() waits for the new thread's bootstrap notification.
+        # Let it return before compiling: a parent waiting to reacquire the GIL
+        # can otherwise request a safepoint during the first native call.
+        start = threading.Event()
 
         def worker() -> None:
+            start.wait()
             for _ in range(10):
                 results.append(hot_sum(100))
 
         t = threading.Thread(target=worker)
         t.start()
+        start.set()
         t.join()
         self.assertEqual(results, [4950] * 10)
         assert_native_witness(self, _v16.inspect(hot_sum), label="hot_sum")
