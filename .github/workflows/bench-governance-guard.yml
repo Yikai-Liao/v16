@@ -4,7 +4,7 @@ name: Bench & Test Governance Guard
 on:
   pull_request_target:
     branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+    types: [opened, edited, synchronize, reopened, ready_for_review, labeled, unlabeled]
 
 permissions:
   contents: read
@@ -13,136 +13,101 @@ permissions:
 
 concurrency:
   group: bench-governance-guard-${{ github.event.pull_request.number }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   evaluate:
     name: bench-governance-guard
-    if: (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'trusted-bench-governance'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Evaluate monotonic diff guard from BASE_SHA and publish required check
+      - name: Evaluate the BASE guard without checking out PR code
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           ACTION: ${{ github.event.action }}
+          EVENT_LABEL: ${{ github.event.label.name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          bare_dir="${RUNNER_TEMP}/governance-bare.git"
-          guard_dir="${RUNNER_TEMP}/governance-base-authority"
-          rm -rf "$bare_dir" "$guard_dir"
-          mkdir -p "$guard_dir/tools"
-
+          scratch="$(mktemp -d "${RUNNER_TEMP}/governance.XXXXXXXX")"
+          bare_dir="$scratch/repo.git"
           git init --bare -q "$bare_dir"
           git -C "$bare_dir" remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
           git -C "$bare_dir" fetch -q --no-tags origin "$BASE_SHA" "+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr-ref"
-          fetched_sha="$(git -C "$bare_dir" rev-parse refs/remotes/origin/pr-ref)"
-          if [ "$fetched_sha" != "$HEAD_SHA" ]; then
-            git -C "$bare_dir" fetch -q --no-tags origin "$HEAD_SHA"
+          if [ "$(git -C "$bare_dir" rev-parse refs/remotes/origin/pr-ref)" != "$HEAD_SHA" ]; then
+            echo '::error::PR head changed; evaluate the latest event instead.'
+            exit 1
           fi
+          git -C "$bare_dir" cat-file blob "${BASE_SHA}:tools/repo_guard.py" > "$scratch/repo_guard.py"
 
-          LABELS_JSON="$(gh api "repos/${REPO}/issues/${PR_NUMBER}/labels")"
-          LABEL_REVOKED="0"
-          if [ "$ACTION" = "synchronize" ] && printf '%s' "$LABELS_JSON" | python3 -c 'import json, sys; sys.exit(0 if any(x.get("name") == "trusted-bench-governance" for x in json.load(sys.stdin) if isinstance(x, dict)) else 1)'; then
-            gh api -X DELETE "repos/${REPO}/issues/${PR_NUMBER}/labels/trusted-bench-governance" >/dev/null
-            LABEL_REVOKED="1"
-          fi
-
-          GUARD_RC=0
-          if ! git -C "$bare_dir" cat-file -e "${BASE_SHA}:tools/repo_guard.py" 2>/dev/null; then
-            echo "BASE_SHA (${BASE_SHA}) is missing tools/repo_guard.py" > "${guard_dir}/diff.err"
-            GUARD_RC=127
-          else
-            git -C "$bare_dir" show "${BASE_SHA}:tools/repo_guard.py" > "${guard_dir}/tools/repo_guard.py"
-            python3 "${guard_dir}/tools/repo_guard.py" \
-              --git-dir "$bare_dir" \
-              --check-diff \
-              --base "$BASE_SHA" \
-              --head "$HEAD_SHA" \
-              --json > "${guard_dir}/diff.json" 2> "${guard_dir}/diff.err" || GUARD_RC=$?
-          fi
-
-          export GUARD_DIR="$guard_dir"
-          export GUARD_RC
-          export LABELS_JSON
-          export LABEL_REVOKED
-
-          python3 - << 'PY'
+          python3 -I - "$scratch" <<'PY'
           import json
           import os
           import subprocess
           import sys
+          from pathlib import Path
 
-          repo = os.environ["REPO"]
-          head_sha = os.environ["HEAD_SHA"]
-          run_url = os.environ["RUN_URL"]
-          guard_dir = os.environ["GUARD_DIR"]
-          guard_rc = int(os.environ["GUARD_RC"])
-          label_revoked = os.environ["LABEL_REVOKED"] == "1"
-          labels = {
-              item["name"]
-              for item in json.loads(os.environ["LABELS_JSON"])
-              if isinstance(item, dict) and "name" in item
-          }
-          approved = ("trusted-bench-governance" in labels) and not label_revoked
+          scratch = Path(sys.argv[1])
+          endpoint = f"repos/{os.environ['REPO']}/issues/{os.environ['PR_NUMBER']}/labels"
+          label = "trusted-bench-governance"
 
-          diff = None
-          parse_err = ""
-          diff_path = os.path.join(guard_dir, "diff.json")
-          err_path = os.path.join(guard_dir, "diff.err")
-          stderr_txt = open(err_path, encoding="utf-8", errors="replace").read().strip() if os.path.exists(err_path) else ""
+          def label_present():
+              pages = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp", endpoint]))
+              if not isinstance(pages, list) or not pages or not all(isinstance(page, list) for page in pages):
+                  sys.exit("Invalid GitHub label pages")
+              return label in {item["name"] for page in pages for item in page}
 
-          if guard_rc in (0, 1) and os.path.isfile(diff_path):
-              try:
-                  cand = json.load(open(diff_path, encoding="utf-8"))
-                  if isinstance(cand, dict) and isinstance(cand.get("ok"), bool):
-                      diff = cand
-                  else:
-                      parse_err = "diff.json missing boolean 'ok' field"
-              except Exception as exc:
-                  parse_err = f"failed to parse diff.json: {exc}"
-
-          if diff is None:
-              conclusion = "failure"
-              title = f"Governance guard failed closed (rc={guard_rc})"
-              summary = (
-                  "Base-authority `tools/repo_guard.py --check-diff` failed to produce a valid decision.\n\n"
-                  f"- Exit code: `{guard_rc}`\n"
-                  f"- Parse error: `{parse_err or 'none'}`\n"
-                  f"- Stderr: `{stderr_txt[:1000] or 'none'}`\n"
-              )
-              violated = True
-          else:
-              violations = diff.get("violations", [])
-              violated = (not diff["ok"]) and (not approved)
-              conclusion = "failure" if violated else "success"
-              if violated:
-                  title = "Governance veto: protected path or monotonic weakening without trusted-bench-governance label"
-                  lines = [
-                      f"Evaluated `{len(diff.get('paths', []))}` path(s) from merge-base `{str(diff.get('merge_base', ''))[:12]}` to `{head_sha[:12]}`.",
-                      "",
-                  ]
-                  if label_revoked:
-                      lines.append("- Note: `trusted-bench-governance` was auto-removed on `synchronize`; re-review and re-apply if intentional.")
-                  for item in violations[:25]:
-                      lines.append(f"- `{item}`")
-                  lines.append("")
-                  lines.append("Routine engine/test additions require no label. Restore weakened invariants or apply `trusted-bench-governance` after review.")
-                  summary = "\n".join(lines)
-              else:
-                  title = "Monotonic governance verified"
-                  summary = (
-                      f"Evaluated `{len(diff.get('paths', []))}` changed path(s) from merge-base `{str(diff.get('merge_base', ''))[:12]}` "
-                      f"to `{head_sha[:12]}` (ok={diff['ok']}, override_label={approved})."
-                  )
-
-          if violated:
-              sys.stderr.write(f"::error::[bench-governance-guard]: {title}\n{summary}\n")
-              sys.exit(1)
-          print(f"bench-governance-guard OK: {summary}")
+          action = os.environ["ACTION"]
+          if action == "synchronize" and label_present():
+              subprocess.run(["gh", "api", "-X", "DELETE", f"{endpoint}/{label}"], stdout=subprocess.DEVNULL, check=True)
+              print(f"Removed {label} on synchronize; review the new head before approving again.")
+          # A pending synchronize run can be replaced. A live PR label alone is not approval
+          # of this SHA; require its own labeled event and the matching fetched head above.
+          approved = (
+              action == "labeled" and os.environ["EVENT_LABEL"] == label
+              and os.environ["GITHUB_RUN_ATTEMPT"] == "1" and label_present()
+          )
+          approval = "approved" if approved else "unapproved"
+          proc = subprocess.run([
+              sys.executable, "-I", scratch / "repo_guard.py", "--git-dir", scratch / "repo.git", "--check-diff",
+              "--base", os.environ["BASE_SHA"], "--head", os.environ["HEAD_SHA"], "--trusted-governance", approval, "--json",
+          ], stdout=subprocess.PIPE)
+          if proc.returncode not in (0, 1):
+              sys.exit(f"Check BASE repo_guard version (rc={proc.returncode})")
+          try:
+              report = json.loads(proc.stdout)
+          except json.JSONDecodeError:
+              sys.exit("BASE repo_guard emitted invalid JSON")
+          if (
+              not isinstance(report, dict)
+              or report.get("trusted_governance") != approval
+              or report.get("ok") is not (proc.returncode == 0)
+              or not isinstance(report.get("violations"), list)
+              or report["ok"] != (report["violations"] == [])
+          ):
+              sys.exit(f"incompatible BASE repo_guard report (rc={proc.returncode})")
+          if not report["ok"]:
+              for violation in report["violations"][:25]:
+                  print(json.dumps(violation))
+              sys.exit(f"Governance veto. Reapply {label} after reviewing this HEAD for path-only changes; weakening is never waived.")
+          # Cancellation order is not event order. Check the live PR before accepting
+          # a result, including edits that do not move the pull ref.
+          pull = f"repos/{os.environ['REPO']}/pulls/{os.environ['PR_NUMBER']}"
+          current = json.loads(subprocess.check_output(["gh", "api", pull]))
+          if (
+              current["base"]["ref"] != "main" or current["base"]["sha"] != os.environ["BASE_SHA"]
+              or current["head"]["sha"] != os.environ["HEAD_SHA"]
+          ):
+              sys.exit("PR base or head changed during the BASE check.")
+          if approved:
+              # updated_at has only second precision. Compare actual metadata too;
+              # never interpolate PR text into the shell or print it in the logs.
+              event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())["pull_request"]
+              changed = any(current[key] != event[key] for key in ("title", "body", "draft", "state", "updated_at"))
+              if changed or label not in {item["name"] for item in current["labels"]}:
+                  sys.exit("Approval was revoked or superseded; review the current PR and reapply the label.")
+          print(f"BASE governance passed ({approval}) for {os.environ['HEAD_SHA']}")
           PY
