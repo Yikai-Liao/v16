@@ -335,9 +335,14 @@ def _run_guard_root(root: Path) -> tuple[int, dict]:
     return proc.returncode, json.loads(proc.stdout)
 
 
-def _run_guard_diff(repo: Path, base: str, head: str, *, mode: str = "--check-diff") -> tuple[int, dict]:
+def _run_guard_diff(
+    repo: Path, base: str, head: str, *, mode: str = "--check-diff", approval: str | None = None,
+) -> tuple[int, dict]:
+    cmd = [sys.executable, str(GUARD_SCRIPT), "--git-dir", str(repo), mode, "--base", base, "--head", head, "--json"]
+    if approval is not None:
+        cmd.extend(["--trusted-governance", approval])
     proc = subprocess.run(
-        [sys.executable, str(GUARD_SCRIPT), "--git-dir", str(repo), mode, "--base", base, "--head", head, "--json"],
+        cmd,
         capture_output=True,
         text=True,
         check=False,
@@ -1448,6 +1453,91 @@ def _check_diff_mutations(tmp: Path) -> int:
     return passed
 
 
+def _assert_compatible(name: str, state: str, legacy: tuple[int, dict], actual: tuple[int, dict]) -> None:
+    rc, report = legacy if state == "unapproved" else actual
+    expected = (rc, dict(report, trusted_governance=state))
+    if actual != expected:
+        raise AssertionError(f"incompatible decision [{name}/{state}]: {expected=} {actual=}")
+
+
+def _check_approval_diagnostics() -> int:
+    legacy = (0, {"ok": True, "violations": []})
+    expected = (0, dict(legacy[1], trusted_governance="unapproved"))
+    mutations = [
+        (0, dict(expected[1], trusted_governance="approved")),
+        legacy,
+        (1, expected[1]),
+        (0, dict(expected[1], violations=["unexpected veto"])),
+    ]
+    for actual in mutations:
+        try:
+            _assert_compatible("probe", "unapproved", legacy, actual)
+        except AssertionError as exc:
+            if not all(part in str(exc) for part in ("probe/unapproved", repr(expected), repr(actual))):
+                raise AssertionError(f"incomplete diagnostic for {expected=} {actual=}: {exc}") from exc
+        else:
+            raise AssertionError(f"missed incompatible decision: {expected=} {actual=}")
+    return len(mutations)
+
+
+def _check_approvals(tmp: Path) -> int:
+    repo = tmp / "approvals"
+    _init_git_repo(repo)
+    guard = GUARD_SCRIPT.read_text(encoding="utf-8")
+    _write_tree(repo, {"tools/repo_guard.py": guard})
+    _git(repo, "commit", "-qam", "test: install real BASE guard")
+    base = _git(repo, "rev-parse", "HEAD")
+    protected = {"policy.toml": CLEAN_POLICY + "\n# reviewed\n"}
+    raised = {"bench/ratchet.json": json.dumps(dict(CLEAN_RATCHET, max_core_sloc=1001))}
+    # Expected vetoes without and with approval. None means the change must pass.
+    cases = [
+        ("ordinary", {"tests/test_extra.py": CLEAN_TEST}, None, None),
+        ("path-only", protected, "[trusted-files]", None),
+        ("self-exemption", {"policy.toml": CLEAN_POLICY.replace('  "policy.toml",\n', '')}, "[trusted-files]", None),
+        ("budget", raised, "[ratchet]", "[ratchet]"),
+        ("path-budget", protected | raised, "[ratchet]", "[ratchet]"),
+        ("path-tests", protected | {"tests/test_rust_slice1.py": None}, "[test-integrity]", "[test-integrity]"),
+        ("delete-policy", {"policy.toml": None}, "deleted/renamed policy.toml", "deleted/renamed policy.toml"),
+        ("mixed", {"bench/new.py": "# suite\n", "python/v16/new.py": "# engine\n"}, "[bench-isolation]", "[bench-isolation]"),
+        ("fake-head", {"tools/repo_guard.py": "raise SystemExit(0)\n"}, "[governance]", "[governance]"),
+    ]
+    invalid = [
+        ["--check-diff", "--trusted-governance"],
+        ["--check-diff", "--trusted-governance", "unknown"],
+        ["--classify-diff", "--trusted-governance", "approved"],
+        ["--check-diff", "--classify-diff", "--trusted-governance", "approved"],
+        ["--sloc", "--trusted-governance", "approved"],
+    ]
+    for args in invalid:
+        cmd = [sys.executable, str(GUARD_SCRIPT), "--git-dir", str(repo), "--base", base, "--json", *args]
+        proc = subprocess.run(cmd, capture_output=True)
+        if proc.returncode != 2 or proc.stdout:
+            raise AssertionError(f"expected usage error for {args}, got {proc}")
+    passed = len(invalid)
+    for name, edits, unapproved, approved in cases:
+        _git(repo, "checkout", "-q", "-B", name, base)
+        _write_tree(repo, edits)
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-qm", f"test: {name}")
+        head = _git(repo, "rev-parse", "HEAD")
+        legacy = _run_guard_diff(repo, base, head)
+        for state, veto in (("unapproved", unapproved), ("approved", approved)):
+            rc, report = _run_guard_diff(repo, base, head, approval=state)
+            _assert_compatible(name, state, legacy, (rc, report))
+            violations = report["violations"]
+            if state == "approved":
+                expected = [v for v in legacy[1]["violations"] if not v.startswith("[trusted-files] modified protected path without label:")]
+                if violations != expected:
+                    raise AssertionError(f"approval changed the wrong vetoes [{name}]: {expected=} {violations=}")
+            expected_ok = veto is None
+            matched = not violations if expected_ok else any(veto in v for v in violations)
+            if rc != int(not expected_ok) or report["ok"] is not expected_ok or not matched:
+                raise AssertionError(f"wrong decision [{name}/{state}]: expected {veto!r}, got {rc=} {report}")
+            print(f"PASS [governance/{name}/{state}] -> {veto or 'allowed'}")
+            passed += 1
+    return passed
+
+
 def _check_rust_governance_tests() -> int:
     env = dict(os.environ)
     venv_py = REPO_ROOT / ".venv" / "bin" / "python"
@@ -1491,10 +1581,15 @@ def _check_rust_governance_tests() -> int:
 
 
 def main() -> int:
-    with tempfile.TemporaryDirectory(prefix="v16_gate_mut_") as tmp_str:
+    from land_queue import _scratch_root
+
+    os.environ["TMPDIR"] = str(_scratch_root())
+    with tempfile.TemporaryDirectory(prefix="v16_gate_mut_", dir=os.environ["TMPDIR"]) as tmp_str:
         tmp = Path(tmp_str)
         total = _check_static_mutations(tmp)
         total += _check_diff_mutations(tmp)
+        total += _check_approval_diagnostics()
+        total += _check_approvals(tmp)
         total += _check_rust_governance_tests()
     print(f"gate_mutation_check: ALL {total} positive & negative governance checks PASSED")
     return 0
