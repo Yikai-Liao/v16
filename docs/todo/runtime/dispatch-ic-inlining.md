@@ -36,5 +36,5 @@
 ## 5. Concrete TODO Slices
 
 - [ ] **S5a / S11c**: Land per-function `AtomicU64` anchor epoch (`S5a`) and adaptive `MonoIC -> PolyDataIC -> GenericCall` widening (`S11`) per [`closed-loop-architecture.md`](../closed-loop-architecture.md#single-mechanism-vertical-slice-pr-plan); evaluate >256-slot L1/L2 sizing & `small_ints` boxing under `[bench-isolation]`.
-- [ ] **W3-d (Post-`S15`)**: Implement RW data-table indirect PICs for `LOAD_ATTR` / `STORE_ATTR` / `CALL` (zero RX code patching, preserving `F_SEAL_WRITE` W^X).
-- [ ] **W3-e (Post-`S15`)**: Add direct native-to-native calls using the `S7` `JitOutcome` typed entry ABI + ZJIT-style epoch-guarded speculative inlining for small Python callees (unblocking `clbg_spectral_norm` outer loops and real call graphs).
+- [ ] **W3-d (requires guarded publication, ownership and precise exits)**: Implement RW data-table indirect PICs for `LOAD_ATTR` / `STORE_ATTR` / `CALL` (zero RX code patching, preserving `F_SEAL_WRITE` W^X).
+- [ ] **W3-e (requires typed entry, dependency invalidation and precise exits)**: Add direct native-to-native calls using the `S7` `JitOutcome` typed entry ABI + ZJIT-style epoch-guarded speculative inlining for small Python callees.

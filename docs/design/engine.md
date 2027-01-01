@@ -20,6 +20,12 @@ v16-macros -> v16-ir -> v16-codegen -> v16-py <- v16-codepool
   - One C11 TU per minor version (`c_island/py315.c`; later `py312.c`–`py314.c`), selected by `build.rs` via `pyo3-build-config`. `-DPy_BUILD_CORE=1` is passed **only** to that TU.
   - Safe Rust facade `crates/v16-py/src/island.rs` binds C11 symbols to `pyo3::Python<'py>` (`!Send + !Sync` `ThreadEvalBreaker<'py>`, `CodeIter<'py>`). `lifter.rs`, `v16-ir`, and `v16-codegen` stay 100% version-agnostic.
 
+## Coexistence requirements for native entry
+
+A vectorcall that returns directly from machine code creates no Python frame for a PEP 523 evaluator to inspect. A clean PEP 669 mask does not prove the default evaluator is active. Check the interpreter's evaluator independently on each entry, including cached calls, wide signatures and explicit dispatch. When a foreign evaluator owns the frame, preserve the original call and let CPython dispatch it. Do not overwrite, chain or identify the evaluator by package name. Recheck eligibility after removal and before any future OSR or poll continuation.
+
+Validate cold install, attachment after warmup, removal and reattachment on both ABIs. Require a recorder to see the frame, no native credit during interception and native recovery afterward. The entry-slice owner must record the Python, ABI, PyTorch wheel, backend and reproduction command for each run. Start with Linux x86-64 CPython 3.15 and a matching CPU wheel; report absent wheels or unsupported backends as unverified. Exercise TorchDynamo on a workload that reaches a target independently witnessed native without the evaluator. Confirm interception of that same target, comparing graph capture, graph breaks, results and gradients to a stock run. Test operator tracing separately: a frame-hook test alone does not establish TorchScript, export, profiling or backend compatibility.
+
 ## Rust idiom conventions
 
 Enforced mechanically by `tools/repo_guard.py` (Traps 1–16) and [`clippy.toml`](../../clippy.toml):

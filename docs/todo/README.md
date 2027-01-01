@@ -1,6 +1,6 @@
 # V16 SOTA Roadmap & Engineering TODO Ledger
 
-> Master index of V16's verified 2024–2026 SOTA architecture targets, current-state gap audit, red-team pitfalls, open-source references, and vertical-slice execution order.
+> Master index of V16's verified 2024–2026 SOTA architecture targets, current-state gap audit, red-team pitfalls, open-source references, and vertical-slice dependencies.
 > Every item here was cross-verified by 3 `Gemini Helium (XHigh)` research audits, 2 independent adversarial `Gemini Helium (XHigh)` red-team verifiers, and 4 cross-family observability reviews (`gpt-6.2-sol`, `gpt-6.3-astra`, `gemini-4-neon-xhigh`, `gemini-4-carbon-high`).
 
 ## Hierarchical Index
@@ -20,16 +20,22 @@
 
 ## Standing Governance Conventions
 
-1. **No Lagging Implementations**: Never settle for textbook/outdated algorithms merely to shave a few Core SLOC. Hold `max_core_sloc` honest via global simplification first; adjust only *after* cross-family review + paired speedup proves necessity (see [`AGENTS.md`](../../AGENTS.md)).
+1. **No Lagging Implementations**: Never settle for textbook/outdated algorithms merely to shave a few Core SLOC. Follow the [design and budget review](#delivery-rules-and-dependencies) under [`AGENTS.md`](../../AGENTS.md).
 2. **Algorithm Provenance Comments (`// Ref:`)**: Every paper or open-source engine mechanism implemented in Rust or C11 carries a machine-parsable header comment (0 Core SLOC cost, queryable via `rg '// Ref:'`):
    ```rust
    // Ref: <Engine/Author (Year, Repo/Path or Paper)> — <Specific mechanism>
    ```
 3. **One Clean Vertical Slice per PR**: Ship small, live-witnessed, 2-family blind-reviewed PRs with dual-ISA (`x86_64` + `aarch64`) parity and green CI.
 
-## Phased Execution Order (S0 → S15 → W3)
+## Delivery rules and dependencies
+
+[ROADMAP.md](../../ROADMAP.md) orders work by blocked Python workloads and safety dependencies. Slice numbers identify mechanisms, not a global queue. Before starting, check local and compute-host worktrees and prior PRs for reusable work. Preserve unmerged edits. Prepare independent slices in parallel, then recheck the base, run the [gates](../../AGENTS.md) and land serially by PR.
+
+- **State of the art from day one.** Name the strongest applicable production design, its invariants and a workload that can falsify the choice. Compare maintained libraries and existing repository paths first. Record the specific gap and measurements before building a replacement. A small slice may narrow the delivery boundary, not substitute a toy algorithm, a benchmark-specific subset or a lower performance ceiling.
+- **Simplify without losing speed.** Remove redundant representations, checks and ownership paths only after proving equivalent safety and measuring the [fast and slow cases](../development/benchmarking.md#coverage-and-speed-floor). Do not trade throughput, latency, observability or correctness for line count.
+- **If the production design will not fit**, stop before lowering the design standard or changing the cap. Show measured Core SLOC, retired code, remaining shortfall, library alternatives, paired performance and the smallest justified increase. Obtain independent, blind, cross-family and multi-size agent reviews of the full alternatives under the [charter](../../.agentic-review.md). Bring the evidence and disagreements to the maintainer for a decision. The [base guard](../../tools/repo_guard.py) currently vetoes a ceiling increase even with `trusted-bench-governance`. Changing that rule would itself require a separately authorized governance change before any budget PR; review alone grants no waiver.
 
 - [x] **Slice 0 / W1 Foundation (Landed on `main`)**: Bench catalog fix, Slice 0 diet, `W1-B` direct-reg dual-ISA + branch fusion + `GHSA-grwg-pjfq-cww7` guard, `W1-C` V8 Maglev `BytecodeAnalysis` + `LoopInfo` pinning, `W1-A` flat-CFG single-enode GVN/LICM + O(N) CFG cleanup, forced-deopt stress gate, and pinned Foundry CI.
 - [ ] **W1.5**: Complete `Yikai-Liao/asmkit` (`cdf4511` already in `Cargo.toml`) upstream patch & `// Ref:` rule in [`AGENTS.md`](../../AGENTS.md).
-- [ ] **Converged Closed-Loop Slices (`S0`, `S1`, `S2a` landed through `47caec0`; `S2b`–`S15` active)**: Sole execution-order authority before `W3` lives in [`closed-loop-architecture.md`](closed-loop-architecture.md#single-mechanism-vertical-slice-pr-plan).
-- [ ] **Post-`S15` Wave 3 (`W3-a`–`W3-g`)**: V8 `JSDispatchTable` RW data-table PICs, speculative inlining, Stadler PEA / Julia `Compiler.EscapeAnalysis` SROA, Morphic RC elision, `cranelift-isle` addressing-mode ISel, and sealed multi-unit W^X slabs & bulk `.eh_frame`.
+- [ ] **Converged Closed-Loop Slices (`S0`, `S1`, `S2a` landed through `47caec0`; `S2b`–`S15` active)**: Mechanisms and their safety contracts live in [`closed-loop-architecture.md`](closed-loop-architecture.md#single-mechanism-vertical-slice-pr-plan).
+- [ ] **Wave 3 (`W3-a`–`W3-g`), gated by dependencies**: V8 `JSDispatchTable` RW data-table PICs, speculative inlining, Stadler PEA / Julia `Compiler.EscapeAnalysis` SROA, Morphic RC elision, `cranelift-isle` addressing-mode ISel, and sealed multi-unit W^X slabs & bulk `.eh_frame`.
