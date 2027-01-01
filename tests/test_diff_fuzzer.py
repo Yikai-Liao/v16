@@ -1236,10 +1236,19 @@ class DiffFuzzerTests(unittest.TestCase):
                 with self.subTest(reducer=fault.__name__, budget=budget), patch("concurrent.futures.ProcessPoolExecutor") as factory:
                     pool = factory.return_value.__enter__.return_value
                     wait = pool.submit.return_value.result
-                    wait.side_effect = [copy.deepcopy(result), fault()]
-                    deadline = time.monotonic() + budget if budget else None
-                    saved = _isolated_feedback(DEFAULT_SEED, 4, ("scalar",), deadline)
-                    self.assertLessEqual(wait.call_args.kwargs["timeout"], budget or 60)
+                    with patch.object(module, "time") as clock:
+                        clock.monotonic.return_value = 100.0
+
+                        def finish_prefix(*, timeout: float) -> dict[str, Any]:
+                            clock.monotonic.return_value += 2.0
+                            wait.side_effect = fault()
+                            return copy.deepcopy(result)
+
+                        wait.side_effect = finish_prefix
+                        deadline = clock.monotonic() + budget if budget else None
+                        saved = _isolated_feedback(DEFAULT_SEED, 4, ("scalar",), deadline)
+                    waits = [call.kwargs.get("timeout") for call in wait.call_args_list]
+                    self.assertEqual(waits, [budget or 60, (budget or 60) - 2], fault.__name__)
                     self.assertEqual(saved["timed_out"], fault is TimeoutError, saved)
                     self.assertEqual(saved["crashed"], fault is BrokenProcessPool, saved)
                     self.assertEqual(saved["failure_records"][0], result["failure_records"][0])
