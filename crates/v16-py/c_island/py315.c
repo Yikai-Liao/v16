@@ -609,14 +609,6 @@ int v16_eval_breaker_snapshot(const uintptr_t **eb_ptr, uint64_t *clean_val) {
     return 1;
 }
 
-int v16_handle_pending_eval(void) {
-    PyThreadState *ts = current_tstate();
-    if (ts == NULL) return PyErr_CheckSignals();
-    if ((_Py_atomic_load_uintptr_acquire(&ts->eval_breaker) & _PY_EVAL_EVENTS_MASK) == 0u)
-        return 0;
-    return _Py_HandlePending(ts);
-}
-
 uint32_t v16_classify_builtin(PyObject *obj) {
     if (obj == (PyObject *)&PyRange_Type) return V16_BUILTIN_RANGE;
     if (obj == (PyObject *)&PyLong_Type) return V16_BUILTIN_INT;

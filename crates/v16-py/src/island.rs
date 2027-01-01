@@ -242,7 +242,6 @@ unsafe extern "C" {
         tags: *mut u8,
     ) -> u32;
     fn v16_eval_breaker_snapshot(eb: *mut *const usize, clean: *mut u64) -> c_int;
-    fn v16_handle_pending_eval() -> c_int;
     fn v16_unbox_scalar(obj: *mut PyObj, bits: *mut u64) -> u32;
     fn v16_classify_builtin(obj: *mut PyObj) -> u32;
     fn v16_fn_get_vectorcall(f: *mut PyObj) -> VectorcallFn;
@@ -750,13 +749,6 @@ pub fn hot_put(
             u8::from(safepoint),
         );
     }
-}
-
-#[inline]
-pub fn handle_pending_eval(_py: Python<'_>) -> i32 {
-    assert_unlocked();
-    // SAFETY: Called on the executing thread outside locks when eval_breaker tripped.
-    unsafe { v16_handle_pending_eval() }
 }
 
 #[inline]
