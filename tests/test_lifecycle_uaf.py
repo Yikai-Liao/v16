@@ -121,9 +121,6 @@ class TestLifecycleUaf(unittest.TestCase):
         self.assertEqual(fn(big), big + big + 9)
 
     def test_pending_argument_ownership(self) -> None:
-        if not hasattr(signal, "setitimer"):
-            self.skipTest("setitimer unavailable")
-
         def spin(n):
             i = 0
             while i < n:
@@ -154,14 +151,12 @@ class TestLifecycleUaf(unittest.TestCase):
         finally:
             signal.signal(signal.SIGALRM, prev)
         self.assertEqual(len(samples), 2)
-        self.assertTrue(samples[0][0])
+        self.assertTrue(samples[0][0], samples)
         self.assertEqual(samples[1], samples[0])
         assert_counter_deltas(self, before, _V16.inspect(spin), native_ok_returns=0, stock_fallbacks=1, deopt_exits=0)
 
     def test_pending_work_keeps_active_call(self) -> None:
         """A callback may change the next call, never rebind the interrupted one."""
-        if not hasattr(signal, "setitimer"):
-            self.skipTest("setitimer unavailable")
 
         class Interrupted(Exception):
             pass
