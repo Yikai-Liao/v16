@@ -11,6 +11,8 @@ Interface contract:
 from __future__ import annotations
 
 import gc
+import io
+import json
 import math
 import random
 import re
@@ -19,13 +21,20 @@ import sys
 import threading
 import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 import v16
 from v16 import debug
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+lb_dir = str(REPO_ROOT / "bench/tools")
+if lb_dir not in sys.path:
+    sys.path.insert(0, lb_dir)
+import honest_leaderboard
 
 NOP_TEXT_RE = re.compile(
     r"^(?:"
@@ -307,6 +316,19 @@ class TestAntiCheatGates(unittest.TestCase):
         self.assertEqual(below_fn(16), 121)
         below_info = v16.inspect(below_fn)
         self.assertEqual(below_info["native_ok_returns"], 0)
+
+        # One live witness cannot cover an uncompiled sibling in the same case.
+        targets = [cold_fn, hot_fn]
+        before = honest_leaderboard._snapshot_targets(v16, targets)
+        next(cold_fn(5))
+        hot_fn(64)
+        after = honest_leaderboard._snapshot_targets(v16, targets)
+        row = honest_leaderboard._target_coverage(targets, before, after)
+        self.assertEqual([t["native_ok_returns"] for t in row["targets"]], [0, 1], row)
+        self.assertEqual([t["truly_native"] for t in row["targets"]], [False, True], row)
+        self.assertFalse(row["truly_native"], row)
+        self.assertTrue(row["partial_native"], row)
+        self.assertTrue(row["legacy_participation"], row)
 
     def test_gate2_engine_boundary_zero_bypass(self) -> None:
         v16.enable(warmup=2)
@@ -618,13 +640,130 @@ class TestAntiCheatGates(unittest.TestCase):
         got1 = watch_fn(32)
         self.assertEqual(got1, exp1, f"seed={seed} stale global after watcher invalidation")
 
+    def test_leaderboard_target_witnesses(self) -> None:
+        # Positive lifetime counters include warmup and must not themselves be credited.
+        warm = dict(compiled=True, native_ok_returns=7, stock_fallbacks=3, deopt_exits=2)
+        clean = dict(warm, native_ok_returns=8)
+        cold = dict(warm, compiled=False)
+        for after, native, partial, legacy in (
+            ([], 0, False, False),
+            ([warm], 0, False, False),
+            ([clean], 1, False, True),
+            ([clean, dict(clean, native_ok_returns=27)], 2, False, True),
+            ([cold, clean], 1, True, True),
+            ([clean, warm, clean], 2, True, True),
+            ([clean, dict(clean, compiled=False)], 1, True, True),
+            ([warm, dict(clean, compiled=False)], 0, True, True),
+            ([warm, dict(clean, compiled=False, stock_fallbacks=4)], 0, True, False),
+            ([dict(clean, compiled=False, deopt_exits=3)], 0, True, False),
+            ([clean, dict(clean, stock_fallbacks=4)], 1, True, False),
+            ([dict(clean, deopt_exits=3), clean], 1, True, False),
+            ([dict(clean, stock_fallbacks=2)], 0, True, True),
+            ([dict(clean, deopt_exits=1), dict(clean, deopt_exits=3)], 0, True, False),
+        ):
+            with self.subTest(after=after):
+                targets = [lambda: None for _ in after]  # distinct functions, same qualname
+                row = honest_leaderboard._target_coverage(targets, [warm] * len(after), after)
+                self.assertEqual(row["target_count"], len(after))
+                self.assertEqual(row["native_target_count"], native)
+                self.assertEqual(row["truly_native"], bool(after) and native == len(after))
+                self.assertEqual(row["partial_native"], partial)
+                exits = any(s["stock_fallbacks"] > 3 or s["deopt_exits"] > 2 for s in after)
+                self.assertEqual(row["mixed_native"], partial and exits)
+                self.assertEqual(row["legacy_participation"], legacy)
+        with self.assertRaises(ValueError):
+            honest_leaderboard._target_coverage([lambda: None], [warm], [])
+
+    def test_leaderboard_aggregate_regression(self) -> None:
+        """Replay a0f4417 by witness shape, without freezing future engine coverage."""
+        lb = honest_leaderboard
+        cold = dict(compiled=False, native_ok_returns=0, stock_fallbacks=0, deopt_exits=0)
+        hot = dict(cold, compiled=True, native_ok_returns=2)
+        mixed = dict(hot, stock_fallbacks=1)
+        shapes = (
+            [[hot]] * 5 + [[cold]] * 2,
+            [[cold, hot], [cold, hot, cold], [cold, mixed]] + [[cold]] * 30,
+            [[cold, hot], [cold, hot, cold, cold]] + [[cold]] * 12,
+        )
+        cases, snapshots, times = [], [], []
+        module = SimpleNamespace(
+            prepare=lambda case, seed: lambda seq: seq,
+            hot_targets=lambda case, fn: case.targets,
+        )
+        modules = {}
+        for (tier, ops), group in zip(lb.TIERS, shapes, strict=True):
+            op = next(iter(ops))
+            modules[f"suites.{op}"] = module
+            for idx, after in enumerate(group):
+                cases.append(SimpleNamespace(
+                    id=f"{tier}/{idx}", operation=op, lane="py315", pr=True, execution="serial",
+                    targets=[lambda: None for _ in after],
+                ))
+                snapshots.extend(([cold] * len(after), after))
+                # Keep unwitnessed cases in the denominator: only participating cases speed up.
+                times.extend((0, 1, 0, 4 if any(s["compiled"] for s in after) else 2, 0, 2))
+        with (
+            mock.patch.dict(sys.modules, modules),
+            mock.patch.object(lb, "CASES", cases),
+            mock.patch.object(lb, "_snapshot_targets", side_effect=snapshots),
+            mock.patch.object(time, "perf_counter_ns", side_effect=times),
+        ):
+            report = lb.run_leaderboard(quick=True, repeats=2)
+        self.assertEqual(report["schema"], "v16.honest_leaderboard.v2")
+        keys = ("native_count", "partial_native_count", "legacy_participation_count")
+        self.assertEqual([tuple(t[k] for k in keys) for t in report["tiers"]], [(5, 0, 5), (0, 3, 2), (0, 2, 2)])
+        self.assertEqual(tuple(report[k] for k in keys), (5, 5, 9))
+        self.assertEqual((report["total_cases"], report["native_pct"]), (54, 9.26))
+        self.assertEqual(report["mixed_native_count"], 1)
+        for tier, faster in zip(report["tiers"], (5, 3, 2), strict=True):
+            self.assertAlmostEqual(tier["geomean_speedup"], 2 ** (faster / tier["cases"]), places=4)
+        self.assertAlmostEqual(report["overall_geomean_speedup"], 2 ** (10 / 54), places=4)
+        table = io.StringIO()
+        with redirect_stdout(table):
+            lb._print_table(report)
+        self.assertIn("all_targets_witnessed=5/54", table.getvalue())
+        self.assertIn("partial=5/54 (mixed=1)", table.getvalue())
+        self.assertRegex(table.getvalue(), rf"{lb.TIERS[1][0]}/2\s+M\s+0/2\b")
+        self.assertIn("legacy_participation=9/54", table.getvalue())
+        self.assertRegex(table.getvalue(), rf"{lb.TIERS[1][0]}/0\s+P\s+1/2\b")
+
+        # Exercise both sides of the historical gate independently of policy calibration.
+        tier = lb.TIERS[1][0]
+        spec = dict(min_native_count=2, min_geomean_speedup=1.0)
+        ratchet = dict(tiers={tier: spec}, overall=dict(spec, min_native_count=9))
+        for mode in ("strict", "refactor"):
+            with self.subTest(mode=mode):
+                self.assertEqual(lb.check_ratchet(report, ratchet, mode_override=mode), ([], [], mode))
+                raised = dict(tiers={tier: dict(spec, min_native_count=3)}, overall=dict(spec, min_native_count=10))
+                failures, warnings, _ = lb.check_ratchet(report, raised, mode_override=mode)
+                self.assertEqual(len(failures), 2, failures)
+                self.assertIn("legacy_participation_count 2", failures[0])
+                self.assertIn("legacy_participation_count 9", failures[1])
+                self.assertEqual(warnings, [])
+                slow = dict(report, overall_geomean_speedup=0.99)
+                failures, warnings, _ = lb.check_ratchet(slow, ratchet, mode_override=mode)
+                self.assertEqual((len(failures), len(warnings)), (1, 0) if mode == "strict" else (0, 1))
+        archived = dict(schema="v16.honest_leaderboard.v1", tiers=[], native_count=9, overall_geomean_speedup=1.0)
+        self.assertEqual(lb.check_ratchet(archived, {"overall": ratchet["overall"]}), ([], [], "strict"))
+        missing = dict(archived, schema=report["schema"])
+        failures, _, _ = lb.check_ratchet(missing, {"overall": ratchet["overall"]})
+        self.assertIn("missing participation metric", failures[0])
+
+        output = io.StringIO()
+        with (
+            mock.patch.object(lb, "run_leaderboard", return_value=report),
+            mock.patch.object(sys, "argv", ["leaderboard", "--json", "--check-ratchet"]),
+            mock.patch.object(Path, "read_text", return_value=json.dumps(ratchet)),
+            redirect_stdout(output),
+        ):
+            self.assertEqual(lb.main(), 0)
+        data = json.loads(output.getvalue())
+        self.assertEqual(data["ratchet"]["min_native_count_metric"], "legacy_participation_count")
+        self.assertEqual(data["native_count"], 5)
+        self.assertFalse(data["tiers"][1]["results"][0]["truly_native"], data["tiers"][1]["results"][0])
+
     def test_gate5_antitoy_metamorphic_and_wx_traps(self) -> None:
         # 1. honest_leaderboard must reject partial-fallback and deopt-exiting targets as truly_native.
-        lb_dir = str(REPO_ROOT / "bench/tools")
-        if lb_dir not in sys.path:
-            sys.path.insert(0, lb_dir)
-        import honest_leaderboard
-
         self.assertFalse(
             honest_leaderboard.is_truly_native(
                 compiled=True,

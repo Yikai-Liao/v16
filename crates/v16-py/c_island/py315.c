@@ -77,13 +77,13 @@ static int map_binop(uint32_t arg) {
     return (arg < 26u && kMap[arg] != 0) ? (int)(kMap[arg] - 1) : -1;
 }
 
-static int has_active_or_registered_monitoring(PyThreadState *ts) {
-    if (ts == NULL || ts->interp == NULL) return 0;
-    PyInterpreterState *interp = ts->interp;
+// Ref: CPython 3.15 Include/internal/pycore_ceval.h, _PyEval_EvalFrame.
+// PEP 523 needs a real frame even with no PEP 669 events enabled. The setter
+// normalizes the default to NULL and stops the world on 3.15t.
+static inline int has_interp_observer(PyInterpreterState *interp) {
+    if (interp == NULL || interp->eval_frame != NULL) return 1;
 #ifdef Py_GIL_DISABLED
-    if (_Py_atomic_load_ptr_acquire((const void *)&ts->c_tracefunc) != NULL ||
-        _Py_atomic_load_ptr_acquire((const void *)&ts->c_profilefunc) != NULL ||
-        _Py_atomic_load_ssize_acquire(&interp->sys_tracing_threads) != 0 ||
+    if (_Py_atomic_load_ssize_acquire(&interp->sys_tracing_threads) != 0 ||
         _Py_atomic_load_ssize_acquire(&interp->sys_profiling_threads) != 0)
         return 1;
     for (size_t i = 0; i < _PY_MONITORING_UNGROUPED_EVENTS; ++i)
@@ -97,12 +97,21 @@ static int has_active_or_registered_monitoring(PyThreadState *ts) {
     uint64_t m0 = 0u, m1 = 0u;
     memcpy(&m0, interp->monitors.tools, 8);
     memcpy(&m1, interp->monitors.tools + 8, 8);
-    uintptr_t acc = (uintptr_t)ts->c_tracefunc | (uintptr_t)ts->c_profilefunc |
-                    (uintptr_t)interp->sys_tracing_threads |
+    uintptr_t acc = (uintptr_t)interp->sys_tracing_threads |
                     (uintptr_t)interp->sys_profiling_threads | (uintptr_t)(m0 | m1);
     for (int tid = 0; tid < PY_MONITORING_TOOL_IDS; ++tid)
         acc |= (uintptr_t)interp->monitoring_tool_names[tid];
     return acc != 0u;
+#endif
+}
+
+static inline int has_thread_observer(PyThreadState *ts) {
+    if (ts == NULL || has_interp_observer(ts->interp)) return 1;
+#ifdef Py_GIL_DISABLED
+    return _Py_atomic_load_ptr_acquire((const void *)&ts->c_tracefunc) != NULL ||
+           _Py_atomic_load_ptr_acquire((const void *)&ts->c_profilefunc) != NULL;
+#else
+    return ts->c_tracefunc != NULL || ts->c_profilefunc != NULL;
 #endif
 }
 
@@ -323,10 +332,9 @@ uint32_t v16_unbox_scalar(PyObject *obj, uint64_t *bits) {
 static _Atomic(V16SlowVc) g_slow_vc = NULL;
 
 static inline uint32_t enter_unbox(
-    PyThreadState *ts, PyObject *func, PyObject *const *args, size_t nargs, uint64_t *raw,
+    PyObject *func, PyObject *const *args, size_t nargs, uint64_t *raw,
     uint64_t *sig_out, size_t max_nargs, int check_arity
 ) {
-    if (has_active_or_registered_monitoring(ts)) return V16_ENTER_OBSERVED;
     const PyFunctionObject *fo = (const PyFunctionObject *)func;
 #ifdef Py_GIL_DISABLED
     int plain = 0, arity_ok = !check_arity;
@@ -390,18 +398,6 @@ static const void *g_libm_table = NULL;
 static PyInterpreterState *g_main_interp = NULL;
 static PyLongObject *g_small_ints = NULL;
 
-static inline int has_interp_monitoring(PyInterpreterState *interp) {
-    if (interp == NULL) return 1;
-    uint64_t m0 = 0u, m1 = 0u;
-    memcpy(&m0, interp->monitors.tools, 8);
-    memcpy(&m1, interp->monitors.tools + 8, 8);
-    uintptr_t acc = (uintptr_t)interp->sys_tracing_threads |
-                    (uintptr_t)interp->sys_profiling_threads | (uintptr_t)(m0 | m1);
-    for (int tid = 0; tid < PY_MONITORING_TOOL_IDS; ++tid)
-        acc |= (uintptr_t)interp->monitoring_tool_names[tid];
-    return acc != 0u;
-}
-
 static inline size_t hot_slot_idx(uintptr_t key, uint64_t sig, uint8_t arity) {
     uint64_t h = sig ^ (sig >> 32);
     return ((key >> 6) ^ (key >> 14) ^ (size_t)h ^ (size_t)(h >> 16) ^
@@ -444,7 +440,7 @@ static V16_NOINLINE PyObject *trampoline_wide(
     uint64_t raw[32];
     uint64_t out_bits[8];
     uint64_t sig = 0u;
-    if (enter_unbox(NULL, func, args, nargs, raw, &sig, 32u, 0) == V16_ENTER_OK) {
+    if (enter_unbox(func, args, nargs, raw, &sig, 32u, 0) == V16_ENTER_OK) {
         const uintptr_t key = (uintptr_t)func;
         const V16HotSlot *slot = &g_hot_cache[hot_slot_idx(key, sig, (uint8_t)nargs)];
         if (slot->epoch == g_hot_epoch && slot->func_key == key &&
@@ -476,11 +472,11 @@ static PyObject *vectorcall_trampoline(
 ) {
 #ifndef Py_GIL_DISABLED
     const size_t nargs = PyVectorcall_NARGS(nargsf);
-    if (kwnames == NULL && nargs <= 8u && !has_interp_monitoring(g_main_interp)) {
+    if (kwnames == NULL && nargs <= 8u && !has_interp_observer(g_main_interp)) {
         uint64_t raw[8];
         uint64_t out_bits[8];
         uint64_t sig = 0u;
-        if (enter_unbox(NULL, func, args, nargs, raw, &sig, 8u, 0) == V16_ENTER_OK) {
+        if (enter_unbox(func, args, nargs, raw, &sig, 8u, 0) == V16_ENTER_OK) {
             const uintptr_t key = (uintptr_t)func;
             const V16HotSlot *slot = &g_hot_cache[hot_slot_idx(key, sig, (uint8_t)nargs)];
             if (slot->epoch == g_hot_epoch && slot->func_key == key && slot->arity == (uint8_t)nargs && slot->sig_bits == sig) {
@@ -508,7 +504,7 @@ static PyObject *vectorcall_trampoline(
         }
     }
     if (kwnames == NULL && nargs > 8u && nargs <= 32u &&
-        !has_interp_monitoring(g_main_interp))
+        !has_interp_observer(g_main_interp))
         return trampoline_wide(func, args, nargsf, nargs);
 #endif
     return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(func, args, nargsf, kwnames, 0);
@@ -559,8 +555,7 @@ uint32_t v16_enter_wide(
     PyObject *func, PyObject *const *args, size_t nargs, uint64_t *raw_out, uint8_t *tags_out
 ) {
     if (nargs > (size_t)UINT16_MAX) return V16_ENTER_BAD_ARGS;
-    PyThreadState *ts = current_tstate();
-    if (has_active_or_registered_monitoring(ts)) return V16_ENTER_OBSERVED;
+    if (has_thread_observer(current_tstate())) return V16_ENTER_OBSERVED;
     const PyFunctionObject *fo = (const PyFunctionObject *)func;
 #ifdef Py_GIL_DISABLED
     int plain = 0, arity_ok = 0;
@@ -591,7 +586,8 @@ uint32_t v16_enter_fast(
     PyObject *func, PyObject *const *args, size_t nargs, uint64_t raw[8], uint16_t *sig_bits
 ) {
     uint64_t sig = 0u;
-    uint32_t status = enter_unbox(current_tstate(), func, args, nargs, raw, &sig, 8u, 1);
+    if (has_thread_observer(current_tstate())) return V16_ENTER_OBSERVED;
+    uint32_t status = enter_unbox(func, args, nargs, raw, &sig, 8u, 1);
     *sig_bits = (uint16_t)sig;
     return status;
 }
@@ -602,7 +598,7 @@ int v16_eval_breaker_snapshot(const uintptr_t **eb_ptr, uint64_t *clean_val) {
 #ifdef Py_GIL_DISABLED
     atomic_thread_fence(memory_order_seq_cst);
 #endif
-    if (has_active_or_registered_monitoring(ts)) return 0;
+    if (has_thread_observer(ts)) return 0;
     const uintptr_t mask = (uintptr_t)_PY_EVAL_EVENTS_MASK;
     const uintptr_t instr_ver =
         _Py_atomic_load_uintptr_acquire(&ts->interp->ceval.instrumentation_version);
