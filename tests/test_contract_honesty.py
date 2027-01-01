@@ -31,6 +31,90 @@ class TestContractHonesty(unittest.TestCase):
     def tearDown(self) -> None:
         _V16.disable()
 
+    def test_frame_evaluator_owns_dispatch(self) -> None:
+        """A PEP 523 client sees cold and cached frames, independent of PEP 669."""
+        import ctypes
+        import pathlib
+        import subprocess
+        import sys
+        import sysconfig
+        import tempfile
+
+        # Standalone CPython wheels can omit _testinternalcapi. A Python callback
+        # would itself enter the evaluator recursively, so record in C instead.
+        source = r"""
+        #include <Python.h>
+        static _PyFrameEvalFunction previous;
+        // Installation is interpreter-wide; count only the exercising thread.
+        static _Thread_local PyObject *target;
+        static _Thread_local int hits;
+        static PyObject *record(PyThreadState *ts, struct _PyInterpreterFrame *f, int exc) {
+            if (target != NULL) {
+                PyObject *code = PyUnstable_InterpreterFrame_GetCode(f);
+                hits += code == target;
+                Py_XDECREF(code);
+            }
+            return previous(ts, f, exc);
+        }
+        void start(PyObject *code) {
+            PyInterpreterState *interp = PyInterpreterState_Get();
+            previous = _PyInterpreterState_GetEvalFrameFunc(interp);
+            target = Py_NewRef(code);
+            hits = 0;
+            _PyInterpreterState_SetEvalFrameFunc(interp, record);
+        }
+        int stop(void) {
+            _PyInterpreterState_SetEvalFrameFunc(PyInterpreterState_Get(), previous);
+            Py_CLEAR(target);
+            return hits;
+        }
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = pathlib.Path(tmp) / "recorder.so"
+            link = ["-shared"]
+            if sys.platform == "darwin":
+                link = ["-bundle", "-undefined", "dynamic_lookup"]
+            subprocess.run(
+                ["cc", "-fPIC", *link, "-I", sysconfig.get_path("include"), "-x", "c", "-", "-o", str(lib)],
+                input=source, text=True, check=True,
+            )
+            recorder = ctypes.PyDLL(str(lib))
+            recorder.start.argtypes = [ctypes.py_object]
+            recorder.start.restype = None
+            recorder.stop.argtypes = []
+            recorder.stop.restype = ctypes.c_int
+
+        call = getattr(_V16, "call", None) or _V16._v16.call
+        for arity in (1, 8, 9, 32, 33):
+            ns = {}
+            params = ", ".join(f"a{i}" for i in range(arity))
+            exec(f"def leaf({params}): return 30 // a0", ns)
+            fn = ns["leaf"]
+            args = (3,) * arity
+            recorder.start(fn.__code__)
+            try:
+                self.assertEqual(fn(*args), 10)
+            finally:
+                cold = recorder.stop()
+            self.assertEqual(cold, 1, arity)
+            for _ in range(3):
+                self.assertEqual(fn(*args), 10)
+            before = _V16.inspect(fn)
+            assert_native_witness(self, before, min_calls=3, label=f"arity={arity}")
+            recorder.start(fn.__code__)
+            try:
+                self.assertEqual(fn(*args), 10)
+                self.assertEqual(call(fn, *args), 10)
+                with self.assertRaises(ZeroDivisionError):
+                    fn(*(0,) * arity)
+            finally:
+                warm = recorder.stop()
+            self.assertEqual(warm, 3, arity)
+            after = _V16.inspect(fn)
+            assert_counter_deltas(self, before, after, native_ok_returns=0, stock_fallbacks=3, deopt_exits=0)
+            self.assertEqual(fn(*args), 10)
+            assert_counter_deltas(self, after, _V16.inspect(fn), native_ok_returns=1, stock_fallbacks=0, deopt_exits=0)
+
     def test_poly_int_float_both_native(self) -> None:
         def poly_add(a, b):
             return a + b
