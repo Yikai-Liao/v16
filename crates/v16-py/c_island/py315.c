@@ -609,10 +609,26 @@ int v16_eval_breaker_snapshot(const uintptr_t **eb_ptr, uint64_t *clean_val) {
     return 1;
 }
 
+// A module attribute can be replaced before the first JIT call. Identify the
+// implementation by its entry in the owning extension's method table instead.
+const char *v16_module_method(PyObject *obj, PyObject *owner, const char *module) {
+    if (!PyCFunction_CheckExact(obj)) return NULL;
+    PyObject *self = PyCFunction_GET_SELF(obj);
+    if (self == NULL || (owner != NULL && self != owner) || !PyModule_CheckExact(self)) return NULL;
+    PyModuleDef *def = PyModule_GetDef(self);
+    if (def == NULL || def->m_methods == NULL || strcmp(def->m_name, module) != 0) return NULL;
+    for (PyMethodDef *m = def->m_methods; m->ml_name != NULL; ++m) {
+        if (m == ((PyCFunctionObject *)obj)->m_ml) return m->ml_name;
+    }
+    return NULL;
+}
+
 uint32_t v16_classify_builtin(PyObject *obj) {
     if (obj == (PyObject *)&PyRange_Type) return V16_BUILTIN_RANGE;
     if (obj == (PyObject *)&PyLong_Type) return V16_BUILTIN_INT;
     if (obj == (PyObject *)&PyFloat_Type) return V16_BUILTIN_FLOAT;
+    const char *name = v16_module_method(obj, NULL, "builtins");
+    if (name != NULL && strcmp(name, "abs") == 0) return V16_BUILTIN_ABS;
     return V16_BUILTIN_NONE;
 }
 

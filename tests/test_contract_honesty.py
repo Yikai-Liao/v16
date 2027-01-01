@@ -31,6 +31,58 @@ class TestContractHonesty(unittest.TestCase):
     def tearDown(self) -> None:
         _V16.disable()
 
+    def test_prebound_intrinsics_follow_callable(self) -> None:
+        """First compilation must not bless a replacement under a familiar name."""
+        import subprocess
+        import sys
+        import textwrap
+
+        # The canonical cache lives for the process, even across enable/disable.
+        script = textwrap.dedent("""
+            import builtins, importlib, math, sys
+            v16 = importlib.import_module(sys.argv[1])
+            original = dict(vars(math))
+            real_abs = abs
+            def absolute(x): return abs(x)
+            def alias(x): return real_abs(x)
+            def sine(x): return math.sin(x)
+            def binary(x, y): return math.atan2(x, y)
+            def replacement(*args): return -12345
+            builtins.abs = replacement
+            math.sin = math.cos
+            math.atan2 = math.hypot
+            math.sqrt = math.pow = replacement
+            def root(x): return math.sqrt(x)
+            def power(x, y): return math.pow(x, y)
+            cases = [(absolute, (-7,)), (alias, (-7,)), (sine, (0.0,)),
+                     (binary, (3., 4.)), (root, (4.,)), (power, (2., 3.))]
+            expected = [f(*args) for f, args in cases]
+            v16.enable(warmup=1)
+            def check(values):
+                for (fn, args), want in zip(cases, values, strict=True):
+                    for _ in range(8):
+                        got = fn(*args)
+                        if type(got) is not type(want) or got != want:
+                            raise AssertionError((fn.__name__, args, got, want, v16.inspect(fn)))
+            try:
+                check(expected)
+            finally:
+                builtins.abs = real_abs
+                for name in ("sin", "atan2", "sqrt", "pow"):
+                    setattr(math, name, original[name])
+            check([7, 7, 0., math.atan2(3., 4.), 2., 8.])
+            stats = v16.inspect(alias)
+            if not stats["native_ok_returns"] or stats["stock_fallbacks"] or stats["deopt_exits"]:
+                raise AssertionError(("real alias", stats))
+        """)
+        completed = subprocess.run(
+            [sys.executable, "-c", script, _V16.__name__],
+            env={**os.environ, "V16": "0"},
+            check=True,
+            timeout=30,
+        )
+        self.assertEqual(completed.returncode, 0)
+
     def test_frame_evaluator_owns_dispatch(self) -> None:
         """A PEP 523 client sees cold and cached frames, independent of PEP 669."""
         import ctypes

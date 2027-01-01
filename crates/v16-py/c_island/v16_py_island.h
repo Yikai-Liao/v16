@@ -101,6 +101,7 @@ typedef struct V16JitRuntime {
 #define V16_BUILTIN_RANGE 1u
 #define V16_BUILTIN_INT   2u
 #define V16_BUILTIN_FLOAT 3u
+#define V16_BUILTIN_ABS   4u
 
 #define V16_ENTER_OK        0u
 #define V16_ENTER_OBSERVED  1u
@@ -143,6 +144,7 @@ uint32_t v16_enter_wide(
 );
 int v16_eval_breaker_snapshot(const uintptr_t **eb_ptr, uint64_t *clean_val);
 uint32_t v16_unbox_scalar(PyObject *obj, uint64_t *bits);
+const char *v16_module_method(PyObject *obj, PyObject *owner, const char *module);
 uint32_t v16_classify_builtin(PyObject *obj);
 vectorcallfunc v16_fn_get_vectorcall(PyObject *fn);
 vectorcallfunc v16_fn_stock_vectorcall(void);

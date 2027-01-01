@@ -55,10 +55,6 @@ impl WatchedEpoch {
     }
 }
 
-/// Single authority mapping all 31 stdlib `math.*` float ops from `v16_ir::{Math1, Math2}`.
-pub const MATH1_OPS: &[Math1] = Math1::ALL;
-pub const MATH2_OPS: &[Math2] = Math2::ALL;
-
 #[derive(Debug, Clone)]
 pub enum LiftErr {
     BudgetExhausted(&'static str),
@@ -97,15 +93,12 @@ pub enum RetKind {
 
 #[derive(Debug, Default)]
 pub struct CanonicalBuiltins {
-    pub abs_fn: Option<Py<PyAny>>,
     pub float_type: Option<Py<PyAny>>,
     pub float_dict: Option<Py<PyAny>>,
     pub float_fromhex_desc: Option<Py<PyAny>>,
     pub float_fromhex_fn: Option<Py<PyAny>>,
     pub math_mod: Option<Py<PyAny>>,
     pub math_dict: Option<Py<PyAny>>,
-    pub math1_funcs: [Option<Py<PyAny>>; Math1::COUNT],
-    pub math2_funcs: [Option<Py<PyAny>>; Math2::COUNT],
 }
 
 impl CanonicalBuiltins {
@@ -117,14 +110,11 @@ impl CanonicalBuiltins {
         !raw.is_null() && Self::raw_ptr(obj) == raw
     }
 
-    fn math_slot(&self, raw: *mut PyObj) -> Option<StaticSlot> {
-        if let Some(i) = self.math1_funcs.iter().position(|o| Self::is_obj(o, raw)) {
-            return Some(StaticSlot::Math1(Math1::ALL[i]));
-        }
-        self.math2_funcs
-            .iter()
-            .position(|o| Self::is_obj(o, raw))
-            .map(|i| StaticSlot::Math2(Math2::ALL[i]))
+    fn math_slot(&self, attr: &pyo3::Bound<'_, PyAny>) -> Option<StaticSlot> {
+        island::classify_math(attr, self.math_mod.as_ref()?).map(|op| match op {
+            island::MathOp::Unary(op) => StaticSlot::Math1(op),
+            island::MathOp::Binary(op) => StaticSlot::Math2(op),
+        })
     }
 }
 
@@ -650,9 +640,7 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             }
         };
         let raw = obj.as_ptr();
-        if CanonicalBuiltins::is_obj(&self.canon.abs_fn, raw) {
-            Ok(StackSlot::Static(StaticSlot::Builtin(BuiltinKind::Abs)))
-        } else if let Some(b) = island::classify_builtin(raw) {
+        if let Some(b) = island::classify_builtin(&obj) {
             Ok(StackSlot::Static(StaticSlot::Builtin(b)))
         } else if CanonicalBuiltins::is_obj(&self.canon.math_mod, raw) {
             Ok(StackSlot::Static(StaticSlot::MathMod))
@@ -859,7 +847,7 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                                         watched_epochs: m_eps.clone(),
                                     }
                                 })?;
-                            let mslot = self.canon.math_slot(attr.as_ptr()).ok_or_else(|| {
+                            let mslot = self.canon.math_slot(&attr).ok_or_else(|| {
                                 LiftErr::UnsupportedGlobal {
                                     reason: "unsupported math attr".into(),
                                     watched_epochs: m_eps,

@@ -2,7 +2,7 @@
 //! Sole Rust FFI boundary over `c_island/v16_py_island.h`, binding all raw handles to `Python<'py>`.
 
 use std::cell::Cell;
-use std::ffi::{c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::marker::PhantomData;
 use std::mem::{MaybeUninit, offset_of, size_of};
 use std::ops::{Deref, DerefMut};
@@ -14,7 +14,7 @@ use pyo3::ffi;
 use pyo3::types::{PyDict, PyDictMethods, PyList};
 use pyo3::{Bound, PyAny, PyErr, PyResult, Python};
 use v16_codegen::{JitRuntime, LibmTable, MathStatus};
-use v16_ir::{BinaryOp, CmpPred, Math1};
+use v16_ir::{BinaryOp, CmpPred, Math1, Math2};
 
 type PyObj = ffi::PyObject;
 
@@ -243,6 +243,11 @@ unsafe extern "C" {
     ) -> u32;
     fn v16_eval_breaker_snapshot(eb: *mut *const usize, clean: *mut u64) -> c_int;
     fn v16_unbox_scalar(obj: *mut PyObj, bits: *mut u64) -> u32;
+    fn v16_module_method(
+        obj: *mut PyObj,
+        owner: *mut PyObj,
+        module: *const c_char,
+    ) -> *const c_char;
     fn v16_classify_builtin(obj: *mut PyObj) -> u32;
     fn v16_fn_get_vectorcall(f: *mut PyObj) -> VectorcallFn;
     fn v16_fn_stock_vectorcall() -> VectorcallFn;
@@ -791,13 +796,44 @@ pub fn unbox_scalar(obj: *mut PyObj) -> Option<PyScalar> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MathOp {
+    Unary(Math1),
+    Binary(Math2),
+}
+
+pub fn classify_math(obj: &Bound<'_, PyAny>, owner: &pyo3::Py<PyAny>) -> Option<MathOp> {
+    // SAFETY: Both objects are pinned; the returned name belongs to the immutable
+    // method definition held by obj. No borrowed Python reference escapes.
+    let name = unsafe {
+        let name = v16_module_method(obj.as_ptr(), owner.as_ptr(), c"math".as_ptr());
+        if name.is_null() {
+            return None;
+        }
+        CStr::from_ptr(name).to_str().ok()?
+    };
+    Math1::ALL
+        .iter()
+        .find(|op| op.name() == name)
+        .copied()
+        .map(MathOp::Unary)
+        .or_else(|| {
+            Math2::ALL
+                .iter()
+                .find(|op| op.name() == name)
+                .copied()
+                .map(MathOp::Binary)
+        })
+}
+
 #[inline]
-pub fn classify_builtin(obj: *mut PyObj) -> Option<BuiltinKind> {
-    // SAFETY: Pure pointer identity checks against immortal builtin type objects.
-    match unsafe { v16_classify_builtin(obj) } {
+pub fn classify_builtin(obj: &Bound<'_, PyAny>) -> Option<BuiltinKind> {
+    // SAFETY: Bound pins the callable and its defining module throughout the check.
+    match unsafe { v16_classify_builtin(obj.as_ptr()) } {
         1 => Some(BuiltinKind::Range),
         2 => Some(BuiltinKind::Int),
         3 => Some(BuiltinKind::Float),
+        4 => Some(BuiltinKind::Abs),
         _ => None,
     }
 }

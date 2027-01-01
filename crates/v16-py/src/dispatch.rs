@@ -27,8 +27,8 @@ use v16_ir::{
 use crate::ffi_guard;
 use crate::island::{self, DictKeyKind, PyScalar, V16Mutex, VectorcallFn, assert_unlocked};
 use crate::lifter::{
-    CanonicalBuiltins, LiftErr, LiftedFn, MATH1_OPS, MATH2_OPS, RetKind, WatchFn, WatchedEpoch,
-    is_scalar_candidate, lift_function,
+    CanonicalBuiltins, LiftErr, LiftedFn, RetKind, WatchFn, WatchedEpoch, is_scalar_candidate,
+    lift_function,
 };
 
 const PY_VECTORCALL_ARGUMENTS_OFFSET: usize = 1usize << (usize::BITS - 1);
@@ -730,29 +730,19 @@ fn ensure_canon(py: Python<'_>) -> &'static CanonicalBuiltins {
     }
     assert_unlocked();
     let mut cb = CanonicalBuiltins::default();
-    if let Ok(b) = py.import("builtins") {
-        cb.abs_fn = b.getattr("abs").ok().map(Bound::unbind);
-        if let Ok(fl) = b.getattr("float") {
-            if let Ok(fd) = fl.getattr("__dict__") {
-                cb.float_fromhex_desc = fd.get_item("fromhex").ok().map(Bound::unbind);
-                cb.float_dict = b
-                    .getattr("dict")
-                    .and_then(|d| d.call1((&fd,)))
-                    .ok()
-                    .map(Bound::unbind);
-            }
-            cb.float_fromhex_fn = fl.getattr("fromhex").ok().map(Bound::unbind);
-            cb.float_type = Some(fl.unbind());
-        }
+    let fl = py.get_type::<pyo3::types::PyFloat>();
+    if let Ok(fd) = fl.getattr("__dict__") {
+        cb.float_fromhex_desc = fd.get_item("fromhex").ok().map(Bound::unbind);
+        cb.float_dict = py
+            .get_type::<PyDict>()
+            .call1((&fd,))
+            .ok()
+            .map(Bound::unbind);
     }
+    cb.float_fromhex_fn = fl.getattr("fromhex").ok().map(Bound::unbind);
+    cb.float_type = Some(fl.into_any().unbind());
     if let Ok(m) = py.import("math") {
-        cb.math_dict = m.getattr("__dict__").ok().map(Bound::unbind);
-        for (i, op) in MATH1_OPS.iter().enumerate() {
-            cb.math1_funcs[i] = m.getattr(op.name()).ok().map(Bound::unbind);
-        }
-        for (i, op) in MATH2_OPS.iter().enumerate() {
-            cb.math2_funcs[i] = m.getattr(op.name()).ok().map(Bound::unbind);
-        }
+        cb.math_dict = Some(m.dict().into_any().unbind());
         cb.math_mod = Some(m.unbind().into_any());
     }
     eng.canon.get_or_init(|| cb)
