@@ -127,7 +127,8 @@ class TestLifecycleUaf(unittest.TestCase):
                 i += 1
             return i
 
-        arg = int("4000000")
+        # Keep the native window longer than a coalesced timer tick on CI.
+        arg = int("32000000")
         spin(32)
         assert_native_witness(self, _V16.inspect(spin))
         samples = []
@@ -208,7 +209,7 @@ class TestLifecycleUaf(unittest.TestCase):
 
                 prev = signal.signal(signal.SIGALRM, interrupt)
                 prev_profile = sys.getprofile()
-                n = 4_000_000
+                n = 32_000_000
                 try:
                     signal.setitimer(signal.ITIMER_REAL, 0.001)
                     try:
