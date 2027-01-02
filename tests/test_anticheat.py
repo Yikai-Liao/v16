@@ -436,6 +436,15 @@ class TestAntiCheatGates(unittest.TestCase):
                 "    return acc\n",
                 (32,),
             ),
+            (
+                f"p_guard_{secrets.token_hex(4)}",
+                "def {name}(n, step):\n"
+                "    acc = 0\n"
+                "    for i in range(0, n, step):\n"
+                "        acc += i\n"
+                "    return acc\n",
+                (32, 2),
+            ),
         ]
         emitted: set[str] = set()
         for name, tmpl, sample_args in probes:

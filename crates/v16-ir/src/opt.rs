@@ -65,7 +65,10 @@ fn fold_eval(
         _ => None,
     };
     match op {
-        PrimOp::Param { .. } | PrimOp::Constant { .. } | PrimOp::SafepointPoll {} => None,
+        PrimOp::Param { .. }
+        | PrimOp::Constant { .. }
+        | PrimOp::Guard { .. }
+        | PrimOp::SafepointPoll {} => None,
         PrimOp::Unary { op, val } => eval_unary(op, cs[val]?.to_val()).map(|x| Ok(val_c(x))),
         PrimOp::Cast { to, val } => eval_cast(cs[val]?.to_val(), to).map(|x| Ok(val_c(x))),
         PrimOp::Binary { op, lhs, rhs } => {
@@ -134,22 +137,6 @@ struct ElabCtx {
     stack: Vec<LoopFrame>,
 }
 
-fn deopt_reason(g: &PrimGraph, b: BlockId) -> Option<u32> {
-    let Terminator::Deopt { reason } = g.blocks[b].term else {
-        return None;
-    };
-    (g.blocks[b].params.is_empty() && g.blocks[b].insts.is_empty()).then_some(reason)
-}
-
-fn mark_outer(stack: &mut [LoopFrame], k: usize, new_bb: BlockId) {
-    let h = stack[k].header;
-    for outer in stack.iter_mut().take(k) {
-        if outer.body.contains(h) {
-            outer.body.insert(new_bb);
-        }
-    }
-}
-
 impl ElabCtx {
     fn dominates(&self, d: BlockId, mut u: BlockId) -> bool {
         while u != d {
@@ -164,13 +151,8 @@ impl ElabCtx {
         true
     }
 
-    fn ph_idom_target(&self, k: usize) -> Option<BlockId> {
-        let h = self.stack[k].header;
-        self.stack[k].ph.or(self.idom[h])
-    }
-
     fn inv_for(&self, k: usize, op: PrimOp) -> bool {
-        let Some(ph_dom) = self.ph_idom_target(k) else {
+        let Some(ph_dom) = self.stack[k].ph.or(self.idom[self.stack[k].header]) else {
             return false;
         };
         let body = &self.stack[k].body;
@@ -214,7 +196,11 @@ impl ElabCtx {
             g.blocks[ph].term = Terminator::Jump { target: h, args };
             self.idom[ph] = self.idom[h];
             self.idom[h] = Some(ph);
-            mark_outer(&mut self.stack, k, ph);
+            for outer in self.stack.iter_mut().take(k) {
+                if outer.body.contains(h) {
+                    outer.body.insert(ph);
+                }
+            }
             ph
         };
         self.stack[k].ph = Some(ph);
@@ -304,6 +290,17 @@ impl ElabCtx {
                     }
                 }
             }
+            if self.mode & FOLD != 0
+                && let PrimOp::Guard { cond, reason } = op
+                && let Some(ConstVal::Bool(b)) = self.cs[cond]
+            {
+                self.changed = true;
+                if b {
+                    continue;
+                }
+                g.blocks[bb].term = Terminator::Deopt { reason };
+                break;
+            }
             if !is_pure_in_ctx(g, &self.cs, op) && self.mode & LICM != 0 {
                 let mut hoisted = false;
                 for k in 0..self.stack.len() {
@@ -359,74 +356,21 @@ impl ElabCtx {
             }
         }
         if self.mode & LICM != 0 {
-            for k in 0..self.stack.len() {
-                if self.stack[k].prefix_bb != Some(bb) {
-                    continue;
+            let next = match g.blocks[bb].term {
+                Terminator::Jump { target, .. } => Some(target),
+                Terminator::BranchIf { .. }
+                | Terminator::Return(_)
+                | Terminator::ReturnTuple(_)
+                | Terminator::Deopt { .. } => None,
+            };
+            for f in &mut self.stack {
+                if f.prefix_bb == Some(bb) {
+                    f.prefix_bb = next.filter(|&t| {
+                        f.body.contains(t)
+                            && t != f.header
+                            && self.preds[t.index()].iter().all(|&p| p == bb.index())
+                    });
                 }
-                let next = match g.blocks[bb].term.clone() {
-                    Terminator::Jump { target, .. } => Some(target),
-                    Terminator::BranchIf {
-                        cond,
-                        then_bb,
-                        then_args,
-                        else_bb,
-                        else_args,
-                    } if self.ph_idom_target(k).is_some_and(|ph_dom| {
-                        self.def_b[resolve(&self.rep, cond)].is_some_and(|d| {
-                            !self.stack[k].body.contains(d) && self.dominates(d, ph_dom)
-                        })
-                    }) =>
-                    {
-                        let pair = deopt_reason(g, else_bb)
-                            .map(|r| (false, r, then_bb, then_args))
-                            .or_else(|| {
-                                deopt_reason(g, then_bb).map(|r| (true, r, else_bb, else_args))
-                            });
-                        pair.map(|(on_t, r, sbb, sargs)| {
-                            let p = self.get_ph(g, k);
-                            let old = std::mem::replace(
-                                &mut g.blocks[p].term,
-                                Terminator::Deopt { reason: 0 },
-                            );
-                            let (nph, db) = (g.add_block(), g.add_block());
-                            g.blocks[nph].term = old;
-                            g.blocks[db].term = Terminator::Deopt { reason: r };
-                            self.idom[nph] = Some(p);
-                            self.idom[db] = Some(p);
-                            let h = self.stack[k].header;
-                            if self.idom[h] == Some(p) {
-                                self.idom[h] = Some(nph);
-                            }
-                            let (t_bb, e_bb) = if on_t { (db, nph) } else { (nph, db) };
-                            let rc = resolve(&self.rep, cond);
-                            g.blocks[p].term = Terminator::BranchIf {
-                                cond: rc,
-                                then_bb: t_bb,
-                                then_args: vec![],
-                                else_bb: e_bb,
-                                else_args: vec![],
-                            };
-                            g.blocks[bb].term = Terminator::Jump {
-                                target: sbb,
-                                args: sargs,
-                            };
-                            self.stack[k].ph = Some(nph);
-                            mark_outer(&mut self.stack, k, nph);
-                            self.guards += 1;
-                            self.changed = true;
-                            sbb
-                        })
-                    }
-                    Terminator::BranchIf { .. }
-                    | Terminator::Return(_)
-                    | Terminator::ReturnTuple(_)
-                    | Terminator::Deopt { .. } => None,
-                };
-                self.stack[k].prefix_bb = next.filter(|&t| {
-                    self.stack[k].body.contains(t)
-                        && t != self.stack[k].header
-                        && self.preds[t.index()].iter().all(|&p| p == bb.index())
-                });
             }
         }
         undo

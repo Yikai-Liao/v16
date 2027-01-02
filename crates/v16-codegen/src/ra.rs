@@ -38,6 +38,10 @@ pub enum RaInst {
         then_bb: usize,
         else_bb: usize,
     },
+    Guard {
+        cmp: Option<BranchCmp>,
+        node: u32,
+    },
     Return,
     Deopt,
 }
@@ -45,6 +49,7 @@ pub enum RaInst {
 impl RaInst {
     pub(crate) fn node(self) -> Option<u32> {
         if let Self::Op { node, .. }
+        | Self::Guard { node, .. }
         | Self::Branch {
             cmp: Some(BranchCmp { node, .. }),
             ..
@@ -182,6 +187,7 @@ fn fold_i64_imm<I: TargetIsa>(
         | PrimOp::Constant { .. }
         | PrimOp::Unary { .. }
         | PrimOp::Cast { .. }
+        | PrimOp::Guard { .. }
         | PrimOp::SafepointPoll { .. } => return (u0, u1, None, false),
     };
     let fit = |v: Option<ValueId>| {
@@ -195,6 +201,42 @@ fn fold_i64_imm<I: TargetIsa>(
         return (u1, None, Some(c), true);
     }
     (u0, u1, None, false)
+}
+
+fn make_fused_cmp<I: TargetIsa>(
+    graph: &PrimGraph,
+    cmp_iid: v16_ir::InstId,
+    uses: &[usize],
+    consts: &[Option<i64>],
+    vr: impl Fn(ValueId) -> VReg,
+) -> Option<(BranchCmp, Vec<Operand>)> {
+    let ci = &graph.insts[cmp_iid];
+    let PrimOp::Compare { pred, .. } = ci.op else {
+        return None;
+    };
+    let (cond, ValType::Bool) = ci.result? else {
+        return None;
+    };
+    if uses[cond.index()] != 1 {
+        return None;
+    }
+    let op_ty = op_operand_type(graph, ci.op, ci.result);
+    let (u0, u1, imm, flipped) = fold_i64_imm::<I>(ci.op, op_ty, consts);
+    let pred = if flipped { flip_pred(pred) } else { pred };
+    let ops = [u0, u1]
+        .into_iter()
+        .flatten()
+        .map(|u| Operand::reg_use(vr(u)))
+        .collect();
+    Some((
+        BranchCmp {
+            pred,
+            op_ty,
+            node: cmp_iid.as_u32(),
+            imm,
+        },
+        ops,
+    ))
 }
 
 impl RaFunc {
@@ -269,16 +311,45 @@ impl RaFunc {
             let (bi, start) = (bid.index(), insts.len());
             let fused_cmp = match (&blk.term, blk.insts.last()) {
                 (Terminator::BranchIf { cond, .. }, Some(&iid)) => {
-                    let ci = &graph.insts[iid];
-                    matches!(ci.op, PrimOp::Compare { .. })
-                        && ci.result == Some((*cond, ValType::Bool))
+                    graph.insts[iid].result == Some((*cond, ValType::Bool))
+                        && matches!(graph.insts[iid].op, PrimOp::Compare { .. })
                         && uses[cond.index()] == 1
                 }
                 _ => false,
             };
-            for &iid in &blk.insts[..blk.insts.len() - usize::from(fused_cmp)] {
+            let end = blk.insts.len() - usize::from(fused_cmp);
+            let mut idx = 0;
+            while idx < end {
+                let iid = blk.insts[idx];
                 let inst = &graph.insts[iid];
                 let op = inst.op;
+                if let Some(&gid) = blk.insts[..end].get(idx + 1)
+                    && let PrimOp::Guard { cond: gc, .. } = graph.insts[gid].op
+                    && inst.result == Some((gc, ValType::Bool))
+                    && let Some((bc, ops)) = make_fused_cmp::<I>(graph, iid, &uses, &consts, vr)
+                {
+                    let guard = RaInst::Guard {
+                        cmp: Some(bc),
+                        node: iid.as_u32(),
+                    };
+                    push(&mut insts, guard, ops, PRegSet::empty());
+                    idx += 2;
+                    continue;
+                }
+                idx += 1;
+                if let PrimOp::Guard { cond, .. } = op {
+                    let guard = RaInst::Guard {
+                        cmp: None,
+                        node: iid.as_u32(),
+                    };
+                    push(
+                        &mut insts,
+                        guard,
+                        vec![Operand::reg_use(vr(cond))],
+                        PRegSet::empty(),
+                    );
+                    continue;
+                }
                 if matches!(op, PrimOp::Constant { .. })
                     && inst.result.is_some_and(|(d, _)| rem_uses[d.index()] == 0)
                 {
@@ -379,26 +450,10 @@ impl RaFunc {
                     blocks[bi].edge_args.extend([t_args, e_args]);
                     let (cmp, ops) = if fused_cmp
                         && let Some(&cmp_iid) = blk.insts.last()
-                        && let PrimOp::Compare { pred, .. } = graph.insts[cmp_iid].op
+                        && let Some((bc, ops)) =
+                            make_fused_cmp::<I>(graph, cmp_iid, &uses, &consts, vr)
                     {
-                        let ci = &graph.insts[cmp_iid];
-                        let op_ty = op_operand_type(graph, ci.op, ci.result);
-                        let (u0, u1, imm, flipped) = fold_i64_imm::<I>(ci.op, op_ty, &consts);
-                        let pred = if flipped { flip_pred(pred) } else { pred };
-                        let ops = [u0, u1]
-                            .into_iter()
-                            .flatten()
-                            .map(|u| Operand::reg_use(vr(u)))
-                            .collect();
-                        (
-                            Some(BranchCmp {
-                                pred,
-                                op_ty,
-                                node: cmp_iid.as_u32(),
-                                imm,
-                            }),
-                            ops,
-                        )
+                        (Some(bc), ops)
                     } else {
                         (None, vec![Operand::reg_use(vr(*cond))])
                     };

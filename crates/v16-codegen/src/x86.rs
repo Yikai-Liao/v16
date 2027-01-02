@@ -20,8 +20,8 @@ use crate::abi::{
 };
 use crate::isa::{CodegenError, EmitOutput, TargetArch, TargetIsa, finish_emit};
 use crate::ra::{
-    BranchPlan, RaFunc, RaInst, branch_plan, compute_layout, invert_pred, preg_set, preg_sets,
-    used_callee_saves,
+    BranchCmp, BranchPlan, RaFunc, RaInst, branch_plan, compute_layout, invert_pred, preg_set,
+    preg_sets, used_callee_saves,
 };
 
 const RT_REG_HW: u8 = 15;
@@ -278,6 +278,30 @@ impl X86Emit<'_> {
         base
     }
 
+    fn emit_cond_branch(
+        &mut self,
+        cmp: Option<BranchCmp>,
+        a: &[Allocation],
+        is_else: bool,
+        tgt: Label,
+    ) {
+        match cmp {
+            None => {
+                let r = i_reg(a[0]);
+                self.asm.test(r, r);
+                self.jcc_i(if is_else { CmpPred::Eq } else { CmpPred::Ne }, tgt);
+            }
+            Some(c) if c.op_ty == ValType::I64 => {
+                self.cmp_i(a[0], a.get(1).copied(), c.imm);
+                self.jcc_i(if is_else { invert_pred(c.pred) } else { c.pred }, tgt);
+            }
+            Some(c) => {
+                let base = self.emit_f_cmp(c.pred, a[0], a[1]);
+                self.emit_f_branch(if is_else { invert_pred(base) } else { base }, tgt);
+            }
+        }
+    }
+
     fn emit_inst(&mut self, inst: RaInst, a: &[Allocation], next_bb: Option<usize>) {
         match inst {
             RaInst::Jump(t) => {
@@ -299,25 +323,12 @@ impl X86Emit<'_> {
                         (false, self.labels[target], fallback.map(|b| self.labels[b]))
                     }
                 };
-                match cmp {
-                    None => {
-                        let r = i_reg(a[0]);
-                        self.asm.test(r, r);
-                        self.jcc_i(if is_else { CmpPred::Eq } else { CmpPred::Ne }, tgt);
-                    }
-                    Some(c) if c.op_ty == ValType::I64 => {
-                        self.cmp_i(a[0], a.get(1).copied(), c.imm);
-                        self.jcc_i(if is_else { invert_pred(c.pred) } else { c.pred }, tgt);
-                    }
-                    Some(c) => {
-                        let base = self.emit_f_cmp(c.pred, a[0], a[1]);
-                        self.emit_f_branch(if is_else { invert_pred(base) } else { base }, tgt);
-                    }
-                }
+                self.emit_cond_branch(cmp, a, is_else, tgt);
                 if let Some(fb_lbl) = fb {
                     self.asm.jmp(fb_lbl);
                 }
             }
+            RaInst::Guard { cmp, .. } => self.emit_cond_branch(cmp, a, true, self.deopt_lbl),
             RaInst::Return => {
                 self.asm.mov(R11, self.rbp(24));
                 for (idx, &al) in a.iter().enumerate() {
@@ -355,6 +366,7 @@ impl X86Emit<'_> {
                 PrimOp::Binary { op: bop, .. } => self.emit_binary(bop, op_ty, imm, a),
                 PrimOp::Compare { pred, .. } => self.emit_compare(pred, op_ty, imm, a),
                 PrimOp::Cast { to, .. } => self.emit_cast(op_ty, to, a),
+                PrimOp::Guard { .. } => unreachable!("lowered via RaInst::Guard"),
                 PrimOp::SafepointPoll {} => {
                     let rt = gpq(u32::from(RT_REG_HW));
                     self.asm.mov(R11, qword_ptr(rt, RT_EVAL_BREAKER_PTR_OFF));

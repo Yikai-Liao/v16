@@ -184,6 +184,7 @@ pub trait TargetIsa {
             | PrimOp::Unary { .. }
             | PrimOp::Compare { .. }
             | PrimOp::Cast { .. }
+            | PrimOp::Guard { .. }
             | PrimOp::SafepointPoll {} => false,
         }
     }

@@ -535,10 +535,7 @@ fn licm_hoists_guards_with_barriers() {
     let z = g.const_i64(e, 0);
     let one = g.const_i64(e, 1);
     let hdr = g.add_block();
-    let g2_bb = g.add_block();
     let body = g.add_block();
-    let d1 = g.add_block();
-    let d2 = g.add_block();
     let exit = g.add_block();
     let i = g.add_block_param(hdr, ValType::I64);
     g.set_term(
@@ -548,32 +545,18 @@ fn licm_hoists_guards_with_barriers() {
             args: vec![z],
         },
     );
-    // Pure invariant op + invariant guard (else=deopt, reason=7)
+    // Two chained inline invariant guards (reasons 7 and 9)
     let inv_cmp1 = g.compare(hdr, CmpPred::Ne, x, z);
+    g.guard(hdr, inv_cmp1, 7);
+    let inv_cmp2 = g.compare(hdr, CmpPred::Ne, y, z);
+    g.guard(hdr, inv_cmp2, 9);
     g.set_term(
         hdr,
-        Terminator::BranchIf {
-            cond: inv_cmp1,
-            then_bb: g2_bb,
-            then_args: vec![],
-            else_bb: d1,
-            else_args: vec![],
+        Terminator::Jump {
+            target: body,
+            args: vec![],
         },
     );
-    g.set_term(d1, Terminator::Deopt { reason: 7 });
-    // Second guard with reversed polarity (then=deopt, reason=9)
-    let inv_cmp2 = g.compare(g2_bb, CmpPred::Eq, y, z);
-    g.set_term(
-        g2_bb,
-        Terminator::BranchIf {
-            cond: inv_cmp2,
-            then_bb: d2,
-            then_args: vec![],
-            else_bb: body,
-            else_args: vec![],
-        },
-    );
-    g.set_term(d2, Terminator::Deopt { reason: 9 });
     let ni = g.binary(body, BinaryOp::Add, i, one);
     let cont = g.compare(body, CmpPred::Lt, ni, n);
     g.set_term(
@@ -683,7 +666,6 @@ fn licm_hoists_guards_with_barriers() {
     let so = sg.const_i64(se, 1);
     let shdr = sg.add_block();
     let sbody = sg.add_block();
-    let sd = sg.add_block();
     let sexit = sg.add_block();
     let si = sg.add_block_param(shdr, ValType::I64);
     sg.set_term(
@@ -695,17 +677,14 @@ fn licm_hoists_guards_with_barriers() {
     );
     sg.safepoint(shdr);
     let sc = sg.compare(shdr, CmpPred::Ne, sx, sz);
+    sg.guard(shdr, sc, 5);
     sg.set_term(
         shdr,
-        Terminator::BranchIf {
-            cond: sc,
-            then_bb: sbody,
-            then_args: vec![],
-            else_bb: sd,
-            else_args: vec![],
+        Terminator::Jump {
+            target: sbody,
+            args: vec![],
         },
     );
-    sg.set_term(sd, Terminator::Deopt { reason: 5 });
     let sni = sg.binary(sbody, BinaryOp::Add, si, so);
     let slt = sg.compare(sbody, CmpPred::Lt, sni, sn);
     sg.set_term(
@@ -725,6 +704,48 @@ fn licm_hoists_guards_with_barriers() {
     let r_opt = eval_reference_checked(&sg, &[Val::I64(3), Val::I64(0)], 100, || true);
     assert_eq!(r_orig.unwrap_err(), EvalExit::Safepoint);
     assert_eq!(r_opt.unwrap_err(), EvalExit::Safepoint);
+}
+
+#[test]
+fn guard_constant_fold_and_dce() {
+    let mut g = PrimGraph::new_i64(2);
+    let (e, x, y) = (g.entry, g.param(g.entry, 0), g.param(g.entry, 1));
+    let t = g.const_bool(e, true);
+    g.guard(e, t, 3);
+    let c = g.compare(e, CmpPred::Ne, x, y);
+    g.guard(e, c, 4);
+    let sum = g.binary(e, BinaryOp::Add, x, y);
+    g.set_term(e, Terminator::Return(sum));
+    let orig = g.clone();
+    assert!(!dce(&mut g));
+    assert_eq!(g.op_names().iter().filter(|&&n| n == "Guard").count(), 2);
+    optimize_graph(&mut g);
+    assert_eq!(g.op_names().iter().filter(|&&n| n == "Guard").count(), 1);
+    verify_and_compare(
+        &orig,
+        &g,
+        &[
+            vec![Val::I64(2), Val::I64(3)],
+            vec![Val::I64(2), Val::I64(2)],
+        ],
+        32,
+    );
+
+    let mut gf = PrimGraph::new_i64(1);
+    let fe = gf.entry;
+    let fx = gf.param(fe, 0);
+    let f = gf.const_bool(fe, false);
+    gf.guard(fe, f, 11);
+    gf.safepoint(fe);
+    gf.set_term(fe, Terminator::Return(fx));
+    let forig = gf.clone();
+    optimize_graph(&mut gf);
+    assert!(!gf.op_names().contains(&"SafepointPoll"));
+    assert_eq!(
+        eval_reference(&gf, &[Val::I64(1)], 16).unwrap_err(),
+        EvalExit::Deopt(11)
+    );
+    verify_and_compare(&forig, &gf, &[vec![Val::I64(1)]], 16);
 }
 
 #[test]

@@ -105,13 +105,112 @@ fn wide_param_offset_encodes_on_both_isas() {
 }
 
 #[test]
+fn guard_dual_isa_fused_and_unfused() {
+    // 1. Fused i64 guard (single cmp + jcc, no setcc)
+    let mut gi = PrimGraph::new_i64(2);
+    let (e, x, y) = (gi.entry, gi.param(gi.entry, 0), gi.param(gi.entry, 1));
+    let ci = gi.compare(e, CmpPred::Lt, x, y);
+    gi.guard(e, ci, 1);
+    gi.set_term(e, Terminator::Return(x));
+    let xi = compile_graph(&gi, TargetArch::X86_64).expect("x86 i64 guard");
+    let ai = compile_graph(&gi, TargetArch::AArch64).expect("a64 i64 guard");
+    assert!(
+        xi.disasm().iter().any(|l| l.starts_with("jge")),
+        "{:?}",
+        xi.disasm()
+    );
+    assert!(
+        ai.disasm().iter().any(|l| l.starts_with("b.ge")),
+        "{:?}",
+        ai.disasm()
+    );
+    assert!(
+        xi.disasm().iter().all(|l| !l.starts_with("set")),
+        "{:?}",
+        xi.disasm()
+    );
+    assert!(
+        ai.disasm().iter().all(|l| !l.starts_with("cset")),
+        "{:?}",
+        ai.disasm()
+    );
+
+    // 2. Fused f64 guard (NaN must exit to deopt) + unfused bool guard
+    let mut gf = PrimGraph::new(vec![ValType::F64, ValType::F64, ValType::Bool]);
+    let fe = gf.entry;
+    let (a, b, flag) = (gf.param(fe, 0), gf.param(fe, 1), gf.param(fe, 2));
+    let cf = gf.compare(fe, CmpPred::Lt, a, b);
+    gf.guard(fe, cf, 2);
+    gf.guard(fe, flag, 3);
+    gf.set_term(fe, Terminator::Return(a));
+    let xf = compile_graph(&gf, TargetArch::X86_64).expect("x86 f64 guard");
+    let af = compile_graph(&gf, TargetArch::AArch64).expect("a64 f64 guard");
+    assert!(
+        xf.disasm().iter().any(|l| l.starts_with("ucomisd")),
+        "{:?}",
+        xf.disasm()
+    );
+    assert!(
+        xf.disasm().iter().any(|l| l.starts_with("jbe")),
+        "{:?}",
+        xf.disasm()
+    );
+    assert!(
+        af.disasm().iter().any(|l| l.starts_with("fcmp")),
+        "{:?}",
+        af.disasm()
+    );
+    assert!(
+        af.disasm().iter().any(|l| l.starts_with("b.pl")),
+        "{:?}",
+        af.disasm()
+    );
+    assert!(
+        af.disasm().iter().any(|l| l.starts_with("cbz")),
+        "{:?}",
+        af.disasm()
+    );
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        for (a, b) in [(3, 5), (5, 5), (9, 2)] {
+            assert_matches_ref(&gi, &[Val::I64(a), Val::I64(b)], 16);
+        }
+        for (a, b, fl) in [
+            (1.0, 2.0, true),
+            (f64::NAN, 2.0, true),
+            (2.0, 1.0, true),
+            (1.0, 2.0, false),
+        ] {
+            assert_matches_ref(&gf, &[Val::F64(a), Val::F64(b), Val::Bool(fl)], 16);
+        }
+    }
+}
+
+#[test]
 fn cmp_pred_and_basis_metadata() {
-    assert_eq!(PRIM_OP_NAMES.len(), 7);
+    assert_eq!(PRIM_OP_NAMES.len(), 8);
     assert_eq!(
         PrimOp::Param { index: 0 }.category(),
         OpCategory::ScalarAlgebra
     );
     assert!(PrimOp::Param { index: 0 }.is_pure());
+    assert_eq!(
+        PrimOp::Guard {
+            cond: v16_ir::ValueId::from_u32(0),
+            reason: 1
+        }
+        .category(),
+        OpCategory::Speculation
+    );
+    assert_eq!(
+        PrimOp::Guard {
+            cond: v16_ir::ValueId::from_u32(0),
+            reason: 1
+        }
+        .effect(),
+        OpEffect::MayDeopt
+    );
     assert_eq!(PrimOp::SafepointPoll {}.category(), OpCategory::Control);
     assert_eq!(PrimOp::SafepointPoll {}.effect(), OpEffect::MayDeopt);
 

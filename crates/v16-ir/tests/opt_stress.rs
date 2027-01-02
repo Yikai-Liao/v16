@@ -189,7 +189,6 @@ fn nested_loop_multibackedge_licm() {
     let z = sg.const_i64(e, 0);
     let one = sg.const_i64(e, 1);
     let h = sg.add_block();
-    let d = sg.add_block();
     let exit = sg.add_block();
     let i = sg.add_block_param(h, ValType::I64);
     sg.set_term(
@@ -200,18 +199,15 @@ fn nested_loop_multibackedge_licm() {
         },
     );
     let c = sg.compare(h, CmpPred::Ne, x, z);
+    sg.guard(h, c, 3);
     let body = sg.add_block();
     sg.set_term(
         h,
-        Terminator::BranchIf {
-            cond: c,
-            then_bb: body,
-            then_args: vec![],
-            else_bb: d,
-            else_args: vec![],
+        Terminator::Jump {
+            target: body,
+            args: vec![],
         },
     );
-    sg.set_term(d, Terminator::Deopt { reason: 3 });
     let ni = sg.binary(body, BinaryOp::Add, i, one);
     let cont = sg.compare(body, CmpPred::Lt, ni, n);
     let b2 = sg.add_block();
@@ -253,7 +249,6 @@ fn nested_loop_multibackedge_licm() {
     let no = ng.const_i64(ne, 1);
     let oh = ng.add_block();
     let ih = ng.add_block();
-    let id_bb = ng.add_block();
     let ibody = ng.add_block();
     let olatch = ng.add_block();
     let oexit = ng.add_block();
@@ -279,17 +274,14 @@ fn nested_loop_multibackedge_licm() {
     );
     let fz = ng.const_f64(ih, 0.0);
     let fg = ng.compare(ih, CmpPred::Ne, f, fz);
+    ng.guard(ih, fg, 5);
     ng.set_term(
         ih,
-        Terminator::BranchIf {
-            cond: fg,
-            then_bb: ibody,
-            then_args: vec![],
-            else_bb: id_bb,
-            else_args: vec![],
+        Terminator::Jump {
+            target: ibody,
+            args: vec![],
         },
     );
-    ng.set_term(id_bb, Terminator::Deopt { reason: 5 });
     let nii = ng.binary(ibody, BinaryOp::Add, ii, no);
     let ic = ng.compare(ibody, CmpPred::Lt, nii, in_n);
     ng.set_term(

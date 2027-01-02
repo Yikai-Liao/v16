@@ -112,11 +112,43 @@ fn purity_matches_deopt_free_ops() {
             ValType::F64,
             false,
         ),
+        (PrimOp::Guard { cond: v, reason: 1 }, ValType::Bool, false),
         (PrimOp::SafepointPoll {}, ValType::I64, false),
     ];
     for (op, ty, expected) in cases {
         assert_eq!(op.is_pure_for_operands(ty), expected, "{op:?} ({ty:?})");
     }
+}
+
+#[test]
+fn guard_type_and_purity() {
+    let mut g = PrimGraph::new_i64(1);
+    let x = g.param(g.entry, 0);
+    assert_eq!(
+        g.op_result_type(&PrimOp::Guard { cond: x, reason: 1 }),
+        Err("guard cond must be bool")
+    );
+    let c = g.const_bool(g.entry, true);
+    g.guard(g.entry, c, 7);
+    g.set_term(g.entry, Terminator::Return(x));
+    assert_eq!(verify_graph(&g), Ok(()));
+    assert_eq!(
+        eval_reference(&g, &[Val::I64(42)], 16)
+            .expect("ok")
+            .unwrap_single()
+            .to_bits(),
+        42
+    );
+    let mut gf = PrimGraph::new_i64(1);
+    let fx = gf.param(gf.entry, 0);
+    let f = gf.const_bool(gf.entry, false);
+    gf.guard(gf.entry, f, 9);
+    gf.set_term(gf.entry, Terminator::Return(fx));
+    assert_eq!(verify_graph(&gf), Ok(()));
+    assert_eq!(
+        eval_reference(&gf, &[Val::I64(42)], 16).unwrap_err(),
+        EvalExit::Deopt(9)
+    );
 }
 
 #[test]

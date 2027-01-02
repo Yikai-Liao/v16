@@ -20,7 +20,8 @@ use crate::abi::{
 };
 use crate::isa::{CodegenError, EmitOutput, TargetArch, TargetIsa, finish_emit};
 use crate::ra::{
-    BranchPlan, RaFunc, RaInst, branch_plan, compute_layout, preg_set, preg_sets, used_callee_saves,
+    BranchCmp, BranchPlan, RaFunc, RaInst, branch_plan, compute_layout, preg_set, preg_sets,
+    used_callee_saves,
 };
 
 const RT_REG_HW: u8 = 28;
@@ -289,6 +290,23 @@ impl<'a> A64Emit<'a> {
         }
     }
 
+    fn emit_cond_branch(
+        &mut self,
+        cmp: Option<BranchCmp>,
+        a: &[Allocation],
+        is_else: bool,
+        tgt: Label,
+    ) {
+        if let Some(c) = cmp {
+            let cond = self.emit_cmp_cond(c.pred, c.op_ty, c.imm, a);
+            self.bcond(if is_else { invert_cond(cond) } else { cond }, tgt);
+        } else if is_else {
+            self.asm.cbz(i_reg(a[0]), tgt);
+        } else {
+            self.asm.cbnz(i_reg(a[0]), tgt);
+        }
+    }
+
     fn emit_inst(
         &mut self,
         inst: RaInst,
@@ -318,18 +336,12 @@ impl<'a> A64Emit<'a> {
                         (false, self.labels[target], fallback.map(|b| self.labels[b]))
                     }
                 };
-                if let Some(c) = cmp {
-                    let cond = self.emit_cmp_cond(c.pred, c.op_ty, c.imm, a);
-                    self.bcond(if is_else { invert_cond(cond) } else { cond }, tgt);
-                } else if is_else {
-                    self.asm.cbz(i_reg(a[0]), tgt);
-                } else {
-                    self.asm.cbnz(i_reg(a[0]), tgt);
-                }
+                self.emit_cond_branch(cmp, a, is_else, tgt);
                 if let Some(fb_lbl) = fb {
                     self.asm.b(fb_lbl);
                 }
             }
+            RaInst::Guard { cmp, .. } => self.emit_cond_branch(cmp, a, true, self.deopt_lbl),
             RaInst::Return => {
                 self.sp_mem(true, x17, self.spill_bytes + 16, x16);
                 for (idx, &al) in a.iter().enumerate() {
@@ -388,6 +400,7 @@ impl<'a> A64Emit<'a> {
                     self.asm.cset(i_reg(a[0]), imm(cond as i64));
                 }
                 PrimOp::Cast { to, .. } => self.emit_cast(op_ty, to, a),
+                PrimOp::Guard { .. } => unreachable!("lowered via RaInst::Guard"),
                 PrimOp::SafepointPoll {} => {
                     let rt = x(u32::from(RT_REG_HW));
                     self.asm.ldr(x16, ptr(rt, RT_EVAL_BREAKER_PTR_OFF));

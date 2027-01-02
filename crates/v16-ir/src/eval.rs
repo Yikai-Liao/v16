@@ -85,6 +85,12 @@ pub fn eval_reference_checked(
                 PrimOp::Cast { to, val } => {
                     Some(eval_cast(get(&vals, val), to).ok_or(EvalExit::Deopt(1))?)
                 }
+                PrimOp::Guard { cond, reason } => {
+                    if !matches!(get(&vals, cond), Val::Bool(true)) {
+                        return Err(EvalExit::Deopt(reason));
+                    }
+                    None
+                }
                 PrimOp::SafepointPoll {} => {
                     if poll_trip() {
                         return Err(EvalExit::Safepoint);
