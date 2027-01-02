@@ -241,7 +241,7 @@ def _run_scenarios(use_jit: bool) -> dict[str, Any]:
     def _run_difflib() -> Any:
         sm = difflib.SequenceMatcher(None, "alpha_beta_gamma_123", "alpha_delta_gamma_123")
         ud = list(difflib.unified_diff(["a\n", "b\n", "c\n"], ["a\n", "x\n", "c\n"], lineterm=""))
-        return (round(sm.ratio(), 6), len(sm.get_matching_blocks()), ud)
+        return (sm.ratio(), len(sm.get_matching_blocks()), ud)
 
     def _run_fractions() -> Any:
         f1 = fractions.Fraction(355, 113)

@@ -419,6 +419,7 @@ class TestLifecycleUaf(unittest.TestCase):
             ns.clear()
         gc.collect()
         m0 = _V16.debug.memory_report()
+        inv0 = _V16.stats()["watcher_invalidations"]
         v0 = maps_stats()
 
         for idx in range(2000):
@@ -427,6 +428,8 @@ class TestLifecycleUaf(unittest.TestCase):
             fn = ns[f"vma_{idx}"]
             self.assertEqual(fn(3, 5), 8 ^ idx)
             self.assertEqual(fn(3, 5), 8 ^ idx)
+            if idx % 250 == 0:
+                assert_native_witness(self, _V16.inspect(fn), min_calls=1, label=f"vma_{idx}")
             ns["K"] = idx + 7
             self.assertEqual(fn(3, 5), 8 ^ (idx + 7))
             del fn
@@ -435,6 +438,8 @@ class TestLifecycleUaf(unittest.TestCase):
                 gc.collect()
         gc.collect()
         m1 = _V16.debug.memory_report()
+        inv1 = _V16.stats()["watcher_invalidations"]
+        self.assertGreaterEqual(inv1 - inv0, 1900, (inv0, inv1))
         self.assertLessEqual(m1["active_units"], m0["active_units"] + 4, (m0, m1))
         self.assertLessEqual(m1["live_syms"], m0["live_syms"] + 4, (m0, m1))
         self.assertLessEqual(m1["tracked_functions"], m0["tracked_functions"] + 4, (m0, m1))
@@ -471,6 +476,7 @@ class TestLifecycleUaf(unittest.TestCase):
                 faulthandler.dump_traceback(file=w_fd, all_threads=False)
 
             signal.signal(signal.SIGALRM, on_alrm)
+            pre_sig = _V16.inspect(unwind_spin)
             for _ in range(8):
                 signal.setitimer(signal.ITIMER_REAL, 0.001)
                 got = unwind_spin(n_iters, bias_val)
@@ -478,6 +484,7 @@ class TestLifecycleUaf(unittest.TestCase):
                 self.assertEqual(got, expected)
                 if fired[0] > 0:
                     break
+            post_sig = _V16.inspect(unwind_spin)
             os.close(w_fd)
             w_fd = -1
             tb_text = os.read(r_fd, 65536).decode("utf-8", "replace")
@@ -489,6 +496,15 @@ class TestLifecycleUaf(unittest.TestCase):
             os.close(r_fd)
 
         self.assertGreater(fired[0], 0, "SIGALRM never fired inside unwind_spin")
+        pre_hits = int(pre_sig.get("compile_metrics", {}).get("cutpoint_hits", 0))
+        post_hits = int(post_sig.get("compile_metrics", {}).get("cutpoint_hits", 0))
+        self.assertGreater(post_hits, pre_hits, f"expected SafepointPoll cutpoint exit: {pre_sig} -> {post_sig}")
+        sig_delta = (
+            (post_sig["native_ok_returns"] - pre_sig["native_ok_returns"])
+            + (post_sig["stock_fallbacks"] - pre_sig["stock_fallbacks"])
+            + (post_sig["deopt_exits"] - pre_sig["deopt_exits"])
+        )
+        self.assertGreaterEqual(sig_delta, 1, (pre_sig, post_sig))
         self.assertEqual(sys.getrefcount(bias_val), rc0)
         self.assertIn("unwind_spin", tb_text, tb_text)
 
@@ -610,6 +626,9 @@ class TestLifecycleUaf(unittest.TestCase):
             "    return x * 2 + 1\n"
             "for _ in range(3):\n"
             "    assert fin_hot(4) == 9\n"
+            "info = v16.inspect(fin_hot)\n"
+            "assert info['compiled'] is True and info['native_ok_returns'] > 0 "
+            "and info['stock_fallbacks'] == 0 and info['deopt_exits'] == 0, info\n"
             "class _Fin:\n"
             "    def __del__(self):\n"
             "        assert fin_hot(7) == 15\n"
