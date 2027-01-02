@@ -344,13 +344,19 @@ class _AstGen:
             )
         return tuple(self.rng.choice(INT_BOUNDARY + FLOAT_BOUNDARY + BOOL_BOUNDARY) if nasty else self.rng.choice((-3, 2, 5, -1.5, 2.5, True, False)) for _ in range(n))
 
-    def _is_none_guard(self, arg: str, profile: str) -> ast.If:
+    def _is_none_guard(self, arg: str, profile: str, body_after: list[ast.stmt] | None = None) -> ast.If:
         fallback = ast.Constant(value=0.0 if profile == "float" else -1)
         if self._shape_rng.random() < 0.5:
             return ast.If(
                 test=ast.Compare(left=self._name(arg), ops=[ast.Is()], comparators=[ast.Constant(value=None)]),
                 body=[ast.Return(value=fallback)],
                 orelse=[],
+            )
+        if body_after is not None:
+            return ast.If(
+                test=ast.Compare(left=self._name(arg), ops=[ast.IsNot()], comparators=[ast.Constant(value=None)]),
+                body=body_after,
+                orelse=[ast.Return(value=fallback)],
             )
         pass_val = ast.UnaryOp(op=ast.USub(), operand=self._name(arg)) if profile != "mixed" else self._name(arg)
         return ast.If(
@@ -411,17 +417,19 @@ class _AstGen:
         elif shape_roll < 0.20:
             early = self._early_ret_shape(arg_names[0], profile)
             if profile == "mixed":
-                body.insert(0, self._is_none_guard(arg_names[0], profile))
                 calls.append(("nasty", (None,) + primary[1:]))
-            body.insert(1 if profile == "mixed" else 0, early)
+                guard = self._is_none_guard(arg_names[0], profile, body_after=[early, *body])
+                body = [guard] if any(isinstance(op, ast.IsNot) for op in guard.test.ops) else [guard, early, *body]
+            else:
+                body.insert(0, early)
         elif shape_roll < 0.30:
             early_ret = self._shape_rng.random() < 0.5
             chain = self._multiway_if_stmt(arg_names[0], locals_pool[0], profile, early_ret=early_ret)
-            # Keep `is None` guard ahead of comparisons when `None` is injected.
+            # Keep `is None` / `is not None` guard ahead of comparisons while keeping the chain reachable.
             if profile == "mixed":
-                body.insert(0, self._is_none_guard(arg_names[0], profile))
                 calls.append(("nasty", (None,) + primary[1:]))
-                body.insert(1, chain)
+                guard = self._is_none_guard(arg_names[0], profile, body_after=[chain, *body])
+                body = [guard] if any(isinstance(op, ast.IsNot) for op in guard.test.ops) else [guard, chain, *body]
             else:
                 body.insert(len(locals_pool), chain)
         fn = ast.FunctionDef(name=fn_name, args=ast.arguments(posonlyargs=[], args=[ast.arg(arg=a) for a in arg_names], kwonlyargs=[], kw_defaults=[], defaults=[]), body=body, decorator_list=[], returns=None, type_comment=None)
@@ -1925,28 +1933,116 @@ class DiffFuzzerTests(unittest.TestCase):
             self.assertIsNone(mismatch, f"hostile case #{idx} diverged: {mismatch}")
 
     def test_gen_is_none_and_multiway_if(self) -> None:
-        """_AstGen emits is/is not None, None args, early branch returns, and >=5-way if/elif."""
-        saw_is = saw_is_not = saw_none_arg = saw_early_ret = saw_5way = False
+        """_AstGen emits reachable is/is not None guards, early branch returns, and >=5-way if/elif."""
+        def run_traced(fn_node: ast.FunctionDef, args: tuple[Any, ...]) -> tuple[Any, set[int]]:
+            src = ast.unparse(fn_node)
+            ns: dict[str, Any] = {"math": math}
+            exec(compile(src, "<shape_probe>", "exec"), ns)
+            fn = ns[fn_node.name]
+            hit_lines: set[int] = set()
+            prev = sys.gettrace()
+
+            def tracer(frame: Any, event: str, _arg: Any) -> Any:
+                if event == "line" and frame.f_code is fn.__code__:
+                    hit_lines.add(frame.f_lineno)
+                return tracer
+
+            sys.settrace(tracer)
+            try:
+                res = fn(*args)
+            finally:
+                sys.settrace(prev)
+            return res, hit_lines
+
+        saw_is = saw_is_not = saw_none_arg = saw_early_ret_hit = saw_5way_hit = False
         for idx in range(128):
-            fn, calls, _, _ = _generate_case(DEFAULT_SEED, idx)
+            fn, calls, _, profile = _generate_case(DEFAULT_SEED, idx)
+            ast.fix_missing_locations(fn)
+            fn = ast.parse(ast.unparse(fn)).body[0]
+            assert isinstance(fn, ast.FunctionDef)
+            early_lines: set[int] = set()
+            chain_lines: set[int] = set()
+            has_is_not = False
             for node in ast.walk(fn):
                 if isinstance(node, ast.Compare) and any(isinstance(c, ast.Constant) and c.value is None for c in node.comparators):
                     saw_is |= any(isinstance(op, ast.Is) for op in node.ops)
-                    saw_is_not |= any(isinstance(op, ast.IsNot) for op in node.ops)
+                    if any(isinstance(op, ast.IsNot) for op in node.ops):
+                        saw_is_not = True
+                        has_is_not = True
                 if isinstance(node, ast.If):
                     if any(isinstance(st, ast.Return) for st in node.body):
-                        saw_early_ret = True
+                        for st in node.body:
+                            if isinstance(st, ast.Return):
+                                early_lines.add(st.lineno)
                     arms, cur = 1, node
                     while len(cur.orelse) == 1 and isinstance(cur.orelse[0], ast.If):
                         arms += 1
                         cur = cur.orelse[0]
                     if arms >= 5:
-                        saw_5way = True
+                        chain_lines.add(node.lineno)
             if any(any(a is None for a in args) for _, args in calls):
                 saw_none_arg = True
-        self.assertTrue(all((saw_is, saw_is_not, saw_none_arg, saw_early_ret, saw_5way)), (
-            saw_is, saw_is_not, saw_none_arg, saw_early_ret, saw_5way,
-        ))
+            for _, args in calls:
+                if any(a is None for a in args):
+                    continue
+                if early_lines or chain_lines:
+                    try:
+                        _, hit = run_traced(fn, args)
+                    except Exception:
+                        continue
+                    if hit & early_lines:
+                        saw_early_ret_hit = True
+                    if hit & chain_lines:
+                        saw_5way_hit = True
+            if profile == "mixed" and has_is_not and (early_lines or chain_lines):
+                none_args = (None,) + calls[0][1][1:]
+                fb_val, _ = run_traced(fn, none_args)
+                self.assertEqual(fb_val, -1, f"case #{idx} None call missed fallback: {fb_val!r}")
+        self.assertTrue(
+            all((saw_is, saw_is_not, saw_none_arg, saw_early_ret_hit, saw_5way_hit)),
+            (saw_is, saw_is_not, saw_none_arg, saw_early_ret_hit, saw_5way_hit),
+        )
+        # Deterministically force a mixed `is not None` multiway chain and early return.
+        gen = _AstGen(1)
+        gen._shape_rng.random = lambda: 0.9  # type: ignore[method-assign]
+        chain = gen._multiway_if_stmt("a0", "v0", "mixed", early_ret=True)
+        guarded = gen._is_none_guard("a0", "mixed", body_after=[chain])
+        probe_fn = ast.FunctionDef(
+            name="probe_mixed",
+            args=ast.arguments(posonlyargs=[], args=[ast.arg(arg="a0")], kwonlyargs=[], kw_defaults=[], defaults=[]),
+            body=[guarded],
+            decorator_list=[],
+            returns=None,
+            type_comment=None,
+        )
+        ast.fix_missing_locations(probe_fn)
+        probe_parsed = ast.parse(ast.unparse(probe_fn)).body[0]
+        assert isinstance(probe_parsed, ast.FunctionDef)
+        probe_chain_line = probe_parsed.body[0].body[0].lineno  # type: ignore[attr-defined]
+        fb_val, _ = run_traced(probe_parsed, (None,))
+        ok_val, ok_hits = run_traced(probe_parsed, (5,))
+        self.assertEqual(fb_val, -1, f"None call missed fallback: {fb_val!r}")
+        self.assertEqual(ok_val, 8, f"non-None call missed multiway chain: {ok_val!r}")
+        self.assertIn(probe_chain_line, ok_hits, f"multiway chain unreachable: hits={ok_hits!r} line={probe_chain_line}")
+        early = gen._early_ret_shape("a0", "mixed")
+        early_guard = gen._is_none_guard("a0", "mixed", body_after=[early, ast.Return(value=ast.Name(id="a0", ctx=ast.Load()))])
+        early_fn = ast.FunctionDef(
+            name="probe_early",
+            args=ast.arguments(posonlyargs=[], args=[ast.arg(arg="a0")], kwonlyargs=[], kw_defaults=[], defaults=[]),
+            body=[early_guard],
+            decorator_list=[],
+            returns=None,
+            type_comment=None,
+        )
+        ast.fix_missing_locations(early_fn)
+        early_parsed = ast.parse(ast.unparse(early_fn)).body[0]
+        assert isinstance(early_parsed, ast.FunctionDef)
+        early_ret_line = early_parsed.body[0].body[0].body[0].lineno  # type: ignore[attr-defined]
+        fb_e, _ = run_traced(early_parsed, (None,))
+        hit_e, hit_e_lines = run_traced(early_parsed, (-3,))
+        self.assertEqual(fb_e, -1, f"None call missed early fallback: {fb_e!r}")
+        self.assertEqual(hit_e, 0, f"negative call missed early return: {hit_e!r}")
+        self.assertIn(early_ret_line, hit_e_lines, f"early return unreachable: hits={hit_e_lines!r} line={early_ret_line}")
 
     def test_differential_fuzz_campaign(self) -> None:
         global _LAST_RESULT
@@ -2624,6 +2720,53 @@ class DiffFuzzerTests(unittest.TestCase):
         self.assertTrue(pkg_v16.verify(lambda: ss_a, (), runs=3)["ok"])
         with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
             pkg_v16.verify(make_seq([ss_b, ss_c]), (0,), runs=3)
+
+        # 6. Flat 1000-element list of distinct int sets stays non-recursive; trailing diff caught.
+        rep_1k = pkg_v16.verify(lambda: [{i} for i in range(1000)], (), runs=3)
+        self.assertTrue(rep_1k["ok"], f"1000 singleton sets failed: {rep_1k!r}")
+        with self.assertRaisesRegex(AssertionError, r"\$\[999\]"):
+            pkg_v16.verify(
+                make_seq([[{i} for i in range(1000)], [{i} for i in range(999)] + [{9999}]]),
+                (0,),
+                runs=3,
+            )
+
+        # 7. Trailing scalar mismatch after 12 equivalent frozenset({NaN}) members avoids 12! search.
+        def make_nan_fs_set() -> set[frozenset[float]]:
+            return {frozenset([float("nan")]) for _ in range(12)}
+
+        t_nan = time.perf_counter()
+        self.assertFalse(
+            oracle_mod.values_equal((make_nan_fs_set(), 0), (make_nan_fs_set(), 1)),
+            "trailing scalar diff after 12 NaN frozensets accepted",
+        )
+        self.assertLess(time.perf_counter() - t_nan, 1.0, "12 NaN frozensets hit factorial search")
+        # Alternate pairing remains accepted when trailing field references a member.
+        ns_a = [frozenset([float("nan")]) for _ in range(4)]
+        ns_b = [frozenset([float("nan")]) for _ in range(4)]
+        self.assertTrue(
+            oracle_mod.values_equal((set(ns_a), ns_a[0]), (set(ns_b), ns_b[-1])),
+            "valid alternate pairing for NaN frozenset member rejected",
+        )
+
+        # 8. Identical opaque Decimal('NaN') inside fresh lists passes; distinct NaNs fail.
+        import decimal
+
+        d_nan = decimal.Decimal("NaN")
+        self.assertTrue(pkg_v16.verify(lambda: [d_nan], (), runs=3)["ok"])
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            pkg_v16.verify(make_seq([[decimal.Decimal("NaN")], [decimal.Decimal("NaN")]]), (0,), runs=3)
+
+        # 9. Single-slot latest-arg retention of a heap float matches stock (no false leak).
+        heap_slot: list[object] = [None]
+
+        def save_latest_float(x: float) -> int:
+            heap_slot[0] = x
+            return 0
+
+        heap_f = float("9.87654321")
+        self.assertTrue(pkg_v16.verify(save_latest_float, (heap_f,), runs=3, thorough=True)["ok"])
+        heap_slot.clear()
         lazy_chk = subprocess.run(
             [sys.executable, "-c", "import sys, v16; assert 'v16._oracle' not in sys.modules, list(sys.modules)"],
             capture_output=True,

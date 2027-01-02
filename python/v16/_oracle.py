@@ -192,9 +192,15 @@ def _match_set_backtrack(
             fr[3] = None
         if cur_idx == n_rem:
             tail_mark = (len(seen), len(e2g), len(g2e))
-            if _eq_worklist(list(work_tail), seen, e2g, g2e, conflicts, set_matches):
+            tail_conflicts: set[int] = set()
+            if _eq_worklist(list(work_tail), seen, e2g, g2e, tail_conflicts, set_matches):
                 return True
+            if conflicts is not None and tail_conflicts:
+                conflicts.update(tail_conflicts)
             _rollback_maps(seen, e2g, g2e, tail_mark)
+            if not tail_conflicts:
+                # Trailing failure does not depend on any binding chosen in this set.
+                return False
             frames.pop()
             continue
         if pos >= len(cur_unm):
@@ -229,7 +235,8 @@ def _match_set_pair(
     g2e: dict[int, int],
     conflicts: set[int] | None,
     set_matches: dict[tuple[int, int], tuple[list[Any], list[Any]]] | None,
-) -> bool:
+) -> bool | None:
+    """Return None if matched without touching work_tail, True if work_tail passed, else False."""
     s_iter = set.__iter__ if is_set else frozenset.__iter__
     if (
         (exp_ty is set or exp_ty is frozenset)
@@ -237,7 +244,7 @@ def _match_set_pair(
         and _all_exact_hashable(s_iter(got))
     ):
         if (set.__eq__ if is_set else frozenset.__eq__)(exp, got):
-            return _eq_worklist(work_tail, seen, e2g, g2e, conflicts, set_matches)
+            return None
         if set_matches is not None:
             e_items = tuple(s_iter(exp))
             g_items = tuple(s_iter(got))
@@ -256,7 +263,7 @@ def _match_set_pair(
             set_matches[pair] = ((miss_sc + rem_e)[:4], (ext_sc + rem_g)[:4])
         return False
     if not e_rest:
-        return _eq_worklist(work_tail, seen, e2g, g2e, conflicts, set_matches)
+        return None
 
     opt_mark = (len(seen), len(e2g), len(g2e))
     g_by_id = {id(c): i for i, c in enumerate(g_rest)}
@@ -428,9 +435,14 @@ def _eq_worklist(
                 if not bound:
                     return False
                 continue
-            return _match_set_pair(
+            res = _match_set_pair(
                 pair, exp, got, exp_ty, is_set, work, seen, e2g, g2e, conflicts, set_matches
             )
+            if res is not None:
+                return res
+            continue
+        if exp is got:
+            continue
         if not bool(exp == got):
             return False
     return True

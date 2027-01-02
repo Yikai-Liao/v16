@@ -156,17 +156,14 @@ def verify(
     container_idxs = [i for i, a in enumerate(args_tup) if isinstance(a, (list, dict, set, bytearray))]
     container_set = set(container_idxs)
 
-    # Snapshot outer caller-argument refcounts before `ref_args`/`exp_obs` exist and after
-    # releasing them (strictly 2 full GC collections regardless of `runs` or input types).
-    # Note: verify() checks value/exception parity, mutated container contents per call,
-    # disabled/resume invariance, and outer caller-argument refcounts; it does not clone
-    # arbitrary returned/raised graphs or track per-copy alias/wrapper isomorphism.
-    gc.collect()
-    rc_before = _refcounts(args_tup)
-
+    # Snapshot outer caller-argument refcounts right after stock runs (while `ref_args`/`exp_obs`
+    # remain live) and again after all checked/disabled/resume calls finish, so matching stock
+    # ownership cancels out while any V16-only retention or underflow is caught (still 2 GCs).
     with disabled():
         ref_args = [copy.deepcopy(a) for a in args_tup]
         exp_obs = _capture_obs(fn, ref_args)
+    gc.collect()
+    rc_before = _refcounts(args_tup)
 
     tok = _begin_verify(fn)
     info: dict[str, Any]
@@ -212,9 +209,9 @@ def verify(
             if r_err is not None:
                 resume_mismatch = f"Post-disabled resume mismatch {r_err}"
 
-        del ref_args, exp_obs
         gc.collect()
         rc_after = _refcounts(args_tup)
+        del ref_args, exp_obs
         info = _inspect(fn)
     finally:
         _end_verify(fn, tok)
