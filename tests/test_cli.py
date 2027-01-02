@@ -1245,6 +1245,40 @@ class TestV16Cli(unittest.TestCase):
             for token in ("probe_x(7)", "actual=99", "expected=42"):
                 self.assertIn(token, cp.stderr, f"flags={flags} missing {token!r}: {cp.stderr}")
 
+    def test_bisect_nvme_tmpdir(self) -> None:
+        """bisect_command avoids /tmp, /private/tmp, symlinks to them, and read-only TMPDIR."""
+        from unittest import mock
+        import v16
+
+        sys_roots = ("/tmp", "/private/tmp")
+        is_sys_tmp = lambda p: any(
+            os.path.realpath(p) == r or os.path.realpath(p).startswith(r + os.sep) for r in sys_roots
+        )
+        orig_tmp = v16.debug.tempfile.TemporaryDirectory
+        with v16.debug._scratch_tmpdir(prefix="v16_cli_ro_") as base:
+            link_tmp = os.path.join(base, "link_tmp")
+            cache_dir = os.path.join(base, "cache")
+            os.makedirs(cache_dir)
+            os.symlink("/tmp", link_tmp)
+            seen: list[tuple[object, str]] = []
+
+            def spy_tmp(*args, **kwargs):
+                raw_dir = kwargs["dir"] if "dir" in kwargs else (args[2] if len(args) > 2 else None)
+                td = orig_tmp(*args, **kwargs)
+                seen.append((raw_dir, td.name))
+                return td
+
+            with (
+                mock.patch.dict(os.environ, {"TMPDIR": link_tmp, "XDG_CACHE_HOME": cache_dir}, clear=False),
+                mock.patch.object(v16.debug.tempfile, "TemporaryDirectory", side_effect=spy_tmp),
+            ):
+                res = v16.debug.bisect_command([sys.executable, "-c", "print('ok')"], warmup=2, timeout_sec=15.0)
+            self.assertEqual(res["status"], "clean", res)
+            self.assertTrue(
+                seen and all(isinstance(r, str) and r and not is_sys_tmp(r) and not is_sys_tmp(a) for r, a in seen),
+                seen,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

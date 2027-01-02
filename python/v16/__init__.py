@@ -106,22 +106,18 @@ def stats(*, reset: bool = False) -> dict[str, Any]:
     return _stats(reset=do_reset)
 
 
-def _check_dual_isa_dry_run(
-    fn: Any, args_tup: tuple[Any, ...], *, type_hints: bool
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    dry_arm64 = _compile_dry_run(fn, args_tup, arch="arm64", type_hints=type_hints)
-    dry_x64 = _compile_dry_run(fn, args_tup, arch="x86_64", type_hints=type_hints)
+def _check_dual_isa_dry_run(fn: Any, args_tup: tuple[Any, ...]) -> tuple[dict[str, Any], dict[str, Any]]:
+    dry_arm64 = _compile_dry_run(fn, args_tup, arch="arm64")
+    dry_x64 = _compile_dry_run(fn, args_tup, arch="x86_64")
     if dry_arm64["ok"] != dry_x64["ok"]:
         raise AssertionError(
-            f"Asymmetric backend result (type_hints={type_hints}): "
+            f"Asymmetric backend result: "
             f"arm64={dry_arm64.get('error')} vs x86_64={dry_x64.get('error')}"
         )
     for arch_name, dr in (("arm64", dry_arm64), ("x86_64", dry_x64)):
         nops = [ins for ins in dr.get("ir_asm_map", []) if "nop" in ins["asm"].lower()]
         if nops:
-            raise AssertionError(
-                f"Forbidden nop instruction in {arch_name} (type_hints={type_hints}): {nops[0]}"
-            )
+            raise AssertionError(f"Forbidden nop instruction in {arch_name}: {nops[0]}")
     return dry_arm64, dry_x64
 
 
@@ -135,90 +131,102 @@ def verify(
     """Differential verification of `fn` against stock CPython without mutating global config.
 
     1. Cross-compiles `fn` to both `arm64` and `x86_64`, verifying IR parity and zero `nop`s.
-    2. Runs stock CPython oracle under `with v16.disabled():`.
-    3. Verifies `fn` under process-wide JIT policy, runs `runs` invocations, and checks
-       result equivalence and `sys.getrefcount` invariance before restoring `fn`'s binding.
-    4. When `thorough=True`, also cross-verifies `type_hints=False`, checks mutated container
-       argument parity, and verifies `with v16.disabled():` toggle invariance.
+    2. Runs stock CPython oracle under `with v16.disabled():`, capturing value or exception.
+    3. Verifies `fn` under process-wide JIT policy, runs `runs` invocations, and checks exact
+       value/type/`NaN`/`-0.0`/exception `(module, qualname, args, tb_lineno)` parity and
+       `sys.getrefcount` invariance (including heap scalars) before restoring `fn`'s binding.
+    4. When `thorough=True`, also checks mutated container argument parity and verifies
+       `with v16.disabled():` toggle invariance.
     """
     if isinstance(runs, bool) or not isinstance(runs, int) or runs < 1:
         raise ValueError(f"runs must be a positive int, got {runs!r}")
     is_thorough = _validate_bool(thorough, "thorough", allow_none=False)
     assert is_thorough is not None
+    # Import lazily so `import v16` stays free of `_oracle` (math/struct) heap overhead.
+    from ._oracle import (
+        capture_obs as _capture_obs,
+        diff_obs as _diff_obs,
+        fmt_diff_pair as _fmt_diff_pair,
+        refcounts as _refcounts,
+        values_equal as _verify_equal,
+    )
 
     args_tup = tuple(sample_args)
-    dry_arm64, dry_x64 = _check_dual_isa_dry_run(fn, args_tup, type_hints=True)
-    dry_no_hints: dict[str, Any] | None = None
-    if is_thorough:
-        nh_arm64, nh_x64 = _check_dual_isa_dry_run(fn, args_tup, type_hints=False)
-        dry_no_hints = {
-            "ok": bool(nh_arm64["ok"] and nh_x64["ok"]),
-            "arm64_bytes": nh_arm64.get("code_bytes", 0),
-            "x86_64_bytes": nh_x64.get("code_bytes", 0),
-        }
+    dry_arm64, dry_x64 = _check_dual_isa_dry_run(fn, args_tup)
+    container_idxs = [i for i, a in enumerate(args_tup) if isinstance(a, (list, dict, set, bytearray))]
+    container_set = set(container_idxs)
 
+    # Snapshot outer caller-argument refcounts right after stock runs (while `ref_args`/`exp_obs`
+    # remain live) and again after all checked/disabled/resume calls finish, so matching stock
+    # ownership cancels out while any V16-only retention or underflow is caught (still 2 GCs).
     with disabled():
         ref_args = [copy.deepcopy(a) for a in args_tup]
-        expected = fn(*ref_args)
+        exp_obs = _capture_obs(fn, ref_args)
+    gc.collect()
+    rc_before = _refcounts(args_tup)
 
     tok = _begin_verify(fn)
     info: dict[str, Any]
-    got: Any = None
+    val_mismatch: str | None = None
     mut_mismatch: str | None = None
-    try:
-        gc.collect()
-        rc_before = [sys.getrefcount(a) for a in args_tup]
-        call_args: list[Any] = []
-        for _ in range(max(runs, 3)):
-            call_args = [
-                copy.deepcopy(a) if isinstance(a, (list, dict, set, bytearray)) else a
-                for a in args_tup
-            ]
-            got = fn(*call_args)
-        if is_thorough:
-            for idx, (ra, ca) in enumerate(zip(ref_args, call_args)):
-                if isinstance(ra, (list, dict, set, bytearray)) and ca != ra:
+    toggle_mismatch: str | None = None
+    resume_mismatch: str | None = None
+
+    def _run_checked(label: str, *, check_mut: bool) -> str | None:
+        nonlocal mut_mismatch
+        call_args = [
+            copy.deepcopy(a) if i in container_set else a
+            for i, a in enumerate(args_tup)
+        ]
+        obs = _capture_obs(fn, call_args)
+        diff = _diff_obs(label, exp_obs, obs, check_exc_identity=True)
+        if check_mut and mut_mismatch is None:
+            for idx in container_idxs:
+                if not _verify_equal(ref_args[idx], call_args[idx]):
+                    path, got_s, exp_s = _fmt_diff_pair(call_args[idx], ref_args[idx], f"arg[{idx}]")
                     mut_mismatch = (
-                        f"Mutated arg[{idx}] divergence in {fn.__qualname__}: {ca!r} != {ra!r}"
+                        f"Mutated arg[{idx}] divergence ({label}) {path}: "
+                        f"{got_s} != {exp_s}"
                     )
                     break
-        del call_args
-        gc.collect()
-        rc_after = [sys.getrefcount(a) for a in args_tup]
+        del obs, call_args
+        return None if diff is None else f"({diff[0]}): {diff[1]}"
+
+    try:
+        total_runs = max(runs, 3)
+        for run_idx in range(total_runs):
+            label = f"{fn.__qualname__} run {run_idx}"
+            err = _run_checked(label, check_mut=is_thorough)
+            if err is not None and val_mismatch is None:
+                val_mismatch = f"Differential mismatch {err}"
 
         if is_thorough:
             with disabled():
-                toggle_args = [copy.deepcopy(a) for a in args_tup]
-                toggle_got = fn(*toggle_args)
-            if toggle_got != expected:
-                raise AssertionError(
-                    f"Disabled-toggle mismatch in {fn.__qualname__}: {toggle_got!r} != {expected!r}"
-                )
-            resume_args = [copy.deepcopy(a) for a in args_tup]
-            resume_got = fn(*resume_args)
-            if resume_got != expected:
-                raise AssertionError(
-                    f"Post-disabled resume mismatch in {fn.__qualname__}: "
-                    f"{resume_got!r} != {expected!r}"
-                )
+                t_err = _run_checked(f"{fn.__qualname__} disabled", check_mut=True)
+            if t_err is not None:
+                toggle_mismatch = f"Disabled-toggle mismatch {t_err}"
+            r_err = _run_checked(f"{fn.__qualname__} resume", check_mut=True)
+            if r_err is not None:
+                resume_mismatch = f"Post-disabled resume mismatch {r_err}"
 
+        gc.collect()
+        rc_after = _refcounts(args_tup)
+        del ref_args, exp_obs
         info = _inspect(fn)
     finally:
         _end_verify(fn, tok)
 
-    if got != expected:
-        raise AssertionError(
-            f"Differential mismatch in {fn.__qualname__}: got={got!r} != expected={expected!r}"
-        )
-    if mut_mismatch is not None:
-        raise AssertionError(mut_mismatch)
-    for idx, (a, b0, b1) in enumerate(zip(args_tup, rc_before, rc_after)):
-        if not isinstance(a, (int, float, bool, str, bytes, type(None))) and b0 != b1:
+    for err in (val_mismatch, mut_mismatch, toggle_mismatch, resume_mismatch):
+        if err is not None:
+            raise AssertionError(err)
+    for idx in range(len(args_tup)):
+        if rc_before[idx] != rc_after[idx]:
             raise AssertionError(
-                f"Refcount leak/underflow on arg[{idx}] ({type(a).__name__}): {b0} -> {b1}"
+                f"Refcount leak/underflow on arg[{idx}] ({type(args_tup[idx]).__name__}): "
+                f"{rc_before[idx]} -> {rc_after[idx]}"
             )
 
-    out: dict[str, Any] = {
+    return {
         "ok": True,
         "compiled": info.get("compiled", False),
         "thorough": is_thorough,
@@ -228,9 +236,6 @@ def verify(
         "bailout_calls": info.get("bailout_calls", 0),
         "intrinsics": info.get("lowered_intrinsics", []),
     }
-    if dry_no_hints is not None:
-        out["dry_run_no_hints"] = dry_no_hints
-    return out
 
 
 def __getattr__(name: str) -> Any:

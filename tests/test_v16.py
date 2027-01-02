@@ -1457,7 +1457,7 @@ class TestV16Conformance(unittest.TestCase):
 
         rep_thorough = v16.verify(scalar_verify_sum, [16], runs=4, thorough=True)
         self.assertTrue(rep_thorough["ok"] and rep_thorough["compiled"] and rep_thorough["thorough"])
-        self.assertIn("dry_run_no_hints", rep_thorough)
+        self.assertNotIn("dry_run_no_hints", rep_thorough)
         self.assertFalse(v16.is_enabled())
 
         custom_obj = CustomBox(2.5)
@@ -1508,6 +1508,365 @@ class TestV16Conformance(unittest.TestCase):
         self.assertEqual(post_reset["native_calls"], 0)
         self.assertEqual(post_reset["bailouts"], 0)
         self.assertEqual(post_reset["watcher_invalidations"], 0)
+
+    def test_verify_exact_and_heap_rc(self):
+        """verify() checks NaN/-0.0/type/exception parity and heap-scalar refcounts."""
+        def make_toggle_fn(seq):
+            idx = 0
+
+            def f(x):
+                nonlocal idx
+                val = seq[min(idx, len(seq) - 1)]
+                idx += 1
+                if isinstance(val, BaseException):
+                    raise val
+                return val
+
+            return f
+
+        def nan_fn(x: float) -> float:
+            return float("nan") if x != x else x
+
+        rep_nan = v16.verify(nan_fn, (float("nan"),), runs=3, thorough=True)
+        self.assertTrue(rep_nan["ok"], f"nan_fn verify failed: {rep_nan!r}")
+
+        with self.assertRaisesRegex(AssertionError, "-0.0|0.0|float:"):
+            v16.verify(make_toggle_fn([0.0, -0.0]), (1.0,), runs=3)
+        with self.assertRaisesRegex(AssertionError, "bool|int"):
+            v16.verify(make_toggle_fn([1, True]), (0,), runs=3)
+        with self.assertRaisesRegex(AssertionError, "int|float"):
+            v16.verify(make_toggle_fn([1, 1.0]), (0,), runs=3)
+        with self.assertRaisesRegex(AssertionError, "EXC\\(builtins.ValueError"):
+            v16.verify(make_toggle_fn([ValueError("a"), ValueError("b")]), (0,), runs=3)
+        with self.assertRaisesRegex(AssertionError, "got=EXC\\("):
+            v16.verify(make_toggle_fn([1, ValueError("boom")]), (0,), runs=3)
+        rep_exc = v16.verify(make_toggle_fn([ValueError("ok"), ValueError("ok")]), (0,), runs=3)
+        self.assertTrue(rep_exc["ok"], f"matching exception verify failed: {rep_exc!r}")
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            v16.verify(make_toggle_fn([{"a": 1, "b": 2}, {"b": 2, "a": 1}]), (0,), runs=3)
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            v16.verify(make_toggle_fn([frozenset({1}), frozenset({True})]), (0,), runs=3)
+
+        # Subclass diagnostics preserve exact class names and float hex bits.
+        class _FSub(float):
+            pass
+
+        class _TSub(tuple):
+            pass
+
+        with self.assertRaisesRegex(AssertionError, r"0\.0<float:0000000000000000>.*0\.0<_FSub:0000000000000000>"):
+            v16.verify(make_toggle_fn([0.0, _FSub(0.0)]), (0,), runs=3)
+        with self.assertRaisesRegex(AssertionError, r"\(0\.0<float:0000000000000000>,\).*_TSub\(0\.0<_FSub:0000000000000000>,\)"):
+            v16.verify(make_toggle_fn([(0.0,), _TSub((_FSub(0.0),))]), (0,), runs=3)
+
+        # Complex subclass overriding real/imag still compares raw C components.
+        class _CSub(complex):
+            @property
+            def real(self) -> float:
+                return 0.0
+
+            @property
+            def imag(self) -> float:
+                return 0.0
+
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            v16.verify(make_toggle_fn([_CSub(1.0, 2.0), _CSub(3.0, 2.0)]), (0,), runs=3)
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            v16.verify(make_toggle_fn([_CSub(0.0, 0.0), _CSub(-0.0, 0.0)]), (0,), runs=3)
+        rep_cnan = v16.verify(make_toggle_fn([_CSub(float("nan"), 1.0), _CSub(float("nan"), 1.0)]), (0,), runs=3)
+        self.assertTrue(rep_cnan["ok"], f"matching NaN _CSub verify failed: {rep_cnan!r}")
+
+        # Self-referential lists/dicts (shared and distinct) terminate cleanly while catching scalar diffs.
+        cyc_list: list[object] = [1]
+        cyc_list.append(cyc_list)
+        cyc_list_b: list[object] = [2]
+        cyc_list_b.append(cyc_list_b)
+        cyc_dict: dict[str, object] = {"k": 1}
+        cyc_dict["self"] = cyc_dict
+        cyc_dict_b: dict[str, object] = {"k": 2}
+        cyc_dict_b["self"] = cyc_dict_b
+        rep_cl = v16.verify(lambda: cyc_list, (), runs=3)
+        self.assertTrue(rep_cl["ok"], f"cyclic list verify failed: {rep_cl!r}")
+        rep_cd = v16.verify(lambda: cyc_dict, (), runs=3)
+        self.assertTrue(rep_cd["ok"], f"cyclic dict verify failed: {rep_cd!r}")
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            v16.verify(make_toggle_fn([cyc_list, cyc_list_b]), (0,), runs=3)
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            v16.verify(make_toggle_fn([cyc_dict, cyc_dict_b]), (0,), runs=3)
+
+        def make_cyc_list(val: int) -> list[object]:
+            xs: list[object] = []
+            xs.append(xs)
+            xs.append(val)
+            return xs
+
+        def make_cyc_dict(val: int) -> dict[str, object]:
+            d: dict[str, object] = {}
+            d["self"] = d
+            d["k"] = val
+            return d
+
+        # Back-reference appears before scalar on freshly allocated objects (defeats identity-only guard).
+        rep_dcl = v16.verify(lambda: make_cyc_list(1), (), runs=3)
+        self.assertTrue(rep_dcl["ok"], f"distinct cyclic list verify failed: {rep_dcl!r}")
+        rep_dcd = v16.verify(lambda: make_cyc_dict(1), (), runs=3)
+        self.assertTrue(rep_dcd["ok"], f"distinct cyclic dict verify failed: {rep_dcd!r}")
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            v16.verify(make_toggle_fn([make_cyc_list(1), make_cyc_list(2)]), (0,), runs=3)
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            v16.verify(make_toggle_fn([make_cyc_dict(1), make_cyc_dict(2)]), (0,), runs=3)
+
+        # Self-containing hashable set subclasses terminate cleanly and still catch scalar diffs.
+        class _SelfSet(set):
+            def __hash__(self) -> int:
+                return 0
+
+        ss_a = _SelfSet()
+        ss_a.add(ss_a)
+        ss_b = _SelfSet()
+        ss_b.add(ss_b)
+        ss_b.add(1)
+        ss_c = _SelfSet()
+        ss_c.add(ss_c)
+        ss_c.add(2)
+        rep_ss = v16.verify(lambda: ss_a, (), runs=3)
+        self.assertTrue(rep_ss["ok"], f"self-containing set verify failed: {rep_ss!r}")
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            v16.verify(make_toggle_fn([ss_b, ss_c]), (0,), runs=3)
+
+        # Rejected set candidates must not poison `_seen` for subsequent tuple fields.
+        ta, tb = (-1,), (-2,)
+        sx, sy = {ta, tb}, {tb, ta}
+        self.assertNotEqual(next(iter(sx)), next(iter(sy)), "collision setup failed to invert set order")
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            v16.verify(make_toggle_fn([(sx, next(iter(sx))), (sy, next(iter(sy)))]), (0,), runs=3)
+        rep_sx = v16.verify(make_toggle_fn([(sx, ta), (sy, ta)]), (0,), runs=3)
+        self.assertTrue(rep_sx["ok"], f"matching tuple after colliding set failed: {rep_sx!r}")
+
+        # Large exact integer sets stay linear (no recursive scans or front removals).
+        from unittest import mock
+        import v16._oracle as oracle_mod
+
+        big_set_a = set(range(4000))
+        big_set_b = set(reversed(range(4000)))
+        def list_remove_eq(s0: set[int], s1: set[int]) -> bool:
+            remaining = list(s1)
+            try:
+                for item in s0:
+                    remaining.remove(item)
+            except ValueError:
+                return False
+            return True
+
+        import time as _time
+        for label, pair in (("same", [big_set_a, set(range(4000))]), ("rev", [big_set_a, big_set_b])):
+            with mock.patch.object(oracle_mod, "values_equal", wraps=oracle_mod.values_equal) as spy_eq:
+                rep_set = v16.verify(make_toggle_fn(pair), (0,), runs=3)
+            self.assertTrue(rep_set["ok"], f"big int set ({label}) verify failed: {rep_set!r}")
+            self.assertLessEqual(spy_eq.call_count, 3, f"non-linear set comparison ({label}): calls={spy_eq.call_count}")
+        s_big_a, s_big_b = set(range(20000)), set(range(20000))
+        t_fast_samples = []
+        for _ in range(3):
+            t0 = _time.perf_counter()
+            fast_ok = oracle_mod.values_equal(s_big_a, s_big_b)
+            self.assertTrue(fast_ok, f"values_equal rejected equal int sets (len={len(s_big_a)}): {fast_ok!r}")
+            t_fast_samples.append(_time.perf_counter() - t0)
+        t_fast = sorted(t_fast_samples)[1]
+        t0 = _time.perf_counter()
+        quad_ok = list_remove_eq(s_big_a, s_big_b)
+        self.assertTrue(quad_ok, f"list_remove_eq rejected equal int sets (len={len(s_big_a)}): {quad_ok!r}")
+        t_quad = _time.perf_counter() - t0
+        self.assertLess(
+            t_fast * 5.0,
+            t_quad,
+            f"non-linear exact-int set (n=20000): fast={t_fast:.5f}s quad={t_quad:.5f}s",
+        )
+
+        def count_oracle_lines(n: int) -> int:
+            s0, s1 = set(range(n)), set(reversed(range(n)))
+            hits = 0
+            code_obj = oracle_mod.values_equal.__code__
+
+            def tracer(frame: object, event: str, _arg: object) -> object:
+                nonlocal hits
+                if event == "line" and getattr(frame, "f_code", None) is code_obj:
+                    hits += 1
+                return tracer
+
+            prev = sys.gettrace()
+            sys.settrace(tracer)
+            try:
+                ok = oracle_mod.values_equal(s0, s1)
+            finally:
+                sys.settrace(prev)
+            self.assertTrue(ok, f"reversed int set n={n} failed equality")
+            return hits
+
+        lines_40 = count_oracle_lines(40)
+        lines_400 = count_oracle_lines(400)
+        self.assertLess(lines_400, lines_40 * 20, f"quadratic set scan detected: 40->{lines_40}, 400->{lines_400}")
+
+        # `import v16` must not eagerly import `v16._oracle`.
+        lazy_chk = subprocess.run(
+            [sys.executable, "-c", "import sys, v16; assert 'v16._oracle' not in sys.modules, list(sys.modules)"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(lazy_chk.returncode, 0, f"v16 imported _oracle eagerly: {lazy_chk.stderr}")
+
+        def tb_line_flip(x):
+            tb_line_flip.calls += 1
+            if tb_line_flip.calls == 1:
+                raise ValueError("same")
+            raise ValueError("same")
+
+        tb_line_flip.calls = 0
+        with self.assertRaisesRegex(AssertionError, "\\(line\\):"):
+            v16.verify(tb_line_flip, (0,), runs=3)
+
+        def mut_flip(xs: list[float]) -> int:
+            call_no = mut_flip.calls
+            mut_flip.calls += 1
+            xs[0] = 0.0 if call_no == 0 else -0.0
+            return 1
+
+        mut_flip.calls = 0
+        with self.assertRaisesRegex(AssertionError, "Mutated arg\\[0\\]"):
+            v16.verify(mut_flip, ([1.0],), runs=3, thorough=True)
+
+        # Heap-allocated (non-immortal) int/float/str/bytes pass when clean and fail on a planted leak.
+        # Construct at runtime because CPython 3.15t immortalizes constant-folded co_consts.
+        def make_heap_scalars(tag: str) -> tuple[object, ...]:
+            return (
+                int("1" + "0" * 5),
+                float("1.234567"),
+                "".join(["dyn_", tag * 24]),
+                b"".join([b"dyn_", tag.encode() * 24]),
+            )
+
+        leaked: list[object] = []
+
+        def id_scalar(x):
+            return x
+
+        for sample in make_heap_scalars("x"):
+            self.assertLess(sys.getrefcount(sample), 1 << 30, repr(sample))
+            rep_s = v16.verify(id_scalar, (sample,), runs=3)
+            self.assertTrue(rep_s["ok"], f"heap scalar {type(sample).__name__}({sample!r}) failed: {rep_s!r}")
+
+        def leak_scalar(x):
+            leaked.append(x)
+            return 0
+
+        for sample in make_heap_scalars("y"):
+            self.assertLess(sys.getrefcount(sample), 1 << 30, repr(sample))
+            leaked.clear()
+            with self.assertRaisesRegex(AssertionError, "Refcount leak/underflow on arg\\[0\\]"):
+                v16.verify(leak_scalar, (sample,), runs=3)
+        leaked.clear()
+
+        # capture_obs must break traceback cycles immediately without waiting for cyclic GC.
+        from v16._oracle import capture_obs
+
+        def raise_on_sub(x):
+            return x[0]
+
+        probe_arg = float("1.234567")
+        self.assertLess(sys.getrefcount(probe_arg), 1 << 30)
+        rc_arg0, rc_fn0 = sys.getrefcount(probe_arg), sys.getrefcount(raise_on_sub)
+        for _ in range(10):
+            obs = capture_obs(raise_on_sub, (probe_arg,))
+            self.assertEqual(obs[0], "exc")
+            del obs
+        self.assertEqual(sys.getrefcount(probe_arg), rc_arg0)
+        self.assertEqual(sys.getrefcount(raise_on_sub), rc_fn0)
+
+    def test_bisect_nvme_tmpdir(self):
+        """bisect_command avoids /tmp, /private/tmp, symlinks to them, and read-only TMPDIR."""
+        from unittest import mock
+
+        sys_roots = ("/tmp", "/private/tmp")
+
+        def is_sys_tmp(path: str) -> bool:
+            real = os.path.realpath(path)
+            return any(real == r or real.startswith(r + os.sep) for r in sys_roots)
+
+        seen_dirs: list[tuple[object, str]] = []
+        orig_tmp = v16.debug.tempfile.TemporaryDirectory
+
+        def spy_tmp(*args, **kwargs):
+            raw_dir = kwargs["dir"] if "dir" in kwargs else (args[2] if len(args) > 2 else None)
+            td = orig_tmp(*args, **kwargs)
+            seen_dirs.append((raw_dir, td.name))
+            return td
+
+        # 1. TMPDIR=/tmp falls through to a writable non-system directory.
+        with (
+            mock.patch.dict(os.environ, {"TMPDIR": "/tmp"}, clear=False),
+            mock.patch.object(v16.debug.tempfile, "TemporaryDirectory", side_effect=spy_tmp),
+        ):
+            res = v16.debug.bisect_command([sys.executable, "-c", "print('ok')"], warmup=2, timeout_sec=15.0)
+        self.assertEqual(res["status"], "clean", res)
+        self.assertEqual(len(seen_dirs), 1, seen_dirs)
+        raw0, actual0 = seen_dirs[0]
+        self.assertTrue(
+            isinstance(raw0, str) and raw0 and not is_sys_tmp(raw0) and not is_sys_tmp(actual0),
+            seen_dirs,
+        )
+
+        # 2. Symlink into /tmp and existing read-only TMPDIR both fall through cleanly.
+        with v16.debug._scratch_tmpdir(prefix="v16_ro_test_") as base:
+            ro_dir = os.path.join(base, "ro")
+            link_tmp = os.path.join(base, "link_tmp")
+            cache_dir = os.path.join(base, "cache")
+            os.makedirs(ro_dir, mode=0o555)
+            os.makedirs(cache_dir)
+            os.symlink("/tmp", link_tmp)
+
+            def fail_ro(*args, **kwargs):
+                if kwargs.get("dir") == os.path.realpath(ro_dir):
+                    raise PermissionError("read-only TMPDIR")
+                return orig_tmp(*args, **kwargs)
+
+            seen_links: list[str] = []
+            def spy_links(*args, **kwargs):
+                seen_links.append(str(kwargs.get("dir", "")))
+                return fail_ro(*args, **kwargs)
+
+            try:
+                with (
+                    mock.patch.dict(os.environ, {"TMPDIR": link_tmp, "XDG_CACHE_HOME": cache_dir}, clear=False),
+                    mock.patch.object(v16.debug.tempfile, "TemporaryDirectory", side_effect=spy_links),
+                ):
+                    with v16.debug._scratch_tmpdir() as got_dir:
+                        self.assertFalse(is_sys_tmp(got_dir), got_dir)
+                self.assertTrue(seen_links and not any(is_sys_tmp(d) for d in seen_links), seen_links)
+
+                seen_ro: list[str] = []
+                def spy_ro(*args, **kwargs):
+                    seen_ro.append(str(kwargs.get("dir", "")))
+                    return fail_ro(*args, **kwargs)
+
+                with (
+                    mock.patch.dict(os.environ, {"TMPDIR": ro_dir, "XDG_CACHE_HOME": cache_dir}, clear=False),
+                    mock.patch.object(v16.debug.tempfile, "TemporaryDirectory", side_effect=spy_ro),
+                ):
+                    with v16.debug._scratch_tmpdir() as got_dir:
+                        self.assertFalse(is_sys_tmp(got_dir), got_dir)
+                self.assertGreaterEqual(len(seen_ro), 2, seen_ro)
+                self.assertFalse(is_sys_tmp(seen_ro[-1]), seen_ro)
+            finally:
+                os.chmod(ro_dir, 0o755)
+
+            # 3. Exhausting all candidates raises an actionable RuntimeError mentioning TMPDIR.
+            with (
+                mock.patch.dict(os.environ, {"TMPDIR": "/tmp", "XDG_CACHE_HOME": "/tmp"}, clear=False),
+                mock.patch.object(v16.debug.tempfile, "TemporaryDirectory", side_effect=PermissionError("no")),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "TMPDIR"):
+                    with v16.debug._scratch_tmpdir():
+                        pass
 
     def test_code_budget_type_code_watchers(self):
         # 1. `v16.debug.set_max_code_bytes(0)` blocks installing new native code cleanly

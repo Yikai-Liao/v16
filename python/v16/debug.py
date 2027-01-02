@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+from collections.abc import Iterator
+from contextlib import contextmanager
 import dis
 import importlib
 import json
@@ -135,6 +137,44 @@ def _run_probe(
         return subprocess.CompletedProcess(cmd, -9, out_s, err_s + "\nTIMEOUT")
 
 
+def _is_sys_tmp(path: str) -> bool:
+    real = os.path.realpath(path)
+    return any(real == r or real.startswith(r + os.sep) for r in ("/tmp", "/private/tmp"))
+
+
+@contextmanager
+def _scratch_tmpdir(prefix: str = "v16_bisect_") -> Iterator[str]:
+    """Create a private scratch directory outside `/tmp` and `/private/tmp`."""
+    candidates: list[str] = []
+    if env_tmp := os.environ.get("TMPDIR", "").strip():
+        candidates.append(env_tmp)
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if os.path.isfile(os.path.join(repo_root, "pyproject.toml")):
+        candidates.append(os.path.join(repo_root, "target", "tmp"))
+    if xdg := os.environ.get("XDG_CACHE_HOME", "").strip():
+        candidates.append(os.path.join(xdg, "v16", "tmp"))
+    home = os.path.expanduser("~")
+    if home and home != "~":
+        candidates.append(os.path.join(home, ".cache", "v16", "tmp"))
+    chosen: tempfile.TemporaryDirectory[str] | None = None
+    for raw in candidates:
+        real = os.path.realpath(raw)
+        if _is_sys_tmp(real):
+            continue
+        try:
+            os.makedirs(real, exist_ok=True)
+            chosen = tempfile.TemporaryDirectory(prefix=prefix, dir=real)
+            break
+        except OSError:
+            continue
+    if chosen is None:
+        raise RuntimeError(
+            "No writable non-/tmp scratch directory available; set TMPDIR to a writable NVMe directory"
+        )
+    with chosen as tmpdir:
+        yield tmpdir
+
+
 def bisect_command(
     cmd: list[str],
     *,
@@ -143,7 +183,7 @@ def bisect_command(
     auto_site_hook: bool = False,
 ) -> dict[str, Any]:
     """Isolate the first compiled function causing crash, timeout, or stdout mismatch in O(log N) runs."""
-    with tempfile.TemporaryDirectory(prefix="v16_bisect_") as tmpdir:
+    with _scratch_tmpdir(prefix="v16_bisect_") as tmpdir:
         hook_dir = ""
         if auto_site_hook:
             hook_dir = os.path.join(tmpdir, "site_hook")

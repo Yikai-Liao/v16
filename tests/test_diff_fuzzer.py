@@ -10,11 +10,20 @@ deterministic, crash-isolated parallel campaigns.
 from __future__ import annotations
 
 import argparse, ast, concurrent.futures, contextlib, copy, dis, functools, gc, hashlib, importlib, json, math, multiprocessing
-import os, random, shlex, signal, struct, sys, time, types, unittest, warnings
+import os, random, shlex, signal, sys, time, types, unittest, warnings
 from typing import Any, Callable
 
 from _fuzz_feedback import Case, Corpus, Edge, mutate, trace_edges
 from _fuzz_profiles import generate_container_case, generate_dynamic_case
+from v16._oracle import (
+    _float_bits,
+    capture_obs as _capture_obs,
+    diff_obs as _diff_obs,
+    fmt_obs as _fmt_obs,
+    fmt_val as _fmt_val,
+    refcounts as _refcounts,
+    values_equal as _values_equal,
+)
 
 
 def _load_v16() -> Any:
@@ -119,35 +128,6 @@ def _case_seed(base_seed: int, case_idx: int) -> int:
     return _splitmix64(_splitmix64(base_seed & _MASK64) ^ _splitmix64((case_idx + 1) & _MASK64))
 
 
-def _float_bits(x: float) -> str:
-    return "nan" if math.isnan(x) else struct.pack("!d", x).hex()
-
-
-def _values_equal(exp: Any, got: Any) -> bool:
-    if type(exp) is not type(got):
-        return False
-    if isinstance(exp, float):
-        return (math.isnan(exp) and math.isnan(got)) or struct.pack("!d", exp) == struct.pack("!d", got)
-    if isinstance(exp, (tuple, list)):
-        return len(exp) == len(got) and all(_values_equal(a, b) for a, b in zip(exp, got))
-    if isinstance(exp, dict):
-        ei = tuple(dict.items(exp))
-        gi = tuple(dict.items(got))
-        return len(ei) == len(gi) and all(
-            _values_equal(ek, gk) and _values_equal(ev, gv)
-            for (ek, ev), (gk, gv) in zip(ei, gi)
-        )
-    return exp == got
-
-
-def _fmt_val(v: Any) -> str:
-    if isinstance(v, float):
-        return f"{v!r}<float:{_float_bits(v)}>"
-    if isinstance(v, tuple):
-        return "(" + ", ".join(_fmt_val(x) for x in v) + ("," if len(v) == 1 else "") + ")"
-    return f"{v!r}<{type(v).__name__}>"
-
-
 def _make_shadow(name: str) -> Any:
     if name == "range":
         return lambda *a: [i + 1 for i in range(min(len(range(*a)), 4))]
@@ -159,10 +139,6 @@ def _make_shadow(name: str) -> Any:
     return types.SimpleNamespace(**shadow_map)
 
 
-def _refcounts(objs: tuple[Any, ...]) -> list[int]:
-    return [sys.getrefcount(o) for o in objs]
-
-
 def _inspect_hot(fn: Any, ns: dict[str, Any]) -> dict[str, Any]:
     target = ns.get("_hot", fn)
     target = getattr(target, "__wrapped__", target)
@@ -171,7 +147,7 @@ def _inspect_hot(fn: Any, ns: dict[str, Any]) -> dict[str, Any]:
 
 def _run_seq(fn: Any, ns: dict[str, Any], calls: list[tuple[str, tuple[Any, ...]]], shadow: str | None) -> tuple[list[tuple[str, Any]], list[tuple[str, int, int]], dict[str, Any] | None]:
     outcomes, leaks, info, shadowed, mutated = [], [], None, False, False
-    for phase, args in calls:
+    for call_idx, (phase, args) in enumerate(calls):
         if phase == "shadow" and not shadowed and shadow:
             ns[shadow], shadowed = _make_shadow(shadow), True
         if phase == "mutate" and not mutated and callable(ns.get("_mutate")):
@@ -179,48 +155,20 @@ def _run_seq(fn: Any, ns: dict[str, Any], calls: list[tuple[str, tuple[Any, ...]
             mutated = True
         arg_rc0, fn_rc0 = _refcounts(args), sys.getrefcount(fn)
         for i in range(4 if phase == "primary" else 2):
-            try:
-                res = fn(*args)
-            except BaseException as exc:
-                outcomes.append((phase, ("exc", type(exc), exc.args)))
-            else:
-                outcomes.append((phase, ("val", res)))
-                del res
+            obs = _capture_obs(fn, args)
+            outcomes.append((phase, obs))
+            del obs
             if i == 0 and phase == "primary":
                 fn_rc0 = sys.getrefcount(fn)
         if phase == "primary" and info is None and v16.is_enabled():
             info = _inspect_hot(fn, ns)
-        for idx, (r0, r1) in enumerate(zip(arg_rc0, _refcounts(args))):
-            if r0 != r1:
-                leaks.append((f"{phase}.arg[{idx}]", r0, r1))
+        arg_rc1 = _refcounts(args)
+        for idx in range(len(args)):
+            if arg_rc0[idx] != arg_rc1[idx]:
+                leaks.append((f"{phase}#{call_idx}.arg[{idx}]", arg_rc0[idx], arg_rc1[idx]))
         if (fn_rc1 := sys.getrefcount(fn)) != fn_rc0:
-            leaks.append((f"{phase}.fn", fn_rc0, fn_rc1))
+            leaks.append((f"{phase}#{call_idx}.fn", fn_rc0, fn_rc1))
     return outcomes, leaks, info
-
-
-def _fmt_obs(entry: tuple[Any, ...]) -> str:
-    if entry[0] == "val":
-        return _fmt_val(entry[1])
-    args = entry[2] if len(entry) > 2 else ()
-    exc = entry[1]
-    return f"EXC({exc.__module__}.{exc.__qualname__}{_fmt_val(args)})"
-
-
-def _diff_obs(label: str, e_obs: tuple[Any, ...], g_obs: tuple[Any, ...]) -> tuple[str, str] | None:
-    ek, ev = e_obs[0], e_obs[1]
-    gk, gv = g_obs[0], g_obs[1]
-    if ek != gk:
-        return ("kind", f"{label} expected={_fmt_obs(e_obs)} got={_fmt_obs(g_obs)}")
-    if ek == "val" and not _values_equal(ev, gv):
-        return ("val", f"{label} expected={_fmt_val(ev)} got={_fmt_val(gv)}")
-    if ek == "exc":
-        if (ev.__module__, ev.__qualname__) != (gv.__module__, gv.__qualname__):
-            return ("exc", f"{label} expected={_fmt_obs(e_obs)} got={_fmt_obs(g_obs)}")
-        ea = e_obs[2] if len(e_obs) > 2 else ()
-        ga = g_obs[2] if len(g_obs) > 2 else ()
-        if not _values_equal(ea, ga):
-            return ("args", f"{label} expected={_fmt_obs(e_obs)} got={_fmt_obs(g_obs)}")
-    return None
 
 
 def _compare_runs(exp_out: list[tuple[str, Any]], got_out: list[tuple[str, Any]], got_leaks: list[tuple[str, int, int]], exp_leaks: list[tuple[str, int, int]]) -> tuple[str, str] | None:
@@ -273,7 +221,10 @@ def _eval_case(fn_node: ast.FunctionDef, calls: list[tuple[str, tuple[Any, ...]]
 
 class _AstGen:
     def __init__(self, seed: int) -> None:
-        self.rng, self._math_rng, self.seq = random.Random(seed), random.Random(seed ^ 0x9E3779B97F4A7C15), 0
+        self.rng = random.Random(seed)
+        self._math_rng = random.Random(seed ^ 0x9E3779B97F4A7C15)
+        self._shape_rng = random.Random(seed ^ 0xA5A55A5A3C3CC3C3)
+        self.seq = 0
 
     def _id(self, p: str) -> str:
         self.seq += 1
@@ -393,6 +344,58 @@ class _AstGen:
             )
         return tuple(self.rng.choice(INT_BOUNDARY + FLOAT_BOUNDARY + BOOL_BOUNDARY) if nasty else self.rng.choice((-3, 2, 5, -1.5, 2.5, True, False)) for _ in range(n))
 
+    def _is_none_guard(self, arg: str, profile: str, body_after: list[ast.stmt] | None = None) -> ast.If:
+        fallback = ast.Constant(value=0.0 if profile == "float" else -1)
+        if self._shape_rng.random() < 0.5:
+            return ast.If(
+                test=ast.Compare(left=self._name(arg), ops=[ast.Is()], comparators=[ast.Constant(value=None)]),
+                body=[ast.Return(value=fallback)],
+                orelse=[],
+            )
+        if body_after is not None:
+            return ast.If(
+                test=ast.Compare(left=self._name(arg), ops=[ast.IsNot()], comparators=[ast.Constant(value=None)]),
+                body=body_after,
+                orelse=[ast.Return(value=fallback)],
+            )
+        pass_val = ast.UnaryOp(op=ast.USub(), operand=self._name(arg)) if profile != "mixed" else self._name(arg)
+        return ast.If(
+            test=ast.Compare(left=self._name(arg), ops=[ast.IsNot()], comparators=[ast.Constant(value=None)]),
+            body=[ast.Return(value=pass_val)],
+            orelse=[ast.Return(value=fallback)],
+        )
+
+    def _early_ret_shape(self, arg: str, profile: str) -> ast.If:
+        zero = ast.Constant(value=0.0 if profile == "float" else 0)
+        # Alternate between my_abs (`return -x`) and relu (`return 0`).
+        neg_body = ast.UnaryOp(op=ast.USub(), operand=self._name(arg)) if self._shape_rng.random() < 0.5 else zero
+        return ast.If(
+            test=ast.Compare(left=self._name(arg), ops=[ast.Lt()], comparators=[ast.Constant(value=0.0 if profile == "float" else 0)]),
+            body=[ast.Return(value=neg_body)],
+            orelse=[],
+        )
+
+    def _multiway_if_stmt(self, var: str, target: str, profile: str, early_ret: bool) -> ast.If:
+        thresholds = (-2.5, 0.0, 1.0, 3.5, 7.0) if profile == "float" else (-3, 0, 2, 7, 15)
+        arms: list[ast.stmt] = []
+        for idx, val in enumerate(thresholds):
+            expr = ast.BinOp(left=self._name(var), op=ast.Add(), right=ast.Constant(value=float(idx) if profile == "float" else idx))
+            arms.append(ast.Return(value=expr) if early_ret else ast.Assign(targets=[self._name(target, False)], value=expr))
+        tail_expr = ast.BinOp(left=self._name(var), op=ast.Sub(), right=ast.Constant(value=1.0 if profile == "float" else 1))
+        orelse: list[ast.stmt] = [ast.Return(value=tail_expr) if early_ret else ast.Assign(targets=[self._name(target, False)], value=tail_expr)]
+        for thresh, arm in reversed(list(zip(thresholds, arms))):
+            op: ast.cmpop = ast.Eq() if thresh == 0 else ast.Lt()
+            orelse = [
+                ast.If(
+                    test=ast.Compare(left=self._name(var), ops=[op], comparators=[ast.Constant(value=thresh)]),
+                    body=[arm],
+                    orelse=orelse,
+                )
+            ]
+        node = orelse[0]
+        assert isinstance(node, ast.If)
+        return node
+
     def generate(self) -> tuple[ast.FunctionDef, list[tuple[str, tuple[Any, ...]]], str | None, str]:
         p = self.rng.random()
         profile = "int" if p < 0.45 else ("float" if p < 0.90 else "mixed")
@@ -402,9 +405,34 @@ class _AstGen:
         body.extend(self._stmts(all_vars, all_vars, profile, depth=1 if self.rng.random() < 0.55 else 2, in_loop=False, count=self.rng.randint(1, 3)))
         ret: ast.expr = ast.Tuple(elts=[self._name(x) for x in self.rng.sample(all_vars, 2)], ctx=ast.Load()) if (self.rng.random() < 0.25 and len(all_vars) >= 2) else self._name(self.rng.choice(all_vars))
         body.append(ast.Return(value=ret))
-        fn = ast.FunctionDef(name=fn_name, args=ast.arguments(posonlyargs=[], args=[ast.arg(arg=a) for a in arg_names], kwonlyargs=[], kw_defaults=[], defaults=[]), body=body, decorator_list=[], returns=None, type_comment=None)
         primary, nasty = self._make_args(len(arg_names), profile, False), self._make_args(len(arg_names), profile, True)
         calls = [("primary", primary), ("nasty", nasty)]
+        shape_roll = self._shape_rng.random()
+        if shape_roll < 0.10:
+            body.insert(0, self._is_none_guard(arg_names[0], profile))
+            none_args = (None,) + primary[1:]
+            calls.append(("nasty", none_args))
+            if profile == "mixed":
+                calls.append(("primary", none_args))
+        elif shape_roll < 0.20:
+            early = self._early_ret_shape(arg_names[0], profile)
+            if profile == "mixed":
+                calls.append(("nasty", (None,) + primary[1:]))
+                guard = self._is_none_guard(arg_names[0], profile, body_after=[early, *body])
+                body = [guard] if any(isinstance(op, ast.IsNot) for op in guard.test.ops) else [guard, early, *body]
+            else:
+                body.insert(0, early)
+        elif shape_roll < 0.30:
+            early_ret = self._shape_rng.random() < 0.5
+            chain = self._multiway_if_stmt(arg_names[0], locals_pool[0], profile, early_ret=early_ret)
+            # Keep `is None` / `is not None` guard ahead of comparisons while keeping the chain reachable.
+            if profile == "mixed":
+                calls.append(("nasty", (None,) + primary[1:]))
+                guard = self._is_none_guard(arg_names[0], profile, body_after=[chain, *body])
+                body = [guard] if any(isinstance(op, ast.IsNot) for op in guard.test.ops) else [guard, chain, *body]
+            else:
+                body.insert(len(locals_pool), chain)
+        fn = ast.FunctionDef(name=fn_name, args=ast.arguments(posonlyargs=[], args=[ast.arg(arg=a) for a in arg_names], kwonlyargs=[], kw_defaults=[], defaults=[]), body=body, decorator_list=[], returns=None, type_comment=None)
         used = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)} & {"range", "math", "abs"}
         shadow = self.rng.choice(sorted(used)) if (used and self.rng.random() < 0.22) else None
         if shadow:
@@ -475,21 +503,16 @@ def _run_stateful_sequence(case_seed: int, opcode_counts: dict[str, int] | None 
                 elif op == "toggle" and under_jit:
                     v16.disable()
                     try:
-                        out.append(("val", fn(*args)))
-                    except BaseException as exc:
-                        out.append(("exc", type(exc), exc.args))
-                    v16.enable(warmup=1)
+                        out.append(_capture_obs(fn, args))
+                    finally:
+                        v16.enable(warmup=1)
                     continue
                 elif op == "reload_math":
                     sys.modules.pop("math", None)
                     gc.collect()
                     ns["math"] = importlib.import_module("math")
-                try:
-                    use_call = under_jit and op == "call" and callable(explicit_call)
-                    res = explicit_call(fn, *args) if use_call else fn(*args)
-                    out.append(("val", res))
-                except BaseException as exc:
-                    out.append(("exc", type(exc), exc.args))
+                use_call = under_jit and op == "call" and callable(explicit_call)
+                out.append(_capture_obs(explicit_call, (fn, *args)) if use_call else _capture_obs(fn, args))
                 if under_jit and v16.is_enabled():
                     last_info = v16.inspect(fn)
                     err = _check_inspect_invariants(last_info, prev_cnt)
@@ -1482,6 +1505,83 @@ class DiffFuzzerTests(unittest.TestCase):
         self.assertIn("ZeroDivisionError", st_kind[1])
         self.assertIn("0", st_kind[1])
 
+        # Stateful toggle branch must preserve traceback line comparison.
+        line_code = orig_compile(
+            "import v16\n"
+            "MODE = None\n"
+            "CALLS = 0\n"
+            "def f_state(a, b):\n"
+            "    global MODE, CALLS\n"
+            "    CALLS += 1\n"
+            "    if CALLS == 1:\n"
+            "        MODE = v16.is_enabled()\n"
+            "        return 1\n"
+            "    if MODE:\n"
+            "        raise ValueError('same')\n"
+            "    raise ValueError('same')\n",
+            "<stateful_toggle_line_test>",
+            "exec",
+        )
+        same_line_code = orig_compile(
+            "CALLS = 0\n"
+            "def f_state(a, b):\n"
+            "    global CALLS\n"
+            "    CALLS += 1\n"
+            "    if CALLS == 1:\n"
+            "        return 1\n"
+            "    raise ValueError('same')\n",
+            "<stateful_toggle_same_line>",
+            "exec",
+        )
+
+        class _ToggleRng(random.Random):
+            def choice(self, seq: Any) -> Any:
+                return "toggle" if "toggle" in seq else seq[0]
+
+        with mock.patch("builtins.compile", return_value=line_code), mock.patch.object(random, "Random", _ToggleRng):
+            st_line, _ = _run_stateful_sequence(123)
+        self.assertIsNotNone(st_line, "stateful toggle missed traceback line mismatch")
+        assert st_line is not None
+        self.assertEqual(st_line[0], "line", st_line)
+        self.assertIn("step#1", st_line[1])
+        with mock.patch("builtins.compile", return_value=same_line_code), mock.patch.object(random, "Random", _ToggleRng):
+            st_same, _ = _run_stateful_sequence(123)
+        self.assertIsNone(st_same, f"matching stateful toggle lines diverged: {st_same}")
+
+        # Repeated phase names must not pool refcount leak allowances across call groups.
+        retained: list[Any] = []
+        leaked_grp2: list[Any] = []
+        grp_fn = ast.parse(
+            "def f_grp(x, y):\n"
+            "    if x is None:\n"
+            "        if _LEAK[0]:\n"
+            "            _LEAK_BOX.append(y)\n"
+            "        return -1\n"
+            "    _RETAIN.append(y)\n"
+            "    return y\n"
+        ).body[0]
+        assert isinstance(grp_fn, ast.FunctionDef)
+        y_clean = float("3.14159")
+        y_grp2 = float("2.71828")
+        grp_calls = [("primary", (0, y_clean)), ("nasty", (1, y_clean)), ("nasty", (None, y_grp2))]
+        ref_fn, ref_ns, _ = _compile_fn(grp_fn, under_jit=False)
+        jit_fn, jit_ns, _ = _compile_fn(grp_fn, under_jit=True)
+        ref_ns.update({"_LEAK": [False], "_LEAK_BOX": leaked_grp2, "_RETAIN": retained})
+        jit_ns.update({"_LEAK": [True], "_LEAK_BOX": leaked_grp2, "_RETAIN": retained})
+        exp_o, exp_l, _ = _run_seq(ref_fn, ref_ns, grp_calls, None)
+        got_o, got_l, _ = _run_seq(jit_fn, jit_ns, grp_calls, None)
+        grp_diff = _compare_runs(exp_o, got_o, got_l, exp_l)
+        self.assertIsNotNone(grp_diff, f"second nasty group leak hid behind first group: {exp_l} vs {got_l}")
+        assert grp_diff is not None
+        self.assertEqual(grp_diff[0], "rc", grp_diff)
+        self.assertIn("nasty#2.arg[1]", grp_diff[1])
+        jit_ns["_LEAK"][0] = False
+        exp_o2, exp_l2, _ = _run_seq(ref_fn, ref_ns, grp_calls, None)
+        got_o2, got_l2, _ = _run_seq(jit_fn, jit_ns, grp_calls, None)
+        self.assertIsNone(_compare_runs(exp_o2, got_o2, got_l2, exp_l2))
+        retained.clear()
+        leaked_grp2.clear()
+
     def test_repro_preserves_profiles(self) -> None:
         import shlex
         from unittest import mock
@@ -1684,6 +1784,266 @@ class DiffFuzzerTests(unittest.TestCase):
         mismatch, _ = _eval_case(alias_node, alias_calls, None)
         self.assertIsNone(mismatch, f"aliased list mutation mismatch: {mismatch}")
 
+    def test_hostile_subclass_fuzz(self) -> None:
+        """Seeded hostile subclasses and boundary scalars match stock CPython exactly."""
+        class _SubDict(dict):
+            def __eq__(self, other: object) -> bool:
+                return True
+
+            def items(self):
+                return []
+
+        class _SubBytes(bytes):
+            def __eq__(self, other: object) -> bool:
+                return True
+
+        class _SubByteArray(bytearray):
+            def __eq__(self, other: object) -> bool:
+                return True
+
+        class _SubStr(str):
+            def __eq__(self, other: object) -> bool:
+                return True
+
+        class _SubInt(int):
+            def __eq__(self, other: object) -> bool:
+                return True
+
+        class _SubFloat(float):
+            def __eq__(self, other: object) -> bool:
+                return True
+
+        class _SubComplex(complex):
+            @property
+            def real(self) -> float:
+                return 0.0
+
+            @property
+            def imag(self) -> float:
+                return 0.0
+
+        for a, b in (
+            (_SubInt(1), _SubInt(2)),
+            (_SubFloat(0.0), _SubFloat(-0.0)),
+            (_SubComplex(1.0, 2.0), _SubComplex(3.0, 2.0)),
+            (_SubComplex(0.0, 0.0), _SubComplex(-0.0, 0.0)),
+            (_SubStr("a"), _SubStr("b")),
+            (_SubBytes(b"a"), _SubBytes(b"b")),
+            (_SubByteArray(b"a"), _SubByteArray(b"b")),
+            (_SubDict({"a": 1}), _SubDict({"b": 2})),
+            (_SubInt(1), 1),
+        ):
+            eq = _values_equal(a, b)
+            self.assertFalse(eq, f"expected {_fmt_val(a)} != {_fmt_val(b)}, got equal={eq}")
+        c_nan_eq = _values_equal(_SubComplex(float("nan"), 1.0), _SubComplex(float("nan"), 1.0))
+        self.assertTrue(c_nan_eq, "expected matching NaN _SubComplex values to compare equal")
+
+        # Hostile metaclass __eq__ must not admit subclasses onto the exact-hashable set fast path.
+        class _MetaEq(type):
+            def __eq__(cls, other: object) -> bool:
+                return True
+
+            def __hash__(cls) -> int:
+                return type.__hash__(cls)
+
+        class _MetaInt(int, metaclass=_MetaEq):
+            pass
+
+        for sa, sb in (
+            ({1}, {_MetaInt(1)}),
+            ({_MetaInt(1)}, {1}),
+            (frozenset({1}), frozenset({_MetaInt(1)})),
+            (frozenset({_MetaInt(1)}), frozenset({1})),
+        ):
+            eq = _values_equal(sa, sb)
+            self.assertFalse(eq, f"expected {_fmt_val(sa)} != {_fmt_val(sb)} despite metaclass __eq__, got {eq}")
+        self.assertTrue(_values_equal({1, 2}, {2, 1}), "exact int sets should still compare equal")
+        self.assertTrue(_values_equal(frozenset({1, 2}), frozenset({2, 1})), "exact int frozensets should compare equal")
+
+        # Spoofed `__class__ = float` on an int subclass must NOT hit the float branch.
+        class _SpoofFloatInt(int):
+            __class__ = float  # type: ignore[assignment]
+
+            def __float__(self) -> float:
+                return 0.0
+
+        self.assertFalse(
+            _values_equal(_SpoofFloatInt(1), _SpoofFloatInt(2)),
+            f"expected {_fmt_val(_SpoofFloatInt(1))} != {_fmt_val(_SpoofFloatInt(2))}",
+        )
+        self.assertFalse(
+            _values_equal({_SpoofFloatInt(1)}, {_SpoofFloatInt(2)}),
+            f"expected {_fmt_val({_SpoofFloatInt(1)})} != {_fmt_val({_SpoofFloatInt(2)})}",
+        )
+        eq_s_same = _values_equal(_SpoofFloatInt(1), _SpoofFloatInt(1))
+        self.assertTrue(
+            eq_s_same,
+            f"expected {_fmt_val(_SpoofFloatInt(1))} == {_fmt_val(_SpoofFloatInt(1))}, got {eq_s_same!r}",
+        )
+        eq_set_same = _values_equal({_SpoofFloatInt(1)}, {_SpoofFloatInt(1)})
+        self.assertTrue(
+            eq_set_same,
+            f"expected {_fmt_val({_SpoofFloatInt(1)})} == {_fmt_val({_SpoofFloatInt(1)})}, got {eq_set_same!r}",
+        )
+
+        def make_hostile_pool(rng: random.Random) -> list[Any]:
+            return [
+                None,
+                True,
+                False,
+                0,
+                -0.0,
+                0.0,
+                float("nan"),
+                float("inf"),
+                -float("inf"),
+                1 << 63,
+                -(1 << 63),
+                (1 << 53) + 1,
+                _SubInt(rng.choice((-3, 0, 7, 1 << 63))),
+                _SubFloat(rng.choice((-0.0, 0.0, 1.5, float("nan")))),
+                _SubStr(rng.choice(("", "alpha", "z"))),
+                _SubBytes(rng.choice((b"", b"ab", b"\x00\xff"))),
+                _SubByteArray(rng.choice((b"", b"xy", b"\x01\x02"))),
+                _SubDict({rng.choice(("k", 1)): rng.choice((1, 2.5, None))}),
+            ]
+
+        probes = (
+            "def f_h(x, y):\n    if x is None:\n        return -1\n    return x\n",
+            "def f_h(x, y):\n    if x is not None:\n        return (x, y)\n    return None\n",
+            "def f_h(x, y):\n    if x == y:\n        return 1\n    return 0\n",
+            "def f_h(x, y):\n    return x + y\n",
+            "def f_h(x, y):\n    return len(x)\n",
+            "def f_h(x, y):\n    return x[0]\n",
+            "def f_h(x, y):\n    if type(x) is int:\n        return x + 1\n    return (bool(x), x is None)\n",
+            "def f_h(x, y):\n    if x is None:\n        return 0\n    if x == 0:\n        return 1\n    if x == 1:\n        return 2\n    if x == 2:\n        return 3\n    if x == 3:\n        return 4\n    return x\n",
+        )
+        v16.enable(warmup=1)
+        rng = random.Random(DEFAULT_SEED ^ 0xBEEFCAFE)
+        for idx in range(64):
+            fn_node = ast.parse(probes[idx % len(probes)]).body[0]
+            assert isinstance(fn_node, ast.FunctionDef)
+            pool = make_hostile_pool(rng)
+            calls = [
+                ("primary", (rng.choice((1, 2, 1.5, "ab", b"ab", None)), rng.choice((1, 0, -0.0, 2.5)))),
+                ("nasty", (rng.choice(pool), rng.choice(pool))),
+                ("nasty", (rng.choice(pool), rng.choice(pool))),
+            ]
+            mismatch, _ = _eval_case(fn_node, calls, None)
+            self.assertIsNone(mismatch, f"hostile case #{idx} diverged: {mismatch}")
+
+    def test_gen_is_none_and_multiway_if(self) -> None:
+        """_AstGen emits reachable is/is not None guards, early branch returns, and >=5-way if/elif."""
+        def run_traced(fn_node: ast.FunctionDef, args: tuple[Any, ...]) -> tuple[Any, set[int]]:
+            src = ast.unparse(fn_node)
+            ns: dict[str, Any] = {"math": math}
+            exec(compile(src, "<shape_probe>", "exec"), ns)
+            fn = ns[fn_node.name]
+            hit_lines: set[int] = set()
+            prev = sys.gettrace()
+
+            def tracer(frame: Any, event: str, _arg: Any) -> Any:
+                if event == "line" and frame.f_code is fn.__code__:
+                    hit_lines.add(frame.f_lineno)
+                return tracer
+
+            sys.settrace(tracer)
+            try:
+                res = fn(*args)
+            finally:
+                sys.settrace(prev)
+            return res, hit_lines
+
+        saw_is = saw_is_not = saw_none_arg = saw_early_ret_hit = saw_5way_hit = False
+        for idx in range(128):
+            fn, calls, _, profile = _generate_case(DEFAULT_SEED, idx)
+            ast.fix_missing_locations(fn)
+            fn = ast.parse(ast.unparse(fn)).body[0]
+            assert isinstance(fn, ast.FunctionDef)
+            early_lines: set[int] = set()
+            chain_lines: set[int] = set()
+            has_is_not = False
+            for node in ast.walk(fn):
+                if isinstance(node, ast.Compare) and any(isinstance(c, ast.Constant) and c.value is None for c in node.comparators):
+                    saw_is |= any(isinstance(op, ast.Is) for op in node.ops)
+                    if any(isinstance(op, ast.IsNot) for op in node.ops):
+                        saw_is_not = True
+                        has_is_not = True
+                if isinstance(node, ast.If):
+                    if any(isinstance(st, ast.Return) for st in node.body):
+                        for st in node.body:
+                            if isinstance(st, ast.Return):
+                                early_lines.add(st.lineno)
+                    arms, cur = 1, node
+                    while len(cur.orelse) == 1 and isinstance(cur.orelse[0], ast.If):
+                        arms += 1
+                        cur = cur.orelse[0]
+                    if arms >= 5:
+                        chain_lines.add(node.lineno)
+            if any(any(a is None for a in args) for _, args in calls):
+                saw_none_arg = True
+            for _, args in calls:
+                if any(a is None for a in args):
+                    continue
+                if early_lines or chain_lines:
+                    try:
+                        _, hit = run_traced(fn, args)
+                    except Exception:
+                        continue
+                    if hit & early_lines:
+                        saw_early_ret_hit = True
+                    if hit & chain_lines:
+                        saw_5way_hit = True
+            if profile == "mixed" and has_is_not and (early_lines or chain_lines):
+                none_args = (None,) + calls[0][1][1:]
+                fb_val, _ = run_traced(fn, none_args)
+                self.assertEqual(fb_val, -1, f"case #{idx} None call missed fallback: {fb_val!r}")
+        self.assertTrue(
+            all((saw_is, saw_is_not, saw_none_arg, saw_early_ret_hit, saw_5way_hit)),
+            (saw_is, saw_is_not, saw_none_arg, saw_early_ret_hit, saw_5way_hit),
+        )
+        # Deterministically force a mixed `is not None` multiway chain and early return.
+        gen = _AstGen(1)
+        gen._shape_rng.random = lambda: 0.9  # type: ignore[method-assign]
+        chain = gen._multiway_if_stmt("a0", "v0", "mixed", early_ret=True)
+        guarded = gen._is_none_guard("a0", "mixed", body_after=[chain])
+        probe_fn = ast.FunctionDef(
+            name="probe_mixed",
+            args=ast.arguments(posonlyargs=[], args=[ast.arg(arg="a0")], kwonlyargs=[], kw_defaults=[], defaults=[]),
+            body=[guarded],
+            decorator_list=[],
+            returns=None,
+            type_comment=None,
+        )
+        ast.fix_missing_locations(probe_fn)
+        probe_parsed = ast.parse(ast.unparse(probe_fn)).body[0]
+        assert isinstance(probe_parsed, ast.FunctionDef)
+        probe_chain_line = probe_parsed.body[0].body[0].lineno  # type: ignore[attr-defined]
+        fb_val, _ = run_traced(probe_parsed, (None,))
+        ok_val, ok_hits = run_traced(probe_parsed, (5,))
+        self.assertEqual(fb_val, -1, f"None call missed fallback: {fb_val!r}")
+        self.assertEqual(ok_val, 8, f"non-None call missed multiway chain: {ok_val!r}")
+        self.assertIn(probe_chain_line, ok_hits, f"multiway chain unreachable: hits={ok_hits!r} line={probe_chain_line}")
+        early = gen._early_ret_shape("a0", "mixed")
+        early_guard = gen._is_none_guard("a0", "mixed", body_after=[early, ast.Return(value=ast.Name(id="a0", ctx=ast.Load()))])
+        early_fn = ast.FunctionDef(
+            name="probe_early",
+            args=ast.arguments(posonlyargs=[], args=[ast.arg(arg="a0")], kwonlyargs=[], kw_defaults=[], defaults=[]),
+            body=[early_guard],
+            decorator_list=[],
+            returns=None,
+            type_comment=None,
+        )
+        ast.fix_missing_locations(early_fn)
+        early_parsed = ast.parse(ast.unparse(early_fn)).body[0]
+        assert isinstance(early_parsed, ast.FunctionDef)
+        early_ret_line = early_parsed.body[0].body[0].body[0].lineno  # type: ignore[attr-defined]
+        fb_e, _ = run_traced(early_parsed, (None,))
+        hit_e, hit_e_lines = run_traced(early_parsed, (-3,))
+        self.assertEqual(fb_e, -1, f"None call missed early fallback: {fb_e!r}")
+        self.assertEqual(hit_e, 0, f"negative call missed early return: {hit_e!r}")
+        self.assertIn(early_ret_line, hit_e_lines, f"early return unreachable: hits={hit_e_lines!r} line={early_ret_line}")
+
     def test_differential_fuzz_campaign(self) -> None:
         global _LAST_RESULT
         prof_t = _parse_profiles(os.environ.get("V16_FUZZ_PROFILES", DEFAULT_PROFILES))
@@ -1708,6 +2068,712 @@ class DiffFuzzerTests(unittest.TestCase):
             self.assertGreaterEqual(res["compiled_pct"], MIN_COMPILED_PCT, f"Native compile rate {res['compiled_pct']:.1f}% < {MIN_COMPILED_PCT}%")
         elif "scalar" in prof_t:
             self.assertGreater(res["compiled"], 0, f"Expected native compilations under profiles={prof_t}, got 0")
+
+    def test_verify_oracle_and_tmpdir(self) -> None:
+        """Scheduled CI guard for v16.verify cycles, set scaling, lazy import, rc delta, and tmpdir."""
+        import subprocess
+        from unittest import mock
+        import subprocess
+        import v16 as pkg_v16
+        import v16._oracle as oracle_mod
+        import v16.debug as v16_debug
+
+        def make_toggle_fn(seq: list[Any]) -> Any:
+            idx = [0]
+
+            def fn(_x: int) -> Any:
+                val = seq[min(idx[0], len(seq) - 1)]
+                idx[0] += 1
+                return val
+
+            return fn
+
+        # 1. Freshly allocated cyclic lists/dicts (back-ref before scalar) + self-containing set subclass.
+        def make_cyc_list(val: int) -> list[object]:
+            xs: list[object] = []
+            xs.append(xs)
+            xs.append(val)
+            return xs
+
+        def make_cyc_dict(val: int) -> dict[str, object]:
+            d: dict[str, object] = {}
+            d["self"] = d
+            d["k"] = val
+            return d
+
+        rep_cl = pkg_v16.verify(lambda: make_cyc_list(1), (), runs=3)
+        self.assertTrue(rep_cl["ok"], f"cyclic list verify failed: {rep_cl!r}")
+        rep_cd = pkg_v16.verify(lambda: make_cyc_dict(1), (), runs=3)
+        self.assertTrue(rep_cd["ok"], f"cyclic dict verify failed: {rep_cd!r}")
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            pkg_v16.verify(make_toggle_fn([make_cyc_list(1), make_cyc_list(2)]), (0,), runs=3)
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            pkg_v16.verify(make_toggle_fn([make_cyc_dict(1), make_cyc_dict(2)]), (0,), runs=3)
+
+        class _SelfSet(set):
+            def __hash__(self) -> int:
+                return 0
+
+        ss_a, ss_b, ss_c = _SelfSet(), _SelfSet(), _SelfSet()
+        ss_a.add(ss_a)
+        ss_b.add(ss_b)
+        ss_b.add(1)
+        ss_c.add(ss_c)
+        ss_c.add(2)
+        rep_ss = pkg_v16.verify(lambda: ss_a, (), runs=3)
+        self.assertTrue(rep_ss["ok"], f"self-set verify failed: {rep_ss!r}")
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            pkg_v16.verify(make_toggle_fn([ss_b, ss_c]), (0,), runs=3)
+        self.assertIn("<_SelfSet>", _fmt_val(ss_a))
+
+        # 2. Rejected set candidate must roll back `_seen` before comparing later tuple fields.
+        ta, tb = (-1,), (-2,)
+        sx, sy = {ta, tb}, {tb, ta}
+        self.assertNotEqual(next(iter(sx)), next(iter(sy)))
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            pkg_v16.verify(make_toggle_fn([(sx, next(iter(sx))), (sy, next(iter(sy)))]), (0,), runs=3)
+        rep_rb = pkg_v16.verify(make_toggle_fn([(sx, ta), (sy, ta)]), (0,), runs=3)
+        self.assertTrue(rep_rb["ok"], f"equal colliding-set second field failed: {rep_rb!r}")
+
+        # 3. Exact-int set matching must beat O(n^2) list.remove on both same and reversed order.
+        def list_remove_eq(s0: set[int], s1: set[int]) -> bool:
+            remaining = list(s1)
+            try:
+                for item in s0:
+                    remaining.remove(item)
+            except ValueError:
+                return False
+            return True
+
+        n_set = 4000
+        for label, s_a, s_b in (
+            ("same", set(range(n_set)), set(range(n_set))),
+            ("rev", set(range(n_set)), set(reversed(range(n_set)))),
+        ):
+            with mock.patch.object(oracle_mod, "values_equal", wraps=oracle_mod.values_equal) as spy_eq:
+                rep = pkg_v16.verify(make_toggle_fn([s_a, s_b]), (0,), runs=3)
+            self.assertTrue(rep["ok"], f"{label}: {rep!r}")
+            self.assertLessEqual(spy_eq.call_count, 3, f"{label}: calls={spy_eq.call_count}")
+        # Self-calibrating check at n=20000 catches non-recursive O(n^2) list.remove scans.
+        s_big_a, s_big_b = set(range(20000)), set(range(20000))
+        t_fast_samples = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            fast_ok = oracle_mod.values_equal(s_big_a, s_big_b)
+            self.assertTrue(fast_ok, f"values_equal rejected equal int sets (len={len(s_big_a)}): {fast_ok!r}")
+            t_fast_samples.append(time.perf_counter() - t0)
+        t_fast = sorted(t_fast_samples)[1]
+        t0 = time.perf_counter()
+        quad_ok = list_remove_eq(s_big_a, s_big_b)
+        self.assertTrue(quad_ok, f"list_remove_eq rejected equal int sets (len={len(s_big_a)}): {quad_ok!r}")
+        t_quad = time.perf_counter() - t0
+        self.assertLess(
+            t_fast * 5.0,
+            t_quad,
+            f"non-linear exact-int set (n=20000): fast={t_fast:.5f}s quad={t_quad:.5f}s",
+        )
+
+        # 4. Self-referential clear/add, custom subclasses, memoryview, and single-slot remember pass cleanly.
+        cyc_arg: list[object] = []
+        cyc_arg.append(cyc_arg)
+        cyc_dict: dict[str, object] = {}
+        cyc_dict["self"] = cyc_dict
+        rep_cl_a = pkg_v16.verify(lambda a: a.clear(), (cyc_arg,), runs=3, thorough=True)
+        self.assertTrue(rep_cl_a["ok"], f"cyclic list clear failed: {rep_cl_a!r}")
+        rep_cl_d = pkg_v16.verify(lambda d: d.clear(), (cyc_dict,), runs=3, thorough=True)
+        self.assertTrue(rep_cl_d["ok"], f"cyclic dict clear failed: {rep_cl_d!r}")
+        rep_app = pkg_v16.verify(lambda a: a.append(a), ([],), runs=3, thorough=True)
+        self.assertTrue(rep_app["ok"], f"self append failed: {rep_app!r}")
+        last_slot: list[object] = [None]
+
+        def remember_list(a: list[object]) -> None:
+            last_slot[0] = a
+
+        rep_rl = pkg_v16.verify(remember_list, ([],), runs=3, thorough=True)
+        self.assertTrue(rep_rl["ok"], f"remember_list failed: {rep_rl!r}")
+        last_slot[0] = None
+
+        # Temporary memoryview(bytearray), attribute-hash tuple key dict, and transforming bytearray subclass.
+        rep_mv = pkg_v16.verify(lambda a: memoryview(a), (bytearray(b"x"),), runs=3, thorough=True)
+        self.assertTrue(rep_mv["ok"], f"memoryview verify failed: {rep_mv!r}")
+
+        class _AttrKey(tuple):
+            def __hash__(self) -> int:
+                return self.h  # type: ignore[attr-defined]
+
+        ak = _AttrKey((1,))
+        ak.h = 1  # type: ignore[attr-defined]
+        ak_dict = {ak: 2}
+        rep_ak = pkg_v16.verify(lambda a: ak_dict, ([],), runs=3, thorough=True)
+        self.assertTrue(rep_ak["ok"], f"attr-hash dict verify failed: {rep_ak!r}")
+
+        class _BangBytes(bytearray):
+            def __init__(self, data: bytes) -> None:
+                super().__init__(data + b"!")
+
+        bb_in = iter([b"x", b"x!", b"x!", b"x!"])
+        with self.assertRaisesRegex(AssertionError, r"Differential mismatch \(val\)"):
+            pkg_v16.verify(lambda a: _BangBytes(next(bb_in)), ([],), runs=3)
+
+        # Shared list AND dict rows repeated N times stay linear (no repeated dict.items() enumeration).
+        for row_name, row_obj in (
+            ("list", [0] * 4000),
+            ("dict", dict.fromkeys(range(4000), 0)),
+        ):
+            t_row0 = time.perf_counter()
+            rep_row = pkg_v16.verify(lambda a, _r=row_obj: [_r] * len(a), ([0] * 4000,), runs=3, thorough=False)
+            row_elapsed = time.perf_counter() - t_row0
+            self.assertTrue(rep_row["ok"], f"shared {row_name} row verify failed: {rep_row!r}")
+            self.assertLess(row_elapsed, 2.0, f"shared {row_name} row regressed to quadratic: {row_elapsed:.3f}s")
+
+        # Exponentially shared DAG mismatch formatting stays bounded without exhausting memory.
+        dag: list[object] = [0]
+        for _ in range(28):
+            dag = [dag, dag]
+        dag_msg = oracle_mod.fmt_val(dag)
+        self.assertLess(len(dag_msg), 4096, f"fmt_val expanded DAG: len={len(dag_msg)}")
+
+        # Observe `pkg_v16.is_enabled()` inside target so removing `with disabled():` fails (`LUowE`).
+        for mode in ("ret", "exc"):
+            states: list[bool] = []
+            pkg_v16.enable(warmup=1)
+
+            def probe_enabled(_mode: str = mode, _st: list[bool] = states) -> int:
+                _st.append(pkg_v16.is_enabled())
+                if _mode == "exc":
+                    raise ValueError("same")
+                return 1
+
+            with self.subTest(enabled_probe=mode):
+                rep_en = pkg_v16.verify(probe_enabled, (), runs=3, thorough=True)
+                self.assertTrue(rep_en["ok"], f"enabled probe ({mode}) failed: {rep_en!r}")
+                self.assertEqual(states, [False, True, True, True, False, True], (mode, states))
+                self.assertTrue(pkg_v16.is_enabled(), f"verify did not restore enabled state ({mode})")
+
+        # Wrong mutation on any regular/disabled/resume call must fail even when exceptions match.
+        for bad_call, expected_label in ((2, "run 0"), (3, "run 1"), (4, "run 2"), (5, "disabled"), (6, "resume")):
+            for mode in ("ret", "exc"):
+                m_calls = [0]
+
+                def mut_at_step(a: list[float], _target: int = bad_call, _mode: str = mode) -> int:
+                    m_calls[0] += 1
+                    a[0] = -0.0 if m_calls[0] == _target else 0.0
+                    if _mode == "exc":
+                        raise ValueError("same")
+                    return 1
+
+                with self.subTest(bad_mut=bad_call, mode=mode):
+                    with self.assertRaisesRegex(AssertionError, rf"Mutated arg\[0\].*{expected_label}"):
+                        pkg_v16.verify(mut_at_step, ([1.0],), runs=3, thorough=True)
+
+        # Nested subclass mutation diagnostics preserve exact element types in list & dict.
+        class _SubI(int):
+            pass
+
+        lc = [0]
+
+        def mut_list_sub(a: list[object]) -> None:
+            lc[0] += 1
+            a[0] = _SubI(1) if lc[0] == 2 else 1
+
+        dc = [0]
+
+        def mut_dict_sub(d: dict[str, object]) -> None:
+            dc[0] += 1
+            d["k"] = _SubI(1) if dc[0] == 2 else 1
+
+        with self.assertRaisesRegex(AssertionError, r"Mutated arg\[0\].*run 0.*1<_SubI>.*1<int>"):
+            pkg_v16.verify(mut_list_sub, ([0],), runs=3, thorough=True)
+        with self.assertRaisesRegex(AssertionError, r"Mutated arg\[0\].*run 0.*1<_SubI>.*1<int>"):
+            pkg_v16.verify(mut_dict_sub, ({"k": 0},), runs=3, thorough=True)
+
+        # Scalar leak confined to resume (call 6) fails for both return and exception paths.
+        for mode in ("ret", "exc"):
+            sc_saved: list[object] = []
+
+            def scalar_leak_resume(x: float, _mode: str = mode) -> float:
+                sc_saved.append(x if len(sc_saved) == 5 else None)
+                if _mode == "exc":
+                    raise ValueError("same")
+                return 0.0
+
+            probe_f = float("1.234567")
+            self.assertLess(sys.getrefcount(probe_f), 1 << 30, repr(probe_f))
+            with self.subTest(scalar_resume_mode=mode):
+                with self.assertRaisesRegex(AssertionError, "Refcount leak/underflow on arg\\[0\\]"):
+                    pkg_v16.verify(scalar_leak_resume, (probe_f,), runs=3, thorough=True)
+                sc_saved.clear()
+
+        # Scalar-only and no-arg verify() keep full gc.collect() count independent of `runs` (incl. thorough).
+        for s_args in ((), (1, 2)):
+            for is_th in (False, True):
+                counts_by_runs = []
+                for n_runs in (3, 10):
+                    with mock.patch.object(pkg_v16.gc, "collect", wraps=pkg_v16.gc.collect) as spy_gc:
+                        rep_sc = pkg_v16.verify(lambda *xs: sum(xs), s_args, runs=n_runs, thorough=is_th)
+                    self.assertTrue(rep_sc["ok"], f"scalar verify {s_args} runs={n_runs}: {rep_sc!r}")
+                    counts_by_runs.append(spy_gc.call_count)
+                self.assertEqual(
+                    counts_by_runs,
+                    [2, 2],
+                    f"gc.collect scaled with runs for {s_args} thorough={is_th}: {counts_by_runs}",
+                )
+
+        # 5. `import v16` stays free of eager `v16._oracle` import.
+        lazy_chk = subprocess.run(
+            [sys.executable, "-c", "import sys, v16; assert 'v16._oracle' not in sys.modules, list(sys.modules)"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(lazy_chk.returncode, 0, f"v16 imported _oracle eagerly: {lazy_chk.stderr}")
+
+        # 6. Package verifier checks must still pass when campaign selects `v16._v16` (no `.verify`).
+        if os.environ.get("V16_MODULE") != "v16._v16":
+            mod_chk = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import os, sys, unittest; "
+                        "sys.path.insert(0, os.path.dirname(sys.argv[1])); "
+                        "import test_diff_fuzzer as tdf; "
+                        "assert not hasattr(tdf.v16, 'verify'), dir(tdf.v16); "
+                        "res = unittest.TextTestRunner(verbosity=0).run("
+                        "unittest.TestSuite(["
+                        "tdf.DiffFuzzerTests('test_verify_oracle_and_tmpdir'), "
+                        "tdf.DiffFuzzerTests('test_oracle_sharing_and_interrupt'), "
+                        "tdf.DiffFuzzerTests('test_oracle_diff_sets_and_rollback')])); "
+                        "raise SystemExit(0 if res.wasSuccessful() else 1)"
+                    ),
+                    __file__,
+                ],
+                env=dict(os.environ, V16_MODULE="v16._v16"),
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(
+                mod_chk.returncode,
+                0,
+                f"V16_MODULE=v16._v16 verifier check failed:\n{mod_chk.stdout}\n{mod_chk.stderr}",
+            )
+
+        # 6. `bisect_command()` rejects omitted/None/empty dir, /tmp, /private/tmp, and symlinks to them.
+        sys_roots = ("/tmp", "/private/tmp")
+        is_sys_tmp = lambda p: any(
+            os.path.realpath(p) == r or os.path.realpath(p).startswith(r + os.sep) for r in sys_roots
+        )
+        orig_tmp = v16_debug.tempfile.TemporaryDirectory
+        with v16_debug._scratch_tmpdir(prefix="v16_sched_tmp_") as base:
+            link_tmp = os.path.join(base, "link_tmp")
+            cache_dir = os.path.join(base, "cache")
+            os.makedirs(cache_dir)
+            os.symlink("/tmp", link_tmp)
+            seen_dirs: list[tuple[object, str]] = []
+
+            def spy_tmp(*args: Any, **kwargs: Any) -> Any:
+                raw_dir = kwargs["dir"] if "dir" in kwargs else (args[2] if len(args) > 2 else None)
+                td = orig_tmp(*args, **kwargs)
+                seen_dirs.append((raw_dir, td.name))
+                return td
+
+            with (
+                mock.patch.dict(os.environ, {"TMPDIR": link_tmp, "XDG_CACHE_HOME": cache_dir}, clear=False),
+                mock.patch.object(v16_debug.tempfile, "TemporaryDirectory", side_effect=spy_tmp),
+            ):
+                res = v16_debug.bisect_command([sys.executable, "-c", "print('ok')"], warmup=2, timeout_sec=15.0)
+            self.assertEqual(res["status"], "clean", res)
+            self.assertTrue(
+                seen_dirs
+                and all(
+                    isinstance(raw, str) and raw and not is_sys_tmp(raw) and not is_sys_tmp(actual)
+                    for raw, actual in seen_dirs
+                ),
+                seen_dirs,
+            )
+
+    def test_oracle_sharing_and_interrupt(self) -> None:
+        """Preserve wrapper sharing parity (return/exc) and propagate KeyboardInterrupt immediately."""
+        import v16 as pkg_v16
+
+        def make_seq(seq: list[Any]) -> Callable[..., Any]:
+            idx = [0]
+
+            def f(a: Any) -> Any:
+                val = seq[min(idx[0], len(seq) - 1)]
+                idx[0] += 1
+                if isinstance(val, BaseException):
+                    raise val
+                return val
+
+            return f
+
+        # 1. Split/merge of ownership-bearing wrappers fails on return & exc.
+        for kind in ("list", "bytearray", "tuple", "frozenset"):
+            for mode in ("ret", "exc"):
+                for case in ("split", "merge"):
+                    calls = [0]
+
+                    def wrapper_fn(
+                        a: Any, _kind: str = kind, _mode: str = mode, _case: str = case
+                    ) -> Any:
+                        calls[0] += 1
+                        if _kind == "list":
+                            box: Any = [a]
+                            other: Any = [a]
+                        elif _kind == "bytearray":
+                            box = bytearray(b"xy")
+                            other = box.copy()
+                        elif _kind == "frozenset":
+                            box = frozenset([a])
+                            other = frozenset([a])
+                        else:
+                            box = (a,)
+                            other = (a,)
+                        if _case == "split":
+                            pair = (box, box) if calls[0] == 1 else (box, other)
+                        else:
+                            pair = (box, other) if calls[0] == 1 else (box, box)
+                        if _mode == "exc":
+                            raise ValueError(*pair)
+                        return pair
+
+                    with self.subTest(wrapper_kind=kind, wrapper_mode=mode, case=case):
+                        arg = int("10" * 30) + 7 if kind == "frozenset" else [1]
+                        with self.assertRaisesRegex(AssertionError, r"Differential mismatch"):
+                            pkg_v16.verify(wrapper_fn, (arg,), runs=3)
+
+        # Matching shared, separate, and cyclic wrappers pass.
+        def shared_ret(a: Any) -> Any:
+            box = [a]
+            return (box, box)
+
+        def separate_ret(a: Any) -> Any:
+            return ([a], [a])
+
+        def cyclic_ret(a: Any) -> Any:
+            box: list[Any] = [a]
+            box.append(box)
+            return (box, box)
+
+        def shared_ba(_a: Any) -> Any:
+            b = bytearray(b"xy")
+            return (b, b)
+
+        def separate_ba(_a: Any) -> Any:
+            return (bytearray(b"xy"), bytearray(b"xy"))
+
+        def shared_fs(a: Any) -> Any:
+            fs = frozenset([a])
+            return (fs, fs)
+
+        def separate_fs(a: Any) -> Any:
+            return (frozenset([a]), frozenset([a]))
+
+        for ok_fn in (shared_ret, separate_ret, cyclic_ret, shared_ba, separate_ba):
+            rep = pkg_v16.verify(ok_fn, ([1],), runs=3)
+            self.assertTrue(rep["ok"], f"{ok_fn.__name__} failed: {rep!r}")
+        heap_int = int("10" * 30) + 7
+        for ok_fs in (shared_fs, separate_fs):
+            rep = pkg_v16.verify(ok_fs, (heap_int,), runs=3)
+            self.assertTrue(rep["ok"], f"{ok_fs.__name__} failed: {rep!r}")
+
+        # 2. KeyboardInterrupt propagates immediately from stock (call 1) or checked (call 2) call.
+        for raise_at in (1, 2):
+            for initial_enabled in (True, False):
+                if initial_enabled:
+                    pkg_v16.enable(warmup=1)
+                else:
+                    pkg_v16.disable()
+                seen_calls = [0]
+
+                def kb_fn(x: int, _at: int = raise_at) -> int:
+                    seen_calls[0] += 1
+                    if seen_calls[0] == _at:
+                        raise KeyboardInterrupt("stop")
+                    return x
+
+                with self.subTest(kb_at=raise_at, enabled=initial_enabled):
+                    with self.assertRaises(KeyboardInterrupt):
+                        pkg_v16.verify(kb_fn, (1,), runs=3)
+                    self.assertEqual(seen_calls[0], raise_at, f"target restarted after Ctrl-C: {seen_calls[0]}")
+                    self.assertIs(pkg_v16.is_enabled(), initial_enabled, "verify failed to restore enabled state")
+        pkg_v16.enable(warmup=1)
+        rep_exc = pkg_v16.verify(make_seq([ValueError("ok"), ValueError("ok")]), (0,), runs=3)
+        self.assertTrue(rep_exc["ok"], f"matching ValueError failed: {rep_exc!r}")
+
+    def test_oracle_diff_sets_and_rollback(self) -> None:
+        """Scheduled coverage for late diff paths, set/float-set scaling, rollback, cycles, and lazy import."""
+        import subprocess
+        import v16 as pkg_v16
+        import v16._oracle as oracle_mod
+
+        def make_seq(seq: list[Any]) -> Callable[..., Any]:
+            idx = [0]
+
+            def f(x: Any) -> Any:
+                val = seq[min(idx[0], len(seq) - 1)]
+                idx[0] += 1
+                if isinstance(val, BaseException):
+                    raise val
+                return val
+
+            return f
+
+        # 1. Late diff at index 63 identifies $[63] and exact 0 vs 1 leaves (return & mutation).
+        with self.assertRaisesRegex(AssertionError, r"\$\[63\].*0<int>.*1<int>"):
+            pkg_v16.verify(make_seq([[0] * 64, [0] * 63 + [1]]), (0,), runs=3)
+        mc = [0]
+
+        def late_mut(xs: list[int]) -> int:
+            mc[0] += 1
+            if mc[0] == 2:
+                xs[63] = 1
+            return 1
+
+        with self.assertRaisesRegex(AssertionError, r"arg\[0\]\[63\].*1<int>.*0<int>"):
+            pkg_v16.verify(late_mut, ([0] * 64,), runs=3, thorough=True)
+
+        # 2. Repeated set/frozenset rows stay linear; late diff after repeated list/dict rows stays linear.
+        for s_name, row_obj, bad_obj in (
+            ("set", set(range(4000)), set(range(3999)) | {99999}),
+            ("frozenset", frozenset(range(4000)), frozenset(range(3999)) | {99999}),
+        ):
+            t0 = time.perf_counter()
+            rep_s = pkg_v16.verify(lambda a, _r=row_obj: [_r] * len(a), ([0] * 4000,), runs=3, thorough=False)
+            elapsed = time.perf_counter() - t0
+            self.assertTrue(rep_s["ok"], f"repeated {s_name} row failed: {rep_s!r}")
+            self.assertLess(elapsed, 2.0, f"repeated {s_name} row regressed to quadratic: {elapsed:.3f}s")
+            with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+                pkg_v16.verify(make_seq([[row_obj], [bad_obj]]), (0,), runs=3)
+
+        late_row = [0] * 4000
+        t_late = time.perf_counter()
+        with self.assertRaisesRegex(AssertionError, r"\$\[4000\].*0\.0<float:0000000000000000>.*-0\.0<float:8000000000000000>"):
+            pkg_v16.verify(make_seq([[late_row] * 4000 + [0.0], [late_row] * 4000 + [-0.0]]), (0,), runs=3)
+        self.assertLess(time.perf_counter() - t_late, 2.0, "late diff after shared rows regressed to quadratic")
+
+        # 2b. Set diff past formatting budget identifies exact missing and extra typed members.
+        for cls in (set, frozenset):
+            s64_a = cls(range(64))
+            s64_b = cls(range(63)) | cls([64])
+            with self.assertRaisesRegex(AssertionError, r"missing=\[63<int>\].*extra=\[64<int>\]"):
+                pkg_v16.verify(make_seq([s64_a, s64_b]), (0,), runs=3)
+
+        # 3. Exact float/None/complex set/frozenset equality (including mixed w/ tuple) is linear.
+        for cls in (set, frozenset):
+            f_a = cls(float(i) for i in range(20000)) | cls([None, complex(1.0, 2.0)])
+            f_b = cls(float(i) for i in range(20000)) | cls([None, complex(1.0, 2.0)])
+            self.assertIn(complex(1.0, 2.0), f_a, f"{cls.__name__} dropped complex member")
+            self.assertTrue(
+                any(type(x) is complex for x in f_a),
+                f"{cls.__name__} deduplicated complex into float",
+            )
+            t0 = time.perf_counter()
+            self.assertTrue(oracle_mod.values_equal(f_a, f_b), f"equal {cls.__name__} mixed scalar set rejected")
+            self.assertLess(time.perf_counter() - t0, 1.0, f"mixed scalar {cls.__name__} regressed to quadratic")
+            c_a = cls(complex(float(i), 1.0) for i in range(10000))
+            c_b = cls(complex(float(i), 1.0) for i in range(10000))
+            t_c = time.perf_counter()
+            self.assertTrue(oracle_mod.values_equal(c_a, c_b), f"equal {cls.__name__} complex set rejected")
+            self.assertLess(time.perf_counter() - t_c, 1.0, f"complex {cls.__name__} regressed to quadratic")
+            mixed_a = cls(float(i) for i in range(20000)) | cls([(1,)])
+            mixed_b = cls(float(i) for i in range(20000)) | cls([(1,)])
+            mixed_bad_tup = cls(float(i) for i in range(20000)) | cls([(2,)])
+            mixed_bad_zero = cls(float(i) for i in range(1, 20000)) | cls([-0.0, (1,)])
+            t_m = time.perf_counter()
+            self.assertTrue(oracle_mod.values_equal(mixed_a, mixed_b), f"mixed {cls.__name__} w/ tuple rejected")
+            self.assertLess(time.perf_counter() - t_m, 1.0, f"mixed {cls.__name__} w/ tuple regressed to quadratic")
+            self.assertFalse(oracle_mod.values_equal(mixed_a, mixed_bad_tup), f"mixed {cls.__name__} ignored tuple change")
+            self.assertFalse(oracle_mod.values_equal(mixed_a, mixed_bad_zero), f"mixed {cls.__name__} ignored -0.0")
+            self.assertFalse(oracle_mod.values_equal(cls([0.0]), cls([-0.0])), f"{cls.__name__} conflated -0.0/0.0")
+            self.assertFalse(
+                oracle_mod.values_equal(cls([complex(1.0, 0.0)]), cls([complex(1.0, -0.0)])),
+                f"{cls.__name__} conflated complex -0.0/+0.0",
+            )
+            self.assertFalse(
+                oracle_mod.values_equal(cls([None, 1]), cls([0, 1])),
+                f"{cls.__name__} conflated None/0",
+            )
+            self.assertFalse(
+                oracle_mod.values_equal(cls([None]), cls([0])),
+                f"{cls.__name__} conflated singleton None/0",
+            )
+            n1, n2, n3, n4 = float("nan"), float("nan"), float("nan"), float("nan")
+            self.assertTrue(oracle_mod.values_equal(cls([n1, n2]), cls([n3, n4])), f"{cls.__name__} matching NaNs failed")
+            self.assertFalse(oracle_mod.values_equal(cls([n1]), cls([n3, n4])), f"{cls.__name__} NaN multiplicity ignored")
+
+        # 3b. Formatting a set mismatch must not invoke unrelated cross-key __eq__.
+        cross_eq_calls: list[tuple[str, str]] = []
+
+        class _StrictKey:
+            def __init__(self, name: str, h: int) -> None:
+                self.name = name
+                self._h = h
+
+            def __hash__(self) -> int:
+                return self._h
+
+            def __eq__(self, other: object) -> bool:
+                if self is other:
+                    return True
+                if isinstance(other, _StrictKey):
+                    cross_eq_calls.append((self.name, other.name))
+                    raise ValueError(f"unexpected cross-key eq: {self.name} vs {other.name}")
+                return False
+
+            def __repr__(self) -> str:
+                return f"Key({self.name})"
+
+        ka, kb = _StrictKey("a", 1), _StrictKey("b", 0)
+        for cls in (set, frozenset):
+            cross_eq_calls.clear()
+            with self.assertRaisesRegex(AssertionError, r"missing=\[2<int>\].*extra=\[Key\(b\)<_StrictKey>\]"):
+                pkg_v16.verify(make_seq([cls([ka, 2]), cls([kb, ka])]), (0,), runs=3)
+            self.assertEqual(cross_eq_calls, [], f"{cls.__name__} invoked cross-key __eq__: {cross_eq_calls!r}")
+
+        # 4. Colliding set candidate rollback (immutable & mutable) and same-object reversed order.
+        ta, tb = (-1,), (-2,)
+        sx, sy = {ta, tb}, {tb, ta}
+        self.assertNotEqual(next(iter(sx)), next(iter(sy)), "collision setup failed to invert set order")
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            pkg_v16.verify(make_seq([(sx, next(iter(sx))), (sy, next(iter(sy)))]), (0,), runs=3)
+        rep_sx = pkg_v16.verify(make_seq([(sx, ta), (sy, ta)]), (0,), runs=3)
+        self.assertTrue(rep_sx["ok"], f"matching tuple after colliding set failed: {rep_sx!r}")
+
+        class _ColList(list):
+            def __hash__(self) -> int:
+                return 1
+
+            def __eq__(self, other: object) -> bool:
+                return self is other
+
+        mx1, mx2 = _ColList([1]), _ColList([2])
+        my1, my2 = _ColList([2]), _ColList([1])
+        self.assertTrue(
+            oracle_mod.values_equal(({mx1, mx2}, mx1), ({my1, my2}, my2)),
+            "colliding mutable set rollback failed to recover matching correspondence",
+        )
+        for sy_m in ({my1, my2}, {my2, my1}):
+            self.assertFalse(
+                oracle_mod.values_equal(({mx1, mx2}, mx1), (sy_m, my1)),
+                "colliding mutable set accepted previously rejected pair",
+            )
+        self.assertFalse(
+            oracle_mod.values_equal({mx1, mx2}, {_ColList([1]), _ColList([3])}),
+            "colliding mutable set accepted changed member",
+        )
+        bx, by, bz = _ColList([1]), _ColList([1]), _ColList([1])
+        a1, a2, b1, b2 = _ColList([1]), _ColList([1]), _ColList([1]), _ColList([1])
+        for cls in (set, frozenset):
+            self.assertTrue(
+                oracle_mod.values_equal((cls([bx, by]), bx), (cls([by, bx]), bx)),
+                f"reversed identical {cls.__name__} rejected same shared reference",
+            )
+            self.assertTrue(
+                oracle_mod.values_equal((cls([bx, by]), bx), (cls([by, bx]), by)),
+                f"reversed identical {cls.__name__} rejected isomorphic swapped reference",
+            )
+            self.assertTrue(
+                oracle_mod.values_equal((cls([a1, a2]), a1), (cls([b2, b1]), b1)),
+                f"ambiguous fresh {cls.__name__} failed whole-observation consistency",
+            )
+            self.assertFalse(
+                oracle_mod.values_equal((cls([bx, by]), bx), (cls([by, bx]), bz)),
+                f"reversed {cls.__name__} accepted unrelated third box",
+            )
+
+        # 5. Distinct cyclic containers (list, dict, self-set) and lazy `import v16` without `_oracle`.
+        def make_cyc(val: int) -> list[object]:
+            xs: list[object] = []
+            xs.append(xs)
+            xs.append(val)
+            return xs
+
+        def make_cyc_dict(val: int) -> dict[str, object]:
+            d: dict[str, object] = {}
+            d["self"] = d
+            d["k"] = val
+            return d
+
+        class _SelfSet(set):
+            def __hash__(self) -> int:
+                return 0
+
+        ss_a = _SelfSet()
+        ss_a.add(ss_a)
+        ss_b = _SelfSet()
+        ss_b.add(ss_b)
+        ss_b.add(1)
+        ss_c = _SelfSet()
+        ss_c.add(ss_c)
+        ss_c.add(2)
+
+        self.assertTrue(pkg_v16.verify(lambda: make_cyc(1), (), runs=3)["ok"])
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            pkg_v16.verify(make_seq([make_cyc(1), make_cyc(2)]), (0,), runs=3)
+        self.assertTrue(pkg_v16.verify(lambda: make_cyc_dict(1), (), runs=3)["ok"])
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            pkg_v16.verify(make_seq([make_cyc_dict(1), make_cyc_dict(2)]), (0,), runs=3)
+        self.assertTrue(pkg_v16.verify(lambda: ss_a, (), runs=3)["ok"])
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            pkg_v16.verify(make_seq([ss_b, ss_c]), (0,), runs=3)
+
+        # 6. Flat 1000-element list of distinct int sets stays non-recursive; trailing diff caught.
+        rep_1k = pkg_v16.verify(lambda: [{i} for i in range(1000)], (), runs=3)
+        self.assertTrue(rep_1k["ok"], f"1000 singleton sets failed: {rep_1k!r}")
+        with self.assertRaisesRegex(AssertionError, r"\$\[999\]"):
+            pkg_v16.verify(
+                make_seq([[{i} for i in range(1000)], [{i} for i in range(999)] + [{9999}]]),
+                (0,),
+                runs=3,
+            )
+
+        # 7. Trailing scalar mismatch after 12 equivalent frozenset({NaN}) members avoids 12! search.
+        def make_nan_fs_set() -> set[frozenset[float]]:
+            return {frozenset([float("nan")]) for _ in range(12)}
+
+        t_nan = time.perf_counter()
+        self.assertFalse(
+            oracle_mod.values_equal((make_nan_fs_set(), 0), (make_nan_fs_set(), 1)),
+            "trailing scalar diff after 12 NaN frozensets accepted",
+        )
+        self.assertLess(time.perf_counter() - t_nan, 1.0, "12 NaN frozensets hit factorial search")
+        # Alternate pairing remains accepted when trailing field references a member.
+        ns_a = [frozenset([float("nan")]) for _ in range(4)]
+        ns_b = [frozenset([float("nan")]) for _ in range(4)]
+        self.assertTrue(
+            oracle_mod.values_equal((set(ns_a), ns_a[0]), (set(ns_b), ns_b[-1])),
+            "valid alternate pairing for NaN frozenset member rejected",
+        )
+
+        # 8. Identical opaque Decimal('NaN') inside fresh lists passes; distinct NaNs fail.
+        import decimal
+
+        d_nan = decimal.Decimal("NaN")
+        self.assertTrue(pkg_v16.verify(lambda: [d_nan], (), runs=3)["ok"])
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            pkg_v16.verify(make_seq([[decimal.Decimal("NaN")], [decimal.Decimal("NaN")]]), (0,), runs=3)
+
+        # 9. Single-slot latest-arg retention of a heap float matches stock (no false leak).
+        heap_slot: list[object] = [None]
+
+        def save_latest_float(x: float) -> int:
+            heap_slot[0] = x
+            return 0
+
+        heap_f = float("9.87654321")
+        self.assertTrue(pkg_v16.verify(save_latest_float, (heap_f,), runs=3, thorough=True)["ok"])
+        heap_slot.clear()
+        lazy_chk = subprocess.run(
+            [sys.executable, "-c", "import sys, v16; assert 'v16._oracle' not in sys.modules, list(sys.modules)"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(lazy_chk.returncode, 0, f"v16 imported _oracle eagerly: {lazy_chk.stderr}")
 
 
 def main() -> int:
