@@ -202,26 +202,33 @@ def _fmt_obs(entry: tuple[Any, ...]) -> str:
     if entry[0] == "val":
         return _fmt_val(entry[1])
     args = entry[2] if len(entry) > 2 else ()
-    return f"EXC({entry[1].__name__}{_fmt_val(args)})"
+    exc = entry[1]
+    return f"EXC({exc.__module__}.{exc.__qualname__}{_fmt_val(args)})"
+
+
+def _diff_obs(label: str, e_obs: tuple[Any, ...], g_obs: tuple[Any, ...]) -> tuple[str, str] | None:
+    ek, ev = e_obs[0], e_obs[1]
+    gk, gv = g_obs[0], g_obs[1]
+    if ek != gk:
+        return ("kind", f"{label} expected={_fmt_obs(e_obs)} got={_fmt_obs(g_obs)}")
+    if ek == "val" and not _values_equal(ev, gv):
+        return ("val", f"{label} expected={_fmt_val(ev)} got={_fmt_val(gv)}")
+    if ek == "exc":
+        if (ev.__module__, ev.__qualname__) != (gv.__module__, gv.__qualname__):
+            return ("exc", f"{label} expected={_fmt_obs(e_obs)} got={_fmt_obs(g_obs)}")
+        ea = e_obs[2] if len(e_obs) > 2 else ()
+        ga = g_obs[2] if len(g_obs) > 2 else ()
+        if not _values_equal(ea, ga):
+            return ("args", f"{label} expected={_fmt_obs(e_obs)} got={_fmt_obs(g_obs)}")
+    return None
 
 
 def _compare_runs(exp_out: list[tuple[str, Any]], got_out: list[tuple[str, Any]], got_leaks: list[tuple[str, int, int]], exp_leaks: list[tuple[str, int, int]]) -> tuple[str, str] | None:
     for idx, ((ep, e_obs), (gp, g_obs)) in enumerate(zip(exp_out, got_out)):
-        ek, ev = e_obs[0], e_obs[1]
-        gk, gv = g_obs[0], g_obs[1]
         if ep != gp:
             return ("phase", f"observation#{idx} expected={ep} got={gp}")
-        if ek != gk:
-            return ("kind", f"obs#{idx}[{ep}] expected={_fmt_obs(e_obs)} got={_fmt_obs(g_obs)}")
-        if ek == "val" and not _values_equal(ev, gv):
-            return ("val", f"obs#{idx}[{ep}] expected={_fmt_val(ev)} got={_fmt_val(gv)}")
-        if ek == "exc":
-            if (ev.__module__, ev.__qualname__) != (gv.__module__, gv.__qualname__):
-                return ("exc", f"obs#{idx}[{ep}] expected={_fmt_obs(e_obs)} got={_fmt_obs(g_obs)}")
-            ea = e_obs[2] if len(e_obs) > 2 else ()
-            ga = g_obs[2] if len(g_obs) > 2 else ()
-            if not _values_equal(ea, ga):
-                return ("args", f"obs#{idx}[{ep}] expected={_fmt_obs(e_obs)} got={_fmt_obs(g_obs)}")
+        if (diff := _diff_obs(f"obs#{idx}[{ep}]", e_obs, g_obs)) is not None:
+            return diff
     if len(exp_out) != len(got_out):
         return ("len", f"outcome count mismatch: expected={len(exp_out)} got={len(got_out)}")
     exp_deltas = {name: r1 - r0 for name, r0, r1 in exp_leaks}
@@ -502,19 +509,8 @@ def _run_stateful_sequence(case_seed: int, opcode_counts: dict[str, int] | None 
     if inv_err is not None:
         return ("inspect", inv_err), info
     for i, (e_obs, g_obs) in enumerate(zip(exp_out, got_out)):
-        ek, ev = e_obs[0], e_obs[1]
-        gk, gv = g_obs[0], g_obs[1]
-        if ek != gk:
-            return ("kind", f"stateful step#{i} expected={_fmt_obs(e_obs)} got={_fmt_obs(g_obs)}"), info
-        if ek == "val" and not _values_equal(ev, gv):
-            return ("val", f"stateful step#{i} expected={_fmt_val(ev)} got={_fmt_val(gv)}"), info
-        if ek == "exc":
-            if (ev.__module__, ev.__qualname__) != (gv.__module__, gv.__qualname__):
-                return ("exc", f"stateful step#{i} expected={_fmt_obs(e_obs)} got={_fmt_obs(g_obs)}"), info
-            ea = e_obs[2] if len(e_obs) > 2 else ()
-            ga = g_obs[2] if len(g_obs) > 2 else ()
-            if not _values_equal(ea, ga):
-                return ("args", f"stateful step#{i} expected={_fmt_obs(e_obs)} got={_fmt_obs(g_obs)}"), info
+        if (diff := _diff_obs(f"stateful step#{i}", e_obs, g_obs)) is not None:
+            return diff, info
     if len(exp_out) != len(got_out):
         return ("len", f"stateful step count mismatch: expected={len(exp_out)} got={len(got_out)}"), info
     return None, info
@@ -1176,7 +1172,9 @@ class DiffFuzzerTests(unittest.TestCase):
     def test_shrinker_keeps_loop_progress(self) -> None:
         for name, condition, step in (
             ("i", "i < 3", "i += 1"),
+            ("remaining", "0 < remaining <= 6", "remaining += 1"),
             ("remaining", "0 < remaining <= 6", "remaining = remaining + 1"),
+            ("index", "index != 7", "index += 1"),
             ("index", "index != 7", "index: int = index + 1"),
             ("pos", "pos < 4", "pos, unused = (pos + 1, unused)"),
             ("cur", "cur < 5", "if (cur := (cur + 1)):\n   pass"),
@@ -1405,7 +1403,9 @@ class DiffFuzzerTests(unittest.TestCase):
         jit_out, _, _ = _run_seq(jit_fn, jit_ns, [("primary", (0,))], None)
         self.assertIsNone(_compare_runs(ref_out, jit_out, [], []), f"two copies diverged: {ref_out!r} vs {jit_out!r}")
         builtin_ve = __builtins__["ValueError"] if isinstance(__builtins__, dict) else __builtins__.ValueError
-        assert_mismatch("exc", ref_out, [("primary", ("exc", builtin_ve, ("boom",)))] * len(ref_out))
+        _, exc_msg = assert_mismatch("exc", ref_out, [("primary", ("exc", builtin_ve, ("boom",)))] * len(ref_out))
+        self.assertIn("expected=EXC(<diff_fuzz>.ValueError", exc_msg)
+        self.assertIn("got=EXC(builtins.ValueError", exc_msg)
 
         # Drive same-type different-args exceptions and value-vs-exception through _run_seq + _compare_runs.
         fn_pay_a = ast.parse("def f_pay(x):\n    raise ValueError('exp-payload')\n").body[0]
