@@ -118,16 +118,19 @@ def lane_pr(args: argparse.Namespace) -> None:
     _run([py, "tests/test_diff_fuzzer.py", "--profiles", "all", "--count", "500", "--workers", "4"], env=py_env)
     _run([py, "tests/test_stdlib_diff.py"], env=py_env)
     if not args.skip_bench:
+        # Timed wall-clock gates run under the baseline allocator even when callers set PYTHONMALLOC=debug.
+        bench_env = dict(py_env)
+        bench_env.pop("PYTHONMALLOC", None)
         _run([py, "bench/tools/adversarial_canary.py"], env=py_env)
         if sys.platform == "linux" and os.environ.get("GITHUB_ACTIONS") != "true":
-            _run([py, "bench/tools/zero_tax_veto.py"], env=py_env)
+            _run([py, "bench/tools/zero_tax_veto.py"], env=bench_env)
         else:
             # Shared multi-tenant CI VMs & macOS cannot satisfy 1.5% CI99 wall-clock bounds;
             # still enforce live Gate (a)/(b) zero-alloc & unhook invariants plus dry-run CLI.
             _run([py, "bench/tools/zero_tax_veto.py", "--sample", "uncompiled_leaf_exact", "--enabled"], env=py_env)
             _run([py, "bench/tools/zero_tax_veto.py", "--sample", "uncompiled_kw_defaults", "--enabled"], env=py_env)
             _run([py, "bench/tools/zero_tax_veto.py", "--dry-run"], env=py_env)
-        _run([py, "bench/tools/honest_leaderboard.py", "--quick", "--check-ratchet", "bench/ratchet.json"], env=py_env)
+        _run([py, "bench/tools/honest_leaderboard.py", "--quick", "--check-ratchet", "bench/ratchet.json"], env=bench_env)
 
 
 def lane_wheel(_args: argparse.Namespace) -> None:
