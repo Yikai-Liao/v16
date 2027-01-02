@@ -1811,6 +1811,186 @@ def _check_sloc_authority_cfg_test(tmp: Path) -> int:
     return 1
 
 
+def _assert_gate_lane_pr_envs(calls: list[tuple[list[str], dict[str, str]]], *, is_ci: bool) -> None:
+    def find(pred) -> tuple[list[str], dict[str, str]]:
+        hits = [(cmd, env) for cmd, env in calls if pred(cmd)]
+        if len(hits) != 1:
+            raise AssertionError(f"expected 1 matching gate command (is_ci={is_ci}), got {hits!r} from {[c for c, _ in calls]!r}")
+        return hits[0]
+
+    lb_cmd, lb_env = find(lambda c: len(c) > 1 and c[1] == "bench/tools/honest_leaderboard.py")
+    if "PYTHONMALLOC" in lb_env:
+        raise AssertionError(f"timed leaderboard inherited PYTHONMALLOC={lb_env['PYTHONMALLOC']!r} (is_ci={is_ci}, cmd={lb_cmd!r})")
+    if not is_ci:
+        zt_cmd, zt_env = find(lambda c: len(c) > 1 and c[1] == "bench/tools/zero_tax_veto.py" and len(c) == 2)
+        if "PYTHONMALLOC" in zt_env:
+            raise AssertionError(f"timed zero_tax_veto inherited PYTHONMALLOC={zt_env['PYTHONMALLOC']!r} (cmd={zt_cmd!r})")
+    else:
+        for flag_pos in ("uncompiled_leaf_exact", "uncompiled_kw_defaults", "--dry-run"):
+            sc_cmd, sc_env = find(lambda c, fp=flag_pos: len(c) > 1 and c[1] == "bench/tools/zero_tax_veto.py" and fp in c)
+            if sc_env.get("PYTHONMALLOC") != "debug":
+                raise AssertionError(f"CI zero_tax_veto probe lost PYTHONMALLOC=debug: got={sc_env.get('PYTHONMALLOC')!r} cmd={sc_cmd!r}")
+    for script in (
+        "tools/runtime_planted_bugs.py",
+        "tests/test_deopt_stress.py",
+        "tests/test_anticheat.py",
+        "tests/test_stdlib_diff.py",
+        "bench/tools/adversarial_canary.py",
+    ):
+        s_cmd, s_env = find(lambda c, s=script: len(c) > 1 and c[1] == s)
+        if s_env.get("PYTHONMALLOC") != "debug":
+            raise AssertionError(f"correctness run lost PYTHONMALLOC=debug (is_ci={is_ci}): got={s_env.get('PYTHONMALLOC')!r} cmd={s_cmd!r}")
+    fuzz_calls = [(c, e) for c, e in calls if len(c) > 1 and c[1] == "tests/test_diff_fuzzer.py"]
+    if len(fuzz_calls) != 2 or any(e.get("PYTHONMALLOC") != "debug" for _, e in fuzz_calls):
+        raise AssertionError(f"diff_fuzzer runs lost PYTHONMALLOC=debug (is_ci={is_ci}): {fuzz_calls!r}")
+
+
+def _check_gate_malloc_env() -> int:
+    import argparse
+    import unittest.mock as mock
+
+    sys.path.insert(0, str(REPO_ROOT / "tools"))
+    import gate
+
+    captured_local: list[tuple[list[str], dict[str, str]]] = []
+    for is_ci, bucket in ((False, captured_local), (True, [])):
+        calls: list[tuple[list[str], dict[str, str]]] = []
+        base_env = dict(os.environ, PYTHONMALLOC="debug")
+        if is_ci:
+            base_env["GITHUB_ACTIONS"] = "true"
+        else:
+            base_env.pop("GITHUB_ACTIONS", None)
+        args = argparse.Namespace(no_sync=True, skip_static=True, skip_bench=False)
+        with (
+            mock.patch.dict(os.environ, base_env, clear=True),
+            mock.patch.object(gate.sys, "platform", "linux"),
+            mock.patch.object(gate, "_runtime_python", return_value="/fake/py"),
+            mock.patch.object(gate, "_run", side_effect=lambda cmd, env=None, **_kw: calls.append((list(cmd), dict(env or {})))),
+        ):
+            gate.lane_pr(args)
+        _assert_gate_lane_pr_envs(calls, is_ci=is_ci)
+        if not is_ci:
+            bucket.extend(calls)
+
+    # Negative controls: leaking PYTHONMALLOC=debug to timed bench or stripping it from tests must fail.
+    for label, target_script, patch_val in (
+        ("lb-inherits-debug", "bench/tools/honest_leaderboard.py", "debug"),
+        ("zt-inherits-debug", "bench/tools/zero_tax_veto.py", "debug"),
+        ("deopt-loses-debug", "tests/test_deopt_stress.py", None),
+    ):
+        mutated = []
+        for cmd, env in captured_local:
+            env_copy = dict(env)
+            if len(cmd) > 1 and cmd[1] == target_script:
+                if patch_val is None:
+                    env_copy.pop("PYTHONMALLOC", None)
+                else:
+                    env_copy["PYTHONMALLOC"] = patch_val
+            mutated.append((cmd, env_copy))
+        try:
+            _assert_gate_lane_pr_envs(mutated, is_ci=False)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError(f"MISS [gate-malloc-env/{label}]: accepted invalid env for {target_script}")
+    print("PASS [gate-malloc-env] -> leaderboard/zero_tax default allocator; correctness/fuzz keep debug")
+    return 5
+
+
+def _check_ci_scope_step(tmp: Path) -> int:
+    import yaml
+
+    ci_wf = yaml.load((REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    scope_steps = ci_wf["jobs"]["scope"]["steps"]
+    classify_step = next(s for s in scope_steps if s.get("id") == "classify")
+    real_run = classify_step["run"]
+
+    repo = tmp / "ci_scope_repo"
+    _init_git_repo(repo)
+    _write_tree(repo, {"tools/repo_guard.py": GUARD_SCRIPT.read_text(encoding="utf-8")})
+    _git(repo, "commit", "-qam", "test: base real repo_guard")
+    base = _git(repo, "rev-parse", "HEAD")
+
+    poison_py = "raise SystemExit('POISON_JSON_IMPORTED')\n"
+    fake_guard = (
+        "import json\n"
+        "print(json.dumps({'run_rust': False, 'run_py': False, 'run_bench': False, 'run_docs_only': True}))\n"
+    )
+    heads: dict[str, tuple[str, dict[str, str]]] = {}
+    for branch, edits, expected in (
+        (
+            "engine",
+            {
+                "crates/v16-ir/src/lib.rs": "// SPDX-License-Identifier: MIT\npub fn x() {}\n",
+                "json.py": poison_py,
+                "tools/repo_guard.py": fake_guard,
+            },
+            {"run_rust": "true", "run_py": "true", "run_bench": "true", "run_docs_only": "false"},
+        ),
+        (
+            "docs",
+            {"docs/guide.md": "# guide\n"},
+            {"run_rust": "false", "run_py": "false", "run_bench": "false", "run_docs_only": "true"},
+        ),
+    ):
+        _git(repo, "checkout", "-q", "-B", branch, base)
+        _write_tree(repo, edits)
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-qm", f"test: {branch}")
+        heads[branch] = (_git(repo, "rev-parse", "HEAD"), expected)
+
+    bin_dir = tmp / "ci_scope_bin"
+    bin_dir.mkdir()
+    (bin_dir / "python3").symlink_to(sys.executable)
+
+    def run_step(script: str, head: str, out_file: Path) -> tuple[int, dict[str, str], str]:
+        env = dict(
+            os.environ,
+            PATH=f"{bin_dir}:{os.environ['PATH']}",
+            EVENT_NAME="pull_request",
+            BASE_SHA=base,
+            HEAD_SHA=head,
+            GITHUB_OUTPUT=str(out_file),
+            PYTHONPATH=str(repo),
+        )
+        proc = subprocess.run(["bash", "-c", script], cwd=str(repo), env=env, capture_output=True, text=True, check=False)
+        parsed = {}
+        if out_file.exists():
+            for line in out_file.read_text(encoding="utf-8").splitlines():
+                k, _, v = line.partition("=")
+                parsed[k] = v
+        return proc.returncode, parsed, proc.stdout + proc.stderr
+
+    poison_path = repo / "json.py"
+    for branch, (head, expected) in heads.items():
+        if poison_path.exists():
+            poison_path.unlink()
+        _git(repo, "checkout", "-q", head)
+        # Keep poisoned json.py present in the checkout cwd even for a docs-only diff.
+        poison_path.write_text(poison_py, encoding="utf-8")
+        out_f = tmp / f"gh_out_{branch}.txt"
+        rc, got, combined = run_step(real_run, head, out_f)
+        if rc != 0 or got != expected:
+            raise AssertionError(f"ci.yml scope mismatch [{branch}]: rc={rc} got={got!r} expected={expected!r} out={combined!r}")
+
+    # Removing `-I` from either Python stage must let poisoned checkout json.py break the step.
+    eng_head, _ = heads["engine"]
+    if poison_path.exists():
+        poison_path.unlink()
+    _git(repo, "checkout", "-q", eng_head)
+    stage1_mut = real_run.replace("python3 -I - --classify-diff", "python3 - --classify-diff", 1)
+    stage2_mut = real_run.replace("python3 -I -c", "python3 -c", 1)
+    if stage1_mut == real_run or stage2_mut == real_run:
+        raise AssertionError(f"failed to mutate both python3 -I stages in ci.yml scope step: {real_run!r}")
+    for label, mutated in (("stage1-no-I", stage1_mut), ("stage2-no-I", stage2_mut)):
+        out_f = tmp / f"gh_out_{label}.txt"
+        rc, got, combined = run_step(mutated, eng_head, out_f)
+        if rc == 0 or "POISON_JSON_IMPORTED" not in combined:
+            raise AssertionError(f"MISS [ci-scope/{label}]: expected poison import failure, got rc={rc} flags={got!r} out={combined!r}")
+    print("PASS [ci-scope-isolation] -> engine/docs match base guard; dropping -I in either stage fails")
+    return 4
+
+
 def main() -> int:
     from land_queue import _scratch_root
 
@@ -1821,6 +2001,8 @@ def main() -> int:
         total += _check_diff_mutations(tmp)
         total += _check_approval_diagnostics()
         total += _check_approvals(tmp)
+        total += _check_ci_scope_step(tmp)
+        total += _check_gate_malloc_env()
         total += _check_rust_governance_tests()
         total += _check_sloc_authority_cfg_test(tmp)
     print(f"gate_mutation_check: ALL {total} positive & negative governance checks PASSED")
