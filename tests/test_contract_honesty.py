@@ -121,7 +121,12 @@ class TestContractHonesty(unittest.TestCase):
             return hits;
         }
         """
-        with tempfile.TemporaryDirectory() as tmp:
+        env_tmp = os.environ.get("TMPDIR", "").strip()
+        real_tmp = os.path.realpath(env_tmp) if env_tmp else ""
+        is_sys_tmp = any(real_tmp == r or real_tmp.startswith(r + os.sep) for r in ("/tmp", "/private/tmp"))
+        tmp_root = pathlib.Path(real_tmp) if (real_tmp and not is_sys_tmp) else (pathlib.Path(__file__).resolve().parents[1] / "target" / "tmp")
+        tmp_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="v16_eval_probe_", dir=str(tmp_root)) as tmp:
             lib = pathlib.Path(tmp) / "recorder.so"
             link = ["-shared"]
             if sys.platform == "darwin":

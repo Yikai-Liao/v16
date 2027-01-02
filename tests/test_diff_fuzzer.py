@@ -131,7 +131,12 @@ def _values_equal(exp: Any, got: Any) -> bool:
     if isinstance(exp, (tuple, list)):
         return len(exp) == len(got) and all(_values_equal(a, b) for a, b in zip(exp, got))
     if isinstance(exp, dict):
-        return len(exp) == len(got) and exp.keys() == got.keys() and all(_values_equal(exp[k], got[k]) for k in exp)
+        ei = tuple(dict.items(exp))
+        gi = tuple(dict.items(got))
+        return len(ei) == len(gi) and all(
+            _values_equal(ek, gk) and _values_equal(ev, gv)
+            for (ek, ev), (gk, gv) in zip(ei, gi)
+        )
     return exp == got
 
 
@@ -176,10 +181,12 @@ def _run_seq(fn: Any, ns: dict[str, Any], calls: list[tuple[str, tuple[Any, ...]
         for i in range(4 if phase == "primary" else 2):
             try:
                 res = fn(*args)
-                outcomes.append((phase, ("val", res)))
-                del res
             except BaseException as exc:
                 outcomes.append((phase, ("exc", type(exc))))
+                outcomes.append((phase, ("args", exc.args)))
+            else:
+                outcomes.append((phase, ("val", res)))
+                del res
             if i == 0 and phase == "primary":
                 fn_rc0 = sys.getrefcount(fn)
         if phase == "primary" and info is None and v16.is_enabled():
@@ -195,15 +202,17 @@ def _run_seq(fn: Any, ns: dict[str, Any], calls: list[tuple[str, tuple[Any, ...]
 def _compare_runs(exp_out: list[tuple[str, Any]], got_out: list[tuple[str, Any]], got_leaks: list[tuple[str, int, int]], exp_leaks: list[tuple[str, int, int]]) -> tuple[str, str] | None:
     if len(exp_out) != len(got_out):
         return ("len", f"outcome count mismatch: expected={len(exp_out)} got={len(got_out)}")
-    for idx, ((ep, (ek, ev)), (_, (gk, gv))) in enumerate(zip(exp_out, got_out, strict=True)):
+    for idx, ((ep, (ek, ev)), (gp, (gk, gv))) in enumerate(zip(exp_out, got_out, strict=True)):
+        if ep != gp:
+            return ("phase", f"observation#{idx} expected={ep} got={gp}")
         if ek != gk:
             es = _fmt_val(ev) if ek == "val" else f"EXC({ev.__name__})"
             gs = _fmt_val(gv) if gk == "val" else f"EXC({gv.__name__})"
-            return ("kind", f"call#{idx}[{ep}] expected={es} got={gs}")
-        if ek == "val" and not _values_equal(ev, gv):
-            return ("val", f"call#{idx}[{ep}] expected={_fmt_val(ev)} got={_fmt_val(gv)}")
-        if ek == "exc" and ev is not gv:
-            return ("exc", f"call#{idx}[{ep}] expected=EXC({ev.__name__}) got=EXC({gv.__name__})")
+            return ("kind", f"obs#{idx}[{ep}] expected={es} got={gs}")
+        if ek in ("val", "args") and not _values_equal(ev, gv):
+            return (ek, f"obs#{idx}[{ep}] expected={_fmt_val(ev)} got={_fmt_val(gv)}")
+        if ek == "exc" and (ev.__module__, ev.__qualname__) != (gv.__module__, gv.__qualname__):
+            return ("exc", f"obs#{idx}[{ep}] expected=EXC({ev.__name__}) got=EXC({gv.__name__})")
     exp_deltas = {name: r1 - r0 for name, r0, r1 in exp_leaks}
     bad_leaks = [
         (name, r0, r1)
@@ -221,7 +230,7 @@ def _compile_fn(fn_node: ast.FunctionDef, under_jit: bool, setup_stmts: list[ast
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", SyntaxWarning)
         code = compile(mod, "<diff_fuzz>", "exec")
-    ns: dict[str, Any] = {"math": math, "functools": functools, "contextlib": contextlib}
+    ns: dict[str, Any] = {"__name__": "<diff_fuzz>", "math": math, "functools": functools, "contextlib": contextlib}
     if under_jit:
         exec(code, ns)
     else:
@@ -451,6 +460,7 @@ def _run_stateful_sequence(case_seed: int, opcode_counts: dict[str, int] | None 
                         out.append(("val", fn(*args)))
                     except BaseException as exc:
                         out.append(("exc", type(exc)))
+                        out.append(("args", exc.args))
                     v16.enable(warmup=1)
                     continue
                 elif op == "reload_math":
@@ -463,6 +473,7 @@ def _run_stateful_sequence(case_seed: int, opcode_counts: dict[str, int] | None 
                     out.append(("val", res))
                 except BaseException as exc:
                     out.append(("exc", type(exc)))
+                    out.append(("args", exc.args))
                 if under_jit and v16.is_enabled():
                     last_info = v16.inspect(fn)
                     err = _check_inspect_invariants(last_info, prev_cnt)
@@ -486,9 +497,9 @@ def _run_stateful_sequence(case_seed: int, opcode_counts: dict[str, int] | None 
     for i, ((ek, ev), (gk, gv)) in enumerate(zip(exp_out, got_out, strict=True)):
         if ek != gk:
             return ("kind", f"stateful step#{i} expected={ek}:{ev!r} got={gk}:{gv!r}"), info
-        if ek == "val" and not _values_equal(ev, gv):
-            return ("val", f"stateful step#{i} expected={_fmt_val(ev)} got={_fmt_val(gv)}"), info
-        if ek == "exc" and ev is not gv:
+        if ek in ("val", "args") and not _values_equal(ev, gv):
+            return (ek, f"stateful step#{i} expected={_fmt_val(ev)} got={_fmt_val(gv)}"), info
+        if ek == "exc" and (ev.__module__, ev.__qualname__) != (gv.__module__, gv.__qualname__):
             return ("exc", f"stateful step#{i} expected=EXC({ev.__name__}) got=EXC({gv.__name__})"), info
     return None, info
 
@@ -567,20 +578,42 @@ def _shrink_ast(fn_node: ast.FunctionDef, calls: list[tuple[str, tuple[Any, ...]
     if best_shadow is not None and (m := _matches(best, [c for c in best_calls if c[0] != "shadow"], None)) is not None:
         best_shadow, best_calls, best_msg = None, [c for c in best_calls if c[0] != "shadow"], m
 
+    def _targets_cond(target: ast.AST, cond_names: set[str]) -> bool:
+        if isinstance(target, ast.Name):
+            return target.id in cond_names
+        if isinstance(target, (ast.Tuple, ast.List)):
+            return any(_targets_cond(elt, cond_names) for elt in target.elts)
+        if isinstance(target, ast.Starred):
+            return _targets_cond(target.value, cond_names)
+        return False
+
+    def _updates_loop_cond(stmt: ast.stmt, cond_names: set[str]) -> bool:
+        for sub in ast.walk(stmt):
+            if isinstance(sub, ast.AugAssign) and _targets_cond(sub.target, cond_names):
+                return True
+            if isinstance(sub, ast.Assign) and any(_targets_cond(t, cond_names) for t in sub.targets):
+                return True
+            if isinstance(sub, ast.AnnAssign) and sub.value is not None and _targets_cond(sub.target, cond_names):
+                return True
+            if isinstance(sub, ast.NamedExpr) and _targets_cond(sub.target, cond_names):
+                return True
+        return False
+
     def _drop_step(node: ast.AST) -> bool:
         nonlocal best_msg
         for attr in ("body", "orelse"):
             stmts = getattr(node, attr, None)
             if not isinstance(stmts, list):
                 continue
+            cond_names = (
+                {n.id for n in ast.walk(node.test) if isinstance(n, ast.Name)}
+                if isinstance(node, ast.While) and attr == "body"
+                else set()
+            )
             for i in range(len(stmts) - 1, -1, -1):
                 orig = stmts[i]
-                # A reduced while must still advance before any continue.
-                if (
-                    isinstance(node, ast.While) and attr == "body" and isinstance(orig, ast.AugAssign)
-                    and isinstance(orig.target, ast.Name)
-                    and any(isinstance(n, ast.Name) and n.id == orig.target.id for n in ast.walk(node.test))
-                ):
+                # A reduced while must still advance its condition variable.
+                if cond_names and _updates_loop_cond(orig, cond_names):
                     continue
                 if (isinstance(orig, ast.Return) and node is best and i == len(stmts) - 1) or (len(stmts) == 1 and attr == "body"):
                     continue
@@ -609,14 +642,18 @@ def _shrink_ast(fn_node: ast.FunctionDef, calls: list[tuple[str, tuple[Any, ...]
     return best, best_calls, best_shadow, best_msg or (_matches(best, best_calls, best_shadow) or "")
 
 
-def _build_failure(seed: int, idx: int, profile: str, kind: str, detail: str, shadow: str | None, calls: list[tuple[str, tuple[Any, ...]]], info: dict[str, Any] | None, shrunk: ast.FunctionDef) -> dict[str, Any]:
+def _repro_cmd(seed: int, case_idx: int, profiles: tuple[str, ...]) -> str:
+    return f"--seed {seed} --case {case_idx} --profiles {','.join(profiles)}"
+
+
+def _build_failure(seed: int, idx: int, profile: str, kind: str, detail: str, shadow: str | None, calls: list[tuple[str, tuple[Any, ...]]], info: dict[str, Any] | None, shrunk: ast.FunctionDef, profiles: tuple[str, ...] = ("scalar",)) -> dict[str, Any]:
     snap = {k: info.get(k) for k in ("compiled", "native_ok_returns", "deopt_exits", "stock_fallbacks")} if info else None
     return {
         "case_idx": idx, "seed": seed, "profile": profile, "kind": kind,
         "signature": _failure_signature(kind, detail, shadow, shrunk), "detail": detail,
         "shadow": shadow, "calls": [(p, [_fmt_val(x) for x in a]) for p, a in calls],
         "inspect": snap, "shrunk": ast.unparse(ast.fix_missing_locations(shrunk)),
-        "occurrences": 1, "samples": [idx], "repro": f"--seed {seed} --case {idx}",
+        "occurrences": 1, "samples": [idx], "repro": _repro_cmd(seed, idx, profiles),
     }
 
 
@@ -673,7 +710,7 @@ def _isolate_crash(seed: int, candidate_chunks: list[tuple[int, int]], ctx: Any,
             "case_idx": lo, "seed": seed, "profile": "unknown", "kind": "crash",
             "signature": f"crash-{rc}", "detail": f"worker crashed with {_exitcode_label(rc)} inside chunk [{start}, {end})",
             "chunk_start": start, "chunk_end": end, "exitcode": rc,
-            "occurrences": 1, "samples": [lo], "repro": f"--seed {seed} --case {lo}",
+            "occurrences": 1, "samples": [lo], "repro": _repro_cmd(seed, lo, profiles),
         })
     return crashes
 
@@ -707,7 +744,7 @@ def _run_chunk(start: int, end: int, seed: int, max_failures: int, dedup: bool, 
             else:
                 ev = (lambda cand, c_calls, c_sh, _s=setup_stmts: _eval_case(cand, c_calls, c_sh, setup_stmts=_s)) if setup_stmts else _eval_case
                 shrunk, s_calls, s_sh, s_msg = _shrink_ast(fn_node, calls, shadow, ev, mismatch[0])
-            rec = _build_failure(seed, idx, profile, mismatch[0], s_msg or mismatch[1], s_sh, s_calls, info, shrunk)
+            rec = _build_failure(seed, idx, profile, mismatch[0], s_msg or mismatch[1], s_sh, s_calls, info, shrunk, profiles)
             if dedup:
                 if (pos := seen.get(rec["signature"])) is not None:
                     failures[pos]["occurrences"] += 1
@@ -915,7 +952,7 @@ def run_single_case(seed: int, case_idx: int, profiles: str | tuple[str, ...] = 
         else:
             ev = (lambda cand, c_calls, c_sh, _s=setup_stmts: _eval_case(cand, c_calls, c_sh, setup_stmts=_s)) if setup_stmts else _eval_case
             shrunk, s_calls, s_sh, s_msg = _shrink_ast(fn_node, calls, shadow, ev, mismatch[0])
-        records.append(_build_failure(seed, case_idx, profile, mismatch[0], s_msg or mismatch[1], s_sh, s_calls, info, shrunk))
+        records.append(_build_failure(seed, case_idx, profile, mismatch[0], s_msg or mismatch[1], s_sh, s_calls, info, shrunk, prof_t))
     return _build_summary(seed, 1, 1, 1, 1, compiled, time.monotonic() - t0, False, False, False, len(records), records, prof_t, opcodes)
 
 
@@ -1029,7 +1066,7 @@ def run_fuzz_campaign(
                         "case_idx": s0, "seed": seed, "profile": "unknown", "kind": "crash",
                         "signature": "crash-pool", "detail": f"BrokenProcessPool with suspect chunks {suspects}",
                         "chunk_start": s0, "chunk_end": e0, "exitcode": None, "occurrences": 1,
-                        "samples": [s0], "repro": f"--seed {seed} --case {s0}",
+                        "samples": [s0], "repro": _repro_cmd(seed, s0, prof_t),
                     }]
                     stop = True
                 total_failures += len(isolated)
@@ -1121,11 +1158,18 @@ class DiffFuzzerTests(unittest.TestCase):
         self.assertEqual(len(summary["failure_records"]), 1, summary)
 
     def test_shrinker_keeps_loop_progress(self) -> None:
-        for name, condition in (("i", "i < 3"), ("remaining", "0 < remaining <= 6"), ("index", "index != 7")):
-            with self.subTest(condition=condition):
+        for name, condition, step in (
+            ("i", "i < 3", "i += 1"),
+            ("remaining", "0 < remaining <= 6", "remaining = remaining + 1"),
+            ("index", "index != 7", "index: int = index + 1"),
+            ("pos", "pos < 4", "pos, unused = (pos + 1, unused)"),
+            ("cur", "cur < 5", "if (cur := (cur + 1)):\n   pass"),
+        ):
+            with self.subTest(condition=condition, step=step):
+                indented = "\n  ".join(step.splitlines())
                 fn = ast.parse(
                     f"def loop({name}, unused):\n while {condition}:\n"
-                    f"  unused += 1\n  {name} += 1\n  continue\n return {name}"
+                    f"  unused += 1\n  {indented}\n  continue\n return {name}"
                 ).body[0]
                 unsafe = []
 
@@ -1134,15 +1178,20 @@ class DiffFuzzerTests(unittest.TestCase):
                     loop = next((n for n in candidate.body if isinstance(n, ast.While)), None)
                     if loop is None or not isinstance(loop.body[-1], ast.Continue):
                         return None, None
-                    if not any(isinstance(s, ast.AugAssign) and isinstance(s.target, ast.Name)
-                               and s.target.id == name for s in loop.body[:-1]):
+                    if not any(
+                        (isinstance(s, (ast.AugAssign, ast.AnnAssign, ast.NamedExpr)) and isinstance(s.target, ast.Name) and s.target.id == name)
+                        or (isinstance(s, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in s.targets))
+                        or (isinstance(s, ast.Assign) and any(isinstance(t, ast.Tuple) and any(isinstance(e, ast.Name) and e.id == name for e in t.elts) for t in s.targets))
+                        or (isinstance(s, ast.If) and any(isinstance(n, ast.NamedExpr) and n.target.id == name for n in ast.walk(s.test)))
+                        for s in loop.body[:-1]
+                    ):
                         unsafe.append(ast.unparse(candidate))
                     return ("val", "planted mismatch"), None
 
                 shrunk, *_ = _shrink_ast(fn, [], None, inspect_candidate, "val")
                 self.assertEqual(unsafe, [], condition)
-                self.assertIn(f"{name} += 1", ast.unparse(shrunk))
-                self.assertNotIn("unused +=", ast.unparse(shrunk))
+                self.assertIn(step.splitlines()[0], ast.unparse(shrunk))
+                self.assertNotIn("unused += 1", ast.unparse(shrunk))
 
     def test_feedback_worker_failures(self) -> None:
         from concurrent.futures.process import BrokenProcessPool
@@ -1216,6 +1265,9 @@ class DiffFuzzerTests(unittest.TestCase):
         c: Case = fn, [("primary", (2,))], None, "int", []
         corpus.observe(3, c, _probe_edges(c), {"deopt_exits": 1})
         self.assertEqual(corpus.select(), (3, c))
+        renamed = ast.parse("def renamed_branch(x): return 1 if x else 2").body[0]
+        assert isinstance(renamed, ast.FunctionDef)
+        self.assertEqual(left, _probe_edges((renamed, [("primary", (0,))], None, "int", [])))
 
     def test_feedback_detects_mutant_drift(self) -> None:
         from unittest.mock import patch
@@ -1305,6 +1357,38 @@ class DiffFuzzerTests(unittest.TestCase):
         self.assertEqual((len(found), found[0]["case_idx"]), (1, 13))
         self.assertIn("--seed 13 --case 13", found[0]["repro"])
 
+    def test_oracle_observable_diffs(self) -> None:
+        self.assertEqual(_compare_runs([("p", ("args", ("x",)))], [("p", ("args", ("y",)))], [], [])[0], "args")
+        self.assertEqual(_compare_runs([("primary", ("val", 1))], [("mutate", ("val", 1))], [], [])[0], "phase")
+        self.assertFalse(_values_equal({"a": 1, "b": 2}, {"b": 2, "a": 1}))
+        self.assertFalse(_values_equal({True: 1}, {1: 1}))
+        class ValueError:
+            pass
+        local_exc = [("p", ("exc", ValueError))]
+        builtin_exc = [("p", ("exc", __builtins__["ValueError"] if isinstance(__builtins__, dict) else __builtins__.ValueError))]
+        self.assertEqual(_compare_runs(local_exc, builtin_exc, [], [])[0], "exc")
+
+    def test_repro_preserves_profiles(self) -> None:
+        stub = ast.parse("def f(x): return x").body[0]
+        assert isinstance(stub, ast.FunctionDef)
+        rec = _build_failure(7, 3, "dynamic", "val", "call#0[primary] x", None, [("primary", (1,))], None, stub, ("dynamic", "container"))
+        self.assertEqual(rec["repro"], "--seed 7 --case 3 --profiles dynamic,container")
+        found = _isolate_crash(13, [(0, 10), (10, 20)], multiprocessing.get_context("spawn"), probe_target=_crash_probe_selftest, profiles=("dynamic", "container"))
+        self.assertEqual(found[0]["repro"], "--seed 13 --case 13 --profiles dynamic,container")
+
+    def test_mutate_preserves_types_and_empty(self) -> None:
+        fn_zero = ast.parse("def f(): return 1").body[0]
+        assert isinstance(fn_zero, ast.FunctionDef)
+        zero_case: Case = fn_zero, [("primary", ())], None, "int", []
+        self.assertEqual(mutate(zero_case, 1, True, INT_BOUNDARY, FLOAT_BOUNDARY)[1], [("primary", ())])
+        self.assertEqual(mutate(zero_case, 1, False, INT_BOUNDARY, FLOAT_BOUNDARY)[1], [("primary", ())])
+        fn_bool = ast.parse("def f(b): return b").body[0]
+        assert isinstance(fn_bool, ast.FunctionDef)
+        bool_case: Case = fn_bool, [("primary", (True,))], None, "int", []
+        mutated = mutate(bool_case, 1, False, INT_BOUNDARY, FLOAT_BOUNDARY)[1][0][1][0]
+        self.assertIs(mutated, False)
+        self.assertIs(type(mutated), bool)
+
     def test_dynamic_and_container_profiles(self) -> None:
         res = run_fuzz_campaign(
             seed=DEFAULT_SEED,
@@ -1358,6 +1442,7 @@ class DiffFuzzerTests(unittest.TestCase):
         )
         _print_summary(res)
         self.assertFalse(res["failures"], "Stateful fuzzer caught mismatch(es):\n\n" + "\n\n".join(res["failures"]))
+        self.assertGreater(res["compiled"], 0, f"Expected native compilations in stateful profile: {res}")
 
     def test_extended_math_and_tail_heterog_profile(self) -> None:
         u_vals = (

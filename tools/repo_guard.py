@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import gc
 import marshal
+import math
 import os
 import re
 import sys
@@ -206,15 +207,29 @@ def compute_sloc(root: str, files: list[str], policy: dict, cache: dict[str, str
     }
 
 
+def _is_exact_int(val: object) -> bool:
+    return type(val) is int
+
+
+def _is_finite_num(val: object) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
 def check_core_sloc_ceiling(sloc: dict, ratchet: dict) -> list[str]:
     errs: list[str] = []
     cap = ratchet.get("max_core_sloc")
-    if cap is not None and int(sloc["total"]["code"]) > int(cap):
-        errs.append(f"anti-magic[core-sloc]: {sloc['total']['code']} > max_core_sloc {cap}")
+    if cap is not None:
+        if not _is_exact_int(cap):
+            errs.append(f"anti-magic[core-sloc]: invalid max_core_sloc {cap!r}")
+        elif int(sloc["total"]["code"]) > cap:
+            errs.append(f"anti-magic[core-sloc]: {sloc['total']['code']} > max_core_sloc {cap}")
     std_cap = ratchet.get("max_stdlib_sloc")
     std_code = int(sloc.get("stdlib_sloc", {}).get("code", 0))
-    if std_cap is not None and std_code > int(std_cap):
-        errs.append(f"anti-magic[stdlib-sloc]: {std_code} > max_stdlib_sloc {std_cap}")
+    if std_cap is not None:
+        if not _is_exact_int(std_cap):
+            errs.append(f"anti-magic[stdlib-sloc]: invalid max_stdlib_sloc {std_cap!r}")
+        elif std_code > std_cap:
+            errs.append(f"anti-magic[stdlib-sloc]: {std_code} > max_stdlib_sloc {std_cap}")
     return errs
 
 
@@ -1673,7 +1688,10 @@ def check_diff(git_dir: str, base: str, head: str, *, paths_approved: bool = Fal
                     new_s = {e["path"] if isinstance(e, dict) else str(e) for e in nc.get(k, ())}
                     if rem := sorted(old_s - new_s):
                         v.append(f"[lints] removed from {np} {k}: {rem}")
-        if op.startswith("tests/") and op != "tests/_witness.py" and st == "D":
+        if op.startswith("tests/") and op != "tests/_witness.py" and (
+            st == "D"
+            or (st == "R" and (not np.startswith("tests/") or (op.endswith(".py") and not np.endswith(".py"))))
+        ):
             v.append(f"[test-integrity] deleted/renamed {op}")
         elif op.startswith("tests/test_") and op.endswith(".py") and not (
             np.startswith("tests/test_") and np.endswith(".py")
@@ -1748,11 +1766,13 @@ def check_diff(git_dir: str, base: str, head: str, *, paths_approved: bool = Fal
             else:
                 nfns = {
                     n.name: n for n in nt.body
-                    if isinstance(n, ast.FunctionDef) and (n.name == "main" or n.name.startswith("check_"))
+                    if isinstance(n, ast.FunctionDef)
+                    and (n.name in ("main", "classify_diff") or n.name.startswith(("check_", "_audit_")))
                 }
                 base_fns = sorted(
                     n.name for n in ot.body
-                    if isinstance(n, ast.FunctionDef) and (n.name == "main" or n.name.startswith("check_"))
+                    if isinstance(n, ast.FunctionDef)
+                    and (n.name in ("main", "classify_diff") or n.name.startswith(("check_", "_audit_")))
                 )
                 for fn in base_fns:
                     if fn not in nfns or _is_gutted_guard_fn(nfns[fn]):
@@ -1766,9 +1786,11 @@ def check_diff(git_dir: str, base: str, head: str, *, paths_approved: bool = Fal
                 v.append(f"[ratchet] invalid JSON in bench/ratchet.json: {exc}")
             else:
                 for k, ov in oj.items():
-                    if k.startswith("max_") and isinstance(ov, (int, float)):
-                        if not isinstance(nv := nj.get(k), (int, float)) or nv > ov:
-                            v.append(f"[ratchet] raised/removed ceiling {k}: {ov}->{nj.get(k)}")
+                    if k.startswith("max_") and _is_finite_num(ov):
+                        nv = nj.get(k)
+                        valid = _is_exact_int(nv) if _is_exact_int(ov) else _is_finite_num(nv)
+                        if not valid or nv > ov:
+                            v.append(f"[ratchet] raised/removed/invalid ceiling {k}: {ov}->{nv}")
                 if add_e := sorted(
                     set(nj.get("grandfathered_dead_env_vars", ())) - set(oj.get("grandfathered_dead_env_vars", ()))
                 ):
@@ -1798,13 +1820,18 @@ def check_diff(git_dir: str, base: str, head: str, *, paths_approved: bool = Fal
                     and isinstance(nj.get("phase"), str)
                     and bool(nj["phase"].strip())
                 )
-                if not is_refactor:
-                    for sec, os_, ns_ in all_secs:
-                        if not isinstance(ns_, dict):
-                            ns_ = {}
-                        for fk in ("min_geomean_speedup", "min_native_count"):
-                            if fk in os_ and ns_.get(fk, -1) < os_[fk]:
-                                v.append(f"[ratchet] lowered {sec}.{fk} without refactor+phase")
+                for sec, os_, ns_ in all_secs:
+                    if not isinstance(ns_, dict):
+                        ns_ = {}
+                    for fk in ("min_geomean_speedup", "min_native_count"):
+                        if fk not in os_:
+                            continue
+                        nv = ns_.get(fk)
+                        valid = _is_exact_int(nv) if fk == "min_native_count" else _is_finite_num(nv)
+                        if not valid:
+                            v.append(f"[ratchet] invalid {sec}.{fk}: {nv!r}")
+                        elif not is_refactor and nv < os_[fk]:
+                            v.append(f"[ratchet] lowered/invalid {sec}.{fk} without refactor+phase")
 
     v.extend(_audit_charter_tree_modes(git_dir, mb, head, paths))
     if not paths_approved:
