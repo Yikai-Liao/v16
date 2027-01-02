@@ -197,6 +197,19 @@ def _check_disasm_and_call_smuggling_mutations(base_snap: dict[str, Any]) -> int
         ("smuggled-x64-jmp-mem", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "jmp qword ptr [r11+28h]"}, "emitted C/runtime call", "emitted smuggled C call"),
         ("smuggled-x64-syscall", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "syscall"}, "emitted C/runtime call", "emitted smuggled C call"),
         ("smuggled-x64-int", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "int 0x80"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-jmp-star-reg", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "jmp *%rax"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-jmpq-star-reg", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "jmpq\t*%r11"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-jmp-star-paren", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "jmp *(%rax)"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-jmp-star-brk", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "jmp *[rax]"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-jmp-brk-space", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "jmp [ r11+28h]"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-jmp-ds-brk", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "jmp ds:[r11]"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-jmp-fs-brk", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "jmp fs:[0x28]"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-jmp-cs-ptr", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "jmp cs:qword ptr [r11]"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-jmp-r8d", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "jmp r8d"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-lretq", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "lretq"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-a64-ret-x16", "arm64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "ret\tx16"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-a64-hvc", "arm64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "hvc\t#0"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-a64-smc", "arm64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "smc\t#0"}, "emitted C/runtime call", "emitted smuggled C call"),
     )
     for name, arch, injected, ac_reason, conf_reason in call_smuggle_cases:
         bad_snap = copy.deepcopy(base_snap)
@@ -223,8 +236,10 @@ def _check_disasm_and_call_smuggling_mutations(base_snap: dict[str, Any]) -> int
         {"offset": 998, "py_line": 0, "ssa_id": binary_sid, "asm": "jmp 0000000000000100h"},
     ])
     direct_snap["arm64"]["asm"].extend([
-        {"offset": 997, "py_line": 0, "ssa_id": binary_sid, "asm": "b\t#0x10"},
-        {"offset": 998, "py_line": 0, "ssa_id": binary_sid, "asm": "b.lt\t#0x20"},
+        {"offset": 996, "py_line": 0, "ssa_id": binary_sid, "asm": "b\t#0x10"},
+        {"offset": 997, "py_line": 0, "ssa_id": binary_sid, "asm": "b.lt\t#0x20"},
+        {"offset": 998, "py_line": 0, "ssa_id": binary_sid, "asm": "ret"},
+        {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "ret\tx30"},
     ])
     for arch in ("arm64", "x86_64"):
         _check_pure_loop_zero_c_calls(direct_snap["flat_ssa"], direct_snap[arch]["asm"], "direct_br", arch)
