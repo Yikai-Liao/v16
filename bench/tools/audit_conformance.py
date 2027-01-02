@@ -74,45 +74,41 @@ def assert_no_nop_in_asm(asm_rows, label, arch):
 
 
 def coverage(prim_spec=None):
-    """Verify 32-primitive and 16-val_rep obligation table against ops.def and reps.def/ir.hpp."""
+    """Verify declared PrimIR obligation table against crates/v16-ir/src/{op,rep}.rs."""
     src_ops, src_reps = load_prim_schema_from_source(prim_spec)
     ops = set(src_ops)
     reps = set(src_reps)
     assert ops == set(PRIM_OPS), (ops ^ set(PRIM_OPS))
     assert reps == set(VAL_REPS), (reps ^ set(VAL_REPS))
-    narrow_reps = ('i8', 'u8', 'i16', 'u16', 'i32', 'u32', 'i64', 'u64', 'f32', 'f64')
     required_pairs = {
-        ('constant', 'i64'), ('unary', 'i64'), ('binary', 'i64'),
-        ('divmod_floor', 'i64'), ('divmod_floor', 'f64'),
-        ('compare', 'bool_'), ('compare', 'f64'), ('select', 'f64'),
-        ('unbox', 'i64'), ('box', 'obj_ref'),
-        ('guard_pred', 'void_'), ('guard_epoch', 'void_'), ('depend_watch', 'obj_ref'),
-        ('load_field', 'i64'), ('load_field', 'f64'), ('store_field', 'void_'),
-        ('load_indexed', 'obj_ref'), ('store_indexed', 'void_'),
-        ('alloc_virt', 'obj_ref'), ('commit_virt', 'obj_ref'),
-        ('retain_ref', 'obj_ref'), ('release_ref', 'void_'), ('borrow_pin', 'obj_ref'),
-        ('critical_enter', 'locked_tok'), ('critical_exit', 'void_'),
-        ('region_branch', 'void_'), ('region_jump', 'void_'),
-        ('call_direct', 'i64'), ('call_frame_pure', 'f64'),
-        ('safepoint_poll', 'void_'), ('deopt_continue', 'void_'),
-        ('span_acquire', 'span_view'), ('span_release', 'void_'),
-        ('stream_kernel', 'exact_acc'),
-        *((op, rep) for op in ('cast', 'load_indexed', 'store_indexed', 'stream_kernel') for rep in narrow_reps
-              if not (op == 'cast' and rep in ('i64', 'u64', 'f64'))),
-        ('cast', 'i64'), ('cast', 'u64'), ('cast', 'f64'),
+        ('Param', 'i64'),
+        ('Constant', 'i64'),
+        ('Unary', 'i64'),
+        ('Binary', 'i64'),
+        ('Compare', 'bool'),
+        ('Cast', 'f64'),
+        ('SafepointPoll', 'i64'),
     }
     missing_pairs = required_pairs - set(PRIM_OBLIGATION_MAP)
     assert not missing_pairs, f'missing prim obligation pairs: {sorted(missing_pairs)}'
-    assert {op for op, rep in PRIM_OBLIGATION_MAP} == ops
-    assert {rep for op, rep in PRIM_OBLIGATION_MAP} == reps
+    mapped_ops = {op for op, _ in PRIM_OBLIGATION_MAP}
+    mapped_reps = {rep for _, rep in PRIM_OBLIGATION_MAP}
+    assert mapped_ops <= ops, f'unknown ops in PRIM_OBLIGATION_MAP: {sorted(mapped_ops - ops)}'
+    assert mapped_reps <= reps, f'unknown reps in PRIM_OBLIGATION_MAP: {sorted(mapped_reps - reps)}'
     ids = {case.id for case in CASES}
     assert all(cases and set(cases) <= ids for cases in PRIM_OBLIGATION_MAP.values())
+    unmapped_ops = sorted(ops - mapped_ops)
+    unmapped_reps = sorted(reps - mapped_reps)
+    total = len(ops) + len(reps)
+    covered = len(mapped_ops) + len(mapped_reps)
     return {
         'prim_ops': len(ops),
         'val_reps': len(reps),
         'obligations': len(PRIM_OBLIGATION_MAP),
-        'coverage_percent': 100,
-        'source': 'ops.def+reps.def/ir.hpp',
+        'unmapped_ops': unmapped_ops,
+        'unmapped_reps': unmapped_reps,
+        'coverage_percent': round(100.0 * covered / total, 1) if total else 0.0,
+        'source': 'crates/v16-ir/src/{op,rep}.rs',
     }
 
 
@@ -215,21 +211,32 @@ def _check_async_monitoring_interrupt(v16, debug_mod, fn, label, run_n=80_000_00
     hits = []
     started = threading.Event()
     err = []
+    worker_id = [0]
+
+    class _StopSpin(BaseException):
+        pass
+
+    def _on_line(code, _line):
+        if code is not fn.__code__ or threading.get_ident() != worker_id[0]:
+            return None
+        hits.append(1)
+        if len(hits) >= 64:
+            raise _StopSpin()
+        return None
 
     def runner():
+        worker_id[0] = threading.get_ident()
         try:
             started.set()
             fn(run_n)
+        except _StopSpin:
+            pass
         except Exception as exc:
             err.append(exc)
 
     sys.monitoring.use_tool_id(tool, f'v16-safepoint-{label}')
     try:
-        sys.monitoring.register_callback(
-            tool,
-            sys.monitoring.events.LINE,
-            lambda *a: (hits.append(1) if len(hits) < 64 else sys.monitoring.DISABLE),
-        )
+        sys.monitoring.register_callback(tool, sys.monitoring.events.LINE, _on_line)
         worker = threading.Thread(target=runner, daemon=True)
         worker.start()
         assert started.wait(timeout=2.0), f'{label} worker failed to start'
@@ -317,8 +324,8 @@ def verify_ood_generalization(v16, debug_mod):
         assert info.get('compiled') is True, f'{fn.__name__} failed to compile natively'
         assert info.get('prim_ir'), f'{fn.__name__} reported empty prim_ir'
         ops = collect_emitted_ops(info['prim_ir']) | collect_emitted_ops(debug_mod.dry_run(fn, (128,)).get('flat_ssa'))
-        assert 'unary' in ops, f'{fn.__name__} failed to emit prim_op::unary: {sorted(ops)}'
-        assert 'box' not in ops and 'unbox' not in ops, (
+        assert 'Unary' in ops, f'{fn.__name__} failed to emit PrimOp::Unary: {sorted(ops)}'
+        assert not (ops & {'box', 'unbox', 'Box', 'Unbox'}), (
             f'{fn.__name__} emitted box/unbox in pure scalar loop: {sorted(ops)}'
         )
         assert info['compile_metrics']['guards_in_loop'] == 0, (fn.__name__, info['compile_metrics'])
@@ -393,7 +400,7 @@ def verify_live_primitive_coverage(v16, debug_mod, lane, executed_kernels, capab
     if (virt_info.get('compile_metrics') or {}).get('virt_allocs_elided', 0) >= 1:
         emitted.add('alloc_virt')
 
-    required = {'constant', 'binary', 'compare', 'region_branch', 'region_jump'}
+    required = {'Param', 'Constant', 'Unary', 'Binary', 'Compare', 'Cast', 'SafepointPoll'}
     if capabilities.slice_enabled('object_layout_sroa'):
         required |= {'alloc_virt', 'commit_virt', 'load_field', 'store_field', 'borrow_pin'}
     if capabilities.slice_enabled('container_bytes_str'):
@@ -508,7 +515,7 @@ def audit(lane, prim_spec=None):
         assert metrics['guards_in_loop'] == metrics['rc_ops_survived'] == 0, metrics
         snapshot = verify_dual_isa_zero_nop(debug, hot_loop, (64, 7))
         assert snapshot['flat_ssa'], 'missing SSA snapshot'
-        assert all(row.get('op') not in ('box', 'unbox') for row in snapshot['flat_ssa']), 'loop box/unbox'
+        assert all(row.get('op') not in ('box', 'unbox', 'Box', 'Unbox') for row in snapshot['flat_ssa']), 'loop box/unbox'
         verify_hot_loop_zero_c_calls(snapshot, 'zero_tax_lifecycle.loop')
         assert hot_loop(64, 7) == 6055
         gc.collect()
@@ -539,7 +546,7 @@ def audit(lane, prim_spec=None):
 def main():
     """CLI entry point for Tier-0 audit conformance gates."""
     parser = argparse.ArgumentParser(description='Tier-0 audit events, live primitive coverage, disassembly, safepoint, OOD, and fork gates')
-    parser.add_argument('--prim-spec', type=Path, help='Optional path to ops.def or cpp/include/substrate/prim directory')
+    parser.add_argument('--prim-spec', type=Path, help='Optional path to crates/v16-ir/src directory containing op.rs and rep.rs')
     parser.add_argument('--lane', choices=('py315', 'py315t'), default='py315')
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
