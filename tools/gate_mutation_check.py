@@ -1699,7 +1699,12 @@ def _check_sloc_authority_cfg_test(tmp: Path) -> int:
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
     shutil.copytree(REPO_ROOT / "crates", copy_root / "crates")
-    snippet = "\n#[cfg(test)]\nmod extra_t {\n    #[test]\n    fn ok_t() { assert_eq!(1, 1); }\n}\n"
+    snippet = (
+        "\n#[cfg(test)]\nmod extra_t {\n"
+        "    //! Tests for the representation.\n"
+        "    /*! Block inner doc. */\n"
+        "    #[test]\n    fn ok_t() { assert_eq!(1, 1); }\n}\n"
+    )
     for rel in ("crates/v16-ir/src/rep.rs", "crates/v16-ir/src/stdlib_math.rs"):
         p = copy_root / rel
         p.write_text(p.read_text(encoding="utf-8") + snippet, encoding="utf-8")

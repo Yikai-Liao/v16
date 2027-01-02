@@ -1361,15 +1361,18 @@ fn is_strict_cfg_test_attr(attr: &Attribute) -> bool {
 }
 
 fn is_inert_mod_attr(attr: &Attribute) -> bool {
-    if !matches!(attr.style, AttrStyle::Outer) {
-        return false;
-    }
     let path = attr.meta.path();
     if path.leading_colon.is_some() || path.segments.len() != 1 {
         return false;
     }
     let seg = path.segments[0].ident.to_string();
-    !seg.starts_with("r#") && INERT_MOD_ATTRS.contains(&seg.as_str())
+    if seg.starts_with("r#") {
+        return false;
+    }
+    match attr.style {
+        AttrStyle::Outer => INERT_MOD_ATTRS.contains(&seg.as_str()),
+        AttrStyle::Inner(_) => seg == "doc",
+    }
 }
 
 fn is_excluded_cfg_test_mod(item: &Item) -> bool {
@@ -1831,6 +1834,18 @@ fn cfg_test_mod_sloc_accounting() {
         let (_, prod, excl) = count_rust_prod_sloc(src, name).expect("parse ok");
         assert_eq!((prod, excl), (want, 0), "{name}: got ({prod}, {excl})");
     }
+    // Inner `//!` and `/*! ... */` docs inside a `#[cfg(test)]` module keep the whole module excluded.
+    let inner_doc_mod = concat!(
+        "#[cfg(test)]\n",
+        "mod extra_t {\n",
+        "    //! Tests for the representation.\n",
+        "    /*! Block inner doc. */\n",
+        "    #[test]\n",
+        "    fn ok_t() { assert_eq!(1, 1); }\n",
+        "}\n",
+    );
+    let (_, ip, ie) = count_rust_prod_sloc(inner_doc_mod, "inner_doc_mod.rs").expect("parse ok");
+    assert_eq!((ip, ie), (0, 5), "inner doc moved #[cfg(test)] mod to prod");
 }
 
 #[test]
