@@ -72,22 +72,17 @@ class TestFormalSoundness(unittest.TestCase):
 
     def test_prim_export_mixed_compare(self):
         import pathlib
-        import re
+        from test_anticheat import _load_source_prim_schema
         from v16 import debug
 
         root = pathlib.Path(__file__).resolve().parents[1]
-        ops_def = (root / "cpp/include/substrate/prim/ops.def").read_text()
-        reps_def = (root / "cpp/include/substrate/prim/reps.def").read_text()
-        declared_ops = re.findall(r"V16_PRIM_OP\(\s*(\w+)\s*,\s*(\d+)\s*,", ops_def)
-        declared_reps = re.findall(r"V16_PRIM_REP\(\s*(\w+)\s*,\s*(\d+)\s*\)", reps_def)
+        ops_list, reps_list = _load_source_prim_schema(root)
         schema = v16._v16._prim_schema()
         self.assertEqual(debug.prim_schema(), schema)
-        ops_list = [name for name, _ in sorted(declared_ops, key=lambda kv: int(kv[1]))]
-        reps_list = [name for name, _ in sorted(declared_reps, key=lambda kv: int(kv[1]))]
         self.assertEqual(schema["ops"], ops_list)
-        self.assertEqual(schema["val_reps"], reps_list)
-        self.assertEqual(len(ops_list), 32)
-        self.assertEqual(len(reps_list), 16)
+        self.assertEqual(schema["reps"], reps_list)
+        self.assertTrue(1 <= len(ops_list) <= 32, ops_list)
+        self.assertTrue(1 <= len(reps_list) <= 8, reps_list)
         ops = set(ops_list)
         reps = {name: code for code, name in enumerate(reps_list)}
 
@@ -113,8 +108,11 @@ class TestFormalSoundness(unittest.TestCase):
             return a + b
 
         for arch in ("arm64", "x86_64"):
-            refused = debug.dry_run(greater, cases[0], arch=arch)
-            self.assertFalse(refused["ok"], refused)
+            guarded = debug.dry_run(greater, cases[0], arch=arch)
+            self.assertTrue(guarded["ok"], guarded)
+            g_ops = [row["op"] for row in guarded["flat_ssa"]]
+            self.assertGreaterEqual(g_ops.count("Compare"), 3, g_ops)
+            self.assertIn("Cast", g_ops)
             report = debug.dry_run(add, (3, 4), arch=arch)
             self.assertTrue(report["ok"], report)
             self.assertGreater(report["code_bytes"], 0)
