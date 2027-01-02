@@ -482,26 +482,49 @@ class TestBenchWorker(unittest.TestCase):
                                 audit_conformance._check_async_monitoring_interrupt(
                                     v16, debug, fn, label
                                 )
-                # Swallowed _StopSpin returning normally must fail even with >=64 LINE hits.
-                real_reg = sys.monitoring.register_callback
+                # Swallowed _StopSpin returning normally must fail deterministically even with >=64 LINE hits.
+                saved_cb: list[object] = [None]
+                real_set_events = sys.monitoring.set_events
 
-                def swallow_stop(tool_id: int, event: int, cb: object) -> object:
+                class _SyncThread:
+                    def __init__(self, target: object, daemon: bool = True) -> None:
+                        self._target = target
+
+                    def start(self) -> None:
+                        self._target()  # type: ignore[operator]
+
+                    def join(self, timeout: float | None = None) -> None:
+                        pass
+
+                    def is_alive(self) -> bool:
+                        return False
+
+                def capture_cb(_tool_id: int, _event: int, cb: object) -> None:
+                    saved_cb[0] = cb
+
+                def fire_and_swallow(tool_id: int, events: int) -> None:
+                    if events == 0:
+                        real_set_events(tool_id, 0)
+                        return
+                    cb = saved_cb[0]
                     if cb is None:
-                        return real_reg(tool_id, event, None)
-
-                    def wrapped(code: object, line: int) -> object:
+                        return
+                    for _ in range(64):
                         try:
-                            return cb(code, line)  # type: ignore[operator]
+                            cb(fn.__code__, 1)  # type: ignore[operator]
                         except BaseException:
-                            return sys.monitoring.DISABLE
-
-                    return real_reg(tool_id, event, wrapped)
+                            return
 
                 with self.subTest(loop=label, case="lost_stop_spin"):
-                    with mock.patch.object(sys.monitoring, "register_callback", side_effect=swallow_stop):
+                    with (
+                        mock.patch.object(audit_conformance.threading, "Thread", _SyncThread),
+                        mock.patch.object(audit_conformance.time, "sleep", return_value=None),
+                        mock.patch.object(sys.monitoring, "register_callback", side_effect=capture_cb),
+                        mock.patch.object(sys.monitoring, "set_events", side_effect=fire_and_swallow),
+                    ):
                         with self.assertRaisesRegex(AssertionError, "without propagating _StopSpin"):
                             audit_conformance._check_async_monitoring_interrupt(
-                                v16, debug, fn, label, run_n=5_000_000
+                                v16, debug, fn, label, run_n=100
                             )
         finally:
             v16.disable()
