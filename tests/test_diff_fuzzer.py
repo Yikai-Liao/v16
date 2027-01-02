@@ -147,7 +147,7 @@ def _inspect_hot(fn: Any, ns: dict[str, Any]) -> dict[str, Any]:
 
 def _run_seq(fn: Any, ns: dict[str, Any], calls: list[tuple[str, tuple[Any, ...]]], shadow: str | None) -> tuple[list[tuple[str, Any]], list[tuple[str, int, int]], dict[str, Any] | None]:
     outcomes, leaks, info, shadowed, mutated = [], [], None, False, False
-    for phase, args in calls:
+    for call_idx, (phase, args) in enumerate(calls):
         if phase == "shadow" and not shadowed and shadow:
             ns[shadow], shadowed = _make_shadow(shadow), True
         if phase == "mutate" and not mutated and callable(ns.get("_mutate")):
@@ -165,9 +165,9 @@ def _run_seq(fn: Any, ns: dict[str, Any], calls: list[tuple[str, tuple[Any, ...]
         arg_rc1 = _refcounts(args)
         for idx in range(len(args)):
             if arg_rc0[idx] != arg_rc1[idx]:
-                leaks.append((f"{phase}.arg[{idx}]", arg_rc0[idx], arg_rc1[idx]))
+                leaks.append((f"{phase}#{call_idx}.arg[{idx}]", arg_rc0[idx], arg_rc1[idx]))
         if (fn_rc1 := sys.getrefcount(fn)) != fn_rc0:
-            leaks.append((f"{phase}.fn", fn_rc0, fn_rc1))
+            leaks.append((f"{phase}#{call_idx}.fn", fn_rc0, fn_rc1))
     return outcomes, leaks, info
 
 
@@ -495,10 +495,9 @@ def _run_stateful_sequence(case_seed: int, opcode_counts: dict[str, int] | None 
                 elif op == "toggle" and under_jit:
                     v16.disable()
                     try:
-                        out.append(("val", fn(*args)))
-                    except BaseException as exc:
-                        out.append(("exc", type(exc), exc.args))
-                    v16.enable(warmup=1)
+                        out.append(_capture_obs(fn, args))
+                    finally:
+                        v16.enable(warmup=1)
                     continue
                 elif op == "reload_math":
                     sys.modules.pop("math", None)
@@ -1498,6 +1497,80 @@ class DiffFuzzerTests(unittest.TestCase):
         self.assertIn("ZeroDivisionError", st_kind[1])
         self.assertIn("0", st_kind[1])
 
+        # Stateful toggle branch must preserve traceback line comparison.
+        line_code = orig_compile(
+            "import v16\n"
+            "MODE = None\n"
+            "CALLS = 0\n"
+            "def f_state(a, b):\n"
+            "    global MODE, CALLS\n"
+            "    CALLS += 1\n"
+            "    if CALLS == 1:\n"
+            "        MODE = v16.is_enabled()\n"
+            "        return 1\n"
+            "    if MODE:\n"
+            "        raise ValueError('same')\n"
+            "    raise ValueError('same')\n",
+            "<stateful_toggle_line_test>",
+            "exec",
+        )
+        same_line_code = orig_compile(
+            "def f_state(a, b):\n"
+            "    if a == 3 and b == 4:\n"
+            "        return 1\n"
+            "    raise ValueError('same')\n",
+            "<stateful_toggle_same_line>",
+            "exec",
+        )
+
+        class _ToggleRng(random.Random):
+            def choice(self, seq: Any) -> Any:
+                return "toggle" if "toggle" in seq else seq[0]
+
+        with mock.patch("builtins.compile", return_value=line_code), mock.patch.object(random, "Random", _ToggleRng):
+            st_line, _ = _run_stateful_sequence(123)
+        self.assertIsNotNone(st_line, "stateful toggle missed traceback line mismatch")
+        assert st_line is not None
+        self.assertEqual(st_line[0], "line", st_line)
+        self.assertIn("step#1", st_line[1])
+        with mock.patch("builtins.compile", return_value=same_line_code), mock.patch.object(random, "Random", _ToggleRng):
+            st_same, _ = _run_stateful_sequence(123)
+        self.assertIsNone(st_same, f"matching stateful toggle lines diverged: {st_same}")
+
+        # Repeated phase names must not pool refcount leak allowances across call groups.
+        retained: list[Any] = []
+        leaked_grp2: list[Any] = []
+        grp_fn = ast.parse(
+            "def f_grp(x, y):\n"
+            "    if x is None:\n"
+            "        if _LEAK[0]:\n"
+            "            _LEAK_BOX.append(y)\n"
+            "        return -1\n"
+            "    _RETAIN.append(y)\n"
+            "    return y\n"
+        ).body[0]
+        assert isinstance(grp_fn, ast.FunctionDef)
+        y_clean = float("3.14159")
+        y_grp2 = float("2.71828")
+        grp_calls = [("primary", (0, y_clean)), ("nasty", (1, y_clean)), ("nasty", (None, y_grp2))]
+        ref_fn, ref_ns, _ = _compile_fn(grp_fn, under_jit=False)
+        jit_fn, jit_ns, _ = _compile_fn(grp_fn, under_jit=True)
+        ref_ns.update({"_LEAK": [False], "_LEAK_BOX": leaked_grp2, "_RETAIN": retained})
+        jit_ns.update({"_LEAK": [True], "_LEAK_BOX": leaked_grp2, "_RETAIN": retained})
+        exp_o, exp_l, _ = _run_seq(ref_fn, ref_ns, grp_calls, None)
+        got_o, got_l, _ = _run_seq(jit_fn, jit_ns, grp_calls, None)
+        grp_diff = _compare_runs(exp_o, got_o, got_l, exp_l)
+        self.assertIsNotNone(grp_diff, f"second nasty group leak hid behind first group: {exp_l} vs {got_l}")
+        assert grp_diff is not None
+        self.assertEqual(grp_diff[0], "rc", grp_diff)
+        self.assertIn("nasty#2.arg[1]", grp_diff[1])
+        jit_ns["_LEAK"][0] = False
+        exp_o2, exp_l2, _ = _run_seq(ref_fn, ref_ns, grp_calls, None)
+        got_o2, got_l2, _ = _run_seq(jit_fn, jit_ns, grp_calls, None)
+        self.assertIsNone(_compare_runs(exp_o2, got_o2, got_l2, exp_l2))
+        retained.clear()
+        leaked_grp2.clear()
+
     def test_repro_preserves_profiles(self) -> None:
         import shlex
         from unittest import mock
@@ -1729,13 +1802,30 @@ class DiffFuzzerTests(unittest.TestCase):
             def __eq__(self, other: object) -> bool:
                 return True
 
-        self.assertFalse(_values_equal(_SubInt(1), _SubInt(2)))
-        self.assertFalse(_values_equal(_SubFloat(0.0), _SubFloat(-0.0)))
-        self.assertFalse(_values_equal(_SubStr("a"), _SubStr("b")))
-        self.assertFalse(_values_equal(_SubBytes(b"a"), _SubBytes(b"b")))
-        self.assertFalse(_values_equal(_SubByteArray(b"a"), _SubByteArray(b"b")))
-        self.assertFalse(_values_equal(_SubDict({"a": 1}), _SubDict({"b": 2})))
-        self.assertFalse(_values_equal(_SubInt(1), 1))
+        class _SubComplex(complex):
+            @property
+            def real(self) -> float:
+                return 0.0
+
+            @property
+            def imag(self) -> float:
+                return 0.0
+
+        for a, b in (
+            (_SubInt(1), _SubInt(2)),
+            (_SubFloat(0.0), _SubFloat(-0.0)),
+            (_SubComplex(1.0, 2.0), _SubComplex(3.0, 2.0)),
+            (_SubComplex(0.0, 0.0), _SubComplex(-0.0, 0.0)),
+            (_SubStr("a"), _SubStr("b")),
+            (_SubBytes(b"a"), _SubBytes(b"b")),
+            (_SubByteArray(b"a"), _SubByteArray(b"b")),
+            (_SubDict({"a": 1}), _SubDict({"b": 2})),
+            (_SubInt(1), 1),
+        ):
+            eq = _values_equal(a, b)
+            self.assertFalse(eq, f"expected {_fmt_val(a)} != {_fmt_val(b)}, got equal={eq}")
+        c_nan_eq = _values_equal(_SubComplex(float("nan"), 1.0), _SubComplex(float("nan"), 1.0))
+        self.assertTrue(c_nan_eq, "expected matching NaN _SubComplex values to compare equal")
 
         def make_hostile_pool(rng: random.Random) -> list[Any]:
             return [

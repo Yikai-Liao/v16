@@ -21,7 +21,10 @@ def _float_bits(x: float) -> str:
     return "nan" if math.isnan(x) else struct.pack("!d", x).hex()
 
 
-def values_equal(exp: Any, got: Any) -> bool:
+_EXACT_HASHABLE = (int, str, bytes)
+
+
+def values_equal(exp: Any, got: Any, _seen: set[tuple[int, int]] | None = None) -> bool:
     """Compare two Python values strictly by exact type, float bits, and container structure."""
     if type(exp) is not type(got):
         return False
@@ -30,7 +33,9 @@ def values_equal(exp: Any, got: Any) -> bool:
             struct.pack("!d", exp) == struct.pack("!d", got)
         )
     if isinstance(exp, complex):
-        return values_equal(exp.real, got.real) and values_equal(exp.imag, got.imag)
+        er, ei = complex.__getnewargs__(exp)
+        gr, gi = complex.__getnewargs__(got)
+        return values_equal(er, gr) and values_equal(ei, gi)
     if isinstance(exp, int):
         return int.__eq__(exp, got) is True
     if isinstance(exp, str):
@@ -44,12 +49,24 @@ def values_equal(exp: Any, got: Any) -> bool:
         seq_iter = tuple.__iter__ if isinstance(exp, tuple) else list.__iter__
         if seq_len(exp) != seq_len(got):
             return False
-        return all(values_equal(a, b) for a, b in zip(seq_iter(exp), seq_iter(got)))
+        seen = set() if _seen is None else _seen
+        pair = (id(exp), id(got))
+        if pair in seen:
+            return True
+        seen.add(pair)
+        return all(values_equal(a, b, seen) for a, b in zip(seq_iter(exp), seq_iter(got)))
     if isinstance(exp, dict):
         ei = tuple(dict.items(exp))
         gi = tuple(dict.items(got))
-        return len(ei) == len(gi) and all(
-            values_equal(ek, gk) and values_equal(ev, gv)
+        if len(ei) != len(gi):
+            return False
+        seen = set() if _seen is None else _seen
+        pair = (id(exp), id(got))
+        if pair in seen:
+            return True
+        seen.add(pair)
+        return all(
+            values_equal(ek, gk, seen) and values_equal(ev, gv, seen)
             for (ek, ev), (gk, gv) in zip(ei, gi)
         )
     if isinstance(exp, (set, frozenset)):
@@ -57,9 +74,15 @@ def values_equal(exp: Any, got: Any) -> bool:
         s_iter = set.__iter__ if isinstance(exp, set) else frozenset.__iter__
         if s_len(exp) != s_len(got):
             return False
-        unmatched = list(s_iter(got))
-        for item in s_iter(exp):
-            hit = next((i for i, cand in enumerate(unmatched) if values_equal(item, cand)), None)
+        e_items = tuple(s_iter(exp))
+        g_items = tuple(s_iter(got))
+        if all(type(x) in _EXACT_HASHABLE for x in e_items) and all(
+            type(x) in _EXACT_HASHABLE for x in g_items
+        ):
+            return set(e_items) == set(g_items)
+        unmatched = list(g_items)
+        for item in e_items:
+            hit = next((i for i, cand in enumerate(unmatched) if values_equal(item, cand, _seen)), None)
             if hit is None:
                 return False
             unmatched.pop(hit)
@@ -69,11 +92,13 @@ def values_equal(exp: Any, got: Any) -> bool:
 
 def fmt_val(v: Any) -> str:
     """Format a value with its exact type (and IEEE-754 hex bits for floats)."""
+    tname = type(v).__name__
     if isinstance(v, float):
-        return f"{v!r}<float:{_float_bits(v)}>"
+        return f"{v!r}<{tname}:{_float_bits(v)}>"
     if isinstance(v, tuple):
-        return "(" + ", ".join(fmt_val(x) for x in tuple.__iter__(v)) + ("," if tuple.__len__(v) == 1 else "") + ")"
-    return f"{v!r}<{type(v).__name__}>"
+        inner = ", ".join(fmt_val(x) for x in tuple.__iter__(v)) + ("," if tuple.__len__(v) == 1 else "")
+        return f"({inner})" if type(v) is tuple else f"{tname}({inner})"
+    return f"{v!r}<{tname}>"
 
 
 def capture_obs(fn: Callable[..., Any], args: list[Any] | tuple[Any, ...]) -> tuple[str, Any]:
