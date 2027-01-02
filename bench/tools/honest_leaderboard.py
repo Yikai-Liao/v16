@@ -311,11 +311,15 @@ def run_leaderboard(
     started = time.perf_counter()
     all_rows: list[dict[str, Any]] = []
     tier_summaries: list[dict[str, Any]] = []
-    pr_serial = [c for c in CASES if c.lane == "py315" and c.pr and c.execution == "serial"]
+    tier_ops = frozenset(op for _, ops in TIERS for op in ops)
+    pr_serial = [
+        c for c in CASES
+        if c.lane == "py315" and c.pr and c.execution == "serial" and c.operation in tier_ops
+    ]
     if case_id is not None:
         pr_serial = [c for c in pr_serial if c.id == case_id]
         if not pr_serial:
-            raise ValueError(f"unknown py315 serial PR case_id: {case_id!r}")
+            raise ValueError(f"unknown tiered py315 serial PR case_id: {case_id!r}")
     try:
         for tier_name, ops in TIERS:
             tier_cases = [c for c in pr_serial if c.operation in ops]
@@ -333,6 +337,8 @@ def run_leaderboard(
             })
     finally:
         v16.disable()
+    if case_id is not None and len(all_rows) != 1:
+        raise RuntimeError(f"expected 1 result for case_id={case_id!r}, got {len(all_rows)}")
     return {
         "schema": REPORT_SCHEMA,
         "quick": quick,
@@ -492,12 +498,13 @@ def check_ratchet(
     # cannot hide behind geomean or refactor warnings.
     if "min_tail_speedup" in ratchet:
         tail_min = ratchet["min_tail_speedup"]
-        if not _is_finite_num(tail_min) or tail_min < 0:
+        if not _is_finite_num(tail_min) or tail_min <= 0:
             failures.append(f"ratchet[tail]: invalid min_tail_speedup {tail_min!r}")
         else:
-            case_rows = list(report.get("worst_5_slowdowns") or ())
+            # Prefer full tiers[*].results so invalid rows ranked outside worst_5 cannot hide.
+            case_rows = [r for t in report.get("tiers", ()) for r in t.get("results", ())]
             if not case_rows:
-                case_rows = [r for t in report.get("tiers", ()) for r in t.get("results", ())]
+                case_rows = list(report.get("worst_5_slowdowns") or ())
             if not case_rows:
                 failures.append("ratchet[tail]: missing case-level speedup data")
             else:
@@ -539,6 +546,8 @@ def main() -> int:
         help="Override ratchet_mode from ratchet JSON ('strict' or 'refactor')",
     )
     args = parser.parse_args()
+    if args.case_id is not None and args.check_ratchet is not None:
+        parser.error("--case cannot be combined with --check-ratchet")
     report = run_leaderboard(
         quick=args.quick, seed=args.seed, repeats=args.repeats, case_id=args.case_id
     )

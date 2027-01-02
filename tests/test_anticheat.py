@@ -861,31 +861,47 @@ class TestAntiCheatGates(unittest.TestCase):
 
     def test_leaderboard_tail_and_blockers(self) -> None:
         """Worst-5 tail floor enforces hard fail in refactor mode; blockers cluster opcodes."""
+        # Unsorted rows: slowest case sits past index 5; cpython_ns and v16_ns orders differ.
+        specs = (
+            ("c_fast", 2.0, 100.0, 50.0, True),
+            ("c_v16_hi", 1.1, 200.0, 999.0, False),
+            ("c_mid", 0.9, 500.0, 550.0, False),
+            ("c_cpy_hi", 1.4, 900.0, 640.0, False),
+            ("c_ok", 1.2, 300.0, 250.0, False),
+            ("c_low2", 0.7, 700.0, 1000.0, False),
+            ("c_slowest", 0.35, 400.0, 1140.0, False),
+        )
         rows = [
             {
-                "id": f"suite/case_{i}/pr_core@serial",
-                "speedup": 0.5 + i * 0.2,
-                "cpython_ns": 100.0 * (i + 1),
-                "v16_ns": 120.0 * (i + 1),
-                "truly_native": i == 5,
-                "native_target_count": 1 if i == 5 else 0,
+                "id": f"suite/{name}/pr_core@serial",
+                "speedup": sp,
+                "cpython_ns": cpy,
+                "v16_ns": v16_t,
+                "truly_native": nat,
+                "native_target_count": 1 if nat else 0,
                 "target_count": 1,
-                "blockers": [] if i == 5 else (["BINARY_OP[[]]", "STORE_SUBSCR"] if i % 2 else ["BINARY_OP[[]]"]),
-                "repro": f"uv run --no-sync python bench/tools/honest_leaderboard.py --case suite/case_{i}/pr_core@serial --seed 42 --repeats 2",
+                "blockers": [] if nat else (["BINARY_OP[[]]", "STORE_SUBSCR"] if idx % 2 else ["BINARY_OP[[]]"]),
+                "repro": f"uv run --no-sync python bench/tools/honest_leaderboard.py --case suite/{name}/pr_core@serial --seed 42 --repeats 2",
             }
-            for i in range(6)
+            for idx, (name, sp, cpy, v16_t, nat) in enumerate(specs)
         ]
         summary = honest_leaderboard._build_tail_and_attribution(rows)
-        self.assertEqual([r["id"] for r in summary["worst_5_slowdowns"]], [f"suite/case_{i}/pr_core@serial" for i in range(5)])
-        self.assertEqual([r["id"] for r in summary["top_5_missed_stock_time"]], [f"suite/case_{i}/pr_core@serial" for i in (4, 3, 2, 1, 0)])
+        self.assertEqual(
+            [r["id"].split("/")[1] for r in summary["worst_5_slowdowns"]],
+            ["c_slowest", "c_low2", "c_mid", "c_v16_hi", "c_ok"],
+        )
+        self.assertEqual(
+            [r["id"].split("/")[1] for r in summary["top_5_missed_stock_time"]],
+            ["c_cpy_hi", "c_low2", "c_mid", "c_slowest", "c_ok"],
+        )
         self.assertEqual(summary["blocker_clusters"][0]["blocker"], "BINARY_OP[[]]")
-        self.assertEqual(summary["blocker_clusters"][0]["case_count"], 5)
+        self.assertEqual(summary["blocker_clusters"][0]["case_count"], 6)
         self.assertEqual(summary["blocker_clusters"][1]["blocker"], "STORE_SUBSCR")
 
         # Hard floor on min_tail_speedup must FAIL (never warn) even in refactor mode.
         rep = {
             "schema": "v16.honest_leaderboard.v2",
-            "tiers": [],
+            "tiers": [{"tier": "tier1_scalar_math", "results": rows}],
             "legacy_participation_count": 1,
             "overall_geomean_speedup": 1.5,
             **summary,
@@ -894,15 +910,68 @@ class TestAntiCheatGates(unittest.TestCase):
         for mode in ("strict", "refactor"):
             fails, warns, _ = honest_leaderboard.check_ratchet(rep, rat, mode_override=mode)
             self.assertEqual((len(fails), len(warns)), (1, 0), (mode, fails, warns))
-            self.assertIn("case_0", fails[0])
+            self.assertIn("c_slowest", fails[0])
             self.assertIn("min_tail_speedup", fails[0])
-        for bad in (float("nan"), float("inf"), True, -0.1):
-            fails, warns, _ = honest_leaderboard.check_ratchet(rep, dict(rat, min_tail_speedup=bad), mode_override="refactor")
-            self.assertEqual((len(fails), len(warns)), (1, 0), (bad, fails, warns))
-        empty_rep = dict(rep, worst_5_slowdowns=[])
-        fails, warns, _ = honest_leaderboard.check_ratchet(empty_rep, rat, mode_override="refactor")
+
+        # All->1.0 report proves 1.0 passes while invalid min_tail_speedup (incl. True, 0.0) fails specifically.
+        ok_rows = [
+            {
+                "id": f"suite/ok_{i}/pr_core@serial",
+                "speedup": 1.05 + i * 0.05,
+                "cpython_ns": 100.0,
+                "v16_ns": 90.0,
+                "truly_native": True,
+                "native_target_count": 1,
+                "target_count": 1,
+                "blockers": [],
+                "repro": "r",
+            }
+            for i in range(6)
+        ]
+        ok_rep = {
+            "schema": "v16.honest_leaderboard.v2",
+            "tiers": [{"tier": "tier1_scalar_math", "results": ok_rows}],
+            "legacy_participation_count": 6,
+            "overall_geomean_speedup": 1.5,
+            **honest_leaderboard._build_tail_and_attribution(ok_rows),
+        }
+        ok_rat = {"phase": "diet", "overall": {"min_native_count": 1, "min_geomean_speedup": 1.0}, "min_tail_speedup": 1.0}
+        for mode in ("strict", "refactor"):
+            self.assertEqual(honest_leaderboard.check_ratchet(ok_rep, ok_rat, mode_override=mode), ([], [], mode))
+            for bad in (float("nan"), float("inf"), True, False, 0.0, -0.1):
+                fails, warns, _ = honest_leaderboard.check_ratchet(
+                    ok_rep, dict(ok_rat, min_tail_speedup=bad), mode_override=mode
+                )
+                self.assertEqual((len(fails), len(warns)), (1, 0), (mode, bad, fails, warns))
+                self.assertIn("invalid min_tail_speedup", fails[0])
+            # Invalid speedup both inside top-5 (index 0) and outside top-5 (index 5) must fail.
+            for bad_idx in (0, 5):
+                for bad_sp in (True, float("nan"), 0.0):
+                    mut_rows = [dict(r) for r in ok_rows]
+                    mut_rows[bad_idx]["speedup"] = bad_sp
+                    mut_rep = dict(ok_rep, tiers=[{"tier": "tier1_scalar_math", "results": mut_rows}])
+                    with self.subTest(mode=mode, idx=bad_idx, bad_sp=repr(bad_sp)):
+                        fails, warns, _ = honest_leaderboard.check_ratchet(mut_rep, ok_rat, mode_override=mode)
+                        self.assertEqual((len(fails), len(warns)), (1, 0), (fails, warns))
+                        self.assertIn("invalid case speedup", fails[0])
+                        self.assertIn(f"ok_{bad_idx}", fails[0])
+
+        empty_rep = dict(ok_rep, tiers=[], worst_5_slowdowns=[])
+        fails, warns, _ = honest_leaderboard.check_ratchet(empty_rep, ok_rat, mode_override="refactor")
         self.assertEqual((len(fails), len(warns)), (1, 0), (fails, warns))
         self.assertIn("missing case-level speedup data", fails[0])
+
+        # Out-of-tier --case IDs and --case + --check-ratchet must fail loudly.
+        with self.assertRaisesRegex(ValueError, "unknown tiered py315 serial PR case_id"):
+            honest_leaderboard.run_leaderboard(case_id="zero_tax_lifecycle/uncompiled_leaf_exact/pr_core@serial")
+        with mock.patch.object(
+            sys,
+            "argv",
+            ["leaderboard", "--case", "scalar_algebra/libm_frame_pure/pr_core@serial", "--check-ratchet"],
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                honest_leaderboard.main()
+            self.assertEqual(cm.exception.code, 2)
 
         # Bytecode extractor identifies Python 3.15 subscript opcodes.
         def sub_fn(xs: list[int]) -> int:
