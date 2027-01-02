@@ -614,11 +614,13 @@ def run_self_test(scratch_root: Path | None = None) -> int:
                 def assert_grouping(
                     payload: dict[str, object], *, sha: str, pending: bool
                 ) -> None:
-                    landed_shas = [r["head_sha"] for r in payload.get("landed", [])]  # type: ignore[union-attr]
+                    has_landed = isinstance(payload.get("landed"), list)
+                    landed_shas = [r["head_sha"] for r in payload["landed"]] if has_landed else []  # type: ignore[index]
                     pending_shas = [r["head_sha"] for r in payload.get("pending_audit", [])]  # type: ignore[union-attr]
                     want_landed, want_pending = ([], [sha]) if pending else ([sha], [])
                     if (
-                        landed_shas != want_landed
+                        not has_landed
+                        or landed_shas != want_landed
                         or pending_shas != want_pending
                         or (not pending and "pending_audit" in payload)
                     ):
@@ -632,23 +634,30 @@ def run_self_test(scratch_root: Path | None = None) -> int:
                 assert_grouping(out_ra, sha=res_ra.head_sha, pending=True)
                 out_ok = _format_queue_output([res_s2])
                 assert_grouping(out_ok, sha=res_s2.head_sha, pending=False)
-                # Diagnostic self-checks for missing pending list and completed candidate misgrouped as pending (LWJuL).
-                for bad_label, bad_payload, sha, pend in (
-                    ("missing-pending", {"ok": True, "landed": []}, res_ra.head_sha, True),
+                # Diagnostic self-checks for missing landed/pending keys and misgrouped completed candidate (LWJuL/LWQbP/LWQbS).
+                for bad_label, bad_payload, sha, pend, want_grp in (
+                    ("missing-landed", {"ok": True, "pending_audit": [{"head_sha": res_ra.head_sha}]}, res_ra.head_sha, True, f"landed=[] pending_audit=['{res_ra.head_sha}']"),
+                    ("missing-pending", {"ok": True, "landed": []}, res_ra.head_sha, True, f"landed=[] pending_audit=['{res_ra.head_sha}']"),
                     (
                         "completed-in-pending",
                         {"ok": True, "landed": [], "pending_audit": [{"head_sha": res_s2.head_sha}]},
                         res_s2.head_sha,
                         False,
+                        f"landed=['{res_s2.head_sha}'] pending_audit=[]",
                     ),
                 ):
                     try:
                         assert_grouping(bad_payload, sha=sha, pending=pend)
                     except AssertionError as exc:
                         msg = str(exc)
-                        if sha not in msg or str(bad_payload) not in msg or f"pending_audit={pend}" not in msg:
+                        if (
+                            sha not in msg
+                            or str(bad_payload) not in msg
+                            or f"pending_audit={pend}" not in msg
+                            or want_grp not in msg
+                        ):
                             raise AssertionError(
-                                f"incomplete grouping diagnostic [{bad_label}]: {msg!r}"
+                                f"incomplete grouping diagnostic [{bad_label}]: missing={want_grp!r} msg={msg!r}"
                             ) from exc
                     else:
                         raise AssertionError(

@@ -127,8 +127,6 @@ GRANDFATHERED_PUBLIC_C_HELPERS = frozenset({
     "trampoline_wide",
     "unbox_bigint_slow",
     "v16_abi_layout_hash",
-    "v16_classify_builtin",
-    "v16_collect_live_functions",
     "v16_dict_key_ascii",
     "v16_enter_fast",
     "v16_fn_set_vectorcall",
@@ -138,7 +136,6 @@ GRANDFATHERED_PUBLIC_C_HELPERS = frozenset({
     "v16_hot_init",
     "v16_register_watchers",
     "v16_unbox_scalar",
-    "v16_watch_dict",
     "vectorcall_trampoline",
 })
 _C_INTERNAL_MARKERS = (

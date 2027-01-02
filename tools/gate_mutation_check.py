@@ -3103,10 +3103,13 @@ def _check_sloc_authority_cfg_test(tmp: Path) -> int:
     ):
         if got != exp:
             raise AssertionError(f"sloc +1/+4c prod line drift [{name}]: got {got}, expected {exp}")
-    # Over-ceiling workspace (restoring c_island cap to +0) still reports exact production and exclusion counts.
+    # Over-ceiling workspace (setting c_island cap to plus1 - 1) still reports exact production and exclusion counts.
     rj = json.loads(ratchet_p.read_text(encoding="utf-8"))
-    rj["module_caps"]["v16-py/c_island"] -= 4
-    rj["max_core_sloc"] -= 4
+    old_c_cap = rj["module_caps"]["v16-py/c_island"]
+    new_c_cap = plus1["c_island_code"] - 1
+    delta = old_c_cap - new_c_cap
+    rj["module_caps"]["v16-py/c_island"] = new_c_cap
+    rj["max_core_sloc"] -= delta
     ratchet_p.write_text(json.dumps(rj, indent=2) + "\n", encoding="utf-8")
     over_json = subprocess.run(
         [sys.executable, str(GUARD_SCRIPT), "--root", str(copy_root), "--sloc", "--json"],

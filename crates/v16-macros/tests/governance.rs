@@ -1600,8 +1600,6 @@ const GRANDFATHERED_PUBLIC_C_HELPERS: &[&str] = &[
     "trampoline_wide",
     "unbox_bigint_slow",
     "v16_abi_layout_hash",
-    "v16_classify_builtin",
-    "v16_collect_live_functions",
     "v16_dict_key_ascii",
     "v16_enter_fast",
     "v16_fn_set_vectorcall",
@@ -1611,7 +1609,6 @@ const GRANDFATHERED_PUBLIC_C_HELPERS: &[&str] = &[
     "v16_hot_init",
     "v16_register_watchers",
     "v16_unbox_scalar",
-    "v16_watch_dict",
     "vectorcall_trampoline",
 ];
 
@@ -2402,7 +2399,8 @@ fn ratchet_v2_and_c_island_rules() {
     let mut pub_errs = Vec::new();
     audit_public_c_helpers(
         "py315.c",
-        "int v16_watch_dict(int id, void *d) { return PyDict_Watch(id, d); }\n\
+        "int v16_hot_epoch(void) { return 0; }\n\
+         int v16_watch_dict(int id, void *d) { return PyDict_Watch(id, d); }\n\
          int v16_has_int(void *x) { return _PyLong_Sign(x); }\n\
          int v16_dk_ok(void *k) { return DK_IS_UNICODE(k); }\n\
          int v16_pure_new(void *x) { return PyList_Size(x); }\n\
@@ -2417,6 +2415,7 @@ fn ratchet_v2_and_c_island_rules() {
         &mut pub_errs,
     );
     for want in [
+        "v16_watch_dict",
         "v16_pure_new",
         "sneaky_pub",
         "v16_spoof",
@@ -2432,7 +2431,7 @@ fn ratchet_v2_and_c_island_rules() {
         );
     }
     assert!(
-        !pub_errs.iter().any(|m| m.contains("v16_watch_dict")
+        !pub_errs.iter().any(|m| m.contains("v16_hot_epoch")
             || m.contains("v16_has_int")
             || m.contains("v16_dk_ok")
             || m.contains("v16_desync")),
