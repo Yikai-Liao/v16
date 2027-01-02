@@ -16,7 +16,7 @@ CALL_INSN_BY_ARCH: dict[str, re.Pattern[str]] = {
     ),
     "x86_64": re.compile(
         rf"^{_X64_PFX}(?:"
-        rf"(?:l?call[qwld]?|ljmp[qwld]?|lret[qwld]?|syscall|sysenter|int[13]?)\b"
+        rf"(?:l?call[qwld]?|ljmp[qwld]?|lret[qwld]?|retf[qwld]?|syscall|sysenter|int[13]?)\b"
         rf"|jmp[qwld]?\s+{_X64_JMP_SIZE}(?:"
         rf"{_X64_SEG}(?:(?:qword|dword|fword|far)\s+ptr\b|\[)"
         rf"|\*"
