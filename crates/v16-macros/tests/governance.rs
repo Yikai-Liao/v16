@@ -2047,6 +2047,8 @@ fn audit_public_c_helpers(rel: &str, raw: &str, errors: &mut Vec<String>) {
         .join("\n");
     let bytes = clean.as_bytes();
     let mut i = 0usize;
+    let mut funcs: Vec<(String, bool, String)> = Vec::new();
+    let mut defined: BTreeSet<String> = BTreeSet::new();
     let mut depth = 0usize;
     let mut stmt_start = 0usize;
     while i < bytes.len() {
@@ -2072,17 +2074,16 @@ fn audit_public_c_helpers(rel: &str, raw: &str, errors: &mut Vec<String>) {
                     } else if let Some((before, _)) = header.split_once('(')
                         && !before.contains('=')
                         && !header.trim_start().starts_with("typedef")
-                        && let Some(name) = before
-                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                            .rfind(|w| !w.is_empty())
                     {
-                        let body = &clean[body_start..j.saturating_sub(1)];
-                        let uses_internal = has_py_internal_use(body)
-                            || internal_markers.iter().any(|m| body.contains(m));
-                        if !uses_internal && !GRANDFATHERED_PUBLIC_C_HELPERS.contains(&name) {
-                            errors.push(format!(
-                                "c-island[public-api-in-c]: {rel}: `{name}` uses only public API; implement in Rust via pyo3-ffi"
-                            ));
+                        let toks: Vec<&str> = before
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .filter(|w| !w.is_empty())
+                            .collect();
+                        if let Some(&name) = toks.last() {
+                            let fn_static = toks[..toks.len() - 1].contains(&"static");
+                            let body = clean[body_start..j.saturating_sub(1)].to_string();
+                            funcs.push((name.to_string(), fn_static, body));
+                            defined.insert(name.to_string());
                         }
                     }
                     i = j;
@@ -2096,6 +2097,84 @@ fn audit_public_c_helpers(rel: &str, raw: &str, errors: &mut Vec<String>) {
             _ => {}
         }
         i += 1;
+    }
+    let mut direct: BTreeMap<String, bool> = BTreeMap::new();
+    let mut is_static: BTreeMap<String, bool> = BTreeMap::new();
+    let mut calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (name, fn_static, body) in &funcs {
+        let uses_internal =
+            has_py_internal_use(body) || internal_markers.iter().any(|m| body.contains(m));
+        *direct.entry(name.clone()).or_insert(false) |= uses_internal;
+        let st_slot = is_static.entry(name.clone()).or_insert(true);
+        *st_slot &= *fn_static;
+        let bs = body.as_bytes();
+        let mut p = 0usize;
+        let callee_set = calls.entry(name.clone()).or_default();
+        while p < bs.len() {
+            if bs[p].is_ascii_alphabetic() || bs[p] == b'_' {
+                let start = p;
+                p += 1;
+                while p < bs.len() && (bs[p].is_ascii_alphanumeric() || bs[p] == b'_') {
+                    p += 1;
+                }
+                let mut q = p;
+                while q < bs.len() && bs[q].is_ascii_whitespace() {
+                    q += 1;
+                }
+                if q < bs.len() && bs[q] == b'(' {
+                    let ident = &body[start..p];
+                    if ident != name && defined.contains(ident) {
+                        callee_set.insert(ident.to_string());
+                    }
+                }
+            } else {
+                p += 1;
+            }
+        }
+    }
+    // Pass 1: exported or static function transitively calling a private-ABI helper.
+    let mut priv_fns: BTreeSet<String> = direct
+        .iter()
+        .filter(|&(_, &ok)| ok)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (name, callees) in &calls {
+            if !priv_fns.contains(name) && callees.iter().any(|c| priv_fns.contains(c)) {
+                priv_fns.insert(name.clone());
+                changed = true;
+            }
+        }
+    }
+    // Pass 2: static helpers called by private-ABI code (never uncalled or public-only).
+    let mut static_ok: BTreeSet<String> = BTreeSet::new();
+    changed = true;
+    while changed {
+        changed = false;
+        let allowed: BTreeSet<String> = priv_fns.union(&static_ok).cloned().collect();
+        for caller in &allowed {
+            if let Some(callees) = calls.get(caller) {
+                for callee in callees {
+                    if is_static.get(callee).copied().unwrap_or(false) && !allowed.contains(callee)
+                    {
+                        static_ok.insert(callee.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    for (name, _, _) in &funcs {
+        if !priv_fns.contains(name)
+            && !static_ok.contains(name)
+            && !GRANDFATHERED_PUBLIC_C_HELPERS.contains(&name.as_str())
+        {
+            errors.push(format!(
+                "c-island[public-api-in-c]: {rel}: `{name}` uses only public API; implement in Rust via pyo3-ffi"
+            ));
+        }
     }
 }
 
@@ -2485,7 +2564,13 @@ fn ratchet_v2_and_c_island_rules() {
          int v16_gil_spoof(void) { int MY_PY_GIL_DISABLED = 1; return MY_PY_GIL_DISABLED; }\n\
          int v16_kr(x) void *x; { return PyList_Size(x); }\n\
          int v16_desync(void) { char c = '{'; (void)c; return _Py_X(); }\n\
-         int v16_after(void *x) { return PyList_Size(x); }\n",
+         int v16_after(void *x) { return PyList_Size(x); }\n\
+         static int priv_leaf(void) { return _Py_X(); }\n\
+         int v16_wrap_priv(void) { return priv_leaf(); }\n\
+         static int pub_helper(void *x) { return PyList_Size(x); }\n\
+         int v16_wrap_pub(void *x) { return pub_helper(x); }\n\
+         static int used_by_priv(void *x) { return PyList_Size(x); }\n\
+         int v16_priv_caller(void *x) { return _Py_X() + used_by_priv(x); }\n",
         &mut pub_errs,
     );
     for want in [
@@ -2498,6 +2583,8 @@ fn ratchet_v2_and_c_island_rules() {
         "v16_gil_spoof",
         "K&R",
         "v16_after",
+        "pub_helper",
+        "v16_wrap_pub",
     ] {
         assert!(
             pub_errs.iter().any(|m| m.contains(want)),
@@ -2508,7 +2595,11 @@ fn ratchet_v2_and_c_island_rules() {
         !pub_errs.iter().any(|m| m.contains("v16_hot_epoch")
             || m.contains("v16_has_int")
             || m.contains("v16_dk_ok")
-            || m.contains("v16_desync")),
+            || m.contains("v16_desync")
+            || m.contains("priv_leaf")
+            || m.contains("v16_wrap_priv")
+            || m.contains("used_by_priv")
+            || m.contains("v16_priv_caller")),
         "unexpected false positive in public-api-in-c: {pub_errs:?}"
     );
 }

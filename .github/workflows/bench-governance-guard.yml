@@ -204,10 +204,10 @@ jobs:
               ):
                   sys.exit("PR base or head changed during the BASE check.")
               if approved or outcome_approved:
-                  # updated_at has only second precision. Compare actual metadata too;
-                  # never interpolate PR text into the shell or print it in the logs.
+                  # Label additions advance updated_at; compare content/state metadata and live
+                  # labels without rejecting the sibling approval arriving concurrently.
                   event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())["pull_request"]
-                  changed = any(current[key] != event[key] for key in ("title", "body", "draft", "state", "updated_at"))
+                  changed = any(current[key] != event[key] for key in ("title", "body", "draft", "state"))
                   cur_labels = {item["name"] for item in current["labels"]}
                   need_labels = [n for n, ok in ((label, approved), (outcome_label, outcome_approved)) if ok]
                   if changed or any(n not in cur_labels for n in need_labels):

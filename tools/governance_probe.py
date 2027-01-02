@@ -24,7 +24,7 @@ def _run_workflow(
     repo: Path, base: str, head: str, scratch: Path, *, action: str, label: str, live: bool, attempt: int = 1,
     api_error: str | None = None, pr_number: int = 1, live_labels_list: list[str] | None = None,
     consumer_pull: dict[str, object] | None = None, consumer_pull_rc: int = 0,
-    status_store: Path | None = None,
+    status_store: Path | None = None, final_pull_labels: list[str] | None = None,
 ) -> tuple[int, str]:
     # BaseLoader keeps the YAML key 'on' a string. Exercise the real step and its event bindings.
     workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
@@ -131,7 +131,8 @@ sys.exit(2)
     event_path = scratch / "event.json"
     event_path.write_text(json.dumps({"pull_request": event}), encoding="utf-8")
     env["GITHUB_EVENT_PATH"] = str(event_path)
-    pull_labels = [] if api_error == "revoked" else [{"name": n} for n in names]
+    pull_names = final_pull_labels if final_pull_labels is not None else names
+    pull_labels = [] if api_error == "revoked" else [{"name": n} for n in pull_names]
     current = {
         **event,
         "base": {"ref": "other" if api_error == "branch" else "main", "sha": head if api_error == "retarget" else base},
@@ -310,7 +311,6 @@ def check_stale_approval(tmp: Path, repo: Path, base: str, head: str) -> int:
         "exit": "CalledProcessError",
         "malformed": "Invalid GitHub label pages",
         "revoked": "revoked or superseded",
-        "updated_at": "revoked or superseded",
         "title": "revoked or superseded",
         "body": "revoked or superseded",
         "draft": "revoked or superseded",
@@ -324,4 +324,9 @@ def check_stale_approval(tmp: Path, repo: Path, base: str, head: str) -> int:
             rc, output = _run_workflow(repo, base, head, Path(scratch), action="labeled", label=LABEL, live=True, api_error=error)
         if rc == 0 or reason not in output:
             raise AssertionError(f"expected failed approval ({error}, {reason=}): {rc=} {output}")
-    return len(cases) + len(failures) + 1
+    # Label additions advance updated_at on GitHub without invalidating the sibling approval.
+    with tempfile.TemporaryDirectory(dir=tmp) as scratch:
+        rc, output = _run_workflow(repo, base, head, Path(scratch), action="labeled", label=LABEL, live=True, api_error="updated_at")
+    if rc != 0:
+        raise AssertionError(f"updated_at alone should not reject fresh approval: {rc=} {output}")
+    return len(cases) + len(failures) + 2

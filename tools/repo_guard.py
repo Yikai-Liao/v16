@@ -458,6 +458,8 @@ def _audit_public_c_helpers(src: str, rel: str) -> list[str]:
     raw = _strip_c_comments_and_literals(src.replace("\\\r\n", "").replace("\\\n", ""))
     clean = "\n".join("" if ln.lstrip().startswith("#") else ln for ln in raw.splitlines())
     errs: list[str] = []
+    funcs: list[tuple[str, bool, str]] = []
+    defined: set[str] = set()
     i, depth, stmt_start, n = 0, 0, 0, len(clean)
     while i < n:
         ch = clean[i]
@@ -480,13 +482,8 @@ def _audit_public_c_helpers(src: str, rel: str) -> list[str]:
                     if toks:
                         name = toks[-1]
                         body = clean[i + 1 : max(i + 1, j - 1)]
-                        uses_internal = bool(_PY_INTERNAL_USE_RE.search(body)) or any(
-                            m in body for m in _C_INTERNAL_MARKERS
-                        )
-                        if not uses_internal and name not in GRANDFATHERED_PUBLIC_C_HELPERS:
-                            errs.append(
-                                f"c-island[public-api-in-c]: {rel}: `{name}` uses only public API; implement in Rust via pyo3-ffi"
-                            )
+                        funcs.append((name, "static" in toks[:-1], body))
+                        defined.add(name)
                 i = stmt_start = j
                 continue
             depth += 1
@@ -495,6 +492,43 @@ def _audit_public_c_helpers(src: str, rel: str) -> list[str]:
         elif ch == ";" and depth == 0:
             stmt_start = i + 1
         i += 1
+    direct: dict[str, bool] = {}
+    is_static: dict[str, bool] = {}
+    calls: dict[str, set[str]] = {}
+    for name, fn_static, body in funcs:
+        uses_internal = bool(_PY_INTERNAL_USE_RE.search(body)) or any(
+            m in body for m in _C_INTERNAL_MARKERS
+        )
+        direct[name] = direct.get(name, False) or uses_internal
+        is_static[name] = is_static.get(name, True) and fn_static
+        callees = {c for c in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", body) if c in defined and c != name}
+        calls.setdefault(name, set()).update(callees)
+    # Pass 1: exported or static function transitively calling a private-ABI helper.
+    priv = {name for name, ok in direct.items() if ok}
+    changed = True
+    while changed:
+        changed = False
+        for name, callees in calls.items():
+            if name not in priv and callees & priv:
+                priv.add(name)
+                changed = True
+    # Pass 2: static helpers called by private-ABI code (never uncalled or public-only).
+    static_ok: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        allowed = priv | static_ok
+        for caller in allowed:
+            for callee in calls.get(caller, ()):
+                if is_static.get(callee, False) and callee not in allowed:
+                    static_ok.add(callee)
+                    changed = True
+    allowed_all = priv | static_ok
+    for name, _, _ in funcs:
+        if name not in allowed_all and name not in GRANDFATHERED_PUBLIC_C_HELPERS:
+            errs.append(
+                f"c-island[public-api-in-c]: {rel}: `{name}` uses only public API; implement in Rust via pyo3-ffi"
+            )
     return errs
 
 

@@ -697,6 +697,11 @@ def _check_static_mutations(tmp: Path) -> int:
             {"crates/v16-py/c_island/v16_py_island.h": "int v16_y(void);\n", "crates/v16-py/c_island/py315.c": "static int sneaky_pub(void *x) { return PyList_Size(x); }\nint v16_y(void) { return _Py_X(); }\n"},
         ),
         (
+            "c-island-exported-calls-static-pub",
+            "c-island[public-api-in-c]",
+            {"crates/v16-py/c_island/v16_py_island.h": "int v16_foo(void *x);\n", "crates/v16-py/c_island/py315.c": "static int pub_h(void *x) { return PyList_Size(x); }\nint v16_foo(void *x) { return pub_h(x); }\n"},
+        ),
+        (
             "c-island-literal-spoof",
             "c-island[public-api-in-c]",
             {"crates/v16-py/c_island/v16_py_island.h": "int v16_y(void);\n", "crates/v16-py/c_island/py315.c": 'int v16_y(void *x) { (void)"_Py"; return PyList_Size(x); }\n'},
@@ -2674,6 +2679,7 @@ def _check_sloc_council(tmp: Path) -> int:
         action: str,
         label: str,
         labels: list[str],
+        final_labels: list[str] | None = None,
         attempt: int = 1,
         api_error: str | None = None,
         head_sha: str | None = None,
@@ -2686,6 +2692,7 @@ def _check_sloc_council(tmp: Path) -> int:
             "action": action,
             "trigger_label": label,
             "live_labels": list(labels),
+            "final_labels": list(final_labels if final_labels is not None else labels),
             "attempt": attempt,
             "api_error": api_error,
             "prior_receipts": prior,
@@ -2695,7 +2702,7 @@ def _check_sloc_council(tmp: Path) -> int:
                 repo, grant_base, cand, Path(sc),
                 action=action, label=label, live=False, attempt=attempt,
                 api_error=api_error, pr_number=42, live_labels_list=labels,
-                status_store=st_file,
+                status_store=st_file, final_pull_labels=final_labels,
             )
         return rc, out, ctx
 
@@ -2710,34 +2717,24 @@ def _check_sloc_council(tmp: Path) -> int:
                 f"MISS [dual/{case}]: ctx={ctx!r} expected={want_tag!r} observed_rc={rc} observed_out={out!r}"
             )
 
-    # Diagnostic self-check on check_dual (LWw_g): accepted wrong-base & rejected valid pair.
-    sim_ctx: dict[str, object] = {
-        "candidate": consumer_410_gov[:12],
-        "base": grant_base[:12],
-        "action": "labeled",
-        "trigger_label": OUTCOME_LABEL,
-        "live_labels": [LABEL, OUTCOME_LABEL],
-        "attempt": 1,
-        "api_error": None,
-        "prior_receipts": [{"context": f"v16-gov-label/{LABEL}", "state": "success", "description": f"v16-gov pr=42 base={base}"}],
-    }
-    for d_name, d_rc, d_out, d_want, d_need in (
-        ("accepted-wrong-base", 0, "ok", "[trusted-files]", ("expected='[trusted-files]'", "observed_rc=0", grant_base[:12], OUTCOME_LABEL, "prior_receipts")),
-        ("rejected-valid-pair", 1, "[sloc-grant]", None, ("expected=None", "observed_rc=1", "[sloc-grant]", LABEL, "live_labels")),
-    ):
-        try:
-            check_dual(d_name, d_rc, d_out, sim_ctx, d_want)
-        except AssertionError as exc:
-            msg = str(exc)
-            if not all(tok in msg for tok in d_need):
-                raise AssertionError(f"incomplete check_dual diagnostic [{d_name}]: missing from {msg!r}") from exc
-        else:
-            raise AssertionError(f"MISS [check_dual/{d_name}]: did not raise")
+    def check_revoked_status(case: str, st_file: Path, ctx: dict[str, object], want_lbl: str, want_desc: str) -> None:
+        assert_no_failed_status(case, st_file)
+        latest = latest_by_ctx(st_file, consumer_410_gov)
+        key = f"v16-gov-label/{want_lbl}"
+        want = ("success", want_desc)
+        got = latest.get(key)
+        if got != want:
+            raise AssertionError(
+                f"wrong revocation status [{case}] ctx={ctx!r} context={key!r} expected={want!r} observed={got!r}"
+            )
 
-    # Serial overlapping arrivals (LWw_Z): both orders pass when event 2 arrives before event 1 saves receipt.
+    # Serial overlapping arrivals (LWw_Z / LW3ZK): sibling label + advanced updated_at at final read must pass in both orders.
     st_fwd = tmp / "dual_fwd.json"
-    rc1, out1, ctx1 = run_dual(st_fwd, action="labeled", label=LABEL, labels=[LABEL, OUTCOME_LABEL])
-    check_dual("fwd-overlap-step1-label", rc1, out1, ctx1, "[sloc-grant]")
+    rc1, out1, ctx1 = run_dual(
+        st_fwd, action="labeled", label=LABEL, labels=[LABEL],
+        final_labels=[LABEL, OUTCOME_LABEL], api_error="updated_at",
+    )
+    check_dual("fwd-overlap-step1-label-sibling-arrives", rc1, out1, ctx1, "[sloc-grant]")
     rc2, out2, ctx2 = run_dual(st_fwd, action="labeled", label=OUTCOME_LABEL, labels=[LABEL, OUTCOME_LABEL])
     check_dual("fwd-overlap-step2-outcome", rc2, out2, ctx2, None)
     assert_no_failed_status("fwd-overlap", st_fwd)
@@ -2749,17 +2746,23 @@ def _check_sloc_council(tmp: Path) -> int:
     # Retried attempt=2 must still fail even with both receipts recorded on HEAD_SHA.
     rc_att, out_att, ctx_att = run_dual(st_fwd, action="labeled", label=OUTCOME_LABEL, labels=[LABEL, OUTCOME_LABEL], attempt=2)
     check_dual("retry-attempt2-rejected", rc_att, out_att, ctx_att, "[trusted-files]")
-    # Reverse overlapping order: OUTCOME_LABEL then LABEL.
+    # Reverse overlapping order: OUTCOME_LABEL arrives first, LABEL arrives before final read (advancing updated_at).
     st_rev = tmp / "dual_rev.json"
-    rc3, out3, ctx3 = run_dual(st_rev, action="labeled", label=OUTCOME_LABEL, labels=[LABEL, OUTCOME_LABEL])
-    check_dual("rev-overlap-step1-outcome", rc3, out3, ctx3, "[trusted-files]")
+    rc3, out3, ctx3 = run_dual(
+        st_rev, action="labeled", label=OUTCOME_LABEL, labels=[OUTCOME_LABEL],
+        final_labels=[LABEL, OUTCOME_LABEL], api_error="updated_at",
+    )
+    check_dual("rev-overlap-step1-outcome-sibling-arrives", rc3, out3, ctx3, "[trusted-files]")
     rc4, out4, ctx4 = run_dual(st_rev, action="labeled", label=LABEL, labels=[LABEL, OUTCOME_LABEL])
     check_dual("rev-overlap-step2-label", rc4, out4, ctx4, None)
     assert_no_failed_status("rev-overlap", st_rev)
-    # Push arriving during overlap interval must reject step 1 without persisting a receipt.
+    # Push simulated at final live read (LW3ZP): matching pull ref initially, changed head at final read, zero receipt written on original SHA.
     st_push = tmp / "dual_push.json"
-    rc_p1, out_p1, ctx_p1 = run_dual(st_push, action="labeled", label=LABEL, labels=[LABEL, OUTCOME_LABEL], head_sha=grant_base)
-    check_dual("push-during-overlap-step1", rc_p1, out_p1, ctx_p1, "PR head changed")
+    rc_p1, out_p1, ctx_p1 = run_dual(st_push, action="labeled", label=LABEL, labels=[LABEL, OUTCOME_LABEL], api_error="push")
+    check_dual("push-during-overlap-step1", rc_p1, out_p1, ctx_p1, "PR base or head changed")
+    push_st_entries = load_statuses(st_push).get(consumer_410_gov, [])
+    if push_st_entries:
+        raise AssertionError(f"push-during-overlap persisted receipt on original SHA: ctx={ctx_p1!r} entries={push_st_entries!r}")
     rc_p2, out_p2, ctx_p2 = run_dual(st_push, action="labeled", label=OUTCOME_LABEL, labels=[LABEL, OUTCOME_LABEL])
     check_dual("push-during-overlap-no-receipt", rc_p2, out_p2, ctx_p2, "[trusted-files]")
     # Withdrawal arriving during overlap interval must reject without persisting a receipt.
@@ -2768,22 +2771,22 @@ def _check_sloc_council(tmp: Path) -> int:
     check_dual("withdraw-during-overlap-step1", rc_w1, out_w1, ctx_w1, "revoked or superseded")
     rc_w2, out_w2, ctx_w2 = run_dual(st_wd, action="labeled", label=OUTCOME_LABEL, labels=[LABEL, OUTCOME_LABEL])
     check_dual("withdraw-during-overlap-no-receipt", rc_w2, out_w2, ctx_w2, "[trusted-files]")
-    # Unlabel revokes prior LABEL receipt with non-failing status (LWw_b) so combined status stays green.
-    run_dual(st_fwd, action="unlabeled", label=LABEL, labels=[OUTCOME_LABEL])
-    assert_no_failed_status("unlabeled-label", st_fwd)
-    unl_latest = latest_by_ctx(st_fwd, consumer_410_gov)
-    if unl_latest.get(f"v16-gov-label/{LABEL}") != ("success", "revoked on unlabeled"):
-        raise AssertionError(f"wrong unlabeled status for {LABEL}: {unl_latest!r}")
+    # Real title edit on step 1 must still reject without persisting a receipt (LW3ZK).
+    st_edit = tmp / "dual_edit.json"
+    rc_e1, out_e1, ctx_e1 = run_dual(st_edit, action="labeled", label=LABEL, labels=[LABEL], api_error="title")
+    check_dual("edited-title-step1-rejected", rc_e1, out_e1, ctx_e1, "revoked or superseded")
+    rc_e2, out_e2, ctx_e2 = run_dual(st_edit, action="labeled", label=OUTCOME_LABEL, labels=[LABEL, OUTCOME_LABEL])
+    check_dual("edited-title-step1-no-receipt", rc_e2, out_e2, ctx_e2, "[trusted-files]")
+    # Unlabel revokes prior LABEL receipt with non-failing status (LWw_b / LW3ZZ).
+    _, _, ctx_unl_ev = run_dual(st_fwd, action="unlabeled", label=LABEL, labels=[OUTCOME_LABEL])
+    check_revoked_status("unlabeled-label", st_fwd, ctx_unl_ev, LABEL, "revoked on unlabeled")
     rc_unl, out_unl, ctx_unl = run_dual(st_fwd, action="labeled", label=OUTCOME_LABEL, labels=[LABEL, OUTCOME_LABEL])
     check_dual("unlabeled-revokes-receipt", rc_unl, out_unl, ctx_unl, "[trusted-files]")
-    # Synchronize revokes both labels and invalidates BOTH receipts with non-failing status (LWw_b + LWw_e).
+    # Synchronize revokes both labels and invalidates BOTH receipts with non-failing status (LWw_b + LWw_e + LW3ZZ).
     rc_syn, out_syn, ctx_syn = run_dual(st_rev, action="synchronize", label="", labels=[LABEL, OUTCOME_LABEL])
     check_dual("synchronize-revokes-both", rc_syn, out_syn, ctx_syn, "[trusted-files]")
-    assert_no_failed_status("synchronize-both", st_rev)
-    syn_latest = latest_by_ctx(st_rev, consumer_410_gov)
     for syn_lbl in (LABEL, OUTCOME_LABEL):
-        if syn_latest.get(f"v16-gov-label/{syn_lbl}") != ("success", "revoked on synchronize"):
-            raise AssertionError(f"wrong post-sync status for {syn_lbl}: {syn_latest!r}")
+        check_revoked_status("synchronize-both", st_rev, ctx_syn, syn_lbl, "revoked on synchronize")
     post_sync_raw = st_rev.read_text(encoding="utf-8")
     # Independent copies: leaving EITHER receipt valid after sync must fail (LWw_e).
     st_ps_out = tmp / "dual_ps_out.json"
@@ -2809,20 +2812,34 @@ def _check_sloc_council(tmp: Path) -> int:
     check_dual("stale-outcome-rejected", rc_so, out_so, ctx_so, "[sloc-grant]")
     # Receipts for a different base SHA or PR number cannot approve this candidate.
     st_bad_base = tmp / "dual_bad_base.json"
-    st_bad_base.write_text(json.dumps({consumer_410_gov: [{"context": f"v16-gov-label/{LABEL}", "state": "success", "description": f"v16-gov pr=42 base={base}"}]}), encoding="utf-8")
+    bad_base_entries = [{"context": f"v16-gov-label/{LABEL}", "state": "success", "description": f"v16-gov pr=42 base={base}"}]
+    st_bad_base.write_text(json.dumps({consumer_410_gov: bad_base_entries}), encoding="utf-8")
     rc_bb, out_bb, ctx_bb = run_dual(st_bad_base, action="labeled", label=OUTCOME_LABEL, labels=[LABEL, OUTCOME_LABEL])
     check_dual("wrong-base-receipt-rejected", rc_bb, out_bb, ctx_bb, "[trusted-files]")
     st_bad_pr = tmp / "dual_bad_pr.json"
     st_bad_pr.write_text(json.dumps({consumer_410_gov: [{"context": f"v16-gov-label/{LABEL}", "state": "success", "description": f"v16-gov pr=99 base={grant_base}"}]}), encoding="utf-8")
     rc_bp, out_bp, ctx_bp = run_dual(st_bad_pr, action="labeled", label=OUTCOME_LABEL, labels=[LABEL, OUTCOME_LABEL])
     check_dual("wrong-pr-receipt-rejected", rc_bp, out_bp, ctx_bp, "[trusted-files]")
-    # Raced metadata on step 1 must not persist a receipt for step 2.
-    st_race = tmp / "dual_race.json"
-    rc_r1, out_r1, ctx_r1 = run_dual(st_race, action="labeled", label=LABEL, labels=[LABEL], api_error="updated_at")
-    check_dual("raced-step1-rejected", rc_r1, out_r1, ctx_r1, "revoked or superseded")
-    rc_r2, out_r2, ctx_r2 = run_dual(st_race, action="labeled", label=OUTCOME_LABEL, labels=[LABEL, OUTCOME_LABEL])
-    check_dual("raced-step1-no-receipt", rc_r2, out_r2, ctx_r2, "[trusted-files]")
-    print("PASS [stage2-wf-both-approvals-and-receipts] -> serial fwd/rev pass; non-failing revocation; both post-sync receipts & overlap push/withdraw verified; diagnostics ok")
+    # Verify check_dual diagnostics directly on run_dual-captured contexts (LW3ZV / LW3ZZ).
+    valid_lbl_entry = {"context": f"v16-gov-label/{LABEL}", "state": "success", "description": f"v16-gov pr=42 base={grant_base}"}
+    if ctx_bb["candidate"] != consumer_410_gov[:12] or ctx_bb["prior_receipts"] != bad_base_entries:
+        raise AssertionError(f"run_dual failed to capture wrong-base pre-run ctx: {ctx_bb!r}")
+    if ctx2["candidate"] != consumer_410_gov[:12] or ctx2["prior_receipts"] != [valid_lbl_entry]:
+        raise AssertionError(f"run_dual failed to capture matching-pair pre-run ctx: {ctx2!r}")
+    for d_name, d_rc, d_out, d_ctx, d_want, d_need in (
+        ("accepted-wrong-base", 0, "ok", ctx_bb, "[trusted-files]", ("expected='[trusted-files]'", "observed_rc=0", consumer_410_gov[:12], grant_base[:12], OUTCOME_LABEL, f"base={base}")),
+        ("rejected-valid-pair", 1, "[sloc-grant]", ctx2, None, ("expected=None", "observed_rc=1", "[sloc-grant]", consumer_410_gov[:12], LABEL, f"base={grant_base}")),
+    ):
+        try:
+            check_dual(d_name, d_rc, d_out, d_ctx, d_want)
+        except AssertionError as exc:
+            msg = str(exc)
+            missing = [tok for tok in d_need if tok not in msg]
+            if missing:
+                raise AssertionError(f"incomplete check_dual diagnostic [{d_name}]: missing={missing!r} msg={msg!r}") from exc
+        else:
+            raise AssertionError(f"MISS [check_dual/{d_name}]: did not raise")
+    print("PASS [stage2-wf-both-approvals-and-receipts] -> serial fwd/rev (updated_at+sibling) pass; push/withdraw/edit/sync/unlabel/stale/wrong-base/wrong-pr/retry rejected; captured diagnostics ok")
     passed += 1
 
     # P1-A / P2-2 / P2-3e / LV5Ba / LV5BU / LV5BY regressions.
