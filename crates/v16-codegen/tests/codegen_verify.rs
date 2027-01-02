@@ -1576,10 +1576,15 @@ proptest! {
 
     #[test]
     fn opt_compile_parity_dual_isa((graph, args) in arb_cfg_graph(), with_guard in any::<bool>()) {
-        let (fg, fa) = build_cfg_graph(vec![BinaryOp::Add], vec![BinaryOp::Add], 1, 1, 2, 0.0, 0.0);
-        check_opt_parity(fg, fa, false)?;
         check_opt_parity(graph, args, with_guard)?;
     }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn opt_pos_zero_loop_parity() {
+    let (fg, fa) = build_cfg_graph(vec![BinaryOp::Add], vec![BinaryOp::Add], 1, 1, 2, 0.0, 0.0);
+    check_opt_parity(fg, fa, false).expect("fixed +0.0 Add loop opt parity");
 }
 
 #[test]
