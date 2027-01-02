@@ -2694,22 +2694,38 @@ fn hoist_folded_div_overflow_deopt() {
         })
         .map(|(b, _)| b)
         .collect();
-    let backedge_src = g
+    let exit_bb = g
+        .blocks
+        .iter()
+        .find(|(_, blk)| matches!(blk.term, Terminator::Return(_)))
+        .map(|(b, _)| b)
+        .expect("loop exit return block");
+    let hdr_bb = g
         .blocks
         .iter()
         .find(|(_, blk)| {
-            matches!(&blk.term, Terminator::BranchIf { else_bb, .. } if *else_bb == exit)
+            matches!(&blk.term, Terminator::BranchIf { else_bb, .. } if *else_bb == exit_bb)
         })
-        .map(|(b, _)| b);
+        .map(|(b, _)| b)
+        .expect("loop header branch block");
     assert_eq!(
         div_blocks.len(),
         1,
         "expected 1 FloorDiv, got {div_blocks:?}"
     );
-    assert_ne!(
-        Some(div_blocks[0]),
-        backedge_src,
-        "folded overflow div stayed in loop header {backedge_src:?}; div_blocks={div_blocks:?}"
+    let mut in_loop = std::collections::BTreeSet::new();
+    let mut work = vec![hdr_bb];
+    while let Some(b) = work.pop() {
+        if b == exit_bb || !in_loop.insert(b) {
+            continue;
+        }
+        for (succ, _) in g.blocks[b].term.succs().into_iter().flatten() {
+            work.push(succ);
+        }
+    }
+    assert!(
+        !in_loop.contains(&div_blocks[0]),
+        "folded overflow div stayed in loop {in_loop:?}; div_blocks={div_blocks:?} hdr={hdr_bb:?} exit={exit_bb:?}"
     );
     let _ = compile_graph(&g, TargetArch::AArch64).expect("a64 folded div");
     let _ = compile_graph(&g, TargetArch::X86_64).expect("x86 folded div");
@@ -2805,10 +2821,10 @@ fn hoist_folded_div_overflow_deopt() {
     );
     gg.set_term(gexit, Terminator::Return(gi));
     v16_ir::optimize_graph(&mut gg);
-    assert_eq!(
-        eval_reference(&gg, &[Val::I64(0), Val::I64(-1)], 64).unwrap_err(),
-        EvalExit::Deopt(7),
-        "folded explicit guard must keep Deopt(7)"
+    let gg_res = eval_reference(&gg, &[Val::I64(0), Val::I64(-1)], 64);
+    assert!(
+        matches!(gg_res, Err(EvalExit::Deopt(7))),
+        "explicit guard n=0 y=-1 expected Err(Deopt(7)), got {gg_res:?}"
     );
     let _ = compile_graph(&gg, TargetArch::AArch64).expect("a64 folded guard");
     let _ = compile_graph(&gg, TargetArch::X86_64).expect("x86 folded guard");
