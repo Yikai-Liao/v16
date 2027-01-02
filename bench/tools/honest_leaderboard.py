@@ -25,12 +25,14 @@ Interface contract:
 from __future__ import annotations
 
 import argparse
+import dis
 import gc
 import json
 import math
 import statistics
 import sys
 import time
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -134,6 +136,93 @@ def _target_coverage(
     }
 
 
+_FRAME_BOILERPLATE_OPS = frozenset({
+    "CACHE", "COPY", "END_FOR", "EXTENDED_ARG", "GET_ITER", "JUMP_BACKWARD",
+    "JUMP_BACKWARD_NO_INTERRUPT", "JUMP_FORWARD", "LOAD_COMMON_CONSTANT", "LOAD_CONST",
+    "LOAD_FAST", "LOAD_FAST_AND_CLEAR", "LOAD_FAST_BORROW",
+    "LOAD_FAST_BORROW_LOAD_FAST_BORROW", "LOAD_FAST_CHECK", "LOAD_FAST_LOAD_FAST",
+    "LOAD_GLOBAL", "LOAD_SMALL_INT", "NOP", "NOT_TAKEN", "POP_ITER",
+    "POP_JUMP_IF_FALSE", "POP_JUMP_IF_NONE", "POP_JUMP_IF_NOT_NONE",
+    "POP_JUMP_IF_TRUE", "POP_TOP", "PUSH_NULL", "RESUME", "RETURN_CONST",
+    "RETURN_VALUE", "STORE_FAST", "STORE_FAST_LOAD_FAST", "STORE_FAST_STORE_FAST",
+    "SWAP", "TO_BOOL", "BINARY_OP", "COMPARE_OP", "CALL",
+    "UNARY_NEGATIVE", "UNARY_INVERT", "UNARY_NOT",
+})
+
+
+def _extract_blockers(targets: list[Any], evidence: list[dict[str, Any]]) -> list[str]:
+    """Collect shared non-scalar CPython bytecode opcodes from non-native target functions."""
+    found: set[str] = set()
+    for fn, ev in zip(targets, evidence, strict=True):
+        if ev["truly_native"]:
+            continue
+        code = getattr(fn, "__code__", None)
+        if code is None:
+            continue
+        for ins in dis.get_instructions(code):
+            if ins.opname == "BINARY_OP" and ins.argrepr == "[]":
+                found.add("BINARY_OP[[]]")
+            elif ins.opname not in _FRAME_BOILERPLATE_OPS:
+                found.add(ins.opname)
+    return sorted(found)
+
+
+def _case_repro_cmd(case_id: str, seed: int, repeats: int) -> str:
+    return (
+        f"uv run --no-sync python bench/tools/honest_leaderboard.py "
+        f"--case {case_id} --seed {seed} --repeats {repeats}"
+    )
+
+
+def _build_tail_and_attribution(all_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build worst-5 tail slowdowns, top-5 missed stock-time holes, and blocker clusters."""
+    worst_5 = [
+        {
+            "id": r["id"],
+            "speedup": r["speedup"],
+            "cpython_ns": r["cpython_ns"],
+            "v16_ns": r["v16_ns"],
+            "truly_native": r["truly_native"],
+            "repro": r["repro"],
+        }
+        for r in sorted(all_rows, key=lambda r: (r["speedup"], r["id"]))[:5]
+    ]
+    missed = [r for r in all_rows if not r["truly_native"]]
+    top_5_missed = [
+        {
+            "id": r["id"],
+            "cpython_ns": r["cpython_ns"],
+            "v16_ns": r["v16_ns"],
+            "speedup": r["speedup"],
+            "native_target_count": r["native_target_count"],
+            "target_count": r["target_count"],
+            "blockers": r["blockers"],
+            "repro": r["repro"],
+        }
+        for r in sorted(missed, key=lambda r: (-r["cpython_ns"], r["id"]))[:5]
+    ]
+    by_blocker: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in missed:
+        labels = r["blockers"] or ["(no-extra-opcode-blocker)"]
+        for b in labels:
+            by_blocker[b].append(r)
+    clusters = [
+        {
+            "blocker": blocker,
+            "case_count": len(rows),
+            "total_cpython_ns": round(sum(r["cpython_ns"] for r in rows), 2),
+            "cases": sorted(r["id"] for r in rows),
+        }
+        for blocker, rows in by_blocker.items()
+    ]
+    clusters.sort(key=lambda c: (-c["total_cpython_ns"], -c["case_count"], c["blocker"]))
+    return {
+        "worst_5_slowdowns": worst_5,
+        "top_5_missed_stock_time": top_5_missed,
+        "blocker_clusters": clusters[:8],
+    }
+
+
 def _measure_case(v16: Any, case: Any, seed: int, repeats: int | None, quick: bool) -> dict[str, Any]:
     module = __import__(f"suites.{case.operation}", fromlist=["*"])
     fn = module.prepare(case, seed)
@@ -180,11 +269,14 @@ def _measure_case(v16: Any, case: Any, seed: int, repeats: int | None, quick: bo
     _ = probe_out
 
     speedup = cpython_ns / v16_ns
+    cov = _target_coverage(targets, before, after)
     return {
         "id": case.id,
         "operation": case.operation,
         "repeats": n_rep,
-        **_target_coverage(targets, before, after),
+        **cov,
+        "blockers": _extract_blockers(targets, cov["targets"]),
+        "repro": _case_repro_cmd(case.id, seed, n_rep),
         "cpython_ns": round(cpython_ns, 2),
         "v16_ns": round(v16_ns, 2),
         "speedup": round(speedup, 4),
@@ -206,17 +298,35 @@ def _coverage_counts(rows: list[dict[str, Any]]) -> dict[str, int | float]:
     }
 
 
-def run_leaderboard(*, quick: bool = False, seed: int = 42, repeats: int | None = None) -> dict[str, Any]:
+def run_leaderboard(
+    *,
+    quick: bool = False,
+    seed: int = 42,
+    repeats: int | None = None,
+    case_id: str | None = None,
+) -> dict[str, Any]:
     """Run honest 3-tier benchmark comparison and return structured report."""
     import v16
 
+    if repeats is not None and (isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 1):
+        raise ValueError(f"repeats must be a positive int, got {repeats!r}")
     started = time.perf_counter()
     all_rows: list[dict[str, Any]] = []
     tier_summaries: list[dict[str, Any]] = []
-    pr_serial = [c for c in CASES if c.lane == "py315" and c.pr and c.execution == "serial"]
+    tier_ops = frozenset(op for _, ops in TIERS for op in ops)
+    pr_serial = [
+        c for c in CASES
+        if c.lane == "py315" and c.pr and c.execution == "serial" and c.operation in tier_ops
+    ]
+    if case_id is not None:
+        pr_serial = [c for c in pr_serial if c.id == case_id]
+        if not pr_serial:
+            raise ValueError(f"unknown tiered py315 serial PR case_id: {case_id!r}")
     try:
         for tier_name, ops in TIERS:
             tier_cases = [c for c in pr_serial if c.operation in ops]
+            if case_id is not None and not tier_cases:
+                continue
             rows = [_measure_case(v16, case, seed, repeats, quick) for case in tier_cases]
             all_rows.extend(rows)
             tier_summaries.append({
@@ -229,6 +339,8 @@ def run_leaderboard(*, quick: bool = False, seed: int = 42, repeats: int | None 
             })
     finally:
         v16.disable()
+    if case_id is not None and len(all_rows) != 1:
+        raise RuntimeError(f"expected 1 result for case_id={case_id!r}, got {len(all_rows)}")
     return {
         "schema": REPORT_SCHEMA,
         "quick": quick,
@@ -237,6 +349,7 @@ def run_leaderboard(*, quick: bool = False, seed: int = 42, repeats: int | None 
         "total_cases": len(all_rows),
         **_coverage_counts(all_rows),
         "overall_geomean_speedup": round(_geomean([r["speedup"] for r in all_rows]), 4) if all_rows else 1.0,
+        **_build_tail_and_attribution(all_rows),
         "tiers": tier_summaries,
     }
 
@@ -276,6 +389,28 @@ def _print_table(report: dict[str, Any]) -> None:
         f"{coverage(report, report['total_cases'])} "
         f"elapsed={report['elapsed_s']:.2f}s"
     )
+    if report.get("worst_5_slowdowns"):
+        print("\n=== Worst-5 Tail Slowdowns ===")
+        for item in report["worst_5_slowdowns"]:
+            print(
+                f"  {item['speedup']:6.3f}x {item['id']} "
+                f"(cpy={item['cpython_ns']:.1f}ns v16={item['v16_ns']:.1f}ns) | {item['repro']}"
+            )
+    if report.get("top_5_missed_stock_time"):
+        print("\n=== Top-5 Missed Stock-Time Black Holes ===")
+        for item in report["top_5_missed_stock_time"]:
+            blk = ",".join(item["blockers"][:5]) if item["blockers"] else "-"
+            print(
+                f"  {item['cpython_ns']:9.1f}ns {item['id']} "
+                f"({item['native_target_count']}/{item['target_count']}) [{blk}] | {item['repro']}"
+            )
+    if report.get("blocker_clusters"):
+        print("\n=== Shared Bytecode Blocker Clusters ===")
+        for cl in report["blocker_clusters"]:
+            print(
+                f"  {cl['blocker']:20s} cases={cl['case_count']:2d} "
+                f"stock_ns={cl['total_cpython_ns']:10.1f}"
+            )
 
 
 def _is_exact_int(val: object) -> bool:
@@ -360,6 +495,61 @@ def check_ratchet(
     if overall:
         check_participation("overall", report, overall.get("min_native_count"))
         check_speedup("overall", report.get("overall_geomean_speedup"), overall.get("min_geomean_speedup"))
+
+    # Hard tail-risk floor applies in BOTH strict and refactor modes so regressions
+    # cannot hide behind geomean or refactor warnings.
+    if "min_tail_speedup" in ratchet:
+        tail_min = ratchet["min_tail_speedup"]
+        if not _is_finite_num(tail_min) or tail_min <= 0:
+            failures.append(f"ratchet[tail]: invalid min_tail_speedup {tail_min!r}")
+        else:
+            # Prefer full tiers[*].results so invalid rows ranked outside worst_5 cannot hide,
+            # and reject partially missing tier results rather than checking only the surviving tier.
+            tiers = list(report.get("tiers") or ())
+            has_any_results = any(t.get("results") is not None for t in tiers)
+            case_rows: list[dict[str, Any]] = []
+            incomplete_tier = False
+            if has_any_results:
+                for t in tiers:
+                    t_results = t.get("results")
+                    if t_results is None:
+                        if t.get("cases") != 0:
+                            incomplete_tier = True
+                        continue
+                    if not isinstance(t_results, (list, tuple)):
+                        incomplete_tier = True
+                        continue
+                    if "cases" in t and (not _is_exact_int(t["cases"]) or t["cases"] != len(t_results)):
+                        incomplete_tier = True
+                        continue
+                    case_rows.extend(t_results)
+                if "total_cases" in report and (
+                    not _is_exact_int(report["total_cases"]) or report["total_cases"] != len(case_rows)
+                ):
+                    incomplete_tier = True
+            if incomplete_tier:
+                failures.append("ratchet[tail]: incomplete tier results data")
+            else:
+                if not case_rows:
+                    case_rows = list(report.get("worst_5_slowdowns") or ())
+                if not case_rows:
+                    failures.append("ratchet[tail]: missing case-level speedup data")
+                else:
+                    bad_row = next(
+                        (r for r in case_rows if not _is_finite_num(r.get("speedup")) or r["speedup"] <= 0),
+                        None,
+                    )
+                    if bad_row is not None:
+                        failures.append(
+                            f"ratchet[tail]: invalid case speedup {bad_row.get('id')!r}={bad_row.get('speedup')!r}"
+                        )
+                    else:
+                        worst = min(case_rows, key=lambda r: (r["speedup"], str(r.get("id", ""))))
+                        if worst["speedup"] < tail_min:
+                            failures.append(
+                                f"ratchet[tail]: worst case {worst['id']} speedup {worst['speedup']:.4f}x "
+                                f"< min_tail_speedup {tail_min:.4f}x"
+                            )
     return failures, warnings, mode
 
 
@@ -369,6 +559,7 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="Emit JSON report")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--repeats", type=int)
+    parser.add_argument("--case", dest="case_id", help="Measure a single py315 serial PR case ID")
     parser.add_argument(
         "--check-ratchet",
         nargs="?",
@@ -382,7 +573,13 @@ def main() -> int:
         help="Override ratchet_mode from ratchet JSON ('strict' or 'refactor')",
     )
     args = parser.parse_args()
-    report = run_leaderboard(quick=args.quick, seed=args.seed, repeats=args.repeats)
+    if args.repeats is not None and args.repeats < 1:
+        parser.error("--repeats must be >= 1")
+    if args.case_id is not None and args.check_ratchet is not None:
+        parser.error("--case cannot be combined with --check-ratchet")
+    report = run_leaderboard(
+        quick=args.quick, seed=args.seed, repeats=args.repeats, case_id=args.case_id
+    )
     failures: list[str] = []
     warnings: list[str] = []
     if args.check_ratchet is not None:
