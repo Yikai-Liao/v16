@@ -9,6 +9,8 @@ Runs in the dev-only `3.15` PR lane (`z3-solver==4.15.4.0`), keeping `3.15t --no
 
 from __future__ import annotations
 
+import ast
+import importlib.util
 import math
 import pathlib
 import re
@@ -34,38 +36,42 @@ def _fp_from_bits(bits: int) -> z3.FPRef:
     return z3.fpBVToFP(z3.BitVecVal(bits, 64), F64_SORT)
 
 
-_RUST_TOK_RE = re.compile(r'//[^\n]*|/\*|\*/|r(#*)"[\s\S]*?"\1|"(?:\\.|[^"\\])*"')
+def _load_repo_guard():
+    spec = importlib.util.spec_from_file_location("_v16_repo_guard", REPO_ROOT / "tools" / "repo_guard.py")
+    if spec is None or spec.loader is None:
+        raise AssertionError("failed to load tools/repo_guard.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
-def _strip_rust_comments(src: str) -> str:
-    out: list[str] = []
-    pos = 0
-    depth = 0
-    for m in _RUST_TOK_RE.finditer(src):
-        tok = m.group(0)
-        if not depth:
-            out.append(src[pos : m.start()])
-        if tok == "/*":
-            depth += 1
-        elif tok == "*/" and depth:
-            depth -= 1
-        elif not depth:
-            if tok.startswith("//"):
-                out.append("\n" * tok.count("\n"))
-            else:
-                out.append(tok)
-        pos = m.end()
-    if not depth:
-        out.append(src[pos:])
-    return "".join(out)
+_REPO_GUARD = _load_repo_guard()
 
 
 def _parse_u64_const(src: str, name: str, label: str) -> int:
-    code = _strip_rust_comments(src)
+    code, _, unclosed = _REPO_GUARD._lex_rust_checked(src)
+    if unclosed is not None:
+        raise AssertionError(f"failed to lex Rust source {label}: {unclosed}")
     matches = re.findall(rf"\bpub(?:\s*\([^)]*\))?\s+const\s+{re.escape(name)}\s*:\s*u64\s*=\s*(0x[0-9A-Fa-f_]+)\s*;", code)
     if len(matches) != 1:
         raise AssertionError(f"expected exactly 1 live constant {name} in {label}, found {len(matches)}: {matches!r}")
     return int(matches[0].replace("_", ""), 16)
+
+
+def _opaque_compound_asserts(src: str, label: str) -> list[str]:
+    tree = ast.parse(src, filename=label)
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("assertTrue", "assertFalse")
+            and len(node.args) == 1
+            and isinstance(node.args[0], ast.BoolOp)
+            and not any(kw.arg == "msg" for kw in node.keywords)
+        ):
+            hits.append(f"{label}:{node.lineno}: {node.func.attr}({ast.unparse(node.args[0])})")
+    return hits
 
 
 def _read_u64_const(rel_path: str, name: str) -> int:
@@ -190,10 +196,25 @@ class TestZ3PrimIrRules(unittest.TestCase):
             )
         )
         self.assertEqual(res, z3.unsat, f"divmod BVSDiv/SRem 8-bit: {detail}")
-        # Planted bugs: omitting MIN/-1 guard lets MIN/-1 skip deopt; raw trunc rem fails floor mod.
+        # Require the 64-bit exit flag to match the independent contract for every (a, b).
+        max_i64 = z3.BitVecVal(max_int, 64)
+        contract_deopt = z3.Or(b == 0, z3.And(a == min_i64, b == -1))
+        res, detail = self._solve(deopt != contract_deopt)
+        self.assertEqual(res, z3.unsat, f"divmod deopt guard diverges from contract: {detail}")
+        for case_lbl, cond in (
+            ("MIN/-1 must deopt", z3.And(a == min_i64, b == -1, z3.Not(deopt))),
+            ("x/0 must deopt", z3.And(b == 0, z3.Not(deopt))),
+            ("MAX/-1 must return", z3.And(a == max_i64, b == -1, deopt)),
+        ):
+            res, detail = self._solve(cond)
+            self.assertEqual(res, z3.unsat, f"divmod {case_lbl}: {detail}")
+        # Planted bugs: omitting MIN/-1 guard or swapping MIN for MAX violates the contract.
         no_min_deopt = b == 0
-        res, detail = self._solve(deopt != no_min_deopt)
+        max_guard_bug = z3.Or(b == 0, z3.And(a == max_i64, b == -1))
+        res, detail = self._solve(contract_deopt != no_min_deopt)
         self.assertEqual(res, z3.sat, f"divmod missing MIN/-1 guard mutant escaped: {detail}")
+        res, detail = self._solve(contract_deopt != max_guard_bug)
+        self.assertEqual(res, z3.sat, f"divmod MAX/-1 guard mutant escaped: {detail}")
         res, detail = self._solve(z3.And(in_i64, not_deopt_i, trunc_i, rti != ri))
         self.assertEqual(res, z3.sat, f"divmod raw trunc rem mutant escaped: {detail}")
 
@@ -393,13 +414,29 @@ class TestZ3PrimIrRules(unittest.TestCase):
         # Planted bug: dropping `x == +inf` rejects math.exp(+inf).
         res, detail = self._solve(z3.And(exp_allows, z3.Not(z3.Or(z3.fpIsNaN(x), z3.fpLEQ(x, exp_max)))))
         self.assertEqual(res, z3.sat, f"ExpMax missing +inf mutant escaped: {detail}")
-        # Comment-skipping parser must ignore commented-out stale declarations and reject duplicates.
-        commented = (
-            "// pub const F64_SINH_MAX_BITS: u64 = 0x4086_33CE_8FB9_F87D;\n"
-            "/* pub const F64_SINH_MAX_BITS: u64 = 0x4086_33CE_8FB9_F87D; */\n"
-            "pub const F64_SINH_MAX_BITS: u64 = 0x4086_33CE_8FB9_F87E;\n"
+        # Lexer-backed parser must ignore comments and string literals (incl. #[doc = "..."] / raw strings).
+        for cname in (
+            "F64_EXP_MAX_BITS",
+            "F64_EXP2_MAX_BITS",
+            "F64_SINH_MAX_BITS",
+            "F64_I64_MIN_BITS",
+            "F64_I64_MAX_BITS",
+        ):
+            noisy = (
+                f"// pub const {cname}: u64 = 0x4086_33CE_8FB9_F87D;\n"
+                f"/* pub const {cname}: u64 = 0x4086_33CE_8FB9_F87D; */\n"
+                f'#[doc = "Previous: pub const {cname}: u64 = 0x4086_33CE_8FB9_F87D;"]\n'
+                f'const _S: &str = "pub const {cname}: u64 = 0x4086_33CE_8FB9_F87D;";\n'
+                f'const _R: &str = r#"pub const {cname}: u64 = 0x4086_33CE_8FB9_F87D;"#;\n'
+                f"pub const {cname}: u64 = 0x4086_33CE_8FB9_F87E;\n"
+            )
+            self.assertEqual(_parse_u64_const(noisy, cname, f"noisy:{cname}"), 0x4086_33CE_8FB9_F87E)
+        doc_only_suffix = (
+            '#[doc = "Previous declaration: pub const F64_SINH_MAX_BITS: u64 = 0x4086_33CE_8FB9_F87D;"]\n'
+            "pub const F64_SINH_MAX_BITS: u64 = 0x4086_33CE_8FB9_F87E_u64;\n"
         )
-        self.assertEqual(_parse_u64_const(commented, "F64_SINH_MAX_BITS", "commented"), 0x4086_33CE_8FB9_F87E)
+        with self.assertRaisesRegex(AssertionError, "expected exactly 1 live constant F64_SINH_MAX_BITS"):
+            _parse_u64_const(doc_only_suffix, "F64_SINH_MAX_BITS", "doc_suffix")
         dup_src = "pub const X: u64 = 0x1;\npub const X: u64 = 0x2;\n"
         with self.assertRaisesRegex(AssertionError, "expected exactly 1 live constant X"):
             _parse_u64_const(dup_src, "X", "dup")
@@ -464,7 +501,21 @@ class TestZ3PrimIrRules(unittest.TestCase):
         wide = z3.And(i >= z3.BitVecVal(-lim - 1, 64), i <= z3.BitVecVal(lim + 1, 64))
         res, detail = self._solve(z3.And(wide, z3.fpGT(i_as_f, f) != exact_gt))
         self.assertEqual(res, z3.sat, f"widened [-2^53-1, 2^53+1] mutant escaped: {detail}")
-        self.assertTrue((lim + 1) > float(lim) and not (float(lim + 1) > float(lim)))
+        exact_cmp = (lim + 1) > float(lim)
+        rounded_cmp = float(lim + 1) > float(lim)
+        self.assertEqual(
+            (exact_cmp, rounded_cmp),
+            (True, False),
+            f"mixed cmp ({lim + 1}, {float(lim)!r}): got (exact={exact_cmp}, rounded={rounded_cmp}), expected (True, False)",
+        )
+
+    def test_no_opaque_compound_asserts(self) -> None:
+        self_src = pathlib.Path(__file__).read_text(encoding="utf-8")
+        self.assertEqual(_opaque_compound_asserts(self_src, "tests/test_z3_prim_ir.py"), [])
+        bad_src = "def check(t, a, b):\n    t.assertTrue(a and b)\n    t.assertFalse(a or b)\n"
+        self.assertEqual(len(_opaque_compound_asserts(bad_src, "bad.py")), 2)
+        ok_src = 'def check(t, a, b):\n    t.assertTrue(a and b, "ctx")\n    t.assertEqual((a, b), (True, False), "ctx")\n'
+        self.assertEqual(_opaque_compound_asserts(ok_src, "ok.py"), [])
 
 
 if __name__ == "__main__":
