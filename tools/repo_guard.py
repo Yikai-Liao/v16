@@ -1231,7 +1231,7 @@ def classify_diff(git_dir: str, base: str, head: str) -> dict:
         "merge_base": mb,
         "paths": paths,
         "run_rust": not docs and (any(p.startswith("crates/") for p in paths) or infra),
-        "run_py": not docs and (eng or infra or any(p.startswith(("tests/", "bench/")) for p in paths)),
+        "run_py": True,
         "run_bench": not docs and (eng or any(p.startswith("bench/") for p in paths)),
         "run_docs_only": docs,
     }
@@ -1324,16 +1324,28 @@ def _classify_diff_weakened(fn_node) -> bool:
     }
     if not {"_git_diff_entries", "_is_doc_path"} <= calls:
         return True
-    for node in ast.walk(fn_node):
-        if not isinstance(node, ast.Return) or not isinstance(node.value, ast.Dict):
-            continue
-        for k, v in zip(node.value.keys, node.value.values):
-            if not isinstance(k, ast.Constant) or not isinstance(v, ast.Constant):
-                continue
-            if k.value == "run_docs_only" and v.value is True:
+    returns = [n for n in ast.walk(fn_node) if isinstance(n, ast.Return)]
+    if not returns:
+        return True
+    for node in returns:
+        if not isinstance(node.value, ast.Dict):
+            return True
+        has_run_py = False
+        for key, value in zip(node.value.keys, node.value.values):
+            # Dynamic keys (including **unpacking) could overwrite run_py.
+            if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
                 return True
-            if k.value in ("run_rust", "run_py", "run_bench") and v.value is False:
+            if key.value == "run_py":
+                if has_run_py or not isinstance(value, ast.Constant) or value.value is not True:
+                    return True
+                has_run_py = True
+            if isinstance(value, ast.Constant) and (
+                (key.value == "run_docs_only" and value.value is True)
+                or (key.value in ("run_rust", "run_bench") and value.value is False)
+            ):
                 return True
+        if not has_run_py:
+            return True
     return False
 
 
