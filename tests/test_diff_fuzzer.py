@@ -2201,9 +2201,86 @@ class DiffFuzzerTests(unittest.TestCase):
                 rep_wr = pkg_v16.verify(wrap_replace, ([],), runs=3, thorough=True)
                 self.assertTrue(rep_wr["ok"], f"replace wrapper ({mode}) failed: {rep_wr!r}")
                 slot_wrap[0] = None
-                with self.assertRaisesRegex(AssertionError, "wrapper holding arg"):
+                with self.assertRaisesRegex(AssertionError, "Refcount leak/underflow on arg\\[0\\]"):
                     pkg_v16.verify(wrap_leak, ([],), runs=3, thorough=True)
                 saved_wrap.clear()
+
+            # Shared wrapper with one occurrence replaced by a copy must fail (`LUov1`).
+            sw_calls = [0]
+
+            def shared_wrap_swap(a: list[object], _mode: str = mode, _c: list[int] = sw_calls) -> Any:
+                _c[0] += 1
+                box = [a]
+                pair = (box, box) if _c[0] == 1 else (box, [a.copy()])
+                if _mode == "exc":
+                    raise ValueError(*pair)
+                return pair
+
+            def shared_wrap_match(a: list[object], _mode: str = mode) -> Any:
+                box = [a]
+                if _mode == "exc":
+                    raise ValueError(box, box)
+                return (box, box)
+
+            # Reusing one global slot container as the returned/raised value must pass (`LUov5`).
+            reused_slot: list[object] = [None]
+
+            def reuse_slot_match(a: list[object], _mode: str = mode, _s: list[object] = reused_slot) -> Any:
+                _s[0] = a
+                if _mode == "exc":
+                    raise ValueError(_s)
+                return _s
+
+            with self.subTest(graph_mode=mode):
+                rep_sw = pkg_v16.verify(shared_wrap_match, ([1],), runs=3, thorough=True)
+                self.assertTrue(rep_sw["ok"], f"shared wrapper ({mode}) failed: {rep_sw!r}")
+                with self.assertRaisesRegex(AssertionError, "Argument alias divergence"):
+                    pkg_v16.verify(shared_wrap_swap, ([1],), runs=3, thorough=True)
+                rep_rs = pkg_v16.verify(reuse_slot_match, ([],), runs=3, thorough=True)
+                self.assertTrue(rep_rs["ok"], f"reusable slot ({mode}) failed: {rep_rs!r}")
+                reused_slot[0] = None
+
+        # Colliding set/frozenset member swapping alias tag must fail (`LUov9`).
+        class _HashBox(list):
+            def __hash__(self) -> int:
+                return 1
+
+        for set_cls in (set, frozenset):
+            sc_c = [0]
+
+            def set_alias_swap(a: list[object], _cls: type = set_cls, _c: list[int] = sc_c) -> Any:
+                tag = int(_c[0] != 0)
+                _c[0] += 1
+                raise ValueError(_cls([_HashBox([tag, a]), _HashBox([1 - tag, a.copy()])]))
+
+            with self.subTest(set_alias_cls=set_cls.__name__):
+                with self.assertRaisesRegex(AssertionError, "Argument alias divergence"):
+                    pkg_v16.verify(set_alias_swap, ([1],), runs=3, thorough=True)
+
+        # Shared row repeated N times stays linear via memoization (`LUowD`).
+        shared_row = [0] * 4000
+        t_row0 = time.perf_counter()
+        rep_row = pkg_v16.verify(lambda a: [shared_row] * len(a), ([0] * 4000,), runs=3, thorough=False)
+        row_elapsed = time.perf_counter() - t_row0
+        self.assertTrue(rep_row["ok"], f"shared row verify failed: {rep_row!r}")
+        self.assertLess(row_elapsed, 2.0, f"shared row verify regressed to quadratic: {row_elapsed:.3f}s")
+
+        # Observe `pkg_v16.is_enabled()` inside target so removing `with disabled():` fails (`LUowE`).
+        for mode in ("ret", "exc"):
+            states: list[bool] = []
+            pkg_v16.enable(warmup=1)
+
+            def probe_enabled(_mode: str = mode, _st: list[bool] = states) -> int:
+                _st.append(pkg_v16.is_enabled())
+                if _mode == "exc":
+                    raise ValueError("same")
+                return 1
+
+            with self.subTest(enabled_probe=mode):
+                rep_en = pkg_v16.verify(probe_enabled, (), runs=3, thorough=True)
+                self.assertTrue(rep_en["ok"], f"enabled probe ({mode}) failed: {rep_en!r}")
+                self.assertEqual(states, [False, True, True, True, False, True], (mode, states))
+                self.assertTrue(pkg_v16.is_enabled(), f"verify did not restore enabled state ({mode})")
 
         # Wrong mutation on any regular/disabled/resume call must fail even when exceptions match.
         for bad_call, expected_label in ((2, "run 0"), (3, "run 1"), (4, "run 2"), (5, "disabled"), (6, "resume")):

@@ -38,8 +38,19 @@ def _all_exact_hashable(items: Any) -> bool:
     return True
 
 
-def values_equal(exp: Any, got: Any, _seen: dict[tuple[int, int], None] | None = None) -> bool:
+def values_equal(
+    exp: Any,
+    got: Any,
+    _seen: dict[tuple[int, int], None] | None = None,
+    _exp_arg_ids: dict[int, int] | None = None,
+    _got_arg_ids: dict[int, int] | None = None,
+) -> bool:
     """Compare two Python values strictly by exact type, float bits, and container structure."""
+    if _exp_arg_ids is not None or _got_arg_ids is not None:
+        e_slot = _exp_arg_ids.get(id(exp)) if _exp_arg_ids is not None else None
+        g_slot = _got_arg_ids.get(id(got)) if _got_arg_ids is not None else None
+        if e_slot != g_slot:
+            return False
     exp_ty = type(exp)
     if exp_ty is not type(got):
         return False
@@ -70,7 +81,10 @@ def values_equal(exp: Any, got: Any, _seen: dict[tuple[int, int], None] | None =
         if pair in seen:
             return True
         seen[pair] = None
-        return all(values_equal(a, b, seen) for a, b in zip(seq_iter(exp), seq_iter(got)))
+        return all(
+            values_equal(a, b, seen, _exp_arg_ids, _got_arg_ids)
+            for a, b in zip(seq_iter(exp), seq_iter(got))
+        )
     if _has_base(exp_ty, dict):
         ei = tuple(dict.items(exp))
         gi = tuple(dict.items(got))
@@ -82,7 +96,8 @@ def values_equal(exp: Any, got: Any, _seen: dict[tuple[int, int], None] | None =
             return True
         seen[pair] = None
         return all(
-            values_equal(ek, gk, seen) and values_equal(ev, gv, seen)
+            values_equal(ek, gk, seen, _exp_arg_ids, _got_arg_ids)
+            and values_equal(ev, gv, seen, _exp_arg_ids, _got_arg_ids)
             for (ek, ev), (gk, gv) in zip(ei, gi)
         )
     if _has_base(exp_ty, set) or _has_base(exp_ty, frozenset):
@@ -108,7 +123,7 @@ def values_equal(exp: Any, got: Any, _seen: dict[tuple[int, int], None] | None =
             hit: int | None = None
             for i, cand in enumerate(unmatched):
                 trial_mark = len(seen)
-                if values_equal(item, cand, seen):
+                if values_equal(item, cand, seen, _exp_arg_ids, _got_arg_ids):
                     hit = i
                     break
                 _rollback_seen(seen, trial_mark)
@@ -209,14 +224,17 @@ def diff_obs(
     g_obs: tuple[Any, ...],
     *,
     check_exc_identity: bool = False,
+    exp_arg_ids: dict[int, int] | None = None,
+    got_arg_ids: dict[int, int] | None = None,
 ) -> tuple[str, str] | None:
     """Return `(mismatch_kind, detail)` if two observations differ, else `None`."""
     ek, ev = e_obs[0], e_obs[1]
     gk, gv = g_obs[0], g_obs[1]
     if ek != gk:
         return ("kind", f"{label} expected={fmt_obs(e_obs)} got={fmt_obs(g_obs)}")
-    if ek == "val" and not values_equal(ev, gv):
-        return ("val", f"{label} expected={fmt_val(ev)} got={fmt_val(gv)}")
+    if ek == "val" and not values_equal(ev, gv, None, exp_arg_ids, got_arg_ids):
+        kind = "alias" if (exp_arg_ids or got_arg_ids) and values_equal(ev, gv) else "val"
+        return (kind, f"{label} expected={fmt_val(ev)} got={fmt_val(gv)}")
     if ek == "exc":
         if (check_exc_identity and ev is not gv) or (
             ev.__module__,
@@ -225,8 +243,9 @@ def diff_obs(
             return ("exc", f"{label} expected={fmt_obs(e_obs)} got={fmt_obs(g_obs)}")
         ea = e_obs[2] if len(e_obs) > 2 else ()
         ga = g_obs[2] if len(g_obs) > 2 else ()
-        if not values_equal(ea, ga):
-            return ("args", f"{label} expected={fmt_obs(e_obs)} got={fmt_obs(g_obs)}")
+        if not values_equal(ea, ga, None, exp_arg_ids, got_arg_ids):
+            kind = "alias" if (exp_arg_ids or got_arg_ids) and values_equal(ea, ga) else "args"
+            return (kind, f"{label} expected={fmt_obs(e_obs)} got={fmt_obs(g_obs)}")
         el = e_obs[3] if len(e_obs) > 3 else None
         gl = g_obs[3] if len(g_obs) > 3 else None
         if el is not None and gl is not None and el != gl:
@@ -239,92 +258,60 @@ def refcounts(objs: list[Any] | tuple[Any, ...]) -> list[int]:
     return [sys.getrefcount(o) for o in objs]
 
 
-def obs_ownership_sig(
+def detach_obs(
     obs: tuple[Any, ...],
-    targets: list[Any] | tuple[Any, ...],
-) -> tuple[list[int], list[tuple[tuple[int | str, ...], int]], list[tuple[tuple[int | str, ...], int]]]:
-    """Return `(alias_counts, alias_paths, wrapper_ext_rcs)` for target containers in `obs`."""
-    if not targets:
-        return [], [], []
-    id_to_slot: dict[int, int] = {id(t): i for i, t in enumerate(targets)}
-    counts = [0] * len(targets)
-    alias_paths: list[tuple[tuple[int | str, ...], int]] = []
-    root = obs[1] if obs[0] == "val" else (obs[2] if len(obs) > 2 else ())
-    # Pass 1: traverse builtin containers outside `targets`, counting incoming in-obs edges
-    # and collecting exact target-alias paths plus parent links for ancestor wrappers.
-    objs: dict[int, Any] = {}
-    first_path: dict[int, tuple[int | str, ...]] = {}
-    in_obs_edges: dict[int, int] = {}
-    children: dict[int, list[int]] = {}
-    target_holders: set[int] = set()
-    parents: dict[int, list[int]] = {}
+    arg_ids: dict[int, int],
+) -> tuple[tuple[Any, ...], dict[int, int]]:
+    """Clone builtin containers in `obs` (preserving cycles/sharing) and remap `arg_ids`."""
+    memo: dict[int, Any] = {}
+    out_ids: dict[int, int] = {}
 
-    def _children_of(obj: Any) -> list[tuple[int | str, Any]] | None:
-        ot = type(obj)
-        if _has_base(ot, tuple):
-            return list(enumerate(tuple.__iter__(obj)))
-        if _has_base(ot, list):
-            return list(enumerate(list.__iter__(obj)))
-        if _has_base(ot, dict):
-            out: list[tuple[int | str, Any]] = []
-            for idx, (k, v) in enumerate(dict.items(obj)):
-                out.append((f"k{idx}", k))
-                out.append((f"v{idx}", v))
-            return out
-        if _has_base(ot, set):
-            return [(f"s{idx}", x) for idx, x in enumerate(set.__iter__(obj))]
-        if _has_base(ot, frozenset):
-            return [(f"f{idx}", x) for idx, x in enumerate(frozenset.__iter__(obj))]
-        return None
-
-    stack: list[tuple[tuple[int | str, ...], int | None, Any]] = [((), None, root)]
-    while stack:
-        path, pid, obj = stack.pop()
+    def _clone(obj: Any) -> Any:
         oid = id(obj)
-        slot = id_to_slot.get(oid)
-        if slot is not None:
-            counts[slot] += 1
-            alias_paths.append((path, slot))
-            if pid is not None:
-                target_holders.add(pid)
-            continue
-        kids = _children_of(obj)
-        if kids is None:
-            continue
-        in_obs_edges[oid] = in_obs_edges.get(oid, 0) + 1
-        if pid is not None:
-            parents.setdefault(oid, []).append(pid)
-        if oid in objs:
-            continue
-        objs[oid] = obj
-        first_path[oid] = path
-        children[oid] = []
-        for edge, child in kids:
-            cid = id(child)
-            children[oid].append(cid)
-            stack.append(((*path, edge), oid, child))
+        if oid in memo:
+            return memo[oid]
+        ot = type(obj)
+        if _has_base(ot, list):
+            c = list.__new__(ot)
+            memo[oid] = c
+            if oid in arg_ids:
+                out_ids[id(c)] = arg_ids[oid]
+            list.extend(c, [_clone(x) for x in list.__iter__(obj)])
+            return c
+        if _has_base(ot, dict):
+            c = dict.__new__(ot)
+            memo[oid] = c
+            if oid in arg_ids:
+                out_ids[id(c)] = arg_ids[oid]
+            for k, v in dict.items(obj):
+                dict.__setitem__(c, _clone(k), _clone(v))
+            return c
+        if _has_base(ot, tuple):
+            c = tuple.__new__(ot, [_clone(x) for x in tuple.__iter__(obj)])
+            memo[oid] = c
+            return c
+        if _has_base(ot, set):
+            c = set.__new__(ot)
+            memo[oid] = c
+            if oid in arg_ids:
+                out_ids[id(c)] = arg_ids[oid]
+            for x in [_clone(v) for v in set.__iter__(obj)]:
+                set.add(c, x)
+            return c
+        if _has_base(ot, frozenset):
+            c = frozenset.__new__(ot, [_clone(x) for x in frozenset.__iter__(obj)])
+            memo[oid] = c
+            return c
+        if _has_base(ot, bytearray):
+            c = bytearray(obj) if ot is bytearray else ot(bytes(obj))
+            memo[oid] = c
+            if oid in arg_ids:
+                out_ids[id(c)] = arg_ids[oid]
+            return c
+        return obj
 
-    # Propagate reachability backward so only wrappers that can keep a target alive are checked.
-    ancestors = set(target_holders)
-    work = list(target_holders)
-    while work:
-        cur = work.pop()
-        for p in parents.get(cur, ()):
-            if p not in ancestors:
-                ancestors.add(p)
-                work.append(p)
-
-    # Compute external refcounts (`sys.getrefcount` minus local holders + in-obs edges).
-    # Local holders inside this loop for each `obj`: `objs` (1) + `obj` (1) + `getrefcount` arg (1) +
-    # `stack` cleared (0) + `root` (0 if root is obs[1]/obs[2], wait: root holds 1 when oid==id(root)) +
-    # `obs` tuple itself already counted by `in_obs_edges[id(root)] == 1`.
-    root_id = id(root)
-    wrapper_rcs: list[tuple[tuple[int | str, ...], int]] = []
-    for oid in ancestors:
-        obj = objs[oid]
-        local_refs = 3 + (1 if oid == root_id else 0)
-        ext_rc = sys.getrefcount(obj) - local_refs - in_obs_edges[oid]
-        wrapper_rcs.append((first_path[oid], ext_rc))
-    alias_paths.sort()
-    wrapper_rcs.sort()
-    return counts, alias_paths, wrapper_rcs
+    if obs[0] == "val":
+        return ("val", _clone(obs[1])), out_ids
+    args = _clone(obs[2]) if len(obs) > 2 else ()
+    line = obs[3] if len(obs) > 3 else None
+    return ("exc", obs[1], args, line), out_ids

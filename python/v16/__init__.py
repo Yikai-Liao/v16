@@ -145,9 +145,9 @@ def verify(
     # Import lazily so `import v16` stays free of `_oracle` (math/struct) heap overhead.
     from ._oracle import (
         capture_obs as _capture_obs,
+        detach_obs as _detach_obs,
         diff_obs as _diff_obs,
         fmt_val as _fmt_val,
-        obs_ownership_sig as _obs_ownership_sig,
         refcounts as _refcounts,
         values_equal as _verify_equal,
     )
@@ -165,10 +165,8 @@ def verify(
 
     ref_rc0: list[int] = []
     ref_rc1: list[int] = []
-    ref_alias: list[int] = []
-    ref_alias_paths: list[tuple[tuple[int | str, ...], int]] = []
-    ref_wrap_rcs: list[tuple[tuple[int | str, ...], int]] = []
     exp_net: list[int] = []
+    ref_arg_ids: dict[int, int] | None = None
     with disabled():
         ref_args = [copy.deepcopy(a) for a in args_tup]
         if has_containers:
@@ -176,17 +174,16 @@ def verify(
             ref_rc0 = _refcounts(ref_args)
         exp_obs = _capture_obs(fn, ref_args)
         if has_containers:
-            # Measure stock deltas before JIT calls can replace a single-slot saved ref.
-            # Track exact alias paths and ancestor-wrapper external refcounts symmetrically.
+            # Detach builtin containers so releasing `raw_exp_obs` drops every observation-owned
+            # reference before measuring `ref_rc1`, catching lasting leaks and saved wrappers alike.
+            raw_exp_obs = exp_obs
+            exp_obs, ref_arg_ids = _detach_obs(
+                raw_exp_obs, {id(ref_args[i]): k for k, i in enumerate(container_idxs)}
+            )
+            del raw_exp_obs
             gc.collect()
             ref_rc1 = _refcounts(ref_args)
-            ref_alias, ref_alias_paths, ref_wrap_rcs = _obs_ownership_sig(
-                exp_obs, [ref_args[i] for i in container_idxs]
-            )
-            exp_net = [
-                ref_rc1[idx] - ref_rc0[idx] - ref_alias[k]
-                for k, idx in enumerate(container_idxs)
-            ]
+            exp_net = [ref_rc1[idx] - ref_rc0[idx] for idx in container_idxs]
 
     tok = _begin_verify(fn)
     info: dict[str, Any]
@@ -203,21 +200,20 @@ def verify(
             for i, a in enumerate(args_tup)
         ]
         c_rc0: list[int] = []
-        c_rc1: list[int] = []
-        c_alias: list[int] = []
-        c_alias_paths: list[tuple[tuple[int | str, ...], int]] = []
-        c_wrap_rcs: list[tuple[tuple[int | str, ...], int]] = []
+        call_arg_ids: dict[int, int] | None = None
         if has_containers:
+            call_arg_ids = {id(call_args[i]): k for k, i in enumerate(container_idxs)}
             gc.collect()
             c_rc0 = _refcounts(call_args)
         obs = _capture_obs(fn, call_args)
-        if has_containers:
-            gc.collect()
-            c_rc1 = _refcounts(call_args)
-            c_alias, c_alias_paths, c_wrap_rcs = _obs_ownership_sig(
-                obs, [call_args[i] for i in container_idxs]
-            )
-        diff = _diff_obs(label, exp_obs, obs, check_exc_identity=True)
+        diff = _diff_obs(
+            label,
+            exp_obs,
+            obs,
+            check_exc_identity=True,
+            exp_arg_ids=ref_arg_ids,
+            got_arg_ids=call_arg_ids,
+        )
         if check_mut and mut_mismatch is None:
             for idx in container_idxs:
                 if not _verify_equal(ref_args[idx], call_args[idx]):
@@ -226,27 +222,25 @@ def verify(
                         f"{_fmt_val(call_args[idx])} != {_fmt_val(ref_args[idx])}"
                     )
                     break
-        if has_containers and container_rc_err is None:
-            for k, idx in enumerate(container_idxs):
-                got_net = c_rc1[idx] - c_rc0[idx] - c_alias[k]
-                if got_net != exp_net[k]:
-                    container_rc_err = (
-                        f"Refcount leak/underflow on arg[{idx}] ({type(args_tup[idx]).__name__}) "
-                        f"at {label}: net={got_net} (raw {c_rc0[idx]} -> {c_rc1[idx]}, alias={c_alias[k]}) "
-                        f"vs stock net={exp_net[k]} (raw {ref_rc0[idx]} -> {ref_rc1[idx]}, alias={ref_alias[k]})"
-                    )
-                    break
-            if container_rc_err is None and c_alias_paths != ref_alias_paths:
-                container_rc_err = (
-                    f"Argument alias divergence at {label}: "
-                    f"got={c_alias_paths!r} vs stock={ref_alias_paths!r}"
-                )
-            if container_rc_err is None and c_wrap_rcs != ref_wrap_rcs:
-                container_rc_err = (
-                    f"Refcount leak/underflow on wrapper holding arg at {label}: "
-                    f"got={c_wrap_rcs!r} vs stock={ref_wrap_rcs!r}"
-                )
-        del obs, call_args
+        del obs
+        if has_containers:
+            gc.collect()
+            c_rc1 = _refcounts(call_args)
+            if container_rc_err is None:
+                for k, idx in enumerate(container_idxs):
+                    got_net = c_rc1[idx] - c_rc0[idx]
+                    if got_net != exp_net[k]:
+                        container_rc_err = (
+                            f"Refcount leak/underflow on arg[{idx}] ({type(args_tup[idx]).__name__}) "
+                            f"at {label}: net={got_net} (raw {c_rc0[idx]} -> {c_rc1[idx]}) "
+                            f"vs stock net={exp_net[k]} (raw {ref_rc0[idx]} -> {ref_rc1[idx]})"
+                        )
+                        break
+        del call_args
+        if diff is not None and diff[0] == "alias":
+            if container_rc_err is None:
+                container_rc_err = f"Argument alias divergence ({diff[1]})"
+            return None
         return None if diff is None else f"({diff[0]}): {diff[1]}"
 
     try:
