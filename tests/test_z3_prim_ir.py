@@ -92,14 +92,20 @@ def _unlabeled_param_exc_asserts(src: str, label: str) -> list[str]:
     def resolve_scopes(names: frozenset[str], bindings: dict[str, int]) -> frozenset[int]:
         return frozenset(bindings[n] for n in names if n in bindings)
 
+    def non_empty_names(val: ast.AST | None) -> frozenset[str]:
+        if val is None or (isinstance(val, ast.Constant) and val.value in (None, "")):
+            return frozenset()
+        return _expr_names(val)
+
     def visit(
         node: ast.AST,
         bindings: dict[str, int],
         required_scopes: tuple[int, ...],
-        subtest_scopes: frozenset[int],
+        sub_kw: dict[str, frozenset[int]],
+        sub_msg: frozenset[int],
     ) -> None:
         if isinstance(node, (ast.For, ast.AsyncFor)):
-            visit(node.iter, bindings, required_scopes, subtest_scopes)
+            visit(node.iter, bindings, required_scopes, sub_kw, sub_msg)
             scope_id = next_id[0]
             next_id[0] += 1
             inner_bindings = dict(bindings)
@@ -107,33 +113,35 @@ def _unlabeled_param_exc_asserts(src: str, label: str) -> list[str]:
                 inner_bindings[name] = scope_id
             inner_req = required_scopes + (scope_id,)
             for stmt in node.body:
-                visit(stmt, inner_bindings, inner_req, subtest_scopes)
+                visit(stmt, inner_bindings, inner_req, sub_kw, sub_msg)
             for stmt in node.orelse:
-                visit(stmt, bindings, required_scopes, subtest_scopes)
+                visit(stmt, bindings, required_scopes, sub_kw, sub_msg)
             return
         if isinstance(node, (ast.With, ast.AsyncWith)):
-            inner_sub = subtest_scopes
+            inner_kw = dict(sub_kw)
+            inner_msg = sub_msg
             for item in node.items:
                 ctx = item.context_expr
-                visit(ctx, bindings, required_scopes, subtest_scopes)
+                visit(ctx, bindings, required_scopes, sub_kw, sub_msg)
                 if item.optional_vars is not None:
-                    visit(item.optional_vars, bindings, required_scopes, subtest_scopes)
+                    visit(item.optional_vars, bindings, required_scopes, sub_kw, sub_msg)
                 if (
                     isinstance(ctx, ast.Call)
                     and isinstance(ctx.func, ast.Attribute)
                     and ctx.func.attr == "subTest"
                 ):
-                    sub_names: set[str] = set()
                     for arg in ctx.args:
-                        sub_names |= _expr_names(arg)
+                        inner_msg |= resolve_scopes(non_empty_names(arg), bindings)
                     for kw in ctx.keywords:
-                        if kw.value is not None and not (
-                            isinstance(kw.value, ast.Constant) and kw.value.value in (None, "")
-                        ):
-                            sub_names |= _expr_names(kw.value)
-                    inner_sub |= resolve_scopes(frozenset(sub_names), bindings)
+                        scopes = resolve_scopes(non_empty_names(kw.value), bindings)
+                        if kw.arg == "msg":
+                            inner_msg = scopes
+                        elif kw.arg is None:
+                            inner_msg |= scopes
+                        else:
+                            inner_kw[kw.arg] = scopes
             for stmt in node.body:
-                visit(stmt, bindings, required_scopes, inner_sub)
+                visit(stmt, bindings, required_scopes, inner_kw, inner_msg)
             return
         if (
             isinstance(node, ast.Call)
@@ -142,19 +150,14 @@ def _unlabeled_param_exc_asserts(src: str, label: str) -> list[str]:
             and required_scopes
         ):
             msg_kw = next((k.value for k in node.keywords if k.arg == "msg"), None)
-            msg_names = (
-                _expr_names(msg_kw)
-                if msg_kw is not None
-                and not (isinstance(msg_kw, ast.Constant) and msg_kw.value in (None, ""))
-                else frozenset()
-            )
-            covered = resolve_scopes(msg_names, bindings) | subtest_scopes
+            sub_scopes = sub_msg.union(*sub_kw.values()) if sub_kw else sub_msg
+            covered = resolve_scopes(non_empty_names(msg_kw), bindings) | sub_scopes
             if not all(sid in covered for sid in required_scopes):
                 hits.append(f"{label}:{node.lineno}: {node.func.attr} missing loop-row label")
         for child in ast.iter_child_nodes(node):
-            visit(child, bindings, required_scopes, subtest_scopes)
+            visit(child, bindings, required_scopes, sub_kw, sub_msg)
 
-    visit(tree, {}, (), frozenset())
+    visit(tree, {}, (), {}, frozenset())
     return hits
 
 
@@ -748,6 +751,18 @@ class TestZ3PrimIrRules(unittest.TestCase):
             "            for x in ('a', 'b'):\n"
             '                with t.assertRaisesRegex(AssertionError, "err"):\n'
             "                    pass\n"
+            "    for name in rows:\n"
+            "        with t.subTest(case=name):\n"
+            "            for mode in modes:\n"
+            "                with t.subTest(case=mode):\n"
+            '                    with t.assertRaisesRegex(AssertionError, "err"):\n'
+            "                        pass\n"
+            "    for name in rows:\n"
+            "        with t.subTest(tag=name):\n"
+            "            for mode in modes:\n"
+            "                with t.subTest(tag=mode):\n"
+            '                    with t.assertRaisesRegex(AssertionError, "err"):\n'
+            "                        pass\n"
         )
         self.assertEqual(
             _unlabeled_param_exc_asserts(bad_param_src, "bad_param.py"),
@@ -758,6 +773,8 @@ class TestZ3PrimIrRules(unittest.TestCase):
                 "bad_param.py:13: assertRaisesRegex missing loop-row label",
                 "bad_param.py:18: assertRaisesRegex missing loop-row label",
                 "bad_param.py:23: assertRaisesRegex missing loop-row label",
+                "bad_param.py:29: assertRaisesRegex missing loop-row label",
+                "bad_param.py:35: assertRaisesRegex missing loop-row label",
             ],
         )
         ok_param_src = (
@@ -779,6 +796,18 @@ class TestZ3PrimIrRules(unittest.TestCase):
             "            for row in ('pair', 'single'):\n"
             '                with t.assertRaisesRegex(AssertionError, "err", msg=f"mode:{row}"):\n'
             "                    pass\n"
+            "    for name in rows:\n"
+            "        with t.subTest(name=name):\n"
+            "            for mode in modes:\n"
+            "                with t.subTest(mode=mode):\n"
+            '                    with t.assertRaisesRegex(AssertionError, "err"):\n'
+            "                        pass\n"
+            "    for name in rows:\n"
+            "        with t.subTest(case=name):\n"
+            "            for mode in modes:\n"
+            "                with t.subTest(case=mode):\n"
+            '                    with t.assertRaisesRegex(AssertionError, "err", msg=f"{name}"):\n'
+            "                        pass\n"
         )
         self.assertEqual(_unlabeled_param_exc_asserts(ok_param_src, "ok_param.py"), [])
 
