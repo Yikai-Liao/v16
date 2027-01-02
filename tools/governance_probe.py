@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -94,7 +95,37 @@ esac
     return proc.returncode, proc.stdout + proc.stderr
 
 
-def check_adapters(tmp: Path, repo: Path, base: str, head: str, *, approved: bool, veto: str | None) -> None:
+_NEGATED_COUNCIL_RE = re.compile(
+    r"\b(?:do\s+not|don't|never|cannot|can't|not|no)\b[^.;\n]*"
+    r"\b(?:permit|allow|waive|approv|accept|qualifying)\w*[^.;\n]*(?:council|sloc)"
+    r"|\b(?:no|without|exclude[sd]?|forbid[s]?|deny|denies)\b[^.;\n]*(?:council|sloc)"
+    r"|\b(?:council|sloc)\b[^.;\n]*\b(?:do\s+not|don't|never|cannot|can't|not)\b[^.;\n]*"
+    r"\b(?:permit|allow|waive|approv|accept)\w*",
+    re.IGNORECASE,
+)
+
+
+def assert_approval_help_text(label: str, text: str) -> None:
+    low = text.lower()
+    if "only" in low and "trusted-files" in low:
+        raise AssertionError(f"{label} describes approval as path-only: {text!r}")
+    if ("trusted-files" not in low and "path-only" not in low) or "council" not in low or "sloc" not in low:
+        raise AssertionError(f"{label} must explain both protected-path and council SLOC approval: {text!r}")
+    for clause in re.split(r"[;\n]", text):
+        if _NEGATED_COUNCIL_RE.search(clause):
+            raise AssertionError(f"{label} denies or negates council SLOC approval in {clause!r}: {text!r}")
+
+
+def check_adapters(
+    tmp: Path,
+    repo: Path,
+    base: str,
+    head: str,
+    *,
+    approved: bool,
+    veto: str | None,
+    require_workflow_help: bool = False,
+) -> None:
     subprocess.run(["git", "-C", str(repo), "update-ref", "refs/pull/1/head", head], check=True)
     try:
         _check_base_authority_diff(repo, base, head, allow_trusted_governance=approved, scratch=tmp)
@@ -109,6 +140,8 @@ def check_adapters(tmp: Path, repo: Path, base: str, head: str, *, approved: boo
     for adapter, (rc, output) in (("queue", queue), ("workflow", workflow)):
         if (rc == 0) != (veto is None) or (veto is not None and veto not in output):
             raise AssertionError(f"{adapter} {head} {approved=} expected {veto=!r}, got {rc=} {output}")
+    if require_workflow_help:
+        assert_approval_help_text(f"workflow veto {head}", workflow[1])
 
 
 def check_stale_approval(tmp: Path, repo: Path, base: str, head: str) -> int:

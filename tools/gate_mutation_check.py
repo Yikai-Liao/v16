@@ -1640,21 +1640,119 @@ def _assert_sloc_council_decision(
 def _find_unused_locals(fn_node) -> list[str]:
     import ast
 
-    assigned: list[str] = []
-    loaded: set[str] = set()
-    for node in ast.walk(fn_node):
+    def target_names(node: ast.AST) -> set[str]:
+        out: set[str] = set()
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            out.add(node.id)
+        elif isinstance(node, (ast.Tuple, ast.List)):
+            for elt in node.elts:
+                out.update(target_names(elt))
+        elif isinstance(node, ast.Starred):
+            out.update(target_names(node.value))
+        return out
+
+    def arg_names(args: ast.arguments) -> set[str]:
+        items = [*args.posonlyargs, *args.args, *args.kwonlyargs]
+        if args.vararg is not None:
+            items.append(args.vararg)
+        if args.kwarg is not None:
+            items.append(args.kwarg)
+        return {a.arg for a in items}
+
+    def nested_locals(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+        bound = arg_names(node.args)
+        declared: set[str] = set()
+        stack: list[ast.AST] = list(node.body)
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, (ast.Global, ast.Nonlocal)):
+                declared.update(cur.names)
+                continue
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bound.add(cur.name)
+                continue
+            if isinstance(cur, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                continue
+            if isinstance(cur, ast.Assign):
+                for tgt in cur.targets:
+                    bound.update(target_names(tgt))
+            elif isinstance(cur, ast.AnnAssign) and cur.value is not None:
+                bound.update(target_names(cur.target))
+            elif isinstance(cur, (ast.For, ast.AsyncFor)):
+                bound.update(target_names(cur.target))
+            elif isinstance(cur, (ast.With, ast.AsyncWith)):
+                for item in cur.items:
+                    if item.optional_vars is not None:
+                        bound.update(target_names(item.optional_vars))
+            elif isinstance(cur, ast.ExceptHandler) and cur.name:
+                bound.add(cur.name)
+            elif isinstance(cur, ast.NamedExpr):
+                bound.update(target_names(cur.target))
+            stack.extend(ast.iter_child_nodes(cur))
+        return bound - declared
+
+    def collect_reads(node: ast.AST, shadowed: frozenset[str], reads: set[str]) -> None:
         if isinstance(node, ast.Name):
-            if isinstance(node.ctx, ast.Load):
-                loaded.add(node.id)
-        if isinstance(node, ast.Assign):
-            for tgt in node.targets:
-                for sub in ast.walk(tgt):
-                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store) and not sub.id.startswith("_"):
-                        assigned.append(sub.id)
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            if isinstance(node.target, ast.Name) and not node.target.id.startswith("_"):
-                assigned.append(node.target.id)
-    return sorted({name for name in assigned if name not in loaded})
+            if isinstance(node.ctx, ast.Load) and node.id not in shadowed:
+                reads.add(node.id)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            cur = shadowed
+            for gen in node.generators:
+                collect_reads(gen.iter, cur, reads)
+                cur = cur | target_names(gen.target)
+                for cond in gen.ifs:
+                    collect_reads(cond, cur, reads)
+            if isinstance(node, ast.DictComp):
+                collect_reads(node.key, cur, reads)
+                collect_reads(node.value, cur, reads)
+            else:
+                collect_reads(node.elt, cur, reads)
+            return
+        if isinstance(node, ast.Lambda):
+            for dflt in (*node.args.defaults, *node.args.kw_defaults):
+                if dflt is not None:
+                    collect_reads(dflt, shadowed, reads)
+            collect_reads(node.body, shadowed | arg_names(node.args), reads)
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                collect_reads(dec, shadowed, reads)
+            for dflt in (*node.args.defaults, *node.args.kw_defaults):
+                if dflt is not None:
+                    collect_reads(dflt, shadowed, reads)
+            inner_shadow = shadowed | nested_locals(node)
+            for stmt in node.body:
+                collect_reads(stmt, inner_shadow, reads)
+            return
+        if isinstance(node, ast.ClassDef):
+            for item in (*node.decorator_list, *node.bases, *node.keywords):
+                collect_reads(item, shadowed, reads)
+            for stmt in node.body:
+                collect_reads(stmt, shadowed, reads)
+            return
+        for child in ast.iter_child_nodes(node):
+            collect_reads(child, shadowed, reads)
+
+    assigned: set[str] = set()
+    loaded: set[str] = set()
+    stack: list[ast.AST] = list(fn_node.body)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            assigned.add(cur.name)
+            continue
+        if isinstance(cur, ast.Assign):
+            for tgt in cur.targets:
+                assigned.update(n for n in target_names(tgt) if n != "_")
+            continue
+        if isinstance(cur, ast.AnnAssign) and cur.value is not None:
+            assigned.update(n for n in target_names(cur.target) if n != "_")
+            continue
+        stack.extend(ast.iter_child_nodes(cur))
+    for stmt in fn_node.body:
+        collect_reads(stmt, frozenset(), loaded)
+    return sorted(assigned - loaded)
 
 
 def _check_guard_unused_locals() -> int:
@@ -1668,26 +1766,33 @@ def _check_guard_unused_locals() -> int:
         if unused:
             raise AssertionError(f"unused locals in repo_guard.{fn_name}: {unused}")
 
-    for label, snippet in (
+    cases = (
         ("original-unused", "def classify_diff(p):\n    x = len(p)\n    return {'paths': p}\n"),
         ("renamed-unused", "def classify_diff(p):\n    stale_non_gov = sorted(p)\n    return {'paths': p}\n"),
-    ):
+        (
+            "comp-shadowed-unused",
+            "def classify_diff(entries):\n    p = len(entries)\n    return sorted({p for _, o, n in entries for p in (o, n)})\n",
+        ),
+        (
+            "underscore-prefixed-unused",
+            "def classify_diff(entries):\n    _non_gov_p = sorted(entries)\n    return {'paths': entries}\n",
+        ),
+    )
+    for label, snippet in cases:
         m_fn = ast.parse(snippet).body[0]
-        if not _find_unused_locals(m_fn):
-            raise AssertionError(f"MISS [guard-unused-local/{label}]: failed to flag unused local")
-    print("PASS [guard-unused-locals] -> classify_diff & check_diff clean; unused/renamed caught")
-    return 4
-
-
-def _assert_approval_help_text(label: str, text: str) -> None:
-    low = text.lower()
-    if "only" in low and "trusted-files" in low:
-        raise AssertionError(f"{label} describes approval as path-only: {text!r}")
-    if ("trusted-files" not in low and "path-only" not in low) or "council" not in low or "sloc" not in low:
-        raise AssertionError(f"{label} must explain both protected-path and council SLOC approval: {text!r}")
+        got = _find_unused_locals(m_fn)
+        if not got:
+            raise AssertionError(
+                f"MISS [guard-unused-local/{label}]: expected non-empty unused locals, got={got!r} "
+                f"snippet={snippet!r}"
+            )
+    print("PASS [guard-unused-locals] -> classify_diff & check_diff clean; unused/shadowed/_-prefixed caught")
+    return 2 + len(cases)
 
 
 def _check_approval_help_contract() -> int:
+    from governance_probe import assert_approval_help_text
+
     proc = subprocess.run(
         [sys.executable, str(REPO_ROOT / "tools" / "land_queue.py"), "--help"],
         capture_output=True,
@@ -1702,18 +1807,29 @@ def _check_approval_help_contract() -> int:
             break
         block.append(line.strip())
     help_line = " ".join(block)
-    _assert_approval_help_text("land_queue --help", help_line)
-    wf = (REPO_ROOT / ".github" / "workflows" / "bench-governance-guard.yml").read_text(encoding="utf-8")
-    veto_block = "\n".join(line for line in wf.splitlines() if "Governance veto." in line or "council-approved SLOC" in line)
-    _assert_approval_help_text("bench-governance-guard.yml veto", veto_block)
-    try:
-        _assert_approval_help_text("path-only-mutation", "Waive ONLY [trusted-files] label notices")
-    except AssertionError:
-        pass
-    else:
-        raise AssertionError("MISS [approval-help-contract]: accepted path-only help wording")
-    print("PASS [approval-help-contract] -> land_queue & workflow describe path + council SLOC approval")
-    return 3
+    assert_approval_help_text("land_queue --help", help_line)
+    bad_wordings = (
+        ("path-only", "Waive ONLY [trusted-files] label notices"),
+        ("omitted-council", "Governance veto. Reapply trusted-bench-governance for path-only changes"),
+        ("negated-council", "Waive [trusted-files] notices but do not permit council-approved SLOC raises"),
+        ("post-negated-council", "Waive [trusted-files] notices; council-approved SLOC raises are not permitted"),
+    )
+    for label, bad_text in bad_wordings:
+        try:
+            assert_approval_help_text(label, bad_text)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError(
+                f"MISS [approval-help-contract/{label}]: expected AssertionError rejecting wording, "
+                f"got=accepted text={bad_text!r}"
+            )
+    assert_approval_help_text(
+        "positive-both-effects",
+        "Waive [trusted-files] notices and permit council-approved SLOC ratchet raises; malformed records are never waived.",
+    )
+    print("PASS [approval-help-contract] -> land_queue --help ok; path-only/omitted/negated rejected")
+    return 2 + len(bad_wordings)
 
 
 def _check_sloc_council_diagnostics() -> int:
@@ -1744,7 +1860,10 @@ def _check_sloc_council_diagnostics() -> int:
             if missing:
                 raise AssertionError(f"incomplete sloc_council diagnostic for {name}: missing={missing} msg={msg!r}") from exc
         else:
-            raise AssertionError(f"MISS [sloc-council-diag/{name}]: accepted wrong decision")
+            raise AssertionError(
+                f"MISS [sloc-council-diag/{name}/{approval}]: expected AssertionError for veto={veto!r}, "
+                f"got=accepted input={edits.get('bench/ratchet.json')!r} rc={rc} report={report!r}"
+            )
     print("PASS [sloc-council-diagnostics] -> stale bounds, dissenting reviewer, and rc/report exposed")
     return len(bad_cases)
 
@@ -1895,6 +2014,18 @@ def _check_sloc_council(tmp: Path) -> int:
             "[ratchet]",
         ),
         (
+            "sloc-council-float-from-rejected",
+            ratchet({"max_core_sloc": 1050, "sloc_council": council(old=1000.0, new=1050)}),
+            "approved",
+            "[ratchet]",
+        ),
+        (
+            "sloc-council-float-to-rejected",
+            ratchet({"max_core_sloc": 1050, "sloc_council": council(old=1000, new=1050.0)}),
+            "approved",
+            "[ratchet]",
+        ),
+        (
             "sloc-council-mixed-engine-rejected",
             valid_core | {"crates/v16-ir/src/lib.rs": "// SPDX-License-Identifier: MIT\npub fn x() {}\n"},
             "approved",
@@ -1929,7 +2060,15 @@ def _check_sloc_council(tmp: Path) -> int:
         rc, report = _run_guard_diff(repo, base, head, approval=approval)
         _assert_sloc_council_decision(name, edits, approval, veto, rc, report)
         if name in ("sloc-council-unapproved-rejected", "sloc-council-valid-approved-ok"):
-            check_adapters(tmp, repo, base, head, approved=approval == "approved", veto=veto)
+            check_adapters(
+                tmp,
+                repo,
+                base,
+                head,
+                approved=approval == "approved",
+                veto=veto,
+                require_workflow_help=(name == "sloc-council-unapproved-rejected"),
+            )
         print(f"PASS [{name}] -> {veto or 'allowed'}")
         passed += 1
     return passed
