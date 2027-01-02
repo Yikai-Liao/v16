@@ -471,6 +471,19 @@ static V16_NOINLINE PyObject *trampoline_wide(
     }
     return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(func, args, nargsf, NULL, 0);
 }
+static inline int fast_is_main_unobserved(void) {
+    if (g_main_interp == NULL || has_interp_observer(g_main_interp)) return 0;
+    // Fast path: when g_main_interp is the sole interpreter, has_interp_observer already
+    // covers sys_profiling_threads/sys_tracing_threads with zero PyThreadState_GetUnchecked PLT.
+    const PyInterpreterState *head = (const PyInterpreterState *)_Py_atomic_load_ptr_acquire(
+        (const void *)&g_main_interp->runtime->interpreters.head
+    );
+    const PyInterpreterState *next =
+        (const PyInterpreterState *)_Py_atomic_load_ptr_acquire((const void *)&g_main_interp->next);
+    if (head == g_main_interp && next == NULL) return 1;
+    PyThreadState *ts = current_tstate();
+    return ts != NULL && ts->interp == g_main_interp && !has_thread_observer(ts);
+}
 #endif
 
 static PyObject *vectorcall_trampoline(
@@ -478,8 +491,7 @@ static PyObject *vectorcall_trampoline(
 ) {
 #ifndef Py_GIL_DISABLED
     const size_t nargs = PyVectorcall_NARGS(nargsf);
-    PyThreadState *ts = current_tstate();
-    if (kwnames == NULL && ts != NULL && ts->interp == g_main_interp && !has_thread_observer(ts)) {
+    if (kwnames == NULL && fast_is_main_unobserved()) {
         if (nargs <= 8u) {
             uint64_t raw[8];
             uint64_t out_bits[8];
