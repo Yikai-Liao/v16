@@ -1117,6 +1117,445 @@ class TestContractHonesty(unittest.TestCase):
                 label=f"{setter_name}/{fn.__name__}{args}/post",
             )
 
+    def test_post_import_class_methods_enrolled(self) -> None:
+        """Post-import enable() enrolls class static/class methods without user hooks."""
+        import importlib.util
+        import os
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        src = """
+calls = {"meta_get": 0, "meta_getattr": 0, "desc_get": 0, "sub_sm": 0, "sub_cm": 0}
+
+class SpyMeta(type):
+    def __getattribute__(cls, name):
+        calls["meta_get"] += 1
+        return super().__getattribute__(name)
+    def __getattr__(cls, name):
+        calls["meta_getattr"] += 1
+        raise AttributeError(name)
+
+class SpyDesc:
+    def __get__(self, obj, objtype=None):
+        calls["desc_get"] += 1
+        return 1
+
+class SubStatic(staticmethod):
+    @property
+    def __func__(self):
+        calls["sub_sm"] += 1
+        return self.__wrapped__
+
+class SubClass(classmethod):
+    @property
+    def __func__(self):
+        calls["sub_cm"] += 1
+        return self.__wrapped__
+
+class Mandelbrot:
+    @staticmethod
+    def _mandelbrot(n):
+        acc = 0
+        for i in range(n):
+            acc += i * i
+        return acc
+
+    @classmethod
+    def cm_add(cls, x):
+        return x + 3
+
+    def inst_add(self, x):
+        return x + 5
+
+    class Inner:
+        @staticmethod
+        def inner_sq(x):
+            return x * x
+
+Mandelbrot.SelfRef = Mandelbrot
+Mandelbrot.Inner.Outer = Mandelbrot
+
+class Guarded(metaclass=SpyMeta):
+    dyn = SpyDesc()
+    sm = SubStatic(lambda x: x + 1)
+    cm = SubClass(lambda cls, x: x + 2)
+    @staticmethod
+    def safe_fn(x):
+        return x + 7
+
+    @property
+    def __dict__(self):
+        calls["meta_get"] += 1
+        return {}
+
+class CycleA:
+    pass
+
+class CycleB:
+    pass
+
+CycleA.peer = CycleB
+CycleB.peer = CycleA
+non_fn_sm = staticmethod(42)
+non_fn_cm = classmethod(99)
+"""
+        mod_name = "_v16_post_import_cls_mod"
+        _V16.disable()
+        try:
+            with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as td:
+                mod_path = Path(td) / f"{mod_name}.py"
+                mod_path.write_text(src, encoding="utf-8")
+                spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+                assert spec is not None and spec.loader is not None
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = mod
+                spec.loader.exec_module(mod)
+
+            mod.calls.update(dict.fromkeys(mod.calls, 0))
+            _V16.enable(warmup=1)
+            self.assertEqual(
+                mod.calls,
+                {"meta_get": 0, "meta_getattr": 0, "desc_get": 0, "sub_sm": 0, "sub_cm": 0},
+            )
+            def _assert_binding(fn_obj: Any, fn_info: dict[str, Any], expected_bound: bool) -> None:
+                self.assertIs(
+                    fn_info["vectorcall_bound"],
+                    expected_bound,
+                    f"{fn_obj.__qualname__}: vectorcall_bound={fn_info['vectorcall_bound']} "
+                    f"expected={expected_bound} info={fn_info}",
+                )
+
+            def _assert_exact(actual: Any, wanted: Any, label: str) -> None:
+                self.assertIs(
+                    type(actual),
+                    type(wanted),
+                    f"{label}: type={type(actual).__name__} "
+                    f"expected_type={type(wanted).__name__} got={actual!r} expected={wanted!r}",
+                )
+                self.assertEqual(actual, wanted, f"{label}: got={actual!r} expected={wanted!r}")
+
+            for enrolled_fn, want_bound in (
+                (mod.Mandelbrot._mandelbrot, True),
+                (mod.Mandelbrot.cm_add.__func__, True),
+                (mod.Mandelbrot.inst_add, False),
+                (mod.Mandelbrot.Inner.inner_sq, True),
+                (mod.Guarded.safe_fn, True),
+            ):
+                info = _V16.inspect(enrolled_fn)
+                _assert_binding(enrolled_fn, info, want_bound)
+
+            probe_info = _V16.inspect(mod.Mandelbrot.Inner.inner_sq)
+            with self.assertRaises(AssertionError) as bind_err:
+                _assert_binding(mod.Mandelbrot.Inner.inner_sq, probe_info, not probe_info["vectorcall_bound"])
+            bind_msg = str(bind_err.exception)
+            for token in (mod.Mandelbrot.Inner.inner_sq.__qualname__, "vectorcall_bound=", "expected=", "info="):
+                self.assertIn(token, bind_msg, f"missing binding diagnostic {token!r} in {bind_msg!r}")
+
+            with self.assertRaises(AssertionError) as type_err:
+                _assert_exact(81.0, 81, "Mandelbrot.Inner.inner_sq(9)")
+            type_msg = str(type_err.exception)
+            for token in ("float", "int", "81.0", "81"):
+                self.assertIn(token, type_msg, f"missing type diagnostic {token!r} in {type_msg!r}")
+
+            import ast
+            import inspect
+
+            def _bare_bool_asserts(src_text: str) -> list[str]:
+                parsed = ast.parse(src_text)
+                return [
+                    f"{n.func.attr}@L{n.lineno}"
+                    for n in ast.walk(parsed)
+                    if isinstance(n, ast.Call)
+                    and isinstance(n.func, ast.Attribute)
+                    and (
+                        (
+                            n.func.attr in ("assertTrue", "assertFalse")
+                            and len(n.args) < 2
+                            and not any(k.arg == "msg" for k in n.keywords)
+                        )
+                        or (
+                            n.func.attr in ("assertIs", "assertIsNot")
+                            and len(n.args) < 3
+                            and not any(k.arg == "msg" for k in n.keywords)
+                        )
+                    )
+                ]
+
+            for test_fn in (
+                self.test_post_import_class_methods_enrolled,
+                self.test_inherited_factory_base_enrolled,
+                self.test_wrapper_reinit_enable_race,
+            ):
+                bare_bool = _bare_bool_asserts("class _:\n" + inspect.getsource(test_fn))
+                self.assertEqual(
+                    bare_bool,
+                    [],
+                    f"{test_fn.__name__} bare boolean/identity assertions without diagnostic: {bare_bool}",
+                )
+            for bad_label, bad_src in (
+                ("renamed-assertIs", "self.assertIs(x_info['vectorcall_bound'], flag)\n"),
+                ("renamed-assertIsNot", "self.assertIsNot(x_info['vectorcall_bound'], flag)\n"),
+                ("renamed-assertTrue", "self.assertTrue(is_bound)\n"),
+                ("renamed-assertFalse", "self.assertFalse(is_bound)\n"),
+            ):
+                hits = _bare_bool_asserts(bad_src)
+                self.assertEqual(len(hits), 1, f"{bad_label} not caught: hits={hits!r} src={bad_src!r}")
+            good_src = "self.assertIs(x_info['vectorcall_bound'], flag, f'{fn_obj}: state={x_info}')\n"
+            self.assertEqual(_bare_bool_asserts(good_src), [], f"annotated assertIs rejected: {good_src!r}")
+
+            for fn, args, expected in (
+                (mod.Mandelbrot._mandelbrot, (10,), sum(i * i for i in range(10))),
+                (mod.Mandelbrot.Inner.inner_sq, (9,), 81),
+                (mod.Guarded.safe_fn, (5,), 12),
+                (mod.Mandelbrot.cm_add.__func__, (1, 8), 11),
+            ):
+                for call_idx in range(3):
+                    got = fn(*args)
+                    _assert_exact(got, expected, f"{fn.__qualname__}{args} call#{call_idx}")
+                assert_native_witness(self, _V16.inspect(fn), min_calls=2, label=fn.__qualname__)
+
+            # Plain instance methods stay untouched on enable() so uncompilable receivers pay zero tax.
+            inst_got = mod.Mandelbrot.inst_add(1, 8)
+            _assert_exact(inst_got, 13, "Mandelbrot.inst_add(1, 8)")
+            inst_info = _V16.inspect(mod.Mandelbrot.inst_add)
+            self.assertIs(
+                inst_info["compiled"],
+                False,
+                f"Mandelbrot.inst_add unexpectedly compiled: {inst_info}",
+            )
+
+            # Bound classmethod call still matches CPython exactly.
+            cm_got = mod.Mandelbrot.cm_add(8)
+            _assert_exact(cm_got, 11, "Mandelbrot.cm_add(8)")
+
+            # disable() restores stock vectorcall (GIL) or deactivates native path (3.15t).
+            before = _V16.inspect(mod.Mandelbrot._mandelbrot)
+            _V16.disable()
+            after_dis = _V16.inspect(mod.Mandelbrot._mandelbrot)
+            dis_want = sum(i * i for i in range(10))
+            dis_got = mod.Mandelbrot._mandelbrot(10)
+            _assert_exact(dis_got, dis_want, "disabled Mandelbrot._mandelbrot(10)")
+            after_call = _V16.inspect(mod.Mandelbrot._mandelbrot)
+            self.assertEqual(
+                after_call["native_ok_returns"],
+                before["native_ok_returns"],
+                f"Mandelbrot._mandelbrot ran natively while disabled: "
+                f"before={before} after={after_call}",
+            )
+            if sys._is_gil_enabled():
+                self.assertIs(
+                    after_dis["vectorcall_bound"],
+                    False,
+                    f"disable() left Mandelbrot._mandelbrot hooked: {after_dis}",
+                )
+            else:
+                self.assertIs(
+                    _V16.is_enabled(),
+                    False,
+                    "disable() left v16.is_enabled() == True on 3.15t",
+                )
+        finally:
+            sys.modules.pop(mod_name, None)
+            _V16.enable(warmup=1)
+
+    def test_inherited_factory_base_enrolled(self) -> None:
+        """enable() enrolls staticmethods inherited from unexported factory bases via MRO."""
+        import importlib.util
+        import os
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        src = """
+def _make_base():
+    class HiddenBase:
+        @staticmethod
+        def base_sm(x):
+            return x + 11
+
+        @classmethod
+        def base_cm(cls, x):
+            return x + 13
+
+        def base_inst(self, x):
+            return x + 17
+
+    return HiddenBase
+
+def _make_grandparent():
+    class GrandParent:
+        @staticmethod
+        def gp_sm(x):
+            return x + 23
+
+        @classmethod
+        def gp_cm(cls, x):
+            return x + 29
+
+        def gp_inst(self, x):
+            return x + 31
+
+    class Parent(GrandParent):
+        pass
+
+    return Parent
+
+def _make_mixin():
+    class HiddenMixin:
+        @staticmethod
+        def mx_sm(x):
+            return x + 37
+
+        @classmethod
+        def mx_cm(cls, x):
+            return x + 41
+
+    return HiddenMixin
+
+class EmptyFirst:
+    pass
+
+class ExportedSub(_make_base()):
+    pass
+
+class ExportedDeep(_make_grandparent()):
+    pass
+
+class ExportedSecond(EmptyFirst, _make_mixin()):
+    pass
+"""
+        mod_name = "_v16_factory_base_mod"
+        _V16.disable()
+        try:
+            with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as td:
+                mod_path = Path(td) / f"{mod_name}.py"
+                mod_path.write_text(src, encoding="utf-8")
+                spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+                assert spec is not None and spec.loader is not None
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = mod
+                spec.loader.exec_module(mod)
+
+            _V16.enable(warmup=1)
+            for fn, args, want in (
+                (mod.ExportedSub.base_sm, (5,), 16),
+                (mod.ExportedSub.base_cm.__func__, (1, 5), 18),
+                (mod.ExportedDeep.gp_sm, (5,), 28),
+                (mod.ExportedDeep.gp_cm.__func__, (1, 5), 34),
+                (mod.ExportedSecond.mx_sm, (5,), 42),
+                (mod.ExportedSecond.mx_cm.__func__, (1, 5), 46),
+            ):
+                for idx in range(3):
+                    got = fn(*args)
+                    self.assertEqual(got, want, f"{fn.__qualname__}{args} call#{idx}: got={got!r} want={want!r}")
+                assert_native_witness(self, _V16.inspect(fn), min_calls=2, label=fn.__qualname__)
+            for inst_fn, want in (
+                (mod.ExportedSub.base_inst, 22),
+                (mod.ExportedDeep.gp_inst, 36),
+            ):
+                self.assertEqual(inst_fn(1, 5), want, f"{inst_fn.__qualname__}(1, 5) mismatch")
+                inst_info = _V16.inspect(inst_fn)
+                self.assertIs(
+                    inst_info["compiled"],
+                    False,
+                    f"inherited instance method unexpectedly compiled: {inst_info}",
+                )
+        finally:
+            sys.modules.pop(mod_name, None)
+            _V16.enable(warmup=1)
+
+    def test_wrapper_reinit_enable_race(self) -> None:
+        """enable() must not race with concurrent staticmethod/classmethod __init__ updates."""
+        import sys
+        import threading
+        import types
+
+        mod_name = "_v16_wrapper_reinit_race_mod"
+        _V16.disable()
+        mod = types.ModuleType(mod_name)
+        sys.modules[mod_name] = mod
+        try:
+
+            def sm_a(x: int) -> int:
+                return x + 1
+
+            def sm_b(x: int) -> int:
+                return x + 2
+
+            def cm_a(_cls: Any, x: int) -> int:
+                return x + 3
+
+            def cm_b(_cls: Any, x: int) -> int:
+                return x + 4
+
+            class Box:
+                sm = staticmethod(sm_a)
+                cm = classmethod(cm_a)
+
+                @staticmethod
+                def steady(x: int) -> int:
+                    return x * 3 + 1
+
+            mod.Box = Box  # type: ignore[attr-defined]
+            sm_wrap = Box.__dict__["sm"]
+            cm_wrap = Box.__dict__["cm"]
+            before = _V16.inspect(Box.steady)
+            if sys._is_gil_enabled():
+                self.assertIs(
+                    before["vectorcall_bound"],
+                    False,
+                    f"Box.steady started unexpectedly bound while disabled: {before}",
+                )
+
+            stop = threading.Event()
+            started = threading.Event()
+            updates = [0]
+            errs: list[BaseException] = []
+
+            def mutator() -> None:
+                try:
+                    i = 0
+                    while not stop.is_set():
+                        sm_wrap.__init__(sm_b if (i & 1) else sm_a)
+                        cm_wrap.__init__(cm_b if (i & 1) else cm_a)
+                        i += 1
+                        updates[0] = i
+                        if i == 1:
+                            started.set()
+                except BaseException as exc:  # noqa: BLE001 - capture worker race failure
+                    errs.append(exc)
+                    started.set()
+
+            t = threading.Thread(target=mutator)
+            t.start()
+            try:
+                started.wait(timeout=5)
+                for _ in range(40):
+                    _V16.enable(warmup=1)
+                    _V16.disable()
+            finally:
+                stop.set()
+                t.join(timeout=10)
+            self.assertIs(t.is_alive(), False, "wrapper mutator thread timed out during enable/disable storm")
+            self.assertEqual(errs, [], f"wrapper mutator raised: {errs!r}")
+            self.assertGreater(updates[0], 0, "wrapper mutator never updated descriptors during scan storm")
+            _V16.enable(warmup=1)
+            after_en = _V16.inspect(Box.steady)
+            if sys._is_gil_enabled():
+                self.assertIs(
+                    after_en["vectorcall_bound"],
+                    True,
+                    f"enable() did not scan and bind {mod_name}.Box.steady: {after_en}",
+                )
+            for i in range(3):
+                got = Box.steady(i)
+                self.assertEqual(got, i * 3 + 1, f"Box.steady({i}): got={got!r} want={i * 3 + 1!r}")
+            assert_native_witness(self, _V16.inspect(Box.steady), min_calls=2, label="Box.steady")
+        finally:
+            sys.modules.pop(mod_name, None)
+            _V16.enable(warmup=1)
+
 
 if __name__ == "__main__":
     unittest.main()
