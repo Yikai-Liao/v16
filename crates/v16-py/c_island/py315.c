@@ -329,6 +329,31 @@ uint32_t v16_unbox_scalar(PyObject *obj, uint64_t *bits) {
     return tag;
 }
 
+int v16_long_to_bytes(PyObject *obj, uint8_t *buf, size_t cap, size_t *out_len) {
+    if (out_len == NULL || obj == NULL || !PyLong_CheckExact(obj)) return 0;
+    const int64_t bits = _PyLong_NumBits(obj);
+    if (bits < 0 || (uint64_t)bits > (uint64_t)(SIZE_MAX - 8u)) {
+        if (PyErr_Occurred()) PyErr_Clear();
+        return 0;
+    }
+    const size_t needed = ((size_t)bits >> 3) + 1u;
+    *out_len = needed;
+    if (buf == NULL || needed > cap) return -1;
+    if (_PyLong_AsByteArray((PyLongObject *)obj, buf, needed, 1, 1, 0) < 0) {
+        PyErr_Clear();
+        return 0;
+    }
+    return 1;
+}
+
+PyObject *v16_long_from_bytes(const uint8_t *buf, size_t len) {
+    if (len > 0u && buf == NULL) {
+        PyErr_SetString(PyExc_ValueError, "null bigint byte buffer");
+        return NULL;
+    }
+    return _PyLong_FromByteArray(buf, len, 1, 1);
+}
+
 static _Atomic(V16SlowVc) g_slow_vc = NULL;
 
 static inline uint32_t enter_unbox(

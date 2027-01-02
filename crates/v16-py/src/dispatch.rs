@@ -25,10 +25,12 @@ use v16_ir::{
 };
 
 use crate::ffi_guard;
-use crate::island::{self, DictKeyKind, PyScalar, V16Mutex, VectorcallFn, assert_unlocked};
+use crate::island::{
+    self, BigConst, DictKeyKind, PyScalar, V16Mutex, VectorcallFn, assert_unlocked,
+};
 use crate::lifter::{
-    CanonicalBuiltins, LiftErr, LiftedFn, RetKind, WatchFn, WatchedEpoch, is_scalar_candidate,
-    lift_function,
+    BigPlan, BigStep, CanonicalBuiltins, LiftErr, LiftedFn, RetItem, RetKind, WatchFn,
+    WatchedEpoch, is_scalar_candidate, lift_function,
 };
 
 const PY_VECTORCALL_ARGUMENTS_OFFSET: usize = 1usize << (usize::BITS - 1);
@@ -196,6 +198,7 @@ pub struct CompiledFn {
     pub unit: Arc<CodeUnit>,
     pub sig: SigKey,
     pub ret_kind: RetKind,
+    pub big_consts: Box<[BigConst]>,
     pub has_safepoint: bool,
     pub epoch_checks: Vec<(Arc<WatchedEpoch>, u64)>,
     pub guards_in_loop: u64,
@@ -786,8 +789,47 @@ fn watch_dict_key(d: *mut PyObj, k: *mut PyObj) -> Result<(Arc<WatchedEpoch>, u6
     Ok((ep, snap))
 }
 
+struct OwnedObjs(Vec<*mut PyObj>);
+
+impl Drop for OwnedObjs {
+    fn drop(&mut self) {
+        for ptr in self.0.drain(..) {
+            // SAFETY: Owned Python refs created in `eval_big_plan` outside locks.
+            unsafe { ffi::Py_XDECREF(ptr) };
+        }
+    }
+}
+
+fn eval_big_plan(out_bits: &[u64], plan: &BigPlan, big_consts: &[BigConst]) -> *mut PyObj {
+    assert_unlocked();
+    let mut vals = OwnedObjs(Vec::with_capacity(plan.steps.len()));
+    for step in &plan.steps {
+        let obj = match *step {
+            BigStep::Const(ci) => island::box_big_const(&big_consts[ci as usize]),
+            // SAFETY: Invoked unlocked with active Python thread state.
+            BigStep::Val(idx, ValType::I64) => unsafe {
+                ffi::PyLong_FromLongLong(out_bits[usize::from(idx)] as i64)
+            },
+            // SAFETY: Invoked unlocked with active Python thread state.
+            BigStep::Val(idx, ValType::Bool) => unsafe {
+                ffi::PyLong_FromLong(std::ffi::c_long::from(out_bits[usize::from(idx)] != 0))
+            },
+            BigStep::Val(_, ValType::F64) => return ptr::null_mut(),
+            BigStep::Bin(op, a, b) => {
+                island::big_eval_bin(op, vals.0[a as usize], vals.0[b as usize])
+            }
+            BigStep::Un(op, a) => island::big_eval_un(op, vals.0[a as usize]),
+        };
+        if obj.is_null() {
+            return ptr::null_mut();
+        }
+        vals.0.push(obj);
+    }
+    vals.0.pop().unwrap_or(ptr::null_mut())
+}
+
 #[inline]
-fn box_result(out_bits: &[u64], ret_kind: &RetKind) -> *mut PyObj {
+fn box_result(out_bits: &[u64], ret_kind: &RetKind, big_consts: &[BigConst]) -> *mut PyObj {
     assert_unlocked();
     // SAFETY: Invoked outside locks with active Python thread state; `PyTuple_SetItem` steals refs.
     unsafe {
@@ -795,6 +837,10 @@ fn box_result(out_bits: &[u64], ret_kind: &RetKind) -> *mut PyObj {
             ValType::I64 => ffi::PyLong_FromLongLong(bits as i64),
             ValType::F64 => ffi::PyFloat_FromDouble(f64::from_bits(bits)),
             ValType::Bool => ffi::PyBool_FromLong(std::ffi::c_long::from(bits != 0)),
+        };
+        let mk_item = |item: &RetItem| match item {
+            RetItem::Val(i, ty) => mk(out_bits[usize::from(*i)], *ty),
+            RetItem::Big(plan) => eval_big_plan(out_bits, plan, big_consts),
         };
         match ret_kind {
             RetKind::Scalar(t) => mk(out_bits[0], *t),
@@ -811,6 +857,30 @@ fn box_result(out_bits: &[u64], ret_kind: &RetKind) -> *mut PyObj {
                     }
                     // `PyTuple_SetItem` steals `item` even on error; decref only `tup`.
                     if ffi::PyTuple_SetItem(tup, i as ffi::Py_ssize_t, item) != 0 {
+                        ffi::Py_DECREF(tup);
+                        return ptr::null_mut();
+                    }
+                }
+                tup
+            }
+            RetKind::Plan {
+                items,
+                is_tuple: false,
+                ..
+            } => mk_item(&items[0]),
+            RetKind::Plan {
+                items,
+                is_tuple: true,
+                ..
+            } => {
+                let tup = ffi::PyTuple_New(items.len() as ffi::Py_ssize_t);
+                if tup.is_null() {
+                    return ptr::null_mut();
+                }
+                for (i, spec) in items.iter().enumerate() {
+                    let item = mk_item(spec);
+                    if item.is_null() || ffi::PyTuple_SetItem(tup, i as ffi::Py_ssize_t, item) != 0
+                    {
                         ffi::Py_DECREF(tup);
                         return ptr::null_mut();
                     }
@@ -1122,6 +1192,7 @@ fn build_compiled(
         unit,
         sig,
         ret_kind: lifted.ret_kind,
+        big_consts: lifted.big_consts,
         has_safepoint: lifted.has_safepoint,
         epoch_checks: lifted.epoch_checks,
         guards_in_loop: lifted.guards_in_loop,
@@ -1399,13 +1470,15 @@ fn dispatch_slow(
 
     let guard = comp.unit.guard();
     let entry_addr = guard.rx_ptr() as usize;
-    let ret_types = match &comp.ret_kind {
-        RetKind::Scalar(ty) => std::slice::from_ref(ty),
-        RetKind::Tuple(tys) => tys,
+    let hot_ret_types = match &comp.ret_kind {
+        RetKind::Scalar(ty) => Some(std::slice::from_ref(ty)),
+        RetKind::Tuple(tys) => Some(&**tys),
+        RetKind::Plan { .. } => None,
     };
     if !explicit
         && nargs <= 32
         && is_gil()
+        && let Some(ret_types) = hot_ret_types
         && ret_types.len() <= 8
         && (eng.deopt_state.load(Ordering::Acquire) >> 32) == 0
     {
@@ -1437,15 +1510,14 @@ fn dispatch_slow(
         clean_eval_breaker: clean_val,
         libm_table: &raw const eng.libm_table,
     };
+    let out_arity = comp.ret_kind.out_arity();
     let mut stack_out = [0u64; 8];
     let mut heap_out;
-    let out_slice: &mut [u64] = match &comp.ret_kind {
-        RetKind::Scalar(_) => &mut stack_out[..1],
-        RetKind::Tuple(tys) if tys.len() <= 8 => &mut stack_out[..tys.len()],
-        RetKind::Tuple(tys) => {
-            heap_out = vec![0u64; tys.len()];
-            &mut heap_out
-        }
+    let out_slice: &mut [u64] = if out_arity <= 8 {
+        &mut stack_out[..out_arity]
+    } else {
+        heap_out = vec![0u64; out_arity];
+        &mut heap_out
     };
     // SAFETY: `guard` pins the live sealed RX `CodeUnit` matching the `JitRuntime` C ABI.
     let entry: extern "C" fn(*const u64, *const JitRuntime, *mut u64) -> i32 =
@@ -1462,7 +1534,7 @@ fn dispatch_slow(
     };
     if status == STATUS_OK {
         counters.inc(C_NATIVE);
-        box_result(out_slice, &comp.ret_kind)
+        box_result(out_slice, &comp.ret_kind, &comp.big_consts)
     } else {
         finish_non_ok_exit(cf, status, Some(&counters), orig_vc)
     }
@@ -2156,6 +2228,7 @@ mod tests {
             unit,
             sig,
             ret_kind: RetKind::Scalar(ValType::I64),
+            big_consts: Box::new([]),
             has_safepoint: false,
             epoch_checks,
             guards_in_loop: 0,
