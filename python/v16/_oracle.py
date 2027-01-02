@@ -73,21 +73,32 @@ def _all_exact_hashable(items: Any) -> bool:
     return True
 
 
-def _exact_set_counts(items: tuple[Any, ...]) -> dict[tuple[int, Any], int] | None:
-    counts: dict[tuple[int, Any], int] = {}
+def _exact_scalar_key(x: Any) -> tuple[Any, ...] | None:
+    tx = type(x)
+    if tx is float:
+        return (2, _NAN_KEY if math.isnan(x) else struct.pack("!d", x))
+    if tx is int:
+        return (0, x)
+    if tx is bool:
+        return (1, x)
+    if tx is str:
+        return (3, x)
+    if tx is bytes:
+        return (4, x)
+    if x is None:
+        return (5, None)
+    if tx is complex:
+        r_key = _NAN_KEY if math.isnan(x.real) else struct.pack("!d", x.real)
+        i_key = _NAN_KEY if math.isnan(x.imag) else struct.pack("!d", x.imag)
+        return (6, r_key, i_key)
+    return None
+
+
+def _exact_set_counts(items: tuple[Any, ...]) -> dict[tuple[Any, ...], int] | None:
+    counts: dict[tuple[Any, ...], int] = {}
     for x in items:
-        tx = type(x)
-        if tx is float:
-            key: tuple[int, Any] = (2, _NAN_KEY if math.isnan(x) else struct.pack("!d", x))
-        elif tx is int:
-            key = (0, x)
-        elif tx is bool:
-            key = (1, x)
-        elif tx is str:
-            key = (3, x)
-        elif tx is bytes:
-            key = (4, x)
-        else:
+        key = _exact_scalar_key(x)
+        if key is None:
             return None
         counts[key] = counts.get(key, 0) + 1
     return counts
@@ -118,26 +129,32 @@ def values_equal(
     if _has_base(exp_ty, bytes):
         return bytes.__eq__(exp, got) is True
     if _has_base(exp_ty, bytearray):
-        return bytearray.__eq__(exp, got) is True
+        seen = {} if _seen is None else _seen
+        e2g, g2e = ({}, {}) if _maps is None else _maps
+        mark = (len(seen), len(e2g), len(g2e))
+        bound = _bind_pair(id(exp), id(got), seen, e2g, g2e)
+        if bound is not None:
+            return bound
+        ok = bytearray.__eq__(exp, got) is True
+        if not ok:
+            _rollback_maps(seen, e2g, g2e, mark)
+        return ok
     if _has_base(exp_ty, tuple) or _has_base(exp_ty, list):
         is_tup = _has_base(exp_ty, tuple)
         seq_len = tuple.__len__ if is_tup else list.__len__
         seq_iter = tuple.__iter__ if is_tup else list.__iter__
-        if seq_len(exp) != seq_len(got):
+        el = seq_len(exp)
+        if el != seq_len(got):
             return False
         seen = {} if _seen is None else _seen
         e2g, g2e = ({}, {}) if _maps is None else _maps
         maps = (e2g, g2e)
         mark = (len(seen), len(e2g), len(g2e))
-        pair = (id(exp), id(got))
-        if is_tup:
-            if pair in seen:
-                return True
-            seen[pair] = None
-        else:
-            bound = _bind_pair(pair[0], pair[1], seen, e2g, g2e)
-            if bound is not None:
-                return bound
+        if is_tup and el == 0:
+            return True
+        bound = _bind_pair(id(exp), id(got), seen, e2g, g2e)
+        if bound is not None:
+            return bound
         ok = all(values_equal(a, b, seen, maps) for a, b in zip(seq_iter(exp), seq_iter(got)))
         if not ok:
             _rollback_maps(seen, e2g, g2e, mark)
@@ -198,7 +215,26 @@ def values_equal(
                 _rollback_maps(seen, e2g, g2e, outer_mark)
             return ok
         unmatched = list(g_items)
+        # Pass 1: lock exact identity / already-bound correspondences before trying arbitrary equal items.
+        e_rem: list[Any] = []
         for item in e_items:
+            item_id = id(item)
+            bound_g = e2g.get(item_id)
+            pref: int | None = None
+            for i, cand in enumerate(unmatched):
+                cid = id(cand)
+                if cid == item_id or (bound_g is not None and cid == bound_g):
+                    pref = i
+                    break
+            if pref is not None:
+                trial_mark = (len(seen), len(e2g), len(g2e))
+                if values_equal(item, unmatched[pref], seen, maps):
+                    unmatched.pop(pref)
+                    continue
+                _rollback_maps(seen, e2g, g2e, trial_mark)
+            e_rem.append(item)
+        # Pass 2: match remaining ambiguous items with full LIFO rollback on rejected trials.
+        for item in e_rem:
             hit: int | None = None
             for i, cand in enumerate(unmatched):
                 trial_mark = (len(seen), len(e2g), len(g2e))
@@ -281,11 +317,14 @@ def fmt_diff_pair(
     got: Any,
     path: str = "$",
     _seen: set[tuple[int, int]] | None = None,
+    _cmp_state: tuple[dict[tuple[int, int], None], tuple[dict[int, int], dict[int, int]]] | None = None,
 ) -> tuple[str, str, str]:
     """Locate the first differing leaf path and format both sides with bounded output."""
     exp_ty = type(exp)
     if exp_ty is type(got):
         seen = set() if _seen is None else _seen
+        cmp_seen, cmp_maps = ({}, ({}, {})) if _cmp_state is None else _cmp_state
+        cmp_state = (cmp_seen, cmp_maps)
         pair = (id(exp), id(got))
         if pair not in seen:
             if _has_base(exp_ty, tuple) or _has_base(exp_ty, list):
@@ -297,8 +336,8 @@ def fmt_diff_pair(
                     return (f"{path}.len", f"{el}", f"{gl}")
                 seen.add(pair)
                 for idx, (a, b) in enumerate(zip(seq_iter(exp), seq_iter(got))):
-                    if not values_equal(a, b):
-                        return fmt_diff_pair(a, b, f"{path}[{idx}]", seen)
+                    if not values_equal(a, b, cmp_seen, cmp_maps):
+                        return fmt_diff_pair(a, b, f"{path}[{idx}]", seen, cmp_state)
                 return (f"{path} (alias/sharing)", fmt_val(exp), fmt_val(got))
             if _has_base(exp_ty, dict):
                 el, gl = dict.__len__(exp), dict.__len__(got)
@@ -306,10 +345,63 @@ def fmt_diff_pair(
                     return (f"{path}.len", f"{el}", f"{gl}")
                 seen.add(pair)
                 for idx, ((ek, ev), (gk, gv)) in enumerate(zip(dict.items(exp), dict.items(got))):
-                    if not values_equal(ek, gk):
-                        return fmt_diff_pair(ek, gk, f"{path}.key[{idx}]", seen)
-                    if not values_equal(ev, gv):
-                        return fmt_diff_pair(ev, gv, f"{path}[{fmt_val(ek)}]", seen)
+                    if not values_equal(ek, gk, cmp_seen, cmp_maps):
+                        return fmt_diff_pair(ek, gk, f"{path}.key[{idx}]", seen, cmp_state)
+                    if not values_equal(ev, gv, cmp_seen, cmp_maps):
+                        return fmt_diff_pair(ev, gv, f"{path}[{fmt_val(ek)}]", seen, cmp_state)
+                return (f"{path} (alias/sharing)", fmt_val(exp), fmt_val(got))
+            if _has_base(exp_ty, set) or _has_base(exp_ty, frozenset):
+                is_set = _has_base(exp_ty, set)
+                s_len = set.__len__ if is_set else frozenset.__len__
+                s_iter = set.__iter__ if is_set else frozenset.__iter__
+                el, gl = s_len(exp), s_len(got)
+                if el != gl:
+                    return (f"{path}.len", f"{el}", f"{gl}")
+                seen.add(pair)
+                e_items, g_items = tuple(s_iter(exp)), tuple(s_iter(got))
+                e_counts = _exact_set_counts(e_items)
+                g_counts = _exact_set_counts(g_items) if e_counts is not None else None
+                if e_counts is not None and g_counts is not None:
+                    e_rem_c = dict(g_counts)
+                    missing: list[str] = []
+                    for x in e_items:
+                        k = _exact_scalar_key(x)
+                        assert k is not None
+                        if e_rem_c.get(k, 0) > 0:
+                            e_rem_c[k] -= 1
+                        elif len(missing) < 4:
+                            missing.append(fmt_val(x))
+                    g_rem_c = dict(e_counts)
+                    extra: list[str] = []
+                    for x in g_items:
+                        k = _exact_scalar_key(x)
+                        assert k is not None
+                        if g_rem_c.get(k, 0) > 0:
+                            g_rem_c[k] -= 1
+                        elif len(extra) < 4:
+                            extra.append(fmt_val(x))
+                    if missing or extra:
+                        return (
+                            f"{path} (set diff)",
+                            f"missing=[{', '.join(missing)}]",
+                            f"extra=[{', '.join(extra)}]",
+                        )
+                else:
+                    unm_g = list(g_items)
+                    missing = []
+                    for item in e_items:
+                        hit = next((i for i, c in enumerate(unm_g) if values_equal(item, c)), None)
+                        if hit is not None:
+                            unm_g.pop(hit)
+                        elif len(missing) < 4:
+                            missing.append(fmt_val(item))
+                    extra = [fmt_val(x) for x in unm_g[:4]]
+                    if missing or extra:
+                        return (
+                            f"{path} (set diff)",
+                            f"missing=[{', '.join(missing)}]",
+                            f"extra=[{', '.join(extra)}]",
+                        )
                 return (f"{path} (alias/sharing)", fmt_val(exp), fmt_val(got))
     return (path, fmt_val(exp), fmt_val(got))
 
