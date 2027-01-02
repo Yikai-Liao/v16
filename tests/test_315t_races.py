@@ -258,6 +258,7 @@ class TestFreeThreadedRaces(unittest.TestCase):
 
     def test_pre_specialized_site_invalidated(self) -> None:
         """Enabling V16 must invalidate pre-specialized CALL_PY_EXACT_ARGS call sites."""
+        _V16.disable()
         mod_name = "_v16_pre_spec_site_mod"
         mod = types.ModuleType(mod_name)
         mod_ns = mod.__dict__
@@ -281,13 +282,25 @@ class TestFreeThreadedRaces(unittest.TestCase):
             # Specialize both call sites in stock CPython before V16 attaches.
             want_pre = caller(3, 4, 30)
             want_post = caller(5, 6, 4)
-            self.assertEqual(want_pre, sum((3 + i) + 4 * 2 + 3 * 3 - (4 + i) for i in range(30)))
+            exp_pre = sum((3 + i) + 4 * 2 + 3 * 3 - (4 + i) for i in range(30))
+            self.assertEqual(
+                want_pre, exp_pre, f"warmup caller(3, 4, 30): got={want_pre} want={exp_pre}"
+            )
+            for name, fn in (("target_a", target_a), ("target_b", target_b)):
+                pre = _V16.inspect(fn)
+                self.assertEqual(
+                    pre["native_ok_returns"], 0, f"pre-enable {name} caller(3, 4, 30): {pre}"
+                )
 
             _V16.enable(warmup=1)
             got = caller(5, 6, 4)
-            self.assertEqual(got, want_post, f"caller(5, 6, 4): got={got} want={want_post}")
-            assert_native_witness(self, _V16.inspect(target_a), min_calls=2, label="target_a")
-            assert_native_witness(self, _V16.inspect(target_b), min_calls=2, label="target_b")
+            self.assertEqual(got, want_post, f"post caller(5, 6, 4): got={got} want={want_post}")
+            assert_native_witness(
+                self, _V16.inspect(target_a), min_calls=2, label="target_a/caller(5, 6, 4)"
+            )
+            assert_native_witness(
+                self, _V16.inspect(target_b), min_calls=2, label="target_b/caller(5, 6, 4)"
+            )
         finally:
             sys.modules.pop(mod_name, None)
 
