@@ -338,12 +338,14 @@ def _check_async_monitoring_interrupt(v16, debug_mod, fn, label, run_n=80_000_00
     )
     assert cut_delta > deopt_delta, (
         f'{label} did not interrupt a native loop via safepoint poll '
-        f'(cutpoint_hits delta={cut_delta}, deopt_exits delta={deopt_delta}, hits={len(hits)})'
+        f'(attempt={attempts}, n={cur_n}, cutpoint_hits delta={cut_delta}, '
+        f'deopt_exits delta={deopt_delta}, hits={len(hits)})'
     )
     assert fb_delta == 1 and nat_delta == 0 and deopt_delta == 0, (
         f'{label} bad safepoint exit accounting '
-        f'(stock_fallbacks delta={fb_delta}, native_ok_returns delta={nat_delta}, '
-        f'deopt_exits delta={deopt_delta}, cutpoint_hits delta={cut_delta})'
+        f'(attempt={attempts}, n={cur_n}, stock_fallbacks delta={fb_delta}, '
+        f'native_ok_returns delta={nat_delta}, deopt_exits delta={deopt_delta}, '
+        f'cutpoint_hits delta={cut_delta})'
     )
     # Verify clean native recovery after monitoring teardown.
     with v16.disabled():

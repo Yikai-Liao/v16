@@ -931,9 +931,12 @@ class TestBenchWorker(unittest.TestCase):
                     controller_line_on_1=True,
                 )
                 self.assertEqual(seen_ctrl, [80_000_000, 160_000_000, 32, 32], f"{label}: seen_ctrl={seen_ctrl!r}")
-            # 3. Early exit followed by bad final accounting still fails on the exact delta error.
+            # 3. Early exit followed by bad final accounting fails with loop, attempt, n, and exact deltas.
             with self.subTest(loop=label, case="early_retry_bad_delta"):
-                with self.assertRaisesRegex(AssertionError, r"stock_fallbacks delta=0.*cutpoint_hits delta=1"):
+                with self.assertRaisesRegex(
+                    AssertionError,
+                    rf"{label}.*attempt=2, n=160000000,.*stock_fallbacks delta=0.*cutpoint_hits delta=1",
+                ):
                     run_case(
                         label,
                         [(False, "miss"), (True, "hit")],
@@ -957,6 +960,21 @@ class TestBenchWorker(unittest.TestCase):
                     [80_000_000, 160_000_000, 320_000_000, 640_000_000],
                     f"{label}: seen_ex={seen_ex!r}",
                 )
+            # 4b. Smaller starting workload stops after 4 attempts (no 5th attempt at 1600).
+            with self.subTest(loop=label, case="exhaust_small_n_limit"):
+                seen_sm: list[int] = []
+                with self.assertRaisesRegex(
+                    AssertionError,
+                    r"attempts=4, n=800, max_n=640000000, alive_at_enable=False",
+                ):
+                    run_case(
+                        label,
+                        [(False, "miss")] * 5,
+                        [snap(3, 0, 0, 0)] * 6,
+                        run_n=100,
+                        out_seen=seen_sm,
+                    )
+                self.assertEqual(seen_sm, [100, 200, 400, 800], f"{label}: seen_sm={seen_sm!r}")
             # 5. Timeout after one early finish identifies loop, attempt 2, n=160000000, and 3s limit.
             with self.subTest(loop=label, case="timeout_attempt_2_diag"):
                 with self.assertRaisesRegex(AssertionError, rf"{label}.*attempt=2, n=160000000, hung > 3s"):
