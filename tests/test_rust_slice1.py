@@ -491,6 +491,8 @@ class TestRustSlice1B(unittest.TestCase):
         self.assertEqual(fn(3), 31)  # type: ignore[operator]
 
         ns["abs"] = abs
+        # First call retires the inlined lambda spec; next call recompiles against builtin abs.
+        self.assertEqual(fn(-7), 8)  # type: ignore[operator]
         self.assertEqual(fn(-7), 8)  # type: ignore[operator]
         info1 = _v16.inspect(fn)
         self.assertIs(info1["compiled"], True)

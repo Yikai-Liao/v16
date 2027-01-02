@@ -307,8 +307,9 @@ int v16_decode_instr(const uint16_t *units, size_t len, size_t *ip, V16DecodedIn
         case COPY:         out->op = V16_OP_COPY; break;
         case SWAP:         out->op = V16_OP_SWAP; break;
         case CALL:         out->op = V16_OP_CALL; break;
-        case BUILD_TUPLE:  out->op = V16_OP_BUILD_TUPLE; break;
-        case RETURN_VALUE: out->op = V16_OP_RETURN_VALUE; break;
+        case BUILD_TUPLE:     out->op = V16_OP_BUILD_TUPLE; break;
+        case UNPACK_SEQUENCE: out->op = V16_OP_UNPACK_SEQUENCE; break;
+        case RETURN_VALUE:    out->op = V16_OP_RETURN_VALUE; break;
         default:           set_op(out, V16_OP_UNSUPPORTED, (uint32_t)op, 0u); break;
     }
     return 1;
