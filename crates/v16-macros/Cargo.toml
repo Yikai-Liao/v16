@@ -16,6 +16,8 @@ syn.workspace = true
 
 [dev-dependencies]
 proc-macro2 = { workspace = true, features = ["span-locations"] }
+serde = "1"
+serde_json = "1"
 syn = { workspace = true, features = ["full", "visit"] }
 
 [lints]

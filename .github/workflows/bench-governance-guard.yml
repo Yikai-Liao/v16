@@ -10,10 +10,11 @@ permissions:
   contents: read
   pull-requests: write
   issues: write
+  statuses: write
 
 concurrency:
   group: bench-governance-guard-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   evaluate:
@@ -51,29 +52,132 @@ jobs:
           from pathlib import Path
 
           scratch = Path(sys.argv[1])
-          endpoint = f"repos/{os.environ['REPO']}/issues/{os.environ['PR_NUMBER']}/labels"
+          repo = os.environ["REPO"]
+          pr_number = os.environ["PR_NUMBER"]
+          base_sha = os.environ["BASE_SHA"]
+          head_sha = os.environ["HEAD_SHA"]
+          endpoint = f"repos/{repo}/issues/{pr_number}/labels"
           label = "trusted-bench-governance"
+          outcome_label = "council-outcome-audited"
+          status_desc = f"v16-gov pr={pr_number} base={base_sha}"
+          status_ctx = {
+              label: f"v16-gov-label/{label}",
+              outcome_label: f"v16-gov-label/{outcome_label}",
+          }
 
-          def label_present():
+          def live_labels():
               pages = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp", endpoint]))
               if not isinstance(pages, list) or not pages or not all(isinstance(page, list) for page in pages):
                   sys.exit("Invalid GitHub label pages")
-              return label in {item["name"] for page in pages for item in page}
+              return {item["name"] for page in pages for item in page}
+
+          def status_entries():
+              pages = json.loads(subprocess.check_output([
+                  "gh", "api", "--paginate", "--slurp", f"repos/{repo}/commits/{head_sha}/statuses",
+              ]))
+              if not isinstance(pages, list) or not pages or not all(isinstance(page, list) for page in pages):
+                  sys.exit("Invalid GitHub commit status pages")
+              return [item for page in pages for item in page]
+
+          def has_receipt(entries, name):
+              ctx = status_ctx[name]
+              for item in entries:
+                  if isinstance(item, dict) and item.get("context") == ctx:
+                      return item.get("state") == "success" and item.get("description") == status_desc
+              return False
+
+          def post_receipt(name, state, desc):
+              subprocess.run(
+                  [
+                      "gh", "api", "-X", "POST", f"repos/{repo}/statuses/{head_sha}",
+                      "-f", f"context={status_ctx[name]}",
+                      "-f", f"state={state}",
+                      "-f", f"description={desc}",
+                  ],
+                  stdout=subprocess.DEVNULL,
+                  check=True,
+              )
 
           action = os.environ["ACTION"]
-          if action == "synchronize" and label_present():
-              subprocess.run(["gh", "api", "-X", "DELETE", f"{endpoint}/{label}"], stdout=subprocess.DEVNULL, check=True)
-              print(f"Removed {label} on synchronize; review the new head before approving again.")
+          event_label = os.environ["EVENT_LABEL"]
+          present = live_labels()
+          if action == "synchronize":
+              for revoke in (label, outcome_label):
+                  if revoke in present:
+                      subprocess.run(["gh", "api", "-X", "DELETE", f"{endpoint}/{revoke}"], stdout=subprocess.DEVNULL, check=True)
+                      post_receipt(revoke, "success", "revoked on synchronize")
+                      print(f"Removed {revoke} on synchronize; review the new head before approving again.")
+          elif action == "unlabeled" and event_label in status_ctx:
+              post_receipt(event_label, "success", "revoked on unlabeled")
           # A pending synchronize run can be replaced. A live PR label alone is not approval
-          # of this SHA; require its own labeled event and the matching fetched head above.
+          # of this SHA; require either its own fresh labeled event or a matching commit-status
+          # receipt recorded for this exact (pr, base_sha, head_sha) tuple.
+          fresh_event = action == "labeled" and os.environ["GITHUB_RUN_ATTEMPT"] == "1"
+          event_is_gov = fresh_event and event_label in status_ctx
+          other_present = event_is_gov and any(n in present and n != event_label for n in status_ctx)
+          entries = status_entries() if other_present else []
           approved = (
-              action == "labeled" and os.environ["EVENT_LABEL"] == label
-              and os.environ["GITHUB_RUN_ATTEMPT"] == "1" and label_present()
+              fresh_event
+              and label in present
+              and (event_label == label or has_receipt(entries, label))
+          )
+          outcome_approved = (
+              fresh_event
+              and outcome_label in present
+              and (event_label == outcome_label or has_receipt(entries, outcome_label))
           )
           approval = "approved" if approved else "unapproved"
+          outcome_approval = "approved" if outcome_approved else "unapproved"
+          merge_tree_proc = subprocess.run([
+              "git", "-C", str(scratch / "repo.git"), "merge-tree", "--write-tree",
+              os.environ["BASE_SHA"], os.environ["HEAD_SHA"],
+          ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+          if merge_tree_proc.returncode != 0 or not merge_tree_proc.stdout.strip():
+              sys.exit(
+                  f"PR conflicts with current main (rc={merge_tree_proc.returncode}); "
+                  "rebase before governance evaluation."
+              )
+          merge_tree_sha = merge_tree_proc.stdout.strip().splitlines()[0].strip()
+          head_sloc_path = scratch / "head_sloc.json"
+          sloc_proc = subprocess.run([
+              sys.executable, "-I", scratch / "repo_guard.py", "--git-dir", scratch / "repo.git",
+              "--measure-git-sloc", "--head", merge_tree_sha,
+          ], stdout=subprocess.PIPE)
+          if sloc_proc.returncode != 0:
+              sys.exit(f"BASE repo_guard --measure-git-sloc failed (rc={sloc_proc.returncode})")
+          head_sloc_path.write_bytes(sloc_proc.stdout)
+          consumer_merged_arg = []
+          br_proc = subprocess.run(
+              ["git", "-C", str(scratch / "repo.git"), "show", f"{os.environ['BASE_SHA']}:bench/ratchet.json"],
+              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+          )
+          if br_proc.returncode == 0:
+              try:
+                  base_rj = json.loads(br_proc.stdout)
+              except json.JSONDecodeError:
+                  base_rj = {}
+              base_grant = base_rj.get("sloc_council") if isinstance(base_rj, dict) else None
+              c_pr = base_grant.get("consumer_pr") if isinstance(base_grant, dict) else None
+              if type(c_pr) is int and c_pr > 0:
+                  c_proc = subprocess.run(
+                      ["gh", "api", f"repos/{os.environ['REPO']}/pulls/{c_pr}"],
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                  )
+                  if c_proc.returncode == 0:
+                      c_meta = json.loads(c_proc.stdout)
+                      if c_meta.get("merged") is False:
+                          consumer_merged_arg = ["--consumer-merged-sha", "unmerged"]
+                      elif c_meta.get("merged") is True and isinstance(c_meta.get("merge_commit_sha"), str) and c_meta["merge_commit_sha"]:
+                          consumer_merged_arg = ["--consumer-merged-sha", c_meta["merge_commit_sha"]]
           proc = subprocess.run([
               sys.executable, "-I", scratch / "repo_guard.py", "--git-dir", scratch / "repo.git", "--check-diff",
-              "--base", os.environ["BASE_SHA"], "--head", os.environ["HEAD_SHA"], "--trusted-governance", approval, "--json",
+              "--base", os.environ["BASE_SHA"], "--head", os.environ["HEAD_SHA"],
+              "--trusted-governance", approval,
+              "--pr-number", os.environ["PR_NUMBER"],
+              "--council-outcome", outcome_approval,
+              "--head-sloc-json", str(head_sloc_path),
+              *consumer_merged_arg,
+              "--json",
           ], stdout=subprocess.PIPE)
           if proc.returncode not in (0, 1):
               sys.exit(f"Check BASE repo_guard version (rc={proc.returncode})")
@@ -89,25 +193,34 @@ jobs:
               or report["ok"] != (report["violations"] == [])
           ):
               sys.exit(f"incompatible BASE repo_guard report (rc={proc.returncode})")
+          # Cancellation order is not event order. Check the live PR before accepting
+          # a result or recording a receipt, including edits that do not move the pull ref.
+          if report["ok"] or event_is_gov:
+              pull = f"repos/{repo}/pulls/{pr_number}"
+              current = json.loads(subprocess.check_output(["gh", "api", pull]))
+              if (
+                  current["base"]["ref"] != "main" or current["base"]["sha"] != base_sha
+                  or current["head"]["sha"] != head_sha
+              ):
+                  sys.exit("PR base or head changed during the BASE check.")
+              if approved or outcome_approved:
+                  # Label additions advance updated_at; compare content/state metadata and live
+                  # labels without rejecting the sibling approval arriving concurrently.
+                  event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())["pull_request"]
+                  changed = any(current[key] != event[key] for key in ("title", "body", "draft", "state"))
+                  cur_labels = {item["name"] for item in current["labels"]}
+                  need_labels = [n for n, ok in ((label, approved), (outcome_label, outcome_approved)) if ok]
+                  if changed or any(n not in cur_labels for n in need_labels):
+                      sys.exit("Approval was revoked or superseded; review the current PR and reapply the label.")
+              if event_is_gov and event_label in present:
+                  post_receipt(event_label, "success", status_desc)
           if not report["ok"]:
               for violation in report["violations"][:25]:
                   print(json.dumps(violation))
-              sys.exit(f"Governance veto. Reapply {label} after reviewing this HEAD for path-only changes; weakening is never waived.")
-          # Cancellation order is not event order. Check the live PR before accepting
-          # a result, including edits that do not move the pull ref.
-          pull = f"repos/{os.environ['REPO']}/pulls/{os.environ['PR_NUMBER']}"
-          current = json.loads(subprocess.check_output(["gh", "api", pull]))
-          if (
-              current["base"]["ref"] != "main" or current["base"]["sha"] != os.environ["BASE_SHA"]
-              or current["head"]["sha"] != os.environ["HEAD_SHA"]
-          ):
-              sys.exit("PR base or head changed during the BASE check.")
-          if approved:
-              # updated_at has only second precision. Compare actual metadata too;
-              # never interpolate PR text into the shell or print it in the logs.
-              event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())["pull_request"]
-              changed = any(current[key] != event[key] for key in ("title", "body", "draft", "state", "updated_at"))
-              if changed or label not in {item["name"] for item in current["labels"]}:
-                  sys.exit("Approval was revoked or superseded; review the current PR and reapply the label.")
-          print(f"BASE governance passed ({approval}) for {os.environ['HEAD_SHA']}")
+              sys.exit(
+                  f"Governance veto. Reapply {label} after reviewing this HEAD for path-only changes, "
+                  f"a Stage-1 council SLOC Grant, or settlement; apply {outcome_label} for a Stage-2 "
+                  "outcome-audited consumer PR; malformed records or weakening are never waived."
+              )
+          print(f"BASE governance passed ({approval}, outcome={outcome_approval}) for {os.environ['HEAD_SHA']}")
           PY

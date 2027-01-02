@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{
@@ -732,22 +733,16 @@ fn audit_rust_source(rel: &str, src: &str) -> FileAudit {
 }
 
 fn ratchet_u64(json: &str, key: &str) -> usize {
-    use TokenTree as TT;
-    let ts: TokenStream = json.parse().expect("lex bench/ratchet.json");
-    let Some(TT::Group(root)) = ts.into_iter().next() else {
-        panic!("bad bench/ratchet.json");
+    let val = parse_json_strict(json).expect("parse bench/ratchet.json");
+    let JsonVal::Object(entries) = val else {
+        panic!("bad bench/ratchet.json root");
     };
-    let tts: Vec<TT> = root.stream().into_iter().collect();
-    let want = format!("\"{key}\"");
-    for w in tts.windows(3) {
-        if let [TT::Literal(k), TT::Punct(c), TT::Literal(v)] = w
-            && k.to_string() == want
-            && c.as_char() == ':'
-        {
-            return v.to_string().parse().expect("ratchet integer");
-        }
-    }
-    panic!("missing `{key}` in bench/ratchet.json");
+    let v = entries
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v)
+        .unwrap_or_else(|| panic!("missing `{key}` in bench/ratchet.json"));
+    json_exact_usize(v, key).expect("ratchet integer")
 }
 
 fn toml_kv<'a>(line: &'a str, key: &str) -> Option<&'a str> {
@@ -1324,21 +1319,6 @@ fn strip_c_comments(src: &str) -> String {
     out
 }
 
-fn walk_ext(dir: &Path, root: &Path, exts: &[&str], out: &mut Vec<(String, PathBuf)>) {
-    for p in sorted_dir(dir) {
-        if p.is_dir() {
-            walk_ext(&p, root, exts, out);
-        } else if p
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| exts.contains(&e))
-        {
-            let rel = p.strip_prefix(root).expect("under root").to_string_lossy();
-            out.push((rel.replace('\\', "/"), p));
-        }
-    }
-}
-
 fn is_strict_cfg_test_attr(attr: &Attribute) -> bool {
     if !matches!(attr.style, AttrStyle::Outer) {
         return false;
@@ -1581,6 +1561,681 @@ fn check_rust_test_names(src: &str, rel: &str) -> Result<Vec<String>, String> {
     Ok(errors)
 }
 
+const CORE_MODULES: &[&str] = &[
+    "v16-codepool",
+    "v16-macros",
+    "v16-ir",
+    "v16-codegen",
+    "v16-py/rust",
+    "v16-py/c_island",
+];
+const ALL_MODULES: &[&str] = &[
+    "v16-codepool",
+    "v16-macros",
+    "v16-ir",
+    "v16-codegen",
+    "v16-py/rust",
+    "v16-py/c_island",
+    "stdlib_math",
+];
+const ALLOWED_C_ISLAND: &[&str] = &["v16_py_island.h", "py315.c"];
+// Strictly monotonic allowlist of existing py315.c functions without direct `_Py`/`->` tokens
+// in their own body (static helpers + hot-cache/public-API wrappers awaiting P1-C Rust migration).
+const GRANDFATHERED_PUBLIC_C_HELPERS: &[&str] = &[
+    "append_dict_values",
+    "box_deopt_slot",
+    "box_hot_scalar",
+    "box_hot_tuple",
+    "current_tstate",
+    "dict_watcher_trampoline",
+    "func_watcher_trampoline",
+    "hot_slot_idx",
+    "map_binop",
+    "set_op",
+    "trampoline_wide",
+    "unbox_bigint_slow",
+    "v16_abi_layout_hash",
+    "v16_dict_key_ascii",
+    "v16_enter_fast",
+    "v16_fn_set_vectorcall",
+    "v16_fn_stock_vectorcall",
+    "v16_hot_bump",
+    "v16_hot_epoch",
+    "v16_hot_init",
+    "v16_register_watchers",
+    "v16_unbox_scalar",
+    "vectorcall_trampoline",
+];
+
+// Strict RFC 8259 decoding via serde_json with a custom visitor that rejects decoded duplicate
+// keys and preserves exact unsigned integer vs float/negative distinction.
+#[derive(Debug)]
+enum JsonVal {
+    Null,
+    Bool,
+    Int(u64),
+    Float,
+    Str(String),
+    Array,
+    Object(Vec<(String, JsonVal)>),
+}
+
+impl<'de> Deserialize<'de> for JsonVal {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StrictVisitor;
+
+        impl<'de> Visitor<'de> for StrictVisitor {
+            type Value = JsonVal;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a strict JSON value")
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(JsonVal::Null)
+            }
+
+            fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(JsonVal::Bool)
+            }
+
+            fn visit_i64<E: de::Error>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(JsonVal::Float)
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(JsonVal::Int(v))
+            }
+
+            fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(JsonVal::Float)
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(JsonVal::Str(v.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(JsonVal::Str(v))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<JsonVal>()?.is_some() {}
+                Ok(JsonVal::Array)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                let mut seen = BTreeSet::new();
+                while let Some((k, v)) = map.next_entry::<String, JsonVal>()? {
+                    if !seen.insert(k.clone()) {
+                        return Err(de::Error::custom(format!(
+                            "anti-magic[ratchet-schema]: duplicate key {k}"
+                        )));
+                    }
+                    entries.push((k, v));
+                }
+                Ok(JsonVal::Object(entries))
+            }
+        }
+
+        deserializer.deserialize_any(StrictVisitor)
+    }
+}
+
+fn parse_json_strict(src: &str) -> Result<JsonVal, String> {
+    serde_json::from_str::<JsonVal>(src).map_err(|e| format!("anti-magic[ratchet-schema]: {e}"))
+}
+
+fn find_json<'a>(entries: &'a [(String, JsonVal)], key: &str) -> Option<&'a JsonVal> {
+    entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn json_exact_usize(val: &JsonVal, ctx: &str) -> Result<usize, String> {
+    match val {
+        JsonVal::Int(n) => usize::try_from(*n)
+            .map_err(|_| format!("anti-magic[ratchet-schema]: bad int {ctx}={n}")),
+        other @ (JsonVal::Null
+        | JsonVal::Bool
+        | JsonVal::Float
+        | JsonVal::Str(_)
+        | JsonVal::Array
+        | JsonVal::Object(_)) => Err(format!(
+            "anti-magic[ratchet-schema]: non-integer {ctx}={other:?}"
+        )),
+    }
+}
+
+fn parse_grant_ceilings(
+    grant_val: &JsonVal,
+    caps: &BTreeMap<String, usize>,
+) -> Result<BTreeMap<String, usize>, String> {
+    if matches!(grant_val, JsonVal::Null) {
+        return Ok(BTreeMap::new());
+    }
+    let JsonVal::Object(entries) = grant_val else {
+        return Err("anti-magic[ratchet-schema]: sloc_council must be null or object".to_string());
+    };
+    match find_json(entries, "stage") {
+        Some(st) if json_exact_usize(st, "sloc_council.stage")? == 1 => {}
+        other => {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: sloc_council stage must be 1, got {other:?}"
+            ));
+        }
+    }
+    let Some(JsonVal::Object(changes)) = find_json(entries, "changes") else {
+        return Err("anti-magic[ratchet-schema]: sloc_council missing changes object".to_string());
+    };
+    if changes.is_empty() {
+        return Err("anti-magic[ratchet-schema]: sloc_council.changes is empty".to_string());
+    }
+    let mut out = BTreeMap::new();
+    for (mod_name, ch_val) in changes {
+        if !ALL_MODULES.contains(&mod_name.as_str()) {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: unknown Grant module {mod_name}"
+            ));
+        }
+        if mod_name == "v16-py/c_island" {
+            return Err(
+                "anti-magic[ratchet-schema]: v16-py/c_island cannot be raised via sloc_council"
+                    .to_string(),
+            );
+        }
+        let JsonVal::Object(ch_entries) = ch_val else {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: changes.{mod_name} must be object"
+            ));
+        };
+        if ch_entries.len() != 2 {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: changes.{mod_name} must have exact keys {{from, to}}"
+            ));
+        }
+        let from_v = find_json(ch_entries, "from").ok_or_else(|| {
+            format!("anti-magic[ratchet-schema]: changes.{mod_name} missing from")
+        })?;
+        let to_v = find_json(ch_entries, "to")
+            .ok_or_else(|| format!("anti-magic[ratchet-schema]: changes.{mod_name} missing to"))?;
+        let c_from = json_exact_usize(from_v, &format!("changes.{mod_name}.from"))?;
+        let c_to = json_exact_usize(to_v, &format!("changes.{mod_name}.to"))?;
+        if c_from != caps[mod_name] || c_to <= c_from {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: changes.{mod_name} bounds {c_from}->{c_to} mismatch base {}",
+                caps[mod_name]
+            ));
+        }
+        out.insert(mod_name.clone(), c_to);
+    }
+    Ok(out)
+}
+
+#[derive(Debug)]
+struct RatchetCaps {
+    caps: BTreeMap<String, usize>,
+    grants: BTreeMap<String, usize>,
+    core_cap: usize,
+    std_cap: usize,
+}
+
+fn ratchet_module_caps(json: &str) -> Result<RatchetCaps, String> {
+    let JsonVal::Object(top) = parse_json_strict(json)? else {
+        return Err("anti-magic[ratchet-schema]: expected root JSON object".to_string());
+    };
+    match find_json(&top, "schema") {
+        Some(JsonVal::Str(v)) if v == "v16.ratchet.v2" => {}
+        other => {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: expected schema=\"v16.ratchet.v2\", got {other:?}"
+            ));
+        }
+    }
+    let Some(JsonVal::Object(mc_entries)) = find_json(&top, "module_caps") else {
+        return Err("anti-magic[ratchet-schema]: missing module_caps object".to_string());
+    };
+    let mut caps: BTreeMap<String, usize> = BTreeMap::new();
+    for (key, val_j) in mc_entries {
+        let val = json_exact_usize(val_j, &format!("module_caps.{key}"))?;
+        caps.insert(key.clone(), val);
+    }
+    let expected: BTreeSet<String> = ALL_MODULES.iter().map(|s| (*s).to_string()).collect();
+    let got: BTreeSet<String> = caps.keys().cloned().collect();
+    if got != expected {
+        return Err(format!(
+            "anti-magic[ratchet-schema]: module_caps keys mismatch: got={got:?} expected={expected:?}"
+        ));
+    }
+    let core_cap: usize = CORE_MODULES.iter().map(|m| caps[*m]).sum();
+    let std_cap = caps["stdlib_math"];
+    if let Some(mc) = find_json(&top, "max_core_sloc") {
+        let got_core = json_exact_usize(mc, "max_core_sloc")?;
+        if got_core != core_cap {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: max_core_sloc {got_core} != sum(CORE) {core_cap}"
+            ));
+        }
+    }
+    if let Some(ms) = find_json(&top, "max_stdlib_sloc") {
+        let got_std = json_exact_usize(ms, "max_stdlib_sloc")?;
+        if got_std != std_cap {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: max_stdlib_sloc {got_std} != stdlib_math {std_cap}"
+            ));
+        }
+    }
+    let grant_caps = match find_json(&top, "sloc_council") {
+        Some(gc) => parse_grant_ceilings(gc, &caps)?,
+        None => BTreeMap::new(),
+    };
+    Ok(RatchetCaps {
+        caps,
+        grants: grant_caps,
+        core_cap,
+        std_cap,
+    })
+}
+
+fn strip_c_comments_and_literals(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        let rest = &b[i..];
+        if rest.starts_with(b"//") {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if rest.starts_with(b"/*") {
+            let mut j = i + 2;
+            while j + 1 < b.len() && !(b[j] == b'*' && b[j + 1] == b'/') {
+                if b[j] == b'\n' {
+                    out.push(b'\n');
+                }
+                j += 1;
+            }
+            out.push(b' ');
+            i = (j + 2).min(b.len());
+        } else if matches!(b[i], b'"' | b'\'') {
+            let q = b[i];
+            let lit_start = i;
+            out.push(q);
+            i += 1;
+            while i < b.len() && b[i] != q {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    if b[i + 1] == b'\n' {
+                        out.push(b'\n');
+                    }
+                    i += 2;
+                } else {
+                    if b[i] == b'\n' {
+                        out.push(b'\n');
+                    }
+                    i += 1;
+                }
+            }
+            // Preserve exact `"C"` solely right after `extern ` so `extern "C"` passes while `"C++"` fails.
+            let is_extern_c_lit = q == b'"'
+                && b.get(lit_start..i.saturating_add(1).min(b.len())) == Some(b"\"C\"")
+                && out[..out.len() - 1]
+                    .trim_ascii_end()
+                    .strip_suffix(b"extern")
+                    .is_some_and(|pre| {
+                        pre.last()
+                            .is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
+                    });
+            if is_extern_c_lit {
+                out.push(b'C');
+            }
+            if i < b.len() {
+                out.push(q);
+                i += 1;
+            }
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).expect("valid utf-8")
+}
+
+fn audit_header_no_fn_bodies(rel: &str, raw: &str, errors: &mut Vec<String>) {
+    let joined = raw.replace("\\\r\n", " ").replace("\\\n", " ");
+    let clean = strip_c_comments_and_literals(&joined);
+    for (idx, line) in clean.lines().enumerate() {
+        let s = line.trim_start();
+        let Some(rest) = s.strip_prefix('#') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(after_def) = rest.strip_prefix("define") else {
+            continue;
+        };
+        if !after_def
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_whitespace())
+        {
+            continue;
+        }
+        let body = after_def.trim_start();
+        let is_fn_like = body
+            .split_once('(')
+            .is_some_and(|(name, _)| !name.is_empty() && !name.contains(char::is_whitespace));
+        let has_stmt_expr = body.contains("({") || body.contains('{');
+        let has_code_stmt = is_fn_like
+            && (body.contains(';')
+                || body
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .any(|w| matches!(w, "return" | "if" | "while" | "for" | "switch" | "do")));
+        if has_stmt_expr || has_code_stmt {
+            errors.push(format!(
+                "c-island[header-body]: {rel}:{}: macro code body forbidden in header",
+                idx + 1
+            ));
+        }
+    }
+    let (mut cur, mut depth) = (String::new(), 0usize);
+    for line in clean.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        for ch in line.chars().chain(['\n']) {
+            match ch {
+                '{' if depth == 0 => {
+                    let d = cur.trim();
+                    if d.is_empty() {
+                        errors.push(format!(
+                            "c-island[header-body]: {rel}: K&R or bare function body forbidden in header"
+                        ));
+                        depth = 1;
+                    } else if d != "extern \"C\"" {
+                        if d.starts_with("extern ") {
+                            errors.push(format!(
+                                "c-island[header-body]: {rel}: only extern \"C\" linkage block allowed: {d}"
+                            ));
+                        } else if d.contains('(') {
+                            errors.push(format!(
+                                "c-island[header-body]: {rel}: function body forbidden in header: {d}"
+                            ));
+                        }
+                        depth = 1;
+                    }
+                    cur.clear();
+                }
+                '{' => depth += 1,
+                '}' if depth > 0 => depth -= 1,
+                '}' => cur.clear(),
+                ';' if depth == 0 => cur.clear(),
+                _ if depth == 0 => cur.push(ch),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn has_py_internal_use(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let dk_prefixes = [
+        b"DK_IS_".as_slice(),
+        b"DK_ENTRIES",
+        b"DK_MASK",
+        b"DK_LOG_SIZE",
+        b"DK_SIZE",
+        b"DK_IXSIZE",
+        b"DK_REFCOUNT",
+        b"DK_KEYS_",
+    ];
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let word_start = i == 0 || !is_id(bytes[i - 1]);
+        if word_start && bytes[i..].starts_with(b"_Py") {
+            let mut j = i + 3;
+            while j < bytes.len() && is_id(bytes[j]) {
+                j += 1;
+            }
+            let mut k = j;
+            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < bytes.len() && matches!(bytes[k], b'(' | b'[' | b'*') {
+                return true;
+            }
+            let pre = body[..i].trim_end();
+            if pre
+                .strip_suffix('(')
+                .is_some_and(|p| p.trim_end().ends_with("sizeof"))
+            {
+                return true;
+            }
+        }
+        if word_start && dk_prefixes.iter().any(|pfx| bytes[i..].starts_with(pfx)) {
+            return true;
+        }
+        if word_start
+            && bytes[i..].starts_with(b"PY_GIL_DISABLED")
+            && !bytes.get(i + 15).copied().is_some_and(is_id)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn audit_public_c_helpers(rel: &str, raw: &str, errors: &mut Vec<String>) {
+    let internal_markers = [
+        "->ob_",
+        "->ma_",
+        "->co_",
+        "->func_",
+        "->vectorcall",
+        "->eval_breaker",
+        "->instr_ptr",
+        "->interp",
+        "->m_ml",
+    ];
+    let stripped = strip_c_comments_and_literals(&raw.replace("\\\r\n", "").replace("\\\n", ""));
+    let clean: String = stripped
+        .lines()
+        .map(|ln| {
+            if ln.trim_start().starts_with('#') {
+                "\n"
+            } else {
+                ln
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let bytes = clean.as_bytes();
+    let mut i = 0usize;
+    let mut funcs: Vec<(String, bool, String)> = Vec::new();
+    let mut defined: BTreeSet<String> = BTreeSet::new();
+    let mut depth = 0usize;
+    let mut stmt_start = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                if depth == 0 {
+                    let header = clean[stmt_start..i].trim();
+                    let body_start = i + 1;
+                    let mut j = body_start;
+                    let mut bd = 1usize;
+                    while j < bytes.len() && bd > 0 {
+                        if bytes[j] == b'{' {
+                            bd += 1;
+                        } else if bytes[j] == b'}' {
+                            bd -= 1;
+                        }
+                        j += 1;
+                    }
+                    if header.is_empty() {
+                        errors.push(format!(
+                            "c-island[public-api-in-c]: {rel}: K&R or bare function body forbidden"
+                        ));
+                    } else if let Some((before, _)) = header.split_once('(')
+                        && !before.contains('=')
+                        && !header.trim_start().starts_with("typedef")
+                    {
+                        let toks: Vec<&str> = before
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .filter(|w| !w.is_empty())
+                            .collect();
+                        if let Some(&name) = toks.last() {
+                            let fn_static = toks[..toks.len() - 1].contains(&"static");
+                            let body = clean[body_start..j.saturating_sub(1)].to_string();
+                            funcs.push((name.to_string(), fn_static, body));
+                            defined.insert(name.to_string());
+                        }
+                    }
+                    i = j;
+                    stmt_start = i;
+                    continue;
+                }
+                depth += 1;
+            }
+            b'}' => depth = depth.saturating_sub(1),
+            b';' if depth == 0 => stmt_start = i + 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    let mut direct: BTreeMap<String, bool> = BTreeMap::new();
+    let mut is_static: BTreeMap<String, bool> = BTreeMap::new();
+    let mut calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (name, fn_static, body) in &funcs {
+        let uses_internal =
+            has_py_internal_use(body) || internal_markers.iter().any(|m| body.contains(m));
+        *direct.entry(name.clone()).or_insert(false) |= uses_internal;
+        let st_slot = is_static.entry(name.clone()).or_insert(true);
+        *st_slot &= *fn_static;
+        let bs = body.as_bytes();
+        let mut p = 0usize;
+        let callee_set = calls.entry(name.clone()).or_default();
+        while p < bs.len() {
+            if bs[p].is_ascii_alphabetic() || bs[p] == b'_' {
+                let start = p;
+                p += 1;
+                while p < bs.len() && (bs[p].is_ascii_alphanumeric() || bs[p] == b'_') {
+                    p += 1;
+                }
+                let mut q = p;
+                while q < bs.len() && bs[q].is_ascii_whitespace() {
+                    q += 1;
+                }
+                if q < bs.len() && bs[q] == b'(' {
+                    let ident = &body[start..p];
+                    if ident != name && defined.contains(ident) {
+                        callee_set.insert(ident.to_string());
+                    }
+                }
+            } else {
+                p += 1;
+            }
+        }
+    }
+    // Pass 1: exported or static function transitively calling a private-ABI helper.
+    let mut priv_fns: BTreeSet<String> = direct
+        .iter()
+        .filter(|&(_, &ok)| ok)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (name, callees) in &calls {
+            if !priv_fns.contains(name) && callees.iter().any(|c| priv_fns.contains(c)) {
+                priv_fns.insert(name.clone());
+                changed = true;
+            }
+        }
+    }
+    // Pass 2: static helpers called by private-ABI code (never uncalled or public-only).
+    let mut static_ok: BTreeSet<String> = BTreeSet::new();
+    changed = true;
+    while changed {
+        changed = false;
+        let allowed: BTreeSet<String> = priv_fns.union(&static_ok).cloned().collect();
+        for caller in &allowed {
+            if let Some(callees) = calls.get(caller) {
+                for callee in callees {
+                    if is_static.get(callee).copied().unwrap_or(false) && !allowed.contains(callee)
+                    {
+                        static_ok.insert(callee.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    for (name, _, _) in &funcs {
+        if !priv_fns.contains(name)
+            && !static_ok.contains(name)
+            && !GRANDFATHERED_PUBLIC_C_HELPERS.contains(&name.as_str())
+        {
+            errors.push(format!(
+                "c-island[public-api-in-c]: {rel}: `{name}` uses only public API; implement in Rust via pyo3-ffi"
+            ));
+        }
+    }
+}
+
+fn audit_c_island_dir(dir: &Path, root: &Path) -> (Vec<String>, usize) {
+    let mut errors = Vec::new();
+    let mut sloc = 0usize;
+    let Ok(rd) = fs::read_dir(dir) else {
+        errors.push(format!(
+            "c-island[whitelist]: cannot read {}",
+            dir.display()
+        ));
+        return (errors, 0);
+    };
+    let mut seen = BTreeSet::new();
+    let mut paths = Vec::new();
+    for entry in rd {
+        let entry = entry.expect("c_island dir entry");
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let ft = fs::symlink_metadata(&path)
+            .expect("c_island metadata")
+            .file_type();
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if ft.is_symlink() || !ft.is_file() {
+            errors.push(format!(
+                "c-island[whitelist]: {rel}: symlinks and subdirectories forbidden"
+            ));
+            continue;
+        }
+        if !ALLOWED_C_ISLAND.contains(&name) {
+            errors.push(format!(
+                "c-island[whitelist]: {rel}: unexpected file (allowed: {ALLOWED_C_ISLAND:?})"
+            ));
+            continue;
+        }
+        seen.insert(name.to_string());
+        paths.push((name.to_string(), rel, path));
+    }
+    paths.sort();
+    for req in ALLOWED_C_ISLAND {
+        if !seen.contains(*req) {
+            errors.push(format!("c-island[whitelist]: missing required file {req}"));
+        }
+    }
+    for (name, rel, path) in paths {
+        let src = fs::read_to_string(path).expect("read c_island file");
+        let clean = strip_c_comments(&src);
+        sloc += clean.lines().filter(|ln| !ln.trim().is_empty()).count();
+        if name == "v16_py_island.h" {
+            audit_header_no_fn_bodies(&rel, &src, &mut errors);
+        } else {
+            audit_public_c_helpers(&rel, &src, &mut errors);
+        }
+    }
+    (errors, sloc)
+}
+
 #[test]
 fn workspace_sloc_and_rust_test_names() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1588,14 +2243,30 @@ fn workspace_sloc_and_rust_test_names() {
         .nth(2)
         .expect("repo root");
     let ratchet = fs::read_to_string(root.join("bench/ratchet.json")).expect("read ratchet.json");
-    let max_core = ratchet_u64(&ratchet, "max_core_sloc");
-    let max_stdlib = ratchet_u64(&ratchet, "max_stdlib_sloc");
+    let mut errors = Vec::new();
+    let RatchetCaps {
+        caps,
+        grants: grant_caps,
+        core_cap: max_core,
+        std_cap: max_stdlib,
+    } = match ratchet_module_caps(&ratchet) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            panic!("{e}");
+        }
+    };
+    let eff_cap = |m: &str| grant_caps.get(m).copied().unwrap_or(caps[m]);
+    let eff_core: usize = CORE_MODULES.iter().map(|m| eff_cap(m)).sum();
+    let eff_std = eff_cap("stdlib_math");
+    let mut mod_sloc: BTreeMap<String, usize> = ALL_MODULES
+        .iter()
+        .map(|m| ((*m).to_string(), 0usize))
+        .collect();
     let mut core_sloc = 0usize;
     let mut stdlib_sloc = 0usize;
     let mut excl_core = 0usize;
     let mut excl_stdlib = 0usize;
     let mut crate_excl: BTreeMap<String, usize> = BTreeMap::new();
-    let mut errors = Vec::new();
 
     for cdir in sorted_dir(&root.join("crates")) {
         if !cdir.is_dir() {
@@ -1606,6 +2277,11 @@ fn workspace_sloc_and_rust_test_names() {
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_string();
+        let rust_mod_key = if cname == "v16-py" {
+            "v16-py/rust".to_string()
+        } else {
+            cname.clone()
+        };
         let mut src_rs = Vec::new();
         walk_rs(&cdir.join("src"), root, &mut src_rs);
         for (rel, path) in src_rs {
@@ -1615,23 +2291,32 @@ fn workspace_sloc_and_rust_test_names() {
                     if is_stdlib_rs(&rel) {
                         stdlib_sloc += prod;
                         excl_stdlib += excl;
+                        *mod_sloc.entry("stdlib_math".to_string()).or_insert(0) += prod;
                     } else {
                         core_sloc += prod;
                         excl_core += excl;
                         *crate_excl.entry(cname.clone()).or_insert(0) += excl;
+                        if mod_sloc.contains_key(&rust_mod_key) {
+                            *mod_sloc.entry(rust_mod_key.clone()).or_insert(0) += prod;
+                        } else {
+                            errors.push(format!(
+                                "anti-magic[module-cap]: unmapped crate {cname} ({rel})"
+                            ));
+                        }
                     }
                 }
                 Err(e) => errors.push(e),
             }
         }
-        let mut c_files = Vec::new();
-        walk_ext(&cdir.join("c_island"), root, &["c", "h"], &mut c_files);
-        for (_rel, path) in c_files {
-            let src = fs::read_to_string(path).expect("read c/h");
-            core_sloc += strip_c_comments(&src)
-                .lines()
-                .filter(|ln| !ln.trim().is_empty())
-                .count();
+        if cname == "v16-py" {
+            let (c_errs, c_sloc) = audit_c_island_dir(&cdir.join("c_island"), root);
+            errors.extend(c_errs);
+            core_sloc += c_sloc;
+            *mod_sloc.entry("v16-py/c_island".to_string()).or_insert(0) += c_sloc;
+        } else if cdir.join("c_island").exists() {
+            errors.push(format!(
+                "c-island[whitelist]: unexpected c_island/ under {cname}"
+            ));
         }
         let mut all_rs = Vec::new();
         walk_rs(&cdir, root, &mut all_rs);
@@ -1643,14 +2328,23 @@ fn workspace_sloc_and_rust_test_names() {
             }
         }
     }
-    if core_sloc > max_core {
+    for m in ALL_MODULES {
+        let used = mod_sloc[*m];
+        let cap = eff_cap(m);
+        if used > cap {
+            errors.push(format!(
+                "anti-magic[module-sloc]: {m} {used} > module_caps[{m}] {cap}"
+            ));
+        }
+    }
+    if core_sloc > eff_core {
         errors.push(format!(
-            "anti-magic[core-sloc]: {core_sloc} > max_core_sloc {max_core}"
+            "anti-magic[core-sloc]: {core_sloc} > derived core cap {eff_core}"
         ));
     }
-    if stdlib_sloc > max_stdlib {
+    if stdlib_sloc > eff_std {
         errors.push(format!(
-            "anti-magic[stdlib-sloc]: {stdlib_sloc} > max_stdlib_sloc {max_stdlib}"
+            "anti-magic[stdlib-sloc]: {stdlib_sloc} > stdlib_math cap {eff_std}"
         ));
     }
     let excl_by_crate = crate_excl
@@ -1658,21 +2352,255 @@ fn workspace_sloc_and_rust_test_names() {
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join(",");
+    let mods_summary = ALL_MODULES
+        .iter()
+        .map(|m| format!("{m}={}/{}", mod_sloc[*m], caps[*m]))
+        .collect::<Vec<_>>()
+        .join(",");
     // Emit authoritative measurement before asserting policy verdicts so `--sloc` keeps exact
-    // production counts even when over `max_core_sloc` / `max_stdlib_sloc`, while skipping
-    // partial totals if any source file failed to parse.
+    // production counts even when over a module cap, while skipping partial totals on parse errors.
     if !errors
         .iter()
         .any(|e| e.starts_with("anti-magic[sloc-parse]"))
     {
         eprintln!(
-            "governance_sloc: core={core_sloc}/{max_core} stdlib={stdlib_sloc}/{max_stdlib} cfg_test_ex={excl_core} core / {excl_stdlib} stdlib crates_excl={excl_by_crate}"
+            "governance_sloc: core={core_sloc}/{max_core} stdlib={stdlib_sloc}/{max_stdlib} cfg_test_ex={excl_core} core / {excl_stdlib} stdlib crates_excl={excl_by_crate} mods={mods_summary}"
         );
     }
     assert!(
         errors.is_empty(),
-        "syn governance violations (core={core_sloc}/{max_core} stdlib={stdlib_sloc}/{max_stdlib} excl={excl_core}/{excl_stdlib}):\n{}",
+        "syn governance violations (core={core_sloc}/{max_core} stdlib={stdlib_sloc}/{max_stdlib} excl={excl_core}/{excl_stdlib} mods={mods_summary}):\n{}",
         errors.join("\n")
+    );
+}
+
+fn expect_rejected<T: std::fmt::Debug>(
+    kind: &str,
+    label: &str,
+    input: &str,
+    result: Result<T, String>,
+) -> Result<(), String> {
+    match result {
+        Err(_) => Ok(()),
+        Ok(val) => Err(format!(
+            "MISS [{kind}/{label}]: expected Err, got Ok({val:?}) input={input:?}"
+        )),
+    }
+}
+
+#[test]
+fn ratchet_v2_and_c_island_rules() {
+    let ok_json = r#"{
+        "schema": "v16.ratchet.v2",
+        "module_caps": {
+            "v16-codepool": 100, "v16-macros": 50, "v16-ir": 200,
+            "v16-codegen": 300, "v16-py/rust": 400, "v16-py/c_island": 50,
+            "stdlib_math": 75
+        },
+        "sloc_council": null,
+        "max_core_sloc": 1100,
+        "max_stdlib_sloc": 75
+    }"#;
+    let RatchetCaps {
+        grants,
+        core_cap,
+        std_cap,
+        ..
+    } = ratchet_module_caps(ok_json).expect("valid v2 ratchet");
+    assert_eq!((core_cap, std_cap, grants.len()), (1100, 75, 0));
+    let grant_json = ok_json.replace(
+        "\"sloc_council\": null",
+        "\"sloc_council\": {\"stage\": 1, \"changes\": {\"v16-ir\": {\"from\": 200, \"to\": 260}}}",
+    );
+    let RatchetCaps { grants: g2, .. } = ratchet_module_caps(&grant_json).expect("valid Grant");
+    assert_eq!(g2.get("v16-ir").copied(), Some(260));
+    let escaped_ok = ok_json
+        .replace("\"v16.ratchet.v2\"", "\"v16.ratchet\\u002ev2\"")
+        .replace("\"v16-ir\"", "\"v16\\u002dir\"")
+        .replace(
+            "\"sloc_council\": null",
+            "\"sloc\\u005fcouncil\": {\"stage\": 1, \"changes\": {\"v16\\u002dir\": {\"from\": 200, \"to\": 260}}}",
+        )
+        + "\n";
+    let RatchetCaps {
+        grants: g_esc,
+        core_cap: c_esc,
+        std_cap: s_esc,
+        ..
+    } = ratchet_module_caps(&escaped_ok).expect("escaped JSON valid");
+    assert_eq!(
+        (c_esc, s_esc, g_esc.get("v16-ir").copied()),
+        (1100, 75, Some(260)),
+        "escaped JSON mismatch: input={escaped_ok:?} got=(core={c_esc}, std={s_esc}, grants={g_esc:?})"
+    );
+    let u_src = "{\"note\": \"\\uD83D\\uDE00\", \"max\\u005fcore_sloc\": 1100}";
+    let u_got = ratchet_u64(u_src, "max_core_sloc");
+    assert_eq!(
+        u_got, 1100,
+        "escaped ratchet_u64 mismatch: input={u_src:?} expected=1100 got={u_got}"
+    );
+    // Isolate JSON decoding from schema validation (LWee2/LWeez): malformed escapes in notes field.
+    for (esc_name, esc_val) in [
+        ("bad_escape", "v16\\qratchet"),
+        ("lone_surrogate", "v16\\uD800"),
+        ("plus_hex_escape", "v16.ratchet\\u+02ev2"),
+        ("minus_hex_escape", "v16.ratchet\\u-02ev2"),
+    ] {
+        let raw_esc = ok_json.replace(
+            "\"sloc_council\": null,",
+            &format!("\"notes\": \"{esc_val}\", \"sloc_council\": null,"),
+        );
+        expect_rejected(
+            "json-decode",
+            esc_name,
+            &raw_esc,
+            parse_json_strict(&raw_esc),
+        )
+        .unwrap_or_else(|m| panic!("{m}"));
+    }
+    for (name, bad) in [
+        ("v1", ok_json.replace("v16.ratchet.v2", "v16.ratchet.v1")),
+        ("core_mismatch", ok_json.replace("1100", "1101")),
+        (
+            "std_mismatch",
+            ok_json.replace("\"max_stdlib_sloc\": 75", "\"max_stdlib_sloc\": 76"),
+        ),
+        ("missing_mod", ok_json.replace("\"v16-macros\": 50,", "")),
+        (
+            "extra_mod",
+            ok_json.replace("\"stdlib_math\": 75", "\"stdlib_math\": 75, \"extra\": 1"),
+        ),
+        ("neg_cap", ok_json.replace("50,", "-1,")),
+        ("neg_zero", ok_json.replace("50,", "-0,")),
+        ("float_cap", ok_json.replace("50,", "50.0,")),
+        ("exp_cap", ok_json.replace("50,", "5e1,")),
+        ("leading_zero", ok_json.replace("50,", "050,")),
+        ("bool_cap", ok_json.replace("50,", "true,")),
+        ("trailing_garbage", format!("{ok_json} extra")),
+        (
+            "dup_top_key",
+            ok_json.replace("\"max_core_sloc\": 1100,", "\"max_core_sloc\": 9999, \"max_core_sloc\": 1100,"),
+        ),
+        (
+            "dup_escaped_key",
+            ok_json.replace("\"max_core_sloc\": 1100,", "\"max\\u005fcore_sloc\": 9999, \"max_core_sloc\": 1100,"),
+        ),
+        (
+            "dup_escaped_mod",
+            ok_json.replace("\"v16-ir\": 200,", "\"v16\\u002dir\": 200, \"v16-ir\": 200,"),
+        ),
+        (
+            "c_island_grant",
+            ok_json.replace(
+                "\"sloc_council\": null",
+                "\"sloc_council\": {\"stage\": 1, \"changes\": {\"v16-py/c_island\": {\"from\": 50, \"to\": 60}}}",
+            ),
+        ),
+    ] {
+        expect_rejected("ratchet", name, &bad, ratchet_module_caps(&bad))
+            .unwrap_or_else(|m| panic!("{m}"));
+    }
+    let sim_ratchet = expect_rejected("ratchet", "sim", ok_json, Ok("accepted"));
+    let sim_ratchet_msg = sim_ratchet.expect_err("simulated ratchet miss must error");
+    assert!(
+        sim_ratchet_msg.contains("v16.ratchet.v2") && sim_ratchet_msg.contains("Ok(\"accepted\")"),
+        "incomplete ratchet miss diagnostic: {sim_ratchet_msg}"
+    );
+    let mut hdr_errs = Vec::new();
+    audit_header_no_fn_bodies(
+        "v16_py_island.h",
+        "#define V16_CAP (UINT64_C(1) << 0)\nextern \"C\" {\nint v16_ok(int x);\nstruct S { int a; };\n}\n",
+        &mut hdr_errs,
+    );
+    assert!(hdr_errs.is_empty(), "unexpected hdr errors: {hdr_errs:?}");
+    for (label, bad_hdr) in [
+        (
+            "inline_fn",
+            "static inline int v16_bad(void) { return 0; }\n",
+        ),
+        (
+            "extern_c_fn",
+            "extern \"C\" int v16_sneaky(void) { return 0; }\n",
+        ),
+        (
+            "stmt_expr_mac",
+            "#define V16_MAC(x) ({ int y = (x); y + 1; })\n",
+        ),
+        ("extern_cpp_fn", "extern \"C++\" {\nint v16_ok(int x);\n}\n"),
+        (
+            "kr_hdr_body",
+            "int v16_kr(void *x);\nint v16_kr(x) void *x; { return 0; }\n",
+        ),
+        ("fn_mac_if", "#define V16_BAD(x) if (x) abort()\n"),
+        ("fn_mac_ret", "#define V16_MAC(x) return (x);\\\n"),
+    ] {
+        let mut e = Vec::new();
+        audit_header_no_fn_bodies("v16_py_island.h", bad_hdr, &mut e);
+        let res = if e.is_empty() {
+            Ok("accepted")
+        } else {
+            Err(e.join("; "))
+        };
+        expect_rejected("header-body", label, bad_hdr, res).unwrap_or_else(|m| panic!("{m}"));
+    }
+    let sim_hdr = expect_rejected("header-body", "sim", "int v16_bad(void) {}", Ok("accepted"));
+    let sim_hdr_msg = sim_hdr.expect_err("simulated header miss must error");
+    assert!(
+        sim_hdr_msg.contains("int v16_bad(void) {}") && sim_hdr_msg.contains("Ok(\"accepted\")"),
+        "incomplete header miss diagnostic: {sim_hdr_msg}"
+    );
+    let mut pub_errs = Vec::new();
+    audit_public_c_helpers(
+        "py315.c",
+        "int v16_hot_epoch(void) { return 0; }\n\
+         int v16_watch_dict(int id, void *d) { return PyDict_Watch(id, d); }\n\
+         int v16_has_int(void *x) { return _PyLong_Sign(x); }\n\
+         int v16_dk_ok(void *k) { return DK_IS_UNICODE(k); }\n\
+         int v16_pure_new(void *x) { return PyList_Size(x); }\n\
+         static int sneaky_pub(void *x) { return PyList_Size(x); }\n\
+         int v16_spoof(void *x) { (void)\"_Py\"; return PyList_Size(x); }\n\
+         int v16_var_spoof(void *x) { int _Py = 0; (void)_Py; return PyList_Size(x); }\n\
+         int v16_sdk_spoof(void) { enum { SDK_VERSION = 1 }; return PyLong_FromLong(SDK_VERSION); }\n\
+         int v16_gil_spoof(void) { int MY_PY_GIL_DISABLED = 1; return MY_PY_GIL_DISABLED; }\n\
+         int v16_kr(x) void *x; { return PyList_Size(x); }\n\
+         int v16_desync(void) { char c = '{'; (void)c; return _Py_X(); }\n\
+         int v16_after(void *x) { return PyList_Size(x); }\n\
+         static int priv_leaf(void) { return _Py_X(); }\n\
+         int v16_wrap_priv(void) { return priv_leaf(); }\n\
+         static int pub_helper(void *x) { return PyList_Size(x); }\n\
+         int v16_wrap_pub(void *x) { return pub_helper(x); }\n\
+         static int used_by_priv(void *x) { return PyList_Size(x); }\n\
+         int v16_priv_caller(void *x) { return _Py_X() + used_by_priv(x); }\n",
+        &mut pub_errs,
+    );
+    for want in [
+        "v16_watch_dict",
+        "v16_pure_new",
+        "sneaky_pub",
+        "v16_spoof",
+        "v16_var_spoof",
+        "v16_sdk_spoof",
+        "v16_gil_spoof",
+        "K&R",
+        "v16_after",
+        "pub_helper",
+        "v16_wrap_pub",
+    ] {
+        assert!(
+            pub_errs.iter().any(|m| m.contains(want)),
+            "missing public-api-in-c hit [{want}]: {pub_errs:?}"
+        );
+    }
+    assert!(
+        !pub_errs.iter().any(|m| m.contains("v16_hot_epoch")
+            || m.contains("v16_has_int")
+            || m.contains("v16_dk_ok")
+            || m.contains("v16_desync")
+            || m.contains("priv_leaf")
+            || m.contains("v16_wrap_priv")
+            || m.contains("used_by_priv")
+            || m.contains("v16_priv_caller")),
+        "unexpected false positive in public-api-in-c: {pub_errs:?}"
     );
 }
 

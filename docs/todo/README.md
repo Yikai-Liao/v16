@@ -31,7 +31,7 @@
 
 - **Production design first:** compare maintained libraries and existing repo paths before building replacements; narrow slice scope rather than substituting weaker algorithms.
 - **Simplify without losing speed:** drop redundant representations/checks only after proving equivalent safety and checking [fast and slow cases](../development/benchmarking.md#coverage-and-speed-floor).
-- **SLOC ceiling shortfalls:** if the production design still exceeds `max_core_sloc` after simplification, bring measured SLOC, retired code, alternatives, and paired perf data to the maintainer before lowering design quality. Note: `tools/repo_guard.py` blocks ceiling increases even with `trusted-bench-governance`, so raising it requires a separate `repo_guard.py` change.
+- **SLOC ceiling shortfalls:** Follow the single-authority SLOC council protocol and `bench/ratchet.json` record schema in [`AGENTS.md`](../../AGENTS.md#iron-laws).
 
 - [x] **Slice 0 / W1 Foundation (Landed on `main`)**: Bench catalog fix, Slice 0 diet, `W1-B` direct-reg dual-ISA + branch fusion + `GHSA-grwg-pjfq-cww7` guard, `W1-C` V8 Maglev `BytecodeAnalysis` + `LoopInfo` pinning, `W1-A` flat-CFG single-enode GVN/LICM + O(N) CFG cleanup, forced-deopt stress gate, and pinned Foundry CI.
 - [ ] **W1.5**: Complete `Yikai-Liao/asmkit` (`cdf4511` already in `Cargo.toml`) upstream patch & `// Ref:` rule in [`AGENTS.md`](../../AGENTS.md).

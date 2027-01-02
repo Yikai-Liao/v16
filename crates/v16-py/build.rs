@@ -10,6 +10,7 @@ const C11_FLAGS: &[&str] = &[
     "-Wextra",
     "-Wmissing-prototypes",
     "-Wstrict-prototypes",
+    "-Wold-style-definition",
     "-Wshadow",
     "-Werror",
 ];
@@ -49,6 +50,72 @@ fn strip_c_comments(src: &str) -> String {
     String::from_utf8(out).expect("valid utf-8")
 }
 
+fn audit_header_macros(path: &Path, raw: &str) {
+    let joined = raw.replace("\\\r\n", " ").replace("\\\n", " ");
+    let clean = strip_c_comments(&joined);
+    for (idx, line) in clean.lines().enumerate() {
+        let s = line.trim_start();
+        let Some(rest) = s.strip_prefix('#') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(after_def) = rest.strip_prefix("define") else {
+            continue;
+        };
+        if !after_def
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_whitespace())
+        {
+            continue;
+        }
+        let body = after_def.trim_start();
+        let is_fn_like = body
+            .split_once('(')
+            .is_some_and(|(name, _)| !name.is_empty() && !name.contains(char::is_whitespace));
+        let has_stmt_expr = body.contains("({") || body.contains('{');
+        let has_code_stmt = is_fn_like
+            && (body.contains(';')
+                || body
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .any(|w| matches!(w, "return" | "if" | "while" | "for" | "switch" | "do")));
+        assert!(
+            !has_stmt_expr && !has_code_stmt,
+            "{}:{}: macro code body forbidden in header",
+            path.display(),
+            idx + 1
+        );
+    }
+}
+
+fn audit_no_kr_defs(path: &Path, clean: &str) {
+    let p = path.display();
+    let (mut cur, mut depth) = (String::new(), 0usize);
+    for line in clean.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        for ch in line.chars().chain(['\n']) {
+            match ch {
+                '{' if depth == 0 => {
+                    let d = cur.trim();
+                    assert!(
+                        !d.is_empty(),
+                        "{p}: K&R or bare function body forbidden in c_island/"
+                    );
+                    if d != "extern \"C\"" {
+                        depth = 1;
+                    }
+                    cur.clear();
+                }
+                '{' => depth += 1,
+                '}' if depth > 0 => depth -= 1,
+                '}' => cur.clear(),
+                ';' if depth == 0 => cur.clear(),
+                _ if depth == 0 => cur.push(ch),
+                _ => {}
+            }
+        }
+    }
+}
+
 fn audit_header_prototypes(path: &Path, clean: &str) {
     let p = path.display();
     let (mut cur, mut depth, mut count) = (String::new(), 0usize, 0usize);
@@ -70,7 +137,19 @@ fn audit_header_prototypes(path: &Path, clean: &str) {
             match ch {
                 '{' if depth == 0 => {
                     let d = cur.trim();
-                    if !(d.starts_with("extern") && d.contains('"')) {
+                    assert!(
+                        !d.is_empty(),
+                        "{p}: K&R or bare function body forbidden in header"
+                    );
+                    if d != "extern \"C\"" {
+                        assert!(
+                            !d.starts_with("extern "),
+                            "{p}: only extern \"C\" linkage block allowed: {d}"
+                        );
+                        assert!(
+                            !d.contains('('),
+                            "{p}: function body forbidden in header: {d}"
+                        );
                         check(d);
                         depth = 1;
                     }
@@ -91,13 +170,33 @@ fn audit_header_prototypes(path: &Path, clean: &str) {
     assert!(count > 0, "{p}: no v16_* prototypes found");
 }
 
-fn audit_c_island(dir: &Path) {
-    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
-        .expect("read c_island/")
-        .filter_map(|e| e.ok().map(|ent| ent.path()))
-        .filter(|p| matches!(p.extension().and_then(|s| s.to_str()), Some("c" | "h")))
-        .collect();
+fn audit_c_island(dir: &Path, allowed_c_name: &str) {
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(dir).expect("read c_island/") {
+        let entry = entry.expect("c_island dir entry");
+        let path = entry.path();
+        let ft = fs::symlink_metadata(&path)
+            .expect("c_island metadata")
+            .file_type();
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        assert!(
+            !ft.is_symlink() && ft.is_file(),
+            "{}: symlinks and subdirectories forbidden in c_island/",
+            path.display()
+        );
+        assert!(
+            name == "v16_py_island.h" || name == allowed_c_name,
+            "{}: unexpected file in c_island/ (allowed: v16_py_island.h, {allowed_c_name})",
+            path.display()
+        );
+        entries.push(path);
+    }
     entries.sort();
+    assert!(
+        entries.len() == 2,
+        "c_island/ must contain exactly v16_py_island.h and {allowed_c_name}, found {}",
+        entries.len()
+    );
 
     for path in entries {
         let p = path.display();
@@ -127,7 +226,10 @@ fn audit_c_island(dir: &Path) {
             assert!(!bad_minor, "{p}:{ln}: conditional PY_MINOR_VERSION");
         }
         if is_hdr {
+            audit_header_macros(&path, &raw);
             audit_header_prototypes(&path, &clean);
+        } else {
+            audit_no_kr_defs(&path, &clean);
         }
     }
 }
@@ -140,8 +242,9 @@ fn main() {
         (3, 15) => "c_island/py315.c",
         (maj, min) => panic!("unsupported CPython {maj}.{min}; V16 c_island supports: 3.15"),
     };
+    let allowed_c_name = island_c.strip_prefix("c_island/").expect("c_island prefix");
     println!("cargo:rerun-if-env-changed=PYO3_PYTHON");
-    audit_c_island(Path::new("c_island"));
+    audit_c_island(Path::new("c_island"), allowed_c_name);
 
     let py = cfg.executable().expect("pyo3-build-config Python missing");
     let script = "import sysconfig; print(sysconfig.get_path('include'))";

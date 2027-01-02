@@ -55,6 +55,7 @@ class LandResult:
     base_sha: str
     head_sha: str
     pushed: bool
+    pending_audit: bool = False
 
 
 def _is_system_tmp(path_str: str) -> bool:
@@ -142,6 +143,9 @@ def _check_base_authority_diff(
     allow_trusted_governance: bool,
     scratch: Path,
     git_env: dict[str, str] | None = None,
+    pr_number: int | None = None,
+    council_outcome_head: str | None = None,
+    consumer_merged_sha: str | None = None,
 ) -> dict[str, object]:
     if _git_capture(wt, "cat-file", "-t", f"{base_sha}:tools/repo_guard.py", env=git_env) != "blob":
         raise LandQueueError(f"base {base_sha[:12]}:tools/repo_guard.py is not a regular blob")
@@ -151,13 +155,67 @@ def _check_base_authority_diff(
     clean_env.pop("PYTHONSTARTUP", None)
     clean_env["TMPDIR"] = str(scratch)
     approval = "approved" if allow_trusted_governance else "unapproved"
+    stage2_requested = pr_number is not None or council_outcome_head is not None or consumer_merged_sha is not None
+    supports_stage2 = b"--council-outcome" in guard_bytes
+    supports_cm = b"--consumer-merged-sha" in guard_bytes
+    if stage2_requested and not supports_stage2:
+        raise LandQueueError(
+            f"[base-guard-too-old] base {base_sha[:12]}:tools/repo_guard.py lacks --council-outcome for Stage-2 check"
+        )
+    if consumer_merged_sha is not None and not supports_cm:
+        raise LandQueueError(
+            f"[base-guard-too-old] base {base_sha[:12]}:tools/repo_guard.py lacks --consumer-merged-sha"
+        )
+    resolved_cm = consumer_merged_sha
+    if resolved_cm is None and supports_cm:
+        br = _git_run(wt, "show", f"{base_sha}:bench/ratchet.json", env=git_env)
+        hr = _git_run(wt, "show", f"{head_sha}:bench/ratchet.json", env=git_env)
+        if br.returncode == 0 and hr.returncode == 0:
+            try:
+                bj, hj = json.loads(br.stdout), json.loads(hr.stdout)
+            except json.JSONDecodeError:
+                bj, hj = {}, {}
+            bg = bj.get("sloc_council") if isinstance(bj, dict) else None
+            c_pr = bg.get("consumer_pr") if isinstance(bg, dict) else None
+            if isinstance(hj, dict) and hj.get("sloc_council") is None and type(c_pr) is int and c_pr > 0:
+                try:
+                    gh_p = subprocess.run(
+                        ["gh", "pr", "view", str(c_pr), "--json", "state,mergedAt,mergeCommit"],
+                        cwd=str(wt), env=clean_env, capture_output=True, text=True, check=False,
+                    )
+                except OSError:
+                    gh_p = None
+                if gh_p is not None and gh_p.returncode == 0:
+                    try:
+                        meta = json.loads(gh_p.stdout)
+                    except json.JSONDecodeError:
+                        meta = {}
+                    if isinstance(meta, dict):
+                        state = meta.get("state")
+                        merged_at = meta.get("mergedAt")
+                        mc = meta.get("mergeCommit")
+                        oid = mc.get("oid") if isinstance(mc, dict) else None
+                        if state == "MERGED" and isinstance(merged_at, str) and merged_at:
+                            if isinstance(oid, str) and oid:
+                                resolved_cm = oid
+                        elif state in ("OPEN", "CLOSED") and not merged_at:
+                            resolved_cm = "unmerged"
+    outcome_ok = bool(council_outcome_head) and head_sha == council_outcome_head
+    outcome_arg = "approved" if outcome_ok else "unapproved"
     with tempfile.TemporaryDirectory(prefix="v16_base_guard_", dir=str(scratch)) as tmp_dir:
         guard_file = Path(tmp_dir) / "repo_guard.py"
         guard_file.write_bytes(guard_bytes)
         cmd = [
             sys.executable, "-I", str(guard_file), "--git-dir", str(wt), "--check-diff",
-            "--base", base_sha, "--head", head_sha, "--trusted-governance", approval, "--json",
+            "--base", base_sha, "--head", head_sha, "--trusted-governance", approval,
         ]
+        if supports_stage2:
+            cmd.extend(["--council-outcome", outcome_arg])
+        if pr_number is not None:
+            cmd.extend(["--pr-number", str(pr_number)])
+        if resolved_cm is not None and supports_cm:
+            cmd.extend(["--consumer-merged-sha", resolved_cm])
+        cmd.append("--json")
         proc = subprocess.run(cmd, env=clean_env, capture_output=True, text=True, check=False)
     if proc.returncode not in (0, 1) or not proc.stdout.strip():
         raise LandQueueError(f"check BASE repo_guard version (rc={proc.returncode}): {proc.stderr.strip()}")
@@ -174,7 +232,9 @@ def _check_base_authority_diff(
     ):
         raise LandQueueError(f"incompatible BASE repo_guard report (rc={proc.returncode}): {report!r}")
     if not report["ok"]:
-        raise LandQueueError(f"[base-authority-governance] {wt} failed diff guard against {base_sha[:12]}: {report['violations']}")
+        err = LandQueueError(f"[base-authority-governance] {wt} failed diff guard against {base_sha[:12]}: {report['violations']}")
+        err.violations = list(report["violations"])  # type: ignore[attr-defined]
+        raise err
     return report
 
 
@@ -215,6 +275,10 @@ def land_one_worktree(
     base_branch: str = "main",
     fetch: bool = True,
     allow_trusted_governance: bool = False,
+    pr_number: int | None = None,
+    council_outcome_head: str | None = None,
+    consumer_merged_sha: str | None = None,
+    push_for_audit: bool = False,
     gate_commands: list[list[str]] | None = None,
     is_custom_or_skipped_gate: bool = False,
     push_pr: bool = False,
@@ -223,6 +287,8 @@ def land_one_worktree(
 ) -> LandResult:
     """Rebase, governance-check, and verify a single candidate worktree (batch_size = 1)."""
     wt = wt.resolve()
+    if push_pr and push_for_audit:
+        raise LandQueueError("[conflicting-push-flags] --push-pr and --push-for-audit are mutually exclusive")
     if push_pr and is_custom_or_skipped_gate:
         raise LandQueueError("[unsafe-publish-flags] --push-pr forbids --skip-bench, --skip-wheel, or --gate-cmd")
     if _common_git_dir(wt) != lock_token.common_git_dir:
@@ -245,10 +311,11 @@ def land_one_worktree(
     lease_key = f"{remote}:{branch}"
     expected_remote_tip = ""
     remote_authorized = False
-    if push_pr or fetch:
+    any_push = push_pr or push_for_audit
+    if any_push or fetch:
         ls_rem = _git_run(wt, "ls-remote", "--heads", remote, f"refs/heads/{branch}", env=git_env)
         if ls_rem.returncode != 0:
-            if push_pr:
+            if any_push:
                 raise LandQueueError(f"git ls-remote failed for {remote}/{branch}: {ls_rem.stderr.strip()}")
         else:
             rem_tips = [ln.split()[0] for ln in ls_rem.stdout.splitlines() if ln.strip()]
@@ -265,10 +332,11 @@ def land_one_worktree(
                     and _git_run(wt, "merge-base", "--is-ancestor", saved["rebased_sha"], orig_sha, env=git_env).returncode == 0
                 ):
                     remote_authorized = True
-            if push_pr and not remote_authorized:
+            if any_push and not remote_authorized:
+                flag_name = "--push-pr" if push_pr else "--push-for-audit"
                 raise LandQueueError(
                     f"[remote-branch-ahead] {remote}/{branch} ({expected_remote_tip[:12]}) is not an ancestor of "
-                    f"local HEAD ({orig_sha[:12]}); integrate remote commits before --push-pr"
+                    f"local HEAD ({orig_sha[:12]}); integrate remote commits before {flag_name}"
                 )
     tracking_ref = f"refs/remotes/{remote}/{base_branch}"
     if fetch:
@@ -291,11 +359,42 @@ def land_one_worktree(
     if remote_authorized and expected_remote_tip:
         _save_lease(lock_token.common_git_dir, lease_key, {"remote_tip": expected_remote_tip, "rebased_sha": rebased_sha})
     scratch_dir = scratch or _scratch_root(wt)
-    _check_base_authority_diff(
-        wt, base_sha, rebased_sha, allow_trusted_governance=allow_trusted_governance, scratch=scratch_dir, git_env=git_env
-    )
+    needs_reaudit = False
+    try:
+        _check_base_authority_diff(
+            wt,
+            base_sha,
+            rebased_sha,
+            allow_trusted_governance=allow_trusted_governance,
+            scratch=scratch_dir,
+            git_env=git_env,
+            pr_number=pr_number,
+            council_outcome_head=council_outcome_head,
+            consumer_merged_sha=consumer_merged_sha,
+        )
+    except LandQueueError as exc:
+        viols = getattr(exc, "violations", None)
+        only_missing_outcome = (
+            isinstance(viols, list)
+            and bool(viols)
+            and all("missing council-outcome-audited Stage-2 approval" in str(v) for v in viols)
+            and rebased_sha != council_outcome_head
+        )
+        if push_for_audit and only_missing_outcome:
+            needs_reaudit = True
+        else:
+            raise
 
     lease_arg = f"--force-with-lease=refs/heads/{branch}:{expected_remote_tip}"
+    if needs_reaudit:
+        run_env = dict(git_env if git_env is not None else os.environ)
+        run_env.pop("PYTHONPATH", None)
+        run_env["TMPDIR"] = str(scratch_dir)
+        _git_capture(wt, "push", lease_arg, remote, f"{rebased_sha}:refs/heads/{branch}", env=git_env)
+        _save_lease(lock_token.common_git_dir, lease_key, None)
+        return LandResult(
+            worktree=str(wt), branch=branch, base_sha=base_sha, head_sha=rebased_sha, pushed=True, pending_audit=True
+        )
 
     run_env = dict(git_env if git_env is not None else os.environ)
     run_env.pop("PYTHONPATH", None)
@@ -479,7 +578,198 @@ def run_self_test(scratch_root: Path | None = None) -> int:
             _expect_queue_err("[remote-branch-ahead]", lambda: land_one_worktree(wt_a, lock_token=tok, gate_commands=noop, push_pr=True, scratch=tmp, git_env=push_env))
             eq("origin/feat/slice-a", _git_capture(wt_a, "ls-remote", "--heads", "origin", "refs/heads/feat/slice-a", env=push_env).split()[0], collab_sha)
             eq("wt_a HEAD", _git_capture(wt_a, "rev-parse", "HEAD", env=push_env), stale_local)
-    return 12
+
+            # Stage-2 consumer Grant integration (matching PR+SHA, wrong PR, missing approval, changed SHA).
+            guard_src = (Path(__file__).resolve().parent / "repo_guard.py").read_text(encoding="utf-8")
+            s2_origin = tmp / "s2_origin.git"
+            subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(s2_origin)], env=push_env, check=True)
+            s2_seed = tmp / "s2_seed"
+            subprocess.run(["git", "clone", "-q", str(s2_origin), str(s2_seed)], env=push_env, check=True)
+            s2_caps = {
+                "v16-codepool": 100, "v16-macros": 50, "v16-ir": 200,
+                "v16-codegen": 300, "v16-py/rust": 350, "v16-py/c_island": 50, "stdlib_math": 75,
+            }
+            s2_base_doc = {
+                "schema": "v16.ratchet.v2", "module_caps": s2_caps, "sloc_council": None,
+                "max_core_sloc": 1050, "max_stdlib_sloc": 75, "max_unsafe_py": 20,
+            }
+            commit_file(s2_seed, "tools/repo_guard.py", guard_src, "seed: guard")
+            commit_file(s2_seed, "policy.toml", 'trusted_files = ["policy.toml", "bench/ratchet.json", "tools/**"]\n', "seed: policy")
+            s2_anc = commit_file(s2_seed, "bench/ratchet.json", json.dumps(s2_base_doc, indent=2) + "\n", "seed: v2 ratchet")
+            s2_grant_doc = dict(s2_base_doc, sloc_council={
+                "stage": 1, "consumer_pr": 42, "base_sha": s2_anc[:12],
+                "changes": {"v16-py/rust": {"from": 350, "to": 450}},
+                "buy_before_build_check": "reused crates",
+                "expected_outcomes": [{"metric": "tier2_geomean", "target": ">=1.2x", "witness": "bench"}],
+                "verdict": "approved", "rationale": "ok", "evidence": ["bench"],
+                "reviewers": [
+                    {"family": "openai", "model": "m1", "verdict": "approved"},
+                    {"family": "anthropic", "model": "m2", "verdict": "approved"},
+                ],
+            })
+            commit_file(s2_seed, "bench/ratchet.json", json.dumps(s2_grant_doc, indent=2) + "\n", "seed: Grant #42")
+            _git_capture(s2_seed, "push", "-q", "origin", "main", env=push_env)
+            s2_wt = tmp / "s2_wt"
+            subprocess.run(["git", "clone", "-q", "-b", "main", str(s2_origin), str(s2_wt)], env=push_env, check=True)
+            _git_capture(s2_wt, "checkout", "-q", "-b", "feat/s2-consumer", env=push_env)
+            s2_sha = commit_file(
+                s2_wt, "crates/v16-py/src/lib.rs",
+                "// SPDX-License-Identifier: MIT\n" + "".join(f"pub const K{i}: u32 = {i};\n" for i in range(410)),
+                "feat: 410-line consumer",
+            )
+            _git_capture(s2_wt, "push", "-q", "origin", "HEAD:refs/heads/feat/s2-consumer", env=push_env)
+            with acquire_queue_lock(s2_wt, non_blocking=True) as s2_tok:
+                res_s2 = land_one_worktree(
+                    s2_wt, lock_token=s2_tok, gate_commands=noop, scratch=tmp, git_env=push_env,
+                    pr_number=42, council_outcome_head=s2_sha,
+                )
+                eq("s2 matching consumer", res_s2.head_sha, s2_sha)
+                _expect_queue_err(
+                    "Grant reserved for PR #42",
+                    lambda: land_one_worktree(
+                        s2_wt, lock_token=s2_tok, gate_commands=noop, scratch=tmp, git_env=push_env,
+                        pr_number=99, council_outcome_head=s2_sha,
+                    ),
+                )
+                _expect_queue_err(
+                    "missing council-outcome-audited",
+                    lambda: land_one_worktree(
+                        s2_wt, lock_token=s2_tok, gate_commands=noop, scratch=tmp, git_env=push_env,
+                        pr_number=42, council_outcome_head=None,
+                    ),
+                )
+                # Advance main so rebase changes SHA -> stale approval fails unless push_for_audit=True.
+                commit_file(s2_seed, "docs/note.md", "advance\n", "docs: advance main")
+                _git_capture(s2_seed, "push", "-q", "origin", "main", env=push_env)
+                _expect_queue_err(
+                    "missing council-outcome-audited",
+                    lambda: land_one_worktree(
+                        s2_wt, lock_token=s2_tok, gate_commands=noop, scratch=tmp, git_env=push_env,
+                        pr_number=42, council_outcome_head=s2_sha,
+                    ),
+                )
+                res_ra = land_one_worktree(
+                    s2_wt, lock_token=s2_tok, gate_commands=noop, scratch=tmp, git_env=push_env,
+                    pr_number=42, council_outcome_head=s2_sha, push_for_audit=True,
+                )
+                eq("s2 push_for_audit pushed", res_ra.pushed, True)
+                eq("s2 push_for_audit pending_audit", res_ra.pending_audit, True)
+                eq("s2 push_for_audit new sha", res_ra.head_sha != s2_sha, True)
+                def assert_grouping(
+                    payload: dict[str, object], *, sha: str, pending: bool
+                ) -> None:
+                    has_landed = isinstance(payload.get("landed"), list)
+                    landed_shas = [r["head_sha"] for r in payload["landed"]] if has_landed else []  # type: ignore[index]
+                    pending_shas = [r["head_sha"] for r in payload.get("pending_audit", [])]  # type: ignore[union-attr]
+                    want_landed, want_pending = ([], [sha]) if pending else ([sha], [])
+                    if (
+                        not has_landed
+                        or landed_shas != want_landed
+                        or pending_shas != want_pending
+                        or (not pending and "pending_audit" in payload)
+                    ):
+                        raise AssertionError(
+                            f"wrong queue output grouping for head_sha={sha} pending_audit={pending}: "
+                            f"expected landed={want_landed} pending_audit={want_pending} "
+                            f"(absent={not pending}), actual={payload!r}"
+                        )
+
+                out_ra = _format_queue_output([res_ra])
+                assert_grouping(out_ra, sha=res_ra.head_sha, pending=True)
+                out_ok = _format_queue_output([res_s2])
+                assert_grouping(out_ok, sha=res_s2.head_sha, pending=False)
+                # Diagnostic self-checks for missing landed/pending keys and misgrouped completed candidate (LWJuL/LWQbP/LWQbS).
+                for bad_label, bad_payload, sha, pend, want_grp in (
+                    ("missing-landed", {"ok": True, "pending_audit": [{"head_sha": res_ra.head_sha}]}, res_ra.head_sha, True, f"landed=[] pending_audit=['{res_ra.head_sha}']"),
+                    ("missing-pending", {"ok": True, "landed": []}, res_ra.head_sha, True, f"landed=[] pending_audit=['{res_ra.head_sha}']"),
+                    (
+                        "completed-in-pending",
+                        {"ok": True, "landed": [], "pending_audit": [{"head_sha": res_s2.head_sha}]},
+                        res_s2.head_sha,
+                        False,
+                        f"landed=['{res_s2.head_sha}'] pending_audit=[]",
+                    ),
+                ):
+                    try:
+                        assert_grouping(bad_payload, sha=sha, pending=pend)
+                    except AssertionError as exc:
+                        msg = str(exc)
+                        if (
+                            sha not in msg
+                            or str(bad_payload) not in msg
+                            or f"pending_audit={pend}" not in msg
+                            or want_grp not in msg
+                        ):
+                            raise AssertionError(
+                                f"incomplete grouping diagnostic [{bad_label}]: missing={want_grp!r} msg={msg!r}"
+                            ) from exc
+                    else:
+                        raise AssertionError(
+                            f"MISS [{bad_label}]: accepted bad payload={bad_payload!r} for head_sha={sha}"
+                        )
+                # Verify remote ref actually moved to the exact rebased SHA (LWBIz).
+                rem_s2 = _git_capture(s2_wt, "ls-remote", "--heads", "origin", "refs/heads/feat/s2-consumer", env=push_env).split()[0]
+                eq("origin/feat/s2-consumer", rem_s2, res_ra.head_sha)
+                # Reject conflicting --push-pr + --push-for-audit (LWBIn).
+                _expect_queue_err(
+                    "[conflicting-push-flags]",
+                    lambda: land_one_worktree(
+                        s2_wt, lock_token=s2_tok, gate_commands=noop, scratch=tmp, git_env=push_env,
+                        pr_number=42, council_outcome_head=s2_sha, push_pr=True, push_for_audit=True,
+                    ),
+                )
+                # Collaborator commit on remote must block --push-for-audit without --push-pr (LWBIf).
+                s2_collab = tmp / "s2_collab"
+                subprocess.run(["git", "clone", "-q", "-b", "feat/s2-consumer", str(s2_origin), str(s2_collab)], env=push_env, check=True)
+                s2_collab_sha = commit_file(s2_collab, "docs/s2_collab.md", "collab\n", "docs: collab on s2")
+                _git_capture(s2_collab, "push", "-q", "origin", "HEAD:refs/heads/feat/s2-consumer", env=push_env)
+                _expect_queue_err(
+                    "[remote-branch-ahead]",
+                    lambda: land_one_worktree(
+                        s2_wt, lock_token=s2_tok, gate_commands=noop, scratch=tmp, git_env=push_env,
+                        pr_number=42, council_outcome_head=s2_sha, push_for_audit=True,
+                    ),
+                )
+                rem_after_block = _git_capture(s2_wt, "ls-remote", "--heads", "origin", "refs/heads/feat/s2-consumer", env=push_env).split()[0]
+                eq("origin/feat/s2-consumer preserved", rem_after_block, s2_collab_sha)
+            # Legacy pre-v2 BASE repo_guard.py compatibility (LWBIr): ordinary passes, Stage-2 fails closed.
+            leg_origin = tmp / "leg_origin.git"
+            subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(leg_origin)], env=push_env, check=True)
+            leg_seed = tmp / "leg_seed"
+            subprocess.run(["git", "clone", "-q", str(leg_origin), str(leg_seed)], env=push_env, check=True)
+            leg_guard = (
+                "import json, sys\n"
+                "if ('--council-' + 'outcome') in sys.argv: raise SystemExit(2)\n"
+                "print(json.dumps({'ok': True, 'violations': [], 'trusted_governance': 'unapproved'}))\n"
+            )
+            commit_file(leg_seed, "tools/repo_guard.py", leg_guard, "seed: legacy guard")
+            _git_capture(leg_seed, "push", "-q", "origin", "main", env=push_env)
+            leg_wt = tmp / "leg_wt"
+            subprocess.run(["git", "clone", "-q", "-b", "main", str(leg_origin), str(leg_wt)], env=push_env, check=True)
+            _git_capture(leg_wt, "checkout", "-q", "-b", "feat/leg", env=push_env)
+            leg_sha = commit_file(leg_wt, "README.md", "ok\n", "docs: ok")
+            with acquire_queue_lock(leg_wt, non_blocking=True) as leg_tok:
+                eq(
+                    "legacy ordinary ok",
+                    land_one_worktree(leg_wt, lock_token=leg_tok, gate_commands=noop, scratch=tmp, git_env=push_env).head_sha,
+                    leg_sha,
+                )
+                _expect_queue_err(
+                    "[base-guard-too-old]",
+                    lambda: land_one_worktree(
+                        leg_wt, lock_token=leg_tok, gate_commands=noop, scratch=tmp, git_env=push_env, pr_number=42,
+                    ),
+                )
+    return 22
+
+
+def _format_queue_output(results: list[LandResult]) -> dict[str, object]:
+    landed = [r.__dict__ for r in results if not r.pending_audit]
+    pending = [r.__dict__ for r in results if r.pending_audit]
+    payload: dict[str, object] = {"ok": True, "landed": landed}
+    if pending:
+        payload["pending_audit"] = pending
+    return payload
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -489,7 +779,27 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base", default="main", help="Protected base branch name (default: main)")
     ap.add_argument("--no-fetch", action="store_true", help="Skip git fetch before rebasing")
     ap.add_argument("--non-blocking", action="store_true", help="Exit immediately with code 75 if queue lock is busy")
-    ap.add_argument("--allow-trusted-governance", action="store_true", help="Waive ONLY [trusted-files] label notices")
+    ap.add_argument(
+        "--allow-trusted-governance",
+        action="store_true",
+        help="Waive [trusted-files] notices and permit council-approved SLOC ratchet raises",
+    )
+    ap.add_argument("--pr-number", type=int, default=None, help="Consumer PR number for Stage-2 Grant checks")
+    ap.add_argument(
+        "--council-outcome-head",
+        default=None,
+        help="Exact 40-hex HEAD SHA approved with council-outcome-audited (revoked if rebase changes SHA)",
+    )
+    ap.add_argument(
+        "--consumer-merged-sha",
+        default=None,
+        help="Verified merge commit SHA for the reserved consumer PR when settling a Grant",
+    )
+    ap.add_argument(
+        "--push-for-audit",
+        action="store_true",
+        help="When rebase invalidates council-outcome-audited, push candidate with lease for fresh Stage-2 re-audit",
+    )
     ap.add_argument("--skip-bench", action="store_true", help="Pass --skip-bench to tools/gate.py --lane pr")
     ap.add_argument("--skip-wheel", action="store_true", help="Skip isolated wheel verification lane")
     ap.add_argument("--gate-cmd", action="append", dest="gate_cmds", help="Override gate command(s) (shlex-split)")
@@ -518,6 +828,10 @@ def main(argv: list[str] | None = None) -> int:
                     base_branch=args.base,
                     fetch=not args.no_fetch,
                     allow_trusted_governance=args.allow_trusted_governance,
+                    pr_number=args.pr_number,
+                    council_outcome_head=args.council_outcome_head,
+                    consumer_merged_sha=args.consumer_merged_sha,
+                    push_for_audit=args.push_for_audit,
                     gate_commands=gate_commands,
                     is_custom_or_skipped_gate=is_custom_or_skipped,
                     push_pr=args.push_pr,
@@ -531,7 +845,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"ERROR: {exc}\n")
         return 1
 
-    print(json.dumps({"ok": True, "landed": [r.__dict__ for r in results]}, indent=2))
+    print(json.dumps(_format_queue_output(results), indent=2))
     return 0
 
 
