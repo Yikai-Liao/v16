@@ -1334,7 +1334,11 @@ class TestContractHonesty(unittest.TestCase):
             try:
                 for _ in range(16):
                     got = loop_probe(32)
-                    self.assertTrue(lo - 1e-9 <= got <= hi + 1e-9, f"mid-call flip got={got}")
+                    self.assertTrue(
+                        lo - 1e-9 <= got <= hi + 1e-9,
+                        f"loop_probe(32) mid-call flip got={got} "
+                        f"outside [{lo - 1e-9}, {hi + 1e-9}]",
+                    )
             finally:
                 stop_flip.set()
                 ft.join(timeout=2.0)
