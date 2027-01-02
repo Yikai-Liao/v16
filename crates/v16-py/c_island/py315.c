@@ -167,7 +167,8 @@ uint64_t v16_abi_layout_hash(void) {
         ABI_F(V16DecodedInstr, obj_const),
         ABI_S(V16FnInfo),
         ABI_F(V16FnInfo, code), ABI_F(V16FnInfo, globals), ABI_F(V16FnInfo, builtins),
-        ABI_F(V16FnInfo, is_plain), ABI_F(V16FnInfo, has_exception_table),
+        ABI_F(V16FnInfo, defaults), ABI_F(V16FnInfo, is_plain),
+        ABI_F(V16FnInfo, has_exception_table), ABI_F(V16FnInfo, has_pos_defaults),
         ABI_S(V16JitRuntime),
         ABI_F(V16JitRuntime, eval_breaker_ptr), ABI_F(V16JitRuntime, clean_eval_breaker),
         ABI_F(V16JitRuntime, libm_table),
@@ -655,45 +656,104 @@ void v16_hot_put(
     atomic_store_explicit(&slot->global_epoch, expected_global_epoch, memory_order_release);
 }
 
-uint32_t v16_enter_wide(
-    PyObject *func, PyObject *const *args, size_t nargs, uint64_t *raw_out, uint8_t *tags_out
+static inline int unbox_scalar_arg(PyObject *arg, uint64_t *raw_out, uint8_t *tag_out) {
+    uint32_t tag = unbox_num_fast(arg, raw_out);
+    if (tag == V16_SCALAR_OTHER) {
+        if (arg == Py_True || arg == Py_False) {
+            *raw_out = (uint64_t)(arg == Py_True);
+            tag = V16_SCALAR_BOOL;
+        } else {
+            return 0;
+        }
+    }
+    *tag_out = (uint8_t)tag;
+    return 1;
+}
+
+static uint32_t enter_fill_args(
+    PyObject *func, PyObject *const *args, size_t nargs, uint64_t *raw_out, uint8_t *tags_out,
+    size_t cap, uint16_t *out_arity
 ) {
-    if (nargs > (size_t)UINT16_MAX) return V16_ENTER_BAD_ARGS;
     if (has_thread_observer(current_tstate())) return V16_ENTER_OBSERVED;
     const PyFunctionObject *fo = (const PyFunctionObject *)func;
+    uint32_t status = V16_ENTER_OK;
+    size_t argcount = 0u;
 #ifdef Py_GIL_DISABLED
-    int plain = 0, arity_ok = 0;
     Py_BEGIN_CRITICAL_SECTION(func);
-    plain = (fo->func_defaults == NULL && fo->func_kwdefaults == NULL && fo->func_closure == NULL);
-    arity_ok = (fo->func_code != NULL &&
-                ((const PyCodeObject *)fo->func_code)->co_argcount == (int)nargs);
-    Py_END_CRITICAL_SECTION();
-    if (!plain) return V16_ENTER_NOT_PLAIN;
-    if (!arity_ok) return V16_ENTER_BAD_ARGS;
-#else
-    if (((uintptr_t)fo->func_defaults | (uintptr_t)fo->func_kwdefaults |
-         (uintptr_t)fo->func_closure) != 0u)
-        return V16_ENTER_NOT_PLAIN;
-    if (fo->func_code == NULL || ((const PyCodeObject *)fo->func_code)->co_argcount != (int)nargs)
-        return V16_ENTER_BAD_ARGS;
 #endif
+    if (fo->func_kwdefaults != NULL || fo->func_closure != NULL) {
+        status = V16_ENTER_NOT_PLAIN;
+    } else if (fo->func_code == NULL) {
+        status = V16_ENTER_BAD_ARGS;
+    } else {
+        const int ac = ((const PyCodeObject *)fo->func_code)->co_argcount;
+        if (ac < 0 || ac > (int)UINT16_MAX) {
+            status = V16_ENTER_BAD_ARGS;
+        } else {
+            argcount = (size_t)ac;
+            PyObject *defs = fo->func_defaults;
+            if (defs == NULL) {
+                if (nargs != argcount) status = V16_ENTER_BAD_ARGS;
+                else if (argcount > cap) status = V16_ENTER_WIDE;
+            } else if (!PyTuple_CheckExact(defs)) {
+                status = V16_ENTER_NOT_PLAIN;
+            } else {
+                const Py_ssize_t ndef_s = PyTuple_GET_SIZE(defs);
+                if (ndef_s < 0 || (size_t)ndef_s > argcount) {
+                    status = V16_ENTER_BAD_ARGS;
+                } else {
+                    const size_t required = argcount - (size_t)ndef_s;
+                    if (nargs < required || nargs > argcount) {
+                        status = V16_ENTER_BAD_ARGS;
+                    } else if (argcount > cap) {
+                        status = V16_ENTER_WIDE;
+                    } else {
+                        const size_t def_start = nargs - required;
+                        for (size_t i = nargs; i < argcount; ++i) {
+                            PyObject *d =
+                                PyTuple_GET_ITEM(defs, (Py_ssize_t)(def_start + (i - nargs)));
+                            if (!unbox_scalar_arg(d, &raw_out[i], &tags_out[i])) {
+                                status = V16_ENTER_BAD_ARGS;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+#ifdef Py_GIL_DISABLED
+    Py_END_CRITICAL_SECTION();
+#endif
+    if (out_arity != NULL) *out_arity = (uint16_t)argcount;
+    if (status != V16_ENTER_OK) return status;
     for (size_t i = 0; i < nargs; ++i) {
-        uint32_t tag = v16_unbox_scalar(args[i], &raw_out[i]);
-        if (tag != V16_SCALAR_I64 && tag != V16_SCALAR_F64 && tag != V16_SCALAR_BOOL)
-            return V16_ENTER_BAD_ARGS;
-        tags_out[i] = (uint8_t)tag;
+        if (!unbox_scalar_arg(args[i], &raw_out[i], &tags_out[i])) return V16_ENTER_BAD_ARGS;
     }
     return V16_ENTER_OK;
 }
 
-uint32_t v16_enter_fast(
-    PyObject *func, PyObject *const *args, size_t nargs, uint64_t raw[8], uint16_t *sig_bits
+uint32_t v16_enter_wide(
+    PyObject *func, PyObject *const *args, size_t nargs, uint64_t *raw_out, uint8_t *tags_out,
+    size_t cap, uint16_t *out_arity
 ) {
+    if (nargs > (size_t)UINT16_MAX) return V16_ENTER_BAD_ARGS;
+    return enter_fill_args(func, args, nargs, raw_out, tags_out, cap, out_arity);
+}
+
+uint32_t v16_enter_fast(
+    PyObject *func, PyObject *const *args, size_t nargs, uint64_t raw[8], uint16_t *sig_bits,
+    uint16_t *out_arity
+) {
+    uint8_t tags[8] = {0};
+    uint16_t arity = 0u;
+    uint32_t status = enter_fill_args(func, args, nargs, raw, tags, 8u, &arity);
+    if (out_arity != NULL) *out_arity = arity;
+    if (status != V16_ENTER_OK) return status;
     uint64_t sig = 0u;
-    if (has_thread_observer(current_tstate())) return V16_ENTER_OBSERVED;
-    uint32_t status = enter_unbox(func, args, nargs, raw, &sig, 8u, 1);
+    for (size_t i = 0; i < (size_t)arity; ++i) sig |= (uint64_t)tags[i] << (2u * i);
     *sig_bits = (uint16_t)sig;
-    return status;
+    return V16_ENTER_OK;
 }
 
 int v16_eval_breaker_snapshot(const uintptr_t **eb_ptr, uint64_t *clean_val) {
@@ -762,17 +822,36 @@ int v16_fn_snapshot(PyObject *fn, V16FnInfo *out) {
     Py_BEGIN_CRITICAL_SECTION(fn);
 #endif
     uint8_t has_exc = 0u;
+    uint8_t has_pos_defaults = 0u;
+    PyObject *defs_ref = NULL;
     if (fo->func_code != NULL && PyCode_Check(fo->func_code)) {
         const PyCodeObject *co = (const PyCodeObject *)fo->func_code;
         has_exc = (co->co_exceptiontable != NULL && PyBytes_Check(co->co_exceptiontable) &&
                    PyBytes_GET_SIZE(co->co_exceptiontable) > 0)
                       ? 1u
                       : 0u;
+        if (fo->func_kwdefaults == NULL && fo->func_closure == NULL &&
+            fo->func_defaults != NULL && PyTuple_CheckExact(fo->func_defaults)) {
+            const Py_ssize_t ndef = PyTuple_GET_SIZE(fo->func_defaults);
+            if (ndef > 0 && co->co_argcount >= 0 && ndef <= (Py_ssize_t)co->co_argcount) {
+                has_pos_defaults = 1u;
+                for (Py_ssize_t i = 0; i < ndef; ++i) {
+                    uint64_t tmp = 0u;
+                    uint8_t tag = 0u;
+                    if (!unbox_scalar_arg(PyTuple_GET_ITEM(fo->func_defaults, i), &tmp, &tag)) {
+                        has_pos_defaults = 0u;
+                        break;
+                    }
+                }
+                if (has_pos_defaults) defs_ref = Py_NewRef(fo->func_defaults);
+            }
+        }
     }
     *out = (V16FnInfo){
         Py_XNewRef(fo->func_code), Py_XNewRef(fo->func_globals), Py_XNewRef(fo->func_builtins),
+        defs_ref,
         (fo->func_defaults == NULL && fo->func_kwdefaults == NULL && fo->func_closure == NULL),
-        has_exc,
+        has_exc, has_pos_defaults,
     };
 #ifdef Py_GIL_DISABLED
     Py_END_CRITICAL_SECTION();

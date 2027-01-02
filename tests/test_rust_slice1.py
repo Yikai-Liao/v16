@@ -1216,5 +1216,144 @@ class TestResumeFrame(unittest.TestCase):
         self.assertEqual(out, [50])
 
 
+class TestPlainDefaultArgs(unittest.TestCase):
+    def setUp(self) -> None:
+        _v16.enable(warmup=1)
+
+    def tearDown(self) -> None:
+        _v16.disable()
+
+    def test_pos_defaults_fill_and_reuse(self) -> None:
+        def scale(x: int, k: int = 3, bias: float = 0.5) -> float:
+            acc = 0.0
+            for i in range(4):
+                acc += (x + i) * k + bias
+            return acc
+
+        def flag_mul(x: int, neg: bool = True) -> int:
+            return -x if neg else x
+
+        for args in ((2,), (2, 5), (2, 5, 1.5), (4,)):
+            _v16.disable()
+            exp = scale(*args)  # type: ignore[arg-type]
+            _v16.enable(warmup=1)
+            self.assertEqual(scale(*args), exp, f"scale{args}")  # type: ignore[arg-type]
+        assert_native_witness(self, _v16.inspect(scale), min_calls=4, label="scale")
+        self.assertEqual(len(_v16.inspect(scale)["entries"]), 1)
+        self.assertTrue(v16.debug.dry_run(scale, (2,), arch="x86_64")["ok"])
+        self.assertEqual(flag_mul(7), -7)
+        self.assertEqual(flag_mul(7, False), 7)
+        assert_native_witness(self, _v16.inspect(flag_mul), min_calls=2, label="flag_mul")
+
+    def test_pos_defaults_wide_and_zero_args(self) -> None:
+        def all_def(a: int = 1, b: float = 2.5, c: bool = True) -> float:
+            return a + b + (10 if c else 0)
+
+        def wide10(
+            a0: int,
+            a1: int,
+            a2: int,
+            a3: int,
+            a4: int,
+            a5: int,
+            a6: int,
+            a7: int = 8,
+            a8: int = 9,
+            a9: int = 10,
+        ) -> int:
+            return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9
+
+        def wide11_from9(
+            a0: int,
+            a1: int,
+            a2: int,
+            a3: int,
+            a4: int,
+            a5: int,
+            a6: int,
+            a7: int,
+            a8: int,
+            a9: int = 10,
+            a10: int = 11,
+        ) -> int:
+            return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10
+
+        self.assertEqual(all_def(), 13.5)
+        self.assertEqual(all_def(2), 14.5)
+        self.assertEqual(all_def(2, 3.5, False), 5.5)
+        assert_native_witness(self, _v16.inspect(all_def), min_calls=3, label="all_def")
+        self.assertEqual(wide10(1, 2, 3, 4, 5, 6, 7), 55)
+        self.assertEqual(wide10(1, 2, 3, 4, 5, 6, 7, 100), 147)
+        assert_native_witness(self, _v16.inspect(wide10), min_calls=2, label="wide10")
+        self.assertEqual(wide11_from9(1, 2, 3, 4, 5, 6, 7, 8, 9), 66)
+        assert_native_witness(self, _v16.inspect(wide11_from9), min_calls=1, label="wide11_from9")
+
+    def test_pos_defaults_errors_and_mutate(self) -> None:
+        def f(a: int, b: int = 10) -> int:
+            return a + b
+
+        self.assertEqual(f(5), 15)
+        assert_native_witness(self, _v16.inspect(f), min_calls=1, label="f")
+        self.assertEqual(f(5, b=20), 25)
+        with self.assertRaises(TypeError):
+            f()  # type: ignore[call-arg]
+        with self.assertRaises(TypeError):
+            f(1, 2, 3)  # type: ignore[call-arg]
+        inv0 = _v16.stats()["watcher_invalidations"]
+        f.__defaults__ = (99,)
+        self.assertEqual(f(5), 104)
+        # INTENTIONALLY_UNCOMPILABLE: invalidated after __defaults__ mutation
+        self.assertFalse(_v16.inspect(f)["compiled"])
+        self.assertGreaterEqual(_v16.stats()["watcher_invalidations"], inv0 + 1)
+
+        def non_scalar_def(a: int, b: object = None) -> int:
+            return a if b is None else a + int(b)  # type: ignore[arg-type]
+
+        def kw_def(a: int, b: int = 3, *, c: int = 5) -> int:
+            return a + b + c
+
+        self.assertEqual(non_scalar_def(7), 7)
+        self.assertFalse(_v16.inspect(non_scalar_def)["compiled"])
+        for _ in range(4):
+            self.assertEqual(non_scalar_def(7), 7)
+        self.assertFalse(_v16.inspect(non_scalar_def)["vectorcall_bound"])
+        self.assertEqual(kw_def(1), 9)
+        self.assertFalse(_v16.inspect(kw_def)["vectorcall_bound"])
+
+    def test_pos_defaults_race_315t(self) -> None:
+        def target(a: int, b: int = 10) -> int:
+            return a + b
+
+        self.assertEqual(target(1), 11)
+        assert_native_witness(self, _v16.inspect(target), min_calls=1, label="target")
+        errors: list[BaseException] = []
+
+        def mutator() -> None:
+            try:
+                for step in range(200):
+                    target.__defaults__ = (20,) if step % 2 == 0 else (10,)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        def caller() -> None:
+            try:
+                for step in range(200):
+                    got = target(step)
+                    if got not in (step + 10, step + 20):
+                        raise AssertionError(f"bad result {got} for step={step}")
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        ts = [threading.Thread(target=mutator), threading.Thread(target=caller)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=15)
+            self.assertFalse(t.is_alive(), "default-arg race thread hung")
+        self.assertEqual(errors, [])
+        # INTENTIONALLY_UNCOMPILABLE: invalidated after __defaults__ mutation storm
+        self.assertFalse(_v16.inspect(target)["compiled"])
+
+
 if __name__ == "__main__":
     unittest.main()

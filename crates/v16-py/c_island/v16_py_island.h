@@ -79,9 +79,10 @@ PyObject *v16_resume_frame(
 );
 
 typedef struct V16FnInfo {
-    PyObject *code, *globals, *builtins;
+    PyObject *code, *globals, *builtins, *defaults;
     int32_t   is_plain;
     uint8_t   has_exception_table;
+    uint8_t   has_pos_defaults;
 } V16FnInfo;
 
 
@@ -107,6 +108,7 @@ typedef struct V16JitRuntime {
 #define V16_ENTER_OBSERVED  1u
 #define V16_ENTER_BAD_ARGS  2u
 #define V16_ENTER_NOT_PLAIN 3u
+#define V16_ENTER_WIDE      4u
 
 #define V16_FUNC_EV_CREATE      0u
 #define V16_FUNC_EV_DESTROY     1u
@@ -145,10 +147,12 @@ void v16_hot_put(
     const uint64_t *fn_epoch, uint64_t expected_epoch, uint64_t expected_global_epoch
 );
 uint32_t v16_enter_fast(
-    PyObject *func, PyObject *const *args, size_t nargs, uint64_t raw[8], uint16_t *sig_bits
+    PyObject *func, PyObject *const *args, size_t nargs, uint64_t raw[8], uint16_t *sig_bits,
+    uint16_t *out_arity
 );
 uint32_t v16_enter_wide(
-    PyObject *func, PyObject *const *args, size_t nargs, uint64_t *raw_out, uint8_t *tags_out
+    PyObject *func, PyObject *const *args, size_t nargs, uint64_t *raw_out, uint8_t *tags_out,
+    size_t cap, uint16_t *out_arity
 );
 int v16_eval_breaker_snapshot(const uintptr_t **eb_ptr, uint64_t *clean_val);
 uint32_t v16_unbox_scalar(PyObject *obj, uint64_t *bits);

@@ -20,6 +20,7 @@ type PyObj = ffi::PyObject;
 
 pub const ENTER_OK: u32 = 0;
 pub const ENTER_OBSERVED: u32 = 1;
+pub const ENTER_WIDE: u32 = 4;
 pub const FUNC_EV_CREATE: u32 = 0;
 pub const FUNC_EV_DESTROY: u32 = 1;
 pub const FUNC_EV_INVALIDATE: u32 = 2;
@@ -166,8 +167,10 @@ abi_struct! {
         code: *mut PyObj,
         globals: *mut PyObj,
         builtins: *mut PyObj,
+        defaults: *mut PyObj,
         is_plain: i32,
         has_exception_table: u8,
+        has_pos_defaults: u8,
     }
 }
 
@@ -241,6 +244,7 @@ unsafe extern "C" {
         n: usize,
         r: *mut u64,
         s: *mut u16,
+        out_arity: *mut u16,
     ) -> u32;
     fn v16_enter_wide(
         f: *mut PyObj,
@@ -248,6 +252,8 @@ unsafe extern "C" {
         n: usize,
         raw: *mut u64,
         tags: *mut u8,
+        cap: usize,
+        out_arity: *mut u16,
     ) -> u32;
     fn v16_eval_breaker_snapshot(eb: *mut *const usize, clean: *mut u64) -> c_int;
     fn v16_unbox_scalar(obj: *mut PyObj, bits: *mut u64) -> u32;
@@ -701,12 +707,24 @@ pub fn eval_breaker_snapshot(_py: Python<'_>) -> Option<(*const usize, usize)> {
 pub fn enter_wide(
     func: *mut PyObj,
     args: *const *mut PyObj,
+    nargs: usize,
     raw: &mut [u64],
     tags: &mut [u8],
+    out_arity: &mut u16,
 ) -> u32 {
     assert_eq!(raw.len(), tags.len());
-    // SAFETY: Caller provides valid `func`, `args`, and equally sized output slices.
-    unsafe { v16_enter_wide(func, args, raw.len(), raw.as_mut_ptr(), tags.as_mut_ptr()) }
+    // SAFETY: Caller provides valid `func`, `args[..nargs]`, and equally sized output buffers.
+    unsafe {
+        v16_enter_wide(
+            func,
+            args,
+            nargs,
+            raw.as_mut_ptr(),
+            tags.as_mut_ptr(),
+            raw.len(),
+            out_arity,
+        )
+    }
 }
 
 #[inline]
@@ -716,9 +734,10 @@ pub fn enter_fast(
     n: usize,
     raw: &mut [u64; 8],
     sig: &mut u16,
+    out_arity: &mut u16,
 ) -> u32 {
-    // SAFETY: Caller passes valid `func` and `args[..nargs]`.
-    unsafe { v16_enter_fast(f, a, n, raw.as_mut_ptr(), sig) }
+    // SAFETY: Caller passes valid `func` and `args[..n]`.
+    unsafe { v16_enter_fast(f, a, n, raw.as_mut_ptr(), sig, out_arity) }
 }
 
 pub fn hot_init(slow: SlowVcFn, libm: *const c_void, hot_exec: HotExecFn) -> VectorcallFn {
@@ -884,8 +903,10 @@ pub struct FnInfo<'py> {
     pub code: Option<Bound<'py, PyAny>>,
     pub globals: Option<Bound<'py, PyAny>>,
     pub builtins: Option<Bound<'py, PyAny>>,
+    pub defaults: Option<Bound<'py, PyAny>>,
     pub is_plain: bool,
     pub has_exception_table: u8,
+    pub has_pos_defaults: bool,
 }
 
 #[inline]
@@ -903,8 +924,10 @@ pub fn fn_info<'py>(py: Python<'py>, func: *mut PyObj) -> Option<FnInfo<'py>> {
             code: Bound::from_owned_ptr_or_opt(py, r.code),
             globals: Bound::from_owned_ptr_or_opt(py, r.globals),
             builtins: Bound::from_owned_ptr_or_opt(py, r.builtins),
+            defaults: Bound::from_owned_ptr_or_opt(py, r.defaults),
             is_plain: r.is_plain != 0,
             has_exception_table: r.has_exception_table,
+            has_pos_defaults: r.has_pos_defaults != 0,
         })
     }
 }
