@@ -1819,12 +1819,13 @@ def _check_guard_unused_locals() -> int:
             expected_desc="non-empty unused locals",
             got_desc=repr(got),
         )
-    ok_helper = ast.parse(
-        "def check_diff(eng_p, bench_p):\n    def show():\n        val = sorted(set(eng_p) | set(bench_p))\n        return val\n    return show()\n"
-    ).body[0]
+    ok_src = "def check_diff(eng_p, bench_p):\n    def show():\n        val = sorted(set(eng_p) | set(bench_p))\n        return val\n    return show()\n"
+    ok_helper = ast.parse(ok_src).body[0]
     ok_got = _find_unused_locals(ok_helper)
     if ok_got:
-        raise AssertionError(f"false positive on helper returning computed value: {ok_got!r}")
+        raise AssertionError(
+            f"false positive on helper returning computed value: src={ok_src!r} expected=[] got={ok_got!r}"
+        )
     print("PASS [guard-unused-locals] -> classify_diff & check_diff clean; unused/shadowed/_-prefixed/nested caught")
     return 3 + len(cases)
 
@@ -1946,7 +1947,9 @@ def _check_sloc_council_diagnostics() -> int:
             if missing:
                 raise AssertionError(f"incomplete miss diagnostic for {label}: missing={missing} msg={msg!r}") from exc
         else:
-            raise AssertionError(f"MISS [miss-diag-self-check/{label}]: helper failed to raise")
+            raise AssertionError(
+                f"MISS [miss-diag-self-check/{label}]: {detail} expected={exp_desc} got={got_desc} (helper failed to raise)"
+            )
     print("PASS [sloc-council-diagnostics] -> stale bounds, dissenting reviewer, and detector-miss inputs exposed")
     return len(bad_cases) + len(miss_cases)
 
