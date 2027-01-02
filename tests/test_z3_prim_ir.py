@@ -69,6 +69,10 @@ def _parse_u64_const(src: str, name: str, label: str) -> int:
     return int(rhs.replace("_", ""), 16)
 
 
+def _expr_names(node: ast.AST) -> frozenset[str]:
+    return frozenset(n.id for n in ast.walk(node) if isinstance(n, ast.Name))
+
+
 def _opaque_compound_asserts(src: str, label: str) -> list[str]:
     tree = ast.parse(src, filename=label)
     hits: list[str] = []
@@ -77,6 +81,68 @@ def _opaque_compound_asserts(src: str, label: str) -> list[str]:
             expr_node = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "expr"), None)
             if isinstance(expr_node, ast.BoolOp):
                 hits.append(f"{label}:{node.lineno}: {node.func.attr}({ast.unparse(expr_node)})")
+    return hits
+
+
+def _unlabeled_param_exc_asserts(src: str, label: str) -> list[str]:
+    tree = ast.parse(src, filename=label)
+    hits: list[str] = []
+
+    def visit(
+        node: ast.AST,
+        loop_scopes: tuple[frozenset[str], ...],
+        subtest_vars: frozenset[str],
+    ) -> None:
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            visit(node.iter, loop_scopes, subtest_vars)
+            inner_scopes = loop_scopes + (_expr_names(node.target),)
+            for stmt in node.body:
+                visit(stmt, inner_scopes, subtest_vars)
+            for stmt in node.orelse:
+                visit(stmt, loop_scopes, subtest_vars)
+            return
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            inner_sub = subtest_vars
+            for item in node.items:
+                ctx = item.context_expr
+                visit(ctx, loop_scopes, subtest_vars)
+                if item.optional_vars is not None:
+                    visit(item.optional_vars, loop_scopes, subtest_vars)
+                if (
+                    isinstance(ctx, ast.Call)
+                    and isinstance(ctx.func, ast.Attribute)
+                    and ctx.func.attr == "subTest"
+                ):
+                    for arg in ctx.args:
+                        inner_sub |= _expr_names(arg)
+                    for kw in ctx.keywords:
+                        if kw.value is not None and not (
+                            isinstance(kw.value, ast.Constant) and kw.value.value in (None, "")
+                        ):
+                            inner_sub |= _expr_names(kw.value)
+            for stmt in node.body:
+                visit(stmt, loop_scopes, inner_sub)
+            return
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("assertRaises", "assertRaisesRegex")
+            and loop_scopes
+        ):
+            msg_kw = next((k.value for k in node.keywords if k.arg == "msg"), None)
+            msg_names = (
+                _expr_names(msg_kw)
+                if msg_kw is not None
+                and not (isinstance(msg_kw, ast.Constant) and msg_kw.value in (None, ""))
+                else frozenset()
+            )
+            covered = msg_names | subtest_vars
+            if not all(covered & scope for scope in loop_scopes):
+                hits.append(f"{label}:{node.lineno}: {node.func.attr} missing loop-row label")
+        for child in ast.iter_child_nodes(node):
+            visit(child, loop_scopes, subtest_vars)
+
+    visit(tree, (), frozenset())
     return hits
 
 
@@ -640,6 +706,52 @@ class TestZ3PrimIrRules(unittest.TestCase):
             '    t.assertEqual((exact_cmp, rounded_cmp), (True, False), f"({lim + 1}, {float(lim)!r}): got=({exact_cmp}, {rounded_cmp})")\n'
         )
         self.assertEqual(_opaque_compound_asserts(ok_src, "ok.py"), [])
+        self.assertEqual(
+            _unlabeled_param_exc_asserts(self_src, "tests/test_z3_prim_ir.py"),
+            [],
+            "unlabeled parameterized exception assert in test_z3_prim_ir.py",
+        )
+        bad_param_src = (
+            "def check(t, rows, modes):\n"
+            "    for item in rows:\n"
+            '        with t.assertRaisesRegex(AssertionError, f"err {item}"):\n'
+            "            pass\n"
+            "    for label in rows:\n"
+            '        with t.assertRaisesRegex(AssertionError, "err", msg="static"):\n'
+            "            pass\n"
+            "    for key in rows:\n"
+            '        with t.assertRaisesRegex(AssertionError, "err", msg=None):\n'
+            "            pass\n"
+            "    for outer in rows:\n"
+            "        for inner in modes:\n"
+            '            with t.assertRaisesRegex(AssertionError, "err", msg=f"{outer}"):\n'
+            "                pass\n"
+        )
+        self.assertEqual(
+            _unlabeled_param_exc_asserts(bad_param_src, "bad_param.py"),
+            [
+                "bad_param.py:3: assertRaisesRegex missing loop-row label",
+                "bad_param.py:6: assertRaisesRegex missing loop-row label",
+                "bad_param.py:9: assertRaisesRegex missing loop-row label",
+                "bad_param.py:13: assertRaisesRegex missing loop-row label",
+            ],
+        )
+        ok_param_src = (
+            "def check(t, rows, modes):\n"
+            "    for item in rows:\n"
+            '        with t.assertRaisesRegex(AssertionError, "err", msg=f"case:{item}"):\n'
+            "            pass\n"
+            "    for label in rows:\n"
+            "        with t.subTest(label=label):\n"
+            '            with t.assertRaisesRegex(AssertionError, "err"):\n'
+            "                pass\n"
+            "    for outer in rows:\n"
+            "        with t.subTest(outer=outer):\n"
+            "            for inner in modes:\n"
+            '                with t.assertRaisesRegex(AssertionError, "err", msg=f"{inner}"):\n'
+            "                    pass\n"
+        )
+        self.assertEqual(_unlabeled_param_exc_asserts(ok_param_src, "ok_param.py"), [])
 
 
 if __name__ == "__main__":
