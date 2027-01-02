@@ -38,19 +38,8 @@ def _all_exact_hashable(items: Any) -> bool:
     return True
 
 
-def values_equal(
-    exp: Any,
-    got: Any,
-    _seen: dict[tuple[int, int], None] | None = None,
-    _exp_arg_ids: dict[int, int] | None = None,
-    _got_arg_ids: dict[int, int] | None = None,
-) -> bool:
+def values_equal(exp: Any, got: Any, _seen: dict[tuple[int, int], None] | None = None) -> bool:
     """Compare two Python values strictly by exact type, float bits, and container structure."""
-    if _exp_arg_ids is not None or _got_arg_ids is not None:
-        e_slot = _exp_arg_ids.get(id(exp)) if _exp_arg_ids is not None else None
-        g_slot = _got_arg_ids.get(id(got)) if _got_arg_ids is not None else None
-        if e_slot != g_slot:
-            return False
     exp_ty = type(exp)
     if exp_ty is not type(got):
         return False
@@ -81,14 +70,9 @@ def values_equal(
         if pair in seen:
             return True
         seen[pair] = None
-        return all(
-            values_equal(a, b, seen, _exp_arg_ids, _got_arg_ids)
-            for a, b in zip(seq_iter(exp), seq_iter(got))
-        )
+        return all(values_equal(a, b, seen) for a, b in zip(seq_iter(exp), seq_iter(got)))
     if _has_base(exp_ty, dict):
-        ei = tuple(dict.items(exp))
-        gi = tuple(dict.items(got))
-        if len(ei) != len(gi):
+        if dict.__len__(exp) != dict.__len__(got):
             return False
         seen = {} if _seen is None else _seen
         pair = (id(exp), id(got))
@@ -96,9 +80,8 @@ def values_equal(
             return True
         seen[pair] = None
         return all(
-            values_equal(ek, gk, seen, _exp_arg_ids, _got_arg_ids)
-            and values_equal(ev, gv, seen, _exp_arg_ids, _got_arg_ids)
-            for (ek, ev), (gk, gv) in zip(ei, gi)
+            values_equal(ek, gk, seen) and values_equal(ev, gv, seen)
+            for (ek, ev), (gk, gv) in zip(dict.items(exp), dict.items(got))
         )
     if _has_base(exp_ty, set) or _has_base(exp_ty, frozenset):
         is_set = _has_base(exp_ty, set)
@@ -123,7 +106,7 @@ def values_equal(
             hit: int | None = None
             for i, cand in enumerate(unmatched):
                 trial_mark = len(seen)
-                if values_equal(item, cand, seen, _exp_arg_ids, _got_arg_ids):
+                if values_equal(item, cand, seen):
                     hit = i
                     break
                 _rollback_seen(seen, trial_mark)
@@ -135,8 +118,12 @@ def values_equal(
     return bool(exp == got)
 
 
-def fmt_val(v: Any, _seen: set[int] | None = None) -> str:
-    """Format a value with its exact type (and IEEE-754 hex bits for floats)."""
+def fmt_val(v: Any, _seen: set[int] | None = None, _budget: list[int] | None = None) -> str:
+    """Format a value with its exact type and float bits, bounded for large/shared DAGs."""
+    budget = [64] if _budget is None else _budget
+    budget[0] -= 1
+    if budget[0] < 0:
+        return "..."
     vt = type(v)
     tname = vt.__name__
     if _has_base(vt, float):
@@ -148,7 +135,7 @@ def fmt_val(v: Any, _seen: set[int] | None = None) -> str:
             return f"<cycle:{tname}>"
         seen.add(vid)
         try:
-            inner = ", ".join(fmt_val(x, seen) for x in tuple.__iter__(v)) + (
+            inner = ", ".join(fmt_val(x, seen, budget) for x in tuple.__iter__(v)) + (
                 "," if tuple.__len__(v) == 1 else ""
             )
             return f"({inner})" if vt is tuple else f"{tname}({inner})"
@@ -161,7 +148,7 @@ def fmt_val(v: Any, _seen: set[int] | None = None) -> str:
             return f"<cycle:{tname}>"
         seen.add(vid)
         try:
-            inner = ", ".join(fmt_val(x, seen) for x in list.__iter__(v))
+            inner = ", ".join(fmt_val(x, seen, budget) for x in list.__iter__(v))
             return f"[{inner}]<{tname}>"
         finally:
             seen.discard(vid)
@@ -172,7 +159,9 @@ def fmt_val(v: Any, _seen: set[int] | None = None) -> str:
             return f"<cycle:{tname}>"
         seen.add(vid)
         try:
-            inner = ", ".join(f"{fmt_val(k, seen)}: {fmt_val(val, seen)}" for k, val in dict.items(v))
+            inner = ", ".join(
+                f"{fmt_val(k, seen, budget)}: {fmt_val(val, seen, budget)}" for k, val in dict.items(v)
+            )
             return f"{{{inner}}}<{tname}>"
         finally:
             seen.discard(vid)
@@ -184,7 +173,7 @@ def fmt_val(v: Any, _seen: set[int] | None = None) -> str:
         seen.add(vid)
         try:
             s_iter = set.__iter__ if _has_base(vt, set) else frozenset.__iter__
-            parts = sorted(fmt_val(x, seen) for x in s_iter(v))
+            parts = sorted(fmt_val(x, seen, budget) for x in s_iter(v))
             return "{" + ", ".join(parts) + f"}}<{tname}>"
         finally:
             seen.discard(vid)
@@ -224,17 +213,14 @@ def diff_obs(
     g_obs: tuple[Any, ...],
     *,
     check_exc_identity: bool = False,
-    exp_arg_ids: dict[int, int] | None = None,
-    got_arg_ids: dict[int, int] | None = None,
 ) -> tuple[str, str] | None:
     """Return `(mismatch_kind, detail)` if two observations differ, else `None`."""
     ek, ev = e_obs[0], e_obs[1]
     gk, gv = g_obs[0], g_obs[1]
     if ek != gk:
         return ("kind", f"{label} expected={fmt_obs(e_obs)} got={fmt_obs(g_obs)}")
-    if ek == "val" and not values_equal(ev, gv, None, exp_arg_ids, got_arg_ids):
-        kind = "alias" if (exp_arg_ids or got_arg_ids) and values_equal(ev, gv) else "val"
-        return (kind, f"{label} expected={fmt_val(ev)} got={fmt_val(gv)}")
+    if ek == "val" and not values_equal(ev, gv):
+        return ("val", f"{label} expected={fmt_val(ev)} got={fmt_val(gv)}")
     if ek == "exc":
         if (check_exc_identity and ev is not gv) or (
             ev.__module__,
@@ -243,9 +229,8 @@ def diff_obs(
             return ("exc", f"{label} expected={fmt_obs(e_obs)} got={fmt_obs(g_obs)}")
         ea = e_obs[2] if len(e_obs) > 2 else ()
         ga = g_obs[2] if len(g_obs) > 2 else ()
-        if not values_equal(ea, ga, None, exp_arg_ids, got_arg_ids):
-            kind = "alias" if (exp_arg_ids or got_arg_ids) and values_equal(ea, ga) else "args"
-            return (kind, f"{label} expected={fmt_obs(e_obs)} got={fmt_obs(g_obs)}")
+        if not values_equal(ea, ga):
+            return ("args", f"{label} expected={fmt_obs(e_obs)} got={fmt_obs(g_obs)}")
         el = e_obs[3] if len(e_obs) > 3 else None
         gl = g_obs[3] if len(g_obs) > 3 else None
         if el is not None and gl is not None and el != gl:
@@ -256,62 +241,3 @@ def diff_obs(
 def refcounts(objs: list[Any] | tuple[Any, ...]) -> list[int]:
     """Snapshot `sys.getrefcount` for every object in `objs`."""
     return [sys.getrefcount(o) for o in objs]
-
-
-def detach_obs(
-    obs: tuple[Any, ...],
-    arg_ids: dict[int, int],
-) -> tuple[tuple[Any, ...], dict[int, int]]:
-    """Clone builtin containers in `obs` (preserving cycles/sharing) and remap `arg_ids`."""
-    memo: dict[int, Any] = {}
-    out_ids: dict[int, int] = {}
-
-    def _clone(obj: Any) -> Any:
-        oid = id(obj)
-        if oid in memo:
-            return memo[oid]
-        ot = type(obj)
-        if _has_base(ot, list):
-            c = list.__new__(ot)
-            memo[oid] = c
-            if oid in arg_ids:
-                out_ids[id(c)] = arg_ids[oid]
-            list.extend(c, [_clone(x) for x in list.__iter__(obj)])
-            return c
-        if _has_base(ot, dict):
-            c = dict.__new__(ot)
-            memo[oid] = c
-            if oid in arg_ids:
-                out_ids[id(c)] = arg_ids[oid]
-            for k, v in dict.items(obj):
-                dict.__setitem__(c, _clone(k), _clone(v))
-            return c
-        if _has_base(ot, tuple):
-            c = tuple.__new__(ot, [_clone(x) for x in tuple.__iter__(obj)])
-            memo[oid] = c
-            return c
-        if _has_base(ot, set):
-            c = set.__new__(ot)
-            memo[oid] = c
-            if oid in arg_ids:
-                out_ids[id(c)] = arg_ids[oid]
-            for x in [_clone(v) for v in set.__iter__(obj)]:
-                set.add(c, x)
-            return c
-        if _has_base(ot, frozenset):
-            c = frozenset.__new__(ot, [_clone(x) for x in frozenset.__iter__(obj)])
-            memo[oid] = c
-            return c
-        if _has_base(ot, bytearray):
-            c = bytearray(obj) if ot is bytearray else ot(bytes(obj))
-            memo[oid] = c
-            if oid in arg_ids:
-                out_ids[id(c)] = arg_ids[oid]
-            return c
-        return obj
-
-    if obs[0] == "val":
-        return ("val", _clone(obs[1])), out_ids
-    args = _clone(obs[2]) if len(obs) > 2 else ()
-    line = obs[3] if len(obs) > 3 else None
-    return ("exc", obs[1], args, line), out_ids

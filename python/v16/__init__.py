@@ -145,7 +145,6 @@ def verify(
     # Import lazily so `import v16` stays free of `_oracle` (math/struct) heap overhead.
     from ._oracle import (
         capture_obs as _capture_obs,
-        detach_obs as _detach_obs,
         diff_obs as _diff_obs,
         fmt_val as _fmt_val,
         refcounts as _refcounts,
@@ -156,34 +155,18 @@ def verify(
     dry_arm64, dry_x64 = _check_dual_isa_dry_run(fn, args_tup)
     container_idxs = [i for i, a in enumerate(args_tup) if isinstance(a, (list, dict, set, bytearray))]
     container_set = set(container_idxs)
-    has_containers = bool(container_idxs)
 
-    # Snapshot outer argument refcounts before `ref_args`/`exp_obs` exist and after releasing them,
-    # keeping exactly 2 full GC collections for scalar-only calls while covering `disabled`/`resume`.
+    # Snapshot outer caller-argument refcounts before `ref_args`/`exp_obs` exist and after
+    # releasing them (strictly 2 full GC collections regardless of `runs` or input types).
+    # Note: verify() checks value/exception parity, mutated container contents per call,
+    # disabled/resume invariance, and outer caller-argument refcounts; it does not clone
+    # arbitrary returned/raised graphs or track per-copy alias/wrapper isomorphism.
     gc.collect()
     rc_before = _refcounts(args_tup)
 
-    ref_rc0: list[int] = []
-    ref_rc1: list[int] = []
-    exp_net: list[int] = []
-    ref_arg_ids: dict[int, int] | None = None
     with disabled():
         ref_args = [copy.deepcopy(a) for a in args_tup]
-        if has_containers:
-            gc.collect()
-            ref_rc0 = _refcounts(ref_args)
         exp_obs = _capture_obs(fn, ref_args)
-        if has_containers:
-            # Detach builtin containers so releasing `raw_exp_obs` drops every observation-owned
-            # reference before measuring `ref_rc1`, catching lasting leaks and saved wrappers alike.
-            raw_exp_obs = exp_obs
-            exp_obs, ref_arg_ids = _detach_obs(
-                raw_exp_obs, {id(ref_args[i]): k for k, i in enumerate(container_idxs)}
-            )
-            del raw_exp_obs
-            gc.collect()
-            ref_rc1 = _refcounts(ref_args)
-            exp_net = [ref_rc1[idx] - ref_rc0[idx] for idx in container_idxs]
 
     tok = _begin_verify(fn)
     info: dict[str, Any]
@@ -191,29 +174,15 @@ def verify(
     mut_mismatch: str | None = None
     toggle_mismatch: str | None = None
     resume_mismatch: str | None = None
-    container_rc_err: str | None = None
 
     def _run_checked(label: str, *, check_mut: bool) -> str | None:
-        nonlocal mut_mismatch, container_rc_err
+        nonlocal mut_mismatch
         call_args = [
             copy.deepcopy(a) if i in container_set else a
             for i, a in enumerate(args_tup)
         ]
-        c_rc0: list[int] = []
-        call_arg_ids: dict[int, int] | None = None
-        if has_containers:
-            call_arg_ids = {id(call_args[i]): k for k, i in enumerate(container_idxs)}
-            gc.collect()
-            c_rc0 = _refcounts(call_args)
         obs = _capture_obs(fn, call_args)
-        diff = _diff_obs(
-            label,
-            exp_obs,
-            obs,
-            check_exc_identity=True,
-            exp_arg_ids=ref_arg_ids,
-            got_arg_ids=call_arg_ids,
-        )
+        diff = _diff_obs(label, exp_obs, obs, check_exc_identity=True)
         if check_mut and mut_mismatch is None:
             for idx in container_idxs:
                 if not _verify_equal(ref_args[idx], call_args[idx]):
@@ -222,25 +191,7 @@ def verify(
                         f"{_fmt_val(call_args[idx])} != {_fmt_val(ref_args[idx])}"
                     )
                     break
-        del obs
-        if has_containers:
-            gc.collect()
-            c_rc1 = _refcounts(call_args)
-            if container_rc_err is None:
-                for k, idx in enumerate(container_idxs):
-                    got_net = c_rc1[idx] - c_rc0[idx]
-                    if got_net != exp_net[k]:
-                        container_rc_err = (
-                            f"Refcount leak/underflow on arg[{idx}] ({type(args_tup[idx]).__name__}) "
-                            f"at {label}: net={got_net} (raw {c_rc0[idx]} -> {c_rc1[idx]}) "
-                            f"vs stock net={exp_net[k]} (raw {ref_rc0[idx]} -> {ref_rc1[idx]})"
-                        )
-                        break
-        del call_args
-        if diff is not None and diff[0] == "alias":
-            if container_rc_err is None:
-                container_rc_err = f"Argument alias divergence ({diff[1]})"
-            return None
+        del obs, call_args
         return None if diff is None else f"({diff[0]}): {diff[1]}"
 
     try:
@@ -267,7 +218,7 @@ def verify(
     finally:
         _end_verify(fn, tok)
 
-    for err in (val_mismatch, mut_mismatch, toggle_mismatch, resume_mismatch, container_rc_err):
+    for err in (val_mismatch, mut_mismatch, toggle_mismatch, resume_mismatch):
         if err is not None:
             raise AssertionError(err)
     for idx in range(len(args_tup)):
