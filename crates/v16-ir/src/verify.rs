@@ -310,6 +310,7 @@ pub fn guards_in_loops(graph: &PrimGraph) -> u64 {
     visit_loop_blocks(graph, &preds, &idom, |_, node| {
         in_loop[node.index()] = true;
     });
+    let lowered = graph.domain_guards_lowered();
     let is_deopt = |b: BlockId| matches!(graph.blocks[b].term, Terminator::Deopt { .. });
     in_loop
         .iter()
@@ -331,7 +332,7 @@ pub fn guards_in_loops(graph: &PrimGraph) -> u64 {
                     PrimOp::Unary {
                         op: UnaryOp::Math(m),
                         ..
-                    } => !graph.domain_guards_lowered() && !m.is_pure(),
+                    } => !lowered && !m.is_pure(),
                     PrimOp::Binary {
                         op: BinaryOp::Math(m),
                         ..

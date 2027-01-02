@@ -682,9 +682,13 @@ pub fn lower_domain_guards(g: &mut PrimGraph) {
         return;
     }
     let mut const_i64 = SecondaryMap::<ValueId, Option<i64>>::new();
-    for inst in g.insts.values() {
-        if let (PrimOp::Constant { val: K::I64(c) }, Some((v, _))) = (inst.op, inst.result) {
-            const_i64[v] = Some(c);
+    for blk in g.blocks.values() {
+        for &iid in &blk.insts {
+            if let (PrimOp::Constant { val: K::I64(c) }, Some((v, _))) =
+                (g.insts[iid].op, g.insts[iid].result)
+            {
+                const_i64[v] = Some(c);
+            }
         }
     }
     let inf = K::f64(f64::INFINITY);

@@ -2664,6 +2664,45 @@ fn post_opt_sqrt_still_guarded() {
 }
 
 #[test]
+fn dead_const_keeps_div_guard() {
+    for op in [BinaryOp::FloorDiv, BinaryOp::Mod] {
+        let mut g = PrimGraph::new_i64(2);
+        let (e, x) = (g.entry, g.param(g.entry, 0));
+        let two = g.const_i64(e, 2);
+        let q = g.binary(e, op, x, two);
+        g.set_term(e, Terminator::Return(q));
+        // Replace the live constant instruction in-block with a Param reusing `two`'s ValueId.
+        let param_iid = g.insts.push(v16_ir::Inst {
+            op: PrimOp::Param { index: 1 },
+            result: Some((two, ValType::I64)),
+        });
+        g.blocks[e].insts[1] = param_iid;
+        let _ = compile_graph(&g, TargetArch::AArch64)
+            .unwrap_or_else(|e| panic!("{op:?} aarch64 compile failed: {e:?}"));
+        let _ = compile_graph(&g, TargetArch::X86_64)
+            .unwrap_or_else(|e| panic!("{op:?} x86_64 compile failed: {e:?}"));
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            let eb = 0usize;
+            let tbl = LibmTable::default();
+            let rt = JitRuntime {
+                eval_breaker_ptr: &eb,
+                clean_eval_breaker: 0,
+                libm_table: &tbl,
+            };
+            for d in [-1i64, 0] {
+                assert_eq!(
+                    run_host(&g, &[Val::I64(i64::MIN), Val::I64(d)], &rt).0,
+                    STATUS_DEOPT,
+                    "{op:?} MIN, {d} must deopt"
+                );
+            }
+            assert_matches_ref(&g, &[Val::I64(i64::MIN), Val::I64(2)], 16);
+        }
+    }
+}
+
+#[test]
 fn hoist_folded_div_overflow_deopt() {
     for use_fwd in [false, true] {
         let mut g = PrimGraph::new_i64(2);
@@ -2741,12 +2780,15 @@ fn hoist_folded_div_overflow_deopt() {
             })
             .map(|(b, _)| b)
             .collect();
+        let terms: Vec<_> = g.blocks.iter().map(|(b, blk)| (b, &blk.term)).collect();
         let exit_bb = g
             .blocks
             .iter()
             .find(|(_, blk)| matches!(blk.term, Terminator::Return(_)))
             .map(|(b, _)| b)
-            .expect("loop exit return block");
+            .unwrap_or_else(|| {
+                panic!("use_fwd={use_fwd}: missing Return exit block; terms={terms:?}")
+            });
         let hdr_bb = g
             .blocks
             .iter()
@@ -2754,7 +2796,9 @@ fn hoist_folded_div_overflow_deopt() {
                 matches!(&blk.term, Terminator::BranchIf { else_bb, .. } if *else_bb == exit_bb)
             })
             .map(|(b, _)| b)
-            .expect("loop header branch block");
+            .unwrap_or_else(|| {
+                panic!("use_fwd={use_fwd}: missing BranchIf to {exit_bb:?}; terms={terms:?}")
+            });
         assert_eq!(
             div_blocks.len(),
             1,
@@ -2774,8 +2818,10 @@ fn hoist_folded_div_overflow_deopt() {
             !in_loop.contains(&div_blocks[0]),
             "use_fwd={use_fwd}: folded overflow div stayed in loop {in_loop:?}; div_blocks={div_blocks:?} hdr={hdr_bb:?} exit={exit_bb:?}"
         );
-        let _ = compile_graph(&g, TargetArch::AArch64).expect("a64 folded div");
-        let _ = compile_graph(&g, TargetArch::X86_64).expect("x86 folded div");
+        let _ = compile_graph(&g, TargetArch::AArch64)
+            .unwrap_or_else(|e| panic!("use_fwd={use_fwd} target=aarch64 compile failed: {e:?}"));
+        let _ = compile_graph(&g, TargetArch::X86_64)
+            .unwrap_or_else(|e| panic!("use_fwd={use_fwd} target=x86_64 compile failed: {e:?}"));
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             let eb = 0usize;
