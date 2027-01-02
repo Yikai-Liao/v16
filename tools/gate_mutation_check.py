@@ -1812,24 +1812,46 @@ def _check_sloc_authority_cfg_test(tmp: Path) -> int:
 
 
 def _assert_gate_lane_pr_envs(calls: list[tuple[list[str], dict[str, str]]], *, is_ci: bool) -> None:
-    def find(pred) -> tuple[list[str], dict[str, str]]:
+    def find(pred, expected_desc: str) -> tuple[list[str], dict[str, str]]:
         hits = [(cmd, env) for cmd, env in calls if pred(cmd)]
         if len(hits) != 1:
-            raise AssertionError(f"expected 1 matching gate command (is_ci={is_ci}), got {hits!r} from {[c for c, _ in calls]!r}")
+            raise AssertionError(
+                f"command count mismatch for {expected_desc} (is_ci={is_ci}): "
+                f"expected 1, got {len(hits)} matches={[c for c, _ in hits]!r} "
+                f"all_cmds={[c for c, _ in calls]!r}"
+            )
         return hits[0]
 
-    lb_cmd, lb_env = find(lambda c: len(c) > 1 and c[1] == "bench/tools/honest_leaderboard.py")
+    lb_cmd, lb_env = find(
+        lambda c: len(c) > 1 and c[1] == "bench/tools/honest_leaderboard.py",
+        "bench/tools/honest_leaderboard.py",
+    )
     if "PYTHONMALLOC" in lb_env:
-        raise AssertionError(f"timed leaderboard inherited PYTHONMALLOC={lb_env['PYTHONMALLOC']!r} (is_ci={is_ci}, cmd={lb_cmd!r})")
+        raise AssertionError(
+            f"allocator mismatch for timed leaderboard (is_ci={is_ci}): "
+            f"expected default allocator (PYTHONMALLOC unset), got PYTHONMALLOC={lb_env['PYTHONMALLOC']!r} cmd={lb_cmd!r}"
+        )
     if not is_ci:
-        zt_cmd, zt_env = find(lambda c: len(c) > 1 and c[1] == "bench/tools/zero_tax_veto.py" and len(c) == 2)
+        zt_cmd, zt_env = find(
+            lambda c: len(c) > 1 and c[1] == "bench/tools/zero_tax_veto.py" and len(c) == 2,
+            "bench/tools/zero_tax_veto.py (full)",
+        )
         if "PYTHONMALLOC" in zt_env:
-            raise AssertionError(f"timed zero_tax_veto inherited PYTHONMALLOC={zt_env['PYTHONMALLOC']!r} (cmd={zt_cmd!r})")
+            raise AssertionError(
+                f"allocator mismatch for timed zero_tax_veto: "
+                f"expected default allocator (PYTHONMALLOC unset), got PYTHONMALLOC={zt_env['PYTHONMALLOC']!r} cmd={zt_cmd!r}"
+            )
     else:
         for flag_pos in ("uncompiled_leaf_exact", "uncompiled_kw_defaults", "--dry-run"):
-            sc_cmd, sc_env = find(lambda c, fp=flag_pos: len(c) > 1 and c[1] == "bench/tools/zero_tax_veto.py" and fp in c)
+            sc_cmd, sc_env = find(
+                lambda c, fp=flag_pos: len(c) > 1 and c[1] == "bench/tools/zero_tax_veto.py" and fp in c,
+                f"bench/tools/zero_tax_veto.py ({flag_pos})",
+            )
             if sc_env.get("PYTHONMALLOC") != "debug":
-                raise AssertionError(f"CI zero_tax_veto probe lost PYTHONMALLOC=debug: got={sc_env.get('PYTHONMALLOC')!r} cmd={sc_cmd!r}")
+                raise AssertionError(
+                    f"allocator mismatch for CI zero_tax_veto probe ({flag_pos}): "
+                    f"expected PYTHONMALLOC='debug', got {sc_env.get('PYTHONMALLOC')!r} cmd={sc_cmd!r}"
+                )
     for script in (
         "tools/runtime_planted_bugs.py",
         "tests/test_deopt_stress.py",
@@ -1837,12 +1859,24 @@ def _assert_gate_lane_pr_envs(calls: list[tuple[list[str], dict[str, str]]], *, 
         "tests/test_stdlib_diff.py",
         "bench/tools/adversarial_canary.py",
     ):
-        s_cmd, s_env = find(lambda c, s=script: len(c) > 1 and c[1] == s)
+        s_cmd, s_env = find(lambda c, s=script: len(c) > 1 and c[1] == s, script)
         if s_env.get("PYTHONMALLOC") != "debug":
-            raise AssertionError(f"correctness run lost PYTHONMALLOC=debug (is_ci={is_ci}): got={s_env.get('PYTHONMALLOC')!r} cmd={s_cmd!r}")
+            raise AssertionError(
+                f"allocator mismatch for correctness run {script} (is_ci={is_ci}): "
+                f"expected PYTHONMALLOC='debug', got {s_env.get('PYTHONMALLOC')!r} cmd={s_cmd!r}"
+            )
     fuzz_calls = [(c, e) for c, e in calls if len(c) > 1 and c[1] == "tests/test_diff_fuzzer.py"]
-    if len(fuzz_calls) != 2 or any(e.get("PYTHONMALLOC") != "debug" for _, e in fuzz_calls):
-        raise AssertionError(f"diff_fuzzer runs lost PYTHONMALLOC=debug (is_ci={is_ci}): {fuzz_calls!r}")
+    if len(fuzz_calls) != 2:
+        raise AssertionError(
+            f"command count mismatch for tests/test_diff_fuzzer.py (is_ci={is_ci}): "
+            f"expected 2, got {len(fuzz_calls)} matches={[c for c, _ in fuzz_calls]!r}"
+        )
+    bad_fuzz = [(c, e.get("PYTHONMALLOC")) for c, e in fuzz_calls if e.get("PYTHONMALLOC") != "debug"]
+    if bad_fuzz:
+        raise AssertionError(
+            f"allocator mismatch for tests/test_diff_fuzzer.py (is_ci={is_ci}): "
+            f"expected PYTHONMALLOC='debug', got {bad_fuzz!r}"
+        )
 
 
 def _check_gate_malloc_env() -> int:
@@ -1851,6 +1885,12 @@ def _check_gate_malloc_env() -> int:
 
     sys.path.insert(0, str(REPO_ROOT / "tools"))
     import gate
+
+    def record_run(calls: list[tuple[list[str], dict[str, str]]]):
+        def _fake(cmd, env=None, **_kw) -> None:
+            # Passing env=None inherits parent os.environ (including PYTHONMALLOC=debug).
+            calls.append((list(cmd), dict(os.environ if env is None else env)))
+        return _fake
 
     captured_local: list[tuple[list[str], dict[str, str]]] = []
     for is_ci, bucket in ((False, captured_local), (True, [])):
@@ -1865,21 +1905,24 @@ def _check_gate_malloc_env() -> int:
             mock.patch.dict(os.environ, base_env, clear=True),
             mock.patch.object(gate.sys, "platform", "linux"),
             mock.patch.object(gate, "_runtime_python", return_value="/fake/py"),
-            mock.patch.object(gate, "_run", side_effect=lambda cmd, env=None, **_kw: calls.append((list(cmd), dict(env or {})))),
+            mock.patch.object(gate, "_run", side_effect=record_run(calls)),
         ):
             gate.lane_pr(args)
         _assert_gate_lane_pr_envs(calls, is_ci=is_ci)
         if not is_ci:
             bucket.extend(calls)
 
-    # Negative controls: leaking PYTHONMALLOC=debug to timed bench or stripping it from tests must fail.
-    for label, target_script, patch_val in (
-        ("lb-inherits-debug", "bench/tools/honest_leaderboard.py", "debug"),
-        ("zt-inherits-debug", "bench/tools/zero_tax_veto.py", "debug"),
-        ("deopt-loses-debug", "tests/test_deopt_stress.py", None),
+    # Negative controls: leaking PYTHONMALLOC=debug via explicit env or env=None, stripping debug, or count mismatch.
+    for label, target_script, patch_val, expected_token in (
+        ("lb-inherits-debug", "bench/tools/honest_leaderboard.py", "debug", "allocator mismatch"),
+        ("zt-inherits-debug", "bench/tools/zero_tax_veto.py", "debug", "allocator mismatch"),
+        ("deopt-loses-debug", "tests/test_deopt_stress.py", None, "allocator mismatch"),
+        ("lb-missing-cmd", "bench/tools/honest_leaderboard.py", "DROP", "command count mismatch"),
     ):
         mutated = []
         for cmd, env in captured_local:
+            if len(cmd) > 1 and cmd[1] == target_script and patch_val == "DROP":
+                continue
             env_copy = dict(env)
             if len(cmd) > 1 and cmd[1] == target_script:
                 if patch_val is None:
@@ -1889,12 +1932,19 @@ def _check_gate_malloc_env() -> int:
             mutated.append((cmd, env_copy))
         try:
             _assert_gate_lane_pr_envs(mutated, is_ci=False)
-        except AssertionError:
-            pass
+        except AssertionError as exc:
+            if expected_token not in str(exc):
+                raise AssertionError(f"wrong diagnostic for {label}: expected {expected_token!r} in {str(exc)!r}") from exc
         else:
             raise AssertionError(f"MISS [gate-malloc-env/{label}]: accepted invalid env for {target_script}")
-    print("PASS [gate-malloc-env] -> leaderboard/zero_tax default allocator; correctness/fuzz keep debug")
-    return 5
+    # Also confirm env=None inherits parent PYTHONMALLOC=debug in our spy (cannot be masked as {}).
+    none_calls: list[tuple[list[str], dict[str, str]]] = []
+    with mock.patch.dict(os.environ, {"PYTHONMALLOC": "debug"}, clear=True):
+        record_run(none_calls)(["/fake/py", "bench/tools/honest_leaderboard.py"], env=None)
+    if none_calls[0][1].get("PYTHONMALLOC") != "debug":
+        raise AssertionError(f"MISS [gate-malloc-env/env-none-spy]: got {none_calls!r}")
+    print("PASS [gate-malloc-env] -> leaderboard/zero_tax default allocator; env=None & counts guarded")
+    return 7
 
 
 def _check_ci_scope_step(tmp: Path) -> int:
