@@ -27,7 +27,7 @@ use v16_ir::{
 use crate::ffi_guard;
 use crate::island::{self, DictKeyKind, PyScalar, V16Mutex, VectorcallFn, assert_unlocked};
 use crate::lifter::{
-    CanonicalBuiltins, LiftErr, LiftedFn, RetKind, WatchFn, WatchedEpoch, is_scalar_candidate,
+    CanonicalBuiltins, LiftErr, LiftHooks, LiftedFn, RetKind, WatchedEpoch, is_scalar_candidate,
     lift_function,
 };
 
@@ -503,9 +503,11 @@ struct Engine {
     libm_table: LibmTable,
     registry: V16Mutex<FlatMap<usize, FnRecord>>,
     dict_epochs: V16Mutex<FlatMap<usize, DictEpochEntry>>,
+    type_epochs: V16Mutex<FlatMap<usize, Arc<WatchedEpoch>>>,
+    fn_epochs: V16Mutex<FlatMap<usize, Arc<WatchedEpoch>>>,
     verify_tokens: V16Mutex<FlatMap<u64, VerifyToken>>,
     canon: OnceLock<CanonicalBuiltins>,
-    watchers: OnceLock<Result<(i32, i32), i32>>,
+    watchers: OnceLock<Result<(i32, i32, i32), i32>>,
     enabled: AtomicBool,
     disable_depth: AtomicU64,
     warmup: AtomicU64,
@@ -748,11 +750,13 @@ fn ensure_canon(py: Python<'_>) -> &'static CanonicalBuiltins {
     eng.canon.get_or_init(|| cb)
 }
 
-fn ensure_watchers() -> Option<(i32, i32)> {
+fn ensure_watchers() -> Option<(i32, i32, i32)> {
     assert_unlocked();
     engine()
         .watchers
-        .get_or_init(|| island::register_watchers(func_watcher_cb, dict_watcher_cb))
+        .get_or_init(|| {
+            island::register_watchers(func_watcher_cb, dict_watcher_cb, type_watcher_cb)
+        })
         .ok()
 }
 
@@ -760,7 +764,7 @@ fn watch_dict_key(d: *mut PyObj, k: *mut PyObj) -> Result<(Arc<WatchedEpoch>, u6
     if d.is_null() {
         return Err("null dict to watch".into());
     }
-    let (_, dict_id) = ensure_watchers().ok_or("watchers unavailable")?;
+    let (_, dict_id, _) = ensure_watchers().ok_or("watchers unavailable")?;
     let dkey = d as usize;
     if !engine().dict_epochs.lock().contains_key(&dkey) && !island::watch_dict(dict_id, d) {
         return Err("failed to watch dict".into());
@@ -784,6 +788,68 @@ fn watch_dict_key(d: *mut PyObj, k: *mut PyObj) -> Result<(Arc<WatchedEpoch>, u6
     };
     let snap = ep.load();
     Ok((ep, snap))
+}
+
+fn watch_type_epoch(tp: *mut PyObj) -> Result<(Arc<WatchedEpoch>, u64), String> {
+    if tp.is_null() {
+        return Err("null type to watch".into());
+    }
+    let (_, _, type_id) = ensure_watchers().ok_or("watchers unavailable")?;
+    let tkey = tp as usize;
+    if !engine().type_epochs.lock().contains_key(&tkey) && !island::watch_type(type_id, tp) {
+        return Err("failed to watch type".into());
+    }
+    let mut map = engine().type_epochs.lock();
+    let ep = match map.get(&tkey) {
+        Some(ep) => Arc::clone(ep),
+        None => {
+            let ep = Arc::new(WatchedEpoch::default());
+            map.insert(tkey, Arc::clone(&ep));
+            ep
+        }
+    };
+    let snap = ep.load();
+    Ok((ep, snap))
+}
+
+fn watch_fn_epoch(func: *mut PyObj) -> Result<(Arc<WatchedEpoch>, u64), String> {
+    if func.is_null() {
+        return Err("null function to watch".into());
+    }
+    let _ = ensure_watchers().ok_or("watchers unavailable")?;
+    let fkey = func as usize;
+    let mut map = engine().fn_epochs.lock();
+    let ep = match map.get(&fkey) {
+        Some(ep) => Arc::clone(ep),
+        None => {
+            let ep = Arc::new(WatchedEpoch::default());
+            map.insert(fkey, Arc::clone(&ep));
+            ep
+        }
+    };
+    let snap = ep.load();
+    Ok((ep, snap))
+}
+
+fn wake_waiters(waiters: Vec<(usize, u64)>) {
+    let eng = engine();
+    if waiters.is_empty() || !is_gil() || !eng.enabled.load(Ordering::Acquire) {
+        return;
+    }
+    let to_rehook: Vec<_> = {
+        let mut reg = eng.registry.lock();
+        waiters
+            .into_iter()
+            .filter_map(|(fk, fid)| {
+                let r = reg.get_mut(&fk)?;
+                (r.fn_id == fid && !r.uncompilable).then(|| {
+                    r.blocked_epochs.clear();
+                    (fk, hook_vc())
+                })
+            })
+            .collect()
+    };
+    apply_vectorcalls(to_rehook);
 }
 
 #[inline]
@@ -826,7 +892,7 @@ fn compile_to_artifact(
     func: *mut PyObj,
     resolve_types: impl FnOnce(usize) -> Result<Vec<ValType>, LiftErr>,
     arch: TargetArch,
-    watch: Option<WatchFn>,
+    hooks: Option<LiftHooks>,
 ) -> Result<(LiftedFn, SigKey, CompiledArtifact, OptStats), LiftErr> {
     if !island::is_main_interpreter() {
         return Err(LiftErr::Structural("subinterpreters unsupported".into()));
@@ -840,7 +906,7 @@ fn compile_to_artifact(
         .and_then(|c| island::code_meta(py, c.as_ptr()))
         .ok_or_else(|| LiftErr::Structural("code_meta failed".into()))?;
     let arg_types = resolve_types(meta.argcount())?;
-    let mut lifted = lift_function(py, &fi, &meta, &arg_types, ensure_canon(py), watch)?;
+    let mut lifted = lift_function(py, &fi, &meta, &arg_types, ensure_canon(py), hooks)?;
     let opt = optimize_graph(&mut lifted.graph);
     lifted.guards_in_loop = guards_in_loops(&lifted.graph) as u64;
     let art = compile_graph(&lifted.graph, arch).map_err(|e| LiftErr::Structural(e.to_string()))?;
@@ -1099,7 +1165,11 @@ fn build_compiled(
         f,
         |n| Ok(sig.map_or_else(|| vec![ValType::I64; n], |s| s.to_vec())),
         arch,
-        Some(watch_dict_key),
+        Some(LiftHooks {
+            watch_key: watch_dict_key,
+            watch_type: watch_type_epoch,
+            watch_fn: watch_fn_epoch,
+        }),
     )
     .map_err(BuildFail::Lift)?;
     eng.budget
@@ -1614,14 +1684,23 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                 attach_function(unsafe { Python::assume_attached() }, fptr);
             }
             island::FUNC_EV_DESTROY => {
+                let mut waiters = Vec::new();
+                if let Some(ep) = eng.fn_epochs.lock().remove(&key) {
+                    waiters.extend(ep.bump());
+                }
                 let rem = eng.registry.lock().remove(&key);
                 if let Some(ref r) = rem {
                     r.counters.merge_into(&eng.retired);
                 }
                 island::hot_bump();
                 drop(rem);
+                wake_waiters(waiters);
             }
             island::FUNC_EV_INVALIDATE => {
+                let mut waiters = Vec::new();
+                if let Some(ep) = eng.fn_epochs.lock().remove(&key) {
+                    waiters.extend(ep.bump());
+                }
                 let restore = eng.registry.lock().get_mut(&key).map(|r| {
                     r.fn_epoch = r.fn_epoch.wrapping_add(1);
                     if !r.specs.is_empty() {
@@ -1640,9 +1719,21 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                 if let Some(orig_vc) = restore {
                     island::fn_set_vectorcall(fptr, orig_vc);
                 }
+                wake_waiters(waiters);
             }
             _ => {}
         }
+    })
+}
+
+extern "C" fn type_watcher_cb(tp: *mut PyObj) {
+    ffi_guard!(no_err, (), {
+        let mut waiters = Vec::new();
+        if let Some(ep) = engine().type_epochs.lock().remove(&(tp as usize)) {
+            waiters.extend(ep.bump());
+            island::hot_bump();
+        }
+        wake_waiters(waiters);
     })
 }
 
@@ -1673,22 +1764,7 @@ extern "C" fn dict_watcher_cb(event: u32, dict: *mut PyObj, key_obj: *mut PyObj)
         if bumped {
             island::hot_bump();
         }
-        if !waiters.is_empty() && is_gil() && eng.enabled.load(Ordering::Acquire) {
-            let to_rehook: Vec<_> = {
-                let mut reg = eng.registry.lock();
-                waiters
-                    .into_iter()
-                    .filter_map(|(fk, fid)| {
-                        let r = reg.get_mut(&fk)?;
-                        (r.fn_id == fid && !r.uncompilable).then(|| {
-                            r.blocked_epochs.clear();
-                            (fk, hook_vc())
-                        })
-                    })
-                    .collect()
-            };
-            apply_vectorcalls(to_rehook);
-        }
+        wake_waiters(waiters);
     })
 }
 

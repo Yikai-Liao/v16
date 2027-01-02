@@ -67,6 +67,19 @@ abi_struct! {
     }
 }
 
+abi_struct! {
+    pub struct SlotDescrInfo {
+        pub kind: u32,
+        pub tp_version: u32,
+        pub offset: usize,
+        pub flags: u32,
+    }
+}
+
+pub const SLOT_KIND_OBJECT_EX: u32 = 1;
+pub const SLOT_KIND_OBJECT: u32 = 2;
+pub const SLOT_FLAG_READONLY: u32 = 1;
+
 pub const DEOPT_NULL: u8 = 0;
 pub const DEOPT_I64: u8 = 1;
 pub const DEOPT_F64: u8 = 2;
@@ -187,15 +200,16 @@ const fn hash_jit_runtime(mut h: u64) -> u64 {
     )
 }
 
-const ABI_HASH: u64 = DeoptSlot::hash_layout(hash_jit_runtime(RawFnInfo::hash_layout(
-    RawDecodedInstr::hash_layout(RawCodeMeta::hash_layout(V16AbiLayout::hash_layout(
-        0xcbf2_9ce4_8422_2325,
+const ABI_HASH: u64 = SlotDescrInfo::hash_layout(DeoptSlot::hash_layout(hash_jit_runtime(
+    RawFnInfo::hash_layout(RawDecodedInstr::hash_layout(RawCodeMeta::hash_layout(
+        V16AbiLayout::hash_layout(0xcbf2_9ce4_8422_2325),
     ))),
 )));
 
 pub type VectorcallFn = Option<ffi::vectorcallfunc>;
 pub type FuncEventCb = extern "C" fn(u32, *mut PyObj);
 pub type DictEventCb = extern "C" fn(u32, *mut PyObj, *mut PyObj);
+pub type TypeEventCb = extern "C" fn(*mut PyObj);
 pub type JitEntryFn = extern "C" fn(*const u64, *const c_void, *mut u64) -> i32;
 pub type SlowVcFn =
     extern "C" fn(*mut PyObj, *const *mut PyObj, usize, *mut PyObj, i32) -> *mut PyObj;
@@ -256,10 +270,15 @@ unsafe extern "C" {
     fn v16_register_watchers(
         fc: FuncEventCb,
         dc: DictEventCb,
+        tc: TypeEventCb,
         fi: *mut c_int,
         di: *mut c_int,
+        ti: *mut c_int,
     ) -> c_int;
     fn v16_watch_dict(wid: c_int, d: *mut PyObj) -> c_int;
+    fn v16_watch_type(wid: c_int, tp: *mut PyObj) -> c_int;
+    fn v16_slotted_type_check(tp: *mut PyObj, ver: *mut u32, init_out: *mut *mut PyObj) -> c_int;
+    fn v16_slot_descr_info(tp: *mut PyObj, name: *mut PyObj, out: *mut SlotDescrInfo) -> c_int;
     fn v16_dict_key_ascii(k: *mut PyObj, p: *mut *const u8, n: *mut usize) -> u32;
     fn v16_dict_lookup(d: *mut PyObj, k: *mut PyObj, out: *mut *mut PyObj) -> c_int;
     fn v16_collect_live_functions(g: *mut PyObj) -> *mut PyObj;
@@ -477,7 +496,7 @@ mod raw_op {
     raw_ops!(
         0;
         NOP, LOAD_FAST, LOAD_FAST_PAIR, STORE_FAST, STORE_FAST_PAIR, STORE_LOAD_FAST,
-        LOAD_CONST, LOAD_SMALL_INT, LOAD_OBJECT, LOAD_GLOBAL, LOAD_ATTR, BINARY_OP,
+        LOAD_CONST, LOAD_SMALL_INT, LOAD_OBJECT, LOAD_GLOBAL, LOAD_ATTR, STORE_ATTR, BINARY_OP,
         UNARY_NEG, UNARY_INVERT, UNARY_NOT, COMPARE_OP, TO_BOOL, POP_JUMP_IF,
         POP_JUMP_NONE, JUMP, GET_ITER, FOR_ITER, POP_ITER, POP_TOP, PUSH_NULL,
         COPY, SWAP, CALL, BUILD_TUPLE, RETURN_VALUE,
@@ -515,6 +534,7 @@ pub enum CanonicalOp {
     LoadObject(*mut PyObj),
     LoadGlobal(u32, bool),
     LoadAttr(u32, bool),
+    StoreAttr(u32),
     BinaryOp(BinaryOp),
     UnaryNeg,
     UnaryInvert,
@@ -632,6 +652,7 @@ impl<'py> Iterator for CodeIter<'py> {
             raw_op::LOAD_OBJECT => Op::LoadObject(r.obj_const),
             raw_op::LOAD_GLOBAL => Op::LoadGlobal(r.arg, r.aux != 0),
             raw_op::LOAD_ATTR => Op::LoadAttr(r.arg, r.aux != 0),
+            raw_op::STORE_ATTR => Op::StoreAttr(r.arg),
             raw_op::BINARY_OP => BIN_OPS
                 .get(r.arg as usize)
                 .copied()
@@ -942,12 +963,20 @@ pub fn collect_live_functions<'py>(py: Python<'py>, g: *mut PyObj) -> Option<Bou
 }
 
 #[inline]
-pub fn register_watchers(fcb: FuncEventCb, dcb: DictEventCb) -> Result<(i32, i32), i32> {
+pub fn register_watchers(
+    fcb: FuncEventCb,
+    dcb: DictEventCb,
+    tcb: TypeEventCb,
+) -> Result<(i32, i32, i32), i32> {
     assert_unlocked();
-    let (mut fid, mut did) = (-1 as c_int, -1 as c_int);
+    let (mut fid, mut did, mut tid) = (-1 as c_int, -1 as c_int, -1 as c_int);
     // SAFETY: Atomically registers process-wide normalized watcher callbacks outside locks.
-    let rc = unsafe { v16_register_watchers(fcb, dcb, &mut fid, &mut did) };
-    if rc == 0 { Ok((fid, did)) } else { Err(rc) }
+    let rc = unsafe { v16_register_watchers(fcb, dcb, tcb, &mut fid, &mut did, &mut tid) };
+    if rc == 0 {
+        Ok((fid, did, tid))
+    } else {
+        Err(rc)
+    }
 }
 
 #[inline]
@@ -955,4 +984,40 @@ pub fn watch_dict(watcher_id: i32, dict: *mut PyObj) -> bool {
     assert_unlocked();
     // SAFETY: Caller passes a live dict pointer and valid watcher id outside locks.
     unsafe { v16_watch_dict(watcher_id, dict) == 0 }
+}
+
+#[inline]
+pub fn watch_type(watcher_id: i32, tp: *mut PyObj) -> bool {
+    assert_unlocked();
+    // SAFETY: Caller passes a live type pointer and valid watcher id outside locks.
+    unsafe { v16_watch_type(watcher_id, tp) == 0 }
+}
+
+pub struct SlottedTypeInfo<'py> {
+    pub tp_version: u32,
+    pub init_fn: Option<Bound<'py, PyAny>>,
+}
+
+#[inline]
+pub fn slotted_type_check<'py>(py: Python<'py>, tp: *mut PyObj) -> Option<SlottedTypeInfo<'py>> {
+    assert_unlocked();
+    let (mut ver, mut init_ptr) = (0u32, ptr::null_mut());
+    // SAFETY: `v16_slotted_type_check` checks exact `PyType_Type` and returns an owned ref on `init_ptr`.
+    unsafe {
+        if v16_slotted_type_check(tp, &mut ver, &mut init_ptr) == 0 {
+            return None;
+        }
+        Some(SlottedTypeInfo {
+            tp_version: ver,
+            init_fn: Bound::from_owned_ptr_or_opt(py, init_ptr),
+        })
+    }
+}
+
+#[inline]
+pub fn slot_descr_info(tp: *mut PyObj, name: *mut PyObj) -> Option<SlotDescrInfo> {
+    assert_unlocked();
+    let mut out = MaybeUninit::<SlotDescrInfo>::zeroed();
+    // SAFETY: `v16_slot_descr_info` validates live exact type and exact str name, initializing `out` on return 1.
+    unsafe { (v16_slot_descr_info(tp, name, out.as_mut_ptr()) == 1).then(|| out.assume_init()) }
 }

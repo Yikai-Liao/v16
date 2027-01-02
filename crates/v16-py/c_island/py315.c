@@ -144,6 +144,9 @@ uint64_t v16_abi_layout_hash(void) {
         ABI_S(V16DeoptSlot),
         ABI_F(V16DeoptSlot, tag), ABI_F(V16DeoptSlot, a),
         ABI_F(V16DeoptSlot, b), ABI_F(V16DeoptSlot, c),
+        ABI_S(V16SlotDescrInfo),
+        ABI_F(V16SlotDescrInfo, kind), ABI_F(V16SlotDescrInfo, tp_version),
+        ABI_F(V16SlotDescrInfo, offset), ABI_F(V16SlotDescrInfo, flags),
     };
     uint64_t h = UINT64_C(0xcbf29ce484222325);
     for (size_t i = 0; i < sizeof(kPairs) / sizeof(kPairs[0]); ++i)
@@ -240,6 +243,7 @@ int v16_decode_instr(const uint16_t *units, size_t len, size_t *ip, V16DecodedIn
         }
         case LOAD_GLOBAL: set_op(out, V16_OP_LOAD_GLOBAL, arg >> 1, arg & 1u); break;
         case LOAD_ATTR:   set_op(out, V16_OP_LOAD_ATTR, arg >> 1, arg & 1u); break;
+        case STORE_ATTR:  set_op(out, V16_OP_STORE_ATTR, arg, 0u); break;
         case BINARY_OP: {
             const int bop = map_binop(arg);
             if (bop >= 0) set_op(out, V16_OP_BINARY_OP, (uint32_t)bop, 0u);
@@ -699,6 +703,7 @@ int v16_fn_snapshot(PyObject *fn, V16FnInfo *out) {
 
 static _Atomic(V16FuncEventCb) g_func_cb = NULL;
 static _Atomic(V16DictEventCb) g_dict_cb = NULL;
+static _Atomic(V16TypeEventCb) g_type_cb = NULL;
 
 static int func_watcher_trampoline(PyFunction_WatchEvent ev, PyFunctionObject *fn, PyObject *nv) {
     (void)nv;
@@ -722,21 +727,146 @@ static int dict_watcher_trampoline(PyDict_WatchEvent ev, PyObject *d, PyObject *
     return 0;
 }
 
-int v16_register_watchers(V16FuncEventCb fcb, V16DictEventCb dcb, int *func_id, int *dict_id) {
-    if (func_id == NULL || dict_id == NULL) return -1;
-    *func_id = *dict_id = -1;
+static int type_watcher_trampoline(PyTypeObject *tp) {
+    V16TypeEventCb cb = atomic_load_explicit(&g_type_cb, memory_order_acquire);
+    if (cb != NULL && tp != NULL) cb((PyObject *)tp);
+    return 0;
+}
+
+int v16_register_watchers(
+    V16FuncEventCb fcb, V16DictEventCb dcb, V16TypeEventCb tcb,
+    int *func_id, int *dict_id, int *type_id
+) {
+    if (func_id == NULL || dict_id == NULL || type_id == NULL) return -1;
+    *func_id = *dict_id = *type_id = -1;
     atomic_store_explicit(&g_dict_cb, dcb, memory_order_release);
     atomic_store_explicit(&g_func_cb, fcb, memory_order_release);
+    atomic_store_explicit(&g_type_cb, tcb, memory_order_release);
     int did = PyDict_AddWatcher(dict_watcher_trampoline);
     int fid = did >= 0 ? PyFunction_AddWatcher(func_watcher_trampoline) : -1;
-    if (did < 0 || fid < 0) {
+    int tid = fid >= 0 ? PyType_AddWatcher(type_watcher_trampoline) : -1;
+    if (did < 0 || fid < 0 || tid < 0) {
         PyErr_Clear();
+        if (tid >= 0) PyType_ClearWatcher(tid);
+        if (fid >= 0) PyFunction_ClearWatcher(fid);
         if (did >= 0) PyDict_ClearWatcher(did);
         return -1;
     }
     *dict_id = did;
     *func_id = fid;
+    *type_id = tid;
     return 0;
+}
+
+int v16_watch_type(int watcher_id, PyObject *type) {
+    if (watcher_id < 0 || type == NULL || !PyType_Check(type)) return -1;
+    if (PyType_Watch(watcher_id, type) == 0) return 0;
+    PyErr_Clear();
+    return -1;
+}
+
+static uint32_t read_type_version(PyTypeObject *tp) {
+    if (!PyUnstable_Type_AssignVersionTag(tp)) return 0u;
+#ifdef Py_GIL_DISABLED
+    return (uint32_t)_Py_atomic_load_uint32_relaxed(&tp->tp_version_tag);
+#else
+    return tp->tp_version_tag;
+#endif
+}
+
+int v16_slotted_type_check(PyObject *tp_obj, uint32_t *tp_version_out, PyObject **init_out) {
+    if (tp_version_out != NULL) *tp_version_out = 0u;
+    if (init_out != NULL) *init_out = NULL;
+    if (tp_obj == NULL || !Py_IS_TYPE(tp_obj, &PyType_Type)) return 0;
+    PyTypeObject *tp = (PyTypeObject *)tp_obj;
+    if ((tp->tp_flags & Py_TPFLAGS_READY) == 0u || tp->tp_itemsize != 0 ||
+        tp->tp_new != PyBaseObject_Type.tp_new ||
+        tp->tp_getattro != PyObject_GenericGetAttr ||
+        tp->tp_setattro != PyObject_GenericSetAttr ||
+        tp->tp_finalize != NULL || tp->tp_del != NULL) {
+        return 0;
+    }
+    PyObject *init_name = PyUnicode_InternFromString("__init__");
+    if (init_name == NULL) {
+        PyErr_Clear();
+        return 0;
+    }
+    PyObject *init_descr = _PyType_LookupRef(tp, init_name);
+    Py_DECREF(init_name);
+    if (init_descr == NULL) return 0;
+    PyObject *init_fn = NULL;
+    if (Py_IS_TYPE(init_descr, &PyFunction_Type)) {
+        init_fn = init_descr;
+    } else if (Py_IS_TYPE(init_descr, &PyWrapperDescr_Type) &&
+               PyDescr_TYPE(init_descr) == &PyBaseObject_Type &&
+               tp->tp_init == PyBaseObject_Type.tp_init) {
+        Py_DECREF(init_descr);
+    } else {
+        Py_DECREF(init_descr);
+        return 0;
+    }
+    const uint32_t ver = read_type_version(tp);
+    if (ver == 0u) {
+        Py_XDECREF(init_fn);
+        return 0;
+    }
+    if (tp_version_out != NULL) *tp_version_out = ver;
+    if (init_out != NULL) *init_out = init_fn;
+    else Py_XDECREF(init_fn);
+    return 1;
+}
+
+int v16_slot_descr_info(PyObject *tp_obj, PyObject *name, V16SlotDescrInfo *out) {
+    if (out != NULL) *out = (V16SlotDescrInfo){0};
+    if (out == NULL || tp_obj == NULL || name == NULL || !PyType_Check(tp_obj) ||
+        !PyUnicode_CheckExact(name)) {
+        return 0;
+    }
+    PyTypeObject *tp = (PyTypeObject *)tp_obj;
+    if ((tp->tp_flags & Py_TPFLAGS_READY) == 0u ||
+        tp->tp_getattro != PyObject_GenericGetAttr ||
+        tp->tp_setattro != PyObject_GenericSetAttr) {
+        return 0;
+    }
+    PyObject *descr = _PyType_LookupRef(tp, name);
+    if (descr == NULL) return 0;
+    if (!Py_IS_TYPE(descr, &PyMemberDescr_Type)) {
+        Py_DECREF(descr);
+        return 0;
+    }
+    const PyMemberDescrObject *md = (const PyMemberDescrObject *)descr;
+    const PyMemberDef *mdef = md->d_member;
+    if (mdef == NULL || !PyType_IsSubtype(tp, PyDescr_TYPE(descr))) {
+        Py_DECREF(descr);
+        return 0;
+    }
+    const int flags = mdef->flags;
+    if ((flags & (Py_AUDIT_READ | Py_RELATIVE_OFFSET | _Py_AFTER_ITEMS)) != 0 ||
+        mdef->offset < (Py_ssize_t)sizeof(PyObject) ||
+        (size_t)mdef->offset + sizeof(PyObject *) > (size_t)tp->tp_basicsize) {
+        Py_DECREF(descr);
+        return 0;
+    }
+    uint32_t kind = V16_SLOT_KIND_INVALID;
+    if (mdef->type == Py_T_OBJECT_EX) kind = V16_SLOT_KIND_OBJECT_EX;
+    else if (mdef->type == _Py_T_OBJECT) kind = V16_SLOT_KIND_OBJECT;
+    if (kind == V16_SLOT_KIND_INVALID) {
+        Py_DECREF(descr);
+        return 0;
+    }
+    const uint32_t ver = read_type_version(tp);
+    if (ver == 0u) {
+        Py_DECREF(descr);
+        return 0;
+    }
+    *out = (V16SlotDescrInfo){
+        .kind = kind,
+        .tp_version = ver,
+        .offset = (size_t)mdef->offset,
+        .flags = (uint32_t)flags,
+    };
+    Py_DECREF(descr);
+    return 1;
 }
 
 uint32_t v16_dict_key_ascii(PyObject *key, const uint8_t **ptr, size_t *len) {

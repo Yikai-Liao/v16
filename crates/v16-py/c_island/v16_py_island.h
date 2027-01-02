@@ -41,7 +41,7 @@ typedef enum V16CmpOp {
 typedef enum V16CanonicalOp {
     V16_OP_NOP = 0, V16_OP_LOAD_FAST, V16_OP_LOAD_FAST_PAIR, V16_OP_STORE_FAST,
     V16_OP_STORE_FAST_PAIR, V16_OP_STORE_LOAD_FAST, V16_OP_LOAD_CONST, V16_OP_LOAD_SMALL_INT,
-    V16_OP_LOAD_OBJECT, V16_OP_LOAD_GLOBAL, V16_OP_LOAD_ATTR, V16_OP_BINARY_OP,
+    V16_OP_LOAD_OBJECT, V16_OP_LOAD_GLOBAL, V16_OP_LOAD_ATTR, V16_OP_STORE_ATTR, V16_OP_BINARY_OP,
     V16_OP_UNARY_NEG, V16_OP_UNARY_INVERT, V16_OP_UNARY_NOT, V16_OP_COMPARE_OP, V16_OP_TO_BOOL,
     V16_OP_POP_JUMP_IF, V16_OP_POP_JUMP_NONE, V16_OP_JUMP, V16_OP_GET_ITER, V16_OP_FOR_ITER,
     V16_OP_POP_ITER, V16_OP_POP_TOP, V16_OP_PUSH_NULL, V16_OP_COPY, V16_OP_SWAP, V16_OP_CALL,
@@ -118,8 +118,20 @@ typedef struct V16JitRuntime {
 #define V16_KEY_ASCII           1u
 #define V16_KEY_NON_ASCII_EXACT 2u
 
+#define V16_SLOT_KIND_INVALID   0u
+#define V16_SLOT_KIND_OBJECT_EX 1u
+#define V16_SLOT_KIND_OBJECT    2u
+
+typedef struct V16SlotDescrInfo {
+    uint32_t kind;
+    uint32_t tp_version;
+    size_t   offset;
+    uint32_t flags;
+} V16SlotDescrInfo;
+
 typedef void (*V16FuncEventCb)(uint32_t event, PyObject *func);
 typedef void (*V16DictEventCb)(uint32_t event, PyObject *dict, PyObject *key);
+typedef void (*V16TypeEventCb)(PyObject *type);
 typedef int32_t (*V16JitEntry)(const uint64_t *args, const void *rt, uint64_t *out);
 typedef PyObject *(*V16SlowVc)(
     PyObject *func, PyObject *const *args, size_t nargsf, PyObject *kwnames, int32_t hot_status
@@ -150,8 +162,14 @@ vectorcallfunc v16_fn_get_vectorcall(PyObject *fn);
 vectorcallfunc v16_fn_stock_vectorcall(void);
 void v16_fn_set_vectorcall(PyObject *fn, vectorcallfunc vc);
 int v16_fn_snapshot(PyObject *fn, V16FnInfo *out);
-int v16_register_watchers(V16FuncEventCb fcb, V16DictEventCb dcb, int *func_id, int *dict_id);
+int v16_register_watchers(
+    V16FuncEventCb fcb, V16DictEventCb dcb, V16TypeEventCb tcb,
+    int *func_id, int *dict_id, int *type_id
+);
 int v16_watch_dict(int watcher_id, PyObject *dict);
+int v16_watch_type(int watcher_id, PyObject *type);
+int v16_slotted_type_check(PyObject *tp_obj, uint32_t *tp_version_out, PyObject **init_out);
+int v16_slot_descr_info(PyObject *tp_obj, PyObject *name, V16SlotDescrInfo *out);
 uint32_t v16_dict_key_ascii(PyObject *key, const uint8_t **ptr, size_t *len);
 int v16_dict_lookup(PyObject *dict, PyObject *key, PyObject **out);
 PyObject *v16_collect_live_functions(PyObject *caller_globals);
