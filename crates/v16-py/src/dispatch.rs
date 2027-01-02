@@ -673,11 +673,28 @@ impl TraceOrder {
     }
 }
 
+const MAX_REJECTED_CLOSURE_CODES: usize = 64;
+const MAX_COMPILED_CLOSURE_CODES: usize = 32;
+
+struct ClosureCacheEntry {
+    code_ptr: usize,
+    sig: SigKey,
+    _code_ref: Py<PyAny>,
+    compiled: Arc<CompiledFn>,
+}
+
+#[derive(Default)]
+struct ClosureCodeCache {
+    rejected: Vec<(usize, Py<PyAny>)>,
+    compiled: Vec<ClosureCacheEntry>,
+}
+
 #[derive(Default)]
 struct Engine {
     pool: CodePool,
     libm_table: LibmTable,
     registry: V16Mutex<FlatMap<usize, FnRecord>>,
+    closure_cache: V16Mutex<ClosureCodeCache>,
     dict_epochs: V16Mutex<FlatMap<usize, DictEpochEntry>>,
     verify_tokens: V16Mutex<FlatMap<u64, VerifyToken>>,
     canon: OnceLock<CanonicalBuiltins>,
@@ -804,6 +821,16 @@ impl CompileBudget {
                 })
             }
             Some(_) => Err(self.fuel_wake_epoch()),
+        }
+    }
+
+    fn reserve_cached(&self) -> FuelTicket<'_> {
+        let st = self.lock_fuel();
+        FuelTicket {
+            budget: self,
+            generation: st.generation,
+            reserved: false,
+            committed: true,
         }
     }
 
@@ -1033,9 +1060,16 @@ fn infer_sample_arg_types(
     let total = argcount
         .checked_add(nfreevars)
         .ok_or_else(|| LiftErr::Structural("signature arity overflow".into()))?;
-    let Some(tup) = sample_args.filter(|t| !t.is_empty()) else {
+    let Some(tup) = sample_args else {
         return Ok(vec![ValType::I64; total]);
     };
+    if tup.is_empty() && argcount > 0 {
+        return if nfreevars > 0 {
+            Err(LiftErr::Structural("sample_args length mismatch".into()))
+        } else {
+            Ok(vec![ValType::I64; total])
+        };
+    }
     if tup.len() != argcount {
         return Err(LiftErr::Structural("sample_args length mismatch".into()));
     }
@@ -1450,6 +1484,15 @@ fn record_budget_block(key: usize, start_epoch: u64, block: BudgetBlock, count_f
     log_budget_block(&block);
 }
 
+fn lookup_closure_cache(code_ptr: usize, sig: &SigKey) -> Option<Arc<CompiledFn>> {
+    let cache = engine().closure_cache.lock();
+    cache
+        .compiled
+        .iter()
+        .find(|e| e.code_ptr == code_ptr && &e.sig == sig && epochs_valid(&e.compiled.epoch_checks))
+        .map(|e| Arc::clone(&e.compiled))
+}
+
 fn compile_and_install(
     py: Python<'_>,
     func: *mut PyObj,
@@ -1458,19 +1501,56 @@ fn compile_and_install(
     unhook_vc: Option<VectorcallFn>,
 ) -> Option<(Arc<CompiledFn>, Arc<FnCounters>)> {
     let (key, eng, count_fallback) = (func as usize, engine(), unhook_vc.is_some());
-    let (new_c, qname, mut ticket) = match build_compiled(py, func, sig_opt.clone()) {
-        Ok(triple) => triple,
-        Err(BuildFail::Budget(block)) => {
-            record_budget_block(key, start_epoch, block, count_fallback);
-            return None;
-        }
-        Err(BuildFail::Lift(err)) => {
-            if record_compile_failure(key, start_epoch, sig_opt, err, count_fallback)
-                && let Some(orig_vc) = unhook_vc
-            {
-                island::fn_set_vectorcall(func, orig_vc);
+    let closure_code = sig_opt.as_ref().and_then(|s| {
+        let fi = island::fn_info(py, func)?;
+        let code = fi.code?;
+        let meta = island::code_meta(py, code.as_ptr())?;
+        (meta.nfreevars() > 0).then(|| (code, s.clone()))
+    });
+    let cached = closure_code
+        .as_ref()
+        .and_then(|(c, s)| lookup_closure_cache(c.as_ptr() as usize, s));
+    let (new_c, qname, mut ticket) = if let Some(c) = cached {
+        let ticket = eng.budget.reserve_cached();
+        (c, String::new(), ticket)
+    } else {
+        match build_compiled(py, func, sig_opt.clone()) {
+            Ok(triple) => {
+                if let Some((ref code, _)) = closure_code
+                    && triple.0.epoch_checks.is_empty()
+                {
+                    let mut cache = eng.closure_cache.lock();
+                    let cp = code.as_ptr() as usize;
+                    if !cache
+                        .compiled
+                        .iter()
+                        .any(|e| e.code_ptr == cp && e.sig == triple.0.sig)
+                    {
+                        if cache.compiled.len() >= MAX_COMPILED_CLOSURE_CODES {
+                            cache.compiled.remove(0);
+                        }
+                        cache.compiled.push(ClosureCacheEntry {
+                            code_ptr: cp,
+                            sig: triple.0.sig.clone(),
+                            _code_ref: code.clone().unbind(),
+                            compiled: Arc::clone(&triple.0),
+                        });
+                    }
+                }
+                triple
             }
-            return None;
+            Err(BuildFail::Budget(block)) => {
+                record_budget_block(key, start_epoch, block, count_fallback);
+                return None;
+            }
+            Err(BuildFail::Lift(err)) => {
+                if record_compile_failure(key, start_epoch, sig_opt, err, count_fallback)
+                    && let Some(orig_vc) = unhook_vc
+                {
+                    island::fn_set_vectorcall(func, orig_vc);
+                }
+                return None;
+            }
         }
     };
     let (mut installed_seq, mut blocked_out, code_bytes) = (None, None, new_c.unit.len());
@@ -1864,13 +1944,37 @@ fn get_or_insert_record<R>(
 
 fn is_candidate_func(py: Python<'_>, func: *mut PyObj) -> bool {
     island::fn_info(py, func).is_some_and(|fi| {
-        fi.is_plain
-            && fi.has_exception_table == 0
-            && fi
-                .code
-                .as_ref()
-                .and_then(|c| island::code_meta(py, c.as_ptr()))
-                .is_some_and(|m| is_scalar_candidate(&m))
+        if !fi.is_plain || fi.has_exception_table != 0 {
+            return false;
+        }
+        let Some(c) = fi.code.as_ref() else {
+            return false;
+        };
+        let Some(m) = island::code_meta(py, c.as_ptr()) else {
+            return false;
+        };
+        let cp = c.as_ptr() as usize;
+        if m.nfreevars() > 0
+            && engine()
+                .closure_cache
+                .lock()
+                .rejected
+                .iter()
+                .any(|(p, _)| *p == cp)
+        {
+            return false;
+        }
+        let ok = is_scalar_candidate(&m);
+        if !ok && m.nfreevars() > 0 {
+            let mut cache = engine().closure_cache.lock();
+            if !cache.rejected.iter().any(|(p, _)| *p == cp) {
+                if cache.rejected.len() >= MAX_REJECTED_CLOSURE_CODES {
+                    cache.rejected.remove(0);
+                }
+                cache.rejected.push((cp, c.clone().unbind()));
+            }
+        }
+        ok
     })
 }
 
@@ -1901,8 +2005,8 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                 if let Some(ref r) = rem {
                     r.counters.merge_into(&eng.retired);
                     r.mark_specs_retired();
+                    island::hot_bump();
                 }
-                island::hot_bump();
                 drop(rem);
             }
             island::FUNC_EV_INVALIDATE => {
@@ -2028,10 +2132,16 @@ pub(crate) fn disable() {
     if !island::is_main_interpreter() {
         return;
     }
-    engine().enabled.store(false, Ordering::Release);
+    let eng = engine();
+    eng.enabled.store(false, Ordering::Release);
     island::hot_bump();
+    {
+        let mut cache = eng.closure_cache.lock();
+        cache.rejected.clear();
+        cache.compiled.clear();
+    }
     if is_gil() {
-        let r: Vec<_> = engine()
+        let r: Vec<_> = eng
             .registry
             .lock()
             .iter()

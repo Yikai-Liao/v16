@@ -845,6 +845,70 @@ class TestFreeThreadedRaces(unittest.TestCase):
         self.assertEqual(read_cells(3), 34)
         self.assertEqual(_V16.inspect(read_cells)["deopt_exits"], 0)
 
+    def test_closure_order_and_stop_315t(self) -> None:
+        """Out-of-order multi-cell reads and loop stop-flags preserve Python order on 3.15t."""
+        _V16.enable(warmup=1)
+        x = 0
+        y = 0
+
+        def read_yx() -> int:
+            return y - x
+
+        def write_xy() -> None:
+            nonlocal x, y
+            x = 1
+            y = 1
+
+        # co_freevars=('x', 'y'), bytecode reads y then x -> only 0 or -1 allowed (never 1).
+        self.assertEqual(read_yx.__code__.co_freevars, ("x", "y"))
+        impossible: list[int] = []
+        for _ in range(200):
+            x = 0
+            y = 0
+            bar = threading.Barrier(2)
+
+            def writer() -> None:
+                bar.wait()
+                write_xy()
+
+            wt = threading.Thread(target=writer)
+            wt.start()
+            bar.wait()
+            v = read_yx()
+            wt.join(timeout=5.0)
+            self.assertFalse(wt.is_alive(), "writer timed out")
+            if v == 1:
+                impossible.append(v)
+        self.assertEqual(impossible, [], f"impossible y - x == 1 observed: {impossible}")
+
+        stop = False
+
+        def spin_stop() -> int:
+            n = 0
+            while not stop:
+                n += 1
+            return n
+
+        def trigger() -> None:
+            nonlocal stop
+            stop = True
+
+        for _ in range(3):
+            stop = True
+            self.assertEqual(spin_stop(), 0)
+        stop = False
+        tt = threading.Timer(0.01, trigger)
+        tt.start()
+        try:
+            rt = threading.Thread(target=spin_stop)
+            rt.start()
+            rt.join(timeout=2.0)
+            self.assertFalse(rt.is_alive(), "spin_stop missed nonlocal stop update")
+        finally:
+            stop = True
+            tt.cancel()
+            tt.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

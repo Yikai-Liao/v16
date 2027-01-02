@@ -1145,17 +1145,24 @@ class TestContractHonesty(unittest.TestCase):
         assert_native_witness(self, i0, min_calls=2, label="closure_int_init")
         self.assertEqual(i0["entries"][0]["param_types"], ["i64", "i64"])
 
-        # Same scalar type mutation must not recompile or fall back.
-        set_val(25)
-        self.assertEqual(read(4), 30)
-        set_val(-5)
-        self.assertEqual(read(4), 0)
+        # Same scalar type mutation must reuse compiled code (verify with fuel=0).
+        set_fuel = getattr(_V16, "set_compile_fuel", None) or getattr(
+            getattr(_V16, "_v16", None), "set_compile_fuel", None
+        )
+        self.assertIsNotNone(set_fuel, "expected set_compile_fuel")
+        set_fuel(0)
+        try:
+            set_val(25)
+            self.assertEqual(read(4), 30)
+            set_val(-5)
+            self.assertEqual(read(4), 0)
+        finally:
+            set_fuel(None)
         i1 = _V16.inspect(read)
         assert_counter_deltas(
             self, i0, i1, native_ok_returns=2, deopt_exits=0, stock_fallbacks=0, label="closure_nonlocal_int"
         )
         self.assertEqual(len(i1["entries"]), 1, i1["entries"])
-        self.assertEqual(i1["compile_metrics"]["recompile_epoch"], 0, i1["compile_metrics"])
 
         # Polymorphic cell type changes (int -> float -> bool) stay native without deopts.
         set_val(2.5)
@@ -1304,25 +1311,75 @@ class TestContractHonesty(unittest.TestCase):
         assert_native_witness(self, _V16.inspect(inner_fn), min_calls=2, label="closure_nested")
         self.assertIs(_V16.inspect(mid_fn)["compiled"], False)
 
-        # Wide closure (30 args + 6 freevars = 36 > 32 stack buffer) exercises heap resize.
-        params = ", ".join(f"a{i}" for i in range(30))
-        expr = " + ".join([f"a{i}" for i in range(30)] + [f"f{j}" for j in range(6)])
-        ns: dict[str, Any] = {}
-        exec(
-            f"def mk_wide(f0, f1, f2, f3, f4, f5):\n"
-            f"    def wide({params}):\n"
-            f"        return {expr}\n"
-            f"    return wide\n",
-            ns,
-        )
-        wide_fn = ns["mk_wide"](1, 2, 3, 4, 5, 6)
-        args30 = tuple(range(30))
-        want_wide = sum(range(30)) + sum(range(1, 7))
-        for _ in range(3):
-            self.assertEqual(wide_fn(*args30), want_wide)
-        assert_native_witness(self, _V16.inspect(wide_fn), min_calls=2, label="closure_wide_36")
+        # Wide closures around 32-slot buffer use distinct positional weights to catch swaps.
+        for n_pos, n_free in ((30, 6), (28, 5), (32, 1)):
+            params = ", ".join(f"a{i}" for i in range(n_pos))
+            fparams = ", ".join(f"f{j}" for j in range(n_free))
+            terms = [f"{i + 1} * a{i}" for i in range(n_pos)] + [
+                f"{(31 + j) * (31 + j)} * f{j}" for j in range(n_free)
+            ]
+            expr = " + ".join(terms)
+            ns: dict[str, Any] = {}
+            exec(
+                f"def mk_wide({fparams}):\n"
+                f"    def wide({params}):\n"
+                f"        return {expr}\n"
+                f"    return wide\n",
+                ns,
+            )
+            fvals = tuple(j + 3 for j in range(n_free))
+            wide_fn = ns["mk_wide"](*fvals)
+            pos_args = tuple(i + 1 for i in range(n_pos))
+            with _V16.disabled():
+                want_wide = wide_fn(*pos_args)
+            for _ in range(3):
+                self.assertEqual(wide_fn(*pos_args), want_wide)
+            assert_native_witness(
+                self, _V16.inspect(wide_fn), min_calls=2, label=f"closure_wide_{n_pos}_{n_free}"
+            )
 
-        # Explicit compile/call and debug.dry_run with live float cell.
+        # Escaping float/int captures (incl. NaN & tuple alias & local) preserve `is`.
+        def make_esc(tok: Any) -> tuple[Any, Any, Any]:
+            def ret_tok() -> Any:
+                return tok
+
+            def ret_local() -> Any:
+                t = tok
+                return t
+
+            def ret_pair() -> Any:
+                return (tok, tok)
+
+            return ret_tok, ret_local, ret_pair
+
+        nan_tok = float("nan")
+        nan_map = {nan_tok: "found"}
+        big_i = 10**12 + 7
+        for tok in (nan_tok, big_i):
+            rt, rl, rp = make_esc(tok)
+            for _ in range(3):
+                got_t, got_l, got_p = rt(), rl(), rp()
+                self.assertIs(got_t, tok)
+                self.assertIs(got_l, tok)
+                self.assertIs(got_p[0], tok)
+                self.assertIs(got_p[1], tok)
+            if tok is nan_tok:
+                self.assertEqual(nan_map[rt()], "found")
+            self.assertIs(_V16.inspect(rt)["compiled"], False)
+
+        # Closure calling a global Python helper stays uncompiled (honest attribution).
+        def helper_fn(v: int) -> int:
+            return v + 1
+
+        def make_caller(k: int) -> Any:
+            return lambda x: helper_fn(x + k)
+
+        c_hlp = make_caller(3)
+        for _ in range(3):
+            self.assertEqual(c_hlp(4), 8)
+        self.assertIs(_V16.inspect(c_hlp)["compiled"], False)
+
+        # Explicit compile/call and debug.dry_run with live float cell (incl. 0-arg).
         def make_scale(factor: float) -> Any:
             def scale(x: int) -> float:
                 return x * factor
@@ -1334,9 +1391,29 @@ class TestContractHonesty(unittest.TestCase):
         dr = v16_debug.dry_run(scale, (4,))
         self.assertIs(dr["ok"], True, dr)
         self.assertIn("Cast", dr["prim_ir"], dr["prim_ir"])
+        zx: Any = 1
+        zy: Any = 2.5
+
+        def z_add() -> Any:
+            return zx + zy
+
+        def set_zx(v: Any) -> None:
+            nonlocal zx
+            zx = v
+
+        dr_z = v16_debug.dry_run(z_add, ())
+        self.assertIs(dr_z["ok"], True, dr_z)
+        self.assertIn("Cast", dr_z["prim_ir"], dr_z["prim_ir"])
+        set_zx("bad")
+        dr_z_bad = v16_debug.dry_run(z_add, ())
+        self.assertIs(dr_z_bad["ok"], False, dr_z_bad)
         ext = importlib.import_module("v16._v16")
         a7 = make_adder(7)
-        self.assertTrue(ext.compile(a7))
+        compiled_a7 = ext.compile(a7)
+        self.assertTrue(
+            compiled_a7,
+            f"ext.compile(make_adder(7)): got={compiled_a7!r} want=True inspect={_V16.inspect(a7)}",
+        )
         self.assertEqual(ext.call(a7, 5), 12)
         assert_native_witness(self, _V16.inspect(a7), min_calls=1, label="closure_explicit_call")
 

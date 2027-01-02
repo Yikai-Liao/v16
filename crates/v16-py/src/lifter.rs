@@ -320,6 +320,8 @@ struct LiftCtx<'a, 'py> {
     watch_key: Option<WatchFn>,
     graph: PrimGraph,
     free_params: Vec<ValueId>,
+    block_derefs: BTreeMap<BlockId, Vec<u16>>,
+    deref_in_loop: bool,
     blocks_by_key: BTreeMap<(usize, FrameShape), Vec<BlockId>>,
     header_pins: BTreeMap<BlockId, Vec<Pin>>,
     states_per_pc: Vec<usize>,
@@ -815,6 +817,18 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                         .checked_sub(self.meta.nlocals())
                         .filter(|&j| j < self.free_params.len())
                         .ok_or_else(|| s_err("LOAD_DEREF out of bounds"))?;
+                    if self
+                        .analysis
+                        .loops
+                        .iter()
+                        .any(|(&h, lp)| h <= pc && pc <= lp.end_pc)
+                    {
+                        self.deref_in_loop = true;
+                    }
+                    self.block_derefs
+                        .entry(bb)
+                        .or_default()
+                        .push(free_idx as u16);
                     frame.push_val(self.free_params[free_idx]);
                 }
                 Op::LoadFast(i) => frame.push_val(frame.load_local(i)?),
@@ -1364,6 +1378,8 @@ pub fn lift_function<'py>(
         watch_key,
         graph,
         free_params,
+        block_derefs: BTreeMap::new(),
+        deref_in_loop: false,
         blocks_by_key: BTreeMap::new(),
         header_pins: BTreeMap::new(),
         states_per_pc: vec![0; n_insns],
@@ -1374,6 +1390,18 @@ pub fn lift_function<'py>(
     ctx.emit_jump(entry, 0, &entry_frame, &[])?;
     while let Some((pc, shape, bb)) = ctx.worklist.pop_front() {
         ctx.process_block(pc, &shape, bb)?;
+    }
+    if island::abi_layout().is_free_threaded != 0
+        && (ctx.deref_in_loop || has_non_linear_deref(&ctx.graph, &ctx.block_derefs))
+    {
+        return Err(LiftErr::UnsupportedArgTypes(
+            "non-linearizable closure deref on 3.15t".into(),
+        ));
+    }
+    if !ctx.free_params.is_empty() && has_escaping_free_capture(&ctx.graph, &ctx.free_params) {
+        return Err(LiftErr::UnsupportedArgTypes(
+            "escaping closure capture".into(),
+        ));
     }
     let ret_kind = ctx.ret_kind.ok_or_else(|| s_err("no reachable return"))?;
     verify_graph(&ctx.graph).map_err(|e| LiftErr::Structural(format!("verify_graph: {e:?}")))?;
@@ -1389,6 +1417,57 @@ pub fn lift_function<'py>(
         epoch_checks: ctx.watched_epochs,
         guards_in_loop,
         has_safepoint,
+    })
+}
+
+fn has_non_linear_deref(graph: &PrimGraph, block_derefs: &BTreeMap<BlockId, Vec<u16>>) -> bool {
+    let mut max_in: BTreeMap<BlockId, u16> = BTreeMap::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (bid, blk) in &graph.blocks {
+            let mut cur = max_in.get(&bid).copied();
+            if let Some(ds) = block_derefs.get(&bid) {
+                for &idx in ds {
+                    if cur.is_some_and(|prev| prev >= idx) {
+                        return true;
+                    }
+                    cur = Some(idx);
+                }
+            }
+            if let Some(out) = cur {
+                for (to, _) in blk.term.succs().into_iter().flatten() {
+                    if max_in.get(&to).is_none_or(|&old| out > old) {
+                        max_in.insert(to, out);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_escaping_free_capture(graph: &PrimGraph, free_params: &[ValueId]) -> bool {
+    let mut aliases: std::collections::BTreeSet<ValueId> = free_params.iter().copied().collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for blk in graph.blocks.values() {
+            for (to, args) in blk.term.succs().into_iter().flatten() {
+                for (&a, &(p, _)) in args.iter().zip(&graph.blocks[to].params) {
+                    if aliases.contains(&a) && aliases.insert(p) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    let escapes = |v: ValueId| graph.value_types[v] != ValType::Bool && aliases.contains(&v);
+    graph.blocks.values().any(|blk| match &blk.term {
+        Terminator::Return(v) => escapes(*v),
+        Terminator::ReturnTuple(vs) => vs.iter().any(|&v| escapes(v)),
+        Terminator::Jump { .. } | Terminator::BranchIf { .. } | Terminator::Deopt { .. } => false,
     })
 }
 
