@@ -1045,6 +1045,78 @@ class TestContractHonesty(unittest.TestCase):
             assert_native_witness(self, info, min_calls=len(args_list), label=fn.__name__)
             self.assertEqual(info["op_names"].count("SafepointPoll"), exp_sp, info["op_names"])
 
+    def test_leaf_profile_and_trace_observed(self) -> None:
+        """Per-thread setprofile/settrace must observe compiled narrow and wide leaf functions."""
+        import sys
+
+        def leaf(a: int, b: int) -> int:
+            return a + b * 2
+
+        def leaf_wide(
+            a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int
+        ) -> int:
+            return a + b + c + d + e + f + g + h + i
+
+        cases = (
+            (leaf, (3, 4), 11),
+            (leaf_wide, (1, 2, 3, 4, 5, 6, 7, 8, 9), 45),
+        )
+        def make_hook(code: Any, events: list[str], ret_self: bool) -> Any:
+            def hook(frame: Any, event: str, _arg: Any) -> Any:
+                if frame.f_code is code:
+                    events.append(event)
+                return hook if ret_self else None
+
+            return hook
+
+        # Pre-allocate every callback before warming so releasing a prior hook cannot bump
+        # g_hot_epoch and send the observed wide call down the slow path.
+        probes: list[tuple[Any, str, Any, tuple[int, ...], int, list[str], Any]] = []
+        for installer, setter_name in (
+            (sys.setprofile, "setprofile"),
+            (sys.settrace, "settrace"),
+        ):
+            for fn, args, want in cases:
+                events: list[str] = []
+                hook = make_hook(fn.__code__, events, setter_name == "settrace")
+                probes.append((installer, setter_name, fn, args, want, events, hook))
+
+        for fn, args, want in cases:
+            for i in range(4):
+                self.assertEqual(fn(*args), want, f"{fn.__name__}{args} warmup#{i}")
+            assert_native_witness(self, _V16.inspect(fn), min_calls=4, label=fn.__name__)
+
+        for installer, setter_name, fn, args, want, events, hook in probes:
+            before = _V16.inspect(fn)
+            installer(hook)
+            try:
+                self.assertEqual(fn(*args), want, f"{setter_name}/{fn.__name__}{args} obs")
+            finally:
+                installer(None)
+            after_obs = _V16.inspect(fn)
+            self.assertIn("call", events, f"{setter_name}/{fn.__name__}{args}: {events}")
+            self.assertIn("return", events, f"{setter_name}/{fn.__name__}{args}: {events}")
+            assert_counter_deltas(
+                self,
+                before,
+                after_obs,
+                native_ok_returns=0,
+                stock_fallbacks=1,
+                deopt_exits=0,
+                label=f"{setter_name}/{fn.__name__}{args}/obs",
+            )
+            for i in range(4):
+                self.assertEqual(fn(*args), want, f"{setter_name}/{fn.__name__}{args} post#{i}")
+            assert_counter_deltas(
+                self,
+                after_obs,
+                _V16.inspect(fn),
+                native_ok_returns=4,
+                stock_fallbacks=0,
+                deopt_exits=0,
+                label=f"{setter_name}/{fn.__name__}{args}/post",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
