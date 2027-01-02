@@ -23,5 +23,8 @@ v16-ir = { path = "../v16-ir" }
 cc.workspace = true
 pyo3-build-config.workspace = true
 
+[dev-dependencies]
+loom.workspace = true
+
 [lints]
 workspace = true
