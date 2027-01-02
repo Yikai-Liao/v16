@@ -206,28 +206,46 @@ def _assert_async_line_interrupt(fn: Any, label: str, run_n: int = 80_000_000) -
         except BaseException as exc:  # noqa: BLE001 - collect background probe exception for test assertion
             errors.append(exc)
 
-    sys.monitoring.use_tool_id(tool, f"v16-anticheat-{label}")
+    before = v16.inspect(fn)
+    before_cuts = (before.get("compile_metrics") or {}).get("cutpoint_hits", 0)
+    before_deopt = before.get("deopt_exits", 0)
+    tool_reserved = False
+    worker = threading.Thread(target=runner, daemon=True)
+    # Start the worker before reserving a monitoring tool id; registering a tool
+    # name alone counts as an observer in py315.c and forces stock entry.
+    worker.start()
     try:
-        sys.monitoring.register_callback(tool, sys.monitoring.events.LINE, _on_line)
-        worker = threading.Thread(target=runner, daemon=True)
-        worker.start()
         if not started.wait(timeout=2.0):
             raise AssertionError(f"{label} worker thread failed to start")
         time.sleep(0.002)
+        sys.monitoring.use_tool_id(tool, f"v16-anticheat-{label}")
+        tool_reserved = True
+        sys.monitoring.register_callback(tool, sys.monitoring.events.LINE, _on_line)
         sys.monitoring.set_local_events(tool, fn.__code__, sys.monitoring.events.LINE)
         sys.monitoring.set_events(tool, sys.monitoring.events.LINE)
         worker.join(timeout=10.0)
         if worker.is_alive():
             raise AssertionError(f"{label} ignored async sys.monitoring LINE event (>10s)")
     finally:
-        sys.monitoring.set_events(tool, 0)
-        sys.monitoring.set_local_events(tool, fn.__code__, 0)
-        sys.monitoring.register_callback(tool, sys.monitoring.events.LINE, None)
-        sys.monitoring.free_tool_id(tool)
+        if tool_reserved:
+            sys.monitoring.set_events(tool, 0)
+            sys.monitoring.set_local_events(tool, fn.__code__, 0)
+            sys.monitoring.register_callback(tool, sys.monitoring.events.LINE, None)
+            sys.monitoring.free_tool_id(tool)
+        if worker.is_alive():
+            worker.join(timeout=1.0)
     if errors:
         raise errors[0]
+    after = v16.inspect(fn)
+    cut_delta = (after.get("compile_metrics") or {}).get("cutpoint_hits", 0) - before_cuts
+    deopt_delta = after.get("deopt_exits", 0) - before_deopt
     if not hits:
         raise AssertionError(f"{label} finished without firing any async LINE event")
+    if cut_delta <= deopt_delta:
+        raise AssertionError(
+            f"{label} did not interrupt a native loop via safepoint poll "
+            f"(cutpoint_hits delta={cut_delta}, deopt_exits delta={deopt_delta}, hits={len(hits)})"
+        )
     return len(hits)
 
 
@@ -379,6 +397,13 @@ class TestAntiCheatGates(unittest.TestCase):
             self.assertTrue({"Binary", "Compare", "SafepointPoll"} <= set(prim_ir), f"{label}: {prim_ir}")
             self.assertTrue(bool({"BranchIf", "Jump"} & set(info["op_names"])), f"{label}: {info['op_names']}")
             _assert_async_line_interrupt(fn, label)
+            # Entry-time observer must fail (stock fallback has cutpoint_hits delta=0).
+            sys.monitoring.use_tool_id(sys.monitoring.OPTIMIZER_ID, f"v16-entry-obs-{label}")
+            try:
+                with self.assertRaisesRegex(AssertionError, "cutpoint_hits delta=0"):
+                    _assert_async_line_interrupt(fn, label)
+            finally:
+                sys.monitoring.free_tool_id(sys.monitoring.OPTIMIZER_ID)
 
     def test_gate3_honest_primir_coverage_witness(self) -> None:
         schema = debug.prim_schema()
