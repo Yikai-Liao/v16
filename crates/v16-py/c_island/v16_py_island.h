@@ -144,6 +144,8 @@ uint32_t v16_enter_wide(
 );
 int v16_eval_breaker_snapshot(const uintptr_t **eb_ptr, uint64_t *clean_val);
 uint32_t v16_unbox_scalar(PyObject *obj, uint64_t *bits);
+int v16_long_to_bytes(PyObject *obj, uint8_t *buf, size_t cap, size_t *out_len);
+PyObject *v16_long_from_bytes(const uint8_t *buf, size_t len);
 const char *v16_module_method(PyObject *obj, PyObject *owner, const char *module);
 uint32_t v16_classify_builtin(PyObject *obj);
 vectorcallfunc v16_fn_get_vectorcall(PyObject *fn);

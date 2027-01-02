@@ -243,6 +243,8 @@ unsafe extern "C" {
     ) -> u32;
     fn v16_eval_breaker_snapshot(eb: *mut *const usize, clean: *mut u64) -> c_int;
     fn v16_unbox_scalar(obj: *mut PyObj, bits: *mut u64) -> u32;
+    fn v16_long_to_bytes(obj: *mut PyObj, buf: *mut u8, cap: usize, out_len: *mut usize) -> c_int;
+    fn v16_long_from_bytes(buf: *const u8, len: usize) -> *mut PyObj;
     fn v16_module_method(
         obj: *mut PyObj,
         owner: *mut PyObj,
@@ -794,6 +796,226 @@ pub fn unbox_scalar(obj: *mut PyObj) -> Option<PyScalar> {
         4 => Some(PyScalar::None),
         _ => None,
     }
+}
+
+/// Exact signed little-endian two's-complement bytes for an arbitrary-precision `PyLong`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BigConst(Box<[u8]>);
+
+impl BigConst {
+    fn from_signed_le(mut bytes: Vec<u8>) -> Self {
+        while bytes.len() > 1 {
+            let (last, prev) = (bytes[bytes.len() - 1], bytes[bytes.len() - 2]);
+            let redundant =
+                (last == 0x00 && (prev & 0x80) == 0) || (last == 0xFF && (prev & 0x80) != 0);
+            if !redundant {
+                break;
+            }
+            bytes.pop();
+        }
+        Self(bytes.into_boxed_slice())
+    }
+
+    pub fn from_i64(v: i64) -> Self {
+        Self::from_signed_le(v.to_le_bytes().to_vec())
+    }
+
+    pub fn is_neg(&self) -> bool {
+        self.0.last().is_some_and(|&b| (b & 0x80) != 0)
+    }
+
+    pub fn to_i64(&self) -> Option<i64> {
+        if self.0.len() > 8 {
+            return None;
+        }
+        let mut buf = [if self.is_neg() { 0xFF } else { 0x00 }; 8];
+        buf[..self.0.len()].copy_from_slice(&self.0);
+        Some(i64::from_le_bytes(buf))
+    }
+}
+
+/// Total arbitrary-precision integer binary operators that cannot raise domain errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BigBinOp {
+    Add,
+    Sub,
+    Mul,
+    BitAnd,
+    BitOr,
+    BitXor,
+}
+
+impl BigBinOp {
+    pub const fn from_ir(op: BinaryOp) -> Option<Self> {
+        match op {
+            BinaryOp::Add => Some(Self::Add),
+            BinaryOp::Sub => Some(Self::Sub),
+            BinaryOp::Mul => Some(Self::Mul),
+            BinaryOp::BitAnd => Some(Self::BitAnd),
+            BinaryOp::BitOr => Some(Self::BitOr),
+            BinaryOp::BitXor => Some(Self::BitXor),
+            BinaryOp::Div
+            | BinaryOp::FloorDiv
+            | BinaryOp::Mod
+            | BinaryOp::Shl
+            | BinaryOp::Shr
+            | BinaryOp::Math(_) => None,
+        }
+    }
+}
+
+/// Total arbitrary-precision integer unary operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BigUnOp {
+    Neg,
+    BitNot,
+    Abs,
+}
+
+pub fn unbox_bigint(obj: *mut PyObj) -> Option<BigConst> {
+    let mut stack = [0u8; 32];
+    let mut needed = 0usize;
+    // SAFETY: `v16_long_to_bytes` validates exact `PyLong` and writes within `cap`.
+    let rc = unsafe { v16_long_to_bytes(obj, stack.as_mut_ptr(), stack.len(), &mut needed) };
+    if rc == 1 {
+        return Some(BigConst::from_signed_le(stack[..needed].to_vec()));
+    }
+    if rc != -1 || needed == 0 {
+        return None;
+    }
+    let mut heap = vec![0u8; needed];
+    // SAFETY: `heap` is allocated to the exact byte length reported by `v16_long_to_bytes`.
+    let rc2 = unsafe { v16_long_to_bytes(obj, heap.as_mut_ptr(), heap.len(), &mut needed) };
+    (rc2 == 1).then(|| {
+        heap.truncate(needed);
+        BigConst::from_signed_le(heap)
+    })
+}
+
+pub fn box_big_const(bc: &BigConst) -> *mut PyObj {
+    // SAFETY: `bc.0` holds valid two's-complement bytes; caller is attached and unlocked.
+    unsafe { v16_long_from_bytes(bc.0.as_ptr(), bc.0.len()) }
+}
+
+pub fn big_eval_bin(op: BigBinOp, a: *mut PyObj, b: *mut PyObj) -> *mut PyObj {
+    // SAFETY: `a` and `b` are live `PyLong` pointers; caller propagates NULL on error.
+    unsafe {
+        match op {
+            BigBinOp::Add => ffi::PyNumber_Add(a, b),
+            BigBinOp::Sub => ffi::PyNumber_Subtract(a, b),
+            BigBinOp::Mul => ffi::PyNumber_Multiply(a, b),
+            BigBinOp::BitAnd => ffi::PyNumber_And(a, b),
+            BigBinOp::BitOr => ffi::PyNumber_Or(a, b),
+            BigBinOp::BitXor => ffi::PyNumber_Xor(a, b),
+        }
+    }
+}
+
+pub fn big_eval_un(op: BigUnOp, a: *mut PyObj) -> *mut PyObj {
+    // SAFETY: `a` is a live `PyLong` pointer; caller propagates NULL on error.
+    unsafe {
+        match op {
+            BigUnOp::Neg => ffi::PyNumber_Negative(a),
+            BigUnOp::BitNot => ffi::PyNumber_Invert(a),
+            BigUnOp::Abs => ffi::PyNumber_Absolute(a),
+        }
+    }
+}
+
+fn with_boxed_pair<R>(
+    a: &BigConst,
+    b: &BigConst,
+    f: impl FnOnce(*mut PyObj, *mut PyObj) -> R,
+) -> R {
+    assert_unlocked();
+    let (pa, pb) = (box_big_const(a), box_big_const(b));
+    let out = f(pa, pb);
+    // SAFETY: `pa` and `pb` are owned references from `box_big_const`.
+    unsafe {
+        ffi::Py_XDECREF(pb);
+        ffi::Py_XDECREF(pa);
+    }
+    out
+}
+
+fn take_folded_long(res: *mut PyObj) -> Option<BigConst> {
+    let out = (!res.is_null()).then(|| unbox_bigint(res)).flatten();
+    // SAFETY: Clears Python errors on failed fold and decrefs owned `res`.
+    unsafe {
+        if res.is_null() || out.is_none() {
+            ffi::PyErr_Clear();
+        }
+        ffi::Py_XDECREF(res);
+    }
+    out
+}
+
+pub fn big_to_f64(_py: Python<'_>, bc: &BigConst) -> Option<f64> {
+    assert_unlocked();
+    let obj = box_big_const(bc);
+    // SAFETY: Checks NULL/error, clears on failure, and decrefs owned `obj`.
+    unsafe {
+        if obj.is_null() {
+            ffi::PyErr_Clear();
+            return None;
+        }
+        let val = ffi::PyLong_AsDouble(obj);
+        let ok = !(val == -1.0 && !ffi::PyErr_Occurred().is_null());
+        if !ok {
+            ffi::PyErr_Clear();
+        }
+        ffi::Py_DECREF(obj);
+        ok.then_some(val)
+    }
+}
+
+pub fn big_fold_bin(_py: Python<'_>, op: BigBinOp, a: &BigConst, b: &BigConst) -> Option<BigConst> {
+    with_boxed_pair(a, b, |pa, pb| {
+        let res = if !pa.is_null() && !pb.is_null() {
+            big_eval_bin(op, pa, pb)
+        } else {
+            ptr::null_mut()
+        };
+        take_folded_long(res)
+    })
+}
+
+pub fn big_fold_un(_py: Python<'_>, op: BigUnOp, a: &BigConst) -> Option<BigConst> {
+    assert_unlocked();
+    let pa = box_big_const(a);
+    let res = if !pa.is_null() {
+        big_eval_un(op, pa)
+    } else {
+        ptr::null_mut()
+    };
+    // SAFETY: `pa` is owned by this function.
+    unsafe { ffi::Py_XDECREF(pa) };
+    take_folded_long(res)
+}
+
+pub fn big_cmp(_py: Python<'_>, pred: CmpPred, a: &BigConst, b: &BigConst) -> Option<bool> {
+    let op = match pred {
+        CmpPred::Lt => ffi::Py_LT,
+        CmpPred::Le => ffi::Py_LE,
+        CmpPred::Eq => ffi::Py_EQ,
+        CmpPred::Ne => ffi::Py_NE,
+        CmpPred::Gt => ffi::Py_GT,
+        CmpPred::Ge => ffi::Py_GE,
+    };
+    with_boxed_pair(a, b, |pa, pb| {
+        // SAFETY: `pa` and `pb` are owned by `with_boxed_pair`.
+        unsafe {
+            let rc = if !pa.is_null() && !pb.is_null() {
+                ffi::PyObject_RichCompareBool(pa, pb, op)
+            } else {
+                -1
+            };
+            if rc < 0 {
+                ffi::PyErr_Clear();
+            }
+            (rc >= 0).then_some(rc != 0)
+        }
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

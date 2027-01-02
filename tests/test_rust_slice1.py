@@ -1216,5 +1216,125 @@ class TestResumeFrame(unittest.TestCase):
         self.assertEqual(out, [50])
 
 
+class TestBigintConsts(unittest.TestCase):
+    def setUp(self) -> None:
+        _v16.enable(warmup=1)
+
+    def tearDown(self) -> None:
+        _v16.disable()
+
+    def test_bigint_const_and_tuple_ret(self) -> None:
+        def boundary(seed: int, n: int) -> tuple[int, int, float]:
+            acc = 0
+            for i in range(n):
+                x = (1 << 53) + seed + i - 1
+                acc += int(float(x))
+            return acc, (1 << 63) + seed, float((1 << 53) + 1)
+
+        def pure_big() -> int:
+            return 1 << 63
+
+        def dag_big(seed: int) -> int:
+            c = 1606938044258990275541962092341162602522202993782792835301376  # 1 << 200
+            a = c + seed
+            b = a + a
+            return b - c
+
+        i64_min = -(1 << 63)
+        i64_max = (1 << 63) - 1
+        samples = (0, 1, -1, 42, -1000, True, False)
+        for seed in samples:
+            _v16.disable()
+            exp_b = boundary(seed, 16)
+            exp_d = dag_big(seed)
+            _v16.enable(warmup=1)
+            self.assertEqual(boundary(seed, 16), exp_b)
+            self.assertEqual(dag_big(seed), exp_d)
+        self.assertEqual(pure_big(), 1 << 63)
+        for name, fn, n in (("boundary", boundary, 7), ("dag_big", dag_big, 7), ("pure_big", pure_big, 1)):
+            info = _v16.inspect(fn)
+            assert_native_witness(self, info, min_calls=n, label=name)
+            self.assertEqual(info["guards_in_loop"], 0, name)
+        # i64_min/i64_max overflow `(1 << 53) + seed` inside the loop and deopt cleanly.
+        for seed in (i64_min, i64_max):
+            _v16.disable()
+            exp_b = boundary(seed, 16)
+            exp_d = dag_big(seed)
+            _v16.enable(warmup=1)
+            self.assertEqual(boundary(seed, 16), exp_b)
+            self.assertEqual(dag_big(seed), exp_d)
+        self.assertEqual(_v16.inspect(boundary)["deopt_exits"], 2)
+        self.assertEqual(_v16.inspect(dag_big)["deopt_exits"], 0)
+
+    def test_bigint_edges_fold_and_cmp(self) -> None:
+        def fold_i64(x: int) -> tuple[int, int, int, int]:
+            hi = (1 << 63) - 1
+            lo = -(1 << 63)
+            neg_ovf = -(1 << 63) - 1
+            big_f = float(1 << 63)
+            return hi + x, lo + x, neg_ovf - x, int(big_f == 9223372036854775808.0)
+
+        def cmp_edges(x: int) -> tuple[bool, bool, bool, bool, bool, bool]:
+            hi = 1 << 63
+            lo = -(1 << 63) - 1
+            return (x < hi, x >= hi, x == hi, x > lo, x <= lo, not (not hi) and not (not lo))
+
+        def unary_big(x: int) -> tuple[int, int, int]:
+            c = -(1 << 70)
+            return abs(c) + x, (-c) + x, (~c) + x
+
+        def float_ovf() -> float:
+            return float(1 << 1024)
+
+        _v16.disable()
+        exp_f0 = fold_i64(0)
+        _v16.enable(warmup=1)
+        self.assertEqual(fold_i64(0), exp_f0)
+        assert_native_witness(self, _v16.inspect(fold_i64), min_calls=1, label="fold_i64")
+        # x=-5 overflows lo+x and x=5 overflows hi+x cleanly via deopt.
+        for x in (-5, 5):
+            _v16.disable()
+            exp_fx = fold_i64(x)
+            _v16.enable(warmup=1)
+            self.assertEqual(fold_i64(x), exp_fx)
+        self.assertEqual(_v16.inspect(fold_i64)["deopt_exits"], 2)
+
+        for x in (-5, 0, 5):
+            _v16.disable()
+            e2 = cmp_edges(x)
+            e3 = unary_big(x)
+            _v16.enable(warmup=1)
+            self.assertEqual(cmp_edges(x), e2)
+            self.assertEqual(unary_big(x), e3)
+        for fn in (cmp_edges, unary_big):
+            assert_native_witness(self, _v16.inspect(fn), min_calls=3, label=fn.__name__)
+        with self.assertRaises(OverflowError):
+            float_ovf()
+
+    def test_bigint_cfg_and_deopt_parity(self) -> None:
+        ns: dict[str, object] = {"BIG": 1 << 63}
+        exec("def add_g(x):\n    return BIG + x\n", ns)
+        add_g = ns["add_g"]
+        self.assertEqual(add_g(5), (1 << 63) + 5)  # type: ignore[operator]
+        assert_native_witness(self, _v16.inspect(add_g), min_calls=1, label="add_g")
+        ns["BIG"] = 1 << 65
+        self.assertEqual(add_g(5), (1 << 65) + 5)  # type: ignore[operator]
+
+        def loop_acc(n: int) -> int:
+            y = 1 << 63
+            for _ in range(n):
+                y = y + 1
+            return y
+
+        self.assertEqual(loop_acc(4), (1 << 63) + 4)
+        self.assertGreaterEqual(_v16.inspect(loop_acc)["stock_fallbacks"], 1)
+
+        def neg_arg(seed: int) -> int:
+            return (1 << 63) + seed
+
+        self.assertEqual(neg_arg(3), (1 << 63) + 3)
+        self.assertEqual(neg_arg(1 << 80), (1 << 63) + (1 << 80))
+
+
 if __name__ == "__main__":
     unittest.main()
