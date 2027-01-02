@@ -19,6 +19,7 @@ QUICK_PY_TESTS = (
     "tests/test_rust_slice1.py",
     "tests/test_contract_honesty.py",
     "tests/test_protocol_parity.py",
+    "tests/test_formal_soundness.py",
     "tests/test_lifecycle_uaf.py",
     "tests/test_315t_races.py",
     "tests/test_offline_exporters.py",
