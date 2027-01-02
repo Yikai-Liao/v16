@@ -11,8 +11,8 @@ use std::sync::OnceLock;
 
 use pyo3::exceptions::PyOverflowError;
 use pyo3::ffi;
-use pyo3::types::{PyDict, PyDictMethods, PyList};
-use pyo3::{Bound, PyAny, PyErr, PyResult, Python};
+use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyList, PyModule};
+use pyo3::{Borrowed, Bound, PyAny, PyErr, PyResult, Python};
 use v16_codegen::{JitRuntime, LibmTable, MathStatus};
 use v16_ir::{BinaryOp, CmpPred, Math1, Math2};
 
@@ -256,7 +256,6 @@ unsafe extern "C" {
         owner: *mut PyObj,
         module: *const c_char,
     ) -> *const c_char;
-    fn v16_classify_builtin(obj: *mut PyObj) -> u32;
     fn v16_fn_get_vectorcall(f: *mut PyObj) -> VectorcallFn;
     fn v16_fn_stock_vectorcall() -> VectorcallFn;
     fn v16_fn_set_vectorcall(f: *mut PyObj, vc: VectorcallFn);
@@ -267,10 +266,8 @@ unsafe extern "C" {
         fi: *mut c_int,
         di: *mut c_int,
     ) -> c_int;
-    fn v16_watch_dict(wid: c_int, d: *mut PyObj) -> c_int;
     fn v16_dict_key_ascii(k: *mut PyObj, p: *mut *const u8, n: *mut usize) -> u32;
     fn v16_dict_lookup(d: *mut PyObj, k: *mut PyObj, out: *mut *mut PyObj) -> c_int;
-    fn v16_collect_live_functions(g: *mut PyObj) -> *mut PyObj;
     safe fn sqrt(x: f64) -> f64;
     safe fn cbrt(x: f64) -> f64;
     safe fn sin(x: f64) -> f64;
@@ -564,14 +561,13 @@ pub fn tuple_item(tup: *mut PyObj, idx: usize) -> Option<*mut PyObj> {
     }
 }
 
-/// Safe metadata snapshot for a live `PyCodeObject`, bound to `Python<'py>`.
-#[derive(Clone, Copy)]
-pub struct CodeMeta<'py> {
+/// Safe metadata snapshot for a live `PyCodeObject`, bound to its owning `Bound<'a, PyAny>`.
+pub struct CodeMeta<'a> {
     raw: RawCodeMeta,
-    _py: PhantomData<Python<'py>>,
+    _owner: PhantomData<&'a Bound<'a, PyAny>>,
 }
 
-impl<'py> CodeMeta<'py> {
+impl<'a> CodeMeta<'a> {
     pub fn argcount(&self) -> usize {
         self.raw.argcount as usize
     }
@@ -590,32 +586,37 @@ impl<'py> CodeMeta<'py> {
     pub fn name_at(&self, idx: u32) -> Option<*mut PyObj> {
         tuple_item(self.raw.names, idx as usize)
     }
-    pub fn decode(&self) -> CodeIter<'py> {
+    pub fn decode(&self) -> CodeIter<'a> {
         CodeIter {
             units: self.raw.units,
             len: self.raw.code_len,
             ip: 0,
-            _py: PhantomData,
+            _owner: PhantomData,
         }
     }
 }
 
 /// Safe lifetime-bound iterator yielding normalized [`CanonicalInstr`]s from `c_island`.
-pub struct CodeIter<'py> {
+pub struct CodeIter<'a> {
     units: *const u16,
     len: usize,
     ip: usize,
-    _py: PhantomData<Python<'py>>,
+    _owner: PhantomData<&'a Bound<'a, PyAny>>,
 }
 
-impl<'py> Iterator for CodeIter<'py> {
+#[inline]
+fn local_idx(v: u32) -> Result<u16, &'static str> {
+    u16::try_from(v).map_err(|_| "local index exceeds u16")
+}
+
+impl<'a> Iterator for CodeIter<'a> {
     type Item = Result<CanonicalInstr, &'static str>;
     fn next(&mut self) -> Option<Self::Item> {
         if self.units.is_null() {
             return None;
         }
         let mut raw = MaybeUninit::<RawDecodedInstr>::zeroed();
-        // SAFETY: `units[..len]` remains valid while the caller holds the live `PyCodeObject` and `'py`.
+        // SAFETY: `units[..len]` remains valid while `_owner` pins the live `PyCodeObject`.
         let (rc, r) = unsafe {
             let rc = v16_decode_instr(self.units, self.len, &mut self.ip, raw.as_mut_ptr());
             (rc, raw.assume_init())
@@ -630,11 +631,23 @@ impl<'py> Iterator for CodeIter<'py> {
         use CanonicalOp as Op;
         let op = match r.op {
             raw_op::NOP => Op::Nop,
-            raw_op::LOAD_FAST => Op::LoadFast(r.arg as u16),
-            raw_op::LOAD_FAST_PAIR => Op::LoadFastPair(r.arg as u16, r.aux as u16),
-            raw_op::STORE_FAST => Op::StoreFast(r.arg as u16),
-            raw_op::STORE_FAST_PAIR => Op::StoreFastPair(r.arg as u16, r.aux as u16),
-            raw_op::STORE_LOAD_FAST => Op::StoreLoadFast(r.arg as u16, r.aux as u16),
+            raw_op::LOAD_FAST
+            | raw_op::LOAD_FAST_PAIR
+            | raw_op::STORE_FAST
+            | raw_op::STORE_FAST_PAIR
+            | raw_op::STORE_LOAD_FAST => match (local_idx(r.arg), local_idx(r.aux)) {
+                (Ok(a), Ok(b)) => match r.op {
+                    raw_op::LOAD_FAST => Op::LoadFast(a),
+                    raw_op::LOAD_FAST_PAIR => Op::LoadFastPair(a, b),
+                    raw_op::STORE_FAST => Op::StoreFast(a),
+                    raw_op::STORE_FAST_PAIR => Op::StoreFastPair(a, b),
+                    _ => Op::StoreLoadFast(a, b),
+                },
+                _ => {
+                    self.units = ptr::null();
+                    return Some(Err("local index exceeds u16"));
+                }
+            },
             raw_op::LOAD_CONST => Op::LoadConst(r.arg),
             raw_op::LOAD_SMALL_INT => Op::LoadSmallInt(i64::from(r.arg)),
             raw_op::LOAD_OBJECT => Op::LoadObject(r.obj_const),
@@ -677,24 +690,50 @@ impl<'py> Iterator for CodeIter<'py> {
     }
 }
 
-pub fn code_meta<'py>(_py: Python<'py>, code: *mut PyObj) -> Option<CodeMeta<'py>> {
+pub fn code_meta<'a>(_py: Python<'_>, code: &'a Bound<'a, PyAny>) -> Option<CodeMeta<'a>> {
     assert_unlocked();
     let mut raw = MaybeUninit::<RawCodeMeta>::zeroed();
-    // SAFETY: Caller passes a valid `PyCodeObject*` while holding `'py`.
+    // SAFETY: `code` pins the live `PyCodeObject` for the entire lifetime `'a`.
     unsafe {
-        (v16_code_meta(code, raw.as_mut_ptr()) == 1).then(|| CodeMeta {
+        (v16_code_meta(code.as_ptr(), raw.as_mut_ptr()) == 1).then(|| CodeMeta {
             raw: raw.assume_init(),
-            _py: PhantomData,
+            _owner: PhantomData,
         })
     }
 }
 
+/// Thread-bound (`!Send + !Sync`) eval-breaker snapshot tied to the attached Python thread.
+pub struct ThreadEvalBreaker<'py> {
+    ptr: *const usize,
+    clean: usize,
+    _thread: PhantomData<*mut ()>,
+    _py: PhantomData<Python<'py>>,
+}
+
+impl<'py> ThreadEvalBreaker<'py> {
+    #[inline]
+    pub fn ptr(&self) -> *const usize {
+        self.ptr
+    }
+
+    #[inline]
+    pub fn clean(&self) -> usize {
+        self.clean
+    }
+}
+
 #[inline]
-pub fn eval_breaker_snapshot(_py: Python<'_>) -> Option<(*const usize, usize)> {
+pub fn eval_breaker_snapshot<'py>(_py: Python<'py>) -> Option<ThreadEvalBreaker<'py>> {
     let (mut eb_ptr, mut clean_val) = (ptr::null(), 0u64);
     // SAFETY: Called on the executing Python thread with active Python thread state.
-    (unsafe { v16_eval_breaker_snapshot(&mut eb_ptr, &mut clean_val) } == 1)
-        .then_some((eb_ptr, clean_val as usize))
+    (unsafe { v16_eval_breaker_snapshot(&mut eb_ptr, &mut clean_val) } == 1).then_some(
+        ThreadEvalBreaker {
+            ptr: eb_ptr,
+            clean: clean_val as usize,
+            _thread: PhantomData,
+            _py: PhantomData,
+        },
+    )
 }
 
 #[inline]
@@ -849,14 +888,26 @@ pub fn classify_math(obj: &Bound<'_, PyAny>, owner: &pyo3::Py<PyAny>) -> Option<
 }
 
 #[inline]
+pub fn is_exact_module(obj: &Bound<'_, PyAny>) -> bool {
+    obj.is_exact_instance_of::<PyModule>()
+}
+
+#[inline]
 pub fn classify_builtin(obj: &Bound<'_, PyAny>) -> Option<BuiltinKind> {
-    // SAFETY: Bound pins the callable and its defining module throughout the check.
-    match unsafe { v16_classify_builtin(obj.as_ptr()) } {
-        1 => Some(BuiltinKind::Range),
-        2 => Some(BuiltinKind::Int),
-        3 => Some(BuiltinKind::Float),
-        4 => Some(BuiltinKind::Abs),
-        _ => None,
+    let p = obj.as_ptr();
+    // SAFETY: `obj` pins the callable; `v16_module_method` checks exact CFunction and module table.
+    unsafe {
+        if p == (&raw mut ffi::PyRange_Type).cast() {
+            return Some(BuiltinKind::Range);
+        }
+        if p == (&raw mut ffi::PyLong_Type).cast() {
+            return Some(BuiltinKind::Int);
+        }
+        if p == (&raw mut ffi::PyFloat_Type).cast() {
+            return Some(BuiltinKind::Float);
+        }
+        let name = v16_module_method(p, ptr::null_mut(), c"builtins".as_ptr());
+        (!name.is_null() && CStr::from_ptr(name).to_bytes() == b"abs").then_some(BuiltinKind::Abs)
     }
 }
 
@@ -917,12 +968,14 @@ pub enum DictKeyKind<'a> {
 }
 
 #[inline]
-pub fn classify_dict_key<'a>(key: *mut PyObj) -> DictKeyKind<'a> {
+pub fn classify_dict_key<'a>(key: Option<Borrowed<'a, '_, PyAny>>) -> DictKeyKind<'a> {
+    let Some(key) = key else {
+        return DictKeyKind::Wildcard;
+    };
     let (mut ptr, mut len) = (ptr::null(), 0usize);
-    // SAFETY: `v16_dict_key_ascii` accepts NULL, checks `PyUnicode_CheckExact`/`IS_ASCII`,
-    // and returns borrowed read-only bytes valid for the lifetime of `key`.
+    // SAFETY: `key` pins the object for `'a`; `v16_dict_key_ascii` returns borrowed read-only bytes.
     unsafe {
-        match v16_dict_key_ascii(key, &mut ptr, &mut len) {
+        match v16_dict_key_ascii(key.as_ptr(), &mut ptr, &mut len) {
             1 if !ptr.is_null() => DictKeyKind::Ascii(std::slice::from_raw_parts(ptr, len)),
             2 => DictKeyKind::NonAsciiExact,
             _ => DictKeyKind::Wildcard,
@@ -956,10 +1009,60 @@ pub fn dict_lookup<'py>(py: Python<'py>, d: *mut PyObj, k: *mut PyObj) -> DictLo
 
 pub fn collect_live_functions<'py>(py: Python<'py>, g: *mut PyObj) -> Option<Bound<'py, PyList>> {
     assert_unlocked();
-    // SAFETY: `v16_collect_live_functions` snapshots dicts under critical sections into a new owned PyList.
+    // SAFETY: Attached caller supplies a live globals dict (or NULL); uses public CPython C API.
     unsafe {
-        Bound::from_owned_ptr_or_opt(py, v16_collect_live_functions(g))
-            .and_then(|o| o.cast_into::<PyList>().ok())
+        let append_dict = |dict: *mut PyObj, dst: *mut PyObj, want_modules: bool| -> bool {
+            if dict.is_null() || ffi::PyDict_Check(dict) == 0 {
+                return true;
+            }
+            let (mut pos, mut k, mut v, mut ok) = (0, ptr::null_mut(), ptr::null_mut(), true);
+            #[cfg(Py_GIL_DISABLED)]
+            let mut cs = MaybeUninit::<ffi::PyCriticalSection>::uninit();
+            #[cfg(Py_GIL_DISABLED)]
+            ffi::PyCriticalSection_Begin(cs.as_mut_ptr(), dict);
+            while ffi::PyDict_Next(dict, &mut pos, &mut k, &mut v) != 0 {
+                let keep = if want_modules {
+                    ffi::PyModule_Check(v) != 0
+                } else {
+                    ffi::PyFunction_Check(v) != 0
+                };
+                if keep && ffi::PyList_Append(dst, v) < 0 {
+                    ffi::PyErr_Clear();
+                    ok = false;
+                    break;
+                }
+            }
+            #[cfg(Py_GIL_DISABLED)]
+            ffi::PyCriticalSection_End(cs.as_mut_ptr());
+            ok
+        };
+        let out = ffi::PyList_New(0);
+        if out.is_null() {
+            ffi::PyErr_Clear();
+            return None;
+        }
+        if !append_dict(g, out, false) {
+            ffi::Py_DECREF(out);
+            return None;
+        }
+        let mods = ffi::PyList_New(0);
+        if !mods.is_null() && append_dict(ffi::PyImport_GetModuleDict(), mods, true) {
+            for i in 0..ffi::PyList_GET_SIZE(mods) {
+                let md = ffi::PyModule_GetDict(ffi::PyList_GET_ITEM(mods, i));
+                if !md.is_null() && !append_dict(md, out, false) {
+                    break;
+                }
+                if !ffi::PyErr_Occurred().is_null() {
+                    ffi::PyErr_Clear();
+                }
+            }
+        } else if !ffi::PyErr_Occurred().is_null() {
+            ffi::PyErr_Clear();
+        }
+        if !mods.is_null() {
+            ffi::Py_DECREF(mods);
+        }
+        Bound::from_owned_ptr_or_opt(py, out).and_then(|o| o.cast_into::<PyList>().ok())
     }
 }
 
@@ -975,6 +1078,30 @@ pub fn register_watchers(fcb: FuncEventCb, dcb: DictEventCb) -> Result<(i32, i32
 #[inline]
 pub fn watch_dict(watcher_id: i32, dict: *mut PyObj) -> bool {
     assert_unlocked();
+    if watcher_id < 0 || dict.is_null() {
+        return false;
+    }
     // SAFETY: Caller passes a live dict pointer and valid watcher id outside locks.
-    unsafe { v16_watch_dict(watcher_id, dict) == 0 }
+    unsafe {
+        if ffi::PyDict_CheckExact(dict) == 0 {
+            return false;
+        }
+        if ffi::PyDict_Watch(watcher_id, dict) == 0 {
+            return true;
+        }
+        ffi::PyErr_Clear();
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::local_idx;
+
+    #[test]
+    fn local_idx_checked_bounds() {
+        assert_eq!(local_idx(0), Ok(0));
+        assert_eq!(local_idx(u32::from(u16::MAX)), Ok(u16::MAX));
+        assert!(local_idx(u32::from(u16::MAX) + 1).is_err());
+    }
 }

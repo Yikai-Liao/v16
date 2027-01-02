@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
+use pyo3::Borrowed;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
@@ -278,6 +279,7 @@ pub struct CompiledFn {
     pub sig: SigKey,
     pub ret_kind: RetKind,
     pub has_safepoint: bool,
+    pub uses_math_attr: bool,
     pub epoch_checks: Vec<(Arc<WatchedEpoch>, u64)>,
     pub guards_in_loop: u64,
     pub guards_hoisted_licm: u64,
@@ -471,6 +473,7 @@ pub struct FnRecord {
     pub specs: Vec<Arc<CompiledFn>>,
     pub rejected_sigs: Vec<SigKey>,
     pub blocked_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
+    pub retry_math_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
     pub blocked_fuel_epoch: Option<u64>,
     pub blocked_size_epoch: u64,
     pub blocked_size_sigs: FlatMap<SigKey, Vec<(Arc<WatchedEpoch>, u64)>>,
@@ -486,6 +489,10 @@ pub struct FnRecord {
 impl FnRecord {
     fn is_blocked(&self) -> bool {
         !self.blocked_epochs.is_empty() && epochs_valid(&self.blocked_epochs)
+    }
+
+    fn retry_math_blocked(&self, math_exact: bool) -> bool {
+        !self.retry_math_epochs.is_empty() && !math_exact && epochs_valid(&self.retry_math_epochs)
     }
 
     fn is_fuel_blocked(&self, budget: &CompileBudget) -> bool {
@@ -589,6 +596,7 @@ impl FnRecord {
         }
         self.qualname.get_or_insert_with(|| qname.to_owned());
         self.blocked_epochs.clear();
+        self.retry_math_epochs.clear();
         self.blocked_fuel_epoch = None;
         self.remove_size_block(budget, &new_c.sig);
         self.rejected_sigs.retain(|s| *s != new_c.sig);
@@ -699,6 +707,7 @@ struct Engine {
     retired: FnCounters,
     reset_base: [AtomicU64; 3],
     stat_compiled: AtomicU64,
+    stat_lift_attempts: AtomicU64,
     stat_fn_meta_allocs: AtomicU64,
     stat_unit_allocs: AtomicU64,
     stat_invalidations: AtomicU64,
@@ -933,7 +942,11 @@ fn ensure_watchers() -> Option<(i32, i32)> {
         .ok()
 }
 
-fn watch_dict_key(d: *mut PyObj, k: *mut PyObj) -> Result<(Arc<WatchedEpoch>, u64), String> {
+fn watch_dict_key(
+    py: Python<'_>,
+    d: *mut PyObj,
+    k: *mut PyObj,
+) -> Result<(Arc<WatchedEpoch>, u64), String> {
     if d.is_null() {
         return Err("null dict to watch".into());
     }
@@ -942,7 +955,9 @@ fn watch_dict_key(d: *mut PyObj, k: *mut PyObj) -> Result<(Arc<WatchedEpoch>, u6
     if !engine().dict_epochs.lock().contains_key(&dkey) && !island::watch_dict(dict_id, d) {
         return Err("failed to watch dict".into());
     }
-    let key_kind = island::classify_dict_key(k);
+    // SAFETY: Caller passes a valid dict key (or NULL) pinned while attached to `py`.
+    let key_b = unsafe { Borrowed::from_ptr_or_opt(py, k) };
+    let key_kind = island::classify_dict_key(key_b);
     let mut map = engine().dict_epochs.lock();
     if !map.contains_key(&dkey) {
         map.insert(dkey, DictEpochEntry::default());
@@ -1014,7 +1029,7 @@ fn compile_to_artifact(
     let meta = fi
         .code
         .as_ref()
-        .and_then(|c| island::code_meta(py, c.as_ptr()))
+        .and_then(|c| island::code_meta(py, c))
         .ok_or_else(|| LiftErr::Structural("code_meta failed".into()))?;
     let arg_types = resolve_types(meta.argcount())?;
     let mut lifted = lift_function(py, &fi, &meta, &arg_types, ensure_canon(py), watch)?;
@@ -1292,6 +1307,7 @@ fn build_compiled(
     let arch =
         TargetArch::host().map_err(|e| BuildFail::Lift(LiftErr::Structural(e.to_string())))?;
     let _ = ensure_watchers();
+    eng.stat_lift_attempts.fetch_add(1, Ordering::Relaxed);
     let (lifted, sig, art, opt) = compile_to_artifact(
         py,
         f,
@@ -1322,6 +1338,7 @@ fn build_compiled(
         sig,
         ret_kind: lifted.ret_kind,
         has_safepoint: lifted.has_safepoint,
+        uses_math_attr: lifted.uses_math_attr,
         epoch_checks: lifted.epoch_checks,
         guards_in_loop: lifted.guards_in_loop,
         guards_hoisted_licm: opt.guards_hoisted_licm as u64,
@@ -1386,6 +1403,10 @@ fn record_compile_failure(
                 }
                 let unhook = auto && r.bump_unsupported_miss(false);
                 (unhook, in_v, None)
+            }
+            LiftErr::Retryable { watched_epochs, .. } => {
+                r.retry_math_epochs = watched_epochs;
+                (false, in_v, None)
             }
             LiftErr::UnsupportedGlobal { watched_epochs, .. } => {
                 r.recompiles = r.recompiles.saturating_add(1);
@@ -1524,6 +1545,11 @@ fn dispatch_slow(
     let paused = eng.disable_depth.load(Ordering::Acquire) != 0;
     let enabled = eng.enabled.load(Ordering::Acquire);
     let no_forced_deopt = (eng.deopt_state.load(Ordering::Acquire) >> 32) == 0;
+    let math_exact = eng
+        .canon
+        .get()
+        .and_then(|c| c.math_mod.as_ref())
+        .is_none_or(|m| island::is_exact_module(m.bind(py)));
     let (found, compile_args, orig_vc, restore) = {
         let mut reg = eng.registry.lock();
         if let Some(rec) = reg.get_mut(&key) {
@@ -1561,6 +1587,9 @@ fn dispatch_slow(
                         || rec.verify_depth > 0;
                     if !warm {
                         (None, None, orig, false)
+                    } else if rec.retry_math_blocked(math_exact) {
+                        rec.counters.inc(C_FALLBACK);
+                        (None, None, orig, false)
                     } else if rec.should_compile_sig(&eng.budget, &s) {
                         if rec
                             .compiling
@@ -1568,6 +1597,7 @@ fn dispatch_slow(
                             .is_ok()
                         {
                             rec.blocked_epochs.clear();
+                            rec.retry_math_epochs.clear();
                             rec.blocked_fuel_epoch = None;
                             rec.remove_size_block(&eng.budget, &s);
                             (
@@ -1601,6 +1631,7 @@ fn dispatch_slow(
             (None, None, island::fn_stock_vectorcall(), false)
         }
     };
+    let was_found = found.is_some();
     let (comp, counters) = match (found, compile_args) {
         (Some(pair), _) => pair,
         (None, Some((s, ep, flight))) => {
@@ -1620,6 +1651,22 @@ fn dispatch_slow(
         }
     };
 
+    let math_guard_mod = comp
+        .uses_math_attr
+        .then(|| eng.canon.get().and_then(|c| c.math_mod.as_ref()))
+        .flatten();
+    if comp.uses_math_attr {
+        let ok = if is_gil() && was_found {
+            math_exact
+        } else {
+            math_guard_mod.is_some_and(|m| island::is_exact_module(m.bind(py)))
+        };
+        if !ok {
+            counters.inc(C_FALLBACK);
+            return cf.call_orig(orig_vc);
+        }
+    }
+
     let guard = comp.unit.guard();
     let entry_addr = guard.rx_ptr() as usize;
     let ret_types = match &comp.ret_kind {
@@ -1629,6 +1676,7 @@ fn dispatch_slow(
     if let Some(pub_h) = comp.published.get()
         && !pub_h.is_retired()
         && !explicit
+        && !comp.uses_math_attr
         && nargs <= 32
         && ret_types.len() <= 8
         && no_forced_deopt
@@ -1651,15 +1699,18 @@ fn dispatch_slow(
             pre_ge,
         );
     }
-    let (eb_ptr, clean_val) = if comp.has_safepoint {
+    let eb_snap = if comp.has_safepoint {
         let Some(snap) = island::eval_breaker_snapshot(py) else {
             counters.inc(C_FALLBACK);
             return cf.call_orig(orig_vc);
         };
-        snap
+        Some(snap)
     } else {
-        (ptr::null(), 0)
+        None
     };
+    let (eb_ptr, clean_val) = eb_snap
+        .as_ref()
+        .map_or((ptr::null(), 0), |s| (s.ptr(), s.clean()));
     let rt = JitRuntime {
         eval_breaker_ptr: eb_ptr,
         clean_eval_breaker: clean_val,
@@ -1690,7 +1741,8 @@ fn dispatch_slow(
     } else {
         raw_status
     };
-    if status == STATUS_OK {
+    let math_ok = is_gil() || math_guard_mod.is_none_or(|m| island::is_exact_module(m.bind(py)));
+    if status == STATUS_OK && math_ok {
         counters.inc(C_NATIVE);
         let res = box_result(out_slice, &comp.ret_kind);
         drop(smr);
@@ -1698,7 +1750,12 @@ fn dispatch_slow(
     } else {
         // Release `LocalGuard` before invoking arbitrary Python via `orig_vc`.
         drop(smr);
-        finish_non_ok_exit(cf, status, Some(&counters), orig_vc)
+        let exit_status = if status == STATUS_OK {
+            STATUS_SAFEPOINT
+        } else {
+            status
+        };
+        finish_non_ok_exit(cf, exit_status, Some(&counters), orig_vc)
     }
 }
 
@@ -1820,7 +1877,7 @@ fn is_candidate_func(py: Python<'_>, func: *mut PyObj) -> bool {
             && fi
                 .code
                 .as_ref()
-                .and_then(|c| island::code_meta(py, c.as_ptr()))
+                .and_then(|c| island::code_meta(py, c))
                 .is_some_and(|m| is_scalar_candidate(&m))
     })
 }
@@ -1869,6 +1926,7 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                             Vec::new()
                         };
                         r.blocked_epochs.clear();
+                        r.retry_math_epochs.clear();
                         r.clear_budget_blocks();
                         r.rejected_sigs.clear();
                         r.unsupported_misses = 0;
@@ -1897,7 +1955,13 @@ extern "C" fn dict_watcher_cb(event: u32, dict: *mut PyObj, key_obj: *mut PyObj)
                 true
             })
         } else {
-            let kind = island::classify_dict_key(key_obj);
+            // SAFETY: CPython passes an attached thread state and live `key_obj` (or NULL) to dict watcher.
+            let (py, key_b) = unsafe {
+                let py = Python::assume_attached();
+                (py, Borrowed::from_ptr_or_opt(py, key_obj))
+            };
+            let _ = py;
+            let kind = island::classify_dict_key(key_b);
             eng.dict_epochs
                 .lock()
                 .get(&dkey)
@@ -2095,10 +2159,7 @@ pub(crate) fn _end_verify(func: &Bound<'_, PyAny>, token: u64) -> PyResult<()> {
 
 fn default_i64_sig(py: Python<'_>, func: *mut PyObj) -> Option<SigKey> {
     let fi = island::fn_info(py, func).filter(|i| i.is_plain)?;
-    let meta = fi
-        .code
-        .as_ref()
-        .and_then(|c| island::code_meta(py, c.as_ptr()))?;
+    let meta = fi.code.as_ref().and_then(|c| island::code_meta(py, c))?;
     Some(SigKey::from_types(&vec![ValType::I64; meta.argcount()]))
 }
 
@@ -2335,6 +2396,7 @@ pub(crate) fn stats<'py>(py: Python<'py>, reset: bool) -> PyResult<Bound<'py, Py
     let unit_reclaims = eng.pool.stats().reclaimed_units;
     Ok(pydict!(py;
         "compiled_functions" => compiled, "compiled_fns" => compiled,
+        "lift_attempts" => rd(&eng.stat_lift_attempts, 0),
         "tracked_functions" => tracked, "fn_meta_allocs" => rd(&eng.stat_fn_meta_allocs, 0),
         "unit_allocs" => rd(&eng.stat_unit_allocs, 0), "unit_reclaims" => unit_reclaims,
         "native_calls" => native,
@@ -2415,6 +2477,7 @@ mod tests {
             sig,
             ret_kind: RetKind::Scalar(ValType::I64),
             has_safepoint: false,
+            uses_math_attr: false,
             epoch_checks,
             guards_in_loop: 0,
             guards_hoisted_licm: 0,

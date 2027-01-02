@@ -727,15 +727,6 @@ const char *v16_module_method(PyObject *obj, PyObject *owner, const char *module
     return NULL;
 }
 
-uint32_t v16_classify_builtin(PyObject *obj) {
-    if (obj == (PyObject *)&PyRange_Type) return V16_BUILTIN_RANGE;
-    if (obj == (PyObject *)&PyLong_Type) return V16_BUILTIN_INT;
-    if (obj == (PyObject *)&PyFloat_Type) return V16_BUILTIN_FLOAT;
-    const char *name = v16_module_method(obj, NULL, "builtins");
-    if (name != NULL && strcmp(name, "abs") == 0) return V16_BUILTIN_ABS;
-    return V16_BUILTIN_NONE;
-}
-
 vectorcallfunc v16_fn_get_vectorcall(PyObject *fn) {
     if (fn == NULL || !PyFunction_Check(fn)) return NULL;
     const PyFunctionObject *fo = (const PyFunctionObject *)fn;
@@ -830,13 +821,6 @@ uint32_t v16_dict_key_ascii(PyObject *key, const uint8_t **ptr, size_t *len) {
     return V16_KEY_ASCII;
 }
 
-int v16_watch_dict(int watcher_id, PyObject *dict) {
-    if (watcher_id < 0 || dict == NULL || !PyDict_CheckExact(dict)) return -1;
-    if (PyDict_Watch(watcher_id, dict) == 0) return 0;
-    PyErr_Clear();
-    return -1;
-}
-
 // Returns 1 with a new reference in *out, 0 for an exact-dict miss, or -1 when the
 // mapping, key, or table kind could invoke Python code or cannot be watched safely.
 int v16_dict_lookup(PyObject *dict, PyObject *key, PyObject **out) {
@@ -863,48 +847,6 @@ int v16_dict_lookup(PyObject *dict, PyObject *key, PyObject **out) {
     if (rc == 0) return 0;
     *out = val;
     return 1;
-}
-
-static int append_dict_values(PyObject *dict, PyObject *dst, int want_modules) {
-    if (dict == NULL || !PyDict_Check(dict)) return 1;
-    Py_ssize_t pos = 0;
-    PyObject *k = NULL, *v = NULL;
-    int ok = 1;
-    Py_BEGIN_CRITICAL_SECTION(dict);
-    while (PyDict_Next(dict, &pos, &k, &v)) {
-        if ((want_modules ? PyModule_Check(v) : PyFunction_Check(v)) &&
-            PyList_Append(dst, v) < 0) {
-            PyErr_Clear();
-            ok = 0;
-            break;
-        }
-    }
-    Py_END_CRITICAL_SECTION();
-    return ok;
-}
-
-PyObject *v16_collect_live_functions(PyObject *caller_globals) {
-    PyObject *out = PyList_New(0);
-    if (out == NULL) {
-        PyErr_Clear();
-        return NULL;
-    }
-    if (!append_dict_values(caller_globals, out, 0)) {
-        Py_DECREF(out);
-        return NULL;
-    }
-    PyObject *mods = PyList_New(0);
-    if (mods != NULL && append_dict_values(PyImport_GetModuleDict(), mods, 1)) {
-        for (Py_ssize_t i = 0; i < PyList_GET_SIZE(mods); ++i) {
-            PyObject *md = PyModule_GetDict(PyList_GET_ITEM(mods, i));
-            if (md != NULL && !append_dict_values(md, out, 0)) break;
-            if (PyErr_Occurred()) PyErr_Clear();
-        }
-    } else if (PyErr_Occurred()) {
-        PyErr_Clear();
-    }
-    Py_XDECREF(mods);
-    return out;
 }
 
 static PyObject *box_deopt_slot(const V16DeoptSlot *s) {

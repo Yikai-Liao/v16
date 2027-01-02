@@ -66,6 +66,10 @@ pub enum LiftErr {
         watched_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
     },
     UnsupportedArgTypes(String),
+    Retryable {
+        reason: String,
+        watched_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
+    },
     Structural(String),
 }
 
@@ -78,6 +82,7 @@ impl LiftErr {
             }
             Self::UnsupportedGlobal { reason, .. }
             | Self::UnsupportedArgTypes(reason)
+            | Self::Retryable { reason, .. }
             | Self::Structural(reason) => reason,
         }
     }
@@ -126,6 +131,7 @@ pub struct LiftedFn {
     pub epoch_checks: Vec<(Arc<WatchedEpoch>, u64)>,
     pub guards_in_loop: u64,
     pub has_safepoint: bool,
+    pub uses_math_attr: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -275,7 +281,8 @@ impl Frame<ValueId> {
     }
 }
 
-pub type WatchFn = fn(*mut PyObj, *mut PyObj) -> Result<(Arc<WatchedEpoch>, u64), String>;
+pub type WatchFn =
+    fn(Python<'_>, *mut PyObj, *mut PyObj) -> Result<(Arc<WatchedEpoch>, u64), String>;
 
 struct LoopInfo {
     end_pc: usize,
@@ -309,7 +316,7 @@ type Pin = (usize, usize, usize, ValueId);
 
 struct LiftCtx<'a, 'py> {
     py: Python<'py>,
-    meta: &'a CodeMeta<'py>,
+    meta: &'a CodeMeta<'a>,
     insns: Vec<CanonicalInstr>,
     offset_to_idx: BTreeMap<u32, usize>,
     analysis: BytecodeAnalysis,
@@ -325,6 +332,7 @@ struct LiftCtx<'a, 'py> {
     worklist: VecDeque<(usize, FrameShape, BlockId)>,
     watched_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
     ret_kind: Option<RetKind>,
+    uses_math_attr: bool,
 }
 
 impl<'a, 'py> LiftCtx<'a, 'py> {
@@ -347,7 +355,7 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         let Some(hook) = self.watch_key else {
             return Ok(None);
         };
-        let (ep, snap) = hook(dict, key).map_err(LiftErr::Structural)?;
+        let (ep, snap) = hook(self.py, dict, key).map_err(LiftErr::Structural)?;
         if let Some(existing) = self
             .watched_epochs
             .iter()
@@ -362,6 +370,13 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
     fn is_loop_header(&self, pc: usize) -> bool {
         self.analysis.loops.contains_key(&pc)
             || matches!(self.insns[pc].op, CanonicalOp::ForIter(_))
+    }
+
+    fn is_in_loop(&self, pc: usize) -> bool {
+        self.analysis
+            .loops
+            .iter()
+            .any(|(&h, lp)| h <= pc && pc <= lp.end_pc)
     }
 
     fn is_block_start(&self, pc: usize) -> bool {
@@ -622,6 +637,7 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         bb: BlockId,
         name_idx: u32,
         push_null: bool,
+        in_loop: bool,
     ) -> Result<StackSlot, LiftErr> {
         let name = self
             .meta
@@ -648,11 +664,22 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         if let Some(b) = island::classify_builtin(&obj) {
             Ok(StackSlot::Static(StaticSlot::Builtin(b)))
         } else if CanonicalBuiltins::is_obj(&self.canon.math_mod, raw) {
+            if !island::is_exact_module(&obj) {
+                return Err(LiftErr::Retryable {
+                    reason: "math module subclass".into(),
+                    watched_epochs: fail_eps,
+                });
+            }
             Ok(StackSlot::Static(StaticSlot::MathMod))
         } else if !push_null
             && let Some(s) = island::unbox_scalar(raw)
             && !matches!(s, PyScalar::None)
         {
+            if in_loop && island::abi_layout().is_free_threaded != 0 {
+                return Err(LiftErr::UnsupportedArgTypes(
+                    "loop-invariant global scalar unsupported on 3.15t".into(),
+                ));
+            }
             Ok(self.scalar_slot(bb, s))
         } else {
             Err(LiftErr::UnsupportedGlobal {
@@ -832,7 +859,7 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                 }
                 Op::LoadObject(obj) => self.push_py_const(bb, Some(obj), &mut frame)?,
                 Op::LoadGlobal(name_idx, push_null) => {
-                    let gs = self.resolve_global(bb, name_idx, push_null)?;
+                    let gs = self.resolve_global(bb, name_idx, push_null, self.is_in_loop(pc))?;
                     frame.push_with_null(gs, push_null);
                 }
                 Op::LoadAttr(name_idx, load_method) => {
@@ -842,6 +869,7 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                         .ok_or_else(|| s_err("attr OOB"))?;
                     let slot = match frame.pop_slot("LOAD_ATTR underflow")? {
                         StackSlot::Static(StaticSlot::MathMod) => {
+                            self.uses_math_attr = true;
                             let md = CanonicalBuiltins::raw_ptr(&self.canon.math_dict);
                             let m_eps: Vec<(Arc<WatchedEpoch>, u64)> =
                                 self.watch_dict_key(md, name)?.into_iter().collect();
@@ -1282,10 +1310,10 @@ pub fn is_scalar_candidate(meta: &CodeMeta<'_>) -> bool {
 }
 
 /// Lift a plain Python function specialized for `arg_types` into a verified [`PrimGraph`].
-pub fn lift_function<'py>(
+pub fn lift_function<'py, 'c>(
     py: Python<'py>,
     info: &FnInfo<'py>,
-    meta: &CodeMeta<'py>,
+    meta: &'c CodeMeta<'c>,
     arg_types: &[ValType],
     canon: &CanonicalBuiltins,
     watch_key: Option<WatchFn>,
@@ -1344,6 +1372,7 @@ pub fn lift_function<'py>(
         worklist: VecDeque::new(),
         watched_epochs: Vec::new(),
         ret_kind: None,
+        uses_math_attr: false,
     };
     ctx.emit_jump(entry, 0, &entry_frame, &[])?;
     while let Some((pc, shape, bb)) = ctx.worklist.pop_front() {
@@ -1363,6 +1392,7 @@ pub fn lift_function<'py>(
         epoch_checks: ctx.watched_epochs,
         guards_in_loop,
         has_safepoint,
+        uses_math_attr: ctx.uses_math_attr,
     })
 }
 

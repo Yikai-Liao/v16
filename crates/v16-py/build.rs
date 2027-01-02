@@ -133,6 +133,7 @@ fn audit_c_island(dir: &Path) {
 }
 
 fn main() {
+    pyo3_build_config::use_pyo3_cfgs();
     let cfg = pyo3_build_config::get();
     let v = cfg.version();
     let island_c = match (v.major, v.minor) {

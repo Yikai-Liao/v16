@@ -535,7 +535,9 @@ class TestRustSlice1B(unittest.TestCase):
         for name, fn in (("loop_sin", loop_sin), ("loop_div", loop_div)):
             info = _v16.inspect(fn)
             assert_native_witness(self, info, label=name)
-            self.assertGreater(info["guards_in_loop"], 0, f"{name} expected guards_in_loop > 0")
+            self.assertGreater(
+                info["guards_in_loop"], 0, f"{name} expected guards_in_loop > 0"
+            )
 
     def test_nested_loop_single_safepoint(self) -> None:
         def nested_while(size: int) -> int:
@@ -841,6 +843,7 @@ class TestRustSlice1B(unittest.TestCase):
         self.assertEqual(_fhex(got4[1]), _fhex(exp4[1]))
         self.assertIs(got4[2], True)
         self.assertEqual(_fhex(got4[3]), _fhex(exp4[3]))
+        self.assertNotEqual(_fhex(got4[3]), _fhex(0.0))
         assert_native_witness(self, _v16.inspect(float_const_fn), label="float_const_fn")
 
         # load_method=False path (LOAD_ATTR + PUSH_NULL via non-method binding).

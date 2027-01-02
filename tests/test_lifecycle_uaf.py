@@ -691,9 +691,10 @@ class TestLifecycleUaf(unittest.TestCase):
         ns: dict[str, Any] = {"BIAS": 7}
         exec(
             "def live_spin(n, bias):\n"
+            "    b = BIAS\n"
             "    acc = bias\n"
             "    for i in range(n):\n"
-            "        acc += (i ^ 3) + BIAS\n"
+            "        acc += (i ^ 3) + b\n"
             "    return acc\n",
             ns,
         )
