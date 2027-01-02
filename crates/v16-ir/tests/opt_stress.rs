@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use v16_ir::{
     BinaryOp, CmpPred, EvalExit, EvalVal, PrimGraph, Terminator, Val, ValType, const_fold,
-    eval_reference, gvn, licm, optimize_graph, prune_cfg, verify_graph,
+    eval_reference, gvn, licm, lower_domain_guards, optimize_graph, prune_cfg, verify_graph,
 };
 
 fn assert_eval_eq(a: &PrimGraph, b: &PrimGraph, args: &[Val], limit: usize) {
@@ -757,4 +757,58 @@ fn trampoline_cycles_terminate() {
     assert!(prune_cfg(&mut g2));
     assert_eq!(verify_graph(&g2), Ok(()));
     assert_eval_eq(&orig2, &g2, &[Val::I64(7)], 32);
+}
+
+#[test]
+fn lower_guards_safe_const_div_linear() {
+    for op in [BinaryOp::FloorDiv, BinaryOp::Mod] {
+        for n in [2usize, 64] {
+            let mut g = PrimGraph::new_i64(1);
+            let e = g.entry;
+            let x = g.param(e, 0);
+            let mut acc = x;
+            for _ in 0..n {
+                // Distinct literal loads mirror the lifter's per-LOAD_CONST ValueId.
+                let k = g.const_i64(e, 7);
+                let q = g.binary(e, op, x, k);
+                acc = g.binary(e, BinaryOp::Add, acc, q);
+            }
+            g.set_term(e, Terminator::Return(acc));
+            let orig = g.clone();
+            let before = g.blocks.len();
+            lower_domain_guards(&mut g);
+            let after = g.blocks.len();
+            assert_eq!(
+                after, before,
+                "unexpected overflow guard blocks for op={op:?} n={n}: before={before} after={after}"
+            );
+            assert_eq!(verify_graph(&g), Ok(()));
+            assert_eval_eq(&orig, &g, &[Val::I64(100)], 512);
+        }
+
+        let mut dyn_g = PrimGraph::new_i64(2);
+        let e = dyn_g.entry;
+        let (x, y) = (dyn_g.param(e, 0), dyn_g.param(e, 1));
+        let q = dyn_g.binary(e, op, x, y);
+        dyn_g.set_term(e, Terminator::Return(q));
+        let orig = dyn_g.clone();
+        let before = dyn_g.blocks.len();
+        lower_domain_guards(&mut dyn_g);
+        assert!(
+            dyn_g.blocks.len() > before,
+            "dynamic op={op:?} must emit overflow guard blocks"
+        );
+        assert_eq!(verify_graph(&dyn_g), Ok(()));
+        for bad in [
+            [Val::I64(7), Val::I64(0)],
+            [Val::I64(i64::MIN), Val::I64(-1)],
+        ] {
+            let got = eval_reference(&dyn_g, &bad, 64);
+            assert!(
+                matches!(got, Err(EvalExit::Deopt(_))),
+                "dynamic op={op:?} args={bad:?} got={got:?}, expected Deopt"
+            );
+        }
+        assert_eval_eq(&orig, &dyn_g, &[Val::I64(7), Val::I64(3)], 64);
+    }
 }

@@ -761,7 +761,7 @@ fn lower_domain_guards_impl(g: &mut PrimGraph) {
         }
         let orig = std::mem::take(&mut g.blocks[bb].insts);
         let mut cur = bb;
-        for iid in orig {
+        for &iid in &orig {
             if let Some(plan) = guard_plan(g, g.insts[iid].op) {
                 match plan {
                     P::Cmp(p, v, k, inv) => guard_cmp(g, cur, p, v, k, inv),
@@ -786,15 +786,20 @@ fn lower_domain_guards_impl(g: &mut PrimGraph) {
                     P::IntDiv(lhs, rhs) => {
                         let tbl = const_i64.get_or_insert_with(|| {
                             let mut m = SecondaryMap::<ValueId, Option<i64>>::new();
-                            for blk in g.blocks.values() {
-                                for &ci in &blk.insts {
+                            let mut scan = |insts: &[_]| {
+                                for &ci in insts {
                                     if let (PrimOp::Constant { val: K::I64(c) }, Some((v, _))) =
                                         (g.insts[ci].op, g.insts[ci].result)
                                     {
                                         m[v] = Some(c);
                                     }
                                 }
+                            };
+                            for blk in g.blocks.values() {
+                                scan(&blk.insts);
                             }
+                            // `bb` is detached into `orig`; scan it so later literals stay visible.
+                            scan(&orig);
                             m
                         });
                         guard_cmp(g, cur, C::Ne, rhs, K::I64(0), false);
