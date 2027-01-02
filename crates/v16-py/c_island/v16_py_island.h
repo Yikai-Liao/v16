@@ -148,6 +148,7 @@ uint32_t v16_unbox_scalar(PyObject *obj, uint64_t *bits);
 const char *v16_module_method(PyObject *obj, PyObject *owner, const char *module);
 int v16_is_math_module_any(PyObject *obj);
 int v16_is_math_module(PyObject *obj);
+int v16_is_module_data_descr(PyObject *name);
 int v16_fn_binding_is_exact_module(PyObject *fn, PyObject *key, int from_builtins);
 PyObject *v16_module_dict(PyObject *mod);
 uint32_t v16_classify_builtin(PyObject *obj);

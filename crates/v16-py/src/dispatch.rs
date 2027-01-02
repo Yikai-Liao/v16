@@ -2030,15 +2030,18 @@ pub(crate) fn inspect<'py>(
         cm.set_item(k, 0u64)?;
     }
     let spec_active =
-        |s: &CompiledFn| epochs_valid(&s.epoch_checks) && exact_mods_valid(&s.exact_mods, fptr);
+        |s: &CompiledFn| exact_mods_valid(&s.exact_mods, fptr) && epochs_valid(&s.epoch_checks);
     let entries = PyList::empty(py);
+    let mut any_active = false;
     for s in &specs {
+        let active = spec_active(s);
+        any_active |= active;
         let ptys: Vec<_> = s.sig.to_vec().into_iter().map(ValType::name).collect();
-        entries.append(pydict!(py; "param_types" => ptys, "code_bytes" => s.unit.len() as u64, "active" => spec_active(s)))?;
+        entries.append(pydict!(py; "param_types" => ptys, "code_bytes" => s.unit.len() as u64, "active" => active))?;
     }
     Ok(pydict!(py;
         "schema" => "v16.inspect.v2", "compiled" => !specs.is_empty(),
-        "active" => specs.iter().any(|s| spec_active(s)),
+        "active" => any_active,
         "vectorcall_bound" => vectorcall_bound, "compile_metrics" => cm,
         "native_ok_returns" => nat, "deopt_exits" => deopt, "stock_fallbacks" => fb,
         "native_calls" => nat, "bailout_calls" => deopt, "guards_in_loop" => guards_in_loop,

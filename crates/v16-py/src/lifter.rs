@@ -666,10 +666,12 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         name_idx: u32,
         push_null: bool,
     ) -> Result<StackSlot, LiftErr> {
-        let name = self
+        let name_obj = self
             .meta
             .name_at(name_idx)
+            .and_then(|p| island::own_borrowed_obj(self.py, p))
             .ok_or_else(|| s_err("global OOB"))?;
+        let name = name_obj.as_ptr();
         let mut fail_eps: Vec<(Arc<WatchedEpoch>, u64)> = self
             .watch_dict_key(self.globals_dict, name)?
             .into_iter()
@@ -702,10 +704,8 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                 Some(i) => i,
                 None => {
                     let i = self.pinned_objs.len();
-                    let key_obj = island::own_borrowed_obj(self.py, name)
-                        .ok_or_else(|| s_err("missing global name"))?;
                     self.pinned_objs.push(obj);
-                    self.pinned_bindings.push((key_obj, from_builtins));
+                    self.pinned_bindings.push((name_obj, from_builtins));
                     self.pinned_epochs.push(Vec::new());
                     i
                 }
@@ -720,8 +720,9 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             }
         {
             let transient = any_mm == island::MathModMatch::Retry;
-            let retry_mods = island::own_borrowed_obj(self.py, name)
-                .map(|k| Arc::new(ExactMods(vec![(k, from_builtins)])) as Arc<dyn ExactModsCheck>);
+            let retry_mods = Some(
+                Arc::new(ExactMods(vec![(name_obj, from_builtins)])) as Arc<dyn ExactModsCheck>
+            );
             Err(LiftErr::UnsupportedGlobal {
                 reason: "math module check deferred or class overridden".into(),
                 watched_epochs: fail_eps,
@@ -917,10 +918,12 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                     frame.push_with_null(gs, push_null);
                 }
                 Op::LoadAttr(name_idx, load_method) => {
-                    let name = self
+                    let name_obj = self
                         .meta
                         .name_at(name_idx)
+                        .and_then(|p| island::own_borrowed_obj(self.py, p))
                         .ok_or_else(|| s_err("attr OOB"))?;
+                    let name = name_obj.as_ptr();
                     let slot = match frame.pop_slot("LOAD_ATTR underflow")? {
                         StackSlot::Static(StaticSlot::MathMod(idx)) => {
                             let md = island::module_dict(self.py, &self.pinned_objs[idx])
@@ -933,6 +936,14 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                             let mut m_eps = self.pinned_epochs[idx].clone();
                             if let Some(ep) = self.watch_dict_key(md.as_ptr(), name)? {
                                 Self::merge_epochs(&mut m_eps, &[ep]);
+                            }
+                            if island::is_module_data_descr(name) {
+                                return Err(LiftErr::UnsupportedGlobal {
+                                    reason: "module data descriptor".into(),
+                                    watched_epochs: m_eps,
+                                    retry_mods: None,
+                                    transient: false,
+                                });
                             }
                             let attr = self
                                 .lookup_dict(md.as_ptr(), name, "math", &m_eps)?

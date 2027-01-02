@@ -252,6 +252,7 @@ unsafe extern "C" {
     ) -> *const c_char;
     fn v16_is_math_module_any(obj: *mut PyObj) -> c_int;
     fn v16_is_math_module(obj: *mut PyObj) -> c_int;
+    fn v16_is_module_data_descr(name: *mut PyObj) -> c_int;
     fn v16_fn_binding_is_exact_module(
         func: *mut PyObj,
         key: *mut PyObj,
@@ -841,6 +842,11 @@ pub fn is_math_module_any(obj: &Bound<'_, PyAny>) -> MathModMatch {
 pub fn is_math_module(obj: &Bound<'_, PyAny>) -> MathModMatch {
     // SAFETY: `obj` is a pinned live Python object; `v16_is_math_module` checks its exact type and `PyModuleDef`.
     decode_math_match(unsafe { v16_is_math_module(obj.as_ptr()) })
+}
+
+pub fn is_module_data_descr(name: *mut PyObj) -> bool {
+    // SAFETY: `name` is an owned live `PyObject*`; checks `_PyType_Lookup(&PyModule_Type, name)` + `PyDescr_IsData`.
+    unsafe { v16_is_module_data_descr(name) != 0 }
 }
 
 pub fn own_borrowed_obj(py: Python<'_>, ptr: *mut PyObj) -> Option<pyo3::Py<PyAny>> {

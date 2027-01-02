@@ -803,8 +803,13 @@ static int math_def_matches_runtime(PyModuleDef *def) {
                         transient = 1;
                 } else {
                     const size_t plen = strlen(mod_pfx);
-                    struct dirent *ent;
-                    while ((ent = readdir(dp)) != NULL) {
+                    for (;;) {
+                        errno = 0;
+                        struct dirent *ent = readdir(dp);
+                        if (ent == NULL) {
+                            if (errno != 0) transient = 1;
+                            break;
+                        }
                         if (strncmp(ent->d_name, mod_pfx, plen) != 0 ||
                             !has_suffix(ent->d_name, ".so"))
                             continue;
@@ -868,6 +873,12 @@ int v16_is_math_module(PyObject *obj) {
     return v16_is_math_module_any(obj);
 }
 
+int v16_is_module_data_descr(PyObject *name) {
+    if (name == NULL || !PyUnicode_CheckExact(name)) return 0;
+    PyObject *descr = _PyType_Lookup(&PyModule_Type, name);
+    return descr != NULL && PyDescr_IsData(descr);
+}
+
 int v16_fn_binding_is_exact_module(PyObject *fn, PyObject *key, int from_builtins) {
     if (fn == NULL || key == NULL || !PyFunction_Check(fn)) return 0;
     PyFunctionObject *fo = (PyFunctionObject *)fn;
@@ -907,11 +918,17 @@ uint32_t v16_classify_builtin(PyObject *obj) {
     if (ts == NULL || ts->interp == NULL || ts->interp->builtins == NULL ||
         obj == NULL || !PyCFunction_CheckExact(obj))
         return V16_BUILTIN_NONE;
-    PyObject *self = PyCFunction_GET_SELF(obj);
-    if (self == NULL || !PyModule_CheckExact(self) ||
-        PyModule_GetDict(self) != ts->interp->builtins)
+    PyObject *self = Py_XNewRef(PyCFunction_GET_SELF(obj));
+    if (self == NULL || !PyModule_CheckExact(self)) {
+        Py_XDECREF(self);
         return V16_BUILTIN_NONE;
+    }
+    if (PyModule_GetDict(self) != ts->interp->builtins) {
+        Py_DECREF(self);
+        return V16_BUILTIN_NONE;
+    }
     const char *name = v16_module_method(obj, self, "builtins");
+    Py_DECREF(self);
     if (name != NULL && strcmp(name, "abs") == 0) return V16_BUILTIN_ABS;
     return V16_BUILTIN_NONE;
 }

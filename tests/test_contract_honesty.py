@@ -24,6 +24,61 @@ def _load_v16() -> Any:
 _V16 = _load_v16()
 
 
+_FAKE_MATH_SRC = """\
+#define PY_SSIZE_T_CLEAN
+#include <Python.h>
+static PyObject *fake_sin(PyObject *self, PyObject *arg) {
+    (void)self;
+    (void)arg;
+    return PyFloat_FromDouble(999.0);
+}
+static PyMethodDef methods[] = {
+    {"sin", fake_sin, METH_O, NULL},
+    {NULL, NULL, 0, NULL},
+};
+static PyModuleDef_Slot slots[] = {
+    {Py_mod_gil, Py_MOD_GIL_NOT_USED},
+    {0, NULL},
+};
+static struct PyModuleDef def = {
+    PyModuleDef_HEAD_INIT, "math", NULL, 0, methods, slots, NULL, NULL, NULL,
+};
+PyMODINIT_FUNC PyInit_fake_math(void) { return PyModuleDef_Init(&def); }
+PyMODINIT_FUNC PyInit_math(void) { return PyModuleDef_Init(&def); }
+"""
+
+
+def _build_c_ext(
+    tmp: Any, mod_name: str, src: str, file_stem: str | None = None
+) -> Any:
+    import pathlib
+    import subprocess
+    import sys
+    import sysconfig
+
+    ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+    out = pathlib.Path(tmp) / f"{file_stem or mod_name}{ext_suffix}"
+    link = ["-bundle", "-undefined", "dynamic_lookup"] if sys.platform == "darwin" else ["-shared"]
+    subprocess.run(
+        [
+            "cc",
+            "-fPIC",
+            *link,
+            "-I",
+            sysconfig.get_path("include"),
+            "-x",
+            "c",
+            "-",
+            "-o",
+            str(out),
+        ],
+        input=src,
+        text=True,
+        check=True,
+    )
+    return out
+
+
 class TestContractHonesty(unittest.TestCase):
     def setUp(self) -> None:
         _V16.enable(warmup=1)
@@ -47,31 +102,7 @@ class TestContractHonesty(unittest.TestCase):
             scratch = pathlib.Path(__file__).resolve().parents[1] / "target" / "tmp"
         scratch.mkdir(parents=True, exist_ok=True)
 
-        def build_ext(tmp: pathlib.Path, mod_name: str, src: str, file_stem: str | None = None) -> pathlib.Path:
-            ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
-            out = tmp / f"{file_stem or mod_name}{ext_suffix}"
-            link = ["-shared"]
-            if sys.platform == "darwin":
-                link = ["-bundle", "-undefined", "dynamic_lookup"]
-            subprocess.run(
-                [
-                    "cc",
-                    "-fPIC",
-                    *link,
-                    "-I",
-                    sysconfig.get_path("include"),
-                    "-x",
-                    "c",
-                    "-",
-                    "-o",
-                    str(out),
-                ],
-                input=src,
-                text=True,
-                check=True,
-            )
-            return out
-
+        build_ext = _build_c_ext
         fake_builtins_src = textwrap.dedent("""
             #define PY_SSIZE_T_CLEAN
             #include <Python.h>
@@ -99,28 +130,7 @@ class TestContractHonesty(unittest.TestCase):
             };
             PyMODINIT_FUNC PyInit_fake_builtins(void) { return PyModuleDef_Init(&def); }
         """)
-        fake_math_src = textwrap.dedent("""
-            #define PY_SSIZE_T_CLEAN
-            #include <Python.h>
-            static PyObject *fake_sin(PyObject *self, PyObject *arg) {
-                (void)self;
-                (void)arg;
-                return PyFloat_FromDouble(999.0);
-            }
-            static PyMethodDef methods[] = {
-                {"sin", fake_sin, METH_O, NULL},
-                {NULL, NULL, 0, NULL},
-            };
-            static PyModuleDef_Slot slots[] = {
-                {Py_mod_gil, Py_MOD_GIL_NOT_USED},
-                {0, NULL},
-            };
-            static struct PyModuleDef def = {
-                PyModuleDef_HEAD_INIT, "math", NULL, 0, methods, slots, NULL, NULL, NULL,
-            };
-            PyMODINIT_FUNC PyInit_fake_math(void) { return PyModuleDef_Init(&def); }
-            PyMODINIT_FUNC PyInit_math(void) { return PyModuleDef_Init(&def); }
-        """)
+        fake_math_src = _FAKE_MATH_SRC
         unnamed_src = textwrap.dedent("""
             #define PY_SSIZE_T_CLEAN
             #include <Python.h>
@@ -190,14 +200,23 @@ class TestContractHonesty(unittest.TestCase):
             exec("def call_fg(x): return abs(x)", ns_fg)
             ns_um = {"abs": um.abs}
             exec("def call_um(x): return abs(x)", ns_um)
+            ns_um_mod = {"um": um}
+            exec("def call_um_mod(x): return um.abs(x)", ns_um_mod)
             ns_fm = {"math": fm}
             exec("def call_fm(x): return math.sin(x)", ns_fm)
             for _ in range(4):
                 check_eq("fake_builtins", ns_fb["call_fb"], (-7,), -999)
                 check_eq("forged_builtins", ns_fg["call_fg"], (-7,), -999)
                 check_eq("unnamed_mod", ns_um["call_um"], (-7,), -777)
+                check_eq("unnamed_mod_attr", ns_um_mod["call_um_mod"], (-7,), -777)
                 check_eq("fake_math", ns_fm["call_fm"], (0.0,), 999.0)
-            for fn in (ns_fb["call_fb"], ns_fg["call_fg"], ns_um["call_um"], ns_fm["call_fm"]):
+            for fn in (
+                ns_fb["call_fb"],
+                ns_fg["call_fg"],
+                ns_um["call_um"],
+                ns_um_mod["call_um_mod"],
+                ns_fm["call_fm"],
+            ):
                 # INTENTIONALLY_UNCOMPILABLE: spoofed/unnamed C modules are not intrinsics
                 info_bad = v16.inspect(fn)
                 check(fn.__name__, info_bad["compiled"] is False, info_bad)
@@ -409,6 +428,7 @@ class TestContractHonesty(unittest.TestCase):
                     check(f"base_wr_{with_wr}", base_wr == [want_wr, want_wr], base_wr)
                     seen_wr.clear()
                     v16.enable(warmup=1)
+                    b_sin, b_cos = v16.inspect(ns["call_sin"]), v16.inspect(ns["call_cos"])
                     for _ in range(12):
                         check_eq(f"cold_sin_{with_wr}", ns["call_sin"], (0.0,), 777.0)
                         check_eq(f"cold_cos_{with_wr}", ns["call_cos"], (0.0,), 777.0)
@@ -419,6 +439,14 @@ class TestContractHonesty(unittest.TestCase):
                     c_sin, c_cos = v16.inspect(ns["call_sin"]), v16.inspect(ns["call_cos"])
                     check(f"cold_sin_uncompiled_{with_wr}", c_sin["compiled"] is False, c_sin)
                     check(f"cold_cos_uncompiled_{with_wr}", c_cos["compiled"] is False, c_cos)
+                    for tag, pre_c, post_c in (("sin", b_sin, c_sin), ("cos", b_cos, c_cos)):
+                        check(
+                            f"cold_{tag}_counts_{with_wr}",
+                            post_c["stock_fallbacks"] - pre_c["stock_fallbacks"] == 12
+                            and post_c["native_ok_returns"] - pre_c["native_ok_returns"] == 0
+                            and post_c["deopt_exits"] - pre_c["deopt_exits"] == 0,
+                            (pre_c, post_c),
+                        )
                 finally:
                     m.__class__ = types.ModuleType
                     m.sin = orig_sin
@@ -457,6 +485,55 @@ class TestContractHonesty(unittest.TestCase):
                 finally:
                     mt.__class__ = types.ModuleType
                     v16.enable(warmup=1)
+            # Module data descriptor (__dict__) shadows instance dict entry; alias must still compile.
+            # Test disabled and enabled on fresh unspecialized functions (stock CPython 3.15.3's
+            # LOAD_ATTR_MODULE specialization itself bypasses __dict__ on repeat calls).
+            sys.modules.pop("math", None)
+            m_desc = importlib.import_module("math")
+            m_desc.__dict__["__dict__"] = m_desc.sin
+            m_desc.__dict__["my_sin"] = m_desc.sin
+            try:
+                ns_d = {"m": m_desc}
+                exec(
+                    "def call_desc_dis(x): return m.__dict__(x)\\n"
+                    "def call_desc_en(x): return m.__dict__(x)\\n"
+                    "def call_alias(x): return m.my_sin(x)",
+                    ns_d,
+                )
+                v16.disable()
+                try:
+                    got_dis = ns_d["call_desc_dis"](0.0)
+                except TypeError:
+                    pass
+                else:
+                    raise AssertionError(f"disabled m.__dict__(0.0) returned {got_dis!r} instead of TypeError")
+                v16.enable(warmup=1)
+                try:
+                    got_d = ns_d["call_desc_en"](0.0)
+                except TypeError:
+                    pass
+                else:
+                    raise AssertionError(f"enabled m.__dict__(0.0) returned {got_d!r} instead of TypeError")
+                di = v16.inspect(ns_d["call_desc_en"])
+                check(
+                    "desc_uncompiled",
+                    di["compiled"] is False
+                    and di["native_ok_returns"] == 0
+                    and di["stock_fallbacks"] == 1
+                    and di["deopt_exits"] == 0,
+                    di,
+                )
+                for _ in range(4):
+                    check_eq("alias_sin", ns_d["call_alias"], (0.0,), 0.0)
+                ai = v16.inspect(ns_d["call_alias"])
+                check(
+                    "alias_sin_native",
+                    ai["compiled"] is True and ai["native_ok_returns"] == 4 and ai["stock_fallbacks"] == 0 and ai["deopt_exits"] == 0,
+                    ai,
+                )
+            finally:
+                m_desc.__dict__.pop("__dict__", None)
+                m_desc.__dict__.pop("my_sin", None)
         """)
         completed = subprocess.run(
             [sys.executable, "-c", script, _V16.__name__],
@@ -660,33 +737,7 @@ class TestContractHonesty(unittest.TestCase):
         self.assertIsNotNone(cc, "no C compiler available")
         scratch = pathlib.Path(os.environ.get("TMPDIR", str(pathlib.Path(__file__).resolve().parent.parent)))
         with tempfile.TemporaryDirectory(prefix="v16_math_sym_", dir=str(scratch)) as tmp:
-            fake_c = pathlib.Path(tmp) / "fake_math.c"
-            fake_so = pathlib.Path(tmp) / f"fake_math{sysconfig.get_config_var('EXT_SUFFIX') or '.so'}"
-            fake_c.write_text(textwrap.dedent("""
-                #define PY_SSIZE_T_CLEAN
-                #include <Python.h>
-                static PyObject *fake_sin(PyObject *self, PyObject *arg) {
-                    (void)self; (void)arg;
-                    return PyFloat_FromDouble(999.0);
-                }
-                static PyMethodDef kMethods[] = {
-                    {"sin", fake_sin, METH_O, ""}, {NULL, NULL, 0, NULL}
-                };
-                static PyModuleDef_Slot kSlots[] = {
-                    {Py_mod_gil, Py_MOD_GIL_NOT_USED},
-                    {0, NULL},
-                };
-                static struct PyModuleDef kMod = {
-                    PyModuleDef_HEAD_INIT, "math", NULL, 0, kMethods,
-                    kSlots, NULL, NULL, NULL
-                };
-                PyMODINIT_FUNC PyInit_math(void) { return PyModuleDef_Init(&kMod); }
-            """))
-            link = ["-bundle", "-undefined", "dynamic_lookup"] if sys.platform == "darwin" else ["-shared"]
-            subprocess.run(
-                [cc, "-fPIC", *link, f"-I{sysconfig.get_path('include')}", str(fake_c), "-o", str(fake_so)],
-                check=True,
-            )
+            fake_so = _build_c_ext(tmp, "math", _FAKE_MATH_SRC, file_stem="fake_math")
             ft_mode = "ft" if (hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()) else "gil"
             sym_script = textwrap.dedent("""
                 import importlib, importlib.util, os, sys
@@ -788,6 +839,94 @@ class TestContractHonesty(unittest.TestCase):
                 raise AssertionError(f"unrelated compiled after recovery: {upost}")
         """)
         subprocess.run([sys.executable, "-c", emfile_script, _V16.__name__], env={**os.environ, "V16": "0"}, check=True, timeout=30)
+        # Transient readdir() EIO after successful opendir must also stay retryable across recovery.
+        if sys.platform == "linux":
+            with tempfile.TemporaryDirectory(prefix="v16_readdir_eio_", dir=str(scratch)) as tmp:
+                flag = pathlib.Path(tmp) / "fail_readdir"
+                interpose_c = pathlib.Path(tmp) / "eio_readdir.c"
+                interpose_so = pathlib.Path(tmp) / "eio_readdir.so"
+                interpose_c.write_text(textwrap.dedent("""
+                    #define _GNU_SOURCE
+                    #include <dirent.h>
+                    #include <dlfcn.h>
+                    #include <errno.h>
+                    #include <stdlib.h>
+                    #include <unistd.h>
+                    static int should_fail(void) {
+                        int saved = errno;
+                        const char *flag = getenv("V16_FAIL_READDIR_FLAG");
+                        int hit = flag != NULL && access(flag, F_OK) == 0;
+                        errno = saved;
+                        return hit;
+                    }
+                    struct dirent *readdir(DIR *dp) {
+                        static struct dirent *(*real_readdir)(DIR *) = NULL;
+                        if (real_readdir == NULL) real_readdir = dlsym(RTLD_NEXT, "readdir");
+                        if (should_fail()) {
+                            errno = EIO;
+                            return NULL;
+                        }
+                        return real_readdir(dp);
+                    }
+                    struct dirent64 *readdir64(DIR *dp) {
+                        static struct dirent64 *(*real_readdir64)(DIR *) = NULL;
+                        if (real_readdir64 == NULL) real_readdir64 = dlsym(RTLD_NEXT, "readdir64");
+                        if (should_fail()) {
+                            errno = EIO;
+                            return NULL;
+                        }
+                        return real_readdir64(dp);
+                    }
+                """))
+                subprocess.run(
+                    [cc, "-shared", "-fPIC", str(interpose_c), "-ldl", "-o", str(interpose_so)],
+                    check=True,
+                )
+                eio_script = textwrap.dedent("""
+                    import importlib, math, os, pathlib, sys, types
+                    flag = pathlib.Path(sys.argv[2])
+                    v16 = importlib.import_module(sys.argv[1])
+                    v16.enable(warmup=1)
+                    unrel = types.ModuleType("unrelated")
+                    unrel.sin = lambda x: 999.0
+                    def f_eio(x): return math.sin(x)
+                    def f_unrel(x): return unrel.sin(x)
+                    b0 = v16.inspect(f_eio)
+                    flag.write_text("1")
+                    try:
+                        for i in range(12):
+                            got = f_eio(0.0)
+                            if type(got) is not float or got != 0.0:
+                                raise AssertionError(f"EIO call {i} expected 0.0 got {got!r}")
+                        pre = v16.inspect(f_eio)
+                        if (
+                            pre["compiled"] is not False
+                            or pre["stock_fallbacks"] - b0["stock_fallbacks"] != 12
+                            or pre["native_ok_returns"] - b0["native_ok_returns"] != 0
+                            or pre["deopt_exits"] - b0["deopt_exits"] != 0
+                        ):
+                            raise AssertionError(f"EIO window counters wrong: b0={b0} pre={pre}")
+                        if f_unrel(0.0) != 999.0:
+                            raise AssertionError("unrelated failed during EIO")
+                    finally:
+                        flag.unlink(missing_ok=True)
+                    for _ in range(4):
+                        got = f_eio(0.0)
+                        if type(got) is not float or got != 0.0:
+                            raise AssertionError(f"post-EIO expected 0.0 got {got!r}")
+                    post = v16.inspect(f_eio)
+                    if (
+                        post["compiled"] is not True
+                        or post["native_ok_returns"] - pre["native_ok_returns"] != 4
+                        or post["stock_fallbacks"] - pre["stock_fallbacks"] != 0
+                        or post["deopt_exits"] - pre["deopt_exits"] != 0
+                    ):
+                        raise AssertionError(f"EIO recovery failed: pre={pre} post={post}")
+                    if v16.inspect(f_unrel)["compiled"] is not False:
+                        raise AssertionError("unrelated compiled after EIO recovery")
+                """)
+                eio_env = {**os.environ, "V16": "0", "LD_PRELOAD": str(interpose_so), "V16_FAIL_READDIR_FLAG": str(flag)}
+                subprocess.run([sys.executable, "-c", eio_script, _V16.__name__, str(flag)], env=eio_env, check=True, timeout=30)
         script = textwrap.dedent("""
             import importlib, importlib.machinery, sys, threading, types
             if "math" in sys.modules:
@@ -867,7 +1006,7 @@ class TestContractHonesty(unittest.TestCase):
                     if type(got) is not float or got != 0.0:
                         raise AssertionError(f"call_real(0.0) expected=0.0 actual={got!r}")
                 ri = v16.inspect(ns_r["call_real"])
-                if ri["native_ok_returns"] != 4 or ri["stock_fallbacks"] != 0 or ri["deopt_exits"] != 0:
+                if ri["active"] is not True or ri["native_ok_returns"] != 4 or ri["stock_fallbacks"] != 0 or ri["deopt_exits"] != 0 or not all(e["active"] is True for e in ri["entries"]):
                     raise AssertionError(f"genuine math witness failed: {ri}")
                 if lock_log:
                     raise AssertionError(f"unexpected _ModuleLockManager callbacks after real math: {lock_log}")
@@ -920,7 +1059,7 @@ class TestContractHonesty(unittest.TestCase):
                     exact_rep = types.ModuleType("math")
                     exact_rep.sin = lambda x: 999.0
                     m_a.__class__ = Override
-                    rb_bar = threading.Barrier(2)
+                    rb_bar = threading.Barrier(3)
                     def rebind_t():
                         rb_bar.wait()
                         ns_rb["m"] = exact_rep
@@ -934,9 +1073,23 @@ class TestContractHonesty(unittest.TestCase):
                                     raise AssertionError(f"stale native result after override/rebind: {got!r}")
                         except BaseException as exc:
                             errs.append(exc)
+                    def inspect_t():
+                        try:
+                            rb_bar.wait()
+                            for _ in range(64):
+                                ins = v16.inspect(ns_rb["call_rb"])
+                                entry_active = any(e["active"] for e in ins["entries"])
+                                if ins["active"] != entry_active or ins["active"] is not False:
+                                    raise AssertionError(f"overridden/rebound inspect reported active: {ins}")
+                        except BaseException as exc:
+                            errs.append(exc)
                     t1 = threading.Thread(target=rebind_t)
                     t2 = threading.Thread(target=call_t)
-                    t1.start(); t2.start(); t1.join(timeout=5.0); t2.join(timeout=5.0)
+                    t3 = threading.Thread(target=inspect_t)
+                    t1.start(); t2.start(); t3.start()
+                    t1.join(timeout=5.0); t2.join(timeout=5.0); t3.join(timeout=5.0)
+                    if t1.is_alive() or t2.is_alive() or t3.is_alive():
+                        raise AssertionError("rebind/inspect worker hung")
                     m_a.__class__ = types.ModuleType
                     if errs:
                         raise errs[0]
