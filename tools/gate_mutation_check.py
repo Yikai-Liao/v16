@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from itertools import product
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -2106,30 +2107,64 @@ def _check_ci_python_cells() -> int:
         raise AssertionError("ci-ok must evaluate even when a required lane fails or is skipped")
 
     step, = required["steps"]
-    docs_env = dict(
-        os.environ,
-        EVENT_NAME="pull_request",
-        GOV_RESULT="success",
-        SCOPE_RESULT="success",
-        RUN_RUST="false",
-        RUN_PY="false",  # A pre-M0 base classifier could report this for docs-only PRs.
-        RUN_BENCH="false",
-        RUST_SAFETY_RESULT="success",
-        RUST_MIRI_RESULT="skipped",
-        BENCH_315="skipped",
-        BENCH_315T="skipped",
-    )
-    for gil, free_threaded, expect_ok in (
-        ("success", "success", True),
-        ("skipped", "success", False),
-        ("success", "skipped", False),
+    script = step["run"]
+    results = ("success", "skipped", "failure", "cancelled")
+    doc_scopes = ("true", "false")
+    cases = list(product(doc_scopes, results, results))
+
+    def matrix_mismatches(script: str) -> dict[tuple[str, str, str], str]:
+        mismatches = {}
+        for docs_only, test_res, ft_res in cases:
+            run_scoped = "false" if docs_only == "true" else "true"
+            scoped_result = "skipped" if docs_only == "true" else "success"
+            env = dict(
+                os.environ,
+                EVENT_NAME="pull_request",
+                GOV_RESULT="success",
+                SCOPE_RESULT="success",
+                RUN_DOCS_ONLY=docs_only,
+                RUN_RUST=run_scoped,
+                RUN_PY=run_scoped,  # A pre-M0 base classifier could report false for docs-only PRs.
+                RUN_BENCH=run_scoped,
+                TEST_RESULT=test_res,
+                TEST_315T_RESULT=ft_res,
+                RUST_SAFETY_RESULT="success",
+                RUST_MIRI_RESULT=scoped_result,
+                BENCH_315=scoped_result,
+                BENCH_315T=scoped_result,
+            )
+            proc = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=False)
+            expect_ok = test_res == ft_res == "success"
+            if (proc.returncode == 0) != expect_ok:
+                mismatches[docs_only, test_res, ft_res] = (
+                    f"docs_only={docs_only}, test={test_res}, test-315t={ft_res}: "
+                    f"expected success={expect_ok}, got rc={proc.returncode}\n{proc.stdout}{proc.stderr}"
+                )
+        return mismatches
+
+    mismatches = matrix_mismatches(script)
+    if mismatches:
+        raise AssertionError("ci-ok status mismatches:\n" + "\n".join(mismatches.values()))
+
+    bad_results = ("failure", "cancelled")
+    for result_env, expected_misses in (
+        ("TEST_RESULT", set(product(doc_scopes, bad_results, ("success",)))),
+        ("TEST_315T_RESULT", set(product(doc_scopes, ("success",), bad_results))),
     ):
-        env = dict(docs_env, TEST_RESULT=gil, TEST_315T_RESULT=free_threaded)
-        proc = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True, check=False)
-        if (proc.returncode == 0) != expect_ok:
-            raise AssertionError(f"ci-ok wrong for GIL={gil} and free-threaded={free_threaded}: {proc.stdout}{proc.stderr}")
-    print("PASS [ci-python-cells] -> all five run without scope; docs-only ci-ok rejects either skipped matrix")
-    return 4
+        success_check = f'test "${result_env}" = "success"'
+        if script.count(success_check) != 1:
+            raise AssertionError(f"ci-ok: cannot locate the success check to mutate for {result_env}")
+        # Express the same guard as an early exit, then weaken it to reject only skipped.
+        failure_guard = f'if [ "${result_env}" != "success" ]; then exit 1; fi'
+        mutant = script.replace(success_check, failure_guard.replace('!= "success"', '== "skipped"'))
+        mismatches = matrix_mismatches(mutant)
+        if mismatches.keys() != expected_misses:
+            raise AssertionError(
+                f"MISS [ci-python-cells/{result_env}]: expected mismatches for {sorted(expected_misses)}, "
+                f"got {mismatches}"
+            )
+    print("PASS [ci-python-cells] -> all five run without scope; all 32 status cases pass and both mutants are rejected")
+    return 1 + len(cases) + len(matrices)
 
 
 def main() -> int:
