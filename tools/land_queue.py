@@ -145,6 +145,7 @@ def _check_base_authority_diff(
     git_env: dict[str, str] | None = None,
     pr_number: int | None = None,
     council_outcome_head: str | None = None,
+    consumer_merged_sha: str | None = None,
 ) -> dict[str, object]:
     if _git_capture(wt, "cat-file", "-t", f"{base_sha}:tools/repo_guard.py", env=git_env) != "blob":
         raise LandQueueError(f"base {base_sha[:12]}:tools/repo_guard.py is not a regular blob")
@@ -154,12 +155,41 @@ def _check_base_authority_diff(
     clean_env.pop("PYTHONSTARTUP", None)
     clean_env["TMPDIR"] = str(scratch)
     approval = "approved" if allow_trusted_governance else "unapproved"
-    stage2_requested = pr_number is not None or council_outcome_head is not None
+    stage2_requested = pr_number is not None or council_outcome_head is not None or consumer_merged_sha is not None
     supports_stage2 = b"--council-outcome" in guard_bytes
+    supports_cm = b"--consumer-merged-sha" in guard_bytes
     if stage2_requested and not supports_stage2:
         raise LandQueueError(
             f"[base-guard-too-old] base {base_sha[:12]}:tools/repo_guard.py lacks --council-outcome for Stage-2 check"
         )
+    if consumer_merged_sha is not None and not supports_cm:
+        raise LandQueueError(
+            f"[base-guard-too-old] base {base_sha[:12]}:tools/repo_guard.py lacks --consumer-merged-sha"
+        )
+    resolved_cm = consumer_merged_sha
+    if resolved_cm is None and supports_cm:
+        br = _git_run(wt, "show", f"{base_sha}:bench/ratchet.json", env=git_env)
+        hr = _git_run(wt, "show", f"{head_sha}:bench/ratchet.json", env=git_env)
+        if br.returncode == 0 and hr.returncode == 0:
+            try:
+                bj, hj = json.loads(br.stdout), json.loads(hr.stdout)
+            except json.JSONDecodeError:
+                bj, hj = {}, {}
+            bg = bj.get("sloc_council") if isinstance(bj, dict) else None
+            c_pr = bg.get("consumer_pr") if isinstance(bg, dict) else None
+            if isinstance(hj, dict) and hj.get("sloc_council") is None and type(c_pr) is int and c_pr > 0:
+                gh_p = subprocess.run(
+                    ["gh", "pr", "view", str(c_pr), "--json", "merged,mergeCommit"],
+                    cwd=str(wt), env=clean_env, capture_output=True, text=True, check=False,
+                )
+                if gh_p.returncode == 0:
+                    try:
+                        meta = json.loads(gh_p.stdout)
+                    except json.JSONDecodeError:
+                        meta = {}
+                    mc = meta.get("mergeCommit") if isinstance(meta, dict) and meta.get("merged") is True else None
+                    oid = mc.get("oid") if isinstance(mc, dict) else None
+                    resolved_cm = oid if isinstance(oid, str) and oid else "unmerged"
     outcome_ok = bool(council_outcome_head) and head_sha == council_outcome_head
     outcome_arg = "approved" if outcome_ok else "unapproved"
     with tempfile.TemporaryDirectory(prefix="v16_base_guard_", dir=str(scratch)) as tmp_dir:
@@ -173,6 +203,8 @@ def _check_base_authority_diff(
             cmd.extend(["--council-outcome", outcome_arg])
         if pr_number is not None:
             cmd.extend(["--pr-number", str(pr_number)])
+        if resolved_cm is not None and supports_cm:
+            cmd.extend(["--consumer-merged-sha", resolved_cm])
         cmd.append("--json")
         proc = subprocess.run(cmd, env=clean_env, capture_output=True, text=True, check=False)
     if proc.returncode not in (0, 1) or not proc.stdout.strip():
@@ -235,6 +267,7 @@ def land_one_worktree(
     allow_trusted_governance: bool = False,
     pr_number: int | None = None,
     council_outcome_head: str | None = None,
+    consumer_merged_sha: str | None = None,
     push_for_audit: bool = False,
     gate_commands: list[list[str]] | None = None,
     is_custom_or_skipped_gate: bool = False,
@@ -327,6 +360,7 @@ def land_one_worktree(
             git_env=git_env,
             pr_number=pr_number,
             council_outcome_head=council_outcome_head,
+            consumer_merged_sha=consumer_merged_sha,
         )
     except LandQueueError as exc:
         viols = getattr(exc, "violations", None)
@@ -747,6 +781,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Exact 40-hex HEAD SHA approved with council-outcome-audited (revoked if rebase changes SHA)",
     )
     ap.add_argument(
+        "--consumer-merged-sha",
+        default=None,
+        help="Verified merge commit SHA for the reserved consumer PR when settling a Grant",
+    )
+    ap.add_argument(
         "--push-for-audit",
         action="store_true",
         help="When rebase invalidates council-outcome-audited, push candidate with lease for fresh Stage-2 re-audit",
@@ -781,6 +820,7 @@ def main(argv: list[str] | None = None) -> int:
                     allow_trusted_governance=args.allow_trusted_governance,
                     pr_number=args.pr_number,
                     council_outcome_head=args.council_outcome_head,
+                    consumer_merged_sha=args.consumer_merged_sha,
                     push_for_audit=args.push_for_audit,
                     gate_commands=gate_commands,
                     is_custom_or_skipped_gate=is_custom_or_skipped,

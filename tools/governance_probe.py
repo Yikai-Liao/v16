@@ -156,6 +156,44 @@ def check_adapters(
         assert_approval_help_text(f"workflow veto {head}", workflow[1])
 
 
+def check_settlement_adapters(
+    tmp: Path,
+    repo: Path,
+    base: str,
+    head: str,
+    *,
+    consumer_pull: dict[str, object] | None,
+    consumer_merged_sha: str | None,
+    veto: str | None,
+    label_name: str,
+) -> None:
+    subprocess.run(["git", "-C", str(repo), "update-ref", "refs/pull/1/head", head], check=True)
+    try:
+        _check_base_authority_diff(
+            repo, base, head, allow_trusted_governance=True, scratch=tmp,
+            consumer_merged_sha=consumer_merged_sha,
+        )
+    except LandQueueError as exc:
+        queue = 1, str(exc)
+    else:
+        queue = 0, ""
+    with tempfile.TemporaryDirectory(dir=tmp) as scratch:
+        workflow = _run_workflow(
+            repo, base, head, Path(scratch),
+            action="labeled", label=LABEL, live=True, pr_number=1,
+            consumer_pull=consumer_pull,
+        )
+    for adapter, (rc, output) in (("queue", queue), ("workflow", workflow)):
+        ok = rc == 0
+        want_ok = veto is None
+        if ok != want_ok or (veto is not None and veto not in output):
+            raise AssertionError(
+                f"{adapter} settlement [{label_name}] base={base[:12]} head={head[:12]} "
+                f"consumer_merged_sha={consumer_merged_sha!r} consumer_pull={consumer_pull!r} "
+                f"expected={veto!r} got_rc={rc} output={output!r}"
+            )
+
+
 def check_stale_approval(tmp: Path, repo: Path, base: str, head: str) -> int:
     # Even if synchronize never ran, another event cannot spend a prior head's label.
     cases = [

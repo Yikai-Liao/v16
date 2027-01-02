@@ -2173,7 +2173,13 @@ def _check_sloc_council_diagnostics() -> int:
 
 
 def _check_sloc_council(tmp: Path) -> int:
-    from governance_probe import LABEL, OUTCOME_LABEL, _run_workflow, check_adapters
+    from governance_probe import (
+        LABEL,
+        OUTCOME_LABEL,
+        _run_workflow,
+        check_adapters,
+        check_settlement_adapters,
+    )
 
     repo = tmp / "sloc_council"
     _init_git_repo(repo)
@@ -2814,7 +2820,10 @@ def _check_sloc_council(tmp: Path) -> int:
     )
     cq_mods = json.loads(cq_proc.stdout) if cq_proc.returncode == 0 else {}
     if cq_proc.returncode != 0 or cq_mods.get("v16-py/c_island") != 7:
-        raise AssertionError(f"MISS [c-quote-parity/git]: rc={cq_proc.returncode} out={cq_proc.stdout!r} err={cq_proc.stderr!r}")
+        raise AssertionError(
+            f"MISS [c-quote-parity/git]: input='char q = '\"'; ... \"/*\";' "
+            f"expected=7 got={cq_mods.get('v16-py/c_island')!r} rc={cq_proc.returncode} err={cq_proc.stderr!r}"
+        )
     # Workspace --sloc --json must agree identically with --measure-git-sloc on char/string quotes (LWYFP).
     cq_ws = tmp / "c_quote_ws"
     cq_ws_files = dict(CLEAN_FILES)
@@ -2833,8 +2842,27 @@ def _check_sloc_council(tmp: Path) -> int:
     )
     cq_ws_json = json.loads(cq_ws_proc.stdout) if cq_ws_proc.stdout.strip() else {}
     if cq_ws_json.get("c_island_code") != 7:
-        raise AssertionError(f"MISS [c-quote-parity/ws]: rc={cq_ws_proc.returncode} c_island_code={cq_ws_json.get('c_island_code')!r}")
-    print("PASS [c-quote-parity] -> git=7, ws=7")
+        raise AssertionError(
+            f"MISS [c-quote-parity/ws]: input={cq_ws_files['crates/v16-py/c_island/py315.c']!r} "
+            f"expected=7 got={cq_ws_json.get('c_island_code')!r} rc={cq_ws_proc.returncode}"
+        )
+    # Cross-check Python _json_loads_strict agrees with Rust JsonParser on \u002e vs \u+02e / \u-02e (LWeez).
+    import importlib.util
+
+    rg_spec = importlib.util.spec_from_file_location("rg_json_chk", str(GUARD_SCRIPT))
+    assert rg_spec is not None and rg_spec.loader is not None
+    rg_mod = importlib.util.module_from_spec(rg_spec)
+    rg_spec.loader.exec_module(rg_mod)
+    if rg_mod._json_loads_strict('{"schema": "v16.ratchet\\u002ev2"}')["schema"] != "v16.ratchet.v2":
+        raise AssertionError("MISS [json-escape-parity]: Python rejected valid \\u002e escape")
+    for bad_esc in ('{"notes": "v16\\u+02e"}', '{"notes": "v16\\u-02e"}'):
+        try:
+            got_esc = rg_mod._json_loads_strict(bad_esc)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"MISS [json-escape-parity]: Python accepted {bad_esc!r}, got={got_esc!r}")
+    print("PASS [c-quote-parity] -> git=7, ws=7; json escape parity ok")
     passed += 1
 
     # Duplicate JSON key in bench/ratchet.json rejected by _json_loads_strict.
@@ -2985,36 +3013,51 @@ def _check_sloc_council(tmp: Path) -> int:
             raise AssertionError(f"MISS [{st_name}]: want={want_tag} rc={rc} rep={rep}")
         print(f"PASS [{st_name}] -> {want_tag or 'allowed'}")
         passed += 1
-    # LWYFH: workflow end-to-end rejects settling Grant publication commit / open PR #42, accepts real merge after intervening commits.
+    # LWYFH / LWeew: both adapters (bench-governance-guard + land_queue) must reject open/unavailable/wrong merge and accept real merge after shrink.
     _git(repo, "checkout", "-q", "-B", "wf-settle-grant-pub", grant_base)
     _write_tree(repo, settle_doc(350, 0, grant_base))
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "test: settle grant publication commit")
     wf_st_pub = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "update-ref", "refs/pull/1/head", wf_st_pub)
-    with tempfile.TemporaryDirectory(dir=tmp) as scratch:
-        rc_wf_pub, out_wf_pub = _run_workflow(
-            repo, grant_base, wf_st_pub, Path(scratch),
-            action="labeled", label=LABEL, live=True, pr_number=1,
-            consumer_pull={"merged": False, "merge_commit_sha": None},
-        )
-    if rc_wf_pub == 0 or "is not merged" not in out_wf_pub:
-        raise AssertionError(f"MISS [wf-settle-open-consumer-rejected]: rc={rc_wf_pub} out={out_wf_pub}")
+    check_settlement_adapters(
+        tmp, repo, grant_base, wf_st_pub,
+        consumer_pull={"merged": False, "merge_commit_sha": None},
+        consumer_merged_sha="unmerged",
+        veto="is not merged",
+        label_name="open-consumer",
+    )
+    check_settlement_adapters(
+        tmp, repo, grant_base, wf_st_pub,
+        consumer_pull={"merged": True, "merge_commit_sha": ""},
+        consumer_merged_sha=None,
+        veto="requires verified --consumer-merged-sha",
+        label_name="unavailable-evidence",
+    )
+    _git(repo, "checkout", "-q", "-B", "wf-settle-wrong-merge", shrunk_after_410)
+    _write_tree(repo, settle_doc(350, 0, grant_base))
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: settle wrong merge ancestor")
+    wf_st_wrong = _git(repo, "rev-parse", "HEAD")
+    check_settlement_adapters(
+        tmp, repo, shrunk_after_410, wf_st_wrong,
+        consumer_pull={"merged": True, "merge_commit_sha": consumer_410},
+        consumer_merged_sha=consumer_410,
+        veto="!= verified consumer PR #42 merge commit",
+        label_name="wrong-merge",
+    )
     _git(repo, "checkout", "-q", "-B", "wf-settle-real-merge", shrunk_after_410)
     _write_tree(repo, settle_doc(350, 410, consumer_410))
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "test: settle real consumer_410 after shrink")
     wf_st_ok = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "update-ref", "refs/pull/1/head", wf_st_ok)
-    with tempfile.TemporaryDirectory(dir=tmp) as scratch:
-        rc_wf_ok, out_wf_ok = _run_workflow(
-            repo, shrunk_after_410, wf_st_ok, Path(scratch),
-            action="labeled", label=LABEL, live=True, pr_number=1,
-            consumer_pull={"merged": True, "merge_commit_sha": consumer_410},
-        )
-    if rc_wf_ok != 0:
-        raise AssertionError(f"FALSE POSITIVE [wf-settle-real-merge-ok]: rc={rc_wf_ok} out={out_wf_ok}")
-    print("PASS [wf-settle-consumer-binding] -> open consumer blocked, real merge accepted")
+    check_settlement_adapters(
+        tmp, repo, shrunk_after_410, wf_st_ok,
+        consumer_pull={"merged": True, "merge_commit_sha": consumer_410},
+        consumer_merged_sha=consumer_410,
+        veto=None,
+        label_name="real-merge-after-shrink",
+    )
+    print("PASS [wf-settle-consumer-binding] -> both adapters block open/unavailable/wrong; real merge accepted")
     passed += 1
     return passed
 

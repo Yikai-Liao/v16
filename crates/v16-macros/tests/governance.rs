@@ -1606,6 +1606,8 @@ const GRANDFATHERED_PUBLIC_C_HELPERS: &[&str] = &[
     "vectorcall_trampoline",
 ];
 
+// Strictly RFC 8259 JSON parser for test-time bench/ratchet.json checks: v16-macros avoids
+// adding serde_json to Cargo.lock / proc-macro dependencies solely for governance tests.
 #[derive(Debug)]
 enum JsonVal {
     Null,
@@ -1656,6 +1658,9 @@ impl<'a> JsonParser<'a> {
         }
         let s = std::str::from_utf8(&self.b[self.i..self.i + 4])
             .map_err(|_| "anti-magic[ratchet-schema]: invalid \\u escape".to_string())?;
+        if !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!("anti-magic[ratchet-schema]: bad hex escape \\u{s}"));
+        }
         self.i += 4;
         u16::from_str_radix(s, 16)
             .map_err(|_| format!("anti-magic[ratchet-schema]: bad hex escape \\u{s}"))
@@ -2542,16 +2547,39 @@ fn ratchet_v2_and_c_island_rules() {
     let RatchetCaps {
         grants: g_esc,
         core_cap: c_esc,
+        std_cap: s_esc,
         ..
     } = ratchet_module_caps(&escaped_ok).expect("escaped JSON valid");
-    assert_eq!((c_esc, g_esc.get("v16-ir").copied()), (1100, Some(260)));
     assert_eq!(
-        ratchet_u64(
-            "{\"note\": \"\\uD83D\\uDE00\", \"max\\u005fcore_sloc\": 1100}",
-            "max_core_sloc"
-        ),
-        1100
+        (c_esc, s_esc, g_esc.get("v16-ir").copied()),
+        (1100, 75, Some(260)),
+        "escaped JSON mismatch: input={escaped_ok:?} got=(core={c_esc}, std={s_esc}, grants={g_esc:?})"
     );
+    let u_src = "{\"note\": \"\\uD83D\\uDE00\", \"max\\u005fcore_sloc\": 1100}";
+    let u_got = ratchet_u64(u_src, "max_core_sloc");
+    assert_eq!(
+        u_got, 1100,
+        "escaped ratchet_u64 mismatch: input={u_src:?} expected=1100 got={u_got}"
+    );
+    // Isolate JSON decoding from schema validation (LWee2/LWeez): malformed escapes in notes field.
+    for (esc_name, esc_val) in [
+        ("bad_escape", "v16\\qratchet"),
+        ("lone_surrogate", "v16\\uD800"),
+        ("plus_hex_escape", "v16.ratchet\\u+02ev2"),
+        ("minus_hex_escape", "v16.ratchet\\u-02ev2"),
+    ] {
+        let raw_esc = ok_json.replace(
+            "\"sloc_council\": null,",
+            &format!("\"notes\": \"{esc_val}\", \"sloc_council\": null,"),
+        );
+        expect_rejected(
+            "json-decode",
+            esc_name,
+            &raw_esc,
+            JsonParser::parse_strict(&raw_esc),
+        )
+        .unwrap_or_else(|m| panic!("{m}"));
+    }
     for (name, bad) in [
         ("v1", ok_json.replace("v16.ratchet.v2", "v16.ratchet.v1")),
         ("core_mismatch", ok_json.replace("1100", "1101")),
@@ -2570,11 +2598,6 @@ fn ratchet_v2_and_c_island_rules() {
         ("leading_zero", ok_json.replace("50,", "050,")),
         ("bool_cap", ok_json.replace("50,", "true,")),
         ("trailing_garbage", format!("{ok_json} extra")),
-        ("bad_escape", ok_json.replace("v16.ratchet.v2", "v16\\qratchet")),
-        (
-            "lone_surrogate",
-            ok_json.replace("v16.ratchet.v2", "v16\\uD800"),
-        ),
         (
             "dup_top_key",
             ok_json.replace("\"max_core_sloc\": 1100,", "\"max_core_sloc\": 9999, \"max_core_sloc\": 1100,"),

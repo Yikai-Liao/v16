@@ -113,11 +113,10 @@ jobs:
                   )
                   if c_proc.returncode == 0:
                       c_meta = json.loads(c_proc.stdout)
-                      m_sha = c_meta.get("merge_commit_sha") if c_meta.get("merged") is True else None
-                      consumer_merged_arg = [
-                          "--consumer-merged-sha",
-                          m_sha if isinstance(m_sha, str) and m_sha else "unmerged",
-                      ]
+                      if c_meta.get("merged") is False:
+                          consumer_merged_arg = ["--consumer-merged-sha", "unmerged"]
+                      elif c_meta.get("merged") is True and isinstance(c_meta.get("merge_commit_sha"), str) and c_meta["merge_commit_sha"]:
+                          consumer_merged_arg = ["--consumer-merged-sha", c_meta["merge_commit_sha"]]
           proc = subprocess.run([
               sys.executable, "-I", scratch / "repo_guard.py", "--git-dir", scratch / "repo.git", "--check-diff",
               "--base", os.environ["BASE_SHA"], "--head", os.environ["HEAD_SHA"],
