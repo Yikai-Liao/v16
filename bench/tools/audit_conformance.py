@@ -213,13 +213,25 @@ def assert_no_loop_box_unbox(flat_ssa, label='loop'):
             raise AssertionError(f'{label} emitted forbidden op {op!r} in SSA row {row!r}')
 
 
+def _require_counter_int(snapshot, key, label):
+    if not isinstance(snapshot, dict) or key not in snapshot:
+        raise AssertionError(f'{label}: missing counter key {key!r} in {snapshot!r}')
+    val = snapshot[key]
+    if type(val) is not int:
+        raise AssertionError(f'{label}: invalid counter {key}={val!r} (expected exact int)')
+    return val
+
+
 def is_clean_native_delta(before, after):
     """True when a witness window ran natively with zero fallback and deopt deltas."""
+    keys = ('native_ok_returns', 'stock_fallbacks', 'deopt_exits')
+    b_vals = {k: _require_counter_int(before, k, 'before') for k in keys}
+    a_vals = {k: _require_counter_int(after, k, 'after') for k in keys}
     return (
         after.get('compiled') is True
-        and after.get('native_ok_returns', 0) - before.get('native_ok_returns', 0) > 0
-        and after.get('stock_fallbacks', 0) - before.get('stock_fallbacks', 0) == 0
-        and after.get('deopt_exits', 0) - before.get('deopt_exits', 0) == 0
+        and a_vals['native_ok_returns'] - b_vals['native_ok_returns'] > 0
+        and a_vals['stock_fallbacks'] - b_vals['stock_fallbacks'] == 0
+        and a_vals['deopt_exits'] - b_vals['deopt_exits'] == 0
     )
 
 
@@ -229,7 +241,7 @@ def _check_async_monitoring_interrupt(v16, debug_mod, fn, label, run_n=80_000_00
         fn(32)
     info = v16.inspect(fn)
     assert info.get('compiled') is True, f'{label} must compile natively'
-    assert info.get('native_ok_returns', 0) > 0, f'{label} must execute natively: {info}'
+    assert _require_counter_int(info, 'native_ok_returns', label) > 0, f'{label} must execute natively: {info}'
     verify_hot_loop_zero_c_calls(verify_dual_isa_zero_nop(debug_mod, fn, (32,)), label)
 
     tool = sys.monitoring.PROFILER_ID
@@ -237,6 +249,7 @@ def _check_async_monitoring_interrupt(v16, debug_mod, fn, label, run_n=80_000_00
     started = threading.Event()
     err = []
     worker_id = [0]
+    stopped = [False]
 
     class _StopSpin(BaseException):
         pass
@@ -255,15 +268,15 @@ def _check_async_monitoring_interrupt(v16, debug_mod, fn, label, run_n=80_000_00
             started.set()
             fn(run_n)
         except _StopSpin:
-            pass
+            stopped[0] = True
         except Exception as exc:
             err.append(exc)
 
     before = v16.inspect(fn)
-    before_cuts = (before.get('compile_metrics') or {}).get('cutpoint_hits', 0)
-    before_deopt = before.get('deopt_exits', 0)
-    before_fb = before.get('stock_fallbacks', 0)
-    before_nat = before.get('native_ok_returns', 0)
+    before_cuts = _require_counter_int(before.get('compile_metrics'), 'cutpoint_hits', f'{label}.before.compile_metrics')
+    before_deopt = _require_counter_int(before, 'deopt_exits', f'{label}.before')
+    before_fb = _require_counter_int(before, 'stock_fallbacks', f'{label}.before')
+    before_nat = _require_counter_int(before, 'native_ok_returns', f'{label}.before')
     tool_reserved = False
     worker = threading.Thread(target=runner, daemon=True)
     # Start the worker before reserving a monitoring tool id; registering a tool
@@ -290,11 +303,12 @@ def _check_async_monitoring_interrupt(v16, debug_mod, fn, label, run_n=80_000_00
     if err:
         raise err[0]
     after = v16.inspect(fn)
-    cut_delta = (after.get('compile_metrics') or {}).get('cutpoint_hits', 0) - before_cuts
-    deopt_delta = after.get('deopt_exits', 0) - before_deopt
-    fb_delta = after.get('stock_fallbacks', 0) - before_fb
-    nat_delta = after.get('native_ok_returns', 0) - before_nat
+    cut_delta = _require_counter_int(after.get('compile_metrics'), 'cutpoint_hits', f'{label}.after.compile_metrics') - before_cuts
+    deopt_delta = _require_counter_int(after, 'deopt_exits', f'{label}.after') - before_deopt
+    fb_delta = _require_counter_int(after, 'stock_fallbacks', f'{label}.after') - before_fb
+    nat_delta = _require_counter_int(after, 'native_ok_returns', f'{label}.after') - before_nat
     assert len(hits) > 0, f'{label} never responded to live async sys.monitoring LINE events'
+    assert stopped[0], f'{label} returned normally without propagating _StopSpin (hits={len(hits)})'
     assert cut_delta > deopt_delta, (
         f'{label} did not interrupt a native loop via safepoint poll '
         f'(cutpoint_hits delta={cut_delta}, deopt_exits delta={deopt_delta}, hits={len(hits)})'

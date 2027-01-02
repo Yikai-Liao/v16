@@ -468,11 +468,46 @@ class TestBenchWorker(unittest.TestCase):
                                 audit_conformance._check_async_monitoring_interrupt(
                                     v16, debug, fn, label
                                 )
+                # Missing counter keys on before/after must fail loudly instead of defaulting to 0.
+                for drop_key in ("native_ok_returns", "stock_fallbacks", "deopt_exits"):
+                    bad_after = snap(3, 1, 0, 1)
+                    bad_after.pop(drop_key)
+                    with self.subTest(loop=label, missing_key=drop_key):
+                        with mock.patch.object(
+                            v16,
+                            "inspect",
+                            side_effect=[snap(3, 0, 0, 0), snap(3, 0, 0, 0), bad_after],
+                        ):
+                            with self.assertRaisesRegex(AssertionError, f"missing counter key '{drop_key}'"):
+                                audit_conformance._check_async_monitoring_interrupt(
+                                    v16, debug, fn, label
+                                )
+                # Swallowed _StopSpin returning normally must fail even with >=64 LINE hits.
+                real_reg = sys.monitoring.register_callback
+
+                def swallow_stop(tool_id: int, event: int, cb: object) -> object:
+                    if cb is None:
+                        return real_reg(tool_id, event, None)
+
+                    def wrapped(code: object, line: int) -> object:
+                        try:
+                            return cb(code, line)  # type: ignore[operator]
+                        except BaseException:
+                            return sys.monitoring.DISABLE
+
+                    return real_reg(tool_id, event, wrapped)
+
+                with self.subTest(loop=label, case="lost_stop_spin"):
+                    with mock.patch.object(sys.monitoring, "register_callback", side_effect=swallow_stop):
+                        with self.assertRaisesRegex(AssertionError, "without propagating _StopSpin"):
+                            audit_conformance._check_async_monitoring_interrupt(
+                                v16, debug, fn, label, run_n=5_000_000
+                            )
         finally:
             v16.disable()
 
     def test_probe_rejects_wrong_return(self) -> None:
-        """Supplemental live probes must reject wrong results even with clean counters."""
+        """Supplemental live probes must reject wrong measured results even with clean counters."""
         import suites.scalar_algebra as s_sa
         import v16
         from v16 import debug
@@ -487,9 +522,14 @@ class TestBenchWorker(unittest.TestCase):
         seven_ops = ["Param", "Constant", "Unary", "Binary", "Compare", "Cast", "SafepointPoll"]
         clean_before = {"compiled": True, "native_ok_returns": 5, "stock_fallbacks": 0, "deopt_exits": 0, "prim_ir": seven_ops}
         clean_after = {"compiled": True, "native_ok_returns": 6, "stock_fallbacks": 0, "deopt_exits": 0, "prim_ir": seven_ops}
+        enabled_calls = [0]
 
         def fake_libm(seed: int, n: int) -> float:
-            return 0.0 if v16.is_enabled() else 123.5
+            if not v16.is_enabled():
+                return 123.5
+            enabled_calls[0] += 1
+            # Keep both warmups exact; corrupt only the measured call.
+            return 0.0 if enabled_calls[0] == 3 else 123.5
 
         v16.enable(warmup=2)
         try:
@@ -497,15 +537,16 @@ class TestBenchWorker(unittest.TestCase):
                 mock.patch.object(s_sa, "libm_frame_pure", new=fake_libm),
                 mock.patch.object(v16, "inspect", side_effect=[clean_before, clean_after] * 4),
             ):
-                with self.assertRaisesRegex(AssertionError, r"parity mismatch.*fake_libm"):
+                with self.assertRaisesRegex(AssertionError, r"supplemental probe parity mismatch.*fake_libm"):
                     audit_conformance.verify_live_primitive_coverage(
                         v16, debug, "py315t", [], caps, live_windows=[]
                     )
+            self.assertEqual(enabled_calls[0], 3)
         finally:
             v16.disable()
 
     def test_live_coverage_rejects_dry_run_only(self) -> None:
-        """Dry-run IR and dirty counter windows must not satisfy live PrimIR coverage."""
+        """Dry-run IR, dirty counters, and missing keys must not satisfy live PrimIR coverage."""
         import v16
         from v16 import debug
 
@@ -548,6 +589,20 @@ class TestBenchWorker(unittest.TestCase):
                             caps,
                             live_windows=[(before, after_no_cast), (before, dirty_after)],
                         )
+            for side in ("before", "after"):
+                for key in ("native_ok_returns", "stock_fallbacks", "deopt_exits"):
+                    b_mut = dict(before)
+                    a_mut = dict(after_with_cast)
+                    (b_mut if side == "before" else a_mut).pop(key)
+                    with self.subTest(side=side, missing_key=key):
+                        with self.assertRaisesRegex(AssertionError, f"missing counter key '{key}'"):
+                            audit_conformance.is_clean_native_delta(b_mut, a_mut)
+                    b_bool = dict(before)
+                    a_bool = dict(after_with_cast)
+                    (b_bool if side == "before" else a_bool)[key] = False
+                    with self.subTest(side=side, bool_key=key):
+                        with self.assertRaisesRegex(AssertionError, f"invalid counter {key}=False"):
+                            audit_conformance.is_clean_native_delta(b_bool, a_bool)
 
         emitted = audit_conformance.verify_live_primitive_coverage(
             v16, debug, "py315", [], caps, live_windows=[(before, after_with_cast)]
