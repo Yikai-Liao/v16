@@ -909,6 +909,46 @@ class TestFreeThreadedRaces(unittest.TestCase):
             tt.cancel()
             tt.join(timeout=2.0)
 
+    def test_code_replace_during_compile(self) -> None:
+        """Replacing closure __code__ mid-compile must never poison sibling closures."""
+        import threading
+
+        def make_a(v: int):
+            def fn(x: int) -> int:
+                return x + v + 1
+
+            return fn
+
+        def make_b(v: int):
+            def fn(x: int) -> int:
+                return x + v + 100
+
+            return fn
+
+        code_a = make_a(0).__code__
+        code_b = make_b(0).__code__
+        for _ in range(32):
+            f = make_a(5)
+            stop = threading.Event()
+
+            def flipper(target=f, ev=stop) -> None:
+                while not ev.is_set():
+                    target.__code__ = code_b
+                    target.__code__ = code_a
+
+            t = threading.Thread(target=flipper)
+            t.start()
+            try:
+                for _ in range(8):
+                    got = f(10)
+                    self.assertIn(got, (16, 115), f"unexpected result={got}")
+            finally:
+                stop.set()
+                t.join(timeout=2.0)
+            sib = make_a(7)
+            for _ in range(3):
+                self.assertEqual(sib(10), 18, "sibling with code_a saw code_b body")
+
 
 if __name__ == "__main__":
     unittest.main()

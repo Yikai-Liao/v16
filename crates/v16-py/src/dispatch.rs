@@ -14,7 +14,7 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 use seize::Guard as _;
-use stria::FlatMap;
+use stria::{FlatMap, FlatSet};
 use v16_codegen::{
     CompiledArtifact, JitRuntime, LibmTable, STATUS_DEOPT, STATUS_OK, STATUS_SAFEPOINT, TargetArch,
     compile_graph,
@@ -274,7 +274,6 @@ impl Drop for PublishedHandle {
 
 pub struct CompiledFn {
     pub unit: Arc<CodeUnit>,
-    published: OnceLock<PublishedHandle>,
     pub sig: SigKey,
     pub ret_kind: RetKind,
     pub has_safepoint: bool,
@@ -454,9 +453,16 @@ impl std::fmt::Debug for BudgetBlock {
     }
 }
 
+/// Per-function installation pairing a possibly shared `CompiledFn` with its own SMR handle.
+#[derive(Clone)]
+pub struct InstalledSpec {
+    pub comp: Arc<CompiledFn>,
+    published: Arc<PublishedHandle>,
+}
+
 enum InstallOutcome {
-    Existing(Arc<CompiledFn>),
-    Installed(Arc<CompiledFn>),
+    Existing(InstalledSpec),
+    Installed(InstalledSpec),
     Blocked(BudgetBlock),
     StaleEpochs,
     Skipped,
@@ -468,7 +474,7 @@ pub struct FnRecord {
     pub orig_vc: VectorcallFn,
     pub counters: Arc<FnCounters>,
     pub compiling: Arc<AtomicBool>,
-    pub specs: Vec<Arc<CompiledFn>>,
+    pub specs: Vec<InstalledSpec>,
     pub rejected_sigs: Vec<SigKey>,
     pub blocked_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
     pub blocked_fuel_epoch: Option<u64>,
@@ -569,8 +575,8 @@ impl FnRecord {
             return InstallOutcome::StaleEpochs;
         }
         // Existing peer spec wins before budget checks so duplicate races refund cleanly.
-        if let Some(ex) = self.specs.iter().find(|s| s.sig == new_c.sig) {
-            return InstallOutcome::Existing(Arc::clone(ex));
+        if let Some(ex) = self.specs.iter().find(|s| s.comp.sig == new_c.sig) {
+            return InstallOutcome::Existing(ex.clone());
         }
         if self.specs.len() >= MAX_SPECS_PER_FN {
             return InstallOutcome::Skipped;
@@ -593,21 +599,22 @@ impl FnRecord {
         self.remove_size_block(budget, &new_c.sig);
         self.rejected_sigs.retain(|s| *s != new_c.sig);
         self.unsupported_misses = 0;
-        let _ = new_c.published.set(PublishedHandle::new(PublishedSpec {
-            unit: Arc::clone(&new_c.unit),
-            counters: Arc::clone(&self.counters),
-            retired: AtomicU64::new(0),
-        }));
-        self.specs.push(Arc::clone(&new_c));
+        let installed = InstalledSpec {
+            published: Arc::new(PublishedHandle::new(PublishedSpec {
+                unit: Arc::clone(&new_c.unit),
+                counters: Arc::clone(&self.counters),
+                retired: AtomicU64::new(0),
+            })),
+            comp: new_c,
+        };
+        self.specs.push(installed.clone());
         ticket.commit();
-        InstallOutcome::Installed(new_c)
+        InstallOutcome::Installed(installed)
     }
 
     fn mark_specs_retired(&self) {
         for s in &self.specs {
-            if let Some(h) = s.published.get() {
-                h.mark_retired();
-            }
+            s.published.mark_retired();
         }
     }
 
@@ -624,7 +631,7 @@ impl FnRecord {
     }
 
     fn code_bytes(&self) -> usize {
-        self.specs.iter().map(|s| s.unit.len()).sum()
+        self.specs.iter().map(|s| s.comp.unit.len()).sum()
     }
 }
 
@@ -676,17 +683,10 @@ impl TraceOrder {
 const MAX_REJECTED_CLOSURE_CODES: usize = 64;
 const MAX_COMPILED_CLOSURE_CODES: usize = 32;
 
-struct ClosureCacheEntry {
-    code_ptr: usize,
-    sig: SigKey,
-    _code_ref: Py<PyAny>,
-    compiled: Arc<CompiledFn>,
-}
-
 #[derive(Default)]
 struct ClosureCodeCache {
-    rejected: Vec<(usize, Py<PyAny>)>,
-    compiled: Vec<ClosureCacheEntry>,
+    rejected: Vec<Py<PyAny>>,
+    compiled: Vec<(Py<PyAny>, Arc<CompiledFn>)>,
 }
 
 #[derive(Default)]
@@ -1252,18 +1252,20 @@ fn finish_non_ok_exit(
 }
 
 fn retire_stale_in_record(rec: &mut FnRecord) -> usize {
-    if !rec.specs.iter().any(|s| !epochs_valid(&s.epoch_checks)) {
+    if !rec
+        .specs
+        .iter()
+        .any(|s| !epochs_valid(&s.comp.epoch_checks))
+    {
         return 0;
     }
     let mut kept = Vec::with_capacity(rec.specs.len());
     let mut stale = Vec::new();
     for s in rec.specs.drain(..) {
-        if epochs_valid(&s.epoch_checks) {
+        if epochs_valid(&s.comp.epoch_checks) {
             kept.push(s);
         } else {
-            if let Some(h) = s.published.get() {
-                h.mark_retired();
-            }
+            s.published.mark_retired();
             stale.push(s);
         }
     }
@@ -1379,7 +1381,6 @@ fn build_compiled(
     .map_err(|e| BuildFail::Lift(LiftErr::Structural(e.to_string())))?;
     let comp = CompiledFn {
         unit,
-        published: OnceLock::new(),
         sig,
         ret_kind: lifted.ret_kind,
         has_safepoint: lifted.has_safepoint,
@@ -1497,8 +1498,12 @@ fn lookup_closure_cache(code_ptr: usize, sig: &SigKey) -> Option<Arc<CompiledFn>
     cache
         .compiled
         .iter()
-        .find(|e| e.code_ptr == code_ptr && &e.sig == sig && epochs_valid(&e.compiled.epoch_checks))
-        .map(|e| Arc::clone(&e.compiled))
+        .find(|(code, comp)| {
+            code.as_ptr() as usize == code_ptr
+                && &comp.sig == sig
+                && epochs_valid(&comp.epoch_checks)
+        })
+        .map(|(_, comp)| Arc::clone(comp))
 }
 
 fn compile_and_install(
@@ -1507,7 +1512,7 @@ fn compile_and_install(
     start_epoch: u64,
     sig_opt: Option<SigKey>,
     unhook_vc: Option<VectorcallFn>,
-) -> Option<(Arc<CompiledFn>, Arc<FnCounters>)> {
+) -> Option<(InstalledSpec, Arc<FnCounters>)> {
     let (key, eng, count_fallback) = (func as usize, engine(), unhook_vc.is_some());
     let cached = sig_opt.as_ref().and_then(|s| {
         let fi = island::fn_info(py, func)?;
@@ -1515,7 +1520,7 @@ fn compile_and_install(
         let meta = island::code_meta(py, code.as_ptr())?;
         (meta.nfreevars() > 0).then(|| lookup_closure_cache(code.as_ptr() as usize, s))?
     });
-    let (new_c, qname, mut ticket, built_code) = if let Some(c) = cached {
+    let (new_c, qname, mut ticket, mut built_code) = if let Some(c) = cached {
         let ticket = match eng.budget.try_reserve_fuel() {
             Ok(t) => t,
             Err(ep) => {
@@ -1579,36 +1584,25 @@ fn compile_and_install(
         log_budget_block(block);
     }
     if let Some(seq) = installed_seq {
-        if let Some(code_ref) = built_code
-            && new_c.epoch_checks.is_empty()
+        if new_c.epoch_checks.is_empty()
+            && let Some(code_ref) = built_code.take()
         {
-            let evicted = {
+            built_code = {
                 let mut cache = eng.closure_cache.lock();
                 let cp = code_ref.as_ptr() as usize;
                 if !cache
                     .compiled
                     .iter()
-                    .any(|e| e.code_ptr == cp && e.sig == new_c.sig)
+                    .any(|(c, comp)| c.as_ptr() as usize == cp && comp.sig == new_c.sig)
                 {
                     let old = (cache.compiled.len() >= MAX_COMPILED_CLOSURE_CODES)
-                        .then(|| cache.compiled.remove(0));
-                    cache.compiled.push(ClosureCacheEntry {
-                        code_ptr: cp,
-                        sig: new_c.sig.clone(),
-                        _code_ref: code_ref,
-                        compiled: Arc::clone(&new_c),
-                    });
+                        .then(|| cache.compiled.remove(0).0);
+                    cache.compiled.push((code_ref, Arc::clone(&new_c)));
                     old
                 } else {
-                    Some(ClosureCacheEntry {
-                        code_ptr: 0,
-                        sig: new_c.sig.clone(),
-                        _code_ref: code_ref,
-                        compiled: Arc::clone(&new_c),
-                    })
+                    Some(code_ref)
                 }
             };
-            drop(evicted);
         }
         trace_compile_unit(seq, &qname, code_bytes);
     } else if res.is_none()
@@ -1617,6 +1611,10 @@ fn compile_and_install(
         && let Some(r) = eng.registry.lock().get(&key)
     {
         r.counters.inc(C_FALLBACK);
+    }
+    if let Some(old) = built_code {
+        // vectorcall_slow uses assume_attached(), where Py::drop defers to PyO3's pool.
+        old.drop_ref(py);
     }
     res
 }
@@ -1665,9 +1663,9 @@ fn dispatch_slow(
             {
                 (None, None, orig, rec.verify_depth == 0)
             } else if let Some(s) = sig.clone().filter(|_| !retire_stale_specs(rec)) {
-                if let Some(comp) = rec.specs.iter().find(|c| c.sig == s) {
+                if let Some(spec) = rec.specs.iter().find(|c| c.comp.sig == s) {
                     (
-                        Some((Arc::clone(comp), Arc::clone(&rec.counters))),
+                        Some((spec.clone(), Arc::clone(&rec.counters))),
                         None,
                         orig,
                         false,
@@ -1719,7 +1717,7 @@ fn dispatch_slow(
             (None, None, island::fn_stock_vectorcall(), false)
         }
     };
-    let (comp, counters) = match (found, compile_args) {
+    let (spec, counters) = match (found, compile_args) {
         (Some(pair), _) => pair,
         (None, Some((s, ep, flight))) => {
             let compiled = compile_and_install(py, cf.func, ep, Some(s), Some(orig_vc));
@@ -1728,6 +1726,11 @@ fn dispatch_slow(
             let Some(pair) = compiled else {
                 return cf.call_orig(orig_vc);
             };
+            if eng.disable_depth.load(Ordering::Acquire) != 0
+                || (!explicit && !eng.enabled.load(Ordering::Acquire))
+            {
+                return cf.call_orig(orig_vc);
+            }
             pair
         }
         (None, None) => {
@@ -1738,15 +1741,17 @@ fn dispatch_slow(
         }
     };
 
+    let (comp, pub_h) = (&spec.comp, &spec.published);
     let guard = comp.unit.guard();
     let entry_addr = guard.rx_ptr() as usize;
     let ret_types = match &comp.ret_kind {
         RetKind::Scalar(ty) => std::slice::from_ref(ty),
         RetKind::Tuple(tys) => tys,
     };
-    if let Some(pub_h) = comp.published.get()
-        && !pub_h.is_retired()
+    if !pub_h.is_retired()
         && !explicit
+        && eng.disable_depth.load(Ordering::Acquire) == 0
+        && eng.enabled.load(Ordering::Acquire)
         && ((nargs <= 32 && usize::from(comp.sig.arity) == nargs)
             || (is_gil() && nargs <= 8 && usize::from(comp.sig.arity) <= 8))
         && ret_types.len() <= 8
@@ -1979,7 +1984,7 @@ fn is_candidate_func(py: Python<'_>, func: *mut PyObj) -> bool {
                 .lock()
                 .rejected
                 .iter()
-                .any(|(p, _)| *p == cp)
+                .any(|r| r.as_ptr() as usize == cp)
         {
             return false;
         }
@@ -1987,16 +1992,18 @@ fn is_candidate_func(py: Python<'_>, func: *mut PyObj) -> bool {
         if !ok && m.nfreevars() > 0 {
             let evicted = {
                 let mut cache = engine().closure_cache.lock();
-                if !cache.rejected.iter().any(|(p, _)| *p == cp) {
+                if !cache.rejected.iter().any(|r| r.as_ptr() as usize == cp) {
                     let old = (cache.rejected.len() >= MAX_REJECTED_CLOSURE_CODES)
                         .then(|| cache.rejected.remove(0));
-                    cache.rejected.push((cp, c.clone().unbind()));
+                    cache.rejected.push(c.clone().unbind());
                     old
                 } else {
                     None
                 }
             };
-            drop(evicted);
+            if let Some(old) = evicted {
+                old.drop_ref(py);
+            }
         }
         ok
     })
@@ -2166,8 +2173,6 @@ pub(crate) fn disable() {
             std::mem::take(&mut cache.compiled),
         )
     };
-    drop(dropped_rej);
-    drop(dropped_comp);
     if is_gil() {
         let r: Vec<_> = eng
             .registry
@@ -2177,6 +2182,8 @@ pub(crate) fn disable() {
             .collect();
         apply_vectorcalls(r);
     }
+    drop(dropped_rej);
+    drop(dropped_comp);
     let g = smr_collector().enter();
     g.flush();
     drop(g);
@@ -2374,10 +2381,10 @@ pub(crate) fn inspect<'py>(
             || (Vec::new(), [0; 5], 0u64),
             |r| (r.specs.clone(), r.counters.load_all(), r.recompiles as u64),
         );
-    let head = specs.first();
+    let head = specs.first().map(|s| &s.comp);
     let guards_in_loop = head.map_or(0, |c| c.guards_in_loop);
     let prim_nodes = head.map_or(0, |c| c.prim_ir.len()) as u64;
-    let hot_bytes: u64 = specs.iter().map(|s| s.unit.len() as u64).sum();
+    let hot_bytes: u64 = specs.iter().map(|s| s.comp.unit.len() as u64).sum();
     let mut supported_ops = PRIM_OP_NAMES.to_vec();
     supported_ops.extend(["Return", "ReturnTuple"]);
     let cm = pydict!(py;
@@ -2398,12 +2405,12 @@ pub(crate) fn inspect<'py>(
     }
     let entries = PyList::empty(py);
     for s in &specs {
-        let ptys: Vec<_> = s.sig.to_vec().into_iter().map(ValType::name).collect();
-        entries.append(pydict!(py; "param_types" => ptys, "code_bytes" => s.unit.len() as u64, "active" => epochs_valid(&s.epoch_checks)))?;
+        let ptys: Vec<_> = s.comp.sig.to_vec().into_iter().map(ValType::name).collect();
+        entries.append(pydict!(py; "param_types" => ptys, "code_bytes" => s.comp.unit.len() as u64, "active" => epochs_valid(&s.comp.epoch_checks)))?;
     }
     Ok(pydict!(py;
         "schema" => "v16.inspect.v2", "compiled" => !specs.is_empty(),
-        "active" => specs.iter().any(|s| epochs_valid(&s.epoch_checks)),
+        "active" => specs.iter().any(|s| epochs_valid(&s.comp.epoch_checks)),
         "vectorcall_bound" => vectorcall_bound, "compile_metrics" => cm,
         "native_ok_returns" => nat, "deopt_exits" => deopt, "stock_fallbacks" => fb,
         "native_calls" => nat, "bailout_calls" => deopt, "guards_in_loop" => guards_in_loop,
@@ -2478,9 +2485,26 @@ pub(crate) fn memory_report<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>
     let eng = engine();
     let ps = eng.pool.stats();
     let (tracked, bytes) = {
-        let reg = eng.registry.lock();
-        let bytes: usize = reg.iter().map(|(_, r)| r.code_bytes()).sum();
-        (reg.len() as u64, bytes as u64)
+        let mut seen = FlatSet::<usize>::default();
+        let mut bytes = 0usize;
+        let tracked = {
+            let reg = eng.registry.lock();
+            for (_, r) in reg.iter() {
+                for spec in &r.specs {
+                    if seen.insert(Arc::as_ptr(&spec.comp) as usize) {
+                        bytes += spec.comp.unit.len();
+                    }
+                }
+            }
+            reg.len() as u64
+        };
+        let cache = eng.closure_cache.lock();
+        for (_, comp) in &cache.compiled {
+            if seen.insert(Arc::as_ptr(comp) as usize) {
+                bytes += comp.unit.len();
+            }
+        }
+        (tracked, bytes as u64)
     };
     let mode = if eng.allocator_mode.load(Ordering::Acquire) == 0 {
         "auto"
@@ -2514,7 +2538,7 @@ pub(crate) fn stats<'py>(py: Python<'py>, reset: bool) -> PyResult<Bound<'py, Py
         let guards: u64 = reg
             .iter()
             .flat_map(|(_, r)| r.specs.iter())
-            .map(|s| s.guards_in_loop)
+            .map(|s| s.comp.guards_in_loop)
             .sum();
         let vals = std::array::from_fn(|k| tot[k].saturating_sub(rd(&eng.reset_base[k], tot[k])));
         (reg.len() as u64, guards, vals)
@@ -2599,7 +2623,6 @@ mod tests {
             .expect("dummy code unit");
         Arc::new(CompiledFn {
             unit,
-            published: OnceLock::new(),
             sig,
             ret_kind: RetKind::Scalar(ValType::I64),
             has_safepoint: false,
@@ -2642,19 +2665,26 @@ mod tests {
             vec![(Arc::clone(&ep_b), 0)],
         );
         let mut rec = FnRecord::default();
-        for s in [&spec_a, &spec_b] {
-            let _ = s.published.set(PublishedHandle::new(PublishedSpec {
-                unit: Arc::clone(&s.unit),
-                counters: Arc::clone(&rec.counters),
-                retired: AtomicU64::new(0),
-            }));
-            rec.specs.push(Arc::clone(s));
-        }
+        let pubs: Vec<_> = [&spec_a, &spec_b]
+            .into_iter()
+            .map(|s| {
+                let p = Arc::new(PublishedHandle::new(PublishedSpec {
+                    unit: Arc::clone(&s.unit),
+                    counters: Arc::clone(&rec.counters),
+                    retired: AtomicU64::new(0),
+                }));
+                rec.specs.push(InstalledSpec {
+                    comp: Arc::clone(s),
+                    published: Arc::clone(&p),
+                });
+                p
+            })
+            .collect();
         ep_a.bump();
         assert_eq!(retire_stale_in_record(&mut rec), 1);
         assert_eq!(rec.specs.len(), 1);
-        assert!(spec_a.published.get().expect("pub a").is_retired());
-        assert!(!spec_b.published.get().expect("pub b").is_retired());
+        assert!(pubs[0].is_retired());
+        assert!(!pubs[1].is_retired());
     }
 
     #[test]

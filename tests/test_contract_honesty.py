@@ -1440,7 +1440,12 @@ class TestContractHonesty(unittest.TestCase):
                 self.assertEqual(s1(10), 11)
                 self.assertEqual(s2(10), 12)
             assert_native_witness(self, _V16.inspect(s1), min_calls=2, label="sib_alpha")
-            self.assertIs(_V16.inspect(s2)["compiled"], False)  # INTENTIONALLY_UNCOMPILABLE: fuel=1 cap
+            s2_info = _V16.inspect(s2)
+            self.assertIs(
+                s2_info["compiled"],
+                False,
+                f"sib_beta(10) under fuel=1: got={s2_info['compiled']!r} want=False inspect={s2_info}",
+            )
             pre2 = _V16.inspect(s2)
             set_fuel(None)
             for _ in range(3):
@@ -1480,9 +1485,137 @@ class TestContractHonesty(unittest.TestCase):
         gc.collect()
         _V16.disable()
         gc.collect()
-        _V16.enable()
+        _V16.enable(warmup=2)
         self.assertEqual(reentered, [1], f"expected weakref re-entry, got {reentered!r}")
         self.assertIsNone(code_ref())
+
+    def test_closure_cache_evict_and_mem(self) -> None:
+        """Test eviction pause, callback re-enable, and deduplicated memory reporting."""
+        import contextlib
+        import gc
+        import sys
+        import weakref
+
+        # Memory report must count shared closure unit once while alive and until cache clear.
+        ext = importlib.import_module("v16._v16")
+        _V16.disable()
+        gc.collect()
+        _V16.enable(warmup=2)
+        base_bytes = ext.memory_report()["code_bytes"]
+
+        def make_shared(v: int):
+            def fn(x: int) -> int:
+                return x + v * 3
+
+            return fn
+
+        f1 = make_shared(1)
+        for _ in range(3):
+            self.assertEqual(f1(5), 8)
+        assert_native_witness(self, _V16.inspect(f1), min_calls=1, label="mem_shared_f1")
+        one_bytes = ext.memory_report()["code_bytes"]
+        self.assertGreater(one_bytes, base_bytes)
+        f2 = make_shared(2)
+        for _ in range(3):
+            self.assertEqual(f2(5), 11)
+        f1_pre = _V16.inspect(f1)
+        f2_pre = _V16.inspect(f2)
+        assert_native_witness(self, f2_pre, min_calls=1, label="mem_shared_f2")
+        for _ in range(5):
+            self.assertEqual(f2(5), 11)
+        f1_post = _V16.inspect(f1)
+        f2_post = _V16.inspect(f2)
+        self.assertEqual(
+            f1_post["native_ok_returns"],
+            f1_pre["native_ok_returns"],
+            f"f2 hot calls charged f1: pre={f1_pre} post={f1_post}",
+        )
+        self.assertEqual(
+            f2_post["native_ok_returns"] - f2_pre["native_ok_returns"],
+            5,
+            f"f2 hot calls missed f2 counter: pre={f2_pre} post={f2_post}",
+        )
+        two_bytes = ext.memory_report()["code_bytes"]
+        self.assertEqual(
+            two_bytes, one_bytes, f"shared unit double-counted: {one_bytes} -> {two_bytes}"
+        )
+        del f1, f2
+        gc.collect()
+        cached_bytes = ext.memory_report()["code_bytes"]
+        self.assertEqual(
+            cached_bytes, one_bytes, f"cache-only unit hidden: {one_bytes} -> {cached_bytes}"
+        )
+        _V16.disable()
+        gc.collect()
+        self.assertEqual(ext.memory_report()["code_bytes"], base_bytes)
+        _V16.enable(warmup=2)
+
+        # Eviction weakref callback entering disabled() must block native run until exit.
+        stack = contextlib.ExitStack()
+        paused = []
+
+        def mk_dyn(tag: int):
+            ns: dict[str, Any] = {}
+            exec(
+                f"def mk(v):\n    def f(x):\n        return x + v + {tag}\n    return f\n",
+                ns,
+            )
+            return ns["mk"](1)
+
+        first = mk_dyn(0)
+        for _ in range(3):
+            self.assertEqual(first(2), 3)
+        w0 = weakref.ref(
+            first.__code__, lambda _r: (paused.append(1), stack.enter_context(_V16.disabled()))
+        )
+        del first
+        gc.collect()
+        try:
+            for tag in range(1, 36):
+                cand = mk_dyn(tag)
+                for _ in range(3):
+                    self.assertEqual(cand(2), 3 + tag)
+                if tag >= 32 and not getattr(sys, "_is_gil_enabled", lambda: True)():
+                    # 3.15t QSBR defers PyCodeObject reclamation until a GC pass.
+                    gc.collect()
+                if paused:
+                    pre_ev = _V16.inspect(cand)
+                    self.assertEqual(cand(2), 3 + tag)
+                    post_ev = _V16.inspect(cand)
+                    self.assertFalse(_V16.is_enabled())
+                    self.assertEqual(
+                        post_ev["native_ok_returns"],
+                        pre_ev["native_ok_returns"],
+                        f"ran natively inside disabled() pause: pre={pre_ev} post={post_ev}",
+                    )
+                    break
+            self.assertEqual(paused, [1], f"expected eviction pause callback, w0={w0()}")
+        finally:
+            stack.close()
+        self.assertTrue(_V16.is_enabled())
+
+        # Weakref callback calling enable() during disable() must leave warm fn hooked.
+        def warm(x: int) -> int:
+            return x * 5 + 1
+
+        for _ in range(3):
+            self.assertEqual(warm(4), 21)
+        assert_native_witness(self, _V16.inspect(warm), min_calls=2, label="warm_reenable")
+        reen = []
+        d_fn = mk_dyn(99)
+        for _ in range(3):
+            self.assertEqual(d_fn(1), 101)
+        _w_re = weakref.ref(d_fn.__code__, lambda _r: (reen.append(1), _V16.enable()))
+        del d_fn
+        gc.collect()
+        _V16.disable()
+        gc.collect()
+        self.assertEqual(reen, [1])
+        self.assertTrue(_V16.is_enabled())
+        pre_w = _V16.inspect(warm)
+        self.assertEqual(warm(5), 26)
+        post_w = _V16.inspect(warm)
+        self.assertGreater(post_w["native_ok_returns"], pre_w["native_ok_returns"], post_w)
 
 
 if __name__ == "__main__":
