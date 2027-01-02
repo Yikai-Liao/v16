@@ -1620,6 +1620,135 @@ def _check_approvals(tmp: Path) -> int:
     return passed
 
 
+def _assert_sloc_council_decision(
+    name: str,
+    edits: dict[str, str],
+    approval: str,
+    veto: str | None,
+    rc: int,
+    report: dict,
+) -> None:
+    expected_ok = veto is None
+    matched = not report["violations"] if expected_ok else any(veto in v for v in report["violations"])
+    if rc != int(not expected_ok) or report["ok"] is not expected_ok or not matched:
+        raise AssertionError(
+            f"wrong sloc_council decision [{name}/{approval}]: "
+            f"input={edits.get('bench/ratchet.json')!r} expected {veto!r}, got {rc=} {report}"
+        )
+
+
+def _find_unused_locals(fn_node) -> list[str]:
+    import ast
+
+    assigned: list[str] = []
+    loaded: set[str] = set()
+    for node in ast.walk(fn_node):
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load):
+                loaded.add(node.id)
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                for sub in ast.walk(tgt):
+                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store) and not sub.id.startswith("_"):
+                        assigned.append(sub.id)
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            if isinstance(node.target, ast.Name) and not node.target.id.startswith("_"):
+                assigned.append(node.target.id)
+    return sorted({name for name in assigned if name not in loaded})
+
+
+def _check_guard_unused_locals() -> int:
+    import ast
+
+    src = GUARD_SCRIPT.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    for fn_name in ("classify_diff", "check_diff"):
+        unused = _find_unused_locals(funcs[fn_name])
+        if unused:
+            raise AssertionError(f"unused locals in repo_guard.{fn_name}: {unused}")
+
+    for label, snippet in (
+        ("original-unused", "def classify_diff(p):\n    x = len(p)\n    return {'paths': p}\n"),
+        ("renamed-unused", "def classify_diff(p):\n    stale_non_gov = sorted(p)\n    return {'paths': p}\n"),
+    ):
+        m_fn = ast.parse(snippet).body[0]
+        if not _find_unused_locals(m_fn):
+            raise AssertionError(f"MISS [guard-unused-local/{label}]: failed to flag unused local")
+    print("PASS [guard-unused-locals] -> classify_diff & check_diff clean; unused/renamed caught")
+    return 4
+
+
+def _assert_approval_help_text(label: str, text: str) -> None:
+    low = text.lower()
+    if "only" in low and "trusted-files" in low:
+        raise AssertionError(f"{label} describes approval as path-only: {text!r}")
+    if ("trusted-files" not in low and "path-only" not in low) or "council" not in low or "sloc" not in low:
+        raise AssertionError(f"{label} must explain both protected-path and council SLOC approval: {text!r}")
+
+
+def _check_approval_help_contract() -> int:
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "tools" / "land_queue.py"), "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    help_lines = proc.stdout.splitlines()
+    start = next(i for i, line in enumerate(help_lines) if line.strip().startswith("--allow-trusted-governance"))
+    block = [help_lines[start].strip()]
+    for line in help_lines[start + 1 :]:
+        if line.strip().startswith("--"):
+            break
+        block.append(line.strip())
+    help_line = " ".join(block)
+    _assert_approval_help_text("land_queue --help", help_line)
+    wf = (REPO_ROOT / ".github" / "workflows" / "bench-governance-guard.yml").read_text(encoding="utf-8")
+    veto_block = "\n".join(line for line in wf.splitlines() if "Governance veto." in line or "council-approved SLOC" in line)
+    _assert_approval_help_text("bench-governance-guard.yml veto", veto_block)
+    try:
+        _assert_approval_help_text("path-only-mutation", "Waive ONLY [trusted-files] label notices")
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("MISS [approval-help-contract]: accepted path-only help wording")
+    print("PASS [approval-help-contract] -> land_queue & workflow describe path + council SLOC approval")
+    return 3
+
+
+def _check_sloc_council_diagnostics() -> int:
+    bad_cases = [
+        (
+            "sloc-council-stale-to-rejected",
+            {"bench/ratchet.json": json.dumps({"max_core_sloc": 1050, "sloc_council": {"from": 1000, "to": 1025}})},
+            "approved",
+            "[ratchet]",
+            (0, {"ok": True, "violations": []}),
+            ("sloc-council-stale-to-rejected/approved", "1050", "1025", "[ratchet]", "rc=0"),
+        ),
+        (
+            "sloc-council-dissent-rejected",
+            {"bench/ratchet.json": json.dumps({"max_core_sloc": 1050, "sloc_council": {"reviewers": [{"family": "anthropic", "verdict": "changes_requested"}]}})},
+            "approved",
+            "[ratchet]",
+            (0, {"ok": True, "violations": []}),
+            ("sloc-council-dissent-rejected/approved", "changes_requested", "anthropic", "[ratchet]", "rc=0"),
+        ),
+    ]
+    for name, edits, approval, veto, (rc, report), expected_parts in bad_cases:
+        try:
+            _assert_sloc_council_decision(name, edits, approval, veto, rc, report)
+        except AssertionError as exc:
+            msg = str(exc)
+            missing = [p for p in expected_parts if p not in msg]
+            if missing:
+                raise AssertionError(f"incomplete sloc_council diagnostic for {name}: missing={missing} msg={msg!r}") from exc
+        else:
+            raise AssertionError(f"MISS [sloc-council-diag/{name}]: accepted wrong decision")
+    print("PASS [sloc-council-diagnostics] -> stale bounds, dissenting reviewer, and rc/report exposed")
+    return len(bad_cases)
+
+
 def _check_sloc_council(tmp: Path) -> int:
     from governance_probe import check_adapters
 
@@ -1798,13 +1927,7 @@ def _check_sloc_council(tmp: Path) -> int:
         _git(repo, "commit", "-qm", f"test: {name}")
         head = _git(repo, "rev-parse", "HEAD")
         rc, report = _run_guard_diff(repo, base, head, approval=approval)
-        expected_ok = veto is None
-        matched = not report["violations"] if expected_ok else any(veto in v for v in report["violations"])
-        if rc != int(not expected_ok) or report["ok"] is not expected_ok or not matched:
-            raise AssertionError(
-                f"wrong sloc_council decision [{name}/{approval}]: "
-                f"input={edits.get('bench/ratchet.json')!r} expected {veto!r}, got {rc=} {report}"
-            )
+        _assert_sloc_council_decision(name, edits, approval, veto, rc, report)
         if name in ("sloc-council-unapproved-rejected", "sloc-council-valid-approved-ok"):
             check_adapters(tmp, repo, base, head, approved=approval == "approved", veto=veto)
         print(f"PASS [{name}] -> {veto or 'allowed'}")
@@ -2268,6 +2391,9 @@ def main() -> int:
         total = _check_static_mutations(tmp)
         total += _check_diff_mutations(tmp)
         total += _check_approval_diagnostics()
+        total += _check_guard_unused_locals()
+        total += _check_approval_help_contract()
+        total += _check_sloc_council_diagnostics()
         total += _check_approvals(tmp)
         total += _check_ci_scope_step(tmp)
         total += _check_gate_malloc_env()

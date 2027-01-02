@@ -1736,7 +1736,7 @@ def _audit_charter_tree_modes(git_dir: str, base: str, head: str, touched: list[
 
 
 def check_diff(git_dir: str, base: str, head: str, *, paths_approved: bool = False) -> dict:
-    """Audit merge-base..head. Approval satisfies only the protected-path requirement."""
+    """Audit merge-base..head. Approval waives protected-path notices and qualifying council SLOC raises."""
     import ast
     import json
     import tomllib

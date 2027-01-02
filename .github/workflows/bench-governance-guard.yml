@@ -92,7 +92,10 @@ jobs:
           if not report["ok"]:
               for violation in report["violations"][:25]:
                   print(json.dumps(violation))
-              sys.exit(f"Governance veto. Reapply {label} after reviewing this HEAD for path-only changes; weakening is never waived.")
+              sys.exit(
+                  f"Governance veto. Reapply {label} after reviewing this HEAD for path-only changes "
+                  "or a qualifying council-approved SLOC ceiling raise; malformed records or weakening are never waived."
+              )
           # Cancellation order is not event order. Check the live PR before accepting
           # a result, including edits that do not move the pull ref.
           pull = f"repos/{os.environ['REPO']}/pulls/{os.environ['PR_NUMBER']}"
