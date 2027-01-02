@@ -1769,9 +1769,51 @@ def _find_unused_locals(fn_node) -> list[str]:
             assigned.update(n for n in target_names(cur.target) if n != "_")
             continue
         stack.extend(ast.iter_child_nodes(cur))
+    overwritten: set[str] = set()
+
+    def scan_block(stmts: list[ast.AST]) -> None:
+        pending: dict[str, int] = {}
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(stmt, ast.Assign):
+                rhs_reads: set[str] = set()
+                collect_reads(stmt.value, frozenset(), rhs_reads)
+                for n in rhs_reads:
+                    pending.pop(n, None)
+                tgt_names: set[str] = set()
+                for tgt in stmt.targets:
+                    tgt_names.update(n for n in target_names(tgt) if n != "_")
+                for n in tgt_names:
+                    if n in pending:
+                        overwritten.add(n)
+                    pending[n] = getattr(stmt, "lineno", 0)
+                continue
+            if isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                rhs_reads = set()
+                collect_reads(stmt.value, frozenset(), rhs_reads)
+                for n in rhs_reads:
+                    pending.pop(n, None)
+                for n in (t for t in target_names(stmt.target) if t != "_"):
+                    if n in pending:
+                        overwritten.add(n)
+                    pending[n] = getattr(stmt, "lineno", 0)
+                continue
+            # Control-flow or compound statements may read prior bindings conditionally;
+            # clear outer pending conservatively while still scanning each sub-block.
+            pending.clear()
+            for field_name in ("body", "orelse", "finalbody"):
+                sub = getattr(stmt, field_name, None)
+                if isinstance(sub, list) and sub:
+                    scan_block(sub)
+            for handler in getattr(stmt, "handlers", ()) or ():
+                if isinstance(handler, ast.ExceptHandler):
+                    scan_block(handler.body)
+
+    scan_block(fn_node.body)
     for stmt in fn_node.body:
         collect_reads(stmt, frozenset(), loaded)
-    return sorted((assigned - loaded) | set(nested_unused))
+    return sorted((assigned - loaded) | set(nested_unused) | overwritten)
 
 
 def _check_guard_unused_locals() -> int:
@@ -1807,6 +1849,10 @@ def _check_guard_unused_locals() -> int:
         (
             "nested-helper-comp-shadowed",
             "def check_diff(eng_p):\n    def show():\n        p = len(eng_p)\n        return [p for p in eng_p]\n    return show()\n",
+        ),
+        (
+            "overwritten-unused",
+            "def classify_diff(paths):\n    eng = sorted(p for p in paths)\n    eng = any(paths)\n    return {'eng': eng}\n",
         ),
     )
     for label, snippet in cases:
@@ -2028,7 +2074,8 @@ def _check_sloc_council(tmp: Path) -> int:
                     "sloc_council": council(
                         reviewers=[
                             {"family": "openai", "model": "m1", "verdict": "approved"},
-                            {"family": "anthropic", "model": "m2", "verdict": "changes_requested"},
+                            {"family": "google", "model": "m2", "verdict": "approved"},
+                            {"family": "anthropic", "model": "m3", "verdict": "changes_requested"},
                         ]
                     ),
                 }
@@ -2044,13 +2091,31 @@ def _check_sloc_council(tmp: Path) -> int:
                     "sloc_council": council(
                         reviewers=[
                             {"family": "openai", "model": "m1", "verdict": "approved"},
-                            {"family": "anthropic", "model": "m2"},
+                            {"family": "google", "model": "m2", "verdict": "approved"},
+                            {"family": "anthropic", "model": "m3"},
                         ]
                     ),
                 }
             ),
             "approved",
             "[ratchet]",
+        ),
+        (
+            "sloc-council-three-approved-ok",
+            ratchet(
+                {
+                    "max_core_sloc": 1050,
+                    "sloc_council": council(
+                        reviewers=[
+                            {"family": "openai", "model": "m1", "verdict": "approved"},
+                            {"family": "google", "model": "m2", "verdict": "approved"},
+                            {"family": "anthropic", "model": "m3", "verdict": "approved"},
+                        ]
+                    ),
+                }
+            ),
+            "approved",
+            None,
         ),
         (
             "sloc-council-mixed-cargo-cfg-rejected",
