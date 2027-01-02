@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -418,10 +420,42 @@ fn is_gil() -> bool {
 }
 
 #[inline]
-fn apply_vectorcalls(updates: impl IntoIterator<Item = (usize, VectorcallFn)>) {
-    for (fk, vc) in updates {
-        island::fn_set_vectorcall(fk as *mut PyObj, vc);
+fn is_hookable_vc(vc: VectorcallFn) -> bool {
+    let stock = island::fn_stock_vectorcall();
+    stock.is_some() && vc.map(|p| p as usize) == stock.map(|p| p as usize)
+}
+
+#[inline]
+fn restore_if_owned(func: *mut PyObj, orig_vc: VectorcallFn) {
+    // On 3.15t, PyFunction_SetVectorcall takes no expected pointer; leave V16's hook bound as a
+    // passthrough so we never clobber a concurrent foreign setter or bypass the public setter.
+    if is_gil() {
+        let _ = island::fn_bind_vectorcall(func, hook_vc(), orig_vc);
     }
+}
+
+#[inline]
+fn hook_if_stock(func: *mut PyObj) -> bool {
+    island::fn_stock_vectorcall()
+        .is_some_and(|stock| island::fn_bind_vectorcall(func, Some(stock), hook_vc()))
+}
+
+fn run_watcher_guard(
+    faulted: &AtomicBool,
+    enabled: &AtomicBool,
+    on_fault: impl FnOnce(),
+    body: impl FnOnce(),
+) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).is_err() {
+        faulted.store(true, Ordering::Release);
+        enabled.store(false, Ordering::Release);
+        on_fault();
+    }
+}
+
+fn watcher_guard(body: impl FnOnce()) {
+    let eng = engine();
+    run_watcher_guard(&eng.watcher_faulted, &eng.enabled, island::hot_bump, body);
 }
 
 pub fn init() {
@@ -627,8 +661,17 @@ impl FnRecord {
         self.unsupported_misses >= MAX_UNSUPPORTED_MISSES
     }
 
+    fn is_retired(&self) -> bool {
+        self.uncompilable
+            || (self.specs.is_empty() && self.unsupported_misses >= MAX_UNSUPPORTED_MISSES)
+    }
+
     fn can_hook(&self) -> bool {
         !self.uncompilable && !self.is_blocked() && self.unsupported_misses < MAX_UNSUPPORTED_MISSES
+    }
+
+    fn can_rehook(&self) -> bool {
+        !self.uncompilable && self.unsupported_misses < MAX_UNSUPPORTED_MISSES
     }
 
     fn code_bytes(&self) -> usize {
@@ -689,7 +732,11 @@ struct Engine {
     dict_epochs: V16Mutex<FlatMap<usize, DictEpochEntry>>,
     verify_tokens: V16Mutex<FlatMap<u64, VerifyToken>>,
     canon: OnceLock<CanonicalBuiltins>,
-    watchers: OnceLock<Result<(i32, i32), i32>>,
+    watcher_init: Mutex<()>,
+    watcher_ready: AtomicBool,
+    watcher_faulted: AtomicBool,
+    func_watcher_id: AtomicI32,
+    dict_watcher_id: AtomicI32,
     enabled: AtomicBool,
     disable_depth: AtomicU64,
     warmup: AtomicU64,
@@ -726,6 +773,8 @@ fn engine() -> &'static Engine {
             env("V16_DEBUG").is_some_and(|s| !matches!(s.as_str(), "" | "0" | "false" | "False"));
         Engine {
             libm_table: island::system_libm_table(),
+            func_watcher_id: AtomicI32::new(-1),
+            dict_watcher_id: AtomicI32::new(-1),
             warmup: AtomicU64::new(1),
             type_hints: AtomicBool::new(true),
             budget: CompileBudget::from_env(env("V16_MAX_COMPILES").as_deref()),
@@ -934,12 +983,43 @@ fn ensure_canon(py: Python<'_>) -> &'static CanonicalBuiltins {
     eng.canon.get_or_init(|| cb)
 }
 
+#[inline]
+fn watcher_gate_open() -> bool {
+    let eng = engine();
+    eng.watcher_ready.load(Ordering::Acquire)
+        && !eng.watcher_faulted.load(Ordering::Acquire)
+        && island::fn_stock_vectorcall().is_some()
+}
+
 fn ensure_watchers() -> Option<(i32, i32)> {
     assert_unlocked();
-    engine()
-        .watchers
-        .get_or_init(|| island::register_watchers(func_watcher_cb, dict_watcher_cb))
-        .ok()
+    let eng = engine();
+    if eng.watcher_faulted.load(Ordering::Acquire) {
+        return None;
+    }
+    if eng.watcher_ready.load(Ordering::Acquire) {
+        return Some((
+            eng.func_watcher_id.load(Ordering::Acquire),
+            eng.dict_watcher_id.load(Ordering::Acquire),
+        ));
+    }
+    // Probe outside `watcher_init`: `PyFunction_New` notifies CREATE watchers synchronously.
+    island::ensure_stock_vectorcall()?;
+    let _init = eng.watcher_init.lock().unwrap_or_else(|e| e.into_inner());
+    if eng.watcher_faulted.load(Ordering::Acquire) {
+        return None;
+    }
+    if eng.watcher_ready.load(Ordering::Acquire) {
+        return Some((
+            eng.func_watcher_id.load(Ordering::Acquire),
+            eng.dict_watcher_id.load(Ordering::Acquire),
+        ));
+    }
+    let (fid, did) = island::register_watchers(func_watcher_cb, dict_watcher_cb).ok()?;
+    eng.func_watcher_id.store(fid, Ordering::Release);
+    eng.dict_watcher_id.store(did, Ordering::Release);
+    eng.watcher_ready.store(true, Ordering::Release);
+    Some((fid, did))
 }
 
 fn watch_dict_key(
@@ -1306,7 +1386,11 @@ fn build_compiled(
         .map_err(|ep| BuildFail::Budget(BudgetBlock::Fuel(ep)))?;
     let arch =
         TargetArch::host().map_err(|e| BuildFail::Lift(LiftErr::Structural(e.to_string())))?;
-    let _ = ensure_watchers();
+    if ensure_watchers().is_none() {
+        return Err(BuildFail::Lift(LiftErr::Structural(
+            "watchers unavailable".into(),
+        )));
+    }
     eng.stat_lift_attempts.fetch_add(1, Ordering::Relaxed);
     let (lifted, sig, art, opt) = compile_to_artifact(
         py,
@@ -1470,7 +1554,7 @@ fn compile_and_install(
             if record_compile_failure(key, start_epoch, sig_opt, err, count_fallback)
                 && let Some(orig_vc) = unhook_vc
             {
-                island::fn_set_vectorcall(func, orig_vc);
+                restore_if_owned(func, orig_vc);
             }
             return None;
         }
@@ -1479,7 +1563,7 @@ fn compile_and_install(
     let res = {
         let mut reg = eng.registry.lock();
         reg.get_mut(&key).and_then(|r| {
-            if r.uncompilable || r.fn_epoch != start_epoch {
+            if r.uncompilable || r.fn_epoch != start_epoch || !watcher_gate_open() {
                 return None;
             }
             retire_stale_specs(r);
@@ -1539,6 +1623,53 @@ fn dispatch_slow(
         return cf.call_orig(island::fn_stock_vectorcall());
     }
     let (key, eng) = (cf.func as usize, engine());
+    let cur_vc = island::fn_get_vectorcall(cf.func);
+    if explicit && !is_hook_vc(cur_vc) && !is_hookable_vc(cur_vc) {
+        return cf.call_orig(cur_vc);
+    }
+    if !watcher_gate_open() {
+        let orig = if is_hook_vc(cur_vc) {
+            let orig = eng
+                .registry
+                .lock()
+                .get(&key)
+                .map_or_else(island::fn_stock_vectorcall, |r| r.orig_vc);
+            restore_if_owned(cf.func, orig);
+            orig
+        } else {
+            cur_vc
+        };
+        return cf.call_orig(orig);
+    }
+    if island::py_recursion_remaining(py) <= 0 {
+        let paused = eng.disable_depth.load(Ordering::Acquire) != 0;
+        let enabled = eng.enabled.load(Ordering::Acquire);
+        let orig = {
+            let reg = eng.registry.lock();
+            reg.get(&key).map_or_else(
+                || {
+                    if explicit {
+                        non_hook_vc(cur_vc)
+                    } else {
+                        island::fn_stock_vectorcall()
+                    }
+                },
+                |r| {
+                    if !paused
+                        && (explicit || (!r.is_retired() && (enabled || r.verify_depth != 0)))
+                    {
+                        r.counters.inc(C_FALLBACK);
+                    }
+                    if explicit {
+                        non_hook_vc(r.orig_vc)
+                    } else {
+                        r.orig_vc
+                    }
+                },
+            )
+        };
+        return cf.call_orig(orig);
+    }
     // Snapshot global_epoch strictly BEFORE reading disable_depth/enabled/deopt_state so a
     // concurrent disable()/_enter_disabled()/set_deopt_every() bump invalidates any hot_put.
     let pre_ge = island::hot_epoch();
@@ -1567,10 +1698,7 @@ fn dispatch_slow(
                     rec.counters.inc(C_FALLBACK);
                 }
                 (None, None, orig, false)
-            } else if !explicit
-                && (rec.uncompilable
-                    || (rec.specs.is_empty() && rec.unsupported_misses >= MAX_UNSUPPORTED_MISSES))
-            {
+            } else if !explicit && rec.is_retired() {
                 (None, None, orig, rec.verify_depth == 0)
             } else if let Some(s) = sig.clone().filter(|_| !retire_stale_specs(rec)) {
                 if let Some(comp) = rec.specs.iter().find(|c| c.sig == s) {
@@ -1645,7 +1773,7 @@ fn dispatch_slow(
         }
         (None, None) => {
             if restore {
-                island::fn_set_vectorcall(cf.func, orig_vc);
+                restore_if_owned(cf.func, orig_vc);
             }
             return cf.call_orig(orig_vc);
         }
@@ -1883,118 +2011,148 @@ fn is_candidate_func(py: Python<'_>, func: *mut PyObj) -> bool {
 }
 
 fn attach_function(py: Python<'_>, func: *mut PyObj) {
-    if !island::is_main_interpreter() || !is_candidate_func(py, func) {
+    if island::in_stock_probe()
+        || !watcher_gate_open()
+        || !island::is_main_interpreter()
+        || !is_candidate_func(py, func)
+    {
         return;
     }
     let cur = island::fn_get_vectorcall(func);
-    if is_hook_vc(cur) {
+    // Re-adopt V16's own hook if left bound on 3.15t after temporary `_end_verify`,
+    // while refusing any foreign vectorcall owner.
+    let is_own_hook = is_hook_vc(cur);
+    if !is_own_hook && !is_hookable_vc(cur) {
         return;
     }
-    let orig = cur.or_else(island::fn_stock_vectorcall);
-    if get_or_insert_record(func as usize, orig, |r, _| r.can_hook()) {
-        island::fn_set_vectorcall(func, hook_vc());
+    let key = func as usize;
+    let orig = if is_own_hook {
+        island::fn_stock_vectorcall()
+    } else {
+        cur
+    };
+    let (want_hook, ins, fid) =
+        get_or_insert_record(key, orig, |r, ins| (r.can_hook(), ins, r.fn_id));
+    if want_hook && !is_own_hook && !hook_if_stock(func) && ins {
+        let rem = {
+            let mut reg = engine().registry.lock();
+            reg.get(&key)
+                .is_some_and(|r| r.fn_id == fid && r.specs.is_empty())
+                .then(|| reg.remove(&key))
+                .flatten()
+        };
+        if let Some(ref r) = rem {
+            r.counters.merge_into(&engine().retired);
+            r.mark_specs_retired();
+        }
     }
 }
 
 extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
     ffi_guard!(no_err, (), {
-        let (key, eng) = (fptr as usize, engine());
-        match event {
-            island::FUNC_EV_CREATE if eng.enabled.load(Ordering::Acquire) => {
-                // SAFETY: CPython invokes function watcher while attached to the thread state.
-                attach_function(unsafe { Python::assume_attached() }, fptr);
-            }
-            island::FUNC_EV_DESTROY => {
-                let rem = eng.registry.lock().remove(&key);
-                if let Some(ref r) = rem {
-                    r.counters.merge_into(&eng.retired);
-                    r.mark_specs_retired();
+        watcher_guard(|| {
+            let (key, eng) = (fptr as usize, engine());
+            match event {
+                island::FUNC_EV_CREATE if eng.enabled.load(Ordering::Acquire) => {
+                    // SAFETY: CPython invokes function watcher while attached to the thread state.
+                    attach_function(unsafe { Python::assume_attached() }, fptr);
                 }
-                island::hot_bump();
-                drop(rem);
-            }
-            island::FUNC_EV_INVALIDATE => {
-                let (restore, stale) = match eng.registry.lock().get_mut(&key) {
-                    Some(r) => {
-                        r.fn_epoch = r.fn_epoch.wrapping_add(1);
-                        let stale = if !r.specs.is_empty() {
-                            r.mark_specs_retired();
-                            eng.stat_invalidations
-                                .fetch_add(r.specs.len() as u64, Ordering::Relaxed);
-                            std::mem::take(&mut r.specs)
-                        } else {
-                            Vec::new()
-                        };
-                        r.blocked_epochs.clear();
-                        r.retry_math_epochs.clear();
-                        r.clear_budget_blocks();
-                        r.rejected_sigs.clear();
-                        r.unsupported_misses = 0;
-                        r.uncompilable = true;
-                        (Some(r.orig_vc), stale)
+                island::FUNC_EV_DESTROY => {
+                    let rem = eng.registry.lock().remove(&key);
+                    if let Some(ref r) = rem {
+                        r.counters.merge_into(&eng.retired);
+                        r.mark_specs_retired();
                     }
-                    None => (None, Vec::new()),
-                };
-                island::hot_bump();
-                drop(stale);
-                if let Some(orig_vc) = restore {
-                    island::fn_set_vectorcall(fptr, orig_vc);
+                    island::hot_bump();
+                    drop(rem);
                 }
+                island::FUNC_EV_INVALIDATE => {
+                    let stale = match eng.registry.lock().get_mut(&key) {
+                        Some(r) => {
+                            r.fn_epoch = r.fn_epoch.wrapping_add(1);
+                            let stale = if !r.specs.is_empty() {
+                                r.mark_specs_retired();
+                                eng.stat_invalidations
+                                    .fetch_add(r.specs.len() as u64, Ordering::Relaxed);
+                                std::mem::take(&mut r.specs)
+                            } else {
+                                Vec::new()
+                            };
+                            r.blocked_epochs.clear();
+                            r.retry_math_epochs.clear();
+                            r.clear_budget_blocks();
+                            r.rejected_sigs.clear();
+                            r.unsupported_misses = 0;
+                            r.uncompilable = true;
+                            stale
+                        }
+                        None => Vec::new(),
+                    };
+                    // Defer PyFunction_SetVectorcall to the next attached call/disable site.
+                    island::hot_bump();
+                    drop(stale);
+                }
+                _ => {}
             }
-            _ => {}
-        }
+        });
     })
 }
 
 extern "C" fn dict_watcher_cb(event: u32, dict: *mut PyObj, key_obj: *mut PyObj) {
     ffi_guard!(no_err, (), {
-        let (dkey, eng, mut waiters) = (dict as usize, engine(), Vec::new());
-        let bumped = if event == island::DICT_EV_DEALLOCATED {
-            eng.dict_epochs.lock().remove(&dkey).is_some_and(|e| {
-                e.bump_all(&mut waiters);
-                true
-            })
-        } else {
-            // SAFETY: CPython passes an attached thread state and live `key_obj` (or NULL) to dict watcher.
-            let (py, key_b) = unsafe {
-                let py = Python::assume_attached();
-                (py, Borrowed::from_ptr_or_opt(py, key_obj))
-            };
-            let _ = py;
-            let kind = island::classify_dict_key(key_b);
-            eng.dict_epochs
-                .lock()
-                .get(&dkey)
-                .is_some_and(|entry| match kind {
-                    DictKeyKind::Ascii(bytes) => entry.key_epochs.get(bytes).is_some_and(|ep| {
-                        waiters.extend(ep.bump());
-                        true
-                    }),
-                    DictKeyKind::Wildcard | DictKeyKind::NonAsciiExact => {
-                        entry.bump_all(&mut waiters);
-                        true
-                    }
+        watcher_guard(|| {
+            let (dkey, eng, mut waiters) = (dict as usize, engine(), Vec::new());
+            let bumped = if event == island::DICT_EV_DEALLOCATED {
+                eng.dict_epochs.lock().remove(&dkey).is_some_and(|e| {
+                    e.bump_all(&mut waiters);
+                    true
                 })
-        };
-        if bumped {
-            island::hot_bump();
-        }
-        if !waiters.is_empty() && is_gil() && eng.enabled.load(Ordering::Acquire) {
-            let to_rehook: Vec<_> = {
-                let mut reg = eng.registry.lock();
-                waiters
-                    .into_iter()
-                    .filter_map(|(fk, fid)| {
-                        let r = reg.get_mut(&fk)?;
-                        (r.fn_id == fid && !r.uncompilable).then(|| {
-                            r.blocked_epochs.clear();
-                            (fk, hook_vc())
-                        })
+            } else {
+                // SAFETY: CPython passes an attached thread state and live `key_obj` (or NULL) to dict watcher.
+                let (py, key_b) = unsafe {
+                    let py = Python::assume_attached();
+                    (py, Borrowed::from_ptr_or_opt(py, key_obj))
+                };
+                let _ = py;
+                let kind = island::classify_dict_key(key_b);
+                eng.dict_epochs
+                    .lock()
+                    .get(&dkey)
+                    .is_some_and(|entry| match kind {
+                        DictKeyKind::Ascii(bytes) => {
+                            entry.key_epochs.get(bytes).is_some_and(|ep| {
+                                waiters.extend(ep.bump());
+                                true
+                            })
+                        }
+                        DictKeyKind::Wildcard | DictKeyKind::NonAsciiExact => {
+                            entry.bump_all(&mut waiters);
+                            true
+                        }
                     })
-                    .collect()
             };
-            apply_vectorcalls(to_rehook);
-        }
+            if bumped {
+                island::hot_bump();
+            }
+            if !waiters.is_empty() && is_gil() && eng.enabled.load(Ordering::Acquire) {
+                let to_rehook: Vec<_> = {
+                    let mut reg = eng.registry.lock();
+                    waiters
+                        .into_iter()
+                        .filter_map(|(fk, fid)| {
+                            let r = reg.get_mut(&fk)?;
+                            (r.fn_id == fid && !r.uncompilable).then(|| {
+                                r.blocked_epochs.clear();
+                                fk
+                            })
+                        })
+                        .collect()
+                };
+                for fk in to_rehook {
+                    hook_if_stock(fk as *mut PyObj);
+                }
+            }
+        });
     })
 }
 
@@ -2007,18 +2165,17 @@ pub(crate) fn enable(
     parallel_loops: bool,
     caller_globals: Option<&Bound<'_, PyAny>>,
 ) {
-    if !island::is_main_interpreter() {
+    if !island::is_main_interpreter() || ensure_watchers().is_none() {
         return;
     }
     ensure_canon(py);
-    let _ = ensure_watchers();
     let eng = engine();
     eng.warmup.store(warmup.max(1), Ordering::Release);
     eng.type_hints.store(type_hints, Ordering::Release);
     eng.parallel_loops.store(parallel_loops, Ordering::Release);
     eng.enabled.store(true, Ordering::Release);
 
-    if is_gil() {
+    if is_gil() && watcher_gate_open() {
         let rehook: Vec<_> = eng
             .registry
             .lock()
@@ -2027,10 +2184,13 @@ pub(crate) fn enable(
                 if !r.is_blocked() {
                     r.blocked_epochs.clear();
                 }
-                r.can_hook().then_some((k, hook_vc()))
+                // Re-hook blocked UnsupportedGlobal records too (without SetVectorcall in dict_watcher_cb).
+                r.can_rehook().then_some(k)
             })
             .collect();
-        apply_vectorcalls(rehook);
+        for fk in rehook {
+            hook_if_stock(fk as *mut PyObj);
+        }
     }
     let cg = caller_globals.map_or(ptr::null_mut(), Bound::as_ptr);
     if let Some(fns) = island::collect_live_functions(py, cg) {
@@ -2045,14 +2205,16 @@ pub(crate) fn disable() {
     }
     engine().enabled.store(false, Ordering::Release);
     island::hot_bump();
-    if is_gil() {
+    if is_gil() && watcher_gate_open() {
         let r: Vec<_> = engine()
             .registry
             .lock()
             .iter()
             .map(|(&k, r)| (k, r.orig_vc))
             .collect();
-        apply_vectorcalls(r);
+        for (fk, orig_vc) in r {
+            restore_if_owned(fk as *mut PyObj, orig_vc);
+        }
     }
     let g = smr_collector().enter();
     g.flush();
@@ -2062,7 +2224,9 @@ pub(crate) fn disable() {
 #[pyfunction]
 pub(crate) fn is_enabled() -> bool {
     let eng = engine();
-    eng.enabled.load(Ordering::Acquire) && eng.disable_depth.load(Ordering::Acquire) == 0
+    eng.enabled.load(Ordering::Acquire)
+        && eng.disable_depth.load(Ordering::Acquire) == 0
+        && watcher_gate_open()
 }
 
 #[pyfunction]
@@ -2081,24 +2245,44 @@ pub(crate) fn _exit_disabled() {
 #[pyfunction]
 pub(crate) fn _begin_verify(py: Python<'_>, func: &Bound<'_, PyAny>) -> PyResult<u64> {
     let fptr = require_py_func(func)?;
-    if !island::is_main_interpreter() {
+    if !island::is_main_interpreter() || ensure_watchers().is_none() {
         return Ok(0);
     }
     ensure_canon(py);
-    let _ = ensure_watchers();
     let (key, prev_vc, is_cand) = (
         fptr as usize,
         island::fn_get_vectorcall(fptr),
         is_candidate_func(py, fptr),
     );
-    let (had_rec, prev_u) = get_or_insert_record(key, non_hook_vc(prev_vc), |r, ins| {
+    if !is_hook_vc(prev_vc) && !is_hookable_vc(prev_vc) {
+        return Ok(0);
+    }
+    let (had_rec, prev_u, fid) = get_or_insert_record(key, non_hook_vc(prev_vc), |r, ins| {
         let prev_u = if ins { !is_cand } else { r.uncompilable };
         r.verify_depth = r.verify_depth.saturating_add(1);
         r.uncompilable = !is_cand && (ins || r.uncompilable);
-        (!ins, prev_u)
+        (!ins, prev_u, r.fn_id)
     });
-    if is_cand {
-        island::fn_set_vectorcall(fptr, hook_vc());
+    if is_cand && is_hookable_vc(prev_vc) && !hook_if_stock(fptr) {
+        let rem = {
+            let mut reg = engine().registry.lock();
+            if !had_rec {
+                reg.get(&key)
+                    .is_some_and(|r| r.fn_id == fid && r.specs.is_empty())
+                    .then(|| reg.remove(&key))
+                    .flatten()
+            } else {
+                if let Some(r) = reg.get_mut(&key) {
+                    r.verify_depth = r.verify_depth.saturating_sub(1);
+                }
+                None
+            }
+        };
+        if let Some(ref r) = rem {
+            r.counters.merge_into(&engine().retired);
+            r.mark_specs_retired();
+        }
+        return Ok(0);
     }
     let tok = engine().next_id.fetch_add(1, Ordering::Relaxed);
     engine()
@@ -2153,7 +2337,13 @@ pub(crate) fn _end_verify(func: &Bound<'_, PyAny>, token: u64) -> PyResult<()> {
     };
     island::hot_bump();
     drop(removed);
-    island::fn_set_vectorcall(fptr, restore_vc);
+    if is_hook_vc(restore_vc) {
+        if watcher_gate_open() {
+            hook_if_stock(fptr);
+        }
+    } else {
+        restore_if_owned(fptr, restore_vc);
+    }
     Ok(())
 }
 
@@ -2164,12 +2354,15 @@ fn default_i64_sig(py: Python<'_>, func: *mut PyObj) -> Option<SigKey> {
 }
 
 fn compile_raw(py: Python<'_>, func: *mut PyObj) -> bool {
-    if !island::is_main_interpreter() {
+    if !island::is_main_interpreter() || ensure_watchers().is_none() {
         return false;
     }
-    let _ = ensure_watchers();
+    let cur = island::fn_get_vectorcall(func);
+    if !is_hook_vc(cur) && !is_hookable_vc(cur) {
+        return false;
+    }
     let budget = &engine().budget;
-    let orig = non_hook_vc(island::fn_get_vectorcall(func));
+    let orig = non_hook_vc(cur);
     let (start_epoch, ready, blocked, has_size_blocks) =
         get_or_insert_record(func as usize, orig, |r, _| {
             retire_stale_specs(r);
@@ -2217,6 +2410,7 @@ pub(crate) fn call<'py>(
         kwnames: ptr::null_mut(),
     };
     if engine().disable_depth.load(Ordering::Acquire) == 0
+        && island::py_recursion_remaining(py) > 0
         && engine()
             .registry
             .lock()
@@ -2961,6 +3155,22 @@ mod tests {
         assert_eq!(pool.stats().active_units, 0);
         assert!(rec.specs.is_empty());
         assert_eq!(budget.lock_fuel().remaining, Some(0));
+    }
+
+    #[test]
+    fn watcher_guard_closes_gate_on_panic() {
+        let faulted = AtomicBool::new(false);
+        let enabled = AtomicBool::new(true);
+        let bumped = AtomicBool::new(false);
+        run_watcher_guard(
+            &faulted,
+            &enabled,
+            || bumped.store(true, Ordering::Release),
+            || panic!("simulated watcher fault"),
+        );
+        assert!(faulted.load(Ordering::Acquire));
+        assert!(!enabled.load(Ordering::Acquire));
+        assert!(bumped.load(Ordering::Acquire));
     }
 }
 

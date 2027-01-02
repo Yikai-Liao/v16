@@ -873,6 +873,70 @@ class TestContractHonesty(unittest.TestCase):
         )
 
     def test_non_scalar_method_unhooks(self) -> None:
+        import sys
+
+        is_ft = hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()
+
+        def assert_retired(
+            fn: Any,
+            call_fn: Any,
+            raw_call: Any,
+            want_below: tuple[str, Any],
+            label: str,
+        ) -> dict[str, Any]:
+            info = _V16.inspect(fn)
+            # INTENTIONALLY_UNCOMPILABLE: rejected after bounded miss budget
+            self.assertIs(info["compiled"], False, f"{label} must not compile: {info}")
+            self.assertEqual(info["stock_fallbacks"], 4, f"{label} expected 4 misses: {info}")
+            if not is_ft:
+                self.assertIs(info["vectorcall_bound"], False, f"{label} stayed hooked: {info}")
+            else:
+                for i in range(20):
+                    call_fn(i)
+
+                # Call the retired target directly from the deepest frame (no assertRaises setup).
+                def dive(d: int) -> tuple[str, Any]:
+                    if d > 0:
+                        return dive(d - 1)
+                    try:
+                        return ("ok", raw_call())
+                    except BaseException as exc:
+                        return ("exc", type(exc).__name__)
+
+                old_limit = sys.getrecursionlimit()
+                results: dict[int, tuple[str, Any]] = {}
+                try:
+                    sys.setrecursionlimit(60)
+                    for d in range(5, 60):
+                        try:
+                            got = dive(d)
+                        except RecursionError:
+                            got = ("outer", "RecursionError")
+                        results[d] = got
+                        if got == ("exc", "RecursionError"):
+                            break
+                finally:
+                    sys.setrecursionlimit(old_limit)
+                rec_depths = [d for d, r in results.items() if r == ("exc", "RecursionError")]
+                self.assertTrue(
+                    rec_depths and results.get(rec_depths[0] - 1) == want_below,
+                    f"{label} boundary mismatch: want_below={want_below!r} results={results!r}",
+                )
+                post = _V16.inspect(fn)
+                for field in ("native_ok_returns", "stock_fallbacks", "deopt_exits", "native_calls", "bailout_calls"):
+                    self.assertEqual(post[field], info[field], f"{label} post-retirement {field}: {info} -> {post}")
+                self.assertEqual(
+                    post["compile_metrics"]["recompile_epoch"],
+                    info["compile_metrics"]["recompile_epoch"],
+                    f"{label} recompiled after retirement: {info} -> {post}",
+                )
+                self.assertEqual(
+                    post["compile_metrics"]["compile_ns"],
+                    info["compile_metrics"]["compile_ns"],
+                    f"{label} compiled work after retirement: {info} -> {post}",
+                )
+            return info
+
         class Box:
             def bump(self, delta: int) -> int:
                 return delta + 1
@@ -880,23 +944,30 @@ class TestContractHonesty(unittest.TestCase):
         box = Box()
         for i in range(64):
             self.assertEqual(box.bump(i), i + 1)
-        info = _V16.inspect(Box.bump)
-        self.assertIs(info["vectorcall_bound"], False, f"non-scalar method stayed hooked: {info}")
-        # INTENTIONALLY_UNCOMPILABLE: non-scalar receiver method unhooks after bounded misses
-        self.assertIs(info["compiled"], False, f"non-scalar method must not compile: {info}")
-        self.assertEqual(info["stock_fallbacks"], 4, f"expected bounded unhook after 4 misses: {info}")
+        assert_retired(
+            Box.bump,
+            lambda i: self.assertEqual(box.bump(100 + i), 101 + i),
+            lambda: box.bump(0),
+            ("ok", 1),
+            "non-scalar method",
+        )
 
         def bit_only(x: Any) -> Any:
             return x & 1
 
-        for _ in range(16):
+        def call_bit(_i: int) -> None:
             with self.assertRaises(TypeError):
                 bit_only(1.5)
-        binfo = _V16.inspect(bit_only)
-        self.assertIs(binfo["vectorcall_bound"], False, f"unsupported arg fn stayed hooked: {binfo}")
-        # INTENTIONALLY_UNCOMPILABLE: bitwise op on float fails with UnsupportedArgTypes
-        self.assertIs(binfo["compiled"], False, f"unsupported arg fn must not compile: {binfo}")
-        self.assertEqual(binfo["stock_fallbacks"], 4, f"expected bounded unhook after 4 misses: {binfo}")
+
+        for i in range(16):
+            call_bit(i)
+        assert_retired(
+            bit_only,
+            call_bit,
+            lambda: bit_only(1.5),
+            ("exc", "TypeError"),
+            "unsupported arg fn",
+        )
 
     def test_exc_table_matches_cpython(self) -> None:
         def safe_div(x: int) -> int:
@@ -1526,6 +1597,902 @@ class TestContractHonesty(unittest.TestCase):
             self.assertEqual(direct_probe(16.0), 4.0)
         finally:
             math.__class__ = orig_cls
+
+    def _build_c_probe(self, tmp: str, name: str, source: str) -> Any:
+        import ctypes
+        import pathlib
+        import subprocess
+        import sys
+        import sysconfig
+
+        lib = pathlib.Path(tmp) / f"{name}.so"
+        link = ["-bundle", "-undefined", "dynamic_lookup"] if sys.platform == "darwin" else ["-shared"]
+        flags = ["-DPy_GIL_DISABLED"] if hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled() else []
+        subprocess.run(
+            ["cc", "-fPIC", *link, *flags, "-I", sysconfig.get_path("include"), "-x", "c", "-", "-o", str(lib)],
+            input=source,
+            text=True,
+            check=True,
+        )
+        return ctypes.PyDLL(str(lib))
+
+    def test_watcher_exhaustion_fails_closed(self) -> None:
+        """Exhausting either watcher table keeps V16 strictly stock until a slot is freed."""
+        import ctypes
+        import subprocess
+        import sys
+        import tempfile
+        import textwrap
+
+        source = r"""
+        #include <Python.h>
+        static int g_dids[16], g_nd = 0;
+        static int g_fids[16], g_nf = 0;
+        static int noop_dict(PyDict_WatchEvent e, PyObject *d, PyObject *k, PyObject *v) {
+            (void)e; (void)d; (void)k; (void)v; return 0;
+        }
+        static int noop_func(PyFunction_WatchEvent e, PyFunctionObject *f, PyObject *v) {
+            (void)e; (void)f; (void)v; return 0;
+        }
+        int exhaust_dict(void) {
+            while (g_nd < 16) {
+                int id = PyDict_AddWatcher(noop_dict);
+                if (id < 0) { PyErr_Clear(); break; }
+                g_dids[g_nd++] = id;
+            }
+            return g_nd;
+        }
+        int exhaust_func(void) {
+            while (g_nf < 16) {
+                int id = PyFunction_AddWatcher(noop_func);
+                if (id < 0) { PyErr_Clear(); break; }
+                g_fids[g_nf++] = id;
+            }
+            return g_nf;
+        }
+        void release_one_dict(void) { if (g_nd > 0) PyDict_ClearWatcher(g_dids[--g_nd]); }
+        void release_one_func(void) { if (g_nf > 0) PyFunction_ClearWatcher(g_fids[--g_nf]); }
+        void release_all(void) {
+            while (g_nd > 0) PyDict_ClearWatcher(g_dids[--g_nd]);
+            while (g_nf > 0) PyFunction_ClearWatcher(g_fids[--g_nf]);
+        }
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            self._build_c_probe(tmp, "watch_exhaust", source)
+            script = textwrap.dedent("""
+                import ctypes, importlib, sys
+                def check(ok, msg=""):
+                    if not ok:
+                        raise AssertionError(msg)
+                def expect_eq(actual, expected, op):
+                    if actual != expected:
+                        raise AssertionError(f"{op}: expected={expected!r} actual={actual!r}")
+                mod_name, lib_path, mode = sys.argv[1], sys.argv[2], sys.argv[3]
+                lib = ctypes.PyDLL(lib_path)
+                lib.exhaust_dict.restype = ctypes.c_int
+                lib.exhaust_func.restype = ctypes.c_int
+                v16 = importlib.import_module(mod_name)
+                try:
+                    n = lib.exhaust_dict() if mode == "dict" else lib.exhaust_func()
+                    check(n > 0, f"{mode}: exhausted count={n!r}")
+                    for attempt in range(4):
+                        v16.enable(warmup=1)
+                        expect_eq(v16.is_enabled(), False, f"{mode} enable#{attempt} is_enabled")
+                    def f(x): return x + 1
+                    def alt(x): return x + 10
+                    expect_eq(f(5), 6, f"{mode} f(5)")
+                    compile_fn = getattr(v16, "compile", None) or v16._v16.compile
+                    expect_eq(compile_fn(f), False, f"{mode} compile(f)")
+                    call = getattr(v16, "call", None) or v16._v16.call
+                    expect_eq(call(f, 5), 6, f"{mode} call(f, 5)")
+                    expect_eq(v16._v16._begin_verify(f), 0, f"{mode} _begin_verify(f)")
+                    info = v16.inspect(f)
+                    expect_eq(info["vectorcall_bound"], False, f"{mode} inspect(f).vectorcall_bound info={info!r}")
+                    expect_eq(info["compiled"], False, f"{mode} inspect(f).compiled info={info!r}")
+                    expect_eq(info["native_ok_returns"], 0, f"{mode} inspect(f).native_ok_returns info={info!r}")
+                    stats = v16.stats()
+                    expect_eq(stats["tracked_functions"], 0, f"{mode} stats.tracked_functions stats={stats!r}")
+                    f.__code__ = alt.__code__
+                    expect_eq(f(5), 15, f"{mode} f(5) after __code__ swap")
+                    if mode == "dict":
+                        lib.release_one_dict()
+                    else:
+                        lib.release_one_func()
+                    v16.enable(warmup=1)
+                    expect_eq(v16.is_enabled(), True, f"{mode} recovery is_enabled")
+                    def g(x): return x + 2
+                    expect_eq(g(5), 7, f"{mode} g(5)")
+                    expect_eq(g(6), 8, f"{mode} g(6)")
+                    gi = v16.inspect(g)
+                    check(gi["native_ok_returns"] > 0, f"{mode} g native_ok_returns expected > 0 got {gi!r}")
+                    expect_eq(gi["stock_fallbacks"], 0, f"{mode} g.stock_fallbacks info={gi!r}")
+                    expect_eq(gi["deopt_exits"], 0, f"{mode} g.deopt_exits info={gi!r}")
+                finally:
+                    v16.disable()
+                    lib.release_all()
+            """)
+            lib_path = os.path.join(tmp, "watch_exhaust.so")
+            for mode in ("dict", "func"):
+                proc = subprocess.run(
+                    [sys.executable, "-c", script, _V16.__name__, lib_path, mode],
+                    env={**os.environ, "V16": "0"},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=30,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"watcher exhaust mode={mode} stdout={proc.stdout!r} stderr={proc.stderr!r}",
+                )
+
+    def test_recursion_boundary_matches_stock(self) -> None:
+        """Cold, hot, wide, loop, and explicit calls match stock RecursionError with 0 credit."""
+        import subprocess
+        import sys
+        import textwrap
+
+        script = textwrap.dedent("""
+            import importlib, sys
+            def check(ok, msg=""):
+                if not ok:
+                    raise AssertionError(msg)
+            def expect_eq(actual, expected, op):
+                if actual != expected:
+                    raise AssertionError(f"{op}: expected={expected!r} actual={actual!r}")
+            v16 = importlib.import_module(sys.argv[1])
+            call = getattr(v16, "call", None) or v16._v16.call
+            def leaf(x): return x + 1
+            def loop_leaf(x):
+                s = 0
+                for i in range(x):
+                    s += i
+                return s
+            def wide(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11):
+                return a0 + a11
+            def drive_direct(d, fn, kind):
+                if d > 0:
+                    return drive_direct(d - 1, fn, kind)
+                if kind == "leaf":
+                    return fn(3)
+                if kind == "loop":
+                    return fn(4)
+                if kind == "wide":
+                    return fn(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+                if kind == "explicit":
+                    return call(fn, 3)
+                return fn()
+            def run_case(d, fn, kind):
+                try:
+                    return ("ok", drive_direct(d, fn, kind))
+                except RecursionError:
+                    return ("exc", "RecursionError")
+            def shallow_ctrl(): return 1
+            cases = [
+                ("leaf", leaf, (3,)),
+                ("loop", loop_leaf, (4,)),
+                ("wide", wide, (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)),
+                ("explicit", leaf, (3,)),
+            ]
+            # Collect stock baseline BEFORE enabling V16 so enabled checks hit hot_cache directly.
+            stock = {}
+            old = sys.getrecursionlimit()
+            try:
+                sys.setrecursionlimit(40)
+                for name, fn, _ in cases:
+                    kind = "leaf" if name == "explicit" else name
+                    stock[name] = {d: run_case(d, fn, kind) for d in range(25, 40)}
+            finally:
+                sys.setrecursionlimit(old)
+
+            v16.enable(warmup=1)
+            for name, fn, args in cases:
+                for _ in range(4):
+                    if name == "explicit":
+                        call(fn, *args)
+                    else:
+                        fn(*args)
+                check(v16.inspect(fn)["native_ok_returns"] >= 4, (name, v16.inspect(fn)))
+            is_ft = hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()
+            hot_before = v16.stats().get("direct_hot_hits", 0)
+            old = sys.getrecursionlimit()
+            try:
+                sys.setrecursionlimit(40)
+                for name, fn, _ in cases:
+                    saw_ok = saw_exc = saw_boundary = False
+                    for d in range(25, 40):
+                        want = stock[name][d]
+                        pre = v16.inspect(fn)
+                        got = run_case(d, fn, name)
+                        post = v16.inspect(fn)
+                        expect_eq(got, want, f"{name}(d={d})")
+                        if want[0] == "ok":
+                            saw_ok = True
+                            expect_eq(post["native_ok_returns"] - pre["native_ok_returns"], 1, f"{name}(d={d}) native_ok delta")
+                        else:
+                            saw_exc = True
+                            expect_eq(post["native_ok_returns"], pre["native_ok_returns"], f"{name}(d={d}) exc native_ok")
+                            if not saw_boundary:
+                                ctrl = run_case(d - 1, shallow_ctrl, "ctrl")
+                                expect_eq(ctrl[0], "ok", f"{name} ctrl(d={d - 1}) full={ctrl!r}")
+                                saw_boundary = True
+                    check(saw_ok and saw_exc, f"{name}: saw_ok={saw_ok} saw_exc={saw_exc}")
+                if is_ft:
+                    hot_after = v16.stats().get("direct_hot_hits", 0)
+                    check(hot_after > hot_before, f"3.15t direct_hot_hits: before={hot_before} after={hot_after}")
+                # Cold uncompiled function at exact failing depth must also get 0 native credit.
+                def cold_leaf(x): return x + 7
+                d_fail = -1
+                for d in range(25, 40):
+                    if run_case(d, shallow_ctrl, "ctrl")[0] == "exc":
+                        d_fail = d
+                        break
+                check(d_fail >= 25, f"failed to find recursion boundary: d_fail={d_fail}")
+                pre_c = v16.inspect(cold_leaf)
+                got_cold = run_case(d_fail, cold_leaf, "leaf")
+                post_c = v16.inspect(cold_leaf)
+                expect_eq(got_cold, ("exc", "RecursionError"), f"cold_leaf(d={d_fail})")
+                expect_eq(post_c["native_ok_returns"], pre_c["native_ok_returns"], f"cold_leaf(d={d_fail}) native_ok")
+                expect_eq(post_c["native_ok_returns"], 0, f"cold_leaf(d={d_fail}) native_ok==0")
+                # Under v16.disabled(), failing depth must leave all 3 counters untouched.
+                with v16.disabled():
+                    pre_dis = v16.inspect(leaf)
+                    got_dis = run_case(d_fail, leaf, "leaf")
+                    post_dis = v16.inspect(leaf)
+                expect_eq(got_dis, ("exc", "RecursionError"), f"disabled leaf(d={d_fail})")
+                for field in ("native_ok_returns", "stock_fallbacks", "deopt_exits"):
+                    expect_eq(post_dis[field] - pre_dis[field], 0, f"disabled leaf(d={d_fail}) {field} delta")
+                # After resuming, failing depth still raises with 0 native credit; d_fail-1 runs natively.
+                pre_res = v16.inspect(leaf)
+                got_res = run_case(d_fail, leaf, "leaf")
+                post_res = v16.inspect(leaf)
+                expect_eq(got_res, ("exc", "RecursionError"), f"resumed leaf(d={d_fail})")
+                expect_eq(post_res["native_ok_returns"] - pre_res["native_ok_returns"], 0, f"resumed leaf(d={d_fail}) native_ok delta")
+                pre_ok = v16.inspect(leaf)
+                got_ok = run_case(d_fail - 1, leaf, "leaf")
+                post_ok = v16.inspect(leaf)
+                expect_eq(got_ok, stock["leaf"][d_fail - 1], f"resumed leaf(d={d_fail - 1})")
+                expect_eq(post_ok["native_ok_returns"] - pre_ok["native_ok_returns"], 1, f"resumed leaf(d={d_fail - 1}) native_ok delta")
+            finally:
+                sys.setrecursionlimit(old)
+                v16.disable()
+        """)
+        proc = subprocess.run(
+            [sys.executable, "-c", script, _V16.__name__],
+            env={**os.environ, "V16": "0"},
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"recursion boundary stdout={proc.stdout!r} stderr={proc.stderr!r}",
+        )
+
+    def test_foreign_vectorcall_refused_and_kept(self) -> None:
+        """Foreign vectorcalls are refused, never clobbered across restore ops, and versioned safely."""
+        import subprocess
+        import sys
+        import tempfile
+        import textwrap
+
+        source = r"""
+        #include <Python.h>
+        #include <stdint.h>
+        static vectorcallfunc g_target_vc = NULL;
+        static PyObject *g_target_fn = NULL;
+        static int g_inv_saw_same = -1;
+        static int g_install_on_inv = 0;
+        static PyObject *foreign_add1000(PyObject *c, PyObject *const *a, size_t nf, PyObject *kw) {
+            (void)c; (void)kw;
+            if (PyVectorcall_NARGS(nf) != 1 || !PyLong_CheckExact(a[0])) return NULL;
+            return PyLong_FromLongLong(PyLong_AsLongLong(a[0]) + 1000);
+        }
+        static PyObject *foreign_add2000(PyObject *c, PyObject *const *a, size_t nf, PyObject *kw) {
+            (void)c; (void)kw;
+            if (PyVectorcall_NARGS(nf) != 1 || !PyLong_CheckExact(a[0])) return NULL;
+            return PyLong_FromLongLong(PyLong_AsLongLong(a[0]) + 2000);
+        }
+        void install_foreign(PyObject *fn, int kind) {
+            PyFunction_SetVectorcall((PyFunctionObject *)fn, kind == 1 ? foreign_add1000 : foreign_add2000);
+        }
+        uint32_t get_func_version(PyObject *fn) {
+            return ((PyFunctionObject *)fn)->func_version;
+        }
+        static int watch_inv(PyFunction_WatchEvent ev, PyFunctionObject *fn, PyObject *nv) {
+            (void)nv;
+            if (ev == PyFunction_EVENT_MODIFY_CODE && (PyObject *)fn == g_target_fn) {
+                g_inv_saw_same = (fn->vectorcall == g_target_vc) ? 1 : 0;
+                if (g_install_on_inv) {
+                    PyFunction_SetVectorcall(fn, g_install_on_inv == 1 ? foreign_add1000 : foreign_add2000);
+                }
+            }
+            return 0;
+        }
+        int arm_inv_watch(PyObject *fn, int install_kind) {
+            g_target_fn = fn;
+            g_target_vc = ((PyFunctionObject *)fn)->vectorcall;
+            g_inv_saw_same = -1;
+            g_install_on_inv = install_kind;
+            return PyFunction_AddWatcher(watch_inv);
+        }
+        int inv_saw_same(void) { return g_inv_saw_same; }
+        void clear_inv_watch(int id) {
+            if (id >= 0) PyFunction_ClearWatcher(id);
+            g_target_fn = NULL;
+            g_install_on_inv = 0;
+        }
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            self._build_c_probe(tmp, "foreign_vc", source)
+            script = textwrap.dedent("""
+                import ctypes, importlib, sys, threading
+                def check(ok, msg=""):
+                    if not ok:
+                        raise AssertionError(msg)
+                def expect_eq(actual, expected, op):
+                    if actual != expected:
+                        raise AssertionError(f"{op}: expected={expected!r} actual={actual!r}")
+                is_ft = hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()
+                lib = ctypes.PyDLL(sys.argv[2])
+                lib.install_foreign.argtypes = [ctypes.py_object, ctypes.c_int]
+                lib.get_func_version.argtypes = [ctypes.py_object]
+                lib.get_func_version.restype = ctypes.c_uint32
+                lib.arm_inv_watch.argtypes = [ctypes.py_object, ctypes.c_int]
+                lib.arm_inv_watch.restype = ctypes.c_int
+                lib.inv_saw_same.restype = ctypes.c_int
+                lib.clear_inv_watch.argtypes = [ctypes.c_int]
+                v16 = importlib.import_module(sys.argv[1])
+                call = getattr(v16, "call", None) or v16._v16.call
+                compile_fn = getattr(v16, "compile", None) or v16._v16.compile
+                # 1. Pre-existing foreign owner refused across enable, compile, call, and verify.
+                def f_pre(x): return x + 1
+                lib.install_foreign(f_pre, 1)
+                v16.enable(warmup=1)
+                expect_eq(f_pre(5), 1005, "f_pre(5) initial")
+                expect_eq(compile_fn(f_pre), False, "compile(f_pre)")
+                expect_eq(call(f_pre, 5), 1005, "call(f_pre, 5)")
+                expect_eq(v16._v16._begin_verify(f_pre), 0, "_begin_verify(f_pre)")
+                fi = v16.inspect(f_pre)
+                expect_eq(fi["compiled"], False, f"f_pre.compiled info={fi!r}")
+                expect_eq(fi["native_ok_returns"], 0, f"f_pre.native_ok_returns info={fi!r}")
+                expect_eq(fi["vectorcall_bound"], False, f"f_pre.vectorcall_bound info={fi!r}")
+                v16.disable()
+                expect_eq(f_pre(5), 1005, "f_pre(5) post disable")
+                # 2. Pre-specialized call site + func_version transition on hook attachment.
+                def v_fn(x): return x + 3
+                def call_v(n):
+                    s = 0
+                    for i in range(n):
+                        s += v_fn(i)
+                    return s
+                want_v = call_v(60)
+                ver_before = lib.get_func_version(v_fn)
+                check(ver_before > 1, f"expected versioned v_fn before enable, got {ver_before!r}")
+                v16.enable(warmup=1)
+                expect_eq(compile_fn(v_fn), True, "compile(v_fn)")
+                ver_after = lib.get_func_version(v_fn)
+                expect_eq(ver_after, 1, f"v_fn func_version after bind (before={ver_before})")
+                got_v = call_v(60)
+                expect_eq(got_v, want_v, "call_v(60)")
+                vi = v16.inspect(v_fn)
+                check(vi["native_ok_returns"] >= 60, f"v_fn native_ok_returns expected >= 60 got {vi!r}")
+                expect_eq(vi["stock_fallbacks"], 0, f"v_fn.stock_fallbacks info={vi!r}")
+                expect_eq(vi["deopt_exits"], 0, f"v_fn.deopt_exits info={vi!r}")
+                # 3. Later foreign owner is never overwritten across disable, re-enable, or end_verify.
+                def g_late(x): return x + 1
+                expect_eq(g_late(5), 6, "g_late(5) warmup")
+                expect_eq(g_late(6), 7, "g_late(6) warmup")
+                gi = v16.inspect(g_late)
+                check(gi["native_ok_returns"] >= 2, f"g_late native_ok_returns expected >= 2 got {gi!r}")
+                lib.install_foreign(g_late, 2)
+                expect_eq(g_late(5), 2005, "g_late(5) foreign")
+                v16.disable()
+                expect_eq(g_late(5), 2005, "g_late(5) post disable")
+                v16.enable(warmup=1)
+                expect_eq(g_late(5), 2005, "g_late(5) post re-enable")
+                def g_ver(x): return x + 4
+                expect_eq(g_ver(5), 9, "g_ver(5) warmup")
+                tok = v16._v16._begin_verify(g_ver)
+                check(tok != 0, f"_begin_verify(g_ver) returned {tok!r}")
+                lib.install_foreign(g_ver, 2)
+                v16._v16._end_verify(g_ver, tok)
+                expect_eq(g_ver(5), 2005, "g_ver(5) after _end_verify")
+                # 4. INVALIDATE defers unhook AND foreign install inside INVALIDATE survives restore.
+                def h_inv(x): return x + 1
+                def h_alt(x): return x + 50
+                expect_eq(h_inv(5), 6, "h_inv(5) warmup")
+                expect_eq(h_inv(6), 7, "h_inv(6) warmup")
+                h_pre = v16.inspect(h_inv)
+                check(h_pre["native_ok_returns"] >= 2, f"h_inv native_ok_returns expected >= 2 got {h_pre!r}")
+                wid = lib.arm_inv_watch(h_inv, 0)
+                check(wid >= 0, f"arm_inv_watch(h_inv, 0) returned {wid!r}")
+                try:
+                    h_inv.__code__ = h_alt.__code__
+                    expect_eq(lib.inv_saw_same(), 1, "h_inv INVALIDATE mutated vectorcall")
+                    expect_eq(h_inv(5), 55, "h_inv(5) new body")
+                    hi = v16.inspect(h_inv)
+                    expect_eq(hi["compiled"], False, f"h_inv.compiled info={hi!r}")
+                    expect_eq(hi["native_ok_returns"], h_pre["native_ok_returns"], f"h_inv.native_ok_returns info={hi!r}")
+                    if not is_ft:
+                        expect_eq(hi["vectorcall_bound"], False, f"h_inv.vectorcall_bound info={hi!r}")
+                finally:
+                    lib.clear_inv_watch(wid)
+                def h_race(x): return x + 1
+                expect_eq(h_race(5), 6, "h_race(5) warmup")
+                expect_eq(h_race(6), 7, "h_race(6) warmup")
+                wid2 = lib.arm_inv_watch(h_race, 2)
+                check(wid2 >= 0, f"arm_inv_watch(h_race, 2) returned {wid2!r}")
+                try:
+                    h_race.__code__ = h_alt.__code__
+                    expect_eq(lib.inv_saw_same(), 1, "h_race INVALIDATE mutated vectorcall")
+                    expect_eq(h_race(5), 2005, "h_race(5) foreign installed during INVALIDATE")
+                finally:
+                    lib.clear_inv_watch(wid2)
+                # 5. On 3.15t, competing foreign setter survives concurrent restore/toggle churn.
+                if is_ft:
+                    def g_mt(x): return x + 1
+                    def g_mt_alt(x): return x + 99
+                    expect_eq(g_mt(5), 6, "g_mt(5) warmup")
+                    expect_eq(g_mt(6), 7, "g_mt(6) warmup")
+                    installed = threading.Event()
+                    done = threading.Event()
+                    errs = []
+                    def churn():
+                        try:
+                            for i in range(40):
+                                v16.disable()
+                                v16.enable(warmup=1)
+                                tok_mt = v16._v16._begin_verify(g_mt)
+                                if tok_mt:
+                                    v16._v16._end_verify(g_mt, tok_mt)
+                                if i == 10:
+                                    g_mt.__code__ = g_mt_alt.__code__
+                                compile_fn(g_mt)
+                                if installed.is_set():
+                                    got_mt = g_mt(5)
+                                    if got_mt != 2005:
+                                        errs.append(("churn", i, got_mt))
+                                        break
+                        except BaseException as exc:
+                            errs.append(("churn_exc", repr(exc)))
+                        finally:
+                            done.set()
+                    t = threading.Thread(target=churn)
+                    t.start()
+                    lib.install_foreign(g_mt, 2)
+                    installed.set()
+                    while not done.is_set():
+                        got_mt = g_mt(5)
+                        if got_mt != 2005:
+                            errs.append(("main", got_mt))
+                            break
+                    t.join(timeout=15)
+                    check(not t.is_alive(), "3.15t churn thread hung")
+                    expect_eq(errs, [], "3.15t concurrent foreign setter")
+                # 6. verify() while disabled must allow later enable() to execute natively
+                #    without another verify()/compile(), while preserving intervening foreign owners.
+                v16.disable()
+                tracked_pre = v16.stats()["tracked_functions"]
+                def v_dis(x): return x + 7
+                def v_for(x): return x + 8
+                globals()["v_dis"] = v_dis
+                globals()["v_for"] = v_for
+                tok_d = v16._v16._begin_verify(v_dis)
+                check(tok_d != 0, f"_begin_verify(v_dis) returned {tok_d!r}")
+                expect_eq(v_dis(5), 12, "v_dis(5) during verify")
+                v16._v16._end_verify(v_dis, tok_d)
+                expect_eq(v16.stats()["tracked_functions"], tracked_pre, "v_dis leaked record after verify while disabled")
+                if not is_ft:
+                    expect_eq(v16.inspect(v_dis)["vectorcall_bound"], False, "v_dis vectorcall_bound after disabled verify")
+                tok_f = v16._v16._begin_verify(v_for)
+                check(tok_f != 0, f"_begin_verify(v_for) returned {tok_f!r}")
+                v16._v16._end_verify(v_for, tok_f)
+                lib.install_foreign(v_for, 2)
+                v16.enable(warmup=1)
+                expect_eq(v_dis(5), 12, "v_dis(5) post-enable #1")
+                expect_eq(v_dis(6), 13, "v_dis(6) post-enable #2")
+                vdi = v16.inspect(v_dis)
+                check(vdi["native_ok_returns"] >= 2, f"v_dis native_ok_returns expected >= 2 got {vdi!r}")
+                expect_eq(vdi["stock_fallbacks"], 0, f"v_dis.stock_fallbacks info={vdi!r}")
+                expect_eq(vdi["deopt_exits"], 0, f"v_dis.deopt_exits info={vdi!r}")
+                expect_eq(v_for(5), 2005, "v_for(5) foreign after disabled verify + enable")
+                vfi = v16.inspect(v_for)
+                expect_eq(vfi["compiled"], False, f"v_for.compiled info={vfi!r}")
+                expect_eq(vfi["native_ok_returns"], 0, f"v_for.native_ok_returns info={vfi!r}")
+                v16.disable()
+            """)
+            lib_path = os.path.join(tmp, "foreign_vc.so")
+            proc = subprocess.run(
+                [sys.executable, "-c", script, _V16.__name__, lib_path],
+                env={**os.environ, "V16": "0"},
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"foreign vc stdout={proc.stdout!r} stderr={proc.stderr!r}",
+            )
+
+    def test_stock_probe_retry_and_reentry(self) -> None:
+        """Transient stock-probe OOM retries cleanly and reentrant CREATE compile cannot deadlock."""
+        import subprocess
+        import sys
+        import tempfile
+        import textwrap
+
+        source = r"""
+        #include <Python.h>
+        #include <stdatomic.h>
+        #include <time.h>
+        static PyMemAllocatorEx g_orig;
+        static atomic_int g_armed = 0;
+        static atomic_int g_seq = 0;
+        static atomic_int g_fail_at = -1;
+        static atomic_int g_fail_left = 0;
+        static atomic_int g_saw_fail = 0;
+        static atomic_int g_init_create = 0;
+        static atomic_int g_reentry_armed = 0;
+        static atomic_int g_reentry_fired = 0;
+        static atomic_int g_reentry_res = -9;
+        static atomic_int g_t2_go = 0;
+        static atomic_int g_t2_done = 0;
+        static atomic_int g_t2_res = -9;
+        static atomic_int g_release_gil = 0;
+        static PyObject *g_compile_fn = NULL;
+        static PyObject *g_other_fn = NULL;
+        static int g_wid = -1;
+        static void sleep_ms(long ms) {
+            struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
+            nanosleep(&ts, NULL);
+        }
+        static int is_stock_probe_fn(PyFunctionObject *fn) {
+            int prev = atomic_exchange(&g_armed, 0);
+            PyObject *code = PyFunction_GetCode((PyObject *)fn);
+            int eq = 0;
+            if (code != NULL) {
+                PyObject *fname = PyObject_GetAttrString(code, "co_filename");
+                PyObject *cname = PyObject_GetAttrString(code, "co_name");
+                if (fname == NULL || cname == NULL) {
+                    PyErr_Clear();
+                } else {
+                    eq = PyUnicode_Check(fname) && PyUnicode_CompareWithASCIIString(fname, "v16") == 0 &&
+                         PyUnicode_Check(cname) && PyUnicode_CompareWithASCIIString(cname, "<stock>") == 0;
+                }
+                Py_XDECREF(fname);
+                Py_XDECREF(cname);
+            }
+            atomic_store(&g_armed, prev);
+            return eq;
+        }
+        static void *wrap_malloc(void *ctx, size_t size) {
+            (void)ctx;
+            if (atomic_load(&g_armed)) {
+                int s = atomic_fetch_add(&g_seq, 1) + 1;
+                if (s == atomic_load(&g_fail_at) && atomic_load(&g_fail_left) > 0) {
+                    atomic_fetch_sub(&g_fail_left, 1);
+                    atomic_store(&g_saw_fail, 1);
+                    return NULL;
+                }
+            }
+            return g_orig.malloc(g_orig.ctx, size);
+        }
+        static void *wrap_calloc(void *ctx, size_t n, size_t sz) {
+            (void)ctx;
+            if (atomic_load(&g_armed)) {
+                int s = atomic_fetch_add(&g_seq, 1) + 1;
+                if (s == atomic_load(&g_fail_at) && atomic_load(&g_fail_left) > 0) {
+                    atomic_fetch_sub(&g_fail_left, 1);
+                    atomic_store(&g_saw_fail, 1);
+                    return NULL;
+                }
+            }
+            return g_orig.calloc(g_orig.ctx, n, sz);
+        }
+        static void *wrap_realloc(void *ctx, void *p, size_t sz) {
+            (void)ctx;
+            return g_orig.realloc(g_orig.ctx, p, sz);
+        }
+        static void wrap_free(void *ctx, void *p) {
+            (void)ctx;
+            g_orig.free(g_orig.ctx, p);
+        }
+        void install_oom(void) {
+            PyMem_GetAllocator(PYMEM_DOMAIN_OBJ, &g_orig);
+            PyMemAllocatorEx w = {NULL, wrap_malloc, wrap_calloc, wrap_realloc, wrap_free};
+            PyMem_SetAllocator(PYMEM_DOMAIN_OBJ, &w);
+        }
+        void uninstall_oom(void) {
+            atomic_store(&g_armed, 0);
+            PyMem_SetAllocator(PYMEM_DOMAIN_OBJ, &g_orig);
+        }
+        void arm_oom(int fail_at, int count) {
+            atomic_store(&g_seq, 0);
+            atomic_store(&g_fail_at, fail_at);
+            atomic_store(&g_fail_left, count);
+            atomic_store(&g_saw_fail, 0);
+            atomic_store(&g_armed, 1);
+        }
+        int disarm_oom(void) {
+            atomic_store(&g_armed, 0);
+            return atomic_load(&g_seq);
+        }
+        int saw_fail(void) { return atomic_load(&g_saw_fail); }
+        int saw_init_create(void) { return atomic_load(&g_init_create); }
+        static int watch_create(PyFunction_WatchEvent ev, PyFunctionObject *fn, PyObject *nv) {
+            (void)nv;
+            if (ev != PyFunction_EVENT_CREATE || !is_stock_probe_fn(fn)) return 0;
+            if (atomic_load(&g_armed)) {
+                atomic_fetch_add(&g_init_create, 1);
+                return 0;
+            }
+            if (!atomic_exchange(&g_reentry_armed, 0)) return 0;
+            atomic_store(&g_reentry_fired, 1);
+            PyObject *r = PyObject_CallOneArg(g_compile_fn, g_other_fn);
+            if (r == NULL) {
+                atomic_store(&g_reentry_res, -1);
+                PyErr_Clear();
+            } else {
+                atomic_store(&g_reentry_res, r == Py_False ? 0 : 1);
+                Py_DECREF(r);
+            }
+            if (atomic_load(&g_release_gil)) {
+                PyThreadState *ts = PyEval_SaveThread();
+                atomic_store(&g_t2_go, 1);
+                for (int i = 0; i < 500 && !atomic_load(&g_t2_done); ++i) {
+                    sleep_ms(10);
+                }
+                PyEval_RestoreThread(ts);
+            }
+            return 0;
+        }
+        int arm_init_watch(void) {
+            atomic_store(&g_init_create, 0);
+            if (g_wid < 0) g_wid = PyFunction_AddWatcher(watch_create);
+            return g_wid;
+        }
+        int arm_reentry(PyObject *compile_fn, PyObject *other_fn, int release_gil) {
+            Py_XDECREF(g_compile_fn);
+            Py_XDECREF(g_other_fn);
+            g_compile_fn = Py_NewRef(compile_fn);
+            g_other_fn = Py_NewRef(other_fn);
+            atomic_store(&g_reentry_fired, 0);
+            atomic_store(&g_reentry_res, -9);
+            atomic_store(&g_t2_go, 0);
+            atomic_store(&g_t2_done, 0);
+            atomic_store(&g_t2_res, -9);
+            atomic_store(&g_release_gil, release_gil);
+            if (g_wid < 0) g_wid = PyFunction_AddWatcher(watch_create);
+            atomic_store(&g_reentry_armed, 1);
+            return g_wid;
+        }
+        int wait_t2_go(void) {
+            int ok = 0;
+            PyThreadState *ts = PyEval_SaveThread();
+            for (int i = 0; i < 500; ++i) {
+                if (atomic_load(&g_t2_go)) { ok = 1; break; }
+                sleep_ms(5);
+            }
+            PyEval_RestoreThread(ts);
+            return ok;
+        }
+        void mark_t2_done(int res) {
+            atomic_store(&g_t2_res, res);
+            atomic_store(&g_t2_done, 1);
+        }
+        int t2_done(void) { return atomic_load(&g_t2_done); }
+        int t2_res(void) { return atomic_load(&g_t2_res); }
+        int reentry_fired(void) { return atomic_load(&g_reentry_fired); }
+        int reentry_res(void) { return atomic_load(&g_reentry_res); }
+        void clear_reentry(void) {
+            atomic_store(&g_reentry_armed, 0);
+            atomic_store(&g_release_gil, 0);
+            if (g_wid >= 0) { PyFunction_ClearWatcher(g_wid); g_wid = -1; }
+            Py_CLEAR(g_compile_fn);
+            Py_CLEAR(g_other_fn);
+        }
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            self._build_c_probe(tmp, "probe_oom", source)
+            child = textwrap.dedent("""
+                import ctypes, importlib, importlib.machinery, sys, threading
+                def expect_eq(actual, expected, op):
+                    if actual != expected:
+                        raise AssertionError(f"{op}: expected={expected!r} actual={actual!r}")
+                mod_name, lib_path, fail_at = sys.argv[1], sys.argv[2], int(sys.argv[3])
+                lib = ctypes.PyDLL(lib_path)
+                lib.arm_oom.argtypes = [ctypes.c_int, ctypes.c_int]
+                lib.disarm_oom.restype = ctypes.c_int
+                lib.saw_fail.restype = ctypes.c_int
+                lib.saw_init_create.restype = ctypes.c_int
+                lib.arm_init_watch.restype = ctypes.c_int
+                lib.arm_reentry.argtypes = [ctypes.py_object, ctypes.py_object, ctypes.c_int]
+                lib.arm_reentry.restype = ctypes.c_int
+                lib.wait_t2_go.restype = ctypes.c_int
+                lib.mark_t2_done.argtypes = [ctypes.c_int]
+                lib.t2_done.restype = ctypes.c_int
+                lib.t2_res.restype = ctypes.c_int
+                lib.reentry_fired.restype = ctypes.c_int
+                lib.reentry_res.restype = ctypes.c_int
+                target_ext = f"{mod_name}._v16"
+                if lib.arm_init_watch() < 0:
+                    raise AssertionError("arm_init_watch failed")
+                lib.install_oom()
+                class WrapFinder:
+                    def find_spec(self, fullname, path, target=None):
+                        if fullname != target_ext:
+                            return None
+                        spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
+                        if spec is None or spec.loader is None:
+                            return spec
+                        orig_exec = spec.loader.exec_module
+                        def exec_wrapped(module):
+                            lib.arm_oom(fail_at, 1)
+                            try:
+                                orig_exec(module)
+                            finally:
+                                seq = lib.disarm_oom()
+                                if fail_at == 0:
+                                    print(f"SEQ={seq}")
+                        spec.loader.exec_module = exec_wrapped
+                        return spec
+                sys.meta_path.insert(0, WrapFinder())
+                try:
+                    try:
+                        v16 = importlib.import_module(mod_name)
+                    except BaseException as exc:
+                        if lib.saw_init_create():
+                            print("STOP_PAST_PROBE")
+                            sys.exit(0)
+                        if isinstance(exc, MemoryError):
+                            print("IMPORT_OOM")
+                            sys.exit(0)
+                        raise
+                    finally:
+                        sys.meta_path.pop(0)
+                    if fail_at == 0:
+                        if lib.saw_init_create() != 1:
+                            raise AssertionError(f"baseline init_create expected=1 actual={lib.saw_init_create()}")
+                        sys.exit(0)
+                    if lib.saw_init_create():
+                        print("STOP_PAST_PROBE")
+                        sys.exit(0)
+                    if not lib.saw_fail():
+                        print("NO_FAULT")
+                        sys.exit(0)
+                    expect_eq(v16.is_enabled(), False, f"fail_at={fail_at} is_enabled pre-retry")
+                    def other(x): return x + 3
+                    def other2(x): return x + 4
+                    compile_fn = getattr(v16, "compile", None) or v16._v16.compile
+                    wid = lib.arm_reentry(compile_fn, other, 1)
+                    if wid < 0:
+                        raise AssertionError(f"arm_reentry returned {wid!r}")
+                    def contender():
+                        if not lib.wait_t2_go():
+                            lib.mark_t2_done(-2)
+                            return
+                        try:
+                            lib.mark_t2_done(1 if compile_fn(other2) else 0)
+                        except BaseException:
+                            lib.mark_t2_done(-1)
+                    t2 = threading.Thread(target=contender)
+                    t2.start()
+                    try:
+                        v16.enable(warmup=1)
+                        t2.join(timeout=10)
+                        expect_eq(t2.is_alive(), False, f"fail_at={fail_at} contender hung")
+                        expect_eq(lib.reentry_fired(), 1, f"fail_at={fail_at} stock-probe retry CREATE fired")
+                        expect_eq(lib.reentry_res(), 0, f"fail_at={fail_at} reentrant compile(other)")
+                        expect_eq(lib.t2_done(), 1, f"fail_at={fail_at} contender completed during GIL release")
+                        expect_eq(lib.t2_res(), 0, f"fail_at={fail_at} contended compile(other2)")
+                        expect_eq(v16.is_enabled(), True, f"fail_at={fail_at} is_enabled after retry")
+                        expect_eq(other(5), 8, f"fail_at={fail_at} other(5)")
+                        oi = v16.inspect(other)
+                        expect_eq(oi["stock_fallbacks"], 0, f"fail_at={fail_at} other.stock_fallbacks={oi!r}")
+                        expect_eq(oi["deopt_exits"], 0, f"fail_at={fail_at} other.deopt_exits={oi!r}")
+                        if oi["native_ok_returns"] <= 0:
+                            raise AssertionError(f"fail_at={fail_at} other native_ok_returns={oi!r}")
+                        expect_eq(other2(5), 9, f"fail_at={fail_at} other2(5)")
+                        o2i = v16.inspect(other2)
+                        expect_eq(o2i["stock_fallbacks"], 0, f"fail_at={fail_at} other2.stock_fallbacks={o2i!r}")
+                        expect_eq(o2i["deopt_exits"], 0, f"fail_at={fail_at} other2.deopt_exits={o2i!r}")
+                        if o2i["native_ok_returns"] <= 0:
+                            raise AssertionError(f"fail_at={fail_at} other2 native_ok_returns={o2i!r}")
+                        def g(x): return x + 2
+                        expect_eq(g(5), 7, f"fail_at={fail_at} g(5)")
+                        expect_eq(g(6), 8, f"fail_at={fail_at} g(6)")
+                        gi = v16.inspect(g)
+                        expect_eq(gi["stock_fallbacks"], 0, f"fail_at={fail_at} g.stock_fallbacks={gi!r}")
+                        expect_eq(gi["deopt_exits"], 0, f"fail_at={fail_at} g.deopt_exits={gi!r}")
+                        if gi["native_ok_returns"] <= 0:
+                            raise AssertionError(f"fail_at={fail_at} g native_ok_returns={gi!r}")
+                        print("RECOVERED")
+                    finally:
+                        lib.clear_reentry()
+                        v16.disable()
+                finally:
+                    lib.clear_reentry()
+                    lib.uninstall_oom()
+            """)
+            lib_path = os.path.join(tmp, "probe_oom.so")
+            env = {**os.environ, "V16": "0"}
+            base = subprocess.run(
+                [sys.executable, "-c", child, _V16.__name__, lib_path, "0"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            self.assertEqual(base.returncode, 0, f"probe_oom base stdout={base.stdout!r} stderr={base.stderr!r}")
+            total_seq = 0
+            for line in base.stdout.splitlines():
+                if line.startswith("SEQ="):
+                    total_seq = int(line.split("=", 1)[1])
+            self.assertGreater(total_seq, 0, f"expected OBJ allocations during _v16 init, got {base.stdout!r}")
+            recovered: list[int] = []
+            for k in range(1, min(total_seq, 32) + 1):
+                proc = subprocess.run(
+                    [sys.executable, "-c", child, _V16.__name__, lib_path, str(k)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=15,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"probe_oom k={k} stdout={proc.stdout!r} stderr={proc.stderr!r}",
+                )
+                if "RECOVERED" in proc.stdout:
+                    recovered.append(k)
+                if "STOP_PAST_PROBE" in proc.stdout:
+                    break
+            self.assertGreaterEqual(
+                len(recovered),
+                3,
+                f"expected >=3 distinct probe-allocation recovery offsets in 1..{total_seq}, got {recovered}",
+            )
+
+    def test_blocked_global_recovers_post_toggle(self) -> None:
+        """Blocked UnsupportedGlobal recovers after disable() -> enable() -> global mutate."""
+        ns: dict[str, Any] = {"G": object()}
+        exec("def add_g(x): return x + G\n", ns)
+        fn = ns["add_g"]
+        with self.assertRaises(TypeError):
+            fn(5)
+        pre_toggle = _V16.inspect(fn)
+        self.assertIs(pre_toggle["compiled"], False, pre_toggle)
+        _V16.disable()
+        _V16.enable(warmup=1)
+        with self.assertRaises(TypeError):
+            fn(5)
+        mid = _V16.inspect(fn)
+        self.assertEqual(
+            mid["compile_metrics"]["recompile_epoch"],
+            pre_toggle["compile_metrics"]["recompile_epoch"],
+            (pre_toggle, mid),
+        )
+        ns["G"] = 42
+        for _ in range(3):
+            self.assertEqual(fn(5), 47)
+        post = _V16.inspect(fn)
+        assert_counter_deltas(
+            self,
+            mid,
+            post,
+            native_ok_returns=3,
+            deopt_exits=0,
+            stock_fallbacks=0,
+            label="add_g_post_toggle",
+        )
 
 
 if __name__ == "__main__":
