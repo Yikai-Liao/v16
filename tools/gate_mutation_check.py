@@ -1913,28 +1913,54 @@ def _check_gate_malloc_env() -> int:
             bucket.extend(calls)
 
     # Negative controls: leaking PYTHONMALLOC=debug via explicit env or env=None, stripping debug, or count mismatch.
-    for label, target_script, patch_val, expected_token in (
-        ("lb-inherits-debug", "bench/tools/honest_leaderboard.py", "debug", "allocator mismatch"),
-        ("zt-inherits-debug", "bench/tools/zero_tax_veto.py", "debug", "allocator mismatch"),
-        ("deopt-loses-debug", "tests/test_deopt_stress.py", None, "allocator mismatch"),
-        ("lb-missing-cmd", "bench/tools/honest_leaderboard.py", "DROP", "command count mismatch"),
+    for label, target_script, patch_val, expected_tokens in (
+        ("lb-inherits-debug", "bench/tools/honest_leaderboard.py", "debug", ("allocator mismatch",)),
+        ("zt-inherits-debug", "bench/tools/zero_tax_veto.py", "debug", ("allocator mismatch",)),
+        ("deopt-loses-debug", "tests/test_deopt_stress.py", None, ("allocator mismatch",)),
+        (
+            "lb-missing-cmd",
+            "bench/tools/honest_leaderboard.py",
+            "DROP",
+            ("command count mismatch", "bench/tools/honest_leaderboard.py", "expected 1, got 0"),
+        ),
+        (
+            "stdlib-missing-cmd",
+            "tests/test_stdlib_diff.py",
+            "DROP",
+            ("command count mismatch", "tests/test_stdlib_diff.py", "expected 1, got 0"),
+        ),
+        (
+            "fuzz-missing-one",
+            "tests/test_diff_fuzzer.py",
+            "DROP_ONE",
+            ("command count mismatch", "tests/test_diff_fuzzer.py", "expected 2, got 1"),
+        ),
     ):
         mutated = []
+        dropped_one = False
         for cmd, env in captured_local:
-            if len(cmd) > 1 and cmd[1] == target_script and patch_val == "DROP":
-                continue
+            if len(cmd) > 1 and cmd[1] == target_script:
+                if patch_val == "DROP":
+                    continue
+                if patch_val == "DROP_ONE" and not dropped_one:
+                    dropped_one = True
+                    continue
             env_copy = dict(env)
             if len(cmd) > 1 and cmd[1] == target_script:
                 if patch_val is None:
                     env_copy.pop("PYTHONMALLOC", None)
-                else:
+                elif patch_val not in ("DROP", "DROP_ONE"):
                     env_copy["PYTHONMALLOC"] = patch_val
             mutated.append((cmd, env_copy))
         try:
             _assert_gate_lane_pr_envs(mutated, is_ci=False)
         except AssertionError as exc:
-            if expected_token not in str(exc):
-                raise AssertionError(f"wrong diagnostic for {label}: expected {expected_token!r} in {str(exc)!r}") from exc
+            msg = str(exc)
+            missing = [tok for tok in expected_tokens if tok not in msg]
+            if missing or ("allocator mismatch" not in expected_tokens and "allocator mismatch" in msg):
+                raise AssertionError(
+                    f"wrong diagnostic for {label}: expected={expected_tokens!r} missing={missing!r} got={msg!r}"
+                ) from exc
         else:
             raise AssertionError(f"MISS [gate-malloc-env/{label}]: accepted invalid env for {target_script}")
     # Also confirm env=None inherits parent PYTHONMALLOC=debug in our spy (cannot be masked as {}).
@@ -1944,7 +1970,7 @@ def _check_gate_malloc_env() -> int:
     if none_calls[0][1].get("PYTHONMALLOC") != "debug":
         raise AssertionError(f"MISS [gate-malloc-env/env-none-spy]: got {none_calls!r}")
     print("PASS [gate-malloc-env] -> leaderboard/zero_tax default allocator; env=None & counts guarded")
-    return 7
+    return 9
 
 
 def _check_ci_scope_step(tmp: Path) -> int:
