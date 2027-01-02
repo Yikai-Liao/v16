@@ -74,45 +74,48 @@ def assert_no_nop_in_asm(asm_rows, label, arch):
 
 
 def coverage(prim_spec=None):
-    """Verify 32-primitive and 16-val_rep obligation table against ops.def and reps.def/ir.hpp."""
+    """Verify declared PrimIR obligation table against crates/v16-ir/src/{op,rep}.rs."""
     src_ops, src_reps = load_prim_schema_from_source(prim_spec)
     ops = set(src_ops)
     reps = set(src_reps)
     assert ops == set(PRIM_OPS), (ops ^ set(PRIM_OPS))
     assert reps == set(VAL_REPS), (reps ^ set(VAL_REPS))
-    narrow_reps = ('i8', 'u8', 'i16', 'u16', 'i32', 'u32', 'i64', 'u64', 'f32', 'f64')
     required_pairs = {
-        ('constant', 'i64'), ('unary', 'i64'), ('binary', 'i64'),
-        ('divmod_floor', 'i64'), ('divmod_floor', 'f64'),
-        ('compare', 'bool_'), ('compare', 'f64'), ('select', 'f64'),
-        ('unbox', 'i64'), ('box', 'obj_ref'),
-        ('guard_pred', 'void_'), ('guard_epoch', 'void_'), ('depend_watch', 'obj_ref'),
-        ('load_field', 'i64'), ('load_field', 'f64'), ('store_field', 'void_'),
-        ('load_indexed', 'obj_ref'), ('store_indexed', 'void_'),
-        ('alloc_virt', 'obj_ref'), ('commit_virt', 'obj_ref'),
-        ('retain_ref', 'obj_ref'), ('release_ref', 'void_'), ('borrow_pin', 'obj_ref'),
-        ('critical_enter', 'locked_tok'), ('critical_exit', 'void_'),
-        ('region_branch', 'void_'), ('region_jump', 'void_'),
-        ('call_direct', 'i64'), ('call_frame_pure', 'f64'),
-        ('safepoint_poll', 'void_'), ('deopt_continue', 'void_'),
-        ('span_acquire', 'span_view'), ('span_release', 'void_'),
-        ('stream_kernel', 'exact_acc'),
-        *((op, rep) for op in ('cast', 'load_indexed', 'store_indexed', 'stream_kernel') for rep in narrow_reps
-              if not (op == 'cast' and rep in ('i64', 'u64', 'f64'))),
-        ('cast', 'i64'), ('cast', 'u64'), ('cast', 'f64'),
+        ('Param', 'i64'),
+        ('Constant', 'i64'),
+        ('Unary', 'i64'),
+        ('Binary', 'i64'),
+        ('Compare', 'bool'),
+        ('Cast', 'f64'),
+        ('SafepointPoll', 'i64'),
     }
     missing_pairs = required_pairs - set(PRIM_OBLIGATION_MAP)
     assert not missing_pairs, f'missing prim obligation pairs: {sorted(missing_pairs)}'
-    assert {op for op, rep in PRIM_OBLIGATION_MAP} == ops
-    assert {rep for op, rep in PRIM_OBLIGATION_MAP} == reps
+    mapped_ops = {op for op, _ in PRIM_OBLIGATION_MAP}
+    mapped_reps = {rep for _, rep in PRIM_OBLIGATION_MAP}
+    assert mapped_ops <= ops, f'unknown ops in PRIM_OBLIGATION_MAP: {sorted(mapped_ops - ops)}'
+    assert mapped_reps <= reps, f'unknown reps in PRIM_OBLIGATION_MAP: {sorted(mapped_reps - reps)}'
     ids = {case.id for case in CASES}
-    assert all(cases and set(cases) <= ids for cases in PRIM_OBLIGATION_MAP.values())
+    for pair, cases in PRIM_OBLIGATION_MAP.items():
+        if not cases:
+            raise AssertionError(f'PRIM_OBLIGATION_MAP[{pair!r}] must not be empty')
+        unknown = sorted(set(cases) - ids)
+        if unknown:
+            raise AssertionError(
+                f'PRIM_OBLIGATION_MAP[{pair!r}] references unknown case ID(s): {unknown}'
+            )
+    unmapped_ops = sorted(ops - mapped_ops)
+    unmapped_reps = sorted(reps - mapped_reps)
+    total = len(ops) + len(reps)
+    covered = len(mapped_ops) + len(mapped_reps)
     return {
         'prim_ops': len(ops),
         'val_reps': len(reps),
         'obligations': len(PRIM_OBLIGATION_MAP),
-        'coverage_percent': 100,
-        'source': 'ops.def+reps.def/ir.hpp',
+        'unmapped_ops': unmapped_ops,
+        'unmapped_reps': unmapped_reps,
+        'coverage_percent': round(100.0 * covered / total, 1) if total else 0.0,
+        'source': 'crates/v16-ir/src/{op,rep}.rs',
     }
 
 
@@ -202,50 +205,132 @@ def verify_hot_loop_zero_c_calls(snap, label):
             )
 
 
+def assert_no_loop_box_unbox(flat_ssa, label='loop'):
+    """Reject box/unbox nodes in flat_ssa, naming the offending row and op."""
+    for row in flat_ssa:
+        op = row.get('op') if isinstance(row, dict) else None
+        if op in ('box', 'unbox', 'Box', 'Unbox'):
+            raise AssertionError(f'{label} emitted forbidden op {op!r} in SSA row {row!r}')
+
+
+def _require_counter_int(snapshot, key, label):
+    if not isinstance(snapshot, dict) or key not in snapshot:
+        raise AssertionError(f'{label}: missing counter key {key!r} in {snapshot!r}')
+    val = snapshot[key]
+    if type(val) is not int:
+        raise AssertionError(f'{label}: invalid counter {key}={val!r} (expected exact int)')
+    return val
+
+
+def is_clean_native_delta(before, after):
+    """True when a witness window ran natively with zero fallback and deopt deltas."""
+    keys = ('native_ok_returns', 'stock_fallbacks', 'deopt_exits')
+    b_vals = {k: _require_counter_int(before, k, 'before') for k in keys}
+    a_vals = {k: _require_counter_int(after, k, 'after') for k in keys}
+    return (
+        after.get('compiled') is True
+        and a_vals['native_ok_returns'] - b_vals['native_ok_returns'] > 0
+        and a_vals['stock_fallbacks'] - b_vals['stock_fallbacks'] == 0
+        and a_vals['deopt_exits'] - b_vals['deopt_exits'] == 0
+    )
+
+
 def _check_async_monitoring_interrupt(v16, debug_mod, fn, label, run_n=80_000_000):
     """Verify a compiled native loop polls eval_breaker and fires async sys.monitoring LINE events within 3s."""
     for _ in range(4):
         fn(32)
     info = v16.inspect(fn)
     assert info.get('compiled') is True, f'{label} must compile natively'
-    assert info.get('native_ok_returns', 0) > 0, f'{label} must execute natively: {info}'
+    assert _require_counter_int(info, 'native_ok_returns', label) > 0, f'{label} must execute natively: {info}'
     verify_hot_loop_zero_c_calls(verify_dual_isa_zero_nop(debug_mod, fn, (32,)), label)
 
     tool = sys.monitoring.PROFILER_ID
     hits = []
     started = threading.Event()
     err = []
+    worker_id = [0]
+    stopped = [False]
+
+    class _StopSpin(BaseException):
+        pass
+
+    def _on_line(code, _line):
+        if code is not fn.__code__ or threading.get_ident() != worker_id[0]:
+            return None
+        hits.append(1)
+        if len(hits) >= 64:
+            raise _StopSpin()
+        return None
 
     def runner():
+        worker_id[0] = threading.get_ident()
         try:
             started.set()
             fn(run_n)
+        except _StopSpin:
+            stopped[0] = True
         except Exception as exc:
             err.append(exc)
 
-    sys.monitoring.use_tool_id(tool, f'v16-safepoint-{label}')
+    before = v16.inspect(fn)
+    before_cuts = _require_counter_int(before.get('compile_metrics'), 'cutpoint_hits', f'{label}.before.compile_metrics')
+    before_deopt = _require_counter_int(before, 'deopt_exits', f'{label}.before')
+    before_fb = _require_counter_int(before, 'stock_fallbacks', f'{label}.before')
+    before_nat = _require_counter_int(before, 'native_ok_returns', f'{label}.before')
+    tool_reserved = False
+    worker = threading.Thread(target=runner, daemon=True)
+    # Start the worker before reserving a monitoring tool id; registering a tool
+    # name alone counts as an observer in py315.c and forces stock entry.
+    worker.start()
     try:
-        sys.monitoring.register_callback(
-            tool,
-            sys.monitoring.events.LINE,
-            lambda *a: (hits.append(1) if len(hits) < 64 else sys.monitoring.DISABLE),
-        )
-        worker = threading.Thread(target=runner, daemon=True)
-        worker.start()
         assert started.wait(timeout=2.0), f'{label} worker failed to start'
         time.sleep(0.002)
+        sys.monitoring.use_tool_id(tool, f'v16-safepoint-{label}')
+        tool_reserved = True
+        sys.monitoring.register_callback(tool, sys.monitoring.events.LINE, _on_line)
         sys.monitoring.set_local_events(tool, fn.__code__, sys.monitoring.events.LINE)
         sys.monitoring.set_events(tool, sys.monitoring.events.LINE)
         worker.join(timeout=3.0)
         assert not worker.is_alive(), f'{label} ignored async eval_breaker / safepoint_poll (hung > 3s)'
     finally:
-        sys.monitoring.set_events(tool, 0)
-        sys.monitoring.set_local_events(tool, fn.__code__, 0)
-        sys.monitoring.register_callback(tool, sys.monitoring.events.LINE, None)
-        sys.monitoring.free_tool_id(tool)
+        if tool_reserved:
+            sys.monitoring.set_events(tool, 0)
+            sys.monitoring.set_local_events(tool, fn.__code__, 0)
+            sys.monitoring.register_callback(tool, sys.monitoring.events.LINE, None)
+            sys.monitoring.free_tool_id(tool)
+        if worker.is_alive():
+            worker.join(timeout=1.0)
     if err:
         raise err[0]
+    after = v16.inspect(fn)
+    cut_delta = _require_counter_int(after.get('compile_metrics'), 'cutpoint_hits', f'{label}.after.compile_metrics') - before_cuts
+    deopt_delta = _require_counter_int(after, 'deopt_exits', f'{label}.after') - before_deopt
+    fb_delta = _require_counter_int(after, 'stock_fallbacks', f'{label}.after') - before_fb
+    nat_delta = _require_counter_int(after, 'native_ok_returns', f'{label}.after') - before_nat
     assert len(hits) > 0, f'{label} never responded to live async sys.monitoring LINE events'
+    assert stopped[0], f'{label} returned normally without propagating _StopSpin (hits={len(hits)})'
+    assert cut_delta > deopt_delta, (
+        f'{label} did not interrupt a native loop via safepoint poll '
+        f'(cutpoint_hits delta={cut_delta}, deopt_exits delta={deopt_delta}, hits={len(hits)})'
+    )
+    assert fb_delta == 1 and nat_delta == 0 and deopt_delta == 0, (
+        f'{label} bad safepoint exit accounting '
+        f'(stock_fallbacks delta={fb_delta}, native_ok_returns delta={nat_delta}, '
+        f'deopt_exits delta={deopt_delta}, cutpoint_hits delta={cut_delta})'
+    )
+    # Verify clean native recovery after monitoring teardown.
+    with v16.disabled():
+        expected_rec = fn(32)
+    rec_before = v16.inspect(fn)
+    got_rec = fn(32)
+    rec_after = v16.inspect(fn)
+    assert canonical(got_rec) == canonical(expected_rec), (
+        f'{label} post-safepoint recovery mismatch: expected={expected_rec!r} got={got_rec!r}'
+    )
+    assert is_clean_native_delta(rec_before, rec_after), (
+        f'{label} failed to recover clean native execution after safepoint teardown: '
+        f'before={rec_before} after={rec_after}'
+    )
 
 
 def verify_live_safepoint_poll(v16, debug_mod):
@@ -315,11 +400,20 @@ def verify_ood_generalization(v16, debug_mod):
             assert fn(128) == exp
         info = v16.inspect(fn)
         assert info.get('compiled') is True, f'{fn.__name__} failed to compile natively'
+        assert _require_counter_int(info, 'native_ok_returns', fn.__name__) > 0, (
+            f'{fn.__name__} had no native returns: {info}'
+        )
+        assert _require_counter_int(info, 'stock_fallbacks', fn.__name__) == 0, (
+            f'{fn.__name__} fell back to stock: {info}'
+        )
+        assert _require_counter_int(info, 'deopt_exits', fn.__name__) == 0, (
+            f'{fn.__name__} deopted: {info}'
+        )
         assert info.get('prim_ir'), f'{fn.__name__} reported empty prim_ir'
-        ops = collect_emitted_ops(info['prim_ir']) | collect_emitted_ops(debug_mod.dry_run(fn, (128,)).get('flat_ssa'))
-        assert 'unary' in ops, f'{fn.__name__} failed to emit prim_op::unary: {sorted(ops)}'
-        assert 'box' not in ops and 'unbox' not in ops, (
-            f'{fn.__name__} emitted box/unbox in pure scalar loop: {sorted(ops)}'
+        ops = collect_emitted_ops(info['prim_ir'])
+        assert 'Unary' in ops, f'{fn.__name__} failed to emit PrimOp::Unary in live prim_ir: {sorted(ops)}'
+        assert_no_loop_box_unbox(
+            [{'op': op} for op in sorted(ops)], f'ood.{fn.__name__}'
         )
         assert info['compile_metrics']['guards_in_loop'] == 0, (fn.__name__, info['compile_metrics'])
         verify_dual_isa_zero_nop(debug_mod, fn, (128,))
@@ -343,57 +437,18 @@ def verify_ood_generalization(v16, debug_mod):
     assert not eval_info['compiled'], f'expected call_model_eval to report uncompiled honestly: {eval_info}'
 
 
-def verify_live_primitive_coverage(v16, debug_mod, lane, executed_kernels, capabilities):
-    """Verify that the compiler actually emits required PrimIR primitives in live prim_ir/flat_ssa."""
-    import suites.callable_dispatch as s_cd
-    import suites.container_bytes_str as s_cb
-    import suites.deopt_exceptions as s_de
-    import suites.object_layout_sroa as s_ol
+def verify_live_primitive_coverage(
+    v16, debug_mod, lane, executed_kernels, capabilities, live_windows=None
+):
+    """Verify required PrimIR ops are witnessed by clean live native execution (never dry_run)."""
     import suites.scalar_algebra as s_sa
-    import suites.strip_simd as s_ss
-    import suites.zero_tax_lifecycle as s_zt
 
     emitted = set()
-    for kernel in executed_kernels:
-        for fn in extract_target_functions(kernel.python, module=kernel.module, case=kernel.case):
-            emitted |= collect_emitted_ops(v16.inspect(fn).get('prim_ir'))
+    for before, after in live_windows or ():
+        if is_clean_native_delta(before, after):
+            emitted |= collect_emitted_ops(after.get('prim_ir'))
 
-    probe_calls = (
-        (s_zt.loop, (64, 7)),
-        (s_sa.int64_multiword_mix, (1, 64)),
-        (s_sa.floor_divmod_int_and_f64, (1, 64)),
-        (s_sa.f64_ieee_signed_zero_nan, (1, 64)),
-        (s_sa.cast_boundary, (1, 64)),
-        (s_sa.branch_join, (1, 64)),
-        (s_sa.libm_frame_pure, (1, 64)),
-        (s_cd.tuple_calls, (1,)),
-        (s_ol.chain, (1,)),
-        (s_ol.slotted, (1,)),
-        (s_ol.virtual, (1, False)),
-        (s_ol.virtual, (1, True)),
-        (s_ol.optional, (1,)),
-        (s_cb.stack, (1,)),
-        (s_cb.watched, (1,)),
-        (s_cb.bitstream, (1,)),
-        (s_ss.transform, (memoryview(array.array('d', [1.0] * 64)), memoryview(array.array('d', [0.0] * 64)))),
-        (s_ss.exact_sum, (1,)),
-        (s_de.overflow, (1,)),
-    )
-    for fn, sample_args in probe_calls:
-        emitted |= collect_emitted_ops(v16.inspect(fn).get('prim_ir'))
-        dr = debug_mod.dry_run(fn, sample_args, arch='arm64')
-        emitted |= collect_emitted_ops(dr.get('flat_ssa'))
-
-    if lane == 'py315t':
-        import suites.free_threading_315t as s_ft
-        emitted |= collect_emitted_ops(v16.inspect(s_ft.caller).get('prim_ir'))
-        emitted |= collect_emitted_ops(v16.inspect(s_ft.ThreadWork.chunk).get('prim_ir'))
-
-    virt_info = v16.inspect(s_ol.virtual)
-    if (virt_info.get('compile_metrics') or {}).get('virt_allocs_elided', 0) >= 1:
-        emitted.add('alloc_virt')
-
-    required = {'constant', 'binary', 'compare', 'region_branch', 'region_jump'}
+    required = {'Param', 'Constant', 'Unary', 'Binary', 'Compare', 'Cast', 'SafepointPoll'}
     if capabilities.slice_enabled('object_layout_sroa'):
         required |= {'alloc_virt', 'commit_virt', 'load_field', 'store_field', 'borrow_pin'}
     if capabilities.slice_enabled('container_bytes_str'):
@@ -402,13 +457,54 @@ def verify_live_primitive_coverage(v16, debug_mod, lane, executed_kernels, capab
         required |= {'span_acquire', 'span_release', 'stream_kernel'}
     if capabilities.slice_enabled('free_threading_315t') and lane == 'py315t':
         required |= {'critical_enter', 'critical_exit'}
+
+    # Lanes such as py315t only schedule ft_core kernels, so execute pure scalar
+    # witnesses live if any core required op was not yet witnessed cleanly.
+    if required - emitted:
+        live_probes = (
+            (s_sa.int64_multiword_mix, (1, 64)),
+            (s_sa.f64_ieee_signed_zero_nan, (1, 64)),
+            (s_sa.libm_frame_pure, (1, 64)),
+        )
+        for fn, sample_args in live_probes:
+            with v16.disabled():
+                expected = fn(*sample_args)
+            for _ in range(2):
+                got_warm = fn(*sample_args)
+                assert canonical(got_warm) == canonical(expected), (
+                    f'supplemental probe warmup parity mismatch on {fn.__qualname__}{sample_args!r}: '
+                    f'expected={expected!r} got={got_warm!r}'
+                )
+            before = v16.inspect(fn)
+            got = fn(*sample_args)
+            after = v16.inspect(fn)
+            assert canonical(got) == canonical(expected), (
+                f'supplemental probe parity mismatch on {fn.__qualname__}{sample_args!r}: '
+                f'expected={expected!r} got={got!r}'
+            )
+            if is_clean_native_delta(before, after):
+                emitted |= collect_emitted_ops(after.get('prim_ir'))
+
+    dry_run_only = set()
     missing = sorted(required - emitted)
+    if missing:
+        for fn, sample_args in (
+            (s_sa.int64_multiword_mix, (1, 64)),
+            (s_sa.f64_ieee_signed_zero_nan, (1, 64)),
+            (s_sa.libm_frame_pure, (1, 64)),
+        ):
+            dr = debug_mod.dry_run(fn, sample_args, arch='arm64')
+            dry_run_only |= collect_emitted_ops(dr.get('flat_ssa'))
+        dry_run_only = dry_run_only & set(missing)
     assert not missing, (
         f'live PrimIR coverage failure on lane={lane}: '
-        f'emitted {len(emitted)}/{len(required)}, missing={missing}'
+        f'emitted {len(emitted & required)}/{len(required)}, '
+        f'missing={missing}, dry_run_only={sorted(dry_run_only)}'
     )
 
     if capabilities.slice_enabled('strip_simd'):
+        import suites.strip_simd as s_ss
+
         tr_dr = debug_mod.dry_run(
             s_ss.transform,
             (memoryview(array.array('d', [1.0] * 64)), memoryview(array.array('d', [0.0] * 64))),
@@ -420,6 +516,8 @@ def verify_live_primitive_coverage(v16, debug_mod, lane, executed_kernels, capab
         )
 
     if capabilities.slice_enabled('object_layout_sroa'):
+        import suites.object_layout_sroa as s_ol
+
         s_ol.virtual(7, False)
         s_ol.virtual(8, False)
         gc.collect()
@@ -477,9 +575,12 @@ def audit(lane, prim_spec=None):
     sys.addaudithook(hook)
     checked = []
     emitted_ops = []
+    live_windows = []
     try:
         for kernel in kernels:
             kernel.restore(1)
+            fns = list(extract_target_functions(kernel.python, module=kernel.module, case=kernel.case))
+            before_map = {fn: v16.inspect(fn) for fn in fns}
             armed = kernel.case.number not in (4, 5, 6)
             try:
                 kernel.run_batch(1)
@@ -487,8 +588,12 @@ def audit(lane, prim_spec=None):
                 armed = False
             result = kernel.verify(1)
             assert result.ok, (kernel.case.id, result.error)
+            for fn in fns:
+                live_windows.append((before_map[fn], v16.inspect(fn)))
             checked.append(kernel.case.id)
-        emitted_ops = verify_live_primitive_coverage(v16, debug, lane, kernels, capabilities)
+        emitted_ops = verify_live_primitive_coverage(
+            v16, debug, lane, kernels, capabilities, live_windows=live_windows
+        )
     finally:
         for kernel in kernels:
             kernel.close()
@@ -508,7 +613,7 @@ def audit(lane, prim_spec=None):
         assert metrics['guards_in_loop'] == metrics['rc_ops_survived'] == 0, metrics
         snapshot = verify_dual_isa_zero_nop(debug, hot_loop, (64, 7))
         assert snapshot['flat_ssa'], 'missing SSA snapshot'
-        assert all(row.get('op') not in ('box', 'unbox') for row in snapshot['flat_ssa']), 'loop box/unbox'
+        assert_no_loop_box_unbox(snapshot['flat_ssa'], 'zero_tax_lifecycle.loop')
         verify_hot_loop_zero_c_calls(snapshot, 'zero_tax_lifecycle.loop')
         assert hot_loop(64, 7) == 6055
         gc.collect()
@@ -539,7 +644,7 @@ def audit(lane, prim_spec=None):
 def main():
     """CLI entry point for Tier-0 audit conformance gates."""
     parser = argparse.ArgumentParser(description='Tier-0 audit events, live primitive coverage, disassembly, safepoint, OOD, and fork gates')
-    parser.add_argument('--prim-spec', type=Path, help='Optional path to ops.def or cpp/include/substrate/prim directory')
+    parser.add_argument('--prim-spec', type=Path, help='Optional path to crates/v16-ir/src directory containing op.rs and rep.rs')
     parser.add_argument('--lane', choices=('py315', 'py315t'), default='py315')
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()

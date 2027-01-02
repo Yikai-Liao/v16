@@ -278,6 +278,14 @@ def _print_table(report: dict[str, Any]) -> None:
     )
 
 
+def _is_exact_int(val: object) -> bool:
+    return type(val) is int
+
+
+def _is_finite_num(val: object) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
 def check_ratchet(
     report: dict[str, Any],
     ratchet: dict[str, Any],
@@ -306,13 +314,38 @@ def check_ratchet(
         failures.append(f"ratchet: unsupported leaderboard schema {report.get('schema')!r}")
         return failures, warnings, mode
 
-    def check_participation(label: str, summary: dict[str, Any], minimum: int) -> None:
+    def check_participation(label: str, summary: dict[str, Any], minimum: object) -> None:
+        if not _is_exact_int(minimum) or minimum < 0:
+            failures.append(f"ratchet[{label}]: invalid min_native_count {minimum!r}")
+            return
         if metric not in summary:
             failures.append(f"ratchet[{label}]: missing participation metric {metric!r}")
-        elif summary[metric] < minimum:
+            return
+        observed = summary[metric]
+        if not _is_exact_int(observed) or observed < 0:
+            failures.append(f"ratchet[{label}]: invalid participation metric {metric}={observed!r}")
+        elif observed < minimum:
             failures.append(
-                f"ratchet[{label}]: {metric} {summary[metric]} < min_native_count {minimum}"
+                f"ratchet[{label}]: {metric} {observed} < min_native_count {minimum}"
             )
+
+    def check_speedup(label: str, observed: object, minimum: object) -> None:
+        if not _is_finite_num(minimum) or minimum < 0:
+            failures.append(f"ratchet[{label}]: invalid min_geomean_speedup {minimum!r}")
+            return
+        if not _is_finite_num(observed) or observed <= 0:
+            failures.append(f"ratchet[{label}]: invalid geomean_speedup {observed!r}")
+            return
+        if observed < minimum:
+            delta = observed - minimum
+            msg = (
+                f"ratchet[{label}]: geomean_speedup {observed:.4f}x "
+                f"< min_geomean_speedup {minimum:.4f}x (delta={delta:+.4f}x)"
+            )
+            if mode == "refactor":
+                warnings.append(f"[REFACTOR-WARN phase={phase or 'override'}] {msg}")
+            else:
+                failures.append(msg)
 
     by_tier = {t["tier"]: t for t in report["tiers"]}
     for tier_name, spec in ratchet.get("tiers", {}).items():
@@ -320,33 +353,13 @@ def check_ratchet(
             failures.append(f"ratchet[{tier_name}]: tier missing from leaderboard report")
             continue
         actual = by_tier[tier_name]
-        check_participation(tier_name, actual, int(spec["min_native_count"]))
-        min_geo = float(spec["min_geomean_speedup"])
-        if actual["geomean_speedup"] < min_geo:
-            delta = actual["geomean_speedup"] - min_geo
-            msg = (
-                f"ratchet[{tier_name}]: geomean_speedup {actual['geomean_speedup']:.4f}x "
-                f"< min_geomean_speedup {min_geo:.4f}x (delta={delta:+.4f}x)"
-            )
-            if mode == "refactor":
-                warnings.append(f"[REFACTOR-WARN phase={phase or 'override'}] {msg}")
-            else:
-                failures.append(msg)
+        check_participation(tier_name, actual, spec.get("min_native_count"))
+        check_speedup(tier_name, actual.get("geomean_speedup"), spec.get("min_geomean_speedup"))
 
     overall = ratchet.get("overall", {})
     if overall:
-        check_participation("overall", report, int(overall["min_native_count"]))
-        min_geo = float(overall["min_geomean_speedup"])
-        if report["overall_geomean_speedup"] < min_geo:
-            delta = report["overall_geomean_speedup"] - min_geo
-            msg = (
-                f"ratchet[overall]: geomean_speedup {report['overall_geomean_speedup']:.4f}x "
-                f"< min_geomean_speedup {min_geo:.4f}x (delta={delta:+.4f}x)"
-            )
-            if mode == "refactor":
-                warnings.append(f"[REFACTOR-WARN phase={phase or 'override'}] {msg}")
-            else:
-                failures.append(msg)
+        check_participation("overall", report, overall.get("min_native_count"))
+        check_speedup("overall", report.get("overall_geomean_speedup"), overall.get("min_geomean_speedup"))
     return failures, warnings, mode
 
 

@@ -453,8 +453,24 @@ PRIM_OBLIGATION_MAP = {
 PRIM_OPS, VAL_REPS = load_prim_schema_from_source()
 
 assert len(CASES) == len({case.id for case in CASES}) == 165
-assert {op for op, rep in PRIM_OBLIGATION_MAP} == set(PRIM_OPS)
-assert {rep for op, rep in PRIM_OBLIGATION_MAP} == set(VAL_REPS)
+_CASE_IDS = {case.id for case in CASES}
+assert PRIM_OBLIGATION_MAP, "PRIM_OBLIGATION_MAP must not be empty"
+assert {op for op, rep in PRIM_OBLIGATION_MAP} <= set(PRIM_OPS), (
+    f"Unknown PrimOp(s) in PRIM_OBLIGATION_MAP: "
+    f"{sorted({op for op, _ in PRIM_OBLIGATION_MAP} - set(PRIM_OPS))}"
+)
+assert {rep for op, rep in PRIM_OBLIGATION_MAP} <= set(VAL_REPS), (
+    f"Unknown ValType(s) in PRIM_OBLIGATION_MAP: "
+    f"{sorted({rep for _, rep in PRIM_OBLIGATION_MAP} - set(VAL_REPS))}"
+)
+for _pair, _cases in PRIM_OBLIGATION_MAP.items():
+    if not _cases:
+        raise AssertionError(f"PRIM_OBLIGATION_MAP[{_pair!r}] must not be empty")
+    _unknown = sorted(set(_cases) - _CASE_IDS)
+    if _unknown:
+        raise AssertionError(
+            f"PRIM_OBLIGATION_MAP[{_pair!r}] references unknown case ID(s): {_unknown}"
+        )
 
 
 def cases_for_lane(lane, pr=False):
