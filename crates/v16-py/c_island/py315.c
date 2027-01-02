@@ -506,7 +506,21 @@ static V16_NOINLINE PyObject *box_hot_tuple(
 
 static inline int eval_breaker_snapshot_ts(
     PyThreadState *ts, const uintptr_t **eb_ptr, uint64_t *clean_val
-);
+) {
+    if (ts == NULL || ts->interp == NULL) return 0;
+#ifdef Py_GIL_DISABLED
+    atomic_thread_fence(memory_order_seq_cst);
+#endif
+    if (has_thread_observer(ts)) return 0;
+    const uintptr_t mask = (uintptr_t)_PY_EVAL_EVENTS_MASK;
+    const uintptr_t instr_ver =
+        _Py_atomic_load_uintptr_acquire(&ts->interp->ceval.instrumentation_version);
+    const uintptr_t cur = _Py_atomic_load_uintptr_acquire(&ts->eval_breaker);
+    if ((instr_ver & mask) != 0u || (cur & ~mask) != instr_ver) return 0;
+    *eb_ptr = (const uintptr_t *)&ts->eval_breaker;
+    *clean_val = (uint64_t)instr_ver;
+    return 1;
+}
 
 static inline PyObject *run_hot_slot(
     PyObject *func, PyObject *const *args, size_t nargsf, PyObject *kwnames,
@@ -531,13 +545,9 @@ static inline PyObject *run_hot_slot(
             V16HotExecFn exec_fn = atomic_load_explicit(&g_hot_exec, memory_order_acquire);
             if (exec_fn != NULL) {
                 const int32_t st = exec_fn(slot, raw, &rt, out_bits, &ret_tags, &ret_arity);
-                if (st == V16_HOT_MISS)
-                    return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(
-                        func, args, nargsf, kwnames, 0
-                    );
                 if (st != 0)
                     return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(
-                        func, args, nargsf, kwnames, st
+                        func, args, nargsf, kwnames, st == V16_HOT_MISS ? 0 : st
                     );
                 return ret_arity == 1u
                     ? box_hot_scalar(out_bits[0], (uint8_t)(ret_tags & 3u))
@@ -714,24 +724,6 @@ uint32_t v16_enter_fast(
     return status;
 }
 
-static inline int eval_breaker_snapshot_ts(
-    PyThreadState *ts, const uintptr_t **eb_ptr, uint64_t *clean_val
-) {
-    if (ts == NULL || ts->interp == NULL) return 0;
-#ifdef Py_GIL_DISABLED
-    atomic_thread_fence(memory_order_seq_cst);
-#endif
-    if (has_thread_observer(ts)) return 0;
-    const uintptr_t mask = (uintptr_t)_PY_EVAL_EVENTS_MASK;
-    const uintptr_t instr_ver =
-        _Py_atomic_load_uintptr_acquire(&ts->interp->ceval.instrumentation_version);
-    const uintptr_t cur = _Py_atomic_load_uintptr_acquire(&ts->eval_breaker);
-    if ((instr_ver & mask) != 0u || (cur & ~mask) != instr_ver) return 0;
-    *eb_ptr = (const uintptr_t *)&ts->eval_breaker;
-    *clean_val = (uint64_t)instr_ver;
-    return 1;
-}
-
 int v16_eval_breaker_snapshot(const uintptr_t **eb_ptr, uint64_t *clean_val) {
     return eval_breaker_snapshot_ts(current_tstate(), eb_ptr, clean_val);
 }
@@ -767,13 +759,10 @@ int v16_fn_bind_vectorcall(PyObject *fn, vectorcallfunc expected, vectorcallfunc
     if (fn == NULL || !PyFunction_Check(fn)) return 0;
     PyFunctionObject *fo = (PyFunctionObject *)fn;
 #ifdef Py_GIL_DISABLED
-    if ((vectorcallfunc)_Py_atomic_load_ptr_acquire((const void *)&fo->vectorcall) != expected) {
+    if ((vectorcallfunc)_Py_atomic_load_ptr_acquire((const void *)&fo->vectorcall) != expected)
         return 0;
-    }
     PyFunction_SetVectorcall(fo, desired);
-    return (vectorcallfunc)_Py_atomic_load_ptr_acquire((const void *)&fo->vectorcall) == desired
-               ? 1
-               : 0;
+    return (vectorcallfunc)_Py_atomic_load_ptr_acquire((const void *)&fo->vectorcall) == desired;
 #else
     if (fo->vectorcall != expected) return 0;
     PyFunction_SetVectorcall(fo, desired);

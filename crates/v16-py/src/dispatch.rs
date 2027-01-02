@@ -453,6 +453,24 @@ fn run_watcher_guard(
     }
 }
 
+static WATCHER_PANIC_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[pyfunction]
+pub(crate) fn _test_arm_watcher_panic(kind: u8) {
+    WATCHER_PANIC_TEST.store(kind, Ordering::Release);
+}
+
+#[inline]
+fn maybe_panic_watcher_for_test(kind: u8, label: &str) {
+    if WATCHER_PANIC_TEST.load(Ordering::Relaxed) == kind
+        && WATCHER_PANIC_TEST
+            .compare_exchange(kind, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        panic!("armed {label} watcher fault");
+    }
+}
+
 fn watcher_guard(body: impl FnOnce()) {
     let eng = engine();
     run_watcher_guard(&eng.watcher_faulted, &eng.enabled, island::hot_bump, body);
@@ -2051,6 +2069,7 @@ fn attach_function(py: Python<'_>, func: *mut PyObj) {
 extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
     ffi_guard!(no_err, (), {
         watcher_guard(|| {
+            maybe_panic_watcher_for_test(2, "func");
             let (key, eng) = (fptr as usize, engine());
             match event {
                 island::FUNC_EV_CREATE if eng.enabled.load(Ordering::Acquire) => {
@@ -2088,7 +2107,10 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                         }
                         None => Vec::new(),
                     };
-                    // Defer PyFunction_SetVectorcall to the next attached call/disable site.
+                    // `cpython/funcobject.h:160` states callbacks should not modify `func`,
+                    // so defer `PyFunction_SetVectorcall` to the first post-invalidation call
+                    // (or `disable()`). On that single transition call CPython's `CALL` retains
+                    // temp arg refs across any vectorcall hook; Phase 2 H5 handles this globally.
                     island::hot_bump();
                     drop(stale);
                 }
@@ -2101,6 +2123,7 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
 extern "C" fn dict_watcher_cb(event: u32, dict: *mut PyObj, key_obj: *mut PyObj) {
     ffi_guard!(no_err, (), {
         watcher_guard(|| {
+            maybe_panic_watcher_for_test(1, "dict");
             let (dkey, eng, mut waiters) = (dict as usize, engine(), Vec::new());
             let bumped = if event == island::DICT_EV_DEALLOCATED {
                 eng.dict_epochs.lock().remove(&dkey).is_some_and(|e| {

@@ -2019,6 +2019,27 @@ class TestContractHonesty(unittest.TestCase):
                     expect_eq(hi["native_ok_returns"], h_pre["native_ok_returns"], f"h_inv.native_ok_returns info={hi!r}")
                     if not is_ft:
                         expect_eq(hi["vectorcall_bound"], False, f"h_inv.vectorcall_bound info={hi!r}")
+                        events = []
+                        class Token:
+                            def __del__(self):
+                                events.append(1)
+                        def tok_fn(x): return x + 1
+                        def tok_repl(x):
+                            del x
+                            return len(events)
+                        expect_eq(tok_fn(5), 6, "tok_fn(5) warmup")
+                        expect_eq(tok_fn(6), 7, "tok_fn(6) warmup")
+                        tok_fn.__code__ = tok_repl.__code__
+                        # Call #1 runs through the deferred hook (funcobject.h:160 says callbacks
+                        # should not modify func) and restores _PyFunction_Vectorcall.
+                        events.clear()
+                        _ = tok_fn(Token())
+                        expect_eq(len(events), 1, "tok_fn(Token()) #1 events_after")
+                        expect_eq(v16.inspect(tok_fn)["vectorcall_bound"], False, "tok_fn vectorcall_bound after #1")
+                        # Call #2 executes unhooked CPython CALL directly so del x runs immediately.
+                        events.clear()
+                        expect_eq(tok_fn(Token()), 1, "tok_fn(Token()) #2 immediate __del__")
+                        expect_eq(len(events), 1, "tok_fn(Token()) #2 events_after")
                 finally:
                     lib.clear_inv_watch(wid)
                 def h_race(x): return x + 1
@@ -2459,6 +2480,76 @@ class TestContractHonesty(unittest.TestCase):
                 len(recovered),
                 3,
                 f"expected >=3 distinct probe-allocation recovery offsets in 1..{total_seq}, got {recovered}",
+            )
+
+    def test_watcher_panic_closes_gate(self) -> None:
+        """Real panic inside either watcher callback closes gate and invalidates cached code."""
+        import subprocess
+        import sys
+        import textwrap
+
+        script = textwrap.dedent("""
+            import importlib, sys
+            def check(ok, msg=""):
+                if not ok:
+                    raise AssertionError(msg)
+            def expect_eq(actual, expected, op):
+                if actual != expected:
+                    raise AssertionError(f"{op}: expected={expected!r} actual={actual!r}")
+            v16 = importlib.import_module(sys.argv[1])
+            mode = sys.argv[2]
+            v16.enable(warmup=1)
+            if mode == "dict":
+                ns = {"G": 10}
+                exec("def g(x): return x + G\\n", ns)
+                g = ns["g"]
+                for _ in range(4):
+                    expect_eq(g(5), 15, "dict g(5) warmup")
+                pre = v16.inspect(g)
+                check(pre["native_ok_returns"] >= 4, f"dict warmup pre={pre!r}")
+                expect_eq(pre["stock_fallbacks"], 0, f"dict warmup fb pre={pre!r}")
+                expect_eq(pre["deopt_exits"], 0, f"dict warmup deopt pre={pre!r}")
+                v16._v16._test_arm_watcher_panic(1)
+                ns["G"] = 99
+                want_post = 104
+            else:
+                def g(x): return x + 1
+                def alt(x): return x + 50
+                for _ in range(4):
+                    expect_eq(g(5), 6, "func g(5) warmup")
+                pre = v16.inspect(g)
+                check(pre["native_ok_returns"] >= 4, f"func warmup pre={pre!r}")
+                expect_eq(pre["stock_fallbacks"], 0, f"func warmup fb pre={pre!r}")
+                expect_eq(pre["deopt_exits"], 0, f"func warmup deopt pre={pre!r}")
+                v16._v16._test_arm_watcher_panic(2)
+                g.__code__ = alt.__code__
+                want_post = 55
+            expect_eq(v16.is_enabled(), False, f"{mode} is_enabled after watcher panic")
+            expect_eq(g(5), want_post, f"{mode} g(5) after watcher panic")
+            post = v16.inspect(g)
+            expect_eq(post["native_ok_returns"], pre["native_ok_returns"], f"{mode} g native_ok post={post!r}")
+            v16.enable(warmup=1)
+            expect_eq(v16.is_enabled(), False, f"{mode} enable stayed closed after watcher panic")
+            def h(x): return x + 2
+            expect_eq(h(5), 7, f"{mode} h(5) after failed re-enable")
+            hi = v16.inspect(h)
+            expect_eq(hi["compiled"], False, f"{mode} h.compiled={hi!r}")
+            expect_eq(hi["native_ok_returns"], 0, f"{mode} h.native_ok_returns={hi!r}")
+            expect_eq(hi["vectorcall_bound"], False, f"{mode} h.vectorcall_bound={hi!r}")
+        """)
+        for mode in ("dict", "func"):
+            proc = subprocess.run(
+                [sys.executable, "-c", script, _V16.__name__, mode],
+                env={**os.environ, "V16": "0"},
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=20,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"watcher panic mode={mode} stdout={proc.stdout!r} stderr={proc.stderr!r}",
             )
 
     def test_blocked_global_recovers_post_toggle(self) -> None:

@@ -95,7 +95,8 @@ fn _v16(m: &Bound<'_, PyModule>) -> PyResult<()> {
         dispatch::compiled_units, dispatch::top_bailouts, dispatch::memory_report,
         dispatch::set_compile_fuel, dispatch::set_max_code_bytes, dispatch::set_allocator_mode,
         dispatch::set_deopt_every,
-        enable_crash_diagnostics, trigger_ffi_panic, _test_resume_frame,
+        enable_crash_diagnostics, trigger_ffi_panic, dispatch::_test_arm_watcher_panic,
+        _test_resume_frame,
     );
     m.add("DEOPT_NULL", island::DEOPT_NULL)?;
     m.add("DEOPT_I64", island::DEOPT_I64)?;
