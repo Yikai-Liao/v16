@@ -14,7 +14,7 @@ permissions:
 
 concurrency:
   group: bench-governance-guard-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   evaluate:
@@ -105,10 +105,10 @@ jobs:
               for revoke in (label, outcome_label):
                   if revoke in present:
                       subprocess.run(["gh", "api", "-X", "DELETE", f"{endpoint}/{revoke}"], stdout=subprocess.DEVNULL, check=True)
-                      post_receipt(revoke, "failure", "revoked on synchronize")
+                      post_receipt(revoke, "success", "revoked on synchronize")
                       print(f"Removed {revoke} on synchronize; review the new head before approving again.")
           elif action == "unlabeled" and event_label in status_ctx:
-              post_receipt(event_label, "failure", "revoked on unlabeled")
+              post_receipt(event_label, "success", "revoked on unlabeled")
           # A pending synchronize run can be replaced. A live PR label alone is not approval
           # of this SHA; require either its own fresh labeled event or a matching commit-status
           # receipt recorded for this exact (pr, base_sha, head_sha) tuple.

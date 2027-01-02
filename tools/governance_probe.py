@@ -37,8 +37,10 @@ def _run_workflow(
         if "main" not in ci_trigger["branches"] or action not in ci_trigger["types"]:
             raise AssertionError(f"missing ci-ok trigger: main/{action}")
     concurrency = workflow["concurrency"]
-    if concurrency["cancel-in-progress"] != "true" or concurrency["group"] != "bench-governance-guard-${{ github.event.pull_request.number }}":
-        raise AssertionError("revocation must supersede an in-flight approval for the same PR")
+    if concurrency["cancel-in-progress"] != "false" or concurrency["group"] != "bench-governance-guard-${{ github.event.pull_request.number }}":
+        raise AssertionError("per-PR governance events must serialize so overlapping approvals keep receipts while revocations run")
+    if workflow["permissions"].get("statuses") != "write":
+        raise AssertionError("governance workflow requires statuses: write for SHA-bound approval receipts")
     job = workflow["jobs"]["evaluate"]
     step, = job["steps"]
     if job["name"] != "bench-governance-guard" or any(
