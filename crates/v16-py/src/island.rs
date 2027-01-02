@@ -71,6 +71,7 @@ abi_struct! {
     pub struct SlotDescrInfo {
         pub kind: u32,
         pub tp_version: u32,
+        pub dk_version: u32,
         pub offset: usize,
         pub flags: u32,
     }
@@ -78,6 +79,9 @@ abi_struct! {
 
 pub const SLOT_KIND_OBJECT_EX: u32 = 1;
 pub const SLOT_KIND_OBJECT: u32 = 2;
+pub const SLOT_KIND_INLINE_DICT: u32 = 3;
+pub const SLOT_KIND_METHOD: u32 = 4;
+pub const SLOT_KIND_PROPERTY: u32 = 5;
 pub const SLOT_FLAG_READONLY: u32 = 1;
 
 pub const DEOPT_NULL: u8 = 0;
@@ -278,7 +282,13 @@ unsafe extern "C" {
     fn v16_watch_dict(wid: c_int, d: *mut PyObj) -> c_int;
     fn v16_watch_type(wid: c_int, tp: *mut PyObj) -> c_int;
     fn v16_slotted_type_check(tp: *mut PyObj, ver: *mut u32, init_out: *mut *mut PyObj) -> c_int;
-    fn v16_slot_descr_info(tp: *mut PyObj, name: *mut PyObj, out: *mut SlotDescrInfo) -> c_int;
+    fn v16_slot_descr_info(
+        tp: *mut PyObj,
+        name: *mut PyObj,
+        is_store: c_int,
+        out: *mut SlotDescrInfo,
+        fn_out: *mut *mut PyObj,
+    ) -> c_int;
     fn v16_dict_key_ascii(k: *mut PyObj, p: *mut *const u8, n: *mut usize) -> u32;
     fn v16_dict_lookup(d: *mut PyObj, k: *mut PyObj, out: *mut *mut PyObj) -> c_int;
     fn v16_collect_live_functions(g: *mut PyObj) -> *mut PyObj;
@@ -1015,9 +1025,28 @@ pub fn slotted_type_check<'py>(py: Python<'py>, tp: *mut PyObj) -> Option<Slotte
 }
 
 #[inline]
-pub fn slot_descr_info(tp: *mut PyObj, name: *mut PyObj) -> Option<SlotDescrInfo> {
+pub fn slot_descr_info<'py>(
+    py: Python<'py>,
+    tp: *mut PyObj,
+    name: *mut PyObj,
+    is_store: bool,
+) -> Option<(SlotDescrInfo, Option<Bound<'py, PyAny>>)> {
     assert_unlocked();
     let mut out = MaybeUninit::<SlotDescrInfo>::zeroed();
-    // SAFETY: `v16_slot_descr_info` validates live exact type and exact str name, initializing `out` on return 1.
-    unsafe { (v16_slot_descr_info(tp, name, out.as_mut_ptr()) == 1).then(|| out.assume_init()) }
+    let mut fn_ptr = ptr::null_mut();
+    // SAFETY: `v16_slot_descr_info` validates live exact type and exact str name, initializing
+    // `out` and transferring an owned ref into `fn_ptr` (when non-null) on return 1.
+    unsafe {
+        if v16_slot_descr_info(
+            tp,
+            name,
+            c_int::from(is_store),
+            out.as_mut_ptr(),
+            &mut fn_ptr,
+        ) == 0
+        {
+            return None;
+        }
+        Some((out.assume_init(), Bound::from_owned_ptr_or_opt(py, fn_ptr)))
+    }
 }

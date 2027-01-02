@@ -118,13 +118,17 @@ typedef struct V16JitRuntime {
 #define V16_KEY_ASCII           1u
 #define V16_KEY_NON_ASCII_EXACT 2u
 
-#define V16_SLOT_KIND_INVALID   0u
-#define V16_SLOT_KIND_OBJECT_EX 1u
-#define V16_SLOT_KIND_OBJECT    2u
+#define V16_SLOT_KIND_INVALID     0u
+#define V16_SLOT_KIND_OBJECT_EX   1u
+#define V16_SLOT_KIND_OBJECT      2u
+#define V16_SLOT_KIND_INLINE_DICT 3u
+#define V16_SLOT_KIND_METHOD      4u
+#define V16_SLOT_KIND_PROPERTY    5u
 
 typedef struct V16SlotDescrInfo {
     uint32_t kind;
     uint32_t tp_version;
+    uint32_t dk_version;
     size_t   offset;
     uint32_t flags;
 } V16SlotDescrInfo;
@@ -169,7 +173,9 @@ int v16_register_watchers(
 int v16_watch_dict(int watcher_id, PyObject *dict);
 int v16_watch_type(int watcher_id, PyObject *type);
 int v16_slotted_type_check(PyObject *tp_obj, uint32_t *tp_version_out, PyObject **init_out);
-int v16_slot_descr_info(PyObject *tp_obj, PyObject *name, V16SlotDescrInfo *out);
+int v16_slot_descr_info(
+    PyObject *tp_obj, PyObject *name, int is_store, V16SlotDescrInfo *out, PyObject **fn_out
+);
 uint32_t v16_dict_key_ascii(PyObject *key, const uint8_t **ptr, size_t *len);
 int v16_dict_lookup(PyObject *dict, PyObject *key, PyObject **out);
 PyObject *v16_collect_live_functions(PyObject *caller_globals);

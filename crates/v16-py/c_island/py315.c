@@ -15,6 +15,7 @@
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #include <internal/pycore_ceval.h>
 #include <internal/pycore_code.h>
+#include <internal/pycore_descrobject.h>
 #include <internal/pycore_dict.h>
 #include <internal/pycore_interp_structs.h>
 #include <internal/pycore_interpframe.h>
@@ -146,7 +147,8 @@ uint64_t v16_abi_layout_hash(void) {
         ABI_F(V16DeoptSlot, b), ABI_F(V16DeoptSlot, c),
         ABI_S(V16SlotDescrInfo),
         ABI_F(V16SlotDescrInfo, kind), ABI_F(V16SlotDescrInfo, tp_version),
-        ABI_F(V16SlotDescrInfo, offset), ABI_F(V16SlotDescrInfo, flags),
+        ABI_F(V16SlotDescrInfo, dk_version), ABI_F(V16SlotDescrInfo, offset),
+        ABI_F(V16SlotDescrInfo, flags),
     };
     uint64_t h = UINT64_C(0xcbf29ce484222325);
     for (size_t i = 0; i < sizeof(kPairs) / sizeof(kPairs[0]); ++i)
@@ -816,8 +818,36 @@ int v16_slotted_type_check(PyObject *tp_obj, uint32_t *tp_version_out, PyObject 
     return 1;
 }
 
-int v16_slot_descr_info(PyObject *tp_obj, PyObject *name, V16SlotDescrInfo *out) {
+static int inline_dict_info(PyTypeObject *tp, PyObject *name, uint32_t tp_ver, V16SlotDescrInfo *out) {
+    const unsigned long req = Py_TPFLAGS_HEAPTYPE | Py_TPFLAGS_MANAGED_DICT | Py_TPFLAGS_INLINE_VALUES;
+    if ((tp->tp_flags & req) != req || !PyUnicode_CHECK_INTERNED(name)) return 0;
+    uint32_t dk_ver = 0u;
+    Py_ssize_t idx = -1;
+    const PyHeapTypeObject *ht = (const PyHeapTypeObject *)tp;
+#ifdef Py_GIL_DISABLED
+    PyDictKeysObject *keys = (PyDictKeysObject *)_Py_atomic_load_ptr_acquire((const void *)&ht->ht_cached_keys);
+#else
+    PyDictKeysObject *keys = ht->ht_cached_keys;
+#endif
+    if (keys != NULL && DK_IS_UNICODE(keys)) {
+        idx = _PyDictKeys_StringLookupAndVersion(keys, name, &dk_ver);
+        if (idx == DKIX_ERROR) return 0;
+    }
+    *out = (V16SlotDescrInfo){
+        .kind = V16_SLOT_KIND_INLINE_DICT,
+        .tp_version = tp_ver,
+        .dk_version = dk_ver,
+        .offset = idx >= 0 ? (size_t)idx : 0u,
+        .flags = 0u,
+    };
+    return 1;
+}
+
+int v16_slot_descr_info(
+    PyObject *tp_obj, PyObject *name, int is_store, V16SlotDescrInfo *out, PyObject **fn_out
+) {
     if (out != NULL) *out = (V16SlotDescrInfo){0};
+    if (fn_out != NULL) *fn_out = NULL;
     if (out == NULL || tp_obj == NULL || name == NULL || !PyType_Check(tp_obj) ||
         !PyUnicode_CheckExact(name)) {
         return 0;
@@ -828,45 +858,73 @@ int v16_slot_descr_info(PyObject *tp_obj, PyObject *name, V16SlotDescrInfo *out)
         tp->tp_setattro != PyObject_GenericSetAttr) {
         return 0;
     }
-    PyObject *descr = _PyType_LookupRef(tp, name);
-    if (descr == NULL) return 0;
-    if (!Py_IS_TYPE(descr, &PyMemberDescr_Type)) {
-        Py_DECREF(descr);
-        return 0;
-    }
-    const PyMemberDescrObject *md = (const PyMemberDescrObject *)descr;
-    const PyMemberDef *mdef = md->d_member;
-    if (mdef == NULL || !PyType_IsSubtype(tp, PyDescr_TYPE(descr))) {
-        Py_DECREF(descr);
-        return 0;
-    }
-    const int flags = mdef->flags;
-    if ((flags & (Py_AUDIT_READ | Py_RELATIVE_OFFSET | _Py_AFTER_ITEMS)) != 0 ||
-        mdef->offset < (Py_ssize_t)sizeof(PyObject) ||
-        (size_t)mdef->offset + sizeof(PyObject *) > (size_t)tp->tp_basicsize) {
-        Py_DECREF(descr);
-        return 0;
-    }
-    uint32_t kind = V16_SLOT_KIND_INVALID;
-    if (mdef->type == Py_T_OBJECT_EX) kind = V16_SLOT_KIND_OBJECT_EX;
-    else if (mdef->type == _Py_T_OBJECT) kind = V16_SLOT_KIND_OBJECT;
-    if (kind == V16_SLOT_KIND_INVALID) {
-        Py_DECREF(descr);
-        return 0;
-    }
     const uint32_t ver = read_type_version(tp);
-    if (ver == 0u) {
+    if (ver == 0u) return 0;
+    PyObject *descr = _PyType_LookupRef(tp, name);
+    if (descr == NULL) return inline_dict_info(tp, name, ver, out);
+    if (Py_IS_TYPE(descr, &PyMemberDescr_Type)) {
+        const PyMemberDescrObject *md = (const PyMemberDescrObject *)descr;
+        const PyMemberDef *mdef = md->d_member;
+        if (mdef == NULL || !PyType_IsSubtype(tp, PyDescr_TYPE(descr))) {
+            Py_DECREF(descr);
+            return 0;
+        }
+        const int flags = mdef->flags;
+        if ((flags & (Py_AUDIT_READ | Py_RELATIVE_OFFSET | _Py_AFTER_ITEMS)) != 0 ||
+            mdef->offset < (Py_ssize_t)sizeof(PyObject) ||
+            (size_t)mdef->offset + sizeof(PyObject *) > (size_t)tp->tp_basicsize) {
+            Py_DECREF(descr);
+            return 0;
+        }
+        uint32_t kind = V16_SLOT_KIND_INVALID;
+        if (mdef->type == Py_T_OBJECT_EX) kind = V16_SLOT_KIND_OBJECT_EX;
+        else if (mdef->type == _Py_T_OBJECT) kind = V16_SLOT_KIND_OBJECT;
+        if (kind == V16_SLOT_KIND_INVALID) {
+            Py_DECREF(descr);
+            return 0;
+        }
+        *out = (V16SlotDescrInfo){
+            .kind = kind,
+            .tp_version = ver,
+            .dk_version = 0u,
+            .offset = (size_t)mdef->offset,
+            .flags = (uint32_t)flags,
+        };
         Py_DECREF(descr);
-        return 0;
+        return 1;
     }
-    *out = (V16SlotDescrInfo){
-        .kind = kind,
-        .tp_version = ver,
-        .offset = (size_t)mdef->offset,
-        .flags = (uint32_t)flags,
-    };
+    if (Py_IS_TYPE(descr, &PyProperty_Type)) {
+        const _PyPropertyObject *prop = (const _PyPropertyObject *)descr;
+        PyObject *acc = is_store ? prop->prop_set : prop->prop_get;
+        if (acc == NULL || !Py_IS_TYPE(acc, &PyFunction_Type)) {
+            Py_DECREF(descr);
+            return 0;
+        }
+        *out = (V16SlotDescrInfo){
+            .kind = V16_SLOT_KIND_PROPERTY,
+            .tp_version = ver,
+        };
+        if (fn_out != NULL) *fn_out = Py_NewRef(acc);
+        Py_DECREF(descr);
+        return 1;
+    }
+    if (Py_IS_TYPE(descr, &PyFunction_Type)) {
+        if (is_store) {
+            Py_DECREF(descr);
+            return inline_dict_info(tp, name, ver, out);
+        }
+        *out = (V16SlotDescrInfo){
+            .kind = V16_SLOT_KIND_METHOD,
+            .tp_version = ver,
+        };
+        if (fn_out != NULL) *fn_out = descr;
+        else Py_DECREF(descr);
+        return 1;
+    }
+    const int is_data = PyDescr_IsData(descr);
     Py_DECREF(descr);
-    return 1;
+    if (is_store && !is_data) return inline_dict_info(tp, name, ver, out);
+    return 0;
 }
 
 uint32_t v16_dict_key_ascii(PyObject *key, const uint8_t **ptr, size_t *len) {

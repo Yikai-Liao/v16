@@ -158,6 +158,7 @@ enum Slot<T> {
     RangeObj(T, T, Step<T>),
     RangeIter(T, T, Step<T>),
     VirtRef(VirtId),
+    BoundMethod(VirtId, *mut PyObj),
     Static(StaticSlot),
 }
 
@@ -173,6 +174,7 @@ impl<T: Copy> Slot<T> {
             | Self::RangeObj(..)
             | Self::RangeIter(..)
             | Self::VirtRef(_)
+            | Self::BoundMethod(..)
             | Self::Static(_) => Err(LiftErr::UnsupportedArgTypes("expected scalar value".into())),
         }
     }
@@ -188,6 +190,7 @@ impl<T: Copy> Slot<T> {
             Self::RangeObj(a, b, s) => Slot::RangeObj(f(a), f(b), ms(s, &mut f)),
             Self::RangeIter(a, b, s) => Slot::RangeIter(f(a), f(b), ms(s, &mut f)),
             Self::VirtRef(vid) => Slot::VirtRef(vid),
+            Self::BoundMethod(vid, func) => Slot::BoundMethod(vid, func),
             Self::Static(s) => Slot::Static(s),
         }
     }
@@ -195,6 +198,7 @@ impl<T: Copy> Slot<T> {
     fn remap_virt(self, id_map: &BTreeMap<VirtId, VirtId>) -> Self {
         match self {
             Self::VirtRef(old) => Self::VirtRef(id_map[&old]),
+            Self::BoundMethod(old, func) => Self::BoundMethod(id_map[&old], func),
             other @ (Self::Val(_)
             | Self::Tuple(_)
             | Self::RangeObj(..)
@@ -213,16 +217,22 @@ impl<T: Copy> Slot<T> {
                     out.push(c);
                 }
             }
-            Self::VirtRef(_) | Self::Static(_) => {}
+            Self::VirtRef(_) | Self::BoundMethod(..) | Self::Static(_) => {}
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum FieldKey {
+    SlotOff(usize),
+    DictKey(*mut PyObj),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct VirtObj<T> {
     tp: *mut PyObj,
     tp_ver: u32,
-    fields: BTreeMap<usize, Slot<T>>,
+    fields: BTreeMap<FieldKey, Slot<T>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -291,7 +301,14 @@ impl<T: Copy> Frame<T> {
             map: &mut BTreeMap<VirtId, VirtId>,
             next: &mut u32,
         ) {
-            let Slot::VirtRef(old) = *slot else { return };
+            let old = match *slot {
+                Slot::VirtRef(old) | Slot::BoundMethod(old, _) => old,
+                Slot::Val(_)
+                | Slot::Tuple(_)
+                | Slot::RangeObj(..)
+                | Slot::RangeIter(..)
+                | Slot::Static(_) => return,
+            };
             if map.contains_key(&old) {
                 return;
             }
@@ -446,6 +463,7 @@ struct LiftCtx<'a, 'py> {
     states_per_pc: Vec<usize>,
     worklist: VecDeque<(usize, FrameShape, BlockId)>,
     watched_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
+    pinned_refs: Vec<pyo3::Bound<'py, PyAny>>,
     next_virt_id: u32,
     ret_kind: Option<RetKind>,
 }
@@ -820,10 +838,12 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
 
     fn exec_load_attr(
         &mut self,
+        bb: &mut BlockId,
         meta: &CodeMeta<'py>,
         name_idx: u32,
         load_method: bool,
         frame: &mut Frame<ValueId>,
+        depth: usize,
     ) -> Result<(), LiftErr> {
         let name = meta.name_at(name_idx).ok_or_else(|| s_err("attr OOB"))?;
         let slot = match frame.pop_slot("LOAD_ATTR underflow")? {
@@ -857,29 +877,62 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                 StackSlot::Static(StaticSlot::FloatFromHex)
             }
             StackSlot::VirtRef(vid) => {
-                let obj = frame
-                    .virt_objs
-                    .get(&vid)
-                    .ok_or_else(|| s_err("dangling virtual object"))?;
-                let (tp, tp_ver) = (obj.tp, obj.tp_ver);
+                let (tp, tp_ver) = {
+                    let obj = frame
+                        .virt_objs
+                        .get(&vid)
+                        .ok_or_else(|| s_err("dangling virtual object"))?;
+                    (obj.tp, obj.tp_ver)
+                };
                 self.watch_type_epoch(tp)?;
-                let descr = island::slot_descr_info(tp, name)
-                    .filter(|d| d.tp_version == tp_ver)
-                    .ok_or_else(|| s_err("unsupported slotted LOAD_ATTR"))?;
-                if let Some(val) = obj.fields.get(&descr.offset) {
-                    val.clone()
-                } else if descr.kind == island::SLOT_KIND_OBJECT {
-                    StackSlot::Static(StaticSlot::NoneConst)
-                } else if descr.kind == island::SLOT_KIND_OBJECT_EX {
-                    return Err(s_err("unset slot attribute"));
-                } else {
-                    return Err(s_err("unsupported slot kind"));
+                let (descr, fn_opt) = island::slot_descr_info(self.py, tp, name, false)
+                    .filter(|(d, _)| d.tp_version == tp_ver)
+                    .ok_or_else(|| s_err("unsupported virtual LOAD_ATTR"))?;
+                match descr.kind {
+                    island::SLOT_KIND_OBJECT_EX | island::SLOT_KIND_OBJECT => {
+                        let key = FieldKey::SlotOff(descr.offset);
+                        if let Some(val) = frame.virt_objs[&vid].fields.get(&key) {
+                            val.clone()
+                        } else if descr.kind == island::SLOT_KIND_OBJECT {
+                            StackSlot::Static(StaticSlot::NoneConst)
+                        } else {
+                            return Err(s_err("unset slot attribute"));
+                        }
+                    }
+                    island::SLOT_KIND_INLINE_DICT => frame.virt_objs[&vid]
+                        .fields
+                        .get(&FieldKey::DictKey(name))
+                        .cloned()
+                        .ok_or_else(|| s_err("unset instance attribute"))?,
+                    island::SLOT_KIND_METHOD => {
+                        if let Some(val) = frame.virt_objs[&vid]
+                            .fields
+                            .get(&FieldKey::DictKey(name))
+                            .cloned()
+                        {
+                            val
+                        } else {
+                            let func = fn_opt.ok_or_else(|| s_err("missing method func"))?;
+                            let fptr = func.as_ptr();
+                            self.pinned_refs.push(func);
+                            StackSlot::BoundMethod(vid, fptr)
+                        }
+                    }
+                    island::SLOT_KIND_PROPERTY => {
+                        let getter = fn_opt.ok_or_else(|| s_err("missing property getter"))?;
+                        let gptr = getter.as_ptr();
+                        self.pinned_refs.push(getter);
+                        let call = (vid, depth + 1, false);
+                        self.inline_py_method(bb, gptr, call, &[], frame)?
+                    }
+                    _ => return Err(s_err("unsupported attr kind")),
                 }
             }
             StackSlot::Val(_)
             | StackSlot::Tuple(_)
             | StackSlot::RangeObj(..)
             | StackSlot::RangeIter(..)
+            | StackSlot::BoundMethod(..)
             | StackSlot::Static(_) => return Err(s_err("LOAD_ATTR non-math")),
         };
         frame.push_with_null(slot, load_method);
@@ -888,9 +941,11 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
 
     fn exec_store_attr(
         &mut self,
+        bb: &mut BlockId,
         meta: &CodeMeta<'py>,
         name_idx: u32,
         frame: &mut Frame<ValueId>,
+        depth: usize,
     ) -> Result<(), LiftErr> {
         let name = meta.name_at(name_idx).ok_or_else(|| s_err("attr OOB"))?;
         let target = frame.pop_slot("STORE_ATTR target underflow")?;
@@ -906,150 +961,174 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             (obj.tp, obj.tp_ver)
         };
         self.watch_type_epoch(tp)?;
-        let descr = island::slot_descr_info(tp, name)
-            .filter(|d| d.tp_version == tp_ver && (d.flags & island::SLOT_FLAG_READONLY) == 0)
-            .ok_or_else(|| s_err("unsupported slotted STORE_ATTR"))?;
-        frame
-            .virt_objs
-            .get_mut(&vid)
-            .expect("virt obj")
-            .fields
-            .insert(descr.offset, val);
-        Ok(())
+        let (descr, fn_opt) = island::slot_descr_info(self.py, tp, name, true)
+            .filter(|(d, _)| d.tp_version == tp_ver && (d.flags & island::SLOT_FLAG_READONLY) == 0)
+            .ok_or_else(|| s_err("unsupported virtual STORE_ATTR"))?;
+        match descr.kind {
+            island::SLOT_KIND_OBJECT_EX | island::SLOT_KIND_OBJECT => {
+                frame
+                    .virt_objs
+                    .get_mut(&vid)
+                    .expect("virt obj")
+                    .fields
+                    .insert(FieldKey::SlotOff(descr.offset), val);
+                Ok(())
+            }
+            island::SLOT_KIND_INLINE_DICT => {
+                frame
+                    .virt_objs
+                    .get_mut(&vid)
+                    .expect("virt obj")
+                    .fields
+                    .insert(FieldKey::DictKey(name), val);
+                Ok(())
+            }
+            island::SLOT_KIND_PROPERTY => {
+                let setter = fn_opt.ok_or_else(|| s_err("missing property setter"))?;
+                let sptr = setter.as_ptr();
+                self.pinned_refs.push(setter);
+                let call = (vid, depth + 1, true);
+                let _ = self.inline_py_method(bb, sptr, call, &[val], frame)?;
+                Ok(())
+            }
+            _ => Err(s_err("unsupported STORE_ATTR kind")),
+        }
     }
 
-    fn inline_slot_init(
+    fn inline_py_method(
         &mut self,
         bb: &mut BlockId,
-        init_fn: *mut PyObj,
-        self_vid: VirtId,
+        fn_ptr: *mut PyObj,
+        call: (VirtId, usize, bool),
         raw_args: &[StackSlot],
         caller: &mut Frame<ValueId>,
-        depth: usize,
-    ) -> Result<(), LiftErr> {
+    ) -> Result<StackSlot, LiftErr> {
         use CanonicalOp as Op;
+        let (self_vid, depth, expect_none) = call;
         if depth >= 4 {
-            return Err(LiftErr::BudgetExhausted("slot init inline depth"));
+            return Err(LiftErr::BudgetExhausted("virtual method inline depth"));
         }
-        self.watch_fn_epoch(init_fn)?;
-        let fi = island::fn_info(self.py, init_fn)
+        self.watch_fn_epoch(fn_ptr)?;
+        let fi = island::fn_info(self.py, fn_ptr)
             .filter(|i| i.is_plain && i.has_exception_table == 0)
-            .ok_or_else(|| s_err("non-plain slot __init__"))?;
-        let meta = fi
+            .ok_or_else(|| s_err("non-plain virtual method"))?;
+        let code = fi
             .code
-            .as_ref()
-            .and_then(|c| island::code_meta(self.py, c.as_ptr()))
+            .clone()
+            .ok_or_else(|| s_err("missing virtual method code"))?;
+        let meta = island::code_meta(self.py, code.as_ptr())
             .filter(|m| m.is_plain_scalar_sig() && m.argcount() == 1 + raw_args.len())
-            .ok_or_else(|| s_err("unsupported slot __init__ signature"))?;
+            .ok_or_else(|| s_err("unsupported virtual method signature"))?;
+        self.pinned_refs.push(code);
         let mut locals = vec![None; meta.nlocals()];
         locals[0] = Some(StackSlot::VirtRef(self_vid));
         for (i, arg) in raw_args.iter().enumerate() {
             locals[i + 1] = Some(arg.clone());
         }
-        let mut init_frame = Frame {
+        let mut callee = Frame {
             locals,
             stack: Vec::new(),
             virt_objs: std::mem::take(&mut caller.virt_objs),
         };
-        let mut returned_none = false;
+        let mut ret_slot = None;
         for item in meta.decode() {
             let ins = item.map_err(s_err)?;
             match ins.op {
                 Op::Nop => {}
-                Op::LoadFast(i) => init_frame.stack.push(init_frame.load_local_slot(i)?),
+                Op::LoadFast(i) => callee.stack.push(callee.load_local_slot(i)?),
                 Op::LoadFastPair(a, b) => {
-                    init_frame.stack.push(init_frame.load_local_slot(a)?);
-                    init_frame.stack.push(init_frame.load_local_slot(b)?);
+                    callee.stack.push(callee.load_local_slot(a)?);
+                    callee.stack.push(callee.load_local_slot(b)?);
                 }
                 Op::StoreFast(i) => {
-                    let s = init_frame.pop_slot("init STORE_FAST underflow")?;
-                    init_frame.store_local_slot(i, s)?;
+                    let s = callee.pop_slot("init STORE_FAST underflow")?;
+                    callee.store_local_slot(i, s)?;
                 }
                 Op::StoreFastPair(a, b) => {
-                    let s1 = init_frame.pop_slot("init STORE_FAST_PAIR underflow")?;
-                    let s2 = init_frame.pop_slot("init STORE_FAST_PAIR underflow")?;
-                    init_frame.store_local_slot(a, s1)?;
-                    init_frame.store_local_slot(b, s2)?;
+                    let s1 = callee.pop_slot("init STORE_FAST_PAIR underflow")?;
+                    let s2 = callee.pop_slot("init STORE_FAST_PAIR underflow")?;
+                    callee.store_local_slot(a, s1)?;
+                    callee.store_local_slot(b, s2)?;
                 }
                 Op::StoreLoadFast(st, ld) => {
-                    let s = init_frame.pop_slot("init STORE_LOAD_FAST underflow")?;
-                    init_frame.store_local_slot(st, s)?;
-                    init_frame.stack.push(init_frame.load_local_slot(ld)?);
+                    let s = callee.pop_slot("init STORE_LOAD_FAST underflow")?;
+                    callee.store_local_slot(st, s)?;
+                    callee.stack.push(callee.load_local_slot(ld)?);
                 }
-                Op::LoadConst(idx) => {
-                    self.push_py_const(*bb, meta.const_at(idx), &mut init_frame)?
-                }
+                Op::LoadConst(idx) => self.push_py_const(*bb, meta.const_at(idx), &mut callee)?,
                 Op::LoadSmallInt(i) => {
                     let s = self.scalar_slot(*bb, PyScalar::I64(i));
-                    init_frame.stack.push(s);
+                    callee.stack.push(s);
                 }
-                Op::LoadObject(obj) => self.push_py_const(*bb, Some(obj), &mut init_frame)?,
-                Op::LoadAttr(ni, lm) => self.exec_load_attr(&meta, ni, lm, &mut init_frame)?,
-                Op::StoreAttr(ni) => self.exec_store_attr(&meta, ni, &mut init_frame)?,
+                Op::LoadObject(obj) => self.push_py_const(*bb, Some(obj), &mut callee)?,
+                Op::LoadAttr(ni, lm) => {
+                    self.exec_load_attr(bb, &meta, ni, lm, &mut callee, depth)?
+                }
+                Op::StoreAttr(ni) => self.exec_store_attr(bb, &meta, ni, &mut callee, depth)?,
                 Op::BinaryOp(op) => {
-                    let (rhs, lhs) = (init_frame.pop_val()?, init_frame.pop_val()?);
+                    let (rhs, lhs) = (callee.pop_val()?, callee.pop_val()?);
                     let res = self.emit_binop(bb, op, lhs, rhs)?;
-                    init_frame.push_val(res);
+                    callee.push_val(res);
                 }
                 Op::UnaryNeg => {
-                    let v = init_frame.pop_val()?;
+                    let v = callee.pop_val()?;
                     let arg = if self.val_ty(v) == ValType::Bool {
                         self.coerce_i64(*bb, v)
                     } else {
                         v
                     };
-                    init_frame.push_val(self.graph.unary(*bb, UnaryOp::Neg, arg));
+                    callee.push_val(self.graph.unary(*bb, UnaryOp::Neg, arg));
                 }
                 Op::UnaryInvert => {
-                    let v = init_frame.pop_val()?;
+                    let v = callee.pop_val()?;
                     if self.val_ty(v) == ValType::F64 {
                         return Err(LiftErr::UnsupportedArgTypes("invert float".into()));
                     }
                     let i = self.coerce_i64(*bb, v);
-                    init_frame.push_val(self.graph.unary(*bb, UnaryOp::BitNot, i));
+                    callee.push_val(self.graph.unary(*bb, UnaryOp::BitNot, i));
                 }
                 Op::UnaryNot => {
-                    let v = init_frame.pop_val()?;
-                    init_frame.push_val(self.cmp_zero(*bb, CmpPred::Eq, v));
+                    let v = callee.pop_val()?;
+                    callee.push_val(self.cmp_zero(*bb, CmpPred::Eq, v));
                 }
                 Op::CompareOp(pred) => {
-                    let (rhs, lhs) = (init_frame.pop_val()?, init_frame.pop_val()?);
+                    let (rhs, lhs) = (callee.pop_val()?, callee.pop_val()?);
                     let res = self.emit_cmp(bb, pred, lhs, rhs);
-                    init_frame.push_val(res);
+                    callee.push_val(res);
                 }
                 Op::ToBool => {
-                    let v = init_frame.pop_val()?;
-                    init_frame.push_val(self.coerce_bool(*bb, v));
+                    let v = callee.pop_val()?;
+                    callee.push_val(self.coerce_bool(*bb, v));
                 }
                 Op::Copy(d) => {
-                    let idx = init_frame.stack_idx(d, "COPY OOB")?;
-                    init_frame.stack.push(init_frame.stack[idx].clone());
+                    let idx = callee.stack_idx(d, "COPY OOB")?;
+                    callee.stack.push(callee.stack[idx].clone());
                 }
                 Op::Swap(d) => {
-                    let idx = init_frame.stack_idx(d, "SWAP OOB")?;
-                    let top = init_frame.stack.len() - 1;
-                    init_frame.stack.swap(top, idx);
+                    let idx = callee.stack_idx(d, "SWAP OOB")?;
+                    let top = callee.stack.len() - 1;
+                    callee.stack.swap(top, idx);
                 }
                 Op::PopTop => {
-                    init_frame.pop_slot("stack underflow")?;
+                    callee.pop_slot("stack underflow")?;
                 }
                 Op::BuildTuple(n) if n >= 2 => {
-                    let mut elems: Vec<ValueId> = (0..n)
-                        .map(|_| init_frame.pop_val())
-                        .collect::<Result<_, _>>()?;
+                    let mut elems: Vec<ValueId> =
+                        (0..n).map(|_| callee.pop_val()).collect::<Result<_, _>>()?;
                     elems.reverse();
-                    init_frame
+                    callee
                         .stack
                         .push(StackSlot::Tuple(elems.into_boxed_slice()));
                 }
+                Op::Call(argc) => self.emit_call(bb, argc, &mut callee, depth + 1)?,
                 Op::ReturnValue => {
-                    let ret = init_frame.pop_slot("init RETURN_VALUE underflow")?;
-                    if !init_frame.stack.is_empty()
-                        || ret != StackSlot::Static(StaticSlot::NoneConst)
+                    let ret = callee.pop_slot("method RETURN_VALUE underflow")?;
+                    if !callee.stack.is_empty()
+                        || (expect_none && ret != StackSlot::Static(StaticSlot::NoneConst))
                     {
-                        return Err(s_err("slot __init__ must return None"));
+                        return Err(s_err("invalid virtual method return"));
                     }
-                    returned_none = true;
+                    ret_slot = Some(ret);
                     break;
                 }
                 Op::LoadGlobal(..)
@@ -1060,16 +1139,13 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                 | Op::ForIter(_)
                 | Op::PopIter
                 | Op::PushNull
-                | Op::Call(_)
                 | Op::BuildTuple(_)
-                | Op::Unsupported(_) => return Err(s_err("unsupported op in slot __init__")),
+                | Op::Unsupported(_) => return Err(s_err("unsupported op in virtual method")),
             }
         }
-        if !returned_none {
-            return Err(s_err("slot __init__ fell off end"));
-        }
-        caller.virt_objs = init_frame.virt_objs;
-        Ok(())
+        let ret = ret_slot.ok_or_else(|| s_err("virtual method fell off end"))?;
+        caller.virt_objs = callee.virt_objs;
+        Ok(ret)
     }
 
     fn emit_call(
@@ -1077,6 +1153,7 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         bb: &mut BlockId,
         argc: u32,
         frame: &mut Frame<ValueId>,
+        depth: usize,
     ) -> Result<(), LiftErr> {
         let mut raw_args: Vec<_> = (0..argc)
             .map(|_| frame.pop_slot("call arg underflow"))
@@ -1089,6 +1166,11 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             frame.stack.pop_if(|s| *s == StackSlot::NULL);
             top
         };
+        if let StackSlot::BoundMethod(vid, fn_ptr) = callee {
+            let ret = self.inline_py_method(bb, fn_ptr, (vid, depth, false), &raw_args, frame)?;
+            frame.stack.push(ret);
+            return Ok(());
+        }
         let StackSlot::Static(target) = callee else {
             return Err(s_err("unsupported call target or arity"));
         };
@@ -1109,7 +1191,10 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                 None if raw_args.is_empty() => {}
                 None => return Err(s_err("object.__init__ takes no arguments")),
                 Some(init_bound) => {
-                    self.inline_slot_init(bb, init_bound.as_ptr(), vid, &raw_args, frame, 0)?;
+                    let iptr = init_bound.as_ptr();
+                    self.pinned_refs.push(init_bound);
+                    let _ =
+                        self.inline_py_method(bb, iptr, (vid, depth, true), &raw_args, frame)?;
                 }
             }
             frame.stack.push(StackSlot::VirtRef(vid));
@@ -1271,10 +1356,10 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                     frame.push_with_null(gs, push_null);
                 }
                 Op::LoadAttr(name_idx, load_method) => {
-                    self.exec_load_attr(self.meta, name_idx, load_method, &mut frame)?;
+                    self.exec_load_attr(&mut bb, self.meta, name_idx, load_method, &mut frame, 0)?;
                 }
                 Op::StoreAttr(name_idx) => {
-                    self.exec_store_attr(self.meta, name_idx, &mut frame)?;
+                    self.exec_store_attr(&mut bb, self.meta, name_idx, &mut frame, 0)?;
                 }
                 Op::BinaryOp(op) => {
                     let (rhs, lhs) = (frame.pop_val()?, frame.pop_val()?);
@@ -1408,7 +1493,7 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                     let (idx, top) = (frame.stack_idx(d, "SWAP OOB")?, frame.stack.len() - 1);
                     frame.stack.swap(top, idx);
                 }
-                Op::Call(argc) => self.emit_call(&mut bb, argc, &mut frame)?,
+                Op::Call(argc) => self.emit_call(&mut bb, argc, &mut frame, 0)?,
                 Op::BuildTuple(n) if n >= 2 => {
                     let mut elems: Vec<ValueId> =
                         (0..n).map(|_| frame.pop_val()).collect::<Result<_, _>>()?;
@@ -1431,6 +1516,7 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                         StackSlot::RangeObj(..)
                         | StackSlot::RangeIter(..)
                         | StackSlot::VirtRef(_)
+                        | StackSlot::BoundMethod(..)
                         | StackSlot::Static(_) => return Err(s_err("unsupported return shape")),
                     };
                     if self.ret_kind.as_ref().is_some_and(|prev| prev != &rk) {
@@ -1777,6 +1863,7 @@ pub fn lift_function<'py>(
         states_per_pc: vec![0; n_insns],
         worklist: VecDeque::new(),
         watched_epochs: Vec::new(),
+        pinned_refs: Vec::new(),
         next_virt_id: 0,
         ret_kind: None,
     };

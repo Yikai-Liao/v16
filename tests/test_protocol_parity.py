@@ -1425,5 +1425,190 @@ class TestSlottedAttr(unittest.TestCase):
         self.assertEqual(local_ns["read_uni"](5), 999)
 
 
+class _PlainProp:
+    def __init__(self, x: int) -> None:
+        self._x = x
+
+    @property
+    def x(self) -> int:
+        return self._x
+
+    @x.setter
+    def x(self, value: int) -> None:
+        self._x = value
+
+    def add_scaled(self, k: int) -> int:
+        return self._x + k * 3
+
+
+class _ReadOnlyProp:
+    def __init__(self, x: int) -> None:
+        self._x = x
+
+    @property
+    def x(self) -> int:
+        return self._x
+
+
+class _WriteOnlyProp:
+    def __init__(self, x: int) -> None:
+        self._x = x
+
+    def _set_x(self, v: int) -> None:
+        self._x = v
+
+    x = property(None, _set_x)
+
+
+class TestSplitDictAndProperty(unittest.TestCase):
+    def setUp(self) -> None:
+        _V16.enable(warmup=1)
+
+    def tearDown(self) -> None:
+        _V16.disable()
+
+    def test_split_dict_property_loop(self) -> None:
+        """Plain split-dict class with @property getter/setter hits 0 loop guards."""
+
+        def prop_loop(seed: int) -> int:
+            obj = _PlainProp(seed)
+            for i in range(64):
+                obj.x = obj.x + i
+            return obj.x
+
+        with _V16.disabled():
+            want = prop_loop(5)
+        self.assertEqual(prop_loop(5), want)
+        info = _V16.inspect(prop_loop)
+        assert_native_witness(self, info)
+        self.assertEqual((info.get("compile_metrics") or {}).get("guards_in_loop", -1), 0, info)
+
+    def test_split_dict_method_and_shadow(self) -> None:
+        """Bound methods inline natively and instance dict shadows method lookup."""
+
+        def call_method(seed: int) -> int:
+            obj = _PlainProp(seed)
+            acc = 0
+            for i in range(32):
+                acc += obj.add_scaled(i & 7)
+                obj.x = obj.x + 1
+            return acc
+
+        def stored_bound(seed: int) -> int:
+            obj = _PlainProp(seed)
+            m = obj.add_scaled
+            obj.x = seed + 10
+            return m(4)
+
+        def shadowed(seed: int) -> int:
+            obj = _PlainProp(seed)
+            obj.add_scaled = seed + 99
+            return obj.add_scaled
+
+        for fn, args in ((call_method, (7,)), (stored_bound, (3,)), (shadowed, (2,))):
+            with _V16.disabled():
+                want = fn(*args)
+            self.assertEqual(fn(*args), want)
+            assert_native_witness(self, _V16.inspect(fn))
+
+    def test_split_dict_prop_mut_invalid(self) -> None:
+        """Mutating property descriptor or fget/fset __code__ invalidates safely."""
+        local_ns: dict[str, Any] = {}
+        exec(
+            "class Box:\n"
+            "    def __init__(self, x):\n"
+            "        self._x = x\n"
+            "    @property\n"
+            "    def x(self):\n"
+            "        return self._x\n"
+            "    @x.setter\n"
+            "    def x(self, v):\n"
+            "        self._x = v\n"
+            "def f(n):\n"
+            "    b = Box(n)\n"
+            "    b.x = b.x + 1\n"
+            "    return b.x\n",
+            local_ns,
+        )
+        cls, fn = local_ns["Box"], local_ns["f"]
+        self.assertEqual(fn(4), 5)
+        before = _V16.inspect(fn)
+        assert_native_witness(self, before)
+
+        def alt_get(self: Any) -> int:
+            return self._x * 10
+
+        cls.x.fget.__code__ = alt_get.__code__
+        # b.x reads 4 * 10 = 40, sets _x = 41, final b.x reads 41 * 10 = 410.
+        self.assertEqual(fn(4), 410)
+        after_retire = _V16.inspect(fn)
+        assert_counter_deltas(self, before, after_retire, native_ok_returns=0, stock_fallbacks=1)
+        self.assertEqual(fn(4), 410)
+        after_recomp = _V16.inspect(fn)
+        assert_counter_deltas(
+            self, after_retire, after_recomp, native_ok_returns=1, stock_fallbacks=0
+        )
+
+        def ro_write(n: int) -> int:
+            r = _ReadOnlyProp(n)
+            r.x = 1  # type: ignore[misc]
+            return r.x
+
+        def wo_read(n: int) -> int:
+            w = _WriteOnlyProp(n)
+            return w.x  # type: ignore[no-any-return]
+
+        with self.assertRaises(AttributeError):
+            ro_write(2)
+        with self.assertRaises(AttributeError):
+            wo_read(2)
+
+    def test_split_dict_method_mut_and_race(self) -> None:
+        """Replacing a method invalidates and concurrent 3.15t calls stay exact."""
+        local_ns: dict[str, Any] = {}
+        exec(
+            "class Calc:\n"
+            "    def __init__(self, v):\n"
+            "        self.v = v\n"
+            "    def step(self, k):\n"
+            "        return self.v + k\n"
+            "def run(v, k):\n"
+            "    c = Calc(v)\n"
+            "    return c.step(k)\n",
+            local_ns,
+        )
+        cls, fn = local_ns["Calc"], local_ns["run"]
+        self.assertEqual(fn(3, 4), 7)
+        assert_native_witness(self, _V16.inspect(fn))
+        cls.step = lambda self, k: self.v * k
+        self.assertEqual(fn(3, 4), 12)
+
+        def call_prop(s: int, k: int) -> int:
+            obj = _PlainProp(s)
+            return obj.add_scaled(k)
+
+        self.assertEqual(call_prop(5, 2), 11)
+        assert_native_witness(self, _V16.inspect(call_prop))
+        errors: list[BaseException] = []
+
+        def worker(tid: int) -> None:
+            try:
+                for k in range(32):
+                    s = tid * 50 + k
+                    got = call_prop(s, k)
+                    if got != s + k * 3:
+                        raise AssertionError((tid, k, got, s + k * 3))
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(t,)) for t in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+            self.assertFalse(t.is_alive(), "split-dict worker thread hung")
+        self.assertEqual(errors, [])
+
+
 if __name__ == "__main__":
     unittest.main()
