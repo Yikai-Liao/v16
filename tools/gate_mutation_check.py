@@ -1620,6 +1620,150 @@ def _check_approvals(tmp: Path) -> int:
     return passed
 
 
+def _check_sloc_council(tmp: Path) -> int:
+    from governance_probe import check_adapters
+
+    repo = tmp / "sloc_council"
+    _init_git_repo(repo)
+    guard = GUARD_SCRIPT.read_text(encoding="utf-8")
+    _write_tree(repo, {"tools/repo_guard.py": guard})
+    _git(repo, "commit", "-qam", "test: install real BASE guard")
+    base = _git(repo, "rev-parse", "HEAD")
+
+    def council(
+        ceiling: str = "max_core_sloc",
+        old: int = 1000,
+        new: int = 1050,
+        **overrides: object,
+    ) -> dict[str, object]:
+        rec: dict[str, object] = {
+            "ceiling": ceiling,
+            "from": old,
+            "to": new,
+            "verdict": "approved",
+            "rationale": "Measured post-simplification protocol closure cost",
+            "evidence": ["paired bench +1.18x", "retired legacy path -90 SLOC"],
+            "reviewers": [
+                {"family": "openai", "model": "gpt-6.3-astra", "verdict": "approved"},
+                {"family": "anthropic", "id": "claude-opus-4", "verdict": "approved"},
+            ],
+        }
+        rec.update(overrides)
+        return rec
+
+    def ratchet(extra: dict[str, object]) -> dict[str, str]:
+        return {"bench/ratchet.json": json.dumps(dict(CLEAN_RATCHET, **extra), indent=2) + "\n"}
+
+    valid_core = ratchet({"max_core_sloc": 1050, "sloc_council": council()})
+    cases = [
+        ("sloc-council-unapproved-rejected", valid_core, "unapproved", "[ratchet]"),
+        ("sloc-council-valid-approved-ok", valid_core, "approved", None),
+        (
+            "sloc-council-stdlib-approved-ok",
+            ratchet({"max_stdlib_sloc": 550, "sloc_council": council("max_stdlib_sloc", 500, 550)}),
+            "approved",
+            None,
+        ),
+        (
+            "sloc-council-wrong-ceiling-rejected",
+            ratchet({"max_stdlib_sloc": 550, "sloc_council": council("max_core_sloc", 500, 550)}),
+            "approved",
+            "[ratchet]",
+        ),
+        (
+            "sloc-council-single-family-rejected",
+            ratchet(
+                {
+                    "max_core_sloc": 1050,
+                    "sloc_council": council(
+                        reviewers=[
+                            {"family": "OpenAI", "model": "m1"},
+                            {"family": " openai ", "model": "m2"},
+                        ]
+                    ),
+                }
+            ),
+            "approved",
+            "[ratchet]",
+        ),
+        (
+            "sloc-council-dissent-rejected",
+            ratchet(
+                {
+                    "max_core_sloc": 1050,
+                    "sloc_council": council(
+                        reviewers=[
+                            {"family": "openai", "model": "m1", "verdict": "approved"},
+                            {"family": "anthropic", "model": "m2", "verdict": "changes_requested"},
+                        ]
+                    ),
+                }
+            ),
+            "approved",
+            "[ratchet]",
+        ),
+        (
+            "sloc-council-missing-evidence-rejected",
+            ratchet({"max_core_sloc": 1050, "sloc_council": council(evidence=[])}),
+            "approved",
+            "[ratchet]",
+        ),
+        (
+            "sloc-council-stale-bounds-rejected",
+            ratchet({"max_core_sloc": 1050, "sloc_council": council(old=950, new=1000)}),
+            "approved",
+            "[ratchet]",
+        ),
+        (
+            "sloc-council-bool-bounds-rejected",
+            ratchet({"max_core_sloc": 1050, "sloc_council": council(old=True, new=1050)}),
+            "approved",
+            "[ratchet]",
+        ),
+        (
+            "sloc-council-mixed-engine-rejected",
+            valid_core | {"crates/v16-ir/src/lib.rs": "// SPDX-License-Identifier: MIT\npub fn x() {}\n"},
+            "approved",
+            "[ratchet]",
+        ),
+        (
+            "sloc-council-unsafe-still-rejected",
+            ratchet({"max_core_sloc": 1050, "max_unsafe_py": 21, "sloc_council": council()}),
+            "approved",
+            "[ratchet]",
+        ),
+        (
+            "sloc-council-unsafe-ceiling-rejected",
+            ratchet({"max_unsafe_py": 21, "sloc_council": council("max_unsafe_py", 20, 21)}),
+            "approved",
+            "[ratchet]",
+        ),
+        (
+            "sloc-council-lower-no-record-ok",
+            ratchet({"max_core_sloc": 950}),
+            "approved",
+            None,
+        ),
+    ]
+    passed = 0
+    for name, edits, approval, veto in cases:
+        _git(repo, "checkout", "-q", "-B", name, base)
+        _write_tree(repo, edits)
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-qm", f"test: {name}")
+        head = _git(repo, "rev-parse", "HEAD")
+        rc, report = _run_guard_diff(repo, base, head, approval=approval)
+        expected_ok = veto is None
+        matched = not report["violations"] if expected_ok else any(veto in v for v in report["violations"])
+        if rc != int(not expected_ok) or report["ok"] is not expected_ok or not matched:
+            raise AssertionError(f"wrong sloc_council decision [{name}/{approval}]: expected {veto!r}, got {rc=} {report}")
+        if name in ("sloc-council-unapproved-rejected", "sloc-council-valid-approved-ok"):
+            check_adapters(tmp, repo, base, head, approved=approval == "approved", veto=veto)
+        print(f"PASS [{name}] -> {veto or 'allowed'}")
+        passed += 1
+    return passed
+
+
 def _check_rust_governance_tests() -> int:
     env = dict(os.environ)
     venv_py = REPO_ROOT / ".venv" / "bin" / "python"
@@ -2079,6 +2223,7 @@ def main() -> int:
         total += _check_approvals(tmp)
         total += _check_ci_scope_step(tmp)
         total += _check_gate_malloc_env()
+        total += _check_sloc_council(tmp)
         total += _check_rust_governance_tests()
         total += _check_sloc_authority_cfg_test(tmp)
     print(f"gate_mutation_check: ALL {total} positive & negative governance checks PASSED")

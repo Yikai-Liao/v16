@@ -102,6 +102,7 @@ _RUST_MOD_SIG_RE = re.compile(
     r"(?:unsafe\s+)?"
     r"mod\s+(?:r#)?[^\W0-9][^\s{;]*\s*\{"
 )
+SLOC_COUNCIL_KEYS = frozenset({"max_core_sloc", "max_stdlib_sloc"})
 
 
 @lru_cache(maxsize=None)
@@ -235,6 +236,59 @@ def _is_exact_int(val: object) -> bool:
 
 def _is_finite_num(val: object) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
+def _nonempty_str(val: object) -> bool:
+    return isinstance(val, str) and bool(val.strip())
+
+
+def _validate_sloc_council(
+    nj: dict,
+    key: str,
+    ov: int | float,
+    nv: int | float,
+    eng_paths: list[str],
+    paths_approved: bool,
+) -> str | None:
+    if eng_paths:
+        return f"mixed with engine path(s): {eng_paths[0]}"
+    council = nj.get("sloc_council")
+    if not isinstance(council, dict):
+        return "missing sloc_council record"
+    ceiling = council.get("ceiling", "max_core_sloc")
+    if not isinstance(ceiling, str) or ceiling != key:
+        return f"sloc_council ceiling {ceiling!r} != {key!r}"
+    c_from, c_to = council.get("from"), council.get("to")
+    if not (_is_exact_int(c_from) and _is_exact_int(c_to)) or c_from != ov or c_to != nv or c_to <= c_from:
+        return f"sloc_council bounds {c_from!r}->{c_to!r} do not match {ov}->{nv}"
+    if council.get("verdict") != "approved":
+        return f"sloc_council verdict {council.get('verdict')!r} != 'approved'"
+    if not _nonempty_str(council.get("rationale")):
+        return "sloc_council missing non-empty rationale"
+    ev = council.get("evidence")
+    valid_ev = _nonempty_str(ev) or (isinstance(ev, list) and bool(ev) and all(_nonempty_str(x) for x in ev))
+    if not valid_ev:
+        return "sloc_council missing non-empty evidence"
+    reviewers = council.get("reviewers")
+    if not isinstance(reviewers, list):
+        return "sloc_council missing reviewers list"
+    families: set[str] = set()
+    for r in reviewers:
+        if not isinstance(r, dict):
+            return "sloc_council reviewer entry must be an object"
+        fam = r.get("family")
+        if not _nonempty_str(fam):
+            return "sloc_council reviewer missing family"
+        if not (_nonempty_str(r.get("model")) or _nonempty_str(r.get("id"))):
+            return "sloc_council reviewer missing model/id"
+        if r.get("verdict", "approved") != "approved":
+            return f"sloc_council reviewer {fam!r} verdict {r.get('verdict')!r} != 'approved'"
+        families.add(fam.strip().lower())
+    if len(families) < 2:
+        return f"sloc_council requires >= 2 distinct reviewer families, got {len(families)}"
+    if not paths_approved:
+        return "missing trusted-bench-governance approval"
+    return None
 
 
 def check_core_sloc_ceiling(sloc: dict, ratchet: dict) -> list[str]:
@@ -1220,6 +1274,8 @@ def _is_doc_path(path: str) -> bool:
 def classify_diff(git_dir: str, base: str, head: str) -> dict:
     mb, entries = _git_diff_entries(git_dir, base, head)
     paths = sorted({p for _, o, n in entries for p in (o, n)})
+    eng_p = sorted({p for p in paths if p.startswith(ENG_PFX) or p in ENG_EXACT})
+    bench_p = sorted({p for p in paths if p.startswith("bench/") and p != "bench/ratchet.json"})
     docs = bool(paths) and all(_is_doc_path(p) for p in paths)
     eng = any(p.startswith(ENG_PFX) or p in ENG_EXACT or p.startswith(".cargo/") for p in paths)
     infra = any(
@@ -1689,6 +1745,8 @@ def check_diff(git_dir: str, base: str, head: str, *, paths_approved: bool = Fal
 
     mb, entries = _git_diff_entries(git_dir, base, head)
     paths = sorted({p for _, o, n in entries for p in (o, n)})
+    eng_p = sorted({p for p in paths if p.startswith(ENG_PFX) or p in ENG_EXACT})
+    bench_p = sorted({p for p in paths if p.startswith("bench/") and p != "bench/ratchet.json"})
 
     def show(rev: str, rel: str) -> str:
         return _git_show(git_dir, rev, rel)
@@ -1879,7 +1937,13 @@ def check_diff(git_dir: str, base: str, head: str, *, paths_approved: bool = Fal
                         nv = nj.get(k)
                         valid = _is_exact_int(nv) if _is_exact_int(ov) else _is_finite_num(nv)
                         if not valid or nv > ov:
-                            v.append(f"[ratchet] raised/removed/invalid ceiling {k}: {ov}->{nv}")
+                            if valid and k in SLOC_COUNCIL_KEYS:
+                                reason = _validate_sloc_council(nj, k, ov, nv, eng_p, paths_approved)
+                                if reason is None:
+                                    continue
+                                v.append(f"[ratchet] raised/removed/invalid ceiling {k}: {ov}->{nv} ({reason})")
+                            else:
+                                v.append(f"[ratchet] raised/removed/invalid ceiling {k}: {ov}->{nv}")
                 if add_e := sorted(
                     set(nj.get("grandfathered_dead_env_vars", ())) - set(oj.get("grandfathered_dead_env_vars", ()))
                 ):
@@ -1928,8 +1992,6 @@ def check_diff(git_dir: str, base: str, head: str, *, paths_approved: bool = Fal
             if not p.startswith("tests/") and p != "bench/ratchet.json":
                 v.append(f"[trusted-files] modified protected path without label: {p}")
 
-    eng_p = sorted({p for p in paths if p.startswith(ENG_PFX) or p in ENG_EXACT})
-    bench_p = sorted({p for p in paths if p.startswith("bench/") and p != "bench/ratchet.json"})
     if eng_p and bench_p:
         v.append(f"[bench-isolation] mixed engine ({len(eng_p)}) and bench/** ({len(bench_p)})")
     return {
