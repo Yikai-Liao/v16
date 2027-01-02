@@ -620,7 +620,9 @@ vectorcallfunc v16_hot_init(V16SlowVc slow_vc, const void *libm_table, V16HotExe
 }
 
 void v16_hot_bump(void) {
-    atomic_fetch_add_explicit(&g_hot_epoch, 1u, memory_order_release);
+    // CPython 3.15t fires PyDict_EVENT_{ADDED,MODIFIED} inside the dict critical section before
+    // committing the entry, so AcqRel here strictly precedes any visible dict update.
+    atomic_fetch_add_explicit(&g_hot_epoch, 1u, memory_order_acq_rel);
 }
 
 uint64_t v16_hot_epoch(void) {

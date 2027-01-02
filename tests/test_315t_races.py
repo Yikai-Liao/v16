@@ -322,7 +322,7 @@ class TestFreeThreadedRaces(unittest.TestCase):
                     want = ((tid + i) * 3) + (i ^ 7)
                     if got != want:
                         raise AssertionError(f"tid={tid} i={i} got={got} want={want}")
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:  # noqa: BLE001 - capture single-flight worker failure for join check
                 errs.append(exc)
 
         ts = [threading.Thread(target=racer, args=(t,)) for t in range(8)]
@@ -382,7 +382,7 @@ class TestFreeThreadedRaces(unittest.TestCase):
                 for i in range(400):
                     if target(i) != i * 3 + 1:
                         raise AssertionError(f"bad result for {i}")
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:  # noqa: BLE001 - capture monitoring race worker failure for join check
                 errs.append(exc)
 
         def toggler() -> None:
@@ -395,7 +395,7 @@ class TestFreeThreadedRaces(unittest.TestCase):
                         mon.set_events(tid, 0)
                     finally:
                         mon.free_tool_id(tid)
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:  # noqa: BLE001 - capture monitoring toggler failure for join check
                 errs.append(exc)
 
         ts = [threading.Thread(target=worker) for _ in range(4)] + [threading.Thread(target=toggler)]
@@ -409,6 +409,92 @@ class TestFreeThreadedRaces(unittest.TestCase):
         for i in range(10):
             self.assertEqual(target(i), i * 3 + 1)
         self.assertEqual(_V16.inspect(target)["native_ok_returns"], pre + 10)
+
+    def test_hot_global_builtin_race_315t(self) -> None:
+        """Hot global/builtin reads on 3.15t must never lag behind an observed write."""
+        import builtins
+
+        bname = "_v16_race_rate"
+        _V16.enable(warmup=1)
+        try:
+            for mode in ("global", "builtin", "shadow"):
+                setattr(builtins, bname, 2)
+                ns: dict[str, Any] = {} if mode != "global" else {bname: 2}
+                exec(f"def mul(x):\n    return x * {bname}\n", ns)
+                mul = ns["mul"]
+                # Warm DirectHot256 slot with verified native witness before concurrent mutation.
+                for i in range(60):
+                    self.assertEqual(mul(i), i * 2)
+                assert_native_witness(self, _V16.inspect(mul), min_calls=50, label=f"mul_{mode}")
+                for rnd in range(40):
+                    if mode == "global":
+                        ns[bname] = 2
+                    elif mode == "builtin":
+                        setattr(builtins, bname, 2)
+                    else:
+                        ns.pop(bname, None)
+                        setattr(builtins, bname, 2)
+                    for i in range(8):
+                        self.assertEqual(mul(i), i * 2)
+                    bar = threading.Barrier(5, timeout=15)
+                    written = threading.Event()
+                    errs: list[BaseException] = []
+
+                    def reader() -> None:
+                        try:
+                            # Populate this thread's own TLS DirectHot256 slot before the write.
+                            for k in range(4):
+                                if mul(k) != k * 2:
+                                    raise AssertionError(f"pre-write warmup mismatch {mode} k={k}")
+                            bar.wait()
+                            for j in range(120):
+                                was_written = written.is_set()
+                                if mode == "global":
+                                    saw_new = ns[bname] == 5
+                                elif mode == "builtin":
+                                    saw_new = getattr(builtins, bname) == 5
+                                else:
+                                    saw_new = ns.get(bname) == 5
+                                got = mul(3)
+                                if saw_new and got != 15:
+                                    raise AssertionError(
+                                        f"stale {mode} rnd={rnd} j={j}: saw 5 but got {got}"
+                                    )
+                                if got not in (6, 15):
+                                    raise AssertionError(f"bad {mode} value: {got}")
+                                if was_written and got != 15:
+                                    raise AssertionError(
+                                        f"post-write stale {mode} rnd={rnd} j={j}: got {got}"
+                                    )
+                        except BaseException as exc:  # noqa: BLE001 - capture hot-read race failure for join check
+                            errs.append(exc)
+
+                    def writer() -> None:
+                        try:
+                            bar.wait()
+                            if mode == "global":
+                                ns[bname] = 5
+                            elif mode == "builtin":
+                                setattr(builtins, bname, 5)
+                            else:
+                                ns[bname] = 5
+                            written.set()
+                        except BaseException as exc:  # noqa: BLE001 - capture hot-write race failure for join check
+                            errs.append(exc)
+
+                    ts = [threading.Thread(target=reader) for _ in range(4)] + [
+                        threading.Thread(target=writer)
+                    ]
+                    for t in ts:
+                        t.start()
+                    for t in ts:
+                        t.join(timeout=30)
+                        self.assertFalse(t.is_alive())
+                    self.assertEqual(errs, [])
+                    self.assertEqual(mul(4), 20)
+        finally:
+            if hasattr(builtins, bname):
+                delattr(builtins, bname)
 
 
 if __name__ == "__main__":
