@@ -140,12 +140,16 @@ pub fn verify_graph(graph: &PrimGraph) -> Result<(), VerifyErr> {
     }
 
     let idom = compute_idom(graph, &preds)?;
-    let chk_dom = |use_bb: BlockId, use_pos: usize, val: ValueId| -> Result<(), VerifyErr> {
+    let mut intervals: Option<(Vec<u32>, Vec<u32>)> = None;
+    let mut chk_dom = |use_bb: BlockId, use_pos: usize, val: ValueId| -> Result<(), VerifyErr> {
         let &(def_bb, def_pos) = def_site.get(&val).ok_or(VerifyErr::BadValue(val))?;
         let ok = if def_bb == use_bb {
             def_pos < use_pos
         } else {
-            strictly_dom(&idom, def_bb.index(), use_bb.index())
+            let (tin, tout) =
+                intervals.get_or_insert_with(|| dom_intervals(graph.entry.index(), &idom));
+            let (d, u) = (def_bb.index(), use_bb.index());
+            d != u && tin[d] < tin[u] && tout[u] <= tout[d]
         };
         ok.then_some(())
             .ok_or(VerifyErr::NotDominated { use_bb, val })
@@ -488,13 +492,22 @@ mod tests {
                 g.set_term(e, Terminator::Return(acc));
                 crate::lower_domain_guards(&mut g);
                 let preds = collect_preds(&g);
-                let idom = compute_idom(&g, &preds).expect("valid dynamic div chain");
+                let idom = compute_idom(&g, &preds)
+                    .unwrap_or_else(|e| panic!("compute_idom failed for {op:?} n={n}: {e:?}"));
                 let _ = DOM_STEPS.with(|c| c.replace(0));
+                verify_graph(&g)
+                    .unwrap_or_else(|e| panic!("verify_graph failed for {op:?} n={n}: {e:?}"));
+                let v_steps = DOM_STEPS.with(|c| c.replace(0));
                 let mut found = 0usize;
                 visit_loop_blocks(&g, &preds, &idom, |_, _| found += 1);
                 let steps = DOM_STEPS.with(|c| c.get());
                 let max_steps = g.blocks.len() * 2 + 2;
                 assert_eq!(found, 0, "straight-line {op:?} n={n} found loop blocks");
+                assert!(
+                    v_steps <= max_steps,
+                    "verify_graph dom non-linear for {op:?} n={n}: steps={v_steps} max={max_steps} blocks={}",
+                    g.blocks.len()
+                );
                 assert!(
                     steps <= max_steps,
                     "dom analysis non-linear for {op:?} n={n}: steps={steps} max={max_steps} blocks={}",

@@ -169,12 +169,16 @@ impl PrimGraph {
 
     /// Return `true` only if `self` is unchanged since domain guards were lowered.
     pub fn domain_guards_lowered(&self) -> bool {
+        if !crate::opt::has_domain_guard_op(self) {
+            return true;
+        }
         self.domain_guards_seal
             .is_some_and(|seal| seal == self.structural_digest())
     }
 
     pub(crate) fn seal_domain_guards(&mut self) {
-        self.domain_guards_seal = Some(self.structural_digest());
+        self.domain_guards_seal =
+            crate::opt::has_domain_guard_op(self).then(|| self.structural_digest());
     }
 
     #[cfg(test)]

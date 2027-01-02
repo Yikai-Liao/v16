@@ -746,6 +746,13 @@ fn guard_plan(g: &PrimGraph, op: PrimOp) -> Option<GuardPlan> {
     }
 }
 
+pub(crate) fn has_domain_guard_op(g: &PrimGraph) -> bool {
+    g.blocks
+        .values()
+        .flat_map(|blk| blk.insts.iter())
+        .any(|&iid| guard_plan(g, g.insts[iid].op).is_some())
+}
+
 fn lower_domain_guards_impl(g: &mut PrimGraph) {
     use {CmpPred as C, ConstVal as K, GuardPlan as P, UnaryOp as U};
     let mut const_i64: Option<SecondaryMap<ValueId, Option<i64>>> = None;

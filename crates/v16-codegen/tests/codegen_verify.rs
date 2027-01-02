@@ -19,9 +19,11 @@ use v16_ir::{
 use v16_ir::{EvalExit, EvalVal, Math1, Math2, UnaryOp, Val, eval_reference};
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn compile_dual_host(g: &PrimGraph) -> v16_codegen::CompiledArtifact {
-    let x86_art = compile_graph(g, TargetArch::X86_64).expect("x86_64 compile");
-    let a64_art = compile_graph(g, TargetArch::AArch64).expect("aarch64 compile");
+fn compile_dual_host_ctx(ctx: &str, g: &PrimGraph) -> v16_codegen::CompiledArtifact {
+    let x86_art = compile_graph(g, TargetArch::X86_64)
+        .unwrap_or_else(|e| panic!("[{ctx}] target=x86_64 compile failed: {e}"));
+    let a64_art = compile_graph(g, TargetArch::AArch64)
+        .unwrap_or_else(|e| panic!("[{ctx}] target=aarch64 compile failed: {e}"));
     match TargetArch::host().expect("supported 64-bit host") {
         TargetArch::X86_64 => x86_art,
         TargetArch::AArch64 => a64_art,
@@ -29,12 +31,17 @@ fn compile_dual_host(g: &PrimGraph) -> v16_codegen::CompiledArtifact {
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn run_host(g: &PrimGraph, args: &[Val], rt: &JitRuntime) -> (i32, u64) {
-    let host_art = compile_dual_host(g);
+fn compile_dual_host(g: &PrimGraph) -> v16_codegen::CompiledArtifact {
+    compile_dual_host_ctx("dual_host", g)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn run_host_ctx(ctx: &str, g: &PrimGraph, args: &[Val], rt: &JitRuntime) -> (i32, u64) {
+    let host_art = compile_dual_host_ctx(ctx, g);
     let pool = CodePool::new();
     let unit = pool
         .allocate(host_art.code(), host_art.prologue_cfi().cloned(), None)
-        .expect("seal");
+        .unwrap_or_else(|e| panic!("[{ctx}] seal failed: {e}"));
     let raw_args: Vec<u64> = args.iter().map(|v| v.to_bits()).collect();
     let mut out_bits = 0xDEAD_BEEF_CAFE_BABEu64;
     // SAFETY: `unit` remains live and compiled code obeys the declared C ABI.
@@ -42,6 +49,11 @@ fn run_host(g: &PrimGraph, args: &[Val], rt: &JitRuntime) -> (i32, u64) {
         unsafe { std::mem::transmute(unit.rx_ptr()) };
     let st = f(raw_args.as_ptr(), rt, &mut out_bits);
     (st, out_bits)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn run_host(g: &PrimGraph, args: &[Val], rt: &JitRuntime) -> (i32, u64) {
+    run_host_ctx("run_host", g, args, rt)
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -53,7 +65,7 @@ fn assert_matches_ref_ctx(ctx: &str, g: &PrimGraph, args: &[Val], step_limit: us
         clean_eval_breaker: 0,
         libm_table: &tbl,
     };
-    let (st, bits) = run_host(g, args, &rt);
+    let (st, bits) = run_host_ctx(ctx, g, args, &rt);
     match eval_reference(g, args, step_limit) {
         Ok(val) => {
             let exp = val.unwrap_single();
