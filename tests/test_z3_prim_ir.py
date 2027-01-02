@@ -130,16 +130,25 @@ def _unlabeled_param_exc_asserts(src: str, label: str) -> list[str]:
                     and isinstance(ctx.func, ast.Attribute)
                     and ctx.func.attr == "subTest"
                 ):
-                    for arg in ctx.args:
-                        inner_msg |= resolve_scopes(non_empty_names(arg), bindings)
+                    inner_msg = (
+                        resolve_scopes(non_empty_names(ctx.args[0]), bindings)
+                        if ctx.args
+                        else frozenset()
+                    )
                     for kw in ctx.keywords:
-                        scopes = resolve_scopes(non_empty_names(kw.value), bindings)
                         if kw.arg == "msg":
-                            inner_msg = scopes
+                            inner_msg = resolve_scopes(non_empty_names(kw.value), bindings)
                         elif kw.arg is None:
-                            inner_msg |= scopes
+                            if isinstance(kw.value, ast.Dict):
+                                for dk, dv in zip(kw.value.keys, kw.value.values):
+                                    if isinstance(dk, ast.Constant) and isinstance(dk.value, str):
+                                        sc = resolve_scopes(non_empty_names(dv), bindings)
+                                        if dk.value == "msg":
+                                            inner_msg = sc
+                                        else:
+                                            inner_kw[dk.value] = sc
                         else:
-                            inner_kw[kw.arg] = scopes
+                            inner_kw[kw.arg] = resolve_scopes(non_empty_names(kw.value), bindings)
             for stmt in node.body:
                 visit(stmt, bindings, required_scopes, inner_kw, inner_msg)
             return
@@ -763,6 +772,24 @@ class TestZ3PrimIrRules(unittest.TestCase):
             "                with t.subTest(tag=mode):\n"
             '                    with t.assertRaisesRegex(AssertionError, "err"):\n'
             "                        pass\n"
+            "    for name in rows:\n"
+            "        with t.subTest(msg=name):\n"
+            "            for mode in modes:\n"
+            "                with t.subTest(mode=mode):\n"
+            '                    with t.assertRaisesRegex(AssertionError, "err"):\n'
+            "                        pass\n"
+            "    for name in rows:\n"
+            "        with t.subTest(msg=name):\n"
+            "            for mode in modes:\n"
+            '                with t.subTest(f"m={mode}", mode=mode):\n'
+            '                    with t.assertRaisesRegex(AssertionError, "err"):\n'
+            "                        pass\n"
+            "    for name in rows:\n"
+            "        with t.subTest(case=name):\n"
+            "            for mode in modes:\n"
+            "                with t.subTest(**{'case': mode}):\n"
+            '                    with t.assertRaisesRegex(AssertionError, "err"):\n'
+            "                        pass\n"
         )
         self.assertEqual(
             _unlabeled_param_exc_asserts(bad_param_src, "bad_param.py"),
@@ -775,6 +802,9 @@ class TestZ3PrimIrRules(unittest.TestCase):
                 "bad_param.py:23: assertRaisesRegex missing loop-row label",
                 "bad_param.py:29: assertRaisesRegex missing loop-row label",
                 "bad_param.py:35: assertRaisesRegex missing loop-row label",
+                "bad_param.py:41: assertRaisesRegex missing loop-row label",
+                "bad_param.py:47: assertRaisesRegex missing loop-row label",
+                "bad_param.py:53: assertRaisesRegex missing loop-row label",
             ],
         )
         ok_param_src = (
