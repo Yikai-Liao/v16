@@ -728,14 +728,18 @@ class TestLifecycleUaf(unittest.TestCase):
         try:
             attempt_before: dict[str, Any] | None = None
             attempt_after: dict[str, Any] | None = None
-            for _ in range(8):
+            for attempt in range(8):
                 attempt_before = _V16.inspect(live_spin)
                 cuts_before[0] = attempt_before["compile_metrics"]["cutpoint_hits"]
                 signal.setitimer(signal.ITIMER_REAL, 0.001)
                 got = live_spin(n_iters, 5)
                 signal.setitimer(signal.ITIMER_REAL, 0)
                 attempt_after = _V16.inspect(live_spin)
-                self.assertEqual(got, want)
+                self.assertEqual(
+                    got,
+                    want,
+                    f"attempt={attempt} n_iters={n_iters}: got={got!r} want={want!r}",
+                )
                 if fired[0] > 0:
                     break
             self.assertGreater(fired[0], 0, "SIGALRM never fired mid-call during SMR teardown")

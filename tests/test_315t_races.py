@@ -418,6 +418,22 @@ class TestFreeThreadedRaces(unittest.TestCase):
             )
         assert_native_witness(self, _V16.inspect(narrow), min_calls=50, label="narrow")
         assert_native_witness(self, _V16.inspect(wide), min_calls=50, label="wide")
+        is_ft = hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()
+        if is_ft:
+            dh_pre = _V16.stats()["direct_hot_hits"]
+            for i in range(10):
+                got_w = wide(i, 1, 2, 3, 4, 5, 6, 7, 8)
+                self.assertEqual(
+                    got_w,
+                    i + 36,
+                    f"direct-hot wide({i}, 1..8): got={got_w!r} want={i + 36!r}",
+                )
+            dh_post = _V16.stats()["direct_hot_hits"]
+            self.assertEqual(
+                dh_post - dh_pre,
+                10,
+                f"wide direct_hot_hits delta: pre={dh_pre} post={dh_post} want=10",
+            )
         _V16.disable()
         pre_dis = _V16.inspect(narrow)["native_ok_returns"]
         for i in range(10):
