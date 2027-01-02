@@ -304,6 +304,63 @@ class TestFreeThreadedRaces(unittest.TestCase):
         finally:
             sys.modules.pop(mod_name, None)
 
+    def test_single_flight_compiles_once(self) -> None:
+        """Eight concurrent threads warming one cold function must allocate only one unit."""
+        _V16.enable(warmup=1)
+        ns: dict[str, Any] = {}
+        exec("def cold_sf(a, b):\n    return (a * 3) + (b ^ 7)\n", ns)
+        cold_sf = ns["cold_sf"]
+        s0 = _V16.stats()
+        bar = threading.Barrier(8, timeout=15)
+        errs: list[BaseException] = []
+
+        def racer(tid: int) -> None:
+            try:
+                bar.wait()
+                for i in range(40):
+                    got = cold_sf(tid + i, i)
+                    want = ((tid + i) * 3) + (i ^ 7)
+                    if got != want:
+                        raise AssertionError(f"tid={tid} i={i} got={got} want={want}")
+            except BaseException as exc:  # noqa: BLE001
+                errs.append(exc)
+
+        ts = [threading.Thread(target=racer, args=(t,)) for t in range(8)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=30)
+            self.assertFalse(t.is_alive())
+        self.assertEqual(errs, [])
+        s1 = _V16.stats()
+        self.assertEqual(s1["unit_allocs"] - s0["unit_allocs"], 1, (s0, s1))
+        assert_native_witness(self, _V16.inspect(cold_sf), label="cold_sf")
+
+    def test_direct_hot_315t_and_toggle(self) -> None:
+        """DirectHot256 narrow/wide calls must survive disable/enable on local closures."""
+        _V16.enable(warmup=1)
+
+        def narrow(a: int, b: int) -> int:
+            return a + b + 5
+
+        def wide(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int) -> int:
+            return a + b + c + d + e + f + g + h + i
+
+        for i in range(60):
+            self.assertEqual(narrow(i, 2), i + 7)
+            self.assertEqual(wide(i, 1, 2, 3, 4, 5, 6, 7, 8), i + 36)
+        assert_native_witness(self, _V16.inspect(narrow), min_calls=50, label="narrow")
+        assert_native_witness(self, _V16.inspect(wide), min_calls=50, label="wide")
+        _V16.disable()
+        pre_dis = _V16.inspect(narrow)["native_ok_returns"]
+        for i in range(10):
+            self.assertEqual(narrow(i, 2), i + 7)
+        self.assertEqual(_V16.inspect(narrow)["native_ok_returns"], pre_dis)
+        _V16.enable(warmup=1)
+        for i in range(10):
+            self.assertEqual(narrow(i, 2), i + 7)
+        self.assertEqual(_V16.inspect(narrow)["native_ok_returns"], pre_dis + 10)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -321,12 +321,77 @@ fn graph_intrinsics(graph: &PrimGraph) -> Vec<String> {
     intr
 }
 
+#[repr(C)]
+struct HotSlotView {
+    global_epoch: AtomicU64,
+    expected_epoch: u64,
+    fn_epoch: *const AtomicU64,
+    func_key: usize,
+    entry: usize,
+    counters: *const FnCounters,
+    sig_bits: u64,
+    ret_tags: u16,
+    arity: u8,
+    ret_arity: u8,
+    has_safepoint: u8,
+    _padding: [u8; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<HotSlotView>() == 64);
+
+extern "C" fn hot_exec_315t(
+    slot_ptr: *const std::ffi::c_void,
+    raw: *const u64,
+    rt: *const std::ffi::c_void,
+    out: *mut u64,
+    ret_tags: *mut u16,
+    ret_arity: *mut u8,
+) -> i32 {
+    ffi_guard!(island::HOT_MISS, {
+        // Enter seize SMR before rechecking global_epoch or dereferencing any PublishedSpec field.
+        let _guard = smr_collector().enter();
+        // SAFETY: `slot_ptr` points to the caller's `_Thread_local V16HotSlot` (64B layout-asserted);
+        // rechecking `global_epoch == island::hot_epoch()` under `_guard` guarantees `fn_epoch`,
+        // `entry`, and `counters` remain un-reclaimed for `_guard`'s lifetime.
+        unsafe {
+            let slot = &*(slot_ptr.cast::<HotSlotView>());
+            if slot.global_epoch.load(Ordering::Acquire) != island::hot_epoch()
+                || slot.fn_epoch.is_null()
+                || (*slot.fn_epoch).load(Ordering::Acquire) != slot.expected_epoch
+            {
+                return island::HOT_MISS;
+            }
+            let entry: island::JitEntryFn = std::mem::transmute(slot.entry);
+            let st = entry(raw, rt, out);
+            if st == 0 {
+                (*slot.counters).inc(C_NATIVE);
+                *ret_tags = slot.ret_tags;
+                *ret_arity = slot.ret_arity;
+            }
+            st
+        }
+    })
+}
+
+struct SingleFlight(Arc<AtomicBool>);
+
+impl Drop for SingleFlight {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 static HOOK_VC_CELL: OnceLock<VectorcallFn> = OnceLock::new();
 
 #[inline]
 fn hook_vc() -> VectorcallFn {
-    *HOOK_VC_CELL
-        .get_or_init(|| island::hot_init(vectorcall_slow, (&raw const engine().libm_table).cast()))
+    *HOOK_VC_CELL.get_or_init(|| {
+        island::hot_init(
+            vectorcall_slow,
+            (&raw const engine().libm_table).cast(),
+            hot_exec_315t,
+        )
+    })
 }
 
 #[inline]
@@ -386,6 +451,7 @@ pub struct FnRecord {
     pub fn_id: u64,
     pub orig_vc: VectorcallFn,
     pub counters: Arc<FnCounters>,
+    pub compiling: Arc<AtomicBool>,
     pub specs: Vec<Arc<CompiledFn>>,
     pub rejected_sigs: Vec<SigKey>,
     pub blocked_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
@@ -1475,10 +1541,24 @@ fn dispatch_slow(
                     if !warm {
                         (None, None, orig, false)
                     } else if rec.should_compile_sig(&eng.budget, &s) {
-                        rec.blocked_epochs.clear();
-                        rec.blocked_fuel_epoch = None;
-                        rec.remove_size_block(&eng.budget, &s);
-                        (None, Some((s, rec.fn_epoch)), orig, false)
+                        if rec
+                            .compiling
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            rec.blocked_epochs.clear();
+                            rec.blocked_fuel_epoch = None;
+                            rec.remove_size_block(&eng.budget, &s);
+                            (
+                                None,
+                                Some((s, rec.fn_epoch, SingleFlight(Arc::clone(&rec.compiling)))),
+                                orig,
+                                false,
+                            )
+                        } else {
+                            // Single-flight: concurrent peers run stock Python while winner builds.
+                            (None, None, orig, false)
+                        }
                     } else {
                         rec.counters.inc(C_FALLBACK);
                         let restore = rec.rejected_sigs.contains(&s)
@@ -1501,7 +1581,7 @@ fn dispatch_slow(
     };
     let (comp, counters) = match (found, compile_args) {
         (Some(pair), _) => pair,
-        (None, Some((s, ep))) => {
+        (None, Some((s, ep, _flight))) => {
             let Some(pair) = compile_and_install(py, cf.func, ep, Some(s), Some(orig_vc)) else {
                 return cf.call_orig(orig_vc);
             };
@@ -1525,7 +1605,6 @@ fn dispatch_slow(
         && !pub_h.is_retired()
         && !explicit
         && nargs <= 32
-        && is_gil()
         && ret_types.len() <= 8
         && (eng.deopt_state.load(Ordering::Acquire) >> 32) == 0
     {

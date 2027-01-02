@@ -162,3 +162,62 @@ fn retire_before_bump_bug_caught() {
         "loom failed to detect planted retire-before-bump UAF"
     );
 }
+
+#[test]
+fn tls_hot_exec_double_check_ge() {
+    loom::model(|| {
+        let st = Arc::new(ModelState::new(1, 1));
+        let st_r = Arc::clone(&st);
+        let reader = thread::spawn(move || {
+            // Mirrors py315.c C-side pre-SMR check -> hot_exec_315t enter() -> recheck ge.
+            let pre_ge = st_r.global_epoch.load(Ordering::Acquire);
+            let pre_se = st_r.slot_epoch.load(Ordering::Acquire);
+            let mut saw_uaf = false;
+            if pre_se == pre_ge {
+                st_r.reader_active.store(true, Ordering::Release);
+                fence(Ordering::SeqCst);
+                if st_r.slot_epoch.load(Ordering::Acquire)
+                    == st_r.global_epoch.load(Ordering::Acquire)
+                    && st_r.slot_spec.load(Ordering::Acquire) == 1
+                    && st_r.a_reclaimed.load(Ordering::Acquire)
+                {
+                    saw_uaf = true;
+                }
+                st_r.reader_active.store(false, Ordering::Release);
+            }
+            saw_uaf
+        });
+        let writer = thread::spawn(move || {
+            st.a_retired.store(1, Ordering::Release);
+            st.global_epoch.fetch_add(1, Ordering::Release);
+            st.reclaim_a_if_quiet();
+        });
+        assert!(!reader.join().expect("reader"), "3.15t TLS hot exec UAF");
+        writer.join().expect("writer");
+    });
+}
+
+#[test]
+fn single_flight_elects_one() {
+    loom::model(|| {
+        let compiling = Arc::new(loom::sync::atomic::AtomicBool::new(false));
+        let winners = Arc::new(AtomicU64::new(0));
+        let handles: Vec<_> = (0..3)
+            .map(|_| {
+                let c = Arc::clone(&compiling);
+                let w = Arc::clone(&winners);
+                thread::spawn(move || {
+                    if c.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        w.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("worker");
+        }
+        assert_eq!(winners.load(Ordering::Acquire), 1);
+    });
+}

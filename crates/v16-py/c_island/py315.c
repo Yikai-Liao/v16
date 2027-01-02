@@ -77,6 +77,40 @@ static int map_binop(uint32_t arg) {
     return (arg < 26u && kMap[arg] != 0) ? (int)(kMap[arg] - 1) : -1;
 }
 
+static PyInterpreterState *g_main_interp = NULL;
+#ifdef Py_GIL_DISABLED
+static _Atomic(uintptr_t) g_mon_ver = UINTPTR_MAX;
+static _Atomic(int) g_mon_nonzero = 1;
+#endif
+
+static inline int monitors_tools_nonzero(PyInterpreterState *interp) {
+#ifdef Py_GIL_DISABLED
+    if (interp == g_main_interp) {
+        const uintptr_t ver = _Py_atomic_load_uintptr_acquire(&interp->ceval.instrumentation_version);
+        if (ver == atomic_load_explicit(&g_mon_ver, memory_order_acquire))
+            return atomic_load_explicit(&g_mon_nonzero, memory_order_relaxed);
+        int nz = 0;
+        for (size_t i = 0; i < _PY_MONITORING_UNGROUPED_EVENTS; ++i)
+            nz |= (_Py_atomic_load_uint8(&interp->monitors.tools[i]) != 0u);
+        // Only publish if instrumentation_version stayed stable across the scan.
+        if (_Py_atomic_load_uintptr_acquire(&interp->ceval.instrumentation_version) == ver) {
+            atomic_store_explicit(&g_mon_nonzero, nz, memory_order_relaxed);
+            atomic_store_explicit(&g_mon_ver, ver, memory_order_release);
+        }
+        return nz;
+    }
+    for (size_t i = 0; i < _PY_MONITORING_UNGROUPED_EVENTS; ++i)
+        if (_Py_atomic_load_uint8(&interp->monitors.tools[i]) != 0u) return 1;
+    return 0;
+#else
+    _Static_assert(sizeof(interp->monitors.tools) == 16, "monitors.tools size mismatch");
+    uint64_t m0 = 0u, m1 = 0u;
+    memcpy(&m0, interp->monitors.tools, 8);
+    memcpy(&m1, interp->monitors.tools + 8, 8);
+    return (m0 | m1) != 0u;
+#endif
+}
+
 // Ref: CPython 3.15 Include/internal/pycore_ceval.h, _PyEval_EvalFrame.
 // PEP 523 needs a real frame even with no PEP 669 events enabled. The setter
 // normalizes the default to NULL and stops the world on 3.15t.
@@ -84,21 +118,17 @@ static inline int has_interp_observer(PyInterpreterState *interp) {
     if (interp == NULL || interp->eval_frame != NULL) return 1;
 #ifdef Py_GIL_DISABLED
     if (_Py_atomic_load_ssize_acquire(&interp->sys_tracing_threads) != 0 ||
-        _Py_atomic_load_ssize_acquire(&interp->sys_profiling_threads) != 0)
+        _Py_atomic_load_ssize_acquire(&interp->sys_profiling_threads) != 0 ||
+        monitors_tools_nonzero(interp))
         return 1;
-    for (size_t i = 0; i < _PY_MONITORING_UNGROUPED_EVENTS; ++i)
-        if (_Py_atomic_load_uint8(&interp->monitors.tools[i]) != 0u) return 1;
     for (int tid = 0; tid < PY_MONITORING_TOOL_IDS; ++tid)
         if (_Py_atomic_load_ptr_acquire((const void *)&interp->monitoring_tool_names[tid]) != NULL)
             return 1;
     return 0;
 #else
-    _Static_assert(sizeof(interp->monitors.tools) == 16, "monitors.tools size mismatch");
-    uint64_t m0 = 0u, m1 = 0u;
-    memcpy(&m0, interp->monitors.tools, 8);
-    memcpy(&m1, interp->monitors.tools + 8, 8);
     uintptr_t acc = (uintptr_t)interp->sys_tracing_threads |
-                    (uintptr_t)interp->sys_profiling_threads | (uintptr_t)(m0 | m1);
+                    (uintptr_t)interp->sys_profiling_threads |
+                    (uintptr_t)monitors_tools_nonzero(interp);
     for (int tid = 0; tid < PY_MONITORING_TOOL_IDS; ++tid)
         acc |= (uintptr_t)interp->monitoring_tool_names[tid];
     return acc != 0u;
@@ -378,9 +408,8 @@ static inline uint32_t enter_unbox(
 #define V16_NOINLINE
 #endif
 
-#ifndef Py_GIL_DISABLED
 typedef struct V16HotSlot {
-    uint64_t                 global_epoch;
+    _Atomic(uint64_t)        global_epoch;
     uint64_t                 expected_epoch;
     const _Atomic(uint64_t) *fn_epoch;
     uintptr_t                func_key;
@@ -401,10 +430,15 @@ _Static_assert(
     "atomic u64 ABI mismatch"
 );
 
+#ifdef Py_GIL_DISABLED
+// Per-thread DirectHot256: zero false sharing or cross-thread slot writes on 3.15t.
+_Thread_local _Alignas(64) static V16HotSlot g_hot_cache[256];
+static _Atomic(V16HotExecFn) g_hot_exec = NULL;
+#else
 _Alignas(64) static V16HotSlot g_hot_cache[256];
+#endif
 static _Atomic(uint64_t) g_hot_epoch = 1u;
 static const void *g_libm_table = NULL;
-static PyInterpreterState *g_main_interp = NULL;
 static PyLongObject *g_small_ints = NULL;
 
 static inline size_t hot_slot_idx(uintptr_t key, uint64_t sig, uint8_t arity) {
@@ -453,14 +487,42 @@ static inline PyObject *run_hot_slot(
     PyObject *func, PyObject *const *args, size_t nargsf, PyObject *kwnames,
     const uint64_t *raw, size_t nargs, uint64_t sig
 ) {
-    // GIL-serialized fast path (#ifndef Py_GIL_DISABLED): main-interpreter GIL excludes all
-    // V16 mutators, avoiding per-call seize LOCK XCHG/TLS overhead.
     const uintptr_t key = (uintptr_t)func;
     const V16HotSlot *slot = &g_hot_cache[hot_slot_idx(key, sig, (uint8_t)nargs)];
     const uint64_t ge = atomic_load_explicit(&g_hot_epoch, memory_order_acquire);
-    if (slot->global_epoch == ge && slot->func_key == key &&
-        slot->arity == (uint8_t)nargs && slot->sig_bits == sig &&
-        slot->fn_epoch != NULL &&
+    const uint64_t se = atomic_load_explicit(&slot->global_epoch, memory_order_acquire);
+#ifdef Py_GIL_DISABLED
+    if (se == ge && slot->func_key == key && slot->arity == (uint8_t)nargs &&
+        slot->sig_bits == sig) {
+        const uintptr_t *eb_ptr = NULL;
+        uint64_t clean_val = 0u;
+        if (!slot->has_safepoint || v16_eval_breaker_snapshot(&eb_ptr, &clean_val)) {
+            uint64_t out_bits[8];
+            uint16_t ret_tags = 0u;
+            uint8_t ret_arity = 0u;
+            const V16JitRuntime rt = {eb_ptr, (uintptr_t)clean_val, g_libm_table};
+            V16HotExecFn exec_fn = atomic_load_explicit(&g_hot_exec, memory_order_acquire);
+            if (exec_fn != NULL) {
+                const int32_t st = exec_fn(slot, raw, &rt, out_bits, &ret_tags, &ret_arity);
+                if (st == V16_HOT_MISS)
+                    return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(
+                        func, args, nargsf, kwnames, 0
+                    );
+                if (st != 0)
+                    return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(
+                        func, args, nargsf, kwnames, st
+                    );
+                return ret_arity == 1u
+                    ? box_hot_scalar(out_bits[0], (uint8_t)(ret_tags & 3u))
+                    : box_hot_tuple(out_bits, ret_tags, ret_arity);
+            }
+        }
+    }
+#else
+    // GIL-serialized fast path (#ifndef Py_GIL_DISABLED): main-interpreter GIL excludes all
+    // V16 mutators, avoiding per-call seize LOCK XCHG/TLS overhead.
+    if (se == ge && slot->func_key == key && slot->arity == (uint8_t)nargs &&
+        slot->sig_bits == sig && slot->fn_epoch != NULL &&
         atomic_load_explicit(slot->fn_epoch, memory_order_acquire) == slot->expected_epoch) {
         const uintptr_t *eb_ptr = NULL;
         uint64_t clean_val = 0u;
@@ -487,6 +549,7 @@ static inline PyObject *run_hot_slot(
                 : box_hot_tuple(out_bits, ret_tags, ret_arity);
         }
     }
+#endif
     return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(func, args, nargsf, kwnames, 0);
 }
 
@@ -512,12 +575,10 @@ static inline int fast_is_main_unobserved(void) {
     PyThreadState *ts = current_tstate();
     return ts != NULL && ts->interp == g_main_interp && !has_thread_observer(ts);
 }
-#endif
 
 static PyObject *vectorcall_trampoline(
     PyObject *func, PyObject *const *args, size_t nargsf, PyObject *kwnames
 ) {
-#ifndef Py_GIL_DISABLED
     const size_t nargs = PyVectorcall_NARGS(nargsf);
     if (kwnames == NULL && fast_is_main_unobserved()) {
         if (nargs <= 8u) {
@@ -529,28 +590,30 @@ static PyObject *vectorcall_trampoline(
             return trampoline_wide(func, args, nargsf, nargs);
         }
     }
-#endif
     return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(func, args, nargsf, kwnames, 0);
 }
 
-vectorcallfunc v16_hot_init(V16SlowVc slow_vc, const void *libm_table) {
+vectorcallfunc v16_hot_init(V16SlowVc slow_vc, const void *libm_table, V16HotExecFn hot_exec) {
     atomic_store_explicit(&g_slow_vc, slow_vc, memory_order_release);
-#ifndef Py_GIL_DISABLED
+#ifdef Py_GIL_DISABLED
+    atomic_store_explicit(&g_hot_exec, hot_exec, memory_order_release);
+#else
+    (void)hot_exec;
+#endif
     g_libm_table = libm_table;
     g_main_interp = PyInterpreterState_Main();
     g_small_ints = g_main_interp == NULL
         ? NULL
         : &g_main_interp->runtime->static_objects.singletons.small_ints[_PY_NSMALLNEGINTS];
-#else
-    (void)libm_table;
-#endif
     return vectorcall_trampoline;
 }
 
 void v16_hot_bump(void) {
-#ifndef Py_GIL_DISABLED
     atomic_fetch_add_explicit(&g_hot_epoch, 1u, memory_order_release);
-#endif
+}
+
+uint64_t v16_hot_epoch(void) {
+    return atomic_load_explicit(&g_hot_epoch, memory_order_acquire);
 }
 
 void v16_hot_put(
@@ -558,24 +621,21 @@ void v16_hot_put(
     uint16_t ret_tags, uint8_t ret_arity, uint8_t has_safepoint,
     const uint64_t *fn_epoch, uint64_t expected_epoch
 ) {
-#ifndef Py_GIL_DISABLED
-    g_hot_cache[hot_slot_idx(key, sig, arity)] = (V16HotSlot){
-        .global_epoch = atomic_load_explicit(&g_hot_epoch, memory_order_acquire),
-        .expected_epoch = expected_epoch,
-        .fn_epoch = (const _Atomic(uint64_t) *)fn_epoch,
-        .func_key = key,
-        .entry = entry,
-        .counters = (_Atomic(uint64_t) *)counters,
-        .sig_bits = sig,
-        .ret_tags = ret_tags,
-        .arity = arity,
-        .ret_arity = ret_arity,
-        .has_safepoint = has_safepoint,
-    };
-#else
-    (void)(key + sig + arity + ret_tags + ret_arity + has_safepoint + (uintptr_t)entry +
-           (uintptr_t)counters + (uintptr_t)fn_epoch + expected_epoch);
-#endif
+    V16HotSlot *slot = &g_hot_cache[hot_slot_idx(key, sig, arity)];
+    const uint64_t ge = atomic_load_explicit(&g_hot_epoch, memory_order_acquire);
+    // Publish payload strictly before global_epoch (Release), matching smr_loom invariant.
+    atomic_store_explicit(&slot->global_epoch, 0u, memory_order_release);
+    slot->expected_epoch = expected_epoch;
+    slot->fn_epoch = (const _Atomic(uint64_t) *)fn_epoch;
+    slot->func_key = key;
+    slot->entry = entry;
+    slot->counters = (_Atomic(uint64_t) *)counters;
+    slot->sig_bits = sig;
+    slot->ret_tags = ret_tags;
+    slot->arity = arity;
+    slot->ret_arity = ret_arity;
+    slot->has_safepoint = has_safepoint;
+    atomic_store_explicit(&slot->global_epoch, ge, memory_order_release);
 }
 
 uint32_t v16_enter_wide(
