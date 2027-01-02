@@ -13,7 +13,7 @@ use v16_codegen::{TargetArch, compile_graph};
 use v16_codepool::CodePool;
 use v16_ir::{
     BinaryOp, CmpPred, OpCategory, OpEffect, PRIM_OP_NAMES, PrimGraph, PrimOp, Terminator, ValType,
-    verify_graph,
+    optimize_graph, verify_graph,
 };
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use v16_ir::{EvalExit, EvalVal, Math1, Math2, UnaryOp, Val, eval_reference};
@@ -1334,6 +1334,95 @@ fn callee_saved_canary_and_sp_align() {
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn build_cfg_graph(
+    iops: Vec<BinaryOp>,
+    fops: Vec<BinaryOp>,
+    trips: i64,
+    a: i64,
+    b: i64,
+    x: f64,
+    y: f64,
+) -> (PrimGraph, [Val; 4]) {
+    let mut g = PrimGraph::new(vec![ValType::I64, ValType::I64, ValType::F64, ValType::F64]);
+    let e = g.entry;
+    let (pa, pb, px, py) = (g.param(e, 0), g.param(e, 1), g.param(e, 2), g.param(e, 3));
+    let z = g.const_i64(e, 0);
+    let one = g.const_i64(e, 1);
+    let n = g.const_i64(e, trips);
+    let hdr = g.add_block();
+    let then_b = g.add_block();
+    let else_b = g.add_block();
+    let latch = g.add_block();
+    let exit = g.add_block();
+    let (cnt, ia, fa) = (
+        g.add_block_param(hdr, ValType::I64),
+        g.add_block_param(hdr, ValType::I64),
+        g.add_block_param(hdr, ValType::F64),
+    );
+    let (li, lf) = (
+        g.add_block_param(latch, ValType::I64),
+        g.add_block_param(latch, ValType::F64),
+    );
+    g.set_term(
+        e,
+        Terminator::Jump {
+            target: hdr,
+            args: vec![z, pa, px],
+        },
+    );
+    let cond = g.compare(hdr, CmpPred::Lt, cnt, n);
+    g.set_term(
+        hdr,
+        Terminator::BranchIf {
+            cond,
+            then_bb: then_b,
+            then_args: vec![],
+            else_bb: exit,
+            else_args: vec![],
+        },
+    );
+    let mut iv = ia;
+    for op in iops {
+        iv = g.binary(then_b, op, iv, pb);
+    }
+    let mut fv = fa;
+    for op in fops {
+        fv = g.binary(then_b, op, fv, py);
+    }
+    let bc = g.compare(then_b, CmpPred::Gt, fv, px);
+    g.set_term(
+        then_b,
+        Terminator::BranchIf {
+            cond: bc,
+            then_bb: latch,
+            then_args: vec![iv, fv],
+            else_bb: else_b,
+            else_args: vec![],
+        },
+    );
+    let sq = g.unary(else_b, UnaryOp::Math(Math1::Sqrt), fv);
+    let ni = g.unary(else_b, UnaryOp::BitNot, iv);
+    g.set_term(
+        else_b,
+        Terminator::Jump {
+            target: latch,
+            args: vec![ni, sq],
+        },
+    );
+    let _ = g.safepoint(latch);
+    let nc = g.binary(latch, BinaryOp::Add, cnt, one);
+    g.set_term(
+        latch,
+        Terminator::Jump {
+            target: hdr,
+            args: vec![nc, li, lf],
+        },
+    );
+    g.set_term(exit, Terminator::Return(fa));
+    (g, [Val::I64(a), Val::I64(b), Val::F64(x), Val::F64(y)])
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn arb_cfg_graph() -> impl Strategy<Value = (PrimGraph, [Val; 4])> {
     let iop = prop_oneof![
         Just(BinaryOp::Add),
@@ -1374,86 +1463,82 @@ fn arb_cfg_graph() -> impl Strategy<Value = (PrimGraph, [Val; 4])> {
         fval.clone(),
         fval,
     )
-        .prop_map(|(iops, fops, trips, a, b, x, y)| {
-            let mut g =
-                PrimGraph::new(vec![ValType::I64, ValType::I64, ValType::F64, ValType::F64]);
-            let e = g.entry;
-            let (pa, pb, px, py) = (g.param(e, 0), g.param(e, 1), g.param(e, 2), g.param(e, 3));
-            let z = g.const_i64(e, 0);
-            let one = g.const_i64(e, 1);
-            let n = g.const_i64(e, trips);
-            let hdr = g.add_block();
-            let then_b = g.add_block();
-            let else_b = g.add_block();
-            let latch = g.add_block();
-            let exit = g.add_block();
-            let (cnt, ia, fa) = (
-                g.add_block_param(hdr, ValType::I64),
-                g.add_block_param(hdr, ValType::I64),
-                g.add_block_param(hdr, ValType::F64),
+        .prop_map(|(iops, fops, trips, a, b, x, y)| build_cfg_graph(iops, fops, trips, a, b, x, y))
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn check_opt_parity(
+    mut graph: PrimGraph,
+    args: [Val; 4],
+    with_guard: bool,
+) -> Result<(), TestCaseError> {
+    if with_guard {
+        let entry = graph.entry;
+        let p0 = graph.blocks[entry].insts[0];
+        let p1 = graph.blocks[entry].insts[1];
+        let (v0, _) = graph.insts[p0].result.expect("param 0");
+        let (v1, _) = graph.insts[p1].result.expect("param 1");
+        let gc = graph.compare(entry, CmpPred::Ne, v0, v1);
+        graph.guard(entry, gc, 42);
+    }
+    verify_graph(&graph).expect("verify orig");
+    let orig_res = eval_reference(&graph, &args, 50_000);
+    let mut opt = graph.clone();
+    optimize_graph(&mut opt);
+    verify_graph(&opt).expect("verify opt");
+    let opt_res = eval_reference(&opt, &args, 50_000);
+    match (&orig_res, &opt_res) {
+        (Ok(a), Ok(b)) => {
+            let (ea, eb) = (a.clone().unwrap_single(), b.clone().unwrap_single());
+            let both_nan =
+                matches!((ea, eb), (Val::F64(x), Val::F64(y)) if x.is_nan() && y.is_nan());
+            prop_assert!(
+                ea.bit_eq(eb) || both_nan,
+                "opt mismatch orig={ea:?} ({:#x}) opt={eb:?} ({:#x})",
+                ea.to_bits(),
+                eb.to_bits()
             );
-            let (li, lf) = (
-                g.add_block_param(latch, ValType::I64),
-                g.add_block_param(latch, ValType::F64),
+        }
+        (Err(e1), Err(e2)) => prop_assert_eq!(e1, e2, "opt exit mismatch"),
+        (l, r) => prop_assert!(false, "opt result kind mismatch orig={l:?} opt={r:?}"),
+    }
+    let host_art = compile_dual_host(&opt);
+    let pool = CodePool::new();
+    let unit = pool
+        .allocate(host_art.code(), host_art.prologue_cfi().cloned(), None)
+        .expect("seal opt");
+    let eb = 0usize;
+    let tbl = LibmTable::default();
+    let rt = JitRuntime {
+        eval_breaker_ptr: &eb,
+        clean_eval_breaker: 0,
+        libm_table: &tbl,
+    };
+    let raw: Vec<u64> = args.iter().map(|v| v.to_bits()).collect();
+    let mut out_bits = 0xDEAD_BEEF_CAFE_BABEu64;
+    // SAFETY: `unit` remains live and compiled code obeys the declared C ABI.
+    let f: extern "C" fn(*const u64, *const JitRuntime, *mut u64) -> i32 =
+        unsafe { std::mem::transmute(unit.rx_ptr()) };
+    let st = f(raw.as_ptr(), &rt, &mut out_bits);
+    match opt_res {
+        Ok(val) => {
+            let exp = val.unwrap_single();
+            prop_assert_eq!(st, STATUS_OK);
+            let got = Val::from_bits(exp.ty(), out_bits);
+            let both_nan =
+                matches!((exp, got), (Val::F64(x), Val::F64(y)) if x.is_nan() && y.is_nan());
+            prop_assert!(
+                got.bit_eq(exp) || both_nan,
+                "host mismatch got={got:?} ({:#x}) exp={exp:?} ({:#x})",
+                out_bits,
+                exp.to_bits()
             );
-            g.set_term(
-                e,
-                Terminator::Jump {
-                    target: hdr,
-                    args: vec![z, pa, px],
-                },
-            );
-            let cond = g.compare(hdr, CmpPred::Lt, cnt, n);
-            g.set_term(
-                hdr,
-                Terminator::BranchIf {
-                    cond,
-                    then_bb: then_b,
-                    then_args: vec![],
-                    else_bb: exit,
-                    else_args: vec![],
-                },
-            );
-            let mut iv = ia;
-            for op in iops {
-                iv = g.binary(then_b, op, iv, pb);
-            }
-            let mut fv = fa;
-            for op in fops {
-                fv = g.binary(then_b, op, fv, py);
-            }
-            let bc = g.compare(then_b, CmpPred::Gt, fv, px);
-            g.set_term(
-                then_b,
-                Terminator::BranchIf {
-                    cond: bc,
-                    then_bb: latch,
-                    then_args: vec![iv, fv],
-                    else_bb: else_b,
-                    else_args: vec![],
-                },
-            );
-            let sq = g.unary(else_b, UnaryOp::Math(Math1::Sqrt), fv);
-            let ni = g.unary(else_b, UnaryOp::BitNot, iv);
-            g.set_term(
-                else_b,
-                Terminator::Jump {
-                    target: latch,
-                    args: vec![ni, sq],
-                },
-            );
-            let _ = g.safepoint(latch);
-            let nc = g.binary(latch, BinaryOp::Add, cnt, one);
-            g.set_term(
-                latch,
-                Terminator::Jump {
-                    target: hdr,
-                    args: vec![nc, li, lf],
-                },
-            );
-            g.set_term(exit, Terminator::Return(fa));
-            (g, [Val::I64(a), Val::I64(b), Val::F64(x), Val::F64(y)])
-        })
+        }
+        // Pre-S8v2 ABI reports STATUS_DEOPT without reason; exact reason checked on orig vs opt above.
+        Err(EvalExit::Deopt(_)) => prop_assert_eq!(st, STATUS_DEOPT),
+        Err(other) => prop_assert!(false, "unexpected opt exit {other:?}"),
+    }
+    Ok(())
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -1469,7 +1554,7 @@ proptest! {
         let tbl = LibmTable::default();
         let rt = JitRuntime { eval_breaker_ptr: &eb, clean_eval_breaker: 0, libm_table: &tbl };
         let raw: Vec<u64> = args.iter().map(|v| v.to_bits()).collect();
-        let mut out_bits = 0u64;
+        let mut out_bits = 0xDEAD_BEEF_CAFE_BABEu64;
         // SAFETY: `unit` remains live and compiled code obeys the declared C ABI.
         let f: extern "C" fn(*const u64, *const JitRuntime, *mut u64) -> i32 =
             unsafe { std::mem::transmute(unit.rx_ptr()) };
@@ -1488,6 +1573,20 @@ proptest! {
             Err(other) => prop_assert!(false, "unexpected {other:?}"),
         }
     }
+
+    #[test]
+    fn opt_compile_parity_dual_isa((graph, args) in arb_cfg_graph(), with_guard in any::<bool>()) {
+        check_opt_parity(graph, args, with_guard)?;
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn opt_pos_zero_loop_parity() {
+    let (fg, fa) = build_cfg_graph(vec![BinaryOp::Add], vec![BinaryOp::Add], 1, 1, 2, 0.0, 0.0);
+    check_opt_parity(fg, fa, false).expect(
+        "fixed (iops=[Add], fops=[Add], trips=1, a=1, b=2, x=+0.0, y=+0.0, with_guard=false) opt parity",
+    );
 }
 
 #[test]

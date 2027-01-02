@@ -309,3 +309,300 @@ fn exp_copysign_purity_and_tuple() {
         EvalVal::Single(_) => panic!("expected tuple"),
     }
 }
+
+#[test]
+fn verify_rejects_malformed_graphs() {
+    let mut empty = PrimGraph::new(vec![]);
+    empty.blocks.clear();
+    assert_eq!(verify_graph(&empty), Err(VerifyErr::Empty));
+
+    let mut bad_entry = PrimGraph::new_i64(1);
+    let be = bad_entry.entry;
+    bad_entry.add_block_param(be, ValType::I64);
+    let bp = bad_entry.param(be, 0);
+    bad_entry.set_term(be, Terminator::Return(bp));
+    assert_eq!(verify_graph(&bad_entry), Err(VerifyErr::BadEntry));
+
+    let mut entry_pred = PrimGraph::new_i64(1);
+    let ee = entry_pred.entry;
+    entry_pred.set_term(
+        ee,
+        Terminator::Jump {
+            target: ee,
+            args: vec![],
+        },
+    );
+    assert_eq!(verify_graph(&entry_pred), Err(VerifyErr::EntryHasPreds));
+
+    let mut arity = PrimGraph::new_i64(1);
+    let ae = arity.entry;
+    let ap = arity.param(ae, 0);
+    let ab = arity.add_block();
+    let abp = arity.add_block_param(ab, ValType::I64);
+    arity.set_term(
+        ae,
+        Terminator::Jump {
+            target: ab,
+            args: vec![],
+        },
+    );
+    arity.set_term(ab, Terminator::Return(abp));
+    assert_eq!(
+        verify_graph(&arity),
+        Err(VerifyErr::ArityMismatch { from: ae, to: ab })
+    );
+    let _ = ap;
+
+    let mut dom = PrimGraph::new_i64(2);
+    let (da, db) = (dom.param(dom.entry, 0), dom.param(dom.entry, 1));
+    let dc = dom.compare(dom.entry, CmpPred::Lt, da, db);
+    let (dt, df) = (dom.add_block(), dom.add_block());
+    let dt_val = dom.binary(dt, BinaryOp::Add, da, db);
+    dom.set_term(
+        dom.entry,
+        Terminator::BranchIf {
+            cond: dc,
+            then_bb: dt,
+            then_args: vec![],
+            else_bb: df,
+            else_args: vec![],
+        },
+    );
+    dom.set_term(dt, Terminator::Return(dt_val));
+    dom.set_term(df, Terminator::Return(dt_val));
+    assert_eq!(
+        verify_graph(&dom),
+        Err(VerifyErr::NotDominated {
+            use_bb: df,
+            val: dt_val
+        })
+    );
+
+    let mut unreach = PrimGraph::new_i64(1);
+    let up = unreach.param(unreach.entry, 0);
+    let orphan = unreach.add_block();
+    unreach.set_term(unreach.entry, Terminator::Return(up));
+    unreach.set_term(orphan, Terminator::Return(up));
+    assert_eq!(
+        verify_graph(&unreach),
+        Err(VerifyErr::UnreachableBlock(orphan))
+    );
+
+    let mut bad_param = PrimGraph::new_i64(1);
+    let bad_p = bad_param.param(bad_param.entry, 0);
+    let pi = bad_param.blocks[bad_param.entry].insts[0];
+    bad_param.insts[pi].op = PrimOp::Param { index: 3 };
+    bad_param.set_term(bad_param.entry, Terminator::Return(bad_p));
+    assert!(matches!(
+        verify_graph(&bad_param),
+        Err(VerifyErr::BadParam { index: 3, .. })
+    ));
+
+    let mut dup_inst = PrimGraph::new_i64(1);
+    let dp = dup_inst.param(dup_inst.entry, 0);
+    let first_iid = dup_inst.blocks[dup_inst.entry].insts[0];
+    dup_inst.blocks[dup_inst.entry].insts.push(first_iid);
+    dup_inst.set_term(dup_inst.entry, Terminator::Return(dp));
+    assert_eq!(
+        verify_graph(&dup_inst),
+        Err(VerifyErr::DuplicateInst(first_iid))
+    );
+
+    let mut bad_ty = PrimGraph::new(vec![ValType::I64, ValType::Bool]);
+    let (ti, tb) = (bad_ty.param(bad_ty.entry, 0), bad_ty.param(bad_ty.entry, 1));
+    let iid = bad_ty.blocks[bad_ty.entry].insts[0];
+    let mut bad_inst = bad_ty.insts[iid];
+    bad_inst.op = PrimOp::Binary {
+        op: BinaryOp::Add,
+        lhs: ti,
+        rhs: tb,
+    };
+    let bi = bad_ty.insts.push(bad_inst);
+    bad_ty.blocks[bad_ty.entry].insts.push(bi);
+    bad_ty.set_term(bad_ty.entry, Terminator::Return(ti));
+    assert_eq!(
+        verify_graph(&bad_ty),
+        Err(VerifyErr::BadOp(
+            "binary op requires matching operand types"
+        ))
+    );
+
+    let mut ret_mis = PrimGraph::new(vec![ValType::I64, ValType::Bool]);
+    let (ra, rb) = (
+        ret_mis.param(ret_mis.entry, 0),
+        ret_mis.param(ret_mis.entry, 1),
+    );
+    let (rt, rf) = (ret_mis.add_block(), ret_mis.add_block());
+    ret_mis.set_term(
+        ret_mis.entry,
+        Terminator::BranchIf {
+            cond: rb,
+            then_bb: rt,
+            then_args: vec![],
+            else_bb: rf,
+            else_args: vec![],
+        },
+    );
+    ret_mis.set_term(rt, Terminator::Return(ra));
+    ret_mis.set_term(rf, Terminator::ReturnTuple(Box::new([ra, rb])));
+    assert_eq!(verify_graph(&ret_mis), Err(VerifyErr::ReturnTypeMismatch));
+
+    let mut bad_blk = PrimGraph::new_i64(1);
+    let ghost_bb = v16_ir::BlockId::new(99);
+    bad_blk.set_term(
+        bad_blk.entry,
+        Terminator::Jump {
+            target: ghost_bb,
+            args: vec![],
+        },
+    );
+    assert_eq!(verify_graph(&bad_blk), Err(VerifyErr::BadBlock(ghost_bb)));
+
+    let mut bad_inst = PrimGraph::new_i64(1);
+    let bip = bad_inst.param(bad_inst.entry, 0);
+    let ghost_iid = v16_ir::InstId::new(99);
+    bad_inst.blocks[bad_inst.entry].insts.push(ghost_iid);
+    bad_inst.set_term(bad_inst.entry, Terminator::Return(bip));
+    assert_eq!(verify_graph(&bad_inst), Err(VerifyErr::BadInst(ghost_iid)));
+
+    let mut bad_val = PrimGraph::new_i64(1);
+    let ghost_v = ValueId::new(99);
+    bad_val.set_term(bad_val.entry, Terminator::Return(ghost_v));
+    assert_eq!(verify_graph(&bad_val), Err(VerifyErr::BadValue(ghost_v)));
+
+    let mut dup_def = PrimGraph::new_i64(1);
+    let ddp = dup_def.param(dup_def.entry, 0);
+    let ddb = dup_def.add_block();
+    let _ = dup_def.add_block_param(ddb, ValType::I64);
+    dup_def.blocks[ddb].params[0].0 = ddp;
+    dup_def.set_term(
+        dup_def.entry,
+        Terminator::Jump {
+            target: ddb,
+            args: vec![ddp],
+        },
+    );
+    dup_def.set_term(ddb, Terminator::Return(ddp));
+    assert_eq!(verify_graph(&dup_def), Err(VerifyErr::DuplicateDef(ddp)));
+
+    let mut ty_mis = PrimGraph::new_i64(1);
+    let tmp = ty_mis.param(ty_mis.entry, 0);
+    let tmb = ty_mis.add_block();
+    ty_mis.set_term(
+        ty_mis.entry,
+        Terminator::BranchIf {
+            cond: tmp,
+            then_bb: tmb,
+            then_args: vec![],
+            else_bb: tmb,
+            else_args: vec![],
+        },
+    );
+    ty_mis.set_term(tmb, Terminator::Return(tmp));
+    assert_eq!(
+        verify_graph(&ty_mis),
+        Err(VerifyErr::TypeMismatch {
+            expected: ValType::Bool,
+            got: ValType::I64
+        })
+    );
+}
+
+#[test]
+fn hypot_dekker_matches_fma_bits() {
+    use v16_ir::stdlib_math::{py_hypot_f64, py_hypot_f64_dekker};
+    let check = |x: f64, y: f64| {
+        let a = py_hypot_f64(x, y);
+        let b = py_hypot_f64_dekker(x, y);
+        if a.is_nan() && b.is_nan() {
+            return;
+        }
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "hypot mismatch x={x:e} ({:#x}) y={y:e} ({:#x}) fma={a:e} ({:#x}) dekker={b:e} ({:#x})",
+            x.to_bits(),
+            y.to_bits(),
+            a.to_bits(),
+            b.to_bits()
+        );
+    };
+    let edges = [
+        0.0_f64,
+        -0.0,
+        f64::from_bits(1),
+        f64::from_bits(0x000f_ffff_ffff_ffff),
+        f64::MIN_POSITIVE,
+        f64::from_bits(0x23c0_0000_0000_0000), // 2^-451
+        f64::from_bits(0x23d0_0000_0000_0000), // 2^-450
+        f64::from_bits(0x23e0_0000_0000_0000), // 2^-449
+        1.0,
+        3.0,
+        4.0,
+        0.6,
+        0.8,
+        f64::from_bits(0x5f20_0000_0000_0000), // 2^499
+        f64::from_bits(0x5f30_0000_0000_0000), // 2^500
+        f64::from_bits(0x5f40_0000_0000_0000), // 2^501
+        f64::MAX,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        f64::from_bits(0x7ff8_0000_0000_0001),
+    ];
+    for &x in &edges {
+        for &y in &edges {
+            check(x, y);
+        }
+    }
+    // Targeted near-midpoint & huge-ratio pairs exercising `hypot_midpoint_safe`.
+    for scale in [
+        1.0,
+        f64::from_bits(0x23d0_0000_0000_0000), // 2^-450
+        f64::from_bits(0x5f30_0000_0000_0000), // 2^500
+    ] {
+        for (bx, by) in [
+            (289.0 / 256.0, 17.0 * f64::from_bits(0x3e10_0000_0000_0000)),
+            (25.0 / 16.0, 5.0 * f64::from_bits(0x3e30_0000_0000_0000)),
+            (1.0, f64::from_bits(0x3ca0_0000_0000_0000)), // y = 2^-53 * x
+            (1.0, f64::from_bits(0x3cb0_0000_0000_0000)), // y = 2^-52 * x
+            (1.0, f64::from_bits(0x3e40_0000_0000_0000)), // y = 2^-27 * x
+            (1.0, f64::from_bits(0x3e50_0000_0000_0000)), // y = 2^-26 * x
+        ] {
+            for d in -4i64..=4 {
+                let py = f64::from_bits((by * scale).to_bits().wrapping_add_signed(d));
+                check(bx * scale, py);
+                check(py, bx * scale);
+            }
+        }
+    }
+    let mut s = 0x517c_c1b7_2722_0a95u64;
+    let mut next_u64 = || {
+        s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let exps = [0u64, 1, 572, 573, 574, 1023, 1522, 1523, 1524, 2046];
+    for _ in 0..10_000 {
+        let sign_x = (next_u64() & 1) << 63;
+        let sign_y = (next_u64() & 1) << 63;
+        let ex = if (next_u64() & 3) == 0 {
+            exps[(next_u64() as usize) % exps.len()]
+        } else {
+            next_u64() % 2047
+        };
+        let ey = if (next_u64() & 3) == 0 {
+            exps[(next_u64() as usize) % exps.len()]
+        } else {
+            next_u64() % 2047
+        };
+        let mx = next_u64() & 0x000f_ffff_ffff_ffff;
+        let my = next_u64() & 0x000f_ffff_ffff_ffff;
+        check(
+            f64::from_bits(sign_x | (ex << 52) | mx),
+            f64::from_bits(sign_y | (ey << 52) | my),
+        );
+    }
+}
