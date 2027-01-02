@@ -1703,6 +1703,7 @@ def _check_sloc_authority_cfg_test(tmp: Path) -> int:
         "\n#[cfg(test)]\nmod extra_t {\n"
         "    //! Tests for the representation.\n"
         "    /*! Block inner doc. */\n"
+        "    #![allow(dead_code)]\n"
         "    #[test]\n    fn ok_t() { assert_eq!(1, 1); }\n}\n"
     )
     for rel in ("crates/v16-ir/src/rep.rs", "crates/v16-ir/src/stdlib_math.rs"):
@@ -1718,10 +1719,10 @@ def _check_sloc_authority_cfg_test(tmp: Path) -> int:
         ("rust_sloc.code", after["rust_sloc"]["code"], base["rust_sloc"]["code"]),
         ("subsystems.ir.code", after["subsystems"]["ir"]["code"], base["subsystems"]["ir"]["code"]),
         ("crates.v16-ir.code", after["rust_sloc"]["crates"]["v16-ir"]["code"], base["rust_sloc"]["crates"]["v16-ir"]["code"]),
-        ("excluded_test_code", after["excluded_test_code"], base["excluded_test_code"] + 5),
-        ("excluded_stdlib_test_code", after["excluded_stdlib_test_code"], base["excluded_stdlib_test_code"] + 5),
-        ("raw_total_code", after["raw_total_code"], base["raw_total_code"] + 5),
-        ("raw_stdlib_code", after["raw_stdlib_code"], base["raw_stdlib_code"] + 5),
+        ("excluded_test_code", after["excluded_test_code"], base["excluded_test_code"] + 6),
+        ("excluded_stdlib_test_code", after["excluded_stdlib_test_code"], base["excluded_stdlib_test_code"] + 6),
+        ("raw_total_code", after["raw_total_code"], base["raw_total_code"] + 6),
+        ("raw_stdlib_code", after["raw_stdlib_code"], base["raw_stdlib_code"] + 6),
     ]
     for name, got, exp in checks:
         if got != exp:
@@ -1743,17 +1744,23 @@ def _check_sloc_authority_cfg_test(tmp: Path) -> int:
         line = next((ln for ln in txt_proc.stdout.splitlines() if ln.startswith(prefix)), "")
         if f"{ir_want} code" not in line:
             raise AssertionError(f"text row drifted [{prefix}]: got {line!r}, want {ir_want} code")
-    # Adding 1 production line increases total, subsystem, and crate by exactly +1.
+    # Adding 1 Rust prod line plus 4 C lines containing comment markers in literals increases counts by +1 and +4.
     rep_p = copy_root / "crates/v16-ir/src/rep.rs"
     rep_p.write_text(rep_p.read_text(encoding="utf-8") + "\npub const SLOC_PROBE: u32 = 1;\n", encoding="utf-8")
+    c_p = copy_root / "crates/v16-py/c_island/py315.c"
+    c_p.write_text(
+        c_p.read_text(encoding="utf-8")
+        + '\nconst char *sloc_m1 = "/*";\nconst char *sloc_m2 = "//";\nint sloc_m3 = \'/*\';\nint sloc_after = 1;\n',
+        encoding="utf-8",
+    )
     plus1 = run_sloc(copy_root, target_dir=auth_target)
     for name, got, exp in (
-        ("plus1.total", plus1["total"]["code"], base["total"]["code"] + 1),
+        ("plus1.total", plus1["total"]["code"], base["total"]["code"] + 5),
         ("plus1.ir", plus1["subsystems"]["ir"]["code"], base["subsystems"]["ir"]["code"] + 1),
         ("plus1.v16-ir", plus1["rust_sloc"]["crates"]["v16-ir"]["code"], base["rust_sloc"]["crates"]["v16-ir"]["code"] + 1),
     ):
         if got != exp:
-            raise AssertionError(f"sloc +1 prod line drift [{name}]: got {got}, expected {exp}")
+            raise AssertionError(f"sloc +1/+4c prod line drift [{name}]: got {got}, expected {exp}")
     # Over-ceiling workspace still reports exact authoritative production and exclusion counts.
     ratchet_p = copy_root / "bench/ratchet.json"
     rj = json.loads(ratchet_p.read_text(encoding="utf-8"))
@@ -1774,7 +1781,7 @@ def _check_sloc_authority_cfg_test(tmp: Path) -> int:
         over["total"]["code"] != plus1["total"]["code"]
         or over["subsystems"]["ir"]["code"] != plus1["subsystems"]["ir"]["code"]
         or over["rust_sloc"]["crates"]["v16-ir"]["code"] != plus1["rust_sloc"]["crates"]["v16-ir"]["code"]
-        or over["excluded_test_code"] != base["excluded_test_code"] + 5
+        or over["excluded_test_code"] != base["excluded_test_code"] + 6
         or not any("anti-magic[core-sloc]" in e for e in over["parse_errors"])
     ):
         raise AssertionError(f"over-ceiling --sloc --json lost production counts: {over}")
@@ -1789,7 +1796,7 @@ def _check_sloc_authority_cfg_test(tmp: Path) -> int:
     if over_txt.returncode == 0 or "anti-magic[core-sloc]" not in over_txt.stderr:
         raise AssertionError(f"expected non-zero core-sloc error in text mode: rc={over_txt.returncode} err={over_txt.stderr!r}")
     want_core_hdr = f"Core Engine SLOC (Rust + C11 island): {plus1['total']['code']} code"
-    want_excl = f"cfg_test_ex : {base['excluded_test_code'] + 5:6d} core"
+    want_excl = f"cfg_test_ex : {base['excluded_test_code'] + 6:6d} core"
     if want_core_hdr not in over_txt.stdout or want_excl not in over_txt.stdout:
         raise AssertionError(f"over-ceiling --sloc text lost counts: {over_txt.stdout!r}")
     ir_plus1 = plus1["subsystems"]["ir"]["code"]

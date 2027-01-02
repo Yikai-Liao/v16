@@ -1370,8 +1370,7 @@ fn is_inert_mod_attr(attr: &Attribute) -> bool {
         return false;
     }
     match attr.style {
-        AttrStyle::Outer => INERT_MOD_ATTRS.contains(&seg.as_str()),
-        AttrStyle::Inner(_) => seg == "doc",
+        AttrStyle::Outer | AttrStyle::Inner(_) => INERT_MOD_ATTRS.contains(&seg.as_str()),
     }
 }
 
@@ -1846,6 +1845,50 @@ fn cfg_test_mod_sloc_accounting() {
     );
     let (_, ip, ie) = count_rust_prod_sloc(inner_doc_mod, "inner_doc_mod.rs").expect("parse ok");
     assert_eq!((ip, ie), (0, 5), "inner doc moved #[cfg(test)] mod to prod");
+    // Both outer #[allow(dead_code)] and inner #![allow(dead_code)] keep a 6-line test mod excluded.
+    let outer_allow_mod = concat!(
+        "#[cfg(test)]\n",
+        "#[allow(dead_code)]\n",
+        "mod allowed_tests {\n",
+        "    #[test]\n",
+        "    fn allowed_check_ok() { assert!(true); }\n",
+        "}\n",
+    );
+    let inner_allow_mod = concat!(
+        "#[cfg(test)]\n",
+        "mod allowed_tests {\n",
+        "    #![allow(dead_code)]\n",
+        "    #[test]\n",
+        "    fn allowed_check_ok() { assert!(true); }\n",
+        "}\n",
+    );
+    for (name, src) in [
+        ("outer_allow_mod.rs", outer_allow_mod),
+        ("inner_allow_mod.rs", inner_allow_mod),
+    ] {
+        let (_, prod, excl) = count_rust_prod_sloc(src, name).expect("parse ok");
+        assert_eq!((prod, excl), (0, 6), "{name}: got ({prod}, {excl})");
+    }
+}
+
+#[test]
+fn c_comment_markers_in_literals_kept() {
+    let src = concat!(
+        "const char *m_blk = \"/*\";\n",
+        "int after_blk = 1;\n",
+        "const char *m_line = \"//\";\n",
+        "int after_line = 2;\n",
+        "int m_ch = '/';\n",
+        "int m_multi = '/*';\n",
+        "int after_ch = 3;\n",
+        "/* real block comment\n",
+        "   continued */\n",
+        "// real line comment\n",
+        "int tail = 4;\n",
+    );
+    let stripped = strip_c_comments(src);
+    let live = stripped.lines().filter(|ln| !ln.trim().is_empty()).count();
+    assert_eq!(live, 8, "stripped={stripped:?}");
 }
 
 #[test]
