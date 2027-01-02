@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -861,9 +861,9 @@ class TestAntiCheatGates(unittest.TestCase):
 
     def test_leaderboard_tail_and_blockers(self) -> None:
         """Worst-5 tail floor enforces hard fail in refactor mode; blockers cluster opcodes."""
-        # Unsorted rows: slowest case sits past index 5; cpython_ns and v16_ns orders differ.
+        # Unsorted rows: slowest case sits past index 5; native case has largest cpython_ns.
         specs = (
-            ("c_fast", 2.0, 100.0, 50.0, True),
+            ("c_fast", 2.0, 1200.0, 600.0, True),
             ("c_v16_hi", 1.1, 200.0, 999.0, False),
             ("c_mid", 0.9, 500.0, 550.0, False),
             ("c_cpy_hi", 1.4, 900.0, 640.0, False),
@@ -961,17 +961,47 @@ class TestAntiCheatGates(unittest.TestCase):
         self.assertEqual((len(fails), len(warns)), (1, 0), (fails, warns))
         self.assertIn("missing case-level speedup data", fails[0])
 
-        # Out-of-tier --case IDs and --case + --check-ratchet must fail loudly.
+        # Out-of-tier --case IDs, bad --repeats, and --case + --check-ratchet must fail loudly.
         with self.assertRaisesRegex(ValueError, "unknown tiered py315 serial PR case_id"):
             honest_leaderboard.run_leaderboard(case_id="zero_tax_lifecycle/uncompiled_leaf_exact/pr_core@serial")
-        with mock.patch.object(
-            sys,
-            "argv",
-            ["leaderboard", "--case", "scalar_algebra/libm_frame_pure/pr_core@serial", "--check-ratchet"],
-        ):
-            with self.assertRaises(SystemExit) as cm:
-                honest_leaderboard.main()
+        for bad_rep in (0, -1, True):
+            with self.assertRaisesRegex(ValueError, "repeats must be a positive int"):
+                honest_leaderboard.run_leaderboard(repeats=bad_rep)  # type: ignore[arg-type]
+        for bad_cli_rep in ("0", "-1"):
+            err_buf = io.StringIO()
+            with mock.patch.object(sys, "argv", ["leaderboard", "--repeats", bad_cli_rep]):
+                with redirect_stderr(err_buf), self.assertRaises(SystemExit) as cm:
+                    honest_leaderboard.main()
             self.assertEqual(cm.exception.code, 2)
+            self.assertIn("--repeats must be >= 1", err_buf.getvalue())
+        valid_case = "scalar_algebra/libm_frame_pure/pr_core@serial"
+        err_buf = io.StringIO()
+        with mock.patch.object(sys, "argv", ["leaderboard", "--case", valid_case, "--check-ratchet"]):
+            with redirect_stderr(err_buf), self.assertRaises(SystemExit) as cm:
+                honest_leaderboard.main()
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("cannot be combined with --check-ratchet", err_buf.getvalue())
+
+        seen_calls: list[tuple[str, int, int | None]] = []
+        orig_measure = honest_leaderboard._measure_case
+
+        def spy_measure(v16_mod: Any, case: Any, seed: int, repeats: int | None, quick: bool) -> dict[str, Any]:
+            seen_calls.append((case.id, seed, repeats))
+            return orig_measure(v16_mod, case, seed, repeats, quick)
+
+        out_buf = io.StringIO()
+        with (
+            mock.patch.object(honest_leaderboard, "_measure_case", side_effect=spy_measure),
+            mock.patch.object(sys, "argv", ["leaderboard", "--case", valid_case, "--seed", "17", "--repeats", "2", "--json"]),
+            redirect_stdout(out_buf),
+        ):
+            rc = honest_leaderboard.main()
+        self.assertEqual(rc, 0)
+        payload = json.loads(out_buf.getvalue())
+        self.assertEqual(payload["total_cases"], 1)
+        self.assertEqual(payload["seed"], 17)
+        self.assertEqual(payload["tiers"][0]["results"][0]["id"], valid_case)
+        self.assertEqual(seen_calls, [(valid_case, 17, 2)])
 
         # Bytecode extractor identifies Python 3.15 subscript opcodes.
         def sub_fn(xs: list[int]) -> int:

@@ -308,6 +308,8 @@ def run_leaderboard(
     """Run honest 3-tier benchmark comparison and return structured report."""
     import v16
 
+    if repeats is not None and (isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 1):
+        raise ValueError(f"repeats must be a positive int, got {repeats!r}")
     started = time.perf_counter()
     all_rows: list[dict[str, Any]] = []
     tier_summaries: list[dict[str, Any]] = []
@@ -546,6 +548,8 @@ def main() -> int:
         help="Override ratchet_mode from ratchet JSON ('strict' or 'refactor')",
     )
     args = parser.parse_args()
+    if args.repeats is not None and args.repeats < 1:
+        parser.error("--repeats must be >= 1")
     if args.case_id is not None and args.check_ratchet is not None:
         parser.error("--case cannot be combined with --check-ratchet")
     report = run_leaderboard(
