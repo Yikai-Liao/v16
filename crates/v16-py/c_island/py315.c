@@ -362,19 +362,24 @@ uint32_t v16_unbox_scalar(PyObject *obj, uint64_t *bits) {
 
 static _Atomic(V16SlowVc) g_slow_vc = NULL;
 
-#ifndef Py_GIL_DISABLED
 static inline uint32_t enter_unbox(
     PyObject *func, PyObject *const *args, size_t nargs, uint64_t *raw,
-    uint64_t *sig_out, size_t max_nargs, int check_arity
+    uint64_t *sig_out, size_t max_nargs
 ) {
     const PyFunctionObject *fo = (const PyFunctionObject *)func;
+#ifdef Py_GIL_DISABLED
+    int plain = 0;
+    Py_BEGIN_CRITICAL_SECTION(func);
+    plain = (fo->func_defaults == NULL && fo->func_kwdefaults == NULL && fo->func_closure == NULL);
+    Py_END_CRITICAL_SECTION();
+    if (!plain) return V16_ENTER_NOT_PLAIN;
+    if (nargs > max_nargs) return V16_ENTER_BAD_ARGS;
+#else
     if (((uintptr_t)fo->func_defaults | (uintptr_t)fo->func_kwdefaults |
          (uintptr_t)fo->func_closure) != 0u)
         return V16_ENTER_NOT_PLAIN;
     if (nargs > max_nargs) return V16_ENTER_BAD_ARGS;
-    if (check_arity && (fo->func_code == NULL ||
-                        ((const PyCodeObject *)fo->func_code)->co_argcount != (int)nargs))
-        return V16_ENTER_BAD_ARGS;
+#endif
     uint64_t sig = 0u;
     for (size_t i = 0; i < nargs; ++i) {
         PyObject *arg = args[i];
@@ -562,7 +567,7 @@ static V16_NOINLINE PyObject *trampoline_wide(
 ) {
     uint64_t raw[32];
     uint64_t sig = 0u;
-    if (enter_unbox(func, args, nargs, raw, &sig, 32u, 0) == V16_ENTER_OK)
+    if (enter_unbox(func, args, nargs, raw, &sig, 32u) == V16_ENTER_OK)
         return run_hot_slot(func, args, nargsf, NULL, raw, nargs, sig);
     return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(func, args, nargsf, NULL, 0);
 }
@@ -588,7 +593,7 @@ static PyObject *vectorcall_trampoline(
         if (nargs <= 8u) {
             uint64_t raw[8];
             uint64_t sig = 0u;
-            if (enter_unbox(func, args, nargs, raw, &sig, 8u, 0) == V16_ENTER_OK)
+            if (enter_unbox(func, args, nargs, raw, &sig, 8u) == V16_ENTER_OK)
                 return run_hot_slot(func, args, nargsf, kwnames, raw, nargs, sig);
         } else if (nargs <= 32u) {
             return trampoline_wide(func, args, nargsf, nargs);
