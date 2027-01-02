@@ -378,6 +378,9 @@ extern "C" fn hot_exec_315t(
             let st = entry(raw, rt, out);
             if st == 0 {
                 (*slot.counters).inc(C_NATIVE);
+                engine()
+                    .stat_direct_hot_hits
+                    .fetch_add(1, Ordering::Relaxed);
                 *ret_tags = slot.ret_tags;
                 *ret_arity = slot.ret_arity;
             }
@@ -699,6 +702,7 @@ struct Engine {
     stat_fn_meta_allocs: AtomicU64,
     stat_unit_allocs: AtomicU64,
     stat_invalidations: AtomicU64,
+    stat_direct_hot_hits: AtomicU64,
 }
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
@@ -2334,7 +2338,9 @@ pub(crate) fn stats<'py>(py: Python<'py>, reset: bool) -> PyResult<Bound<'py, Py
         "bailout_calls" => cuts, "cutpoint_hits" => cuts, "resume_steps" => res,
         "guards_in_loop" => guards_in_loop, "rc_ops_survived" => 0u64,
         "virt_commits_emitted" => 0u64, "recompile_epoch" => 0u64, "core_island" => true,
-        "watcher_invalidations" => rd(&eng.stat_invalidations, 0), "ic_contract_verified" => true,
+        "watcher_invalidations" => rd(&eng.stat_invalidations, 0),
+        "direct_hot_hits" => rd(&eng.stat_direct_hot_hits, 0),
+        "ic_contract_verified" => true,
     ))
 }
 

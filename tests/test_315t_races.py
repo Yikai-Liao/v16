@@ -307,49 +307,95 @@ class TestFreeThreadedRaces(unittest.TestCase):
     def test_single_flight_compiles_once(self) -> None:
         """Eight concurrent threads warming one cold function must allocate only one unit."""
         _V16.enable(warmup=1)
-        ns: dict[str, Any] = {}
-        exec("def cold_sf(a, b):\n    return (a * 3) + (b ^ 7)\n", ns)
-        cold_sf = ns["cold_sf"]
-        s0 = _V16.stats()
-        bar = threading.Barrier(8, timeout=15)
-        errs: list[BaseException] = []
-
-        def racer(tid: int) -> None:
-            try:
-                bar.wait()
-                for i in range(40):
-                    got = cold_sf(tid + i, i)
-                    want = ((tid + i) * 3) + (i ^ 7)
-                    if got != want:
-                        raise AssertionError(f"tid={tid} i={i} got={got} want={want}")
-            except BaseException as exc:  # noqa: BLE001 - capture single-flight worker failure for join check
-                errs.append(exc)
-
-        ts = [threading.Thread(target=racer, args=(t,)) for t in range(8)]
-        for t in ts:
-            t.start()
-        for t in ts:
-            t.join(timeout=30)
-            self.assertFalse(t.is_alive())
-        self.assertEqual(errs, [])
-        s1 = _V16.stats()
-        self.assertEqual(s1["unit_allocs"] - s0["unit_allocs"], 1, (s0, s1))
-        sf_info = _V16.inspect(cold_sf)
-        self.assertTrue(sf_info["compiled"], sf_info)
-        self.assertGreater(sf_info["native_ok_returns"], 0, sf_info)
-        self.assertEqual(sf_info["deopt_exits"], 0, sf_info)
-        self.assertEqual(
-            sf_info["native_ok_returns"] + sf_info["stock_fallbacks"] + sf_info["deopt_exits"],
-            8 * 40,
-            sf_info,
+        is_ft = hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()
+        body = "\n".join(f"    acc = acc + (a ^ {k}) + (b ^ {k + 1})" for k in range(1, 65))
+        fbody = "\n".join(f"    acc = acc + a + b + {float(k)}" for k in range(1, 65))
+        targets = (
+            ("cold_sf_int", f"def cold_sf_int(a, b):\n    acc = 0\n{body}\n    return acc\n", 1, 2),
+            (
+                "cold_sf_flt",
+                f"def cold_sf_flt(a, b):\n    acc = 0.0\n{fbody}\n    return acc\n",
+                1.5,
+                2.25,
+            ),
         )
-        # Clean post-race sequential native witness window.
-        for i in range(4):
-            self.assertEqual(cold_sf(i, i), (i * 3) + (i ^ 7))
-        sf_post = _V16.inspect(cold_sf)
-        self.assertEqual(sf_post["native_ok_returns"] - sf_info["native_ok_returns"], 4, sf_post)
-        self.assertEqual(sf_post["stock_fallbacks"] - sf_info["stock_fallbacks"], 0, sf_post)
-        self.assertEqual(sf_post["deopt_exits"] - sf_info["deopt_exits"], 0, sf_post)
+        for name, src, base_a, base_b in targets:
+            ns: dict[str, Any] = {}
+            exec(src, ns)
+            fn = ns[name]
+            ref_ns: dict[str, Any] = {}
+            exec(src, ref_ns)
+            ref_fn = ref_ns[name]
+            with _V16.disabled():
+                expected_grid = {(t, i): ref_fn(base_a + t + i, base_b + i) for t in range(8) for i in range(40)}
+            s0 = _V16.stats()
+            bar = threading.Barrier(8, timeout=15)
+            errs: list[BaseException] = []
+
+            def racer(tid: int) -> None:
+                try:
+                    bar.wait()
+                    for i in range(40):
+                        got = fn(base_a + tid + i, base_b + i)
+                        want = expected_grid[(tid, i)]
+                        if got != want:
+                            raise AssertionError(
+                                f"{name} tid={tid} i={i} args=({base_a + tid + i!r}, {base_b + i!r}) "
+                                f"got={got!r} want={want!r}"
+                            )
+                except BaseException as exc:  # noqa: BLE001 - capture single-flight worker failure for join check
+                    errs.append(exc)
+
+            ts = [threading.Thread(target=racer, args=(t,)) for t in range(8)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join(timeout=30)
+                self.assertFalse(t.is_alive())
+            self.assertEqual(errs, [])
+            s1 = _V16.stats()
+            self.assertEqual(s1["unit_allocs"] - s0["unit_allocs"], 1, (name, s0, s1))
+            sf_info = _V16.inspect(fn)
+            self.assertTrue(sf_info["compiled"], (name, sf_info))
+            self.assertGreater(sf_info["native_ok_returns"], 0, (name, sf_info))
+            self.assertEqual(sf_info["deopt_exits"], 0, (name, sf_info))
+            if is_ft:
+                self.assertGreaterEqual(
+                    sf_info["stock_fallbacks"],
+                    1,
+                    f"{name}: expected at least 1 contended stock fallback on 3.15t, got {sf_info}",
+                )
+            self.assertEqual(
+                sf_info["native_ok_returns"] + sf_info["stock_fallbacks"] + sf_info["deopt_exits"],
+                8 * 40,
+                (name, sf_info),
+            )
+            # Clean post-race sequential native witness window.
+            for i in range(4):
+                got = fn(base_a + i, base_b + i)
+                want = expected_grid[(0, i)]
+                self.assertEqual(
+                    got,
+                    want,
+                    f"{name} post-race ({base_a + i!r}, {base_b + i!r}): got={got!r} want={want!r}",
+                )
+            sf_post = _V16.inspect(fn)
+            label = f"{name} post-race inputs=0..3"
+            self.assertEqual(
+                sf_post["native_ok_returns"] - sf_info["native_ok_returns"],
+                4,
+                (label, sf_info, sf_post),
+            )
+            self.assertEqual(
+                sf_post["stock_fallbacks"] - sf_info["stock_fallbacks"],
+                0,
+                (label, sf_info, sf_post),
+            )
+            self.assertEqual(
+                sf_post["deopt_exits"] - sf_info["deopt_exits"],
+                0,
+                (label, sf_info, sf_post),
+            )
 
     def test_direct_hot_315t_and_toggle(self) -> None:
         """DirectHot256 narrow/wide calls must survive disable/enable on local closures."""
@@ -430,6 +476,7 @@ class TestFreeThreadedRaces(unittest.TestCase):
         import builtins
 
         bname = "_v16_race_rate"
+        is_ft = hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()
         _V16.enable(warmup=1)
         try:
             for mode in ("global", "builtin", "shadow"):
@@ -439,7 +486,10 @@ class TestFreeThreadedRaces(unittest.TestCase):
                 mul = ns["mul"]
                 # Warm DirectHot256 slot with verified native witness before concurrent mutation.
                 for i in range(60):
-                    self.assertEqual(mul(i), i * 2)
+                    got = mul(i)
+                    self.assertEqual(
+                        got, i * 2, f"initial warmup mode={mode} i={i}: got={got!r} want={i * 2!r}"
+                    )
                 assert_native_witness(self, _V16.inspect(mul), min_calls=50, label=f"mul_{mode}")
                 for rnd in range(40):
                     if mode == "global":
@@ -450,7 +500,14 @@ class TestFreeThreadedRaces(unittest.TestCase):
                         ns.pop(bname, None)
                         setattr(builtins, bname, 2)
                     for i in range(8):
-                        self.assertEqual(mul(i), i * 2)
+                        got = mul(i)
+                        self.assertEqual(
+                            got,
+                            i * 2,
+                            f"round reset mode={mode} rnd={rnd} i={i}: got={got!r} want={i * 2!r}",
+                        )
+                    dh_pre = _V16.stats()["direct_hot_hits"]
+                    warm_bar = threading.Barrier(5, timeout=15)
                     bar = threading.Barrier(5, timeout=15)
                     written = threading.Event()
                     errs: list[BaseException] = []
@@ -459,8 +516,13 @@ class TestFreeThreadedRaces(unittest.TestCase):
                         try:
                             # Populate this thread's own TLS DirectHot256 slot before the write.
                             for k in range(4):
-                                if mul(k) != k * 2:
-                                    raise AssertionError(f"pre-write warmup mismatch {mode} k={k}")
+                                got = mul(k)
+                                want = k * 2
+                                if got != want:
+                                    raise AssertionError(
+                                        f"reader warmup mode={mode} rnd={rnd} k={k}: got={got!r} want={want!r}"
+                                    )
+                            warm_bar.wait()
                             bar.wait()
                             for j in range(120):
                                 was_written = written.is_set()
@@ -473,19 +535,29 @@ class TestFreeThreadedRaces(unittest.TestCase):
                                 got = mul(3)
                                 if saw_new and got != 15:
                                     raise AssertionError(
-                                        f"stale {mode} rnd={rnd} j={j}: saw 5 but got {got}"
+                                        f"stale mode={mode} rnd={rnd} j={j} arg=3: saw 5 got={got!r} want=15"
                                     )
                                 if got not in (6, 15):
-                                    raise AssertionError(f"bad {mode} value: {got}")
+                                    raise AssertionError(
+                                        f"bad value mode={mode} rnd={rnd} j={j} arg=3: got={got!r}"
+                                    )
                                 if was_written and got != 15:
                                     raise AssertionError(
-                                        f"post-write stale {mode} rnd={rnd} j={j}: got {got}"
+                                        f"post-write stale mode={mode} rnd={rnd} j={j} arg=3: got={got!r} want=15"
                                     )
                         except BaseException as exc:  # noqa: BLE001 - capture hot-read race failure for join check
                             errs.append(exc)
 
                     def writer() -> None:
                         try:
+                            warm_bar.wait()
+                            if is_ft:
+                                dh_now = _V16.stats()["direct_hot_hits"]
+                                if dh_now - dh_pre <= 0:
+                                    raise AssertionError(
+                                        f"no direct hot_exec_315t hits pre-write mode={mode} rnd={rnd}: "
+                                        f"dh_pre={dh_pre} dh_now={dh_now}"
+                                    )
                             bar.wait()
                             if mode == "global":
                                 ns[bname] = 5
@@ -506,7 +578,12 @@ class TestFreeThreadedRaces(unittest.TestCase):
                         t.join(timeout=30)
                         self.assertFalse(t.is_alive())
                     self.assertEqual(errs, [])
-                    self.assertEqual(mul(4), 20)
+                    got_post = mul(4)
+                    self.assertEqual(
+                        got_post,
+                        20,
+                        f"post-write check mode={mode} rnd={rnd} arg=4: got={got_post!r} want=20",
+                    )
         finally:
             if hasattr(builtins, bname):
                 delattr(builtins, bname)
