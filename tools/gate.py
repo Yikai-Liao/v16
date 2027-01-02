@@ -117,6 +117,7 @@ def lane_pr(args: argparse.Namespace) -> None:
     _run([py, "tests/test_diff_fuzzer.py"], env=py_env)
     _run([py, "tests/test_diff_fuzzer.py", "--profiles", "all", "--count", "500", "--workers", "4"], env=py_env)
     _run([py, "tests/test_stdlib_diff.py"], env=py_env)
+    _run([py, "tests/test_z3_prim_ir.py"], env=py_env)
     if not args.skip_bench:
         # Timed wall-clock gates run under the baseline allocator even when callers set PYTHONMALLOC=debug.
         bench_env = dict(py_env)
