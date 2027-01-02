@@ -1061,43 +1061,61 @@ class TestContractHonesty(unittest.TestCase):
             (leaf, (3, 4), 11),
             (leaf_wide, (1, 2, 3, 4, 5, 6, 7, 8, 9), 45),
         )
-        for fn, args, want in cases:
-            for _ in range(4):
-                self.assertEqual(fn(*args), want)
-            assert_native_witness(self, _V16.inspect(fn), min_calls=4, label=fn.__name__)
+        def make_hook(code: Any, events: list[str], ret_self: bool) -> Any:
+            def hook(frame: Any, event: str, _arg: Any) -> Any:
+                if frame.f_code is code:
+                    events.append(event)
+                return hook if ret_self else None
 
+            return hook
+
+        # Pre-allocate every callback before warming so releasing a prior hook cannot bump
+        # g_hot_epoch and send the observed wide call down the slow path.
+        probes: list[tuple[Any, str, Any, tuple[int, ...], int, list[str], Any]] = []
         for installer, setter_name in (
             (sys.setprofile, "setprofile"),
             (sys.settrace, "settrace"),
         ):
             for fn, args, want in cases:
                 events: list[str] = []
-                code = fn.__code__
+                hook = make_hook(fn.__code__, events, setter_name == "settrace")
+                probes.append((installer, setter_name, fn, args, want, events, hook))
 
-                def hook(frame: Any, event: str, _arg: Any, _c: Any = code, _ev: list[str] = events) -> Any:
-                    if frame.f_code is _c:
-                        _ev.append(event)
-                    return hook if setter_name == "settrace" else None
+        for fn, args, want in cases:
+            for i in range(4):
+                self.assertEqual(fn(*args), want, f"{fn.__name__}{args} warmup#{i}")
+            assert_native_witness(self, _V16.inspect(fn), min_calls=4, label=fn.__name__)
 
-                before = _V16.inspect(fn)
-                installer(hook)
-                try:
-                    self.assertEqual(fn(*args), want)
-                finally:
-                    installer(None)
-                after_obs = _V16.inspect(fn)
-                self.assertIn("call", events, f"{setter_name}/{fn.__name__}: {events}")
-                self.assertIn("return", events, f"{setter_name}/{fn.__name__}: {events}")
-                assert_counter_deltas(
-                    self, before, after_obs, native_ok_returns=0, stock_fallbacks=1, deopt_exits=0,
-                    label=f"{setter_name}/{fn.__name__}/obs",
-                )
-                for _ in range(4):
-                    self.assertEqual(fn(*args), want)
-                assert_counter_deltas(
-                    self, after_obs, _V16.inspect(fn), native_ok_returns=4, stock_fallbacks=0, deopt_exits=0,
-                    label=f"{setter_name}/{fn.__name__}/post",
-                )
+        for installer, setter_name, fn, args, want, events, hook in probes:
+            before = _V16.inspect(fn)
+            installer(hook)
+            try:
+                self.assertEqual(fn(*args), want, f"{setter_name}/{fn.__name__}{args} obs")
+            finally:
+                installer(None)
+            after_obs = _V16.inspect(fn)
+            self.assertIn("call", events, f"{setter_name}/{fn.__name__}{args}: {events}")
+            self.assertIn("return", events, f"{setter_name}/{fn.__name__}{args}: {events}")
+            assert_counter_deltas(
+                self,
+                before,
+                after_obs,
+                native_ok_returns=0,
+                stock_fallbacks=1,
+                deopt_exits=0,
+                label=f"{setter_name}/{fn.__name__}{args}/obs",
+            )
+            for i in range(4):
+                self.assertEqual(fn(*args), want, f"{setter_name}/{fn.__name__}{args} post#{i}")
+            assert_counter_deltas(
+                self,
+                after_obs,
+                _V16.inspect(fn),
+                native_ok_returns=4,
+                stock_fallbacks=0,
+                deopt_exits=0,
+                label=f"{setter_name}/{fn.__name__}{args}/post",
+            )
 
 
 if __name__ == "__main__":
