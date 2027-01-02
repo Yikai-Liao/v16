@@ -14,7 +14,9 @@ use v16_ir::{
     ValueId, guards_in_loops, verify_graph,
 };
 
-use crate::island::{self, BuiltinKind, CanonicalInstr, CanonicalOp, CodeMeta, FnInfo, PyScalar};
+use crate::island::{
+    self, BuiltinKind, CanonicalInstr, CanonicalOp, CodeMeta, DictLookup, FnInfo, PyScalar,
+};
 
 type PyObj = ffi::PyObject;
 
@@ -611,6 +613,23 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         self.graph.compare(*bb, pred, l, r)
     }
 
+    fn lookup_dict(
+        &self,
+        dict: *mut PyObj,
+        name: *mut PyObj,
+        what: &str,
+        watched_epochs: &[(Arc<WatchedEpoch>, u64)],
+    ) -> Result<Option<pyo3::Bound<'py, PyAny>>, LiftErr> {
+        match island::dict_lookup(self.py, dict, name) {
+            DictLookup::Found(o) => Ok(Some(o)),
+            DictLookup::Missing => Ok(None),
+            DictLookup::Unsupported => Err(LiftErr::UnsupportedGlobal {
+                reason: format!("unsupported {what} mapping"),
+                watched_epochs: watched_epochs.to_vec(),
+            }),
+        }
+    }
+
     fn resolve_global(
         &mut self,
         bb: BlockId,
@@ -625,18 +644,17 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             .watch_dict_key(self.globals_dict, name)?
             .into_iter()
             .collect();
-        let obj = match island::dict_get_owned(self.py, self.globals_dict, name) {
+        let obj = match self.lookup_dict(self.globals_dict, name, "globals", &fail_eps)? {
             Some(o) => o,
             None => {
                 if let Some(ep) = self.watch_dict_key(self.builtins_dict, name)? {
                     fail_eps.push(ep);
                 }
-                island::dict_get_owned(self.py, self.builtins_dict, name).ok_or_else(|| {
-                    LiftErr::UnsupportedGlobal {
+                self.lookup_dict(self.builtins_dict, name, "builtins", &fail_eps)?
+                    .ok_or_else(|| LiftErr::UnsupportedGlobal {
                         reason: "global not found".into(),
                         watched_epochs: fail_eps.clone(),
-                    }
-                })?
+                    })?
             }
         };
         let raw = obj.as_ptr();
@@ -841,7 +859,7 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                             let m_eps: Vec<(Arc<WatchedEpoch>, u64)> =
                                 self.watch_dict_key(md, name)?.into_iter().collect();
                             let attr =
-                                island::dict_get_owned(self.py, md, name).ok_or_else(|| {
+                                self.lookup_dict(md, name, "math", &m_eps)?.ok_or_else(|| {
                                     LiftErr::UnsupportedGlobal {
                                         reason: "math attr missing".into(),
                                         watched_epochs: m_eps.clone(),
@@ -857,7 +875,8 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                         }
                         StackSlot::Static(StaticSlot::Builtin(BuiltinKind::Float)) => {
                             let fd = CanonicalBuiltins::raw_ptr(&self.canon.float_dict);
-                            let attr = island::dict_get_owned(self.py, fd, name)
+                            let attr = self
+                                .lookup_dict(fd, name, "float", &[])?
                                 .ok_or_else(|| s_err("float attr missing"))?;
                             if !CanonicalBuiltins::is_obj(
                                 &self.canon.float_fromhex_desc,

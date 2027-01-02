@@ -261,7 +261,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn v16_watch_dict(wid: c_int, d: *mut PyObj) -> c_int;
     fn v16_dict_key_ascii(k: *mut PyObj, p: *mut *const u8, n: *mut usize) -> u32;
-    fn v16_dict_get_item_ref(d: *mut PyObj, k: *mut PyObj) -> *mut PyObj;
+    fn v16_dict_lookup(d: *mut PyObj, k: *mut PyObj, out: *mut *mut PyObj) -> c_int;
     fn v16_collect_live_functions(g: *mut PyObj) -> *mut PyObj;
     safe fn sqrt(x: f64) -> f64;
     safe fn cbrt(x: f64) -> f64;
@@ -908,15 +908,28 @@ pub fn classify_dict_key<'a>(key: *mut PyObj) -> DictKeyKind<'a> {
     }
 }
 
+pub enum DictLookup<'py> {
+    Found(Bound<'py, PyAny>),
+    Missing,
+    Unsupported,
+}
+
 #[inline]
-pub fn dict_get_owned<'py>(
-    py: Python<'py>,
-    d: *mut PyObj,
-    k: *mut PyObj,
-) -> Option<Bound<'py, PyAny>> {
+pub fn dict_lookup<'py>(py: Python<'py>, d: *mut PyObj, k: *mut PyObj) -> DictLookup<'py> {
     assert_unlocked();
-    // SAFETY: `v16_dict_get_item_ref` performs a thread-safe `PyDict_GetItemRef` and returns a new owned ref.
-    unsafe { Bound::from_owned_ptr_or_opt(py, v16_dict_get_item_ref(d, k)) }
+    let mut out = ptr::null_mut();
+    // SAFETY: `v16_dict_lookup` enforces exact `dict`/`str` types and unicode-only keys
+    // under the dict critical section, yielding a new owned ref in `out` only on rc == 1.
+    let rc = unsafe { v16_dict_lookup(d, k, &mut out) };
+    match rc {
+        1 => {
+            // SAFETY: `out` is the new owned reference yielded by `v16_dict_lookup`.
+            unsafe { Bound::from_owned_ptr_or_opt(py, out) }
+                .map_or(DictLookup::Unsupported, DictLookup::Found)
+        }
+        0 => DictLookup::Missing,
+        _ => DictLookup::Unsupported,
+    }
 }
 
 pub fn collect_live_functions<'py>(py: Python<'py>, g: *mut PyObj) -> Option<Bound<'py, PyList>> {
