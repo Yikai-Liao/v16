@@ -705,12 +705,18 @@ class TestLifecycleUaf(unittest.TestCase):
         n_iters = 4_000_000
         with _V16.disabled():
             want = live_spin(n_iters, 5)
+        live_spin_ref = live_spin
+        orig_code = live_spin.__code__
         fired = [0]
+        hits: list[tuple[bool, int]] = []
+        cuts_before = [0]
         prev = signal.getsignal(signal.SIGALRM)
 
-        def on_alrm(_signum: int, _frame: Any) -> None:
+        def on_alrm(_signum: int, frame: Any) -> None:
             signal.setitimer(signal.ITIMER_REAL, 0)
             fired[0] += 1
+            mid = _V16.inspect(live_spin_ref)
+            hits.append((frame.f_code is orig_code, mid["compile_metrics"]["cutpoint_hits"] - cuts_before[0]))
             fn_obj = ns.pop("live_spin", None)
             if fn_obj is not None:
                 # Mutating __defaults__ fires FUNC_EV_INVALIDATE -> retires PublishedSpec.
@@ -720,16 +726,31 @@ class TestLifecycleUaf(unittest.TestCase):
 
         signal.signal(signal.SIGALRM, on_alrm)
         try:
+            attempt_before: dict[str, Any] | None = None
+            attempt_after: dict[str, Any] | None = None
             for _ in range(8):
+                attempt_before = _V16.inspect(live_spin)
+                cuts_before[0] = attempt_before["compile_metrics"]["cutpoint_hits"]
                 signal.setitimer(signal.ITIMER_REAL, 0.001)
                 got = live_spin(n_iters, 5)
                 signal.setitimer(signal.ITIMER_REAL, 0)
+                attempt_after = _V16.inspect(live_spin)
                 self.assertEqual(got, want)
                 if fired[0] > 0:
                     break
             self.assertGreater(fired[0], 0, "SIGALRM never fired mid-call during SMR teardown")
+            self.assertEqual(hits, [(True, 1)], f"expected native safepoint hit on live_spin: {hits!r}")
+            assert attempt_before is not None and attempt_after is not None
+            assert_counter_deltas(
+                self,
+                attempt_before,
+                attempt_after,
+                native_ok_returns=0,
+                stock_fallbacks=1,
+                deopt_exits=0,
+            )
             self.assertGreater(_V16.stats()["watcher_invalidations"], inv_before)
-            del live_spin
+            del live_spin, live_spin_ref
             _V16.disable()
             gc.collect()
         finally:

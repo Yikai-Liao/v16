@@ -408,22 +408,71 @@ class TestFreeThreadedRaces(unittest.TestCase):
             return a + b + c + d + e + f + g + h + i
 
         for i in range(60):
-            self.assertEqual(narrow(i, 2), i + 7)
-            self.assertEqual(wide(i, 1, 2, 3, 4, 5, 6, 7, 8), i + 36)
+            got_n = narrow(i, 2)
+            self.assertEqual(got_n, i + 7, f"warm enabled=True narrow({i}, 2): got={got_n!r} want={i + 7!r}")
+            got_w = wide(i, 1, 2, 3, 4, 5, 6, 7, 8)
+            self.assertEqual(
+                got_w,
+                i + 36,
+                f"warm enabled=True wide({i}, 1..8): got={got_w!r} want={i + 36!r}",
+            )
         assert_native_witness(self, _V16.inspect(narrow), min_calls=50, label="narrow")
         assert_native_witness(self, _V16.inspect(wide), min_calls=50, label="wide")
         _V16.disable()
         pre_dis = _V16.inspect(narrow)["native_ok_returns"]
         for i in range(10):
-            self.assertEqual(narrow(i, 2), i + 7)
+            got_n = narrow(i, 2)
+            self.assertEqual(
+                got_n,
+                i + 7,
+                f"toggle enabled=False narrow({i}, 2): got={got_n!r} want={i + 7!r}",
+            )
         self.assertEqual(_V16.inspect(narrow)["native_ok_returns"], pre_dis)
         _V16.enable(warmup=1)
         for i in range(10):
-            self.assertEqual(narrow(i, 2), i + 7)
+            got_n = narrow(i, 2)
+            self.assertEqual(
+                got_n,
+                i + 7,
+                f"toggle enabled=True narrow({i}, 2): got={got_n!r} want={i + 7!r}",
+            )
         self.assertEqual(_V16.inspect(narrow)["native_ok_returns"], pre_dis + 10)
 
+    def test_reentrant_shadow_compile(self) -> None:
+        """Restoring a shadowed builtin inside the fallback lets a nested call compile immediately."""
+        import builtins
+
+        real_abs = builtins.abs
+        _V16.enable(warmup=1)
+        ns: dict[str, Any] = {}
+        exec("def f(x):\n    return abs(x) + 1\n", ns)
+        f = ns["f"]
+        restored = [False]
+        nested: dict[str, Any] = {}
+
+        def spy_abs(v: int) -> int:
+            if not restored[0]:
+                restored[0] = True
+                builtins.abs = real_abs
+                nested["val"] = f(-7)
+                nested["info"] = _V16.inspect(f)
+            return real_abs(v)
+
+        builtins.abs = spy_abs
+        try:
+            outer = f(-7)
+        finally:
+            builtins.abs = real_abs
+        self.assertTrue(restored[0], "spy_abs never executed")
+        self.assertEqual(outer, 8, f"outer f(-7): got={outer!r} want=8")
+        self.assertEqual(nested.get("val"), 8, f"nested f(-7): got={nested.get('val')!r} want=8")
+        inner_info = nested["info"]
+        self.assertEqual(inner_info["native_ok_returns"], 1, f"nested f(-7) stayed stock: {inner_info}")
+        self.assertEqual(inner_info["stock_fallbacks"], 1, f"expected only outer fallback: {inner_info}")
+        self.assertEqual(inner_info["deopt_exits"], 0, f"unexpected deopt: {inner_info}")
+
     def test_mon_toggle_race_315t(self) -> None:
-        """Concurrent sys.monitoring PY_START toggles must never crash or miss recovery."""
+        """Concurrent sys.monitoring PY_START toggles must never crash, bypass, or miss recovery."""
         mon = sys.monitoring
         tid = mon.OPTIMIZER_ID
         _V16.enable(warmup=1)
@@ -432,7 +481,8 @@ class TestFreeThreadedRaces(unittest.TestCase):
             return x * 3 + 1
 
         for i in range(10):
-            self.assertEqual(target(i), i * 3 + 1)
+            got = target(i)
+            self.assertEqual(got, i * 3 + 1, f"warmup target({i}): got={got!r} want={i * 3 + 1!r}")
         assert_native_witness(self, _V16.inspect(target), min_calls=5, label="mon_target")
         bar = threading.Barrier(5, timeout=15)
         errs: list[BaseException] = []
@@ -441,8 +491,10 @@ class TestFreeThreadedRaces(unittest.TestCase):
             try:
                 bar.wait()
                 for i in range(400):
-                    if target(i) != i * 3 + 1:
-                        raise AssertionError(f"bad result for {i}")
+                    got = target(i)
+                    want = i * 3 + 1
+                    if got != want:
+                        raise AssertionError(f"race target({i}): got={got!r} want={want!r}")
             except BaseException as exc:  # noqa: BLE001 - capture monitoring race worker failure for join check
                 errs.append(exc)
 
@@ -466,9 +518,85 @@ class TestFreeThreadedRaces(unittest.TestCase):
             t.join(timeout=30)
             self.assertFalse(t.is_alive())
         self.assertEqual(errs, [])
+        # Synchronized PY_START witness on a warmed worker's TLS cache and same-worker recovery.
+        seen_codes: list[Any] = []
+        worker_warmed = threading.Event()
+        mon_on = threading.Event()
+        worker_mon_done = threading.Event()
+        mon_off = threading.Event()
+        sync_obs: dict[str, Any] = {}
+        sync_errs: list[BaseException] = []
+
+        def mon_cb(code: Any, _offset: int) -> None:
+            if code is target.__code__:
+                seen_codes.append(code)
+
+        def sync_worker() -> None:
+            try:
+                for i in range(10):
+                    got = target(i)
+                    want = i * 3 + 1
+                    if got != want:
+                        raise AssertionError(f"sync warmup target({i}): got={got!r} want={want!r}")
+                worker_warmed.set()
+                if not mon_on.wait(timeout=15):
+                    raise AssertionError("timed out waiting for PY_START activation")
+                pre_mon = _V16.inspect(target)
+                got = target(7)
+                post_mon = _V16.inspect(target)
+                if got != 22:
+                    raise AssertionError(f"mon active target(7): got={got!r} want=22")
+                sync_obs["mon"] = (pre_mon, post_mon)
+                worker_mon_done.set()
+                if not mon_off.wait(timeout=15):
+                    raise AssertionError("timed out waiting for PY_START teardown")
+                pre_rec = _V16.inspect(target)
+                for i in range(10):
+                    got = target(i)
+                    want = i * 3 + 1
+                    if got != want:
+                        raise AssertionError(f"sync recovery target({i}): got={got!r} want={want!r}")
+                post_rec = _V16.inspect(target)
+                sync_obs["rec"] = (pre_rec, post_rec)
+            except BaseException as exc:  # noqa: BLE001 - capture synchronized monitoring worker failure
+                sync_errs.append(exc)
+                worker_warmed.set()
+                worker_mon_done.set()
+
+        wt = threading.Thread(target=sync_worker)
+        wt.start()
+        try:
+            self.assertTrue(worker_warmed.wait(timeout=15), "sync worker failed to warm")
+            mon.use_tool_id(tid, "v16_py_start_probe")
+            try:
+                mon.register_callback(tid, mon.events.PY_START, mon_cb)
+                mon.set_events(tid, mon.events.PY_START)
+                mon_on.set()
+                self.assertTrue(worker_mon_done.wait(timeout=15), "sync worker failed during PY_START")
+            finally:
+                mon.set_events(tid, 0)
+                mon.register_callback(tid, mon.events.PY_START, None)
+                mon.free_tool_id(tid)
+            mon_off.set()
+        finally:
+            mon_on.set()
+            mon_off.set()
+            wt.join(timeout=30)
+            self.assertFalse(wt.is_alive())
+        self.assertEqual(sync_errs, [])
+        self.assertIn(target.__code__, seen_codes, "cached worker bypassed PY_START callback")
+        pre_mon, post_mon = sync_obs["mon"]
+        self.assertEqual(post_mon["native_ok_returns"] - pre_mon["native_ok_returns"], 0, (pre_mon, post_mon))
+        self.assertEqual(post_mon["stock_fallbacks"] - pre_mon["stock_fallbacks"], 1, (pre_mon, post_mon))
+        self.assertEqual(post_mon["deopt_exits"] - pre_mon["deopt_exits"], 0, (pre_mon, post_mon))
+        pre_rec, post_rec = sync_obs["rec"]
+        self.assertEqual(post_rec["native_ok_returns"] - pre_rec["native_ok_returns"], 10, (pre_rec, post_rec))
+        self.assertEqual(post_rec["stock_fallbacks"] - pre_rec["stock_fallbacks"], 0, (pre_rec, post_rec))
+        self.assertEqual(post_rec["deopt_exits"] - pre_rec["deopt_exits"], 0, (pre_rec, post_rec))
         pre = _V16.inspect(target)["native_ok_returns"]
         for i in range(10):
-            self.assertEqual(target(i), i * 3 + 1)
+            got = target(i)
+            self.assertEqual(got, i * 3 + 1, f"main recovery target({i}): got={got!r} want={i * 3 + 1!r}")
         self.assertEqual(_V16.inspect(target)["native_ok_returns"], pre + 10)
 
     def test_hot_global_builtin_race_315t(self) -> None:

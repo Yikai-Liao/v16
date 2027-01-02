@@ -1603,8 +1603,11 @@ fn dispatch_slow(
     };
     let (comp, counters) = match (found, compile_args) {
         (Some(pair), _) => pair,
-        (None, Some((s, ep, _flight))) => {
-            let Some(pair) = compile_and_install(py, cf.func, ep, Some(s), Some(orig_vc)) else {
+        (None, Some((s, ep, flight))) => {
+            let compiled = compile_and_install(py, cf.func, ep, Some(s), Some(orig_vc));
+            // Drop the single-flight guard before calling stock Python so reentrant retries can compile.
+            drop(flight);
+            let Some(pair) = compiled else {
                 return cf.call_orig(orig_vc);
             };
             pair
