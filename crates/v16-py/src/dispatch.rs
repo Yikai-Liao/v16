@@ -1748,40 +1748,44 @@ fn dispatch_wide(
     cf: CallFrame,
     nargs: usize,
     explicit: bool,
-    cap: usize,
+    mut cap: usize,
 ) -> *mut PyObj {
-    let mut stack_raw = [0u64; 32];
-    let mut stack_tags = [0u8; 32];
-    let (mut heap_raw, mut heap_tags);
-    let (raw, tags) = if cap <= 32 {
-        (&mut stack_raw[..cap], &mut stack_tags[..cap])
-    } else {
-        heap_raw = vec![0u64; cap];
-        heap_tags = vec![0u8; cap];
-        (&mut heap_raw[..], &mut heap_tags[..])
-    };
-    let mut eff_arity = 0u16;
-    let status = island::enter_wide(cf.func, cf.args, nargs, raw, tags, &mut eff_arity);
-    if status == island::ENTER_WIDE {
-        let want = usize::from(eff_arity);
-        if want > cap {
-            return dispatch_wide(py, cf, nargs, explicit, want);
+    for _ in 0..4 {
+        let mut stack_raw = [0u64; 32];
+        let mut stack_tags = [0u8; 32];
+        let (mut heap_raw, mut heap_tags);
+        let (raw, tags) = if cap <= 32 {
+            (&mut stack_raw[..cap], &mut stack_tags[..cap])
+        } else {
+            heap_raw = vec![0u64; cap];
+            heap_tags = vec![0u8; cap];
+            (&mut heap_raw[..], &mut heap_tags[..])
+        };
+        let mut eff_arity = 0u16;
+        let status = island::enter_wide(cf.func, cf.args, nargs, raw, tags, &mut eff_arity);
+        if status == island::ENTER_WIDE {
+            let want = usize::from(eff_arity);
+            if want > cap {
+                cap = want;
+                continue;
+            }
         }
+        let (sig, observed) = match status {
+            island::ENTER_OK => {
+                let eff = usize::from(eff_arity);
+                (SigKey::from_tags(&tags[..eff]), false)
+            }
+            island::ENTER_OBSERVED => (None, true),
+            _ => (None, false),
+        };
+        let filled = if sig.is_some() {
+            &raw[..usize::from(eff_arity)]
+        } else {
+            &[]
+        };
+        return dispatch_slow(py, cf, sig, observed, filled, nargs, explicit);
     }
-    let (sig, observed) = match status {
-        island::ENTER_OK => {
-            let eff = usize::from(eff_arity);
-            (SigKey::from_tags(&tags[..eff]), false)
-        }
-        island::ENTER_OBSERVED => (None, true),
-        _ => (None, false),
-    };
-    let filled = if sig.is_some() {
-        &raw[..usize::from(eff_arity)]
-    } else {
-        &[]
-    };
-    dispatch_slow(py, cf, sig, observed, filled, nargs, explicit)
+    dispatch_slow(py, cf, None, false, &[], nargs, explicit)
 }
 
 fn dispatch_enter(py: Python<'_>, cf: CallFrame, nargs: usize, explicit: bool) -> *mut PyObj {

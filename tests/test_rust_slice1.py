@@ -1313,6 +1313,7 @@ class TestPlainDefaultArgs(unittest.TestCase):
             return a + b + c
 
         self.assertEqual(non_scalar_def(7), 7)
+        # INTENTIONALLY_UNCOMPILABLE: non-scalar default argument (None)
         self.assertFalse(_v16.inspect(non_scalar_def)["compiled"])
         for _ in range(4):
             self.assertEqual(non_scalar_def(7), 7)
