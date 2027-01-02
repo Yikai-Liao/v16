@@ -12,7 +12,9 @@ mod isa;
 mod ra;
 mod x86;
 
-use v16_ir::{PrimGraph, verify_graph};
+use std::borrow::Cow;
+
+use v16_ir::{PrimGraph, lower_domain_guards, verify_graph};
 
 pub use a64::AArch64;
 pub use abi::{JitRuntime, LibmTable, MathStatus, STATUS_DEOPT, STATUS_OK, STATUS_SAFEPOINT};
@@ -21,7 +23,14 @@ pub use x86::X86_64;
 
 fn compile_with<I: TargetIsa>(graph: &PrimGraph) -> Result<CompiledArtifact, CodegenError> {
     verify_graph(graph).map_err(|e| CodegenError(format!("verify_graph failed: {e:?}")))?;
-    let (func, out) = ra::allocate_and_verify::<I>(graph)?;
+    let lowered = if graph.domain_guards_lowered() {
+        Cow::Borrowed(graph)
+    } else {
+        let mut g = graph.clone();
+        lower_domain_guards(&mut g);
+        Cow::Owned(g)
+    };
+    let (func, out) = ra::allocate_and_verify::<I>(&lowered)?;
     let (bytes, cfi, pc_spans) = I::emit_function(&func, &out)?;
     Ok(CompiledArtifact::seal::<I>(bytes, cfi)?
         .with_telemetry(ra::count_spilled_vregs(&out), pc_spans))

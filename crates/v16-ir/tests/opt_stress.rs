@@ -5,10 +5,10 @@ use std::collections::BTreeSet;
 
 use v16_ir::{
     BinaryOp, CmpPred, EvalExit, EvalVal, PrimGraph, Terminator, Val, ValType, const_fold,
-    eval_reference, gvn, licm, optimize_graph, prune_cfg, verify_graph,
+    eval_reference, gvn, licm, lower_domain_guards, optimize_graph, prune_cfg, verify_graph,
 };
 
-fn assert_eval_eq(a: &PrimGraph, b: &PrimGraph, args: &[Val], limit: usize) {
+fn assert_eval_eq_ctx(ctx: &str, a: &PrimGraph, b: &PrimGraph, args: &[Val], limit: usize) {
     let is_nan = |v: Val| matches!(v, Val::F64(x) if x.is_nan());
     match (
         eval_reference(a, args, limit),
@@ -17,21 +17,29 @@ fn assert_eval_eq(a: &PrimGraph, b: &PrimGraph, args: &[Val], limit: usize) {
         (Ok(EvalVal::Single(x)), Ok(EvalVal::Single(y))) => {
             assert!(
                 x.bit_eq(y) || (is_nan(x) && is_nan(y)),
-                "mismatch for {args:?}: orig={x:?} opt={y:?}"
+                "mismatch [{ctx}] for {args:?}: orig={x:?} opt={y:?}"
             );
         }
         (Ok(EvalVal::Tuple(xs)), Ok(EvalVal::Tuple(ys))) => {
-            assert_eq!(xs.len(), ys.len(), "tuple arity mismatch for {args:?}");
+            assert_eq!(
+                xs.len(),
+                ys.len(),
+                "tuple arity mismatch [{ctx}] for {args:?}"
+            );
             for (i, (x, y)) in xs.iter().zip(ys.iter()).enumerate() {
                 assert!(
                     x.bit_eq(*y) || (is_nan(*x) && is_nan(*y)),
-                    "tuple[{i}] mismatch for {args:?}: orig={x:?} opt={y:?}"
+                    "tuple[{i}] mismatch [{ctx}] for {args:?}: orig={x:?} opt={y:?}"
                 );
             }
         }
-        (Err(e1), Err(e2)) => assert_eq!(e1, e2, "exit mismatch for {args:?}"),
-        (l, r) => panic!("kind mismatch for {args:?}: orig={l:?} opt={r:?}"),
+        (Err(e1), Err(e2)) => assert_eq!(e1, e2, "exit mismatch [{ctx}] for {args:?}"),
+        (l, r) => panic!("kind mismatch [{ctx}] for {args:?}: orig={l:?} opt={r:?}"),
     }
+}
+
+fn assert_eval_eq(a: &PrimGraph, b: &PrimGraph, args: &[Val], limit: usize) {
+    assert_eval_eq_ctx("graph", a, b, args, limit);
 }
 
 #[test]
@@ -480,10 +488,15 @@ fn licm_zero_trip_may_deopt_body_vs_header() {
         EvalExit::Deopt(1)
     );
 
-    // 2. Invariant `x // 0` inside `header` BEFORE `if i < n` executes even on n == 0; hoisting
-    // preserves exact Deopt(1) parity on both n == 0 and n == 2.
-    let mut hg = PrimGraph::new_i64(2);
-    let (he, hn, hx) = (hg.entry, hg.param(hg.entry, 0), hg.param(hg.entry, 1));
+    // 2. Invariant `x // y` inside `header` BEFORE `if i < n`: `y != 0` hoists out of loop;
+    // `y == 0` preserves exact Deopt(1) parity on both n == 0 and n == 2.
+    let mut hg = PrimGraph::new_i64(3);
+    let (he, hn, hx, hy) = (
+        hg.entry,
+        hg.param(hg.entry, 0),
+        hg.param(hg.entry, 1),
+        hg.param(hg.entry, 2),
+    );
     let hz = hg.const_i64(he, 0);
     let hone = hg.const_i64(he, 1);
     let hhdr = hg.add_block();
@@ -497,7 +510,7 @@ fn licm_zero_trip_may_deopt_body_vs_header() {
             args: vec![hz],
         },
     );
-    let _htrap = hg.binary(hhdr, BinaryOp::FloorDiv, hx, hz);
+    let _htrap = hg.binary(hhdr, BinaryOp::FloorDiv, hx, hy);
     let hcond = hg.compare(hhdr, CmpPred::Lt, hi, hn);
     hg.set_term(
         hhdr,
@@ -522,15 +535,111 @@ fn licm_zero_trip_may_deopt_body_vs_header() {
     let horig = hg.clone();
     let mut hopt = horig.clone();
     let hst = optimize_graph(&mut hopt);
-    assert_eq!(hst.guards_hoisted_licm, 1);
+    let div_blocks: Vec<_> = hopt
+        .blocks
+        .iter()
+        .filter(|(_, blk)| {
+            blk.insts.iter().any(|&id| {
+                matches!(
+                    hopt.insts[id].op,
+                    v16_ir::PrimOp::Binary {
+                        op: BinaryOp::FloorDiv,
+                        ..
+                    }
+                )
+            })
+        })
+        .map(|(b, _)| b)
+        .collect();
+    assert_eq!(
+        div_blocks.len(),
+        1,
+        "expected 1 FloorDiv, got {div_blocks:?}"
+    );
+    let div_bb = div_blocks[0];
+    let backedge_src = hopt
+        .blocks
+        .iter()
+        .find(|(_, blk)| {
+            matches!(&blk.term, Terminator::BranchIf { else_bb, .. } if *else_bb == hexit)
+        })
+        .map(|(b, _)| b);
+    assert_ne!(
+        Some(div_bb),
+        backedge_src,
+        "header FloorDiv stayed in loop header {backedge_src:?}; div_bb={div_bb:?} stats={hst:?}"
+    );
+    assert!(
+        hst.guards_hoisted_licm >= 2,
+        "expected guard and div hoisted, got {hst:?}"
+    );
     assert_eq!(verify_graph(&hopt), Ok(()));
     for n_val in [0, 2] {
-        assert_eval_eq(&horig, &hopt, &[Val::I64(n_val), Val::I64(5)], 64);
+        assert_eval_eq(
+            &horig,
+            &hopt,
+            &[Val::I64(n_val), Val::I64(5), Val::I64(0)],
+            64,
+        );
         assert_eq!(
-            eval_reference(&hopt, &[Val::I64(n_val), Val::I64(5)], 64).unwrap_err(),
+            eval_reference(&hopt, &[Val::I64(n_val), Val::I64(5), Val::I64(0)], 64).unwrap_err(),
             EvalExit::Deopt(1)
         );
+        assert_eval_eq(
+            &horig,
+            &hopt,
+            &[Val::I64(n_val), Val::I64(5), Val::I64(2)],
+            64,
+        );
     }
+    // Also verify safepoint before header division blocks hoisting.
+    let mut sg = PrimGraph::new_i64(3);
+    let (se, sn, sx, sy) = (
+        sg.entry,
+        sg.param(sg.entry, 0),
+        sg.param(sg.entry, 1),
+        sg.param(sg.entry, 2),
+    );
+    let sz = sg.const_i64(se, 0);
+    let sone = sg.const_i64(se, 1);
+    let shdr = sg.add_block();
+    let sbody = sg.add_block();
+    let sexit = sg.add_block();
+    let si = sg.add_block_param(shdr, ValType::I64);
+    sg.set_term(
+        se,
+        Terminator::Jump {
+            target: shdr,
+            args: vec![sz],
+        },
+    );
+    sg.safepoint(shdr);
+    let _strap = sg.binary(shdr, BinaryOp::FloorDiv, sx, sy);
+    let scond = sg.compare(shdr, CmpPred::Lt, si, sn);
+    sg.set_term(
+        shdr,
+        Terminator::BranchIf {
+            cond: scond,
+            then_bb: sbody,
+            then_args: vec![],
+            else_bb: sexit,
+            else_args: vec![],
+        },
+    );
+    let sni = sg.binary(sbody, BinaryOp::Add, si, sone);
+    sg.set_term(
+        sbody,
+        Terminator::Jump {
+            target: shdr,
+            args: vec![sni],
+        },
+    );
+    sg.set_term(sexit, Terminator::Return(si));
+    let sst = optimize_graph(&mut sg);
+    assert_eq!(
+        sst.guards_hoisted_licm, 0,
+        "safepoint must block div hoist: {sst:?}"
+    );
 }
 
 #[test]
@@ -656,4 +765,65 @@ fn trampoline_cycles_terminate() {
     assert!(prune_cfg(&mut g2));
     assert_eq!(verify_graph(&g2), Ok(()));
     assert_eval_eq(&orig2, &g2, &[Val::I64(7)], 32);
+}
+
+#[test]
+fn lower_guards_safe_const_div_linear() {
+    for op in [BinaryOp::FloorDiv, BinaryOp::Mod] {
+        for n in [2usize, 64] {
+            let mut g = PrimGraph::new_i64(1);
+            let e = g.entry;
+            let x = g.param(e, 0);
+            let mut acc = x;
+            for _ in 0..n {
+                // Distinct literal loads mirror the lifter's per-LOAD_CONST ValueId.
+                let k = g.const_i64(e, 7);
+                let q = g.binary(e, op, x, k);
+                acc = g.binary(e, BinaryOp::Add, acc, q);
+            }
+            g.set_term(e, Terminator::Return(acc));
+            let orig = g.clone();
+            let before = g.blocks.len();
+            lower_domain_guards(&mut g);
+            let after = g.blocks.len();
+            assert_eq!(
+                after, before,
+                "unexpected overflow guard blocks for op={op:?} n={n}: before={before} after={after}"
+            );
+            let label = format!("op={op:?} n={n}");
+            assert_eq!(verify_graph(&g), Ok(()), "verify_graph failed for {label}");
+            assert_eval_eq_ctx(&label, &orig, &g, &[Val::I64(100)], 512);
+        }
+
+        let mut dyn_g = PrimGraph::new_i64(2);
+        let e = dyn_g.entry;
+        let (x, y) = (dyn_g.param(e, 0), dyn_g.param(e, 1));
+        let q = dyn_g.binary(e, op, x, y);
+        dyn_g.set_term(e, Terminator::Return(q));
+        let orig = dyn_g.clone();
+        let before = dyn_g.blocks.len();
+        lower_domain_guards(&mut dyn_g);
+        let after = dyn_g.blocks.len();
+        let dyn_label = format!("dynamic op={op:?}");
+        assert!(
+            after > before,
+            "{dyn_label} must emit overflow guard blocks: before={before} after={after}"
+        );
+        assert_eq!(
+            verify_graph(&dyn_g),
+            Ok(()),
+            "verify_graph failed for {dyn_label}"
+        );
+        for bad in [
+            [Val::I64(7), Val::I64(0)],
+            [Val::I64(i64::MIN), Val::I64(-1)],
+        ] {
+            let got = eval_reference(&dyn_g, &bad, 64);
+            assert!(
+                matches!(got, Err(EvalExit::Deopt(_))),
+                "{dyn_label} args={bad:?} got={got:?}, expected Deopt"
+            );
+        }
+        assert_eval_eq_ctx(&dyn_label, &orig, &dyn_g, &[Val::I64(7), Val::I64(3)], 64);
+    }
 }

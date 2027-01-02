@@ -40,6 +40,7 @@ pub enum RaInst {
     },
     Guard {
         cmp: Option<BranchCmp>,
+        invert: bool,
         node: u32,
     },
     Return,
@@ -249,22 +250,25 @@ impl RaFunc {
         let (mut consts, mut uses, mut raw_preds) =
             (vec![None; nv], vec![0usize; nv], vec![0usize; nb]);
         let mut needs_rt = false;
-        for inst in graph.insts.values() {
-            if let (
-                PrimOp::Constant {
-                    val: ConstVal::I64(c),
-                },
-                Some((dst, _)),
-            ) = (inst.op, inst.result)
-            {
-                consts[dst.index()] = Some(c);
+        for blk in graph.blocks.values() {
+            for &iid in &blk.insts {
+                let inst = &graph.insts[iid];
+                if let (
+                    PrimOp::Constant {
+                        val: ConstVal::I64(c),
+                    },
+                    Some((dst, _)),
+                ) = (inst.op, inst.result)
+                {
+                    consts[dst.index()] = Some(c);
+                }
+                for u in inst.op.uses().into_iter().flatten() {
+                    uses[u.index()] += 1;
+                }
+                let op_ty = op_operand_type(graph, inst.op, inst.result);
+                needs_rt |=
+                    matches!(inst.op, PrimOp::SafepointPoll {}) || I::calls_runtime(inst.op, op_ty);
             }
-            for u in inst.op.uses().into_iter().flatten() {
-                uses[u.index()] += 1;
-            }
-            let op_ty = op_operand_type(graph, inst.op, inst.result);
-            needs_rt |=
-                matches!(inst.op, PrimOp::SafepointPoll {}) || I::calls_runtime(inst.op, op_ty);
         }
         for blk in graph.blocks.values() {
             for &u in blk.term.direct_uses() {
@@ -278,13 +282,16 @@ impl RaFunc {
             }
         }
         let mut rem_uses = uses.clone();
-        for inst in graph.insts.values() {
-            let op_ty = op_operand_type(graph, inst.op, inst.result);
-            let (_, _, imm, flipped) = fold_i64_imm::<I>(inst.op, op_ty, &consts);
-            if imm.is_some()
-                && let Some(d) = inst.op.uses()[usize::from(!flipped)]
-            {
-                rem_uses[d.index()] -= 1;
+        for blk in graph.blocks.values() {
+            for &iid in &blk.insts {
+                let inst = &graph.insts[iid];
+                let op_ty = op_operand_type(graph, inst.op, inst.result);
+                let (_, _, imm, flipped) = fold_i64_imm::<I>(inst.op, op_ty, &consts);
+                if imm.is_some()
+                    && let Some(d) = inst.op.uses()[usize::from(!flipped)]
+                {
+                    rem_uses[d.index()] -= 1;
+                }
             }
         }
 
@@ -324,12 +331,15 @@ impl RaFunc {
                 let inst = &graph.insts[iid];
                 let op = inst.op;
                 if let Some(&gid) = blk.insts[..end].get(idx + 1)
-                    && let PrimOp::Guard { cond: gc, .. } = graph.insts[gid].op
+                    && let PrimOp::Guard {
+                        cond: gc, invert, ..
+                    } = graph.insts[gid].op
                     && inst.result == Some((gc, ValType::Bool))
                     && let Some((bc, ops)) = make_fused_cmp::<I>(graph, iid, &uses, &consts, vr)
                 {
                     let guard = RaInst::Guard {
                         cmp: Some(bc),
+                        invert,
                         node: iid.as_u32(),
                     };
                     push(&mut insts, guard, ops, PRegSet::empty());
@@ -337,9 +347,10 @@ impl RaFunc {
                     continue;
                 }
                 idx += 1;
-                if let PrimOp::Guard { cond, .. } = op {
+                if let PrimOp::Guard { cond, invert, .. } = op {
                     let guard = RaInst::Guard {
                         cmp: None,
+                        invert,
                         node: iid.as_u32(),
                     };
                     push(

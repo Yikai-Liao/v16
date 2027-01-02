@@ -7,11 +7,15 @@
 use cranelift_entity::{EntityRef, EntitySet, SecondaryMap};
 use stria::FlatMap;
 
-use crate::algebra::{BinaryOp, CmpPred, eval_binary, eval_cast, eval_unary};
+use crate::algebra::{
+    BinaryOp, CmpPred, F64_I64_MAX_BITS, F64_I64_MIN_BITS, UnaryOp, eval_binary, eval_cast,
+    eval_unary,
+};
 use crate::cfg_opt::{RepMap, apply_rep, compact_cfg, dce, is_pure, prune_cfg, resolve};
 use crate::graph::{PrimGraph, Terminator};
 use crate::op::{OpEffect, PrimOp};
 use crate::rep::{BlockId, ConstVal, InstId, Val, ValType, ValueId};
+use crate::stdlib_math::MathGuard;
 use crate::verify::{collect_preds, compute_idom, verify_graph, visit_loop_blocks};
 
 /// Node-count and LICM metrics returned by [`optimize_graph`].
@@ -135,6 +139,7 @@ struct ElabCtx {
     kids: SecondaryMap<BlockId, Vec<BlockId>>,
     loops: SecondaryMap<BlockId, Option<EntitySet<BlockId>>>,
     stack: Vec<LoopFrame>,
+    hoist_diamonds: Vec<(BlockId, BlockId, ValueId, BlockId, BlockId)>,
 }
 
 impl ElabCtx {
@@ -291,11 +296,15 @@ impl ElabCtx {
                 }
             }
             if self.mode & FOLD != 0
-                && let PrimOp::Guard { cond, reason } = op
+                && let PrimOp::Guard {
+                    cond,
+                    invert,
+                    reason,
+                } = op
                 && let Some(ConstVal::Bool(b)) = self.cs[cond]
             {
                 self.changed = true;
-                if b {
+                if b != invert {
                     continue;
                 }
                 g.blocks[bb].term = Terminator::Deopt { reason };
@@ -363,13 +372,78 @@ impl ElabCtx {
                 | Terminator::ReturnTuple(_)
                 | Terminator::Deopt { .. } => None,
             };
-            for f in &mut self.stack {
-                if f.prefix_bb == Some(bb) {
-                    f.prefix_bb = next.filter(|&t| {
-                        f.body.contains(t)
-                            && t != f.header
-                            && self.preds[t.index()].iter().all(|&p| p == bb.index())
+            let branch = match &g.blocks[bb].term {
+                Terminator::BranchIf {
+                    cond,
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                } if then_args.is_empty() && else_args.is_empty() => {
+                    Some((*cond, *then_bb, *else_bb))
+                }
+                Terminator::Jump { .. }
+                | Terminator::BranchIf { .. }
+                | Terminator::Return(_)
+                | Terminator::ReturnTuple(_)
+                | Terminator::Deopt { .. } => None,
+            };
+            for k in 0..self.stack.len() {
+                if self.stack[k].prefix_bb != Some(bb) {
+                    continue;
+                }
+                if let Some(t) = next {
+                    let f = &mut self.stack[k];
+                    f.prefix_bb = (f.body.contains(t)
+                        && t != f.header
+                        && self.preds[t.index()].iter().all(|&p| p == bb.index()))
+                    .then_some(t);
+                    continue;
+                }
+                self.stack[k].prefix_bb = None;
+                let Some((cond, then_bb, else_bb)) = branch else {
+                    continue;
+                };
+                let is_guard_diamond = {
+                    let f = &self.stack[k];
+                    let ph_dom = f.ph.or(self.idom[f.header]);
+                    let cond_inv = ph_dom.is_some_and(|pd| {
+                        self.def_b[cond]
+                            .is_some_and(|d| !f.body.contains(d) && self.dominates(d, pd))
                     });
+                    let then_is_deopt = matches!(&g.blocks[then_bb].term, Terminator::Deopt { .. });
+                    let then_ok = match &g.blocks[then_bb].term {
+                        Terminator::Jump { target, args } => {
+                            *target == else_bb
+                                && args.is_empty()
+                                && !g.blocks[then_bb].insts.is_empty()
+                        }
+                        Terminator::Deopt { .. } => true,
+                        Terminator::BranchIf { .. }
+                        | Terminator::Return(_)
+                        | Terminator::ReturnTuple(_) => false,
+                    };
+                    cond_inv
+                        && (then_is_deopt || f.body.contains(then_bb))
+                        && f.body.contains(else_bb)
+                        && then_bb != f.header
+                        && else_bb != f.header
+                        && then_bb != else_bb
+                        && self.preds[then_bb.index()] == [bb.index()]
+                        && self.preds[else_bb.index()]
+                            .iter()
+                            .all(|&p| p == bb.index() || p == then_bb.index())
+                        && g.blocks[then_bb].params.is_empty()
+                        && g.blocks[else_bb].params.is_empty()
+                        && then_ok
+                        && g.blocks[then_bb].insts.iter().all(|&ti| {
+                            matches!(g.insts[ti].op, PrimOp::Guard { .. })
+                                && self.inv_for(k, g.insts[ti].op)
+                        })
+                };
+                if is_guard_diamond {
+                    let ph = self.get_ph(g, k);
+                    self.hoist_diamonds.push((ph, bb, cond, then_bb, else_bb));
                 }
             }
         }
@@ -433,6 +507,7 @@ fn elaborate(g: &mut PrimGraph, mode: u8) -> (bool, u32) {
         kids,
         loops,
         stack: Vec::new(),
+        hoist_diamonds: Vec::new(),
     };
     let mut dom_stack = vec![DomStep::Enter(g.entry)];
     while let Some(step) = dom_stack.pop() {
@@ -469,6 +544,63 @@ fn elaborate(g: &mut PrimGraph, mode: u8) -> (bool, u32) {
         apply_rep(g, &ctx.rep);
         changed = true;
     }
+    let mut spliced_ph = EntitySet::new();
+    for (ph, bb, cond, then_bb, else_bb) in ctx.hoist_diamonds {
+        if spliced_ph.contains(ph) {
+            continue;
+        }
+        let cond_r = resolve(&ctx.rep, cond);
+        let old_term = g.blocks[ph].term.clone();
+        let then_is_jump = matches!(
+            &g.blocks[then_bb].term,
+            Terminator::Jump { target, args } if *target == else_bb && args.is_empty()
+        );
+        let then_is_deopt = matches!(&g.blocks[then_bb].term, Terminator::Deopt { .. });
+        if !matches!(old_term, Terminator::Jump { .. })
+            || (!then_is_jump && !then_is_deopt)
+            || !matches!(
+                &g.blocks[bb].term,
+                Terminator::BranchIf {
+                    then_bb: t,
+                    else_bb: e,
+                    ..
+                } if *t == then_bb && *e == else_bb
+            )
+        {
+            continue;
+        }
+        let ph_cont = g.add_block();
+        g.set_term(ph_cont, old_term);
+        g.set_term(
+            ph,
+            Terminator::BranchIf {
+                cond: cond_r,
+                then_bb,
+                then_args: vec![],
+                else_bb: ph_cont,
+                else_args: vec![],
+            },
+        );
+        if then_is_jump {
+            g.set_term(
+                then_bb,
+                Terminator::Jump {
+                    target: ph_cont,
+                    args: vec![],
+                },
+            );
+        }
+        g.set_term(
+            bb,
+            Terminator::Jump {
+                target: else_bb,
+                args: vec![],
+            },
+        );
+        spliced_ph.insert(ph);
+        ctx.guards += 1;
+        changed = true;
+    }
     (changed | compact_cfg(g), ctx.guards)
 }
 
@@ -494,11 +626,265 @@ pub fn licm(g: &mut PrimGraph) -> u32 {
     }
 }
 
+fn guard_cmp(
+    g: &mut PrimGraph,
+    bb: BlockId,
+    pred: CmpPred,
+    lhs: ValueId,
+    rhs: ConstVal,
+    invert: bool,
+) {
+    let c = g.push(bb, PrimOp::Constant { val: rhs });
+    let cond = g.compare(bb, pred, lhs, c);
+    let gid = g.push_void(
+        bb,
+        PrimOp::Guard {
+            cond,
+            invert,
+            reason: 1,
+        },
+    );
+    g.record_domain_guard(gid);
+}
+
+fn guard_if(
+    g: &mut PrimGraph,
+    cur: &mut BlockId,
+    take: (CmpPred, ValueId, ConstVal),
+    chk: (CmpPred, ValueId, ConstVal),
+) {
+    let tc = g.push(*cur, PrimOp::Constant { val: take.2 });
+    let cond = g.compare(*cur, take.0, take.1, tc);
+    let (chk_bb, cont_bb) = (g.add_block(), g.add_block());
+    let old = std::mem::replace(
+        &mut g.blocks[*cur].term,
+        Terminator::BranchIf {
+            cond,
+            then_bb: chk_bb,
+            then_args: vec![],
+            else_bb: cont_bb,
+            else_args: vec![],
+        },
+    );
+    guard_cmp(g, chk_bb, chk.0, chk.1, chk.2, false);
+    g.set_term(
+        chk_bb,
+        Terminator::Jump {
+            target: cont_bb,
+            args: vec![],
+        },
+    );
+    g.set_term(cont_bb, old);
+    *cur = cont_bb;
+}
+
+enum GuardPlan {
+    Cmp(CmpPred, ValueId, ConstVal, bool),
+    Cmp2([(CmpPred, ValueId, ConstVal, bool); 2]),
+    AbsCmp(CmpPred, ValueId, ConstVal, bool),
+    If {
+        abs: bool,
+        val: ValueId,
+        take: (CmpPred, ConstVal),
+        chk: (CmpPred, ConstVal),
+    },
+    IntDiv(ValueId, ValueId),
+}
+
+fn guard_plan(g: &PrimGraph, op: PrimOp) -> Option<GuardPlan> {
+    use {
+        BinaryOp as B, CmpPred as C, ConstVal as K, GuardPlan as P, MathGuard as M, UnaryOp as U,
+        ValType as T,
+    };
+    let inf = K::f64(f64::INFINITY);
+    match op {
+        PrimOp::Unary {
+            op: U::Math(m),
+            val,
+        } => match m.guard() {
+            M::None => None,
+            M::NonNeg => Some(P::Cmp(C::Lt, val, K::f64(0.0), true)),
+            M::Pos => Some(P::Cmp(C::Le, val, K::f64(0.0), true)),
+            M::GeOne => Some(P::Cmp(C::Lt, val, K::f64(1.0), true)),
+            M::GtNegOne => Some(P::Cmp(C::Le, val, K::f64(-1.0), true)),
+            M::Finite => Some(P::AbsCmp(C::Eq, val, inf, true)),
+            M::Unit => Some(P::AbsCmp(C::Gt, val, K::f64(1.0), true)),
+            M::OpenUnit => Some(P::AbsCmp(C::Ge, val, K::f64(1.0), true)),
+            M::ExpMax(b) => Some(P::If {
+                abs: false,
+                val,
+                take: (C::Gt, K::F64(b)),
+                chk: (C::Eq, inf),
+            }),
+            M::AbsExpMax(b) => Some(P::If {
+                abs: true,
+                val,
+                take: (C::Gt, K::F64(b)),
+                chk: (C::Eq, inf),
+            }),
+        },
+        PrimOp::Binary { op, lhs, rhs } => match (g.value_types[lhs], op) {
+            (T::F64, B::Div | B::FloorDiv | B::Mod) => Some(P::Cmp(C::Ne, rhs, K::f64(0.0), false)),
+            (T::I64, B::FloorDiv | B::Mod) => Some(P::IntDiv(lhs, rhs)),
+            (T::I64, B::Shl) => Some(P::Cmp2([
+                (C::Ge, rhs, K::I64(0), false),
+                (C::Lt, rhs, K::I64(64), false),
+            ])),
+            (T::I64, B::Shr) => Some(P::Cmp(C::Ge, rhs, K::I64(0), false)),
+            _ => None,
+        },
+        PrimOp::Cast { to: T::I64, val } if g.value_types[val] == T::F64 => Some(P::Cmp2([
+            (C::Ge, val, K::F64(F64_I64_MIN_BITS), false),
+            (C::Lt, val, K::F64(F64_I64_MAX_BITS), false),
+        ])),
+        PrimOp::Param { .. }
+        | PrimOp::Constant { .. }
+        | PrimOp::Unary { .. }
+        | PrimOp::Compare { .. }
+        | PrimOp::Cast { .. }
+        | PrimOp::Guard { .. }
+        | PrimOp::SafepointPoll { .. } => None,
+    }
+}
+
+pub(crate) fn has_domain_guard_op(g: &PrimGraph) -> bool {
+    g.blocks
+        .values()
+        .flat_map(|blk| blk.insts.iter())
+        .any(|&iid| guard_plan(g, g.insts[iid].op).is_some())
+}
+
+fn drop_domain_guards(g: &mut PrimGraph) {
+    let old = g.take_domain_guards();
+    if old.is_empty() {
+        return;
+    }
+    let mut dropped = EntitySet::<InstId>::new();
+    for iid in old {
+        if matches!(g.insts.get(iid).map(|i| i.op), Some(PrimOp::Guard { .. })) {
+            dropped.insert(iid);
+        }
+    }
+    if dropped.is_empty() {
+        return;
+    }
+    for blk in g.blocks.values_mut() {
+        blk.insts.retain(|&iid| !dropped.contains(iid));
+    }
+    prune_cfg(g);
+    let mut folded = false;
+    for blk in g.blocks.values_mut() {
+        if let Terminator::BranchIf {
+            then_bb,
+            then_args,
+            else_bb,
+            else_args,
+            ..
+        } = &blk.term
+            && then_bb == else_bb
+            && then_args == else_args
+        {
+            blk.term = Terminator::Jump {
+                target: *then_bb,
+                args: then_args.clone(),
+            };
+            folded = true;
+        }
+    }
+    if folded {
+        prune_cfg(g);
+    }
+}
+
+fn lower_domain_guards_impl(g: &mut PrimGraph) {
+    use {CmpPred as C, ConstVal as K, GuardPlan as P, UnaryOp as U};
+    drop_domain_guards(g);
+    let mut const_i64: Option<SecondaryMap<ValueId, Option<i64>>> = None;
+    let orig_blocks = g.blocks.len();
+    for b_idx in 0..orig_blocks {
+        let bb = BlockId::new(b_idx);
+        if !g.blocks[bb]
+            .insts
+            .iter()
+            .any(|&iid| guard_plan(g, g.insts[iid].op).is_some())
+        {
+            continue;
+        }
+        let orig = std::mem::take(&mut g.blocks[bb].insts);
+        let mut cur = bb;
+        for &iid in &orig {
+            if let Some(plan) = guard_plan(g, g.insts[iid].op) {
+                match plan {
+                    P::Cmp(p, v, k, inv) => guard_cmp(g, cur, p, v, k, inv),
+                    P::Cmp2(cs) => {
+                        for (p, v, k, inv) in cs {
+                            guard_cmp(g, cur, p, v, k, inv);
+                        }
+                    }
+                    P::AbsCmp(p, v, k, inv) => {
+                        let x = g.unary(cur, U::Abs, v);
+                        guard_cmp(g, cur, p, x, k, inv);
+                    }
+                    P::If {
+                        abs,
+                        val,
+                        take,
+                        chk,
+                    } => {
+                        let x = if abs { g.unary(cur, U::Abs, val) } else { val };
+                        guard_if(g, &mut cur, (take.0, x, take.1), (chk.0, x, chk.1));
+                    }
+                    P::IntDiv(lhs, rhs) => {
+                        let tbl = const_i64.get_or_insert_with(|| {
+                            let mut m = SecondaryMap::<ValueId, Option<i64>>::new();
+                            let mut scan = |insts: &[_]| {
+                                for &ci in insts {
+                                    if let (PrimOp::Constant { val: K::I64(c) }, Some((v, _))) =
+                                        (g.insts[ci].op, g.insts[ci].result)
+                                    {
+                                        m[v] = Some(c);
+                                    }
+                                }
+                            };
+                            for blk in g.blocks.values() {
+                                scan(&blk.insts);
+                            }
+                            // `bb` is detached into `orig`; scan it so later literals stay visible.
+                            scan(&orig);
+                            m
+                        });
+                        guard_cmp(g, cur, C::Ne, rhs, K::I64(0), false);
+                        if !tbl[rhs].is_some_and(|c| c != -1) {
+                            let (take, chk) =
+                                ((C::Eq, rhs, K::I64(-1)), (C::Ne, lhs, K::I64(i64::MIN)));
+                            guard_if(g, &mut cur, take, chk);
+                        }
+                    }
+                }
+            }
+            g.blocks[cur].insts.push(iid);
+        }
+    }
+}
+
+/// Lower Python domain guards (math, div/rem, shifts, `f64->i64`) once into inline `PrimOp::Guard`.
+pub fn lower_domain_guards(g: &mut PrimGraph) {
+    if g.domain_guards_lowered() {
+        return;
+    }
+    lower_domain_guards_impl(g);
+    g.seal_domain_guards();
+}
+
 /// Run the fused Turboshaft/aegraph SSA reducer + CFG pruning + DCE to monotone fixed point.
 pub fn optimize_graph(g: &mut PrimGraph) -> OptStats {
     debug_assert_eq!(verify_graph(g), Ok(()));
     let count = |g: &PrimGraph| g.blocks.values().map(|b| b.insts.len() as u32 + 1).sum();
     let (nodes_before, mut guards_hoisted_licm) = (count(g), 0u32);
+    if !g.domain_guards_lowered() {
+        const_fold(g);
+        lower_domain_guards_impl(g);
+    }
     loop {
         let (mut ch, h) = elaborate(g, FOLD | GVN | LICM);
         guards_hoisted_licm += h;
@@ -508,6 +894,7 @@ pub fn optimize_graph(g: &mut PrimGraph) -> OptStats {
         }
     }
     compact_cfg(g);
+    g.seal_domain_guards();
     debug_assert_eq!(verify_graph(g), Ok(()));
     OptStats {
         nodes_before,

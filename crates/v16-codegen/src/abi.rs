@@ -9,10 +9,6 @@ pub const STATUS_OK: i32 = 0;
 pub const STATUS_DEOPT: i32 = 1;
 pub const STATUS_SAFEPOINT: i32 = 2;
 
-/// IEEE-754 bit patterns of `-2^63` and `+2^63` bounding exact `f64 -> i64` truncation.
-pub(crate) const F64_I64_MIN_BITS: u64 = 0xC3E0_0000_0000_0000;
-pub(crate) const F64_I64_MAX_BITS: u64 = 0x43E0_0000_0000_0000;
-
 /// 16-byte integer pair returned in `(RAX, RDX)` on x86_64 SysV and `(x0, x1)` on AAPCS64.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -121,8 +117,8 @@ pub(crate) enum F64Alu {
 /// Single-authority classification for `f64` binary ops shared by `TargetIsa` and backends.
 pub(crate) enum F64Bin {
     Alu(F64Alu),
-    /// `(LibmTable byte offset, requires non-zero rhs guard)`.
-    Libm(i32, bool),
+    /// `LibmTable` byte offset (caller domain guards lowered in IR).
+    Libm(i32),
     /// Checked `math.pow` returning `MathStatus` (`bits`, `ok`) in integer pair registers.
     Pow(i32),
 }
@@ -135,14 +131,11 @@ pub(crate) const fn classify_f64_bin(op: BinaryOp) -> Option<F64Bin> {
         BinaryOp::Mul => Some(F64Bin::Alu(F64Alu::Mul)),
         BinaryOp::Div => Some(F64Bin::Alu(F64Alu::Div)),
         BinaryOp::Math(m @ (Math2::Hypot | Math2::Atan2 | Math2::Copysign)) => {
-            Some(F64Bin::Libm(m2 + (m as i32) * 8, false))
+            Some(F64Bin::Libm(m2 + (m as i32) * 8))
         }
         BinaryOp::Math(Math2::Pow) => Some(F64Bin::Pow(offset_of!(LibmTable, pow_f64) as i32)),
-        BinaryOp::FloorDiv => Some(F64Bin::Libm(
-            offset_of!(LibmTable, floor_div_f64) as i32,
-            true,
-        )),
-        BinaryOp::Mod => Some(F64Bin::Libm(offset_of!(LibmTable, mod_f64) as i32, true)),
+        BinaryOp::FloorDiv => Some(F64Bin::Libm(offset_of!(LibmTable, floor_div_f64) as i32)),
+        BinaryOp::Mod => Some(F64Bin::Libm(offset_of!(LibmTable, mod_f64) as i32)),
         BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr => {
             None
         }

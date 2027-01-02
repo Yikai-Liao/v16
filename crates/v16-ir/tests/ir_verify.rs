@@ -43,14 +43,14 @@ fn licm_hoists_const_divisor_only() {
     );
     let rem_good = g.binary(body, BinaryOp::Mod, x, good);
     let shr = g.binary(body, BinaryOp::Shr, x, shift);
-    let rem_zero = g.binary(body, BinaryOp::Mod, x, zero);
     let rem_neg_one = g.binary(body, BinaryOp::Mod, x, minus_one);
     let rem_dynamic = g.binary(body, BinaryOp::Mod, x, d);
+    let rem_zero = g.binary(body, BinaryOp::Mod, x, zero);
     let acc1 = g.binary(body, BinaryOp::Add, acc, rem_good);
     let acc2 = g.binary(body, BinaryOp::Add, acc1, shr);
-    let acc3 = g.binary(body, BinaryOp::Add, acc2, rem_zero);
-    let acc4 = g.binary(body, BinaryOp::Add, acc3, rem_neg_one);
-    let next_acc = g.binary(body, BinaryOp::Add, acc4, rem_dynamic);
+    let acc3 = g.binary(body, BinaryOp::Add, acc2, rem_neg_one);
+    let acc4 = g.binary(body, BinaryOp::Add, acc3, rem_dynamic);
+    let next_acc = g.binary(body, BinaryOp::Add, acc4, rem_zero);
     let next = g.binary(body, BinaryOp::Add, i, one);
     g.set_term(
         body,
@@ -75,11 +75,42 @@ fn licm_hoists_const_divisor_only() {
                 .then_some(block_id)
         })
     };
-    assert_eq!(inst_block(rem_good), Some(entry));
-    assert_eq!(inst_block(shr), Some(entry));
-    assert_eq!(inst_block(rem_zero), Some(body));
-    assert_eq!(inst_block(rem_neg_one), Some(body));
-    assert_eq!(inst_block(rem_dynamic), Some(body));
+    assert_eq!(inst_block(rem_good), Some(entry), "rem_good block");
+    assert_eq!(inst_block(shr), Some(entry), "shr block");
+    // Guarded `rem_zero` folds to `Terminator::Deopt` inside `body` (never hoisted).
+    assert_eq!(inst_block(rem_zero), None, "rem_zero must be eliminated");
+    let terms: Vec<_> = g
+        .blocks
+        .iter()
+        .map(|(b, blk)| (b, blk.term.clone()))
+        .collect();
+    assert!(
+        g.blocks
+            .values()
+            .any(|b| b.term == Terminator::Deopt { reason: 1 }),
+        "missing Deopt(1) terminator; remaining terminators={terms:?}"
+    );
+    let neg_one_bb = inst_block(rem_neg_one);
+    assert!(
+        neg_one_bb.is_some_and(|b| b != entry),
+        "rem_neg_one expected outside {entry:?}, got {neg_one_bb:?}"
+    );
+    let dyn_bb = inst_block(rem_dynamic);
+    assert!(
+        dyn_bb.is_some_and(|b| b != entry),
+        "rem_dynamic expected outside {entry:?}, got {dyn_bb:?}"
+    );
+    assert_eq!(
+        eval_reference(&g, &[Val::I64(5), Val::I64(2), Val::I64(0)], 64)
+            .expect("zero trip")
+            .unwrap_single()
+            .to_bits(),
+        0
+    );
+    assert_eq!(
+        eval_reference(&g, &[Val::I64(5), Val::I64(2), Val::I64(1)], 64).unwrap_err(),
+        EvalExit::Deopt(1)
+    );
 }
 
 #[test]
@@ -112,7 +143,15 @@ fn purity_matches_deopt_free_ops() {
             ValType::F64,
             false,
         ),
-        (PrimOp::Guard { cond: v, reason: 1 }, ValType::Bool, false),
+        (
+            PrimOp::Guard {
+                cond: v,
+                invert: false,
+                reason: 1,
+            },
+            ValType::Bool,
+            false,
+        ),
         (PrimOp::SafepointPoll {}, ValType::I64, false),
     ];
     for (op, ty, expected) in cases {
@@ -125,7 +164,11 @@ fn guard_type_and_purity() {
     let mut g = PrimGraph::new_i64(1);
     let x = g.param(g.entry, 0);
     assert_eq!(
-        g.op_result_type(&PrimOp::Guard { cond: x, reason: 1 }),
+        g.op_result_type(&PrimOp::Guard {
+            cond: x,
+            invert: false,
+            reason: 1
+        }),
         Err("guard cond must be bool")
     );
     let c = g.const_bool(g.entry, true);

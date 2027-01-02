@@ -9,14 +9,11 @@ use asmkit::x86::*;
 use asmkit::{Arch, CodeBuffer, Environment, Label};
 use iced_x86::{Code, Decoder, DecoderOptions, Formatter, IntelFormatter, Mnemonic};
 use regalloc2::{Allocation, Function, MachineEnv, Output, PReg, PRegSet, RegClass};
-use v16_ir::{
-    BinaryOp, CmpPred, Math1, MathGuard, PrimOp, PrologueCfi, SavedReg, UnaryOp, ValType,
-};
+use v16_ir::{BinaryOp, CmpPred, Math1, PrimOp, PrologueCfi, SavedReg, UnaryOp, ValType};
 
 use crate::abi::{
-    F64_I64_MAX_BITS, F64_I64_MIN_BITS, F64Alu, F64Bin, RT_CLEAN_EVAL_BREAKER_OFF,
-    RT_EVAL_BREAKER_PTR_OFF, RT_LIBM_TABLE_OFF, STATUS_DEOPT, STATUS_OK, STATUS_SAFEPOINT,
-    classify_f64_bin, libm1_offset,
+    F64Alu, F64Bin, RT_CLEAN_EVAL_BREAKER_OFF, RT_EVAL_BREAKER_PTR_OFF, RT_LIBM_TABLE_OFF,
+    STATUS_DEOPT, STATUS_OK, STATUS_SAFEPOINT, classify_f64_bin, libm1_offset,
 };
 use crate::isa::{CodegenError, EmitOutput, TargetArch, TargetIsa, finish_emit};
 use crate::ra::{
@@ -207,15 +204,6 @@ impl X86Emit<'_> {
         self.asm.call(qword_ptr(R11, off));
     }
 
-    fn chk_nz_f64(&mut self, alloc: Allocation) {
-        let ok = self.asm.get_label();
-        self.asm.xorpd(XMM15, XMM15);
-        self.asm.ucomisd(f_reg(alloc), XMM15);
-        self.asm.jp(ok);
-        self.asm.jz(self.deopt_lbl);
-        self.asm.bind_label(ok);
-    }
-
     fn cmp_i(&mut self, lhs: Allocation, rhs: Option<Allocation>, imm: Option<i64>) {
         let l = i_reg(lhs);
         match imm {
@@ -328,7 +316,9 @@ impl X86Emit<'_> {
                     self.asm.jmp(fb_lbl);
                 }
             }
-            RaInst::Guard { cmp, .. } => self.emit_cond_branch(cmp, a, true, self.deopt_lbl),
+            RaInst::Guard { cmp, invert, .. } => {
+                self.emit_cond_branch(cmp, a, !invert, self.deopt_lbl)
+            }
             RaInst::Return => {
                 self.asm.mov(R11, self.rbp(24));
                 for (idx, &al) in a.iter().enumerate() {
@@ -378,76 +368,6 @@ impl X86Emit<'_> {
         }
     }
 
-    fn emit_math_guard(&mut self, guard: MathGuard) {
-        // `ucomisd` sets ZF=PF=CF=1 on NaN: `jnb`/`jnbe` are NOT taken, `jbe`/`jp` jump to `ok`.
-        let abs_xmm0 = |em: &mut Self| {
-            em.asm.movsd(XMM14, XMM0);
-            em.asm.pcmpeqd(XMM15, XMM15);
-            em.asm.psrlq(XMM15, 1u8);
-            em.asm.andpd(XMM14, XMM15);
-            XMM14
-        };
-        let chk_exp_max = |em: &mut Self, x: Xmm, max_bits: u64| {
-            let ok = em.asm.get_label();
-            em.ld_f_bits(XMM15, max_bits);
-            em.asm.ucomisd(x, XMM15);
-            em.asm.jbe(ok);
-            em.ld_f_bits(XMM15, f64::INFINITY.to_bits());
-            em.asm.ucomisd(x, XMM15);
-            em.asm.jb(em.deopt_lbl);
-            em.asm.bind_label(ok);
-        };
-        match guard {
-            MathGuard::None => {}
-            MathGuard::NonNeg => unreachable!("Math1::Sqrt lowers inline"),
-            MathGuard::Pos | MathGuard::GeOne | MathGuard::GtNegOne => {
-                let bound = if matches!(guard, MathGuard::NonNeg | MathGuard::Pos) {
-                    0.0_f64
-                } else if guard == MathGuard::GeOne {
-                    1.0
-                } else {
-                    -1.0
-                };
-                let deopt_cond = matches!(guard, MathGuard::Pos | MathGuard::GtNegOne);
-                if bound == 0.0 {
-                    self.asm.xorpd(XMM15, XMM15);
-                } else {
-                    self.ld_f_bits(XMM15, bound.to_bits());
-                }
-                self.asm.ucomisd(XMM15, XMM0);
-                if deopt_cond {
-                    self.asm.jnb(self.deopt_lbl);
-                } else {
-                    self.asm.jnbe(self.deopt_lbl);
-                }
-            }
-            MathGuard::Finite => {
-                let ok = self.asm.get_label();
-                let a = abs_xmm0(self);
-                self.ld_f_bits(XMM15, f64::INFINITY.to_bits());
-                self.asm.ucomisd(a, XMM15);
-                self.asm.jp(ok);
-                self.asm.jz(self.deopt_lbl);
-                self.asm.bind_label(ok);
-            }
-            MathGuard::Unit | MathGuard::OpenUnit => {
-                let a = abs_xmm0(self);
-                self.ld_f_bits(XMM15, 1.0_f64.to_bits());
-                self.asm.ucomisd(a, XMM15);
-                if guard == MathGuard::Unit {
-                    self.asm.jnbe(self.deopt_lbl);
-                } else {
-                    self.asm.jnb(self.deopt_lbl);
-                }
-            }
-            MathGuard::ExpMax(bits) => chk_exp_max(self, XMM0, bits),
-            MathGuard::AbsExpMax(bits) => {
-                let a = abs_xmm0(self);
-                chk_exp_max(self, a, bits);
-            }
-        }
-    }
-
     fn emit_unary(&mut self, uop: UnaryOp, op_ty: ValType, a: &[Allocation]) {
         match op_ty {
             ValType::I64 => {
@@ -483,17 +403,8 @@ impl X86Emit<'_> {
                         self.asm.andpd(dst, XMM15);
                     }
                 }
-                UnaryOp::Math(Math1::Sqrt) => {
-                    let (dst, src) = (f_reg(a[0]), f_reg(a[1]));
-                    self.asm.xorpd(XMM15, XMM15);
-                    self.asm.ucomisd(XMM15, src);
-                    self.asm.jnbe(self.deopt_lbl);
-                    self.asm.sqrtsd(dst, src);
-                }
-                UnaryOp::Math(func) => {
-                    self.emit_math_guard(func.guard());
-                    self.call_tbl(libm1_offset(func));
-                }
+                UnaryOp::Math(Math1::Sqrt) => self.asm.sqrtsd(f_reg(a[0]), f_reg(a[1])),
+                UnaryOp::Math(func) => self.call_tbl(libm1_offset(func)),
                 UnaryOp::BitNot => unreachable!("unverified f64 unary {uop:?}"),
             },
             ValType::Bool => unreachable!("unverified bool unary {uop:?}"),
@@ -529,8 +440,6 @@ impl X86Emit<'_> {
                 }
                 BinaryOp::Shl => {
                     let (dst, lhs) = (i_reg(a[0]), i_reg(a[1]));
-                    self.asm.cmp(RCX, 64i32);
-                    self.asm.jnb(self.deopt_lbl);
                     self.asm.mov(dst, lhs);
                     self.asm.sal(dst, CL);
                     self.asm.mov(R11, dst);
@@ -540,8 +449,6 @@ impl X86Emit<'_> {
                 }
                 BinaryOp::Shr => {
                     let (dst, ok, done) = (i_reg(a[0]), self.asm.get_label(), self.asm.get_label());
-                    self.asm.test(RCX, RCX);
-                    self.asm.js(self.deopt_lbl);
                     self.asm.mov(dst, i_reg(a[1]));
                     self.asm.cmp(RCX, 63i32);
                     self.asm.jle(ok);
@@ -552,22 +459,8 @@ impl X86Emit<'_> {
                     self.asm.bind_label(done);
                 }
                 BinaryOp::FloorDiv | BinaryOp::Mod => {
-                    let (do_idiv, done) = (self.asm.get_label(), self.asm.get_label());
+                    let done = self.asm.get_label();
                     self.asm.mov(R11, i_reg(a[2]));
-                    self.asm.test(R11, R11);
-                    self.asm.jz(self.deopt_lbl);
-                    self.asm.cmp(R11, -1i32);
-                    self.asm.jnz(do_idiv);
-                    self.asm.mov(R11, i64::MIN);
-                    self.asm.cmp(RAX, R11);
-                    self.asm.jz(self.deopt_lbl);
-                    if bop == BinaryOp::FloorDiv {
-                        self.asm.neg(RAX)
-                    } else {
-                        self.asm.xor_(EDX, EDX)
-                    }
-                    self.asm.jmp(done);
-                    self.asm.bind_label(do_idiv);
                     self.asm.cqo(RDX, RAX);
                     self.asm.idiv_3(RDX, RAX, R11);
                     self.asm.test(RDX, RDX);
@@ -585,12 +478,7 @@ impl X86Emit<'_> {
                 BinaryOp::Div | BinaryOp::Math(_) => unreachable!("unverified i64 binary {bop:?}"),
             },
             ValType::F64 => match classify_f64_bin(bop).expect("verified f64 binary") {
-                F64Bin::Libm(off, chk_nz) => {
-                    if chk_nz {
-                        self.chk_nz_f64(a[2]);
-                    }
-                    self.call_tbl(off);
-                }
+                F64Bin::Libm(off) => self.call_tbl(off),
                 F64Bin::Pow(off) => {
                     self.call_tbl(off);
                     self.asm.test(RDX, RDX);
@@ -598,9 +486,6 @@ impl X86Emit<'_> {
                     self.asm.movq(XMM0, RAX);
                 }
                 F64Bin::Alu(alu) => {
-                    if matches!(alu, F64Alu::Div) {
-                        self.chk_nz_f64(a[2]);
-                    }
                     let (dst, rhs) = (f_reg(a[0]), f_reg(a[2]));
                     self.cp_f(dst, f_reg(a[1]));
                     match alu {
@@ -648,17 +533,7 @@ impl X86Emit<'_> {
     fn emit_cast(&mut self, op_ty: ValType, to: ValType, a: &[Allocation]) {
         match (op_ty, to) {
             (ValType::I64, ValType::F64) => self.asm.cvtsi2sd(f_reg(a[0]), i_reg(a[1])),
-            (ValType::F64, ValType::I64) => {
-                let (dst, src) = (i_reg(a[0]), f_reg(a[1]));
-                self.ld_f_bits(XMM14, F64_I64_MIN_BITS);
-                self.asm.ucomisd(src, XMM14);
-                self.asm.jp(self.deopt_lbl);
-                self.asm.jb(self.deopt_lbl);
-                self.ld_f_bits(XMM14, F64_I64_MAX_BITS);
-                self.asm.ucomisd(src, XMM14);
-                self.asm.jnb(self.deopt_lbl);
-                self.asm.cvttsd2si(dst, src);
-            }
+            (ValType::F64, ValType::I64) => self.asm.cvttsd2si(i_reg(a[0]), f_reg(a[1])),
             (ValType::Bool, ValType::I64) => self.cp_i(i_reg(a[0]), i_reg(a[1])),
             _ => unreachable!("unverified cast {op_ty:?} -> {to:?}"),
         }

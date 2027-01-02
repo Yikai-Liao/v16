@@ -8,14 +8,14 @@ use crate::op::PrimOp;
 use crate::rep::{BlockId, ConstVal, InstId, ValType, ValueId};
 
 /// SSA instruction pairing an orthogonal operation with its optional result value.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Hash)]
 pub struct Inst {
     pub op: PrimOp,
     pub result: Option<(ValueId, ValType)>,
 }
 
 /// Block terminator transferring control or exiting native execution.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Terminator {
     Jump {
         target: BlockId,
@@ -98,7 +98,7 @@ impl Terminator {
 }
 
 /// Basic block with SSA block parameters, sequential instructions, and terminator.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Hash)]
 pub struct Block {
     pub params: Vec<(ValueId, ValType)>,
     pub insts: Vec<InstId>,
@@ -115,6 +115,11 @@ impl Block {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static DIGEST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Multi-block SSA CFG primitive graph.
 #[derive(Debug, Clone)]
 pub struct PrimGraph {
@@ -123,6 +128,8 @@ pub struct PrimGraph {
     pub insts: PrimaryMap<InstId, Inst>,
     pub blocks: PrimaryMap<BlockId, Block>,
     pub entry: BlockId,
+    domain_guards_seal: Option<u64>,
+    domain_guard_insts: Vec<InstId>,
 }
 
 impl PrimGraph {
@@ -135,7 +142,74 @@ impl PrimGraph {
             insts: PrimaryMap::new(),
             blocks,
             entry,
+            domain_guards_seal: None,
+            domain_guard_insts: Vec::new(),
         }
+    }
+
+    fn structural_digest(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        #[cfg(test)]
+        DIGEST_CALLS.with(|c| c.set(c.get() + 1));
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.param_types.hash(&mut h);
+        self.value_types.len().hash(&mut h);
+        for v in self.value_types.values() {
+            v.hash(&mut h);
+        }
+        self.insts.len().hash(&mut h);
+        for i in self.insts.values() {
+            i.hash(&mut h);
+        }
+        self.blocks.len().hash(&mut h);
+        for b in self.blocks.values() {
+            b.hash(&mut h);
+        }
+        self.entry.hash(&mut h);
+        h.finish()
+    }
+
+    /// Return `true` only if `self` is unchanged since domain guards were lowered.
+    pub fn domain_guards_lowered(&self) -> bool {
+        if self.domain_guards_seal.is_none() && !crate::opt::has_domain_guard_op(self) {
+            return true;
+        }
+        self.domain_guards_seal
+            .is_some_and(|seal| seal == self.structural_digest())
+    }
+
+    pub(crate) fn record_domain_guard(&mut self, iid: InstId) {
+        self.domain_guard_insts.push(iid);
+    }
+
+    pub(crate) fn has_domain_guards(&self) -> bool {
+        !self.domain_guard_insts.is_empty()
+    }
+
+    pub(crate) fn remap_domain_guards(
+        &mut self,
+        map: &cranelift_entity::SecondaryMap<InstId, Option<InstId>>,
+    ) {
+        let old = std::mem::take(&mut self.domain_guard_insts);
+        self.domain_guard_insts = old.into_iter().filter_map(|i| map[i]).collect();
+    }
+
+    pub(crate) fn take_domain_guards(&mut self) -> Vec<InstId> {
+        std::mem::take(&mut self.domain_guard_insts)
+    }
+
+    pub(crate) fn seal_domain_guards(&mut self) {
+        if crate::opt::has_domain_guard_op(self) {
+            self.domain_guards_seal = Some(self.structural_digest());
+        } else {
+            self.domain_guards_seal = None;
+            self.domain_guard_insts.clear();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_digest_calls() -> usize {
+        DIGEST_CALLS.with(|c| c.replace(0))
     }
 
     pub fn new_i64(param_count: u16) -> Self {
@@ -246,7 +320,14 @@ impl PrimGraph {
     }
 
     pub fn guard(&mut self, bb: BlockId, cond: ValueId, reason: u32) -> InstId {
-        self.push_void(bb, PrimOp::Guard { cond, reason })
+        self.push_void(
+            bb,
+            PrimOp::Guard {
+                cond,
+                invert: false,
+                reason,
+            },
+        )
     }
 
     pub fn safepoint(&mut self, bb: BlockId) -> InstId {

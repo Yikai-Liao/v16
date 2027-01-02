@@ -19,9 +19,11 @@ use v16_ir::{
 use v16_ir::{EvalExit, EvalVal, Math1, Math2, UnaryOp, Val, eval_reference};
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn compile_dual_host(g: &PrimGraph) -> v16_codegen::CompiledArtifact {
-    let x86_art = compile_graph(g, TargetArch::X86_64).expect("x86_64 compile");
-    let a64_art = compile_graph(g, TargetArch::AArch64).expect("aarch64 compile");
+fn compile_dual_host_ctx(ctx: &str, g: &PrimGraph) -> v16_codegen::CompiledArtifact {
+    let x86_art = compile_graph(g, TargetArch::X86_64)
+        .unwrap_or_else(|e| panic!("[{ctx}] target=x86_64 compile failed: {e}"));
+    let a64_art = compile_graph(g, TargetArch::AArch64)
+        .unwrap_or_else(|e| panic!("[{ctx}] target=aarch64 compile failed: {e}"));
     match TargetArch::host().expect("supported 64-bit host") {
         TargetArch::X86_64 => x86_art,
         TargetArch::AArch64 => a64_art,
@@ -29,12 +31,17 @@ fn compile_dual_host(g: &PrimGraph) -> v16_codegen::CompiledArtifact {
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn run_host(g: &PrimGraph, args: &[Val], rt: &JitRuntime) -> (i32, u64) {
-    let host_art = compile_dual_host(g);
+fn compile_dual_host(g: &PrimGraph) -> v16_codegen::CompiledArtifact {
+    compile_dual_host_ctx("dual_host", g)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn run_host_ctx(ctx: &str, g: &PrimGraph, args: &[Val], rt: &JitRuntime) -> (i32, u64) {
+    let host_art = compile_dual_host_ctx(ctx, g);
     let pool = CodePool::new();
     let unit = pool
         .allocate(host_art.code(), host_art.prologue_cfi().cloned(), None)
-        .expect("seal");
+        .unwrap_or_else(|e| panic!("[{ctx}] seal failed: {e}"));
     let raw_args: Vec<u64> = args.iter().map(|v| v.to_bits()).collect();
     let mut out_bits = 0xDEAD_BEEF_CAFE_BABEu64;
     // SAFETY: `unit` remains live and compiled code obeys the declared C ABI.
@@ -45,7 +52,12 @@ fn run_host(g: &PrimGraph, args: &[Val], rt: &JitRuntime) -> (i32, u64) {
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn assert_matches_ref(g: &PrimGraph, args: &[Val], step_limit: usize) {
+fn run_host(g: &PrimGraph, args: &[Val], rt: &JitRuntime) -> (i32, u64) {
+    run_host_ctx("run_host", g, args, rt)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn assert_matches_ref_ctx(ctx: &str, g: &PrimGraph, args: &[Val], step_limit: usize) {
     let eb = 0usize;
     let tbl = LibmTable::default();
     let rt = JitRuntime {
@@ -53,20 +65,20 @@ fn assert_matches_ref(g: &PrimGraph, args: &[Val], step_limit: usize) {
         clean_eval_breaker: 0,
         libm_table: &tbl,
     };
-    let (st, bits) = run_host(g, args, &rt);
+    let (st, bits) = run_host_ctx(ctx, g, args, &rt);
     match eval_reference(g, args, step_limit) {
         Ok(val) => {
             let exp = val.unwrap_single();
             assert_eq!(
                 st, STATUS_OK,
-                "expected OK for args={args:?}, got status={st}"
+                "[{ctx}] expected OK for args={args:?}, got status={st}"
             );
             let got = Val::from_bits(exp.ty(), bits);
             match (exp, got) {
                 (Val::F64(e), Val::F64(a)) if e.is_nan() && a.is_nan() => {}
                 _ => assert!(
                     got.bit_eq(exp),
-                    "bit mismatch: got={got:?} ({bits:#x}) exp={exp:?} ({:#x}) args={args:?}",
+                    "[{ctx}] bit mismatch: got={got:?} ({bits:#x}) exp={exp:?} ({:#x}) args={args:?}",
                     exp.to_bits()
                 ),
             }
@@ -74,11 +86,15 @@ fn assert_matches_ref(g: &PrimGraph, args: &[Val], step_limit: usize) {
         Err(EvalExit::Deopt(_)) => {
             assert_eq!(
                 st, STATUS_DEOPT,
-                "expected DEOPT for args={args:?}, got status={st} out={bits:#x}"
+                "[{ctx}] expected DEOPT for args={args:?}, got status={st} out={bits:#x}"
             );
         }
-        Err(other) => panic!("unexpected eval_reference exit: {other:?}"),
+        Err(other) => panic!("[{ctx}] unexpected eval_reference exit: {other:?}"),
     }
+}
+
+fn assert_matches_ref(g: &PrimGraph, args: &[Val], step_limit: usize) {
+    assert_matches_ref_ctx("graph", g, args, step_limit);
 }
 
 #[test]
@@ -188,6 +204,164 @@ fn guard_dual_isa_fused_and_unfused() {
 }
 
 #[test]
+fn guard_all_preds_and_invert() {
+    let preds = [
+        CmpPred::Eq,
+        CmpPred::Ne,
+        CmpPred::Lt,
+        CmpPred::Le,
+        CmpPred::Gt,
+        CmpPred::Ge,
+    ];
+    let i_vals = [i64::MIN, -1, 0, 3, 5, i64::MAX];
+    let f_vals = [
+        f64::NAN,
+        f64::NEG_INFINITY,
+        -1.5,
+        -0.0,
+        0.0,
+        1.5,
+        f64::INFINITY,
+    ];
+    for pred in preds {
+        for invert in [false, true] {
+            let mut gi = PrimGraph::new_i64(2);
+            let (e, x, y) = (gi.entry, gi.param(gi.entry, 0), gi.param(gi.entry, 1));
+            let c = gi.compare(e, pred, x, y);
+            gi.push_void(
+                e,
+                PrimOp::Guard {
+                    cond: c,
+                    invert,
+                    reason: 1,
+                },
+            );
+            gi.set_term(e, Terminator::Return(x));
+            let _ = compile_graph(&gi, TargetArch::AArch64)
+                .unwrap_or_else(|e| panic!("a64 i64 guard pred={pred:?} invert={invert}: {e:?}"));
+            let _ = compile_graph(&gi, TargetArch::X86_64)
+                .unwrap_or_else(|e| panic!("x86 i64 guard pred={pred:?} invert={invert}: {e:?}"));
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            for (&a, &b) in i_vals.iter().zip([0, -1, 0, 3, 2, i64::MAX].iter()) {
+                let ctx = format!(
+                    "i64 pred={pred:?} invert={invert} arch={}",
+                    std::env::consts::ARCH
+                );
+                assert_matches_ref_ctx(&ctx, &gi, &[Val::I64(a), Val::I64(b)], 16);
+            }
+
+            let mut gf = PrimGraph::new(vec![ValType::F64, ValType::F64]);
+            let (fe, fx, fy) = (gf.entry, gf.param(gf.entry, 0), gf.param(gf.entry, 1));
+            let fc = gf.compare(fe, pred, fx, fy);
+            gf.push_void(
+                fe,
+                PrimOp::Guard {
+                    cond: fc,
+                    invert,
+                    reason: 1,
+                },
+            );
+            gf.set_term(fe, Terminator::Return(fx));
+            let _ = compile_graph(&gf, TargetArch::AArch64)
+                .unwrap_or_else(|e| panic!("a64 f64 guard pred={pred:?} invert={invert}: {e:?}"));
+            let _ = compile_graph(&gf, TargetArch::X86_64)
+                .unwrap_or_else(|e| panic!("x86 f64 guard pred={pred:?} invert={invert}: {e:?}"));
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            for &a in &f_vals {
+                for &b in &[f64::NAN, -0.0, 0.0, 1.5, f64::INFINITY] {
+                    let ctx = format!(
+                        "f64 pred={pred:?} invert={invert} arch={}",
+                        std::env::consts::ARCH
+                    );
+                    assert_matches_ref_ctx(&ctx, &gf, &[Val::F64(a), Val::F64(b)], 16);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn domain_guards_edges_dual_isa() {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let host = std::env::consts::ARCH;
+        // FloorDiv / Mod: rhs == 0, MIN / -1, MIN / 2, negative remainders
+        for op in [BinaryOp::FloorDiv, BinaryOp::Mod] {
+            let mut g = PrimGraph::new_i64(2);
+            let (e, a, b) = (g.entry, g.param(g.entry, 0), g.param(g.entry, 1));
+            let r = g.binary(e, op, a, b);
+            g.set_term(e, Terminator::Return(r));
+            for (x, y) in [
+                (i64::MIN, -1),
+                (i64::MIN + 1, -1),
+                (i64::MIN, 2),
+                (7, 0),
+                (-7, 3),
+                (7, -3),
+            ] {
+                let ctx = format!("i64 {op:?} arch={host}");
+                assert_matches_ref_ctx(&ctx, &g, &[Val::I64(x), Val::I64(y)], 32);
+            }
+        }
+        // Shl / Shr: negative shift, 64, 100
+        for op in [BinaryOp::Shl, BinaryOp::Shr] {
+            let mut g = PrimGraph::new_i64(2);
+            let (e, a, b) = (g.entry, g.param(g.entry, 0), g.param(g.entry, 1));
+            let r = g.binary(e, op, a, b);
+            g.set_term(e, Terminator::Return(r));
+            for (x, s) in [(-5, -1), (1, 0), (1, 62), (1, 63), (1, 64), (-8, 100)] {
+                let ctx = format!("i64 {op:?} arch={host}");
+                assert_matches_ref_ctx(&ctx, &g, &[Val::I64(x), Val::I64(s)], 32);
+            }
+        }
+        // Cast f64 -> i64: NaN, ±inf, -2^63, 2^63
+        let mut gc = PrimGraph::new(vec![ValType::F64]);
+        let (ce, x) = (gc.entry, gc.param(gc.entry, 0));
+        let ci = gc.cast(ce, ValType::I64, x);
+        gc.set_term(ce, Terminator::Return(ci));
+        for v in [
+            f64::NAN,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            -9_223_372_036_854_775_808.0,
+            9_223_372_036_854_775_808.0,
+            -0.0,
+        ] {
+            let ctx = format!("cast f64->i64 arch={host}");
+            assert_matches_ref_ctx(&ctx, &gc, &[Val::F64(v)], 16);
+        }
+        // Math1 domain edges: sqrt(-0.0), exp(inf), exp(1000.0), sin(nan), sin(inf)
+        for (m, vals) in [
+            (Math1::Sqrt, &[-0.0, 0.0, -1.0, f64::NAN, 4.0][..]),
+            (
+                Math1::Exp,
+                &[f64::NEG_INFINITY, f64::INFINITY, 1000.0, f64::NAN, 1.0][..],
+            ),
+            (
+                Math1::Sinh,
+                &[f64::NEG_INFINITY, f64::INFINITY, 1000.0, f64::NAN, 0.5][..],
+            ),
+            (
+                Math1::Sin,
+                &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.5][..],
+            ),
+            (Math1::Log, &[-0.0, 0.0, -1.0, f64::NAN, 2.0][..]),
+            (Math1::Asin, &[-1.5, -1.0, 1.0, 1.5, f64::NAN][..]),
+            (Math1::Atanh, &[-1.0, 0.0, 1.0, f64::NAN][..]),
+        ] {
+            let mut gm = PrimGraph::new(vec![ValType::F64]);
+            let (me, mx) = (gm.entry, gm.param(gm.entry, 0));
+            let mr = gm.unary(me, UnaryOp::Math(m), mx);
+            gm.set_term(me, Terminator::Return(mr));
+            for &v in vals {
+                let ctx = format!("f64 {m:?} arch={host}");
+                assert_matches_ref_ctx(&ctx, &gm, &[Val::F64(v)], 32);
+            }
+        }
+    }
+}
+
+#[test]
 fn cmp_pred_and_basis_metadata() {
     assert_eq!(PRIM_OP_NAMES.len(), 8);
     assert_eq!(
@@ -198,6 +372,7 @@ fn cmp_pred_and_basis_metadata() {
     assert_eq!(
         PrimOp::Guard {
             cond: v16_ir::ValueId::from_u32(0),
+            invert: false,
             reason: 1
         }
         .category(),
@@ -206,6 +381,7 @@ fn cmp_pred_and_basis_metadata() {
     assert_eq!(
         PrimOp::Guard {
             cond: v16_ir::ValueId::from_u32(0),
+            invert: false,
             reason: 1
         }
         .effect(),
@@ -2460,5 +2636,388 @@ fn exp_copysign_tuple_ret_dual_isa() {
     assert_eq!(st10, STATUS_OK);
     for (k, &bits) in out10.iter().enumerate() {
         assert_eq!(bits as i64, 105 + k as i64 + 1);
+    }
+}
+
+#[test]
+fn post_opt_sqrt_still_guarded() {
+    let mut g = PrimGraph::new(vec![ValType::F64]);
+    let (e, x) = (g.entry, g.param(g.entry, 0));
+    g.set_term(e, Terminator::Return(x));
+    v16_ir::optimize_graph(&mut g);
+    assert!(g.domain_guards_lowered());
+    let s = g.unary(e, UnaryOp::Math(Math1::Sqrt), x);
+    g.set_term(e, Terminator::Return(s));
+    assert!(!g.domain_guards_lowered());
+    let _ = compile_graph(&g, TargetArch::AArch64).expect("a64 post-opt sqrt");
+    let _ = compile_graph(&g, TargetArch::X86_64).expect("x86 post-opt sqrt");
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        assert_matches_ref(&g, &[Val::F64(-1.0)], 16);
+        assert_matches_ref(&g, &[Val::F64(4.0)], 16);
+    }
+
+    // Direct in-place mutation of a sealed guarded instruction must break the seal and drop old guards.
+    let mut g2 = PrimGraph::new(vec![ValType::F64]);
+    let (e2, x2) = (g2.entry, g2.param(g2.entry, 0));
+    let two = g2.const_f64(e2, 2.0);
+    let not_two = g2.compare(e2, CmpPred::Ne, x2, two);
+    g2.guard(e2, not_two, 7);
+    let n2 = g2.unary(e2, UnaryOp::Math(Math1::Sin), x2);
+    g2.set_term(e2, Terminator::Return(n2));
+    v16_ir::optimize_graph(&mut g2);
+    assert!(g2.domain_guards_lowered());
+    let sin_id = g2
+        .insts
+        .iter()
+        .find_map(|(id, inst)| {
+            matches!(
+                inst.op,
+                PrimOp::Unary {
+                    op: UnaryOp::Math(Math1::Sin),
+                    ..
+                }
+            )
+            .then_some(id)
+        })
+        .expect("sin inst");
+    g2.insts[sin_id].op = PrimOp::Unary {
+        op: UnaryOp::Math(Math1::Sqrt),
+        val: x2,
+    };
+    assert!(!g2.domain_guards_lowered());
+    let _ = compile_graph(&g2, TargetArch::AArch64).expect("a64 mutated sqrt");
+    let _ = compile_graph(&g2, TargetArch::X86_64).expect("x86 mutated sqrt");
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let eb = 0usize;
+        let tbl = LibmTable::default();
+        let rt = JitRuntime {
+            eval_breaker_ptr: &eb,
+            clean_eval_breaker: 0,
+            libm_table: &tbl,
+        };
+        assert_matches_ref(&g2, &[Val::F64(-1.0)], 16);
+        assert_matches_ref(&g2, &[Val::F64(4.0)], 16);
+        let (st_inf, bits_inf) = run_host(&g2, &[Val::F64(f64::INFINITY)], &rt);
+        assert_eq!(
+            (st_inf, f64::from_bits(bits_inf)),
+            (STATUS_OK, f64::INFINITY),
+            "mutated sin->sqrt must drop old sin finite guard"
+        );
+        let (st_user, _) = run_host(&g2, &[Val::F64(2.0)], &rt);
+        assert_eq!(st_user, STATUS_DEOPT, "user guard on 2.0 must survive");
+    }
+}
+
+#[test]
+fn dead_const_keeps_div_guard() {
+    for op in [BinaryOp::FloorDiv, BinaryOp::Mod] {
+        for replace_rhs in [true, false] {
+            let mut g = PrimGraph::new_i64(2);
+            let (e, p0) = (g.entry, g.param(g.entry, 0));
+            let two = g.const_i64(e, 2);
+            let (lhs, rhs) = if replace_rhs { (p0, two) } else { (two, p0) };
+            let q = g.binary(e, op, lhs, rhs);
+            g.set_term(e, Terminator::Return(q));
+            // Replace the live constant instruction in-block with a Param reusing `two`'s ValueId.
+            let param_iid = g.insts.push(v16_ir::Inst {
+                op: PrimOp::Param { index: 1 },
+                result: Some((two, ValType::I64)),
+            });
+            g.blocks[e].insts[1] = param_iid;
+            let _ = compile_graph(&g, TargetArch::AArch64).unwrap_or_else(|e| {
+                panic!("{op:?} replace_rhs={replace_rhs} aarch64 compile failed: {e:?}")
+            });
+            let _ = compile_graph(&g, TargetArch::X86_64).unwrap_or_else(|e| {
+                panic!("{op:?} replace_rhs={replace_rhs} x86_64 compile failed: {e:?}")
+            });
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            {
+                let eb = 0usize;
+                let tbl = LibmTable::default();
+                let rt = JitRuntime {
+                    eval_breaker_ptr: &eb,
+                    clean_eval_breaker: 0,
+                    libm_table: &tbl,
+                };
+                let args_for = |a: i64, b: i64| {
+                    if replace_rhs {
+                        [Val::I64(a), Val::I64(b)]
+                    } else {
+                        [Val::I64(b), Val::I64(a)]
+                    }
+                };
+                for (a, b) in [(i64::MIN, -1i64), (i64::MIN, 0)] {
+                    let st = run_host(&g, &args_for(a, b), &rt).0;
+                    assert_eq!(
+                        st, STATUS_DEOPT,
+                        "{op:?} replace_rhs={replace_rhs} ({a}, {b}) expected STATUS_DEOPT, got {st}"
+                    );
+                }
+                for (a, b) in [(i64::MIN, 2i64), (2, -1)] {
+                    let pair = args_for(a, b);
+                    let (st, got) = run_host(&g, &pair, &rt);
+                    let exp = eval_reference(&g, &pair, 16)
+                        .unwrap_or_else(|ex| {
+                            panic!("{op:?} replace_rhs={replace_rhs} ({a}, {b}) ref exit {ex:?}")
+                        })
+                        .unwrap_single()
+                        .to_bits();
+                    assert_eq!(
+                        st, STATUS_OK,
+                        "{op:?} replace_rhs={replace_rhs} ({a}, {b}) expected STATUS_OK, got {st}"
+                    );
+                    assert_eq!(
+                        got, exp,
+                        "{op:?} replace_rhs={replace_rhs} ({a}, {b}) got {got:#x}, exp {exp:#x}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn hoist_folded_div_overflow_deopt() {
+    for use_fwd in [false, true] {
+        let mut g = PrimGraph::new_i64(2);
+        let (e, n, y) = (g.entry, g.param(g.entry, 0), g.param(g.entry, 1));
+        let zero = g.const_i64(e, 0);
+        let one = g.const_i64(e, 1);
+        let min = g.const_i64(e, i64::MIN);
+        let hdr = g.add_block();
+        let body = g.add_block();
+        let exit = g.add_block();
+        let i = g.add_block_param(hdr, ValType::I64);
+        let num = if use_fwd {
+            let fwd = g.add_block();
+            let x_fwd = g.add_block_param(fwd, ValType::I64);
+            g.set_term(
+                e,
+                Terminator::Jump {
+                    target: fwd,
+                    args: vec![min],
+                },
+            );
+            g.set_term(
+                fwd,
+                Terminator::Jump {
+                    target: hdr,
+                    args: vec![zero],
+                },
+            );
+            x_fwd
+        } else {
+            g.set_term(
+                e,
+                Terminator::Jump {
+                    target: hdr,
+                    args: vec![zero],
+                },
+            );
+            min
+        };
+        let _q = g.binary(hdr, BinaryOp::FloorDiv, num, y);
+        let cond = g.compare(hdr, CmpPred::Lt, i, n);
+        g.set_term(
+            hdr,
+            Terminator::BranchIf {
+                cond,
+                then_bb: body,
+                then_args: vec![],
+                else_bb: exit,
+                else_args: vec![],
+            },
+        );
+        let ni = g.binary(body, BinaryOp::Add, i, one);
+        g.set_term(
+            body,
+            Terminator::Jump {
+                target: hdr,
+                args: vec![ni],
+            },
+        );
+        g.set_term(exit, Terminator::Return(i));
+        v16_ir::optimize_graph(&mut g);
+        let div_blocks: Vec<_> = g
+            .blocks
+            .iter()
+            .filter(|(_, blk)| {
+                blk.insts.iter().any(|&id| {
+                    matches!(
+                        g.insts[id].op,
+                        PrimOp::Binary {
+                            op: BinaryOp::FloorDiv,
+                            ..
+                        }
+                    )
+                })
+            })
+            .map(|(b, _)| b)
+            .collect();
+        let terms: Vec<_> = g.blocks.iter().map(|(b, blk)| (b, &blk.term)).collect();
+        let exit_bb = g
+            .blocks
+            .iter()
+            .find(|(_, blk)| matches!(blk.term, Terminator::Return(_)))
+            .map(|(b, _)| b)
+            .unwrap_or_else(|| {
+                panic!("use_fwd={use_fwd}: missing Return exit block; terms={terms:?}")
+            });
+        let hdr_bb = g
+            .blocks
+            .iter()
+            .find(|(_, blk)| {
+                matches!(&blk.term, Terminator::BranchIf { else_bb, .. } if *else_bb == exit_bb)
+            })
+            .map(|(b, _)| b)
+            .unwrap_or_else(|| {
+                panic!("use_fwd={use_fwd}: missing BranchIf to {exit_bb:?}; terms={terms:?}")
+            });
+        assert_eq!(
+            div_blocks.len(),
+            1,
+            "use_fwd={use_fwd}: expected 1 FloorDiv, got {div_blocks:?}"
+        );
+        let mut in_loop = std::collections::BTreeSet::new();
+        let mut work = vec![hdr_bb];
+        while let Some(b) = work.pop() {
+            if b == exit_bb || !in_loop.insert(b) {
+                continue;
+            }
+            for (succ, _) in g.blocks[b].term.succs().into_iter().flatten() {
+                work.push(succ);
+            }
+        }
+        assert!(
+            !in_loop.contains(&div_blocks[0]),
+            "use_fwd={use_fwd}: folded overflow div stayed in loop {in_loop:?}; div_blocks={div_blocks:?} hdr={hdr_bb:?} exit={exit_bb:?}"
+        );
+        let _ = compile_graph(&g, TargetArch::AArch64)
+            .unwrap_or_else(|e| panic!("use_fwd={use_fwd} target=aarch64 compile failed: {e:?}"));
+        let _ = compile_graph(&g, TargetArch::X86_64)
+            .unwrap_or_else(|e| panic!("use_fwd={use_fwd} target=x86_64 compile failed: {e:?}"));
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            let eb = 0usize;
+            let tbl = LibmTable::default();
+            let rt = JitRuntime {
+                eval_breaker_ptr: &eb,
+                clean_eval_breaker: 0,
+                libm_table: &tbl,
+            };
+            for n_val in [0i64, 2] {
+                assert_eq!(
+                    run_host(&g, &[Val::I64(n_val), Val::I64(-1)], &rt).0,
+                    STATUS_DEOPT,
+                    "use_fwd={use_fwd} n={n_val} y=-1 must deopt"
+                );
+                assert_eq!(
+                    run_host(&g, &[Val::I64(n_val), Val::I64(2)], &rt),
+                    (STATUS_OK, n_val as u64),
+                    "use_fwd={use_fwd} n={n_val} y=2 must return {n_val}"
+                );
+            }
+        }
+    }
+
+    // Explicit conditional Guard(reason=7) folded to Deopt via block-arg substitution.
+    let mut gg = PrimGraph::new_i64(2);
+    let (ge, gn, gy) = (gg.entry, gg.param(gg.entry, 0), gg.param(gg.entry, 1));
+    let gz = gg.const_i64(ge, 0);
+    let gone = gg.const_i64(ge, 1);
+    let gneg = gg.const_i64(ge, -1);
+    let gfwd = gg.add_block();
+    let gx_fwd = gg.add_block_param(gfwd, ValType::I64);
+    let ghdr = gg.add_block();
+    let gchk = gg.add_block();
+    let gcont = gg.add_block();
+    let gbody = gg.add_block();
+    let gexit = gg.add_block();
+    let gi = gg.add_block_param(ghdr, ValType::I64);
+    gg.set_term(
+        ge,
+        Terminator::Jump {
+            target: gfwd,
+            args: vec![gz],
+        },
+    );
+    gg.set_term(
+        gfwd,
+        Terminator::Jump {
+            target: ghdr,
+            args: vec![gz],
+        },
+    );
+    let ghit = gg.compare(ghdr, CmpPred::Eq, gy, gneg);
+    gg.set_term(
+        ghdr,
+        Terminator::BranchIf {
+            cond: ghit,
+            then_bb: gchk,
+            then_args: vec![],
+            else_bb: gcont,
+            else_args: vec![],
+        },
+    );
+    let gnz = gg.compare(gchk, CmpPred::Ne, gx_fwd, gz);
+    gg.guard(gchk, gnz, 7);
+    gg.set_term(
+        gchk,
+        Terminator::Jump {
+            target: gcont,
+            args: vec![],
+        },
+    );
+    let glt = gg.compare(gcont, CmpPred::Lt, gi, gn);
+    gg.set_term(
+        gcont,
+        Terminator::BranchIf {
+            cond: glt,
+            then_bb: gbody,
+            then_args: vec![],
+            else_bb: gexit,
+            else_args: vec![],
+        },
+    );
+    let gni = gg.binary(gbody, BinaryOp::Add, gi, gone);
+    gg.set_term(
+        gbody,
+        Terminator::Jump {
+            target: ghdr,
+            args: vec![gni],
+        },
+    );
+    gg.set_term(gexit, Terminator::Return(gi));
+    v16_ir::optimize_graph(&mut gg);
+    let gg_res = eval_reference(&gg, &[Val::I64(0), Val::I64(-1)], 64);
+    assert!(
+        matches!(gg_res, Err(EvalExit::Deopt(7))),
+        "explicit guard n=0 y=-1 expected Err(Deopt(7)), got {gg_res:?}"
+    );
+    let _ = compile_graph(&gg, TargetArch::AArch64).expect("a64 folded guard");
+    let _ = compile_graph(&gg, TargetArch::X86_64).expect("x86 folded guard");
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let eb = 0usize;
+        let tbl = LibmTable::default();
+        let rt = JitRuntime {
+            eval_breaker_ptr: &eb,
+            clean_eval_breaker: 0,
+            libm_table: &tbl,
+        };
+        for n_val in [0i64, 2] {
+            assert_eq!(
+                run_host(&gg, &[Val::I64(n_val), Val::I64(-1)], &rt).0,
+                STATUS_DEOPT,
+                "explicit guard n={n_val} y=-1 must deopt"
+            );
+            assert_eq!(
+                run_host(&gg, &[Val::I64(n_val), Val::I64(2)], &rt),
+                (STATUS_OK, n_val as u64),
+                "explicit guard n={n_val} y=2 must return {n_val}"
+            );
+        }
     }
 }
