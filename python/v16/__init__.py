@@ -31,12 +31,6 @@ from ._options import (
     validate_bool as _validate_bool,
     validate_enable_options as _validate_enable_options,
 )
-from ._oracle import (
-    capture_obs as _capture_obs,
-    diff_obs as _diff_obs,
-    refcounts as _refcounts,
-    values_equal as _verify_equal,
-)
 from ._v16 import (
     _begin_verify,
     _end_verify,
@@ -148,6 +142,13 @@ def verify(
         raise ValueError(f"runs must be a positive int, got {runs!r}")
     is_thorough = _validate_bool(thorough, "thorough", allow_none=False)
     assert is_thorough is not None
+    # Import lazily so `import v16` stays free of `_oracle` (math/struct) heap overhead.
+    from ._oracle import (
+        capture_obs as _capture_obs,
+        diff_obs as _diff_obs,
+        refcounts as _refcounts,
+        values_equal as _verify_equal,
+    )
 
     args_tup = tuple(sample_args)
     dry_arm64, dry_x64 = _check_dual_isa_dry_run(fn, args_tup)

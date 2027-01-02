@@ -21,10 +21,17 @@ def _float_bits(x: float) -> str:
     return "nan" if math.isnan(x) else struct.pack("!d", x).hex()
 
 
-_EXACT_HASHABLE = (int, str, bytes)
+def _is_exact_hashable(x: Any) -> bool:
+    tx = type(x)
+    return tx is int or tx is str or tx is bytes
 
 
-def values_equal(exp: Any, got: Any, _seen: set[tuple[int, int]] | None = None) -> bool:
+def _rollback_seen(seen: dict[tuple[int, int], None], mark: int) -> None:
+    while len(seen) > mark:
+        seen.popitem()
+
+
+def values_equal(exp: Any, got: Any, _seen: dict[tuple[int, int], None] | None = None) -> bool:
     """Compare two Python values strictly by exact type, float bits, and container structure."""
     if type(exp) is not type(got):
         return False
@@ -49,22 +56,22 @@ def values_equal(exp: Any, got: Any, _seen: set[tuple[int, int]] | None = None) 
         seq_iter = tuple.__iter__ if isinstance(exp, tuple) else list.__iter__
         if seq_len(exp) != seq_len(got):
             return False
-        seen = set() if _seen is None else _seen
+        seen = {} if _seen is None else _seen
         pair = (id(exp), id(got))
         if pair in seen:
             return True
-        seen.add(pair)
+        seen[pair] = None
         return all(values_equal(a, b, seen) for a, b in zip(seq_iter(exp), seq_iter(got)))
     if isinstance(exp, dict):
         ei = tuple(dict.items(exp))
         gi = tuple(dict.items(got))
         if len(ei) != len(gi):
             return False
-        seen = set() if _seen is None else _seen
+        seen = {} if _seen is None else _seen
         pair = (id(exp), id(got))
         if pair in seen:
             return True
-        seen.add(pair)
+        seen[pair] = None
         return all(
             values_equal(ek, gk, seen) and values_equal(ev, gv, seen)
             for (ek, ev), (gk, gv) in zip(ei, gi)
@@ -76,14 +83,27 @@ def values_equal(exp: Any, got: Any, _seen: set[tuple[int, int]] | None = None) 
             return False
         e_items = tuple(s_iter(exp))
         g_items = tuple(s_iter(got))
-        if all(type(x) in _EXACT_HASHABLE for x in e_items) and all(
-            type(x) in _EXACT_HASHABLE for x in g_items
+        if all(_is_exact_hashable(x) for x in e_items) and all(
+            _is_exact_hashable(x) for x in g_items
         ):
             return set(e_items) == set(g_items)
+        seen = {} if _seen is None else _seen
+        pair = (id(exp), id(got))
+        if pair in seen:
+            return True
+        outer_mark = len(seen)
+        seen[pair] = None
         unmatched = list(g_items)
         for item in e_items:
-            hit = next((i for i, cand in enumerate(unmatched) if values_equal(item, cand, _seen)), None)
+            hit: int | None = None
+            for i, cand in enumerate(unmatched):
+                trial_mark = len(seen)
+                if values_equal(item, cand, seen):
+                    hit = i
+                    break
+                _rollback_seen(seen, trial_mark)
             if hit is None:
+                _rollback_seen(seen, outer_mark)
                 return False
             unmatched.pop(hit)
         return True

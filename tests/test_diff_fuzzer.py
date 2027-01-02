@@ -1515,8 +1515,11 @@ class DiffFuzzerTests(unittest.TestCase):
             "exec",
         )
         same_line_code = orig_compile(
+            "CALLS = 0\n"
             "def f_state(a, b):\n"
-            "    if a == 3 and b == 4:\n"
+            "    global CALLS\n"
+            "    CALLS += 1\n"
+            "    if CALLS == 1:\n"
             "        return 1\n"
             "    raise ValueError('same')\n",
             "<stateful_toggle_same_line>",
@@ -1826,6 +1829,28 @@ class DiffFuzzerTests(unittest.TestCase):
             self.assertFalse(eq, f"expected {_fmt_val(a)} != {_fmt_val(b)}, got equal={eq}")
         c_nan_eq = _values_equal(_SubComplex(float("nan"), 1.0), _SubComplex(float("nan"), 1.0))
         self.assertTrue(c_nan_eq, "expected matching NaN _SubComplex values to compare equal")
+
+        # Hostile metaclass __eq__ must not admit subclasses onto the exact-hashable set fast path.
+        class _MetaEq(type):
+            def __eq__(cls, other: object) -> bool:
+                return True
+
+            def __hash__(cls) -> int:
+                return type.__hash__(cls)
+
+        class _MetaInt(int, metaclass=_MetaEq):
+            pass
+
+        for sa, sb in (
+            ({1}, {_MetaInt(1)}),
+            ({_MetaInt(1)}, {1}),
+            (frozenset({1}), frozenset({_MetaInt(1)})),
+            (frozenset({_MetaInt(1)}), frozenset({1})),
+        ):
+            eq = _values_equal(sa, sb)
+            self.assertFalse(eq, f"expected {sa!r} != {sb!r} despite metaclass __eq__, got {eq}")
+        self.assertTrue(_values_equal({1, 2}, {2, 1}), "exact int sets should still compare equal")
+        self.assertTrue(_values_equal(frozenset({1, 2}), frozenset({2, 1})), "exact int frozensets should compare equal")
 
         def make_hostile_pool(rng: random.Random) -> list[Any]:
             return [

@@ -1576,7 +1576,7 @@ class TestV16Conformance(unittest.TestCase):
         rep_cnan = v16.verify(make_toggle_fn([_CSub(float("nan"), 1.0), _CSub(float("nan"), 1.0)]), (0,), runs=3)
         self.assertTrue(rep_cnan["ok"], f"matching NaN _CSub verify failed: {rep_cnan!r}")
 
-        # Self-referential lists/dicts terminate cleanly while catching scalar diffs.
+        # Self-referential lists/dicts (shared and distinct) terminate cleanly while catching scalar diffs.
         cyc_list: list[object] = [1]
         cyc_list.append(cyc_list)
         cyc_list_b: list[object] = [2]
@@ -1594,11 +1594,99 @@ class TestV16Conformance(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
             v16.verify(make_toggle_fn([cyc_dict, cyc_dict_b]), (0,), runs=3)
 
-        # Large exact integer sets stay fast (linear expected cost) across distinct objects.
+        def make_cyc_list(val: int) -> list[object]:
+            xs: list[object] = []
+            xs.append(xs)
+            xs.append(val)
+            return xs
+
+        def make_cyc_dict(val: int) -> dict[str, object]:
+            d: dict[str, object] = {}
+            d["self"] = d
+            d["k"] = val
+            return d
+
+        # Back-reference appears before scalar on freshly allocated objects (defeats identity-only guard).
+        rep_dcl = v16.verify(lambda: make_cyc_list(1), (), runs=3)
+        self.assertTrue(rep_dcl["ok"], f"distinct cyclic list verify failed: {rep_dcl!r}")
+        rep_dcd = v16.verify(lambda: make_cyc_dict(1), (), runs=3)
+        self.assertTrue(rep_dcd["ok"], f"distinct cyclic dict verify failed: {rep_dcd!r}")
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            v16.verify(make_toggle_fn([make_cyc_list(1), make_cyc_list(2)]), (0,), runs=3)
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            v16.verify(make_toggle_fn([make_cyc_dict(1), make_cyc_dict(2)]), (0,), runs=3)
+
+        # Self-containing hashable set subclasses terminate cleanly and still catch scalar diffs.
+        class _SelfSet(set):
+            def __hash__(self) -> int:
+                return 0
+
+        ss_a = _SelfSet()
+        ss_a.add(ss_a)
+        ss_b = _SelfSet()
+        ss_b.add(ss_b)
+        ss_b.add(1)
+        ss_c = _SelfSet()
+        ss_c.add(ss_c)
+        ss_c.add(2)
+        rep_ss = v16.verify(lambda: ss_a, (), runs=3)
+        self.assertTrue(rep_ss["ok"], f"self-containing set verify failed: {rep_ss!r}")
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            v16.verify(make_toggle_fn([ss_b, ss_c]), (0,), runs=3)
+
+        # Rejected set candidates must not poison `_seen` for subsequent tuple fields.
+        ta, tb = (-1,), (-2,)
+        sx, sy = {ta, tb}, {tb, ta}
+        self.assertNotEqual(next(iter(sx)), next(iter(sy)), "collision setup failed to invert set order")
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            v16.verify(make_toggle_fn([(sx, next(iter(sx))), (sy, next(iter(sy)))]), (0,), runs=3)
+        rep_sx = v16.verify(make_toggle_fn([(sx, ta), (sy, ta)]), (0,), runs=3)
+        self.assertTrue(rep_sx["ok"], f"matching tuple after colliding set failed: {rep_sx!r}")
+
+        # Large exact integer sets stay linear (no recursive scans or front removals).
+        from unittest import mock
+        import v16._oracle as oracle_mod
+
         big_set_a = set(range(4000))
         big_set_b = set(reversed(range(4000)))
-        rep_set = v16.verify(make_toggle_fn([big_set_a, big_set_b]), (0,), runs=3)
-        self.assertTrue(rep_set["ok"], f"big int set verify failed: {rep_set!r}")
+        for label, pair in (("same", [big_set_a, set(range(4000))]), ("rev", [big_set_a, big_set_b])):
+            with mock.patch.object(oracle_mod, "values_equal", wraps=oracle_mod.values_equal) as spy_eq:
+                rep_set = v16.verify(make_toggle_fn(pair), (0,), runs=3)
+            self.assertTrue(rep_set["ok"], f"big int set ({label}) verify failed: {rep_set!r}")
+            self.assertLessEqual(spy_eq.call_count, 3, f"non-linear set comparison ({label}): calls={spy_eq.call_count}")
+
+        def count_oracle_lines(n: int) -> int:
+            s0, s1 = set(range(n)), set(reversed(range(n)))
+            hits = 0
+            code_obj = oracle_mod.values_equal.__code__
+
+            def tracer(frame: object, event: str, _arg: object) -> object:
+                nonlocal hits
+                if event == "line" and getattr(frame, "f_code", None) is code_obj:
+                    hits += 1
+                return tracer
+
+            prev = sys.gettrace()
+            sys.settrace(tracer)
+            try:
+                ok = oracle_mod.values_equal(s0, s1)
+            finally:
+                sys.settrace(prev)
+            self.assertTrue(ok, f"reversed int set n={n} failed equality")
+            return hits
+
+        lines_40 = count_oracle_lines(40)
+        lines_400 = count_oracle_lines(400)
+        self.assertLess(lines_400, lines_40 * 20, f"quadratic set scan detected: 40->{lines_40}, 400->{lines_400}")
+
+        # `import v16` must not eagerly import `v16._oracle`.
+        lazy_chk = subprocess.run(
+            [sys.executable, "-c", "import sys, v16; assert 'v16._oracle' not in sys.modules, list(sys.modules)"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(lazy_chk.returncode, 0, f"v16 imported _oracle eagerly: {lazy_chk.stderr}")
 
         def tb_line_flip(x):
             tb_line_flip.calls += 1
