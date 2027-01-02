@@ -489,7 +489,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base", default="main", help="Protected base branch name (default: main)")
     ap.add_argument("--no-fetch", action="store_true", help="Skip git fetch before rebasing")
     ap.add_argument("--non-blocking", action="store_true", help="Exit immediately with code 75 if queue lock is busy")
-    ap.add_argument("--allow-trusted-governance", action="store_true", help="Waive ONLY [trusted-files] label notices")
+    ap.add_argument(
+        "--allow-trusted-governance",
+        action="store_true",
+        help="Waive [trusted-files] notices and permit council-approved SLOC ratchet raises",
+    )
     ap.add_argument("--skip-bench", action="store_true", help="Pass --skip-bench to tools/gate.py --lane pr")
     ap.add_argument("--skip-wheel", action="store_true", help="Skip isolated wheel verification lane")
     ap.add_argument("--gate-cmd", action="append", dest="gate_cmds", help="Override gate command(s) (shlex-split)")

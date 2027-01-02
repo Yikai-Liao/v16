@@ -255,7 +255,7 @@ def _validate_sloc_council(
     council = nj.get("sloc_council")
     if not isinstance(council, dict):
         return "missing sloc_council record"
-    ceiling = council.get("ceiling", "max_core_sloc")
+    ceiling = council.get("ceiling")
     if not isinstance(ceiling, str) or ceiling != key:
         return f"sloc_council ceiling {ceiling!r} != {key!r}"
     c_from, c_to = council.get("from"), council.get("to")
@@ -1274,9 +1274,6 @@ def _is_doc_path(path: str) -> bool:
 def classify_diff(git_dir: str, base: str, head: str) -> dict:
     mb, entries = _git_diff_entries(git_dir, base, head)
     paths = sorted({p for _, o, n in entries for p in (o, n)})
-    eng_p = sorted({p for p in paths if p.startswith(ENG_PFX) or p in ENG_EXACT})
-    bench_p = sorted({p for p in paths if p.startswith("bench/") and p != "bench/ratchet.json"})
-    non_gov_p = sorted(set(eng_p) | set(bench_p) | {p for p in paths if p.startswith(".cargo/")})
     docs = bool(paths) and all(_is_doc_path(p) for p in paths)
     eng = any(p.startswith(ENG_PFX) or p in ENG_EXACT or p.startswith(".cargo/") for p in paths)
     infra = any(

@@ -1737,8 +1737,25 @@ def _check_sloc_council(tmp: Path) -> int:
             "[ratchet]",
         ),
         (
-            "sloc-council-stale-bounds-rejected",
-            ratchet({"max_core_sloc": 1050, "sloc_council": council(old=950, new=1000)}),
+            "sloc-council-missing-ceiling-rejected",
+            ratchet(
+                {
+                    "max_core_sloc": 1050,
+                    "sloc_council": {k: v for k, v in council().items() if k != "ceiling"},
+                }
+            ),
+            "approved",
+            "[ratchet]",
+        ),
+        (
+            "sloc-council-stale-from-rejected",
+            ratchet({"max_core_sloc": 1050, "sloc_council": council(old=950, new=1050)}),
+            "approved",
+            "[ratchet]",
+        ),
+        (
+            "sloc-council-stale-to-rejected",
+            ratchet({"max_core_sloc": 1050, "sloc_council": council(old=1000, new=1025)}),
             "approved",
             "[ratchet]",
         ),
@@ -1784,7 +1801,10 @@ def _check_sloc_council(tmp: Path) -> int:
         expected_ok = veto is None
         matched = not report["violations"] if expected_ok else any(veto in v for v in report["violations"])
         if rc != int(not expected_ok) or report["ok"] is not expected_ok or not matched:
-            raise AssertionError(f"wrong sloc_council decision [{name}/{approval}]: expected {veto!r}, got {rc=} {report}")
+            raise AssertionError(
+                f"wrong sloc_council decision [{name}/{approval}]: "
+                f"input={edits.get('bench/ratchet.json')!r} expected {veto!r}, got {rc=} {report}"
+            )
         if name in ("sloc-council-unapproved-rejected", "sloc-council-valid-approved-ok"):
             check_adapters(tmp, repo, base, head, approved=approval == "approved", veto=veto)
         print(f"PASS [{name}] -> {veto or 'allowed'}")
