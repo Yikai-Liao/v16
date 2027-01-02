@@ -409,6 +409,17 @@ impl ElabCtx {
                         self.def_b[cond]
                             .is_some_and(|d| !f.body.contains(d) && self.dominates(d, pd))
                     });
+                    let then_ok = match &g.blocks[then_bb].term {
+                        Terminator::Jump { target, args } => {
+                            *target == else_bb
+                                && args.is_empty()
+                                && !g.blocks[then_bb].insts.is_empty()
+                        }
+                        Terminator::Deopt { .. } => true,
+                        Terminator::BranchIf { .. }
+                        | Terminator::Return(_)
+                        | Terminator::ReturnTuple(_) => false,
+                    };
                     cond_inv
                         && f.body.contains(then_bb)
                         && f.body.contains(else_bb)
@@ -421,12 +432,7 @@ impl ElabCtx {
                             .all(|&p| p == bb.index() || p == then_bb.index())
                         && g.blocks[then_bb].params.is_empty()
                         && g.blocks[else_bb].params.is_empty()
-                        && matches!(
-                            &g.blocks[then_bb].term,
-                            Terminator::Jump { target, args }
-                                if *target == else_bb && args.is_empty()
-                        )
-                        && !g.blocks[then_bb].insts.is_empty()
+                        && then_ok
                         && g.blocks[then_bb].insts.iter().all(|&ti| {
                             matches!(g.insts[ti].op, PrimOp::Guard { .. })
                                 && self.inv_for(k, g.insts[ti].op)
@@ -542,11 +548,13 @@ fn elaborate(g: &mut PrimGraph, mode: u8) -> (bool, u32) {
         }
         let cond_r = resolve(&ctx.rep, cond);
         let old_term = g.blocks[ph].term.clone();
+        let then_is_jump = matches!(
+            &g.blocks[then_bb].term,
+            Terminator::Jump { target, args } if *target == else_bb && args.is_empty()
+        );
+        let then_is_deopt = matches!(&g.blocks[then_bb].term, Terminator::Deopt { .. });
         if !matches!(old_term, Terminator::Jump { .. })
-            || !matches!(
-                &g.blocks[then_bb].term,
-                Terminator::Jump { target, args } if *target == else_bb && args.is_empty()
-            )
+            || (!then_is_jump && !then_is_deopt)
             || !matches!(
                 &g.blocks[bb].term,
                 Terminator::BranchIf {
@@ -570,13 +578,15 @@ fn elaborate(g: &mut PrimGraph, mode: u8) -> (bool, u32) {
                 else_args: vec![],
             },
         );
-        g.set_term(
-            then_bb,
-            Terminator::Jump {
-                target: ph_cont,
-                args: vec![],
-            },
-        );
+        if then_is_jump {
+            g.set_term(
+                then_bb,
+                Terminator::Jump {
+                    target: ph_cont,
+                    args: vec![],
+                },
+            );
+        }
         g.set_term(
             bb,
             Terminator::Jump {

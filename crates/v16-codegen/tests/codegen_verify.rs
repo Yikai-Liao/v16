@@ -2678,6 +2678,39 @@ fn hoist_folded_div_overflow_deopt() {
     );
     g.set_term(exit, Terminator::Return(i));
     v16_ir::optimize_graph(&mut g);
+    let div_blocks: Vec<_> = g
+        .blocks
+        .iter()
+        .filter(|(_, blk)| {
+            blk.insts.iter().any(|&id| {
+                matches!(
+                    g.insts[id].op,
+                    PrimOp::Binary {
+                        op: BinaryOp::FloorDiv,
+                        ..
+                    }
+                )
+            })
+        })
+        .map(|(b, _)| b)
+        .collect();
+    let backedge_src = g
+        .blocks
+        .iter()
+        .find(|(_, blk)| {
+            matches!(&blk.term, Terminator::BranchIf { else_bb, .. } if *else_bb == exit)
+        })
+        .map(|(b, _)| b);
+    assert_eq!(
+        div_blocks.len(),
+        1,
+        "expected 1 FloorDiv, got {div_blocks:?}"
+    );
+    assert_ne!(
+        Some(div_blocks[0]),
+        backedge_src,
+        "folded overflow div stayed in loop header {backedge_src:?}; div_blocks={div_blocks:?}"
+    );
     let _ = compile_graph(&g, TargetArch::AArch64).expect("a64 folded div");
     let _ = compile_graph(&g, TargetArch::X86_64).expect("x86 folded div");
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -2689,13 +2722,116 @@ fn hoist_folded_div_overflow_deopt() {
             clean_eval_breaker: 0,
             libm_table: &tbl,
         };
-        for n_val in [0, 2] {
+        for n_val in [0i64, 2] {
             assert_eq!(
                 run_host(&g, &[Val::I64(n_val), Val::I64(-1)], &rt).0,
                 STATUS_DEOPT,
                 "n={n_val} y=-1 must deopt"
             );
-            assert_matches_ref(&g, &[Val::I64(n_val), Val::I64(2)], 64);
+            assert_eq!(
+                run_host(&g, &[Val::I64(n_val), Val::I64(2)], &rt),
+                (STATUS_OK, n_val as u64),
+                "n={n_val} y=2 must return {n_val}"
+            );
+        }
+    }
+
+    // Explicit conditional Guard(reason=7) folded to Deopt via block-arg substitution.
+    let mut gg = PrimGraph::new_i64(2);
+    let (ge, gn, gy) = (gg.entry, gg.param(gg.entry, 0), gg.param(gg.entry, 1));
+    let gz = gg.const_i64(ge, 0);
+    let gone = gg.const_i64(ge, 1);
+    let gneg = gg.const_i64(ge, -1);
+    let gfwd = gg.add_block();
+    let gx_fwd = gg.add_block_param(gfwd, ValType::I64);
+    let ghdr = gg.add_block();
+    let gchk = gg.add_block();
+    let gcont = gg.add_block();
+    let gbody = gg.add_block();
+    let gexit = gg.add_block();
+    let gi = gg.add_block_param(ghdr, ValType::I64);
+    gg.set_term(
+        ge,
+        Terminator::Jump {
+            target: gfwd,
+            args: vec![gz],
+        },
+    );
+    gg.set_term(
+        gfwd,
+        Terminator::Jump {
+            target: ghdr,
+            args: vec![gz],
+        },
+    );
+    let ghit = gg.compare(ghdr, CmpPred::Eq, gy, gneg);
+    gg.set_term(
+        ghdr,
+        Terminator::BranchIf {
+            cond: ghit,
+            then_bb: gchk,
+            then_args: vec![],
+            else_bb: gcont,
+            else_args: vec![],
+        },
+    );
+    let gnz = gg.compare(gchk, CmpPred::Ne, gx_fwd, gz);
+    gg.guard(gchk, gnz, 7);
+    gg.set_term(
+        gchk,
+        Terminator::Jump {
+            target: gcont,
+            args: vec![],
+        },
+    );
+    let glt = gg.compare(gcont, CmpPred::Lt, gi, gn);
+    gg.set_term(
+        gcont,
+        Terminator::BranchIf {
+            cond: glt,
+            then_bb: gbody,
+            then_args: vec![],
+            else_bb: gexit,
+            else_args: vec![],
+        },
+    );
+    let gni = gg.binary(gbody, BinaryOp::Add, gi, gone);
+    gg.set_term(
+        gbody,
+        Terminator::Jump {
+            target: ghdr,
+            args: vec![gni],
+        },
+    );
+    gg.set_term(gexit, Terminator::Return(gi));
+    v16_ir::optimize_graph(&mut gg);
+    assert_eq!(
+        eval_reference(&gg, &[Val::I64(0), Val::I64(-1)], 64).unwrap_err(),
+        EvalExit::Deopt(7),
+        "folded explicit guard must keep Deopt(7)"
+    );
+    let _ = compile_graph(&gg, TargetArch::AArch64).expect("a64 folded guard");
+    let _ = compile_graph(&gg, TargetArch::X86_64).expect("x86 folded guard");
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let eb = 0usize;
+        let tbl = LibmTable::default();
+        let rt = JitRuntime {
+            eval_breaker_ptr: &eb,
+            clean_eval_breaker: 0,
+            libm_table: &tbl,
+        };
+        for n_val in [0i64, 2] {
+            assert_eq!(
+                run_host(&gg, &[Val::I64(n_val), Val::I64(-1)], &rt).0,
+                STATUS_DEOPT,
+                "explicit guard n={n_val} y=-1 must deopt"
+            );
+            assert_eq!(
+                run_host(&gg, &[Val::I64(n_val), Val::I64(2)], &rt),
+                (STATUS_OK, n_val as u64),
+                "explicit guard n={n_val} y=2 must return {n_val}"
+            );
         }
     }
 }
