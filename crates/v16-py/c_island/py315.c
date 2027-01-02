@@ -307,8 +307,9 @@ int v16_decode_instr(const uint16_t *units, size_t len, size_t *ip, V16DecodedIn
         case COPY:         out->op = V16_OP_COPY; break;
         case SWAP:         out->op = V16_OP_SWAP; break;
         case CALL:         out->op = V16_OP_CALL; break;
-        case BUILD_TUPLE:  out->op = V16_OP_BUILD_TUPLE; break;
-        case RETURN_VALUE: out->op = V16_OP_RETURN_VALUE; break;
+        case BUILD_TUPLE:     out->op = V16_OP_BUILD_TUPLE; break;
+        case UNPACK_SEQUENCE: out->op = V16_OP_UNPACK_SEQUENCE; break;
+        case RETURN_VALUE:    out->op = V16_OP_RETURN_VALUE; break;
         default:           set_op(out, V16_OP_UNSUPPORTED, (uint32_t)op, 0u); break;
     }
     return 1;
@@ -694,6 +695,11 @@ uint32_t v16_enter_fast(
     uint32_t status = enter_unbox(func, args, nargs, raw, &sig, 8u, 1);
     *sig_bits = (uint16_t)sig;
     return status;
+}
+
+int v16_py_recursion_remaining(void) {
+    PyThreadState *ts = current_tstate();
+    return ts != NULL ? ts->py_recursion_remaining : 0;
 }
 
 int v16_eval_breaker_snapshot(const uintptr_t **eb_ptr, uint64_t *clean_val) {

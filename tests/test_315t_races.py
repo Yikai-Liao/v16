@@ -270,6 +270,8 @@ class TestFreeThreadedRaces(unittest.TestCase):
                 "def target_b(x, y):\n"
                 "    return x * 3 - y\n"
                 "def caller(x, y, n):\n"
+                "    if n < 0:\n"
+                "        return [n]\n"
                 "    acc = 0\n"
                 "    for i in range(n):\n"
                 "        acc += target_a(x + i, y) + target_b(x, y + i)\n"
@@ -752,6 +754,79 @@ class TestFreeThreadedRaces(unittest.TestCase):
         finally:
             if hasattr(builtins, bname):
                 delattr(builtins, bname)
+    def test_py_call_invalidation_race_315t(self) -> None:
+        """Concurrent callee rebind and __code__ swap never crash or corrupt callers on 3.15t."""
+        _V16.enable(warmup=1)
+        ns: dict[str, Any] = {}
+        exec(
+            "def h_a(x): return x + 10\n"
+            "def h_b(x): return x + 20\n"
+            "def h_c(x): return x + 30\n"
+            "helper = h_a\n"
+            "def caller(x): return helper(x) + 1\n",
+            ns,
+        )
+        caller = ns["caller"]
+        for _ in range(3):
+            self.assertEqual(caller(5), 16)
+        assert_native_witness(self, _V16.inspect(caller), min_calls=2, label="py_call_race_warm")
+
+        c_a = ns["h_a"].__code__
+        c_c = ns["h_c"].__code__
+        valid_offsets = {11, 21, 31}
+        bar = threading.Barrier(6)
+        errors: list[BaseException] = []
+        lock = threading.Lock()
+        rounds = 200
+
+        def fail(exc: BaseException) -> None:
+            with lock:
+                errors.append(exc)
+
+        def reader(tid: int) -> None:
+            try:
+                bar.wait()
+                for i in range(rounds):
+                    arg = (tid + i) & 15
+                    got = caller(arg)
+                    if got - arg not in valid_offsets:
+                        raise AssertionError(f"bad caller({arg})={got}")
+            except Exception as exc:  # noqa: BLE001 - capture worker assertion for main thread
+                fail(exc)
+
+        def rebind_writer() -> None:
+            try:
+                bar.wait()
+                for i in range(rounds):
+                    ns["helper"] = ns["h_b"] if (i & 1) else ns["h_a"]
+            except Exception as exc:  # noqa: BLE001 - capture worker failure for main thread
+                fail(exc)
+
+        def code_writer() -> None:
+            try:
+                bar.wait()
+                for i in range(rounds):
+                    ns["h_a"].__code__ = c_c if (i & 1) else c_a
+            except Exception as exc:  # noqa: BLE001 - capture worker failure for main thread
+                fail(exc)
+
+        threads = [
+            *(threading.Thread(target=reader, args=(tid,)) for tid in range(4)),
+            threading.Thread(target=rebind_writer),
+            threading.Thread(target=code_writer),
+        ]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        self.assertEqual(errors, [], f"concurrent py call invalidation errors: {errors}")
+
+        # Writers finish at i=199: helper is h_b (offset 21) and h_a.__code__ is c_c (offset 31).
+        self.assertEqual(caller(5), 26, "post-race helper=h_b must return 26")
+        ns["helper"] = ns["h_a"]
+        self.assertEqual(caller(5), 36, "post-race helper=h_a (c_c) must return 36")
+        ns["h_a"].__code__ = c_a
+        self.assertEqual(caller(5), 16, "restored h_a (c_a) must return 16")
 
 
 if __name__ == "__main__":

@@ -491,6 +491,8 @@ class TestRustSlice1B(unittest.TestCase):
         self.assertEqual(fn(3), 31)  # type: ignore[operator]
 
         ns["abs"] = abs
+        # First call retires the inlined lambda spec; next call recompiles against builtin abs.
+        self.assertEqual(fn(-7), 8)  # type: ignore[operator]
         self.assertEqual(fn(-7), 8)  # type: ignore[operator]
         info1 = _v16.inspect(fn)
         self.assertIs(info1["compiled"], True)
@@ -500,6 +502,26 @@ class TestRustSlice1B(unittest.TestCase):
         self.assertIs(info2["compiled"], True)
         self.assertGreater(info2["native_ok_returns"], n1)
         self.assertEqual(info2["deopt_exits"], 0)
+
+        # Shadowing builtin with an unsupported helper body (BUILD_LIST) must recover on delete.
+        ns2: dict[str, object] = {}
+        exec("def f_abs_del(x): return abs(x)\n", ns2)
+        fn2 = ns2["f_abs_del"]
+        ns2["abs"] = lambda x: [x]
+        self.assertEqual(fn2(-3), [-3])  # type: ignore[operator]
+        pre_del = _v16.inspect(fn2)
+        del ns2["abs"]
+        for _ in range(3):
+            self.assertEqual(fn2(-3), 3)  # type: ignore[operator]
+        post_del = _v16.inspect(fn2)
+        self.assertIs(post_del["compiled"], True, f"f_abs_del failed recovery: {post_del}")
+        self.assertEqual(
+            post_del["native_ok_returns"] - pre_del["native_ok_returns"],
+            3,
+            f"f_abs_del native delta mismatch: pre={pre_del} post={post_del}",
+        )
+        self.assertEqual(post_del["deopt_exits"], pre_del["deopt_exits"], post_del)
+        self.assertEqual(post_del["stock_fallbacks"], pre_del["stock_fallbacks"], post_del)
 
     def test_explicit_call_watched_global(self) -> None:
         ns: dict[str, object] = {}

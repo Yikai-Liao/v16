@@ -8,6 +8,8 @@ import importlib.util
 import math
 import os
 import platform
+import subprocess
+import sys
 import unittest
 from typing import Any
 
@@ -1116,6 +1118,353 @@ class TestContractHonesty(unittest.TestCase):
                 deopt_exits=0,
                 label=f"{setter_name}/{fn.__name__}{args}/post",
             )
+
+    def test_watched_py_call_inline_tuple(self) -> None:
+        """Watched LOAD_GLOBAL -> PyFunction calls inline tuples, chains, branches, and loops."""
+        import types
+
+        ns: dict[str, Any] = {}
+        exec(
+            "def triple(x):\n"
+            "    return x + 1, x * 2, x - 3\n"
+            "def tuple_calls(seed):\n"
+            "    acc = 0\n"
+            "    for i in range(64):\n"
+            "        a, b, c = triple(seed + i)\n"
+            "        acc += a * 3 + b * 7 + c * 11\n"
+            "    return acc\n"
+            "def pair_fn(x): return x + 1, x * 3\n"
+            "def quad_fn(x): return x + 1, x * 2, x - 3, x + 5\n"
+            "def unpack_order(seed):\n"
+            "    p0, p1 = pair_fn(seed)\n"
+            "    q0, q1, q2, q3 = quad_fn(seed)\n"
+            "    return p0 * 5 + p1 * 13 + q0 * 2 + q1 * 5 + q2 * 11 + q3 * 19\n"
+            "def d0(x): return x * 3 + 1\n"
+            "def d1(x): return d0(x + 1) + 2\n"
+            "def d2(x): return d1(x + 2) + 3\n"
+            "def d3(x): return d2(x + 3) + 4\n"
+            "def d4(x): return d3(x + 4) + 5\n"
+            "def d5(x): return d4(x + 5) + 6\n"
+            "def run_chain(seed):\n"
+            "    acc = 0\n"
+            "    for i in range(16):\n"
+            "        acc += d5(seed + i)\n"
+            "    return acc\n"
+            "def branch_h(x):\n"
+            "    if x > 0:\n"
+            "        return x + 10\n"
+            "    return x - 10\n"
+            "def loop_h(n):\n"
+            "    s = 0\n"
+            "    for i in range(n):\n"
+            "        s += i\n"
+            "    return s\n"
+            "def call_cfg(x):\n"
+            "    return branch_h(x) + loop_h(5)\n",
+            ns,
+        )
+        for fn_name, arg in (
+            ("tuple_calls", 7),
+            ("unpack_order", 7),
+            ("run_chain", 3),
+            ("call_cfg", 4),
+            ("call_cfg", -2),
+        ):
+            fn = ns[fn_name]
+            with _V16.disabled():
+                want = fn(arg)
+            for _ in range(3):
+                got = fn(arg)
+                self.assertEqual(got, want, f"{fn_name}({arg}): got={got} want={want}")
+            assert_native_witness(self, _V16.inspect(fn), min_calls=2, label=f"{fn_name}({arg})")
+        self.assertGreaterEqual(
+            _V16.inspect(ns["call_cfg"])["op_names"].count("SafepointPoll"),
+            1,
+            _V16.inspect(ns["call_cfg"]),
+        )
+        v16_debug = importlib.import_module("v16.debug")
+        dr = v16_debug.dry_run(ns["tuple_calls"], (5,))
+        self.assertIs(dr["ok"], True, dr)
+
+        # Cross-module callee uses and watches its own globals dict, not the caller's.
+        callee_mod = types.ModuleType("_v16_watched_callee_mod")
+        callee_ns = callee_mod.__dict__
+        callee_ns["OFFSET"] = 100
+        exec("def add_off(x):\n    return x + OFFSET\n", callee_ns)
+        caller_ns: dict[str, Any] = {"OFFSET": 1, "add_off": callee_ns["add_off"]}
+        exec("def use_other(x):\n    return add_off(x) + OFFSET\n", caller_ns)
+        use_other = caller_ns["use_other"]
+        for _ in range(3):
+            self.assertEqual(use_other(5), 106)
+        assert_native_witness(self, _V16.inspect(use_other), min_calls=2, label="use_other_100")
+
+        pre_off = _V16.inspect(use_other)
+        callee_ns["OFFSET"] = 200
+        self.assertEqual(use_other(5), 206)
+        after_retire_off = _V16.inspect(use_other)
+        assert_counter_deltas(
+            self,
+            pre_off,
+            after_retire_off,
+            native_ok_returns=0,
+            deopt_exits=0,
+            stock_fallbacks=1,
+            label="use_other_200_retire",
+        )
+        self.assertEqual(use_other(5), 206)
+        self.assertEqual(use_other(5), 206)
+        assert_counter_deltas(
+            self,
+            after_retire_off,
+            _V16.inspect(use_other),
+            native_ok_returns=2,
+            deopt_exits=0,
+            stock_fallbacks=0,
+            label="use_other_200",
+        )
+
+        # Global rebind, callee.__code__ swap, and callee.__defaults__ mutation all invalidate caller.
+        tc = ns["tuple_calls"]
+        exec("def alt_triple(x):\n    return x, x, x\n", ns)
+        pre_reb = _V16.inspect(tc)
+        ns["triple"] = ns["alt_triple"]
+        with _V16.disabled():
+            want_rebind = tc(7)
+        self.assertEqual(tc(7), want_rebind)
+        after_retire_reb = _V16.inspect(tc)
+        assert_counter_deltas(
+            self,
+            pre_reb,
+            after_retire_reb,
+            native_ok_returns=0,
+            deopt_exits=0,
+            stock_fallbacks=1,
+            label="tuple_rebind_retire",
+        )
+        self.assertEqual(tc(7), want_rebind)
+        self.assertEqual(tc(7), want_rebind)
+        assert_counter_deltas(
+            self,
+            after_retire_reb,
+            _V16.inspect(tc),
+            native_ok_returns=2,
+            deopt_exits=0,
+            stock_fallbacks=0,
+            label="tuple_rebind",
+        )
+
+        code_ns: dict[str, Any] = {}
+        exec("def new_body(x):\n    return x + 10, x + 20, x + 30\n", code_ns)
+        pre_swap = _V16.inspect(tc)
+        ns["alt_triple"].__code__ = code_ns["new_body"].__code__
+        with _V16.disabled():
+            want_code = tc(7)
+        self.assertEqual(tc(7), want_code)
+        after_retire_swap = _V16.inspect(tc)
+        assert_counter_deltas(
+            self,
+            pre_swap,
+            after_retire_swap,
+            native_ok_returns=0,
+            deopt_exits=0,
+            stock_fallbacks=1,
+            label="tuple_code_swap_retire",
+        )
+        self.assertEqual(tc(7), want_code)
+        self.assertEqual(tc(7), want_code)
+        assert_counter_deltas(
+            self,
+            after_retire_swap,
+            _V16.inspect(tc),
+            native_ok_returns=2,
+            deopt_exits=0,
+            stock_fallbacks=0,
+            label="tuple_code_swap",
+        )
+
+        def mk_def(x: int, y: int = 1) -> tuple[int, int, int]:
+            return x + y, x, x
+
+        ns["triple"] = mk_def
+        for _ in range(3):
+            self.assertEqual(
+                tc(7),
+                sum((7 + i + 1) * 3 + (7 + i) * 7 + (7 + i) * 11 for i in range(64)),
+            )
+        tc_after = _V16.inspect(tc)
+        self.assertIs(tc_after["active"], False, f"tc(7) with defaulted triple stayed active: {tc_after}")
+
+        # Returning an unmodified float/non-interned int arg preserves identity and refcount.
+        id_ns: dict[str, Any] = {}
+        exec(
+            "def h_id(x): return x + 1.0\n"
+            "def ret_arg_f(x): return x, h_id(x)\n"
+            "def ret_arg_pos(a, b): return h_id(a), b\n"
+            "def ret_arg_i(x): return x, h_id(x)\n"
+            "def comp_tup(x): return x + 1.0, x * 2.0\n",
+            id_ns,
+        )
+        xf = float("1.25")
+        xi = int("100001")
+        for name, args in (("ret_arg_f", (xf,)), ("ret_arg_pos", (1.5, xf)), ("ret_arg_i", (xi,))):
+            fn = id_ns[name]
+            idx = 1 if name == "ret_arg_pos" else 0
+            target = args[idx]
+            for _ in range(2):
+                rc0 = sys.getrefcount(target)
+                got = fn(*args)
+                self.assertIs(got[idx], target, f"{name}{args} slot {idx} lost identity")
+                self.assertEqual(sys.getrefcount(target), rc0 + 1, f"{name}{args} rc mismatch")
+                del got
+            info_id = _V16.inspect(fn)
+            self.assertIs(info_id["compiled"], False, f"{name} must preserve arg identity: {info_id}")
+        for _ in range(3):
+            self.assertEqual(id_ns["comp_tup"](2.0), (3.0, 4.0))
+        assert_native_witness(self, _V16.inspect(id_ns["comp_tup"]), min_calls=2, label="comp_tup")
+
+    def test_watched_py_call_guards(self) -> None:
+        """Recursion, DAG blowup, and non-inlinable callees fail cleanly; global fix recovers."""
+        ns: dict[str, Any] = {}
+        exec(
+            "def even(n): return 1 if n == 0 else odd(n - 1)\n"
+            "def odd(n): return 0 if n == 0 else even(n - 1)\n"
+            "def fact(n): return 1 if n <= 1 else n * fact(n - 1)\n",
+            ns,
+        )
+        self.assertEqual(ns["even"](10), 1)
+        self.assertEqual(ns["odd"](10), 0)
+        self.assertEqual(ns["fact"](6), 720)
+        for name in ("even", "odd", "fact"):
+            info = _V16.inspect(ns[name])
+            self.assertIs(info["compiled"], False, f"{name} must not compile: {info}")
+
+        # Binary diamond DAG exceeds MAX_INLINE_NODES without hang or stack overflow.
+        dag_ns: dict[str, Any] = {}
+        dag_lines = ["def g0(x): return x + 1"]
+        for k in range(1, 12):
+            dag_lines.append(f"def g{k}(x): return g{k - 1}(x) + g{k - 1}(x + 1)")
+        exec("\n".join(dag_lines), dag_ns)
+        with _V16.disabled():
+            want_dag = dag_ns["g11"](1)
+        got_dag = dag_ns["g11"](1)
+        self.assertEqual(got_dag, want_dag, f"g11(1): got={got_dag} want={want_dag}")
+        dag_info = _V16.inspect(dag_ns["g11"])
+        self.assertIs(dag_info["compiled"], False, f"g11(1) must not compile: {dag_info}")
+
+        # Deep acyclic chain (1500 frames) must fail budget cleanly using the selected V16 module.
+        mod_name = os.environ.get("V16_MODULE", "v16").strip() or "v16"
+        chain_script = (
+            "import importlib, os, sys\n"
+            "mod = importlib.import_module(os.environ['V16_TEST_MOD'])\n"
+            "sys.setrecursionlimit(4000)\n"
+            "mod.enable(warmup=1)\n"
+            "ns = {}\n"
+            "lines = ['def c0(x): return x + 1']\n"
+            "lines += [f'def c{k}(x): return c{k-1}(x)' for k in range(1, 1500)]\n"
+            "exec('\\n'.join(lines), ns)\n"
+            "fn = ns['c1499']\n"
+            "got = fn(7)\n"
+            "assert got == 8, f'c1499(7)={got}'\n"
+            "info = mod.inspect(fn)\n"
+            "assert info['compiled'] is False, f'c1499(7) compiled: {info}'\n"
+        )
+        chain_env = dict(os.environ)
+        chain_env["V16_TEST_MOD"] = mod_name
+        chain_proc = subprocess.run(
+            [sys.executable, "-c", chain_script],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=chain_env,
+            timeout=30,
+        )
+        self.assertEqual(
+            chain_proc.returncode,
+            0,
+            f"deep chain mod={mod_name} rc={chain_proc.returncode} stdout={chain_proc.stdout!r} stderr={chain_proc.stderr!r}",
+        )
+
+        # Inlined call chain must preserve RecursionError when headroom is tight.
+        lim_ns: dict[str, Any] = {}
+        exec(
+            "def l0(x): return x + 1\n"
+            "def l1(x): return l0(x) + 1\n"
+            "def l2(x): return l1(x) + 1\n"
+            "def l3(x): return l2(x) + 1\n",
+            lim_ns,
+        )
+        for _ in range(3):
+            self.assertEqual(lim_ns["l3"](1), 5)
+        assert_native_witness(self, _V16.inspect(lim_ns["l3"]), min_calls=2, label="l3_headroom")
+        def drive_lim(d: int, fn: Any) -> int:
+            return fn(1) if d == 0 else drive_lim(d - 1, fn)
+        old_lim = sys.getrecursionlimit()
+        try:
+            for d in range(32, 41):
+                sys.setrecursionlimit(40)
+                with _V16.disabled():
+                    try:
+                        want_exc = ("ok", drive_lim(d, lim_ns["l3"]))
+                    except RecursionError:
+                        want_exc = ("exc", "RecursionError")
+                try:
+                    got_exc = ("ok", drive_lim(d, lim_ns["l3"]))
+                except RecursionError:
+                    got_exc = ("exc", "RecursionError")
+                self.assertEqual(got_exc, want_exc, f"l3 d={d}: got={got_exc} want={want_exc}")
+        finally:
+            sys.setrecursionlimit(old_lim)
+
+        # Unrelated scalar writes must not exhaust retries while a helper is blocked.
+        blk_ns: dict[str, Any] = {"A": 1}
+        exec(
+            "def h_blk(x, y=1): return x + y\n"
+            "def f_blk(x): return A + h_blk(x)\n",
+            blk_ns,
+        )
+        self.assertEqual(blk_ns["f_blk"](3), 5)
+        for val in range(2, 12):
+            blk_ns["A"] = val
+            self.assertEqual(blk_ns["f_blk"](3), val + 4)
+        pre_blk = _V16.inspect(blk_ns["f_blk"])
+        self.assertIs(pre_blk["compiled"], False, f"f_blk must stay blocked: {pre_blk}")
+        exec("def h_blk_ok(x): return x + 10\n", blk_ns)
+        blk_ns["h_blk"] = blk_ns["h_blk_ok"]
+        for _ in range(3):
+            self.assertEqual(blk_ns["f_blk"](3), blk_ns["A"] + 13)
+        assert_counter_deltas(
+            self,
+            pre_blk,
+            _V16.inspect(blk_ns["f_blk"]),
+            native_ok_returns=3,
+            deopt_exits=0,
+            stock_fallbacks=0,
+            label="f_blk_recovered",
+        )
+
+        # Callee with defaults blocks caller until replaced with a pure scalar function.
+        rec_ns: dict[str, Any] = {}
+        exec(
+            "def h(x, y=2): return x + y\n"
+            "def caller(x): return h(x) * 3\n",
+            rec_ns,
+        )
+        self.assertEqual(rec_ns["caller"](4), 18)
+        pre_rec = _V16.inspect(rec_ns["caller"])
+        self.assertIs(pre_rec["compiled"], False, f"caller(4) with defaulted h must not compile: {pre_rec}")
+        exec("def h_pure(x): return x + 5\n", rec_ns)
+        rec_ns["h"] = rec_ns["h_pure"]
+        for _ in range(3):
+            self.assertEqual(rec_ns["caller"](4), 27)
+        assert_counter_deltas(
+            self,
+            pre_rec,
+            _V16.inspect(rec_ns["caller"]),
+            native_ok_returns=3,
+            deopt_exits=0,
+            stock_fallbacks=0,
+            label="caller_recovered",
+        )
 
 
 if __name__ == "__main__":

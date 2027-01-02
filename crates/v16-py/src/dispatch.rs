@@ -28,7 +28,7 @@ use v16_ir::{
 use crate::ffi_guard;
 use crate::island::{self, DictKeyKind, PyScalar, V16Mutex, VectorcallFn, assert_unlocked};
 use crate::lifter::{
-    CanonicalBuiltins, LiftErr, LiftedFn, RetKind, WatchFn, WatchedEpoch, is_scalar_candidate,
+    CanonicalBuiltins, LiftErr, LiftedFn, RetKind, WatchHooks, WatchedEpoch, is_scalar_candidate,
     lift_function,
 };
 
@@ -278,6 +278,7 @@ pub struct CompiledFn {
     pub sig: SigKey,
     pub ret_kind: RetKind,
     pub has_safepoint: bool,
+    pub max_call_depth: u32,
     pub epoch_checks: Vec<(Arc<WatchedEpoch>, u64)>,
     pub guards_in_loop: u64,
     pub guards_hoisted_licm: u64,
@@ -673,16 +674,29 @@ impl TraceOrder {
     }
 }
 
+#[repr(align(64))]
+#[derive(Default)]
+struct CacheAligned<T>(T);
+
+impl<T> std::ops::Deref for CacheAligned<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 #[derive(Default)]
 struct Engine {
     pool: CodePool,
     libm_table: LibmTable,
-    registry: V16Mutex<FlatMap<usize, FnRecord>>,
+    registry: CacheAligned<V16Mutex<FlatMap<usize, FnRecord>>>,
     dict_epochs: V16Mutex<FlatMap<usize, DictEpochEntry>>,
     verify_tokens: V16Mutex<FlatMap<u64, VerifyToken>>,
     canon: OnceLock<CanonicalBuiltins>,
     watchers: OnceLock<Result<(i32, i32), i32>>,
     enabled: AtomicBool,
+    has_fn_epochs: AtomicBool,
     disable_depth: AtomicU64,
     warmup: AtomicU64,
     type_hints: AtomicBool,
@@ -703,6 +717,7 @@ struct Engine {
     stat_unit_allocs: AtomicU64,
     stat_invalidations: AtomicU64,
     stat_direct_hot_hits: AtomicU64,
+    fn_epochs: CacheAligned<V16Mutex<FlatMap<usize, Arc<WatchedEpoch>>>>,
 }
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
@@ -963,6 +978,28 @@ fn watch_dict_key(d: *mut PyObj, k: *mut PyObj) -> Result<(Arc<WatchedEpoch>, u6
     Ok((ep, snap))
 }
 
+fn watch_fn_epoch(f: *mut PyObj) -> Result<(Arc<WatchedEpoch>, u64), String> {
+    if f.is_null() {
+        return Err("null function to watch".into());
+    }
+    let _ = ensure_watchers().ok_or("watchers unavailable")?;
+    let fkey = f as usize;
+    let eng = engine();
+    // Monotonic latch published before locking so watcher callbacks skip an empty map.
+    eng.has_fn_epochs.store(true, Ordering::SeqCst);
+    let mut map = eng.fn_epochs.lock();
+    let ep = match map.get(&fkey) {
+        Some(ep) => Arc::clone(ep),
+        None => {
+            let ep = Arc::new(WatchedEpoch::default());
+            map.insert(fkey, Arc::clone(&ep));
+            ep
+        }
+    };
+    let snap = ep.load();
+    Ok((ep, snap))
+}
+
 #[inline]
 fn box_result(out_bits: &[u64], ret_kind: &RetKind) -> *mut PyObj {
     assert_unlocked();
@@ -1003,7 +1040,7 @@ fn compile_to_artifact(
     func: *mut PyObj,
     resolve_types: impl FnOnce(usize) -> Result<Vec<ValType>, LiftErr>,
     arch: TargetArch,
-    watch: Option<WatchFn>,
+    hooks: WatchHooks,
 ) -> Result<(LiftedFn, SigKey, CompiledArtifact, OptStats), LiftErr> {
     if !island::is_main_interpreter() {
         return Err(LiftErr::Structural("subinterpreters unsupported".into()));
@@ -1017,7 +1054,7 @@ fn compile_to_artifact(
         .and_then(|c| island::code_meta(py, c.as_ptr()))
         .ok_or_else(|| LiftErr::Structural("code_meta failed".into()))?;
     let arg_types = resolve_types(meta.argcount())?;
-    let mut lifted = lift_function(py, &fi, &meta, &arg_types, ensure_canon(py), watch)?;
+    let mut lifted = lift_function(py, func, &fi, &meta, &arg_types, ensure_canon(py), hooks)?;
     let opt = optimize_graph(&mut lifted.graph);
     lifted.guards_in_loop = guards_in_loops(&lifted.graph) as u64;
     let art = compile_graph(&lifted.graph, arch).map_err(|e| LiftErr::Structural(e.to_string()))?;
@@ -1082,7 +1119,7 @@ pub(crate) fn compile_dry_run<'py>(
         func_ptr,
         |n| infer_sample_arg_types(sample_args, n),
         target,
-        None,
+        WatchHooks::default(),
     ) {
         Err(e) => err = e.message().to_owned(),
         Ok((lifted, _, art, _)) => {
@@ -1132,7 +1169,7 @@ pub(crate) fn dry_run<'py>(
         require_py_func(func)?,
         |n| Ok(vec![ValType::I64; n]),
         target,
-        None,
+        WatchHooks::default(),
     )
     .map_err(|e| PyValueError::new_err(e.message().to_owned()))?;
     Ok(
@@ -1297,7 +1334,10 @@ fn build_compiled(
         f,
         |n| Ok(sig.map_or_else(|| vec![ValType::I64; n], |s| s.to_vec())),
         arch,
-        Some(watch_dict_key),
+        WatchHooks {
+            dict_key: Some(watch_dict_key),
+            fn_epoch: Some(watch_fn_epoch),
+        },
     )
     .map_err(BuildFail::Lift)?;
     eng.budget
@@ -1322,6 +1362,7 @@ fn build_compiled(
         sig,
         ret_kind: lifted.ret_kind,
         has_safepoint: lifted.has_safepoint,
+        max_call_depth: lifted.max_call_depth,
         epoch_checks: lifted.epoch_checks,
         guards_in_loop: lifted.guards_in_loop,
         guards_hoisted_licm: opt.guards_hoisted_licm as u64,
@@ -1626,9 +1667,17 @@ fn dispatch_slow(
         RetKind::Scalar(ty) => std::slice::from_ref(ty),
         RetKind::Tuple(tys) => tys,
     };
+    if comp.max_call_depth > 0 {
+        let need = i32::try_from(comp.max_call_depth).unwrap_or(i32::MAX);
+        if island::py_recursion_remaining(py) <= need {
+            counters.inc(C_FALLBACK);
+            return cf.call_orig(orig_vc);
+        }
+    }
     if let Some(pub_h) = comp.published.get()
         && !pub_h.is_retired()
         && !explicit
+        && comp.max_call_depth == 0
         && nargs <= 32
         && ret_types.len() <= 8
         && no_forced_deopt
@@ -1839,6 +1888,26 @@ fn attach_function(py: Python<'_>, func: *mut PyObj) {
     }
 }
 
+fn rehook_waiters(waiters: Vec<(usize, u64)>) {
+    let eng = engine();
+    if !waiters.is_empty() && is_gil() && eng.enabled.load(Ordering::Acquire) {
+        let to_rehook: Vec<_> = {
+            let mut reg = eng.registry.lock();
+            waiters
+                .into_iter()
+                .filter_map(|(fk, fid)| {
+                    let r = reg.get_mut(&fk)?;
+                    (r.fn_id == fid && !r.uncompilable).then(|| {
+                        r.blocked_epochs.clear();
+                        (fk, hook_vc())
+                    })
+                })
+                .collect()
+        };
+        apply_vectorcalls(to_rehook);
+    }
+}
+
 extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
     ffi_guard!(no_err, (), {
         let (key, eng) = (fptr as usize, engine());
@@ -1853,7 +1922,18 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                     r.counters.merge_into(&eng.retired);
                     r.mark_specs_retired();
                 }
-                island::hot_bump();
+                let removed_ep = eng
+                    .has_fn_epochs
+                    .load(Ordering::SeqCst)
+                    .then(|| eng.fn_epochs.lock().remove(&key))
+                    .flatten();
+                if let Some(ep) = removed_ep {
+                    let waiters = ep.bump();
+                    island::hot_bump();
+                    rehook_waiters(waiters);
+                } else {
+                    island::hot_bump();
+                }
                 drop(rem);
             }
             island::FUNC_EV_INVALIDATE => {
@@ -1877,11 +1957,19 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                     }
                     None => (None, Vec::new()),
                 };
+                let waiters = eng
+                    .has_fn_epochs
+                    .load(Ordering::SeqCst)
+                    .then(|| eng.fn_epochs.lock().remove(&key))
+                    .flatten()
+                    .map(|ep| ep.bump())
+                    .unwrap_or_default();
                 island::hot_bump();
                 drop(stale);
                 if let Some(orig_vc) = restore {
                     island::fn_set_vectorcall(fptr, orig_vc);
                 }
+                rehook_waiters(waiters);
             }
             _ => {}
         }
@@ -1915,22 +2003,7 @@ extern "C" fn dict_watcher_cb(event: u32, dict: *mut PyObj, key_obj: *mut PyObj)
         if bumped {
             island::hot_bump();
         }
-        if !waiters.is_empty() && is_gil() && eng.enabled.load(Ordering::Acquire) {
-            let to_rehook: Vec<_> = {
-                let mut reg = eng.registry.lock();
-                waiters
-                    .into_iter()
-                    .filter_map(|(fk, fid)| {
-                        let r = reg.get_mut(&fk)?;
-                        (r.fn_id == fid && !r.uncompilable).then(|| {
-                            r.blocked_epochs.clear();
-                            (fk, hook_vc())
-                        })
-                    })
-                    .collect()
-            };
-            apply_vectorcalls(to_rehook);
-        }
+        rehook_waiters(waiters);
     })
 }
 
@@ -2415,6 +2488,7 @@ mod tests {
             sig,
             ret_kind: RetKind::Scalar(ValType::I64),
             has_safepoint: false,
+            max_call_depth: 0,
             epoch_checks,
             guards_in_loop: 0,
             guards_hoisted_licm: 0,

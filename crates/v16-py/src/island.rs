@@ -250,6 +250,7 @@ unsafe extern "C" {
         tags: *mut u8,
     ) -> u32;
     fn v16_eval_breaker_snapshot(eb: *mut *const usize, clean: *mut u64) -> c_int;
+    fn v16_py_recursion_remaining() -> c_int;
     fn v16_unbox_scalar(obj: *mut PyObj, bits: *mut u64) -> u32;
     fn v16_module_method(
         obj: *mut PyObj,
@@ -488,7 +489,7 @@ mod raw_op {
         LOAD_CONST, LOAD_SMALL_INT, LOAD_OBJECT, LOAD_GLOBAL, LOAD_ATTR, BINARY_OP,
         UNARY_NEG, UNARY_INVERT, UNARY_NOT, COMPARE_OP, TO_BOOL, POP_JUMP_IF,
         POP_JUMP_NONE, JUMP, GET_ITER, FOR_ITER, POP_ITER, POP_TOP, PUSH_NULL,
-        COPY, SWAP, CALL, BUILD_TUPLE, RETURN_VALUE,
+        COPY, SWAP, CALL, BUILD_TUPLE, UNPACK_SEQUENCE, RETURN_VALUE,
     );
 }
 
@@ -541,6 +542,7 @@ pub enum CanonicalOp {
     Swap(u32),
     Call(u32),
     BuildTuple(u32),
+    UnpackSequence(u32),
     ReturnValue,
     Unsupported(u32),
 }
@@ -667,6 +669,7 @@ impl<'py> Iterator for CodeIter<'py> {
             raw_op::SWAP => Op::Swap(r.arg),
             raw_op::CALL => Op::Call(r.arg),
             raw_op::BUILD_TUPLE => Op::BuildTuple(r.arg),
+            raw_op::UNPACK_SEQUENCE => Op::UnpackSequence(r.arg),
             raw_op::RETURN_VALUE => Op::ReturnValue,
             _ => Op::Unsupported(r.arg),
         };
@@ -687,6 +690,12 @@ pub fn code_meta<'py>(_py: Python<'py>, code: *mut PyObj) -> Option<CodeMeta<'py
             _py: PhantomData,
         })
     }
+}
+
+#[inline]
+pub fn py_recursion_remaining(_py: Python<'_>) -> i32 {
+    // SAFETY: Called on the executing Python thread with active Python thread state.
+    unsafe { v16_py_recursion_remaining() }
 }
 
 #[inline]
@@ -776,6 +785,12 @@ pub fn hot_put(
             expected_global_epoch,
         );
     }
+}
+
+#[inline]
+pub fn is_py_function(obj: *mut PyObj) -> bool {
+    // SAFETY: Pure type check accepting NULL.
+    unsafe { !obj.is_null() && ffi::PyFunction_Check(obj) != 0 }
 }
 
 #[inline]

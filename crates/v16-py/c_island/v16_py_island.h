@@ -45,7 +45,7 @@ typedef enum V16CanonicalOp {
     V16_OP_UNARY_NEG, V16_OP_UNARY_INVERT, V16_OP_UNARY_NOT, V16_OP_COMPARE_OP, V16_OP_TO_BOOL,
     V16_OP_POP_JUMP_IF, V16_OP_POP_JUMP_NONE, V16_OP_JUMP, V16_OP_GET_ITER, V16_OP_FOR_ITER,
     V16_OP_POP_ITER, V16_OP_POP_TOP, V16_OP_PUSH_NULL, V16_OP_COPY, V16_OP_SWAP, V16_OP_CALL,
-    V16_OP_BUILD_TUPLE, V16_OP_RETURN_VALUE, V16_OP_UNSUPPORTED,
+    V16_OP_BUILD_TUPLE, V16_OP_UNPACK_SEQUENCE, V16_OP_RETURN_VALUE, V16_OP_UNSUPPORTED,
 } V16CanonicalOp;
 
 typedef struct V16DecodedInstr {
@@ -151,6 +151,7 @@ uint32_t v16_enter_wide(
     PyObject *func, PyObject *const *args, size_t nargs, uint64_t *raw_out, uint8_t *tags_out
 );
 int v16_eval_breaker_snapshot(const uintptr_t **eb_ptr, uint64_t *clean_val);
+int v16_py_recursion_remaining(void);
 uint32_t v16_unbox_scalar(PyObject *obj, uint64_t *bits);
 const char *v16_module_method(PyObject *obj, PyObject *owner, const char *module);
 uint32_t v16_classify_builtin(PyObject *obj);
