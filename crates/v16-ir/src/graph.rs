@@ -181,6 +181,9 @@ impl PrimGraph {
             PrimOp::Cast { to, val } => {
                 cast_result_type(ty(val, "unknown cast operand")?, to).map(Some)
             }
+            PrimOp::Guard { cond, .. } => (ty(cond, "unknown guard cond")? == ValType::Bool)
+                .then_some(None)
+                .ok_or("guard cond must be bool"),
             PrimOp::SafepointPoll {} => Ok(None),
         }
     }
@@ -240,6 +243,10 @@ impl PrimGraph {
 
     pub fn cast(&mut self, bb: BlockId, to: ValType, val: ValueId) -> ValueId {
         self.push(bb, PrimOp::Cast { to, val })
+    }
+
+    pub fn guard(&mut self, bb: BlockId, cond: ValueId, reason: u32) -> InstId {
+        self.push_void(bb, PrimOp::Guard { cond, reason })
     }
 
     pub fn safepoint(&mut self, bb: BlockId) -> InstId {

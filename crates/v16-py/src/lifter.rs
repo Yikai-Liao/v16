@@ -462,21 +462,8 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         );
     }
 
-    fn emit_guard(&mut self, bb: &mut BlockId, cond: ValueId) {
-        self.emit_guard_on(bb, cond, false);
-    }
-
-    fn emit_guard_on(&mut self, bb: &mut BlockId, cond: ValueId, deopt_when: bool) {
-        let (deopt_bb, cont_bb) = (self.graph.add_block(), self.graph.add_block());
-        self.graph
-            .set_term(deopt_bb, Terminator::Deopt { reason: 1 });
-        let (t, e) = if deopt_when {
-            (deopt_bb, cont_bb)
-        } else {
-            (cont_bb, deopt_bb)
-        };
-        self.branch_plain(*bb, cond, t, e);
-        *bb = cont_bb;
+    fn emit_guard(&mut self, bb: BlockId, cond: ValueId) {
+        self.graph.guard(bb, cond, 1);
     }
 
     fn coerce_i64(&mut self, bb: BlockId, v: ValueId) -> ValueId {
@@ -509,7 +496,7 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         ] {
             let b = self.graph.const_i64(*bb, bound);
             let ok = self.graph.compare(*bb, pred, i, b);
-            self.emit_guard(bb, ok);
+            self.emit_guard(*bb, ok);
         }
         self.graph.cast(*bb, ValType::F64, i)
     }
@@ -742,7 +729,7 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                             step = Step::Const(k);
                         } else {
                             let nz = self.cmp_zero(*bb, CmpPred::Ne, si);
-                            self.emit_guard(bb, nz);
+                            self.emit_guard(*bb, nz);
                         }
                     }
                     let (a, b) = (self.coerce_i64(*bb, a), self.coerce_i64(*bb, b));

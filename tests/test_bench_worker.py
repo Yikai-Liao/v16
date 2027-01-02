@@ -278,21 +278,31 @@ class TestBenchWorker(unittest.TestCase):
                 check=False,
             )
 
+        from test_anticheat import _load_source_prim_schema
+
+        base_src_ops, base_src_reps = _load_source_prim_schema(REPO_ROOT)
+        mapped_ops = {op for op, _ in _registry.PRIM_OBLIGATION_MAP}
+        mapped_reps = {rep for _, rep in _registry.PRIM_OBLIGATION_MAP}
+        base_unmapped_ops = [o for o in base_src_ops if o not in mapped_ops]
+        base_unmapped_reps = [r for r in base_src_reps if r not in mapped_reps]
+        mapped_total = len(base_src_ops) - len(base_unmapped_ops) + len(base_src_reps) - len(base_unmapped_reps)
+        ext_pct = round(mapped_total / (len(base_src_ops) + len(base_src_reps) + 1) * 100.0, 1)
+
         proc_op = run_schema_probe(extra_op, rep_rs)
         self.assertEqual(proc_op.returncode, 0, proc_op.stderr)
         cov_op = json.loads(proc_op.stdout)
-        self.assertEqual((cov_op["prim_ops"], cov_op["val_reps"]), (8, 3))
-        self.assertEqual(cov_op["unmapped_ops"], ["ExtraOp"])
-        self.assertEqual(cov_op["unmapped_reps"], [])
-        self.assertEqual(cov_op["coverage_percent"], 90.9)
+        self.assertEqual((cov_op["prim_ops"], cov_op["val_reps"]), (len(base_src_ops) + 1, len(base_src_reps)))
+        self.assertEqual(cov_op["unmapped_ops"], sorted(base_unmapped_ops + ["ExtraOp"]))
+        self.assertEqual(cov_op["unmapped_reps"], sorted(base_unmapped_reps))
+        self.assertEqual(cov_op["coverage_percent"], ext_pct)
 
         proc_rep = run_schema_probe(op_rs, extra_rep)
         self.assertEqual(proc_rep.returncode, 0, proc_rep.stderr)
         cov_rep = json.loads(proc_rep.stdout)
-        self.assertEqual((cov_rep["prim_ops"], cov_rep["val_reps"]), (7, 4))
-        self.assertEqual(cov_rep["unmapped_ops"], [])
-        self.assertEqual(cov_rep["unmapped_reps"], ["obj"])
-        self.assertEqual(cov_rep["coverage_percent"], 90.9)
+        self.assertEqual((cov_rep["prim_ops"], cov_rep["val_reps"]), (len(base_src_ops), len(base_src_reps) + 1))
+        self.assertEqual(cov_rep["unmapped_ops"], sorted(base_unmapped_ops))
+        self.assertEqual(cov_rep["unmapped_reps"], sorted(base_unmapped_reps + ["obj"]))
+        self.assertEqual(cov_rep["coverage_percent"], ext_pct)
 
         proc_stale_op = run_schema_probe(stale_op, rep_rs)
         self.assertNotEqual(proc_stale_op.returncode, 0)

@@ -336,6 +336,7 @@ pub fn guards_in_loops(graph: &PrimGraph) -> u64 {
                         op: BinaryOp::Math(m),
                         ..
                     } => !m.is_pure(),
+                    PrimOp::Guard { .. } => true,
                     PrimOp::Param { .. }
                     | PrimOp::Constant { .. }
                     | PrimOp::Unary { .. }
