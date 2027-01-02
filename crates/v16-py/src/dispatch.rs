@@ -505,6 +505,8 @@ struct Engine {
     dict_epochs: V16Mutex<FlatMap<usize, DictEpochEntry>>,
     type_epochs: V16Mutex<FlatMap<usize, Arc<WatchedEpoch>>>,
     fn_epochs: V16Mutex<FlatMap<usize, Arc<WatchedEpoch>>>,
+    has_type_epochs: AtomicBool,
+    has_fn_epochs: AtomicBool,
     verify_tokens: V16Mutex<FlatMap<u64, VerifyToken>>,
     canon: OnceLock<CanonicalBuiltins>,
     watchers: OnceLock<Result<(i32, i32, i32), i32>>,
@@ -796,10 +798,13 @@ fn watch_type_epoch(tp: *mut PyObj) -> Result<(Arc<WatchedEpoch>, u64), String> 
     }
     let (_, _, type_id) = ensure_watchers().ok_or("watchers unavailable")?;
     let tkey = tp as usize;
-    if !engine().type_epochs.lock().contains_key(&tkey) && !island::watch_type(type_id, tp) {
+    let eng = engine();
+    if !eng.type_epochs.lock().contains_key(&tkey) && !island::watch_type(type_id, tp) {
         return Err("failed to watch type".into());
     }
-    let mut map = engine().type_epochs.lock();
+    // Publish flag before locking so concurrent type_watcher_cb never skips a new entry.
+    eng.has_type_epochs.store(true, Ordering::Release);
+    let mut map = eng.type_epochs.lock();
     let ep = match map.get(&tkey) {
         Some(ep) => Arc::clone(ep),
         None => {
@@ -817,8 +822,9 @@ fn watch_fn_epoch(func: *mut PyObj) -> Result<(Arc<WatchedEpoch>, u64), String> 
         return Err("null function to watch".into());
     }
     let _ = ensure_watchers().ok_or("watchers unavailable")?;
-    let fkey = func as usize;
-    let mut map = engine().fn_epochs.lock();
+    let (fkey, eng) = (func as usize, engine());
+    eng.has_fn_epochs.store(true, Ordering::Release);
+    let mut map = eng.fn_epochs.lock();
     let ep = match map.get(&fkey) {
         Some(ep) => Arc::clone(ep),
         None => {
@@ -1685,7 +1691,9 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
             }
             island::FUNC_EV_DESTROY => {
                 let mut waiters = Vec::new();
-                if let Some(ep) = eng.fn_epochs.lock().remove(&key) {
+                if eng.has_fn_epochs.load(Ordering::Acquire)
+                    && let Some(ep) = eng.fn_epochs.lock().remove(&key)
+                {
                     waiters.extend(ep.bump());
                 }
                 let rem = eng.registry.lock().remove(&key);
@@ -1698,7 +1706,9 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
             }
             island::FUNC_EV_INVALIDATE => {
                 let mut waiters = Vec::new();
-                if let Some(ep) = eng.fn_epochs.lock().remove(&key) {
+                if eng.has_fn_epochs.load(Ordering::Acquire)
+                    && let Some(ep) = eng.fn_epochs.lock().remove(&key)
+                {
                     waiters.extend(ep.bump());
                 }
                 let restore = eng.registry.lock().get_mut(&key).map(|r| {
@@ -1728,8 +1738,12 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
 
 extern "C" fn type_watcher_cb(tp: *mut PyObj) {
     ffi_guard!(no_err, (), {
+        let eng = engine();
+        if !eng.has_type_epochs.load(Ordering::Acquire) {
+            return;
+        }
         let mut waiters = Vec::new();
-        if let Some(ep) = engine().type_epochs.lock().remove(&(tp as usize)) {
+        if let Some(ep) = eng.type_epochs.lock().remove(&(tp as usize)) {
             waiters.extend(ep.bump());
             island::hot_bump();
         }

@@ -822,6 +822,8 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             Ok(StackSlot::Static(StaticSlot::MathMod))
         } else if island::slotted_type_check(self.py, raw).is_some() {
             self.watch_type_epoch(raw)?;
+            // Keep type strongly owned for all downstream descriptor checks and VirtObj.tp reads.
+            self.pinned_refs.push(obj);
             Ok(StackSlot::Static(StaticSlot::SlottedType(raw)))
         } else if !push_null
             && let Some(s) = island::unbox_scalar(raw)
@@ -987,7 +989,8 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                 let setter = fn_opt.ok_or_else(|| s_err("missing property setter"))?;
                 let sptr = setter.as_ptr();
                 self.pinned_refs.push(setter);
-                let call = (vid, depth + 1, true);
+                // CPython ignores the return value of property.fset.
+                let call = (vid, depth + 1, false);
                 let _ = self.inline_py_method(bb, sptr, call, &[val], frame)?;
                 Ok(())
             }

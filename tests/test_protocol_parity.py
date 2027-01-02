@@ -1563,6 +1563,44 @@ class TestSplitDictAndProperty(unittest.TestCase):
         with self.assertRaises(AttributeError):
             wo_read(2)
 
+        local_ns2: dict[str, Any] = {}
+        exec(
+            "class RetSetter:\n"
+            "    def __init__(self, v):\n"
+            "        self._v = v\n"
+            "    @property\n"
+            "    def v(self):\n"
+            "        return self._v\n"
+            "    @v.setter\n"
+            "    def v(self, val):\n"
+            "        self._v = val + 3\n"
+            "        return 999\n"
+            "def call_ret_setter(n):\n"
+            "    obj = RetSetter(n)\n"
+            "    obj.v = n\n"
+            "    return obj.v\n",
+            local_ns2,
+        )
+        rs_fn = local_ns2["call_ret_setter"]
+        self.assertEqual(rs_fn(4), 7)
+        assert_native_witness(self, _V16.inspect(rs_fn))
+
+        # Non-interned attribute name in co_names must fall back safely rather than miss shadowing.
+        non_intern = ("add_" + "scaled").encode("ascii").decode("ascii")
+        self.assertIsNot(non_intern, sys.intern("add_scaled"))
+
+        def read_shadowed(seed: int) -> Any:
+            obj = _PlainProp(seed)
+            obj.add_scaled = seed + 42
+            return obj.add_scaled
+
+        ni_code = read_shadowed.__code__.replace(co_names=("_PlainProp", non_intern))
+        # CPython 3.15 code.replace() re-interns co_names; py315.c still checks CHECK_INTERNED.
+        self.assertIs(ni_code.co_names[1], sys.intern("add_scaled"))
+        ni_fn = types.FunctionType(ni_code, read_shadowed.__globals__)
+        self.assertEqual(ni_fn(3), 45)
+        assert_native_witness(self, _V16.inspect(ni_fn))
+
     def test_split_dict_method_mut_and_race(self) -> None:
         """Replacing a method invalidates and concurrent 3.15t calls stay exact."""
         local_ns: dict[str, Any] = {}

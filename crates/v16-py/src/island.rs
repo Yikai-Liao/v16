@@ -71,7 +71,6 @@ abi_struct! {
     pub struct SlotDescrInfo {
         pub kind: u32,
         pub tp_version: u32,
-        pub dk_version: u32,
         pub offset: usize,
         pub flags: u32,
     }
@@ -82,6 +81,7 @@ pub const SLOT_KIND_OBJECT: u32 = 2;
 pub const SLOT_KIND_INLINE_DICT: u32 = 3;
 pub const SLOT_KIND_METHOD: u32 = 4;
 pub const SLOT_KIND_PROPERTY: u32 = 5;
+// Parity with CPython Py_READONLY is enforced via _Static_assert in c_island/py315.c.
 pub const SLOT_FLAG_READONLY: u32 = 1;
 
 pub const DEOPT_NULL: u8 = 0;

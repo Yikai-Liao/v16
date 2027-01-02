@@ -125,10 +125,11 @@ typedef struct V16JitRuntime {
 #define V16_SLOT_KIND_METHOD      4u
 #define V16_SLOT_KIND_PROPERTY    5u
 
+#define V16_SLOT_FLAG_READONLY    1u
+
 typedef struct V16SlotDescrInfo {
     uint32_t kind;
     uint32_t tp_version;
-    uint32_t dk_version;
     size_t   offset;
     uint32_t flags;
 } V16SlotDescrInfo;

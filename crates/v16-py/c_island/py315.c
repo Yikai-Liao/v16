@@ -35,6 +35,7 @@ _Static_assert(sizeof(V16DeoptSlot) == 32, "V16DeoptSlot ABI size mismatch");
 _Static_assert(offsetof(V16DeoptSlot, a) == 8, "V16DeoptSlot.a ABI offset mismatch");
 _Static_assert(offsetof(_PyInterpreterFrame, instr_ptr) > 0, "_PyInterpreterFrame.instr_ptr drift");
 _Static_assert(offsetof(PyCodeObject, co_code_adaptive) > 0, "PyCodeObject.co_code_adaptive drift");
+_Static_assert(Py_READONLY == V16_SLOT_FLAG_READONLY, "Py_READONLY flag drift");
 
 static PyThreadState *current_tstate(void) { return PyThreadState_GetUnchecked(); }
 
@@ -147,8 +148,7 @@ uint64_t v16_abi_layout_hash(void) {
         ABI_F(V16DeoptSlot, b), ABI_F(V16DeoptSlot, c),
         ABI_S(V16SlotDescrInfo),
         ABI_F(V16SlotDescrInfo, kind), ABI_F(V16SlotDescrInfo, tp_version),
-        ABI_F(V16SlotDescrInfo, dk_version), ABI_F(V16SlotDescrInfo, offset),
-        ABI_F(V16SlotDescrInfo, flags),
+        ABI_F(V16SlotDescrInfo, offset), ABI_F(V16SlotDescrInfo, flags),
     };
     uint64_t h = UINT64_C(0xcbf29ce484222325);
     for (size_t i = 0; i < sizeof(kPairs) / sizeof(kPairs[0]); ++i)
@@ -729,6 +729,8 @@ static int dict_watcher_trampoline(PyDict_WatchEvent ev, PyObject *d, PyObject *
     return 0;
 }
 
+// CPython 3.15+ invokes PyType_WatchCallback on heap-type deallocation (future
+// py312.c-py314.c backends must add a weakref/dealloc guard).
 static int type_watcher_trampoline(PyTypeObject *tp) {
     V16TypeEventCb cb = atomic_load_explicit(&g_type_cb, memory_order_acquire);
     if (cb != NULL && tp != NULL) cb((PyObject *)tp);
@@ -821,23 +823,10 @@ int v16_slotted_type_check(PyObject *tp_obj, uint32_t *tp_version_out, PyObject 
 static int inline_dict_info(PyTypeObject *tp, PyObject *name, uint32_t tp_ver, V16SlotDescrInfo *out) {
     const unsigned long req = Py_TPFLAGS_HEAPTYPE | Py_TPFLAGS_MANAGED_DICT | Py_TPFLAGS_INLINE_VALUES;
     if ((tp->tp_flags & req) != req || !PyUnicode_CHECK_INTERNED(name)) return 0;
-    uint32_t dk_ver = 0u;
-    Py_ssize_t idx = -1;
-    const PyHeapTypeObject *ht = (const PyHeapTypeObject *)tp;
-#ifdef Py_GIL_DISABLED
-    PyDictKeysObject *keys = (PyDictKeysObject *)_Py_atomic_load_ptr_acquire((const void *)&ht->ht_cached_keys);
-#else
-    PyDictKeysObject *keys = ht->ht_cached_keys;
-#endif
-    if (keys != NULL && DK_IS_UNICODE(keys)) {
-        idx = _PyDictKeys_StringLookupAndVersion(keys, name, &dk_ver);
-        if (idx == DKIX_ERROR) return 0;
-    }
     *out = (V16SlotDescrInfo){
         .kind = V16_SLOT_KIND_INLINE_DICT,
         .tp_version = tp_ver,
-        .dk_version = dk_ver,
-        .offset = idx >= 0 ? (size_t)idx : 0u,
+        .offset = 0u,
         .flags = 0u,
     };
     return 1;
@@ -886,9 +875,8 @@ int v16_slot_descr_info(
         *out = (V16SlotDescrInfo){
             .kind = kind,
             .tp_version = ver,
-            .dk_version = 0u,
             .offset = (size_t)mdef->offset,
-            .flags = (uint32_t)flags,
+            .flags = (flags & Py_READONLY) != 0 ? V16_SLOT_FLAG_READONLY : 0u,
         };
         Py_DECREF(descr);
         return 1;
@@ -909,6 +897,10 @@ int v16_slot_descr_info(
         return 1;
     }
     if (Py_IS_TYPE(descr, &PyFunction_Type)) {
+        if (!PyUnicode_CHECK_INTERNED(name)) {
+            Py_DECREF(descr);
+            return 0;
+        }
         if (is_store) {
             Py_DECREF(descr);
             return inline_dict_info(tp, name, ver, out);
