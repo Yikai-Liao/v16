@@ -883,27 +883,134 @@ static int append_dict_values(PyObject *dict, PyObject *dst, int want_modules) {
     return ok;
 }
 
+typedef struct PtrSet {
+    uintptr_t *keys;
+    size_t cap;
+    size_t len;
+} PtrSet;
+
+static int ptr_set_insert(PtrSet *s, uintptr_t k) {
+    if (k == 0u) return 0;
+    if (s->len * 10u >= s->cap * 7u) {
+        size_t ncap = s->cap == 0u ? 64u : s->cap * 2u;
+        uintptr_t *nkeys = calloc(ncap, sizeof(*nkeys));
+        if (nkeys == NULL) return 0;
+        for (size_t i = 0; i < s->cap; ++i) {
+            if (s->keys[i] == 0u) continue;
+            size_t slot = ((s->keys[i] >> 4) * 11400714819323198485ull) & (ncap - 1u);
+            while (nkeys[slot] != 0u) slot = (slot + 1u) & (ncap - 1u);
+            nkeys[slot] = s->keys[i];
+        }
+        free(s->keys);
+        s->keys = nkeys;
+        s->cap = ncap;
+    }
+    size_t slot = ((k >> 4) * 11400714819323198485ull) & (s->cap - 1u);
+    while (s->keys[slot] != 0u) {
+        if (s->keys[slot] == k) return 0;
+        slot = (slot + 1u) & (s->cap - 1u);
+    }
+    s->keys[slot] = k;
+    s->len += 1u;
+    return 1;
+}
+
+static int append_dict_entries(PyObject *dict, PyObject *fns, PyObject *wrappers, PyObject *types) {
+    if (dict == NULL || !PyDict_Check(dict)) return 1;
+    Py_ssize_t pos = 0;
+    PyObject *k = NULL, *v = NULL;
+    int ok = 1;
+    Py_BEGIN_CRITICAL_SECTION(dict);
+    while (PyDict_Next(dict, &pos, &k, &v)) {
+        if (PyFunction_Check(v)) {
+            if (PyList_Append(fns, v) < 0) ok = 0;
+        } else if (Py_IS_TYPE(v, &PyStaticMethod_Type) || Py_IS_TYPE(v, &PyClassMethod_Type)) {
+            if (PyList_Append(wrappers, v) < 0) ok = 0;
+        } else if (PyType_Check(v)) {
+            const unsigned long req = Py_TPFLAGS_HEAPTYPE | Py_TPFLAGS_READY;
+            if ((PyType_GetFlags((PyTypeObject *)v) & req) == req && PyList_Append(types, v) < 0)
+                ok = 0;
+        }
+        if (!ok) {
+            PyErr_Clear();
+            break;
+        }
+    }
+    Py_END_CRITICAL_SECTION();
+    return ok;
+}
+
 PyObject *v16_collect_live_functions(PyObject *caller_globals) {
     PyObject *out = PyList_New(0);
-    if (out == NULL) {
-        PyErr_Clear();
-        return NULL;
-    }
-    if (!append_dict_values(caller_globals, out, 0)) {
-        Py_DECREF(out);
-        return NULL;
-    }
+    PyObject *work = PyList_New(0);
     PyObject *mods = PyList_New(0);
-    if (mods != NULL && append_dict_values(PyImport_GetModuleDict(), mods, 1)) {
+    PyObject *wrappers = PyList_New(0);
+    PyObject *types = PyList_New(0);
+    PyObject *func_key = PyUnicode_InternFromString("__func__");
+    PtrSet seen = {NULL, 0u, 0u};
+    if (out == NULL || work == NULL || mods == NULL || wrappers == NULL || types == NULL ||
+        func_key == NULL) {
+        PyErr_Clear();
+        Py_XDECREF(out);
+        out = NULL;
+        goto done;
+    }
+    if (caller_globals != NULL && PyDict_Check(caller_globals) &&
+        PyList_Append(work, caller_globals) < 0) {
+        PyErr_Clear();
+        goto done;
+    }
+    if (append_dict_values(PyImport_GetModuleDict(), mods, 1)) {
         for (Py_ssize_t i = 0; i < PyList_GET_SIZE(mods); ++i) {
             PyObject *md = PyModule_GetDict(PyList_GET_ITEM(mods, i));
-            if (md != NULL && !append_dict_values(md, out, 0)) break;
-            if (PyErr_Occurred()) PyErr_Clear();
+            if (md != NULL && PyDict_Check(md) && PyList_Append(work, md) < 0) {
+                PyErr_Clear();
+                break;
+            }
         }
-    } else if (PyErr_Occurred()) {
-        PyErr_Clear();
     }
+    // Iterative worklist walk over module dicts and ready heap-type tp_dict namespaces;
+    // never invokes metaclasses, descriptors, or subclassed staticmethod/classmethod hooks.
+    Py_ssize_t wi = 0, ti = 0, wri = 0;
+    while (wi < PyList_GET_SIZE(work)) {
+        PyObject *d = Py_NewRef(PyList_GET_ITEM(work, wi++));
+        if (!ptr_set_insert(&seen, (uintptr_t)d)) {
+            Py_DECREF(d);
+            continue;
+        }
+        int ok = append_dict_entries(d, out, wrappers, types);
+        Py_DECREF(d);
+        if (!ok) break;
+        while (ti < PyList_GET_SIZE(types)) {
+            PyObject *t = Py_NewRef(PyList_GET_ITEM(types, ti++));
+            PyObject *td = PyType_GetDict((PyTypeObject *)t);
+            Py_DECREF(t);
+            if (td == NULL) {
+                if (PyErr_Occurred()) PyErr_Clear();
+                continue;
+            }
+            if (PyDict_Check(td) && PyList_Append(work, td) < 0) PyErr_Clear();
+            Py_DECREF(td);
+        }
+        while (wri < PyList_GET_SIZE(wrappers)) {
+            PyObject *w = Py_NewRef(PyList_GET_ITEM(wrappers, wri++));
+            PyObject *fn = PyObject_GetAttr(w, func_key);
+            Py_DECREF(w);
+            if (fn == NULL) {
+                if (PyErr_Occurred()) PyErr_Clear();
+                continue;
+            }
+            if (PyFunction_Check(fn) && PyList_Append(out, fn) < 0) PyErr_Clear();
+            Py_DECREF(fn);
+        }
+    }
+done:
+    free(seen.keys);
+    Py_XDECREF(func_key);
+    Py_XDECREF(types);
+    Py_XDECREF(wrappers);
     Py_XDECREF(mods);
+    Py_XDECREF(work);
     return out;
 }
 

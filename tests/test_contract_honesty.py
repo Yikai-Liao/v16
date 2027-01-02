@@ -1117,6 +1117,142 @@ class TestContractHonesty(unittest.TestCase):
                 label=f"{setter_name}/{fn.__name__}{args}/post",
             )
 
+    def test_post_import_class_methods_enrolled(self) -> None:
+        """Post-import enable() enrolls class static/class/regular methods without user hooks."""
+        import importlib.util
+        import os
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        src = """
+calls = {"meta_get": 0, "meta_getattr": 0, "desc_get": 0, "sub_sm": 0, "sub_cm": 0}
+
+class SpyMeta(type):
+    def __getattribute__(cls, name):
+        calls["meta_get"] += 1
+        return super().__getattribute__(name)
+    def __getattr__(cls, name):
+        calls["meta_getattr"] += 1
+        raise AttributeError(name)
+
+class SpyDesc:
+    def __get__(self, obj, objtype=None):
+        calls["desc_get"] += 1
+        return 1
+
+class SubStatic(staticmethod):
+    @property
+    def __func__(self):
+        calls["sub_sm"] += 1
+        return self.__wrapped__
+
+class SubClass(classmethod):
+    @property
+    def __func__(self):
+        calls["sub_cm"] += 1
+        return self.__wrapped__
+
+class Mandelbrot:
+    @staticmethod
+    def _mandelbrot(n):
+        acc = 0
+        for i in range(n):
+            acc += i * i
+        return acc
+
+    @classmethod
+    def cm_add(cls, x):
+        return x + 3
+
+    def inst_add(self, x):
+        return x + 5
+
+    class Inner:
+        @staticmethod
+        def inner_sq(x):
+            return x * x
+
+Mandelbrot.SelfRef = Mandelbrot
+Mandelbrot.Inner.Outer = Mandelbrot
+
+class Guarded(metaclass=SpyMeta):
+    dyn = SpyDesc()
+    sm = SubStatic(lambda x: x + 1)
+    cm = SubClass(lambda cls, x: x + 2)
+    @staticmethod
+    def safe_fn(x):
+        return x + 7
+
+    @property
+    def __dict__(self):
+        calls["meta_get"] += 1
+        return {}
+
+class CycleA:
+    pass
+
+class CycleB:
+    pass
+
+CycleA.peer = CycleB
+CycleB.peer = CycleA
+non_fn_sm = staticmethod(42)
+non_fn_cm = classmethod(99)
+"""
+        mod_name = "_v16_post_import_cls_mod"
+        _V16.disable()
+        try:
+            with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as td:
+                mod_path = Path(td) / f"{mod_name}.py"
+                mod_path.write_text(src, encoding="utf-8")
+                spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+                assert spec is not None and spec.loader is not None
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = mod
+                spec.loader.exec_module(mod)
+
+            mod.calls.update(dict.fromkeys(mod.calls, 0))
+            _V16.enable(warmup=1)
+            self.assertEqual(
+                mod.calls,
+                {"meta_get": 0, "meta_getattr": 0, "desc_get": 0, "sub_sm": 0, "sub_cm": 0},
+            )
+            self.assertTrue(_V16.inspect(mod.Mandelbrot._mandelbrot)["vectorcall_bound"])
+            self.assertTrue(_V16.inspect(mod.Mandelbrot.cm_add.__func__)["vectorcall_bound"])
+            self.assertTrue(_V16.inspect(mod.Mandelbrot.inst_add)["vectorcall_bound"])
+            self.assertTrue(_V16.inspect(mod.Mandelbrot.Inner.inner_sq)["vectorcall_bound"])
+            self.assertTrue(_V16.inspect(mod.Guarded.safe_fn)["vectorcall_bound"])
+
+            for fn, args, expected in (
+                (mod.Mandelbrot._mandelbrot, (10,), sum(i * i for i in range(10))),
+                (mod.Mandelbrot.Inner.inner_sq, (9,), 81),
+                (mod.Guarded.safe_fn, (5,), 12),
+                (mod.Mandelbrot.cm_add.__func__, (1, 8), 11),
+                (mod.Mandelbrot.inst_add, (1, 8), 13),
+            ):
+                for _ in range(3):
+                    self.assertEqual(fn(*args), expected)
+                assert_native_witness(self, _V16.inspect(fn), min_calls=2, label=fn.__qualname__)
+
+            # Bound classmethod call still matches CPython exactly.
+            self.assertEqual(mod.Mandelbrot.cm_add(8), 11)
+
+            # disable() restores stock vectorcall (GIL) or deactivates native path (3.15t).
+            before = _V16.inspect(mod.Mandelbrot._mandelbrot)
+            _V16.disable()
+            after_dis = _V16.inspect(mod.Mandelbrot._mandelbrot)
+            self.assertEqual(mod.Mandelbrot._mandelbrot(10), sum(i * i for i in range(10)))
+            after_call = _V16.inspect(mod.Mandelbrot._mandelbrot)
+            self.assertEqual(after_call["native_ok_returns"], before["native_ok_returns"])
+            if sys._is_gil_enabled():
+                self.assertFalse(after_dis["vectorcall_bound"])
+            else:
+                self.assertFalse(_V16.is_enabled())
+        finally:
+            sys.modules.pop(mod_name, None)
+            _V16.enable(warmup=1)
+
 
 if __name__ == "__main__":
     unittest.main()
