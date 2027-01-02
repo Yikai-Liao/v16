@@ -500,9 +500,9 @@ static inline PyObject *run_hot_slot(
 ) {
     const uintptr_t key = (uintptr_t)func;
     const V16HotSlot *slot = &g_hot_cache[hot_slot_idx(key, sig, (uint8_t)nargs)];
+#ifdef Py_GIL_DISABLED
     const uint64_t ge = atomic_load_explicit(&g_hot_epoch, memory_order_acquire);
     const uint64_t se = atomic_load_explicit(&slot->global_epoch, memory_order_acquire);
-#ifdef Py_GIL_DISABLED
     if (se == ge && slot->func_key == key && slot->arity == (uint8_t)nargs &&
         slot->sig_bits == sig) {
         const uintptr_t *eb_ptr = NULL;
@@ -531,10 +531,12 @@ static inline PyObject *run_hot_slot(
     }
 #else
     // GIL-serialized fast path (#ifndef Py_GIL_DISABLED): main-interpreter GIL excludes all
-    // V16 mutators, avoiding per-call seize LOCK XCHG/TLS overhead.
+    // V16 mutators, and every fn_epoch bump/retire/dict-event already calls hot_bump(), so
+    // relaxed epoch loads suffice without ARM64 LDAR or a cold fn_epoch pointer chase.
+    const uint64_t ge = atomic_load_explicit(&g_hot_epoch, memory_order_relaxed);
+    const uint64_t se = atomic_load_explicit(&slot->global_epoch, memory_order_relaxed);
     if (se == ge && slot->func_key == key && slot->arity == (uint8_t)nargs &&
-        slot->sig_bits == sig && slot->fn_epoch != NULL &&
-        atomic_load_explicit(slot->fn_epoch, memory_order_acquire) == slot->expected_epoch) {
+        slot->sig_bits == sig) {
         const uintptr_t *eb_ptr = NULL;
         uint64_t clean_val = 0u;
         if (!slot->has_safepoint || v16_eval_breaker_snapshot(&eb_ptr, &clean_val)) {

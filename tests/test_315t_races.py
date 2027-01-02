@@ -349,9 +349,9 @@ class TestFreeThreadedRaces(unittest.TestCase):
             ts = [threading.Thread(target=racer, args=(t,)) for t in range(8)]
             for t in ts:
                 t.start()
-            for t in ts:
+            for tid_idx, t in enumerate(ts):
                 t.join(timeout=30)
-                self.assertFalse(t.is_alive())
+                self.assertFalse(t.is_alive(), f"single-flight racer tid={tid_idx} target={name} timed out")
             self.assertEqual(errs, [])
             s1 = _V16.stats()
             self.assertEqual(s1["unit_allocs"] - s0["unit_allocs"], 1, (name, s0, s1))
@@ -439,37 +439,53 @@ class TestFreeThreadedRaces(unittest.TestCase):
         self.assertEqual(_V16.inspect(narrow)["native_ok_returns"], pre_dis + 10)
 
     def test_reentrant_shadow_compile(self) -> None:
-        """Restoring a shadowed builtin inside the fallback lets a nested call compile immediately."""
+        """Clearing a shadow or fuel block inside fallback lets nested calls compile immediately."""
         import builtins
 
         real_abs = builtins.abs
         _V16.enable(warmup=1)
-        ns: dict[str, Any] = {}
-        exec("def f(x):\n    return abs(x) + 1\n", ns)
-        f = ns["f"]
-        restored = [False]
-        nested: dict[str, Any] = {}
+        for case, initial_fuel, restore_fuel, want_nat, want_fb in (
+            ("shadow", None, False, 1, 1),
+            ("fuel_still_blocked", 0, False, 0, 2),
+            ("fuel_restored", 0, True, 1, 1),
+        ):
+            ns: dict[str, Any] = {}
+            exec("def f(x):\n    return abs(x) + 1\n", ns)
+            f = ns["f"]
+            restored = [False]
+            nested: dict[str, Any] = {}
 
-        def spy_abs(v: int) -> int:
-            if not restored[0]:
-                restored[0] = True
+            def spy_abs(
+                v: int,
+                _f: Any = f,
+                _restored: list[bool] = restored,
+                _nested: dict[str, Any] = nested,
+                _restore_fuel: bool = restore_fuel,
+            ) -> int:
+                if not _restored[0]:
+                    _restored[0] = True
+                    builtins.abs = real_abs
+                    if _restore_fuel:
+                        _V16.debug.set_compile_fuel(None)
+                    _nested["val"] = _f(-7)
+                    _nested["info"] = _V16.inspect(_f)
+                return real_abs(v)
+
+            _V16.debug.set_compile_fuel(initial_fuel)
+            builtins.abs = spy_abs
+            try:
+                outer = f(-7)
+            finally:
                 builtins.abs = real_abs
-                nested["val"] = f(-7)
-                nested["info"] = _V16.inspect(f)
-            return real_abs(v)
-
-        builtins.abs = spy_abs
-        try:
-            outer = f(-7)
-        finally:
-            builtins.abs = real_abs
-        self.assertTrue(restored[0], "spy_abs never executed")
-        self.assertEqual(outer, 8, f"outer f(-7): got={outer!r} want=8")
-        self.assertEqual(nested.get("val"), 8, f"nested f(-7): got={nested.get('val')!r} want=8")
-        inner_info = nested["info"]
-        self.assertEqual(inner_info["native_ok_returns"], 1, f"nested f(-7) stayed stock: {inner_info}")
-        self.assertEqual(inner_info["stock_fallbacks"], 1, f"expected only outer fallback: {inner_info}")
-        self.assertEqual(inner_info["deopt_exits"], 0, f"unexpected deopt: {inner_info}")
+                _V16.debug.set_compile_fuel(None)
+            with self.subTest(case=case):
+                self.assertTrue(restored[0], f"{case}: spy_abs never executed")
+                self.assertEqual(outer, 8, f"{case} outer f(-7): got={outer!r} want=8")
+                self.assertEqual(nested.get("val"), 8, f"{case} nested f(-7): got={nested.get('val')!r} want=8")
+                inner_info = nested["info"]
+                self.assertEqual(inner_info["native_ok_returns"], want_nat, f"{case}: {inner_info}")
+                self.assertEqual(inner_info["stock_fallbacks"], want_fb, f"{case}: {inner_info}")
+                self.assertEqual(inner_info["deopt_exits"], 0, f"{case}: {inner_info}")
 
     def test_mon_toggle_race_315t(self) -> None:
         """Concurrent sys.monitoring PY_START toggles must never crash, bypass, or miss recovery."""
@@ -514,9 +530,10 @@ class TestFreeThreadedRaces(unittest.TestCase):
         ts = [threading.Thread(target=worker) for _ in range(4)] + [threading.Thread(target=toggler)]
         for t in ts:
             t.start()
-        for t in ts:
+        for idx, t in enumerate(ts):
+            role = "worker" if idx < 4 else "toggler"
             t.join(timeout=30)
-            self.assertFalse(t.is_alive())
+            self.assertFalse(t.is_alive(), f"mon_toggle stress {role} idx={idx} timed out")
         self.assertEqual(errs, [])
         # Synchronized PY_START witness on a warmed worker's TLS cache and same-worker recovery.
         seen_codes: list[Any] = []
@@ -582,7 +599,7 @@ class TestFreeThreadedRaces(unittest.TestCase):
             mon_on.set()
             mon_off.set()
             wt.join(timeout=30)
-            self.assertFalse(wt.is_alive())
+            self.assertFalse(wt.is_alive(), "mon_toggle sync_worker PY_START/recovery timed out")
         self.assertEqual(sync_errs, [])
         self.assertIn(target.__code__, seen_codes, "cached worker bypassed PY_START callback")
         pre_mon, post_mon = sync_obs["mon"]
@@ -702,9 +719,13 @@ class TestFreeThreadedRaces(unittest.TestCase):
                     ]
                     for t in ts:
                         t.start()
-                    for t in ts:
+                    for idx, t in enumerate(ts):
+                        role = "reader" if idx < 4 else "writer"
                         t.join(timeout=30)
-                        self.assertFalse(t.is_alive())
+                        self.assertFalse(
+                            t.is_alive(),
+                            f"hot_global_builtin {role} idx={idx} mode={mode} rnd={rnd} timed out",
+                        )
                     self.assertEqual(errs, [])
                     got_post = mul(4)
                     self.assertEqual(
