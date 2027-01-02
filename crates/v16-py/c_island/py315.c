@@ -79,23 +79,23 @@ static int map_binop(uint32_t arg) {
 
 static PyInterpreterState *g_main_interp = NULL;
 #ifdef Py_GIL_DISABLED
-static _Atomic(uintptr_t) g_mon_ver = UINTPTR_MAX;
-static _Atomic(int) g_mon_nonzero = 1;
+// Per-thread cache keyed on interp->ceval.instrumentation_version (no split-word atomic race).
+_Thread_local static uintptr_t t_mon_ver = UINTPTR_MAX;
+_Thread_local static int t_mon_nonzero = 1;
 #endif
 
 static inline int monitors_tools_nonzero(PyInterpreterState *interp) {
 #ifdef Py_GIL_DISABLED
     if (interp == g_main_interp) {
         const uintptr_t ver = _Py_atomic_load_uintptr_acquire(&interp->ceval.instrumentation_version);
-        if (ver == atomic_load_explicit(&g_mon_ver, memory_order_acquire))
-            return atomic_load_explicit(&g_mon_nonzero, memory_order_relaxed);
+        if (ver == t_mon_ver) return t_mon_nonzero;
         int nz = 0;
         for (size_t i = 0; i < _PY_MONITORING_UNGROUPED_EVENTS; ++i)
             nz |= (_Py_atomic_load_uint8(&interp->monitors.tools[i]) != 0u);
-        // Only publish if instrumentation_version stayed stable across the scan.
+        // Only cache if instrumentation_version stayed stable across the scan.
         if (_Py_atomic_load_uintptr_acquire(&interp->ceval.instrumentation_version) == ver) {
-            atomic_store_explicit(&g_mon_nonzero, nz, memory_order_relaxed);
-            atomic_store_explicit(&g_mon_ver, ver, memory_order_release);
+            t_mon_nonzero = nz;
+            t_mon_ver = ver;
         }
         return nz;
     }
@@ -424,6 +424,17 @@ typedef struct V16HotSlot {
 } V16HotSlot;
 
 _Static_assert(sizeof(V16HotSlot) == 64, "V16HotSlot must fit in one 64-byte cache line");
+_Static_assert(offsetof(V16HotSlot, global_epoch) == 0, "V16HotSlot.global_epoch offset");
+_Static_assert(offsetof(V16HotSlot, expected_epoch) == 8, "V16HotSlot.expected_epoch offset");
+_Static_assert(offsetof(V16HotSlot, fn_epoch) == 16, "V16HotSlot.fn_epoch offset");
+_Static_assert(offsetof(V16HotSlot, func_key) == 24, "V16HotSlot.func_key offset");
+_Static_assert(offsetof(V16HotSlot, entry) == 32, "V16HotSlot.entry offset");
+_Static_assert(offsetof(V16HotSlot, counters) == 40, "V16HotSlot.counters offset");
+_Static_assert(offsetof(V16HotSlot, sig_bits) == 48, "V16HotSlot.sig_bits offset");
+_Static_assert(offsetof(V16HotSlot, ret_tags) == 56, "V16HotSlot.ret_tags offset");
+_Static_assert(offsetof(V16HotSlot, arity) == 58, "V16HotSlot.arity offset");
+_Static_assert(offsetof(V16HotSlot, ret_arity) == 59, "V16HotSlot.ret_arity offset");
+_Static_assert(offsetof(V16HotSlot, has_safepoint) == 60, "V16HotSlot.has_safepoint offset");
 _Static_assert(
     sizeof(_Atomic(uint64_t)) == sizeof(uint64_t) &&
         _Alignof(_Atomic(uint64_t)) == _Alignof(uint64_t),
@@ -619,12 +630,14 @@ uint64_t v16_hot_epoch(void) {
 void v16_hot_put(
     uintptr_t key, uint64_t sig, uint8_t arity, V16JitEntry entry, void *counters,
     uint16_t ret_tags, uint8_t ret_arity, uint8_t has_safepoint,
-    const uint64_t *fn_epoch, uint64_t expected_epoch
+    const uint64_t *fn_epoch, uint64_t expected_epoch, uint64_t expected_global_epoch
 ) {
     V16HotSlot *slot = &g_hot_cache[hot_slot_idx(key, sig, arity)];
-    const uint64_t ge = atomic_load_explicit(&g_hot_epoch, memory_order_acquire);
-    // Publish payload strictly before global_epoch (Release), matching smr_loom invariant.
+    // Publish payload strictly before expected_global_epoch (captured before enabled/pause/deopt
+    // checks so a concurrent disable() bump invalidates this slot cleanly).
+#ifdef Py_GIL_DISABLED
     atomic_store_explicit(&slot->global_epoch, 0u, memory_order_release);
+#endif
     slot->expected_epoch = expected_epoch;
     slot->fn_epoch = (const _Atomic(uint64_t) *)fn_epoch;
     slot->func_key = key;
@@ -635,7 +648,7 @@ void v16_hot_put(
     slot->arity = arity;
     slot->ret_arity = ret_arity;
     slot->has_safepoint = has_safepoint;
-    atomic_store_explicit(&slot->global_epoch, ge, memory_order_release);
+    atomic_store_explicit(&slot->global_epoch, expected_global_epoch, memory_order_release);
 }
 
 uint32_t v16_enter_wide(

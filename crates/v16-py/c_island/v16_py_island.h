@@ -142,7 +142,7 @@ uint64_t v16_hot_epoch(void);
 void v16_hot_put(
     uintptr_t key, uint64_t sig, uint8_t arity, V16JitEntry entry, void *counters,
     uint16_t ret_tags, uint8_t ret_arity, uint8_t has_safepoint,
-    const uint64_t *fn_epoch, uint64_t expected_epoch
+    const uint64_t *fn_epoch, uint64_t expected_epoch, uint64_t expected_global_epoch
 );
 uint32_t v16_enter_fast(
     PyObject *func, PyObject *const *args, size_t nargs, uint64_t raw[8], uint16_t *sig_bits

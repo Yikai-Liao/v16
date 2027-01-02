@@ -337,7 +337,20 @@ struct HotSlotView {
     _padding: [u8; 3],
 }
 
-const _: () = assert!(std::mem::size_of::<HotSlotView>() == 64);
+const _: () = {
+    assert!(std::mem::size_of::<HotSlotView>() == 64);
+    assert!(std::mem::offset_of!(HotSlotView, global_epoch) == 0);
+    assert!(std::mem::offset_of!(HotSlotView, expected_epoch) == 8);
+    assert!(std::mem::offset_of!(HotSlotView, fn_epoch) == 16);
+    assert!(std::mem::offset_of!(HotSlotView, func_key) == 24);
+    assert!(std::mem::offset_of!(HotSlotView, entry) == 32);
+    assert!(std::mem::offset_of!(HotSlotView, counters) == 40);
+    assert!(std::mem::offset_of!(HotSlotView, sig_bits) == 48);
+    assert!(std::mem::offset_of!(HotSlotView, ret_tags) == 56);
+    assert!(std::mem::offset_of!(HotSlotView, arity) == 58);
+    assert!(std::mem::offset_of!(HotSlotView, ret_arity) == 59);
+    assert!(std::mem::offset_of!(HotSlotView, has_safepoint) == 60);
+};
 
 extern "C" fn hot_exec_315t(
     slot_ptr: *const std::ffi::c_void,
@@ -1501,8 +1514,12 @@ fn dispatch_slow(
         return cf.call_orig(island::fn_stock_vectorcall());
     }
     let (key, eng) = (cf.func as usize, engine());
+    // Snapshot global_epoch strictly BEFORE reading disable_depth/enabled/deopt_state so a
+    // concurrent disable()/_enter_disabled()/set_deopt_every() bump invalidates any hot_put.
+    let pre_ge = island::hot_epoch();
     let paused = eng.disable_depth.load(Ordering::Acquire) != 0;
     let enabled = eng.enabled.load(Ordering::Acquire);
+    let no_forced_deopt = (eng.deopt_state.load(Ordering::Acquire) >> 32) == 0;
     let (found, compile_args, orig_vc, restore) = {
         let mut reg = eng.registry.lock();
         if let Some(rec) = reg.get_mut(&key) {
@@ -1606,7 +1623,7 @@ fn dispatch_slow(
         && !explicit
         && nargs <= 32
         && ret_types.len() <= 8
-        && (eng.deopt_state.load(Ordering::Acquire) >> 32) == 0
+        && no_forced_deopt
     {
         let (fn_ep_ptr, pub_epoch, pub_entry, pub_cnt) = pub_h.hot_fields();
         let ret_tags = ret_types.iter().enumerate().fold(0u16, |bits, (i, ty)| {
@@ -1623,6 +1640,7 @@ fn dispatch_slow(
             comp.has_safepoint,
             fn_ep_ptr,
             pub_epoch,
+            pre_ge,
         );
     }
     let (eb_ptr, clean_val) = if comp.has_safepoint {

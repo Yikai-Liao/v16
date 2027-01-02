@@ -221,3 +221,38 @@ fn single_flight_elects_one() {
         assert_eq!(winners.load(Ordering::Acquire), 1);
     });
 }
+
+#[test]
+fn disable_vs_hot_put_ordering() {
+    loom::model(|| {
+        let enabled = Arc::new(loom::sync::atomic::AtomicBool::new(true));
+        let global_epoch = Arc::new(AtomicU64::new(1));
+        let slot_epoch = Arc::new(AtomicU64::new(0));
+        let dis_done = Arc::new(loom::sync::atomic::AtomicBool::new(false));
+        let (e1, g1, s1, d1) = (
+            Arc::clone(&enabled),
+            Arc::clone(&global_epoch),
+            Arc::clone(&slot_epoch),
+            Arc::clone(&dis_done),
+        );
+        // Reader/publisher captures pre_ge strictly BEFORE checking enabled, then publishes pre_ge.
+        let publisher = thread::spawn(move || {
+            let pre_ge = g1.load(Ordering::Acquire);
+            if e1.load(Ordering::Acquire) {
+                s1.store(pre_ge, Ordering::Release);
+            }
+            if d1.load(Ordering::Acquire) {
+                let se = s1.load(Ordering::Acquire);
+                let ge = g1.load(Ordering::Acquire);
+                assert!(se != ge, "published post-disable epoch after disable()");
+            }
+        });
+        let disabler = thread::spawn(move || {
+            enabled.store(false, Ordering::Release);
+            global_epoch.fetch_add(1, Ordering::Release);
+            dis_done.store(true, Ordering::Release);
+        });
+        publisher.join().expect("publisher");
+        disabler.join().expect("disabler");
+    });
+}

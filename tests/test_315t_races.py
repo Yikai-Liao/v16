@@ -361,6 +361,55 @@ class TestFreeThreadedRaces(unittest.TestCase):
             self.assertEqual(narrow(i, 2), i + 7)
         self.assertEqual(_V16.inspect(narrow)["native_ok_returns"], pre_dis + 10)
 
+    def test_mon_toggle_race_315t(self) -> None:
+        """Concurrent sys.monitoring PY_START toggles must never crash or miss recovery."""
+        mon = sys.monitoring
+        tid = mon.OPTIMIZER_ID
+        _V16.enable(warmup=1)
+
+        def target(x: int) -> int:
+            return x * 3 + 1
+
+        for i in range(10):
+            self.assertEqual(target(i), i * 3 + 1)
+        assert_native_witness(self, _V16.inspect(target), min_calls=5, label="mon_target")
+        bar = threading.Barrier(5, timeout=15)
+        errs: list[BaseException] = []
+
+        def worker() -> None:
+            try:
+                bar.wait()
+                for i in range(400):
+                    if target(i) != i * 3 + 1:
+                        raise AssertionError(f"bad result for {i}")
+            except BaseException as exc:  # noqa: BLE001
+                errs.append(exc)
+
+        def toggler() -> None:
+            try:
+                bar.wait()
+                for _ in range(30):
+                    mon.use_tool_id(tid, "v16_race_probe")
+                    try:
+                        mon.set_events(tid, mon.events.PY_START)
+                        mon.set_events(tid, 0)
+                    finally:
+                        mon.free_tool_id(tid)
+            except BaseException as exc:  # noqa: BLE001
+                errs.append(exc)
+
+        ts = [threading.Thread(target=worker) for _ in range(4)] + [threading.Thread(target=toggler)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=30)
+            self.assertFalse(t.is_alive())
+        self.assertEqual(errs, [])
+        pre = _V16.inspect(target)["native_ok_returns"]
+        for i in range(10):
+            self.assertEqual(target(i), i * 3 + 1)
+        self.assertEqual(_V16.inspect(target)["native_ok_returns"], pre + 10)
+
 
 if __name__ == "__main__":
     unittest.main()

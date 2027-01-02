@@ -233,6 +233,7 @@ unsafe extern "C" {
         sp: u8,
         fn_epoch: *const u64,
         expected_epoch: u64,
+        expected_global_epoch: u64,
     );
     fn v16_enter_fast(
         f: *mut PyObj,
@@ -754,6 +755,7 @@ pub fn hot_put(
     safepoint: bool,
     fn_epoch: *const u64,
     expected_epoch: u64,
+    expected_global_epoch: u64,
 ) {
     // SAFETY: Caller publishes a `seize`-managed `PublishedSpec` keeping `entry`, `cnt`, and
     // `fn_epoch` alive until its `retired` flag flips and `g_hot_epoch` bumps past this slot.
@@ -771,6 +773,7 @@ pub fn hot_put(
             u8::from(safepoint),
             fn_epoch,
             expected_epoch,
+            expected_global_epoch,
         );
     }
 }
