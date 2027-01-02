@@ -49,6 +49,44 @@ fn strip_c_comments(src: &str) -> String {
     String::from_utf8(out).expect("valid utf-8")
 }
 
+fn audit_header_macros(path: &Path, raw: &str) {
+    let joined = raw.replace("\\\r\n", " ").replace("\\\n", " ");
+    let clean = strip_c_comments(&joined);
+    for (idx, line) in clean.lines().enumerate() {
+        let s = line.trim_start();
+        let Some(rest) = s.strip_prefix('#') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(after_def) = rest.strip_prefix("define") else {
+            continue;
+        };
+        if !after_def
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_whitespace())
+        {
+            continue;
+        }
+        let body = after_def.trim_start();
+        let is_fn_like = body
+            .split_once('(')
+            .is_some_and(|(name, _)| !name.is_empty() && !name.contains(char::is_whitespace));
+        let has_stmt_expr = body.contains("({") || body.contains('{');
+        let has_code_stmt = is_fn_like
+            && (body.contains(';')
+                || body
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .any(|w| w == "return"));
+        assert!(
+            !has_stmt_expr && !has_code_stmt,
+            "{}:{}: macro code body forbidden in header",
+            path.display(),
+            idx + 1
+        );
+    }
+}
+
 fn audit_header_prototypes(path: &Path, clean: &str) {
     let p = path.display();
     let (mut cur, mut depth, mut count) = (String::new(), 0usize, 0usize);
@@ -70,7 +108,7 @@ fn audit_header_prototypes(path: &Path, clean: &str) {
             match ch {
                 '{' if depth == 0 => {
                     let d = cur.trim();
-                    if !(d.starts_with("extern") && d.contains('"')) {
+                    if d != "extern \"C\"" {
                         assert!(
                             !d.contains('('),
                             "{p}: function body forbidden in header: {d}"
@@ -151,6 +189,7 @@ fn audit_c_island(dir: &Path, allowed_c_name: &str) {
             assert!(!bad_minor, "{p}:{ln}: conditional PY_MINOR_VERSION");
         }
         if is_hdr {
+            audit_header_macros(&path, &raw);
             audit_header_prototypes(&path, &clean);
         }
     }

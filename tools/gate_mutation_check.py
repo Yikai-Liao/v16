@@ -405,6 +405,9 @@ def _check_static_mutations(tmp: Path) -> int:
     # Oversized file must warn non-blockingly (rc == 0, ok == True)
     big = tmp / "static_oversized"
     big_files = dict(CLEAN_FILES)
+    big_ratchet = json.loads(json.dumps(CLEAN_RATCHET))
+    big_ratchet["module_caps"].update({"v16-codepool": 50, "v16-macros": 50, "v16-ir": 100, "v16-codegen": 100, "v16-py/rust": 650, "v16-py/c_island": 50})
+    big_files["bench/ratchet.json"] = json.dumps(big_ratchet, indent=2) + "\n"
     big_files["crates/v16-py/src/big.rs"] = "// SPDX-License-Identifier: MIT\n" + "pub fn x() {}\n" * 620
     _write_tree(big, big_files)
     rc, rep = _run_guard_root(big)
@@ -668,7 +671,32 @@ def _check_static_mutations(tmp: Path) -> int:
         (
             "c-island-header-body",
             "c-island[header-body]",
-            {"crates/v16-py/c_island/v16_py_island.h": "static inline int v16_x(void) { return 0; }\n", "crates/v16-py/c_island/py315.c": "int v16_y(void) { return 0; }\n"},
+            {"crates/v16-py/c_island/v16_py_island.h": "static inline int v16_x(void) { return 0; }\n", "crates/v16-py/c_island/py315.c": "int v16_y(void) { return _Py_X(); }\n"},
+        ),
+        (
+            "c-island-extern-c-body",
+            "c-island[header-body]",
+            {"crates/v16-py/c_island/v16_py_island.h": 'extern "C" int v16_sneaky(void) { return 0; }\n', "crates/v16-py/c_island/py315.c": "int v16_y(void) { return _Py_X(); }\n"},
+        ),
+        (
+            "c-island-macro-stmt-expr",
+            "c-island[header-body]",
+            {"crates/v16-py/c_island/v16_py_island.h": "#define V16_MAC(x) ({ int y = (x); y + 1; })\n", "crates/v16-py/c_island/py315.c": "int v16_y(void) { return _Py_X(); }\n"},
+        ),
+        (
+            "c-island-static-public-api",
+            "c-island[public-api-in-c]",
+            {"crates/v16-py/c_island/v16_py_island.h": "int v16_y(void);\n", "crates/v16-py/c_island/py315.c": "static int sneaky_pub(void *x) { return PyList_Size(x); }\nint v16_y(void) { return _Py_X(); }\n"},
+        ),
+        (
+            "c-island-literal-spoof",
+            "c-island[public-api-in-c]",
+            {"crates/v16-py/c_island/v16_py_island.h": "int v16_y(void);\n", "crates/v16-py/c_island/py315.c": 'int v16_y(void *x) { (void)"_Py"; return PyList_Size(x); }\n'},
+        ),
+        (
+            "c-island-brace-desync",
+            "c-island[public-api-in-c]",
+            {"crates/v16-py/c_island/v16_py_island.h": "int v16_y(void);\n", "crates/v16-py/c_island/py315.c": "int v16_d(void) { char c = '{'; (void)c; return _Py_X(); }\nint v16_y(void *x) { return PyList_Size(x); }\n"},
         ),
     ]
     for name, expected, overrides in static_cases:
@@ -1636,7 +1664,15 @@ def _check_approvals(tmp: Path) -> int:
         (0, None, "invalid JSON"),
     ):
         payload = json.dumps(response) if response is not None else "not JSON"
-        _write_tree(repo, {"tools/repo_guard.py": f"print({payload!r})\nraise SystemExit({rc})\n"})
+        stub_src = (
+            "import sys\n"
+            "if '--measure-git-sloc' in sys.argv:\n"
+            "    print('{}')\n"
+            "    raise SystemExit(0)\n"
+            f"print({payload!r})\n"
+            f"raise SystemExit({rc})\n"
+        )
+        _write_tree(repo, {"tools/repo_guard.py": stub_src})
         _git(repo, "commit", "-qam", "test: simulate BASE response")
         stub = _git(repo, "rev-parse", "HEAD")
         check_adapters(tmp, repo, stub, stub, approved=True, veto=reason)
@@ -2114,6 +2150,18 @@ def _check_sloc_council(tmp: Path) -> int:
             "[ratchet]",
         ),
         (
+            "sloc-council-non-ancestor-base-sha-rejected",
+            ratchet({"sloc_council": grant(base_sha="deadbeefdead")}),
+            "approved",
+            "[ratchet]",
+        ),
+        (
+            "sloc-council-c-island-grant-rejected",
+            ratchet({"sloc_council": grant(changes={"v16-py/c_island": {"from": 100, "to": 120}})}),
+            "approved",
+            "[ratchet]",
+        ),
+        (
             "sloc-council-single-family-rejected",
             ratchet(
                 {
@@ -2244,16 +2292,61 @@ def _check_sloc_council(tmp: Path) -> int:
             "c-island-header-body-diff-rejected",
             {
                 "crates/v16-py/c_island/v16_py_island.h": "static inline int v16_x(void) { return 0; }\n",
-                "crates/v16-py/c_island/py315.c": "int v16_y(void) { return 0; }\n",
+                "crates/v16-py/c_island/py315.c": "int v16_y(void) { return _Py_X(); }\n",
             },
             "approved",
             "c-island[header-body]",
         ),
         (
+            "c-island-extern-c-body-diff-rejected",
+            {
+                "crates/v16-py/c_island/v16_py_island.h": 'extern "C" int v16_sneaky(void) { return 0; }\n',
+                "crates/v16-py/c_island/py315.c": "int v16_y(void) { return _Py_X(); }\n",
+            },
+            "approved",
+            "c-island[header-body]",
+        ),
+        (
+            "c-island-macro-body-diff-rejected",
+            {
+                "crates/v16-py/c_island/v16_py_island.h": "#define V16_MAC(x) ({ int y = (x); y + 1; })\n",
+                "crates/v16-py/c_island/py315.c": "int v16_y(void) { return _Py_X(); }\n",
+            },
+            "approved",
+            "c-island[header-body]",
+        ),
+        (
+            "c-island-static-pub-diff-rejected",
+            {
+                "crates/v16-py/c_island/v16_py_island.h": "int v16_y(void);\n",
+                "crates/v16-py/c_island/py315.c": "static int sneaky_pub(void *x) { return PyList_Size(x); }\nint v16_y(void) { return _Py_X(); }\n",
+            },
+            "approved",
+            "c-island[public-api-in-c]",
+        ),
+        (
+            "c-island-literal-spoof-diff-rejected",
+            {
+                "crates/v16-py/c_island/v16_py_island.h": "int v16_y(void);\n",
+                "crates/v16-py/c_island/py315.c": 'int v16_y(void *x) { (void)"_Py"; return PyList_Size(x); }\n',
+            },
+            "approved",
+            "c-island[public-api-in-c]",
+        ),
+        (
+            "c-island-brace-desync-diff-rejected",
+            {
+                "crates/v16-py/c_island/v16_py_island.h": "int v16_y(void);\n",
+                "crates/v16-py/c_island/py315.c": "int v16_d(void) { char c = '{'; (void)c; return _Py_X(); }\nint v16_y(void *x) { return PyList_Size(x); }\n",
+            },
+            "approved",
+            "c-island[public-api-in-c]",
+        ),
+        (
             "c-island-over-cap-diff-rejected",
             {
                 "crates/v16-py/c_island/v16_py_island.h": "int v16_x(void);\n",
-                "crates/v16-py/c_island/py315.c": "".join(f"int f{i}(void) {{ return {i}; }}\n" for i in range(105)),
+                "crates/v16-py/c_island/py315.c": "".join(f"int f{i}(void) {{ return _Py_{i}(); }}\n" for i in range(105)),
             },
             "approved",
             "[ratchet]",
@@ -2345,6 +2438,44 @@ def _check_sloc_council(tmp: Path) -> int:
         print(f"PASS [{s2_name}] -> {want_tag or 'allowed'}")
         passed += 1
 
+    # End-to-end bench-governance-guard.yml run on a real non-c_island over-cap consumer PR (410 > 350).
+    _git(repo, "checkout", "-q", "-B", "consumer-over-410", grant_base)
+    _write_tree(
+        repo,
+        {
+            "crates/v16-py/src/lib.rs": "// SPDX-License-Identifier: MIT\n"
+            + "".join(f"pub const C{i}: u32 = {i};\n" for i in range(410))
+        },
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: consumer PR 410 lines in v16-py/rust")
+    consumer_410 = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/pull/42/head", consumer_410)
+    with tempfile.TemporaryDirectory(dir=tmp) as scratch:
+        rc_no, out_no = _run_workflow(
+            repo, grant_base, consumer_410, Path(scratch),
+            action="opened", label="", live=False, pr_number=42, live_labels_list=[],
+        )
+    if rc_no == 0 or "[sloc-grant]" not in out_no:
+        raise AssertionError(f"MISS [stage2-wf-non-c-island-missing-label]: rc={rc_no} out={out_no}")
+    with tempfile.TemporaryDirectory(dir=tmp) as scratch:
+        rc_ok, out_ok = _run_workflow(
+            repo, grant_base, consumer_410, Path(scratch),
+            action="labeled", label=OUTCOME_LABEL, live=False, pr_number=42, live_labels_list=[OUTCOME_LABEL],
+        )
+    if rc_ok != 0:
+        raise AssertionError(f"FALSE POSITIVE [stage2-wf-non-c-island-approved]: rc={rc_ok} out={out_ok}")
+    with tempfile.TemporaryDirectory(dir=tmp) as scratch:
+        _git(repo, "update-ref", "refs/pull/99/head", consumer_410)
+        rc_pr99, out_pr99 = _run_workflow(
+            repo, grant_base, consumer_410, Path(scratch),
+            action="labeled", label=OUTCOME_LABEL, live=False, pr_number=99, live_labels_list=[OUTCOME_LABEL],
+        )
+    if rc_pr99 == 0 or "[sloc-grant]" not in out_pr99:
+        raise AssertionError(f"MISS [stage2-wf-wrong-pr-blocked]: rc={rc_pr99} out={out_pr99}")
+    print("PASS [stage2-wf-non-c-island-end-to-end] -> missing/wrong-pr blocked; PR#42 w/ label allowed")
+    passed += 1
+
     # Verify synchronize revokes council-outcome-audited in real bench-governance-guard.yml.
     _git(repo, "update-ref", "refs/pull/1/head", consumer_head)
     with tempfile.TemporaryDirectory(dir=tmp) as scratch:
@@ -2358,31 +2489,47 @@ def _check_sloc_council(tmp: Path) -> int:
     print("PASS [stage2-synchronize-revokes-outcome-label] -> revoked")
     passed += 1
 
-    # Settlement tests (Grant -> null, burning unused slack).
-    def settle_doc(cap_val: int, actual_val: int, **st_over: object) -> dict[str, str]:
+    # Settlement tests (Grant -> null, verifying actual_sloc against git-measured merged_sha).
+    _git(repo, "checkout", "-q", "-B", "consumer-under-340", grant_base)
+    _write_tree(
+        repo,
+        {
+            "crates/v16-py/src/lib.rs": "// SPDX-License-Identifier: MIT\n"
+            + "".join(f"pub const U{i}: u32 = {i};\n" for i in range(340))
+        },
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: consumer PR 340 lines in v16-py/rust")
+    consumer_340 = _git(repo, "rev-parse", "HEAD")
+
+    def settle_doc(
+        cap_val: int, actual_val: int, msha: str, **st_over: object
+    ) -> dict[str, str]:
         st: dict[str, object] = {
             "consumer_pr": 42,
-            "merged_sha": consumer_head[:12],
+            "merged_sha": msha[:12],
             "actual_sloc": {"v16-py/rust": actual_val},
             "outcome_receipts": [{"metric": "tier2_geomean", "actual": "1.24x", "evidence": "ci-report"}],
         }
         st.update(st_over)
         return ratchet({"sloc_council": None, "settlement": st}, caps_delta={"v16-py/rust": cap_val})
 
-    for st_name, edits, approval, want_tag in (
-        ("settlement-burns-slack-ok", settle_doc(410, 410), "approved", None),
-        ("settlement-keeps-slack-rejected", settle_doc(450, 410), "approved", "[ratchet]"),
-        ("settlement-below-from-keeps-from-ok", settle_doc(350, 340), "approved", None),
-        ("settlement-wrong-pr-rejected", settle_doc(410, 410, consumer_pr=7), "approved", "[ratchet]"),
-        ("settlement-missing-receipt-rejected", settle_doc(410, 410, outcome_receipts=[]), "approved", "[ratchet]"),
-        ("settlement-unapproved-rejected", settle_doc(410, 410), "unapproved", "[ratchet]"),
+    for st_name, s_base, edits, approval, want_tag in (
+        ("settlement-burns-slack-ok", consumer_410, settle_doc(410, 410, consumer_410), "approved", None),
+        ("settlement-inflated-actual-rejected", consumer_410, settle_doc(440, 440, consumer_410), "approved", "[ratchet]"),
+        ("settlement-keeps-slack-rejected", consumer_410, settle_doc(450, 410, consumer_410), "approved", "[ratchet]"),
+        ("settlement-below-from-keeps-from-ok", consumer_340, settle_doc(350, 340, consumer_340), "approved", None),
+        ("settlement-non-ancestor-rejected", grant_base, settle_doc(410, 410, consumer_410), "approved", "[ratchet]"),
+        ("settlement-wrong-pr-rejected", consumer_410, settle_doc(410, 410, consumer_410, consumer_pr=7), "approved", "[ratchet]"),
+        ("settlement-missing-receipt-rejected", consumer_410, settle_doc(410, 410, consumer_410, outcome_receipts=[]), "approved", "[ratchet]"),
+        ("settlement-unapproved-rejected", consumer_410, settle_doc(410, 410, consumer_410), "unapproved", "[ratchet]"),
     ):
-        _git(repo, "checkout", "-q", "-B", st_name, grant_base)
+        _git(repo, "checkout", "-q", "-B", st_name, s_base)
         _write_tree(repo, edits)
         _git(repo, "add", "-A")
         _git(repo, "commit", "-qm", f"test: {st_name}")
         st_head = _git(repo, "rev-parse", "HEAD")
-        rc, rep = _run_guard_diff(repo, grant_base, st_head, approval=approval)
+        rc, rep = _run_guard_diff(repo, s_base, st_head, approval=approval)
         if want_tag is None:
             if rc != 0 or not rep.get("ok"):
                 raise AssertionError(f"FALSE POSITIVE [{st_name}]: rc={rc} rep={rep}")

@@ -113,6 +113,48 @@ CORE_MODULES = (
 )
 ALL_MODULES = CORE_MODULES + ("stdlib_math",)
 ALLOWED_C_ISLAND_FILES = frozenset({"v16_py_island.h", "py315.c"})
+GRANDFATHERED_PUBLIC_C_HELPERS = frozenset({
+    "append_dict_values",
+    "box_deopt_slot",
+    "box_hot_scalar",
+    "box_hot_tuple",
+    "current_tstate",
+    "dict_watcher_trampoline",
+    "func_watcher_trampoline",
+    "hot_slot_idx",
+    "map_binop",
+    "set_op",
+    "trampoline_wide",
+    "unbox_bigint_slow",
+    "v16_abi_layout_hash",
+    "v16_classify_builtin",
+    "v16_collect_live_functions",
+    "v16_dict_key_ascii",
+    "v16_enter_fast",
+    "v16_fn_set_vectorcall",
+    "v16_fn_stock_vectorcall",
+    "v16_hot_bump",
+    "v16_hot_epoch",
+    "v16_hot_init",
+    "v16_register_watchers",
+    "v16_unbox_scalar",
+    "v16_watch_dict",
+    "vectorcall_trampoline",
+})
+_C_INTERNAL_MARKERS = (
+    "_Py",
+    "->ob_",
+    "->ma_",
+    "->co_",
+    "->func_",
+    "->vectorcall",
+    "->eval_breaker",
+    "->instr_ptr",
+    "->interp",
+    "->m_ml",
+    "DK_",
+    "PY_GIL_DISABLED",
+)
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 _OUTCOME_KEYS = frozenset({"metric", "target", "witness"})
 
@@ -190,7 +232,7 @@ def compute_sloc(root: str, files: list[str], policy: dict, cache: dict[str, str
         {"files": 0, "code": 0, "total": 0},
         {},
     )
-    excl_core, excl_std = 0, 0
+    excl_core, excl_std, c_island_code = 0, 0, 0
     parse_errs: list[str] = []
     for rel in files:
         if e_re and e_re.match(rel):
@@ -219,6 +261,8 @@ def compute_sloc(root: str, files: list[str], policy: dict, cache: dict[str, str
             continue
         if ic:
             excl_core += excl
+            if rel.startswith("crates/v16-py/c_island/"):
+                c_island_code += code
         dst = ([tot] + [by_sub[k] for k, rx in s_res.items() if rx and rx.match(rel)]) if ic else []
         if ir:
             cr = rel.split("/")[1] if rel.startswith("crates/") and "/" in rel[7:] else "root"
@@ -237,6 +281,7 @@ def compute_sloc(root: str, files: list[str], policy: dict, cache: dict[str, str
         "subsystems": by_sub,
         "excluded_test_code": excl_core,
         "excluded_stdlib_test_code": excl_std,
+        "c_island_code": c_island_code,
         "parse_errors": parse_errs,
         "rust_cfg_test_authority": "crates/v16-macros/tests/governance.rs" if has_gov_rs else None,
     }
@@ -260,9 +305,60 @@ def _nonempty_str_or_list(val: object) -> bool:
     )
 
 
+def _strip_c_comments_and_literals(src: str) -> str:
+    out: list[str] = []
+    i, n = 0, len(src)
+    while i < n:
+        c = src[i]
+        if src[i : i + 2] == "//":
+            j = src.find("\n", i)
+            i = n if j < 0 else j
+        elif src[i : i + 2] == "/*":
+            j = src.find("*/", i + 2)
+            seg = src[i:] if j < 0 else src[i:j]
+            out.append(" " + "\n" * seg.count("\n"))
+            i = n if j < 0 else j + 2
+        elif c in ('"', "'"):
+            q = c
+            out.append(q)
+            i += 1
+            while i < n and src[i] != q:
+                if src[i] == "\\" and i + 1 < n:
+                    if src[i + 1] == "\n":
+                        out.append("\n")
+                    i += 2
+                else:
+                    if src[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            if i < n:
+                out.append(q)
+                i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
 def _audit_c_island_header_bodies(src: str, rel: str) -> list[str]:
-    clean = _strip_comments(src.replace("\\\r\n", "").replace("\\\n", ""))
+    joined = src.replace("\\\r\n", " ").replace("\\\n", " ")
+    clean = _strip_c_comments_and_literals(joined)
     errs: list[str] = []
+    for idx, line in enumerate(clean.splitlines(), 1):
+        s = line.lstrip()
+        if not s.startswith("#"):
+            continue
+        rest = s[1:].lstrip()
+        if not rest.startswith("define") or len(rest) == 6 or not rest[6].isspace():
+            continue
+        body = rest[6:].lstrip()
+        is_fn_like = "(" in body and not any(ch.isspace() for ch in body.split("(", 1)[0])
+        has_stmt_expr = "({" in body or "{" in body
+        has_code_stmt = is_fn_like and (
+            ";" in body or bool(re.search(r"\breturn\b", body))
+        )
+        if has_stmt_expr or has_code_stmt:
+            errs.append(f"c-island[header-body]: {rel}:{idx}: macro code body forbidden in header")
     cur: list[str] = []
     depth = 0
     for line in clean.splitlines():
@@ -272,8 +368,14 @@ def _audit_c_island_header_bodies(src: str, rel: str) -> list[str]:
             if ch == "{":
                 if depth == 0:
                     decl = "".join(cur).strip()
-                    if not (decl.startswith("extern") and '"' in decl) and "(" in decl:
-                        errs.append(f"c-island[header-body]: {rel}: function body forbidden in header")
+                    if decl != 'extern ""':
+                        if "(" in decl:
+                            errs.append(
+                                f"c-island[header-body]: {rel}: function body forbidden in header: {decl}"
+                            )
+                        depth = 1
+                    cur.clear()
+                    continue
                 depth += 1
                 cur.clear()
             elif ch == "}":
@@ -284,6 +386,43 @@ def _audit_c_island_header_bodies(src: str, rel: str) -> list[str]:
                 cur.clear()
             elif depth == 0:
                 cur.append(ch)
+    return errs
+
+
+def _audit_public_c_helpers(src: str, rel: str) -> list[str]:
+    raw = _strip_c_comments_and_literals(src.replace("\\\r\n", "").replace("\\\n", ""))
+    clean = "\n".join("" if ln.lstrip().startswith("#") else ln for ln in raw.splitlines())
+    errs: list[str] = []
+    i, depth, stmt_start, n = 0, 0, 0, len(clean)
+    while i < n:
+        ch = clean[i]
+        if ch == "{":
+            if depth == 0:
+                hdr = clean[stmt_start:i].strip()
+                j, bd = i + 1, 1
+                while j < n and bd > 0:
+                    if clean[j] == "{":
+                        bd += 1
+                    elif clean[j] == "}":
+                        bd -= 1
+                    j += 1
+                if "(" in hdr and "=" not in hdr.split("(", 1)[0] and not hdr.lstrip().startswith("typedef"):
+                    toks = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", hdr.split("(", 1)[0])
+                    if toks:
+                        name = toks[-1]
+                        body = clean[i + 1 : max(i + 1, j - 1)]
+                        if not any(m in body for m in _C_INTERNAL_MARKERS) and name not in GRANDFATHERED_PUBLIC_C_HELPERS:
+                            errs.append(
+                                f"c-island[public-api-in-c]: {rel}: `{name}` uses only public API; implement in Rust via pyo3-ffi"
+                            )
+                i = stmt_start = j
+                continue
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+        elif ch == ";" and depth == 0:
+            stmt_start = i + 1
+        i += 1
     return errs
 
 
@@ -316,9 +455,12 @@ def check_c_island_layout(root: str) -> list[str]:
                 )
                 continue
             seen.add(entry)
+            with open(full, encoding="utf-8", errors="replace") as f:
+                src = f.read()
             if entry == "v16_py_island.h":
-                with open(full, encoding="utf-8", errors="replace") as f:
-                    errs.extend(_audit_c_island_header_bodies(f.read(), rel))
+                errs.extend(_audit_c_island_header_bodies(src, rel))
+            else:
+                errs.extend(_audit_public_c_helpers(src, rel))
         for req in sorted(ALLOWED_C_ISLAND_FILES - seen):
             errs.append(f"c-island[whitelist]: missing required file {rel_dir}/{req}")
     return errs
@@ -368,11 +510,109 @@ def _audit_c_island_tree(git_dir: str, rev: str) -> tuple[list[str], int | None]
         c_lines += sum(1 for ln in _strip_comments(src).splitlines() if ln.strip())
         if fname == "v16_py_island.h":
             errs.extend(_audit_c_island_header_bodies(src, rel))
+        else:
+            errs.extend(_audit_public_c_helpers(src, rel))
     if found_v16_py:
         for req in sorted(ALLOWED_C_ISLAND_FILES - seen):
             errs.append(f"c-island[whitelist]: missing required file crates/v16-py/c_island/{req}")
         return errs, c_lines
     return errs, None
+
+
+def _is_git_ancestor(git_dir: str, anc: str, desc: str) -> bool:
+    import subprocess
+
+    proc = subprocess.run(
+        ["git", "-C", git_dir, "merge-base", "--is-ancestor", anc, desc],
+        capture_output=True,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def _rust_prod_code_lines(src: str, rel: str) -> tuple[int, str | None]:
+    clean, nocmt, unclosed = _lex_rust_checked(src)
+    if unclosed is not None:
+        return 0, f"anti-magic[sloc-parse] {rel}: {unclosed}"
+    lines = nocmt.splitlines()
+    excl_lines: set[int] = set()
+    attrs = list(_iter_rust_attrs(clean, inner=False))
+    for idx_a, (start, end, _bs, _be, body) in enumerate(attrs):
+        if body.replace(" ", "").replace("\t", "").replace("\n", "") != "cfg(test)":
+            continue
+        # Only exclude when every contiguous sibling outer attr is inert (doc/allow/cfg(test)).
+        pos = end
+        group_start = start
+        ok_inert = True
+        j = idx_a - 1
+        while j >= 0 and not clean[attrs[j][1] : start if j == idx_a - 1 else attrs[j + 1][0]].strip():
+            sib = attrs[j][4].strip()
+            if not (sib == "cfg(test)" or sib.startswith(("doc", "allow("))):
+                ok_inert = False
+                break
+            group_start = attrs[j][0]
+            j -= 1
+        k = idx_a + 1
+        while k < len(attrs) and not clean[pos : attrs[k][0]].strip():
+            sib = attrs[k][4].strip()
+            if not (sib == "cfg(test)" or sib.startswith(("doc", "allow("))):
+                ok_inert = False
+                break
+            pos = attrs[k][1]
+            k += 1
+        if not ok_inert:
+            continue
+        while pos < len(clean) and clean[pos].isspace():
+            pos += 1
+        kw = clean[pos : pos + 64]
+        if kw.startswith(("mod ", "pub mod ", "pub(crate) mod ", "pub(super) mod ")):
+            bopen = clean.find("{", pos)
+            semi = clean.find(";", pos)
+            if bopen != -1 and (semi == -1 or bopen < semi):
+                bclose = _rust_brace_close(clean, bopen)
+                if bclose != -1:
+                    ln_s = clean.count("\n", 0, group_start) + 1
+                    ln_e = clean.count("\n", 0, bclose) + 1
+                    excl_lines.update(range(ln_s, ln_e + 1))
+    return sum(1 for ln_no, ln in enumerate(lines, 1) if ln_no not in excl_lines and ln.strip()), None
+
+
+def _measure_module_sloc_from_git(git_dir: str, rev: str) -> tuple[dict[str, int], list[str]]:
+    import subprocess
+
+    proc = subprocess.run(
+        ["git", "-C", git_dir, "ls-tree", "-r", "-z", rev, "--", "crates"],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return {}, [f"[ratchet] git ls-tree failed for {rev[:12]}"]
+    mods = {m: 0 for m in ALL_MODULES}
+    errs: list[str] = []
+    for rec in proc.stdout.split(b"\0"):
+        if not rec:
+            continue
+        _meta, raw_path = rec.split(b"\t", 1)
+        rel = raw_path.decode("utf-8", "replace")
+        parts = rel.split("/")
+        if len(parts) < 4 or parts[0] != "crates":
+            continue
+        cname = parts[1]
+        if parts[2] == "src" and rel.endswith(".rs"):
+            count, err = _rust_prod_code_lines(_git_show(git_dir, rev, rel), rel)
+            if err is not None:
+                errs.append(err)
+                continue
+            if rel.endswith("/stdlib_math.rs") or "/src/stdlib/" in rel:
+                mods["stdlib_math"] += count
+            else:
+                key = "v16-py/rust" if cname == "v16-py" else cname
+                if key in mods:
+                    mods[key] += count
+        elif cname == "v16-py" and parts[2] == "c_island" and len(parts) == 4 and parts[3] in ALLOWED_C_ISLAND_FILES:
+            src = _git_show(git_dir, rev, rel)
+            mods["v16-py/c_island"] += sum(1 for ln in _strip_comments(src).splitlines() if ln.strip())
+    return mods, errs
 
 
 def _validate_module_caps(caps: object, label: str = "module_caps") -> tuple[dict[str, int] | None, str | None]:
@@ -422,6 +662,8 @@ def _validate_sloc_grant(
     *,
     non_gov_paths: list[str],
     paths_approved: bool,
+    git_dir: str | None = None,
+    mb: str | None = None,
 ) -> str | None:
     if non_gov_paths:
         return f"mixed with non-governance path(s): {non_gov_paths[0]}"
@@ -435,12 +677,16 @@ def _validate_sloc_grant(
     base_sha = grant.get("base_sha")
     if not isinstance(base_sha, str) or not _HEX_SHA_RE.fullmatch(base_sha):
         return f"sloc_council base_sha {base_sha!r} must be lowercase hex SHA"
+    if git_dir is not None and mb is not None and not _is_git_ancestor(git_dir, base_sha, mb):
+        return f"sloc_council base_sha {base_sha!r} is not an ancestor of merge-base {mb[:12]}"
     changes = grant.get("changes")
     if not isinstance(changes, dict) or not changes:
         return "sloc_council changes must be a non-empty object"
     for mod, ch in changes.items():
         if mod not in ALL_MODULES:
             return f"sloc_council unknown module {mod!r}"
+        if mod == "v16-py/c_island":
+            return "sloc_council cannot raise v16-py/c_island (locked +0)"
         if not isinstance(ch, dict) or set(ch.keys()) != {"from", "to"}:
             return f"sloc_council changes[{mod}] must have exact keys {{from, to}}"
         c_from, c_to = ch["from"], ch["to"]
@@ -499,6 +745,8 @@ def _validate_grant_settlement(
     *,
     non_gov_paths: list[str],
     paths_approved: bool,
+    git_dir: str | None = None,
+    mb: str | None = None,
 ) -> str | None:
     if non_gov_paths:
         return f"settlement mixed with non-governance path(s): {non_gov_paths[0]}"
@@ -514,6 +762,13 @@ def _validate_grant_settlement(
     msha = st.get("merged_sha")
     if not isinstance(msha, str) or not _HEX_SHA_RE.fullmatch(msha):
         return f"settlement merged_sha {msha!r} must be lowercase hex SHA"
+    measured: dict[str, int] | None = None
+    if git_dir is not None and mb is not None:
+        if not _is_git_ancestor(git_dir, msha, mb):
+            return f"settlement merged_sha {msha!r} is not an ancestor of merge-base {mb[:12]}"
+        measured, m_errs = _measure_module_sloc_from_git(git_dir, msha)
+        if m_errs:
+            return f"settlement could not measure merged_sha {msha!r}: {m_errs[0]}"
     changes = grant.get("changes", {})
     actual = st.get("actual_sloc")
     if not isinstance(actual, dict) or set(actual.keys()) != set(changes.keys()):
@@ -522,7 +777,11 @@ def _validate_grant_settlement(
         act = actual[mod]
         if not _is_exact_int(act) or act < 0 or act > ch["to"]:
             return f"settlement actual_sloc[{mod}] {act!r} out of range [0, {ch['to']}]"
-        want_cap = max(ch["from"], act)
+        if measured is not None and act != measured[mod]:
+            return (
+                f"settlement actual_sloc[{mod}] {act} != git-measured {measured[mod]} at {msha[:12]}"
+            )
+        want_cap = max(ch["from"], measured[mod] if measured is not None else act)
         if nj_caps[mod] != want_cap:
             return f"settlement module_caps[{mod}] {nj_caps[mod]} != max(from, actual) {want_cap} (unused slack not burned)"
     for mod in ALL_MODULES:
@@ -587,12 +846,14 @@ def check_core_sloc_ceiling(sloc: dict, ratchet: dict) -> list[str]:
         caps, err = _validate_module_caps(ratchet.get("module_caps"))
         if err is None and caps is not None and not syn_auth:
             crates = sloc.get("rust_sloc", {}).get("crates", {})
+            c_island_code = int(sloc.get("c_island_code", 0))
             checks = {
                 "v16-codepool": int(crates.get("v16-codepool", {}).get("code", 0)),
                 "v16-macros": int(crates.get("v16-macros", {}).get("code", 0)),
                 "v16-ir": int(crates.get("v16-ir", {}).get("code", 0)),
                 "v16-codegen": int(crates.get("v16-codegen", {}).get("code", 0)),
-                "v16-py/rust": int(sloc.get("subsystems", {}).get("py", {}).get("code", 0)),
+                "v16-py/rust": int(sloc.get("rust_py_code", crates.get("v16-py", {}).get("code", 0) - c_island_code)),
+                "v16-py/c_island": c_island_code,
                 "stdlib_math": int(sloc.get("stdlib_sloc", {}).get("code", 0)),
             }
             for mod, used in checks.items():
@@ -2070,6 +2331,7 @@ def check_diff(
         return tomllib.loads(show(rev, rel))
 
     v: list[str] = []
+    valid_settlement = False
     trusted_globs, trust_errs = _load_base_trusted_globs(git_dir, base)
     v.extend(trust_errs)
     trusted_re = _globs(trusted_globs)
@@ -2263,16 +2525,30 @@ def check_diff(
                                         f"{o_caps[mod]}->{n_caps[mod]}"
                                     )
                             reason = _validate_sloc_grant(
-                                n_grant, o_caps, non_gov_paths=non_gov_p, paths_approved=paths_approved
+                                n_grant,
+                                o_caps,
+                                non_gov_paths=non_gov_p,
+                                paths_approved=paths_approved,
+                                git_dir=git_dir,
+                                mb=mb,
                             )
                             if reason is not None:
                                 v.append(f"[ratchet] invalid Stage-1 sloc_council Grant ({reason})")
                         elif isinstance(o_grant, dict) and n_grant is None:
                             reason = _validate_grant_settlement(
-                                o_caps, nj, n_caps, o_grant, non_gov_paths=non_gov_p, paths_approved=paths_approved
+                                o_caps,
+                                nj,
+                                n_caps,
+                                o_grant,
+                                non_gov_paths=non_gov_p,
+                                paths_approved=paths_approved,
+                                git_dir=git_dir,
+                                mb=mb,
                             )
                             if reason is not None:
                                 v.append(f"[ratchet] invalid Grant settlement ({reason})")
+                            else:
+                                valid_settlement = True
                         elif isinstance(o_grant, dict) and isinstance(n_grant, dict):
                             if n_grant != o_grant:
                                 v.append("[ratchet] cannot mutate active sloc_council Grant in place")
@@ -2361,10 +2637,18 @@ def check_diff(
         base_ratchet = json.loads(show(mb, "bench/ratchet.json"))
     except (json.JSONDecodeError, ValueError):
         base_ratchet = {}
-    if isinstance(base_ratchet, dict) and base_ratchet.get("schema") == "v16.ratchet.v2":
+    if (
+        not valid_settlement
+        and isinstance(base_ratchet, dict)
+        and base_ratchet.get("schema") == "v16.ratchet.v2"
+    ):
         b_caps, b_err = _validate_module_caps(base_ratchet.get("module_caps"), "base module_caps")
         if b_err is None and b_caps is not None:
-            measured: dict[str, int] = dict(head_module_sloc or {})
+            if head_module_sloc is not None:
+                measured = dict(head_module_sloc)
+            else:
+                measured, m_errs = _measure_module_sloc_from_git(git_dir, head)
+                v.extend(m_errs)
             if git_c_lines is not None and "v16-py/c_island" not in measured:
                 measured["v16-py/c_island"] = git_c_lines
             if measured:
@@ -2482,7 +2766,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             opts[av[i]] = av[i + 1]
             i += 2
-        elif av[i] in ("--sloc", "--check-diff", "--check-test-diff", "--classify-diff", "--json"):
+        elif av[i] in ("--sloc", "--measure-git-sloc", "--check-diff", "--check-test-diff", "--classify-diff", "--json"):
             flags.add(av[i])
             i += 1
         else:
@@ -2493,7 +2777,7 @@ def main(argv: list[str] | None = None) -> int:
     if approval is not None and (
         approval not in ("approved", "unapproved")
         or not flags & {"--check-diff", "--check-test-diff"}
-        or flags & {"--classify-diff", "--sloc"}
+        or flags & {"--classify-diff", "--sloc", "--measure-git-sloc"}
     ):
         sys.stderr.write("ERROR: --trusted-governance approved|unapproved requires a diff check\n")
         return 2
@@ -2501,6 +2785,7 @@ def main(argv: list[str] | None = None) -> int:
     if outcome_approval is not None and (
         outcome_approval not in ("approved", "unapproved")
         or not flags & {"--check-diff", "--check-test-diff"}
+        or flags & {"--classify-diff", "--sloc", "--measure-git-sloc"}
     ):
         sys.stderr.write("ERROR: --council-outcome approved|unapproved requires a diff check\n")
         return 2
@@ -2511,6 +2796,16 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError:
             sys.stderr.write("ERROR: --pr-number must be an integer\n")
             return 2
+    if "--measure-git-sloc" in flags:
+        import json
+
+        mods, m_errs = _measure_module_sloc_from_git(gdir, opts["--head"])
+        if m_errs:
+            for e in m_errs:
+                sys.stderr.write(f"ERROR: {e}\n")
+            return 1
+        print(json.dumps(mods, indent=2))
+        return 0
     if flags & {"--classify-diff", "--check-diff", "--check-test-diff"}:
         import json
         if not opts["--base"]:

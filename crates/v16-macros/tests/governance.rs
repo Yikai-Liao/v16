@@ -1584,9 +1584,22 @@ const ALL_MODULES: &[&str] = &[
     "stdlib_math",
 ];
 const ALLOWED_C_ISLAND: &[&str] = &["v16_py_island.h", "py315.c"];
-// Strictly monotonic allowlist of existing py315.c helpers without direct `_Py`/`->` tokens
-// in their own body (hot-cache/trampoline wrappers + public-API helpers awaiting P1-C Rust migration).
+// Strictly monotonic allowlist of existing py315.c functions without direct `_Py`/`->` tokens
+// in their own body (static helpers + hot-cache/public-API wrappers awaiting P1-C Rust migration).
 const GRANDFATHERED_PUBLIC_C_HELPERS: &[&str] = &[
+    "append_dict_values",
+    "box_deopt_slot",
+    "box_hot_scalar",
+    "box_hot_tuple",
+    "current_tstate",
+    "dict_watcher_trampoline",
+    "func_watcher_trampoline",
+    "hot_slot_idx",
+    "map_binop",
+    "set_op",
+    "trampoline_wide",
+    "unbox_bigint_slow",
+    "v16_abi_layout_hash",
     "v16_classify_builtin",
     "v16_collect_live_functions",
     "v16_dict_key_ascii",
@@ -1599,19 +1612,58 @@ const GRANDFATHERED_PUBLIC_C_HELPERS: &[&str] = &[
     "v16_register_watchers",
     "v16_unbox_scalar",
     "v16_watch_dict",
+    "vectorcall_trampoline",
 ];
 
-fn ratchet_top_value<'a>(tts: &'a [TokenTree], key: &str) -> Option<&'a TokenTree> {
-    let want = format!("\"{key}\"");
-    for w in tts.windows(3) {
-        if let [TokenTree::Literal(k), TokenTree::Punct(c), v] = w
-            && k.to_string() == want
-            && c.as_char() == ':'
+fn parse_object_entries(
+    group: &proc_macro2::Group,
+    ctx: &str,
+) -> Result<Vec<(String, TokenTree)>, String> {
+    use TokenTree as TT;
+    let tts: Vec<TT> = group.stream().into_iter().collect();
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut i = 0usize;
+    while i < tts.len() {
+        let Some(TT::Literal(k)) = tts.get(i) else {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: bad {ctx} key {:?}",
+                tts.get(i)
+            ));
+        };
+        let raw_k = k.to_string();
+        let Some(key) = raw_k.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: non-string {ctx} key {raw_k}"
+            ));
+        };
+        if !matches!(tts.get(i + 1), Some(TT::Punct(p)) if p.as_char() == ':') {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: missing ':' after {ctx}.{key}"
+            ));
+        }
+        let val_tt = tts
+            .get(i + 2)
+            .cloned()
+            .ok_or_else(|| format!("anti-magic[ratchet-schema]: missing value for {ctx}.{key}"))?;
+        if !seen.insert(key.to_string()) {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: duplicate key {ctx}.{key}"
+            ));
+        }
+        out.push((key.to_string(), val_tt));
+        i += 3;
+        if let Some(TT::Punct(p)) = tts.get(i)
+            && p.as_char() == ','
         {
-            return Some(v);
+            i += 1;
         }
     }
-    None
+    Ok(out)
+}
+
+fn find_entry<'a>(entries: &'a [(String, TokenTree)], key: &str) -> Option<&'a TokenTree> {
+    entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
 fn parse_exact_usize(tt: &TokenTree, ctx: &str) -> Result<usize, String> {
@@ -1631,7 +1683,84 @@ fn parse_exact_usize(tt: &TokenTree, ctx: &str) -> Result<usize, String> {
     }
 }
 
-fn ratchet_module_caps(json: &str) -> Result<(BTreeMap<String, usize>, usize, usize), String> {
+fn parse_grant_ceilings(
+    grant_tt: &TokenTree,
+    caps: &BTreeMap<String, usize>,
+) -> Result<BTreeMap<String, usize>, String> {
+    use TokenTree as TT;
+    if matches!(grant_tt, TT::Ident(id) if id == "null") {
+        return Ok(BTreeMap::new());
+    }
+    let TT::Group(group) = grant_tt else {
+        return Err("anti-magic[ratchet-schema]: sloc_council must be null or object".to_string());
+    };
+    let entries = parse_object_entries(group, "sloc_council")?;
+    match find_entry(&entries, "stage") {
+        Some(st) if parse_exact_usize(st, "sloc_council.stage")? == 1 => {}
+        other => {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: sloc_council stage must be 1, got {other:?}"
+            ));
+        }
+    }
+    let Some(TT::Group(changes_grp)) = find_entry(&entries, "changes") else {
+        return Err("anti-magic[ratchet-schema]: sloc_council missing changes object".to_string());
+    };
+    let changes = parse_object_entries(changes_grp, "sloc_council.changes")?;
+    if changes.is_empty() {
+        return Err("anti-magic[ratchet-schema]: sloc_council.changes is empty".to_string());
+    }
+    let mut out = BTreeMap::new();
+    for (mod_name, ch_tt) in changes {
+        if !ALL_MODULES.contains(&mod_name.as_str()) {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: unknown Grant module {mod_name}"
+            ));
+        }
+        if mod_name == "v16-py/c_island" {
+            return Err(
+                "anti-magic[ratchet-schema]: v16-py/c_island cannot be raised via sloc_council"
+                    .to_string(),
+            );
+        }
+        let TT::Group(ch_grp) = ch_tt else {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: changes.{mod_name} must be object"
+            ));
+        };
+        let ch_entries =
+            parse_object_entries(&ch_grp, &format!("sloc_council.changes.{mod_name}"))?;
+        if ch_entries.len() != 2 {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: changes.{mod_name} must have exact keys {{from, to}}"
+            ));
+        }
+        let from_v = find_entry(&ch_entries, "from").ok_or_else(|| {
+            format!("anti-magic[ratchet-schema]: changes.{mod_name} missing from")
+        })?;
+        let to_v = find_entry(&ch_entries, "to")
+            .ok_or_else(|| format!("anti-magic[ratchet-schema]: changes.{mod_name} missing to"))?;
+        let c_from = parse_exact_usize(from_v, &format!("changes.{mod_name}.from"))?;
+        let c_to = parse_exact_usize(to_v, &format!("changes.{mod_name}.to"))?;
+        if c_from != caps[&mod_name] || c_to <= c_from {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: changes.{mod_name} bounds {c_from}->{c_to} mismatch base {}",
+                caps[&mod_name]
+            ));
+        }
+        out.insert(mod_name, c_to);
+    }
+    Ok(out)
+}
+
+struct RatchetCaps {
+    caps: BTreeMap<String, usize>,
+    grants: BTreeMap<String, usize>,
+    core_cap: usize,
+    std_cap: usize,
+}
+
+fn ratchet_module_caps(json: &str) -> Result<RatchetCaps, String> {
     use TokenTree as TT;
     let ts: TokenStream = json
         .parse()
@@ -1639,8 +1768,8 @@ fn ratchet_module_caps(json: &str) -> Result<(BTreeMap<String, usize>, usize, us
     let Some(TT::Group(root)) = ts.into_iter().next() else {
         return Err("anti-magic[ratchet-schema]: expected root JSON object".to_string());
     };
-    let tts: Vec<TT> = root.stream().into_iter().collect();
-    match ratchet_top_value(&tts, "schema") {
+    let top = parse_object_entries(&root, "ratchet")?;
+    match find_entry(&top, "schema") {
         Some(TT::Literal(v)) if v.to_string() == "\"v16.ratchet.v2\"" => {}
         other => {
             return Err(format!(
@@ -1648,45 +1777,13 @@ fn ratchet_module_caps(json: &str) -> Result<(BTreeMap<String, usize>, usize, us
             ));
         }
     }
-    let Some(TT::Group(mc_group)) = ratchet_top_value(&tts, "module_caps") else {
+    let Some(TT::Group(mc_group)) = find_entry(&top, "module_caps") else {
         return Err("anti-magic[ratchet-schema]: missing module_caps object".to_string());
     };
-    let mtts: Vec<TT> = mc_group.stream().into_iter().collect();
     let mut caps: BTreeMap<String, usize> = BTreeMap::new();
-    let mut i = 0usize;
-    while i < mtts.len() {
-        let Some(TT::Literal(k)) = mtts.get(i) else {
-            return Err(format!(
-                "anti-magic[ratchet-schema]: bad module_caps key {:?}",
-                mtts.get(i)
-            ));
-        };
-        let raw_k = k.to_string();
-        let Some(key) = raw_k.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
-            return Err(format!(
-                "anti-magic[ratchet-schema]: non-string module_caps key {raw_k}"
-            ));
-        };
-        if !matches!(mtts.get(i + 1), Some(TT::Punct(p)) if p.as_char() == ':') {
-            return Err(format!(
-                "anti-magic[ratchet-schema]: missing ':' after module_caps.{key}"
-            ));
-        }
-        let val_tt = mtts
-            .get(i + 2)
-            .ok_or_else(|| format!("anti-magic[ratchet-schema]: missing value for {key}"))?;
-        let val = parse_exact_usize(val_tt, &format!("module_caps.{key}"))?;
-        if caps.insert(key.to_string(), val).is_some() {
-            return Err(format!(
-                "anti-magic[ratchet-schema]: duplicate module_caps.{key}"
-            ));
-        }
-        i += 3;
-        if let Some(TT::Punct(p)) = mtts.get(i)
-            && p.as_char() == ','
-        {
-            i += 1;
-        }
+    for (key, val_tt) in parse_object_entries(mc_group, "module_caps")? {
+        let val = parse_exact_usize(&val_tt, &format!("module_caps.{key}"))?;
+        caps.insert(key, val);
     }
     let expected: BTreeSet<String> = ALL_MODULES.iter().map(|s| (*s).to_string()).collect();
     let got: BTreeSet<String> = caps.keys().cloned().collect();
@@ -1697,7 +1794,7 @@ fn ratchet_module_caps(json: &str) -> Result<(BTreeMap<String, usize>, usize, us
     }
     let core_cap: usize = CORE_MODULES.iter().map(|m| caps[*m]).sum();
     let std_cap = caps["stdlib_math"];
-    if let Some(mc) = ratchet_top_value(&tts, "max_core_sloc") {
+    if let Some(mc) = find_entry(&top, "max_core_sloc") {
         let got_core = parse_exact_usize(mc, "max_core_sloc")?;
         if got_core != core_cap {
             return Err(format!(
@@ -1705,7 +1802,7 @@ fn ratchet_module_caps(json: &str) -> Result<(BTreeMap<String, usize>, usize, us
             ));
         }
     }
-    if let Some(ms) = ratchet_top_value(&tts, "max_stdlib_sloc") {
+    if let Some(ms) = find_entry(&top, "max_stdlib_sloc") {
         let got_std = parse_exact_usize(ms, "max_stdlib_sloc")?;
         if got_std != std_cap {
             return Err(format!(
@@ -1713,22 +1810,117 @@ fn ratchet_module_caps(json: &str) -> Result<(BTreeMap<String, usize>, usize, us
             ));
         }
     }
-    Ok((caps, core_cap, std_cap))
+    let grant_caps = match find_entry(&top, "sloc_council") {
+        Some(gc) => parse_grant_ceilings(gc, &caps)?,
+        None => BTreeMap::new(),
+    };
+    Ok(RatchetCaps {
+        caps,
+        grants: grant_caps,
+        core_cap,
+        std_cap,
+    })
 }
 
-fn audit_header_no_fn_bodies(rel: &str, clean: &str, errors: &mut Vec<String>) {
+fn strip_c_comments_and_literals(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        let rest = &b[i..];
+        if rest.starts_with(b"//") {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if rest.starts_with(b"/*") {
+            let mut j = i + 2;
+            while j + 1 < b.len() && !(b[j] == b'*' && b[j + 1] == b'/') {
+                if b[j] == b'\n' {
+                    out.push(b'\n');
+                }
+                j += 1;
+            }
+            out.push(b' ');
+            i = (j + 2).min(b.len());
+        } else if matches!(b[i], b'"' | b'\'') {
+            let q = b[i];
+            out.push(q);
+            i += 1;
+            while i < b.len() && b[i] != q {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    if b[i + 1] == b'\n' {
+                        out.push(b'\n');
+                    }
+                    i += 2;
+                } else {
+                    if b[i] == b'\n' {
+                        out.push(b'\n');
+                    }
+                    i += 1;
+                }
+            }
+            if i < b.len() {
+                out.push(q);
+                i += 1;
+            }
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).expect("valid utf-8")
+}
+
+fn audit_header_no_fn_bodies(rel: &str, raw: &str, errors: &mut Vec<String>) {
+    let joined = raw.replace("\\\r\n", " ").replace("\\\n", " ");
+    let clean = strip_c_comments_and_literals(&joined);
+    for (idx, line) in clean.lines().enumerate() {
+        let s = line.trim_start();
+        let Some(rest) = s.strip_prefix('#') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(after_def) = rest.strip_prefix("define") else {
+            continue;
+        };
+        if !after_def
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_whitespace())
+        {
+            continue;
+        }
+        let body = after_def.trim_start();
+        let is_fn_like = body
+            .split_once('(')
+            .is_some_and(|(name, _)| !name.is_empty() && !name.contains(char::is_whitespace));
+        let has_stmt_expr = body.contains("({") || body.contains('{');
+        let has_code_stmt = is_fn_like
+            && (body.contains(';')
+                || body
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .any(|w| w == "return"));
+        if has_stmt_expr || has_code_stmt {
+            errors.push(format!(
+                "c-island[header-body]: {rel}:{}: macro code body forbidden in header",
+                idx + 1
+            ));
+        }
+    }
     let (mut cur, mut depth) = (String::new(), 0usize);
     for line in clean.lines().filter(|l| !l.trim_start().starts_with('#')) {
         for ch in line.chars().chain(['\n']) {
             match ch {
                 '{' if depth == 0 => {
                     let d = cur.trim();
-                    if !(d.starts_with("extern") && d.contains('"')) && d.contains('(') {
-                        errors.push(format!(
-                            "c-island[header-body]: {rel}: function body forbidden in header"
-                        ));
+                    if d != "extern \"\"" {
+                        if d.contains('(') {
+                            errors.push(format!(
+                                "c-island[header-body]: {rel}: function body forbidden in header: {d}"
+                            ));
+                        }
+                        depth = 1;
                     }
-                    depth = 1;
                     cur.clear();
                 }
                 '{' => depth += 1,
@@ -1742,7 +1934,7 @@ fn audit_header_no_fn_bodies(rel: &str, clean: &str, errors: &mut Vec<String>) {
     }
 }
 
-fn audit_public_c_helpers(rel: &str, clean: &str, errors: &mut Vec<String>) {
+fn audit_public_c_helpers(rel: &str, raw: &str, errors: &mut Vec<String>) {
     let internal_markers = [
         "_Py",
         "->ob_",
@@ -1757,6 +1949,18 @@ fn audit_public_c_helpers(rel: &str, clean: &str, errors: &mut Vec<String>) {
         "DK_",
         "PY_GIL_DISABLED",
     ];
+    let stripped = strip_c_comments_and_literals(&raw.replace("\\\r\n", "").replace("\\\n", ""));
+    let clean: String = stripped
+        .lines()
+        .map(|ln| {
+            if ln.trim_start().starts_with('#') {
+                "\n"
+            } else {
+                ln
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     let bytes = clean.as_bytes();
     let mut i = 0usize;
     let mut depth = 0usize;
@@ -1777,19 +1981,19 @@ fn audit_public_c_helpers(rel: &str, clean: &str, errors: &mut Vec<String>) {
                         }
                         j += 1;
                     }
-                    if let Some((before, _)) = header.split_once('(') {
-                        let name = before
+                    if let Some((before, _)) = header.split_once('(')
+                        && !before.contains('=')
+                        && !header.trim_start().starts_with("typedef")
+                        && let Some(name) = before
                             .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                             .rfind(|w| !w.is_empty())
-                            .unwrap_or("");
-                        if name.starts_with("v16_") && !header.trim_start().starts_with("typedef") {
-                            let body = &clean[body_start..j.saturating_sub(1)];
-                            let uses_internal = internal_markers.iter().any(|m| body.contains(m));
-                            if !uses_internal && !GRANDFATHERED_PUBLIC_C_HELPERS.contains(&name) {
-                                errors.push(format!(
-                                    "c-island[public-api-in-c]: {rel}: `{name}` uses only public API; implement in Rust via pyo3-ffi"
-                                ));
-                            }
+                    {
+                        let body = &clean[body_start..j.saturating_sub(1)];
+                        let uses_internal = internal_markers.iter().any(|m| body.contains(m));
+                        if !uses_internal && !GRANDFATHERED_PUBLIC_C_HELPERS.contains(&name) {
+                            errors.push(format!(
+                                "c-island[public-api-in-c]: {rel}: `{name}` uses only public API; implement in Rust via pyo3-ffi"
+                            ));
                         }
                     }
                     i = j;
@@ -1856,9 +2060,9 @@ fn audit_c_island_dir(dir: &Path, root: &Path) -> (Vec<String>, usize) {
         let clean = strip_c_comments(&src);
         sloc += clean.lines().filter(|ln| !ln.trim().is_empty()).count();
         if name == "v16_py_island.h" {
-            audit_header_no_fn_bodies(&rel, &clean, &mut errors);
+            audit_header_no_fn_bodies(&rel, &src, &mut errors);
         } else {
-            audit_public_c_helpers(&rel, &clean, &mut errors);
+            audit_public_c_helpers(&rel, &src, &mut errors);
         }
     }
     (errors, sloc)
@@ -1872,12 +2076,20 @@ fn workspace_sloc_and_rust_test_names() {
         .expect("repo root");
     let ratchet = fs::read_to_string(root.join("bench/ratchet.json")).expect("read ratchet.json");
     let mut errors = Vec::new();
-    let (caps, max_core, max_stdlib) = match ratchet_module_caps(&ratchet) {
+    let RatchetCaps {
+        caps,
+        grants: grant_caps,
+        core_cap: max_core,
+        std_cap: max_stdlib,
+    } = match ratchet_module_caps(&ratchet) {
         Ok(parsed) => parsed,
         Err(e) => {
             panic!("{e}");
         }
     };
+    let eff_cap = |m: &str| grant_caps.get(m).copied().unwrap_or(caps[m]);
+    let eff_core: usize = CORE_MODULES.iter().map(|m| eff_cap(m)).sum();
+    let eff_std = eff_cap("stdlib_math");
     let mut mod_sloc: BTreeMap<String, usize> = ALL_MODULES
         .iter()
         .map(|m| ((*m).to_string(), 0usize))
@@ -1950,21 +2162,21 @@ fn workspace_sloc_and_rust_test_names() {
     }
     for m in ALL_MODULES {
         let used = mod_sloc[*m];
-        let cap = caps[*m];
+        let cap = eff_cap(m);
         if used > cap {
             errors.push(format!(
                 "anti-magic[module-sloc]: {m} {used} > module_caps[{m}] {cap}"
             ));
         }
     }
-    if core_sloc > max_core {
+    if core_sloc > eff_core {
         errors.push(format!(
-            "anti-magic[core-sloc]: {core_sloc} > derived core cap {max_core}"
+            "anti-magic[core-sloc]: {core_sloc} > derived core cap {eff_core}"
         ));
     }
-    if stdlib_sloc > max_stdlib {
+    if stdlib_sloc > eff_std {
         errors.push(format!(
-            "anti-magic[stdlib-sloc]: {stdlib_sloc} > stdlib_math cap {max_stdlib}"
+            "anti-magic[stdlib-sloc]: {stdlib_sloc} > stdlib_math cap {eff_std}"
         ));
     }
     let excl_by_crate = crate_excl
@@ -2003,11 +2215,23 @@ fn ratchet_v2_and_c_island_rules() {
             "v16-codegen": 300, "v16-py/rust": 400, "v16-py/c_island": 50,
             "stdlib_math": 75
         },
+        "sloc_council": null,
         "max_core_sloc": 1100,
         "max_stdlib_sloc": 75
     }"#;
-    let (_, core_cap, std_cap) = ratchet_module_caps(ok_json).expect("valid v2 ratchet");
-    assert_eq!((core_cap, std_cap), (1100, 75));
+    let RatchetCaps {
+        grants,
+        core_cap,
+        std_cap,
+        ..
+    } = ratchet_module_caps(ok_json).expect("valid v2 ratchet");
+    assert_eq!((core_cap, std_cap, grants.len()), (1100, 75, 0));
+    let grant_json = ok_json.replace(
+        "\"sloc_council\": null",
+        "\"sloc_council\": {\"stage\": 1, \"changes\": {\"v16-ir\": {\"from\": 200, \"to\": 260}}}",
+    );
+    let RatchetCaps { grants: g2, .. } = ratchet_module_caps(&grant_json).expect("valid Grant");
+    assert_eq!(g2.get("v16-ir").copied(), Some(260));
     for (name, bad) in [
         ("v1", ok_json.replace("v16.ratchet.v2", "v16.ratchet.v1")),
         ("core_mismatch", ok_json.replace("1100", "1101")),
@@ -2021,6 +2245,17 @@ fn ratchet_v2_and_c_island_rules() {
             ok_json.replace("\"stdlib_math\": 75", "\"stdlib_math\": 75, \"extra\": 1"),
         ),
         ("neg_cap", ok_json.replace("50,", "-1,")),
+        (
+            "dup_top_key",
+            ok_json.replace("\"max_core_sloc\": 1100,", "\"max_core_sloc\": 9999, \"max_core_sloc\": 1100,"),
+        ),
+        (
+            "c_island_grant",
+            ok_json.replace(
+                "\"sloc_council\": null",
+                "\"sloc_council\": {\"stage\": 1, \"changes\": {\"v16-py/c_island\": {\"from\": 50, \"to\": 60}}}",
+            ),
+        ),
     ] {
         assert!(
             ratchet_module_caps(&bad).is_err(),
@@ -2030,31 +2265,52 @@ fn ratchet_v2_and_c_island_rules() {
     let mut hdr_errs = Vec::new();
     audit_header_no_fn_bodies(
         "v16_py_island.h",
-        "int v16_ok(int x);\nstruct S { int a; };\n",
+        "#define V16_CAP (UINT64_C(1) << 0)\nextern \"C\" {\nint v16_ok(int x);\nstruct S { int a; };\n}\n",
         &mut hdr_errs,
     );
     assert!(hdr_errs.is_empty(), "unexpected hdr errors: {hdr_errs:?}");
-    audit_header_no_fn_bodies(
-        "v16_py_island.h",
-        "static inline int v16_bad(void) { return 0; }\n",
-        &mut hdr_errs,
-    );
-    assert_eq!(
-        hdr_errs.len(),
-        1,
-        "expected header-body error: {hdr_errs:?}"
-    );
+    for (label, bad_hdr) in [
+        (
+            "inline_fn",
+            "static inline int v16_bad(void) { return 0; }\n",
+        ),
+        (
+            "extern_c_fn",
+            "extern \"C\" int v16_sneaky(void) { return 0; }\n",
+        ),
+        (
+            "stmt_expr_mac",
+            "#define V16_MAC(x) ({ int y = (x); y + 1; })\n",
+        ),
+        ("fn_mac_ret", "#define V16_MAC(x) return (x);\\\n"),
+    ] {
+        let mut e = Vec::new();
+        audit_header_no_fn_bodies("v16_py_island.h", bad_hdr, &mut e);
+        assert_eq!(e.len(), 1, "expected header-body error [{label}]: {e:?}");
+    }
     let mut pub_errs = Vec::new();
     audit_public_c_helpers(
         "py315.c",
         "int v16_watch_dict(int id, void *d) { return PyDict_Watch(id, d); }\n\
          int v16_has_int(void *x) { return _PyLong_Sign(x); }\n\
-         int v16_pure_new(void *x) { return PyList_Size(x); }\n",
+         int v16_pure_new(void *x) { return PyList_Size(x); }\n\
+         static int sneaky_pub(void *x) { return PyList_Size(x); }\n\
+         int v16_spoof(void *x) { (void)\"_Py\"; return PyList_Size(x); }\n\
+         int v16_desync(void) { char c = '{'; (void)c; return _Py_X(); }\n\
+         int v16_after(void *x) { return PyList_Size(x); }\n",
         &mut pub_errs,
     );
+    for want in ["v16_pure_new", "sneaky_pub", "v16_spoof", "v16_after"] {
+        assert!(
+            pub_errs.iter().any(|m| m.contains(want)),
+            "missing public-api-in-c hit [{want}]: {pub_errs:?}"
+        );
+    }
     assert!(
-        pub_errs.len() == 1 && pub_errs[0].contains("v16_pure_new"),
-        "unexpected public-api-in-c errors: {pub_errs:?}"
+        !pub_errs.iter().any(|m| m.contains("v16_watch_dict")
+            || m.contains("v16_has_int")
+            || m.contains("v16_desync")),
+        "unexpected false positive in public-api-in-c: {pub_errs:?}"
     );
 }
 

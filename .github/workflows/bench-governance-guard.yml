@@ -76,12 +76,21 @@ jobs:
           outcome_approved = fresh_event and event_label == outcome_label and outcome_label in present
           approval = "approved" if approved else "unapproved"
           outcome_approval = "approved" if outcome_approved else "unapproved"
+          head_sloc_path = scratch / "head_sloc.json"
+          sloc_proc = subprocess.run([
+              sys.executable, "-I", scratch / "repo_guard.py", "--git-dir", scratch / "repo.git",
+              "--measure-git-sloc", "--head", os.environ["HEAD_SHA"],
+          ], stdout=subprocess.PIPE)
+          if sloc_proc.returncode != 0:
+              sys.exit(f"BASE repo_guard --measure-git-sloc failed (rc={sloc_proc.returncode})")
+          head_sloc_path.write_bytes(sloc_proc.stdout)
           proc = subprocess.run([
               sys.executable, "-I", scratch / "repo_guard.py", "--git-dir", scratch / "repo.git", "--check-diff",
               "--base", os.environ["BASE_SHA"], "--head", os.environ["HEAD_SHA"],
               "--trusted-governance", approval,
               "--pr-number", os.environ["PR_NUMBER"],
               "--council-outcome", outcome_approval,
+              "--head-sloc-json", str(head_sloc_path),
               "--json",
           ], stdout=subprocess.PIPE)
           if proc.returncode not in (0, 1):
