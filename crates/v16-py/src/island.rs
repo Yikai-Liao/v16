@@ -193,10 +193,14 @@ const ABI_HASH: u64 = DeoptSlot::hash_layout(hash_jit_runtime(RawFnInfo::hash_la
     ))),
 )));
 
+pub const HOT_MISS: i32 = -2;
+
 pub type VectorcallFn = Option<ffi::vectorcallfunc>;
 pub type FuncEventCb = extern "C" fn(u32, *mut PyObj);
 pub type DictEventCb = extern "C" fn(u32, *mut PyObj, *mut PyObj);
 pub type JitEntryFn = extern "C" fn(*const u64, *const c_void, *mut u64) -> i32;
+pub type HotExecFn =
+    extern "C" fn(*const c_void, *const u64, *const c_void, *mut u64, *mut u16, *mut u8) -> i32;
 pub type SlowVcFn =
     extern "C" fn(*mut PyObj, *const *mut PyObj, usize, *mut PyObj, i32) -> *mut PyObj;
 
@@ -215,8 +219,9 @@ unsafe extern "C" {
     fn v16_is_main_interpreter() -> c_int;
     fn v16_code_meta(code: *mut PyObj, out: *mut RawCodeMeta) -> c_int;
     fn v16_decode_instr(u: *const u16, n: usize, ip: *mut usize, o: *mut RawDecodedInstr) -> c_int;
-    fn v16_hot_init(slow: SlowVcFn, libm: *const c_void) -> VectorcallFn;
+    fn v16_hot_init(slow: SlowVcFn, libm: *const c_void, hot_exec: HotExecFn) -> VectorcallFn;
     fn v16_hot_bump();
+    fn v16_hot_epoch() -> u64;
     fn v16_hot_put(
         k: usize,
         s: u64,
@@ -226,6 +231,9 @@ unsafe extern "C" {
         tags: u16,
         ret_arity: u8,
         sp: u8,
+        fn_epoch: *const u64,
+        expected_epoch: u64,
+        expected_global_epoch: u64,
     );
     fn v16_enter_fast(
         f: *mut PyObj,
@@ -713,15 +721,21 @@ pub fn enter_fast(
     unsafe { v16_enter_fast(f, a, n, raw.as_mut_ptr(), sig) }
 }
 
-pub fn hot_init(slow: SlowVcFn, libm: *const c_void) -> VectorcallFn {
-    // SAFETY: Registers process-wide slow-path callback and `'static` `libm` pointer once at init.
-    unsafe { v16_hot_init(slow, libm) }
+pub fn hot_init(slow: SlowVcFn, libm: *const c_void, hot_exec: HotExecFn) -> VectorcallFn {
+    // SAFETY: Registers process-wide slow-path, 3.15t hot executor, and `'static` `libm` once.
+    unsafe { v16_hot_init(slow, libm, hot_exec) }
 }
 
 #[inline]
 pub fn hot_bump() {
-    // SAFETY: GIL-only monotonic epoch increment (no-op on 3.15t).
+    // SAFETY: Atomic release increment of process-wide hot cache epoch on both ABIs.
     unsafe { v16_hot_bump() };
+}
+
+#[inline]
+pub fn hot_epoch() -> u64 {
+    // SAFETY: Atomic acquire load of process-wide hot cache epoch on both ABIs.
+    unsafe { v16_hot_epoch() }
 }
 
 #[inline]
@@ -731,6 +745,7 @@ pub fn is_main_interpreter() -> bool {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments, reason = "mirrors C11 v16_hot_put ABI")]
 pub fn hot_put(
     key: usize,
     sig: (u64, u8),
@@ -738,8 +753,12 @@ pub fn hot_put(
     cnt: *const c_void,
     ret: (u16, u8),
     safepoint: bool,
+    fn_epoch: *const u64,
+    expected_epoch: u64,
+    expected_global_epoch: u64,
 ) {
-    // SAFETY: Caller pins live sealed RX `entry` and live `FnCounters`; GIL-only cache slot.
+    // SAFETY: Caller publishes a `seize`-managed `PublishedSpec` keeping `entry`, `cnt`, and
+    // `fn_epoch` alive until its `retired` flag flips and `g_hot_epoch` bumps past this slot.
     unsafe {
         let f = std::mem::transmute::<usize, JitEntryFn>(entry);
         let (ret_tags, ret_arity) = ret;
@@ -752,6 +771,9 @@ pub fn hot_put(
             ret_tags,
             ret_arity,
             u8::from(safepoint),
+            fn_epoch,
+            expected_epoch,
+            expected_global_epoch,
         );
     }
 }

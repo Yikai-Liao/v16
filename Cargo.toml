@@ -31,6 +31,8 @@ pyo3-build-config = "0.30"
 pyo3-ffi = { version = "0.30", features = ["extension-module"] }
 cc = "1"
 stria = { git = "https://github.com/Yikai-Liao/stria.git", rev = "89b3a3a74fce970660a4425664632ac82c3889bb" }
+seize = "0.5.1"
+loom = "0.7.3"
 proptest = "1"
 
 [workspace.lints.rust]

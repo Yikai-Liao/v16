@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 [dependencies]
 pyo3.workspace = true
 pyo3-ffi.workspace = true
+seize.workspace = true
 stria.workspace = true
 v16-codegen = { path = "../v16-codegen" }
 v16-codepool = { path = "../v16-codepool" }
@@ -21,6 +22,9 @@ v16-ir = { path = "../v16-ir" }
 [build-dependencies]
 cc.workspace = true
 pyo3-build-config.workspace = true
+
+[dev-dependencies]
+loom.workspace = true
 
 [lints]
 workspace = true

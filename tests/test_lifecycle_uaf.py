@@ -677,6 +677,90 @@ class TestLifecycleUaf(unittest.TestCase):
         with self.assertRaises(AssertionError):
             _check_mismatch(-6, bad_cp.stdout, bad_cp.stderr)
 
+    def test_smr_mid_call_disable_no_uaf(self) -> None:
+        """Invalidating and disabling mid-call via SIGALRM must not UAF live code.
+
+        On GIL-enabled builds SIGALRM runs at eval-breaker boundaries rather than inside
+        a C call; concurrent free-threaded reclamation is covered by test_315t_races.
+        """
+        self.assertTrue(
+            hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer"),
+            "SIGALRM/setitimer unavailable",
+        )
+        _V16.enable(warmup=1)
+        ns: dict[str, Any] = {"BIAS": 7}
+        exec(
+            "def live_spin(n, bias):\n"
+            "    acc = bias\n"
+            "    for i in range(n):\n"
+            "        acc += (i ^ 3) + BIAS\n"
+            "    return acc\n",
+            ns,
+        )
+        live_spin = ns["live_spin"]
+        self.assertEqual(live_spin(16, 5), 5 + sum((i ^ 3) + 7 for i in range(16)))
+        self.assertEqual(live_spin(16, 5), 5 + sum((i ^ 3) + 7 for i in range(16)))
+        assert_native_witness(self, _V16.inspect(live_spin), min_calls=2)
+        inv_before = _V16.stats()["watcher_invalidations"]
+        n_iters = 4_000_000
+        with _V16.disabled():
+            want = live_spin(n_iters, 5)
+        live_spin_ref = live_spin
+        orig_code = live_spin.__code__
+        fired = [0]
+        hits: list[tuple[bool, int]] = []
+        cuts_before = [0]
+        prev = signal.getsignal(signal.SIGALRM)
+
+        def on_alrm(_signum: int, frame: Any) -> None:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            fired[0] += 1
+            mid = _V16.inspect(live_spin_ref)
+            hits.append((frame.f_code is orig_code, mid["compile_metrics"]["cutpoint_hits"] - cuts_before[0]))
+            fn_obj = ns.pop("live_spin", None)
+            if fn_obj is not None:
+                # Mutating __defaults__ fires FUNC_EV_INVALIDATE -> retires PublishedSpec.
+                fn_obj.__defaults__ = (5,)
+            _V16.disable()
+            gc.collect()
+
+        signal.signal(signal.SIGALRM, on_alrm)
+        try:
+            attempt_before: dict[str, Any] | None = None
+            attempt_after: dict[str, Any] | None = None
+            for attempt in range(8):
+                attempt_before = _V16.inspect(live_spin)
+                cuts_before[0] = attempt_before["compile_metrics"]["cutpoint_hits"]
+                signal.setitimer(signal.ITIMER_REAL, 0.001)
+                got = live_spin(n_iters, 5)
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                attempt_after = _V16.inspect(live_spin)
+                self.assertEqual(
+                    got,
+                    want,
+                    f"attempt={attempt} n_iters={n_iters}: got={got!r} want={want!r}",
+                )
+                if fired[0] > 0:
+                    break
+            self.assertGreater(fired[0], 0, "SIGALRM never fired mid-call during SMR teardown")
+            self.assertEqual(hits, [(True, 1)], f"expected native safepoint hit on live_spin: {hits!r}")
+            assert attempt_before is not None and attempt_after is not None
+            assert_counter_deltas(
+                self,
+                attempt_before,
+                attempt_after,
+                native_ok_returns=0,
+                stock_fallbacks=1,
+                deopt_exits=0,
+            )
+            self.assertGreater(_V16.stats()["watcher_invalidations"], inv_before)
+            del live_spin, live_spin_ref
+            _V16.disable()
+            gc.collect()
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, prev)
+
 
 if __name__ == "__main__":
     unittest.main()

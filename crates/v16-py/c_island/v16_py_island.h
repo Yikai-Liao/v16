@@ -118,9 +118,15 @@ typedef struct V16JitRuntime {
 #define V16_KEY_ASCII           1u
 #define V16_KEY_NON_ASCII_EXACT 2u
 
+#define V16_HOT_MISS (-2)
+
 typedef void (*V16FuncEventCb)(uint32_t event, PyObject *func);
 typedef void (*V16DictEventCb)(uint32_t event, PyObject *dict, PyObject *key);
 typedef int32_t (*V16JitEntry)(const uint64_t *args, const void *rt, uint64_t *out);
+typedef int32_t (*V16HotExecFn)(
+    const void *slot, const uint64_t *raw, const V16JitRuntime *rt, uint64_t *out,
+    uint16_t *ret_tags, uint8_t *ret_arity
+);
 typedef PyObject *(*V16SlowVc)(
     PyObject *func, PyObject *const *args, size_t nargsf, PyObject *kwnames, int32_t hot_status
 );
@@ -130,11 +136,13 @@ void v16_get_abi_layout(V16AbiLayout *out);
 int v16_is_main_interpreter(void);
 int v16_code_meta(PyObject *code, V16CodeMeta *out);
 int v16_decode_instr(const uint16_t *units, size_t len, size_t *ip, V16DecodedInstr *out);
-vectorcallfunc v16_hot_init(V16SlowVc slow_vc, const void *libm_table);
+vectorcallfunc v16_hot_init(V16SlowVc slow_vc, const void *libm_table, V16HotExecFn hot_exec);
 void v16_hot_bump(void);
+uint64_t v16_hot_epoch(void);
 void v16_hot_put(
     uintptr_t key, uint64_t sig, uint8_t arity, V16JitEntry entry, void *counters,
-    uint16_t ret_tags, uint8_t ret_arity, uint8_t has_safepoint
+    uint16_t ret_tags, uint8_t ret_arity, uint8_t has_safepoint,
+    const uint64_t *fn_epoch, uint64_t expected_epoch, uint64_t expected_global_epoch
 );
 uint32_t v16_enter_fast(
     PyObject *func, PyObject *const *args, size_t nargs, uint64_t raw[8], uint16_t *sig_bits

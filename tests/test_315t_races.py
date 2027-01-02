@@ -304,6 +304,455 @@ class TestFreeThreadedRaces(unittest.TestCase):
         finally:
             sys.modules.pop(mod_name, None)
 
+    def test_single_flight_compiles_once(self) -> None:
+        """Eight concurrent threads warming one cold function must allocate only one unit."""
+        _V16.enable(warmup=1)
+        is_ft = hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()
+        body = "\n".join(f"    acc = acc + (a ^ {k}) + (b ^ {k + 1})" for k in range(1, 65))
+        fbody = "\n".join(f"    acc = acc + a + b + {float(k)}" for k in range(1, 65))
+        targets = (
+            ("cold_sf_int", f"def cold_sf_int(a, b):\n    acc = 0\n{body}\n    return acc\n", 1, 2),
+            (
+                "cold_sf_flt",
+                f"def cold_sf_flt(a, b):\n    acc = 0.0\n{fbody}\n    return acc\n",
+                1.5,
+                2.25,
+            ),
+        )
+        for name, src, base_a, base_b in targets:
+            ns: dict[str, Any] = {}
+            exec(src, ns)
+            fn = ns[name]
+            ref_ns: dict[str, Any] = {}
+            exec(src, ref_ns)
+            ref_fn = ref_ns[name]
+            with _V16.disabled():
+                expected_grid = {(t, i): ref_fn(base_a + t + i, base_b + i) for t in range(8) for i in range(40)}
+            s0 = _V16.stats()
+            bar = threading.Barrier(8, timeout=15)
+            errs: list[BaseException] = []
+
+            def racer(tid: int) -> None:
+                try:
+                    bar.wait()
+                    for i in range(40):
+                        got = fn(base_a + tid + i, base_b + i)
+                        want = expected_grid[(tid, i)]
+                        if got != want:
+                            raise AssertionError(
+                                f"{name} tid={tid} i={i} args=({base_a + tid + i!r}, {base_b + i!r}) "
+                                f"got={got!r} want={want!r}"
+                            )
+                except BaseException as exc:  # noqa: BLE001 - capture single-flight worker failure for join check
+                    errs.append(exc)
+
+            ts = [threading.Thread(target=racer, args=(t,)) for t in range(8)]
+            for t in ts:
+                t.start()
+            for tid_idx, t in enumerate(ts):
+                t.join(timeout=30)
+                self.assertFalse(t.is_alive(), f"single-flight racer tid={tid_idx} target={name} timed out")
+            self.assertEqual(errs, [])
+            s1 = _V16.stats()
+            self.assertEqual(s1["unit_allocs"] - s0["unit_allocs"], 1, (name, s0, s1))
+            sf_info = _V16.inspect(fn)
+            self.assertTrue(sf_info["compiled"], (name, sf_info))
+            self.assertGreater(sf_info["native_ok_returns"], 0, (name, sf_info))
+            self.assertEqual(sf_info["deopt_exits"], 0, (name, sf_info))
+            if is_ft:
+                self.assertGreaterEqual(
+                    sf_info["stock_fallbacks"],
+                    1,
+                    f"{name}: expected at least 1 contended stock fallback on 3.15t, got {sf_info}",
+                )
+            self.assertEqual(
+                sf_info["native_ok_returns"] + sf_info["stock_fallbacks"] + sf_info["deopt_exits"],
+                8 * 40,
+                (name, sf_info),
+            )
+            # Clean post-race sequential native witness window.
+            for i in range(4):
+                got = fn(base_a + i, base_b + i)
+                want = expected_grid[(0, i)]
+                self.assertEqual(
+                    got,
+                    want,
+                    f"{name} post-race ({base_a + i!r}, {base_b + i!r}): got={got!r} want={want!r}",
+                )
+            sf_post = _V16.inspect(fn)
+            label = f"{name} post-race inputs=0..3"
+            self.assertEqual(
+                sf_post["native_ok_returns"] - sf_info["native_ok_returns"],
+                4,
+                (label, sf_info, sf_post),
+            )
+            self.assertEqual(
+                sf_post["stock_fallbacks"] - sf_info["stock_fallbacks"],
+                0,
+                (label, sf_info, sf_post),
+            )
+            self.assertEqual(
+                sf_post["deopt_exits"] - sf_info["deopt_exits"],
+                0,
+                (label, sf_info, sf_post),
+            )
+
+    def test_direct_hot_315t_and_toggle(self) -> None:
+        """DirectHot256 narrow/wide calls must survive disable/enable on local closures."""
+        _V16.enable(warmup=1)
+
+        def narrow(a: int, b: int) -> int:
+            return a + b + 5
+
+        def wide(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int) -> int:
+            return a + b + c + d + e + f + g + h + i
+
+        for i in range(60):
+            got_n = narrow(i, 2)
+            self.assertEqual(got_n, i + 7, f"warm enabled=True narrow({i}, 2): got={got_n!r} want={i + 7!r}")
+            got_w = wide(i, 1, 2, 3, 4, 5, 6, 7, 8)
+            self.assertEqual(
+                got_w,
+                i + 36,
+                f"warm enabled=True wide({i}, 1..8): got={got_w!r} want={i + 36!r}",
+            )
+        assert_native_witness(self, _V16.inspect(narrow), min_calls=50, label="narrow")
+        assert_native_witness(self, _V16.inspect(wide), min_calls=50, label="wide")
+        is_ft = hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()
+        if is_ft:
+            dh_pre = _V16.stats()["direct_hot_hits"]
+            for i in range(10):
+                got_w = wide(i, 1, 2, 3, 4, 5, 6, 7, 8)
+                self.assertEqual(
+                    got_w,
+                    i + 36,
+                    f"direct-hot wide({i}, 1..8): got={got_w!r} want={i + 36!r}",
+                )
+            dh_post = _V16.stats()["direct_hot_hits"]
+            self.assertEqual(
+                dh_post - dh_pre,
+                10,
+                f"wide direct_hot_hits delta: pre={dh_pre} post={dh_post} want=10",
+            )
+        _V16.disable()
+        pre_dis = _V16.inspect(narrow)["native_ok_returns"]
+        for i in range(10):
+            got_n = narrow(i, 2)
+            self.assertEqual(
+                got_n,
+                i + 7,
+                f"toggle enabled=False narrow({i}, 2): got={got_n!r} want={i + 7!r}",
+            )
+        self.assertEqual(_V16.inspect(narrow)["native_ok_returns"], pre_dis)
+        _V16.enable(warmup=1)
+        for i in range(10):
+            got_n = narrow(i, 2)
+            self.assertEqual(
+                got_n,
+                i + 7,
+                f"toggle enabled=True narrow({i}, 2): got={got_n!r} want={i + 7!r}",
+            )
+        self.assertEqual(_V16.inspect(narrow)["native_ok_returns"], pre_dis + 10)
+
+    def test_reentrant_shadow_compile(self) -> None:
+        """Clearing a shadow or fuel block inside fallback lets nested calls compile immediately."""
+        import builtins
+
+        real_abs = builtins.abs
+        _V16.enable(warmup=1)
+        for case, initial_fuel, restore_fuel, want_nat, want_fb in (
+            ("shadow", None, False, 1, 1),
+            ("fuel_still_blocked", 0, False, 0, 2),
+            ("fuel_restored", 0, True, 1, 1),
+        ):
+            ns: dict[str, Any] = {}
+            exec("def f(x):\n    return abs(x) + 1\n", ns)
+            f = ns["f"]
+            restored = [False]
+            nested: dict[str, Any] = {}
+
+            def spy_abs(
+                v: int,
+                _f: Any = f,
+                _restored: list[bool] = restored,
+                _nested: dict[str, Any] = nested,
+                _restore_fuel: bool = restore_fuel,
+            ) -> int:
+                if not _restored[0]:
+                    _restored[0] = True
+                    builtins.abs = real_abs
+                    if _restore_fuel:
+                        _V16.debug.set_compile_fuel(None)
+                    _nested["val"] = _f(-7)
+                    _nested["info"] = _V16.inspect(_f)
+                return real_abs(v)
+
+            _V16.debug.set_compile_fuel(initial_fuel)
+            builtins.abs = spy_abs
+            try:
+                outer = f(-7)
+            finally:
+                builtins.abs = real_abs
+                _V16.debug.set_compile_fuel(None)
+            with self.subTest(case=case):
+                self.assertTrue(restored[0], f"{case}: spy_abs never executed")
+                self.assertEqual(outer, 8, f"{case} outer f(-7): got={outer!r} want=8")
+                self.assertEqual(nested.get("val"), 8, f"{case} nested f(-7): got={nested.get('val')!r} want=8")
+                inner_info = nested["info"]
+                self.assertEqual(inner_info["native_ok_returns"], want_nat, f"{case}: {inner_info}")
+                self.assertEqual(inner_info["stock_fallbacks"], want_fb, f"{case}: {inner_info}")
+                self.assertEqual(inner_info["deopt_exits"], 0, f"{case}: {inner_info}")
+
+    def test_mon_toggle_race_315t(self) -> None:
+        """Concurrent sys.monitoring PY_START toggles must never crash, bypass, or miss recovery."""
+        mon = sys.monitoring
+        tid = mon.OPTIMIZER_ID
+        _V16.enable(warmup=1)
+
+        def target(x: int) -> int:
+            return x * 3 + 1
+
+        for i in range(10):
+            got = target(i)
+            self.assertEqual(got, i * 3 + 1, f"warmup target({i}): got={got!r} want={i * 3 + 1!r}")
+        assert_native_witness(self, _V16.inspect(target), min_calls=5, label="mon_target")
+        bar = threading.Barrier(5, timeout=15)
+        errs: list[BaseException] = []
+
+        def worker() -> None:
+            try:
+                bar.wait()
+                for i in range(400):
+                    got = target(i)
+                    want = i * 3 + 1
+                    if got != want:
+                        raise AssertionError(f"race target({i}): got={got!r} want={want!r}")
+            except BaseException as exc:  # noqa: BLE001 - capture monitoring race worker failure for join check
+                errs.append(exc)
+
+        def toggler() -> None:
+            try:
+                bar.wait()
+                for _ in range(30):
+                    mon.use_tool_id(tid, "v16_race_probe")
+                    try:
+                        mon.set_events(tid, mon.events.PY_START)
+                        mon.set_events(tid, 0)
+                    finally:
+                        mon.free_tool_id(tid)
+            except BaseException as exc:  # noqa: BLE001 - capture monitoring toggler failure for join check
+                errs.append(exc)
+
+        ts = [threading.Thread(target=worker) for _ in range(4)] + [threading.Thread(target=toggler)]
+        for t in ts:
+            t.start()
+        for idx, t in enumerate(ts):
+            role = "worker" if idx < 4 else "toggler"
+            t.join(timeout=30)
+            self.assertFalse(t.is_alive(), f"mon_toggle stress {role} idx={idx} timed out")
+        self.assertEqual(errs, [])
+        # Synchronized PY_START witness on a warmed worker's TLS cache and same-worker recovery.
+        seen_codes: list[Any] = []
+        worker_warmed = threading.Event()
+        mon_on = threading.Event()
+        worker_mon_done = threading.Event()
+        mon_off = threading.Event()
+        sync_obs: dict[str, Any] = {}
+        sync_errs: list[BaseException] = []
+
+        def mon_cb(code: Any, _offset: int) -> None:
+            if code is target.__code__:
+                seen_codes.append(code)
+
+        def sync_worker() -> None:
+            try:
+                for i in range(10):
+                    got = target(i)
+                    want = i * 3 + 1
+                    if got != want:
+                        raise AssertionError(f"sync warmup target({i}): got={got!r} want={want!r}")
+                worker_warmed.set()
+                if not mon_on.wait(timeout=15):
+                    raise AssertionError("timed out waiting for PY_START activation")
+                pre_mon = _V16.inspect(target)
+                got = target(7)
+                post_mon = _V16.inspect(target)
+                if got != 22:
+                    raise AssertionError(f"mon active target(7): got={got!r} want=22")
+                sync_obs["mon"] = (pre_mon, post_mon)
+                worker_mon_done.set()
+                if not mon_off.wait(timeout=15):
+                    raise AssertionError("timed out waiting for PY_START teardown")
+                pre_rec = _V16.inspect(target)
+                for i in range(10):
+                    got = target(i)
+                    want = i * 3 + 1
+                    if got != want:
+                        raise AssertionError(f"sync recovery target({i}): got={got!r} want={want!r}")
+                post_rec = _V16.inspect(target)
+                sync_obs["rec"] = (pre_rec, post_rec)
+            except BaseException as exc:  # noqa: BLE001 - capture synchronized monitoring worker failure
+                sync_errs.append(exc)
+                worker_warmed.set()
+                worker_mon_done.set()
+
+        wt = threading.Thread(target=sync_worker)
+        wt.start()
+        try:
+            self.assertTrue(worker_warmed.wait(timeout=15), "sync worker failed to warm")
+            mon.use_tool_id(tid, "v16_py_start_probe")
+            try:
+                mon.register_callback(tid, mon.events.PY_START, mon_cb)
+                mon.set_events(tid, mon.events.PY_START)
+                mon_on.set()
+                self.assertTrue(worker_mon_done.wait(timeout=15), "sync worker failed during PY_START")
+            finally:
+                mon.set_events(tid, 0)
+                mon.register_callback(tid, mon.events.PY_START, None)
+                mon.free_tool_id(tid)
+            mon_off.set()
+        finally:
+            mon_on.set()
+            mon_off.set()
+            wt.join(timeout=30)
+            self.assertFalse(wt.is_alive(), "mon_toggle sync_worker PY_START/recovery timed out")
+        self.assertEqual(sync_errs, [])
+        self.assertIn(target.__code__, seen_codes, "cached worker bypassed PY_START callback")
+        pre_mon, post_mon = sync_obs["mon"]
+        self.assertEqual(post_mon["native_ok_returns"] - pre_mon["native_ok_returns"], 0, (pre_mon, post_mon))
+        self.assertEqual(post_mon["stock_fallbacks"] - pre_mon["stock_fallbacks"], 1, (pre_mon, post_mon))
+        self.assertEqual(post_mon["deopt_exits"] - pre_mon["deopt_exits"], 0, (pre_mon, post_mon))
+        pre_rec, post_rec = sync_obs["rec"]
+        self.assertEqual(post_rec["native_ok_returns"] - pre_rec["native_ok_returns"], 10, (pre_rec, post_rec))
+        self.assertEqual(post_rec["stock_fallbacks"] - pre_rec["stock_fallbacks"], 0, (pre_rec, post_rec))
+        self.assertEqual(post_rec["deopt_exits"] - pre_rec["deopt_exits"], 0, (pre_rec, post_rec))
+        pre = _V16.inspect(target)["native_ok_returns"]
+        for i in range(10):
+            got = target(i)
+            self.assertEqual(got, i * 3 + 1, f"main recovery target({i}): got={got!r} want={i * 3 + 1!r}")
+        self.assertEqual(_V16.inspect(target)["native_ok_returns"], pre + 10)
+
+    def test_hot_global_builtin_race_315t(self) -> None:
+        """Hot global/builtin reads on 3.15t must never lag behind an observed write."""
+        import builtins
+
+        bname = "_v16_race_rate"
+        is_ft = hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()
+        _V16.enable(warmup=1)
+        try:
+            for mode in ("global", "builtin", "shadow"):
+                setattr(builtins, bname, 2)
+                ns: dict[str, Any] = {} if mode != "global" else {bname: 2}
+                exec(f"def mul(x):\n    return x * {bname}\n", ns)
+                mul = ns["mul"]
+                # Warm DirectHot256 slot with verified native witness before concurrent mutation.
+                for i in range(60):
+                    got = mul(i)
+                    self.assertEqual(
+                        got, i * 2, f"initial warmup mode={mode} i={i}: got={got!r} want={i * 2!r}"
+                    )
+                assert_native_witness(self, _V16.inspect(mul), min_calls=50, label=f"mul_{mode}")
+                for rnd in range(40):
+                    if mode == "global":
+                        ns[bname] = 2
+                    elif mode == "builtin":
+                        setattr(builtins, bname, 2)
+                    else:
+                        ns.pop(bname, None)
+                        setattr(builtins, bname, 2)
+                    for i in range(8):
+                        got = mul(i)
+                        self.assertEqual(
+                            got,
+                            i * 2,
+                            f"round reset mode={mode} rnd={rnd} i={i}: got={got!r} want={i * 2!r}",
+                        )
+                    dh_pre = _V16.stats()["direct_hot_hits"]
+                    warm_bar = threading.Barrier(5, timeout=15)
+                    bar = threading.Barrier(5, timeout=15)
+                    written = threading.Event()
+                    errs: list[BaseException] = []
+
+                    def reader() -> None:
+                        try:
+                            # Populate this thread's own TLS DirectHot256 slot before the write.
+                            for k in range(4):
+                                got = mul(k)
+                                want = k * 2
+                                if got != want:
+                                    raise AssertionError(
+                                        f"reader warmup mode={mode} rnd={rnd} k={k}: got={got!r} want={want!r}"
+                                    )
+                            warm_bar.wait()
+                            bar.wait()
+                            for j in range(120):
+                                was_written = written.is_set()
+                                if mode == "global":
+                                    saw_new = ns[bname] == 5
+                                elif mode == "builtin":
+                                    saw_new = getattr(builtins, bname) == 5
+                                else:
+                                    saw_new = ns.get(bname) == 5
+                                got = mul(3)
+                                if saw_new and got != 15:
+                                    raise AssertionError(
+                                        f"stale mode={mode} rnd={rnd} j={j} arg=3: saw 5 got={got!r} want=15"
+                                    )
+                                if got not in (6, 15):
+                                    raise AssertionError(
+                                        f"bad value mode={mode} rnd={rnd} j={j} arg=3: got={got!r}"
+                                    )
+                                if was_written and got != 15:
+                                    raise AssertionError(
+                                        f"post-write stale mode={mode} rnd={rnd} j={j} arg=3: got={got!r} want=15"
+                                    )
+                        except BaseException as exc:  # noqa: BLE001 - capture hot-read race failure for join check
+                            errs.append(exc)
+
+                    def writer() -> None:
+                        try:
+                            warm_bar.wait()
+                            if is_ft:
+                                dh_now = _V16.stats()["direct_hot_hits"]
+                                if dh_now - dh_pre <= 0:
+                                    raise AssertionError(
+                                        f"no direct hot_exec_315t hits pre-write mode={mode} rnd={rnd}: "
+                                        f"dh_pre={dh_pre} dh_now={dh_now}"
+                                    )
+                            bar.wait()
+                            if mode == "global":
+                                ns[bname] = 5
+                            elif mode == "builtin":
+                                setattr(builtins, bname, 5)
+                            else:
+                                ns[bname] = 5
+                            written.set()
+                        except BaseException as exc:  # noqa: BLE001 - capture hot-write race failure for join check
+                            errs.append(exc)
+
+                    ts = [threading.Thread(target=reader) for _ in range(4)] + [
+                        threading.Thread(target=writer)
+                    ]
+                    for t in ts:
+                        t.start()
+                    for idx, t in enumerate(ts):
+                        role = "reader" if idx < 4 else "writer"
+                        t.join(timeout=30)
+                        self.assertFalse(
+                            t.is_alive(),
+                            f"hot_global_builtin {role} idx={idx} mode={mode} rnd={rnd} timed out",
+                        )
+                    self.assertEqual(errs, [])
+                    got_post = mul(4)
+                    self.assertEqual(
+                        got_post,
+                        20,
+                        f"post-write check mode={mode} rnd={rnd} arg=4: got={got_post!r} want=20",
+                    )
+        finally:
+            if hasattr(builtins, bname):
+                delattr(builtins, bname)
+
 
 if __name__ == "__main__":
     unittest.main()
