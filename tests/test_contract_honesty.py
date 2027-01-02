@@ -1345,27 +1345,72 @@ class TestContractHonesty(unittest.TestCase):
                 ft.join(timeout=2.0)
                 math.__class__ = orig_cls
 
-            gc.collect()
-            lw_pre = _V16.inspect(loop_while)
-            started = threading.Event()
+            def _trial_hit_math_stop(
+                pre: dict[str, Any], cp_at_flip: int, post: dict[str, Any], got: int
+            ) -> bool:
+                pre_cp = pre["compile_metrics"]["cutpoint_hits"]
+                return (
+                    cp_at_flip == pre_cp
+                    and got == 0
+                    and post["compile_metrics"]["cutpoint_hits"] > pre_cp
+                    and post["native_ok_returns"] == pre["native_ok_returns"]
+                    and post["stock_fallbacks"] == pre["stock_fallbacks"] + 1
+                    and post["deopt_exits"] == pre["deopt_exits"]
+                )
 
-            def stop_math() -> None:
-                started.wait(timeout=2.0)
-                time.sleep(0.0005)
-                math.__class__ = MathStop
+            def _run_stop_trial(inject_gc: bool) -> tuple[dict[str, Any], int, dict[str, Any], int]:
+                gc.collect()
+                pre = _V16.inspect(loop_while)
+                started = threading.Event()
+                holder: list[int] = [-1]
 
-            st = threading.Thread(target=stop_math)
-            st.start()
-            try:
-                started.set()
-                iters = loop_while(20_000_000)
-            finally:
-                st.join(timeout=2.0)
-                math.__class__ = orig_cls
-            lw_post = _V16.inspect(loop_while)
-            self.assertTrue(
-                0 <= iters < 20_000_000,
-                f"loop_while(20_000_000) MathStop got={iters} outside [0, 20_000_000): "
+                def stop_math() -> None:
+                    started.wait(timeout=2.0)
+                    time.sleep(0.0005)
+                    if inject_gc:
+                        gc.collect()
+                        time.sleep(0.0005)
+                    holder[0] = _V16.inspect(loop_while)["compile_metrics"]["cutpoint_hits"]
+                    math.__class__ = MathStop
+
+                st = threading.Thread(target=stop_math)
+                st.start()
+                try:
+                    started.set()
+                    got = loop_while(20_000_000)
+                finally:
+                    st.join(timeout=2.0)
+                    math.__class__ = orig_cls
+                return pre, holder[0], _V16.inspect(loop_while), got
+
+            # Negative control: an unrelated gc.collect() cutpoint before MathStop must be rejected.
+            e_pre, e_cp, e_post, e_iters = _run_stop_trial(inject_gc=True)
+            self.assertGreater(
+                e_cp,
+                e_pre["compile_metrics"]["cutpoint_hits"],
+                f"injected gc.collect() did not trigger cutpoint before MathStop: "
+                f"pre={e_pre} cp_at_flip={e_cp} post={e_post} iters={e_iters}",
+            )
+            self.assertFalse(
+                _trial_hit_math_stop(e_pre, e_cp, e_post, e_iters),
+                f"unrelated cutpoint falsely accepted: pre={e_pre} cp_at_flip={e_cp} "
+                f"post={e_post} iters={e_iters}",
+            )
+
+            # Bounded retry only when an unrelated cutpoint fired strictly before MathStop ran.
+            clean: tuple[dict[str, Any], int, dict[str, Any], int] | None = None
+            for _ in range(8):
+                pre, cp_at_flip, post, iters = _run_stop_trial(inject_gc=False)
+                if cp_at_flip == pre["compile_metrics"]["cutpoint_hits"]:
+                    clean = (pre, cp_at_flip, post, iters)
+                    break
+            if clean is None:
+                self.fail("no MathStop trial stayed native until class flip")
+            lw_pre, cp_at_flip, lw_post, iters = clean
+            self.assertEqual(
+                iters,
+                0,
+                f"loop_while(20_000_000) MathStop got={iters} (cp_at_flip={cp_at_flip}): "
                 f"pre={lw_pre} post={lw_post}",
             )
             assert_counter_deltas(
