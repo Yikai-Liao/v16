@@ -2631,6 +2631,84 @@ def _check_sloc_council(tmp: Path) -> int:
     print("PASS [stage2-synchronize-revokes-outcome-label] -> revoked")
     passed += 1
 
+    # LWtHb: over-cap consumer PR + protected-file edit needs BOTH approvals bound to (pr, base, head).
+    _git(repo, "checkout", "-q", "-B", "consumer-410-gov", grant_base)
+    _write_tree(
+        repo,
+        {
+            "crates/v16-py/src/lib.rs": "// SPDX-License-Identifier: MIT\n"
+            + "".join(f"pub const C{i}: u32 = {i};\n" for i in range(410)),
+            "tools/consumer_note.md": "protected\n",
+        },
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: consumer PR 410 + protected file")
+    consumer_410_gov = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/pull/42/head", consumer_410_gov)
+
+    def run_dual(st_file: Path, *, action: str, label: str, labels: list[str], attempt: int = 1, api_error: str | None = None) -> tuple[int, str]:
+        with tempfile.TemporaryDirectory(dir=tmp) as sc:
+            return _run_workflow(
+                repo, grant_base, consumer_410_gov, Path(sc),
+                action=action, label=label, live=False, attempt=attempt,
+                api_error=api_error, pr_number=42, live_labels_list=labels,
+                status_store=st_file,
+            )
+
+    def check_dual(case: str, rc: int, out: str, want_tag: str | None) -> None:
+        if want_tag is None:
+            if rc != 0:
+                raise AssertionError(f"FALSE POSITIVE [dual/{case}]: rc={rc} out={out}")
+        elif rc == 0 or want_tag not in out:
+            raise AssertionError(f"MISS [dual/{case}]: want={want_tag!r} rc={rc} out={out}")
+
+    # Forward order: LABEL then OUTCOME_LABEL.
+    st_fwd = tmp / "dual_fwd.json"
+    rc1, out1 = run_dual(st_fwd, action="labeled", label=LABEL, labels=[LABEL])
+    check_dual("fwd-step1-label-only", rc1, out1, "[sloc-grant]")
+    rc2, out2 = run_dual(st_fwd, action="labeled", label=OUTCOME_LABEL, labels=[LABEL, OUTCOME_LABEL])
+    check_dual("fwd-step2-both-fresh", rc2, out2, None)
+    # Retried attempt=2 must still fail even with both receipts recorded on HEAD_SHA.
+    rc_att, out_att = run_dual(st_fwd, action="labeled", label=OUTCOME_LABEL, labels=[LABEL, OUTCOME_LABEL], attempt=2)
+    check_dual("retry-attempt2-rejected", rc_att, out_att, "[trusted-files]")
+    # Reverse order: OUTCOME_LABEL then LABEL.
+    st_rev = tmp / "dual_rev.json"
+    rc3, out3 = run_dual(st_rev, action="labeled", label=OUTCOME_LABEL, labels=[OUTCOME_LABEL])
+    check_dual("rev-step1-outcome-only", rc3, out3, "[trusted-files]")
+    rc4, out4 = run_dual(st_rev, action="labeled", label=LABEL, labels=[LABEL, OUTCOME_LABEL])
+    check_dual("rev-step2-both-fresh", rc4, out4, None)
+    # Unlabel revokes prior LABEL receipt so a re-present stale LABEL cannot pair with OUTCOME_LABEL.
+    run_dual(st_fwd, action="unlabeled", label=LABEL, labels=[OUTCOME_LABEL])
+    rc_unl, out_unl = run_dual(st_fwd, action="labeled", label=OUTCOME_LABEL, labels=[LABEL, OUTCOME_LABEL])
+    check_dual("unlabeled-revokes-receipt", rc_unl, out_unl, "[trusted-files]")
+    # Synchronize revokes both labels and overrides both receipts to failure.
+    rc_syn, out_syn = run_dual(st_rev, action="synchronize", label="", labels=[LABEL, OUTCOME_LABEL])
+    check_dual("synchronize-revokes-both", rc_syn, out_syn, "[trusted-files]")
+    rc_post_syn, out_post_syn = run_dual(st_rev, action="labeled", label=OUTCOME_LABEL, labels=[LABEL, OUTCOME_LABEL])
+    check_dual("post-synchronize-stale-rejected", rc_post_syn, out_post_syn, "[trusted-files]")
+    # Live labels without receipts (stale from prior head) must be rejected in both directions.
+    rc_sl, out_sl = run_dual(tmp / "dual_stale1.json", action="labeled", label=OUTCOME_LABEL, labels=[LABEL, OUTCOME_LABEL])
+    check_dual("stale-label-rejected", rc_sl, out_sl, "[trusted-files]")
+    rc_so, out_so = run_dual(tmp / "dual_stale2.json", action="labeled", label=LABEL, labels=[LABEL, OUTCOME_LABEL])
+    check_dual("stale-outcome-rejected", rc_so, out_so, "[sloc-grant]")
+    # Receipts for a different base SHA or PR number cannot approve this candidate.
+    st_bad_base = tmp / "dual_bad_base.json"
+    st_bad_base.write_text(json.dumps({consumer_410_gov: [{"context": f"v16-gov-label/{LABEL}", "state": "success", "description": f"v16-gov pr=42 base={base}"}]}), encoding="utf-8")
+    rc_bb, out_bb = run_dual(st_bad_base, action="labeled", label=OUTCOME_LABEL, labels=[LABEL, OUTCOME_LABEL])
+    check_dual("wrong-base-receipt-rejected", rc_bb, out_bb, "[trusted-files]")
+    st_bad_pr = tmp / "dual_bad_pr.json"
+    st_bad_pr.write_text(json.dumps({consumer_410_gov: [{"context": f"v16-gov-label/{LABEL}", "state": "success", "description": f"v16-gov pr=99 base={grant_base}"}]}), encoding="utf-8")
+    rc_bp, out_bp = run_dual(st_bad_pr, action="labeled", label=OUTCOME_LABEL, labels=[LABEL, OUTCOME_LABEL])
+    check_dual("wrong-pr-receipt-rejected", rc_bp, out_bp, "[trusted-files]")
+    # Raced metadata on step 1 must not persist a receipt for step 2.
+    st_race = tmp / "dual_race.json"
+    rc_r1, out_r1 = run_dual(st_race, action="labeled", label=LABEL, labels=[LABEL], api_error="updated_at")
+    check_dual("raced-step1-rejected", rc_r1, out_r1, "revoked or superseded")
+    rc_r2, out_r2 = run_dual(st_race, action="labeled", label=OUTCOME_LABEL, labels=[LABEL, OUTCOME_LABEL])
+    check_dual("raced-step1-no-receipt", rc_r2, out_r2, "[trusted-files]")
+    print("PASS [stage2-wf-both-approvals-and-receipts] -> fwd/rev pass; missing/stale/wrong-base/wrong-pr/unlabeled/sync/race/retry rejected")
+    passed += 1
+
     # P1-A / P2-2 / P2-3e / LV5Ba / LV5BU / LV5BY regressions.
     ir_grant = ratchet({"sloc_council": {
         "stage": 1, "consumer_pr": 42, "base_sha": base[:12],

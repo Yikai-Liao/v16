@@ -10,6 +10,7 @@ permissions:
   contents: read
   pull-requests: write
   issues: write
+  statuses: write
 
 concurrency:
   group: bench-governance-guard-${{ github.event.pull_request.number }}
@@ -51,9 +52,18 @@ jobs:
           from pathlib import Path
 
           scratch = Path(sys.argv[1])
-          endpoint = f"repos/{os.environ['REPO']}/issues/{os.environ['PR_NUMBER']}/labels"
+          repo = os.environ["REPO"]
+          pr_number = os.environ["PR_NUMBER"]
+          base_sha = os.environ["BASE_SHA"]
+          head_sha = os.environ["HEAD_SHA"]
+          endpoint = f"repos/{repo}/issues/{pr_number}/labels"
           label = "trusted-bench-governance"
           outcome_label = "council-outcome-audited"
+          status_desc = f"v16-gov pr={pr_number} base={base_sha}"
+          status_ctx = {
+              label: f"v16-gov-label/{label}",
+              outcome_label: f"v16-gov-label/{outcome_label}",
+          }
 
           def live_labels():
               pages = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp", endpoint]))
@@ -61,19 +71,61 @@ jobs:
                   sys.exit("Invalid GitHub label pages")
               return {item["name"] for page in pages for item in page}
 
+          def status_entries():
+              pages = json.loads(subprocess.check_output([
+                  "gh", "api", "--paginate", "--slurp", f"repos/{repo}/commits/{head_sha}/statuses",
+              ]))
+              if not isinstance(pages, list) or not pages or not all(isinstance(page, list) for page in pages):
+                  sys.exit("Invalid GitHub commit status pages")
+              return [item for page in pages for item in page]
+
+          def has_receipt(entries, name):
+              ctx = status_ctx[name]
+              for item in entries:
+                  if isinstance(item, dict) and item.get("context") == ctx:
+                      return item.get("state") == "success" and item.get("description") == status_desc
+              return False
+
+          def post_receipt(name, state, desc):
+              subprocess.run(
+                  [
+                      "gh", "api", "-X", "POST", f"repos/{repo}/statuses/{head_sha}",
+                      "-f", f"context={status_ctx[name]}",
+                      "-f", f"state={state}",
+                      "-f", f"description={desc}",
+                  ],
+                  stdout=subprocess.DEVNULL,
+                  check=True,
+              )
+
           action = os.environ["ACTION"]
+          event_label = os.environ["EVENT_LABEL"]
           present = live_labels()
           if action == "synchronize":
               for revoke in (label, outcome_label):
                   if revoke in present:
                       subprocess.run(["gh", "api", "-X", "DELETE", f"{endpoint}/{revoke}"], stdout=subprocess.DEVNULL, check=True)
+                      post_receipt(revoke, "failure", "revoked on synchronize")
                       print(f"Removed {revoke} on synchronize; review the new head before approving again.")
+          elif action == "unlabeled" and event_label in status_ctx:
+              post_receipt(event_label, "failure", "revoked on unlabeled")
           # A pending synchronize run can be replaced. A live PR label alone is not approval
-          # of this SHA; require its own labeled event and the matching fetched head above.
-          event_label = os.environ["EVENT_LABEL"]
+          # of this SHA; require either its own fresh labeled event or a matching commit-status
+          # receipt recorded for this exact (pr, base_sha, head_sha) tuple.
           fresh_event = action == "labeled" and os.environ["GITHUB_RUN_ATTEMPT"] == "1"
-          approved = fresh_event and event_label == label and label in present
-          outcome_approved = fresh_event and event_label == outcome_label and outcome_label in present
+          event_is_gov = fresh_event and event_label in status_ctx
+          other_present = event_is_gov and any(n in present and n != event_label for n in status_ctx)
+          entries = status_entries() if other_present else []
+          approved = (
+              fresh_event
+              and label in present
+              and (event_label == label or has_receipt(entries, label))
+          )
+          outcome_approved = (
+              fresh_event
+              and outcome_label in present
+              and (event_label == outcome_label or has_receipt(entries, outcome_label))
+          )
           approval = "approved" if approved else "unapproved"
           outcome_approval = "approved" if outcome_approved else "unapproved"
           merge_tree_proc = subprocess.run([
@@ -141,6 +193,27 @@ jobs:
               or report["ok"] != (report["violations"] == [])
           ):
               sys.exit(f"incompatible BASE repo_guard report (rc={proc.returncode})")
+          # Cancellation order is not event order. Check the live PR before accepting
+          # a result or recording a receipt, including edits that do not move the pull ref.
+          if report["ok"] or event_is_gov:
+              pull = f"repos/{repo}/pulls/{pr_number}"
+              current = json.loads(subprocess.check_output(["gh", "api", pull]))
+              if (
+                  current["base"]["ref"] != "main" or current["base"]["sha"] != base_sha
+                  or current["head"]["sha"] != head_sha
+              ):
+                  sys.exit("PR base or head changed during the BASE check.")
+              if approved or outcome_approved:
+                  # updated_at has only second precision. Compare actual metadata too;
+                  # never interpolate PR text into the shell or print it in the logs.
+                  event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())["pull_request"]
+                  changed = any(current[key] != event[key] for key in ("title", "body", "draft", "state", "updated_at"))
+                  cur_labels = {item["name"] for item in current["labels"]}
+                  need_labels = [n for n, ok in ((label, approved), (outcome_label, outcome_approved)) if ok]
+                  if changed or any(n not in cur_labels for n in need_labels):
+                      sys.exit("Approval was revoked or superseded; review the current PR and reapply the label.")
+              if event_is_gov and event_label in present:
+                  post_receipt(event_label, "success", status_desc)
           if not report["ok"]:
               for violation in report["violations"][:25]:
                   print(json.dumps(violation))
@@ -149,23 +222,5 @@ jobs:
                   f"a Stage-1 council SLOC Grant, or settlement; apply {outcome_label} for a Stage-2 "
                   "outcome-audited consumer PR; malformed records or weakening are never waived."
               )
-          # Cancellation order is not event order. Check the live PR before accepting
-          # a result, including edits that do not move the pull ref.
-          pull = f"repos/{os.environ['REPO']}/pulls/{os.environ['PR_NUMBER']}"
-          current = json.loads(subprocess.check_output(["gh", "api", pull]))
-          if (
-              current["base"]["ref"] != "main" or current["base"]["sha"] != os.environ["BASE_SHA"]
-              or current["head"]["sha"] != os.environ["HEAD_SHA"]
-          ):
-              sys.exit("PR base or head changed during the BASE check.")
-          if approved or outcome_approved:
-              # updated_at has only second precision. Compare actual metadata too;
-              # never interpolate PR text into the shell or print it in the logs.
-              event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())["pull_request"]
-              changed = any(current[key] != event[key] for key in ("title", "body", "draft", "state", "updated_at"))
-              cur_labels = {item["name"] for item in current["labels"]}
-              need_label = label if approved else outcome_label
-              if changed or need_label not in cur_labels:
-                  sys.exit("Approval was revoked or superseded; review the current PR and reapply the label.")
           print(f"BASE governance passed ({approval}, outcome={outcome_approval}) for {os.environ['HEAD_SHA']}")
           PY

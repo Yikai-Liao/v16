@@ -24,6 +24,7 @@ def _run_workflow(
     repo: Path, base: str, head: str, scratch: Path, *, action: str, label: str, live: bool, attempt: int = 1,
     api_error: str | None = None, pr_number: int = 1, live_labels_list: list[str] | None = None,
     consumer_pull: dict[str, object] | None = None, consumer_pull_rc: int = 0,
+    status_store: Path | None = None,
 ) -> tuple[int, str]:
     # BaseLoader keeps the YAML key 'on' a string. Exercise the real step and its event bindings.
     workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
@@ -54,22 +55,61 @@ def _run_workflow(
         "${{ github.event.pull_request.head.sha }}": head,
     }
     (scratch / "python3").symlink_to(sys.executable)
-    gh = scratch / "gh"
-    gh.write_text(f'''#!/bin/sh
-set -eu
-endpoint=repos/fixture/repo/issues/{pr_number}/labels
-case "$*" in
-    "api --paginate --slurp $endpoint") echo "$PAGES"; exit "$API_RC" ;;
-    "api repos/fixture/repo/pulls/{pr_number}") echo "$PULL" ;;
-    "api repos/fixture/repo/pulls/42")
-        if [ "$CONSUMER_PULL_RC" -eq 0 ]; then echo "$CONSUMER_PULL"; fi
-        exit "$CONSUMER_PULL_RC"
-        ;;
-    "api -X DELETE $endpoint/trusted-bench-governance") touch "$RUNNER_TEMP/revoked" ;;
-    "api -X DELETE $endpoint/council-outcome-audited") touch "$RUNNER_TEMP/revoked-outcome" ;;
-    *) exit 2 ;;
-esac
+    st_file = status_store if status_store is not None else (scratch / "statuses.json")
+    mock_gh = scratch / "mock_gh.py"
+    mock_gh.write_text('''import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+pr = os.environ["PR_NUMBER"]
+rt = Path(os.environ["RUNNER_TEMP"])
+st_path = Path(os.environ["STATUS_STORE"])
+endpoint = f"repos/fixture/repo/issues/{pr}/labels"
+
+def load_st():
+    return json.loads(st_path.read_text(encoding="utf-8")) if st_path.exists() else {}
+
+def save_st(data):
+    st_path.write_text(json.dumps(data), encoding="utf-8")
+
+if args == ["api", "--paginate", "--slurp", endpoint]:
+    print(os.environ["PAGES"])
+    sys.exit(int(os.environ["API_RC"]))
+if args == ["api", f"repos/fixture/repo/pulls/{pr}"]:
+    print(os.environ["PULL"])
+    sys.exit(0)
+if args == ["api", "repos/fixture/repo/pulls/42"]:
+    rc = int(os.environ["CONSUMER_PULL_RC"])
+    if rc == 0:
+        print(os.environ["CONSUMER_PULL"])
+    sys.exit(rc)
+if args == ["api", "-X", "DELETE", f"{endpoint}/trusted-bench-governance"]:
+    (rt / "revoked").touch()
+    sys.exit(0)
+if args == ["api", "-X", "DELETE", f"{endpoint}/council-outcome-audited"]:
+    (rt / "revoked-outcome").touch()
+    sys.exit(0)
+if len(args) == 4 and args[:3] == ["api", "--paginate", "--slurp"] and args[3].startswith("repos/fixture/repo/commits/") and args[3].endswith("/statuses"):
+    sha = args[3].split("/")[4]
+    items = load_st().get(sha, [])
+    print(json.dumps([items]))
+    sys.exit(0)
+if len(args) == 10 and args[:3] == ["api", "-X", "POST"] and args[3].startswith("repos/fixture/repo/statuses/"):
+    sha = args[3].split("/")[4]
+    fields = {}
+    for i in (4, 6, 8):
+        if args[i] != "-f" or "=" not in args[i + 1]:
+            sys.exit(2)
+        k, v = args[i + 1].split("=", 1)
+        fields[k] = v
+    data = load_st()
+    data.setdefault(sha, []).insert(0, fields)
+    save_st(data)
+    sys.exit(0)
+sys.exit(2)
 ''', encoding="utf-8")
+    gh = scratch / "gh"
+    gh.write_text('#!/bin/sh\nset -eu\nexec "$RUNNER_TEMP/python3" -I "$RUNNER_TEMP/mock_gh.py" "$@"\n', encoding="utf-8")
     gh.chmod(0o755)
     # Rewrite the one expected remote to the fixture and forbid network transports.
     names = live_labels_list if live_labels_list is not None else ([LABEL] if live else [])
@@ -78,7 +118,7 @@ esac
         **{key: inputs[value] for key, value in step["env"].items()},
         "PATH": f"{scratch}:{os.environ['PATH']}", "TMPDIR": str(scratch), "RUNNER_TEMP": str(scratch),
         "GITHUB_RUN_ATTEMPT": str(attempt), "API_RC": "1" if api_error == "exit" else "0",
-        "PAGES": pages_payload,
+        "PAGES": pages_payload, "STATUS_STORE": str(st_file),
         "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "file",
         "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"url.{repo.as_uri()}.insteadOf",
         "GIT_CONFIG_VALUE_0": "https://x-access-token:offline@github.com/fixture/repo.git",
