@@ -66,9 +66,8 @@ def _opaque_compound_asserts(src: str, label: str) -> list[str]:
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
             and node.func.attr in ("assertTrue", "assertFalse")
-            and len(node.args) == 1
+            and node.args
             and isinstance(node.args[0], ast.BoolOp)
-            and not any(kw.arg == "msg" for kw in node.keywords)
         ):
             hits.append(f"{label}:{node.lineno}: {node.func.attr}({ast.unparse(node.args[0])})")
     return hits
@@ -430,7 +429,12 @@ class TestZ3PrimIrRules(unittest.TestCase):
                 f'const _R: &str = r#"pub const {cname}: u64 = 0x4086_33CE_8FB9_F87D;"#;\n'
                 f"pub const {cname}: u64 = 0x4086_33CE_8FB9_F87E;\n"
             )
-            self.assertEqual(_parse_u64_const(noisy, cname, f"noisy:{cname}"), 0x4086_33CE_8FB9_F87E)
+            got_const = _parse_u64_const(noisy, cname, f"noisy:{cname}")
+            self.assertEqual(
+                got_const,
+                0x4086_33CE_8FB9_F87E,
+                f"constant {cname}: got={got_const:#x} expected=0x408633ce8fb9f87e",
+            )
         doc_only_suffix = (
             '#[doc = "Previous declaration: pub const F64_SINH_MAX_BITS: u64 = 0x4086_33CE_8FB9_F87D;"]\n'
             "pub const F64_SINH_MAX_BITS: u64 = 0x4086_33CE_8FB9_F87E_u64;\n"
@@ -487,11 +491,30 @@ class TestZ3PrimIrRules(unittest.TestCase):
                 ),
             ),
         )
-        # Positive proof: lifter.rs:488-501 guard `[-2^53, 2^53]` makes `cvtsi2sd(i) > f` exact.
+        # Positive proof decomposed into 4 exhaustive cases (each < 3s on x86_64/ARM64):
+        # lifter.rs:488-501 guard `[-2^53, 2^53]` makes `cvtsi2sd(i) > f` exact.
         lim = 1 << 53
         in_exact = z3.And(i >= z3.BitVecVal(-lim, 64), i <= z3.BitVecVal(lim, 64))
-        res, detail = self._solve(z3.And(in_exact, z3.fpGT(i_as_f, f) != exact_gt))
-        self.assertEqual(res, z3.unsat, f"mixed compare unsound inside [-2^53, 2^53]: {detail}")
+        in_range_f = z3.And(z3.Not(z3.fpIsNaN(f)), z3.fpGEQ(f, f_min), z3.fpLT(f, f_max))
+        res, detail = self._solve(
+            z3.And(
+                in_exact,
+                z3.Or(
+                    z3.fpIsNaN(i_as_f),
+                    z3.fpIsInf(i_as_f),
+                    z3.fpToSBV(RTZ, i_as_f, z3.BitVecSort(64)) != i,
+                ),
+            )
+        )
+        self.assertEqual(res, z3.unsat, f"cvtsi2sd(i) not exact inside [-2^53, 2^53]: {detail}")
+        for case_lbl, cond in (
+            ("oob/nan", z3.And(in_exact, z3.Not(in_range_f), z3.fpGT(i_as_f, f) != exact_gt)),
+            ("i > trunc(f)", z3.And(in_exact, in_range_f, i > f_trunc, z3.Not(z3.fpGT(i_as_f, f)))),
+            ("i == trunc(f)", z3.And(in_exact, in_range_f, i == f_trunc, z3.fpGT(i_as_f, f) != z3.fpGT(f_trunc_fp, f))),
+            ("i < trunc(f)", z3.And(in_exact, in_range_f, i < f_trunc, z3.fpGT(i_as_f, f))),
+        ):
+            res, detail = self._solve(cond)
+            self.assertEqual(res, z3.unsat, f"mixed compare unsound [{case_lbl}]: {detail}")
         # Verify fractional tie (0 > -0.5 is True) matches Python directly.
         res, detail = self._solve(
             z3.And(i == z3.BitVecVal(0, 64), f == _fp_from_bits(0xBFE0_0000_0000_0000), z3.Not(exact_gt))
@@ -499,7 +522,14 @@ class TestZ3PrimIrRules(unittest.TestCase):
         self.assertEqual(res, z3.unsat, f"exact_gt failed 0 > -0.5: {detail}")
         # Negative control: widening guard by 1 to `[-2^53 - 1, 2^53 + 1]` admits (2^53 + 1) vs float(2^53).
         wide = z3.And(i >= z3.BitVecVal(-lim - 1, 64), i <= z3.BitVecVal(lim + 1, 64))
-        res, detail = self._solve(z3.And(wide, z3.fpGT(i_as_f, f) != exact_gt))
+        res, detail = self._solve(
+            z3.And(
+                wide,
+                i == z3.BitVecVal(lim + 1, 64),
+                f == _fp_from_bits(0x4340_0000_0000_0000),  # float(2^53)
+                z3.fpGT(i_as_f, f) != exact_gt,
+            )
+        )
         self.assertEqual(res, z3.sat, f"widened [-2^53-1, 2^53+1] mutant escaped: {detail}")
         exact_cmp = (lim + 1) > float(lim)
         rounded_cmp = float(lim + 1) > float(lim)
@@ -512,9 +542,27 @@ class TestZ3PrimIrRules(unittest.TestCase):
     def test_no_opaque_compound_asserts(self) -> None:
         self_src = pathlib.Path(__file__).read_text(encoding="utf-8")
         self.assertEqual(_opaque_compound_asserts(self_src, "tests/test_z3_prim_ir.py"), [])
-        bad_src = "def check(t, a, b):\n    t.assertTrue(a and b)\n    t.assertFalse(a or b)\n"
-        self.assertEqual(len(_opaque_compound_asserts(bad_src, "bad.py")), 2)
-        ok_src = 'def check(t, a, b):\n    t.assertTrue(a and b, "ctx")\n    t.assertEqual((a, b), (True, False), "ctx")\n'
+        bad_src = (
+            "def check(t, a, b, p, q, u, v, lim):\n"
+            "    t.assertTrue(a and b)\n"
+            '    t.assertTrue(p and q, "ctx")\n'
+            "    t.assertTrue(u and v, msg=None)\n"
+            "    t.assertTrue((lim + 1) > float(lim) and not (float(lim + 1) > float(lim)))\n"
+            '    t.assertFalse(a or b, msg="placeholder")\n'
+        )
+        expected_hits = [
+            "bad.py:2: assertTrue(a and b)",
+            "bad.py:3: assertTrue(p and q)",
+            "bad.py:4: assertTrue(u and v)",
+            "bad.py:5: assertTrue(lim + 1 > float(lim) and (not float(lim + 1) > float(lim)))",
+            "bad.py:6: assertFalse(a or b)",
+        ]
+        got_hits = _opaque_compound_asserts(bad_src, "bad.py")
+        self.assertEqual(got_hits, expected_hits, f"detector mismatch: got={got_hits!r} expected={expected_hits!r}")
+        ok_src = (
+            "def check(t, exact_cmp, rounded_cmp, lim):\n"
+            '    t.assertEqual((exact_cmp, rounded_cmp), (True, False), f"({lim + 1}, {float(lim)!r}): got=({exact_cmp}, {rounded_cmp})")\n'
+        )
         self.assertEqual(_opaque_compound_asserts(ok_src, "ok.py"), [])
 
 
