@@ -319,6 +319,9 @@ struct LiftCtx<'a, 'py> {
     canon: &'a CanonicalBuiltins,
     watch_key: Option<WatchFn>,
     graph: PrimGraph,
+    free_params: Vec<ValueId>,
+    block_derefs: BTreeMap<BlockId, Vec<u16>>,
+    deref_in_loop: bool,
     blocks_by_key: BTreeMap<(usize, FrameShape), Vec<BlockId>>,
     header_pins: BTreeMap<BlockId, Vec<Pin>>,
     states_per_pc: Vec<usize>,
@@ -804,6 +807,30 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             let (ins, next_pc) = (self.insns[pc], pc + 1);
             match ins.op {
                 Op::Nop => {}
+                Op::CopyFreeVars(n) => {
+                    if n as usize != self.free_params.len() {
+                        return Err(s_err("COPY_FREE_VARS mismatch"));
+                    }
+                }
+                Op::LoadDeref(idx) => {
+                    let free_idx = usize::from(idx)
+                        .checked_sub(self.meta.nlocals())
+                        .filter(|&j| j < self.free_params.len())
+                        .ok_or_else(|| s_err("LOAD_DEREF out of bounds"))?;
+                    if self
+                        .analysis
+                        .loops
+                        .iter()
+                        .any(|(&h, lp)| h <= pc && pc <= lp.end_pc)
+                    {
+                        self.deref_in_loop = true;
+                    }
+                    self.block_derefs
+                        .entry(bb)
+                        .or_default()
+                        .push(free_idx as u16);
+                    frame.push_val(self.free_params[free_idx]);
+                }
                 Op::LoadFast(i) => frame.push_val(frame.load_local(i)?),
                 Op::LoadFastPair(a, b) => {
                     frame.push_val(frame.load_local(a)?);
@@ -1071,7 +1098,8 @@ fn op_live(op: CanonicalOp, next: Option<usize>, off: &BTreeMap<u32, usize>) -> 
         Op::StoreLoadFast(st, ld) => (fall, [Some(ld), None], [Some(st), None]),
         Op::LoadFast(a) => (fall, [Some(a), None], nl),
         Op::LoadFastPair(a, b) => (fall, [Some(a), Some(b)], nl),
-        Op::Nop | Op::LoadConst(_) | Op::LoadSmallInt(_) | Op::LoadObject(_) => (fall, nl, nl),
+        Op::Nop | Op::CopyFreeVars(_) | Op::LoadDeref(_) => (fall, nl, nl),
+        Op::LoadConst(_) | Op::LoadSmallInt(_) | Op::LoadObject(_) => (fall, nl, nl),
         Op::LoadGlobal(..) | Op::LoadAttr(..) | Op::Call(_) | Op::BuildTuple(_) => (fall, nl, nl),
         Op::BinaryOp(_) | Op::UnaryNeg | Op::UnaryInvert | Op::UnaryNot => (fall, nl, nl),
         Op::CompareOp(_) | Op::ToBool | Op::GetIter | Op::PopIter | Op::PopTop => (fall, nl, nl),
@@ -1267,10 +1295,13 @@ pub fn is_scalar_candidate(meta: &CodeMeta<'_>) -> bool {
         return false;
     }
     let mut prev_global = false;
+    let (nlocals, nfree) = (meta.nlocals(), meta.nfreevars());
     for item in meta.decode() {
         let Ok(ins) = item else { return false };
         if matches!(ins.op, Op::Unsupported(_) | Op::BuildTuple(0 | 1))
             || (!prev_global && matches!(ins.op, Op::LoadAttr(..)))
+            || matches!(ins.op, Op::CopyFreeVars(n) if n as usize != nfree)
+            || matches!(ins.op, Op::LoadDeref(i) if usize::from(i) < nlocals || usize::from(i) - nlocals >= nfree)
         {
             return false;
         }
@@ -1304,7 +1335,11 @@ pub fn lift_function<'py>(
     if !meta.is_plain_scalar_sig() {
         return Err(s_err("unsupported signature or flags"));
     }
-    if meta.argcount() != arg_types.len() {
+    let total_params = meta
+        .argcount()
+        .checked_add(meta.nfreevars())
+        .ok_or_else(|| LiftErr::UnsupportedArgTypes("argcount overflow".into()))?;
+    if total_params != arg_types.len() {
         return Err(LiftErr::UnsupportedArgTypes("argcount mismatch".into()));
     }
     let (mut insns, mut offset_to_idx) = (Vec::new(), BTreeMap::new());
@@ -1319,12 +1354,16 @@ pub fn lift_function<'py>(
     let analysis = analyze_bytecode(&insns, &offset_to_idx, meta.nlocals())?;
     let mut graph = PrimGraph::new(arg_types.to_vec());
     let entry = graph.entry;
+    let argc = meta.argcount();
     let entry_frame = Frame {
         locals: (0..meta.nlocals())
-            .map(|i| (i < arg_types.len()).then(|| graph.param(entry, i as u16)))
+            .map(|i| (i < argc).then(|| graph.param(entry, i as u16)))
             .collect(),
         stack: Vec::new(),
     };
+    let free_params: Vec<ValueId> = (0..meta.nfreevars())
+        .map(|j| graph.param(entry, (argc + j) as u16))
+        .collect();
     let n_insns = insns.len();
     let mut ctx = LiftCtx {
         py,
@@ -1338,6 +1377,9 @@ pub fn lift_function<'py>(
         canon,
         watch_key,
         graph,
+        free_params,
+        block_derefs: BTreeMap::new(),
+        deref_in_loop: false,
         blocks_by_key: BTreeMap::new(),
         header_pins: BTreeMap::new(),
         states_per_pc: vec![0; n_insns],
@@ -1348,6 +1390,18 @@ pub fn lift_function<'py>(
     ctx.emit_jump(entry, 0, &entry_frame, &[])?;
     while let Some((pc, shape, bb)) = ctx.worklist.pop_front() {
         ctx.process_block(pc, &shape, bb)?;
+    }
+    if island::abi_layout().is_free_threaded != 0
+        && (ctx.deref_in_loop || has_non_linear_deref(&ctx.graph, &ctx.block_derefs))
+    {
+        return Err(LiftErr::UnsupportedArgTypes(
+            "non-linearizable closure deref on 3.15t".into(),
+        ));
+    }
+    if !ctx.free_params.is_empty() && has_escaping_free_capture(&ctx.graph, &ctx.free_params) {
+        return Err(LiftErr::UnsupportedArgTypes(
+            "escaping closure capture".into(),
+        ));
     }
     let ret_kind = ctx.ret_kind.ok_or_else(|| s_err("no reachable return"))?;
     verify_graph(&ctx.graph).map_err(|e| LiftErr::Structural(format!("verify_graph: {e:?}")))?;
@@ -1363,6 +1417,57 @@ pub fn lift_function<'py>(
         epoch_checks: ctx.watched_epochs,
         guards_in_loop,
         has_safepoint,
+    })
+}
+
+fn has_non_linear_deref(graph: &PrimGraph, block_derefs: &BTreeMap<BlockId, Vec<u16>>) -> bool {
+    let mut max_in: BTreeMap<BlockId, u16> = BTreeMap::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (bid, blk) in &graph.blocks {
+            let mut cur = max_in.get(&bid).copied();
+            if let Some(ds) = block_derefs.get(&bid) {
+                for &idx in ds {
+                    if cur.is_some_and(|prev| prev >= idx) {
+                        return true;
+                    }
+                    cur = Some(idx);
+                }
+            }
+            if let Some(out) = cur {
+                for (to, _) in blk.term.succs().into_iter().flatten() {
+                    if max_in.get(&to).is_none_or(|&old| out > old) {
+                        max_in.insert(to, out);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_escaping_free_capture(graph: &PrimGraph, free_params: &[ValueId]) -> bool {
+    let mut aliases: std::collections::BTreeSet<ValueId> = free_params.iter().copied().collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for blk in graph.blocks.values() {
+            for (to, args) in blk.term.succs().into_iter().flatten() {
+                for (&a, &(p, _)) in args.iter().zip(&graph.blocks[to].params) {
+                    if aliases.contains(&a) && aliases.insert(p) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    let escapes = |v: ValueId| graph.value_types[v] != ValType::Bool && aliases.contains(&v);
+    graph.blocks.values().any(|blk| match &blk.term {
+        Terminator::Return(v) => escapes(*v),
+        Terminator::ReturnTuple(vs) => vs.iter().any(|&v| escapes(v)),
+        Terminator::Jump { .. } | Terminator::BranchIf { .. } | Terminator::Deopt { .. } => false,
     })
 }
 

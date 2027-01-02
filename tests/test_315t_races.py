@@ -752,6 +752,202 @@ class TestFreeThreadedRaces(unittest.TestCase):
         finally:
             if hasattr(builtins, bname):
                 delattr(builtins, bname)
+    def test_closure_cell_race_315t(self) -> None:
+        """Concurrent nonlocal writes, deletes, and type swaps stay memory-safe on 3.15t."""
+        _V16.enable(warmup=1)
+        x: Any = 10
+        y: Any = 20
+
+        def read_cells(a: int) -> Any:
+            b = a + 1
+            return b + x + y
+
+        def set_x(v: Any) -> None:
+            nonlocal x
+            x = v
+
+        def del_x() -> None:
+            nonlocal x
+            del x
+
+        def set_y(v: Any) -> None:
+            nonlocal y
+            y = v
+
+        for _ in range(3):
+            self.assertEqual(read_cells(3), 34)
+        assert_native_witness(self, _V16.inspect(read_cells), min_calls=2, label="read_cells_warm")
+
+        x_vals: tuple[Any, ...] = (10, 20, -3, 2.5, "oops", 7)
+        y_vals: tuple[Any, ...] = (20, 5, True, 0.5)
+        valid_sums = {
+            xv + yv
+            for xv in x_vals
+            if not isinstance(xv, str)
+            for yv in y_vals
+        }
+        bar = threading.Barrier(6)
+        errors: list[BaseException] = []
+        err_lock = threading.Lock()
+        rounds = 300
+
+        def record_err(exc: BaseException) -> None:
+            with err_lock:
+                errors.append(exc)
+
+        def reader(tid: int) -> None:
+            try:
+                bar.wait()
+                for i in range(rounds):
+                    arg = (tid + i) & 7
+                    try:
+                        got = read_cells(arg)
+                    except (TypeError, NameError):
+                        continue
+                    diff = got - (arg + 1)
+                    if diff not in valid_sums:
+                        raise AssertionError(f"torn/bad cell result: arg={arg} got={got} diff={diff}")
+            except Exception as exc:  # noqa: BLE001 - capture worker assertion/failure for main thread
+                record_err(exc)
+
+        def writer_x() -> None:
+            try:
+                bar.wait()
+                for i in range(rounds):
+                    if i % 7 == 0:
+                        del_x()
+                    else:
+                        set_x(x_vals[i % len(x_vals)])
+            except Exception as exc:  # noqa: BLE001 - capture worker failure for main thread
+                record_err(exc)
+
+        def writer_y() -> None:
+            try:
+                bar.wait()
+                for i in range(rounds):
+                    set_y(y_vals[i % len(y_vals)])
+            except Exception as exc:  # noqa: BLE001 - capture worker failure for main thread
+                record_err(exc)
+
+        threads = [
+            *(threading.Thread(target=reader, args=(tid,)) for tid in range(4)),
+            threading.Thread(target=writer_x),
+            threading.Thread(target=writer_y),
+        ]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        self.assertEqual(errors, [], f"concurrent closure cell errors: {errors}")
+
+        set_x(10)
+        set_y(20)
+        self.assertEqual(read_cells(3), 34)
+        self.assertEqual(_V16.inspect(read_cells)["deopt_exits"], 0)
+
+    def test_closure_order_and_stop_315t(self) -> None:
+        """Out-of-order multi-cell reads and loop stop-flags preserve Python order on 3.15t."""
+        _V16.enable(warmup=1)
+        x = 0
+        y = 0
+
+        def read_yx() -> int:
+            return y - x
+
+        def write_xy() -> None:
+            nonlocal x, y
+            x = 1
+            y = 1
+
+        # co_freevars=('x', 'y'), bytecode reads y then x -> only 0 or -1 allowed (never 1).
+        self.assertEqual(read_yx.__code__.co_freevars, ("x", "y"))
+        impossible: list[int] = []
+        for _ in range(200):
+            x = 0
+            y = 0
+            bar = threading.Barrier(2)
+
+            def writer() -> None:
+                bar.wait()
+                write_xy()
+
+            wt = threading.Thread(target=writer)
+            wt.start()
+            bar.wait()
+            v = read_yx()
+            wt.join(timeout=5.0)
+            self.assertFalse(wt.is_alive(), "writer timed out")
+            if v == 1:
+                impossible.append(v)
+        self.assertEqual(impossible, [], f"impossible y - x == 1 observed: {impossible}")
+
+        stop = False
+
+        def spin_stop() -> int:
+            n = 0
+            while not stop:
+                n += 1
+            return n
+
+        def trigger() -> None:
+            nonlocal stop
+            stop = True
+
+        for _ in range(3):
+            stop = True
+            self.assertEqual(spin_stop(), 0)
+        stop = False
+        tt = threading.Timer(0.01, trigger)
+        tt.start()
+        try:
+            rt = threading.Thread(target=spin_stop)
+            rt.start()
+            rt.join(timeout=2.0)
+            self.assertFalse(rt.is_alive(), "spin_stop missed nonlocal stop update")
+        finally:
+            stop = True
+            tt.cancel()
+            tt.join(timeout=2.0)
+
+    def test_code_replace_during_compile(self) -> None:
+        """Replacing closure __code__ mid-compile must never poison sibling closures."""
+        import threading
+
+        def make_a(v: int):
+            def fn(x: int) -> int:
+                return x + v + 1
+
+            return fn
+
+        def make_b(v: int):
+            def fn(x: int) -> int:
+                return x + v + 100
+
+            return fn
+
+        code_a = make_a(0).__code__
+        code_b = make_b(0).__code__
+        for _ in range(32):
+            f = make_a(5)
+            stop = threading.Event()
+
+            def flipper(target=f, ev=stop) -> None:
+                while not ev.is_set():
+                    target.__code__ = code_b
+                    target.__code__ = code_a
+
+            t = threading.Thread(target=flipper)
+            t.start()
+            try:
+                for _ in range(8):
+                    got = f(10)
+                    self.assertIn(got, (16, 115), f"unexpected result={got}")
+            finally:
+                stop.set()
+                t.join(timeout=2.0)
+            sib = make_a(7)
+            for _ in range(3):
+                self.assertEqual(sib(10), 18, "sibling with code_a saw code_b body")
 
 
 if __name__ == "__main__":

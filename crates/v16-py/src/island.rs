@@ -20,6 +20,8 @@ type PyObj = ffi::PyObject;
 
 pub const ENTER_OK: u32 = 0;
 pub const ENTER_OBSERVED: u32 = 1;
+pub const ENTER_NOT_PLAIN: u32 = 3;
+pub const ENTER_TOO_SMALL: u32 = 4;
 pub const FUNC_EV_CREATE: u32 = 0;
 pub const FUNC_EV_DESTROY: u32 = 1;
 pub const FUNC_EV_INVALIDATE: u32 = 2;
@@ -142,6 +144,8 @@ abi_struct! {
         argcount: i32,
         kwonlyargcount: i32,
         nlocals: i32,
+        ncellvars: i32,
+        nfreevars: i32,
         flags: i32,
         code_len: usize,
         units: *const u16,
@@ -248,6 +252,15 @@ unsafe extern "C" {
         n: usize,
         raw: *mut u64,
         tags: *mut u8,
+    ) -> u32;
+    fn v16_enter_closure(
+        f: *mut PyObj,
+        a: *const *mut PyObj,
+        n: usize,
+        raw: *mut u64,
+        tags: *mut u8,
+        cap: usize,
+        total_out: *mut usize,
     ) -> u32;
     fn v16_eval_breaker_snapshot(eb: *mut *const usize, clean: *mut u64) -> c_int;
     fn v16_unbox_scalar(obj: *mut PyObj, bits: *mut u64) -> u32;
@@ -488,7 +501,7 @@ mod raw_op {
         LOAD_CONST, LOAD_SMALL_INT, LOAD_OBJECT, LOAD_GLOBAL, LOAD_ATTR, BINARY_OP,
         UNARY_NEG, UNARY_INVERT, UNARY_NOT, COMPARE_OP, TO_BOOL, POP_JUMP_IF,
         POP_JUMP_NONE, JUMP, GET_ITER, FOR_ITER, POP_ITER, POP_TOP, PUSH_NULL,
-        COPY, SWAP, CALL, BUILD_TUPLE, RETURN_VALUE,
+        COPY, SWAP, CALL, BUILD_TUPLE, RETURN_VALUE, COPY_FREE_VARS, LOAD_DEREF,
     );
 }
 
@@ -542,6 +555,8 @@ pub enum CanonicalOp {
     Call(u32),
     BuildTuple(u32),
     ReturnValue,
+    CopyFreeVars(u32),
+    LoadDeref(u16),
     Unsupported(u32),
 }
 
@@ -578,9 +593,16 @@ impl<'py> CodeMeta<'py> {
     pub fn nlocals(&self) -> usize {
         self.raw.nlocals as usize
     }
+    pub fn nfreevars(&self) -> usize {
+        self.raw.nfreevars as usize
+    }
     pub fn is_plain_scalar_sig(&self) -> bool {
         self.raw.kwonlyargcount == 0
-            && self.argcount() <= usize::from(u16::MAX)
+            && self.raw.ncellvars == 0
+            && self
+                .argcount()
+                .checked_add(self.nfreevars())
+                .is_some_and(|n| n <= usize::from(u16::MAX))
             && (self.raw.flags & UNSUPPORTED_CO_FLAGS) == 0
             && self.raw.code_len > 0
     }
@@ -668,6 +690,8 @@ impl<'py> Iterator for CodeIter<'py> {
             raw_op::CALL => Op::Call(r.arg),
             raw_op::BUILD_TUPLE => Op::BuildTuple(r.arg),
             raw_op::RETURN_VALUE => Op::ReturnValue,
+            raw_op::COPY_FREE_VARS => Op::CopyFreeVars(r.arg),
+            raw_op::LOAD_DEREF => Op::LoadDeref(r.arg as u16),
             _ => Op::Unsupported(r.arg),
         };
         Some(Ok(CanonicalInstr {
@@ -707,6 +731,31 @@ pub fn enter_wide(
     assert_eq!(raw.len(), tags.len());
     // SAFETY: Caller provides valid `func`, `args`, and equally sized output slices.
     unsafe { v16_enter_wide(func, args, raw.len(), raw.as_mut_ptr(), tags.as_mut_ptr()) }
+}
+
+#[inline]
+pub fn enter_closure(
+    func: *mut PyObj,
+    args: *const *mut PyObj,
+    nargs: usize,
+    raw: &mut [u64],
+    tags: &mut [u8],
+) -> (u32, usize) {
+    assert_eq!(raw.len(), tags.len());
+    let mut total = 0usize;
+    // SAFETY: Caller provides valid `func`, `args[..nargs]`, and equally sized output slices.
+    let st = unsafe {
+        v16_enter_closure(
+            func,
+            args,
+            nargs,
+            raw.as_mut_ptr(),
+            tags.as_mut_ptr(),
+            raw.len(),
+            &mut total,
+        )
+    };
+    (st, total)
 }
 
 #[inline]

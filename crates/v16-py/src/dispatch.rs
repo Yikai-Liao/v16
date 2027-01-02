@@ -14,7 +14,7 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 use seize::Guard as _;
-use stria::FlatMap;
+use stria::{FlatMap, FlatSet};
 use v16_codegen::{
     CompiledArtifact, JitRuntime, LibmTable, STATUS_DEOPT, STATUS_OK, STATUS_SAFEPOINT, TargetArch,
     compile_graph,
@@ -274,7 +274,6 @@ impl Drop for PublishedHandle {
 
 pub struct CompiledFn {
     pub unit: Arc<CodeUnit>,
-    published: OnceLock<PublishedHandle>,
     pub sig: SigKey,
     pub ret_kind: RetKind,
     pub has_safepoint: bool,
@@ -454,9 +453,16 @@ impl std::fmt::Debug for BudgetBlock {
     }
 }
 
+/// Per-function installation pairing a possibly shared `CompiledFn` with its own SMR handle.
+#[derive(Clone)]
+pub struct InstalledSpec {
+    pub comp: Arc<CompiledFn>,
+    published: Arc<PublishedHandle>,
+}
+
 enum InstallOutcome {
-    Existing(Arc<CompiledFn>),
-    Installed(Arc<CompiledFn>),
+    Existing(InstalledSpec),
+    Installed(InstalledSpec),
     Blocked(BudgetBlock),
     StaleEpochs,
     Skipped,
@@ -468,7 +474,7 @@ pub struct FnRecord {
     pub orig_vc: VectorcallFn,
     pub counters: Arc<FnCounters>,
     pub compiling: Arc<AtomicBool>,
-    pub specs: Vec<Arc<CompiledFn>>,
+    pub specs: Vec<InstalledSpec>,
     pub rejected_sigs: Vec<SigKey>,
     pub blocked_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
     pub blocked_fuel_epoch: Option<u64>,
@@ -569,8 +575,8 @@ impl FnRecord {
             return InstallOutcome::StaleEpochs;
         }
         // Existing peer spec wins before budget checks so duplicate races refund cleanly.
-        if let Some(ex) = self.specs.iter().find(|s| s.sig == new_c.sig) {
-            return InstallOutcome::Existing(Arc::clone(ex));
+        if let Some(ex) = self.specs.iter().find(|s| s.comp.sig == new_c.sig) {
+            return InstallOutcome::Existing(ex.clone());
         }
         if self.specs.len() >= MAX_SPECS_PER_FN {
             return InstallOutcome::Skipped;
@@ -593,21 +599,22 @@ impl FnRecord {
         self.remove_size_block(budget, &new_c.sig);
         self.rejected_sigs.retain(|s| *s != new_c.sig);
         self.unsupported_misses = 0;
-        let _ = new_c.published.set(PublishedHandle::new(PublishedSpec {
-            unit: Arc::clone(&new_c.unit),
-            counters: Arc::clone(&self.counters),
-            retired: AtomicU64::new(0),
-        }));
-        self.specs.push(Arc::clone(&new_c));
+        let installed = InstalledSpec {
+            published: Arc::new(PublishedHandle::new(PublishedSpec {
+                unit: Arc::clone(&new_c.unit),
+                counters: Arc::clone(&self.counters),
+                retired: AtomicU64::new(0),
+            })),
+            comp: new_c,
+        };
+        self.specs.push(installed.clone());
         ticket.commit();
-        InstallOutcome::Installed(new_c)
+        InstallOutcome::Installed(installed)
     }
 
     fn mark_specs_retired(&self) {
         for s in &self.specs {
-            if let Some(h) = s.published.get() {
-                h.mark_retired();
-            }
+            s.published.mark_retired();
         }
     }
 
@@ -624,7 +631,7 @@ impl FnRecord {
     }
 
     fn code_bytes(&self) -> usize {
-        self.specs.iter().map(|s| s.unit.len()).sum()
+        self.specs.iter().map(|s| s.comp.unit.len()).sum()
     }
 }
 
@@ -673,11 +680,21 @@ impl TraceOrder {
     }
 }
 
+const MAX_REJECTED_CLOSURE_CODES: usize = 64;
+const MAX_COMPILED_CLOSURE_CODES: usize = 32;
+
+#[derive(Default)]
+struct ClosureCodeCache {
+    rejected: Vec<Py<PyAny>>,
+    compiled: Vec<(Py<PyAny>, Arc<CompiledFn>)>,
+}
+
 #[derive(Default)]
 struct Engine {
     pool: CodePool,
     libm_table: LibmTable,
     registry: V16Mutex<FlatMap<usize, FnRecord>>,
+    closure_cache: V16Mutex<ClosureCodeCache>,
     dict_epochs: V16Mutex<FlatMap<usize, DictEpochEntry>>,
     verify_tokens: V16Mutex<FlatMap<u64, VerifyToken>>,
     canon: OnceLock<CanonicalBuiltins>,
@@ -998,13 +1015,21 @@ fn box_result(out_bits: &[u64], ret_kind: &RetKind) -> *mut PyObj {
     }
 }
 
+type CompileArtifactOk = (
+    LiftedFn,
+    SigKey,
+    CompiledArtifact,
+    OptStats,
+    Option<Py<PyAny>>,
+);
+
 fn compile_to_artifact(
     py: Python<'_>,
     func: *mut PyObj,
-    resolve_types: impl FnOnce(usize) -> Result<Vec<ValType>, LiftErr>,
+    resolve_types: impl FnOnce(usize, usize) -> Result<Vec<ValType>, LiftErr>,
     arch: TargetArch,
     watch: Option<WatchFn>,
-) -> Result<(LiftedFn, SigKey, CompiledArtifact, OptStats), LiftErr> {
+) -> Result<CompileArtifactOk, LiftErr> {
     if !island::is_main_interpreter() {
         return Err(LiftErr::Structural("subinterpreters unsupported".into()));
     }
@@ -1016,23 +1041,52 @@ fn compile_to_artifact(
         .as_ref()
         .and_then(|c| island::code_meta(py, c.as_ptr()))
         .ok_or_else(|| LiftErr::Structural("code_meta failed".into()))?;
-    let arg_types = resolve_types(meta.argcount())?;
+    let arg_types = resolve_types(meta.argcount(), meta.nfreevars())?;
     let mut lifted = lift_function(py, &fi, &meta, &arg_types, ensure_canon(py), watch)?;
     let opt = optimize_graph(&mut lifted.graph);
     lifted.guards_in_loop = guards_in_loops(&lifted.graph) as u64;
     let art = compile_graph(&lifted.graph, arch).map_err(|e| LiftErr::Structural(e.to_string()))?;
-    Ok((lifted, SigKey::from_types(&arg_types), art, opt))
+    let code_ref = (meta.nfreevars() > 0)
+        .then(|| fi.code.as_ref().map(|c| c.clone().unbind()))
+        .flatten();
+    Ok((lifted, SigKey::from_types(&arg_types), art, opt, code_ref))
 }
 
 fn infer_sample_arg_types(
+    func: *mut PyObj,
     sample_args: Option<&Bound<'_, PyTuple>>,
     argcount: usize,
+    nfreevars: usize,
 ) -> Result<Vec<ValType>, LiftErr> {
-    let Some(tup) = sample_args.filter(|t| !t.is_empty()) else {
-        return Ok(vec![ValType::I64; argcount]);
+    let total = argcount
+        .checked_add(nfreevars)
+        .ok_or_else(|| LiftErr::Structural("signature arity overflow".into()))?;
+    let Some(tup) = sample_args else {
+        return Ok(vec![ValType::I64; total]);
     };
+    if tup.is_empty() && argcount > 0 {
+        return if nfreevars > 0 {
+            Err(LiftErr::Structural("sample_args length mismatch".into()))
+        } else {
+            Ok(vec![ValType::I64; total])
+        };
+    }
     if tup.len() != argcount {
         return Err(LiftErr::Structural("sample_args length mismatch".into()));
+    }
+    if nfreevars > 0 {
+        let raw_args: Vec<_> = tup.iter().map(|o| o.as_ptr()).collect();
+        let (mut raw, mut tags) = (vec![0u64; total], vec![0u8; total]);
+        let (st, written) =
+            island::enter_closure(func, raw_args.as_ptr(), argcount, &mut raw, &mut tags);
+        if st != island::ENTER_OK || written != total {
+            return Err(LiftErr::Structural(
+                "closure sample_args require live scalar cells".into(),
+            ));
+        }
+        return SigKey::from_tags(&tags[..total])
+            .map(|k| k.to_vec())
+            .ok_or_else(|| LiftErr::Structural("bad closure arg or cell tag".into()));
     }
     tup.iter()
         .enumerate()
@@ -1080,12 +1134,12 @@ pub(crate) fn compile_dry_run<'py>(
     match compile_to_artifact(
         py,
         func_ptr,
-        |n| infer_sample_arg_types(sample_args, n),
+        |n, f| infer_sample_arg_types(func_ptr, sample_args, n, f),
         target,
         None,
     ) {
         Err(e) => err = e.message().to_owned(),
-        Ok((lifted, _, art, _)) => {
+        Ok((lifted, _, art, _, _)) => {
             ok = true;
             code_bytes = art.code().len() as u64;
             for (iid, inst) in lifted.graph.insts.iter() {
@@ -1127,10 +1181,10 @@ pub(crate) fn dry_run<'py>(
     arch: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let target = parse_target_arch(arch)?;
-    let (_, _, art, _) = compile_to_artifact(
+    let (_, _, art, _, _) = compile_to_artifact(
         py,
         require_py_func(func)?,
-        |n| Ok(vec![ValType::I64; n]),
+        |n, f| Ok(vec![ValType::I64; n + f]),
         target,
         None,
     )
@@ -1198,18 +1252,20 @@ fn finish_non_ok_exit(
 }
 
 fn retire_stale_in_record(rec: &mut FnRecord) -> usize {
-    if !rec.specs.iter().any(|s| !epochs_valid(&s.epoch_checks)) {
+    if !rec
+        .specs
+        .iter()
+        .any(|s| !epochs_valid(&s.comp.epoch_checks))
+    {
         return 0;
     }
     let mut kept = Vec::with_capacity(rec.specs.len());
     let mut stale = Vec::new();
     for s in rec.specs.drain(..) {
-        if epochs_valid(&s.epoch_checks) {
+        if epochs_valid(&s.comp.epoch_checks) {
             kept.push(s);
         } else {
-            if let Some(h) = s.published.get() {
-                h.mark_retired();
-            }
+            s.published.mark_retired();
             stale.push(s);
         }
     }
@@ -1279,11 +1335,18 @@ fn allocate_code_unit(
     Ok(unit)
 }
 
+type BuiltCompiled = (
+    Arc<CompiledFn>,
+    String,
+    FuelTicket<'static>,
+    Option<Py<PyAny>>,
+);
+
 fn build_compiled(
     py: Python<'_>,
     f: *mut PyObj,
     sig: Option<SigKey>,
-) -> Result<(Arc<CompiledFn>, String, FuelTicket<'static>), BuildFail> {
+) -> Result<BuiltCompiled, BuildFail> {
     let (t0, eng) = (Instant::now(), engine());
     let ticket = eng
         .budget
@@ -1292,10 +1355,10 @@ fn build_compiled(
     let arch =
         TargetArch::host().map_err(|e| BuildFail::Lift(LiftErr::Structural(e.to_string())))?;
     let _ = ensure_watchers();
-    let (lifted, sig, art, opt) = compile_to_artifact(
+    let (lifted, sig, art, opt, code_ref) = compile_to_artifact(
         py,
         f,
-        |n| Ok(sig.map_or_else(|| vec![ValType::I64; n], |s| s.to_vec())),
+        |n, fr| Ok(sig.map_or_else(|| vec![ValType::I64; n + fr], |s| s.to_vec())),
         arch,
         Some(watch_dict_key),
     )
@@ -1318,7 +1381,6 @@ fn build_compiled(
     .map_err(|e| BuildFail::Lift(LiftErr::Structural(e.to_string())))?;
     let comp = CompiledFn {
         unit,
-        published: OnceLock::new(),
         sig,
         ret_kind: lifted.ret_kind,
         has_safepoint: lifted.has_safepoint,
@@ -1334,7 +1396,7 @@ fn build_compiled(
         lowered_intrinsics: graph_intrinsics(&lifted.graph),
         compile_ns: u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
     };
-    Ok((Arc::new(comp), fn_qualname(py, f), ticket))
+    Ok((Arc::new(comp), fn_qualname(py, f), ticket, code_ref))
 }
 
 fn record_compile_failure(
@@ -1431,27 +1493,57 @@ fn record_budget_block(key: usize, start_epoch: u64, block: BudgetBlock, count_f
     log_budget_block(&block);
 }
 
+fn lookup_closure_cache(code_ptr: usize, sig: &SigKey) -> Option<Arc<CompiledFn>> {
+    let cache = engine().closure_cache.lock();
+    cache
+        .compiled
+        .iter()
+        .find(|(code, comp)| {
+            code.as_ptr() as usize == code_ptr
+                && &comp.sig == sig
+                && epochs_valid(&comp.epoch_checks)
+        })
+        .map(|(_, comp)| Arc::clone(comp))
+}
+
 fn compile_and_install(
     py: Python<'_>,
     func: *mut PyObj,
     start_epoch: u64,
     sig_opt: Option<SigKey>,
     unhook_vc: Option<VectorcallFn>,
-) -> Option<(Arc<CompiledFn>, Arc<FnCounters>)> {
+) -> Option<(InstalledSpec, Arc<FnCounters>)> {
     let (key, eng, count_fallback) = (func as usize, engine(), unhook_vc.is_some());
-    let (new_c, qname, mut ticket) = match build_compiled(py, func, sig_opt.clone()) {
-        Ok(triple) => triple,
-        Err(BuildFail::Budget(block)) => {
-            record_budget_block(key, start_epoch, block, count_fallback);
-            return None;
-        }
-        Err(BuildFail::Lift(err)) => {
-            if record_compile_failure(key, start_epoch, sig_opt, err, count_fallback)
-                && let Some(orig_vc) = unhook_vc
-            {
-                island::fn_set_vectorcall(func, orig_vc);
+    let cached = sig_opt.as_ref().and_then(|s| {
+        let fi = island::fn_info(py, func)?;
+        let code = fi.code?;
+        let meta = island::code_meta(py, code.as_ptr())?;
+        (meta.nfreevars() > 0).then(|| lookup_closure_cache(code.as_ptr() as usize, s))?
+    });
+    let (new_c, qname, mut ticket, mut built_code) = if let Some(c) = cached {
+        let ticket = match eng.budget.try_reserve_fuel() {
+            Ok(t) => t,
+            Err(ep) => {
+                record_budget_block(key, start_epoch, BudgetBlock::Fuel(ep), count_fallback);
+                return None;
             }
-            return None;
+        };
+        (c, fn_qualname(py, func), ticket, None)
+    } else {
+        match build_compiled(py, func, sig_opt.clone()) {
+            Ok(quad) => quad,
+            Err(BuildFail::Budget(block)) => {
+                record_budget_block(key, start_epoch, block, count_fallback);
+                return None;
+            }
+            Err(BuildFail::Lift(err)) => {
+                if record_compile_failure(key, start_epoch, sig_opt, err, count_fallback)
+                    && let Some(orig_vc) = unhook_vc
+                {
+                    island::fn_set_vectorcall(func, orig_vc);
+                }
+                return None;
+            }
         }
     };
     let (mut installed_seq, mut blocked_out, code_bytes) = (None, None, new_c.unit.len());
@@ -1492,6 +1584,26 @@ fn compile_and_install(
         log_budget_block(block);
     }
     if let Some(seq) = installed_seq {
+        if new_c.epoch_checks.is_empty()
+            && let Some(code_ref) = built_code.take()
+        {
+            built_code = {
+                let mut cache = eng.closure_cache.lock();
+                let cp = code_ref.as_ptr() as usize;
+                if !cache
+                    .compiled
+                    .iter()
+                    .any(|(c, comp)| c.as_ptr() as usize == cp && comp.sig == new_c.sig)
+                {
+                    let old = (cache.compiled.len() >= MAX_COMPILED_CLOSURE_CODES)
+                        .then(|| cache.compiled.remove(0).0);
+                    cache.compiled.push((code_ref, Arc::clone(&new_c)));
+                    old
+                } else {
+                    Some(code_ref)
+                }
+            };
+        }
         trace_compile_unit(seq, &qname, code_bytes);
     } else if res.is_none()
         && blocked_out.is_none()
@@ -1499,6 +1611,10 @@ fn compile_and_install(
         && let Some(r) = eng.registry.lock().get(&key)
     {
         r.counters.inc(C_FALLBACK);
+    }
+    if let Some(old) = built_code {
+        // vectorcall_slow uses assume_attached(), where Py::drop defers to PyO3's pool.
+        old.drop_ref(py);
     }
     res
 }
@@ -1547,9 +1663,9 @@ fn dispatch_slow(
             {
                 (None, None, orig, rec.verify_depth == 0)
             } else if let Some(s) = sig.clone().filter(|_| !retire_stale_specs(rec)) {
-                if let Some(comp) = rec.specs.iter().find(|c| c.sig == s) {
+                if let Some(spec) = rec.specs.iter().find(|c| c.comp.sig == s) {
                     (
-                        Some((Arc::clone(comp), Arc::clone(&rec.counters))),
+                        Some((spec.clone(), Arc::clone(&rec.counters))),
                         None,
                         orig,
                         false,
@@ -1601,7 +1717,7 @@ fn dispatch_slow(
             (None, None, island::fn_stock_vectorcall(), false)
         }
     };
-    let (comp, counters) = match (found, compile_args) {
+    let (spec, counters) = match (found, compile_args) {
         (Some(pair), _) => pair,
         (None, Some((s, ep, flight))) => {
             let compiled = compile_and_install(py, cf.func, ep, Some(s), Some(orig_vc));
@@ -1610,6 +1726,11 @@ fn dispatch_slow(
             let Some(pair) = compiled else {
                 return cf.call_orig(orig_vc);
             };
+            if eng.disable_depth.load(Ordering::Acquire) != 0
+                || (!explicit && !eng.enabled.load(Ordering::Acquire))
+            {
+                return cf.call_orig(orig_vc);
+            }
             pair
         }
         (None, None) => {
@@ -1620,16 +1741,19 @@ fn dispatch_slow(
         }
     };
 
+    let (comp, pub_h) = (&spec.comp, &spec.published);
     let guard = comp.unit.guard();
     let entry_addr = guard.rx_ptr() as usize;
     let ret_types = match &comp.ret_kind {
         RetKind::Scalar(ty) => std::slice::from_ref(ty),
         RetKind::Tuple(tys) => tys,
     };
-    if let Some(pub_h) = comp.published.get()
-        && !pub_h.is_retired()
+    if !pub_h.is_retired()
         && !explicit
-        && nargs <= 32
+        && eng.disable_depth.load(Ordering::Acquire) == 0
+        && eng.enabled.load(Ordering::Acquire)
+        && ((nargs <= 32 && usize::from(comp.sig.arity) == nargs)
+            || (is_gil() && nargs <= 8 && usize::from(comp.sig.arity) <= 8))
         && ret_types.len() <= 8
         && no_forced_deopt
     {
@@ -1641,7 +1765,7 @@ fn dispatch_slow(
         let ret_arity = ret_types.len() as u8;
         island::hot_put(
             key,
-            (comp.sig.inline_tags, nargs as u8),
+            (comp.sig.inline_tags, comp.sig.arity as u8),
             pub_entry,
             pub_cnt.cast(),
             (ret_tags, ret_arity),
@@ -1702,6 +1826,31 @@ fn dispatch_slow(
     }
 }
 
+fn dispatch_closure(py: Python<'_>, cf: CallFrame, nargs: usize, explicit: bool) -> *mut PyObj {
+    let (mut s_raw, mut s_tags) = ([0u64; 32], [0u8; 32]);
+    let (st, total) = island::enter_closure(cf.func, cf.args, nargs, &mut s_raw, &mut s_tags);
+    if st == island::ENTER_TOO_SMALL && total <= usize::from(u16::MAX) {
+        let (mut h_raw, mut h_tags) = (vec![0u64; total], vec![0u8; total]);
+        let (st2, total2) = island::enter_closure(cf.func, cf.args, nargs, &mut h_raw, &mut h_tags);
+        let (sig, observed) = match st2 {
+            island::ENTER_OK if total2 <= h_raw.len() => {
+                (SigKey::from_tags(&h_tags[..total2]), false)
+            }
+            island::ENTER_OBSERVED => (None, true),
+            _ => (None, false),
+        };
+        let used = if sig.is_some() { &h_raw[..total2] } else { &[] };
+        return dispatch_slow(py, cf, sig, observed, used, nargs, explicit);
+    }
+    let (sig, observed) = match st {
+        island::ENTER_OK if total <= s_raw.len() => (SigKey::from_tags(&s_tags[..total]), false),
+        island::ENTER_OBSERVED => (None, true),
+        _ => (None, false),
+    };
+    let used = if sig.is_some() { &s_raw[..total] } else { &[] };
+    dispatch_slow(py, cf, sig, observed, used, nargs, explicit)
+}
+
 fn dispatch_wide(
     py: Python<'_>,
     cf: CallFrame,
@@ -1712,6 +1861,9 @@ fn dispatch_wide(
 ) -> *mut PyObj {
     let (sig, observed) = match island::enter_wide(cf.func, cf.args, raw, tags) {
         island::ENTER_OK => (SigKey::from_tags(tags), false),
+        island::ENTER_NOT_PLAIN if cf.kwnames.is_null() => {
+            return dispatch_closure(py, cf, nargs, explicit);
+        }
         island::ENTER_OBSERVED => (None, true),
         _ => (None, false),
     };
@@ -1749,6 +1901,7 @@ fn dispatch_enter(py: Python<'_>, cf: CallFrame, nargs: usize, explicit: bool) -
                 }),
                 false,
             ),
+            island::ENTER_NOT_PLAIN => return dispatch_closure(py, cf, nargs, explicit),
             island::ENTER_OBSERVED => (None, true),
             _ => (None, false),
         }
@@ -1815,13 +1968,44 @@ fn get_or_insert_record<R>(
 
 fn is_candidate_func(py: Python<'_>, func: *mut PyObj) -> bool {
     island::fn_info(py, func).is_some_and(|fi| {
-        fi.is_plain
-            && fi.has_exception_table == 0
-            && fi
-                .code
-                .as_ref()
-                .and_then(|c| island::code_meta(py, c.as_ptr()))
-                .is_some_and(|m| is_scalar_candidate(&m))
+        if !fi.is_plain || fi.has_exception_table != 0 {
+            return false;
+        }
+        let Some(c) = fi.code.as_ref() else {
+            return false;
+        };
+        let Some(m) = island::code_meta(py, c.as_ptr()) else {
+            return false;
+        };
+        let cp = c.as_ptr() as usize;
+        if m.nfreevars() > 0
+            && engine()
+                .closure_cache
+                .lock()
+                .rejected
+                .iter()
+                .any(|r| r.as_ptr() as usize == cp)
+        {
+            return false;
+        }
+        let ok = is_scalar_candidate(&m);
+        if !ok && m.nfreevars() > 0 {
+            let evicted = {
+                let mut cache = engine().closure_cache.lock();
+                if !cache.rejected.iter().any(|r| r.as_ptr() as usize == cp) {
+                    let old = (cache.rejected.len() >= MAX_REJECTED_CLOSURE_CODES)
+                        .then(|| cache.rejected.remove(0));
+                    cache.rejected.push(c.clone().unbind());
+                    old
+                } else {
+                    None
+                }
+            };
+            if let Some(old) = evicted {
+                old.drop_ref(py);
+            }
+        }
+        ok
     })
 }
 
@@ -1852,8 +2036,8 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                 if let Some(ref r) = rem {
                     r.counters.merge_into(&eng.retired);
                     r.mark_specs_retired();
+                    island::hot_bump();
                 }
-                island::hot_bump();
                 drop(rem);
             }
             island::FUNC_EV_INVALIDATE => {
@@ -1979,10 +2163,18 @@ pub(crate) fn disable() {
     if !island::is_main_interpreter() {
         return;
     }
-    engine().enabled.store(false, Ordering::Release);
+    let eng = engine();
+    eng.enabled.store(false, Ordering::Release);
     island::hot_bump();
+    let (dropped_rej, dropped_comp) = {
+        let mut cache = eng.closure_cache.lock();
+        (
+            std::mem::take(&mut cache.rejected),
+            std::mem::take(&mut cache.compiled),
+        )
+    };
     if is_gil() {
-        let r: Vec<_> = engine()
+        let r: Vec<_> = eng
             .registry
             .lock()
             .iter()
@@ -1990,6 +2182,8 @@ pub(crate) fn disable() {
             .collect();
         apply_vectorcalls(r);
     }
+    drop(dropped_rej);
+    drop(dropped_comp);
     let g = smr_collector().enter();
     g.flush();
     drop(g);
@@ -2099,7 +2293,8 @@ fn default_i64_sig(py: Python<'_>, func: *mut PyObj) -> Option<SigKey> {
         .code
         .as_ref()
         .and_then(|c| island::code_meta(py, c.as_ptr()))?;
-    Some(SigKey::from_types(&vec![ValType::I64; meta.argcount()]))
+    let total = meta.argcount().checked_add(meta.nfreevars())?;
+    Some(SigKey::from_types(&vec![ValType::I64; total]))
 }
 
 fn compile_raw(py: Python<'_>, func: *mut PyObj) -> bool {
@@ -2186,10 +2381,10 @@ pub(crate) fn inspect<'py>(
             || (Vec::new(), [0; 5], 0u64),
             |r| (r.specs.clone(), r.counters.load_all(), r.recompiles as u64),
         );
-    let head = specs.first();
+    let head = specs.first().map(|s| &s.comp);
     let guards_in_loop = head.map_or(0, |c| c.guards_in_loop);
     let prim_nodes = head.map_or(0, |c| c.prim_ir.len()) as u64;
-    let hot_bytes: u64 = specs.iter().map(|s| s.unit.len() as u64).sum();
+    let hot_bytes: u64 = specs.iter().map(|s| s.comp.unit.len() as u64).sum();
     let mut supported_ops = PRIM_OP_NAMES.to_vec();
     supported_ops.extend(["Return", "ReturnTuple"]);
     let cm = pydict!(py;
@@ -2210,12 +2405,12 @@ pub(crate) fn inspect<'py>(
     }
     let entries = PyList::empty(py);
     for s in &specs {
-        let ptys: Vec<_> = s.sig.to_vec().into_iter().map(ValType::name).collect();
-        entries.append(pydict!(py; "param_types" => ptys, "code_bytes" => s.unit.len() as u64, "active" => epochs_valid(&s.epoch_checks)))?;
+        let ptys: Vec<_> = s.comp.sig.to_vec().into_iter().map(ValType::name).collect();
+        entries.append(pydict!(py; "param_types" => ptys, "code_bytes" => s.comp.unit.len() as u64, "active" => epochs_valid(&s.comp.epoch_checks)))?;
     }
     Ok(pydict!(py;
         "schema" => "v16.inspect.v2", "compiled" => !specs.is_empty(),
-        "active" => specs.iter().any(|s| epochs_valid(&s.epoch_checks)),
+        "active" => specs.iter().any(|s| epochs_valid(&s.comp.epoch_checks)),
         "vectorcall_bound" => vectorcall_bound, "compile_metrics" => cm,
         "native_ok_returns" => nat, "deopt_exits" => deopt, "stock_fallbacks" => fb,
         "native_calls" => nat, "bailout_calls" => deopt, "guards_in_loop" => guards_in_loop,
@@ -2290,9 +2485,26 @@ pub(crate) fn memory_report<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>
     let eng = engine();
     let ps = eng.pool.stats();
     let (tracked, bytes) = {
-        let reg = eng.registry.lock();
-        let bytes: usize = reg.iter().map(|(_, r)| r.code_bytes()).sum();
-        (reg.len() as u64, bytes as u64)
+        let mut seen = FlatSet::<usize>::default();
+        let mut bytes = 0usize;
+        let tracked = {
+            let reg = eng.registry.lock();
+            for (_, r) in reg.iter() {
+                for spec in &r.specs {
+                    if seen.insert(Arc::as_ptr(&spec.comp) as usize) {
+                        bytes += spec.comp.unit.len();
+                    }
+                }
+            }
+            reg.len() as u64
+        };
+        let cache = eng.closure_cache.lock();
+        for (_, comp) in &cache.compiled {
+            if seen.insert(Arc::as_ptr(comp) as usize) {
+                bytes += comp.unit.len();
+            }
+        }
+        (tracked, bytes as u64)
     };
     let mode = if eng.allocator_mode.load(Ordering::Acquire) == 0 {
         "auto"
@@ -2326,7 +2538,7 @@ pub(crate) fn stats<'py>(py: Python<'py>, reset: bool) -> PyResult<Bound<'py, Py
         let guards: u64 = reg
             .iter()
             .flat_map(|(_, r)| r.specs.iter())
-            .map(|s| s.guards_in_loop)
+            .map(|s| s.comp.guards_in_loop)
             .sum();
         let vals = std::array::from_fn(|k| tot[k].saturating_sub(rd(&eng.reset_base[k], tot[k])));
         (reg.len() as u64, guards, vals)
@@ -2411,7 +2623,6 @@ mod tests {
             .expect("dummy code unit");
         Arc::new(CompiledFn {
             unit,
-            published: OnceLock::new(),
             sig,
             ret_kind: RetKind::Scalar(ValType::I64),
             has_safepoint: false,
@@ -2454,19 +2665,26 @@ mod tests {
             vec![(Arc::clone(&ep_b), 0)],
         );
         let mut rec = FnRecord::default();
-        for s in [&spec_a, &spec_b] {
-            let _ = s.published.set(PublishedHandle::new(PublishedSpec {
-                unit: Arc::clone(&s.unit),
-                counters: Arc::clone(&rec.counters),
-                retired: AtomicU64::new(0),
-            }));
-            rec.specs.push(Arc::clone(s));
-        }
+        let pubs: Vec<_> = [&spec_a, &spec_b]
+            .into_iter()
+            .map(|s| {
+                let p = Arc::new(PublishedHandle::new(PublishedSpec {
+                    unit: Arc::clone(&s.unit),
+                    counters: Arc::clone(&rec.counters),
+                    retired: AtomicU64::new(0),
+                }));
+                rec.specs.push(InstalledSpec {
+                    comp: Arc::clone(s),
+                    published: Arc::clone(&p),
+                });
+                p
+            })
+            .collect();
         ep_a.bump();
         assert_eq!(retire_stale_in_record(&mut rec), 1);
         assert_eq!(rec.specs.len(), 1);
-        assert!(spec_a.published.get().expect("pub a").is_retired());
-        assert!(!spec_b.published.get().expect("pub b").is_retired());
+        assert!(pubs[0].is_retired());
+        assert!(!pubs[1].is_retired());
     }
 
     #[test]

@@ -1117,6 +1117,506 @@ class TestContractHonesty(unittest.TestCase):
                 label=f"{setter_name}/{fn.__name__}{args}/post",
             )
 
+    def test_closure_deref_live_mutations(self) -> None:
+        """LOAD_DEREF reads live cells across nonlocal mutation, del, and type changes."""
+        import sys
+
+        def make_box(init: Any) -> tuple[Any, Any, Any]:
+            cell = init
+
+            def read(a: int) -> Any:
+                b = a + 1
+                return b + cell
+
+            def set_val(v: Any) -> None:
+                nonlocal cell
+                cell = v
+
+            def del_val() -> None:
+                nonlocal cell
+                del cell
+
+            return read, set_val, del_val
+
+        read, set_val, del_val = make_box(10)
+        for _ in range(3):
+            self.assertEqual(read(4), 15)
+        i0 = _V16.inspect(read)
+        assert_native_witness(self, i0, min_calls=2, label="closure_int_init")
+        self.assertEqual(i0["entries"][0]["param_types"], ["i64", "i64"])
+
+        # Same scalar type mutation must reuse compiled code (verify with fuel=0).
+        set_fuel = getattr(_V16, "set_compile_fuel", None) or getattr(
+            getattr(_V16, "_v16", None), "set_compile_fuel", None
+        )
+        self.assertIsNotNone(set_fuel, "expected set_compile_fuel")
+        set_fuel(0)
+        try:
+            set_val(25)
+            self.assertEqual(read(4), 30)
+            set_val(-5)
+            self.assertEqual(read(4), 0)
+        finally:
+            set_fuel(None)
+        i1 = _V16.inspect(read)
+        assert_counter_deltas(
+            self, i0, i1, native_ok_returns=2, deopt_exits=0, stock_fallbacks=0, label="closure_nonlocal_int"
+        )
+        self.assertEqual(len(i1["entries"]), 1, i1["entries"])
+
+        # Polymorphic cell type changes (int -> float -> bool) stay native without deopts.
+        set_val(2.5)
+        self.assertEqual(read(4), 7.5)
+        self.assertEqual(read(4), 7.5)
+        i2 = _V16.inspect(read)
+        assert_counter_deltas(
+            self, i1, i2, native_ok_returns=2, deopt_exits=0, stock_fallbacks=0, label="closure_float"
+        )
+        self.assertIn(["i64", "f64"], [e["param_types"] for e in i2["entries"]])
+
+        set_val(True)
+        self.assertEqual(read(4), 6)
+        self.assertEqual(read(4), 6)
+        i3 = _V16.inspect(read)
+        assert_counter_deltas(
+            self, i2, i3, native_ok_returns=2, deopt_exits=0, stock_fallbacks=0, label="closure_bool"
+        )
+
+        # Non-scalar, bigint, int-subclass, and deleted cells fall back cleanly, then recover.
+        class SubInt(int):
+            pass
+
+        for bad_val, want_exc in (
+            ("hi", TypeError),
+            (1 << 100, None),
+            (SubInt(7), None),
+        ):
+            before = _V16.inspect(read)
+            set_val(bad_val)
+            if want_exc is not None:
+                with self.assertRaises(want_exc):
+                    read(4)
+            else:
+                self.assertEqual(read(4), 5 + bad_val)
+            after_bad = _V16.inspect(read)
+            assert_counter_deltas(
+                self,
+                before,
+                after_bad,
+                native_ok_returns=0,
+                deopt_exits=0,
+                stock_fallbacks=1,
+                label=f"closure_bad_{type(bad_val).__name__}",
+            )
+
+        before_del = _V16.inspect(read)
+        del_val()
+        with self.assertRaises(NameError):
+            read(4)
+        after_del = _V16.inspect(read)
+        assert_counter_deltas(
+            self,
+            before_del,
+            after_del,
+            native_ok_returns=0,
+            deopt_exits=0,
+            stock_fallbacks=1,
+            label="closure_unbound_cell",
+        )
+
+        set_val(42)
+        self.assertEqual(read(4), 47)
+        after_rec = _V16.inspect(read)
+        assert_counter_deltas(
+            self,
+            after_del,
+            after_rec,
+            native_ok_returns=1,
+            deopt_exits=0,
+            stock_fallbacks=0,
+            label="closure_recover_int",
+        )
+
+        # Per-thread settrace must observe the closure via stock fallback.
+        events: list[str] = []
+
+        def hook(frame: Any, event: str, _arg: Any) -> Any:
+            if frame.f_code is read.__code__:
+                events.append(event)
+            return hook
+
+        pre_obs = _V16.inspect(read)
+        sys.settrace(hook)
+        try:
+            self.assertEqual(read(4), 47)
+        finally:
+            sys.settrace(None)
+        self.assertIn("call", events)
+        self.assertIn("return", events)
+        assert_counter_deltas(
+            self,
+            pre_obs,
+            _V16.inspect(read),
+            native_ok_returns=0,
+            deopt_exits=0,
+            stock_fallbacks=1,
+            label="closure_settrace",
+        )
+
+    def test_closure_deref_nested_and_arity(self) -> None:
+        """Closures handle 0-arg, nested, shared-code, wide (>32), and dry_run paths."""
+        # 0-arg closure reading two freevars.
+        def make_zero(x: int, y: int) -> Any:
+            return lambda: x + y
+
+        z = make_zero(11, 31)
+        for _ in range(3):
+            self.assertEqual(z(), 42)
+        assert_native_witness(self, _V16.inspect(z), min_calls=2, label="closure_zero_arg")
+
+        # Shared __code__ instances must never bleed cell contents across closures.
+        def make_adder(k: int) -> Any:
+            def add(x: int) -> int:
+                return x + k
+
+            return add
+
+        add10 = make_adder(10)
+        add99 = make_adder(99)
+        for _ in range(3):
+            self.assertEqual(add10(5), 15)
+            self.assertEqual(add99(5), 104)
+        assert_native_witness(self, _V16.inspect(add10), min_calls=2, label="closure_add10")
+        assert_native_witness(self, _V16.inspect(add99), min_calls=2, label="closure_add99")
+
+        # Multi-level nested closure with local variables; mid-level owns cells so stays stock.
+        def make_outer(p: int) -> Any:
+            c = 1
+
+            def mid(a: int) -> Any:
+                d = 2
+
+                def inner(b: int) -> int:
+                    e = 3
+                    return a + b + c + d + e + p
+
+                return inner
+
+            return mid
+
+        mid_fn = make_outer(10)
+        inner_fn = mid_fn(20)
+        for _ in range(3):
+            self.assertEqual(inner_fn(4), 40)
+        assert_native_witness(self, _V16.inspect(inner_fn), min_calls=2, label="closure_nested")
+        self.assertIs(_V16.inspect(mid_fn)["compiled"], False)
+
+        # Wide closures around 32-slot buffer use distinct positional weights to catch swaps.
+        for n_pos, n_free in ((30, 6), (28, 5), (32, 1)):
+            params = ", ".join(f"a{i}" for i in range(n_pos))
+            fparams = ", ".join(f"f{j}" for j in range(n_free))
+            terms = [f"{i + 1} * a{i}" for i in range(n_pos)] + [
+                f"{(31 + j) * (31 + j)} * f{j}" for j in range(n_free)
+            ]
+            expr = " + ".join(terms)
+            ns: dict[str, Any] = {}
+            exec(
+                f"def mk_wide({fparams}):\n"
+                f"    def wide({params}):\n"
+                f"        return {expr}\n"
+                f"    return wide\n",
+                ns,
+            )
+            fvals = tuple(j + 3 for j in range(n_free))
+            wide_fn = ns["mk_wide"](*fvals)
+            pos_args = tuple(i + 1 for i in range(n_pos))
+            with _V16.disabled():
+                want_wide = wide_fn(*pos_args)
+            for _ in range(3):
+                self.assertEqual(wide_fn(*pos_args), want_wide)
+            assert_native_witness(
+                self, _V16.inspect(wide_fn), min_calls=2, label=f"closure_wide_{n_pos}_{n_free}"
+            )
+
+        # Escaping float/int captures (incl. NaN & tuple alias & local) preserve `is`.
+        def make_esc(tok: Any) -> tuple[Any, Any, Any]:
+            def ret_tok() -> Any:
+                return tok
+
+            def ret_local() -> Any:
+                t = tok
+                return t
+
+            def ret_pair() -> Any:
+                return (tok, tok)
+
+            return ret_tok, ret_local, ret_pair
+
+        nan_tok = float("nan")
+        nan_map = {nan_tok: "found"}
+        big_i = 10**12 + 7
+        for tok in (nan_tok, big_i):
+            rt, rl, rp = make_esc(tok)
+            for _ in range(3):
+                got_t, got_l, got_p = rt(), rl(), rp()
+                self.assertIs(got_t, tok)
+                self.assertIs(got_l, tok)
+                self.assertIs(got_p[0], tok)
+                self.assertIs(got_p[1], tok)
+            if tok is nan_tok:
+                self.assertEqual(nan_map[rt()], "found")
+            self.assertIs(_V16.inspect(rt)["compiled"], False)
+
+        # Closure calling a global Python helper stays uncompiled (honest attribution).
+        def helper_fn(v: int) -> int:
+            return v + 1
+
+        def make_caller(k: int) -> Any:
+            return lambda x: helper_fn(x + k)
+
+        c_hlp = make_caller(3)
+        for _ in range(3):
+            self.assertEqual(c_hlp(4), 8)
+        self.assertIs(_V16.inspect(c_hlp)["compiled"], False)
+
+        # Explicit compile/call and debug.dry_run with live float cell (incl. 0-arg).
+        def make_scale(factor: float) -> Any:
+            def scale(x: int) -> float:
+                return x * factor
+
+            return scale
+
+        scale = make_scale(1.5)
+        v16_debug = importlib.import_module("v16.debug")
+        dr = v16_debug.dry_run(scale, (4,))
+        self.assertIs(dr["ok"], True, dr)
+        self.assertIn("Cast", dr["prim_ir"], dr["prim_ir"])
+        zx: Any = 1
+        zy: Any = 2.5
+
+        def z_add() -> Any:
+            return zx + zy
+
+        def set_zx(v: Any) -> None:
+            nonlocal zx
+            zx = v
+
+        dr_z = v16_debug.dry_run(z_add, ())
+        self.assertIs(dr_z["ok"], True, dr_z)
+        self.assertIn("Cast", dr_z["prim_ir"], dr_z["prim_ir"])
+        set_zx("bad")
+        dr_z_bad = v16_debug.dry_run(z_add, ())
+        self.assertIs(dr_z_bad["ok"], False, dr_z_bad)
+        ext = importlib.import_module("v16._v16")
+        a7 = make_adder(7)
+        compiled_a7 = ext.compile(a7)
+        self.assertTrue(
+            compiled_a7,
+            f"ext.compile(make_adder(7)): got={compiled_a7!r} want=True inspect={_V16.inspect(a7)}",
+        )
+        self.assertEqual(ext.call(a7, 5), 12)
+        assert_native_witness(self, _V16.inspect(a7), min_calls=1, label="closure_explicit_call")
+
+    def test_closure_cache_fuel_and_reentry(self) -> None:
+        """Closure cache hits must obey fuel, keep qualnames, and unlock before dropping refs."""
+        import gc
+        import weakref
+
+        ext = importlib.import_module("v16._v16")
+        set_fuel = getattr(_V16, "set_compile_fuel", None) or getattr(ext, "set_compile_fuel")
+
+        def make_sib(v: int, name: str):
+            def fn(x: int) -> int:
+                return x + v
+
+            fn.__qualname__ = name
+            return fn
+
+        set_fuel(1)
+        try:
+            s1 = make_sib(1, "sib_alpha")
+            s2 = make_sib(2, "sib_beta")
+            for _ in range(3):
+                self.assertEqual(s1(10), 11)
+                self.assertEqual(s2(10), 12)
+            assert_native_witness(self, _V16.inspect(s1), min_calls=2, label="sib_alpha")
+            s2_info = _V16.inspect(s2)
+            self.assertIs(
+                s2_info["compiled"],
+                False,
+                f"sib_beta(10) under fuel=1: got={s2_info['compiled']!r} want=False inspect={s2_info}",
+            )
+            pre2 = _V16.inspect(s2)
+            set_fuel(None)
+            for _ in range(3):
+                self.assertEqual(s2(10), 12)
+            post2 = _V16.inspect(s2)
+            assert_native_witness(
+                self,
+                {
+                    "compiled": post2["compiled"],
+                    "native_ok_returns": post2["native_ok_returns"] - pre2["native_ok_returns"],
+                    "stock_fallbacks": post2["stock_fallbacks"] - pre2["stock_fallbacks"],
+                    "deopt_exits": post2["deopt_exits"] - pre2["deopt_exits"],
+                },
+                min_calls=2,
+                label="sib_beta",
+            )
+            names = [u.get("qualname", "") for u in ext.compiled_units()]
+            self.assertIn("sib_alpha", names, names)
+            self.assertIn("sib_beta", names, names)
+        finally:
+            set_fuel(None)
+
+        reentered = []
+        ns: dict[str, Any] = {}
+        exec(
+            "def mk(v):\n    def f(x):\n        return x + v\n    return f\n",
+            ns,
+        )
+        dyn = ns["mk"](5)
+        for _ in range(3):
+            self.assertEqual(dyn(1), 6)
+        assert_native_witness(self, _V16.inspect(dyn), min_calls=2, label="dyn_reentry")
+        code_ref = weakref.ref(
+            dyn.__code__, lambda _r: (reentered.append(1), _V16.disable())
+        )
+        del ns, dyn
+        gc.collect()
+        _V16.disable()
+        gc.collect()
+        _V16.enable(warmup=2)
+        self.assertEqual(reentered, [1], f"expected weakref re-entry, got {reentered!r}")
+        self.assertIsNone(code_ref())
+
+    def test_closure_cache_evict_and_mem(self) -> None:
+        """Test eviction pause, callback re-enable, and deduplicated memory reporting."""
+        import contextlib
+        import gc
+        import sys
+        import weakref
+
+        # Memory report must count shared closure unit once while alive and until cache clear.
+        ext = importlib.import_module("v16._v16")
+        _V16.disable()
+        gc.collect()
+        _V16.enable(warmup=2)
+        base_bytes = ext.memory_report()["code_bytes"]
+
+        def make_shared(v: int):
+            def fn(x: int) -> int:
+                return x + v * 3
+
+            return fn
+
+        f1 = make_shared(1)
+        for _ in range(3):
+            self.assertEqual(f1(5), 8)
+        assert_native_witness(self, _V16.inspect(f1), min_calls=1, label="mem_shared_f1")
+        one_bytes = ext.memory_report()["code_bytes"]
+        self.assertGreater(one_bytes, base_bytes)
+        f2 = make_shared(2)
+        for _ in range(3):
+            self.assertEqual(f2(5), 11)
+        f1_pre = _V16.inspect(f1)
+        f2_pre = _V16.inspect(f2)
+        assert_native_witness(self, f2_pre, min_calls=1, label="mem_shared_f2")
+        for _ in range(5):
+            self.assertEqual(f2(5), 11)
+        f1_post = _V16.inspect(f1)
+        f2_post = _V16.inspect(f2)
+        self.assertEqual(
+            f1_post["native_ok_returns"],
+            f1_pre["native_ok_returns"],
+            f"f2 hot calls charged f1: pre={f1_pre} post={f1_post}",
+        )
+        self.assertEqual(
+            f2_post["native_ok_returns"] - f2_pre["native_ok_returns"],
+            5,
+            f"f2 hot calls missed f2 counter: pre={f2_pre} post={f2_post}",
+        )
+        two_bytes = ext.memory_report()["code_bytes"]
+        self.assertEqual(
+            two_bytes, one_bytes, f"shared unit double-counted: {one_bytes} -> {two_bytes}"
+        )
+        del f1, f2
+        gc.collect()
+        cached_bytes = ext.memory_report()["code_bytes"]
+        self.assertEqual(
+            cached_bytes, one_bytes, f"cache-only unit hidden: {one_bytes} -> {cached_bytes}"
+        )
+        _V16.disable()
+        gc.collect()
+        self.assertEqual(ext.memory_report()["code_bytes"], base_bytes)
+        _V16.enable(warmup=2)
+
+        # Eviction weakref callback entering disabled() must block native run until exit.
+        stack = contextlib.ExitStack()
+        paused = []
+
+        def mk_dyn(tag: int):
+            ns: dict[str, Any] = {}
+            exec(
+                f"def mk(v):\n    def f(x):\n        return x + v + {tag}\n    return f\n",
+                ns,
+            )
+            return ns["mk"](1)
+
+        first = mk_dyn(0)
+        for _ in range(3):
+            self.assertEqual(first(2), 3)
+        w0 = weakref.ref(
+            first.__code__, lambda _r: (paused.append(1), stack.enter_context(_V16.disabled()))
+        )
+        del first
+        gc.collect()
+        try:
+            for tag in range(1, 36):
+                cand = mk_dyn(tag)
+                for _ in range(3):
+                    self.assertEqual(cand(2), 3 + tag)
+                if tag >= 32 and not getattr(sys, "_is_gil_enabled", lambda: True)():
+                    # 3.15t QSBR defers PyCodeObject reclamation until a GC pass.
+                    gc.collect()
+                if paused:
+                    pre_ev = _V16.inspect(cand)
+                    self.assertEqual(cand(2), 3 + tag)
+                    post_ev = _V16.inspect(cand)
+                    self.assertFalse(_V16.is_enabled())
+                    self.assertEqual(
+                        post_ev["native_ok_returns"],
+                        pre_ev["native_ok_returns"],
+                        f"ran natively inside disabled() pause: pre={pre_ev} post={post_ev}",
+                    )
+                    break
+            self.assertEqual(paused, [1], f"expected eviction pause callback, w0={w0()}")
+        finally:
+            stack.close()
+        self.assertTrue(_V16.is_enabled())
+
+        # Weakref callback calling enable() during disable() must leave warm fn hooked.
+        def warm(x: int) -> int:
+            return x * 5 + 1
+
+        for _ in range(3):
+            self.assertEqual(warm(4), 21)
+        assert_native_witness(self, _V16.inspect(warm), min_calls=2, label="warm_reenable")
+        reen = []
+        d_fn = mk_dyn(99)
+        for _ in range(3):
+            self.assertEqual(d_fn(1), 101)
+        _w_re = weakref.ref(d_fn.__code__, lambda _r: (reen.append(1), _V16.enable()))
+        del d_fn
+        gc.collect()
+        _V16.disable()
+        gc.collect()
+        self.assertEqual(reen, [1])
+        self.assertTrue(_V16.is_enabled())
+        pre_w = _V16.inspect(warm)
+        self.assertEqual(warm(5), 26)
+        post_w = _V16.inspect(warm)
+        self.assertGreater(post_w["native_ok_returns"], pre_w["native_ok_returns"], post_w)
+
 
 if __name__ == "__main__":
     unittest.main()
