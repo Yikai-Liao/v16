@@ -824,16 +824,6 @@ impl CompileBudget {
         }
     }
 
-    fn reserve_cached(&self) -> FuelTicket<'_> {
-        let st = self.lock_fuel();
-        FuelTicket {
-            budget: self,
-            generation: st.generation,
-            reserved: false,
-            committed: true,
-        }
-    }
-
     fn try_reserve_fuel(&self) -> Result<FuelTicket<'_>, u64> {
         let mut st = self.lock_fuel();
         self.reserve_locked(&mut st)
@@ -1025,13 +1015,21 @@ fn box_result(out_bits: &[u64], ret_kind: &RetKind) -> *mut PyObj {
     }
 }
 
+type CompileArtifactOk = (
+    LiftedFn,
+    SigKey,
+    CompiledArtifact,
+    OptStats,
+    Option<Py<PyAny>>,
+);
+
 fn compile_to_artifact(
     py: Python<'_>,
     func: *mut PyObj,
     resolve_types: impl FnOnce(usize, usize) -> Result<Vec<ValType>, LiftErr>,
     arch: TargetArch,
     watch: Option<WatchFn>,
-) -> Result<(LiftedFn, SigKey, CompiledArtifact, OptStats), LiftErr> {
+) -> Result<CompileArtifactOk, LiftErr> {
     if !island::is_main_interpreter() {
         return Err(LiftErr::Structural("subinterpreters unsupported".into()));
     }
@@ -1048,7 +1046,10 @@ fn compile_to_artifact(
     let opt = optimize_graph(&mut lifted.graph);
     lifted.guards_in_loop = guards_in_loops(&lifted.graph) as u64;
     let art = compile_graph(&lifted.graph, arch).map_err(|e| LiftErr::Structural(e.to_string()))?;
-    Ok((lifted, SigKey::from_types(&arg_types), art, opt))
+    let code_ref = (meta.nfreevars() > 0)
+        .then(|| fi.code.as_ref().map(|c| c.clone().unbind()))
+        .flatten();
+    Ok((lifted, SigKey::from_types(&arg_types), art, opt, code_ref))
 }
 
 fn infer_sample_arg_types(
@@ -1138,7 +1139,7 @@ pub(crate) fn compile_dry_run<'py>(
         None,
     ) {
         Err(e) => err = e.message().to_owned(),
-        Ok((lifted, _, art, _)) => {
+        Ok((lifted, _, art, _, _)) => {
             ok = true;
             code_bytes = art.code().len() as u64;
             for (iid, inst) in lifted.graph.insts.iter() {
@@ -1180,7 +1181,7 @@ pub(crate) fn dry_run<'py>(
     arch: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let target = parse_target_arch(arch)?;
-    let (_, _, art, _) = compile_to_artifact(
+    let (_, _, art, _, _) = compile_to_artifact(
         py,
         require_py_func(func)?,
         |n, f| Ok(vec![ValType::I64; n + f]),
@@ -1332,11 +1333,18 @@ fn allocate_code_unit(
     Ok(unit)
 }
 
+type BuiltCompiled = (
+    Arc<CompiledFn>,
+    String,
+    FuelTicket<'static>,
+    Option<Py<PyAny>>,
+);
+
 fn build_compiled(
     py: Python<'_>,
     f: *mut PyObj,
     sig: Option<SigKey>,
-) -> Result<(Arc<CompiledFn>, String, FuelTicket<'static>), BuildFail> {
+) -> Result<BuiltCompiled, BuildFail> {
     let (t0, eng) = (Instant::now(), engine());
     let ticket = eng
         .budget
@@ -1345,7 +1353,7 @@ fn build_compiled(
     let arch =
         TargetArch::host().map_err(|e| BuildFail::Lift(LiftErr::Structural(e.to_string())))?;
     let _ = ensure_watchers();
-    let (lifted, sig, art, opt) = compile_to_artifact(
+    let (lifted, sig, art, opt, code_ref) = compile_to_artifact(
         py,
         f,
         |n, fr| Ok(sig.map_or_else(|| vec![ValType::I64; n + fr], |s| s.to_vec())),
@@ -1387,7 +1395,7 @@ fn build_compiled(
         lowered_intrinsics: graph_intrinsics(&lifted.graph),
         compile_ns: u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
     };
-    Ok((Arc::new(comp), fn_qualname(py, f), ticket))
+    Ok((Arc::new(comp), fn_qualname(py, f), ticket, code_ref))
 }
 
 fn record_compile_failure(
@@ -1501,44 +1509,24 @@ fn compile_and_install(
     unhook_vc: Option<VectorcallFn>,
 ) -> Option<(Arc<CompiledFn>, Arc<FnCounters>)> {
     let (key, eng, count_fallback) = (func as usize, engine(), unhook_vc.is_some());
-    let closure_code = sig_opt.as_ref().and_then(|s| {
+    let cached = sig_opt.as_ref().and_then(|s| {
         let fi = island::fn_info(py, func)?;
         let code = fi.code?;
         let meta = island::code_meta(py, code.as_ptr())?;
-        (meta.nfreevars() > 0).then(|| (code, s.clone()))
+        (meta.nfreevars() > 0).then(|| lookup_closure_cache(code.as_ptr() as usize, s))?
     });
-    let cached = closure_code
-        .as_ref()
-        .and_then(|(c, s)| lookup_closure_cache(c.as_ptr() as usize, s));
-    let (new_c, qname, mut ticket) = if let Some(c) = cached {
-        let ticket = eng.budget.reserve_cached();
-        (c, String::new(), ticket)
+    let (new_c, qname, mut ticket, built_code) = if let Some(c) = cached {
+        let ticket = match eng.budget.try_reserve_fuel() {
+            Ok(t) => t,
+            Err(ep) => {
+                record_budget_block(key, start_epoch, BudgetBlock::Fuel(ep), count_fallback);
+                return None;
+            }
+        };
+        (c, fn_qualname(py, func), ticket, None)
     } else {
         match build_compiled(py, func, sig_opt.clone()) {
-            Ok(triple) => {
-                if let Some((ref code, _)) = closure_code
-                    && triple.0.epoch_checks.is_empty()
-                {
-                    let mut cache = eng.closure_cache.lock();
-                    let cp = code.as_ptr() as usize;
-                    if !cache
-                        .compiled
-                        .iter()
-                        .any(|e| e.code_ptr == cp && e.sig == triple.0.sig)
-                    {
-                        if cache.compiled.len() >= MAX_COMPILED_CLOSURE_CODES {
-                            cache.compiled.remove(0);
-                        }
-                        cache.compiled.push(ClosureCacheEntry {
-                            code_ptr: cp,
-                            sig: triple.0.sig.clone(),
-                            _code_ref: code.clone().unbind(),
-                            compiled: Arc::clone(&triple.0),
-                        });
-                    }
-                }
-                triple
-            }
+            Ok(quad) => quad,
             Err(BuildFail::Budget(block)) => {
                 record_budget_block(key, start_epoch, block, count_fallback);
                 return None;
@@ -1591,6 +1579,37 @@ fn compile_and_install(
         log_budget_block(block);
     }
     if let Some(seq) = installed_seq {
+        if let Some(code_ref) = built_code
+            && new_c.epoch_checks.is_empty()
+        {
+            let evicted = {
+                let mut cache = eng.closure_cache.lock();
+                let cp = code_ref.as_ptr() as usize;
+                if !cache
+                    .compiled
+                    .iter()
+                    .any(|e| e.code_ptr == cp && e.sig == new_c.sig)
+                {
+                    let old = (cache.compiled.len() >= MAX_COMPILED_CLOSURE_CODES)
+                        .then(|| cache.compiled.remove(0));
+                    cache.compiled.push(ClosureCacheEntry {
+                        code_ptr: cp,
+                        sig: new_c.sig.clone(),
+                        _code_ref: code_ref,
+                        compiled: Arc::clone(&new_c),
+                    });
+                    old
+                } else {
+                    Some(ClosureCacheEntry {
+                        code_ptr: 0,
+                        sig: new_c.sig.clone(),
+                        _code_ref: code_ref,
+                        compiled: Arc::clone(&new_c),
+                    })
+                }
+            };
+            drop(evicted);
+        }
         trace_compile_unit(seq, &qname, code_bytes);
     } else if res.is_none()
         && blocked_out.is_none()
@@ -1728,8 +1747,8 @@ fn dispatch_slow(
     if let Some(pub_h) = comp.published.get()
         && !pub_h.is_retired()
         && !explicit
-        && nargs <= 32
-        && usize::from(comp.sig.arity) == nargs
+        && ((nargs <= 32 && usize::from(comp.sig.arity) == nargs)
+            || (is_gil() && nargs <= 8 && usize::from(comp.sig.arity) <= 8))
         && ret_types.len() <= 8
         && no_forced_deopt
     {
@@ -1741,7 +1760,7 @@ fn dispatch_slow(
         let ret_arity = ret_types.len() as u8;
         island::hot_put(
             key,
-            (comp.sig.inline_tags, nargs as u8),
+            (comp.sig.inline_tags, comp.sig.arity as u8),
             pub_entry,
             pub_cnt.cast(),
             (ret_tags, ret_arity),
@@ -1966,13 +1985,18 @@ fn is_candidate_func(py: Python<'_>, func: *mut PyObj) -> bool {
         }
         let ok = is_scalar_candidate(&m);
         if !ok && m.nfreevars() > 0 {
-            let mut cache = engine().closure_cache.lock();
-            if !cache.rejected.iter().any(|(p, _)| *p == cp) {
-                if cache.rejected.len() >= MAX_REJECTED_CLOSURE_CODES {
-                    cache.rejected.remove(0);
+            let evicted = {
+                let mut cache = engine().closure_cache.lock();
+                if !cache.rejected.iter().any(|(p, _)| *p == cp) {
+                    let old = (cache.rejected.len() >= MAX_REJECTED_CLOSURE_CODES)
+                        .then(|| cache.rejected.remove(0));
+                    cache.rejected.push((cp, c.clone().unbind()));
+                    old
+                } else {
+                    None
                 }
-                cache.rejected.push((cp, c.clone().unbind()));
-            }
+            };
+            drop(evicted);
         }
         ok
     })
@@ -2135,11 +2159,15 @@ pub(crate) fn disable() {
     let eng = engine();
     eng.enabled.store(false, Ordering::Release);
     island::hot_bump();
-    {
+    let (dropped_rej, dropped_comp) = {
         let mut cache = eng.closure_cache.lock();
-        cache.rejected.clear();
-        cache.compiled.clear();
-    }
+        (
+            std::mem::take(&mut cache.rejected),
+            std::mem::take(&mut cache.compiled),
+        )
+    };
+    drop(dropped_rej);
+    drop(dropped_comp);
     if is_gil() {
         let r: Vec<_> = eng
             .registry

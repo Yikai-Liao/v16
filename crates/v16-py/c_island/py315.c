@@ -592,6 +592,58 @@ static inline int fast_is_main_unobserved(void) {
     PyThreadState *ts = current_tstate();
     return ts != NULL && ts->interp == g_main_interp && !has_thread_observer(ts);
 }
+#ifndef Py_GIL_DISABLED
+static inline uint32_t enter_unbox_closure_gil(
+    PyObject *func, PyObject *const *args, size_t nargs, uint64_t raw[8],
+    uint64_t *sig_out, uint8_t *arity_out
+) {
+    const PyFunctionObject *fo = (const PyFunctionObject *)func;
+    if (fo->func_defaults != NULL || fo->func_kwdefaults != NULL || fo->func_closure == NULL ||
+        fo->func_code == NULL || !PyCode_Check(fo->func_code))
+        return V16_ENTER_BAD_ARGS;
+    const PyCodeObject *co = (const PyCodeObject *)fo->func_code;
+    const int32_t nfree = co->co_nfreevars;
+    if (co->co_argcount != (int32_t)nargs || co->co_ncellvars != 0 || nfree <= 0 ||
+        nargs + (size_t)nfree > 8u)
+        return V16_ENTER_BAD_ARGS;
+    PyObject *closure = fo->func_closure;
+    if (!PyTuple_CheckExact(closure) || PyTuple_GET_SIZE(closure) != (Py_ssize_t)nfree)
+        return V16_ENTER_BAD_ARGS;
+    uint64_t sig = 0u;
+    for (size_t i = 0; i < nargs; ++i) {
+        PyObject *arg = args[i];
+        uint32_t tag = unbox_num_fast(arg, &raw[i]);
+        if (tag == V16_SCALAR_OTHER) {
+            if (arg == Py_True || arg == Py_False) {
+                raw[i] = (uint64_t)(arg == Py_True);
+                tag = V16_SCALAR_BOOL;
+            } else {
+                return V16_ENTER_BAD_ARGS;
+            }
+        }
+        sig |= (uint64_t)tag << (2u * i);
+    }
+    for (Py_ssize_t j = 0; j < (Py_ssize_t)nfree; ++j) {
+        PyObject *cell = PyTuple_GET_ITEM(closure, j);
+        if (!PyCell_Check(cell)) return V16_ENTER_BAD_ARGS;
+        PyObject *val = PyCell_GET(cell);
+        if (val == NULL) return V16_ENTER_BAD_ARGS;
+        uint32_t tag = unbox_num_fast(val, &raw[nargs + (size_t)j]);
+        if (tag == V16_SCALAR_OTHER) {
+            if (val == Py_True || val == Py_False) {
+                raw[nargs + (size_t)j] = (uint64_t)(val == Py_True);
+                tag = V16_SCALAR_BOOL;
+            } else {
+                return V16_ENTER_BAD_ARGS;
+            }
+        }
+        sig |= (uint64_t)tag << (2u * (nargs + (size_t)j));
+    }
+    *sig_out = sig;
+    *arity_out = (uint8_t)(nargs + (size_t)nfree);
+    return V16_ENTER_OK;
+}
+#endif
 
 static PyObject *vectorcall_trampoline(
     PyObject *func, PyObject *const *args, size_t nargsf, PyObject *kwnames
@@ -601,8 +653,14 @@ static PyObject *vectorcall_trampoline(
         if (nargs <= 8u) {
             uint64_t raw[8];
             uint64_t sig = 0u;
-            if (enter_unbox(func, args, nargs, raw, &sig, 8u, 0) == V16_ENTER_OK)
-                return run_hot_slot(func, args, nargsf, kwnames, raw, nargs, sig);
+            uint8_t arity = (uint8_t)nargs;
+            uint32_t est = enter_unbox(func, args, nargs, raw, &sig, 8u, 0);
+#ifndef Py_GIL_DISABLED
+            if (est == V16_ENTER_NOT_PLAIN)
+                est = enter_unbox_closure_gil(func, args, nargs, raw, &sig, &arity);
+#endif
+            if (est == V16_ENTER_OK)
+                return run_hot_slot(func, args, nargsf, kwnames, raw, arity, sig);
         } else if (nargs <= 32u) {
             return trampoline_wide(func, args, nargsf, nargs);
         }

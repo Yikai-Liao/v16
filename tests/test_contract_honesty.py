@@ -1417,6 +1417,73 @@ class TestContractHonesty(unittest.TestCase):
         self.assertEqual(ext.call(a7, 5), 12)
         assert_native_witness(self, _V16.inspect(a7), min_calls=1, label="closure_explicit_call")
 
+    def test_closure_cache_fuel_and_reentry(self) -> None:
+        """Closure cache hits must obey fuel, keep qualnames, and unlock before dropping refs."""
+        import gc
+        import weakref
+
+        ext = importlib.import_module("v16._v16")
+        set_fuel = getattr(_V16, "set_compile_fuel", None) or getattr(ext, "set_compile_fuel")
+
+        def make_sib(v: int, name: str):
+            def fn(x: int) -> int:
+                return x + v
+
+            fn.__qualname__ = name
+            return fn
+
+        set_fuel(1)
+        try:
+            s1 = make_sib(1, "sib_alpha")
+            s2 = make_sib(2, "sib_beta")
+            for _ in range(3):
+                self.assertEqual(s1(10), 11)
+                self.assertEqual(s2(10), 12)
+            assert_native_witness(self, _V16.inspect(s1), min_calls=2, label="sib_alpha")
+            self.assertIs(_V16.inspect(s2)["compiled"], False)  # INTENTIONALLY_UNCOMPILABLE: fuel=1 cap
+            pre2 = _V16.inspect(s2)
+            set_fuel(None)
+            for _ in range(3):
+                self.assertEqual(s2(10), 12)
+            post2 = _V16.inspect(s2)
+            assert_native_witness(
+                self,
+                {
+                    "compiled": post2["compiled"],
+                    "native_ok_returns": post2["native_ok_returns"] - pre2["native_ok_returns"],
+                    "stock_fallbacks": post2["stock_fallbacks"] - pre2["stock_fallbacks"],
+                    "deopt_exits": post2["deopt_exits"] - pre2["deopt_exits"],
+                },
+                min_calls=2,
+                label="sib_beta",
+            )
+            names = [u.get("qualname", "") for u in ext.compiled_units()]
+            self.assertIn("sib_alpha", names, names)
+            self.assertIn("sib_beta", names, names)
+        finally:
+            set_fuel(None)
+
+        reentered = []
+        ns: dict[str, Any] = {}
+        exec(
+            "def mk(v):\n    def f(x):\n        return x + v\n    return f\n",
+            ns,
+        )
+        dyn = ns["mk"](5)
+        for _ in range(3):
+            self.assertEqual(dyn(1), 6)
+        assert_native_witness(self, _V16.inspect(dyn), min_calls=2, label="dyn_reentry")
+        code_ref = weakref.ref(
+            dyn.__code__, lambda _r: (reentered.append(1), _V16.disable())
+        )
+        del ns, dyn
+        gc.collect()
+        _V16.disable()
+        gc.collect()
+        _V16.enable()
+        self.assertEqual(reentered, [1], f"expected weakref re-entry, got {reentered!r}")
+        self.assertIsNone(code_ref())
+
 
 if __name__ == "__main__":
     unittest.main()
